@@ -1,0 +1,38 @@
+#!/bin/sh
+# Pre-commit gate: S2 lint, S1 types and L1 unit tests inside a snapshot of the
+# index, then G1 secrets on staged changes.
+set -eu
+
+repo=$(git rev-parse --show-toplevel)
+cd "$repo"
+
+for tool in node gitleaks; do
+	command -v "$tool" >/dev/null 2>&1 || {
+		echo "pre-commit: $tool is missing; install it instead of bypassing the gate" >&2
+		exit 1
+	}
+done
+
+echo "pre-commit: index snapshot"
+snapshot=$(mktemp -d "${TMPDIR:-/tmp}/roso-commit-XXXXXX")
+cleanup() {
+	rm -rf "$snapshot"
+}
+trap cleanup EXIT INT TERM
+
+git checkout-index -a -f --prefix="$snapshot/"
+ln -s "$repo/node_modules" "$snapshot/node_modules"
+cd "$snapshot"
+
+echo "pre-commit: lint"
+node_modules/.bin/biome check --error-on-warnings .
+
+echo "pre-commit: types"
+node_modules/.bin/tsc --noEmit
+
+echo "pre-commit: unit tests"
+node scripts/run-tests.ts unit
+
+cd "$repo"
+echo "pre-commit: staged secrets"
+gitleaks git --staged --no-banner --redact --log-level error

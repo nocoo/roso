@@ -10,11 +10,11 @@
 
 复用 `mico/apps/macos` 已验证的 **MyGo（Go + Swift `ScreenCaptureKit` & `CoreAudio`）** 架构，并在音频输出层做针对会议场景的关键升级：
 
-| 维度 | `mico` 现有实现 | `roso` 架构升级 |
-| --- | --- | --- |
-| **系统采集层** | `SCStream` 同时订阅 `.audio` 与 `.microphone` | 保持非侵入 `SCStream` 双输入采集；支持切换「双轨模式（线上会议）」与「单轨纯麦模式（线下面对面）」 |
-| **混音与推流** | `DualStreamPcmMixer` 混成单声道 `16kHz Int16LE` | **保留分轨独立推流**：`mic`（我）与 `remote`（系统音频）各自独立重采样为 `16kHz / Mono / Int16LE`（每帧 20ms~100ms），通过轻量二进制帧头区分轨道 (`trackId: 0x01 mic | 0x02 remote`) 推送 |
-| **本地桥接** | Loopback HTTP/WS Bridge（`/health`, `/open-permissions`, `/stream`） | 同款 Loopback Bridge + Origin 白名单校验，同时保留可配置端口与权限引导窗口（`permissionflow.Guide`） |
+| 维度           | `mico` 现有实现                                                      | `roso` 架构升级                                                                                                                                                      |
+| -------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **系统采集层** | `SCStream` 同时订阅 `.audio` 与 `.microphone`                        | 保持非侵入 `SCStream` 双输入采集；支持切换「双轨模式（线上会议）」与「单轨纯麦模式（线下面对面）」                                                                   |
+| **混音与推流** | `DualStreamPcmMixer` 混成单声道 `16kHz Int16LE`                      | **保留分轨独立推流**：`mic`（我）与 `remote`（系统音频）各自独立重采样为 `16kHz / Mono / Int16LE`（每帧 20ms~100ms），通过轻量二进制帧头区分轨道 (`trackId: 0x01 mic | 0x02 remote`) 推送 |
+| **本地桥接**   | Loopback HTTP/WS Bridge（`/health`, `/open-permissions`, `/stream`） | 同款 Loopback Bridge + Origin 白名单校验，同时保留可配置端口与权限引导窗口（`permissionflow.Guide`）                                                                 |
 
 ### 1.2 音频落盘与断流兜底机制
 
@@ -54,6 +54,7 @@ macOS Helper ──(WS 双轨 PCM)──▶ Daemon AudioIngest
 
 ```markdown
 ### [00:03:12] 远端-1 (张三) {#turn-014}
+
 我们先对齐一下音频文件落盘的目录结构，避免后续迁移麻烦。
 <!-- roso:turn id=turn-014 track=remote startMs=192000 endMs=197400 -->
 ```
@@ -81,27 +82,63 @@ macOS Helper ──(WS 双轨 PCM)──▶ Daemon AudioIngest
 
 ```ts
 interface WorkspaceDocument {
-  meetingId: string;
-  revision: number;
-  executiveSummary: {
-    overview: string;
-    decisions: string[];
-    actionItems: Array<{ id: string; text: string; owner?: string; done: boolean }>;
-  };
-  timelineNodes: Array<{
-    nodeId: string;           // 如 "node-01"
-    timeLabel: string;        // 如 "14:00 - 14:08"
-    title: string;            // 阶段/议题标题
-    lockedByUser: boolean;    // 用户锁定时 AI 不可修改该节点
-    blocks: WorkspaceBlock[];
-  }>;
+	meetingId: string
+	revision: number
+	executiveSummary: {
+		overview: string
+		decisions: string[]
+		actionItems: Array<{ id: string; text: string; owner?: string; done: boolean }>
+	}
+	timelineNodes: Array<{
+		nodeId: string // 如 "node-01"
+		timeLabel: string // 如 "14:00 - 14:08"
+		title: string // 阶段/议题标题
+		lockedByUser: boolean // 用户锁定时 AI 不可修改该节点
+		blocks: WorkspaceBlock[]
+	}>
 }
 
 type WorkspaceBlock =
-  | { blockId: string; type: 'markdown'; content: string; anchors: string[]; authoredBy: 'ai' | 'user'; lockedByUser: boolean; revision: number }
-  | { blockId: string; type: 'list'; style: 'bullet' | 'ordered' | 'checklist'; items: Array<{ text: string; checked?: boolean }>; anchors: string[]; authoredBy: 'ai' | 'user'; lockedByUser: boolean; revision: number }
-  | { blockId: string; type: 'diagram'; syntax: 'mermaid'; code: string; caption?: string; anchors: string[]; authoredBy: 'ai' | 'user'; lockedByUser: boolean; revision: number }
-  | { blockId: string; type: 'wireframe'; title: string; layout: WireframeNode; anchors: string[]; authoredBy: 'ai' | 'user'; lockedByUser: boolean; revision: number };
+	| {
+			blockId: string
+			type: 'markdown'
+			content: string
+			anchors: string[]
+			authoredBy: 'ai' | 'user'
+			lockedByUser: boolean
+			revision: number
+	  }
+	| {
+			blockId: string
+			type: 'list'
+			style: 'bullet' | 'ordered' | 'checklist'
+			items: Array<{ text: string; checked?: boolean }>
+			anchors: string[]
+			authoredBy: 'ai' | 'user'
+			lockedByUser: boolean
+			revision: number
+	  }
+	| {
+			blockId: string
+			type: 'diagram'
+			syntax: 'mermaid'
+			code: string
+			caption?: string
+			anchors: string[]
+			authoredBy: 'ai' | 'user'
+			lockedByUser: boolean
+			revision: number
+	  }
+	| {
+			blockId: string
+			type: 'wireframe'
+			title: string
+			layout: WireframeNode
+			anchors: string[]
+			authoredBy: 'ai' | 'user'
+			lockedByUser: boolean
+			revision: number
+	  }
 ```
 
 > **线框图（Wireframe DSL）设计说明**：采用轻量的声明式组件树（`row` / `col` / `card` / `header` / `list` / `button` / `input`），前端即可渲染成清晰的低保真灰色线框图；落盘到 `workspace.md` 时直接序列化为 ` ```wireframe ` JSON/YAML 围栏，兼顾「可视化表达」与「v1 纯 Markdown 输出」。
@@ -110,13 +147,13 @@ type WorkspaceBlock =
 
 在每次周期性整理任务中，Daemon 向 `LlmProvider`（`workspaceOrganizer` 角色）暴露一组受控 Tool：
 
-| Tool 名称 | 权限与行为 | 关键约束 |
-| --- | --- | --- |
-| `append_timeline_node` | 当讨论进入新议题或明显时间阶段时，新增时间线节点 | 需给出简洁 `title` 与 `timeLabel` |
-| `add_block` | 向指定 `nodeId` 追加文字、列表、Mermaid 图表或线框图块 | 必须附带来源发言 `anchors`（`turnId` 列表） |
-| `update_block` | **回到此前节点修改/丰富既有块**（补充细节、纠正结论、将零散要点升级为流程图或线框图） | 校验 `lockedByUser === false` 与乐观锁 `expectedRevision`；锁定块被调用时返回明确拒绝提示，由 AI 改在旁侧新增补充块 |
-| `update_executive_summary` | 滚动刷新顶部全局总览、关键决策与实时 Action Items | 增量合并，不丢失已确认条目 |
-| `mark_turns_processed` | 标记本次已消化的转录 `turnId` 区间 | 保证断点续跑不漏句也不重复提取 |
+| Tool 名称                  | 权限与行为                                                                            | 关键约束                                                                                                            |
+| -------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `append_timeline_node`     | 当讨论进入新议题或明显时间阶段时，新增时间线节点                                      | 需给出简洁 `title` 与 `timeLabel`                                                                                   |
+| `add_block`                | 向指定 `nodeId` 追加文字、列表、Mermaid 图表或线框图块                                | 必须附带来源发言 `anchors`（`turnId` 列表）                                                                         |
+| `update_block`             | **回到此前节点修改/丰富既有块**（补充细节、纠正结论、将零散要点升级为流程图或线框图） | 校验 `lockedByUser === false` 与乐观锁 `expectedRevision`；锁定块被调用时返回明确拒绝提示，由 AI 改在旁侧新增补充块 |
+| `update_executive_summary` | 滚动刷新顶部全局总览、关键决策与实时 Action Items                                     | 增量合并，不丢失已确认条目                                                                                          |
+| `mark_turns_processed`     | 标记本次已消化的转录 `turnId` 区间                                                    | 保证断点续跑不漏句也不重复提取                                                                                      |
 
 ### 4.3 周期性调度、并发控制与 KV Cache 稳定
 
@@ -147,11 +184,13 @@ sequenceDiagram
 
 每次 Patch 提交后，Daemon 节流（例如 1s 防抖）将当前 `WorkspaceDocument` 序列化写入会议目录下的 `workspace.md`：
 
-```markdown
+````markdown
 # 全局总览
+
 本场围绕 Rosō 实时架构展开，已确定目录主权与双轨收音方案。
 
 ## 实时待办
+
 - [ ] 完成双轨音频混流验证 (@我)
 
 ---
@@ -159,6 +198,7 @@ sequenceDiagram
 ## 时间线
 
 ### 14:00 - 14:08 · 背景与产品边界 {#node-01}
+
 <!-- roso:node id=node-01 locked=false -->
 
 <!-- roso:block id=blk-01 type=list authored=ai rev=2 anchors=turn-001..turn-006 -->
@@ -170,6 +210,7 @@ sequenceDiagram
 flowchart LR
   Helper --> Daemon --> Workspace
 ```
+````
 ```
 
 ---
@@ -188,3 +229,4 @@ flowchart LR
 2. 对剩余未消化的尾部转录触发一次最终 `Workspace` 收口整理。
 3. 调用 `summarizer` 模型，融合 `context.md`（议程与人工批注）+ `workspace.md`（结构化时间线）+ 全局待办，生成面向阅读与分享的最终版 `notes.md`。
 4. 更新 `.roso/index.sqlite` 状态为 `completed`，全程保留所有 `.wav` 与 `.md` 可回溯编辑、音文跳播或换模型重跑。
+```

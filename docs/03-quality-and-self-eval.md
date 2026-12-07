@@ -8,11 +8,11 @@
 
 遵循测试金字塔，让缺陷在成本最低的一层暴露：
 
-| 测试层级 | 覆盖范围 | 隔离与约束 |
-| --- | --- | --- |
-| **L1 Unit** | • `src/shared/` 契约校验、Markdown 序列化/反序列化<br>• `src/web/viewmodels/` 纯 TS 状态机与合并逻辑（字幕并轨、Workspace Patch 应用、锁定冲突校验、周期调度状态）<br>• `src/server/` 纯业务逻辑、Provider 适配器解析与 Mock 测试<br>• `apps/macos` Go 纯逻辑单测（可选拆分为 `L1: Unit (macOS)`） | • **严禁**在 L1 中引入 DOM / `jsdom` / `@testing-library/react` 对 `.tsx` 做 `render()` 测试<br>• 禁止写 `*.coverage.test.ts` 等刷分支补丁测试<br>• 覆盖率工具用 `v8`，门槛 `statements / lines / functions >= 90%`、`branches >= 85%` |
-| **L3 Integration** | • 真实本地 Daemon（HTTP + WebSocket）<br>• `node:sqlite` FTS5 索引与临时 Vault 文件系统（`audio/*.wav`、`transcript.md`、`workspace.md`、`notes.md`）<br>• `roso` CLI 与内部自测脚本契约 | • 必须使用 `mkdtempSync` 创建临时工作区目录，端口固定用 `0` 动态分配<br>• 严禁读写用户日常配置或日常 Vault 目录 |
-| **L4 E2E** | • 单一 **Desktop Chromium** 核心冒烟旅程（3–8 个核心 spec）：工作区引导、会前创建、模拟双轨开会与 Workspace 实时更新、按需翻译切换、会后纪要生成与检索 | • 通过 `ROSO_AI_MOCK=1` 使用确定性 `MockSttProvider` + `MockLlmProvider`，严禁在 CI 中调用真实付费 AI 网关<br>• 消费 `B1` 构建产物启动隔离服务，严禁在 L4 重复 `build` |
+| 测试层级           | 覆盖范围                                                                                                                                                                                                                                                                                           | 隔离与约束                                                                                                                                                                                                                             |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **L1 Unit**        | • `src/shared/` 契约校验、Markdown 序列化/反序列化<br>• `src/web/viewmodels/` 纯 TS 状态机与合并逻辑（字幕并轨、Workspace Patch 应用、锁定冲突校验、周期调度状态）<br>• `src/server/` 纯业务逻辑、Provider 适配器解析与 Mock 测试<br>• `apps/macos` Go 纯逻辑单测（可选拆分为 `L1: Unit (macOS)`） | • **严禁**在 L1 中引入 DOM / `jsdom` / `@testing-library/react` 对 `.tsx` 做 `render()` 测试<br>• 禁止写 `*.coverage.test.ts` 等刷分支补丁测试<br>• 覆盖率工具用 `v8`，门槛 `statements / lines / functions >= 90%`、`branches >= 85%` |
+| **L3 Integration** | • 真实本地 Daemon（HTTP + WebSocket）<br>• `node:sqlite` FTS5 索引与临时 Vault 文件系统（`audio/*.wav`、`transcript.md`、`workspace.md`、`notes.md`）<br>• `roso` CLI 与内部自测脚本契约                                                                                                           | • 必须使用 `mkdtempSync` 创建临时工作区目录，端口固定用 `0` 动态分配<br>• 严禁读写用户日常配置或日常 Vault 目录                                                                                                                        |
+| **L4 E2E**         | • 单一 **Desktop Chromium** 核心冒烟旅程（3–8 个核心 spec）：工作区引导、会前创建、模拟双轨开会与 Workspace 实时更新、按需翻译切换、会后纪要生成与检索                                                                                                                                             | • 通过 `ROSO_AI_MOCK=1` 使用确定性 `MockSttProvider` + `MockLlmProvider`，严禁在 CI 中调用真实付费 AI 网关<br>• 消费 `B1` 构建产物启动隔离服务，严禁在 L4 重复 `build`                                                                 |
 
 ---
 
@@ -20,20 +20,20 @@
 
 所有 CI 检查严格归入 `system1-quality` 定义的 12 个固定槽位（使用 `nocoo/base-ci` pinned 40 位 commit SHA 的复合动作），不保留槽位外的无归属作业，受保护分支仅要求 `quality / Z1: Gate`：
 
-| 槽位 | 状态 | 执行内容与约束 |
-| --- | --- | --- |
-| **S1 Types** | `enforced` | `pnpm typecheck`（`tsc --noEmit`），仅做类型检查，不夹带构建 |
-| **S2 Lint** | `enforced` | `pnpm lint`（`biome check --error-on-warnings`），0 error / 0 warning；可按需要拆出 `S2: Lint (macOS)` 校验 Go/Swift 代码 |
-| **S3 Workflow** | `enforced` | `nocoo/base-ci/.github/actions/lint-workflows`（`actionlint` + 外部 `uses:` 40 位 SHA 钉死校验） |
-| **G1 Secrets** | `enforced` | `nocoo/base-ci/.github/actions/scan-secrets`（`gitleaks` 脱敏扫描） |
-| **G2 Dependencies** | `enforced` | `nocoo/base-ci/.github/actions/scan-dependencies` + 根目录 `osv-scanner.toml`（扫描 `pnpm-lock.yaml` 与 `apps/macos/go.sum`） |
-| **B1 Build** | `enforced` | `pnpm build`（单次构建 Web `dist/` 与 Daemon 产物，并通过 `actions/upload-artifact` 向下游传递） |
-| **L1 Unit** | `enforced` | `pnpm test:unit`（`vitest` 开启 `allowOnly: false`、`passWithNoTests: false` + `90/85` 覆盖率，排除 `views/`、`components/`、`*.tsx`、`types.ts`、barrel `index.ts`）；macOS 侧拆子作业 `L1: Unit (macOS)` |
-| **L2 Runtime** | `na` | 纯 Node.js 本地运行时，无 `workerd`/`miniflare` 等特殊绑定需求 |
-| **L3 Integration** | `enforced` | `needs: [b1-build]` 复用构建产物，执行 `pnpm test:integration`（Daemon + SQLite + Vault + CLI） |
-| **L4 E2E** | `enforced` | `needs: [b1-build]` 复用构建产物，Desktop Chromium 运行核心冒烟 spec（`ROSO_AI_MOCK=1`） |
-| **P1 Package** | `enforced` | `needs: [b1-build]` 验证打包交付物（如 CLI/Daemon 启动冒烟或容器/归档完整性检查，严禁启动浏览器） |
-| **Z1 Gate** | `enforced` | 汇总全部必需槽位及其子作业在同一 `tested-sha` 的结果，任一必需检查失败或意外跳过即阻断 |
+| 槽位                | 状态       | 执行内容与约束                                                                                                                                                                                             |
+| ------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **S1 Types**        | `enforced` | `pnpm typecheck`（`tsc --noEmit`），仅做类型检查，不夹带构建                                                                                                                                               |
+| **S2 Lint**         | `enforced` | `pnpm lint`（`biome check --error-on-warnings`），0 error / 0 warning；可按需要拆出 `S2: Lint (macOS)` 校验 Go/Swift 代码                                                                                  |
+| **S3 Workflow**     | `enforced` | `nocoo/base-ci/.github/actions/lint-workflows`（`actionlint` + 外部 `uses:` 40 位 SHA 钉死校验）                                                                                                           |
+| **G1 Secrets**      | `enforced` | `nocoo/base-ci/.github/actions/scan-secrets`（`gitleaks` 脱敏扫描）                                                                                                                                        |
+| **G2 Dependencies** | `enforced` | `nocoo/base-ci/.github/actions/scan-dependencies` + 根目录 `osv-scanner.toml`（扫描 `pnpm-lock.yaml` 与 `apps/macos/go.sum`）                                                                              |
+| **B1 Build**        | `enforced` | `pnpm build`（单次构建 Web `dist/` 与 Daemon 产物，并通过 `actions/upload-artifact` 向下游传递）                                                                                                           |
+| **L1 Unit**         | `enforced` | `pnpm test:unit`（`vitest` 开启 `allowOnly: false`、`passWithNoTests: false` + `90/85` 覆盖率，排除 `views/`、`components/`、`*.tsx`、`types.ts`、barrel `index.ts`）；macOS 侧拆子作业 `L1: Unit (macOS)` |
+| **L2 Runtime**      | `na`       | 纯 Node.js 本地运行时，无 `workerd`/`miniflare` 等特殊绑定需求                                                                                                                                             |
+| **L3 Integration**  | `enforced` | `needs: [b1-build]` 复用构建产物，执行 `pnpm test:integration`（Daemon + SQLite + Vault + CLI）                                                                                                            |
+| **L4 E2E**          | `enforced` | `needs: [b1-build]` 复用构建产物，Desktop Chromium 运行核心冒烟 spec（`ROSO_AI_MOCK=1`）                                                                                                                   |
+| **P1 Package**      | `enforced` | `needs: [b1-build]` 验证打包交付物（如 CLI/Daemon 启动冒烟或容器/归档完整性检查，严禁启动浏览器）                                                                                                          |
+| **Z1 Gate**         | `enforced` | 汇总全部必需槽位及其子作业在同一 `tested-sha` 的结果，任一必需检查失败或意外跳过即阻断                                                                                                                     |
 
 ### 本地 Git Hooks（`.githooks/`）
 
@@ -71,15 +71,16 @@ flowchart TB
 
 在 `evals/cases/` 维护一套可复现的测试会议基准集，覆盖工作与生活典型难题：
 
-| 用例类型 | 考察重点 |
-| --- | --- |
-| **技术架构评审（中文+英文术语混说）** | 热词纠偏、**AI 通过 `update_block` 回溯丰富先前方案**、自动产出 `Mermaid` 架构图与线框图 |
-| **跨国 1v1 同步（英文为主，开启译中）** | 按需实时翻译对齐、双轨物理分轨、说话人归因准确度 |
-| **多议题周会 + 突发插话打断** | 双轨同时发声不串词、议题切换时 `append_timeline_node` 分段清晰、Action Items 责任人提取 |
-| **生活/问诊/家庭决策（纯麦单轨模式）** | 单轨降级采集、非技术场景模板适应性、敏感生活事实零遗漏 |
-| **超长会议压力场（120+ 轮对话）** | 上下文滚动压缩、KV Cache 前缀稳定、Workspace Outline 膨胀控制 |
+| 用例类型                                | 考察重点                                                                                 |
+| --------------------------------------- | ---------------------------------------------------------------------------------------- |
+| **技术架构评审（中文+英文术语混说）**   | 热词纠偏、**AI 通过 `update_block` 回溯丰富先前方案**、自动产出 `Mermaid` 架构图与线框图 |
+| **跨国 1v1 同步（英文为主，开启译中）** | 按需实时翻译对齐、双轨物理分轨、说话人归因准确度                                         |
+| **多议题周会 + 突发插话打断**           | 双轨同时发声不串词、议题切换时 `append_timeline_node` 分段清晰、Action Items 责任人提取  |
+| **生活/问诊/家庭决策（纯麦单轨模式）**  | 单轨降级采集、非技术场景模板适应性、敏感生活事实零遗漏                                   |
+| **超长会议压力场（120+ 轮对话）**       | 上下文滚动压缩、KV Cache 前缀稳定、Workspace Outline 膨胀控制                            |
 
 每条用例配套：
+
 - `script.json`：按时间轴编排的 `me` / `remote` 双轨台词、刻意设置的停顿与重叠插话、用户手动标记节点以及「用户锁住某块测试不覆盖」指令。
 - `rubric.json`：期望时间线节点数区间、必含关键事实（`keyFacts`）、必检待办项（`expectedActionItems`）、期望图表/线框图类型与回改验证点（`expectedBlockUpdates`）。
 - **`scripts/eval-generate-audio.ts`**：调用可配置 TTS（或本地系统语音合成）按时间轴生成真实 `mic.wav` 与 `remote.wav` 音频文件，并输出精确到毫秒的 `ground-truth.json`（用于校验 WER/CER 与端到端延迟）。

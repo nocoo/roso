@@ -1,0 +1,23 @@
+@import "@nocoo/basalt/fonts.css";
+@import "@nocoo/basalt/styles/standalone";
+
+html,
+body,
+#root {
+	height: 100%;
+	margin: 0;
+}
+
+.roso-create-row {
+	display: flex;
+	gap: var(--basalt-space-sm, 0.5rem);
+	align-items: center;
+	padding: var(--basalt-space-md, 1rem);
+}
+
+.roso-workspace-grid {
+	display: grid;
+	grid-template-columns: 1fr 1.4fr;
+	gap: var(--basalt-space-md, 1rem);
+	margin-top: var(--basalt-space-md, 1rem);
+}
