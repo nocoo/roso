@@ -268,7 +268,7 @@ export function LiveView({
 
 			<div className="grid gap-basalt-layout md:min-h-0 md:flex-1 lg:grid-cols-[minmax(260px,1fr)_minmax(0,1.3fr)] xl:grid-cols-[minmax(260px,1fr)_minmax(340px,1.35fr)_minmax(260px,0.95fr)]">
 				<LayerCard className="md:min-h-0">
-					<LayerCard.Header divided className="min-h-14 flex-wrap items-center gap-basalt-space-sm">
+					<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
 						<LayerCard.Title className="shrink-0">实时转录</LayerCard.Title>
 						<div className="roso-capsule">
 							<span className={`roso-rec ${paused ? 'paused' : ''}`}>
@@ -318,7 +318,7 @@ export function LiveView({
 				</LayerCard>
 
 				<LayerCard className="md:min-h-0">
-					<LayerCard.Header divided className="min-h-14 items-center">
+					<LayerCard.Header divided className="h-14 shrink-0 py-0">
 						<LayerCard.Title title="workspace.md · AI 单写者">Live Workspace</LayerCard.Title>
 						<Badge tone={aiStatus.busy ? 'info' : 'neutral'}>
 							{aiStatus.busy ? <Spinner size="sm" /> : <Sparkles className="size-basalt-icon-sm" />}
@@ -345,7 +345,7 @@ export function LiveView({
 				</LayerCard>
 
 				<LayerCard className="md:min-h-0 lg:col-span-2 xl:col-span-1">
-					<LayerCard.Header divided className="min-h-14 items-center">
+					<LayerCard.Header divided className="h-14 shrink-0 py-0">
 						<LayerCard.Title>{rail === 'notes' ? '批注' : 'Copilot'}</LayerCard.Title>
 						<SegmentControl
 							aria-label="辅助面板"
