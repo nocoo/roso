@@ -1,5 +1,4 @@
 import {
-	Button,
 	Sidebar,
 	SidebarContent,
 	SidebarFooter,
@@ -9,6 +8,7 @@ import {
 	SidebarHeader,
 	SidebarInset,
 	SidebarMenu,
+	SidebarMenuAction,
 	SidebarMenuBadge,
 	SidebarMenuButton,
 	SidebarMenuItem,
@@ -33,7 +33,6 @@ const nav: Array<{ value: View; label: string; icon: typeof Library }> = [
 	{ value: 'meetings', label: '会议库', icon: Library },
 	{ value: 'live', label: '实时会议', icon: Radio },
 	{ value: 'review', label: '会后复盘', icon: Clapperboard },
-	{ value: 'settings', label: '设置', icon: Settings2 },
 ]
 
 export function App() {
@@ -121,27 +120,37 @@ export function App() {
 						</SidebarGroup>
 					</SidebarContent>
 					<SidebarFooter className="side-foot">
-						<div className="side-status">
-							<span className="status-dot ok" />
-							<span className="side-status-text">
-								<b>Helper 已连接</b>
-								<small>双轨 · 127.0.0.1:47085</small>
-							</span>
+						<div className="side-status-group">
+							<div className="side-status">
+								<span className="status-dot ok" />
+								<span className="side-status-text">
+									<b>Helper 已连接</b>
+									<small>双轨 · 127.0.0.1:47085</small>
+								</span>
+							</div>
+							<div className="side-status">
+								<span className="status-dot ok" />
+								<span className="side-status-text">
+									<b>Daemon 运行中</b>
+									<small>127.0.0.1:37083</small>
+								</span>
+							</div>
 						</div>
-						<div className="side-status">
-							<span className="status-dot ok" />
-							<span className="side-status-text">
-								<b>Daemon 运行中</b>
-								<small>127.0.0.1:37083</small>
-							</span>
-						</div>
-						<Button
-							size="sm"
-							className="theme-toggle"
-							icon={theme === 'dark' ? <Sun /> : <Moon />}
-							aria-label={theme === 'dark' ? '切换到浅色' : '切换到深色'}
-							onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
-						/>
+						<SidebarMenu>
+							<SidebarMenuItem>
+								<SidebarMenuButton value="settings" tooltip="设置">
+									<Settings2 strokeWidth={1.75} />
+									<span>设置</span>
+								</SidebarMenuButton>
+								<SidebarMenuAction
+									aria-label={theme === 'dark' ? '切换到浅色' : '切换到深色'}
+									title={theme === 'dark' ? '切换到浅色' : '切换到深色'}
+									onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+								>
+									{theme === 'dark' ? <Sun strokeWidth={1.75} /> : <Moon strokeWidth={1.75} />}
+								</SidebarMenuAction>
+							</SidebarMenuItem>
+						</SidebarMenu>
 					</SidebarFooter>
 				</Sidebar>
 				<SidebarInset className="stage">

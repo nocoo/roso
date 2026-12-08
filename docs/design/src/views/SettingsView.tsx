@@ -94,20 +94,20 @@ export function SettingsView({
 					</Button>,
 				]}
 			/>
-			<div className="settings-grid">
-				<nav className="settings-nav" aria-label="设置分区">
-					{sections.map((section) => (
-						<button
-							key={section.id}
-							type="button"
-							className={active === section.id ? 'active' : ''}
-							onClick={() => jump(section.id)}
-						>
-							{section.label}
-						</button>
-					))}
-				</nav>
-				<Panel className="settings-panel">
+			<Panel className="settings-panel">
+				<div className="settings-body">
+					<nav className="settings-nav" aria-label="设置分区">
+						{sections.map((section) => (
+							<button
+								key={section.id}
+								type="button"
+								className={active === section.id ? 'active' : ''}
+								onClick={() => jump(section.id)}
+							>
+								{section.label}
+							</button>
+						))}
+					</nav>
 					<div
 						className="scroll settings-scroll"
 						onScroll={(event) => {
@@ -344,8 +344,8 @@ export function SettingsView({
 							</Row>
 						</section>
 					</div>
-				</Panel>
-			</div>
+				</div>
+			</Panel>
 		</div>
 	)
 }
