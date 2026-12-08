@@ -636,6 +636,79 @@ blockquote {
 	width: 280px;
 }
 
+.editable-title {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+	padding-inline: 6px;
+}
+
+.editable-title-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	max-width: 440px;
+	padding: 1px 6px;
+	margin-inline-start: -6px;
+	border: 0;
+	border-radius: 8px;
+	background: none;
+	color: var(--ink);
+	font-size: 14px;
+	font-weight: 600;
+	text-align: left;
+	cursor: pointer;
+	transition: background-color 140ms ease;
+}
+
+.editable-title-btn:hover {
+	background: var(--well-2);
+}
+
+.editable-title-btn svg {
+	flex: none;
+	width: 13px;
+	height: 13px;
+	color: var(--ink-3);
+	opacity: 0.7;
+	transition:
+		opacity 140ms ease,
+		color 140ms ease;
+}
+
+.editable-title-btn:hover svg {
+	color: var(--accent-ink);
+	opacity: 1;
+}
+
+.editable-title-text {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.editable-title-sub {
+	color: var(--ink-3);
+	font-size: 11px;
+	line-height: 1.3;
+}
+
+.title-edit-form {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+
+.title-edit-form .lg-input {
+	width: 300px;
+	max-width: 42vw;
+}
+
+.title-edit-form.compact .lg-input {
+	width: 210px;
+}
+
 /* Live */
 
 .live,

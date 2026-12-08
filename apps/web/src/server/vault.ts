@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type {
@@ -17,6 +17,7 @@ import type {
 } from '../shared/types.ts'
 import { LIFE_SCENES } from '../shared/types.ts'
 import {
+	formatDefaultMeetingTitle,
 	parseGlossaryMarkdown,
 	serializeContextToMarkdown,
 	serializeGlossaryMarkdown,
@@ -36,7 +37,7 @@ const DEFAULT_GLOSSARY = [
 ]
 
 export interface CreateMeetingInput {
-	title: string
+	title?: string
 	scene?: MeetingScene
 	mode?: RecordingMode
 	parentMeetingId?: string
@@ -171,10 +172,10 @@ export class WorkspaceVault {
 	}
 
 	createMeeting(input: CreateMeetingInput): MeetingDetail {
-		const title = input.title.trim() || '未命名会议'
+		const now = new Date()
+		const title = input.title?.trim() || formatDefaultMeetingTitle(now)
 		const scene: MeetingScene = input.scene ?? '技术评审'
 		const mode: RecordingMode = input.mode ?? 'dual'
-		const now = new Date()
 		const iso = now.toISOString()
 		const id = `mtg-${now.getTime().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
 		const dirName = `${formatDirStamp(now)}_${slugifyTitle(title)}_${id.slice(-4)}`
@@ -470,6 +471,68 @@ export class WorkspaceVault {
 			return summary
 		}
 		return null
+	}
+
+	updateMeetingTitle(id: string, title: string): MeetingSummary | null {
+		const clean = title.trim().slice(0, 120)
+		if (!clean) return null
+		const detail = this.getMeeting(id)
+		if (!detail) return null
+
+		const updatedAt = new Date().toISOString()
+		this.db
+			.prepare('UPDATE meetings SET title = ?, updated_at = ? WHERE id = ?')
+			.run(clean, updatedAt, id)
+
+		const updated = this.getMeeting(id)
+		if (!updated) return null
+
+		const dir = this.meetingDir(updated.dirName)
+		const {
+			turns: _t,
+			workspace: _w,
+			annotations: _a,
+			notes: _n,
+			pluginRuns: _p,
+			hasAudio: _h,
+			...summary
+		} = updated
+		writeFileSync(join(dir, 'meta.json'), `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
+		writeFileSync(
+			join(dir, 'context.md'),
+			serializeContextToMarkdown({
+				title: updated.title,
+				scene: updated.scene,
+				agenda: updated.agenda,
+				parentTitle: updated.parentTitle,
+				annotations: updated.annotations,
+			}),
+			'utf8',
+		)
+		writeFileSync(
+			join(dir, 'transcript.md'),
+			serializeTranscriptToMarkdown(updated.title, updated.turns),
+			'utf8',
+		)
+		writeFileSync(
+			join(dir, 'notes.md'),
+			serializeNotesToMarkdown(updated.title, updated.notes),
+			'utf8',
+		)
+		this.refreshFtsForMeeting(id)
+		return summary
+	}
+
+	deleteMeeting(id: string): boolean {
+		const detail = this.getMeeting(id)
+		if (!detail) return false
+
+		this.db.prepare('DELETE FROM transcript_turns WHERE meeting_id = ?').run(id)
+		this.db.prepare('DELETE FROM annotations WHERE meeting_id = ?').run(id)
+		this.db.prepare('DELETE FROM meetings_fts WHERE meeting_id = ?').run(id)
+		this.db.prepare('DELETE FROM meetings WHERE id = ?').run(id)
+		rmSync(this.meetingDir(detail.dirName), { recursive: true, force: true })
+		return true
 	}
 
 	appendOrUpdateTurn(meetingId: string, turn: TranscriptTurn): TranscriptTurn[] {

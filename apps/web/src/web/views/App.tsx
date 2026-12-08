@@ -158,6 +158,7 @@ export function App() {
 							onSelectMeeting={vm.selectMeeting}
 							onOpenView={vm.setView}
 							onCreateAndStart={vm.createAndStartMeeting}
+							onRenameMeeting={vm.renameMeeting}
 							onRunPlugin={vm.runPlugin}
 							onReveal={vm.revealArtifact}
 							notify={notify}
@@ -176,6 +177,7 @@ export function App() {
 							busyAction={vm.busyAction}
 							onPauseOrResume={vm.pauseOrResumeLive}
 							onEnd={vm.endLiveMeeting}
+							onDiscard={vm.discardLiveMeeting}
 							onUpdateTranslation={vm.updateMeetingTranslation}
 							onToggleAction={vm.toggleAction}
 							onSubmitAnnotation={vm.submitAnnotation}
@@ -194,6 +196,7 @@ export function App() {
 							busyAction={vm.busyAction}
 							onToggleAction={vm.toggleAction}
 							onSubmitAnnotation={vm.submitAnnotation}
+							onRenameMeeting={vm.renameMeeting}
 							onRunPlugin={vm.runPlugin}
 							onReveal={vm.revealArtifact}
 							onCreateFollowUp={vm.createAndStartMeeting}

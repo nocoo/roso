@@ -26,7 +26,7 @@ import { WorkspaceVault } from './vault.ts'
 const BUILTIN_PLUGINS_DIR = fileURLToPath(new URL('../../plugins', import.meta.url))
 
 const CreateMeetingSchema = z.object({
-	title: z.string().min(1).max(200),
+	title: z.string().max(200).optional(),
 	scene: z.enum(MEETING_SCENES as unknown as [MeetingScene, ...MeetingScene[]]).optional(),
 	mode: z.enum(['dual', 'mic']).optional(),
 	parentMeetingId: z.string().max(120).optional(),
@@ -38,6 +38,10 @@ const CreateMeetingSchema = z.object({
 			scope: z.enum(['remote', 'all', 'auto']).optional(),
 		})
 		.optional(),
+})
+
+const UpdateMeetingSchema = z.object({
+	title: z.string().trim().min(1).max(200),
 })
 
 const AnnotationInputSchema = z.object({
@@ -429,11 +433,29 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				sendJson(res, 200, { meeting: detail })
 				return
 			}
+			if (method === 'PATCH' && meetingMatch?.[1]) {
+				const id = decodeURIComponent(meetingMatch[1])
+				const parsed = UpdateMeetingSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_MEETING_UPDATE', issues: parsed.error.issues })
+					return
+				}
+				const meeting = orchestrator.renameMeeting(id, parsed.data.title)
+				sendJson(res, 200, { meeting })
+				return
+			}
 
-			const lifecycleMatch = path.match(/^\/api\/meetings\/([^/]+)\/(start|pause|resume|end)$/)
+			const lifecycleMatch = path.match(
+				/^\/api\/meetings\/([^/]+)\/(start|pause|resume|end|discard)$/,
+			)
 			if (method === 'POST' && lifecycleMatch?.[1] && lifecycleMatch[2]) {
 				const id = decodeURIComponent(lifecycleMatch[1])
 				const action = lifecycleMatch[2]
+				if (action === 'discard') {
+					await orchestrator.discardMeeting(id)
+					sendJson(res, 200, { ok: true, meetingId: id })
+					return
+				}
 				const meeting =
 					action === 'start'
 						? await orchestrator.startMeeting(id)
@@ -603,7 +625,10 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					? 404
 					: message.includes('traversal') || message.includes('disabled')
 						? 403
-						: message.includes('sealed') || message.includes('SyntaxError')
+						: message.includes('sealed') ||
+								message.includes('SyntaxError') ||
+								message.includes('after completion') ||
+								message.includes('cannot be empty')
 							? 400
 							: 500
 			sendJson(res, status, { error: message })

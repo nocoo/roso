@@ -86,11 +86,11 @@ describe('MeetingOrchestrator', () => {
 			})
 
 			const created = vault.createMeeting({
-				title: '双轨架构评审',
 				scene: '技术评审',
 				mode: 'dual',
 				agenda: '验证 app.sqlite 与 MAI 双擎',
 			})
+			assert.match(created.title, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} 会议$/)
 
 			await orch.startMeeting(created.id)
 			assert.equal(orch.isRecording(created.id), true)
@@ -101,8 +101,10 @@ describe('MeetingOrchestrator', () => {
 				orch.ingestPcmFrame(created.id, 'remote', frame)
 			}
 
-			// Wait for async workspace tick
+			// Wait for async workspace tick -> Roso auto-updates live title
 			await new Promise((r) => setTimeout(r, 80))
+			assert.equal(vault.getMeeting(created.id)?.title, 'SQLite 双库与 MAI 双擎评审')
+			assert.throws(() => orch.renameMeeting(created.id, '提前改名'), /after completion/)
 
 			orch.setTranslation(created.id, { enabled: true, targetLang: 'zh', scope: 'remote' })
 			orch.setTranslation(created.id, { enabled: true, targetLang: 'en', scope: 'all' })
@@ -157,6 +159,21 @@ describe('MeetingOrchestrator', () => {
 
 			const completed = await orch.endMeeting(created.id)
 			assert.equal(completed.status, 'completed')
+			assert.equal(completed.title, 'Rosō 双库存储与双擎转录评审定稿')
+			assert.throws(() => orch.renameMeeting(created.id, '   '), /cannot be empty/)
+			const renamed = orch.renameMeeting(created.id, '哥手动确认的最终标题')
+			assert.equal(renamed.title, '哥手动确认的最终标题')
+			await assert.rejects(() => orch.discardMeeting(created.id), /sealed/)
+
+			// Verify discarding a live recording deletes meeting & files cleanly
+			const toDiscard = vault.createMeeting({ scene: '1v1', mode: 'mic' })
+			await orch.startMeeting(toDiscard.id)
+			orch.ingestPcmFrame(toDiscard.id, 'mic', frame)
+			await orch.discardMeeting(toDiscard.id)
+			assert.equal(vault.getMeeting(toDiscard.id), null)
+			assert.ok(events.some((e) => e.type === 'meeting_deleted' && e.meetingId === toDiscard.id))
+			await assert.rejects(() => orch.discardMeeting('missing'), /not found/)
+			assert.throws(() => orch.renameMeeting('missing', 'X'), /not found/)
 			assert.equal(completed.hasAudio.mic, true)
 			assert.equal(completed.hasAudio.remote, true)
 			assert.ok(completed.notes.overview.length > 0)

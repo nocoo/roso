@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import type { WorkspaceDocument } from './types.ts'
 import {
 	formatClock,
+	formatDefaultMeetingTitle,
 	formatDuration,
 	parseGlossaryMarkdown,
 	serializeContextToMarkdown,
@@ -16,6 +17,7 @@ describe('workspaceMarkdown serializers', () => {
 	it('formats clocks, durations, and glossary markdown cleanly', () => {
 		assert.equal(formatClock(125), '00:02:05')
 		assert.equal(formatClock(-5), '00:00:00')
+		assert.equal(formatDefaultMeetingTitle(new Date(2026, 11, 8, 10, 52)), '2026-12-08 10:52 会议')
 		assert.equal(formatDuration(0), '0 分钟')
 		assert.equal(formatDuration(180), '3 分钟')
 

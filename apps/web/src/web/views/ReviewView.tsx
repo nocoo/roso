@@ -2,6 +2,7 @@ import {
 	Button,
 	Checkbox,
 	Glass,
+	Input,
 	Menu,
 	SegmentedControl,
 	Slider,
@@ -10,13 +11,16 @@ import {
 } from 'glisse'
 import {
 	BookPlus,
+	Check,
 	Mail,
 	MessageSquarePlus,
 	MoreHorizontal,
 	Pause,
+	Pencil,
 	Play,
 	Plus,
 	Presentation,
+	X,
 } from 'lucide-react'
 import { useRef, useState } from 'react'
 import type {
@@ -50,6 +54,7 @@ export function ReviewView({
 	busyAction,
 	onToggleAction,
 	onSubmitAnnotation,
+	onRenameMeeting,
 	onRunPlugin,
 	onReveal,
 	onCreateFollowUp,
@@ -69,6 +74,7 @@ export function ReviewView({
 		quote: string
 		note: string
 	}) => Promise<unknown>
+	onRenameMeeting: (meetingId: string, title: string) => Promise<MeetingDetail>
 	onRunPlugin: (input: {
 		pluginId: string
 		commandId: string
@@ -77,7 +83,7 @@ export function ReviewView({
 		inputs?: Record<string, unknown>
 	}) => Promise<PluginRunRecord>
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
-	onCreateFollowUp: (input: CreateMeetingFormInput) => Promise<unknown>
+	onCreateFollowUp: (input: CreateMeetingFormInput) => Promise<MeetingDetail>
 	onOpenView: (view: AppViewTab) => void
 	notify: (text: string) => void
 }) {
@@ -87,6 +93,8 @@ export function ReviewView({
 	const [audioTrack, setAudioTrack] = useState<AudioTrack>('mic')
 	const [runningPlugin, setRunningPlugin] = useState<'pptx-deck' | 'weekly-report' | null>(null)
 	const [creatingFollowUp, setCreatingFollowUp] = useState(false)
+	const [editingTitleForId, setEditingTitleForId] = useState<string | null>(null)
+	const [titleDraft, setTitleDraft] = useState('')
 	const audioRef = useRef<HTMLAudioElement>(null)
 	const composer = useSelectionComposer('notes')
 
@@ -161,11 +169,75 @@ export function ReviewView({
 				aria-label="复盘"
 				className="page-bar"
 				items={[
-					<ToolbarTitle
-						key="t"
-						title={meeting.title}
-						subtitle={`${new Date(meeting.createdAt).toLocaleDateString('zh-CN')} · ${meeting.scene} · ${meeting.status === 'completed' ? '已完成' : '进行中'}`}
-					/>,
+					meeting.status === 'completed' ? (
+						editingTitleForId === meeting.id ? (
+							<form
+								key="t"
+								className="title-edit-form"
+								onSubmit={(event) => {
+									event.preventDefault()
+									const clean = titleDraft.trim()
+									if (!clean) return
+									void onRenameMeeting(meeting.id, clean).then(() => {
+										setEditingTitleForId(null)
+										notify('会议标题已更新')
+									})
+								}}
+							>
+								<Input
+									aria-label="编辑会议标题"
+									value={titleDraft}
+									onValueChange={setTitleDraft}
+									onKeyDown={(event) => {
+										if (event.key === 'Escape') {
+											setEditingTitleForId(null)
+											setTitleDraft(meeting.title)
+										}
+									}}
+								/>
+								<Button
+									variant="filled"
+									icon={<Check />}
+									aria-label="保存标题"
+									type="submit"
+									disabled={!titleDraft.trim()}
+								/>
+								<Button
+									icon={<X />}
+									aria-label="取消编辑标题"
+									onClick={() => {
+										setEditingTitleForId(null)
+										setTitleDraft(meeting.title)
+									}}
+								/>
+							</form>
+						) : (
+							<div key="t" className="editable-title">
+								<button
+									type="button"
+									className="editable-title-btn"
+									aria-label="修改会议标题"
+									title="点击修改会议标题"
+									onClick={() => {
+										setTitleDraft(meeting.title)
+										setEditingTitleForId(meeting.id)
+									}}
+								>
+									<span className="editable-title-text">{meeting.title}</span>
+									<Pencil strokeWidth={1.75} />
+								</button>
+								<span className="editable-title-sub">
+									{`${new Date(meeting.createdAt).toLocaleDateString('zh-CN')} · ${meeting.scene} · 已完成`}
+								</span>
+							</div>
+						)
+					) : (
+						<ToolbarTitle
+							key="t"
+							title={meeting.title}
+							subtitle={`${new Date(meeting.createdAt).toLocaleDateString('zh-CN')} · ${meeting.scene} · 进行中`}
+						/>
+					),
 					'spacer',
 					<SegmentedControl
 						key="tab"
@@ -524,9 +596,9 @@ export function ReviewView({
 				helperReachable={helperReachable}
 				loading={busyAction}
 				onStart={async (form) => {
-					await onCreateFollowUp(form)
+					const started = await onCreateFollowUp(form)
 					setCreatingFollowUp(false)
-					notify(`已开启关联会议 · ${form.title}`)
+					notify(`已开启关联会议 · ${started.title}`)
 				}}
 			/>
 		</div>

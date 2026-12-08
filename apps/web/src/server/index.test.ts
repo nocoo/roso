@@ -172,6 +172,42 @@ describe('Daemon HTTP & WS contract', () => {
 		})
 		assert.equal(endRes.status, 200)
 
+		// Rename completed meeting via PATCH, and test default start-time + discard flow
+		const renameRes = await fetch(`${baseUrl}/api/meetings/${created.id}`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ title: 'Integration 定稿标题' }),
+		})
+		assert.equal(renameRes.status, 200)
+		assert.equal(
+			((await renameRes.json()) as { meeting: { title: string } }).meeting.title,
+			'Integration 定稿标题',
+		)
+
+		const tempRes = await fetch(`${baseUrl}/api/meetings`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ scene: '1v1', mode: 'mic' }),
+		})
+		assert.equal(tempRes.status, 201)
+		const { meeting: tempMeeting } = (await tempRes.json()) as {
+			meeting: { id: string; title: string }
+		}
+		assert.match(tempMeeting.title, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} 会议$/)
+		await fetch(`${baseUrl}/api/meetings/${tempMeeting.id}/start`, { method: 'POST' })
+		const earlyRename = await fetch(`${baseUrl}/api/meetings/${tempMeeting.id}`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ title: '不允许中途手改' }),
+		})
+		assert.equal(earlyRename.status, 400)
+		const discardRes = await fetch(`${baseUrl}/api/meetings/${tempMeeting.id}/discard`, {
+			method: 'POST',
+		})
+		assert.equal(discardRes.status, 200)
+		const afterDiscard = await fetch(`${baseUrl}/api/meetings/${tempMeeting.id}`)
+		assert.equal(afterDiscard.status, 404)
+
 		// 5. Audio HTTP Range streaming
 		const audioRangeRes = await fetch(`${baseUrl}/api/meetings/${created.id}/audio/mic`, {
 			headers: { Range: 'bytes=0-43' },

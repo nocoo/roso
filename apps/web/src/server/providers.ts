@@ -747,6 +747,7 @@ export class MockLlmProvider implements LlmProvider {
 		}
 		if (options.systemPrompt.includes('JSON')) {
 			return JSON.stringify({
+				title: 'Rosō 双库存储与双擎转录评审定稿',
 				overview: '会议围绕 Rosō 双库存储、无密钥 MAI 双擎与多语言插件架构达成一致。',
 				decisions: [
 					'配置写入 ~/.roso/app.sqlite（0600），.env 仅作默认种子',
@@ -857,6 +858,14 @@ export class MockLlmProvider implements LlmProvider {
 			await options.executeTool(resolveCall)
 			return { text: '已处理用户批注', toolCalls: calls }
 		}
+
+		const titleCall: LlmToolCall = {
+			id: 'tc-title',
+			name: 'update_meeting_title',
+			arguments: { title: 'SQLite 双库与 MAI 双擎评审' },
+		}
+		calls.push(titleCall)
+		await options.executeTool(titleCall)
 
 		const nodeCall: LlmToolCall = {
 			id: 'tc-node',

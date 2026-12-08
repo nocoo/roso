@@ -311,6 +311,7 @@ export function reduceLiveWsEvent(
 				state.activeDetail?.id === event.meeting.id
 					? {
 							...state.activeDetail,
+							title: event.meeting.title,
 							status: event.meeting.status,
 							durationSec: event.meeting.durationSec,
 							translation: event.meeting.translation,
@@ -326,6 +327,29 @@ export function reduceLiveWsEvent(
 				meetings: nextMeetings,
 				activeDetail: nextDetail,
 				...(clearInterim ? { interimByTrack: {}, interimChunksByTrack: {} } : {}),
+			}
+		}
+		case 'meeting_deleted': {
+			const nextMeetings = state.meetings.filter((m) => m.id !== event.meetingId)
+			const removedActive = state.activeMeetingId === event.meetingId
+			if (!removedActive) {
+				return {
+					...state,
+					meetings: nextMeetings,
+				}
+			}
+			return {
+				...state,
+				meetings: nextMeetings,
+				activeMeetingId: nextMeetings[0]?.id ?? null,
+				activeDetail: null,
+				interimByTrack: {},
+				interimChunksByTrack: {},
+				recentCommittedTurnIds: [],
+				activeView:
+					state.activeView === 'live' || state.activeView === 'review'
+						? 'meetings'
+						: state.activeView,
 			}
 		}
 		case 'notes_updated': {

@@ -346,6 +346,10 @@ export type LiveWsEvent =
 			meeting: MeetingSummary
 	  }
 	| {
+			type: 'meeting_deleted'
+			meetingId: string
+	  }
+	| {
 			type: 'notes_updated'
 			meetingId: string
 			notes: PostMeetingNotes

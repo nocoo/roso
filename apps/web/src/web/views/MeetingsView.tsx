@@ -11,16 +11,18 @@ import {
 	Toolbar,
 	ToolbarTitle,
 } from 'glisse'
-import { ArrowRight, AudioLines, Layers, Plus, Radio, X } from 'lucide-react'
+import { ArrowRight, AudioLines, Check, Layers, Pencil, Plus, Radio, X } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import {
 	MEETING_SCENES,
+	type MeetingDetail,
 	type MeetingScene,
 	type MeetingSummary,
 	type PluginRunRecord,
 	type PluginScope,
 	type RecordingMode,
 } from '../../shared/types.ts'
+import { formatDefaultMeetingTitle } from '../../shared/workspaceMarkdown.ts'
 import { PluginRunModal } from '../components/PluginWidgets.tsx'
 import { Chip, FieldSelect, Meter, Panel } from '../components/ui.tsx'
 import {
@@ -70,6 +72,7 @@ export function MeetingsView({
 	onSelectMeeting,
 	onOpenView,
 	onCreateAndStart,
+	onRenameMeeting,
 	onRunPlugin,
 	onReveal,
 	notify,
@@ -81,7 +84,8 @@ export function MeetingsView({
 	busyAction: boolean
 	onSelectMeeting: (id: string, switchView?: AppViewTab) => Promise<void>
 	onOpenView: (view: AppViewTab) => void
-	onCreateAndStart: (input: CreateMeetingFormInput) => Promise<unknown>
+	onCreateAndStart: (input: CreateMeetingFormInput) => Promise<MeetingDetail>
+	onRenameMeeting: (id: string, title: string) => Promise<MeetingDetail>
 	onRunPlugin: (input: {
 		pluginId: string
 		commandId: string
@@ -98,6 +102,8 @@ export function MeetingsView({
 	const [creating, setCreating] = useState(false)
 	const [presetParentId, setPresetParentId] = useState<string | undefined>(undefined)
 	const [runningPlugin, setRunningPlugin] = useState<'pptx-deck' | 'weekly-report' | null>(null)
+	const [editingTitleId, setEditingTitleId] = useState<string | null>(null)
+	const [titleDraft, setTitleDraft] = useState('')
 
 	const visible = useMemo(
 		() => filterMeetingsForView(meetings, { query, filter }),
@@ -219,8 +225,66 @@ export function MeetingsView({
 				{active ? (
 					<Panel
 						className="detail-panel"
-						title={active.title}
-						meta={`${formatClockHm(active.createdAt)} · ${active.scene} · ${active.mode === 'dual' ? '双轨' : '纯麦'} · ${active.languages}`}
+						title={
+							editingTitleId === active.id ? (
+								<form
+									className="title-edit-form compact"
+									onSubmit={(event) => {
+										event.preventDefault()
+										const clean = titleDraft.trim()
+										if (!clean) return
+										void onRenameMeeting(active.id, clean).then(() => {
+											setEditingTitleId(null)
+											notify('会议标题已更新')
+										})
+									}}
+								>
+									<Input
+										size="sm"
+										aria-label="编辑会议标题"
+										value={titleDraft}
+										onValueChange={setTitleDraft}
+										onKeyDown={(event) => {
+											if (event.key === 'Escape') setEditingTitleId(null)
+										}}
+									/>
+									<Button
+										size="sm"
+										variant="filled"
+										icon={<Check />}
+										aria-label="保存标题"
+										type="submit"
+										disabled={!titleDraft.trim()}
+									/>
+									<Button
+										size="sm"
+										icon={<X />}
+										aria-label="取消编辑标题"
+										onClick={() => setEditingTitleId(null)}
+									/>
+								</form>
+							) : (
+								active.title
+							)
+						}
+						meta={
+							editingTitleId === active.id
+								? undefined
+								: `${formatClockHm(active.createdAt)} · ${active.scene} · ${active.mode === 'dual' ? '双轨' : '纯麦'} · ${active.languages}`
+						}
+						actions={
+							active.status === 'completed' && editingTitleId !== active.id ? (
+								<Button
+									size="sm"
+									icon={<Pencil />}
+									aria-label="修改会议标题"
+									onClick={() => {
+										setTitleDraft(active.title)
+										setEditingTitleId(active.id)
+									}}
+								/>
+							) : undefined
+						}
 					>
 						<div className="scroll detail">
 							{active.parentTitle ? (
@@ -304,9 +368,9 @@ export function MeetingsView({
 				helperReachable={helperReachable}
 				loading={busyAction}
 				onStart={async (form) => {
-					await onCreateAndStart(form)
+					const started = await onCreateAndStart(form)
 					setCreating(false)
-					notify(`已开始录制 · ${form.title}`)
+					notify(`已开始录制 · ${started.title}`)
 				}}
 			/>
 
@@ -345,17 +409,19 @@ export function NewMeetingModal({
 	loading: boolean
 	onStart: (input: CreateMeetingFormInput) => Promise<void>
 }) {
-	const [title, setTitle] = useState('Rosō 架构与双轨转录评审')
+	const [title, setTitle] = useState('')
+	const [defaultTitlePreview, setDefaultTitlePreview] = useState(() => formatDefaultMeetingTitle())
 	const [scene, setScene] = useState<MeetingScene>('技术评审')
 	const [parentMeetingId, setParentMeetingId] = useState<string>('')
 	const [mode, setMode] = useState<RecordingMode>('dual')
 	const [translate, setTranslate] = useState(false)
-	const [agenda, setAgenda] = useState(
-		'1. 双 SQLite 存储与目录契约\n2. 无密钥 Entra ID 双擎转录\n3. 多语言插件机制',
-	)
+	const [agenda, setAgenda] = useState('')
 
 	useEffect(() => {
 		if (open) {
+			setTitle('')
+			setAgenda('')
+			setDefaultTitlePreview(formatDefaultMeetingTitle())
 			setParentMeetingId(presetParentId ?? '')
 		}
 	}, [open, presetParentId])
@@ -370,7 +436,12 @@ export function NewMeetingModal({
 				<div className="form">
 					<div className="form-row">
 						<span className="label">标题</span>
-						<Input aria-label="标题" value={title} onValueChange={setTitle} />
+						<Input
+							aria-label="标题"
+							placeholder={`默认 ${defaultTitlePreview} · 会中 Roso 自动更新`}
+							value={title}
+							onValueChange={setTitle}
+						/>
 					</div>
 					<div className="form-row">
 						<span className="label">场景模板</span>
@@ -418,6 +489,7 @@ export function NewMeetingModal({
 							aria-label="议程"
 							className="agenda"
 							rows={4}
+							placeholder="可选 · 填写会前议程或背景要点"
 							value={agenda}
 							onChange={(e) => setAgenda(e.target.value)}
 						/>

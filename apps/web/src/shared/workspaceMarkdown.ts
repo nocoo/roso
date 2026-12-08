@@ -6,6 +6,11 @@ import type {
 	WorkspaceDocument,
 } from './types.ts'
 
+export function formatDefaultMeetingTitle(date = new Date()): string {
+	const pad = (n: number) => String(n).padStart(2, '0')
+	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())} 会议`
+}
+
 export function formatClock(totalSeconds: number): string {
 	const safe = Math.max(0, Math.floor(totalSeconds))
 	const h = Math.floor(safe / 3600)

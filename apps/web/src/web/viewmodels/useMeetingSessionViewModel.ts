@@ -157,7 +157,7 @@ export function useMeetingSessionViewModel() {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
-					title: input.title.trim() || '未命名会议',
+					...(input.title.trim() ? { title: input.title.trim() } : {}),
 					scene: input.scene,
 					mode: input.mode,
 					parentMeetingId: input.parentMeetingId || undefined,
@@ -204,6 +204,33 @@ export function useMeetingSessionViewModel() {
 		} finally {
 			setBusyAction(false)
 		}
+	}, [])
+
+	const discardLiveMeeting = useCallback(async (meetingId: string) => {
+		setBusyAction(true)
+		try {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/discard`, {
+				method: 'POST',
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			setState((prev) => reduceLiveWsEvent(prev, { type: 'meeting_deleted', meetingId }))
+		} finally {
+			setBusyAction(false)
+		}
+	}, [])
+
+	const renameMeeting = useCallback(async (meetingId: string, title: string) => {
+		const clean = title.trim()
+		if (!clean) throw new Error('标题不能为空')
+		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ title: clean }),
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+		setState((prev) => hydrateMeetingDetail(prev, meeting))
+		return meeting
 	}, [])
 
 	const updateMeetingTranslation = useCallback(
@@ -387,6 +414,8 @@ export function useMeetingSessionViewModel() {
 		createAndStartMeeting,
 		pauseOrResumeLive,
 		endLiveMeeting,
+		discardLiveMeeting,
+		renameMeeting,
 		updateMeetingTranslation,
 		toggleAction,
 		submitAnnotation,

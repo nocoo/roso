@@ -187,6 +187,18 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 				final: true,
 			})
 			assert.equal(vault.getMeeting(child.id)?.languages, 'English')
+
+			// Default start-time title, title updates across disk+FTS, and delete cleanup
+			const untitled = vault.createMeeting({ scene: '周会' })
+			assert.match(untitled.title, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} 会议$/)
+			assert.equal(vault.updateMeetingTitle(untitled.id, '   '), null)
+			assert.equal(vault.updateMeetingTitle('missing-id', '新标题'), null)
+			const renamed = vault.updateMeetingTitle(untitled.id, '动态重命名周会')
+			assert.equal(renamed?.title, '动态重命名周会')
+			assert.equal(vault.listMeetings({ query: '动态重命名周会' }).length, 1)
+			assert.equal(vault.deleteMeeting('missing-id'), false)
+			assert.equal(vault.deleteMeeting(untitled.id), true)
+			assert.equal(vault.getMeeting(untitled.id), null)
 		} finally {
 			vault.close()
 		}

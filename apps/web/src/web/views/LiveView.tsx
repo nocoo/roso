@@ -73,6 +73,7 @@ export function LiveView({
 	busyAction,
 	onPauseOrResume,
 	onEnd,
+	onDiscard,
 	onUpdateTranslation,
 	onToggleAction,
 	onSubmitAnnotation,
@@ -96,6 +97,7 @@ export function LiveView({
 	busyAction: boolean
 	onPauseOrResume: (id: string, status: string) => Promise<unknown>
 	onEnd: (id: string) => Promise<unknown>
+	onDiscard: (id: string) => Promise<void>
 	onUpdateTranslation: (id: string, patch: Partial<TranslationSettings>) => Promise<void>
 	onToggleAction: (meetingId: string, actionId: string) => Promise<void>
 	onSubmitAnnotation: (input: {
@@ -388,23 +390,34 @@ export function LiveView({
 				open={confirmEnd}
 				onOpenChange={setConfirmEnd}
 				title="结束这场会议？"
-				description="将封口双轨音频、校准说话人并生成终版 notes.md。结束后不能续录，继续讨论请新建关联会议。"
+				description="选择「结束并成稿」将封口双轨音频、生成终版 notes.md 并自动定稿会议标题；也可以选择「放弃录制」，直接丢弃本次录音与记录。"
 				actions={
 					<>
-						<Button onClick={() => setConfirmEnd(false)}>继续开会</Button>
 						<Button
-							destructive
 							variant="filled"
 							loading={busyAction}
 							onClick={() => {
 								setConfirmEnd(false)
 								void onEnd(meeting.id).then(() => {
-									notify('会议已结束 · 音频已封存，notes.md 已生成')
+									notify('会议已结束 · 音频已封存，notes.md 与终版标题已生成')
 								})
 							}}
 						>
 							结束并成稿
 						</Button>
+						<Button
+							destructive
+							loading={busyAction}
+							onClick={() => {
+								setConfirmEnd(false)
+								void onDiscard(meeting.id).then(() => {
+									notify('已放弃本次录制，未保存音频与纪要')
+								})
+							}}
+						>
+							放弃录制
+						</Button>
+						<Button onClick={() => setConfirmEnd(false)}>继续开会</Button>
 					</>
 				}
 			/>

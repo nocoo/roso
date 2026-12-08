@@ -7,15 +7,26 @@ test('completes full Glissé meeting lifecycle: create, live transcript & worksp
 	await expect(page.getByText('Daemon 运行中')).toBeVisible()
 	await expect(page.getByRole('button', { name: '新建会议' })).toBeVisible()
 
-	// 1. Create and start a dual-track meeting
+	// 0. Start a meeting with default start-time title, then discard recording via end dialog
 	await page.getByRole('button', { name: '新建会议' }).click()
-	await page.getByLabel('标题').fill('E2E Glissé 双轨架构评审')
+	await page.getByRole('button', { name: '开始录制' }).click()
+	await expect(page.getByText(/\d{4}-\d{2}-\d{2} \d{2}:\d{2} 会议/).first()).toBeVisible()
+	await page.getByRole('button', { name: '结束', exact: true }).click()
+	await page.getByRole('button', { name: '放弃录制' }).click()
+	await expect(page.getByText('已放弃本次录制，未保存音频与纪要')).toBeVisible()
+	await expect(page.getByRole('button', { name: '新建会议' })).toBeVisible()
+
+	// 1. Create and start a dual-track meeting without manual title (auto-titled by start time -> Roso)
+	await page.getByRole('button', { name: '新建会议' }).click()
 	await page.getByRole('button', { name: '开始录制' }).click()
 
-	// 2. Verify live recording view, live turns, and AI single-writer Workspace evolution
+	// 2. Verify live recording view, live turns, Roso auto-updated live title, and AI single-writer Workspace
 	await expect(page.getByText('录制中').first()).toBeVisible()
 	await expect(page.getByText('Live Workspace')).toBeVisible()
 	await expect(page.getByText(/app\.sqlite/).first()).toBeVisible({ timeout: 12_000 })
+	await expect(page.getByText('SQLite 双库与 MAI 双擎评审').first()).toBeVisible({
+		timeout: 12_000,
+	})
 	await expect(page.getByText('核心议题梳理')).toBeVisible({ timeout: 12_000 })
 
 	// 3. Toggle opt-in translation
@@ -49,6 +60,11 @@ test('completes full Glissé meeting lifecycle: create, live transcript & worksp
 	await page.getByRole('button', { name: '结束并成稿' }).click()
 
 	await expect(page.getByText(/notes\.md · 终版/)).toBeVisible({ timeout: 10_000 })
+	await expect(page.getByText('Rosō 双库存储与双擎转录评审定稿').first()).toBeVisible()
+	await page.getByRole('button', { name: '修改会议标题' }).click()
+	await page.getByLabel('编辑会议标题').fill('E2E 手动定稿标题')
+	await page.getByRole('button', { name: '保存标题' }).click()
+	await expect(page.getByText('E2E 手动定稿标题').first()).toBeVisible()
 	await page.getByRole('button', { name: '生成 PPTX' }).click()
 	await page.getByRole('button', { name: '运行' }).click()
 	await expect(page.getByRole('button', { name: '完成' })).toBeVisible({ timeout: 15_000 })

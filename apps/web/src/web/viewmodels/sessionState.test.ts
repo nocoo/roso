@@ -287,9 +287,16 @@ describe('sessionState ViewModel reducer', () => {
 
 		state = reduceLiveWsEvent(state, {
 			type: 'meeting_status',
-			meeting: { ...detail, overview: '会后定稿', status: 'completed', durationSec: 300 },
+			meeting: {
+				...detail,
+				title: '终版自动标题',
+				overview: '会后定稿',
+				status: 'completed',
+				durationSec: 300,
+			},
 		})
 		assert.equal(state.activeDetail?.status, 'completed')
+		assert.equal(state.activeDetail?.title, '终版自动标题')
 
 		state = reduceLiveWsEvent(state, {
 			type: 'plugin_run',
@@ -399,5 +406,22 @@ describe('sessionState ViewModel reducer', () => {
 			},
 		})
 		assert.equal(otherPluginRun.pluginRuns.length, 2)
+
+		// Deleting non-active and active meetings via meeting_deleted WS event
+		const afterOtherDel = reduceLiveWsEvent(otherPluginRun, {
+			type: 'meeting_deleted',
+			meetingId: 'mtg-new',
+		})
+		assert.equal(afterOtherDel.meetings.length, 1)
+		assert.equal(afterOtherDel.activeMeetingId, 'mtg-1')
+
+		const afterActiveDel = reduceLiveWsEvent(afterOtherDel, {
+			type: 'meeting_deleted',
+			meetingId: 'mtg-1',
+		})
+		assert.equal(afterActiveDel.meetings.length, 0)
+		assert.equal(afterActiveDel.activeMeetingId, null)
+		assert.equal(afterActiveDel.activeDetail, null)
+		assert.equal(afterActiveDel.activeView, 'meetings')
 	})
 })

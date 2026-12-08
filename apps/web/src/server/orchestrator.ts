@@ -36,8 +36,9 @@ export const WORKSPACE_SYSTEM_PROMPT = [
 	'2. Use concise Chinese by default while preserving English technical terms, identifiers, and proper nouns verbatim.',
 	'3. Modify the workspace strictly through the provided tool calls; prefer updating existing nodes/blocks over duplicating content.',
 	'4. Whenever transcripts mention people, speakers, projects, products, organizations, or key proper nouns, track and maintain them in workspace.entities via upsert_entity without duplicates.',
-	'5. When an ANNOTATION_ID is provided in the user prompt, prioritize fulfilling that user instruction and finish by calling resolve_annotation.',
-	'6. When a user annotates the names/entities section (renaming, linking a speaker like 远端-1, adding role/relation, or merging aliases), call upsert_entity with previousNames/mergeFromIds and propagate=true so transcripts, speaker labels, summary, and timeline blocks stay consistent, and also update affected blocks or action owners semantically if needed.',
+	'5. When enough discussion context emerges (especially when the meeting title is still a start-time default like YYYY-MM-DD HH:mm 会议 or no longer matches the actual discussion), call update_meeting_title with a concise, accurate title (6-24 characters).',
+	'6. When an ANNOTATION_ID is provided in the user prompt, prioritize fulfilling that user instruction and finish by calling resolve_annotation.',
+	'7. When a user annotates the names/entities section (renaming, linking a speaker like 远端-1, adding role/relation, or merging aliases), call upsert_entity with previousNames/mergeFromIds and propagate=true so transcripts, speaker labels, summary, and timeline blocks stay consistent, and also update affected blocks or action owners semantically if needed.',
 ].join('\n')
 
 export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
@@ -144,6 +145,18 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 					required: ['text'],
 				},
 			},
+		},
+	},
+	{
+		name: 'update_meeting_title',
+		description:
+			'Update the meeting title to a concise, accurate title reflecting the topics actually discussed.',
+		parameters: {
+			type: 'object',
+			properties: {
+				title: { type: 'string', description: 'Concise meeting title (6-24 characters)' },
+			},
+			required: ['title'],
 		},
 	},
 	{
@@ -795,6 +808,7 @@ export class MeetingOrchestrator {
 	private readonly mockAutoPulseMs: number
 	private readonly sessions = new Map<string, ActiveSession>()
 	private readonly queues = new Map<string, AiQueueState>()
+	private readonly discarded = new Set<string>()
 
 	constructor(options: OrchestratorOptions) {
 		this.vault = options.vault
@@ -978,7 +992,7 @@ export class MeetingOrchestrator {
 	}
 
 	private handleSttEvent(session: ActiveSession, ev: SttTranscriptEvent): void {
-		if (ev.type === 'error' || !ev.text.trim()) return
+		if (this.discarded.has(session.meetingId) || ev.type === 'error' || !ev.text.trim()) return
 
 		const startMs = Math.max(0, ev.startMs)
 		const endMs = Math.max(startMs + 200, ev.endMs)
@@ -1047,7 +1061,7 @@ export class MeetingOrchestrator {
 				userPrompt: turn.text,
 				reasoningEffort: 'low',
 			})
-			if (!translated.trim()) return
+			if (!translated.trim() || this.discarded.has(meetingId)) return
 			const updated: TranscriptTurn = { ...turn, translation: translated.trim() }
 			this.vault.appendOrUpdateTurn(meetingId, updated)
 			this.emit({ type: 'transcript_committed', meetingId, turn: updated })
@@ -1135,9 +1149,13 @@ export class MeetingOrchestrator {
 		}
 
 		const afterWs = this.vault.getMeeting(meetingId) as MeetingDetail
-		const notes = await this.synthesizePostMeetingNotes(afterWs)
+		const { notes, suggestedTitle } = await this.synthesizePostMeetingNotes(afterWs)
 		this.vault.saveNotes(meetingId, notes)
 		this.emit({ type: 'notes_updated', meetingId, notes })
+
+		if (suggestedTitle) {
+			this.vault.updateMeetingTitle(meetingId, suggestedTitle)
+		}
 
 		const summary = this.vault.updateMeetingStatus(meetingId, {
 			status: 'completed',
@@ -1145,6 +1163,48 @@ export class MeetingOrchestrator {
 		})
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
 
+		return this.vault.getMeeting(meetingId) as MeetingDetail
+	}
+
+	async discardMeeting(meetingId: string): Promise<void> {
+		const detail = this.vault.getMeeting(meetingId)
+		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
+		if (detail.status === 'completed') {
+			throw new Error('Completed meeting is sealed and cannot be discarded')
+		}
+
+		this.discarded.add(meetingId)
+		const queue = this.queues.get(meetingId)
+		if (queue) {
+			queue.annotations.length = 0
+			queue.periodicScheduled = false
+		}
+
+		const session = this.sessions.get(meetingId)
+		if (session) {
+			this.sessions.delete(meetingId)
+			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
+			session.helperWs?.close()
+			await session.micStt?.close().catch(() => {})
+			await session.remoteStt?.close().catch(() => {})
+			session.micWriter.close()
+			session.remoteWriter?.close()
+		}
+
+		this.vault.deleteMeeting(meetingId)
+		this.emit({ type: 'meeting_deleted', meetingId })
+	}
+
+	renameMeeting(meetingId: string, title: string): MeetingDetail {
+		const detail = this.vault.getMeeting(meetingId)
+		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
+		if (detail.status !== 'completed') {
+			throw new Error('Meeting title can only be manually edited after completion')
+		}
+		const clean = title.trim()
+		if (!clean) throw new Error('Meeting title cannot be empty')
+		const summary = this.vault.updateMeetingTitle(meetingId, clean)
+		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
 		return this.vault.getMeeting(meetingId) as MeetingDetail
 	}
 
@@ -1208,7 +1268,9 @@ export class MeetingOrchestrator {
 		}
 	}
 
-	private async synthesizePostMeetingNotes(detail: MeetingDetail): Promise<PostMeetingNotes> {
+	private async synthesizePostMeetingNotes(
+		detail: MeetingDetail,
+	): Promise<{ notes: PostMeetingNotes; suggestedTitle?: string }> {
 		const fallbackChapters: MeetingChapter[] =
 			detail.workspace.timelineNodes.length > 0
 				? detail.workspace.timelineNodes.map((node, idx) => ({
@@ -1232,13 +1294,13 @@ export class MeetingOrchestrator {
 		}
 
 		if (detail.turns.length === 0 && detail.workspace.timelineNodes.length === 0) {
-			return fallback
+			return { notes: fallback }
 		}
 
 		try {
 			const raw = await this.getLlm().generateText({
 				systemPrompt:
-					'Synthesize post-meeting notes from the provided meeting workspace and transcript. Output strict JSON with keys: overview (string), decisions (string[]), actions (Array<{id:string,text:string,owner?:string,done:boolean}>), risks (string[]), chapters (Array<{at:number,label:string}>). Use Chinese while keeping technical identifiers verbatim.',
+					'Synthesize post-meeting notes from the provided meeting workspace and transcript. Output strict JSON with keys: title (string, concise final meeting title 6-24 chars reflecting the actual discussion), overview (string), decisions (string[]), actions (Array<{id:string,text:string,owner?:string,done:boolean}>), risks (string[]), chapters (Array<{at:number,label:string}>). Use Chinese while keeping technical identifiers verbatim.',
 				userPrompt: [
 					`Meeting: ${detail.title} (${detail.scene})`,
 					`Agenda: ${detail.agenda || 'N/A'}`,
@@ -1250,7 +1312,12 @@ export class MeetingOrchestrator {
 			})
 
 			const parsed = extractJsonObject(raw)
-			if (!parsed) return fallback
+			if (!parsed) return { notes: fallback }
+
+			const suggestedTitle =
+				typeof parsed.title === 'string' && parsed.title.trim()
+					? parsed.title.trim().slice(0, 120)
+					: undefined
 
 			const actions: ActionItem[] = Array.isArray(parsed.actions)
 				? parsed.actions
@@ -1275,21 +1342,24 @@ export class MeetingOrchestrator {
 				: fallback.chapters
 
 			return {
-				overview:
-					typeof parsed.overview === 'string' && parsed.overview.trim()
-						? parsed.overview.trim()
-						: fallback.overview,
-				decisions: Array.isArray(parsed.decisions)
-					? parsed.decisions.map((d) => String(d).trim()).filter(Boolean)
-					: fallback.decisions,
-				actions: actions.length > 0 ? actions : fallback.actions,
-				risks: Array.isArray(parsed.risks)
-					? parsed.risks.map((r) => String(r).trim()).filter(Boolean)
-					: fallback.risks,
-				chapters: chapters.length > 0 ? chapters : fallback.chapters,
+				suggestedTitle,
+				notes: {
+					overview:
+						typeof parsed.overview === 'string' && parsed.overview.trim()
+							? parsed.overview.trim()
+							: fallback.overview,
+					decisions: Array.isArray(parsed.decisions)
+						? parsed.decisions.map((d) => String(d).trim()).filter(Boolean)
+						: fallback.decisions,
+					actions: actions.length > 0 ? actions : fallback.actions,
+					risks: Array.isArray(parsed.risks)
+						? parsed.risks.map((r) => String(r).trim()).filter(Boolean)
+						: fallback.risks,
+					chapters: chapters.length > 0 ? chapters : fallback.chapters,
+				},
 			}
 		} catch {
-			return fallback
+			return { notes: fallback }
 		}
 	}
 
@@ -1415,6 +1485,7 @@ export class MeetingOrchestrator {
 	}
 
 	async runWorkspaceJob(meetingId: string, annotation?: UserAnnotation): Promise<void> {
+		if (this.discarded.has(meetingId)) return
 		const detail = this.vault.getMeeting(meetingId)
 		if (!detail) return
 
@@ -1470,8 +1541,21 @@ export class MeetingOrchestrator {
 		}
 
 		const executeTool = async (call: LlmToolCall): Promise<unknown> => {
+			if (this.discarded.has(meetingId)) return { ok: false, discarded: true }
 			const args = call.arguments
 			let focusId: string | undefined
+
+			if (call.name === 'update_meeting_title') {
+				const nextTitle = typeof args.title === 'string' ? args.title.trim().slice(0, 120) : ''
+				if (nextTitle) {
+					const updatedSummary = this.vault.updateMeetingTitle(meetingId, nextTitle)
+					if (updatedSummary) {
+						this.emit({ type: 'meeting_status', meeting: updatedSummary })
+					}
+					return { ok: true, title: nextTitle }
+				}
+				return { ok: false }
+			}
 
 			if (call.name === 'correct_transcript_term') {
 				const wrong = typeof args.wrong === 'string' ? args.wrong.trim() : ''
@@ -1655,7 +1739,7 @@ export class MeetingOrchestrator {
 				executeTool,
 			})
 
-			if (activeAnnotation && !annotationResolved) {
+			if (activeAnnotation && !annotationResolved && !this.discarded.has(meetingId)) {
 				const applied: UserAnnotation = {
 					...activeAnnotation,
 					status: 'applied',
@@ -1665,7 +1749,7 @@ export class MeetingOrchestrator {
 				this.emit({ type: 'annotation_updated', meetingId, annotation: applied })
 			}
 		} catch (err) {
-			if (activeAnnotation && !annotationResolved) {
+			if (activeAnnotation && !annotationResolved && !this.discarded.has(meetingId)) {
 				const applied: UserAnnotation = {
 					...activeAnnotation,
 					status: 'applied',
