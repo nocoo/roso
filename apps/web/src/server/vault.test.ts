@@ -142,9 +142,40 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 				createdAt: new Date().toISOString(),
 			})
 
-			assert.equal(vault.listMeetings({ filter: 'work' }).length, 1)
-			assert.equal(vault.listMeetings({ filter: 'life' }).length, 1)
+			// Tags & series CRUD, fixed tag ordering, and tag/series filtering
+			const tagArch = vault.createTag({ name: '架构评审', color: 'sky' })
+			const tagPerf = vault.createTag({ name: '性能优化', color: 'mint' })
+			const tagDup = vault.createTag({ name: '架构评审', color: 'rose' })
+			assert.equal(tagDup.id, tagArch.id)
+			assert.deepEqual(
+				vault.listTags().map((t) => t.name),
+				['架构评审', '性能优化'],
+			)
+
+			const series = vault.createSeries('双周架构例会')
+			assert.equal(vault.createSeries('双周架构例会').id, series.id)
+			assert.equal(vault.listSeries().length, 1)
+
+			// Pass tagIds in reverse order and confirm vault normalizes to fixed tag sort order
+			const metaUpdated = vault.updateMeetingMeta(parent.id, {
+				seriesId: series.id,
+				tagIds: [tagPerf.id, tagArch.id, 'nonexistent-tag'],
+			})
+			assert.ok(metaUpdated)
+			assert.equal(metaUpdated.seriesId, series.id)
+			assert.equal(metaUpdated.seriesName, '双周架构例会')
+			assert.deepEqual(metaUpdated.tagIds, [tagArch.id, tagPerf.id])
+
+			assert.equal(vault.listMeetings({ tagId: tagArch.id }).length, 1)
+			assert.equal(vault.listMeetings({ tagId: tagPerf.id }).length, 1)
+			assert.equal(vault.listMeetings({ seriesId: series.id }).length, 1)
 			assert.equal(vault.listMeetings({ query: 'Magpie' }).length, 1)
+
+			// Deleting a tag removes it from meetings as well
+			assert.equal(vault.deleteTag(tagPerf.id), true)
+			assert.equal(vault.deleteTag('missing-tag'), false)
+			assert.deepEqual(vault.getMeeting(parent.id)?.tagIds, [tagArch.id])
+			assert.equal(vault.updateMeetingMeta('missing-id', { seriesId: null }), null)
 
 			const loaded = vault.getMeeting(parent.id)
 			assert.ok(loaded)

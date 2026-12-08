@@ -9,6 +9,8 @@ import {
 	type LiveWsEvent,
 	MEETING_SCENES,
 	type MeetingScene,
+	TAG_COLORS,
+	type TagColor,
 } from '../shared/types.ts'
 import { AppSettingsStore, type UpdateAppSettingsInput } from './appSettings.ts'
 import { MeetingOrchestrator } from './orchestrator.ts'
@@ -30,6 +32,8 @@ const CreateMeetingSchema = z.object({
 	scene: z.enum(MEETING_SCENES as unknown as [MeetingScene, ...MeetingScene[]]).optional(),
 	mode: z.enum(['dual', 'mic']).optional(),
 	parentMeetingId: z.string().max(120).optional(),
+	seriesId: z.string().max(120).optional(),
+	tagIds: z.array(z.string().max(120)).optional(),
 	agenda: z.string().max(20_000).optional(),
 	translation: z
 		.object({
@@ -41,7 +45,18 @@ const CreateMeetingSchema = z.object({
 })
 
 const UpdateMeetingSchema = z.object({
-	title: z.string().trim().min(1).max(200),
+	title: z.string().trim().min(1).max(200).optional(),
+	seriesId: z.string().max(120).nullable().optional(),
+	tagIds: z.array(z.string().max(120)).optional(),
+})
+
+const CreateTagSchema = z.object({
+	name: z.string().trim().min(1).max(32),
+	color: z.enum(TAG_COLORS as unknown as [TagColor, ...TagColor[]]).optional(),
+})
+
+const CreateSeriesSchema = z.object({
+	name: z.string().trim().min(1).max(80),
 })
 
 const AnnotationInputSchema = z.object({
@@ -388,12 +403,57 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				return
 			}
 
+			if (method === 'GET' && path === '/api/tags') {
+				sendJson(res, 200, { tags: vault.listTags() })
+				return
+			}
+
+			if (method === 'POST' && path === '/api/tags') {
+				const parsed = CreateTagSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_TAG', issues: parsed.error.issues })
+					return
+				}
+				const tag = vault.createTag(parsed.data)
+				const tags = vault.listTags()
+				broadcast({ type: 'tags_updated', tags })
+				sendJson(res, 201, { tag, tags })
+				return
+			}
+
+			const tagDeleteMatch = path.match(/^\/api\/tags\/([^/]+)$/)
+			if (method === 'DELETE' && tagDeleteMatch?.[1]) {
+				const tagId = decodeURIComponent(tagDeleteMatch[1])
+				vault.deleteTag(tagId)
+				const tags = vault.listTags()
+				broadcast({ type: 'tags_updated', tags })
+				sendJson(res, 200, { ok: true, tags })
+				return
+			}
+
+			if (method === 'GET' && path === '/api/series') {
+				sendJson(res, 200, { series: vault.listSeries() })
+				return
+			}
+
+			if (method === 'POST' && path === '/api/series') {
+				const parsed = CreateSeriesSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_SERIES', issues: parsed.error.issues })
+					return
+				}
+				const seriesItem = vault.createSeries(parsed.data.name)
+				const series = vault.listSeries()
+				broadcast({ type: 'series_updated', series })
+				sendJson(res, 201, { seriesItem, series })
+				return
+			}
+
 			if (method === 'GET' && path === '/api/meetings') {
 				const query = url.searchParams.get('q') ?? undefined
-				const rawFilter = url.searchParams.get('filter')
-				const filter =
-					rawFilter === 'work' || rawFilter === 'life' || rawFilter === 'all' ? rawFilter : 'all'
-				sendJson(res, 200, { meetings: vault.listMeetings({ query, filter }) })
+				const tagId = url.searchParams.get('tag') ?? undefined
+				const seriesId = url.searchParams.get('series') ?? undefined
+				sendJson(res, 200, { meetings: vault.listMeetings({ query, tagId, seriesId }) })
 				return
 			}
 
@@ -440,7 +500,20 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					sendJson(res, 400, { error: 'INVALID_MEETING_UPDATE', issues: parsed.error.issues })
 					return
 				}
-				const meeting = orchestrator.renameMeeting(id, parsed.data.title)
+				let meeting = vault.getMeeting(id)
+				if (!meeting) {
+					sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
+					return
+				}
+				if (parsed.data.title !== undefined) {
+					meeting = orchestrator.renameMeeting(id, parsed.data.title)
+				}
+				if (parsed.data.seriesId !== undefined || parsed.data.tagIds !== undefined) {
+					meeting = orchestrator.updateMeetingMeta(id, {
+						seriesId: parsed.data.seriesId,
+						tagIds: parsed.data.tagIds,
+					})
+				}
 				sendJson(res, 200, { meeting })
 				return
 			}

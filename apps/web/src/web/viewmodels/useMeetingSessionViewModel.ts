@@ -4,14 +4,17 @@ import type {
 	LiveWsEvent,
 	MeetingDetail,
 	MeetingScene,
+	MeetingSeries,
 	MeetingSummary,
 	PluginManifest,
 	PluginRunRecord,
 	PluginScope,
 	PublicAppSettings,
 	RecordingMode,
+	TagColor,
 	TranslationSettings,
 	UserAnnotation,
+	WorkspaceTag,
 } from '../../shared/types.ts'
 import {
 	type AppViewTab,
@@ -26,6 +29,8 @@ export interface CreateMeetingFormInput {
 	scene: MeetingScene
 	mode: RecordingMode
 	parentMeetingId?: string
+	seriesId?: string
+	tagIds?: string[]
 	agenda: string
 	translationEnabled: boolean
 }
@@ -47,13 +52,16 @@ export function useMeetingSessionViewModel() {
 
 	const bootstrap = useCallback(async () => {
 		try {
-			const [liveRes, settingsRes, glossaryRes, pluginsRes, meetingsRes] = await Promise.all([
-				fetch('/api/live'),
-				fetch('/api/settings'),
-				fetch('/api/glossary'),
-				fetch('/api/plugins'),
-				fetch('/api/meetings'),
-			])
+			const [liveRes, settingsRes, glossaryRes, pluginsRes, meetingsRes, tagsRes, seriesRes] =
+				await Promise.all([
+					fetch('/api/live'),
+					fetch('/api/settings'),
+					fetch('/api/glossary'),
+					fetch('/api/plugins'),
+					fetch('/api/meetings'),
+					fetch('/api/tags'),
+					fetch('/api/series'),
+				])
 
 			const liveData = liveRes.ok
 				? ((await liveRes.json()) as { helper?: { reachable?: boolean } })
@@ -73,6 +81,12 @@ export function useMeetingSessionViewModel() {
 			const meetingsData = meetingsRes.ok
 				? ((await meetingsRes.json()) as { meetings: MeetingSummary[] })
 				: { meetings: [] }
+			const tagsData = tagsRes.ok
+				? ((await tagsRes.json()) as { tags: WorkspaceTag[] })
+				: { tags: [] }
+			const seriesData = seriesRes.ok
+				? ((await seriesRes.json()) as { series: MeetingSeries[] })
+				: { series: [] }
 
 			const liveMtg = meetingsData.meetings.find(
 				(m) => m.status === 'live' || m.status === 'paused',
@@ -84,6 +98,8 @@ export function useMeetingSessionViewModel() {
 				meetings: meetingsData.meetings,
 				settings: settingsData?.settings ?? prev.settings,
 				glossary: glossaryData.terms,
+				tags: tagsData.tags,
+				series: seriesData.series,
 				plugins: pluginsData.plugins,
 				pluginRuns: pluginsData.runs,
 				helperReachable: Boolean(liveData.helper?.reachable),
@@ -143,6 +159,14 @@ export function useMeetingSessionViewModel() {
 		setState((prev) => ({ ...prev, activeView: view }))
 	}, [])
 
+	const setSelectedTagId = useCallback((tagId: string | null, switchToMeetings = false) => {
+		setState((prev) => ({
+			...prev,
+			selectedTagId: tagId,
+			...(switchToMeetings ? { activeView: 'meetings' as const } : {}),
+		}))
+	}, [])
+
 	const selectMeeting = useCallback(
 		async (meetingId: string, switchView?: AppViewTab) => {
 			await fetchMeetingDetail(meetingId, switchView)
@@ -161,6 +185,8 @@ export function useMeetingSessionViewModel() {
 					scene: input.scene,
 					mode: input.mode,
 					parentMeetingId: input.parentMeetingId || undefined,
+					seriesId: input.seriesId || undefined,
+					tagIds: input.tagIds,
 					agenda: input.agenda,
 					translation: { enabled: input.translationEnabled },
 				}),
@@ -231,6 +257,52 @@ export function useMeetingSessionViewModel() {
 		const { meeting } = (await res.json()) as { meeting: MeetingDetail }
 		setState((prev) => hydrateMeetingDetail(prev, meeting))
 		return meeting
+	}, [])
+
+	const updateMeetingMeta = useCallback(
+		async (meetingId: string, patch: { seriesId?: string | null; tagIds?: string[] }) => {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(patch),
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+			setState((prev) => hydrateMeetingDetail(prev, meeting))
+			return meeting
+		},
+		[],
+	)
+
+	const createTag = useCallback(async (input: { name: string; color?: TagColor }) => {
+		const res = await fetch('/api/tags', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(input),
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { tag: WorkspaceTag; tags: WorkspaceTag[] }
+		setState((prev) => reduceLiveWsEvent(prev, { type: 'tags_updated', tags: data.tags }))
+		return data.tag
+	}, [])
+
+	const deleteTag = useCallback(async (tagId: string) => {
+		const res = await fetch(`/api/tags/${encodeURIComponent(tagId)}`, { method: 'DELETE' })
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { tags: WorkspaceTag[] }
+		setState((prev) => reduceLiveWsEvent(prev, { type: 'tags_updated', tags: data.tags }))
+	}, [])
+
+	const createSeries = useCallback(async (name: string) => {
+		const res = await fetch('/api/series', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name }),
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { seriesItem: MeetingSeries; series: MeetingSeries[] }
+		setState((prev) => reduceLiveWsEvent(prev, { type: 'series_updated', series: data.series }))
+		return data.seriesItem
 	}, [])
 
 	const updateMeetingTranslation = useCallback(
@@ -410,12 +482,17 @@ export function useMeetingSessionViewModel() {
 		busyAction,
 		error,
 		setView,
+		setSelectedTagId,
 		selectMeeting,
 		createAndStartMeeting,
 		pauseOrResumeLive,
 		endLiveMeeting,
 		discardLiveMeeting,
 		renameMeeting,
+		updateMeetingMeta,
+		createTag,
+		deleteTag,
+		createSeries,
 		updateMeetingTranslation,
 		toggleAction,
 		submitAnnotation,

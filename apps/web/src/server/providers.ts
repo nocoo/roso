@@ -746,8 +746,19 @@ export class MockLlmProvider implements LlmProvider {
 			return '已对齐：采用 SQLite 双库存储并启用无密钥 MAI 双擎转录。'
 		}
 		if (options.systemPrompt.includes('JSON')) {
+			const availMatch = options.userPrompt.match(/Available Tags:\s*(\[[^\n]*\])/)
+			let pickedTags: string[] = []
+			if (availMatch?.[1]) {
+				try {
+					const parsed = JSON.parse(availMatch[1]) as Array<{ id: string; name: string }>
+					if (parsed[0]?.name) pickedTags = [parsed[0].name]
+				} catch {
+					pickedTags = []
+				}
+			}
 			return JSON.stringify({
 				title: 'Rosō 双库存储与双擎转录评审定稿',
+				tags: pickedTags,
 				overview: '会议围绕 Rosō 双库存储、无密钥 MAI 双擎与多语言插件架构达成一致。',
 				decisions: [
 					'配置写入 ~/.roso/app.sqlite（0600），.env 仅作默认种子',

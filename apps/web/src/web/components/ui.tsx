@@ -1,7 +1,7 @@
 import { Button, Glass, Input } from 'glisse'
-import { ArrowUp, Check, ChevronDown, X } from 'lucide-react'
+import { ArrowUp, Check, ChevronDown, Plus, X } from 'lucide-react'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
-import type { AudioTrack } from '../../shared/types.ts'
+import type { AudioTrack, MeetingSeries, WorkspaceTag } from '../../shared/types.ts'
 
 export interface SelectItem {
 	value: string
@@ -48,6 +48,144 @@ export function FieldSelect({
 				))}
 			</select>
 		</span>
+	)
+}
+
+export function SeriesPicker({
+	value,
+	series,
+	onChange,
+	onCreateSeries,
+	size = 'md',
+	'aria-label': ariaLabel = '所属系列',
+}: {
+	value?: string
+	series: readonly MeetingSeries[]
+	onChange: (seriesId: string | null) => void
+	onCreateSeries: (name: string) => Promise<MeetingSeries>
+	size?: 'sm' | 'md'
+	'aria-label'?: string
+}) {
+	const [creating, setCreating] = useState(false)
+	const [draft, setDraft] = useState('')
+	const [submitting, setSubmitting] = useState(false)
+
+	const handleCreate = async () => {
+		const clean = draft.trim()
+		if (!clean || submitting) return
+		setSubmitting(true)
+		try {
+			const created = await onCreateSeries(clean)
+			onChange(created.id)
+			setDraft('')
+			setCreating(false)
+		} finally {
+			setSubmitting(false)
+		}
+	}
+
+	if (creating) {
+		return (
+			<div className="series-picker creating">
+				<Input
+					size={size}
+					aria-label="新系列名称"
+					placeholder="输入系列名称，回车创建并关联"
+					value={draft}
+					onValueChange={setDraft}
+					onKeyDown={(event) => {
+						if (event.key === 'Enter') {
+							event.preventDefault()
+							void handleCreate()
+						} else if (event.key === 'Escape') {
+							setCreating(false)
+							setDraft('')
+						}
+					}}
+				/>
+				<Button
+					size={size}
+					variant="filled"
+					icon={<Check />}
+					aria-label="确认创建系列"
+					loading={submitting}
+					disabled={!draft.trim()}
+					onClick={() => void handleCreate()}
+				/>
+				<Button
+					size={size}
+					icon={<X />}
+					aria-label="取消新建系列"
+					onClick={() => {
+						setCreating(false)
+						setDraft('')
+					}}
+				/>
+			</div>
+		)
+	}
+
+	return (
+		<div className="series-picker">
+			<FieldSelect
+				size={size}
+				aria-label={ariaLabel}
+				value={value ?? ''}
+				onValueChange={(next) => onChange(next || null)}
+				items={[
+					{ value: '', label: '未归属系列' },
+					...series.map((s) => ({ value: s.id, label: s.name })),
+				]}
+			/>
+			<Button size={size} icon={<Plus />} aria-label="新建系列" onClick={() => setCreating(true)}>
+				新建系列
+			</Button>
+		</div>
+	)
+}
+
+export function TagPicker({
+	tags,
+	selectedIds,
+	onChange,
+	emptyHint = '可在左侧栏点击「+」新建彩色标签',
+}: {
+	tags: readonly WorkspaceTag[]
+	selectedIds: readonly string[]
+	onChange: (nextIds: string[]) => void
+	emptyHint?: string
+}) {
+	if (tags.length === 0) {
+		return <span className="dim tag-empty-hint">{emptyHint}</span>
+	}
+	const selectedSet = new Set(selectedIds)
+	const toggle = (tagId: string) => {
+		const next = new Set(selectedSet)
+		if (next.has(tagId)) next.delete(tagId)
+		else next.add(tagId)
+		onChange(tags.filter((t) => next.has(t.id)).map((t) => t.id))
+	}
+
+	return (
+		<fieldset className="tag-picker" aria-label="会议标签">
+			{tags.map((tag) => {
+				const active = selectedSet.has(tag.id)
+				return (
+					<button
+						key={tag.id}
+						type="button"
+						className={`tag-pill selectable ${active ? 'active' : ''}`}
+						data-color={tag.color}
+						aria-pressed={active}
+						onClick={() => toggle(tag.id)}
+					>
+						<span className="tag-dot" aria-hidden="true" />
+						<span>{tag.name}</span>
+						{active ? <Check className="tag-check" strokeWidth={2.2} /> : null}
+					</button>
+				)
+			})}
+		</fieldset>
 	)
 }
 

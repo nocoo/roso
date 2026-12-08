@@ -1,12 +1,13 @@
-import {
-	LIFE_SCENES,
-	type LiveWsEvent,
-	type MeetingDetail,
-	type MeetingSummary,
-	type PluginManifest,
-	type PluginRunRecord,
-	type PublicAppSettings,
-	type TranscriptTurn,
+import type {
+	LiveWsEvent,
+	MeetingDetail,
+	MeetingSeries,
+	MeetingSummary,
+	PluginManifest,
+	PluginRunRecord,
+	PublicAppSettings,
+	TranscriptTurn,
+	WorkspaceTag,
 } from '../../shared/types.ts'
 
 export type AppViewTab = 'meetings' | 'live' | 'review' | 'settings'
@@ -78,6 +79,9 @@ export interface MeetingSessionState {
 	plugins: Array<PluginManifest & { enabled: boolean }>
 	pluginRuns: PluginRunRecord[]
 	glossary: string[]
+	tags: WorkspaceTag[]
+	series: MeetingSeries[]
+	selectedTagId: string | null
 	helperReachable: boolean
 }
 
@@ -101,6 +105,9 @@ export function createInitialSessionState(): MeetingSessionState {
 		plugins: [],
 		pluginRuns: [],
 		glossary: [],
+		tags: [],
+		series: [],
+		selectedTagId: null,
 		helperReachable: false,
 	}
 }
@@ -118,16 +125,15 @@ export function formatDurationClock(totalSec: number): string {
 
 export function filterMeetingsForView(
 	meetings: readonly MeetingSummary[],
-	options?: { query?: string; filter?: 'all' | 'work' | 'life' },
+	options?: { query?: string; tagId?: string | null; seriesId?: string | null },
 ): MeetingSummary[] {
 	const q = options?.query?.trim().toLowerCase() ?? ''
-	const filter = options?.filter ?? 'all'
 	return meetings.filter((m) => {
-		if (filter === 'work' && LIFE_SCENES.has(m.scene)) return false
-		if (filter === 'life' && !LIFE_SCENES.has(m.scene)) return false
+		if (options?.tagId && !m.tagIds.includes(options.tagId)) return false
+		if (options?.seriesId && m.seriesId !== options.seriesId) return false
 		if (!q) return true
 		const hay =
-			`${m.title} ${m.scene} ${m.snippet} ${m.overview} ${m.decisions.join(' ')}`.toLowerCase()
+			`${m.title} ${m.scene} ${m.seriesName ?? ''} ${m.snippet} ${m.overview} ${m.decisions.join(' ')}`.toLowerCase()
 		return hay.includes(q)
 	})
 }
@@ -312,6 +318,9 @@ export function reduceLiveWsEvent(
 					? {
 							...state.activeDetail,
 							title: event.meeting.title,
+							seriesId: event.meeting.seriesId,
+							seriesName: event.meeting.seriesName,
+							tagIds: event.meeting.tagIds,
 							status: event.meeting.status,
 							durationSec: event.meeting.durationSec,
 							translation: event.meeting.translation,
@@ -350,6 +359,30 @@ export function reduceLiveWsEvent(
 					state.activeView === 'live' || state.activeView === 'review'
 						? 'meetings'
 						: state.activeView,
+			}
+		}
+		case 'tags_updated': {
+			const validIds = new Set(event.tags.map((t) => t.id))
+			const orderMap = new Map(event.tags.map((t) => [t.id, t.sortOrder]))
+			const norm = (ids: string[]) =>
+				ids
+					.filter((id) => validIds.has(id))
+					.sort((a, b) => (orderMap.get(a) ?? 0) - (orderMap.get(b) ?? 0))
+			return {
+				...state,
+				tags: event.tags,
+				selectedTagId:
+					state.selectedTagId && validIds.has(state.selectedTagId) ? state.selectedTagId : null,
+				meetings: state.meetings.map((m) => ({ ...m, tagIds: norm(m.tagIds) })),
+				activeDetail: state.activeDetail
+					? { ...state.activeDetail, tagIds: norm(state.activeDetail.tagIds) }
+					: null,
+			}
+		}
+		case 'series_updated': {
+			return {
+				...state,
+				series: event.series,
 			}
 		}
 		case 'notes_updated': {

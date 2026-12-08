@@ -1,4 +1,6 @@
 import {
+	Button,
+	Input,
 	Sidebar,
 	SidebarContent,
 	SidebarFooter,
@@ -15,8 +17,9 @@ import {
 	SidebarProvider,
 	SidebarTrigger,
 } from 'glisse'
-import { Clapperboard, Library, Moon, Radio, Settings2, Sun } from 'lucide-react'
+import { Clapperboard, Library, Moon, Plus, Radio, Settings2, Sun, X } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
+import { TAG_COLORS, type TagColor } from '../../shared/types.ts'
 import { Backdrop } from '../components/Backdrop.tsx'
 import { type Toast, Toasts } from '../components/ui.tsx'
 import type { AppViewTab } from '../viewmodels/sessionState.ts'
@@ -40,6 +43,9 @@ export function App() {
 			: 'light',
 	)
 	const [toasts, setToasts] = useState<Toast[]>([])
+	const [creatingTag, setCreatingTag] = useState(false)
+	const [tagNameDraft, setTagNameDraft] = useState('')
+	const [tagColorDraft, setTagColorDraft] = useState<TagColor>('rose')
 
 	useEffect(() => {
 		if (vm.state.settings?.theme) {
@@ -106,6 +112,122 @@ export function App() {
 								</SidebarMenu>
 							</SidebarGroupContent>
 						</SidebarGroup>
+
+						<SidebarGroup className="side-tags-group">
+							<div className="side-tags-head">
+								<SidebarGroupLabel>标签</SidebarGroupLabel>
+								<button
+									type="button"
+									className="side-tag-add-btn"
+									aria-label="新建标签"
+									title="新建标签"
+									onClick={() => {
+										setTagColorDraft(TAG_COLORS[vm.state.tags.length % TAG_COLORS.length] ?? 'rose')
+										setCreatingTag((open) => !open)
+									}}
+								>
+									{creatingTag ? <X strokeWidth={2} /> : <Plus strokeWidth={2} />}
+								</button>
+							</div>
+							<SidebarGroupContent>
+								{creatingTag ? (
+									<form
+										className="side-tag-creator"
+										onSubmit={(event) => {
+											event.preventDefault()
+											const clean = tagNameDraft.trim()
+											if (!clean) return
+											void vm.createTag({ name: clean, color: tagColorDraft }).then((created) => {
+												setTagNameDraft('')
+												setCreatingTag(false)
+												notify(`已创建标签「${created.name}」`)
+											})
+										}}
+									>
+										<Input
+											size="sm"
+											aria-label="新标签名称"
+											placeholder="输入标签名…"
+											value={tagNameDraft}
+											onValueChange={setTagNameDraft}
+											onKeyDown={(event) => {
+												if (event.key === 'Escape') {
+													setCreatingTag(false)
+													setTagNameDraft('')
+												}
+											}}
+										/>
+										<fieldset className="candy-swatches" aria-label="选择标签颜色">
+											{TAG_COLORS.map((color) => (
+												<button
+													key={color}
+													type="button"
+													aria-pressed={tagColorDraft === color}
+													aria-label={`糖果色 ${color}`}
+													className={`candy-swatch ${tagColorDraft === color ? 'active' : ''}`}
+													data-color={color}
+													onClick={() => setTagColorDraft(color)}
+												/>
+											))}
+										</fieldset>
+										<div className="side-tag-creator-actions">
+											<Button size="sm" onClick={() => setCreatingTag(false)}>
+												取消
+											</Button>
+											<Button
+												size="sm"
+												variant="filled"
+												type="submit"
+												disabled={!tagNameDraft.trim()}
+											>
+												添加
+											</Button>
+										</div>
+									</form>
+								) : null}
+
+								{vm.state.tags.length === 0 && !creatingTag ? (
+									<p className="side-tags-empty">暂无标签 · 点右上角「+」新建</p>
+								) : (
+									<ul className="side-tags-list">
+										{vm.state.tags.map((tag) => {
+											const count = vm.state.meetings.filter((m) =>
+												m.tagIds.includes(tag.id),
+											).length
+											const active =
+												vm.state.activeView === 'meetings' && vm.state.selectedTagId === tag.id
+											return (
+												<li key={tag.id} className={`side-tag-item ${active ? 'active' : ''}`}>
+													<button
+														type="button"
+														className="side-tag-btn"
+														data-color={tag.color}
+														onClick={() => vm.setSelectedTagId(active ? null : tag.id, true)}
+													>
+														<span className="tag-dot" aria-hidden="true" />
+														<span className="side-tag-name">{tag.name}</span>
+														<span className="side-tag-count mono">{count}</span>
+													</button>
+													<button
+														type="button"
+														className="side-tag-del"
+														aria-label={`删除标签 ${tag.name}`}
+														title="删除标签"
+														onClick={() =>
+															void vm
+																.deleteTag(tag.id)
+																.then(() => notify(`已删除标签「${tag.name}」`))
+														}
+													>
+														<X strokeWidth={2} />
+													</button>
+												</li>
+											)
+										})}
+									</ul>
+								)}
+							</SidebarGroupContent>
+						</SidebarGroup>
 					</SidebarContent>
 
 					<SidebarFooter className="side-foot">
@@ -151,6 +273,10 @@ export function App() {
 					{vm.state.activeView === 'meetings' ? (
 						<MeetingsView
 							meetings={vm.state.meetings}
+							tags={vm.state.tags}
+							series={vm.state.series}
+							selectedTagId={vm.state.selectedTagId}
+							onSelectTag={vm.setSelectedTagId}
 							activeMeetingId={vm.state.activeMeetingId}
 							helperReachable={vm.state.helperReachable}
 							liveRuns={vm.state.pluginRuns}
@@ -159,6 +285,8 @@ export function App() {
 							onOpenView={vm.setView}
 							onCreateAndStart={vm.createAndStartMeeting}
 							onRenameMeeting={vm.renameMeeting}
+							onUpdateMeetingMeta={vm.updateMeetingMeta}
+							onCreateSeries={vm.createSeries}
 							onRunPlugin={vm.runPlugin}
 							onReveal={vm.revealArtifact}
 							notify={notify}
@@ -191,12 +319,16 @@ export function App() {
 						<ReviewView
 							meeting={vm.state.activeDetail}
 							meetings={vm.state.meetings}
+							tags={vm.state.tags}
+							series={vm.state.series}
 							liveRuns={vm.state.pluginRuns}
 							helperReachable={vm.state.helperReachable}
 							busyAction={vm.busyAction}
 							onToggleAction={vm.toggleAction}
 							onSubmitAnnotation={vm.submitAnnotation}
 							onRenameMeeting={vm.renameMeeting}
+							onUpdateMeetingMeta={vm.updateMeetingMeta}
+							onCreateSeries={vm.createSeries}
 							onRunPlugin={vm.runPlugin}
 							onReveal={vm.revealArtifact}
 							onCreateFollowUp={vm.createAndStartMeeting}

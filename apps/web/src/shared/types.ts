@@ -21,7 +21,32 @@ export const MEETING_SCENES: readonly MeetingScene[] = [
 	'讲座',
 ]
 
-export const LIFE_SCENES: ReadonlySet<string> = new Set(['医疗问诊', '家庭讨论', '讲座'])
+export type TagColor = 'rose' | 'peach' | 'amber' | 'mint' | 'sky' | 'lavender' | 'lilac' | 'coral'
+
+export const TAG_COLORS: readonly TagColor[] = [
+	'rose',
+	'peach',
+	'amber',
+	'mint',
+	'sky',
+	'lavender',
+	'lilac',
+	'coral',
+]
+
+export interface WorkspaceTag {
+	id: string
+	name: string
+	color: TagColor
+	sortOrder: number
+	createdAt: string
+}
+
+export interface MeetingSeries {
+	id: string
+	name: string
+	createdAt: string
+}
 
 export type MeetingStatus = 'pre' | 'live' | 'paused' | 'completed'
 
@@ -157,6 +182,9 @@ export interface MeetingSummary {
 	dirName: string
 	parentMeetingId?: string
 	parentTitle?: string
+	seriesId?: string
+	seriesName?: string
+	tagIds: string[]
 	agenda: string
 	durationSec: number
 	artifactCount: number
@@ -348,6 +376,14 @@ export type LiveWsEvent =
 	| {
 			type: 'meeting_deleted'
 			meetingId: string
+	  }
+	| {
+			type: 'tags_updated'
+			tags: WorkspaceTag[]
+	  }
+	| {
+			type: 'series_updated'
+			series: MeetingSeries[]
 	  }
 	| {
 			type: 'notes_updated'

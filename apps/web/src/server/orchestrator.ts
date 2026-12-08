@@ -1151,12 +1151,17 @@ export class MeetingOrchestrator {
 		}
 
 		const afterWs = this.vault.getMeeting(meetingId) as MeetingDetail
-		const { notes, suggestedTitle } = await this.synthesizePostMeetingNotes(afterWs)
+		const { notes, suggestedTitle, suggestedTagIds } =
+			await this.synthesizePostMeetingNotes(afterWs)
 		this.vault.saveNotes(meetingId, notes)
 		this.emit({ type: 'notes_updated', meetingId, notes })
 
 		if (suggestedTitle) {
 			this.vault.updateMeetingTitle(meetingId, suggestedTitle)
+		}
+		if (suggestedTagIds.length > 0) {
+			const mergedTags = [...new Set([...afterWs.tagIds, ...suggestedTagIds])]
+			this.vault.updateMeetingMeta(meetingId, { tagIds: mergedTags })
 		}
 
 		const summary = this.vault.updateMeetingStatus(meetingId, {
@@ -1270,9 +1275,21 @@ export class MeetingOrchestrator {
 		}
 	}
 
+	updateMeetingMeta(
+		meetingId: string,
+		patch: { seriesId?: string | null; tagIds?: string[] },
+	): MeetingDetail {
+		const detail = this.vault.getMeeting(meetingId)
+		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
+		const summary = this.vault.updateMeetingMeta(meetingId, patch)
+		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
+		return this.vault.getMeeting(meetingId) as MeetingDetail
+	}
+
 	private async synthesizePostMeetingNotes(
 		detail: MeetingDetail,
-	): Promise<{ notes: PostMeetingNotes; suggestedTitle?: string }> {
+	): Promise<{ notes: PostMeetingNotes; suggestedTitle?: string; suggestedTagIds: string[] }> {
+		const availableTags = this.vault.listTags()
 		const fallbackChapters: MeetingChapter[] =
 			detail.workspace.timelineNodes.length > 0
 				? detail.workspace.timelineNodes.map((node, idx) => ({
@@ -1296,16 +1313,17 @@ export class MeetingOrchestrator {
 		}
 
 		if (detail.turns.length === 0 && detail.workspace.timelineNodes.length === 0) {
-			return { notes: fallback }
+			return { notes: fallback, suggestedTagIds: [] }
 		}
 
 		try {
 			const raw = await this.getLlm().generateText({
 				systemPrompt:
-					'Synthesize post-meeting notes from the provided meeting workspace and transcript. Output strict JSON with keys: title (string, concise final meeting title 6-24 chars reflecting the actual discussion), overview (string), decisions (string[]), actions (Array<{id:string,text:string,owner?:string,done:boolean}>), risks (string[]), chapters (Array<{at:number,label:string}>). Use Chinese while keeping technical identifiers verbatim.',
+					'Synthesize post-meeting notes from the provided meeting workspace and transcript. Output strict JSON with keys: title (string, concise final meeting title 6-24 chars reflecting the actual discussion), tags (string[], optional 0-3 tags chosen STRICTLY from Available Tags by exact name or id — never invent tags not in Available Tags), overview (string), decisions (string[]), actions (Array<{id:string,text:string,owner?:string,done:boolean}>), risks (string[]), chapters (Array<{at:number,label:string}>). Use Chinese while keeping technical identifiers verbatim.',
 				userPrompt: [
 					`Meeting: ${detail.title} (${detail.scene})`,
 					`Agenda: ${detail.agenda || 'N/A'}`,
+					`Available Tags: ${JSON.stringify(availableTags.map((t) => ({ id: t.id, name: t.name })))}`,
 					`Entities: ${JSON.stringify(detail.workspace.entities)}`,
 					`Live Executive Summary: ${JSON.stringify(detail.workspace.executiveSummary)}`,
 					`Transcript:\n${compactTurnsForPrompt(detail.turns)}`,
@@ -1314,12 +1332,28 @@ export class MeetingOrchestrator {
 			})
 
 			const parsed = extractJsonObject(raw)
-			if (!parsed) return { notes: fallback }
+			if (!parsed) return { notes: fallback, suggestedTagIds: [] }
 
 			const suggestedTitle =
 				typeof parsed.title === 'string' && parsed.title.trim()
 					? parsed.title.trim().slice(0, 120)
 					: undefined
+
+			const suggestedTagIds: string[] = []
+			if (Array.isArray(parsed.tags) && availableTags.length > 0) {
+				for (const rawTag of parsed.tags) {
+					const clean = String(rawTag ?? '')
+						.trim()
+						.toLowerCase()
+					if (!clean) continue
+					const matched = availableTags.find(
+						(t) => t.id.toLowerCase() === clean || t.name.toLowerCase() === clean,
+					)
+					if (matched && !suggestedTagIds.includes(matched.id)) {
+						suggestedTagIds.push(matched.id)
+					}
+				}
+			}
 
 			const actions: ActionItem[] = Array.isArray(parsed.actions)
 				? parsed.actions
@@ -1345,6 +1379,7 @@ export class MeetingOrchestrator {
 
 			return {
 				suggestedTitle,
+				suggestedTagIds,
 				notes: {
 					overview:
 						typeof parsed.overview === 'string' && parsed.overview.trim()
@@ -1361,7 +1396,7 @@ export class MeetingOrchestrator {
 				},
 			}
 		} catch {
-			return { notes: fallback }
+			return { notes: fallback, suggestedTagIds: [] }
 		}
 	}
 

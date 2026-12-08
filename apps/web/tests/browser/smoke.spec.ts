@@ -7,7 +7,14 @@ test('completes full Glissé meeting lifecycle: create, live transcript & worksp
 	await expect(page.getByText('Daemon 运行中')).toBeVisible()
 	await expect(page.getByRole('button', { name: '新建会议' })).toBeVisible()
 
-	// 0. Start a meeting with default start-time title, then discard recording via end dialog
+	// 0a. Create a candy-colored tag in the left sidebar
+	await page.getByRole('button', { name: '新建标签' }).click()
+	await page.getByLabel('新标签名称').fill('架构评审')
+	await page.getByRole('button', { name: '糖果色 sky' }).click()
+	await page.getByRole('button', { name: '添加', exact: true }).click()
+	await expect(page.getByText('已创建标签「架构评审」')).toBeVisible()
+
+	// 0b. Start a meeting with default start-time title, then discard recording via end dialog
 	await page.getByRole('button', { name: '新建会议' }).click()
 	await page.getByRole('button', { name: '开始录制' }).click()
 	await expect(page.getByText(/\d{4}-\d{2}-\d{2} \d{2}:\d{2} 会议/).first()).toBeVisible()
@@ -16,8 +23,12 @@ test('completes full Glissé meeting lifecycle: create, live transcript & worksp
 	await expect(page.getByText('已放弃本次录制，未保存音频与纪要')).toBeVisible()
 	await expect(page.getByRole('button', { name: '新建会议' })).toBeVisible()
 
-	// 1. Create and start a dual-track meeting without manual title (auto-titled by start time -> Roso)
+	// 1. Create a meeting, create a series inline on the spot, and start recording
 	await page.getByRole('button', { name: '新建会议' }).click()
+	await page.getByRole('button', { name: '新建系列' }).click()
+	await page.getByLabel('新系列名称').fill('双周架构例会')
+	await page.getByRole('button', { name: '确认创建系列' }).click()
+	await expect(page.getByText('双周架构例会').first()).toBeVisible()
 	await page.getByRole('button', { name: '开始录制' }).click()
 
 	// 2. Verify live recording view, live turns, Roso auto-updated live title, and AI single-writer Workspace
@@ -70,6 +81,12 @@ test('completes full Glissé meeting lifecycle: create, live transcript & worksp
 	await expect(page.getByRole('button', { name: '完成' })).toBeVisible({ timeout: 15_000 })
 	await expect(page.getByText(/\.pptx/).first()).toBeVisible()
 	await page.getByRole('button', { name: '完成' }).click()
+
+	// 6b. Return to Meetings library, confirm AI auto-tagged the meeting and tag quick-filter works
+	await page.getByRole('button', { name: '会议库' }).click()
+	await expect(page.getByText('双周架构例会').first()).toBeVisible()
+	await page.locator('.tag-filter-bar').getByRole('button', { name: '架构评审' }).click()
+	await expect(page.getByText('E2E 手动定稿标题').first()).toBeVisible()
 
 	// 7. Persist Settings in app.sqlite
 	await page.getByRole('button', { name: '设置' }).click()

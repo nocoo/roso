@@ -172,17 +172,52 @@ describe('Daemon HTTP & WS contract', () => {
 		})
 		assert.equal(endRes.status, 200)
 
-		// Rename completed meeting via PATCH, and test default start-time + discard flow
+		// Rename completed meeting + update series/tags via PATCH, and test tags/series REST endpoints
+		const tagRes = await fetch(`${baseUrl}/api/tags`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: '架构评审', color: 'sky' }),
+		})
+		assert.equal(tagRes.status, 201)
+		const { tag: createdTag } = (await tagRes.json()) as { tag: { id: string; name: string } }
+
+		const seriesRes = await fetch(`${baseUrl}/api/series`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: '后端双周例会' }),
+		})
+		assert.equal(seriesRes.status, 201)
+		const { series: createdSeries } = (await seriesRes.json()) as {
+			series: { id: string; name: string }
+		}
+
 		const renameRes = await fetch(`${baseUrl}/api/meetings/${created.id}`, {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ title: 'Integration 定稿标题' }),
+			body: JSON.stringify({
+				title: 'Integration 定稿标题',
+				seriesId: createdSeries.id,
+				tagIds: [createdTag.id],
+			}),
 		})
 		assert.equal(renameRes.status, 200)
-		assert.equal(
-			((await renameRes.json()) as { meeting: { title: string } }).meeting.title,
-			'Integration 定稿标题',
-		)
+		const patchedMeeting = (
+			(await renameRes.json()) as {
+				meeting: { title: string; seriesId?: string; tagIds: string[] }
+			}
+		).meeting
+		assert.equal(patchedMeeting.title, 'Integration 定稿标题')
+		assert.equal(patchedMeeting.seriesId, createdSeries.id)
+		assert.deepEqual(patchedMeeting.tagIds, [createdTag.id])
+
+		const byTagRes = await fetch(`${baseUrl}/api/meetings?tag=${encodeURIComponent(createdTag.id)}`)
+		assert.equal(byTagRes.status, 200)
+		assert.equal(((await byTagRes.json()) as { meetings: unknown[] }).meetings.length, 1)
+
+		const delTagRes = await fetch(`${baseUrl}/api/tags/${encodeURIComponent(createdTag.id)}`, {
+			method: 'DELETE',
+		})
+		assert.equal(delTagRes.status, 200)
 
 		const tempRes = await fetch(`${baseUrl}/api/meetings`, {
 			method: 'POST',

@@ -26,6 +26,7 @@ function makeSampleDetail(id = 'mtg-1'): MeetingDetail {
 		overview: '',
 		decisions: [],
 		translation: { enabled: false, targetLang: 'zh', scope: 'auto' },
+		tagIds: [],
 		createdAt: '2026-12-08T02:00:00.000Z',
 		updatedAt: '2026-12-08T02:00:00.000Z',
 		turns: [],
@@ -44,17 +45,48 @@ function makeSampleDetail(id = 'mtg-1'): MeetingDetail {
 }
 
 describe('sessionState ViewModel reducer', () => {
-	it('formats clocks and filters work vs life meetings', () => {
+	it('formats clocks and filters meetings by tag, series, and query', () => {
 		assert.equal(formatDurationClock(65), '01:05')
 		assert.equal(formatDurationClock(3665), '1:01:05')
 
-		const m1 = makeSampleDetail('m1')
-		const m2 = { ...makeSampleDetail('m2'), title: '儿科复诊', scene: '医疗问诊' as const }
+		const m1 = { ...makeSampleDetail('m1'), seriesId: 'ser-1', tagIds: ['tag-1'] }
+		const m2 = {
+			...makeSampleDetail('m2'),
+			title: '儿科复诊',
+			scene: '医疗问诊' as const,
+			tagIds: ['tag-2'],
+		}
 
 		assert.equal(filterMeetingsForView([m1, m2]).length, 2)
-		assert.equal(filterMeetingsForView([m1, m2], { filter: 'work' }).length, 1)
-		assert.equal(filterMeetingsForView([m1, m2], { filter: 'life' }).length, 1)
+		assert.equal(filterMeetingsForView([m1, m2], { tagId: 'tag-1' }).length, 1)
+		assert.equal(filterMeetingsForView([m1, m2], { tagId: 'tag-2' })[0]?.id, 'm2')
+		assert.equal(filterMeetingsForView([m1, m2], { seriesId: 'ser-1' })[0]?.id, 'm1')
 		assert.equal(filterMeetingsForView([m1, m2], { query: '儿科' })[0]?.id, 'm2')
+
+		let s = createInitialSessionState()
+		s = reduceLiveWsEvent(s, {
+			type: 'tags_updated',
+			tags: [
+				{
+					id: 'tag-1',
+					name: '架构',
+					color: 'sky',
+					sortOrder: 0,
+					createdAt: '2026-12-08T02:00:00.000Z',
+				},
+			],
+		})
+		s = { ...s, selectedTagId: 'tag-1' }
+		assert.equal(s.tags.length, 1)
+		// Removing selected tag resets selectedTagId to null
+		s = reduceLiveWsEvent(s, { type: 'tags_updated', tags: [] })
+		assert.equal(s.selectedTagId, null)
+
+		s = reduceLiveWsEvent(s, {
+			type: 'series_updated',
+			series: [{ id: 'ser-1', name: '双周架构例会', createdAt: '2026-12-08T02:00:00.000Z' }],
+		})
+		assert.equal(s.series.length, 1)
 	})
 
 	it('hydrates detail and reduces all LiveWsEvent variants immutably', () => {

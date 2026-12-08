@@ -26,13 +26,23 @@ import { useRef, useState } from 'react'
 import type {
 	AudioTrack,
 	MeetingDetail,
+	MeetingSeries,
 	MeetingSummary,
 	PluginRunRecord,
 	PluginScope,
 	UserAnnotation,
+	WorkspaceTag,
 } from '../../shared/types.ts'
 import { PluginResultsList, PluginRunModal } from '../components/PluginWidgets.tsx'
-import { Chip, NoteComposer, Panel, speakerTone, useSelectionComposer } from '../components/ui.tsx'
+import {
+	Chip,
+	NoteComposer,
+	Panel,
+	SeriesPicker,
+	speakerTone,
+	TagPicker,
+	useSelectionComposer,
+} from '../components/ui.tsx'
 import { EntitiesSection } from '../components/WorkspaceDoc.tsx'
 import { type AppViewTab, formatDurationClock } from '../viewmodels/sessionState.ts'
 import type { CreateMeetingFormInput } from '../viewmodels/useMeetingSessionViewModel.ts'
@@ -49,12 +59,16 @@ function parseStampSeconds(stamp: string): number {
 export function ReviewView({
 	meeting,
 	meetings,
+	tags,
+	series,
 	liveRuns,
 	helperReachable,
 	busyAction,
 	onToggleAction,
 	onSubmitAnnotation,
 	onRenameMeeting,
+	onUpdateMeetingMeta,
+	onCreateSeries,
 	onRunPlugin,
 	onReveal,
 	onCreateFollowUp,
@@ -63,6 +77,8 @@ export function ReviewView({
 }: {
 	meeting: MeetingDetail | null
 	meetings: MeetingSummary[]
+	tags: WorkspaceTag[]
+	series: MeetingSeries[]
 	liveRuns: PluginRunRecord[]
 	helperReachable: boolean
 	busyAction: boolean
@@ -75,6 +91,11 @@ export function ReviewView({
 		note: string
 	}) => Promise<unknown>
 	onRenameMeeting: (meetingId: string, title: string) => Promise<MeetingDetail>
+	onUpdateMeetingMeta: (
+		meetingId: string,
+		patch: { seriesId?: string | null; tagIds?: string[] },
+	) => Promise<MeetingDetail>
+	onCreateSeries: (name: string) => Promise<MeetingSeries>
 	onRunPlugin: (input: {
 		pluginId: string
 		commandId: string
@@ -534,6 +555,36 @@ export function ReviewView({
 						</ol>
 					</Panel>
 
+					<Panel className="meta-panel" title="系列与标签">
+						<div className="review-meta-body">
+							<div className="detail-meta-row">
+								<span className="eyebrow">系列</span>
+								<SeriesPicker
+									size="sm"
+									aria-label="复盘所属系列"
+									value={meeting.seriesId}
+									series={series}
+									onCreateSeries={onCreateSeries}
+									onChange={(nextSeriesId) =>
+										void onUpdateMeetingMeta(meeting.id, { seriesId: nextSeriesId }).then(() =>
+											notify(nextSeriesId ? '已关联到系列' : '已取消系列关联'),
+										)
+									}
+								/>
+							</div>
+							<div className="detail-meta-row">
+								<span className="eyebrow">标签</span>
+								<TagPicker
+									tags={tags}
+									selectedIds={meeting.tagIds}
+									onChange={(nextTagIds) =>
+										void onUpdateMeetingMeta(meeting.id, { tagIds: nextTagIds })
+									}
+								/>
+							</div>
+						</div>
+					</Panel>
+
 					{noteSuggestions.map((sug, idx) => (
 						<Panel
 							key={`${sug.targetId}-${String(idx)}`}
@@ -592,6 +643,9 @@ export function ReviewView({
 				open={creatingFollowUp}
 				onOpenChange={setCreatingFollowUp}
 				meetings={meetings}
+				tags={tags}
+				series={series}
+				onCreateSeries={onCreateSeries}
 				presetParentId={meeting.id}
 				helperReachable={helperReachable}
 				loading={busyAction}

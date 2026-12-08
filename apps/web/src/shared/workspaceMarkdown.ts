@@ -177,12 +177,18 @@ export function serializeContextToMarkdown(options: {
 	scene: string
 	agenda: string
 	parentTitle?: string
+	seriesName?: string
+	tagNames?: readonly string[]
 	annotations: readonly UserAnnotation[]
 }): string {
 	const lines: string[] = [
 		`# 会前上下文：${options.title}`,
 		'',
 		`- 场景：${options.scene}`,
+		...(options.seriesName ? [`- 所属系列：${options.seriesName}`] : []),
+		...(options.tagNames && options.tagNames.length > 0
+			? [`- 标签：${options.tagNames.join('、')}`]
+			: []),
 		...(options.parentTitle ? [`- 关联前序会议：${options.parentTitle}`] : []),
 		'',
 		'## 议程与背景',

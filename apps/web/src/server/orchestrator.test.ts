@@ -85,12 +85,18 @@ describe('MeetingOrchestrator', () => {
 				turnsPerWorkspaceTick: 2,
 			})
 
+			const tagArch = vault.createTag({ name: '架构评审', color: 'sky' })
+			const tagMisc = vault.createTag({ name: '生活杂项', color: 'peach' })
+			const series = vault.createSeries('架构双周会')
+
 			const created = vault.createMeeting({
 				scene: '技术评审',
 				mode: 'dual',
 				agenda: '验证 app.sqlite 与 MAI 双擎',
+				seriesId: series.id,
 			})
 			assert.match(created.title, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} 会议$/)
+			assert.equal(created.seriesId, series.id)
 
 			await orch.startMeeting(created.id)
 			assert.equal(orch.isRecording(created.id), true)
@@ -160,6 +166,11 @@ describe('MeetingOrchestrator', () => {
 			const completed = await orch.endMeeting(created.id)
 			assert.equal(completed.status, 'completed')
 			assert.equal(completed.title, 'Rosō 双库存储与双擎转录评审定稿')
+			assert.ok(completed.tagIds.includes(tagArch.id))
+			assert.equal(completed.tagIds.includes(tagMisc.id), false)
+			const metaAfter = orch.updateMeetingMeta(created.id, { tagIds: [tagArch.id, tagMisc.id] })
+			assert.deepEqual(metaAfter.tagIds, [tagArch.id, tagMisc.id])
+			assert.throws(() => orch.updateMeetingMeta('missing', { seriesId: null }), /not found/)
 			assert.throws(() => orch.renameMeeting(created.id, '   '), /cannot be empty/)
 			const renamed = orch.renameMeeting(created.id, '哥手动确认的最终标题')
 			assert.equal(renamed.title, '哥手动确认的最终标题')

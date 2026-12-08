@@ -17,14 +17,16 @@ import {
 	MEETING_SCENES,
 	type MeetingDetail,
 	type MeetingScene,
+	type MeetingSeries,
 	type MeetingSummary,
 	type PluginRunRecord,
 	type PluginScope,
 	type RecordingMode,
+	type WorkspaceTag,
 } from '../../shared/types.ts'
 import { formatDefaultMeetingTitle } from '../../shared/workspaceMarkdown.ts'
 import { PluginRunModal } from '../components/PluginWidgets.tsx'
-import { Chip, FieldSelect, Meter, Panel } from '../components/ui.tsx'
+import { Chip, FieldSelect, Meter, Panel, SeriesPicker, TagPicker } from '../components/ui.tsx'
 import {
 	type AppViewTab,
 	filterMeetingsForView,
@@ -65,6 +67,10 @@ function highlight(text: string, query: string) {
 
 export function MeetingsView({
 	meetings,
+	tags,
+	series,
+	selectedTagId,
+	onSelectTag,
 	activeMeetingId,
 	helperReachable,
 	liveRuns,
@@ -73,11 +79,17 @@ export function MeetingsView({
 	onOpenView,
 	onCreateAndStart,
 	onRenameMeeting,
+	onUpdateMeetingMeta,
+	onCreateSeries,
 	onRunPlugin,
 	onReveal,
 	notify,
 }: {
 	meetings: MeetingSummary[]
+	tags: WorkspaceTag[]
+	series: MeetingSeries[]
+	selectedTagId: string | null
+	onSelectTag: (tagId: string | null) => void
 	activeMeetingId: string | null
 	helperReachable: boolean
 	liveRuns: PluginRunRecord[]
@@ -86,6 +98,11 @@ export function MeetingsView({
 	onOpenView: (view: AppViewTab) => void
 	onCreateAndStart: (input: CreateMeetingFormInput) => Promise<MeetingDetail>
 	onRenameMeeting: (id: string, title: string) => Promise<MeetingDetail>
+	onUpdateMeetingMeta: (
+		id: string,
+		patch: { seriesId?: string | null; tagIds?: string[] },
+	) => Promise<MeetingDetail>
+	onCreateSeries: (name: string) => Promise<MeetingSeries>
 	onRunPlugin: (input: {
 		pluginId: string
 		commandId: string
@@ -97,7 +114,6 @@ export function MeetingsView({
 	notify: (text: string) => void
 }) {
 	const [query, setQuery] = useState('')
-	const [filter, setFilter] = useState<'all' | 'work' | 'life'>('all')
 	const [selected, setSelected] = useState<string[]>([])
 	const [creating, setCreating] = useState(false)
 	const [presetParentId, setPresetParentId] = useState<string | undefined>(undefined)
@@ -105,9 +121,11 @@ export function MeetingsView({
 	const [editingTitleId, setEditingTitleId] = useState<string | null>(null)
 	const [titleDraft, setTitleDraft] = useState('')
 
+	const tagById = useMemo(() => new Map(tags.map((t) => [t.id, t])), [tags])
+
 	const visible = useMemo(
-		() => filterMeetingsForView(meetings, { query, filter }),
-		[meetings, filter, query],
+		() => filterMeetingsForView(meetings, { query, tagId: selectedTagId }),
+		[meetings, selectedTagId, query],
 	)
 
 	const days = useMemo(
@@ -147,17 +165,32 @@ export function MeetingsView({
 						onValueChange={setQuery}
 						trailing={<kbd>/</kbd>}
 					/>,
-					<SegmentedControl
-						key="f"
-						aria-label="筛选"
-						value={filter}
-						onValueChange={(v) => setFilter(v as 'all' | 'work' | 'life')}
-						items={[
-							{ value: 'all', label: '全部' },
-							{ value: 'work', label: '工作' },
-							{ value: 'life', label: '生活' },
-						]}
-					/>,
+					<fieldset key="tags" className="tag-filter-bar" aria-label="按标签筛选">
+						<button
+							type="button"
+							className={`tag-filter-chip ${selectedTagId === null ? 'active' : ''}`}
+							aria-pressed={selectedTagId === null}
+							onClick={() => onSelectTag(null)}
+						>
+							全部
+						</button>
+						{tags.map((tag) => {
+							const active = selectedTagId === tag.id
+							return (
+								<button
+									key={tag.id}
+									type="button"
+									className={`tag-pill tag-filter-chip ${active ? 'active' : ''}`}
+									data-color={tag.color}
+									aria-pressed={active}
+									onClick={() => onSelectTag(active ? null : tag.id)}
+								>
+									<span className="tag-dot" aria-hidden="true" />
+									<span>{tag.name}</span>
+								</button>
+							)
+						})}
+					</fieldset>,
 					<Button key="n" variant="filled" icon={<Plus />} onClick={() => openNewModal()}>
 						新建会议
 					</Button>,
@@ -172,7 +205,9 @@ export function MeetingsView({
 								<p>还没有会议记录 · 点击右上角「新建会议」开启第一场双轨录制</p>
 							</div>
 						) : days.length === 0 ? (
-							<p className="list-empty">没有匹配「{query}」的会议</p>
+							<p className="list-empty">
+								{selectedTagId ? `该标签下暂无匹配会议` : `没有匹配「${query}」的会议`}
+							</p>
 						) : null}
 						{days.map((day) => (
 							<section key={day}>
@@ -200,6 +235,30 @@ export function MeetingsView({
 												<span className="meeting-text">
 													<b>{highlight(meeting.title, query)}</b>
 													<small>{highlight(meeting.snippet, query)}</small>
+													{meeting.seriesName || meeting.tagIds.length > 0 ? (
+														<span className="meeting-badges">
+															{meeting.seriesName ? (
+																<span className="series-badge">
+																	<Layers strokeWidth={1.75} />
+																	{meeting.seriesName}
+																</span>
+															) : null}
+															{meeting.tagIds.map((tid) => {
+																const tag = tagById.get(tid)
+																if (!tag) return null
+																return (
+																	<span
+																		key={tag.id}
+																		className="tag-pill mini active"
+																		data-color={tag.color}
+																	>
+																		<span className="tag-dot" aria-hidden="true" />
+																		<span>{tag.name}</span>
+																	</span>
+																)
+															})}
+														</span>
+													) : null}
 												</span>
 												<span className="meeting-side">
 													{meeting.status === 'live' || meeting.status === 'paused' ? (
@@ -287,6 +346,33 @@ export function MeetingsView({
 						}
 					>
 						<div className="scroll detail">
+							<div className="detail-meta-controls">
+								<div className="detail-meta-row">
+									<span className="eyebrow">系列</span>
+									<SeriesPicker
+										size="sm"
+										aria-label="详情所属系列"
+										value={active.seriesId}
+										series={series}
+										onCreateSeries={onCreateSeries}
+										onChange={(nextSeriesId) =>
+											void onUpdateMeetingMeta(active.id, { seriesId: nextSeriesId }).then(() =>
+												notify(nextSeriesId ? '已关联到系列' : '已取消系列关联'),
+											)
+										}
+									/>
+								</div>
+								<div className="detail-meta-row">
+									<span className="eyebrow">标签</span>
+									<TagPicker
+										tags={tags}
+										selectedIds={active.tagIds}
+										onChange={(nextTagIds) =>
+											void onUpdateMeetingMeta(active.id, { tagIds: nextTagIds })
+										}
+									/>
+								</div>
+							</div>
 							{active.parentTitle ? (
 								<p className="parent-link">
 									<Layers strokeWidth={1.75} />
@@ -364,6 +450,9 @@ export function MeetingsView({
 				open={creating}
 				onOpenChange={setCreating}
 				meetings={meetings}
+				tags={tags}
+				series={series}
+				onCreateSeries={onCreateSeries}
 				presetParentId={presetParentId}
 				helperReachable={helperReachable}
 				loading={busyAction}
@@ -396,6 +485,9 @@ export function NewMeetingModal({
 	open,
 	onOpenChange,
 	meetings,
+	tags = [],
+	series = [],
+	onCreateSeries,
 	presetParentId,
 	helperReachable,
 	loading,
@@ -404,6 +496,9 @@ export function NewMeetingModal({
 	open: boolean
 	onOpenChange: (open: boolean) => void
 	meetings: MeetingSummary[]
+	tags?: WorkspaceTag[]
+	series?: MeetingSeries[]
+	onCreateSeries?: (name: string) => Promise<MeetingSeries>
 	presetParentId?: string
 	helperReachable: boolean
 	loading: boolean
@@ -412,6 +507,8 @@ export function NewMeetingModal({
 	const [title, setTitle] = useState('')
 	const [defaultTitlePreview, setDefaultTitlePreview] = useState(() => formatDefaultMeetingTitle())
 	const [scene, setScene] = useState<MeetingScene>('技术评审')
+	const [seriesId, setSeriesId] = useState<string>('')
+	const [tagIds, setTagIds] = useState<string[]>([])
 	const [parentMeetingId, setParentMeetingId] = useState<string>('')
 	const [mode, setMode] = useState<RecordingMode>('dual')
 	const [translate, setTranslate] = useState(false)
@@ -421,6 +518,8 @@ export function NewMeetingModal({
 		if (open) {
 			setTitle('')
 			setAgenda('')
+			setSeriesId('')
+			setTagIds([])
 			setDefaultTitlePreview(formatDefaultMeetingTitle())
 			setParentMeetingId(presetParentId ?? '')
 		}
@@ -452,6 +551,24 @@ export function NewMeetingModal({
 							items={MEETING_SCENES.map((s) => ({ value: s, label: s }))}
 						/>
 					</div>
+					{onCreateSeries ? (
+						<div className="form-row">
+							<span className="label">所属系列</span>
+							<SeriesPicker
+								aria-label="所属系列"
+								value={seriesId || undefined}
+								series={series}
+								onChange={(next) => setSeriesId(next ?? '')}
+								onCreateSeries={onCreateSeries}
+							/>
+						</div>
+					) : null}
+					{tags.length > 0 ? (
+						<div className="form-row top">
+							<span className="label">标签</span>
+							<TagPicker tags={tags} selectedIds={tagIds} onChange={setTagIds} />
+						</div>
+					) : null}
 					<div className="form-row">
 						<span className="label">关联前序</span>
 						<Combobox
@@ -525,6 +642,8 @@ export function NewMeetingModal({
 							title,
 							scene,
 							mode,
+							seriesId: seriesId || undefined,
+							tagIds,
 							parentMeetingId: parentMeetingId || undefined,
 							agenda,
 							translationEnabled: translate,

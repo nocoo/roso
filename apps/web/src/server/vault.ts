@@ -2,20 +2,22 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type {
-	LIFE_SCENES as LifeScenesType,
 	MeetingDetail,
 	MeetingScene,
+	MeetingSeries,
 	MeetingStatus,
 	MeetingSummary,
 	PluginRunRecord,
 	PostMeetingNotes,
 	RecordingMode,
+	TagColor,
 	TranscriptTurn,
 	TranslationSettings,
 	UserAnnotation,
 	WorkspaceDocument,
+	WorkspaceTag,
 } from '../shared/types.ts'
-import { LIFE_SCENES } from '../shared/types.ts'
+import { TAG_COLORS } from '../shared/types.ts'
 import {
 	formatDefaultMeetingTitle,
 	parseGlossaryMarkdown,
@@ -41,6 +43,8 @@ export interface CreateMeetingInput {
 	scene?: MeetingScene
 	mode?: RecordingMode
 	parentMeetingId?: string
+	seriesId?: string
+	tagIds?: string[]
 	agenda?: string
 	translation?: Partial<TranslationSettings>
 }
@@ -87,6 +91,8 @@ export class WorkspaceVault {
 				languages TEXT NOT NULL,
 				dir_name TEXT NOT NULL,
 				parent_meeting_id TEXT,
+				series_id TEXT,
+				tag_ids_json TEXT NOT NULL DEFAULT '[]',
 				agenda TEXT NOT NULL,
 				duration_sec INTEGER NOT NULL DEFAULT 0,
 				artifact_count INTEGER NOT NULL DEFAULT 0,
@@ -119,12 +125,34 @@ export class WorkspaceVault {
 				run_json TEXT NOT NULL,
 				created_at TEXT NOT NULL
 			);
+			CREATE TABLE IF NOT EXISTS tags (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL UNIQUE,
+				color TEXT NOT NULL,
+				sort_order INTEGER NOT NULL,
+				created_at TEXT NOT NULL
+			);
+			CREATE TABLE IF NOT EXISTS meeting_series (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL UNIQUE,
+				created_at TEXT NOT NULL
+			);
 			CREATE VIRTUAL TABLE IF NOT EXISTS meetings_fts USING fts5(
 				meeting_id UNINDEXED,
 				title,
 				body_text
 			);
 		`)
+
+		const cols = (
+			this.db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>
+		).map((c) => c.name)
+		if (!cols.includes('series_id')) {
+			this.db.exec('ALTER TABLE meetings ADD COLUMN series_id TEXT')
+		}
+		if (!cols.includes('tag_ids_json')) {
+			this.db.exec("ALTER TABLE meetings ADD COLUMN tag_ids_json TEXT NOT NULL DEFAULT '[]'")
+		}
 	}
 
 	meetingDir(dirName: string): string {
@@ -164,6 +192,101 @@ export class WorkspaceVault {
 		return { meetingCount: mRow.c, turnCount: tRow.c }
 	}
 
+	listTags(): WorkspaceTag[] {
+		const rows = this.db
+			.prepare('SELECT * FROM tags ORDER BY sort_order ASC, created_at ASC')
+			.all() as Array<Record<string, unknown>>
+		return rows.map((r) => ({
+			id: String(r.id),
+			name: String(r.name),
+			color: (TAG_COLORS.includes(String(r.color) as TagColor)
+				? String(r.color)
+				: 'lavender') as TagColor,
+			sortOrder: Number(r.sort_order),
+			createdAt: String(r.created_at),
+		}))
+	}
+
+	createTag(input: { name: string; color?: TagColor }): WorkspaceTag {
+		const clean = input.name.trim().slice(0, 32)
+		if (!clean) throw new Error('Tag name cannot be empty')
+		const existing = this.listTags().find((t) => t.name.toLowerCase() === clean.toLowerCase())
+		if (existing) return existing
+
+		const all = this.listTags()
+		const maxOrder = all.reduce((max, t) => Math.max(max, t.sortOrder), 0)
+		const color: TagColor =
+			input.color && TAG_COLORS.includes(input.color)
+				? input.color
+				: (TAG_COLORS[all.length % TAG_COLORS.length] ?? 'lavender')
+		const tag: WorkspaceTag = {
+			id: `tag-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+			name: clean,
+			color,
+			sortOrder: maxOrder + 1,
+			createdAt: new Date().toISOString(),
+		}
+		this.db
+			.prepare('INSERT INTO tags (id, name, color, sort_order, created_at) VALUES (?, ?, ?, ?, ?)')
+			.run(tag.id, tag.name, tag.color, tag.sortOrder, tag.createdAt)
+		return tag
+	}
+
+	deleteTag(tagId: string): boolean {
+		const res = this.db.prepare('DELETE FROM tags WHERE id = ?').run(tagId)
+		if (Number(res.changes) === 0) return false
+		const rows = this.db.prepare('SELECT id, tag_ids_json FROM meetings').all() as Array<{
+			id: string
+			tag_ids_json: string
+		}>
+		for (const row of rows) {
+			const ids = JSON.parse(String(row.tag_ids_json || '[]')) as string[]
+			if (ids.includes(tagId)) {
+				const filtered = ids.filter((id) => id !== tagId)
+				this.db
+					.prepare('UPDATE meetings SET tag_ids_json = ? WHERE id = ?')
+					.run(JSON.stringify(filtered), row.id)
+			}
+		}
+		return true
+	}
+
+	private normalizeTagIds(tagIds: readonly string[] | undefined): string[] {
+		if (!tagIds || tagIds.length === 0) return []
+		const wanted = new Set(tagIds)
+		return this.listTags()
+			.filter((t) => wanted.has(t.id))
+			.map((t) => t.id)
+	}
+
+	listSeries(): MeetingSeries[] {
+		const rows = this.db
+			.prepare('SELECT * FROM meeting_series ORDER BY created_at DESC')
+			.all() as Array<Record<string, unknown>>
+		return rows.map((r) => ({
+			id: String(r.id),
+			name: String(r.name),
+			createdAt: String(r.created_at),
+		}))
+	}
+
+	createSeries(name: string): MeetingSeries {
+		const clean = name.trim().slice(0, 80)
+		if (!clean) throw new Error('Series name cannot be empty')
+		const existing = this.listSeries().find((s) => s.name.toLowerCase() === clean.toLowerCase())
+		if (existing) return existing
+
+		const series: MeetingSeries = {
+			id: `ser-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+			name: clean,
+			createdAt: new Date().toISOString(),
+		}
+		this.db
+			.prepare('INSERT INTO meeting_series (id, name, created_at) VALUES (?, ?, ?)')
+			.run(series.id, series.name, series.createdAt)
+		return series
+	}
+
 	private updateFts(meetingId: string, title: string, bodyText: string): void {
 		this.db.prepare('DELETE FROM meetings_fts WHERE meeting_id = ?').run(meetingId)
 		this.db
@@ -185,6 +308,11 @@ export class WorkspaceVault {
 		mkdirSync(join(dir, 'artifacts'), { recursive: true })
 
 		const parent = input.parentMeetingId ? this.getMeeting(input.parentMeetingId) : null
+		const series = input.seriesId
+			? (this.listSeries().find((s) => s.id === input.seriesId) ?? null)
+			: null
+		const tagIds = this.normalizeTagIds(input.tagIds)
+		const tagNameMap = new Map(this.listTags().map((t) => [t.id, t.name]))
 
 		const translation: TranslationSettings = {
 			enabled: input.translation?.enabled ?? false,
@@ -223,6 +351,9 @@ export class WorkspaceVault {
 			dirName,
 			parentMeetingId: parent?.id,
 			parentTitle: parent?.title,
+			seriesId: series?.id,
+			seriesName: series?.name,
+			tagIds,
 			agenda,
 			durationSec: 0,
 			artifactCount: 0,
@@ -242,6 +373,8 @@ export class WorkspaceVault {
 				scene,
 				agenda,
 				parentTitle: parent?.title,
+				seriesName: series?.name,
+				tagNames: tagIds.map((tid) => tagNameMap.get(tid)).filter((v): v is string => Boolean(v)),
 				annotations: [],
 			}),
 			'utf8',
@@ -254,9 +387,9 @@ export class WorkspaceVault {
 			.prepare(
 				`INSERT INTO meetings (
 					id, title, scene, status, mode, languages, dir_name, parent_meeting_id,
-					agenda, duration_sec, artifact_count, snippet, overview, decisions_json,
-					translation_json, workspace_json, notes_json, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					series_id, tag_ids_json, agenda, duration_sec, artifact_count, snippet, overview,
+					decisions_json, translation_json, workspace_json, notes_json, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				id,
@@ -267,6 +400,8 @@ export class WorkspaceVault {
 				summary.languages,
 				dirName,
 				parent?.id ?? null,
+				series?.id ?? null,
+				JSON.stringify(tagIds),
 				agenda,
 				0,
 				0,
@@ -296,8 +431,15 @@ export class WorkspaceVault {
 	private mapSummaryRow(
 		row: Record<string, unknown>,
 		parentMap: Map<string, string>,
+		seriesMap: Map<string, string>,
+		tagOrderMap: Map<string, number>,
 	): MeetingSummary {
 		const parentId = typeof row.parent_meeting_id === 'string' ? row.parent_meeting_id : undefined
+		const seriesId = typeof row.series_id === 'string' ? row.series_id : undefined
+		const rawTagIds = JSON.parse(String(row.tag_ids_json || '[]')) as string[]
+		const tagIds = rawTagIds
+			.filter((tid) => tagOrderMap.has(tid))
+			.sort((a, b) => (tagOrderMap.get(a) ?? 0) - (tagOrderMap.get(b) ?? 0))
 		return {
 			id: String(row.id),
 			title: String(row.title),
@@ -308,6 +450,9 @@ export class WorkspaceVault {
 			dirName: String(row.dir_name),
 			parentMeetingId: parentId,
 			parentTitle: parentId ? parentMap.get(parentId) : undefined,
+			seriesId: seriesId && seriesMap.has(seriesId) ? seriesId : undefined,
+			seriesName: seriesId ? seriesMap.get(seriesId) : undefined,
+			tagIds,
 			agenda: String(row.agenda),
 			durationSec: Number(row.duration_sec),
 			artifactCount: Number(row.artifact_count),
@@ -320,12 +465,18 @@ export class WorkspaceVault {
 		}
 	}
 
-	listMeetings(options?: { query?: string; filter?: 'all' | 'work' | 'life' }): MeetingSummary[] {
+	listMeetings(options?: {
+		query?: string
+		tagId?: string | null
+		seriesId?: string | null
+	}): MeetingSummary[] {
 		const allRows = this.db
 			.prepare('SELECT * FROM meetings ORDER BY created_at DESC')
 			.all() as Array<Record<string, unknown>>
 		const parentMap = new Map<string, string>()
 		for (const r of allRows) parentMap.set(String(r.id), String(r.title))
+		const seriesMap = new Map(this.listSeries().map((s) => [s.id, s.name]))
+		const tagOrderMap = new Map(this.listTags().map((t) => [t.id, t.sortOrder]))
 
 		let matchedIds: Set<string> | null = null
 		const q = options?.query?.trim()
@@ -346,13 +497,12 @@ export class WorkspaceVault {
 			}
 		}
 
-		const lifeSet: typeof LifeScenesType = LIFE_SCENES
 		return allRows
-			.map((row) => this.mapSummaryRow(row, parentMap))
+			.map((row) => this.mapSummaryRow(row, parentMap, seriesMap, tagOrderMap))
 			.filter((m) => {
 				if (matchedIds && !matchedIds.has(m.id)) return false
-				if (options?.filter === 'work' && lifeSet.has(m.scene)) return false
-				if (options?.filter === 'life' && !lifeSet.has(m.scene)) return false
+				if (options?.tagId && !m.tagIds.includes(options.tagId)) return false
+				if (options?.seriesId && m.seriesId !== options.seriesId) return false
 				return true
 			})
 	}
@@ -370,8 +520,10 @@ export class WorkspaceVault {
 				.get(row.parent_meeting_id) as { title: string } | undefined
 			if (p) parentMap.set(row.parent_meeting_id, p.title)
 		}
+		const seriesMap = new Map(this.listSeries().map((s) => [s.id, s.name]))
+		const tagOrderMap = new Map(this.listTags().map((t) => [t.id, t.sortOrder]))
 
-		const summary = this.mapSummaryRow(row, parentMap)
+		const summary = this.mapSummaryRow(row, parentMap, seriesMap, tagOrderMap)
 		const turnRows = this.db
 			.prepare('SELECT turn_json FROM transcript_turns WHERE meeting_id = ? ORDER BY seq ASC')
 			.all(id) as Array<{ turn_json: string }>
@@ -413,9 +565,12 @@ export class WorkspaceVault {
 	private refreshFtsForMeeting(id: string): void {
 		const detail = this.getMeeting(id)
 		if (!detail) return
+		const tagNameMap = new Map(this.listTags().map((t) => [t.id, t.name]))
 		const body = [
 			detail.agenda,
 			detail.overview,
+			detail.seriesName ?? '',
+			...detail.tagIds.map((tid) => tagNameMap.get(tid) ?? ''),
 			...detail.decisions,
 			...detail.workspace.entities.map((e) =>
 				[e.name, ...e.aliases, e.speakerLabel ?? '', e.relation ?? ''].join(' '),
@@ -517,6 +672,61 @@ export class WorkspaceVault {
 		writeFileSync(
 			join(dir, 'notes.md'),
 			serializeNotesToMarkdown(updated.title, updated.notes),
+			'utf8',
+		)
+		this.refreshFtsForMeeting(id)
+		return summary
+	}
+
+	updateMeetingMeta(
+		id: string,
+		patch: { seriesId?: string | null; tagIds?: string[] },
+	): MeetingSummary | null {
+		const detail = this.getMeeting(id)
+		if (!detail) return null
+
+		const nextSeriesId =
+			patch.seriesId === undefined
+				? (detail.seriesId ?? null)
+				: patch.seriesId === null || patch.seriesId === ''
+					? null
+					: (this.listSeries().find((s) => s.id === patch.seriesId)?.id ?? null)
+		const nextTagIds =
+			patch.tagIds === undefined ? detail.tagIds : this.normalizeTagIds(patch.tagIds)
+		const updatedAt = new Date().toISOString()
+
+		this.db
+			.prepare('UPDATE meetings SET series_id = ?, tag_ids_json = ?, updated_at = ? WHERE id = ?')
+			.run(nextSeriesId, JSON.stringify(nextTagIds), updatedAt, id)
+
+		const updated = this.getMeeting(id)
+		if (!updated) return null
+
+		const dir = this.meetingDir(updated.dirName)
+		const tagNameMap = new Map(this.listTags().map((t) => [t.id, t.name]))
+		const {
+			turns: _t,
+			workspace: _w,
+			annotations: _a,
+			notes: _n,
+			pluginRuns: _p,
+			hasAudio: _h,
+			...summary
+		} = updated
+		writeFileSync(join(dir, 'meta.json'), `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
+		writeFileSync(
+			join(dir, 'context.md'),
+			serializeContextToMarkdown({
+				title: updated.title,
+				scene: updated.scene,
+				agenda: updated.agenda,
+				parentTitle: updated.parentTitle,
+				seriesName: updated.seriesName,
+				tagNames: updated.tagIds
+					.map((tid) => tagNameMap.get(tid))
+					.filter((v): v is string => Boolean(v)),
+				annotations: updated.annotations,
+			}),
 			'utf8',
 		)
 		this.refreshFtsForMeeting(id)
