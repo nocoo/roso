@@ -122,7 +122,7 @@ if (isEntrypoint) {
 	const daemonUrl =
 		urlIdx >= 0 && args[urlIdx + 1]
 			? (args[urlIdx + 1] ?? '')
-			: `http://127.0.0.1:${process.env.ROSO_DAEMON_PORT ?? 37083}`
+			: `http://127.0.0.1:${process.env.ROSO_DAEMON_PORT ?? 37068}`
 	const cleanedArgs = args.filter((_, i) => i !== urlIdx && i !== urlIdx + 1)
 	runCli(cleanedArgs, daemonUrl).then((result) => {
 		console.log(result.stdout)

@@ -10,8 +10,9 @@ Run from root with Node >= 26 (`v26.14.0`), pnpm (`12.18.0`), and Go (`1.27`). S
 ```sh
 pnpm install --frozen-lockfile   # preserve pnpm-lock.yaml for CI supply-chain checks
 pnpm run hooks:install           # point core.hooksPath to .githooks/ once per clone
-pnpm run dev                     # Vite dev UI in apps/web (default 127.0.0.1:7083)
-pnpm run daemon                  # Node HTTP/WS daemon in apps/web (127.0.0.1:37083)
+pnpm run dev                     # Vite dev UI (127.0.0.1:7068 -> https://roso.dev.hexly.ai)
+pnpm run daemon                  # Node HTTP/WS daemon in apps/web (127.0.0.1:37068)
+pnpm run macos:dev               # Go + Swift audio helper (127.0.0.1:47068)
 pnpm run roso -- --help          # local CLI entry
 pnpm run check                   # S2 Biome (0 warnings) + S1 tsc --noEmit
 pnpm run test:unit               # L1 Web: ViewModels, Markdown, Vault, providers, orchestrator
@@ -24,11 +25,12 @@ pnpm run eval:pipeline           # Offline deterministic Eval L1-L5 invariants
 
 ## Invariants
 
+- Always load, open, verify, and share the registered Caddy HTTPS URL `https://roso.dev.hexly.ai` (never `http://localhost:7068` or `http://127.0.0.1:7068`).
 - Keep `apps/macos` (Go + Swift `ScreenCaptureKit`/`CoreAudio`) and `apps/web` (`@roso/web`, TypeScript + Vite + Glissé) independent; share contracts via loopback HTTP/WS only.
 - Persist Web-configured settings/keys in `~/.roso/app.sqlite` (`0600`; `.env` is seed fallback only) and meeting state in `<Workspace>/.roso/roso.sqlite` + `.md`/`audio/`/`artifacts/`.
 - Keep the workspace UI read-first (AI single-writer): users select text/blocks and submit notes to drive AI tool-call revisions rather than editing raw Markdown concurrently.
 - Keep STT/LLM behind `apps/web/src/server/providers.ts` (Entra/az zero-secret MAI `2-streaming` + `2.5`, Magpie `group/workflow`); default translation off (`enabled: false`).
-- Never target `~/.roso/app.sqlite`, daily vaults, or daily ports from tests; Node tests use `mkdtempSync` and port `0`, and Playwright uses `127.0.0.1:27083` (`ROSO_AI_MOCK=1`).
+- Never target `~/.roso/app.sqlite`, daily vaults, or daily ports from tests; Node tests use `mkdtempSync` and port `0`, and Playwright uses `127.0.0.1:27068` (`ROSO_AI_MOCK=1`).
 - Never build inside `test:e2e` or start a separate dev server before Playwright; `apps/web/scripts/browser-server.ts` serves pre-built `apps/web/dist/`.
 - Keep API keys, Azure resource hostnames, tenant GUIDs, and personal audio out of Git; run `git diff --check` before committing.
 
@@ -42,10 +44,10 @@ Follows `system1-quality`; CI slot definitions live in `.github/workflows/qualit
 
 ## Resources & Isolation
 
-| Lane  | Endpoint / State                                                                                                  | Boundary                                                 |
-| ----- | ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| Dev   | `127.0.0.1:7083` (Web), `127.0.0.1:37083` (Daemon), `127.0.0.1:47085` (Helper), `~/.roso/app.sqlite`, daily vault | Daily local settings & personal vault; never touch in CI |
-| Tests | Node: port `0` + `mkdtempSync` DBs/vault; Playwright: `127.0.0.1:27083` (`ROSO_AI_MOCK=1`)                        | Isolated ephemeral fixtures only                         |
+| Lane  | Endpoint / State                                                                                                          | Boundary                                                 |
+| ----- | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| Dev   | `https://roso.dev.hexly.ai` (`7068`), `127.0.0.1:37068` (Daemon), `127.0.0.1:47068` (Helper), `~/.roso/app.sqlite`, vault | Daily local settings & personal vault; never touch in CI |
+| Tests | Node: port `0` + `mkdtempSync` DBs/vault; Playwright: `127.0.0.1:27068` (`ROSO_AI_MOCK=1`)                                | Isolated ephemeral fixtures only                         |
 
 ## Retrospective
 

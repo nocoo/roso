@@ -11,7 +11,7 @@ import (
 func main() {
 	port := os.Getenv("ROSO_HELPER_PORT")
 	if port == "" {
-		port = "47085"
+		port = "47068"
 	}
 	addr := "127.0.0.1:" + port
 	fmt.Printf("roso-macos helper listening on http://%s\n", addr)

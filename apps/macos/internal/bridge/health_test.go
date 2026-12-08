@@ -23,8 +23,8 @@ func TestIsAllowedOrigin(t *testing.T) {
 		want   bool
 	}{
 		{"", true},
-		{"http://127.0.0.1:7083", true},
-		{"http://localhost:7083", true},
+		{"http://127.0.0.1:7068", true},
+		{"http://localhost:7068", true},
 		{"https://roso.dev.hexly.ai", true},
 		{"https://roso.work.hexly.ai", true},
 		{"https://evil.example", false},
@@ -101,7 +101,7 @@ func TestWebSocketDualTrackBinaryStream(t *testing.T) {
 	wsKey := base64.StdEncoding.EncodeToString([]byte("roso-test-nonce!"))
 	handshake := "GET /stream?mode=dual HTTP/1.1\r\n" +
 		"Host: " + addr + "\r\n" +
-		"Origin: http://127.0.0.1:7083\r\n" +
+		"Origin: https://roso.dev.hexly.ai\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Connection: Upgrade\r\n" +
 		"Sec-WebSocket-Key: " + wsKey + "\r\n" +

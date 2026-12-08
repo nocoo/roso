@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createDaemon } from '../src/server/index.ts'
 
-const port = Number(process.env.ROSO_E2E_PORT ?? 27083)
+const port = Number(process.env.ROSO_E2E_PORT ?? 27068)
 const staticDir = resolve(process.cwd(), 'dist')
 if (!existsSync(join(staticDir, 'index.html'))) {
 	console.error('dist/index.html is missing; run pnpm run build before running browser E2E tests')

@@ -1,6 +1,6 @@
 import { defineConfig, devices } from '@playwright/test'
 
-const e2ePort = Number(process.env.ROSO_E2E_PORT ?? 27083)
+const e2ePort = Number(process.env.ROSO_E2E_PORT ?? 27068)
 const baseURL = `http://127.0.0.1:${e2ePort}`
 
 export default defineConfig({

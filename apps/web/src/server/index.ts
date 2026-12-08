@@ -224,7 +224,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 
 	let vault = new WorkspaceVault(settings.get().workspaceRootDir)
 	const staticDir = options.staticDir
-	const helperPort = Number(process.env.ROSO_HELPER_PORT ?? 47085)
+	const helperPort = Number(process.env.ROSO_HELPER_PORT ?? 47068)
 	const helperHttpUrl = options.helperHttpUrl ?? `http://127.0.0.1:${helperPort}`
 	const helperWsUrl = options.helperWsUrl ?? `ws://127.0.0.1:${helperPort}`
 	const useMockEnv = process.env.ROSO_AI_MOCK === '1'
@@ -667,7 +667,7 @@ const isEntrypoint =
 	process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 
 if (isEntrypoint) {
-	const port = Number(process.env.ROSO_DAEMON_PORT ?? 37083)
+	const port = Number(process.env.ROSO_DAEMON_PORT ?? 37068)
 	const host = '127.0.0.1'
 	const staticDir = resolve(process.cwd(), 'dist')
 	const daemon = createDaemon({ port, host, useGlobalAppDb: true, staticDir })

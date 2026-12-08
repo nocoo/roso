@@ -114,7 +114,7 @@ export function App() {
 								<span className={`status-dot ${vm.state.helperReachable ? 'ok' : ''}`} />
 								<span className="side-status-text">
 									<b>{vm.state.helperReachable ? 'Helper 已连接' : 'Helper 待命'}</b>
-									<small>双轨 · 127.0.0.1:47085</small>
+									<small>双轨 · 127.0.0.1:47068</small>
 								</span>
 							</div>
 							<div className="side-status">

@@ -64,8 +64,8 @@ flowchart LR
 
 | 组件             | 技术栈                                                      | 职责边界                                                                                                               | 本地入口约定                                         |
 | ---------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| **macOS Helper** | `apps/macos`（Go + Swift `ScreenCaptureKit` / `CoreAudio`） | 菜单栏常驻、TCC 权限引导、全局系统音 + 默认麦热插拔跟踪、采集双轨 `16kHz PCM`                                          | Loopback HTTP/WS（默认 `127.0.0.1:47085`）           |
-| **本地 Daemon**  | `apps/web`（Node.js 26 + TS + `node:sqlite` + `ws`）        | **直连 Helper 与 STT 保活录制**、SQLite 设置与会议管理、AI 周期与批注编排、多语言插件宿主、Vault 文件输出              | Loopback HTTP/WS（默认 `127.0.0.1:37083`）+ CLI      |
+| **macOS Helper** | `apps/macos`（Go + Swift `ScreenCaptureKit` / `CoreAudio`） | 菜单栏常驻、TCC 权限引导、全局系统音 + 默认麦热插拔跟踪、采集双轨 `16kHz PCM`                                          | Loopback HTTP/WS（默认 `127.0.0.1:47068`）           |
+| **本地 Daemon**  | `apps/web`（Node.js 26 + TS + `node:sqlite` + `ws`）        | **直连 Helper 与 STT 保活录制**、SQLite 设置与会议管理、AI 周期与批注编排、多语言插件宿主、Vault 文件输出              | Loopback HTTP/WS（默认 `127.0.0.1:37068`）+ CLI      |
 | **本地 Web UI**  | `apps/web`（React 19 + Vite 8 + `@nocoo/basalt`）           | 阅读与审阅界面、划选文字提 Note、可视化模型/工作区设置页、插件触发与结果查看（通过 Caddy `https://roso.dev.hexly.ai`） | 浏览器直接访问（关闭页面不中断 Daemon 正在录的会议） |
 
 ---
