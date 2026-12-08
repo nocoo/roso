@@ -1,26 +1,27 @@
 <h1 align="center">Rosō</h1>
-<p align="center">A local-first personal meeting management monorepo (`apps/web` + `apps/macos`) for real-time transcription, on-demand translation, and an AI-structured timeline workspace.</p>
+<p align="center">A local-first personal meeting intelligence substrate (`apps/web` + `apps/macos`) for real-time transcription, on-demand translation, an AI-structured timeline workspace, and multi-language cross-meeting plugins.</p>
 <p align="center"><a href="../README.md">简体中文</a></p>
 
 ## What it does
 
-`roso` is a local-first personal meeting management system organized as a decoupled monorepo with **`apps/macos` (native macOS audio capture helper)** and **`apps/web` (local Node/SQLite daemon, Vite/React web UI, and `roso` CLI)**:
+`roso` is a local-first personal meeting intelligence substrate organized as a decoupled monorepo with **`apps/macos` (native dual-track macOS audio helper)** and **`apps/web` (resident Node/SQLite daemon, Vite/React web UI, and `roso` CLI)**:
 
-- **Non-invasive capture**: Does not hook into internal APIs of meeting apps; `apps/macos` captures dual-track system audio and microphone via macOS native APIs.
-- **Directory ownership**: Stores raw meeting audio (`audio/`) and Markdown artifacts (`context.md`, `transcript.md`, `workspace.md`, `notes.md`) directly inside a user-chosen folder, outputting standard `.md` in v1.
-- **Model-agnostic & plugin substrate**: Decouples speech-to-text and LLM capabilities behind `SttProvider` and `LlmProvider`, and exposes a lifecycle data pipeline (`pre` / `live` / `post`) with declarative UI result surfaces so plugins (such as post-meeting PPTX generation) can plug in seamlessly.
+- **Non-invasive resident capture**: Captures global system audio and microphone tracks via `apps/macos` (with automatic microphone hot-swap) without hooking into meeting apps; the daemon hosts recording so closing the browser tab never drops an active session.
+- **SQLite storage + user folder artifacts**: Settings and credentials are configured in the Web UI and persisted in `~/.roso/app.sqlite` (`.env` serves only as initial seed defaults), while structured meeting state and FTS5 indexes live in workspace SQLite alongside raw `audio/`, `.md` files, and plugin `artifacts/` in the user's chosen directory.
+- **Read-first UI + selection notes for AI revision**: Users focus on reading during and after meetings; selecting any text span or block to leave a short note instructs the AI assistant to revise timeline blocks, diagrams, or wireframes without concurrent edit conflicts.
+- **Model-agnostic & multi-language cross-meeting plugins**: Decouples providers behind `SttProvider` / `LlmProvider` (defaulting to Azure AI Foundry `MAI-Transcribe-2.5` and local Magpie `group/workflow`), and supports both Node ESM and language-agnostic `stdio` JSON-RPC plugins across single meetings or multi-meeting selections (e.g., generating PPTX decks with in-app slide previews).
 
-> The repository is currently at the **System1 monorepo skeleton and architecture stage**: `apps/web` (daemon, Workspace Vault, Markdown serializer, MVVM ViewModels, `@nocoo/basalt` web shell), `apps/macos` (independent Go module with loopback `/health` bridge tests), and the 12-slot quality gates are in place; dual-track `ScreenCaptureKit` capture and the self-bootstrapping replay evaluation suite follow the `docs/` roadmap.
+> The repository is currently at the **System1 monorepo skeleton and finalized architecture stage**: `apps/web`, `apps/macos`, and the 12-slot quality gates are active; the real-time pipeline, multi-language plugin host, and self-bootstrapping replay evaluation suite follow `docs/01`–`04`.
 
 ## Features
 
 - **Implemented skeleton**:
-  - `apps/web`: Local `WorkspaceVault` directory initializer and `.roso/index.sqlite` (SQLite FTS5) index, `WorkspaceDocument` to `workspace.md` serializer, `SttProvider` / `LlmProvider` abstractions with mock providers, MVVM `@nocoo/basalt` web shell, and `roso` CLI.
+  - `apps/web`: Local `WorkspaceVault` initializer with SQLite FTS5 indexing, `WorkspaceDocument` to `workspace.md` serializer, `SttProvider` / `LlmProvider` abstractions and mocks, MVVM `@nocoo/basalt` web shell, and `roso` CLI.
   - `apps/macos`: Independent Go `1.27` module providing a loopback `/health` bridge with browser `Origin` validation and unit tests.
-- **Planned capabilities (see architecture docs)**:
-  - `apps/macos` native MyGo + Swift `ScreenCaptureKit` dual-track PCM streaming (`mic` + `remote`).
-  - Real-time dual-track transcription, opt-in translation (disabled by default), periodic AI tool calls over the timeline workspace, in-meeting Copilot Q&A, and highlight bookmarks.
-  - Self-bootstrapping synthetic meeting audio generation and end-to-end replay evaluation.
+- **Planned capabilities (see architecture docs `01`–`04`)**:
+  - `apps/macos` native MyGo + Swift `ScreenCaptureKit` & `CoreAudio` dual-track PCM streaming with automatic input hot-swap.
+  - Web Settings UI, Azure AI Foundry `MAI-Transcribe-2.5` streaming transcription, opt-in translation (off by default), periodic Magpie `group/workflow` tool calls over the timeline workspace, and selection-note AI revisions.
+  - Single-meeting and cross-meeting plugin host (Node ESM + `stdio` JSON-RPC) and self-bootstrapping audio replay evaluations.
 
 ## Usage
 
@@ -40,7 +41,7 @@ pnpm run roso -- live
 
 ## Development
 
-Requires **Node.js >= 26**, **pnpm 12+**, and **Go 1.27+**. Copy `.env.example` as needed for local environment variables (never commit real API keys):
+Requires **Node.js >= 26**, **pnpm 12+**, and **Go 1.27+**. Initial seed defaults live in `.env.example` (runtime configuration is managed in the Web Settings UI; never commit real API keys):
 
 ```sh
 pnpm run check        # Biome lint/format (0 warnings) + TypeScript check
@@ -62,15 +63,16 @@ pnpm run test:e2e          # L4 Desktop Chromium smoke suite (run pnpm run build
 ## Stack
 
 - **Web & Daemon (`apps/web`)**: TypeScript 7, Vite 8, React 19, `@nocoo/basalt`, Node.js 26 built-in `node:sqlite` (FTS5), `zod`, `ws`
+- **Default AI Integrations**: Azure AI Foundry `MAI-Transcribe-2.5` (streaming STT), Magpie `group/workflow` (LLM)
 - **macOS Helper (`apps/macos`)**: Go 1.27 (planned MyGo bridge to Swift `ScreenCaptureKit` & `CoreAudio`)
 - **Quality & CI**: pnpm workspace, Biome, Node native test runner with `v8` coverage, Playwright, System1 `base-ci` 12 slots
 
 ## Documentation
 
-- [System Architecture & Domain Design](01-architecture.md)
-- [Audio Capture, Real-Time Transcription & AI Workspace Pipeline](02-audio-and-ai-pipeline.md)
-- [Quality Gates, base-ci Slots & Self-Evaluation](03-quality-and-self-eval.md)
-- [Plugin Substrate, Lifecycle Data Flow & Result Protocol](04-plugin-system.md)
+- [01 · System Architecture & Domain Design](01-architecture.md)
+- [02 · Audio Capture, MAI Real-Time Transcription & AI Workspace Pipeline](02-audio-and-ai-pipeline.md)
+- [03 · Quality Gates, base-ci Slots & Self-Evaluation](03-quality-and-self-eval.md)
+- [04 · Plugin Substrate, Multi-Language Runtime & Cross-Meeting Protocol](04-plugin-system.md)
 - [简体中文文档](../README.md)
 - [AGENTS.md](../AGENTS.md) · [apps/macos/AGENTS.md](../apps/macos/AGENTS.md) · [Retrospective.md](../Retrospective.md)
 

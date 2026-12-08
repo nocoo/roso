@@ -1,88 +1,87 @@
-# 02 · 音频采集、实时转录与 AI Workspace 编排
+# 02 · 音频采集、MAI 实时转录与 AI Workspace 编排
 
-> 本文档定义 `roso` 从 macOS 音频采集、音频落盘与 STT 转录，到按需翻译、周期性 AI Workspace Tool Call 编排与 Markdown 增量落盘的端到端技术流水线。
-
----
-
-## 1. 非侵入式双轨音频采集（参考 `mico`）
-
-### 1.1 macOS Helper 架构演进
-
-复用 `mico/apps/macos` 已验证的 **MyGo（Go + Swift `ScreenCaptureKit` & `CoreAudio`）** 架构，并在音频输出层做针对会议场景的关键升级：
-
-| 维度           | `mico` 现有实现                                                      | `roso` 架构升级                                                                                                                                                      |
-| -------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **系统采集层** | `SCStream` 同时订阅 `.audio` 与 `.microphone`                        | 保持非侵入 `SCStream` 双输入采集；支持切换「双轨模式（线上会议）」与「单轨纯麦模式（线下面对面）」                                                                   |
-| **混音与推流** | `DualStreamPcmMixer` 混成单声道 `16kHz Int16LE`                      | **保留分轨独立推流**：`mic`（我）与 `remote`（系统音频）各自独立重采样为 `16kHz / Mono / Int16LE`（每帧 20ms~100ms），通过轻量二进制帧头区分轨道 (`trackId: 0x01 mic | 0x02 remote`) 推送 |
-| **本地桥接**   | Loopback HTTP/WS Bridge（`/health`, `/open-permissions`, `/stream`） | 同款 Loopback Bridge + Origin 白名单校验，同时保留可配置端口与权限引导窗口（`permissionflow.Guide`）                                                                 |
-
-### 1.2 音频落盘与断流兜底机制
-
-```
-macOS Helper ──(WS 双轨 PCM)──▶ Daemon AudioIngest
-                                  ├──▶ 1. 增量写入 Vault: audio/mic.wav & audio/remote.wav
-                                  ├──▶ 2. 实时电平计算 → 推送 Web UI 波形状态
-                                  └──▶ 3. 按轨道送入 SttSession（含环形缓冲）
-```
-
-- **音频优先落盘**：只要录制处于开启状态，Daemon 收到 PCM 帧即刻顺序写入对应 WAV 文件（周期更新 RIFF Header 长度，防止异常退出导致文件损坏）。
-- **网络/STT 断流兜底**：当外部 `SttProvider` 短暂断连或限流时，Daemon 将未发送的音频切片缓存在内存/临时环形队列中，UI 显式提示「转录重连中，本地录音正常保存」；重连成功后自动补发缓冲窗口，彻底保障会议录音零丢失。
+> 本文档定义 `roso` 从 macOS 双轨采集、Daemon 后台常驻保活、Azure AI Foundry `MAI-Transcribe-2.5` 实时转录，到按需翻译、Magpie `group/workflow` 驱动的周期性 Workspace 演进与**「用户划选写 Note → AI 定向修订」**完整技术流水线。
 
 ---
 
-## 2. 实时转录与说话人区分策略
+## 1. 非侵入式双轨采集与后台常驻生命周期
 
-### 2.1 物理分轨 + 按 STT 能力分级区分说话人
+### 1.1 `apps/macos` 双轨采集与耳机热插拔（参考 `mico`）
 
-`roso` 结合**双轨物理隔离**与 **`SttProvider` 原生能力探测**实现说话人区分（Diarization），不在 v1 强行引入高延迟本地声纹聚类：
+复用 `mico/apps/macos` 已验证的 **MyGo（Go + Swift `ScreenCaptureKit` & `CoreAudio`）** 底座，针对会议场景落地三项核心策略：
 
-1. **第一级区分（100% 物理确定）**：
-   - `track = mic` → 固定标注为 **「我（Me）」**。
-   - `track = remote` → 标注为 **「远端（Remote）」**。
-   - 两路音频分别维护独立的 STT 会话或独立通道，彻底消除双方插话时的声学串扰。
-2. **第二级区分（视 `SttProvider.capabilities.supportsDiarization` 而定）**：
-   - **支持说话人区分的 STT**：透传其返回的说话人标签，渲染为 `远端-1`、`远端-2`……并支持用户在会中/会后一键重命名为真实人名（持久化在 `meta.json` 的 `speakerAliases` 中，同步更新 `transcript.md`）。
-   - **不支持说话人区分的 STT**：统一显示为 `远端`，仅通过 VAD 停顿与语义换段拆分发言块，不伪造不准确的说话人 ID。
+| 维度           | 设计规范                                                                                                                                                                              |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **全局系统音** | 默认采集全局 macOS 系统音频（`SCStream` `.audio`），零选窗/零选进程交互负担，打开任何会议软件即开即录；同时支持切换为「纯麦克风单轨模式」适配线下面对面沟通。                         |
+| **耳机热插拔** | 监听 `CoreAudio` 默认输入设备变更事件（如会中戴上/摘下 AirPods 或切换外接麦）：自动重绑麦克风输入流，并由 `LinearResampler` 动态适配新采样率重采样至 `16kHz`，不中断 WebSocket 连接。 |
+| **双轨独立流** | `mic`（我）与 `remote`（系统音频）不再混成单声道，各自独立输出 `16kHz / Mono / Int16LE` 帧，通过二进制帧头标识轨道（`0x01 mic` \| `0x02 remote`）经 Loopback WS 推给本地 Daemon。     |
 
-### 2.2 字幕状态机与 `transcript.md` 增量持久化
+### 1.2 Daemon 托管状态机与断流兜底
 
-每条发言（`TranscriptTurn`）经历以下生命周期：
+会议录制生命周期完全托管在 **本地 Daemon**，浏览器 Web UI 只是观察与控制视图：
 
-1. **`interim`（流式草稿）**：STT 实时吐出的中间字词，通过 WS 推送到 Web UI 底部流动展示，不写入磁盘。
-2. **`committed`（句末定稿）**：由 STT Endpointing / VAD 静音阈值触发定稿，分配全局单调递增 `turnId` 与精确音频偏移量（`startMs`, `endMs`）。
-3. **落盘与索引**：定稿后立即追加写入会议目录 `transcript.md`，并同步写入 `.roso/index.sqlite` 的 FTS5 全文表。
+```mermaid
+stateDiagram-v2
+    [*] --> pre: 创建会议 (SQLite + 目录初始化)
+    pre --> live: 开始录制 (Daemon 直连 Helper 与 MAI)
+    live --> paused: 点击暂停 (挂起音频推流，记录暂停时间锚点)
+    paused --> live: 继续录制 (无缝追加同一 WAV 与时间线)
+    live --> completed: 结束会议 (封口音频 + 终版 notes.md 成稿)
+    paused --> completed: 结束会议
+    completed --> [*]: 音频封存只读 (续聊通过 parentMeetingId 新建关联会议)
+```
+
+- **关网页不断录**：录制期间若用户误关或刷新浏览器标签页，Daemon 与 `apps/macos` 及上游 STT 的连接持续运行；重新打开页面通过 `GET /api/meetings/:id` + WS 订阅立即恢复实时字幕与 Workspace 现场。
+- **音频优先落盘**：Daemon 收到双轨 PCM 帧后优先顺序追加写入 `audio/mic.wav` 与 `audio/remote.wav`（周期刷新 WAV Header 长度），并维护内存环形缓冲，上游 STT 网络抖动重连时自动补发缓冲帧，确保原声零丢失。
+
+---
+
+## 2. 实时转录：Azure AI Foundry `MAI-Transcribe-2.5` 与抽象适配
+
+### 2.1 首期主力接入（`AzureMaiSttProvider`，参考 `mico`）
+
+`SttProvider` 接口保持厂商无关，首期内置并默认启用基于 **Azure AI Foundry** 的 **MAI-Transcribe-2.5** 流式适配器：
+
+1. **连接与安全校验**：
+   - Daemon 读取 `~/.roso/app.sqlite` 中的 STT 配置（未配置时回退 `.env` 默认值），校验 `maiHost` 必须属于合法 Azure AI 域名后缀（`.services.ai.azure.com`、`.openai.azure.com`、`.cognitiveservices.azure.com`），禁止 HTTP 重定向以防凭据泄露。
+   - 由 Daemon 在服务端发起 WebSocket 连接：`wss://<maiHost>/mai/v1/realtime?intent=transcription`（本地默认 `api-key` Header 鉴权；托管环境兼容 `@azure/identity` `https://ai.azure.com/.default` Bearer Token），API Key 永不暴露给前端浏览器。
+2. **双轨会话与协议交互**：
+   - 双轨模式下为 `mic` 与 `remote` 分别建立流式转录通道（纯麦模式仅建 `mic` 通道）。
+   - 连接建立后发送 `session.update`（指定 `session.audio.input.transcription.model` 为配置的 `mai-transcribe-2.5` 部署名、输入格式 `16kHz PCM16` 及语言/热词上下文），等待 `session.updated` 就绪后流式推送 `input_audio_buffer.append`（设置发送队列背压上限）。
+   - 收到流式增量事件时向前端广播 `interim` 草稿；在 VAD 静音停顿或阶段收尾时提交 `input_audio_buffer.commit`（自动识别并忽略空缓冲返回码 `input_audio_buffer_commit_empty`）。
+
+### 2.2 说话人区分与持久化（SQLite + `transcript.md`）
+
+1. **两级说话人区分**：
+   - 第一级由双轨物理保证：`track = mic` 恒为 **「我（Me）」**，`track = remote` 为 **「远端（Remote）」**，双方同时说话绝不串词。
+   - 第二级按 STT 能力透传：若当前 `SttProvider` 返回原生 Diarization 说话人 ID，则展示为 `远端-1`、`远端-2`，支持会中/会后映射人名别名并存入 `roso.sqlite` 与 `meta.json`。
+2. **双写持久化**：每条发言到达 `committed` 定稿态后，先写入工作区 `.roso/roso.sqlite` 的 `transcript_turns` 表与 FTS5 索引，随后增量追加到 `transcript.md`：
 
 ```markdown
 ### [00:03:12] 远端-1 (张三) {#turn-014}
 
-First let's align on the directory layout for raw audio files.
+First let's align on storing settings and meetings in SQLite.
 
-> 译：我们先对齐一下原始音频文件落盘的目录结构。
+> 译：我们先对齐把设置和会议数据存入 SQLite 的方案。
 <!-- roso:turn id=turn-014 track=remote startMs=192000 endMs=197400 -->
 ```
 
-> 注：未开启实时翻译时省略 `> 译：` 引用行。
+> 注：实时翻译默认关闭（`translation.enabled = false`），未开启时省略 `> 译：` 行。
 
 ---
 
 ## 3. 按需实时翻译流水线
 
-- **默认关闭**：新建会议默认 `translation.enabled = false`，仅当用户在会前配置或会中顶部栏显式开启时才激活翻译链路，节省延迟与 Token 成本。
-- **用户可配策略**：
-  - `targetLang`：目标语言（如 `zh-CN`、`en`、`ja` 等）。
-  - `scope`：翻译范围——「仅翻译远端」或「翻译全部说话人」。
-  - `skipSameLanguage`：自动跳过源语种已等于目标语种的发言（例如目标中文时，纯中文发言不重复翻译）。
-- **执行时机与上下文纠偏**：
-  - 仅对到达 `committed` 状态且符合翻译策略的发言，异步提交给 `LlmProvider`（`translator` 快模型角色），附带本场 `glossary`（术语热词表）与最近 2–3 句发言作为指代上下文。
-  - 译文通过 `turnId` 回填绑定到原发言下方，UI 呈现双语对照流，同时更新 `transcript.md` 对应段落。
+- **默认不翻译**：新建会议默认关闭翻译；用户可在 Web 设置页配置全局偏好，或在会中顶部栏随时开启并选择 `targetLang`（目标语言）与翻译范围（仅远端 / 全部说话人 / 自动跳过同语种）。
+- **增量翻译回填**：仅在句末 `committed` 后异步调用 `LlmProvider`（默认走 Magpie 或用户在设置页指定的轻量翻译模型），携带 `glossary.md` 热词表与前 2 句上下文完成翻译，按 `turnId` 写入 `roso.sqlite`、推送前端双语流并更新 `transcript.md`。
 
 ---
 
-## 4. 会中核心：AI 实时结构化 Workspace 与 Tool Call 编排
+## 4. 会中核心：单写者 Workspace 与「划选写 Note → AI 修改」
 
-### 4.1 数据模型（`WorkspaceDocument`）
+### 4.1 单写者架构（AI Single-Writer）与数据模型
 
-不同于自由像素坐标系，Workspace 是一棵**以时间线为骨架的强结构化文档树**：
+`roso` 采用**「用户只读审阅 + 划选写 Note 指挥 AI 修改」**的单写者模型：所有对 `WorkspaceDocument` 的增删改统一由 AI 编排器通过 Tool Call 完成。因此无需复杂的富文本协同冲突合并或锁机制，界面始终整洁稳定。
 
 ```ts
 interface WorkspaceDocument {
@@ -96,30 +95,19 @@ interface WorkspaceDocument {
 	timelineNodes: Array<{
 		nodeId: string // 如 "node-01"
 		timeLabel: string // 如 "14:00 - 14:08"
-		title: string // 阶段/议题标题
-		lockedByUser: boolean // 用户锁定时 AI 不可修改该节点
+		title: string
 		blocks: WorkspaceBlock[]
 	}>
 }
 
 type WorkspaceBlock =
-	| {
-			blockId: string
-			type: 'markdown'
-			content: string
-			anchors: string[]
-			authoredBy: 'ai' | 'user'
-			lockedByUser: boolean
-			revision: number
-	  }
+	| { blockId: string; type: 'markdown'; content: string; anchors: string[]; revision: number }
 	| {
 			blockId: string
 			type: 'list'
 			style: 'bullet' | 'ordered' | 'checklist'
 			items: Array<{ text: string; checked?: boolean }>
 			anchors: string[]
-			authoredBy: 'ai' | 'user'
-			lockedByUser: boolean
 			revision: number
 	  }
 	| {
@@ -129,8 +117,6 @@ type WorkspaceBlock =
 			code: string
 			caption?: string
 			anchors: string[]
-			authoredBy: 'ai' | 'user'
-			lockedByUser: boolean
 			revision: number
 	  }
 	| {
@@ -139,107 +125,70 @@ type WorkspaceBlock =
 			title: string
 			layout: WireframeNode
 			anchors: string[]
-			authoredBy: 'ai' | 'user'
-			lockedByUser: boolean
 			revision: number
 	  }
+
+interface UserAnnotation {
+	id: string
+	meetingId: string
+	targetScope: 'transcript' | 'workspace'
+	targetId: string // turnId 或 blockId / nodeId
+	selectedText: string // 用户划选的原文片段
+	note: string // 用户填写的修改指令或补充批注
+	status: 'pending' | 'revising' | 'applied'
+	createdAt: string
+}
 ```
 
-> **线框图（Wireframe DSL）设计说明**：采用轻量的声明式组件树（`row` / `col` / `card` / `header` / `list` / `button` / `input`），前端即可渲染成清晰的低保真灰色线框图；落盘到 `workspace.md` 时直接序列化为 ` ```wireframe ` JSON/YAML 围栏，兼顾「可视化表达」与「v1 纯 Markdown 输出」。
+### 4.2 Magpie `group/workflow` 的 Workspace Tool Call 集合
 
-### 4.2 AI 助手的 Workspace Tool Call 权限集
+默认通过本机/配置网关 **Magpie** 调用 **`group/workflow`** 模型，暴露以下结构化工具：
 
-在每次周期性整理任务中，Daemon 向 `LlmProvider`（`workspaceOrganizer` 角色）暴露一组受控 Tool：
+| Tool 名称                  | 作用与行为                                                                                              |
+| -------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `append_timeline_node`     | 当会议推进到新议题或新时间段时，在时间线末尾创建新节点（`title`、`timeLabel`）                          |
+| `add_block`                | 在指定 `nodeId` 下追加文字、列表、Mermaid 图表或线框图（`Wireframe DSL`）块，附带 `anchors`（`turnId`） |
+| `update_block`             | **回溯丰富或按用户 Note 修改既有块**（补充细节、纠正结论、将零散列表升格为流程图或线框图）              |
+| `remove_block`             | 合并冗余内容或根据用户 Note 删除错误块                                                                  |
+| `read_block`               | 按 `blockId` 读取历史块完整内容（配合紧凑纲要节省上下文 Token）                                         |
+| `update_executive_summary` | 更新顶部全局总览、关键决策与实时 Action Items                                                           |
+| `correct_transcript_term`  | 根据用户对转录文字写的 Note，批量修正专有名词/说话人显示并可选加入 `glossary.md`                        |
+| `resolve_annotation`       | 标记某条 `UserAnnotation` 已处理完毕（`status = 'applied'`），附带简短修订说明反馈给 UI                 |
+| `mark_turns_processed`     | 推进已消化转录游标，保证周期任务断点续跑不漏句                                                          |
 
-| Tool 名称                  | 权限与行为                                                                            | 关键约束                                                                                                            |
-| -------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `append_timeline_node`     | 当讨论进入新议题或明显时间阶段时，新增时间线节点                                      | 需给出简洁 `title` 与 `timeLabel`                                                                                   |
-| `add_block`                | 向指定 `nodeId` 追加文字、列表、Mermaid 图表或线框图块                                | 必须附带来源发言 `anchors`（`turnId` 列表）                                                                         |
-| `update_block`             | **回到此前节点修改/丰富既有块**（补充细节、纠正结论、将零散要点升级为流程图或线框图） | 校验 `lockedByUser === false` 与乐观锁 `expectedRevision`；锁定块被调用时返回明确拒绝提示，由 AI 改在旁侧新增补充块 |
-| `read_block`               | 按 `blockId` 按需读取某个历史块的完整正文或 DSL                                       | 只读无副作用；配合紧凑 Workspace 纲要避免每轮全量传输大块内容                                                       |
-| `update_executive_summary` | 滚动刷新顶部全局总览、关键决策与实时 Action Items                                     | 增量合并，不丢失已确认条目                                                                                          |
-| `mark_turns_processed`     | 标记本次已消化的转录 `turnId` 区间                                                    | 保证断点续跑不漏句也不重复提取                                                                                      |
-
-### 4.3 周期性调度、并发控制与 KV Cache 稳定
+### 4.3 周期任务与用户 Note 任务的统一串行队列
 
 ```mermaid
 sequenceDiagram
-    participant T as Transcript Stream
-    participant S as Periodic Scheduler
-    participant AI as LlmProvider (Organizer)
-    participant WS as Workspace Store & MD
+    participant U as 用户界面 (划选写 Note)
+    participant T as MAI 转录定稿流
+    participant Q as 单会议串行编排队列
+    participant M as Magpie (group/workflow)
+    participant DB as roso.sqlite + workspace.md
 
-    T->>S: 新定稿发言累积 (字数/轮次)
-    Note over S: 触发条件：到达周期窗口 (如 90~180s)<br/>或增量字数达阈值，且存在未消化发言
-    S->>S: 串行锁：若上轮仍在跑，新发言合批排队
-    S->>WS: 读取固定前缀 + Workspace Outline + 未消化增量转录
-    S->>AI: 调用 generateWithTools (允许连续多步 Tool Call)
-    AI-->>S: 返回 append_timeline_node / add_block / update_block
-    S->>WS: 校验 lockedByUser 与 revision → 提交 Patch
-    WS-->>T: WebSocket 增量推送到前端 ViewModel + 节流写入 workspace.md
+    T->>Q: 定稿字幕持续累积 (达到周期窗口 90~180s 或字数阈值)
+    U->>Q: 选中文字提交 Note (高优先级插队到下一执行槽)
+    Note over Q: 同一场会议始终单并发执行，杜绝 revision 踩踏
+    Q->>DB: 组装稳定前缀 + Workspace 紧凑纲要 + 待处理 Notes + 增量转录
+    Q->>M: generateWithTools (多步 Tool Call)
+    M-->>Q: update_block / add_block / resolve_annotation ...
+    Q->>DB: 事务写入 roso.sqlite + 节流刷新 workspace.md / context.md
+    DB-->>U: WS 推送增量 Patch 与批注已完成状态 (块高亮提示)
 ```
 
-1. **串行执行与背压合批**：同一场会议同一时间只允许 1 个周期整理任务在执行。若会议语速极快导致前序推理尚未结束，后续到达的转录自动合批到下一轮窗口，绝不并发踩踏 `revision`。
-2. **KV Cache 友好的上下文组装**：
-   - **固定前缀**（可命中模型厂商 Prompt Cache）：系统规范 + Tool Schema + 会前 `context.md`（议程与热词）。
-   - **紧凑 Workspace 纲要**：仅传当前各 `nodeId` / `blockId` 的标题、类型、锁状态与前 120 字摘要；只有 AI 需要深度改写某个旧块时才通过只读 Tool `read_block` 拉取全文，避免长会后半程 Prompt 线性膨胀。
-   - **滚动转录窗口**：已整理的旧发言只保留最近边界几句作为上下文衔接，新产生的未消化发言全量附带，保证 2 小时以上的长会依然稳定不超时。
-
-### 4.4 `workspace.md` 序列化格式
-
-每次 Patch 提交后，Daemon 节流（例如 1s 防抖）将当前 `WorkspaceDocument` 序列化写入会议目录下的 `workspace.md`：
-
-````markdown
-# 全局总览
-
-本场围绕 Rosō 实时架构展开，已确定目录主权与双轨收音方案。
-
-## 实时待办
-
-- [ ] 完成双轨音频混流验证 (@我)
+1. **高优响应用户 Note，零并发冲突**：周期性自动整理（Periodic Tick）与用户划选批注（Note Revision）共用同一场会议的**单并发串行队列**。用户提交 Note 后立即排入队首（若当前正好有一轮推理在跑，等该轮结束后立刻执行 Note 修订），既响应迅速又绝不发生并发覆盖。
+2. **Magpie Prefix KV Cache 稳定设计**：
+   - 系统提示词、Tool Schema 与会前基础背景保持字节级静态，置于消息最前端；
+   - 动态变化的 `# Current Workspace Outline`、`# Pending User Notes` 与 `# New Transcript Turns` 仅附在尾部用户消息中；
+   - 超长会议（120+ 轮）通过滚动归档窗口裁剪已消化的早期逐字稿，保证 2 小时以上会议延迟平稳、上下文不溢出。
 
 ---
 
-## 时间线
+## 5. 会中 Copilot 问答与会后成稿广播
 
-### 14:00 - 14:08 · 背景与产品边界 {#node-01}
-
-<!-- roso:node id=node-01 locked=false -->
-
-<!-- roso:block id=blk-01 type=list authored=ai rev=2 anchors=turn-001..turn-006 -->
-- 明确本地优先运行，不接入任何会议软件内部 API
-- 第一版统一输出标准 Markdown
-
-<!-- roso:block id=blk-02 type=diagram authored=ai rev=1 anchors=turn-007..turn-012 -->
-```mermaid
-flowchart LR
-  Helper --> Daemon --> Workspace
-```
-````
-
----
-
-## 5. 会中 Copilot 问答与人工标记联动
-
-- **人工即时标记（Highlight / Bookmark）**：用户在左栏点击某条转录打星或输入批注时，瞬间生成带音频时间戳的标记并追加到 `context.md`；在下一轮周期整理中作为「用户显式高权重信号」注入 Prompt，确保重点必然进入 Workspace 节点与终版纪要。
-- **会中 Copilot**：独立并发通道（不阻塞周期 Workspace 队列），只读加载 `context.md` + `Workspace Outline` + 相关转录片段进行流式问答；支持用户点击「采纳到 Workspace」，将回答作为 `authoredBy: 'user'` 块插入指定时间线节点。
-
----
-
-## 6. 会后收尾成稿（`notes.md`）与生命周期事件广播
-
-点击结束会议后，Daemon 执行收尾流水线：
-
-1. 优雅关闭 macOS Helper 采集流，刷新并封口 `audio/*.wav` 文件头。
-2. 对剩余未消化的尾部转录触发一次最终 `Workspace` 收口整理。
-3. 调用 `summarizer` 模型，融合 `context.md`（议程与人工批注）+ `workspace.md`（结构化时间线）+ 全局待办，生成面向阅读与分享的最终版 `notes.md`。
-4. 更新 `.roso/index.sqlite` 状态为 `completed`，全程保留所有 `.wav` 与 `.md` 可回溯编辑、音文跳播或换模型重跑。
-
-### 6.1 面向插件基座的生命周期事件派发点
-
-为了让外部扩展天然融入会前/会中/会后数据流，编排器在关键节点向 `PluginHost` 广播标准化内部事件（细节见 [04-plugin-system.md](./04-plugin-system.md)）：
-
-- **会前创建/开录前**：派发 `pre:prepare`，允许插件将补充议程或历史前情以受控建议方式注入 `context.md`。
-- **会中字幕定稿**：派发 `live:transcript-turn`（携带 `TranscriptTurn`）。
-- **会中周期整理完成**：派发 `live:workspace-tick`（携带增量 Patch 与最新 `WorkspaceDocument`）。
-- **会后成稿完成**：派发 `post:completed`，并开放所有已注册 `post:action` 命令（如「生成 PPTX 演示文稿」）读取全量 `MeetingSnapshot`。
+- **会中 Copilot**：独立只读问答通道（调用 Magpie `group/workflow`），读取当前 `Workspace Outline`、相关转录与 `context.md` 流式回答；用户可在某条回答上一键点击「让 AI 加入时间线」，自动生成一条 `UserAnnotation` 交由编排队列落入 Workspace。
+- **会后收尾与生命周期事件广播**：
+  1. 点击「结束会议」后，Daemon 停止 Helper 推流并封口 `audio/*.wav`。
+  2. 执行最后一次尾部转录与未决 Note 收口，随后调用 `group/workflow` 生成结构清晰的终版 `notes.md`，将会议状态置为 `completed`。
+  3. 会后用户在复盘阅读时，**依然可以在 `workspace` 或 `notes` 上选中文字写 Note 让 AI 继续精修纪要**。
+  4. 编排器在 `pre:prepare`、`live:transcript-turn`、`live:workspace-tick`、`post:completed` 等节点向 `PluginHost` 广播事件，无缝衔接单会议与跨会议插件生态（见 [04-plugin-system.md](./04-plugin-system.md)）。

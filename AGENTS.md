@@ -1,11 +1,11 @@
 # Rosō
 
-Local-first personal meeting management monorepo with two independent apps: `apps/web` (React/Basalt MVVM UI, Node/SQLite daemon, `roso` CLI) and `apps/macos` (Go audio capture helper).
+Local-first personal meeting intelligence monorepo with two independent apps: `apps/web` (React/Basalt MVVM UI, Node/SQLite daemon, `roso` CLI) and `apps/macos` (Go audio helper).
 Docs: [README.md](README.md) · [Architecture](docs/01-architecture.md) · [Audio & AI Pipeline](docs/02-audio-and-ai-pipeline.md) · [Quality & Self-Eval](docs/03-quality-and-self-eval.md) · [Plugin System](docs/04-plugin-system.md) · [Retrospective](Retrospective.md)
 
 ## Commands
 
-Run from root with Node >= 26 (`v26.14.0`), pnpm (`12.18.0`), and Go (`1.27`). Env names live in `.env.example`.
+Run from root with Node >= 26 (`v26.14.0`), pnpm (`12.18.0`), and Go (`1.27`). Seed env defaults live in `.env.example`.
 
 ```sh
 pnpm install --frozen-lockfile   # preserve pnpm-lock.yaml for CI supply-chain checks
@@ -24,10 +24,10 @@ pnpm run test:e2e                # L4: Desktop Chromium smoke against built dist
 ## Invariants
 
 - Keep `apps/macos` (Go + planned Swift `ScreenCaptureKit`) and `apps/web` (`@roso/web`, TypeScript + Vite) independent; share contracts via loopback HTTP/WS only.
-- User-selected vault files (`audio/*.wav`, `context.md`, `transcript.md`, `workspace.md`, `notes.md`) are the source of truth; `.roso/index.sqlite` is an index cache.
-- Maintain strict MVVM separation in `apps/web`: keep DOM/JSX out of `src/web/viewmodels/` and network/persistence out of `src/web/views/*.tsx`.
-- Keep STT and LLM providers behind `apps/web/src/server/providers.ts` interfaces; default translation off (`enabled: false`) until opted in by the user.
-- Never point automated tests at a daily vault directory or daily ports; Node tests use `mkdtempSync` and port `0`, and Playwright uses `127.0.0.1:27083` with `ROSO_AI_MOCK=1`.
+- Persist Web-configured settings/keys in `~/.roso/app.sqlite` (`0600`; `.env` is seed fallback only) and meeting state in `<Workspace>/.roso/roso.sqlite` + `.md`/`audio/`/`artifacts/`.
+- Keep the workspace UI read-first (AI single-writer): users select text/blocks and submit notes to drive AI tool-call revisions rather than editing raw Markdown concurrently.
+- Keep STT/LLM behind `apps/web/src/server/providers.ts` (defaults: Azure AI Foundry `mai-transcribe-2.5` and Magpie `group/workflow`); default translation off (`enabled: false`).
+- Never target `~/.roso/app.sqlite`, daily vaults, or daily ports from tests; Node tests use `mkdtempSync` and port `0`, and Playwright uses `127.0.0.1:27083` (`ROSO_AI_MOCK=1`).
 - Never build inside `test:e2e` or start a separate dev server before Playwright; `apps/web/scripts/browser-server.ts` serves pre-built `apps/web/dist/`.
 - Keep API keys out of Git and vault Markdown files; run `git diff --check` before committing.
 
@@ -35,16 +35,16 @@ pnpm run test:e2e                # L4: Desktop Chromium smoke against built dist
 
 Follows `system1-quality`; CI slot definitions live in `.github/workflows/quality-slots.yml` (`quality / Z1: Gate` required on `main`). Status vocabulary: `enforced`, `planned`, `manual`, `N/A`.
 
-- **Exceptions / gaps**: `L2 Runtime` is `N/A` (plain Node.js runtime); Swift `ScreenCaptureKit` capture and self-eval replay scripts are `planned` ([03-quality-and-self-eval.md](docs/03-quality-and-self-eval.md)).
+- **Exceptions / gaps**: `L2 Runtime` is `N/A` (plain Node.js); Swift capture, plugin host, and self-eval replay are `planned` ([03-quality-and-self-eval.md](docs/03-quality-and-self-eval.md)).
 - **L1 coverage scope**: 90% lines / 85% branches / 90% functions in `apps/web/src/` (excludes `.tsx`, `use*` hooks, `types.ts`, `src/cli/`, `src/server/index.ts`); `apps/macos` runs `go test`.
 - **Local hooks**: `pnpm run hooks:install` activates `.githooks/`; `pre-commit` checks staged index snapshots (`S2/S1/L1/G1`), and `pre-push` checks pushed OIDs (`B1/L3/G2`).
 
 ## Resources & Isolation
 
-| Lane  | Endpoint / State                                                                                     | Boundary                                      |
-| ----- | ---------------------------------------------------------------------------------------------------- | --------------------------------------------- |
-| Dev   | `127.0.0.1:7083` (Web), `127.0.0.1:37083` (Daemon), `127.0.0.1:47085` (Helper), `ROSO_WORKSPACE_DIR` | Daily personal vault; never target from tests |
-| Tests | Node: port `0` + `mkdtempSync`; Playwright: `127.0.0.1:27083` (`ROSO_AI_MOCK=1`)                     | Isolated ephemeral fixtures only              |
+| Lane  | Endpoint / State                                                                                                  | Boundary                                                 |
+| ----- | ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| Dev   | `127.0.0.1:7083` (Web), `127.0.0.1:37083` (Daemon), `127.0.0.1:47085` (Helper), `~/.roso/app.sqlite`, daily vault | Daily local settings & personal vault; never touch in CI |
+| Tests | Node: port `0` + `mkdtempSync` DBs/vault; Playwright: `127.0.0.1:27083` (`ROSO_AI_MOCK=1`)                        | Isolated ephemeral fixtures only                         |
 
 ## Retrospective
 

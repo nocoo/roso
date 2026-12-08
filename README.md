@@ -1,26 +1,27 @@
 <h1 align="center">Rosō</h1>
-<p align="center">AI 时代的本地个人会议管理系统（Monorepo：`apps/web` + `apps/macos`），支持实时转录、按需翻译与结构化时间线 Workspace。</p>
+<p align="center">AI 时代的本地个人会议智能基座（Monorepo：`apps/web` + `apps/macos`），支持实时转录、按需翻译、结构化时间线 Workspace 与多语言跨会议插件。</p>
 <p align="center"><a href="docs/README.en.md">English</a></p>
 
 ## 这是什么
 
-`roso` 是一款运行在个人电脑上的本地优先（Local-First）会议管理系统，采用 **`apps/macos`（macOS 原生音频助手）与 `apps/web`（本地 Node/SQLite Daemon + Vite/React 网页 + `roso` CLI）** 独立解耦的 Monorepo 架构：
+`roso` 是一款运行在个人电脑上的本地优先（Local-First）会议智能基座，采用 **`apps/macos`（macOS 原生双轨音频助手）与 `apps/web`（本地常驻 Node/SQLite Daemon + Vite/React 网页 + `roso` CLI）** 独立解耦的 Monorepo 架构：
 
-- **非侵入收音**：不接入任何会议软件内部 API，由独立 `apps/macos` 通过系统音频与麦克风双轨采集。
-- **目录主权**：所有会议音频（`audio/`）与 Markdown 产物（`context.md`、`transcript.md`、`workspace.md`、`notes.md`）直接存放在用户指定目录中，v1 统一输出标准 `.md`。
-- **模型无关与插件化基座**：通过统一 `SttProvider` 与 `LlmProvider` 接口解耦语音转录与大模型能力；基于标准化会前/会中/会后数据流与声明式 UI 槽位，支持轻松扩展插件（如会后自动生成 PPTX 演示文稿）。
+- **非侵入常驻收音**：不接入任何会议软件内部 API，由 `apps/macos` 全局采集系统音频与麦克风双轨声音（支持耳机热插拔）；录制由 Daemon 后台托管，关掉网页也不中断。
+- **SQLite 存储 + 用户目录落盘**：Web 设置页可视化管理配置并存入 `~/.roso/app.sqlite`（`.env` 仅作初始默认值）；会议状态、检索索引存入工作区 SQLite，同时将音频（`audio/`）、Markdown（`context.md`、`transcript.md`、`workspace.md`、`notes.md`）与插件产物落盘在用户文件夹。
+- **只读阅读 + 划选写 Note 驱动 AI 修改**：用户开会与复盘专注阅读，选中任意文字或块写一句短 Note，即可指挥 AI 助手精准修订时间线结构、图表或线框图。
+- **模型解耦与多语言跨会议插件**：抽象 `SttProvider` / `LlmProvider`（默认接入 Azure AI Foundry `MAI-Transcribe-2.5` 与本机 Magpie `group/workflow`）；支持 Node 与多语言（`stdio` JSON-RPC）插件在单场或跨多场会议上扩展功能（如生成 PPTX 并直接在界面预览）。
 
-> 当前仓库处于 **System1 Monorepo 骨架与架构设计阶段**：已完成 `apps/web`（Daemon、Workspace Vault、Markdown 序列化、MVVM ViewModel 与 Basalt Web 壳）、`apps/macos`（独立 Go 模块与 loopback `/health` 桥接单测）及 12 槽位质量门禁；双轨 `ScreenCaptureKit` 采集与自举回放评测流水线正按 `docs/` 规划推进。
+> 当前仓库处于 **System1 Monorepo 骨架与完整架构设计阶段**：已完成 `apps/web` 与 `apps/macos` 独立工程骨架及 12 槽位质量门禁；核心实时流水线、多语言插件宿主与自举回放评测按 `docs/01~04` 推进实施。
 
 ## 功能
 
 - **已落地骨架能力**：
-  - `apps/web`：本地 `WorkspaceVault` 目录初始化与 `.roso/index.sqlite`（SQLite FTS5）索引、`WorkspaceDocument` 到 `workspace.md` 序列化、模型无关 `SttProvider` / `LlmProvider` 接口与 Mock 实现、基于 `@nocoo/basalt` 的 MVVM 网页壳及 `roso` CLI。
+  - `apps/web`：本地 `WorkspaceVault` 目录与 SQLite FTS5 索引、`WorkspaceDocument` 到 `workspace.md` 结构化序列化、`SttProvider` / `LlmProvider` 抽象与 Mock、基于 `@nocoo/basalt` 的 MVVM 网页壳及 `roso` CLI。
   - `apps/macos`：独立 Go `1.27` 模块，提供带浏览器 `Origin` 白名单校验的 `/health` loopback 桥接及单元测试。
-- **规划中核心能力（见架构文档）**：
-  - `apps/macos` 基于 MyGo + Swift `ScreenCaptureKit` 的双轨独立推流（麦克风「我」+ 系统音频「对方」）。
-  - 会中实时分轨转录、默认关闭的按需实时翻译、AI Tool Call 增量维护时间线 Workspace、Copilot 问答与人工重点标记。
-  - 自举测试会议音频生成与回放评测闭环。
+- **规划中核心能力（见架构文档 `01`–`04`）**：
+  - `apps/macos` 基于 MyGo + Swift `ScreenCaptureKit` & `CoreAudio` 的双轨独立推流与麦克风热插拔切换。
+  - Web 设置页管理配置、Azure AI Foundry `MAI-Transcribe-2.5` 实时分轨转录、默认关闭的按需翻译、Magpie `group/workflow` 周期性 Tool Call 梳理时间线 Workspace，以及用户划选文字写 Note 驱动 AI 局部修订。
+  - 支持 Node ESM 与多语言 `stdio` JSON-RPC 的单会议 / 跨会议插件系统及自举音频回放评测闭环。
 
 ## 使用
 
@@ -40,7 +41,7 @@ pnpm run roso -- live
 
 ## 开发
 
-需要 **Node.js >= 26**、**pnpm 12+** 与 **Go 1.27+**。本地环境变量示例见 `.env.example`（不提交任何真实 API Key）：
+需要 **Node.js >= 26**、**pnpm 12+** 与 **Go 1.27+**。初始环境变量种子见 `.env.example`（日常配置通过 Web 设置页完成，不提交真实 API Key）：
 
 ```sh
 pnpm run check        # Biome 代码规范（0 warning）与 TypeScript 类型检查
@@ -62,15 +63,16 @@ pnpm run test:e2e          # L4 浏览器冒烟测试（需先运行 pnpm run bu
 ## 技术栈
 
 - **Web 与 Daemon（`apps/web`）**：TypeScript 7、Vite 8、React 19、`@nocoo/basalt`、Node.js 26 原生 `node:sqlite`（FTS5）、`zod`、`ws`
+- **默认接入模型**：Azure AI Foundry `MAI-Transcribe-2.5`（流式 STT）、Magpie `group/workflow`（LLM）
 - **macOS 助手（`apps/macos`）**：Go 1.27（规划通过 MyGo 接入 Swift `ScreenCaptureKit` & `CoreAudio`）
 - **质量与工程化**：pnpm workspace、Biome、Node 原生测试与 `v8` 覆盖率、Playwright、System1 `base-ci` 12 槽位
 
 ## 文档
 
-- [系统总体架构与领域设计](docs/01-architecture.md)
-- [音频采集、实时转录与 AI Workspace 编排](docs/02-audio-and-ai-pipeline.md)
-- [质量门禁、`base-ci` 槽位与自举评测体系](docs/03-quality-and-self-eval.md)
-- [插件化基座、生命周期数据流与结果呈现协议](docs/04-plugin-system.md)
+- [01 · 系统总体架构与领域设计](docs/01-architecture.md)
+- [02 · 音频采集、MAI 实时转录与 AI Workspace 编排](docs/02-audio-and-ai-pipeline.md)
+- [03 · 质量门禁、`base-ci` 槽位与自举评测体系](docs/03-quality-and-self-eval.md)
+- [04 · 插件化基座、多语言运行时与跨会议协议](docs/04-plugin-system.md)
 - [English Documentation](docs/README.en.md)
 - [AGENTS.md](AGENTS.md) · [apps/macos/AGENTS.md](apps/macos/AGENTS.md) · [Retrospective.md](Retrospective.md)
 

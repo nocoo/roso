@@ -1,22 +1,22 @@
 # 01 · Rosō 总体架构与领域设计
 
-> 本文档定义 `roso` 的产品定位、系统总体拓扑、MVVM 分层架构、模型无关抽象、用户工作区（Workspace Vault）数据模型与会前/会中/会后核心流程。配套细则见 [02-audio-and-ai-pipeline.md](./02-audio-and-ai-pipeline.md)、[03-quality-and-self-eval.md](./03-quality-and-self-eval.md) 与 [04-plugin-system.md](./04-plugin-system.md)。
+> 本文档定义 `roso` 的产品定位、系统总体拓扑、MVVM 分层架构、模型无关抽象与默认接入（Magpie + Azure AI Foundry MAI）、SQLite 与用户目录协同存储模型、只读划选批注交互范式及全生命周期流程。配套细则见 [02-audio-and-ai-pipeline.md](./02-audio-and-ai-pipeline.md)、[03-quality-and-self-eval.md](./03-quality-and-self-eval.md) 与 [04-plugin-system.md](./04-plugin-system.md)。
 
 ---
 
 ## 1. 产品定位与设计原则
 
-`roso` 是一个面向 AI 时代的**个人本地会议管理系统**。每个用户在自己的 Mac 上启动并独占使用，覆盖工作（技术评审、1v1、周会、跨语言沟通、客户交流）与生活（问诊、家庭决策、学习讲座、线下对话）等全部会议场景。
+`roso` 是一个面向 AI 时代的**个人本地会议智能基座（Personal Meeting Intelligence Substrate）**。每个用户在自己的 Mac 上启动并独占使用，覆盖工作（技术评审、1v1、周会、跨语言沟通、客户交流）与生活（问诊、家庭决策、学习讲座、线下对话）等全部会议场景。
 
 ### 核心设计原则
 
-1. **非侵入式采集**：不与 Zoom、Teams、飞书、腾讯会议、微信语音等任何会议软件耦合或注入插件；直接通过 macOS 系统音频与麦克风接口采集声音。
-2. **本地网页启动与运行**：参考 `mico` 架构，采用「macOS 音频助手 + 本地 Node Daemon + 本地浏览器 Web UI」三层架构，打开网页即可开会。
-3. **会中为核心，结构化共创**：打开 `roso` 即进入实时转录、按需实时翻译、周期总结、随时问答、人工标记，以及**AI 驱动的实时结构化 Workspace 时间线**。
-4. **模型完全解耦**：STT（语音转文字）与 LLM（翻译、周期整理、Workspace Tool Call、Copilot、会后成稿）均通过抽象接口接入，支持任意云端或本机模型。
-5. **目录主权与 Markdown 一等公民**：所有会议音频、逐字稿、结构化 Workspace 与纪要均保存在用户指定的本地目录中；v1 统一输出标准 `.md` 文件，后续再拓展外部格式导出。
-6. **MVVM 严格分离与自举完善**：前端逻辑与视图彻底解耦，并内置测试会议生成与回放评测闭环，实现自我测试与持续调优。
-7. **智能基座与天然插件化**：`roso` 作为本地会议智能基座，通过标准化生命周期数据流、受控权限宿主与声明式 UI 槽位原生支持会前/会中/会后插件扩展（见 [04-plugin-system.md](./04-plugin-system.md)）。
+1. **非侵入式全局收音**：不与 Zoom、Teams、飞书、腾讯会议、微信语音等任何会议软件耦合；由 `apps/macos` 直接抓取全局系统音频与默认麦克风双轨声音（自动适配耳机/外接麦热插拔）。
+2. **本地网页运行，Daemon 后台托管**：采用「macOS 音频助手 + 本地 Node/SQLite Daemon + 本地浏览器 Web UI」三层架构；录制与转录生命周期由 Daemon 托管，刷新或误关网页不断录，重开即接回现场。
+3. **阅读为主，划选批注驱动 AI 修改**：用户在会中与会后无需手动编辑排版或改源码；**界面以清晰阅读为主，用户只需选中任意文字或块写一句短批注（Note），由 AI 助手精准执行修订**，彻底消除人机并发写冲突。
+4. **模型接口抽象，开箱对接 Magpie 与 MAI**：通过 `SttProvider` 与 `LlmProvider` 解耦模型厂商；默认内置 **Azure AI Foundry `MAI-Transcribe-2.5`** 流式转录与 **Magpie `group/workflow`** 大模型，全部配置通过 **Web 设置页可视化管理**（`.env` 仅提供初始默认值）。
+5. **SQLite 结构化存储 + 用户目录文件落盘**：用 SQLite 统一管理应用设置、会议结构化状态与全文检索；同时将原始音频（`.wav`）、Markdown 文档（`.md`）与插件产物（`artifacts/`）持久化在用户指定文件夹中。
+6. **天然插件化基座**：贯穿会前、会中、会后与跨会议全局作用域的标准化数据流，原生支持 Node 与多语言（`stdio` JSON-RPC）插件扩展及声明式界面结果展示。
+7. **MVVM 严格分离与自举完善**：前端逻辑与视图彻底解耦，内置测试会议生成与音频回放评测闭环。
 
 ---
 
@@ -25,168 +25,171 @@
 ```mermaid
 flowchart LR
     subgraph OS["macOS 系统与外部会议软件"]
-        MeetingApp["Zoom / Teams / 飞书 / 浏览器 / 线下麦"]
-        SCK["ScreenCaptureKit + CoreAudio"]
+        MeetingApp["任意会议软件 / 浏览器 / 线下麦"]
+        SCK["ScreenCaptureKit (全局系统音) + CoreAudio (热插拔麦)"]
     end
 
-    subgraph Helper["macOS Audio Helper (apps/macos, MyGo + Swift)"]
-        AudioCap["双轨音频采集 (Mic + System)"]
+    subgraph Helper["macOS Audio Helper (apps/macos, Go + Swift)"]
+        AudioCap["双轨独立采集 (Mic + System)"]
         Bridge["Loopback HTTP/WS Bridge (127.0.0.1)"]
     end
 
-    subgraph Daemon["本地 Daemon (apps/web/src/server, Node.js)"]
-        Vault["Workspace Vault (Audio + .md + Artifacts + SQLite)"]
-        Orchestrator["会中实时编排器 (转录 / 翻译 / Workspace / Copilot)"]
-        Providers["Provider 抽象层 (SttProvider / LlmProvider)"]
-        PluginHost["Plugin Host (pre/live/post 钩子与权限裁剪)"]
+    subgraph Daemon["本地常驻 Daemon (apps/web/src/server, Node.js)"]
+        AppDB["本机配置库 (~/.roso/app.sqlite: 设置与凭据)"]
+        Vault["用户工作区 (roso.sqlite 会议库 + Audio + .md + Artifacts)"]
+        Orchestrator["会话与 AI 编排器 (常驻录制 / 转录 / Workspace / 批注修订)"]
+        Providers["Provider 抽象层 (默认 MAI-Transcribe-2.5 + Magpie group/workflow)"]
+        PluginHost["多语言插件宿主 (Node ESM + stdio JSON-RPC, 单会 & 跨会)"]
     end
 
     subgraph Web["本地 Web UI (apps/web/src/web, React + Vite + @nocoo/basalt)"]
         VM["ViewModels (纯 TS 状态机与 Hooks)"]
-        View["Views (纯展示 .tsx 组件 + 声明式插件槽位)"]
+        View["Views (阅读视图 + 划选写 Note + 设置页 + 声明式插件槽位)"]
     end
 
     MeetingApp --> SCK --> AudioCap --> Bridge
-    Bridge -->|"WS PCM 双轨流"| Orchestrator
-    Orchestrator <-->|"HTTP / WS 实时状态推送"| VM
+    Bridge -->|"WS 双轨 PCM (Daemon 直连不断流)"| Orchestrator
+    Orchestrator <-->|"HTTP / WS 状态同步"| VM
     VM <--> View
+    Orchestrator <--> AppDB
     Orchestrator <--> Vault
     Orchestrator <--> Providers
-    Orchestrator <-->|"Lifecycle Events"| PluginHost
-    PluginHost -->|"artifacts/<plugin-id>/"| Vault
+    Orchestrator <-->|"Lifecycle & Cross-Meeting"| PluginHost
+    PluginHost -->|"artifacts/"| Vault
     PluginHost -->|"PluginResult / 进度"| VM
     PluginHost -.->|"复用模型路由"| Providers
 ```
 
-### 进程与访问入口约定
+### 进程职责与入口约定
 
-| 组件             | 技术栈                                                      | 职责边界                                                                                                                        | 本地入口约定                                         |
-| ---------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| **macOS Helper** | `apps/macos`（Go + Swift `ScreenCaptureKit` / `CoreAudio`） | 菜单栏常驻、TCC 权限引导、采集双轨 PCM、向本机推流                                                                              | Loopback HTTP/WS（默认端口可配置，避开 `mico` 端口） |
-| **本地 Daemon**  | `apps/web`（Node.js + TS + `node:sqlite` + `ws`）           | 音频持久化、STT/LLM 路由、周期性 AI 编排、Vault 读写、FTS5 检索                                                                 | Loopback HTTP/WS API；同时提供 `roso` CLI 入口       |
-| **本地 Web UI**  | `apps/web`（React 19 + Vite + `@nocoo/basalt`）             | 用户交互界面，由浏览器通过 Caddy 本地 HTTPS 域名打开（如 `https://roso.dev.hexly.ai`，具体端口在 `system0-machine-caddy` 登记） | 浏览器直接访问                                       |
-
-> 注：与 `mico` 一致，自动化测试必须使用 `mkdtempSync` 临时工作区与随机端口 `0`，严禁读写用户日常 Workspace 目录或日常运行端口。
+| 组件             | 技术栈                                                      | 职责边界                                                                                                               | 本地入口约定                                         |
+| ---------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| **macOS Helper** | `apps/macos`（Go + Swift `ScreenCaptureKit` / `CoreAudio`） | 菜单栏常驻、TCC 权限引导、全局系统音 + 默认麦热插拔跟踪、采集双轨 `16kHz PCM`                                          | Loopback HTTP/WS（默认 `127.0.0.1:47085`）           |
+| **本地 Daemon**  | `apps/web`（Node.js 26 + TS + `node:sqlite` + `ws`）        | **直连 Helper 与 STT 保活录制**、SQLite 设置与会议管理、AI 周期与批注编排、多语言插件宿主、Vault 文件输出              | Loopback HTTP/WS（默认 `127.0.0.1:37083`）+ CLI      |
+| **本地 Web UI**  | `apps/web`（React 19 + Vite 8 + `@nocoo/basalt`）           | 阅读与审阅界面、划选文字提 Note、可视化模型/工作区设置页、插件触发与结果查看（通过 Caddy `https://roso.dev.hexly.ai`） | 浏览器直接访问（关闭页面不中断 Daemon 正在录的会议） |
 
 ---
 
 ## 3. MVVM 严格分层规范
 
-`roso` 在源码组织上强制执行 **Model – ViewModel – View** 三层隔离，保证核心状态逻辑 100% 脱离浏览器 DOM 运行和单测：
+`roso` 在 `apps/web` 中强制执行 **Model – ViewModel – View** 三层隔离，保证核心状态逻辑 100% 脱离浏览器 DOM 运行和单测：
 
-| 层级          | 目录归属                                                  | 职责与硬性约束                                                                                                                                                                                                                                                                                      | 测试归属                                                        |
-| ------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| **Model**     | `apps/web/src/shared/`、`apps/web/src/server/`            | 领域实体与校验 Schema（`zod`）、SQLite 索引库、Vault 文件读写、STT/LLM Provider 实现、AI 编排引擎。禁止引入任何 React / 浏览器 DOM API。                                                                                                                                                            | `L1 Unit` + `L3 Integration`                                    |
-| **ViewModel** | `apps/web/src/web/viewmodels/`                            | 封装全部前端状态、异步流合并与交互动作：<br>1. 纯 TypeScript 状态内核（`*.state.ts` / `*.store.ts`）：管理实时字幕并轨、临时/定稿替换、Workspace 时间线增量 patch 应用、周期任务状态、连接断流状态。<br>2. 薄 React Hook 适配层（`use*ViewModel.ts`）：仅做状态订阅与回调绑定，不包含复杂条件分支。 | `L1 Unit`（无 DOM 直接验证状态机与合并逻辑，计入 90/85 覆盖率） |
-| **View**      | `apps/web/src/web/views/`、`apps/web/src/web/components/` | 纯展示型 `.tsx` 组件，基于 `@nocoo/basalt` Design Token 与控件构建。只读取 ViewModel 输出的状态并派发声明式事件，**禁止在 `.tsx` 中直接发起 `fetch` / `WebSocket` 或操作持久化逻辑**。                                                                                                              | `L4 E2E`（Playwright Desktop Chromium 核心旅程冒烟）            |
+| 层级          | 目录归属                                                  | 职责与硬性约束                                                                                                                                                                                                                                                   | 测试归属                                              |
+| ------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| **Model**     | `apps/web/src/shared/`、`apps/web/src/server/`            | 领域实体与校验 Schema（`zod`）、SQLite 设置与会议库、Vault 文件读写、STT/LLM Provider 实现、AI 编排与插件宿主。禁止引入任何 React / 浏览器 DOM API。                                                                                                             | `L1 Unit` + `L3 Integration`                          |
+| **ViewModel** | `apps/web/src/web/viewmodels/`                            | 封装全部前端状态、异步流合并与交互动作：<br>1. 纯 TypeScript 状态内核（`*.state.ts`）：管理分轨字幕合并、Workspace 增量 Patch、用户划选批注状态、插件任务与设置表单校验。<br>2. 薄 React Hook 适配层（`use*ViewModel.ts`）：仅做状态订阅与动作绑定，零 DOM API。 | `L1 Unit`（无 DOM 直接验证状态机，计入 90/85 覆盖率） |
+| **View**      | `apps/web/src/web/views/`、`apps/web/src/web/components/` | 纯展示型 `.tsx` 组件，基于 `@nocoo/basalt` Design Token 与控件构建。只读取 ViewModel 状态并派发事件，**禁止在 `.tsx` 中直接发起 `fetch` / `WebSocket` 或持久化逻辑**。                                                                                           | `L4 E2E`（Playwright Desktop Chromium 核心旅程冒烟）  |
 
 ### 前端核心 ViewModel 划分
 
-1. `useWorkspaceVaultViewModel`：管理工作区选择/初始化、历史会议列表、FTS5 全文检索、全局设置（模型配置、默认翻译策略、热词表）。
-2. `useMeetingSessionViewModel`：管理单场会议从「会前准备 → 会中录制/转录/重连 → 会后停录收尾」的完整生命周期状态机。
-3. `useTranscriptStreamViewModel`：处理分轨（`me` / `remote`）实时 interim 与 committed 片段合并、说话人名称映射、按需译文挂接、人工重点标记与音文时间戳定位。
-4. `useLiveWorkspaceViewModel`：维护右侧核心 **实时结构化 Workspace**（全局总览卡 + 时间线节点树），应用 Daemon 下发的 AI Tool Call 增量 patch，并管理用户手改锁定（Lock）与行内编辑。
-5. `useCopilotViewModel`：管理会中随问随答上下文、流式回答与“一键写入 Workspace 节点”动作。
-6. `usePluginViewModel`：发现各阶段（会前/会中/会后）可用插件命令、提交 `PluginJob`、接收 WS 进度，并将声明式结果交给 Basalt 结果渲染器。
+1. `useSettingsViewModel`：管理 Web 设置页表单（工作区目录路径、LLM 与 STT 端点/模型/密钥配置、默认翻译开关、全局热词表、插件启停），对接 `/api/settings`。
+2. `useMeetingSessionViewModel`：管理会议列表、跨会议筛选，以及单场会议 `pre → live ⇄ paused → completed` 生命周期与重连恢复。
+3. `useTranscriptStreamViewModel`：处理分轨（`mic` / `remote`）实时 interim 与 committed 字幕合并、说话人映射、按需译文挂接与点击跳播音频时间戳。
+4. `useLiveWorkspaceViewModel`：维护只读结构化时间线 Workspace（全局总览卡 + 时间线节点树），实时应用 AI Tool Call 下发的增量 Patch，并驱动新变更块高亮过渡。
+5. `useSelectionNoteViewModel`：管理用户在转录区或 Workspace 区**划选文本 / 选中块写 Note** 的浮层状态、待处理批注队列（`pending → revising → applied`）与修订定位。
+6. `useCopilotViewModel`：管理会中随问随答流，以及将问答结论委托 AI 写入 Workspace 的动作。
+7. `usePluginViewModel`：统一管理**单场会议级**与**跨会议工作区级**插件命令、表单参数、运行进度与声明式结果展示。
 
 ---
 
-## 4. 模型无关抽象层（Model-Agnostic Providers）
+## 4. 模型无关抽象与首期默认接入（参考 `mico`）
 
-`roso` 不绑定任何模型厂商，所有 AI 能力在 `apps/web/src/server/providers.ts` 下通过最小接口契约解耦：
+接口层保持完全厂商无关（`apps/web/src/server/providers.ts`），同时在首版内置与 `mico` 对齐的高质量默认实现。**所有配置均可在 Web 设置页修改并持久化到 SQLite，环境变量 `.env` 仅作为首次未配置时的默认值种子（优先级：`SQLite 用户保存设置 > 环境变量 > 代码内置默认值`）**。
 
-### 4.1 `SttProvider`（语音转文字接口）
+### 4.1 `SttProvider` 与默认 Azure AI Foundry `MAI-Transcribe-2.5`
 
-- **流式能力（`createStreamSession`）**：接收双轨或单轨 `16kHz Int16LE PCM` 音频帧，输出标准事件流（`interim`、`final`、`error`、`closed`）。
-- **离线重转能力（`transcribeFile`）**：接收本地 `.wav` 文件与热词提示，用于会后高精度重转或评测。
-- **能力声明（`SttCapabilities`）**：
-  - `supportsStreaming: boolean`
-  - `supportsDiarization: boolean`（是否原生支持单轨内多说话人区分）
-  - `supportsHotwords: boolean`
-  - `supportedLanguages: string[]`
-- **默认适配路线**：通过统一协议适配 OpenAI/Azure Realtime Transcription、Deepgram、兼容 WebSocket/HTTP 流式服务、本地推理端点（如 Whisper / MLX / SenseVoice 本地服务），以及测试专用 `MockSttProvider`。
+- **抽象契约**：支持流式 PCM16 会话（`createStreamSession`）、离线音频重转（`transcribeFile`）及能力声明（`supportsStreaming`、`supportsDiarization`、`supportsHotwords`）。
+- **首期默认实现（`AzureMaiSttProvider`，参考 `mico`）**：
+  - 通过 **Azure AI Foundry** Realtime WebSocket 接入：`wss://<maiHost>/mai/v1/realtime?intent=transcription`（校验合法的 `*.services.ai.azure.com` / `*.openai.azure.com` / `*.cognitiveservices.azure.com` 域名，拒绝重定向防凭据泄露）。
+  - 默认流式部署模型标识：`mai-transcribe-2.5`（可在设置页配置具体 deployment 名称、Resource Host 与认证方式：本地 `api-key` 或 Azure `managed-identity` `https://ai.azure.com/.default`）。
+  - **服务端直连**：由 Daemon 直接建立到 MAI 的上游连接并转发 `apps/macos` 送来的 `16kHz Mono Int16LE` 音频流，等待 `session.updated` 后按 VAD 停顿提交 `input_audio_buffer.commit`（优雅忽略空缓冲 `input_audio_buffer_commit_empty`），原始凭据永不下发给浏览器。
+  - **说话人区分**：双轨物理区分「我（Mic）」与「远端（Remote）」；远端轨若当前 STT 返回原生说话人标签则透传渲染为 `远端-1 / 远端-2`。
 
-### 4.2 `LlmProvider`（大语言模型接口）
+### 4.2 `LlmProvider` 与默认 Magpie `group/workflow`
 
-- **文本流式生成（`streamText`）**：用于实时按需翻译、会中 Copilot 问答。
-- **结构化工具调用（`generateWithTools`）**：用于周期性整理 **Live Workspace**（通过标准 Tool Call 增改节点与图表）及会后生成 `notes.md`。
-- **任务角色路由（Model Routing Profiles）**：允许用户按场景分别指定模型：
-  - `translator`：低延迟、高性价比快模型（仅在开启翻译时调用）
-  - `workspaceOrganizer`：强结构化与 Tool Call 稳定模型（驱动周期性 Workspace 更新）
-  - `copilot` / `summarizer`：高推理模型（会中深度问答与会后成稿）
-  - 测试专用 `MockLlmProvider`（完全离线、确定性返回）。
+- **抽象契约**：统一暴露流式文本（`streamText`）、结构化 JSON（`generateJson`）与多步工具调用（`generateWithTools`）。
+- **首期默认实现（`OpenAiCompatibleLlmProvider` → 本机 Magpie 网关）**：
+  - 默认 Base URL：`http://127.0.0.1:3425/v1`
+  - 默认模型：**`group/workflow`**（默认 API Key `magpie`，均可在 Web 设置页随时切换为其他网关、云端 API 或本地 Ollama 模型）。
+  - **KV Cache 亲和**：周期性 Workspace 梳理、用户划选 Note 定向修订、会中 Copilot 与会后纪要默认共享同一 `group/workflow` 模型与稳定系统前缀，最大化命中网关 Prompt Prefix Cache；按需翻译可复用该模型或在设置页单独指定轻量快模型。
 
 ---
 
-## 5. 用户目录（Workspace Vault）与 Markdown 存储模型
+## 5. SQLite 双库分工与用户目录（Workspace Vault）模型
 
-用户首次启动时指定一个本地目录作为个人会议空间（例如 `~/Documents/Roso`）。**文件目录即一等真相源**，任何 Markdown 工具（Obsidian、VS Code）或外部 AI Agent 均可直接读取：
+为兼顾**结构化高频读写/设置管理**、**密钥安全隔离**与**用户文件夹便携透明**，`roso` 采用清晰的「本机配置库 + 工作区会议库与文件目录」双层存储：
+
+### 5.1 本机应用设置库（`~/.roso/app.sqlite`，文件权限 `0600`）
+
+存放**机器级设置与敏感凭据**（不放进用户可同步/分享的会议目录，彻底杜绝网盘或 Git 同步泄露 API Key）：
+
+- `settings` 表：当前激活的 `workspaceRootDir`、LLM 配置（`baseUrl`、`model`、`reasoningEffort`、加密/受保护的 `apiKey`）、STT 配置（`provider`、`maiHost`、`maiDeployment`、`authMode`、`apiKey`）、默认翻译策略（默认 `enabled = false`）、已启用插件开关。
+- Web UI 通过 `GET / PUT /api/settings` 读写配置；接口向前端返回脱敏视图（仅返回 `hasApiKey: true/false`，不回传明文密钥），支持一键「测试连接（Test Connection）」。
+
+### 5.2 用户工作区目录（`<UserWorkspaceRoot>/`）
+
+用户在 Web 设置页指定任意本地路径（如 `~/Documents/Roso`）存放在该空间产生的一切会议数据：
 
 ```text
 <UserWorkspaceRoot>/
 ├── .roso/
-│   ├── index.sqlite          # FTS5 全文检索索引、会议状态缓存、本地索引（可从目录重建）
-│   └── config.json           # 非敏感偏好（默认场景、翻译开关、模型路由配置引用）
+│   └── roso.sqlite           # 会议元数据、转录片段、Workspace 树、用户批注(Notes)、插件运行记录、FTS5 全文检索表
 ├── glossary.md               # 全局个人术语与人名热词表
 ├── profiles/                 # 场景预设模板（技术评审 / 1v1 / 周会 / 医疗问诊 / 家庭讨论等）
-├── plugins/                  # 用户安装或自定义插件（含 plugin.json 清单与入口脚本）
+├── plugins/                  # 用户级多语言扩展插件目录
+├── artifacts/                # 跨会议全局插件输出目录（如周报 PPTX：artifacts/weekly-pptx/2026-W49.pptx）
 └── meetings/
     └── 2026-12-08_1400_arch-review/
-        ├── meta.json         # 会议元信息（id、时间、场景、语言、说话人映射、音频轨道清单）
+        ├── meta.json         # 会议元信息快照（含 parentMeetingId 关联前序会议）
         ├── audio/
         │   ├── mic.wav       # 麦克风轨（我）
         │   └── remote.wav    # 系统音频轨（对方，双轨模式）
-        ├── context.md        # 会前议程、背景资料、本场热词、会中人工批注/星标索引
-        ├── transcript.md     # 实时增量落盘的逐字稿（带时间戳、说话人、可选双语译文）
+        ├── context.md        # 会前议程、背景资料、以及会中/会后用户划选批注记录
+        ├── transcript.md     # 实时增量导出的逐字稿（带时间戳、说话人、可选双语译文）
         ├── workspace.md      # AI 实时梳理的时间线结构化工作区（文字、列表、Mermaid/线框图）
-        ├── notes.md          # 会后生成的最终结构化会议纪要与 Action Items
-        └── artifacts/        # 插件衍生输出目录（如 artifacts/pptx-deck/presentation.pptx）
+        ├── notes.md          # 会后成稿的结构化会议纪要与 Action Items
+        └── artifacts/        # 单场会议插件输出目录（如 artifacts/pptx-deck/presentation.pptx）
 ```
 
-> 敏感凭证（API Keys）通过环境变量或本地受保护配置读取，严禁写入可同步的 `meetings/` 目录或提交至 Git。v1 内核输出统一以 `.md` + `.wav` 为标准；插件可向 `artifacts/<plugin-id>/` 写入二进制或结构化衍生文件（如 `.pptx`），并通过声明式 UI 在前端展示。
+> `roso.sqlite` 提供事务级并发安全与毫秒级跨会议查询；同时每次结构化状态变更均同步刷新对应的 `.md` 文件，保证用户随时用外部阅读器或外部 Agent 直接消费标准 Markdown（v1 核心交付格式）。
 
 ---
 
-## 6. 会中核心界面：实时结构化 Workspace
+## 6. 会中核心界面与「划选写 Note → AI 修改」交互
 
-区别于 `mico` 完全自由坐标的二维画布，`roso` 会中核心区是一个**格式化、按时间线递进的实时结构化 Workspace**。既避免自由画布在高速会议中排版重叠失控，又保留远超纯文本摘要的结构化表达力。
+`roso` 会中与会后界面坚持**单写者（AI Single-Writer）原则**：用户无需在开会时分心排版或直接改 Markdown，所有修订通过**划选写 Note** 驱动。
 
 ```
 +-----------------------------------------------------------------------------------+
-| 顶部状态栏: [录制中 00:24:15]  场景: 技术评审  收音: 双轨(Mic+Sys)  翻译: 关 / [设置]  |
+| 顶部栏: [● 录制中 00:24:15] [暂停] [结束]  场景: 技术评审  翻译: 关  [插件] [设置]   |
 +---------------------------+---------------------------------------+---------------+
-| 左栏：实时转录与标记        | 中央核心：实时结构化 Workspace         | 右栏：AI 辅助  |
+| 左栏：实时转录流 (只读+选注)| 中央核心：实时结构化 Workspace (只读+选注)| 右栏：AI 辅助  |
 |                           |                                       |               |
-| [14:02] 我:               | ## 全局总览 (滚动更新)                 | [周期洞察]     |
-|   今天先对齐存储选型...     | - 核心结论: 确定目录优先 + SQLite 索引  | - 本轮共识...  |
-|   [☆ 标记] [回听]          | - 待办: [ ] 完成双轨 Mixer 原型 (@我)  | - 风险提示...  |
-|                           |                                       |               |
-| [14:03] 远端-1:           | ## 时间线结构 (AI Tool Call 增量维护)   | [会中 Copilot] |
-|   如果音频落盘很大怎么办？  |                                       | > 刚才提到的   |
-|   (可选译文区: 默认关闭)    | ### 14:00 · 背景与边界                |   方案对比？   |
-|                           | - 列表要点...                          |               |
-| [14:05] 我:               |                                       | [提问输入框]   |
-|   我们可以按会议分目录...   | ### 14:03 · 存储结构与线框设计          |               |
-|                           | - [文字/列表块]                        |               |
-| (底部: 实时草稿流动中...)   | - [Mermaid 流程图 / 结构化线框图]      |               |
+| [14:02] 我:               | ## 全局总览 (AI 滚动更新)              | [待处理批注 1] |
+|   今天先对齐存储选型...     | - 核心结论: SQLite 存设置与会议状态     | > "把架构补一张|
+|                           | - 待办: [ ] 接入 MAI 2.5 (@我)         |   时序图..."   |
+| [14:03] 远端-1:           |                                       |   (AI 修订中…) |
+|   配置放页面还是放 env？    | ## 时间线结构 (AI Tool Call 演进)      |               |
+|                           |                                       | [会中 Copilot] |
+| [14:05] 我:               | ### 14:00 · 存储与配置决策             | > 刚才提到的   |
+|   env 只给默认值，页面配... | - [文字/列表块]  <-- 划选弹出 [写 Note] |   方案对比？   |
+|                           | - [Mermaid 图表 / 结构化线框图]        |               |
+| (底部: 实时草稿流动中...)   |                                       | [提问输入框]   |
 +---------------------------+---------------------------------------+---------------+
 ```
 
-### Workspace 支持的格式化块类型
+### 「选中文字写 Note → AI 修改」工作流
 
-1. **Markdown 段落与引用块**：提炼观点、结论、关键数字与原话引用。
-2. **结构化列表与清单**：要点列表、对比表、带状态复选框的 Action Items。
-3. **图表块（Mermaid）**：随着讨论生成并演进架构图、流程图、时序图、状态机。
-4. **线框图块（Wireframe DSL）**：使用轻量声明式线框块（如页面分区/组件树/表单布局描述）在前端渲染为整洁的灰度低保真线框视图，并在落盘 `.md` 时序列化为标准代码块。
-
-AI 助手并非每次全量重写全文，而是通过 **Tool Call 权限**，根据新发言对时间线执行**追加节点（Append）**或**回溯丰富既有节点（Update/Enrich）**，逐步将口语化的零散讨论沉淀为清晰结构。
+1. **划选或点块**：用户在「左栏转录」或「中央 Workspace」选中任意一段文字（或点击某个图表/线框图块右上角的批注图标），弹出轻量输入框。
+2. **写一句自然语言 Note**：例如 _"这里专有名词错了，是 Magpie 不是 Magpy"_、_"结论改一下：已结束会议不续录，改为新建关联会议"_、_"根据这三点补一个流程图"_。
+3. **AI 定向执行 Tool Call**：Daemon 将该 `UserAnnotation` 推入会议编排队列（高优先级），AI 调用 `update_block` / `add_block` / `correct_transcript_term` 等工具完成局部修改，自动更新 SQLite 与 `.md` 文件，并将该批注状态标为 `applied`。
 
 ---
 
 ## 7. 全生命周期能力与演进路线
 
-| 阶段                     | v1 首期范围（重点围绕会中）                                                                                                                                                                                                                                                                                                                                                               | Phase 2+ 演进方向                                                                                                                                               |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **会前<br>Pre-meeting**  | • 零摩擦「一键闪录」直接开会<br>• 场景模板选择（工作/生活预设 Prompt）<br>• 粘贴议程/背景材料至 `context.md`<br>• 配置个人热词表与语言/翻译开关<br>• 双轨 / 纯麦模式切换与 Helper 状态预检                                                                                                                                                                                                | • 系统日历集成与会前自动提醒<br>• 自动召回历史关联会议生成前情简报                                                                                              |
-| **会中<br>In-meeting**   | • 双轨/单轨实时流式转录（按 STT 能力显示说话人）<br>• 默认关闭翻译，支持用户按需开启自动翻译与目标语言<br>• 周期性 AI 总结与 **Live Workspace 时间线 Tool Call 实时梳理**（文字、列表、图表、线框图）<br>• 用户手工编辑与节点锁定（防 AI 覆写）<br>• 会中 Copilot 随时提问（基于当前转录+`context.md`）<br>• 一键打重点星标/短批注（绑定音频时间戳）<br>• 音频持续写盘 + 网络断流缓冲重连 | • 议程进度追踪与偏题/超时提示<br>• 极简桌面悬浮提词小窗<br>• 外部端/离线小模型实时切换                                                                          |
-| **会后<br>Post-meeting** | • 自动整合会前/会中数据生成终版 `notes.md`<br>• 音文同步回听（点击转录跳播 `audio/` 原声）<br>• 手动纠错、热词反哺与局部/全量切换模型重跑<br>• 基于 SQLite FTS5 的本地会议全文检索<br>• 全部资产以标准 `.md` 落于用户目录                                                                                                                                                                 | • 跨会议全局 RAG 问答与待办看板<br>• 远端声纹聚类（独立于 STT 的 Speaker ID）<br>• 多格式导出器（Notion/飞书/PDF）<br>• 暴露 MCP Server / API 供外部 Agent 调用 |
+| 阶段                     | v1 首期范围（重点围绕会中与基座闭环）                                                                                                                                                                                                                                                                                                      | Phase 2+ 演进方向                                                                                    |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| **会前<br>Pre-meeting**  | • Web 设置页配置工作区目录、Magpie `group/workflow` 与 Foundry `MAI-Transcribe-2.5`<br>• 零摩擦一键开会、选择场景模板、关联前序会议（`parentMeetingId`）<br>• 填写议程/背景至 `context.md`、配置热词表与翻译开关（默认关）<br>• 双轨 / 纯麦模式切换与 Helper 连通性检查                                                                    | • 日历同步插件（`pre:prepare` 自动拉取议程）<br>• 历史关联会议自动前情简报插件                       |
+| **会中<br>In-meeting**   | • Daemon 后台常驻录制与 MAI 流式转录（关网页不断录，支持暂停/继续，支持耳机热插拔）<br>• 物理分轨 + 按 STT 能力显示说话人；按需开启自动翻译与目标语言<br>• AI 周期性通过 Tool Call 增改 **Live Workspace 时间线**（文字、列表、Mermaid、线框图）<br>• **用户划选文字/块写 Note 驱动 AI 定向修订**<br>• 会中 Copilot 随时问答与人工重点星标 | • 议程进度追踪与偏题提示插件<br>• 桌面极简悬浮状态窗<br>• 本地离线 STT 模型扩展适配                  |
+| **会后<br>Post-meeting** | • 停录封存音频并自动生成终版 `notes.md`（续聊可一键新建关联会议）<br>• 音文同步点击回听；继续支持**划选写 Note 让 AI 修订纪要或重整结构**，修正术语一键沉淀至 `glossary.md`<br>• 基于 `roso.sqlite` FTS5 的跨会议检索<br>• **插件化基座运行**（支持单会与跨会议多语言插件，如生成 PPTX 并在界面预览结果）                                  | • 跨会议全局 RAG 深度问答<br>• 远端独立声纹聚类<br>• 丰富官方插件生态（PPTX、周报、飞书/Notion/MCP） |
