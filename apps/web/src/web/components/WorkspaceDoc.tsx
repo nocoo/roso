@@ -220,6 +220,7 @@ export function WorkspaceDoc({
 	summary,
 	entities,
 	focus,
+	newestFirst = false,
 	onToggle,
 	onNote,
 }: {
@@ -227,9 +228,11 @@ export function WorkspaceDoc({
 	summary: ExecutiveSummary
 	entities: WorkspaceEntity[]
 	focus: string | null
+	newestFirst?: boolean
 	onToggle: (id: string) => void
 	onNote: NoteHandler
 }) {
+	const orderedNodes = newestFirst ? [...nodes].reverse() : nodes
 	return (
 		<div className="roso-workspace-doc space-y-basalt-layout">
 			<LayerCard
@@ -304,7 +307,7 @@ export function WorkspaceDoc({
 			<EntitiesSection entities={entities} focus={focus} onNote={onNote} />
 
 			<ol className="roso-timeline">
-				{nodes.map((node) => (
+				{orderedNodes.map((node) => (
 					<li key={node.id} className={`roso-node ${focus === node.id ? 'roso-flash' : ''}`}>
 						<div className="roso-node-head" data-target={`workspace:${node.id}`}>
 							<h3 className="min-w-0 truncate text-basalt-lg font-semibold text-basalt-foreground">

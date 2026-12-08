@@ -254,7 +254,7 @@ export function LiveView({
 									})
 								}
 							>
-								<SelectTrigger aria-label="目标语言" className="w-24 shrink-0">
+								<SelectTrigger aria-label="目标语言" className="w-auto min-w-28 shrink-0">
 									<SelectValue />
 								</SelectTrigger>
 								<SelectContent>
@@ -290,7 +290,7 @@ export function LiveView({
 
 			<div className="grid gap-basalt-layout md:min-h-0 md:flex-1 lg:grid-cols-[minmax(260px,1fr)_minmax(0,1.3fr)] xl:grid-cols-[minmax(260px,1fr)_minmax(340px,1.35fr)_minmax(260px,0.95fr)]">
 				<LayerCard className="md:min-h-0">
-					<LayerCard.Header divided>
+					<LayerCard.Header divided className="min-h-14 items-center">
 						<LayerCard.Title>实时转录</LayerCard.Title>
 						<Badge tone="neutral">{`Roso · ${meeting.mode === 'dual' ? '双轨' : '纯麦'}`}</Badge>
 					</LayerCard.Header>
@@ -313,11 +313,8 @@ export function LiveView({
 				</LayerCard>
 
 				<LayerCard className="md:min-h-0">
-					<LayerCard.Header divided>
-						<div className="min-w-0 flex-1 space-y-basalt-space-xs">
-							<LayerCard.Title>Live Workspace</LayerCard.Title>
-							<LayerCard.Description>workspace.md · AI 单写者</LayerCard.Description>
-						</div>
+					<LayerCard.Header divided className="min-h-14 items-center">
+						<LayerCard.Title title="workspace.md · AI 单写者">Live Workspace</LayerCard.Title>
 						<Badge tone={aiStatus.busy ? 'info' : 'neutral'}>
 							{aiStatus.busy ? <Spinner size="sm" /> : <Sparkles className="size-basalt-icon-sm" />}
 							{aiStatus.busy ? aiStatus.label : paused ? '已暂停整理' : aiStatus.label || '监听中'}
@@ -333,6 +330,7 @@ export function LiveView({
 							summary={meeting.workspace.executiveSummary}
 							entities={meeting.workspace.entities ?? []}
 							focus={aiStatus.focusId ?? null}
+							newestFirst
 							onToggle={(actionId) => void onToggleAction(meeting.id, actionId)}
 							onNote={(targetId, quote, element) =>
 								composer.openFor({ scope: 'workspace', targetId, quote }, element)
@@ -342,7 +340,8 @@ export function LiveView({
 				</LayerCard>
 
 				<LayerCard className="md:min-h-0 lg:col-span-2 xl:col-span-1">
-					<LayerCard.Header divided>
+					<LayerCard.Header divided className="min-h-14 items-center">
+						<LayerCard.Title>{rail === 'notes' ? '批注' : 'Copilot'}</LayerCard.Title>
 						<SegmentControl
 							aria-label="辅助面板"
 							value={rail}
@@ -474,9 +473,6 @@ function TranscriptList({
 	onMouseUp: () => void
 	onQuickNote: (turnId: string, quote: string, el: HTMLElement) => void
 }) {
-	const ref = useRef<HTMLDivElement>(null)
-	const pinned = useRef(true)
-
 	const glossaryRegex = useMemo(() => {
 		const valid = glossary.map((w) => w.trim()).filter((w) => w.length >= 2)
 		if (valid.length === 0) return null
@@ -489,23 +485,22 @@ function TranscriptList({
 		() => new Set(recentCommittedTurnIds),
 		[recentCommittedTurnIds],
 	)
-
-	useEffect(() => {
-		const element = ref.current
-		if (element && pinned.current) element.scrollTop = element.scrollHeight
-	})
+	const orderedTurns = useMemo(() => [...turns].reverse(), [turns])
 
 	return (
 		<div
-			ref={ref}
 			className={`-mx-basalt-space-lg min-h-0 flex-1 overflow-y-auto px-basalt-space-lg ${turns.length === 0 && interimTurns.length === 0 ? 'flex flex-col justify-center' : ''}`}
 			role="document"
 			onMouseUp={onMouseUp}
-			onScroll={(event) => {
-				const element = event.currentTarget
-				pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 40
-			}}
 		>
+			{paused ? (
+				<Banner
+					tone="warning"
+					size="sm"
+					description="已暂停 · 音频推流已挂起，继续后追加到同一 WAV"
+				/>
+			) : null}
+
 			{turns.length === 0 && interimTurns.length === 0 ? (
 				<Empty
 					icon={<Mic />}
@@ -514,51 +509,6 @@ function TranscriptList({
 					size="sm"
 				/>
 			) : null}
-
-			{turns.map((turn) => {
-				const tone = speakerTone(turn.track, turn.speaker)
-				return (
-					<article
-						key={turn.id}
-						className={`roso-turn ${tone} ${focus === turn.id ? 'roso-flash' : ''} ${recentCommittedSet.has(turn.id) ? 'roso-just-committed' : ''}`}
-						data-target={`transcript:${turn.id}`}
-					>
-						<header className="roso-turn-head">
-							<span className="roso-speaker">{turn.speaker}</span>
-							<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-								{turn.at}
-							</span>
-							<Button
-								variant="ghost"
-								size="icon-sm"
-								className="roso-reveal ml-auto"
-								icon={<MessageSquarePlus />}
-								aria-label={`批注 ${turn.id}`}
-								title="写 Note"
-								onClick={(e) => onQuickNote(turn.id, turn.text.slice(0, 60), e.currentTarget)}
-							/>
-						</header>
-						<Text>
-							{glossaryRegex
-								? turn.text.split(glossaryRegex).map((part, idx) =>
-										glossarySet.has(part) ? (
-											<mark key={`${part}-${String(idx)}`} className="roso-term">
-												{part}
-											</mark>
-										) : (
-											part
-										),
-									)
-								: turn.text}
-						</Text>
-						{translate && turn.translation ? (
-							<Text size="sm" tone="muted" className="roso-translation">
-								{turn.translation}
-							</Text>
-						) : null}
-					</article>
-				)
-			})}
 
 			{interimTurns.map((interim) => {
 				const chunks = interimChunksByTrack[interim.track] ?? []
@@ -592,13 +542,54 @@ function TranscriptList({
 				)
 			})}
 
-			{paused ? (
-				<Banner
-					tone="warning"
-					size="sm"
-					description="已暂停 · 音频推流已挂起，继续后追加到同一 WAV"
-				/>
-			) : null}
+			{orderedTurns.map((turn) => {
+				const tone = speakerTone(turn.track, turn.speaker)
+				return (
+					<article
+						key={turn.id}
+						className={`roso-turn ${tone} ${focus === turn.id ? 'roso-flash' : ''} ${recentCommittedSet.has(turn.id) ? 'roso-just-committed' : ''}`}
+						data-target={`transcript:${turn.id}`}
+					>
+						<header className="roso-turn-head">
+							<span className="roso-speaker">{turn.speaker}</span>
+							<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+								{turn.at}
+							</span>
+							<Button
+								variant="ghost"
+								size="icon-sm"
+								className="roso-reveal ml-auto"
+								icon={<MessageSquarePlus />}
+								aria-label={`批注 ${turn.id}`}
+								title="写 Note"
+								onClick={(e) => onQuickNote(turn.id, turn.text.slice(0, 60), e.currentTarget)}
+							/>
+						</header>
+						<Text className="whitespace-pre-wrap break-words">
+							{glossaryRegex
+								? turn.text.split(glossaryRegex).map((part, idx) =>
+										glossarySet.has(part) ? (
+											<mark key={`${part}-${String(idx)}`} className="roso-term">
+												{part}
+											</mark>
+										) : (
+											part
+										),
+									)
+								: turn.text}
+						</Text>
+						{translate && turn.translation ? (
+							<Text
+								size="sm"
+								tone="muted"
+								className="roso-translation whitespace-pre-wrap break-words"
+							>
+								{turn.translation}
+							</Text>
+						) : null}
+					</article>
+				)
+			})}
 		</div>
 	)
 }
