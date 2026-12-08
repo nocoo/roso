@@ -179,11 +179,9 @@ export function EntitiesSection({
 								key={entity.id}
 								variant="outline"
 								size="sm"
-								className={
-									focus === entity.id
-										? 'entity-chip max-w-full roso-flash'
-										: 'entity-chip max-w-full'
-								}
+								className={`entity-chip h-auto max-w-full flex-wrap justify-start py-1.5 text-left whitespace-normal ${
+									focus === entity.id ? 'roso-flash' : ''
+								}`}
 								data-target={`workspace:${entity.id}`}
 								title={
 									entity.aliases.length > 0
@@ -193,15 +191,15 @@ export function EntitiesSection({
 								onClick={(event) => onNote(entity.id, entityQuote(entity), event.currentTarget)}
 							>
 								<EntityKindIcon kind={entity.kind} />
-								<span className="truncate font-semibold">{entity.name}</span>
+								<span className="break-words font-semibold">{entity.name}</span>
 								{entity.speakerLabel ? <Badge tone="info">{entity.speakerLabel}</Badge> : null}
 								{entity.relation ? (
-									<span className="truncate text-basalt-sm text-basalt-muted-foreground">
+									<span className="break-words text-basalt-sm text-basalt-muted-foreground">
 										{entity.relation}
 									</span>
 								) : null}
 								{entity.aliases.length > 0 ? (
-									<span className="truncate text-basalt-xs text-basalt-muted-foreground">
+									<span className="break-words text-basalt-xs text-basalt-muted-foreground">
 										≈ {entity.aliases[0]}
 										{entity.aliases.length > 1 ? ` +${entity.aliases.length - 1}` : ''}
 									</span>
