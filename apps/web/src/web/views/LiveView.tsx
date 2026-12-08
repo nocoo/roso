@@ -271,7 +271,7 @@ export function LiveView({
 				<Panel
 					className="transcript-panel"
 					title="实时转录"
-					meta={`MAI-Transcribe · ${meeting.mode === 'dual' ? '双轨' : '纯麦'}`}
+					meta={`Roso · ${meeting.mode === 'dual' ? '双轨' : '纯麦'}`}
 				>
 					<TranscriptList
 						turns={meeting.turns}

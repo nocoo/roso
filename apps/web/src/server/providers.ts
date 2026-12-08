@@ -496,7 +496,7 @@ export class AzureMaiSttProvider implements SttProvider {
 			return {
 				ok: true,
 				latencyMs: Math.round(performance.now() - t0),
-				message: `MAI Realtime (${this.streamingDeployment}) 连接正常`,
+				message: 'Roso 语音转录连接正常',
 			}
 		} catch (err) {
 			return {
@@ -666,7 +666,7 @@ export class MagpieLlmProvider implements LlmProvider {
 			return {
 				ok: true,
 				latencyMs: Math.round(performance.now() - t0),
-				message: `Magpie (${this.model}) 连接正常`,
+				message: 'Roso 连接正常',
 			}
 		} catch (err) {
 			return {
@@ -922,6 +922,6 @@ export class MockLlmProvider implements LlmProvider {
 	}
 
 	async probeConnection(): Promise<{ ok: boolean; latencyMs: number; message: string }> {
-		return { ok: true, latencyMs: 4, message: 'Mock LLM (group/workflow) 连接正常' }
+		return { ok: true, latencyMs: 4, message: 'Roso 连接正常' }
 	}
 }

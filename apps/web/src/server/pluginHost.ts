@@ -171,14 +171,14 @@ export class PluginHost {
 				? [
 						`拉起子进程 ${found.manifest.runtime.command} ${found.manifest.runtime.args.join(' ')}`,
 						'roso.getMeetingSnapshots · 按权限裁剪快照',
-						'roso.invokeLlm · group/workflow 生成大纲',
+						'调用 Roso 生成大纲',
 						'生成产物文件',
 						'写入 artifactDir 与 result.json',
 					]
 				: [
 						`加载 Node ESM 插件 ${found.manifest.id}`,
 						'读取授权范围内的会议快照',
-						'调用基座 group/workflow 提炼内容',
+						'调用 Roso 提炼内容',
 						'写入 artifactDir 与 result.json',
 					]
 

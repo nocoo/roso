@@ -8,7 +8,7 @@ export async function execute(ctx) {
 			(snapshots[0]?.meta?.title ? `${snapshots[0].meta.title} · 跟进纪要` : '会议跟进汇总'),
 	)
 
-	await ctx.reportProgress(2, '调用基座 group/workflow 提炼关键决策与待办')
+	await ctx.reportProgress(2, '调用 Roso 提炼关键决策与待办')
 	const sections = snapshots.map((s) => {
 		const decisions = s.workspace?.document?.executiveSummary?.decisions ?? s.meta.decisions ?? []
 		const actions = s.workspace?.document?.executiveSummary?.actions ?? []

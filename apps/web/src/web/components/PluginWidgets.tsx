@@ -293,7 +293,7 @@ export function PluginRunModal({
 	const steps = activeLiveRun?.steps ?? [
 		`启动插件 ${pluginId}`,
 		'按权限裁剪会议快照',
-		'调用 group/workflow 提炼结构化大纲',
+		'调用 Roso 提炼结构化大纲',
 		'写入产物目录与 result.json',
 	]
 	const stepIdx = activeLiveRun?.currentStep ?? 1

@@ -1434,8 +1434,8 @@ export class MeetingOrchestrator {
 			meetingId,
 			busy: true,
 			label: activeAnnotation
-				? `group/workflow · 正在按批注修订 (${activeAnnotation.targetId})`
-				: 'group/workflow · 梳理时间线',
+				? `Roso · 正在按批注修订 (${activeAnnotation.targetId})`
+				: 'Roso · 梳理时间线',
 			countdown: 0,
 		})
 

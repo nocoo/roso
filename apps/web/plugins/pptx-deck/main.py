@@ -163,7 +163,7 @@ def handle_execute(params):
     max_slides = int(inputs.get("maxSlides") or 8)
     audience = str(inputs.get("audience") or "团队同步")
 
-    rpc_call("roso.reportProgress", {"step": 2, "message": "roso.invokeLlm · group/workflow 生成大纲"})
+    rpc_call("roso.reportProgress", {"step": 2, "message": "调用 Roso 生成大纲"})
     digest_lines = []
     for snap in snapshots:
         meta = snap.get("meta", {})
