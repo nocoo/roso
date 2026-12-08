@@ -5,19 +5,22 @@ import {
 	Input,
 	SegmentedControl,
 	Spinner,
-	Switch,
 	Toolbar,
 	ToolbarTitle,
 } from 'glisse'
 import {
 	ArrowUp,
+	ChevronDown,
 	CornerDownRight,
+	Languages,
 	MessageSquarePlus,
+	Mic,
 	Pause,
 	Play,
 	Plus,
 	Sparkles,
 	Square,
+	Volume2,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { View } from '../App.tsx'
@@ -32,6 +35,12 @@ interface CopilotMessage {
 	text: string
 	shown: number
 }
+
+const languages = [
+	{ value: 'zh', label: '中文' },
+	{ value: 'en', label: 'English' },
+	{ value: 'ja', label: '日本語' },
+]
 
 const prompts = ['刚才两种配置方案怎么对比？', 'Lena 主要关心什么？', '还有哪些没定的问题？']
 
@@ -57,6 +66,7 @@ export function LiveView({
 	onOpen: (view: View) => void
 }) {
 	const [translate, setTranslate] = useState(false)
+	const [target, setTarget] = useState('zh')
 	const [rail, setRail] = useState<'notes' | 'copilot'>('notes')
 	const [confirmEnd, setConfirmEnd] = useState(false)
 	const composer = useSelectionComposer('transcript')
@@ -97,30 +107,61 @@ export function LiveView({
 				aria-label="会议控制"
 				className="live-bar"
 				items={[
-					<span key="rec" className={`rec-pill ${paused ? 'paused' : ''}`}>
+					<Glass key="rec" className={`bar-capsule rec ${paused ? 'paused' : ''}`}>
 						<span className="rec-dot" />
-						<b>{paused ? '已暂停' : '录制中'}</b>
-						<span className="mono">{session.elapsed}</span>
-					</span>,
+						<span className="rec-label">{paused ? '已暂停' : '录制中'}</span>
+						<span className="rec-time">{session.elapsed}</span>
+					</Glass>,
 					<ToolbarTitle
 						key="title"
 						title={liveMeeting.title}
 						subtitle={`${liveMeeting.scene} · 关联 ${liveMeeting.parent}`}
 					/>,
 					'spacer',
-					<span key="meters" className="track-meters">
-						<span>
-							<Meter active={!paused} label="麦克风电平" />我
+					<Glass key="audio" className="bar-capsule audio">
+						<span className="track" title="我 · MacBook Pro 麦克风">
+							<Mic strokeWidth={1.75} />
+							<Meter active={!paused} bars={6} label="麦克风电平" />
 						</span>
-						<span>
-							<Meter active={!paused} label="系统音频电平" />
-							远端
+						<i className="bar-sep" />
+						<span className="track" title="远端 · 系统音频">
+							<Volume2 strokeWidth={1.75} />
+							<Meter active={!paused} bars={6} label="系统音频电平" />
 						</span>
-					</span>,
-					<span key="tr" className="bar-switch">
-						<span>翻译 → 中文</span>
-						<Switch aria-label="实时翻译" checked={translate} onCheckedChange={setTranslate} />
-					</span>,
+					</Glass>,
+					<Glass key="tr" className={`bar-capsule translate ${translate ? 'on' : ''}`}>
+						<button
+							type="button"
+							role="switch"
+							aria-checked={translate}
+							className="tr-toggle"
+							title={translate ? '关闭实时翻译' : '开启实时翻译'}
+							onClick={() => setTranslate(!translate)}
+						>
+							<Languages strokeWidth={1.75} />
+							<span>{translate ? '翻译中' : '翻译'}</span>
+						</button>
+						{translate ? (
+							<>
+								<i className="bar-sep" />
+								<label className="tr-lang">
+									<span>{languages.find((item) => item.value === target)?.label}</span>
+									<ChevronDown strokeWidth={2} />
+									<select
+										aria-label="目标语言"
+										value={target}
+										onChange={(event) => setTarget(event.target.value)}
+									>
+										{languages.map((item) => (
+											<option key={item.value} value={item.value}>
+												{item.label}
+											</option>
+										))}
+									</select>
+								</label>
+							</>
+						) : null}
+					</Glass>,
 					[
 						{
 							label: paused ? '继续录制' : '暂停录制',
@@ -128,7 +169,12 @@ export function LiveView({
 							onSelect: () => session.setRecord(paused ? 'live' : 'paused'),
 						},
 					],
-					<Button key="end" destructive icon={<Square />} onClick={() => setConfirmEnd(true)}>
+					<Button
+						key="end"
+						tint="oklch(0.6 0.21 22)"
+						icon={<Square />}
+						onClick={() => setConfirmEnd(true)}
+					>
 						结束
 					</Button>,
 				]}
