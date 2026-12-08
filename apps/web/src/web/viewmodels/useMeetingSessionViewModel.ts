@@ -50,72 +50,75 @@ export function useMeetingSessionViewModel() {
 		return data.meeting
 	}, [])
 
-	const bootstrap = useCallback(async () => {
-		try {
-			const [liveRes, settingsRes, glossaryRes, pluginsRes, meetingsRes, tagsRes, seriesRes] =
-				await Promise.all([
-					fetch('/api/live'),
-					fetch('/api/settings'),
-					fetch('/api/glossary'),
-					fetch('/api/plugins'),
-					fetch('/api/meetings'),
-					fetch('/api/tags'),
-					fetch('/api/series'),
-				])
+	const bootstrap = useCallback(
+		async (options?: { preserveView?: boolean }) => {
+			try {
+				const [liveRes, settingsRes, glossaryRes, pluginsRes, meetingsRes, tagsRes, seriesRes] =
+					await Promise.all([
+						fetch('/api/live'),
+						fetch('/api/settings'),
+						fetch('/api/glossary'),
+						fetch('/api/plugins'),
+						fetch('/api/meetings'),
+						fetch('/api/tags'),
+						fetch('/api/series'),
+					])
 
-			const liveData = liveRes.ok
-				? ((await liveRes.json()) as { helper?: { reachable?: boolean } })
-				: {}
-			const settingsData = settingsRes.ok
-				? ((await settingsRes.json()) as { settings: PublicAppSettings })
-				: null
-			const glossaryData = glossaryRes.ok
-				? ((await glossaryRes.json()) as { terms: string[] })
-				: { terms: [] }
-			const pluginsData = pluginsRes.ok
-				? ((await pluginsRes.json()) as {
-						plugins: Array<PluginManifest & { enabled: boolean }>
-						runs: PluginRunRecord[]
-					})
-				: { plugins: [], runs: [] }
-			const meetingsData = meetingsRes.ok
-				? ((await meetingsRes.json()) as { meetings: MeetingSummary[] })
-				: { meetings: [] }
-			const tagsData = tagsRes.ok
-				? ((await tagsRes.json()) as { tags: WorkspaceTag[] })
-				: { tags: [] }
-			const seriesData = seriesRes.ok
-				? ((await seriesRes.json()) as { series: MeetingSeries[] })
-				: { series: [] }
+				const liveData = liveRes.ok
+					? ((await liveRes.json()) as { helper?: { reachable?: boolean } })
+					: {}
+				const settingsData = settingsRes.ok
+					? ((await settingsRes.json()) as { settings: PublicAppSettings })
+					: null
+				const glossaryData = glossaryRes.ok
+					? ((await glossaryRes.json()) as { terms: string[] })
+					: { terms: [] }
+				const pluginsData = pluginsRes.ok
+					? ((await pluginsRes.json()) as {
+							plugins: Array<PluginManifest & { enabled: boolean }>
+							runs: PluginRunRecord[]
+						})
+					: { plugins: [], runs: [] }
+				const meetingsData = meetingsRes.ok
+					? ((await meetingsRes.json()) as { meetings: MeetingSummary[] })
+					: { meetings: [] }
+				const tagsData = tagsRes.ok
+					? ((await tagsRes.json()) as { tags: WorkspaceTag[] })
+					: { tags: [] }
+				const seriesData = seriesRes.ok
+					? ((await seriesRes.json()) as { series: MeetingSeries[] })
+					: { series: [] }
 
-			const liveMtg = meetingsData.meetings.find(
-				(m) => m.status === 'live' || m.status === 'paused',
-			)
-			const targetId = liveMtg?.id ?? meetingsData.meetings[0]?.id ?? null
+				const liveMtg = meetingsData.meetings.find(
+					(m) => m.status === 'live' || m.status === 'paused',
+				)
+				const targetId = liveMtg?.id ?? meetingsData.meetings[0]?.id ?? null
 
-			setState((prev) => ({
-				...prev,
-				meetings: meetingsData.meetings,
-				settings: settingsData?.settings ?? prev.settings,
-				glossary: glossaryData.terms,
-				tags: tagsData.tags,
-				series: seriesData.series,
-				plugins: pluginsData.plugins,
-				pluginRuns: pluginsData.runs,
-				helperReachable: Boolean(liveData.helper?.reachable),
-				activeView: liveMtg ? 'live' : 'meetings',
-			}))
+				setState((prev) => ({
+					...prev,
+					meetings: meetingsData.meetings,
+					settings: settingsData?.settings ?? prev.settings,
+					glossary: glossaryData.terms,
+					tags: tagsData.tags,
+					series: seriesData.series,
+					plugins: pluginsData.plugins,
+					pluginRuns: pluginsData.runs,
+					helperReachable: Boolean(liveData.helper?.reachable),
+					activeView: options?.preserveView ? prev.activeView : liveMtg ? 'live' : 'meetings',
+				}))
 
-			if (targetId) {
-				await fetchMeetingDetail(targetId, liveMtg ? 'live' : undefined)
+				if (targetId) {
+					await fetchMeetingDetail(targetId, !options?.preserveView && liveMtg ? 'live' : undefined)
+				}
+				setError(null)
+			} catch (err) {
+				setError(err instanceof Error ? err.message : '加载工作区失败')
+			} finally {
+				setLoading(false)
 			}
-			setError(null)
-		} catch (err) {
-			setError(err instanceof Error ? err.message : '加载工作区失败')
-		} finally {
-			setLoading(false)
-		}
-	}, [fetchMeetingDetail])
+		},
+		[fetchMeetingDetail],
+	)
 
 	useEffect(() => {
 		void bootstrap()
@@ -492,7 +495,7 @@ export function useMeetingSessionViewModel() {
 		const res = await fetch('/api/workspace/rebuild', { method: 'POST' })
 		if (!res.ok) throw new Error(`HTTP ${res.status}`)
 		const out = (await res.json()) as { rebuiltMeetings: number }
-		await bootstrap()
+		await bootstrap({ preserveView: true })
 		return out
 	}, [bootstrap])
 
