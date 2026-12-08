@@ -232,6 +232,58 @@ export class WorkspaceVault {
 		return tag
 	}
 
+	updateTag(tagId: string, patch: { name?: string; color?: TagColor }): WorkspaceTag | null {
+		const existing = this.listTags().find((t) => t.id === tagId)
+		if (!existing) return null
+		const nextName = patch.name !== undefined ? patch.name.trim().slice(0, 32) : existing.name
+		if (!nextName) throw new Error('Tag name cannot be empty')
+		const conflict = this.listTags().find(
+			(t) => t.id !== tagId && t.name.toLowerCase() === nextName.toLowerCase(),
+		)
+		if (conflict) throw new Error('Tag name already exists')
+		const nextColor: TagColor =
+			patch.color && TAG_COLORS.includes(patch.color) ? patch.color : existing.color
+		this.db
+			.prepare('UPDATE tags SET name = ?, color = ? WHERE id = ?')
+			.run(nextName, nextColor, tagId)
+		return { ...existing, name: nextName, color: nextColor }
+	}
+
+	reorderTags(orderedIds: readonly string[]): WorkspaceTag[] {
+		const current = this.listTags()
+		const byId = new Map(current.map((t) => [t.id, t]))
+		const seen = new Set<string>()
+		const finalOrder: WorkspaceTag[] = []
+		for (const id of orderedIds) {
+			const tag = byId.get(id)
+			if (tag && !seen.has(id)) {
+				seen.add(id)
+				finalOrder.push(tag)
+			}
+		}
+		for (const tag of current) {
+			if (!seen.has(tag.id)) finalOrder.push(tag)
+		}
+		const stmt = this.db.prepare('UPDATE tags SET sort_order = ? WHERE id = ?')
+		finalOrder.forEach((tag, index) => {
+			stmt.run(index + 1, tag.id)
+		})
+		// Re-normalize stored tag_ids_json on all meetings to match the updated fixed order
+		const rows = this.db.prepare('SELECT id, tag_ids_json FROM meetings').all() as Array<{
+			id: string
+			tag_ids_json: string
+		}>
+		const updateMtg = this.db.prepare('UPDATE meetings SET tag_ids_json = ? WHERE id = ?')
+		for (const row of rows) {
+			const ids = JSON.parse(String(row.tag_ids_json || '[]')) as string[]
+			if (ids.length > 1) {
+				const normalized = this.normalizeTagIds(ids)
+				updateMtg.run(JSON.stringify(normalized), row.id)
+			}
+		}
+		return this.listTags()
+	}
+
 	deleteTag(tagId: string): boolean {
 		const res = this.db.prepare('DELETE FROM tags WHERE id = ?').run(tagId)
 		if (Number(res.changes) === 0) return false

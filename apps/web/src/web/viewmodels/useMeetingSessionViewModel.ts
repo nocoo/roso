@@ -293,6 +293,35 @@ export function useMeetingSessionViewModel() {
 		setState((prev) => reduceLiveWsEvent(prev, { type: 'tags_updated', tags: data.tags }))
 	}, [])
 
+	const updateTag = useCallback(
+		async (tagId: string, patch: { name?: string; color?: TagColor }) => {
+			const res = await fetch(`/api/tags/${encodeURIComponent(tagId)}`, {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(patch),
+			})
+			if (!res.ok) {
+				const err = (await res.json().catch(() => ({}))) as { error?: string }
+				throw new Error(err.error ?? `HTTP ${res.status}`)
+			}
+			const data = (await res.json()) as { tag: WorkspaceTag; tags: WorkspaceTag[] }
+			setState((prev) => reduceLiveWsEvent(prev, { type: 'tags_updated', tags: data.tags }))
+			return data.tag
+		},
+		[],
+	)
+
+	const reorderTags = useCallback(async (ids: string[]) => {
+		const res = await fetch('/api/tags/reorder', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ ids }),
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { tags: WorkspaceTag[] }
+		setState((prev) => reduceLiveWsEvent(prev, { type: 'tags_updated', tags: data.tags }))
+	}, [])
+
 	const createSeries = useCallback(async (name: string) => {
 		const res = await fetch('/api/series', {
 			method: 'POST',
@@ -491,6 +520,8 @@ export function useMeetingSessionViewModel() {
 		renameMeeting,
 		updateMeetingMeta,
 		createTag,
+		updateTag,
+		reorderTags,
 		deleteTag,
 		createSeries,
 		updateMeetingTranslation,

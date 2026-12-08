@@ -55,6 +55,19 @@ const CreateTagSchema = z.object({
 	color: z.enum(TAG_COLORS as unknown as [TagColor, ...TagColor[]]).optional(),
 })
 
+const UpdateTagSchema = z
+	.object({
+		name: z.string().trim().min(1).max(32).optional(),
+		color: z.enum(TAG_COLORS as unknown as [TagColor, ...TagColor[]]).optional(),
+	})
+	.refine((v) => v.name !== undefined || v.color !== undefined, {
+		message: 'At least one of name or color is required',
+	})
+
+const ReorderTagsSchema = z.object({
+	ids: z.array(z.string().min(1)),
+})
+
 const CreateSeriesSchema = z.object({
 	name: z.string().trim().min(1).max(80),
 })
@@ -421,9 +434,43 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				return
 			}
 
-			const tagDeleteMatch = path.match(/^\/api\/tags\/([^/]+)$/)
-			if (method === 'DELETE' && tagDeleteMatch?.[1]) {
-				const tagId = decodeURIComponent(tagDeleteMatch[1])
+			if (method === 'POST' && path === '/api/tags/reorder') {
+				const parsed = ReorderTagsSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_TAG_ORDER', issues: parsed.error.issues })
+					return
+				}
+				const tags = vault.reorderTags(parsed.data.ids)
+				broadcast({ type: 'tags_updated', tags })
+				sendJson(res, 200, { tags })
+				return
+			}
+
+			const tagItemMatch = path.match(/^\/api\/tags\/([^/]+)$/)
+			if (method === 'PATCH' && tagItemMatch?.[1]) {
+				const parsed = UpdateTagSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_TAG', issues: parsed.error.issues })
+					return
+				}
+				const tagId = decodeURIComponent(tagItemMatch[1])
+				try {
+					const updated = vault.updateTag(tagId, parsed.data)
+					if (!updated) {
+						sendJson(res, 404, { error: 'NOT_FOUND' })
+						return
+					}
+					const tags = vault.listTags()
+					broadcast({ type: 'tags_updated', tags })
+					sendJson(res, 200, { tag: updated, tags })
+				} catch (err) {
+					sendJson(res, 400, { error: (err as Error).message })
+				}
+				return
+			}
+
+			if (method === 'DELETE' && tagItemMatch?.[1]) {
+				const tagId = decodeURIComponent(tagItemMatch[1])
 				vault.deleteTag(tagId)
 				const tags = vault.listTags()
 				broadcast({ type: 'tags_updated', tags })

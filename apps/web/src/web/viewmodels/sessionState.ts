@@ -10,7 +10,7 @@ import type {
 	WorkspaceTag,
 } from '../../shared/types.ts'
 
-export type AppViewTab = 'meetings' | 'live' | 'review' | 'settings'
+export type AppViewTab = 'meetings' | 'live' | 'review' | 'tags' | 'settings'
 
 export interface StreamChunk {
 	id: number

@@ -171,6 +171,21 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			assert.equal(vault.listMeetings({ seriesId: series.id }).length, 1)
 			assert.equal(vault.listMeetings({ query: 'Magpie' }).length, 1)
 
+			// Update tag name/color and reorder tags -> meetings' tagIds re-normalize to new fixed order
+			const renamedTag = vault.updateTag(tagPerf.id, { name: '性能调优', color: 'peach' })
+			assert.equal(renamedTag?.name, '性能调优')
+			assert.equal(renamedTag?.color, 'peach')
+			assert.equal(vault.updateTag('missing-tag', { name: 'X' }), null)
+			assert.throws(() => vault.updateTag(tagPerf.id, { name: '架构评审' }), /already exists/)
+			assert.throws(() => vault.updateTag(tagPerf.id, { name: '   ' }), /cannot be empty/)
+
+			const reordered = vault.reorderTags([tagPerf.id, tagArch.id])
+			assert.deepEqual(
+				reordered.map((t) => t.id),
+				[tagPerf.id, tagArch.id],
+			)
+			assert.deepEqual(vault.getMeeting(parent.id)?.tagIds, [tagPerf.id, tagArch.id])
+
 			// Deleting a tag removes it from meetings as well
 			assert.equal(vault.deleteTag(tagPerf.id), true)
 			assert.equal(vault.deleteTag('missing-tag'), false)

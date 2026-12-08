@@ -7,12 +7,14 @@ test('completes full Glissé meeting lifecycle: create, live transcript & worksp
 	await expect(page.getByText('Daemon 运行中')).toBeVisible()
 	await expect(page.getByRole('button', { name: '新建会议' })).toBeVisible()
 
-	// 0a. Create a candy-colored tag in the left sidebar
-	await page.getByRole('button', { name: '新建标签' }).click()
+	// 0a. Open dedicated Tags Management page via sidebar entry and create a candy-colored tag
+	await page.getByRole('button', { name: '标签管理' }).click()
+	await expect(page.getByRole('heading', { name: '新建标签' })).toBeVisible()
 	await page.getByLabel('新标签名称').fill('架构评审')
 	await page.getByRole('button', { name: '糖果色 sky' }).click()
-	await page.getByRole('button', { name: '添加', exact: true }).click()
+	await page.getByRole('button', { name: '添加标签' }).click()
 	await expect(page.getByText('已创建标签「架构评审」')).toBeVisible()
+	await page.getByRole('button', { name: '会议库' }).click()
 
 	// 0b. Start a meeting with default start-time title, then discard recording via end dialog
 	await page.getByRole('button', { name: '新建会议' }).click()

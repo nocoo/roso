@@ -214,6 +214,21 @@ describe('Daemon HTTP & WS contract', () => {
 		assert.equal(byTagRes.status, 200)
 		assert.equal(((await byTagRes.json()) as { meetings: unknown[] }).meetings.length, 1)
 
+		const patchTagRes = await fetch(`${baseUrl}/api/tags/${encodeURIComponent(createdTag.id)}`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: '系统架构', color: 'mint' }),
+		})
+		assert.equal(patchTagRes.status, 200)
+		assert.equal(((await patchTagRes.json()) as { tag: { name: string } }).tag.name, '系统架构')
+
+		const reorderRes = await fetch(`${baseUrl}/api/tags/reorder`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ ids: [createdTag.id] }),
+		})
+		assert.equal(reorderRes.status, 200)
+
 		const delTagRes = await fetch(`${baseUrl}/api/tags/${encodeURIComponent(createdTag.id)}`, {
 			method: 'DELETE',
 		})

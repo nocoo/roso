@@ -148,7 +148,7 @@ export function TagPicker({
 	tags,
 	selectedIds,
 	onChange,
-	emptyHint = '可在左侧栏点击「+」新建彩色标签',
+	emptyHint = '暂无标签 · 前往左侧「标签管理」新建',
 }: {
 	tags: readonly WorkspaceTag[]
 	selectedIds: readonly string[]
