@@ -205,7 +205,11 @@ export function LiveView({
 				}
 				filters={
 					<>
-						<Badge tone={paused ? 'warning' : 'danger'} dot className="font-mono tabular-nums">
+						<Badge
+							tone={paused ? 'warning' : 'danger'}
+							dot
+							className="font-basalt-mono tabular-nums"
+						>
 							{paused ? '已暂停' : '录制中'} · {formatDurationClock(liveSec)}
 						</Badge>
 						<span
@@ -259,7 +263,7 @@ export function LiveView({
 									})
 								}
 							>
-								<SelectTrigger size="sm" aria-label="目标语言" className="w-[116px]">
+								<SelectTrigger size="sm" aria-label="目标语言" className="w-28">
 									<SelectValue />
 								</SelectTrigger>
 								<SelectContent>
@@ -322,11 +326,7 @@ export function LiveView({
 							<LayerCard.Description>workspace.md · AI 单写者</LayerCard.Description>
 						</div>
 						<Badge tone={aiStatus.busy ? 'info' : 'neutral'}>
-							{aiStatus.busy ? (
-								<Spinner size="sm" className="mr-1" />
-							) : (
-								<Sparkles className="mr-1 size-basalt-icon-sm" />
-							)}
+							{aiStatus.busy ? <Spinner size="sm" /> : <Sparkles className="size-basalt-icon-sm" />}
 							{aiStatus.busy ? aiStatus.label : paused ? '已暂停整理' : aiStatus.label || '监听中'}
 						</Badge>
 					</LayerCard.Header>
@@ -418,7 +418,7 @@ export function LiveView({
 							并自动定稿会议标题；也可以选择「放弃录制」，直接丢弃本次录音与记录。
 						</DialogDescription>
 					</DialogHeader>
-					<DialogFooter className="flex-wrap gap-basalt-space-sm">
+					<DialogFooter>
 						<Button variant="outline" onClick={() => setConfirmEnd(false)}>
 							继续开会
 						</Button>
@@ -530,7 +530,7 @@ function TranscriptList({
 								<Badge tone={tone === 'me' ? 'info' : tone === 'remote-b' ? 'warning' : 'success'}>
 									{turn.speaker}
 								</Badge>
-								<span className="font-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+								<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 									{turn.at}
 								</span>
 							</div>
@@ -543,7 +543,7 @@ function TranscriptList({
 								onClick={(e) => onQuickNote(turn.id, turn.text.slice(0, 60), e.currentTarget)}
 							/>
 						</div>
-						<p className="m-0 text-basalt-md leading-basalt-relaxed text-basalt-foreground">
+						<Text>
 							{glossaryRegex
 								? turn.text.split(glossaryRegex).map((part, idx) =>
 										glossarySet.has(part) ? (
@@ -558,9 +558,11 @@ function TranscriptList({
 										),
 									)
 								: turn.text}
-						</p>
+						</Text>
 						{translate && turn.translation ? (
-							<p className="m-0 text-basalt-sm text-basalt-muted-foreground">{turn.translation}</p>
+							<Text size="sm" tone="muted">
+								{turn.translation}
+							</Text>
 						) : null}
 					</LayerCard>
 				)
@@ -577,11 +579,11 @@ function TranscriptList({
 							<Badge tone={tone === 'me' ? 'info' : tone === 'remote-b' ? 'warning' : 'success'}>
 								{interim.speaker}
 							</Badge>
-							<Badge tone="danger" dot className="font-mono tabular-nums">
+							<Badge tone="danger" dot className="font-basalt-mono tabular-nums">
 								实时 · {interim.at}
 							</Badge>
 						</div>
-						<p className="m-0 text-basalt-md leading-basalt-relaxed text-basalt-foreground">
+						<Text>
 							{hasSplit ? (
 								<>
 									{chunks.map((chunk) => (
@@ -595,7 +597,7 @@ function TranscriptList({
 								interim.text
 							)}
 							<span className="roso-caret" />
-						</p>
+						</Text>
 					</LayerCard>
 				)
 			})}
@@ -653,19 +655,19 @@ function NotesRail({
 											: 'neutral'
 								}
 							>
-								{item.status === 'revising' ? <Spinner size="sm" className="mr-1" /> : null}
+								{item.status === 'revising' ? <Spinner size="sm" /> : null}
 								{STATUS_TEXT[item.status]}
 							</Badge>
 							<Code>{item.targetId}</Code>
 						</div>
 						{item.quote ? (
-							<blockquote className="m-0 border-l-2 border-basalt-border pl-basalt-space-sm text-basalt-sm text-basalt-muted-foreground">
+							<blockquote className="border-l-2 border-basalt-border pl-basalt-space-sm text-basalt-sm text-basalt-muted-foreground">
 								{item.quote}
 							</blockquote>
 						) : null}
-						<Text size="md">{item.note}</Text>
+						<Text>{item.note}</Text>
 						{item.result ? (
-							<div className="flex items-center gap-basalt-space-xs pt-0.5 text-basalt-xs font-mono text-basalt-muted-foreground">
+							<div className="flex items-center gap-basalt-space-xs pt-0.5 font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
 								<CornerDownRight className="size-basalt-icon-sm shrink-0" />
 								<span className="break-all">{item.result}</span>
 							</div>
@@ -675,15 +677,17 @@ function NotesRail({
 			)}
 
 			{glossary.length > 0 ? (
-				<LayerCard padding="sm" className="flex flex-wrap items-center gap-basalt-space-xs">
-					<Text size="xs" tone="muted">
-						热词表 ({glossary.length})
-					</Text>
-					{glossary.slice(-5).map((word) => (
-						<Badge key={word} tone="info">
-							{word}
-						</Badge>
-					))}
+				<LayerCard padding="sm">
+					<div className="flex flex-wrap items-center gap-basalt-space-xs">
+						<Text size="xs" tone="muted">
+							热词表 ({glossary.length})
+						</Text>
+						{glossary.slice(-5).map((word) => (
+							<Badge key={word} tone="info">
+								{word}
+							</Badge>
+						))}
+					</div>
 				</LayerCard>
 			) : null}
 		</LayerCard.Body>
@@ -751,9 +755,7 @@ function CopilotRail({
 								outlined={message.role === 'user'}
 								className="space-y-basalt-space-sm"
 							>
-								<Text size="md" className="leading-basalt-relaxed">
-									{message.text}
-								</Text>
+								<Text>{message.text}</Text>
 								{message.role === 'ai' ? (
 									<Button
 										size="sm"
@@ -770,7 +772,7 @@ function CopilotRail({
 				</div>
 			</LayerCard.Body>
 
-			<LayerCard.Footer className="flex-col items-stretch gap-basalt-space-sm">
+			<LayerCard.Well className="flex-none space-y-basalt-space-sm">
 				<div className="flex flex-wrap gap-basalt-space-xs">
 					{QUICK_PROMPTS.map((prompt) => (
 						<Button
@@ -808,7 +810,7 @@ function CopilotRail({
 						disabled={!draft.trim()}
 					/>
 				</form>
-			</LayerCard.Footer>
+			</LayerCard.Well>
 		</>
 	)
 }

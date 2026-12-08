@@ -17,7 +17,6 @@ import {
 	LayerCard,
 	SegmentControl,
 	SidebarItem,
-	SidebarNav,
 	Switch,
 	Text,
 	Textarea,
@@ -203,7 +202,7 @@ export function MeetingsView({
 							onSelectTag(null)
 						}}
 					>
-						<InputGroup className="min-w-[220px] max-w-sm flex-1">
+						<InputGroup className="min-w-56 max-w-sm flex-1">
 							<InputGroup.Addon>
 								<Search />
 							</InputGroup.Addon>
@@ -224,7 +223,6 @@ export function MeetingsView({
 								variant="outline"
 								pressed={selectedTagId === null}
 								onPressedChange={() => onSelectTag(null)}
-								className="px-basalt-space-md"
 							>
 								全部
 							</Toggle>
@@ -237,7 +235,7 @@ export function MeetingsView({
 										variant="outline"
 										pressed={activeTag}
 										onPressedChange={() => onSelectTag(activeTag ? null : tag.id)}
-										className="gap-basalt-space-xs px-basalt-space-md"
+										className="gap-basalt-control-gap"
 									>
 										<span
 											aria-hidden="true"
@@ -276,87 +274,83 @@ export function MeetingsView({
 
 						{days.map((day) => (
 							<SectionRule key={day} title={day}>
-								<SidebarNav aria-label={day} className="overflow-visible p-0">
-									<div className="flex flex-col gap-basalt-space-xs">
-										{visible
-											.filter((m) => formatDayGroup(m.createdAt) === day)
-											.map((meeting) => {
-												const isCurrent = meeting.id === active?.id
-												const isChecked = selected.includes(meeting.id)
-												return (
-													<div key={meeting.id} className="flex items-start gap-basalt-space-sm">
-														<Checkbox
-															aria-label={`选择 ${meeting.title}`}
-															checked={isChecked}
-															onCheckedChange={() => toggleSelect(meeting.id)}
-															className="mt-2.5 shrink-0"
-														/>
-														<SidebarItem
-															active={isCurrent}
-															onClick={() => void onSelectMeeting(meeting.id)}
-															className="h-auto items-start py-basalt-space-md"
-														>
-															<div className="flex min-w-0 flex-1 items-start justify-between gap-basalt-space-md text-left">
-																<div className="flex min-w-0 flex-1 items-start gap-basalt-space-md">
-																	<span className="shrink-0 pt-0.5 font-mono text-basalt-sm text-basalt-muted-foreground tabular-nums">
-																		{formatClockHm(meeting.createdAt)}
-																	</span>
-																	<div className="min-w-0 flex-1 space-y-basalt-space-xs">
-																		<div className="break-words text-basalt-base font-semibold text-basalt-foreground">
-																			{highlight(meeting.title, query)}
-																		</div>
-																		<div className="line-clamp-2 break-words text-basalt-sm text-basalt-muted-foreground">
-																			{highlight(meeting.snippet, query)}
-																		</div>
-																		{meeting.seriesName || meeting.tagIds.length > 0 ? (
-																			<div className="flex flex-wrap items-center gap-basalt-space-xs pt-0.5">
-																				{meeting.seriesName ? (
-																					<Badge tone="neutral">
-																						<Layers className="mr-1 size-basalt-icon-sm" />
-																						{meeting.seriesName}
-																					</Badge>
-																				) : null}
-																				{meeting.tagIds.map((tid) => {
-																					const tag = tagById.get(tid)
-																					if (!tag) return null
-																					return (
-																						<TagBadge
-																							key={tag.id}
-																							name={tag.name}
-																							color={tag.color}
-																							size="sm"
-																						/>
-																					)
-																				})}
-																			</div>
-																		) : null}
+								<div className="flex flex-col gap-basalt-space-sm">
+									{visible
+										.filter((m) => formatDayGroup(m.createdAt) === day)
+										.map((meeting) => {
+											const isCurrent = meeting.id === active?.id
+											const isChecked = selected.includes(meeting.id)
+											return (
+												<div key={meeting.id} className="flex items-center gap-basalt-space-sm">
+													<Checkbox
+														aria-label={`选择 ${meeting.title}`}
+														checked={isChecked}
+														onCheckedChange={() => toggleSelect(meeting.id)}
+													/>
+													<SidebarItem
+														active={isCurrent}
+														onClick={() => void onSelectMeeting(meeting.id)}
+													>
+														<div className="flex min-w-0 flex-1 items-start justify-between gap-basalt-space-md text-left">
+															<div className="flex min-w-0 flex-1 items-start gap-basalt-space-md">
+																<span className="shrink-0 pt-0.5 font-basalt-mono text-basalt-sm text-basalt-muted-foreground tabular-nums">
+																	{formatClockHm(meeting.createdAt)}
+																</span>
+																<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+																	<div className="break-words text-basalt-base font-semibold text-basalt-foreground">
+																		{highlight(meeting.title, query)}
 																	</div>
-																</div>
-
-																<div className="flex shrink-0 flex-col items-end gap-basalt-space-xs">
-																	{meeting.status === 'live' || meeting.status === 'paused' ? (
-																		<Badge
-																			tone={meeting.status === 'paused' ? 'warning' : 'danger'}
-																			dot
-																		>
-																			{meeting.status === 'paused' ? '已暂停' : '录制中'}
-																		</Badge>
-																	) : (
-																		<span className="font-mono text-basalt-sm text-basalt-muted-foreground tabular-nums">
-																			{formatDurationClock(meeting.durationSec)}
-																		</span>
-																	)}
-																	<Badge variant="outline" tone="neutral">
-																		{meeting.scene}
-																	</Badge>
+																	<div className="line-clamp-2 break-words text-basalt-sm text-basalt-muted-foreground">
+																		{highlight(meeting.snippet, query)}
+																	</div>
+																	{meeting.seriesName || meeting.tagIds.length > 0 ? (
+																		<div className="flex flex-wrap items-center gap-basalt-space-xs pt-0.5">
+																			{meeting.seriesName ? (
+																				<Badge tone="neutral">
+																					<Layers className="size-basalt-icon-sm" />
+																					{meeting.seriesName}
+																				</Badge>
+																			) : null}
+																			{meeting.tagIds.map((tid) => {
+																				const tag = tagById.get(tid)
+																				if (!tag) return null
+																				return (
+																					<TagBadge
+																						key={tag.id}
+																						name={tag.name}
+																						color={tag.color}
+																						size="sm"
+																					/>
+																				)
+																			})}
+																		</div>
+																	) : null}
 																</div>
 															</div>
-														</SidebarItem>
-													</div>
-												)
-											})}
-									</div>
-								</SidebarNav>
+
+															<div className="flex shrink-0 flex-col items-end gap-basalt-space-xs">
+																{meeting.status === 'live' || meeting.status === 'paused' ? (
+																	<Badge
+																		tone={meeting.status === 'paused' ? 'warning' : 'danger'}
+																		dot
+																	>
+																		{meeting.status === 'paused' ? '已暂停' : '录制中'}
+																	</Badge>
+																) : (
+																	<span className="font-basalt-mono text-basalt-sm text-basalt-muted-foreground tabular-nums">
+																		{formatDurationClock(meeting.durationSec)}
+																	</span>
+																)}
+																<Badge variant="outline" tone="neutral">
+																	{meeting.scene}
+																</Badge>
+															</div>
+														</div>
+													</SidebarItem>
+												</div>
+											)
+										})}
+								</div>
 							</SectionRule>
 						))}
 					</LayerCard.Body>
@@ -364,7 +358,7 @@ export function MeetingsView({
 
 				{active ? (
 					<LayerCard className="md:min-h-0">
-						<LayerCard.Header divided className="items-start">
+						<LayerCard.Header>
 							{editingTitleId === active.id ? (
 								<form
 									className="flex min-w-0 flex-1 items-center gap-basalt-space-xs"
@@ -406,9 +400,7 @@ export function MeetingsView({
 							) : (
 								<>
 									<div className="min-w-0 flex-1 space-y-basalt-space-xs">
-										<LayerCard.Title className="break-words leading-snug">
-											{active.title}
-										</LayerCard.Title>
+										<LayerCard.Title className="wrap-break-word">{active.title}</LayerCard.Title>
 										<LayerCard.Description className="tabular-nums">
 											{`${formatClockHm(active.createdAt)} · ${active.scene} · ${active.mode === 'dual' ? '双轨' : '纯麦'} · ${active.languages}`}
 										</LayerCard.Description>
@@ -469,13 +461,13 @@ export function MeetingsView({
 							) : null}
 
 							<SectionRule title="总览">
-								<Text className="leading-basalt-relaxed">
+								<Text>
 									{active.overview || active.agenda || '尚未生成会后总览，进入现场或复盘查看详情。'}
 								</Text>
 							</SectionRule>
 
 							<SectionRule title="关键决策">
-								<ol className="m-0 list-decimal space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
+								<ol className="list-decimal space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
 									{active.decisions.length === 0 ? (
 										<li className="list-none text-basalt-muted-foreground">暂无已归档决策</li>
 									) : (
@@ -485,8 +477,10 @@ export function MeetingsView({
 							</SectionRule>
 
 							<SectionRule title="文件" hint={active.dirName}>
-								<Code className="block break-all">{active.dirName}/</Code>
-								<ul className="m-0 list-none space-y-basalt-space-xs pt-basalt-space-xs pl-0 font-mono text-basalt-sm text-basalt-muted-foreground">
+								<p className="break-all">
+									<Code>{active.dirName}/</Code>
+								</p>
+								<ul className="space-y-basalt-space-xs pt-basalt-space-xs font-basalt-mono text-basalt-sm text-basalt-muted-foreground">
 									<li>meta.json · context.md</li>
 									<li>transcript.md</li>
 									<li>workspace.md</li>
@@ -642,7 +636,7 @@ export function NewMeetingModal({
 					</DialogDescription>
 				</DialogHeader>
 
-				<div className="space-y-basalt-layout py-basalt-space-sm">
+				<div className="mt-basalt-layout space-y-basalt-layout">
 					<Field label="标题">
 						<Input
 							aria-label="标题"
@@ -655,7 +649,7 @@ export function NewMeetingModal({
 					<div className="grid gap-basalt-layout sm:grid-cols-2">
 						<Field label="场景模板">
 							<Select value={scene} onValueChange={(v) => setScene(v as MeetingScene)}>
-								<SelectTrigger aria-label="场景模板" className="w-full">
+								<SelectTrigger aria-label="场景模板">
 									<SelectValue />
 								</SelectTrigger>
 								<SelectContent>

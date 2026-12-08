@@ -219,7 +219,7 @@ export function ReviewView({
 								<Input
 									aria-label="编辑会议标题"
 									value={titleDraft}
-									className="min-w-[220px] max-w-md"
+									className="min-w-56 max-w-md"
 									onChange={(e) => setTitleDraft(e.target.value)}
 									onKeyDown={(event) => {
 										if (event.key === 'Escape') {
@@ -294,12 +294,12 @@ export function ReviewView({
 							</DropdownMenuTrigger>
 							<DropdownMenuContent align="end">
 								<DropdownMenuItem onSelect={() => setRunningPlugin('weekly-report')}>
-									<Mail className="mr-2 size-basalt-icon-sm" />
+									<Mail className="size-basalt-icon" />
 									生成跟进邮件
 								</DropdownMenuItem>
 								<DropdownMenuSeparator />
 								<DropdownMenuItem onSelect={() => setCreatingFollowUp(true)}>
-									<BookPlus className="mr-2 size-basalt-icon-sm" />
+									<BookPlus className="size-basalt-icon" />
 									新建关联会议
 								</DropdownMenuItem>
 							</DropdownMenuContent>
@@ -346,9 +346,7 @@ export function ReviewView({
 										/>
 									}
 								>
-									<Text className="leading-basalt-relaxed">
-										{meeting.notes.overview || meeting.overview || '暂无会后总览'}
-									</Text>
+									<Text>{meeting.notes.overview || meeting.overview || '暂无会后总览'}</Text>
 								</SectionRule>
 							</section>
 
@@ -366,7 +364,7 @@ export function ReviewView({
 
 							<section data-target="notes:summary">
 								<SectionRule title="关键决策">
-									<ol className="m-0 list-decimal space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
+									<ol className="list-decimal space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
 										{meeting.notes.decisions.length === 0 ? (
 											<li className="list-none text-basalt-muted-foreground">暂无记录的关键决策</li>
 										) : (
@@ -385,7 +383,7 @@ export function ReviewView({
 
 							<section data-target="notes:actions">
 								<SectionRule title="Action Items">
-									<ul className="m-0 list-none space-y-basalt-space-sm p-0 text-basalt-md">
+									<ul className="space-y-basalt-space-sm text-basalt-md">
 										{meeting.notes.actions.length === 0 ? (
 											<li className="text-basalt-muted-foreground">暂无待办项</li>
 										) : (
@@ -425,7 +423,7 @@ export function ReviewView({
 							{meeting.notes.risks.length > 0 ? (
 								<section data-target="notes:risks">
 									<SectionRule title="风险与待确认">
-										<ul className="m-0 list-disc space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
+										<ul className="list-disc space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
 											{meeting.notes.risks.map((item) => (
 												<li key={item}>{item}</li>
 											))}
@@ -465,13 +463,13 @@ export function ReviewView({
 												<Button
 													size="sm"
 													variant="ghost"
-													className="font-mono tabular-nums"
+													className="font-basalt-mono tabular-nums"
 													onClick={() => seekTo(parseStampSeconds(turn.at))}
 												>
 													{turn.at}
 												</Button>
 											</div>
-											<Text className="leading-basalt-relaxed">{turn.text}</Text>
+											<Text>{turn.text}</Text>
 											{turn.translation ? (
 												<Text size="sm" tone="muted">
 													{turn.translation}
@@ -510,10 +508,10 @@ export function ReviewView({
 
 				<div className="flex flex-col gap-basalt-layout md:min-h-0 md:overflow-y-auto">
 					<LayerCard>
-						<LayerCard.Header divided>
+						<LayerCard.Header>
 							<div className="min-w-0 flex-1 space-y-basalt-space-xs">
 								<LayerCard.Title>回听</LayerCard.Title>
-								<LayerCard.Description className="font-mono">
+								<LayerCard.Description className="font-basalt-mono">
 									{meeting.hasAudio.mic && meeting.hasAudio.remote
 										? 'mic.wav · remote.wav'
 										: meeting.hasAudio.mic
@@ -564,23 +562,24 @@ export function ReviewView({
 										value={[Math.min(position, durationMax)]}
 										onValueChange={([sec]) => seekTo(sec ?? 0)}
 									/>
-									<div className="flex items-center justify-between font-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+									<div className="flex items-center justify-between font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 										<span>{formatDurationClock(position)}</span>
 										<span className="truncate px-1">{activeChapter?.label}</span>
 										<span>{formatDurationClock(meeting.durationSec)}</span>
 									</div>
 								</div>
 							</div>
-							<ol className="m-0 list-none space-y-basalt-space-xs p-0">
+							<ol className="space-y-basalt-space-xs">
 								{chapters.map((item) => (
 									<li key={`${item.label}-${String(item.at)}`}>
 										<Button
 											size="sm"
-											variant={activeChapter?.label === item.label ? 'secondary' : 'ghost'}
-											className="w-full justify-start gap-basalt-space-sm"
+											variant="ghost"
+											aria-pressed={activeChapter?.label === item.label}
+											className="w-full justify-start"
 											onClick={() => seekTo(item.at)}
 										>
-											<span className="font-mono tabular-nums text-basalt-muted-foreground">
+											<span className="font-basalt-mono tabular-nums text-basalt-muted-foreground">
 												{formatDurationClock(item.at)}
 											</span>
 											<span className="truncate">{item.label}</span>
@@ -592,7 +591,7 @@ export function ReviewView({
 					</LayerCard>
 
 					<LayerCard>
-						<LayerCard.Header divided>
+						<LayerCard.Header>
 							<LayerCard.Title>系列与标签</LayerCard.Title>
 						</LayerCard.Header>
 						<LayerCard.Body>
@@ -626,7 +625,7 @@ export function ReviewView({
 
 					{noteSuggestions.map((sug, idx) => (
 						<LayerCard key={`${sug.targetId}-${String(idx)}`}>
-							<LayerCard.Header divided>
+							<LayerCard.Header>
 								<div className="min-w-0 space-y-basalt-space-xs">
 									<LayerCard.Title>{sug.title}</LayerCard.Title>
 									<LayerCard.Description>note-suggestion</LayerCard.Description>

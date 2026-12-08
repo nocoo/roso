@@ -149,14 +149,12 @@ export function App() {
 					<item.icon />
 					<span className="flex-1 truncate text-left">{item.label}</span>
 					{item.value === 'live' && isLive ? (
-						<Badge tone="danger" dot className="shrink-0">
+						<Badge tone="danger" dot>
 							录制中
 						</Badge>
 					) : null}
 					{item.value === 'tags' && vm.state.tags.length > 0 ? (
-						<Badge tone="neutral" className="shrink-0">
-							{vm.state.tags.length}
-						</Badge>
+						<Badge tone="neutral">{vm.state.tags.length}</Badge>
 					) : null}
 				</SidebarItem>
 			)
@@ -168,12 +166,10 @@ export function App() {
 			<>
 				<SidebarNav aria-label="主导航">
 					<SidebarPartition>{workspaceLabel}</SidebarPartition>
-					<div className="flex flex-col gap-basalt-nav-gap">
-						{PRIMARY_NAV_ITEMS.map((item) => renderItem(item))}
-					</div>
+					{PRIMARY_NAV_ITEMS.map((item) => renderItem(item))}
 
 					<SidebarPartition>系统</SidebarPartition>
-					<div className="flex flex-col gap-basalt-nav-gap">{renderItem(settingsItem)}</div>
+					{renderItem(settingsItem)}
 				</SidebarNav>
 
 				<SidebarFooter>
@@ -215,7 +211,7 @@ export function App() {
 								<Badge tone={vm.state.helperReachable ? 'success' : 'neutral'} dot>
 									{vm.state.helperReachable ? 'Helper 已连接' : 'Helper 待命'}
 								</Badge>
-								<Text size="xs" tone="muted" className="font-mono">
+								<Text variant="mono" size="xs" tone="muted">
 									47068
 								</Text>
 							</div>
@@ -239,17 +235,19 @@ export function App() {
 			<AppShell layout="responsive">
 				<AppSkipLink href="#main-content">跳到主要内容</AppSkipLink>
 
-				<Sidebar aria-label="导航" className="hidden md:flex">
-					<SidebarHeader>
-						<SidebarBrand
-							logo={<RosoMark />}
-							name="Rosō"
-							version="v0.1.0"
-							action={<SidebarToggle expandLabel="展开侧栏" collapseLabel="收起侧栏" />}
-						/>
-					</SidebarHeader>
-					{renderNavBody(false)}
-				</Sidebar>
+				<div className="hidden md:block">
+					<Sidebar aria-label="导航">
+						<SidebarHeader>
+							<SidebarBrand
+								logo={<RosoMark />}
+								name="Rosō"
+								version="v0.1.0"
+								action={<SidebarToggle expandLabel="展开侧栏" collapseLabel="收起侧栏" />}
+							/>
+						</SidebarHeader>
+						{renderNavBody(false)}
+					</Sidebar>
+				</div>
 
 				<SidebarDrawer
 					id="roso-mobile-nav"
@@ -261,7 +259,7 @@ export function App() {
 				>
 					<Sidebar aria-label="移动导航" resizable={false}>
 						<SidebarHeader>
-							<SidebarBrand logo={<RosoMark />} name="Rosō" version="v0.1.0" className="pr-8" />
+							<SidebarBrand logo={<RosoMark />} name="Rosō" version="v0.1.0" />
 						</SidebarHeader>
 						{renderNavBody(true)}
 					</Sidebar>

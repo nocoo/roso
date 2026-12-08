@@ -53,11 +53,11 @@ function blockQuote(block: WorkspaceBlock): string {
 
 function BlockView({ block }: { block: WorkspaceBlock }) {
 	if (block.type === 'markdown') {
-		return <Text className="leading-basalt-relaxed">{block.content}</Text>
+		return <Text>{block.content}</Text>
 	}
 	if (block.type === 'list') {
 		return (
-			<ul className="m-0 space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
+			<ul className="space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
 				{block.items.map((item, idx) => (
 					<li
 						key={`${item.text}-${String(idx)}`}
@@ -75,7 +75,7 @@ function BlockView({ block }: { block: WorkspaceBlock }) {
 	if (block.type === 'diagram') {
 		const steps = block.steps.length > 0 ? block.steps : [block.caption]
 		return (
-			<figure className="m-0 space-y-basalt-space-sm">
+			<figure className="space-y-basalt-space-sm">
 				<div className="flex flex-wrap items-center gap-basalt-space-sm">
 					{steps.map((step, index) => (
 						<span
@@ -96,7 +96,7 @@ function BlockView({ block }: { block: WorkspaceBlock }) {
 		)
 	}
 	return (
-		<figure className="m-0 space-y-basalt-space-sm">
+		<figure className="space-y-basalt-space-sm">
 			<LayerCard
 				padding="sm"
 				outlined
@@ -112,7 +112,7 @@ function BlockView({ block }: { block: WorkspaceBlock }) {
 					<div className="h-2 rounded-full bg-basalt-muted" />
 					<div className="h-2 w-4/5 rounded-full bg-basalt-muted" />
 				</div>
-				<div className="flex items-center justify-center rounded-basalt-sm border border-basalt-border text-basalt-xs font-mono text-basalt-muted-foreground">
+				<div className="flex items-center justify-center rounded-basalt-sm border border-basalt-border font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
 					UI
 				</div>
 			</LayerCard>
@@ -124,10 +124,10 @@ function BlockView({ block }: { block: WorkspaceBlock }) {
 }
 
 function EntityKindIcon({ kind }: { kind: WorkspaceEntityKind }) {
-	if (kind === 'person') return <User className="size-basalt-icon-sm shrink-0" />
-	if (kind === 'project') return <FolderKanban className="size-basalt-icon-sm shrink-0" />
-	if (kind === 'org') return <Building2 className="size-basalt-icon-sm shrink-0" />
-	return <Tag className="size-basalt-icon-sm shrink-0" />
+	if (kind === 'person') return <User />
+	if (kind === 'project') return <FolderKanban />
+	if (kind === 'org') return <Building2 />
+	return <Tag />
 }
 
 function entityQuote(entity: WorkspaceEntity): string {
@@ -151,9 +151,9 @@ export function EntitiesSection({
 			className={focus === 'entities' ? 'roso-flash' : undefined}
 			data-target="workspace:entities"
 		>
-			<LayerCard.Header divided>
+			<LayerCard.Header>
 				<div className="flex items-center gap-basalt-space-sm">
-					<h3 className="text-basalt-base font-semibold text-basalt-foreground">人物与名称</h3>
+					<LayerCard.Title>人物与名称</LayerCard.Title>
 					{entities.length > 0 ? <Badge tone="neutral">{entities.length}</Badge> : null}
 				</div>
 				<Button
@@ -179,7 +179,7 @@ export function EntitiesSection({
 								key={entity.id}
 								variant="outline"
 								size="sm"
-								className={`entity-chip h-auto flex-wrap gap-basalt-space-xs py-1 ${focus === entity.id ? 'roso-flash' : ''}`}
+								className={focus === entity.id ? 'entity-chip roso-flash' : 'entity-chip'}
 								data-target={`workspace:${entity.id}`}
 								title={
 									entity.aliases.length > 0
@@ -232,12 +232,12 @@ export function WorkspaceDoc({
 				className={focus === 'summary' ? 'roso-flash' : undefined}
 				data-target="workspace:summary"
 			>
-				<LayerCard.Header divided>
+				<LayerCard.Header>
 					<LayerCard.Title>全局总览</LayerCard.Title>
 					<NoteButton targetId="summary" quote={summary.overview || '全局总览'} onNote={onNote} />
 				</LayerCard.Header>
 				<LayerCard.Body className="space-y-basalt-layout">
-					<Text className="leading-basalt-relaxed">
+					<Text>
 						{summary.overview ||
 							'正在监听双轨转录，AI 将随讨论演进自动提炼总览、关键决策与待办事项…'}
 					</Text>
@@ -246,7 +246,7 @@ export function WorkspaceDoc({
 							<h4 className="text-basalt-sm font-semibold text-basalt-muted-foreground">
 								关键决策
 							</h4>
-							<ol className="m-0 list-decimal space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
+							<ol className="list-decimal space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
 								{summary.decisions.length === 0 ? (
 									<li className="list-none text-basalt-muted-foreground">等待识别明确结论…</li>
 								) : (
@@ -258,7 +258,7 @@ export function WorkspaceDoc({
 							<h4 className="text-basalt-sm font-semibold text-basalt-muted-foreground">
 								Action Items
 							</h4>
-							<ul className="m-0 list-none space-y-basalt-space-xs p-0 text-basalt-md">
+							<ul className="space-y-basalt-space-xs text-basalt-md">
 								{summary.actions.length === 0 ? (
 									<li className="text-basalt-muted-foreground">暂无待办项</li>
 								) : (
@@ -299,13 +299,13 @@ export function WorkspaceDoc({
 
 			<EntitiesSection entities={entities} focus={focus} onNote={onNote} />
 
-			<ol className="m-0 list-none space-y-basalt-layout p-0">
+			<ol className="space-y-basalt-layout">
 				{nodes.map((node) => (
 					<li key={node.id}>
 						<LayerCard className={focus === node.id ? 'roso-flash' : undefined}>
-							<LayerCard.Header divided data-target={`workspace:${node.id}`}>
+							<LayerCard.Header data-target={`workspace:${node.id}`}>
 								<div className="flex min-w-0 items-center gap-basalt-space-sm">
-									<Badge variant="outline" className="font-mono tabular-nums">
+									<Badge variant="outline" className="font-basalt-mono tabular-nums">
 										{node.time}
 									</Badge>
 									<LayerCard.Title className="truncate">{node.title}</LayerCard.Title>

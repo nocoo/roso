@@ -3,13 +3,8 @@
 @import "tailwindcss";
 
 @layer base {
-	html,
-	body,
-	#root {
-		height: 100%;
-	}
 	body {
-		@apply bg-basalt-background text-basalt-foreground antialiased;
+		@apply m-0 bg-basalt-background text-basalt-foreground antialiased;
 	}
 }
 

@@ -115,7 +115,7 @@ export function TagsView({
 
 			<SectionRule title="新建标签" hint="跨所有会议共享，会议结束时 Roso 会自动从已有标签中匹配">
 				<LayerCard>
-					<LayerCard.Header divided>
+					<LayerCard.Header>
 						<div className="min-w-0 space-y-basalt-space-xs">
 							<LayerCard.Title>创建共享标签</LayerCard.Title>
 							<LayerCard.Description>
@@ -126,7 +126,7 @@ export function TagsView({
 					<LayerCard.Body>
 						<form className="space-y-basalt-layout" onSubmit={(e) => void handleCreate(e)}>
 							<div className="flex flex-wrap items-end gap-basalt-space-lg">
-								<Field label="新标签名称" className="min-w-[240px] flex-1">
+								<Field label="新标签名称" className="min-w-60 flex-1">
 									<Input
 										aria-label="新标签名称"
 										placeholder="例如：架构评审、周会、客户访谈、招聘…"
@@ -163,7 +163,7 @@ export function TagsView({
 
 			<SectionRule title="全部标签" hint="按固定顺序在会议库顶部筛选栏与会议卡片中展示">
 				<LayerCard>
-					<LayerCard.Header divided>
+					<LayerCard.Header>
 						<LayerCard.Title>固定排序与编辑</LayerCard.Title>
 					</LayerCard.Header>
 					<LayerCard.Body>
@@ -174,7 +174,7 @@ export function TagsView({
 								description="在上方输入名称并挑选颜色即可创建首个共享标签。"
 							/>
 						) : (
-							<ul className="m-0 list-none divide-y divide-basalt-border p-0">
+							<ul className="divide-y divide-basalt-border">
 								{tags.map((tag, index) => {
 									const count = meetings.filter((m) => m.tagIds.includes(tag.id)).length
 									const isEditing = editingId === tag.id
@@ -209,7 +209,7 @@ export function TagsView({
 															value={editName}
 															onChange={(e) => setEditName(e.target.value)}
 															maxLength={32}
-															className="max-w-xs min-w-[160px] flex-1"
+															className="max-w-xs min-w-40 flex-1"
 															onKeyDown={(event) => {
 																if (event.key === 'Enter') {
 																	event.preventDefault()
@@ -259,7 +259,7 @@ export function TagsView({
 														<Button
 															size="sm"
 															variant="ghost"
-															className="font-mono tabular-nums"
+															className="font-basalt-mono tabular-nums"
 															onClick={() => onFilterByTag(tag.id)}
 															title={`在会议库中筛选「${tag.name}」`}
 														>

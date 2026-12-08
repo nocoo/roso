@@ -10,7 +10,6 @@ import {
 	DialogTitle,
 	Field,
 	Input,
-	Label,
 	LayerCard,
 	Progress,
 	Text,
@@ -53,7 +52,7 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 		<div className="space-y-basalt-space-md">
 			<LayerCard outlined padding={compact ? 'md' : 'lg'} className="space-y-basalt-space-md">
 				<div className="flex items-center justify-between gap-basalt-space-md">
-					<Badge variant="outline" className="font-mono tabular-nums">
+					<Badge variant="outline" className="font-basalt-mono tabular-nums">
 						{String(safeIndex + 1).padStart(2, '0')} / {String(slides.length).padStart(2, '0')}
 					</Badge>
 					<Toolbar aria-label="幻灯片翻页">
@@ -74,7 +73,7 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 					</Toolbar>
 				</div>
 				<h3 className="text-basalt-lg font-semibold text-basalt-foreground">{slide.title}</h3>
-				<ul className="m-0 list-disc space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md text-basalt-foreground">
+				<ul className="list-disc space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md text-basalt-foreground">
 					{slide.bullets.map((bullet, idx) => (
 						<li key={`${bullet}-${String(idx)}`}>{bullet}</li>
 					))}
@@ -86,7 +85,8 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 					<Button
 						key={`${item.title}-${String(itemIndex)}`}
 						size="sm"
-						variant={itemIndex === safeIndex ? 'secondary' : 'outline'}
+						variant="outline"
+						aria-pressed={itemIndex === safeIndex}
 						onClick={() => setIndex(itemIndex)}
 						aria-label={`第 ${itemIndex + 1} 页`}
 					>
@@ -97,7 +97,7 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 
 			{slide.notes ? (
 				<LayerCard padding="sm" outlined className="space-y-basalt-space-xs">
-					<Text size="xs" tone="muted" className="font-semibold uppercase">
+					<Text size="xs" tone="muted" bold>
 						演讲备注
 					</Text>
 					<Text size="sm">{slide.notes}</Text>
@@ -146,43 +146,39 @@ export function FileCard({
 	}
 
 	return (
-		<LayerCard
-			padding="sm"
-			outlined
-			className="flex flex-wrap items-center justify-between gap-basalt-space-md"
-		>
-			<div className="flex min-w-0 flex-1 items-center gap-basalt-space-md">
-				<span className="flex size-9 shrink-0 items-center justify-center rounded-basalt-md border border-basalt-border text-basalt-primary">
+		<LayerCard padding="sm" outlined>
+			<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
+				<div className="flex min-w-0 flex-1 items-center gap-basalt-space-md">
 					{kind === 'pptx' ? (
-						<Presentation className="size-basalt-icon-lg" />
+						<Presentation className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
 					) : (
-						<FileText className="size-basalt-icon-lg" />
+						<FileText className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
 					)}
-				</span>
-				<div className="min-w-0 flex-1">
-					<Text size="md" bold truncate>
-						{name}
-					</Text>
-					<Text size="xs" tone="muted" className="font-mono break-all">
-						{size} · {artifactRelPath}
-					</Text>
+					<div className="min-w-0 flex-1">
+						<Text size="md" bold truncate>
+							{name}
+						</Text>
+						<Text variant="mono" size="xs" tone="muted" className="break-all">
+							{size} · {artifactRelPath}
+						</Text>
+					</div>
 				</div>
-			</div>
-			<div className="flex shrink-0 items-center gap-basalt-space-xs">
-				<Button
-					size="icon-sm"
-					variant="outline"
-					icon={<FolderOpen />}
-					aria-label="定位本地文件"
-					onClick={() => void handleReveal()}
-				/>
-				<Button
-					size="icon-sm"
-					variant="outline"
-					icon={<Download />}
-					aria-label="下载"
-					onClick={handleDownload}
-				/>
+				<div className="flex shrink-0 items-center gap-basalt-space-xs">
+					<Button
+						size="icon-sm"
+						variant="outline"
+						icon={<FolderOpen />}
+						aria-label="定位本地文件"
+						onClick={() => void handleReveal()}
+					/>
+					<Button
+						size="icon-sm"
+						variant="outline"
+						icon={<Download />}
+						aria-label="下载"
+						onClick={handleDownload}
+					/>
+				</div>
 			</div>
 		</LayerCard>
 	)
@@ -232,9 +228,7 @@ export function PluginResultsList({
 							<h4 className="text-basalt-sm font-semibold text-basalt-muted-foreground">
 								{res.title}
 							</h4>
-							<pre className="m-0 whitespace-pre-wrap font-sans text-basalt-md leading-basalt-relaxed text-basalt-foreground">
-								{res.content}
-							</pre>
+							<Text className="whitespace-pre-wrap">{res.content}</Text>
 						</LayerCard>
 					)
 				}
@@ -359,7 +353,7 @@ export function PluginRunModal({
 				</DialogHeader>
 
 				{phase === 'form' ? (
-					<div className="space-y-basalt-layout py-basalt-space-md">
+					<div className="mt-basalt-layout space-y-basalt-layout">
 						<Field label="作用域">
 							<div className="flex flex-wrap gap-basalt-space-xs">
 								{meetingTitles.map((name) => (
@@ -376,16 +370,9 @@ export function PluginRunModal({
 									aria-label="插件"
 									value={pluginId}
 									onValueChange={(v) => setPluginId(v as 'pptx-deck' | 'weekly-report')}
-									className="grid gap-basalt-space-sm"
 								>
-									<div className="flex items-center gap-basalt-space-sm">
-										<Radio value="pptx-deck" id="plugin-pptx-deck" />
-										<Label htmlFor="plugin-pptx-deck">PPTX 演示文稿生成器 · 合并汇报</Label>
-									</div>
-									<div className="flex items-center gap-basalt-space-sm">
-										<Radio value="weekly-report" id="plugin-weekly-report" />
-										<Label htmlFor="plugin-weekly-report">跨会议周报 · Markdown</Label>
-									</div>
+									<Radio.Item value="pptx-deck">PPTX 演示文稿生成器 · 合并汇报</Radio.Item>
+									<Radio.Item value="weekly-report">跨会议周报 · Markdown</Radio.Item>
 								</RadioGroup>
 							</Field>
 						) : null}
@@ -433,26 +420,28 @@ export function PluginRunModal({
 
 						{runError ? <Banner tone="danger" size="sm" description={runError} /> : null}
 
-						<LayerCard padding="sm" className="flex flex-wrap items-center gap-basalt-space-xs">
-							<Text size="xs" tone="muted">
-								申请权限：
-							</Text>
-							<Code>meta:read</Code>
-							<Code>workspace:read</Code>
-							<Code>notes:read</Code>
-							<Code>llm:invoke</Code>
-							<Code>artifacts:write</Code>
-							<Text size="xs" tone="muted">
-								· 插件拿不到明文 API Key
-							</Text>
+						<LayerCard padding="sm">
+							<div className="flex flex-wrap items-center gap-basalt-space-xs">
+								<Text size="xs" tone="muted">
+									申请权限：
+								</Text>
+								<Code>meta:read</Code>
+								<Code>workspace:read</Code>
+								<Code>notes:read</Code>
+								<Code>llm:invoke</Code>
+								<Code>artifacts:write</Code>
+								<Text size="xs" tone="muted">
+									· 插件拿不到明文 API Key
+								</Text>
+							</div>
 						</LayerCard>
 					</div>
 				) : null}
 
 				{phase === 'running' ? (
-					<div className="space-y-basalt-layout py-basalt-space-md">
+					<div className="mt-basalt-layout space-y-basalt-layout">
 						<Progress aria-label="插件进度" value={stepIdx} max={steps.length} />
-						<ol className="m-0 list-none space-y-basalt-space-sm p-0">
+						<ol className="space-y-basalt-space-sm">
 							{steps.map((label, index) => {
 								const done = index < stepIdx
 								const current = index === stepIdx
@@ -464,7 +453,7 @@ export function PluginRunModal({
 										<Badge tone={done ? 'success' : current ? 'info' : 'neutral'} dot>
 											{done ? '完成' : current ? '进行中' : '等待'}
 										</Badge>
-										<span className="font-mono text-basalt-foreground">{label}</span>
+										<span className="font-basalt-mono text-basalt-foreground">{label}</span>
 									</li>
 								)
 							})}
@@ -473,7 +462,7 @@ export function PluginRunModal({
 				) : null}
 
 				{phase === 'done' && completedRun ? (
-					<div className="py-basalt-space-md">
+					<div className="mt-basalt-layout">
 						<PluginResultsList
 							results={completedRun.results}
 							compact

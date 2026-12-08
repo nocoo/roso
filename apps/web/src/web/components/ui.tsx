@@ -161,7 +161,7 @@ export function TagPicker({
 						variant="outline"
 						pressed={active}
 						onPressedChange={() => toggle(tag.id)}
-						className="gap-basalt-space-xs px-basalt-space-md"
+						className="gap-basalt-control-gap"
 					>
 						<span
 							aria-hidden="true"
@@ -251,7 +251,7 @@ export function NoteComposer({
 	const top = Math.min(target.y + 10, window.innerHeight - (isEntityTarget ? 236 : 196))
 
 	return (
-		<div ref={ref} className="fixed z-50 w-[380px] max-w-[calc(100vw-24px)]" style={{ left, top }}>
+		<div ref={ref} className="fixed z-50 w-96 max-w-[calc(100vw-24px)]" style={{ left, top }}>
 			<div
 				data-basalt-surface-root=""
 				data-basalt-floating=""
@@ -269,7 +269,7 @@ export function NoteComposer({
 						onClick={onCancel}
 					/>
 				</div>
-				<blockquote className="m-0 border-l-2 border-basalt-primary pl-basalt-space-md text-basalt-sm text-basalt-muted-foreground">
+				<blockquote className="border-l-2 border-basalt-primary pl-basalt-space-md text-basalt-sm text-basalt-muted-foreground">
 					{target.quote}
 				</blockquote>
 				<Separator />

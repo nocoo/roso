@@ -3,14 +3,12 @@ import {
 	Button,
 	Field,
 	Input,
-	Label,
 	LayerCard,
 	SegmentControl,
 	Separator,
 	Switch,
 	Text,
 } from '@nocoo/basalt'
-import { Code } from '@nocoo/basalt/components/code'
 import { InputGroup } from '@nocoo/basalt/components/input-group'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
 import { Radio, RadioGroup } from '@nocoo/basalt/components/radio'
@@ -207,7 +205,7 @@ export function SettingsView({
 												aria-label="工作区目录"
 												value={workspaceRootDir}
 												onChange={(e) => setWorkspaceRootDir(e.target.value)}
-												className="font-mono"
+												className="font-basalt-mono"
 											/>
 										</InputGroup>
 									</Field>
@@ -249,7 +247,7 @@ export function SettingsView({
 											aria-label="Base URL"
 											value={baseUrl}
 											onChange={(e) => setBaseUrl(e.target.value)}
-											className="font-mono"
+											className="font-basalt-mono"
 										/>
 									</Field>
 
@@ -258,7 +256,7 @@ export function SettingsView({
 											aria-label="模型"
 											value={model}
 											onChange={(e) => setModel(e.target.value)}
-											className="font-mono"
+											className="font-basalt-mono"
 										/>
 									</Field>
 
@@ -287,11 +285,11 @@ export function SettingsView({
 													hideLabel="隐藏凭证"
 													value={apiKeyDraft}
 													onChange={(e) => setApiKeyDraft(e.target.value)}
-													className="min-w-[200px] flex-1 font-mono"
+													className="min-w-52 flex-1 font-basalt-mono"
 												/>
 											) : (
 												<Badge tone={settings?.llm.hasApiKey ? 'success' : 'neutral'}>
-													<KeyRound className="mr-1 size-basalt-icon-sm" />
+													<KeyRound className="size-basalt-icon-sm" />
 													{settings?.llm.hasApiKey ? '已保存 · ••••••••' : '未配置'}
 												</Badge>
 											)}
@@ -333,7 +331,7 @@ export function SettingsView({
 											placeholder="example.services.ai.azure.com"
 											value={maiHost}
 											onChange={(e) => setMaiHost(e.target.value)}
-											className="font-mono"
+											className="font-basalt-mono"
 										/>
 									</Field>
 
@@ -343,7 +341,7 @@ export function SettingsView({
 											placeholder="可选租户 GUID"
 											value={azureTenantId}
 											onChange={(e) => setAzureTenantId(e.target.value)}
-											className="font-mono"
+											className="font-basalt-mono"
 										/>
 									</Field>
 
@@ -353,13 +351,13 @@ export function SettingsView({
 												aria-label="Streaming Deployment"
 												value={streamingDeployment}
 												onChange={(e) => setStreamingDeployment(e.target.value)}
-												className="min-w-[160px] flex-1 font-mono"
+												className="min-w-40 flex-1 font-basalt-mono"
 											/>
 											<Input
 												aria-label="Fast Model"
 												value={fastModel}
 												onChange={(e) => setFastModel(e.target.value)}
-												className="min-w-[160px] flex-1 font-mono"
+												className="min-w-40 flex-1 font-basalt-mono"
 											/>
 											<TestButton target="stt" onTest={onTestConnection} notify={notify} />
 										</div>
@@ -414,18 +412,9 @@ export function SettingsView({
 											onValueChange={(v) => setTransScope(v as TranslationSettings['scope'])}
 											className="flex flex-wrap items-center gap-basalt-space-lg"
 										>
-											<div className="flex items-center gap-basalt-space-xs">
-												<Radio value="remote" id="trans-scope-remote" />
-												<Label htmlFor="trans-scope-remote">仅远端</Label>
-											</div>
-											<div className="flex items-center gap-basalt-space-xs">
-												<Radio value="all" id="trans-scope-all" />
-												<Label htmlFor="trans-scope-all">全部</Label>
-											</div>
-											<div className="flex items-center gap-basalt-space-xs">
-												<Radio value="auto" id="trans-scope-auto" />
-												<Label htmlFor="trans-scope-auto">跳过同语种</Label>
-											</div>
+											<Radio.Item value="remote">仅远端</Radio.Item>
+											<Radio.Item value="all">全部</Radio.Item>
+											<Radio.Item value="auto">跳过同语种</Radio.Item>
 										</RadioGroup>
 									</Field>
 								</LayerCard.Body>
@@ -485,7 +474,7 @@ export function SettingsView({
 											placeholder="人名或专有名词"
 											value={termDraft}
 											onChange={(e) => setTermDraft(e.target.value)}
-											className="max-w-sm min-w-[180px] flex-1"
+											className="max-w-sm min-w-44 flex-1"
 										/>
 										<Button type="submit" size="icon" icon={<Plus />} aria-label="添加热词" />
 									</form>
@@ -499,56 +488,54 @@ export function SettingsView({
 							<LayerCard>
 								<LayerCard.Body className="space-y-basalt-space-md">
 									{plugins.map((plugin) => (
-										<LayerCard
-											key={plugin.id}
-											padding="sm"
-											className="flex items-start justify-between gap-basalt-space-lg"
-										>
-											<div className="min-w-0 flex-1 space-y-basalt-space-sm">
-												<div className="flex flex-wrap items-center gap-basalt-space-xs">
-													<Text bold>{plugin.name}</Text>
-													<Badge tone="neutral">
-														{plugin.runtime.kind === 'stdio'
-															? `stdio · ${plugin.runtime.command}`
-															: 'node · ESM'}
-													</Badge>
-													{plugin.scopes.map((scope) => (
-														<Badge key={scope} tone="info">
-															{scope === 'meeting' ? '单场' : '跨会议'}
+										<LayerCard key={plugin.id} padding="sm">
+											<div className="flex items-start justify-between gap-basalt-space-lg">
+												<div className="min-w-0 flex-1 space-y-basalt-space-sm">
+													<div className="flex flex-wrap items-center gap-basalt-space-xs">
+														<Text bold>{plugin.name}</Text>
+														<Badge tone="neutral">
+															{plugin.runtime.kind === 'stdio'
+																? `stdio · ${plugin.runtime.command}`
+																: 'node · ESM'}
 														</Badge>
-													))}
+														{plugin.scopes.map((scope) => (
+															<Badge key={scope} tone="info">
+																{scope === 'meeting' ? '单场' : '跨会议'}
+															</Badge>
+														))}
+													</div>
+													<Text size="sm" tone="muted">
+														{plugin.description}
+													</Text>
+													<div className="flex flex-wrap gap-basalt-space-xs">
+														{plugin.permissions.map((permission) => (
+															<Badge
+																key={permission}
+																tone={
+																	permission === 'network:external' || permission === 'audio:read'
+																		? 'danger'
+																		: 'neutral'
+																}
+															>
+																{permission}
+															</Badge>
+														))}
+													</div>
 												</div>
-												<Text size="sm" tone="muted">
-													{plugin.description}
-												</Text>
-												<div className="flex flex-wrap gap-basalt-space-xs">
-													{plugin.permissions.map((permission) => (
-														<Code
-															key={permission}
-															className={
-																permission === 'network:external' || permission === 'audio:read'
-																	? 'text-basalt-danger-solid'
-																	: undefined
-															}
-														>
-															{permission}
-														</Code>
-													))}
-												</div>
+												<Switch
+													aria-label={`启用 ${plugin.name}`}
+													checked={plugin.enabled}
+													onCheckedChange={(enabled) => {
+														const currentIds = plugins.filter((p) => p.enabled).map((p) => p.id)
+														const nextIds = enabled
+															? [...new Set([...currentIds, plugin.id])]
+															: currentIds.filter((id) => id !== plugin.id)
+														void onSaveSettings({ enabledPlugins: nextIds }).then(() =>
+															notify(`${plugin.name} 已${enabled ? '启用' : '停用'}`),
+														)
+													}}
+												/>
 											</div>
-											<Switch
-												aria-label={`启用 ${plugin.name}`}
-												checked={plugin.enabled}
-												onCheckedChange={(enabled) => {
-													const currentIds = plugins.filter((p) => p.enabled).map((p) => p.id)
-													const nextIds = enabled
-														? [...new Set([...currentIds, plugin.id])]
-														: currentIds.filter((id) => id !== plugin.id)
-													void onSaveSettings({ enabledPlugins: nextIds }).then(() =>
-														notify(`${plugin.name} 已${enabled ? '启用' : '停用'}`),
-													)
-												}}
-											/>
 										</LayerCard>
 									))}
 								</LayerCard.Body>
