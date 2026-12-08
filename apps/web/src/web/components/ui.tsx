@@ -91,12 +91,16 @@ export function SeriesPicker({
 	}
 
 	return (
-		<div className="flex min-w-0 flex-1 flex-wrap items-center gap-basalt-space-sm">
+		<div className="flex w-full min-w-0 flex-wrap items-center gap-basalt-space-sm">
 			<Select
 				value={value || NONE_SERIES}
 				onValueChange={(next) => onChange(next === NONE_SERIES ? null : next)}
 			>
-				<SelectTrigger size={size} aria-label={ariaLabel} className="min-w-0 flex-1">
+				<SelectTrigger
+					size={size}
+					aria-label={ariaLabel}
+					className="min-w-32 flex-1 overflow-hidden [&>span]:truncate"
+				>
 					<SelectValue placeholder="未归属系列" />
 				</SelectTrigger>
 				<SelectContent>
@@ -111,6 +115,7 @@ export function SeriesPicker({
 			<Button
 				size={size}
 				variant="outline"
+				className="shrink-0"
 				icon={<Plus />}
 				aria-label="新建系列"
 				onClick={() => setCreating(true)}
@@ -148,10 +153,7 @@ export function TagPicker({
 	}
 
 	return (
-		<fieldset
-			className="m-0 flex min-w-0 flex-wrap items-center gap-basalt-space-sm border-0 p-0"
-			aria-label="会议标签"
-		>
+		<div className="flex w-full min-w-0 flex-wrap items-center gap-basalt-space-xs">
 			{tags.map((tag) => {
 				const active = selectedSet.has(tag.id)
 				return (
@@ -161,18 +163,18 @@ export function TagPicker({
 						variant="outline"
 						pressed={active}
 						onPressedChange={() => toggle(tag.id)}
-						className="gap-basalt-control-gap"
+						className="max-w-full gap-basalt-control-gap"
 					>
 						<span
 							aria-hidden="true"
 							className={`size-2 shrink-0 rounded-full border ${BASALT_TAG_COLORS[tag.color].className}`}
 						/>
-						<span>{tag.name}</span>
+						<span className="truncate">{tag.name}</span>
 						{active ? <Check className="size-basalt-icon-sm shrink-0" /> : null}
 					</Toggle>
 				)
 			})}
-		</fieldset>
+		</div>
 	)
 }
 

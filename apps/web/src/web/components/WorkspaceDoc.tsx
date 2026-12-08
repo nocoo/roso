@@ -179,7 +179,11 @@ export function EntitiesSection({
 								key={entity.id}
 								variant="outline"
 								size="sm"
-								className={focus === entity.id ? 'entity-chip roso-flash' : 'entity-chip'}
+								className={
+									focus === entity.id
+										? 'entity-chip max-w-full roso-flash'
+										: 'entity-chip max-w-full'
+								}
 								data-target={`workspace:${entity.id}`}
 								title={
 									entity.aliases.length > 0
@@ -189,15 +193,15 @@ export function EntitiesSection({
 								onClick={(event) => onNote(entity.id, entityQuote(entity), event.currentTarget)}
 							>
 								<EntityKindIcon kind={entity.kind} />
-								<span className="font-semibold">{entity.name}</span>
+								<span className="truncate font-semibold">{entity.name}</span>
 								{entity.speakerLabel ? <Badge tone="info">{entity.speakerLabel}</Badge> : null}
 								{entity.relation ? (
-									<span className="text-basalt-sm text-basalt-muted-foreground">
+									<span className="truncate text-basalt-sm text-basalt-muted-foreground">
 										{entity.relation}
 									</span>
 								) : null}
 								{entity.aliases.length > 0 ? (
-									<span className="text-basalt-xs text-basalt-muted-foreground">
+									<span className="truncate text-basalt-xs text-basalt-muted-foreground">
 										≈ {entity.aliases[0]}
 										{entity.aliases.length > 1 ? ` +${entity.aliases.length - 1}` : ''}
 									</span>
@@ -227,7 +231,7 @@ export function WorkspaceDoc({
 	onNote: NoteHandler
 }) {
 	return (
-		<div className="space-y-basalt-layout">
+		<div className="roso-workspace-doc space-y-basalt-layout">
 			<LayerCard
 				className={focus === 'summary' ? 'roso-flash' : undefined}
 				data-target="workspace:summary"
@@ -241,20 +245,20 @@ export function WorkspaceDoc({
 						{summary.overview ||
 							'正在监听双轨转录，AI 将随讨论演进自动提炼总览、关键决策与待办事项…'}
 					</Text>
-					<div className="grid gap-basalt-layout sm:grid-cols-2">
-						<div className="space-y-basalt-space-sm">
+					<div className="roso-summary-grid">
+						<div className="min-w-0 space-y-basalt-space-sm">
 							<h4 className="text-basalt-sm font-semibold text-basalt-muted-foreground">
 								关键决策
 							</h4>
-							<ol className="list-decimal space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
+							<ol className="roso-decisions">
 								{summary.decisions.length === 0 ? (
-									<li className="list-none text-basalt-muted-foreground">等待识别明确结论…</li>
+									<li className="roso-decision-empty">等待识别明确结论…</li>
 								) : (
 									summary.decisions.map((decision) => <li key={decision}>{decision}</li>)
 								)}
 							</ol>
 						</div>
-						<div className="space-y-basalt-space-sm">
+						<div className="min-w-0 space-y-basalt-space-sm">
 							<h4 className="text-basalt-sm font-semibold text-basalt-muted-foreground">
 								Action Items
 							</h4>

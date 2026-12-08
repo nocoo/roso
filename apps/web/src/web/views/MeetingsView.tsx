@@ -13,19 +13,15 @@ import {
 	DialogTitle,
 	Field,
 	Input,
-	Kbd,
 	LayerCard,
 	SegmentControl,
-	SidebarItem,
 	Switch,
 	Text,
 	Textarea,
 } from '@nocoo/basalt'
-import { Banner } from '@nocoo/basalt/components/banner'
 import { Code } from '@nocoo/basalt/components/code'
 import { Empty } from '@nocoo/basalt/components/empty'
 import { FilterBar } from '@nocoo/basalt/components/filter-bar'
-import { InputGroup } from '@nocoo/basalt/components/input-group'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
 import { SectionRule } from '@nocoo/basalt/components/section-rule'
 import {
@@ -42,6 +38,7 @@ import {
 	AudioLines,
 	Check,
 	Layers,
+	ListChecks,
 	Pencil,
 	Plus,
 	Radio,
@@ -109,6 +106,9 @@ export function MeetingsView({
 	series,
 	selectedTagId,
 	onSelectTag,
+	searchQuery,
+	onSearchQueryChange,
+	onOpenSearch,
 	activeMeetingId,
 	helperReachable,
 	liveRuns,
@@ -128,6 +128,9 @@ export function MeetingsView({
 	series: MeetingSeries[]
 	selectedTagId: string | null
 	onSelectTag: (tagId: string | null) => void
+	searchQuery: string
+	onSearchQueryChange: (query: string) => void
+	onOpenSearch: () => void
 	activeMeetingId: string | null
 	helperReachable: boolean
 	liveRuns: PluginRunRecord[]
@@ -151,7 +154,7 @@ export function MeetingsView({
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
 	notify: (text: string) => void
 }) {
-	const [query, setQuery] = useState('')
+	const [selectMode, setSelectMode] = useState(false)
 	const [selected, setSelected] = useState<string[]>([])
 	const [creating, setCreating] = useState(false)
 	const [presetParentId, setPresetParentId] = useState<string | undefined>(undefined)
@@ -162,8 +165,8 @@ export function MeetingsView({
 	const tagById = useMemo(() => new Map(tags.map((t) => [t.id, t])), [tags])
 
 	const visible = useMemo(
-		() => filterMeetingsForView(meetings, { query, tagId: selectedTagId }),
-		[meetings, selectedTagId, query],
+		() => filterMeetingsForView(meetings, { query: searchQuery, tagId: selectedTagId }),
+		[meetings, selectedTagId, searchQuery],
 	)
 
 	const days = useMemo(
@@ -171,10 +174,19 @@ export function MeetingsView({
 		[visible],
 	)
 
-	const active = meetings.find((m) => m.id === activeMeetingId) ?? visible[0] ?? meetings[0]
+	const active = visible.find((m) => m.id === activeMeetingId) ?? visible[0]
+	const allVisibleSelected =
+		visible.length > 0 && visible.every((meeting) => selected.includes(meeting.id))
 
 	const toggleSelect = (id: string) => {
 		setSelected((list) => (list.includes(id) ? list.filter((item) => item !== id) : [...list, id]))
+	}
+
+	const toggleSelectMode = () => {
+		setSelectMode((prev) => {
+			if (prev) setSelected([])
+			return !prev
+		})
 	}
 
 	const openNewModal = (parentId?: string) => {
@@ -182,153 +194,199 @@ export function MeetingsView({
 		setCreating(true)
 	}
 
+	const showFilterBar = tags.length > 0 || Boolean(searchQuery)
+
 	return (
 		<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
 			<PageHeader
 				title="会议库"
 				description={`${meetings.length} 场 · roso.sqlite FTS5`}
 				actions={
-					<Button icon={<Plus />} onClick={() => openNewModal()}>
-						新建会议
-					</Button>
+					<>
+						{meetings.length > 0 ? (
+							<Button
+								variant={selectMode ? 'secondary' : 'outline'}
+								aria-pressed={selectMode}
+								icon={selectMode ? <X /> : <ListChecks />}
+								onClick={toggleSelectMode}
+							>
+								{selectMode ? '退出多选' : '批量选择'}
+							</Button>
+						) : null}
+						<Button icon={<Plus />} onClick={() => openNewModal()}>
+							新建会议
+						</Button>
+					</>
 				}
 				filters={
-					<FilterBar
-						label="按标签筛选"
-						active={Boolean(query || selectedTagId)}
-						clearLabel="清除筛选"
-						onClear={() => {
-							setQuery('')
-							onSelectTag(null)
-						}}
-					>
-						<InputGroup className="min-w-56 max-w-sm flex-1">
-							<InputGroup.Addon>
-								<Search />
-							</InputGroup.Addon>
-							<InputGroup.Input
-								aria-label="跨会议检索"
-								placeholder="搜索全部会议的转录与纪要"
-								value={query}
-								onChange={(e) => setQuery(e.target.value)}
-							/>
-							<InputGroup.Suffix>
-								<Kbd>/</Kbd>
-							</InputGroup.Suffix>
-						</InputGroup>
+					showFilterBar ? (
+						<FilterBar
+							label="按标签与关键词筛选"
+							active={Boolean(searchQuery || selectedTagId)}
+							clearLabel="清除筛选"
+							onClear={() => {
+								onSearchQueryChange('')
+								onSelectTag(null)
+							}}
+						>
+							{searchQuery ? (
+								<Badge
+									tone="info"
+									dismissLabel="清除搜索条件"
+									onDismiss={() => onSearchQueryChange('')}
+								>
+									<Search className="size-basalt-icon-sm" />
+									搜索：{searchQuery}
+								</Badge>
+							) : null}
 
-						<div className="tag-filter-bar flex flex-wrap items-center gap-basalt-space-xs">
-							<Toggle
-								size="sm"
-								variant="outline"
-								pressed={selectedTagId === null}
-								onPressedChange={() => onSelectTag(null)}
-							>
-								全部
-							</Toggle>
-							{tags.map((tag) => {
-								const activeTag = selectedTagId === tag.id
-								return (
+							{tags.length > 0 ? (
+								<div className="tag-filter-bar flex flex-wrap items-center gap-basalt-space-xs">
 									<Toggle
-										key={tag.id}
 										size="sm"
 										variant="outline"
-										pressed={activeTag}
-										onPressedChange={() => onSelectTag(activeTag ? null : tag.id)}
-										className="gap-basalt-control-gap"
+										pressed={selectedTagId === null}
+										onPressedChange={() => onSelectTag(null)}
 									>
-										<span
-											aria-hidden="true"
-											className={`size-2 shrink-0 rounded-full border ${BASALT_TAG_COLORS[tag.color].className}`}
-										/>
-										<span>{tag.name}</span>
+										全部
 									</Toggle>
-								)
-							})}
-						</div>
-					</FilterBar>
+									{tags.map((tag) => {
+										const activeTag = selectedTagId === tag.id
+										return (
+											<Toggle
+												key={tag.id}
+												size="sm"
+												variant="outline"
+												pressed={activeTag}
+												onPressedChange={() => onSelectTag(activeTag ? null : tag.id)}
+												className="gap-basalt-control-gap"
+											>
+												<span
+													aria-hidden="true"
+													className={`size-2 shrink-0 rounded-full border ${BASALT_TAG_COLORS[tag.color].className}`}
+												/>
+												<span>{tag.name}</span>
+											</Toggle>
+										)
+									})}
+								</div>
+							) : null}
+						</FilterBar>
+					) : undefined
 				}
 			/>
 
-			<div className="grid gap-basalt-layout md:min-h-0 md:flex-1 lg:grid-cols-[minmax(0,1fr)_380px]">
-				<LayerCard className="md:min-h-0">
-					<LayerCard.Body className="space-y-basalt-layout md:min-h-0 md:flex-1 md:overflow-y-auto">
-						{meetings.length === 0 ? (
-							<Empty
-								icon={<Radio />}
-								title="还没有会议记录"
-								description="点击右上角「新建会议」开启第一场双轨录制。"
-								action={
-									<Button icon={<Plus />} onClick={() => openNewModal()}>
-										新建会议
-									</Button>
-								}
-							/>
-						) : days.length === 0 ? (
-							<Empty
-								icon={<Search />}
-								title={selectedTagId ? '该标签下暂无匹配会议' : `没有匹配「${query}」的会议`}
-								description="尝试清除筛选或换一个关键词。"
-							/>
-						) : null}
-
-						{days.map((day) => (
-							<SectionRule key={day} title={day}>
-								<div className="flex flex-col gap-basalt-space-sm">
-									{visible
-										.filter((m) => formatDayGroup(m.createdAt) === day)
-										.map((meeting) => {
-											const isCurrent = meeting.id === active?.id
-											const isChecked = selected.includes(meeting.id)
-											return (
-												<div key={meeting.id} className="flex items-center gap-basalt-space-sm">
-													<Checkbox
-														aria-label={`选择 ${meeting.title}`}
-														checked={isChecked}
-														onCheckedChange={() => toggleSelect(meeting.id)}
-													/>
-													<SidebarItem
-														active={isCurrent}
-														onClick={() => void onSelectMeeting(meeting.id)}
+			{meetings.length === 0 ? (
+				<LayerCard className="flex flex-1 items-center justify-center md:min-h-0">
+					<Empty
+						icon={<Radio />}
+						title="还没有会议记录"
+						description="点击「新建会议」开启第一场双轨录制，Daemon 会在后台稳定托管音频与实时纪要。"
+						action={
+							<Button icon={<Plus />} onClick={() => openNewModal()}>
+								新建会议
+							</Button>
+						}
+					/>
+				</LayerCard>
+			) : visible.length === 0 ? (
+				<LayerCard className="flex flex-1 items-center justify-center md:min-h-0">
+					<Empty
+						icon={<Search />}
+						title={searchQuery ? `没有匹配「${searchQuery}」的会议` : '该标签下暂无匹配会议'}
+						description="可以清除当前筛选，或使用左上角搜索（⌘K）在全部会议中检索。"
+						action={
+							<>
+								<Button
+									variant="outline"
+									onClick={() => {
+										onSearchQueryChange('')
+										onSelectTag(null)
+									}}
+								>
+									清除筛选
+								</Button>
+								<Button variant="outline" icon={<Search />} onClick={onOpenSearch}>
+									重新搜索
+								</Button>
+							</>
+						}
+					/>
+				</LayerCard>
+			) : (
+				<div className="grid gap-basalt-layout md:min-h-0 md:flex-1 lg:grid-cols-[minmax(0,1fr)_minmax(340px,380px)]">
+					<LayerCard className="md:min-h-0">
+						<LayerCard.Body className="space-y-basalt-layout-lg md:min-h-0 md:flex-1 md:overflow-y-auto">
+							{days.map((day) => (
+								<SectionRule key={day} title={day}>
+									<div className="flex flex-col gap-basalt-space-xs">
+										{visible
+											.filter((m) => formatDayGroup(m.createdAt) === day)
+											.map((meeting) => {
+												const isCurrent = meeting.id === active?.id
+												const isChecked = selected.includes(meeting.id)
+												return (
+													<div
+														key={meeting.id}
+														className={`roso-meeting-row ${isCurrent && !selectMode ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
 													>
-														<div className="flex min-w-0 flex-1 items-start justify-between gap-basalt-space-md text-left">
-															<div className="flex min-w-0 flex-1 items-start gap-basalt-space-md">
-																<span className="shrink-0 pt-0.5 font-basalt-mono text-basalt-sm text-basalt-muted-foreground tabular-nums">
-																	{formatClockHm(meeting.createdAt)}
-																</span>
-																<div className="min-w-0 flex-1 space-y-basalt-space-xs">
-																	<div className="break-words text-basalt-base font-semibold text-basalt-foreground">
-																		{highlight(meeting.title, query)}
-																	</div>
-																	<div className="line-clamp-2 break-words text-basalt-sm text-basalt-muted-foreground">
-																		{highlight(meeting.snippet, query)}
-																	</div>
-																	{meeting.seriesName || meeting.tagIds.length > 0 ? (
-																		<div className="flex flex-wrap items-center gap-basalt-space-xs pt-0.5">
-																			{meeting.seriesName ? (
-																				<Badge tone="neutral">
-																					<Layers className="size-basalt-icon-sm" />
-																					{meeting.seriesName}
-																				</Badge>
-																			) : null}
-																			{meeting.tagIds.map((tid) => {
-																				const tag = tagById.get(tid)
-																				if (!tag) return null
-																				return (
-																					<TagBadge
-																						key={tag.id}
-																						name={tag.name}
-																						color={tag.color}
-																						size="sm"
-																					/>
-																				)
-																			})}
-																		</div>
-																	) : null}
-																</div>
+														{selectMode ? (
+															<div className="flex shrink-0 items-center pt-0.5">
+																<Checkbox
+																	aria-label={`选择 ${meeting.title}`}
+																	checked={isChecked}
+																	onCheckedChange={() => toggleSelect(meeting.id)}
+																/>
 															</div>
-
-															<div className="flex shrink-0 flex-col items-end gap-basalt-space-xs">
+														) : null}
+														<button
+															type="button"
+															className="roso-meeting-trigger basalt-focus"
+															aria-current={isCurrent && !selectMode ? 'true' : undefined}
+															onClick={() => {
+																if (selectMode) {
+																	toggleSelect(meeting.id)
+																} else {
+																	void onSelectMeeting(meeting.id)
+																}
+															}}
+														>
+															<span className="roso-meeting-time font-basalt-mono tabular-nums">
+																{formatClockHm(meeting.createdAt)}
+															</span>
+															<span className="roso-meeting-body">
+																<span className="roso-meeting-title">
+																	{highlight(meeting.title, searchQuery)}
+																</span>
+																{meeting.snippet ? (
+																	<span className="roso-meeting-snippet">
+																		{highlight(meeting.snippet, searchQuery)}
+																	</span>
+																) : null}
+																{meeting.seriesName || meeting.tagIds.length > 0 ? (
+																	<span className="roso-meeting-meta">
+																		{meeting.seriesName ? (
+																			<Badge tone="neutral">
+																				<Layers className="size-basalt-icon-sm" />
+																				{meeting.seriesName}
+																			</Badge>
+																		) : null}
+																		{meeting.tagIds.map((tid) => {
+																			const tag = tagById.get(tid)
+																			if (!tag) return null
+																			return (
+																				<TagBadge
+																					key={tag.id}
+																					name={tag.name}
+																					color={tag.color}
+																					size="sm"
+																				/>
+																			)
+																		})}
+																	</span>
+																) : null}
+															</span>
+															<span className="roso-meeting-aside">
 																{meeting.status === 'live' || meeting.status === 'paused' ? (
 																	<Badge
 																		tone={meeting.status === 'paused' ? 'warning' : 'danger'}
@@ -337,214 +395,243 @@ export function MeetingsView({
 																		{meeting.status === 'paused' ? '已暂停' : '录制中'}
 																	</Badge>
 																) : (
-																	<span className="font-basalt-mono text-basalt-sm text-basalt-muted-foreground tabular-nums">
+																	<span className="roso-meeting-duration font-basalt-mono tabular-nums">
 																		{formatDurationClock(meeting.durationSec)}
 																	</span>
 																)}
-																<Badge variant="outline" tone="neutral">
-																	{meeting.scene}
-																</Badge>
-															</div>
-														</div>
-													</SidebarItem>
-												</div>
-											)
-										})}
-								</div>
-							</SectionRule>
-						))}
-					</LayerCard.Body>
-				</LayerCard>
-
-				{active ? (
-					<LayerCard className="md:min-h-0">
-						<LayerCard.Header>
-							{editingTitleId === active.id ? (
-								<form
-									className="flex min-w-0 flex-1 items-center gap-basalt-space-xs"
-									onSubmit={(event) => {
-										event.preventDefault()
-										const clean = titleDraft.trim()
-										if (!clean) return
-										void onRenameMeeting(active.id, clean).then(() => {
-											setEditingTitleId(null)
-											notify('会议标题已更新')
-										})
-									}}
-								>
-									<Input
-										size="sm"
-										aria-label="编辑会议标题"
-										value={titleDraft}
-										className="min-w-0 flex-1"
-										onChange={(e) => setTitleDraft(e.target.value)}
-										onKeyDown={(event) => {
-											if (event.key === 'Escape') setEditingTitleId(null)
-										}}
-									/>
-									<Button
-										size="icon-sm"
-										icon={<Check />}
-										aria-label="保存标题"
-										type="submit"
-										disabled={!titleDraft.trim()}
-									/>
-									<Button
-										size="icon-sm"
-										variant="outline"
-										icon={<X />}
-										aria-label="取消编辑标题"
-										onClick={() => setEditingTitleId(null)}
-									/>
-								</form>
-							) : (
-								<>
-									<div className="min-w-0 flex-1 space-y-basalt-space-xs">
-										<LayerCard.Title className="wrap-break-word">{active.title}</LayerCard.Title>
-										<LayerCard.Description className="tabular-nums">
-											{`${formatClockHm(active.createdAt)} · ${active.scene} · ${active.mode === 'dual' ? '双轨' : '纯麦'} · ${active.languages}`}
-										</LayerCard.Description>
+																<span className="roso-meeting-scene">{meeting.scene}</span>
+															</span>
+														</button>
+													</div>
+												)
+											})}
 									</div>
-									{active.status === 'completed' ? (
-										<Button
-											size="icon-sm"
-											variant="ghost"
-											icon={<Pencil />}
-											aria-label="修改会议标题"
-											onClick={() => {
-												setTitleDraft(active.title)
-												setEditingTitleId(active.id)
+								</SectionRule>
+							))}
+						</LayerCard.Body>
+					</LayerCard>
+
+					{active ? (
+						<LayerCard className="md:min-h-0">
+							<LayerCard.Header>
+								{editingTitleId === active.id ? (
+									<form
+										className="flex min-w-0 flex-1 items-center gap-basalt-space-xs"
+										onSubmit={(event) => {
+											event.preventDefault()
+											const clean = titleDraft.trim()
+											if (!clean) return
+											void onRenameMeeting(active.id, clean).then(() => {
+												setEditingTitleId(null)
+												notify('会议标题已更新')
+											})
+										}}
+									>
+										<Input
+											size="sm"
+											aria-label="编辑会议标题"
+											value={titleDraft}
+											className="min-w-0 flex-1"
+											onChange={(e) => setTitleDraft(e.target.value)}
+											onKeyDown={(event) => {
+												if (event.key === 'Escape') setEditingTitleId(null)
 											}}
 										/>
-									) : null}
-								</>
-							)}
-						</LayerCard.Header>
+										<Button
+											size="icon-sm"
+											icon={<Check />}
+											aria-label="保存标题"
+											type="submit"
+											disabled={!titleDraft.trim()}
+										/>
+										<Button
+											size="icon-sm"
+											variant="outline"
+											icon={<X />}
+											aria-label="取消编辑标题"
+											onClick={() => setEditingTitleId(null)}
+										/>
+									</form>
+								) : (
+									<>
+										<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+											<LayerCard.Title className="wrap-break-word">{active.title}</LayerCard.Title>
+											<LayerCard.Description className="tabular-nums">
+												{`${formatClockHm(active.createdAt)} · ${active.scene} · ${active.mode === 'dual' ? '双轨' : '纯麦'} · ${active.languages}`}
+											</LayerCard.Description>
+										</div>
+										{active.status === 'completed' ? (
+											<Button
+												size="icon-sm"
+												variant="ghost"
+												icon={<Pencil />}
+												aria-label="修改会议标题"
+												onClick={() => {
+													setTitleDraft(active.title)
+													setEditingTitleId(active.id)
+												}}
+											/>
+										) : null}
+									</>
+								)}
+							</LayerCard.Header>
 
-						<LayerCard.Well className="flex-none">
-							<DescriptionList columns={1}>
-								<DescriptionList.Item term="系列">
-									<SeriesPicker
-										size="sm"
-										aria-label="详情所属系列"
-										value={active.seriesId}
-										series={series}
-										onCreateSeries={onCreateSeries}
-										onChange={(nextSeriesId) =>
-											void onUpdateMeetingMeta(active.id, { seriesId: nextSeriesId }).then(() =>
-												notify(nextSeriesId ? '已关联到系列' : '已取消系列关联'),
-											)
-										}
-									/>
-								</DescriptionList.Item>
-								<DescriptionList.Item term="标签">
-									<TagPicker
-										tags={tags}
-										selectedIds={active.tagIds}
-										onChange={(nextTagIds) =>
-											void onUpdateMeetingMeta(active.id, { tagIds: nextTagIds })
-										}
-									/>
-								</DescriptionList.Item>
-							</DescriptionList>
-						</LayerCard.Well>
+							<LayerCard.Well className="flex-none">
+								<DescriptionList columns={1}>
+									<DescriptionList.Item term="系列">
+										<SeriesPicker
+											size="sm"
+											aria-label="详情所属系列"
+											value={active.seriesId}
+											series={series}
+											onCreateSeries={onCreateSeries}
+											onChange={(nextSeriesId) =>
+												void onUpdateMeetingMeta(active.id, { seriesId: nextSeriesId }).then(() =>
+													notify(nextSeriesId ? '已关联到系列' : '已取消系列关联'),
+												)
+											}
+										/>
+									</DescriptionList.Item>
+									<DescriptionList.Item term="标签">
+										<TagPicker
+											tags={tags}
+											selectedIds={active.tagIds}
+											onChange={(nextTagIds) =>
+												void onUpdateMeetingMeta(active.id, { tagIds: nextTagIds })
+											}
+										/>
+									</DescriptionList.Item>
+								</DescriptionList>
+							</LayerCard.Well>
 
-						<LayerCard.Body className="space-y-basalt-layout md:min-h-0 md:flex-1 md:overflow-y-auto">
-							{active.parentTitle ? (
-								<div className="flex items-center gap-basalt-space-xs text-basalt-sm text-basalt-muted-foreground">
-									<Layers className="size-basalt-icon-sm shrink-0" />
-									<span>关联前序会议</span>
-									<strong className="font-semibold text-basalt-foreground">
-										{active.parentTitle}
-									</strong>
-								</div>
-							) : null}
+							<LayerCard.Body className="space-y-basalt-layout md:min-h-0 md:flex-1 md:overflow-y-auto">
+								{active.parentTitle ? (
+									<div className="flex items-center gap-basalt-space-xs text-basalt-sm text-basalt-muted-foreground">
+										<Layers className="size-basalt-icon-sm shrink-0" />
+										<span>关联前序会议</span>
+										<strong className="font-semibold text-basalt-foreground">
+											{active.parentTitle}
+										</strong>
+									</div>
+								) : null}
 
-							<SectionRule title="总览">
-								<Text>
-									{active.overview || active.agenda || '尚未生成会后总览，进入现场或复盘查看详情。'}
-								</Text>
-							</SectionRule>
+								<SectionRule title="总览">
+									<Text>
+										{active.overview ||
+											active.agenda ||
+											'尚未生成会后总览，进入现场或复盘查看详情。'}
+									</Text>
+								</SectionRule>
 
-							<SectionRule title="关键决策">
-								<ol className="list-decimal space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
-									{active.decisions.length === 0 ? (
-										<li className="list-none text-basalt-muted-foreground">暂无已归档决策</li>
-									) : (
-										active.decisions.map((decision) => <li key={decision}>{decision}</li>)
-									)}
-								</ol>
-							</SectionRule>
+								<SectionRule title="关键决策">
+									<ol className="roso-decisions">
+										{active.decisions.length === 0 ? (
+											<li className="roso-decision-empty">暂无已归档决策</li>
+										) : (
+											active.decisions.map((decision) => <li key={decision}>{decision}</li>)
+										)}
+									</ol>
+								</SectionRule>
 
-							<SectionRule title="文件" hint={active.dirName}>
-								<p className="break-all">
-									<Code>{active.dirName}/</Code>
-								</p>
-								<ul className="space-y-basalt-space-xs pt-basalt-space-xs font-basalt-mono text-basalt-sm text-basalt-muted-foreground">
-									<li>meta.json · context.md</li>
-									<li>transcript.md</li>
-									<li>workspace.md</li>
-									{active.status === 'completed' ? <li>notes.md</li> : null}
-									<li>audio/ mic.wav{active.mode === 'dual' ? ' · remote.wav' : ''}</li>
-									{active.artifactCount > 0 ? (
-										<li>artifacts/ {active.artifactCount} 个产物</li>
-									) : null}
-								</ul>
-							</SectionRule>
-						</LayerCard.Body>
+								<SectionRule title="文件" hint={active.dirName}>
+									<div className="roso-file-tree">
+										<p className="break-all">
+											<Code>{active.dirName}/</Code>
+										</p>
+										<ul className="space-y-basalt-space-xs pt-basalt-space-sm font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
+											<li>meta.json · context.md</li>
+											<li>transcript.md</li>
+											<li>workspace.md</li>
+											{active.status === 'completed' ? <li>notes.md</li> : null}
+											<li>audio/ mic.wav{active.mode === 'dual' ? ' · remote.wav' : ''}</li>
+											{active.artifactCount > 0 ? (
+												<li>artifacts/ {active.artifactCount} 个产物</li>
+											) : null}
+										</ul>
+									</div>
+								</SectionRule>
+							</LayerCard.Body>
 
-						<LayerCard.Footer>
-							{active.status === 'live' || active.status === 'paused' ? (
-								<Button
-									icon={<Radio />}
-									onClick={() => {
-										void onSelectMeeting(active.id, 'live')
-										onOpenView('live')
-									}}
-								>
-									回到现场
-								</Button>
-							) : (
+							<LayerCard.Footer>
+								{active.status === 'live' || active.status === 'paused' ? (
+									<Button
+										icon={<Radio />}
+										onClick={() => {
+											void onSelectMeeting(active.id, 'live')
+											onOpenView('live')
+										}}
+									>
+										回到现场
+									</Button>
+								) : (
+									<>
+										<Button variant="outline" onClick={() => openNewModal(active.id)}>
+											新建关联会议
+										</Button>
+										<Button
+											icon={<ArrowRight />}
+											onClick={() => void onSelectMeeting(active.id, 'review')}
+										>
+											打开复盘
+										</Button>
+									</>
+								)}
+							</LayerCard.Footer>
+						</LayerCard>
+					) : null}
+				</div>
+			)}
+
+			{selectMode ? (
+				<LayerCard padding="sm" outlined className="flex-none">
+					<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
+						<div className="flex flex-wrap items-center gap-basalt-space-md">
+							<Badge tone={selected.length > 0 ? 'info' : 'neutral'}>
+								{selected.length > 0 ? `已选 ${selected.length} 场` : '批量选择'}
+							</Badge>
+							<Text size="sm" tone="muted">
+								{selected.length > 0
+									? '跨会议插件 · scope: workspace'
+									: '点击列表中的会议以勾选，合并生成汇报 PPTX 或待办汇总'}
+							</Text>
+						</div>
+						<div className="flex flex-wrap items-center gap-basalt-space-xs">
+							<Button
+								size="sm"
+								variant="ghost"
+								onClick={() =>
+									setSelected(allVisibleSelected ? [] : visible.map((meeting) => meeting.id))
+								}
+							>
+								{allVisibleSelected ? '取消全选' : '全选'}
+							</Button>
+							{selected.length > 0 ? (
 								<>
-									<Button variant="outline" onClick={() => openNewModal(active.id)}>
-										新建关联会议
+									<Button size="sm" onClick={() => setRunningPlugin('pptx-deck')}>
+										生成汇报 PPTX
 									</Button>
 									<Button
-										icon={<ArrowRight />}
-										onClick={() => void onSelectMeeting(active.id, 'review')}
+										size="sm"
+										variant="outline"
+										onClick={() => setRunningPlugin('weekly-report')}
 									>
-										打开复盘
+										汇总待办
 									</Button>
 								</>
-							)}
-						</LayerCard.Footer>
-					</LayerCard>
-				) : null}
-			</div>
-
-			{selected.length > 0 ? (
-				<Banner
-					tone="info"
-					title={`已选 ${selected.length} 场会议`}
-					description="跨会议插件 · scope: workspace"
-					action={
-						<div className="flex flex-wrap items-center gap-basalt-space-xs">
-							<Button size="sm" onClick={() => setRunningPlugin('pptx-deck')}>
-								生成汇报 PPTX
-							</Button>
-							<Button size="sm" variant="outline" onClick={() => setRunningPlugin('weekly-report')}>
-								汇总待办
-							</Button>
+							) : null}
 							<Button
 								size="icon-sm"
 								variant="ghost"
 								icon={<X />}
-								aria-label="清除选择"
-								onClick={() => setSelected([])}
+								aria-label="退出批量选择"
+								onClick={() => {
+									setSelectMode(false)
+									setSelected([])
+								}}
 							/>
 						</div>
-					}
-				/>
+					</div>
+				</LayerCard>
 			) : null}
 
 			<NewMeetingModal

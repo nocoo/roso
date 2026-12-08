@@ -1,5 +1,14 @@
 import {
 	Badge,
+	CommandEmpty,
+	CommandGroup,
+	CommandInput,
+	CommandItem,
+	CommandItemMeta,
+	CommandItemTrailing,
+	CommandList,
+	CommandPalette,
+	CommandSeparator,
 	ContentIsland,
 	Separator,
 	Sidebar,
@@ -12,6 +21,7 @@ import {
 	SidebarNav,
 	SidebarPartition,
 	SidebarProvider,
+	SidebarSearch,
 	SidebarToggle,
 	Text,
 	ThemeToggle,
@@ -22,10 +32,24 @@ import {
 } from '@nocoo/basalt'
 import { AppHeader, AppHeaderMenuButton } from '@nocoo/basalt/components/app-header'
 import { AppMain, AppShell, AppSkipLink } from '@nocoo/basalt/components/app-shell'
-import { Clapperboard, Library, Radio, Settings2, Tags } from '@nocoo/basalt/icons'
+import {
+	Clapperboard,
+	Library,
+	Moon,
+	Radio,
+	Search,
+	Settings2,
+	Sun,
+	Tags,
+} from '@nocoo/basalt/icons'
 import { useTheme } from '@nocoo/basalt/providers/theme'
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import type { AppViewTab } from '../viewmodels/sessionState.ts'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import type { MeetingSummary } from '../../shared/types.ts'
+import {
+	type AppViewTab,
+	filterMeetingsForView,
+	formatDurationClock,
+} from '../viewmodels/sessionState.ts'
 import { useMeetingSessionViewModel } from '../viewmodels/useMeetingSessionViewModel.ts'
 import { LiveView } from './LiveView.tsx'
 import { MeetingsView } from './MeetingsView.tsx'
@@ -82,8 +106,75 @@ export function App() {
 	const mobile = useSyncExternalStore(subscribeMobile, isMobileViewport, serverMobileViewport)
 	const [collapsed, setCollapsed] = useState(false)
 	const [drawerOpen, setDrawerOpen] = useState(false)
+	const [searchOpen, setSearchOpen] = useState(false)
+	const [searchDraft, setSearchDraft] = useState('')
+	const [meetingsQuery, setMeetingsQuery] = useState('')
+	const [remoteHits, setRemoteHits] = useState<MeetingSummary[] | null>(null)
 	const menuButtonRef = useRef<HTMLButtonElement>(null)
 	const hydratedThemeRef = useRef(false)
+
+	useEffect(() => {
+		const onKeyDown = (event: KeyboardEvent) => {
+			if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+				event.preventDefault()
+				setSearchOpen((prev) => !prev)
+				return
+			}
+			if (event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+				const target = event.target as HTMLElement | null
+				const tag = target?.tagName
+				if (
+					tag === 'INPUT' ||
+					tag === 'TEXTAREA' ||
+					tag === 'SELECT' ||
+					target?.isContentEditable
+				) {
+					return
+				}
+				event.preventDefault()
+				setSearchOpen(true)
+			}
+		}
+		window.addEventListener('keydown', onKeyDown)
+		return () => window.removeEventListener('keydown', onKeyDown)
+	}, [])
+
+	useEffect(() => {
+		if (!searchOpen) {
+			setSearchDraft('')
+			setRemoteHits(null)
+			return
+		}
+		const clean = searchDraft.trim()
+		if (!clean) {
+			setRemoteHits(null)
+			return
+		}
+		let cancelled = false
+		const timer = window.setTimeout(() => {
+			void vm.searchMeetings(clean).then(
+				(hits) => {
+					if (!cancelled) setRemoteHits(hits)
+				},
+				() => {
+					if (!cancelled) setRemoteHits(null)
+				},
+			)
+		}, 160)
+		return () => {
+			cancelled = true
+			window.clearTimeout(timer)
+		}
+	}, [searchOpen, searchDraft, vm.searchMeetings])
+
+	const paletteMeetings = useMemo(() => {
+		const clean = searchDraft.trim()
+		if (!clean) return vm.state.meetings.slice(0, 6)
+		const local = filterMeetingsForView(vm.state.meetings, { query: clean })
+		if (!remoteHits) return local
+		const seen = new Set(local.map((m) => m.id))
+		return [...local, ...remoteHits.filter((m) => !seen.has(m.id))]
+	}, [vm.state.meetings, searchDraft, remoteHits])
 
 	useEffect(() => {
 		if (!mobile) setDrawerOpen(false)
@@ -165,7 +256,21 @@ export function App() {
 		return (
 			<>
 				<SidebarNav aria-label="主导航">
-					<SidebarPartition>{workspaceLabel}</SidebarPartition>
+					<SidebarSearch
+						shortcut="⌘K"
+						onClick={() => {
+							setDrawerOpen(false)
+							setSearchOpen(true)
+						}}
+					>
+						搜索会议…
+					</SidebarSearch>
+					<SidebarPartition
+						className="truncate"
+						title={vm.state.settings?.workspaceRootDir ?? workspaceLabel}
+					>
+						{workspaceLabel}
+					</SidebarPartition>
 					{PRIMARY_NAV_ITEMS.map((item) => renderItem(item))}
 
 					<SidebarPartition>系统</SidebarPartition>
@@ -300,6 +405,9 @@ export function App() {
 									series={vm.state.series}
 									selectedTagId={vm.state.selectedTagId}
 									onSelectTag={vm.setSelectedTagId}
+									searchQuery={meetingsQuery}
+									onSearchQueryChange={setMeetingsQuery}
+									onOpenSearch={() => setSearchOpen(true)}
 									activeMeetingId={vm.state.activeMeetingId}
 									helperReachable={vm.state.helperReachable}
 									liveRuns={vm.state.pluginRuns}
@@ -391,6 +499,104 @@ export function App() {
 					</div>
 				</AppMain>
 			</AppShell>
+
+			<CommandPalette open={searchOpen} onOpenChange={setSearchOpen} shouldFilter={false}>
+				<CommandInput
+					value={searchDraft}
+					onValueChange={setSearchDraft}
+					placeholder="搜索会议标题、摘要、逐字稿或跳转页面…"
+				/>
+				<CommandList label="全局搜索">
+					<CommandEmpty>未找到匹配的会议或页面</CommandEmpty>
+
+					{searchDraft.trim() ? (
+						<CommandGroup heading="快速筛选">
+							<CommandItem
+								value={`filter-${searchDraft}`}
+								onSelect={() => {
+									setMeetingsQuery(searchDraft.trim())
+									vm.setView('meetings')
+									setSearchOpen(false)
+								}}
+							>
+								<Search className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
+								<span>在会议库中筛选「{searchDraft.trim()}」</span>
+							</CommandItem>
+						</CommandGroup>
+					) : null}
+
+					{paletteMeetings.length > 0 ? (
+						<CommandGroup heading={searchDraft.trim() ? '会议检索 (FTS5)' : '最近会议'}>
+							{paletteMeetings.map((meeting) => {
+								const targetView: AppViewTab =
+									meeting.status === 'live' || meeting.status === 'paused' ? 'live' : 'review'
+								return (
+									<CommandItem
+										key={meeting.id}
+										value={`meeting-${meeting.id}`}
+										onSelect={() => {
+											setSearchOpen(false)
+											void vm.selectMeeting(meeting.id, targetView)
+										}}
+									>
+										{targetView === 'live' ? (
+											<Radio className="size-basalt-icon-lg shrink-0 text-basalt-danger" />
+										) : (
+											<Clapperboard className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
+										)}
+										<span className="truncate font-medium">{meeting.title}</span>
+										{meeting.snippet ? <CommandItemMeta>{meeting.snippet}</CommandItemMeta> : null}
+										<CommandItemTrailing>
+											{meeting.status === 'live'
+												? '录制中'
+												: meeting.status === 'paused'
+													? '已暂停'
+													: formatDurationClock(meeting.durationSec)}
+										</CommandItemTrailing>
+									</CommandItem>
+								)
+							})}
+						</CommandGroup>
+					) : null}
+
+					<CommandSeparator />
+
+					<CommandGroup heading="页面导航">
+						{[...PRIMARY_NAV_ITEMS, { value: 'settings' as const, label: '设置', icon: Settings2 }]
+							.filter((item) => {
+								const clean = searchDraft.trim().toLowerCase()
+								return !clean || item.label.toLowerCase().includes(clean)
+							})
+							.map((item) => (
+								<CommandItem
+									key={item.value}
+									value={`nav-${item.value}`}
+									onSelect={() => {
+										selectNav(item.value)
+										setSearchOpen(false)
+									}}
+								>
+									<item.icon className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
+									<span>{item.label}</span>
+								</CommandItem>
+							))}
+						<CommandItem
+							value="action-toggle-theme"
+							onSelect={() => {
+								setTheme(resolvedTheme === 'dark' ? 'light' : 'dark')
+								setSearchOpen(false)
+							}}
+						>
+							{resolvedTheme === 'dark' ? (
+								<Sun className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
+							) : (
+								<Moon className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
+							)}
+							<span>切换到{resolvedTheme === 'dark' ? '浅色' : '深色'}主题</span>
+						</CommandItem>
+					</CommandGroup>
+				</CommandList>
+			</CommandPalette>
 		</SidebarProvider>
 	)
 }

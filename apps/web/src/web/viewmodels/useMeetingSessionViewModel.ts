@@ -495,6 +495,15 @@ export function useMeetingSessionViewModel() {
 		return out
 	}, [bootstrap])
 
+	const searchMeetings = useCallback(async (query: string) => {
+		const clean = query.trim()
+		const qs = clean ? `?q=${encodeURIComponent(clean)}` : ''
+		const res = await fetch(`/api/meetings${qs}`)
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { meetings: MeetingSummary[] }
+		return data.meetings
+	}, [])
+
 	const revealArtifact = useCallback(async (relPath: string) => {
 		const res = await fetch('/api/artifacts/reveal', {
 			method: 'POST',
@@ -533,6 +542,7 @@ export function useMeetingSessionViewModel() {
 		testConnection,
 		saveGlossary,
 		rebuildIndex,
+		searchMeetings,
 		revealArtifact,
 	}
 }

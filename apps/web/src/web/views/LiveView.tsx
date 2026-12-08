@@ -153,8 +153,9 @@ export function LiveView({
 
 	if (!meeting || !isLiveOrPaused) {
 		return (
-			<div className="flex flex-1 items-center justify-center">
-				<LayerCard className="max-w-md">
+			<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
+				<PageHeader title="实时会议" description="双轨非侵入收音 · Daemon 后台常驻托管" />
+				<LayerCard className="flex flex-1 items-center justify-center md:min-h-0">
 					<Empty
 						icon={<Radio />}
 						title="当前没有进行中的会议"
@@ -288,7 +289,7 @@ export function LiveView({
 				}
 			/>
 
-			<div className="grid gap-basalt-layout md:min-h-0 md:flex-1 lg:grid-cols-[minmax(260px,1fr)_minmax(340px,1.35fr)_minmax(260px,0.95fr)]">
+			<div className="grid gap-basalt-layout md:min-h-0 md:flex-1 lg:grid-cols-[minmax(260px,1fr)_minmax(0,1.3fr)] xl:grid-cols-[minmax(260px,1fr)_minmax(340px,1.35fr)_minmax(260px,0.95fr)]">
 				<LayerCard className="md:min-h-0">
 					<LayerCard.Header divided>
 						<LayerCard.Title>实时转录</LayerCard.Title>
@@ -341,7 +342,7 @@ export function LiveView({
 					</LayerCard.Body>
 				</LayerCard>
 
-				<LayerCard className="md:min-h-0">
+				<LayerCard className="md:min-h-0 lg:col-span-2 xl:col-span-1">
 					<LayerCard.Header divided>
 						<SegmentControl
 							aria-label="辅助面板"
@@ -492,7 +493,7 @@ function TranscriptList({
 	return (
 		<div
 			ref={ref}
-			className="-mx-basalt-space-lg min-h-0 flex-1 overflow-y-auto px-basalt-space-lg"
+			className={`-mx-basalt-space-lg min-h-0 flex-1 overflow-y-auto px-basalt-space-lg ${turns.length === 0 && interimTurns.length === 0 ? 'flex flex-col justify-center' : ''}`}
 			role="document"
 			onMouseUp={onMouseUp}
 			onScroll={(event) => {
@@ -613,55 +614,59 @@ function NotesRail({
 	onTry: () => void
 }) {
 	return (
-		<LayerCard.Body className="space-y-basalt-space-md md:min-h-0 md:flex-1 md:overflow-y-auto">
-			{annotations.length === 0 ? (
-				<Empty
-					size="sm"
-					icon={<MessageSquarePlus />}
-					title="划选文字，写一句 Note"
-					description="在转录或 Workspace 中选中任意文字，或点块右上角的批注按钮。AI 会插队执行修订，你只负责阅读。"
-					action={
-						<Button size="sm" variant="outline" onClick={onTry}>
-							写第一条批注
-						</Button>
-					}
-				/>
-			) : (
-				annotations.map((item) => (
-					<LayerCard key={item.id} padding="sm" className="space-y-basalt-space-xs">
-						<div className="flex items-center justify-between gap-basalt-space-sm">
-							<Badge
-								tone={
-									item.status === 'applied'
-										? 'success'
-										: item.status === 'revising'
-											? 'info'
-											: 'neutral'
-								}
-							>
-								{item.status === 'revising' ? <Spinner size="sm" /> : null}
-								{STATUS_TEXT[item.status]}
-							</Badge>
-							<Code>{item.targetId}</Code>
-						</div>
-						{item.quote ? (
-							<blockquote className="border-l-2 border-basalt-border pl-basalt-space-sm text-basalt-sm text-basalt-muted-foreground">
-								{item.quote}
-							</blockquote>
-						) : null}
-						<Text>{item.note}</Text>
-						{item.result ? (
-							<div className="flex items-center gap-basalt-space-xs pt-0.5 font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
-								<CornerDownRight className="size-basalt-icon-sm shrink-0" />
-								<span className="break-all">{item.result}</span>
+		<>
+			<LayerCard.Body
+				className={`md:min-h-0 md:flex-1 md:overflow-y-auto ${annotations.length === 0 ? 'flex items-center justify-center' : 'space-y-basalt-space-md'}`}
+			>
+				{annotations.length === 0 ? (
+					<Empty
+						size="sm"
+						icon={<MessageSquarePlus />}
+						title="划选文字，写一句 Note"
+						description="在转录或 Workspace 中选中任意文字，或点块右上角的批注按钮。AI 会插队执行修订，你只负责阅读。"
+						action={
+							<Button size="sm" variant="outline" onClick={onTry}>
+								写第一条批注
+							</Button>
+						}
+					/>
+				) : (
+					annotations.map((item) => (
+						<LayerCard key={item.id} padding="sm" className="space-y-basalt-space-xs">
+							<div className="flex items-center justify-between gap-basalt-space-sm">
+								<Badge
+									tone={
+										item.status === 'applied'
+											? 'success'
+											: item.status === 'revising'
+												? 'info'
+												: 'neutral'
+									}
+								>
+									{item.status === 'revising' ? <Spinner size="sm" /> : null}
+									{STATUS_TEXT[item.status]}
+								</Badge>
+								<Code>{item.targetId}</Code>
 							</div>
-						) : null}
-					</LayerCard>
-				))
-			)}
+							{item.quote ? (
+								<blockquote className="border-l-2 border-basalt-border pl-basalt-space-sm text-basalt-sm text-basalt-muted-foreground">
+									{item.quote}
+								</blockquote>
+							) : null}
+							<Text>{item.note}</Text>
+							{item.result ? (
+								<div className="flex items-center gap-basalt-space-xs pt-0.5 font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
+									<CornerDownRight className="size-basalt-icon-sm shrink-0" />
+									<span className="break-all">{item.result}</span>
+								</div>
+							) : null}
+						</LayerCard>
+					))
+				)}
+			</LayerCard.Body>
 
 			{glossary.length > 0 ? (
-				<LayerCard padding="sm">
+				<LayerCard.Well className="flex-none">
 					<div className="flex flex-wrap items-center gap-basalt-space-xs">
 						<Text size="xs" tone="muted">
 							热词表 ({glossary.length})
@@ -672,9 +677,9 @@ function NotesRail({
 							</Badge>
 						))}
 					</div>
-				</LayerCard>
+				</LayerCard.Well>
 			) : null}
-		</LayerCard.Body>
+		</>
 	)
 }
 
@@ -723,7 +728,10 @@ function CopilotRail({
 	return (
 		<>
 			<LayerCard.Body className="flex flex-col md:min-h-0 md:flex-1">
-				<div ref={ref} className="space-y-basalt-space-md md:min-h-0 md:flex-1 md:overflow-y-auto">
+				<div
+					ref={ref}
+					className={`-m-1.5 flex flex-col gap-basalt-space-md p-1.5 md:min-h-0 md:flex-1 md:overflow-y-auto ${messages.length === 0 ? 'justify-center' : ''}`}
+				>
 					{messages.length === 0 ? (
 						<Empty
 							size="sm"

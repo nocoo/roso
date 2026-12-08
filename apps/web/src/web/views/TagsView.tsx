@@ -107,7 +107,7 @@ export function TagsView({
 	}
 
 	return (
-		<div className="mx-auto w-full max-w-4xl space-y-basalt-layout-lg">
+		<div className="w-full max-w-4xl space-y-basalt-layout-lg">
 			<PageHeader
 				title="标签管理"
 				description={`${tags.length} 个共享标签 · 固定排序 · AI 总结时自动从此范围匹配`}
@@ -163,139 +163,143 @@ export function TagsView({
 
 			<SectionRule title="全部标签" hint="按固定顺序在会议库顶部筛选栏与会议卡片中展示">
 				<LayerCard>
-					<LayerCard.Header>
-						<LayerCard.Title>固定排序与编辑</LayerCard.Title>
-					</LayerCard.Header>
-					<LayerCard.Body>
-						{tags.length === 0 ? (
+					{tags.length === 0 ? (
+						<LayerCard.Body className="flex min-h-56 items-center justify-center">
 							<Empty
 								icon={<Tags />}
 								title="还没有任何标签"
 								description="在上方输入名称并挑选颜色即可创建首个共享标签。"
 							/>
-						) : (
-							<ul className="divide-y divide-basalt-border">
-								{tags.map((tag, index) => {
-									const count = meetings.filter((m) => m.tagIds.includes(tag.id)).length
-									const isEditing = editingId === tag.id
-									return (
-										<li
-											key={tag.id}
-											className="flex flex-wrap items-center justify-between gap-basalt-space-md py-basalt-space-md first:pt-0 last:pb-0"
-										>
-											<Toolbar aria-label={`调整 ${tag.name} 顺序`}>
-												<Toolbar.Button
-													size="icon-sm"
-													icon={<ArrowUp />}
-													aria-label={`上移 ${tag.name}`}
-													disabled={index === 0}
-													onClick={() => void moveTag(index, -1)}
-												/>
-												<Toolbar.Button
-													size="icon-sm"
-													icon={<ArrowDown />}
-													aria-label={`下移 ${tag.name}`}
-													disabled={index === tags.length - 1}
-													onClick={() => void moveTag(index, 1)}
-												/>
-											</Toolbar>
-
-											{isEditing ? (
-												<div className="flex min-w-0 flex-1 flex-col gap-basalt-space-md">
-													<div className="flex flex-wrap items-center gap-basalt-space-sm">
-														<Input
-															size="sm"
-															aria-label="编辑标签名称"
-															value={editName}
-															onChange={(e) => setEditName(e.target.value)}
-															maxLength={32}
-															className="max-w-xs min-w-40 flex-1"
-															onKeyDown={(event) => {
-																if (event.key === 'Enter') {
-																	event.preventDefault()
-																	void handleSaveEdit(tag.id)
-																} else if (event.key === 'Escape') {
-																	setEditingId(null)
-																}
-															}}
-														/>
-														<Button
-															size="sm"
-															icon={<Check />}
-															aria-label="保存标签修改"
-															loading={savingEdit}
-															disabled={!editName.trim()}
-															onClick={() => void handleSaveEdit(tag.id)}
-														>
-															保存
-														</Button>
-														<Button
-															size="sm"
-															variant="outline"
-															icon={<X />}
-															aria-label="取消编辑标签"
-															onClick={() => setEditingId(null)}
-														>
-															取消
-														</Button>
-													</div>
-													<TagColorPicker
-														label="编辑标签颜色"
-														value={editColor}
-														onValueChange={setEditColor}
-														labels={COLOR_LABELS}
+						</LayerCard.Body>
+					) : (
+						<>
+							<LayerCard.Header>
+								<LayerCard.Title>固定排序与编辑</LayerCard.Title>
+							</LayerCard.Header>
+							<LayerCard.Body>
+								<ul className="divide-y divide-basalt-border">
+									{tags.map((tag, index) => {
+										const count = meetings.filter((m) => m.tagIds.includes(tag.id)).length
+										const isEditing = editingId === tag.id
+										return (
+											<li
+												key={tag.id}
+												className="flex flex-wrap items-center justify-between gap-basalt-space-md py-basalt-space-md first:pt-0 last:pb-0"
+											>
+												<Toolbar aria-label={`调整 ${tag.name} 顺序`}>
+													<Toolbar.Button
+														size="icon-sm"
+														icon={<ArrowUp />}
+														aria-label={`上移 ${tag.name}`}
+														disabled={index === 0}
+														onClick={() => void moveTag(index, -1)}
 													/>
-												</div>
-											) : (
-												<>
-													<div className="flex min-w-0 flex-1 items-center gap-basalt-space-md">
-														<TagBadge name={tag.name} color={tag.color} />
-														<Text size="sm" tone="muted">
-															{COLOR_LABELS[tag.color]}
-														</Text>
-													</div>
+													<Toolbar.Button
+														size="icon-sm"
+														icon={<ArrowDown />}
+														aria-label={`下移 ${tag.name}`}
+														disabled={index === tags.length - 1}
+														onClick={() => void moveTag(index, 1)}
+													/>
+												</Toolbar>
 
-													<div className="flex shrink-0 items-center gap-basalt-space-xs">
-														<Button
-															size="sm"
-															variant="ghost"
-															className="font-basalt-mono tabular-nums"
-															onClick={() => onFilterByTag(tag.id)}
-															title={`在会议库中筛选「${tag.name}」`}
-														>
-															{count} 场会议
-														</Button>
-														<Button
-															size="sm"
-															variant="outline"
-															icon={<Pencil />}
-															aria-label={`编辑标签 ${tag.name}`}
-															onClick={() => startEdit(tag)}
-														>
-															编辑
-														</Button>
-														<Button
-															size="sm"
-															variant="outline"
-															icon={<Trash2 />}
-															aria-label={`删除标签 ${tag.name}`}
-															onClick={() =>
-																void onDeleteTag(tag.id).then(() =>
-																	notify(`已删除标签「${tag.name}」`),
-																)
-															}
-														>
-															删除
-														</Button>
+												{isEditing ? (
+													<div className="flex min-w-0 flex-1 flex-col gap-basalt-space-md">
+														<div className="flex flex-wrap items-center gap-basalt-space-sm">
+															<Input
+																size="sm"
+																aria-label="编辑标签名称"
+																value={editName}
+																onChange={(e) => setEditName(e.target.value)}
+																maxLength={32}
+																className="max-w-xs min-w-40 flex-1"
+																onKeyDown={(event) => {
+																	if (event.key === 'Enter') {
+																		event.preventDefault()
+																		void handleSaveEdit(tag.id)
+																	} else if (event.key === 'Escape') {
+																		setEditingId(null)
+																	}
+																}}
+															/>
+															<Button
+																size="sm"
+																icon={<Check />}
+																aria-label="保存标签修改"
+																loading={savingEdit}
+																disabled={!editName.trim()}
+																onClick={() => void handleSaveEdit(tag.id)}
+															>
+																保存
+															</Button>
+															<Button
+																size="sm"
+																variant="outline"
+																icon={<X />}
+																aria-label="取消编辑标签"
+																onClick={() => setEditingId(null)}
+															>
+																取消
+															</Button>
+														</div>
+														<TagColorPicker
+															label="编辑标签颜色"
+															value={editColor}
+															onValueChange={setEditColor}
+															labels={COLOR_LABELS}
+														/>
 													</div>
-												</>
-											)}
-										</li>
-									)
-								})}
-							</ul>
-						)}
-					</LayerCard.Body>
+												) : (
+													<>
+														<div className="flex min-w-0 flex-1 items-center gap-basalt-space-md">
+															<TagBadge name={tag.name} color={tag.color} />
+															<Text size="sm" tone="muted">
+																{COLOR_LABELS[tag.color]}
+															</Text>
+														</div>
+
+														<div className="flex shrink-0 items-center gap-basalt-space-xs">
+															<Button
+																size="sm"
+																variant="ghost"
+																className="font-basalt-mono tabular-nums"
+																onClick={() => onFilterByTag(tag.id)}
+																title={`在会议库中筛选「${tag.name}」`}
+															>
+																{count} 场会议
+															</Button>
+															<Button
+																size="sm"
+																variant="outline"
+																icon={<Pencil />}
+																aria-label={`编辑标签 ${tag.name}`}
+																onClick={() => startEdit(tag)}
+															>
+																编辑
+															</Button>
+															<Button
+																size="sm"
+																variant="outline"
+																icon={<Trash2 />}
+																aria-label={`删除标签 ${tag.name}`}
+																onClick={() =>
+																	void onDeleteTag(tag.id).then(() =>
+																		notify(`已删除标签「${tag.name}」`),
+																	)
+																}
+															>
+																删除
+															</Button>
+														</div>
+													</>
+												)}
+											</li>
+										)
+									})}
+								</ul>
+							</LayerCard.Body>
+						</>
+					)}
 				</LayerCard>
 			</SectionRule>
 		</div>

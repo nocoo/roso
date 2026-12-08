@@ -179,7 +179,7 @@ export function SettingsView({
 	}
 
 	return (
-		<div className="mx-auto w-full max-w-5xl space-y-basalt-layout-lg">
+		<div className="w-full max-w-5xl space-y-basalt-layout-lg">
 			<PageHeader
 				title="设置"
 				description="保存到 ~/.roso/app.sqlite · .env 仅作首次默认值"

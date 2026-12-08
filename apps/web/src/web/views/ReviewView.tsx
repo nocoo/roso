@@ -130,8 +130,9 @@ export function ReviewView({
 
 	if (!meeting) {
 		return (
-			<div className="flex flex-1 items-center justify-center">
-				<LayerCard className="max-w-md">
+			<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
+				<PageHeader title="会后复盘" description="音文同步回听 · 划选批注精修 · 插件交付物" />
+				<LayerCard className="flex flex-1 items-center justify-center md:min-h-0">
 					<Empty
 						icon={<Clapperboard />}
 						title="尚未选择要复盘的会议"
@@ -312,7 +313,7 @@ export function ReviewView({
 				}
 			/>
 
-			<div className="grid gap-basalt-layout md:min-h-0 md:flex-1 lg:grid-cols-[minmax(0,1fr)_340px]">
+			<div className="grid gap-basalt-layout md:min-h-0 md:flex-1 lg:grid-cols-[minmax(0,1fr)_minmax(340px,360px)]">
 				<LayerCard className="md:min-h-0">
 					{tab === 'notes' ? (
 						<LayerCard.Body
@@ -364,9 +365,9 @@ export function ReviewView({
 
 							<section data-target="notes:summary">
 								<SectionRule title="关键决策">
-									<ol className="list-decimal space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
+									<ol className="roso-decisions">
 										{meeting.notes.decisions.length === 0 ? (
-											<li className="list-none text-basalt-muted-foreground">暂无记录的关键决策</li>
+											<li className="roso-decision-empty">暂无记录的关键决策</li>
 										) : (
 											meeting.notes.decisions.map((item) => <li key={item}>{item}</li>)
 										)}
@@ -436,7 +437,7 @@ export function ReviewView({
 
 					{tab === 'transcript' ? (
 						<LayerCard.Body
-							className="space-y-basalt-space-sm md:min-h-0 md:flex-1 md:overflow-y-auto"
+							className={`flex flex-col md:min-h-0 md:flex-1 md:overflow-y-auto ${meeting.turns.length === 0 ? 'items-center justify-center' : ''}`}
 							role="document"
 							onMouseUp={composer.onMouseUp}
 						>
@@ -446,36 +447,29 @@ export function ReviewView({
 								meeting.turns.map((turn) => {
 									const tone = speakerTone(turn.track, turn.speaker)
 									return (
-										<LayerCard
+										<article
 											key={turn.id}
-											padding="sm"
-											className="space-y-basalt-space-xs"
+											className={`roso-turn ${tone}`}
 											data-target={`transcript:${turn.id}`}
 										>
-											<div className="flex items-center justify-between gap-basalt-space-sm">
-												<Badge
-													tone={
-														tone === 'me' ? 'info' : tone === 'remote-b' ? 'warning' : 'success'
-													}
-												>
-													{turn.speaker}
-												</Badge>
+											<header className="roso-turn-head">
+												<span className="roso-speaker">{turn.speaker}</span>
 												<Button
 													size="sm"
 													variant="ghost"
-													className="font-basalt-mono tabular-nums"
+													className="ml-auto font-basalt-mono tabular-nums"
 													onClick={() => seekTo(parseStampSeconds(turn.at))}
 												>
 													{turn.at}
 												</Button>
-											</div>
+											</header>
 											<Text>{turn.text}</Text>
 											{turn.translation ? (
-												<Text size="sm" tone="muted">
+												<Text size="sm" tone="muted" className="roso-translation">
 													{turn.translation}
 												</Text>
 											) : null}
-										</LayerCard>
+										</article>
 									)
 								})
 							)}
@@ -483,7 +477,9 @@ export function ReviewView({
 					) : null}
 
 					{tab === 'artifacts' ? (
-						<LayerCard.Body className="space-y-basalt-layout md:min-h-0 md:flex-1 md:overflow-y-auto">
+						<LayerCard.Body
+							className={`md:min-h-0 md:flex-1 md:overflow-y-auto ${succeededRuns.length === 0 ? 'flex items-center justify-center' : 'space-y-basalt-layout'}`}
+						>
 							{succeededRuns.length === 0 ? (
 								<Empty
 									icon={<Presentation />}
@@ -506,12 +502,12 @@ export function ReviewView({
 					) : null}
 				</LayerCard>
 
-				<div className="flex flex-col gap-basalt-layout md:min-h-0 md:overflow-y-auto">
+				<div className="-m-2 flex min-w-0 flex-col gap-basalt-layout p-2 md:min-h-0 md:overflow-y-auto">
 					<LayerCard>
 						<LayerCard.Header>
 							<div className="min-w-0 flex-1 space-y-basalt-space-xs">
 								<LayerCard.Title>回听</LayerCard.Title>
-								<LayerCard.Description className="font-basalt-mono">
+								<LayerCard.Description className="truncate font-basalt-mono">
 									{meeting.hasAudio.mic && meeting.hasAudio.remote
 										? 'mic.wav · remote.wav'
 										: meeting.hasAudio.mic
@@ -522,6 +518,7 @@ export function ReviewView({
 							{meeting.hasAudio.mic && meeting.hasAudio.remote ? (
 								<SegmentControl
 									aria-label="音轨切换"
+									className="shrink-0"
 									value={activeTrackToPlay}
 									onValueChange={(v) => {
 										setPlaying(false)
@@ -545,27 +542,30 @@ export function ReviewView({
 									onEnded={() => setPlaying(false)}
 								/>
 							)}
-							<div className="flex items-center gap-basalt-space-md">
+							<div className="flex items-center gap-basalt-space-lg">
 								<Button
 									size="icon"
+									className="shrink-0"
 									icon={playing ? <Pause /> : <Play />}
 									aria-label={playing ? '暂停' : '播放'}
 									disabled={!meeting.hasAudio.mic && !meeting.hasAudio.remote}
 									onClick={togglePlay}
 								/>
 								<div className="min-w-0 flex-1 space-y-basalt-space-xs">
-									<Slider
-										aria-label="播放进度"
-										labels={['播放进度']}
-										min={0}
-										max={durationMax}
-										value={[Math.min(position, durationMax)]}
-										onValueChange={([sec]) => seekTo(sec ?? 0)}
-									/>
-									<div className="flex items-center justify-between font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-										<span>{formatDurationClock(position)}</span>
-										<span className="truncate px-1">{activeChapter?.label}</span>
-										<span>{formatDurationClock(meeting.durationSec)}</span>
+									<div className="px-0.5 py-1.5">
+										<Slider
+											aria-label="播放进度"
+											labels={['播放进度']}
+											min={0}
+											max={durationMax}
+											value={[Math.min(position, durationMax)]}
+											onValueChange={([sec]) => seekTo(sec ?? 0)}
+										/>
+									</div>
+									<div className="flex items-center justify-between gap-basalt-space-sm font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+										<span className="shrink-0">{formatDurationClock(position)}</span>
+										<span className="min-w-0 truncate">{activeChapter?.label}</span>
+										<span className="shrink-0">{formatDurationClock(meeting.durationSec)}</span>
 									</div>
 								</div>
 							</div>
