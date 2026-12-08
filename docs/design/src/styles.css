@@ -29,8 +29,13 @@
 	--shadow: oklch(0.45 0.13 285 / 0.16);
 	--lg-fill: oklch(0.58 0.18 285);
 	--lg-on: oklch(0.58 0.18 285);
-	--panel-glass: rgb(255 255 255 / 0.66);
-	--lg-sidebar-glass: rgb(255 255 255 / 0.58);
+	--canvas: oklch(0.975 0.012 290);
+	--blob-1: oklch(0.88 0.09 296 / 0.7);
+	--blob-2: oklch(0.9 0.08 200 / 0.6);
+	--blob-3: oklch(0.91 0.08 20 / 0.55);
+	--blob-4: oklch(0.93 0.09 105 / 0.45);
+	--panel-glass: rgb(255 255 255 / 0.64);
+	--lg-sidebar-glass: rgb(255 255 255 / 0.64);
 	color-scheme: light;
 }
 
@@ -58,8 +63,13 @@
 	--shadow: oklch(0 0 0 / 0.5);
 	--lg-fill: oklch(0.64 0.17 285);
 	--lg-on: oklch(0.64 0.17 285);
-	--panel-glass: rgb(28 26 40 / 0.5);
-	--lg-sidebar-glass: rgb(26 24 38 / 0.6);
+	--canvas: oklch(0.155 0.022 282);
+	--blob-1: oklch(0.3 0.12 292 / 0.42);
+	--blob-2: oklch(0.28 0.095 222 / 0.36);
+	--blob-3: oklch(0.27 0.1 345 / 0.28);
+	--blob-4: oklch(0.26 0.08 175 / 0.24);
+	--panel-glass: oklch(0.215 0.026 282 / 0.72);
+	--lg-sidebar-glass: oklch(0.215 0.026 282 / 0.72);
 	color-scheme: dark;
 }
 
@@ -121,8 +131,56 @@ blockquote {
 	position: fixed;
 	inset: 0;
 	z-index: 0;
-	width: 100%;
-	height: 100%;
+	overflow: hidden;
+	pointer-events: none;
+	background: var(--canvas);
+}
+
+.backdrop i {
+	position: absolute;
+	width: 62vmax;
+	height: 62vmax;
+	border-radius: 50%;
+	background: radial-gradient(closest-side, var(--blob), transparent);
+	opacity: 0.85;
+	animation: drift 26s ease-in-out infinite alternate;
+}
+
+.backdrop i:nth-child(1) {
+	--blob: var(--blob-1);
+	top: -22vmax;
+	left: -18vmax;
+}
+
+.backdrop i:nth-child(2) {
+	--blob: var(--blob-2);
+	top: -10vmax;
+	right: -16vmax;
+	animation-duration: 32s;
+	animation-delay: -8s;
+}
+
+.backdrop i:nth-child(3) {
+	--blob: var(--blob-3);
+	bottom: -34vmax;
+	left: 18vmax;
+	animation-duration: 38s;
+	animation-delay: -14s;
+}
+
+.backdrop i:nth-child(4) {
+	--blob: var(--blob-4);
+	right: 8vmax;
+	bottom: -30vmax;
+	animation-duration: 30s;
+	animation-delay: -4s;
+}
+
+@keyframes drift {
+	to {
+		translate: 7vmax 5vmax;
+		scale: 1.12;
+	}
 }
 
 .app {
@@ -266,12 +324,18 @@ blockquote {
 
 .panel {
 	--lg-glass: var(--panel-glass);
+	--lg-blur: 22px;
+	--lg-saturate: 1.7;
 	display: flex;
 	flex-direction: column;
 	min-width: 0;
 	min-height: 0;
 	border-radius: 22px;
 	color: var(--ink);
+}
+
+.panel-inner {
+	display: contents;
 }
 
 .panel-head {
@@ -2240,6 +2304,7 @@ kbd {
 }
 
 @media (prefers-reduced-motion: reduce) {
+	.backdrop i,
 	.rec-dot,
 	.meter.on i,
 	.caret {

@@ -36,16 +36,18 @@ export function Panel({
 }) {
 	return (
 		<Glass variant="regular" className={`panel ${className ?? ''}`}>
-			{title ? (
-				<header className="panel-head">
-					<div className="panel-title">
-						<div className="panel-h">{title}</div>
-						{meta ? <span className="panel-meta">{meta}</span> : null}
-					</div>
-					{actions ? <div className="panel-actions">{actions}</div> : null}
-				</header>
-			) : null}
-			{children}
+			<div className="panel-inner" data-glisse-refraction="off">
+				{title ? (
+					<header className="panel-head">
+						<div className="panel-title">
+							<div className="panel-h">{title}</div>
+							{meta ? <span className="panel-meta">{meta}</span> : null}
+						</div>
+						{actions ? <div className="panel-actions">{actions}</div> : null}
+					</header>
+				) : null}
+				{children}
+			</div>
 		</Glass>
 	)
 }

@@ -82,7 +82,7 @@ export function App() {
 
 	return (
 		<div className="app">
-			<Backdrop theme={theme} />
+			<Backdrop />
 			<SidebarProvider className="shell" shortcut="b" breakpoint={900}>
 				<Sidebar
 					aria-label="导航"
