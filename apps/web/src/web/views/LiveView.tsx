@@ -235,44 +235,42 @@ export function LiveView({
 				}
 				actions={
 					<>
-						<div className="roso-capsule roso-capsule-tight">
-							<Toggle
-								size="sm"
-								pressed={translate}
-								aria-label="实时翻译"
-								onPressedChange={() =>
-									void onUpdateTranslation(meeting.id, { enabled: !translate })
+						<Toggle
+							variant="outline"
+							pressed={translate}
+							aria-label="实时翻译"
+							className="shrink-0 gap-basalt-control-gap whitespace-nowrap shadow-basalt-control"
+							onPressedChange={() => void onUpdateTranslation(meeting.id, { enabled: !translate })}
+						>
+							<Languages className="size-basalt-icon-sm" />
+							{translate ? '翻译中' : '翻译'}
+						</Toggle>
+						{translate ? (
+							<Select
+								value={targetLang}
+								onValueChange={(v) =>
+									void onUpdateTranslation(meeting.id, {
+										targetLang: v as TranslationSettings['targetLang'],
+									})
 								}
 							>
-								<Languages className="size-basalt-icon-sm" />
-								{translate ? '翻译中' : '翻译'}
-							</Toggle>
-							{translate ? (
-								<Select
-									value={targetLang}
-									onValueChange={(v) =>
-										void onUpdateTranslation(meeting.id, {
-											targetLang: v as TranslationSettings['targetLang'],
-										})
-									}
-								>
-									<SelectTrigger size="sm" aria-label="目标语言" className="w-24">
-										<SelectValue />
-									</SelectTrigger>
-									<SelectContent>
-										{LANGUAGES.map((item) => (
-											<SelectItem key={item.value} value={item.value}>
-												{item.label}
-											</SelectItem>
-										))}
-									</SelectContent>
-								</Select>
-							) : null}
-						</div>
+								<SelectTrigger aria-label="目标语言" className="w-24 shrink-0">
+									<SelectValue />
+								</SelectTrigger>
+								<SelectContent>
+									{LANGUAGES.map((item) => (
+										<SelectItem key={item.value} value={item.value}>
+											{item.label}
+										</SelectItem>
+									))}
+								</SelectContent>
+							</Select>
+						) : null}
 
 						<Button
-							variant="outline"
+							variant="secondary"
 							icon={paused ? <Play /> : <Pause />}
+							className="shrink-0 whitespace-nowrap"
 							onClick={() => void onPauseOrResume(meeting.id, meeting.status)}
 						>
 							{paused ? '继续' : '暂停'}
@@ -281,6 +279,7 @@ export function LiveView({
 							variant="destructive"
 							icon={<Square />}
 							loading={busyAction}
+							className="shrink-0 whitespace-nowrap"
 							onClick={() => setConfirmEnd(true)}
 						>
 							结束

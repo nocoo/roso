@@ -140,11 +140,6 @@ body::before {
 	white-space: nowrap;
 }
 
-.roso-capsule-tight {
-	gap: var(--basalt-space-sm);
-	padding-inline: 0.1875rem;
-}
-
 .roso-capsule-sep {
 	width: 1px;
 	height: 1rem;
