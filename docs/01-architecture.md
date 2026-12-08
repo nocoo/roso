@@ -1,6 +1,6 @@
 # 01 · Rosō 总体架构与领域设计
 
-> 本文档定义 `roso` 的产品定位、系统总体拓扑、MVVM 分层架构、模型无关抽象、用户工作区（Workspace Vault）数据模型与会前/会中/会后核心流程。配套细则见 [02-audio-and-ai-pipeline.md](./02-audio-and-ai-pipeline.md) 与 [03-quality-and-self-eval.md](./03-quality-and-self-eval.md)。
+> 本文档定义 `roso` 的产品定位、系统总体拓扑、MVVM 分层架构、模型无关抽象、用户工作区（Workspace Vault）数据模型与会前/会中/会后核心流程。配套细则见 [02-audio-and-ai-pipeline.md](./02-audio-and-ai-pipeline.md)、[03-quality-and-self-eval.md](./03-quality-and-self-eval.md) 与 [04-plugin-system.md](./04-plugin-system.md)。
 
 ---
 
@@ -16,6 +16,7 @@
 4. **模型完全解耦**：STT（语音转文字）与 LLM（翻译、周期整理、Workspace Tool Call、Copilot、会后成稿）均通过抽象接口接入，支持任意云端或本机模型。
 5. **目录主权与 Markdown 一等公民**：所有会议音频、逐字稿、结构化 Workspace 与纪要均保存在用户指定的本地目录中；v1 统一输出标准 `.md` 文件，后续再拓展外部格式导出。
 6. **MVVM 严格分离与自举完善**：前端逻辑与视图彻底解耦，并内置测试会议生成与回放评测闭环，实现自我测试与持续调优。
+7. **智能基座与天然插件化**：`roso` 作为本地会议智能基座，通过标准化生命周期数据流、受控权限宿主与声明式 UI 槽位原生支持会前/会中/会后插件扩展（见 [04-plugin-system.md](./04-plugin-system.md)）。
 
 ---
 
@@ -34,14 +35,15 @@ flowchart LR
     end
 
     subgraph Daemon["本地 Daemon (apps/web/src/server, Node.js)"]
-        Vault["Workspace Vault (Audio + .md + SQLite FTS5)"]
+        Vault["Workspace Vault (Audio + .md + Artifacts + SQLite)"]
         Orchestrator["会中实时编排器 (转录 / 翻译 / Workspace / Copilot)"]
         Providers["Provider 抽象层 (SttProvider / LlmProvider)"]
+        PluginHost["Plugin Host (pre/live/post 钩子与权限裁剪)"]
     end
 
     subgraph Web["本地 Web UI (apps/web/src/web, React + Vite + @nocoo/basalt)"]
         VM["ViewModels (纯 TS 状态机与 Hooks)"]
-        View["Views (纯展示 .tsx 组件)"]
+        View["Views (纯展示 .tsx 组件 + 声明式插件槽位)"]
     end
 
     MeetingApp --> SCK --> AudioCap --> Bridge
@@ -50,6 +52,10 @@ flowchart LR
     VM <--> View
     Orchestrator <--> Vault
     Orchestrator <--> Providers
+    Orchestrator <-->|"Lifecycle Events"| PluginHost
+    PluginHost -->|"artifacts/<plugin-id>/"| Vault
+    PluginHost -->|"PluginResult / 进度"| VM
+    PluginHost -.->|"复用模型路由"| Providers
 ```
 
 ### 进程与访问入口约定
@@ -81,6 +87,7 @@ flowchart LR
 3. `useTranscriptStreamViewModel`：处理分轨（`me` / `remote`）实时 interim 与 committed 片段合并、说话人名称映射、按需译文挂接、人工重点标记与音文时间戳定位。
 4. `useLiveWorkspaceViewModel`：维护右侧核心 **实时结构化 Workspace**（全局总览卡 + 时间线节点树），应用 Daemon 下发的 AI Tool Call 增量 patch，并管理用户手改锁定（Lock）与行内编辑。
 5. `useCopilotViewModel`：管理会中随问随答上下文、流式回答与“一键写入 Workspace 节点”动作。
+6. `usePluginViewModel`：发现各阶段（会前/会中/会后）可用插件命令、提交 `PluginJob`、接收 WS 进度，并将声明式结果交给 Basalt 结果渲染器。
 
 ---
 
@@ -122,6 +129,7 @@ flowchart LR
 │   └── config.json           # 非敏感偏好（默认场景、翻译开关、模型路由配置引用）
 ├── glossary.md               # 全局个人术语与人名热词表
 ├── profiles/                 # 场景预设模板（技术评审 / 1v1 / 周会 / 医疗问诊 / 家庭讨论等）
+├── plugins/                  # 用户安装或自定义插件（含 plugin.json 清单与入口脚本）
 └── meetings/
     └── 2026-12-08_1400_arch-review/
         ├── meta.json         # 会议元信息（id、时间、场景、语言、说话人映射、音频轨道清单）
@@ -131,10 +139,11 @@ flowchart LR
         ├── context.md        # 会前议程、背景资料、本场热词、会中人工批注/星标索引
         ├── transcript.md     # 实时增量落盘的逐字稿（带时间戳、说话人、可选双语译文）
         ├── workspace.md      # AI 实时梳理的时间线结构化工作区（文字、列表、Mermaid/线框图）
-        └── notes.md          # 会后生成的最终结构化会议纪要与 Action Items
+        ├── notes.md          # 会后生成的最终结构化会议纪要与 Action Items
+        └── artifacts/        # 插件衍生输出目录（如 artifacts/pptx-deck/presentation.pptx）
 ```
 
-> 敏感凭证（API Keys）通过环境变量或本地受保护配置读取，严禁写入可同步的 `meetings/` 目录或提交至 Git。v1 全部交付物以 `.md` + `.wav` 为唯一输出标准，扩展格式（PDF/Notion/飞书/MCP）在 Phase 2 通过独立 `Exporter` 接口接入。
+> 敏感凭证（API Keys）通过环境变量或本地受保护配置读取，严禁写入可同步的 `meetings/` 目录或提交至 Git。v1 内核输出统一以 `.md` + `.wav` 为标准；插件可向 `artifacts/<plugin-id>/` 写入二进制或结构化衍生文件（如 `.pptx`），并通过声明式 UI 在前端展示。
 
 ---
 

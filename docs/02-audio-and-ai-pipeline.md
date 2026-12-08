@@ -211,7 +211,6 @@ flowchart LR
   Helper --> Daemon --> Workspace
 ```
 ````
-```
 
 ---
 
@@ -222,11 +221,20 @@ flowchart LR
 
 ---
 
-## 6. 会后收尾成稿（`notes.md`）
+## 6. 会后收尾成稿（`notes.md`）与生命周期事件广播
 
 点击结束会议后，Daemon 执行收尾流水线：
+
 1. 优雅关闭 macOS Helper 采集流，刷新并封口 `audio/*.wav` 文件头。
 2. 对剩余未消化的尾部转录触发一次最终 `Workspace` 收口整理。
 3. 调用 `summarizer` 模型，融合 `context.md`（议程与人工批注）+ `workspace.md`（结构化时间线）+ 全局待办，生成面向阅读与分享的最终版 `notes.md`。
 4. 更新 `.roso/index.sqlite` 状态为 `completed`，全程保留所有 `.wav` 与 `.md` 可回溯编辑、音文跳播或换模型重跑。
-```
+
+### 6.1 面向插件基座的生命周期事件派发点
+
+为了让外部扩展天然融入会前/会中/会后数据流，编排器在关键节点向 `PluginHost` 广播标准化内部事件（细节见 [04-plugin-system.md](./04-plugin-system.md)）：
+
+- **会前创建/开录前**：派发 `pre:prepare`，允许插件将补充议程或历史前情以受控建议方式注入 `context.md`。
+- **会中字幕定稿**：派发 `live:transcript-turn`（携带 `TranscriptTurn`）。
+- **会中周期整理完成**：派发 `live:workspace-tick`（携带增量 Patch 与最新 `WorkspaceDocument`）。
+- **会后成稿完成**：派发 `post:completed`，并开放所有已注册 `post:action` 命令（如「生成 PPTX 演示文稿」）读取全量 `MeetingSnapshot`。

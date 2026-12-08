@@ -8,7 +8,7 @@
 
 - **Non-invasive capture**: Does not hook into internal APIs of meeting apps; `apps/macos` captures dual-track system audio and microphone via macOS native APIs.
 - **Directory ownership**: Stores raw meeting audio (`audio/`) and Markdown artifacts (`context.md`, `transcript.md`, `workspace.md`, `notes.md`) directly inside a user-chosen folder, outputting standard `.md` in v1.
-- **Model-agnostic**: Decouples speech-to-text and LLM capabilities behind `SttProvider` and `LlmProvider` interfaces.
+- **Model-agnostic & plugin substrate**: Decouples speech-to-text and LLM capabilities behind `SttProvider` and `LlmProvider`, and exposes a lifecycle data pipeline (`pre` / `live` / `post`) with declarative UI result surfaces so plugins (such as post-meeting PPTX generation) can plug in seamlessly.
 
 > The repository is currently at the **System1 monorepo skeleton and architecture stage**: `apps/web` (daemon, Workspace Vault, Markdown serializer, MVVM ViewModels, `@nocoo/basalt` web shell), `apps/macos` (independent Go module with loopback `/health` bridge tests), and the 12-slot quality gates are in place; dual-track `ScreenCaptureKit` capture and the self-bootstrapping replay evaluation suite follow the `docs/` roadmap.
 
@@ -70,6 +70,7 @@ pnpm run test:e2e          # L4 Desktop Chromium smoke suite (run pnpm run build
 - [System Architecture & Domain Design](01-architecture.md)
 - [Audio Capture, Real-Time Transcription & AI Workspace Pipeline](02-audio-and-ai-pipeline.md)
 - [Quality Gates, base-ci Slots & Self-Evaluation](03-quality-and-self-eval.md)
+- [Plugin Substrate, Lifecycle Data Flow & Result Protocol](04-plugin-system.md)
 - [简体中文文档](../README.md)
 - [AGENTS.md](../AGENTS.md) · [apps/macos/AGENTS.md](../apps/macos/AGENTS.md) · [Retrospective.md](../Retrospective.md)
 

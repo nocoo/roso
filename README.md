@@ -8,7 +8,7 @@
 
 - **非侵入收音**：不接入任何会议软件内部 API，由独立 `apps/macos` 通过系统音频与麦克风双轨采集。
 - **目录主权**：所有会议音频（`audio/`）与 Markdown 产物（`context.md`、`transcript.md`、`workspace.md`、`notes.md`）直接存放在用户指定目录中，v1 统一输出标准 `.md`。
-- **模型无关**：通过统一 `SttProvider` 与 `LlmProvider` 接口解耦语音转录与大模型能力。
+- **模型无关与插件化基座**：通过统一 `SttProvider` 与 `LlmProvider` 接口解耦语音转录与大模型能力；基于标准化会前/会中/会后数据流与声明式 UI 槽位，支持轻松扩展插件（如会后自动生成 PPTX 演示文稿）。
 
 > 当前仓库处于 **System1 Monorepo 骨架与架构设计阶段**：已完成 `apps/web`（Daemon、Workspace Vault、Markdown 序列化、MVVM ViewModel 与 Basalt Web 壳）、`apps/macos`（独立 Go 模块与 loopback `/health` 桥接单测）及 12 槽位质量门禁；双轨 `ScreenCaptureKit` 采集与自举回放评测流水线正按 `docs/` 规划推进。
 
@@ -70,6 +70,7 @@ pnpm run test:e2e          # L4 浏览器冒烟测试（需先运行 pnpm run bu
 - [系统总体架构与领域设计](docs/01-architecture.md)
 - [音频采集、实时转录与 AI Workspace 编排](docs/02-audio-and-ai-pipeline.md)
 - [质量门禁、`base-ci` 槽位与自举评测体系](docs/03-quality-and-self-eval.md)
+- [插件化基座、生命周期数据流与结果呈现协议](docs/04-plugin-system.md)
 - [English Documentation](docs/README.en.md)
 - [AGENTS.md](AGENTS.md) · [apps/macos/AGENTS.md](apps/macos/AGENTS.md) · [Retrospective.md](Retrospective.md)
 

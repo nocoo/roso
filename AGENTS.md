@@ -1,7 +1,7 @@
 # Rosō
 
 Local-first personal meeting management monorepo with two independent apps: `apps/web` (React/Basalt MVVM UI, Node/SQLite daemon, `roso` CLI) and `apps/macos` (Go audio capture helper).
-Docs: [README.md](README.md) · [Architecture](docs/01-architecture.md) · [Audio & AI Pipeline](docs/02-audio-and-ai-pipeline.md) · [Quality & Self-Eval](docs/03-quality-and-self-eval.md) · [Retrospective](Retrospective.md)
+Docs: [README.md](README.md) · [Architecture](docs/01-architecture.md) · [Audio & AI Pipeline](docs/02-audio-and-ai-pipeline.md) · [Quality & Self-Eval](docs/03-quality-and-self-eval.md) · [Plugin System](docs/04-plugin-system.md) · [Retrospective](Retrospective.md)
 
 ## Commands
 
