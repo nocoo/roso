@@ -203,36 +203,6 @@ export function LiveView({
 						? `${meeting.scene} · 关联 ${meeting.parentTitle} · ${meeting.mode === 'dual' ? '双轨录制' : '纯麦录制'}`
 						: `${meeting.scene} · ${meeting.mode === 'dual' ? '双轨录制' : '纯麦录制'}`
 				}
-				filters={
-					<div className="roso-capsule">
-						<span className={`roso-rec ${paused ? 'paused' : ''}`}>
-							<span className="roso-rec-dot" aria-hidden="true" />
-							{paused ? '已暂停' : '录制中'}
-						</span>
-						<span className="font-basalt-mono tabular-nums text-basalt-foreground">
-							{formatDurationClock(liveSec)}
-						</span>
-						<span className="roso-capsule-sep" aria-hidden="true" />
-						<span className="roso-track" title="我 · 麦克风">
-							<Mic className="size-basalt-icon-sm" />
-							<AudioLevelMeter
-								active={!paused && audioLevels.mic >= 0}
-								bars={6}
-								label="麦克风电平"
-							/>
-						</span>
-						{meeting.mode === 'dual' ? (
-							<span className="roso-track" title="远端 · 系统音频">
-								<Volume2 className="size-basalt-icon-sm" />
-								<AudioLevelMeter
-									active={!paused && audioLevels.remote >= 0}
-									bars={6}
-									label="系统音频电平"
-								/>
-							</span>
-						) : null}
-					</div>
-				}
 				actions={
 					<>
 						<Toggle
@@ -298,9 +268,36 @@ export function LiveView({
 
 			<div className="grid gap-basalt-layout md:min-h-0 md:flex-1 lg:grid-cols-[minmax(260px,1fr)_minmax(0,1.3fr)] xl:grid-cols-[minmax(260px,1fr)_minmax(340px,1.35fr)_minmax(260px,0.95fr)]">
 				<LayerCard className="md:min-h-0">
-					<LayerCard.Header divided className="min-h-14 items-center">
-						<LayerCard.Title>实时转录</LayerCard.Title>
-						<Badge tone="neutral">{`Roso · ${meeting.mode === 'dual' ? '双轨' : '纯麦'}`}</Badge>
+					<LayerCard.Header divided className="min-h-14 flex-wrap items-center gap-basalt-space-sm">
+						<LayerCard.Title className="shrink-0">实时转录</LayerCard.Title>
+						<div className="roso-capsule">
+							<span className={`roso-rec ${paused ? 'paused' : ''}`}>
+								<span className="roso-rec-dot" aria-hidden="true" />
+								{paused ? '已暂停' : '录制中'}
+							</span>
+							<span className="font-basalt-mono text-basalt-foreground tabular-nums">
+								{formatDurationClock(liveSec)}
+							</span>
+							<span className="roso-capsule-sep" aria-hidden="true" />
+							<span className="roso-track" title="我 · 麦克风">
+								<Mic className="size-basalt-icon-sm" />
+								<AudioLevelMeter
+									active={!paused && audioLevels.mic >= 0}
+									bars={4}
+									label="麦克风电平"
+								/>
+							</span>
+							{meeting.mode === 'dual' ? (
+								<span className="roso-track" title="远端 · 系统音频">
+									<Volume2 className="size-basalt-icon-sm" />
+									<AudioLevelMeter
+										active={!paused && audioLevels.remote >= 0}
+										bars={4}
+										label="系统音频电平"
+									/>
+								</span>
+							) : null}
+						</div>
 					</LayerCard.Header>
 					<LayerCard.Body className="flex flex-col md:min-h-0 md:flex-1">
 						<TranscriptList
