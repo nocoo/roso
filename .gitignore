@@ -5,6 +5,9 @@ playwright-report/
 test-results/
 evals/runs/
 .roso/
+.roso-vault/
+.build/
+apps/macos/swift/.build/
 .env
 *.local
 .DS_Store

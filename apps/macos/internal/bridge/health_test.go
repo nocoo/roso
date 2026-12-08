@@ -1,10 +1,20 @@
 package bridge
 
 import (
+	"bufio"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/nocoo/roso/apps/macos/internal/capture"
 )
 
 func TestIsAllowedOrigin(t *testing.T) {
@@ -16,6 +26,7 @@ func TestIsAllowedOrigin(t *testing.T) {
 		{"http://127.0.0.1:7083", true},
 		{"http://localhost:7083", true},
 		{"https://roso.dev.hexly.ai", true},
+		{"https://roso.work.hexly.ai", true},
 		{"https://evil.example", false},
 		{"://bad-url", false},
 	}
@@ -27,8 +38,11 @@ func TestIsAllowedOrigin(t *testing.T) {
 	}
 }
 
-func TestHealthEndpoint(t *testing.T) {
-	handler := NewHandler()
+func TestHealthAndPermissionsEndpoints(t *testing.T) {
+	_ = os.Setenv("ROSO_NO_GUI_OPEN", "1")
+	defer os.Unsetenv("ROSO_NO_GUI_OPEN")
+
+	handler := NewHandlerWithSource(capture.NewSyntheticSource())
 
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	req.Header.Set("Origin", "https://roso.dev.hexly.ai")
@@ -42,6 +56,7 @@ func TestHealthEndpoint(t *testing.T) {
 	var payload struct {
 		Status string   `json:"status"`
 		Helper string   `json:"helper"`
+		Engine string   `json:"engine"`
 		Tracks []string `json:"tracks"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
@@ -51,11 +66,100 @@ func TestHealthEndpoint(t *testing.T) {
 		t.Fatalf("unexpected health payload: %+v", payload)
 	}
 
+	permReq := httptest.NewRequest(http.MethodPost, "/open-permissions", nil)
+	permRec := httptest.NewRecorder()
+	handler.ServeHTTP(permRec, permReq)
+	if permRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /open-permissions, got %d", permRec.Code)
+	}
+
 	evilReq := httptest.NewRequest(http.MethodGet, "/health", nil)
 	evilReq.Header.Set("Origin", "https://evil.example")
 	evilRec := httptest.NewRecorder()
 	handler.ServeHTTP(evilRec, evilReq)
 	if evilRec.Code != http.StatusForbidden {
 		t.Fatalf("expected status 403 for evil origin, got %d", evilRec.Code)
+	}
+}
+
+func TestWebSocketDualTrackBinaryStream(t *testing.T) {
+	src := &capture.SyntheticSource{
+		Interval:    5 * time.Millisecond,
+		FrameLength: 80,
+	}
+	srv := httptest.NewServer(NewHandlerWithSource(src))
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	wsKey := base64.StdEncoding.EncodeToString([]byte("roso-test-nonce!"))
+	handshake := "GET /stream?mode=dual HTTP/1.1\r\n" +
+		"Host: " + addr + "\r\n" +
+		"Origin: http://127.0.0.1:7083\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: " + wsKey + "\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n"
+
+	if _, err := conn.Write([]byte(handshake)); err != nil {
+		t.Fatalf("write handshake failed: %v", err)
+	}
+
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "101") {
+		t.Fatalf("expected 101 Switching Protocols, got %q (%v)", statusLine, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("failed reading headers: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+
+	var sawMic, sawRemote bool
+	for i := 0; i < 6 && (!sawMic || !sawRemote); i++ {
+		var hdr [2]byte
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			t.Fatalf("read ws frame header failed: %v", err)
+		}
+		opcode := hdr[0] & 0x0f
+		if opcode != 0x02 {
+			t.Fatalf("expected binary opcode 0x02, got 0x%x", opcode)
+		}
+		length := int(hdr[1] & 0x7f)
+		if length == 126 {
+			var ext [2]byte
+			if _, err := io.ReadFull(br, ext[:]); err != nil {
+				t.Fatalf("read ext length failed: %v", err)
+			}
+			length = int(binary.BigEndian.Uint16(ext[:]))
+		}
+		payload := make([]byte, length)
+		if _, err := io.ReadFull(br, payload); err != nil {
+			t.Fatalf("read ws payload failed: %v", err)
+		}
+		if len(payload) != 1+80*2 {
+			t.Fatalf("expected 161 byte packet, got %d", len(payload))
+		}
+		if payload[0] == capture.TrackMic {
+			sawMic = true
+		}
+		if payload[0] == capture.TrackRemote {
+			sawRemote = true
+		}
+	}
+
+	if !sawMic || !sawRemote {
+		t.Fatalf("expected both mic and remote WS frames, got mic=%v remote=%v", sawMic, sawRemote)
 	}
 }
