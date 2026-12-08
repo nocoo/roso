@@ -148,8 +148,9 @@ Daemon 在 `apps/web/src/server/plugins/` 提供轻量宿主（`PluginHost`）�
    - `llm.generateText(request)` / `llm.generateJson(schema, request)`：走统一 `LlmProvider` 抽象（支持 `MockLlmProvider` 在测试中离线回放）。
    - `artifacts.write(meetingId, relPath, content)`：写入用户目录 `meetings/<dir>/artifacts/<pluginId>/<relPath>` 并登记元数据。
    - `progress.update(percent, message)`：通过现有 WebSocket 通道向前端推送实时进度（如「提炼大纲 → 排版页面 → 打包 `.pptx`」）。
-2. **异步任务持久化（`PluginJob`）**：
-   - 长耗时插件（如生成 PPTX、导出视频/PDF）作为异步 `PluginJob` 运行，状态（`queued` | `running` | `succeeded` | `failed`）与输出 `PluginResult[]` 索引到 `.roso/index.sqlite` 的 `plugin_runs` 表，刷新页面或重新打开历史会议仍可查看结果。
+2. **异步任务持久化（`PluginJob`）与目录可重建性**：
+   - 长耗时插件（如生成 PPTX、导出视频/PDF）作为异步 `PluginJob` 运行；每次成功执行的声明式结果清单同时落盘为 `meetings/<dir>/artifacts/<plugin-id>/result.json`，并同步索引到 `.roso/index.sqlite` 的 `plugin_runs` 表。
+   - 刷新页面、重新打开历史会议或重建 `.roso/index.sqlite` 索引时，均可从 `artifacts/` 目录完整恢复插件运行结果。
 
 ---
 

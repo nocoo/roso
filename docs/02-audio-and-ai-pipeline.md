@@ -55,9 +55,13 @@ macOS Helper ──(WS 双轨 PCM)──▶ Daemon AudioIngest
 ```markdown
 ### [00:03:12] 远端-1 (张三) {#turn-014}
 
-我们先对齐一下音频文件落盘的目录结构，避免后续迁移麻烦。
+First let's align on the directory layout for raw audio files.
+
+> 译：我们先对齐一下原始音频文件落盘的目录结构。
 <!-- roso:turn id=turn-014 track=remote startMs=192000 endMs=197400 -->
 ```
+
+> 注：未开启实时翻译时省略 `> 译：` 引用行。
 
 ---
 
@@ -152,6 +156,7 @@ type WorkspaceBlock =
 | `append_timeline_node`     | 当讨论进入新议题或明显时间阶段时，新增时间线节点                                      | 需给出简洁 `title` 与 `timeLabel`                                                                                   |
 | `add_block`                | 向指定 `nodeId` 追加文字、列表、Mermaid 图表或线框图块                                | 必须附带来源发言 `anchors`（`turnId` 列表）                                                                         |
 | `update_block`             | **回到此前节点修改/丰富既有块**（补充细节、纠正结论、将零散要点升级为流程图或线框图） | 校验 `lockedByUser === false` 与乐观锁 `expectedRevision`；锁定块被调用时返回明确拒绝提示，由 AI 改在旁侧新增补充块 |
+| `read_block`               | 按 `blockId` 按需读取某个历史块的完整正文或 DSL                                       | 只读无副作用；配合紧凑 Workspace 纲要避免每轮全量传输大块内容                                                       |
 | `update_executive_summary` | 滚动刷新顶部全局总览、关键决策与实时 Action Items                                     | 增量合并，不丢失已确认条目                                                                                          |
 | `mark_turns_processed`     | 标记本次已消化的转录 `turnId` 区间                                                    | 保证断点续跑不漏句也不重复提取                                                                                      |
 

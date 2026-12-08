@@ -8,11 +8,11 @@
 
 遵循测试金字塔，让缺陷在成本最低的一层暴露：
 
-| 测试层级           | 覆盖范围                                                                                                                                                                                                                                                                                           | 隔离与约束                                                                                                                                                                                                                             |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **L1 Unit**        | • `src/shared/` 契约校验、Markdown 序列化/反序列化<br>• `src/web/viewmodels/` 纯 TS 状态机与合并逻辑（字幕并轨、Workspace Patch 应用、锁定冲突校验、周期调度状态）<br>• `src/server/` 纯业务逻辑、Provider 适配器解析与 Mock 测试<br>• `apps/macos` Go 纯逻辑单测（可选拆分为 `L1: Unit (macOS)`） | • **严禁**在 L1 中引入 DOM / `jsdom` / `@testing-library/react` 对 `.tsx` 做 `render()` 测试<br>• 禁止写 `*.coverage.test.ts` 等刷分支补丁测试<br>• 覆盖率工具用 `v8`，门槛 `statements / lines / functions >= 90%`、`branches >= 85%` |
-| **L3 Integration** | • 真实本地 Daemon（HTTP + WebSocket）<br>• `node:sqlite` FTS5 索引与临时 Vault 文件系统（`audio/*.wav`、`transcript.md`、`workspace.md`、`notes.md`）<br>• `roso` CLI 与内部自测脚本契约                                                                                                           | • 必须使用 `mkdtempSync` 创建临时工作区目录，端口固定用 `0` 动态分配<br>• 严禁读写用户日常配置或日常 Vault 目录                                                                                                                        |
-| **L4 E2E**         | • 单一 **Desktop Chromium** 核心冒烟旅程（3–8 个核心 spec）：工作区引导、会前创建、模拟双轨开会与 Workspace 实时更新、按需翻译切换、会后纪要生成与检索                                                                                                                                             | • 通过 `ROSO_AI_MOCK=1` 使用确定性 `MockSttProvider` + `MockLlmProvider`，严禁在 CI 中调用真实付费 AI 网关<br>• 消费 `B1` 构建产物启动隔离服务，严禁在 L4 重复 `build`                                                                 |
+| 测试层级           | 覆盖范围                                                                                                                                                                                                                                                                                                                  | 隔离与约束                                                                                                                                                                                                                          |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **L1 Unit**        | • `apps/web/src/shared/` 契约校验、Markdown 序列化/反序列化<br>• `apps/web/src/web/viewmodels/` 纯 TS 状态机与合并逻辑（字幕并轨、Workspace Patch 应用、锁定冲突校验、周期调度状态）<br>• `apps/web/src/server/` 纯业务逻辑、Provider 适配器解析与 Mock 测试<br>• `apps/macos` Go 纯逻辑单测（拆分为 `L1: Unit (macOS)`） | • **严禁**在 L1 中引入 DOM / `jsdom` / `@testing-library/react` 对 `.tsx` 做 `render()` 测试<br>• 禁止写 `*.coverage.test.ts` 等刷分支补丁测试<br>• Node 原生测试与 `v8` 覆盖率，门槛 `lines / functions >= 90%`、`branches >= 85%` |
+| **L3 Integration** | • 真实本地 Daemon（HTTP + WebSocket）<br>• `node:sqlite` FTS5 索引与临时 Vault 文件系统（`audio/*.wav`、`transcript.md`、`workspace.md`、`notes.md`、`artifacts/`）<br>• `roso` CLI 与插件宿主执行契约                                                                                                                    | • 必须使用 `mkdtempSync` 创建临时工作区目录，端口固定用 `0` 动态分配<br>• 严禁读写用户日常配置或日常 Vault 目录                                                                                                                     |
+| **L4 E2E**         | • 单一 **Desktop Chromium** 核心冒烟旅程（3–8 个核心 spec）：工作区引导、会前创建、模拟双轨开会与 Workspace 实时更新、按需翻译切换、会后纪要生成与检索                                                                                                                                                                    | • 通过 `ROSO_AI_MOCK=1` 使用确定性 `MockSttProvider` + `MockLlmProvider`，严禁在 CI 中调用真实付费 AI 网关<br>• 消费 `B1` 构建产物启动隔离服务，严禁在 L4 重复 `build`                                                              |
 
 ---
 
@@ -20,20 +20,20 @@
 
 所有 CI 检查严格归入 `system1-quality` 定义的 12 个固定槽位（使用 `nocoo/base-ci` pinned 40 位 commit SHA 的复合动作），不保留槽位外的无归属作业，受保护分支仅要求 `quality / Z1: Gate`：
 
-| 槽位                | 状态       | 执行内容与约束                                                                                                                                                                                             |
-| ------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **S1 Types**        | `enforced` | `pnpm typecheck`（`tsc --noEmit`），仅做类型检查，不夹带构建                                                                                                                                               |
-| **S2 Lint**         | `enforced` | `pnpm lint`（`biome check --error-on-warnings`），0 error / 0 warning；可按需要拆出 `S2: Lint (macOS)` 校验 Go/Swift 代码                                                                                  |
-| **S3 Workflow**     | `enforced` | `nocoo/base-ci/.github/actions/lint-workflows`（`actionlint` + 外部 `uses:` 40 位 SHA 钉死校验）                                                                                                           |
-| **G1 Secrets**      | `enforced` | `nocoo/base-ci/.github/actions/scan-secrets`（`gitleaks` 脱敏扫描）                                                                                                                                        |
-| **G2 Dependencies** | `enforced` | `nocoo/base-ci/.github/actions/scan-dependencies` + 根目录 `osv-scanner.toml`（扫描 `pnpm-lock.yaml` 与 `apps/macos/go.sum`）                                                                              |
-| **B1 Build**        | `enforced` | `pnpm build`（单次构建 Web `dist/` 与 Daemon 产物，并通过 `actions/upload-artifact` 向下游传递）                                                                                                           |
-| **L1 Unit**         | `enforced` | `pnpm test:unit`（`vitest` 开启 `allowOnly: false`、`passWithNoTests: false` + `90/85` 覆盖率，排除 `views/`、`components/`、`*.tsx`、`types.ts`、barrel `index.ts`）；macOS 侧拆子作业 `L1: Unit (macOS)` |
-| **L2 Runtime**      | `na`       | 纯 Node.js 本地运行时，无 `workerd`/`miniflare` 等特殊绑定需求                                                                                                                                             |
-| **L3 Integration**  | `enforced` | `needs: [b1-build]` 复用构建产物，执行 `pnpm test:integration`（Daemon + SQLite + Vault + CLI）                                                                                                            |
-| **L4 E2E**          | `enforced` | `needs: [b1-build]` 复用构建产物，Desktop Chromium 运行核心冒烟 spec（`ROSO_AI_MOCK=1`）                                                                                                                   |
-| **P1 Package**      | `enforced` | `needs: [b1-build]` 验证打包交付物（如 CLI/Daemon 启动冒烟或容器/归档完整性检查，严禁启动浏览器）                                                                                                          |
-| **Z1 Gate**         | `enforced` | 汇总全部必需槽位及其子作业在同一 `tested-sha` 的结果，任一必需检查失败或意外跳过即阻断                                                                                                                     |
+| 槽位                | 状态       | 执行内容与约束                                                                                                                                                                  |
+| ------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **S1 Types**        | `enforced` | `pnpm typecheck`（`tsc --noEmit`），仅做类型检查，不夹带构建                                                                                                                    |
+| **S2 Lint**         | `enforced` | `pnpm run lint`（`biome check --error-on-warnings`，0 error / 0 warning）+ `S2: Lint (macOS)`（`gofmt` 校验 `apps/macos`）                                                      |
+| **S3 Workflow**     | `enforced` | `nocoo/base-ci/.github/actions/lint-workflows`（`actionlint` + 外部 `uses:` 40 位 SHA 钉死校验）                                                                                |
+| **G1 Secrets**      | `enforced` | `nocoo/base-ci/.github/actions/scan-secrets`（`gitleaks` 脱敏扫描）                                                                                                             |
+| **G2 Dependencies** | `enforced` | `nocoo/base-ci/.github/actions/scan-dependencies` + 根目录 `osv-scanner.toml`（扫描 `pnpm-lock.yaml`；`apps/macos` 引入外部依赖生成 `go.sum` 后一并纳入）                       |
+| **B1 Build**        | `enforced` | `pnpm run build`（单次构建 `apps/web/dist/` 生产包，并通过 `actions/upload-artifact` 向下游 `L4` / `P1` 传递）                                                                  |
+| **L1 Unit**         | `enforced` | `L1: Unit (Web)` 运行 `pnpm run test:unit`（Node 原生测试 + `90/85` `v8` 覆盖率，排除 `.tsx`、`use*` hooks、`types.ts`、薄入口）；`L1: Unit (macOS)` 运行 `pnpm run macos:test` |
+| **L2 Runtime**      | `na`       | 纯 Node.js 本地运行时，无 `workerd`/`miniflare` 等特殊绑定需求                                                                                                                  |
+| **L3 Integration**  | `enforced` | 执行 `pnpm run test:integration`（真实 Daemon HTTP/WS + SQLite + 临时 Vault + CLI）                                                                                             |
+| **L4 E2E**          | `enforced` | `needs: [b1-build]` 复用 `apps/web/dist/` 构建产物，Desktop Chromium 运行核心冒烟 spec（`ROSO_AI_MOCK=1`）                                                                      |
+| **P1 Package**      | `enforced` | `needs: [b1-build]` 复用构建产物，验证 Daemon 静态托管、CLI 探活与 `apps/macos` Go 编译冒烟（严禁启动浏览器）                                                                   |
+| **Z1 Gate**         | `enforced` | 汇总全部必需槽位及其子作业在同一 `tested-sha` 的结果，任一必需检查失败或意外跳过即阻断                                                                                          |
 
 ### 本地 Git Hooks（`.githooks/`）
 
@@ -51,9 +51,9 @@
 ```mermaid
 flowchart TB
     Cases["1. 测试会议剧本与真值库<br/>(evals/cases/*.json + rubric.json)"]
-    Synth["2. 双轨测试音频生成器<br/>(scripts/eval-generate-audio.ts → mic.wav + remote.wav)"]
-    Offline["3a. 离线确定性评测 L1-L5<br/>(scripts/eval-pipeline.ts, 零 API 成本)"]
-    Replay["3b. 真实音频回放自测<br/>(scripts/verify-meeting-replay.ts → Daemon + Chromium)"]
+    Synth["2. 双轨测试音频生成器<br/>(apps/web/scripts/eval-generate-audio.ts → mic.wav + remote.wav)"]
+    Offline["3a. 离线确定性评测 L1-L5<br/>(apps/web/scripts/eval-pipeline.ts, 零 API 成本)"]
+    Replay["3b. 真实音频回放自测<br/>(apps/web/scripts/verify-meeting-replay.ts → Daemon + Chromium)"]
     Report["4. 量化报告与截图落盘<br/>(evals/runs/<timestamp>/report.json + *.png)"]
     Improve["5. 自我完善闭环<br/>(Agent 诊断短板 → 改 Prompt/VAD/代码 → Paired 复跑对比)"]
 
@@ -83,7 +83,7 @@ flowchart TB
 
 - `script.json`：按时间轴编排的 `me` / `remote` 双轨台词、刻意设置的停顿与重叠插话、用户手动标记节点以及「用户锁住某块测试不覆盖」指令。
 - `rubric.json`：期望时间线节点数区间、必含关键事实（`keyFacts`）、必检待办项（`expectedActionItems`）、期望图表/线框图类型与回改验证点（`expectedBlockUpdates`）。
-- **`scripts/eval-generate-audio.ts`**：调用可配置 TTS（或本地系统语音合成）按时间轴生成真实 `mic.wav` 与 `remote.wav` 音频文件，并输出精确到毫秒的 `ground-truth.json`（用于校验 WER/CER 与端到端延迟）。
+- **`apps/web/scripts/eval-generate-audio.ts`**：调用可配置 TTS（或本地系统语音合成）按时间轴生成真实 `mic.wav` 与 `remote.wav` 音频文件，并输出精确到毫秒的 `ground-truth.json`（用于校验 WER/CER 与端到端延迟）。
 
 ### 3.2 离线确定性评测（`L1–L5`，零 Token 消耗）
 
@@ -95,7 +95,7 @@ flowchart TB
 - **Eval-L4（音频分段与背压追赶）**：回放静音切分与高并发帧注入，测量周期队列最大深度与 P95 处理滞后时间（Catch-up Lag），验证 STT 断线重连后音频补发不丢句。
 - **Eval-L5（Prompt 约束不变量）**：静态与 mock 校验 Prompt 明确包含“允许回溯 `update_block`”、“尊重 `lockedByUser`”、“按需生成合法 Mermaid/线框图”等核心指令。
 
-### 3.3 真实音频回放端到端自测（`scripts/verify-meeting-replay.ts`）
+### 3.3 真实音频回放端到端自测（`apps/web/scripts/verify-meeting-replay.ts`）
 
 参考 `mico/scripts/verify-real-audio.ts`，在显式授权使用真实模型（如传入 `--confirm-provider-usage`）时，执行全真回放闭环：
 
