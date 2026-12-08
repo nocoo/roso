@@ -33,6 +33,9 @@ describe('Daemon HTTP & WS contract', () => {
 			workspaceDir,
 			sttProvider: new MockSttProvider(),
 			llmProvider: new MockLlmProvider(),
+			translationLlmProvider: new MockLlmProvider(),
+			helperHttpUrl: 'http://127.0.0.1:1',
+			helperWsUrl: 'ws://127.0.0.1:1',
 		})
 		daemon.server.listen(0, '127.0.0.1')
 		await once(daemon.server, 'listening')

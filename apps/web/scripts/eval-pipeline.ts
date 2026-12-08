@@ -74,7 +74,11 @@ export async function runPipelineEvaluation(): Promise<PipelineEvalReport> {
 				quote: 'q',
 				note: '插队修订决策',
 			})
-			await new Promise((r) => setTimeout(r, 90))
+			const deadline = Date.now() + 2000
+			while (executionOrder.length < 3 && Date.now() < deadline) {
+				await new Promise((r) => setTimeout(r, 15))
+			}
+			await new Promise((r) => setTimeout(r, 35))
 			await orch.closeAll()
 			vault.close()
 

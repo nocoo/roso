@@ -1906,6 +1906,12 @@ export class MeetingOrchestrator {
 	}
 
 	async closeAll(): Promise<void> {
+		for (const [meetingId, queue] of this.queues) {
+			this.discarded.add(meetingId)
+			queue.annotations.length = 0
+			queue.periodicScheduled = false
+		}
+		this.queues.clear()
 		for (const lane of this.translationLanes.values()) {
 			lane.generation += 1
 			lane.pending.length = 0
