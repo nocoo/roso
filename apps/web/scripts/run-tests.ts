@@ -33,6 +33,11 @@ const files =
 			? [...INTEGRATION].sort()
 			: all
 
+if (files.length === 0) {
+	console.error(`No test files discovered for selection: ${selection}`)
+	process.exit(1)
+}
+
 const UNIT_COVERAGE_ARGS = [
 	'--experimental-test-coverage',
 	'--test-coverage-include-all',

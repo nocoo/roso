@@ -25,7 +25,13 @@
 		}
 	},
 	"linter": {
-		"enabled": true
+		"enabled": true,
+		"rules": {
+			"suspicious": {
+				"noFocusedTests": "error",
+				"noSkippedTests": "error"
+			}
+		}
 	},
 	"overrides": [
 		{

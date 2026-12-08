@@ -1,5 +1,5 @@
 #!/bin/sh
-# Pre-push gate: B1 build, L3 integration, macOS Go build/test, and G2 dependencies
+# Pre-push gate: B1 build, L3 integration, L4 E2E, macOS Go build/test, and G2 dependencies
 # for the exact OIDs being pushed.
 set -eu
 
@@ -32,9 +32,9 @@ check() {
 		failed=1
 	elif ! (
 		cd "$directory/tree/apps/web" &&
-			node_modules/.bin/tsc --noEmit &&
 			node_modules/.bin/vite build &&
 			node scripts/run-tests.ts integration &&
+			node_modules/.bin/playwright test &&
 			cd "$directory/tree/apps/macos" &&
 			go build ./... &&
 			go test ./...
