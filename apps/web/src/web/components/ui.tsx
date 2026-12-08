@@ -145,6 +145,13 @@ export interface ComposerTarget {
 	y: number
 }
 
+const ENTITY_QUICK_INTENTS = [
+	{ label: '改名', prefix: '改名为 ' },
+	{ label: '关联说话人', prefix: '关联为远端-1，' },
+	{ label: '补充角色', prefix: '负责 ' },
+	{ label: '合并别名', prefix: '合并为 ' },
+]
+
 export function NoteComposer({
 	target,
 	onSubmit,
@@ -156,8 +163,10 @@ export function NoteComposer({
 }) {
 	const [note, setNote] = useState('')
 	const ref = useRef<HTMLDivElement>(null)
-	const placeholder =
-		target.scope === 'transcript'
+	const isEntityTarget = target.targetId === 'entities' || target.targetId.startsWith('ent-')
+	const placeholder = isEntityTarget
+		? '例如：改名为刘伟，关联为远端-1，负责 OMTS'
+		: target.scope === 'transcript'
 			? '例如：这里是 Magpie 不是 Magpy'
 			: '例如：根据这几点补一张流程图'
 
@@ -170,16 +179,35 @@ export function NoteComposer({
 		return () => window.removeEventListener('keydown', onKey)
 	}, [onCancel])
 
-	const left = Math.min(Math.max(12, target.x - 170), window.innerWidth - 372)
-	const top = Math.min(target.y + 10, window.innerHeight - 170)
+	const left = Math.min(Math.max(12, target.x - 180), window.innerWidth - 384)
+	const top = Math.min(target.y + 10, window.innerHeight - (isEntityTarget ? 216 : 176))
 
 	return (
 		<Glass ref={ref} variant="regular" className="composer" style={{ left, top }}>
 			<div className="composer-head">
-				<span>写 Note · AI 修改</span>
+				<span>{isEntityTarget ? '批注名称 · AI 联动修正全文' : '写 Note · AI 修改'}</span>
 				<Button size="sm" icon={<X />} aria-label="取消" onClick={onCancel} />
 			</div>
 			<blockquote className="composer-quote">{target.quote}</blockquote>
+			{isEntityTarget ? (
+				<div className="composer-intents">
+					{ENTITY_QUICK_INTENTS.map((intent) => (
+						<button
+							key={intent.label}
+							type="button"
+							className="composer-intent"
+							onClick={() => {
+								setNote((prev) =>
+									prev.trim() ? `${prev.trim()}，${intent.prefix}` : intent.prefix,
+								)
+								ref.current?.querySelector('input')?.focus()
+							}}
+						>
+							{intent.label}
+						</button>
+					))}
+				</div>
+			) : null}
 			<form
 				className="composer-row"
 				onSubmit={(event) => {

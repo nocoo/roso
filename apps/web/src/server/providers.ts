@@ -783,7 +783,33 @@ export class MockLlmProvider implements LlmProvider {
 			const [, annId = '', scope = 'workspace', targetId = 'summary', rawNote = ''] = annMatch
 			const noteLine = rawNote.split('\n')[0]?.trim() ?? ''
 			const termFix = noteLine.match(/是\s*([\w\-/.]+)\s*不是\s*([\w\-/.]+)/i)
-			if (scope === 'transcript' && termFix) {
+			if (targetId === 'entities' || targetId.startsWith('ent-')) {
+				const renameMatch = noteLine.match(/(?:改名为|改为|叫|是)\s*([^\s，,。；;]+)/)
+				const speakerMatch = noteLine.match(/(远端-\d+|我)/)
+				const relMatch =
+					noteLine.match(/(?:负责|角色[：:]?)\s*([^，,。；;]+)/) ??
+					noteLine.match(/关联[：:]?\s*(?!为?(?:远端-\d+|我))([^，,。；;]+)/)
+				const nextName = renameMatch?.[1]?.trim() || noteLine.slice(0, 16)
+				const quoteMatch = options.userPrompt.match(/QUOTE="([^"]+)"/)
+				const oldQuoteName = quoteMatch?.[1]?.split(/[\s(（]/)[0]?.trim()
+				const call: LlmToolCall = {
+					id: 'tc-ent',
+					name: 'upsert_entity',
+					arguments: {
+						...(targetId.startsWith('ent-') ? { entityId: targetId } : {}),
+						name: nextName,
+						kind: speakerMatch ? 'person' : 'project',
+						...(speakerMatch ? { speakerLabel: speakerMatch[1] } : {}),
+						...(relMatch ? { relation: relMatch[0].trim() } : {}),
+						...(oldQuoteName && oldQuoteName !== '人物与名称' && oldQuoteName !== nextName
+							? { previousNames: [oldQuoteName] }
+							: {}),
+						propagate: true,
+					},
+				}
+				calls.push(call)
+				await options.executeTool(call)
+			} else if (scope === 'transcript' && termFix) {
 				const call: LlmToolCall = {
 					id: 'tc-term',
 					name: 'correct_transcript_term',
@@ -852,6 +878,33 @@ export class MockLlmProvider implements LlmProvider {
 		}
 		calls.push(blockCall)
 		await options.executeTool(blockCall)
+
+		const entCall: LlmToolCall = {
+			id: 'tc-ent-1',
+			name: 'upsert_entity',
+			arguments: {
+				entityId: 'ent-01',
+				name: 'Magpie',
+				kind: 'project',
+				relation: '本地 LLM 网关',
+			},
+		}
+		calls.push(entCall)
+		await options.executeTool(entCall)
+
+		const entCall2: LlmToolCall = {
+			id: 'tc-ent-2',
+			name: 'upsert_entity',
+			arguments: {
+				entityId: 'ent-02',
+				name: '远端-1',
+				kind: 'person',
+				speakerLabel: '远端-1',
+				relation: '参会协作者',
+			},
+		}
+		calls.push(entCall2)
+		await options.executeTool(entCall2)
 
 		const sumCall: LlmToolCall = {
 			id: 'tc-exec',

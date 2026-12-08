@@ -28,6 +28,7 @@ describe('workspaceMarkdown serializers', () => {
 			meetingId: 'm-1',
 			revision: 1,
 			executiveSummary: { overview: '', decisions: [], actions: [] },
+			entities: [],
 			timelineNodes: [],
 		}
 		const emptyMd = serializeWorkspaceToMarkdown(emptyDoc)
@@ -46,6 +47,16 @@ describe('workspaceMarkdown serializers', () => {
 					{ id: 'a-2', text: 'Ship UI', done: true },
 				],
 			},
+			entities: [
+				{
+					id: 'ent-01',
+					name: '刘伟',
+					kind: 'person',
+					aliases: ['刘为'],
+					speakerLabel: '远端-1',
+					relation: '负责 OMTS',
+				},
+			],
 			timelineNodes: [
 				{
 					id: 'node-01',
@@ -110,6 +121,8 @@ describe('workspaceMarkdown serializers', () => {
 
 		const md = serializeWorkspaceToMarkdown(fullDoc)
 		assert.match(md, /## 关键决策/)
+		assert.match(md, /## 人物与名称/)
+		assert.match(md, /\*\*刘伟\*\* \(person · 说话人: 远端-1 · 别名: 刘为\) — 负责 OMTS/)
 		assert.match(md, /- \[ \] Wire MAI 2\.5 \(@我\)/)
 		assert.match(md, /1\. Step A/)
 		assert.match(md, /- \[x\] Checked/)

@@ -14,6 +14,8 @@ import type {
 	UserAnnotation,
 	WorkspaceBlock,
 	WorkspaceDocument,
+	WorkspaceEntity,
+	WorkspaceEntityKind,
 } from '../shared/types.ts'
 import type {
 	LlmProvider,
@@ -33,7 +35,9 @@ export const WORKSPACE_SYSTEM_PROMPT = [
 	'1. Never fabricate facts, owners, or decisions not grounded in the transcript or user annotations.',
 	'2. Use concise Chinese by default while preserving English technical terms, identifiers, and proper nouns verbatim.',
 	'3. Modify the workspace strictly through the provided tool calls; prefer updating existing nodes/blocks over duplicating content.',
-	'4. When an ANNOTATION_ID is provided in the user prompt, prioritize fulfilling that user instruction and finish by calling resolve_annotation.',
+	'4. Whenever transcripts mention people, speakers, projects, products, organizations, or key proper nouns, track and maintain them in workspace.entities via upsert_entity without duplicates.',
+	'5. When an ANNOTATION_ID is provided in the user prompt, prioritize fulfilling that user instruction and finish by calling resolve_annotation.',
+	'6. When a user annotates the names/entities section (renaming, linking a speaker like 远端-1, adding role/relation, or merging aliases), call upsert_entity with previousNames/mergeFromIds and propagate=true so transcripts, speaker labels, summary, and timeline blocks stay consistent, and also update affected blocks or action owners semantically if needed.',
 ].join('\n')
 
 export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
@@ -143,6 +147,59 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 		},
 	},
 	{
+		name: 'upsert_entity',
+		description:
+			'Add, rename, merge, or associate a person, project, organization, or key term encountered in the meeting, and optionally propagate corrections across transcript, speaker labels, summary, and timeline.',
+		parameters: {
+			type: 'object',
+			properties: {
+				entityId: { type: 'string', description: 'Existing entity ID such as ent-01' },
+				name: { type: 'string', description: 'Canonical display name' },
+				kind: { type: 'string', enum: ['person', 'project', 'org', 'term'] },
+				aliases: {
+					type: 'array',
+					items: { type: 'string' },
+					description: 'Alternate spellings, nicknames, or misheard variants',
+				},
+				speakerLabel: {
+					type: 'string',
+					description: 'Linked transcript speaker label such as 远端-1, 远端-2, or 我',
+				},
+				relation: {
+					type: 'string',
+					description: 'Concise role, ownership, or association (e.g. 负责 OMTS)',
+				},
+				previousNames: {
+					type: 'array',
+					items: { type: 'string' },
+					description: 'Old or misheard names to replace across meeting content',
+				},
+				mergeFromIds: {
+					type: 'array',
+					items: { type: 'string' },
+					description: 'Duplicate entity IDs to merge into this canonical entity',
+				},
+				propagate: {
+					type: 'boolean',
+					description: 'Propagate name and speaker mapping across transcript, workspace, and notes',
+				},
+				addToGlossary: { type: 'boolean' },
+			},
+			required: ['name'],
+		},
+	},
+	{
+		name: 'remove_entity',
+		description: 'Remove a false-positive or obsolete entity from workspace.entities.',
+		parameters: {
+			type: 'object',
+			properties: {
+				entityId: { type: 'string' },
+			},
+			required: ['entityId'],
+		},
+	},
+	{
 		name: 'correct_transcript_term',
 		description:
 			'Replace a misrecognized term across meeting transcript turns and optionally save to glossary.',
@@ -170,11 +227,261 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 ]
 
+function escapeRegExp(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+export function replaceTermsInText(
+	text: string,
+	oldNames: readonly string[],
+	canonicalName: string,
+): string {
+	const cleanTarget = canonicalName.trim()
+	if (!text || !cleanTarget || oldNames.length === 0) return text
+	const uniqueOld = [
+		...new Set(oldNames.map((n) => n.trim()).filter((n) => n && n !== cleanTarget)),
+	].sort((a, b) => b.length - a.length)
+	if (uniqueOld.length === 0) return text
+	let out = text
+	for (const wrong of uniqueOld) {
+		out = out.replace(new RegExp(escapeRegExp(wrong), 'gi'), cleanTarget)
+	}
+	return out
+}
+
+export function formatSpeakerWithEntities(
+	baseSpeaker: string,
+	entities: readonly WorkspaceEntity[],
+): string {
+	const cleanBase = baseSpeaker.replace(/\s*\([^)]*\)\s*$/, '').trim()
+	const matched = entities.find(
+		(e) => e.kind === 'person' && e.speakerLabel?.trim() === cleanBase && e.name.trim(),
+	)
+	return matched && matched.name !== cleanBase ? `${cleanBase} (${matched.name})` : baseSpeaker
+}
+
+export function propagateEntityInWorkspace(
+	workspace: WorkspaceDocument,
+	options: {
+		canonicalName: string
+		oldNames: readonly string[]
+		speakerLabel?: string
+	},
+): boolean {
+	const { canonicalName, oldNames, speakerLabel } = options
+	let changed = false
+	const swap = (val: string): string => {
+		const next = replaceTermsInText(val, oldNames, canonicalName)
+		if (next !== val) changed = true
+		return next
+	}
+
+	workspace.executiveSummary.overview = swap(workspace.executiveSummary.overview)
+	workspace.executiveSummary.decisions = workspace.executiveSummary.decisions.map(swap)
+	workspace.executiveSummary.actions = workspace.executiveSummary.actions.map((act) => {
+		const nextText = swap(act.text)
+		let nextOwner = act.owner
+		if (nextOwner) {
+			const swappedOwner = swap(nextOwner)
+			const ownerBase = swappedOwner.replace(/\s*\([^)]*\)\s*$/, '').trim()
+			if (speakerLabel && ownerBase === speakerLabel && canonicalName !== nextOwner) {
+				nextOwner = canonicalName
+				changed = true
+			} else {
+				nextOwner = swappedOwner
+			}
+		}
+		return { ...act, text: nextText, owner: nextOwner }
+	})
+
+	for (const node of workspace.timelineNodes) {
+		node.title = swap(node.title)
+		node.blocks = node.blocks.map((block) => {
+			if (block.type === 'markdown') {
+				return { ...block, content: swap(block.content) }
+			}
+			if (block.type === 'list') {
+				return { ...block, items: block.items.map((item) => ({ ...item, text: swap(item.text) })) }
+			}
+			if (block.type === 'diagram') {
+				return {
+					...block,
+					caption: swap(block.caption),
+					code: swap(block.code),
+					steps: block.steps.map(swap),
+				}
+			}
+			return { ...block, title: swap(block.title) }
+		})
+	}
+
+	if (changed) workspace.revision += 1
+	return changed
+}
+
+export function propagateEntityInNotes(
+	notes: PostMeetingNotes,
+	options: {
+		canonicalName: string
+		oldNames: readonly string[]
+		speakerLabel?: string
+	},
+): boolean {
+	const { canonicalName, oldNames, speakerLabel } = options
+	let changed = false
+	const swap = (val: string): string => {
+		const next = replaceTermsInText(val, oldNames, canonicalName)
+		if (next !== val) changed = true
+		return next
+	}
+
+	notes.overview = swap(notes.overview)
+	notes.decisions = notes.decisions.map(swap)
+	notes.risks = notes.risks.map(swap)
+	notes.chapters = notes.chapters.map((ch) => ({ ...ch, label: swap(ch.label) }))
+	notes.actions = notes.actions.map((act) => {
+		const nextText = swap(act.text)
+		let nextOwner = act.owner
+		if (nextOwner) {
+			const swappedOwner = swap(nextOwner)
+			const ownerBase = swappedOwner.replace(/\s*\([^)]*\)\s*$/, '').trim()
+			if (speakerLabel && ownerBase === speakerLabel && canonicalName !== nextOwner) {
+				nextOwner = canonicalName
+				changed = true
+			} else {
+				nextOwner = swappedOwner
+			}
+		}
+		return { ...act, text: nextText, owner: nextOwner }
+	})
+
+	return changed
+}
+
+const VALID_ENTITY_KINDS = new Set<WorkspaceEntityKind>(['person', 'project', 'org', 'term'])
+
 export function applyWorkspaceToolCall(
 	workspace: WorkspaceDocument,
 	call: LlmToolCall,
-): { focusId?: string } {
+): { focusId?: string; entity?: WorkspaceEntity; replacedNames?: string[] } {
 	const args = call.arguments
+	if (!Array.isArray(workspace.entities)) workspace.entities = []
+
+	if (call.name === 'upsert_entity') {
+		const name = typeof args.name === 'string' ? args.name.trim() : ''
+		if (!name) return {}
+
+		const explicitId = typeof args.entityId === 'string' ? args.entityId.trim() : ''
+		const previousNames = Array.isArray(args.previousNames)
+			? args.previousNames.map((v) => String(v).trim()).filter(Boolean)
+			: []
+		const incomingAliases = Array.isArray(args.aliases)
+			? args.aliases.map((v) => String(v).trim()).filter(Boolean)
+			: []
+		const mergeFromIds = Array.isArray(args.mergeFromIds)
+			? args.mergeFromIds.map((v) => String(v).trim()).filter(Boolean)
+			: []
+
+		const lowerName = name.toLowerCase()
+		const lowerPrev = new Set(previousNames.map((n) => n.toLowerCase()))
+
+		let existing =
+			(explicitId ? workspace.entities.find((e) => e.id === explicitId) : undefined) ??
+			workspace.entities.find(
+				(e) =>
+					e.name.toLowerCase() === lowerName ||
+					lowerPrev.has(e.name.toLowerCase()) ||
+					e.aliases.some((a) => a.toLowerCase() === lowerName || lowerPrev.has(a.toLowerCase())),
+			)
+
+		const mergedNames: string[] = [...previousNames]
+		const mergedAliases: string[] = [...incomingAliases]
+		let inheritedSpeaker: string | undefined
+		let inheritedRelation: string | undefined
+
+		if (existing && existing.name.toLowerCase() !== lowerName) {
+			mergedNames.push(existing.name)
+			mergedAliases.push(existing.name)
+		}
+
+		if (mergeFromIds.length > 0) {
+			const toMerge = workspace.entities.filter(
+				(e) => mergeFromIds.includes(e.id) && e.id !== existing?.id,
+			)
+			for (const src of toMerge) {
+				if (src.name.toLowerCase() !== lowerName) {
+					mergedNames.push(src.name)
+					mergedAliases.push(src.name)
+				}
+				mergedAliases.push(...src.aliases)
+				if (!inheritedSpeaker && src.speakerLabel) inheritedSpeaker = src.speakerLabel
+				if (!inheritedRelation && src.relation) inheritedRelation = src.relation
+			}
+			const mergeSet = new Set(toMerge.map((e) => e.id))
+			workspace.entities = workspace.entities.filter((e) => !mergeSet.has(e.id))
+		}
+
+		const rawKind = typeof args.kind === 'string' ? (args.kind as WorkspaceEntityKind) : undefined
+		const kind: WorkspaceEntityKind =
+			rawKind && VALID_ENTITY_KINDS.has(rawKind) ? rawKind : (existing?.kind ?? 'person')
+		const speakerLabel =
+			typeof args.speakerLabel === 'string'
+				? args.speakerLabel.trim() || undefined
+				: (existing?.speakerLabel ?? inheritedSpeaker)
+		const relation =
+			typeof args.relation === 'string'
+				? args.relation.trim() || undefined
+				: (existing?.relation ?? inheritedRelation)
+
+		const allAliases = [
+			...new Set(
+				[...(existing?.aliases ?? []), ...mergedAliases, ...previousNames]
+					.map((a) => a.trim())
+					.filter((a) => a && a.toLowerCase() !== lowerName),
+			),
+		]
+
+		if (existing) {
+			existing.name = name
+			existing.kind = kind
+			existing.aliases = allAliases
+			existing.speakerLabel = speakerLabel
+			existing.relation = relation
+		} else {
+			let nextNum = workspace.entities.length + 1
+			let nextId = explicitId || `ent-${String(nextNum).padStart(2, '0')}`
+			while (workspace.entities.some((e) => e.id === nextId)) {
+				nextNum += 1
+				nextId = `ent-${String(nextNum).padStart(2, '0')}`
+			}
+			existing = {
+				id: nextId,
+				name,
+				kind,
+				aliases: allAliases,
+				speakerLabel,
+				relation,
+			}
+			workspace.entities.push(existing)
+		}
+
+		const replacedNames = [
+			...new Set(
+				mergedNames.map((n) => n.trim()).filter((n) => n && n.toLowerCase() !== lowerName),
+			),
+		]
+		workspace.revision += 1
+		return { focusId: existing.id, entity: existing, replacedNames }
+	}
+
+	if (call.name === 'remove_entity') {
+		const targetId = typeof args.entityId === 'string' ? args.entityId.trim() : ''
+		if (!targetId) return {}
+		const before = workspace.entities.length
+		workspace.entities = workspace.entities.filter((e) => e.id !== targetId)
+		if (workspace.entities.length !== before) workspace.revision += 1
+		return { focusId: 'entities' }
+	}
 
 	if (call.name === 'append_timeline_node') {
 		const nodeId =
@@ -865,7 +1172,7 @@ export class MeetingOrchestrator {
 						id: `t-cal-${idx + 1}`,
 						at: formatMsClock(p.offsetMs),
 						track: 'remote' as const,
-						speaker: `远端-${p.speaker + 1}`,
+						speaker: formatSpeakerWithEntities(`远端-${p.speaker + 1}`, detail.workspace.entities),
 						text: p.text,
 						startMs: p.offsetMs,
 						endMs: p.offsetMs + Math.max(400, p.durationMs),
@@ -885,7 +1192,10 @@ export class MeetingOrchestrator {
 					phrases.find((p) => mid >= p.offsetMs - 500 && mid <= p.offsetMs + p.durationMs + 500) ??
 					phrases[0]
 				if (!match) return turn
-				const nextSpeaker = `远端-${match.speaker + 1}`
+				const nextSpeaker = formatSpeakerWithEntities(
+					`远端-${match.speaker + 1}`,
+					detail.workspace.entities,
+				)
 				if (nextSpeaker !== turn.speaker) changed = true
 				return { ...turn, speaker: nextSpeaker }
 			})
@@ -932,6 +1242,7 @@ export class MeetingOrchestrator {
 				userPrompt: [
 					`Meeting: ${detail.title} (${detail.scene})`,
 					`Agenda: ${detail.agenda || 'N/A'}`,
+					`Entities: ${JSON.stringify(detail.workspace.entities)}`,
 					`Live Executive Summary: ${JSON.stringify(detail.workspace.executiveSummary)}`,
 					`Transcript:\n${compactTurnsForPrompt(detail.turns)}`,
 				].join('\n\n'),
@@ -1199,6 +1510,107 @@ export class MeetingOrchestrator {
 					this.emit({ type: 'annotation_updated', meetingId, annotation: applied })
 				}
 				return { ok: true }
+			} else if (call.name === 'upsert_entity') {
+				const applied = applyWorkspaceToolCall(workspace, call)
+				focusId = applied.focusId
+				const entity = applied.entity
+				const replacedNames = applied.replacedNames ?? []
+				const shouldPropagate =
+					Boolean(entity) &&
+					args.propagate !== false &&
+					(replacedNames.length > 0 ||
+						Boolean(entity?.speakerLabel && entity.kind === 'person') ||
+						args.propagate === true)
+
+				let turnsUpdated = 0
+				let workspaceUpdated = false
+				let notesUpdated = false
+
+				if (entity && shouldPropagate) {
+					workspaceUpdated = propagateEntityInWorkspace(workspace, {
+						canonicalName: entity.name,
+						oldNames: replacedNames,
+						speakerLabel: entity.kind === 'person' ? entity.speakerLabel : undefined,
+					})
+
+					const fresh = this.vault.getMeeting(meetingId)
+					if (fresh) {
+						let anyTurnChanged = false
+						const nextTurns = fresh.turns.map((turn) => {
+							const nextText = replaceTermsInText(turn.text, replacedNames, entity.name)
+							const nextTranslation = turn.translation
+								? replaceTermsInText(turn.translation, replacedNames, entity.name)
+								: undefined
+							const nextSpeaker =
+								entity.kind === 'person' && entity.speakerLabel
+									? formatSpeakerWithEntities(turn.speaker, workspace.entities)
+									: turn.speaker
+							if (
+								nextText !== turn.text ||
+								nextTranslation !== turn.translation ||
+								nextSpeaker !== turn.speaker
+							) {
+								anyTurnChanged = true
+								turnsUpdated += 1
+								return {
+									...turn,
+									speaker: nextSpeaker,
+									text: nextText,
+									...(nextTranslation !== undefined ? { translation: nextTranslation } : {}),
+								}
+							}
+							return turn
+						})
+						const glossaryAdds: string[] = []
+						if (args.addToGlossary !== false) {
+							this.vault.addGlossaryTerm(entity.name)
+							glossaryAdds.push(entity.name)
+						}
+						if (anyTurnChanged) {
+							this.vault.replaceAllTurns(meetingId, nextTurns)
+						}
+						if (anyTurnChanged || glossaryAdds.length > 0) {
+							this.emit({
+								type: 'transcript_updated',
+								meetingId,
+								turns: nextTurns,
+								glossaryAdds,
+							})
+						}
+					}
+
+					const hasNotesContent =
+						Boolean(notes.overview) ||
+						notes.decisions.length > 0 ||
+						notes.actions.length > 0 ||
+						notes.risks.length > 0
+					if (hasNotesContent) {
+						notesUpdated = propagateEntityInNotes(notes, {
+							canonicalName: entity.name,
+							oldNames: replacedNames,
+							speakerLabel: entity.kind === 'person' ? entity.speakerLabel : undefined,
+						})
+						if (notesUpdated) {
+							this.vault.saveNotes(meetingId, notes)
+							this.emit({ type: 'notes_updated', meetingId, notes })
+						}
+					}
+				}
+
+				this.vault.saveWorkspace(meetingId, workspace)
+				this.emit({
+					type: 'workspace_updated',
+					meetingId,
+					workspace: structuredClone(workspace),
+					focusId,
+					toolLabel: `${call.name}(${entity?.name ?? focusId ?? ''})`,
+				})
+				return {
+					ok: true,
+					revision: workspace.revision,
+					entity,
+					propagated: { turnsUpdated, workspaceUpdated, notesUpdated },
+				}
 			} else {
 				focusId = applyWorkspaceToolCall(workspace, call).focusId
 				if (
@@ -1274,6 +1686,7 @@ export class MeetingOrchestrator {
 				'You are Rosō meeting copilot. Answer concisely in Chinese based ONLY on the provided meeting workspace, post-meeting notes, and transcript. Keep technical identifiers in English.',
 			userPrompt: [
 				`Meeting: ${detail.title} (${detail.scene})`,
+				`Entities: ${JSON.stringify(detail.workspace.entities)}`,
 				`Executive Summary: ${JSON.stringify(detail.workspace.executiveSummary)}`,
 				`Post-Meeting Notes: ${JSON.stringify(detail.notes)}`,
 				`Transcript:\n${compactTurnsForPrompt(detail.turns)}`,

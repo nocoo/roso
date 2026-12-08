@@ -1,6 +1,12 @@
 import { Checkbox } from 'glisse'
-import { ChevronRight, MessageSquarePlus } from 'lucide-react'
-import type { ExecutiveSummary, TimelineNode, WorkspaceBlock } from '../../shared/types.ts'
+import { Building2, ChevronRight, FolderKanban, MessageSquarePlus, Tag, User } from 'lucide-react'
+import type {
+	ExecutiveSummary,
+	TimelineNode,
+	WorkspaceBlock,
+	WorkspaceEntity,
+	WorkspaceEntityKind,
+} from '../../shared/types.ts'
 
 export type NoteHandler = (targetId: string, quote: string, element: HTMLElement) => void
 
@@ -91,15 +97,104 @@ function BlockView({ block }: { block: WorkspaceBlock }) {
 	)
 }
 
+function EntityKindIcon({ kind }: { kind: WorkspaceEntityKind }) {
+	if (kind === 'person') return <User strokeWidth={1.85} />
+	if (kind === 'project') return <FolderKanban strokeWidth={1.85} />
+	if (kind === 'org') return <Building2 strokeWidth={1.85} />
+	return <Tag strokeWidth={1.85} />
+}
+
+function entityQuote(entity: WorkspaceEntity): string {
+	const parts = [entity.name]
+	if (entity.speakerLabel) parts.push(`(${entity.speakerLabel})`)
+	if (entity.relation) parts.push(`· ${entity.relation}`)
+	return parts.join(' ')
+}
+
+export function EntitiesSection({
+	entities,
+	focus,
+	onNote,
+}: {
+	entities: WorkspaceEntity[]
+	focus: string | null
+	onNote: NoteHandler
+}) {
+	return (
+		<section
+			className={`entities-card ${focus === 'entities' ? 'flash' : ''}`}
+			data-target="workspace:entities"
+		>
+			<div className="entities-head">
+				<div className="entities-title">
+					<h3 className="eyebrow">人物与名称</h3>
+					{entities.length > 0 ? (
+						<span className="entity-count mono">{entities.length}</span>
+					) : null}
+				</div>
+				<button
+					type="button"
+					className="entity-add"
+					aria-label="批注或补充名称"
+					onClick={(event) => onNote('entities', '人物与名称', event.currentTarget)}
+				>
+					<MessageSquarePlus strokeWidth={1.75} />
+					<span>批注名称</span>
+				</button>
+			</div>
+			{entities.length === 0 ? (
+				<p className="entities-empty">
+					AI 自动记录会议中提到的人名、项目与专有名词；点击任意名称可批注改名或关联，AI
+					将联动修正全文。
+				</p>
+			) : (
+				<div className="entity-grid">
+					{entities.map((entity) => (
+						<button
+							key={entity.id}
+							type="button"
+							className={`entity-chip ${entity.kind} ${focus === entity.id ? 'flash' : ''}`}
+							data-target={`workspace:${entity.id}`}
+							title={
+								entity.aliases.length > 0
+									? `点击批注改名或关联 · 别名：${entity.aliases.join('、')}`
+									: '点击批注改名或关联'
+							}
+							onClick={(event) => onNote(entity.id, entityQuote(entity), event.currentTarget)}
+						>
+							<span className={`entity-icon ${entity.kind}`} aria-hidden="true">
+								<EntityKindIcon kind={entity.kind} />
+							</span>
+							<b className="entity-name">{entity.name}</b>
+							{entity.speakerLabel ? (
+								<span className="entity-speaker">{entity.speakerLabel}</span>
+							) : null}
+							{entity.relation ? <span className="entity-rel">{entity.relation}</span> : null}
+							{entity.aliases.length > 0 ? (
+								<span className="entity-alias">
+									≈ {entity.aliases[0]}
+									{entity.aliases.length > 1 ? ` +${entity.aliases.length - 1}` : ''}
+								</span>
+							) : null}
+						</button>
+					))}
+				</div>
+			)}
+		</section>
+	)
+}
+
 export function WorkspaceDoc({
 	nodes,
 	summary,
+	entities,
 	focus,
 	onToggle,
 	onNote,
 }: {
 	nodes: TimelineNode[]
 	summary: ExecutiveSummary
+	entities: WorkspaceEntity[]
 	focus: string | null
 	onToggle: (id: string) => void
 	onNote: NoteHandler
@@ -150,6 +245,8 @@ export function WorkspaceDoc({
 					</div>
 				</div>
 			</section>
+
+			<EntitiesSection entities={entities} focus={focus} onNote={onNote} />
 
 			<ol className="timeline">
 				{nodes.map((node) => (

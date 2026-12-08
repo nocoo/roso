@@ -310,6 +310,7 @@ export function LiveView({
 						<WorkspaceDoc
 							nodes={meeting.workspace.timelineNodes}
 							summary={meeting.workspace.executiveSummary}
+							entities={meeting.workspace.entities ?? []}
 							focus={aiStatus.focusId ?? null}
 							onToggle={(actionId) => void onToggleAction(meeting.id, actionId)}
 							onNote={(targetId, quote, element) =>

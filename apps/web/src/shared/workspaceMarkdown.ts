@@ -77,6 +77,18 @@ export function serializeWorkspaceToMarkdown(doc: WorkspaceDocument): string {
 		}
 	}
 
+	if (doc.entities.length > 0) {
+		lines.push('')
+		lines.push('## 人物与名称')
+		for (const entity of doc.entities) {
+			const meta: string[] = [entity.kind]
+			if (entity.speakerLabel) meta.push(`说话人: ${entity.speakerLabel}`)
+			if (entity.aliases.length > 0) meta.push(`别名: ${entity.aliases.join(' / ')}`)
+			const rel = entity.relation ? ` — ${entity.relation}` : ''
+			lines.push(`- **${entity.name}** (${meta.join(' · ')})${rel}`)
+		}
+	}
+
 	lines.push('')
 	lines.push('---')
 	lines.push('')

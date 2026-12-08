@@ -30,6 +30,14 @@ test('completes full Glissé meeting lifecycle: create, live transcript & worksp
 	await page.getByRole('button', { name: '提交批注' }).click()
 	await expect(page.getByText('已应用')).toBeVisible({ timeout: 10_000 })
 
+	// 4b. Annotate an entity in the Live Workspace names area and verify rename + speaker propagation
+	await expect(page.getByRole('heading', { name: '人物与名称' })).toBeVisible()
+	await page.locator('.entity-chip', { hasText: '远端-1' }).click()
+	await page.getByRole('textbox', { name: '批注' }).fill('改名为刘伟，关联为远端-1，负责 OMTS')
+	await page.getByRole('button', { name: '提交批注' }).click()
+	await expect(page.locator('.entity-chip', { hasText: '刘伟' })).toBeVisible({ timeout: 10_000 })
+	await expect(page.getByText('远端-1 (刘伟)').first()).toBeVisible({ timeout: 10_000 })
+
 	// 5. Ask read-only Copilot
 	await page.getByRole('radio', { name: 'Copilot' }).click()
 	await page.getByLabel('提问').fill('配置保存在哪里？')

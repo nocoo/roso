@@ -29,6 +29,7 @@ import type {
 } from '../../shared/types.ts'
 import { PluginResultsList, PluginRunModal } from '../components/PluginWidgets.tsx'
 import { Chip, NoteComposer, Panel, speakerTone, useSelectionComposer } from '../components/ui.tsx'
+import { EntitiesSection } from '../components/WorkspaceDoc.tsx'
 import { type AppViewTab, formatDurationClock } from '../viewmodels/sessionState.ts'
 import type { CreateMeetingFormInput } from '../viewmodels/useMeetingSessionViewModel.ts'
 import { NewMeetingModal } from './MeetingsView.tsx'
@@ -239,6 +240,16 @@ export function ReviewView({
 										<MessageSquarePlus strokeWidth={1.75} />
 									</button>
 								</section>
+
+								{(meeting.workspace.entities?.length ?? 0) > 0 ? (
+									<EntitiesSection
+										entities={meeting.workspace.entities ?? []}
+										focus={null}
+										onNote={(targetId, quote, element) =>
+											composer.openFor({ scope: 'notes', targetId, quote }, element)
+										}
+									/>
+								) : null}
 
 								<section data-target="notes:summary">
 									<h3 className="eyebrow">关键决策</h3>

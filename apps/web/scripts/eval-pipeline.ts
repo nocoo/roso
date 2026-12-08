@@ -135,6 +135,7 @@ export async function runPipelineEvaluation(): Promise<PipelineEvalReport> {
 					decisions: ['保持前缀字节零抖动'],
 					actions: [{ id: 'a1', text: '验证大纲体积', done: false }],
 				},
+				entities: [],
 				timelineNodes: Array.from({ length: 10 }, (_, nIdx) => ({
 					id: `node-${nIdx + 1}`,
 					time: `00:${String(nIdx * 5).padStart(2, '0')}`,

@@ -69,6 +69,7 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 					decisions: ['采用 SQLite 双库'],
 					actions: [{ id: 'a1', text: '补单测', owner: '我', done: false }],
 				},
+				entities: [],
 				timelineNodes: [
 					{
 						id: 'node-1',

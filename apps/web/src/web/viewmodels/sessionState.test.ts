@@ -33,6 +33,7 @@ function makeSampleDetail(id = 'mtg-1'): MeetingDetail {
 			meetingId: id,
 			revision: 1,
 			executiveSummary: { overview: '', decisions: [], actions: [] },
+			entities: [],
 			timelineNodes: [],
 		},
 		annotations: [],
@@ -215,6 +216,7 @@ describe('sessionState ViewModel reducer', () => {
 					decisions: ['定稿双库'],
 					actions: [],
 				},
+				entities: [],
 				timelineNodes: [],
 			},
 		})

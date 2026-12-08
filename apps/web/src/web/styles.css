@@ -992,6 +992,214 @@ mark.term {
 	font-size: 11.5px;
 }
 
+/* Recognized names / entities */
+
+.entities-card {
+	position: relative;
+	margin-bottom: 22px;
+	padding: 12px var(--pad) 14px;
+	border-radius: 16px;
+	background: var(--well);
+	box-shadow: inset 0 0 0 1px var(--hair);
+}
+
+.entities-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	margin-bottom: 10px;
+}
+
+.entities-title {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+}
+
+.entities-title .eyebrow {
+	margin-bottom: 0;
+}
+
+.entity-count {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 18px;
+	height: 18px;
+	padding: 0 5px;
+	border-radius: 999px;
+	background: var(--well-2);
+	color: var(--ink-2);
+	font-size: 10.5px;
+}
+
+.entity-add {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	height: 24px;
+	padding: 0 9px;
+	border: 0;
+	border-radius: 999px;
+	background: var(--field-bg);
+	box-shadow:
+		inset 0 0 0 1px var(--field-border),
+		var(--field-shadow);
+	color: var(--ink-2);
+	font-size: 11.5px;
+	font-weight: 500;
+	cursor: pointer;
+	transition:
+		color 140ms ease,
+		box-shadow 140ms ease;
+}
+
+.entity-add svg {
+	width: 12px;
+	height: 12px;
+}
+
+.entity-add:hover {
+	color: var(--accent-ink);
+	box-shadow:
+		inset 0 0 0 1px color-mix(in oklch, var(--accent) 45%, var(--field-border)),
+		var(--field-shadow);
+}
+
+.entities-empty {
+	color: var(--ink-3);
+	font-size: 12.5px;
+	line-height: 1.55;
+}
+
+.entity-grid {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.entity-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	max-width: 100%;
+	padding: 5px 10px 5px 6px;
+	border: 0;
+	border-radius: 999px;
+	background: var(--field-bg);
+	box-shadow:
+		inset 0 0 0 1px var(--field-border),
+		var(--field-shadow);
+	color: var(--ink);
+	font-size: 12.5px;
+	line-height: 1.3;
+	text-align: left;
+	cursor: pointer;
+	transition:
+		box-shadow 150ms ease,
+		transform 150ms ease;
+}
+
+.entity-chip:hover {
+	box-shadow:
+		inset 0 0 0 1px color-mix(in oklch, var(--accent) 50%, var(--field-border)),
+		0 2px 6px oklch(0.3 0.04 285 / 0.08);
+}
+
+.entity-chip:focus-visible {
+	outline: none;
+	box-shadow:
+		inset 0 0 0 1.5px var(--accent),
+		0 0 0 3px var(--accent-soft);
+}
+
+.entity-icon {
+	display: grid;
+	place-items: center;
+	flex: none;
+	width: 20px;
+	height: 20px;
+	border-radius: 50%;
+	background: var(--accent-soft);
+	color: var(--accent-ink);
+}
+
+.entity-icon.project {
+	background: color-mix(in oklch, var(--tone-a) 15%, transparent);
+	color: var(--tone-a);
+}
+
+.entity-icon.org {
+	background: color-mix(in oklch, var(--tone-b) 16%, transparent);
+	color: var(--tone-b);
+}
+
+.entity-icon.term {
+	background: var(--well-2);
+	color: var(--ink-2);
+}
+
+.entity-icon svg {
+	width: 11px;
+	height: 11px;
+}
+
+.entity-name {
+	font-weight: 600;
+	white-space: nowrap;
+}
+
+.entity-speaker {
+	padding: 1px 6px;
+	border-radius: 999px;
+	background: var(--accent-soft);
+	color: var(--accent-ink);
+	font-size: 11px;
+	font-weight: 600;
+	white-space: nowrap;
+}
+
+.entity-rel {
+	overflow: hidden;
+	color: var(--ink-2);
+	font-size: 11.5px;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.entity-alias {
+	color: var(--ink-3);
+	font-size: 11px;
+	white-space: nowrap;
+}
+
+.composer-intents {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 5px;
+}
+
+.composer-intent {
+	height: 22px;
+	padding: 0 8px;
+	border: 0;
+	border-radius: 999px;
+	background: var(--well-2);
+	color: var(--ink-2);
+	font-size: 11px;
+	font-weight: 500;
+	cursor: pointer;
+	transition:
+		background-color 140ms ease,
+		color 140ms ease;
+}
+
+.composer-intent:hover {
+	background: var(--accent-soft);
+	color: var(--accent-ink);
+}
+
 .timeline {
 	padding: 0;
 	list-style: none;

@@ -101,10 +101,22 @@ export interface ExecutiveSummary {
 	actions: ActionItem[]
 }
 
+export type WorkspaceEntityKind = 'person' | 'project' | 'org' | 'term'
+
+export interface WorkspaceEntity {
+	id: string
+	name: string
+	kind: WorkspaceEntityKind
+	aliases: string[]
+	speakerLabel?: string
+	relation?: string
+}
+
 export interface WorkspaceDocument {
 	meetingId: string
 	revision: number
 	executiveSummary: ExecutiveSummary
+	entities: WorkspaceEntity[]
 	timelineNodes: TimelineNode[]
 }
 

@@ -41,6 +41,7 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 					decisions: ['不落明文 Key 到会议目录'],
 					actions: [{ id: 'a1', text: '交付 PPTX 插件', owner: '我', done: false }],
 				},
+				entities: [],
 				timelineNodes: [],
 			})
 

@@ -5,13 +5,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { WebSocketServer } from 'ws'
-import type { LiveWsEvent, TranscriptTurn } from '../shared/types.ts'
+import type { LiveWsEvent, TranscriptTurn, WorkspaceDocument } from '../shared/types.ts'
 import {
 	applyWorkspaceToolCall,
 	compactTurnsForPrompt,
 	extractJsonObject,
 	formatMsClock,
+	formatSpeakerWithEntities,
 	MeetingOrchestrator,
+	propagateEntityInNotes,
+	propagateEntityInWorkspace,
+	replaceTermsInText,
 	shouldTranslateText,
 	WORKSPACE_SYSTEM_PROMPT,
 } from './orchestrator.ts'
@@ -132,6 +136,16 @@ describe('MeetingOrchestrator', () => {
 			})
 			await new Promise((r) => setTimeout(r, 80))
 
+			// Submit entity rename + speaker link annotation and verify propagation
+			await orch.submitAnnotation({
+				meetingId: created.id,
+				scope: 'workspace',
+				targetId: 'ent-02',
+				quote: '远端-1 (远端-1)',
+				note: '改名为刘伟，关联为远端-1，负责 OMTS',
+			})
+			await new Promise((r) => setTimeout(r, 80))
+
 			// Verify KV-cache invariance: identical system prompt across periodic tick & selection notes
 			assert.ok(systemPromptsSeen.length >= 2)
 			for (const sp of systemPromptsSeen) {
@@ -148,6 +162,13 @@ describe('MeetingOrchestrator', () => {
 			assert.ok(completed.notes.overview.length > 0)
 			assert.ok(completed.annotations.every((a) => a.status === 'applied'))
 			assert.ok(vault.getGlossary().includes('RosoVault.sqlite'))
+			assert.ok(vault.getGlossary().includes('刘伟'))
+			assert.ok(
+				completed.workspace.entities.some(
+					(e) => e.name === '刘伟' && e.speakerLabel === '远端-1' && e.relation?.includes('OMTS'),
+				),
+			)
+			assert.ok(completed.turns.some((t) => t.speaker === '远端-1 (刘伟)'))
 
 			const firstAction = completed.notes.actions[0]
 			if (firstAction) {
@@ -328,13 +349,78 @@ describe('MeetingOrchestrator', () => {
 		assert.equal(extractJsonObject('prefix {broken} suffix'), null)
 		assert.equal(extractJsonObject('no braces at all'), null)
 
-		// Exercise applyWorkspaceToolCall variants directly
-		const wsDoc = {
+		// Exercise applyWorkspaceToolCall variants & entity merge/propagation directly
+		const wsDoc: WorkspaceDocument = {
 			meetingId: 'm-tool',
 			revision: 1,
-			executiveSummary: { overview: '', decisions: [], actions: [] },
+			executiveSummary: {
+				overview: '刘为 正在评审 Magpy 的发布方案。',
+				decisions: ['由 远端-1 跟进 Magpy'],
+				actions: [{ id: 'a-1', text: '修复 Magpy 配置', owner: '远端-1', done: false }],
+			},
+			entities: [],
 			timelineNodes: [],
 		}
+		assert.equal(replaceTermsInText('刘为 和 Magpy', ['刘为'], '刘伟'), '刘伟 和 Magpy')
+		assert.equal(replaceTermsInText('unchanged', [], '刘伟'), 'unchanged')
+		applyWorkspaceToolCall(wsDoc, {
+			id: 'e0',
+			name: 'upsert_entity',
+			arguments: { name: '   ' },
+		})
+		applyWorkspaceToolCall(wsDoc, {
+			id: 'e1',
+			name: 'upsert_entity',
+			arguments: {
+				entityId: 'ent-01',
+				name: '刘为',
+				kind: 'person',
+				speakerLabel: '远端-1',
+				relation: 'OMTS',
+			},
+		})
+		applyWorkspaceToolCall(wsDoc, {
+			id: 'e2',
+			name: 'upsert_entity',
+			arguments: {
+				entityId: 'ent-02',
+				name: '老刘',
+				kind: 'person',
+				aliases: ['Wei'],
+			},
+		})
+		const merged = applyWorkspaceToolCall(wsDoc, {
+			id: 'e3',
+			name: 'upsert_entity',
+			arguments: {
+				entityId: 'ent-01',
+				name: '刘伟',
+				kind: 'person',
+				mergeFromIds: ['ent-02'],
+				relation: '负责 OMTS',
+			},
+		})
+		assert.equal(wsDoc.entities.length, 1)
+		assert.equal(wsDoc.entities[0]?.name, '刘伟')
+		assert.ok(wsDoc.entities[0]?.aliases.includes('刘为'))
+		assert.ok(wsDoc.entities[0]?.aliases.includes('老刘'))
+		assert.ok(merged.replacedNames?.includes('刘为'))
+		assert.equal(formatSpeakerWithEntities('远端-1', wsDoc.entities), '远端-1 (刘伟)')
+		assert.equal(formatSpeakerWithEntities('远端-2', wsDoc.entities), '远端-2')
+		applyWorkspaceToolCall(wsDoc, {
+			id: 'e4',
+			name: 'upsert_entity',
+			arguments: { name: '临时噪声词', kind: 'term' },
+		})
+		const tempId = wsDoc.entities.find((e) => e.name === '临时噪声词')?.id
+		assert.ok(tempId)
+		applyWorkspaceToolCall(wsDoc, { id: 'e5', name: 'remove_entity', arguments: { entityId: '' } })
+		applyWorkspaceToolCall(wsDoc, {
+			id: 'e6',
+			name: 'remove_entity',
+			arguments: { entityId: tempId },
+		})
+		assert.equal(wsDoc.entities.length, 1)
 		applyWorkspaceToolCall(wsDoc, {
 			id: '0',
 			name: 'update_block',
@@ -409,6 +495,33 @@ describe('MeetingOrchestrator', () => {
 			arguments: { decisions: ['D-A', 'D-B'], addDecision: 'D-A', addAction: {} },
 		})
 		applyWorkspaceToolCall(wsDoc, { id: '14', name: 'unknown_tool', arguments: {} })
+		assert.equal(
+			propagateEntityInWorkspace(wsDoc, {
+				canonicalName: '刘伟',
+				oldNames: ['刘为'],
+				speakerLabel: '远端-1',
+			}),
+			true,
+		)
+		assert.match(wsDoc.executiveSummary.overview, /刘伟/)
+		assert.equal(wsDoc.executiveSummary.actions[0]?.owner, '刘伟')
+		const sampleNotes = {
+			overview: '刘为 确认方案',
+			decisions: ['刘为 负责发布'],
+			actions: [{ id: 'na-1', text: '刘为 验收', owner: '远端-1', done: false }],
+			risks: ['等待 刘为 反馈'],
+			chapters: [{ at: 0, label: '刘为 汇报' }],
+		}
+		assert.equal(
+			propagateEntityInNotes(sampleNotes, {
+				canonicalName: '刘伟',
+				oldNames: ['刘为'],
+				speakerLabel: '远端-1',
+			}),
+			true,
+		)
+		assert.equal(sampleNotes.actions[0]?.owner, '刘伟')
+		assert.match(sampleNotes.overview, /刘伟/)
 		assert.ok(wsDoc.revision > 10)
 
 		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-edges-'))

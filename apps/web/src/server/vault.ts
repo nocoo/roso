@@ -199,6 +199,7 @@ export class WorkspaceVault {
 				decisions: [],
 				actions: [],
 			},
+			entities: [],
 			timelineNodes: [],
 		}
 
@@ -387,7 +388,11 @@ export class WorkspaceVault {
 			.filter((r) => (JSON.parse(r.meeting_ids_json) as string[]).includes(id))
 			.map((r) => JSON.parse(r.run_json) as PluginRunRecord)
 
-		const workspace = JSON.parse(String(row.workspace_json)) as WorkspaceDocument
+		const rawWorkspace = JSON.parse(String(row.workspace_json)) as WorkspaceDocument
+		const workspace: WorkspaceDocument = {
+			...rawWorkspace,
+			entities: Array.isArray(rawWorkspace.entities) ? rawWorkspace.entities : [],
+		}
 		const notes = JSON.parse(String(row.notes_json)) as PostMeetingNotes
 
 		return {
@@ -411,6 +416,9 @@ export class WorkspaceVault {
 			detail.agenda,
 			detail.overview,
 			...detail.decisions,
+			...detail.workspace.entities.map((e) =>
+				[e.name, ...e.aliases, e.speakerLabel ?? '', e.relation ?? ''].join(' '),
+			),
 			...detail.turns.map((t) => `${t.text} ${t.translation ?? ''}`),
 			...detail.notes.decisions,
 			detail.notes.overview,
