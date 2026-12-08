@@ -42,11 +42,11 @@ test('completes full Basalt meeting lifecycle: create, live transcript & workspa
 	})
 	await expect(page.getByText('核心议题梳理')).toBeVisible({ timeout: 12_000 })
 
-	// 3. Toggle opt-in translation
-	const trSwitch = page.getByRole('switch')
-	await expect(trSwitch).toHaveAttribute('aria-checked', 'false')
-	await trSwitch.click()
-	await expect(trSwitch).toHaveAttribute('aria-checked', 'true')
+	// 3. Toggle opt-in translation (pressed state)
+	const trToggle = page.getByRole('button', { name: '实时翻译' })
+	await expect(trToggle).toHaveAttribute('aria-pressed', 'false')
+	await trToggle.click()
+	await expect(trToggle).toHaveAttribute('aria-pressed', 'true')
 
 	// 4. Submit a selection/block Note and verify AI applies it
 	await page.getByRole('button', { name: '写第一条批注' }).click()

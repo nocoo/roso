@@ -299,41 +299,35 @@ export function WorkspaceDoc({
 
 			<EntitiesSection entities={entities} focus={focus} onNote={onNote} />
 
-			<ol className="space-y-basalt-layout">
+			<ol className="roso-timeline">
 				{nodes.map((node) => (
-					<li key={node.id}>
-						<LayerCard className={focus === node.id ? 'roso-flash' : undefined}>
-							<LayerCard.Header data-target={`workspace:${node.id}`}>
-								<div className="flex min-w-0 items-center gap-basalt-space-sm">
-									<Badge variant="outline" className="font-basalt-mono tabular-nums">
-										{node.time}
-									</Badge>
-									<LayerCard.Title className="truncate">{node.title}</LayerCard.Title>
-								</div>
+					<li key={node.id} className={`roso-node ${focus === node.id ? 'roso-flash' : ''}`}>
+						<div className="roso-node-head" data-target={`workspace:${node.id}`}>
+							<h3 className="min-w-0 truncate text-basalt-lg font-semibold text-basalt-foreground">
+								{node.title}
+							</h3>
+							<span className="shrink-0 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+								{node.time}
+							</span>
+							<span className="roso-reveal ml-auto">
 								<NoteButton targetId={node.id} quote={node.title} onNote={onNote} />
-							</LayerCard.Header>
-							<LayerCard.Body className="space-y-basalt-space-sm">
-								{node.blocks.map((block) => (
-									<LayerCard
-										key={block.id}
-										padding="sm"
-										outlined
-										className={`space-y-basalt-space-sm ${focus === block.id ? 'roso-flash' : ''}`}
-										data-target={`workspace:${block.id}`}
-									>
-										<div className="flex items-start justify-between gap-basalt-space-md">
-											<div className="min-w-0 flex-1">
-												<BlockView block={block} />
-											</div>
-											<div className="flex shrink-0 items-center gap-basalt-space-xs">
-												<Code>rev {block.revision}</Code>
-												<NoteButton targetId={block.id} quote={blockQuote(block)} onNote={onNote} />
-											</div>
-										</div>
-									</LayerCard>
-								))}
-							</LayerCard.Body>
-						</LayerCard>
+							</span>
+						</div>
+						{node.blocks.map((block) => (
+							<div
+								key={block.id}
+								className={`roso-block ${focus === block.id ? 'roso-flash' : ''}`}
+								data-target={`workspace:${block.id}`}
+							>
+								<div className="min-w-0 flex-1">
+									<BlockView block={block} />
+								</div>
+								<div className="roso-reveal flex shrink-0 items-center gap-basalt-space-xs">
+									<Code>rev {block.revision}</Code>
+									<NoteButton targetId={block.id} quote={blockQuote(block)} onNote={onNote} />
+								</div>
+							</div>
+						))}
 					</li>
 				))}
 			</ol>

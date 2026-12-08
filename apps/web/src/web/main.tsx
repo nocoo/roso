@@ -10,7 +10,10 @@ if (rootEl) {
 	createRoot(rootEl).render(
 		<StrictMode>
 			<ThemeProvider>
-				<AccentProvider defaultAccent="primary">
+				<AccentProvider
+					defaultAccent="primary"
+					paletteOverrides={{ primary: { light: '252 78% 64%', dark: '252 88% 74%' } }}
+				>
 					<LinkProvider>
 						<TooltipProvider>
 							<App />

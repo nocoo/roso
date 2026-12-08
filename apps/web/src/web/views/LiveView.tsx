@@ -8,11 +8,9 @@ import {
 	DialogHeader,
 	DialogTitle,
 	Input,
-	Label,
 	LayerCard,
 	SegmentControl,
 	Spinner,
-	Switch,
 	Text,
 } from '@nocoo/basalt'
 import { Banner } from '@nocoo/basalt/components/banner'
@@ -26,6 +24,7 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from '@nocoo/basalt/components/select'
+import { Toggle } from '@nocoo/basalt/components/toggle'
 import {
 	ArrowUp,
 	CornerDownRight,
@@ -204,18 +203,16 @@ export function LiveView({
 						: `${meeting.scene} · ${meeting.mode === 'dual' ? '双轨录制' : '纯麦录制'}`
 				}
 				filters={
-					<>
-						<Badge
-							tone={paused ? 'warning' : 'danger'}
-							dot
-							className="font-basalt-mono tabular-nums"
-						>
-							{paused ? '已暂停' : '录制中'} · {formatDurationClock(liveSec)}
-						</Badge>
-						<span
-							className="inline-flex items-center gap-basalt-space-xs text-basalt-sm text-basalt-muted-foreground"
-							title="我 · 麦克风"
-						>
+					<div className="roso-capsule">
+						<span className={`roso-rec ${paused ? 'paused' : ''}`}>
+							<span className="roso-rec-dot" aria-hidden="true" />
+							{paused ? '已暂停' : '录制中'}
+						</span>
+						<span className="font-basalt-mono tabular-nums text-basalt-foreground">
+							{formatDurationClock(liveSec)}
+						</span>
+						<span className="roso-capsule-sep" aria-hidden="true" />
+						<span className="roso-track" title="我 · 麦克风">
 							<Mic className="size-basalt-icon-sm" />
 							<AudioLevelMeter
 								active={!paused && audioLevels.mic >= 0}
@@ -224,10 +221,7 @@ export function LiveView({
 							/>
 						</span>
 						{meeting.mode === 'dual' ? (
-							<span
-								className="inline-flex items-center gap-basalt-space-xs text-basalt-sm text-basalt-muted-foreground"
-								title="远端 · 系统音频"
-							>
+							<span className="roso-track" title="远端 · 系统音频">
 								<Volume2 className="size-basalt-icon-sm" />
 								<AudioLevelMeter
 									active={!paused && audioLevels.remote >= 0}
@@ -236,45 +230,44 @@ export function LiveView({
 								/>
 							</span>
 						) : null}
-					</>
+					</div>
 				}
 				actions={
 					<>
-						<div className="flex items-center gap-basalt-space-xs">
-							<Languages className="size-basalt-icon-sm text-basalt-muted-foreground" />
-							<Label htmlFor="live-translate">{translate ? '翻译中' : '翻译'}</Label>
-							<Switch
-								id="live-translate"
+						<div className="roso-capsule roso-capsule-tight">
+							<Toggle
 								size="sm"
+								pressed={translate}
 								aria-label="实时翻译"
-								checked={translate}
-								onCheckedChange={() =>
+								onPressedChange={() =>
 									void onUpdateTranslation(meeting.id, { enabled: !translate })
 								}
-							/>
-						</div>
-
-						{translate ? (
-							<Select
-								value={targetLang}
-								onValueChange={(v) =>
-									void onUpdateTranslation(meeting.id, {
-										targetLang: v as TranslationSettings['targetLang'],
-									})
-								}
 							>
-								<SelectTrigger size="sm" aria-label="目标语言" className="w-28">
-									<SelectValue />
-								</SelectTrigger>
-								<SelectContent>
-									{LANGUAGES.map((item) => (
-										<SelectItem key={item.value} value={item.value}>
-											{item.label}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
-						) : null}
+								<Languages className="size-basalt-icon-sm" />
+								{translate ? '翻译中' : '翻译'}
+							</Toggle>
+							{translate ? (
+								<Select
+									value={targetLang}
+									onValueChange={(v) =>
+										void onUpdateTranslation(meeting.id, {
+											targetLang: v as TranslationSettings['targetLang'],
+										})
+									}
+								>
+									<SelectTrigger size="sm" aria-label="目标语言" className="w-24">
+										<SelectValue />
+									</SelectTrigger>
+									<SelectContent>
+										{LANGUAGES.map((item) => (
+											<SelectItem key={item.value} value={item.value}>
+												{item.label}
+											</SelectItem>
+										))}
+									</SelectContent>
+								</Select>
+							) : null}
+						</div>
 
 						<Button
 							variant="outline"
@@ -499,7 +492,7 @@ function TranscriptList({
 	return (
 		<div
 			ref={ref}
-			className="min-h-0 flex-1 space-y-basalt-space-sm overflow-y-auto"
+			className="-mx-basalt-space-lg min-h-0 flex-1 overflow-y-auto px-basalt-space-lg"
 			role="document"
 			onMouseUp={onMouseUp}
 			onScroll={(event) => {
@@ -519,38 +512,31 @@ function TranscriptList({
 			{turns.map((turn) => {
 				const tone = speakerTone(turn.track, turn.speaker)
 				return (
-					<LayerCard
+					<article
 						key={turn.id}
-						padding="sm"
-						className={`space-y-basalt-space-xs ${focus === turn.id ? 'roso-flash' : ''} ${recentCommittedSet.has(turn.id) ? 'roso-just-committed' : ''}`}
+						className={`roso-turn ${tone} ${focus === turn.id ? 'roso-flash' : ''} ${recentCommittedSet.has(turn.id) ? 'roso-just-committed' : ''}`}
 						data-target={`transcript:${turn.id}`}
 					>
-						<div className="flex items-center justify-between gap-basalt-space-sm">
-							<div className="flex items-center gap-basalt-space-sm">
-								<Badge tone={tone === 'me' ? 'info' : tone === 'remote-b' ? 'warning' : 'success'}>
-									{turn.speaker}
-								</Badge>
-								<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-									{turn.at}
-								</span>
-							</div>
+						<header className="roso-turn-head">
+							<span className="roso-speaker">{turn.speaker}</span>
+							<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+								{turn.at}
+							</span>
 							<Button
 								variant="ghost"
 								size="icon-sm"
+								className="roso-reveal ml-auto"
 								icon={<MessageSquarePlus />}
 								aria-label={`批注 ${turn.id}`}
 								title="写 Note"
 								onClick={(e) => onQuickNote(turn.id, turn.text.slice(0, 60), e.currentTarget)}
 							/>
-						</div>
+						</header>
 						<Text>
 							{glossaryRegex
 								? turn.text.split(glossaryRegex).map((part, idx) =>
 										glossarySet.has(part) ? (
-											<mark
-												key={`${part}-${String(idx)}`}
-												className="rounded-basalt-sm bg-basalt-warning-tint px-1 text-basalt-foreground"
-											>
+											<mark key={`${part}-${String(idx)}`} className="roso-term">
 												{part}
 											</mark>
 										) : (
@@ -560,11 +546,11 @@ function TranscriptList({
 								: turn.text}
 						</Text>
 						{translate && turn.translation ? (
-							<Text size="sm" tone="muted">
+							<Text size="sm" tone="muted" className="roso-translation">
 								{turn.translation}
 							</Text>
 						) : null}
-					</LayerCard>
+					</article>
 				)
 			})}
 
@@ -574,15 +560,13 @@ function TranscriptList({
 				const hasSplit = chunks.length > 0 || hypothesis.length > 0
 				const tone = speakerTone(interim.track, interim.speaker)
 				return (
-					<LayerCard key={interim.id} padding="sm" outlined className="space-y-basalt-space-xs">
-						<div className="flex items-center justify-between gap-basalt-space-sm">
-							<Badge tone={tone === 'me' ? 'info' : tone === 'remote-b' ? 'warning' : 'success'}>
-								{interim.speaker}
-							</Badge>
-							<Badge tone="danger" dot className="font-basalt-mono tabular-nums">
+					<article key={interim.id} className={`roso-turn interim ${tone}`}>
+						<header className="roso-turn-head">
+							<span className="roso-speaker">{interim.speaker}</span>
+							<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 								实时 · {interim.at}
-							</Badge>
-						</div>
+							</span>
+						</header>
 						<Text>
 							{hasSplit ? (
 								<>
@@ -598,7 +582,7 @@ function TranscriptList({
 							)}
 							<span className="roso-caret" />
 						</Text>
-					</LayerCard>
+					</article>
 				)
 			})}
 
