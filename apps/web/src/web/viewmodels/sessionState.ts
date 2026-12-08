@@ -11,12 +11,61 @@ import {
 
 export type AppViewTab = 'meetings' | 'live' | 'review' | 'settings'
 
+export interface StreamChunk {
+	id: number
+	text: string
+}
+
+export function reconcileStreamChunks(
+	prevChunks: readonly StreamChunk[],
+	nextText: string,
+	nextId: () => number,
+): StreamChunk[] {
+	if (!nextText) return []
+	const prevText = prevChunks.map((c) => c.text).join('')
+	if (prevText === nextText) return [...prevChunks]
+	if (nextText.startsWith(prevText)) {
+		const added = nextText.slice(prevText.length)
+		return [...prevChunks, { id: nextId(), text: added }]
+	}
+
+	let lcp = 0
+	const maxLen = Math.min(prevText.length, nextText.length)
+	while (lcp < maxLen && prevText.charCodeAt(lcp) === nextText.charCodeAt(lcp)) {
+		lcp++
+	}
+
+	const kept: StreamChunk[] = []
+	let offset = 0
+	for (const chunk of prevChunks) {
+		const end = offset + chunk.text.length
+		if (end <= lcp) {
+			kept.push(chunk)
+		} else if (offset < lcp) {
+			kept.push({ id: chunk.id, text: chunk.text.slice(0, lcp - offset) })
+			break
+		} else {
+			break
+		}
+		offset = end
+	}
+
+	const suffix = nextText.slice(lcp)
+	if (suffix) {
+		kept.push({ id: nextId(), text: suffix })
+	}
+	return kept
+}
+
 export interface MeetingSessionState {
 	activeView: AppViewTab
 	meetings: MeetingSummary[]
 	activeMeetingId: string | null
 	activeDetail: MeetingDetail | null
 	interimByTrack: Partial<Record<'mic' | 'remote', TranscriptTurn>>
+	interimChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
+	chunkSeq: number
+	recentCommittedTurnIds: string[]
 	audioLevels: { mic: number; remote: number }
 	aiStatus: {
 		busy: boolean
@@ -39,6 +88,9 @@ export function createInitialSessionState(): MeetingSessionState {
 		activeMeetingId: null,
 		activeDetail: null,
 		interimByTrack: {},
+		interimChunksByTrack: {},
+		chunkSeq: 0,
+		recentCommittedTurnIds: [],
 		audioLevels: { mic: 0, remote: 0 },
 		aiStatus: {
 			busy: false,
@@ -99,13 +151,16 @@ export function hydrateMeetingDetail(
 		? state.meetings.map((m) => (m.id === summary.id ? summary : m))
 		: [summary, ...state.meetings]
 
+	const sameMeeting = state.activeMeetingId === detail.id
 	return {
 		...state,
 		activeView: switchView ?? state.activeView,
 		meetings: nextMeetings,
 		activeMeetingId: detail.id,
 		activeDetail: detail,
-		interimByTrack: state.activeMeetingId === detail.id ? state.interimByTrack : {},
+		interimByTrack: sameMeeting ? state.interimByTrack : {},
+		interimChunksByTrack: sameMeeting ? state.interimChunksByTrack : {},
+		recentCommittedTurnIds: sameMeeting ? state.recentCommittedTurnIds : [],
 	}
 }
 
@@ -117,26 +172,46 @@ export function applyTranscriptTurn(
 	if (state.activeDetail?.id !== meetingId) return state
 
 	if (!turn.final) {
+		let seq = state.chunkSeq
+		const confirmedSource = turn.confirmedText !== undefined ? turn.confirmedText : turn.text
+		const prevChunks = state.interimChunksByTrack[turn.track] ?? []
+		const nextChunks = reconcileStreamChunks(prevChunks, confirmedSource, () => {
+			seq += 1
+			return seq
+		})
 		return {
 			...state,
+			chunkSeq: seq,
 			interimByTrack: {
 				...state.interimByTrack,
 				[turn.track]: turn,
+			},
+			interimChunksByTrack: {
+				...state.interimChunksByTrack,
+				[turn.track]: nextChunks,
 			},
 		}
 	}
 
 	const nextInterim = { ...state.interimByTrack }
 	delete nextInterim[turn.track]
+	const nextInterimChunks = { ...state.interimChunksByTrack }
+	delete nextInterimChunks[turn.track]
 
 	const turns = state.activeDetail.turns
 	const existingIdx = turns.findIndex((t) => t.id === turn.id)
 	const nextTurns =
 		existingIdx >= 0 ? turns.map((t, idx) => (idx === existingIdx ? turn : t)) : [...turns, turn]
+	const nextRecent =
+		existingIdx >= 0
+			? state.recentCommittedTurnIds
+			: [...state.recentCommittedTurnIds.slice(-3), turn.id]
 
 	return {
 		...state,
 		interimByTrack: nextInterim,
+		interimChunksByTrack: nextInterimChunks,
+		recentCommittedTurnIds: nextRecent,
 		activeDetail: {
 			...state.activeDetail,
 			turns: nextTurns,
@@ -243,10 +318,14 @@ export function reduceLiveWsEvent(
 							updatedAt: event.meeting.updatedAt,
 						}
 					: state.activeDetail
+			const clearInterim =
+				state.activeDetail?.id === event.meeting.id &&
+				(event.meeting.status === 'paused' || event.meeting.status === 'completed')
 			return {
 				...state,
 				meetings: nextMeetings,
 				activeDetail: nextDetail,
+				...(clearInterim ? { interimByTrack: {}, interimChunksByTrack: {} } : {}),
 			}
 		}
 		case 'notes_updated': {

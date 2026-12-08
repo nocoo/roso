@@ -6,6 +6,7 @@ import {
 	filterMeetingsForView,
 	formatDurationClock,
 	hydrateMeetingDetail,
+	reconcileStreamChunks,
 	reduceLiveWsEvent,
 } from './sessionState.ts'
 
@@ -79,7 +80,32 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(state.audioLevels.mic, 0.42)
 
-		// Interim -> Committed -> Updated turn
+		// Interim progressive deltas -> Committed -> Updated turn
+		let seq = 0
+		const nextId = () => ++seq
+		const c1 = reconcileStreamChunks([], '今天', nextId)
+		const c2 = reconcileStreamChunks(c1, '今天讨论', nextId)
+		assert.deepEqual(c2, [
+			{ id: 1, text: '今天' },
+			{ id: 2, text: '讨论' },
+		])
+		// Identical text preserves chunk identities
+		assert.deepEqual(reconcileStreamChunks(c2, '今天讨论', nextId), c2)
+		// Mid-word revision preserves unchanged prefix chunks and replaces only tail
+		const c3 = reconcileStreamChunks(c2, '今天评审', nextId)
+		assert.deepEqual(c3, [
+			{ id: 1, text: '今天' },
+			{ id: 3, text: '评审' },
+		])
+		// Partial-chunk LCP split and empty reset
+		const c4 = reconcileStreamChunks([{ id: 10, text: 'abcdef' }], 'abcxyz', nextId)
+		assert.deepEqual(c4, [
+			{ id: 10, text: 'abc' },
+			{ id: 4, text: 'xyz' },
+		])
+		assert.deepEqual(reconcileStreamChunks(c4, '全新一句', nextId), [{ id: 5, text: '全新一句' }])
+		assert.deepEqual(reconcileStreamChunks(c4, '', nextId), [])
+
 		state = reduceLiveWsEvent(state, {
 			type: 'transcript_interim',
 			meetingId: 'mtg-1',
@@ -89,12 +115,36 @@ describe('sessionState ViewModel reducer', () => {
 				track: 'mic',
 				speaker: '我',
 				text: '草稿...',
+				confirmedText: '草稿',
+				hypothesisText: '...',
 				startMs: 0,
 				endMs: 400,
 				final: false,
 			},
 		})
 		assert.equal(state.interimByTrack.mic?.text, '草稿...')
+		assert.deepEqual(state.interimChunksByTrack.mic, [{ id: 1, text: '草稿' }])
+
+		state = reduceLiveWsEvent(state, {
+			type: 'transcript_interim',
+			meetingId: 'mtg-1',
+			turn: {
+				id: 'interim-mic',
+				at: '00:01',
+				track: 'mic',
+				speaker: '我',
+				text: '草稿变长了',
+				confirmedText: '草稿变长',
+				hypothesisText: '了',
+				startMs: 0,
+				endMs: 700,
+				final: false,
+			},
+		})
+		assert.deepEqual(state.interimChunksByTrack.mic, [
+			{ id: 1, text: '草稿' },
+			{ id: 2, text: '变长' },
+		])
 
 		state = reduceLiveWsEvent(state, {
 			type: 'transcript_committed',
@@ -111,6 +161,8 @@ describe('sessionState ViewModel reducer', () => {
 			},
 		})
 		assert.equal(state.interimByTrack.mic, undefined)
+		assert.equal(state.interimChunksByTrack.mic, undefined)
+		assert.deepEqual(state.recentCommittedTurnIds, ['t-001'])
 		assert.equal(state.activeDetail?.turns.length, 1)
 
 		// Update existing turn (e.g. translation arrived)

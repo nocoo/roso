@@ -38,7 +38,11 @@ import {
 	useSelectionComposer,
 } from '../components/ui.tsx'
 import { WorkspaceDoc } from '../components/WorkspaceDoc.tsx'
-import { type AppViewTab, formatDurationClock } from '../viewmodels/sessionState.ts'
+import {
+	type AppViewTab,
+	formatDurationClock,
+	type StreamChunk,
+} from '../viewmodels/sessionState.ts'
 
 interface CopilotMessage {
 	id: string
@@ -61,6 +65,8 @@ const QUICK_PROMPTS = [
 export function LiveView({
 	meeting,
 	interimByTrack,
+	interimChunksByTrack,
+	recentCommittedTurnIds,
 	audioLevels,
 	aiStatus,
 	glossary,
@@ -76,6 +82,8 @@ export function LiveView({
 }: {
 	meeting: MeetingDetail | null
 	interimByTrack: Partial<Record<'mic' | 'remote', TranscriptTurn>>
+	interimChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
+	recentCommittedTurnIds: string[]
 	audioLevels: { mic: number; remote: number }
 	aiStatus: {
 		busy: boolean
@@ -268,6 +276,8 @@ export function LiveView({
 					<TranscriptList
 						turns={meeting.turns}
 						interimTurns={interimTurns}
+						interimChunksByTrack={interimChunksByTrack}
+						recentCommittedTurnIds={recentCommittedTurnIds}
 						translate={translate}
 						focus={aiStatus.focusId ?? null}
 						paused={paused}
@@ -404,6 +414,8 @@ export function LiveView({
 function TranscriptList({
 	turns,
 	interimTurns,
+	interimChunksByTrack,
+	recentCommittedTurnIds,
 	translate,
 	focus,
 	paused,
@@ -413,6 +425,8 @@ function TranscriptList({
 }: {
 	turns: TranscriptTurn[]
 	interimTurns: TranscriptTurn[]
+	interimChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
+	recentCommittedTurnIds: string[]
 	translate: boolean
 	focus: string | null
 	paused: boolean
@@ -431,6 +445,10 @@ function TranscriptList({
 	}, [glossary])
 
 	const glossarySet = useMemo(() => new Set(glossary), [glossary])
+	const recentCommittedSet = useMemo(
+		() => new Set(recentCommittedTurnIds),
+		[recentCommittedTurnIds],
+	)
 
 	useEffect(() => {
 		const element = ref.current
@@ -454,7 +472,7 @@ function TranscriptList({
 			{turns.map((turn) => (
 				<article
 					key={turn.id}
-					className={`turn ${speakerTone(turn.track, turn.speaker)} ${focus === turn.id ? 'flash' : ''}`}
+					className={`turn ${speakerTone(turn.track, turn.speaker)} ${focus === turn.id ? 'flash' : ''} ${recentCommittedSet.has(turn.id) ? 'just-committed' : ''}`}
 					data-target={`transcript:${turn.id}`}
 				>
 					<header>
@@ -486,21 +504,37 @@ function TranscriptList({
 					</button>
 				</article>
 			))}
-			{interimTurns.map((interim) => (
-				<article
-					key={interim.id}
-					className={`turn interim ${speakerTone(interim.track, interim.speaker)}`}
-				>
-					<header>
-						<span className="speaker">{interim.speaker}</span>
-						<span className="mono">草稿</span>
-					</header>
-					<p>
-						{interim.text}
-						<span className="caret" />
-					</p>
-				</article>
-			))}
+			{interimTurns.map((interim) => {
+				const chunks = interimChunksByTrack[interim.track] ?? []
+				const hypothesis = interim.hypothesisText ?? ''
+				const hasSplit = chunks.length > 0 || hypothesis.length > 0
+				return (
+					<article
+						key={interim.id}
+						className={`turn interim ${speakerTone(interim.track, interim.speaker)}`}
+					>
+						<header>
+							<span className="speaker">{interim.speaker}</span>
+							<span className="live-badge mono">实时 · {interim.at}</span>
+						</header>
+						<p>
+							{hasSplit ? (
+								<>
+									{chunks.map((chunk) => (
+										<span key={chunk.id} className="stream-chunk">
+											{chunk.text}
+										</span>
+									))}
+									{hypothesis ? <span className="stream-hypothesis">{hypothesis}</span> : null}
+								</>
+							) : (
+								interim.text
+							)}
+							<span className="caret" />
+						</p>
+					</article>
+				)
+			})}
 			{paused ? (
 				<div className="paused-note">已暂停 · 音频推流已挂起，继续后追加到同一 WAV</div>
 			) : null}

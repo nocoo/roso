@@ -686,6 +686,8 @@ export class MeetingOrchestrator {
 					track: ev.track,
 					speaker: ev.speakerLabel,
 					text: ev.text.trim(),
+					...(ev.confirmedText !== undefined ? { confirmedText: ev.confirmedText } : {}),
+					...(ev.hypothesisText !== undefined ? { hypothesisText: ev.hypothesisText } : {}),
 					startMs,
 					endMs,
 					final: false,

@@ -39,6 +39,8 @@ export interface TranscriptTurn {
 	track: AudioTrack
 	speaker: string
 	text: string
+	confirmedText?: string
+	hypothesisText?: string
 	translation?: string
 	startMs: number
 	endMs: number

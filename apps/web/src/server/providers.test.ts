@@ -8,6 +8,7 @@ import type WebSocket from 'ws'
 import {
 	AzCliTokenProvider,
 	AzureMaiSttProvider,
+	dedupeHypothesis,
 	isAllowedAzureAiHost,
 	MagpieLlmProvider,
 	MockLlmProvider,
@@ -96,11 +97,18 @@ describe('STT and LLM Providers', () => {
 		assert.equal(await tokenProvider.getToken(), 'tok-1')
 		assert.equal(calls, 1)
 
-		const seg = new SilenceSegmenter(16000, 100, 300)
+		const seg = new SilenceSegmenter(16000, 100, 300, 200)
 		assert.equal(seg.push(new Int16Array(1600).fill(0)), false)
 		assert.equal(seg.push(new Int16Array(800).fill(1200)), false)
 		assert.equal(seg.push(new Int16Array(400).fill(0)), false)
 		assert.equal(seg.push(new Int16Array(1500).fill(0)), true)
+		// Continuous speech hits maxSpeechMs cap
+		assert.equal(seg.push(new Int16Array(2000).fill(1200)), false)
+		assert.equal(seg.push(new Int16Array(2000).fill(1200)), true)
+
+		assert.equal(dedupeHypothesis('今天我们讨论', '讨论 release 进度'), ' release 进度')
+		assert.equal(dedupeHypothesis('abc', 'xyz'), 'xyz')
+		assert.equal(dedupeHypothesis('', 'xyz'), 'xyz')
 	})
 
 	it('streams MAI Realtime WS, handles host/HTTP errors, and calls MAI-Transcribe-2.5 Fast Transcription', async () => {
@@ -181,6 +189,52 @@ describe('STT and LLM Providers', () => {
 				track: 'remote',
 				onEvent: (ev) => events.push(ev),
 			})
+			// Multi-chunk streaming deltas accumulate progressively and dedupe intermediate hypotheses
+			sockets[0]?.emit(
+				'message',
+				Buffer.from(
+					JSON.stringify({
+						type: 'conversation.item.input_audio_transcription.delta',
+						delta: '我们',
+					}),
+				),
+			)
+			sockets[0]?.emit(
+				'message',
+				Buffer.from(
+					JSON.stringify({
+						type: 'conversation.item.input_audio_transcription.delta',
+						delta: '讨论 ',
+					}),
+				),
+			)
+			sockets[0]?.emit(
+				'message',
+				Buffer.from(
+					JSON.stringify({
+						type: 'conversation.item.input_audio_transcription.intermediate',
+						intermediate: '讨论 release 进度',
+					}),
+				),
+			)
+			sockets[0]?.emit(
+				'message',
+				Buffer.from(
+					JSON.stringify({
+						type: 'conversation.item.input_audio_transcription.delta',
+						delta: 'release',
+					}),
+				),
+			)
+			sockets[0]?.emit(
+				'message',
+				Buffer.from(
+					JSON.stringify({
+						type: 'conversation.item.input_audio_transcription.completed',
+						transcript: '',
+					}),
+				),
+			)
 			sockets[0]?.emit(
 				'message',
 				Buffer.from(
@@ -191,6 +245,25 @@ describe('STT and LLM Providers', () => {
 			stream.commit()
 			await stream.close()
 
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'interim' &&
+						e.confirmedText === '我们讨论 ' &&
+						e.hypothesisText === 'release 进度' &&
+						e.text === '我们讨论 release 进度',
+				),
+			)
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'interim' &&
+						e.confirmedText === '我们讨论 release' &&
+						e.hypothesisText === ' 进度' &&
+						e.text === '我们讨论 release 进度',
+				),
+			)
+			assert.ok(events.some((e) => e.type === 'final' && e.text === '我们讨论 release'))
 			assert.ok(events.some((e) => e.type === 'interim' && e.text === 'Intermediate Roso'))
 			assert.ok(events.some((e) => e.type === 'interim' && e.text === 'Hello Roso'))
 			assert.ok(events.some((e) => e.type === 'final' && e.text === 'Hello Roso!'))

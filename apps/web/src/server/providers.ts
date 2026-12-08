@@ -32,6 +32,8 @@ export interface SttTranscriptEvent {
 	track: AudioTrack
 	speakerLabel: string
 	text: string
+	confirmedText?: string
+	hypothesisText?: string
 	startMs: number
 	endMs: number
 	message?: string
@@ -97,15 +99,31 @@ export interface LlmProvider {
 	probeConnection?(): Promise<{ ok: boolean; latencyMs: number; message: string }>
 }
 
+const MAX_HYPOTHESIS_OVERLAP = 80
+
+export function dedupeHypothesis(confirmed: string, hypothesis: string): string {
+	if (!confirmed || !hypothesis) return hypothesis
+	const limit = Math.min(confirmed.length, hypothesis.length, MAX_HYPOTHESIS_OVERLAP)
+	for (let length = limit; length > 0; length--) {
+		if (confirmed.endsWith(hypothesis.slice(0, length))) {
+			return hypothesis.slice(length)
+		}
+	}
+	return hypothesis
+}
+
 export class SilenceSegmenter {
 	private silentSamples = 0
+	private speechSamples = 0
 	private hasSpeech = false
 	private readonly silenceThresholdSamples: number
 	private readonly amplitudeThreshold: number
+	private readonly maxSpeechSamples: number
 
-	constructor(sampleRate = 16000, silenceMs = 900, amplitudeThreshold = 380) {
+	constructor(sampleRate = 16000, silenceMs = 900, amplitudeThreshold = 380, maxSpeechMs = 15_000) {
 		this.silenceThresholdSamples = Math.floor((sampleRate * silenceMs) / 1000)
 		this.amplitudeThreshold = amplitudeThreshold
+		this.maxSpeechSamples = Math.floor((sampleRate * maxSpeechMs) / 1000)
 	}
 
 	push(pcm16: Int16Array): boolean {
@@ -117,13 +135,22 @@ export class SilenceSegmenter {
 		if (maxAmp >= this.amplitudeThreshold) {
 			this.hasSpeech = true
 			this.silentSamples = 0
+			this.speechSamples += pcm16.length
+			if (this.maxSpeechSamples > 0 && this.speechSamples >= this.maxSpeechSamples) {
+				this.hasSpeech = false
+				this.silentSamples = 0
+				this.speechSamples = 0
+				return true
+			}
 			return false
 		}
 		if (!this.hasSpeech) return false
 		this.silentSamples += pcm16.length
+		this.speechSamples += pcm16.length
 		if (this.silentSamples >= this.silenceThresholdSamples) {
 			this.hasSpeech = false
 			this.silentSamples = 0
+			this.speechSamples = 0
 			return true
 		}
 		return false
@@ -220,9 +247,31 @@ export class AzureMaiSttProvider implements SttProvider {
 
 		const segmenter = new SilenceSegmenter(16000, 900)
 		let lastStartMs = 0
+		let utteranceStartMs: number | null = null
 		let latestTimestampMs = 0
 		let ready = false
 		const pendingChunks: string[] = []
+		let deltas: string[] = []
+		let intermediate = ''
+
+		const emitInterim = () => {
+			const confirmedRaw = deltas.join('')
+			const hypothesis = dedupeHypothesis(confirmedRaw, intermediate)
+			const confirmedText = confirmedRaw.trimStart()
+			const combined = `${confirmedText}${hypothesis}`.trim()
+			if (!combined) return
+			if (utteranceStartMs === null) utteranceStartMs = latestTimestampMs
+			options.onEvent({
+				type: 'interim',
+				track: options.track,
+				speakerLabel: options.track === 'mic' ? '我' : '远端',
+				text: combined,
+				confirmedText,
+				hypothesisText: hypothesis,
+				startMs: utteranceStartMs,
+				endMs: latestTimestampMs,
+			})
+		}
 
 		await new Promise<void>((resolveReady, rejectReady) => {
 			const timer = setTimeout(() => {
@@ -298,27 +347,45 @@ export class AzureMaiSttProvider implements SttProvider {
 					return
 				}
 
-				if (type.endsWith('input_audio_transcription.delta') || type.endsWith('.intermediate')) {
-					const text = String(msg.delta ?? msg.transcript ?? '').trim()
-					if (text) {
-						options.onEvent({
-							type: 'interim',
-							track: options.track,
-							speakerLabel: options.track === 'mic' ? '我' : '远端',
-							text,
-							startMs: lastStartMs,
-							endMs: latestTimestampMs,
-						})
+				if (type.endsWith('input_audio_transcription.delta')) {
+					const chunk =
+						typeof msg.delta === 'string'
+							? msg.delta
+							: typeof msg.transcript === 'string'
+								? msg.transcript
+								: ''
+					if (chunk) {
+						deltas.push(chunk)
+						if (intermediate) {
+							const trimmed = dedupeHypothesis(deltas.join(''), intermediate)
+							intermediate = trimmed.length < intermediate.length ? trimmed : ''
+						}
+						emitInterim()
 					}
+				} else if (type.endsWith('.intermediate')) {
+					const nextIntermediate =
+						typeof msg.intermediate === 'string'
+							? msg.intermediate
+							: typeof msg.transcript === 'string'
+								? msg.transcript
+								: ''
+					intermediate = nextIntermediate
+					emitInterim()
 				} else if (type.endsWith('input_audio_transcription.completed')) {
-					const text = String(msg.transcript ?? '').trim()
+					const fallback = deltas.join('')
+					const rawTranscript = typeof msg.transcript === 'string' ? msg.transcript : ''
+					const text = (rawTranscript.trim() ? rawTranscript : fallback).trim()
+					const startMs = utteranceStartMs ?? lastStartMs
+					deltas = []
+					intermediate = ''
+					utteranceStartMs = null
 					if (text) {
 						options.onEvent({
 							type: 'final',
 							track: options.track,
 							speakerLabel: options.track === 'mic' ? '我' : '远端',
 							text,
-							startMs: lastStartMs,
+							startMs,
 							endMs: latestTimestampMs,
 						})
 					}

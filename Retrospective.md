@@ -27,3 +27,9 @@ Accident narratives for this repo.
 - **What:** During live replay of a real historical dual-track `.m4a` recording, `group/workflow`'s local `raven-local` upstream was offline (`connection refused` after 34.8s), returning an HTTP 200 `{ error }` JSON envelope while `pptx-deck` timed out at 30s before its fallback slide builder could run.
 - **Why:** `MagpieLlmProvider` only checked `!res.ok` and ignored inline `{ error }` objects on HTTP 200 responses, and `PluginHost.executeStdioPlugin` killed subprocesses at 30s, shorter than upstream gateway retry windows.
 - **Follow-up:** Added inline `{ error }` detection in `apps/web/src/server/providers.ts` (tested in `providers.test.ts`) and raised the stdio plugin timeout to 90s in `apps/web/src/server/pluginHost.ts`.
+
+## 2026-12-08: MAI streaming transcript deltas flashed one token at a time before snapping to a full paragraph
+
+- **What:** During live recording, streaming transcription words popped in one fragment at a time (overwriting the previous fragment) and then abruptly turned into a full paragraph on turn completion.
+- **Why:** `AzureMaiSttProvider.createStreamSession` treated `input_audio_transcription.delta` as a complete utterance string (`.trim()`ming and overwriting prior tokens) instead of accumulating incremental `delta` chunks per utterance, ignored `msg.intermediate` on `.intermediate` events, and lacked a `maxSpeechMs` cap in `SilenceSegmenter`.
+- **Follow-up:** Accumulated per-utterance `deltas`, added `dedupeHypothesis` for `.intermediate` tails and a 15s `maxSpeechMs` cap in `apps/web/src/server/providers.ts`, introduced pure progressive chunk reconciliation (`reconcileStreamChunks`) with reveal/settle animations in `sessionState.ts`/`LiveView.tsx`/`styles.css`, and added regression coverage in `providers.test.ts` and `sessionState.test.ts`.
