@@ -1,6 +1,31 @@
-import { Button, Input, RadioGroup, SegmentedControl, Switch, Toolbar, ToolbarTitle } from 'glisse'
-import { Check, FolderOpen, KeyRound, Plus } from 'lucide-react'
-import { type ReactNode, useEffect, useState } from 'react'
+import {
+	Badge,
+	Button,
+	Field,
+	Input,
+	Label,
+	LayerCard,
+	SegmentControl,
+	Separator,
+	Switch,
+	Text,
+} from '@nocoo/basalt'
+import { Code } from '@nocoo/basalt/components/code'
+import { InputGroup } from '@nocoo/basalt/components/input-group'
+import { PageHeader } from '@nocoo/basalt/components/page-header'
+import { Radio, RadioGroup } from '@nocoo/basalt/components/radio'
+import { SectionRule } from '@nocoo/basalt/components/section-rule'
+import {
+	Select,
+	SelectContent,
+	SelectItem,
+	SelectTrigger,
+	SelectValue,
+} from '@nocoo/basalt/components/select'
+import { SensitiveInput } from '@nocoo/basalt/components/sensitive-input'
+import { TableOfContents, TableOfContentsItem } from '@nocoo/basalt/components/table-of-contents'
+import { Check, FolderOpen, KeyRound, Plus } from '@nocoo/basalt/icons'
+import { useEffect, useState } from 'react'
 import type {
 	AppSettings,
 	PluginManifest,
@@ -8,7 +33,6 @@ import type {
 	ReasoningEffort,
 	TranslationSettings,
 } from '../../shared/types.ts'
-import { Chip, FieldSelect, Panel } from '../components/ui.tsx'
 
 const SECTIONS = [
 	{ id: 'workspace', label: '工作区' },
@@ -19,18 +43,6 @@ const SECTIONS = [
 	{ id: 'plugins', label: '插件' },
 	{ id: 'appearance', label: '外观' },
 ]
-
-function Row({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
-	return (
-		<div className="set-row">
-			<div className="set-label">
-				<span>{label}</span>
-				{hint ? <small>{hint}</small> : null}
-			</div>
-			<div className="set-control">{children}</div>
-		</div>
-	)
-}
 
 function TestButton({
 	target,
@@ -44,7 +56,7 @@ function TestButton({
 	const [status, setStatus] = useState<'idle' | 'testing' | 'ok' | 'err'>('idle')
 	return (
 		<Button
-			size="md"
+			variant="outline"
 			loading={status === 'testing'}
 			icon={status === 'ok' ? <Check /> : undefined}
 			onClick={() => {
@@ -92,7 +104,6 @@ export function SettingsView({
 	onRebuildIndex: () => Promise<{ rebuiltMeetings: number }>
 	notify: (text: string) => void
 }) {
-	const [active, setActive] = useState('workspace')
 	const [workspaceRootDir, setWorkspaceRootDir] = useState(settings?.workspaceRootDir ?? '')
 	const [baseUrl, setBaseUrl] = useState(settings?.llm.baseUrl ?? 'http://127.0.0.1:3425/v1')
 	const [model, setModel] = useState(settings?.llm.model ?? 'group/workflow')
@@ -136,11 +147,6 @@ export function SettingsView({
 		setTransScope(settings.translation.scope)
 	}, [settings])
 
-	const jump = (id: string) => {
-		setActive(id)
-		document.getElementById(`set-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-	}
-
 	const handleSave = async () => {
 		setSaving(true)
 		try {
@@ -175,344 +181,416 @@ export function SettingsView({
 	}
 
 	return (
-		<div className="settings">
-			<Toolbar
-				aria-label="设置"
-				className="page-bar"
-				items={[
-					<ToolbarTitle
-						key="t"
-						title="设置"
-						subtitle="保存到 ~/.roso/app.sqlite · .env 仅作首次默认值"
-					/>,
-					'spacer',
-					<Button key="s" variant="filled" loading={saving} onClick={() => void handleSave()}>
+		<div className="mx-auto w-full max-w-5xl space-y-basalt-layout-lg">
+			<PageHeader
+				title="设置"
+				description="保存到 ~/.roso/app.sqlite · .env 仅作首次默认值"
+				actions={
+					<Button loading={saving} onClick={() => void handleSave()}>
 						保存
-					</Button>,
-				]}
+					</Button>
+				}
 			/>
-			<Panel className="settings-panel">
-				<div className="settings-body">
-					<nav className="settings-nav" aria-label="设置分区">
-						{SECTIONS.map((section) => (
-							<button
-								key={section.id}
-								type="button"
-								className={active === section.id ? 'active' : ''}
-								onClick={() => jump(section.id)}
-							>
-								{section.label}
-							</button>
-						))}
-					</nav>
-					<div
-						className="scroll settings-scroll"
-						onScroll={(event) => {
-							const top = event.currentTarget.getBoundingClientRect().top
-							const current = SECTIONS.findLast((section) => {
-								const element = document.getElementById(`set-${section.id}`)
-								return element ? element.getBoundingClientRect().top - top < 80 : false
-							})
-							if (current) setActive(current.id)
-						}}
-					>
-						<section id="set-workspace" className="set-group">
-							<h3>工作区</h3>
-							<Row label="工作区目录" hint="会议音频、Markdown 与插件产物落盘位置">
-								<Input
-									size="md"
-									aria-label="工作区目录"
-									value={workspaceRootDir}
-									onValueChange={setWorkspaceRootDir}
-									className="mono-input"
-									trailing={<FolderOpen strokeWidth={1.75} />}
-								/>
-							</Row>
-							<Row label="索引" hint="roso.sqlite · FTS5">
-								<span className="dim">
-									{settings?.stats.meetingCount ?? 0} 场会议 · {settings?.stats.turnCount ?? 0}{' '}
-									条转录
-								</span>
-								<Button
-									size="md"
-									onClick={() =>
-										void onRebuildIndex().then((r) =>
-											notify(`已从 Markdown 重建 ${r.rebuiltMeetings} 场会议索引`),
-										)
-									}
-								>
-									从文件重建
-								</Button>
-							</Row>
-						</section>
 
-						<section id="set-llm" className="set-group">
-							<h3>语言模型</h3>
-							<Row label="Base URL" hint="Magpie / OpenAI 兼容网关">
-								<Input
-									size="md"
-									aria-label="Base URL"
-									value={baseUrl}
-									onValueChange={setBaseUrl}
-									className="mono-input"
-								/>
-							</Row>
-							<Row label="模型" hint="周期整理、批注修订、Copilot 共享前缀缓存">
-								<Input
-									size="md"
-									aria-label="模型"
-									value={model}
-									onValueChange={setModel}
-									className="mono-input"
-								/>
-							</Row>
-							<Row label="推理强度">
-								<SegmentedControl
-									aria-label="推理强度"
-									size="md"
-									value={reasoningEffort}
-									onValueChange={(v) => setReasoningEffort(v as ReasoningEffort)}
-									items={[
-										{ value: 'low', label: '低' },
-										{ value: 'medium', label: '中' },
-										{ value: 'high', label: '高' },
-									]}
-								/>
-							</Row>
-							<Row label="网关凭证" hint="仅返回 hasApiKey，不向前端回传明文">
-								{editingKey ? (
-									<Input
-										size="md"
-										aria-label="网关凭证"
-										placeholder="输入新的 Bearer Token"
-										value={apiKeyDraft}
-										onValueChange={setApiKeyDraft}
-										className="mono-input"
-									/>
-								) : (
-									<span className="secret">
-										<KeyRound strokeWidth={1.75} />
-										{settings?.llm.hasApiKey ? '已保存 · ••••••••' : '未配置'}
-									</span>
-								)}
-								<Button size="md" onClick={() => setEditingKey(!editingKey)}>
-									{editingKey ? '取消' : '替换'}
-								</Button>
-								<TestButton target="llm" onTest={onTestConnection} notify={notify} />
-							</Row>
-						</section>
+			<div className="grid items-start gap-basalt-layout-lg xl:grid-cols-[minmax(0,1fr)_200px]">
+				<div className="min-w-0 space-y-basalt-layout-lg">
+					<section id="set-workspace">
+						<SectionRule title="工作区" hint="本地音频、Markdown 与 SQLite 索引位置">
+							<LayerCard>
+								<LayerCard.Body className="space-y-basalt-layout">
+									<Field label="工作区目录" hint="会议音频、Markdown 与插件产物落盘位置">
+										<InputGroup>
+											<InputGroup.Addon>
+												<FolderOpen />
+											</InputGroup.Addon>
+											<InputGroup.Input
+												aria-label="工作区目录"
+												value={workspaceRootDir}
+												onChange={(e) => setWorkspaceRootDir(e.target.value)}
+												className="font-mono"
+											/>
+										</InputGroup>
+									</Field>
 
-						<section id="set-stt" className="set-group">
-							<h3>语音转录</h3>
-							<Row label="Provider" hint="无密钥 Entra ID (az login) 双擎架构">
-								<FieldSelect
-									aria-label="STT Provider"
-									size="md"
-									value={sttProvider}
-									onValueChange={(v) => setSttProvider(v as 'mai' | 'mock')}
-									items={[
-										{
-											value: 'mai',
-											label: 'Azure AI Foundry · MAI-2-Streaming + MAI-2.5',
-										},
-										{ value: 'mock', label: '本地模拟引擎 (Mock / 离线自测)' },
-									]}
-								/>
-							</Row>
-							<Row label="Resource Host" hint="仅允许 *.services.ai.azure.com 等合法域名">
-								<Input
-									size="md"
-									aria-label="Resource Host"
-									placeholder="example.services.ai.azure.com"
-									value={maiHost}
-									onValueChange={setMaiHost}
-									className="mono-input"
-								/>
-							</Row>
-							<Row label="Entra Tenant ID" hint="可选 · 透传给 az account get-access-token">
-								<Input
-									size="md"
-									aria-label="Entra Tenant ID"
-									placeholder="可选租户 GUID"
-									value={azureTenantId}
-									onValueChange={setAzureTenantId}
-									className="mono-input"
-								/>
-							</Row>
-							<Row label="流式与校准模型" hint="会中 Realtime WS + 会后 2.5 说话人分离">
-								<Input
-									size="md"
-									aria-label="Streaming Deployment"
-									value={streamingDeployment}
-									onValueChange={setStreamingDeployment}
-									className="mono-input"
-								/>
-								<Input
-									size="md"
-									aria-label="Fast Model"
-									value={fastModel}
-									onValueChange={setFastModel}
-									className="mono-input"
-								/>
-								<TestButton target="stt" onTest={onTestConnection} notify={notify} />
-							</Row>
-						</section>
+									<Separator />
 
-						<section id="set-translation" className="set-group">
-							<h3>翻译</h3>
-							<Row label="新会议默认开启" hint="默认关闭，会中可在顶部栏随时切换">
-								<Switch
-									aria-label="默认开启翻译"
-									checked={transEnabled}
-									onCheckedChange={setTransEnabled}
-								/>
-							</Row>
-							<Row label="目标语言">
-								<FieldSelect
-									aria-label="目标语言"
-									size="md"
-									value={transLang}
-									onValueChange={(v) => setTransLang(v as TranslationSettings['targetLang'])}
-									items={[
-										{ value: 'zh', label: '简体中文' },
-										{ value: 'en', label: 'English' },
-										{ value: 'ja', label: '日本語' },
-									]}
-								/>
-							</Row>
-							<Row label="翻译范围">
-								<RadioGroup
-									aria-label="翻译范围"
-									orientation="horizontal"
-									value={transScope}
-									onValueChange={(v) => setTransScope(v as TranslationSettings['scope'])}
-									items={[
-										{ value: 'remote', label: '仅远端' },
-										{ value: 'all', label: '全部' },
-										{ value: 'auto', label: '跳过同语种' },
-									]}
-								/>
-							</Row>
-						</section>
-
-						<section id="set-glossary" className="set-group">
-							<h3>热词表</h3>
-							<Row label="glossary.md" hint="点击词条可移除 · 转录热词与术语高亮共用">
-								<div className="terms">
-									{glossary.map((item) => (
-										<button
-											key={item}
-											type="button"
-											className="term-chip"
-											title="移除"
+									<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
+										<div className="space-y-basalt-space-xs">
+											<Text size="md" bold>
+												索引
+											</Text>
+											<Text size="sm" tone="muted" className="tabular-nums">
+												roso.sqlite · FTS5 · {settings?.stats.meetingCount ?? 0} 场会议 ·{' '}
+												{settings?.stats.turnCount ?? 0} 条转录
+											</Text>
+										</div>
+										<Button
+											variant="outline"
 											onClick={() =>
-												void onSaveGlossary(glossary.filter((entry) => entry !== item)).then(() =>
-													notify(`已移除热词「${item}」`),
+												void onRebuildIndex().then((r) =>
+													notify(`已从 Markdown 重建 ${r.rebuiltMeetings} 场会议索引`),
 												)
 											}
 										>
-											{item}
-										</button>
-									))}
-								</div>
-							</Row>
-							<Row label="添加">
-								<form
-									className="inline"
-									onSubmit={(event) => {
-										event.preventDefault()
-										const clean = termDraft.trim()
-										if (clean && !glossary.includes(clean)) {
-											void onSaveGlossary([...glossary, clean]).then(() =>
-												notify(`已添加热词「${clean}」`),
-											)
-										}
-										setTermDraft('')
-									}}
-								>
-									<Input
-										aria-label="新热词"
-										size="md"
-										placeholder="人名或专有名词"
-										value={termDraft}
-										onValueChange={setTermDraft}
-									/>
-									<Button size="md" type="submit" icon={<Plus />} aria-label="添加热词" />
-								</form>
-							</Row>
-						</section>
+											从文件重建
+										</Button>
+									</div>
+								</LayerCard.Body>
+							</LayerCard>
+						</SectionRule>
+					</section>
 
-						<section id="set-plugins" className="set-group">
-							<h3>插件</h3>
-							{plugins.map((plugin) => (
-								<div key={plugin.id} className="plugin-row">
-									<div className="plugin-info">
-										<div className="plugin-name">
-											<b>{plugin.name}</b>
-											<Chip tone="mute">
-												{plugin.runtime.kind === 'stdio'
-													? `stdio · ${plugin.runtime.command}`
-													: 'node · ESM'}
-											</Chip>
-											{plugin.scopes.map((scope) => (
-												<Chip key={scope}>{scope === 'meeting' ? '单场' : '跨会议'}</Chip>
-											))}
+					<section id="set-llm">
+						<SectionRule title="语言模型" hint="Magpie / OpenAI 兼容网关">
+							<LayerCard>
+								<LayerCard.Body className="space-y-basalt-layout">
+									<Field label="Base URL" hint="Magpie / OpenAI 兼容网关">
+										<Input
+											aria-label="Base URL"
+											value={baseUrl}
+											onChange={(e) => setBaseUrl(e.target.value)}
+											className="font-mono"
+										/>
+									</Field>
+
+									<Field label="模型" hint="周期整理、批注修订、Copilot 共享前缀缓存">
+										<Input
+											aria-label="模型"
+											value={model}
+											onChange={(e) => setModel(e.target.value)}
+											className="font-mono"
+										/>
+									</Field>
+
+									<Field label="推理强度">
+										<SegmentControl
+											aria-label="推理强度"
+											value={reasoningEffort}
+											onValueChange={(v) => setReasoningEffort(v as ReasoningEffort)}
+											options={[
+												{ value: 'low', label: '低' },
+												{ value: 'medium', label: '中' },
+												{ value: 'high', label: '高' },
+											]}
+										/>
+									</Field>
+
+									<Separator />
+
+									<Field label="网关凭证" hint="仅返回 hasApiKey，不向前端回传明文">
+										<div className="flex flex-wrap items-center gap-basalt-space-sm">
+											{editingKey ? (
+												<SensitiveInput
+													aria-label="网关凭证"
+													placeholder="输入新的 Bearer Token"
+													revealLabel="显示凭证"
+													hideLabel="隐藏凭证"
+													value={apiKeyDraft}
+													onChange={(e) => setApiKeyDraft(e.target.value)}
+													className="min-w-[200px] flex-1 font-mono"
+												/>
+											) : (
+												<Badge tone={settings?.llm.hasApiKey ? 'success' : 'neutral'}>
+													<KeyRound className="mr-1 size-basalt-icon-sm" />
+													{settings?.llm.hasApiKey ? '已保存 · ••••••••' : '未配置'}
+												</Badge>
+											)}
+											<Button variant="outline" onClick={() => setEditingKey(!editingKey)}>
+												{editingKey ? '取消' : '替换'}
+											</Button>
+											<TestButton target="llm" onTest={onTestConnection} notify={notify} />
 										</div>
-										<p>{plugin.description}</p>
-										<div className="perms">
-											{plugin.permissions.map((permission) => (
-												<code
-													key={permission}
-													className={
-														permission === 'network:external' || permission === 'audio:read'
-															? 'risky'
-															: ''
-													}
-												>
-													{permission}
-												</code>
-											))}
+									</Field>
+								</LayerCard.Body>
+							</LayerCard>
+						</SectionRule>
+					</section>
+
+					<section id="set-stt">
+						<SectionRule title="语音转录" hint="无密钥 Entra ID (az login) 双擎架构">
+							<LayerCard>
+								<LayerCard.Body className="space-y-basalt-layout">
+									<Field label="Provider" hint="无密钥 Entra ID (az login) 双擎架构">
+										<Select
+											value={sttProvider}
+											onValueChange={(v) => setSttProvider(v as 'mai' | 'mock')}
+										>
+											<SelectTrigger aria-label="STT Provider">
+												<SelectValue />
+											</SelectTrigger>
+											<SelectContent>
+												<SelectItem value="mai">
+													Azure AI Foundry · MAI-2-Streaming + MAI-2.5
+												</SelectItem>
+												<SelectItem value="mock">本地模拟引擎 (Mock / 离线自测)</SelectItem>
+											</SelectContent>
+										</Select>
+									</Field>
+
+									<Field label="Resource Host" hint="仅允许 *.services.ai.azure.com 等合法域名">
+										<Input
+											aria-label="Resource Host"
+											placeholder="example.services.ai.azure.com"
+											value={maiHost}
+											onChange={(e) => setMaiHost(e.target.value)}
+											className="font-mono"
+										/>
+									</Field>
+
+									<Field label="Entra Tenant ID" hint="可选 · 透传给 az account get-access-token">
+										<Input
+											aria-label="Entra Tenant ID"
+											placeholder="可选租户 GUID"
+											value={azureTenantId}
+											onChange={(e) => setAzureTenantId(e.target.value)}
+											className="font-mono"
+										/>
+									</Field>
+
+									<Field label="流式与校准模型" hint="会中 Realtime WS + 会后 2.5 说话人分离">
+										<div className="flex flex-wrap items-center gap-basalt-space-sm">
+											<Input
+												aria-label="Streaming Deployment"
+												value={streamingDeployment}
+												onChange={(e) => setStreamingDeployment(e.target.value)}
+												className="min-w-[160px] flex-1 font-mono"
+											/>
+											<Input
+												aria-label="Fast Model"
+												value={fastModel}
+												onChange={(e) => setFastModel(e.target.value)}
+												className="min-w-[160px] flex-1 font-mono"
+											/>
+											<TestButton target="stt" onTest={onTestConnection} notify={notify} />
+										</div>
+									</Field>
+								</LayerCard.Body>
+							</LayerCard>
+						</SectionRule>
+					</section>
+
+					<section id="set-translation">
+						<SectionRule title="翻译" hint="实时翻译默认关闭，支持会中随时切换">
+							<LayerCard>
+								<LayerCard.Body className="space-y-basalt-layout">
+									<div className="flex items-center justify-between gap-basalt-space-lg">
+										<div className="space-y-basalt-space-xs">
+											<Text size="md" bold>
+												新会议默认开启
+											</Text>
+											<Text size="sm" tone="muted">
+												默认关闭，会中可在顶部栏随时切换
+											</Text>
+										</div>
+										<Switch
+											aria-label="默认开启翻译"
+											checked={transEnabled}
+											onCheckedChange={setTransEnabled}
+										/>
+									</div>
+
+									<Separator />
+
+									<Field label="目标语言">
+										<Select
+											value={transLang}
+											onValueChange={(v) => setTransLang(v as TranslationSettings['targetLang'])}
+										>
+											<SelectTrigger aria-label="目标语言" className="max-w-xs">
+												<SelectValue />
+											</SelectTrigger>
+											<SelectContent>
+												<SelectItem value="zh">简体中文</SelectItem>
+												<SelectItem value="en">English</SelectItem>
+												<SelectItem value="ja">日本語</SelectItem>
+											</SelectContent>
+										</Select>
+									</Field>
+
+									<Field label="翻译范围">
+										<RadioGroup
+											aria-label="翻译范围"
+											value={transScope}
+											onValueChange={(v) => setTransScope(v as TranslationSettings['scope'])}
+											className="flex flex-wrap items-center gap-basalt-space-lg"
+										>
+											<div className="flex items-center gap-basalt-space-xs">
+												<Radio value="remote" id="trans-scope-remote" />
+												<Label htmlFor="trans-scope-remote">仅远端</Label>
+											</div>
+											<div className="flex items-center gap-basalt-space-xs">
+												<Radio value="all" id="trans-scope-all" />
+												<Label htmlFor="trans-scope-all">全部</Label>
+											</div>
+											<div className="flex items-center gap-basalt-space-xs">
+												<Radio value="auto" id="trans-scope-auto" />
+												<Label htmlFor="trans-scope-auto">跳过同语种</Label>
+											</div>
+										</RadioGroup>
+									</Field>
+								</LayerCard.Body>
+							</LayerCard>
+						</SectionRule>
+					</section>
+
+					<section id="set-glossary">
+						<SectionRule title="热词表" hint="点击关闭图标可移除 · 转录热词与术语高亮共用">
+							<LayerCard>
+								<LayerCard.Body className="space-y-basalt-layout">
+									<div className="space-y-basalt-space-sm">
+										<Text size="md" bold>
+											glossary.md
+										</Text>
+										<div className="flex flex-wrap gap-basalt-space-xs">
+											{glossary.length === 0 ? (
+												<Text size="sm" tone="muted">
+													暂无热词
+												</Text>
+											) : (
+												glossary.map((item) => (
+													<Badge
+														key={item}
+														tone="info"
+														dismissLabel={`移除热词 ${item}`}
+														onDismiss={() =>
+															void onSaveGlossary(glossary.filter((entry) => entry !== item)).then(
+																() => notify(`已移除热词「${item}」`),
+															)
+														}
+													>
+														{item}
+													</Badge>
+												))
+											)}
 										</div>
 									</div>
-									<Switch
-										aria-label={`启用 ${plugin.name}`}
-										checked={plugin.enabled}
-										onCheckedChange={(enabled) => {
-											const currentIds = plugins.filter((p) => p.enabled).map((p) => p.id)
-											const nextIds = enabled
-												? [...new Set([...currentIds, plugin.id])]
-												: currentIds.filter((id) => id !== plugin.id)
-											void onSaveSettings({ enabledPlugins: nextIds }).then(() =>
-												notify(`${plugin.name} 已${enabled ? '启用' : '停用'}`),
-											)
-										}}
-									/>
-								</div>
-							))}
-						</section>
 
-						<section id="set-appearance" className="set-group">
-							<h3>外观</h3>
-							<Row label="主题">
-								<SegmentedControl
-									aria-label="主题"
-									size="md"
-									value={theme}
-									onValueChange={(value) => {
-										const next = value as 'light' | 'dark'
-										onThemeChange(next)
-										void onSaveSettings({ theme: next })
-									}}
-									items={[
-										{ value: 'light', label: '浅色' },
-										{ value: 'dark', label: '深色' },
-									]}
-								/>
-							</Row>
-						</section>
-					</div>
+									<Separator />
+
+									<form
+										className="flex items-center gap-basalt-space-sm"
+										onSubmit={(event) => {
+											event.preventDefault()
+											const clean = termDraft.trim()
+											if (clean && !glossary.includes(clean)) {
+												void onSaveGlossary([...glossary, clean]).then(() =>
+													notify(`已添加热词「${clean}」`),
+												)
+											}
+											setTermDraft('')
+										}}
+									>
+										<Input
+											aria-label="新热词"
+											placeholder="人名或专有名词"
+											value={termDraft}
+											onChange={(e) => setTermDraft(e.target.value)}
+											className="max-w-sm min-w-[180px] flex-1"
+										/>
+										<Button type="submit" size="icon" icon={<Plus />} aria-label="添加热词" />
+									</form>
+								</LayerCard.Body>
+							</LayerCard>
+						</SectionRule>
+					</section>
+
+					<section id="set-plugins">
+						<SectionRule title="插件" hint="沙盒插件清单与最小权限声明">
+							<LayerCard>
+								<LayerCard.Body className="space-y-basalt-space-md">
+									{plugins.map((plugin) => (
+										<LayerCard
+											key={plugin.id}
+											padding="sm"
+											className="flex items-start justify-between gap-basalt-space-lg"
+										>
+											<div className="min-w-0 flex-1 space-y-basalt-space-sm">
+												<div className="flex flex-wrap items-center gap-basalt-space-xs">
+													<Text bold>{plugin.name}</Text>
+													<Badge tone="neutral">
+														{plugin.runtime.kind === 'stdio'
+															? `stdio · ${plugin.runtime.command}`
+															: 'node · ESM'}
+													</Badge>
+													{plugin.scopes.map((scope) => (
+														<Badge key={scope} tone="info">
+															{scope === 'meeting' ? '单场' : '跨会议'}
+														</Badge>
+													))}
+												</div>
+												<Text size="sm" tone="muted">
+													{plugin.description}
+												</Text>
+												<div className="flex flex-wrap gap-basalt-space-xs">
+													{plugin.permissions.map((permission) => (
+														<Code
+															key={permission}
+															className={
+																permission === 'network:external' || permission === 'audio:read'
+																	? 'text-basalt-danger-solid'
+																	: undefined
+															}
+														>
+															{permission}
+														</Code>
+													))}
+												</div>
+											</div>
+											<Switch
+												aria-label={`启用 ${plugin.name}`}
+												checked={plugin.enabled}
+												onCheckedChange={(enabled) => {
+													const currentIds = plugins.filter((p) => p.enabled).map((p) => p.id)
+													const nextIds = enabled
+														? [...new Set([...currentIds, plugin.id])]
+														: currentIds.filter((id) => id !== plugin.id)
+													void onSaveSettings({ enabledPlugins: nextIds }).then(() =>
+														notify(`${plugin.name} 已${enabled ? '启用' : '停用'}`),
+													)
+												}}
+											/>
+										</LayerCard>
+									))}
+								</LayerCard.Body>
+							</LayerCard>
+						</SectionRule>
+					</section>
+
+					<section id="set-appearance">
+						<SectionRule title="外观" hint="明暗主题与默认界面模式">
+							<LayerCard>
+								<LayerCard.Body>
+									<Field label="主题">
+										<SegmentControl
+											aria-label="主题"
+											value={theme}
+											onValueChange={(value) => {
+												const next = value as 'light' | 'dark'
+												onThemeChange(next)
+												void onSaveSettings({ theme: next })
+											}}
+											options={[
+												{ value: 'light', label: '浅色' },
+												{ value: 'dark', label: '深色' },
+											]}
+										/>
+									</Field>
+								</LayerCard.Body>
+							</LayerCard>
+						</SectionRule>
+					</section>
 				</div>
-			</Panel>
+
+				<aside className="sticky top-0 hidden xl:block">
+					<TableOfContents title="设置分区">
+						{SECTIONS.map((section) => (
+							<TableOfContentsItem key={section.id} href={`#set-${section.id}`}>
+								{section.label}
+							</TableOfContentsItem>
+						))}
+					</TableOfContents>
+				</aside>
+			</div>
 		</div>
 	)
 }

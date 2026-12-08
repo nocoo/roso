@@ -4,7 +4,7 @@
 
 ## 这是什么
 
-`roso` 是一款运行在个人电脑上的本地优先（Local-First）会议智能基座，采用 **`apps/macos`（macOS 原生双轨音频助手）与 `apps/web`（本地常驻 Node/SQLite Daemon + Glissé/React 网页 + `roso` CLI）** 独立解耦的 Monorepo 架构：
+`roso` 是一款运行在个人电脑上的本地优先（Local-First）会议智能基座，采用 **`apps/macos`（macOS 原生双轨音频助手）与 `apps/web`（本地常驻 Node/SQLite Daemon + `@nocoo/basalt` / React 网页 + `roso` CLI）** 独立解耦的 Monorepo 架构：
 
 - **非侵入常驻收音**：不接入任何会议软件内部 API，由 `apps/macos` 全局采集系统音频与麦克风双轨声音（支持默认输入设备热插拔与 `16 kHz` 重采样）；录制由 Daemon 后台托管，关掉网页也不中断。
 - **双 SQLite 存储 + 用户目录落盘**：Web 设置页可视化管理配置并存入 `~/.roso/app.sqlite`（`0600` 权限，`.env` 仅作初始默认值）；会议状态与 FTS5 全文检索索引存入 `<Workspace>/.roso/roso.sqlite`，同时将音频（`audio/mic.wav`、`audio/remote.wav`）、Markdown（`context.md`、`transcript.md`、`workspace.md`、`notes.md`）与插件产物落盘在用户文件夹。
@@ -60,7 +60,7 @@ pnpm run verify:replay -- --mock       # 端到端双轨音频回放自测（传
 
 ## 技术栈
 
-- **Web 与 Daemon（`apps/web`）**：TypeScript 7、Vite 8、React 19、`glisse`、`lucide-react`、Node.js 26 原生 `node:sqlite`（FTS5）、`zod`、`ws`
+- **Web 与 Daemon（`apps/web`）**：TypeScript 7、Vite 8、React 19、`@nocoo/basalt`、Tailwind CSS v4、Node.js 26 原生 `node:sqlite`（FTS5）、`zod`、`ws`
 - **默认接入模型**：Azure AI Foundry 无密钥双擎（`MAI-Transcribe-2-Streaming` 实时流 + `MAI-Transcribe-2.5` 高精快转与说话人分离，经 Entra ID / `az` 认证）、Magpie `group/workflow`（LLM）
 - **macOS 音频助手（`apps/macos`）**：Go 1.27（纯标准库 RFC 6455 WebSocket 桥接与重采样）+ Swift 6 `ScreenCaptureKit` & `CoreAudio`
 - **内置插件与工程质量**：Python 3 标准库 OOXML `.pptx` 插件、Node ESM 周报插件、Biome、Playwright、System1 `base-ci` 12 槽位
@@ -71,7 +71,6 @@ pnpm run verify:replay -- --mock       # 端到端双轨音频回放自测（传
 - [02 · 音频采集、MAI 实时转录与 AI Workspace 编排](docs/02-audio-and-ai-pipeline.md)
 - [03 · 质量门禁、`base-ci` 槽位与自举评测体系](docs/03-quality-and-self-eval.md)
 - [04 · 插件化基座、多语言运行时与跨会议协议](docs/04-plugin-system.md)
-- [交互设计稿](docs/design/index.html)（单文件静态 HTML，源码 `docs/design/src`，`pnpm run design:build` 重新生成）
 - [English Documentation](docs/README.en.md)
 - [AGENTS.md](AGENTS.md) · [apps/macos/AGENTS.md](apps/macos/AGENTS.md) · [Retrospective.md](Retrospective.md)
 

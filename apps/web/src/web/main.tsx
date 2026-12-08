@@ -1,4 +1,6 @@
 import './styles.css'
+import { LinkProvider, ThemeProvider, Toaster, TooltipProvider } from '@nocoo/basalt'
+import { AccentProvider } from '@nocoo/basalt/providers/accent'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { App } from './views/App.tsx'
@@ -7,7 +9,16 @@ const rootEl = document.getElementById('root')
 if (rootEl) {
 	createRoot(rootEl).render(
 		<StrictMode>
-			<App />
+			<ThemeProvider>
+				<AccentProvider defaultAccent="primary">
+					<LinkProvider>
+						<TooltipProvider>
+							<App />
+							<Toaster />
+						</TooltipProvider>
+					</LinkProvider>
+				</AccentProvider>
+			</ThemeProvider>
 		</StrictMode>,
 	)
 }

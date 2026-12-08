@@ -1,16 +1,33 @@
 import {
+	Badge,
 	Button,
 	Dialog,
-	Glass,
+	DialogContent,
+	DialogDescription,
+	DialogFooter,
+	DialogHeader,
+	DialogTitle,
 	Input,
-	SegmentedControl,
+	Label,
+	LayerCard,
+	SegmentControl,
 	Spinner,
-	Toolbar,
-	ToolbarTitle,
-} from 'glisse'
+	Switch,
+	Text,
+} from '@nocoo/basalt'
+import { Banner } from '@nocoo/basalt/components/banner'
+import { Code } from '@nocoo/basalt/components/code'
+import { Empty } from '@nocoo/basalt/components/empty'
+import { PageHeader } from '@nocoo/basalt/components/page-header'
+import {
+	Select,
+	SelectContent,
+	SelectItem,
+	SelectTrigger,
+	SelectValue,
+} from '@nocoo/basalt/components/select'
 import {
 	ArrowUp,
-	ChevronDown,
 	CornerDownRight,
 	Languages,
 	MessageSquarePlus,
@@ -18,10 +35,11 @@ import {
 	Pause,
 	Play,
 	Plus,
+	Radio,
 	Sparkles,
 	Square,
 	Volume2,
-} from 'lucide-react'
+} from '@nocoo/basalt/icons'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type {
 	MeetingDetail,
@@ -30,10 +48,8 @@ import type {
 	UserAnnotation,
 } from '../../shared/types.ts'
 import {
-	Chip,
-	Meter,
+	AudioLevelMeter,
 	NoteComposer,
-	Panel,
 	speakerTone,
 	useSelectionComposer,
 } from '../components/ui.tsx'
@@ -138,14 +154,19 @@ export function LiveView({
 
 	if (!meeting || !isLiveOrPaused) {
 		return (
-			<div className="stage-empty">
-				<Glass variant="regular" className="empty-card">
-					<h2>当前没有进行中的会议</h2>
-					<p>开始一场会议后，Daemon 会在后台托管录制与转录，关掉网页也不会中断。</p>
-					<Button variant="filled" icon={<Plus />} onClick={() => onOpenView('meetings')}>
-						去会议库新建
-					</Button>
-				</Glass>
+			<div className="flex flex-1 items-center justify-center">
+				<LayerCard className="max-w-md">
+					<Empty
+						icon={<Radio />}
+						title="当前没有进行中的会议"
+						description="开始一场会议后，Daemon 会在后台托管录制与转录，关掉网页也不会中断。"
+						action={
+							<Button icon={<Plus />} onClick={() => onOpenView('meetings')}>
+								去会议库新建
+							</Button>
+						}
+					/>
+				</LayerCard>
 			</div>
 		)
 	}
@@ -174,141 +195,146 @@ export function LiveView({
 	}
 
 	return (
-		<div className="live">
-			<Toolbar
-				aria-label="会议控制"
-				className="live-bar"
-				items={[
-					<Glass key="rec" className={`bar-capsule rec ${paused ? 'paused' : ''}`}>
-						<span className="rec-dot" />
-						<span className="rec-label">{paused ? '已暂停' : '录制中'}</span>
-						<span className="rec-time">{formatDurationClock(liveSec)}</span>
-					</Glass>,
-					<ToolbarTitle
-						key="title"
-						title={meeting.title}
-						subtitle={
-							meeting.parentTitle
-								? `${meeting.scene} · 关联 ${meeting.parentTitle}`
-								: `${meeting.scene} · ${meeting.mode === 'dual' ? '双轨录制' : '纯麦录制'}`
-						}
-					/>,
-					'spacer',
-					<Glass key="audio" className="bar-capsule audio">
-						<span className="track" title="我 · 麦克风">
-							<Mic strokeWidth={1.75} />
-							<Meter active={!paused && audioLevels.mic >= 0} bars={6} label="麦克风电平" />
+		<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
+			<PageHeader
+				title={meeting.title}
+				description={
+					meeting.parentTitle
+						? `${meeting.scene} · 关联 ${meeting.parentTitle} · ${meeting.mode === 'dual' ? '双轨录制' : '纯麦录制'}`
+						: `${meeting.scene} · ${meeting.mode === 'dual' ? '双轨录制' : '纯麦录制'}`
+				}
+				filters={
+					<>
+						<Badge tone={paused ? 'warning' : 'danger'} dot className="font-mono tabular-nums">
+							{paused ? '已暂停' : '录制中'} · {formatDurationClock(liveSec)}
+						</Badge>
+						<span
+							className="inline-flex items-center gap-basalt-space-xs text-basalt-sm text-basalt-muted-foreground"
+							title="我 · 麦克风"
+						>
+							<Mic className="size-basalt-icon-sm" />
+							<AudioLevelMeter
+								active={!paused && audioLevels.mic >= 0}
+								bars={6}
+								label="麦克风电平"
+							/>
 						</span>
 						{meeting.mode === 'dual' ? (
-							<>
-								<i className="bar-sep" />
-								<span className="track" title="远端 · 系统音频">
-									<Volume2 strokeWidth={1.75} />
-									<Meter
-										active={!paused && audioLevels.remote >= 0}
-										bars={6}
-										label="系统音频电平"
-									/>
-								</span>
-							</>
+							<span
+								className="inline-flex items-center gap-basalt-space-xs text-basalt-sm text-basalt-muted-foreground"
+								title="远端 · 系统音频"
+							>
+								<Volume2 className="size-basalt-icon-sm" />
+								<AudioLevelMeter
+									active={!paused && audioLevels.remote >= 0}
+									bars={6}
+									label="系统音频电平"
+								/>
+							</span>
 						) : null}
-					</Glass>,
-					<Glass key="tr" className={`bar-capsule translate ${translate ? 'on' : ''}`}>
-						<button
-							type="button"
-							role="switch"
-							aria-checked={translate}
-							className="tr-toggle"
-							title={translate ? '关闭实时翻译' : '开启实时翻译'}
-							onClick={() => void onUpdateTranslation(meeting.id, { enabled: !translate })}
-						>
-							<Languages strokeWidth={1.75} />
-							<span>{translate ? '翻译中' : '翻译'}</span>
-						</button>
+					</>
+				}
+				actions={
+					<>
+						<div className="flex items-center gap-basalt-space-xs">
+							<Languages className="size-basalt-icon-sm text-basalt-muted-foreground" />
+							<Label htmlFor="live-translate">{translate ? '翻译中' : '翻译'}</Label>
+							<Switch
+								id="live-translate"
+								size="sm"
+								aria-label="实时翻译"
+								checked={translate}
+								onCheckedChange={() =>
+									void onUpdateTranslation(meeting.id, { enabled: !translate })
+								}
+							/>
+						</div>
+
 						{translate ? (
-							<>
-								<i className="bar-sep" />
-								<label className="tr-lang">
-									<span>{LANGUAGES.find((item) => item.value === targetLang)?.label}</span>
-									<ChevronDown strokeWidth={2} />
-									<select
-										aria-label="目标语言"
-										value={targetLang}
-										onChange={(event) =>
-											void onUpdateTranslation(meeting.id, {
-												targetLang: event.target.value as TranslationSettings['targetLang'],
-											})
-										}
-									>
-										{LANGUAGES.map((item) => (
-											<option key={item.value} value={item.value}>
-												{item.label}
-											</option>
-										))}
-									</select>
-								</label>
-							</>
+							<Select
+								value={targetLang}
+								onValueChange={(v) =>
+									void onUpdateTranslation(meeting.id, {
+										targetLang: v as TranslationSettings['targetLang'],
+									})
+								}
+							>
+								<SelectTrigger size="sm" aria-label="目标语言" className="w-[116px]">
+									<SelectValue />
+								</SelectTrigger>
+								<SelectContent>
+									{LANGUAGES.map((item) => (
+										<SelectItem key={item.value} value={item.value}>
+											{item.label}
+										</SelectItem>
+									))}
+								</SelectContent>
+							</Select>
 						) : null}
-					</Glass>,
-					<Button
-						key="pause"
-						icon={paused ? <Play /> : <Pause />}
-						onClick={() => void onPauseOrResume(meeting.id, meeting.status)}
-					>
-						{paused ? '继续' : '暂停'}
-					</Button>,
-					<Button
-						key="end"
-						tint="oklch(0.6 0.21 22)"
-						icon={<Square />}
-						loading={busyAction}
-						onClick={() => setConfirmEnd(true)}
-					>
-						结束
-					</Button>,
-				]}
+
+						<Button
+							variant="outline"
+							icon={paused ? <Play /> : <Pause />}
+							onClick={() => void onPauseOrResume(meeting.id, meeting.status)}
+						>
+							{paused ? '继续' : '暂停'}
+						</Button>
+						<Button
+							variant="destructive"
+							icon={<Square />}
+							loading={busyAction}
+							onClick={() => setConfirmEnd(true)}
+						>
+							结束
+						</Button>
+					</>
+				}
 			/>
 
-			<div className="live-grid">
-				<Panel
-					className="transcript-panel"
-					title="实时转录"
-					meta={`Roso · ${meeting.mode === 'dual' ? '双轨' : '纯麦'}`}
-				>
-					<TranscriptList
-						turns={meeting.turns}
-						interimTurns={interimTurns}
-						interimChunksByTrack={interimChunksByTrack}
-						recentCommittedTurnIds={recentCommittedTurnIds}
-						translate={translate}
-						focus={aiStatus.focusId ?? null}
-						paused={paused}
-						glossary={glossary}
-						onMouseUp={composer.onMouseUp}
-						onQuickNote={(turnId, quote, el) =>
-							composer.openFor({ scope: 'transcript', targetId: turnId, quote }, el)
-						}
-					/>
-				</Panel>
+			<div className="grid gap-basalt-layout md:min-h-0 md:flex-1 lg:grid-cols-[minmax(260px,1fr)_minmax(340px,1.35fr)_minmax(260px,0.95fr)]">
+				<LayerCard className="md:min-h-0">
+					<LayerCard.Header divided>
+						<LayerCard.Title>实时转录</LayerCard.Title>
+						<Badge tone="neutral">{`Roso · ${meeting.mode === 'dual' ? '双轨' : '纯麦'}`}</Badge>
+					</LayerCard.Header>
+					<LayerCard.Body className="flex flex-col md:min-h-0 md:flex-1">
+						<TranscriptList
+							turns={meeting.turns}
+							interimTurns={interimTurns}
+							interimChunksByTrack={interimChunksByTrack}
+							recentCommittedTurnIds={recentCommittedTurnIds}
+							translate={translate}
+							focus={aiStatus.focusId ?? null}
+							paused={paused}
+							glossary={glossary}
+							onMouseUp={composer.onMouseUp}
+							onQuickNote={(turnId, quote, el) =>
+								composer.openFor({ scope: 'transcript', targetId: turnId, quote }, el)
+							}
+						/>
+					</LayerCard.Body>
+				</LayerCard>
 
-				<Panel
-					className="workspace-panel"
-					title="Live Workspace"
-					meta="workspace.md · AI 单写者"
-					actions={
-						<span className={`ai-status ${aiStatus.busy ? 'busy' : ''}`}>
-							{aiStatus.busy ? <Spinner size="sm" /> : <Sparkles strokeWidth={1.75} />}
-							<span>
-								{aiStatus.busy
-									? aiStatus.label
-									: paused
-										? '已暂停整理'
-										: aiStatus.label || '监听中'}
-							</span>
-						</span>
-					}
-				>
-					<div className="scroll workspace-scroll" role="document" onMouseUp={composer.onMouseUp}>
+				<LayerCard className="md:min-h-0">
+					<LayerCard.Header divided>
+						<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+							<LayerCard.Title>Live Workspace</LayerCard.Title>
+							<LayerCard.Description>workspace.md · AI 单写者</LayerCard.Description>
+						</div>
+						<Badge tone={aiStatus.busy ? 'info' : 'neutral'}>
+							{aiStatus.busy ? (
+								<Spinner size="sm" className="mr-1" />
+							) : (
+								<Sparkles className="mr-1 size-basalt-icon-sm" />
+							)}
+							{aiStatus.busy ? aiStatus.label : paused ? '已暂停整理' : aiStatus.label || '监听中'}
+						</Badge>
+					</LayerCard.Header>
+					<LayerCard.Body
+						className="md:min-h-0 md:flex-1 md:overflow-y-auto"
+						role="document"
+						onMouseUp={composer.onMouseUp}
+					>
 						<WorkspaceDoc
 							nodes={meeting.workspace.timelineNodes}
 							summary={meeting.workspace.executiveSummary}
@@ -319,24 +345,21 @@ export function LiveView({
 								composer.openFor({ scope: 'workspace', targetId, quote }, element)
 							}
 						/>
-					</div>
-				</Panel>
+					</LayerCard.Body>
+				</LayerCard>
 
-				<Panel
-					className="rail-panel"
-					title={
-						<SegmentedControl
+				<LayerCard className="md:min-h-0">
+					<LayerCard.Header divided>
+						<SegmentControl
 							aria-label="辅助面板"
-							size="sm"
 							value={rail}
 							onValueChange={(value) => setRail(value as 'notes' | 'copilot')}
-							items={[
+							options={[
 								{ value: 'notes', label: pendingCount ? `批注 · ${pendingCount}` : '批注' },
 								{ value: 'copilot', label: 'Copilot' },
 							]}
 						/>
-					}
-				>
+					</LayerCard.Header>
 					{rail === 'notes' ? (
 						<NotesRail
 							annotations={meeting.annotations}
@@ -375,7 +398,7 @@ export function LiveView({
 							}}
 						/>
 					)}
-				</Panel>
+				</LayerCard>
 			</div>
 
 			{composer.target ? (
@@ -386,27 +409,21 @@ export function LiveView({
 				/>
 			) : null}
 
-			<Dialog
-				open={confirmEnd}
-				onOpenChange={setConfirmEnd}
-				title="结束这场会议？"
-				description="选择「结束并成稿」将封口双轨音频、生成终版 notes.md 并自动定稿会议标题；也可以选择「放弃录制」，直接丢弃本次录音与记录。"
-				actions={
-					<>
-						<Button
-							variant="filled"
-							loading={busyAction}
-							onClick={() => {
-								setConfirmEnd(false)
-								void onEnd(meeting.id).then(() => {
-									notify('会议已结束 · 音频已封存，notes.md 与终版标题已生成')
-								})
-							}}
-						>
-							结束并成稿
+			<Dialog open={confirmEnd} onOpenChange={setConfirmEnd}>
+				<DialogContent size="sm" showCloseButton={false}>
+					<DialogHeader>
+						<DialogTitle>结束这场会议？</DialogTitle>
+						<DialogDescription>
+							选择「结束并成稿」将封口双轨音频、生成终版 notes.md
+							并自动定稿会议标题；也可以选择「放弃录制」，直接丢弃本次录音与记录。
+						</DialogDescription>
+					</DialogHeader>
+					<DialogFooter className="flex-wrap gap-basalt-space-sm">
+						<Button variant="outline" onClick={() => setConfirmEnd(false)}>
+							继续开会
 						</Button>
 						<Button
-							destructive
+							variant="destructive"
 							loading={busyAction}
 							onClick={() => {
 								setConfirmEnd(false)
@@ -417,10 +434,20 @@ export function LiveView({
 						>
 							放弃录制
 						</Button>
-						<Button onClick={() => setConfirmEnd(false)}>继续开会</Button>
-					</>
-				}
-			/>
+						<Button
+							loading={busyAction}
+							onClick={() => {
+								setConfirmEnd(false)
+								void onEnd(meeting.id).then(() => {
+									notify('会议已结束 · 音频已封存，notes.md 与终版标题已生成')
+								})
+							}}
+						>
+							结束并成稿
+						</Button>
+					</DialogFooter>
+				</DialogContent>
+			</Dialog>
 		</div>
 	)
 }
@@ -472,7 +499,7 @@ function TranscriptList({
 	return (
 		<div
 			ref={ref}
-			className="scroll transcript"
+			className="min-h-0 flex-1 space-y-basalt-space-sm overflow-y-auto"
 			role="document"
 			onMouseUp={onMouseUp}
 			onScroll={(event) => {
@@ -481,76 +508,104 @@ function TranscriptList({
 			}}
 		>
 			{turns.length === 0 && interimTurns.length === 0 ? (
-				<p className="list-empty">正在监听音频输入，说话后将实时呈现双轨逐字稿…</p>
+				<Empty
+					icon={<Mic />}
+					title="等待音频输入"
+					description="说话后将实时呈现双轨逐字稿…"
+					size="sm"
+				/>
 			) : null}
-			{turns.map((turn) => (
-				<article
-					key={turn.id}
-					className={`turn ${speakerTone(turn.track, turn.speaker)} ${focus === turn.id ? 'flash' : ''} ${recentCommittedSet.has(turn.id) ? 'just-committed' : ''}`}
-					data-target={`transcript:${turn.id}`}
-				>
-					<header>
-						<span className="speaker">{turn.speaker}</span>
-						<span className="mono">{turn.at}</span>
-					</header>
-					<p>
-						{glossaryRegex
-							? turn.text.split(glossaryRegex).map((part, idx) =>
-									glossarySet.has(part) ? (
-										<mark key={`${part}-${String(idx)}`} className="term">
-											{part}
-										</mark>
-									) : (
-										part
-									),
-								)
-							: turn.text}
-					</p>
-					{translate && turn.translation ? <p className="translation">{turn.translation}</p> : null}
-					<button
-						type="button"
-						className="block-note"
-						aria-label={`批注 ${turn.id}`}
-						title="写 Note"
-						onClick={(e) => onQuickNote(turn.id, turn.text.slice(0, 60), e.currentTarget)}
+
+			{turns.map((turn) => {
+				const tone = speakerTone(turn.track, turn.speaker)
+				return (
+					<LayerCard
+						key={turn.id}
+						padding="sm"
+						className={`space-y-basalt-space-xs ${focus === turn.id ? 'roso-flash' : ''} ${recentCommittedSet.has(turn.id) ? 'roso-just-committed' : ''}`}
+						data-target={`transcript:${turn.id}`}
 					>
-						<MessageSquarePlus strokeWidth={1.75} />
-					</button>
-				</article>
-			))}
+						<div className="flex items-center justify-between gap-basalt-space-sm">
+							<div className="flex items-center gap-basalt-space-sm">
+								<Badge tone={tone === 'me' ? 'info' : tone === 'remote-b' ? 'warning' : 'success'}>
+									{turn.speaker}
+								</Badge>
+								<span className="font-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+									{turn.at}
+								</span>
+							</div>
+							<Button
+								variant="ghost"
+								size="icon-sm"
+								icon={<MessageSquarePlus />}
+								aria-label={`批注 ${turn.id}`}
+								title="写 Note"
+								onClick={(e) => onQuickNote(turn.id, turn.text.slice(0, 60), e.currentTarget)}
+							/>
+						</div>
+						<p className="m-0 text-basalt-md leading-basalt-relaxed text-basalt-foreground">
+							{glossaryRegex
+								? turn.text.split(glossaryRegex).map((part, idx) =>
+										glossarySet.has(part) ? (
+											<mark
+												key={`${part}-${String(idx)}`}
+												className="rounded-basalt-sm bg-basalt-warning-tint px-1 text-basalt-foreground"
+											>
+												{part}
+											</mark>
+										) : (
+											part
+										),
+									)
+								: turn.text}
+						</p>
+						{translate && turn.translation ? (
+							<p className="m-0 text-basalt-sm text-basalt-muted-foreground">{turn.translation}</p>
+						) : null}
+					</LayerCard>
+				)
+			})}
+
 			{interimTurns.map((interim) => {
 				const chunks = interimChunksByTrack[interim.track] ?? []
 				const hypothesis = interim.hypothesisText ?? ''
 				const hasSplit = chunks.length > 0 || hypothesis.length > 0
+				const tone = speakerTone(interim.track, interim.speaker)
 				return (
-					<article
-						key={interim.id}
-						className={`turn interim ${speakerTone(interim.track, interim.speaker)}`}
-					>
-						<header>
-							<span className="speaker">{interim.speaker}</span>
-							<span className="live-badge mono">实时 · {interim.at}</span>
-						</header>
-						<p>
+					<LayerCard key={interim.id} padding="sm" outlined className="space-y-basalt-space-xs">
+						<div className="flex items-center justify-between gap-basalt-space-sm">
+							<Badge tone={tone === 'me' ? 'info' : tone === 'remote-b' ? 'warning' : 'success'}>
+								{interim.speaker}
+							</Badge>
+							<Badge tone="danger" dot className="font-mono tabular-nums">
+								实时 · {interim.at}
+							</Badge>
+						</div>
+						<p className="m-0 text-basalt-md leading-basalt-relaxed text-basalt-foreground">
 							{hasSplit ? (
 								<>
 									{chunks.map((chunk) => (
-										<span key={chunk.id} className="stream-chunk">
+										<span key={chunk.id} className="roso-stream-chunk">
 											{chunk.text}
 										</span>
 									))}
-									{hypothesis ? <span className="stream-hypothesis">{hypothesis}</span> : null}
+									{hypothesis ? <span className="roso-stream-hypothesis">{hypothesis}</span> : null}
 								</>
 							) : (
 								interim.text
 							)}
-							<span className="caret" />
+							<span className="roso-caret" />
 						</p>
-					</article>
+					</LayerCard>
 				)
 			})}
+
 			{paused ? (
-				<div className="paused-note">已暂停 · 音频推流已挂起，继续后追加到同一 WAV</div>
+				<Banner
+					tone="warning"
+					size="sm"
+					description="已暂停 · 音频推流已挂起，继续后追加到同一 WAV"
+				/>
 			) : null}
 		</div>
 	)
@@ -572,55 +627,66 @@ function NotesRail({
 	onTry: () => void
 }) {
 	return (
-		<div className="scroll rail">
+		<LayerCard.Body className="space-y-basalt-space-md md:min-h-0 md:flex-1 md:overflow-y-auto">
 			{annotations.length === 0 ? (
-				<div className="rail-empty">
-					<MessageSquarePlus strokeWidth={1.5} />
-					<h3>划选文字，写一句 Note</h3>
-					<p>
-						在转录或 Workspace 中选中任意文字，或点块右上角的批注按钮。AI
-						会插队执行修订，你只负责阅读。
-					</p>
-					<Button size="sm" onClick={onTry}>
-						写第一条批注
-					</Button>
-				</div>
+				<Empty
+					size="sm"
+					icon={<MessageSquarePlus />}
+					title="划选文字，写一句 Note"
+					description="在转录或 Workspace 中选中任意文字，或点块右上角的批注按钮。AI 会插队执行修订，你只负责阅读。"
+					action={
+						<Button size="sm" variant="outline" onClick={onTry}>
+							写第一条批注
+						</Button>
+					}
+				/>
 			) : (
 				annotations.map((item) => (
-					<article key={item.id} className={`note-card ${item.status}`}>
-						<header>
-							<Chip
+					<LayerCard key={item.id} padding="sm" className="space-y-basalt-space-xs">
+						<div className="flex items-center justify-between gap-basalt-space-sm">
+							<Badge
 								tone={
-									item.status === 'applied' ? 'ok' : item.status === 'revising' ? 'accent' : 'mute'
+									item.status === 'applied'
+										? 'success'
+										: item.status === 'revising'
+											? 'info'
+											: 'neutral'
 								}
 							>
-								{item.status === 'revising' ? <Spinner size="sm" /> : null}
+								{item.status === 'revising' ? <Spinner size="sm" className="mr-1" /> : null}
 								{STATUS_TEXT[item.status]}
-							</Chip>
-							<span className="mono">{item.targetId}</span>
-						</header>
-						{item.quote ? <blockquote>{item.quote}</blockquote> : null}
-						<p>{item.note}</p>
-						{item.result ? (
-							<code className="tool-line">
-								<CornerDownRight strokeWidth={1.75} />
-								{item.result}
-							</code>
+							</Badge>
+							<Code>{item.targetId}</Code>
+						</div>
+						{item.quote ? (
+							<blockquote className="m-0 border-l-2 border-basalt-border pl-basalt-space-sm text-basalt-sm text-basalt-muted-foreground">
+								{item.quote}
+							</blockquote>
 						) : null}
-					</article>
+						<Text size="md">{item.note}</Text>
+						{item.result ? (
+							<div className="flex items-center gap-basalt-space-xs pt-0.5 text-basalt-xs font-mono text-basalt-muted-foreground">
+								<CornerDownRight className="size-basalt-icon-sm shrink-0" />
+								<span className="break-all">{item.result}</span>
+							</div>
+						) : null}
+					</LayerCard>
 				))
 			)}
+
 			{glossary.length > 0 ? (
-				<div className="glossary-adds">
-					<span>热词表 ({glossary.length})</span>
+				<LayerCard padding="sm" className="flex flex-wrap items-center gap-basalt-space-xs">
+					<Text size="xs" tone="muted">
+						热词表 ({glossary.length})
+					</Text>
 					{glossary.slice(-5).map((word) => (
-						<Chip key={word} tone="accent">
+						<Badge key={word} tone="info">
 							{word}
-						</Chip>
+						</Badge>
 					))}
-				</div>
+				</LayerCard>
 			) : null}
-		</div>
+		</LayerCard.Body>
 	)
 }
 
@@ -667,67 +733,82 @@ function CopilotRail({
 	}
 
 	return (
-		<div className="copilot">
-			<div ref={ref} className="scroll rail">
-				{messages.length === 0 ? (
-					<div className="rail-empty">
-						<Sparkles strokeWidth={1.5} />
-						<h3>会中随问随答</h3>
-						<p>
-							只读当前 Workspace、转录与 context.md 作答，不会改动文档。需要时一键交给 AI
-							写入时间线。
-						</p>
-					</div>
-				) : (
-					messages.map((message) => (
-						<div key={message.id} className={`bubble ${message.role}`}>
-							<p>{message.text}</p>
-							{message.role === 'ai' ? (
-								<Button size="sm" icon={<Plus />} onClick={() => void onAdd(message.text)}>
-									加入时间线
-								</Button>
-							) : null}
-						</div>
-					))
-				)}
-			</div>
-			<div className="prompt-chips">
-				{QUICK_PROMPTS.map((prompt) => (
-					<button
-						key={prompt}
-						type="button"
-						className="prompt-chip"
-						disabled={asking}
-						onClick={() => void ask(prompt)}
-					>
-						{prompt}
-					</button>
-				))}
-			</div>
-			<form
-				className="copilot-input"
-				onSubmit={(event) => {
-					event.preventDefault()
-					void ask(draft)
-				}}
-			>
-				<Input
-					size="md"
-					aria-label="提问"
-					placeholder="问问这场会…"
-					value={draft}
-					onValueChange={setDraft}
-				/>
-				<Button
-					size="md"
-					variant="filled"
-					type="submit"
-					icon={<ArrowUp />}
-					aria-label="发送"
-					loading={asking}
-					disabled={!draft.trim()}
-				/>
-			</form>
-		</div>
+		<>
+			<LayerCard.Body className="flex flex-col md:min-h-0 md:flex-1">
+				<div ref={ref} className="space-y-basalt-space-md md:min-h-0 md:flex-1 md:overflow-y-auto">
+					{messages.length === 0 ? (
+						<Empty
+							size="sm"
+							icon={<Sparkles />}
+							title="会中随问随答"
+							description="只读当前 Workspace、转录与 context.md 作答，不会改动文档。需要时一键交给 AI 写入时间线。"
+						/>
+					) : (
+						messages.map((message) => (
+							<LayerCard
+								key={message.id}
+								padding="sm"
+								outlined={message.role === 'user'}
+								className="space-y-basalt-space-sm"
+							>
+								<Text size="md" className="leading-basalt-relaxed">
+									{message.text}
+								</Text>
+								{message.role === 'ai' ? (
+									<Button
+										size="sm"
+										variant="outline"
+										icon={<Plus />}
+										onClick={() => void onAdd(message.text)}
+									>
+										加入时间线
+									</Button>
+								) : null}
+							</LayerCard>
+						))
+					)}
+				</div>
+			</LayerCard.Body>
+
+			<LayerCard.Footer className="flex-col items-stretch gap-basalt-space-sm">
+				<div className="flex flex-wrap gap-basalt-space-xs">
+					{QUICK_PROMPTS.map((prompt) => (
+						<Button
+							key={prompt}
+							size="sm"
+							variant="outline"
+							disabled={asking}
+							onClick={() => void ask(prompt)}
+						>
+							{prompt}
+						</Button>
+					))}
+				</div>
+
+				<form
+					className="flex items-center gap-basalt-space-sm"
+					onSubmit={(event) => {
+						event.preventDefault()
+						void ask(draft)
+					}}
+				>
+					<Input
+						aria-label="提问"
+						placeholder="问问这场会…"
+						value={draft}
+						className="min-w-0 flex-1"
+						onChange={(e) => setDraft(e.target.value)}
+					/>
+					<Button
+						type="submit"
+						size="icon"
+						icon={<ArrowUp />}
+						aria-label="发送"
+						loading={asking}
+						disabled={!draft.trim()}
+					/>
+				</form>
+			</LayerCard.Footer>
+		</>
 	)
 }

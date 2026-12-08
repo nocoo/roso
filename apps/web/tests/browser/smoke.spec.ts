@@ -1,32 +1,32 @@
 import { expect, test } from '@playwright/test'
 
-test('completes full Glissé meeting lifecycle: create, live transcript & workspace, selection note, copilot, review PPTX plugin, and settings', async ({
+test('completes full Basalt meeting lifecycle: create, live transcript & workspace, selection note, copilot, review PPTX plugin, and settings', async ({
 	page,
 }) => {
 	await page.goto('/')
 	await expect(page.getByText('Daemon 运行中')).toBeVisible()
-	await expect(page.getByRole('button', { name: '新建会议' })).toBeVisible()
+	await expect(page.getByRole('button', { name: '新建会议' }).first()).toBeVisible()
 
 	// 0a. Open dedicated Tags Management page via sidebar entry and create a candy-colored tag
 	await page.getByRole('button', { name: '标签管理' }).click()
 	await expect(page.getByRole('heading', { name: '新建标签' })).toBeVisible()
 	await page.getByLabel('新标签名称').fill('架构评审')
-	await page.getByRole('button', { name: '糖果色 sky' }).click()
+	await page.getByRole('radio', { name: '晴空蓝' }).click()
 	await page.getByRole('button', { name: '添加标签' }).click()
 	await expect(page.getByText('已创建标签「架构评审」')).toBeVisible()
 	await page.getByRole('button', { name: '会议库' }).click()
 
 	// 0b. Start a meeting with default start-time title, then discard recording via end dialog
-	await page.getByRole('button', { name: '新建会议' }).click()
+	await page.getByRole('button', { name: '新建会议' }).first().click()
 	await page.getByRole('button', { name: '开始录制' }).click()
 	await expect(page.getByText(/\d{4}-\d{2}-\d{2} \d{2}:\d{2} 会议/).first()).toBeVisible()
 	await page.getByRole('button', { name: '结束', exact: true }).click()
 	await page.getByRole('button', { name: '放弃录制' }).click()
 	await expect(page.getByText('已放弃本次录制，未保存音频与纪要')).toBeVisible()
-	await expect(page.getByRole('button', { name: '新建会议' })).toBeVisible()
+	await expect(page.getByRole('button', { name: '新建会议' }).first()).toBeVisible()
 
 	// 1. Create a meeting, create a series inline on the spot, and start recording
-	await page.getByRole('button', { name: '新建会议' }).click()
+	await page.getByRole('button', { name: '新建会议' }).first().click()
 	await page.getByRole('button', { name: '新建系列' }).click()
 	await page.getByLabel('新系列名称').fill('双周架构例会')
 	await page.getByRole('button', { name: '确认创建系列' }).click()
@@ -94,7 +94,7 @@ test('completes full Glissé meeting lifecycle: create, live transcript & worksp
 	await page.getByRole('button', { name: '设置' }).click()
 	await page.getByLabel('新热词').fill('ScreenCaptureKit2')
 	await page.getByRole('button', { name: '添加热词' }).click()
-	await expect(page.getByRole('button', { name: 'ScreenCaptureKit2' })).toBeVisible()
+	await expect(page.getByRole('button', { name: '移除热词 ScreenCaptureKit2' })).toBeVisible()
 	await page.getByRole('button', { name: '保存' }).click()
 	await expect(page.getByText('设置已写入 app.sqlite')).toBeVisible()
 })

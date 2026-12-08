@@ -1,6 +1,6 @@
 # Rosō
 
-Local-first personal meeting intelligence monorepo with two independent apps: `apps/web` (React/Glissé MVVM UI, Node/SQLite daemon, `roso` CLI) and `apps/macos` (Go + Swift `ScreenCaptureKit` audio helper).
+Local-first personal meeting intelligence monorepo with two independent apps: `apps/web` (React + `@nocoo/basalt` Tailwind v4 MVVM UI, Node/SQLite daemon, `roso` CLI) and `apps/macos` (Go + Swift `ScreenCaptureKit` audio helper).
 Docs: [README.md](README.md) · [Architecture](docs/01-architecture.md) · [Audio & AI Pipeline](docs/02-audio-and-ai-pipeline.md) · [Quality & Self-Eval](docs/03-quality-and-self-eval.md) · [Plugin System](docs/04-plugin-system.md) · [Retrospective](Retrospective.md)
 
 ## Commands
@@ -26,12 +26,13 @@ pnpm run eval:pipeline           # Offline deterministic Eval L1-L5 invariants
 ## Invariants
 
 - Always load, open, verify, and share the registered Caddy HTTPS URL `https://roso.dev.hexly.ai` (never `http://localhost:7068` or `http://127.0.0.1:7068`).
-- Keep `apps/macos` (Go + Swift `ScreenCaptureKit`/`CoreAudio`) and `apps/web` (`@roso/web`, TypeScript + Vite + Glissé) independent; share contracts via loopback HTTP/WS only.
+- Keep `apps/macos` (Go + Swift `ScreenCaptureKit`/`CoreAudio`) and `apps/web` (`@roso/web`, TypeScript + Vite + `@nocoo/basalt`) independent; share contracts via loopback HTTP/WS only.
 - Persist Web-configured settings/keys in `~/.roso/app.sqlite` (`0600`; `.env` is seed fallback only) and meeting state in `<Workspace>/.roso/roso.sqlite` + `.md`/`audio/`/`artifacts/`.
 - Keep the workspace UI read-first (AI single-writer): users select text/blocks and submit notes to drive AI tool-call revisions rather than editing raw Markdown concurrently.
 - Keep STT/LLM behind `apps/web/src/server/providers.ts` (Entra/az zero-secret MAI `2-streaming` + `2.5`, Magpie `group/workflow`); default translation off (`enabled: false`).
 - Never target `~/.roso/app.sqlite`, daily vaults, or daily ports from tests; Node tests use `mkdtempSync` and port `0`, and Playwright uses `127.0.0.1:27068` (`ROSO_AI_MOCK=1`).
 - Never build inside `test:e2e` or start a separate dev server before Playwright; `apps/web/scripts/browser-server.ts` serves pre-built `apps/web/dist/`.
+- Follow `system1-design-basalt` (`>= 3.5.1`) for all web UI chrome, matte surface hierarchy, and icons (`@nocoo/basalt/icons`); avoid custom raw controls or hand-written surface colors.
 - Keep API keys, Azure resource hostnames, tenant GUIDs, and personal audio out of Git; run `git diff --check` before committing.
 
 ## Quality & Local Gates

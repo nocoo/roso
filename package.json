@@ -12,7 +12,7 @@
 		"roso": "pnpm --filter @roso/web run roso",
 		"build": "pnpm --filter @roso/web run build",
 		"check": "pnpm run lint && pnpm run typecheck",
-		"typecheck": "pnpm --filter @roso/web run typecheck && pnpm --filter @roso/design run typecheck",
+		"typecheck": "pnpm --filter @roso/web run typecheck",
 		"lint": "biome check --error-on-warnings .",
 		"test": "pnpm --filter @roso/web run test && pnpm run macos:test",
 		"test:unit": "pnpm --filter @roso/web run test:unit",
@@ -23,9 +23,7 @@
 		"macos:test": "cd apps/macos && go test -v ./...",
 		"macos:build": "cd apps/macos && go build ./...",
 		"macos:dev": "cd apps/macos && go run .",
-		"hooks:install": "sh scripts/install-hooks.sh",
-		"design:build": "pnpm --filter @roso/design run build",
-		"design:dev": "pnpm --filter @roso/design run dev"
+		"hooks:install": "sh scripts/install-hooks.sh"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.6.9",

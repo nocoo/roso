@@ -176,7 +176,7 @@ describe('Daemon HTTP & WS contract', () => {
 		const tagRes = await fetch(`${baseUrl}/api/tags`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ name: '架构评审', color: 'sky' }),
+			body: JSON.stringify({ name: '架构评审', color: 'blue' }),
 		})
 		assert.equal(tagRes.status, 201)
 		const { tag: createdTag } = (await tagRes.json()) as { tag: { id: string; name: string } }
@@ -217,7 +217,7 @@ describe('Daemon HTTP & WS contract', () => {
 		const patchTagRes = await fetch(`${baseUrl}/api/tags/${encodeURIComponent(createdTag.id)}`, {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ name: '系统架构', color: 'mint' }),
+			body: JSON.stringify({ name: '系统架构', color: 'teal' }),
 		})
 		assert.equal(patchTagRes.status, 200)
 		assert.equal(((await patchTagRes.json()) as { tag: { name: string } }).tag.name, '系统架构')

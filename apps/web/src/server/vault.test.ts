@@ -143,8 +143,8 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			})
 
 			// Tags & series CRUD, fixed tag ordering, and tag/series filtering
-			const tagArch = vault.createTag({ name: '架构评审', color: 'sky' })
-			const tagPerf = vault.createTag({ name: '性能优化', color: 'mint' })
+			const tagArch = vault.createTag({ name: '架构评审', color: 'blue' })
+			const tagPerf = vault.createTag({ name: '性能优化', color: 'teal' })
 			const tagDup = vault.createTag({ name: '架构评审', color: 'rose' })
 			assert.equal(tagDup.id, tagArch.id)
 			assert.deepEqual(
@@ -172,9 +172,9 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			assert.equal(vault.listMeetings({ query: 'Magpie' }).length, 1)
 
 			// Update tag name/color and reorder tags -> meetings' tagIds re-normalize to new fixed order
-			const renamedTag = vault.updateTag(tagPerf.id, { name: '性能调优', color: 'peach' })
+			const renamedTag = vault.updateTag(tagPerf.id, { name: '性能调优', color: 'amber' })
 			assert.equal(renamedTag?.name, '性能调优')
-			assert.equal(renamedTag?.color, 'peach')
+			assert.equal(renamedTag?.color, 'amber')
 			assert.equal(vault.updateTag('missing-tag', { name: 'X' }), null)
 			assert.throws(() => vault.updateTag(tagPerf.id, { name: '架构评审' }), /already exists/)
 			assert.throws(() => vault.updateTag(tagPerf.id, { name: '   ' }), /cannot be empty/)

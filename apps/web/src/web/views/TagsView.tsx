@@ -1,5 +1,10 @@
-import { Button, Input, Toolbar, ToolbarTitle } from 'glisse'
-import { ArrowDown, ArrowUp, Check, Pencil, Plus, Trash2, X } from 'lucide-react'
+import { Button, Field, Input, LayerCard, Text, Toolbar } from '@nocoo/basalt'
+import { Empty } from '@nocoo/basalt/components/empty'
+import { PageHeader } from '@nocoo/basalt/components/page-header'
+import { SectionRule } from '@nocoo/basalt/components/section-rule'
+import { TagBadge } from '@nocoo/basalt/components/tag-badge'
+import { TagColorPicker } from '@nocoo/basalt/components/tag-color-picker'
+import { ArrowDown, ArrowUp, Check, Pencil, Plus, Tags, Trash2, X } from '@nocoo/basalt/icons'
 import { useState } from 'react'
 import {
 	type MeetingSummary,
@@ -10,13 +15,15 @@ import {
 
 const COLOR_LABELS: Record<TagColor, string> = {
 	rose: '草莓粉',
-	peach: '蜜桃橙',
 	amber: '柠檬黄',
-	mint: '薄荷绿',
-	sky: '天空蓝',
-	lavender: '薰衣草',
-	lilac: '丁香紫',
-	coral: '珊瑚红',
+	teal: '青瓷绿',
+	blue: '晴空蓝',
+	violet: '紫罗兰',
+	slate: '岩板灰',
+	success: '翠绿',
+	warning: '琥珀',
+	danger: '朱红',
+	info: '蔚蓝',
 }
 
 interface TagsViewProps {
@@ -42,7 +49,7 @@ export function TagsView({
 }: TagsViewProps) {
 	const [nameDraft, setNameDraft] = useState('')
 	const [colorDraft, setColorDraft] = useState<TagColor>(
-		() => TAG_COLORS[tags.length % TAG_COLORS.length] ?? 'rose',
+		() => TAG_COLORS[tags.length % 6] ?? 'rose',
 	)
 	const [creating, setCreating] = useState(false)
 
@@ -59,7 +66,7 @@ export function TagsView({
 		try {
 			const created = await onCreateTag({ name: clean, color: colorDraft })
 			setNameDraft('')
-			setColorDraft(TAG_COLORS[(tags.length + 1) % TAG_COLORS.length] ?? 'rose')
+			setColorDraft(TAG_COLORS[(tags.length + 1) % 6] ?? 'rose')
 			notify(`已创建标签「${created.name}」`)
 		} catch (err) {
 			notify(`创建失败：${(err as Error).message}`)
@@ -100,216 +107,197 @@ export function TagsView({
 	}
 
 	return (
-		<section className="view tags-view">
-			<Toolbar
-				className="bar"
-				items={[
-					<ToolbarTitle
-						key="t"
-						title="标签管理"
-						subtitle={`${tags.length} 个共享标签 · 固定排序 · AI 总结时自动从此范围匹配`}
-					/>,
-				]}
+		<div className="mx-auto w-full max-w-4xl space-y-basalt-layout-lg">
+			<PageHeader
+				title="标签管理"
+				description={`${tags.length} 个共享标签 · 固定排序 · AI 总结时自动从此范围匹配`}
 			/>
 
-			<div className="tags-page">
-				<section className="panel tags-card">
-					<header className="tags-card-head">
-						<div>
-							<h3>新建标签</h3>
-							<p className="dim">
-								选择名称与糖果色，跨所有会议共享，会议结束时 Roso 会自动匹配已有标签
-							</p>
+			<SectionRule title="新建标签" hint="跨所有会议共享，会议结束时 Roso 会自动从已有标签中匹配">
+				<LayerCard>
+					<LayerCard.Header divided>
+						<div className="min-w-0 space-y-basalt-space-xs">
+							<LayerCard.Title>创建共享标签</LayerCard.Title>
+							<LayerCard.Description>
+								输入标签名称并挑选颜色，支持在会议库与复盘页多选关联。
+							</LayerCard.Description>
 						</div>
-					</header>
-
-					<form className="tags-create-form" onSubmit={(e) => void handleCreate(e)}>
-						<div className="tags-create-row">
-							<Input
-								aria-label="新标签名称"
-								placeholder="例如：架构评审、周会、客户访谈、招聘…"
-								value={nameDraft}
-								onValueChange={setNameDraft}
-								maxLength={32}
-							/>
-							<span className="tag-pill tags-preview-pill" data-color={colorDraft}>
-								<span className="tag-dot" aria-hidden="true" />
-								<span>{nameDraft.trim() || '标签预览'}</span>
-							</span>
-							<Button
-								variant="filled"
-								type="submit"
-								icon={<Plus />}
-								loading={creating}
-								disabled={!nameDraft.trim()}
-							>
-								添加标签
-							</Button>
-						</div>
-
-						<div className="tags-palette-row">
-							<span className="tags-palette-label">糖果色</span>
-							<fieldset className="candy-swatches tags-swatches" aria-label="选择标签颜色">
-								{TAG_COLORS.map((color) => (
-									<button
-										key={color}
-										type="button"
-										aria-pressed={colorDraft === color}
-										aria-label={`糖果色 ${color}`}
-										title={COLOR_LABELS[color]}
-										className={`candy-swatch ${colorDraft === color ? 'active' : ''}`}
-										data-color={color}
-										onClick={() => setColorDraft(color)}
+					</LayerCard.Header>
+					<LayerCard.Body>
+						<form className="space-y-basalt-layout" onSubmit={(e) => void handleCreate(e)}>
+							<div className="flex flex-wrap items-end gap-basalt-space-lg">
+								<Field label="新标签名称" className="min-w-[240px] flex-1">
+									<Input
+										aria-label="新标签名称"
+										placeholder="例如：架构评审、周会、客户访谈、招聘…"
+										value={nameDraft}
+										onChange={(e) => setNameDraft(e.target.value)}
+										maxLength={32}
 									/>
-								))}
-							</fieldset>
-						</div>
-					</form>
-				</section>
+								</Field>
+								<div className="flex items-center gap-basalt-space-md">
+									<TagBadge name={nameDraft.trim() || '标签预览'} color={colorDraft} />
+									<Button
+										type="submit"
+										icon={<Plus />}
+										loading={creating}
+										disabled={!nameDraft.trim()}
+									>
+										添加标签
+									</Button>
+								</div>
+							</div>
 
-				<section className="panel tags-card">
-					<header className="tags-card-head">
-						<div>
-							<h3>全部标签</h3>
-							<p className="dim">按下方固定顺序在会议库顶部筛选栏与会议卡片中展示</p>
-						</div>
-					</header>
+							<Field label="标签颜色">
+								<TagColorPicker
+									label="选择标签颜色"
+									value={colorDraft}
+									onValueChange={setColorDraft}
+									labels={COLOR_LABELS}
+								/>
+							</Field>
+						</form>
+					</LayerCard.Body>
+				</LayerCard>
+			</SectionRule>
 
-					{tags.length === 0 ? (
-						<div className="tags-empty-state">
-							<p>还没有任何标签</p>
-							<span className="dim">在上方输入名称并挑选一个糖果色即可创建</span>
-						</div>
-					) : (
-						<ul className="tags-manage-list">
-							{tags.map((tag, index) => {
-								const count = meetings.filter((m) => m.tagIds.includes(tag.id)).length
-								const isEditing = editingId === tag.id
-								return (
-									<li key={tag.id} className={`tags-manage-row ${isEditing ? 'editing' : ''}`}>
-										<div className="tags-order-btns">
-											<Button
-												size="sm"
-												icon={<ArrowUp />}
-												aria-label={`上移 ${tag.name}`}
-												disabled={index === 0}
-												onClick={() => void moveTag(index, -1)}
-											/>
-											<Button
-												size="sm"
-												icon={<ArrowDown />}
-												aria-label={`下移 ${tag.name}`}
-												disabled={index === tags.length - 1}
-												onClick={() => void moveTag(index, 1)}
-											/>
-										</div>
-
-										{isEditing ? (
-											<div className="tags-edit-inline">
-												<Input
-													size="sm"
-													aria-label="编辑标签名称"
-													value={editName}
-													onValueChange={setEditName}
-													maxLength={32}
-													onKeyDown={(event) => {
-														if (event.key === 'Enter') {
-															event.preventDefault()
-															void handleSaveEdit(tag.id)
-														} else if (event.key === 'Escape') {
-															setEditingId(null)
-														}
-													}}
+			<SectionRule title="全部标签" hint="按固定顺序在会议库顶部筛选栏与会议卡片中展示">
+				<LayerCard>
+					<LayerCard.Header divided>
+						<LayerCard.Title>固定排序与编辑</LayerCard.Title>
+					</LayerCard.Header>
+					<LayerCard.Body>
+						{tags.length === 0 ? (
+							<Empty
+								icon={<Tags />}
+								title="还没有任何标签"
+								description="在上方输入名称并挑选颜色即可创建首个共享标签。"
+							/>
+						) : (
+							<ul className="m-0 list-none divide-y divide-basalt-border p-0">
+								{tags.map((tag, index) => {
+									const count = meetings.filter((m) => m.tagIds.includes(tag.id)).length
+									const isEditing = editingId === tag.id
+									return (
+										<li
+											key={tag.id}
+											className="flex flex-wrap items-center justify-between gap-basalt-space-md py-basalt-space-md first:pt-0 last:pb-0"
+										>
+											<Toolbar aria-label={`调整 ${tag.name} 顺序`}>
+												<Toolbar.Button
+													size="icon-sm"
+													icon={<ArrowUp />}
+													aria-label={`上移 ${tag.name}`}
+													disabled={index === 0}
+													onClick={() => void moveTag(index, -1)}
 												/>
-												<fieldset
-													className="candy-swatches tags-swatches"
-													aria-label="编辑标签颜色"
-												>
-													{TAG_COLORS.map((color) => (
-														<button
-															key={color}
-															type="button"
-															aria-pressed={editColor === color}
-															aria-label={`糖果色 ${color}`}
-															title={COLOR_LABELS[color]}
-															className={`candy-swatch ${editColor === color ? 'active' : ''}`}
-															data-color={color}
-															onClick={() => setEditColor(color)}
+												<Toolbar.Button
+													size="icon-sm"
+													icon={<ArrowDown />}
+													aria-label={`下移 ${tag.name}`}
+													disabled={index === tags.length - 1}
+													onClick={() => void moveTag(index, 1)}
+												/>
+											</Toolbar>
+
+											{isEditing ? (
+												<div className="flex min-w-0 flex-1 flex-col gap-basalt-space-md">
+													<div className="flex flex-wrap items-center gap-basalt-space-sm">
+														<Input
+															size="sm"
+															aria-label="编辑标签名称"
+															value={editName}
+															onChange={(e) => setEditName(e.target.value)}
+															maxLength={32}
+															className="max-w-xs min-w-[160px] flex-1"
+															onKeyDown={(event) => {
+																if (event.key === 'Enter') {
+																	event.preventDefault()
+																	void handleSaveEdit(tag.id)
+																} else if (event.key === 'Escape') {
+																	setEditingId(null)
+																}
+															}}
 														/>
-													))}
-												</fieldset>
-												<div className="tags-row-actions">
-													<Button
-														size="sm"
-														variant="filled"
-														icon={<Check />}
-														aria-label="保存标签修改"
-														loading={savingEdit}
-														disabled={!editName.trim()}
-														onClick={() => void handleSaveEdit(tag.id)}
-													>
-														保存
-													</Button>
-													<Button
-														size="sm"
-														icon={<X />}
-														aria-label="取消编辑标签"
-														onClick={() => setEditingId(null)}
-													>
-														取消
-													</Button>
+														<Button
+															size="sm"
+															icon={<Check />}
+															aria-label="保存标签修改"
+															loading={savingEdit}
+															disabled={!editName.trim()}
+															onClick={() => void handleSaveEdit(tag.id)}
+														>
+															保存
+														</Button>
+														<Button
+															size="sm"
+															variant="outline"
+															icon={<X />}
+															aria-label="取消编辑标签"
+															onClick={() => setEditingId(null)}
+														>
+															取消
+														</Button>
+													</div>
+													<TagColorPicker
+														label="编辑标签颜色"
+														value={editColor}
+														onValueChange={setEditColor}
+														labels={COLOR_LABELS}
+													/>
 												</div>
-											</div>
-										) : (
-											<>
-												<div className="tags-manage-main">
-													<span className="tag-pill" data-color={tag.color}>
-														<span className="tag-dot" aria-hidden="true" />
-														<span>{tag.name}</span>
-													</span>
-													<span className="tags-color-name dim">{COLOR_LABELS[tag.color]}</span>
-												</div>
+											) : (
+												<>
+													<div className="flex min-w-0 flex-1 items-center gap-basalt-space-md">
+														<TagBadge name={tag.name} color={tag.color} />
+														<Text size="sm" tone="muted">
+															{COLOR_LABELS[tag.color]}
+														</Text>
+													</div>
 
-												<button
-													type="button"
-													className="tags-count-link mono"
-													onClick={() => onFilterByTag(tag.id)}
-													title={`在会议库中筛选「${tag.name}」`}
-												>
-													{count} 场会议
-												</button>
-
-												<div className="tags-row-actions">
-													<Button
-														size="sm"
-														icon={<Pencil />}
-														aria-label={`编辑标签 ${tag.name}`}
-														onClick={() => startEdit(tag)}
-													>
-														编辑
-													</Button>
-													<Button
-														size="sm"
-														icon={<Trash2 />}
-														aria-label={`删除标签 ${tag.name}`}
-														onClick={() =>
-															void onDeleteTag(tag.id).then(() =>
-																notify(`已删除标签「${tag.name}」`),
-															)
-														}
-													>
-														删除
-													</Button>
-												</div>
-											</>
-										)}
-									</li>
-								)
-							})}
-						</ul>
-					)}
-				</section>
-			</div>
-		</section>
+													<div className="flex shrink-0 items-center gap-basalt-space-xs">
+														<Button
+															size="sm"
+															variant="ghost"
+															className="font-mono tabular-nums"
+															onClick={() => onFilterByTag(tag.id)}
+															title={`在会议库中筛选「${tag.name}」`}
+														>
+															{count} 场会议
+														</Button>
+														<Button
+															size="sm"
+															variant="outline"
+															icon={<Pencil />}
+															aria-label={`编辑标签 ${tag.name}`}
+															onClick={() => startEdit(tag)}
+														>
+															编辑
+														</Button>
+														<Button
+															size="sm"
+															variant="outline"
+															icon={<Trash2 />}
+															aria-label={`删除标签 ${tag.name}`}
+															onClick={() =>
+																void onDeleteTag(tag.id).then(() =>
+																	notify(`已删除标签「${tag.name}」`),
+																)
+															}
+														>
+															删除
+														</Button>
+													</div>
+												</>
+											)}
+										</li>
+									)
+								})}
+							</ul>
+						)}
+					</LayerCard.Body>
+				</LayerCard>
+			</SectionRule>
+		</div>
 	)
 }

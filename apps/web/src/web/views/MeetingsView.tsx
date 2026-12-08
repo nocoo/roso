@@ -1,17 +1,54 @@
 import {
+	Badge,
 	Button,
 	Checkbox,
 	Combobox,
-	Glass,
+	DescriptionList,
+	Dialog,
+	DialogClose,
+	DialogContent,
+	DialogDescription,
+	DialogFooter,
+	DialogHeader,
+	DialogTitle,
+	Field,
 	Input,
-	Modal,
-	SearchField,
-	SegmentedControl,
+	Kbd,
+	LayerCard,
+	SegmentControl,
+	SidebarItem,
+	SidebarNav,
 	Switch,
-	Toolbar,
-	ToolbarTitle,
-} from 'glisse'
-import { ArrowRight, AudioLines, Check, Layers, Pencil, Plus, Radio, X } from 'lucide-react'
+	Text,
+	Textarea,
+} from '@nocoo/basalt'
+import { Banner } from '@nocoo/basalt/components/banner'
+import { Code } from '@nocoo/basalt/components/code'
+import { Empty } from '@nocoo/basalt/components/empty'
+import { FilterBar } from '@nocoo/basalt/components/filter-bar'
+import { InputGroup } from '@nocoo/basalt/components/input-group'
+import { PageHeader } from '@nocoo/basalt/components/page-header'
+import { SectionRule } from '@nocoo/basalt/components/section-rule'
+import {
+	Select,
+	SelectContent,
+	SelectItem,
+	SelectTrigger,
+	SelectValue,
+} from '@nocoo/basalt/components/select'
+import { TAG_COLORS as BASALT_TAG_COLORS, TagBadge } from '@nocoo/basalt/components/tag-badge'
+import { Toggle } from '@nocoo/basalt/components/toggle'
+import {
+	ArrowRight,
+	AudioLines,
+	Check,
+	Layers,
+	Pencil,
+	Plus,
+	Radio,
+	Search,
+	X,
+} from '@nocoo/basalt/icons'
 import { useEffect, useMemo, useState } from 'react'
 import {
 	MEETING_SCENES,
@@ -26,7 +63,7 @@ import {
 } from '../../shared/types.ts'
 import { formatDefaultMeetingTitle } from '../../shared/workspaceMarkdown.ts'
 import { PluginRunModal } from '../components/PluginWidgets.tsx'
-import { Chip, FieldSelect, Meter, Panel, SeriesPicker, TagPicker } from '../components/ui.tsx'
+import { AudioLevelMeter, SeriesPicker, TagPicker } from '../components/ui.tsx'
 import {
 	type AppViewTab,
 	filterMeetingsForView,
@@ -59,7 +96,9 @@ function highlight(text: string, query: string) {
 	return (
 		<>
 			{text.slice(0, index)}
-			<mark className="hit">{text.slice(index, index + query.length)}</mark>
+			<mark className="rounded-basalt-sm bg-basalt-warning-tint px-0.5 text-basalt-foreground">
+				{text.slice(index, index + query.length)}
+			</mark>
 			{text.slice(index + query.length)}
 		</>
 	)
@@ -145,149 +184,190 @@ export function MeetingsView({
 	}
 
 	return (
-		<div className="meetings">
-			<Toolbar
-				aria-label="会议库"
-				className="page-bar"
-				items={[
-					<ToolbarTitle
-						key="t"
-						title="会议库"
-						subtitle={`${meetings.length} 场 · roso.sqlite FTS5`}
-					/>,
-					'spacer',
-					<SearchField
-						key="s"
-						aria-label="跨会议检索"
-						placeholder="搜索全部会议的转录与纪要"
-						className="bar-search"
-						value={query}
-						onValueChange={setQuery}
-						trailing={<kbd>/</kbd>}
-					/>,
-					<fieldset key="tags" className="tag-filter-bar" aria-label="按标签筛选">
-						<button
-							type="button"
-							className={`tag-filter-chip ${selectedTagId === null ? 'active' : ''}`}
-							aria-pressed={selectedTagId === null}
-							onClick={() => onSelectTag(null)}
-						>
-							全部
-						</button>
-						{tags.map((tag) => {
-							const active = selectedTagId === tag.id
-							return (
-								<button
-									key={tag.id}
-									type="button"
-									className={`tag-pill tag-filter-chip ${active ? 'active' : ''}`}
-									data-color={tag.color}
-									aria-pressed={active}
-									onClick={() => onSelectTag(active ? null : tag.id)}
-								>
-									<span className="tag-dot" aria-hidden="true" />
-									<span>{tag.name}</span>
-								</button>
-							)
-						})}
-					</fieldset>,
-					<Button key="n" variant="filled" icon={<Plus />} onClick={() => openNewModal()}>
+		<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
+			<PageHeader
+				title="会议库"
+				description={`${meetings.length} 场 · roso.sqlite FTS5`}
+				actions={
+					<Button icon={<Plus />} onClick={() => openNewModal()}>
 						新建会议
-					</Button>,
-				]}
+					</Button>
+				}
+				filters={
+					<FilterBar
+						label="按标签筛选"
+						active={Boolean(query || selectedTagId)}
+						clearLabel="清除筛选"
+						onClear={() => {
+							setQuery('')
+							onSelectTag(null)
+						}}
+					>
+						<InputGroup className="min-w-[220px] max-w-sm flex-1">
+							<InputGroup.Addon>
+								<Search />
+							</InputGroup.Addon>
+							<InputGroup.Input
+								aria-label="跨会议检索"
+								placeholder="搜索全部会议的转录与纪要"
+								value={query}
+								onChange={(e) => setQuery(e.target.value)}
+							/>
+							<InputGroup.Suffix>
+								<Kbd>/</Kbd>
+							</InputGroup.Suffix>
+						</InputGroup>
+
+						<div className="tag-filter-bar flex flex-wrap items-center gap-basalt-space-xs">
+							<Toggle
+								size="sm"
+								variant="outline"
+								pressed={selectedTagId === null}
+								onPressedChange={() => onSelectTag(null)}
+								className="px-basalt-space-md"
+							>
+								全部
+							</Toggle>
+							{tags.map((tag) => {
+								const activeTag = selectedTagId === tag.id
+								return (
+									<Toggle
+										key={tag.id}
+										size="sm"
+										variant="outline"
+										pressed={activeTag}
+										onPressedChange={() => onSelectTag(activeTag ? null : tag.id)}
+										className="gap-basalt-space-xs px-basalt-space-md"
+									>
+										<span
+											aria-hidden="true"
+											className={`size-2 shrink-0 rounded-full border ${BASALT_TAG_COLORS[tag.color].className}`}
+										/>
+										<span>{tag.name}</span>
+									</Toggle>
+								)
+							})}
+						</div>
+					</FilterBar>
+				}
 			/>
 
-			<div className="meetings-grid">
-				<Panel className="list-panel">
-					<div className="scroll meeting-list">
+			<div className="grid gap-basalt-layout md:min-h-0 md:flex-1 lg:grid-cols-[minmax(0,1fr)_380px]">
+				<LayerCard className="md:min-h-0">
+					<LayerCard.Body className="space-y-basalt-layout md:min-h-0 md:flex-1 md:overflow-y-auto">
 						{meetings.length === 0 ? (
-							<div className="list-empty">
-								<p>还没有会议记录 · 点击右上角「新建会议」开启第一场双轨录制</p>
-							</div>
+							<Empty
+								icon={<Radio />}
+								title="还没有会议记录"
+								description="点击右上角「新建会议」开启第一场双轨录制。"
+								action={
+									<Button icon={<Plus />} onClick={() => openNewModal()}>
+										新建会议
+									</Button>
+								}
+							/>
 						) : days.length === 0 ? (
-							<p className="list-empty">
-								{selectedTagId ? `该标签下暂无匹配会议` : `没有匹配「${query}」的会议`}
-							</p>
+							<Empty
+								icon={<Search />}
+								title={selectedTagId ? '该标签下暂无匹配会议' : `没有匹配「${query}」的会议`}
+								description="尝试清除筛选或换一个关键词。"
+							/>
 						) : null}
+
 						{days.map((day) => (
-							<section key={day}>
-								<h3 className="day">{day}</h3>
-								{visible
-									.filter((m) => formatDayGroup(m.createdAt) === day)
-									.map((meeting) => (
-										<div
-											key={meeting.id}
-											className={`meeting-row ${meeting.id === active?.id ? 'active' : ''} ${selected.includes(meeting.id) ? 'picked' : ''}`}
-										>
-											<Checkbox
-												aria-label={`选择 ${meeting.title}`}
-												checked={selected.includes(meeting.id)}
-												onCheckedChange={() => toggleSelect(meeting.id)}
-											/>
-											<button
-												type="button"
-												className="meeting-main"
-												onClick={() => void onSelectMeeting(meeting.id)}
-											>
-												<span className="meeting-time mono">
-													{formatClockHm(meeting.createdAt)}
-												</span>
-												<span className="meeting-text">
-													<b>{highlight(meeting.title, query)}</b>
-													<small>{highlight(meeting.snippet, query)}</small>
-													{meeting.seriesName || meeting.tagIds.length > 0 ? (
-														<span className="meeting-badges">
-															{meeting.seriesName ? (
-																<span className="series-badge">
-																	<Layers strokeWidth={1.75} />
-																	{meeting.seriesName}
-																</span>
-															) : null}
-															{meeting.tagIds.map((tid) => {
-																const tag = tagById.get(tid)
-																if (!tag) return null
-																return (
-																	<span
-																		key={tag.id}
-																		className="tag-pill mini active"
-																		data-color={tag.color}
-																	>
-																		<span className="tag-dot" aria-hidden="true" />
-																		<span>{tag.name}</span>
+							<SectionRule key={day} title={day}>
+								<SidebarNav aria-label={day} className="overflow-visible p-0">
+									<div className="flex flex-col gap-basalt-space-xs">
+										{visible
+											.filter((m) => formatDayGroup(m.createdAt) === day)
+											.map((meeting) => {
+												const isCurrent = meeting.id === active?.id
+												const isChecked = selected.includes(meeting.id)
+												return (
+													<div key={meeting.id} className="flex items-start gap-basalt-space-sm">
+														<Checkbox
+															aria-label={`选择 ${meeting.title}`}
+															checked={isChecked}
+															onCheckedChange={() => toggleSelect(meeting.id)}
+															className="mt-2.5 shrink-0"
+														/>
+														<SidebarItem
+															active={isCurrent}
+															onClick={() => void onSelectMeeting(meeting.id)}
+															className="h-auto items-start py-basalt-space-md"
+														>
+															<div className="flex min-w-0 flex-1 items-start justify-between gap-basalt-space-md text-left">
+																<div className="flex min-w-0 flex-1 items-start gap-basalt-space-md">
+																	<span className="shrink-0 pt-0.5 font-mono text-basalt-sm text-basalt-muted-foreground tabular-nums">
+																		{formatClockHm(meeting.createdAt)}
 																	</span>
-																)
-															})}
-														</span>
-													) : null}
-												</span>
-												<span className="meeting-side">
-													{meeting.status === 'live' || meeting.status === 'paused' ? (
-														<Chip tone="rec">
-															<span className="rec-dot" />
-															{meeting.status === 'paused' ? '已暂停' : '录制中'}
-														</Chip>
-													) : (
-														<span className="mono dim">
-															{formatDurationClock(meeting.durationSec)}
-														</span>
-													)}
-													<span className="scene">{meeting.scene}</span>
-												</span>
-											</button>
-										</div>
-									))}
-							</section>
+																	<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+																		<div className="break-words text-basalt-base font-semibold text-basalt-foreground">
+																			{highlight(meeting.title, query)}
+																		</div>
+																		<div className="line-clamp-2 break-words text-basalt-sm text-basalt-muted-foreground">
+																			{highlight(meeting.snippet, query)}
+																		</div>
+																		{meeting.seriesName || meeting.tagIds.length > 0 ? (
+																			<div className="flex flex-wrap items-center gap-basalt-space-xs pt-0.5">
+																				{meeting.seriesName ? (
+																					<Badge tone="neutral">
+																						<Layers className="mr-1 size-basalt-icon-sm" />
+																						{meeting.seriesName}
+																					</Badge>
+																				) : null}
+																				{meeting.tagIds.map((tid) => {
+																					const tag = tagById.get(tid)
+																					if (!tag) return null
+																					return (
+																						<TagBadge
+																							key={tag.id}
+																							name={tag.name}
+																							color={tag.color}
+																							size="sm"
+																						/>
+																					)
+																				})}
+																			</div>
+																		) : null}
+																	</div>
+																</div>
+
+																<div className="flex shrink-0 flex-col items-end gap-basalt-space-xs">
+																	{meeting.status === 'live' || meeting.status === 'paused' ? (
+																		<Badge
+																			tone={meeting.status === 'paused' ? 'warning' : 'danger'}
+																			dot
+																		>
+																			{meeting.status === 'paused' ? '已暂停' : '录制中'}
+																		</Badge>
+																	) : (
+																		<span className="font-mono text-basalt-sm text-basalt-muted-foreground tabular-nums">
+																			{formatDurationClock(meeting.durationSec)}
+																		</span>
+																	)}
+																	<Badge variant="outline" tone="neutral">
+																		{meeting.scene}
+																	</Badge>
+																</div>
+															</div>
+														</SidebarItem>
+													</div>
+												)
+											})}
+									</div>
+								</SidebarNav>
+							</SectionRule>
 						))}
-					</div>
-				</Panel>
+					</LayerCard.Body>
+				</LayerCard>
 
 				{active ? (
-					<Panel
-						className="detail-panel"
-						title={
-							editingTitleId === active.id ? (
+					<LayerCard className="md:min-h-0">
+						<LayerCard.Header divided className="items-start">
+							{editingTitleId === active.id ? (
 								<form
-									className="title-edit-form compact"
+									className="flex min-w-0 flex-1 items-center gap-basalt-space-xs"
 									onSubmit={(event) => {
 										event.preventDefault()
 										const clean = titleDraft.trim()
@@ -302,53 +382,56 @@ export function MeetingsView({
 										size="sm"
 										aria-label="编辑会议标题"
 										value={titleDraft}
-										onValueChange={setTitleDraft}
+										className="min-w-0 flex-1"
+										onChange={(e) => setTitleDraft(e.target.value)}
 										onKeyDown={(event) => {
 											if (event.key === 'Escape') setEditingTitleId(null)
 										}}
 									/>
 									<Button
-										size="sm"
-										variant="filled"
+										size="icon-sm"
 										icon={<Check />}
 										aria-label="保存标题"
 										type="submit"
 										disabled={!titleDraft.trim()}
 									/>
 									<Button
-										size="sm"
+										size="icon-sm"
+										variant="outline"
 										icon={<X />}
 										aria-label="取消编辑标题"
 										onClick={() => setEditingTitleId(null)}
 									/>
 								</form>
 							) : (
-								active.title
-							)
-						}
-						meta={
-							editingTitleId === active.id
-								? undefined
-								: `${formatClockHm(active.createdAt)} · ${active.scene} · ${active.mode === 'dual' ? '双轨' : '纯麦'} · ${active.languages}`
-						}
-						actions={
-							active.status === 'completed' && editingTitleId !== active.id ? (
-								<Button
-									size="sm"
-									icon={<Pencil />}
-									aria-label="修改会议标题"
-									onClick={() => {
-										setTitleDraft(active.title)
-										setEditingTitleId(active.id)
-									}}
-								/>
-							) : undefined
-						}
-					>
-						<div className="scroll detail">
-							<div className="detail-meta-controls">
-								<div className="detail-meta-row">
-									<span className="eyebrow">系列</span>
+								<>
+									<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+										<LayerCard.Title className="break-words leading-snug">
+											{active.title}
+										</LayerCard.Title>
+										<LayerCard.Description className="tabular-nums">
+											{`${formatClockHm(active.createdAt)} · ${active.scene} · ${active.mode === 'dual' ? '双轨' : '纯麦'} · ${active.languages}`}
+										</LayerCard.Description>
+									</div>
+									{active.status === 'completed' ? (
+										<Button
+											size="icon-sm"
+											variant="ghost"
+											icon={<Pencil />}
+											aria-label="修改会议标题"
+											onClick={() => {
+												setTitleDraft(active.title)
+												setEditingTitleId(active.id)
+											}}
+										/>
+									) : null}
+								</>
+							)}
+						</LayerCard.Header>
+
+						<LayerCard.Well className="flex-none">
+							<DescriptionList columns={1}>
+								<DescriptionList.Item term="系列">
 									<SeriesPicker
 										size="sm"
 										aria-label="详情所属系列"
@@ -361,9 +444,8 @@ export function MeetingsView({
 											)
 										}
 									/>
-								</div>
-								<div className="detail-meta-row">
-									<span className="eyebrow">标签</span>
+								</DescriptionList.Item>
+								<DescriptionList.Item term="标签">
 									<TagPicker
 										tags={tags}
 										selectedIds={active.tagIds}
@@ -371,42 +453,55 @@ export function MeetingsView({
 											void onUpdateMeetingMeta(active.id, { tagIds: nextTagIds })
 										}
 									/>
-								</div>
-							</div>
+								</DescriptionList.Item>
+							</DescriptionList>
+						</LayerCard.Well>
+
+						<LayerCard.Body className="space-y-basalt-layout md:min-h-0 md:flex-1 md:overflow-y-auto">
 							{active.parentTitle ? (
-								<p className="parent-link">
-									<Layers strokeWidth={1.75} />
-									关联前序会议 <b>{active.parentTitle}</b>
-								</p>
+								<div className="flex items-center gap-basalt-space-xs text-basalt-sm text-basalt-muted-foreground">
+									<Layers className="size-basalt-icon-sm shrink-0" />
+									<span>关联前序会议</span>
+									<strong className="font-semibold text-basalt-foreground">
+										{active.parentTitle}
+									</strong>
+								</div>
 							) : null}
-							<h3 className="eyebrow">总览</h3>
-							<p className="detail-lede">
-								{active.overview || active.agenda || '尚未生成会后总览，进入现场或复盘查看详情。'}
-							</p>
-							<h3 className="eyebrow">关键决策</h3>
-							<ol className="decisions">
-								{active.decisions.length === 0 ? (
-									<li className="dim">暂无已归档决策</li>
-								) : (
-									active.decisions.map((decision) => <li key={decision}>{decision}</li>)
-								)}
-							</ol>
-							<h3 className="eyebrow">文件 ({active.dirName})</h3>
-							<ul className="file-tree mono">
-								<li>meta.json · context.md</li>
-								<li>transcript.md</li>
-								<li>workspace.md</li>
-								{active.status === 'completed' ? <li>notes.md</li> : null}
-								<li>audio/ mic.wav{active.mode === 'dual' ? ' · remote.wav' : ''}</li>
-								{active.artifactCount > 0 ? (
-									<li>artifacts/ {active.artifactCount} 个产物</li>
-								) : null}
-							</ul>
-						</div>
-						<footer className="detail-foot">
+
+							<SectionRule title="总览">
+								<Text className="leading-basalt-relaxed">
+									{active.overview || active.agenda || '尚未生成会后总览，进入现场或复盘查看详情。'}
+								</Text>
+							</SectionRule>
+
+							<SectionRule title="关键决策">
+								<ol className="m-0 list-decimal space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
+									{active.decisions.length === 0 ? (
+										<li className="list-none text-basalt-muted-foreground">暂无已归档决策</li>
+									) : (
+										active.decisions.map((decision) => <li key={decision}>{decision}</li>)
+									)}
+								</ol>
+							</SectionRule>
+
+							<SectionRule title="文件" hint={active.dirName}>
+								<Code className="block break-all">{active.dirName}/</Code>
+								<ul className="m-0 list-none space-y-basalt-space-xs pt-basalt-space-xs pl-0 font-mono text-basalt-sm text-basalt-muted-foreground">
+									<li>meta.json · context.md</li>
+									<li>transcript.md</li>
+									<li>workspace.md</li>
+									{active.status === 'completed' ? <li>notes.md</li> : null}
+									<li>audio/ mic.wav{active.mode === 'dual' ? ' · remote.wav' : ''}</li>
+									{active.artifactCount > 0 ? (
+										<li>artifacts/ {active.artifactCount} 个产物</li>
+									) : null}
+								</ul>
+							</SectionRule>
+						</LayerCard.Body>
+
+						<LayerCard.Footer>
 							{active.status === 'live' || active.status === 'paused' ? (
 								<Button
-									variant="filled"
 									icon={<Radio />}
 									onClick={() => {
 										void onSelectMeeting(active.id, 'live')
@@ -417,9 +512,10 @@ export function MeetingsView({
 								</Button>
 							) : (
 								<>
-									<Button onClick={() => openNewModal(active.id)}>新建关联会议</Button>
+									<Button variant="outline" onClick={() => openNewModal(active.id)}>
+										新建关联会议
+									</Button>
 									<Button
-										variant="filled"
 										icon={<ArrowRight />}
 										onClick={() => void onSelectMeeting(active.id, 'review')}
 									>
@@ -427,23 +523,34 @@ export function MeetingsView({
 									</Button>
 								</>
 							)}
-						</footer>
-					</Panel>
+						</LayerCard.Footer>
+					</LayerCard>
 				) : null}
 			</div>
 
 			{selected.length > 0 ? (
-				<Glass variant="regular" className="select-bar">
-					<span className="select-count">
-						已选 <b>{selected.length}</b> 场会议
-					</span>
-					<span className="select-hint">跨会议插件 · scope: workspace</span>
-					<Button variant="filled" onClick={() => setRunningPlugin('pptx-deck')}>
-						生成汇报 PPTX
-					</Button>
-					<Button onClick={() => setRunningPlugin('weekly-report')}>汇总待办</Button>
-					<Button icon={<X />} aria-label="清除选择" onClick={() => setSelected([])} />
-				</Glass>
+				<Banner
+					tone="info"
+					title={`已选 ${selected.length} 场会议`}
+					description="跨会议插件 · scope: workspace"
+					action={
+						<div className="flex flex-wrap items-center gap-basalt-space-xs">
+							<Button size="sm" onClick={() => setRunningPlugin('pptx-deck')}>
+								生成汇报 PPTX
+							</Button>
+							<Button size="sm" variant="outline" onClick={() => setRunningPlugin('weekly-report')}>
+								汇总待办
+							</Button>
+							<Button
+								size="icon-sm"
+								variant="ghost"
+								icon={<X />}
+								aria-label="清除选择"
+								onClick={() => setSelected([])}
+							/>
+						</div>
+					}
+				/>
 			) : null}
 
 			<NewMeetingModal
@@ -526,34 +633,56 @@ export function NewMeetingModal({
 	}, [open, presetParentId])
 
 	return (
-		<Modal open={open} onOpenChange={onOpenChange} size="md" className="new-modal">
-			<Modal.Header>
-				<Modal.Title>新建会议</Modal.Title>
-				<Modal.Close />
-			</Modal.Header>
-			<Modal.Body>
-				<div className="form">
-					<div className="form-row">
-						<span className="label">标题</span>
+		<Dialog open={open} onOpenChange={onOpenChange}>
+			<DialogContent size="lg" closeLabel="关闭">
+				<DialogHeader>
+					<DialogTitle>新建会议</DialogTitle>
+					<DialogDescription>
+						配置录音轨道、所属系列与会前议程；标题默认按开始时间生成并在会中自动演进。
+					</DialogDescription>
+				</DialogHeader>
+
+				<div className="space-y-basalt-layout py-basalt-space-sm">
+					<Field label="标题">
 						<Input
 							aria-label="标题"
 							placeholder={`默认 ${defaultTitlePreview} · 会中 Roso 自动更新`}
 							value={title}
-							onValueChange={setTitle}
+							onChange={(e) => setTitle(e.target.value)}
 						/>
+					</Field>
+
+					<div className="grid gap-basalt-layout sm:grid-cols-2">
+						<Field label="场景模板">
+							<Select value={scene} onValueChange={(v) => setScene(v as MeetingScene)}>
+								<SelectTrigger aria-label="场景模板" className="w-full">
+									<SelectValue />
+								</SelectTrigger>
+								<SelectContent>
+									{MEETING_SCENES.map((s) => (
+										<SelectItem key={s} value={s}>
+											{s}
+										</SelectItem>
+									))}
+								</SelectContent>
+							</Select>
+						</Field>
+
+						<Field label="收音">
+							<SegmentControl
+								aria-label="收音模式"
+								value={mode}
+								onValueChange={(v) => setMode(v as RecordingMode)}
+								options={[
+									{ value: 'dual', label: '双轨' },
+									{ value: 'mic', label: '纯麦' },
+								]}
+							/>
+						</Field>
 					</div>
-					<div className="form-row">
-						<span className="label">场景模板</span>
-						<FieldSelect
-							aria-label="场景模板"
-							value={scene}
-							onValueChange={(v) => setScene(v as MeetingScene)}
-							items={MEETING_SCENES.map((s) => ({ value: s, label: s }))}
-						/>
-					</div>
+
 					{onCreateSeries ? (
-						<div className="form-row">
-							<span className="label">所属系列</span>
+						<Field label="所属系列">
 							<SeriesPicker
 								aria-label="所属系列"
 								value={seriesId || undefined}
@@ -561,98 +690,92 @@ export function NewMeetingModal({
 								onChange={(next) => setSeriesId(next ?? '')}
 								onCreateSeries={onCreateSeries}
 							/>
-						</div>
+						</Field>
 					) : null}
+
 					{tags.length > 0 ? (
-						<div className="form-row top">
-							<span className="label">标签</span>
+						<Field label="标签">
 							<TagPicker tags={tags} selectedIds={tagIds} onChange={setTagIds} />
-						</div>
+						</Field>
 					) : null}
-					<div className="form-row">
-						<span className="label">关联前序</span>
+
+					<Field label="关联前序">
 						<Combobox
-							aria-label="关联前序会议"
+							label="关联前序会议"
 							placeholder="可选 · parentMeetingId"
-							value={parentMeetingId || null}
-							onValueChange={(v) => setParentMeetingId(v ?? '')}
-							items={meetings.map((m) => ({ value: m.id, label: m.title }))}
+							searchPlaceholder="搜索前序会议…"
+							clearable
+							value={parentMeetingId}
+							onValueChange={(v) => setParentMeetingId(typeof v === 'string' ? v : '')}
+							options={meetings.map((m) => ({ value: m.id, label: m.title }))}
 						/>
-					</div>
-					<div className="form-row">
-						<span className="label">收音</span>
-						<SegmentedControl
-							aria-label="收音模式"
-							value={mode}
-							onValueChange={(v) => setMode(v as RecordingMode)}
-							items={[
-								{ value: 'dual', label: '双轨' },
-								{ value: 'mic', label: '纯麦' },
-							]}
-						/>
-					</div>
-					<div className="form-row">
-						<span className="label">实时翻译</span>
-						<span className="inline">
+					</Field>
+
+					<Field label="实时翻译">
+						<div className="flex items-center gap-basalt-space-md">
 							<Switch aria-label="实时翻译" checked={translate} onCheckedChange={setTranslate} />
-							<span className="dim">
+							<Text size="sm" tone="muted">
 								{translate ? '远端 → 中文 · 同语种自动跳过' : '默认关闭，会中可随时开启'}
-							</span>
-						</span>
-					</div>
-					<label className="form-row top">
-						<span className="label">议程</span>
-						<textarea
+							</Text>
+						</div>
+					</Field>
+
+					<Field label="议程">
+						<Textarea
 							aria-label="议程"
-							className="agenda"
 							rows={4}
 							placeholder="可选 · 填写会前议程或背景要点"
 							value={agenda}
 							onChange={(e) => setAgenda(e.target.value)}
 						/>
-					</label>
-					<div className="preflight">
-						<span>
-							<AudioLines strokeWidth={1.75} />
-							麦克风 · 默认输入设备 <Meter active label="麦克风电平" />
-						</span>
+					</Field>
+
+					<LayerCard padding="sm" className="space-y-basalt-space-xs">
+						<div className="flex items-center gap-basalt-space-sm text-basalt-sm text-basalt-foreground">
+							<AudioLines className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
+							<span>麦克风 · 默认输入设备</span>
+							<AudioLevelMeter active label="麦克风电平" />
+						</div>
 						{mode === 'dual' ? (
-							<span>
-								<AudioLines strokeWidth={1.75} />
-								系统音频 · ScreenCaptureKit <Meter active label="系统音频电平" />
-							</span>
+							<div className="flex items-center gap-basalt-space-sm text-basalt-sm text-basalt-foreground">
+								<AudioLines className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
+								<span>系统音频 · ScreenCaptureKit</span>
+								<AudioLevelMeter active label="系统音频电平" />
+							</div>
 						) : null}
-						<span>
-							<span className={`status-dot ${helperReachable ? 'ok' : ''}`} />
-							{helperReachable
-								? 'macOS 音频桥已就绪 · 16kHz 双轨 PCM'
-								: 'Daemon 托管就绪 · 支持回放注入与音频桥自动重连'}
-						</span>
-					</div>
+						<div className="flex items-center gap-basalt-space-sm pt-0.5">
+							<Badge tone={helperReachable ? 'success' : 'neutral'} dot>
+								{helperReachable ? 'macOS 音频桥已就绪' : 'Daemon 托管就绪'}
+							</Badge>
+							<Code>{helperReachable ? '16kHz 双轨 PCM' : '支持回放注入与重连'}</Code>
+						</div>
+					</LayerCard>
 				</div>
-			</Modal.Body>
-			<Modal.Footer>
-				<Modal.Close>取消</Modal.Close>
-				<Button
-					variant="filled"
-					icon={<Radio />}
-					loading={loading}
-					onClick={() =>
-						void onStart({
-							title,
-							scene,
-							mode,
-							seriesId: seriesId || undefined,
-							tagIds,
-							parentMeetingId: parentMeetingId || undefined,
-							agenda,
-							translationEnabled: translate,
-						})
-					}
-				>
-					开始录制
-				</Button>
-			</Modal.Footer>
-		</Modal>
+
+				<DialogFooter>
+					<DialogClose asChild>
+						<Button variant="outline">取消</Button>
+					</DialogClose>
+					<Button
+						icon={<Radio />}
+						loading={loading}
+						onClick={() =>
+							void onStart({
+								title,
+								scene,
+								mode,
+								seriesId: seriesId || undefined,
+								tagIds,
+								parentMeetingId: parentMeetingId || undefined,
+								agenda,
+								translationEnabled: translate,
+							})
+						}
+					>
+						开始录制
+					</Button>
+				</DialogFooter>
+			</DialogContent>
+		</Dialog>
 	)
 }

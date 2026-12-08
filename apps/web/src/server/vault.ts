@@ -63,6 +63,15 @@ function formatDirStamp(date: Date): string {
 	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}_${pad(date.getHours())}${pad(date.getMinutes())}`
 }
 
+const DEFAULT_TAG_PALETTE: readonly TagColor[] = [
+	'rose',
+	'amber',
+	'teal',
+	'blue',
+	'violet',
+	'slate',
+]
+
 export class WorkspaceVault {
 	readonly rootDir: string
 	private readonly db: DatabaseSync
@@ -201,7 +210,7 @@ export class WorkspaceVault {
 			name: String(r.name),
 			color: (TAG_COLORS.includes(String(r.color) as TagColor)
 				? String(r.color)
-				: 'lavender') as TagColor,
+				: 'blue') as TagColor,
 			sortOrder: Number(r.sort_order),
 			createdAt: String(r.created_at),
 		}))
@@ -218,7 +227,7 @@ export class WorkspaceVault {
 		const color: TagColor =
 			input.color && TAG_COLORS.includes(input.color)
 				? input.color
-				: (TAG_COLORS[all.length % TAG_COLORS.length] ?? 'lavender')
+				: (DEFAULT_TAG_PALETTE[all.length % DEFAULT_TAG_PALETTE.length] ?? 'blue')
 		const tag: WorkspaceTag = {
 			id: `tag-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
 			name: clean,

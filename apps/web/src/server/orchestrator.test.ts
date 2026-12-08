@@ -85,8 +85,8 @@ describe('MeetingOrchestrator', () => {
 				turnsPerWorkspaceTick: 2,
 			})
 
-			const tagArch = vault.createTag({ name: '架构评审', color: 'sky' })
-			const tagMisc = vault.createTag({ name: '生活杂项', color: 'peach' })
+			const tagArch = vault.createTag({ name: '架构评审', color: 'blue' })
+			const tagMisc = vault.createTag({ name: '生活杂项', color: 'amber' })
 			const series = vault.createSeries('架构双周会')
 
 			const created = vault.createMeeting({

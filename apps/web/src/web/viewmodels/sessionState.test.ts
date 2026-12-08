@@ -70,7 +70,7 @@ describe('sessionState ViewModel reducer', () => {
 				{
 					id: 'tag-1',
 					name: '架构',
-					color: 'sky',
+					color: 'blue',
 					sortOrder: 0,
 					createdAt: '2026-12-08T02:00:00.000Z',
 				},

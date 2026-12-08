@@ -7,7 +7,7 @@
 	},
 	"files": {
 		"ignoreUnknown": true,
-		"includes": ["**", "!pnpm-lock.yaml", "!evals/**/runs", "!docs/design/index.html"]
+		"includes": ["**", "!pnpm-lock.yaml", "!evals/**/runs"]
 	},
 	"formatter": {
 		"indentStyle": "tab",
@@ -19,12 +19,17 @@
 			"semicolons": "asNeeded"
 		}
 	},
+	"css": {
+		"parser": {
+			"tailwindDirectives": true
+		}
+	},
 	"linter": {
 		"enabled": true
 	},
 	"overrides": [
 		{
-			"includes": ["docs/design/**/*.css", "apps/web/src/web/**/*.css"],
+			"includes": ["apps/web/src/web/**/*.css"],
 			"linter": {
 				"rules": {
 					"style": {

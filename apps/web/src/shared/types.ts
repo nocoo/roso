@@ -21,17 +21,29 @@ export const MEETING_SCENES: readonly MeetingScene[] = [
 	'讲座',
 ]
 
-export type TagColor = 'rose' | 'peach' | 'amber' | 'mint' | 'sky' | 'lavender' | 'lilac' | 'coral'
+export type TagColor =
+	| 'rose'
+	| 'amber'
+	| 'teal'
+	| 'blue'
+	| 'violet'
+	| 'slate'
+	| 'success'
+	| 'warning'
+	| 'danger'
+	| 'info'
 
 export const TAG_COLORS: readonly TagColor[] = [
 	'rose',
-	'peach',
 	'amber',
-	'mint',
-	'sky',
-	'lavender',
-	'lilac',
-	'coral',
+	'teal',
+	'blue',
+	'violet',
+	'slate',
+	'success',
+	'warning',
+	'danger',
+	'info',
 ]
 
 export interface WorkspaceTag {

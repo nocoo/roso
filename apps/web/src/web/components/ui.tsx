@@ -1,55 +1,18 @@
-import { Button, Glass, Input } from 'glisse'
-import { ArrowUp, Check, ChevronDown, Plus, X } from 'lucide-react'
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { Button, Input, Separator, Text } from '@nocoo/basalt'
+import {
+	Select,
+	SelectContent,
+	SelectItem,
+	SelectTrigger,
+	SelectValue,
+} from '@nocoo/basalt/components/select'
+import { TAG_COLORS as BASALT_TAG_COLORS } from '@nocoo/basalt/components/tag-badge'
+import { Toggle } from '@nocoo/basalt/components/toggle'
+import { ArrowUp, Check, Plus, X } from '@nocoo/basalt/icons'
+import { useEffect, useRef, useState } from 'react'
 import type { AudioTrack, MeetingSeries, WorkspaceTag } from '../../shared/types.ts'
 
-export interface SelectItem {
-	value: string
-	label: string
-	disabled?: boolean
-}
-
-export function FieldSelect({
-	value,
-	onValueChange,
-	items,
-	size,
-	disabled,
-	className,
-	'aria-label': ariaLabel,
-}: {
-	value: string
-	onValueChange: (value: string) => void
-	items: SelectItem[]
-	size?: 'sm' | 'md' | 'lg'
-	disabled?: boolean
-	className?: string
-	'aria-label'?: string
-}) {
-	const currentLabel = items.find((item) => item.value === value)?.label ?? value
-	return (
-		<span
-			className={`field-select ${className ?? ''}`}
-			data-size={size}
-			data-disabled={disabled ? '' : undefined}
-		>
-			<span className="field-select-label">{currentLabel}</span>
-			<ChevronDown className="field-select-icon" strokeWidth={1.9} aria-hidden="true" />
-			<select
-				aria-label={ariaLabel}
-				value={value}
-				disabled={disabled}
-				onChange={(event) => onValueChange(event.target.value)}
-			>
-				{items.map((item) => (
-					<option key={item.value} value={item.value} disabled={item.disabled}>
-						{item.label}
-					</option>
-				))}
-			</select>
-		</span>
-	)
-}
+const NONE_SERIES = '__none__'
 
 export function SeriesPicker({
 	value,
@@ -85,14 +48,16 @@ export function SeriesPicker({
 	}
 
 	if (creating) {
+		const iconSize = size === 'sm' ? 'icon-sm' : 'icon'
 		return (
-			<div className="series-picker creating">
+			<div className="flex min-w-0 flex-1 items-center gap-basalt-space-sm">
 				<Input
 					size={size}
 					aria-label="新系列名称"
 					placeholder="输入系列名称，回车创建并关联"
 					value={draft}
-					onValueChange={setDraft}
+					className="min-w-0 flex-1"
+					onChange={(event) => setDraft(event.target.value)}
 					onKeyDown={(event) => {
 						if (event.key === 'Enter') {
 							event.preventDefault()
@@ -104,8 +69,7 @@ export function SeriesPicker({
 					}}
 				/>
 				<Button
-					size={size}
-					variant="filled"
+					size={iconSize}
 					icon={<Check />}
 					aria-label="确认创建系列"
 					loading={submitting}
@@ -113,7 +77,8 @@ export function SeriesPicker({
 					onClick={() => void handleCreate()}
 				/>
 				<Button
-					size={size}
+					size={iconSize}
+					variant="outline"
 					icon={<X />}
 					aria-label="取消新建系列"
 					onClick={() => {
@@ -126,18 +91,30 @@ export function SeriesPicker({
 	}
 
 	return (
-		<div className="series-picker">
-			<FieldSelect
+		<div className="flex min-w-0 flex-1 flex-wrap items-center gap-basalt-space-sm">
+			<Select
+				value={value || NONE_SERIES}
+				onValueChange={(next) => onChange(next === NONE_SERIES ? null : next)}
+			>
+				<SelectTrigger size={size} aria-label={ariaLabel} className="min-w-0 flex-1">
+					<SelectValue placeholder="未归属系列" />
+				</SelectTrigger>
+				<SelectContent>
+					<SelectItem value={NONE_SERIES}>未归属系列</SelectItem>
+					{series.map((s) => (
+						<SelectItem key={s.id} value={s.id}>
+							{s.name}
+						</SelectItem>
+					))}
+				</SelectContent>
+			</Select>
+			<Button
 				size={size}
-				aria-label={ariaLabel}
-				value={value ?? ''}
-				onValueChange={(next) => onChange(next || null)}
-				items={[
-					{ value: '', label: '未归属系列' },
-					...series.map((s) => ({ value: s.id, label: s.name })),
-				]}
-			/>
-			<Button size={size} icon={<Plus />} aria-label="新建系列" onClick={() => setCreating(true)}>
+				variant="outline"
+				icon={<Plus />}
+				aria-label="新建系列"
+				onClick={() => setCreating(true)}
+			>
 				新建系列
 			</Button>
 		</div>
@@ -156,7 +133,11 @@ export function TagPicker({
 	emptyHint?: string
 }) {
 	if (tags.length === 0) {
-		return <span className="dim tag-empty-hint">{emptyHint}</span>
+		return (
+			<Text tone="muted" size="sm">
+				{emptyHint}
+			</Text>
+		)
 	}
 	const selectedSet = new Set(selectedIds)
 	const toggle = (tagId: string) => {
@@ -167,93 +148,43 @@ export function TagPicker({
 	}
 
 	return (
-		<fieldset className="tag-picker" aria-label="会议标签">
+		<fieldset
+			className="m-0 flex min-w-0 flex-wrap items-center gap-basalt-space-sm border-0 p-0"
+			aria-label="会议标签"
+		>
 			{tags.map((tag) => {
 				const active = selectedSet.has(tag.id)
 				return (
-					<button
+					<Toggle
 						key={tag.id}
-						type="button"
-						className={`tag-pill selectable ${active ? 'active' : ''}`}
-						data-color={tag.color}
-						aria-pressed={active}
-						onClick={() => toggle(tag.id)}
+						size="sm"
+						variant="outline"
+						pressed={active}
+						onPressedChange={() => toggle(tag.id)}
+						className="gap-basalt-space-xs px-basalt-space-md"
 					>
-						<span className="tag-dot" aria-hidden="true" />
+						<span
+							aria-hidden="true"
+							className={`size-2 shrink-0 rounded-full border ${BASALT_TAG_COLORS[tag.color].className}`}
+						/>
 						<span>{tag.name}</span>
-						{active ? <Check className="tag-check" strokeWidth={2.2} /> : null}
-					</button>
+						{active ? <Check className="size-basalt-icon-sm shrink-0" /> : null}
+					</Toggle>
 				)
 			})}
 		</fieldset>
 	)
 }
 
-export interface Toast {
-	id: number
-	text: string
-}
-
-export function Toasts({ toasts }: { toasts: Toast[] }) {
-	return (
-		<div className="toasts" aria-live="polite">
-			{toasts.map((toast) => (
-				<Glass key={toast.id} variant="regular" className="toast">
-					<Check strokeWidth={2} />
-					<span>{toast.text}</span>
-				</Glass>
-			))}
-		</div>
-	)
-}
-
-export function Panel({
-	title,
-	meta,
-	actions,
-	children,
-	className,
-}: {
-	title?: ReactNode
-	meta?: ReactNode
-	actions?: ReactNode
-	children: ReactNode
-	className?: string
-}) {
-	return (
-		<Glass variant="regular" className={`panel ${className ?? ''}`}>
-			<div className="panel-inner" data-glisse-refraction="off">
-				{title ? (
-					<header className="panel-head">
-						<div className="panel-title">
-							<div className="panel-h">{title}</div>
-							{meta ? <span className="panel-meta">{meta}</span> : null}
-						</div>
-						{actions ? <div className="panel-actions">{actions}</div> : null}
-					</header>
-				) : null}
-				{children}
-			</div>
-		</Glass>
-	)
-}
-
-export function Chip({
-	children,
-	tone,
-}: {
-	children: ReactNode
-	tone?: 'accent' | 'rec' | 'ok' | 'warn' | 'mute'
-}) {
-	return <span className={`chip ${tone ?? ''}`}>{children}</span>
-}
-
-export function speakerTone(track: AudioTrack, speaker: string) {
+export function speakerTone(track: AudioTrack, speaker: string): 'me' | 'remote-a' | 'remote-b' {
 	if (track === 'mic') return 'me'
 	return speaker.includes('2') ? 'remote-b' : 'remote-a'
 }
 
-export function Meter({
+/**
+ * Real-time animated voice-activity bars for mic / remote PCM streams (distinct from capacity Meter).
+ */
+export function AudioLevelMeter({
 	active,
 	bars = 5,
 	label,
@@ -263,7 +194,7 @@ export function Meter({
 	label: string
 }) {
 	return (
-		<span className={`meter ${active ? 'on' : ''}`} role="img" aria-label={label}>
+		<span className={`roso-audio-bars ${active ? 'on' : ''}`} role="img" aria-label={label}>
 			{Array.from({ length: bars }, (_, index) => (
 				<i
 					key={`${label}-${String(index)}`}
@@ -316,59 +247,75 @@ export function NoteComposer({
 		return () => window.removeEventListener('keydown', onKey)
 	}, [onCancel])
 
-	const left = Math.min(Math.max(12, target.x - 180), window.innerWidth - 384)
-	const top = Math.min(target.y + 10, window.innerHeight - (isEntityTarget ? 216 : 176))
+	const left = Math.min(Math.max(12, target.x - 190), window.innerWidth - 396)
+	const top = Math.min(target.y + 10, window.innerHeight - (isEntityTarget ? 236 : 196))
 
 	return (
-		<Glass ref={ref} variant="regular" className="composer" style={{ left, top }}>
-			<div className="composer-head">
-				<span>{isEntityTarget ? '批注名称 · AI 联动修正全文' : '写 Note · AI 修改'}</span>
-				<Button size="sm" icon={<X />} aria-label="取消" onClick={onCancel} />
-			</div>
-			<blockquote className="composer-quote">{target.quote}</blockquote>
-			{isEntityTarget ? (
-				<div className="composer-intents">
-					{ENTITY_QUICK_INTENTS.map((intent) => (
-						<button
-							key={intent.label}
-							type="button"
-							className="composer-intent"
-							onClick={() => {
-								setNote((prev) =>
-									prev.trim() ? `${prev.trim()}，${intent.prefix}` : intent.prefix,
-								)
-								ref.current?.querySelector('input')?.focus()
-							}}
-						>
-							{intent.label}
-						</button>
-					))}
-				</div>
-			) : null}
-			<form
-				className="composer-row"
-				onSubmit={(event) => {
-					event.preventDefault()
-					if (note.trim()) onSubmit(note.trim())
-				}}
+		<div ref={ref} className="fixed z-50 w-[380px] max-w-[calc(100vw-24px)]" style={{ left, top }}>
+			<div
+				data-basalt-surface-root=""
+				data-basalt-floating=""
+				className="basalt-ui space-y-basalt-space-md rounded-basalt-card p-basalt-card ring-1 ring-basalt-border shadow-basalt-floating"
 			>
-				<Input
-					size="md"
-					aria-label="批注"
-					placeholder={placeholder}
-					value={note}
-					onValueChange={setNote}
-				/>
-				<Button
-					size="md"
-					variant="filled"
-					icon={<ArrowUp />}
-					aria-label="提交批注"
-					type="submit"
-					disabled={!note.trim()}
-				/>
-			</form>
-		</Glass>
+				<div className="flex items-center justify-between gap-basalt-space-md">
+					<Text size="sm" bold>
+						{isEntityTarget ? '批注名称 · AI 联动修正全文' : '写 Note · AI 修改'}
+					</Text>
+					<Button
+						variant="ghost"
+						size="icon-sm"
+						icon={<X />}
+						aria-label="取消"
+						onClick={onCancel}
+					/>
+				</div>
+				<blockquote className="m-0 border-l-2 border-basalt-primary pl-basalt-space-md text-basalt-sm text-basalt-muted-foreground">
+					{target.quote}
+				</blockquote>
+				<Separator />
+				{isEntityTarget ? (
+					<div className="flex flex-wrap gap-basalt-space-xs">
+						{ENTITY_QUICK_INTENTS.map((intent) => (
+							<Button
+								key={intent.label}
+								size="sm"
+								variant="outline"
+								onClick={() => {
+									setNote((prev) =>
+										prev.trim() ? `${prev.trim()}，${intent.prefix}` : intent.prefix,
+									)
+									ref.current?.querySelector('input')?.focus()
+								}}
+							>
+								{intent.label}
+							</Button>
+						))}
+					</div>
+				) : null}
+				<form
+					className="flex items-center gap-basalt-space-sm"
+					onSubmit={(event) => {
+						event.preventDefault()
+						if (note.trim()) onSubmit(note.trim())
+					}}
+				>
+					<Input
+						aria-label="批注"
+						placeholder={placeholder}
+						value={note}
+						className="min-w-0 flex-1"
+						onChange={(event) => setNote(event.target.value)}
+					/>
+					<Button
+						size="icon"
+						icon={<ArrowUp />}
+						aria-label="提交批注"
+						type="submit"
+						disabled={!note.trim()}
+					/>
+				</form>
+			</div>
+		</div>
 	)
 }
 
