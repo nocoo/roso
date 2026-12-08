@@ -659,4 +659,196 @@ describe('MeetingOrchestrator', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('runs dedicated translation LLM independently in parallel with main LLM without stale overwrites', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-trans-parallel-'))
+		try {
+			const vault = new WorkspaceVault(dir)
+			vault.setGlossary(['Magpie', 'RosoVault'])
+			const events: LiveWsEvent[] = []
+
+			let releaseMainLlm!: () => void
+			let mainLlmStarted!: () => void
+			const mainLlmStartedPromise = new Promise<void>((r) => {
+				mainLlmStarted = r
+			})
+			const mainLlmGate = new Promise<void>((r) => {
+				releaseMainLlm = r
+			})
+			let mainGenerateTextCalls = 0
+
+			const blockedMainLlm: LlmProvider = {
+				id: 'main-llm-blocked',
+				async generateText() {
+					mainGenerateTextCalls += 1
+					return 'main-text'
+				},
+				async generateWithTools() {
+					mainLlmStarted()
+					await mainLlmGate
+					return { text: 'done', toolCalls: [] }
+				},
+			}
+
+			const translationCalls: Array<{
+				systemPrompt: string
+				userPrompt: string
+				reasoningEffort?: string
+			}> = []
+			const pendingResolvers: Array<(value: string) => void> = []
+
+			const dedicatedTranslationLlm: LlmProvider = {
+				id: 'translation-llm-coding',
+				async generateText(opts) {
+					translationCalls.push({
+						systemPrompt: opts.systemPrompt,
+						userPrompt: opts.userPrompt,
+						reasoningEffort: opts.reasoningEffort,
+					})
+					if (opts.userPrompt.includes('FAIL_ME')) {
+						throw new Error('transient translation timeout')
+					}
+					if (opts.userPrompt.includes('HOLD_ME')) {
+						return new Promise<string>((resolve) => {
+							pendingResolvers.push(resolve)
+						})
+					}
+					return `译:${opts.userPrompt}`
+				},
+				async generateWithTools() {
+					throw new Error('translation LLM must not run workspace tools')
+				},
+			}
+
+			let emitRemoteEvent!: (text: string) => void
+			const manualStt: SttProvider = {
+				id: 'manual-stt',
+				capabilities: {
+					supportsStreaming: true,
+					supportsDiarization: false,
+					supportsHotwords: false,
+					supportedLanguages: ['en', 'zh'],
+				},
+				async createStreamSession(opts) {
+					if (opts.track === 'remote') {
+						let ts = 1000
+						emitRemoteEvent = (text: string) => {
+							opts.onEvent({
+								type: 'final',
+								track: 'remote',
+								speakerLabel: '远端-1',
+								text,
+								startMs: ts,
+								endMs: ts + 900,
+							})
+							ts += 1500
+						}
+					}
+					return {
+						pushPcm() {},
+						commit() {},
+						async close() {},
+					}
+				},
+			}
+
+			const orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => manualStt,
+				getLlmProvider: () => blockedMainLlm,
+				getTranslationLlmProvider: () => dedicatedTranslationLlm,
+				getTranslationReasoningEffort: () => 'low',
+				translationConcurrency: 1,
+				onEvent: (ev) => events.push(ev),
+				turnsPerWorkspaceTick: 1,
+			})
+
+			const mtg = vault.createMeeting({
+				title: 'Parallel Translation Sync',
+				mode: 'dual',
+				translation: { enabled: true, targetLang: 'zh', scope: 'remote' },
+			})
+			await orch.startMeeting(mtg.id)
+
+			// 1. Emit a turn that triggers BOTH main workspace tick AND translation lane.
+			// Main LLM stays blocked; translation LLM must complete immediately in parallel.
+			emitRemoteEvent('We should deploy Magpie with RosoVault today')
+			await mainLlmStartedPromise
+			await new Promise((r) => setTimeout(r, 30))
+
+			assert.equal(mainGenerateTextCalls, 0)
+			assert.equal(translationCalls.length, 1)
+			assert.equal(translationCalls[0]?.reasoningEffort, 'low')
+			assert.match(translationCalls[0]?.systemPrompt ?? '', /Simplified Chinese/)
+			assert.match(translationCalls[0]?.systemPrompt ?? '', /Magpie, RosoVault/)
+			const firstTurn = vault.getMeeting(mtg.id)?.turns.find((t) => t.id === 't-001')
+			assert.equal(firstTurn?.translation, '译:We should deploy Magpie with RosoVault today')
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'transcript_committed' &&
+						e.turn.id === 't-001' &&
+						e.turn.translation === '译:We should deploy Magpie with RosoVault today',
+				),
+			)
+
+			// 2. While translation for t-002 is in flight, mutate t-002 speaker/text (simulating
+			// concurrent main-LLM entity rename) and verify resolving translation preserves those edits.
+			emitRemoteEvent('HOLD_ME concurrent speaker update')
+			await new Promise((r) => setTimeout(r, 20))
+			const turn2 = vault.getMeeting(mtg.id)?.turns.find((t) => t.id === 't-002')
+			assert.ok(turn2)
+			vault.appendOrUpdateTurn(mtg.id, {
+				...turn2,
+				speaker: '远端-1 (刘伟)',
+				text: 'HOLD_ME concurrent speaker update corrected',
+			})
+			pendingResolvers.shift()?.('译:并发说话人更新')
+			await new Promise((r) => setTimeout(r, 20))
+
+			const mergedTurn2 = vault.getMeeting(mtg.id)?.turns.find((t) => t.id === 't-002')
+			assert.equal(mergedTurn2?.speaker, '远端-1 (刘伟)')
+			assert.equal(mergedTurn2?.text, 'HOLD_ME concurrent speaker update corrected')
+			assert.equal(mergedTurn2?.translation, '译:并发说话人更新')
+
+			// 3. Dedup pending turn when concurrency=1, handle non-fatal error, and verify generation invalidation
+			emitRemoteEvent('HOLD_ME stale generation check')
+			emitRemoteEvent('FAIL_ME translation error should be swallowed')
+			// Re-trigger setTranslation without lang change so pending queue deduplicates
+			orch.setTranslation(mtg.id, { enabled: true, scope: 'all' })
+			await new Promise((r) => setTimeout(r, 20))
+			// Switch targetLang mid-flight -> invalidates in-flight HOLD_ME job
+			orch.setTranslation(mtg.id, { enabled: true, targetLang: 'ja', scope: 'remote' })
+			// Resolve stale in-flight job; it must NOT overwrite with stale Chinese text
+			pendingResolvers.shift()?.('STALE_SHOULD_BE_DROPPED')
+			await new Promise((r) => setTimeout(r, 20))
+			assert.equal(
+				vault.getMeeting(mtg.id)?.turns.find((t) => t.id === 't-003')?.translation,
+				undefined,
+			)
+			// Drain queued Japanese HOLD_ME translations (t-002 then t-003 under concurrency=1)
+			for (let round = 0; round < 5 && pendingResolvers.length > 0; round++) {
+				pendingResolvers.shift()?.('日本語訳')
+				await new Promise((r) => setTimeout(r, 20))
+			}
+			const turn3 = vault.getMeeting(mtg.id)?.turns.find((t) => t.id === 't-003')
+			assert.equal(turn3?.translation, '日本語訳')
+
+			// 4. Disable translation mid-flight and discard meeting with active translation lane
+			emitRemoteEvent('HOLD_ME disabled mid flight')
+			await new Promise((r) => setTimeout(r, 20))
+			orch.setTranslation(mtg.id, { enabled: false })
+			pendingResolvers.shift()?.('SHOULD_NOT_APPLY_WHEN_DISABLED')
+			await new Promise((r) => setTimeout(r, 20))
+			const turn5 = vault.getMeeting(mtg.id)?.turns.find((t) => t.id === 't-005')
+			assert.equal(turn5?.translation, undefined)
+
+			releaseMainLlm()
+			await orch.discardMeeting(mtg.id)
+			await orch.closeAll()
+			vault.close()
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })

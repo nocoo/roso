@@ -113,7 +113,7 @@ flowchart LR
 - **首期默认实现（`OpenAiCompatibleLlmProvider` → 本机 Magpie 网关）**：
   - 默认 Base URL：`http://127.0.0.1:3425/v1`
   - 默认模型：**`group/workflow`**（默认 API Key `magpie`，均可在 Web 设置页随时切换为其他网关、云端 API 或本地 Ollama 模型）。
-  - **KV Cache 亲和**：周期性 Workspace 梳理、用户划选 Note 定向修订、会中 Copilot 与会后纪要默认共享同一 `group/workflow` 模型与稳定系统前缀，最大化命中网关 Prompt Prefix Cache；按需翻译可复用该模型或在设置页单独指定轻量快模型。
+  - **KV Cache 亲和与独立翻译通道**：周期性 Workspace 梳理、用户划选 Note 定向修订、会中 Copilot 与会后纪要共享主模型 `group/workflow` 与稳定系统前缀，最大化命中网关 Prompt Prefix Cache；实时翻译通过独立 `translationLlm` 配置（默认本机 Magpie `group/coding`，`reasoningEffort: low`）在独立并发通道中与主模型并行运行，互不阻塞。
 
 ---
 
@@ -125,7 +125,7 @@ flowchart LR
 
 存放**机器级设置与敏感凭据**（不放进用户可同步/分享的会议目录，彻底杜绝网盘或 Git 同步泄露 API Key）：
 
-- `settings` 表：当前激活的 `workspaceRootDir`、LLM 配置（`baseUrl`、`model`、`reasoningEffort`、本机网关令牌）、STT 无密钥配置（`provider`、`maiHost`、`azureTenantId`、`streamingDeployment`、`fastModel`）、默认翻译策略（默认 `enabled = false`）、已启用插件开关。
+- `settings` 表：当前激活的 `workspaceRootDir`、主 LLM 配置（`llm`：`baseUrl`、`model`、`reasoningEffort`、本机网关令牌）、独立翻译 LLM 配置（`translationLlm`：默认本机 Magpie `group/coding` + `reasoningEffort: low`）、STT 无密钥配置（`provider`、`maiHost`、`azureTenantId`、`streamingDeployment`、`fastModel`）、默认翻译策略（默认 `enabled = false`）、已启用插件开关。
 - Web UI 通过 `GET / PUT /api/settings` 读写配置；接口向前端返回脱敏视图（仅返回 `hasApiKey: true/false`，不回传明文密钥），支持一键「测试连接（Test Connection）」。
 
 ### 5.2 用户工作区目录（`<UserWorkspaceRoot>/`）

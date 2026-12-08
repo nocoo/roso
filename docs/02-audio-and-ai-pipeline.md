@@ -95,7 +95,7 @@ First let's align on storing settings and meetings in SQLite.
 ## 3. 按需实时翻译流水线
 
 - **默认不翻译**：新建会议默认关闭翻译；用户可在 Web 设置页配置全局偏好，或在会中顶部栏随时开启并选择 `targetLang`（目标语言）与翻译范围（仅远端 / 全部说话人 / 自动跳过同语种）。
-- **增量翻译回填**：仅在句末 `committed` 后异步调用 `LlmProvider`（默认走 Magpie 或用户在设置页指定的轻量翻译模型），携带 `glossary.md` 热词表与前 2 句上下文完成翻译，按 `turnId` 写入 `roso.sqlite`、推送前端双语流并更新 `transcript.md`。
+- **独立并行翻译通道与增量回填**：句末 `committed` 后投递至独立 `translationLanes` 并发队列（默认上限 3，与主 LLM 的串行 Workspace/批注队列完全解耦并行），调用专用 `translationLlm`（默认本机 Magpie `group/coding`，`reasoningEffort: low`）并携带 `glossary.md` 热词表完成翻译；回写前按最新 `turnId` 合并，避免覆盖主模型并发执行的说话人/术语修正，切换目标语言或关闭翻译时立即递世代数丢弃过期结果。
 
 ---
 

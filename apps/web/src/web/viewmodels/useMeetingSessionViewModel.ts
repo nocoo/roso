@@ -438,6 +438,7 @@ export function useMeetingSessionViewModel() {
 			workspaceRootDir?: string
 			theme?: 'light' | 'dark'
 			llm?: Partial<AppSettings['llm']>
+			translationLlm?: Partial<AppSettings['translationLlm']>
 			stt?: Partial<AppSettings['stt']>
 			translation?: Partial<AppSettings['translation']>
 			enabledPlugins?: string[]
@@ -466,7 +467,7 @@ export function useMeetingSessionViewModel() {
 		[],
 	)
 
-	const testConnection = useCallback(async (target: 'llm' | 'stt') => {
+	const testConnection = useCallback(async (target: 'llm' | 'translationLlm' | 'stt') => {
 		const res = await fetch('/api/settings/test', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },

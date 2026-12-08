@@ -92,6 +92,10 @@ test('completes full Basalt meeting lifecycle: create, live transcript & workspa
 
 	// 7. Persist Settings in app.sqlite
 	await page.getByRole('button', { name: '设置' }).click()
+	await expect(page.getByLabel('翻译模型 Base URL', { exact: true })).toHaveValue(
+		'http://127.0.0.1:3425/v1',
+	)
+	await expect(page.getByLabel('翻译模型', { exact: true })).toHaveValue('group/coding')
 	await page.getByLabel('新热词').fill('ScreenCaptureKit2')
 	await page.getByRole('button', { name: '添加热词' }).click()
 	await expect(page.getByRole('button', { name: '移除热词 ScreenCaptureKit2' })).toBeVisible()

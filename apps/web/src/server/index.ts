@@ -122,6 +122,7 @@ export interface DaemonOptions {
 	builtinPluginsDir?: string
 	sttProvider?: SttProvider
 	llmProvider?: LlmProvider
+	translationLlmProvider?: LlmProvider
 	mockAutoPulseMs?: number
 }
 
@@ -286,6 +287,17 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		})
 	}
 
+	const getTranslationLlmProvider = (): LlmProvider => {
+		if (options.translationLlmProvider) return options.translationLlmProvider
+		if (useMockEnv) return new MockLlmProvider()
+		const cfg = settings.get().translationLlm
+		return new MagpieLlmProvider({
+			baseUrl: cfg.baseUrl,
+			model: cfg.model,
+			apiKey: cfg.apiKey,
+		})
+	}
+
 	const wsClients = new Set<WebSocket>()
 	const broadcast = (event: LiveWsEvent): void => {
 		const payload = JSON.stringify(event)
@@ -301,7 +313,9 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			vault: targetVault,
 			getSttProvider,
 			getLlmProvider,
+			getTranslationLlmProvider,
 			getReasoningEffort: () => settings.get().llm.reasoningEffort,
+			getTranslationReasoningEffort: () => settings.get().translationLlm.reasoningEffort,
 			onEvent: broadcast,
 			helperWsUrl,
 			mockAutoPulseMs: options.mockAutoPulseMs ?? (useMockEnv ? 750 : 0),
@@ -368,7 +382,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			}
 
 			if (method === 'POST' && path === '/api/settings/test') {
-				const body = (await readJsonBody(req)) as { target?: 'llm' | 'stt' }
+				const body = (await readJsonBody(req)) as { target?: 'llm' | 'translationLlm' | 'stt' }
 				if (body.target === 'stt') {
 					const provider = getSttProvider()
 					const result = provider.probeConnection
@@ -377,7 +391,8 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					sendJson(res, 200, result)
 					return
 				}
-				const provider = getLlmProvider()
+				const provider =
+					body.target === 'translationLlm' ? getTranslationLlmProvider() : getLlmProvider()
 				const result = provider.probeConnection
 					? await provider.probeConnection()
 					: { ok: true, latencyMs: 1, message: `${provider.id} ready` }

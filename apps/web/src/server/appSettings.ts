@@ -8,14 +8,25 @@ const DEFAULT_ENABLED_PLUGINS = ['pptx-deck', 'weekly-report']
 
 export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSettings {
 	const workspaceRootDir = env.ROSO_WORKSPACE_DIR?.trim() || join(homedir(), 'Documents', 'Roso')
+	const magpieBaseUrl = (env.MAGPIE_BASE_URL?.trim() || 'http://127.0.0.1:3425/v1').replace(
+		/\/+$/,
+		'',
+	)
+	const magpieApiKey = env.MAGPIE_API_KEY ?? 'magpie'
 	return {
 		workspaceRootDir: resolve(workspaceRootDir.replace(/^~(?=$|\/)/, homedir())),
 		theme: 'light',
 		llm: {
-			baseUrl: (env.MAGPIE_BASE_URL?.trim() || 'http://127.0.0.1:3425/v1').replace(/\/+$/, ''),
+			baseUrl: magpieBaseUrl,
 			model: env.MAGPIE_MODEL?.trim() || 'group/workflow',
 			reasoningEffort: 'medium',
-			apiKey: env.MAGPIE_API_KEY ?? 'magpie',
+			apiKey: magpieApiKey,
+		},
+		translationLlm: {
+			baseUrl: (env.TRANSLATION_BASE_URL?.trim() || magpieBaseUrl).replace(/\/+$/, ''),
+			model: env.TRANSLATION_MODEL?.trim() || 'group/coding',
+			reasoningEffort: 'low',
+			apiKey: env.TRANSLATION_API_KEY ?? magpieApiKey,
 		},
 		stt: {
 			provider: env.ROSO_AI_MOCK === '1' ? 'mock' : 'mai',
@@ -38,6 +49,7 @@ export interface UpdateAppSettingsInput {
 	workspaceRootDir?: string
 	theme?: 'light' | 'dark'
 	llm?: Partial<AppSettings['llm']>
+	translationLlm?: Partial<AppSettings['translationLlm']>
 	stt?: Partial<AppSettings['stt']>
 	translation?: Partial<AppSettings['translation']>
 	enabledPlugins?: string[]
@@ -77,6 +89,7 @@ export class AppSettingsStore {
 				...defaults,
 				...saved,
 				llm: { ...defaults.llm, ...saved.llm },
+				translationLlm: { ...defaults.translationLlm, ...saved.translationLlm },
 				stt: { ...defaults.stt, ...saved.stt },
 				translation: { ...defaults.translation, ...saved.translation },
 				enabledPlugins: saved.enabledPlugins ?? defaults.enabledPlugins,
@@ -111,6 +124,12 @@ export class AppSettingsStore {
 				reasoningEffort: this.current.llm.reasoningEffort,
 				hasApiKey: Boolean(this.current.llm.apiKey.trim()),
 			},
+			translationLlm: {
+				baseUrl: this.current.translationLlm.baseUrl,
+				model: this.current.translationLlm.model,
+				reasoningEffort: this.current.translationLlm.reasoningEffort,
+				hasApiKey: Boolean(this.current.translationLlm.apiKey.trim()),
+			},
 			stt: { ...this.current.stt },
 			translation: { ...this.current.translation },
 			enabledPlugins: [...this.current.enabledPlugins],
@@ -133,6 +152,18 @@ export class AppSettingsStore {
 				baseUrl: (patch.llm?.baseUrl?.trim() || this.current.llm.baseUrl).replace(/\/+$/, ''),
 				model: patch.llm?.model?.trim() || this.current.llm.model,
 				apiKey: patch.llm?.apiKey !== undefined ? patch.llm.apiKey : this.current.llm.apiKey,
+			},
+			translationLlm: {
+				...this.current.translationLlm,
+				...patch.translationLlm,
+				baseUrl: (
+					patch.translationLlm?.baseUrl?.trim() || this.current.translationLlm.baseUrl
+				).replace(/\/+$/, ''),
+				model: patch.translationLlm?.model?.trim() || this.current.translationLlm.model,
+				apiKey:
+					patch.translationLlm?.apiKey !== undefined
+						? patch.translationLlm.apiKey
+						: this.current.translationLlm.apiKey,
 			},
 			stt: {
 				...this.current.stt,

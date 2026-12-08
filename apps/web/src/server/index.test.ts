@@ -85,14 +85,22 @@ describe('Daemon HTTP & WS contract', () => {
 			body: JSON.stringify({
 				theme: 'dark',
 				llm: { reasoningEffort: 'high' },
+				translationLlm: { model: 'group/coding', reasoningEffort: 'low' },
 			}),
 		})
 		assert.equal(putSettings.status, 200)
 		const settingsJson = (await putSettings.json()) as {
-			settings: { theme: string; llm: { reasoningEffort: string } }
+			settings: {
+				theme: string
+				llm: { reasoningEffort: string }
+				translationLlm: { model: string; reasoningEffort: string; hasApiKey: boolean }
+			}
 		}
 		assert.equal(settingsJson.settings.theme, 'dark')
 		assert.equal(settingsJson.settings.llm.reasoningEffort, 'high')
+		assert.equal(settingsJson.settings.translationLlm.model, 'group/coding')
+		assert.equal(settingsJson.settings.translationLlm.reasoningEffort, 'low')
+		assert.equal(settingsJson.settings.translationLlm.hasApiKey, true)
 
 		const probeLlm = await fetch(`${baseUrl}/api/settings/test`, {
 			method: 'POST',
@@ -101,6 +109,14 @@ describe('Daemon HTTP & WS contract', () => {
 		})
 		assert.equal(probeLlm.status, 200)
 		assert.equal(((await probeLlm.json()) as { ok: boolean }).ok, true)
+
+		const probeTranslationLlm = await fetch(`${baseUrl}/api/settings/test`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ target: 'translationLlm' }),
+		})
+		assert.equal(probeTranslationLlm.status, 200)
+		assert.equal(((await probeTranslationLlm.json()) as { ok: boolean }).ok, true)
 
 		const putGlossary = await fetch(`${baseUrl}/api/glossary`, {
 			method: 'PUT',

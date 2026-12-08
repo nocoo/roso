@@ -42,13 +42,17 @@ const SECTIONS = [
 	{ id: 'appearance', label: '外观' },
 ]
 
+type ConnectionTestTarget = 'llm' | 'translationLlm' | 'stt'
+
 function TestButton({
 	target,
 	onTest,
 	notify,
 }: {
-	target: 'llm' | 'stt'
-	onTest: (target: 'llm' | 'stt') => Promise<{ ok: boolean; latencyMs: number; message: string }>
+	target: ConnectionTestTarget
+	onTest: (
+		target: ConnectionTestTarget,
+	) => Promise<{ ok: boolean; latencyMs: number; message: string }>
 	notify: (text: string) => void
 }) {
 	const [status, setStatus] = useState<'idle' | 'testing' | 'ok' | 'err'>('idle')
@@ -91,12 +95,13 @@ export function SettingsView({
 		workspaceRootDir?: string
 		theme?: 'light' | 'dark'
 		llm?: Partial<AppSettings['llm']>
+		translationLlm?: Partial<AppSettings['translationLlm']>
 		stt?: Partial<AppSettings['stt']>
 		translation?: Partial<AppSettings['translation']>
 		enabledPlugins?: string[]
 	}) => Promise<PublicAppSettings>
 	onTestConnection: (
-		target: 'llm' | 'stt',
+		target: ConnectionTestTarget,
 	) => Promise<{ ok: boolean; latencyMs: number; message: string }>
 	onSaveGlossary: (terms: string[]) => Promise<string[]>
 	onRebuildIndex: () => Promise<{ rebuiltMeetings: number }>
@@ -126,6 +131,15 @@ export function SettingsView({
 	const [transScope, setTransScope] = useState<TranslationSettings['scope']>(
 		settings?.translation.scope ?? 'auto',
 	)
+	const [transBaseUrl, setTransBaseUrl] = useState(
+		settings?.translationLlm.baseUrl ?? 'http://127.0.0.1:3425/v1',
+	)
+	const [transModel, setTransModel] = useState(settings?.translationLlm.model ?? 'group/coding')
+	const [transReasoningEffort, setTransReasoningEffort] = useState<ReasoningEffort>(
+		settings?.translationLlm.reasoningEffort ?? 'low',
+	)
+	const [editingTransKey, setEditingTransKey] = useState(false)
+	const [transApiKeyDraft, setTransApiKeyDraft] = useState('')
 	const [termDraft, setTermDraft] = useState('')
 	const [saving, setSaving] = useState(false)
 
@@ -135,6 +149,9 @@ export function SettingsView({
 		setBaseUrl(settings.llm.baseUrl)
 		setModel(settings.llm.model)
 		setReasoningEffort(settings.llm.reasoningEffort)
+		setTransBaseUrl(settings.translationLlm.baseUrl)
+		setTransModel(settings.translationLlm.model)
+		setTransReasoningEffort(settings.translationLlm.reasoningEffort)
 		setSttProvider(settings.stt.provider)
 		setMaiHost(settings.stt.maiHost)
 		setAzureTenantId(settings.stt.azureTenantId)
@@ -157,6 +174,12 @@ export function SettingsView({
 					reasoningEffort,
 					...(editingKey ? { apiKey: apiKeyDraft } : {}),
 				},
+				translationLlm: {
+					baseUrl: transBaseUrl,
+					model: transModel,
+					reasoningEffort: transReasoningEffort,
+					...(editingTransKey ? { apiKey: transApiKeyDraft } : {}),
+				},
 				stt: {
 					provider: sttProvider,
 					maiHost,
@@ -172,6 +195,8 @@ export function SettingsView({
 			})
 			setEditingKey(false)
 			setApiKeyDraft('')
+			setEditingTransKey(false)
+			setTransApiKeyDraft('')
 			notify('设置已写入 app.sqlite')
 		} finally {
 			setSaving(false)
@@ -368,7 +393,7 @@ export function SettingsView({
 					</section>
 
 					<section id="set-translation">
-						<SectionRule title="翻译" hint="实时翻译默认关闭，支持会中随时切换">
+						<SectionRule title="翻译" hint="独立翻译模型与主模型并行运行，支持会中随时切换">
 							<LayerCard>
 								<LayerCard.Body className="space-y-basalt-layout">
 									<div className="flex items-center justify-between gap-basalt-space-lg">
@@ -416,6 +441,71 @@ export function SettingsView({
 											<Radio.Item value="all">全部</Radio.Item>
 											<Radio.Item value="auto">跳过同语种</Radio.Item>
 										</RadioGroup>
+									</Field>
+
+									<Separator />
+
+									<Field label="翻译模型 Base URL" hint="默认复用本机 Magpie，与主语言模型独立并行">
+										<Input
+											aria-label="翻译模型 Base URL"
+											value={transBaseUrl}
+											onChange={(e) => setTransBaseUrl(e.target.value)}
+											className="font-basalt-mono"
+										/>
+									</Field>
+
+									<Field label="翻译模型" hint="实时译文专用通道，不阻塞纪要整理与批注修订">
+										<Input
+											aria-label="翻译模型"
+											value={transModel}
+											onChange={(e) => setTransModel(e.target.value)}
+											className="font-basalt-mono"
+										/>
+									</Field>
+
+									<Field label="翻译推理强度">
+										<SegmentControl
+											aria-label="翻译推理强度"
+											value={transReasoningEffort}
+											onValueChange={(v) => setTransReasoningEffort(v as ReasoningEffort)}
+											options={[
+												{ value: 'low', label: '低' },
+												{ value: 'medium', label: '中' },
+												{ value: 'high', label: '高' },
+											]}
+										/>
+									</Field>
+
+									<Field label="翻译网关凭证" hint="仅返回 hasApiKey，不向前端回传明文">
+										<div className="flex flex-wrap items-center gap-basalt-space-sm">
+											{editingTransKey ? (
+												<SensitiveInput
+													aria-label="翻译网关凭证"
+													placeholder="输入新的 Bearer Token"
+													revealLabel="显示凭证"
+													hideLabel="隐藏凭证"
+													value={transApiKeyDraft}
+													onChange={(e) => setTransApiKeyDraft(e.target.value)}
+													className="min-w-52 flex-1 font-basalt-mono"
+												/>
+											) : (
+												<Badge tone={settings?.translationLlm.hasApiKey ? 'success' : 'neutral'}>
+													<KeyRound className="size-basalt-icon-sm" />
+													{settings?.translationLlm.hasApiKey ? '已保存 · ••••••••' : '未配置'}
+												</Badge>
+											)}
+											<Button
+												variant="outline"
+												onClick={() => setEditingTransKey(!editingTransKey)}
+											>
+												{editingTransKey ? '取消' : '替换'}
+											</Button>
+											<TestButton
+												target="translationLlm"
+												onTest={onTestConnection}
+												notify={notify}
+											/>
+										</div>
 									</Field>
 								</LayerCard.Body>
 							</LayerCard>

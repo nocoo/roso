@@ -217,15 +217,25 @@ export interface MeetingDetail extends MeetingSummary {
 	hasAudio: { mic: boolean; remote: boolean }
 }
 
+export interface LlmConfig {
+	baseUrl: string
+	model: string
+	reasoningEffort: ReasoningEffort
+	apiKey: string
+}
+
+export interface PublicLlmConfig {
+	baseUrl: string
+	model: string
+	reasoningEffort: ReasoningEffort
+	hasApiKey: boolean
+}
+
 export interface AppSettings {
 	workspaceRootDir: string
 	theme: 'light' | 'dark'
-	llm: {
-		baseUrl: string
-		model: string
-		reasoningEffort: ReasoningEffort
-		apiKey: string
-	}
+	llm: LlmConfig
+	translationLlm: LlmConfig
 	stt: {
 		provider: 'mai' | 'mock'
 		maiHost: string
@@ -240,12 +250,8 @@ export interface AppSettings {
 export interface PublicAppSettings {
 	workspaceRootDir: string
 	theme: 'light' | 'dark'
-	llm: {
-		baseUrl: string
-		model: string
-		reasoningEffort: ReasoningEffort
-		hasApiKey: boolean
-	}
+	llm: PublicLlmConfig
+	translationLlm: PublicLlmConfig
 	stt: {
 		provider: 'mai' | 'mock'
 		maiHost: string

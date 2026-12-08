@@ -786,11 +786,27 @@ interface AiQueueState {
 	annotations: UserAnnotation[]
 }
 
+interface TranslationJob {
+	turnId: string
+	sourceText: string
+	settings: TranslationSettings
+	generation: number
+}
+
+interface TranslationLane {
+	generation: number
+	active: number
+	pending: TranslationJob[]
+}
+
 export interface OrchestratorOptions {
 	vault: WorkspaceVault
 	getSttProvider: () => SttProvider
 	getLlmProvider: () => LlmProvider
+	getTranslationLlmProvider?: () => LlmProvider
 	getReasoningEffort?: () => ReasoningEffort
+	getTranslationReasoningEffort?: () => ReasoningEffort
+	translationConcurrency?: number
 	onEvent?: (event: LiveWsEvent) => void
 	helperWsUrl?: string
 	turnsPerWorkspaceTick?: number
@@ -801,20 +817,27 @@ export class MeetingOrchestrator {
 	private readonly vault: WorkspaceVault
 	private readonly getStt: () => SttProvider
 	private readonly getLlm: () => LlmProvider
+	private readonly getTranslationLlm: () => LlmProvider
 	private readonly getEffort: () => ReasoningEffort
+	private readonly getTranslationEffort: () => ReasoningEffort
+	private readonly translationConcurrency: number
 	private readonly emit: (event: LiveWsEvent) => void
 	private readonly helperWsUrl?: string
 	private readonly turnsPerTick: number
 	private readonly mockAutoPulseMs: number
 	private readonly sessions = new Map<string, ActiveSession>()
 	private readonly queues = new Map<string, AiQueueState>()
+	private readonly translationLanes = new Map<string, TranslationLane>()
 	private readonly discarded = new Set<string>()
 
 	constructor(options: OrchestratorOptions) {
 		this.vault = options.vault
 		this.getStt = options.getSttProvider
 		this.getLlm = options.getLlmProvider
+		this.getTranslationLlm = options.getTranslationLlmProvider ?? options.getLlmProvider
 		this.getEffort = options.getReasoningEffort ?? (() => 'medium')
+		this.getTranslationEffort = options.getTranslationReasoningEffort ?? (() => 'low')
+		this.translationConcurrency = Math.max(1, options.translationConcurrency ?? 3)
 		this.emit = options.onEvent ?? (() => {})
 		this.helperWsUrl = options.helperWsUrl
 		this.turnsPerTick = options.turnsPerWorkspaceTick ?? 2
@@ -1036,7 +1059,7 @@ export class MeetingOrchestrator {
 
 		const detail = this.vault.getMeeting(session.meetingId)
 		if (detail && shouldTranslateText(turn.text, turn.track, detail.translation)) {
-			void this.translateTurn(session.meetingId, turn, detail.translation)
+			this.enqueueTranslation(session.meetingId, turn, detail.translation)
 		}
 
 		session.dirtyTurnsSinceTick += 1
@@ -1046,25 +1069,75 @@ export class MeetingOrchestrator {
 		}
 	}
 
-	private async translateTurn(
+	private getOrCreateTranslationLane(meetingId: string): TranslationLane {
+		let lane = this.translationLanes.get(meetingId)
+		if (!lane) {
+			lane = { generation: 0, active: 0, pending: [] }
+			this.translationLanes.set(meetingId, lane)
+		}
+		return lane
+	}
+
+	private enqueueTranslation(
 		meetingId: string,
 		turn: TranscriptTurn,
 		settings: TranslationSettings,
+	): void {
+		const lane = this.getOrCreateTranslationLane(meetingId)
+		const job: TranslationJob = {
+			turnId: turn.id,
+			sourceText: turn.text,
+			settings: { ...settings },
+			generation: lane.generation,
+		}
+		const existingIdx = lane.pending.findIndex((item) => item.turnId === turn.id)
+		if (existingIdx >= 0) {
+			lane.pending[existingIdx] = job
+		} else {
+			lane.pending.push(job)
+		}
+		this.pumpTranslationLane(meetingId, lane)
+	}
+
+	private pumpTranslationLane(meetingId: string, lane: TranslationLane): void {
+		while (lane.active < this.translationConcurrency) {
+			const job = lane.pending.shift()
+			if (!job) break
+			lane.active += 1
+			void this.runTranslationJob(meetingId, lane, job).finally(() => {
+				lane.active -= 1
+				this.pumpTranslationLane(meetingId, lane)
+			})
+		}
+	}
+
+	private async runTranslationJob(
+		meetingId: string,
+		lane: TranslationLane,
+		job: TranslationJob,
 	): Promise<void> {
 		try {
 			const langLabel =
-				settings.targetLang === 'zh'
+				job.settings.targetLang === 'zh'
 					? 'Simplified Chinese'
-					: settings.targetLang === 'en'
+					: job.settings.targetLang === 'en'
 						? 'English'
 						: 'Japanese'
-			const translated = await this.getLlm().generateText({
-				systemPrompt: `Translate the user's meeting utterance accurately into ${langLabel}. Output ONLY the translated text without quotes or commentary.`,
-				userPrompt: turn.text,
-				reasoningEffort: 'low',
+			const glossary = this.vault.getGlossary()
+			const glossaryHint =
+				glossary.length > 0
+					? ` Keep these domain terms accurate: ${glossary.slice(0, 40).join(', ')}.`
+					: ''
+			const translated = await this.getTranslationLlm().generateText({
+				systemPrompt: `Translate the user's meeting utterance accurately into ${langLabel}.${glossaryHint} Output ONLY the translated text without quotes or commentary.`,
+				userPrompt: job.sourceText,
+				reasoningEffort: this.getTranslationEffort(),
 			})
-			if (!translated.trim() || this.discarded.has(meetingId)) return
-			const updated: TranscriptTurn = { ...turn, translation: translated.trim() }
+			const clean = translated.trim()
+			if (!clean || this.discarded.has(meetingId) || lane.generation !== job.generation) return
+			const latestTurn = this.vault.getMeeting(meetingId)?.turns.find((t) => t.id === job.turnId)
+			if (!latestTurn) return
+			const updated: TranscriptTurn = { ...latestTurn, translation: clean }
 			this.vault.appendOrUpdateTurn(meetingId, updated)
 			this.emit({ type: 'transcript_committed', meetingId, turn: updated })
 		} catch {
@@ -1185,6 +1258,11 @@ export class MeetingOrchestrator {
 		if (queue) {
 			queue.annotations.length = 0
 			queue.periodicScheduled = false
+		}
+		const lane = this.translationLanes.get(meetingId)
+		if (lane) {
+			lane.generation += 1
+			lane.pending.length = 0
 		}
 
 		const session = this.sessions.get(meetingId)
@@ -1410,10 +1488,20 @@ export class MeetingOrchestrator {
 		const summary = this.vault.updateMeetingStatus(meetingId, { translation: next })
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
 
+		const lane = this.getOrCreateTranslationLane(meetingId)
+		const langChanged = next.targetLang !== detail.translation.targetLang
+		if (!next.enabled || langChanged) {
+			lane.generation += 1
+			lane.pending.length = 0
+		}
+
 		if (next.enabled) {
 			for (const turn of detail.turns) {
-				if (!turn.translation && shouldTranslateText(turn.text, turn.track, next)) {
-					void this.translateTurn(meetingId, turn, next)
+				if (
+					(langChanged || !turn.translation) &&
+					shouldTranslateText(turn.text, turn.track, next)
+				) {
+					this.enqueueTranslation(meetingId, turn, next)
 				}
 			}
 		}
@@ -1818,6 +1906,11 @@ export class MeetingOrchestrator {
 	}
 
 	async closeAll(): Promise<void> {
+		for (const lane of this.translationLanes.values()) {
+			lane.generation += 1
+			lane.pending.length = 0
+		}
+		this.translationLanes.clear()
 		for (const [, session] of this.sessions) {
 			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
 			session.helperWs?.close()
