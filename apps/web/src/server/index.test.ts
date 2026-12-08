@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, it } from 'node:test'
@@ -565,5 +565,134 @@ describe('Daemon HTTP & WS contract', () => {
 			meetings: unknown[]
 		}
 		assert.equal(listAfterSwitch.meetings.length, 0)
+	})
+
+	it('exposes mock STT provider in public settings when MockSttProvider is injected and isolates host Magpie keys', async () => {
+		const mockDir = mkdtempSync(join(tmpdir(), 'roso-daemon-mock-stt-'))
+		const unconfiguredDir = mkdtempSync(join(tmpdir(), 'roso-daemon-no-stt-'))
+		const envMagpieDir = mkdtempSync(join(tmpdir(), 'roso-daemon-env-magpie-'))
+		const prevGeminiKey = process.env.GEMINI_API_KEY
+		const prevMagpiePath = process.env.MAGPIE_PROVIDERS_PATH
+		delete process.env.GEMINI_API_KEY
+		delete process.env.MAGPIE_PROVIDERS_PATH
+
+		try {
+			const mockDaemon = createDaemon({
+				workspaceDir: mockDir,
+				sttProvider: new MockSttProvider(),
+				llmProvider: new MockLlmProvider(),
+				translationLlmProvider: new MockLlmProvider(),
+				helperHttpUrl: 'http://127.0.0.1:1',
+				helperWsUrl: 'ws://127.0.0.1:1',
+			})
+			mockDaemon.server.listen(0, '127.0.0.1')
+			await once(mockDaemon.server, 'listening')
+			cleanupTasks.push(async () => {
+				await mockDaemon.close()
+				rmSync(mockDir, { recursive: true, force: true })
+			})
+
+			const mockAddr = mockDaemon.server.address()
+			assert.ok(mockAddr && typeof mockAddr !== 'string')
+			const mockBase = `http://127.0.0.1:${mockAddr.port}`
+
+			const getSettings = (await (await fetch(`${mockBase}/api/settings`)).json()) as {
+				settings: { stt: { provider: string; hasApiKey: boolean; apiKeySource: string } }
+			}
+			assert.equal(getSettings.settings.stt.provider, 'mock')
+			assert.equal(getSettings.settings.stt.hasApiKey, false)
+			assert.equal(getSettings.settings.stt.apiKeySource, 'none')
+
+			const putSettings = (await (
+				await fetch(`${mockBase}/api/settings`, {
+					method: 'PUT',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ theme: 'dark' }),
+				})
+			).json()) as {
+				settings: { stt: { provider: string } }
+			}
+			assert.equal(putSettings.settings.stt.provider, 'mock')
+
+			// Isolated daemon without injected sttProvider does not read host ~/.config/magpie/providers.json
+			const bareDaemon = createDaemon({
+				workspaceDir: unconfiguredDir,
+				llmProvider: new MockLlmProvider(),
+				helperHttpUrl: 'http://127.0.0.1:1',
+				helperWsUrl: 'ws://127.0.0.1:1',
+			})
+			bareDaemon.server.listen(0, '127.0.0.1')
+			await once(bareDaemon.server, 'listening')
+			cleanupTasks.push(async () => {
+				await bareDaemon.close()
+				rmSync(unconfiguredDir, { recursive: true, force: true })
+			})
+
+			const bareAddr = bareDaemon.server.address()
+			assert.ok(bareAddr && typeof bareAddr !== 'string')
+			const bareBase = `http://127.0.0.1:${bareAddr.port}`
+
+			const bareSettings = (await (await fetch(`${bareBase}/api/settings`)).json()) as {
+				settings: { stt: { provider: string; hasApiKey: boolean; apiKeySource: string } }
+			}
+			assert.equal(bareSettings.settings.stt.provider, 'gemini')
+			assert.equal(bareSettings.settings.stt.hasApiKey, false)
+			assert.equal(bareSettings.settings.stt.apiKeySource, 'none')
+
+			const created = (await (
+				await fetch(`${bareBase}/api/meetings`, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ title: 'Unconfigured STT Check' }),
+				})
+			).json()) as { meeting: { id: string } }
+			const startRes = await fetch(`${bareBase}/api/meetings/${created.meeting.id}/start`, {
+				method: 'POST',
+			})
+			assert.equal(startRes.status, 400)
+			const errBody = (await startRes.json()) as { error: string }
+			assert.equal(errBody.error, 'STT_NOT_CONFIGURED')
+
+			// Explicit MAGPIE_PROVIDERS_PATH still works when !useGlobalAppDb
+			const explicitMagpieFile = join(envMagpieDir, 'providers.json')
+			writeFileSync(
+				explicitMagpieFile,
+				JSON.stringify({ providers: [{ id: 'google', preset: 'google', key: 'env-magpie-key' }] }),
+			)
+			process.env.MAGPIE_PROVIDERS_PATH = explicitMagpieFile
+
+			const envMagpieDaemon = createDaemon({
+				workspaceDir: envMagpieDir,
+				llmProvider: new MockLlmProvider(),
+				helperHttpUrl: 'http://127.0.0.1:1',
+				helperWsUrl: 'ws://127.0.0.1:1',
+			})
+			envMagpieDaemon.server.listen(0, '127.0.0.1')
+			await once(envMagpieDaemon.server, 'listening')
+			cleanupTasks.push(async () => {
+				await envMagpieDaemon.close()
+				rmSync(envMagpieDir, { recursive: true, force: true })
+			})
+
+			const envAddr = envMagpieDaemon.server.address()
+			assert.ok(envAddr && typeof envAddr !== 'string')
+			const envSettings = (await (
+				await fetch(`http://127.0.0.1:${envAddr.port}/api/settings`)
+			).json()) as {
+				settings: { stt: { provider: string; hasApiKey: boolean; apiKeySource: string } }
+			}
+			assert.equal(envSettings.settings.stt.provider, 'gemini')
+			assert.equal(envSettings.settings.stt.hasApiKey, true)
+			assert.equal(envSettings.settings.stt.apiKeySource, 'magpie')
+		} finally {
+			if (prevGeminiKey !== undefined) {
+				process.env.GEMINI_API_KEY = prevGeminiKey
+			}
+			if (prevMagpiePath !== undefined) {
+				process.env.MAGPIE_PROVIDERS_PATH = prevMagpiePath
+			} else {
+				delete process.env.MAGPIE_PROVIDERS_PATH
+			}
+		}
 	})
 })
