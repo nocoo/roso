@@ -57,8 +57,9 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		await page.getByLabel('标题', { exact: true }).fill('后续跟进会')
 		await page.getByRole('radio', { name: '纯麦' }).click()
 		await page.getByRole('button', { name: '开始录制' }).click()
-		await expect(page.getByText('关联 核心版本评审 v2')).toBeVisible()
-		await expect(page.getByText('Roso · 纯麦')).toBeVisible()
+		await expect(page.getByText('关联 核心版本评审 v2 · 纯麦录制')).toBeVisible()
+		await expect(page.getByLabel('麦克风电平')).toBeVisible()
+		await expect(page.getByLabel('系统音频电平')).toBeHidden()
 
 		// End follow-up cleanly
 		await page.getByRole('button', { name: '结束', exact: true }).click()
