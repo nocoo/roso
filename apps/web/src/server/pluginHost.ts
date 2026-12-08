@@ -347,7 +347,7 @@ export class PluginHost {
 			const timeout = setTimeout(() => {
 				child.kill('SIGKILL')
 				rejectRun(new Error(`Stdio plugin ${args.plugin.manifest.id} timed out`))
-			}, 30_000)
+			}, 90_000)
 
 			let stderrText = ''
 			child.stderr.on('data', (chunk) => {

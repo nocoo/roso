@@ -1,27 +1,22 @@
 <h1 align="center">Rosō</h1>
-<p align="center">AI 时代的本地个人会议智能基座（Monorepo：`apps/web` + `apps/macos`），支持实时转录、按需翻译、结构化时间线 Workspace 与多语言跨会议插件。</p>
+<p align="center">AI 时代的本地个人会议智能基座（Monorepo：`apps/web` + `apps/macos`），支持双轨实时转录、按需翻译、结构化时间线 Workspace 与多语言跨会议插件。</p>
 <p align="center"><a href="docs/README.en.md">English</a></p>
 
 ## 这是什么
 
-`roso` 是一款运行在个人电脑上的本地优先（Local-First）会议智能基座，采用 **`apps/macos`（macOS 原生双轨音频助手）与 `apps/web`（本地常驻 Node/SQLite Daemon + Vite/React 网页 + `roso` CLI）** 独立解耦的 Monorepo 架构：
+`roso` 是一款运行在个人电脑上的本地优先（Local-First）会议智能基座，采用 **`apps/macos`（macOS 原生双轨音频助手）与 `apps/web`（本地常驻 Node/SQLite Daemon + Glissé/React 网页 + `roso` CLI）** 独立解耦的 Monorepo 架构：
 
-- **非侵入常驻收音**：不接入任何会议软件内部 API，由 `apps/macos` 全局采集系统音频与麦克风双轨声音（支持耳机热插拔）；录制由 Daemon 后台托管，关掉网页也不中断。
-- **SQLite 存储 + 用户目录落盘**：Web 设置页可视化管理配置并存入 `~/.roso/app.sqlite`（`.env` 仅作初始默认值）；会议状态、检索索引存入工作区 SQLite，同时将音频（`audio/`）、Markdown（`context.md`、`transcript.md`、`workspace.md`、`notes.md`）与插件产物落盘在用户文件夹。
-- **只读阅读 + 划选写 Note 驱动 AI 修改**：用户开会与复盘专注阅读，选中任意文字或块写一句短 Note，即可指挥 AI 助手精准修订时间线结构、图表或线框图。
-- **模型解耦与多语言跨会议插件**：抽象 `SttProvider` / `LlmProvider`（默认接入 Azure AI Foundry `MAI-Transcribe-2.5` 与本机 Magpie `group/workflow`）；支持 Node 与多语言（`stdio` JSON-RPC）插件在单场或跨多场会议上扩展功能（如生成 PPTX 并直接在界面预览）。
-
-> 当前仓库处于 **System1 Monorepo 骨架与完整架构设计阶段**：已完成 `apps/web` 与 `apps/macos` 独立工程骨架及 12 槽位质量门禁；核心实时流水线、多语言插件宿主与自举回放评测按 `docs/01~04` 推进实施。
+- **非侵入常驻收音**：不接入任何会议软件内部 API，由 `apps/macos` 全局采集系统音频与麦克风双轨声音（支持默认输入设备热插拔与 `16 kHz` 重采样）；录制由 Daemon 后台托管，关掉网页也不中断。
+- **双 SQLite 存储 + 用户目录落盘**：Web 设置页可视化管理配置并存入 `~/.roso/app.sqlite`（`0600` 权限，`.env` 仅作初始默认值）；会议状态与 FTS5 全文检索索引存入 `<Workspace>/.roso/roso.sqlite`，同时将音频（`audio/mic.wav`、`audio/remote.wav`）、Markdown（`context.md`、`transcript.md`、`workspace.md`、`notes.md`）与插件产物落盘在用户文件夹。
+- **只读阅读 + 划选写 Note 驱动 AI 修改**：用户开会与复盘专注阅读，选中任意文字或点击块右上角批注按钮写一句短 Note，即可高优插队指挥 AI 助手通过 Tool Call 精准修订时间线结构、图表、线框图或修正热词。
+- **无密钥双擎转录与多语言跨会议插件**：通过 Entra ID（`az` Bearer Token，零 API Key）接入 Azure AI Foundry `MAI-Transcribe-2-Streaming`（会中实时流）与 `MAI-Transcribe-2.5`（会后多说话人校准），搭配本机 Magpie `group/workflow`；支持 Node ESM 与多语言 `stdio` JSON-RPC 2.0 插件在单场或跨多场会议上扩展功能（内置零依赖 Python `.pptx` 演示文稿生成器与跨会周报插件）。
 
 ## 功能
 
-- **已落地骨架能力**：
-  - `apps/web`：本地 `WorkspaceVault` 目录与 SQLite FTS5 索引、`WorkspaceDocument` 到 `workspace.md` 结构化序列化、`SttProvider` / `LlmProvider` 抽象与 Mock、基于 `@nocoo/basalt` 的 MVVM 网页壳及 `roso` CLI。
-  - `apps/macos`：独立 Go `1.27` 模块，提供带浏览器 `Origin` 白名单校验的 `/health` loopback 桥接及单元测试。
-- **规划中核心能力（见架构文档 `01`–`04`）**：
-  - `apps/macos` 基于 MyGo + Swift `ScreenCaptureKit` & `CoreAudio` 的双轨独立推流与麦克风热插拔切换。
-  - Web 设置页管理配置、Azure AI Foundry `MAI-Transcribe-2.5` 实时分轨转录、默认关闭的按需翻译、Magpie `group/workflow` 周期性 Tool Call 梳理时间线 Workspace，以及用户划选文字写 Note 驱动 AI 局部修订。
-  - 支持 Node ESM 与多语言 `stdio` JSON-RPC 的单会议 / 跨会议插件系统及自举音频回放评测闭环。
+- **会前准备与会议库（`MeetingsView`）**：基于 `roso.sqlite` FTS5 跨会议检索、工作/生活场景过滤、前序关联会议（`parentMeetingId`）、双轨/纯麦收音切换及多选跨会议插件批处理。
+- **会中实时工作台（`LiveView`）**：双轨独立 `IncrementalWavWriter` 边录边刷盘、实时转录与热词高亮、默认关闭的按需多语种翻译、共享前缀缓存的 AI 单写者时间线演进、划选批注插队修订与只读 Copilot 问答。
+- **会后复盘与多语言插件（`ReviewView`）**：支持 HTTP `Range` 拖动的双轨音频回听与章节联动、`MAI-Transcribe-2.5` 远端说话人分离校准、终版 `notes.md` 精修、Python `stdio` `pptx-deck` 幻灯片在线预览与下载、Node `weekly-report` 跟进邮件生成。
+- **可视化设置与自举评测（`SettingsView` & `scripts/`）**：Web 页面配置实时落盘 `app.sqlite` 并支持一键连接探活；内置离线确定性评测（`Eval L1–L5`）与真实历史双轨会议音频回放自举验证脚本。
 
 ## 使用
 
@@ -30,42 +25,45 @@
 pnpm install --frozen-lockfile
 pnpm run hooks:install
 
-# 2. 分别启动本地 Daemon、开发网页与 macOS 助手（独立终端）
+# 2. 分别启动本地 Daemon、开发网页与 macOS 音频桥（独立终端）
 pnpm run daemon
 pnpm run dev
 pnpm run macos:dev
 
-# 3. 使用 CLI 查询运行状态
+# 3. 使用 CLI 查询运行状态与会议列表
 pnpm run roso -- live
+pnpm run roso -- meetings list
 ```
 
 ## 开发
 
-需要 **Node.js >= 26**、**pnpm 12+** 与 **Go 1.27+**。初始环境变量种子见 `.env.example`（日常配置通过 Web 设置页完成，不提交真实 API Key）：
+需要 **Node.js >= 26**、**pnpm 12+** 与 **Go 1.27+**（macOS 原生音频采集另需 Swift 6 / macOS 15+）。初始环境变量种子见 `.env.example`（日常配置通过 Web 设置页完成，不提交真实凭证或租户域名）：
 
 ```sh
-pnpm run check        # Biome 代码规范（0 warning）与 TypeScript 类型检查
+pnpm run check        # Biome 代码规范（0 warning）与 TypeScript 7 类型检查
 pnpm run build        # 构建 apps/web Vite 前端生产产物到 apps/web/dist/
-pnpm run macos:build  # 编译独立的 apps/macos Go 助手
+pnpm run macos:build  # 编译独立的 apps/macos Go 音频桥
 ```
 
 ## 测试
 
-测试分层与质量门禁规则见 [AGENTS.md](AGENTS.md) 与 [03-quality-and-self-eval.md](docs/03-quality-and-self-eval.md)：
+测试分层、自举评测与质量门禁规则见 [AGENTS.md](AGENTS.md) 与 [03-quality-and-self-eval.md](docs/03-quality-and-self-eval.md)：
 
 ```sh
-pnpm run test:unit         # L1 Web 单元测试（含覆盖率校验）
-pnpm run macos:test        # L1 macOS Go 单元测试
-pnpm run test:integration  # L3 集成测试（真实 Daemon + 临时 SQLite Vault + CLI）
-pnpm run test:e2e          # L4 浏览器冒烟测试（需先运行 pnpm run build）
+pnpm run test:unit                     # L1 Web 单元测试（>= 90% 行/函数、>= 85% 分支覆盖率）
+pnpm run macos:test                    # L1 macOS Go 单元测试
+pnpm run test:integration              # L3 集成测试（真实 Daemon + 双 SQLite + Python/Node 插件 + CLI）
+pnpm run test:e2e                      # L4 Desktop Chromium 全链路测试（需先运行 pnpm run build）
+pnpm run eval:pipeline                 # 离线确定性流水线自评（Eval L1-L5）
+pnpm run verify:replay -- --mock       # 端到端双轨音频回放自测（传入 --confirm-provider-usage 跑真实网关）
 ```
 
 ## 技术栈
 
-- **Web 与 Daemon（`apps/web`）**：TypeScript 7、Vite 8、React 19、`@nocoo/basalt`、Node.js 26 原生 `node:sqlite`（FTS5）、`zod`、`ws`
+- **Web 与 Daemon（`apps/web`）**：TypeScript 7、Vite 8、React 19、`glisse`、`lucide-react`、Node.js 26 原生 `node:sqlite`（FTS5）、`zod`、`ws`
 - **默认接入模型**：Azure AI Foundry 无密钥双擎（`MAI-Transcribe-2-Streaming` 实时流 + `MAI-Transcribe-2.5` 高精快转与说话人分离，经 Entra ID / `az` 认证）、Magpie `group/workflow`（LLM）
-- **macOS 助手（`apps/macos`）**：Go 1.27（规划通过 MyGo 接入 Swift `ScreenCaptureKit` & `CoreAudio`）
-- **质量与工程化**：pnpm workspace、Biome、Node 原生测试与 `v8` 覆盖率、Playwright、System1 `base-ci` 12 槽位
+- **macOS 音频助手（`apps/macos`）**：Go 1.27（纯标准库 RFC 6455 WebSocket 桥接与重采样）+ Swift 6 `ScreenCaptureKit` & `CoreAudio`
+- **内置插件与工程质量**：Python 3 标准库 OOXML `.pptx` 插件、Node ESM 周报插件、Biome、Playwright、System1 `base-ci` 12 槽位
 
 ## 文档
 

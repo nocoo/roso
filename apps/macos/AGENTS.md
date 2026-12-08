@@ -1,16 +1,17 @@
 # Rosō macOS Helper (`apps/macos`)
 
-Native macOS audio helper subproject (Go `1.27` + planned Swift `ScreenCaptureKit` / `CoreAudio` via MyGo), independent from `apps/web`.
+Native macOS audio helper subproject (Go `1.27` loopback HTTP/WS bridge + Swift 6 `ScreenCaptureKit` / `CoreAudio` hot-swappable capture engine), independent from `apps/web`.
 
 ## Commands
 
 ```sh
-go test -v ./...   # L1: Unit (macOS)
-go build ./...     # verify Go compilation
-gofmt -l .         # S2: Lint (macOS) check-only
+go test -v ./...                   # L1: Unit (macOS) bridge, resampler, framed stream
+go build ./...                     # verify Go compilation
+gofmt -l .                         # S2: Lint (macOS) check-only
+cd swift && swift build            # compile native ScreenCaptureKit/CoreAudio helper on macOS 15+
 ```
 
 ## Invariants
 
 - Bind HTTP/WS bridge only to `127.0.0.1` and validate browser `Origin` via `internal/bridge/health.go`.
-- Stream `mic` and `remote` audio as independent `16 kHz / Int16LE` tracks rather than flattening into mono.
+- Stream `mic` (`0x01`) and `remote` (`0x02`) audio as independent `16 kHz / Int16LE` WebSocket binary frames rather than flattening into mono.

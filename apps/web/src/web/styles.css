@@ -1741,6 +1741,8 @@ code {
 	gap: 4cqi;
 	aspect-ratio: 16 / 9;
 	padding: 6cqi 8cqi;
+	overflow: hidden;
+	overflow-wrap: anywhere;
 	border-radius: 14px;
 	background: var(--slide);
 	box-shadow:

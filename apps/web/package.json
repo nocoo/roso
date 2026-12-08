@@ -15,7 +15,9 @@
 		"test": "node scripts/run-tests.ts all",
 		"test:unit": "node scripts/run-tests.ts unit",
 		"test:integration": "node scripts/run-tests.ts integration",
-		"test:e2e": "playwright test"
+		"test:e2e": "playwright test",
+		"eval:pipeline": "node scripts/eval-pipeline.ts",
+		"verify:replay": "node scripts/verify-meeting-replay.ts"
 	},
 	"dependencies": {
 		"glisse": "1.0.1",

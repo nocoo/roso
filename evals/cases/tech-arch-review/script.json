@@ -1,0 +1,35 @@
+{
+	"id": "tech-arch-review",
+	"title": "Rosō 双轨存储与插件基座评审",
+	"scene": "技术评审",
+	"mode": "dual",
+	"turns": [
+		{
+			"atMs": 1000,
+			"track": "mic",
+			"speaker": "我",
+			"text": "今天我们敲定两件事：第一，Web 设置写入 app.sqlite 并锁 0600 权限，env 只给默认种子。"
+		},
+		{
+			"atMs": 5500,
+			"track": "remote",
+			"speaker": "远端-1",
+			"text": "Agreed. For STT we stream via MAI-Transcribe-2-Streaming and run MAI-Transcribe-2.5 post-meeting for speaker diarization."
+		},
+		{
+			"atMs": 11000,
+			"track": "mic",
+			"speaker": "我",
+			"text": "第二，插件宿主同时支持 Node ESM 和 Python stdio JSON-RPC，会后可以直接生成 PPTX。"
+		}
+	],
+	"annotations": [
+		{
+			"atMs": 13000,
+			"scope": "workspace",
+			"targetId": "node-01",
+			"quote": "双轨存储",
+			"note": "补一张配置流转流程图"
+		}
+	]
+}

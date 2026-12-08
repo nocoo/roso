@@ -1,0 +1,7 @@
+{
+	"caseId": "tech-arch-review",
+	"minTimelineNodes": 1,
+	"keyFacts": ["app.sqlite", "0600", "MAI-Transcribe-2.5", "JSON-RPC"],
+	"expectedBlockTypes": ["list", "diagram"],
+	"expectedNoteRevisions": 1
+}

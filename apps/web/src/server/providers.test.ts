@@ -240,6 +240,30 @@ describe('STT and LLM Providers', () => {
 		})
 		assert.equal((await netFailMagpie.probeConnection()).ok, false)
 
+		const inlineErrMagpie = new MagpieLlmProvider({
+			baseUrl: 'http://127.0.0.1:3425/v1',
+			model: 'group/workflow',
+			apiKey: 'magpie',
+			fetchImpl: (async () =>
+				new Response(JSON.stringify({ error: { message: 'upstream connection refused' } }), {
+					status: 200,
+				})) as typeof fetch,
+		})
+		await assert.rejects(
+			() => inlineErrMagpie.generateText({ systemPrompt: 's', userPrompt: 'u' }),
+			/upstream connection refused/,
+		)
+		await assert.rejects(
+			() =>
+				inlineErrMagpie.generateWithTools({
+					systemPrompt: 's',
+					userPrompt: 'u',
+					tools: [],
+					executeTool: async () => ({}),
+				}),
+			/upstream connection refused/,
+		)
+
 		let step = 0
 		const magpie = new MagpieLlmProvider({
 			baseUrl: 'http://127.0.0.1:3425/v1',

@@ -15,3 +15,15 @@ Accident narratives for this repo.
 - **What:** The light theme of `docs/design` read as grey and dirty across two rounds of feedback, despite near-identical colours to Mico.
 - **Why:** The aurora was painted on a `<canvas>` with radial gradients fading to `transparent` (transparent black, interpolated unpremultiplied, which greys the edges), marked as a glisse backdrop so glisse redrew panel faces from those pixels, and glisse's default sidebar tint is grey `rgb(227 226 225)`.
 - **Follow-up:** none; the backdrop is now Mico's CSS aurora (premultiplied gradients), panels are a single glass layer with refraction off inside, and the sidebar tint is set explicitly.
+
+## 2026-12-08: Selection-note status regressed from applied to pending under fast WebSocket completion
+
+- **What:** Playwright E2E failed waiting for `已应用` even though the AI had already revised the transcript and updated `glossary.md`.
+- **Why:** Fast tool execution emitted the `annotation_updated` (`status: 'applied'`) WebSocket event before the `POST /api/meetings/:id/annotations` HTTP `201` (`status: 'pending'`) response resolved in the browser, causing the late HTTP payload to overwrite `'applied'` back to `'pending'`.
+- **Follow-up:** Enforced monotonic status progression (`pending < revising < applied`) in `apps/web/src/web/viewmodels/sessionState.ts` and covered out-of-order updates in `sessionState.test.ts`.
+
+## 2026-12-08: Live dual-track replay hit HTTP-200 error envelopes and 30s stdio plugin timeout
+
+- **What:** During live replay of a real historical dual-track `.m4a` recording, `group/workflow`'s local `raven-local` upstream was offline (`connection refused` after 34.8s), returning an HTTP 200 `{ error }` JSON envelope while `pptx-deck` timed out at 30s before its fallback slide builder could run.
+- **Why:** `MagpieLlmProvider` only checked `!res.ok` and ignored inline `{ error }` objects on HTTP 200 responses, and `PluginHost.executeStdioPlugin` killed subprocesses at 30s, shorter than upstream gateway retry windows.
+- **Follow-up:** Added inline `{ error }` detection in `apps/web/src/server/providers.ts` (tested in `providers.test.ts`) and raised the stdio plugin timeout to 90s in `apps/web/src/server/pluginHost.ts`.

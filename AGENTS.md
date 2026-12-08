@@ -1,6 +1,6 @@
 # Rosō
 
-Local-first personal meeting intelligence monorepo with two independent apps: `apps/web` (React/Basalt MVVM UI, Node/SQLite daemon, `roso` CLI) and `apps/macos` (Go audio helper).
+Local-first personal meeting intelligence monorepo with two independent apps: `apps/web` (React/Glissé MVVM UI, Node/SQLite daemon, `roso` CLI) and `apps/macos` (Go + Swift `ScreenCaptureKit` audio helper).
 Docs: [README.md](README.md) · [Architecture](docs/01-architecture.md) · [Audio & AI Pipeline](docs/02-audio-and-ai-pipeline.md) · [Quality & Self-Eval](docs/03-quality-and-self-eval.md) · [Plugin System](docs/04-plugin-system.md) · [Retrospective](Retrospective.md)
 
 ## Commands
@@ -14,28 +14,29 @@ pnpm run dev                     # Vite dev UI in apps/web (default 127.0.0.1:70
 pnpm run daemon                  # Node HTTP/WS daemon in apps/web (127.0.0.1:37083)
 pnpm run roso -- --help          # local CLI entry
 pnpm run check                   # S2 Biome (0 warnings) + S1 tsc --noEmit
-pnpm run test:unit               # L1 Web: ViewModels, Markdown, Vault, providers
-pnpm run macos:test              # L1 macOS: Go unit tests in apps/macos
-pnpm run test:integration        # L3: real daemon HTTP + SQLite vault + CLI
+pnpm run test:unit               # L1 Web: ViewModels, Markdown, Vault, providers, orchestrator
+pnpm run macos:test              # L1 macOS: Go bridge & capture unit tests in apps/macos
+pnpm run test:integration        # L3: real daemon HTTP/WS + dual SQLite + plugins + CLI
 pnpm run build                   # B1: Vite production bundle (apps/web/dist/)
 pnpm run test:e2e                # L4: Desktop Chromium smoke against built dist/
+pnpm run eval:pipeline           # Offline deterministic Eval L1-L5 invariants
 ```
 
 ## Invariants
 
-- Keep `apps/macos` (Go + planned Swift `ScreenCaptureKit`) and `apps/web` (`@roso/web`, TypeScript + Vite) independent; share contracts via loopback HTTP/WS only.
+- Keep `apps/macos` (Go + Swift `ScreenCaptureKit`/`CoreAudio`) and `apps/web` (`@roso/web`, TypeScript + Vite + Glissé) independent; share contracts via loopback HTTP/WS only.
 - Persist Web-configured settings/keys in `~/.roso/app.sqlite` (`0600`; `.env` is seed fallback only) and meeting state in `<Workspace>/.roso/roso.sqlite` + `.md`/`audio/`/`artifacts/`.
 - Keep the workspace UI read-first (AI single-writer): users select text/blocks and submit notes to drive AI tool-call revisions rather than editing raw Markdown concurrently.
 - Keep STT/LLM behind `apps/web/src/server/providers.ts` (Entra/az zero-secret MAI `2-streaming` + `2.5`, Magpie `group/workflow`); default translation off (`enabled: false`).
 - Never target `~/.roso/app.sqlite`, daily vaults, or daily ports from tests; Node tests use `mkdtempSync` and port `0`, and Playwright uses `127.0.0.1:27083` (`ROSO_AI_MOCK=1`).
 - Never build inside `test:e2e` or start a separate dev server before Playwright; `apps/web/scripts/browser-server.ts` serves pre-built `apps/web/dist/`.
-- Keep API keys out of Git and vault Markdown files; run `git diff --check` before committing.
+- Keep API keys, Azure resource hostnames, tenant GUIDs, and personal audio out of Git; run `git diff --check` before committing.
 
 ## Quality & Local Gates
 
 Follows `system1-quality`; CI slot definitions live in `.github/workflows/quality-slots.yml` (`quality / Z1: Gate` required on `main`). Status vocabulary: `enforced`, `planned`, `manual`, `N/A`.
 
-- **Exceptions / gaps**: `L2 Runtime` is `N/A` (plain Node.js); Swift capture, plugin host, and self-eval replay are `planned` ([03-quality-and-self-eval.md](docs/03-quality-and-self-eval.md)).
+- **Exceptions / gaps**: `L2 Runtime` is `N/A` (plain Node.js); live Azure MAI + Magpie dual-track audio replay (`pnpm run verify:replay`) is `manual` (`--confirm-provider-usage`).
 - **L1 coverage scope**: 90% lines / 85% branches / 90% functions in `apps/web/src/` (excludes `.tsx`, `use*` hooks, `types.ts`, `src/cli/`, `src/server/index.ts`); `apps/macos` runs `go test`.
 - **Local hooks**: `pnpm run hooks:install` activates `.githooks/`; `pre-commit` checks staged index snapshots (`S2/S1/L1/G1`), and `pre-push` checks pushed OIDs (`B1/L3/G2`).
 
