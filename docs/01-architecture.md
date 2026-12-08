@@ -13,7 +13,7 @@
 1. **非侵入式全局收音**：不与 Zoom、Teams、飞书、腾讯会议、微信语音等任何会议软件耦合；由 `apps/macos` 直接抓取全局系统音频与默认麦克风双轨声音（自动适配耳机/外接麦热插拔）。
 2. **本地网页运行，Daemon 后台托管**：采用「macOS 音频助手 + 本地 Node/SQLite Daemon + 本地浏览器 Web UI」三层架构；录制与转录生命周期由 Daemon 托管，刷新或误关网页不断录，重开即接回现场。
 3. **阅读为主，划选批注驱动 AI 修改**：用户在会中与会后无需手动编辑排版或改源码；**界面以清晰阅读为主，用户只需选中任意文字或块写一句短批注（Note），由 AI 助手精准执行修订**，彻底消除人机并发写冲突。
-4. **模型接口抽象，开箱对接 Magpie 与 MAI**：通过 `SttProvider` 与 `LlmProvider` 解耦模型厂商；默认内置 **Azure AI Foundry `MAI-Transcribe-2.5`** 流式转录与 **Magpie `group/workflow`** 大模型，全部配置通过 **Web 设置页可视化管理**（`.env` 仅提供初始默认值）。
+4. **模型接口抽象，开箱对接无密钥 MAI 双擎与 Magpie**：通过 `SttProvider` 与 `LlmProvider` 解耦模型厂商；默认内置 **Azure AI Foundry 纯 Entra ID（`az` 无 Secret）认证的双擎转录（`MAI-Transcribe-2-Streaming` 实时流 + `MAI-Transcribe-2.5` 高精快转校准）** 与 **Magpie `group/workflow`** 大模型，配置通过 **Web 设置页可视化管理**（`.env` 仅提供初始默认值）。
 5. **SQLite 结构化存储 + 用户目录文件落盘**：用 SQLite 统一管理应用设置、会议结构化状态与全文检索；同时将原始音频（`.wav`）、Markdown 文档（`.md`）与插件产物（`artifacts/`）持久化在用户指定文件夹中。
 6. **天然插件化基座**：贯穿会前、会中、会后与跨会议全局作用域的标准化数据流，原生支持 Node 与多语言（`stdio` JSON-RPC）插件扩展及声明式界面结果展示。
 7. **MVVM 严格分离与自举完善**：前端逻辑与视图彻底解耦，内置测试会议生成与音频回放评测闭环。
@@ -96,14 +96,16 @@ flowchart LR
 
 接口层保持完全厂商无关（`apps/web/src/server/providers.ts`），同时在首版内置与 `mico` 对齐的高质量默认实现。**所有配置均可在 Web 设置页修改并持久化到 SQLite，环境变量 `.env` 仅作为首次未配置时的默认值种子（优先级：`SQLite 用户保存设置 > 环境变量 > 代码内置默认值`）**。
 
-### 4.1 `SttProvider` 与默认 Azure AI Foundry `MAI-Transcribe-2.5`
+### 4.1 `SttProvider` 与默认 Azure AI Foundry 无密钥双擎（`2-Streaming` + `2.5`）
 
-- **抽象契约**：支持流式 PCM16 会话（`createStreamSession`）、离线音频重转（`transcribeFile`）及能力声明（`supportsStreaming`、`supportsDiarization`、`supportsHotwords`）。
-- **首期默认实现（`AzureMaiSttProvider`，参考 `mico`）**：
-  - 通过 **Azure AI Foundry** Realtime WebSocket 接入：`wss://<maiHost>/mai/v1/realtime?intent=transcription`（校验合法的 `*.services.ai.azure.com` / `*.openai.azure.com` / `*.cognitiveservices.azure.com` 域名，拒绝重定向防凭据泄露）。
-  - 默认流式部署模型标识：`mai-transcribe-2.5`（可在设置页配置具体 deployment 名称、Resource Host 与认证方式：本地 `api-key` 或 Azure `managed-identity` `https://ai.azure.com/.default`）。
-  - **服务端直连**：由 Daemon 直接建立到 MAI 的上游连接并转发 `apps/macos` 送来的 `16kHz Mono Int16LE` 音频流，等待 `session.updated` 后按 VAD 停顿提交 `input_audio_buffer.commit`（优雅忽略空缓冲 `input_audio_buffer_commit_empty`），原始凭据永不下发给浏览器。
-  - **说话人区分**：双轨物理区分「我（Mic）」与「远端（Remote）」；远端轨若当前 STT 返回原生说话人标签则透传渲染为 `远端-1 / 远端-2`。
+- **抽象契约**：支持流式 PCM16 会话（`createStreamSession`）、高速文件/分片精修（`transcribeFile`）及能力声明（`supportsStreaming`、`supportsDiarization`、`supportsHotwords`）。
+- **无 Secret 认证（纯 Entra ID / `az`）**：
+  - 遵循企业 `disableLocalAuth: true` 规范，**不存储、不使用任何 Foundry API Key**。
+  - Daemon 服务端通过 `@azure/identity`（本机默认 `AzureCliCredential` **显式绑定配置的 `tenantId`**，避免全局默认 `az account` 切换干扰）动态获取并缓存 Bearer Token，统一使用实测验证通过的 **`https://ai.azure.com/.default`** Scope（账号需具备资源级 `Cognitive Services User` 角色）。
+- **双擎协同（应对 `MAI-Transcribe-2.5` 暂无 Streaming 的最优解）**：
+  1. **会中实时层（`MAI-Transcribe-2-Streaming`）**：Daemon 服务端直连 `wss://<maiHost>/mai/v1/realtime?intent=transcription`（`maiHost` 为 `<resource>.services.ai.azure.com`），输出 `<300ms` 级实时草稿与初稿，驱动会中实时阅读与周期 Workspace 更新。
+  2. **分段/会后高精校准层（`MAI-Transcribe-2.5` Fast Transcription）**：调用同一 Host 上的 `POST https://<maiHost>/speechtotext/transcriptions:transcribe?api-version=2025-10-15`（无需额外建 deployment），利用其 1 小时音频 < 6 秒的吞吐，注入个人 `glossary.md`（最高 10,000 热词）对已落盘音频做中英混说纠偏与**远端多说话人精准区分（Diarization）**。
+  - 待未来 `MAI-Transcribe-2.5-Streaming` 上线，直接在 Web 设置页修改 `streamingDeployment` 即可无缝切换。
 
 ### 4.2 `LlmProvider` 与默认 Magpie `group/workflow`
 
@@ -123,7 +125,7 @@ flowchart LR
 
 存放**机器级设置与敏感凭据**（不放进用户可同步/分享的会议目录，彻底杜绝网盘或 Git 同步泄露 API Key）：
 
-- `settings` 表：当前激活的 `workspaceRootDir`、LLM 配置（`baseUrl`、`model`、`reasoningEffort`、加密/受保护的 `apiKey`）、STT 配置（`provider`、`maiHost`、`maiDeployment`、`authMode`、`apiKey`）、默认翻译策略（默认 `enabled = false`）、已启用插件开关。
+- `settings` 表：当前激活的 `workspaceRootDir`、LLM 配置（`baseUrl`、`model`、`reasoningEffort`、本机网关令牌）、STT 无密钥配置（`provider`、`maiHost`、`azureTenantId`、`streamingDeployment`、`fastModel`）、默认翻译策略（默认 `enabled = false`）、已启用插件开关。
 - Web UI 通过 `GET / PUT /api/settings` 读写配置；接口向前端返回脱敏视图（仅返回 `hasApiKey: true/false`，不回传明文密钥），支持一键「测试连接（Test Connection）」。
 
 ### 5.2 用户工作区目录（`<UserWorkspaceRoot>/`）

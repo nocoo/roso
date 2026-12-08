@@ -26,7 +26,7 @@ pnpm run test:e2e                # L4: Desktop Chromium smoke against built dist
 - Keep `apps/macos` (Go + planned Swift `ScreenCaptureKit`) and `apps/web` (`@roso/web`, TypeScript + Vite) independent; share contracts via loopback HTTP/WS only.
 - Persist Web-configured settings/keys in `~/.roso/app.sqlite` (`0600`; `.env` is seed fallback only) and meeting state in `<Workspace>/.roso/roso.sqlite` + `.md`/`audio/`/`artifacts/`.
 - Keep the workspace UI read-first (AI single-writer): users select text/blocks and submit notes to drive AI tool-call revisions rather than editing raw Markdown concurrently.
-- Keep STT/LLM behind `apps/web/src/server/providers.ts` (defaults: Azure AI Foundry `mai-transcribe-2.5` and Magpie `group/workflow`); default translation off (`enabled: false`).
+- Keep STT/LLM behind `apps/web/src/server/providers.ts` (Entra/az zero-secret MAI `2-streaming` + `2.5`, Magpie `group/workflow`); default translation off (`enabled: false`).
 - Never target `~/.roso/app.sqlite`, daily vaults, or daily ports from tests; Node tests use `mkdtempSync` and port `0`, and Playwright uses `127.0.0.1:27083` (`ROSO_AI_MOCK=1`).
 - Never build inside `test:e2e` or start a separate dev server before Playwright; `apps/web/scripts/browser-server.ts` serves pre-built `apps/web/dist/`.
 - Keep API keys out of Git and vault Markdown files; run `git diff --check` before committing.

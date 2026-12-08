@@ -38,24 +38,46 @@ stateDiagram-v2
 
 ## 2. 实时转录：Azure AI Foundry `MAI-Transcribe-2.5` 与抽象适配
 
-### 2.1 首期主力接入（`AzureMaiSttProvider`，参考 `mico`）
+## 2. 实时转录与高精校准：无密钥 MAI 双擎架构（已实测验证）
 
-`SttProvider` 接口保持厂商无关，首期内置并默认启用基于 **Azure AI Foundry** 的 **MAI-Transcribe-2.5** 流式适配器：
+### 2.1 纯 Entra ID（`az`）无 Secret 认证契约
 
-1. **连接与安全校验**：
-   - Daemon 读取 `~/.roso/app.sqlite` 中的 STT 配置（未配置时回退 `.env` 默认值），校验 `maiHost` 必须属于合法 Azure AI 域名后缀（`.services.ai.azure.com`、`.openai.azure.com`、`.cognitiveservices.azure.com`），禁止 HTTP 重定向以防凭据泄露。
-   - 由 Daemon 在服务端发起 WebSocket 连接：`wss://<maiHost>/mai/v1/realtime?intent=transcription`（本地默认 `api-key` Header 鉴权；托管环境兼容 `@azure/identity` `https://ai.azure.com/.default` Bearer Token），API Key 永不暴露给前端浏览器。
-2. **双轨会话与协议交互**：
-   - 双轨模式下为 `mic` 与 `remote` 分别建立流式转录通道（纯麦模式仅建 `mic` 通道）。
-   - 连接建立后发送 `session.update`（指定 `session.audio.input.transcription.model` 为配置的 `mai-transcribe-2.5` 部署名、输入格式 `16kHz PCM16` 及语言/热词上下文），等待 `session.updated` 就绪后流式推送 `input_audio_buffer.append`（设置发送队列背压上限）。
-   - 收到流式增量事件时向前端广播 `interim` 草稿；在 VAD 静音停顿或阶段收尾时提交 `input_audio_buffer.commit`（自动识别并忽略空缓冲返回码 `input_audio_buffer_commit_empty`）。
+企业级 Azure AI Foundry 资源开启 `disableLocalAuth: true`，禁止一切 API Key 认证。`roso` 服务端统一采用无密钥 Bearer Token 方案：
 
-### 2.2 说话人区分与持久化（SQLite + `transcript.md`）
+- **Token 获取**：Daemon 在服务端通过 `@azure/identity`（本机使用 `AzureCliCredential({ tenantId })` 显式指定租户 ID，避免被全局默认 `az account` 污染；托管环境兼容 `ManagedIdentityCredential`）获取并自动刷新 Token。
+- **统一 Host 与统一 Scope**：实测验证同一资源域名 `<resource>.services.ai.azure.com` 与同一 Scope **`https://ai.azure.com/.default`** 同时通吃 **MAI Realtime WebSocket** 与 **MAI-Transcribe-2.5 Fast Transcription REST** 两条链路（仅需为账号赋予资源级 **`Cognitive Services User`** 角色；`Cognitive Services OpenAI User` 不含 MAI 与 Speech 数据面权限）。
+- **域名与重定向防护**：严格校验 `*.services.ai.azure.com` 后缀，强制 `redirect: 'manual'` 拒绝 3xx 重定向，Token 仅驻留 Daemon 内存，绝不下发浏览器。
+
+### 2.2 双擎协同链路（`MAI-Transcribe-2-Streaming` + `MAI-Transcribe-2.5`）
+
+由于 `MAI-Transcribe-2.5` 当前仅提供高速文件/分片接口（尚未开放 Streaming 部署），`roso` 组合两代模型实现「毫秒级实时看 + 高精度说话人区分与热词校准」：
+
+1. **实时流式引擎（`MAI-Transcribe-2-Streaming`）**：
+   - 连接 `wss://<maiHost>/mai/v1/realtime?intent=transcription`（Header：`Authorization: Bearer <token>`），为 `mic` 与 `remote` 分别建流。
+   - `onopen` 发送 `session.update`（`type: 'transcription'`，`format: { type: 'audio/pcm', rate: 16000 }`，`transcription: { model: streamingDeployment }`，`turn_detection: null`），收到 `session.updated` 后持续推送 `input_audio_buffer.append`，由本地 VAD 静音检测触发 `input_audio_buffer.commit`（静默忽略 `input_audio_buffer_commit_empty`）。
+   - 实时消费 `*.intermediate` / `*.delta`（草稿流动）与 `*.completed`（句末初稿），第一时间驱动前端展示、按需翻译与周期 Workspace 演进。
+2. **高精校准与多人分离引擎（`MAI-Transcribe-2.5` Fast Transcription）**：
+   - 调用同一域名 `POST https://<maiHost>/speechtotext/transcriptions:transcribe?api-version=2025-10-15`（Header：`Authorization: Bearer <token>`，无需单独创建模型 deployment），在阶段检查点或会后收口时上传 `audio/remote.wav`（及 `mic.wav`）精修定稿。
+   - **实测验证通过的 `definition` 参数契约与硬性避坑约束**：
+
+     ```json
+     {
+       "diarization": { "enabled": true },
+       "phraseList": { "phrases": ["Rosō", "Magpie", "MAI-Transcribe-2.5"] },
+       "enhancedMode": { "enabled": true, "model": "MAI-Transcribe-2.5" }
+     }
+     ```
+
+     - **严禁传 `diarization.maxSpeakers`**：MAI 接口目前会直接返回 HTTP 400 `"maxSpeakers is not supported for MAI transcription yet."`，只传 `{"enabled": true}` 即可自动精准区分 `speaker: 0, 1, ...`。
+     - **不传多语种 `locales` 数组**：`enhancedMode` 指定模型时传超过 1 个 locale 会返回 HTTP 400 `"Enhanced mode with model requires at most one locale."`；**直接省略 `locales` 字段**即可原生激活 65 语种自动识别（LID）与中英混说（Code-Switching），自动为每句标注 `"locale": "zh"` / `"en"` 与毫秒级 `offsetMilliseconds`。
+     - **热词注入字段为 `phraseList.phrases`**：将工作区 `glossary.md` 热词表直接映射进 `phraseList.phrases`（最高支持 10,000 词），实测对专有名词拼写与连字符格式纠偏立竿见影。
+
+### 2.3 说话人区分与双写持久化（SQLite + `transcript.md`）
 
 1. **两级说话人区分**：
-   - 第一级由双轨物理保证：`track = mic` 恒为 **「我（Me）」**，`track = remote` 为 **「远端（Remote）」**，双方同时说话绝不串词。
-   - 第二级按 STT 能力透传：若当前 `SttProvider` 返回原生 Diarization 说话人 ID，则展示为 `远端-1`、`远端-2`，支持会中/会后映射人名别名并存入 `roso.sqlite` 与 `meta.json`。
-2. **双写持久化**：每条发言到达 `committed` 定稿态后，先写入工作区 `.roso/roso.sqlite` 的 `transcript_turns` 表与 FTS5 索引，随后增量追加到 `transcript.md`：
+   - 第一级物理隔离：`track = mic` 恒为 **「我（Me）」**，`track = remote` 为 **「远端（Remote）」**。
+   - 第二级多说话人校准：经 `MAI-Transcribe-2.5` 校准后，`remote` 轨自动细分为 `远端-1`（`speaker: 0`）、`远端-2`（`speaker: 1`）……支持用户在界面映射真实姓名并持久化至 `roso.sqlite` 与 `meta.json`。
+2. **双写持久化**：定稿与校准结果写入 `.roso/roso.sqlite` 的 `transcript_turns` 表与 FTS5 索引，并同步刷新 `transcript.md`：
 
 ```markdown
 ### [00:03:12] 远端-1 (张三) {#turn-014}

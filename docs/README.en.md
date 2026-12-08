@@ -63,7 +63,7 @@ pnpm run test:e2e          # L4 Desktop Chromium smoke suite (run pnpm run build
 ## Stack
 
 - **Web & Daemon (`apps/web`)**: TypeScript 7, Vite 8, React 19, `@nocoo/basalt`, Node.js 26 built-in `node:sqlite` (FTS5), `zod`, `ws`
-- **Default AI Integrations**: Azure AI Foundry `MAI-Transcribe-2.5` (streaming STT), Magpie `group/workflow` (LLM)
+- **Default AI Integrations**: Azure AI Foundry zero-secret dual-engine STT (`MAI-Transcribe-2-Streaming` live WS + `MAI-Transcribe-2.5` fast calibration/diarization via Entra ID / `az`), Magpie `group/workflow` (LLM)
 - **macOS Helper (`apps/macos`)**: Go 1.27 (planned MyGo bridge to Swift `ScreenCaptureKit` & `CoreAudio`)
 - **Quality & CI**: pnpm workspace, Biome, Node native test runner with `v8` coverage, Playwright, System1 `base-ci` 12 slots
 

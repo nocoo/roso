@@ -63,7 +63,7 @@ pnpm run test:e2e          # L4 浏览器冒烟测试（需先运行 pnpm run bu
 ## 技术栈
 
 - **Web 与 Daemon（`apps/web`）**：TypeScript 7、Vite 8、React 19、`@nocoo/basalt`、Node.js 26 原生 `node:sqlite`（FTS5）、`zod`、`ws`
-- **默认接入模型**：Azure AI Foundry `MAI-Transcribe-2.5`（流式 STT）、Magpie `group/workflow`（LLM）
+- **默认接入模型**：Azure AI Foundry 无密钥双擎（`MAI-Transcribe-2-Streaming` 实时流 + `MAI-Transcribe-2.5` 高精快转与说话人分离，经 Entra ID / `az` 认证）、Magpie `group/workflow`（LLM）
 - **macOS 助手（`apps/macos`）**：Go 1.27（规划通过 MyGo 接入 Swift `ScreenCaptureKit` & `CoreAudio`）
 - **质量与工程化**：pnpm workspace、Biome、Node 原生测试与 `v8` 覆盖率、Playwright、System1 `base-ci` 12 槽位
 
