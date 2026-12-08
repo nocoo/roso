@@ -162,6 +162,15 @@ body::before {
 	animation: roso-rec-pulse 1.6s ease-in-out infinite;
 }
 
+.roso-translate-dot {
+	width: 0.4375rem;
+	height: 0.4375rem;
+	border-radius: 50%;
+	background: hsl(var(--basalt-primary));
+	box-shadow: 0 0 0 2px hsl(var(--basalt-primary) / 0.2);
+	animation: roso-translate-pulse 1.8s ease-in-out infinite;
+}
+
 .roso-rec.paused {
 	color: hsl(var(--basalt-warning));
 }
@@ -493,6 +502,12 @@ body::before {
 	}
 }
 
+@keyframes roso-translate-pulse {
+	50% {
+		box-shadow: 0 0 0 4px hsl(var(--basalt-primary) / 0.24);
+	}
+}
+
 /* Domain-specific motion: streaming transcript reveal, audio level bars, AI revision flash */
 
 .roso-stream-chunk {
@@ -597,6 +612,7 @@ body::before {
 @media (prefers-reduced-motion: reduce) {
 	body::before,
 	.roso-rec-dot,
+	.roso-translate-dot,
 	.roso-stream-chunk,
 	.roso-just-committed,
 	.roso-flash,

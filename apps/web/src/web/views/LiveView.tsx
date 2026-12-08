@@ -239,10 +239,18 @@ export function LiveView({
 							variant="outline"
 							pressed={translate}
 							aria-label="实时翻译"
-							className="shrink-0 gap-basalt-control-gap whitespace-nowrap shadow-basalt-control"
+							className={`shrink-0 gap-basalt-control-gap whitespace-nowrap shadow-basalt-control ${
+								translate
+									? 'data-[state=on]:border-basalt-primary/45 data-[state=on]:bg-basalt-primary/12 data-[state=on]:text-basalt-primary'
+									: ''
+							}`}
 							onPressedChange={() => void onUpdateTranslation(meeting.id, { enabled: !translate })}
 						>
-							<Languages className="size-basalt-icon-sm" />
+							{translate ? (
+								<span className="roso-translate-dot" aria-hidden="true" />
+							) : (
+								<Languages className="size-basalt-icon-sm" />
+							)}
 							{translate ? '翻译中' : '翻译'}
 						</Toggle>
 						{translate ? (
