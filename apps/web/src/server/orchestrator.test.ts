@@ -1,0 +1,521 @@
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it } from 'node:test'
+import { WebSocketServer } from 'ws'
+import type { LiveWsEvent, TranscriptTurn } from '../shared/types.ts'
+import {
+	applyWorkspaceToolCall,
+	compactTurnsForPrompt,
+	extractJsonObject,
+	formatMsClock,
+	MeetingOrchestrator,
+	shouldTranslateText,
+	WORKSPACE_SYSTEM_PROMPT,
+} from './orchestrator.ts'
+import {
+	type LlmProvider,
+	type LlmToolCall,
+	MockLlmProvider,
+	MockSttProvider,
+	type SttProvider,
+} from './providers.ts'
+import { WorkspaceVault } from './vault.ts'
+
+function createTone(samples = 1600): Int16Array {
+	const arr = new Int16Array(samples)
+	for (let i = 0; i < samples; i++) {
+		arr[i] = Math.round(Math.sin(i * 0.2) * 8000)
+	}
+	return arr
+}
+
+describe('MeetingOrchestrator', () => {
+	it('compacts transcripts exceeding 120 turns while keeping recent turns verbatim', () => {
+		assert.equal(formatMsClock(65_400), '01:05')
+		assert.equal(compactTurnsForPrompt([]), '(no committed turns yet)')
+
+		const turns: TranscriptTurn[] = Array.from({ length: 135 }, (_, idx) => ({
+			id: `t-${idx + 1}`,
+			at: formatMsClock(idx * 2000),
+			track: idx % 2 === 0 ? 'mic' : 'remote',
+			speaker: idx % 2 === 0 ? '我' : '远端-1',
+			text: `Utterance number ${idx + 1} discussing SQLite vault design`,
+			startMs: idx * 2000,
+			endMs: idx * 2000 + 1500,
+			final: true,
+		}))
+
+		const compacted = compactTurnsForPrompt(turns, 50)
+		assert.match(compacted, /\[compacted 00:00/)
+		assert.match(compacted, /--- recent verbatim turns ---/)
+		assert.match(compacted, /t-135/)
+		assert.doesNotMatch(compacted, /\[t-1 \|/)
+	})
+
+	it('manages full meeting lifecycle, dual-track WAV recording, translation, calibration and post-notes', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-test-'))
+		try {
+			const vault = new WorkspaceVault(dir)
+			const events: LiveWsEvent[] = []
+			const stt = new MockSttProvider()
+			const llm = new MockLlmProvider()
+			const systemPromptsSeen: string[] = []
+
+			const wrappedLlm: LlmProvider = {
+				id: 'spy-llm',
+				generateText: (opts) => llm.generateText(opts),
+				generateWithTools: (opts) => {
+					systemPromptsSeen.push(opts.systemPrompt)
+					return llm.generateWithTools(opts)
+				},
+			}
+
+			const orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => stt,
+				getLlmProvider: () => wrappedLlm,
+				onEvent: (ev) => events.push(ev),
+				turnsPerWorkspaceTick: 2,
+			})
+
+			const created = vault.createMeeting({
+				title: '双轨架构评审',
+				scene: '技术评审',
+				mode: 'dual',
+				agenda: '验证 app.sqlite 与 MAI 双擎',
+			})
+
+			await orch.startMeeting(created.id)
+			assert.equal(orch.isRecording(created.id), true)
+
+			const frame = createTone(1600)
+			for (let i = 0; i < 6; i++) {
+				orch.ingestPcmFrame(created.id, 'mic', frame)
+				orch.ingestPcmFrame(created.id, 'remote', frame)
+			}
+
+			// Wait for async workspace tick
+			await new Promise((r) => setTimeout(r, 80))
+
+			orch.setTranslation(created.id, { enabled: true, targetLang: 'zh', scope: 'remote' })
+			orch.setTranslation(created.id, { enabled: true, targetLang: 'en', scope: 'all' })
+			orch.setTranslation(created.id, { enabled: true, targetLang: 'ja', scope: 'all' })
+			await new Promise((r) => setTimeout(r, 40))
+
+			const paused = await orch.pauseMeeting(created.id)
+			assert.equal(paused.status, 'paused')
+			assert.equal(orch.isRecording(created.id), false)
+
+			const resumed = await orch.resumeMeeting(created.id)
+			assert.equal(resumed.status, 'live')
+
+			// Submit selection note correcting a transcript term
+			await orch.submitAnnotation({
+				meetingId: created.id,
+				scope: 'transcript',
+				targetId: 't-001',
+				quote: 'roso.sqlite',
+				note: '术语是 RosoVault.sqlite 不是 roso.sqlite',
+			})
+			await new Promise((r) => setTimeout(r, 80))
+
+			// Submit selection note adding a diagram
+			await orch.submitAnnotation({
+				meetingId: created.id,
+				scope: 'workspace',
+				targetId: 'node-01',
+				quote: '双轨独立录音',
+				note: '补一张配置流转时序图',
+			})
+			await new Promise((r) => setTimeout(r, 80))
+
+			// Verify KV-cache invariance: identical system prompt across periodic tick & selection notes
+			assert.ok(systemPromptsSeen.length >= 2)
+			for (const sp of systemPromptsSeen) {
+				assert.equal(sp, WORKSPACE_SYSTEM_PROMPT)
+			}
+
+			const answer = await orch.askCopilot(created.id, '当前达成了什么结论？')
+			assert.match(answer, /app\.sqlite/)
+
+			const completed = await orch.endMeeting(created.id)
+			assert.equal(completed.status, 'completed')
+			assert.equal(completed.hasAudio.mic, true)
+			assert.equal(completed.hasAudio.remote, true)
+			assert.ok(completed.notes.overview.length > 0)
+			assert.ok(completed.annotations.every((a) => a.status === 'applied'))
+			assert.ok(vault.getGlossary().includes('RosoVault.sqlite'))
+
+			const firstAction = completed.notes.actions[0]
+			if (firstAction) {
+				const toggled = orch.toggleActionItem(created.id, firstAction.id)
+				assert.equal(toggled.notes.actions[0]?.done, true)
+			}
+
+			await assert.rejects(() => orch.startMeeting(created.id), /sealed/)
+			await assert.rejects(() => orch.resumeMeeting(created.id), /completed/)
+
+			assert.ok(events.some((e) => e.type === 'audio_level'))
+			assert.ok(events.some((e) => e.type === 'transcript_committed'))
+			assert.ok(events.some((e) => e.type === 'workspace_updated'))
+			assert.ok(events.some((e) => e.type === 'notes_updated'))
+
+			await orch.closeAll()
+			vault.close()
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('exercises wireframe/markdown/remove_block tools, Helper WebSocket binary stream, and fallback annotation resolution', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-ws-'))
+		const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' })
+		await once(wss, 'listening')
+		const addr = wss.address()
+		const port = typeof addr === 'object' && addr ? addr.port : 0
+
+		wss.on('connection', (socket) => {
+			socket.send('text-ping')
+			socket.send(Buffer.from([0x01]))
+			const pcm = createTone(400)
+			for (const trackByte of [0x01, 0x02]) {
+				const packet = Buffer.alloc(1 + pcm.length * 2)
+				packet[0] = trackByte
+				for (let i = 0; i < pcm.length; i++) {
+					packet.writeInt16LE(pcm[i] ?? 0, 1 + i * 2)
+				}
+				socket.send(packet)
+			}
+		})
+
+		try {
+			const vault = new WorkspaceVault(dir)
+			const customLlm: LlmProvider = {
+				id: 'custom-tools-llm',
+				async generateText() {
+					return '```json\n{"overview":"精简纪要","decisions":["D1"],"actions":[{"id":"a1","text":"T1","done":false}],"risks":["R1"],"chapters":[{"at":0,"label":"开场"}]}\n```'
+				},
+				async generateWithTools(opts) {
+					const calls: LlmToolCall[] = [
+						{
+							id: 'c1',
+							name: 'add_block',
+							arguments: {
+								nodeId: 'node-w',
+								blockId: 'blk-md',
+								type: 'markdown',
+								content: '初始段落',
+							},
+						},
+						{
+							id: 'c2',
+							name: 'update_block',
+							arguments: { blockId: 'blk-md', appendText: '追加说明' },
+						},
+						{
+							id: 'c3',
+							name: 'add_block',
+							arguments: {
+								nodeId: 'node-w',
+								blockId: 'blk-wf',
+								type: 'wireframe',
+								title: '设置页布局',
+								layout: { columns: 2 },
+							},
+						},
+						{
+							id: 'c4',
+							name: 'remove_block',
+							arguments: { blockId: 'blk-wf' },
+						},
+					]
+					for (const c of calls) await opts.executeTool(c)
+					// Intentionally omit resolve_annotation to verify safety fallback
+					return { text: '自动收尾说明', toolCalls: calls }
+				},
+			}
+
+			const orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => new MockSttProvider(),
+				getLlmProvider: () => customLlm,
+				helperWsUrl: `ws://127.0.0.1:${port}`,
+			})
+
+			const mtg = vault.createMeeting({ title: 'WS 桥接测试', mode: 'dual' })
+			await orch.startMeeting(mtg.id)
+			await new Promise((r) => setTimeout(r, 80))
+
+			const ann = await orch.submitAnnotation({
+				meetingId: mtg.id,
+				scope: 'notes',
+				targetId: 'summary',
+				quote: '测试',
+				note: '补充边界条件',
+			})
+			await new Promise((r) => setTimeout(r, 80))
+
+			const done = await orch.endMeeting(mtg.id)
+			const savedAnn = done.annotations.find((a) => a.id === ann.id)
+			assert.equal(savedAnn?.status, 'applied')
+			assert.equal(savedAnn?.result, '自动收尾说明')
+			assert.equal(done.workspace.timelineNodes[0]?.blocks.length, 1)
+			assert.equal(done.notes.overview, '精简纪要')
+
+			await orch.closeAll()
+			vault.close()
+		} finally {
+			wss.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('covers shouldTranslateText, extractJsonObject, mockAutoPulseMs, interim/error STT, zero-turn calibration and error fallbacks', async () => {
+		assert.equal(
+			shouldTranslateText('纯中文句子', 'remote', {
+				enabled: false,
+				targetLang: 'en',
+				scope: 'all',
+			}),
+			false,
+		)
+		assert.equal(
+			shouldTranslateText('Hello there', 'mic', {
+				enabled: true,
+				targetLang: 'zh',
+				scope: 'remote',
+			}),
+			false,
+		)
+		assert.equal(
+			shouldTranslateText('纯中文句子', 'remote', {
+				enabled: true,
+				targetLang: 'zh',
+				scope: 'auto',
+			}),
+			false,
+		)
+		assert.equal(
+			shouldTranslateText('Pure English words here', 'remote', {
+				enabled: true,
+				targetLang: 'en',
+				scope: 'auto',
+			}),
+			false,
+		)
+		assert.equal(
+			shouldTranslateText('こんにちは世界', 'remote', {
+				enabled: true,
+				targetLang: 'ja',
+				scope: 'auto',
+			}),
+			false,
+		)
+		assert.equal(
+			shouldTranslateText('We decided to adopt Magpie today', 'remote', {
+				enabled: true,
+				targetLang: 'zh',
+				scope: 'auto',
+			}),
+			true,
+		)
+
+		assert.deepEqual(extractJsonObject('{"a":1}'), { a: 1 })
+		assert.deepEqual(extractJsonObject('prefix {"b":2} suffix'), { b: 2 })
+		assert.equal(extractJsonObject('prefix {broken} suffix'), null)
+		assert.equal(extractJsonObject('no braces at all'), null)
+
+		// Exercise applyWorkspaceToolCall variants directly
+		const wsDoc = {
+			meetingId: 'm-tool',
+			revision: 1,
+			executiveSummary: { overview: '', decisions: [], actions: [] },
+			timelineNodes: [],
+		}
+		applyWorkspaceToolCall(wsDoc, {
+			id: '0',
+			name: 'update_block',
+			arguments: { blockId: 'b-auto', appendText: 'created fallback node' },
+		})
+		applyWorkspaceToolCall(wsDoc, { id: '1', name: 'append_timeline_node', arguments: {} })
+		applyWorkspaceToolCall(wsDoc, {
+			id: '2',
+			name: 'append_timeline_node',
+			arguments: { nodeId: 'node-1', time: '00:10', title: 'Updated' },
+		})
+		applyWorkspaceToolCall(wsDoc, {
+			id: '3',
+			name: 'add_block',
+			arguments: {
+				nodeId: 'node-1',
+				blockId: 'b-list',
+				type: 'list',
+				style: 'checklist',
+				items: [{ text: 'obj item', checked: true }, 'str item'],
+				anchors: ['t-1'],
+			},
+		})
+		applyWorkspaceToolCall(wsDoc, {
+			id: '4',
+			name: 'add_block',
+			arguments: { nodeId: 'node-1', blockId: 'b-list', type: 'list', style: 'ordered' },
+		})
+		applyWorkspaceToolCall(wsDoc, {
+			id: '5',
+			name: 'update_block',
+			arguments: { blockId: 'b-list', items: ['replaced'], anchors: ['t-2'] },
+		})
+		applyWorkspaceToolCall(wsDoc, {
+			id: '6',
+			name: 'update_block',
+			arguments: { blockId: 'b-list', appendText: 'appended' },
+		})
+		applyWorkspaceToolCall(wsDoc, {
+			id: '7',
+			name: 'add_block',
+			arguments: { nodeId: 'node-1', blockId: 'b-diag', type: 'diagram' },
+		})
+		applyWorkspaceToolCall(wsDoc, {
+			id: '8',
+			name: 'update_block',
+			arguments: { blockId: 'b-diag', caption: 'New Cap', steps: ['S1', 'S2'] },
+		})
+		applyWorkspaceToolCall(wsDoc, {
+			id: '9',
+			name: 'add_block',
+			arguments: { nodeId: 'node-1', blockId: 'b-wf', type: 'wireframe' },
+		})
+		applyWorkspaceToolCall(wsDoc, {
+			id: '10',
+			name: 'update_block',
+			arguments: { blockId: 'b-wf', anchors: ['t-3'] },
+		})
+		applyWorkspaceToolCall(wsDoc, {
+			id: '11',
+			name: 'add_block',
+			arguments: { blockId: 'b-md' },
+		})
+		applyWorkspaceToolCall(wsDoc, {
+			id: '12',
+			name: 'update_block',
+			arguments: { blockId: 'b-md', content: 'Replaced content' },
+		})
+		applyWorkspaceToolCall(wsDoc, {
+			id: '13',
+			name: 'update_executive_summary',
+			arguments: { decisions: ['D-A', 'D-B'], addDecision: 'D-A', addAction: {} },
+		})
+		applyWorkspaceToolCall(wsDoc, { id: '14', name: 'unknown_tool', arguments: {} })
+		assert.ok(wsDoc.revision > 10)
+
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-edges-'))
+		try {
+			const vault = new WorkspaceVault(dir)
+			const interimStt: SttProvider = {
+				id: 'mock-stt',
+				capabilities: {
+					supportsStreaming: true,
+					supportsDiarization: true,
+					supportsHotwords: true,
+					supportedLanguages: ['zh', 'en'],
+				},
+				async createStreamSession(opts) {
+					return {
+						pushPcm(tr, _pcm, ts) {
+							opts.onEvent({
+								type: 'error',
+								track: tr,
+								speakerLabel: '我',
+								text: '',
+								startMs: ts,
+								endMs: ts,
+							})
+							opts.onEvent({
+								type: 'interim',
+								track: tr,
+								speakerLabel: '我',
+								text: '草稿中',
+								startMs: ts,
+								endMs: ts + 100,
+							})
+						},
+						commit() {},
+						async close() {},
+					}
+				},
+				async transcribeFile() {
+					return [
+						{
+							speaker: 0,
+							locale: 'zh',
+							offsetMs: 100,
+							durationMs: 900,
+							text: '由 2.5 校准补齐的远端发言',
+						},
+					]
+				},
+			}
+
+			const throwingLlm: LlmProvider = {
+				id: 'throw-llm',
+				async generateText() {
+					throw new Error('llm offline')
+				},
+				async generateWithTools() {
+					throw new Error('tool loop failed')
+				},
+			}
+
+			const orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => interimStt,
+				getLlmProvider: () => throwingLlm,
+				helperWsUrl: 'ws://127.0.0.1:1',
+				mockAutoPulseMs: 25,
+			})
+
+			await assert.rejects(() => orch.startMeeting('missing'))
+			await assert.rejects(() => orch.pauseMeeting('missing'))
+			await assert.rejects(() => orch.resumeMeeting('missing'))
+			await assert.rejects(() => orch.endMeeting('missing'))
+			assert.throws(() => orch.setTranslation('missing', { enabled: true }))
+			assert.throws(() => orch.toggleActionItem('missing', 'a1'))
+			await assert.rejects(() => orch.askCopilot('missing', 'q'))
+
+			// Empty meeting end fallback
+			const emptyMtg = vault.createMeeting({ title: '空会议', mode: 'mic' })
+			const endedEmpty = await orch.endMeeting(emptyMtg.id)
+			assert.equal(endedEmpty.status, 'completed')
+
+			// Dual meeting started via resumeMeeting with unreachable helperWsUrl -> falls back to mockAutoPulse + zero live remote turns -> calibrated via transcribeFile + throwing LLM fallback
+			const dualMtg = vault.createMeeting({ title: '脉冲校准测试', mode: 'dual' })
+			await orch.resumeMeeting(dualMtg.id)
+			// Duplicate startMeeting returns current detail
+			await orch.startMeeting(dualMtg.id)
+			orch.ingestPcmFrame(dualMtg.id, 'remote', createTone(1200))
+			await new Promise((r) => setTimeout(r, 70))
+
+			const ann = await orch.submitAnnotation({
+				meetingId: dualMtg.id,
+				scope: 'workspace',
+				targetId: 'missing-block',
+				quote: 'q',
+				note: 'n',
+			})
+			await new Promise((r) => setTimeout(r, 40))
+
+			const endedDual = await orch.endMeeting(dualMtg.id)
+			assert.ok(endedDual.turns.some((t) => t.speaker === '远端-1'))
+			const failedAnn = endedDual.annotations.find((a) => a.id === ann.id)
+			assert.match(failedAnn?.result ?? '', /修订失败/)
+
+			await orch.closeAll()
+			vault.close()
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+})

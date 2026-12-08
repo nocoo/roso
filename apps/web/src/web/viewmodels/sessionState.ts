@@ -1,69 +1,121 @@
-import type {
-	MeetingMetadata,
-	TranscriptTurn,
-	TranslationSettings,
-	WorkspaceBlock,
-	WorkspaceDocument,
+import {
+	LIFE_SCENES,
+	type LiveWsEvent,
+	type MeetingDetail,
+	type MeetingSummary,
+	type PluginManifest,
+	type PluginRunRecord,
+	type PublicAppSettings,
+	type TranscriptTurn,
 } from '../../shared/types.ts'
 
-export interface MeetingSessionState {
-	meetings: MeetingMetadata[]
-	activeMeetingId: string | null
-	turns: TranscriptTurn[]
-	interimByTrack: Partial<Record<'mic' | 'remote', TranscriptTurn>>
-	translation: TranslationSettings
-	workspace: WorkspaceDocument
-}
+export type AppViewTab = 'meetings' | 'live' | 'review' | 'settings'
 
-export type WorkspacePatchOp =
-	| {
-			op: 'append_node'
-			nodeId: string
-			timeLabel: string
-			title: string
-	  }
-	| {
-			op: 'add_block'
-			nodeId: string
-			block: WorkspaceBlock
-	  }
-	| {
-			op: 'update_block'
-			nodeId: string
-			blockId: string
-			content?: string
-			items?: Array<{ text: string; checked?: boolean }>
-	  }
+export interface MeetingSessionState {
+	activeView: AppViewTab
+	meetings: MeetingSummary[]
+	activeMeetingId: string | null
+	activeDetail: MeetingDetail | null
+	interimByTrack: Partial<Record<'mic' | 'remote', TranscriptTurn>>
+	audioLevels: { mic: number; remote: number }
+	aiStatus: {
+		busy: boolean
+		label: string
+		countdown: number
+		focusId?: string
+		toolLabel?: string
+	}
+	settings: PublicAppSettings | null
+	plugins: Array<PluginManifest & { enabled: boolean }>
+	pluginRuns: PluginRunRecord[]
+	glossary: string[]
+	helperReachable: boolean
+}
 
 export function createInitialSessionState(): MeetingSessionState {
 	return {
+		activeView: 'meetings',
 		meetings: [],
 		activeMeetingId: null,
-		turns: [],
+		activeDetail: null,
 		interimByTrack: {},
-		translation: {
-			enabled: false,
-			targetLang: 'zh-CN',
-			scope: 'remote-only',
-			skipSameLanguage: true,
+		audioLevels: { mic: 0, remote: 0 },
+		aiStatus: {
+			busy: false,
+			label: '待命',
+			countdown: 15,
 		},
-		workspace: {
-			meetingId: '',
-			revision: 0,
-			executiveSummary: {
-				overview: '',
-				decisions: [],
-				actionItems: [],
-			},
-			timelineNodes: [],
-		},
+		settings: null,
+		plugins: [],
+		pluginRuns: [],
+		glossary: [],
+		helperReachable: false,
+	}
+}
+
+export function formatDurationClock(totalSec: number): string {
+	const safe = Math.max(0, Math.floor(totalSec))
+	const hrs = Math.floor(safe / 3600)
+	const mins = Math.floor((safe % 3600) / 60)
+	const secs = safe % 60
+	if (hrs > 0) {
+		return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+	}
+	return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+}
+
+export function filterMeetingsForView(
+	meetings: readonly MeetingSummary[],
+	options?: { query?: string; filter?: 'all' | 'work' | 'life' },
+): MeetingSummary[] {
+	const q = options?.query?.trim().toLowerCase() ?? ''
+	const filter = options?.filter ?? 'all'
+	return meetings.filter((m) => {
+		if (filter === 'work' && LIFE_SCENES.has(m.scene)) return false
+		if (filter === 'life' && !LIFE_SCENES.has(m.scene)) return false
+		if (!q) return true
+		const hay =
+			`${m.title} ${m.scene} ${m.snippet} ${m.overview} ${m.decisions.join(' ')}`.toLowerCase()
+		return hay.includes(q)
+	})
+}
+
+export function hydrateMeetingDetail(
+	state: MeetingSessionState,
+	detail: MeetingDetail,
+	switchView?: AppViewTab,
+): MeetingSessionState {
+	const {
+		turns: _t,
+		workspace: _w,
+		annotations: _a,
+		notes: _n,
+		pluginRuns: _p,
+		hasAudio: _h,
+		...summary
+	} = detail
+	const exists = state.meetings.some((m) => m.id === summary.id)
+	const nextMeetings = exists
+		? state.meetings.map((m) => (m.id === summary.id ? summary : m))
+		: [summary, ...state.meetings]
+
+	return {
+		...state,
+		activeView: switchView ?? state.activeView,
+		meetings: nextMeetings,
+		activeMeetingId: detail.id,
+		activeDetail: detail,
+		interimByTrack: state.activeMeetingId === detail.id ? state.interimByTrack : {},
 	}
 }
 
 export function applyTranscriptTurn(
 	state: MeetingSessionState,
+	meetingId: string,
 	turn: TranscriptTurn,
 ): MeetingSessionState {
+	if (state.activeDetail?.id !== meetingId) return state
+
 	if (!turn.final) {
 		return {
 			...state,
@@ -77,100 +129,154 @@ export function applyTranscriptTurn(
 	const nextInterim = { ...state.interimByTrack }
 	delete nextInterim[turn.track]
 
-	const existingIdx = state.turns.findIndex((t) => t.turnId === turn.turnId)
+	const turns = state.activeDetail.turns
+	const existingIdx = turns.findIndex((t) => t.id === turn.id)
 	const nextTurns =
-		existingIdx >= 0
-			? state.turns.map((t, idx) => (idx === existingIdx ? turn : t))
-			: [...state.turns, turn]
+		existingIdx >= 0 ? turns.map((t, idx) => (idx === existingIdx ? turn : t)) : [...turns, turn]
 
 	return {
 		...state,
-		turns: nextTurns,
 		interimByTrack: nextInterim,
+		activeDetail: {
+			...state.activeDetail,
+			turns: nextTurns,
+			snippet: turn.text.slice(0, 90) || state.activeDetail.snippet,
+		},
 	}
 }
 
-export function applyWorkspacePatch(
-	doc: WorkspaceDocument,
-	patch: WorkspacePatchOp,
-): { doc: WorkspaceDocument; rejectedReason?: string } {
-	if (patch.op === 'append_node') {
-		if (doc.timelineNodes.some((node) => node.nodeId === patch.nodeId)) {
-			return { doc, rejectedReason: `Duplicate nodeId: ${patch.nodeId}` }
+export function reduceLiveWsEvent(
+	state: MeetingSessionState,
+	event: LiveWsEvent,
+): MeetingSessionState {
+	switch (event.type) {
+		case 'audio_level': {
+			if (state.activeMeetingId !== event.meetingId) return state
+			return {
+				...state,
+				audioLevels: { mic: event.mic, remote: event.remote },
+			}
 		}
-		return {
-			doc: {
-				...doc,
-				revision: doc.revision + 1,
-				timelineNodes: [
-					...doc.timelineNodes,
-					{
-						nodeId: patch.nodeId,
-						timeLabel: patch.timeLabel,
-						title: patch.title,
-						lockedByUser: false,
-						blocks: [],
-					},
-				],
-			},
+		case 'transcript_interim':
+		case 'transcript_committed': {
+			return applyTranscriptTurn(state, event.meetingId, event.turn)
 		}
-	}
-
-	const nodeIdx = doc.timelineNodes.findIndex((node) => node.nodeId === patch.nodeId)
-	if (nodeIdx < 0) {
-		return { doc, rejectedReason: `Missing nodeId: ${patch.nodeId}` }
-	}
-	const targetNode = doc.timelineNodes[nodeIdx]
-	if (!targetNode) {
-		return { doc, rejectedReason: `Missing nodeId: ${patch.nodeId}` }
-	}
-
-	if (patch.op === 'add_block') {
-		const updatedNode = {
-			...targetNode,
-			blocks: [...targetNode.blocks, patch.block],
+		case 'transcript_updated': {
+			const nextGlossary = event.glossaryAdds?.length
+				? [...new Set([...state.glossary, ...event.glossaryAdds])]
+				: state.glossary
+			if (state.activeDetail?.id !== event.meetingId) {
+				return { ...state, glossary: nextGlossary }
+			}
+			return {
+				...state,
+				glossary: nextGlossary,
+				activeDetail: {
+					...state.activeDetail,
+					turns: event.turns,
+				},
+			}
 		}
-		return {
-			doc: {
-				...doc,
-				revision: doc.revision + 1,
-				timelineNodes: doc.timelineNodes.map((n, i) => (i === nodeIdx ? updatedNode : n)),
-			},
+		case 'workspace_updated': {
+			if (state.activeDetail?.id !== event.meetingId) return state
+			return {
+				...state,
+				aiStatus: {
+					...state.aiStatus,
+					focusId: event.focusId,
+					toolLabel: event.toolLabel ?? state.aiStatus.toolLabel,
+				},
+				activeDetail: {
+					...state.activeDetail,
+					workspace: event.workspace,
+					overview: event.workspace.executiveSummary.overview || state.activeDetail.overview,
+					decisions: event.workspace.executiveSummary.decisions,
+				},
+			}
 		}
-	}
-
-	if (targetNode.lockedByUser) {
-		return { doc, rejectedReason: `Node ${patch.nodeId} is locked by user` }
-	}
-
-	const blockIdx = targetNode.blocks.findIndex((b) => b.blockId === patch.blockId)
-	if (blockIdx < 0) {
-		return { doc, rejectedReason: `Missing blockId: ${patch.blockId}` }
-	}
-	const existing = targetNode.blocks[blockIdx]
-	if (!existing) {
-		return { doc, rejectedReason: `Missing blockId: ${patch.blockId}` }
-	}
-	if (existing.lockedByUser) {
-		return { doc, rejectedReason: `Block ${patch.blockId} is locked by user` }
-	}
-
-	let updatedBlock: WorkspaceBlock = existing
-	if (existing.type === 'markdown' && patch.content !== undefined) {
-		updatedBlock = { ...existing, content: patch.content, revision: existing.revision + 1 }
-	} else if (existing.type === 'list' && patch.items !== undefined) {
-		updatedBlock = { ...existing, items: patch.items, revision: existing.revision + 1 }
-	}
-
-	const updatedNode = {
-		...targetNode,
-		blocks: targetNode.blocks.map((b, i) => (i === blockIdx ? updatedBlock : b)),
-	}
-	return {
-		doc: {
-			...doc,
-			revision: doc.revision + 1,
-			timelineNodes: doc.timelineNodes.map((n, i) => (i === nodeIdx ? updatedNode : n)),
-		},
+		case 'ai_status': {
+			if (state.activeMeetingId !== event.meetingId) return state
+			return {
+				...state,
+				aiStatus: {
+					...state.aiStatus,
+					busy: event.busy,
+					label: event.label,
+					countdown: event.countdown,
+				},
+			}
+		}
+		case 'annotation_updated': {
+			if (state.activeDetail?.id !== event.meetingId) return state
+			const list = state.activeDetail.annotations
+			const idx = list.findIndex((a) => a.id === event.annotation.id)
+			const nextAnnotations =
+				idx >= 0
+					? list.map((a, i) => (i === idx ? event.annotation : a))
+					: [event.annotation, ...list]
+			return {
+				...state,
+				activeDetail: {
+					...state.activeDetail,
+					annotations: nextAnnotations,
+				},
+			}
+		}
+		case 'meeting_status': {
+			const exists = state.meetings.some((m) => m.id === event.meeting.id)
+			const nextMeetings = exists
+				? state.meetings.map((m) => (m.id === event.meeting.id ? event.meeting : m))
+				: [event.meeting, ...state.meetings]
+			const nextDetail =
+				state.activeDetail?.id === event.meeting.id
+					? {
+							...state.activeDetail,
+							status: event.meeting.status,
+							durationSec: event.meeting.durationSec,
+							translation: event.meeting.translation,
+							languages: event.meeting.languages,
+							updatedAt: event.meeting.updatedAt,
+						}
+					: state.activeDetail
+			return {
+				...state,
+				meetings: nextMeetings,
+				activeDetail: nextDetail,
+			}
+		}
+		case 'notes_updated': {
+			if (state.activeDetail?.id !== event.meetingId) return state
+			return {
+				...state,
+				activeDetail: {
+					...state.activeDetail,
+					notes: event.notes,
+					overview: event.notes.overview || state.activeDetail.overview,
+				},
+			}
+		}
+		case 'plugin_run': {
+			const runIdx = state.pluginRuns.findIndex((r) => r.runId === event.run.runId)
+			const nextRuns =
+				runIdx >= 0
+					? state.pluginRuns.map((r, i) => (i === runIdx ? event.run : r))
+					: [event.run, ...state.pluginRuns]
+			const activeMatches =
+				state.activeDetail && event.run.meetingIds.includes(state.activeDetail.id)
+			let nextDetail = state.activeDetail
+			if (activeMatches && nextDetail) {
+				const dIdx = nextDetail.pluginRuns.findIndex((r) => r.runId === event.run.runId)
+				const dRuns =
+					dIdx >= 0
+						? nextDetail.pluginRuns.map((r, i) => (i === dIdx ? event.run : r))
+						: [event.run, ...nextDetail.pluginRuns]
+				nextDetail = { ...nextDetail, pluginRuns: dRuns }
+			}
+			return {
+				...state,
+				pluginRuns: nextRuns,
+				activeDetail: nextDetail,
+			}
+		}
 	}
 }

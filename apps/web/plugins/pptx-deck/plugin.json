@@ -1,0 +1,56 @@
+{
+	"id": "pptx-deck",
+	"name": "PPTX 演示文稿生成器",
+	"version": "0.1.0",
+	"description": "基于单场或多场会议结构化内容生成 OOXML .pptx 演示文稿与幻灯片预览",
+	"runtime": {
+		"kind": "stdio",
+		"command": "python3",
+		"args": ["main.py"]
+	},
+	"scopes": ["meeting", "workspace"],
+	"stages": ["post"],
+	"permissions": ["meta:read", "workspace:read", "notes:read", "llm:invoke", "artifacts:write"],
+	"commands": [
+		{
+			"id": "generate-meeting-pptx",
+			"scope": "meeting",
+			"stage": "post",
+			"label": "生成本场 PPTX",
+			"inputSchema": {
+				"audience": {
+					"type": "select",
+					"label": "汇报对象",
+					"options": ["团队同步", "管理层汇报", "客户方案"],
+					"default": "团队同步"
+				},
+				"maxSlides": {
+					"type": "number",
+					"label": "页数上限",
+					"default": 8,
+					"min": 3,
+					"max": 20
+				}
+			}
+		},
+		{
+			"id": "generate-multi-pptx",
+			"scope": "workspace",
+			"label": "合并所选会议生成汇报 PPTX",
+			"inputSchema": {
+				"deckTitle": {
+					"type": "text",
+					"label": "汇报标题",
+					"default": "阶段性会议复盘"
+				},
+				"maxSlides": {
+					"type": "number",
+					"label": "页数上限",
+					"default": 10,
+					"min": 3,
+					"max": 24
+				}
+			}
+		}
+	]
+}

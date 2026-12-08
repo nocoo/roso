@@ -1,27 +1,48 @@
 export type AudioTrack = 'mic' | 'remote'
 
-export type MeetingScenario = 'general' | 'tech-review' | 'one-on-one' | 'standup' | 'life'
+export type RecordingMode = 'dual' | 'mic'
 
-export type MeetingStatus = 'pre' | 'live' | 'completed'
+export type MeetingScene =
+	| '技术评审'
+	| '1v1'
+	| '周会'
+	| '客户交流'
+	| '医疗问诊'
+	| '家庭讨论'
+	| '讲座'
+
+export const MEETING_SCENES: readonly MeetingScene[] = [
+	'技术评审',
+	'1v1',
+	'周会',
+	'客户交流',
+	'医疗问诊',
+	'家庭讨论',
+	'讲座',
+]
+
+export const LIFE_SCENES: ReadonlySet<string> = new Set(['医疗问诊', '家庭讨论', '讲座'])
+
+export type MeetingStatus = 'pre' | 'live' | 'paused' | 'completed'
+
+export type ReasoningEffort = 'low' | 'medium' | 'high'
 
 export interface TranslationSettings {
 	enabled: boolean
-	targetLang: string
-	scope: 'remote-only' | 'all'
-	skipSameLanguage: boolean
+	targetLang: 'zh' | 'en' | 'ja'
+	scope: 'remote' | 'all' | 'auto'
 }
 
 export interface TranscriptTurn {
-	turnId: string
+	id: string
+	at: string
 	track: AudioTrack
-	speakerLabel: string
+	speaker: string
 	text: string
 	translation?: string
 	startMs: number
 	endMs: number
 	final: boolean
-	highlighted?: boolean
-	note?: string
 }
 
 export interface ActionItem {
@@ -33,72 +54,289 @@ export interface ActionItem {
 
 export type WorkspaceBlock =
 	| {
-			blockId: string
+			id: string
 			type: 'markdown'
 			content: string
 			anchors: string[]
-			authoredBy: 'ai' | 'user'
-			lockedByUser: boolean
 			revision: number
 	  }
 	| {
-			blockId: string
+			id: string
 			type: 'list'
 			style: 'bullet' | 'ordered' | 'checklist'
 			items: Array<{ text: string; checked?: boolean }>
 			anchors: string[]
-			authoredBy: 'ai' | 'user'
-			lockedByUser: boolean
 			revision: number
 	  }
 	| {
-			blockId: string
+			id: string
 			type: 'diagram'
-			syntax: 'mermaid'
+			caption: string
 			code: string
-			caption?: string
+			steps: string[]
 			anchors: string[]
-			authoredBy: 'ai' | 'user'
-			lockedByUser: boolean
 			revision: number
 	  }
 	| {
-			blockId: string
+			id: string
 			type: 'wireframe'
 			title: string
 			layout: Record<string, unknown>
 			anchors: string[]
-			authoredBy: 'ai' | 'user'
-			lockedByUser: boolean
 			revision: number
 	  }
 
 export interface TimelineNode {
-	nodeId: string
-	timeLabel: string
+	id: string
+	time: string
 	title: string
-	lockedByUser: boolean
 	blocks: WorkspaceBlock[]
+}
+
+export interface ExecutiveSummary {
+	overview: string
+	decisions: string[]
+	actions: ActionItem[]
 }
 
 export interface WorkspaceDocument {
 	meetingId: string
 	revision: number
-	executiveSummary: {
-		overview: string
-		decisions: string[]
-		actionItems: ActionItem[]
-	}
+	executiveSummary: ExecutiveSummary
 	timelineNodes: TimelineNode[]
 }
 
-export interface MeetingMetadata {
+export type AnnotationStatus = 'pending' | 'revising' | 'applied'
+
+export interface UserAnnotation {
+	id: string
+	meetingId: string
+	scope: 'transcript' | 'workspace' | 'notes'
+	targetId: string
+	quote: string
+	note: string
+	status: AnnotationStatus
+	result?: string
+	createdAt: string
+}
+
+export interface MeetingChapter {
+	at: number
+	label: string
+}
+
+export interface PostMeetingNotes {
+	overview: string
+	decisions: string[]
+	actions: ActionItem[]
+	risks: string[]
+	chapters: MeetingChapter[]
+}
+
+export interface MeetingSummary {
 	id: string
 	title: string
-	scenario: MeetingScenario
+	scene: MeetingScene
 	status: MeetingStatus
+	mode: RecordingMode
+	languages: string
+	dirName: string
+	parentMeetingId?: string
+	parentTitle?: string
+	agenda: string
+	durationSec: number
+	artifactCount: number
+	snippet: string
+	overview: string
+	decisions: string[]
+	translation: TranslationSettings
 	createdAt: string
 	updatedAt: string
-	dirName: string
-	translation: TranslationSettings
 }
+
+export interface MeetingDetail extends MeetingSummary {
+	turns: TranscriptTurn[]
+	workspace: WorkspaceDocument
+	annotations: UserAnnotation[]
+	notes: PostMeetingNotes
+	pluginRuns: PluginRunRecord[]
+	hasAudio: { mic: boolean; remote: boolean }
+}
+
+export interface AppSettings {
+	workspaceRootDir: string
+	theme: 'light' | 'dark'
+	llm: {
+		baseUrl: string
+		model: string
+		reasoningEffort: ReasoningEffort
+		apiKey: string
+	}
+	stt: {
+		provider: 'mai' | 'mock'
+		maiHost: string
+		azureTenantId: string
+		streamingDeployment: string
+		fastModel: string
+	}
+	translation: TranslationSettings
+	enabledPlugins: string[]
+}
+
+export interface PublicAppSettings {
+	workspaceRootDir: string
+	theme: 'light' | 'dark'
+	llm: {
+		baseUrl: string
+		model: string
+		reasoningEffort: ReasoningEffort
+		hasApiKey: boolean
+	}
+	stt: {
+		provider: 'mai' | 'mock'
+		maiHost: string
+		azureTenantId: string
+		streamingDeployment: string
+		fastModel: string
+	}
+	translation: TranslationSettings
+	enabledPlugins: string[]
+	stats: {
+		meetingCount: number
+		turnCount: number
+	}
+}
+
+export type PluginScope = 'meeting' | 'workspace'
+export type PluginStage = 'pre' | 'live' | 'post'
+
+export interface PluginInputField {
+	type: 'text' | 'select' | 'number'
+	label: string
+	options?: string[]
+	default?: string | number
+	min?: number
+	max?: number
+}
+
+export interface PluginCommandSpec {
+	id: string
+	scope: PluginScope
+	stage?: PluginStage
+	label: string
+	inputSchema?: Record<string, PluginInputField>
+}
+
+export interface PluginManifest {
+	id: string
+	name: string
+	version: string
+	description: string
+	runtime: { kind: 'node'; entry: string } | { kind: 'stdio'; command: string; args: string[] }
+	scopes: PluginScope[]
+	stages?: PluginStage[]
+	permissions: string[]
+	commands: PluginCommandSpec[]
+}
+
+export interface PluginSlide {
+	title: string
+	bullets: string[]
+	notes: string
+}
+
+export type PluginResult =
+	| {
+			kind: 'markdown'
+			title: string
+			content: string
+	  }
+	| {
+			kind: 'slides'
+			title: string
+			slides: PluginSlide[]
+	  }
+	| {
+			kind: 'file'
+			title: string
+			fileName: string
+			mimeType: string
+			sizeBytes: number
+			artifactRelPath: string
+	  }
+	| {
+			kind: 'note-suggestion'
+			title: string
+			targetId: string
+			suggestedNote: string
+	  }
+
+export interface PluginRunRecord {
+	runId: string
+	pluginId: string
+	commandId: string
+	scope: PluginScope
+	meetingIds: string[]
+	status: 'queued' | 'running' | 'succeeded' | 'failed'
+	steps: string[]
+	currentStep: number
+	results: PluginResult[]
+	error?: string
+	createdAt: string
+}
+
+export type LiveWsEvent =
+	| {
+			type: 'audio_level'
+			meetingId: string
+			mic: number
+			remote: number
+	  }
+	| {
+			type: 'transcript_interim'
+			meetingId: string
+			turn: TranscriptTurn
+	  }
+	| {
+			type: 'transcript_committed'
+			meetingId: string
+			turn: TranscriptTurn
+	  }
+	| {
+			type: 'transcript_updated'
+			meetingId: string
+			turns: TranscriptTurn[]
+			glossaryAdds?: string[]
+	  }
+	| {
+			type: 'workspace_updated'
+			meetingId: string
+			workspace: WorkspaceDocument
+			focusId?: string
+			toolLabel?: string
+	  }
+	| {
+			type: 'ai_status'
+			meetingId: string
+			busy: boolean
+			label: string
+			countdown: number
+	  }
+	| {
+			type: 'annotation_updated'
+			meetingId: string
+			annotation: UserAnnotation
+	  }
+	| {
+			type: 'meeting_status'
+			meeting: MeetingSummary
+	  }
+	| {
+			type: 'notes_updated'
+			meetingId: string
+			notes: PostMeetingNotes
+	  }
+	| {
+			type: 'plugin_run'
+			run: PluginRunRecord
+	  }

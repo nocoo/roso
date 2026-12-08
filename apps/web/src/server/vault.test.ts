@@ -14,42 +14,178 @@ afterEach(() => {
 	}
 })
 
-describe('WorkspaceVault', () => {
-	it('initializes workspace structure and creates meeting artifacts on disk', () => {
+describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
+	it('manages meetings, turns, workspace, annotations, plugin runs, glossary, FTS5 search, and index rebuild', () => {
 		const root = mkdtempSync(join(tmpdir(), 'roso-vault-'))
 		tempDirs.push(root)
 
 		const vault = new WorkspaceVault(root)
 		try {
-			assert.equal(existsSync(join(root, '.roso', 'index.sqlite')), true)
-			assert.equal(existsSync(join(root, 'glossary.md')), true)
+			assert.equal(existsSync(join(root, '.roso', 'roso.sqlite')), true)
+			assert.ok(vault.getGlossary().includes('Rosō'))
+			vault.addGlossaryTerm('Northwind')
+			assert.ok(vault.getGlossary().includes('Northwind'))
 
-			const created = vault.createMeeting({
-				title: '架构评审 Architecture Review',
-				scenario: 'tech-review',
-				agenda: 'Align on Workspace Vault and STT abstraction',
+			const parent = vault.createMeeting({
+				title: '架构初审',
+				scene: '技术评审',
+				agenda: '确定 SQLite 与目录方案',
+			})
+			const child = vault.createMeeting({
+				title: '医疗问诊记录',
+				scene: '医疗问诊',
+				mode: 'mic',
+				parentMeetingId: parent.id,
+			})
+			assert.equal(child.parentTitle, '架构初审')
+
+			vault.appendOrUpdateTurn(parent.id, {
+				id: 'turn-1',
+				at: '00:00:05',
+				track: 'mic',
+				speaker: '我',
+				text: '讨论 Magpie group/workflow 前缀缓存',
+				startMs: 5000,
+				endMs: 9000,
+				final: true,
+			})
+			vault.appendOrUpdateTurn(parent.id, {
+				id: 'turn-1',
+				at: '00:00:05',
+				track: 'mic',
+				speaker: '我',
+				text: '讨论 Magpie group/workflow 前缀缓存 works well',
+				translation: 'Discussing Magpie prefix cache',
+				startMs: 5000,
+				endMs: 9000,
+				final: true,
 			})
 
-			assert.equal(created.title, '架构评审 Architecture Review')
-			assert.equal(created.scenario, 'tech-review')
-			assert.equal(created.translation.enabled, false)
+			vault.saveWorkspace(parent.id, {
+				meetingId: parent.id,
+				revision: 2,
+				executiveSummary: {
+					overview: '前缀缓存验证完成',
+					decisions: ['采用 SQLite 双库'],
+					actions: [{ id: 'a1', text: '补单测', owner: '我', done: false }],
+				},
+				timelineNodes: [
+					{
+						id: 'node-1',
+						time: '14:00',
+						title: '存储架构',
+						blocks: [
+							{
+								id: 'b1',
+								type: 'markdown',
+								content: 'app.sqlite 存配置',
+								anchors: ['turn-1'],
+								revision: 1,
+							},
+						],
+					},
+				],
+			})
 
-			const meetingDir = join(root, 'meetings', created.dirName)
-			assert.equal(existsSync(join(meetingDir, 'audio')), true)
-			assert.equal(existsSync(join(meetingDir, 'meta.json')), true)
-			assert.equal(existsSync(join(meetingDir, 'context.md')), true)
-			assert.equal(existsSync(join(meetingDir, 'transcript.md')), true)
-			assert.equal(existsSync(join(meetingDir, 'workspace.md')), true)
-			assert.equal(existsSync(join(meetingDir, 'notes.md')), true)
+			vault.upsertAnnotation({
+				id: 'note-1',
+				meetingId: parent.id,
+				scope: 'workspace',
+				targetId: 'b1',
+				quote: 'app.sqlite',
+				note: '强调 0600 权限',
+				status: 'pending',
+				createdAt: '00:01:00',
+			})
+			vault.upsertAnnotation({
+				id: 'note-1',
+				meetingId: parent.id,
+				scope: 'workspace',
+				targetId: 'b1',
+				quote: 'app.sqlite',
+				note: '强调 0600 权限',
+				status: 'applied',
+				result: 'update_block',
+				createdAt: '00:01:00',
+			})
 
-			const contextMd = readFileSync(join(meetingDir, 'context.md'), 'utf8')
-			assert.match(contextMd, /Align on Workspace Vault/)
+			vault.saveNotes(parent.id, {
+				overview: '终版总览',
+				decisions: ['采用 SQLite 双库'],
+				actions: [{ id: 'a1', text: '补单测', owner: '我', done: true }],
+				risks: [],
+				chapters: [{ at: 0, label: '开场' }],
+			})
 
-			const fallback = vault.createMeeting({ title: '   ' })
-			assert.equal(fallback.title, '未命名会议')
+			vault.updateMeetingStatus(parent.id, { status: 'completed', durationSec: 320 })
 
-			const list = vault.listMeetings()
-			assert.equal(list.length, 2)
+			vault.savePluginRun({
+				runId: 'run-1',
+				pluginId: 'pptx-deck',
+				commandId: 'generate-meeting-pptx',
+				scope: 'meeting',
+				meetingIds: [parent.id],
+				status: 'succeeded',
+				steps: ['done'],
+				currentStep: 1,
+				results: [
+					{
+						kind: 'file',
+						title: 'PPTX',
+						fileName: 'deck.pptx',
+						mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+						sizeBytes: 1024,
+						artifactRelPath: 'artifacts/pptx-deck/deck.pptx',
+					},
+				],
+				createdAt: new Date().toISOString(),
+			})
+
+			assert.equal(vault.listMeetings({ filter: 'work' }).length, 1)
+			assert.equal(vault.listMeetings({ filter: 'life' }).length, 1)
+			assert.equal(vault.listMeetings({ query: 'Magpie' }).length, 1)
+
+			const loaded = vault.getMeeting(parent.id)
+			assert.ok(loaded)
+			assert.equal(loaded.status, 'completed')
+			assert.equal(loaded.artifactCount, 1)
+			assert.equal(loaded.languages, '中英')
+			assert.equal(loaded.pluginRuns.length, 1)
+			assert.equal(vault.listPluginRuns().length, 1)
+
+			vault.replaceAllTurns(parent.id, loaded.turns)
+			assert.equal(vault.stats().meetingCount, 2)
+			assert.equal(vault.stats().turnCount, 1)
+
+			const rebuilt = vault.rebuildIndexFromFiles()
+			assert.equal(rebuilt.rebuiltMeetings, 2)
+
+			const wsMd = readFileSync(join(vault.meetingDir(parent.dirName), 'workspace.md'), 'utf8')
+			assert.match(wsMd, /前缀缓存验证完成/)
+
+			// Edge cases: missing meeting IDs, duplicate glossary term, English-only turns
+			assert.equal(vault.getMeeting('missing-id'), null)
+			assert.equal(vault.updateMeetingStatus('missing-id', { status: 'paused' }), null)
+			const firstTurn = loaded.turns[0]
+			assert.ok(firstTurn)
+			assert.deepEqual(vault.appendOrUpdateTurn('missing-id', firstTurn), [])
+			vault.replaceAllTurns('missing-id', [])
+			vault.saveWorkspace('missing-id', loaded.workspace)
+			vault.saveNotes('missing-id', loaded.notes)
+			vault.addGlossaryTerm('Northwind')
+			vault.addGlossaryTerm('   ')
+
+			vault.appendOrUpdateTurn(child.id, {
+				id: 'en-1',
+				at: '00:01',
+				track: 'mic',
+				speaker: 'Me',
+				text: 'Pure English architecture discussion',
+				startMs: 0,
+				endMs: 1000,
+				final: true,
+			})
+			assert.equal(vault.getMeeting(child.id)?.languages, 'English')
 		} finally {
 			vault.close()
 		}

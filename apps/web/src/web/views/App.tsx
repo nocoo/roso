@@ -31,7 +31,7 @@ export function App() {
 	const handleCreate = async (event: React.FormEvent) => {
 		event.preventDefault()
 		const title = draftTitle.trim() || 'Quick Meeting'
-		await vm.createMeeting(title, 'general')
+		await vm.createMeeting(title, '技术评审')
 		setDraftTitle('')
 	}
 
@@ -81,7 +81,7 @@ export function App() {
 											{vm.creating ? 'Creating...' : 'Start Meeting'}
 										</Button>
 										<Button type="button" variant="outline" onClick={vm.toggleTranslation}>
-											Translation: {vm.state.translation.enabled ? 'On' : 'Off'}
+											Translation: {vm.state.activeDetail?.translation.enabled ? 'On' : 'Off'}
 										</Button>
 									</form>
 								</LayerCard>

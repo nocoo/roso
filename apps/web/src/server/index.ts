@@ -1,14 +1,68 @@
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { extname, join, normalize, resolve } from 'node:path'
+import { basename, extname, join, normalize, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { WebSocket, WebSocketServer } from 'ws'
 import { z } from 'zod'
+import {
+	type AudioTrack,
+	type LiveWsEvent,
+	MEETING_SCENES,
+	type MeetingScene,
+} from '../shared/types.ts'
+import { AppSettingsStore, type UpdateAppSettingsInput } from './appSettings.ts'
+import { MeetingOrchestrator } from './orchestrator.ts'
+import { PluginHost, resolveSafeArtifactPath } from './pluginHost.ts'
+import {
+	AzureMaiSttProvider,
+	type LlmProvider,
+	MagpieLlmProvider,
+	MockLlmProvider,
+	MockSttProvider,
+	type SttProvider,
+} from './providers.ts'
 import { WorkspaceVault } from './vault.ts'
+
+const BUILTIN_PLUGINS_DIR = fileURLToPath(new URL('../../plugins', import.meta.url))
 
 const CreateMeetingSchema = z.object({
 	title: z.string().min(1).max(200),
-	scenario: z.enum(['general', 'tech-review', 'one-on-one', 'standup', 'life']).optional(),
+	scene: z.enum(MEETING_SCENES as unknown as [MeetingScene, ...MeetingScene[]]).optional(),
+	mode: z.enum(['dual', 'mic']).optional(),
+	parentMeetingId: z.string().max(120).optional(),
 	agenda: z.string().max(20_000).optional(),
+	translation: z
+		.object({
+			enabled: z.boolean().optional(),
+			targetLang: z.enum(['zh', 'en', 'ja']).optional(),
+			scope: z.enum(['remote', 'all', 'auto']).optional(),
+		})
+		.optional(),
+})
+
+const AnnotationInputSchema = z.object({
+	scope: z.enum(['transcript', 'workspace', 'notes']),
+	targetId: z.string().min(1).max(160),
+	quote: z.string().max(4000).default(''),
+	note: z.string().min(1).max(4000),
+})
+
+const TranslationPatchSchema = z.object({
+	enabled: z.boolean().optional(),
+	targetLang: z.enum(['zh', 'en', 'ja']).optional(),
+	scope: z.enum(['remote', 'all', 'auto']).optional(),
+})
+
+const PluginRunInputSchema = z.object({
+	commandId: z.string().min(1).max(120),
+	scope: z.enum(['meeting', 'workspace']),
+	meetingIds: z.array(z.string().min(1)).min(1),
+	inputs: z.record(z.string(), z.unknown()).optional(),
+})
+
+const IngestPcmSchema = z.object({
+	track: z.enum(['mic', 'remote']),
+	pcmBase64: z.string().min(1),
 })
 
 const MIME_TYPES: Record<string, string> = {
@@ -19,18 +73,32 @@ const MIME_TYPES: Record<string, string> = {
 	'.svg': 'image/svg+xml',
 	'.png': 'image/png',
 	'.woff2': 'font/woff2',
+	'.wav': 'audio/wav',
+	'.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+	'.md': 'text/markdown; charset=utf-8',
 }
 
 export interface DaemonOptions {
 	port?: number
 	host?: string
-	workspaceDir: string
+	workspaceDir?: string
+	appDbPath?: string
+	useGlobalAppDb?: boolean
 	staticDir?: string
+	helperHttpUrl?: string
+	helperWsUrl?: string
+	builtinPluginsDir?: string
+	sttProvider?: SttProvider
+	llmProvider?: LlmProvider
+	mockAutoPulseMs?: number
 }
 
 export interface DaemonInstance {
 	server: Server
-	vault: WorkspaceVault
+	readonly vault: WorkspaceVault
+	readonly settings: AppSettingsStore
+	readonly orchestrator: MeetingOrchestrator
+	broadcast(event: LiveWsEvent): void
 	close(): Promise<void>
 }
 
@@ -45,8 +113,14 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 	const chunks: Buffer[] = []
+	let total = 0
 	for await (const chunk of req) {
-		chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+		const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+		total += buf.byteLength
+		if (total > 8 * 1024 * 1024) {
+			throw new Error('PAYLOAD_TOO_LARGE')
+		}
+		chunks.push(buf)
 	}
 	const raw = Buffer.concat(chunks).toString('utf8').trim()
 	return raw ? JSON.parse(raw) : {}
@@ -60,11 +134,46 @@ function isAllowedOrigin(origin: string | undefined): boolean {
 			url.hostname === '127.0.0.1' ||
 			url.hostname === 'localhost' ||
 			url.hostname === '::1' ||
-			url.hostname.endsWith('.dev.hexly.ai')
+			url.hostname.endsWith('.dev.hexly.ai') ||
+			url.hostname.endsWith('.work.hexly.ai')
 		)
 	} catch {
 		return false
 	}
+}
+
+function serveAudioFile(filePath: string, req: IncomingMessage, res: ServerResponse): void {
+	if (!existsSync(filePath)) {
+		sendJson(res, 404, { error: 'AUDIO_NOT_FOUND' })
+		return
+	}
+	const total = statSync(filePath).size
+	const range = req.headers.range
+	if (range?.startsWith('bytes=')) {
+		const [startStr = '0', endStr = ''] = range.replace('bytes=', '').split('-')
+		const start = Math.max(0, Number.parseInt(startStr, 10) || 0)
+		const end = endStr ? Math.min(total - 1, Number.parseInt(endStr, 10)) : total - 1
+		if (start >= total || end < start) {
+			res.writeHead(416, { 'Content-Range': `bytes */${total}` })
+			res.end()
+			return
+		}
+		res.writeHead(206, {
+			'Content-Type': 'audio/wav',
+			'Accept-Ranges': 'bytes',
+			'Content-Range': `bytes ${start}-${end}/${total}`,
+			'Content-Length': end - start + 1,
+		})
+		createReadStream(filePath, { start, end }).pipe(res)
+		return
+	}
+
+	res.writeHead(200, {
+		'Content-Type': 'audio/wav',
+		'Accept-Ranges': 'bytes',
+		'Content-Length': total,
+	})
+	createReadStream(filePath).pipe(res)
 }
 
 function tryServeStatic(
@@ -76,7 +185,8 @@ function tryServeStatic(
 	const cleanPath = urlPath.split('?')[0] ?? '/'
 	const rel = cleanPath === '/' ? 'index.html' : cleanPath.replace(/^\/+/, '')
 	const resolved = resolve(staticDir, normalize(rel))
-	if (!resolved.startsWith(resolve(staticDir))) return false
+	const root = resolve(staticDir)
+	if (!resolved.startsWith(`${root}/`) && resolved !== root) return false
 
 	let target = resolved
 	if (!existsSync(target) || statSync(target).isDirectory()) {
@@ -90,9 +200,98 @@ function tryServeStatic(
 	return true
 }
 
+function decodeBase64Pcm16(b64: string): Int16Array {
+	const buf = Buffer.from(b64, 'base64')
+	const samples = Math.floor(buf.byteLength / 2)
+	const pcm = new Int16Array(samples)
+	for (let i = 0; i < samples; i++) {
+		pcm[i] = buf.readInt16LE(i * 2)
+	}
+	return pcm
+}
+
 export function createDaemon(options: DaemonOptions): DaemonInstance {
-	const vault = new WorkspaceVault(options.workspaceDir)
+	const resolvedAppDb =
+		options.appDbPath ??
+		(options.useGlobalAppDb
+			? undefined
+			: join(options.workspaceDir ?? resolve(process.cwd(), '.roso-vault'), '.roso', 'app.sqlite'))
+
+	const settings = new AppSettingsStore(resolvedAppDb)
+	if (options.workspaceDir) {
+		settings.update({ workspaceRootDir: options.workspaceDir })
+	}
+
+	let vault = new WorkspaceVault(settings.get().workspaceRootDir)
 	const staticDir = options.staticDir
+	const helperPort = Number(process.env.ROSO_HELPER_PORT ?? 47085)
+	const helperHttpUrl = options.helperHttpUrl ?? `http://127.0.0.1:${helperPort}`
+	const helperWsUrl = options.helperWsUrl ?? `ws://127.0.0.1:${helperPort}`
+	const useMockEnv = process.env.ROSO_AI_MOCK === '1'
+
+	const getSttProvider = (): SttProvider => {
+		if (options.sttProvider) return options.sttProvider
+		const cfg = settings.get().stt
+		if (useMockEnv || cfg.provider === 'mock' || !cfg.maiHost.trim()) {
+			return new MockSttProvider()
+		}
+		return new AzureMaiSttProvider({
+			host: cfg.maiHost,
+			tenantId: cfg.azureTenantId,
+			streamingDeployment: cfg.streamingDeployment,
+			fastModel: cfg.fastModel,
+		})
+	}
+
+	const getLlmProvider = (): LlmProvider => {
+		if (options.llmProvider) return options.llmProvider
+		if (useMockEnv) return new MockLlmProvider()
+		const cfg = settings.get().llm
+		return new MagpieLlmProvider({
+			baseUrl: cfg.baseUrl,
+			model: cfg.model,
+			apiKey: cfg.apiKey,
+		})
+	}
+
+	const wsClients = new Set<WebSocket>()
+	const broadcast = (event: LiveWsEvent): void => {
+		const payload = JSON.stringify(event)
+		for (const client of wsClients) {
+			if (client.readyState === WebSocket.OPEN) {
+				client.send(payload)
+			}
+		}
+	}
+
+	const createOrchestratorForVault = (targetVault: WorkspaceVault) =>
+		new MeetingOrchestrator({
+			vault: targetVault,
+			getSttProvider,
+			getLlmProvider,
+			getReasoningEffort: () => settings.get().llm.reasoningEffort,
+			onEvent: broadcast,
+			helperWsUrl,
+			mockAutoPulseMs: options.mockAutoPulseMs ?? (useMockEnv ? 750 : 0),
+		})
+
+	let orchestrator = createOrchestratorForVault(vault)
+
+	const pluginHost = new PluginHost({
+		builtinPluginsDir: options.builtinPluginsDir ?? BUILTIN_PLUGINS_DIR,
+		onRunUpdate: (run) => broadcast({ type: 'plugin_run', run }),
+	})
+
+	async function checkHelperHealth(): Promise<{ reachable: boolean; url: string }> {
+		try {
+			const res = await fetch(`${helperHttpUrl}/health`, {
+				signal: AbortSignal.timeout(350),
+			})
+			return { reachable: res.ok, url: helperHttpUrl }
+		} catch {
+			return { reachable: false, url: helperHttpUrl }
+		}
+	}
 
 	const server = createServer(async (req, res) => {
 		const origin = req.headers.origin
@@ -103,52 +302,363 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 
 		const method = req.method ?? 'GET'
 		const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+		const path = url.pathname
 
-		if (method === 'GET' && url.pathname === '/api/live') {
-			sendJson(res, 200, {
-				status: 'ok',
-				service: 'roso-daemon',
-				workspaceDir: vault.rootDir,
-			})
-			return
-		}
+		try {
+			if (method === 'GET' && path === '/api/live') {
+				const helper = await checkHelperHealth()
+				sendJson(res, 200, {
+					status: 'ok',
+					service: 'roso-daemon',
+					workspaceDir: vault.rootDir,
+					helper,
+				})
+				return
+			}
 
-		if (method === 'GET' && url.pathname === '/api/meetings') {
-			sendJson(res, 200, { meetings: vault.listMeetings() })
-			return
-		}
+			if (method === 'GET' && path === '/api/settings') {
+				sendJson(res, 200, { settings: settings.getPublic(vault.stats()) })
+				return
+			}
 
-		if (method === 'POST' && url.pathname === '/api/meetings') {
-			try {
+			if (method === 'PUT' && path === '/api/settings') {
+				const patch = (await readJsonBody(req)) as UpdateAppSettingsInput
+				const prevDir = settings.get().workspaceRootDir
+				const updated = settings.update(patch)
+				if (updated.workspaceRootDir !== prevDir) {
+					await orchestrator.closeAll()
+					vault.close()
+					vault = new WorkspaceVault(updated.workspaceRootDir)
+					orchestrator = createOrchestratorForVault(vault)
+				}
+				sendJson(res, 200, { settings: settings.getPublic(vault.stats()) })
+				return
+			}
+
+			if (method === 'POST' && path === '/api/settings/test') {
+				const body = (await readJsonBody(req)) as { target?: 'llm' | 'stt' }
+				if (body.target === 'stt') {
+					const provider = getSttProvider()
+					const result = provider.probeConnection
+						? await provider.probeConnection()
+						: { ok: true, latencyMs: 1, message: `${provider.id} ready` }
+					sendJson(res, 200, result)
+					return
+				}
+				const provider = getLlmProvider()
+				const result = provider.probeConnection
+					? await provider.probeConnection()
+					: { ok: true, latencyMs: 1, message: `${provider.id} ready` }
+				sendJson(res, 200, result)
+				return
+			}
+
+			if (method === 'GET' && path === '/api/glossary') {
+				sendJson(res, 200, { terms: vault.getGlossary() })
+				return
+			}
+
+			if (method === 'PUT' && path === '/api/glossary') {
+				const body = (await readJsonBody(req)) as { terms?: unknown }
+				const terms = Array.isArray(body.terms) ? body.terms.map(String) : []
+				sendJson(res, 200, { terms: vault.setGlossary(terms) })
+				return
+			}
+
+			if (method === 'POST' && path === '/api/workspace/rebuild') {
+				const out = vault.rebuildIndexFromFiles()
+				sendJson(res, 200, { ok: true, ...out })
+				return
+			}
+
+			if (method === 'POST' && path === '/api/helper/open-permissions') {
+				try {
+					const hRes = await fetch(`${helperHttpUrl}/open-permissions`, {
+						method: 'POST',
+						signal: AbortSignal.timeout(1500),
+					})
+					sendJson(res, hRes.ok ? 200 : 502, { ok: hRes.ok })
+				} catch {
+					sendJson(res, 200, { ok: false, message: 'macOS 音频桥未启动' })
+				}
+				return
+			}
+
+			if (method === 'GET' && path === '/api/meetings') {
+				const query = url.searchParams.get('q') ?? undefined
+				const rawFilter = url.searchParams.get('filter')
+				const filter =
+					rawFilter === 'work' || rawFilter === 'life' || rawFilter === 'all' ? rawFilter : 'all'
+				sendJson(res, 200, { meetings: vault.listMeetings({ query, filter }) })
+				return
+			}
+
+			if (method === 'POST' && path === '/api/meetings') {
 				const raw = await readJsonBody(req)
 				const parsed = CreateMeetingSchema.safeParse(raw)
 				if (!parsed.success) {
 					sendJson(res, 400, { error: 'INVALID_MEETING_INPUT', issues: parsed.error.issues })
 					return
 				}
-				const meeting = vault.createMeeting(parsed.data)
+				const defaultTrans = settings.get().translation
+				const meeting = vault.createMeeting({
+					...parsed.data,
+					translation: parsed.data.translation ?? defaultTrans,
+				})
+				const {
+					turns: _t,
+					workspace: _w,
+					annotations: _a,
+					notes: _n,
+					pluginRuns: _p,
+					hasAudio: _h,
+					...summary
+				} = meeting
+				broadcast({ type: 'meeting_status', meeting: summary })
 				sendJson(res, 201, { meeting })
-			} catch {
-				sendJson(res, 400, { error: 'INVALID_JSON' })
+				return
 			}
+
+			const meetingMatch = path.match(/^\/api\/meetings\/([^/]+)$/)
+			if (method === 'GET' && meetingMatch?.[1]) {
+				const detail = vault.getMeeting(decodeURIComponent(meetingMatch[1]))
+				if (!detail) {
+					sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
+					return
+				}
+				sendJson(res, 200, { meeting: detail })
+				return
+			}
+
+			const lifecycleMatch = path.match(/^\/api\/meetings\/([^/]+)\/(start|pause|resume|end)$/)
+			if (method === 'POST' && lifecycleMatch?.[1] && lifecycleMatch[2]) {
+				const id = decodeURIComponent(lifecycleMatch[1])
+				const action = lifecycleMatch[2]
+				const meeting =
+					action === 'start'
+						? await orchestrator.startMeeting(id)
+						: action === 'pause'
+							? await orchestrator.pauseMeeting(id)
+							: action === 'resume'
+								? await orchestrator.resumeMeeting(id)
+								: await orchestrator.endMeeting(id)
+				sendJson(res, 200, { meeting })
+				return
+			}
+
+			const transMatch = path.match(/^\/api\/meetings\/([^/]+)\/translation$/)
+			if (method === 'PUT' && transMatch?.[1]) {
+				const id = decodeURIComponent(transMatch[1])
+				const parsed = TranslationPatchSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_TRANSLATION_PATCH' })
+					return
+				}
+				const meeting = orchestrator.setTranslation(id, parsed.data)
+				sendJson(res, 200, { meeting })
+				return
+			}
+
+			const actionToggleMatch = path.match(/^\/api\/meetings\/([^/]+)\/actions\/([^/]+)\/toggle$/)
+			if (method === 'POST' && actionToggleMatch?.[1] && actionToggleMatch[2]) {
+				const id = decodeURIComponent(actionToggleMatch[1])
+				const actionId = decodeURIComponent(actionToggleMatch[2])
+				const meeting = orchestrator.toggleActionItem(id, actionId)
+				sendJson(res, 200, { meeting })
+				return
+			}
+
+			const annMatch = path.match(/^\/api\/meetings\/([^/]+)\/annotations$/)
+			if (method === 'POST' && annMatch?.[1]) {
+				const id = decodeURIComponent(annMatch[1])
+				const parsed = AnnotationInputSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_ANNOTATION', issues: parsed.error.issues })
+					return
+				}
+				const annotation = await orchestrator.submitAnnotation({
+					meetingId: id,
+					...parsed.data,
+				})
+				sendJson(res, 201, { annotation })
+				return
+			}
+
+			const copilotMatch = path.match(/^\/api\/meetings\/([^/]+)\/copilot$/)
+			if (method === 'POST' && copilotMatch?.[1]) {
+				const id = decodeURIComponent(copilotMatch[1])
+				const body = (await readJsonBody(req)) as { question?: unknown }
+				const question = typeof body.question === 'string' ? body.question.trim() : ''
+				if (!question) {
+					sendJson(res, 400, { error: 'EMPTY_QUESTION' })
+					return
+				}
+				const answer = await orchestrator.askCopilot(id, question)
+				sendJson(res, 200, { answer })
+				return
+			}
+
+			const ingestMatch = path.match(/^\/api\/meetings\/([^/]+)\/ingest-pcm$/)
+			if (method === 'POST' && ingestMatch?.[1]) {
+				const id = decodeURIComponent(ingestMatch[1])
+				const parsed = IngestPcmSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_PCM_FRAME' })
+					return
+				}
+				const pcm = decodeBase64Pcm16(parsed.data.pcmBase64)
+				orchestrator.ingestPcmFrame(id, parsed.data.track, pcm)
+				sendJson(res, 200, { ok: true, samples: pcm.length })
+				return
+			}
+
+			const audioMatch = path.match(/^\/api\/meetings\/([^/]+)\/audio\/(mic|remote)$/)
+			if (method === 'GET' && audioMatch?.[1] && audioMatch[2]) {
+				const id = decodeURIComponent(audioMatch[1])
+				const track = audioMatch[2] as AudioTrack
+				const detail = vault.getMeeting(id)
+				if (!detail) {
+					sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
+					return
+				}
+				serveAudioFile(vault.audioPath(detail.dirName, track), req, res)
+				return
+			}
+
+			if (method === 'GET' && path === '/api/plugins') {
+				const enabledSet = new Set(settings.get().enabledPlugins)
+				const plugins = pluginHost.discover(vault).map((p) => ({
+					...p.manifest,
+					enabled: enabledSet.has(p.manifest.id),
+				}))
+				sendJson(res, 200, {
+					plugins,
+					runs: vault.listPluginRuns(),
+				})
+				return
+			}
+
+			const pluginRunMatch = path.match(/^\/api\/plugins\/([^/]+)\/run$/)
+			if (method === 'POST' && pluginRunMatch?.[1]) {
+				const pluginId = decodeURIComponent(pluginRunMatch[1])
+				const parsed = PluginRunInputSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_PLUGIN_RUN', issues: parsed.error.issues })
+					return
+				}
+				const run = await pluginHost.runPlugin({
+					vault,
+					llm: getLlmProvider(),
+					enabledPlugins: settings.get().enabledPlugins,
+					pluginId,
+					...parsed.data,
+				})
+				sendJson(res, 200, { run })
+				return
+			}
+
+			if (method === 'GET' && path === '/api/artifacts/download') {
+				const relPath = url.searchParams.get('path') ?? ''
+				if (!relPath) {
+					sendJson(res, 400, { error: 'MISSING_PATH' })
+					return
+				}
+				const fullPath = resolveSafeArtifactPath(vault.rootDir, relPath)
+				if (!existsSync(fullPath) || statSync(fullPath).isDirectory()) {
+					sendJson(res, 404, { error: 'ARTIFACT_NOT_FOUND' })
+					return
+				}
+				const ext = extname(fullPath)
+				const fileName = basename(fullPath)
+				res.writeHead(200, {
+					'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
+					'Content-Length': statSync(fullPath).size,
+					'Content-Disposition': `attachment; filename="${encodeURIComponent(fileName)}"`,
+				})
+				createReadStream(fullPath).pipe(res)
+				return
+			}
+
+			if (method === 'POST' && path === '/api/artifacts/reveal') {
+				const body = (await readJsonBody(req)) as { path?: unknown }
+				const relPath = typeof body.path === 'string' ? body.path : ''
+				const fullPath = resolveSafeArtifactPath(vault.rootDir, relPath)
+				if (!existsSync(fullPath)) {
+					sendJson(res, 404, { error: 'ARTIFACT_NOT_FOUND' })
+					return
+				}
+				sendJson(res, 200, { ok: true, fullPath })
+				return
+			}
+
+			if (!path.startsWith('/api/') && method === 'GET') {
+				if (tryServeStatic(staticDir, path, res)) return
+			}
+
+			sendJson(res, 404, { error: 'NOT_FOUND' })
+		} catch (err) {
+			const message = err instanceof Error ? err.message : 'INTERNAL_ERROR'
+			const status =
+				message.includes('not found') || message.includes('Not found')
+					? 404
+					: message.includes('traversal') || message.includes('disabled')
+						? 403
+						: message.includes('sealed') || message.includes('SyntaxError')
+							? 400
+							: 500
+			sendJson(res, status, { error: message })
+		}
+	})
+
+	const wss = new WebSocketServer({ noServer: true })
+
+	server.on('upgrade', (req, socket, head) => {
+		if (!isAllowedOrigin(req.headers.origin)) {
+			socket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+			socket.destroy()
 			return
 		}
-
-		if (!url.pathname.startsWith('/api/') && method === 'GET') {
-			if (tryServeStatic(staticDir, url.pathname, res)) return
+		const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+		if (url.pathname !== '/api/ws') {
+			socket.write('HTTP/1.1 404 Not Found\r\n\r\n')
+			socket.destroy()
+			return
 		}
-
-		sendJson(res, 404, { error: 'NOT_FOUND' })
+		wss.handleUpgrade(req, socket, head, (ws) => {
+			wsClients.add(ws)
+			ws.on('close', () => wsClients.delete(ws))
+		})
 	})
 
 	return {
 		server,
-		vault,
+		get vault() {
+			return vault
+		},
+		get settings() {
+			return settings
+		},
+		get orchestrator() {
+			return orchestrator
+		},
+		broadcast,
 		async close() {
+			for (const client of wsClients) {
+				client.terminate()
+			}
+			wsClients.clear()
+			await orchestrator.closeAll()
 			await new Promise<void>((resolveClose) => {
-				server.close(() => resolveClose())
+				wss.close(() => {
+					if (server.listening) {
+						server.close(() => resolveClose())
+					} else {
+						resolveClose()
+					}
+				})
 			})
 			vault.close()
+			settings.close()
 		},
 	}
 }
@@ -159,11 +669,9 @@ const isEntrypoint =
 if (isEntrypoint) {
 	const port = Number(process.env.ROSO_DAEMON_PORT ?? 37083)
 	const host = '127.0.0.1'
-	const workspaceDir =
-		process.env.ROSO_WORKSPACE_DIR?.trim() || resolve(process.cwd(), '.roso-vault')
 	const staticDir = resolve(process.cwd(), 'dist')
-	const daemon = createDaemon({ port, host, workspaceDir, staticDir })
+	const daemon = createDaemon({ port, host, useGlobalAppDb: true, staticDir })
 	daemon.server.listen(port, host, () => {
-		console.log(`roso daemon listening on http://${host}:${port} (vault: ${workspaceDir})`)
+		console.log(`roso daemon listening on http://${host}:${port} (vault: ${daemon.vault.rootDir})`)
 	})
 }

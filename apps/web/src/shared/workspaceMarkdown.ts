@@ -1,8 +1,28 @@
-import type { WorkspaceBlock, WorkspaceDocument } from './types.ts'
+import type {
+	PostMeetingNotes,
+	TranscriptTurn,
+	UserAnnotation,
+	WorkspaceBlock,
+	WorkspaceDocument,
+} from './types.ts'
+
+export function formatClock(totalSeconds: number): string {
+	const safe = Math.max(0, Math.floor(totalSeconds))
+	const h = Math.floor(safe / 3600)
+	const m = Math.floor((safe % 3600) / 60)
+	const s = safe % 60
+	return [h, m, s].map((n) => String(n).padStart(2, '0')).join(':')
+}
+
+export function formatDuration(seconds: number): string {
+	if (seconds <= 0) return '0 分钟'
+	const mins = Math.max(1, Math.round(seconds / 60))
+	return `${mins} 分钟`
+}
 
 function serializeBlock(block: WorkspaceBlock): string {
 	const anchors = block.anchors.length > 0 ? block.anchors.join(',') : 'none'
-	const header = `<!-- roso:block id=${block.blockId} type=${block.type} authored=${block.authoredBy} locked=${block.lockedByUser} rev=${block.revision} anchors=${anchors} -->`
+	const header = `<!-- roso:block id=${block.id} type=${block.type} rev=${block.revision} anchors=${anchors} -->`
 
 	if (block.type === 'markdown') {
 		return `${header}\n${block.content.trim()}`
@@ -22,8 +42,11 @@ function serializeBlock(block: WorkspaceBlock): string {
 	}
 
 	if (block.type === 'diagram') {
+		const code =
+			block.code.trim() ||
+			`flowchart LR\n  ${block.steps.map((s, i) => `S${i}["${s.replaceAll('"', "'")}"]`).join(' --> ')}`
 		const caption = block.caption ? `\n_${block.caption}_` : ''
-		return `${header}\n\`\`\`${block.syntax}\n${block.code.trim()}\n\`\`\`${caption}`
+		return `${header}\n\`\`\`mermaid\n${code}\n\`\`\`${caption}`
 	}
 
 	const payload = JSON.stringify(block.layout, null, 2)
@@ -45,10 +68,10 @@ export function serializeWorkspaceToMarkdown(doc: WorkspaceDocument): string {
 	}
 
 	lines.push('## 实时待办')
-	if (doc.executiveSummary.actionItems.length === 0) {
+	if (doc.executiveSummary.actions.length === 0) {
 		lines.push('- _暂无待办_')
 	} else {
-		for (const item of doc.executiveSummary.actionItems) {
+		for (const item of doc.executiveSummary.actions) {
 			const owner = item.owner ? ` (@${item.owner})` : ''
 			lines.push(`- [${item.done ? 'x' : ' '}] ${item.text}${owner}`)
 		}
@@ -66,8 +89,8 @@ export function serializeWorkspaceToMarkdown(doc: WorkspaceDocument): string {
 
 	for (const node of doc.timelineNodes) {
 		lines.push('')
-		lines.push(`### ${node.timeLabel} · ${node.title} {#${node.nodeId}}`)
-		lines.push(`<!-- roso:node id=${node.nodeId} locked=${node.lockedByUser} -->`)
+		lines.push(`### ${node.time} · ${node.title} {#${node.id}}`)
+		lines.push(`<!-- roso:node id=${node.id} -->`)
 		for (const block of node.blocks) {
 			lines.push('')
 			lines.push(serializeBlock(block))
@@ -75,4 +98,104 @@ export function serializeWorkspaceToMarkdown(doc: WorkspaceDocument): string {
 	}
 
 	return `${lines.join('\n').trimEnd()}\n`
+}
+
+export function serializeTranscriptToMarkdown(
+	title: string,
+	turns: readonly TranscriptTurn[],
+): string {
+	const lines: string[] = [`# 实时逐字稿：${title}`, '']
+	for (const turn of turns) {
+		lines.push(`### [${turn.at}] ${turn.speaker} {#${turn.id}}`)
+		lines.push('')
+		lines.push(turn.text.trim())
+		if (turn.translation) {
+			lines.push('')
+			lines.push(`> 译：${turn.translation.trim()}`)
+		}
+		lines.push(
+			`<!-- roso:turn id=${turn.id} track=${turn.track} startMs=${turn.startMs} endMs=${turn.endMs} -->`,
+		)
+		lines.push('')
+	}
+	return `${lines.join('\n').trimEnd()}\n`
+}
+
+export function serializeNotesToMarkdown(title: string, notes: PostMeetingNotes): string {
+	const lines: string[] = [
+		`# 会议纪要：${title}`,
+		'',
+		'## 总览',
+		notes.overview.trim() || '_暂无总览_',
+		'',
+	]
+	lines.push('## 关键决策')
+	if (notes.decisions.length === 0) {
+		lines.push('- _暂无决策_')
+	} else {
+		notes.decisions.forEach((d, idx) => {
+			lines.push(`${idx + 1}. ${d}`)
+		})
+	}
+	lines.push('', '## Action Items')
+	if (notes.actions.length === 0) {
+		lines.push('- _暂无待办_')
+	} else {
+		for (const item of notes.actions) {
+			const owner = item.owner ? ` (@${item.owner})` : ''
+			lines.push(`- [${item.done ? 'x' : ' '}] ${item.text}${owner}`)
+		}
+	}
+	if (notes.risks.length > 0) {
+		lines.push('', '## 风险与待确认')
+		for (const risk of notes.risks) {
+			lines.push(`- ${risk}`)
+		}
+	}
+	return `${lines.join('\n').trimEnd()}\n`
+}
+
+export function serializeContextToMarkdown(options: {
+	title: string
+	scene: string
+	agenda: string
+	parentTitle?: string
+	annotations: readonly UserAnnotation[]
+}): string {
+	const lines: string[] = [
+		`# 会前上下文：${options.title}`,
+		'',
+		`- 场景：${options.scene}`,
+		...(options.parentTitle ? [`- 关联前序会议：${options.parentTitle}`] : []),
+		'',
+		'## 议程与背景',
+		'',
+		options.agenda.trim() || '_暂未填写_',
+	]
+	if (options.annotations.length > 0) {
+		lines.push('', '## 用户划选批注记录', '')
+		for (const ann of options.annotations) {
+			lines.push(
+				`- [${ann.createdAt}] (${ann.scope}:${ann.targetId} · ${ann.status}) 「${ann.quote}」 → ${ann.note}${ann.result ? ` (${ann.result})` : ''}`,
+			)
+		}
+	}
+	return `${lines.join('\n').trimEnd()}\n`
+}
+
+export function parseGlossaryMarkdown(markdown: string): string[] {
+	const terms: string[] = []
+	for (const line of markdown.split(/\r?\n/)) {
+		const trimmed = line.trim()
+		if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('<!--')) continue
+		const item = trimmed.replace(/^[-*+]\s+/, '').trim()
+		if (item && !terms.includes(item)) terms.push(item)
+	}
+	return terms
+}
+
+export function serializeGlossaryMarkdown(terms: readonly string[]): string {
+	const unique = [...new Set(terms.map((t) => t.trim()).filter(Boolean))]
+	const body = unique.map((t) => `- ${t}`).join('\n')
+	return `# 个人热词与术语表\n\n${body ? `${body}\n` : ''}`
 }

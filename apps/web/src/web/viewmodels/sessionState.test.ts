@@ -1,176 +1,333 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import type { MeetingDetail } from '../../shared/types.ts'
 import {
-	applyTranscriptTurn,
-	applyWorkspacePatch,
 	createInitialSessionState,
+	filterMeetingsForView,
+	formatDurationClock,
+	hydrateMeetingDetail,
+	reduceLiveWsEvent,
 } from './sessionState.ts'
 
-describe('sessionState ViewModel logic', () => {
-	it('merges interim and committed transcript turns per track without cross-track clobbering', () => {
-		let state = createInitialSessionState()
-		assert.equal(state.translation.enabled, false)
+function makeSampleDetail(id = 'mtg-1'): MeetingDetail {
+	return {
+		id,
+		title: '存储架构评审',
+		scene: '技术评审',
+		status: 'live',
+		mode: 'dual',
+		languages: '中英',
+		dirName: '2026-12-08_1000_storage',
+		agenda: '确定 SQLite 双库设计',
+		durationSec: 120,
+		artifactCount: 0,
+		snippet: '初始片段',
+		overview: '',
+		decisions: [],
+		translation: { enabled: false, targetLang: 'zh', scope: 'auto' },
+		createdAt: '2026-12-08T02:00:00.000Z',
+		updatedAt: '2026-12-08T02:00:00.000Z',
+		turns: [],
+		workspace: {
+			meetingId: id,
+			revision: 1,
+			executiveSummary: { overview: '', decisions: [], actions: [] },
+			timelineNodes: [],
+		},
+		annotations: [],
+		notes: { overview: '', decisions: [], actions: [], risks: [], chapters: [] },
+		pluginRuns: [],
+		hasAudio: { mic: true, remote: true },
+	}
+}
 
-		state = applyTranscriptTurn(state, {
-			turnId: 't-1',
-			track: 'mic',
-			speakerLabel: 'Me',
-			text: 'Drafting...',
-			startMs: 0,
-			endMs: 300,
-			final: false,
-		})
-		assert.equal(state.turns.length, 0)
-		assert.equal(state.interimByTrack.mic?.text, 'Drafting...')
+describe('sessionState ViewModel reducer', () => {
+	it('formats clocks and filters work vs life meetings', () => {
+		assert.equal(formatDurationClock(65), '01:05')
+		assert.equal(formatDurationClock(3665), '1:01:05')
 
-		state = applyTranscriptTurn(state, {
-			turnId: 't-1',
-			track: 'mic',
-			speakerLabel: 'Me',
-			text: 'Finalized thought',
-			startMs: 0,
-			endMs: 900,
-			final: true,
-		})
-		assert.equal(state.interimByTrack.mic, undefined)
-		assert.equal(state.turns.length, 1)
+		const m1 = makeSampleDetail('m1')
+		const m2 = { ...makeSampleDetail('m2'), title: '儿科复诊', scene: '医疗问诊' as const }
 
-		state = applyTranscriptTurn(state, {
-			turnId: 't-1',
-			track: 'mic',
-			speakerLabel: 'Me',
-			text: 'Finalized thought (edited)',
-			startMs: 0,
-			endMs: 900,
-			final: true,
-		})
-		assert.equal(state.turns.length, 1)
-		assert.equal(state.turns[0]?.text, 'Finalized thought (edited)')
+		assert.equal(filterMeetingsForView([m1, m2]).length, 2)
+		assert.equal(filterMeetingsForView([m1, m2], { filter: 'work' }).length, 1)
+		assert.equal(filterMeetingsForView([m1, m2], { filter: 'life' }).length, 1)
+		assert.equal(filterMeetingsForView([m1, m2], { query: '儿科' })[0]?.id, 'm2')
 	})
 
-	it('applies AI workspace patches and blocks edits to user-locked nodes or blocks', () => {
-		let doc = createInitialSessionState().workspace
+	it('hydrates detail and reduces all LiveWsEvent variants immutably', () => {
+		let state = createInitialSessionState()
+		const detail = makeSampleDetail('mtg-1')
+		state = hydrateMeetingDetail(state, detail, 'live')
+		assert.equal(state.activeView, 'live')
+		assert.equal(state.meetings.length, 1)
 
-		const appendRes = applyWorkspacePatch(doc, {
-			op: 'append_node',
-			nodeId: 'node-1',
-			timeLabel: '14:00',
-			title: 'Kickoff',
+		// Audio levels (ignored for other meeting, applied for active)
+		state = reduceLiveWsEvent(state, {
+			type: 'audio_level',
+			meetingId: 'other',
+			mic: 0.9,
+			remote: 0.9,
 		})
-		assert.equal(appendRes.rejectedReason, undefined)
-		doc = appendRes.doc
+		assert.equal(state.audioLevels.mic, 0)
 
-		const dupRes = applyWorkspacePatch(doc, {
-			op: 'append_node',
-			nodeId: 'node-1',
-			timeLabel: '14:00',
-			title: 'Duplicate',
+		state = reduceLiveWsEvent(state, {
+			type: 'audio_level',
+			meetingId: 'mtg-1',
+			mic: 0.42,
+			remote: 0.61,
 		})
-		assert.match(dupRes.rejectedReason ?? '', /Duplicate nodeId/)
+		assert.equal(state.audioLevels.mic, 0.42)
 
-		const missingNodeRes = applyWorkspacePatch(doc, {
-			op: 'add_block',
-			nodeId: 'missing',
-			block: {
-				blockId: 'b-0',
-				type: 'markdown',
-				content: 'x',
-				anchors: [],
-				authoredBy: 'ai',
-				lockedByUser: false,
-				revision: 1,
+		// Interim -> Committed -> Updated turn
+		state = reduceLiveWsEvent(state, {
+			type: 'transcript_interim',
+			meetingId: 'mtg-1',
+			turn: {
+				id: 'interim-mic',
+				at: '00:01',
+				track: 'mic',
+				speaker: '我',
+				text: '草稿...',
+				startMs: 0,
+				endMs: 400,
+				final: false,
 			},
 		})
-		assert.match(missingNodeRes.rejectedReason ?? '', /Missing nodeId/)
+		assert.equal(state.interimByTrack.mic?.text, '草稿...')
 
-		const addMarkdown = applyWorkspacePatch(doc, {
-			op: 'add_block',
-			nodeId: 'node-1',
-			block: {
-				blockId: 'b-1',
-				type: 'markdown',
-				content: 'Initial bullet',
-				anchors: ['t-1'],
-				authoredBy: 'ai',
-				lockedByUser: false,
-				revision: 1,
+		state = reduceLiveWsEvent(state, {
+			type: 'transcript_committed',
+			meetingId: 'mtg-1',
+			turn: {
+				id: 't-001',
+				at: '00:01',
+				track: 'mic',
+				speaker: '我',
+				text: '正式句子',
+				startMs: 0,
+				endMs: 900,
+				final: true,
 			},
 		})
-		doc = addMarkdown.doc
+		assert.equal(state.interimByTrack.mic, undefined)
+		assert.equal(state.activeDetail?.turns.length, 1)
 
-		const addList = applyWorkspacePatch(doc, {
-			op: 'add_block',
-			nodeId: 'node-1',
-			block: {
-				blockId: 'b-2',
-				type: 'list',
-				style: 'checklist',
-				items: [{ text: 'First', checked: false }],
-				anchors: [],
-				authoredBy: 'user',
-				lockedByUser: true,
-				revision: 1,
+		// Update existing turn (e.g. translation arrived)
+		state = reduceLiveWsEvent(state, {
+			type: 'transcript_committed',
+			meetingId: 'mtg-1',
+			turn: {
+				id: 't-001',
+				at: '00:01',
+				track: 'mic',
+				speaker: '我',
+				text: '正式句子',
+				translation: 'Formal sentence',
+				startMs: 0,
+				endMs: 900,
+				final: true,
 			},
 		})
-		doc = addList.doc
+		assert.equal(state.activeDetail?.turns[0]?.translation, 'Formal sentence')
 
-		const updateOk = applyWorkspacePatch(doc, {
-			op: 'update_block',
-			nodeId: 'node-1',
-			blockId: 'b-1',
-			content: 'Enriched summary',
+		// Bulk transcript update + glossary addition
+		state = reduceLiveWsEvent(state, {
+			type: 'transcript_updated',
+			meetingId: 'mtg-1',
+			turns: state.activeDetail?.turns ?? [],
+			glossaryAdds: ['Rosō'],
 		})
-		assert.equal(updateOk.rejectedReason, undefined)
-		assert.equal(
-			updateOk.doc.timelineNodes[0]?.blocks[0]?.type === 'markdown'
-				? updateOk.doc.timelineNodes[0].blocks[0].content
-				: '',
-			'Enriched summary',
-		)
+		assert.deepEqual(state.glossary, ['Rosō'])
 
-		const updateLockedBlock = applyWorkspacePatch(updateOk.doc, {
-			op: 'update_block',
-			nodeId: 'node-1',
-			blockId: 'b-2',
-			items: [{ text: 'Overwrite', checked: true }],
+		// Workspace & AI status
+		state = reduceLiveWsEvent(state, {
+			type: 'ai_status',
+			meetingId: 'mtg-1',
+			busy: true,
+			label: '梳理中',
+			countdown: 0,
 		})
-		assert.match(updateLockedBlock.rejectedReason ?? '', /locked by user/)
+		assert.equal(state.aiStatus.busy, true)
 
-		const updateMissingBlock = applyWorkspacePatch(updateOk.doc, {
-			op: 'update_block',
-			nodeId: 'node-1',
-			blockId: 'nope',
-			content: 'x',
-		})
-		assert.match(updateMissingBlock.rejectedReason ?? '', /Missing blockId/)
-
-		const listUpdateOk = applyWorkspacePatch(
-			{
-				...updateOk.doc,
-				timelineNodes: updateOk.doc.timelineNodes.map((n) => ({
-					...n,
-					blocks: n.blocks.map((b) => (b.blockId === 'b-2' ? { ...b, lockedByUser: false } : b)),
-				})),
+		state = reduceLiveWsEvent(state, {
+			type: 'workspace_updated',
+			meetingId: 'mtg-1',
+			focusId: 'summary',
+			toolLabel: 'update_executive_summary',
+			workspace: {
+				meetingId: 'mtg-1',
+				revision: 2,
+				executiveSummary: {
+					overview: '新总览',
+					decisions: ['定稿双库'],
+					actions: [],
+				},
+				timelineNodes: [],
 			},
-			{
-				op: 'update_block',
-				nodeId: 'node-1',
-				blockId: 'b-2',
-				items: [{ text: 'Updated', checked: true }],
-			},
-		)
-		assert.equal(listUpdateOk.rejectedReason, undefined)
-
-		const lockedNodeDoc = {
-			...listUpdateOk.doc,
-			timelineNodes: listUpdateOk.doc.timelineNodes.map((n) => ({ ...n, lockedByUser: true })),
-		}
-		const updateLockedNode = applyWorkspacePatch(lockedNodeDoc, {
-			op: 'update_block',
-			nodeId: 'node-1',
-			blockId: 'b-1',
-			content: 'Blocked',
 		})
-		assert.match(updateLockedNode.rejectedReason ?? '', /Node node-1 is locked/)
+		assert.equal(state.activeDetail?.overview, '新总览')
+		assert.equal(state.aiStatus.focusId, 'summary')
+
+		// Annotations (insert + update)
+		state = reduceLiveWsEvent(state, {
+			type: 'annotation_updated',
+			meetingId: 'mtg-1',
+			annotation: {
+				id: 'ann-1',
+				meetingId: 'mtg-1',
+				scope: 'workspace',
+				targetId: 'summary',
+				quote: '双库',
+				note: '加 0600 说明',
+				status: 'pending',
+				createdAt: '2026-12-08T02:01:00.000Z',
+			},
+		})
+		state = reduceLiveWsEvent(state, {
+			type: 'annotation_updated',
+			meetingId: 'mtg-1',
+			annotation: {
+				id: 'ann-1',
+				meetingId: 'mtg-1',
+				scope: 'workspace',
+				targetId: 'summary',
+				quote: '双库',
+				note: '加 0600 说明',
+				status: 'applied',
+				result: '已补充',
+				createdAt: '2026-12-08T02:01:00.000Z',
+			},
+		})
+		assert.equal(state.activeDetail?.annotations[0]?.status, 'applied')
+
+		// Notes, Meeting Status & Plugin Run
+		state = reduceLiveWsEvent(state, {
+			type: 'notes_updated',
+			meetingId: 'mtg-1',
+			notes: {
+				overview: '会后定稿',
+				decisions: ['D1'],
+				actions: [],
+				risks: [],
+				chapters: [{ at: 0, label: '开场' }],
+			},
+		})
+		assert.equal(state.activeDetail?.notes.overview, '会后定稿')
+
+		state = reduceLiveWsEvent(state, {
+			type: 'meeting_status',
+			meeting: { ...detail, overview: '会后定稿', status: 'completed', durationSec: 300 },
+		})
+		assert.equal(state.activeDetail?.status, 'completed')
+
+		state = reduceLiveWsEvent(state, {
+			type: 'plugin_run',
+			run: {
+				runId: 'run-1',
+				pluginId: 'pptx-deck',
+				commandId: 'export-pptx',
+				scope: 'meeting',
+				meetingIds: ['mtg-1'],
+				status: 'running',
+				steps: ['Step 1'],
+				currentStep: 0,
+				results: [],
+				createdAt: '2026-12-08T02:05:00.000Z',
+			},
+		})
+		state = reduceLiveWsEvent(state, {
+			type: 'plugin_run',
+			run: {
+				runId: 'run-1',
+				pluginId: 'pptx-deck',
+				commandId: 'export-pptx',
+				scope: 'meeting',
+				meetingIds: ['mtg-1'],
+				status: 'succeeded',
+				steps: ['Step 1'],
+				currentStep: 1,
+				results: [{ kind: 'markdown', title: 'Deck', content: '# Slide 1' }],
+				createdAt: '2026-12-08T02:05:00.000Z',
+			},
+		})
+		assert.equal(state.pluginRuns[0]?.status, 'succeeded')
+		assert.equal(state.activeDetail?.pluginRuns[0]?.status, 'succeeded')
+
+		// Events targeting non-active meetings do not mutate activeDetail
+		const untouched = reduceLiveWsEvent(state, {
+			type: 'workspace_updated',
+			meetingId: 'other-mtg',
+			workspace: detail.workspace,
+		})
+		assert.equal(untouched.activeDetail?.overview, '会后定稿')
+		const untouchedNotes = reduceLiveWsEvent(state, {
+			type: 'notes_updated',
+			meetingId: 'other-mtg',
+			notes: detail.notes,
+		})
+		assert.equal(untouchedNotes.activeDetail?.notes.overview, '会后定稿')
+		const firstAnn = state.activeDetail?.annotations[0]
+		assert.ok(firstAnn)
+		const untouchedAnn = reduceLiveWsEvent(state, {
+			type: 'annotation_updated',
+			meetingId: 'other-mtg',
+			annotation: firstAnn,
+		})
+		assert.equal(untouchedAnn.activeDetail?.annotations.length, 1)
+		const untouchedAi = reduceLiveWsEvent(state, {
+			type: 'ai_status',
+			meetingId: 'other-mtg',
+			busy: false,
+			label: 'idle',
+			countdown: 10,
+		})
+		assert.equal(untouchedAi.aiStatus.busy, true)
+		const newMtgState = reduceLiveWsEvent(state, {
+			type: 'meeting_status',
+			meeting: { ...detail, id: 'mtg-new', title: '新会议' },
+		})
+		assert.equal(newMtgState.meetings.length, 2)
+
+		// Re-hydrating same meeting preserves interim map; non-active turn & transcript_updated branches
+		const rehydrated = hydrateMeetingDetail(newMtgState, detail)
+		assert.equal(rehydrated.activeMeetingId, 'mtg-1')
+		const ignoredTurn = reduceLiveWsEvent(rehydrated, {
+			type: 'transcript_committed',
+			meetingId: 'other-mtg',
+			turn: {
+				id: 't-x',
+				at: '00:02',
+				track: 'mic',
+				speaker: '我',
+				text: 'x',
+				startMs: 0,
+				endMs: 100,
+				final: true,
+			},
+		})
+		assert.equal(ignoredTurn.activeDetail?.turns.length, 0)
+		const nonActiveBulk = reduceLiveWsEvent(rehydrated, {
+			type: 'transcript_updated',
+			meetingId: 'other-mtg',
+			turns: [],
+		})
+		assert.equal(nonActiveBulk.activeDetail?.id, 'mtg-1')
+		const otherPluginRun = reduceLiveWsEvent(rehydrated, {
+			type: 'plugin_run',
+			run: {
+				runId: 'run-other',
+				pluginId: 'weekly-report',
+				commandId: 'weekly-digest',
+				scope: 'workspace',
+				meetingIds: ['other-mtg'],
+				status: 'succeeded',
+				steps: ['s'],
+				currentStep: 1,
+				results: [],
+				createdAt: '2026-12-08T02:06:00.000Z',
+			},
+		})
+		assert.equal(otherPluginRun.pluginRuns.length, 2)
 	})
 })

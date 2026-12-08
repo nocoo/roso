@@ -1,105 +1,106 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { WorkspaceDocument } from './types.ts'
-import { serializeWorkspaceToMarkdown } from './workspaceMarkdown.ts'
+import {
+	formatClock,
+	formatDuration,
+	parseGlossaryMarkdown,
+	serializeContextToMarkdown,
+	serializeGlossaryMarkdown,
+	serializeNotesToMarkdown,
+	serializeTranscriptToMarkdown,
+	serializeWorkspaceToMarkdown,
+} from './workspaceMarkdown.ts'
 
-describe('serializeWorkspaceToMarkdown', () => {
-	it('serializes empty workspace with placeholder sections', () => {
-		const doc: WorkspaceDocument = {
-			meetingId: 'm-1',
-			revision: 1,
-			executiveSummary: {
-				overview: '',
-				decisions: [],
-				actionItems: [],
-			},
-			timelineNodes: [],
-		}
+describe('workspaceMarkdown serializers', () => {
+	it('formats clocks, durations, and glossary markdown cleanly', () => {
+		assert.equal(formatClock(125), '00:02:05')
+		assert.equal(formatClock(-5), '00:00:00')
+		assert.equal(formatDuration(0), '0 分钟')
+		assert.equal(formatDuration(180), '3 分钟')
 
-		const md = serializeWorkspaceToMarkdown(doc)
-		assert.match(md, /# 全局总览/)
-		assert.match(md, /_暂无总览_/)
-		assert.match(md, /_暂无待办_/)
-		assert.match(md, /_等待 AI 周期性梳理结构\.\.\._/)
+		const md = serializeGlossaryMarkdown(['Rosō', 'Magpie', 'Rosō', '  '])
+		assert.deepEqual(parseGlossaryMarkdown(md), ['Rosō', 'Magpie'])
 	})
 
-	it('serializes decisions, action items, timeline nodes, lists, diagrams, and wireframes', () => {
-		const doc: WorkspaceDocument = {
+	it('serializes empty and populated workspace documents', () => {
+		const emptyDoc: WorkspaceDocument = {
+			meetingId: 'm-1',
+			revision: 1,
+			executiveSummary: { overview: '', decisions: [], actions: [] },
+			timelineNodes: [],
+		}
+		const emptyMd = serializeWorkspaceToMarkdown(emptyDoc)
+		assert.match(emptyMd, /_暂无总览_/)
+		assert.match(emptyMd, /_暂无待办_/)
+		assert.match(emptyMd, /_等待 AI 周期性梳理结构\.\.\._/)
+
+		const fullDoc: WorkspaceDocument = {
 			meetingId: 'm-2',
-			revision: 4,
+			revision: 3,
 			executiveSummary: {
-				overview: 'Aligned on dual-track audio and Markdown-first storage.',
-				decisions: ['Keep user workspace as first-class source of truth'],
-				actionItems: [
-					{ id: 'a-1', text: 'Implement mic + system audio split', owner: 'me', done: false },
-					{ id: 'a-2', text: 'Document base-ci slots', done: true },
+				overview: 'Aligned on dual-engine MAI.',
+				decisions: ['Use zero-secret Entra auth'],
+				actions: [
+					{ id: 'a-1', text: 'Wire MAI 2.5', owner: '我', done: false },
+					{ id: 'a-2', text: 'Ship UI', done: true },
 				],
 			},
 			timelineNodes: [
 				{
-					nodeId: 'node-01',
-					timeLabel: '14:00 - 14:10',
+					id: 'node-01',
+					time: '14:00 - 14:10',
 					title: 'Architecture',
-					lockedByUser: true,
 					blocks: [
 						{
-							blockId: 'blk-1',
+							id: 'b-1',
 							type: 'markdown',
-							content: 'Local daemon orchestrates STT and Workspace tools.',
-							anchors: ['turn-001', 'turn-002'],
-							authoredBy: 'ai',
-							lockedByUser: false,
+							content: 'Daemon streams audio.',
+							anchors: ['t-1'],
+							revision: 1,
+						},
+						{
+							id: 'b-2',
+							type: 'list',
+							style: 'ordered',
+							items: [{ text: 'Step A' }, { text: 'Step B' }],
+							anchors: [],
+							revision: 1,
+						},
+						{
+							id: 'b-3',
+							type: 'list',
+							style: 'checklist',
+							items: [
+								{ text: 'Checked', checked: true },
+								{ text: 'Pending', checked: false },
+							],
+							anchors: [],
+							revision: 1,
+						},
+						{
+							id: 'b-4',
+							type: 'list',
+							style: 'bullet',
+							items: [{ text: 'Bullet' }],
+							anchors: [],
+							revision: 1,
+						},
+						{
+							id: 'b-5',
+							type: 'diagram',
+							caption: 'Pipeline',
+							code: '',
+							steps: ['Mic', 'Daemon', 'Vault'],
+							anchors: ['t-2'],
 							revision: 2,
 						},
 						{
-							blockId: 'blk-2',
-							type: 'list',
-							style: 'ordered',
-							items: [{ text: 'Helper' }, { text: 'Daemon' }],
-							anchors: [],
-							authoredBy: 'user',
-							lockedByUser: true,
-							revision: 1,
-						},
-						{
-							blockId: 'blk-3',
-							type: 'list',
-							style: 'checklist',
-							items: [{ text: 'Verify dual track', checked: true }],
-							anchors: ['turn-003'],
-							authoredBy: 'ai',
-							lockedByUser: false,
-							revision: 1,
-						},
-						{
-							blockId: 'blk-4',
-							type: 'list',
-							style: 'bullet',
-							items: [{ text: 'Non-invasive capture' }],
-							anchors: [],
-							authoredBy: 'ai',
-							lockedByUser: false,
-							revision: 1,
-						},
-						{
-							blockId: 'blk-5',
-							type: 'diagram',
-							syntax: 'mermaid',
-							code: 'flowchart LR\n  Mic --> Daemon',
-							caption: 'Audio path',
-							anchors: ['turn-004'],
-							authoredBy: 'ai',
-							lockedByUser: false,
-							revision: 1,
-						},
-						{
-							blockId: 'blk-6',
+							id: 'b-6',
 							type: 'wireframe',
-							title: 'Live Split Layout',
-							layout: { columns: ['Transcript', 'Workspace', 'Copilot'] },
-							anchors: ['turn-005'],
-							authoredBy: 'ai',
-							lockedByUser: false,
+							title: 'Split View',
+							layout: { cols: 3 },
+							anchors: [],
 							revision: 1,
 						},
 					],
@@ -107,17 +108,72 @@ describe('serializeWorkspaceToMarkdown', () => {
 			],
 		}
 
-		const md = serializeWorkspaceToMarkdown(doc)
+		const md = serializeWorkspaceToMarkdown(fullDoc)
 		assert.match(md, /## 关键决策/)
-		assert.match(md, /- \[ \] Implement mic \+ system audio split \(@me\)/)
-		assert.match(md, /- \[x\] Document base-ci slots/)
-		assert.match(md, /### 14:00 - 14:10 · Architecture \{#node-01\}/)
-		assert.match(md, /<!-- roso:node id=node-01 locked=true -->/)
-		assert.match(md, /1\. Helper/)
-		assert.match(md, /- \[x\] Verify dual track/)
+		assert.match(md, /- \[ \] Wire MAI 2\.5 \(@我\)/)
+		assert.match(md, /1\. Step A/)
+		assert.match(md, /- \[x\] Checked/)
 		assert.match(md, /```mermaid/)
-		assert.match(md, /_Audio path_/)
+		assert.match(md, /_Pipeline_/)
 		assert.match(md, /```wireframe/)
-		assert.match(md, /"Transcript"/)
+	})
+
+	it('serializes transcript, notes, and context markdown', () => {
+		const transcriptMd = serializeTranscriptToMarkdown('Sync', [
+			{
+				id: 'turn-1',
+				at: '00:00:10',
+				track: 'remote',
+				speaker: '远端-1',
+				text: 'Hello Roso',
+				translation: '你好 Roso',
+				startMs: 10000,
+				endMs: 12000,
+				final: true,
+			},
+		])
+		assert.match(transcriptMd, /> 译：你好 Roso/)
+
+		const notesMd = serializeNotesToMarkdown('Sync', {
+			overview: 'Done',
+			decisions: ['D1'],
+			actions: [{ id: 'a1', text: 'Act', owner: 'Lena', done: true }],
+			risks: ['Network jitter'],
+			chapters: [{ at: 0, label: 'Intro' }],
+		})
+		assert.match(notesMd, /1\. D1/)
+		assert.match(notesMd, /- \[x\] Act \(@Lena\)/)
+		assert.match(notesMd, /Network jitter/)
+
+		const emptyNotes = serializeNotesToMarkdown('Empty', {
+			overview: '',
+			decisions: [],
+			actions: [],
+			risks: [],
+			chapters: [],
+		})
+		assert.match(emptyNotes, /_暂无决策_/)
+
+		const ctxMd = serializeContextToMarkdown({
+			title: 'Sync',
+			scene: '技术评审',
+			agenda: '1. Storage',
+			parentTitle: 'Prev Sync',
+			annotations: [
+				{
+					id: 'n1',
+					meetingId: 'm1',
+					scope: 'transcript',
+					targetId: 'turn-1',
+					quote: 'Magpy',
+					note: '是 Magpie 不是 Magpy',
+					status: 'applied',
+					result: 'fixed',
+					createdAt: '00:01:00',
+				},
+			],
+		})
+		assert.match(ctxMd, /关联前序会议：Prev Sync/)
+		assert.match(ctxMd, /是 Magpie 不是 Magpy/)
 	})
 })

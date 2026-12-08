@@ -1,0 +1,41 @@
+{
+	"id": "weekly-report",
+	"name": "跟进邮件与跨会周报",
+	"version": "0.1.0",
+	"description": "单场会议生成客户/团队跟进邮件，或跨多场会议汇总阶段周报与待办清单",
+	"runtime": {
+		"kind": "node",
+		"entry": "index.mjs"
+	},
+	"scopes": ["meeting", "workspace"],
+	"stages": ["post"],
+	"permissions": ["meta:read", "workspace:read", "notes:read", "llm:invoke", "artifacts:write"],
+	"commands": [
+		{
+			"id": "follow-up-email",
+			"scope": "meeting",
+			"stage": "post",
+			"label": "生成跟进邮件",
+			"inputSchema": {
+				"tone": {
+					"type": "select",
+					"label": "语气风格",
+					"options": ["简洁行动导向", "正式客户沟通"],
+					"default": "简洁行动导向"
+				}
+			}
+		},
+		{
+			"id": "weekly-digest",
+			"scope": "workspace",
+			"label": "跨会议周报与待办汇总",
+			"inputSchema": {
+				"reportTitle": {
+					"type": "text",
+					"label": "周报标题",
+					"default": "阶段性会议与待办汇总"
+				}
+			}
+		}
+	]
+}
