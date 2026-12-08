@@ -1,11 +1,12 @@
 #!/bin/sh
-# Pre-push gate: B1 build, L3 integration and G2 dependencies for the exact OIDs being pushed.
+# Pre-push gate: B1 build, L3 integration, macOS Go build/test, and G2 dependencies
+# for the exact OIDs being pushed.
 set -eu
 
 repo=$(git rev-parse --show-toplevel)
 cd "$repo"
 
-for tool in node osv-scanner; do
+for tool in node go osv-scanner; do
 	command -v "$tool" >/dev/null 2>&1 || {
 		echo "pre-push: $tool is missing; install it instead of bypassing the gate" >&2
 		exit 1
@@ -21,12 +22,23 @@ check() {
 	echo "pre-push: $local_ref ($local_oid)"
 	git worktree add --detach "$directory/tree" "$local_oid" >/dev/null
 	ln -s "$repo/node_modules" "$directory/tree/node_modules"
+	if [ -d "$repo/apps/web/node_modules" ]; then
+		ln -s "$repo/apps/web/node_modules" "$directory/tree/apps/web/node_modules"
+	fi
 	git show "$local_oid:pnpm-lock.yaml" >"$directory/pnpm-lock.yaml"
 
 	if ! cmp -s "$directory/pnpm-lock.yaml" "$repo/node_modules/.pnpm/lock.yaml"; then
 		echo "pre-push: installed dependencies do not match $local_oid; install its lockfile first" >&2
 		failed=1
-	elif ! (cd "$directory/tree" && node_modules/.bin/tsc --noEmit && node_modules/.bin/vite build && node scripts/run-tests.ts integration); then
+	elif ! (
+		cd "$directory/tree/apps/web" &&
+			node_modules/.bin/tsc --noEmit &&
+			node_modules/.bin/vite build &&
+			node scripts/run-tests.ts integration &&
+			cd "$directory/tree/apps/macos" &&
+			go build ./... &&
+			go test ./...
+	); then
 		echo "pre-push: build or integration failed for $local_oid" >&2
 		failed=1
 	fi

@@ -1,26 +1,24 @@
 <h1 align="center">Rosō</h1>
-<p align="center">A local-first personal meeting management system for real-time transcription, on-demand translation, and an AI-structured timeline workspace.</p>
+<p align="center">A local-first personal meeting management monorepo (`apps/web` + `apps/macos`) for real-time transcription, on-demand translation, and an AI-structured timeline workspace.</p>
 <p align="center"><a href="../README.md">简体中文</a></p>
 
 ## What it does
 
-`roso` is a local-first personal meeting management system designed to run on your own machine with a three-tier architecture: a macOS audio capture helper, a local Node/SQLite daemon, and a browser-based web workspace.
+`roso` is a local-first personal meeting management system organized as a decoupled monorepo with **`apps/macos` (native macOS audio capture helper)** and **`apps/web` (local Node/SQLite daemon, Vite/React web UI, and `roso` CLI)**:
 
-- **Non-invasive capture**: Does not hook into internal APIs of meeting apps; captures dual-track system audio and microphone via macOS native APIs.
+- **Non-invasive capture**: Does not hook into internal APIs of meeting apps; `apps/macos` captures dual-track system audio and microphone via macOS native APIs.
 - **Directory ownership**: Stores raw meeting audio (`audio/`) and Markdown artifacts (`context.md`, `transcript.md`, `workspace.md`, `notes.md`) directly inside a user-chosen folder, outputting standard `.md` in v1.
 - **Model-agnostic**: Decouples speech-to-text and LLM capabilities behind `SttProvider` and `LlmProvider` interfaces.
 
-> The repository is currently at the **System1 project skeleton and architecture stage**: the local daemon, Workspace Vault, Markdown serializer, MVVM ViewModels, `@nocoo/basalt` web shell, and 12-slot quality gates are in place; the macOS dual-track helper and self-bootstrapping replay evaluation suite follow the `docs/` roadmap.
+> The repository is currently at the **System1 monorepo skeleton and architecture stage**: `apps/web` (daemon, Workspace Vault, Markdown serializer, MVVM ViewModels, `@nocoo/basalt` web shell), `apps/macos` (independent Go module with loopback `/health` bridge tests), and the 12-slot quality gates are in place; dual-track `ScreenCaptureKit` capture and the self-bootstrapping replay evaluation suite follow the `docs/` roadmap.
 
 ## Features
 
 - **Implemented skeleton**:
-  - Local `WorkspaceVault` directory initializer and `.roso/index.sqlite` (SQLite FTS5) metadata index.
-  - Structured serialization from `WorkspaceDocument` to `workspace.md` (paragraphs, lists, checklists, Mermaid diagrams, and wireframe DSL blocks).
-  - Model-agnostic `SttProvider` / `LlmProvider` abstractions with deterministic mock implementations.
-  - MVVM web shell built with `@nocoo/basalt`, local HTTP daemon (`/api/live`, `/api/meetings`), and `roso` CLI.
+  - `apps/web`: Local `WorkspaceVault` directory initializer and `.roso/index.sqlite` (SQLite FTS5) index, `WorkspaceDocument` to `workspace.md` serializer, `SttProvider` / `LlmProvider` abstractions with mock providers, MVVM `@nocoo/basalt` web shell, and `roso` CLI.
+  - `apps/macos`: Independent Go `1.27` module providing a loopback `/health` bridge with browser `Origin` validation and unit tests.
 - **Planned capabilities (see architecture docs)**:
-  - Native macOS MyGo dual-track audio helper (`mic` + `remote` PCM streams).
+  - `apps/macos` native MyGo + Swift `ScreenCaptureKit` dual-track PCM streaming (`mic` + `remote`).
   - Real-time dual-track transcription, opt-in translation (disabled by default), periodic AI tool calls over the timeline workspace, in-meeting Copilot Q&A, and highlight bookmarks.
   - Self-bootstrapping synthetic meeting audio generation and end-to-end replay evaluation.
 
@@ -31,9 +29,10 @@
 pnpm install --frozen-lockfile
 pnpm run hooks:install
 
-# 2. Start the local daemon (terminal 1) and Vite web UI (terminal 2)
+# 2. Start the daemon, Vite web UI, and macOS helper (separate terminals)
 pnpm run daemon
 pnpm run dev
+pnpm run macos:dev
 
 # 3. Query daemon health via CLI
 pnpm run roso -- live
@@ -41,11 +40,12 @@ pnpm run roso -- live
 
 ## Development
 
-Requires **Node.js >= 26** and **pnpm 12+**. Copy `.env.example` as needed for local environment variables (never commit real API keys):
+Requires **Node.js >= 26**, **pnpm 12+**, and **Go 1.27+**. Copy `.env.example` as needed for local environment variables (never commit real API keys):
 
 ```sh
 pnpm run check        # Biome lint/format (0 warnings) + TypeScript check
-pnpm run build        # Build Vite production bundle into dist/
+pnpm run build        # Build apps/web Vite production bundle into apps/web/dist/
+pnpm run macos:build  # Compile the independent apps/macos Go helper
 ```
 
 ## Tests
@@ -53,16 +53,17 @@ pnpm run build        # Build Vite production bundle into dist/
 Testing boundaries and quality gates are defined in [AGENTS.md](../AGENTS.md) and [03-quality-and-self-eval.md](03-quality-and-self-eval.md):
 
 ```sh
-pnpm run test:unit         # L1 unit tests with coverage enforcement
+pnpm run test:unit         # L1 Web unit tests with coverage enforcement
+pnpm run macos:test        # L1 macOS Go unit tests
 pnpm run test:integration  # L3 integration tests (real daemon + temp SQLite vault + CLI)
 pnpm run test:e2e          # L4 Desktop Chromium smoke suite (run pnpm run build first)
 ```
 
 ## Stack
 
-- **Frontend (MVVM)**: React 19, Vite 8, `@nocoo/basalt`, pure TypeScript ViewModel state reducers
-- **Daemon & Storage**: Node.js 26, built-in `node:sqlite` (FTS5), `zod`, `ws`, local Markdown vault
-- **Quality & CI**: Biome, TypeScript, Node native test runner with `v8` coverage, Playwright, System1 `base-ci` 12 slots
+- **Web & Daemon (`apps/web`)**: TypeScript 7, Vite 8, React 19, `@nocoo/basalt`, Node.js 26 built-in `node:sqlite` (FTS5), `zod`, `ws`
+- **macOS Helper (`apps/macos`)**: Go 1.27 (planned MyGo bridge to Swift `ScreenCaptureKit` & `CoreAudio`)
+- **Quality & CI**: pnpm workspace, Biome, Node native test runner with `v8` coverage, Playwright, System1 `base-ci` 12 slots
 
 ## Documentation
 
@@ -70,7 +71,7 @@ pnpm run test:e2e          # L4 Desktop Chromium smoke suite (run pnpm run build
 - [Audio Capture, Real-Time Transcription & AI Workspace Pipeline](02-audio-and-ai-pipeline.md)
 - [Quality Gates, base-ci Slots & Self-Evaluation](03-quality-and-self-eval.md)
 - [简体中文文档](../README.md)
-- [AGENTS.md](../AGENTS.md) · [Retrospective.md](../Retrospective.md)
+- [AGENTS.md](../AGENTS.md) · [apps/macos/AGENTS.md](../apps/macos/AGENTS.md) · [Retrospective.md](../Retrospective.md)
 
 ## License
 

@@ -7,49 +7,55 @@ settings:
 importers:
 
   .:
+    devDependencies:
+      '@biomejs/biome':
+        specifier: 2.6.9
+        version: 2.6.9
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
+
+  apps/web:
     dependencies:
       '@nocoo/basalt':
         specifier: 3.6.3
         version: 3.6.3(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       react:
-        specifier: ^19.3.1
+        specifier: 19.3.1
         version: 19.3.1
       react-dom:
-        specifier: ^19.3.1
+        specifier: 19.3.1
         version: 19.3.1(react@19.3.1)
       ws:
-        specifier: ^8.23.0
+        specifier: 8.23.1
         version: 8.23.1
       zod:
         specifier: 4.6.7
         version: 4.6.7
     devDependencies:
-      '@biomejs/biome':
-        specifier: ^2.6.9
-        version: 2.6.9
       '@playwright/test':
         specifier: 1.65.1
         version: 1.65.1
       '@types/node':
-        specifier: ^26.6.11
+        specifier: 26.6.11
         version: 26.6.11
       '@types/react':
-        specifier: ^19.3.3
+        specifier: 19.3.3
         version: 19.3.3
       '@types/react-dom':
-        specifier: ^19.3.0
+        specifier: 19.3.0
         version: 19.3.0(@types/react@19.3.3)
       '@types/ws':
-        specifier: ^8.18.2
+        specifier: 8.18.2
         version: 8.18.2
       '@vitejs/plugin-react':
-        specifier: ^6.3.0
+        specifier: 6.3.0
         version: 6.3.0(vite@8.4.0(@types/node@26.6.11))
       typescript:
-        specifier: ^7.0.2
+        specifier: 7.0.2
         version: 7.0.2
       vite:
-        specifier: ^8.4.0
+        specifier: 8.4.0
         version: 8.4.0(@types/node@26.6.11)
 
 packages:

@@ -1,5 +1,5 @@
 {
-	"name": "roso",
+	"name": "roso-monorepo",
 	"version": "0.1.0",
 	"private": true,
 	"type": "module",
@@ -7,35 +7,24 @@
 		"node": ">=26"
 	},
 	"scripts": {
-		"dev": "vite",
-		"daemon": "node --watch src/server/index.ts",
-		"roso": "node src/cli/index.ts",
-		"build": "vite build",
+		"dev": "pnpm --filter @roso/web run dev",
+		"daemon": "pnpm --filter @roso/web run daemon",
+		"roso": "pnpm --filter @roso/web run roso",
+		"build": "pnpm --filter @roso/web run build",
 		"check": "pnpm run lint && pnpm run typecheck",
-		"typecheck": "tsc --noEmit",
+		"typecheck": "pnpm --filter @roso/web run typecheck",
 		"lint": "biome check --error-on-warnings .",
-		"test": "node scripts/run-tests.ts all",
-		"test:unit": "node scripts/run-tests.ts unit",
-		"test:integration": "node scripts/run-tests.ts integration",
-		"test:e2e": "playwright test",
+		"test": "pnpm --filter @roso/web run test && pnpm run macos:test",
+		"test:unit": "pnpm --filter @roso/web run test:unit",
+		"test:integration": "pnpm --filter @roso/web run test:integration",
+		"test:e2e": "pnpm --filter @roso/web run test:e2e",
+		"macos:test": "cd apps/macos && go test -v ./...",
+		"macos:build": "cd apps/macos && go build ./...",
+		"macos:dev": "cd apps/macos && go run .",
 		"hooks:install": "sh scripts/install-hooks.sh"
 	},
-	"dependencies": {
-		"@nocoo/basalt": "3.6.3",
-		"react": "^19.3.1",
-		"react-dom": "^19.3.1",
-		"ws": "^8.23.0",
-		"zod": "4.6.7"
-	},
 	"devDependencies": {
-		"@biomejs/biome": "^2.6.9",
-		"@playwright/test": "1.65.1",
-		"@types/node": "^26.6.11",
-		"@types/react": "^19.3.3",
-		"@types/react-dom": "^19.3.0",
-		"@types/ws": "^8.18.2",
-		"@vitejs/plugin-react": "^6.3.0",
-		"typescript": "^7.0.2",
-		"vite": "^8.4.0"
+		"@biomejs/biome": "2.6.9",
+		"typescript": "7.0.2"
 	}
 }

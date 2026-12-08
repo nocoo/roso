@@ -1,12 +1,12 @@
 #!/bin/sh
-# Pre-commit gate: S2 lint, S1 types and L1 unit tests inside a snapshot of the
-# index, then G1 secrets on staged changes.
+# Pre-commit gate: S2 lint, S1 types, L1 unit (web + macOS) inside an index snapshot,
+# then G1 secrets on staged changes.
 set -eu
 
 repo=$(git rev-parse --show-toplevel)
 cd "$repo"
 
-for tool in node gitleaks; do
+for tool in node go gofmt gitleaks; do
 	command -v "$tool" >/dev/null 2>&1 || {
 		echo "pre-commit: $tool is missing; install it instead of bypassing the gate" >&2
 		exit 1
@@ -22,16 +22,29 @@ trap cleanup EXIT INT TERM
 
 git checkout-index -a -f --prefix="$snapshot/"
 ln -s "$repo/node_modules" "$snapshot/node_modules"
+if [ -d "$repo/apps/web/node_modules" ]; then
+	ln -s "$repo/apps/web/node_modules" "$snapshot/apps/web/node_modules"
+fi
 cd "$snapshot"
 
-echo "pre-commit: lint"
+echo "pre-commit: lint (web & docs)"
 node_modules/.bin/biome check --error-on-warnings .
 
-echo "pre-commit: types"
-node_modules/.bin/tsc --noEmit
+echo "pre-commit: lint (macOS Go)"
+unformatted=$(gofmt -l apps/macos)
+if [ -n "$unformatted" ]; then
+	echo "pre-commit: gofmt required on:\n$unformatted" >&2
+	exit 1
+fi
 
-echo "pre-commit: unit tests"
-node scripts/run-tests.ts unit
+echo "pre-commit: types (web)"
+node_modules/.bin/tsc -p apps/web/tsconfig.json --noEmit
+
+echo "pre-commit: unit tests (web)"
+(cd apps/web && node scripts/run-tests.ts unit)
+
+echo "pre-commit: unit tests (macOS)"
+(cd apps/macos && go test ./...)
 
 cd "$repo"
 echo "pre-commit: staged secrets"

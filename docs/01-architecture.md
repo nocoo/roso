@@ -33,13 +33,13 @@ flowchart LR
         Bridge["Loopback HTTP/WS Bridge (127.0.0.1)"]
     end
 
-    subgraph Daemon["本地 Daemon (src/server, Node.js)"]
+    subgraph Daemon["本地 Daemon (apps/web/src/server, Node.js)"]
         Vault["Workspace Vault (Audio + .md + SQLite FTS5)"]
         Orchestrator["会中实时编排器 (转录 / 翻译 / Workspace / Copilot)"]
         Providers["Provider 抽象层 (SttProvider / LlmProvider)"]
     end
 
-    subgraph Web["本地 Web UI (src/web, React + Vite + @nocoo/basalt)"]
+    subgraph Web["本地 Web UI (apps/web/src/web, React + Vite + @nocoo/basalt)"]
         VM["ViewModels (纯 TS 状态机与 Hooks)"]
         View["Views (纯展示 .tsx 组件)"]
     end
@@ -54,11 +54,11 @@ flowchart LR
 
 ### 进程与访问入口约定
 
-| 组件             | 技术栈                                              | 职责边界                                                                                                                        | 本地入口约定                                         |
-| ---------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| **macOS Helper** | MyGo（Go + Swift `ScreenCaptureKit` / `CoreAudio`） | 菜单栏常驻、TCC 权限引导、采集双轨 PCM、向本机推流                                                                              | Loopback HTTP/WS（默认端口可配置，避开 `mico` 端口） |
-| **本地 Daemon**  | Node.js（TypeScript + `node:sqlite` + `ws`）        | 音频持久化、STT/LLM 路由、周期性 AI 编排、Vault 读写、FTS5 检索                                                                 | Loopback HTTP/WS API；同时提供 `roso` CLI 入口       |
-| **本地 Web UI**  | React 19 + Vite + `@nocoo/basalt`                   | 用户交互界面，由浏览器通过 Caddy 本地 HTTPS 域名打开（如 `https://roso.dev.hexly.ai`，具体端口在 `system0-machine-caddy` 登记） | 浏览器直接访问                                       |
+| 组件             | 技术栈                                                      | 职责边界                                                                                                                        | 本地入口约定                                         |
+| ---------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| **macOS Helper** | `apps/macos`（Go + Swift `ScreenCaptureKit` / `CoreAudio`） | 菜单栏常驻、TCC 权限引导、采集双轨 PCM、向本机推流                                                                              | Loopback HTTP/WS（默认端口可配置，避开 `mico` 端口） |
+| **本地 Daemon**  | `apps/web`（Node.js + TS + `node:sqlite` + `ws`）           | 音频持久化、STT/LLM 路由、周期性 AI 编排、Vault 读写、FTS5 检索                                                                 | Loopback HTTP/WS API；同时提供 `roso` CLI 入口       |
+| **本地 Web UI**  | `apps/web`（React 19 + Vite + `@nocoo/basalt`）             | 用户交互界面，由浏览器通过 Caddy 本地 HTTPS 域名打开（如 `https://roso.dev.hexly.ai`，具体端口在 `system0-machine-caddy` 登记） | 浏览器直接访问                                       |
 
 > 注：与 `mico` 一致，自动化测试必须使用 `mkdtempSync` 临时工作区与随机端口 `0`，严禁读写用户日常 Workspace 目录或日常运行端口。
 
@@ -68,11 +68,11 @@ flowchart LR
 
 `roso` 在源码组织上强制执行 **Model – ViewModel – View** 三层隔离，保证核心状态逻辑 100% 脱离浏览器 DOM 运行和单测：
 
-| 层级          | 目录归属                                | 职责与硬性约束                                                                                                                                                                                                                                                                                      | 测试归属                                                        |
-| ------------- | --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| **Model**     | `src/shared/`、`src/server/`            | 领域实体与校验 Schema（`zod`）、SQLite 索引库、Vault 文件读写、STT/LLM Provider 实现、AI 编排引擎。禁止引入任何 React / 浏览器 DOM API。                                                                                                                                                            | `L1 Unit` + `L3 Integration`                                    |
-| **ViewModel** | `src/web/viewmodels/`                   | 封装全部前端状态、异步流合并与交互动作：<br>1. 纯 TypeScript 状态内核（`*.state.ts` / `*.store.ts`）：管理实时字幕并轨、临时/定稿替换、Workspace 时间线增量 patch 应用、周期任务状态、连接断流状态。<br>2. 薄 React Hook 适配层（`use*ViewModel.ts`）：仅做状态订阅与回调绑定，不包含复杂条件分支。 | `L1 Unit`（无 DOM 直接验证状态机与合并逻辑，计入 90/85 覆盖率） |
-| **View**      | `src/web/views/`、`src/web/components/` | 纯展示型 `.tsx` 组件，基于 `@nocoo/basalt` Design Token 与控件构建。只读取 ViewModel 输出的状态并派发声明式事件，**禁止在 `.tsx` 中直接发起 `fetch` / `WebSocket` 或操作持久化逻辑**。                                                                                                              | `L4 E2E`（Playwright Desktop Chromium 核心旅程冒烟）            |
+| 层级          | 目录归属                                                  | 职责与硬性约束                                                                                                                                                                                                                                                                                      | 测试归属                                                        |
+| ------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| **Model**     | `apps/web/src/shared/`、`apps/web/src/server/`            | 领域实体与校验 Schema（`zod`）、SQLite 索引库、Vault 文件读写、STT/LLM Provider 实现、AI 编排引擎。禁止引入任何 React / 浏览器 DOM API。                                                                                                                                                            | `L1 Unit` + `L3 Integration`                                    |
+| **ViewModel** | `apps/web/src/web/viewmodels/`                            | 封装全部前端状态、异步流合并与交互动作：<br>1. 纯 TypeScript 状态内核（`*.state.ts` / `*.store.ts`）：管理实时字幕并轨、临时/定稿替换、Workspace 时间线增量 patch 应用、周期任务状态、连接断流状态。<br>2. 薄 React Hook 适配层（`use*ViewModel.ts`）：仅做状态订阅与回调绑定，不包含复杂条件分支。 | `L1 Unit`（无 DOM 直接验证状态机与合并逻辑，计入 90/85 覆盖率） |
+| **View**      | `apps/web/src/web/views/`、`apps/web/src/web/components/` | 纯展示型 `.tsx` 组件，基于 `@nocoo/basalt` Design Token 与控件构建。只读取 ViewModel 输出的状态并派发声明式事件，**禁止在 `.tsx` 中直接发起 `fetch` / `WebSocket` 或操作持久化逻辑**。                                                                                                              | `L4 E2E`（Playwright Desktop Chromium 核心旅程冒烟）            |
 
 ### 前端核心 ViewModel 划分
 
@@ -86,7 +86,7 @@ flowchart LR
 
 ## 4. 模型无关抽象层（Model-Agnostic Providers）
 
-`roso` 不绑定任何模型厂商，所有 AI 能力在 `src/server/providers/` 下通过最小接口契约解耦：
+`roso` 不绑定任何模型厂商，所有 AI 能力在 `apps/web/src/server/providers.ts` 下通过最小接口契约解耦：
 
 ### 4.1 `SttProvider`（语音转文字接口）
 
