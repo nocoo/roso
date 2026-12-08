@@ -592,6 +592,17 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					sendJson(res, 200, { ok: true, meetingId: id })
 					return
 				}
+				if (action === 'start' && !options.sttProvider && !useMockEnv) {
+					const sttCfg = settings.get().stt
+					if (sttCfg.provider === 'gemini' && !settings.resolveSttAuth().apiKey) {
+						sendJson(res, 400, {
+							error: 'STT_NOT_CONFIGURED',
+							message:
+								'尚未配置 Gemini API Key，请先前往「设置 → 语音转录」填写 Key（或检查本机 Magpie 的 Google 配置）。',
+						})
+						return
+					}
+				}
 				const meeting =
 					action === 'start'
 						? await orchestrator.startMeeting(id)
@@ -764,7 +775,8 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 						: message.includes('sealed') ||
 								message.includes('SyntaxError') ||
 								message.includes('after completion') ||
-								message.includes('cannot be empty')
+								message.includes('cannot be empty') ||
+								message.includes('not configured')
 							? 400
 							: 500
 			sendJson(res, status, { error: message })

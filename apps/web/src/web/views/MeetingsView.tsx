@@ -111,6 +111,7 @@ export function MeetingsView({
 	onOpenSearch,
 	activeMeetingId,
 	helperReachable,
+	sttConfigured = true,
 	liveRuns,
 	busyAction,
 	onSelectMeeting,
@@ -133,6 +134,7 @@ export function MeetingsView({
 	onOpenSearch: () => void
 	activeMeetingId: string | null
 	helperReachable: boolean
+	sttConfigured?: boolean
 	liveRuns: PluginRunRecord[]
 	busyAction: boolean
 	onSelectMeeting: (id: string, switchView?: AppViewTab) => Promise<void>
@@ -643,7 +645,13 @@ export function MeetingsView({
 				onCreateSeries={onCreateSeries}
 				presetParentId={presetParentId}
 				helperReachable={helperReachable}
+				sttConfigured={sttConfigured}
+				onOpenSettings={() => {
+					setCreating(false)
+					onOpenView('settings')
+				}}
 				loading={busyAction}
+				notify={notify}
 				onStart={async (form) => {
 					const started = await onCreateAndStart(form)
 					setCreating(false)
@@ -678,7 +686,10 @@ export function NewMeetingModal({
 	onCreateSeries,
 	presetParentId,
 	helperReachable,
+	sttConfigured = true,
+	onOpenSettings,
 	loading,
+	notify,
 	onStart,
 }: {
 	open: boolean
@@ -689,7 +700,10 @@ export function NewMeetingModal({
 	onCreateSeries?: (name: string) => Promise<MeetingSeries>
 	presetParentId?: string
 	helperReachable: boolean
+	sttConfigured?: boolean
+	onOpenSettings?: () => void
 	loading: boolean
+	notify?: (text: string) => void
 	onStart: (input: CreateMeetingFormInput) => Promise<void>
 }) {
 	const [title, setTitle] = useState('')
@@ -701,6 +715,7 @@ export function NewMeetingModal({
 	const [mode, setMode] = useState<RecordingMode>('dual')
 	const [translate, setTranslate] = useState(false)
 	const [agenda, setAgenda] = useState('')
+	const [startError, setStartError] = useState<string | null>(null)
 
 	useEffect(() => {
 		if (open) {
@@ -710,6 +725,7 @@ export function NewMeetingModal({
 			setTagIds([])
 			setDefaultTitlePreview(formatDefaultMeetingTitle())
 			setParentMeetingId(presetParentId ?? '')
+			setStartError(null)
 		}
 	}, [open, presetParentId])
 
@@ -831,16 +847,53 @@ export function NewMeetingModal({
 							<Code>{helperReachable ? '16kHz 双轨 PCM' : '支持回放注入与重连'}</Code>
 						</div>
 					</LayerCard>
+
+					{!sttConfigured || startError ? (
+						<LayerCard padding="sm" className="space-y-basalt-space-xs">
+							<div className="flex flex-wrap items-center justify-between gap-basalt-space-sm">
+								<div className="flex items-center gap-basalt-space-sm">
+									<Badge tone={startError ? 'danger' : 'warning'} dot>
+										{startError ? '无法开始录制' : '未配置语音转录'}
+									</Badge>
+									<Text size="sm" tone="muted">
+										{startError ??
+											'尚未配置 Gemini API Key，请先前往「设置 → 语音转录」完成配置后再开始会议。'}
+									</Text>
+								</div>
+								{onOpenSettings ? (
+									<Button
+										variant="outline"
+										size="sm"
+										className="shrink-0 whitespace-nowrap"
+										onClick={onOpenSettings}
+									>
+										前往设置
+									</Button>
+								) : null}
+							</div>
+						</LayerCard>
+					) : null}
 				</div>
 
-				<DialogFooter>
+				<DialogFooter className="sm:flex-nowrap">
 					<DialogClose asChild>
-						<Button variant="outline">取消</Button>
+						<Button variant="outline" className="shrink-0 whitespace-nowrap">
+							取消
+						</Button>
 					</DialogClose>
 					<Button
 						icon={<Radio />}
 						loading={loading}
-						onClick={() =>
+						className="shrink-0 whitespace-nowrap"
+						onClick={() => {
+							if (!sttConfigured) {
+								const msg =
+									'尚未配置 Gemini API Key，请先前往「设置 → 语音转录」完成配置后再开始会议。'
+								setStartError(msg)
+								notify?.(msg)
+								return
+							}
+							setStartError(null)
 							void onStart({
 								title,
 								scene,
@@ -850,8 +903,12 @@ export function NewMeetingModal({
 								parentMeetingId: parentMeetingId || undefined,
 								agenda,
 								translationEnabled: translate,
+							}).catch((err: unknown) => {
+								const msg = err instanceof Error ? err.message : '开始录制失败，请检查语音转录配置'
+								setStartError(msg)
+								notify?.(msg)
 							})
-						}
+						}}
 					>
 						开始录制
 					</Button>

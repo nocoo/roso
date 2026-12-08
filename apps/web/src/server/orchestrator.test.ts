@@ -851,4 +851,47 @@ describe('MeetingOrchestrator', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('cleans up session state and writers when attachSttStreams fails during startMeeting', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-start-fail-'))
+		try {
+			const vault = new WorkspaceVault(dir)
+			let shouldFail = true
+			const orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => ({
+					id: 'flaky-stt',
+					capabilities: {
+						supportsStreaming: true,
+						supportsDiarization: false,
+						supportsHotwords: false,
+						supportedLanguages: ['zh'],
+					},
+					async createStreamSession() {
+						if (shouldFail) throw new Error('Gemini API key is not configured')
+						return {
+							pushPcm() {},
+							commit() {},
+							async close() {},
+						}
+					},
+				}),
+				getLlmProvider: () => new MockLlmProvider(),
+				helperWsUrl: 'ws://127.0.0.1:1',
+			})
+			const mtg = vault.createMeeting({ title: '失败回滚测试', mode: 'dual' })
+			await assert.rejects(() => orch.startMeeting(mtg.id), /not configured/)
+			assert.equal(vault.getMeeting(mtg.id)?.status, 'pre')
+
+			shouldFail = false
+			const started = await orch.startMeeting(mtg.id)
+			assert.equal(started.status, 'live')
+
+			await orch.discardMeeting(mtg.id)
+			await orch.closeAll()
+			vault.close()
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })

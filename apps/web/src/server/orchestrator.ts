@@ -888,7 +888,16 @@ export class MeetingOrchestrator {
 		}
 		this.sessions.set(meetingId, session)
 
-		await this.attachSttStreams(session, stt, detail.mode, hotwords)
+		try {
+			await this.attachSttStreams(session, stt, detail.mode, hotwords)
+		} catch (err) {
+			this.sessions.delete(meetingId)
+			await session.micStt?.close().catch(() => {})
+			await session.remoteStt?.close().catch(() => {})
+			session.micWriter.close()
+			session.remoteWriter?.close()
+			throw err
+		}
 		this.connectHelperOrMockPulse(session, stt, detail.mode)
 
 		const summary = this.vault.updateMeetingStatus(meetingId, { status: 'live' })

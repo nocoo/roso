@@ -410,6 +410,11 @@ export function App() {
 									onOpenSearch={() => setSearchOpen(true)}
 									activeMeetingId={vm.state.activeMeetingId}
 									helperReachable={vm.state.helperReachable}
+									sttConfigured={
+										!vm.state.settings ||
+										vm.state.settings.stt.provider === 'mock' ||
+										vm.state.settings.stt.hasApiKey
+									}
 									liveRuns={vm.state.pluginRuns}
 									busyAction={vm.busyAction}
 									onSelectMeeting={vm.selectMeeting}
@@ -454,6 +459,11 @@ export function App() {
 									series={vm.state.series}
 									liveRuns={vm.state.pluginRuns}
 									helperReachable={vm.state.helperReachable}
+									sttConfigured={
+										!vm.state.settings ||
+										vm.state.settings.stt.provider === 'mock' ||
+										vm.state.settings.stt.hasApiKey
+									}
 									busyAction={vm.busyAction}
 									onToggleAction={vm.toggleAction}
 									onSubmitAnnotation={vm.submitAnnotation}

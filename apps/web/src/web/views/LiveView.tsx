@@ -404,7 +404,7 @@ export function LiveView({
 			) : null}
 
 			<Dialog open={confirmEnd} onOpenChange={setConfirmEnd}>
-				<DialogContent size="sm" showCloseButton={false}>
+				<DialogContent size="lg" showCloseButton={false}>
 					<DialogHeader>
 						<DialogTitle>结束这场会议？</DialogTitle>
 						<DialogDescription>
@@ -412,12 +412,17 @@ export function LiveView({
 							并自动定稿会议标题；也可以选择「放弃录制」，直接丢弃本次录音与记录。
 						</DialogDescription>
 					</DialogHeader>
-					<DialogFooter>
-						<Button variant="outline" onClick={() => setConfirmEnd(false)}>
+					<DialogFooter className="sm:flex-nowrap">
+						<Button
+							variant="outline"
+							className="shrink-0 whitespace-nowrap"
+							onClick={() => setConfirmEnd(false)}
+						>
 							继续开会
 						</Button>
 						<Button
 							variant="destructive"
+							className="shrink-0 whitespace-nowrap"
 							loading={busyAction}
 							onClick={() => {
 								setConfirmEnd(false)
@@ -429,6 +434,7 @@ export function LiveView({
 							放弃录制
 						</Button>
 						<Button
+							className="shrink-0 whitespace-nowrap"
 							loading={busyAction}
 							onClick={() => {
 								setConfirmEnd(false)

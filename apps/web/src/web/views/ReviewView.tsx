@@ -72,6 +72,7 @@ export function ReviewView({
 	series,
 	liveRuns,
 	helperReachable,
+	sttConfigured = true,
 	busyAction,
 	onToggleAction,
 	onSubmitAnnotation,
@@ -90,6 +91,7 @@ export function ReviewView({
 	series: MeetingSeries[]
 	liveRuns: PluginRunRecord[]
 	helperReachable: boolean
+	sttConfigured?: boolean
 	busyAction: boolean
 	onToggleAction: (meetingId: string, actionId: string) => Promise<void>
 	onSubmitAnnotation: (input: {
@@ -686,7 +688,13 @@ export function ReviewView({
 				onCreateSeries={onCreateSeries}
 				presetParentId={meeting.id}
 				helperReachable={helperReachable}
+				sttConfigured={sttConfigured}
+				onOpenSettings={() => {
+					setCreatingFollowUp(false)
+					onOpenView('settings')
+				}}
 				loading={busyAction}
+				notify={notify}
 				onStart={async (form) => {
 					const started = await onCreateFollowUp(form)
 					setCreatingFollowUp(false)

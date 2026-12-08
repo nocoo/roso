@@ -194,13 +194,28 @@ export function useMeetingSessionViewModel() {
 					translation: { enabled: input.translationEnabled },
 				}),
 			})
-			if (!createRes.ok) throw new Error(`HTTP ${createRes.status}`)
+			if (!createRes.ok) {
+				const errBody = (await createRes.json().catch(() => ({}))) as {
+					message?: string
+					error?: string
+				}
+				throw new Error(errBody.message || errBody.error || `HTTP ${createRes.status}`)
+			}
 			const { meeting: created } = (await createRes.json()) as { meeting: MeetingDetail }
 
 			const startRes = await fetch(`/api/meetings/${encodeURIComponent(created.id)}/start`, {
 				method: 'POST',
 			})
-			if (!startRes.ok) throw new Error(`HTTP ${startRes.status}`)
+			if (!startRes.ok) {
+				const errBody = (await startRes.json().catch(() => ({}))) as {
+					message?: string
+					error?: string
+				}
+				await fetch(`/api/meetings/${encodeURIComponent(created.id)}/discard`, {
+					method: 'POST',
+				}).catch(() => {})
+				throw new Error(errBody.message || errBody.error || `HTTP ${startRes.status}`)
+			}
 			const { meeting: started } = (await startRes.json()) as { meeting: MeetingDetail }
 			setState((prev) => hydrateMeetingDetail(prev, started, 'live'))
 			return started
