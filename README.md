@@ -73,6 +73,7 @@ pnpm run test:e2e          # L4 浏览器冒烟测试（需先运行 pnpm run bu
 - [02 · 音频采集、MAI 实时转录与 AI Workspace 编排](docs/02-audio-and-ai-pipeline.md)
 - [03 · 质量门禁、`base-ci` 槽位与自举评测体系](docs/03-quality-and-self-eval.md)
 - [04 · 插件化基座、多语言运行时与跨会议协议](docs/04-plugin-system.md)
+- [交互设计稿](docs/design/index.html)（单文件静态 HTML，源码 `docs/design/src`，`pnpm run design:build` 重新生成）
 - [English Documentation](docs/README.en.md)
 - [AGENTS.md](AGENTS.md) · [apps/macos/AGENTS.md](apps/macos/AGENTS.md) · [Retrospective.md](Retrospective.md)
 
