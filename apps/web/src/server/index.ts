@@ -9,6 +9,7 @@ import {
 	type LiveWsEvent,
 	MEETING_SCENES,
 	type MeetingScene,
+	type PublicAppSettings,
 	TAG_COLORS,
 	type TagColor,
 } from '../shared/types.ts'
@@ -116,6 +117,7 @@ export interface DaemonOptions {
 	workspaceDir?: string
 	appDbPath?: string
 	useGlobalAppDb?: boolean
+	magpieProvidersPath?: string | null
 	staticDir?: string
 	helperHttpUrl?: string
 	helperWsUrl?: string
@@ -250,7 +252,14 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			? undefined
 			: join(options.workspaceDir ?? resolve(process.cwd(), '.roso-vault'), '.roso', 'app.sqlite'))
 
-	const settings = new AppSettingsStore(resolvedAppDb)
+	const magpieProvidersPath =
+		options.magpieProvidersPath !== undefined
+			? options.magpieProvidersPath
+			: options.useGlobalAppDb
+				? undefined
+				: null
+
+	const settings = new AppSettingsStore(resolvedAppDb, process.env, magpieProvidersPath)
 	if (options.workspaceDir) {
 		settings.update({ workspaceRootDir: options.workspaceDir })
 	}
@@ -261,6 +270,20 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 	const helperHttpUrl = options.helperHttpUrl ?? `http://127.0.0.1:${helperPort}`
 	const helperWsUrl = options.helperWsUrl ?? `ws://127.0.0.1:${helperPort}`
 	const useMockEnv = process.env.ROSO_AI_MOCK === '1'
+
+	const getPublicSettings = (): PublicAppSettings => {
+		const pub = settings.getPublic(vault.stats())
+		if (useMockEnv || options.sttProvider?.id === 'mock-stt') {
+			return {
+				...pub,
+				stt: {
+					...pub.stt,
+					provider: 'mock',
+				},
+			}
+		}
+		return pub
+	}
 
 	const getSttProvider = (): SttProvider => {
 		if (options.sttProvider) return options.sttProvider
@@ -364,7 +387,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			}
 
 			if (method === 'GET' && path === '/api/settings') {
-				sendJson(res, 200, { settings: settings.getPublic(vault.stats()) })
+				sendJson(res, 200, { settings: getPublicSettings() })
 				return
 			}
 
@@ -378,7 +401,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					vault = new WorkspaceVault(updated.workspaceRootDir)
 					orchestrator = createOrchestratorForVault(vault)
 				}
-				sendJson(res, 200, { settings: settings.getPublic(vault.stats()) })
+				sendJson(res, 200, { settings: getPublicSettings() })
 				return
 			}
 

@@ -25,6 +25,7 @@ export async function startBrowserServer(port = E2E_BASE_PORT): Promise<BrowserS
 	const workspaceDir = mkdtempSync(join(tmpdir(), 'roso-e2e-vault-'))
 	const daemon = createDaemon({
 		workspaceDir,
+		magpieProvidersPath: null,
 		staticDir,
 		sttProvider: new MockSttProvider(),
 		llmProvider: new MockLlmProvider(),
