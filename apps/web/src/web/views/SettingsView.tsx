@@ -44,7 +44,7 @@ function TestButton({
 	const [status, setStatus] = useState<'idle' | 'testing' | 'ok' | 'err'>('idle')
 	return (
 		<Button
-			size="sm"
+			size="md"
 			loading={status === 'testing'}
 			icon={status === 'ok' ? <Check /> : undefined}
 			onClick={() => {
@@ -220,6 +220,7 @@ export function SettingsView({
 							<h3>工作区</h3>
 							<Row label="工作区目录" hint="会议音频、Markdown 与插件产物落盘位置">
 								<Input
+									size="md"
 									aria-label="工作区目录"
 									value={workspaceRootDir}
 									onValueChange={setWorkspaceRootDir}
@@ -233,7 +234,7 @@ export function SettingsView({
 									条转录
 								</span>
 								<Button
-									size="sm"
+									size="md"
 									onClick={() =>
 										void onRebuildIndex().then((r) =>
 											notify(`已从 Markdown 重建 ${r.rebuiltMeetings} 场会议索引`),
@@ -249,6 +250,7 @@ export function SettingsView({
 							<h3>语言模型</h3>
 							<Row label="Base URL" hint="Magpie / OpenAI 兼容网关">
 								<Input
+									size="md"
 									aria-label="Base URL"
 									value={baseUrl}
 									onValueChange={setBaseUrl}
@@ -257,6 +259,7 @@ export function SettingsView({
 							</Row>
 							<Row label="模型" hint="周期整理、批注修订、Copilot 共享前缀缓存">
 								<Input
+									size="md"
 									aria-label="模型"
 									value={model}
 									onValueChange={setModel}
@@ -266,7 +269,7 @@ export function SettingsView({
 							<Row label="推理强度">
 								<SegmentedControl
 									aria-label="推理强度"
-									size="sm"
+									size="md"
 									value={reasoningEffort}
 									onValueChange={(v) => setReasoningEffort(v as ReasoningEffort)}
 									items={[
@@ -279,6 +282,7 @@ export function SettingsView({
 							<Row label="网关凭证" hint="仅返回 hasApiKey，不向前端回传明文">
 								{editingKey ? (
 									<Input
+										size="md"
 										aria-label="网关凭证"
 										placeholder="输入新的 Bearer Token"
 										value={apiKeyDraft}
@@ -291,7 +295,7 @@ export function SettingsView({
 										{settings?.llm.hasApiKey ? '已保存 · ••••••••' : '未配置'}
 									</span>
 								)}
-								<Button size="sm" onClick={() => setEditingKey(!editingKey)}>
+								<Button size="md" onClick={() => setEditingKey(!editingKey)}>
 									{editingKey ? '取消' : '替换'}
 								</Button>
 								<TestButton target="llm" onTest={onTestConnection} notify={notify} />
@@ -303,7 +307,7 @@ export function SettingsView({
 							<Row label="Provider" hint="无密钥 Entra ID (az login) 双擎架构">
 								<FieldSelect
 									aria-label="STT Provider"
-									size="sm"
+									size="md"
 									value={sttProvider}
 									onValueChange={(v) => setSttProvider(v as 'mai' | 'mock')}
 									items={[
@@ -317,6 +321,7 @@ export function SettingsView({
 							</Row>
 							<Row label="Resource Host" hint="仅允许 *.services.ai.azure.com 等合法域名">
 								<Input
+									size="md"
 									aria-label="Resource Host"
 									placeholder="example.services.ai.azure.com"
 									value={maiHost}
@@ -326,6 +331,7 @@ export function SettingsView({
 							</Row>
 							<Row label="Entra Tenant ID" hint="可选 · 透传给 az account get-access-token">
 								<Input
+									size="md"
 									aria-label="Entra Tenant ID"
 									placeholder="可选租户 GUID"
 									value={azureTenantId}
@@ -335,12 +341,14 @@ export function SettingsView({
 							</Row>
 							<Row label="流式与校准模型" hint="会中 Realtime WS + 会后 2.5 说话人分离">
 								<Input
+									size="md"
 									aria-label="Streaming Deployment"
 									value={streamingDeployment}
 									onValueChange={setStreamingDeployment}
 									className="mono-input"
 								/>
 								<Input
+									size="md"
 									aria-label="Fast Model"
 									value={fastModel}
 									onValueChange={setFastModel}
@@ -362,7 +370,7 @@ export function SettingsView({
 							<Row label="目标语言">
 								<FieldSelect
 									aria-label="目标语言"
-									size="sm"
+									size="md"
 									value={transLang}
 									onValueChange={(v) => setTransLang(v as TranslationSettings['targetLang'])}
 									items={[
@@ -424,12 +432,12 @@ export function SettingsView({
 								>
 									<Input
 										aria-label="新热词"
-										size="sm"
+										size="md"
 										placeholder="人名或专有名词"
 										value={termDraft}
 										onValueChange={setTermDraft}
 									/>
-									<Button size="sm" type="submit" icon={<Plus />} aria-label="添加热词" />
+									<Button size="md" type="submit" icon={<Plus />} aria-label="添加热词" />
 								</form>
 							</Row>
 						</section>
@@ -488,7 +496,7 @@ export function SettingsView({
 							<Row label="主题">
 								<SegmentedControl
 									aria-label="主题"
-									size="sm"
+									size="md"
 									value={theme}
 									onValueChange={(value) => {
 										const next = value as 'light' | 'dark'

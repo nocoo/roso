@@ -33,7 +33,6 @@ export function FieldSelect({
 			data-size={size}
 			data-disabled={disabled ? '' : undefined}
 		>
-			<span className="field-select-spacer" aria-hidden="true" />
 			<span className="field-select-label">{currentLabel}</span>
 			<ChevronDown className="field-select-icon" strokeWidth={1.9} aria-hidden="true" />
 			<select
@@ -215,8 +214,15 @@ export function NoteComposer({
 					if (note.trim()) onSubmit(note.trim())
 				}}
 			>
-				<Input aria-label="批注" placeholder={placeholder} value={note} onValueChange={setNote} />
+				<Input
+					size="md"
+					aria-label="批注"
+					placeholder={placeholder}
+					value={note}
+					onValueChange={setNote}
+				/>
 				<Button
+					size="md"
 					variant="filled"
 					icon={<ArrowUp />}
 					aria-label="提交批注"

@@ -698,8 +698,15 @@ function CopilotRail({
 					void ask(draft)
 				}}
 			>
-				<Input aria-label="提问" placeholder="问问这场会…" value={draft} onValueChange={setDraft} />
+				<Input
+					size="md"
+					aria-label="提问"
+					placeholder="问问这场会…"
+					value={draft}
+					onValueChange={setDraft}
+				/>
 				<Button
+					size="md"
 					variant="filled"
 					type="submit"
 					icon={<ArrowUp />}
