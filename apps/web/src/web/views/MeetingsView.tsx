@@ -7,7 +7,6 @@ import {
 	Modal,
 	SearchField,
 	SegmentedControl,
-	Select,
 	Switch,
 	Toolbar,
 	ToolbarTitle,
@@ -23,7 +22,7 @@ import {
 	type RecordingMode,
 } from '../../shared/types.ts'
 import { PluginRunModal } from '../components/PluginWidgets.tsx'
-import { Chip, Meter, Panel } from '../components/ui.tsx'
+import { Chip, FieldSelect, Meter, Panel } from '../components/ui.tsx'
 import {
 	type AppViewTab,
 	filterMeetingsForView,
@@ -375,7 +374,7 @@ export function NewMeetingModal({
 					</div>
 					<div className="form-row">
 						<span className="label">场景模板</span>
-						<Select
+						<FieldSelect
 							aria-label="场景模板"
 							value={scene}
 							onValueChange={(v) => setScene(v as MeetingScene)}

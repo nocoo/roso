@@ -1,13 +1,4 @@
-import {
-	Button,
-	Input,
-	RadioGroup,
-	SegmentedControl,
-	Select,
-	Switch,
-	Toolbar,
-	ToolbarTitle,
-} from 'glisse'
+import { Button, Input, RadioGroup, SegmentedControl, Switch, Toolbar, ToolbarTitle } from 'glisse'
 import { Check, FolderOpen, KeyRound, Plus } from 'lucide-react'
 import { type ReactNode, useEffect, useState } from 'react'
 import type {
@@ -17,7 +8,7 @@ import type {
 	ReasoningEffort,
 	TranslationSettings,
 } from '../../shared/types.ts'
-import { Chip, Panel } from '../components/ui.tsx'
+import { Chip, FieldSelect, Panel } from '../components/ui.tsx'
 
 const SECTIONS = [
 	{ id: 'workspace', label: '工作区' },
@@ -310,7 +301,7 @@ export function SettingsView({
 						<section id="set-stt" className="set-group">
 							<h3>语音转录</h3>
 							<Row label="Provider" hint="无密钥 Entra ID (az login) 双擎架构">
-								<Select
+								<FieldSelect
 									aria-label="STT Provider"
 									size="sm"
 									value={sttProvider}
@@ -369,7 +360,7 @@ export function SettingsView({
 								/>
 							</Row>
 							<Row label="目标语言">
-								<Select
+								<FieldSelect
 									aria-label="目标语言"
 									size="sm"
 									value={transLang}

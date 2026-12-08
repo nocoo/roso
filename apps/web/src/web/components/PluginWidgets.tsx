@@ -1,4 +1,4 @@
-import { Button, Input, Modal, Progress, RadioGroup, Select, Stepper } from 'glisse'
+import { Button, Input, Modal, Progress, RadioGroup, Stepper } from 'glisse'
 import {
 	ChevronLeft,
 	ChevronRight,
@@ -9,6 +9,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { PluginResult, PluginRunRecord, PluginScope, PluginSlide } from '../../shared/types.ts'
+import { FieldSelect } from './ui.tsx'
 
 export function formatBytes(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`
@@ -338,7 +339,7 @@ export function PluginRunModal({
 						) : pluginId === 'pptx-deck' ? (
 							<div className="form-row">
 								<span className="label">汇报对象</span>
-								<Select
+								<FieldSelect
 									aria-label="汇报对象"
 									value={audience}
 									onValueChange={setAudience}

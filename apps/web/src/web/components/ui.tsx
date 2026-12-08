@@ -1,7 +1,56 @@
 import { Button, Glass, Input } from 'glisse'
-import { ArrowUp, Check, X } from 'lucide-react'
+import { ArrowUp, Check, ChevronDown, X } from 'lucide-react'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import type { AudioTrack } from '../../shared/types.ts'
+
+export interface SelectItem {
+	value: string
+	label: string
+	disabled?: boolean
+}
+
+export function FieldSelect({
+	value,
+	onValueChange,
+	items,
+	size,
+	disabled,
+	className,
+	'aria-label': ariaLabel,
+}: {
+	value: string
+	onValueChange: (value: string) => void
+	items: SelectItem[]
+	size?: 'sm' | 'md' | 'lg'
+	disabled?: boolean
+	className?: string
+	'aria-label'?: string
+}) {
+	const currentLabel = items.find((item) => item.value === value)?.label ?? value
+	return (
+		<span
+			className={`field-select ${className ?? ''}`}
+			data-size={size}
+			data-disabled={disabled ? '' : undefined}
+		>
+			<span className="field-select-spacer" aria-hidden="true" />
+			<span className="field-select-label">{currentLabel}</span>
+			<ChevronDown className="field-select-icon" strokeWidth={1.9} aria-hidden="true" />
+			<select
+				aria-label={ariaLabel}
+				value={value}
+				disabled={disabled}
+				onChange={(event) => onValueChange(event.target.value)}
+			>
+				{items.map((item) => (
+					<option key={item.value} value={item.value} disabled={item.disabled}>
+						{item.label}
+					</option>
+				))}
+			</select>
+		</span>
+	)
+}
 
 export interface Toast {
 	id: number
