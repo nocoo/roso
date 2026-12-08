@@ -996,6 +996,8 @@ export class MeetingOrchestrator {
 
 		const startMs = Math.max(0, ev.startMs)
 		const endMs = Math.max(startMs + 200, ev.endMs)
+		const currentEntities = this.vault.getMeeting(session.meetingId)?.workspace.entities ?? []
+		const speaker = formatSpeakerWithEntities(ev.speakerLabel, currentEntities)
 
 		if (ev.type === 'interim') {
 			this.emit({
@@ -1005,7 +1007,7 @@ export class MeetingOrchestrator {
 					id: `interim-${ev.track}`,
 					at: formatMsClock(startMs),
 					track: ev.track,
-					speaker: ev.speakerLabel,
+					speaker,
 					text: ev.text.trim(),
 					...(ev.confirmedText !== undefined ? { confirmedText: ev.confirmedText } : {}),
 					...(ev.hypothesisText !== undefined ? { hypothesisText: ev.hypothesisText } : {}),
@@ -1022,7 +1024,7 @@ export class MeetingOrchestrator {
 			id: `t-${String(session.turnSeq).padStart(3, '0')}`,
 			at: formatMsClock(startMs),
 			track: ev.track,
-			speaker: ev.speakerLabel,
+			speaker,
 			text: ev.text.trim(),
 			startMs,
 			endMs,

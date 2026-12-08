@@ -500,7 +500,7 @@ export function ReviewView({
 									{chapters.map((item) => (
 										<i
 											key={`${item.label}-${String(item.at)}`}
-											style={{ left: `${Math.min(100, (item.at / durationMax) * 100)}%` }}
+											style={{ left: `${Math.min(98, (item.at / durationMax) * 100)}%` }}
 										/>
 									))}
 								</div>
