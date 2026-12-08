@@ -200,6 +200,22 @@ describe('sessionState ViewModel reducer', () => {
 			},
 		})
 		assert.equal(state.activeDetail?.annotations[0]?.status, 'applied')
+		// Out-of-order pending HTTP response must not regress applied WS state
+		state = reduceLiveWsEvent(state, {
+			type: 'annotation_updated',
+			meetingId: 'mtg-1',
+			annotation: {
+				id: 'ann-1',
+				meetingId: 'mtg-1',
+				scope: 'workspace',
+				targetId: 'summary',
+				quote: '双库',
+				note: '加 0600 说明',
+				status: 'pending',
+				createdAt: '2026-12-08T02:01:00.000Z',
+			},
+		})
+		assert.equal(state.activeDetail?.annotations[0]?.status, 'applied')
 
 		// Notes, Meeting Status & Plugin Run
 		state = reduceLiveWsEvent(state, {

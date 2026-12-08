@@ -1,0 +1,187 @@
+import { Button, Glass, Input } from 'glisse'
+import { ArrowUp, Check, X } from 'lucide-react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
+import type { AudioTrack } from '../../shared/types.ts'
+
+export interface Toast {
+	id: number
+	text: string
+}
+
+export function Toasts({ toasts }: { toasts: Toast[] }) {
+	return (
+		<div className="toasts" aria-live="polite">
+			{toasts.map((toast) => (
+				<Glass key={toast.id} variant="regular" className="toast">
+					<Check strokeWidth={2} />
+					<span>{toast.text}</span>
+				</Glass>
+			))}
+		</div>
+	)
+}
+
+export function Panel({
+	title,
+	meta,
+	actions,
+	children,
+	className,
+}: {
+	title?: ReactNode
+	meta?: ReactNode
+	actions?: ReactNode
+	children: ReactNode
+	className?: string
+}) {
+	return (
+		<Glass variant="regular" className={`panel ${className ?? ''}`}>
+			<div className="panel-inner" data-glisse-refraction="off">
+				{title ? (
+					<header className="panel-head">
+						<div className="panel-title">
+							<div className="panel-h">{title}</div>
+							{meta ? <span className="panel-meta">{meta}</span> : null}
+						</div>
+						{actions ? <div className="panel-actions">{actions}</div> : null}
+					</header>
+				) : null}
+				{children}
+			</div>
+		</Glass>
+	)
+}
+
+export function Chip({
+	children,
+	tone,
+}: {
+	children: ReactNode
+	tone?: 'accent' | 'rec' | 'ok' | 'warn' | 'mute'
+}) {
+	return <span className={`chip ${tone ?? ''}`}>{children}</span>
+}
+
+export function speakerTone(track: AudioTrack, speaker: string) {
+	if (track === 'mic') return 'me'
+	return speaker.includes('2') ? 'remote-b' : 'remote-a'
+}
+
+export function Meter({
+	active,
+	bars = 5,
+	label,
+}: {
+	active: boolean
+	bars?: number
+	label: string
+}) {
+	return (
+		<span className={`meter ${active ? 'on' : ''}`} role="img" aria-label={label}>
+			{Array.from({ length: bars }, (_, index) => (
+				<i
+					key={`${label}-${String(index)}`}
+					style={{ animationDelay: `${(index * 137) % 600}ms` }}
+				/>
+			))}
+		</span>
+	)
+}
+
+export interface ComposerTarget {
+	scope: 'transcript' | 'workspace' | 'notes'
+	targetId: string
+	quote: string
+	x: number
+	y: number
+}
+
+export function NoteComposer({
+	target,
+	onSubmit,
+	onCancel,
+}: {
+	target: ComposerTarget
+	onSubmit: (note: string) => void
+	onCancel: () => void
+}) {
+	const [note, setNote] = useState('')
+	const ref = useRef<HTMLDivElement>(null)
+	const placeholder =
+		target.scope === 'transcript'
+			? '例如：这里是 Magpie 不是 Magpy'
+			: '例如：根据这几点补一张流程图'
+
+	useEffect(() => {
+		ref.current?.querySelector('input')?.focus()
+		const onKey = (event: KeyboardEvent) => {
+			if (event.key === 'Escape') onCancel()
+		}
+		window.addEventListener('keydown', onKey)
+		return () => window.removeEventListener('keydown', onKey)
+	}, [onCancel])
+
+	const left = Math.min(Math.max(12, target.x - 170), window.innerWidth - 372)
+	const top = Math.min(target.y + 10, window.innerHeight - 170)
+
+	return (
+		<Glass ref={ref} variant="regular" className="composer" style={{ left, top }}>
+			<div className="composer-head">
+				<span>写 Note · AI 修改</span>
+				<Button size="sm" icon={<X />} aria-label="取消" onClick={onCancel} />
+			</div>
+			<blockquote className="composer-quote">{target.quote}</blockquote>
+			<form
+				className="composer-row"
+				onSubmit={(event) => {
+					event.preventDefault()
+					if (note.trim()) onSubmit(note.trim())
+				}}
+			>
+				<Input aria-label="批注" placeholder={placeholder} value={note} onValueChange={setNote} />
+				<Button
+					variant="filled"
+					icon={<ArrowUp />}
+					aria-label="提交批注"
+					type="submit"
+					disabled={!note.trim()}
+				/>
+			</form>
+		</Glass>
+	)
+}
+
+export function useSelectionComposer(defaultScope: ComposerTarget['scope']) {
+	const [target, setTarget] = useState<ComposerTarget | null>(null)
+	const onMouseUp = () => {
+		const selection = window.getSelection()
+		const quote = selection?.toString().trim()
+		if (!selection || !quote || selection.rangeCount === 0) return
+		const range = selection.getRangeAt(0)
+		const node = range.commonAncestorContainer
+		const element = node instanceof Element ? node : node.parentElement
+		const host = element?.closest<HTMLElement>('[data-target]')
+		if (!host?.dataset.target) return
+		const rect = range.getBoundingClientRect()
+		const [hostScope, targetId = 'summary'] = host.dataset.target.split(':')
+		setTarget({
+			scope:
+				hostScope === 'transcript' || hostScope === 'workspace' || hostScope === 'notes'
+					? hostScope
+					: defaultScope,
+			targetId,
+			quote: quote.length > 120 ? `${quote.slice(0, 120)}…` : quote,
+			x: rect.left + rect.width / 2,
+			y: rect.bottom,
+		})
+	}
+	const openFor = (next: Omit<ComposerTarget, 'x' | 'y'>, element: HTMLElement) => {
+		const rect = element.getBoundingClientRect()
+		setTarget({ ...next, x: rect.right - 160, y: rect.top + 28 })
+	}
+	const close = () => {
+		setTarget(null)
+		window.getSelection()?.removeAllRanges()
+	}
+	return { target, onMouseUp, openFor, close }
+}

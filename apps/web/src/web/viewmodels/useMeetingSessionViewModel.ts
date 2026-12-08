@@ -1,86 +1,401 @@
-import { useCallback, useEffect, useState } from 'react'
-import type { MeetingDetail, MeetingScene, MeetingSummary } from '../../shared/types.ts'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type {
+	AppSettings,
+	LiveWsEvent,
+	MeetingDetail,
+	MeetingScene,
+	MeetingSummary,
+	PluginManifest,
+	PluginRunRecord,
+	PluginScope,
+	PublicAppSettings,
+	RecordingMode,
+	TranslationSettings,
+	UserAnnotation,
+} from '../../shared/types.ts'
 import {
+	type AppViewTab,
 	createInitialSessionState,
 	hydrateMeetingDetail,
 	type MeetingSessionState,
+	reduceLiveWsEvent,
 } from './sessionState.ts'
+
+export interface CreateMeetingFormInput {
+	title: string
+	scene: MeetingScene
+	mode: RecordingMode
+	parentMeetingId?: string
+	agenda: string
+	translationEnabled: boolean
+}
 
 export function useMeetingSessionViewModel() {
 	const [state, setState] = useState<MeetingSessionState>(createInitialSessionState)
 	const [loading, setLoading] = useState(true)
-	const [creating, setCreating] = useState(false)
+	const [busyAction, setBusyAction] = useState(false)
 	const [error, setError] = useState<string | null>(null)
+	const wsRef = useRef<WebSocket | null>(null)
 
-	const refreshMeetings = useCallback(async () => {
+	const fetchMeetingDetail = useCallback(async (id: string, switchView?: AppViewTab) => {
+		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}`)
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { meeting: MeetingDetail }
+		setState((prev) => hydrateMeetingDetail(prev, data.meeting, switchView))
+		return data.meeting
+	}, [])
+
+	const bootstrap = useCallback(async () => {
 		try {
-			const res = await fetch('/api/meetings')
-			if (!res.ok) throw new Error(`HTTP ${res.status}`)
-			const data = (await res.json()) as { meetings: MeetingSummary[] }
+			const [liveRes, settingsRes, glossaryRes, pluginsRes, meetingsRes] = await Promise.all([
+				fetch('/api/live'),
+				fetch('/api/settings'),
+				fetch('/api/glossary'),
+				fetch('/api/plugins'),
+				fetch('/api/meetings'),
+			])
+
+			const liveData = liveRes.ok
+				? ((await liveRes.json()) as { helper?: { reachable?: boolean } })
+				: {}
+			const settingsData = settingsRes.ok
+				? ((await settingsRes.json()) as { settings: PublicAppSettings })
+				: null
+			const glossaryData = glossaryRes.ok
+				? ((await glossaryRes.json()) as { terms: string[] })
+				: { terms: [] }
+			const pluginsData = pluginsRes.ok
+				? ((await pluginsRes.json()) as {
+						plugins: Array<PluginManifest & { enabled: boolean }>
+						runs: PluginRunRecord[]
+					})
+				: { plugins: [], runs: [] }
+			const meetingsData = meetingsRes.ok
+				? ((await meetingsRes.json()) as { meetings: MeetingSummary[] })
+				: { meetings: [] }
+
+			const liveMtg = meetingsData.meetings.find(
+				(m) => m.status === 'live' || m.status === 'paused',
+			)
+			const targetId = liveMtg?.id ?? meetingsData.meetings[0]?.id ?? null
+
 			setState((prev) => ({
 				...prev,
-				meetings: data.meetings,
-				activeMeetingId: prev.activeMeetingId ?? data.meetings[0]?.id ?? null,
+				meetings: meetingsData.meetings,
+				settings: settingsData?.settings ?? prev.settings,
+				glossary: glossaryData.terms,
+				plugins: pluginsData.plugins,
+				pluginRuns: pluginsData.runs,
+				helperReachable: Boolean(liveData.helper?.reachable),
+				activeView: liveMtg ? 'live' : 'meetings',
 			}))
+
+			if (targetId) {
+				await fetchMeetingDetail(targetId, liveMtg ? 'live' : undefined)
+			}
 			setError(null)
 		} catch (err) {
-			setError(err instanceof Error ? err.message : 'Failed to load meetings')
+			setError(err instanceof Error ? err.message : '加载工作区失败')
 		} finally {
 			setLoading(false)
 		}
-	}, [])
+	}, [fetchMeetingDetail])
 
 	useEffect(() => {
-		void refreshMeetings()
-	}, [refreshMeetings])
+		void bootstrap()
+	}, [bootstrap])
 
-	const createMeeting = useCallback(async (title: string, scene: MeetingScene = '技术评审') => {
-		setCreating(true)
-		try {
-			const res = await fetch('/api/meetings', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ title, scene }),
-			})
-			if (!res.ok) throw new Error(`HTTP ${res.status}`)
-			const data = (await res.json()) as { meeting: MeetingDetail }
-			setState((prev) => hydrateMeetingDetail(prev, data.meeting, 'live'))
-			setError(null)
-		} catch (err) {
-			setError(err instanceof Error ? err.message : 'Failed to create meeting')
-		} finally {
-			setCreating(false)
+	useEffect(() => {
+		let disposed = false
+		let retryTimer: number | undefined
+
+		const connect = () => {
+			if (disposed) return
+			const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+			const ws = new WebSocket(`${proto}//${window.location.host}/api/ws`)
+			wsRef.current = ws
+
+			ws.onmessage = (ev) => {
+				try {
+					const parsed = JSON.parse(String(ev.data)) as LiveWsEvent
+					setState((prev) => reduceLiveWsEvent(prev, parsed))
+				} catch {
+					// Ignore malformed WS payloads
+				}
+			}
+
+			ws.onclose = () => {
+				if (!disposed) {
+					retryTimer = window.setTimeout(connect, 1500)
+				}
+			}
+		}
+
+		connect()
+		return () => {
+			disposed = true
+			if (retryTimer) window.clearTimeout(retryTimer)
+			wsRef.current?.close()
 		}
 	}, [])
 
-	const selectMeeting = useCallback((meetingId: string) => {
-		setState((prev) => ({ ...prev, activeMeetingId: meetingId }))
+	const setView = useCallback((view: AppViewTab) => {
+		setState((prev) => ({ ...prev, activeView: view }))
 	}, [])
 
-	const toggleTranslation = useCallback(() => {
-		setState((prev) => {
-			if (!prev.activeDetail) return prev
-			return {
-				...prev,
-				activeDetail: {
-					...prev.activeDetail,
-					translation: {
-						...prev.activeDetail.translation,
-						enabled: !prev.activeDetail.translation.enabled,
-					},
-				},
-			}
+	const selectMeeting = useCallback(
+		async (meetingId: string, switchView?: AppViewTab) => {
+			await fetchMeetingDetail(meetingId, switchView)
+		},
+		[fetchMeetingDetail],
+	)
+
+	const createAndStartMeeting = useCallback(async (input: CreateMeetingFormInput) => {
+		setBusyAction(true)
+		try {
+			const createRes = await fetch('/api/meetings', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					title: input.title.trim() || '未命名会议',
+					scene: input.scene,
+					mode: input.mode,
+					parentMeetingId: input.parentMeetingId || undefined,
+					agenda: input.agenda,
+					translation: { enabled: input.translationEnabled },
+				}),
+			})
+			if (!createRes.ok) throw new Error(`HTTP ${createRes.status}`)
+			const { meeting: created } = (await createRes.json()) as { meeting: MeetingDetail }
+
+			const startRes = await fetch(`/api/meetings/${encodeURIComponent(created.id)}/start`, {
+				method: 'POST',
+			})
+			if (!startRes.ok) throw new Error(`HTTP ${startRes.status}`)
+			const { meeting: started } = (await startRes.json()) as { meeting: MeetingDetail }
+			setState((prev) => hydrateMeetingDetail(prev, started, 'live'))
+			return started
+		} finally {
+			setBusyAction(false)
+		}
+	}, [])
+
+	const pauseOrResumeLive = useCallback(async (meetingId: string, currentStatus: string) => {
+		const action = currentStatus === 'paused' ? 'resume' : 'pause'
+		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/${action}`, {
+			method: 'POST',
 		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+		setState((prev) => hydrateMeetingDetail(prev, meeting))
+		return meeting
+	}, [])
+
+	const endLiveMeeting = useCallback(async (meetingId: string) => {
+		setBusyAction(true)
+		try {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/end`, {
+				method: 'POST',
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+			setState((prev) => hydrateMeetingDetail(prev, meeting, 'review'))
+			return meeting
+		} finally {
+			setBusyAction(false)
+		}
+	}, [])
+
+	const updateMeetingTranslation = useCallback(
+		async (meetingId: string, patch: Partial<TranslationSettings>) => {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/translation`, {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(patch),
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+			setState((prev) => hydrateMeetingDetail(prev, meeting))
+		},
+		[],
+	)
+
+	const toggleAction = useCallback(async (meetingId: string, actionId: string) => {
+		const res = await fetch(
+			`/api/meetings/${encodeURIComponent(meetingId)}/actions/${encodeURIComponent(actionId)}/toggle`,
+			{ method: 'POST' },
+		)
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+		setState((prev) => hydrateMeetingDetail(prev, meeting))
+	}, [])
+
+	const submitAnnotation = useCallback(
+		async (input: {
+			meetingId: string
+			scope: UserAnnotation['scope']
+			targetId: string
+			quote: string
+			note: string
+		}) => {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(input.meetingId)}/annotations`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					scope: input.scope,
+					targetId: input.targetId,
+					quote: input.quote,
+					note: input.note,
+				}),
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const { annotation } = (await res.json()) as { annotation: UserAnnotation }
+			setState((prev) =>
+				reduceLiveWsEvent(prev, {
+					type: 'annotation_updated',
+					meetingId: input.meetingId,
+					annotation,
+				}),
+			)
+			return annotation
+		},
+		[],
+	)
+
+	const askCopilot = useCallback(async (meetingId: string, question: string) => {
+		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/copilot`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ question }),
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { answer: string }
+		return data.answer
+	}, [])
+
+	const runPlugin = useCallback(
+		async (input: {
+			pluginId: string
+			commandId: string
+			scope: PluginScope
+			meetingIds: string[]
+			inputs?: Record<string, unknown>
+		}) => {
+			const res = await fetch(`/api/plugins/${encodeURIComponent(input.pluginId)}/run`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					commandId: input.commandId,
+					scope: input.scope,
+					meetingIds: input.meetingIds,
+					inputs: input.inputs,
+				}),
+			})
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as { error?: string }
+				throw new Error(errBody.error ?? `HTTP ${res.status}`)
+			}
+			const { run } = (await res.json()) as { run: PluginRunRecord }
+			setState((prev) => reduceLiveWsEvent(prev, { type: 'plugin_run', run }))
+			if (input.scope === 'meeting' && input.meetingIds[0]) {
+				await fetchMeetingDetail(input.meetingIds[0])
+			}
+			return run
+		},
+		[fetchMeetingDetail],
+	)
+
+	const saveSettings = useCallback(
+		async (patch: {
+			workspaceRootDir?: string
+			theme?: 'light' | 'dark'
+			llm?: Partial<AppSettings['llm']>
+			stt?: Partial<AppSettings['stt']>
+			translation?: Partial<AppSettings['translation']>
+			enabledPlugins?: string[]
+		}) => {
+			const res = await fetch('/api/settings', {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(patch),
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const data = (await res.json()) as { settings: PublicAppSettings }
+			const pluginsRes = await fetch('/api/plugins')
+			const pluginsData = pluginsRes.ok
+				? ((await pluginsRes.json()) as {
+						plugins: Array<PluginManifest & { enabled: boolean }>
+						runs: PluginRunRecord[]
+					})
+				: null
+			setState((prev) => ({
+				...prev,
+				settings: data.settings,
+				plugins: pluginsData?.plugins ?? prev.plugins,
+			}))
+			return data.settings
+		},
+		[],
+	)
+
+	const testConnection = useCallback(async (target: 'llm' | 'stt') => {
+		const res = await fetch('/api/settings/test', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ target }),
+		})
+		return (await res.json()) as { ok: boolean; latencyMs: number; message: string }
+	}, [])
+
+	const saveGlossary = useCallback(async (terms: string[]) => {
+		const res = await fetch('/api/glossary', {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ terms }),
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { terms: string[] }
+		setState((prev) => ({ ...prev, glossary: data.terms }))
+		return data.terms
+	}, [])
+
+	const rebuildIndex = useCallback(async () => {
+		const res = await fetch('/api/workspace/rebuild', { method: 'POST' })
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const out = (await res.json()) as { rebuiltMeetings: number }
+		await bootstrap()
+		return out
+	}, [bootstrap])
+
+	const revealArtifact = useCallback(async (relPath: string) => {
+		const res = await fetch('/api/artifacts/reveal', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ path: relPath }),
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		return (await res.json()) as { ok: boolean; fullPath: string }
 	}, [])
 
 	return {
 		state,
 		loading,
-		creating,
+		busyAction,
 		error,
-		refreshMeetings,
-		createMeeting,
+		setView,
 		selectMeeting,
-		toggleTranslation,
+		createAndStartMeeting,
+		pauseOrResumeLive,
+		endLiveMeeting,
+		updateMeetingTranslation,
+		toggleAction,
+		submitAnnotation,
+		askCopilot,
+		runPlugin,
+		saveSettings,
+		testConnection,
+		saveGlossary,
+		rebuildIndex,
+		revealArtifact,
 	}
 }

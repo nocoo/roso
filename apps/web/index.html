@@ -1,24 +1,9 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 	<head>
 		<meta charset="UTF-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
 		<title>Rosō · Personal Meeting Workspace</title>
-		<script>
-			(() => {
-				let stored = null;
-				try {
-					stored = window.localStorage.getItem('theme');
-				} catch {
-					// Ignore storage errors
-				}
-				const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-				const isDark = stored === 'dark' || (stored !== 'light' && prefersDark);
-				document.documentElement.classList.toggle('dark', isDark);
-				document.documentElement.classList.toggle('light', !isDark);
-				document.documentElement.dataset.mode = isDark ? 'dark' : 'light';
-			})();
-		</script>
 	</head>
 	<body>
 		<div id="root"></div>

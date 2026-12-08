@@ -24,7 +24,7 @@
 	},
 	"overrides": [
 		{
-			"includes": ["docs/design/**/*.css"],
+			"includes": ["docs/design/**/*.css", "apps/web/src/web/**/*.css"],
 			"linter": {
 				"rules": {
 					"style": {

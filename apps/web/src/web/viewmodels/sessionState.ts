@@ -208,8 +208,13 @@ export function reduceLiveWsEvent(
 		}
 		case 'annotation_updated': {
 			if (state.activeDetail?.id !== event.meetingId) return state
+			const rank = { pending: 0, revising: 1, applied: 2 } as const
 			const list = state.activeDetail.annotations
 			const idx = list.findIndex((a) => a.id === event.annotation.id)
+			const existing = idx >= 0 ? list[idx] : undefined
+			if (existing && rank[existing.status] > rank[event.annotation.status]) {
+				return state
+			}
 			const nextAnnotations =
 				idx >= 0
 					? list.map((a, i) => (i === idx ? event.annotation : a))
