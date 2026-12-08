@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium } from '@playwright/test'
+import { DEFAULT_MAGPIE_PROVIDERS_PATH } from '../src/server/appSettings.ts'
 import { createDaemon } from '../src/server/index.ts'
 import { MockLlmProvider, MockSttProvider } from '../src/server/providers.ts'
 import type { MeetingDetail, PluginRunRecord } from '../src/shared/types.ts'
@@ -150,10 +151,14 @@ async function main() {
 		staticDir,
 		...(useMock
 			? {
+					magpieProvidersPath: null,
 					sttProvider: new MockSttProvider(),
 					llmProvider: new MockLlmProvider(),
 				}
-			: {}),
+			: {
+					magpieProvidersPath:
+						process.env.MAGPIE_PROVIDERS_PATH?.trim() || DEFAULT_MAGPIE_PROVIDERS_PATH,
+				}),
 	})
 
 	daemon.server.listen(0, '127.0.0.1')

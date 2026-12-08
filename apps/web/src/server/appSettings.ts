@@ -8,6 +8,7 @@ const DEFAULT_ENABLED_PLUGINS = ['pptx-deck', 'weekly-report']
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
 const DEFAULT_GEMINI_STREAMING_MODEL = 'gemini-3.5-transcribe-live'
 const DEFAULT_GEMINI_BATCH_MODEL = 'gemini-3.5-transcribe'
+export const DEFAULT_MAGPIE_PROVIDERS_PATH = join(homedir(), '.config', 'magpie', 'providers.json')
 
 interface MagpieProviderEntry {
 	id?: string
@@ -22,9 +23,7 @@ export function resolveMagpieGeminiApiKey(
 ): string {
 	if (providersPath === null || env.ROSO_AI_MOCK === '1') return ''
 	const targetPath =
-		providersPath ??
-		env.MAGPIE_PROVIDERS_PATH?.trim() ??
-		join(homedir(), '.config', 'magpie', 'providers.json')
+		providersPath ?? env.MAGPIE_PROVIDERS_PATH?.trim() ?? DEFAULT_MAGPIE_PROVIDERS_PATH
 	if (!targetPath || !existsSync(targetPath)) return ''
 
 	try {

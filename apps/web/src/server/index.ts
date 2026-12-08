@@ -257,7 +257,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			? options.magpieProvidersPath
 			: options.useGlobalAppDb
 				? undefined
-				: null
+				: process.env.MAGPIE_PROVIDERS_PATH?.trim() || null
 
 	const settings = new AppSettingsStore(resolvedAppDb, process.env, magpieProvidersPath)
 	if (options.workspaceDir) {
