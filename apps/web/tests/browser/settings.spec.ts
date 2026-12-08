@@ -1,0 +1,106 @@
+import { expect, seedCompletedMeeting, test, waitForBoot } from './support.ts'
+
+test.describe('Settings persistence, dedicated translation LLM, connection tests, glossary, and plugins', () => {
+	test('verifies defaults, persists main & translation LLM settings, probes all connections, and handles API key masking', async ({
+		page,
+	}) => {
+		await waitForBoot(page)
+		await page.getByRole('button', { name: '设置' }).click()
+
+		// Verify TOC renders all sections
+		await expect(page.getByRole('link', { name: '语言模型' })).toBeVisible()
+		await expect(page.getByRole('link', { name: '翻译' })).toBeVisible()
+
+		// Verify main LLM defaults & dedicated translation LLM defaults (Magpie group/coding low)
+		await expect(page.getByLabel('Base URL', { exact: true })).toHaveValue(
+			'http://127.0.0.1:3425/v1',
+		)
+		await expect(page.getByLabel('模型', { exact: true })).toHaveValue('group/workflow')
+		await expect(page.getByLabel('翻译模型 Base URL', { exact: true })).toHaveValue(
+			'http://127.0.0.1:3425/v1',
+		)
+		await expect(page.getByLabel('翻译模型', { exact: true })).toHaveValue('group/coding')
+		await expect(
+			page.getByRole('radiogroup', { name: '翻译推理强度' }).getByRole('radio', { name: '低' }),
+		).toBeChecked()
+
+		// Test API key replace & cancel toggle on translation LLM without exposing plaintext
+		const transSection = page.locator('#set-translation')
+		await transSection.getByRole('button', { name: '替换' }).click()
+		await expect(transSection.getByLabel('翻译网关凭证')).toBeVisible()
+		await transSection.getByRole('button', { name: '取消' }).click()
+		await expect(transSection.getByText('已保存 · ••••••••')).toBeVisible()
+
+		// Probe connections for Main LLM, STT, and dedicated Translation LLM
+		await page.locator('#set-llm').getByRole('button', { name: '测试连接' }).click()
+		await expect(page.locator('#set-llm').getByRole('button', { name: '连接正常' })).toBeVisible()
+
+		await page.locator('#set-stt').getByRole('button', { name: '测试连接' }).click()
+		await expect(page.locator('#set-stt').getByRole('button', { name: '连接正常' })).toBeVisible()
+
+		await transSection.getByRole('button', { name: '测试连接' }).click()
+		await expect(transSection.getByRole('button', { name: '连接正常' })).toBeVisible()
+
+		// Modify translation model, reasoning effort, default translation switch, and save
+		await page.getByLabel('翻译模型', { exact: true }).fill('group/coding-fast')
+		await page
+			.getByRole('radiogroup', { name: '翻译推理强度' })
+			.getByRole('radio', { name: '中' })
+			.click()
+		await page.getByRole('switch', { name: '默认开启翻译' }).click()
+
+		await page.getByRole('button', { name: '保存' }).click()
+		await expect(page.getByText('设置已写入 app.sqlite')).toBeVisible()
+
+		// Reload page and confirm persistence
+		await page.reload()
+		await expect(page.getByText('Daemon 运行中')).toBeVisible()
+		await page.getByRole('button', { name: '设置' }).click()
+		await expect(page.getByLabel('翻译模型', { exact: true })).toHaveValue('group/coding-fast')
+		await expect(
+			page.getByRole('radiogroup', { name: '翻译推理强度' }).getByRole('radio', { name: '中' }),
+		).toBeChecked()
+		await expect(page.getByRole('switch', { name: '默认开启翻译' })).toBeChecked()
+	})
+
+	test('manages glossary hotwords, toggles plugins, rebuilds FTS5 index, and persists appearance theme', async ({
+		page,
+		isolatedServer,
+	}) => {
+		await seedCompletedMeeting(isolatedServer.origin, { finalTitle: '索引重建验证会议' })
+
+		await waitForBoot(page)
+		await page.getByRole('button', { name: '设置' }).click()
+
+		// Rebuild FTS5 index from Markdown
+		await page.getByRole('button', { name: '从文件重建' }).click()
+		await expect(page.getByText('已从 Markdown 重建 1 场会议索引')).toBeVisible()
+
+		// Add & dismiss glossary term
+		await page.getByLabel('新热词').fill('ScreenCaptureKit2')
+		await page.getByRole('button', { name: '添加热词' }).click()
+		await expect(page.getByRole('button', { name: '移除热词 ScreenCaptureKit2' })).toBeVisible()
+
+		await page.reload()
+		await expect(page.getByText('Daemon 运行中')).toBeVisible()
+		await page.getByRole('button', { name: '设置' }).click()
+		await page.getByRole('button', { name: '移除热词 ScreenCaptureKit2' }).click()
+		await expect(page.getByText('已移除热词「ScreenCaptureKit2」')).toBeVisible()
+		await expect(page.getByRole('button', { name: '移除热词 ScreenCaptureKit2' })).toBeHidden()
+
+		// Toggle plugin switch off and back on
+		const pluginSwitch = page.locator('#set-plugins [role="switch"]').first()
+		await expect(pluginSwitch).toBeChecked()
+		await pluginSwitch.click()
+		await expect(pluginSwitch).not.toBeChecked()
+		await pluginSwitch.click()
+		await expect(pluginSwitch).toBeChecked()
+
+		// Toggle Appearance theme in Settings
+		const appearance = page.locator('#set-appearance')
+		await appearance.getByRole('radio', { name: '深色' }).click()
+		await expect(page.locator('html')).toHaveClass(/dark/)
+		await appearance.getByRole('radio', { name: '浅色' }).click()
+		await expect(page.locator('html')).not.toHaveClass(/dark/)
+	})
+})

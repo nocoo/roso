@@ -1,0 +1,110 @@
+import { expect, seedCompletedMeeting, test, waitForBoot } from './support.ts'
+
+test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
+	test('renders empty states across views, toggles sidebar collapse, and switches themes', async ({
+		page,
+	}) => {
+		await waitForBoot(page)
+
+		// Empty Meetings library
+		await expect(page.getByText('还没有会议记录')).toBeVisible()
+		await expect(page.getByRole('button', { name: '批量选择' })).toBeHidden()
+
+		// Empty Live view
+		await page.getByRole('button', { name: '实时会议' }).click()
+		await expect(page.getByText('当前没有进行中的会议')).toBeVisible()
+
+		// Empty Review view
+		await page.getByRole('button', { name: '会后复盘' }).click()
+		await expect(page.getByText('尚未选择要复盘的会议')).toBeVisible()
+
+		// Empty Tags view
+		await page.getByRole('button', { name: '标签管理' }).click()
+		await expect(page.getByText('还没有任何标签')).toBeVisible()
+
+		// Settings view reachable
+		await page.getByRole('button', { name: '设置' }).click()
+		await expect(page.getByRole('heading', { name: '工作区' })).toBeVisible()
+
+		// Sidebar collapse & expand
+		await page.getByRole('button', { name: '收起侧栏' }).click()
+		await expect(page.getByRole('button', { name: '展开侧栏' })).toBeVisible()
+		await page.getByRole('button', { name: '展开侧栏' }).click()
+		await expect(page.getByRole('button', { name: '收起侧栏' })).toBeVisible()
+
+		// Header ThemeToggle cycles theme and updates <html>.dark
+		const themeBtn = page.getByRole('button', { name: /切换/ }).first()
+		const initialDark = await page.locator('html').evaluate((el) => el.classList.contains('dark'))
+		await themeBtn.click()
+		// Click up to 3 times until dark class flips (light -> dark -> system)
+		let flipped = false
+		for (let i = 0; i < 3; i++) {
+			const nowDark = await page.locator('html').evaluate((el) => el.classList.contains('dark'))
+			if (nowDark !== initialDark) {
+				flipped = true
+				break
+			}
+			await themeBtn.click()
+		}
+		expect(flipped).toBe(true)
+	})
+
+	test('searches meetings via CommandPalette FTS5, filters library, handles no-match state, and jumps directly', async ({
+		page,
+		isolatedServer,
+	}) => {
+		await seedCompletedMeeting(isolatedServer.origin, {
+			title: '数据库架构评审',
+			finalTitle: 'SQLite 双库存储架构定稿',
+			agenda: '确认 app.sqlite 权限隔离',
+		})
+		await seedCompletedMeeting(isolatedServer.origin, {
+			title: '季度产品路线图',
+			finalTitle: 'Q4 桌面端路线图评审',
+			scene: '周会',
+			mode: 'mic',
+		})
+
+		await waitForBoot(page)
+		await expect(page.getByText('SQLite 双库存储架构定稿').first()).toBeVisible()
+		await expect(page.getByText('Q4 桌面端路线图评审').first()).toBeVisible()
+
+		// Open CommandPalette from top-left SidebarSearch button
+		await page.getByRole('button', { name: /搜索会议/ }).click()
+		const searchInput = page.getByPlaceholder('搜索会议标题、摘要、逐字稿或跳转页面…')
+		await expect(searchInput).toBeVisible()
+
+		// Apply filter to Meetings library with a keyword unique to meeting 2
+		await searchInput.fill('路线图')
+		await page.getByText('在会议库中筛选「路线图」').click()
+		await expect(page.getByText('搜索：路线图')).toBeVisible()
+		await expect(
+			page.locator('.roso-meeting-row', { hasText: 'Q4 桌面端路线图评审' }),
+		).toBeVisible()
+		await expect(
+			page.locator('.roso-meeting-row', { hasText: 'SQLite 双库存储架构定稿' }),
+		).toHaveCount(0)
+
+		// Clear filter restores full list
+		await page.getByRole('button', { name: '清除筛选' }).click()
+		await expect(
+			page.locator('.roso-meeting-row', { hasText: 'SQLite 双库存储架构定稿' }),
+		).toBeVisible()
+
+		// Open via keyboard shortcut (Meta+K / Control+K) and test zero-match empty state
+		await page.keyboard.press(process.platform === 'darwin' ? 'Meta+k' : 'Control+k')
+		await expect(searchInput).toBeVisible()
+		await searchInput.fill('不存在的关键词XYZ')
+		await page.getByText('在会议库中筛选「不存在的关键词XYZ」').click()
+		await expect(page.getByText('没有匹配「不存在的关键词XYZ」的会议')).toBeVisible()
+		await page.getByRole('button', { name: '清除筛选' }).first().click()
+		await expect(page.getByText('SQLite 双库存储架构定稿').first()).toBeVisible()
+
+		// Direct jump to Review from CommandPalette search result
+		await page.getByRole('button', { name: /搜索会议/ }).click()
+		await searchInput.fill('路线图')
+		await page.getByRole('option', { name: /Q4 桌面端路线图评审/ }).click()
+		await expect(page.getByText(/notes\.md · 终版/)).toBeVisible()
+		await expect(page.getByText('Q4 桌面端路线图评审').first()).toBeVisible()
+	})
+})

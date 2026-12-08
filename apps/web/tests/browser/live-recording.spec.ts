@@ -1,0 +1,121 @@
+import { expect, test, waitForBoot } from './support.ts'
+
+test.describe('Live meeting recording, parallel translation, annotations, entities, and Copilot', () => {
+	test('starts with default timestamp title, cancels end dialog, and discards recording cleanly', async ({
+		page,
+	}) => {
+		await waitForBoot(page)
+
+		await page.getByRole('button', { name: '新建会议' }).first().click()
+		await page.getByRole('button', { name: '开始录制' }).click()
+		await expect(page.getByText(/\d{4}-\d{2}-\d{2} \d{2}:\d{2} 会议/).first()).toBeVisible()
+
+		// Open end dialog and cancel back to live meeting
+		await page.getByRole('button', { name: '结束', exact: true }).click()
+		await page.getByRole('button', { name: '继续开会' }).click()
+		await expect(page.getByText('Live Workspace')).toBeVisible()
+
+		// Re-open and discard recording
+		await page.getByRole('button', { name: '结束', exact: true }).click()
+		await page.getByRole('button', { name: '放弃录制' }).click()
+		await expect(page.getByText('已放弃本次录制，未保存音频与纪要')).toBeVisible()
+		await expect(page.getByText('还没有会议记录')).toBeVisible()
+	})
+
+	test('streams live transcript, highlights glossary, pauses/resumes, toggles live translation & language, and toggles workspace action', async ({
+		page,
+	}) => {
+		await waitForBoot(page)
+
+		await page.getByRole('button', { name: '新建会议' }).first().click()
+		await page.getByRole('button', { name: '开始录制' }).click()
+
+		// Wait for live turns, glossary highlight, auto-updated title, and workspace timeline
+		await expect(page.getByText('录制中').first()).toBeVisible()
+		await expect(page.getByText(/app\.sqlite/).first()).toBeVisible({ timeout: 10_000 })
+		await expect(page.locator('mark.roso-term').first()).toBeVisible({ timeout: 10_000 })
+		await expect(page.getByText('SQLite 双库与 MAI 双擎评审').first()).toBeVisible({
+			timeout: 10_000,
+		})
+		await expect(page.getByText('核心议题梳理')).toBeVisible({ timeout: 10_000 })
+
+		// Toggle Action Item inside Live Workspace executive summary
+		const firstActionCheckbox = page.locator('.roso-workspace-doc [role="checkbox"]').first()
+		await expect(firstActionCheckbox).toBeVisible()
+		const beforeChecked = await firstActionCheckbox.getAttribute('aria-checked')
+		await firstActionCheckbox.click()
+		await expect(firstActionCheckbox).toHaveAttribute(
+			'aria-checked',
+			beforeChecked === 'true' ? 'false' : 'true',
+		)
+
+		// Toggle real-time translation ON, verify target language selector & translated text, switch language, toggle OFF
+		const trToggle = page.getByRole('button', { name: '实时翻译' })
+		await expect(trToggle).toHaveAttribute('aria-pressed', 'false')
+		await trToggle.click()
+		await expect(trToggle).toHaveAttribute('aria-pressed', 'true')
+		await expect(trToggle).toContainText('翻译中')
+
+		const langTrigger = page.getByRole('combobox', { name: '目标语言' })
+		await expect(langTrigger).toBeVisible()
+		await langTrigger.click()
+		await page.getByRole('option', { name: 'English' }).click()
+		await expect(page.locator('.roso-translation').first()).toBeVisible({ timeout: 10_000 })
+
+		await trToggle.click()
+		await expect(trToggle).toHaveAttribute('aria-pressed', 'false')
+		await expect(page.locator('.roso-translation')).toHaveCount(0)
+
+		// Pause & Resume recording
+		await page.getByRole('button', { name: '暂停' }).click()
+		await expect(page.getByText('已暂停').first()).toBeVisible()
+		await expect(page.getByText(/音频推流已挂起/)).toBeVisible()
+		await page.getByRole('button', { name: '继续' }).click()
+		await expect(page.getByText('录制中').first()).toBeVisible()
+
+		// Cleanly discard
+		await page.getByRole('button', { name: '结束', exact: true }).click()
+		await page.getByRole('button', { name: '放弃录制' }).click()
+	})
+
+	test('applies selection notes, propagates entity renames across transcript, and pushes Copilot answer to timeline', async ({
+		page,
+	}) => {
+		await waitForBoot(page)
+
+		await page.getByRole('button', { name: '新建会议' }).first().click()
+		await page.getByRole('button', { name: '开始录制' }).click()
+		await expect(page.getByText('核心议题梳理')).toBeVisible({ timeout: 10_000 })
+
+		// 1. Submit transcript term correction note
+		await page.getByRole('button', { name: '写第一条批注' }).click()
+		await page.getByRole('textbox', { name: '批注' }).fill('是 RosoVault 不是 roso.sqlite')
+		await page.getByRole('button', { name: '提交批注' }).click()
+		await expect(page.getByText('已应用').first()).toBeVisible({ timeout: 10_000 })
+
+		// 2. Annotate entity chip to rename speaker and verify propagation
+		await expect(page.getByRole('heading', { name: '人物与名称' })).toBeVisible()
+		await page.locator('.entity-chip', { hasText: '远端-1' }).click()
+		await page.getByRole('textbox', { name: '批注' }).fill('改名为刘伟，关联为远端-1，负责 OMTS')
+		await page.getByRole('button', { name: '提交批注' }).click()
+		await expect(page.locator('.entity-chip', { hasText: '刘伟' })).toBeVisible({ timeout: 10_000 })
+		await expect(page.getByText('远端-1 (刘伟)').first()).toBeVisible({ timeout: 10_000 })
+
+		// 3. Read-only Copilot quick prompt + custom question + push answer into timeline
+		await page.getByRole('radio', { name: 'Copilot' }).click()
+		await page.getByRole('button', { name: '当前已经达成了哪些核心结论？' }).click()
+		await expect(page.getByRole('button', { name: '加入时间线' }).first()).toBeVisible({
+			timeout: 10_000,
+		})
+		await page.getByLabel('提问').fill('配置保存在哪里？')
+		await page.getByRole('button', { name: '发送' }).click()
+		await expect(page.getByText(/app\.sqlite/).last()).toBeVisible({ timeout: 10_000 })
+
+		await page.getByRole('button', { name: '加入时间线' }).last().click()
+		await expect(page.getByText('已交给 AI 写入时间线')).toBeVisible()
+
+		// Cleanly discard
+		await page.getByRole('button', { name: '结束', exact: true }).click()
+		await page.getByRole('button', { name: '放弃录制' }).click()
+	})
+})

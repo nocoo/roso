@@ -48,8 +48,12 @@ describe('roso CLI', () => {
 		const settings = await runCli(['settings', 'show'], url)
 		assert.equal(settings.code, 0)
 		assert.match(settings.stdout, /"group\/workflow"/)
+		assert.match(settings.stdout, /"group\/coding"/)
 
-		const created = await runCli(['meetings', 'create', 'CLI Review', '--mode', 'dual'], url)
+		const created = await runCli(
+			['meetings', 'create', 'CLI Review', '--scene', '周会', '--mode', 'dual'],
+			url,
+		)
 		assert.equal(created.code, 0)
 		const createdJson = JSON.parse(created.stdout) as { meeting: { id: string } }
 		const id = createdJson.meeting.id
@@ -57,8 +61,22 @@ describe('roso CLI', () => {
 		const started = await runCli(['meetings', 'start', id], url)
 		assert.equal(started.code, 0)
 
+		const paused = await runCli(['meetings', 'pause', id], url)
+		assert.equal(paused.code, 0)
+		assert.match(paused.stdout, /"status":"paused"/)
+
+		const resumed = await runCli(['meetings', 'resume', id], url)
+		assert.equal(resumed.code, 0)
+		assert.match(resumed.stdout, /"status":"live"/)
+
 		const ended = await runCli(['meetings', 'end', id], url)
 		assert.equal(ended.code, 0)
+
+		const created2 = await runCli(['meetings', 'create', 'CLI Second', '--mode', 'mic'], url)
+		assert.equal(created2.code, 0)
+		const id2 = (JSON.parse(created2.stdout) as { meeting: { id: string } }).meeting.id
+		await runCli(['meetings', 'start', id2], url)
+		await runCli(['meetings', 'end', id2], url)
 
 		const shown = await runCli(['meetings', 'show', id], url)
 		assert.equal(shown.code, 0)
@@ -76,9 +94,20 @@ describe('roso CLI', () => {
 		assert.equal(ran.code, 0)
 		assert.match(ran.stdout, /"status":"succeeded"/)
 
+		const workspaceRun = await runCli(
+			['plugins', 'run', 'weekly-report', 'weekly-digest', `${id},${id2}`],
+			url,
+		)
+		assert.equal(workspaceRun.code, 0)
+		assert.match(workspaceRun.stdout, /"status":"succeeded"/)
+
 		const rebuild = await runCli(['workspace', 'rebuild'], url)
 		assert.equal(rebuild.code, 0)
-		assert.match(rebuild.stdout, /"rebuiltMeetings":1/)
+		assert.match(rebuild.stdout, /"rebuiltMeetings":2/)
+
+		const missingShow = await runCli(['meetings', 'show', 'nonexistent-id'], url)
+		assert.equal(missingShow.code, 1)
+		assert.match(missingShow.stdout, /Daemon error: HTTP 404/)
 
 		const unknown = await runCli(['bogus'], url)
 		assert.equal(unknown.code, 1)

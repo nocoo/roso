@@ -313,4 +313,254 @@ describe('Daemon HTTP & WS contract', () => {
 		assert.ok(wsEvents.some((e) => e.type === 'transcript_committed'))
 		assert.ok(wsEvents.some((e) => e.type === 'plugin_run'))
 	})
+
+	it('covers pause/resume, live translation, action toggling, plugin enablement, workspace switching, reveal, and error contracts', async () => {
+		const workspaceDir = mkdtempSync(join(tmpdir(), 'roso-daemon-edge-'))
+		const altWorkspaceDir = mkdtempSync(join(tmpdir(), 'roso-daemon-alt-'))
+		const daemon = createDaemon({
+			workspaceDir,
+			sttProvider: new MockSttProvider(),
+			llmProvider: new MockLlmProvider(),
+			translationLlmProvider: new MockLlmProvider(),
+			helperHttpUrl: 'http://127.0.0.1:1',
+			helperWsUrl: 'ws://127.0.0.1:1',
+		})
+		daemon.server.listen(0, '127.0.0.1')
+		await once(daemon.server, 'listening')
+
+		cleanupTasks.push(async () => {
+			await daemon.close()
+			rmSync(workspaceDir, { recursive: true, force: true })
+			rmSync(altWorkspaceDir, { recursive: true, force: true })
+		})
+
+		const addr = daemon.server.address()
+		assert.ok(addr && typeof addr !== 'string')
+		const baseUrl = `http://127.0.0.1:${addr.port}`
+
+		// Invalid WS upgrade path returns 404
+		await assert.rejects(
+			() =>
+				new Promise<void>((resolveWs, rejectWs) => {
+					const badWs = new WebSocket(`ws://127.0.0.1:${addr.port}/api/unknown-ws`)
+					badWs.on('open', () => resolveWs())
+					badWs.on('error', (err) => rejectWs(err))
+				}),
+		)
+
+		// STT probe endpoint
+		const probeStt = await fetch(`${baseUrl}/api/settings/test`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ target: 'stt' }),
+		})
+		assert.equal(probeStt.status, 200)
+		assert.equal(((await probeStt.json()) as { ok: boolean }).ok, true)
+
+		// GET tags / series / glossary
+		assert.equal((await fetch(`${baseUrl}/api/tags`)).status, 200)
+		assert.equal((await fetch(`${baseUrl}/api/series`)).status, 200)
+		assert.equal((await fetch(`${baseUrl}/api/glossary`)).status, 200)
+
+		// Create 2 meetings, exercise pause/resume, translation toggle, action toggle, and cross-meeting plugins
+		const m1Res = await fetch(`${baseUrl}/api/meetings`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ title: 'Pause & Translate Sync', scene: '周会', mode: 'dual' }),
+		})
+		assert.equal(m1Res.status, 201)
+		const { meeting: m1 } = (await m1Res.json()) as { meeting: { id: string } }
+
+		assert.equal(
+			(await fetch(`${baseUrl}/api/meetings/${m1.id}/start`, { method: 'POST' })).status,
+			200,
+		)
+		const pcmB64 = buildToneBase64(1600)
+		for (let i = 0; i < 4; i++) {
+			await fetch(`${baseUrl}/api/meetings/${m1.id}/ingest-pcm`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ track: 'remote', pcmBase64: pcmB64 }),
+			})
+		}
+
+		// Translation update + invalid translation patch
+		const trRes = await fetch(`${baseUrl}/api/meetings/${m1.id}/translation`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ enabled: true, targetLang: 'en', scope: 'all' }),
+		})
+		assert.equal(trRes.status, 200)
+		const badTrRes = await fetch(`${baseUrl}/api/meetings/${m1.id}/translation`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ targetLang: 'fr' }),
+		})
+		assert.equal(badTrRes.status, 400)
+
+		// Pause -> Resume -> End
+		const pauseRes = await fetch(`${baseUrl}/api/meetings/${m1.id}/pause`, { method: 'POST' })
+		assert.equal(pauseRes.status, 200)
+		assert.equal(
+			((await pauseRes.json()) as { meeting: { status: string } }).meeting.status,
+			'paused',
+		)
+		const resumeRes = await fetch(`${baseUrl}/api/meetings/${m1.id}/resume`, { method: 'POST' })
+		assert.equal(resumeRes.status, 200)
+		assert.equal(
+			((await resumeRes.json()) as { meeting: { status: string } }).meeting.status,
+			'live',
+		)
+		const end1 = await fetch(`${baseUrl}/api/meetings/${m1.id}/end`, { method: 'POST' })
+		assert.equal(end1.status, 200)
+		const ended1 = (await end1.json()) as {
+			meeting: { id: string; notes: { actions: Array<{ id: string; done: boolean }> } }
+		}
+		const firstAction = ended1.meeting.notes.actions[0]
+		assert.ok(firstAction)
+		const toggleRes = await fetch(
+			`${baseUrl}/api/meetings/${m1.id}/actions/${encodeURIComponent(firstAction.id)}/toggle`,
+			{ method: 'POST' },
+		)
+		assert.equal(toggleRes.status, 200)
+		const toggledDetail = (await toggleRes.json()) as {
+			meeting: { notes: { actions: Array<{ id: string; done: boolean }> } }
+		}
+		assert.equal(toggledDetail.meeting.notes.actions[0]?.done, !firstAction.done)
+
+		// Second completed meeting for workspace-scope cross-meeting plugins
+		const m2Res = await fetch(`${baseUrl}/api/meetings`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ title: 'Follow-up Sync', scene: '1v1', mode: 'mic' }),
+		})
+		const { meeting: m2 } = (await m2Res.json()) as { meeting: { id: string } }
+		await fetch(`${baseUrl}/api/meetings/${m2.id}/start`, { method: 'POST' })
+		await fetch(`${baseUrl}/api/meetings/${m2.id}/ingest-pcm`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ track: 'mic', pcmBase64: pcmB64 }),
+		})
+		await fetch(`${baseUrl}/api/meetings/${m2.id}/end`, { method: 'POST' })
+
+		// Cross-meeting workspace plugins: weekly-report & pptx-deck
+		const digestRes = await fetch(`${baseUrl}/api/plugins/weekly-report/run`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				commandId: 'weekly-digest',
+				scope: 'workspace',
+				meetingIds: [m1.id, m2.id],
+			}),
+		})
+		assert.equal(digestRes.status, 200)
+		const digestRun = ((await digestRes.json()) as { run: PluginRunRecord }).run
+		assert.equal(digestRun.status, 'succeeded')
+		const digestFile = digestRun.results.find((r) => r.kind === 'file')
+		assert.ok(digestFile && digestFile.kind === 'file')
+
+		const multiPptxRes = await fetch(`${baseUrl}/api/plugins/pptx-deck/run`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				commandId: 'generate-multi-pptx',
+				scope: 'workspace',
+				meetingIds: [m1.id, m2.id],
+				inputs: { deckTitle: '双会复盘', maxSlides: 6 },
+			}),
+		})
+		assert.equal(multiPptxRes.status, 200)
+		assert.equal(((await multiPptxRes.json()) as { run: PluginRunRecord }).run.status, 'succeeded')
+
+		// Reveal valid artifact, missing artifact (404), and traversal (403)
+		const revealOk = await fetch(`${baseUrl}/api/artifacts/reveal`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ path: digestFile.artifactRelPath }),
+		})
+		assert.equal(revealOk.status, 200)
+		const revealMissing = await fetch(`${baseUrl}/api/artifacts/reveal`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ path: 'missing-artifact.md' }),
+		})
+		assert.equal(revealMissing.status, 404)
+		const revealTrav = await fetch(`${baseUrl}/api/artifacts/reveal`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ path: '../../etc/passwd' }),
+		})
+		assert.equal(revealTrav.status, 403)
+
+		// Disabling plugin blocks execution with 403
+		await fetch(`${baseUrl}/api/settings`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ enabledPlugins: ['pptx-deck'] }),
+		})
+		const disabledRun = await fetch(`${baseUrl}/api/plugins/weekly-report/run`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				commandId: 'weekly-digest',
+				scope: 'workspace',
+				meetingIds: [m1.id],
+			}),
+		})
+		assert.equal(disabledRun.status, 403)
+
+		// Validation & 404 contracts
+		assert.equal(
+			(
+				await fetch(`${baseUrl}/api/meetings/${m1.id}/copilot`, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ question: '   ' }),
+				})
+			).status,
+			400,
+		)
+		assert.equal(
+			(
+				await fetch(`${baseUrl}/api/meetings/${m1.id}/annotations`, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ scope: 'invalid', targetId: '', note: '' }),
+				})
+			).status,
+			400,
+		)
+		assert.equal(
+			(
+				await fetch(`${baseUrl}/api/meetings/${m1.id}/ingest-pcm`, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ track: 'bad', pcmBase64: '' }),
+				})
+			).status,
+			400,
+		)
+		assert.equal((await fetch(`${baseUrl}/api/meetings/nonexistent`)).status, 404)
+		assert.equal((await fetch(`${baseUrl}/api/meetings/nonexistent/audio/mic`)).status, 404)
+		assert.equal((await fetch(`${baseUrl}/api/artifacts/download`)).status, 400)
+		assert.equal((await fetch(`${baseUrl}/api/artifacts/download?path=nope.pptx`)).status, 404)
+		assert.equal((await fetch(`${baseUrl}/api/unknown-route`)).status, 404)
+
+		// Rebuild workspace index
+		const rebuildRes = await fetch(`${baseUrl}/api/workspace/rebuild`, { method: 'POST' })
+		assert.equal(rebuildRes.status, 200)
+		assert.equal(((await rebuildRes.json()) as { rebuiltMeetings: number }).rebuiltMeetings, 2)
+
+		// Switch workspaceRootDir live reloads empty vault
+		const switchRes = await fetch(`${baseUrl}/api/settings`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ workspaceRootDir: altWorkspaceDir }),
+		})
+		assert.equal(switchRes.status, 200)
+		const listAfterSwitch = (await (await fetch(`${baseUrl}/api/meetings`)).json()) as {
+			meetings: unknown[]
+		}
+		assert.equal(listAfterSwitch.meetings.length, 0)
+	})
 })
