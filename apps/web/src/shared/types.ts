@@ -231,17 +231,19 @@ export interface PublicLlmConfig {
 	hasApiKey: boolean
 }
 
+export type SttApiKeySource = 'custom' | 'env' | 'magpie' | 'none'
+
 export interface AppSettings {
 	workspaceRootDir: string
 	theme: 'light' | 'dark'
 	llm: LlmConfig
 	translationLlm: LlmConfig
 	stt: {
-		provider: 'mai' | 'mock'
-		maiHost: string
-		azureTenantId: string
-		streamingDeployment: string
-		fastModel: string
+		provider: 'gemini' | 'mock'
+		baseUrl: string
+		apiKey: string
+		streamingModel: string
+		batchModel: string
 	}
 	translation: TranslationSettings
 	enabledPlugins: string[]
@@ -253,11 +255,12 @@ export interface PublicAppSettings {
 	llm: PublicLlmConfig
 	translationLlm: PublicLlmConfig
 	stt: {
-		provider: 'mai' | 'mock'
-		maiHost: string
-		azureTenantId: string
-		streamingDeployment: string
-		fastModel: string
+		provider: 'gemini' | 'mock'
+		baseUrl: string
+		hasApiKey: boolean
+		apiKeySource: SttApiKeySource
+		streamingModel: string
+		batchModel: string
 	}
 	translation: TranslationSettings
 	enabledPlugins: string[]

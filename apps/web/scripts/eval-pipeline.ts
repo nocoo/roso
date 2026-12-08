@@ -11,8 +11,7 @@ import {
 	WORKSPACE_TOOLS,
 } from '../src/server/orchestrator.ts'
 import {
-	AzCliTokenProvider,
-	AzureMaiSttProvider,
+	GeminiSttProvider,
 	type LlmProvider,
 	MockLlmProvider,
 	MockSttProvider,
@@ -231,22 +230,21 @@ export async function runPipelineEvaluation(): Promise<PipelineEvalReport> {
 		class EvalWs extends EventEmitter {
 			readyState = 1
 			send(raw: string) {
-				const msg = JSON.parse(raw) as { type: string }
-				if (msg.type === 'session.update') {
+				const msg = JSON.parse(raw) as {
+					setup?: unknown
+					realtimeInput?: { audioStreamEnd?: boolean }
+				}
+				if (msg.setup) {
 					setImmediate(() =>
-						this.emit('message', Buffer.from(JSON.stringify({ type: 'session.updated' }))),
+						this.emit('message', Buffer.from(JSON.stringify({ setupComplete: {} }))),
 					)
-				} else if (msg.type === 'input_audio_buffer.commit') {
+				} else if (msg.realtimeInput?.audioStreamEnd) {
 					setImmediate(() =>
 						this.emit(
 							'message',
 							Buffer.from(
 								JSON.stringify({
-									type: 'error',
-									error: {
-										code: 'input_audio_buffer_commit_empty',
-										message: 'Error committing input audio buffer: buffer is empty.',
-									},
+									serverContent: { inputTranscription: { text: '' } },
 								}),
 							),
 						),
@@ -262,19 +260,17 @@ export async function runPipelineEvaluation(): Promise<PipelineEvalReport> {
 		}
 
 		const events: SttTranscriptEvent[] = []
-		const mai = new AzureMaiSttProvider({
-			host: 'demo.services.ai.azure.com',
-			tenantId: 't-eval',
-			streamingDeployment: 'mai-transcribe-2-streaming',
-			fastModel: 'MAI-Transcribe-2.5',
-			tokenProvider: new AzCliTokenProvider('t-eval', async () => 'tok'),
+		const gemini = new GeminiSttProvider({
+			apiKey: 'eval-gemini-key',
+			streamingModel: 'gemini-3.5-transcribe-live',
+			batchModel: 'gemini-3.5-transcribe',
 			createWebSocket: () => {
 				const ws = new EvalWs()
 				setImmediate(() => ws.emit('open'))
 				return ws as unknown as WebSocket
 			},
 		})
-		const stream = await mai.createStreamSession({
+		const stream = await gemini.createStreamSession({
 			track: 'mic',
 			onEvent: (e) => events.push(e),
 		})
@@ -283,7 +279,7 @@ export async function runPipelineEvaluation(): Promise<PipelineEvalReport> {
 
 		checks.push({
 			id: 'Eval-L4',
-			name: 'VAD silence segmentation & MAI empty-commit tolerance',
+			name: 'VAD silence segmentation & Gemini empty-commit tolerance',
 			passed: commits === 3 && events.length === 0,
 			metrics: {
 				detectedUtteranceBoundaries: commits,

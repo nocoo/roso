@@ -1,10 +1,73 @@
-import { chmodSync, mkdirSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { AppSettings, PublicAppSettings } from '../shared/types.ts'
+import type { AppSettings, PublicAppSettings, SttApiKeySource } from '../shared/types.ts'
 
 const DEFAULT_ENABLED_PLUGINS = ['pptx-deck', 'weekly-report']
+const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
+const DEFAULT_GEMINI_STREAMING_MODEL = 'gemini-3.5-transcribe-live'
+const DEFAULT_GEMINI_BATCH_MODEL = 'gemini-3.5-transcribe'
+
+interface MagpieProviderEntry {
+	id?: string
+	preset?: string
+	key?: string
+	off?: boolean
+}
+
+export function resolveMagpieGeminiApiKey(
+	providersPath?: string | null,
+	env: NodeJS.ProcessEnv = process.env,
+): string {
+	if (providersPath === null || env.ROSO_AI_MOCK === '1') return ''
+	const targetPath =
+		providersPath ??
+		env.MAGPIE_PROVIDERS_PATH?.trim() ??
+		join(homedir(), '.config', 'magpie', 'providers.json')
+	if (!targetPath || !existsSync(targetPath)) return ''
+
+	try {
+		const raw = JSON.parse(readFileSync(targetPath, 'utf8')) as {
+			providers?: MagpieProviderEntry[] | Record<string, MagpieProviderEntry>
+		}
+		const list: MagpieProviderEntry[] = Array.isArray(raw.providers)
+			? raw.providers
+			: raw.providers && typeof raw.providers === 'object'
+				? Object.values(raw.providers)
+				: []
+		const match = list.find(
+			(entry) =>
+				entry &&
+				!entry.off &&
+				(entry.id === 'google' || entry.preset === 'google') &&
+				typeof entry.key === 'string' &&
+				entry.key.trim().length > 0,
+		)
+		return match?.key?.trim() ?? ''
+	} catch {
+		return ''
+	}
+}
+
+export function resolveGeminiSttAuth(
+	stt: AppSettings['stt'],
+	env: NodeJS.ProcessEnv = process.env,
+	magpieProvidersPath?: string | null,
+): { apiKey: string; source: SttApiKeySource } {
+	if (stt.apiKey.trim()) {
+		return { apiKey: stt.apiKey.trim(), source: 'custom' }
+	}
+	const envKey = env.GEMINI_API_KEY?.trim() || ''
+	if (envKey) {
+		return { apiKey: envKey, source: 'env' }
+	}
+	const magpieKey = resolveMagpieGeminiApiKey(magpieProvidersPath, env)
+	if (magpieKey) {
+		return { apiKey: magpieKey, source: 'magpie' }
+	}
+	return { apiKey: '', source: 'none' }
+}
 
 export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSettings {
 	const workspaceRootDir = env.ROSO_WORKSPACE_DIR?.trim() || join(homedir(), 'Documents', 'Roso')
@@ -29,12 +92,11 @@ export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSet
 			apiKey: env.TRANSLATION_API_KEY ?? magpieApiKey,
 		},
 		stt: {
-			provider: env.ROSO_AI_MOCK === '1' ? 'mock' : 'mai',
-			maiHost: env.AZURE_MAI_HOST?.trim() || '',
-			azureTenantId: env.AZURE_TENANT_ID?.trim() || '',
-			streamingDeployment:
-				env.AZURE_MAI_STREAMING_DEPLOYMENT?.trim() || 'mai-transcribe-2-streaming',
-			fastModel: env.AZURE_MAI_FAST_MODEL?.trim() || 'MAI-Transcribe-2.5',
+			provider: env.ROSO_AI_MOCK === '1' ? 'mock' : 'gemini',
+			baseUrl: (env.GEMINI_API_BASE_URL?.trim() || DEFAULT_GEMINI_BASE_URL).replace(/\/+$/, ''),
+			apiKey: '',
+			streamingModel: env.GEMINI_STT_STREAMING_MODEL?.trim() || DEFAULT_GEMINI_STREAMING_MODEL,
+			batchModel: env.GEMINI_STT_BATCH_MODEL?.trim() || DEFAULT_GEMINI_BATCH_MODEL,
 		},
 		translation: {
 			enabled: false,
@@ -58,9 +120,17 @@ export interface UpdateAppSettingsInput {
 export class AppSettingsStore {
 	readonly dbPath: string
 	private readonly db: DatabaseSync
+	private readonly env: NodeJS.ProcessEnv
+	private readonly magpieProvidersPath?: string | null
 	private current: AppSettings
 
-	constructor(dbPath?: string, env: NodeJS.ProcessEnv = process.env) {
+	constructor(
+		dbPath?: string,
+		env: NodeJS.ProcessEnv = process.env,
+		magpieProvidersPath?: string | null,
+	) {
+		this.env = env
+		this.magpieProvidersPath = magpieProvidersPath
 		this.dbPath = dbPath || env.ROSO_APP_DB_PATH?.trim() || join(homedir(), '.roso', 'app.sqlite')
 		mkdirSync(dirname(this.dbPath), { recursive: true })
 		this.db = new DatabaseSync(this.dbPath)
@@ -85,12 +155,23 @@ export class AppSettingsStore {
 
 		if (row) {
 			const saved = JSON.parse(row.value_json) as Partial<AppSettings>
+			const savedStt = saved.stt as
+				| (Partial<AppSettings['stt']> & { provider?: string })
+				| undefined
+			const normalizedProvider: 'gemini' | 'mock' =
+				savedStt?.provider === 'mock' ? 'mock' : defaults.stt.provider
 			this.current = {
 				...defaults,
 				...saved,
 				llm: { ...defaults.llm, ...saved.llm },
 				translationLlm: { ...defaults.translationLlm, ...saved.translationLlm },
-				stt: { ...defaults.stt, ...saved.stt },
+				stt: {
+					provider: normalizedProvider,
+					baseUrl: (savedStt?.baseUrl?.trim() || defaults.stt.baseUrl).replace(/\/+$/, ''),
+					apiKey: typeof savedStt?.apiKey === 'string' ? savedStt.apiKey : defaults.stt.apiKey,
+					streamingModel: savedStt?.streamingModel?.trim() || defaults.stt.streamingModel,
+					batchModel: savedStt?.batchModel?.trim() || defaults.stt.batchModel,
+				},
 				translation: { ...defaults.translation, ...saved.translation },
 				enabledPlugins: saved.enabledPlugins ?? defaults.enabledPlugins,
 			}
@@ -114,7 +195,12 @@ export class AppSettingsStore {
 		return structuredClone(this.current)
 	}
 
+	resolveSttAuth(): { apiKey: string; source: SttApiKeySource } {
+		return resolveGeminiSttAuth(this.current.stt, this.env, this.magpieProvidersPath)
+	}
+
 	getPublic(stats: { meetingCount: number; turnCount: number }): PublicAppSettings {
+		const sttAuth = this.resolveSttAuth()
 		return {
 			workspaceRootDir: this.current.workspaceRootDir,
 			theme: this.current.theme,
@@ -130,7 +216,14 @@ export class AppSettingsStore {
 				reasoningEffort: this.current.translationLlm.reasoningEffort,
 				hasApiKey: Boolean(this.current.translationLlm.apiKey.trim()),
 			},
-			stt: { ...this.current.stt },
+			stt: {
+				provider: this.current.stt.provider,
+				baseUrl: this.current.stt.baseUrl,
+				hasApiKey: Boolean(sttAuth.apiKey),
+				apiKeySource: sttAuth.source,
+				streamingModel: this.current.stt.streamingModel,
+				batchModel: this.current.stt.batchModel,
+			},
 			translation: { ...this.current.translation },
 			enabledPlugins: [...this.current.enabledPlugins],
 			stats,
@@ -168,12 +261,10 @@ export class AppSettingsStore {
 			stt: {
 				...this.current.stt,
 				...patch.stt,
-				maiHost:
-					patch.stt?.maiHost !== undefined ? patch.stt.maiHost.trim() : this.current.stt.maiHost,
-				azureTenantId:
-					patch.stt?.azureTenantId !== undefined
-						? patch.stt.azureTenantId.trim()
-						: this.current.stt.azureTenantId,
+				baseUrl: (patch.stt?.baseUrl?.trim() || this.current.stt.baseUrl).replace(/\/+$/, ''),
+				apiKey: patch.stt?.apiKey !== undefined ? patch.stt.apiKey : this.current.stt.apiKey,
+				streamingModel: patch.stt?.streamingModel?.trim() || this.current.stt.streamingModel,
+				batchModel: patch.stt?.batchModel?.trim() || this.current.stt.batchModel,
 			},
 			translation: {
 				...this.current.translation,

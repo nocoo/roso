@@ -6,37 +6,43 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import type WebSocket from 'ws'
 import {
-	AzCliTokenProvider,
-	AzureMaiSttProvider,
+	buildGeminiLiveWsUrl,
 	dedupeHypothesis,
-	isAllowedAzureAiHost,
+	GeminiSttProvider,
+	groupWordAnnotations,
 	MagpieLlmProvider,
 	MockLlmProvider,
 	MockSttProvider,
+	normalizeGeminiModelName,
+	parseDurationToMs,
 	SilenceSegmenter,
 	type SttTranscriptEvent,
 } from './providers.ts'
 
-class FakeWs extends EventEmitter {
+class FakeGeminiWs extends EventEmitter {
 	readyState = 1
 	sent: Array<Record<string, unknown>> = []
 
 	send(data: string) {
 		const parsed = JSON.parse(data) as Record<string, unknown>
 		this.sent.push(parsed)
-		if (parsed.type === 'session.update') {
+		if (parsed.setup) {
 			setImmediate(() => {
 				this.emit('message', Buffer.from('not-json'))
-				this.emit('message', Buffer.from(JSON.stringify({ type: 'session.updated' })))
+				this.emit('message', Buffer.from(JSON.stringify({ setupComplete: {} })))
 			})
-		} else if (parsed.type === 'input_audio_buffer.commit') {
+		} else if (
+			parsed.realtimeInput &&
+			(parsed.realtimeInput as Record<string, unknown>).audioStreamEnd === true
+		) {
 			setImmediate(() => {
 				this.emit(
 					'message',
 					Buffer.from(
 						JSON.stringify({
-							type: 'conversation.item.input_audio_transcription.delta',
-							delta: 'Hello Roso',
+							serverContent: {
+								interimInputTranscription: { text: 'Hello Roso' },
+							},
 						}),
 					),
 				)
@@ -44,8 +50,9 @@ class FakeWs extends EventEmitter {
 					'message',
 					Buffer.from(
 						JSON.stringify({
-							type: 'conversation.item.input_audio_transcription.completed',
-							transcript: 'Hello Roso!',
+							serverContent: {
+								inputTranscription: { text: 'Hello Roso!' },
+							},
 						}),
 					),
 				)
@@ -53,17 +60,7 @@ class FakeWs extends EventEmitter {
 					'message',
 					Buffer.from(
 						JSON.stringify({
-							type: 'error',
-							error: { code: 'input_audio_buffer_commit_empty', message: 'empty' },
-						}),
-					),
-				)
-				this.emit(
-					'message',
-					Buffer.from(
-						JSON.stringify({
-							type: 'transcription.failed',
-							error: { code: 'rate_limit', message: 'throttled' },
+							error: { status: 'RESOURCE_EXHAUSTED', message: 'throttled' },
 						}),
 					),
 				)
@@ -81,21 +78,50 @@ class FakeWs extends EventEmitter {
 }
 
 describe('STT and LLM Providers', () => {
-	it('validates Azure AI hosts, caches Entra tokens, and runs SilenceSegmenter', async () => {
-		assert.equal(isAllowedAzureAiHost('demo.services.ai.azure.com'), true)
-		assert.equal(isAllowedAzureAiHost('demo.openai.azure.com.'), true)
-		assert.equal(isAllowedAzureAiHost(''), false)
-		assert.equal(isAllowedAzureAiHost('evil.example.com'), false)
-		assert.equal(isAllowedAzureAiHost('demo.services.ai.azure.com:443'), false)
+	it('builds Gemini Live URLs, parses durations/word annotations, and runs SilenceSegmenter', () => {
+		assert.equal(
+			normalizeGeminiModelName('gemini-3.5-transcribe-live'),
+			'models/gemini-3.5-transcribe-live',
+		)
+		assert.equal(normalizeGeminiModelName('models/custom'), 'models/custom')
+		assert.equal(normalizeGeminiModelName(''), 'models/gemini-3.5-transcribe-live')
 
-		let calls = 0
-		const tokenProvider = new AzCliTokenProvider('tenant-1', async () => {
-			calls++
-			return `tok-${calls}`
-		})
-		assert.equal(await tokenProvider.getToken(), 'tok-1')
-		assert.equal(await tokenProvider.getToken(), 'tok-1')
-		assert.equal(calls, 1)
+		assert.equal(
+			buildGeminiLiveWsUrl('https://generativelanguage.googleapis.com/v1beta', 'k-1'),
+			'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=k-1',
+		)
+		assert.equal(
+			buildGeminiLiveWsUrl('http://127.0.0.1:8080/v1beta', 'k-2').startsWith(
+				'ws://127.0.0.1:8080/',
+			),
+			true,
+		)
+		assert.throws(() => buildGeminiLiveWsUrl('not a url', 'k'))
+		assert.throws(() => buildGeminiLiveWsUrl('ftp://example.com', 'k'))
+
+		assert.equal(parseDurationToMs('0.250s'), 250)
+		assert.equal(parseDurationToMs('12s'), 12000)
+		assert.equal(parseDurationToMs('bad'), 0)
+		assert.equal(parseDurationToMs(undefined), 0)
+
+		const grouped = groupWordAnnotations([
+			{ text: 'Hello', speaker: 'spk_1', start_offset: '0.100s', end_offset: '0.400s' },
+			{ text: 'world!', speaker: 'spk_1', start_offset: '0.500s', end_offset: '0.800s' },
+			{ text: '你', speaker: 'spk_2', start_offset: '1.000s', end_offset: '1.200s' },
+			{ text: '好', speaker: 'spk_2', start_offset: '1.250s', end_offset: '1.500s' },
+			{ text: 'Magpie', speaker: 'spk_2', start_offset: '4.000s', end_offset: '4.500s' },
+			{ text: 'custom', speaker: 'alice', start_offset: '4.600s', end_offset: '5.000s' },
+		])
+		assert.equal(grouped.length, 4)
+		assert.equal(grouped[0]?.speaker, 0)
+		assert.equal(grouped[0]?.text, 'Hello world!')
+		assert.equal(grouped[0]?.offsetMs, 100)
+		assert.equal(grouped[0]?.durationMs, 700)
+		assert.equal(grouped[1]?.speaker, 1)
+		assert.equal(grouped[1]?.text, '你好')
+		assert.equal(grouped[1]?.locale, 'zh')
+		assert.equal(grouped[2]?.text, 'Magpie')
+		assert.equal(grouped[3]?.text, 'custom')
 
 		const seg = new SilenceSegmenter(16000, 100, 300, 200)
 		assert.equal(seg.push(new Int16Array(1600).fill(0)), false)
@@ -111,71 +137,106 @@ describe('STT and LLM Providers', () => {
 		assert.equal(dedupeHypothesis('', 'xyz'), 'xyz')
 	})
 
-	it('streams MAI Realtime WS, handles host/HTTP errors, and calls MAI-Transcribe-2.5 Fast Transcription', async () => {
-		const dir = mkdtempSync(join(tmpdir(), 'roso-mai-test-'))
+	it('streams Gemini 3.5 Transcribe Live WS, handles auth/HTTP errors, and calls Gemini 3.5 Transcribe batch API', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-gemini-test-'))
 		try {
 			const wavPath = join(dir, 'sample.wav')
 			writeFileSync(wavPath, Buffer.alloc(64))
 
-			const invalidHostMai = new AzureMaiSttProvider({
-				host: 'bad.host.local',
-				tenantId: '',
-				streamingDeployment: '',
-				fastModel: '',
-			})
+			const missingKeyGemini = new GeminiSttProvider({ apiKey: '' })
 			await assert.rejects(() =>
-				invalidHostMai.createStreamSession({ track: 'mic', onEvent: () => {} }),
+				missingKeyGemini.createStreamSession({ track: 'mic', onEvent: () => {} }),
 			)
-			await assert.rejects(() => invalidHostMai.transcribeFile({ wavPath }))
-			const badProbe = await invalidHostMai.probeConnection()
+			await assert.rejects(() => missingKeyGemini.transcribeFile({ wavPath }))
+			const badProbe = await missingKeyGemini.probeConnection()
 			assert.equal(badProbe.ok, false)
 
-			const failingWsMai = new AzureMaiSttProvider({
-				host: 'demo.services.ai.azure.com',
-				tenantId: 't-1',
-				streamingDeployment: 'mai-transcribe-2-streaming',
-				fastModel: 'MAI-Transcribe-2.5',
-				tokenProvider: new AzCliTokenProvider('t-1', async () => 'tok'),
+			const failingGemini = new GeminiSttProvider({
+				apiKey: 'test-key',
 				createWebSocket: () => {
-					const ws = new FakeWs()
+					const ws = new FakeGeminiWs()
 					setImmediate(() => ws.emit('error', new Error('ws handshake failed')))
 					return ws as unknown as WebSocket
 				},
 				fetchImpl: (async () => new Response('Bad Request', { status: 400 })) as typeof fetch,
 			})
-			const errProbe = await failingWsMai.probeConnection()
+			await assert.rejects(() =>
+				failingGemini.createStreamSession({ track: 'mic', onEvent: () => {} }),
+			)
+			const errProbe = await failingGemini.probeConnection()
 			assert.equal(errProbe.ok, false)
-			await assert.rejects(() => failingWsMai.transcribeFile({ wavPath }), /HTTP 400/)
+			await assert.rejects(() => failingGemini.transcribeFile({ wavPath }), /HTTP 400/)
 
-			let capturedDef: Record<string, unknown> | null = null
-			const tokenProvider = new AzCliTokenProvider('t-1', async () => 'entra-bearer')
-			const sockets: FakeWs[] = []
-			const mai = new AzureMaiSttProvider({
-				host: 'demo.services.ai.azure.com',
-				tenantId: 't-1',
-				streamingDeployment: 'mai-transcribe-2-streaming',
-				fastModel: 'MAI-Transcribe-2.5',
-				tokenProvider,
+			const netErrGemini = new GeminiSttProvider({
+				apiKey: 'test-key',
+				fetchImpl: (async () => {
+					throw new Error('offline')
+				}) as typeof fetch,
+			})
+			assert.equal((await netErrGemini.probeConnection()).ok, false)
+
+			let capturedBody: Record<string, unknown> | null = null
+			let returnWordInfo = true
+			const sockets: FakeGeminiWs[] = []
+			const gemini = new GeminiSttProvider({
+				apiKey: 'gemini-key',
+				streamingModel: 'gemini-3.5-transcribe-live',
+				batchModel: 'gemini-3.5-transcribe',
 				createWebSocket: () => {
-					const ws = new FakeWs()
+					const ws = new FakeGeminiWs()
 					sockets.push(ws)
 					setImmediate(() => ws.emit('open'))
 					return ws as unknown as WebSocket
 				},
-				fetchImpl: (async (_url, init) => {
-					const body = init?.body as FormData
-					capturedDef = JSON.parse(String(body.get('definition'))) as Record<string, unknown>
+				fetchImpl: (async (url, init) => {
+					const target = String(url)
+					if (target.includes('/models/')) {
+						return new Response(JSON.stringify({ name: 'models/gemini-3.5-transcribe-live' }), {
+							status: 200,
+						})
+					}
+					capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>
+					if (!returnWordInfo) {
+						return new Response(
+							JSON.stringify({
+								steps: [{ content: [{ type: 'text', text: '纯文本兜底转写' }] }],
+							}),
+							{ status: 200 },
+						)
+					}
 					return new Response(
 						JSON.stringify({
-							phrases: [
-								{ text: '   ' },
-								{ text: '默认字段短语' },
+							steps: [
 								{
-									speaker: 0,
-									locale: 'zh',
-									offsetMilliseconds: 40,
-									durationMilliseconds: 1800,
-									text: '你好 Magpie',
+									content: [
+										{
+											type: 'text',
+											text: '你好 Magpie',
+											annotations: [
+												{
+													type: 'word_info',
+													text: '你好',
+													speaker: 'spk_1',
+													start_offset: '0.040s',
+													end_offset: '0.500s',
+												},
+												{
+													type: 'word_info',
+													text: 'Magpie',
+													speaker: 'spk_1',
+													start_offset: '0.550s',
+													end_offset: '1.100s',
+												},
+												{
+													type: 'word_info',
+													text: 'Confirmed',
+													speaker: 'spk_2',
+													start_offset: '1.300s',
+													end_offset: '1.840s',
+												},
+											],
+										},
+									],
 								},
 							],
 						}),
@@ -185,100 +246,47 @@ describe('STT and LLM Providers', () => {
 			})
 
 			const events: SttTranscriptEvent[] = []
-			const stream = await mai.createStreamSession({
+			const stream = await gemini.createStreamSession({
 				track: 'remote',
+				language: 'zh-CN',
+				hotwords: ['Rosō', 'Magpie'],
 				onEvent: (ev) => events.push(ev),
 			})
-			// Multi-chunk streaming deltas accumulate progressively and dedupe intermediate hypotheses
-			sockets[0]?.emit(
-				'message',
-				Buffer.from(
-					JSON.stringify({
-						type: 'conversation.item.input_audio_transcription.delta',
-						delta: '我们',
-					}),
-				),
-			)
-			sockets[0]?.emit(
-				'message',
-				Buffer.from(
-					JSON.stringify({
-						type: 'conversation.item.input_audio_transcription.delta',
-						delta: '讨论 ',
-					}),
-				),
-			)
-			sockets[0]?.emit(
-				'message',
-				Buffer.from(
-					JSON.stringify({
-						type: 'conversation.item.input_audio_transcription.intermediate',
-						intermediate: '讨论 release 进度',
-					}),
-				),
-			)
-			sockets[0]?.emit(
-				'message',
-				Buffer.from(
-					JSON.stringify({
-						type: 'conversation.item.input_audio_transcription.delta',
-						delta: 'release',
-					}),
-				),
-			)
-			sockets[0]?.emit(
-				'message',
-				Buffer.from(
-					JSON.stringify({
-						type: 'conversation.item.input_audio_transcription.completed',
-						transcript: '',
-					}),
-				),
-			)
-			sockets[0]?.emit(
-				'message',
-				Buffer.from(
-					JSON.stringify({ type: 'audio.intermediate', transcript: 'Intermediate Roso' }),
-				),
-			)
+			const setupMsg = sockets[0]?.sent[0] as {
+				setup?: {
+					inputAudioTranscription?: { customVocabulary?: string[]; languageCodes?: string[] }
+				}
+			}
+			assert.deepEqual(setupMsg.setup?.inputAudioTranscription?.customVocabulary, [
+				'Rosō',
+				'Magpie',
+			])
+			assert.deepEqual(setupMsg.setup?.inputAudioTranscription?.languageCodes, ['zh-CN'])
+
 			stream.pushPcm('remote', new Int16Array(800).fill(2000), 500)
 			stream.commit()
+			sockets[0]?.emit('error', new Error('transient socket error'))
 			await stream.close()
 
-			assert.ok(
-				events.some(
-					(e) =>
-						e.type === 'interim' &&
-						e.confirmedText === '我们讨论 ' &&
-						e.hypothesisText === 'release 进度' &&
-						e.text === '我们讨论 release 进度',
-				),
-			)
-			assert.ok(
-				events.some(
-					(e) =>
-						e.type === 'interim' &&
-						e.confirmedText === '我们讨论 release' &&
-						e.hypothesisText === ' 进度' &&
-						e.text === '我们讨论 release 进度',
-				),
-			)
-			assert.ok(events.some((e) => e.type === 'final' && e.text === '我们讨论 release'))
-			assert.ok(events.some((e) => e.type === 'interim' && e.text === 'Intermediate Roso'))
 			assert.ok(events.some((e) => e.type === 'interim' && e.text === 'Hello Roso'))
 			assert.ok(events.some((e) => e.type === 'final' && e.text === 'Hello Roso!'))
 			assert.ok(events.some((e) => e.type === 'error' && e.message === 'throttled'))
+			assert.ok(events.some((e) => e.type === 'error' && e.message === 'transient socket error'))
 
-			const noHotwordsPhrases = await mai.transcribeFile({ wavPath })
-			assert.equal(noHotwordsPhrases.length, 2)
-			const phrases = await mai.transcribeFile({ wavPath, hotwords: ['Magpie', 'Rosō'] })
+			const phrases = await gemini.transcribeFile({ wavPath, hotwords: ['Magpie', 'Rosō'] })
 			assert.equal(phrases.length, 2)
-			assert.equal(phrases[1]?.text, '你好 Magpie')
-			assert.ok(capturedDef)
-			assert.equal('locales' in (capturedDef as Record<string, unknown>), false)
-			assert.deepEqual((capturedDef as Record<string, unknown>).diarization, { enabled: true })
+			assert.equal(phrases[0]?.text, '你好Magpie')
+			assert.equal(phrases[0]?.speaker, 0)
+			assert.equal(phrases[1]?.text, 'Confirmed')
+			assert.equal(phrases[1]?.speaker, 1)
+			assert.ok(capturedBody)
 
-			const probe = await mai.probeConnection()
+			returnWordInfo = false
+			const plainPhrases = await gemini.transcribeFile({ wavPath })
+			assert.equal(plainPhrases.length, 1)
+			assert.equal(plainPhrases[0]?.text, '纯文本兜底转写')
+
+			const probe = await gemini.probeConnection()
 			assert.equal(probe.ok, true)
 		} finally {
 			rmSync(dir, { recursive: true, force: true })

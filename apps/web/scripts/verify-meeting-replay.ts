@@ -168,22 +168,22 @@ async function main() {
 
 	try {
 		if (!useMock) {
-			const maiHost = (process.env.AZURE_MAI_HOST ?? extraEnv.AZURE_MAI_HOST ?? '').trim()
-			const azureTenantId = (
-				process.env.AZURE_TENANT_ID ??
-				extraEnv.AZURE_TENANT_ID ??
-				extraEnv.MICO_AZ_TENANT_ID ??
-				''
+			const geminiApiKey = (process.env.GEMINI_API_KEY ?? extraEnv.GEMINI_API_KEY ?? '').trim()
+			const geminiBaseUrl = (
+				process.env.GEMINI_API_BASE_URL ??
+				extraEnv.GEMINI_API_BASE_URL ??
+				'https://generativelanguage.googleapis.com/v1beta'
 			).trim()
-			const streamingDeployment = (
-				process.env.AZURE_MAI_STREAMING_DEPLOYMENT ??
-				extraEnv.AZURE_OPENAI_DEPLOYMENT ??
-				'mai-transcribe-2-streaming'
+			const streamingModel = (
+				process.env.GEMINI_STT_STREAMING_MODEL ??
+				extraEnv.GEMINI_STT_STREAMING_MODEL ??
+				'gemini-3.5-transcribe-live'
 			).trim()
-
-			if (!maiHost) {
-				throw new Error('Missing AZURE_MAI_HOST in env or --env-file for live replay')
-			}
+			const batchModel = (
+				process.env.GEMINI_STT_BATCH_MODEL ??
+				extraEnv.GEMINI_STT_BATCH_MODEL ??
+				'gemini-3.5-transcribe'
+			).trim()
 
 			const cfgRes = await fetch(`${baseUrl}/api/settings`, {
 				method: 'PUT',
@@ -196,11 +196,11 @@ async function main() {
 						reasoningEffort: 'low',
 					},
 					stt: {
-						provider: 'mai',
-						maiHost,
-						azureTenantId,
-						streamingDeployment,
-						fastModel: 'MAI-Transcribe-2.5',
+						provider: 'gemini',
+						baseUrl: geminiBaseUrl,
+						...(geminiApiKey ? { apiKey: geminiApiKey } : {}),
+						streamingModel,
+						batchModel,
 					},
 				}),
 			})

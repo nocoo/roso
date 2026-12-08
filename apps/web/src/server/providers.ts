@@ -1,23 +1,124 @@
-import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { promisify } from 'node:util'
 import WebSocket from 'ws'
 import type { AudioTrack, ReasoningEffort } from '../shared/types.ts'
 
-const execFileAsync = promisify(execFile)
+export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
+export const DEFAULT_GEMINI_STREAMING_MODEL = 'gemini-3.5-transcribe-live'
+export const DEFAULT_GEMINI_BATCH_MODEL = 'gemini-3.5-transcribe'
 
-export const AZURE_AI_SCOPE = 'https://ai.azure.com/.default'
+export function normalizeGeminiModelName(model: string): string {
+	const cleaned = model.trim()
+	if (!cleaned) return `models/${DEFAULT_GEMINI_STREAMING_MODEL}`
+	return cleaned.startsWith('models/') ? cleaned : `models/${cleaned}`
+}
 
-const ALLOWED_AZURE_SUFFIXES = [
-	'.services.ai.azure.com',
-	'.openai.azure.com',
-	'.cognitiveservices.azure.com',
-]
+export function buildGeminiLiveWsUrl(baseUrl: string, apiKey: string): string {
+	let parsed: URL
+	try {
+		parsed = new URL(baseUrl.trim() || DEFAULT_GEMINI_API_BASE_URL)
+	} catch {
+		throw new Error(`Invalid Gemini API base URL: ${baseUrl}`)
+	}
+	if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+		throw new Error(`Unsupported Gemini API protocol: ${parsed.protocol}`)
+	}
+	const wsProtocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:'
+	return `${wsProtocol}//${parsed.host}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`
+}
 
-export function isAllowedAzureAiHost(host: string): boolean {
-	const cleaned = host.trim().toLowerCase().replace(/\.$/, '')
-	if (!cleaned || cleaned.includes('/') || cleaned.includes(':')) return false
-	return ALLOWED_AZURE_SUFFIXES.some((suffix) => cleaned.endsWith(suffix))
+export function parseDurationToMs(duration?: string): number {
+	if (!duration) return 0
+	const match = /^(\d+(?:\.\d+)?)s$/i.exec(duration.trim())
+	if (!match?.[1]) return 0
+	return Math.round(Number(match[1]) * 1000)
+}
+
+interface GeminiWordAnnotation {
+	type?: string
+	text?: string
+	speaker?: string
+	start_offset?: string
+	end_offset?: string
+}
+
+const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/
+
+function joinTranscriptWords(words: string[]): string {
+	let out = ''
+	for (const raw of words) {
+		const token = raw.trim()
+		if (!token) continue
+		if (!out) {
+			out = token
+			continue
+		}
+		const prevChar = out[out.length - 1] ?? ''
+		const nextChar = token[0] ?? ''
+		const needsSpace =
+			!CJK_CHAR_RE.test(prevChar) && !CJK_CHAR_RE.test(nextChar) && !/^[,.;:!?)]/.test(token)
+		out += needsSpace ? ` ${token}` : token
+	}
+	return out.trim()
+}
+
+export function groupWordAnnotations(words: GeminiWordAnnotation[]): FastTranscribedPhrase[] {
+	const speakerMap = new Map<string, number>()
+	const resolveSpeaker = (label?: string): number => {
+		const cleaned = (label ?? '').trim()
+		if (!cleaned) return 0
+		const numMatch = /(\d+)$/.exec(cleaned)
+		if (numMatch?.[1]) {
+			const idx = Number(numMatch[1])
+			return idx > 0 ? idx - 1 : 0
+		}
+		const existing = speakerMap.get(cleaned)
+		if (existing !== undefined) return existing
+		const assigned = speakerMap.size
+		speakerMap.set(cleaned, assigned)
+		return assigned
+	}
+
+	const phrases: FastTranscribedPhrase[] = []
+	let currentSpeaker = 0
+	let currentStartMs = 0
+	let currentEndMs = 0
+	let currentTokens: string[] = []
+
+	const flush = () => {
+		const text = joinTranscriptWords(currentTokens)
+		if (text) {
+			phrases.push({
+				speaker: currentSpeaker,
+				locale: CJK_CHAR_RE.test(text) ? 'zh' : 'en',
+				offsetMs: currentStartMs,
+				durationMs: Math.max(0, currentEndMs - currentStartMs),
+				text,
+			})
+		}
+		currentTokens = []
+	}
+
+	for (const word of words) {
+		const token = (word.text ?? '').trim()
+		if (!token) continue
+		const speaker = resolveSpeaker(word.speaker)
+		const startMs = parseDurationToMs(word.start_offset)
+		const endMs = Math.max(startMs, parseDurationToMs(word.end_offset))
+		const gapMs = currentTokens.length > 0 && startMs > 0 ? startMs - currentEndMs : 0
+
+		if (currentTokens.length > 0 && (speaker !== currentSpeaker || gapMs > 1500)) {
+			flush()
+		}
+
+		if (currentTokens.length === 0) {
+			currentSpeaker = speaker
+			currentStartMs = startMs
+		}
+		currentEndMs = Math.max(currentEndMs, endMs)
+		currentTokens.push(token)
+	}
+	flush()
+	return phrases
 }
 
 export interface SttCapabilities {
@@ -157,56 +258,17 @@ export class SilenceSegmenter {
 	}
 }
 
-export class AzCliTokenProvider {
-	private cachedToken = ''
-	private expiresAtMs = 0
-	private readonly tenantId: string
-	private readonly fetchTokenFn?: (tenantId: string, scope: string) => Promise<string>
-
-	constructor(
-		tenantId: string,
-		fetchTokenFn?: (tenantId: string, scope: string) => Promise<string>,
-	) {
-		this.tenantId = tenantId.trim()
-		this.fetchTokenFn = fetchTokenFn
-	}
-
-	async getToken(scope = AZURE_AI_SCOPE): Promise<string> {
-		if (this.cachedToken && Date.now() + 120_000 < this.expiresAtMs) {
-			return this.cachedToken
-		}
-		if (this.fetchTokenFn) {
-			this.cachedToken = await this.fetchTokenFn(this.tenantId, scope)
-			this.expiresAtMs = Date.now() + 15 * 60_000
-			return this.cachedToken
-		}
-
-		const args = ['account', 'get-access-token', '--scope', scope, '--output', 'json']
-		if (this.tenantId) {
-			args.push('--tenant', this.tenantId)
-		}
-		const { stdout } = await execFileAsync('az', args, { timeout: 15_000 })
-		const parsed = JSON.parse(stdout) as { accessToken: string; expiresOn?: string }
-		this.cachedToken = parsed.accessToken.trim()
-		this.expiresAtMs = parsed.expiresOn
-			? new Date(parsed.expiresOn).getTime()
-			: Date.now() + 30 * 60_000
-		return this.cachedToken
-	}
-}
-
-export interface AzureMaiOptions {
-	host: string
-	tenantId: string
-	streamingDeployment: string
-	fastModel: string
-	tokenProvider?: AzCliTokenProvider
-	createWebSocket?: (url: string, headers: Record<string, string>) => WebSocket
+export interface GeminiSttOptions {
+	apiKey: string
+	baseUrl?: string
+	streamingModel?: string
+	batchModel?: string
+	createWebSocket?: (url: string) => WebSocket
 	fetchImpl?: typeof globalThis.fetch
 }
 
-export class AzureMaiSttProvider implements SttProvider {
-	readonly id = 'azure-mai'
+export class GeminiSttProvider implements SttProvider {
+	readonly id = 'gemini'
 	readonly capabilities: SttCapabilities = {
 		supportsStreaming: true,
 		supportsDiarization: true,
@@ -214,36 +276,34 @@ export class AzureMaiSttProvider implements SttProvider {
 		supportedLanguages: ['zh', 'en', 'ja'],
 	}
 
-	private readonly host: string
-	private readonly streamingDeployment: string
-	private readonly fastModel: string
-	private readonly tokens: AzCliTokenProvider
-	private readonly createWs: (url: string, headers: Record<string, string>) => WebSocket
+	private readonly apiKey: string
+	private readonly baseUrl: string
+	private readonly streamingModel: string
+	private readonly batchModel: string
+	private readonly createWs: (url: string) => WebSocket
 	private readonly fetchFn: typeof globalThis.fetch
 
-	constructor(options: AzureMaiOptions) {
-		this.host = options.host.trim()
-		this.streamingDeployment = options.streamingDeployment.trim() || 'mai-transcribe-2-streaming'
-		this.fastModel = options.fastModel.trim() || 'MAI-Transcribe-2.5'
-		this.tokens = options.tokenProvider ?? new AzCliTokenProvider(options.tenantId)
+	constructor(options: GeminiSttOptions) {
+		this.apiKey = options.apiKey.trim()
+		this.baseUrl = (options.baseUrl?.trim() || DEFAULT_GEMINI_API_BASE_URL).replace(/\/+$/, '')
+		this.streamingModel = options.streamingModel?.trim() || DEFAULT_GEMINI_STREAMING_MODEL
+		this.batchModel = options.batchModel?.trim() || DEFAULT_GEMINI_BATCH_MODEL
 		this.createWs =
-			options.createWebSocket ??
-			((url, headers) => new WebSocket(url, { headers, handshakeTimeout: 15_000 }))
+			options.createWebSocket ?? ((url) => new WebSocket(url, { handshakeTimeout: 15_000 }))
 		this.fetchFn = options.fetchImpl ?? globalThis.fetch
 	}
 
 	async createStreamSession(options: {
 		track: AudioTrack
 		language?: string
+		hotwords?: string[]
 		onEvent: (event: SttTranscriptEvent) => void
 	}): Promise<SttStreamSession> {
-		if (!isAllowedAzureAiHost(this.host)) {
-			throw new Error(`Invalid Azure AI host: ${this.host}`)
+		if (!this.apiKey) {
+			throw new Error('Gemini API key is not configured')
 		}
-		const token = await this.tokens.getToken(AZURE_AI_SCOPE)
-		const ws = this.createWs(`wss://${this.host}/mai/v1/realtime?intent=transcription`, {
-			Authorization: `Bearer ${token}`,
-		})
+		const wsUrl = buildGeminiLiveWsUrl(this.baseUrl, this.apiKey)
+		const ws = this.createWs(wsUrl)
 
 		const segmenter = new SilenceSegmenter(16000, 900)
 		let lastStartMs = 0
@@ -251,57 +311,60 @@ export class AzureMaiSttProvider implements SttProvider {
 		let latestTimestampMs = 0
 		let ready = false
 		const pendingChunks: string[] = []
-		let deltas: string[] = []
-		let intermediate = ''
+		const speakerLabel = options.track === 'mic' ? '我' : '远端'
 
-		const emitInterim = () => {
-			const confirmedRaw = deltas.join('')
-			const hypothesis = dedupeHypothesis(confirmedRaw, intermediate)
-			const confirmedText = confirmedRaw.trimStart()
-			const combined = `${confirmedText}${hypothesis}`.trim()
-			if (!combined) return
-			if (utteranceStartMs === null) utteranceStartMs = latestTimestampMs
-			options.onEvent({
-				type: 'interim',
-				track: options.track,
-				speakerLabel: options.track === 'mic' ? '我' : '远端',
-				text: combined,
-				confirmedText,
-				hypothesisText: hypothesis,
-				startMs: utteranceStartMs,
-				endMs: latestTimestampMs,
-			})
+		const sendAudioChunk = (b64: string) => {
+			ws.send(
+				JSON.stringify({
+					realtimeInput: {
+						audio: {
+							data: b64,
+							mimeType: 'audio/pcm;rate=16000',
+						},
+					},
+				}),
+			)
 		}
 
 		await new Promise<void>((resolveReady, rejectReady) => {
 			const timer = setTimeout(() => {
 				ws.terminate()
-				rejectReady(new Error('Timed out waiting for MAI session.updated'))
+				rejectReady(new Error('Timed out waiting for Gemini Live setupComplete'))
 			}, 15_000)
 
 			ws.on('error', (err) => {
 				clearTimeout(timer)
-				rejectReady(err)
+				if (!ready) {
+					rejectReady(err)
+					return
+				}
+				options.onEvent({
+					type: 'error',
+					track: options.track,
+					speakerLabel,
+					text: '',
+					startMs: lastStartMs,
+					endMs: latestTimestampMs,
+					message: err instanceof Error ? err.message : 'Gemini Live WebSocket error',
+				})
 			})
 
 			ws.on('open', () => {
+				const transcriptionCfg: Record<string, unknown> = {
+					mode: 'VERBATIM',
+					languageCodes: options.language ? [options.language] : [],
+				}
+				if (options.hotwords && options.hotwords.length > 0) {
+					transcriptionCfg.customVocabulary = options.hotwords.slice(0, 1000)
+				}
 				ws.send(
 					JSON.stringify({
-						type: 'session.update',
-						event_id: 'roso-cfg-1',
-						session: {
-							type: 'transcription',
-							audio: {
-								input: {
-									format: { type: 'audio/pcm', rate: 16000 },
-									transcription: {
-										model: this.streamingDeployment,
-										...(options.language ? { language: options.language } : {}),
-									},
-									turn_detection: null,
-									noise_reduction: null,
-								},
+						setup: {
+							model: normalizeGeminiModelName(this.streamingModel),
+							generationConfig: {
+								responseModalities: ['TEXT'],
 							},
+							inputAudioTranscription: transcriptionCfg,
 						},
 					}),
 				)
@@ -314,81 +377,67 @@ export class AzureMaiSttProvider implements SttProvider {
 				} catch {
 					return
 				}
-				const type = typeof msg.type === 'string' ? msg.type : ''
-				if (type === 'session.updated') {
+
+				if (msg.setupComplete !== undefined) {
 					clearTimeout(timer)
 					ready = true
 					for (const b64 of pendingChunks.splice(0)) {
-						ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: b64 }))
+						sendAudioChunk(b64)
 					}
 					resolveReady()
 					return
 				}
 
-				if (type === 'error' || type.endsWith('.failed')) {
-					const errObj = (msg.error ?? msg) as Record<string, unknown>
-					const code = String(errObj.code ?? '')
-					const errMsg = String(errObj.message ?? '')
-					if (
-						code === 'input_audio_buffer_commit_empty' ||
-						errMsg.toLowerCase().includes('buffer is empty')
-					) {
-						return
-					}
+				if (msg.error && typeof msg.error === 'object') {
+					const errObj = msg.error as Record<string, unknown>
+					const errMsg = String(errObj.message ?? errObj.status ?? 'Gemini transcription error')
 					options.onEvent({
 						type: 'error',
 						track: options.track,
-						speakerLabel: options.track === 'mic' ? '我' : '远端',
+						speakerLabel,
 						text: '',
 						startMs: lastStartMs,
 						endMs: latestTimestampMs,
-						message: errMsg || code || 'MAI transcription error',
+						message: errMsg,
 					})
 					return
 				}
 
-				if (type.endsWith('input_audio_transcription.delta')) {
-					const chunk =
-						typeof msg.delta === 'string'
-							? msg.delta
-							: typeof msg.transcript === 'string'
-								? msg.transcript
-								: ''
-					if (chunk) {
-						deltas.push(chunk)
-						if (intermediate) {
-							const trimmed = dedupeHypothesis(deltas.join(''), intermediate)
-							intermediate = trimmed.length < intermediate.length ? trimmed : ''
-						}
-						emitInterim()
-					}
-				} else if (type.endsWith('.intermediate')) {
-					const nextIntermediate =
-						typeof msg.intermediate === 'string'
-							? msg.intermediate
-							: typeof msg.transcript === 'string'
-								? msg.transcript
-								: ''
-					intermediate = nextIntermediate
-					emitInterim()
-				} else if (type.endsWith('input_audio_transcription.completed')) {
-					const fallback = deltas.join('')
-					const rawTranscript = typeof msg.transcript === 'string' ? msg.transcript : ''
-					const text = (rawTranscript.trim() ? rawTranscript : fallback).trim()
+				const serverContent = msg.serverContent as
+					| {
+							interimInputTranscription?: { text?: string }
+							inputTranscription?: { text?: string }
+					  }
+					| undefined
+				if (!serverContent) return
+
+				const interimText = serverContent.interimInputTranscription?.text?.trim()
+				if (interimText) {
+					if (utteranceStartMs === null) utteranceStartMs = latestTimestampMs
+					options.onEvent({
+						type: 'interim',
+						track: options.track,
+						speakerLabel,
+						text: interimText,
+						confirmedText: '',
+						hypothesisText: interimText,
+						startMs: utteranceStartMs,
+						endMs: latestTimestampMs,
+					})
+				}
+
+				const finalText = serverContent.inputTranscription?.text?.trim()
+				if (finalText) {
 					const startMs = utteranceStartMs ?? lastStartMs
-					deltas = []
-					intermediate = ''
 					utteranceStartMs = null
-					if (text) {
-						options.onEvent({
-							type: 'final',
-							track: options.track,
-							speakerLabel: options.track === 'mic' ? '我' : '远端',
-							text,
-							startMs,
-							endMs: latestTimestampMs,
-						})
-					}
+					options.onEvent({
+						type: 'final',
+						track: options.track,
+						speakerLabel,
+						text: finalText,
+						startMs,
+						endMs: latestTimestampMs,
+					})
 					lastStartMs = latestTimestampMs
 				}
 			})
@@ -404,20 +453,20 @@ export class AzureMaiSttProvider implements SttProvider {
 					return
 				}
 				if (ws.readyState === WebSocket.OPEN) {
-					ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: b64 }))
+					sendAudioChunk(b64)
 					if (segmenter.push(pcm16)) {
-						ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }))
+						ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
 					}
 				}
 			},
 			commit() {
 				if (ws.readyState === WebSocket.OPEN) {
-					ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }))
+					ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
 				}
 			},
 			async close() {
 				if (ws.readyState === WebSocket.OPEN) {
-					ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }))
+					ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
 					await new Promise((r) => setTimeout(r, 250))
 					ws.close(1000, 'done')
 				}
@@ -429,80 +478,118 @@ export class AzureMaiSttProvider implements SttProvider {
 		wavPath: string
 		hotwords?: string[]
 	}): Promise<FastTranscribedPhrase[]> {
-		if (!isAllowedAzureAiHost(this.host)) {
-			throw new Error(`Invalid Azure AI host: ${this.host}`)
+		if (!this.apiKey) {
+			throw new Error('Gemini API key is not configured')
 		}
-		const token = await this.tokens.getToken(AZURE_AI_SCOPE)
 		const wavBytes = readFileSync(options.wavPath)
-		const form = new FormData()
-		form.append('audio', new Blob([wavBytes], { type: 'audio/wav' }), 'audio.wav')
-
-		// Verified contract: omit locales for native 65-lang code-switching and omit diarization.maxSpeakers
-		const definition: Record<string, unknown> = {
-			diarization: { enabled: true },
-			enhancedMode: { enabled: true, model: this.fastModel },
+		const transcriptionConfig: Record<string, unknown> = {
+			mode: {
+				type: 'verbatim',
+				diarization_mode: 'speaker',
+				timestamp_granularities: ['word'],
+			},
 		}
 		if (options.hotwords && options.hotwords.length > 0) {
-			definition.phraseList = { phrases: options.hotwords.slice(0, 10_000) }
+			transcriptionConfig.custom_vocabulary = options.hotwords.slice(0, 1000)
 		}
-		form.append('definition', JSON.stringify(definition))
 
-		const res = await this.fetchFn(
-			`https://${this.host}/speechtotext/transcriptions:transcribe?api-version=2025-10-15`,
-			{
-				method: 'POST',
-				headers: { Authorization: `Bearer ${token}` },
-				redirect: 'manual',
-				body: form,
+		const res = await this.fetchFn(`${this.baseUrl}/interactions`, {
+			method: 'POST',
+			headers: {
+				'x-goog-api-key': this.apiKey,
+				'Content-Type': 'application/json',
 			},
-		)
+			body: JSON.stringify({
+				model: this.batchModel.replace(/^models\//, ''),
+				input: [
+					{
+						type: 'audio',
+						data: wavBytes.toString('base64'),
+						mime_type: 'audio/wav',
+					},
+				],
+				generation_config: {
+					transcription_config: transcriptionConfig,
+				},
+			}),
+		})
 
 		if (!res.ok) {
 			const detail = await res.text()
-			throw new Error(`MAI-Transcribe-2.5 HTTP ${res.status}: ${detail.slice(0, 240)}`)
+			throw new Error(`Gemini Transcribe HTTP ${res.status}: ${detail.slice(0, 240)}`)
 		}
 
 		const payload = (await res.json()) as {
-			phrases?: Array<{
-				speaker?: number
-				locale?: string
-				offsetMilliseconds?: number
-				durationMilliseconds?: number
-				text?: string
+			output_text?: string
+			steps?: Array<{
+				content?: Array<{
+					text?: string
+					annotations?: GeminiWordAnnotation[]
+				}>
 			}>
 		}
-		return (payload.phrases ?? [])
-			.filter((p) => Boolean(p.text?.trim()))
-			.map((p) => ({
-				speaker: p.speaker ?? 0,
-				locale: p.locale ?? 'zh',
-				offsetMs: p.offsetMilliseconds ?? 0,
-				durationMs: p.durationMilliseconds ?? 0,
-				text: (p.text ?? '').trim(),
-			}))
+
+		const words: GeminiWordAnnotation[] = []
+		const fallbackTexts: string[] = []
+		for (const step of payload.steps ?? []) {
+			for (const content of step.content ?? []) {
+				if (content.text?.trim()) fallbackTexts.push(content.text.trim())
+				for (const annotation of content.annotations ?? []) {
+					if (annotation.type === 'word_info') {
+						words.push(annotation)
+					}
+				}
+			}
+		}
+
+		if (words.length > 0) {
+			return groupWordAnnotations(words)
+		}
+
+		const plain = (payload.output_text?.trim() || fallbackTexts.join(' ')).trim()
+		if (!plain) return []
+		return [
+			{
+				speaker: 0,
+				locale: CJK_CHAR_RE.test(plain) ? 'zh' : 'en',
+				offsetMs: 0,
+				durationMs: 0,
+				text: plain,
+			},
+		]
 	}
 
 	async probeConnection(): Promise<{ ok: boolean; latencyMs: number; message: string }> {
 		const t0 = performance.now()
-		if (!isAllowedAzureAiHost(this.host)) {
-			return { ok: false, latencyMs: 0, message: '请填写合法的 *.services.ai.azure.com 域名' }
+		if (!this.apiKey) {
+			return {
+				ok: false,
+				latencyMs: 0,
+				message: '未配置 Gemini API Key（可在设置填写或检查 Magpie Google 配置）',
+			}
 		}
 		try {
-			const session = await this.createStreamSession({
-				track: 'mic',
-				onEvent: () => {},
+			const modelPath = normalizeGeminiModelName(this.streamingModel)
+			const res = await this.fetchFn(`${this.baseUrl}/${modelPath}`, {
+				headers: { 'x-goog-api-key': this.apiKey },
 			})
-			await session.close()
+			if (!res.ok) {
+				return {
+					ok: false,
+					latencyMs: Math.round(performance.now() - t0),
+					message: `Gemini API HTTP ${res.status}`,
+				}
+			}
 			return {
 				ok: true,
 				latencyMs: Math.round(performance.now() - t0),
-				message: 'Roso 语音转录连接正常',
+				message: 'Gemini STT 连接正常',
 			}
 		} catch (err) {
 			return {
 				ok: false,
 				latencyMs: Math.round(performance.now() - t0),
-				message: err instanceof Error ? err.message : 'MAI 连接失败',
+				message: err instanceof Error ? err.message : 'Gemini API 不可达',
 			}
 		}
 	}

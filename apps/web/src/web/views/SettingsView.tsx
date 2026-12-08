@@ -116,13 +116,18 @@ export function SettingsView({
 	const [editingKey, setEditingKey] = useState(false)
 	const [apiKeyDraft, setApiKeyDraft] = useState('')
 
-	const [sttProvider, setSttProvider] = useState<'mai' | 'mock'>(settings?.stt.provider ?? 'mai')
-	const [maiHost, setMaiHost] = useState(settings?.stt.maiHost ?? '')
-	const [azureTenantId, setAzureTenantId] = useState(settings?.stt.azureTenantId ?? '')
-	const [streamingDeployment, setStreamingDeployment] = useState(
-		settings?.stt.streamingDeployment ?? 'mai-transcribe-2-streaming',
+	const [sttProvider, setSttProvider] = useState<'gemini' | 'mock'>(
+		settings?.stt.provider ?? 'gemini',
 	)
-	const [fastModel, setFastModel] = useState(settings?.stt.fastModel ?? 'MAI-Transcribe-2.5')
+	const [sttBaseUrl, setSttBaseUrl] = useState(
+		settings?.stt.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta',
+	)
+	const [editingSttKey, setEditingSttKey] = useState(false)
+	const [sttApiKeyDraft, setSttApiKeyDraft] = useState('')
+	const [streamingModel, setStreamingModel] = useState(
+		settings?.stt.streamingModel ?? 'gemini-3.5-transcribe-live',
+	)
+	const [batchModel, setBatchModel] = useState(settings?.stt.batchModel ?? 'gemini-3.5-transcribe')
 
 	const [transEnabled, setTransEnabled] = useState(settings?.translation.enabled ?? false)
 	const [transLang, setTransLang] = useState<TranslationSettings['targetLang']>(
@@ -153,10 +158,9 @@ export function SettingsView({
 		setTransModel(settings.translationLlm.model)
 		setTransReasoningEffort(settings.translationLlm.reasoningEffort)
 		setSttProvider(settings.stt.provider)
-		setMaiHost(settings.stt.maiHost)
-		setAzureTenantId(settings.stt.azureTenantId)
-		setStreamingDeployment(settings.stt.streamingDeployment)
-		setFastModel(settings.stt.fastModel)
+		setSttBaseUrl(settings.stt.baseUrl)
+		setStreamingModel(settings.stt.streamingModel)
+		setBatchModel(settings.stt.batchModel)
 		setTransEnabled(settings.translation.enabled)
 		setTransLang(settings.translation.targetLang)
 		setTransScope(settings.translation.scope)
@@ -182,10 +186,10 @@ export function SettingsView({
 				},
 				stt: {
 					provider: sttProvider,
-					maiHost,
-					azureTenantId,
-					streamingDeployment,
-					fastModel,
+					baseUrl: sttBaseUrl,
+					...(editingSttKey ? { apiKey: sttApiKeyDraft } : {}),
+					streamingModel,
+					batchModel,
 				},
 				translation: {
 					enabled: transEnabled,
@@ -195,6 +199,8 @@ export function SettingsView({
 			})
 			setEditingKey(false)
 			setApiKeyDraft('')
+			setEditingSttKey(false)
+			setSttApiKeyDraft('')
 			setEditingTransKey(false)
 			setTransApiKeyDraft('')
 			notify('设置已写入 app.sqlite')
@@ -330,61 +336,93 @@ export function SettingsView({
 					</section>
 
 					<section id="set-stt">
-						<SectionRule title="语音转录" hint="无密钥 Entra ID (az login) 双擎架构">
+						<SectionRule
+							title="语音转录"
+							hint="Gemini 3.5 Transcribe 双擎（自动复用本机 Magpie Google Key）"
+						>
 							<LayerCard>
 								<LayerCard.Body className="space-y-basalt-layout">
-									<Field label="Provider" hint="无密钥 Entra ID (az login) 双擎架构">
+									<Field label="Provider" hint="实时流式转写 + 会后说话人分离校准">
 										<Select
 											value={sttProvider}
-											onValueChange={(v) => setSttProvider(v as 'mai' | 'mock')}
+											onValueChange={(v) => setSttProvider(v as 'gemini' | 'mock')}
 										>
 											<SelectTrigger aria-label="STT Provider">
 												<SelectValue />
 											</SelectTrigger>
 											<SelectContent>
-												<SelectItem value="mai">
-													Azure AI Foundry · MAI-2-Streaming + MAI-2.5
+												<SelectItem value="gemini">
+													Gemini · 3.5-Transcribe-Live + 3.5-Transcribe
 												</SelectItem>
 												<SelectItem value="mock">本地模拟引擎 (Mock / 离线自测)</SelectItem>
 											</SelectContent>
 										</Select>
 									</Field>
 
-									<Field label="Resource Host" hint="仅允许 *.services.ai.azure.com 等合法域名">
+									<Field
+										label="Gemini API Base URL"
+										hint="默认直连官方端点，自动派生 Live WebSocket 地址"
+									>
 										<Input
-											aria-label="Resource Host"
-											placeholder="example.services.ai.azure.com"
-											value={maiHost}
-											onChange={(e) => setMaiHost(e.target.value)}
+											aria-label="Gemini API Base URL"
+											placeholder="https://generativelanguage.googleapis.com/v1beta"
+											value={sttBaseUrl}
+											onChange={(e) => setSttBaseUrl(e.target.value)}
 											className="font-basalt-mono"
 										/>
 									</Field>
 
-									<Field label="Entra Tenant ID" hint="可选 · 透传给 az account get-access-token">
-										<Input
-											aria-label="Entra Tenant ID"
-											placeholder="可选租户 GUID"
-											value={azureTenantId}
-											onChange={(e) => setAzureTenantId(e.target.value)}
-											className="font-basalt-mono"
-										/>
+									<Field
+										label="Gemini API Key"
+										hint="留空时自动读取本机 Magpie 的 Google Key，不向前端回传明文"
+									>
+										<div className="flex flex-wrap items-center gap-basalt-space-sm">
+											{editingSttKey ? (
+												<SensitiveInput
+													aria-label="Gemini API Key"
+													placeholder="留空以复用 Magpie Key，或输入自定义 Key"
+													revealLabel="显示凭证"
+													hideLabel="隐藏凭证"
+													value={sttApiKeyDraft}
+													onChange={(e) => setSttApiKeyDraft(e.target.value)}
+													className="min-w-52 flex-1 font-basalt-mono"
+												/>
+											) : (
+												<Badge tone={settings?.stt.hasApiKey ? 'success' : 'neutral'}>
+													<KeyRound className="size-basalt-icon-sm" />
+													{settings?.stt.apiKeySource === 'magpie'
+														? '已从 Magpie 自动读取 · ••••••••'
+														: settings?.stt.apiKeySource === 'env'
+															? '环境变量 · ••••••••'
+															: settings?.stt.hasApiKey
+																? '已保存 · ••••••••'
+																: '未配置'}
+												</Badge>
+											)}
+											<Button variant="outline" onClick={() => setEditingSttKey(!editingSttKey)}>
+												{editingSttKey ? '取消' : '替换'}
+											</Button>
+											<TestButton target="stt" onTest={onTestConnection} notify={notify} />
+										</div>
 									</Field>
 
-									<Field label="流式与校准模型" hint="会中 Realtime WS + 会后 2.5 说话人分离">
+									<Field
+										label="流式与校准模型"
+										hint="会中 Live WS 转写 + 会后 Diarization 说话人分离"
+									>
 										<div className="flex flex-wrap items-center gap-basalt-space-sm">
 											<Input
-												aria-label="Streaming Deployment"
-												value={streamingDeployment}
-												onChange={(e) => setStreamingDeployment(e.target.value)}
+												aria-label="Streaming Model"
+												value={streamingModel}
+												onChange={(e) => setStreamingModel(e.target.value)}
 												className="min-w-40 flex-1 font-basalt-mono"
 											/>
 											<Input
-												aria-label="Fast Model"
-												value={fastModel}
-												onChange={(e) => setFastModel(e.target.value)}
+												aria-label="Batch Model"
+												value={batchModel}
+												onChange={(e) => setBatchModel(e.target.value)}
 												className="min-w-40 flex-1 font-basalt-mono"
 											/>
-											<TestButton target="stt" onTest={onTestConnection} notify={notify} />
 										</div>
 									</Field>
 								</LayerCard.Body>

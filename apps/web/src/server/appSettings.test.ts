@@ -1,15 +1,23 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
-import { AppSettingsStore, defaultAppSettings } from './appSettings.ts'
+import {
+	AppSettingsStore,
+	defaultAppSettings,
+	resolveGeminiSttAuth,
+	resolveMagpieGeminiApiKey,
+} from './appSettings.ts'
 
 describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 	it('computes clean defaults for empty env and ROSO_AI_MOCK=1', () => {
 		const def = defaultAppSettings({})
-		assert.equal(def.stt.provider, 'mai')
+		assert.equal(def.stt.provider, 'gemini')
+		assert.equal(def.stt.baseUrl, 'https://generativelanguage.googleapis.com/v1beta')
+		assert.equal(def.stt.streamingModel, 'gemini-3.5-transcribe-live')
+		assert.equal(def.stt.batchModel, 'gemini-3.5-transcribe')
 		assert.equal(def.llm.baseUrl, 'http://127.0.0.1:3425/v1')
 		assert.equal(def.llm.model, 'group/workflow')
 		assert.equal(def.llm.reasoningEffort, 'medium')
@@ -27,11 +35,14 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			TRANSLATION_BASE_URL: 'http://127.0.0.1:4555/v1//',
 			TRANSLATION_MODEL: 'group/fast-translate',
 			TRANSLATION_API_KEY: 'trans-secret',
-			AZURE_TENANT_ID: 't-id',
-			AZURE_MAI_STREAMING_DEPLOYMENT: 'custom-stream',
-			AZURE_MAI_FAST_MODEL: 'custom-fast',
+			GEMINI_API_BASE_URL: 'https://proxy.example.com/v1beta///',
+			GEMINI_STT_STREAMING_MODEL: 'custom-live',
+			GEMINI_STT_BATCH_MODEL: 'custom-batch',
 		})
 		assert.equal(mockDef.stt.provider, 'mock')
+		assert.equal(mockDef.stt.baseUrl, 'https://proxy.example.com/v1beta')
+		assert.equal(mockDef.stt.streamingModel, 'custom-live')
+		assert.equal(mockDef.stt.batchModel, 'custom-batch')
 		assert.equal(mockDef.workspaceRootDir, join(homedir(), 'CustomRoso'))
 		assert.equal(mockDef.llm.baseUrl, 'http://127.0.0.1:3425/v1')
 		assert.equal(mockDef.llm.apiKey, '')
@@ -41,22 +52,86 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 		assert.equal(mockDef.translationLlm.apiKey, 'trans-secret')
 	})
 
-	it('seeds from env defaults, persists updates across reopens, masks API keys, and backfills legacy rows', () => {
+	it('resolves Gemini API key from custom -> env -> Magpie providers.json -> none', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-magpie-key-'))
+		try {
+			const magpiePath = join(dir, 'providers.json')
+			writeFileSync(
+				magpiePath,
+				JSON.stringify({
+					providers: [
+						{ id: 'google', preset: 'google', key: 'disabled-key', off: true },
+						{ id: 'google-active', preset: 'google', key: 'magpie-google-key' },
+					],
+				}),
+			)
+			assert.equal(resolveMagpieGeminiApiKey(magpiePath, {}), 'magpie-google-key')
+			assert.equal(resolveMagpieGeminiApiKey(magpiePath, { ROSO_AI_MOCK: '1' }), '')
+			assert.equal(resolveMagpieGeminiApiKey(null, {}), '')
+			assert.equal(resolveMagpieGeminiApiKey(join(dir, 'missing.json'), {}), '')
+
+			const objPath = join(dir, 'providers-obj.json')
+			writeFileSync(
+				objPath,
+				JSON.stringify({ providers: { google: { id: 'google', key: 'obj-google-key' } } }),
+			)
+			assert.equal(resolveMagpieGeminiApiKey(objPath, {}), 'obj-google-key')
+
+			const brokenPath = join(dir, 'broken.json')
+			writeFileSync(brokenPath, '{not-json')
+			assert.equal(resolveMagpieGeminiApiKey(brokenPath, {}), '')
+
+			const baseStt = defaultAppSettings({}).stt
+			assert.deepEqual(resolveGeminiSttAuth({ ...baseStt, apiKey: 'custom-k' }, {}, magpiePath), {
+				apiKey: 'custom-k',
+				source: 'custom',
+			})
+			assert.deepEqual(resolveGeminiSttAuth(baseStt, { GEMINI_API_KEY: 'env-k' }, magpiePath), {
+				apiKey: 'env-k',
+				source: 'env',
+			})
+			assert.deepEqual(resolveGeminiSttAuth(baseStt, {}, magpiePath), {
+				apiKey: 'magpie-google-key',
+				source: 'magpie',
+			})
+			assert.deepEqual(resolveGeminiSttAuth(baseStt, {}, null), {
+				apiKey: '',
+				source: 'none',
+			})
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('seeds from env defaults, persists updates across reopens, masks API keys, and normalizes legacy rows', () => {
 		const dir = mkdtempSync(join(tmpdir(), 'roso-appsettings-'))
 		try {
 			const dbPath = join(dir, 'app.sqlite')
-			const store = new AppSettingsStore(undefined, {
-				ROSO_APP_DB_PATH: dbPath,
-				ROSO_WORKSPACE_DIR: join(dir, 'vault'),
-				MAGPIE_MODEL: 'group/workflow',
-				MAGPIE_API_KEY: 'secret-token',
-				AZURE_MAI_HOST: 'demo.services.ai.azure.com',
-			})
+			const magpiePath = join(dir, 'magpie-providers.json')
+			writeFileSync(
+				magpiePath,
+				JSON.stringify({ providers: [{ id: 'google', preset: 'google', key: 'magpie-k' }] }),
+			)
+
+			const store = new AppSettingsStore(
+				undefined,
+				{
+					ROSO_APP_DB_PATH: dbPath,
+					ROSO_WORKSPACE_DIR: join(dir, 'vault'),
+					MAGPIE_MODEL: 'group/workflow',
+					MAGPIE_API_KEY: 'secret-token',
+				},
+				magpiePath,
+			)
 
 			const pub = store.getPublic({ meetingCount: 3, turnCount: 42 })
 			assert.equal(pub.llm.model, 'group/workflow')
 			assert.equal(pub.llm.hasApiKey, true)
 			assert.equal('apiKey' in pub.llm, false)
+			assert.equal(pub.stt.provider, 'gemini')
+			assert.equal(pub.stt.hasApiKey, true)
+			assert.equal(pub.stt.apiKeySource, 'magpie')
+			assert.equal('apiKey' in pub.stt, false)
 			assert.equal(pub.translationLlm.baseUrl, 'http://127.0.0.1:3425/v1')
 			assert.equal(pub.translationLlm.model, 'group/coding')
 			assert.equal(pub.translationLlm.reasoningEffort, 'low')
@@ -75,9 +150,10 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 					apiKey: '',
 				},
 				stt: {
-					maiHost: 'next.services.ai.azure.com',
-					streamingDeployment: 'mai-transcribe-2-streaming',
-					azureTenantId: 'tenant-1',
+					baseUrl: 'https://generativelanguage.googleapis.com/v1beta/',
+					apiKey: 'custom-gemini-key',
+					streamingModel: 'gemini-3.5-transcribe-live',
+					batchModel: 'gemini-3.5-transcribe',
 				},
 				translation: { enabled: true, targetLang: 'en' },
 				enabledPlugins: ['pptx-deck'],
@@ -85,6 +161,8 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			const pubAfter = store.getPublic({ meetingCount: 0, turnCount: 0 })
 			assert.equal(pubAfter.llm.hasApiKey, false)
 			assert.equal(pubAfter.translationLlm.hasApiKey, false)
+			assert.equal(pubAfter.stt.hasApiKey, true)
+			assert.equal(pubAfter.stt.apiKeySource, 'custom')
 			// Empty patch preserves existing values across all fallback branches
 			const unchanged = store.update({})
 			assert.equal(unchanged.theme, 'dark')
@@ -92,7 +170,7 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(unchanged.translationLlm.reasoningEffort, 'medium')
 			store.close()
 
-			const reopened = new AppSettingsStore(dbPath, {})
+			const reopened = new AppSettingsStore(dbPath, {}, magpiePath)
 			const loaded = reopened.get()
 			assert.equal(loaded.theme, 'dark')
 			assert.equal(loaded.workspaceRootDir, join(homedir(), 'NextVault'))
@@ -101,22 +179,27 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(loaded.translationLlm.model, 'group/coding-mini')
 			assert.equal(loaded.translationLlm.reasoningEffort, 'medium')
 			assert.equal(loaded.translationLlm.apiKey, '')
-			assert.equal(loaded.stt.maiHost, 'next.services.ai.azure.com')
-			assert.equal(loaded.stt.azureTenantId, 'tenant-1')
+			assert.equal(loaded.stt.apiKey, 'custom-gemini-key')
+			assert.equal(loaded.stt.streamingModel, 'gemini-3.5-transcribe-live')
 			assert.equal(loaded.translation.enabled, true)
 			assert.deepEqual(loaded.enabledPlugins, ['pptx-deck'])
 			reopened.close()
 
-			// Legacy row without translationLlm backfills Magpie group/coding low defaults
+			// Legacy row with mai provider and without translationLlm normalizes cleanly to gemini
 			const rawDb = new DatabaseSync(dbPath)
 			const { translationLlm: _omitted, ...legacyPayload } = loaded
-			rawDb
-				.prepare("UPDATE app_settings SET value_json = ? WHERE key = 'primary'")
-				.run(JSON.stringify(legacyPayload))
+			rawDb.prepare("UPDATE app_settings SET value_json = ? WHERE key = 'primary'").run(
+				JSON.stringify({
+					...legacyPayload,
+					stt: { provider: 'mai', maiHost: 'old.services.ai.azure.com' },
+				}),
+			)
 			rawDb.close()
 
-			const migrated = new AppSettingsStore(dbPath, {})
+			const migrated = new AppSettingsStore(dbPath, {}, magpiePath)
 			const backfilled = migrated.get()
+			assert.equal(backfilled.stt.provider, 'gemini')
+			assert.equal(backfilled.stt.streamingModel, 'gemini-3.5-transcribe-live')
 			assert.equal(backfilled.translationLlm.baseUrl, 'http://127.0.0.1:3425/v1')
 			assert.equal(backfilled.translationLlm.model, 'group/coding')
 			assert.equal(backfilled.translationLlm.reasoningEffort, 'low')

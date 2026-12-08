@@ -16,7 +16,7 @@ import { AppSettingsStore, type UpdateAppSettingsInput } from './appSettings.ts'
 import { MeetingOrchestrator } from './orchestrator.ts'
 import { PluginHost, resolveSafeArtifactPath } from './pluginHost.ts'
 import {
-	AzureMaiSttProvider,
+	GeminiSttProvider,
 	type LlmProvider,
 	MagpieLlmProvider,
 	MockLlmProvider,
@@ -265,14 +265,15 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 	const getSttProvider = (): SttProvider => {
 		if (options.sttProvider) return options.sttProvider
 		const cfg = settings.get().stt
-		if (useMockEnv || cfg.provider === 'mock' || !cfg.maiHost.trim()) {
+		if (useMockEnv || cfg.provider === 'mock') {
 			return new MockSttProvider()
 		}
-		return new AzureMaiSttProvider({
-			host: cfg.maiHost,
-			tenantId: cfg.azureTenantId,
-			streamingDeployment: cfg.streamingDeployment,
-			fastModel: cfg.fastModel,
+		const { apiKey } = settings.resolveSttAuth()
+		return new GeminiSttProvider({
+			baseUrl: cfg.baseUrl,
+			apiKey,
+			streamingModel: cfg.streamingModel,
+			batchModel: cfg.batchModel,
 		})
 	}
 
