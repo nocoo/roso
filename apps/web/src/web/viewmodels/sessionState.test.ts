@@ -6,8 +6,10 @@ import {
 	filterMeetingsForView,
 	formatDurationClock,
 	hydrateMeetingDetail,
+	mergeTelemetryEntries,
 	reconcileStreamChunks,
 	reduceLiveWsEvent,
+	summarizeSystemMonitor,
 } from './sessionState.ts'
 
 function makeSampleDetail(id = 'mtg-1'): MeetingDetail {
@@ -458,5 +460,109 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(afterActiveDel.activeMeetingId, null)
 		assert.equal(afterActiveDel.activeDetail, null)
 		assert.equal(afterActiveDel.activeView, 'meetings')
+
+		// Telemetry reducer & summarizeSystemMonitor
+		let telState = createInitialSessionState()
+		for (let i = 0; i < 45; i++) {
+			telState = reduceLiveWsEvent(telState, {
+				type: 'telemetry_event',
+				entry: {
+					id: `t-${i}`,
+					at: `2026-12-09T00:00:${String(i).padStart(2, '0')}.000Z`,
+					kind: 'workspace',
+					status: 'ok',
+					label: `tick-${i}`,
+				},
+			})
+		}
+		assert.equal(telState.telemetry.length, 40)
+
+		telState = reduceLiveWsEvent(telState, {
+			type: 'telemetry_event',
+			entry: {
+				id: 'jev-1',
+				at: '2026-12-09T01:00:00.000Z',
+				kind: 'jev',
+				status: 'running',
+				label: 'Jev 评估分段…',
+			},
+		})
+		const summaryBusy = summarizeSystemMonitor({
+			meetings: [makeSampleDetail('m-live')],
+			settings: null,
+			helperReachable: true,
+			daemonError: null,
+			telemetry: telState.telemetry,
+			aiStatus: telState.aiStatus,
+		})
+		assert.equal(summaryBusy.subsystems.jev.label, '评估中')
+		assert.equal(summaryBusy.subsystems.helper.status, 'ok')
+		assert.equal(summaryBusy.anyBusy, true)
+
+		telState = reduceLiveWsEvent(telState, {
+			type: 'telemetry_event',
+			entry: {
+				id: 'jev-1',
+				at: '2026-12-09T01:00:01.000Z',
+				kind: 'jev',
+				status: 'wait',
+				label: 'Jev 暂不分段',
+				latencyMs: 185,
+			},
+		})
+		assert.equal(telState.telemetry[0]?.id, 'jev-1')
+		assert.equal(telState.telemetry[0]?.status, 'wait')
+
+		const summaryWait = summarizeSystemMonitor({
+			meetings: [],
+			settings: null,
+			helperReachable: false,
+			daemonError: null,
+			telemetry: telState.telemetry,
+			aiStatus: telState.aiStatus,
+		})
+		assert.equal(summaryWait.subsystems.jev.label, '暂不分段')
+		assert.equal(summaryWait.categoryStats.jev.wait, 1)
+
+		const summarySplit = summarizeSystemMonitor({
+			meetings: [],
+			settings: null,
+			helperReachable: false,
+			daemonError: null,
+			telemetry: mergeTelemetryEntries(
+				[],
+				[
+					{
+						id: 'jev-2',
+						at: '2026-12-09T01:01:00.000Z',
+						kind: 'jev',
+						status: 'split',
+						label: 'Jev 确认分段',
+					},
+				],
+			),
+			aiStatus: telState.aiStatus,
+		})
+		assert.equal(summarySplit.subsystems.jev.label, '已分段')
+
+		const summaryFallback = summarizeSystemMonitor({
+			meetings: [],
+			settings: null,
+			helperReachable: false,
+			daemonError: 'offline',
+			telemetry: [
+				{
+					id: 'jev-3',
+					at: '2026-12-09T01:02:00.000Z',
+					kind: 'jev',
+					status: 'fallback',
+					label: 'Jev 兜底分段',
+				},
+			],
+			aiStatus: telState.aiStatus,
+		})
+		assert.equal(summaryFallback.subsystems.jev.label, '兜底分段')
+		assert.equal(summaryFallback.subsystems.daemon.status, 'error')
+		assert.equal(summaryFallback.hasError, true)
 	})
 })

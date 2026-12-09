@@ -1,4 +1,6 @@
 import type {
+	AiTelemetryEntry,
+	AiTelemetryKind,
 	LiveWsEvent,
 	MeetingDetail,
 	MeetingSeries,
@@ -6,6 +8,7 @@ import type {
 	PluginManifest,
 	PluginRunRecord,
 	PublicAppSettings,
+	SubsystemHealth,
 	TranscriptTurn,
 	WorkspaceTag,
 } from '../../shared/types.ts'
@@ -84,6 +87,7 @@ export interface MeetingSessionState {
 	series: MeetingSeries[]
 	selectedTagId: string | null
 	helperReachable: boolean
+	telemetry: AiTelemetryEntry[]
 }
 
 export function createInitialSessionState(): MeetingSessionState {
@@ -111,6 +115,7 @@ export function createInitialSessionState(): MeetingSessionState {
 		series: [],
 		selectedTagId: null,
 		helperReachable: false,
+		telemetry: [],
 	}
 }
 
@@ -442,5 +447,182 @@ export function reduceLiveWsEvent(
 				activeDetail: nextDetail,
 			}
 		}
+		case 'telemetry_event': {
+			return {
+				...state,
+				telemetry: mergeTelemetryEntries(state.telemetry, [event.entry]),
+			}
+		}
+	}
+}
+
+export function mergeTelemetryEntries(
+	existing: readonly AiTelemetryEntry[],
+	incoming: readonly AiTelemetryEntry[],
+	limit = 40,
+): AiTelemetryEntry[] {
+	const map = new Map<string, AiTelemetryEntry>()
+	for (const item of incoming) {
+		map.set(item.id, item)
+	}
+	for (const item of existing) {
+		if (!map.has(item.id)) {
+			map.set(item.id, item)
+		}
+	}
+	return [...map.values()]
+		.sort((a, b) => (a.at === b.at ? 0 : b.at.localeCompare(a.at)))
+		.slice(0, limit)
+}
+
+export interface SubsystemNodeSummary {
+	status: SubsystemHealth
+	label: string
+	meta: string
+}
+
+export interface TelemetryCategoryStats {
+	total: number
+	running: number
+	ok: number
+	wait: number
+	split: number
+	fallback: number
+	error: number
+	latest?: AiTelemetryEntry
+}
+
+export interface SystemMonitorSummary {
+	subsystems: {
+		daemon: SubsystemNodeSummary
+		helper: SubsystemNodeSummary
+		stt: SubsystemNodeSummary
+		llm: SubsystemNodeSummary
+		jev: SubsystemNodeSummary
+	}
+	categoryStats: Record<AiTelemetryKind, TelemetryCategoryStats>
+	latestEntry: AiTelemetryEntry | null
+	anyBusy: boolean
+	hasError: boolean
+	activeSessions: number
+}
+
+const TELEMETRY_KINDS: readonly AiTelemetryKind[] = [
+	'jev',
+	'stt',
+	'workspace',
+	'translation',
+	'notes',
+	'copilot',
+]
+
+function emptyStats(): TelemetryCategoryStats {
+	return { total: 0, running: 0, ok: 0, wait: 0, split: 0, fallback: 0, error: 0 }
+}
+
+export function summarizeSystemMonitor(input: {
+	meetings: readonly MeetingSummary[]
+	settings: PublicAppSettings | null
+	helperReachable: boolean
+	daemonError: string | null
+	telemetry: readonly AiTelemetryEntry[]
+	aiStatus: MeetingSessionState['aiStatus']
+}): SystemMonitorSummary {
+	const categoryStats = Object.fromEntries(
+		TELEMETRY_KINDS.map((kind) => [kind, emptyStats()]),
+	) as Record<AiTelemetryKind, TelemetryCategoryStats>
+
+	for (const entry of input.telemetry) {
+		const bucket = categoryStats[entry.kind]
+		bucket.total += 1
+		bucket[entry.status] += 1
+		if (!bucket.latest) {
+			bucket.latest = entry
+		}
+	}
+
+	const activeSessions = input.meetings.filter(
+		(m) => m.status === 'live' || m.status === 'paused',
+	).length
+	const isMockStt = input.settings?.stt.provider === 'mock'
+	const sttReady = !input.settings || isMockStt || Boolean(input.settings.stt.hasApiKey)
+	const sttError = categoryStats.stt.latest?.status === 'error'
+	const sttRunning = categoryStats.stt.running > 0
+
+	const llmLatest =
+		[
+			categoryStats.workspace.latest,
+			categoryStats.translation.latest,
+			categoryStats.notes.latest,
+			categoryStats.copilot.latest,
+		]
+			.filter((e): e is AiTelemetryEntry => Boolean(e))
+			.sort((a, b) => b.at.localeCompare(a.at))[0] ?? null
+	const llmRunning =
+		input.aiStatus.busy ||
+		categoryStats.workspace.running > 0 ||
+		categoryStats.translation.running > 0 ||
+		categoryStats.notes.running > 0 ||
+		categoryStats.copilot.running > 0
+	const llmError = llmLatest?.status === 'error'
+	const shortModel = (input.settings?.llm.model || 'workflow').split('/').pop() || 'workflow'
+
+	const jevLatest = categoryStats.jev.latest
+	const jevRunning = categoryStats.jev.running > 0
+	let jevStatus: SubsystemHealth = isMockStt ? 'idle' : 'ok'
+	let jevLabel = isMockStt ? '模拟跳过' : '待命'
+	if (jevRunning) {
+		jevStatus = 'busy'
+		jevLabel = '评估中'
+	} else if (jevLatest) {
+		if (jevLatest.status === 'wait') {
+			jevStatus = 'busy'
+			jevLabel = '暂不分段'
+		} else if (jevLatest.status === 'split') {
+			jevStatus = 'ok'
+			jevLabel = '已分段'
+		} else if (jevLatest.status === 'fallback') {
+			jevStatus = 'error'
+			jevLabel = '兜底分段'
+		}
+	}
+
+	const anyBusy =
+		llmRunning || jevRunning || sttRunning || input.telemetry.some((t) => t.status === 'running')
+	const hasError = Boolean(input.daemonError) || sttError || llmError || !sttReady
+
+	return {
+		subsystems: {
+			daemon: {
+				status: input.daemonError ? 'error' : 'ok',
+				label: input.daemonError ? 'Daemon 异常' : 'Daemon 运行中',
+				meta: 'SQLite',
+			},
+			helper: {
+				status: input.helperReachable ? 'ok' : 'idle',
+				label: input.helperReachable ? '已连接' : '待命',
+				meta: ':47068',
+			},
+			stt: {
+				status: sttError || !sttReady ? 'error' : sttRunning || activeSessions > 0 ? 'busy' : 'ok',
+				label: sttError ? '流异常' : !sttReady ? '未配置' : activeSessions > 0 ? '流式' : '就绪',
+				meta: isMockStt ? 'Mock' : 'Gemini',
+			},
+			llm: {
+				status: llmRunning ? 'busy' : llmError ? 'error' : 'ok',
+				label: llmRunning ? '运行中' : llmError ? '异常' : '就绪',
+				meta: shortModel,
+			},
+			jev: {
+				status: jevStatus,
+				label: jevLabel,
+				meta: 'jev',
+			},
+		},
+		categoryStats,
+		latestEntry: input.telemetry[0] ?? null,
+		anyBusy,
+		hasError,
+		activeSessions,
 	}
 }

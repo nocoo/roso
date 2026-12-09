@@ -26,9 +26,24 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await page.getByRole('button', { name: '设置' }).click()
 		await expect(page.getByRole('heading', { name: '工作区' })).toBeVisible()
 
-		// Sidebar collapse & expand
+		// Sidebar collapse & expand + unified monitor dock & inspector popover
+		const dockTrigger = page.getByRole('button', { name: '系统与 AI 监控面板' })
+		await expect(dockTrigger).toBeVisible()
+		await dockTrigger.click()
+		await expect(page.getByText('系统与 AI 实时监控')).toBeVisible()
+		await expect(page.getByRole('button', { name: 'Jev' })).toBeVisible()
+		await page.getByRole('button', { name: 'Jev' }).click()
+		await expect(page.getByText(/暂无该分类的 AI 请求记录/)).toBeVisible()
+		await page.keyboard.press('Escape')
+
 		await page.getByRole('button', { name: '收起侧栏' }).click()
 		await expect(page.getByRole('button', { name: '展开侧栏' })).toBeVisible()
+		const railTrigger = page.getByRole('button', { name: /系统监控 · Daemon 运行中/ })
+		await expect(railTrigger).toBeVisible()
+		await railTrigger.click()
+		await expect(page.getByText('系统与 AI 实时监控')).toBeVisible()
+		await page.keyboard.press('Escape')
+
 		await page.getByRole('button', { name: '展开侧栏' }).click()
 		await expect(page.getByRole('button', { name: '收起侧栏' })).toBeVisible()
 

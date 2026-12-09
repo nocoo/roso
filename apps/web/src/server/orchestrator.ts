@@ -2,6 +2,7 @@ import { existsSync, statSync } from 'node:fs'
 import WebSocket from 'ws'
 import type {
 	ActionItem,
+	AiTelemetryEntry,
 	AudioTrack,
 	LiveWsEvent,
 	MeetingChapter,
@@ -858,6 +859,7 @@ export class MeetingOrchestrator {
 	private readonly queues = new Map<string, AiQueueState>()
 	private readonly translationLanes = new Map<string, TranslationLane>()
 	private readonly discarded = new Set<string>()
+	private telemetrySeq = 0
 
 	constructor(options: OrchestratorOptions) {
 		this.vault = options.vault
@@ -871,6 +873,19 @@ export class MeetingOrchestrator {
 		this.helperWsUrl = options.helperWsUrl
 		this.turnsPerTick = options.turnsPerWorkspaceTick ?? 2
 		this.mockAutoPulseMs = options.mockAutoPulseMs ?? 0
+	}
+
+	private emitTelemetry(input: Omit<AiTelemetryEntry, 'id' | 'at'> & { id?: string }): string {
+		const id = input.id ?? `tel-${++this.telemetrySeq}`
+		this.emit({
+			type: 'telemetry_event',
+			entry: {
+				...input,
+				id,
+				at: new Date().toISOString(),
+			},
+		})
+		return id
 	}
 
 	isRecording(meetingId: string): boolean {
@@ -985,6 +1000,14 @@ export class MeetingOrchestrator {
 				onEvent: (ev) => this.handleSttEvent(session, ev),
 			})
 		}
+		this.emitTelemetry({
+			kind: 'stt',
+			status: 'ok',
+			label: 'STT 流已连接',
+			detail: mode === 'dual' ? '双轨 · mic + remote' : '纯麦 · mic',
+			model: stt.id,
+			meetingId: session.meetingId,
+		})
 	}
 
 	private connectHelperOrMockPulse(
@@ -1077,7 +1100,18 @@ export class MeetingOrchestrator {
 	}
 
 	private handleSttEvent(session: ActiveSession, ev: SttTranscriptEvent): void {
-		if (this.discarded.has(session.meetingId) || ev.type === 'error' || !ev.text.trim()) return
+		if (this.discarded.has(session.meetingId)) return
+		if (ev.type === 'error') {
+			this.emitTelemetry({
+				kind: 'stt',
+				status: 'error',
+				label: 'STT 流异常',
+				detail: ev.message || ev.speakerLabel,
+				meetingId: session.meetingId,
+			})
+			return
+		}
+		if (!ev.text.trim()) return
 
 		const startMs = Math.max(0, ev.startMs)
 		const endMs = Math.max(startMs + 200, ev.endMs)
@@ -1178,6 +1212,14 @@ export class MeetingOrchestrator {
 		lane: TranslationLane,
 		job: TranslationJob,
 	): Promise<void> {
+		const telemetryId = this.emitTelemetry({
+			kind: 'translation',
+			status: 'running',
+			label: '实时翻译中…',
+			detail: `→ ${job.settings.targetLang}`,
+			meetingId,
+		})
+		const t0 = performance.now()
 		try {
 			const langLabel =
 				job.settings.targetLang === 'zh'
@@ -1196,13 +1238,31 @@ export class MeetingOrchestrator {
 				reasoningEffort: this.getTranslationEffort(),
 			})
 			const clean = translated.trim()
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'translation',
+				status: 'ok',
+				label: '翻译完成',
+				detail: `→ ${job.settings.targetLang}`,
+				latencyMs: Math.round(performance.now() - t0),
+				meetingId,
+			})
 			if (!clean || this.discarded.has(meetingId) || lane.generation !== job.generation) return
 			const latestTurn = this.vault.getMeeting(meetingId)?.turns.find((t) => t.id === job.turnId)
 			if (!latestTurn) return
 			const updated: TranscriptTurn = { ...latestTurn, translation: clean }
 			this.vault.appendOrUpdateTurn(meetingId, updated)
 			this.emit({ type: 'transcript_committed', meetingId, turn: updated })
-		} catch {
+		} catch (err) {
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'translation',
+				status: 'error',
+				label: '翻译失败',
+				detail: err instanceof Error ? err.message : undefined,
+				latencyMs: Math.round(performance.now() - t0),
+				meetingId,
+			})
 			// Non-fatal translation error leaves source utterance intact
 		}
 	}
@@ -1407,10 +1467,28 @@ export class MeetingOrchestrator {
 		const remoteWav = this.vault.audioPath(detail.dirName, 'remote')
 		if (!existsSync(remoteWav) || statSync(remoteWav).size <= 1600) return
 
+		const telemetryId = this.emitTelemetry({
+			kind: 'stt',
+			status: 'running',
+			label: '说话人校准中…',
+			model: stt.id,
+			meetingId,
+		})
+		const t0 = performance.now()
 		try {
 			const phrases = await stt.transcribeFile({
 				wavPath: remoteWav,
 				hotwords: this.vault.getGlossary(),
+			})
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'stt',
+				status: 'ok',
+				label: '校准完成',
+				detail: `${phrases.length} 段`,
+				model: stt.id,
+				latencyMs: Math.round(performance.now() - t0),
+				meetingId,
 			})
 			if (phrases.length === 0) return
 
@@ -1450,7 +1528,17 @@ export class MeetingOrchestrator {
 				this.vault.replaceAllTurns(meetingId, updated)
 				this.emit({ type: 'transcript_updated', meetingId, turns: updated })
 			}
-		} catch {
+		} catch (err) {
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'stt',
+				status: 'fallback',
+				label: '保留实时逐字稿',
+				detail: err instanceof Error ? err.message : undefined,
+				model: stt.id,
+				latencyMs: Math.round(performance.now() - t0),
+				meetingId,
+			})
 			// Keep live streaming transcript intact if post-calibration fails
 		}
 	}
@@ -1496,6 +1584,13 @@ export class MeetingOrchestrator {
 			return { notes: fallback, suggestedTagIds: [] }
 		}
 
+		const telemetryId = this.emitTelemetry({
+			kind: 'notes',
+			status: 'running',
+			label: '生成终版纪要…',
+			meetingId: detail.id,
+		})
+		const t0 = performance.now()
 		try {
 			const raw = await this.getLlm().generateText({
 				systemPrompt:
@@ -1512,7 +1607,25 @@ export class MeetingOrchestrator {
 			})
 
 			const parsed = extractJsonObject(raw)
-			if (!parsed) return { notes: fallback, suggestedTagIds: [] }
+			if (!parsed) {
+				this.emitTelemetry({
+					id: telemetryId,
+					kind: 'notes',
+					status: 'fallback',
+					label: '纪要兜底成稿',
+					latencyMs: Math.round(performance.now() - t0),
+					meetingId: detail.id,
+				})
+				return { notes: fallback, suggestedTagIds: [] }
+			}
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'notes',
+				status: 'ok',
+				label: '终版纪要已生成',
+				latencyMs: Math.round(performance.now() - t0),
+				meetingId: detail.id,
+			})
 
 			const suggestedTitle =
 				typeof parsed.title === 'string' && parsed.title.trim()
@@ -1575,7 +1688,16 @@ export class MeetingOrchestrator {
 					chapters: chapters.length > 0 ? chapters : fallback.chapters,
 				},
 			}
-		} catch {
+		} catch (err) {
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'notes',
+				status: 'fallback',
+				label: '纪要兜底成稿',
+				detail: err instanceof Error ? err.message : undefined,
+				latencyMs: Math.round(performance.now() - t0),
+				meetingId: detail.id,
+			})
 			return { notes: fallback, suggestedTagIds: [] }
 		}
 	}
@@ -1956,6 +2078,14 @@ export class MeetingOrchestrator {
 			return { ok: true, revision: workspace.revision }
 		}
 
+		const telemetryId = this.emitTelemetry({
+			kind: 'workspace',
+			status: 'running',
+			label: activeAnnotation ? '批注修订中…' : 'Workspace 梳理中…',
+			detail: activeAnnotation ? activeAnnotation.targetId : undefined,
+			meetingId,
+		})
+		const t0 = performance.now()
 		try {
 			const res = await this.getLlm().generateWithTools({
 				systemPrompt: WORKSPACE_SYSTEM_PROMPT,
@@ -1964,6 +2094,15 @@ export class MeetingOrchestrator {
 				reasoningEffort: this.getEffort(),
 				maxSteps: 5,
 				executeTool,
+			})
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'workspace',
+				status: 'ok',
+				label: activeAnnotation ? '批注修订完成' : 'Workspace 已更新',
+				detail: `${res.toolCalls.length} 次工具调用`,
+				latencyMs: Math.round(performance.now() - t0),
+				meetingId,
 			})
 
 			if (activeAnnotation && !annotationResolved && !this.discarded.has(meetingId)) {
@@ -1976,6 +2115,15 @@ export class MeetingOrchestrator {
 				this.emit({ type: 'annotation_updated', meetingId, annotation: applied })
 			}
 		} catch (err) {
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'workspace',
+				status: 'error',
+				label: 'Workspace 编排失败',
+				detail: err instanceof Error ? err.message : undefined,
+				latencyMs: Math.round(performance.now() - t0),
+				meetingId,
+			})
 			if (activeAnnotation && !annotationResolved && !this.discarded.has(meetingId)) {
 				const applied: UserAnnotation = {
 					...activeAnnotation,
@@ -1992,19 +2140,48 @@ export class MeetingOrchestrator {
 		const detail = this.vault.getMeeting(meetingId)
 		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
 
-		return this.getLlm().generateText({
-			systemPrompt:
-				'You are Rosō meeting copilot. Answer concisely in Chinese based ONLY on the provided meeting workspace, post-meeting notes, and transcript. Keep technical identifiers in English.',
-			userPrompt: [
-				`Meeting: ${detail.title} (${detail.scene})`,
-				`Entities: ${JSON.stringify(detail.workspace.entities)}`,
-				`Executive Summary: ${JSON.stringify(detail.workspace.executiveSummary)}`,
-				`Post-Meeting Notes: ${JSON.stringify(detail.notes)}`,
-				`Transcript:\n${compactTurnsForPrompt(detail.turns)}`,
-				`Question: ${question.trim()}`,
-			].join('\n\n'),
-			reasoningEffort: 'low',
+		const telemetryId = this.emitTelemetry({
+			kind: 'copilot',
+			status: 'running',
+			label: 'Copilot 思考中…',
+			meetingId,
 		})
+		const t0 = performance.now()
+		try {
+			const reply = await this.getLlm().generateText({
+				systemPrompt:
+					'You are Rosō meeting copilot. Answer concisely in Chinese based ONLY on the provided meeting workspace, post-meeting notes, and transcript. Keep technical identifiers in English.',
+				userPrompt: [
+					`Meeting: ${detail.title} (${detail.scene})`,
+					`Entities: ${JSON.stringify(detail.workspace.entities)}`,
+					`Executive Summary: ${JSON.stringify(detail.workspace.executiveSummary)}`,
+					`Post-Meeting Notes: ${JSON.stringify(detail.notes)}`,
+					`Transcript:\n${compactTurnsForPrompt(detail.turns)}`,
+					`Question: ${question.trim()}`,
+				].join('\n\n'),
+				reasoningEffort: 'low',
+			})
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'copilot',
+				status: 'ok',
+				label: 'Copilot 已回复',
+				latencyMs: Math.round(performance.now() - t0),
+				meetingId,
+			})
+			return reply
+		} catch (err) {
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'copilot',
+				status: 'error',
+				label: 'Copilot 请求失败',
+				detail: err instanceof Error ? err.message : undefined,
+				latencyMs: Math.round(performance.now() - t0),
+				meetingId,
+			})
+			throw err
+		}
 	}
 
 	async closeAll(): Promise<void> {

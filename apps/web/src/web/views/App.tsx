@@ -23,7 +23,6 @@ import {
 	SidebarProvider,
 	SidebarSearch,
 	SidebarToggle,
-	Text,
 	ThemeToggle,
 	Tooltip,
 	TooltipContent,
@@ -45,6 +44,7 @@ import {
 import { useTheme } from '@nocoo/basalt/providers/theme'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { MeetingSummary } from '../../shared/types.ts'
+import { SystemMonitorPanel } from '../components/SystemMonitorPanel.tsx'
 import {
 	type AppViewTab,
 	filterMeetingsForView,
@@ -279,57 +279,15 @@ export function App() {
 
 				<SidebarFooter>
 					<Separator />
-					{isCollapsedRail ? (
-						<div className="flex flex-col items-center gap-basalt-space-sm pt-basalt-space-sm">
-							<Tooltip delayDuration={0}>
-								<TooltipTrigger asChild>
-									<span>
-										<Badge
-											tone={vm.state.helperReachable ? 'success' : 'neutral'}
-											dot
-											aria-label={vm.state.helperReachable ? 'Helper 已连接' : 'Helper 待命'}
-										/>
-									</span>
-								</TooltipTrigger>
-								<TooltipContent side="right">
-									{vm.state.helperReachable ? 'Helper 已连接 · 47068' : 'Helper 待命 · 47068'}
-								</TooltipContent>
-							</Tooltip>
-							<Tooltip delayDuration={0}>
-								<TooltipTrigger asChild>
-									<span>
-										<Badge
-											tone={vm.error ? 'danger' : 'success'}
-											dot
-											aria-label={vm.error ? 'Daemon 异常' : 'Daemon 运行中'}
-										/>
-									</span>
-								</TooltipTrigger>
-								<TooltipContent side="right">
-									{vm.error ? 'Daemon 异常' : 'Daemon 运行中 · SQLite'}
-								</TooltipContent>
-							</Tooltip>
-						</div>
-					) : (
-						<div className="flex flex-col gap-basalt-space-sm pt-basalt-space-sm">
-							<div className="flex items-center justify-between gap-basalt-space-sm">
-								<Badge tone={vm.state.helperReachable ? 'success' : 'neutral'} dot>
-									{vm.state.helperReachable ? 'Helper 已连接' : 'Helper 待命'}
-								</Badge>
-								<Text variant="mono" size="xs" tone="muted">
-									47068
-								</Text>
-							</div>
-							<div className="flex items-center justify-between gap-basalt-space-sm">
-								<Badge tone={vm.error ? 'danger' : 'success'} dot>
-									{vm.error ? 'Daemon 异常' : 'Daemon 运行中'}
-								</Badge>
-								<Text size="xs" tone="muted">
-									SQLite
-								</Text>
-							</div>
-						</div>
-					)}
+					<SystemMonitorPanel
+						collapsed={isCollapsedRail}
+						meetings={vm.state.meetings}
+						settings={vm.state.settings}
+						helperReachable={vm.state.helperReachable}
+						daemonError={vm.error}
+						telemetry={vm.state.telemetry}
+						aiStatus={vm.state.aiStatus}
+					/>
 				</SidebarFooter>
 			</>
 		)

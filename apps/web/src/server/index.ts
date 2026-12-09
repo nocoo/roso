@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { WebSocket, WebSocketServer } from 'ws'
 import { z } from 'zod'
 import {
+	type AiTelemetryEntry,
 	type AudioTrack,
 	type LiveWsEvent,
 	MEETING_SCENES,
@@ -287,6 +288,31 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		return pub
 	}
 
+	const recentTelemetry: AiTelemetryEntry[] = []
+	const recordTelemetry = (entry: AiTelemetryEntry): void => {
+		const idx = recentTelemetry.findIndex((item) => item.id === entry.id)
+		if (idx >= 0) {
+			recentTelemetry.splice(idx, 1)
+		}
+		recentTelemetry.unshift(entry)
+		if (recentTelemetry.length > 24) {
+			recentTelemetry.length = 24
+		}
+	}
+
+	const wsClients = new Set<WebSocket>()
+	const broadcast = (event: LiveWsEvent): void => {
+		if (event.type === 'telemetry_event') {
+			recordTelemetry(event.entry)
+		}
+		const payload = JSON.stringify(event)
+		for (const client of wsClients) {
+			if (client.readyState === WebSocket.OPEN) {
+				client.send(payload)
+			}
+		}
+	}
+
 	const getSttProvider = (): SttProvider => {
 		if (options.sttProvider) return options.sttProvider
 		const cfg = settings.get().stt
@@ -299,6 +325,48 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			baseUrl: process.env.SEGMENTATION_BASE_URL?.trim() || llmCfg.baseUrl,
 			apiKey: process.env.SEGMENTATION_API_KEY ?? llmCfg.apiKey,
 			model: process.env.SEGMENTATION_MODEL?.trim() || DEFAULT_SEGMENTATION_MODEL,
+			onDecisionStart: (meta) => {
+				const trackLabel = meta.track === 'mic' ? '我' : '远端'
+				broadcast({
+					type: 'telemetry_event',
+					entry: {
+						id: meta.id,
+						at: new Date().toISOString(),
+						kind: 'jev',
+						status: 'running',
+						label: 'Jev 评估分段…',
+						detail: `${trackLabel} · 静音 ${(meta.silenceMs / 1000).toFixed(1)}s`,
+						model: meta.model,
+					},
+				})
+			},
+			onDecision: (meta) => {
+				const trackLabel = meta.track === 'mic' ? '我' : '远端'
+				const sec = (meta.silenceMs / 1000).toFixed(1)
+				const pct =
+					typeof meta.confidence === 'number' ? ` · ${Math.round(meta.confidence * 100)}%` : ''
+				broadcast({
+					type: 'telemetry_event',
+					entry: {
+						id: meta.id,
+						at: new Date().toISOString(),
+						kind: 'jev',
+						status: meta.outcome,
+						label:
+							meta.outcome === 'wait'
+								? 'Jev 暂不分段'
+								: meta.outcome === 'split'
+									? 'Jev 确认分段'
+									: 'Jev 兜底分段',
+						detail:
+							meta.outcome === 'wait'
+								? `${trackLabel} · 延等第 ${meta.waitCount + 1} 轮${pct}`
+								: `${trackLabel} · 静音 ${sec}s${pct}`,
+						latencyMs: meta.latencyMs,
+						model: meta.model,
+					},
+				})
+			},
 		})
 		return new GeminiSttProvider({
 			baseUrl: cfg.baseUrl,
@@ -329,16 +397,6 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			model: cfg.model,
 			apiKey: cfg.apiKey,
 		})
-	}
-
-	const wsClients = new Set<WebSocket>()
-	const broadcast = (event: LiveWsEvent): void => {
-		const payload = JSON.stringify(event)
-		for (const client of wsClients) {
-			if (client.readyState === WebSocket.OPEN) {
-				client.send(payload)
-			}
-		}
 	}
 
 	const createOrchestratorForVault = (targetVault: WorkspaceVault) =>
@@ -391,6 +449,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					service: 'roso-daemon',
 					workspaceDir: vault.rootDir,
 					helper,
+					recentTelemetry,
 				})
 				return
 			}

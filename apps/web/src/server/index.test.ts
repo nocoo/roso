@@ -470,6 +470,14 @@ describe('Daemon HTTP & WS contract', () => {
 			'completed',
 		)
 
+		// /api/live exposes recentTelemetry events collected from orchestrator actions
+		const liveAfter = (await (await fetch(`${baseUrl}/api/live`)).json()) as {
+			recentTelemetry?: Array<{ id: string; kind: string; status: string }>
+		}
+		assert.ok(Array.isArray(liveAfter.recentTelemetry))
+		assert.ok(liveAfter.recentTelemetry.length > 0)
+		assert.ok(liveAfter.recentTelemetry.some((entry) => entry.kind === 'stt'))
+
 		// Second completed meeting for workspace-scope cross-meeting plugins
 		const m2Res = await fetch(`${baseUrl}/api/meetings`, {
 			method: 'POST',

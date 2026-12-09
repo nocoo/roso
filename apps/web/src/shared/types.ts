@@ -348,6 +348,24 @@ export interface PluginRunRecord {
 	createdAt: string
 }
 
+export type AiTelemetryKind = 'jev' | 'stt' | 'workspace' | 'translation' | 'notes' | 'copilot'
+
+export type AiTelemetryStatus = 'running' | 'ok' | 'wait' | 'split' | 'fallback' | 'error'
+
+export type SubsystemHealth = 'ok' | 'busy' | 'idle' | 'error'
+
+export interface AiTelemetryEntry {
+	id: string
+	at: string
+	kind: AiTelemetryKind
+	status: AiTelemetryStatus
+	label: string
+	detail?: string
+	model?: string
+	latencyMs?: number
+	meetingId?: string
+}
+
 export type LiveWsEvent =
 	| {
 			type: 'audio_level'
@@ -414,4 +432,8 @@ export type LiveWsEvent =
 	| {
 			type: 'plugin_run'
 			run: PluginRunRecord
+	  }
+	| {
+			type: 'telemetry_event'
+			entry: AiTelemetryEntry
 	  }

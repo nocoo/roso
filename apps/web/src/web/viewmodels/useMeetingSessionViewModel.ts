@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
+	AiTelemetryEntry,
 	AppSettings,
 	LiveWsEvent,
 	MeetingDetail,
@@ -21,6 +22,7 @@ import {
 	createInitialSessionState,
 	hydrateMeetingDetail,
 	type MeetingSessionState,
+	mergeTelemetryEntries,
 	reduceLiveWsEvent,
 } from './sessionState.ts'
 
@@ -65,7 +67,10 @@ export function useMeetingSessionViewModel() {
 					])
 
 				const liveData = liveRes.ok
-					? ((await liveRes.json()) as { helper?: { reachable?: boolean } })
+					? ((await liveRes.json()) as {
+							helper?: { reachable?: boolean }
+							recentTelemetry?: AiTelemetryEntry[]
+						})
 					: {}
 				const settingsData = settingsRes.ok
 					? ((await settingsRes.json()) as { settings: PublicAppSettings })
@@ -104,6 +109,7 @@ export function useMeetingSessionViewModel() {
 					plugins: pluginsData.plugins,
 					pluginRuns: pluginsData.runs,
 					helperReachable: Boolean(liveData.helper?.reachable),
+					telemetry: mergeTelemetryEntries(prev.telemetry, liveData.recentTelemetry ?? []),
 					activeView: options?.preserveView ? prev.activeView : liveMtg ? 'live' : 'meetings',
 				}))
 
@@ -123,6 +129,32 @@ export function useMeetingSessionViewModel() {
 	useEffect(() => {
 		void bootstrap()
 	}, [bootstrap])
+
+	useEffect(() => {
+		const timer = window.setInterval(() => {
+			if (document.hidden) return
+			void fetch('/api/live')
+				.then(async (res) => {
+					if (!res.ok) throw new Error(`HTTP ${res.status}`)
+					const liveData = (await res.json()) as {
+						helper?: { reachable?: boolean }
+						recentTelemetry?: AiTelemetryEntry[]
+					}
+					setState((prev) => ({
+						...prev,
+						helperReachable: Boolean(liveData.helper?.reachable),
+						telemetry: liveData.recentTelemetry
+							? mergeTelemetryEntries(prev.telemetry, liveData.recentTelemetry)
+							: prev.telemetry,
+					}))
+					setError(null)
+				})
+				.catch((err) => {
+					setError(err instanceof Error ? err.message : 'Daemon 连接中断')
+				})
+		}, 15_000)
+		return () => window.clearInterval(timer)
+	}, [])
 
 	useEffect(() => {
 		let disposed = false

@@ -27,6 +27,25 @@ export interface MagpieJevSegmentDeciderOptions {
 	model?: string
 	timeoutMs?: number
 	fetchImpl?: typeof globalThis.fetch
+	onDecisionStart?: (meta: {
+		id: string
+		track: AudioTrack
+		silenceMs: number
+		waitCount: number
+		model: string
+	}) => void
+	onDecision?: (meta: {
+		id: string
+		track: AudioTrack
+		decision: SegmentDecision
+		outcome: 'split' | 'wait' | 'fallback'
+		confidence?: number
+		waitProb?: number
+		latencyMs: number
+		silenceMs: number
+		waitCount: number
+		model: string
+	}) => void
 }
 
 export class MagpieJevSegmentDecider implements SegmentDecider {
@@ -35,6 +54,9 @@ export class MagpieJevSegmentDecider implements SegmentDecider {
 	private readonly model: string
 	private readonly timeoutMs: number
 	private readonly fetchFn: typeof globalThis.fetch
+	private readonly onDecisionStart?: MagpieJevSegmentDeciderOptions['onDecisionStart']
+	private readonly onDecision?: MagpieJevSegmentDeciderOptions['onDecision']
+	private seq = 0
 
 	constructor(options: MagpieJevSegmentDeciderOptions) {
 		this.baseUrl = options.baseUrl.replace(/\/+$/, '')
@@ -42,11 +64,24 @@ export class MagpieJevSegmentDecider implements SegmentDecider {
 		this.model = options.model?.trim() || DEFAULT_SEGMENTATION_MODEL
 		this.timeoutMs = options.timeoutMs ?? 1800
 		this.fetchFn = options.fetchImpl ?? globalThis.fetch
+		this.onDecisionStart = options.onDecisionStart
+		this.onDecision = options.onDecision
 	}
 
 	async decideSplit(input: SegmentDecisionInput): Promise<SegmentDecision> {
 		const transcript = input.text.trim()
 		if (!transcript || !this.baseUrl) return 'split'
+
+		const id = `jev-${++this.seq}`
+		const t0 = performance.now()
+		const silenceMs = Math.round(input.silenceMs)
+		this.onDecisionStart?.({
+			id,
+			track: input.track,
+			silenceMs,
+			waitCount: input.waitCount,
+			model: this.model,
+		})
 
 		const headers: Record<string, string> = { 'Content-Type': 'application/json' }
 		if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`
@@ -61,7 +96,7 @@ export class MagpieJevSegmentDecider implements SegmentDecider {
 					state: {
 						track: input.track,
 						transcript: transcript.slice(-1200),
-						silence_ms: Math.round(input.silenceMs),
+						silence_ms: silenceMs,
 						speech_duration_ms: Math.round(input.speechDurationMs),
 						wait_count: input.waitCount,
 					},
@@ -79,23 +114,88 @@ export class MagpieJevSegmentDecider implements SegmentDecider {
 					},
 				}),
 			})
-			if (!res.ok) return 'split'
+			const latencyMs = Math.round(performance.now() - t0)
+			if (!res.ok) {
+				this.onDecision?.({
+					id,
+					track: input.track,
+					decision: 'split',
+					outcome: 'fallback',
+					latencyMs,
+					silenceMs,
+					waitCount: input.waitCount,
+					model: this.model,
+				})
+				return 'split'
+			}
 
 			const data = (await res.json()) as {
 				answers?: {
 					segment_action?: {
 						choice?: string
+						confidence?: number
 						probabilities?: Record<string, number>
 					}
 				}
 			}
 			const answer = data.answers?.segment_action
-			if (answer?.choice !== 'wait') return 'split'
-			const waitProb = answer.probabilities?.wait
-			if (typeof waitProb === 'number' && waitProb < 0.55) return 'split'
+			const waitProb = answer?.probabilities?.wait
+			const confidence = typeof answer?.confidence === 'number' ? answer.confidence : undefined
+			if (answer?.choice !== 'wait') {
+				this.onDecision?.({
+					id,
+					track: input.track,
+					decision: 'split',
+					outcome: 'split',
+					confidence,
+					waitProb,
+					latencyMs,
+					silenceMs,
+					waitCount: input.waitCount,
+					model: this.model,
+				})
+				return 'split'
+			}
+			if (typeof waitProb === 'number' && waitProb < 0.55) {
+				this.onDecision?.({
+					id,
+					track: input.track,
+					decision: 'split',
+					outcome: 'fallback',
+					confidence,
+					waitProb,
+					latencyMs,
+					silenceMs,
+					waitCount: input.waitCount,
+					model: this.model,
+				})
+				return 'split'
+			}
+			this.onDecision?.({
+				id,
+				track: input.track,
+				decision: 'wait',
+				outcome: 'wait',
+				confidence,
+				waitProb,
+				latencyMs,
+				silenceMs,
+				waitCount: input.waitCount,
+				model: this.model,
+			})
 			return 'wait'
 		} catch {
 			// Fail open to silence-based segmentation so live transcription never stalls
+			this.onDecision?.({
+				id,
+				track: input.track,
+				decision: 'split',
+				outcome: 'fallback',
+				latencyMs: Math.round(performance.now() - t0),
+				silenceMs,
+				waitCount: input.waitCount,
+				model: this.model,
+			})
 			return 'split'
 		}
 	}

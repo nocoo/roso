@@ -469,6 +469,9 @@ describe('STT and LLM Providers', () => {
 			},
 		}
 
+		const deciderStarts: Array<{ id: string; track: string }> = []
+		const deciderOutcomes: Array<{ id: string; decision: string; outcome: string }> = []
+
 		const decider = new MagpieJevSegmentDecider({
 			baseUrl: 'http://127.0.0.1:3425/v1',
 			apiKey: 'magpie',
@@ -477,6 +480,9 @@ describe('STT and LLM Providers', () => {
 				deciderRequests.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
 				return new Response(JSON.stringify(nextReply.body), { status: nextReply.status })
 			}) as typeof fetch,
+			onDecisionStart: (meta) => deciderStarts.push({ id: meta.id, track: meta.track }),
+			onDecision: (meta) =>
+				deciderOutcomes.push({ id: meta.id, decision: meta.decision, outcome: meta.outcome }),
 		})
 
 		assert.equal(
@@ -490,6 +496,25 @@ describe('STT and LLM Providers', () => {
 			'wait',
 		)
 		assert.equal(deciderRequests[0]?.model, 'typesafe/jev-latest')
+
+		nextReply = {
+			status: 200,
+			body: {
+				answers: {
+					segment_action: { choice: 'split', probabilities: { split: 0.96, wait: 0.04 } },
+				},
+			},
+		}
+		assert.equal(
+			await decider.decideSplit({
+				track: 'mic',
+				text: '这句话说完了。',
+				silenceMs: 1400,
+				speechDurationMs: 2800,
+				waitCount: 0,
+			}),
+			'split',
+		)
 
 		nextReply = {
 			status: 200,
@@ -520,6 +545,11 @@ describe('STT and LLM Providers', () => {
 				waitCount: 0,
 			}),
 			'split',
+		)
+		assert.equal(deciderStarts.length, 4)
+		assert.deepEqual(
+			deciderOutcomes.map((o) => o.outcome),
+			['wait', 'split', 'fallback', 'fallback'],
 		)
 
 		const failingDecider = new MagpieJevSegmentDecider({

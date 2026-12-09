@@ -249,6 +249,12 @@ describe('MeetingOrchestrator', () => {
 			assert.ok(events.some((e) => e.type === 'transcript_committed'))
 			assert.ok(events.some((e) => e.type === 'workspace_updated'))
 			assert.ok(events.some((e) => e.type === 'notes_updated'))
+			for (const kind of ['stt', 'workspace', 'translation', 'notes', 'copilot'] as const) {
+				assert.ok(
+					events.some((e) => e.type === 'telemetry_event' && e.entry.kind === kind),
+					`expected telemetry_event for kind=${kind}`,
+				)
+			}
 
 			await orch.closeAll()
 			vault.close()
