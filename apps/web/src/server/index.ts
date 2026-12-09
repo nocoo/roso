@@ -15,6 +15,7 @@ import {
 	type TagColor,
 } from '../shared/types.ts'
 import { AppSettingsStore, type UpdateAppSettingsInput } from './appSettings.ts'
+import { AudioIntelSidecarManager, connectDiarizationStream } from './audioIntel.ts'
 import { MeetingOrchestrator } from './orchestrator.ts'
 import { PluginHost, resolveSafeArtifactPath } from './pluginHost.ts'
 import {
@@ -128,6 +129,8 @@ export interface DaemonOptions {
 	sttProvider?: SttProvider
 	llmProvider?: LlmProvider
 	translationLlmProvider?: LlmProvider
+	audioIntelManager?: AudioIntelSidecarManager
+	autoSpawnAudioIntel?: boolean
 	periodicIntervalMs?: number
 	firstTickDelayMs?: number
 	mockAutoPulseMs?: number
@@ -275,6 +278,12 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 	const helperHttpUrl = options.helperHttpUrl ?? `http://127.0.0.1:${helperPort}`
 	const helperWsUrl = options.helperWsUrl ?? `ws://127.0.0.1:${helperPort}`
 	const useMockEnv = process.env.ROSO_AI_MOCK === '1'
+	const audioIntelManager =
+		options.audioIntelManager ??
+		new AudioIntelSidecarManager({
+			autoSpawn: options.autoSpawnAudioIntel ?? (!useMockEnv && !options.sttProvider),
+		})
+	void audioIntelManager.syncWithSettings(settings.get().audioIntel)
 
 	const getPublicSettings = (): PublicAppSettings => {
 		const pub = settings.getPublic(vault.stats())
@@ -407,6 +416,19 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			getSttProvider,
 			getLlmProvider,
 			getTranslationLlmProvider,
+			getDiarizationClient: async ({ meetingId, track, prefix, onEvent }) => {
+				const cfg = settings.get().audioIntel
+				if (!cfg.enabled || cfg.profile === 'off') return null
+				const health = await audioIntelManager.syncWithSettings(cfg)
+				if (!health.reachable) return null
+				return connectDiarizationStream({
+					sidecarUrl: cfg.sidecarUrl,
+					meetingId,
+					track,
+					prefix,
+					onEvent,
+				})
+			},
 			getReasoningEffort: () => settings.get().llm.reasoningEffort,
 			getTranslationReasoningEffort: () => settings.get().translationLlm.reasoningEffort,
 			onEvent: broadcast,
@@ -447,12 +469,16 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 
 		try {
 			if (method === 'GET' && path === '/api/live') {
-				const helper = await checkHelperHealth()
+				const [helper, audioIntel] = await Promise.all([
+					checkHelperHealth(),
+					audioIntelManager.checkHealth(settings.get().audioIntel),
+				])
 				sendJson(res, 200, {
 					status: 'ok',
 					service: 'roso-daemon',
 					workspaceDir: vault.rootDir,
 					helper,
+					audioIntel,
 					recentTelemetry,
 				})
 				return
@@ -473,12 +499,34 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					vault = new WorkspaceVault(updated.workspaceRootDir)
 					orchestrator = createOrchestratorForVault(vault)
 				}
-				sendJson(res, 200, { settings: getPublicSettings() })
+				const audioIntel = patch.audioIntel
+					? await audioIntelManager.syncWithSettings(updated.audioIntel)
+					: await audioIntelManager.checkHealth(updated.audioIntel)
+				sendJson(res, 200, { settings: getPublicSettings(), audioIntel })
 				return
 			}
 
 			if (method === 'POST' && path === '/api/settings/test') {
-				const body = (await readJsonBody(req)) as { target?: 'llm' | 'translationLlm' | 'stt' }
+				const body = (await readJsonBody(req)) as {
+					target?: 'llm' | 'translationLlm' | 'stt' | 'audioIntel'
+				}
+				if (body.target === 'audioIntel') {
+					const t0 = performance.now()
+					const cfg = settings.get().audioIntel
+					const health = cfg.enabled
+						? await audioIntelManager.syncWithSettings(cfg)
+						: await audioIntelManager.checkHealth(cfg)
+					const latencyMs = Math.round(performance.now() - t0)
+					sendJson(res, 200, {
+						ok: health.reachable,
+						latencyMs,
+						message: health.reachable
+							? `Audio-Intel 就绪 (${health.profile} · ${health.diarization.vramMb} MB)`
+							: health.error || 'Audio-Intel Sidecar 未运行',
+						health,
+					})
+					return
+				}
 				if (body.target === 'stt') {
 					const provider = getSttProvider()
 					const result = provider.probeConnection
@@ -926,6 +974,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			}
 			wsClients.clear()
 			await orchestrator.closeAll()
+			await audioIntelManager.close()
 			await new Promise<void>((resolveClose) => {
 				wss.close(() => {
 					if (server.listening) {

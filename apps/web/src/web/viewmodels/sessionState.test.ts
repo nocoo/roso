@@ -593,6 +593,14 @@ describe('sessionState ViewModel reducer', () => {
 				batchModel: 'gemini-3.5-transcribe',
 				segmentationModel: 'typesafe/jev-latest',
 			},
+			audioIntel: {
+				enabled: false,
+				profile: 'full' as const,
+				sidecarUrl: 'http://127.0.0.1:57068',
+				diarizationModel: 'mlx-community/Nemotron-3-Diarization-8bit',
+				audioJevModel: 'vanch007/Qwen-Audio-3.1-Jev-MLX-4bit',
+				idleUnloadSec: 600,
+			},
 			translation: { enabled: false, targetLang: 'zh' as const, scope: 'auto' as const },
 			enabledPlugins: [],
 			stats: { meetingCount: 0, turnCount: 0 },
@@ -733,5 +741,179 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(fallbackActive.stt.state, 'busy')
 		assert.equal(fallbackActive.jev.state, 'error')
 		assert.equal(fallbackActive.translation.state, 'ok')
+		assert.equal(fallbackActive.diarization, undefined)
+
+		// Audio-Intel enabled: diarization chip + monitor subsystem states
+		const enabledSettings = {
+			...geminiSettings,
+			audioIntel: { ...geminiSettings.audioIntel, enabled: true, profile: 'full' as const },
+		}
+		const reachableHealth = {
+			reachable: true,
+			managed: true,
+			profile: 'full' as const,
+			sidecarUrl: 'http://127.0.0.1:57068',
+			diarization: {
+				ready: true,
+				model: 'mlx-community/Nemotron-3-Diarization-8bit',
+				activeSessions: 0,
+				vramMb: 102.4,
+			},
+			audioJev: {
+				ready: false,
+				model: 'vanch007/Qwen-Audio-3.1-Jev-MLX-4bit',
+				loaded: false,
+				vramMb: 0,
+			},
+		}
+		const unreachableHealth = {
+			...reachableHealth,
+			reachable: false,
+			error: 'connection refused',
+		}
+
+		const diarReady = deriveLiveStageModels({
+			settings: enabledSettings,
+			audioIntelHealth: reachableHealth,
+			telemetry: [],
+			paused: false,
+			interimActive: false,
+			audioActive: false,
+			remoteAudioActive: false,
+			translateEnabled: false,
+		})
+		assert.equal(diarReady.diarization?.model, 'Nemotron-3-Diarization-8bit')
+		assert.equal(diarReady.diarization?.state, 'ok')
+		assert.equal(diarReady.diarization?.detail, '102 MB VRAM')
+
+		const diarBusy = deriveLiveStageModels({
+			settings: enabledSettings,
+			audioIntelHealth: reachableHealth,
+			telemetry: [],
+			paused: false,
+			interimActive: false,
+			audioActive: true,
+			remoteAudioActive: true,
+			translateEnabled: false,
+		})
+		assert.equal(diarBusy.diarization?.state, 'busy')
+
+		const diarError = deriveLiveStageModels({
+			settings: enabledSettings,
+			audioIntelHealth: unreachableHealth,
+			telemetry: [],
+			paused: false,
+			interimActive: false,
+			audioActive: false,
+			remoteAudioActive: false,
+			translateEnabled: false,
+		})
+		assert.equal(diarError.diarization?.state, 'error')
+		assert.equal(diarError.diarization?.detail, 'connection refused')
+
+		const diarPaused = deriveLiveStageModels({
+			settings: enabledSettings,
+			audioIntelHealth: reachableHealth,
+			telemetry: [],
+			paused: true,
+			interimActive: false,
+			audioActive: true,
+			remoteAudioActive: true,
+			translateEnabled: false,
+		})
+		assert.equal(diarPaused.diarization?.state, 'idle')
+
+		const monOff = summarizeSystemMonitor({
+			meetings: [],
+			settings: geminiSettings,
+			helperReachable: false,
+			audioIntelHealth: null,
+			daemonError: null,
+			telemetry: [],
+			aiStatus: createInitialSessionState().aiStatus,
+		})
+		assert.equal(monOff.subsystems.audioIntel.status, 'idle')
+		assert.equal(monOff.subsystems.audioIntel.label, '未开启')
+
+		const monReady = summarizeSystemMonitor({
+			meetings: [],
+			settings: enabledSettings,
+			helperReachable: true,
+			audioIntelHealth: reachableHealth,
+			daemonError: null,
+			telemetry: [],
+			aiStatus: createInitialSessionState().aiStatus,
+		})
+		assert.equal(monReady.subsystems.audioIntel.status, 'ok')
+		assert.equal(monReady.subsystems.audioIntel.meta, '102MB')
+		assert.equal(monReady.hasError, false)
+
+		const monBusy = summarizeSystemMonitor({
+			meetings: [],
+			settings: enabledSettings,
+			helperReachable: true,
+			audioIntelHealth: {
+				...reachableHealth,
+				diarization: { ...reachableHealth.diarization, activeSessions: 1, vramMb: 0 },
+			},
+			daemonError: null,
+			telemetry: [],
+			aiStatus: createInitialSessionState().aiStatus,
+		})
+		assert.equal(monBusy.subsystems.audioIntel.status, 'busy')
+		assert.equal(monBusy.subsystems.audioIntel.label, '分离中')
+		assert.equal(monBusy.subsystems.audioIntel.meta, 'full')
+
+		const monUnreachable = summarizeSystemMonitor({
+			meetings: [],
+			settings: enabledSettings,
+			helperReachable: true,
+			audioIntelHealth: unreachableHealth,
+			daemonError: null,
+			telemetry: [],
+			aiStatus: createInitialSessionState().aiStatus,
+		})
+		assert.equal(monUnreachable.subsystems.audioIntel.status, 'error')
+		assert.equal(monUnreachable.hasError, true)
+
+		const monProbing = summarizeSystemMonitor({
+			meetings: [],
+			settings: enabledSettings,
+			helperReachable: true,
+			audioIntelHealth: null,
+			daemonError: null,
+			telemetry: [
+				{
+					id: 'diar-err',
+					at: '2026-12-09T01:10:00.000Z',
+					kind: 'diarization',
+					status: 'error',
+					label: '分离流断开',
+				},
+			],
+			aiStatus: createInitialSessionState().aiStatus,
+		})
+		assert.equal(monProbing.subsystems.audioIntel.status, 'idle')
+		assert.equal(monProbing.subsystems.audioIntel.label, '探测中')
+
+		const monDiarErr = summarizeSystemMonitor({
+			meetings: [],
+			settings: enabledSettings,
+			helperReachable: true,
+			audioIntelHealth: reachableHealth,
+			daemonError: null,
+			telemetry: [
+				{
+					id: 'diar-err',
+					at: '2026-12-09T01:10:00.000Z',
+					kind: 'diarization',
+					status: 'error',
+					label: '分离流断开',
+				},
+			],
+			aiStatus: createInitialSessionState().aiStatus,
+		})
+		assert.equal(monDiarErr.subsystems.audioIntel.status, 'error')
+		assert.equal(monDiarErr.hasError, true)
 	})
 })

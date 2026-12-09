@@ -26,6 +26,8 @@ import { Check, FolderOpen, KeyRound, Plus } from '@nocoo/basalt/icons'
 import { useEffect, useState } from 'react'
 import type {
 	AppSettings,
+	AudioIntelHealth,
+	AudioIntelProfile,
 	PluginManifest,
 	PublicAppSettings,
 	ReasoningEffort,
@@ -36,13 +38,14 @@ const SECTIONS = [
 	{ id: 'workspace', label: '工作区' },
 	{ id: 'llm', label: '语言模型' },
 	{ id: 'stt', label: '语音转录' },
+	{ id: 'audio-intel', label: '本地音频智能' },
 	{ id: 'translation', label: '翻译' },
 	{ id: 'glossary', label: '热词表' },
 	{ id: 'plugins', label: '插件' },
 	{ id: 'appearance', label: '外观' },
 ]
 
-type ConnectionTestTarget = 'llm' | 'translationLlm' | 'stt'
+type ConnectionTestTarget = 'llm' | 'translationLlm' | 'stt' | 'audioIntel'
 
 function TestButton({
 	target,
@@ -77,6 +80,7 @@ function TestButton({
 
 export function SettingsView({
 	settings,
+	audioIntelHealth = null,
 	glossary,
 	plugins,
 	theme,
@@ -88,6 +92,7 @@ export function SettingsView({
 	notify,
 }: {
 	settings: PublicAppSettings | null
+	audioIntelHealth?: AudioIntelHealth | null
 	glossary: string[]
 	plugins: Array<PluginManifest & { enabled: boolean }>
 	theme: 'light' | 'dark'
@@ -98,6 +103,7 @@ export function SettingsView({
 		llm?: Partial<AppSettings['llm']>
 		translationLlm?: Partial<AppSettings['translationLlm']>
 		stt?: Partial<AppSettings['stt']>
+		audioIntel?: Partial<AppSettings['audioIntel']>
 		translation?: Partial<AppSettings['translation']>
 		enabledPlugins?: string[]
 	}) => Promise<PublicAppSettings>
@@ -129,6 +135,22 @@ export function SettingsView({
 		settings?.stt.streamingModel ?? 'gemini-3.5-transcribe-live',
 	)
 	const [batchModel, setBatchModel] = useState(settings?.stt.batchModel ?? 'gemini-3.5-transcribe')
+
+	const [audioIntelEnabled, setAudioIntelEnabled] = useState(settings?.audioIntel.enabled ?? false)
+	const [audioIntelProfile, setAudioIntelProfile] = useState<AudioIntelProfile>(
+		settings?.audioIntel.profile && settings.audioIntel.profile !== 'off'
+			? settings.audioIntel.profile
+			: 'full',
+	)
+	const [audioIntelSidecarUrl, setAudioIntelSidecarUrl] = useState(
+		settings?.audioIntel.sidecarUrl ?? 'http://127.0.0.1:57068',
+	)
+	const [audioIntelDiarModel, setAudioIntelDiarModel] = useState(
+		settings?.audioIntel.diarizationModel ?? 'mlx-community/Nemotron-3-Diarization-8bit',
+	)
+	const [audioIntelIdleMin, setAudioIntelIdleMin] = useState(
+		String(Math.round((settings?.audioIntel.idleUnloadSec ?? 600) / 60)),
+	)
 
 	const [transEnabled, setTransEnabled] = useState(settings?.translation.enabled ?? false)
 	const [transLang, setTransLang] = useState<TranslationSettings['targetLang']>(
@@ -162,6 +184,15 @@ export function SettingsView({
 		setSttBaseUrl(settings.stt.baseUrl)
 		setStreamingModel(settings.stt.streamingModel)
 		setBatchModel(settings.stt.batchModel)
+		setAudioIntelEnabled(settings.audioIntel.enabled)
+		setAudioIntelProfile(
+			settings.audioIntel.profile && settings.audioIntel.profile !== 'off'
+				? settings.audioIntel.profile
+				: 'full',
+		)
+		setAudioIntelSidecarUrl(settings.audioIntel.sidecarUrl)
+		setAudioIntelDiarModel(settings.audioIntel.diarizationModel)
+		setAudioIntelIdleMin(String(Math.round(settings.audioIntel.idleUnloadSec / 60)))
 		setTransEnabled(settings.translation.enabled)
 		setTransLang(settings.translation.targetLang)
 		setTransScope(settings.translation.scope)
@@ -191,6 +222,13 @@ export function SettingsView({
 					...(editingSttKey ? { apiKey: sttApiKeyDraft } : {}),
 					streamingModel,
 					batchModel,
+				},
+				audioIntel: {
+					enabled: audioIntelEnabled,
+					profile: audioIntelProfile,
+					sidecarUrl: audioIntelSidecarUrl,
+					diarizationModel: audioIntelDiarModel,
+					idleUnloadSec: Math.max(0, (Number.parseInt(audioIntelIdleMin, 10) || 0) * 60),
 				},
 				translation: {
 					enabled: transEnabled,
@@ -437,6 +475,122 @@ export function SettingsView({
 												onChange={(e) => setBatchModel(e.target.value)}
 												className="min-w-40 flex-1 font-basalt-mono"
 											/>
+										</div>
+									</Field>
+								</LayerCard.Body>
+							</LayerCard>
+						</SectionRule>
+					</section>
+
+					<section id="set-audio-intel">
+						<SectionRule
+							title="本地音频智能"
+							hint="Apple Silicon MLX Sidecar · Nemotron 实时说话人分离与 Audio-Jev 声学理解"
+						>
+							<LayerCard>
+								<LayerCard.Body className="space-y-basalt-layout">
+									<div className="flex items-center justify-between gap-basalt-space-lg">
+										<div className="space-y-basalt-space-xs">
+											<Text size="md" bold>
+												启用本地音频智能
+											</Text>
+											<Text size="sm" tone="muted">
+												开启后 Daemon 自动托管本机 MLX 进程，实时分离说话人并跳过云端批量校准
+											</Text>
+										</div>
+										<Switch
+											aria-label="启用本地音频智能"
+											checked={audioIntelEnabled}
+											onCheckedChange={setAudioIntelEnabled}
+										/>
+									</div>
+
+									<Separator />
+
+									<Field
+										label="音频智能档位"
+										hint="分离模型常驻约 130 MB；Audio-Jev 按需加载，空闲后自动卸载释放内存"
+									>
+										<Select
+											value={audioIntelProfile}
+											onValueChange={(v) => setAudioIntelProfile(v as AudioIntelProfile)}
+										>
+											<SelectTrigger aria-label="音频智能档位">
+												<SelectValue />
+											</SelectTrigger>
+											<SelectContent>
+												<SelectItem value="diarization">
+													仅说话人分离 · Nemotron-3 8-bit (~130 MB)
+												</SelectItem>
+												<SelectItem value="lite">
+													轻量声学理解 · Nemotron + Audio-Jev Tiny (~2.2 GB)
+												</SelectItem>
+												<SelectItem value="full">
+													完整声学理解 · Nemotron + Audio-Jev 4-bit (~20.5 GB，推荐 M5 Max)
+												</SelectItem>
+											</SelectContent>
+										</Select>
+									</Field>
+
+									<Field
+										label="说话人分离模型"
+										hint="使用 Nemotron-3-Diarization-8bit 内置 512 维声纹锚点实现跨段全局对齐"
+									>
+										<Input
+											aria-label="说话人分离模型"
+											value={audioIntelDiarModel}
+											onChange={(e) => setAudioIntelDiarModel(e.target.value)}
+											className="font-basalt-mono"
+										/>
+									</Field>
+
+									<Field
+										label="Sidecar 地址与空闲卸载"
+										hint="默认由 Daemon 自动拉起 127.0.0.1:57068；填 0 表示常驻不自动卸载"
+									>
+										<div className="flex flex-wrap items-center gap-basalt-space-sm">
+											<Input
+												aria-label="Audio-Intel Sidecar 地址"
+												value={audioIntelSidecarUrl}
+												onChange={(e) => setAudioIntelSidecarUrl(e.target.value)}
+												className="min-w-48 flex-1 font-basalt-mono"
+											/>
+											<Input
+												aria-label="空闲卸载分钟数"
+												type="number"
+												min={0}
+												max={180}
+												value={audioIntelIdleMin}
+												onChange={(e) => setAudioIntelIdleMin(e.target.value)}
+												className="w-28 font-basalt-mono tabular-nums"
+											/>
+											<Text size="sm" tone="muted" className="shrink-0">
+												分钟后卸载
+											</Text>
+										</div>
+									</Field>
+
+									<Separator />
+
+									<Field label="Sidecar 状态" hint="保存设置后会立即按开关拉起或停止本地 MLX 进程">
+										<div className="flex flex-wrap items-center gap-basalt-space-sm">
+											<Badge
+												tone={
+													audioIntelHealth?.reachable
+														? 'success'
+														: audioIntelEnabled
+															? 'warning'
+															: 'neutral'
+												}
+												dot
+											>
+												{audioIntelHealth?.reachable
+													? `运行中 · ${Math.round(audioIntelHealth.diarization.vramMb + audioIntelHealth.audioJev.vramMb)} MB VRAM`
+													: audioIntelEnabled
+														? '未连接（保存后自动拉起）'
+														: '已关闭'}
+											</Badge>
+											<TestButton target="audioIntel" onTest={onTestConnection} notify={notify} />
 										</div>
 									</Field>
 								</LayerCard.Body>

@@ -20,6 +20,12 @@ import type {
 	WorkspaceEntity,
 	WorkspaceEntityKind,
 } from '../shared/types.ts'
+import {
+	type DiarizationEvent,
+	type DiarizationSegment,
+	type DiarizationStreamClient,
+	resolveDiarizedSpeaker,
+} from './audioIntel.ts'
 import type {
 	FastTranscribedPhrase,
 	LlmProvider,
@@ -993,6 +999,11 @@ interface ActiveSession {
 	periodicTimer: ReturnType<typeof setTimeout> | null
 	hasRunFirstTick: boolean
 	nextTickAtMs: number
+	diarTrack: AudioTrack
+	diarizer: DiarizationStreamClient | null
+	diarSegments: DiarizationSegment[]
+	activeDiarizedSpeaker: string | null
+	hasLiveDiarization: boolean
 }
 
 interface AiQueueState {
@@ -1020,6 +1031,12 @@ export interface OrchestratorOptions {
 	getSttProvider: () => SttProvider
 	getLlmProvider: () => LlmProvider
 	getTranslationLlmProvider?: () => LlmProvider
+	getDiarizationClient?: (input: {
+		meetingId: string
+		track: AudioTrack
+		prefix: string
+		onEvent: (event: DiarizationEvent) => void
+	}) => Promise<DiarizationStreamClient | null>
 	getReasoningEffort?: () => ReasoningEffort
 	getTranslationReasoningEffort?: () => ReasoningEffort
 	translationConcurrency?: number
@@ -1035,6 +1052,7 @@ export class MeetingOrchestrator {
 	private readonly getStt: () => SttProvider
 	private readonly getLlm: () => LlmProvider
 	private readonly getTranslationLlm: () => LlmProvider
+	private readonly getDiarizationClient?: OrchestratorOptions['getDiarizationClient']
 	private readonly getEffort: () => ReasoningEffort
 	private readonly getTranslationEffort: () => ReasoningEffort
 	private readonly translationConcurrency: number
@@ -1054,6 +1072,7 @@ export class MeetingOrchestrator {
 		this.getStt = options.getSttProvider
 		this.getLlm = options.getLlmProvider
 		this.getTranslationLlm = options.getTranslationLlmProvider ?? options.getLlmProvider
+		this.getDiarizationClient = options.getDiarizationClient
 		this.getEffort = options.getReasoningEffort ?? (() => 'medium')
 		this.getTranslationEffort = options.getTranslationReasoningEffort ?? (() => 'low')
 		this.translationConcurrency = Math.max(1, options.translationConcurrency ?? 3)
@@ -1206,6 +1225,11 @@ export class MeetingOrchestrator {
 			periodicTimer: null,
 			hasRunFirstTick: detail.turns.length > 0 || detail.workspace.timelineNodes.length > 0,
 			nextTickAtMs: 0,
+			diarTrack: detail.mode === 'dual' ? 'remote' : 'mic',
+			diarizer: null,
+			diarSegments: [],
+			activeDiarizedSpeaker: null,
+			hasLiveDiarization: false,
 		}
 		this.sessions.set(meetingId, session)
 
@@ -1219,6 +1243,7 @@ export class MeetingOrchestrator {
 			session.remoteWriter?.close()
 			throw err
 		}
+		await this.attachDiarizerIfAvailable(session, detail.mode)
 		session.startedAtMs = Date.now()
 		this.connectHelperOrMockPulse(session, stt, detail.mode)
 		this.armPeriodicTimer(session, this.periodicIntervalMs)
@@ -1262,6 +1287,115 @@ export class MeetingOrchestrator {
 			model: stt.id,
 			meetingId: session.meetingId,
 		})
+	}
+
+	private async attachDiarizerIfAvailable(
+		session: ActiveSession,
+		mode: 'dual' | 'mic',
+	): Promise<void> {
+		if (!this.getDiarizationClient) return
+		const prefix = mode === 'dual' ? '远端' : '参会者'
+		try {
+			const client = await this.getDiarizationClient({
+				meetingId: session.meetingId,
+				track: session.diarTrack,
+				prefix,
+				onEvent: (ev) => this.handleDiarizationEvent(session, ev),
+			})
+			if (!client) return
+			session.diarizer = client
+			this.emitTelemetry({
+				kind: 'diarization',
+				status: 'ok',
+				label: 'Nemotron 分离已连接',
+				detail: `${session.diarTrack} · Ultra-RT`,
+				model: 'nemotron-3-8bit',
+				meetingId: session.meetingId,
+			})
+		} catch {
+			session.diarizer = null
+		}
+	}
+
+	private handleDiarizationEvent(session: ActiveSession, ev: DiarizationEvent): void {
+		if (this.discarded.has(session.meetingId)) return
+
+		if (ev.type === 'speaker_active') {
+			session.activeDiarizedSpeaker = ev.globalSpeaker
+			session.hasLiveDiarization = true
+			return
+		}
+
+		if (ev.type === 'diar_segment') {
+			session.hasLiveDiarization = true
+			session.diarSegments.push({
+				startMs: ev.startMs,
+				endMs: ev.endMs,
+				localSpeaker: ev.localSpeaker,
+				globalSpeaker: ev.globalSpeaker,
+				overlap: ev.overlap,
+			})
+			if (session.diarSegments.length > 200) {
+				session.diarSegments.splice(0, session.diarSegments.length - 200)
+			}
+			return
+		}
+
+		if (ev.type === 'speaker_change') {
+			session.hasLiveDiarization = true
+			session.activeDiarizedSpeaker = ev.toSpeaker
+			const targetStt = session.diarTrack === 'remote' ? session.remoteStt : session.micStt
+			targetStt?.forceSplit?.({
+				reason: 'speaker_change',
+				nextSpeakerLabel: ev.toSpeaker,
+			})
+			this.emitTelemetry({
+				kind: 'diarization',
+				status: 'split',
+				label: '说话人切换切段',
+				detail: `${ev.fromSpeaker} → ${ev.toSpeaker}`,
+				model: 'nemotron-3-8bit',
+				meetingId: session.meetingId,
+			})
+			return
+		}
+
+		if (ev.type === 'speaker_merged') {
+			session.hasLiveDiarization = true
+			if (session.activeDiarizedSpeaker === ev.fromSpeaker) {
+				session.activeDiarizedSpeaker = ev.intoSpeaker
+			}
+			for (const seg of session.diarSegments) {
+				if (seg.globalSpeaker === ev.fromSpeaker) {
+					seg.globalSpeaker = ev.intoSpeaker
+				}
+			}
+			const fresh = this.vault.getMeeting(session.meetingId)
+			if (fresh) {
+				let changed = false
+				const nextTurns = fresh.turns.map((turn) => {
+					const base = turn.speaker.replace(/\s*\([^)]*\)\s*$/, '').trim()
+					if (base !== ev.fromSpeaker) return turn
+					changed = true
+					return {
+						...turn,
+						speaker: formatSpeakerWithEntities(ev.intoSpeaker, fresh.workspace.entities),
+					}
+				})
+				if (changed) {
+					this.vault.replaceAllTurns(session.meetingId, nextTurns)
+					this.emit({ type: 'transcript_updated', meetingId: session.meetingId, turns: nextTurns })
+				}
+			}
+			this.emitTelemetry({
+				kind: 'diarization',
+				status: 'ok',
+				label: '声纹槽位归并',
+				detail: `${ev.fromSpeaker} → ${ev.intoSpeaker} · ${Math.round(ev.similarity * 100)}%`,
+				model: 'nemotron-3-8bit',
+				meetingId: session.meetingId,
+			})
+		}
 	}
 
 	private connectHelperOrMockPulse(
@@ -1331,14 +1465,23 @@ export class MeetingOrchestrator {
 
 		const level = computePcmRmsLevel(pcm16)
 
+		const frameMs = Math.round((pcm16.length / 16000) * 1000)
 		if (track === 'mic') {
 			session.micWriter.appendPcm16(pcm16)
 			session.micLevel = level
-			session.micStt?.pushPcm('mic', pcm16, session.micWriter.durationMs)
+			const endMs = session.micWriter.durationMs
+			session.micStt?.pushPcm('mic', pcm16, endMs)
+			if (session.diarTrack === 'mic') {
+				session.diarizer?.pushPcm(pcm16, Math.max(0, endMs - frameMs))
+			}
 		} else if (session.remoteWriter) {
 			session.remoteWriter.appendPcm16(pcm16)
 			session.remoteLevel = level
-			session.remoteStt?.pushPcm('remote', pcm16, session.remoteWriter.durationMs)
+			const endMs = session.remoteWriter.durationMs
+			session.remoteStt?.pushPcm('remote', pcm16, endMs)
+			if (session.diarTrack === 'remote') {
+				session.diarizer?.pushPcm(pcm16, Math.max(0, endMs - frameMs))
+			}
 		}
 
 		const now = Date.now()
@@ -1370,9 +1513,15 @@ export class MeetingOrchestrator {
 		const startMs = Math.max(0, ev.startMs)
 		const endMs = Math.max(startMs + 200, ev.endMs)
 		const currentEntities = this.vault.getMeeting(session.meetingId)?.workspace.entities ?? []
-		const speaker = formatSpeakerWithEntities(ev.speakerLabel, currentEntities)
 
 		if (ev.type === 'interim') {
+			const baseSpeaker =
+				ev.track === session.diarTrack &&
+				session.hasLiveDiarization &&
+				session.activeDiarizedSpeaker
+					? session.activeDiarizedSpeaker
+					: ev.speakerLabel
+			const speaker = formatSpeakerWithEntities(baseSpeaker, currentEntities)
 			this.emit({
 				type: 'transcript_interim',
 				meetingId: session.meetingId,
@@ -1392,6 +1541,19 @@ export class MeetingOrchestrator {
 			return
 		}
 
+		let resolvedSpeaker = ev.speakerLabel
+		let overlap = false
+		if (ev.track === session.diarTrack && session.hasLiveDiarization) {
+			const matched = resolveDiarizedSpeaker(
+				{ startMs, endMs },
+				session.diarSegments,
+				session.activeDiarizedSpeaker || ev.speakerLabel,
+			)
+			resolvedSpeaker = matched.speaker
+			overlap = matched.overlap
+		}
+		const speaker = formatSpeakerWithEntities(resolvedSpeaker, currentEntities)
+
 		session.turnSeq += 1
 		const turn: TranscriptTurn = {
 			id: `t-${String(session.turnSeq).padStart(3, '0')}`,
@@ -1402,6 +1564,7 @@ export class MeetingOrchestrator {
 			startMs,
 			endMs,
 			final: true,
+			...(overlap ? { overlap: true } : {}),
 		}
 
 		this.vault.appendOrUpdateTurn(session.meetingId, turn)
@@ -1547,8 +1710,11 @@ export class MeetingOrchestrator {
 			session.helperWs = null
 			await session.micStt?.close()
 			await session.remoteStt?.close()
+			await session.diarizer?.flush().catch(() => {})
+			await session.diarizer?.close().catch(() => {})
 			session.micStt = null
 			session.remoteStt = null
+			session.diarizer = null
 		}
 		const audioMs = session
 			? Math.max(session.micWriter.durationMs, session.remoteWriter?.durationMs ?? 0)
@@ -1575,6 +1741,7 @@ export class MeetingOrchestrator {
 			session.startedAtMs = Date.now()
 			const stt = this.getStt()
 			await this.attachSttStreams(session, stt, detail.mode, this.vault.getGlossary())
+			await this.attachDiarizerIfAvailable(session, detail.mode)
 			this.connectHelperOrMockPulse(session, stt, detail.mode)
 			this.armPeriodicTimer(session, this.periodicIntervalMs)
 		}
@@ -1589,6 +1756,7 @@ export class MeetingOrchestrator {
 
 		const session = this.sessions.get(meetingId)
 		const hadDirtyTurns = Boolean(session && session.dirtyTurnsSinceTick > 0)
+		const hadLiveDiarization = Boolean(session?.hasLiveDiarization)
 		let durationSec = detail.durationSec
 
 		if (session) {
@@ -1596,6 +1764,8 @@ export class MeetingOrchestrator {
 			this.clearPeriodicTimer(session)
 			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
 			session.helperWs?.close()
+			await session.diarizer?.flush().catch(() => {})
+			await session.diarizer?.close().catch(() => {})
 			await session.micStt?.close()
 			await session.remoteStt?.close()
 
@@ -1621,7 +1791,9 @@ export class MeetingOrchestrator {
 			}
 		}
 
-		await this.calibrateSpeakersIfAvailable(meetingId)
+		if (!hadLiveDiarization) {
+			await this.calibrateSpeakersIfAvailable(meetingId)
+		}
 
 		const current = this.vault.getMeeting(meetingId) as MeetingDetail
 		const endProgress = normalizeRosoProgress(current.rosoProgress)
@@ -1683,6 +1855,7 @@ export class MeetingOrchestrator {
 			this.clearPeriodicTimer(session)
 			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
 			session.helperWs?.close()
+			await session.diarizer?.close().catch(() => {})
 			await session.micStt?.close().catch(() => {})
 			await session.remoteStt?.close().catch(() => {})
 			session.micWriter.close()
@@ -2725,6 +2898,7 @@ export class MeetingOrchestrator {
 			this.clearPeriodicTimer(session)
 			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
 			session.helperWs?.close()
+			await session.diarizer?.close().catch(() => {})
 			await session.micStt?.close()
 			await session.remoteStt?.close()
 			session.micWriter.close()

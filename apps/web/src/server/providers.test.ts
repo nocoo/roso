@@ -670,12 +670,17 @@ describe('STT and LLM Providers', () => {
 		assert.equal(finals[0]?.startMs, 0)
 		assert.equal(finals[0]?.endMs, 300)
 
-		// Uncommitted text at session close() flushes cleanly before closing WS
+		// forceSplit on speaker change flushes buffered text immediately and updates speakerLabel
+		session.pushPcm('mic', speech, 450)
+		ctrlWs.pushServerTranscription('final', '第一位发言人的内容')
+		session.forceSplit?.({ reason: 'speaker_change', nextSpeakerLabel: '远端-2' })
 		session.pushPcm('mic', speech, 500)
-		ctrlWs.pushServerTranscription('interim', '散会')
+		ctrlWs.pushServerTranscription('interim', '第二位发言人的开场')
 		await session.close()
 		const afterCloseFinals = events.filter((e) => e.type === 'final')
-		assert.equal(afterCloseFinals.length, 2)
-		assert.equal(afterCloseFinals[1]?.text, '散会')
+		assert.equal(afterCloseFinals.length, 3)
+		assert.equal(afterCloseFinals[1]?.text, '第一位发言人的内容')
+		assert.equal(afterCloseFinals[2]?.text, '第二位发言人的开场')
+		assert.equal(afterCloseFinals[2]?.speakerLabel, '远端-2')
 	})
 })

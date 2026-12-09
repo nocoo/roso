@@ -9,6 +9,7 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 
 		// Verify TOC renders all sections
 		await expect(page.getByRole('link', { name: '语言模型' })).toBeVisible()
+		await expect(page.getByRole('link', { name: '本地音频智能' })).toBeVisible()
 		await expect(page.getByRole('link', { name: '翻译' })).toBeVisible()
 
 		// Verify main LLM defaults & dedicated translation LLM defaults (Magpie group/coding low)
@@ -41,13 +42,15 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 		await transSection.getByRole('button', { name: '测试连接' }).click()
 		await expect(transSection.getByRole('button', { name: '连接正常' })).toBeVisible()
 
-		// Modify translation model, reasoning effort, default translation switch, and save
+		// Modify translation model, reasoning effort, default translation switch, audio-intel toggle, and save
 		await page.getByLabel('翻译模型', { exact: true }).fill('group/coding-fast')
 		await page
 			.getByRole('radiogroup', { name: '翻译推理强度' })
 			.getByRole('radio', { name: '中' })
 			.click()
 		await page.getByRole('switch', { name: '默认开启翻译' }).click()
+		await expect(page.getByRole('switch', { name: '启用本地音频智能' })).not.toBeChecked()
+		await page.getByRole('switch', { name: '启用本地音频智能' }).click()
 
 		await page.getByRole('button', { name: '保存' }).click()
 		await expect(page.getByText('设置已写入 app.sqlite')).toBeVisible()
@@ -61,6 +64,7 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 			page.getByRole('radiogroup', { name: '翻译推理强度' }).getByRole('radio', { name: '中' }),
 		).toBeChecked()
 		await expect(page.getByRole('switch', { name: '默认开启翻译' })).toBeChecked()
+		await expect(page.getByRole('switch', { name: '启用本地音频智能' })).toBeChecked()
 	})
 
 	test('manages glossary hotwords, toggles plugins, rebuilds FTS5 index, and persists appearance theme', async ({

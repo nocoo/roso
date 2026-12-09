@@ -284,6 +284,7 @@ export function App() {
 						meetings={vm.state.meetings}
 						settings={vm.state.settings}
 						helperReachable={vm.state.helperReachable}
+						audioIntelHealth={vm.state.audioIntelHealth}
 						daemonError={vm.error}
 						telemetry={vm.state.telemetry}
 						aiStatus={vm.state.aiStatus}
@@ -399,6 +400,7 @@ export function App() {
 									audioLevels={vm.state.audioLevels}
 									aiStatus={vm.state.aiStatus}
 									settings={vm.state.settings}
+									audioIntelHealth={vm.state.audioIntelHealth}
 									telemetry={vm.state.telemetry}
 									glossary={vm.state.glossary}
 									busyAction={vm.busyAction}
@@ -458,6 +460,7 @@ export function App() {
 							{vm.state.activeView === 'settings' ? (
 								<SettingsView
 									settings={vm.state.settings}
+									audioIntelHealth={vm.state.audioIntelHealth}
 									glossary={vm.state.glossary}
 									plugins={vm.state.plugins}
 									theme={resolvedTheme}

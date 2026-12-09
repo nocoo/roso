@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
 	AiTelemetryEntry,
 	AppSettings,
+	AudioIntelHealth,
 	LiveWsEvent,
 	MeetingDetail,
 	MeetingScene,
@@ -69,6 +70,7 @@ export function useMeetingSessionViewModel() {
 				const liveData = liveRes.ok
 					? ((await liveRes.json()) as {
 							helper?: { reachable?: boolean }
+							audioIntel?: AudioIntelHealth
 							recentTelemetry?: AiTelemetryEntry[]
 						})
 					: {}
@@ -109,6 +111,7 @@ export function useMeetingSessionViewModel() {
 					plugins: pluginsData.plugins,
 					pluginRuns: pluginsData.runs,
 					helperReachable: Boolean(liveData.helper?.reachable),
+					audioIntelHealth: liveData.audioIntel ?? prev.audioIntelHealth,
 					telemetry: mergeTelemetryEntries(prev.telemetry, liveData.recentTelemetry ?? []),
 					activeView: options?.preserveView ? prev.activeView : liveMtg ? 'live' : 'meetings',
 				}))
@@ -138,11 +141,13 @@ export function useMeetingSessionViewModel() {
 					if (!res.ok) throw new Error(`HTTP ${res.status}`)
 					const liveData = (await res.json()) as {
 						helper?: { reachable?: boolean }
+						audioIntel?: AudioIntelHealth
 						recentTelemetry?: AiTelemetryEntry[]
 					}
 					setState((prev) => ({
 						...prev,
 						helperReachable: Boolean(liveData.helper?.reachable),
+						audioIntelHealth: liveData.audioIntel ?? prev.audioIntelHealth,
 						telemetry: liveData.recentTelemetry
 							? mergeTelemetryEntries(prev.telemetry, liveData.recentTelemetry)
 							: prev.telemetry,
@@ -524,6 +529,7 @@ export function useMeetingSessionViewModel() {
 			llm?: Partial<AppSettings['llm']>
 			translationLlm?: Partial<AppSettings['translationLlm']>
 			stt?: Partial<AppSettings['stt']>
+			audioIntel?: Partial<AppSettings['audioIntel']>
 			translation?: Partial<AppSettings['translation']>
 			enabledPlugins?: string[]
 		}) => {
@@ -533,7 +539,10 @@ export function useMeetingSessionViewModel() {
 				body: JSON.stringify(patch),
 			})
 			if (!res.ok) throw new Error(`HTTP ${res.status}`)
-			const data = (await res.json()) as { settings: PublicAppSettings }
+			const data = (await res.json()) as {
+				settings: PublicAppSettings
+				audioIntel?: AudioIntelHealth
+			}
 			const pluginsRes = await fetch('/api/plugins')
 			const pluginsData = pluginsRes.ok
 				? ((await pluginsRes.json()) as {
@@ -544,6 +553,7 @@ export function useMeetingSessionViewModel() {
 			setState((prev) => ({
 				...prev,
 				settings: data.settings,
+				audioIntelHealth: data.audioIntel ?? prev.audioIntelHealth,
 				plugins: pluginsData?.plugins ?? prev.plugins,
 			}))
 			return data.settings
@@ -551,14 +561,27 @@ export function useMeetingSessionViewModel() {
 		[],
 	)
 
-	const testConnection = useCallback(async (target: 'llm' | 'translationLlm' | 'stt') => {
-		const res = await fetch('/api/settings/test', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ target }),
-		})
-		return (await res.json()) as { ok: boolean; latencyMs: number; message: string }
-	}, [])
+	const testConnection = useCallback(
+		async (target: 'llm' | 'translationLlm' | 'stt' | 'audioIntel') => {
+			const res = await fetch('/api/settings/test', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ target }),
+			})
+			const data = (await res.json()) as {
+				ok: boolean
+				latencyMs: number
+				message: string
+				health?: AudioIntelHealth
+			}
+			if (target === 'audioIntel' && data.health) {
+				const health = data.health
+				setState((prev) => ({ ...prev, audioIntelHealth: health }))
+			}
+			return data
+		},
+		[],
+	)
 
 	const saveGlossary = useCallback(async (terms: string[]) => {
 		const res = await fetch('/api/glossary', {

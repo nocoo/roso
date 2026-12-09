@@ -1,0 +1,30 @@
+[project]
+name = "roso-audio-intel"
+version = "0.1.0"
+description = "Local MLX audio intelligence sidecar for Rosō (Nemotron diarization + Audio-Jev)"
+requires-python = ">=3.12"
+dependencies = [
+	"numpy>=2.0",
+	"soundfile>=0.13",
+	"starlette>=0.46",
+	"uvicorn>=0.34",
+	"websockets>=14.0",
+	"httpx>=0.28",
+	"mlx>=0.30; sys_platform == 'darwin' and platform_machine == 'arm64'",
+	"mlx-audio>=0.6; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[project.optional-dependencies]
+jev = [
+	"mlx-qwen-audio-jev @ git+https://github.com/vanch007/mlx-qwen-audio-jev.git@68db967fc0b1d2dd644d39e7ae3d0fcf273dc166 ; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/audio_intel"]

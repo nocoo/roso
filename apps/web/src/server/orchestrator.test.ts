@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { WebSocketServer } from 'ws'
 import type { LiveWsEvent, TranscriptTurn, WorkspaceDocument } from '../shared/types.ts'
+import type { DiarizationEvent } from './audioIntel.ts'
 import {
 	applyWorkspaceToolCall,
 	buildWorkspaceOutline,
@@ -1417,6 +1418,180 @@ describe('MeetingOrchestrator', () => {
 			assert.ok(promptsSeen.length > runsBeforeIdle)
 
 			await orch.discardMeeting(mtg.id)
+		} finally {
+			await orch?.closeAll()
+			vault?.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('integrates Nemotron diarization events for forced speaker splits, overlap tagging, and retroactive merges', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-diar-'))
+		let vault: WorkspaceVault | null = null
+		let orch: MeetingOrchestrator | null = null
+		try {
+			vault = new WorkspaceVault(dir)
+			const events: LiveWsEvent[] = []
+			const forceSplits: Array<{ reason: string; nextSpeakerLabel?: string }> = []
+			const diarPcmOffsets: number[] = []
+			let emitDiar!: (ev: DiarizationEvent) => void
+			let emitRemoteStt!: (ev: {
+				type: 'interim' | 'final'
+				track: 'remote'
+				speakerLabel: string
+				text: string
+				startMs: number
+				endMs: number
+			}) => void
+
+			const manualStt: SttProvider = {
+				id: 'diar-test-stt',
+				capabilities: {
+					supportsStreaming: true,
+					supportsDiarization: false,
+					supportsHotwords: false,
+					supportedLanguages: ['zh'],
+				},
+				async createStreamSession(opts) {
+					if (opts.track === 'remote') {
+						emitRemoteStt = opts.onEvent as typeof emitRemoteStt
+					}
+					return {
+						pushPcm() {},
+						commit() {},
+						forceSplit(splitOpts) {
+							forceSplits.push(splitOpts)
+						},
+						async close() {},
+					}
+				},
+			}
+
+			orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => manualStt,
+				getLlmProvider: () => new MockLlmProvider(),
+				getDiarizationClient: async ({ onEvent }) => {
+					emitDiar = onEvent
+					return {
+						pushPcm(_pcm, offsetMs) {
+							diarPcmOffsets.push(offsetMs)
+						},
+						async flush() {},
+						async close() {},
+						isOpen: () => true,
+					}
+				},
+				onEvent: (ev) => events.push(ev),
+				periodicIntervalMs: 60_000,
+			})
+
+			const mtg = vault.createMeeting({ title: '实时说话人分离验证', mode: 'dual' })
+			// Seed entity mapping 远端-1 -> 刘伟 to verify alias formatting survives merge
+			vault.saveWorkspace(mtg.id, {
+				...mtg.workspace,
+				entities: [
+					{ id: 'ent-1', name: '刘伟', kind: 'person', aliases: [], speakerLabel: '远端-1' },
+				],
+			})
+
+			await orch.startMeeting(mtg.id)
+			orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
+			assert.deepEqual(diarPcmOffsets, [0])
+
+			// 1. Nemotron reports active speaker 远端-1 and segments (with overlap)
+			emitDiar({
+				type: 'speaker_active',
+				atMs: 500,
+				localSpeaker: 0,
+				globalSpeaker: '远端-1',
+				overlap: false,
+			})
+			emitDiar({
+				type: 'diar_segment',
+				startMs: 0,
+				endMs: 1200,
+				localSpeaker: 0,
+				globalSpeaker: '远端-1',
+				overlap: false,
+			})
+			emitDiar({
+				type: 'diar_segment',
+				startMs: 1200,
+				endMs: 2400,
+				localSpeaker: 1,
+				globalSpeaker: '远端-3',
+				overlap: true,
+			})
+
+			// Interim turn reflects active Nemotron speaker with entity alias
+			emitRemoteStt({
+				type: 'interim',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: '先看下分离效果',
+				startMs: 100,
+				endMs: 800,
+			})
+			const interimEv = events.find((e) => e.type === 'transcript_interim')
+			assert.equal(
+				interimEv?.type === 'transcript_interim' ? interimEv.turn.speaker : '',
+				'远端-1 (刘伟)',
+			)
+
+			// 2. Speaker change triggers immediate forceSplit on remote STT
+			emitDiar({
+				type: 'speaker_change',
+				atMs: 1200,
+				fromSpeaker: '远端-1',
+				toSpeaker: '远端-3',
+			})
+			assert.equal(forceSplits.length, 1)
+			assert.equal(forceSplits[0]?.nextSpeakerLabel, '远端-3')
+
+			// 3. Final turns align against diarSegments and stamp overlap
+			emitRemoteStt({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: '第一段发言',
+				startMs: 100,
+				endMs: 1100,
+			})
+			emitRemoteStt({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: '第二段带重叠插话的发言',
+				startMs: 1250,
+				endMs: 2300,
+			})
+			const turnsBeforeMerge = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.equal(turnsBeforeMerge[0]?.speaker, '远端-1 (刘伟)')
+			assert.equal(turnsBeforeMerge[0]?.overlap, undefined)
+			assert.equal(turnsBeforeMerge[1]?.speaker, '远端-3')
+			assert.equal(turnsBeforeMerge[1]?.overlap, true)
+
+			// 4. Retroactive voiceprint merge: 远端-3 -> 远端-1 unifies history turns with entity name
+			emitDiar({
+				type: 'speaker_merged',
+				fromSpeaker: '远端-3',
+				intoSpeaker: '远端-1',
+				similarity: 0.942,
+			})
+			const turnsAfterMerge = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.equal(turnsAfterMerge[1]?.speaker, '远端-1 (刘伟)')
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'telemetry_event' &&
+						e.entry.kind === 'diarization' &&
+						e.entry.label === '声纹槽位归并',
+				),
+			)
+
+			const ended = await orch.endMeeting(mtg.id)
+			assert.equal(ended.status, 'completed')
 		} finally {
 			await orch?.closeAll()
 			vault?.close()

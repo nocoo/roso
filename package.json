@@ -23,6 +23,8 @@
 		"macos:test": "cd apps/macos && go test -v ./...",
 		"macos:build": "cd apps/macos && go build ./...",
 		"macos:dev": "cd apps/macos && go run .",
+		"audio-intel:dev": "apps/audio-intel/.venv/bin/python -m audio_intel --host 127.0.0.1 --port 57068",
+		"audio-intel:test": "apps/audio-intel/.venv/bin/python -m unittest discover -s apps/audio-intel/tests -v",
 		"hooks:install": "sh scripts/install-hooks.sh"
 	},
 	"devDependencies": {

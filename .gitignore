@@ -8,6 +8,10 @@ evals/runs/
 .roso-vault/
 .build/
 apps/macos/swift/.build/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
 .env
 *.local
 .DS_Store

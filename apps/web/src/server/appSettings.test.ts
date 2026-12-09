@@ -164,6 +164,14 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(pubAfter.stt.hasApiKey, true)
 			assert.equal(pubAfter.stt.apiKeySource, 'custom')
 			assert.equal(pubAfter.stt.segmentationModel, 'typesafe/jev-latest')
+			assert.equal(pubAfter.audioIntel.enabled, false)
+			assert.equal(pubAfter.audioIntel.profile, 'full')
+			const updatedIntel = store.update({
+				audioIntel: { enabled: true, profile: 'diarization', idleUnloadSec: 300 },
+			})
+			assert.equal(updatedIntel.audioIntel.enabled, true)
+			assert.equal(updatedIntel.audioIntel.profile, 'diarization')
+			assert.equal(updatedIntel.audioIntel.idleUnloadSec, 300)
 			// Empty patch preserves existing values across all fallback branches
 			const unchanged = store.update({})
 			assert.equal(unchanged.theme, 'dark')

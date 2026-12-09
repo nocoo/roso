@@ -2,14 +2,38 @@ import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { AppSettings, PublicAppSettings, SttApiKeySource } from '../shared/types.ts'
+import type {
+	AppSettings,
+	AudioIntelProfile,
+	PublicAppSettings,
+	SttApiKeySource,
+} from '../shared/types.ts'
 import { DEFAULT_SEGMENTATION_MODEL } from './providers.ts'
 
 const DEFAULT_ENABLED_PLUGINS = ['pptx-deck', 'weekly-report']
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
 const DEFAULT_GEMINI_STREAMING_MODEL = 'gemini-3.5-transcribe-live'
 const DEFAULT_GEMINI_BATCH_MODEL = 'gemini-3.5-transcribe'
+const DEFAULT_AUDIO_INTEL_URL = 'http://127.0.0.1:57068'
+const DEFAULT_DIARIZATION_MODEL = 'mlx-community/Nemotron-3-Diarization-8bit'
+const DEFAULT_AUDIO_JEV_MODEL = 'vanch007/Qwen-Audio-3.1-Jev-MLX-4bit'
 export const DEFAULT_MAGPIE_PROVIDERS_PATH = join(homedir(), '.config', 'magpie', 'providers.json')
+
+const VALID_AUDIO_INTEL_PROFILES = new Set<AudioIntelProfile>([
+	'off',
+	'diarization',
+	'lite',
+	'full',
+])
+
+function normalizeAudioIntelProfile(
+	raw: unknown,
+	fallback: AudioIntelProfile = 'full',
+): AudioIntelProfile {
+	return typeof raw === 'string' && VALID_AUDIO_INTEL_PROFILES.has(raw as AudioIntelProfile)
+		? (raw as AudioIntelProfile)
+		: fallback
+}
 
 interface MagpieProviderEntry {
 	id?: string
@@ -98,6 +122,17 @@ export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSet
 			streamingModel: env.GEMINI_STT_STREAMING_MODEL?.trim() || DEFAULT_GEMINI_STREAMING_MODEL,
 			batchModel: env.GEMINI_STT_BATCH_MODEL?.trim() || DEFAULT_GEMINI_BATCH_MODEL,
 		},
+		audioIntel: {
+			enabled: env.ROSO_AUDIO_INTEL_ENABLED === '1',
+			profile: normalizeAudioIntelProfile(env.ROSO_AUDIO_INTEL_PROFILE, 'full'),
+			sidecarUrl: (env.ROSO_AUDIO_INTEL_URL?.trim() || DEFAULT_AUDIO_INTEL_URL).replace(/\/+$/, ''),
+			diarizationModel: env.ROSO_DIARIZATION_MODEL?.trim() || DEFAULT_DIARIZATION_MODEL,
+			audioJevModel: env.ROSO_AUDIO_JEV_MODEL?.trim() || DEFAULT_AUDIO_JEV_MODEL,
+			idleUnloadSec: Math.max(
+				0,
+				Number.parseInt(env.ROSO_AUDIO_INTEL_IDLE_SEC ?? '600', 10) || 600,
+			),
+		},
 		translation: {
 			enabled: false,
 			targetLang: 'zh',
@@ -113,6 +148,7 @@ export interface UpdateAppSettingsInput {
 	llm?: Partial<AppSettings['llm']>
 	translationLlm?: Partial<AppSettings['translationLlm']>
 	stt?: Partial<AppSettings['stt']>
+	audioIntel?: Partial<AppSettings['audioIntel']>
 	translation?: Partial<AppSettings['translation']>
 	enabledPlugins?: string[]
 }
@@ -172,6 +208,28 @@ export class AppSettingsStore {
 					streamingModel: savedStt?.streamingModel?.trim() || defaults.stt.streamingModel,
 					batchModel: savedStt?.batchModel?.trim() || defaults.stt.batchModel,
 				},
+				audioIntel: {
+					enabled:
+						typeof saved.audioIntel?.enabled === 'boolean'
+							? saved.audioIntel.enabled
+							: defaults.audioIntel.enabled,
+					profile: normalizeAudioIntelProfile(
+						saved.audioIntel?.profile,
+						defaults.audioIntel.profile,
+					),
+					sidecarUrl: (
+						saved.audioIntel?.sidecarUrl?.trim() || defaults.audioIntel.sidecarUrl
+					).replace(/\/+$/, ''),
+					diarizationModel:
+						saved.audioIntel?.diarizationModel?.trim() || defaults.audioIntel.diarizationModel,
+					audioJevModel:
+						saved.audioIntel?.audioJevModel?.trim() || defaults.audioIntel.audioJevModel,
+					idleUnloadSec:
+						typeof saved.audioIntel?.idleUnloadSec === 'number' &&
+						saved.audioIntel.idleUnloadSec >= 0
+							? Math.round(saved.audioIntel.idleUnloadSec)
+							: defaults.audioIntel.idleUnloadSec,
+				},
 				translation: { ...defaults.translation, ...saved.translation },
 				enabledPlugins: saved.enabledPlugins ?? defaults.enabledPlugins,
 			}
@@ -225,6 +283,7 @@ export class AppSettingsStore {
 				batchModel: this.current.stt.batchModel,
 				segmentationModel: this.env.SEGMENTATION_MODEL?.trim() || DEFAULT_SEGMENTATION_MODEL,
 			},
+			audioIntel: { ...this.current.audioIntel },
 			translation: { ...this.current.translation },
 			enabledPlugins: [...this.current.enabledPlugins],
 			stats,
@@ -266,6 +325,27 @@ export class AppSettingsStore {
 				apiKey: patch.stt?.apiKey !== undefined ? patch.stt.apiKey : this.current.stt.apiKey,
 				streamingModel: patch.stt?.streamingModel?.trim() || this.current.stt.streamingModel,
 				batchModel: patch.stt?.batchModel?.trim() || this.current.stt.batchModel,
+			},
+			audioIntel: {
+				enabled:
+					typeof patch.audioIntel?.enabled === 'boolean'
+						? patch.audioIntel.enabled
+						: this.current.audioIntel.enabled,
+				profile: normalizeAudioIntelProfile(
+					patch.audioIntel?.profile,
+					this.current.audioIntel.profile,
+				),
+				sidecarUrl: (
+					patch.audioIntel?.sidecarUrl?.trim() || this.current.audioIntel.sidecarUrl
+				).replace(/\/+$/, ''),
+				diarizationModel:
+					patch.audioIntel?.diarizationModel?.trim() || this.current.audioIntel.diarizationModel,
+				audioJevModel:
+					patch.audioIntel?.audioJevModel?.trim() || this.current.audioIntel.audioJevModel,
+				idleUnloadSec:
+					typeof patch.audioIntel?.idleUnloadSec === 'number' && patch.audioIntel.idleUnloadSec >= 0
+						? Math.round(patch.audioIntel.idleUnloadSec)
+						: this.current.audioIntel.idleUnloadSec,
 			},
 			translation: {
 				...this.current.translation,

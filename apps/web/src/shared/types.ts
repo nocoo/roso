@@ -85,6 +85,7 @@ export interface TranscriptTurn {
 	endMs: number
 	final: boolean
 	refined?: boolean
+	overlap?: boolean
 }
 
 export interface ActionItem {
@@ -249,6 +250,37 @@ export interface PublicLlmConfig {
 
 export type SttApiKeySource = 'custom' | 'env' | 'magpie' | 'none'
 
+export type AudioIntelProfile = 'off' | 'diarization' | 'lite' | 'full'
+
+export interface AudioIntelSettings {
+	enabled: boolean
+	profile: AudioIntelProfile
+	sidecarUrl: string
+	diarizationModel: string
+	audioJevModel: string
+	idleUnloadSec: number
+}
+
+export interface AudioIntelHealth {
+	reachable: boolean
+	managed: boolean
+	profile: AudioIntelProfile
+	sidecarUrl: string
+	diarization: {
+		ready: boolean
+		model: string
+		activeSessions: number
+		vramMb: number
+	}
+	audioJev: {
+		ready: boolean
+		model: string
+		loaded: boolean
+		vramMb: number
+	}
+	error?: string
+}
+
 export interface AppSettings {
 	workspaceRootDir: string
 	theme: 'light' | 'dark'
@@ -261,6 +293,7 @@ export interface AppSettings {
 		streamingModel: string
 		batchModel: string
 	}
+	audioIntel: AudioIntelSettings
 	translation: TranslationSettings
 	enabledPlugins: string[]
 }
@@ -279,6 +312,7 @@ export interface PublicAppSettings {
 		batchModel: string
 		segmentationModel: string
 	}
+	audioIntel: AudioIntelSettings
 	translation: TranslationSettings
 	enabledPlugins: string[]
 	stats: {
@@ -365,7 +399,15 @@ export interface PluginRunRecord {
 	createdAt: string
 }
 
-export type AiTelemetryKind = 'jev' | 'stt' | 'workspace' | 'translation' | 'notes' | 'copilot'
+export type AiTelemetryKind =
+	| 'jev'
+	| 'stt'
+	| 'diarization'
+	| 'audio_jev'
+	| 'workspace'
+	| 'translation'
+	| 'notes'
+	| 'copilot'
 
 export type AiTelemetryStatus = 'running' | 'ok' | 'wait' | 'split' | 'fallback' | 'error'
 

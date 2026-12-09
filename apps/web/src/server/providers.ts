@@ -338,6 +338,7 @@ export interface SttTranscriptEvent {
 export interface SttStreamSession {
 	pushPcm(track: AudioTrack, pcm16: Int16Array, timestampMs: number): void
 	commit(): void
+	forceSplit?(options: { reason: 'speaker_change'; nextSpeakerLabel?: string }): void
 	close(): Promise<void>
 }
 
@@ -557,7 +558,7 @@ export class GeminiSttProvider implements SttProvider {
 		let closed = false
 		let ready = false
 		const pendingChunks: string[] = []
-		const speakerLabel = options.track === 'mic' ? '我' : '远端'
+		let speakerLabel = options.track === 'mic' ? '我' : '远端'
 
 		const sendAudioChunk = (b64: string) => {
 			ws.send(
@@ -848,6 +849,17 @@ export class GeminiSttProvider implements SttProvider {
 				}
 				if (ws.readyState === WebSocket.OPEN) {
 					pendingCommitFlush = true
+					ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
+				}
+			},
+			forceSplit(splitOpts) {
+				if (committedText || hypothesisText) {
+					flushParagraph()
+				}
+				if (splitOpts.nextSpeakerLabel?.trim()) {
+					speakerLabel = splitOpts.nextSpeakerLabel.trim()
+				}
+				if (ws.readyState === WebSocket.OPEN) {
 					ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
 				}
 			},

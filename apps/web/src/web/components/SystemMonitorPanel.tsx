@@ -20,12 +20,14 @@ import {
 	Languages,
 	Scissors,
 	Sparkles,
+	Users,
 } from '@nocoo/basalt/icons'
 import { useMemo, useState } from 'react'
 import type {
 	AiTelemetryEntry,
 	AiTelemetryKind,
 	AiTelemetryStatus,
+	AudioIntelHealth,
 	MeetingSummary,
 	PublicAppSettings,
 	SubsystemHealth,
@@ -39,6 +41,8 @@ const CATEGORY_META: Record<
 	{ label: string; shortLabel: string; icon: typeof Scissors }
 > = {
 	jev: { label: 'Jev 分段', shortLabel: 'Jev', icon: Scissors },
+	diarization: { label: '说话人分离', shortLabel: '分离', icon: Users },
+	audio_jev: { label: 'Audio-Jev', shortLabel: '声学', icon: AudioLines },
 	workspace: { label: 'Workspace', shortLabel: '梳理', icon: Sparkles },
 	translation: { label: '翻译', shortLabel: '翻译', icon: Languages },
 	stt: { label: 'STT', shortLabel: 'STT', icon: AudioLines },
@@ -49,6 +53,8 @@ const CATEGORY_META: Record<
 const FILTER_ORDER: readonly FilterKind[] = [
 	'all',
 	'jev',
+	'diarization',
+	'audio_jev',
 	'workspace',
 	'translation',
 	'stt',
@@ -100,6 +106,7 @@ export function SystemMonitorPanel({
 	meetings,
 	settings,
 	helperReachable,
+	audioIntelHealth = null,
 	daemonError,
 	telemetry,
 	aiStatus,
@@ -108,6 +115,7 @@ export function SystemMonitorPanel({
 	meetings: readonly MeetingSummary[]
 	settings: PublicAppSettings | null
 	helperReachable: boolean
+	audioIntelHealth?: AudioIntelHealth | null
 	daemonError: string | null
 	telemetry: readonly AiTelemetryEntry[]
 	aiStatus: MeetingSessionState['aiStatus']
@@ -121,11 +129,12 @@ export function SystemMonitorPanel({
 				meetings,
 				settings,
 				helperReachable,
+				audioIntelHealth,
 				daemonError,
 				telemetry,
 				aiStatus,
 			}),
-		[meetings, settings, helperReachable, daemonError, telemetry, aiStatus],
+		[meetings, settings, helperReachable, audioIntelHealth, daemonError, telemetry, aiStatus],
 	)
 
 	const filteredEntries = useMemo(
@@ -319,9 +328,13 @@ export function SystemMonitorPanel({
 								{ key: 'stt', title: 'STT 引擎', node: summary.subsystems.stt },
 								{ key: 'llm', title: 'LLM 编排', node: summary.subsystems.llm },
 								{ key: 'jev', title: 'Jev 分段模型', node: summary.subsystems.jev },
+								{ key: 'audioIntel', title: '本地音频智能', node: summary.subsystems.audioIntel },
 							] as const
 						).map((item) => (
-							<div key={item.key} className="roso-monitor-subcard">
+							<div
+								key={item.key}
+								className={`roso-monitor-subcard ${item.key === 'audioIntel' ? 'col-span-2' : ''}`}
+							>
 								<div className="flex items-center justify-between gap-1">
 									<span className="inline-flex items-center gap-1.5 text-[11px] text-basalt-muted-foreground">
 										<span

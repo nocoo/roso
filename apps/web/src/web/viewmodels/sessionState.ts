@@ -1,6 +1,7 @@
 import type {
 	AiTelemetryEntry,
 	AiTelemetryKind,
+	AudioIntelHealth,
 	LiveWsEvent,
 	MeetingDetail,
 	MeetingSeries,
@@ -87,6 +88,7 @@ export interface MeetingSessionState {
 	series: MeetingSeries[]
 	selectedTagId: string | null
 	helperReachable: boolean
+	audioIntelHealth: AudioIntelHealth | null
 	telemetry: AiTelemetryEntry[]
 }
 
@@ -115,6 +117,7 @@ export function createInitialSessionState(): MeetingSessionState {
 		series: [],
 		selectedTagId: null,
 		helperReachable: false,
+		audioIntelHealth: null,
 		telemetry: [],
 	}
 }
@@ -500,6 +503,7 @@ export interface SystemMonitorSummary {
 		stt: SubsystemNodeSummary
 		llm: SubsystemNodeSummary
 		jev: SubsystemNodeSummary
+		audioIntel: SubsystemNodeSummary
 	}
 	categoryStats: Record<AiTelemetryKind, TelemetryCategoryStats>
 	latestEntry: AiTelemetryEntry | null
@@ -510,6 +514,8 @@ export interface SystemMonitorSummary {
 
 const TELEMETRY_KINDS: readonly AiTelemetryKind[] = [
 	'jev',
+	'diarization',
+	'audio_jev',
 	'stt',
 	'workspace',
 	'translation',
@@ -525,6 +531,7 @@ export function summarizeSystemMonitor(input: {
 	meetings: readonly MeetingSummary[]
 	settings: PublicAppSettings | null
 	helperReachable: boolean
+	audioIntelHealth?: AudioIntelHealth | null
 	daemonError: string | null
 	telemetry: readonly AiTelemetryEntry[]
 	aiStatus: MeetingSessionState['aiStatus']
@@ -588,9 +595,44 @@ export function summarizeSystemMonitor(input: {
 		}
 	}
 
+	const audioIntelEnabled = Boolean(
+		input.settings?.audioIntel.enabled && input.settings.audioIntel.profile !== 'off',
+	)
+	const diarRunning =
+		categoryStats.diarization.running > 0 ||
+		categoryStats.audio_jev.running > 0 ||
+		(input.audioIntelHealth?.diarization.activeSessions ?? 0) > 0
+	const diarError =
+		categoryStats.diarization.latest?.status === 'error' ||
+		categoryStats.audio_jev.latest?.status === 'error'
+	let audioIntelNode: SubsystemNodeSummary
+	if (!audioIntelEnabled) {
+		audioIntelNode = { status: 'idle', label: '未开启', meta: 'off' }
+	} else if (input.audioIntelHealth?.reachable) {
+		const totalVram = Math.round(
+			(input.audioIntelHealth.diarization.vramMb || 0) +
+				(input.audioIntelHealth.audioJev.vramMb || 0),
+		)
+		audioIntelNode = {
+			status: diarError ? 'error' : diarRunning ? 'busy' : 'ok',
+			label: diarError ? '异常' : diarRunning ? '分离中' : '就绪',
+			meta: totalVram > 0 ? `${totalVram}MB` : input.audioIntelHealth.profile,
+		}
+	} else if (input.audioIntelHealth) {
+		audioIntelNode = { status: 'error', label: '未连接', meta: ':57068' }
+	} else {
+		audioIntelNode = { status: 'idle', label: '探测中', meta: ':57068' }
+	}
+	const audioIntelError = audioIntelEnabled && audioIntelNode.status === 'error'
+
 	const anyBusy =
-		llmRunning || jevRunning || sttRunning || input.telemetry.some((t) => t.status === 'running')
-	const hasError = Boolean(input.daemonError) || sttError || llmError || !sttReady
+		llmRunning ||
+		jevRunning ||
+		sttRunning ||
+		diarRunning ||
+		input.telemetry.some((t) => t.status === 'running')
+	const hasError =
+		Boolean(input.daemonError) || sttError || llmError || !sttReady || audioIntelError
 
 	return {
 		subsystems: {
@@ -619,6 +661,7 @@ export function summarizeSystemMonitor(input: {
 				label: jevLabel,
 				meta: 'jev',
 			},
+			audioIntel: audioIntelNode,
 		},
 		categoryStats,
 		latestEntry: input.telemetry[0] ?? null,
@@ -631,7 +674,7 @@ export function summarizeSystemMonitor(input: {
 export type LiveStageModelState = 'busy' | 'ok' | 'wait' | 'error' | 'idle'
 
 export interface LiveStageModelChip {
-	key: 'stt' | 'jev' | 'translation'
+	key: 'stt' | 'diarization' | 'jev' | 'translation'
 	label: string
 	model: string
 	state: LiveStageModelState
@@ -640,26 +683,31 @@ export interface LiveStageModelChip {
 
 export interface LiveStageModelsSummary {
 	stt: LiveStageModelChip
+	diarization?: LiveStageModelChip
 	jev: LiveStageModelChip
 	translation: LiveStageModelChip
 }
 
 export function deriveLiveStageModels(input: {
 	settings: PublicAppSettings | null
+	audioIntelHealth?: AudioIntelHealth | null
 	telemetry: readonly AiTelemetryEntry[]
 	paused: boolean
 	interimActive: boolean
 	audioActive: boolean
+	remoteAudioActive?: boolean
 	translateEnabled: boolean
 }): LiveStageModelsSummary {
 	let latestStt: AiTelemetryEntry | undefined
+	let latestDiarization: AiTelemetryEntry | undefined
 	let latestJev: AiTelemetryEntry | undefined
 	let latestTranslation: AiTelemetryEntry | undefined
 	for (const entry of input.telemetry) {
 		if (entry.kind === 'stt' && !latestStt) latestStt = entry
+		else if (entry.kind === 'diarization' && !latestDiarization) latestDiarization = entry
 		else if (entry.kind === 'jev' && !latestJev) latestJev = entry
 		else if (entry.kind === 'translation' && !latestTranslation) latestTranslation = entry
-		if (latestStt && latestJev && latestTranslation) break
+		if (latestStt && latestDiarization && latestJev && latestTranslation) break
 	}
 
 	const isMockStt = input.settings?.stt.provider === 'mock'
@@ -673,6 +721,42 @@ export function deriveLiveStageModels(input: {
 		sttState = 'error'
 	} else if (latestStt?.status === 'running' || input.interimActive || input.audioActive) {
 		sttState = 'busy'
+	}
+
+	let diarizationChip: LiveStageModelChip | undefined
+	if (input.settings?.audioIntel.enabled && input.settings.audioIntel.profile !== 'off') {
+		const rawDiarModel =
+			latestDiarization?.model ||
+			input.audioIntelHealth?.diarization.model ||
+			input.settings.audioIntel.diarizationModel ||
+			'Nemotron-3-Diarization-8bit'
+		const diarModel = rawDiarModel.split('/').pop() || rawDiarModel
+		let diarState: LiveStageModelState = 'ok'
+		let diarDetail = latestDiarization?.label || '本地说话人分离'
+		if (input.paused) {
+			diarState = 'idle'
+			diarDetail = '已暂停'
+		} else if (
+			(input.audioIntelHealth && !input.audioIntelHealth.reachable) ||
+			latestDiarization?.status === 'error'
+		) {
+			diarState = 'error'
+			diarDetail = latestDiarization?.label || input.audioIntelHealth?.error || 'Sidecar 未连接'
+		} else if (
+			latestDiarization?.status === 'running' ||
+			(input.remoteAudioActive ?? input.audioActive)
+		) {
+			diarState = 'busy'
+		} else if (input.audioIntelHealth?.diarization.vramMb) {
+			diarDetail = `${Math.round(input.audioIntelHealth.diarization.vramMb)} MB VRAM`
+		}
+		diarizationChip = {
+			key: 'diarization',
+			label: '分离',
+			model: diarModel,
+			state: diarState,
+			detail: diarDetail,
+		}
 	}
 
 	const jevModel =
@@ -719,6 +803,7 @@ export function deriveLiveStageModels(input: {
 			state: sttState,
 			detail: latestStt?.label,
 		},
+		...(diarizationChip ? { diarization: diarizationChip } : {}),
 		jev: {
 			key: 'jev',
 			label: 'JEV',

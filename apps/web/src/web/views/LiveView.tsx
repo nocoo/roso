@@ -44,6 +44,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type {
 	AiTelemetryEntry,
+	AudioIntelHealth,
 	MeetingDetail,
 	PublicAppSettings,
 	TranscriptTurn,
@@ -92,6 +93,7 @@ export function LiveView({
 	audioLevels,
 	aiStatus,
 	settings = null,
+	audioIntelHealth = null,
 	telemetry = [],
 	glossary,
 	busyAction,
@@ -119,6 +121,7 @@ export function LiveView({
 		toolLabel?: string
 	}
 	settings?: PublicAppSettings | null
+	audioIntelHealth?: AudioIntelHealth | null
 	telemetry?: readonly AiTelemetryEntry[]
 	glossary: string[]
 	busyAction: boolean
@@ -193,10 +196,12 @@ export function LiveView({
 	)
 	const stageModels = deriveLiveStageModels({
 		settings,
+		audioIntelHealth,
 		telemetry,
 		paused,
 		interimActive: interimTurns.length > 0,
 		audioActive: !paused && (audioLevels.mic > 0.03 || audioLevels.remote > 0.03),
+		remoteAudioActive: !paused && audioLevels.remote > 0.03,
 		translateEnabled: translate,
 	})
 
@@ -501,9 +506,12 @@ function LiveCaptionStage({
 	const viewportRef = useRef<HTMLDivElement>(null)
 	const streaming = !paused && interimTurns.length > 0
 	const primaryInterim = interimTurns[interimTurns.length - 1] ?? null
-	const chips = translate
-		? [stageModels.stt, stageModels.jev, stageModels.translation]
-		: [stageModels.stt, stageModels.jev]
+	const chips = [
+		stageModels.stt,
+		...(stageModels.diarization ? [stageModels.diarization] : []),
+		stageModels.jev,
+		...(translate ? [stageModels.translation] : []),
+	]
 
 	useEffect(() => {
 		const el = viewportRef.current
@@ -772,6 +780,11 @@ function TranscriptList({
 						>
 							<header className="roso-turn-head">
 								<span className="roso-speaker">{turn.speaker}</span>
+								{turn.overlap ? (
+									<Badge tone="warning" variant="soft">
+										重叠插话
+									</Badge>
+								) : null}
 								<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 									{turn.at}
 								</span>
