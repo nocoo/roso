@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import type { MeetingDetail } from '../../shared/types.ts'
 import {
 	createInitialSessionState,
+	deriveLiveStageModels,
 	filterMeetingsForView,
 	formatDurationClock,
 	hydrateMeetingDetail,
@@ -564,5 +565,172 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(summaryFallback.subsystems.jev.label, '兜底分段')
 		assert.equal(summaryFallback.subsystems.daemon.status, 'error')
 		assert.equal(summaryFallback.hasError, true)
+	})
+
+	it('derives live stage model chips with request-active blinking states', () => {
+		const geminiSettings = {
+			workspaceRootDir: '/tmp/vault',
+			theme: 'light' as const,
+			llm: {
+				baseUrl: 'http://127.0.0.1:3425/v1',
+				model: 'group/workflow',
+				reasoningEffort: 'medium' as const,
+				hasApiKey: true,
+			},
+			translationLlm: {
+				baseUrl: 'http://127.0.0.1:3425/v1',
+				model: 'group/coding-fast',
+				reasoningEffort: 'low' as const,
+				hasApiKey: true,
+			},
+			stt: {
+				provider: 'gemini' as const,
+				baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+				hasApiKey: true,
+				apiKeySource: 'env' as const,
+				streamingModel: 'gemini-3.5-transcribe-live',
+				batchModel: 'gemini-3.5-transcribe',
+				segmentationModel: 'typesafe/jev-latest',
+			},
+			translation: { enabled: false, targetLang: 'zh' as const, scope: 'auto' as const },
+			enabledPlugins: [],
+			stats: { meetingCount: 0, turnCount: 0 },
+		}
+
+		// Active interim audio + Jev evaluating + translation running
+		const busy = deriveLiveStageModels({
+			settings: geminiSettings,
+			telemetry: [
+				{
+					id: 'jev-run',
+					at: '2026-12-09T01:05:00.000Z',
+					kind: 'jev',
+					status: 'running',
+					label: 'Jev 评估分段…',
+					model: 'typesafe/jev-latest',
+				},
+				{
+					id: 'tr-run',
+					at: '2026-12-09T01:04:59.000Z',
+					kind: 'translation',
+					status: 'running',
+					label: '实时翻译中…',
+				},
+			],
+			paused: false,
+			interimActive: true,
+			audioActive: false,
+			translateEnabled: true,
+		})
+		assert.equal(busy.stt.model, 'gemini-3.5-transcribe-live')
+		assert.equal(busy.stt.state, 'busy')
+		assert.equal(busy.jev.model, 'typesafe/jev-latest')
+		assert.equal(busy.jev.state, 'busy')
+		assert.equal(busy.translation.model, 'group/coding-fast')
+		assert.equal(busy.translation.state, 'busy')
+
+		// Jev wait / split / fallback / error & STT error / idle
+		const waitState = deriveLiveStageModels({
+			settings: geminiSettings,
+			telemetry: [
+				{
+					id: 'jev-wait',
+					at: '2026-12-09T01:06:00.000Z',
+					kind: 'jev',
+					status: 'wait',
+					label: 'Jev 暂不分段',
+				},
+				{
+					id: 'tr-err',
+					at: '2026-12-09T01:05:55.000Z',
+					kind: 'translation',
+					status: 'error',
+					label: '翻译失败',
+				},
+				{
+					id: 'stt-err',
+					at: '2026-12-09T01:05:50.000Z',
+					kind: 'stt',
+					status: 'error',
+					label: 'STT 流异常',
+				},
+			],
+			paused: false,
+			interimActive: false,
+			audioActive: false,
+			translateEnabled: true,
+		})
+		assert.equal(waitState.stt.state, 'error')
+		assert.equal(waitState.jev.state, 'wait')
+		assert.equal(waitState.translation.state, 'error')
+
+		const splitState = deriveLiveStageModels({
+			settings: { ...geminiSettings, stt: { ...geminiSettings.stt, provider: 'mock' } },
+			telemetry: [
+				{
+					id: 'jev-split',
+					at: '2026-12-09T01:07:00.000Z',
+					kind: 'jev',
+					status: 'split',
+					label: 'Jev 确认分段',
+				},
+				{
+					id: 'tr-ok',
+					at: '2026-12-09T01:06:58.000Z',
+					kind: 'translation',
+					status: 'ok',
+					label: '翻译完成',
+				},
+			],
+			paused: false,
+			interimActive: false,
+			audioActive: false,
+			translateEnabled: false,
+		})
+		assert.equal(splitState.stt.model, 'mock-stt')
+		assert.equal(splitState.stt.state, 'ok')
+		assert.equal(splitState.jev.state, 'ok')
+		assert.equal(splitState.translation.state, 'idle')
+
+		const pausedAndFallback = deriveLiveStageModels({
+			settings: null,
+			telemetry: [
+				{
+					id: 'jev-fb',
+					at: '2026-12-09T01:08:00.000Z',
+					kind: 'jev',
+					status: 'fallback',
+					label: 'Jev 兜底分段',
+				},
+			],
+			paused: true,
+			interimActive: true,
+			audioActive: true,
+			translateEnabled: true,
+		})
+		assert.equal(pausedAndFallback.stt.model, 'gemini-3.5-transcribe-live')
+		assert.equal(pausedAndFallback.stt.state, 'idle')
+		assert.equal(pausedAndFallback.jev.state, 'idle')
+		assert.equal(pausedAndFallback.translation.state, 'idle')
+
+		const fallbackActive = deriveLiveStageModels({
+			settings: null,
+			telemetry: [
+				{
+					id: 'jev-fb',
+					at: '2026-12-09T01:08:00.000Z',
+					kind: 'jev',
+					status: 'fallback',
+					label: 'Jev 兜底分段',
+				},
+			],
+			paused: false,
+			interimActive: false,
+			audioActive: true,
+			translateEnabled: true,
+		})
+		assert.equal(fallbackActive.stt.state, 'busy')
+		assert.equal(fallbackActive.jev.state, 'error')
+		assert.equal(fallbackActive.translation.state, 'ok')
 	})
 })

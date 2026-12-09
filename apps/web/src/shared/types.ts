@@ -264,6 +264,7 @@ export interface PublicAppSettings {
 		apiKeySource: SttApiKeySource
 		streamingModel: string
 		batchModel: string
+		segmentationModel: string
 	}
 	translation: TranslationSettings
 	enabledPlugins: string[]

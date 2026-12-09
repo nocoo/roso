@@ -163,6 +163,7 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(pubAfter.translationLlm.hasApiKey, false)
 			assert.equal(pubAfter.stt.hasApiKey, true)
 			assert.equal(pubAfter.stt.apiKeySource, 'custom')
+			assert.equal(pubAfter.stt.segmentationModel, 'typesafe/jev-latest')
 			// Empty patch preserves existing values across all fallback branches
 			const unchanged = store.update({})
 			assert.equal(unchanged.theme, 'dark')
@@ -170,7 +171,15 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(unchanged.translationLlm.reasoningEffort, 'medium')
 			store.close()
 
-			const reopened = new AppSettingsStore(dbPath, {}, magpiePath)
+			const reopened = new AppSettingsStore(
+				dbPath,
+				{ SEGMENTATION_MODEL: 'custom/jev-v2' },
+				magpiePath,
+			)
+			assert.equal(
+				reopened.getPublic({ meetingCount: 0, turnCount: 0 }).stt.segmentationModel,
+				'custom/jev-v2',
+			)
 			const loaded = reopened.get()
 			assert.equal(loaded.theme, 'dark')
 			assert.equal(loaded.workspaceRootDir, join(homedir(), 'NextVault'))

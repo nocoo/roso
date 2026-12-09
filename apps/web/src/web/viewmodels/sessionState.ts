@@ -626,3 +626,111 @@ export function summarizeSystemMonitor(input: {
 		activeSessions,
 	}
 }
+
+export type LiveStageModelState = 'busy' | 'ok' | 'wait' | 'error' | 'idle'
+
+export interface LiveStageModelChip {
+	key: 'stt' | 'jev' | 'translation'
+	label: string
+	model: string
+	state: LiveStageModelState
+	detail?: string
+}
+
+export interface LiveStageModelsSummary {
+	stt: LiveStageModelChip
+	jev: LiveStageModelChip
+	translation: LiveStageModelChip
+}
+
+export function deriveLiveStageModels(input: {
+	settings: PublicAppSettings | null
+	telemetry: readonly AiTelemetryEntry[]
+	paused: boolean
+	interimActive: boolean
+	audioActive: boolean
+	translateEnabled: boolean
+}): LiveStageModelsSummary {
+	let latestStt: AiTelemetryEntry | undefined
+	let latestJev: AiTelemetryEntry | undefined
+	let latestTranslation: AiTelemetryEntry | undefined
+	for (const entry of input.telemetry) {
+		if (entry.kind === 'stt' && !latestStt) latestStt = entry
+		else if (entry.kind === 'jev' && !latestJev) latestJev = entry
+		else if (entry.kind === 'translation' && !latestTranslation) latestTranslation = entry
+		if (latestStt && latestJev && latestTranslation) break
+	}
+
+	const isMockStt = input.settings?.stt.provider === 'mock'
+	const sttModel = isMockStt
+		? 'mock-stt'
+		: input.settings?.stt.streamingModel || latestStt?.model || 'gemini-3.5-transcribe-live'
+	let sttState: LiveStageModelState = 'ok'
+	if (input.paused) {
+		sttState = 'idle'
+	} else if (latestStt?.status === 'error') {
+		sttState = 'error'
+	} else if (latestStt?.status === 'running' || input.interimActive || input.audioActive) {
+		sttState = 'busy'
+	}
+
+	const jevModel =
+		latestJev?.model || input.settings?.stt.segmentationModel || 'typesafe/jev-latest'
+	let jevState: LiveStageModelState = 'idle'
+	let jevDetail = isMockStt ? '模拟模式' : '待命'
+	if (input.paused) {
+		jevState = 'idle'
+		jevDetail = '已暂停'
+	} else if (latestJev) {
+		if (latestJev.status === 'running') {
+			jevState = 'busy'
+			jevDetail = latestJev.label || '评估中…'
+		} else if (latestJev.status === 'wait') {
+			jevState = 'wait'
+			jevDetail = latestJev.label || '暂不分段'
+		} else if (latestJev.status === 'split' || latestJev.status === 'ok') {
+			jevState = 'ok'
+			jevDetail = latestJev.label || '确认分段'
+		} else if (latestJev.status === 'fallback' || latestJev.status === 'error') {
+			jevState = 'error'
+			jevDetail = latestJev.label || '兜底分段'
+		}
+	}
+
+	const translationModel =
+		latestTranslation?.model || input.settings?.translationLlm.model || 'group/coding'
+	let translationState: LiveStageModelState = 'idle'
+	if (!input.translateEnabled || input.paused) {
+		translationState = 'idle'
+	} else if (latestTranslation?.status === 'running') {
+		translationState = 'busy'
+	} else if (latestTranslation?.status === 'error') {
+		translationState = 'error'
+	} else {
+		translationState = 'ok'
+	}
+
+	return {
+		stt: {
+			key: 'stt',
+			label: 'STT',
+			model: sttModel,
+			state: sttState,
+			detail: latestStt?.label,
+		},
+		jev: {
+			key: 'jev',
+			label: 'JEV',
+			model: jevModel,
+			state: jevState,
+			detail: jevDetail,
+		},
+		translation: {
+			key: 'translation',
+			label: '翻译',
+			model: translationModel,
+			state: translationState,
+			detail: latestTranslation?.label,
+		},
+	}
+}

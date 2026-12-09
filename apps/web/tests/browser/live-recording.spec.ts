@@ -49,14 +49,20 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 			beforeChecked === 'true' ? 'false' : 'true',
 		)
 
-		// Toggle real-time translation ON, verify target language selector & translated text, switch language, toggle OFF
-		const trToggle = page.getByRole('button', { name: '实时翻译' })
+		// Toggle real-time translation ON from inside the broadcast stage, verify model chips & translation
+		const stage = page.locator('.roso-live-stage')
+		await expect(stage).toBeVisible()
+		await expect(stage).toContainText('mock-stt')
+		await expect(stage).toContainText('typesafe/jev-latest')
+
+		const trToggle = stage.getByRole('button', { name: '实时翻译' })
 		await expect(trToggle).toHaveAttribute('aria-pressed', 'false')
 		await trToggle.click()
 		await expect(trToggle).toHaveAttribute('aria-pressed', 'true')
 		await expect(trToggle).toContainText('翻译中')
+		await expect(stage).toContainText('group/coding')
 
-		const langTrigger = page.getByRole('combobox', { name: '目标语言' })
+		const langTrigger = stage.getByRole('combobox', { name: '目标语言' })
 		await expect(langTrigger).toBeVisible()
 		await langTrigger.click()
 		await page.getByRole('option', { name: 'English' }).click()
@@ -121,9 +127,13 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await page.getByRole('button', { name: '展开批注面板' }).click()
 		await expect(page.getByRole('radio', { name: 'Copilot' })).toBeVisible()
 
-		// Verify fixed-height live caption stage prevents layout jumps
+		// Verify full-width fixed-height live caption broadcast bar sits above the 3-column grid
 		const stageBox = await page.locator('.roso-live-stage').boundingBox()
-		expect(Math.round(stageBox?.height ?? 0)).toBeGreaterThanOrEqual(110)
+		const gridBox = await page.getByTestId('live-columns-grid').boundingBox()
+		expect(Math.round(stageBox?.height ?? 0)).toBeGreaterThanOrEqual(100)
+		expect(Math.round(stageBox?.height ?? 0)).toBeLessThanOrEqual(124)
+		expect(stageBox?.y ?? 0).toBeLessThan(gridBox?.y ?? 0)
+		expect(Math.abs((stageBox?.width ?? 0) - (gridBox?.width ?? 0))).toBeLessThanOrEqual(4)
 
 		// Cleanly discard
 		await page.getByRole('button', { name: '结束', exact: true }).click()

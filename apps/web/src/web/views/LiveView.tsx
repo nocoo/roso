@@ -43,7 +43,9 @@ import {
 } from '@nocoo/basalt/icons'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type {
+	AiTelemetryEntry,
 	MeetingDetail,
+	PublicAppSettings,
 	TranscriptTurn,
 	TranslationSettings,
 	UserAnnotation,
@@ -57,7 +59,9 @@ import {
 import { WorkspaceDoc } from '../components/WorkspaceDoc.tsx'
 import {
 	type AppViewTab,
+	deriveLiveStageModels,
 	formatDurationClock,
+	type LiveStageModelsSummary,
 	type StreamChunk,
 } from '../viewmodels/sessionState.ts'
 
@@ -87,6 +91,8 @@ export function LiveView({
 	recentCommittedTurnIds,
 	audioLevels,
 	aiStatus,
+	settings = null,
+	telemetry = [],
 	glossary,
 	busyAction,
 	onPauseOrResume,
@@ -112,6 +118,8 @@ export function LiveView({
 		focusId?: string
 		toolLabel?: string
 	}
+	settings?: PublicAppSettings | null
+	telemetry?: readonly AiTelemetryEntry[]
 	glossary: string[]
 	busyAction: boolean
 	onPauseOrResume: (id: string, status: string) => Promise<unknown>
@@ -183,6 +191,14 @@ export function LiveView({
 	const interimTurns = [interimByTrack.mic, interimByTrack.remote].filter(
 		(t): t is TranscriptTurn => Boolean(t),
 	)
+	const stageModels = deriveLiveStageModels({
+		settings,
+		telemetry,
+		paused,
+		interimActive: interimTurns.length > 0,
+		audioActive: !paused && (audioLevels.mic > 0.03 || audioLevels.remote > 0.03),
+		translateEnabled: translate,
+	})
 
 	const submitNote = async (note: string) => {
 		if (!composer.target) return
@@ -221,45 +237,6 @@ export function LiveView({
 								{pendingCount > 0 ? `批注 · ${pendingCount}` : '批注'}
 							</Button>
 						) : null}
-						<Toggle
-							variant="outline"
-							pressed={translate}
-							aria-label="实时翻译"
-							className={`shrink-0 gap-basalt-control-gap whitespace-nowrap shadow-basalt-control ${
-								translate
-									? 'data-[state=on]:border-basalt-primary/45 data-[state=on]:bg-basalt-primary/12 data-[state=on]:text-basalt-primary'
-									: ''
-							}`}
-							onPressedChange={() => void onUpdateTranslation(meeting.id, { enabled: !translate })}
-						>
-							{translate ? (
-								<span className="roso-translate-dot" aria-hidden="true" />
-							) : (
-								<Languages className="size-basalt-icon-sm" />
-							)}
-							{translate ? '翻译中' : '翻译'}
-						</Toggle>
-						{translate ? (
-							<Select
-								value={targetLang}
-								onValueChange={(v) =>
-									void onUpdateTranslation(meeting.id, {
-										targetLang: v as TranslationSettings['targetLang'],
-									})
-								}
-							>
-								<SelectTrigger aria-label="目标语言" className="w-auto min-w-28 shrink-0">
-									<SelectValue />
-								</SelectTrigger>
-								<SelectContent>
-									{LANGUAGES.map((item) => (
-										<SelectItem key={item.value} value={item.value}>
-											{item.label}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
-						) : null}
 
 						<Button
 							variant="secondary"
@@ -282,7 +259,19 @@ export function LiveView({
 				}
 			/>
 
+			<LiveCaptionStage
+				interimTurns={interimTurns}
+				interimChunksByTrack={interimChunksByTrack}
+				interimHypothesisChunksByTrack={interimHypothesisChunksByTrack}
+				paused={paused}
+				translate={translate}
+				targetLang={targetLang}
+				stageModels={stageModels}
+				onUpdateTranslation={(patch) => void onUpdateTranslation(meeting.id, patch)}
+			/>
+
 			<div
+				data-testid="live-columns-grid"
 				className={`grid gap-basalt-layout md:min-h-0 md:flex-1 ${
 					railCollapsed
 						? 'lg:grid-cols-[minmax(280px,1fr)_minmax(0,1.45fr)] xl:grid-cols-[minmax(300px,1fr)_minmax(0,1.55fr)]'
@@ -324,13 +313,9 @@ export function LiveView({
 					<LayerCard.Body className="flex flex-col md:min-h-0 md:flex-1">
 						<TranscriptList
 							turns={meeting.turns}
-							interimTurns={interimTurns}
-							interimChunksByTrack={interimChunksByTrack}
-							interimHypothesisChunksByTrack={interimHypothesisChunksByTrack}
 							recentCommittedTurnIds={recentCommittedTurnIds}
 							translate={translate}
 							focus={aiStatus.focusId ?? null}
-							paused={paused}
 							glossary={glossary}
 							onMouseUp={composer.onMouseUp}
 							onQuickNote={(turnId, quote, el) =>
@@ -491,27 +476,211 @@ export function LiveView({
 	)
 }
 
-function TranscriptList({
-	turns,
+function LiveCaptionStage({
 	interimTurns,
 	interimChunksByTrack,
 	interimHypothesisChunksByTrack,
+	paused,
+	translate,
+	targetLang,
+	stageModels,
+	onUpdateTranslation,
+}: {
+	interimTurns: TranscriptTurn[]
+	interimChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
+	interimHypothesisChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
+	paused: boolean
+	translate: boolean
+	targetLang: TranslationSettings['targetLang']
+	stageModels: LiveStageModelsSummary
+	onUpdateTranslation: (patch: Partial<TranslationSettings>) => void
+}) {
+	const viewportRef = useRef<HTMLDivElement>(null)
+	const streaming = !paused && interimTurns.length > 0
+	const primaryInterim = interimTurns[interimTurns.length - 1] ?? null
+	const chips = translate
+		? [stageModels.stt, stageModels.jev, stageModels.translation]
+		: [stageModels.stt, stageModels.jev]
+
+	useEffect(() => {
+		const el = viewportRef.current
+		if (!el) return
+		el.scrollTop = el.scrollHeight
+	}, [interimTurns])
+
+	const renderUtterance = (interim: TranscriptTurn) => {
+		const chunks = interimChunksByTrack[interim.track] ?? []
+		const hypothesisChunks = interimHypothesisChunksByTrack[interim.track] ?? []
+		const hypothesis = interim.hypothesisText ?? ''
+		const hasSplit = chunks.length > 0 || hypothesisChunks.length > 0 || hypothesis.length > 0
+		return (
+			<>
+				{hasSplit ? (
+					<>
+						{chunks.map((chunk) => (
+							<span key={chunk.id} className="roso-stream-chunk">
+								{chunk.text}
+							</span>
+						))}
+						{hypothesisChunks.length > 0 ? (
+							<span className="roso-stream-hypothesis">
+								{hypothesisChunks.map((chunk) => (
+									<span key={chunk.id} className="roso-stream-chunk roso-stream-chunk-live">
+										{chunk.text}
+									</span>
+								))}
+							</span>
+						) : hypothesis ? (
+							<span className="roso-stream-hypothesis">{hypothesis}</span>
+						) : null}
+					</>
+				) : (
+					<span className="roso-stream-chunk">{interim.text}</span>
+				)}
+			</>
+		)
+	}
+
+	return (
+		<section
+			aria-label="实时识别广播台"
+			className={`roso-live-stage ${streaming ? 'is-streaming' : ''} ${paused ? 'is-paused' : ''}`}
+		>
+			<div className="roso-stage-bar">
+				<div className="flex min-w-0 items-center gap-2">
+					<span className={`roso-stage-onair ${streaming ? 'on' : paused ? 'paused' : ''}`}>
+						<span className="roso-stage-onair-dot" aria-hidden="true" />
+						{paused ? 'PAUSED' : streaming ? 'ON AIR' : 'LIVE'}
+					</span>
+					{primaryInterim ? (
+						<div className="flex min-w-0 items-center gap-1.5">
+							<span
+								className={`roso-speaker ${speakerTone(primaryInterim.track, primaryInterim.speaker)}`}
+							>
+								{primaryInterim.speaker}
+							</span>
+							<span className="font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+								实时 · {primaryInterim.at}
+							</span>
+						</div>
+					) : (
+						<span className="truncate text-[11px] text-basalt-muted-foreground">
+							{paused ? '推流已挂起' : '双轨监听就绪'}
+						</span>
+					)}
+				</div>
+
+				<div className="roso-model-strip">
+					{chips.map((chip) => (
+						<span
+							key={chip.key}
+							className={`roso-model-chip is-${chip.state}`}
+							title={`${chip.label}: ${chip.model}${chip.detail ? ` · ${chip.detail}` : ''}`}
+						>
+							<span className={`roso-model-led is-${chip.state}`} aria-hidden="true" />
+							<span className="roso-model-key">{chip.label}</span>
+							<span className="roso-model-name font-basalt-mono">{chip.model}</span>
+						</span>
+					))}
+				</div>
+
+				<div className="ml-auto flex shrink-0 items-center gap-1.5">
+					<Toggle
+						variant="outline"
+						size="sm"
+						pressed={translate}
+						aria-label="实时翻译"
+						className={`h-7 shrink-0 gap-basalt-control-gap whitespace-nowrap px-2.5 text-basalt-xs shadow-basalt-control ${
+							translate
+								? 'data-[state=on]:border-basalt-primary/45 data-[state=on]:bg-basalt-primary/12 data-[state=on]:text-basalt-primary'
+								: ''
+						}`}
+						onPressedChange={() => onUpdateTranslation({ enabled: !translate })}
+					>
+						{translate ? (
+							<span className="roso-translate-dot" aria-hidden="true" />
+						) : (
+							<Languages className="size-basalt-icon-sm" />
+						)}
+						{translate ? '翻译中' : '翻译'}
+					</Toggle>
+					{translate ? (
+						<Select
+							value={targetLang}
+							onValueChange={(v) =>
+								onUpdateTranslation({
+									targetLang: v as TranslationSettings['targetLang'],
+								})
+							}
+						>
+							<SelectTrigger
+								aria-label="目标语言"
+								className="h-7 w-auto min-w-24 shrink-0 text-basalt-xs"
+							>
+								<SelectValue />
+							</SelectTrigger>
+							<SelectContent>
+								{LANGUAGES.map((item) => (
+									<SelectItem key={item.value} value={item.value}>
+										{item.label}
+									</SelectItem>
+								))}
+							</SelectContent>
+						</Select>
+					) : null}
+				</div>
+			</div>
+
+			<div ref={viewportRef} className="roso-stage-viewport">
+				{interimTurns.length === 0 ? (
+					<div className="flex h-full items-center gap-2 text-basalt-xs text-basalt-muted-foreground">
+						<span className={`roso-monitor-dot ${paused ? 'idle' : 'ok'}`} aria-hidden="true" />
+						<span className="truncate">
+							{paused
+								? '已暂停 · 音频推流已挂起，继续后追加到同一 WAV'
+								: '正在监听双轨语音，开口后实时字幕将在此流式呈现…'}
+						</span>
+					</div>
+				) : interimTurns.length === 1 ? (
+					<p className="roso-stage-line">
+						{renderUtterance(interimTurns[0])}
+						<span className="roso-caret" aria-hidden="true" />
+					</p>
+				) : (
+					<div className="roso-stage-dual">
+						{interimTurns.map((interim) => (
+							<p key={interim.id} className="roso-stage-line">
+								<span
+									className={`roso-speaker mr-1.5 ${speakerTone(interim.track, interim.speaker)}`}
+								>
+									{interim.speaker}
+								</span>
+								{renderUtterance(interim)}
+								{interim.id === primaryInterim?.id ? (
+									<span className="roso-caret" aria-hidden="true" />
+								) : null}
+							</p>
+						))}
+					</div>
+				)}
+			</div>
+		</section>
+	)
+}
+
+function TranscriptList({
+	turns,
 	recentCommittedTurnIds,
 	translate,
 	focus,
-	paused,
 	glossary,
 	onMouseUp,
 	onQuickNote,
 }: {
 	turns: TranscriptTurn[]
-	interimTurns: TranscriptTurn[]
-	interimChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
-	interimHypothesisChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
 	recentCommittedTurnIds: string[]
 	translate: boolean
 	focus: string | null
-	paused: boolean
 	glossary: string[]
 	onMouseUp: () => void
 	onQuickNote: (turnId: string, quote: string, el: HTMLElement) => void
@@ -529,7 +698,6 @@ function TranscriptList({
 		[recentCommittedTurnIds],
 	)
 	const scrollRef = useRef<HTMLDivElement>(null)
-	const stageRef = useRef<HTMLDivElement>(null)
 	const isNearBottomRef = useRef(true)
 	const [showJumpBottom, setShowJumpBottom] = useState(false)
 
@@ -538,12 +706,6 @@ function TranscriptList({
 		if (!el || !isNearBottomRef.current) return
 		el.scrollTop = el.scrollHeight
 	}, [turns.length])
-
-	useEffect(() => {
-		const stage = stageRef.current
-		if (!stage) return
-		stage.scrollTop = stage.scrollHeight
-	}, [interimTurns])
 
 	const handleScroll = () => {
 		const el = scrollRef.current
@@ -575,145 +737,85 @@ function TranscriptList({
 			: text
 
 	return (
-		<div className="-mx-basalt-space-lg -mb-basalt-space-lg flex min-h-0 flex-1 flex-col">
-			<div className="relative flex min-h-0 flex-1 flex-col">
-				<div
-					ref={scrollRef}
-					onScroll={handleScroll}
-					className={`min-h-0 flex-1 overflow-y-auto px-basalt-space-lg pb-basalt-space-md ${
-						turns.length === 0 ? 'flex flex-col justify-center' : ''
-					}`}
-					role="document"
-					onMouseUp={onMouseUp}
-				>
-					{turns.length === 0 ? (
-						<Empty
-							icon={<Mic />}
-							title="等待音频输入"
-							description="说话后将实时呈现双轨逐字稿…"
-							size="sm"
-						/>
-					) : null}
-
-					{turns.map((turn) => {
-						const tone = speakerTone(turn.track, turn.speaker)
-						const paragraphs = turn.text.split(/\n{2,}/)
-						return (
-							<article
-								key={turn.id}
-								className={`roso-turn ${tone} ${focus === turn.id ? 'roso-flash' : ''} ${
-									recentCommittedSet.has(turn.id) ? 'roso-just-committed' : ''
-								}`}
-								data-target={`transcript:${turn.id}`}
-							>
-								<header className="roso-turn-head">
-									<span className="roso-speaker">{turn.speaker}</span>
-									<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-										{turn.at}
-									</span>
-									<Button
-										variant="ghost"
-										size="icon-sm"
-										className="roso-reveal ml-auto"
-										icon={<MessageSquarePlus />}
-										aria-label={`批注 ${turn.id}`}
-										title="写 Note"
-										onClick={(e) => onQuickNote(turn.id, turn.text.slice(0, 60), e.currentTarget)}
-									/>
-								</header>
-								<div className="roso-turn-paragraphs">
-									{paragraphs.map((para, pIdx) => (
-										<p key={`${turn.id}-p-${String(pIdx)}`}>
-											{renderHighlightedText(para, `${turn.id}-p-${String(pIdx)}`)}
-										</p>
-									))}
-								</div>
-								{translate && turn.translation ? (
-									<Text
-										size="sm"
-										tone="muted"
-										className="roso-translation whitespace-pre-wrap break-words"
-									>
-										{turn.translation}
-									</Text>
-								) : null}
-							</article>
-						)
-					})}
-				</div>
-
-				{showJumpBottom ? (
-					<div className="pointer-events-none absolute right-basalt-space-lg bottom-basalt-space-sm flex justify-end">
-						<Button
-							size="sm"
-							variant="secondary"
-							icon={<ArrowDown />}
-							className="pointer-events-auto shadow-basalt-control"
-							onClick={jumpToBottom}
-						>
-							回到底部
-						</Button>
-					</div>
+		<div className="relative -mx-basalt-space-lg -mb-basalt-space-lg flex min-h-0 flex-1 flex-col">
+			<div
+				ref={scrollRef}
+				onScroll={handleScroll}
+				className={`min-h-0 flex-1 overflow-y-auto px-basalt-space-lg pb-basalt-space-md ${
+					turns.length === 0 ? 'flex flex-col justify-center' : ''
+				}`}
+				role="document"
+				onMouseUp={onMouseUp}
+			>
+				{turns.length === 0 ? (
+					<Empty
+						icon={<Mic />}
+						title="等待音频输入"
+						description="说话后将实时呈现双轨逐字稿…"
+						size="sm"
+					/>
 				) : null}
+
+				{turns.map((turn) => {
+					const tone = speakerTone(turn.track, turn.speaker)
+					const paragraphs = turn.text.split(/\n{2,}/)
+					return (
+						<article
+							key={turn.id}
+							className={`roso-turn ${tone} ${focus === turn.id ? 'roso-flash' : ''} ${
+								recentCommittedSet.has(turn.id) ? 'roso-just-committed' : ''
+							}`}
+							data-target={`transcript:${turn.id}`}
+						>
+							<header className="roso-turn-head">
+								<span className="roso-speaker">{turn.speaker}</span>
+								<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+									{turn.at}
+								</span>
+								<Button
+									variant="ghost"
+									size="icon-sm"
+									className="roso-reveal ml-auto"
+									icon={<MessageSquarePlus />}
+									aria-label={`批注 ${turn.id}`}
+									title="写 Note"
+									onClick={(e) => onQuickNote(turn.id, turn.text.slice(0, 60), e.currentTarget)}
+								/>
+							</header>
+							<div className="roso-turn-paragraphs">
+								{paragraphs.map((para, pIdx) => (
+									<p key={`${turn.id}-p-${String(pIdx)}`}>
+										{renderHighlightedText(para, `${turn.id}-p-${String(pIdx)}`)}
+									</p>
+								))}
+							</div>
+							{translate && turn.translation ? (
+								<Text
+									size="sm"
+									tone="muted"
+									className="roso-translation whitespace-pre-wrap break-words"
+								>
+									{turn.translation}
+								</Text>
+							) : null}
+						</article>
+					)
+				})}
 			</div>
 
-			<div ref={stageRef} className="roso-live-stage">
-				{interimTurns.length > 0 ? (
-					interimTurns.map((interim) => {
-						const chunks = interimChunksByTrack[interim.track] ?? []
-						const hypothesisChunks = interimHypothesisChunksByTrack[interim.track] ?? []
-						const hypothesis = interim.hypothesisText ?? ''
-						const hasSplit =
-							chunks.length > 0 || hypothesisChunks.length > 0 || hypothesis.length > 0
-						const tone = speakerTone(interim.track, interim.speaker)
-						return (
-							<article key={interim.id} className={`roso-stage-turn ${tone}`}>
-								<header className="roso-turn-head">
-									<span className="roso-speaker">{interim.speaker}</span>
-									<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-										实时 · {interim.at}
-									</span>
-								</header>
-								<Text size="sm" className="leading-relaxed">
-									{hasSplit ? (
-										<>
-											{chunks.map((chunk) => (
-												<span key={chunk.id} className="roso-stream-chunk">
-													{chunk.text}
-												</span>
-											))}
-											{hypothesisChunks.length > 0 ? (
-												<span className="roso-stream-hypothesis">
-													{hypothesisChunks.map((chunk) => (
-														<span
-															key={chunk.id}
-															className="roso-stream-chunk roso-stream-chunk-live"
-														>
-															{chunk.text}
-														</span>
-													))}
-												</span>
-											) : hypothesis ? (
-												<span className="roso-stream-hypothesis">{hypothesis}</span>
-											) : null}
-										</>
-									) : (
-										interim.text
-									)}
-									<span className="roso-caret" />
-								</Text>
-							</article>
-						)
-					})
-				) : (
-					<div className="flex h-full items-center gap-2 text-basalt-xs text-basalt-muted-foreground">
-						<span className="roso-monitor-dot ok" aria-hidden="true" />
-						<span>
-							{paused ? '已暂停 · 音频推流已挂起，继续后追加到同一 WAV' : '正在监听双轨语音…'}
-						</span>
-					</div>
-				)}
-			</div>
+			{showJumpBottom ? (
+				<div className="pointer-events-none absolute right-basalt-space-lg bottom-basalt-space-sm flex justify-end">
+					<Button
+						size="sm"
+						variant="secondary"
+						icon={<ArrowDown />}
+						className="pointer-events-auto shadow-basalt-control"
+						onClick={jumpToBottom}
+					>
+						回到底部
+					</Button>
+				</div>
+			) : null}
 		</div>
 	)
 }

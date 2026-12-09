@@ -398,6 +398,8 @@ export function App() {
 									recentCommittedTurnIds={vm.state.recentCommittedTurnIds}
 									audioLevels={vm.state.audioLevels}
 									aiStatus={vm.state.aiStatus}
+									settings={vm.state.settings}
+									telemetry={vm.state.telemetry}
 									glossary={vm.state.glossary}
 									busyAction={vm.busyAction}
 									onPauseOrResume={vm.pauseOrResumeLive}
