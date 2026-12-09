@@ -576,7 +576,7 @@ function AgentStatusCapsule({
 					data-testid={`agent-capsule-${chip.key}`}
 					aria-label={`${chip.title} · ${chip.statusText}`}
 					title={`${chip.title} · ${chip.statusText}`}
-					className={`roso-agent-capsule is-${chip.state}`}
+					className={`roso-agent-capsule is-agent-${chip.key} is-${chip.state}`}
 				>
 					<span className={`roso-agent-orb is-${chip.state}`} aria-hidden="true" />
 					<span className="roso-agent-label">{chip.label}</span>
@@ -750,88 +750,92 @@ function LiveCaptionStage({
 				aria-label="实时识别广播台"
 				className={`roso-live-stage ${streaming ? 'is-streaming' : ''} ${paused ? 'is-paused' : ''}`}
 			>
-				<div className="roso-stage-bar">
-					<span className={`roso-stage-rec shrink-0 ${paused ? 'paused' : ''}`}>
-						<span className="roso-rec-dot" aria-hidden="true" />
-						<span>{paused ? '已暂停' : '录制中'}</span>
-						<span className="roso-stage-rec-sep" aria-hidden="true" />
-						<span className="font-basalt-mono tabular-nums text-basalt-foreground">
-							{formatDurationClock(liveSec)}
+				<span className="roso-stage-glow" aria-hidden="true" />
+				<span className="roso-stage-ring" aria-hidden="true" />
+				<div className="roso-stage-inner">
+					<div className="roso-stage-bar">
+						<span className={`roso-stage-rec shrink-0 ${paused ? 'paused' : ''}`}>
+							<span className="roso-rec-dot" aria-hidden="true" />
+							<span>{paused ? '已暂停' : '录制中'}</span>
+							<span className="roso-stage-rec-sep" aria-hidden="true" />
+							<span className="font-basalt-mono tabular-nums text-basalt-foreground">
+								{formatDurationClock(liveSec)}
+							</span>
 						</span>
-					</span>
 
-					<div className="roso-agent-strip">
-						{capsules.map((chip) => (
-							<AgentStatusCapsule key={chip.key} chip={chip} telemetry={telemetry} />
-						))}
-					</div>
-
-					<button
-						type="button"
-						data-testid="translation-settings-trigger"
-						aria-label="翻译设置"
-						aria-pressed={translation.enabled}
-						title={
-							translation.enabled
-								? `实时翻译已开启 (${activeLang?.label ?? translation.targetLang}) · 点击设置`
-								: '实时翻译已关闭 · 点击设置'
-						}
-						className={`roso-translate-trigger ml-auto shrink-0 ${translation.enabled ? 'is-on' : ''}`}
-						onClick={() => setTranslationDialogOpen(true)}
-					>
-						<Languages className="size-3.5 shrink-0" />
-						{translation.enabled ? (
-							<span className="font-basalt-mono text-[11px] font-semibold">
-								{activeLang?.short ?? '译'}
-							</span>
-						) : null}
-					</button>
-				</div>
-
-				<div ref={viewportRef} className="roso-stage-viewport">
-					{interimTurns.length === 0 ? (
-						<div className="roso-stage-row is-idle">
-							<span className="roso-stage-speaker-slot">
-								<span className="roso-stage-speaker-idle">
-									<span
-										className={`roso-monitor-dot ${paused ? 'idle' : 'ok'}`}
-										aria-hidden="true"
-									/>
-									{paused ? '挂起' : '待命'}
-								</span>
-							</span>
-							<span className="truncate text-basalt-xs text-basalt-muted-foreground">
-								{paused
-									? '已暂停 · 音频推流已挂起，继续后追加到同一 WAV'
-									: mode === 'remote'
-										? '正在监听系统扬声器，声音输入后实时字幕将在此流式呈现…'
-										: mode === 'mic'
-											? '正在监听麦克风，开口后实时字幕将在此流式呈现…'
-											: '正在监听双轨语音，开口后实时字幕将在此流式呈现…'}
-							</span>
-						</div>
-					) : (
-						<div className="roso-stage-dual">
-							{interimTurns.map((interim) => (
-								<div key={interim.id} className="roso-stage-row">
-									<span className="roso-stage-speaker-slot">
-										<span
-											title={interim.speaker}
-											className={`roso-speaker roso-stage-speaker-pill ${speakerTone(interim.track, interim.speaker, speakerOrderMap)}`}
-										>
-											<span className="truncate">{interim.speaker}</span>
-										</span>
-									</span>
-									<p className="roso-stage-line">
-										{renderUtterance(interim)}
-										{interim.id === primaryInterim?.id ? (
-											<span className="roso-caret" aria-hidden="true" />
-										) : null}
-									</p>
-								</div>
+						<div className="roso-agent-strip">
+							{capsules.map((chip) => (
+								<AgentStatusCapsule key={chip.key} chip={chip} telemetry={telemetry} />
 							))}
 						</div>
-					)}
+
+						<button
+							type="button"
+							data-testid="translation-settings-trigger"
+							aria-label="翻译设置"
+							aria-pressed={translation.enabled}
+							title={
+								translation.enabled
+									? `实时翻译已开启 (${activeLang?.label ?? translation.targetLang}) · 点击设置`
+									: '实时翻译已关闭 · 点击设置'
+							}
+							className={`roso-translate-trigger ml-auto shrink-0 ${translation.enabled ? 'is-on' : ''}`}
+							onClick={() => setTranslationDialogOpen(true)}
+						>
+							<Languages className="size-3.5 shrink-0" />
+							{translation.enabled ? (
+								<span className="font-basalt-mono text-[11px] font-semibold">
+									{activeLang?.short ?? '译'}
+								</span>
+							) : null}
+						</button>
+					</div>
+
+					<div ref={viewportRef} className="roso-stage-viewport">
+						{interimTurns.length === 0 ? (
+							<div className="roso-stage-row is-idle">
+								<span className="roso-stage-speaker-slot">
+									<span className="roso-stage-speaker-idle">
+										<span
+											className={`roso-monitor-dot ${paused ? 'idle' : 'ok'}`}
+											aria-hidden="true"
+										/>
+										{paused ? '挂起' : '待命'}
+									</span>
+								</span>
+								<span className="truncate text-basalt-xs text-basalt-muted-foreground">
+									{paused
+										? '已暂停 · 音频推流已挂起，继续后追加到同一 WAV'
+										: mode === 'remote'
+											? '正在监听系统扬声器，声音输入后实时字幕将在此流式呈现…'
+											: mode === 'mic'
+												? '正在监听麦克风，开口后实时字幕将在此流式呈现…'
+												: '正在监听双轨语音，开口后实时字幕将在此流式呈现…'}
+								</span>
+							</div>
+						) : (
+							<div className="roso-stage-dual">
+								{interimTurns.map((interim) => (
+									<div key={interim.id} className="roso-stage-row">
+										<span className="roso-stage-speaker-slot">
+											<span
+												title={interim.speaker}
+												className={`roso-speaker roso-stage-speaker-pill ${speakerTone(interim.track, interim.speaker, speakerOrderMap)}`}
+											>
+												<span className="truncate">{interim.speaker}</span>
+											</span>
+										</span>
+										<p className="roso-stage-line">
+											{renderUtterance(interim)}
+											{interim.id === primaryInterim?.id ? (
+												<span className="roso-caret" aria-hidden="true" />
+											) : null}
+										</p>
+									</div>
+								))}
+							</div>
+						)}
+					</div>
 				</div>
 			</section>
 

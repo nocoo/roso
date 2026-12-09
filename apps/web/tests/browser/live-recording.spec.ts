@@ -49,14 +49,29 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 			beforeChecked === 'true' ? 'false' : 'true',
 		)
 
-		// Verify top broadcast banner absorbs status+timer and shows compact agent capsules (no raw model names)
+		// Verify top broadcast banner absorbs status+timer and shows compact multicolor agent capsules
 		const stage = page.locator('.roso-live-stage')
 		await expect(stage).toBeVisible()
+		await expect(stage.locator('.roso-stage-ring')).toBeAttached()
+		await expect(stage.locator('.roso-stage-glow')).toBeAttached()
 		await expect(stage).toContainText('录制中')
 		await expect(stage).toContainText('转录')
 		await expect(stage).toContainText('分段')
 		await expect(stage).toContainText('整理')
-		await expect(stage.getByTestId('agent-capsule-translation')).toBeVisible()
+		await expect(stage.getByTestId('agent-capsule-stt')).toHaveClass(/is-agent-stt/)
+		await expect(stage.getByTestId('agent-capsule-jev')).toHaveClass(/is-agent-jev/)
+		await expect(stage.getByTestId('agent-capsule-workspace')).toHaveClass(/is-agent-workspace/)
+		await expect(stage.getByTestId('agent-capsule-translation')).toHaveClass(/is-agent-translation/)
+		const capsuleBgAnims = await stage.locator('.roso-agent-capsule').evaluateAll((els) =>
+			els.map((el) => ({
+				anim: getComputedStyle(el).animationName,
+				after: getComputedStyle(el, '::after').content,
+			})),
+		)
+		for (const item of capsuleBgAnims) {
+			expect(item.anim).toBe('none')
+			expect(item.after).toBe('none')
+		}
 		await expect(stage).not.toContainText('mock-stt')
 		await expect(stage).not.toContainText('typesafe/jev-latest')
 
