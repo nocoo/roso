@@ -7,6 +7,7 @@ import {
 	DialogFooter,
 	DialogHeader,
 	DialogTitle,
+	Field,
 	Input,
 	LayerCard,
 	Popover,
@@ -15,6 +16,7 @@ import {
 	SegmentControl,
 	Separator,
 	Spinner,
+	Switch,
 	Text,
 	toast,
 } from '@nocoo/basalt'
@@ -28,7 +30,6 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from '@nocoo/basalt/components/select'
-import { Toggle } from '@nocoo/basalt/components/toggle'
 import {
 	ArrowDown,
 	ArrowUp,
@@ -84,10 +85,20 @@ interface CopilotMessage {
 	text: string
 }
 
-const LANGUAGES: Array<{ value: TranslationSettings['targetLang']; label: string }> = [
-	{ value: 'zh', label: '中文' },
-	{ value: 'en', label: 'English' },
-	{ value: 'ja', label: '日本語' },
+const LANGUAGES: Array<{
+	value: TranslationSettings['targetLang']
+	label: string
+	short: string
+}> = [
+	{ value: 'zh', label: '中文', short: '中' },
+	{ value: 'en', label: 'English', short: 'EN' },
+	{ value: 'ja', label: '日本語', short: '日' },
+]
+
+const TRANSLATION_SCOPES: Array<{ value: TranslationSettings['scope']; label: string }> = [
+	{ value: 'auto', label: '智能跳过' },
+	{ value: 'remote', label: '仅远端' },
+	{ value: 'all', label: '全部' },
 ]
 
 const QUICK_PROMPTS = [
@@ -201,7 +212,6 @@ export function LiveView({
 
 	const paused = meeting.status === 'paused'
 	const translate = meeting.translation.enabled
-	const targetLang = meeting.translation.targetLang
 	const pendingCount = meeting.annotations.filter((item) => item.status !== 'applied').length
 	const interimTurns = [interimByTrack.mic, interimByTrack.remote].filter(
 		(t): t is TranscriptTurn => Boolean(t),
@@ -289,8 +299,7 @@ export function LiveView({
 				mode={meeting.mode}
 				liveSec={liveSec}
 				paused={paused}
-				translate={translate}
-				targetLang={targetLang}
+				translation={meeting.translation}
 				stageModels={stageModels}
 				telemetry={telemetry}
 				onUpdateTranslation={(patch) => void onUpdateTranslation(meeting.id, patch)}
@@ -665,8 +674,7 @@ function LiveCaptionStage({
 	mode,
 	liveSec,
 	paused,
-	translate,
-	targetLang,
+	translation,
 	stageModels,
 	telemetry,
 	onUpdateTranslation,
@@ -678,22 +686,23 @@ function LiveCaptionStage({
 	mode: RecordingMode
 	liveSec: number
 	paused: boolean
-	translate: boolean
-	targetLang: TranslationSettings['targetLang']
+	translation: TranslationSettings
 	stageModels: LiveStageModelsSummary
 	telemetry: readonly AiTelemetryEntry[]
 	onUpdateTranslation: (patch: Partial<TranslationSettings>) => void
 }) {
 	const viewportRef = useRef<HTMLDivElement>(null)
+	const [translationDialogOpen, setTranslationDialogOpen] = useState(false)
 	const streaming = !paused && interimTurns.length > 0
 	const primaryInterim = interimTurns[interimTurns.length - 1] ?? null
+	const activeLang = LANGUAGES.find((l) => l.value === translation.targetLang) ?? LANGUAGES[0]
 	const capsules: LiveStageModelChip[] = [
 		stageModels.stt,
 		...(stageModels.diarization ? [stageModels.diarization] : []),
 		...(stageModels.audioJev ? [stageModels.audioJev] : []),
 		stageModels.jev,
 		stageModels.workspace,
-		...(translate ? [stageModels.translation] : []),
+		stageModels.translation,
 	]
 
 	useEffect(() => {
@@ -736,13 +745,13 @@ function LiveCaptionStage({
 	}
 
 	return (
-		<section
-			aria-label="实时识别广播台"
-			className={`roso-live-stage ${streaming ? 'is-streaming' : ''} ${paused ? 'is-paused' : ''}`}
-		>
-			<div className="roso-stage-bar">
-				<div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
-					<span className={`roso-stage-rec ${paused ? 'paused' : ''}`}>
+		<>
+			<section
+				aria-label="实时识别广播台"
+				className={`roso-live-stage ${streaming ? 'is-streaming' : ''} ${paused ? 'is-paused' : ''}`}
+			>
+				<div className="roso-stage-bar">
+					<span className={`roso-stage-rec shrink-0 ${paused ? 'paused' : ''}`}>
 						<span className="roso-rec-dot" aria-hidden="true" />
 						<span>{paused ? '已暂停' : '录制中'}</span>
 						<span className="roso-stage-rec-sep" aria-hidden="true" />
@@ -750,108 +759,143 @@ function LiveCaptionStage({
 							{formatDurationClock(liveSec)}
 						</span>
 					</span>
-					{primaryInterim ? (
-						<div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
-							<span
-								className={`roso-speaker shrink-0 whitespace-nowrap ${speakerTone(primaryInterim.track, primaryInterim.speaker, speakerOrderMap)}`}
-							>
-								{primaryInterim.speaker}
-							</span>
-						</div>
-					) : null}
-				</div>
 
-				<div className="roso-agent-strip">
-					{capsules.map((chip) => (
-						<AgentStatusCapsule key={chip.key} chip={chip} telemetry={telemetry} />
-					))}
-				</div>
-
-				<div className="ml-auto flex shrink-0 items-center gap-1.5">
-					<Toggle
-						variant="outline"
-						size="sm"
-						pressed={translate}
-						aria-label="实时翻译"
-						className={`h-7 shrink-0 gap-basalt-control-gap whitespace-nowrap px-2.5 text-basalt-xs shadow-basalt-control ${
-							translate
-								? 'data-[state=on]:border-basalt-primary/45 data-[state=on]:bg-basalt-primary/12 data-[state=on]:text-basalt-primary'
-								: ''
-						}`}
-						onPressedChange={() => onUpdateTranslation({ enabled: !translate })}
-					>
-						{translate ? (
-							<span className="roso-translate-dot" aria-hidden="true" />
-						) : (
-							<Languages className="size-basalt-icon-sm" />
-						)}
-						{translate ? '翻译中' : '翻译'}
-					</Toggle>
-					{translate ? (
-						<Select
-							value={targetLang}
-							onValueChange={(v) =>
-								onUpdateTranslation({
-									targetLang: v as TranslationSettings['targetLang'],
-								})
-							}
-						>
-							<SelectTrigger
-								aria-label="目标语言"
-								className="h-7 w-auto min-w-24 shrink-0 text-basalt-xs"
-							>
-								<SelectValue />
-							</SelectTrigger>
-							<SelectContent>
-								{LANGUAGES.map((item) => (
-									<SelectItem key={item.value} value={item.value}>
-										{item.label}
-									</SelectItem>
-								))}
-							</SelectContent>
-						</Select>
-					) : null}
-				</div>
-			</div>
-
-			<div ref={viewportRef} className="roso-stage-viewport">
-				{interimTurns.length === 0 ? (
-					<div className="flex h-full items-center gap-2 text-basalt-xs text-basalt-muted-foreground">
-						<span className={`roso-monitor-dot ${paused ? 'idle' : 'ok'}`} aria-hidden="true" />
-						<span className="truncate">
-							{paused
-								? '已暂停 · 音频推流已挂起，继续后追加到同一 WAV'
-								: mode === 'remote'
-									? '正在监听系统扬声器，声音输入后实时字幕将在此流式呈现…'
-									: mode === 'mic'
-										? '正在监听麦克风，开口后实时字幕将在此流式呈现…'
-										: '正在监听双轨语音，开口后实时字幕将在此流式呈现…'}
-						</span>
-					</div>
-				) : interimTurns.length === 1 ? (
-					<p className="roso-stage-line">
-						{renderUtterance(interimTurns[0])}
-						<span className="roso-caret" aria-hidden="true" />
-					</p>
-				) : (
-					<div className="roso-stage-dual">
-						{interimTurns.map((interim) => (
-							<p key={interim.id} className="roso-stage-line">
-								<span
-									className={`roso-speaker mr-1.5 ${speakerTone(interim.track, interim.speaker, speakerOrderMap)}`}
-								>
-									{interim.speaker}
-								</span>
-								{renderUtterance(interim)}
-								{interim.id === primaryInterim?.id ? (
-									<span className="roso-caret" aria-hidden="true" />
-								) : null}
-							</p>
+					<div className="roso-agent-strip">
+						{capsules.map((chip) => (
+							<AgentStatusCapsule key={chip.key} chip={chip} telemetry={telemetry} />
 						))}
 					</div>
-				)}
-			</div>
-		</section>
+
+					<button
+						type="button"
+						data-testid="translation-settings-trigger"
+						aria-label="翻译设置"
+						aria-pressed={translation.enabled}
+						title={
+							translation.enabled
+								? `实时翻译已开启 (${activeLang?.label ?? translation.targetLang}) · 点击设置`
+								: '实时翻译已关闭 · 点击设置'
+						}
+						className={`roso-translate-trigger ml-auto shrink-0 ${translation.enabled ? 'is-on' : ''}`}
+						onClick={() => setTranslationDialogOpen(true)}
+					>
+						<Languages className="size-3.5 shrink-0" />
+						{translation.enabled ? (
+							<span className="font-basalt-mono text-[11px] font-semibold">
+								{activeLang?.short ?? '译'}
+							</span>
+						) : null}
+					</button>
+				</div>
+
+				<div ref={viewportRef} className="roso-stage-viewport">
+					{interimTurns.length === 0 ? (
+						<div className="roso-stage-row is-idle">
+							<span className="roso-stage-speaker-slot">
+								<span className="roso-stage-speaker-idle">
+									<span
+										className={`roso-monitor-dot ${paused ? 'idle' : 'ok'}`}
+										aria-hidden="true"
+									/>
+									{paused ? '挂起' : '待命'}
+								</span>
+							</span>
+							<span className="truncate text-basalt-xs text-basalt-muted-foreground">
+								{paused
+									? '已暂停 · 音频推流已挂起，继续后追加到同一 WAV'
+									: mode === 'remote'
+										? '正在监听系统扬声器，声音输入后实时字幕将在此流式呈现…'
+										: mode === 'mic'
+											? '正在监听麦克风，开口后实时字幕将在此流式呈现…'
+											: '正在监听双轨语音，开口后实时字幕将在此流式呈现…'}
+							</span>
+						</div>
+					) : (
+						<div className="roso-stage-dual">
+							{interimTurns.map((interim) => (
+								<div key={interim.id} className="roso-stage-row">
+									<span className="roso-stage-speaker-slot">
+										<span
+											title={interim.speaker}
+											className={`roso-speaker roso-stage-speaker-pill ${speakerTone(interim.track, interim.speaker, speakerOrderMap)}`}
+										>
+											<span className="truncate">{interim.speaker}</span>
+										</span>
+									</span>
+									<p className="roso-stage-line">
+										{renderUtterance(interim)}
+										{interim.id === primaryInterim?.id ? (
+											<span className="roso-caret" aria-hidden="true" />
+										) : null}
+									</p>
+								</div>
+							))}
+						</div>
+					)}
+				</div>
+			</section>
+
+			<Dialog open={translationDialogOpen} onOpenChange={setTranslationDialogOpen}>
+				<DialogContent size="sm" closeLabel="关闭">
+					<DialogHeader>
+						<DialogTitle>实时翻译设置</DialogTitle>
+						<DialogDescription>
+							开启后将对已定稿的逐字稿异步并行翻译，不阻塞实时字幕与语音识别。
+						</DialogDescription>
+					</DialogHeader>
+					<div className="mt-basalt-layout space-y-basalt-layout">
+						<Field label="开启实时翻译">
+							<div className="flex items-center justify-between gap-basalt-space-md rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/30 px-3 py-2">
+								<Text size="sm" className="font-medium">
+									{translation.enabled ? '已开启实时翻译' : '实时翻译已关闭'}
+								</Text>
+								<Switch
+									aria-label="开启实时翻译"
+									checked={translation.enabled}
+									onCheckedChange={(checked) => onUpdateTranslation({ enabled: checked })}
+								/>
+							</div>
+						</Field>
+
+						<Field label="目标语言">
+							<Select
+								value={translation.targetLang}
+								onValueChange={(v) =>
+									onUpdateTranslation({
+										targetLang: v as TranslationSettings['targetLang'],
+									})
+								}
+							>
+								<SelectTrigger aria-label="目标语言">
+									<SelectValue />
+								</SelectTrigger>
+								<SelectContent>
+									{LANGUAGES.map((item) => (
+										<SelectItem key={item.value} value={item.value}>
+											{item.label}
+										</SelectItem>
+									))}
+								</SelectContent>
+							</Select>
+						</Field>
+
+						<Field label="翻译范围">
+							<SegmentControl
+								aria-label="翻译范围"
+								value={translation.scope}
+								onValueChange={(v) =>
+									onUpdateTranslation({ scope: v as TranslationSettings['scope'] })
+								}
+								options={TRANSLATION_SCOPES}
+							/>
+						</Field>
+					</div>
+					<DialogFooter>
+						<Button onClick={() => setTranslationDialogOpen(false)}>完成</Button>
+					</DialogFooter>
+				</DialogContent>
+			</Dialog>
+		</>
 	)
 }
 

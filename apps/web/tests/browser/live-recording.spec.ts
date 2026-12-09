@@ -56,6 +56,7 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await expect(stage).toContainText('转录')
 		await expect(stage).toContainText('分段')
 		await expect(stage).toContainText('整理')
+		await expect(stage.getByTestId('agent-capsule-translation')).toBeVisible()
 		await expect(stage).not.toContainText('mock-stt')
 		await expect(stage).not.toContainText('typesafe/jev-latest')
 
@@ -65,24 +66,28 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await expect(page.getByText('typesafe/jev-latest')).toBeVisible()
 		await page.keyboard.press('Escape')
 
-		const trToggle = stage.getByRole('button', { name: '实时翻译', exact: true })
-		await expect(trToggle).toHaveAttribute('aria-pressed', 'false')
-		await trToggle.click()
-		await expect(trToggle).toHaveAttribute('aria-pressed', 'true')
-		await expect(trToggle).toContainText('翻译中')
-		await expect(stage.getByTestId('agent-capsule-translation')).toBeVisible()
+		// Open compact translation settings dialog from top banner, enable translation & pick English
+		const trTrigger = stage.getByTestId('translation-settings-trigger')
+		await expect(trTrigger).toHaveAttribute('aria-pressed', 'false')
+		await trTrigger.click()
+		await expect(page.getByText('实时翻译设置')).toBeVisible()
+		await page.getByRole('switch', { name: '开启实时翻译' }).click()
+		await page.getByRole('combobox', { name: '目标语言' }).click()
+		await page.getByRole('option', { name: 'English' }).click()
+		await page.getByRole('button', { name: '完成' }).click()
+
+		await expect(trTrigger).toHaveAttribute('aria-pressed', 'true')
+		await expect(trTrigger).toContainText('EN')
 		await stage.getByTestId('agent-capsule-translation').click()
 		await expect(page.getByText('group/coding')).toBeVisible()
 		await page.keyboard.press('Escape')
-
-		const langTrigger = stage.getByRole('combobox', { name: '目标语言' })
-		await expect(langTrigger).toBeVisible()
-		await langTrigger.click()
-		await page.getByRole('option', { name: 'English' }).click()
 		await expect(page.locator('.roso-translation').first()).toBeVisible({ timeout: 10_000 })
 
-		await trToggle.click()
-		await expect(trToggle).toHaveAttribute('aria-pressed', 'false')
+		// Turn translation back off via dialog
+		await trTrigger.click()
+		await page.getByRole('switch', { name: '开启实时翻译' }).click()
+		await page.getByRole('button', { name: '完成' }).click()
+		await expect(trTrigger).toHaveAttribute('aria-pressed', 'false')
 		await expect(page.locator('.roso-translation')).toHaveCount(0)
 
 		// Pause & Resume recording
