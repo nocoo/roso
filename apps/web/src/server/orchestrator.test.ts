@@ -13,6 +13,7 @@ import {
 	formatMsClock,
 	formatSpeakerWithEntities,
 	MeetingOrchestrator,
+	matchPhraseForTurn,
 	propagateEntityInNotes,
 	propagateEntityInWorkspace,
 	replaceTermsInText,
@@ -27,6 +28,7 @@ import {
 	type SttProvider,
 } from './providers.ts'
 import { WorkspaceVault } from './vault.ts'
+import { IncrementalWavWriter } from './wavWriter.ts'
 
 function createTone(samples = 1600): Int16Array {
 	const arr = new Int16Array(samples)
@@ -924,6 +926,73 @@ describe('MeetingOrchestrator', () => {
 			assert.equal(started.status, 'live')
 
 			await orch.discardMeeting(mtg.id)
+			await orch.closeAll()
+			vault.close()
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('synchronizes STT timestamps to WAV sample clock, recovers on-disk WAV duration, and matches calibration phrases by overlap', async () => {
+		const phrases = [
+			{ speaker: 0, locale: 'zh', offsetMs: 1000, durationMs: 2000, text: 'first' },
+			{ speaker: 1, locale: 'zh', offsetMs: 5000, durationMs: 2000, text: 'second' },
+		]
+		assert.equal(matchPhraseForTurn({ startMs: 1200, endMs: 5200 }, phrases)?.speaker, 0)
+		assert.equal(matchPhraseForTurn({ startMs: 4800, endMs: 6500 }, phrases)?.speaker, 1)
+		assert.equal(matchPhraseForTurn({ startMs: 7500, endMs: 8200 }, phrases)?.speaker, 1)
+		assert.equal(matchPhraseForTurn({ startMs: 20_000, endMs: 21_000 }, phrases), null)
+
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-clock-'))
+		try {
+			const vault = new WorkspaceVault(dir)
+			const timestampsSeen: number[] = []
+			const clockStt: SttProvider = {
+				id: 'clock-stt',
+				capabilities: {
+					supportsStreaming: true,
+					supportsDiarization: false,
+					supportsHotwords: false,
+					supportedLanguages: ['zh'],
+				},
+				async createStreamSession() {
+					return {
+						pushPcm(_tr, _pcm, ts) {
+							timestampsSeen.push(ts)
+						},
+						commit() {},
+						async close() {},
+					}
+				},
+			}
+			const orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => clockStt,
+				getLlmProvider: () => new MockLlmProvider(),
+				helperWsUrl: 'ws://127.0.0.1:1',
+			})
+
+			const mtg = vault.createMeeting({ title: '样本时钟校准', mode: 'mic' })
+			await orch.startMeeting(mtg.id)
+			await new Promise((r) => setTimeout(r, 80))
+			// Two 100ms frames -> STT receives 100ms and 200ms WAV sample offsets, not wall clock
+			orch.ingestPcmFrame(mtg.id, 'mic', createTone(1600))
+			orch.ingestPcmFrame(mtg.id, 'mic', createTone(1600))
+			assert.deepEqual(timestampsSeen, [100, 200])
+
+			const endedActive = await orch.endMeeting(mtg.id)
+			assert.equal(endedActive.durationSec, 1)
+
+			// Ending a meeting with no active session (e.g., after daemon restart) recovers durationSec from WAV
+			const orphaned = vault.createMeeting({ title: '断点时长恢复', mode: 'mic' })
+			const writer = new IncrementalWavWriter(vault.audioPath(orphaned.dirName, 'mic'))
+			for (let i = 0; i < 4; i++) {
+				writer.appendPcm16(new Int16Array(16000).fill(500))
+			}
+			writer.close()
+			const endedOrphaned = await orch.endMeeting(orphaned.id)
+			assert.equal(endedOrphaned.durationSec, 4)
+
 			await orch.closeAll()
 			vault.close()
 		} finally {

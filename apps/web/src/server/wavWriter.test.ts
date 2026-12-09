@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import { computePcmRmsLevel, IncrementalWavWriter } from './wavWriter.ts'
+import { computePcmRmsLevel, IncrementalWavWriter, readWavDurationMs } from './wavWriter.ts'
 
 describe('IncrementalWavWriter and RMS level', () => {
 	it('writes valid RIFF WAVE headers incrementally and computes RMS audio level', () => {
@@ -38,10 +38,13 @@ describe('IncrementalWavWriter and RMS level', () => {
 			assert.equal(appendedRaw.readUInt32LE(4), 6436)
 			assert.equal(appendedRaw.readUInt32LE(40), 6400)
 			assert.equal(appendedRaw.length, 6444)
+			assert.equal(readWavDurationMs(filePath, 16000, 1), 200)
+			assert.equal(readWavDurationMs(join(dir, 'missing.wav'), 16000, 1), 0)
 
 			// Corrupted/short file under 44 bytes resets cleanly even when append: true
 			const tinyPath = join(dir, 'tiny.wav')
 			writeFileSync(tinyPath, Buffer.alloc(12))
+			assert.equal(readWavDurationMs(tinyPath, 16000, 1), 0)
 			const tinyWriter = new IncrementalWavWriter(tinyPath, 16000, 1, { append: true })
 			assert.equal(tinyWriter.durationMs, 0)
 			tinyWriter.appendPcm16(tone)

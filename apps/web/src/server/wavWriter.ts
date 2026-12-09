@@ -22,6 +22,17 @@ function buildWavHeader(dataBytes: number, sampleRate: number, channels: number)
 	return header
 }
 
+export function readWavDurationMs(filePath: string, sampleRate = 16000, channels = 1): number {
+	if (!existsSync(filePath)) return 0
+	const size = statSync(filePath).size
+	if (size <= WAV_HEADER_BYTES) return 0
+	const blockAlign = channels * 2
+	const rawDataBytes = size - WAV_HEADER_BYTES
+	const alignedBytes = rawDataBytes - (rawDataBytes % blockAlign)
+	const bytesPerSecond = sampleRate * blockAlign
+	return Math.round((alignedBytes / bytesPerSecond) * 1000)
+}
+
 export function computePcmRmsLevel(pcm: Int16Array): number {
 	if (pcm.length === 0) return 0
 	let sumSq = 0

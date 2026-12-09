@@ -18,6 +18,7 @@ import type {
 	WorkspaceEntityKind,
 } from '../shared/types.ts'
 import type {
+	FastTranscribedPhrase,
 	LlmProvider,
 	LlmToolCall,
 	LlmToolDefinition,
@@ -26,7 +27,7 @@ import type {
 	SttTranscriptEvent,
 } from './providers.ts'
 import type { WorkspaceVault } from './vault.ts'
-import { computePcmRmsLevel, IncrementalWavWriter } from './wavWriter.ts'
+import { computePcmRmsLevel, IncrementalWavWriter, readWavDurationMs } from './wavWriter.ts'
 
 export const WORKSPACE_SYSTEM_PROMPT = [
 	'You are Rosō, a single-writer meeting workspace intelligence engine.',
@@ -271,6 +272,34 @@ export function formatSpeakerWithEntities(
 		(e) => e.kind === 'person' && e.speakerLabel?.trim() === cleanBase && e.name.trim(),
 	)
 	return matched && matched.name !== cleanBase ? `${cleanBase} (${matched.name})` : baseSpeaker
+}
+
+export function matchPhraseForTurn(
+	turn: { startMs: number; endMs: number },
+	phrases: readonly FastTranscribedPhrase[],
+): FastTranscribedPhrase | null {
+	let bestOverlap = 0
+	let bestMatch: FastTranscribedPhrase | null = null
+	let nearestGap = Number.POSITIVE_INFINITY
+	let nearestPhrase: FastTranscribedPhrase | null = null
+
+	for (const phrase of phrases) {
+		const pStart = phrase.offsetMs
+		const pEnd = phrase.offsetMs + Math.max(200, phrase.durationMs)
+		const overlap = Math.min(turn.endMs, pEnd) - Math.max(turn.startMs, pStart)
+		if (overlap > bestOverlap) {
+			bestOverlap = overlap
+			bestMatch = phrase
+		}
+		const gap = turn.endMs < pStart ? pStart - turn.endMs : Math.max(0, turn.startMs - pEnd)
+		if (gap < nearestGap) {
+			nearestGap = gap
+			nearestPhrase = phrase
+		}
+	}
+
+	if (bestMatch) return bestMatch
+	return nearestGap <= 2500 ? nearestPhrase : null
 }
 
 export function propagateEntityInWorkspace(
@@ -922,6 +951,7 @@ export class MeetingOrchestrator {
 			session.remoteWriter?.close()
 			throw err
 		}
+		session.startedAtMs = Date.now()
 		this.connectHelperOrMockPulse(session, stt, detail.mode)
 
 		const summary = this.vault.updateMeetingStatus(meetingId, { status: 'live' })
@@ -1022,17 +1052,16 @@ export class MeetingOrchestrator {
 		const session = this.sessions.get(meetingId)
 		if (!session || session.paused || pcm16.length === 0) return
 
-		const elapsedMs = session.accumulatedMs + (Date.now() - session.startedAtMs)
 		const level = computePcmRmsLevel(pcm16)
 
 		if (track === 'mic') {
 			session.micWriter.appendPcm16(pcm16)
 			session.micLevel = level
-			session.micStt?.pushPcm('mic', pcm16, elapsedMs)
+			session.micStt?.pushPcm('mic', pcm16, session.micWriter.durationMs)
 		} else if (session.remoteWriter) {
 			session.remoteWriter.appendPcm16(pcm16)
 			session.remoteLevel = level
-			session.remoteStt?.pushPcm('remote', pcm16, elapsedMs)
+			session.remoteStt?.pushPcm('remote', pcm16, session.remoteWriter.durationMs)
 		}
 
 		const now = Date.now()
@@ -1196,8 +1225,13 @@ export class MeetingOrchestrator {
 			session.micStt = null
 			session.remoteStt = null
 		}
+		const audioMs = session
+			? Math.max(session.micWriter.durationMs, session.remoteWriter?.durationMs ?? 0)
+			: 0
 		const durationSec = session
-			? Math.max(detail.durationSec, Math.round(session.accumulatedMs / 1000))
+			? audioMs > 0
+				? Math.max(detail.durationSec, Math.round(audioMs / 1000))
+				: Math.max(detail.durationSec, Math.round(session.accumulatedMs / 1000))
 			: detail.durationSec
 		const summary = this.vault.updateMeetingStatus(meetingId, { status: 'paused', durationSec })
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
@@ -1244,7 +1278,20 @@ export class MeetingOrchestrator {
 			const audioMs = Math.max(session.micWriter.durationMs, session.remoteWriter?.durationMs ?? 0)
 			session.micWriter.close()
 			session.remoteWriter?.close()
-			durationSec = Math.max(detail.durationSec, 1, Math.round(Math.max(wallMs, audioMs) / 1000))
+			durationSec =
+				audioMs > 0
+					? Math.max(1, Math.round(audioMs / 1000))
+					: Math.max(detail.durationSec, 1, Math.round(wallMs / 1000))
+		} else {
+			const diskAudioMs = Math.max(
+				readWavDurationMs(this.vault.audioPath(detail.dirName, 'mic')),
+				detail.mode === 'dual'
+					? readWavDurationMs(this.vault.audioPath(detail.dirName, 'remote'))
+					: 0,
+			)
+			if (diskAudioMs > 0) {
+				durationSec = Math.max(detail.durationSec, Math.round(diskAudioMs / 1000))
+			}
 		}
 
 		await this.calibrateSpeakersIfAvailable(meetingId)
@@ -1390,10 +1437,7 @@ export class MeetingOrchestrator {
 			let changed = false
 			const updated = detail.turns.map((turn) => {
 				if (turn.track !== 'remote') return turn
-				const mid = (turn.startMs + turn.endMs) / 2
-				const match =
-					phrases.find((p) => mid >= p.offsetMs - 500 && mid <= p.offsetMs + p.durationMs + 500) ??
-					phrases[0]
+				const match = matchPhraseForTurn(turn, phrases)
 				if (!match) return turn
 				const nextSpeaker = formatSpeakerWithEntities(
 					`远端-${match.speaker + 1}`,

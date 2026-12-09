@@ -440,6 +440,8 @@ export class GeminiSttProvider implements SttProvider {
 
 		let lastStartMs = 0
 		let paragraphStartMs: number | null = null
+		let speechStartMs: number | null = null
+		let lastSpeechEndMs = 0
 		let latestTimestampMs = 0
 		let committedText = ''
 		let hypothesisText = ''
@@ -477,6 +479,8 @@ export class GeminiSttProvider implements SttProvider {
 				committedText && fullText.startsWith(committedText)
 					? fullText.slice(committedText.length)
 					: hypothesisText
+			const startMs = paragraphStartMs ?? speechStartMs ?? latestTimestampMs
+			const endMs = Math.max(startMs, lastSpeechEndMs > 0 ? lastSpeechEndMs : latestTimestampMs)
 			options.onEvent({
 				type: 'interim',
 				track: options.track,
@@ -484,8 +488,8 @@ export class GeminiSttProvider implements SttProvider {
 				text: fullText,
 				confirmedText: committedText,
 				hypothesisText: displayHypothesis,
-				startMs: paragraphStartMs ?? latestTimestampMs,
-				endMs: latestTimestampMs,
+				startMs,
+				endMs,
 			})
 		}
 
@@ -499,10 +503,13 @@ export class GeminiSttProvider implements SttProvider {
 			decisionGeneration += 1
 
 			const finalText = joinTranscriptSegment(committedText, hypothesisText).trim()
-			const startMs = paragraphStartMs ?? lastStartMs
+			const startMs = paragraphStartMs ?? speechStartMs ?? lastStartMs
+			const endMs = Math.max(startMs, lastSpeechEndMs > 0 ? lastSpeechEndMs : latestTimestampMs)
 			committedText = ''
 			hypothesisText = ''
 			paragraphStartMs = null
+			speechStartMs = null
+			lastSpeechEndMs = 0
 			hasSpeechInParagraph = false
 			speechMsInParagraph = 0
 			silentMsSinceSpeech = 0
@@ -516,9 +523,9 @@ export class GeminiSttProvider implements SttProvider {
 				speakerLabel,
 				text: finalText,
 				startMs,
-				endMs: latestTimestampMs,
+				endMs,
 			})
-			lastStartMs = latestTimestampMs
+			lastStartMs = endMs
 		}
 
 		const requestSplit = () => {
@@ -620,14 +627,14 @@ export class GeminiSttProvider implements SttProvider {
 
 				const interimText = serverContent.interimInputTranscription?.text?.trim()
 				if (interimText) {
-					if (paragraphStartMs === null) paragraphStartMs = latestTimestampMs
+					if (paragraphStartMs === null) paragraphStartMs = speechStartMs ?? latestTimestampMs
 					hypothesisText = interimText
 					emitInterim()
 				}
 
 				const finalText = serverContent.inputTranscription?.text?.trim()
 				if (finalText) {
-					if (paragraphStartMs === null) paragraphStartMs = latestTimestampMs
+					if (paragraphStartMs === null) paragraphStartMs = speechStartMs ?? latestTimestampMs
 					committedText = joinTranscriptSegment(committedText, finalText)
 					hypothesisText = ''
 					if (pendingCommitFlush) {
@@ -660,6 +667,9 @@ export class GeminiSttProvider implements SttProvider {
 				const chunkMs = (pcm16.length / 16000) * 1000
 
 				if (maxAmp >= this.amplitudeThreshold) {
+					const frameStartMs = Math.max(0, Math.round(timestampMs - chunkMs))
+					if (speechStartMs === null) speechStartMs = frameStartMs
+					lastSpeechEndMs = Math.max(lastSpeechEndMs, timestampMs)
 					hasSpeechInParagraph = true
 					silentMsSinceSpeech = 0
 					waitUnitsUsed = 0

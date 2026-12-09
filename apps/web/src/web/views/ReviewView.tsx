@@ -35,7 +35,7 @@ import {
 	Presentation,
 	X,
 } from '@nocoo/basalt/icons'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type {
 	AudioTrack,
 	MeetingDetail,
@@ -58,14 +58,6 @@ import { EntitiesSection } from '../components/WorkspaceDoc.tsx'
 import { type AppViewTab, formatDurationClock } from '../viewmodels/sessionState.ts'
 import type { CreateMeetingFormInput } from '../viewmodels/useMeetingSessionViewModel.ts'
 import { NewMeetingModal } from './MeetingsView.tsx'
-
-function parseStampSeconds(stamp: string): number {
-	const parts = stamp.split(':').map((n) => Number.parseInt(n, 10) || 0)
-	if (parts.length === 3) {
-		return (parts[0] ?? 0) * 3600 + (parts[1] ?? 0) * 60 + (parts[2] ?? 0)
-	}
-	return (parts[0] ?? 0) * 60 + (parts[1] ?? 0)
-}
 
 export function ReviewView({
 	meeting,
@@ -127,12 +119,19 @@ export function ReviewView({
 	const [position, setPosition] = useState(0)
 	const [playing, setPlaying] = useState(false)
 	const [audioTrack, setAudioTrack] = useState<AudioTrack>('mic')
+	const [audioDurationSec, setAudioDurationSec] = useState<number | null>(null)
 	const [runningPlugin, setRunningPlugin] = useState<'pptx-deck' | 'weekly-report' | null>(null)
 	const [creatingFollowUp, setCreatingFollowUp] = useState(false)
 	const [editingTitleForId, setEditingTitleForId] = useState<string | null>(null)
 	const [titleDraft, setTitleDraft] = useState('')
 	const audioRef = useRef<HTMLAudioElement>(null)
 	const composer = useSelectionComposer('notes')
+
+	useEffect(() => {
+		setAudioDurationSec(null)
+		setPosition(0)
+		setPlaying(false)
+	}, [meeting?.id, audioTrack])
 
 	if (!meeting) {
 		return (
@@ -154,7 +153,7 @@ export function ReviewView({
 		)
 	}
 
-	const durationMax = Math.max(1, meeting.durationSec)
+	const durationMax = Math.max(1, audioDurationSec ?? meeting.durationSec)
 	const chapters =
 		meeting.notes.chapters.length > 0 ? meeting.notes.chapters : [{ at: 0, label: '会议纪要总览' }]
 	const activeChapter = [...chapters].reverse().find((c) => c.at <= position) ?? chapters[0]
@@ -167,8 +166,8 @@ export function ReviewView({
 		.filter((res) => res.kind === 'note-suggestion')
 
 	const seekTo = (sec: number) => {
-		const clamped = Math.max(0, Math.min(durationMax, Math.floor(sec)))
-		setPosition(clamped)
+		const clamped = Math.max(0, Math.min(durationMax, sec))
+		setPosition(Math.floor(clamped))
 		if (audioRef.current) {
 			audioRef.current.currentTime = clamped
 		}
@@ -486,7 +485,7 @@ export function ReviewView({
 													size="sm"
 													variant="ghost"
 													className="ml-auto font-basalt-mono tabular-nums"
-													onClick={() => seekTo(parseStampSeconds(turn.at))}
+													onClick={() => seekTo(turn.startMs / 1000)}
 												>
 													{turn.at}
 												</Button>
@@ -566,6 +565,12 @@ export function ReviewView({
 									ref={audioRef}
 									preload="metadata"
 									src={`/api/meetings/${encodeURIComponent(meeting.id)}/audio/${activeTrackToPlay}`}
+									onLoadedMetadata={(e) => {
+										const d = e.currentTarget.duration
+										if (Number.isFinite(d) && d > 0) {
+											setAudioDurationSec(Math.round(d))
+										}
+									}}
 									onTimeUpdate={(e) => setPosition(Math.floor(e.currentTarget.currentTime))}
 									onEnded={() => setPlaying(false)}
 								/>
@@ -593,7 +598,7 @@ export function ReviewView({
 									<div className="flex items-center justify-between gap-basalt-space-sm font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 										<span className="shrink-0">{formatDurationClock(position)}</span>
 										<span className="min-w-0 truncate">{activeChapter?.label}</span>
-										<span className="shrink-0">{formatDurationClock(meeting.durationSec)}</span>
+										<span className="shrink-0">{formatDurationClock(durationMax)}</span>
 									</div>
 								</div>
 							</div>

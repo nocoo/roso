@@ -630,6 +630,8 @@ describe('STT and LLM Providers', () => {
 		const finals = events.filter((e) => e.type === 'final')
 		assert.equal(finals.length, 1)
 		assert.equal(finals[0]?.text, '今天我们主要看新版本架构方案。')
+		assert.equal(finals[0]?.startMs, 0)
+		assert.equal(finals[0]?.endMs, 300)
 
 		// Uncommitted text at session close() flushes cleanly before closing WS
 		session.pushPcm('mic', speech, 500)
