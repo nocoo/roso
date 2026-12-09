@@ -762,7 +762,9 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 							? await orchestrator.pauseMeeting(id)
 							: action === 'resume'
 								? await orchestrator.resumeMeeting(id)
-								: await orchestrator.endMeeting(id)
+								: await orchestrator.endMeeting(id, {
+										asyncFinalize: url.searchParams.get('async') === '1',
+									})
 				sendJson(res, 200, { meeting })
 				return
 			}

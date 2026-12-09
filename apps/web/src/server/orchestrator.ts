@@ -1064,6 +1064,7 @@ export class MeetingOrchestrator {
 	private readonly sessions = new Map<string, ActiveSession>()
 	private readonly queues = new Map<string, AiQueueState>()
 	private readonly translationLanes = new Map<string, TranslationLane>()
+	private readonly finalizing = new Map<string, Promise<void>>()
 	private readonly discarded = new Set<string>()
 	private telemetrySeq = 0
 
@@ -1750,13 +1751,26 @@ export class MeetingOrchestrator {
 		return this.vault.getMeeting(meetingId) as MeetingDetail
 	}
 
-	async endMeeting(meetingId: string): Promise<MeetingDetail> {
+	async endMeeting(
+		meetingId: string,
+		options?: { asyncFinalize?: boolean },
+	): Promise<MeetingDetail> {
 		const detail = this.vault.getMeeting(meetingId)
 		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
 
+		const inflight = this.finalizing.get(meetingId)
+		if (inflight) {
+			if (!options?.asyncFinalize) {
+				await inflight
+			}
+			return this.vault.getMeeting(meetingId) as MeetingDetail
+		}
+
 		const session = this.sessions.get(meetingId)
 		const hadDirtyTurns = Boolean(session && session.dirtyTurnsSinceTick > 0)
-		const hadLiveDiarization = Boolean(session?.hasLiveDiarization)
+		const hadLiveDiarization =
+			Boolean(session?.hasLiveDiarization) ||
+			detail.turns.some((t) => t.track === 'remote' && /-\d+/.test(t.speaker))
 		let durationSec = detail.durationSec
 
 		if (session) {
@@ -1766,8 +1780,8 @@ export class MeetingOrchestrator {
 			session.helperWs?.close()
 			await session.diarizer?.flush().catch(() => {})
 			await session.diarizer?.close().catch(() => {})
-			await session.micStt?.close()
-			await session.remoteStt?.close()
+			await session.micStt?.close().catch(() => {})
+			await session.remoteStt?.close().catch(() => {})
 
 			const wallMs = session.paused
 				? session.accumulatedMs
@@ -1791,42 +1805,69 @@ export class MeetingOrchestrator {
 			}
 		}
 
-		if (!hadLiveDiarization) {
-			await this.calibrateSpeakersIfAvailable(meetingId)
-		}
-
-		const current = this.vault.getMeeting(meetingId) as MeetingDetail
-		const endProgress = normalizeRosoProgress(current.rosoProgress)
-		const hasPendingForClose =
-			(current.turns.length > 0 && current.workspace.timelineNodes.length === 0) ||
-			hadDirtyTurns ||
-			current.turns.length > endProgress.lastProcessedTurnSeq ||
-			current.turns.some((t) => t.final && !t.refined && t.text.trim().length >= 36) ||
-			endProgress.incrementalRunsSinceConsolidation > 0
-		if (hasPendingForClose) {
-			await this.runWorkspaceJob(meetingId, undefined, { forceConsolidation: true })
-		}
-
-		const afterWs = this.vault.getMeeting(meetingId) as MeetingDetail
-		const { notes, suggestedTitle, suggestedTagIds } =
-			await this.synthesizePostMeetingNotes(afterWs)
-		this.vault.saveNotes(meetingId, notes)
-		this.emit({ type: 'notes_updated', meetingId, notes })
-
-		if (suggestedTitle) {
-			this.vault.updateMeetingTitle(meetingId, suggestedTitle)
-		}
-		if (suggestedTagIds.length > 0) {
-			const mergedTags = [...new Set([...afterWs.tagIds, ...suggestedTagIds])]
-			this.vault.updateMeetingMeta(meetingId, { tagIds: mergedTags })
-		}
-
-		const summary = this.vault.updateMeetingStatus(meetingId, {
+		// Seal recording status immediately so stopping never blocks on long post-meeting LLM jobs
+		const sealedSummary = this.vault.updateMeetingStatus(meetingId, {
 			status: 'completed',
 			durationSec,
 		})
-		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
+		if (sealedSummary) this.emit({ type: 'meeting_status', meeting: sealedSummary })
 
+		const finalizeTask = (async () => {
+			const isAborted = () => this.discarded.has(meetingId) || this.sessions.has(meetingId)
+			try {
+				if (isAborted()) return
+				if (!hadLiveDiarization) {
+					await this.calibrateSpeakersIfAvailable(meetingId)
+				}
+				if (isAborted()) return
+
+				const current = this.vault.getMeeting(meetingId)
+				if (!current) return
+				const endProgress = normalizeRosoProgress(current.rosoProgress)
+				const hasPendingForClose =
+					(current.turns.length > 0 && current.workspace.timelineNodes.length === 0) ||
+					hadDirtyTurns ||
+					current.turns.length > endProgress.lastProcessedTurnSeq ||
+					current.turns.some((t) => t.final && !t.refined && t.text.trim().length >= 36) ||
+					endProgress.incrementalRunsSinceConsolidation > 0
+				if (hasPendingForClose) {
+					await this.runWorkspaceJob(meetingId, undefined, { forceConsolidation: true })
+				}
+				if (isAborted()) return
+
+				const afterWs = this.vault.getMeeting(meetingId)
+				if (!afterWs) return
+				const { notes, suggestedTitle, suggestedTagIds } =
+					await this.synthesizePostMeetingNotes(afterWs)
+				if (isAborted()) return
+				this.vault.saveNotes(meetingId, notes)
+				this.emit({ type: 'notes_updated', meetingId, notes })
+
+				if (suggestedTitle) {
+					this.vault.updateMeetingTitle(meetingId, suggestedTitle)
+				}
+				if (suggestedTagIds.length > 0) {
+					const mergedTags = [...new Set([...afterWs.tagIds, ...suggestedTagIds])]
+					this.vault.updateMeetingMeta(meetingId, { tagIds: mergedTags })
+				}
+
+				const summary = this.vault.updateMeetingStatus(meetingId, {
+					status: 'completed',
+					durationSec,
+				})
+				if (summary) this.emit({ type: 'meeting_status', meeting: summary })
+			} finally {
+				this.finalizing.delete(meetingId)
+			}
+		})()
+
+		this.finalizing.set(meetingId, finalizeTask)
+		if (options?.asyncFinalize) {
+			void finalizeTask.catch(() => {})
+			return this.vault.getMeeting(meetingId) as MeetingDetail
+		}
+
+		await finalizeTask
 		return this.vault.getMeeting(meetingId) as MeetingDetail
 	}
 
@@ -1910,7 +1951,20 @@ export class MeetingOrchestrator {
 		if (detail?.mode !== 'dual') return
 
 		const remoteWav = this.vault.audioPath(detail.dirName, 'remote')
-		if (!existsSync(remoteWav) || statSync(remoteWav).size <= 1600) return
+		if (!existsSync(remoteWav)) return
+		const wavSize = statSync(remoteWav).size
+		if (wavSize <= 1600) return
+		if (wavSize > 25 * 1024 * 1024) {
+			this.emitTelemetry({
+				kind: 'stt',
+				status: 'fallback',
+				label: '跳过云端批量校准',
+				detail: `远端音频 ${(wavSize / (1024 * 1024)).toFixed(1)} MB 超出单次直传上限`,
+				model: stt.id,
+				meetingId,
+			})
+			return
+		}
 
 		const telemetryId = this.emitTelemetry({
 			kind: 'stt',
@@ -2894,13 +2948,17 @@ export class MeetingOrchestrator {
 			lane.pending.length = 0
 		}
 		this.translationLanes.clear()
+		for (const meetingId of this.finalizing.keys()) {
+			this.discarded.add(meetingId)
+		}
+		this.finalizing.clear()
 		for (const [, session] of this.sessions) {
 			this.clearPeriodicTimer(session)
 			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
 			session.helperWs?.close()
 			await session.diarizer?.close().catch(() => {})
-			await session.micStt?.close()
-			await session.remoteStt?.close()
+			await session.micStt?.close().catch(() => {})
+			await session.remoteStt?.close().catch(() => {})
 			session.micWriter.close()
 			session.remoteWriter?.close()
 		}

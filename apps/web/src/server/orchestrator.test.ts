@@ -1598,4 +1598,90 @@ describe('MeetingOrchestrator', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('seals endMeeting immediately with asyncFinalize, deduplicates concurrent calls, and skips calibration when already diarized', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-async-end-'))
+		let vault: WorkspaceVault | undefined
+		let orch: MeetingOrchestrator | undefined
+		try {
+			vault = new WorkspaceVault(dir)
+			const mtg = vault.createMeeting({ title: '长会议快速结束测试', mode: 'dual' })
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-1',
+				at: '00:10',
+				track: 'remote',
+				speaker: '远端-1',
+				text: '已经通过本地声纹分离的远端发言。',
+				startMs: 10_000,
+				endMs: 14_000,
+				final: true,
+			})
+			let calibrateCalls = 0
+			let notesCalls = 0
+			let releaseNotes!: () => void
+			const notesGate = new Promise<void>((r) => {
+				releaseNotes = r
+			})
+			const slowLlm: LlmProvider = {
+				id: 'slow-mock',
+				async generateText() {
+					notesCalls += 1
+					await notesGate
+					return JSON.stringify({
+						overview: '后台异步成稿总览',
+						decisions: [],
+						actions: [],
+						risks: [],
+						chapters: [],
+						title: '异步定稿标题',
+					})
+				},
+				async generateWithTools() {
+					return { text: '', toolCalls: [] }
+				},
+			}
+			const sttWithCalibrate: SttProvider = {
+				id: 'fake-stt',
+				capabilities: {
+					supportsStreaming: true,
+					supportsDiarization: true,
+					supportsHotwords: false,
+					supportedLanguages: ['zh'],
+				},
+				async createStreamSession() {
+					return { pushPcm() {}, commit() {}, async close() {} }
+				},
+				async transcribeFile() {
+					calibrateCalls += 1
+					return []
+				},
+			}
+
+			orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => sttWithCalibrate,
+				getLlmProvider: () => slowLlm,
+			})
+
+			// asyncFinalize returns immediately with status='completed' before slow LLM resolves
+			const sealed = await orch.endMeeting(mtg.id, { asyncFinalize: true })
+			assert.equal(sealed.status, 'completed')
+			// Concurrent second endMeeting reuses in-flight task rather than spawning duplicates
+			const dupAsync = await orch.endMeeting(mtg.id, { asyncFinalize: true })
+			assert.equal(dupAsync.status, 'completed')
+
+			const awaiter = orch.endMeeting(mtg.id)
+			releaseNotes()
+			const finalized = await awaiter
+			assert.equal(finalized.status, 'completed')
+			assert.equal(finalized.notes.overview, '后台异步成稿总览')
+			assert.equal(finalized.title, '异步定稿标题')
+			assert.equal(notesCalls, 1)
+			assert.equal(calibrateCalls, 0)
+		} finally {
+			await orch?.closeAll()
+			vault?.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })

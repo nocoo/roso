@@ -12,6 +12,7 @@ import {
 	SegmentControl,
 	Spinner,
 	Text,
+	toast,
 } from '@nocoo/basalt'
 import { Code } from '@nocoo/basalt/components/code'
 import { Empty } from '@nocoo/basalt/components/empty'
@@ -458,9 +459,14 @@ export function LiveView({
 							loading={busyAction}
 							onClick={() => {
 								setConfirmEnd(false)
-								void onDiscard(meeting.id).then(() => {
-									notify('已放弃本次录制，未保存音频与纪要')
-								})
+								void onDiscard(meeting.id).then(
+									() => {
+										notify('已放弃本次录制，未保存音频与纪要')
+									},
+									(err) => {
+										toast.danger(err instanceof Error ? err.message : '放弃录制失败')
+									},
+								)
 							}}
 						>
 							放弃录制
@@ -470,9 +476,14 @@ export function LiveView({
 							loading={busyAction}
 							onClick={() => {
 								setConfirmEnd(false)
-								void onEnd(meeting.id).then(() => {
-									notify('会议已结束 · 音频已封存，notes.md 与终版标题已生成')
-								})
+								void onEnd(meeting.id).then(
+									() => {
+										notify('录制已结束 · 音频已封存，终版纪要与标题正在后台生成')
+									},
+									(err) => {
+										toast.danger(err instanceof Error ? err.message : '结束录制失败')
+									},
+								)
 							}}
 						>
 							结束并成稿

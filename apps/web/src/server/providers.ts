@@ -1223,6 +1223,7 @@ export class GeminiSttProvider implements SttProvider {
 				'x-goog-api-key': this.apiKey,
 				'Content-Type': 'application/json',
 			},
+			signal: AbortSignal.timeout(20_000),
 			body: JSON.stringify({
 				model: this.batchModel.replace(/^models\//, ''),
 				input: [

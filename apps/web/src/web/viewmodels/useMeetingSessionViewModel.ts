@@ -296,10 +296,16 @@ export function useMeetingSessionViewModel() {
 	const endLiveMeeting = useCallback(async (meetingId: string) => {
 		setBusyAction(true)
 		try {
-			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/end`, {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/end?async=1`, {
 				method: 'POST',
 			})
-			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as {
+					message?: string
+					error?: string
+				}
+				throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+			}
 			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
 			setState((prev) => hydrateMeetingDetail(prev, meeting, 'review'))
 			return meeting
