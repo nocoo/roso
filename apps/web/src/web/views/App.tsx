@@ -94,6 +94,7 @@ function RosoMark() {
 			aria-hidden="true"
 			width={24}
 			height={24}
+			data-testid="sidebar-logo"
 			className="size-6 shrink-0 object-contain"
 		/>
 	)

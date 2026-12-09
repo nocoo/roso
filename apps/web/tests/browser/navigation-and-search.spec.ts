@@ -47,6 +47,19 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await page.getByRole('button', { name: '展开侧栏' }).click()
 		await expect(page.getByRole('button', { name: '收起侧栏' })).toBeVisible()
 
+		// Sidebar brand logo image loads cleanly and static favicon assets are served
+		const sidebarLogo = page.getByTestId('sidebar-logo').first()
+		await expect(sidebarLogo).toBeVisible()
+		const logoReady = await sidebarLogo.evaluate(
+			(el) => el instanceof HTMLImageElement && el.complete && el.naturalWidth > 0,
+		)
+		expect(logoReady).toBe(true)
+		for (const assetPath of ['/favicon.ico', '/favicon-32.png', '/apple-touch-icon.png']) {
+			const res = await page.request.get(assetPath)
+			expect(res.status(), assetPath).toBe(200)
+			expect(res.headers()['content-type'] ?? '').toMatch(/^image\//)
+		}
+
 		// Header ProjectLinks (GitHub + hexly.ai) appear before ThemeToggle
 		const githubLink = page.getByRole('link', { name: /GitHub 仓库/ })
 		const hexlyLink = page.getByRole('link', { name: /Rosō on hexly\.ai/ })
