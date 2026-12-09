@@ -184,6 +184,22 @@ describe('MeetingOrchestrator', () => {
 			assert.equal(vault.getMeeting(toDiscard.id), null)
 			assert.ok(events.some((e) => e.type === 'meeting_deleted' && e.meetingId === toDiscard.id))
 			await assert.rejects(() => orch.discardMeeting('missing'), /not found/)
+			await assert.rejects(() => orch.deleteMeeting('missing'), /not found/)
+
+			// Verify deleteMeeting deletes both live and completed meetings cleanly
+			const liveToDelete = vault.createMeeting({ scene: '1v1', mode: 'mic' })
+			await orch.startMeeting(liveToDelete.id)
+			await orch.deleteMeeting(liveToDelete.id)
+			assert.equal(vault.getMeeting(liveToDelete.id), null)
+
+			const completedToDelete = vault.createMeeting({ scene: '周会', mode: 'mic' })
+			await orch.startMeeting(completedToDelete.id)
+			await orch.endMeeting(completedToDelete.id)
+			await orch.deleteMeeting(completedToDelete.id)
+			assert.equal(vault.getMeeting(completedToDelete.id), null)
+			assert.ok(
+				events.some((e) => e.type === 'meeting_deleted' && e.meetingId === completedToDelete.id),
+			)
 			assert.throws(() => orch.renameMeeting('missing', 'X'), /not found/)
 			assert.equal(completed.hasAudio.mic, true)
 			assert.equal(completed.hasAudio.remote, true)

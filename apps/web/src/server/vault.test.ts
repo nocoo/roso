@@ -245,6 +245,13 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			assert.equal(vault.deleteMeeting('missing-id'), false)
 			assert.equal(vault.deleteMeeting(untitled.id), true)
 			assert.equal(vault.getMeeting(untitled.id), null)
+
+			// Deleting a parent meeting clears child.parentMeetingId and single-meeting plugin runs
+			assert.equal(vault.getMeeting(child.id)?.parentMeetingId, parent.id)
+			assert.equal(vault.deleteMeeting(parent.id), true)
+			assert.equal(vault.getMeeting(parent.id), null)
+			assert.equal(vault.getMeeting(child.id)?.parentMeetingId, undefined)
+			assert.equal(vault.listPluginRuns().length, 0)
 		} finally {
 			vault.close()
 		}

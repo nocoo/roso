@@ -308,7 +308,11 @@ export function ReviewView({
 							</DropdownMenuContent>
 						</DropdownMenu>
 
-						<Button icon={<Presentation />} onClick={() => setRunningPlugin('pptx-deck')}>
+						<Button
+							icon={<Presentation />}
+							className="shrink-0 whitespace-nowrap"
+							onClick={() => setRunningPlugin('pptx-deck')}
+						>
 							生成 PPTX
 						</Button>
 					</>

@@ -1289,6 +1289,30 @@ export class MeetingOrchestrator {
 		this.emit({ type: 'meeting_deleted', meetingId })
 	}
 
+	async deleteMeeting(meetingId: string): Promise<void> {
+		const detail = this.vault.getMeeting(meetingId)
+		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
+		if (detail.status !== 'completed') {
+			await this.discardMeeting(meetingId)
+			return
+		}
+
+		this.discarded.add(meetingId)
+		const queue = this.queues.get(meetingId)
+		if (queue) {
+			queue.annotations.length = 0
+			queue.periodicScheduled = false
+		}
+		const lane = this.translationLanes.get(meetingId)
+		if (lane) {
+			lane.generation += 1
+			lane.pending.length = 0
+		}
+
+		this.vault.deleteMeeting(meetingId)
+		this.emit({ type: 'meeting_deleted', meetingId })
+	}
+
 	renameMeeting(meetingId: string, title: string): MeetingDetail {
 		const detail = this.vault.getMeeting(meetingId)
 		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)

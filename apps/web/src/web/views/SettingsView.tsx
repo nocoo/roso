@@ -61,6 +61,7 @@ function TestButton({
 			variant="outline"
 			loading={status === 'testing'}
 			icon={status === 'ok' ? <Check /> : undefined}
+			className="shrink-0 whitespace-nowrap"
 			onClick={() => {
 				setStatus('testing')
 				void onTest(target).then((res) => {
@@ -215,7 +216,11 @@ export function SettingsView({
 				title="设置"
 				description="保存到 ~/.roso/app.sqlite · .env 仅作首次默认值"
 				actions={
-					<Button loading={saving} onClick={() => void handleSave()}>
+					<Button
+						loading={saving}
+						className="shrink-0 whitespace-nowrap"
+						onClick={() => void handleSave()}
+					>
 						保存
 					</Button>
 				}
@@ -255,6 +260,7 @@ export function SettingsView({
 										</div>
 										<Button
 											variant="outline"
+											className="shrink-0 whitespace-nowrap"
 											onClick={() =>
 												void onRebuildIndex().then((r) =>
 													notify(`已从 Markdown 重建 ${r.rebuiltMeetings} 场会议索引`),
@@ -324,7 +330,11 @@ export function SettingsView({
 													{settings?.llm.hasApiKey ? '已保存 · ••••••••' : '未配置'}
 												</Badge>
 											)}
-											<Button variant="outline" onClick={() => setEditingKey(!editingKey)}>
+											<Button
+												variant="outline"
+												className="shrink-0 whitespace-nowrap"
+												onClick={() => setEditingKey(!editingKey)}
+											>
 												{editingKey ? '取消' : '替换'}
 											</Button>
 											<TestButton target="llm" onTest={onTestConnection} notify={notify} />
@@ -399,7 +409,11 @@ export function SettingsView({
 																: '未配置'}
 												</Badge>
 											)}
-											<Button variant="outline" onClick={() => setEditingSttKey(!editingSttKey)}>
+											<Button
+												variant="outline"
+												className="shrink-0 whitespace-nowrap"
+												onClick={() => setEditingSttKey(!editingSttKey)}
+											>
 												{editingSttKey ? '取消' : '替换'}
 											</Button>
 											<TestButton target="stt" onTest={onTestConnection} notify={notify} />
@@ -534,6 +548,7 @@ export function SettingsView({
 											)}
 											<Button
 												variant="outline"
+												className="shrink-0 whitespace-nowrap"
 												onClick={() => setEditingTransKey(!editingTransKey)}
 											>
 												{editingTransKey ? '取消' : '替换'}

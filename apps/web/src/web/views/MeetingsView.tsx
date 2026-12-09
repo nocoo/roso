@@ -20,6 +20,7 @@ import {
 	Textarea,
 } from '@nocoo/basalt'
 import { Code } from '@nocoo/basalt/components/code'
+import { ConfirmDialog } from '@nocoo/basalt/components/confirm-dialog'
 import { Empty } from '@nocoo/basalt/components/empty'
 import { FilterBar } from '@nocoo/basalt/components/filter-bar'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
@@ -43,6 +44,7 @@ import {
 	Plus,
 	Radio,
 	Search,
+	Trash2,
 	X,
 } from '@nocoo/basalt/icons'
 import { useEffect, useMemo, useState } from 'react'
@@ -117,6 +119,7 @@ export function MeetingsView({
 	onSelectMeeting,
 	onOpenView,
 	onCreateAndStart,
+	onDeleteMeeting,
 	onRenameMeeting,
 	onUpdateMeetingMeta,
 	onCreateSeries,
@@ -140,6 +143,7 @@ export function MeetingsView({
 	onSelectMeeting: (id: string, switchView?: AppViewTab) => Promise<void>
 	onOpenView: (view: AppViewTab) => void
 	onCreateAndStart: (input: CreateMeetingFormInput) => Promise<MeetingDetail>
+	onDeleteMeeting: (id: string) => Promise<void>
 	onRenameMeeting: (id: string, title: string) => Promise<MeetingDetail>
 	onUpdateMeetingMeta: (
 		id: string,
@@ -163,6 +167,8 @@ export function MeetingsView({
 	const [runningPlugin, setRunningPlugin] = useState<'pptx-deck' | 'weekly-report' | null>(null)
 	const [editingTitleId, setEditingTitleId] = useState<string | null>(null)
 	const [titleDraft, setTitleDraft] = useState('')
+	const [deleteTargets, setDeleteTargets] = useState<MeetingSummary[]>([])
+	const [deleting, setDeleting] = useState(false)
 
 	const tagById = useMemo(() => new Map(tags.map((t) => [t.id, t])), [tags])
 
@@ -210,12 +216,17 @@ export function MeetingsView({
 								variant={selectMode ? 'secondary' : 'outline'}
 								aria-pressed={selectMode}
 								icon={selectMode ? <X /> : <ListChecks />}
+								className="shrink-0 whitespace-nowrap"
 								onClick={toggleSelectMode}
 							>
 								{selectMode ? '退出多选' : '批量选择'}
 							</Button>
 						) : null}
-						<Button icon={<Plus />} onClick={() => openNewModal()}>
+						<Button
+							icon={<Plus />}
+							className="shrink-0 whitespace-nowrap"
+							onClick={() => openNewModal()}
+						>
 							新建会议
 						</Button>
 					</>
@@ -245,9 +256,9 @@ export function MeetingsView({
 							{tags.length > 0 ? (
 								<div className="tag-filter-bar flex flex-wrap items-center gap-basalt-space-xs">
 									<Toggle
-										size="sm"
 										variant="outline"
 										pressed={selectedTagId === null}
+										className="shrink-0 whitespace-nowrap"
 										onPressedChange={() => onSelectTag(null)}
 									>
 										全部
@@ -257,11 +268,10 @@ export function MeetingsView({
 										return (
 											<Toggle
 												key={tag.id}
-												size="sm"
 												variant="outline"
 												pressed={activeTag}
 												onPressedChange={() => onSelectTag(activeTag ? null : tag.id)}
-												className="gap-basalt-control-gap"
+												className="shrink-0 gap-basalt-control-gap whitespace-nowrap"
 											>
 												<span
 													aria-hidden="true"
@@ -301,6 +311,7 @@ export function MeetingsView({
 							<>
 								<Button
 									variant="outline"
+									className="shrink-0 whitespace-nowrap"
 									onClick={() => {
 										onSearchQueryChange('')
 										onSelectTag(null)
@@ -308,7 +319,12 @@ export function MeetingsView({
 								>
 									清除筛选
 								</Button>
-								<Button variant="outline" icon={<Search />} onClick={onOpenSearch}>
+								<Button
+									variant="outline"
+									icon={<Search />}
+									className="shrink-0 whitespace-nowrap"
+									onClick={onOpenSearch}
+								>
 									重新搜索
 								</Button>
 							</>
@@ -555,9 +571,19 @@ export function MeetingsView({
 							</LayerCard.Body>
 
 							<LayerCard.Footer>
+								<Button
+									variant="outline"
+									icon={<Trash2 />}
+									className="mr-auto shrink-0 whitespace-nowrap text-basalt-danger hover:text-basalt-danger"
+									disabled={busyAction || deleting}
+									onClick={() => setDeleteTargets([active])}
+								>
+									删除
+								</Button>
 								{active.status === 'live' || active.status === 'paused' ? (
 									<Button
 										icon={<Radio />}
+										className="shrink-0 whitespace-nowrap"
 										onClick={() => {
 											void onSelectMeeting(active.id, 'live')
 											onOpenView('live')
@@ -567,11 +593,16 @@ export function MeetingsView({
 									</Button>
 								) : (
 									<>
-										<Button variant="outline" onClick={() => openNewModal(active.id)}>
+										<Button
+											variant="outline"
+											className="shrink-0 whitespace-nowrap"
+											onClick={() => openNewModal(active.id)}
+										>
 											新建关联会议
 										</Button>
 										<Button
 											icon={<ArrowRight />}
+											className="shrink-0 whitespace-nowrap"
 											onClick={() => void onSelectMeeting(active.id, 'review')}
 										>
 											打开复盘
@@ -601,6 +632,7 @@ export function MeetingsView({
 							<Button
 								size="sm"
 								variant="ghost"
+								className="shrink-0 whitespace-nowrap"
 								onClick={() =>
 									setSelected(allVisibleSelected ? [] : visible.map((meeting) => meeting.id))
 								}
@@ -609,15 +641,32 @@ export function MeetingsView({
 							</Button>
 							{selected.length > 0 ? (
 								<>
-									<Button size="sm" onClick={() => setRunningPlugin('pptx-deck')}>
+									<Button
+										size="sm"
+										className="shrink-0 whitespace-nowrap"
+										onClick={() => setRunningPlugin('pptx-deck')}
+									>
 										生成汇报 PPTX
 									</Button>
 									<Button
 										size="sm"
 										variant="outline"
+										className="shrink-0 whitespace-nowrap"
 										onClick={() => setRunningPlugin('weekly-report')}
 									>
 										汇总待办
+									</Button>
+									<Button
+										size="sm"
+										variant="destructive"
+										icon={<Trash2 />}
+										className="shrink-0 whitespace-nowrap"
+										disabled={busyAction || deleting}
+										onClick={() =>
+											setDeleteTargets(meetings.filter((meeting) => selected.includes(meeting.id)))
+										}
+									>
+										删除所选
 									</Button>
 								</>
 							) : null}
@@ -625,6 +674,7 @@ export function MeetingsView({
 								size="icon-sm"
 								variant="ghost"
 								icon={<X />}
+								className="shrink-0"
 								aria-label="退出批量选择"
 								onClick={() => {
 									setSelectMode(false)
@@ -672,6 +722,51 @@ export function MeetingsView({
 				onRunPlugin={onRunPlugin}
 				onReveal={onReveal}
 				notify={notify}
+			/>
+
+			<ConfirmDialog
+				open={deleteTargets.length > 0}
+				onOpenChange={(open) => {
+					if (!open && !deleting) setDeleteTargets([])
+				}}
+				variant="destructive"
+				loading={deleting}
+				cancelLabel="取消"
+				confirmLabel={deleteTargets.length > 1 ? `确认删除 (${deleteTargets.length})` : '确认删除'}
+				title={
+					deleteTargets.length === 1
+						? `删除「${deleteTargets[0]?.title ?? ''}」？`
+						: `删除已选的 ${deleteTargets.length} 场会议？`
+				}
+				description={
+					deleteTargets.some((m) => m.status === 'live' || m.status === 'paused')
+						? '将立即停止进行中的录制，并永久删除对应的 SQLite 记录及本地文件（audio/、transcript.md、workspace.md、notes.md），此操作不可恢复。'
+						: '将永久删除对应的 SQLite 索引记录及本地文件（audio/、transcript.md、workspace.md、notes.md），此操作不可恢复。'
+				}
+				onConfirm={async () => {
+					const targets = [...deleteTargets]
+					if (targets.length === 0) return
+					const batchDelete = targets.length > 1 || selectMode
+					setDeleting(true)
+					try {
+						for (const target of targets) {
+							await onDeleteMeeting(target.id)
+						}
+						const deletedIds = new Set(targets.map((target) => target.id))
+						setSelected((prev) => prev.filter((id) => !deletedIds.has(id)))
+						if (batchDelete) setSelectMode(false)
+						setDeleteTargets([])
+						notify(
+							targets.length === 1
+								? `已删除会议「${targets[0]?.title ?? ''}」`
+								: `已删除 ${targets.length} 场会议`,
+						)
+					} catch (err) {
+						notify(`删除失败：${err instanceof Error ? err.message : '未知错误'}`)
+					} finally {
+						setDeleting(false)
+					}
+				}}
 			/>
 		</div>
 	)

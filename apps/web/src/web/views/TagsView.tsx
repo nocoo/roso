@@ -142,6 +142,7 @@ export function TagsView({
 										icon={<Plus />}
 										loading={creating}
 										disabled={!nameDraft.trim()}
+										className="shrink-0 whitespace-nowrap"
 									>
 										添加标签
 									</Button>
@@ -188,14 +189,12 @@ export function TagsView({
 											>
 												<Toolbar aria-label={`调整 ${tag.name} 顺序`}>
 													<Toolbar.Button
-														size="icon-sm"
 														icon={<ArrowUp />}
 														aria-label={`上移 ${tag.name}`}
 														disabled={index === 0}
 														onClick={() => void moveTag(index, -1)}
 													/>
 													<Toolbar.Button
-														size="icon-sm"
 														icon={<ArrowDown />}
 														aria-label={`下移 ${tag.name}`}
 														disabled={index === tags.length - 1}
@@ -207,7 +206,6 @@ export function TagsView({
 													<div className="flex min-w-0 flex-1 flex-col gap-basalt-space-md">
 														<div className="flex flex-wrap items-center gap-basalt-space-sm">
 															<Input
-																size="sm"
 																aria-label="编辑标签名称"
 																value={editName}
 																onChange={(e) => setEditName(e.target.value)}
@@ -223,20 +221,20 @@ export function TagsView({
 																}}
 															/>
 															<Button
-																size="sm"
 																icon={<Check />}
 																aria-label="保存标签修改"
 																loading={savingEdit}
 																disabled={!editName.trim()}
+																className="shrink-0 whitespace-nowrap"
 																onClick={() => void handleSaveEdit(tag.id)}
 															>
 																保存
 															</Button>
 															<Button
-																size="sm"
 																variant="outline"
 																icon={<X />}
 																aria-label="取消编辑标签"
+																className="shrink-0 whitespace-nowrap"
 																onClick={() => setEditingId(null)}
 															>
 																取消
@@ -260,28 +258,27 @@ export function TagsView({
 
 														<div className="flex shrink-0 items-center gap-basalt-space-xs">
 															<Button
-																size="sm"
 																variant="ghost"
-																className="font-basalt-mono tabular-nums"
+																className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
 																onClick={() => onFilterByTag(tag.id)}
 																title={`在会议库中筛选「${tag.name}」`}
 															>
 																{count} 场会议
 															</Button>
 															<Button
-																size="sm"
 																variant="outline"
 																icon={<Pencil />}
 																aria-label={`编辑标签 ${tag.name}`}
+																className="shrink-0 whitespace-nowrap"
 																onClick={() => startEdit(tag)}
 															>
 																编辑
 															</Button>
 															<Button
-																size="sm"
 																variant="outline"
 																icon={<Trash2 />}
 																aria-label={`删除标签 ${tag.name}`}
+																className="shrink-0 whitespace-nowrap"
 																onClick={() =>
 																	void onDeleteTag(tag.id).then(() =>
 																		notify(`已删除标签「${tag.name}」`),

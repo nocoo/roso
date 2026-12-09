@@ -603,6 +603,16 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				sendJson(res, 200, { meeting })
 				return
 			}
+			if (method === 'DELETE' && meetingMatch?.[1]) {
+				const id = decodeURIComponent(meetingMatch[1])
+				if (!vault.getMeeting(id)) {
+					sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
+					return
+				}
+				await orchestrator.deleteMeeting(id)
+				sendJson(res, 200, { ok: true, meetingId: id })
+				return
+			}
 
 			const lifecycleMatch = path.match(
 				/^\/api\/meetings\/([^/]+)\/(start|pause|resume|end|discard)$/,

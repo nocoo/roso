@@ -87,6 +87,7 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 						size="sm"
 						variant="outline"
 						aria-pressed={itemIndex === safeIndex}
+						className="shrink-0 whitespace-nowrap"
 						onClick={() => setIndex(itemIndex)}
 						aria-label={`第 ${itemIndex + 1} 页`}
 					>
@@ -474,15 +475,20 @@ export function PluginRunModal({
 
 				<DialogFooter>
 					{phase === 'done' ? (
-						<Button onClick={() => onOpenChange(false)}>完成</Button>
+						<Button className="shrink-0 whitespace-nowrap" onClick={() => onOpenChange(false)}>
+							完成
+						</Button>
 					) : (
 						<>
 							<DialogClose asChild>
-								<Button variant="outline">取消</Button>
+								<Button variant="outline" className="shrink-0 whitespace-nowrap">
+									取消
+								</Button>
 							</DialogClose>
 							<Button
 								loading={phase === 'running'}
 								disabled={meetingIds.length === 0}
+								className="shrink-0 whitespace-nowrap"
 								onClick={() => void handleExecute()}
 							>
 								运行

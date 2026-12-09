@@ -773,9 +773,10 @@ function CopilotRail({
 							size="sm"
 							variant="outline"
 							disabled={asking}
+							className="max-w-full shrink-0 whitespace-nowrap"
 							onClick={() => void ask(prompt)}
 						>
-							{prompt}
+							<span className="truncate">{prompt}</span>
 						</Button>
 					))}
 				</div>

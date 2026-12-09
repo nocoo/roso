@@ -309,6 +309,29 @@ describe('Daemon HTTP & WS contract', () => {
 		const pptxBytes = Buffer.from(await dlRes.arrayBuffer())
 		assert.equal(pptxBytes.subarray(0, 2).toString('ascii'), 'PK')
 
+		// 6b. DELETE /api/meetings/:id (404 for unknown, 200 for completed meeting)
+		const deleteMissing = await fetch(`${baseUrl}/api/meetings/missing-id`, {
+			method: 'DELETE',
+		})
+		assert.equal(deleteMissing.status, 404)
+
+		const extraToDelete = (await (
+			await fetch(`${baseUrl}/api/meetings`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ title: '待删除的已完成会议', scene: '周会', mode: 'mic' }),
+			})
+		).json()) as { meeting: { id: string } }
+		await fetch(`${baseUrl}/api/meetings/${extraToDelete.meeting.id}/start`, { method: 'POST' })
+		await fetch(`${baseUrl}/api/meetings/${extraToDelete.meeting.id}/end`, { method: 'POST' })
+
+		const deleteRes = await fetch(`${baseUrl}/api/meetings/${extraToDelete.meeting.id}`, {
+			method: 'DELETE',
+		})
+		assert.equal(deleteRes.status, 200)
+		const afterDelete = await fetch(`${baseUrl}/api/meetings/${extraToDelete.meeting.id}`)
+		assert.equal(afterDelete.status, 404)
+
 		// Path traversal blocked
 		const travRes = await fetch(`${baseUrl}/api/artifacts/download?path=../../etc/passwd`)
 		assert.equal(travRes.status, 403)

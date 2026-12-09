@@ -263,6 +263,19 @@ export function useMeetingSessionViewModel() {
 		}
 	}, [])
 
+	const deleteMeeting = useCallback(async (meetingId: string) => {
+		setBusyAction(true)
+		try {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
+				method: 'DELETE',
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			setState((prev) => reduceLiveWsEvent(prev, { type: 'meeting_deleted', meetingId }))
+		} finally {
+			setBusyAction(false)
+		}
+	}, [])
+
 	const renameMeeting = useCallback(async (meetingId: string, title: string) => {
 		const clean = title.trim()
 		if (!clean) throw new Error('标题不能为空')
@@ -545,6 +558,7 @@ export function useMeetingSessionViewModel() {
 		pauseOrResumeLive,
 		endLiveMeeting,
 		discardLiveMeeting,
+		deleteMeeting,
 		renameMeeting,
 		updateMeetingMeta,
 		createTag,

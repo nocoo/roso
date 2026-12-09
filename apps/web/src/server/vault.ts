@@ -798,6 +798,12 @@ export class WorkspaceVault {
 		const detail = this.getMeeting(id)
 		if (!detail) return false
 
+		this.db
+			.prepare('UPDATE meetings SET parent_meeting_id = NULL WHERE parent_meeting_id = ?')
+			.run(id)
+		this.db
+			.prepare("DELETE FROM plugin_runs WHERE scope = 'meeting' AND meeting_ids_json = ?")
+			.run(JSON.stringify([id]))
 		this.db.prepare('DELETE FROM transcript_turns WHERE meeting_id = ?').run(id)
 		this.db.prepare('DELETE FROM annotations WHERE meeting_id = ?').run(id)
 		this.db.prepare('DELETE FROM meetings_fts WHERE meeting_id = ?').run(id)

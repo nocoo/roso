@@ -161,6 +161,7 @@ export function EntitiesSection({
 					size="sm"
 					icon={<MessageSquarePlus />}
 					aria-label="批注或补充名称"
+					className="shrink-0 whitespace-nowrap"
 					onClick={(event) => onNote('entities', '人物与名称', event.currentTarget)}
 				>
 					批注名称
@@ -179,7 +180,7 @@ export function EntitiesSection({
 								key={entity.id}
 								variant="outline"
 								size="sm"
-								className={`entity-chip h-auto max-w-full flex-wrap justify-start py-1.5 text-left whitespace-normal ${
+								className={`entity-chip min-h-basalt-control max-w-full flex-wrap justify-start text-left whitespace-normal ${
 									focus === entity.id ? 'roso-flash' : ''
 								}`}
 								data-target={`workspace:${entity.id}`}

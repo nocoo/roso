@@ -106,4 +106,84 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		await page.getByRole('button', { name: '退出多选' }).click()
 		await expect(page.getByRole('checkbox', { name: /选择 后端同步会 A/ })).toBeHidden()
 	})
+
+	test('keeps horizontal button heights uniform and deletes single & batch meetings with confirmation', async ({
+		page,
+		isolatedServer,
+	}) => {
+		const tagRes = await fetch(`${isolatedServer.origin}/api/tags`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: '架构决策', color: 'blue' }),
+		})
+		expect(tagRes.ok).toBe(true)
+
+		await seedCompletedMeeting(isolatedServer.origin, { finalTitle: '待单删会议 Alpha' })
+		await seedCompletedMeeting(isolatedServer.origin, { finalTitle: '待批删会议 Beta' })
+		await seedCompletedMeeting(isolatedServer.origin, { finalTitle: '待批删会议 Gamma' })
+
+		await waitForBoot(page)
+
+		// Verify horizontal button heights on MeetingsView (PageHeader, FilterBar, detail Footer)
+		const headerHeights = await Promise.all([
+			page.getByRole('button', { name: '批量选择' }).boundingBox(),
+			page.getByRole('button', { name: '新建会议' }).first().boundingBox(),
+		])
+		expect(
+			Math.abs((headerHeights[0]?.height ?? 0) - (headerHeights[1]?.height ?? 0)),
+		).toBeLessThanOrEqual(0.5)
+
+		const filterButtons = await page
+			.locator('.tag-filter-bar button')
+			.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height))
+		expect(filterButtons.length).toBeGreaterThanOrEqual(2)
+		expect(Math.max(...filterButtons) - Math.min(...filterButtons)).toBeLessThanOrEqual(0.5)
+
+		const footerHeights = await Promise.all([
+			page.getByRole('button', { name: '删除', exact: true }).boundingBox(),
+			page.getByRole('button', { name: '新建关联会议' }).boundingBox(),
+			page.getByRole('button', { name: '打开复盘' }).boundingBox(),
+		])
+		const footerHValues = footerHeights.map((b) => b?.height ?? 0)
+		expect(Math.max(...footerHValues) - Math.min(...footerHValues)).toBeLessThanOrEqual(0.5)
+
+		// Check TagsView horizontal button row heights (including Toolbar move arrows)
+		await page.getByRole('button', { name: '标签管理' }).click()
+		const tagRowHeights = await page
+			.locator('ul li button')
+			.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height))
+		expect(tagRowHeights.length).toBeGreaterThanOrEqual(4)
+		expect(Math.max(...tagRowHeights) - Math.min(...tagRowHeights)).toBeLessThanOrEqual(0.5)
+
+		// Return to Meetings library and test single meeting delete
+		await page.getByRole('button', { name: '会议库' }).click()
+		await page.getByRole('button', { name: /待单删会议 Alpha/ }).click()
+		await page.getByRole('button', { name: '删除', exact: true }).click()
+		await expect(page.getByText('删除「待单删会议 Alpha」？')).toBeVisible()
+		await page.getByRole('button', { name: '确认删除' }).click()
+		await expect(page.getByText('已删除会议「待单删会议 Alpha」')).toBeVisible()
+		await expect(page.getByText('待单删会议 Alpha')).toBeHidden()
+
+		// Test batch selection bar heights + batch delete
+		await page.getByRole('button', { name: '批量选择' }).click()
+		await page.getByRole('button', { name: '全选', exact: true }).click()
+		const batchBarHeights = await Promise.all([
+			page.getByRole('button', { name: '取消全选', exact: true }).boundingBox(),
+			page.getByRole('button', { name: '生成汇报 PPTX' }).boundingBox(),
+			page.getByRole('button', { name: '汇总待办' }).boundingBox(),
+			page.getByRole('button', { name: '删除所选' }).boundingBox(),
+			page.getByRole('button', { name: '退出批量选择' }).boundingBox(),
+		])
+		const batchHValues = batchBarHeights.map((b) => b?.height ?? 0)
+		expect(Math.max(...batchHValues) - Math.min(...batchHValues)).toBeLessThanOrEqual(0.5)
+
+		await page.getByRole('button', { name: '删除所选' }).click()
+		await expect(page.getByText('删除已选的 2 场会议？')).toBeVisible()
+		await page.getByRole('button', { name: /确认删除 \(2\)/ }).click()
+		await expect(page.getByText('已删除 2 场会议')).toBeVisible()
+		await expect(page.getByText('还没有会议记录')).toBeVisible()
+
+		await page.reload()
+		await expect(page.getByText('还没有会议记录')).toBeVisible()
+	})
 })

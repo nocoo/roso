@@ -420,6 +420,7 @@ export function App() {
 									onSelectMeeting={vm.selectMeeting}
 									onOpenView={vm.setView}
 									onCreateAndStart={vm.createAndStartMeeting}
+									onDeleteMeeting={vm.deleteMeeting}
 									onRenameMeeting={vm.renameMeeting}
 									onUpdateMeetingMeta={vm.updateMeetingMeta}
 									onCreateSeries={vm.createSeries}

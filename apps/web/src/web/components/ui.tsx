@@ -115,7 +115,7 @@ export function SeriesPicker({
 			<Button
 				size={size}
 				variant="outline"
-				className="shrink-0"
+				className="shrink-0 whitespace-nowrap"
 				icon={<Plus />}
 				aria-label="新建系列"
 				onClick={() => setCreating(true)}
@@ -163,7 +163,7 @@ export function TagPicker({
 						variant="outline"
 						pressed={active}
 						onPressedChange={() => toggle(tag.id)}
-						className="max-w-full gap-basalt-control-gap"
+						className="max-w-full whitespace-nowrap gap-basalt-control-gap"
 					>
 						<span
 							aria-hidden="true"
@@ -282,6 +282,7 @@ export function NoteComposer({
 								key={intent.label}
 								size="sm"
 								variant="outline"
+								className="whitespace-nowrap"
 								onClick={() => {
 									setNote((prev) =>
 										prev.trim() ? `${prev.trim()}，${intent.prefix}` : intent.prefix,
