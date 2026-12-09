@@ -980,6 +980,11 @@ body::before {
 	min-width: 0;
 	overflow: hidden;
 	padding: 0.5rem 0 0.5rem 0.875rem;
+	transition: opacity 260ms var(--basalt-motion-ease);
+}
+
+.roso-stage-speaker-rail.is-lingering {
+	opacity: 0.78;
 }
 
 .roso-stage-text-scroll {
@@ -999,6 +1004,11 @@ body::before {
 
 .roso-stage-text-body {
 	margin-block: auto;
+	transition: opacity 260ms var(--basalt-motion-ease);
+}
+
+.roso-stage-text-body.is-lingering {
+	opacity: 0.68;
 }
 
 .roso-stage-dual {

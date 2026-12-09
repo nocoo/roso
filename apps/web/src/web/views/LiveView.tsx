@@ -190,6 +190,12 @@ export function LiveView({
 		return () => window.clearInterval(timer)
 	}, [meeting])
 
+	const interimTurns = useMemo(
+		() =>
+			[interimByTrack.mic, interimByTrack.remote].filter((t): t is TranscriptTurn => Boolean(t)),
+		[interimByTrack],
+	)
+
 	if (!meeting || !isLiveOrPaused) {
 		return (
 			<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
@@ -213,9 +219,6 @@ export function LiveView({
 	const paused = meeting.status === 'paused'
 	const translate = meeting.translation.enabled
 	const pendingCount = meeting.annotations.filter((item) => item.status !== 'applied').length
-	const interimTurns = [interimByTrack.mic, interimByTrack.remote].filter(
-		(t): t is TranscriptTurn => Boolean(t),
-	)
 	const speakerOrderMap = buildSpeakerOrderMap([...meeting.turns, ...interimTurns])
 	const stageModels = deriveLiveStageModels({
 		settings,
@@ -292,6 +295,7 @@ export function LiveView({
 			/>
 
 			<LiveCaptionStage
+				meetingId={meeting.id}
 				interimTurns={interimTurns}
 				interimChunksByTrack={interimChunksByTrack}
 				interimHypothesisChunksByTrack={interimHypothesisChunksByTrack}
@@ -666,7 +670,17 @@ function AgentStatusCapsule({
 	)
 }
 
+const STAGE_IDLE_GRACE_MS = 6000
+
+interface StageHoldSnapshot {
+	meetingId: string
+	turns: TranscriptTurn[]
+	chunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
+	hypothesisChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
+}
+
 function LiveCaptionStage({
+	meetingId,
 	interimTurns,
 	interimChunksByTrack,
 	interimHypothesisChunksByTrack,
@@ -679,6 +693,7 @@ function LiveCaptionStage({
 	telemetry,
 	onUpdateTranslation,
 }: {
+	meetingId: string
 	interimTurns: TranscriptTurn[]
 	interimChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
 	interimHypothesisChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
@@ -693,8 +708,19 @@ function LiveCaptionStage({
 }) {
 	const viewportRef = useRef<HTMLDivElement>(null)
 	const [translationDialogOpen, setTranslationDialogOpen] = useState(false)
-	const streaming = !paused && interimTurns.length > 0
-	const primaryInterim = interimTurns[interimTurns.length - 1] ?? null
+	const [held, setHeld] = useState<StageHoldSnapshot | null>(null)
+	const hasLiveInterim = !paused && interimTurns.length > 0
+	const activeHeld = !paused && held && held.meetingId === meetingId ? held : null
+	const displayTurns = hasLiveInterim ? interimTurns : (activeHeld?.turns ?? [])
+	const displayChunksByTrack = hasLiveInterim
+		? interimChunksByTrack
+		: (activeHeld?.chunksByTrack ?? {})
+	const displayHypothesisChunksByTrack = hasLiveInterim
+		? interimHypothesisChunksByTrack
+		: (activeHeld?.hypothesisChunksByTrack ?? {})
+	const lingering = !hasLiveInterim && displayTurns.length > 0
+	const streaming = hasLiveInterim
+	const primaryInterim = hasLiveInterim ? (interimTurns[interimTurns.length - 1] ?? null) : null
 	const activeLang = LANGUAGES.find((l) => l.value === translation.targetLang) ?? LANGUAGES[0]
 	const capsules: LiveStageModelChip[] = [
 		stageModels.stt,
@@ -705,15 +731,40 @@ function LiveCaptionStage({
 		stageModels.translation,
 	]
 
+	const hasHeldForMeeting = !paused && held !== null && held.meetingId === meetingId
+
+	useEffect(() => {
+		if (paused) {
+			setHeld(null)
+			return
+		}
+		if (interimTurns.length > 0) {
+			setHeld({
+				meetingId,
+				turns: interimTurns,
+				chunksByTrack: interimChunksByTrack,
+				hypothesisChunksByTrack: interimHypothesisChunksByTrack,
+			})
+		}
+	}, [paused, meetingId, interimTurns, interimChunksByTrack, interimHypothesisChunksByTrack])
+
+	useEffect(() => {
+		if (paused || interimTurns.length > 0 || !hasHeldForMeeting) return
+		const timer = window.setTimeout(() => {
+			setHeld((prev) => (prev?.meetingId === meetingId ? null : prev))
+		}, STAGE_IDLE_GRACE_MS)
+		return () => window.clearTimeout(timer)
+	}, [paused, meetingId, interimTurns.length, hasHeldForMeeting])
+
 	useEffect(() => {
 		const el = viewportRef.current
 		if (!el) return
 		el.scrollTop = el.scrollHeight
-	}, [interimTurns])
+	}, [displayTurns])
 
 	const renderUtterance = (interim: TranscriptTurn) => {
-		const chunks = interimChunksByTrack[interim.track] ?? []
-		const hypothesisChunks = interimHypothesisChunksByTrack[interim.track] ?? []
+		const chunks = displayChunksByTrack[interim.track] ?? []
+		const hypothesisChunks = displayHypothesisChunksByTrack[interim.track] ?? []
 		const hypothesis = interim.hypothesisText ?? ''
 		const hasSplit = chunks.length > 0 || hypothesisChunks.length > 0 || hypothesis.length > 0
 		return (
@@ -792,8 +843,11 @@ function LiveCaptionStage({
 					</div>
 
 					<div className="roso-stage-viewport">
-						<div className="roso-stage-speaker-rail" data-testid="stage-speaker-rail">
-							{interimTurns.length === 0 ? (
+						<div
+							className={`roso-stage-speaker-rail ${lingering ? 'is-lingering' : ''}`}
+							data-testid="stage-speaker-rail"
+						>
+							{displayTurns.length === 0 ? (
 								<span className="roso-stage-speaker-idle">
 									<span
 										className={`roso-monitor-dot ${paused ? 'idle' : 'ok'}`}
@@ -802,7 +856,7 @@ function LiveCaptionStage({
 									{paused ? '挂起' : '待命'}
 								</span>
 							) : (
-								interimTurns.map((interim) => (
+								displayTurns.map((interim) => (
 									<span
 										key={interim.id}
 										title={interim.speaker}
@@ -815,7 +869,7 @@ function LiveCaptionStage({
 						</div>
 
 						<div ref={viewportRef} className="roso-stage-text-scroll">
-							{interimTurns.length === 0 ? (
+							{displayTurns.length === 0 ? (
 								<span className="roso-stage-text-body truncate text-basalt-xs text-basalt-muted-foreground">
 									{paused
 										? '已暂停 · 音频推流已挂起，继续后追加到同一 WAV'
@@ -826,8 +880,10 @@ function LiveCaptionStage({
 												: '正在监听双轨语音，开口后实时字幕将在此流式呈现…'}
 								</span>
 							) : (
-								<div className="roso-stage-text-body roso-stage-dual">
-									{interimTurns.map((interim) => (
+								<div
+									className={`roso-stage-text-body roso-stage-dual ${lingering ? 'is-lingering' : ''}`}
+								>
+									{displayTurns.map((interim) => (
 										<p key={interim.id} className="roso-stage-line">
 											{renderUtterance(interim)}
 											{interim.id === primaryInterim?.id ? (
