@@ -1,3 +1,6 @@
+<p align="center">
+  <img src="assets/brand/icon-rounded.png" alt="Rosō" width="128" height="128" />
+</p>
 <h1 align="center">Rosō</h1>
 <p align="center">AI 时代的本地个人会议智能基座（Monorepo：`apps/web` + `apps/macos`），支持双轨实时转录、按需翻译、结构化时间线 Workspace 与多语言跨会议插件。</p>
 <p align="center"><a href="docs/README.en.md">English</a></p>

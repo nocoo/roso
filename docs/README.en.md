@@ -1,3 +1,6 @@
+<p align="center">
+  <img src="../assets/brand/icon-rounded.png" alt="Rosō" width="128" height="128" />
+</p>
 <h1 align="center">Rosō</h1>
 <p align="center">A local-first personal meeting intelligence substrate (`apps/web` + `apps/macos`) for dual-track real-time transcription, on-demand translation, an AI-structured timeline workspace, and multi-language cross-meeting plugins.</p>
 <p align="center"><a href="../README.md">简体中文</a></p>

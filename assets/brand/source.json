@@ -1,0 +1,29 @@
+{
+	"study": "https://github.com/nocoo/hexly.ai/tree/main/artwork/logo-family/roso/2026-12-09-02",
+	"localStudy": "artwork/logo-family/roso/2026-12-09-02",
+	"finishing": "01",
+	"model": "gpt-image-2.5-sunburst",
+	"nativeSize": 2048,
+	"adoptedSize": 1024,
+	"rawSha256": "d2f7fceb7a4f70bd7faca09bc65b2ba150cc640ed79db08f0f238988eb93f339",
+	"textureStudy": "artwork/brands/roso/texture-studies/2026-12-09-gpt-01",
+	"masters": [
+		{
+			"path": "logo.png",
+			"sha256": "187df46184bba8ea77411105fea2ba84e77821ecb4c7b9329b18e8a9ed471a76"
+		},
+		{
+			"path": "assets/brand/icon.png",
+			"sha256": "ca0f1ac15ed126f8403f766a55852dd235214b86fcc0c34830a7a98f69deabfb"
+		},
+		{
+			"path": "assets/brand/icon-rounded.png",
+			"sha256": "9e8347f79a37aaf98df5a0328d2305c97530063eb104a41f89498703b552cf52"
+		}
+	],
+	"placement": {
+		"scale": 1,
+		"offsetAt2048": [0, 0],
+		"note": "Native 2048x2048 animal portrait extracted cleanly at finishing/01 and exported at 1024x1024 with desert acacia and tamarisk habitat texture."
+	}
+}

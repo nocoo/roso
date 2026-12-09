@@ -88,16 +88,14 @@ function serverMobileViewport() {
 
 function RosoMark() {
 	return (
-		<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-			<rect width="24" height="24" rx="6" className="fill-basalt-primary" />
-			<path
-				d="M7.5 16.5V7.5h4.2a3.1 3.1 0 0 1 0 6.2H9.6l4.9 2.8"
-				strokeWidth="2.1"
-				strokeLinecap="round"
-				strokeLinejoin="round"
-				className="stroke-basalt-primary-foreground"
-			/>
-		</svg>
+		<img
+			src="/logo-48.png"
+			alt=""
+			aria-hidden="true"
+			width={24}
+			height={24}
+			className="size-6 shrink-0 object-contain"
+		/>
 	)
 }
 
