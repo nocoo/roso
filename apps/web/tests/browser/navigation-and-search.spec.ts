@@ -47,6 +47,16 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await page.getByRole('button', { name: '展开侧栏' }).click()
 		await expect(page.getByRole('button', { name: '收起侧栏' })).toBeVisible()
 
+		// Header ProjectLinks (GitHub + hexly.ai) appear before ThemeToggle
+		const githubLink = page.getByRole('link', { name: /GitHub 仓库/ })
+		const hexlyLink = page.getByRole('link', { name: /Rosō on hexly\.ai/ })
+		await expect(githubLink).toBeVisible()
+		await expect(githubLink).toHaveAttribute('href', 'https://github.com/nocoo/roso')
+		await expect(githubLink).toHaveAttribute('target', '_blank')
+		await expect(hexlyLink).toBeVisible()
+		await expect(hexlyLink).toHaveAttribute('href', 'https://hexly.ai/projects/roso')
+		await expect(hexlyLink).toHaveAttribute('target', '_blank')
+
 		// Header ThemeToggle cycles theme and updates <html>.dark
 		const themeBtn = page.getByRole('button', { name: /切换/ }).first()
 		const initialDark = await page.locator('html').evaluate((el) => el.classList.contains('dark'))

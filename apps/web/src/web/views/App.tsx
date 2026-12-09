@@ -29,7 +29,7 @@ import {
 	TooltipTrigger,
 	toast,
 } from '@nocoo/basalt'
-import { AppHeader, AppHeaderMenuButton } from '@nocoo/basalt/components/app-header'
+import { AppHeader, AppHeaderMenuButton, ProjectLinks } from '@nocoo/basalt/components/app-header'
 import { AppMain, AppShell, AppSkipLink } from '@nocoo/basalt/components/app-shell'
 import {
 	Clapperboard,
@@ -372,14 +372,24 @@ export function App() {
 						}
 						title={VIEW_TITLES[vm.state.activeView]}
 						actions={
-							<ThemeToggle
-								aria-label="切换主题"
-								labels={{
-									light: '切换到浅色主题',
-									dark: '切换到深色主题',
-									system: '跟随系统主题',
-								}}
-							/>
+							<>
+								<ProjectLinks
+									github="nocoo/roso"
+									hexly="roso"
+									name="Rosō"
+									githubLabel="GitHub 仓库"
+									hexlyLabel="Rosō on hexly.ai"
+									newTabLabel="（新标签页打开）"
+								/>
+								<ThemeToggle
+									aria-label="切换主题"
+									labels={{
+										light: '切换到浅色主题',
+										dark: '切换到深色主题',
+										system: '跟随系统主题',
+									}}
+								/>
+							</>
 						}
 					/>
 
