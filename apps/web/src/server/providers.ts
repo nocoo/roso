@@ -5,6 +5,101 @@ import type { AudioTrack, ReasoningEffort } from '../shared/types.ts'
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
 export const DEFAULT_GEMINI_STREAMING_MODEL = 'gemini-3.5-transcribe-live'
 export const DEFAULT_GEMINI_BATCH_MODEL = 'gemini-3.5-transcribe'
+export const DEFAULT_SEGMENTATION_MODEL = 'typesafe/jev-latest'
+
+export type SegmentDecision = 'split' | 'wait'
+
+export interface SegmentDecisionInput {
+	track: AudioTrack
+	text: string
+	silenceMs: number
+	speechDurationMs: number
+	waitCount: number
+}
+
+export interface SegmentDecider {
+	decideSplit(input: SegmentDecisionInput): Promise<SegmentDecision>
+}
+
+export interface MagpieJevSegmentDeciderOptions {
+	baseUrl: string
+	apiKey?: string
+	model?: string
+	timeoutMs?: number
+	fetchImpl?: typeof globalThis.fetch
+}
+
+export class MagpieJevSegmentDecider implements SegmentDecider {
+	private readonly baseUrl: string
+	private readonly apiKey: string
+	private readonly model: string
+	private readonly timeoutMs: number
+	private readonly fetchFn: typeof globalThis.fetch
+
+	constructor(options: MagpieJevSegmentDeciderOptions) {
+		this.baseUrl = options.baseUrl.replace(/\/+$/, '')
+		this.apiKey = (options.apiKey ?? '').trim()
+		this.model = options.model?.trim() || DEFAULT_SEGMENTATION_MODEL
+		this.timeoutMs = options.timeoutMs ?? 1800
+		this.fetchFn = options.fetchImpl ?? globalThis.fetch
+	}
+
+	async decideSplit(input: SegmentDecisionInput): Promise<SegmentDecision> {
+		const transcript = input.text.trim()
+		if (!transcript || !this.baseUrl) return 'split'
+
+		const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+		if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`
+
+		try {
+			const res = await this.fetchFn(`${this.baseUrl}/systemone`, {
+				method: 'POST',
+				headers,
+				signal: AbortSignal.timeout(this.timeoutMs),
+				body: JSON.stringify({
+					model: this.model,
+					state: {
+						track: input.track,
+						transcript: transcript.slice(-1200),
+						silence_ms: Math.round(input.silenceMs),
+						speech_duration_ms: Math.round(input.speechDurationMs),
+						wait_count: input.waitCount,
+					},
+					questions: {
+						segment_action: {
+							type: 'choice',
+							instructions:
+								'Evaluate the live meeting speech transcript after a silence pause. Decide whether to split it into a finished paragraph now or wait one more silence unit because the speaker paused mid-sentence.',
+							criteria: {
+								split:
+									'The sentence or complete thought has finished (complete statement, question, conclusion, natural topic break, or already long enough to read as its own paragraph).',
+								wait: 'The speaker clearly paused mid-sentence or mid-clause (trailing conjunction, preposition, unfinished phrase, or setup without predicate) and is likely to continue the same thought after a brief breath.',
+							},
+						},
+					},
+				}),
+			})
+			if (!res.ok) return 'split'
+
+			const data = (await res.json()) as {
+				answers?: {
+					segment_action?: {
+						choice?: string
+						probabilities?: Record<string, number>
+					}
+				}
+			}
+			const answer = data.answers?.segment_action
+			if (answer?.choice !== 'wait') return 'split'
+			const waitProb = answer.probabilities?.wait
+			if (typeof waitProb === 'number' && waitProb < 0.55) return 'split'
+			return 'wait'
+		} catch {
+			// Fail open to silence-based segmentation so live transcription never stalls
+			return 'split'
+		}
+	}
+}
 
 export function normalizeGeminiModelName(model: string): string {
 	const cleaned = model.trim()
@@ -201,6 +296,8 @@ export interface LlmProvider {
 }
 
 const MAX_HYPOTHESIS_OVERLAP = 80
+const TRAILING_PUNCT_RE = /^[，。！？、；：,.!?;:)\]}”’》」』]/
+const TRAILING_NO_SPACE_RE = /[\s\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff（([{"“‘《「『]$/
 
 export function dedupeHypothesis(confirmed: string, hypothesis: string): string {
 	if (!confirmed || !hypothesis) return hypothesis
@@ -211,6 +308,24 @@ export function dedupeHypothesis(confirmed: string, hypothesis: string): string 
 		}
 	}
 	return hypothesis
+}
+
+export function joinTranscriptSegment(prefix: string, addition: string): string {
+	const cleaned = addition.trim()
+	if (!cleaned) return prefix
+	if (!prefix) return cleaned
+	if (cleaned.startsWith(prefix)) return cleaned
+
+	const tail = dedupeHypothesis(prefix, cleaned)
+	if (!tail) return prefix
+
+	const firstChar = tail[0] ?? ''
+	const needsSpace =
+		!TRAILING_NO_SPACE_RE.test(prefix) &&
+		!CJK_CHAR_RE.test(firstChar) &&
+		!TRAILING_PUNCT_RE.test(tail) &&
+		!/^\s/.test(tail)
+	return needsSpace ? `${prefix} ${tail}` : `${prefix}${tail}`
 }
 
 export class SilenceSegmenter {
@@ -263,6 +378,12 @@ export interface GeminiSttOptions {
 	baseUrl?: string
 	streamingModel?: string
 	batchModel?: string
+	segmentDecider?: SegmentDecider
+	silenceUnitMs?: number
+	maxWaitUnits?: number
+	maxParagraphMs?: number
+	amplitudeThreshold?: number
+	flushGraceMs?: number
 	createWebSocket?: (url: string) => WebSocket
 	fetchImpl?: typeof globalThis.fetch
 }
@@ -280,6 +401,12 @@ export class GeminiSttProvider implements SttProvider {
 	private readonly baseUrl: string
 	private readonly streamingModel: string
 	private readonly batchModel: string
+	private readonly segmentDecider?: SegmentDecider
+	private readonly silenceUnitMs: number
+	private readonly maxWaitUnits: number
+	private readonly maxParagraphMs: number
+	private readonly amplitudeThreshold: number
+	private readonly flushGraceMs: number
 	private readonly createWs: (url: string) => WebSocket
 	private readonly fetchFn: typeof globalThis.fetch
 
@@ -288,6 +415,12 @@ export class GeminiSttProvider implements SttProvider {
 		this.baseUrl = (options.baseUrl?.trim() || DEFAULT_GEMINI_API_BASE_URL).replace(/\/+$/, '')
 		this.streamingModel = options.streamingModel?.trim() || DEFAULT_GEMINI_STREAMING_MODEL
 		this.batchModel = options.batchModel?.trim() || DEFAULT_GEMINI_BATCH_MODEL
+		this.segmentDecider = options.segmentDecider
+		this.silenceUnitMs = options.silenceUnitMs ?? 1400
+		this.maxWaitUnits = options.maxWaitUnits ?? 2
+		this.maxParagraphMs = options.maxParagraphMs ?? 45_000
+		this.amplitudeThreshold = options.amplitudeThreshold ?? 380
+		this.flushGraceMs = options.flushGraceMs ?? 250
 		this.createWs =
 			options.createWebSocket ?? ((url) => new WebSocket(url, { handshakeTimeout: 15_000 }))
 		this.fetchFn = options.fetchImpl ?? globalThis.fetch
@@ -305,10 +438,21 @@ export class GeminiSttProvider implements SttProvider {
 		const wsUrl = buildGeminiLiveWsUrl(this.baseUrl, this.apiKey)
 		const ws = this.createWs(wsUrl)
 
-		const segmenter = new SilenceSegmenter(16000, 900)
 		let lastStartMs = 0
-		let utteranceStartMs: number | null = null
+		let paragraphStartMs: number | null = null
 		let latestTimestampMs = 0
+		let committedText = ''
+		let hypothesisText = ''
+		let hasSpeechInParagraph = false
+		let speechMsInParagraph = 0
+		let silentMsSinceSpeech = 0
+		let waitUnitsUsed = 0
+		let nextSilenceCheckMs = this.silenceUnitMs
+		let decisionInFlight = false
+		let decisionGeneration = 0
+		let pendingCommitFlush = false
+		let flushTimer: ReturnType<typeof setTimeout> | null = null
+		let closed = false
 		let ready = false
 		const pendingChunks: string[] = []
 		const speakerLabel = options.track === 'mic' ? '我' : '远端'
@@ -324,6 +468,69 @@ export class GeminiSttProvider implements SttProvider {
 					},
 				}),
 			)
+		}
+
+		const emitInterim = () => {
+			const fullText = joinTranscriptSegment(committedText, hypothesisText)
+			if (!fullText) return
+			const displayHypothesis =
+				committedText && fullText.startsWith(committedText)
+					? fullText.slice(committedText.length)
+					: hypothesisText
+			options.onEvent({
+				type: 'interim',
+				track: options.track,
+				speakerLabel,
+				text: fullText,
+				confirmedText: committedText,
+				hypothesisText: displayHypothesis,
+				startMs: paragraphStartMs ?? latestTimestampMs,
+				endMs: latestTimestampMs,
+			})
+		}
+
+		const flushParagraph = () => {
+			if (flushTimer) {
+				clearTimeout(flushTimer)
+				flushTimer = null
+			}
+			pendingCommitFlush = false
+			decisionInFlight = false
+			decisionGeneration += 1
+
+			const finalText = joinTranscriptSegment(committedText, hypothesisText).trim()
+			const startMs = paragraphStartMs ?? lastStartMs
+			committedText = ''
+			hypothesisText = ''
+			paragraphStartMs = null
+			hasSpeechInParagraph = false
+			speechMsInParagraph = 0
+			silentMsSinceSpeech = 0
+			waitUnitsUsed = 0
+			nextSilenceCheckMs = this.silenceUnitMs
+
+			if (!finalText) return
+			options.onEvent({
+				type: 'final',
+				track: options.track,
+				speakerLabel,
+				text: finalText,
+				startMs,
+				endMs: latestTimestampMs,
+			})
+			lastStartMs = latestTimestampMs
+		}
+
+		const requestSplit = () => {
+			if (pendingCommitFlush) return
+			pendingCommitFlush = true
+			if (ws.readyState === WebSocket.OPEN) {
+				ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
+			}
+			flushTimer = setTimeout(() => {
+				flushTimer = null
+				flushParagraph()
+			}, this.flushGraceMs)
 		}
 
 		await new Promise<void>((resolveReady, rejectReady) => {
@@ -413,38 +620,27 @@ export class GeminiSttProvider implements SttProvider {
 
 				const interimText = serverContent.interimInputTranscription?.text?.trim()
 				if (interimText) {
-					if (utteranceStartMs === null) utteranceStartMs = latestTimestampMs
-					options.onEvent({
-						type: 'interim',
-						track: options.track,
-						speakerLabel,
-						text: interimText,
-						confirmedText: '',
-						hypothesisText: interimText,
-						startMs: utteranceStartMs,
-						endMs: latestTimestampMs,
-					})
+					if (paragraphStartMs === null) paragraphStartMs = latestTimestampMs
+					hypothesisText = interimText
+					emitInterim()
 				}
 
 				const finalText = serverContent.inputTranscription?.text?.trim()
 				if (finalText) {
-					const startMs = utteranceStartMs ?? lastStartMs
-					utteranceStartMs = null
-					options.onEvent({
-						type: 'final',
-						track: options.track,
-						speakerLabel,
-						text: finalText,
-						startMs,
-						endMs: latestTimestampMs,
-					})
-					lastStartMs = latestTimestampMs
+					if (paragraphStartMs === null) paragraphStartMs = latestTimestampMs
+					committedText = joinTranscriptSegment(committedText, finalText)
+					hypothesisText = ''
+					if (pendingCommitFlush) {
+						flushParagraph()
+					} else {
+						emitInterim()
+					}
 				}
 			})
 		})
 
 		return {
-			pushPcm(_track, pcm16, timestampMs) {
+			pushPcm: (_track, pcm16, timestampMs) => {
 				latestTimestampMs = timestampMs
 				const bytes = Buffer.from(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength)
 				const b64 = bytes.toString('base64')
@@ -452,22 +648,110 @@ export class GeminiSttProvider implements SttProvider {
 					if (pendingChunks.length < 256) pendingChunks.push(b64)
 					return
 				}
-				if (ws.readyState === WebSocket.OPEN) {
-					sendAudioChunk(b64)
-					if (segmenter.push(pcm16)) {
-						ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
-					}
+				if (ws.readyState !== WebSocket.OPEN) return
+
+				sendAudioChunk(b64)
+
+				let maxAmp = 0
+				for (let i = 0; i < pcm16.length; i++) {
+					const amp = Math.abs(pcm16[i] ?? 0)
+					if (amp > maxAmp) maxAmp = amp
 				}
+				const chunkMs = (pcm16.length / 16000) * 1000
+
+				if (maxAmp >= this.amplitudeThreshold) {
+					hasSpeechInParagraph = true
+					silentMsSinceSpeech = 0
+					waitUnitsUsed = 0
+					nextSilenceCheckMs = this.silenceUnitMs
+					if (decisionInFlight) {
+						// Cancel stale Jev split evaluation when the speaker resumes
+						decisionGeneration += 1
+						decisionInFlight = false
+					}
+					speechMsInParagraph += chunkMs
+					if (speechMsInParagraph >= this.maxParagraphMs && (committedText || hypothesisText)) {
+						requestSplit()
+					}
+					return
+				}
+
+				if (!hasSpeechInParagraph && !committedText && !hypothesisText) return
+				silentMsSinceSpeech += chunkMs
+				speechMsInParagraph += chunkMs
+
+				if (decisionInFlight || pendingCommitFlush || silentMsSinceSpeech < nextSilenceCheckMs) {
+					return
+				}
+
+				const buffered = joinTranscriptSegment(committedText, hypothesisText).trim()
+				if (!buffered) {
+					if (hasSpeechInParagraph) {
+						ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
+						hasSpeechInParagraph = false
+						silentMsSinceSpeech = 0
+					}
+					return
+				}
+
+				if (
+					waitUnitsUsed >= this.maxWaitUnits ||
+					speechMsInParagraph >= this.maxParagraphMs ||
+					!this.segmentDecider
+				) {
+					requestSplit()
+					return
+				}
+
+				const gen = ++decisionGeneration
+				decisionInFlight = true
+				void this.segmentDecider
+					.decideSplit({
+						track: options.track,
+						text: buffered,
+						silenceMs: silentMsSinceSpeech,
+						speechDurationMs: speechMsInParagraph,
+						waitCount: waitUnitsUsed,
+					})
+					.then(
+						(decision) => {
+							if (closed || gen !== decisionGeneration) return
+							decisionInFlight = false
+							if (decision === 'wait') {
+								waitUnitsUsed += 1
+								nextSilenceCheckMs = silentMsSinceSpeech + this.silenceUnitMs
+							} else {
+								requestSplit()
+							}
+						},
+						() => {
+							if (closed || gen !== decisionGeneration) return
+							decisionInFlight = false
+							requestSplit()
+						},
+					)
 			},
 			commit() {
+				if (committedText || hypothesisText) {
+					requestSplit()
+					return
+				}
 				if (ws.readyState === WebSocket.OPEN) {
+					pendingCommitFlush = true
 					ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
 				}
 			},
-			async close() {
+			close: async () => {
+				closed = true
+				decisionGeneration += 1
+				decisionInFlight = false
 				if (ws.readyState === WebSocket.OPEN) {
+					pendingCommitFlush = true
 					ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
-					await new Promise((r) => setTimeout(r, 250))
+					await new Promise((r) => setTimeout(r, this.flushGraceMs))
+				}
+				flushParagraph()
+				if (ws.readyState === WebSocket.OPEN) {
 					ws.close(1000, 'done')
 				}
 			},

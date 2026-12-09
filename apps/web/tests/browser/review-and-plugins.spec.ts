@@ -60,6 +60,20 @@ test.describe('Post-meeting Review, audio replay, notes refinement, and single-m
 		await page.getByRole('radio', { name: '逐字稿' }).click()
 		await expect(page.locator('article.roso-turn').first()).toBeVisible()
 		await page.locator('article.roso-turn button').first().click()
+
+		// Resume the completed meeting from Review header, continue recording, and finish again
+		const priorTurnCount = await page.locator('article.roso-turn').count()
+		await page.getByRole('button', { name: '继续录制' }).click()
+		await expect(page.getByRole('button', { name: '结束', exact: true })).toBeVisible({
+			timeout: 10_000,
+		})
+		await expect
+			.poll(() => page.locator('article.roso-turn').count(), { timeout: 10_000 })
+			.toBeGreaterThan(priorTurnCount)
+
+		await page.getByRole('button', { name: '结束', exact: true }).click()
+		await page.getByRole('button', { name: '结束并成稿' }).click()
+		await expect(page.getByText(/notes\.md · 终版/)).toBeVisible({ timeout: 10_000 })
 	})
 
 	test('runs single-meeting PPTX & follow-up email plugins, previews slides, reveals artifact, and applies note suggestion', async ({

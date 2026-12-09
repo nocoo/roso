@@ -510,7 +510,12 @@ body::before {
 
 .roso-stream-chunk {
 	display: inline;
-	animation: roso-chunk-in 260ms var(--basalt-motion-ease) both;
+	animation: roso-chunk-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.roso-stream-chunk-live {
+	animation-name: roso-chunk-live-in;
+	animation-duration: 240ms;
 }
 
 .roso-stream-hypothesis {
@@ -561,10 +566,23 @@ body::before {
 @keyframes roso-chunk-in {
 	from {
 		opacity: 0;
-		filter: blur(1.5px);
+		filter: blur(2px);
 	}
 	to {
 		opacity: 1;
+		filter: blur(0);
+	}
+}
+
+@keyframes roso-chunk-live-in {
+	from {
+		opacity: 0;
+		color: hsl(var(--basalt-primary));
+		filter: blur(2.5px);
+	}
+	to {
+		opacity: 1;
+		color: inherit;
 		filter: blur(0);
 	}
 }
@@ -612,6 +630,7 @@ body::before {
 	.roso-rec-dot,
 	.roso-translate-dot,
 	.roso-stream-chunk,
+	.roso-stream-chunk-live,
 	.roso-just-committed,
 	.roso-flash,
 	.roso-caret,

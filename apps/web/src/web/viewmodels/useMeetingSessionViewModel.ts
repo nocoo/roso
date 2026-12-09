@@ -235,6 +235,27 @@ export function useMeetingSessionViewModel() {
 		return meeting
 	}, [])
 
+	const resumeMeeting = useCallback(async (meetingId: string) => {
+		setBusyAction(true)
+		try {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/resume`, {
+				method: 'POST',
+			})
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as {
+					message?: string
+					error?: string
+				}
+				throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+			}
+			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+			setState((prev) => hydrateMeetingDetail(prev, meeting, 'live'))
+			return meeting
+		} finally {
+			setBusyAction(false)
+		}
+	}, [])
+
 	const endLiveMeeting = useCallback(async (meetingId: string) => {
 		setBusyAction(true)
 		try {
@@ -556,6 +577,7 @@ export function useMeetingSessionViewModel() {
 		selectMeeting,
 		createAndStartMeeting,
 		pauseOrResumeLive,
+		resumeMeeting,
 		endLiveMeeting,
 		discardLiveMeeting,
 		deleteMeeting,

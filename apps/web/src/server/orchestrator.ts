@@ -852,9 +852,7 @@ export class MeetingOrchestrator {
 	async startMeeting(meetingId: string): Promise<MeetingDetail> {
 		const detail = this.vault.getMeeting(meetingId)
 		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
-		if (detail.status === 'completed') {
-			throw new Error('Completed meeting is sealed; create a follow-up meeting instead')
-		}
+		this.discarded.delete(meetingId)
 		const existing = this.sessions.get(meetingId)
 		if (existing) {
 			if (existing.paused) return this.resumeMeeting(meetingId)
@@ -863,16 +861,42 @@ export class MeetingOrchestrator {
 
 		const stt = this.getStt()
 		const hotwords = this.vault.getGlossary()
-		const micWriter = new IncrementalWavWriter(this.vault.audioPath(detail.dirName, 'mic'))
+		const shouldAppendAudio =
+			detail.status === 'completed' ||
+			detail.status === 'paused' ||
+			detail.durationSec > 0 ||
+			detail.turns.length > 0
+		const micWriter = new IncrementalWavWriter(
+			this.vault.audioPath(detail.dirName, 'mic'),
+			16000,
+			1,
+			{
+				append: shouldAppendAudio,
+			},
+		)
 		const remoteWriter =
 			detail.mode === 'dual'
-				? new IncrementalWavWriter(this.vault.audioPath(detail.dirName, 'remote'))
+				? new IncrementalWavWriter(this.vault.audioPath(detail.dirName, 'remote'), 16000, 1, {
+						append: shouldAppendAudio,
+					})
 				: null
+
+		let maxTurnSeq = detail.turns.length
+		for (const turn of detail.turns) {
+			const match = turn.id.match(/^t-(\d+)$/)
+			if (match?.[1]) {
+				const parsed = Number.parseInt(match[1], 10)
+				if (parsed > maxTurnSeq) maxTurnSeq = parsed
+			}
+		}
+		const lastTurnEndMs = detail.turns.reduce((max, t) => Math.max(max, t.endMs), 0)
+		const existingAudioMs = Math.max(micWriter.durationMs, remoteWriter?.durationMs ?? 0)
+		const accumulatedMs = Math.max(detail.durationSec * 1000, existingAudioMs, lastTurnEndMs)
 
 		const session: ActiveSession = {
 			meetingId,
 			startedAtMs: Date.now(),
-			accumulatedMs: detail.durationSec * 1000,
+			accumulatedMs,
 			paused: false,
 			micWriter,
 			remoteWriter,
@@ -883,7 +907,7 @@ export class MeetingOrchestrator {
 			micLevel: 0,
 			remoteLevel: 0,
 			lastLevelEmitMs: 0,
-			turnSeq: detail.turns.length,
+			turnSeq: maxTurnSeq,
 			dirtyTurnsSinceTick: 0,
 		}
 		this.sessions.set(meetingId, session)
@@ -1183,9 +1207,6 @@ export class MeetingOrchestrator {
 	async resumeMeeting(meetingId: string): Promise<MeetingDetail> {
 		const detail = this.vault.getMeeting(meetingId)
 		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
-		if (detail.status === 'completed') {
-			throw new Error('Cannot resume a completed meeting')
-		}
 		const session = this.sessions.get(meetingId)
 		if (!session) {
 			return this.startMeeting(meetingId)
@@ -1207,6 +1228,7 @@ export class MeetingOrchestrator {
 		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
 
 		const session = this.sessions.get(meetingId)
+		const hadDirtyTurns = Boolean(session && session.dirtyTurnsSinceTick > 0)
 		let durationSec = detail.durationSec
 
 		if (session) {
@@ -1222,13 +1244,16 @@ export class MeetingOrchestrator {
 			const audioMs = Math.max(session.micWriter.durationMs, session.remoteWriter?.durationMs ?? 0)
 			session.micWriter.close()
 			session.remoteWriter?.close()
-			durationSec = Math.max(1, Math.round(Math.max(wallMs, audioMs) / 1000))
+			durationSec = Math.max(detail.durationSec, 1, Math.round(Math.max(wallMs, audioMs) / 1000))
 		}
 
 		await this.calibrateSpeakersIfAvailable(meetingId)
 
 		const current = this.vault.getMeeting(meetingId) as MeetingDetail
-		if (current.turns.length > 0 && current.workspace.timelineNodes.length === 0) {
+		if (
+			(current.turns.length > 0 && current.workspace.timelineNodes.length === 0) ||
+			hadDirtyTurns
+		) {
 			await this.runWorkspaceJob(meetingId)
 		}
 

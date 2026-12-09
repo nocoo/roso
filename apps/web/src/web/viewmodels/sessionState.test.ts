@@ -157,6 +157,7 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(state.interimByTrack.mic?.text, '草稿...')
 		assert.deepEqual(state.interimChunksByTrack.mic, [{ id: 1, text: '草稿' }])
+		assert.deepEqual(state.interimHypothesisChunksByTrack.mic, [{ id: 2, text: '...' }])
 
 		state = reduceLiveWsEvent(state, {
 			type: 'transcript_interim',
@@ -176,8 +177,9 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.deepEqual(state.interimChunksByTrack.mic, [
 			{ id: 1, text: '草稿' },
-			{ id: 2, text: '变长' },
+			{ id: 3, text: '变长' },
 		])
+		assert.deepEqual(state.interimHypothesisChunksByTrack.mic, [{ id: 4, text: '了' }])
 
 		state = reduceLiveWsEvent(state, {
 			type: 'transcript_committed',
@@ -195,6 +197,7 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(state.interimByTrack.mic, undefined)
 		assert.equal(state.interimChunksByTrack.mic, undefined)
+		assert.equal(state.interimHypothesisChunksByTrack.mic, undefined)
 		assert.deepEqual(state.recentCommittedTurnIds, ['t-001'])
 		assert.equal(state.activeDetail?.turns.length, 1)
 

@@ -18,6 +18,7 @@ import {
 	Switch,
 	Text,
 	Textarea,
+	toast,
 } from '@nocoo/basalt'
 import { Code } from '@nocoo/basalt/components/code'
 import { ConfirmDialog } from '@nocoo/basalt/components/confirm-dialog'
@@ -37,9 +38,11 @@ import { Toggle } from '@nocoo/basalt/components/toggle'
 import {
 	ArrowRight,
 	AudioLines,
+	BookPlus,
 	Check,
 	Layers,
 	ListChecks,
+	Mic,
 	Pencil,
 	Plus,
 	Radio,
@@ -119,6 +122,7 @@ export function MeetingsView({
 	onSelectMeeting,
 	onOpenView,
 	onCreateAndStart,
+	onResumeMeeting,
 	onDeleteMeeting,
 	onRenameMeeting,
 	onUpdateMeetingMeta,
@@ -143,6 +147,7 @@ export function MeetingsView({
 	onSelectMeeting: (id: string, switchView?: AppViewTab) => Promise<void>
 	onOpenView: (view: AppViewTab) => void
 	onCreateAndStart: (input: CreateMeetingFormInput) => Promise<MeetingDetail>
+	onResumeMeeting: (id: string) => Promise<MeetingDetail>
 	onDeleteMeeting: (id: string) => Promise<void>
 	onRenameMeeting: (id: string, title: string) => Promise<MeetingDetail>
 	onUpdateMeetingMeta: (
@@ -573,13 +578,14 @@ export function MeetingsView({
 							<LayerCard.Footer>
 								<Button
 									variant="outline"
+									size="icon"
 									icon={<Trash2 />}
-									className="mr-auto shrink-0 whitespace-nowrap text-basalt-danger hover:text-basalt-danger"
+									aria-label="删除"
+									title="删除会议"
+									className="mr-auto shrink-0 text-basalt-danger hover:text-basalt-danger"
 									disabled={busyAction || deleting}
 									onClick={() => setDeleteTargets([active])}
-								>
-									删除
-								</Button>
+								/>
 								{active.status === 'live' || active.status === 'paused' ? (
 									<Button
 										icon={<Radio />}
@@ -595,10 +601,28 @@ export function MeetingsView({
 									<>
 										<Button
 											variant="outline"
-											className="shrink-0 whitespace-nowrap"
+											size="icon"
+											icon={<BookPlus />}
+											aria-label="新建关联会议"
+											title="新建关联会议"
+											className="shrink-0"
 											onClick={() => openNewModal(active.id)}
+										/>
+										<Button
+											variant="outline"
+											icon={<Mic />}
+											className="shrink-0 whitespace-nowrap"
+											disabled={busyAction || !sttConfigured}
+											title={!sttConfigured ? '请先在设置中配置语音转录 Key' : '继续录制此会议'}
+											onClick={() =>
+												void onResumeMeeting(active.id).then(
+													() => notify('已恢复会议录制'),
+													(err) =>
+														toast.danger(err instanceof Error ? err.message : '恢复录制失败'),
+												)
+											}
 										>
-											新建关联会议
+											继续录制
 										</Button>
 										<Button
 											icon={<ArrowRight />}

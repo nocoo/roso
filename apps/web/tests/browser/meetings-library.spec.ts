@@ -141,11 +141,14 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 
 		const footerHeights = await Promise.all([
 			page.getByRole('button', { name: '删除', exact: true }).boundingBox(),
+			page.getByRole('button', { name: '继续录制' }).boundingBox(),
 			page.getByRole('button', { name: '新建关联会议' }).boundingBox(),
 			page.getByRole('button', { name: '打开复盘' }).boundingBox(),
 		])
 		const footerHValues = footerHeights.map((b) => b?.height ?? 0)
+		const footerYValues = footerHeights.map((b) => b?.y ?? 0)
 		expect(Math.max(...footerHValues) - Math.min(...footerHValues)).toBeLessThanOrEqual(0.5)
+		expect(Math.max(...footerYValues) - Math.min(...footerYValues)).toBeLessThanOrEqual(0.5)
 
 		// Check TagsView horizontal button row heights (including Toolbar move arrows)
 		await page.getByRole('button', { name: '标签管理' }).click()

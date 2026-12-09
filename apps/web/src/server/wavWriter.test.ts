@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -26,6 +26,27 @@ describe('IncrementalWavWriter and RMS level', () => {
 			assert.equal(raw.toString('ascii', 8, 12), 'WAVE')
 			assert.equal(raw.readUInt32LE(40), 3200)
 			assert.equal(raw.length, 3244)
+
+			// Re-open with append: true preserves prior PCM and increments duration & RIFF size
+			const resumedWriter = new IncrementalWavWriter(filePath, 16000, 1, { append: true })
+			assert.equal(resumedWriter.durationMs, 100)
+			resumedWriter.appendPcm16(tone)
+			assert.equal(resumedWriter.durationMs, 200)
+			resumedWriter.close()
+
+			const appendedRaw = readFileSync(filePath)
+			assert.equal(appendedRaw.readUInt32LE(4), 6436)
+			assert.equal(appendedRaw.readUInt32LE(40), 6400)
+			assert.equal(appendedRaw.length, 6444)
+
+			// Corrupted/short file under 44 bytes resets cleanly even when append: true
+			const tinyPath = join(dir, 'tiny.wav')
+			writeFileSync(tinyPath, Buffer.alloc(12))
+			const tinyWriter = new IncrementalWavWriter(tinyPath, 16000, 1, { append: true })
+			assert.equal(tinyWriter.durationMs, 0)
+			tinyWriter.appendPcm16(tone)
+			tinyWriter.close()
+			assert.equal(readFileSync(tinyPath).length, 3244)
 		} finally {
 			rmSync(dir, { recursive: true, force: true })
 		}

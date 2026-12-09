@@ -17,8 +17,10 @@ import { AppSettingsStore, type UpdateAppSettingsInput } from './appSettings.ts'
 import { MeetingOrchestrator } from './orchestrator.ts'
 import { PluginHost, resolveSafeArtifactPath } from './pluginHost.ts'
 import {
+	DEFAULT_SEGMENTATION_MODEL,
 	GeminiSttProvider,
 	type LlmProvider,
+	MagpieJevSegmentDecider,
 	MagpieLlmProvider,
 	MockLlmProvider,
 	MockSttProvider,
@@ -292,11 +294,18 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			return new MockSttProvider()
 		}
 		const { apiKey } = settings.resolveSttAuth()
+		const llmCfg = settings.get().llm
+		const segmentDecider = new MagpieJevSegmentDecider({
+			baseUrl: process.env.SEGMENTATION_BASE_URL?.trim() || llmCfg.baseUrl,
+			apiKey: process.env.SEGMENTATION_API_KEY ?? llmCfg.apiKey,
+			model: process.env.SEGMENTATION_MODEL?.trim() || DEFAULT_SEGMENTATION_MODEL,
+		})
 		return new GeminiSttProvider({
 			baseUrl: cfg.baseUrl,
 			apiKey,
 			streamingModel: cfg.streamingModel,
 			batchModel: cfg.batchModel,
+			segmentDecider,
 		})
 	}
 
@@ -625,7 +634,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					sendJson(res, 200, { ok: true, meetingId: id })
 					return
 				}
-				if (action === 'start' && !options.sttProvider && !useMockEnv) {
+				if ((action === 'start' || action === 'resume') && !options.sttProvider && !useMockEnv) {
 					const sttCfg = settings.get().stt
 					if (sttCfg.provider === 'gemini' && !settings.resolveSttAuth().apiKey) {
 						sendJson(res, 400, {

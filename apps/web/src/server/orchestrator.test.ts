@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -220,8 +220,28 @@ describe('MeetingOrchestrator', () => {
 				assert.equal(toggled.notes.actions[0]?.done, true)
 			}
 
-			await assert.rejects(() => orch.startMeeting(created.id), /sealed/)
-			await assert.rejects(() => orch.resumeMeeting(created.id), /completed/)
+			const micBeforeBytes = statSync(vault.audioPath(completed.dirName, 'mic')).size
+			const remoteBeforeBytes = statSync(vault.audioPath(completed.dirName, 'remote')).size
+			const turnCountBefore = completed.turns.length
+
+			const resumedCompleted = await orch.resumeMeeting(created.id)
+			assert.equal(resumedCompleted.status, 'live')
+			assert.equal(resumedCompleted.turns.length, turnCountBefore)
+			// Calling startMeeting while already active returns live session without truncating WAV
+			const idempotentLive = await orch.startMeeting(created.id)
+			assert.equal(idempotentLive.status, 'live')
+
+			for (let i = 0; i < 6; i++) {
+				orch.ingestPcmFrame(created.id, 'mic', frame)
+				orch.ingestPcmFrame(created.id, 'remote', frame)
+			}
+			const reCompleted = await orch.endMeeting(created.id)
+			assert.equal(reCompleted.status, 'completed')
+			assert.ok(reCompleted.durationSec >= completed.durationSec)
+			assert.ok(reCompleted.turns.length > turnCountBefore)
+			assert.equal(new Set(reCompleted.turns.map((t) => t.id)).size, reCompleted.turns.length)
+			assert.ok(statSync(vault.audioPath(reCompleted.dirName, 'mic')).size > micBeforeBytes)
+			assert.ok(statSync(vault.audioPath(reCompleted.dirName, 'remote')).size > remoteBeforeBytes)
 
 			assert.ok(events.some((e) => e.type === 'audio_level'))
 			assert.ok(events.some((e) => e.type === 'transcript_committed'))

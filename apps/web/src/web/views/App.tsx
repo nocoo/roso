@@ -420,6 +420,7 @@ export function App() {
 									onSelectMeeting={vm.selectMeeting}
 									onOpenView={vm.setView}
 									onCreateAndStart={vm.createAndStartMeeting}
+									onResumeMeeting={vm.resumeMeeting}
 									onDeleteMeeting={vm.deleteMeeting}
 									onRenameMeeting={vm.renameMeeting}
 									onUpdateMeetingMeta={vm.updateMeetingMeta}
@@ -435,6 +436,7 @@ export function App() {
 									meeting={vm.state.activeDetail}
 									interimByTrack={vm.state.interimByTrack}
 									interimChunksByTrack={vm.state.interimChunksByTrack}
+									interimHypothesisChunksByTrack={vm.state.interimHypothesisChunksByTrack}
 									recentCommittedTurnIds={vm.state.recentCommittedTurnIds}
 									audioLevels={vm.state.audioLevels}
 									aiStatus={vm.state.aiStatus}
@@ -474,6 +476,7 @@ export function App() {
 									onRunPlugin={vm.runPlugin}
 									onReveal={vm.revealArtifact}
 									onCreateFollowUp={vm.createAndStartMeeting}
+									onResumeMeeting={vm.resumeMeeting}
 									onOpenView={vm.setView}
 									notify={notify}
 								/>

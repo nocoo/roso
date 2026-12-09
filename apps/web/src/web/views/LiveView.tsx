@@ -81,6 +81,7 @@ export function LiveView({
 	meeting,
 	interimByTrack,
 	interimChunksByTrack,
+	interimHypothesisChunksByTrack = {},
 	recentCommittedTurnIds,
 	audioLevels,
 	aiStatus,
@@ -99,6 +100,7 @@ export function LiveView({
 	meeting: MeetingDetail | null
 	interimByTrack: Partial<Record<'mic' | 'remote', TranscriptTurn>>
 	interimChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
+	interimHypothesisChunksByTrack?: Partial<Record<'mic' | 'remote', StreamChunk[]>>
 	recentCommittedTurnIds: string[]
 	audioLevels: { mic: number; remote: number }
 	aiStatus: {
@@ -304,6 +306,7 @@ export function LiveView({
 							turns={meeting.turns}
 							interimTurns={interimTurns}
 							interimChunksByTrack={interimChunksByTrack}
+							interimHypothesisChunksByTrack={interimHypothesisChunksByTrack}
 							recentCommittedTurnIds={recentCommittedTurnIds}
 							translate={translate}
 							focus={aiStatus.focusId ?? null}
@@ -459,6 +462,7 @@ function TranscriptList({
 	turns,
 	interimTurns,
 	interimChunksByTrack,
+	interimHypothesisChunksByTrack,
 	recentCommittedTurnIds,
 	translate,
 	focus,
@@ -470,6 +474,7 @@ function TranscriptList({
 	turns: TranscriptTurn[]
 	interimTurns: TranscriptTurn[]
 	interimChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
+	interimHypothesisChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
 	recentCommittedTurnIds: string[]
 	translate: boolean
 	focus: string | null
@@ -517,8 +522,9 @@ function TranscriptList({
 
 			{interimTurns.map((interim) => {
 				const chunks = interimChunksByTrack[interim.track] ?? []
+				const hypothesisChunks = interimHypothesisChunksByTrack[interim.track] ?? []
 				const hypothesis = interim.hypothesisText ?? ''
-				const hasSplit = chunks.length > 0 || hypothesis.length > 0
+				const hasSplit = chunks.length > 0 || hypothesisChunks.length > 0 || hypothesis.length > 0
 				const tone = speakerTone(interim.track, interim.speaker)
 				return (
 					<article key={interim.id} className={`roso-turn interim ${tone}`}>
@@ -536,7 +542,17 @@ function TranscriptList({
 											{chunk.text}
 										</span>
 									))}
-									{hypothesis ? <span className="roso-stream-hypothesis">{hypothesis}</span> : null}
+									{hypothesisChunks.length > 0 ? (
+										<span className="roso-stream-hypothesis">
+											{hypothesisChunks.map((chunk) => (
+												<span key={chunk.id} className="roso-stream-chunk roso-stream-chunk-live">
+													{chunk.text}
+												</span>
+											))}
+										</span>
+									) : hypothesis ? (
+										<span className="roso-stream-hypothesis">{hypothesis}</span>
+									) : null}
 								</>
 							) : (
 								interim.text

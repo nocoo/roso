@@ -65,6 +65,7 @@ export interface MeetingSessionState {
 	activeDetail: MeetingDetail | null
 	interimByTrack: Partial<Record<'mic' | 'remote', TranscriptTurn>>
 	interimChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
+	interimHypothesisChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
 	chunkSeq: number
 	recentCommittedTurnIds: string[]
 	audioLevels: { mic: number; remote: number }
@@ -93,6 +94,7 @@ export function createInitialSessionState(): MeetingSessionState {
 		activeDetail: null,
 		interimByTrack: {},
 		interimChunksByTrack: {},
+		interimHypothesisChunksByTrack: {},
 		chunkSeq: 0,
 		recentCommittedTurnIds: [],
 		audioLevels: { mic: 0, remote: 0 },
@@ -166,6 +168,7 @@ export function hydrateMeetingDetail(
 		activeDetail: detail,
 		interimByTrack: sameMeeting ? state.interimByTrack : {},
 		interimChunksByTrack: sameMeeting ? state.interimChunksByTrack : {},
+		interimHypothesisChunksByTrack: sameMeeting ? state.interimHypothesisChunksByTrack : {},
 		recentCommittedTurnIds: sameMeeting ? state.recentCommittedTurnIds : [],
 	}
 }
@@ -180,8 +183,14 @@ export function applyTranscriptTurn(
 	if (!turn.final) {
 		let seq = state.chunkSeq
 		const confirmedSource = turn.confirmedText !== undefined ? turn.confirmedText : turn.text
+		const hypothesisSource = turn.hypothesisText ?? ''
 		const prevChunks = state.interimChunksByTrack[turn.track] ?? []
 		const nextChunks = reconcileStreamChunks(prevChunks, confirmedSource, () => {
+			seq += 1
+			return seq
+		})
+		const prevHypChunks = state.interimHypothesisChunksByTrack[turn.track] ?? []
+		const nextHypChunks = reconcileStreamChunks(prevHypChunks, hypothesisSource, () => {
 			seq += 1
 			return seq
 		})
@@ -196,6 +205,10 @@ export function applyTranscriptTurn(
 				...state.interimChunksByTrack,
 				[turn.track]: nextChunks,
 			},
+			interimHypothesisChunksByTrack: {
+				...state.interimHypothesisChunksByTrack,
+				[turn.track]: nextHypChunks,
+			},
 		}
 	}
 
@@ -203,6 +216,8 @@ export function applyTranscriptTurn(
 	delete nextInterim[turn.track]
 	const nextInterimChunks = { ...state.interimChunksByTrack }
 	delete nextInterimChunks[turn.track]
+	const nextInterimHypothesisChunks = { ...state.interimHypothesisChunksByTrack }
+	delete nextInterimHypothesisChunks[turn.track]
 
 	const turns = state.activeDetail.turns
 	const existingIdx = turns.findIndex((t) => t.id === turn.id)
@@ -217,6 +232,7 @@ export function applyTranscriptTurn(
 		...state,
 		interimByTrack: nextInterim,
 		interimChunksByTrack: nextInterimChunks,
+		interimHypothesisChunksByTrack: nextInterimHypothesisChunks,
 		recentCommittedTurnIds: nextRecent,
 		activeDetail: {
 			...state.activeDetail,
@@ -335,7 +351,13 @@ export function reduceLiveWsEvent(
 				...state,
 				meetings: nextMeetings,
 				activeDetail: nextDetail,
-				...(clearInterim ? { interimByTrack: {}, interimChunksByTrack: {} } : {}),
+				...(clearInterim
+					? {
+							interimByTrack: {},
+							interimChunksByTrack: {},
+							interimHypothesisChunksByTrack: {},
+						}
+					: {}),
 			}
 		}
 		case 'meeting_deleted': {
@@ -354,6 +376,7 @@ export function reduceLiveWsEvent(
 				activeDetail: null,
 				interimByTrack: {},
 				interimChunksByTrack: {},
+				interimHypothesisChunksByTrack: {},
 				recentCommittedTurnIds: [],
 				activeView:
 					state.activeView === 'live' || state.activeView === 'review'

@@ -1,4 +1,4 @@
-import { closeSync, openSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, openSync, statSync, writeSync } from 'node:fs'
 
 const WAV_HEADER_BYTES = 44
 
@@ -39,9 +39,26 @@ export class IncrementalWavWriter {
 	private readonly sampleRate: number
 	private readonly channels: number
 
-	constructor(filePath: string, sampleRate = 16000, channels = 1) {
+	constructor(filePath: string, sampleRate = 16000, channels = 1, options?: { append?: boolean }) {
 		this.sampleRate = sampleRate
 		this.channels = channels
+		if (options?.append && existsSync(filePath)) {
+			const size = statSync(filePath).size
+			if (size >= WAV_HEADER_BYTES) {
+				const blockAlign = this.channels * 2
+				const rawDataBytes = size - WAV_HEADER_BYTES
+				this.dataBytes = rawDataBytes - (rawDataBytes % blockAlign)
+				this.fd = openSync(filePath, 'r+')
+				writeSync(
+					this.fd,
+					buildWavHeader(this.dataBytes, this.sampleRate, this.channels),
+					0,
+					WAV_HEADER_BYTES,
+					0,
+				)
+				return
+			}
+		}
 		this.fd = openSync(filePath, 'w')
 		writeSync(this.fd, buildWavHeader(0, sampleRate, channels), 0, WAV_HEADER_BYTES, 0)
 	}

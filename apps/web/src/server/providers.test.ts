@@ -10,11 +10,14 @@ import {
 	dedupeHypothesis,
 	GeminiSttProvider,
 	groupWordAnnotations,
+	joinTranscriptSegment,
+	MagpieJevSegmentDecider,
 	MagpieLlmProvider,
 	MockLlmProvider,
 	MockSttProvider,
 	normalizeGeminiModelName,
 	parseDurationToMs,
+	type SegmentDecider,
 	SilenceSegmenter,
 	type SttTranscriptEvent,
 } from './providers.ts'
@@ -135,6 +138,12 @@ describe('STT and LLM Providers', () => {
 		assert.equal(dedupeHypothesis('今天我们讨论', '讨论 release 进度'), ' release 进度')
 		assert.equal(dedupeHypothesis('abc', 'xyz'), 'xyz')
 		assert.equal(dedupeHypothesis('', 'xyz'), 'xyz')
+
+		assert.equal(joinTranscriptSegment('我们今天', '讨论架构'), '我们今天讨论架构')
+		assert.equal(joinTranscriptSegment('Hello', 'world'), 'Hello world')
+		assert.equal(joinTranscriptSegment('Hello', ', world'), 'Hello, world')
+		assert.equal(joinTranscriptSegment('我们讨论', '我们讨论新方案'), '我们讨论新方案')
+		assert.equal(joinTranscriptSegment('alpha', '   '), 'alpha')
 	})
 
 	it('streams Gemini 3.5 Transcribe Live WS, handles auth/HTTP errors, and calls Gemini 3.5 Transcribe batch API', async () => {
@@ -447,5 +456,187 @@ describe('STT and LLM Providers', () => {
 			})
 			assert.ok(r.toolCalls.length >= 2)
 		}
+	})
+
+	it('decides paragraph boundaries via MagpieJevSegmentDecider and silence-driven Gemini accumulation', async () => {
+		const deciderRequests: Array<Record<string, unknown>> = []
+		let nextReply: { status: number; body: unknown } = {
+			status: 200,
+			body: {
+				answers: {
+					segment_action: { choice: 'wait', probabilities: { split: 0.05, wait: 0.95 } },
+				},
+			},
+		}
+
+		const decider = new MagpieJevSegmentDecider({
+			baseUrl: 'http://127.0.0.1:3425/v1',
+			apiKey: 'magpie',
+			timeoutMs: 500,
+			fetchImpl: (async (_url, init) => {
+				deciderRequests.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+				return new Response(JSON.stringify(nextReply.body), { status: nextReply.status })
+			}) as typeof fetch,
+		})
+
+		assert.equal(
+			await decider.decideSplit({
+				track: 'mic',
+				text: '关于这个架构，特别是',
+				silenceMs: 1400,
+				speechDurationMs: 3000,
+				waitCount: 0,
+			}),
+			'wait',
+		)
+		assert.equal(deciderRequests[0]?.model, 'typesafe/jev-latest')
+
+		nextReply = {
+			status: 200,
+			body: {
+				answers: {
+					segment_action: { choice: 'wait', probabilities: { split: 0.5, wait: 0.5 } },
+				},
+			},
+		}
+		assert.equal(
+			await decider.decideSplit({
+				track: 'mic',
+				text: '低置信度等待',
+				silenceMs: 1400,
+				speechDurationMs: 2500,
+				waitCount: 0,
+			}),
+			'split',
+		)
+
+		nextReply = { status: 503, body: { error: 'unavailable' } }
+		assert.equal(
+			await decider.decideSplit({
+				track: 'remote',
+				text: '服务端异常兜底',
+				silenceMs: 1400,
+				speechDurationMs: 2000,
+				waitCount: 0,
+			}),
+			'split',
+		)
+
+		const failingDecider = new MagpieJevSegmentDecider({
+			baseUrl: 'http://127.0.0.1:3425/v1',
+			fetchImpl: (async () => {
+				throw new Error('network down')
+			}) as typeof fetch,
+		})
+		assert.equal(
+			await failingDecider.decideSplit({
+				track: 'mic',
+				text: '断网兜底',
+				silenceMs: 1400,
+				speechDurationMs: 1800,
+				waitCount: 0,
+			}),
+			'split',
+		)
+
+		class ControlledGeminiWs extends EventEmitter {
+			readyState = 1
+			sent: Array<Record<string, unknown>> = []
+			send(raw: string) {
+				const parsed = JSON.parse(raw) as Record<string, unknown>
+				this.sent.push(parsed)
+				if (parsed.setup) {
+					setImmediate(() =>
+						this.emit('message', Buffer.from(JSON.stringify({ setupComplete: {} }))),
+					)
+				}
+			}
+			pushServerTranscription(kind: 'interim' | 'final', text: string) {
+				this.emit(
+					'message',
+					Buffer.from(
+						JSON.stringify({
+							serverContent:
+								kind === 'interim'
+									? { interimInputTranscription: { text } }
+									: { inputTranscription: { text } },
+						}),
+					),
+				)
+			}
+			close() {
+				this.readyState = 3
+			}
+			terminate() {
+				this.readyState = 3
+			}
+		}
+
+		let decisionCall = 0
+		const scriptedDecider: SegmentDecider = {
+			async decideSplit() {
+				decisionCall += 1
+				return decisionCall === 1 ? 'wait' : 'split'
+			},
+		}
+
+		let ctrlWs!: ControlledGeminiWs
+		const events: SttTranscriptEvent[] = []
+		const gemini = new GeminiSttProvider({
+			apiKey: 'test-key',
+			segmentDecider: scriptedDecider,
+			silenceUnitMs: 100,
+			maxWaitUnits: 2,
+			maxParagraphMs: 6000,
+			flushGraceMs: 25,
+			createWebSocket: () => {
+				const ws = new ControlledGeminiWs()
+				ctrlWs = ws
+				setImmediate(() => ws.emit('open'))
+				return ws as unknown as WebSocket
+			},
+		})
+
+		const session = await gemini.createStreamSession({
+			track: 'mic',
+			onEvent: (ev) => events.push(ev),
+		})
+		const speech = new Int16Array(1600).fill(1500) // 100ms @ 16kHz
+		const silence = new Int16Array(1600).fill(0) // 100ms silence
+
+		// Clause 1 + Clause 2 should accumulate in a single live paragraph (no premature final)
+		session.pushPcm('mic', speech, 100)
+		ctrlWs.pushServerTranscription('interim', '今天我们')
+		ctrlWs.pushServerTranscription('final', '今天我们主要看')
+		assert.equal(events.filter((e) => e.type === 'final').length, 0)
+
+		// Pause for 1 silence unit -> scriptedDecider returns 'wait'
+		session.pushPcm('mic', silence, 200)
+		await new Promise((r) => setTimeout(r, 15))
+		assert.equal(decisionCall, 1)
+		assert.equal(events.filter((e) => e.type === 'final').length, 0)
+
+		// Speaker resumes mid-sentence -> second clause merges into the same paragraph
+		session.pushPcm('mic', speech, 300)
+		ctrlWs.pushServerTranscription('interim', '架构方案。')
+		ctrlWs.pushServerTranscription('final', '新版本架构方案。')
+		assert.equal(events.filter((e) => e.type === 'final').length, 0)
+		const lastInterim = [...events].reverse().find((e) => e.type === 'interim')
+		assert.equal(lastInterim?.confirmedText, '今天我们主要看新版本架构方案。')
+
+		// Next silence unit -> scriptedDecider returns 'split' -> flushes ONE merged final paragraph
+		session.pushPcm('mic', silence, 400)
+		await new Promise((r) => setTimeout(r, 60))
+		const finals = events.filter((e) => e.type === 'final')
+		assert.equal(finals.length, 1)
+		assert.equal(finals[0]?.text, '今天我们主要看新版本架构方案。')
+
+		// Uncommitted text at session close() flushes cleanly before closing WS
+		session.pushPcm('mic', speech, 500)
+		ctrlWs.pushServerTranscription('interim', '散会')
+		await session.close()
+		const afterCloseFinals = events.filter((e) => e.type === 'final')
+		assert.equal(afterCloseFinals.length, 2)
+		assert.equal(afterCloseFinals[1]?.text, '散会')
 	})
 })

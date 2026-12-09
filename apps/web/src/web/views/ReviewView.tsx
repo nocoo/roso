@@ -13,6 +13,7 @@ import {
 	SegmentControl,
 	Separator,
 	Text,
+	toast,
 } from '@nocoo/basalt'
 import { Code } from '@nocoo/basalt/components/code'
 import { Empty } from '@nocoo/basalt/components/empty'
@@ -25,6 +26,7 @@ import {
 	Clapperboard,
 	Mail,
 	MessageSquarePlus,
+	Mic,
 	MoreHorizontal,
 	Pause,
 	Pencil,
@@ -82,6 +84,7 @@ export function ReviewView({
 	onRunPlugin,
 	onReveal,
 	onCreateFollowUp,
+	onResumeMeeting,
 	onOpenView,
 	notify,
 }: {
@@ -116,6 +119,7 @@ export function ReviewView({
 	}) => Promise<PluginRunRecord>
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
 	onCreateFollowUp: (input: CreateMeetingFormInput) => Promise<MeetingDetail>
+	onResumeMeeting: (meetingId: string) => Promise<MeetingDetail>
 	onOpenView: (view: AppViewTab) => void
 	notify: (text: string) => void
 }) {
@@ -285,6 +289,24 @@ export function ReviewView({
 								},
 							]}
 						/>
+
+						{meeting.status === 'completed' ? (
+							<Button
+								variant="outline"
+								icon={<Mic />}
+								className="shrink-0 whitespace-nowrap"
+								disabled={busyAction || !sttConfigured}
+								title={!sttConfigured ? '请先在设置中配置语音转录 Key' : '恢复并继续录制'}
+								onClick={() =>
+									void onResumeMeeting(meeting.id).then(
+										() => notify('已恢复会议录制'),
+										(err) => toast.danger(err instanceof Error ? err.message : '恢复录制失败'),
+									)
+								}
+							>
+								继续录制
+							</Button>
+						) : null}
 
 						<DropdownMenu>
 							<DropdownMenuTrigger asChild>

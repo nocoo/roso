@@ -454,6 +454,22 @@ describe('Daemon HTTP & WS contract', () => {
 		}
 		assert.equal(toggledDetail.meeting.notes.actions[0]?.done, !firstAction.done)
 
+		// Resuming a completed meeting transitions it back to live and preserves turns
+		const resumeCompletedRes = await fetch(`${baseUrl}/api/meetings/${m1.id}/resume`, {
+			method: 'POST',
+		})
+		assert.equal(resumeCompletedRes.status, 200)
+		assert.equal(
+			((await resumeCompletedRes.json()) as { meeting: { status: string } }).meeting.status,
+			'live',
+		)
+		const reEndRes = await fetch(`${baseUrl}/api/meetings/${m1.id}/end`, { method: 'POST' })
+		assert.equal(reEndRes.status, 200)
+		assert.equal(
+			((await reEndRes.json()) as { meeting: { status: string } }).meeting.status,
+			'completed',
+		)
+
 		// Second completed meeting for workspace-scope cross-meeting plugins
 		const m2Res = await fetch(`${baseUrl}/api/meetings`, {
 			method: 'POST',
@@ -675,6 +691,12 @@ describe('Daemon HTTP & WS contract', () => {
 			assert.equal(startRes.status, 400)
 			const errBody = (await startRes.json()) as { error: string }
 			assert.equal(errBody.error, 'STT_NOT_CONFIGURED')
+
+			const bareResumeRes = await fetch(`${bareBase}/api/meetings/${created.meeting.id}/resume`, {
+				method: 'POST',
+			})
+			assert.equal(bareResumeRes.status, 400)
+			assert.equal(((await bareResumeRes.json()) as { error: string }).error, 'STT_NOT_CONFIGURED')
 
 			// Explicit MAGPIE_PROVIDERS_PATH still works when !useGlobalAppDb
 			const explicitMagpieFile = join(envMagpieDir, 'providers.json')
