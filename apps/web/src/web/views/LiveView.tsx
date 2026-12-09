@@ -509,7 +509,6 @@ function LiveCaptionStage({
 	const chips = [
 		stageModels.stt,
 		...(stageModels.diarization ? [stageModels.diarization] : []),
-		stageModels.jev,
 		...(translate ? [stageModels.translation] : []),
 	]
 

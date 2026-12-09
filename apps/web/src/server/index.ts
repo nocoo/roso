@@ -19,10 +19,8 @@ import { AudioIntelSidecarManager, connectDiarizationStream } from './audioIntel
 import { MeetingOrchestrator } from './orchestrator.ts'
 import { PluginHost, resolveSafeArtifactPath } from './pluginHost.ts'
 import {
-	DEFAULT_SEGMENTATION_MODEL,
 	GeminiSttProvider,
 	type LlmProvider,
-	MagpieJevSegmentDecider,
 	MagpieLlmProvider,
 	MockLlmProvider,
 	MockSttProvider,
@@ -331,60 +329,11 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			return new MockSttProvider()
 		}
 		const { apiKey } = settings.resolveSttAuth()
-		const llmCfg = settings.get().llm
-		const segmentDecider = new MagpieJevSegmentDecider({
-			baseUrl: process.env.SEGMENTATION_BASE_URL?.trim() || llmCfg.baseUrl,
-			apiKey: process.env.SEGMENTATION_API_KEY ?? llmCfg.apiKey,
-			model: process.env.SEGMENTATION_MODEL?.trim() || DEFAULT_SEGMENTATION_MODEL,
-			onDecisionStart: (meta) => {
-				const trackLabel = meta.track === 'mic' ? '我' : '远端'
-				broadcast({
-					type: 'telemetry_event',
-					entry: {
-						id: meta.id,
-						at: new Date().toISOString(),
-						kind: 'jev',
-						status: 'running',
-						label: 'Jev 评估分段…',
-						detail: `${trackLabel} · 静音 ${(meta.silenceMs / 1000).toFixed(1)}s`,
-						model: meta.model,
-					},
-				})
-			},
-			onDecision: (meta) => {
-				const trackLabel = meta.track === 'mic' ? '我' : '远端'
-				const sec = (meta.silenceMs / 1000).toFixed(1)
-				const pct =
-					typeof meta.confidence === 'number' ? ` · ${Math.round(meta.confidence * 100)}%` : ''
-				broadcast({
-					type: 'telemetry_event',
-					entry: {
-						id: meta.id,
-						at: new Date().toISOString(),
-						kind: 'jev',
-						status: meta.outcome,
-						label:
-							meta.outcome === 'wait'
-								? 'Jev 暂不分段'
-								: meta.outcome === 'split'
-									? 'Jev 确认分段'
-									: 'Jev 兜底分段',
-						detail:
-							meta.outcome === 'wait'
-								? `${trackLabel} · 延等第 ${meta.waitCount + 1} 轮${pct}`
-								: `${trackLabel} · 静音 ${sec}s${pct}`,
-						latencyMs: meta.latencyMs,
-						model: meta.model,
-					},
-				})
-			},
-		})
 		return new GeminiSttProvider({
 			baseUrl: cfg.baseUrl,
 			apiKey,
 			streamingModel: cfg.streamingModel,
 			batchModel: cfg.batchModel,
-			segmentDecider,
 		})
 	}
 

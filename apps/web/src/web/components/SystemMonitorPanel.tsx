@@ -19,7 +19,6 @@ import {
 	Cpu,
 	FileText,
 	Languages,
-	Scissors,
 	Sparkles,
 	Users,
 } from '@nocoo/basalt/icons'
@@ -39,9 +38,8 @@ type FilterKind = 'all' | AiTelemetryKind
 
 const CATEGORY_META: Record<
 	AiTelemetryKind,
-	{ label: string; shortLabel: string; icon: typeof Scissors }
+	{ label: string; shortLabel: string; icon: typeof Sparkles }
 > = {
-	jev: { label: 'Jev 分段', shortLabel: 'Jev', icon: Scissors },
 	diarization: { label: '说话人分离', shortLabel: '分离', icon: Users },
 	audio_jev: { label: 'Audio-Jev', shortLabel: '声学', icon: AudioLines },
 	workspace: { label: 'Workspace', shortLabel: '梳理', icon: Sparkles },
@@ -53,7 +51,6 @@ const CATEGORY_META: Record<
 
 const FILTER_ORDER: readonly FilterKind[] = [
 	'all',
-	'jev',
 	'diarization',
 	'audio_jev',
 	'workspace',
@@ -106,16 +103,8 @@ function compactNodeLabel(label: string): string {
 			return '缺参'
 		case '运行中':
 			return '运行'
-		case '模拟跳过':
-			return '模拟'
-		case '评估中':
-			return '评估'
-		case '暂不分段':
-			return '暂缓'
-		case '已分段':
-			return '分段'
-		case '兜底分段':
-			return '兜底'
+		case '翻译中':
+			return '翻译'
 		default:
 			return label
 	}
@@ -171,8 +160,6 @@ export function SystemMonitorPanel({
 	const topLedState: SubsystemHealth =
 		summary.subsystems.daemon.status === 'error' ? 'error' : summary.anyBusy ? 'busy' : 'ok'
 
-	const jevStats = summary.categoryStats.jev
-
 	return (
 		<Popover open={open} onOpenChange={setOpen}>
 			{collapsed ? (
@@ -201,7 +188,7 @@ export function SystemMonitorPanel({
 							</PopoverTrigger>
 						</TooltipTrigger>
 						<TooltipContent side="right">
-							{`${summary.subsystems.daemon.label} · Helper ${summary.subsystems.helper.label} · Sidecar ${summary.subsystems.audioIntel.label} · Jev ${summary.subsystems.jev.label}`}
+							{`${summary.subsystems.daemon.label} · Helper ${summary.subsystems.helper.label} · Sidecar ${summary.subsystems.audioIntel.label} · 翻译 ${summary.subsystems.translation.label}`}
 						</TooltipContent>
 					</Tooltip>
 				</div>
@@ -247,7 +234,12 @@ export function SystemMonitorPanel({
 									{ key: 'helper', code: 'HLP', name: 'Helper', node: summary.subsystems.helper },
 									{ key: 'stt', code: 'STT', name: 'STT', node: summary.subsystems.stt },
 									{ key: 'llm', code: 'LLM', name: 'LLM', node: summary.subsystems.llm },
-									{ key: 'jev', code: 'JEV', name: 'Jev', node: summary.subsystems.jev },
+									{
+										key: 'translation',
+										code: 'TRN',
+										name: '翻译',
+										node: summary.subsystems.translation,
+									},
 								] as const
 							).map((item) => (
 								<div
@@ -343,7 +335,7 @@ export function SystemMonitorPanel({
 								{ key: 'helper', title: 'Helper 音频', node: summary.subsystems.helper },
 								{ key: 'stt', title: 'STT 引擎', node: summary.subsystems.stt },
 								{ key: 'llm', title: 'LLM 编排', node: summary.subsystems.llm },
-								{ key: 'jev', title: 'Jev 分段模型', node: summary.subsystems.jev },
+								{ key: 'translation', title: '翻译引擎', node: summary.subsystems.translation },
 								{ key: 'audioIntel', title: '本地音频智能', node: summary.subsystems.audioIntel },
 							] as const
 						).map((item) => (
@@ -391,18 +383,6 @@ export function SystemMonitorPanel({
 								)
 							})}
 						</div>
-
-						{(filter === 'all' || filter === 'jev') && jevStats.total > 0 ? (
-							<div className="flex flex-wrap items-center gap-1.5 rounded-basalt-md bg-basalt-muted/40 px-2.5 py-1.5 text-[11px]">
-								<Scissors className="size-3 shrink-0 text-basalt-primary" />
-								<span className="font-medium text-basalt-foreground">Jev 决策分布</span>
-								<Badge tone="success">确认分段 {jevStats.split}</Badge>
-								<Badge tone="warning">暂不分段 {jevStats.wait}</Badge>
-								{jevStats.fallback > 0 ? (
-									<Badge tone="danger">兜底 {jevStats.fallback}</Badge>
-								) : null}
-							</div>
-						) : null}
 
 						<div className="max-h-60 space-y-1.5 overflow-y-auto pr-0.5">
 							{filteredEntries.length === 0 ? (

@@ -310,7 +310,6 @@ export interface PublicAppSettings {
 		apiKeySource: SttApiKeySource
 		streamingModel: string
 		batchModel: string
-		segmentationModel: string
 	}
 	audioIntel: AudioIntelSettings
 	translation: TranslationSettings
@@ -400,7 +399,6 @@ export interface PluginRunRecord {
 }
 
 export type AiTelemetryKind =
-	| 'jev'
 	| 'stt'
 	| 'diarization'
 	| 'audio_jev'

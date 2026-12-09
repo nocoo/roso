@@ -482,11 +482,11 @@ describe('sessionState ViewModel reducer', () => {
 		telState = reduceLiveWsEvent(telState, {
 			type: 'telemetry_event',
 			entry: {
-				id: 'jev-1',
+				id: 'tr-1',
 				at: '2026-12-09T01:00:00.000Z',
-				kind: 'jev',
+				kind: 'translation',
 				status: 'running',
-				label: 'Jev 评估分段…',
+				label: '实时翻译中…',
 			},
 		})
 		const summaryBusy = summarizeSystemMonitor({
@@ -497,75 +497,62 @@ describe('sessionState ViewModel reducer', () => {
 			telemetry: telState.telemetry,
 			aiStatus: telState.aiStatus,
 		})
-		assert.equal(summaryBusy.subsystems.jev.label, '评估中')
+		assert.equal(summaryBusy.subsystems.translation.label, '翻译中')
 		assert.equal(summaryBusy.subsystems.helper.status, 'ok')
 		assert.equal(summaryBusy.anyBusy, true)
 
 		telState = reduceLiveWsEvent(telState, {
 			type: 'telemetry_event',
 			entry: {
-				id: 'jev-1',
+				id: 'tr-1',
 				at: '2026-12-09T01:00:01.000Z',
-				kind: 'jev',
-				status: 'wait',
-				label: 'Jev 暂不分段',
+				kind: 'translation',
+				status: 'ok',
+				label: '翻译完成',
 				latencyMs: 185,
 			},
 		})
-		assert.equal(telState.telemetry[0]?.id, 'jev-1')
-		assert.equal(telState.telemetry[0]?.status, 'wait')
+		assert.equal(telState.telemetry[0]?.id, 'tr-1')
+		assert.equal(telState.telemetry[0]?.status, 'ok')
 
-		const summaryWait = summarizeSystemMonitor({
-			meetings: [],
+		const summaryReady = summarizeSystemMonitor({
+			meetings: [
+				{
+					...makeSampleDetail('m-live-tr'),
+					translation: { enabled: true, targetLang: 'zh', scope: 'auto' },
+				},
+			],
 			settings: null,
 			helperReachable: false,
 			daemonError: null,
 			telemetry: telState.telemetry,
 			aiStatus: telState.aiStatus,
 		})
-		assert.equal(summaryWait.subsystems.jev.label, '暂不分段')
-		assert.equal(summaryWait.categoryStats.jev.wait, 1)
+		assert.equal(summaryReady.subsystems.translation.label, '就绪')
+		assert.equal(summaryReady.categoryStats.translation.ok, 1)
 
-		const summarySplit = summarizeSystemMonitor({
+		const summaryErr = summarizeSystemMonitor({
 			meetings: [],
 			settings: null,
 			helperReachable: false,
-			daemonError: null,
+			daemonError: 'offline',
 			telemetry: mergeTelemetryEntries(
 				[],
 				[
 					{
-						id: 'jev-2',
-						at: '2026-12-09T01:01:00.000Z',
-						kind: 'jev',
-						status: 'split',
-						label: 'Jev 确认分段',
+						id: 'tr-err',
+						at: '2026-12-09T01:02:00.000Z',
+						kind: 'translation',
+						status: 'error',
+						label: '翻译失败',
 					},
 				],
 			),
 			aiStatus: telState.aiStatus,
 		})
-		assert.equal(summarySplit.subsystems.jev.label, '已分段')
-
-		const summaryFallback = summarizeSystemMonitor({
-			meetings: [],
-			settings: null,
-			helperReachable: false,
-			daemonError: 'offline',
-			telemetry: [
-				{
-					id: 'jev-3',
-					at: '2026-12-09T01:02:00.000Z',
-					kind: 'jev',
-					status: 'fallback',
-					label: 'Jev 兜底分段',
-				},
-			],
-			aiStatus: telState.aiStatus,
-		})
-		assert.equal(summaryFallback.subsystems.jev.label, '兜底分段')
-		assert.equal(summaryFallback.subsystems.daemon.status, 'error')
-		assert.equal(summaryFallback.hasError, true)
+		assert.equal(summaryErr.subsystems.translation.label, '异常')
+		assert.equal(summaryErr.subsystems.daemon.status, 'error')
+		assert.equal(summaryErr.hasError, true)
 	})
 
 	it('derives live stage model chips with request-active blinking states', () => {
@@ -591,7 +578,6 @@ describe('sessionState ViewModel reducer', () => {
 				apiKeySource: 'env' as const,
 				streamingModel: 'gemini-3.5-transcribe-live',
 				batchModel: 'gemini-3.5-transcribe',
-				segmentationModel: 'typesafe/jev-latest',
 			},
 			audioIntel: {
 				enabled: false,
@@ -606,18 +592,10 @@ describe('sessionState ViewModel reducer', () => {
 			stats: { meetingCount: 0, turnCount: 0 },
 		}
 
-		// Active interim audio + Jev evaluating + translation running
+		// Active interim audio + translation running
 		const busy = deriveLiveStageModels({
 			settings: geminiSettings,
 			telemetry: [
-				{
-					id: 'jev-run',
-					at: '2026-12-09T01:05:00.000Z',
-					kind: 'jev',
-					status: 'running',
-					label: 'Jev 评估分段…',
-					model: 'typesafe/jev-latest',
-				},
 				{
 					id: 'tr-run',
 					at: '2026-12-09T01:04:59.000Z',
@@ -633,22 +611,13 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(busy.stt.model, 'gemini-3.5-transcribe-live')
 		assert.equal(busy.stt.state, 'busy')
-		assert.equal(busy.jev.model, 'typesafe/jev-latest')
-		assert.equal(busy.jev.state, 'busy')
 		assert.equal(busy.translation.model, 'group/coding-fast')
 		assert.equal(busy.translation.state, 'busy')
 
-		// Jev wait / split / fallback / error & STT error / idle
-		const waitState = deriveLiveStageModels({
+		// STT error + translation error
+		const errState = deriveLiveStageModels({
 			settings: geminiSettings,
 			telemetry: [
-				{
-					id: 'jev-wait',
-					at: '2026-12-09T01:06:00.000Z',
-					kind: 'jev',
-					status: 'wait',
-					label: 'Jev 暂不分段',
-				},
 				{
 					id: 'tr-err',
 					at: '2026-12-09T01:05:55.000Z',
@@ -669,20 +638,12 @@ describe('sessionState ViewModel reducer', () => {
 			audioActive: false,
 			translateEnabled: true,
 		})
-		assert.equal(waitState.stt.state, 'error')
-		assert.equal(waitState.jev.state, 'wait')
-		assert.equal(waitState.translation.state, 'error')
+		assert.equal(errState.stt.state, 'error')
+		assert.equal(errState.translation.state, 'error')
 
-		const splitState = deriveLiveStageModels({
+		const mockIdle = deriveLiveStageModels({
 			settings: { ...geminiSettings, stt: { ...geminiSettings.stt, provider: 'mock' } },
 			telemetry: [
-				{
-					id: 'jev-split',
-					at: '2026-12-09T01:07:00.000Z',
-					kind: 'jev',
-					status: 'split',
-					label: 'Jev 确认分段',
-				},
 				{
 					id: 'tr-ok',
 					at: '2026-12-09T01:06:58.000Z',
@@ -696,52 +657,33 @@ describe('sessionState ViewModel reducer', () => {
 			audioActive: false,
 			translateEnabled: false,
 		})
-		assert.equal(splitState.stt.model, 'mock-stt')
-		assert.equal(splitState.stt.state, 'ok')
-		assert.equal(splitState.jev.state, 'ok')
-		assert.equal(splitState.translation.state, 'idle')
+		assert.equal(mockIdle.stt.model, 'mock-stt')
+		assert.equal(mockIdle.stt.state, 'ok')
+		assert.equal(mockIdle.translation.state, 'idle')
 
-		const pausedAndFallback = deriveLiveStageModels({
+		const pausedState = deriveLiveStageModels({
 			settings: null,
-			telemetry: [
-				{
-					id: 'jev-fb',
-					at: '2026-12-09T01:08:00.000Z',
-					kind: 'jev',
-					status: 'fallback',
-					label: 'Jev 兜底分段',
-				},
-			],
+			telemetry: [],
 			paused: true,
 			interimActive: true,
 			audioActive: true,
 			translateEnabled: true,
 		})
-		assert.equal(pausedAndFallback.stt.model, 'gemini-3.5-transcribe-live')
-		assert.equal(pausedAndFallback.stt.state, 'idle')
-		assert.equal(pausedAndFallback.jev.state, 'idle')
-		assert.equal(pausedAndFallback.translation.state, 'idle')
+		assert.equal(pausedState.stt.model, 'gemini-3.5-transcribe-live')
+		assert.equal(pausedState.stt.state, 'idle')
+		assert.equal(pausedState.translation.state, 'idle')
 
-		const fallbackActive = deriveLiveStageModels({
+		const activeDefault = deriveLiveStageModels({
 			settings: null,
-			telemetry: [
-				{
-					id: 'jev-fb',
-					at: '2026-12-09T01:08:00.000Z',
-					kind: 'jev',
-					status: 'fallback',
-					label: 'Jev 兜底分段',
-				},
-			],
+			telemetry: [],
 			paused: false,
 			interimActive: false,
 			audioActive: true,
 			translateEnabled: true,
 		})
-		assert.equal(fallbackActive.stt.state, 'busy')
-		assert.equal(fallbackActive.jev.state, 'error')
-		assert.equal(fallbackActive.translation.state, 'ok')
-		assert.equal(fallbackActive.diarization, undefined)
+		assert.equal(activeDefault.stt.state, 'busy')
+		assert.equal(activeDefault.translation.state, 'ok')
+		assert.equal(activeDefault.diarization, undefined)
 
 		// Audio-Intel enabled: diarization chip + monitor subsystem states
 		const enabledSettings = {

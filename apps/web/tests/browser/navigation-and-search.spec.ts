@@ -31,8 +31,8 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await expect(dockTrigger).toBeVisible()
 		await dockTrigger.click()
 		await expect(page.getByText('系统与 AI 实时监控')).toBeVisible()
-		await expect(page.getByRole('button', { name: 'Jev' })).toBeVisible()
-		await page.getByRole('button', { name: 'Jev' }).click()
+		await expect(page.getByRole('button', { name: '翻译' })).toBeVisible()
+		await page.getByRole('button', { name: '翻译' }).click()
 		await expect(page.getByText(/暂无该分类的 AI 请求记录/)).toBeVisible()
 		await page.keyboard.press('Escape')
 
