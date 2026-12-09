@@ -627,10 +627,17 @@ export function summarizeSystemMonitor(input: {
 			(input.audioIntelHealth.diarization.vramMb || 0) +
 				(input.audioIntelHealth.audioJev.vramMb || 0),
 		)
+		const vramLabel =
+			totalVram >= 1024
+				? `${(totalVram / 1024).toFixed(1)}GB`
+				: totalVram > 0
+					? `${totalVram}MB`
+					: input.audioIntelHealth.profile
+		const audioJevBusy = categoryStats.audio_jev.running > 0
 		audioIntelNode = {
 			status: diarError ? 'error' : diarRunning ? 'busy' : 'ok',
-			label: diarError ? '异常' : diarRunning ? '分离中' : '就绪',
-			meta: totalVram > 0 ? `${totalVram}MB` : input.audioIntelHealth.profile,
+			label: diarError ? '异常' : audioJevBusy ? '语调分析' : diarRunning ? '分离中' : '就绪',
+			meta: vramLabel,
 		}
 	} else if (input.audioIntelHealth) {
 		audioIntelNode = { status: 'error', label: '未连接', meta: ':57068' }

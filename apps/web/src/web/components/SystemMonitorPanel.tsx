@@ -76,7 +76,10 @@ function healthDotClass(status: SubsystemHealth): string {
 	}
 }
 
-function statusBadgeMeta(status: AiTelemetryStatus): {
+function statusBadgeMeta(
+	status: AiTelemetryStatus,
+	kind?: AiTelemetryKind,
+): {
 	tone: 'neutral' | 'info' | 'success' | 'warning' | 'danger'
 	text: string
 } {
@@ -88,7 +91,9 @@ function statusBadgeMeta(status: AiTelemetryStatus): {
 		case 'split':
 			return { tone: 'success', text: '确认分段' }
 		case 'fallback':
-			return { tone: 'danger', text: '兜底分段' }
+			return kind === 'audio_jev'
+				? { tone: 'danger', text: '冲突预警' }
+				: { tone: 'danger', text: '兜底分段' }
 		case 'error':
 			return { tone: 'danger', text: '异常' }
 		default:
@@ -412,7 +417,7 @@ export function SystemMonitorPanel({
 							) : (
 								filteredEntries.map((entry) => {
 									const CategoryIcon = CATEGORY_META[entry.kind].icon
-									const badge = statusBadgeMeta(entry.status)
+									const badge = statusBadgeMeta(entry.status, entry.kind)
 									return (
 										<div key={entry.id} className="roso-monitor-row">
 											<div className="flex items-center justify-between gap-2">

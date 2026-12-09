@@ -1,4 +1,13 @@
-import { Button, Input, Separator, Text } from '@nocoo/basalt'
+import {
+	Badge,
+	Button,
+	Input,
+	Separator,
+	Text,
+	Tooltip,
+	TooltipContent,
+	TooltipTrigger,
+} from '@nocoo/basalt'
 import {
 	Select,
 	SelectContent,
@@ -10,7 +19,13 @@ import { TAG_COLORS as BASALT_TAG_COLORS } from '@nocoo/basalt/components/tag-ba
 import { Toggle } from '@nocoo/basalt/components/toggle'
 import { ArrowUp, Check, Plus, X } from '@nocoo/basalt/icons'
 import { useEffect, useRef, useState } from 'react'
-import type { AudioTrack, MeetingSeries, WorkspaceTag } from '../../shared/types.ts'
+import type {
+	AudioTrack,
+	MeetingSeries,
+	TurnEmotion,
+	TurnParalinguistics,
+	WorkspaceTag,
+} from '../../shared/types.ts'
 
 const NONE_SERIES = '__none__'
 
@@ -180,7 +195,59 @@ export function TagPicker({
 
 export function speakerTone(track: AudioTrack, speaker: string): 'me' | 'remote-a' | 'remote-b' {
 	if (track === 'mic') return 'me'
+	const match = speaker.match(/-(\d+)/)
+	if (match?.[1]) {
+		return Number.parseInt(match[1], 10) % 2 === 0 ? 'remote-b' : 'remote-a'
+	}
 	return speaker.includes('2') ? 'remote-b' : 'remote-a'
+}
+
+const EMOTION_BADGE_META: Record<
+	TurnEmotion,
+	{ label: string; tone: 'neutral' | 'success' | 'warning' | 'danger' }
+> = {
+	calm: { label: '平静', tone: 'neutral' },
+	happy: { label: '愉悦', tone: 'success' },
+	anxious: { label: '紧张', tone: 'warning' },
+	angry: { label: '急躁', tone: 'danger' },
+}
+
+export function ParalinguisticBadge({
+	paralinguistics,
+}: {
+	paralinguistics?: TurnParalinguistics
+}) {
+	if (!paralinguistics) return null
+	const base = EMOTION_BADGE_META[paralinguistics.emotion] ?? EMOTION_BADGE_META.calm
+	const isConflict = paralinguistics.conflictScore >= 0.65
+	const tone = isConflict ? 'danger' : base.tone
+	const label = isConflict
+		? paralinguistics.emotion === 'angry'
+			? '急躁 · 冲突'
+			: `${base.label} · 冲突`
+		: base.label
+	const confPct = Math.round(paralinguistics.emotionConfidence * 100)
+	const conflictPct = Math.round(paralinguistics.conflictScore * 100)
+	const tip = [
+		`情绪：${base.label} (${confPct}%)`,
+		`冲突倾向：${conflictPct}%`,
+		paralinguistics.language ? `语种：${paralinguistics.language}` : null,
+	]
+		.filter(Boolean)
+		.join(' · ')
+
+	return (
+		<Tooltip>
+			<TooltipTrigger asChild>
+				<span className="inline-flex">
+					<Badge tone={tone} variant="soft" data-testid="turn-emotion-badge">
+						{label}
+					</Badge>
+				</span>
+			</TooltipTrigger>
+			<TooltipContent>{tip}</TooltipContent>
+		</Tooltip>
+	)
 }
 
 /**

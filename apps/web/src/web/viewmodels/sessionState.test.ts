@@ -946,5 +946,29 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(monDiarErr.subsystems.audioIntel.status, 'error')
 		assert.equal(monDiarErr.hasError, true)
+
+		const monAudioJevBusy = summarizeSystemMonitor({
+			meetings: [],
+			settings: enabledSettings,
+			helperReachable: true,
+			audioIntelHealth: {
+				...reachableHealth,
+				audioJev: { ...reachableHealth.audioJev, ready: true, loaded: true, vramMb: 20_358.9 },
+			},
+			daemonError: null,
+			telemetry: [
+				{
+					id: 'aj-1',
+					at: '2026-12-09T01:12:00.000Z',
+					kind: 'audio_jev',
+					status: 'running',
+					label: 'Audio-Jev 语调分析…',
+				},
+			],
+			aiStatus: createInitialSessionState().aiStatus,
+		})
+		assert.equal(monAudioJevBusy.subsystems.audioIntel.status, 'busy')
+		assert.equal(monAudioJevBusy.subsystems.audioIntel.label, '语调分析')
+		assert.equal(monAudioJevBusy.subsystems.audioIntel.meta, '20.0GB')
 	})
 })

@@ -55,6 +55,7 @@ import type {
 import {
 	AudioLevelMeter,
 	NoteComposer,
+	ParalinguisticBadge,
 	speakerTone,
 	useSelectionComposer,
 } from '../components/ui.tsx'
@@ -791,6 +792,7 @@ function TranscriptList({
 						>
 							<header className="roso-turn-head">
 								<span className="roso-speaker">{turn.speaker}</span>
+								<ParalinguisticBadge paralinguistics={turn.paralinguistics} />
 								{turn.overlap ? (
 									<Badge tone="warning" variant="soft">
 										重叠插话

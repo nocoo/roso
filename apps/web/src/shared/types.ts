@@ -72,6 +72,19 @@ export interface TranslationSettings {
 	scope: 'remote' | 'all' | 'auto'
 }
 
+export type TurnEmotion = 'calm' | 'angry' | 'happy' | 'anxious'
+
+export interface TurnParalinguistics {
+	emotion: TurnEmotion
+	emotionLabel: string
+	emotionConfidence: number
+	conflictScore: number
+	language?: string
+	languageConfidence?: number
+	latencyMs?: number
+	model?: string
+}
+
 export interface TranscriptTurn {
 	id: string
 	at: string
@@ -86,6 +99,7 @@ export interface TranscriptTurn {
 	final: boolean
 	refined?: boolean
 	overlap?: boolean
+	paralinguistics?: TurnParalinguistics
 }
 
 export interface ActionItem {

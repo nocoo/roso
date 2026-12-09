@@ -4,7 +4,14 @@ import argparse
 import os
 import uvicorn
 
-from .engines import DiarizationEngine, MockDiarizationEngine, NemotronDiarizationEngine
+from .engines import (
+	AudioJevAnalyzer,
+	AudioJevEngine,
+	DiarizationEngine,
+	MockAudioJevEngine,
+	MockDiarizationEngine,
+	NemotronDiarizationEngine,
+)
 from .server import create_app
 
 
@@ -36,15 +43,22 @@ def main() -> None:
 	args = parser.parse_args()
 
 	engine: DiarizationEngine
-	if args.mock or os.environ.get("ROSO_AUDIO_INTEL_MOCK") == "1":
+	jev_engine: AudioJevAnalyzer | None = None
+	use_mock = args.mock or os.environ.get("ROSO_AUDIO_INTEL_MOCK") == "1"
+	if use_mock:
 		engine = MockDiarizationEngine()
+		if args.profile in ("lite", "full"):
+			jev_engine = MockAudioJevEngine(model_id=args.audio_jev_model)
 	else:
 		nemotron = NemotronDiarizationEngine(model_id=args.diarization_model)
 		nemotron.load()
 		engine = nemotron
+		if args.profile in ("lite", "full"):
+			jev_engine = AudioJevEngine(model_id=args.audio_jev_model)
 
 	app = create_app(
 		engine=engine,
+		jev_engine=jev_engine,
 		profile=args.profile,
 		audio_jev_model=args.audio_jev_model,
 		idle_unload_sec=args.idle_unload_sec,

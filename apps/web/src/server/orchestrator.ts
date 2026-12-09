@@ -14,6 +14,8 @@ import type {
 	TimelineNode,
 	TranscriptTurn,
 	TranslationSettings,
+	TurnEmotion,
+	TurnParalinguistics,
 	UserAnnotation,
 	WorkspaceBlock,
 	WorkspaceDocument,
@@ -863,14 +865,14 @@ export function selectDeltaTurnsForPrompt(
 		lines.push('--- earlier unrefined turns ---')
 		for (const t of olderUnrefined) {
 			unrefinedCount += 1
-			lines.push(`[needs-refine | ${t.id} | ${t.at} | ${t.speaker}] ${t.text}`)
+			lines.push(formatTurnLineForPrompt(t, 'needs-refine | '))
 		}
 	}
 
 	if (overlapTurns.length > 0) {
 		lines.push('--- prior context (overlap, already processed) ---')
 		for (const t of overlapTurns) {
-			lines.push(`[context | ${t.id} | ${t.at} | ${t.speaker}] ${t.text}`)
+			lines.push(formatTurnLineForPrompt(t, 'context | '))
 		}
 	}
 
@@ -884,7 +886,7 @@ export function selectDeltaTurnsForPrompt(
 			const needsRefine = t.final && !t.refined && t.text.trim().length >= 36
 			if (needsRefine) unrefinedCount += 1
 			const tag = needsRefine ? 'needs-refine | ' : ''
-			lines.push(`[${tag}${t.id} | ${t.at} | ${t.speaker}] ${t.text}`)
+			lines.push(formatTurnLineForPrompt(t, tag))
 		}
 	} else {
 		lines.push('(no new turns since last cursor)')
@@ -904,6 +906,33 @@ export function selectDeltaTurnsForPrompt(
 	}
 }
 
+function formatTurnSignalMeta(turn: TranscriptTurn): string {
+	const parts: string[] = []
+	if (turn.overlap) parts.push('overlap')
+	const p = turn.paralinguistics
+	if (p) {
+		const pct = Math.round(p.emotionConfidence * 100)
+		if (p.emotion !== 'calm' || p.conflictScore >= 0.55) {
+			parts.push(`tone=${p.emotion}(${pct}%)`)
+		}
+		if (p.conflictScore >= 0.55) {
+			parts.push(`conflict=${p.conflictScore.toFixed(2)}`)
+		}
+	}
+	return parts.length > 0 ? ` | ${parts.join(' ')}` : ''
+}
+
+const EMOTION_ZH_LABELS: Record<TurnEmotion, string> = {
+	calm: '平静',
+	angry: '急躁',
+	happy: '愉悦',
+	anxious: '紧张',
+}
+
+export function formatTurnLineForPrompt(turn: TranscriptTurn, prefix = ''): string {
+	return `[${prefix}${turn.id} | ${turn.at} | ${turn.speaker}${formatTurnSignalMeta(turn)}] ${turn.text}`
+}
+
 export function formatMsClock(ms: number): string {
 	const totalSec = Math.max(0, Math.floor(ms / 1000))
 	const mins = Math.floor(totalSec / 60)
@@ -914,7 +943,7 @@ export function formatMsClock(ms: number): string {
 export function compactTurnsForPrompt(turns: readonly TranscriptTurn[], maxRecent = 80): string {
 	if (turns.length === 0) return '(no committed turns yet)'
 	if (turns.length <= 120) {
-		return turns.map((t) => `[${t.id} | ${t.at} | ${t.speaker}] ${t.text}`).join('\n')
+		return turns.map((t) => formatTurnLineForPrompt(t)).join('\n')
 	}
 
 	const splitIdx = Math.max(0, turns.length - maxRecent)
@@ -936,7 +965,7 @@ export function compactTurnsForPrompt(turns: readonly TranscriptTurn[], maxRecen
 		)
 	}
 
-	const recentLines = recent.map((t) => `[${t.id} | ${t.at} | ${t.speaker}] ${t.text}`)
+	const recentLines = recent.map((t) => formatTurnLineForPrompt(t))
 	return [...digestLines, '--- recent verbatim turns ---', ...recentLines].join('\n')
 }
 
@@ -1004,6 +1033,23 @@ interface ActiveSession {
 	diarSegments: DiarizationSegment[]
 	activeDiarizedSpeaker: string | null
 	hasLiveDiarization: boolean
+	diarReconnectAttempts: number
+}
+
+interface ParalinguisticJob {
+	turnId: string
+	wavPath: string
+	startMs: number
+	endMs: number
+	track: AudioTrack
+	speaker: string
+	generation: number
+}
+
+interface ParalinguisticLane {
+	generation: number
+	active: number
+	pending: ParalinguisticJob[]
 }
 
 interface AiQueueState {
@@ -1035,8 +1081,17 @@ export interface OrchestratorOptions {
 		meetingId: string
 		track: AudioTrack
 		prefix: string
+		restart?: boolean
 		onEvent: (event: DiarizationEvent) => void
+		onClose?: (info: { code: number; intentional: boolean }) => void
 	}) => Promise<DiarizationStreamClient | null>
+	analyzeTurnParalinguistics?: (input: {
+		wavPath: string
+		startMs: number
+		endMs: number
+		track: AudioTrack
+		speaker: string
+	}) => Promise<TurnParalinguistics | null>
 	getReasoningEffort?: () => ReasoningEffort
 	getTranslationReasoningEffort?: () => ReasoningEffort
 	translationConcurrency?: number
@@ -1053,6 +1108,7 @@ export class MeetingOrchestrator {
 	private readonly getLlm: () => LlmProvider
 	private readonly getTranslationLlm: () => LlmProvider
 	private readonly getDiarizationClient?: OrchestratorOptions['getDiarizationClient']
+	private readonly analyzeTurnParalinguistics?: OrchestratorOptions['analyzeTurnParalinguistics']
 	private readonly getEffort: () => ReasoningEffort
 	private readonly getTranslationEffort: () => ReasoningEffort
 	private readonly translationConcurrency: number
@@ -1064,6 +1120,7 @@ export class MeetingOrchestrator {
 	private readonly sessions = new Map<string, ActiveSession>()
 	private readonly queues = new Map<string, AiQueueState>()
 	private readonly translationLanes = new Map<string, TranslationLane>()
+	private readonly paralinguisticLanes = new Map<string, ParalinguisticLane>()
 	private readonly finalizing = new Map<string, Promise<void>>()
 	private readonly discarded = new Set<string>()
 	private telemetrySeq = 0
@@ -1074,6 +1131,7 @@ export class MeetingOrchestrator {
 		this.getLlm = options.getLlmProvider
 		this.getTranslationLlm = options.getTranslationLlmProvider ?? options.getLlmProvider
 		this.getDiarizationClient = options.getDiarizationClient
+		this.analyzeTurnParalinguistics = options.analyzeTurnParalinguistics
 		this.getEffort = options.getReasoningEffort ?? (() => 'medium')
 		this.getTranslationEffort = options.getTranslationReasoningEffort ?? (() => 'low')
 		this.translationConcurrency = Math.max(1, options.translationConcurrency ?? 3)
@@ -1231,6 +1289,7 @@ export class MeetingOrchestrator {
 			diarSegments: [],
 			activeDiarizedSpeaker: null,
 			hasLiveDiarization: false,
+			diarReconnectAttempts: 0,
 		}
 		this.sessions.set(meetingId, session)
 
@@ -1293,6 +1352,7 @@ export class MeetingOrchestrator {
 	private async attachDiarizerIfAvailable(
 		session: ActiveSession,
 		mode: 'dual' | 'mic',
+		restart = false,
 	): Promise<void> {
 		if (!this.getDiarizationClient) return
 		const prefix = mode === 'dual' ? '远端' : '参会者'
@@ -1301,25 +1361,69 @@ export class MeetingOrchestrator {
 				meetingId: session.meetingId,
 				track: session.diarTrack,
 				prefix,
+				restart,
 				onEvent: (ev) => this.handleDiarizationEvent(session, ev),
+				onClose: (info) => this.handleDiarizerClose(session, mode, info),
 			})
 			if (!client) return
 			session.diarizer = client
 			this.emitTelemetry({
 				kind: 'diarization',
 				status: 'ok',
-				label: 'Nemotron 分离已连接',
-				detail: `${session.diarTrack} · Ultra-RT`,
+				label: restart ? 'Nemotron 分离已重连' : 'Nemotron 分离已连接',
+				detail: `${session.diarTrack} · Very-Low RT`,
 				model: 'nemotron-3-8bit',
 				meetingId: session.meetingId,
 			})
-		} catch {
+		} catch (err) {
 			session.diarizer = null
+			this.emitTelemetry({
+				kind: 'diarization',
+				status: 'error',
+				label: 'Nemotron 分离未连接',
+				detail: err instanceof Error ? err.message : undefined,
+				model: 'nemotron-3-8bit',
+				meetingId: session.meetingId,
+			})
 		}
+	}
+
+	private handleDiarizerClose(
+		session: ActiveSession,
+		mode: 'dual' | 'mic',
+		info: { code: number; intentional: boolean },
+	): void {
+		if (info.intentional || session.paused || this.discarded.has(session.meetingId)) return
+		if (this.sessions.get(session.meetingId) !== session) return
+		session.diarizer = null
+		const willRetry = session.diarReconnectAttempts < 2
+		this.emitTelemetry({
+			kind: 'diarization',
+			status: 'error',
+			label: willRetry ? 'Nemotron 分离断连 · 重连中' : 'Nemotron 分离断连',
+			detail: `WS ${info.code}`,
+			model: 'nemotron-3-8bit',
+			meetingId: session.meetingId,
+		})
+		if (!willRetry) return
+		session.diarReconnectAttempts += 1
+		void this.attachDiarizerIfAvailable(session, mode, true)
 	}
 
 	private handleDiarizationEvent(session: ActiveSession, ev: DiarizationEvent): void {
 		if (this.discarded.has(session.meetingId)) return
+
+		if (ev.type === 'error') {
+			this.emitTelemetry({
+				kind: 'diarization',
+				status: 'error',
+				label: 'Nemotron 推理异常',
+				detail: ev.message.slice(0, 120),
+				model: 'nemotron-3-8bit',
+				meetingId: session.meetingId,
+			})
+			return
+		}
 
 		if (ev.type === 'speaker_active') {
 			session.activeDiarizedSpeaker = ev.globalSpeaker
@@ -1329,15 +1433,25 @@ export class MeetingOrchestrator {
 
 		if (ev.type === 'diar_segment') {
 			session.hasLiveDiarization = true
-			session.diarSegments.push({
-				startMs: ev.startMs,
-				endMs: ev.endMs,
-				localSpeaker: ev.localSpeaker,
-				globalSpeaker: ev.globalSpeaker,
-				overlap: ev.overlap,
-			})
-			if (session.diarSegments.length > 200) {
-				session.diarSegments.splice(0, session.diarSegments.length - 200)
+			const prev = session.diarSegments[session.diarSegments.length - 1]
+			if (
+				prev &&
+				prev.globalSpeaker === ev.globalSpeaker &&
+				prev.overlap === ev.overlap &&
+				ev.startMs - prev.endMs <= 300
+			) {
+				prev.endMs = Math.max(prev.endMs, ev.endMs)
+			} else {
+				session.diarSegments.push({
+					startMs: ev.startMs,
+					endMs: ev.endMs,
+					localSpeaker: ev.localSpeaker,
+					globalSpeaker: ev.globalSpeaker,
+					overlap: ev.overlap,
+				})
+				if (session.diarSegments.length > 200) {
+					session.diarSegments.splice(0, session.diarSegments.length - 200)
+				}
 			}
 			return
 		}
@@ -1575,6 +1689,10 @@ export class MeetingOrchestrator {
 		if (detail && shouldTranslateText(turn.text, turn.track, detail.translation)) {
 			this.enqueueTranslation(session.meetingId, turn, detail.translation)
 		}
+		if (detail && this.analyzeTurnParalinguistics && turn.endMs - turn.startMs >= 1600) {
+			const wavPath = this.vault.audioPath(detail.dirName, turn.track)
+			this.enqueueParalinguistics(session.meetingId, turn, wavPath)
+		}
 
 		session.dirtyTurnsSinceTick += 1
 		if (
@@ -1692,6 +1810,119 @@ export class MeetingOrchestrator {
 				meetingId,
 			})
 			// Non-fatal translation error leaves source utterance intact
+		}
+	}
+
+	private getOrCreateParalinguisticLane(meetingId: string): ParalinguisticLane {
+		let lane = this.paralinguisticLanes.get(meetingId)
+		if (!lane) {
+			lane = { generation: 0, active: 0, pending: [] }
+			this.paralinguisticLanes.set(meetingId, lane)
+		}
+		return lane
+	}
+
+	private enqueueParalinguistics(meetingId: string, turn: TranscriptTurn, wavPath: string): void {
+		const lane = this.getOrCreateParalinguisticLane(meetingId)
+		const job: ParalinguisticJob = {
+			turnId: turn.id,
+			wavPath,
+			startMs: turn.startMs,
+			endMs: turn.endMs,
+			track: turn.track,
+			speaker: turn.speaker,
+			generation: lane.generation,
+		}
+		// Keep queue bounded so bursts never fall far behind live audio
+		if (lane.pending.length >= 16) {
+			lane.pending.shift()
+		}
+		lane.pending.push(job)
+		this.pumpParalinguisticLane(meetingId, lane)
+	}
+
+	private pumpParalinguisticLane(meetingId: string, lane: ParalinguisticLane): void {
+		if (lane.active >= 1) return
+		const job = lane.pending.shift()
+		if (!job) return
+		lane.active += 1
+		void this.runParalinguisticJob(meetingId, lane, job).finally(() => {
+			lane.active -= 1
+			this.pumpParalinguisticLane(meetingId, lane)
+		})
+	}
+
+	private async runParalinguisticJob(
+		meetingId: string,
+		lane: ParalinguisticLane,
+		job: ParalinguisticJob,
+	): Promise<void> {
+		const analyzer = this.analyzeTurnParalinguistics
+		if (!analyzer || !existsSync(job.wavPath)) return
+		const telemetryId = this.emitTelemetry({
+			kind: 'audio_jev',
+			status: 'running',
+			label: 'Audio-Jev 语调分析…',
+			detail: job.speaker,
+			model: 'qwen-audio-3.1-jev',
+			meetingId,
+		})
+		const t0 = performance.now()
+		try {
+			const para = await analyzer({
+				wavPath: job.wavPath,
+				startMs: job.startMs,
+				endMs: job.endMs,
+				track: job.track,
+				speaker: job.speaker,
+			})
+			if (!para) {
+				this.emitTelemetry({
+					id: telemetryId,
+					kind: 'audio_jev',
+					status: 'ok',
+					label: 'Audio-Jev 已跳过',
+					detail: job.speaker,
+					latencyMs: Math.round(performance.now() - t0),
+					model: 'qwen-audio-3.1-jev',
+					meetingId,
+				})
+				return
+			}
+			const emoZh = EMOTION_ZH_LABELS[para.emotion] ?? para.emotionLabel
+			const confPct = Math.round(para.emotionConfidence * 100)
+			const conflictPct = Math.round(para.conflictScore * 100)
+			const isConflict = para.conflictScore >= 0.65
+			const langPart = para.language ? ` · ${para.language}` : ''
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'audio_jev',
+				status: isConflict ? 'fallback' : 'ok',
+				label: isConflict ? '语气冲突预警' : '语调情绪已标注',
+				detail: isConflict
+					? `${job.speaker} · ${emoZh} ${confPct}% · 冲突 ${conflictPct}%`
+					: `${job.speaker} · ${emoZh} ${confPct}%${langPart}`,
+				latencyMs: para.latencyMs ?? Math.round(performance.now() - t0),
+				model: para.model || 'qwen-audio-3.1-jev',
+				meetingId,
+			})
+			if (this.discarded.has(meetingId) || lane.generation !== job.generation) return
+			const latestTurn = this.vault.getMeeting(meetingId)?.turns.find((t) => t.id === job.turnId)
+			if (!latestTurn) return
+			const updated: TranscriptTurn = { ...latestTurn, paralinguistics: para }
+			this.vault.appendOrUpdateTurn(meetingId, updated)
+			this.emit({ type: 'transcript_committed', meetingId, turn: updated })
+		} catch (err) {
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'audio_jev',
+				status: 'error',
+				label: 'Audio-Jev 分析失败',
+				detail: err instanceof Error ? err.message.slice(0, 120) : undefined,
+				latencyMs: Math.round(performance.now() - t0),
+				model: 'qwen-audio-3.1-jev',
+				meetingId,
+			})
 		}
 	}
 
@@ -1889,6 +2120,11 @@ export class MeetingOrchestrator {
 			lane.generation += 1
 			lane.pending.length = 0
 		}
+		const pLane = this.paralinguisticLanes.get(meetingId)
+		if (pLane) {
+			pLane.generation += 1
+			pLane.pending.length = 0
+		}
 
 		const session = this.sessions.get(meetingId)
 		if (session) {
@@ -1925,6 +2161,11 @@ export class MeetingOrchestrator {
 		if (lane) {
 			lane.generation += 1
 			lane.pending.length = 0
+		}
+		const pLane = this.paralinguisticLanes.get(meetingId)
+		if (pLane) {
+			pLane.generation += 1
+			pLane.pending.length = 0
 		}
 
 		this.vault.deleteMeeting(meetingId)

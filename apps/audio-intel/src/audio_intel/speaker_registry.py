@@ -38,9 +38,12 @@ def _l2_normalize(vec: np.ndarray) -> np.ndarray | None:
 class GlobalSpeakerRegistry:
 	"""Maps ephemeral local diarization slot IDs to stable session-long speaker labels.
 
-	Uses dual raw + session-centered multi-prototype cosine similarity so that:
-	1. Dramatic vocal shifts (e.g. calm <-> shouting) stay attached to the same global speaker.
-	2. Local Nemotron streaming state can safely reset after ~45m or 8 slots without losing IDs.
+	Respects Nemotron's active neural slot separation within a single streaming window:
+	- Active slots mapped inside the same window are only merged at very high raw +
+	  session-centered similarity (>= 2 speakers established), preventing anisotropic
+	  Conformer encoder embeddings from collapsing distinct speakers into 远端-1.
+	- After a local state reset (45-min recycle), unmapped global speakers are
+	  re-associated using standard dual raw + centered cosine matching.
 	"""
 
 	def __init__(
@@ -49,6 +52,8 @@ class GlobalSpeakerRegistry:
 		raw_threshold: float = 0.89,
 		single_speaker_raw_threshold: float = 0.92,
 		centered_threshold: float = 0.35,
+		in_window_raw_threshold: float = 0.965,
+		in_window_centered_threshold: float = 0.72,
 		min_frames: int = 12,
 		max_prototypes: int = 4,
 	) -> None:
@@ -56,6 +61,8 @@ class GlobalSpeakerRegistry:
 		self.raw_threshold = raw_threshold
 		self.single_speaker_raw_threshold = single_speaker_raw_threshold
 		self.centered_threshold = centered_threshold
+		self.in_window_raw_threshold = in_window_raw_threshold
+		self.in_window_centered_threshold = in_window_centered_threshold
 		self.min_frames = min_frames
 		self.max_prototypes = max(1, max_prototypes)
 		self._next_seq = 1
@@ -98,6 +105,7 @@ class GlobalSpeakerRegistry:
 		if not populated:
 			return None, -1.0
 
+		active_global_ids = set(self._local_to_global.values())
 		all_populated = [rec for rec in self._records.values() if rec.prototypes]
 		use_centered = len(all_populated) >= 2
 		session_mean = (
@@ -107,8 +115,13 @@ class GlobalSpeakerRegistry:
 		best_rec: _SpeakerRecord | None = None
 		best_score = -1.0
 		for rec in populated:
+			is_active_in_window = rec.global_id in active_global_ids
 			raw_cos = max(float(np.dot(emb, proto)) for proto in rec.prototypes)
 			if not use_centered:
+				# Never collapse a second distinct local slot into the only active speaker
+				# before a second speaker exists to center the Conformer embedding space.
+				if is_active_in_window:
+					continue
 				if raw_cos >= self.single_speaker_raw_threshold and raw_cos > best_score:
 					best_rec = rec
 					best_score = raw_cos
@@ -131,7 +144,11 @@ class GlobalSpeakerRegistry:
 				if score > centered_cos:
 					centered_cos = score
 
-			if raw_cos >= self.raw_threshold and centered_cos >= self.centered_threshold:
+			req_raw = self.in_window_raw_threshold if is_active_in_window else self.raw_threshold
+			req_centered = (
+				self.in_window_centered_threshold if is_active_in_window else self.centered_threshold
+			)
+			if raw_cos >= req_raw and centered_cos >= req_centered:
 				if raw_cos > best_score:
 					best_rec = rec
 					best_score = raw_cos

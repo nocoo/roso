@@ -130,8 +130,11 @@ export function serializeTranscriptToMarkdown(
 			lines.push('')
 			lines.push(`> 译：${turn.translation.trim()}`)
 		}
+		const paraMeta = turn.paralinguistics
+			? ` emotion=${turn.paralinguistics.emotion} conflict=${turn.paralinguistics.conflictScore.toFixed(2)}`
+			: ''
 		lines.push(
-			`<!-- roso:turn id=${turn.id} track=${turn.track} startMs=${turn.startMs} endMs=${turn.endMs} -->`,
+			`<!-- roso:turn id=${turn.id} track=${turn.track} startMs=${turn.startMs} endMs=${turn.endMs}${paraMeta} -->`,
 		)
 		lines.push('')
 	}

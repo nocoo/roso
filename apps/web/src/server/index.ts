@@ -1,5 +1,6 @@
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { homedir } from 'node:os'
 import { basename, extname, join, normalize, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { WebSocket, WebSocketServer } from 'ws'
@@ -15,7 +16,11 @@ import {
 	type TagColor,
 } from '../shared/types.ts'
 import { AppSettingsStore, type UpdateAppSettingsInput } from './appSettings.ts'
-import { AudioIntelSidecarManager, connectDiarizationStream } from './audioIntel.ts'
+import {
+	AudioIntelSidecarManager,
+	analyzeTurnAudio,
+	connectDiarizationStream,
+} from './audioIntel.ts'
 import { MeetingOrchestrator } from './orchestrator.ts'
 import { PluginHost, resolveSafeArtifactPath } from './pluginHost.ts'
 import {
@@ -282,6 +287,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		options.audioIntelManager ??
 		new AudioIntelSidecarManager({
 			autoSpawn: options.autoSpawnAudioIntel ?? (!useMockEnv && !options.sttProvider),
+			logFilePath: options.useGlobalAppDb ? join(homedir(), '.roso', 'audio-intel.log') : undefined,
 		})
 	void audioIntelManager.syncWithSettings(settings.get().audioIntel)
 
@@ -415,10 +421,12 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			getSttProvider,
 			getLlmProvider,
 			getTranslationLlmProvider,
-			getDiarizationClient: async ({ meetingId, track, prefix, onEvent }) => {
+			getDiarizationClient: async ({ meetingId, track, prefix, restart, onEvent, onClose }) => {
 				const cfg = settings.get().audioIntel
 				if (!cfg.enabled || cfg.profile === 'off') return null
-				const health = await audioIntelManager.syncWithSettings(cfg)
+				const health = restart
+					? await audioIntelManager.restartSidecar(cfg)
+					: await audioIntelManager.syncWithSettings(cfg)
 				if (!health.reachable) return null
 				return connectDiarizationStream({
 					sidecarUrl: cfg.sidecarUrl,
@@ -426,6 +434,20 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					track,
 					prefix,
 					onEvent,
+					onClose,
+				})
+			},
+			analyzeTurnParalinguistics: async ({ wavPath, startMs, endMs }) => {
+				const cfg = settings.get().audioIntel
+				if (!cfg.enabled || (cfg.profile !== 'lite' && cfg.profile !== 'full')) return null
+				const health = await audioIntelManager.checkHealth(cfg)
+				if (!health.reachable || !health.audioJev.ready) return null
+				return analyzeTurnAudio({
+					sidecarUrl: cfg.sidecarUrl,
+					wavPath,
+					startMs,
+					endMs,
+					profile: cfg.profile,
 				})
 			},
 			getReasoningEffort: () => settings.get().llm.reasoningEffort,
@@ -520,7 +542,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 						ok: health.reachable,
 						latencyMs,
 						message: health.reachable
-							? `Audio-Intel 就绪 (${health.profile} · ${health.diarization.vramMb} MB)`
+							? `Audio-Intel 就绪 (${health.profile} · Nemotron ${health.diarization.vramMb} MB${health.audioJev.ready ? ' · Audio-Jev 就绪' : ''})`
 							: health.error || 'Audio-Intel Sidecar 未运行',
 						health,
 					})
@@ -1002,4 +1024,12 @@ if (isEntrypoint) {
 	daemon.server.listen(port, host, () => {
 		console.log(`roso daemon listening on http://${host}:${port} (vault: ${daemon.vault.rootDir})`)
 	})
+	let shuttingDown = false
+	const handleSignal = () => {
+		if (shuttingDown) return
+		shuttingDown = true
+		void daemon.close().finally(() => process.exit(0))
+	}
+	process.on('SIGINT', handleSignal)
+	process.on('SIGTERM', handleSignal)
 }

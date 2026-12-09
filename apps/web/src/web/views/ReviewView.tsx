@@ -50,6 +50,7 @@ import type {
 import { PluginResultsList, PluginRunModal } from '../components/PluginWidgets.tsx'
 import {
 	NoteComposer,
+	ParalinguisticBadge,
 	SeriesPicker,
 	speakerTone,
 	TagPicker,
@@ -489,6 +490,7 @@ export function ReviewView({
 										>
 											<header className="roso-turn-head">
 												<span className="roso-speaker">{turn.speaker}</span>
+												<ParalinguisticBadge paralinguistics={turn.paralinguistics} />
 												{turn.overlap ? (
 													<Badge tone="warning" variant="soft">
 														重叠插话

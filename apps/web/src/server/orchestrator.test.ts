@@ -33,6 +33,7 @@ import {
 	MockLlmProvider,
 	MockSttProvider,
 	type SttProvider,
+	type SttTranscriptEvent,
 } from './providers.ts'
 import { WorkspaceVault } from './vault.ts'
 import { IncrementalWavWriter } from './wavWriter.ts'
@@ -1678,6 +1679,158 @@ describe('MeetingOrchestrator', () => {
 			assert.equal(finalized.title, '异步定稿标题')
 			assert.equal(notesCalls, 1)
 			assert.equal(calibrateCalls, 0)
+		} finally {
+			await orch?.closeAll()
+			vault?.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('runs Audio-Jev paralinguistic lane, handles diarizer errors/reconnect, and injects tone cues into prompts', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-para-'))
+		let vault: WorkspaceVault | undefined
+		let orch: MeetingOrchestrator | undefined
+		try {
+			vault = new WorkspaceVault(dir)
+			const mtg = vault.createMeeting({ title: '语调情绪与断连自愈测试', mode: 'dual' })
+			const events: LiveWsEvent[] = []
+			let sttEmit: ((ev: SttTranscriptEvent) => void) | undefined
+			let diarEmit: ((ev: DiarizationEvent) => void) | undefined
+			let diarClose: ((info: { code: number; intentional: boolean }) => void) | undefined
+			const diarConnects: Array<{ restart?: boolean }> = []
+			let analyzeStep = 0
+
+			const fakeStt: SttProvider = {
+				id: 'fake-stt',
+				capabilities: {
+					supportsStreaming: true,
+					supportsDiarization: false,
+					supportsHotwords: false,
+					supportedLanguages: ['zh'],
+				},
+				async createStreamSession(opts) {
+					if (opts.track === 'remote') sttEmit = opts.onEvent
+					return { pushPcm() {}, commit() {}, async close() {} }
+				},
+			}
+
+			orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => fakeStt,
+				getLlmProvider: () => new MockLlmProvider(),
+				getDiarizationClient: async ({ restart, onEvent, onClose }) => {
+					diarConnects.push({ restart })
+					diarEmit = onEvent
+					diarClose = onClose
+					return { pushPcm() {}, async flush() {}, async close() {}, isOpen: () => true }
+				},
+				analyzeTurnParalinguistics: async () => {
+					analyzeStep += 1
+					if (analyzeStep === 1) {
+						return {
+							emotion: 'angry',
+							emotionLabel: 'Angry / Frustrated',
+							emotionConfidence: 0.89,
+							conflictScore: 0.91,
+							language: 'English',
+							languageConfidence: 0.98,
+							latencyMs: 320,
+							model: 'mock-audio-jev',
+						}
+					}
+					if (analyzeStep === 2) return null
+					throw new Error('Jev busy')
+				},
+				onEvent: (ev) => events.push(ev),
+				periodicIntervalMs: 60_000,
+			})
+
+			await orch.startMeeting(mtg.id)
+			// Feed audio so remote.wav exists on disk
+			orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(16000 * 3).fill(1200))
+
+			// Contiguous diar_segment coalescing + diarizer error event + unexpected disconnect reconnect
+			diarEmit?.({
+				type: 'diar_segment',
+				startMs: 0,
+				endMs: 1200,
+				localSpeaker: 0,
+				globalSpeaker: '远端-1',
+				overlap: false,
+			})
+			diarEmit?.({
+				type: 'diar_segment',
+				startMs: 1300,
+				endMs: 3000,
+				localSpeaker: 0,
+				globalSpeaker: '远端-1',
+				overlap: false,
+			})
+			diarEmit?.({ type: 'error', message: 'Metal command buffer error' })
+			diarClose?.({ code: 1011, intentional: false })
+			await new Promise((r) => setTimeout(r, 30))
+
+			assert.equal(diarConnects.length, 2)
+			assert.equal(diarConnects[1]?.restart, true)
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'telemetry_event' &&
+						e.entry.kind === 'diarization' &&
+						e.entry.status === 'error' &&
+						e.entry.label.includes('断连'),
+				),
+			)
+
+			// Emit 3 turns >= 1600ms to cover ok/conflict, null-skip, and error branches
+			sttEmit?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'Why was this shipped without testing?',
+				startMs: 0,
+				endMs: 2800,
+			})
+			sttEmit?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'Second turn skipped by analyzer.',
+				startMs: 2900,
+				endMs: 5000,
+			})
+			sttEmit?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'Third turn hits analyzer error.',
+				startMs: 5100,
+				endMs: 7400,
+			})
+			await new Promise((r) => setTimeout(r, 60))
+
+			const updated = vault.getMeeting(mtg.id)
+			assert.equal(updated?.turns[0]?.speaker, '远端-1')
+			assert.equal(updated?.turns[0]?.paralinguistics?.emotion, 'angry')
+			assert.equal(updated?.turns[0]?.paralinguistics?.conflictScore, 0.91)
+			const compacted = compactTurnsForPrompt(updated?.turns ?? [])
+			assert.match(compacted, /tone=angry\(89%\) conflict=0\.91/)
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'telemetry_event' &&
+						e.entry.kind === 'audio_jev' &&
+						e.entry.label === '语气冲突预警',
+				),
+			)
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'telemetry_event' &&
+						e.entry.kind === 'audio_jev' &&
+						e.entry.status === 'error',
+				),
+			)
 		} finally {
 			await orch?.closeAll()
 			vault?.close()

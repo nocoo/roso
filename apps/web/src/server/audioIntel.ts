@@ -1,8 +1,16 @@
 import { type ChildProcess, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import WebSocket from 'ws'
-import type { AudioIntelHealth, AudioIntelSettings, AudioTrack } from '../shared/types.ts'
+import type {
+	AudioIntelHealth,
+	AudioIntelProfile,
+	AudioIntelSettings,
+	AudioTrack,
+	TurnEmotion,
+	TurnParalinguistics,
+} from '../shared/types.ts'
 
 export interface DiarizationSegment {
 	startMs: number
@@ -39,6 +47,10 @@ export type DiarizationEvent =
 			fromSpeaker: string
 			intoSpeaker: string
 			similarity: number
+	  }
+	| {
+			type: 'error'
+			message: string
 	  }
 
 export interface DiarizationStreamClient {
@@ -191,7 +203,63 @@ export function parseDiarizationEvent(raw: string): DiarizationEvent | null {
 			similarity: typeof parsed.similarity === 'number' ? parsed.similarity : 0,
 		}
 	}
+	if (type === 'error' && typeof parsed.message === 'string') {
+		return {
+			type,
+			message: parsed.message,
+		}
+	}
 	return null
+}
+
+const VALID_EMOTIONS = new Set<TurnEmotion>(['calm', 'angry', 'happy', 'anxious'])
+
+export async function analyzeTurnAudio(options: {
+	sidecarUrl: string
+	wavPath: string
+	startMs: number
+	endMs: number
+	profile?: Exclude<AudioIntelProfile, 'off' | 'diarization'>
+	timeoutMs?: number
+	fetchFn?: typeof fetch
+}): Promise<TurnParalinguistics> {
+	const url = `${options.sidecarUrl.replace(/\/+$/, '')}/api/analyze-turn`
+	const fetchImpl = options.fetchFn ?? fetch
+	const res = await fetchImpl(url, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({
+			wavPath: options.wavPath,
+			startMs: Math.max(0, Math.round(options.startMs)),
+			endMs: Math.max(0, Math.round(options.endMs)),
+			profile: options.profile ?? 'full',
+		}),
+		signal: AbortSignal.timeout(options.timeoutMs ?? 25_000),
+	})
+	const data = (await res.json().catch(() => ({}))) as {
+		ok?: boolean
+		error?: string
+		result?: Record<string, unknown>
+	}
+	if (!res.ok || !data.ok || !data.result) {
+		throw new Error(data.error || `Audio-Jev HTTP ${res.status}`)
+	}
+	const r = data.result
+	const rawEmotion = typeof r.emotion === 'string' ? (r.emotion as TurnEmotion) : 'calm'
+	const emotion: TurnEmotion = VALID_EMOTIONS.has(rawEmotion) ? rawEmotion : 'calm'
+	return {
+		emotion,
+		emotionLabel:
+			typeof r.emotionLabel === 'string' && r.emotionLabel.trim() ? r.emotionLabel.trim() : emotion,
+		emotionConfidence: typeof r.emotionConfidence === 'number' ? r.emotionConfidence : 0,
+		conflictScore: typeof r.conflictScore === 'number' ? r.conflictScore : 0,
+		...(typeof r.language === 'string' && r.language.trim() ? { language: r.language.trim() } : {}),
+		...(typeof r.languageConfidence === 'number'
+			? { languageConfidence: r.languageConfidence }
+			: {}),
+		...(typeof r.latencyMs === 'number' ? { latencyMs: Math.round(r.latencyMs) } : {}),
+		...(typeof r.model === 'string' && r.model.trim() ? { model: r.model.trim() } : {}),
+	}
 }
 
 export async function connectDiarizationStream(options: {
@@ -203,7 +271,7 @@ export async function connectDiarizationStream(options: {
 	minSwitchMs?: number
 	connectTimeoutMs?: number
 	onEvent: (event: DiarizationEvent) => void
-	onClose?: () => void
+	onClose?: (info: { code: number; intentional: boolean }) => void
 }): Promise<DiarizationStreamClient> {
 	const wsUrl = buildDiarizeWsUrl(options.sidecarUrl, options)
 	const timeoutMs = options.connectTimeoutMs ?? 2500
@@ -226,6 +294,7 @@ export async function connectDiarizationStream(options: {
 	})
 
 	let flushResolver: (() => void) | null = null
+	let closingIntentionally = false
 
 	ws.on('message', (data) => {
 		const text = data.toString()
@@ -239,11 +308,11 @@ export async function connectDiarizationStream(options: {
 		if (ev) options.onEvent(ev)
 	})
 
-	ws.on('close', () => {
+	ws.on('close', (code) => {
 		const done = flushResolver
 		flushResolver = null
 		done?.()
-		options.onClose?.()
+		options.onClose?.({ code, intentional: closingIntentionally })
 	})
 	ws.on('error', () => {
 		// Non-fatal sidecar stream drop: audio capture & STT continue unaffected
@@ -269,6 +338,7 @@ export async function connectDiarizationStream(options: {
 			})
 		},
 		async close() {
+			closingIntentionally = true
 			if (ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) return
 			await new Promise<void>((resolveClose) => {
 				const timer = setTimeout(() => {
@@ -319,6 +389,7 @@ export interface AudioIntelManagerOptions {
 	autoSpawn?: boolean
 	pythonBin?: string
 	sidecarDir?: string
+	logFilePath?: string
 	spawnCommand?: {
 		command: string
 		args: (cfg: AudioIntelSettings) => string[]
@@ -331,6 +402,7 @@ export class AudioIntelSidecarManager {
 	private readonly autoSpawn: boolean
 	private readonly pythonBin: string
 	private readonly sidecarDir: string
+	private readonly logFilePath?: string
 	private readonly spawnCommand?: AudioIntelManagerOptions['spawnCommand']
 	private readonly readyTimeoutMs: number
 	private readonly fetchFn: typeof fetch
@@ -349,6 +421,7 @@ export class AudioIntelSidecarManager {
 		this.autoSpawn = options.autoSpawn ?? true
 		this.pythonBin = options.pythonBin ?? DEFAULT_PYTHON_BIN
 		this.sidecarDir = options.sidecarDir ?? DEFAULT_SIDECAR_DIR
+		this.logFilePath = options.logFilePath
 		this.spawnCommand = options.spawnCommand
 		this.readyTimeoutMs = options.readyTimeoutMs ?? 10_000
 		this.fetchFn = options.fetchFn ?? fetch
@@ -445,6 +518,12 @@ export class AudioIntelSidecarManager {
 			return existing
 		}
 
+		// If a degraded sidecar is still bound to the port (e.g. HTTP 503 after GPU errors),
+		// ask it to shut down cleanly before spawning a fresh managed instance.
+		if (existing.error?.startsWith('HTTP ')) {
+			await this.requestRemoteShutdown(cfg)
+		}
+
 		const cmd = this.spawnCommand?.command ?? this.pythonBin
 		if (!this.spawnCommand && !existsSync(cmd)) {
 			return offlineAudioIntelHealth(cfg, `未找到 Python 环境：${cmd}`)
@@ -472,11 +551,27 @@ export class AudioIntelSidecarManager {
 					String(cfg.idleUnloadSec),
 				]
 
+		let logFd: number | null = null
+		if (this.logFilePath) {
+			try {
+				mkdirSync(dirname(this.logFilePath), { recursive: true })
+				logFd = openSync(this.logFilePath, 'a')
+			} catch {
+				logFd = null
+			}
+		}
 		const spawned = spawn(cmd, args, {
 			cwd: existsSync(this.sidecarDir) ? this.sidecarDir : process.cwd(),
-			stdio: 'ignore',
+			stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore',
 			env: { ...process.env },
 		})
+		if (logFd !== null) {
+			try {
+				closeSync(logFd)
+			} catch {
+				// Ignore close error
+			}
+		}
 		this.child = spawned
 		this.childConfigKey = configKey
 		let spawnErr: string | null = null
@@ -534,6 +629,25 @@ export class AudioIntelSidecarManager {
 				resolveStop()
 			}
 		})
+	}
+
+	async requestRemoteShutdown(cfg: AudioIntelSettings = this.lastConfig): Promise<void> {
+		const url = cfg.sidecarUrl.replace(/\/+$/, '')
+		try {
+			await this.fetchFn(`${url}/api/shutdown`, {
+				method: 'POST',
+				signal: AbortSignal.timeout(800),
+			})
+			await new Promise((r) => setTimeout(r, 250))
+		} catch {
+			// Ignore unreachable sidecar
+		}
+	}
+
+	async restartSidecar(cfg: AudioIntelSettings = this.lastConfig): Promise<AudioIntelHealth> {
+		await this.requestRemoteShutdown(cfg)
+		await this.stopChild()
+		return this.syncWithSettings(cfg)
 	}
 
 	async close(): Promise<void> {

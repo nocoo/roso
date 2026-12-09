@@ -6,6 +6,7 @@ import { WebSocketServer } from 'ws'
 import type { AudioIntelSettings } from '../shared/types.ts'
 import {
 	AudioIntelSidecarManager,
+	analyzeTurnAudio,
 	buildDiarizeWsUrl,
 	connectDiarizationStream,
 	type DiarizationEvent,
@@ -80,6 +81,10 @@ describe('AudioIntel Client & Sidecar Manager', () => {
 				}),
 			)?.type,
 			'speaker_merged',
+		)
+		assert.deepEqual(
+			parseDiarizationEvent(JSON.stringify({ type: 'error', message: 'Metal crash' })),
+			{ type: 'error', message: 'Metal crash' },
 		)
 
 		// Overlap & nearest fallback resolution
@@ -315,5 +320,62 @@ describe('AudioIntel Client & Sidecar Manager', () => {
 				}),
 			/ECONNREFUSED|timeout|connect/i,
 		)
+
+		// analyzeTurnAudio success + error contract
+		const okPara = await analyzeTurnAudio({
+			sidecarUrl: 'http://127.0.0.1:57068',
+			wavPath: '/tmp/sample.wav',
+			startMs: 1000,
+			endMs: 4200,
+			profile: 'full',
+			fetchFn: (async () =>
+				new Response(
+					JSON.stringify({
+						ok: true,
+						result: {
+							emotion: 'angry',
+							emotionLabel: 'Angry / Frustrated',
+							emotionConfidence: 0.89,
+							conflictScore: 0.92,
+							language: 'English',
+							languageConfidence: 0.98,
+							latencyMs: 310,
+							model: 'mock-jev',
+						},
+					}),
+					{ status: 200 },
+				)) as typeof fetch,
+		})
+		assert.equal(okPara.emotion, 'angry')
+		assert.equal(okPara.conflictScore, 0.92)
+		assert.equal(okPara.language, 'English')
+
+		await assert.rejects(
+			() =>
+				analyzeTurnAudio({
+					sidecarUrl: 'http://127.0.0.1:57068',
+					wavPath: '/tmp/missing.wav',
+					startMs: 0,
+					endMs: 2000,
+					fetchFn: (async () =>
+						new Response(JSON.stringify({ ok: false, error: 'WAV not found' }), {
+							status: 400,
+						})) as typeof fetch,
+				}),
+			/WAV not found/,
+		)
+
+		// restartSidecar triggers /api/shutdown then re-syncs
+		const requestedUrls: string[] = []
+		const restartMgr = new AudioIntelSidecarManager({
+			autoSpawn: false,
+			fetchFn: (async (url: string | URL) => {
+				requestedUrls.push(String(url))
+				return new Response(JSON.stringify({ ok: true }), { status: 200 })
+			}) as typeof fetch,
+		})
+		await restartMgr.restartSidecar(baseCfg)
+		assert.ok(requestedUrls.some((u) => u.endsWith('/api/shutdown')))
+		assert.ok(requestedUrls.some((u) => u.endsWith('/health')))
 	})
 })

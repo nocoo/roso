@@ -1,9 +1,16 @@
 import struct
+import tempfile
+from pathlib import Path
 import unittest
 import numpy as np
+import soundfile as sf
 from starlette.testclient import TestClient
 
-from audio_intel.engines import MockDiarizationEngine, mark_segment_overlaps
+from audio_intel.engines import (
+	MockAudioJevEngine,
+	MockDiarizationEngine,
+	mark_segment_overlaps,
+)
 from audio_intel.server import create_app, decode_pcm_binary_frame
 
 
@@ -80,6 +87,78 @@ class TestAudioIntelServer(unittest.TestCase):
 		self.assertEqual((switches[1]["fromSpeaker"], switches[1]["toSpeaker"]), ("远端-2", "远端-1"))
 		self.assertTrue(any(e["type"] == "flushed" for e in received))
 		self.assertTrue(any(e["type"] == "reset_ok" for e in received))
+
+	def test_analyze_turn_shutdown_and_error_health_degradation(self) -> None:
+		shutdown_called = False
+
+		def on_shutdown() -> None:
+			nonlocal shutdown_called
+			shutdown_called = True
+
+		engine = MockDiarizationEngine()
+		jev = MockAudioJevEngine(model_id="mock-jev-4bit")
+		app = create_app(
+			engine=engine,
+			jev_engine=jev,
+			profile="full",
+			audio_jev_model="mock-jev-4bit",
+			on_shutdown=on_shutdown,
+		)
+		with TestClient(app) as client:
+			health = client.get("/health").json()
+			self.assertTrue(health["audioJev"]["ready"])
+			self.assertFalse(health["audioJev"]["loaded"])
+
+			with tempfile.TemporaryDirectory() as td:
+				wav_path = str(Path(td) / "remote.wav")
+				t = np.arange(16000 * 3, dtype=np.float32)
+				loud = np.sin(2.0 * np.pi * 440.0 * t / 16000.0) * 0.75
+				sf.write(wav_path, loud, 16000)
+
+				res = client.post(
+					"/api/analyze-turn",
+					json={"wavPath": wav_path, "startMs": 0, "endMs": 2800, "profile": "full"},
+				)
+				self.assertEqual(res.status_code, 200)
+				payload = res.json()
+				self.assertTrue(payload["ok"])
+				self.assertEqual(payload["result"]["emotion"], "angry")
+				self.assertGreater(payload["result"]["conflictScore"], 0.8)
+				self.assertEqual(payload["result"]["language"], "Mandarin Chinese")
+
+				short_res = client.post(
+					"/api/analyze-turn",
+					json={"wavPath": wav_path, "startMs": 0, "endMs": 400},
+				)
+				self.assertEqual(short_res.status_code, 400)
+
+			health_after = client.get("/health").json()
+			self.assertTrue(health_after["audioJev"]["loaded"])
+
+			unload_res = client.post("/api/unload")
+			self.assertEqual(unload_res.status_code, 200)
+			self.assertFalse(client.get("/health").json()["audioJev"]["loaded"])
+
+			sd_res = client.post("/api/shutdown")
+			self.assertEqual(sd_res.status_code, 200)
+			self.assertTrue(shutdown_called)
+
+		class BrokenEngine(MockDiarizationEngine):
+			def feed_pcm(self, session, pcm_f32, offset_ms):
+				raise RuntimeError("Metal command buffer error")
+
+		broken_app = create_app(engine=BrokenEngine(), profile="diarization")
+		with TestClient(broken_app) as client:
+			for _ in range(2):
+				with client.websocket_connect("/ws/diarize/err-1") as ws:
+					ws.send_bytes(pack_pcm_frame(0, 0.25, 320))
+					err_ev = ws.receive_json()
+					self.assertEqual(err_ev["type"], "error")
+					self.assertIn("Metal command buffer error", err_ev["message"])
+			degraded = client.get("/health")
+			self.assertEqual(degraded.status_code, 503)
+			self.assertFalse(degraded.json()["ok"])
+			self.assertIn("Metal command buffer error", degraded.json()["error"])
 
 
 if __name__ == "__main__":

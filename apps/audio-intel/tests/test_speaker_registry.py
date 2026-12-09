@@ -51,6 +51,20 @@ class TestGlobalSpeakerRegistry(unittest.TestCase):
 		self.assertEqual((gid_after_b, ev_b), ("远端-2", None))
 		self.assertEqual((gid_after_a, ev_a), ("远端-1", None))
 
+	def test_does_not_collapse_anisotropic_in_window_speakers(self) -> None:
+		reg = GlobalSpeakerRegistry(prefix="远端", min_frames=12)
+		# Two distinct active slots with high Conformer raw cosine (0.956) must stay separate
+		vec_1 = np.array([0.98, 0.20, 0.0, 0.0], dtype=np.float32)
+		vec_2 = np.array([0.88, 0.47, 0.05, 0.0], dtype=np.float32)
+		raw_cos = float(np.dot(vec_1 / np.linalg.norm(vec_1), vec_2 / np.linalg.norm(vec_2)))
+		self.assertGreater(raw_cos, 0.95)
+
+		gid1, ev1 = reg.observe_local_speaker(0, vec_1, 24)
+		gid2, ev2 = reg.observe_local_speaker(2, vec_2, 24)
+		self.assertEqual((gid1, ev1), ("远端-1", None))
+		self.assertEqual((gid2, ev2), ("远端-2", None))
+		self.assertEqual(reg.global_speaker_ids(), ["远端-1", "远端-2"])
+
 	def test_rejects_short_frames_and_zero_vectors(self) -> None:
 		reg = GlobalSpeakerRegistry(prefix="参会者", min_frames=12)
 		gid, ev = reg.observe_local_speaker(0, np.zeros(4, dtype=np.float32), 20)
