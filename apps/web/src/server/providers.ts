@@ -5,6 +5,205 @@ import type { AudioTrack, ReasoningEffort } from '../shared/types.ts'
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
 export const DEFAULT_GEMINI_STREAMING_MODEL = 'gemini-3.5-transcribe-live'
 export const DEFAULT_GEMINI_BATCH_MODEL = 'gemini-3.5-transcribe'
+export const DEFAULT_SEGMENTATION_MODEL = 'typesafe/jev-latest'
+
+export type SegmentDecision = 'split' | 'wait'
+
+export interface SegmentDecisionInput {
+	track: AudioTrack
+	text: string
+	followingText?: string
+	sentenceCount?: number
+	silenceMs: number
+	speechDurationMs: number
+	waitCount: number
+}
+
+export interface SegmentDecider {
+	decideSplit(input: SegmentDecisionInput): Promise<SegmentDecision>
+}
+
+export interface MagpieJevSegmentDeciderOptions {
+	baseUrl: string
+	apiKey?: string
+	model?: string
+	timeoutMs?: number
+	fetchImpl?: typeof globalThis.fetch
+	onDecisionStart?: (meta: {
+		id: string
+		track: AudioTrack
+		silenceMs: number
+		waitCount: number
+		model: string
+	}) => void
+	onDecision?: (meta: {
+		id: string
+		track: AudioTrack
+		decision: SegmentDecision
+		outcome: 'split' | 'wait' | 'fallback'
+		confidence?: number
+		waitProb?: number
+		latencyMs: number
+		silenceMs: number
+		waitCount: number
+		model: string
+	}) => void
+}
+
+export class MagpieJevSegmentDecider implements SegmentDecider {
+	private readonly baseUrl: string
+	private readonly apiKey: string
+	private readonly model: string
+	private readonly timeoutMs: number
+	private readonly fetchFn: typeof globalThis.fetch
+	private readonly onDecisionStart?: MagpieJevSegmentDeciderOptions['onDecisionStart']
+	private readonly onDecision?: MagpieJevSegmentDeciderOptions['onDecision']
+	private seq = 0
+
+	constructor(options: MagpieJevSegmentDeciderOptions) {
+		this.baseUrl = options.baseUrl.replace(/\/+$/, '')
+		this.apiKey = (options.apiKey ?? '').trim()
+		this.model = options.model?.trim() || DEFAULT_SEGMENTATION_MODEL
+		this.timeoutMs = options.timeoutMs ?? 1800
+		this.fetchFn = options.fetchImpl ?? globalThis.fetch
+		this.onDecisionStart = options.onDecisionStart
+		this.onDecision = options.onDecision
+	}
+
+	async decideSplit(input: SegmentDecisionInput): Promise<SegmentDecision> {
+		const candidateParagraph = input.text.trim()
+		if (!candidateParagraph || !this.baseUrl) return 'split'
+
+		const id = `jev-${++this.seq}`
+		const t0 = performance.now()
+		const silenceMs = Math.round(input.silenceMs)
+		this.onDecisionStart?.({
+			id,
+			track: input.track,
+			silenceMs,
+			waitCount: input.waitCount,
+			model: this.model,
+		})
+
+		const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+		if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`
+
+		try {
+			const res = await this.fetchFn(`${this.baseUrl}/systemone`, {
+				method: 'POST',
+				headers,
+				signal: AbortSignal.timeout(this.timeoutMs),
+				body: JSON.stringify({
+					model: this.model,
+					state: {
+						track: input.track,
+						candidate_paragraph: candidateParagraph.slice(-1200),
+						following_context: (input.followingText ?? '').trim().slice(0, 300),
+						sentence_count: input.sentenceCount ?? 1,
+						silence_ms: silenceMs,
+						speech_duration_ms: Math.round(input.speechDurationMs),
+						wait_count: input.waitCount,
+					},
+					questions: {
+						segment_action: {
+							type: 'choice',
+							instructions:
+								'A sentence-ending period has settled in live meeting speech. Decide whether to split candidate_paragraph into a finalized transcript block now (so it can be translated cleanly), or wait for more sentences so translation has sufficient coherent context.',
+							criteria: {
+								split:
+									'candidate_paragraph expresses a complete, self-contained logical point with enough standalone context for accurate translation (or following_context shifts to a new point, or the paragraph is already substantial).',
+								wait: 'candidate_paragraph is still too short, fragmentary, or logically coupled to following speech (e.g. lead-in, setup, rhetorical question, or premise) such that waiting for 1-2 more sentences yields noticeably better translation context.',
+							},
+						},
+					},
+				}),
+			})
+			const latencyMs = Math.round(performance.now() - t0)
+			if (!res.ok) {
+				this.onDecision?.({
+					id,
+					track: input.track,
+					decision: 'split',
+					outcome: 'fallback',
+					latencyMs,
+					silenceMs,
+					waitCount: input.waitCount,
+					model: this.model,
+				})
+				return 'split'
+			}
+
+			const data = (await res.json()) as {
+				answers?: {
+					segment_action?: {
+						choice?: string
+						confidence?: number
+						probabilities?: Record<string, number>
+					}
+				}
+			}
+			const answer = data.answers?.segment_action
+			const waitProb = answer?.probabilities?.wait
+			const confidence = typeof answer?.confidence === 'number' ? answer.confidence : undefined
+			if (answer?.choice !== 'wait') {
+				this.onDecision?.({
+					id,
+					track: input.track,
+					decision: 'split',
+					outcome: 'split',
+					confidence,
+					waitProb,
+					latencyMs,
+					silenceMs,
+					waitCount: input.waitCount,
+					model: this.model,
+				})
+				return 'split'
+			}
+			if (typeof waitProb === 'number' && waitProb < 0.55) {
+				this.onDecision?.({
+					id,
+					track: input.track,
+					decision: 'split',
+					outcome: 'fallback',
+					confidence,
+					waitProb,
+					latencyMs,
+					silenceMs,
+					waitCount: input.waitCount,
+					model: this.model,
+				})
+				return 'split'
+			}
+			this.onDecision?.({
+				id,
+				track: input.track,
+				decision: 'wait',
+				outcome: 'wait',
+				confidence,
+				waitProb,
+				latencyMs,
+				silenceMs,
+				waitCount: input.waitCount,
+				model: this.model,
+			})
+			return 'wait'
+		} catch {
+			// Fail open to period-based graduation so live transcription never stalls
+			this.onDecision?.({
+				id,
+				track: input.track,
+				decision: 'split',
+				outcome: 'fallback',
+				latencyMs: Math.round(performance.now() - t0),
+				silenceMs,
+				waitCount: input.waitCount,
+				model: this.model,
+			})
+			return 'split'
+		}
+	}
+}
 
 export function normalizeGeminiModelName(model: string): string {
 	const cleaned = model.trim()
@@ -398,11 +597,14 @@ export interface GeminiSttOptions {
 	baseUrl?: string
 	streamingModel?: string
 	batchModel?: string
+	segmentDecider?: SegmentDecider
+	sentenceSettleMs?: number
+	sentenceRecentGraceMs?: number
+	minParagraphChars?: number
+	hardParagraphChars?: number
+	jevCooldownMs?: number
+	maxJevWaits?: number
 	longPauseMs?: number
-	sentencePauseMs?: number
-	softSentenceChars?: number
-	multiSentenceChars?: number
-	sentenceAgeMs?: number
 	maxParagraphMs?: number
 	amplitudeThreshold?: number
 	flushGraceMs?: number
@@ -423,11 +625,14 @@ export class GeminiSttProvider implements SttProvider {
 	private readonly baseUrl: string
 	private readonly streamingModel: string
 	private readonly batchModel: string
+	private readonly segmentDecider?: SegmentDecider
+	private readonly sentenceSettleMs: number
+	private readonly sentenceRecentGraceMs: number
+	private readonly minParagraphChars: number
+	private readonly hardParagraphChars: number
+	private readonly jevCooldownMs: number
+	private readonly maxJevWaits: number
 	private readonly longPauseMs: number
-	private readonly sentencePauseMs: number
-	private readonly softSentenceChars: number
-	private readonly multiSentenceChars: number
-	private readonly sentenceAgeMs: number
 	private readonly maxParagraphMs: number
 	private readonly amplitudeThreshold: number
 	private readonly flushGraceMs: number
@@ -439,12 +644,15 @@ export class GeminiSttProvider implements SttProvider {
 		this.baseUrl = (options.baseUrl?.trim() || DEFAULT_GEMINI_API_BASE_URL).replace(/\/+$/, '')
 		this.streamingModel = options.streamingModel?.trim() || DEFAULT_GEMINI_STREAMING_MODEL
 		this.batchModel = options.batchModel?.trim() || DEFAULT_GEMINI_BATCH_MODEL
-		this.longPauseMs = options.longPauseMs ?? 2200
-		this.sentencePauseMs = options.sentencePauseMs ?? 1100
-		this.softSentenceChars = options.softSentenceChars ?? 130
-		this.multiSentenceChars = options.multiSentenceChars ?? 75
-		this.sentenceAgeMs = options.sentenceAgeMs ?? 12_000
-		this.maxParagraphMs = options.maxParagraphMs ?? 60_000
+		this.segmentDecider = options.segmentDecider
+		this.sentenceSettleMs = options.sentenceSettleMs ?? 2400
+		this.sentenceRecentGraceMs = options.sentenceRecentGraceMs ?? 1200
+		this.minParagraphChars = options.minParagraphChars ?? 90
+		this.hardParagraphChars = options.hardParagraphChars ?? 340
+		this.jevCooldownMs = options.jevCooldownMs ?? 3000
+		this.maxJevWaits = options.maxJevWaits ?? 2
+		this.longPauseMs = options.longPauseMs ?? 2800
+		this.maxParagraphMs = options.maxParagraphMs ?? 55_000
 		this.amplitudeThreshold = options.amplitudeThreshold ?? 380
 		this.flushGraceMs = options.flushGraceMs ?? 250
 		this.createWs =
@@ -472,13 +680,20 @@ export class GeminiSttProvider implements SttProvider {
 		let committedText = ''
 		let hypothesisText = ''
 		let graduatedPrefix = ''
-		let stableInterimHead = ''
-		let stableInterimHits = 0
+		let periodCandidateHead = ''
+		let periodFirstSeenAtMs: number | null = null
+		let periodLastExtendedAtMs = 0
+		let jevWaitCount = 0
+		let lastWaitedHead = ''
+		let nextJevEligibleAtMs = 0
+		let decisionInFlight = false
+		let graduationGeneration = 0
 		let hasSpeechInParagraph = false
 		let speechMsInParagraph = 0
 		let silentMsSinceSpeech = 0
 		let pendingCommitFlush = false
 		let flushTimer: ReturnType<typeof setTimeout> | null = null
+		let closed = false
 		let ready = false
 		const pendingChunks: string[] = []
 		let speakerLabel = options.track === 'mic' ? '我' : '远端'
@@ -494,6 +709,17 @@ export class GeminiSttProvider implements SttProvider {
 					},
 				}),
 			)
+		}
+
+		const resetCandidateTracking = () => {
+			periodCandidateHead = ''
+			periodFirstSeenAtMs = null
+			periodLastExtendedAtMs = 0
+			jevWaitCount = 0
+			lastWaitedHead = ''
+			nextJevEligibleAtMs = 0
+			decisionInFlight = false
+			graduationGeneration += 1
 		}
 
 		const emitInterim = () => {
@@ -539,8 +765,7 @@ export class GeminiSttProvider implements SttProvider {
 
 			committedText = remainingCommitted
 			hypothesisText = remainingHypothesis
-			stableInterimHead = ''
-			stableInterimHits = 0
+			resetCandidateTracking()
 			if (recordPrefix) {
 				graduatedPrefix = joinTranscriptSegment(graduatedPrefix, cleanHead).slice(-400)
 			}
@@ -572,85 +797,180 @@ export class GeminiSttProvider implements SttProvider {
 			}
 		}
 
-		const tryGraduateStabilized = (forceByCap = false): boolean => {
-			if (committedText) {
-				const split = splitAtSentenceBoundary(committedText)
-				if (split) {
-					const score = weightedTranscriptLength(split.head)
-					const readyBySize =
-						score >= this.softSentenceChars ||
-						(split.sentenceCount >= 2 && score >= this.multiSentenceChars) ||
-						(speechMsInParagraph >= this.sentenceAgeMs && score >= 24)
-					if (readyBySize || forceByCap) {
-						emitGraduatedChunk(split.head, split.tail, hypothesisText, false)
-						return true
-					}
+		const graduateApprovedHead = (targetHead: string) => {
+			const cleanTarget = normalizeCjkSpacing(targetHead).trim()
+			if (!cleanTarget) return
+			if (
+				committedText &&
+				(committedText === cleanTarget || committedText.startsWith(cleanTarget))
+			) {
+				const remCommitted = committedText.slice(cleanTarget.length).trim()
+				emitGraduatedChunk(cleanTarget, remCommitted, hypothesisText, false)
+				return
+			}
+			const hypConsumed = committedText
+				? stripGraduatedPrefix(committedText, cleanTarget)
+				: cleanTarget
+			if (hypConsumed) {
+				graduatedPrefix = joinTranscriptSegment(graduatedPrefix, hypConsumed).slice(-400)
+			}
+			const remHyp = hypConsumed
+				? stripGraduatedPrefix(hypConsumed, hypothesisText)
+				: hypothesisText
+			emitGraduatedChunk(cleanTarget, '', remHyp, false)
+		}
+
+		const findPeriodCandidate = (): {
+			head: string
+			tail: string
+			sentenceCount: number
+		} | null => {
+			const combined = joinTranscriptSegment(committedText, hypothesisText)
+			if (!combined) return null
+			return splitAtSentenceBoundary(combined)
+		}
+
+		const syncPeriodCandidate = (nowMs: number, eligible: boolean) => {
+			const candidate = findPeriodCandidate()
+			if (!candidate) {
+				periodCandidateHead = ''
+				periodFirstSeenAtMs = null
+				periodLastExtendedAtMs = 0
+				return null
+			}
+			if (candidate.head !== periodCandidateHead) {
+				if (!periodCandidateHead || !candidate.head.startsWith(periodCandidateHead)) {
+					periodFirstSeenAtMs = eligible ? nowMs : null
 				}
+				periodCandidateHead = candidate.head
+				periodLastExtendedAtMs = nowMs
+			}
+			if (eligible && periodFirstSeenAtMs === null) {
+				periodFirstSeenAtMs = nowMs
+				periodLastExtendedAtMs = nowMs
+			}
+			return candidate
+		}
+
+		const isCandidateSettled = (nowMs: number): boolean => {
+			if (periodFirstSeenAtMs === null) return false
+			const sinceFirst = nowMs - periodFirstSeenAtMs
+			const sinceLast = nowMs - periodLastExtendedAtMs
+			return (
+				sinceFirst >= this.sentenceSettleMs &&
+				(sinceLast >= this.sentenceRecentGraceMs ||
+					silentMsSinceSpeech >= this.sentenceRecentGraceMs)
+			)
+		}
+
+		const evaluateSegmentation = (nowMs: number) => {
+			if (closed || pendingCommitFlush) return
+
+			const buffered = joinTranscriptSegment(committedText, hypothesisText).trim()
+			if (!buffered) {
+				if (silentMsSinceSpeech >= this.longPauseMs) {
+					hasSpeechInParagraph = false
+					silentMsSinceSpeech = 0
+				}
+				return
 			}
 
-			if (hypothesisText) {
-				const combined = joinTranscriptSegment(committedText, hypothesisText)
-				const combinedSplit = splitAtSentenceBoundary(combined)
-				if (combinedSplit) {
-					const headScore = weightedTranscriptLength(combinedSplit.head)
-					const tailScore = weightedTranscriptLength(combinedSplit.tail)
-					const readyBySize =
-						headScore >= this.softSentenceChars ||
-						(combinedSplit.sentenceCount >= 2 && headScore >= this.multiSentenceChars)
-					const hypHead = committedText
-						? stripGraduatedPrefix(committedText, combinedSplit.head)
-						: combinedSplit.head
-					if (forceByCap) {
-						if (hypHead) {
-							graduatedPrefix = joinTranscriptSegment(graduatedPrefix, hypHead).slice(-400)
-						}
-						emitGraduatedChunk(combinedSplit.head, '', combinedSplit.tail, false)
-						return true
+			// Backstop 1: true long silence graduates remaining speech without interrupting Gemini Live WS
+			if (silentMsSinceSpeech >= this.longPauseMs) {
+				emitGraduatedChunk(buffered, '', '', true)
+				return
+			}
+
+			const rawCandidate = findPeriodCandidate()
+			const headScore = rawCandidate ? weightedTranscriptLength(rawCandidate.head) : 0
+			// Avoid chopping tiny short sentences unless speaker has also paused past settle dwell
+			const hasEnoughContext =
+				headScore >= this.minParagraphChars || silentMsSinceSpeech >= this.sentenceSettleMs
+			const candidate = syncPeriodCandidate(nowMs, hasEnoughContext)
+			if (candidate) {
+				// Backstop 2: hard paragraph length or max duration cap graduates cleanly at settled period
+				if (headScore >= this.hardParagraphChars || speechMsInParagraph >= this.maxParagraphMs) {
+					graduateApprovedHead(candidate.head)
+					return
+				}
+
+				if (decisionInFlight || !hasEnoughContext || !isCandidateSettled(nowMs)) return
+
+				// Backstop 3: after maxJevWaits deferrals, graduate at the confirmed period boundary
+				if (jevWaitCount >= this.maxJevWaits) {
+					graduateApprovedHead(candidate.head)
+					return
+				}
+
+				// After a Jev 'wait', wait for a new sentence or cooldown/pause before re-asking
+				if (lastWaitedHead) {
+					const hasNewSentence = candidate.head.length > lastWaitedHead.length
+					const cooldownElapsed = nowMs >= nextJevEligibleAtMs
+					const pausedAgain = silentMsSinceSpeech >= this.sentenceSettleMs
+					if ((!hasNewSentence && !pausedAgain) || !cooldownElapsed) {
+						return
 					}
-					if (readyBySize && tailScore >= 16) {
-						if (
-							stableInterimHead &&
-							(combinedSplit.head === stableInterimHead ||
-								combinedSplit.head.startsWith(stableInterimHead))
-						) {
-							stableInterimHits += 1
-						} else {
-							stableInterimHead = combinedSplit.head
-							stableInterimHits = 1
-						}
-						if (stableInterimHits >= 2) {
-							if (hypHead) {
-								graduatedPrefix = joinTranscriptSegment(graduatedPrefix, hypHead).slice(-400)
+				}
+
+				if (!this.segmentDecider) {
+					graduateApprovedHead(candidate.head)
+					return
+				}
+
+				const targetHead = candidate.head
+				const gen = graduationGeneration
+				decisionInFlight = true
+				void this.segmentDecider
+					.decideSplit({
+						track: options.track,
+						text: targetHead,
+						followingText: candidate.tail,
+						sentenceCount: candidate.sentenceCount,
+						silenceMs: silentMsSinceSpeech,
+						speechDurationMs: speechMsInParagraph,
+						waitCount: jevWaitCount,
+					})
+					.then(
+						(decision) => {
+							if (closed || gen !== graduationGeneration) return
+							decisionInFlight = false
+							if (decision === 'wait') {
+								jevWaitCount += 1
+								lastWaitedHead = targetHead
+								nextJevEligibleAtMs = latestTimestampMs + this.jevCooldownMs
+								return
 							}
-							emitGraduatedChunk(combinedSplit.head, '', combinedSplit.tail, false)
-							return true
-						}
-					}
-					return false
-				}
+							graduateApprovedHead(targetHead)
+						},
+						() => {
+							if (closed || gen !== graduationGeneration) return
+							decisionInFlight = false
+							graduateApprovedHead(targetHead)
+						},
+					)
+				return
 			}
 
-			if (forceByCap) {
+			// Backstop 4: max duration elapsed with zero periods at all -> split cleanly at clause boundary
+			if (speechMsInParagraph >= this.maxParagraphMs) {
 				if (committedText) {
 					const clause = splitAtClauseBoundary(committedText)
 					if (clause?.head) {
 						emitGraduatedChunk(clause.head, clause.tail, hypothesisText, false)
-						return true
+						return
 					}
 					emitGraduatedChunk(committedText, '', hypothesisText, false)
-					return true
+					return
 				}
 				if (hypothesisText) {
 					const clause = splitAtClauseBoundary(hypothesisText)
 					if (clause?.head) {
 						emitGraduatedChunk(clause.head, '', clause.tail, true)
-						return true
+						return
 					}
 					emitGraduatedChunk(hypothesisText, '', '', true)
-					return true
 				}
 			}
-			return false
 		}
 
 		const flushAll = () => {
@@ -666,8 +986,7 @@ export class GeminiSttProvider implements SttProvider {
 			}
 			committedText = ''
 			hypothesisText = ''
-			stableInterimHead = ''
-			stableInterimHits = 0
+			resetCandidateTracking()
 			paragraphStartMs = null
 			speechStartMs = null
 			lastSpeechEndMs = 0
@@ -779,9 +1098,8 @@ export class GeminiSttProvider implements SttProvider {
 					if (deduped) {
 						if (paragraphStartMs === null) paragraphStartMs = speechStartMs ?? latestTimestampMs
 						hypothesisText = deduped
-						if (!tryGraduateStabilized(false)) {
-							emitInterim()
-						}
+						emitInterim()
+						evaluateSegmentation(latestTimestampMs)
 					}
 				}
 
@@ -795,8 +1113,9 @@ export class GeminiSttProvider implements SttProvider {
 						hypothesisText = ''
 						if (pendingCommitFlush) {
 							flushAll()
-						} else if (!tryGraduateStabilized(false)) {
+						} else {
 							emitInterim()
+							evaluateSegmentation(latestTimestampMs)
 						}
 					} else if (pendingCommitFlush) {
 						flushAll()
@@ -832,43 +1151,14 @@ export class GeminiSttProvider implements SttProvider {
 					hasSpeechInParagraph = true
 					silentMsSinceSpeech = 0
 					speechMsInParagraph += chunkMs
-					if (speechMsInParagraph >= this.maxParagraphMs && (committedText || hypothesisText)) {
-						tryGraduateStabilized(true)
-					}
+					evaluateSegmentation(timestampMs)
 					return
 				}
 
 				if (!hasSpeechInParagraph && !committedText && !hypothesisText) return
 				silentMsSinceSpeech += chunkMs
 				speechMsInParagraph += chunkMs
-
-				if (pendingCommitFlush) return
-
-				const buffered = joinTranscriptSegment(committedText, hypothesisText).trim()
-				if (!buffered) {
-					if (silentMsSinceSpeech >= this.longPauseMs) {
-						hasSpeechInParagraph = false
-						silentMsSinceSpeech = 0
-					}
-					return
-				}
-
-				// Signal 1 (strongest): long silence graduates turn without resetting the live stream
-				if (silentMsSinceSpeech >= this.longPauseMs) {
-					emitGraduatedChunk(buffered, '', '', true)
-					return
-				}
-
-				// Signal 1b: natural pause at a sentence terminator graduates cleanly
-				if (silentMsSinceSpeech >= this.sentencePauseMs && endsWithSentenceBoundary(buffered)) {
-					emitGraduatedChunk(buffered, '', '', true)
-					return
-				}
-
-				// Signal 2: graduate any stabilized finished sentences while leaving the unfinished tail live
-				if (silentMsSinceSpeech >= this.sentencePauseMs && (committedText || hypothesisText)) {
-					tryGraduateStabilized(false)
-				}
+				evaluateSegmentation(timestampMs)
 			},
 			commit() {
 				if (committedText || hypothesisText) {
@@ -882,7 +1172,6 @@ export class GeminiSttProvider implements SttProvider {
 			},
 			forceSplit(splitOpts) {
 				if (committedText) {
-					// Graduate already-stabilized text under previous speaker; keep nascent hypothesis flowing for new speaker
 					emitGraduatedChunk(committedText, '', hypothesisText, false)
 				} else if (hypothesisText) {
 					emitGraduatedChunk(hypothesisText, '', '', true)
@@ -893,6 +1182,9 @@ export class GeminiSttProvider implements SttProvider {
 				}
 			},
 			close: async () => {
+				closed = true
+				graduationGeneration += 1
+				decisionInFlight = false
 				if (ws.readyState === WebSocket.OPEN) {
 					pendingCommitFlush = true
 					ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))

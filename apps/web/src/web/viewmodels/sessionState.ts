@@ -503,6 +503,7 @@ export interface SystemMonitorSummary {
 		stt: SubsystemNodeSummary
 		llm: SubsystemNodeSummary
 		translation: SubsystemNodeSummary
+		jev: SubsystemNodeSummary
 		audioIntel: SubsystemNodeSummary
 	}
 	categoryStats: Record<AiTelemetryKind, TelemetryCategoryStats>
@@ -513,6 +514,7 @@ export interface SystemMonitorSummary {
 }
 
 const TELEMETRY_KINDS: readonly AiTelemetryKind[] = [
+	'jev',
 	'stt',
 	'diarization',
 	'audio_jev',
@@ -587,6 +589,26 @@ export function summarizeSystemMonitor(input: {
 				: 'idle'
 	const trLabel = trRunning ? '翻译中' : trError ? '异常' : trActive ? '就绪' : '待命'
 
+	const jevLatest = categoryStats.jev.latest
+	const jevRunning = categoryStats.jev.running > 0
+	let jevStatus: SubsystemHealth = isMockStt ? 'idle' : 'ok'
+	let jevLabel = isMockStt ? '模拟跳过' : '待命'
+	if (jevRunning) {
+		jevStatus = 'busy'
+		jevLabel = '评估中'
+	} else if (jevLatest) {
+		if (jevLatest.status === 'wait') {
+			jevStatus = 'busy'
+			jevLabel = '暂不分段'
+		} else if (jevLatest.status === 'split') {
+			jevStatus = 'ok'
+			jevLabel = '已分段'
+		} else if (jevLatest.status === 'fallback') {
+			jevStatus = 'error'
+			jevLabel = '兜底分段'
+		}
+	}
+
 	const audioIntelEnabled = Boolean(
 		input.settings?.audioIntel.enabled && input.settings.audioIntel.profile !== 'off',
 	)
@@ -620,6 +642,7 @@ export function summarizeSystemMonitor(input: {
 	const anyBusy =
 		llmRunning ||
 		trRunning ||
+		jevRunning ||
 		sttRunning ||
 		diarRunning ||
 		input.telemetry.some((t) => t.status === 'running')
@@ -653,6 +676,11 @@ export function summarizeSystemMonitor(input: {
 				label: trLabel,
 				meta: shortTrModel,
 			},
+			jev: {
+				status: jevStatus,
+				label: jevLabel,
+				meta: 'jev',
+			},
 			audioIntel: audioIntelNode,
 		},
 		categoryStats,
@@ -666,7 +694,7 @@ export function summarizeSystemMonitor(input: {
 export type LiveStageModelState = 'busy' | 'ok' | 'wait' | 'error' | 'idle'
 
 export interface LiveStageModelChip {
-	key: 'stt' | 'diarization' | 'translation'
+	key: 'stt' | 'diarization' | 'jev' | 'translation'
 	label: string
 	model: string
 	state: LiveStageModelState
@@ -676,6 +704,7 @@ export interface LiveStageModelChip {
 export interface LiveStageModelsSummary {
 	stt: LiveStageModelChip
 	diarization?: LiveStageModelChip
+	jev: LiveStageModelChip
 	translation: LiveStageModelChip
 }
 
@@ -691,12 +720,14 @@ export function deriveLiveStageModels(input: {
 }): LiveStageModelsSummary {
 	let latestStt: AiTelemetryEntry | undefined
 	let latestDiarization: AiTelemetryEntry | undefined
+	let latestJev: AiTelemetryEntry | undefined
 	let latestTranslation: AiTelemetryEntry | undefined
 	for (const entry of input.telemetry) {
 		if (entry.kind === 'stt' && !latestStt) latestStt = entry
 		else if (entry.kind === 'diarization' && !latestDiarization) latestDiarization = entry
+		else if (entry.kind === 'jev' && !latestJev) latestJev = entry
 		else if (entry.kind === 'translation' && !latestTranslation) latestTranslation = entry
-		if (latestStt && latestDiarization && latestTranslation) break
+		if (latestStt && latestDiarization && latestJev && latestTranslation) break
 	}
 
 	const isMockStt = input.settings?.stt.provider === 'mock'
@@ -748,6 +779,29 @@ export function deriveLiveStageModels(input: {
 		}
 	}
 
+	const jevModel =
+		latestJev?.model || input.settings?.stt.segmentationModel || 'typesafe/jev-latest'
+	let jevState: LiveStageModelState = 'idle'
+	let jevDetail = isMockStt ? '模拟模式' : '待命'
+	if (input.paused) {
+		jevState = 'idle'
+		jevDetail = '已暂停'
+	} else if (latestJev) {
+		if (latestJev.status === 'running') {
+			jevState = 'busy'
+			jevDetail = latestJev.label || '评估中…'
+		} else if (latestJev.status === 'wait') {
+			jevState = 'wait'
+			jevDetail = latestJev.label || '暂不分段'
+		} else if (latestJev.status === 'split' || latestJev.status === 'ok') {
+			jevState = 'ok'
+			jevDetail = latestJev.label || '确认分段'
+		} else if (latestJev.status === 'fallback' || latestJev.status === 'error') {
+			jevState = 'error'
+			jevDetail = latestJev.label || '兜底分段'
+		}
+	}
+
 	const translationModel =
 		latestTranslation?.model || input.settings?.translationLlm.model || 'group/coding'
 	let translationState: LiveStageModelState = 'idle'
@@ -770,6 +824,13 @@ export function deriveLiveStageModels(input: {
 			detail: latestStt?.label,
 		},
 		...(diarizationChip ? { diarization: diarizationChip } : {}),
+		jev: {
+			key: 'jev',
+			label: 'JEV',
+			model: jevModel,
+			state: jevState,
+			detail: jevDetail,
+		},
 		translation: {
 			key: 'translation',
 			label: '翻译',

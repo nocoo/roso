@@ -8,6 +8,7 @@ import type {
 	PublicAppSettings,
 	SttApiKeySource,
 } from '../shared/types.ts'
+import { DEFAULT_SEGMENTATION_MODEL } from './providers.ts'
 
 const DEFAULT_ENABLED_PLUGINS = ['pptx-deck', 'weekly-report']
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
@@ -280,6 +281,7 @@ export class AppSettingsStore {
 				apiKeySource: sttAuth.source,
 				streamingModel: this.current.stt.streamingModel,
 				batchModel: this.current.stt.batchModel,
+				segmentationModel: this.env.SEGMENTATION_MODEL?.trim() || DEFAULT_SEGMENTATION_MODEL,
 			},
 			audioIntel: { ...this.current.audioIntel },
 			translation: { ...this.current.translation },

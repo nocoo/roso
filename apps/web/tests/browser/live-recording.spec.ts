@@ -53,6 +53,7 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		const stage = page.locator('.roso-live-stage')
 		await expect(stage).toBeVisible()
 		await expect(stage).toContainText('mock-stt')
+		await expect(stage).toContainText('typesafe/jev-latest')
 
 		const trToggle = stage.getByRole('button', { name: '实时翻译' })
 		await expect(trToggle).toHaveAttribute('aria-pressed', 'false')

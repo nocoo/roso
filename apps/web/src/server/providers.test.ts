@@ -12,12 +12,14 @@ import {
 	GeminiSttProvider,
 	groupWordAnnotations,
 	joinTranscriptSegment,
+	MagpieJevSegmentDecider,
 	MagpieLlmProvider,
 	MockLlmProvider,
 	MockSttProvider,
 	normalizeCjkSpacing,
 	normalizeGeminiModelName,
 	parseDurationToMs,
+	type SegmentDecider,
 	SilenceSegmenter,
 	type SttTranscriptEvent,
 	splitAtClauseBoundary,
@@ -473,8 +475,8 @@ describe('STT and LLM Providers', () => {
 		}
 	})
 
-	it('graduates paragraphs non-disruptively via long pause and stabilized sentence boundaries', async () => {
-		// Unit-test sentence/clause boundary helpers (CJK, Latin, decimals, abbreviations, quotes)
+	it('graduates paragraphs non-disruptively via settled periods, Jev semantic gate, and backstops', async () => {
+		// 1. Unit-test sentence/clause boundary helpers (CJK, Latin, decimals, abbreviations, quotes)
 		assert.deepEqual(splitAtSentenceBoundary('第一句结束了。第二句还在说'), {
 			head: '第一句结束了。',
 			tail: '第二句还在说',
@@ -505,6 +507,117 @@ describe('STT and LLM Providers', () => {
 			'Next sentence starts',
 		)
 
+		// 2. MagpieJevSegmentDecider semantic prompt & fail-open outcomes
+		const deciderRequests: Array<Record<string, unknown>> = []
+		let nextReply: { status: number; body: unknown } = {
+			status: 200,
+			body: {
+				answers: {
+					segment_action: { choice: 'wait', probabilities: { split: 0.08, wait: 0.92 } },
+				},
+			},
+		}
+		const deciderStarts: string[] = []
+		const deciderOutcomes: string[] = []
+		const decider = new MagpieJevSegmentDecider({
+			baseUrl: 'http://127.0.0.1:3425/v1',
+			apiKey: 'magpie',
+			timeoutMs: 500,
+			fetchImpl: (async (_url, init) => {
+				deciderRequests.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+				return new Response(JSON.stringify(nextReply.body), { status: nextReply.status })
+			}) as typeof fetch,
+			onDecisionStart: (meta) => deciderStarts.push(meta.id),
+			onDecision: (meta) => deciderOutcomes.push(meta.outcome),
+		})
+		assert.equal(
+			await decider.decideSplit({
+				track: 'remote',
+				text: 'First, let me explain why this happened.',
+				followingText: 'Because the cache expired',
+				sentenceCount: 1,
+				silenceMs: 0,
+				speechDurationMs: 3200,
+				waitCount: 0,
+			}),
+			'wait',
+		)
+		assert.equal(deciderRequests[0]?.model, 'typesafe/jev-latest')
+		assert.equal(
+			(deciderRequests[0]?.state as Record<string, unknown> | undefined)?.following_context,
+			'Because the cache expired',
+		)
+
+		nextReply = {
+			status: 200,
+			body: {
+				answers: {
+					segment_action: { choice: 'split', probabilities: { split: 0.94, wait: 0.06 } },
+				},
+			},
+		}
+		assert.equal(
+			await decider.decideSplit({
+				track: 'remote',
+				text: 'First, let me explain why this happened. Because the cache expired across all regions.',
+				followingText: 'Now turning to Q3 budget',
+				sentenceCount: 2,
+				silenceMs: 0,
+				speechDurationMs: 6400,
+				waitCount: 1,
+			}),
+			'split',
+		)
+		nextReply = {
+			status: 200,
+			body: {
+				answers: {
+					segment_action: { choice: 'wait', probabilities: { split: 0.5, wait: 0.5 } },
+				},
+			},
+		}
+		assert.equal(
+			await decider.decideSplit({
+				track: 'mic',
+				text: '低置信度等待。',
+				silenceMs: 0,
+				speechDurationMs: 3000,
+				waitCount: 0,
+			}),
+			'split',
+		)
+		nextReply = { status: 503, body: { error: 'down' } }
+		assert.equal(
+			await decider.decideSplit({
+				track: 'mic',
+				text: '服务端异常兜底。',
+				silenceMs: 0,
+				speechDurationMs: 3000,
+				waitCount: 0,
+			}),
+			'split',
+		)
+		assert.equal(deciderStarts.length, 4)
+		assert.deepEqual(deciderOutcomes, ['wait', 'split', 'fallback', 'fallback'])
+
+		const failingDecider = new MagpieJevSegmentDecider({
+			baseUrl: 'http://127.0.0.1:3425/v1',
+			fetchImpl: (async () => {
+				throw new Error('network down')
+			}) as typeof fetch,
+		})
+		assert.equal(
+			await failingDecider.decideSplit({
+				track: 'mic',
+				text: '断网兜底。',
+				silenceMs: 0,
+				speechDurationMs: 2000,
+				waitCount: 0,
+			}),
+			'split',
+		)
+
+		// 3. Full live stream flow: period settle dwell -> Jev 'wait' -> accumulate -> Jev 'split' -> backstops
 		class ControlledGeminiWs extends EventEmitter {
 			readyState = 1
 			sent: Array<Record<string, unknown>> = []
@@ -538,16 +651,31 @@ describe('STT and LLM Providers', () => {
 			}
 		}
 
+		const deciderCalls: Array<{ text: string; followingText?: string; waitCount: number }> = []
+		const scriptedDecider: SegmentDecider = {
+			async decideSplit(input) {
+				deciderCalls.push({
+					text: input.text,
+					followingText: input.followingText,
+					waitCount: input.waitCount,
+				})
+				return deciderCalls.length === 1 ? 'wait' : 'split'
+			},
+		}
+
 		let ctrlWs!: ControlledGeminiWs
 		const events: SttTranscriptEvent[] = []
 		const gemini = new GeminiSttProvider({
 			apiKey: 'test-key',
-			longPauseMs: 200,
-			sentencePauseMs: 100,
-			softSentenceChars: 40,
-			multiSentenceChars: 25,
-			sentenceAgeMs: 500,
-			maxParagraphMs: 600,
+			segmentDecider: scriptedDecider,
+			sentenceSettleMs: 300,
+			sentenceRecentGraceMs: 100,
+			minParagraphChars: 35,
+			hardParagraphChars: 140,
+			jevCooldownMs: 200,
+			maxJevWaits: 2,
+			longPauseMs: 400,
+			maxParagraphMs: 900,
 			flushGraceMs: 25,
 			createWebSocket: () => {
 				const ws = new ControlledGeminiWs()
@@ -568,114 +696,106 @@ describe('STT and LLM Providers', () => {
 				(m) => (m.realtimeInput as Record<string, unknown> | undefined)?.audioStreamEnd === true,
 			).length
 
-		// 1. Signal 2 (stabilized sentence boundary): graduates finished sentences while keeping unfinished tail live
+		// Short sentence below minParagraphChars does NOT split or call Jev while speaker continues
 		session.pushPcm('mic', speech, 100)
-		ctrlWs.pushServerTranscription('interim', '第一句正在')
-		ctrlWs.pushServerTranscription(
-			'final',
-			'第一句已经说完了。第二句也完整结束了。第三句才说到一半',
-		)
+		ctrlWs.pushServerTranscription('final', '好的。')
+		session.pushPcm('mic', speech, 400)
+		assert.equal(deciderCalls.length, 0)
+		assert.equal(events.filter((e) => e.type === 'final').length, 0)
+
+		// Period arrives with enough length (>= 35 weighted units): must STILL wait sentenceSettleMs (300ms)!
+		ctrlWs.pushServerTranscription('final', '先说明一下今天评审的核心架构背景。下一句刚开头')
+		assert.equal(deciderCalls.length, 0)
+		session.pushPcm('mic', speech, 500)
+		session.pushPcm('mic', speech, 600)
+		assert.equal(deciderCalls.length, 0)
+
+		// At t=700 (300ms after period observed at t=400): Jev is called and returns 'wait' -> keeps accumulating!
+		session.pushPcm('mic', speech, 700)
+		await new Promise((r) => setTimeout(r, 15))
+		assert.equal(deciderCalls.length, 1)
+		assert.equal(deciderCalls[0]?.text, '好的。先说明一下今天评审的核心架构背景。')
+		assert.equal(deciderCalls[0]?.followingText, '下一句刚开头')
+		assert.equal(events.filter((e) => e.type === 'final').length, 0)
+		assert.equal(countAudioStreamEnds(), 0)
+
+		// Speaker finishes 2nd sentence + starts 3rd sentence; after cooldown (200ms) + recent grace (100ms) -> Jev returns 'split'
+		session.pushPcm('mic', speech, 800)
+		ctrlWs.pushServerTranscription('final', '因为缓存层过期触发了全区重试。接下来看改进措施')
+		session.pushPcm('mic', speech, 900)
+		await new Promise((r) => setTimeout(r, 15))
+		assert.equal(deciderCalls.length, 2)
 		const finals1 = events.filter((e) => e.type === 'final')
 		assert.equal(finals1.length, 1)
-		assert.equal(finals1[0]?.text, '第一句已经说完了。第二句也完整结束了。')
+		assert.equal(
+			finals1[0]?.text,
+			'好的。先说明一下今天评审的核心架构背景。下一句刚开头因为缓存层过期触发了全区重试。',
+		)
 		const tailInterim = [...events].reverse().find((e) => e.type === 'interim')
-		assert.equal(tailInterim?.text, '第三句才说到一半')
+		assert.equal(tailInterim?.text, '接下来看改进措施')
 		assert.equal(countAudioStreamEnds(), 0)
 
-		// 2. Short silence (100ms) mid-sentence does NOT cut unfinished sentence!
-		session.pushPcm('mic', silence, 200)
+		// Backstop 1: long pause (>= 400ms silence) graduates remaining unpunctuated tail cleanly + dedupes late echo
+		session.pushPcm('mic', silence, 1000)
+		session.pushPcm('mic', silence, 1100)
+		session.pushPcm('mic', silence, 1200)
 		assert.equal(events.filter((e) => e.type === 'final').length, 1)
-
-		// 3. Speaker finishes sentence + natural pause (100ms >= sentencePauseMs) -> graduates cleanly
-		session.pushPcm('mic', speech, 300)
-		ctrlWs.pushServerTranscription('final', '现在补全了。')
-		session.pushPcm('mic', silence, 400)
+		session.pushPcm('mic', silence, 1300)
 		const finals2 = events.filter((e) => e.type === 'final')
 		assert.equal(finals2.length, 2)
-		assert.equal(finals2[1]?.text, '第三句才说到一半现在补全了。')
+		assert.equal(finals2[1]?.text, '接下来看改进措施')
+		ctrlWs.pushServerTranscription('final', '看改进措施')
+		assert.equal(events.filter((e) => e.type === 'final').length, 2)
 		assert.equal(countAudioStreamEnds(), 0)
 
-		// 4. Signal 1 (long pause >= 200ms) graduates unpunctuated speech AND strips late Gemini echo
-		session.pushPcm('mic', speech, 500)
-		ctrlWs.pushServerTranscription('interim', '没有标点但停顿很久')
-		session.pushPcm('mic', silence, 600)
-		assert.equal(events.filter((e) => e.type === 'final').length, 2)
-		session.pushPcm('mic', silence, 700)
+		// Backstop 2: hardParagraphChars cap (140) graduates settled cumulative interim immediately without blocking on Jev
+		session.pushPcm('mic', speech, 1400)
+		ctrlWs.pushServerTranscription(
+			'interim',
+			'We should focus on system reliability first and verify every regional failover path carefully. Then we can measure real customer impact across all tenants. Next we will review',
+		)
 		const finals3 = events.filter((e) => e.type === 'final')
 		assert.equal(finals3.length, 3)
-		assert.equal(finals3[2]?.text, '没有标点但停顿很久')
-		// Late echo from Gemini is silently deduplicated
-		ctrlWs.pushServerTranscription('final', '停顿很久')
-		assert.equal(events.filter((e) => e.type === 'final').length, 3)
+		assert.equal(
+			finals3[2]?.text,
+			'We should focus on system reliability first and verify every regional failover path carefully. Then we can measure real customer impact across all tenants.',
+		)
+		ctrlWs.pushServerTranscription(
+			'interim',
+			'We should focus on system reliability first, and verify every regional failover path carefully. Then we can measure real customer impact across all tenants. Next we will review rollout',
+		)
+		const strippedInterim = [...events].reverse().find((e) => e.type === 'interim')
+		assert.equal(strippedInterim?.text, 'Next we will review rollout')
 		assert.equal(countAudioStreamEnds(), 0)
 
-		// 5. Safety cap (maxParagraphMs with zero periods) splits at Chinese comma keeping trailing clause live
-		for (let t = 800; t <= 1400; t += 100) {
+		// Backstop 3: maxParagraphMs with zero periods splits cleanly at Chinese comma keeping trailing clause live
+		ctrlWs.pushServerTranscription('final', 'Next we will review rollout')
+		for (let t = 1500; t <= 2400; t += 100) {
 			session.pushPcm('mic', speech, t)
-			if (t === 900) {
-				ctrlWs.pushServerTranscription(
-					'final',
-					'这是一段连续不停顿没有句号的发言，后面紧跟着新的半句',
-				)
+			if (t === 1500) {
+				ctrlWs.pushServerTranscription('final', '，这是一段没有句号的超长连续口述，后面留着尾巴')
 			}
 		}
 		const finals4 = events.filter((e) => e.type === 'final')
 		assert.equal(finals4.length, 4)
-		assert.equal(finals4[3]?.text, '这是一段连续不停顿没有句号的发言，')
+		assert.equal(finals4[3]?.text, 'Next we will review rollout，这是一段没有句号的超长连续口述，')
 		assert.equal(countAudioStreamEnds(), 0)
 
-		// 6. Continuous cumulative interimInputTranscription (before Gemini emits inputTranscription):
-		// graduates stable finished sentences once speaker moves into next sentence, and deduplicates cumulative updates
-		session.pushPcm('mic', speech, 1500)
-		ctrlWs.pushServerTranscription(
-			'interim',
-			'We should focus on system reliability first. Then we can measure real impact. Next we will review',
-		)
-		// First hit records stable candidate; second hit confirms stability and graduates finished sentences
-		ctrlWs.pushServerTranscription(
-			'interim',
-			'We should focus on system reliability first. Then we can measure real impact. Next we will review the rollout plan',
-		)
-		const finalsAfterInterimGrad = events.filter((e) => e.type === 'final')
-		assert.equal(finalsAfterInterimGrad.length, 5)
-		assert.equal(
-			finalsAfterInterimGrad[4]?.text,
-			'后面紧跟着新的半句We should focus on system reliability first. Then we can measure real impact.',
-		)
-		// Subsequent cumulative interim with minor edit in earlier graduated sentence strips prefix cleanly
-		ctrlWs.pushServerTranscription(
-			'interim',
-			'We should focus on system reliability first, Then we can measure real impact. Next we will review the rollout plan together',
-		)
-		const strippedInterim = [...events].reverse().find((e) => e.type === 'interim')
-		assert.equal(strippedInterim?.text, 'Next we will review the rollout plan together')
-		// Eventual inputTranscription covering the same utterance strips the already-graduated prefix
-		// and graduates the remaining complete sentence cleanly
-		ctrlWs.pushServerTranscription(
-			'final',
-			'We should focus on system reliability first. Then we can measure real impact. Next we will review the rollout plan together.',
-		)
-		const finalsAfterDedupedFinal = events.filter((e) => e.type === 'final')
-		assert.equal(finalsAfterDedupedFinal.length, 6)
-		assert.equal(finalsAfterDedupedFinal[5]?.text, 'Next we will review the rollout plan together.')
-		assert.equal(countAudioStreamEnds(), 0)
-
-		// 7. forceSplit on speaker change graduates stabilized committed text under old speaker and keeps hypothesis under new speaker
-		ctrlWs.pushServerTranscription('final', '第一位最后的半句')
+		// Speaker change forceSplit graduates stabilized text under old speaker and keeps new hypothesis under new speaker
 		ctrlWs.pushServerTranscription('interim', '新发言人的开场')
 		session.forceSplit?.({ reason: 'speaker_change', nextSpeakerLabel: '远端-2' })
-		const finals7 = events.filter((e) => e.type === 'final')
-		assert.equal(finals7.length, 7)
-		assert.equal(finals7[6]?.text, '第一位最后的半句')
-		assert.equal(finals7[6]?.speakerLabel, '我')
+		const finals5 = events.filter((e) => e.type === 'final')
+		assert.equal(finals5.length, 5)
+		assert.equal(finals5[4]?.text, '后面留着尾巴')
+		assert.equal(finals5[4]?.speakerLabel, '我')
 		assert.equal(countAudioStreamEnds(), 0)
 
-		// 8. Explicit close sends audioStreamEnd and flushes remaining hypothesis under new speaker
+		// Explicit close sends audioStreamEnd once and flushes remaining hypothesis under new speaker
 		await session.close()
 		const afterCloseFinals = events.filter((e) => e.type === 'final')
-		assert.equal(afterCloseFinals.length, 8)
-		assert.equal(afterCloseFinals[7]?.text, '新发言人的开场')
-		assert.equal(afterCloseFinals[7]?.speakerLabel, '远端-2')
+		assert.equal(afterCloseFinals.length, 6)
+		assert.equal(afterCloseFinals[5]?.text, '新发言人的开场')
+		assert.equal(afterCloseFinals[5]?.speakerLabel, '远端-2')
 		assert.equal(countAudioStreamEnds(), 1)
 	})
 })
