@@ -305,7 +305,7 @@ export function SettingsView({
 				</div>
 			</div>
 
-			<div className="md:min-h-0 md:flex-1 md:overflow-y-auto md:pr-1">
+			<div className="md:-mx-2 md:min-h-0 md:flex-1 md:overflow-y-auto md:px-2 md:pt-1">
 				<div className="grid w-full max-w-5xl items-start gap-basalt-layout-lg pb-basalt-layout-lg xl:grid-cols-[minmax(0,1fr)_200px]">
 					<div className="min-w-0 space-y-basalt-layout-lg">
 						<section id="set-workspace">
