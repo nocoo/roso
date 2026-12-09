@@ -6,11 +6,15 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import type WebSocket from 'ws'
 import {
+	AZURE_AI_SCOPE,
+	AzCliTokenProvider,
+	AzureMaiSttProvider,
 	buildGeminiLiveWsUrl,
 	dedupeHypothesis,
 	endsWithSentenceBoundary,
 	GeminiSttProvider,
 	groupWordAnnotations,
+	isAllowedAzureAiHost,
 	joinTranscriptSegment,
 	MagpieJevSegmentDecider,
 	MagpieLlmProvider,
@@ -853,5 +857,261 @@ describe('STT and LLM Providers', () => {
 		assert.equal(afterCloseFinals[5]?.text, 'But')
 		assert.equal(afterCloseFinals[5]?.speakerLabel, '远端-3')
 		assert.equal(countAudioStreamEnds(), 1)
+	})
+
+	it('streams Azure MAI-Transcribe-2 via az Entra token, supports forceSplit, and calibrates via MAI-Transcribe-2.5', async () => {
+		assert.equal(isAllowedAzureAiHost('demo.services.ai.azure.com'), true)
+		assert.equal(isAllowedAzureAiHost('demo.openai.azure.com'), true)
+		assert.equal(isAllowedAzureAiHost('demo.cognitiveservices.azure.com.'), true)
+		assert.equal(isAllowedAzureAiHost('evil.example.com'), false)
+		assert.equal(isAllowedAzureAiHost('demo.services.ai.azure.com/path'), false)
+		assert.equal(isAllowedAzureAiHost('demo.services.ai.azure.com:443'), false)
+		assert.equal(isAllowedAzureAiHost(''), false)
+
+		let tokenCalls = 0
+		const tokenProvider = new AzCliTokenProvider('tenant-1', async (tenantId, scope) => {
+			tokenCalls += 1
+			assert.equal(tenantId, 'tenant-1')
+			assert.equal(scope, AZURE_AI_SCOPE)
+			return 'entra-bearer-token'
+		})
+		assert.equal(await tokenProvider.getToken(), 'entra-bearer-token')
+		assert.equal(await tokenProvider.getToken(), 'entra-bearer-token')
+		assert.equal(tokenCalls, 1)
+
+		class FakeMaiWs extends EventEmitter {
+			readyState = 1
+			sent: Array<Record<string, unknown>> = []
+			send(data: string) {
+				const parsed = JSON.parse(data) as Record<string, unknown>
+				this.sent.push(parsed)
+				if (parsed.type === 'session.update') {
+					setImmediate(() => {
+						this.emit('message', Buffer.from('not-json'))
+						this.emit('message', Buffer.from(JSON.stringify({ type: 'session.updated' })))
+					})
+				} else if (parsed.type === 'input_audio_buffer.commit') {
+					setImmediate(() => {
+						this.emit(
+							'message',
+							Buffer.from(
+								JSON.stringify({
+									type: 'error',
+									error: { code: 'input_audio_buffer_commit_empty', message: 'buffer is empty' },
+								}),
+							),
+						)
+						this.emit(
+							'message',
+							Buffer.from(
+								JSON.stringify({
+									type: 'conversation.item.input_audio_transcription.completed',
+									transcript: 'Hello MAI!',
+								}),
+							),
+						)
+					})
+				}
+			}
+			close() {
+				this.readyState = 3
+			}
+			terminate() {
+				this.readyState = 3
+			}
+		}
+
+		const capturedHeaders: Record<string, string>[] = []
+		const sockets: FakeMaiWs[] = []
+		const dir = mkdtempSync(join(tmpdir(), 'roso-mai-test-'))
+		try {
+			const wavPath = join(dir, 'sample.wav')
+			writeFileSync(wavPath, Buffer.from('RIFF0000WAVEfmt '))
+
+			let fetchCalls = 0
+			const mai = new AzureMaiSttProvider({
+				host: 'demo.services.ai.azure.com',
+				tenantId: 'tenant-1',
+				streamingDeployment: 'mai-transcribe-2-streaming',
+				fastModel: 'MAI-Transcribe-2.5',
+				flushGraceMs: 25,
+				tokenProvider,
+				createWebSocket: (url, headers) => {
+					assert.equal(url, 'wss://demo.services.ai.azure.com/mai/v1/realtime?intent=transcription')
+					capturedHeaders.push(headers)
+					const ws = new FakeMaiWs()
+					sockets.push(ws)
+					setImmediate(() => ws.emit('open'))
+					return ws as unknown as WebSocket
+				},
+				fetchImpl: (async (url, init) => {
+					fetchCalls += 1
+					assert.equal(
+						String(url),
+						'https://demo.services.ai.azure.com/speechtotext/transcriptions:transcribe?api-version=2025-10-15',
+					)
+					const hdrs = init?.headers as Record<string, string>
+					assert.equal(hdrs.Authorization, 'Bearer entra-bearer-token')
+					assert.equal(init?.redirect, 'manual')
+					if (fetchCalls === 1) {
+						return new Response(
+							JSON.stringify({
+								phrases: [
+									{
+										speaker: 2,
+										locale: 'zh-CN',
+										offsetMilliseconds: 1000,
+										durationMilliseconds: 2500,
+										text: '已启用 MAI-Transcribe-2.5 校准',
+									},
+									{ speaker: 1, text: '   ' },
+								],
+							}),
+							{ status: 200 },
+						)
+					}
+					return new Response('unauthorized', { status: 401 })
+				}) as typeof fetch,
+			})
+
+			const events: SttTranscriptEvent[] = []
+			const session = await mai.createStreamSession({
+				track: 'remote',
+				language: 'zh',
+				onEvent: (ev) => events.push(ev),
+			})
+			assert.equal(capturedHeaders[0]?.Authorization, 'Bearer entra-bearer-token')
+			const activeWs = sockets[0]
+			assert.ok(activeWs)
+			const setupMsg = activeWs.sent.find((m) => m.type === 'session.update') as {
+				session?: { audio?: { input?: { transcription?: { model?: string; language?: string } } } }
+			}
+			assert.equal(
+				setupMsg?.session?.audio?.input?.transcription?.model,
+				'mai-transcribe-2-streaming',
+			)
+			assert.equal(setupMsg?.session?.audio?.input?.transcription?.language, 'zh')
+
+			const speech = new Int16Array(1600).fill(2000)
+			session.pushPcm('remote', speech, 100)
+			activeWs.emit(
+				'message',
+				Buffer.from(
+					JSON.stringify({
+						type: 'conversation.item.input_audio_transcription.delta',
+						delta: 'Hello ',
+					}),
+				),
+			)
+			activeWs.emit(
+				'message',
+				Buffer.from(
+					JSON.stringify({
+						type: 'conversation.item.input_audio_transcription.intermediate',
+						intermediate: 'Hello MAI!',
+					}),
+				),
+			)
+			assert.equal(
+				events.some((e) => e.type === 'interim' && e.text === 'Hello MAI!'),
+				true,
+			)
+
+			// Speaker switch forceSplit graduates confirmed text under old speaker and switches label
+			session.forceSplit?.({ reason: 'speaker_change', nextSpeakerLabel: '远端-2' })
+			activeWs.emit(
+				'message',
+				Buffer.from(
+					JSON.stringify({
+						type: 'conversation.item.input_audio_transcription.delta',
+						delta: '新发言人发言',
+					}),
+				),
+			)
+			assert.equal(
+				events.some(
+					(e) => e.type === 'interim' && e.speakerLabel === '远端-2' && e.text.includes('新发言人'),
+				),
+				true,
+			)
+
+			// Real error event propagates; empty buffer error is ignored; WS runtime error after ready emits error
+			activeWs.emit(
+				'message',
+				Buffer.from(
+					JSON.stringify({
+						type: 'error',
+						error: { code: 'rate_limit', message: 'slow down' },
+					}),
+				),
+			)
+			activeWs.emit('error', new Error('mai socket drop'))
+			assert.equal(
+				events.some((e) => e.type === 'error' && e.message === 'slow down'),
+				true,
+			)
+			assert.equal(
+				events.some((e) => e.type === 'error' && e.message === 'mai socket drop'),
+				true,
+			)
+
+			// Completed event without transcript falls back to buffered text
+			activeWs.emit(
+				'message',
+				Buffer.from(
+					JSON.stringify({
+						type: 'conversation.item.input_audio_transcription.completed',
+					}),
+				),
+			)
+
+			session.commit()
+			await new Promise((r) => setTimeout(r, 40))
+			await session.close()
+			assert.equal(
+				events.some((e) => e.type === 'final'),
+				true,
+			)
+
+			// Batch MAI-Transcribe-2.5 calibration + HTTP error path
+			const phrases = await mai.transcribeFile({
+				wavPath,
+				hotwords: ['Rosō', 'MAI-Transcribe-2.5'],
+			})
+			assert.equal(phrases.length, 1)
+			assert.equal(phrases[0]?.speaker, 2)
+			assert.equal(phrases[0]?.text, '已启用 MAI-Transcribe-2.5 校准')
+			await assert.rejects(() => mai.transcribeFile({ wavPath }), /MAI-Transcribe-2\.5 HTTP 401/)
+
+			// Probe success, probe failure on token error, & invalid host failure
+			const probeOk = await mai.probeConnection()
+			assert.equal(probeOk.ok, true)
+			assert.match(probeOk.message, /Entra ID/)
+
+			const failingTokenMai = new AzureMaiSttProvider({
+				host: 'demo.services.ai.azure.com',
+				tenantId: '',
+				tokenProvider: new AzCliTokenProvider('', async () => {
+					throw new Error('az login required')
+				}),
+			})
+			const probeFail = await failingTokenMai.probeConnection()
+			assert.equal(probeFail.ok, false)
+			assert.match(probeFail.message, /az login required/)
+
+			const invalidHostMai = new AzureMaiSttProvider({ host: 'evil.example.com', tenantId: '' })
+			const probeBad = await invalidHostMai.probeConnection()
+			assert.equal(probeBad.ok, false)
+			await assert.rejects(
+				() => invalidHostMai.createStreamSession({ track: 'mic', onEvent: () => {} }),
+				/Invalid Azure AI host/,
+			)
+			await assert.rejects(
+				() => invalidHostMai.transcribeFile({ wavPath }),
+				/Invalid Azure AI host/,
+			)
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
 	})
 })

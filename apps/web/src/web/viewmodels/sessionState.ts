@@ -555,7 +555,11 @@ export function summarizeSystemMonitor(input: {
 		(m) => m.status === 'live' || m.status === 'paused',
 	).length
 	const isMockStt = input.settings?.stt.provider === 'mock'
-	const sttReady = !input.settings || isMockStt || Boolean(input.settings.stt.hasApiKey)
+	const isMaiStt = input.settings?.stt.provider === 'mai'
+	const sttReady =
+		!input.settings ||
+		isMockStt ||
+		(isMaiStt ? Boolean(input.settings.stt.maiHost.trim()) : Boolean(input.settings.stt.hasApiKey))
 	const sttError = categoryStats.stt.latest?.status === 'error'
 	const sttRunning = categoryStats.stt.running > 0
 
@@ -671,7 +675,7 @@ export function summarizeSystemMonitor(input: {
 			stt: {
 				status: sttError || !sttReady ? 'error' : sttRunning || activeSessions > 0 ? 'busy' : 'ok',
 				label: sttError ? '流异常' : !sttReady ? '未配置' : activeSessions > 0 ? '流式' : '就绪',
-				meta: isMockStt ? 'Mock' : 'Gemini',
+				meta: isMockStt ? 'Mock' : isMaiStt ? 'MAI' : 'Gemini',
 			},
 			llm: {
 				status: llmRunning ? 'busy' : llmError ? 'error' : 'ok',
@@ -766,9 +770,14 @@ export function deriveLiveStageModels(input: {
 	}
 
 	const isMockStt = input.settings?.stt.provider === 'mock'
+	const isMaiStt = input.settings?.stt.provider === 'mai'
 	const sttModel = isMockStt
 		? 'mock-stt'
-		: input.settings?.stt.streamingModel || latestStt?.model || 'gemini-3.5-transcribe-live'
+		: isMaiStt
+			? input.settings?.stt.maiStreamingDeployment ||
+				latestStt?.model ||
+				'mai-transcribe-2-streaming'
+			: input.settings?.stt.streamingModel || latestStt?.model || 'gemini-3.5-transcribe-live'
 	let sttState: LiveStageModelState = 'ok'
 	let sttStatusText = '监听中'
 	if (input.paused) {
@@ -954,7 +963,7 @@ export function deriveLiveStageModels(input: {
 			state: sttState,
 			statusText: sttStatusText,
 			detail: latestStt?.detail || latestStt?.label || '实时流式语音识别',
-			meta: isMockStt ? 'Mock' : '16kHz PCM',
+			meta: isMockStt ? 'Mock' : isMaiStt ? 'Entra ID · 16kHz' : '16kHz PCM',
 		},
 		...(diarizationChip ? { diarization: diarizationChip } : {}),
 		...(audioJevChip ? { audioJev: audioJevChip } : {}),

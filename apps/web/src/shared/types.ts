@@ -262,6 +262,8 @@ export interface PublicLlmConfig {
 	hasApiKey: boolean
 }
 
+export type SttProviderType = 'gemini' | 'mai' | 'mock'
+
 export type SttApiKeySource = 'custom' | 'env' | 'magpie' | 'none'
 
 export type AudioIntelProfile = 'off' | 'diarization' | 'lite' | 'full'
@@ -301,11 +303,15 @@ export interface AppSettings {
 	llm: LlmConfig
 	translationLlm: LlmConfig
 	stt: {
-		provider: 'gemini' | 'mock'
+		provider: SttProviderType
 		baseUrl: string
 		apiKey: string
 		streamingModel: string
 		batchModel: string
+		maiHost: string
+		azureTenantId: string
+		maiStreamingDeployment: string
+		maiFastModel: string
 	}
 	audioIntel: AudioIntelSettings
 	translation: TranslationSettings
@@ -318,12 +324,16 @@ export interface PublicAppSettings {
 	llm: PublicLlmConfig
 	translationLlm: PublicLlmConfig
 	stt: {
-		provider: 'gemini' | 'mock'
+		provider: SttProviderType
 		baseUrl: string
 		hasApiKey: boolean
 		apiKeySource: SttApiKeySource
 		streamingModel: string
 		batchModel: string
+		maiHost: string
+		azureTenantId: string
+		maiStreamingDeployment: string
+		maiFastModel: string
 		segmentationModel: string
 	}
 	audioIntel: AudioIntelSettings

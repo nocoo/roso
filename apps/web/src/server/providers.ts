@@ -1,11 +1,31 @@
+import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { promisify } from 'node:util'
 import WebSocket from 'ws'
 import type { AudioTrack, ReasoningEffort } from '../shared/types.ts'
+
+const execFileAsync = promisify(execFile)
 
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
 export const DEFAULT_GEMINI_STREAMING_MODEL = 'gemini-3.5-transcribe-live'
 export const DEFAULT_GEMINI_BATCH_MODEL = 'gemini-3.5-transcribe'
+export const DEFAULT_MAI_STREAMING_DEPLOYMENT = 'mai-transcribe-2-streaming'
+export const DEFAULT_MAI_FAST_MODEL = 'MAI-Transcribe-2.5'
 export const DEFAULT_SEGMENTATION_MODEL = 'typesafe/jev-latest'
+
+export const AZURE_AI_SCOPE = 'https://ai.azure.com/.default'
+
+const ALLOWED_AZURE_SUFFIXES = [
+	'.services.ai.azure.com',
+	'.openai.azure.com',
+	'.cognitiveservices.azure.com',
+]
+
+export function isAllowedAzureAiHost(host: string): boolean {
+	const cleaned = host.trim().toLowerCase().replace(/\.$/, '')
+	if (!cleaned || cleaned.includes('/') || cleaned.includes(':')) return false
+	return ALLOWED_AZURE_SUFFIXES.some((suffix) => cleaned.endsWith(suffix))
+}
 
 export type SegmentDecision = 'split' | 'wait'
 
@@ -741,6 +761,561 @@ export class SilenceSegmenter {
 	}
 }
 
+const AZ_CLI_CANDIDATES = ['az', '/opt/homebrew/bin/az', '/usr/local/bin/az']
+
+export class AzCliTokenProvider {
+	private cachedToken = ''
+	private expiresAtMs = 0
+	private readonly tenantId: string
+	private readonly fetchTokenFn?: (tenantId: string, scope: string) => Promise<string>
+
+	constructor(
+		tenantId: string,
+		fetchTokenFn?: (tenantId: string, scope: string) => Promise<string>,
+	) {
+		this.tenantId = tenantId.trim()
+		this.fetchTokenFn = fetchTokenFn
+	}
+
+	async getToken(scope = AZURE_AI_SCOPE): Promise<string> {
+		if (this.cachedToken && Date.now() + 120_000 < this.expiresAtMs) {
+			return this.cachedToken
+		}
+		if (this.fetchTokenFn) {
+			this.cachedToken = await this.fetchTokenFn(this.tenantId, scope)
+			this.expiresAtMs = Date.now() + 15 * 60_000
+			return this.cachedToken
+		}
+
+		const args = ['account', 'get-access-token', '--scope', scope, '--output', 'json']
+		if (this.tenantId) {
+			args.push('--tenant', this.tenantId)
+		}
+		const candidates = process.env.AZ_CLI_PATH?.trim()
+			? [process.env.AZ_CLI_PATH.trim(), ...AZ_CLI_CANDIDATES]
+			: AZ_CLI_CANDIDATES
+
+		let stdout = ''
+		let lastErr: unknown
+		for (const bin of candidates) {
+			try {
+				const out = await execFileAsync(bin, args, { timeout: 15_000 })
+				stdout = out.stdout
+				lastErr = null
+				break
+			} catch (err) {
+				lastErr = err
+				const code = (err as NodeJS.ErrnoException | undefined)?.code
+				if (code !== 'ENOENT') {
+					break
+				}
+			}
+		}
+		if (lastErr) {
+			const detail =
+				(lastErr as { stderr?: string }).stderr?.trim() ||
+				(lastErr instanceof Error ? lastErr.message : String(lastErr))
+			throw new Error(
+				`Azure CLI token error (请先确认本机 az login / Managed Identity 有效): ${detail.slice(0, 240)}`,
+			)
+		}
+
+		const parsed = JSON.parse(stdout) as { accessToken: string; expiresOn?: string }
+		this.cachedToken = parsed.accessToken.trim()
+		this.expiresAtMs = parsed.expiresOn
+			? new Date(parsed.expiresOn).getTime()
+			: Date.now() + 30 * 60_000
+		return this.cachedToken
+	}
+}
+
+interface LiveParagraphTrackerOptions {
+	track: AudioTrack
+	onEvent: (event: SttTranscriptEvent) => void
+	segmentDecider?: SegmentDecider
+	sentenceSettleMs: number
+	sentenceRecentGraceMs: number
+	minParagraphChars: number
+	hardParagraphChars: number
+	jevCooldownMs: number
+	maxJevWaits: number
+	longPauseMs: number
+	maxParagraphMs: number
+	amplitudeThreshold: number
+	flushGraceMs: number
+	sendExplicitCommit: () => void
+	onParagraphCleared?: () => void
+}
+
+function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
+	let lastStartMs = 0
+	let paragraphStartMs: number | null = null
+	let speechStartMs: number | null = null
+	let lastSpeechEndMs = 0
+	let latestTimestampMs = 0
+	let committedText = ''
+	let hypothesisText = ''
+	let graduatedPrefix = ''
+	const recentEmittedTurns: string[] = []
+	let periodCandidateHead = ''
+	let periodFirstSeenAtMs: number | null = null
+	let periodLastExtendedAtMs = 0
+	let jevWaitCount = 0
+	let lastWaitedHead = ''
+	let nextJevEligibleAtMs = 0
+	let decisionInFlight = false
+	let graduationGeneration = 0
+	let hasSpeechInParagraph = false
+	let speechMsInParagraph = 0
+	let silentMsSinceSpeech = 0
+	let pendingCommitFlush = false
+	let flushTimer: ReturnType<typeof setTimeout> | null = null
+	let closed = false
+	let speakerLabel = opts.track === 'mic' ? '我' : '远端'
+
+	const resetCandidateTracking = () => {
+		periodCandidateHead = ''
+		periodFirstSeenAtMs = null
+		periodLastExtendedAtMs = 0
+		jevWaitCount = 0
+		lastWaitedHead = ''
+		nextJevEligibleAtMs = 0
+		decisionInFlight = false
+		graduationGeneration += 1
+	}
+
+	const emitInterim = () => {
+		const fullText = joinTranscriptSegment(committedText, hypothesisText)
+		if (!fullText) return
+		const displayHypothesis =
+			committedText && fullText.startsWith(committedText)
+				? fullText.slice(committedText.length)
+				: hypothesisText
+		const startMs = paragraphStartMs ?? speechStartMs ?? latestTimestampMs
+		const endMs = Math.max(startMs, lastSpeechEndMs > 0 ? lastSpeechEndMs : latestTimestampMs)
+		opts.onEvent({
+			type: 'interim',
+			track: opts.track,
+			speakerLabel,
+			text: fullText,
+			confirmedText: committedText,
+			hypothesisText: displayHypothesis,
+			startMs,
+			endMs,
+		})
+	}
+
+	const stripAgainstRecentEmitted = (text: string, minUnits = 5): string => {
+		let current = normalizeCjkSpacing(text).trim()
+		for (const prev of recentEmittedTurns) {
+			if (!current) break
+			current = stripGraduatedPrefix(prev, current, minUnits)
+		}
+		return current
+	}
+
+	const emitGraduatedChunk = (
+		head: string,
+		remainingCommitted: string,
+		remainingHypothesis: string,
+		consumedHypothesisText = '',
+		notifyCleared = true,
+	) => {
+		const cleanHead = stripAgainstRecentEmitted(normalizeCjkSpacing(head).trim(), 5)
+		const startMs = paragraphStartMs ?? speechStartMs ?? lastStartMs
+		const rawEndMs = Math.max(startMs, lastSpeechEndMs > 0 ? lastSpeechEndMs : latestTimestampMs)
+		const totalLen =
+			Math.max(1, head.trim().length) + remainingCommitted.length + remainingHypothesis.length
+		const hasRemainder = Boolean(remainingCommitted || remainingHypothesis)
+		const endMs = hasRemainder
+			? Math.max(
+					startMs,
+					Math.round(startMs + (rawEndMs - startMs) * (head.trim().length / Math.max(1, totalLen))),
+				)
+			: rawEndMs
+
+		committedText = remainingCommitted
+		hypothesisText = remainingHypothesis
+		resetCandidateTracking()
+		const cleanConsumedHyp = normalizeCjkSpacing(consumedHypothesisText).trim()
+		if (cleanConsumedHyp) {
+			graduatedPrefix = joinTranscriptSegment(graduatedPrefix, cleanConsumedHyp).slice(-1600)
+		}
+
+		paragraphStartMs = hasRemainder ? endMs : null
+		speechStartMs = hasRemainder ? endMs : null
+		if (!hasRemainder) {
+			lastSpeechEndMs = 0
+			hasSpeechInParagraph = false
+			speechMsInParagraph = 0
+			silentMsSinceSpeech = 0
+		} else {
+			speechMsInParagraph = Math.max(0, rawEndMs - endMs)
+			silentMsSinceSpeech = 0
+		}
+
+		if (cleanHead) {
+			recentEmittedTurns.push(cleanHead)
+			if (recentEmittedTurns.length > 4) recentEmittedTurns.shift()
+			opts.onEvent({
+				type: 'final',
+				track: opts.track,
+				speakerLabel,
+				text: cleanHead,
+				startMs,
+				endMs,
+			})
+			lastStartMs = endMs
+		}
+
+		if (hasRemainder) {
+			emitInterim()
+		} else if (notifyCleared) {
+			opts.onParagraphCleared?.()
+		}
+	}
+
+	const graduateApprovedHead = (targetHead: string) => {
+		const cleanTarget = normalizeCjkSpacing(targetHead).trim()
+		if (!cleanTarget) return
+		if (committedText && (committedText === cleanTarget || committedText.startsWith(cleanTarget))) {
+			const remCommitted = committedText.slice(cleanTarget.length).trim()
+			emitGraduatedChunk(cleanTarget, remCommitted, hypothesisText, '')
+			return
+		}
+		const hypConsumed = committedText
+			? stripGraduatedPrefix(committedText, cleanTarget)
+			: cleanTarget
+		const remHyp = hypConsumed ? stripGraduatedPrefix(hypConsumed, hypothesisText) : hypothesisText
+		emitGraduatedChunk(cleanTarget, '', remHyp, hypConsumed)
+	}
+
+	const findPeriodCandidate = (): {
+		head: string
+		tail: string
+		sentenceCount: number
+	} | null => {
+		const combined = joinTranscriptSegment(committedText, hypothesisText)
+		if (!combined) return null
+		return splitAtSentenceBoundary(combined)
+	}
+
+	const syncPeriodCandidate = (nowMs: number, eligible: boolean) => {
+		const candidate = findPeriodCandidate()
+		if (!candidate) {
+			periodCandidateHead = ''
+			periodFirstSeenAtMs = null
+			periodLastExtendedAtMs = 0
+			return null
+		}
+		if (candidate.head !== periodCandidateHead) {
+			if (!periodCandidateHead || !candidate.head.startsWith(periodCandidateHead)) {
+				periodFirstSeenAtMs = eligible ? nowMs : null
+			}
+			periodCandidateHead = candidate.head
+			periodLastExtendedAtMs = nowMs
+		}
+		if (eligible && periodFirstSeenAtMs === null) {
+			periodFirstSeenAtMs = nowMs
+			periodLastExtendedAtMs = nowMs
+		}
+		return candidate
+	}
+
+	const isCandidateSettled = (nowMs: number): boolean => {
+		if (periodFirstSeenAtMs === null) return false
+		const sinceFirst = nowMs - periodFirstSeenAtMs
+		const sinceLast = nowMs - periodLastExtendedAtMs
+		return (
+			sinceFirst >= opts.sentenceSettleMs &&
+			(sinceLast >= opts.sentenceRecentGraceMs || silentMsSinceSpeech >= opts.sentenceRecentGraceMs)
+		)
+	}
+
+	const evaluateSegmentation = (nowMs: number) => {
+		if (closed || pendingCommitFlush) return
+
+		const buffered = joinTranscriptSegment(committedText, hypothesisText).trim()
+		if (!buffered) {
+			if (silentMsSinceSpeech >= opts.longPauseMs) {
+				hasSpeechInParagraph = false
+				silentMsSinceSpeech = 0
+			}
+			return
+		}
+
+		// Backstop 1: true long silence graduates remaining speech without interrupting live WS
+		if (silentMsSinceSpeech >= opts.longPauseMs) {
+			emitGraduatedChunk(buffered, '', '', hypothesisText)
+			return
+		}
+
+		const rawCandidate = findPeriodCandidate()
+		const headScore = rawCandidate ? weightedTranscriptLength(rawCandidate.head) : 0
+		const hasEnoughContext =
+			headScore >= opts.minParagraphChars || silentMsSinceSpeech >= opts.sentenceSettleMs
+		const candidate = syncPeriodCandidate(nowMs, hasEnoughContext)
+		if (candidate) {
+			if (headScore >= opts.hardParagraphChars || speechMsInParagraph >= opts.maxParagraphMs) {
+				graduateApprovedHead(candidate.head)
+				return
+			}
+
+			if (decisionInFlight || !hasEnoughContext || !isCandidateSettled(nowMs)) return
+
+			if (jevWaitCount >= opts.maxJevWaits) {
+				graduateApprovedHead(candidate.head)
+				return
+			}
+
+			if (lastWaitedHead) {
+				const hasNewSentence = candidate.head.length > lastWaitedHead.length
+				const cooldownElapsed = nowMs >= nextJevEligibleAtMs
+				const pausedAgain = silentMsSinceSpeech >= opts.sentenceSettleMs
+				if ((!hasNewSentence && !pausedAgain) || !cooldownElapsed) {
+					return
+				}
+			}
+
+			if (!opts.segmentDecider) {
+				graduateApprovedHead(candidate.head)
+				return
+			}
+
+			const targetHead = candidate.head
+			const gen = graduationGeneration
+			decisionInFlight = true
+			void opts.segmentDecider
+				.decideSplit({
+					track: opts.track,
+					text: targetHead,
+					followingText: candidate.tail,
+					sentenceCount: candidate.sentenceCount,
+					silenceMs: silentMsSinceSpeech,
+					speechDurationMs: speechMsInParagraph,
+					waitCount: jevWaitCount,
+				})
+				.then(
+					(decision) => {
+						if (closed || gen !== graduationGeneration) return
+						decisionInFlight = false
+						if (decision === 'wait') {
+							jevWaitCount += 1
+							lastWaitedHead = targetHead
+							nextJevEligibleAtMs = latestTimestampMs + opts.jevCooldownMs
+							return
+						}
+						graduateApprovedHead(targetHead)
+					},
+					() => {
+						if (closed || gen !== graduationGeneration) return
+						decisionInFlight = false
+						graduateApprovedHead(targetHead)
+					},
+				)
+			return
+		}
+
+		if (speechMsInParagraph >= opts.maxParagraphMs) {
+			if (committedText) {
+				const clause = splitAtClauseBoundary(committedText)
+				if (clause?.head) {
+					emitGraduatedChunk(clause.head, clause.tail, hypothesisText, '')
+					return
+				}
+				emitGraduatedChunk(committedText, '', hypothesisText, '')
+				return
+			}
+			if (hypothesisText) {
+				const clause = splitAtClauseBoundary(hypothesisText)
+				if (clause?.head) {
+					emitGraduatedChunk(clause.head, '', clause.tail, clause.head)
+					return
+				}
+				emitGraduatedChunk(hypothesisText, '', '', hypothesisText)
+			}
+		}
+	}
+
+	const flushAll = (notifyCleared = false) => {
+		if (flushTimer) {
+			clearTimeout(flushTimer)
+			flushTimer = null
+		}
+		pendingCommitFlush = false
+		const finalText = joinTranscriptSegment(committedText, hypothesisText).trim()
+		if (finalText) {
+			emitGraduatedChunk(finalText, '', '', hypothesisText, notifyCleared)
+			return
+		}
+		committedText = ''
+		hypothesisText = ''
+		resetCandidateTracking()
+		paragraphStartMs = null
+		speechStartMs = null
+		lastSpeechEndMs = 0
+		hasSpeechInParagraph = false
+		speechMsInParagraph = 0
+		silentMsSinceSpeech = 0
+	}
+
+	const requestExplicitCommit = () => {
+		if (pendingCommitFlush) return
+		pendingCommitFlush = true
+		opts.sendExplicitCommit()
+		flushTimer = setTimeout(() => {
+			flushTimer = null
+			flushAll(false)
+		}, opts.flushGraceMs)
+	}
+
+	return {
+		get speakerLabel() {
+			return speakerLabel
+		},
+		get lastStartMs() {
+			return lastStartMs
+		},
+		get latestTimestampMs() {
+			return latestTimestampMs
+		},
+		onAudioFrame(pcm16: Int16Array, timestampMs: number) {
+			latestTimestampMs = timestampMs
+			let maxAmp = 0
+			for (let i = 0; i < pcm16.length; i++) {
+				const amp = Math.abs(pcm16[i] ?? 0)
+				if (amp > maxAmp) maxAmp = amp
+			}
+			const chunkMs = (pcm16.length / 16000) * 1000
+
+			if (maxAmp >= opts.amplitudeThreshold) {
+				const frameStartMs = Math.max(0, Math.round(timestampMs - chunkMs))
+				if (speechStartMs === null) speechStartMs = frameStartMs
+				lastSpeechEndMs = Math.max(lastSpeechEndMs, timestampMs)
+				hasSpeechInParagraph = true
+				silentMsSinceSpeech = 0
+				speechMsInParagraph += chunkMs
+				evaluateSegmentation(timestampMs)
+				return
+			}
+
+			if (!hasSpeechInParagraph && !committedText && !hypothesisText) return
+			silentMsSinceSpeech += chunkMs
+			speechMsInParagraph += chunkMs
+			evaluateSegmentation(timestampMs)
+		},
+		recordTimestamp(timestampMs: number) {
+			latestTimestampMs = timestampMs
+		},
+		onHypothesis(rawInterim: string) {
+			const cleaned = rawInterim.trim()
+			if (!cleaned) return
+			const afterPrefix = stripGraduatedPrefix(graduatedPrefix, cleaned)
+			const afterCommitted = committedText
+				? dedupeHypothesis(committedText, afterPrefix)
+				: afterPrefix
+			const deduped = stripAgainstRecentEmitted(afterCommitted, 5)
+			if (deduped) {
+				if (paragraphStartMs === null) paragraphStartMs = speechStartMs ?? latestTimestampMs
+				hypothesisText = deduped
+				emitInterim()
+				evaluateSegmentation(latestTimestampMs)
+			}
+		},
+		onDelta(rawDelta: string) {
+			if (!rawDelta) return
+			const afterPrefix = graduatedPrefix
+				? stripGraduatedPrefix(graduatedPrefix, rawDelta)
+				: rawDelta
+			const deduped = stripAgainstRecentEmitted(afterPrefix, 5)
+			if (!deduped) return
+			if (paragraphStartMs === null) paragraphStartMs = speechStartMs ?? latestTimestampMs
+			committedText = joinTranscriptSegment(committedText, deduped)
+			if (hypothesisText) {
+				const trimmed = dedupeHypothesis(committedText, hypothesisText)
+				hypothesisText = trimmed.length < hypothesisText.length ? trimmed : ''
+			}
+			emitInterim()
+			evaluateSegmentation(latestTimestampMs)
+		},
+		onCommitted(rawFinal: string) {
+			const cleaned = rawFinal.trim()
+			if (!cleaned) return
+			const afterPrefix = stripGraduatedPrefix(graduatedPrefix, cleaned)
+			graduatedPrefix = ''
+			const deduped = stripAgainstRecentEmitted(afterPrefix, 5)
+			if (deduped) {
+				if (paragraphStartMs === null) paragraphStartMs = speechStartMs ?? latestTimestampMs
+				committedText = joinTranscriptSegment(committedText, deduped)
+				hypothesisText = ''
+				if (pendingCommitFlush) {
+					flushAll(false)
+				} else {
+					emitInterim()
+					evaluateSegmentation(latestTimestampMs)
+				}
+			} else if (pendingCommitFlush) {
+				flushAll(false)
+			}
+		},
+		onServerCompleted(rawTranscript: string) {
+			const fallback = joinTranscriptSegment(committedText, hypothesisText)
+			const candidate = rawTranscript.trim() ? rawTranscript.trim() : fallback
+			const afterPrefix = stripGraduatedPrefix(graduatedPrefix, candidate)
+			graduatedPrefix = ''
+			const deduped = stripAgainstRecentEmitted(afterPrefix, 5)
+			if (flushTimer) {
+				clearTimeout(flushTimer)
+				flushTimer = null
+			}
+			pendingCommitFlush = false
+			if (deduped) {
+				emitGraduatedChunk(deduped, '', '', '', false)
+				return
+			}
+			committedText = ''
+			hypothesisText = ''
+			resetCandidateTracking()
+			paragraphStartMs = null
+			speechStartMs = null
+			lastSpeechEndMs = 0
+			hasSpeechInParagraph = false
+			speechMsInParagraph = 0
+			silentMsSinceSpeech = 0
+		},
+		commit() {
+			if (committedText || hypothesisText) {
+				requestExplicitCommit()
+				return
+			}
+			pendingCommitFlush = true
+			opts.sendExplicitCommit()
+		},
+		forceSplit(splitOpts: { reason: 'speaker_change'; nextSpeakerLabel?: string }) {
+			if (committedText) {
+				emitGraduatedChunk(committedText, '', hypothesisText, '')
+			} else if (
+				hypothesisText &&
+				(weightedTranscriptLength(hypothesisText) >= 10 || endsWithSentenceBoundary(hypothesisText))
+			) {
+				emitGraduatedChunk(hypothesisText, '', '', hypothesisText)
+			}
+			if (splitOpts.nextSpeakerLabel?.trim()) {
+				speakerLabel = splitOpts.nextSpeakerLabel.trim()
+				if (hypothesisText) emitInterim()
+			}
+		},
+		async prepareClose(waitForServerFlush: () => Promise<void>) {
+			closed = true
+			graduationGeneration += 1
+			decisionInFlight = false
+			pendingCommitFlush = true
+			await waitForServerFlush()
+			flushAll(false)
+		},
+	}
+}
+
 export interface GeminiSttOptions {
 	apiKey: string
 	baseUrl?: string
@@ -821,32 +1396,8 @@ export class GeminiSttProvider implements SttProvider {
 		const wsUrl = buildGeminiLiveWsUrl(this.baseUrl, this.apiKey)
 		const ws = this.createWs(wsUrl)
 
-		let lastStartMs = 0
-		let paragraphStartMs: number | null = null
-		let speechStartMs: number | null = null
-		let lastSpeechEndMs = 0
-		let latestTimestampMs = 0
-		let committedText = ''
-		let hypothesisText = ''
-		let graduatedPrefix = ''
-		const recentEmittedTurns: string[] = []
-		let periodCandidateHead = ''
-		let periodFirstSeenAtMs: number | null = null
-		let periodLastExtendedAtMs = 0
-		let jevWaitCount = 0
-		let lastWaitedHead = ''
-		let nextJevEligibleAtMs = 0
-		let decisionInFlight = false
-		let graduationGeneration = 0
-		let hasSpeechInParagraph = false
-		let speechMsInParagraph = 0
-		let silentMsSinceSpeech = 0
-		let pendingCommitFlush = false
-		let flushTimer: ReturnType<typeof setTimeout> | null = null
-		let closed = false
 		let ready = false
 		const pendingChunks: string[] = []
-		let speakerLabel = options.track === 'mic' ? '我' : '远端'
 
 		const sendAudioChunk = (b64: string) => {
 			ws.send(
@@ -861,313 +1412,26 @@ export class GeminiSttProvider implements SttProvider {
 			)
 		}
 
-		const resetCandidateTracking = () => {
-			periodCandidateHead = ''
-			periodFirstSeenAtMs = null
-			periodLastExtendedAtMs = 0
-			jevWaitCount = 0
-			lastWaitedHead = ''
-			nextJevEligibleAtMs = 0
-			decisionInFlight = false
-			graduationGeneration += 1
-		}
-
-		const emitInterim = () => {
-			const fullText = joinTranscriptSegment(committedText, hypothesisText)
-			if (!fullText) return
-			const displayHypothesis =
-				committedText && fullText.startsWith(committedText)
-					? fullText.slice(committedText.length)
-					: hypothesisText
-			const startMs = paragraphStartMs ?? speechStartMs ?? latestTimestampMs
-			const endMs = Math.max(startMs, lastSpeechEndMs > 0 ? lastSpeechEndMs : latestTimestampMs)
-			options.onEvent({
-				type: 'interim',
-				track: options.track,
-				speakerLabel,
-				text: fullText,
-				confirmedText: committedText,
-				hypothesisText: displayHypothesis,
-				startMs,
-				endMs,
-			})
-		}
-
-		const stripAgainstRecentEmitted = (text: string, minUnits = 5): string => {
-			let current = normalizeCjkSpacing(text).trim()
-			for (const prev of recentEmittedTurns) {
-				if (!current) break
-				current = stripGraduatedPrefix(prev, current, minUnits)
-			}
-			return current
-		}
-
-		const emitGraduatedChunk = (
-			head: string,
-			remainingCommitted: string,
-			remainingHypothesis: string,
-			consumedHypothesisText = '',
-		) => {
-			const cleanHead = stripAgainstRecentEmitted(normalizeCjkSpacing(head).trim(), 5)
-			const startMs = paragraphStartMs ?? speechStartMs ?? lastStartMs
-			const rawEndMs = Math.max(startMs, lastSpeechEndMs > 0 ? lastSpeechEndMs : latestTimestampMs)
-			const totalLen =
-				Math.max(1, head.trim().length) + remainingCommitted.length + remainingHypothesis.length
-			const hasRemainder = Boolean(remainingCommitted || remainingHypothesis)
-			const endMs = hasRemainder
-				? Math.max(
-						startMs,
-						Math.round(
-							startMs + (rawEndMs - startMs) * (head.trim().length / Math.max(1, totalLen)),
-						),
-					)
-				: rawEndMs
-
-			committedText = remainingCommitted
-			hypothesisText = remainingHypothesis
-			resetCandidateTracking()
-			const cleanConsumedHyp = normalizeCjkSpacing(consumedHypothesisText).trim()
-			if (cleanConsumedHyp) {
-				graduatedPrefix = joinTranscriptSegment(graduatedPrefix, cleanConsumedHyp).slice(-1600)
-			}
-
-			paragraphStartMs = hasRemainder ? endMs : null
-			speechStartMs = hasRemainder ? endMs : null
-			if (!hasRemainder) {
-				lastSpeechEndMs = 0
-				hasSpeechInParagraph = false
-				speechMsInParagraph = 0
-				silentMsSinceSpeech = 0
-			} else {
-				speechMsInParagraph = Math.max(0, rawEndMs - endMs)
-				silentMsSinceSpeech = 0
-			}
-
-			if (cleanHead) {
-				recentEmittedTurns.push(cleanHead)
-				if (recentEmittedTurns.length > 4) recentEmittedTurns.shift()
-				options.onEvent({
-					type: 'final',
-					track: options.track,
-					speakerLabel,
-					text: cleanHead,
-					startMs,
-					endMs,
-				})
-				lastStartMs = endMs
-			}
-
-			if (hasRemainder) {
-				emitInterim()
-			}
-		}
-
-		const graduateApprovedHead = (targetHead: string) => {
-			const cleanTarget = normalizeCjkSpacing(targetHead).trim()
-			if (!cleanTarget) return
-			if (
-				committedText &&
-				(committedText === cleanTarget || committedText.startsWith(cleanTarget))
-			) {
-				const remCommitted = committedText.slice(cleanTarget.length).trim()
-				emitGraduatedChunk(cleanTarget, remCommitted, hypothesisText, '')
-				return
-			}
-			const hypConsumed = committedText
-				? stripGraduatedPrefix(committedText, cleanTarget)
-				: cleanTarget
-			const remHyp = hypConsumed
-				? stripGraduatedPrefix(hypConsumed, hypothesisText)
-				: hypothesisText
-			emitGraduatedChunk(cleanTarget, '', remHyp, hypConsumed)
-		}
-
-		const findPeriodCandidate = (): {
-			head: string
-			tail: string
-			sentenceCount: number
-		} | null => {
-			const combined = joinTranscriptSegment(committedText, hypothesisText)
-			if (!combined) return null
-			return splitAtSentenceBoundary(combined)
-		}
-
-		const syncPeriodCandidate = (nowMs: number, eligible: boolean) => {
-			const candidate = findPeriodCandidate()
-			if (!candidate) {
-				periodCandidateHead = ''
-				periodFirstSeenAtMs = null
-				periodLastExtendedAtMs = 0
-				return null
-			}
-			if (candidate.head !== periodCandidateHead) {
-				if (!periodCandidateHead || !candidate.head.startsWith(periodCandidateHead)) {
-					periodFirstSeenAtMs = eligible ? nowMs : null
+		const tracker = createLiveParagraphTracker({
+			track: options.track,
+			onEvent: options.onEvent,
+			segmentDecider: this.segmentDecider,
+			sentenceSettleMs: this.sentenceSettleMs,
+			sentenceRecentGraceMs: this.sentenceRecentGraceMs,
+			minParagraphChars: this.minParagraphChars,
+			hardParagraphChars: this.hardParagraphChars,
+			jevCooldownMs: this.jevCooldownMs,
+			maxJevWaits: this.maxJevWaits,
+			longPauseMs: this.longPauseMs,
+			maxParagraphMs: this.maxParagraphMs,
+			amplitudeThreshold: this.amplitudeThreshold,
+			flushGraceMs: this.flushGraceMs,
+			sendExplicitCommit: () => {
+				if (ws.readyState === WebSocket.OPEN) {
+					ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
 				}
-				periodCandidateHead = candidate.head
-				periodLastExtendedAtMs = nowMs
-			}
-			if (eligible && periodFirstSeenAtMs === null) {
-				periodFirstSeenAtMs = nowMs
-				periodLastExtendedAtMs = nowMs
-			}
-			return candidate
-		}
-
-		const isCandidateSettled = (nowMs: number): boolean => {
-			if (periodFirstSeenAtMs === null) return false
-			const sinceFirst = nowMs - periodFirstSeenAtMs
-			const sinceLast = nowMs - periodLastExtendedAtMs
-			return (
-				sinceFirst >= this.sentenceSettleMs &&
-				(sinceLast >= this.sentenceRecentGraceMs ||
-					silentMsSinceSpeech >= this.sentenceRecentGraceMs)
-			)
-		}
-
-		const evaluateSegmentation = (nowMs: number) => {
-			if (closed || pendingCommitFlush) return
-
-			const buffered = joinTranscriptSegment(committedText, hypothesisText).trim()
-			if (!buffered) {
-				if (silentMsSinceSpeech >= this.longPauseMs) {
-					hasSpeechInParagraph = false
-					silentMsSinceSpeech = 0
-				}
-				return
-			}
-
-			// Backstop 1: true long silence graduates remaining speech without interrupting Gemini Live WS
-			if (silentMsSinceSpeech >= this.longPauseMs) {
-				emitGraduatedChunk(buffered, '', '', hypothesisText)
-				return
-			}
-
-			const rawCandidate = findPeriodCandidate()
-			const headScore = rawCandidate ? weightedTranscriptLength(rawCandidate.head) : 0
-			// Avoid chopping tiny short sentences unless speaker has also paused past settle dwell
-			const hasEnoughContext =
-				headScore >= this.minParagraphChars || silentMsSinceSpeech >= this.sentenceSettleMs
-			const candidate = syncPeriodCandidate(nowMs, hasEnoughContext)
-			if (candidate) {
-				// Backstop 2: hard paragraph length or max duration cap graduates cleanly at settled period
-				if (headScore >= this.hardParagraphChars || speechMsInParagraph >= this.maxParagraphMs) {
-					graduateApprovedHead(candidate.head)
-					return
-				}
-
-				if (decisionInFlight || !hasEnoughContext || !isCandidateSettled(nowMs)) return
-
-				// Backstop 3: after maxJevWaits deferrals, graduate at the confirmed period boundary
-				if (jevWaitCount >= this.maxJevWaits) {
-					graduateApprovedHead(candidate.head)
-					return
-				}
-
-				// After a Jev 'wait', wait for a new sentence or cooldown/pause before re-asking
-				if (lastWaitedHead) {
-					const hasNewSentence = candidate.head.length > lastWaitedHead.length
-					const cooldownElapsed = nowMs >= nextJevEligibleAtMs
-					const pausedAgain = silentMsSinceSpeech >= this.sentenceSettleMs
-					if ((!hasNewSentence && !pausedAgain) || !cooldownElapsed) {
-						return
-					}
-				}
-
-				if (!this.segmentDecider) {
-					graduateApprovedHead(candidate.head)
-					return
-				}
-
-				const targetHead = candidate.head
-				const gen = graduationGeneration
-				decisionInFlight = true
-				void this.segmentDecider
-					.decideSplit({
-						track: options.track,
-						text: targetHead,
-						followingText: candidate.tail,
-						sentenceCount: candidate.sentenceCount,
-						silenceMs: silentMsSinceSpeech,
-						speechDurationMs: speechMsInParagraph,
-						waitCount: jevWaitCount,
-					})
-					.then(
-						(decision) => {
-							if (closed || gen !== graduationGeneration) return
-							decisionInFlight = false
-							if (decision === 'wait') {
-								jevWaitCount += 1
-								lastWaitedHead = targetHead
-								nextJevEligibleAtMs = latestTimestampMs + this.jevCooldownMs
-								return
-							}
-							graduateApprovedHead(targetHead)
-						},
-						() => {
-							if (closed || gen !== graduationGeneration) return
-							decisionInFlight = false
-							graduateApprovedHead(targetHead)
-						},
-					)
-				return
-			}
-
-			// Backstop 4: max duration elapsed with zero periods at all -> split cleanly at clause boundary
-			if (speechMsInParagraph >= this.maxParagraphMs) {
-				if (committedText) {
-					const clause = splitAtClauseBoundary(committedText)
-					if (clause?.head) {
-						emitGraduatedChunk(clause.head, clause.tail, hypothesisText, '')
-						return
-					}
-					emitGraduatedChunk(committedText, '', hypothesisText, '')
-					return
-				}
-				if (hypothesisText) {
-					const clause = splitAtClauseBoundary(hypothesisText)
-					if (clause?.head) {
-						emitGraduatedChunk(clause.head, '', clause.tail, clause.head)
-						return
-					}
-					emitGraduatedChunk(hypothesisText, '', '', hypothesisText)
-				}
-			}
-		}
-
-		const flushAll = () => {
-			if (flushTimer) {
-				clearTimeout(flushTimer)
-				flushTimer = null
-			}
-			pendingCommitFlush = false
-			const finalText = joinTranscriptSegment(committedText, hypothesisText).trim()
-			if (finalText) {
-				emitGraduatedChunk(finalText, '', '', hypothesisText)
-				return
-			}
-			committedText = ''
-			hypothesisText = ''
-			resetCandidateTracking()
-			paragraphStartMs = null
-			speechStartMs = null
-			lastSpeechEndMs = 0
-			hasSpeechInParagraph = false
-			speechMsInParagraph = 0
-			silentMsSinceSpeech = 0
-		}
-
-		const requestExplicitCommit = () => {
-			if (pendingCommitFlush) return
-			pendingCommitFlush = true
-			if (ws.readyState === WebSocket.OPEN) {
-				ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
-			}
-			flushTimer = setTimeout(() => {
-				flushTimer = null
-				flushAll()
-			}, this.flushGraceMs)
-		}
+			},
+		})
 
 		await new Promise<void>((resolveReady, rejectReady) => {
 			const timer = setTimeout(() => {
@@ -1184,10 +1448,10 @@ export class GeminiSttProvider implements SttProvider {
 				options.onEvent({
 					type: 'error',
 					track: options.track,
-					speakerLabel,
+					speakerLabel: tracker.speakerLabel,
 					text: '',
-					startMs: lastStartMs,
-					endMs: latestTimestampMs,
+					startMs: tracker.lastStartMs,
+					endMs: tracker.latestTimestampMs,
 					message: err instanceof Error ? err.message : 'Gemini Live WebSocket error',
 				})
 			})
@@ -1237,10 +1501,10 @@ export class GeminiSttProvider implements SttProvider {
 					options.onEvent({
 						type: 'error',
 						track: options.track,
-						speakerLabel,
+						speakerLabel: tracker.speakerLabel,
 						text: '',
-						startMs: lastStartMs,
-						endMs: latestTimestampMs,
+						startMs: tracker.lastStartMs,
+						endMs: tracker.latestTimestampMs,
 						message: errMsg,
 					})
 					return
@@ -1256,41 +1520,19 @@ export class GeminiSttProvider implements SttProvider {
 
 				const rawInterim = serverContent.interimInputTranscription?.text?.trim()
 				if (rawInterim) {
-					const afterPrefix = stripGraduatedPrefix(graduatedPrefix, rawInterim)
-					const deduped = stripAgainstRecentEmitted(afterPrefix, 5)
-					if (deduped) {
-						if (paragraphStartMs === null) paragraphStartMs = speechStartMs ?? latestTimestampMs
-						hypothesisText = deduped
-						emitInterim()
-						evaluateSegmentation(latestTimestampMs)
-					}
+					tracker.onHypothesis(rawInterim)
 				}
 
 				const rawFinal = serverContent.inputTranscription?.text?.trim()
 				if (rawFinal) {
-					const afterPrefix = stripGraduatedPrefix(graduatedPrefix, rawFinal)
-					graduatedPrefix = ''
-					const deduped = stripAgainstRecentEmitted(afterPrefix, 5)
-					if (deduped) {
-						if (paragraphStartMs === null) paragraphStartMs = speechStartMs ?? latestTimestampMs
-						committedText = joinTranscriptSegment(committedText, deduped)
-						hypothesisText = ''
-						if (pendingCommitFlush) {
-							flushAll()
-						} else {
-							emitInterim()
-							evaluateSegmentation(latestTimestampMs)
-						}
-					} else if (pendingCommitFlush) {
-						flushAll()
-					}
+					tracker.onCommitted(rawFinal)
 				}
 			})
 		})
 
 		return {
 			pushPcm: (_track, pcm16, timestampMs) => {
-				latestTimestampMs = timestampMs
+				tracker.recordTimestamp(timestampMs)
 				const bytes = Buffer.from(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength)
 				const b64 = bytes.toString('base64')
 				if (!ready) {
@@ -1300,65 +1542,21 @@ export class GeminiSttProvider implements SttProvider {
 				if (ws.readyState !== WebSocket.OPEN) return
 
 				sendAudioChunk(b64)
-
-				let maxAmp = 0
-				for (let i = 0; i < pcm16.length; i++) {
-					const amp = Math.abs(pcm16[i] ?? 0)
-					if (amp > maxAmp) maxAmp = amp
-				}
-				const chunkMs = (pcm16.length / 16000) * 1000
-
-				if (maxAmp >= this.amplitudeThreshold) {
-					const frameStartMs = Math.max(0, Math.round(timestampMs - chunkMs))
-					if (speechStartMs === null) speechStartMs = frameStartMs
-					lastSpeechEndMs = Math.max(lastSpeechEndMs, timestampMs)
-					hasSpeechInParagraph = true
-					silentMsSinceSpeech = 0
-					speechMsInParagraph += chunkMs
-					evaluateSegmentation(timestampMs)
-					return
-				}
-
-				if (!hasSpeechInParagraph && !committedText && !hypothesisText) return
-				silentMsSinceSpeech += chunkMs
-				speechMsInParagraph += chunkMs
-				evaluateSegmentation(timestampMs)
+				tracker.onAudioFrame(pcm16, timestampMs)
 			},
 			commit() {
-				if (committedText || hypothesisText) {
-					requestExplicitCommit()
-					return
-				}
-				if (ws.readyState === WebSocket.OPEN) {
-					pendingCommitFlush = true
-					ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
-				}
+				tracker.commit()
 			},
 			forceSplit(splitOpts) {
-				if (committedText) {
-					emitGraduatedChunk(committedText, '', hypothesisText, '')
-				} else if (
-					hypothesisText &&
-					(weightedTranscriptLength(hypothesisText) >= 10 ||
-						endsWithSentenceBoundary(hypothesisText))
-				) {
-					emitGraduatedChunk(hypothesisText, '', '', hypothesisText)
-				}
-				if (splitOpts.nextSpeakerLabel?.trim()) {
-					speakerLabel = splitOpts.nextSpeakerLabel.trim()
-					if (hypothesisText) emitInterim()
-				}
+				tracker.forceSplit(splitOpts)
 			},
 			close: async () => {
-				closed = true
-				graduationGeneration += 1
-				decisionInFlight = false
-				if (ws.readyState === WebSocket.OPEN) {
-					pendingCommitFlush = true
-					ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
-					await new Promise((r) => setTimeout(r, this.flushGraceMs))
-				}
-				flushAll()
+				await tracker.prepareClose(async () => {
+					if (ws.readyState === WebSocket.OPEN) {
+						ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
+						await new Promise((r) => setTimeout(r, this.flushGraceMs))
+					}
+				})
 				if (ws.readyState === WebSocket.OPEN) {
 					ws.close(1000, 'done')
 				}
@@ -1483,6 +1681,361 @@ export class GeminiSttProvider implements SttProvider {
 				ok: false,
 				latencyMs: Math.round(performance.now() - t0),
 				message: err instanceof Error ? err.message : 'Gemini API 不可达',
+			}
+		}
+	}
+}
+
+export interface AzureMaiOptions {
+	host: string
+	tenantId: string
+	streamingDeployment?: string
+	fastModel?: string
+	segmentDecider?: SegmentDecider
+	sentenceSettleMs?: number
+	sentenceRecentGraceMs?: number
+	minParagraphChars?: number
+	hardParagraphChars?: number
+	jevCooldownMs?: number
+	maxJevWaits?: number
+	longPauseMs?: number
+	maxParagraphMs?: number
+	amplitudeThreshold?: number
+	flushGraceMs?: number
+	tokenProvider?: AzCliTokenProvider
+	createWebSocket?: (url: string, headers: Record<string, string>) => WebSocket
+	fetchImpl?: typeof globalThis.fetch
+}
+
+export class AzureMaiSttProvider implements SttProvider {
+	readonly id = 'azure-mai'
+	readonly capabilities: SttCapabilities = {
+		supportsStreaming: true,
+		supportsDiarization: true,
+		supportsHotwords: true,
+		supportedLanguages: ['zh', 'en', 'ja'],
+	}
+
+	private readonly host: string
+	private readonly streamingDeployment: string
+	private readonly fastModel: string
+	private readonly segmentDecider?: SegmentDecider
+	private readonly sentenceSettleMs: number
+	private readonly sentenceRecentGraceMs: number
+	private readonly minParagraphChars: number
+	private readonly hardParagraphChars: number
+	private readonly jevCooldownMs: number
+	private readonly maxJevWaits: number
+	private readonly longPauseMs: number
+	private readonly maxParagraphMs: number
+	private readonly amplitudeThreshold: number
+	private readonly flushGraceMs: number
+	private readonly tokens: AzCliTokenProvider
+	private readonly createWs: (url: string, headers: Record<string, string>) => WebSocket
+	private readonly fetchFn: typeof globalThis.fetch
+
+	constructor(options: AzureMaiOptions) {
+		this.host = options.host.trim()
+		this.streamingDeployment =
+			options.streamingDeployment?.trim() || DEFAULT_MAI_STREAMING_DEPLOYMENT
+		this.fastModel = options.fastModel?.trim() || DEFAULT_MAI_FAST_MODEL
+		this.segmentDecider = options.segmentDecider
+		this.sentenceSettleMs = options.sentenceSettleMs ?? 2400
+		this.sentenceRecentGraceMs = options.sentenceRecentGraceMs ?? 1200
+		this.minParagraphChars = options.minParagraphChars ?? 90
+		this.hardParagraphChars = options.hardParagraphChars ?? 340
+		this.jevCooldownMs = options.jevCooldownMs ?? 3000
+		this.maxJevWaits = options.maxJevWaits ?? 2
+		this.longPauseMs = options.longPauseMs ?? 2800
+		this.maxParagraphMs = options.maxParagraphMs ?? 55_000
+		this.amplitudeThreshold = options.amplitudeThreshold ?? 380
+		this.flushGraceMs = options.flushGraceMs ?? 250
+		this.tokens = options.tokenProvider ?? new AzCliTokenProvider(options.tenantId)
+		this.createWs =
+			options.createWebSocket ??
+			((url, headers) => new WebSocket(url, { headers, handshakeTimeout: 15_000 }))
+		this.fetchFn = options.fetchImpl ?? globalThis.fetch
+	}
+
+	async createStreamSession(options: {
+		track: AudioTrack
+		language?: string
+		hotwords?: string[]
+		onEvent: (event: SttTranscriptEvent) => void
+	}): Promise<SttStreamSession> {
+		if (!isAllowedAzureAiHost(this.host)) {
+			throw new Error(`Invalid Azure AI host: ${this.host}`)
+		}
+		const token = await this.tokens.getToken(AZURE_AI_SCOPE)
+		const ws = this.createWs(`wss://${this.host}/mai/v1/realtime?intent=transcription`, {
+			Authorization: `Bearer ${token}`,
+		})
+
+		let ready = false
+		let hasUncommittedAudio = false
+		const pendingChunks: string[] = []
+
+		const sendCommitIfOpen = () => {
+			if (ws.readyState === WebSocket.OPEN && hasUncommittedAudio) {
+				hasUncommittedAudio = false
+				ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }))
+			}
+		}
+
+		const tracker = createLiveParagraphTracker({
+			track: options.track,
+			onEvent: options.onEvent,
+			segmentDecider: this.segmentDecider,
+			sentenceSettleMs: this.sentenceSettleMs,
+			sentenceRecentGraceMs: this.sentenceRecentGraceMs,
+			minParagraphChars: this.minParagraphChars,
+			hardParagraphChars: this.hardParagraphChars,
+			jevCooldownMs: this.jevCooldownMs,
+			maxJevWaits: this.maxJevWaits,
+			longPauseMs: this.longPauseMs,
+			maxParagraphMs: this.maxParagraphMs,
+			amplitudeThreshold: this.amplitudeThreshold,
+			flushGraceMs: this.flushGraceMs,
+			sendExplicitCommit: () => {
+				if (ws.readyState === WebSocket.OPEN) {
+					hasUncommittedAudio = false
+					ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }))
+				}
+			},
+			onParagraphCleared: sendCommitIfOpen,
+		})
+
+		await new Promise<void>((resolveReady, rejectReady) => {
+			const timer = setTimeout(() => {
+				ws.terminate()
+				rejectReady(new Error('Timed out waiting for MAI session.updated'))
+			}, 15_000)
+
+			ws.on('error', (err) => {
+				clearTimeout(timer)
+				if (!ready) {
+					rejectReady(err)
+					return
+				}
+				options.onEvent({
+					type: 'error',
+					track: options.track,
+					speakerLabel: tracker.speakerLabel,
+					text: '',
+					startMs: tracker.lastStartMs,
+					endMs: tracker.latestTimestampMs,
+					message: err instanceof Error ? err.message : 'MAI WebSocket error',
+				})
+			})
+
+			ws.on('open', () => {
+				ws.send(
+					JSON.stringify({
+						type: 'session.update',
+						event_id: 'roso-cfg-1',
+						session: {
+							type: 'transcription',
+							audio: {
+								input: {
+									format: { type: 'audio/pcm', rate: 16000 },
+									transcription: {
+										model: this.streamingDeployment,
+										...(options.language ? { language: options.language } : {}),
+									},
+									turn_detection: null,
+									noise_reduction: null,
+								},
+							},
+						},
+					}),
+				)
+			})
+
+			ws.on('message', (raw) => {
+				let msg: Record<string, unknown>
+				try {
+					msg = JSON.parse(raw.toString()) as Record<string, unknown>
+				} catch {
+					return
+				}
+				const type = typeof msg.type === 'string' ? msg.type : ''
+				if (type === 'session.updated') {
+					clearTimeout(timer)
+					ready = true
+					for (const b64 of pendingChunks.splice(0)) {
+						hasUncommittedAudio = true
+						ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: b64 }))
+					}
+					resolveReady()
+					return
+				}
+
+				if (type === 'error' || type.endsWith('.failed')) {
+					const errObj = (msg.error ?? msg) as Record<string, unknown>
+					const code = String(errObj.code ?? '')
+					const errMsg = String(errObj.message ?? '')
+					if (
+						code === 'input_audio_buffer_commit_empty' ||
+						errMsg.toLowerCase().includes('buffer is empty')
+					) {
+						return
+					}
+					options.onEvent({
+						type: 'error',
+						track: options.track,
+						speakerLabel: tracker.speakerLabel,
+						text: '',
+						startMs: tracker.lastStartMs,
+						endMs: tracker.latestTimestampMs,
+						message: errMsg || code || 'MAI transcription error',
+					})
+					return
+				}
+
+				if (type.endsWith('input_audio_transcription.delta')) {
+					const chunk =
+						typeof msg.delta === 'string'
+							? msg.delta
+							: typeof msg.transcript === 'string'
+								? msg.transcript
+								: ''
+					if (chunk) {
+						tracker.onDelta(chunk)
+					}
+				} else if (type.endsWith('.intermediate')) {
+					const nextIntermediate =
+						typeof msg.intermediate === 'string'
+							? msg.intermediate
+							: typeof msg.transcript === 'string'
+								? msg.transcript
+								: ''
+					if (nextIntermediate) {
+						tracker.onHypothesis(nextIntermediate)
+					}
+				} else if (type.endsWith('input_audio_transcription.completed')) {
+					const rawTranscript = typeof msg.transcript === 'string' ? msg.transcript : ''
+					tracker.onServerCompleted(rawTranscript)
+				}
+			})
+		})
+
+		return {
+			pushPcm: (_track, pcm16, timestampMs) => {
+				tracker.recordTimestamp(timestampMs)
+				const bytes = Buffer.from(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength)
+				const b64 = bytes.toString('base64')
+				if (!ready) {
+					if (pendingChunks.length < 256) pendingChunks.push(b64)
+					return
+				}
+				if (ws.readyState !== WebSocket.OPEN) return
+
+				hasUncommittedAudio = true
+				ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: b64 }))
+				tracker.onAudioFrame(pcm16, timestampMs)
+			},
+			commit() {
+				tracker.commit()
+			},
+			forceSplit(splitOpts) {
+				tracker.forceSplit(splitOpts)
+			},
+			close: async () => {
+				await tracker.prepareClose(async () => {
+					if (ws.readyState === WebSocket.OPEN) {
+						if (hasUncommittedAudio) {
+							hasUncommittedAudio = false
+							ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }))
+						}
+						await new Promise((r) => setTimeout(r, this.flushGraceMs))
+					}
+				})
+				if (ws.readyState === WebSocket.OPEN) {
+					ws.close(1000, 'done')
+				}
+			},
+		}
+	}
+
+	async transcribeFile(options: {
+		wavPath: string
+		hotwords?: string[]
+	}): Promise<FastTranscribedPhrase[]> {
+		if (!isAllowedAzureAiHost(this.host)) {
+			throw new Error(`Invalid Azure AI host: ${this.host}`)
+		}
+		const token = await this.tokens.getToken(AZURE_AI_SCOPE)
+		const wavBytes = readFileSync(options.wavPath)
+		const form = new FormData()
+		form.append('audio', new Blob([wavBytes], { type: 'audio/wav' }), 'audio.wav')
+
+		// Verified contract: omit locales for native 65-lang code-switching and omit diarization.maxSpeakers
+		const definition: Record<string, unknown> = {
+			diarization: { enabled: true },
+			enhancedMode: { enabled: true, model: this.fastModel },
+		}
+		if (options.hotwords && options.hotwords.length > 0) {
+			definition.phraseList = { phrases: options.hotwords.slice(0, 10_000) }
+		}
+		form.append('definition', JSON.stringify(definition))
+
+		const res = await this.fetchFn(
+			`https://${this.host}/speechtotext/transcriptions:transcribe?api-version=2025-10-15`,
+			{
+				method: 'POST',
+				headers: { Authorization: `Bearer ${token}` },
+				redirect: 'manual',
+				signal: AbortSignal.timeout(30_000),
+				body: form,
+			},
+		)
+
+		if (!res.ok) {
+			const detail = await res.text()
+			throw new Error(`MAI-Transcribe-2.5 HTTP ${res.status}: ${detail.slice(0, 240)}`)
+		}
+
+		const payload = (await res.json()) as {
+			phrases?: Array<{
+				speaker?: number
+				locale?: string
+				offsetMilliseconds?: number
+				durationMilliseconds?: number
+				text?: string
+			}>
+		}
+		return (payload.phrases ?? [])
+			.filter((p) => Boolean(p.text?.trim()))
+			.map((p) => ({
+				speaker: p.speaker ?? 0,
+				locale: p.locale ?? 'zh',
+				offsetMs: p.offsetMilliseconds ?? 0,
+				durationMs: p.durationMilliseconds ?? 0,
+				text: (p.text ?? '').trim(),
+			}))
+	}
+
+	async probeConnection(): Promise<{ ok: boolean; latencyMs: number; message: string }> {
+		const t0 = performance.now()
+		if (!isAllowedAzureAiHost(this.host)) {
+			return { ok: false, latencyMs: 0, message: '请填写合法的 *.services.ai.azure.com 域名' }
+		}
+		try {
+			const session = await this.createStreamSession({
+				track: 'mic',
+				onEvent: () => {},
+			})
+			await session.close()
+			return {
+				ok: true,
+				latencyMs: Math.round(performance.now() - t0),
+				message: 'Azure MAI 语音转录连接正常 (Entra ID)',
+			}
+		} catch (err) {
+			return {
+				ok: false,
+				latencyMs: Math.round(performance.now() - t0),
+				message: err instanceof Error ? err.message : 'Azure MAI 连接失败',
 			}
 		}
 	}

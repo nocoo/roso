@@ -7,6 +7,7 @@ import type {
 	AudioIntelProfile,
 	PublicAppSettings,
 	SttApiKeySource,
+	SttProviderType,
 } from '../shared/types.ts'
 import { DEFAULT_SEGMENTATION_MODEL } from './providers.ts'
 
@@ -14,10 +15,20 @@ const DEFAULT_ENABLED_PLUGINS = ['pptx-deck', 'weekly-report']
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
 const DEFAULT_GEMINI_STREAMING_MODEL = 'gemini-3.5-transcribe-live'
 const DEFAULT_GEMINI_BATCH_MODEL = 'gemini-3.5-transcribe'
+const DEFAULT_MAI_STREAMING_DEPLOYMENT = 'mai-transcribe-2-streaming'
+const DEFAULT_MAI_FAST_MODEL = 'MAI-Transcribe-2.5'
 const DEFAULT_AUDIO_INTEL_URL = 'http://127.0.0.1:57068'
 const DEFAULT_DIARIZATION_MODEL = 'mlx-community/Nemotron-3-Diarization-8bit'
 const DEFAULT_AUDIO_JEV_MODEL = 'vanch007/Qwen-Audio-3.1-Jev-MLX-4bit'
 export const DEFAULT_MAGPIE_PROVIDERS_PATH = join(homedir(), '.config', 'magpie', 'providers.json')
+
+const VALID_STT_PROVIDERS = new Set<SttProviderType>(['gemini', 'mai', 'mock'])
+
+function normalizeSttProvider(raw: unknown, fallback: SttProviderType): SttProviderType {
+	return typeof raw === 'string' && VALID_STT_PROVIDERS.has(raw as SttProviderType)
+		? (raw as SttProviderType)
+		: fallback
+}
 
 const VALID_AUDIO_INTEL_PROFILES = new Set<AudioIntelProfile>([
 	'off',
@@ -116,11 +127,19 @@ export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSet
 			apiKey: env.TRANSLATION_API_KEY ?? magpieApiKey,
 		},
 		stt: {
-			provider: env.ROSO_AI_MOCK === '1' ? 'mock' : 'gemini',
+			provider:
+				env.ROSO_AI_MOCK === '1'
+					? 'mock'
+					: normalizeSttProvider(env.ROSO_STT_PROVIDER?.trim(), 'gemini'),
 			baseUrl: (env.GEMINI_API_BASE_URL?.trim() || DEFAULT_GEMINI_BASE_URL).replace(/\/+$/, ''),
 			apiKey: '',
 			streamingModel: env.GEMINI_STT_STREAMING_MODEL?.trim() || DEFAULT_GEMINI_STREAMING_MODEL,
 			batchModel: env.GEMINI_STT_BATCH_MODEL?.trim() || DEFAULT_GEMINI_BATCH_MODEL,
+			maiHost: env.AZURE_MAI_HOST?.trim() || '',
+			azureTenantId: env.AZURE_TENANT_ID?.trim() || '',
+			maiStreamingDeployment:
+				env.AZURE_MAI_STREAMING_DEPLOYMENT?.trim() || DEFAULT_MAI_STREAMING_DEPLOYMENT,
+			maiFastModel: env.AZURE_MAI_FAST_MODEL?.trim() || DEFAULT_MAI_FAST_MODEL,
 		},
 		audioIntel: {
 			enabled: env.ROSO_AUDIO_INTEL_ENABLED === '1',
@@ -194,8 +213,7 @@ export class AppSettingsStore {
 			const savedStt = saved.stt as
 				| (Partial<AppSettings['stt']> & { provider?: string })
 				| undefined
-			const normalizedProvider: 'gemini' | 'mock' =
-				savedStt?.provider === 'mock' ? 'mock' : defaults.stt.provider
+			const normalizedProvider = normalizeSttProvider(savedStt?.provider, defaults.stt.provider)
 			this.current = {
 				...defaults,
 				...saved,
@@ -207,6 +225,15 @@ export class AppSettingsStore {
 					apiKey: typeof savedStt?.apiKey === 'string' ? savedStt.apiKey : defaults.stt.apiKey,
 					streamingModel: savedStt?.streamingModel?.trim() || defaults.stt.streamingModel,
 					batchModel: savedStt?.batchModel?.trim() || defaults.stt.batchModel,
+					maiHost:
+						typeof savedStt?.maiHost === 'string' ? savedStt.maiHost.trim() : defaults.stt.maiHost,
+					azureTenantId:
+						typeof savedStt?.azureTenantId === 'string'
+							? savedStt.azureTenantId.trim()
+							: defaults.stt.azureTenantId,
+					maiStreamingDeployment:
+						savedStt?.maiStreamingDeployment?.trim() || defaults.stt.maiStreamingDeployment,
+					maiFastModel: savedStt?.maiFastModel?.trim() || defaults.stt.maiFastModel,
 				},
 				audioIntel: {
 					enabled:
@@ -281,6 +308,10 @@ export class AppSettingsStore {
 				apiKeySource: sttAuth.source,
 				streamingModel: this.current.stt.streamingModel,
 				batchModel: this.current.stt.batchModel,
+				maiHost: this.current.stt.maiHost,
+				azureTenantId: this.current.stt.azureTenantId,
+				maiStreamingDeployment: this.current.stt.maiStreamingDeployment,
+				maiFastModel: this.current.stt.maiFastModel,
 				segmentationModel: this.env.SEGMENTATION_MODEL?.trim() || DEFAULT_SEGMENTATION_MODEL,
 			},
 			audioIntel: { ...this.current.audioIntel },
@@ -321,10 +352,20 @@ export class AppSettingsStore {
 			stt: {
 				...this.current.stt,
 				...patch.stt,
+				provider: normalizeSttProvider(patch.stt?.provider, this.current.stt.provider),
 				baseUrl: (patch.stt?.baseUrl?.trim() || this.current.stt.baseUrl).replace(/\/+$/, ''),
 				apiKey: patch.stt?.apiKey !== undefined ? patch.stt.apiKey : this.current.stt.apiKey,
 				streamingModel: patch.stt?.streamingModel?.trim() || this.current.stt.streamingModel,
 				batchModel: patch.stt?.batchModel?.trim() || this.current.stt.batchModel,
+				maiHost:
+					patch.stt?.maiHost !== undefined ? patch.stt.maiHost.trim() : this.current.stt.maiHost,
+				azureTenantId:
+					patch.stt?.azureTenantId !== undefined
+						? patch.stt.azureTenantId.trim()
+						: this.current.stt.azureTenantId,
+				maiStreamingDeployment:
+					patch.stt?.maiStreamingDeployment?.trim() || this.current.stt.maiStreamingDeployment,
+				maiFastModel: patch.stt?.maiFastModel?.trim() || this.current.stt.maiFastModel,
 			},
 			audioIntel: {
 				enabled:

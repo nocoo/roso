@@ -630,6 +630,10 @@ describe('sessionState ViewModel reducer', () => {
 				apiKeySource: 'env' as const,
 				streamingModel: 'gemini-3.5-transcribe-live',
 				batchModel: 'gemini-3.5-transcribe',
+				maiHost: '',
+				azureTenantId: '',
+				maiStreamingDeployment: 'mai-transcribe-2-streaming',
+				maiFastModel: 'MAI-Transcribe-2.5',
 				segmentationModel: 'typesafe/jev-latest',
 			},
 			audioIntel: {
@@ -1112,5 +1116,54 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(monAudioJevBusy.subsystems.audioIntel.status, 'busy')
 		assert.equal(monAudioJevBusy.subsystems.audioIntel.label, '语调分析')
 		assert.equal(monAudioJevBusy.subsystems.audioIntel.meta, '20.0GB')
+
+		// Azure MAI provider monitor + live stage model derivation
+		const maiUnconfigured = {
+			...geminiSettings,
+			stt: { ...geminiSettings.stt, provider: 'mai' as const, maiHost: '' },
+		}
+		const monMaiUnconfigured = summarizeSystemMonitor({
+			meetings: [],
+			settings: maiUnconfigured,
+			helperReachable: true,
+			daemonError: null,
+			telemetry: [],
+			aiStatus: createInitialSessionState().aiStatus,
+		})
+		assert.equal(monMaiUnconfigured.subsystems.stt.status, 'error')
+		assert.equal(monMaiUnconfigured.subsystems.stt.label, '未配置')
+		assert.equal(monMaiUnconfigured.subsystems.stt.meta, 'MAI')
+
+		const maiConfigured = {
+			...geminiSettings,
+			stt: {
+				...geminiSettings.stt,
+				provider: 'mai' as const,
+				maiHost: 'demo.services.ai.azure.com',
+				maiStreamingDeployment: 'mai-transcribe-2-streaming',
+			},
+		}
+		const monMaiReady = summarizeSystemMonitor({
+			meetings: [],
+			settings: maiConfigured,
+			helperReachable: true,
+			daemonError: null,
+			telemetry: [],
+			aiStatus: createInitialSessionState().aiStatus,
+		})
+		assert.equal(monMaiReady.subsystems.stt.status, 'ok')
+		assert.equal(monMaiReady.subsystems.stt.meta, 'MAI')
+
+		const maiStage = deriveLiveStageModels({
+			settings: maiConfigured,
+			telemetry: [],
+			paused: false,
+			interimActive: true,
+			audioActive: true,
+			translateEnabled: false,
+		})
+		assert.equal(maiStage.stt.model, 'mai-transcribe-2-streaming')
+		assert.equal(maiStage.stt.meta, 'Entra ID · 16kHz')
+		assert.equal(maiStage.stt.state, 'busy')
 	})
 })

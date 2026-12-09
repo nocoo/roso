@@ -24,8 +24,10 @@ import {
 import { MeetingOrchestrator } from './orchestrator.ts'
 import { PluginHost, resolveSafeArtifactPath } from './pluginHost.ts'
 import {
+	AzureMaiSttProvider,
 	DEFAULT_SEGMENTATION_MODEL,
 	GeminiSttProvider,
+	isAllowedAzureAiHost,
 	type LlmProvider,
 	MagpieJevSegmentDecider,
 	MagpieLlmProvider,
@@ -388,6 +390,15 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				})
 			},
 		})
+		if (cfg.provider === 'mai') {
+			return new AzureMaiSttProvider({
+				host: cfg.maiHost,
+				tenantId: cfg.azureTenantId,
+				streamingDeployment: cfg.maiStreamingDeployment,
+				fastModel: cfg.maiFastModel,
+				segmentDecider,
+			})
+		}
 		return new GeminiSttProvider({
 			baseUrl: cfg.baseUrl,
 			apiKey,
@@ -777,6 +788,14 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 							error: 'STT_NOT_CONFIGURED',
 							message:
 								'尚未配置 Gemini API Key，请先前往「设置 → 语音转录」填写 Key（或检查本机 Magpie 的 Google 配置）。',
+						})
+						return
+					}
+					if (sttCfg.provider === 'mai' && !isAllowedAzureAiHost(sttCfg.maiHost)) {
+						sendJson(res, 400, {
+							error: 'STT_NOT_CONFIGURED',
+							message:
+								'尚未配置合法的 Azure MAI Resource Host（*.services.ai.azure.com），请先前往「设置 → 语音转录」填写。',
 						})
 						return
 					}

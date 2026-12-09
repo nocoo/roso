@@ -200,15 +200,39 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(loaded.stt.streamingModel, 'gemini-3.5-transcribe-live')
 			assert.equal(loaded.translation.enabled, true)
 			assert.deepEqual(loaded.enabledPlugins, ['pptx-deck'])
+			// Persisting Azure MAI provider with Entra host/tenant/models survives reopen cleanly
+			const savedMai = reopened.update({
+				stt: {
+					provider: 'mai',
+					maiHost: '  demo.services.ai.azure.com  ',
+					azureTenantId: '  tenant-guid-1  ',
+					maiStreamingDeployment: 'mai-transcribe-2-streaming',
+					maiFastModel: 'MAI-Transcribe-2.5',
+				},
+			})
+			assert.equal(savedMai.stt.provider, 'mai')
+			assert.equal(savedMai.stt.maiHost, 'demo.services.ai.azure.com')
+			assert.equal(savedMai.stt.azureTenantId, 'tenant-guid-1')
+			const pubMai = reopened.getPublic({ meetingCount: 0, turnCount: 0 })
+			assert.equal(pubMai.stt.provider, 'mai')
+			assert.equal(pubMai.stt.maiHost, 'demo.services.ai.azure.com')
+			assert.equal(pubMai.stt.maiStreamingDeployment, 'mai-transcribe-2-streaming')
+			assert.equal(pubMai.stt.maiFastModel, 'MAI-Transcribe-2.5')
 			reopened.close()
 
-			// Legacy row with mai provider and without translationLlm normalizes cleanly to gemini
+			const reopenedMai = new AppSettingsStore(dbPath, {}, magpiePath)
+			assert.equal(reopenedMai.get().stt.provider, 'mai')
+			assert.equal(reopenedMai.get().stt.maiHost, 'demo.services.ai.azure.com')
+			assert.equal(reopenedMai.get().stt.azureTenantId, 'tenant-guid-1')
+			reopenedMai.close()
+
+			// Unknown legacy provider and missing translationLlm normalize cleanly to defaults
 			const rawDb = new DatabaseSync(dbPath)
 			const { translationLlm: _omitted, ...legacyPayload } = loaded
 			rawDb.prepare("UPDATE app_settings SET value_json = ? WHERE key = 'primary'").run(
 				JSON.stringify({
 					...legacyPayload,
-					stt: { provider: 'mai', maiHost: 'old.services.ai.azure.com' },
+					stt: { provider: 'legacy-unknown', maiHost: 'old.services.ai.azure.com' },
 				}),
 			)
 			rawDb.close()
@@ -216,6 +240,7 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			const migrated = new AppSettingsStore(dbPath, {}, magpiePath)
 			const backfilled = migrated.get()
 			assert.equal(backfilled.stt.provider, 'gemini')
+			assert.equal(backfilled.stt.maiHost, 'old.services.ai.azure.com')
 			assert.equal(backfilled.stt.streamingModel, 'gemini-3.5-transcribe-live')
 			assert.equal(backfilled.translationLlm.baseUrl, 'http://127.0.0.1:3425/v1')
 			assert.equal(backfilled.translationLlm.model, 'group/coding')
