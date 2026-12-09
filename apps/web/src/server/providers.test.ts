@@ -506,6 +506,49 @@ describe('STT and LLM Providers', () => {
 			),
 			'Next sentence starts',
 		)
+		// Real-world Gemini Live revision cases: tail rewrite, inserted word/comma, suffix overlap, mid-string echo
+		assert.equal(
+			stripGraduatedPrefix(
+				'Yes. There are a lot of these categories, like watching these 10-plus-million lines of Lean formal verifications the machines can just spit out in a few hours or whatever. Right.',
+				"Yes. There are a lot of these categories, like watching these 10-plus-million lines of Lean formal verifications the machines can just spit out in a few hours or whatever. It's like, oh, there is…",
+			),
+			"It's like, oh, there is…",
+		)
+		assert.equal(
+			stripGraduatedPrefix(
+				'If this was the year of math breakthroughs, do you think next year biology, medicine, science—what could that look like? Yeah, I would…',
+				"If this was the year of math breakthroughs, do you think next year, biology, medicine, science—what could that look like? I think I've heard experts.",
+			),
+			"I think I've heard experts.",
+		)
+		assert.equal(
+			stripGraduatedPrefix(
+				'I think a lot of people who lived through Industrial Revolution found it interesting and strange and terrifying, and were very happy to have the material abundance and quality of life improvements you talked about. Yeah.',
+				'I think a lot of people who lived through the Industrial Revolution found it interesting and strange and terrifying, and were very happy to have the material abundance and quality of life improvements you talked about. But maybe their day-to-day felt less human.',
+			),
+			'But maybe their day-to-day felt less human.',
+		)
+		assert.equal(
+			stripGraduatedPrefix(
+				"Yeah. Wow. It's extremely exciting. I've been reading a lot about the Industrial Revolution because it's kind of the best analogy.",
+				"It's extremely exciting. I've been reading a lot about the Industrial Revolution because it's kind of the best analogy.",
+			),
+			'',
+		)
+		assert.equal(
+			stripGraduatedPrefix(
+				"It means that everybody, no matter how rich or successful you are, half your family's going to die.",
+				"Then, pre-Industrial Revolution, it was much rougher. It means that everybody, no matter how rich or successful you are, half your family's going to die. And then I was reading about J.P.",
+			),
+			'And then I was reading about J.P.',
+		)
+		assert.equal(
+			stripGraduatedPrefix(
+				'我们今天重点讨论一下分布式架构的容灾方案和灰度策略，对吧。',
+				'我们今天重点讨论一下分布式架构的容灾方案，以及灰度策略。接下来看具体排期。',
+			),
+			'接下来看具体排期。',
+		)
 
 		// 2. MagpieJevSegmentDecider semantic prompt & fail-open outcomes
 		const deciderRequests: Array<Record<string, unknown>> = []
@@ -790,12 +833,25 @@ describe('STT and LLM Providers', () => {
 		assert.equal(finals5[4]?.speakerLabel, '我')
 		assert.equal(countAudioStreamEnds(), 0)
 
+		// Late duplicate final echo of an earlier long graduated paragraph is suppressed completely
+		ctrlWs.pushServerTranscription(
+			'final',
+			'We should focus on system reliability first, and verify every regional failover path carefully. Then we can measure real customer impact across all tenants.',
+		)
+		assert.equal(events.filter((e) => e.type === 'final').length, 5)
+
+		// Tiny unfinished 1-word fragment on forceSplit is NOT emitted as a stray turn
+		const prevCount = events.filter((e) => e.type === 'final').length
+		ctrlWs.pushServerTranscription('interim', 'But')
+		session.forceSplit?.({ reason: 'speaker_change', nextSpeakerLabel: '远端-3' })
+		assert.equal(events.filter((e) => e.type === 'final').length, prevCount)
+
 		// Explicit close sends audioStreamEnd once and flushes remaining hypothesis under new speaker
 		await session.close()
 		const afterCloseFinals = events.filter((e) => e.type === 'final')
 		assert.equal(afterCloseFinals.length, 6)
-		assert.equal(afterCloseFinals[5]?.text, '新发言人的开场')
-		assert.equal(afterCloseFinals[5]?.speakerLabel, '远端-2')
+		assert.equal(afterCloseFinals[5]?.text, 'But')
+		assert.equal(afterCloseFinals[5]?.speakerLabel, '远端-3')
 		assert.equal(countAudioStreamEnds(), 1)
 	})
 })

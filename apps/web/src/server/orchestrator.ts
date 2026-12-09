@@ -29,14 +29,15 @@ import {
 	type DiarizationStreamClient,
 	resolveDiarizedSpeaker,
 } from './audioIntel.ts'
-import type {
-	FastTranscribedPhrase,
-	LlmProvider,
-	LlmToolCall,
-	LlmToolDefinition,
-	SttProvider,
-	SttStreamSession,
-	SttTranscriptEvent,
+import {
+	type FastTranscribedPhrase,
+	type LlmProvider,
+	type LlmToolCall,
+	type LlmToolDefinition,
+	type SttProvider,
+	type SttStreamSession,
+	type SttTranscriptEvent,
+	stripGraduatedPrefix,
 } from './providers.ts'
 import type { WorkspaceVault } from './vault.ts'
 import { computePcmRmsLevel, IncrementalWavWriter, readWavDurationMs } from './wavWriter.ts'
@@ -1027,6 +1028,7 @@ interface ActiveSession {
 	remoteLevel: number
 	lastLevelEmitMs: number
 	turnSeq: number
+	sessionStartTurnSeq: number
 	dirtyTurnsSinceTick: number
 	periodicTimer: ReturnType<typeof setTimeout> | null
 	hasRunFirstTick: boolean
@@ -1283,6 +1285,7 @@ export class MeetingOrchestrator {
 			remoteLevel: 0,
 			lastLevelEmitMs: 0,
 			turnSeq: maxTurnSeq,
+			sessionStartTurnSeq: maxTurnSeq,
 			dirtyTurnsSinceTick: 0,
 			periodicTimer: null,
 			hasRunFirstTick: detail.turns.length > 0 || detail.workspace.timelineNodes.length > 0,
@@ -1696,13 +1699,28 @@ export class MeetingOrchestrator {
 		}
 		const speaker = formatSpeakerWithEntities(resolvedSpeaker, currentEntities)
 
+		// Final turn-level safety net: suppress or trim overlapping echoes within the current live stream
+		const existingMeeting = this.vault.getMeeting(session.meetingId)
+		let finalText = ev.text.trim()
+		if (existingMeeting && session.turnSeq > session.sessionStartTurnSeq) {
+			const currentStreamTurns = existingMeeting.turns
+				.slice(-(session.turnSeq - session.sessionStartTurnSeq))
+				.filter((t) => t.track === ev.track && t.final && startMs - t.endMs <= 15_000)
+				.slice(-2)
+			for (const prev of currentStreamTurns) {
+				if (!finalText) break
+				finalText = stripGraduatedPrefix(prev.text, finalText, 5)
+			}
+		}
+		if (!finalText) return
+
 		session.turnSeq += 1
 		const turn: TranscriptTurn = {
 			id: `t-${String(session.turnSeq).padStart(3, '0')}`,
 			at: formatMsClock(startMs),
 			track: ev.track,
 			speaker,
-			text: ev.text.trim(),
+			text: finalText,
 			startMs,
 			endMs,
 			final: true,
@@ -1997,6 +2015,7 @@ export class MeetingOrchestrator {
 		}
 		if (session.paused) {
 			session.paused = false
+			session.sessionStartTurnSeq = session.turnSeq
 			session.mode = detail.mode
 			session.diarTrack = detail.mode === 'mic' ? 'mic' : 'remote'
 			session.startedAtMs = Date.now()

@@ -531,12 +531,161 @@ export function splitAtClauseBoundary(text: string): { head: string; tail: strin
 	return null
 }
 
-export function stripGraduatedPrefix(graduatedPrefix: string, incoming: string): string {
+interface CanonicalUnit {
+	key: string
+	start: number
+	end: number
+}
+
+function toCanonicalUnits(text: string): CanonicalUnit[] {
+	const units: CanonicalUnit[] = []
+	let i = 0
+	while (i < text.length) {
+		const ch = text[i] ?? ''
+		if (/[A-Za-z0-9]/.test(ch)) {
+			const start = i
+			while (i < text.length && /[A-Za-z0-9]/.test(text[i] ?? '')) i += 1
+			units.push({ key: text.slice(start, i).toLowerCase(), start, end: i })
+			continue
+		}
+		if (CJK_CHAR_RE.test(ch)) {
+			units.push({ key: ch, start: i, end: i + 1 })
+		}
+		i += 1
+	}
+	return units
+}
+
+function alignCanonicalUnits(
+	pUnits: readonly CanonicalUnit[],
+	iUnits: readonly CanonicalUnit[],
+	pStart: number,
+	iStart: number,
+): { matched: number; pEnd: number; iEnd: number } {
+	let pi = pStart
+	let ii = iStart
+	let matched = 0
+	const maxSkip = 4
+
+	while (pi < pUnits.length && ii < iUnits.length) {
+		if (pUnits[pi]?.key === iUnits[ii]?.key) {
+			matched += 1
+			pi += 1
+			ii += 1
+			continue
+		}
+
+		// Tolerate small Gemini revisions (e.g. inserted "the", dropped filler, comma rewrite)
+		// by finding the closest recovery anchor with 2 consecutive matching units.
+		let recovered = false
+		for (let dist = 1; dist <= maxSkip * 2 && !recovered; dist += 1) {
+			for (let dp = 0; dp <= Math.min(maxSkip, dist); dp += 1) {
+				const di = dist - dp
+				if (di > maxSkip) continue
+				const np = pi + dp
+				const ni = ii + di
+				if (np >= pUnits.length || ni >= iUnits.length) continue
+				if (pUnits[np]?.key !== iUnits[ni]?.key) continue
+				const nextPairOk =
+					np + 1 < pUnits.length &&
+					ni + 1 < iUnits.length &&
+					pUnits[np + 1]?.key === iUnits[ni + 1]?.key
+				const atEndOk = np + 1 >= pUnits.length && ni + 1 >= iUnits.length
+				if (nextPairOk || atEndOk) {
+					pi = np
+					ii = ni
+					recovered = true
+					break
+				}
+			}
+		}
+		if (!recovered) break
+	}
+
+	return { matched, pEnd: pi, iEnd: ii }
+}
+
+function sliceAfterCanonicalIndex(
+	text: string,
+	iUnits: readonly CanonicalUnit[],
+	iEnd: number,
+): string {
+	if (iEnd >= iUnits.length) return ''
+	let idx = iEnd
+	const pos = iUnits[idx]?.start ?? text.length
+	// Never split in the middle of an English contraction (e.g. "It's")
+	if (idx > 0 && pos > 0 && (text[pos - 1] === "'" || text[pos - 1] === '’')) {
+		idx -= 1
+	}
+	return text.slice(iUnits[idx]?.start ?? text.length).trim()
+}
+
+export function stripGraduatedPrefix(
+	graduatedPrefix: string,
+	incoming: string,
+	minOverlapUnits = 4,
+): string {
 	const cleaned = normalizeCjkSpacing(incoming).trim()
 	const prefix = normalizeCjkSpacing(graduatedPrefix).trim()
 	if (!prefix || !cleaned) return cleaned
 	if (cleaned === prefix || prefix.endsWith(cleaned)) return ''
 	if (cleaned.startsWith(prefix)) return cleaned.slice(prefix.length).trim()
+
+	const pUnits = toCanonicalUnits(prefix)
+	const iUnits = toCanonicalUnits(cleaned)
+	if (pUnits.length > 0 && iUnits.length > 0) {
+		const i0 = iUnits[0]?.key
+		const i1 = iUnits[1]?.key
+
+		// 1. Align from the start of incoming against any matching anchor inside prefix
+		//    (covers full prefix repeats with punctuation/word/tail edits, AND suffix overlaps).
+		const candidateStarts = new Set<number>([0])
+		for (let pIdx = 0; pIdx < pUnits.length; pIdx += 1) {
+			if (pUnits[pIdx]?.key !== i0) continue
+			if (!i1 || pUnits[pIdx + 1]?.key === i1 || pUnits[pIdx + 2]?.key === i1) {
+				candidateStarts.add(pIdx)
+			}
+		}
+
+		let best = { matched: 0, pStart: 0, pEnd: 0, iEnd: 0 }
+		for (const pStart of candidateStarts) {
+			const res = alignCanonicalUnits(pUnits, iUnits, pStart, 0)
+			if (res.matched > best.matched || (res.matched === best.matched && res.iEnd > best.iEnd)) {
+				best = { ...res, pStart }
+			}
+		}
+
+		if (
+			best.iEnd >= iUnits.length &&
+			best.matched >= Math.max(1, Math.ceil(iUnits.length * 0.8)) &&
+			(iUnits.length >= minOverlapUnits || best.pEnd >= pUnits.length)
+		) {
+			return ''
+		}
+
+		const isPrefixPrefixMatch =
+			best.matched >= minOverlapUnits ||
+			(best.pStart === 0 && best.matched === pUnits.length && best.iEnd === best.matched)
+		if (isPrefixPrefixMatch && best.iEnd > 0) {
+			return sliceAfterCanonicalIndex(cleaned, iUnits, best.iEnd)
+		}
+
+		// 2. Mid-string containment: if a substantial graduated segment (>= 8 units)
+		//    reappears inside a back-filled incoming update, trim through its end.
+		if (pUnits.length >= 8 && iUnits.length >= pUnits.length) {
+			const p0 = pUnits[0]?.key
+			const p1 = pUnits[1]?.key
+			for (let iStart = 1; iStart <= iUnits.length - 6; iStart += 1) {
+				if (iUnits[iStart]?.key !== p0) continue
+				if (p1 && iUnits[iStart + 1]?.key !== p1 && iUnits[iStart + 2]?.key !== p1) continue
+				const res = alignCanonicalUnits(pUnits, iUnits, 0, iStart)
+				if (res.matched >= Math.ceil(pUnits.length * 0.8)) {
+					return sliceAfterCanonicalIndex(cleaned, iUnits, res.iEnd)
+				}
+			}
+		}
+	}
+
 	if (prefix.length >= 10) {
 		const anchor = prefix.slice(-Math.min(28, prefix.length))
 		const idx = cleaned.indexOf(anchor)
@@ -680,6 +829,7 @@ export class GeminiSttProvider implements SttProvider {
 		let committedText = ''
 		let hypothesisText = ''
 		let graduatedPrefix = ''
+		const recentEmittedTurns: string[] = []
 		let periodCandidateHead = ''
 		let periodFirstSeenAtMs: number | null = null
 		let periodLastExtendedAtMs = 0
@@ -743,31 +893,42 @@ export class GeminiSttProvider implements SttProvider {
 			})
 		}
 
+		const stripAgainstRecentEmitted = (text: string, minUnits = 5): string => {
+			let current = normalizeCjkSpacing(text).trim()
+			for (const prev of recentEmittedTurns) {
+				if (!current) break
+				current = stripGraduatedPrefix(prev, current, minUnits)
+			}
+			return current
+		}
+
 		const emitGraduatedChunk = (
 			head: string,
 			remainingCommitted: string,
 			remainingHypothesis: string,
-			recordPrefix: boolean,
+			consumedHypothesisText = '',
 		) => {
-			const cleanHead = normalizeCjkSpacing(head).trim()
-			if (!cleanHead) return
-
+			const cleanHead = stripAgainstRecentEmitted(normalizeCjkSpacing(head).trim(), 5)
 			const startMs = paragraphStartMs ?? speechStartMs ?? lastStartMs
 			const rawEndMs = Math.max(startMs, lastSpeechEndMs > 0 ? lastSpeechEndMs : latestTimestampMs)
-			const totalLen = cleanHead.length + remainingCommitted.length + remainingHypothesis.length
+			const totalLen =
+				Math.max(1, head.trim().length) + remainingCommitted.length + remainingHypothesis.length
 			const hasRemainder = Boolean(remainingCommitted || remainingHypothesis)
 			const endMs = hasRemainder
 				? Math.max(
 						startMs,
-						Math.round(startMs + (rawEndMs - startMs) * (cleanHead.length / Math.max(1, totalLen))),
+						Math.round(
+							startMs + (rawEndMs - startMs) * (head.trim().length / Math.max(1, totalLen)),
+						),
 					)
 				: rawEndMs
 
 			committedText = remainingCommitted
 			hypothesisText = remainingHypothesis
 			resetCandidateTracking()
-			if (recordPrefix) {
-				graduatedPrefix = joinTranscriptSegment(graduatedPrefix, cleanHead).slice(-400)
+			const cleanConsumedHyp = normalizeCjkSpacing(consumedHypothesisText).trim()
+			if (cleanConsumedHyp) {
+				graduatedPrefix = joinTranscriptSegment(graduatedPrefix, cleanConsumedHyp).slice(-1600)
 			}
 
 			paragraphStartMs = hasRemainder ? endMs : null
@@ -782,15 +943,19 @@ export class GeminiSttProvider implements SttProvider {
 				silentMsSinceSpeech = 0
 			}
 
-			options.onEvent({
-				type: 'final',
-				track: options.track,
-				speakerLabel,
-				text: cleanHead,
-				startMs,
-				endMs,
-			})
-			lastStartMs = endMs
+			if (cleanHead) {
+				recentEmittedTurns.push(cleanHead)
+				if (recentEmittedTurns.length > 4) recentEmittedTurns.shift()
+				options.onEvent({
+					type: 'final',
+					track: options.track,
+					speakerLabel,
+					text: cleanHead,
+					startMs,
+					endMs,
+				})
+				lastStartMs = endMs
+			}
 
 			if (hasRemainder) {
 				emitInterim()
@@ -805,19 +970,16 @@ export class GeminiSttProvider implements SttProvider {
 				(committedText === cleanTarget || committedText.startsWith(cleanTarget))
 			) {
 				const remCommitted = committedText.slice(cleanTarget.length).trim()
-				emitGraduatedChunk(cleanTarget, remCommitted, hypothesisText, false)
+				emitGraduatedChunk(cleanTarget, remCommitted, hypothesisText, '')
 				return
 			}
 			const hypConsumed = committedText
 				? stripGraduatedPrefix(committedText, cleanTarget)
 				: cleanTarget
-			if (hypConsumed) {
-				graduatedPrefix = joinTranscriptSegment(graduatedPrefix, hypConsumed).slice(-400)
-			}
 			const remHyp = hypConsumed
 				? stripGraduatedPrefix(hypConsumed, hypothesisText)
 				: hypothesisText
-			emitGraduatedChunk(cleanTarget, '', remHyp, false)
+			emitGraduatedChunk(cleanTarget, '', remHyp, hypConsumed)
 		}
 
 		const findPeriodCandidate = (): {
@@ -877,7 +1039,7 @@ export class GeminiSttProvider implements SttProvider {
 
 			// Backstop 1: true long silence graduates remaining speech without interrupting Gemini Live WS
 			if (silentMsSinceSpeech >= this.longPauseMs) {
-				emitGraduatedChunk(buffered, '', '', true)
+				emitGraduatedChunk(buffered, '', '', hypothesisText)
 				return
 			}
 
@@ -956,19 +1118,19 @@ export class GeminiSttProvider implements SttProvider {
 				if (committedText) {
 					const clause = splitAtClauseBoundary(committedText)
 					if (clause?.head) {
-						emitGraduatedChunk(clause.head, clause.tail, hypothesisText, false)
+						emitGraduatedChunk(clause.head, clause.tail, hypothesisText, '')
 						return
 					}
-					emitGraduatedChunk(committedText, '', hypothesisText, false)
+					emitGraduatedChunk(committedText, '', hypothesisText, '')
 					return
 				}
 				if (hypothesisText) {
 					const clause = splitAtClauseBoundary(hypothesisText)
 					if (clause?.head) {
-						emitGraduatedChunk(clause.head, '', clause.tail, true)
+						emitGraduatedChunk(clause.head, '', clause.tail, clause.head)
 						return
 					}
-					emitGraduatedChunk(hypothesisText, '', '', true)
+					emitGraduatedChunk(hypothesisText, '', '', hypothesisText)
 				}
 			}
 		}
@@ -981,7 +1143,7 @@ export class GeminiSttProvider implements SttProvider {
 			pendingCommitFlush = false
 			const finalText = joinTranscriptSegment(committedText, hypothesisText).trim()
 			if (finalText) {
-				emitGraduatedChunk(finalText, '', '', true)
+				emitGraduatedChunk(finalText, '', '', hypothesisText)
 				return
 			}
 			committedText = ''
@@ -1094,7 +1256,8 @@ export class GeminiSttProvider implements SttProvider {
 
 				const rawInterim = serverContent.interimInputTranscription?.text?.trim()
 				if (rawInterim) {
-					const deduped = stripGraduatedPrefix(graduatedPrefix, rawInterim)
+					const afterPrefix = stripGraduatedPrefix(graduatedPrefix, rawInterim)
+					const deduped = stripAgainstRecentEmitted(afterPrefix, 5)
 					if (deduped) {
 						if (paragraphStartMs === null) paragraphStartMs = speechStartMs ?? latestTimestampMs
 						hypothesisText = deduped
@@ -1105,8 +1268,9 @@ export class GeminiSttProvider implements SttProvider {
 
 				const rawFinal = serverContent.inputTranscription?.text?.trim()
 				if (rawFinal) {
-					const deduped = stripGraduatedPrefix(graduatedPrefix, rawFinal)
+					const afterPrefix = stripGraduatedPrefix(graduatedPrefix, rawFinal)
 					graduatedPrefix = ''
+					const deduped = stripAgainstRecentEmitted(afterPrefix, 5)
 					if (deduped) {
 						if (paragraphStartMs === null) paragraphStartMs = speechStartMs ?? latestTimestampMs
 						committedText = joinTranscriptSegment(committedText, deduped)
@@ -1172,9 +1336,13 @@ export class GeminiSttProvider implements SttProvider {
 			},
 			forceSplit(splitOpts) {
 				if (committedText) {
-					emitGraduatedChunk(committedText, '', hypothesisText, false)
-				} else if (hypothesisText) {
-					emitGraduatedChunk(hypothesisText, '', '', true)
+					emitGraduatedChunk(committedText, '', hypothesisText, '')
+				} else if (
+					hypothesisText &&
+					(weightedTranscriptLength(hypothesisText) >= 10 ||
+						endsWithSentenceBoundary(hypothesisText))
+				) {
+					emitGraduatedChunk(hypothesisText, '', '', hypothesisText)
 				}
 				if (splitOpts.nextSpeakerLabel?.trim()) {
 					speakerLabel = splitOpts.nextSpeakerLabel.trim()
