@@ -129,6 +129,7 @@ export async function runPipelineEvaluation(): Promise<PipelineEvalReport> {
 				createdAt: new Date().toISOString(),
 			})
 			await orch.runWorkspaceJob(mtg.id, ann)
+			await orch.runWorkspaceJob(mtg.id, undefined, { forceConsolidation: true })
 
 			const largeDoc: WorkspaceDocument = {
 				meetingId: mtg.id,
@@ -154,7 +155,9 @@ export async function runPipelineEvaluation(): Promise<PipelineEvalReport> {
 			}
 			const mdBytes = Buffer.byteLength(serializeWorkspaceToMarkdown(largeDoc), 'utf8')
 			const prefixIdentical =
-				capturedPrefixes.length === 2 && capturedPrefixes[0] === capturedPrefixes[1]
+				capturedPrefixes.length === 3 &&
+				capturedPrefixes[0] === capturedPrefixes[1] &&
+				capturedPrefixes[1] === capturedPrefixes[2]
 
 			await orch.closeAll()
 			vault.close()

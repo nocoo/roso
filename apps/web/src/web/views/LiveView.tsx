@@ -219,11 +219,14 @@ export function LiveView({
 		<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
 			<PageHeader
 				title={meeting.title}
-				description={
-					meeting.parentTitle
-						? `${meeting.scene} · 关联 ${meeting.parentTitle} · ${meeting.mode === 'dual' ? '双轨录制' : '纯麦录制'}`
-						: `${meeting.scene} · ${meeting.mode === 'dual' ? '双轨录制' : '纯麦录制'}`
-				}
+				description={[
+					meeting.scene,
+					meeting.parentTitle ? `关联 ${meeting.parentTitle}` : '',
+					meeting.mode === 'dual' ? '双轨录制' : '纯麦录制',
+					meeting.description,
+				]
+					.filter(Boolean)
+					.join(' · ')}
 				actions={
 					<>
 						{railCollapsed ? (

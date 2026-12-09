@@ -140,7 +140,7 @@ export function filterMeetingsForView(
 		if (options?.seriesId && m.seriesId !== options.seriesId) return false
 		if (!q) return true
 		const hay =
-			`${m.title} ${m.scene} ${m.seriesName ?? ''} ${m.snippet} ${m.overview} ${m.decisions.join(' ')}`.toLowerCase()
+			`${m.title} ${m.scene} ${m.description} ${m.seriesName ?? ''} ${m.snippet} ${m.overview} ${m.decisions.join(' ')}`.toLowerCase()
 		return hay.includes(q)
 	})
 }
@@ -157,6 +157,7 @@ export function hydrateMeetingDetail(
 		notes: _n,
 		pluginRuns: _p,
 		hasAudio: _h,
+		rosoProgress: _rp,
 		...summary
 	} = detail
 	const exists = state.meetings.some((m) => m.id === summary.id)

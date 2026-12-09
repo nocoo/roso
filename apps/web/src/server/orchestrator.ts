@@ -10,6 +10,7 @@ import type {
 	MeetingDetail,
 	PostMeetingNotes,
 	ReasoningEffort,
+	RosoProgressState,
 	TimelineNode,
 	TranscriptTurn,
 	TranslationSettings,
@@ -33,35 +34,55 @@ import { computePcmRmsLevel, IncrementalWavWriter, readWavDurationMs } from './w
 
 export const WORKSPACE_SYSTEM_PROMPT = [
 	'You are Rosō, a single-writer meeting workspace intelligence engine.',
-	'Maintain an accurate, structured, time-anchored WorkspaceDocument from dual-track meeting transcripts and user selection annotations.',
+	'Organize dual-track transcripts incrementally or consolidate holistically via tool calls with minimal bounded context.',
 	'Rules:',
-	'1. Never fabricate facts, owners, or decisions not grounded in the transcript or user annotations.',
-	'2. Use concise Chinese by default while preserving English technical terms, identifiers, and proper nouns verbatim.',
-	'3. Modify the workspace strictly through the provided tool calls; prefer updating existing nodes/blocks over duplicating content.',
-	'4. Whenever transcripts mention people, speakers, projects, products, organizations, or key proper nouns, track and maintain them in workspace.entities via upsert_entity without duplicates.',
-	'5. When enough discussion context emerges (especially when the meeting title is still a start-time default like YYYY-MM-DD HH:mm 会议 or no longer matches the actual discussion), call update_meeting_title with a concise, accurate title (6-24 characters).',
-	'6. When an ANNOTATION_ID is provided in the user prompt, prioritize fulfilling that user instruction and finish by calling resolve_annotation.',
-	'7. When a user annotates the names/entities section (renaming, linking a speaker like 远端-1, adding role/relation, or merging aliases), call upsert_entity with previousNames/mergeFromIds and propagate=true so transcripts, speaker labels, summary, and timeline blocks stay consistent, and also update affected blocks or action owners semantically if needed.',
+	'1. Never fabricate facts, owners, or decisions not grounded in transcripts or user annotations.',
+	'2. Use concise Chinese by default while keeping English technical terms, identifiers, and proper nouns verbatim.',
+	'3. Always act strictly through tool calls; prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
+	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—refine spoken stumbles/paragraphs via refine_transcript_turn for [needs-refine] turns without changing meaning, update recent timeline nodes/entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags.',
+	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS.',
+	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true or replace_term_globally when renaming/fixing terms) and finish by calling resolve_annotation.',
 ].join('\n')
 
 export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	{
-		name: 'append_timeline_node',
-		description: 'Append or update a chronological topic node in the live workspace timeline.',
+		name: 'read_workspace_node',
+		description: 'Read full blocks of one timeline node by nodeId.',
+		parameters: {
+			type: 'object',
+			properties: { nodeId: { type: 'string' } },
+			required: ['nodeId'],
+		},
+	},
+	{
+		name: 'read_transcript',
+		description: 'Read transcript turns by id range or keyword query (max 20 turns).',
 		parameters: {
 			type: 'object',
 			properties: {
-				nodeId: { type: 'string', description: 'Stable node ID such as node-01' },
-				time: { type: 'string', description: 'Time span label such as 00:00 - 00:05' },
-				title: { type: 'string', description: 'Concise topic title' },
+				fromId: { type: 'string' },
+				toId: { type: 'string' },
+				query: { type: 'string' },
+				limit: { type: 'number' },
+			},
+		},
+	},
+	{
+		name: 'append_timeline_node',
+		description: 'Append or update a chronological topic node.',
+		parameters: {
+			type: 'object',
+			properties: {
+				nodeId: { type: 'string' },
+				time: { type: 'string' },
+				title: { type: 'string' },
 			},
 			required: ['nodeId', 'time', 'title'],
 		},
 	},
 	{
 		name: 'add_block',
-		description:
-			'Add a structured content block (markdown, list, diagram, wireframe) under a timeline node.',
+		description: 'Add a content block under a timeline node.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -70,135 +91,76 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 				type: { type: 'string', enum: ['markdown', 'list', 'diagram', 'wireframe'] },
 				content: { type: 'string' },
 				style: { type: 'string', enum: ['bullet', 'ordered', 'checklist'] },
-				items: {
-					type: 'array',
-					items: { type: 'string' },
-				},
+				items: { type: 'array', items: { type: 'string' } },
 				caption: { type: 'string' },
 				code: { type: 'string' },
-				steps: {
-					type: 'array',
-					items: { type: 'string' },
-				},
+				steps: { type: 'array', items: { type: 'string' } },
 				title: { type: 'string' },
 				layout: { type: 'object' },
-				anchors: {
-					type: 'array',
-					items: { type: 'string' },
-				},
+				anchors: { type: 'array', items: { type: 'string' } },
 			},
 			required: ['nodeId', 'type'],
 		},
 	},
 	{
 		name: 'update_block',
-		description: 'Revise or append content on an existing workspace block by blockId.',
+		description: 'Revise or append content on an existing block.',
 		parameters: {
 			type: 'object',
 			properties: {
 				blockId: { type: 'string' },
 				content: { type: 'string' },
 				appendText: { type: 'string' },
-				items: {
-					type: 'array',
-					items: { type: 'string' },
-				},
+				items: { type: 'array', items: { type: 'string' } },
 				caption: { type: 'string' },
-				steps: {
-					type: 'array',
-					items: { type: 'string' },
-				},
-				anchors: {
-					type: 'array',
-					items: { type: 'string' },
-				},
+				steps: { type: 'array', items: { type: 'string' } },
+				anchors: { type: 'array', items: { type: 'string' } },
 			},
 			required: ['blockId'],
 		},
 	},
 	{
 		name: 'remove_block',
-		description: 'Remove an obsolete or duplicate block by blockId.',
+		description: 'Remove an obsolete or duplicate block.',
 		parameters: {
 			type: 'object',
-			properties: {
-				blockId: { type: 'string' },
-			},
+			properties: { blockId: { type: 'string' } },
 			required: ['blockId'],
 		},
 	},
 	{
 		name: 'update_executive_summary',
-		description: 'Update the top executive summary overview, decisions, or action items.',
+		description: 'Update overview, decisions, or action items.',
 		parameters: {
 			type: 'object',
 			properties: {
 				overview: { type: 'string' },
-				decisions: {
-					type: 'array',
-					items: { type: 'string' },
-				},
+				decisions: { type: 'array', items: { type: 'string' } },
 				addDecision: { type: 'string' },
 				addAction: {
 					type: 'object',
-					properties: {
-						text: { type: 'string' },
-						owner: { type: 'string' },
-					},
+					properties: { text: { type: 'string' }, owner: { type: 'string' } },
 					required: ['text'],
 				},
+				removeActionId: { type: 'string' },
 			},
-		},
-	},
-	{
-		name: 'update_meeting_title',
-		description:
-			'Update the meeting title to a concise, accurate title reflecting the topics actually discussed.',
-		parameters: {
-			type: 'object',
-			properties: {
-				title: { type: 'string', description: 'Concise meeting title (6-24 characters)' },
-			},
-			required: ['title'],
 		},
 	},
 	{
 		name: 'upsert_entity',
-		description:
-			'Add, rename, merge, or associate a person, project, organization, or key term encountered in the meeting, and optionally propagate corrections across transcript, speaker labels, summary, and timeline.',
+		description: 'Add, rename, merge, or link an entity and optionally propagate globally.',
 		parameters: {
 			type: 'object',
 			properties: {
-				entityId: { type: 'string', description: 'Existing entity ID such as ent-01' },
-				name: { type: 'string', description: 'Canonical display name' },
+				entityId: { type: 'string' },
+				name: { type: 'string' },
 				kind: { type: 'string', enum: ['person', 'project', 'org', 'term'] },
-				aliases: {
-					type: 'array',
-					items: { type: 'string' },
-					description: 'Alternate spellings, nicknames, or misheard variants',
-				},
-				speakerLabel: {
-					type: 'string',
-					description: 'Linked transcript speaker label such as 远端-1, 远端-2, or 我',
-				},
-				relation: {
-					type: 'string',
-					description: 'Concise role, ownership, or association (e.g. 负责 OMTS)',
-				},
-				previousNames: {
-					type: 'array',
-					items: { type: 'string' },
-					description: 'Old or misheard names to replace across meeting content',
-				},
-				mergeFromIds: {
-					type: 'array',
-					items: { type: 'string' },
-					description: 'Duplicate entity IDs to merge into this canonical entity',
-				},
-				propagate: {
-					type: 'boolean',
-					description: 'Propagate name and speaker mapping across transcript, workspace, and notes',
-				},
+				aliases: { type: 'array', items: { type: 'string' } },
+				speakerLabel: { type: 'string' },
+				relation: { type: 'string' },
+				previousNames: { type: 'array', items: { type: 'string' } },
+				mergeFromIds: { type: 'array', items: { type: 'string' } },
+				propagate: { type: 'boolean' },
 				addToGlossary: { type: 'boolean' },
 			},
 			required: ['name'],
@@ -206,19 +168,37 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'remove_entity',
-		description: 'Remove a false-positive or obsolete entity from workspace.entities.',
+		description: 'Remove a false-positive entity.',
 		parameters: {
 			type: 'object',
-			properties: {
-				entityId: { type: 'string' },
-			},
+			properties: { entityId: { type: 'string' } },
 			required: ['entityId'],
 		},
 	},
 	{
-		name: 'correct_transcript_term',
-		description:
-			'Replace a misrecognized term across meeting transcript turns and optionally save to glossary.',
+		name: 'refine_transcript_turn',
+		description: 'Clean fillers/punctuation and split a long turn into \\n\\n semantic paragraphs.',
+		parameters: {
+			type: 'object',
+			properties: { turnId: { type: 'string' }, text: { type: 'string' } },
+			required: ['turnId', 'text'],
+		},
+	},
+	{
+		name: 'update_meeting_meta',
+		description: 'Update meeting title (6-24 chars), description, or tagIds from AVAILABLE_TAGS.',
+		parameters: {
+			type: 'object',
+			properties: {
+				title: { type: 'string' },
+				description: { type: 'string' },
+				tagIds: { type: 'array', items: { type: 'string' } },
+			},
+		},
+	},
+	{
+		name: 'replace_term_globally',
+		description: 'Replace a misheard term across turns, translation, workspace, and notes.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -231,13 +211,10 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'resolve_annotation',
-		description: 'Mark a user selection annotation as applied with a brief summary of changes.',
+		description: 'Mark a user annotation applied with summary.',
 		parameters: {
 			type: 'object',
-			properties: {
-				annotationId: { type: 'string' },
-				summary: { type: 'string' },
-			},
+			properties: { annotationId: { type: 'string' }, summary: { type: 'string' } },
 			required: ['annotationId', 'summary'],
 		},
 	},
@@ -721,11 +698,204 @@ export function applyWorkspaceToolCall(
 				})
 			}
 		}
+		if (typeof args.removeActionId === 'string' && args.removeActionId.trim()) {
+			const removeId = args.removeActionId.trim()
+			workspace.executiveSummary.actions = workspace.executiveSummary.actions.filter(
+				(a) => a.id !== removeId,
+			)
+		}
 		workspace.revision += 1
 		return { focusId: 'summary' }
 	}
 
 	return {}
+}
+
+export const DEFAULT_ROSO_PERIODIC_MS = 60_000
+export const DEFAULT_ROSO_FIRST_DELAY_MS = 20_000
+
+export function createDefaultRosoProgress(): RosoProgressState {
+	return {
+		lastProcessedTurnSeq: 0,
+		incrementalRunsSinceConsolidation: 0,
+		turnsSinceConsolidation: 0,
+		charsSinceConsolidation: 0,
+		annotationsSinceConsolidation: 0,
+	}
+}
+
+export function normalizeRosoProgress(raw?: Partial<RosoProgressState>): RosoProgressState {
+	return {
+		...(typeof raw?.lastProcessedTurnId === 'string' && raw.lastProcessedTurnId
+			? { lastProcessedTurnId: raw.lastProcessedTurnId }
+			: {}),
+		lastProcessedTurnSeq:
+			typeof raw?.lastProcessedTurnSeq === 'number' && raw.lastProcessedTurnSeq >= 0
+				? raw.lastProcessedTurnSeq
+				: 0,
+		incrementalRunsSinceConsolidation:
+			typeof raw?.incrementalRunsSinceConsolidation === 'number' &&
+			raw.incrementalRunsSinceConsolidation >= 0
+				? raw.incrementalRunsSinceConsolidation
+				: 0,
+		turnsSinceConsolidation:
+			typeof raw?.turnsSinceConsolidation === 'number' && raw.turnsSinceConsolidation >= 0
+				? raw.turnsSinceConsolidation
+				: 0,
+		charsSinceConsolidation:
+			typeof raw?.charsSinceConsolidation === 'number' && raw.charsSinceConsolidation >= 0
+				? raw.charsSinceConsolidation
+				: 0,
+		annotationsSinceConsolidation:
+			typeof raw?.annotationsSinceConsolidation === 'number' &&
+			raw.annotationsSinceConsolidation >= 0
+				? raw.annotationsSinceConsolidation
+				: 0,
+		...(typeof raw?.lastRunAt === 'string' && raw.lastRunAt ? { lastRunAt: raw.lastRunAt } : {}),
+		...(typeof raw?.lastConsolidatedAt === 'string' && raw.lastConsolidatedAt
+			? { lastConsolidatedAt: raw.lastConsolidatedAt }
+			: {}),
+	}
+}
+
+export function shouldConsolidateRoso(
+	progress: RosoProgressState,
+	options?: { force?: boolean },
+): boolean {
+	if (options?.force) return true
+	return (
+		progress.incrementalRunsSinceConsolidation >= 5 ||
+		progress.turnsSinceConsolidation >= 15 ||
+		progress.charsSinceConsolidation >= 3000 ||
+		progress.annotationsSinceConsolidation >= 2
+	)
+}
+
+function summarizeBlockPreview(block: WorkspaceBlock): string {
+	if (block.type === 'markdown') return block.content.replace(/\s+/g, ' ').trim().slice(0, 60)
+	if (block.type === 'list') {
+		return block.items
+			.map((i) => i.text)
+			.slice(0, 2)
+			.join(' / ')
+			.slice(0, 60)
+	}
+	if (block.type === 'diagram') {
+		return `${block.caption}: ${block.steps.join(' -> ')}`.slice(0, 60)
+	}
+	return block.title.slice(0, 60)
+}
+
+export function buildWorkspaceOutline(workspace: WorkspaceDocument): Record<string, unknown> {
+	return {
+		revision: workspace.revision,
+		executiveSummary: workspace.executiveSummary,
+		entities: workspace.entities.map((e) => ({
+			id: e.id,
+			name: e.name,
+			kind: e.kind,
+			...(e.speakerLabel ? { speakerLabel: e.speakerLabel } : {}),
+			...(e.relation ? { relation: e.relation } : {}),
+		})),
+		timelineNodes: workspace.timelineNodes.map((n) => ({
+			id: n.id,
+			time: n.time,
+			title: n.title,
+			blocks: n.blocks.map((b) => ({
+				id: b.id,
+				type: b.type,
+				preview: summarizeBlockPreview(b),
+			})),
+		})),
+	}
+}
+
+export function selectDeltaTurnsForPrompt(
+	turns: readonly TranscriptTurn[],
+	progress: RosoProgressState,
+	overlap = 2,
+	maxDelta = 30,
+): {
+	promptText: string
+	processedThroughTurn: TranscriptTurn | null
+	processedThroughSeq: number
+	deltaCount: number
+	deltaChars: number
+	unrefinedCount: number
+} {
+	if (turns.length === 0) {
+		return {
+			promptText: '(no committed turns yet)',
+			processedThroughTurn: null,
+			processedThroughSeq: progress.lastProcessedTurnSeq,
+			deltaCount: 0,
+			deltaChars: 0,
+			unrefinedCount: 0,
+		}
+	}
+
+	let startIdx = Math.min(turns.length, Math.max(0, progress.lastProcessedTurnSeq))
+	if (progress.lastProcessedTurnId) {
+		const idxById = turns.findIndex((t) => t.id === progress.lastProcessedTurnId)
+		if (idxById >= 0) startIdx = idxById + 1
+	}
+
+	const overlapTurns = turns.slice(Math.max(0, startIdx - overlap), startIdx)
+	const rawDelta = turns.slice(startIdx)
+	const deltaTurns = rawDelta.slice(0, maxDelta)
+	const deltaIds = new Set(deltaTurns.map((t) => t.id))
+
+	const olderUnrefined = turns
+		.slice(0, startIdx)
+		.filter((t) => t.final && !t.refined && t.text.trim().length >= 36 && !deltaIds.has(t.id))
+		.slice(0, 4)
+
+	const lines: string[] = []
+	let unrefinedCount = 0
+
+	if (olderUnrefined.length > 0) {
+		lines.push('--- earlier unrefined turns ---')
+		for (const t of olderUnrefined) {
+			unrefinedCount += 1
+			lines.push(`[needs-refine | ${t.id} | ${t.at} | ${t.speaker}] ${t.text}`)
+		}
+	}
+
+	if (overlapTurns.length > 0) {
+		lines.push('--- prior context (overlap, already processed) ---')
+		for (const t of overlapTurns) {
+			lines.push(`[context | ${t.id} | ${t.at} | ${t.speaker}] ${t.text}`)
+		}
+	}
+
+	if (deltaTurns.length > 0) {
+		lines.push(
+			rawDelta.length > deltaTurns.length
+				? `--- delta turns (${deltaTurns.length} of ${rawDelta.length} pending) ---`
+				: '--- delta turns ---',
+		)
+		for (const t of deltaTurns) {
+			const needsRefine = t.final && !t.refined && t.text.trim().length >= 36
+			if (needsRefine) unrefinedCount += 1
+			const tag = needsRefine ? 'needs-refine | ' : ''
+			lines.push(`[${tag}${t.id} | ${t.at} | ${t.speaker}] ${t.text}`)
+		}
+	} else {
+		lines.push('(no new turns since last cursor)')
+	}
+
+	const lastTurn = deltaTurns[deltaTurns.length - 1] ?? turns[startIdx - 1] ?? null
+	const processedThroughSeq = deltaTurns.length > 0 ? startIdx + deltaTurns.length : startIdx
+	const deltaChars = deltaTurns.reduce((sum, t) => sum + t.text.length, 0)
+
+	return {
+		promptText: lines.join('\n'),
+		processedThroughTurn: lastTurn,
+		processedThroughSeq,
+		deltaCount: deltaTurns.length,
+		deltaChars,
+		unrefinedCount,
+	}
 }
 
 export function formatMsClock(ms: number): string {
@@ -820,11 +990,15 @@ interface ActiveSession {
 	lastLevelEmitMs: number
 	turnSeq: number
 	dirtyTurnsSinceTick: number
+	periodicTimer: ReturnType<typeof setTimeout> | null
+	hasRunFirstTick: boolean
+	nextTickAtMs: number
 }
 
 interface AiQueueState {
 	running: boolean
 	periodicScheduled: boolean
+	forceConsolidation: boolean
 	annotations: UserAnnotation[]
 }
 
@@ -851,7 +1025,8 @@ export interface OrchestratorOptions {
 	translationConcurrency?: number
 	onEvent?: (event: LiveWsEvent) => void
 	helperWsUrl?: string
-	turnsPerWorkspaceTick?: number
+	periodicIntervalMs?: number
+	firstTickDelayMs?: number
 	mockAutoPulseMs?: number
 }
 
@@ -865,7 +1040,8 @@ export class MeetingOrchestrator {
 	private readonly translationConcurrency: number
 	private readonly emit: (event: LiveWsEvent) => void
 	private readonly helperWsUrl?: string
-	private readonly turnsPerTick: number
+	private readonly periodicIntervalMs: number
+	private readonly firstTickDelayMs: number
 	private readonly mockAutoPulseMs: number
 	private readonly sessions = new Map<string, ActiveSession>()
 	private readonly queues = new Map<string, AiQueueState>()
@@ -883,8 +1059,70 @@ export class MeetingOrchestrator {
 		this.translationConcurrency = Math.max(1, options.translationConcurrency ?? 3)
 		this.emit = options.onEvent ?? (() => {})
 		this.helperWsUrl = options.helperWsUrl
-		this.turnsPerTick = options.turnsPerWorkspaceTick ?? 2
+		this.periodicIntervalMs = Math.max(50, options.periodicIntervalMs ?? DEFAULT_ROSO_PERIODIC_MS)
+		this.firstTickDelayMs = Math.max(25, options.firstTickDelayMs ?? DEFAULT_ROSO_FIRST_DELAY_MS)
 		this.mockAutoPulseMs = options.mockAutoPulseMs ?? 0
+	}
+
+	private clearPeriodicTimer(session: ActiveSession): void {
+		if (session.periodicTimer) {
+			clearTimeout(session.periodicTimer)
+			session.periodicTimer = null
+		}
+	}
+
+	private armPeriodicTimer(session: ActiveSession, delayMs: number): void {
+		this.clearPeriodicTimer(session)
+		const safeDelay = Math.max(25, delayMs)
+		session.nextTickAtMs = Date.now() + safeDelay
+		session.periodicTimer = setTimeout(() => {
+			session.periodicTimer = null
+			this.handlePeriodicTimer(session.meetingId)
+		}, safeDelay)
+		session.periodicTimer.unref?.()
+	}
+
+	private computeCountdownSec(meetingId: string): number {
+		const session = this.sessions.get(meetingId)
+		if (!session || session.paused || session.nextTickAtMs <= 0) {
+			return Math.max(1, Math.round(this.periodicIntervalMs / 1000))
+		}
+		return Math.max(0, Math.ceil((session.nextTickAtMs - Date.now()) / 1000))
+	}
+
+	private handlePeriodicTimer(meetingId: string): void {
+		if (this.discarded.has(meetingId)) return
+		const session = this.sessions.get(meetingId)
+		if (!session || session.paused) return
+
+		this.armPeriodicTimer(session, this.periodicIntervalMs)
+
+		const detail = this.vault.getMeeting(meetingId)
+		if (!detail) return
+		const progress = normalizeRosoProgress(detail.rosoProgress)
+		const lastTurn = detail.turns[detail.turns.length - 1]
+		const hasCursorGap =
+			detail.turns.length > progress.lastProcessedTurnSeq ||
+			(progress.lastProcessedTurnId !== undefined && lastTurn?.id !== progress.lastProcessedTurnId)
+		const hasUnrefined = detail.turns.some(
+			(t) => t.final && !t.refined && t.text.trim().length >= 36,
+		)
+		const hasPendingAnn = detail.annotations.some((a) => a.status === 'pending')
+
+		if (!hasCursorGap && !hasUnrefined && !hasPendingAnn && session.dirtyTurnsSinceTick === 0) {
+			this.emit({
+				type: 'ai_status',
+				meetingId,
+				busy: false,
+				label: '监听中',
+				countdown: this.computeCountdownSec(meetingId),
+			})
+			return
+		}
+
+		session.hasRunFirstTick = true
+		session.dirtyTurnsSinceTick = 0
+		this.scheduleWorkspaceTick(meetingId)
 	}
 
 	private emitTelemetry(input: Omit<AiTelemetryEntry, 'id' | 'at'> & { id?: string }): string {
@@ -965,6 +1203,9 @@ export class MeetingOrchestrator {
 			lastLevelEmitMs: 0,
 			turnSeq: maxTurnSeq,
 			dirtyTurnsSinceTick: 0,
+			periodicTimer: null,
+			hasRunFirstTick: detail.turns.length > 0 || detail.workspace.timelineNodes.length > 0,
+			nextTickAtMs: 0,
 		}
 		this.sessions.set(meetingId, session)
 
@@ -980,6 +1221,7 @@ export class MeetingOrchestrator {
 		}
 		session.startedAtMs = Date.now()
 		this.connectHelperOrMockPulse(session, stt, detail.mode)
+		this.armPeriodicTimer(session, this.periodicIntervalMs)
 
 		const summary = this.vault.updateMeetingStatus(meetingId, { status: 'live' })
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
@@ -988,7 +1230,7 @@ export class MeetingOrchestrator {
 			meetingId,
 			busy: false,
 			label: '监听中',
-			countdown: 15,
+			countdown: this.computeCountdownSec(meetingId),
 		})
 
 		return this.vault.getMeeting(meetingId) as MeetingDetail
@@ -1171,9 +1413,19 @@ export class MeetingOrchestrator {
 		}
 
 		session.dirtyTurnsSinceTick += 1
-		if (session.dirtyTurnsSinceTick >= this.turnsPerTick) {
-			session.dirtyTurnsSinceTick = 0
-			this.scheduleWorkspaceTick(session.meetingId)
+		if (
+			!session.hasRunFirstTick &&
+			this.firstTickDelayMs < this.periodicIntervalMs &&
+			session.nextTickAtMs - Date.now() > this.firstTickDelayMs
+		) {
+			this.armPeriodicTimer(session, this.firstTickDelayMs)
+			this.emit({
+				type: 'ai_status',
+				meetingId: session.meetingId,
+				busy: false,
+				label: '监听中',
+				countdown: this.computeCountdownSec(session.meetingId),
+			})
 		}
 	}
 
@@ -1286,6 +1538,7 @@ export class MeetingOrchestrator {
 		if (session && !session.paused) {
 			session.paused = true
 			session.accumulatedMs += Date.now() - session.startedAtMs
+			this.clearPeriodicTimer(session)
 			if (session.mockPulseTimer) {
 				clearInterval(session.mockPulseTimer)
 				session.mockPulseTimer = null
@@ -1323,6 +1576,7 @@ export class MeetingOrchestrator {
 			const stt = this.getStt()
 			await this.attachSttStreams(session, stt, detail.mode, this.vault.getGlossary())
 			this.connectHelperOrMockPulse(session, stt, detail.mode)
+			this.armPeriodicTimer(session, this.periodicIntervalMs)
 		}
 		const summary = this.vault.updateMeetingStatus(meetingId, { status: 'live' })
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
@@ -1339,6 +1593,7 @@ export class MeetingOrchestrator {
 
 		if (session) {
 			this.sessions.delete(meetingId)
+			this.clearPeriodicTimer(session)
 			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
 			session.helperWs?.close()
 			await session.micStt?.close()
@@ -1369,13 +1624,16 @@ export class MeetingOrchestrator {
 		await this.calibrateSpeakersIfAvailable(meetingId)
 
 		const current = this.vault.getMeeting(meetingId) as MeetingDetail
-		if (
+		const endProgress = normalizeRosoProgress(current.rosoProgress)
+		const hasPendingForClose =
 			(current.turns.length > 0 && current.workspace.timelineNodes.length === 0) ||
-			hadDirtyTurns
-		) {
-			await this.runWorkspaceJob(meetingId)
+			hadDirtyTurns ||
+			current.turns.length > endProgress.lastProcessedTurnSeq ||
+			current.turns.some((t) => t.final && !t.refined && t.text.trim().length >= 36) ||
+			endProgress.incrementalRunsSinceConsolidation > 0
+		if (hasPendingForClose) {
+			await this.runWorkspaceJob(meetingId, undefined, { forceConsolidation: true })
 		}
-		await this.refinePendingTranscriptTurns(meetingId)
 
 		const afterWs = this.vault.getMeeting(meetingId) as MeetingDetail
 		const { notes, suggestedTitle, suggestedTagIds } =
@@ -1422,6 +1680,7 @@ export class MeetingOrchestrator {
 		const session = this.sessions.get(meetingId)
 		if (session) {
 			this.sessions.delete(meetingId)
+			this.clearPeriodicTimer(session)
 			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
 			session.helperWs?.close()
 			await session.micStt?.close().catch(() => {})
@@ -1805,16 +2064,24 @@ export class MeetingOrchestrator {
 		return annotation
 	}
 
-	scheduleWorkspaceTick(meetingId: string): void {
+	scheduleWorkspaceTick(meetingId: string, options?: { forceConsolidation?: boolean }): void {
 		const q = this.getOrCreateQueue(meetingId)
 		q.periodicScheduled = true
+		if (options?.forceConsolidation) {
+			q.forceConsolidation = true
+		}
 		void this.drainQueue(meetingId)
 	}
 
 	private getOrCreateQueue(meetingId: string): AiQueueState {
 		let q = this.queues.get(meetingId)
 		if (!q) {
-			q = { running: false, periodicScheduled: false, annotations: [] }
+			q = {
+				running: false,
+				periodicScheduled: false,
+				forceConsolidation: false,
+				annotations: [],
+			}
 			this.queues.set(meetingId, q)
 		}
 		return q
@@ -1831,8 +2098,10 @@ export class MeetingOrchestrator {
 				if (nextAnn) {
 					await this.runWorkspaceJob(meetingId, nextAnn)
 				} else if (q.periodicScheduled) {
+					const forceConsolidation = q.forceConsolidation
 					q.periodicScheduled = false
-					await this.runWorkspaceJob(meetingId)
+					q.forceConsolidation = false
+					await this.runWorkspaceJob(meetingId, undefined, { forceConsolidation })
 				}
 			}
 		} finally {
@@ -1842,12 +2111,16 @@ export class MeetingOrchestrator {
 				meetingId,
 				busy: false,
 				label: '监听中',
-				countdown: 15,
+				countdown: this.computeCountdownSec(meetingId),
 			})
 		}
 	}
 
-	async runWorkspaceJob(meetingId: string, annotation?: UserAnnotation): Promise<void> {
+	async runWorkspaceJob(
+		meetingId: string,
+		annotation?: UserAnnotation,
+		options?: { forceConsolidation?: boolean },
+	): Promise<void> {
 		if (this.discarded.has(meetingId)) return
 		const detail = this.vault.getMeeting(meetingId)
 		if (!detail) return
@@ -1863,13 +2136,23 @@ export class MeetingOrchestrator {
 			})
 		}
 
+		const progress = normalizeRosoProgress(detail.rosoProgress)
+		const runMode: 'annotation' | 'consolidation' | 'incremental' = activeAnnotation
+			? 'annotation'
+			: shouldConsolidateRoso(progress, { force: options?.forceConsolidation })
+				? 'consolidation'
+				: 'incremental'
+
 		this.emit({
 			type: 'ai_status',
 			meetingId,
 			busy: true,
-			label: activeAnnotation
-				? `Roso · 正在按批注修订 (${activeAnnotation.targetId})`
-				: 'Roso · 梳理时间线',
+			label:
+				runMode === 'annotation'
+					? `Roso · 正在按批注修订 (${activeAnnotation?.targetId})`
+					: runMode === 'consolidation'
+						? 'Roso · 全面整理中'
+						: 'Roso · 增量整理中',
 			countdown: 0,
 		})
 
@@ -1877,20 +2160,29 @@ export class MeetingOrchestrator {
 		let notes = structuredClone(detail.notes)
 		let annotationResolved = false
 
+		const availableTags = this.vault.listTags().map((t) => ({ id: t.id, name: t.name }))
+		const delta = selectDeltaTurnsForPrompt(detail.turns, progress)
+		const outline = buildWorkspaceOutline(workspace)
+
 		const promptSections = [
+			`RUN_MODE: ${runMode.toUpperCase()}`,
 			`MEETING_TITLE: ${detail.title}`,
 			`MEETING_SCENE: ${detail.scene}`,
+			`MEETING_DESCRIPTION: ${detail.description || '(none)'}`,
+			`CURRENT_TAG_IDS: ${JSON.stringify(detail.tagIds)}`,
+			`AVAILABLE_TAGS: ${JSON.stringify(availableTags)}`,
 			`SCENE_TEMPLATE_GUIDANCE: ${getSceneTemplate(detail.scene).promptGuidance}`,
 			`AGENDA: ${detail.agenda || '(none)'}`,
-			`GLOSSARY: ${this.vault.getGlossary().join(', ')}`,
-			`CURRENT_WORKSPACE_JSON:\n${JSON.stringify(workspace)}`,
-			`TRANSCRIPT:\n${compactTurnsForPrompt(detail.turns)}`,
+			`GLOSSARY: ${this.vault.getGlossary().slice(0, 40).join(', ')}`,
+			`ROSO_PROGRESS: ${JSON.stringify(progress)}`,
+			`WORKSPACE_OUTLINE_JSON:\n${JSON.stringify(outline)}`,
+			`DELTA_TRANSCRIPT:\n${delta.promptText}`,
 		]
 
 		if (activeAnnotation) {
 			promptSections.push(
 				[
-					`HIGH_PRIORITY_USER_ANNOTATION:`,
+					'HIGH_PRIORITY_USER_ANNOTATION:',
 					`ANNOTATION_ID=${activeAnnotation.id}`,
 					`SCOPE=${activeAnnotation.scope}`,
 					`TARGET=${activeAnnotation.targetId}`,
@@ -1898,9 +2190,13 @@ export class MeetingOrchestrator {
 					`NOTE=${activeAnnotation.note}`,
 				].join('\n'),
 			)
+		} else if (runMode === 'consolidation') {
+			promptSections.push(
+				'TASK: Consolidate workspace holistically using read_workspace_node/read_transcript on demand: merge fragmented nodes/blocks, deduplicate entities, refresh summary, refine any [needs-refine] turns, and calibrate title/description/tagIds.',
+			)
 		} else {
 			promptSections.push(
-				'TASK: Incrementally evolve the WorkspaceDocument based on new transcript turns.',
+				'TASK: Incrementally process DELTA_TRANSCRIPT: refine [needs-refine] turns cleanly without changing meaning, update recent timeline nodes and entities, and fill missing/default title, description, or tagIds without rewriting older nodes.',
 			)
 		}
 
@@ -1909,42 +2205,205 @@ export class MeetingOrchestrator {
 			const args = call.arguments
 			let focusId: string | undefined
 
-			if (call.name === 'update_meeting_title') {
-				const nextTitle = typeof args.title === 'string' ? args.title.trim().slice(0, 120) : ''
-				if (nextTitle) {
-					const updatedSummary = this.vault.updateMeetingTitle(meetingId, nextTitle)
-					if (updatedSummary) {
-						this.emit({ type: 'meeting_status', meeting: updatedSummary })
-					}
-					return { ok: true, title: nextTitle }
-				}
-				return { ok: false }
+			if (call.name === 'read_workspace_node') {
+				const nodeId = typeof args.nodeId === 'string' ? args.nodeId.trim() : ''
+				const node = workspace.timelineNodes.find((n) => n.id === nodeId)
+				return node ? { ok: true, node } : { ok: false, error: 'node_not_found' }
 			}
 
-			if (call.name === 'correct_transcript_term') {
+			if (call.name === 'read_transcript') {
+				const allTurns = this.vault.getMeeting(meetingId)?.turns ?? detail.turns
+				const fromId = typeof args.fromId === 'string' ? args.fromId.trim() : ''
+				const toId = typeof args.toId === 'string' ? args.toId.trim() : ''
+				const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : ''
+				const limit = Math.min(
+					20,
+					Math.max(1, typeof args.limit === 'number' ? Math.floor(args.limit) : 12),
+				)
+				let startIdx = 0
+				if (fromId) {
+					const idx = allTurns.findIndex((t) => t.id === fromId)
+					if (idx >= 0) startIdx = idx
+				}
+				let endIdx = allTurns.length - 1
+				if (toId) {
+					const idx = allTurns.findIndex((t) => t.id === toId)
+					if (idx >= startIdx) endIdx = idx
+				}
+				const sliced = allTurns
+					.slice(startIdx, endIdx + 1)
+					.filter(
+						(t) =>
+							!query ||
+							t.text.toLowerCase().includes(query) ||
+							t.speaker.toLowerCase().includes(query),
+					)
+					.slice(0, limit)
+				return {
+					totalTurns: allTurns.length,
+					returned: sliced.length,
+					turns: sliced.map((t) => ({ id: t.id, at: t.at, speaker: t.speaker, text: t.text })),
+				}
+			}
+
+			if (call.name === 'refine_transcript_turn') {
+				const turnId = typeof args.turnId === 'string' ? args.turnId.trim() : ''
+				const nextText = typeof args.text === 'string' ? args.text.trim() : ''
+				const fresh = turnId && nextText ? this.vault.getMeeting(meetingId) : null
+				const targetTurn = fresh?.turns.find((t) => t.id === turnId)
+				if (!fresh || !targetTurn) return { ok: false, error: 'turn_not_found' }
+				if (!isSafeTranscriptRefinement(targetTurn.text, nextText)) {
+					return { ok: false, error: 'unsafe_refinement_rejected' }
+				}
+				const changed = nextText !== targetTurn.text
+				const updatedTurn: TranscriptTurn = { ...targetTurn, text: nextText, refined: true }
+				this.vault.appendOrUpdateTurn(meetingId, updatedTurn)
+				this.emit({ type: 'transcript_committed', meetingId, turn: updatedTurn })
+				if (
+					changed &&
+					fresh.translation.enabled &&
+					shouldTranslateText(updatedTurn.text, updatedTurn.track, fresh.translation)
+				) {
+					this.enqueueTranslation(meetingId, updatedTurn, fresh.translation)
+				}
+				return { ok: true, turnId, updated: changed }
+			}
+
+			if (call.name === 'update_meeting_meta') {
+				const fresh = this.vault.getMeeting(meetingId)
+				if (!fresh) return { ok: false, error: 'meeting_not_found' }
+				const nextTitle =
+					typeof args.title === 'string' && args.title.trim()
+						? args.title.trim().slice(0, 120)
+						: undefined
+				const nextDescription =
+					typeof args.description === 'string' ? args.description.trim().slice(0, 240) : undefined
+				let nextTagIds: string[] | undefined
+				if (Array.isArray(args.tagIds)) {
+					const catalog = this.vault.listTags()
+					const resolvedIds: string[] = []
+					for (const raw of args.tagIds) {
+						const clean = String(raw ?? '')
+							.trim()
+							.toLowerCase()
+						if (!clean) continue
+						const match = catalog.find(
+							(t) => t.id.toLowerCase() === clean || t.name.toLowerCase() === clean,
+						)
+						if (match && !resolvedIds.includes(match.id)) {
+							resolvedIds.push(match.id)
+						}
+					}
+					nextTagIds =
+						runMode === 'incremental'
+							? [...new Set([...fresh.tagIds, ...resolvedIds])]
+							: resolvedIds
+				}
+				const updatedSummary = this.vault.updateMeetingMeta(meetingId, {
+					...(nextTitle ? { title: nextTitle } : {}),
+					...(nextDescription !== undefined ? { description: nextDescription } : {}),
+					...(nextTagIds !== undefined ? { tagIds: nextTagIds } : {}),
+				})
+				if (updatedSummary) {
+					this.emit({ type: 'meeting_status', meeting: updatedSummary })
+				}
+				return {
+					ok: Boolean(updatedSummary),
+					title: updatedSummary?.title,
+					description: updatedSummary?.description,
+					tagIds: updatedSummary?.tagIds,
+				}
+			}
+
+			if (call.name === 'replace_term_globally') {
 				const wrong = typeof args.wrong === 'string' ? args.wrong.trim() : ''
 				const right = typeof args.right === 'string' ? args.right.trim() : ''
-				const fresh = wrong && right ? this.vault.getMeeting(meetingId) : null
+				if (!wrong || !right || wrong === right) {
+					return { ok: false, error: 'invalid_term_replacement' }
+				}
+
+				let turnsUpdated = 0
+				const fresh = this.vault.getMeeting(meetingId)
 				if (fresh) {
-					const regex = new RegExp(wrong.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi')
-					const replaced = fresh.turns.map((t) => ({
-						...t,
-						text: t.text.replace(regex, right),
-					}))
-					this.vault.replaceAllTurns(meetingId, replaced)
+					const nextTurns = fresh.turns.map((t) => {
+						const nextText = replaceTermsInText(t.text, [wrong], right)
+						const nextTranslation = t.translation
+							? replaceTermsInText(t.translation, [wrong], right)
+							: undefined
+						if (nextText !== t.text || nextTranslation !== t.translation) {
+							turnsUpdated += 1
+							return {
+								...t,
+								text: nextText,
+								...(nextTranslation !== undefined ? { translation: nextTranslation } : {}),
+							}
+						}
+						return t
+					})
 					const glossaryAdds: string[] = []
 					if (args.addToGlossary !== false) {
 						this.vault.addGlossaryTerm(right)
 						glossaryAdds.push(right)
 					}
+					if (turnsUpdated > 0) {
+						this.vault.replaceAllTurns(meetingId, nextTurns)
+					}
+					if (turnsUpdated > 0 || glossaryAdds.length > 0) {
+						this.emit({
+							type: 'transcript_updated',
+							meetingId,
+							turns: nextTurns,
+							glossaryAdds,
+						})
+					}
+				}
+
+				const wsChangedByProp = propagateEntityInWorkspace(workspace, {
+					canonicalName: right,
+					oldNames: [wrong],
+				})
+				let entChanged = false
+				for (const ent of workspace.entities) {
+					const nextEntName = replaceTermsInText(ent.name, [wrong], right)
+					const nextAliases = ent.aliases.map((a) => replaceTermsInText(a, [wrong], right))
+					if (nextEntName !== ent.name || nextAliases.some((a, idx) => a !== ent.aliases[idx])) {
+						ent.name = nextEntName
+						ent.aliases = [...new Set(nextAliases)]
+						entChanged = true
+					}
+				}
+				const workspaceUpdated = wsChangedByProp || entChanged
+				if (workspaceUpdated) {
+					if (entChanged && !wsChangedByProp) workspace.revision += 1
+					this.vault.saveWorkspace(meetingId, workspace)
 					this.emit({
-						type: 'transcript_updated',
+						type: 'workspace_updated',
 						meetingId,
-						turns: replaced,
-						glossaryAdds,
+						workspace: structuredClone(workspace),
+						toolLabel: `replace_term_globally(${wrong} -> ${right})`,
 					})
 				}
-			} else if (call.name === 'resolve_annotation') {
+
+				let notesUpdated = false
+				const hasNotesContent =
+					Boolean(notes.overview) ||
+					notes.decisions.length > 0 ||
+					notes.actions.length > 0 ||
+					notes.risks.length > 0
+				if (hasNotesContent) {
+					notesUpdated = propagateEntityInNotes(notes, {
+						canonicalName: right,
+						oldNames: [wrong],
+					})
+					if (notesUpdated) {
+						this.vault.saveNotes(meetingId, notes)
+						this.emit({ type: 'notes_updated', meetingId, notes })
+					}
+				}
+				return { ok: true, wrong, right, turnsUpdated, workspaceUpdated, notesUpdated }
+			}
+
+			if (call.name === 'resolve_annotation') {
 				const annId = String(args.annotationId || activeAnnotation?.id || '')
 				const summary = typeof args.summary === 'string' ? args.summary : '已按批注完成修订'
 				if (activeAnnotation && annId === activeAnnotation.id) {
@@ -2096,8 +2555,13 @@ export class MeetingOrchestrator {
 		const telemetryId = this.emitTelemetry({
 			kind: 'workspace',
 			status: 'running',
-			label: activeAnnotation ? '批注修订中…' : 'Workspace 梳理中…',
-			detail: activeAnnotation ? activeAnnotation.targetId : undefined,
+			label:
+				runMode === 'annotation'
+					? '批注修订中…'
+					: runMode === 'consolidation'
+						? '全面整理中…'
+						: '增量整理中…',
+			detail: activeAnnotation ? activeAnnotation.targetId : `${delta.deltaCount} 条增量`,
 			meetingId,
 		})
 		const t0 = performance.now()
@@ -2107,14 +2571,19 @@ export class MeetingOrchestrator {
 				userPrompt: promptSections.join('\n\n'),
 				tools: WORKSPACE_TOOLS,
 				reasoningEffort: this.getEffort(),
-				maxSteps: 5,
+				maxSteps: 8,
 				executeTool,
 			})
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'workspace',
 				status: 'ok',
-				label: activeAnnotation ? '批注修订完成' : 'Workspace 已更新',
+				label:
+					runMode === 'annotation'
+						? '批注修订完成'
+						: runMode === 'consolidation'
+							? '全面整理完成'
+							: '增量整理完成',
 				detail: `${res.toolCalls.length} 次工具调用`,
 				latencyMs: Math.round(performance.now() - t0),
 				meetingId,
@@ -2129,8 +2598,45 @@ export class MeetingOrchestrator {
 				this.vault.upsertAnnotation(applied)
 				this.emit({ type: 'annotation_updated', meetingId, annotation: applied })
 			}
-			if (!activeAnnotation) {
-				await this.refinePendingTranscriptTurns(meetingId)
+
+			if (!this.discarded.has(meetingId)) {
+				const nowIso = new Date().toISOString()
+				let nextProgress: RosoProgressState
+				if (runMode === 'annotation') {
+					nextProgress = {
+						...progress,
+						annotationsSinceConsolidation: progress.annotationsSinceConsolidation + 1,
+						lastRunAt: nowIso,
+					}
+				} else if (runMode === 'consolidation') {
+					nextProgress = {
+						lastProcessedTurnId: delta.processedThroughTurn?.id ?? progress.lastProcessedTurnId,
+						lastProcessedTurnSeq: Math.max(
+							progress.lastProcessedTurnSeq,
+							delta.processedThroughSeq,
+						),
+						incrementalRunsSinceConsolidation: 0,
+						turnsSinceConsolidation: 0,
+						charsSinceConsolidation: 0,
+						annotationsSinceConsolidation: 0,
+						lastRunAt: nowIso,
+						lastConsolidatedAt: nowIso,
+					}
+				} else {
+					nextProgress = {
+						...progress,
+						lastProcessedTurnId: delta.processedThroughTurn?.id ?? progress.lastProcessedTurnId,
+						lastProcessedTurnSeq: Math.max(
+							progress.lastProcessedTurnSeq,
+							delta.processedThroughSeq,
+						),
+						incrementalRunsSinceConsolidation: progress.incrementalRunsSinceConsolidation + 1,
+						turnsSinceConsolidation: progress.turnsSinceConsolidation + delta.deltaCount,
+						charsSinceConsolidation: progress.charsSinceConsolidation + delta.deltaChars,
+						lastRunAt: nowIso,
+					}
+				}
+				this.vault.saveRosoProgress(meetingId, nextProgress)
 			}
 		} catch (err) {
 			this.emitTelemetry({
@@ -2202,106 +2708,12 @@ export class MeetingOrchestrator {
 		}
 	}
 
-	async refinePendingTranscriptTurns(meetingId: string): Promise<number> {
-		if (this.discarded.has(meetingId)) return 0
-		const detail = this.vault.getMeeting(meetingId)
-		if (!detail) return 0
-
-		const candidates = detail.turns
-			.filter((t) => t.final && !t.refined && t.text.trim().length >= 36)
-			.slice(0, 8)
-		if (candidates.length === 0) return 0
-
-		const telemetryId = this.emitTelemetry({
-			kind: 'workspace',
-			status: 'running',
-			label: '转录语义分段中…',
-			detail: `${candidates.length} 段`,
-			meetingId,
-		})
-		const t0 = performance.now()
-		try {
-			const raw = await this.getTranslationLlm().generateText({
-				systemPrompt: [
-					'You are TRANSCRIPT_REFINER for Rosō.',
-					'Clean spoken stumbles/fillers (e.g. 呃、嗯、那个、就是说) and fix punctuation in live transcript turns while preserving the speaker’s exact meaning, facts, and technical terms.',
-					'Never summarize, never rewrite into third-person notes, and never add new information.',
-					'Split long spoken turns into clean semantic paragraphs separated by double newlines (\\n\\n) at natural subtopic breaks.',
-					'Output strict JSON: {"turns":[{"id":"<turnId>","text":"<refined multi-paragraph text>"}]}.',
-				].join('\n'),
-				userPrompt: `TURNS_JSON: ${JSON.stringify(candidates.map((t) => ({ id: t.id, text: t.text })))}`,
-				reasoningEffort: 'low',
-			})
-
-			const parsed = extractJsonObject(raw)
-			const rawTurns = Array.isArray(parsed?.turns) ? parsed.turns : null
-			if (!rawTurns) {
-				this.emitTelemetry({
-					id: telemetryId,
-					kind: 'workspace',
-					status: 'fallback',
-					label: '保留原始转录',
-					latencyMs: Math.round(performance.now() - t0),
-					meetingId,
-				})
-				return 0
-			}
-
-			const candidateIds = new Set(candidates.map((c) => c.id))
-			const refinedById = new Map<string, string>()
-			for (const entry of rawTurns) {
-				if (!entry || typeof entry !== 'object') continue
-				const rec = entry as { id?: unknown; text?: unknown }
-				if (typeof rec.id === 'string' && typeof rec.text === 'string') {
-					refinedById.set(rec.id, rec.text.trim())
-				}
-			}
-
-			const fresh = this.vault.getMeeting(meetingId)
-			if (!fresh || this.discarded.has(meetingId)) return 0
-
-			let updatedCount = 0
-			const nextTurns = fresh.turns.map((turn) => {
-				if (!candidateIds.has(turn.id)) return turn
-				const nextText = refinedById.get(turn.id)
-				if (nextText && isSafeTranscriptRefinement(turn.text, nextText)) {
-					if (nextText !== turn.text) updatedCount += 1
-					return { ...turn, text: nextText, refined: true }
-				}
-				return { ...turn, refined: true }
-			})
-
-			this.vault.replaceAllTurns(meetingId, nextTurns)
-			this.emit({ type: 'transcript_updated', meetingId, turns: nextTurns })
-			this.emitTelemetry({
-				id: telemetryId,
-				kind: 'workspace',
-				status: 'ok',
-				label: '转录已分段整理',
-				detail: `${updatedCount} 段已分段`,
-				latencyMs: Math.round(performance.now() - t0),
-				meetingId,
-			})
-			return updatedCount
-		} catch (err) {
-			this.emitTelemetry({
-				id: telemetryId,
-				kind: 'workspace',
-				status: 'fallback',
-				label: '保留原始转录',
-				detail: err instanceof Error ? err.message : undefined,
-				latencyMs: Math.round(performance.now() - t0),
-				meetingId,
-			})
-			return 0
-		}
-	}
-
 	async closeAll(): Promise<void> {
 		for (const [meetingId, queue] of this.queues) {
 			this.discarded.add(meetingId)
 			queue.annotations.length = 0
 			queue.periodicScheduled = false
+			queue.forceConsolidation = false
 		}
 		this.queues.clear()
 		for (const lane of this.translationLanes.values()) {
@@ -2310,6 +2722,7 @@ export class MeetingOrchestrator {
 		}
 		this.translationLanes.clear()
 		for (const [, session] of this.sessions) {
+			this.clearPeriodicTimer(session)
 			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
 			session.helperWs?.close()
 			await session.micStt?.close()

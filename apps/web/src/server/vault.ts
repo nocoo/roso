@@ -10,6 +10,7 @@ import type {
 	PluginRunRecord,
 	PostMeetingNotes,
 	RecordingMode,
+	RosoProgressState,
 	TagColor,
 	TranscriptTurn,
 	TranslationSettings,
@@ -103,6 +104,7 @@ export class WorkspaceVault {
 				series_id TEXT,
 				tag_ids_json TEXT NOT NULL DEFAULT '[]',
 				agenda TEXT NOT NULL,
+				description TEXT NOT NULL DEFAULT '',
 				duration_sec INTEGER NOT NULL DEFAULT 0,
 				artifact_count INTEGER NOT NULL DEFAULT 0,
 				snippet TEXT NOT NULL DEFAULT '',
@@ -111,6 +113,7 @@ export class WorkspaceVault {
 				translation_json TEXT NOT NULL,
 				workspace_json TEXT NOT NULL,
 				notes_json TEXT NOT NULL,
+				roso_progress_json TEXT NOT NULL DEFAULT '{}',
 				created_at TEXT NOT NULL,
 				updated_at TEXT NOT NULL
 			);
@@ -161,6 +164,12 @@ export class WorkspaceVault {
 		}
 		if (!cols.includes('tag_ids_json')) {
 			this.db.exec("ALTER TABLE meetings ADD COLUMN tag_ids_json TEXT NOT NULL DEFAULT '[]'")
+		}
+		if (!cols.includes('description')) {
+			this.db.exec("ALTER TABLE meetings ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+		}
+		if (!cols.includes('roso_progress_json')) {
+			this.db.exec("ALTER TABLE meetings ADD COLUMN roso_progress_json TEXT NOT NULL DEFAULT '{}'")
 		}
 	}
 
@@ -416,6 +425,7 @@ export class WorkspaceVault {
 			seriesName: series?.name,
 			tagIds,
 			agenda,
+			description: '',
 			durationSec: 0,
 			artifactCount: 0,
 			snippet: agenda.split('\n')[0]?.slice(0, 90) || '等待录制与实时转录...',
@@ -433,6 +443,7 @@ export class WorkspaceVault {
 				title,
 				scene,
 				agenda,
+				description: summary.description,
 				parentTitle: parent?.title,
 				seriesName: series?.name,
 				tagNames: tagIds.map((tid) => tagNameMap.get(tid)).filter((v): v is string => Boolean(v)),
@@ -448,9 +459,9 @@ export class WorkspaceVault {
 			.prepare(
 				`INSERT INTO meetings (
 					id, title, scene, status, mode, languages, dir_name, parent_meeting_id,
-					series_id, tag_ids_json, agenda, duration_sec, artifact_count, snippet, overview,
-					decisions_json, translation_json, workspace_json, notes_json, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					series_id, tag_ids_json, agenda, description, duration_sec, artifact_count, snippet, overview,
+					decisions_json, translation_json, workspace_json, notes_json, roso_progress_json, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				id,
@@ -464,6 +475,7 @@ export class WorkspaceVault {
 				series?.id ?? null,
 				JSON.stringify(tagIds),
 				agenda,
+				'',
 				0,
 				0,
 				summary.snippet,
@@ -472,6 +484,7 @@ export class WorkspaceVault {
 				JSON.stringify(translation),
 				JSON.stringify(workspace),
 				JSON.stringify(notes),
+				'{}',
 				iso,
 				iso,
 			)
@@ -515,6 +528,7 @@ export class WorkspaceVault {
 			seriesName: seriesId ? seriesMap.get(seriesId) : undefined,
 			tagIds,
 			agenda: String(row.agenda),
+			description: typeof row.description === 'string' ? row.description : '',
 			durationSec: Number(row.duration_sec),
 			artifactCount: Number(row.artifact_count),
 			snippet: String(row.snippet),
@@ -553,7 +567,8 @@ export class WorkspaceVault {
 			}
 			const lower = q.toLowerCase()
 			for (const r of allRows) {
-				const hay = `${String(r.title)} ${String(r.snippet)} ${String(r.overview)}`.toLowerCase()
+				const hay =
+					`${String(r.title)} ${String(r.description ?? '')} ${String(r.snippet)} ${String(r.overview)}`.toLowerCase()
 				if (hay.includes(lower)) matchedIds.add(String(r.id))
 			}
 		}
@@ -608,6 +623,45 @@ export class WorkspaceVault {
 			entities: Array.isArray(rawWorkspace.entities) ? rawWorkspace.entities : [],
 		}
 		const notes = JSON.parse(String(row.notes_json)) as PostMeetingNotes
+		let rosoProgress: RosoProgressState | undefined
+		if (typeof row.roso_progress_json === 'string' && row.roso_progress_json.trim() !== '{}') {
+			try {
+				const parsed = JSON.parse(row.roso_progress_json) as Partial<RosoProgressState>
+				if (parsed && typeof parsed === 'object') {
+					rosoProgress = {
+						...(typeof parsed.lastProcessedTurnId === 'string' && parsed.lastProcessedTurnId
+							? { lastProcessedTurnId: parsed.lastProcessedTurnId }
+							: {}),
+						lastProcessedTurnSeq:
+							typeof parsed.lastProcessedTurnSeq === 'number' ? parsed.lastProcessedTurnSeq : 0,
+						incrementalRunsSinceConsolidation:
+							typeof parsed.incrementalRunsSinceConsolidation === 'number'
+								? parsed.incrementalRunsSinceConsolidation
+								: 0,
+						turnsSinceConsolidation:
+							typeof parsed.turnsSinceConsolidation === 'number'
+								? parsed.turnsSinceConsolidation
+								: 0,
+						charsSinceConsolidation:
+							typeof parsed.charsSinceConsolidation === 'number'
+								? parsed.charsSinceConsolidation
+								: 0,
+						annotationsSinceConsolidation:
+							typeof parsed.annotationsSinceConsolidation === 'number'
+								? parsed.annotationsSinceConsolidation
+								: 0,
+						...(typeof parsed.lastRunAt === 'string' && parsed.lastRunAt
+							? { lastRunAt: parsed.lastRunAt }
+							: {}),
+						...(typeof parsed.lastConsolidatedAt === 'string' && parsed.lastConsolidatedAt
+							? { lastConsolidatedAt: parsed.lastConsolidatedAt }
+							: {}),
+					}
+				}
+			} catch {
+				rosoProgress = undefined
+			}
+		}
 
 		return {
 			...summary,
@@ -620,6 +674,7 @@ export class WorkspaceVault {
 				mic: existsSync(this.audioPath(summary.dirName, 'mic')),
 				remote: existsSync(this.audioPath(summary.dirName, 'remote')),
 			},
+			...(rosoProgress ? { rosoProgress } : {}),
 		}
 	}
 
@@ -628,6 +683,7 @@ export class WorkspaceVault {
 		if (!detail) return
 		const tagNameMap = new Map(this.listTags().map((t) => [t.id, t.name]))
 		const body = [
+			detail.description,
 			detail.agenda,
 			detail.overview,
 			detail.seriesName ?? '',
@@ -689,80 +745,7 @@ export class WorkspaceVault {
 		return null
 	}
 
-	updateMeetingTitle(id: string, title: string): MeetingSummary | null {
-		const clean = title.trim().slice(0, 120)
-		if (!clean) return null
-		const detail = this.getMeeting(id)
-		if (!detail) return null
-
-		const updatedAt = new Date().toISOString()
-		this.db
-			.prepare('UPDATE meetings SET title = ?, updated_at = ? WHERE id = ?')
-			.run(clean, updatedAt, id)
-
-		const updated = this.getMeeting(id)
-		if (!updated) return null
-
-		const dir = this.meetingDir(updated.dirName)
-		const {
-			turns: _t,
-			workspace: _w,
-			annotations: _a,
-			notes: _n,
-			pluginRuns: _p,
-			hasAudio: _h,
-			...summary
-		} = updated
-		writeFileSync(join(dir, 'meta.json'), `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
-		writeFileSync(
-			join(dir, 'context.md'),
-			serializeContextToMarkdown({
-				title: updated.title,
-				scene: updated.scene,
-				agenda: updated.agenda,
-				parentTitle: updated.parentTitle,
-				annotations: updated.annotations,
-			}),
-			'utf8',
-		)
-		writeFileSync(
-			join(dir, 'transcript.md'),
-			serializeTranscriptToMarkdown(updated.title, updated.turns),
-			'utf8',
-		)
-		writeFileSync(
-			join(dir, 'notes.md'),
-			serializeNotesToMarkdown(updated.title, updated.notes),
-			'utf8',
-		)
-		this.refreshFtsForMeeting(id)
-		return summary
-	}
-
-	updateMeetingMeta(
-		id: string,
-		patch: { seriesId?: string | null; tagIds?: string[] },
-	): MeetingSummary | null {
-		const detail = this.getMeeting(id)
-		if (!detail) return null
-
-		const nextSeriesId =
-			patch.seriesId === undefined
-				? (detail.seriesId ?? null)
-				: patch.seriesId === null || patch.seriesId === ''
-					? null
-					: (this.listSeries().find((s) => s.id === patch.seriesId)?.id ?? null)
-		const nextTagIds =
-			patch.tagIds === undefined ? detail.tagIds : this.normalizeTagIds(patch.tagIds)
-		const updatedAt = new Date().toISOString()
-
-		this.db
-			.prepare('UPDATE meetings SET series_id = ?, tag_ids_json = ?, updated_at = ? WHERE id = ?')
-			.run(nextSeriesId, JSON.stringify(nextTagIds), updatedAt, id)
-
-		const updated = this.getMeeting(id)
-		if (!updated) return null
-
+	private writeMeetingMetaAndContext(updated: MeetingDetail): MeetingSummary {
 		const dir = this.meetingDir(updated.dirName)
 		const tagNameMap = new Map(this.listTags().map((t) => [t.id, t.name]))
 		const {
@@ -772,6 +755,7 @@ export class WorkspaceVault {
 			notes: _n,
 			pluginRuns: _p,
 			hasAudio: _h,
+			rosoProgress: _rp,
 			...summary
 		} = updated
 		writeFileSync(join(dir, 'meta.json'), `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
@@ -781,6 +765,7 @@ export class WorkspaceVault {
 				title: updated.title,
 				scene: updated.scene,
 				agenda: updated.agenda,
+				description: updated.description,
 				parentTitle: updated.parentTitle,
 				seriesName: updated.seriesName,
 				tagNames: updated.tagIds
@@ -790,8 +775,85 @@ export class WorkspaceVault {
 			}),
 			'utf8',
 		)
+		return summary
+	}
+
+	updateMeetingTitle(id: string, title: string): MeetingSummary | null {
+		const clean = title.trim().slice(0, 120)
+		if (!clean) return null
+		return this.updateMeetingMeta(id, { title: clean })
+	}
+
+	updateMeetingMeta(
+		id: string,
+		patch: {
+			title?: string
+			description?: string
+			seriesId?: string | null
+			tagIds?: string[]
+		},
+	): MeetingSummary | null {
+		const detail = this.getMeeting(id)
+		if (!detail) return null
+
+		const nextTitle =
+			typeof patch.title === 'string' && patch.title.trim()
+				? patch.title.trim().slice(0, 120)
+				: detail.title
+		const nextDescription =
+			typeof patch.description === 'string'
+				? patch.description.trim().slice(0, 240)
+				: detail.description
+		const nextSeriesId =
+			patch.seriesId === undefined
+				? (detail.seriesId ?? null)
+				: patch.seriesId === null || patch.seriesId === ''
+					? null
+					: (this.listSeries().find((s) => s.id === patch.seriesId)?.id ?? null)
+		const nextTagIds =
+			patch.tagIds === undefined ? detail.tagIds : this.normalizeTagIds(patch.tagIds)
+		const nextSnippet = nextDescription ? nextDescription.slice(0, 90) : detail.snippet
+		const updatedAt = new Date().toISOString()
+
+		this.db
+			.prepare(
+				'UPDATE meetings SET title = ?, description = ?, series_id = ?, tag_ids_json = ?, snippet = ?, updated_at = ? WHERE id = ?',
+			)
+			.run(
+				nextTitle,
+				nextDescription,
+				nextSeriesId,
+				JSON.stringify(nextTagIds),
+				nextSnippet,
+				updatedAt,
+				id,
+			)
+
+		const updated = this.getMeeting(id)
+		if (!updated) return null
+
+		const summary = this.writeMeetingMetaAndContext(updated)
+		if (nextTitle !== detail.title) {
+			const dir = this.meetingDir(updated.dirName)
+			writeFileSync(
+				join(dir, 'transcript.md'),
+				serializeTranscriptToMarkdown(updated.title, updated.turns),
+				'utf8',
+			)
+			writeFileSync(
+				join(dir, 'notes.md'),
+				serializeNotesToMarkdown(updated.title, updated.notes),
+				'utf8',
+			)
+		}
 		this.refreshFtsForMeeting(id)
 		return summary
+	}
+
+	saveRosoProgress(meetingId: string, progress: RosoProgressState): void {
+		this.db
+			.prepare('UPDATE meetings SET roso_progress_json = ? WHERE id = ?')
+			.run(JSON.stringify(progress), meetingId)
 	}
 
 	deleteMeeting(id: string): boolean {
@@ -875,7 +937,7 @@ export class WorkspaceVault {
 		if (!detail) return
 		const overview = workspace.executiveSummary.overview || detail.overview
 		const decisions = workspace.executiveSummary.decisions
-		const snippet = overview.slice(0, 90) || detail.snippet
+		const snippet = detail.description || overview.slice(0, 90) || detail.snippet
 
 		this.db
 			.prepare(
@@ -952,17 +1014,7 @@ export class WorkspaceVault {
 
 		const updated = this.getMeeting(annotation.meetingId)
 		if (updated) {
-			writeFileSync(
-				join(this.meetingDir(updated.dirName), 'context.md'),
-				serializeContextToMarkdown({
-					title: updated.title,
-					scene: updated.scene,
-					agenda: updated.agenda,
-					parentTitle: updated.parentTitle,
-					annotations: updated.annotations,
-				}),
-				'utf8',
-			)
+			this.writeMeetingMetaAndContext(updated)
 		}
 		return annotation
 	}
@@ -1011,7 +1063,11 @@ export class WorkspaceVault {
 				const notesText = existsSync(join(dir, 'notes.md'))
 					? readFileSync(join(dir, 'notes.md'), 'utf8')
 					: ''
-				this.updateFts(meta.id, meta.title, `${meta.agenda}\n${transcriptText}\n${notesText}`)
+				this.updateFts(
+					meta.id,
+					meta.title,
+					`${meta.description ?? ''}\n${meta.agenda}\n${transcriptText}\n${notesText}`,
+				)
 				count++
 			} catch {
 				// Skip malformed directories

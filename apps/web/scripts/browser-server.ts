@@ -32,6 +32,8 @@ export async function startBrowserServer(port = E2E_BASE_PORT): Promise<BrowserS
 		translationLlmProvider: new MockLlmProvider(),
 		helperHttpUrl: 'http://127.0.0.1:1',
 		helperWsUrl: 'ws://127.0.0.1:1',
+		firstTickDelayMs: 500,
+		periodicIntervalMs: 3_000,
 		mockAutoPulseMs: 450,
 	})
 

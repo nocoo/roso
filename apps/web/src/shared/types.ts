@@ -187,6 +187,17 @@ export interface PostMeetingNotes {
 	chapters: MeetingChapter[]
 }
 
+export interface RosoProgressState {
+	lastProcessedTurnId?: string
+	lastProcessedTurnSeq: number
+	incrementalRunsSinceConsolidation: number
+	turnsSinceConsolidation: number
+	charsSinceConsolidation: number
+	annotationsSinceConsolidation: number
+	lastRunAt?: string
+	lastConsolidatedAt?: string
+}
+
 export interface MeetingSummary {
 	id: string
 	title: string
@@ -201,6 +212,7 @@ export interface MeetingSummary {
 	seriesName?: string
 	tagIds: string[]
 	agenda: string
+	description: string
 	durationSec: number
 	artifactCount: number
 	snippet: string
@@ -218,6 +230,7 @@ export interface MeetingDetail extends MeetingSummary {
 	notes: PostMeetingNotes
 	pluginRuns: PluginRunRecord[]
 	hasAudio: { mic: boolean; remote: boolean }
+	rosoProgress?: RosoProgressState
 }
 
 export interface LlmConfig {

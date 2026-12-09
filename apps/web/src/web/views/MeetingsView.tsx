@@ -540,7 +540,8 @@ export function MeetingsView({
 
 								<SectionRule title="总览">
 									<Text>
-										{active.overview ||
+										{active.description ||
+											active.overview ||
 											active.agenda ||
 											'尚未生成会后总览，进入现场或复盘查看详情。'}
 									</Text>

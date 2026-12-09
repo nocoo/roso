@@ -156,20 +156,35 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			assert.equal(vault.createSeries('双周架构例会').id, series.id)
 			assert.equal(vault.listSeries().length, 1)
 
-			// Pass tagIds in reverse order and confirm vault normalizes to fixed tag sort order
+			// Pass tagIds in reverse order and confirm vault normalizes to fixed tag sort order, plus description + progress
 			const metaUpdated = vault.updateMeetingMeta(parent.id, {
+				description: '确定双库权限隔离与标签筛选模型。',
 				seriesId: series.id,
 				tagIds: [tagPerf.id, tagArch.id, 'nonexistent-tag'],
 			})
 			assert.ok(metaUpdated)
+			assert.equal(metaUpdated.description, '确定双库权限隔离与标签筛选模型。')
+			assert.equal(metaUpdated.snippet, '确定双库权限隔离与标签筛选模型。')
 			assert.equal(metaUpdated.seriesId, series.id)
 			assert.equal(metaUpdated.seriesName, '双周架构例会')
 			assert.deepEqual(metaUpdated.tagIds, [tagArch.id, tagPerf.id])
+			vault.saveRosoProgress(parent.id, {
+				lastProcessedTurnId: 't-1',
+				lastProcessedTurnSeq: 1,
+				incrementalRunsSinceConsolidation: 2,
+				turnsSinceConsolidation: 5,
+				charsSinceConsolidation: 210,
+				annotationsSinceConsolidation: 1,
+				lastRunAt: '2026-12-09T01:00:00.000Z',
+			})
+			assert.equal(vault.getMeeting(parent.id)?.rosoProgress?.lastProcessedTurnSeq, 1)
+			assert.equal(vault.getMeeting(parent.id)?.rosoProgress?.incrementalRunsSinceConsolidation, 2)
 
 			assert.equal(vault.listMeetings({ tagId: tagArch.id }).length, 1)
 			assert.equal(vault.listMeetings({ tagId: tagPerf.id }).length, 1)
 			assert.equal(vault.listMeetings({ seriesId: series.id }).length, 1)
 			assert.equal(vault.listMeetings({ query: 'Magpie' }).length, 1)
+			assert.equal(vault.listMeetings({ query: '权限隔离' }).length, 1)
 
 			// Update tag name/color and reorder tags -> meetings' tagIds re-normalize to new fixed order
 			const renamedTag = vault.updateTag(tagPerf.id, { name: '性能调优', color: 'amber' })

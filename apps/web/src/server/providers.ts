@@ -1332,7 +1332,7 @@ export class MockLlmProvider implements LlmProvider {
 			} else if (scope === 'transcript' && termFix) {
 				const call: LlmToolCall = {
 					id: 'tc-term',
-					name: 'correct_transcript_term',
+					name: 'replace_term_globally',
 					arguments: { wrong: termFix[2], right: termFix[1], addToGlossary: true },
 				}
 				calls.push(call)
@@ -1378,13 +1378,57 @@ export class MockLlmProvider implements LlmProvider {
 			return { text: '已处理用户批注', toolCalls: calls }
 		}
 
-		const titleCall: LlmToolCall = {
-			id: 'tc-title',
-			name: 'update_meeting_title',
-			arguments: { title: 'SQLite 双库与 MAI 双擎评审' },
+		const availTagMatch = options.userPrompt.match(/AVAILABLE_TAGS:\s*(\[[^\n]*\])/)
+		let pickedTagIds: string[] | undefined
+		if (availTagMatch?.[1]) {
+			try {
+				const parsed = JSON.parse(availTagMatch[1]) as Array<{ id?: string }>
+				if (parsed[0]?.id) pickedTagIds = [parsed[0].id]
+			} catch {
+				pickedTagIds = undefined
+			}
 		}
-		calls.push(titleCall)
-		await options.executeTool(titleCall)
+
+		if (
+			options.userPrompt.includes('RUN_MODE: CONSOLIDATION') &&
+			options.userPrompt.includes('"id":"node-01"')
+		) {
+			const readNodeCall: LlmToolCall = {
+				id: 'tc-read-node',
+				name: 'read_workspace_node',
+				arguments: { nodeId: 'node-01' },
+			}
+			calls.push(readNodeCall)
+			await options.executeTool(readNodeCall)
+		}
+
+		const refineMatch = options.userPrompt.match(/\[needs-refine \| ([^\s|]+) \|[^\]]*\] ([^\n]+)/)
+		if (refineMatch?.[1] && refineMatch?.[2]) {
+			const cleanedFillers = refineMatch[2].trim().replace(/^(?:呃|嗯|那个|就是说)[、，,\s]*/g, '')
+			const cleaned =
+				cleanedFillers.length > 36
+					? cleanedFillers.replace(/([，。])\s*/, '$1\n\n')
+					: cleanedFillers
+			const refineCall: LlmToolCall = {
+				id: 'tc-refine',
+				name: 'refine_transcript_turn',
+				arguments: { turnId: refineMatch[1], text: cleaned },
+			}
+			calls.push(refineCall)
+			await options.executeTool(refineCall)
+		}
+
+		const metaCall: LlmToolCall = {
+			id: 'tc-meta',
+			name: 'update_meeting_meta',
+			arguments: {
+				title: 'SQLite 双库与 MAI 双擎评审',
+				description: '确定 SQLite 双库配置与无密钥双擎转录方案。',
+				...(pickedTagIds ? { tagIds: pickedTagIds } : {}),
+			},
+		}
+		calls.push(metaCall)
+		await options.executeTool(metaCall)
 
 		const nodeCall: LlmToolCall = {
 			id: 'tc-node',
@@ -1420,19 +1464,21 @@ export class MockLlmProvider implements LlmProvider {
 		calls.push(entCall)
 		await options.executeTool(entCall)
 
-		const entCall2: LlmToolCall = {
-			id: 'tc-ent-2',
-			name: 'upsert_entity',
-			arguments: {
-				entityId: 'ent-02',
-				name: '远端-1',
-				kind: 'person',
-				speakerLabel: '远端-1',
-				relation: '参会协作者',
-			},
+		if (!options.userPrompt.includes('"speakerLabel":"远端-1"')) {
+			const entCall2: LlmToolCall = {
+				id: 'tc-ent-2',
+				name: 'upsert_entity',
+				arguments: {
+					entityId: 'ent-02',
+					name: '远端-1',
+					kind: 'person',
+					speakerLabel: '远端-1',
+					relation: '参会协作者',
+				},
+			}
+			calls.push(entCall2)
+			await options.executeTool(entCall2)
 		}
-		calls.push(entCall2)
-		await options.executeTool(entCall2)
 
 		const isStudyOrTalk =
 			options.userPrompt.includes('MEETING_SCENE: 学习课程') ||

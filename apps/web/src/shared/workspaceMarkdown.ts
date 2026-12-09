@@ -176,6 +176,7 @@ export function serializeContextToMarkdown(options: {
 	title: string
 	scene: string
 	agenda: string
+	description?: string
 	parentTitle?: string
 	seriesName?: string
 	tagNames?: readonly string[]
@@ -185,6 +186,7 @@ export function serializeContextToMarkdown(options: {
 		`# 会前上下文：${options.title}`,
 		'',
 		`- 场景：${options.scene}`,
+		...(options.description?.trim() ? [`- 简介：${options.description.trim()}`] : []),
 		...(options.seriesName ? [`- 所属系列：${options.seriesName}`] : []),
 		...(options.tagNames && options.tagNames.length > 0
 			? [`- 标签：${options.tagNames.join('、')}`]

@@ -23,6 +23,7 @@ function makeSampleDetail(id = 'mtg-1'): MeetingDetail {
 		languages: '中英',
 		dirName: '2026-12-08_1000_storage',
 		agenda: '确定 SQLite 双库设计',
+		description: '',
 		durationSec: 120,
 		artifactCount: 0,
 		snippet: '初始片段',

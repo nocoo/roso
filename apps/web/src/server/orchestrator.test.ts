@@ -8,16 +8,21 @@ import { WebSocketServer } from 'ws'
 import type { LiveWsEvent, TranscriptTurn, WorkspaceDocument } from '../shared/types.ts'
 import {
 	applyWorkspaceToolCall,
+	buildWorkspaceOutline,
 	compactTurnsForPrompt,
+	createDefaultRosoProgress,
 	extractJsonObject,
 	formatMsClock,
 	formatSpeakerWithEntities,
 	isSafeTranscriptRefinement,
 	MeetingOrchestrator,
 	matchPhraseForTurn,
+	normalizeRosoProgress,
 	propagateEntityInNotes,
 	propagateEntityInWorkspace,
 	replaceTermsInText,
+	selectDeltaTurnsForPrompt,
+	shouldConsolidateRoso,
 	shouldTranslateText,
 	WORKSPACE_SYSTEM_PROMPT,
 } from './orchestrator.ts'
@@ -85,7 +90,8 @@ describe('MeetingOrchestrator', () => {
 				getSttProvider: () => stt,
 				getLlmProvider: () => wrappedLlm,
 				onEvent: (ev) => events.push(ev),
-				turnsPerWorkspaceTick: 2,
+				firstTickDelayMs: 30,
+				periodicIntervalMs: 120,
 			})
 
 			const tagArch = vault.createTag({ name: '架构评审', color: 'blue' })
@@ -110,9 +116,12 @@ describe('MeetingOrchestrator', () => {
 				orch.ingestPcmFrame(created.id, 'remote', frame)
 			}
 
-			// Wait for async workspace tick -> Roso auto-updates live title
-			await new Promise((r) => setTimeout(r, 80))
-			assert.equal(vault.getMeeting(created.id)?.title, 'SQLite 双库与 MAI 双擎评审')
+			// Wait for cold-start workspace tick -> Roso auto-updates live title, description, and matching tag
+			await new Promise((r) => setTimeout(r, 90))
+			const afterFirstTick = vault.getMeeting(created.id)
+			assert.equal(afterFirstTick?.title, 'SQLite 双库与 MAI 双擎评审')
+			assert.equal(afterFirstTick?.description, '确定 SQLite 双库配置与无密钥双擎转录方案。')
+			assert.ok(afterFirstTick?.tagIds.includes(tagArch.id))
 			assert.throws(() => orch.renameMeeting(created.id, '提前改名'), /after completion/)
 
 			orch.setTranslation(created.id, { enabled: true, targetLang: 'zh', scope: 'remote' })
@@ -805,7 +814,8 @@ describe('MeetingOrchestrator', () => {
 				getTranslationReasoningEffort: () => 'low',
 				translationConcurrency: 1,
 				onEvent: (ev) => events.push(ev),
-				turnsPerWorkspaceTick: 1,
+				firstTickDelayMs: 25,
+				periodicIntervalMs: 80,
 			})
 
 			const mtg = vault.createMeeting({
@@ -1034,19 +1044,382 @@ describe('MeetingOrchestrator', () => {
 				final: true,
 			})
 
-			const updatedCount = await orch.refinePendingTranscriptTurns(refineMtg.id)
-			assert.equal(updatedCount, 1)
+			await orch.runWorkspaceJob(refineMtg.id)
 			const afterRefine = vault.getMeeting(refineMtg.id)
 			assert.equal(afterRefine?.turns[0]?.refined, true)
 			assert.equal(afterRefine?.turns[0]?.translation, 'First we clarify dual-sqlite design.')
 			assert.ok(afterRefine?.turns[0]?.text.includes('\n\n'))
 			assert.ok(!afterRefine?.turns[0]?.text.includes('呃、'))
-			// Already-refined turn is skipped on subsequent passes
-			assert.equal(await orch.refinePendingTranscriptTurns(refineMtg.id), 0)
+			assert.equal(afterRefine?.rosoProgress?.lastProcessedTurnId, 't-short')
+			assert.equal(afterRefine?.rosoProgress?.incrementalRunsSinceConsolidation, 1)
 
 			await orch.closeAll()
 			vault.close()
 		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('tracks incremental progress cursors, consolidates at threshold, skips idle ticks, and runs read/meta/replace tools', async () => {
+		const defProg = createDefaultRosoProgress()
+		assert.equal(defProg.lastProcessedTurnSeq, 0)
+		assert.equal(
+			normalizeRosoProgress({
+				lastProcessedTurnId: 't-2',
+				lastProcessedTurnSeq: 2,
+				incrementalRunsSinceConsolidation: 4,
+				turnsSinceConsolidation: 10,
+				charsSinceConsolidation: 500,
+				annotationsSinceConsolidation: 1,
+				lastRunAt: '2026-12-09T01:00:00.000Z',
+				lastConsolidatedAt: '2026-12-09T00:55:00.000Z',
+			}).incrementalRunsSinceConsolidation,
+			4,
+		)
+		assert.equal(shouldConsolidateRoso(defProg), false)
+		assert.equal(shouldConsolidateRoso({ ...defProg, incrementalRunsSinceConsolidation: 5 }), true)
+		assert.equal(shouldConsolidateRoso({ ...defProg, turnsSinceConsolidation: 15 }), true)
+		assert.equal(shouldConsolidateRoso({ ...defProg, charsSinceConsolidation: 3000 }), true)
+		assert.equal(shouldConsolidateRoso({ ...defProg, annotationsSinceConsolidation: 2 }), true)
+		assert.equal(shouldConsolidateRoso(defProg, { force: true }), true)
+
+		const outlineSample = buildWorkspaceOutline({
+			meetingId: 'm1',
+			revision: 3,
+			executiveSummary: {
+				overview: 'O',
+				decisions: ['D'],
+				actions: [{ id: 'act-1', text: 'A1', done: false }],
+			},
+			entities: [
+				{ id: 'ent-1', name: 'Magpie', kind: 'project', aliases: [], relation: 'Gateway' },
+			],
+			timelineNodes: [
+				{
+					id: 'node-01',
+					time: '00:00',
+					title: 'Node 1',
+					blocks: [
+						{
+							id: 'b1',
+							type: 'markdown',
+							content: 'Long body text here',
+							anchors: [],
+							revision: 1,
+						},
+						{
+							id: 'b2',
+							type: 'list',
+							style: 'bullet',
+							items: [{ text: 'I1' }],
+							anchors: [],
+							revision: 1,
+						},
+						{
+							id: 'b3',
+							type: 'diagram',
+							caption: 'Flow',
+							code: '',
+							steps: ['A', 'B'],
+							anchors: [],
+							revision: 1,
+						},
+						{ id: 'b4', type: 'wireframe', title: 'Mock UI', layout: {}, anchors: [], revision: 1 },
+					],
+				},
+			],
+		})
+		assert.equal((outlineSample.timelineNodes as unknown[]).length, 1)
+
+		const sampleTurns: TranscriptTurn[] = Array.from({ length: 5 }, (_, idx) => ({
+			id: `t-${idx + 1}`,
+			at: formatMsClock(idx * 3000),
+			track: 'mic',
+			speaker: '我',
+			text: `第 ${idx + 1} 轮发言内容，这里包含了非常充足的文字量用于验证增量游标与语义切分行为。`,
+			startMs: idx * 3000,
+			endMs: idx * 3000 + 2000,
+			final: true,
+			refined: idx < 2,
+		}))
+		const delta1 = selectDeltaTurnsForPrompt(sampleTurns, {
+			...defProg,
+			lastProcessedTurnId: 't-2',
+			lastProcessedTurnSeq: 2,
+		})
+		assert.equal(delta1.deltaCount, 3)
+		assert.equal(delta1.processedThroughTurn?.id, 't-5')
+		assert.match(delta1.promptText, /\[context \| t-1/)
+		assert.match(delta1.promptText, /\[needs-refine \| t-3/)
+		assert.equal(
+			selectDeltaTurnsForPrompt(sampleTurns, {
+				...defProg,
+				lastProcessedTurnId: 't-5',
+				lastProcessedTurnSeq: 5,
+			}).deltaCount,
+			0,
+		)
+		assert.equal(selectDeltaTurnsForPrompt([], defProg).deltaCount, 0)
+
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-periodic-'))
+		let vault: WorkspaceVault | null = null
+		let orch: MeetingOrchestrator | null = null
+		try {
+			vault = new WorkspaceVault(dir)
+			const promptsSeen: string[] = []
+			const toolResults: Array<{ name: string; result: unknown }> = []
+			let scriptPhase: 'inc-1' | 'cons' | 'tools-edge' = 'inc-1'
+
+			const scriptedLlm: LlmProvider = {
+				id: 'scripted-llm',
+				async generateText() {
+					return 'translated-refined-turn'
+				},
+				async generateWithTools(opts) {
+					promptsSeen.push(opts.userPrompt)
+					const calls: LlmToolCall[] = []
+					const runCall = async (call: LlmToolCall) => {
+						calls.push(call)
+						const res = await opts.executeTool(call)
+						toolResults.push({ name: call.name, result: res })
+						return res
+					}
+
+					if (scriptPhase === 'inc-1') {
+						await runCall({
+							id: 'c-node',
+							name: 'append_timeline_node',
+							arguments: { nodeId: 'node-01', time: '00:00 - 00:05', title: '存储节点' },
+						})
+						await runCall({
+							id: 'c-blk',
+							name: 'add_block',
+							arguments: {
+								nodeId: 'node-01',
+								blockId: 'b-md-1',
+								type: 'markdown',
+								content: '使用 magpie 网关',
+							},
+						})
+						await runCall({
+							id: 'c-ent',
+							name: 'upsert_entity',
+							arguments: {
+								entityId: 'ent-1',
+								name: 'magpie',
+								kind: 'project',
+								aliases: ['magpie-old'],
+							},
+						})
+						await runCall({
+							id: 'c-sum',
+							name: 'update_executive_summary',
+							arguments: {
+								overview: '使用 magpie 处理任务',
+								addAction: { text: '临时待办', owner: '我' },
+							},
+						})
+						await runCall({
+							id: 'c-meta',
+							name: 'update_meeting_meta',
+							arguments: {
+								title: '增量推进标题',
+								description: '验证增量整理与元数据更新。',
+								tagIds: ['架构评审', 'unknown-tag'],
+							},
+						})
+					} else if (scriptPhase === 'cons') {
+						await runCall({
+							id: 'c-rn1',
+							name: 'read_workspace_node',
+							arguments: { nodeId: 'node-01' },
+						})
+						await runCall({
+							id: 'c-rn2',
+							name: 'read_workspace_node',
+							arguments: { nodeId: 'missing' },
+						})
+						await runCall({
+							id: 'c-rt1',
+							name: 'read_transcript',
+							arguments: { fromId: 't-1', toId: 't-3', query: 'magpie', limit: 5 },
+						})
+						await runCall({
+							id: 'c-ref1',
+							name: 'refine_transcript_turn',
+							arguments: {
+								turnId: 't-2',
+								text: '已经把这一句长文本完整切分好了。\n\n包含两段语义内容方便阅读。',
+							},
+						})
+						await runCall({
+							id: 'c-ref-bad',
+							name: 'refine_transcript_turn',
+							arguments: { turnId: 't-2', text: '太短' },
+						})
+						await runCall({
+							id: 'c-ref-miss',
+							name: 'refine_transcript_turn',
+							arguments: { turnId: 'missing', text: 'whatever text' },
+						})
+						await runCall({
+							id: 'c-rep',
+							name: 'replace_term_globally',
+							arguments: { wrong: 'magpie', right: 'MagpieGateway', addToGlossary: true },
+						})
+						await runCall({
+							id: 'c-rep-bad',
+							name: 'replace_term_globally',
+							arguments: { wrong: 'same', right: 'same' },
+						})
+						await runCall({
+							id: 'c-rm-act',
+							name: 'update_executive_summary',
+							arguments: { removeActionId: 'act-1' },
+						})
+						await runCall({
+							id: 'c-meta-c',
+							name: 'update_meeting_meta',
+							arguments: { tagIds: ['性能优化'] },
+						})
+					}
+					return { text: 'ok', toolCalls: calls }
+				},
+			}
+
+			const tagA = vault.createTag({ name: '架构评审', color: 'blue' })
+			const tagB = vault.createTag({ name: '性能优化', color: 'amber' })
+			const mtg = vault.createMeeting({
+				title: '周期与游标验证',
+				mode: 'mic',
+				translation: { enabled: true, targetLang: 'en', scope: 'all' },
+			})
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-1',
+				at: '00:01',
+				track: 'mic',
+				speaker: '我',
+				text: 'First turn mentioning magpie architecture.',
+				translation: '第一轮提到 magpie 架构。',
+				startMs: 0,
+				endMs: 2000,
+				final: true,
+				refined: true,
+			})
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-2',
+				at: '00:04',
+				track: 'mic',
+				speaker: '我',
+				text: '呃今天把这一句长文本完整切分好了然后包含两段语义内容方便大家在左侧逐字稿区域阅读。',
+				startMs: 3000,
+				endMs: 9000,
+				final: true,
+			})
+
+			orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => ({
+					id: 'noop-stt',
+					capabilities: {
+						supportsStreaming: true,
+						supportsDiarization: false,
+						supportsHotwords: false,
+						supportedLanguages: ['zh'],
+					},
+					async createStreamSession() {
+						return { pushPcm() {}, commit() {}, async close() {} }
+					},
+				}),
+				getLlmProvider: () => scriptedLlm,
+				periodicIntervalMs: 60,
+				firstTickDelayMs: 60,
+			})
+
+			// 1. Run INCREMENTAL job -> updates progress cursor to t-2, counter to 1, sets description & tagA
+			await orch.runWorkspaceJob(mtg.id)
+			const afterInc1 = vault.getMeeting(mtg.id)
+			assert.equal(afterInc1?.rosoProgress?.lastProcessedTurnId, 't-2')
+			assert.equal(afterInc1?.rosoProgress?.incrementalRunsSinceConsolidation, 1)
+			assert.equal(afterInc1?.description, '验证增量整理与元数据更新。')
+			assert.deepEqual(afterInc1?.tagIds, [tagA.id])
+			assert.match(promptsSeen[0] ?? '', /RUN_MODE: INCREMENTAL/)
+
+			// 2. Append t-3, run INCREMENTAL -> prompt only sees t-3 in deltaTurns, not t-1 as delta
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-3',
+				at: '00:12',
+				track: 'mic',
+				speaker: '我',
+				text: 'Third turn discussing magpie routing',
+				startMs: 11000,
+				endMs: 13000,
+				final: true,
+				refined: true,
+			})
+			vault.saveRosoProgress(mtg.id, {
+				lastProcessedTurnId: 't-2',
+				lastProcessedTurnSeq: 2,
+				incrementalRunsSinceConsolidation: 5,
+				turnsSinceConsolidation: 3,
+				charsSinceConsolidation: 100,
+				annotationsSinceConsolidation: 0,
+			})
+			vault.saveNotes(mtg.id, {
+				overview: '使用 magpie 网关',
+				decisions: [],
+				actions: [],
+				risks: [],
+				chapters: [],
+			})
+
+			// 3. With incrementalRunsSinceConsolidation >= 5 -> RUN_MODE switches to CONSOLIDATION & executes read/refine/replace/meta
+			scriptPhase = 'cons'
+			await orch.runWorkspaceJob(mtg.id)
+			await new Promise((r) => setTimeout(r, 30))
+
+			assert.match(promptsSeen[1] ?? '', /RUN_MODE: CONSOLIDATION/)
+			assert.doesNotMatch(promptsSeen[1] ?? '', /\[t-1 \|/)
+			const afterCons = vault.getMeeting(mtg.id)
+			assert.equal(afterCons?.rosoProgress?.incrementalRunsSinceConsolidation, 0)
+			assert.equal(afterCons?.rosoProgress?.turnsSinceConsolidation, 0)
+			assert.ok(afterCons?.rosoProgress?.lastConsolidatedAt)
+			assert.deepEqual(afterCons?.tagIds, [tagB.id])
+			assert.equal(afterCons?.workspace.executiveSummary.actions.length, 0)
+			assert.match(afterCons?.turns[0]?.text ?? '', /MagpieGateway/)
+			assert.match(afterCons?.turns[0]?.translation ?? '', /MagpieGateway/)
+			assert.match(afterCons?.notes.overview ?? '', /MagpieGateway/)
+			assert.ok(afterCons?.turns[1]?.text.includes('\n\n'))
+			assert.equal(afterCons?.turns[1]?.refined, true)
+			const readTranscriptResult = toolResults.find((r) => r.name === 'read_transcript')?.result as
+				| { returned?: number }
+				| undefined
+			assert.equal(readTranscriptResult?.returned, 2)
+
+			// 4. Periodic timer skips when no dirty turns exist after cursor, and wakes up once a new turn arrives
+			await orch.startMeeting(mtg.id)
+			const runsBeforeIdle = promptsSeen.length
+			await new Promise((r) => setTimeout(r, 90))
+			assert.equal(promptsSeen.length, runsBeforeIdle)
+
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-4',
+				at: '00:18',
+				track: 'mic',
+				speaker: '我',
+				text: 'Fourth turn after idle skip',
+				startMs: 16000,
+				endMs: 18000,
+				final: true,
+				refined: true,
+			})
+			await new Promise((r) => setTimeout(r, 90))
+			assert.ok(promptsSeen.length > runsBeforeIdle)
+
+			await orch.discardMeeting(mtg.id)
+		} finally {
+			await orch?.closeAll()
+			vault?.close()
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})

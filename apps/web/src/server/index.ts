@@ -128,6 +128,8 @@ export interface DaemonOptions {
 	sttProvider?: SttProvider
 	llmProvider?: LlmProvider
 	translationLlmProvider?: LlmProvider
+	periodicIntervalMs?: number
+	firstTickDelayMs?: number
 	mockAutoPulseMs?: number
 }
 
@@ -409,6 +411,8 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			getTranslationReasoningEffort: () => settings.get().translationLlm.reasoningEffort,
 			onEvent: broadcast,
 			helperWsUrl,
+			periodicIntervalMs: options.periodicIntervalMs,
+			firstTickDelayMs: options.firstTickDelayMs,
 			mockAutoPulseMs: options.mockAutoPulseMs ?? (useMockEnv ? 750 : 0),
 		})
 
