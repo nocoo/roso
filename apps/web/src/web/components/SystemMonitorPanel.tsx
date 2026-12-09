@@ -175,7 +175,7 @@ export function SystemMonitorPanel({
 							</PopoverTrigger>
 						</TooltipTrigger>
 						<TooltipContent side="right">
-							{`${summary.subsystems.daemon.label} · Helper ${summary.subsystems.helper.label} · Jev ${summary.subsystems.jev.label}`}
+							{`${summary.subsystems.daemon.label} · Helper ${summary.subsystems.helper.label} · Sidecar ${summary.subsystems.audioIntel.label} · Jev ${summary.subsystems.jev.label}`}
 						</TooltipContent>
 					</Tooltip>
 				</div>
@@ -265,6 +265,22 @@ export function SystemMonitorPanel({
 								</span>
 								<span className="truncate font-basalt-mono tabular-nums text-basalt-foreground">
 									{summary.subsystems.jev.label}
+								</span>
+							</div>
+
+							<div className="roso-monitor-cell col-span-2 border-t border-basalt-border/50 pt-1">
+								<span className="inline-flex items-center gap-1 text-basalt-muted-foreground">
+									<span
+										aria-hidden="true"
+										className={`roso-monitor-dot ${healthDotClass(summary.subsystems.audioIntel.status)}`}
+									/>
+									Sidecar
+								</span>
+								<span className="truncate font-basalt-mono tabular-nums text-basalt-foreground">
+									{summary.subsystems.audioIntel.status === 'ok' ||
+									summary.subsystems.audioIntel.status === 'busy'
+										? `${summary.subsystems.audioIntel.label} · ${summary.subsystems.audioIntel.meta}`
+										: summary.subsystems.audioIntel.label}
 								</span>
 							</div>
 						</div>

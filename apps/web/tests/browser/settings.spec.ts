@@ -7,10 +7,18 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 		await waitForBoot(page)
 		await page.getByRole('button', { name: '设置' }).click()
 
-		// Verify TOC renders all sections
+		// Verify TOC renders all sections and bottom-left monitor dock displays Sidecar status
 		await expect(page.getByRole('link', { name: '语言模型' })).toBeVisible()
 		await expect(page.getByRole('link', { name: '本地音频智能' })).toBeVisible()
 		await expect(page.getByRole('link', { name: '翻译' })).toBeVisible()
+		await expect(
+			page.getByRole('button', { name: '系统与 AI 监控面板' }).getByText('Sidecar'),
+		).toBeVisible()
+
+		// Scrolling to bottom section keeps the Save button pinned in viewport
+		await page.locator('#set-appearance').scrollIntoViewIfNeeded()
+		await expect(page.getByRole('button', { name: '保存' })).toBeInViewport()
+		await page.locator('#set-workspace').scrollIntoViewIfNeeded()
 
 		// Verify main LLM defaults & dedicated translation LLM defaults (Magpie group/coding low)
 		await expect(page.getByLabel('Base URL', { exact: true })).toHaveValue(
