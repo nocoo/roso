@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import type { WorkspaceDocument } from './types.ts'
+import { getSceneTemplate } from './sceneTemplates.ts'
+import { MEETING_SCENES, type WorkspaceDocument } from './types.ts'
 import {
 	formatClock,
 	formatDefaultMeetingTitle,
@@ -190,5 +191,20 @@ describe('workspaceMarkdown serializers', () => {
 		})
 		assert.match(ctxMd, /关联前序会议：Prev Sync/)
 		assert.match(ctxMd, /是 Magpie 不是 Magpy/)
+	})
+
+	it('resolves tailored scene templates across all meeting scenes', () => {
+		for (const scene of MEETING_SCENES) {
+			const tpl = getSceneTemplate(scene)
+			assert.ok(tpl.overviewTitle.length > 0)
+			assert.ok(tpl.promptGuidance.length > 0)
+		}
+		assert.equal(getSceneTemplate('学习课程').showActions, false)
+		assert.equal(getSceneTemplate('学习课程').overviewTitle, '课程摘要')
+		assert.equal(getSceneTemplate('学习课程').decisionsTitle, '核心知识点')
+		assert.equal(getSceneTemplate('讲座').showActions, false)
+		assert.equal(getSceneTemplate('医疗问诊').actionsTitle, '用药与复查事项')
+		assert.equal(getSceneTemplate('技术评审').actionsTitle, 'Action Items')
+		assert.equal(getSceneTemplate('未知场景').overviewTitle, '全局总览')
 	})
 })

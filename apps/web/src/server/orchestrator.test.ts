@@ -12,6 +12,7 @@ import {
 	extractJsonObject,
 	formatMsClock,
 	formatSpeakerWithEntities,
+	isSafeTranscriptRefinement,
 	MeetingOrchestrator,
 	matchPhraseForTurn,
 	propagateEntityInNotes,
@@ -998,6 +999,50 @@ describe('MeetingOrchestrator', () => {
 			writer.close()
 			const endedOrphaned = await orch.endMeeting(orphaned.id)
 			assert.equal(endedOrphaned.durationSec, 4)
+
+			// Safe transcript refinement guardrails and periodic semantic paragraph splitting
+			assert.equal(isSafeTranscriptRefinement('今天讨论新架构', ''), false)
+			assert.equal(isSafeTranscriptRefinement('今天讨论新架构以及落地节奏', '简短'), false)
+			assert.equal(
+				isSafeTranscriptRefinement(
+					'呃今天我们主要讨论一下新版本架构，然后下一步落地灰度。',
+					'今天我们主要讨论一下新版本架构。\n\n然后下一步落地灰度。',
+				),
+				true,
+			)
+
+			const refineMtg = vault.createMeeting({ title: '语义分段测试', mode: 'mic' })
+			vault.appendOrUpdateTurn(refineMtg.id, {
+				id: 't-long',
+				at: '00:00:05',
+				track: 'mic',
+				speaker: '我',
+				text: '呃、今天我们先把本地双库架构的核心设计讲清楚，然后我们再看下一阶段语音识别的整体方案。',
+				translation: 'First we clarify dual-sqlite design.',
+				startMs: 5000,
+				endMs: 12000,
+				final: true,
+			})
+			vault.appendOrUpdateTurn(refineMtg.id, {
+				id: 't-short',
+				at: '00:00:14',
+				track: 'mic',
+				speaker: '我',
+				text: '好的收到。',
+				startMs: 14000,
+				endMs: 15000,
+				final: true,
+			})
+
+			const updatedCount = await orch.refinePendingTranscriptTurns(refineMtg.id)
+			assert.equal(updatedCount, 1)
+			const afterRefine = vault.getMeeting(refineMtg.id)
+			assert.equal(afterRefine?.turns[0]?.refined, true)
+			assert.equal(afterRefine?.turns[0]?.translation, 'First we clarify dual-sqlite design.')
+			assert.ok(afterRefine?.turns[0]?.text.includes('\n\n'))
+			assert.ok(!afterRefine?.turns[0]?.text.includes('呃、'))
+			// Already-refined turn is skipped on subsequent passes
+			assert.equal(await orch.refinePendingTranscriptTurns(refineMtg.id), 0)
 
 			await orch.closeAll()
 			vault.close()

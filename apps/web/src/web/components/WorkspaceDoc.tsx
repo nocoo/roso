@@ -8,8 +8,10 @@ import {
 	Tag,
 	User,
 } from '@nocoo/basalt/icons'
+import { getSceneTemplate } from '../../shared/sceneTemplates.ts'
 import type {
 	ExecutiveSummary,
+	MeetingScene,
 	TimelineNode,
 	WorkspaceBlock,
 	WorkspaceEntity,
@@ -53,11 +55,15 @@ function blockQuote(block: WorkspaceBlock): string {
 
 function BlockView({ block }: { block: WorkspaceBlock }) {
 	if (block.type === 'markdown') {
-		return <Text>{block.content}</Text>
+		return (
+			<Text size="sm" className="leading-relaxed">
+				{block.content}
+			</Text>
+		)
 	}
 	if (block.type === 'list') {
 		return (
-			<ul className="space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
+			<ul className="space-y-basalt-space-xs pl-basalt-space-lg text-basalt-sm leading-relaxed">
 				{block.items.map((item, idx) => (
 					<li
 						key={`${item.text}-${String(idx)}`}
@@ -140,10 +146,12 @@ function entityQuote(entity: WorkspaceEntity): string {
 export function EntitiesSection({
 	entities,
 	focus,
+	title = '人物与名称',
 	onNote,
 }: {
 	entities: WorkspaceEntity[]
 	focus: string | null
+	title?: string
 	onNote: NoteHandler
 }) {
 	return (
@@ -153,7 +161,7 @@ export function EntitiesSection({
 		>
 			<LayerCard.Header>
 				<div className="flex items-center gap-basalt-space-sm">
-					<LayerCard.Title>人物与名称</LayerCard.Title>
+					<LayerCard.Title>{title}</LayerCard.Title>
 					{entities.length > 0 ? <Badge tone="neutral">{entities.length}</Badge> : null}
 				</div>
 				<Button
@@ -162,7 +170,7 @@ export function EntitiesSection({
 					icon={<MessageSquarePlus />}
 					aria-label="批注或补充名称"
 					className="shrink-0 whitespace-nowrap"
-					onClick={(event) => onNote('entities', '人物与名称', event.currentTarget)}
+					onClick={(event) => onNote('entities', title, event.currentTarget)}
 				>
 					批注名称
 				</Button>
@@ -174,39 +182,49 @@ export function EntitiesSection({
 						将联动修正全文。
 					</Text>
 				) : (
-					<div className="flex flex-wrap gap-basalt-space-sm">
-						{entities.map((entity) => (
-							<Button
-								key={entity.id}
-								variant="outline"
-								size="sm"
-								className={`entity-chip min-h-basalt-control max-w-full flex-wrap justify-start text-left whitespace-normal ${
-									focus === entity.id ? 'roso-flash' : ''
-								}`}
-								data-target={`workspace:${entity.id}`}
-								title={
-									entity.aliases.length > 0
-										? `点击批注改名或关联 · 别名：${entity.aliases.join('、')}`
-										: '点击批注改名或关联'
-								}
-								onClick={(event) => onNote(entity.id, entityQuote(entity), event.currentTarget)}
-							>
-								<EntityKindIcon kind={entity.kind} />
-								<span className="break-words font-semibold">{entity.name}</span>
-								{entity.speakerLabel ? <Badge tone="info">{entity.speakerLabel}</Badge> : null}
-								{entity.relation ? (
-									<span className="break-words text-basalt-sm text-basalt-muted-foreground">
-										{entity.relation}
-									</span>
-								) : null}
-								{entity.aliases.length > 0 ? (
-									<span className="break-words text-basalt-xs text-basalt-muted-foreground">
-										≈ {entity.aliases[0]}
-										{entity.aliases.length > 1 ? ` +${entity.aliases.length - 1}` : ''}
-									</span>
-								) : null}
-							</Button>
-						))}
+					<div className="roso-entity-grid">
+						{entities.map((entity) => {
+							const aliasText =
+								entity.aliases.length > 0
+									? `≈ ${entity.aliases[0]}${entity.aliases.length > 1 ? ` +${entity.aliases.length - 1}` : ''}`
+									: ''
+							const secondary = [entity.relation, aliasText].filter(Boolean).join(' · ')
+							return (
+								<button
+									key={entity.id}
+									type="button"
+									className={`entity-chip roso-entity-item basalt-focus ${
+										focus === entity.id ? 'roso-flash' : ''
+									}`}
+									data-target={`workspace:${entity.id}`}
+									title={
+										entity.aliases.length > 0
+											? `点击批注改名或关联 · 别名：${entity.aliases.join('、')}`
+											: '点击批注改名或关联'
+									}
+									onClick={(event) => onNote(entity.id, entityQuote(entity), event.currentTarget)}
+								>
+									<div className="flex min-w-0 items-center gap-1.5">
+										<span className="shrink-0 text-basalt-muted-foreground [&>svg]:size-3.5">
+											<EntityKindIcon kind={entity.kind} />
+										</span>
+										<span className="min-w-0 flex-1 truncate text-basalt-sm font-medium text-basalt-foreground">
+											{entity.name}
+										</span>
+										{entity.speakerLabel ? (
+											<Badge tone="info" className="shrink-0">
+												{entity.speakerLabel}
+											</Badge>
+										) : null}
+									</div>
+									{secondary ? (
+										<div className="mt-0.5 truncate pl-5 text-basalt-xs text-basalt-muted-foreground">
+											{secondary}
+										</div>
+									) : null}
+								</button>
+							)
+						})}
 					</div>
 				)}
 			</LayerCard.Body>
@@ -219,6 +237,7 @@ export function WorkspaceDoc({
 	summary,
 	entities,
 	focus,
+	scene = '技术评审',
 	newestFirst = false,
 	onToggle,
 	onNote,
@@ -227,11 +246,14 @@ export function WorkspaceDoc({
 	summary: ExecutiveSummary
 	entities: WorkspaceEntity[]
 	focus: string | null
+	scene?: MeetingScene
 	newestFirst?: boolean
 	onToggle: (id: string) => void
 	onNote: NoteHandler
 }) {
+	const template = getSceneTemplate(scene)
 	const orderedNodes = newestFirst ? [...nodes].reverse() : nodes
+	const renderActionsSection = template.showActions || summary.actions.length > 0
 	return (
 		<div className="roso-workspace-doc space-y-basalt-layout">
 			<LayerCard
@@ -239,77 +261,87 @@ export function WorkspaceDoc({
 				data-target="workspace:summary"
 			>
 				<LayerCard.Header>
-					<LayerCard.Title>全局总览</LayerCard.Title>
-					<NoteButton targetId="summary" quote={summary.overview || '全局总览'} onNote={onNote} />
+					<LayerCard.Title>{template.overviewTitle}</LayerCard.Title>
+					<NoteButton
+						targetId="summary"
+						quote={summary.overview || template.overviewTitle}
+						onNote={onNote}
+					/>
 				</LayerCard.Header>
 				<LayerCard.Body className="space-y-basalt-layout">
-					<Text>
-						{summary.overview ||
-							'正在监听双轨转录，AI 将随讨论演进自动提炼总览、关键决策与待办事项…'}
+					<Text size="sm" className="leading-relaxed">
+						{summary.overview || template.overviewEmpty}
 					</Text>
-					<div className="roso-summary-grid">
+					<div className={renderActionsSection ? 'roso-summary-grid' : 'space-y-basalt-space-sm'}>
 						<div className="min-w-0 space-y-basalt-space-sm">
-							<h4 className="text-basalt-sm font-semibold text-basalt-muted-foreground">
-								关键决策
+							<h4 className="text-basalt-xs font-semibold text-basalt-muted-foreground">
+								{template.decisionsTitle}
 							</h4>
 							<ol className="roso-decisions">
 								{summary.decisions.length === 0 ? (
-									<li className="roso-decision-empty">等待识别明确结论…</li>
+									<li className="roso-decision-empty">{template.decisionsEmpty}</li>
 								) : (
 									summary.decisions.map((decision) => <li key={decision}>{decision}</li>)
 								)}
 							</ol>
 						</div>
-						<div className="min-w-0 space-y-basalt-space-sm">
-							<h4 className="text-basalt-sm font-semibold text-basalt-muted-foreground">
-								Action Items
-							</h4>
-							<ul className="space-y-basalt-space-xs text-basalt-md">
-								{summary.actions.length === 0 ? (
-									<li className="text-basalt-muted-foreground">暂无待办项</li>
-								) : (
-									summary.actions.map((item) => (
-										<li
-											key={item.id}
-											className="flex items-start justify-between gap-basalt-space-sm"
-										>
-											<div className="flex items-start gap-basalt-space-sm">
-												<Checkbox
-													aria-label={item.text}
-													checked={item.done}
-													onCheckedChange={() => onToggle(item.id)}
-												/>
-												<span
-													className={
-														item.done
-															? 'text-basalt-muted-foreground line-through'
-															: 'text-basalt-foreground'
-													}
-												>
-													{item.text}
-												</span>
-											</div>
-											{item.owner ? (
-												<span className="shrink-0 text-basalt-sm text-basalt-muted-foreground">
-													@{item.owner}
-												</span>
-											) : null}
-										</li>
-									))
-								)}
-							</ul>
-						</div>
+						{renderActionsSection ? (
+							<div className="min-w-0 space-y-basalt-space-sm">
+								<h4 className="text-basalt-xs font-semibold text-basalt-muted-foreground">
+									{template.actionsTitle}
+								</h4>
+								<ul className="space-y-basalt-space-xs text-basalt-sm leading-relaxed">
+									{summary.actions.length === 0 ? (
+										<li className="text-basalt-muted-foreground">{template.actionsEmpty}</li>
+									) : (
+										summary.actions.map((item) => (
+											<li
+												key={item.id}
+												className="flex items-start justify-between gap-basalt-space-sm"
+											>
+												<div className="flex items-start gap-basalt-space-sm">
+													<Checkbox
+														aria-label={item.text}
+														checked={item.done}
+														onCheckedChange={() => onToggle(item.id)}
+													/>
+													<span
+														className={
+															item.done
+																? 'text-basalt-muted-foreground line-through'
+																: 'text-basalt-foreground'
+														}
+													>
+														{item.text}
+													</span>
+												</div>
+												{item.owner ? (
+													<span className="shrink-0 text-basalt-xs text-basalt-muted-foreground">
+														@{item.owner}
+													</span>
+												) : null}
+											</li>
+										))
+									)}
+								</ul>
+							</div>
+						) : null}
 					</div>
 				</LayerCard.Body>
 			</LayerCard>
 
-			<EntitiesSection entities={entities} focus={focus} onNote={onNote} />
+			<EntitiesSection
+				entities={entities}
+				focus={focus}
+				title={template.entitiesTitle}
+				onNote={onNote}
+			/>
 
 			<ol className="roso-timeline">
 				{orderedNodes.map((node) => (
 					<li key={node.id} className={`roso-node ${focus === node.id ? 'roso-flash' : ''}`}>
 						<div className="roso-node-head" data-target={`workspace:${node.id}`}>
-							<h3 className="min-w-0 truncate text-basalt-lg font-semibold text-basalt-foreground">
+							<h3 className="min-w-0 break-words text-basalt-base font-semibold leading-snug text-basalt-foreground">
 								{node.title}
 							</h3>
 							<span className="shrink-0 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">

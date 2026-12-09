@@ -1,5 +1,6 @@
 import { existsSync, statSync } from 'node:fs'
 import WebSocket from 'ws'
+import { getSceneTemplate } from '../shared/sceneTemplates.ts'
 import type {
 	ActionItem,
 	AiTelemetryEntry,
@@ -301,6 +302,17 @@ export function matchPhraseForTurn(
 
 	if (bestMatch) return bestMatch
 	return nearestGap <= 2500 ? nearestPhrase : null
+}
+
+export function isSafeTranscriptRefinement(original: string, refined: string): boolean {
+	const cleanRefined = refined.trim()
+	if (!cleanRefined) return false
+	const origLen = original.replace(/\s+/g, '').length
+	const refLen = cleanRefined.replace(/\s+/g, '').length
+	if (origLen === 0) return false
+	return (
+		refLen >= Math.max(10, Math.floor(origLen * 0.45)) && refLen <= Math.ceil(origLen * 1.35) + 20
+	)
 }
 
 export function propagateEntityInWorkspace(
@@ -1363,6 +1375,7 @@ export class MeetingOrchestrator {
 		) {
 			await this.runWorkspaceJob(meetingId)
 		}
+		await this.refinePendingTranscriptTurns(meetingId)
 
 		const afterWs = this.vault.getMeeting(meetingId) as MeetingDetail
 		const { notes, suggestedTitle, suggestedTagIds } =
@@ -1597,6 +1610,7 @@ export class MeetingOrchestrator {
 					'Synthesize post-meeting notes from the provided meeting workspace and transcript. Output strict JSON with keys: title (string, concise final meeting title 6-24 chars reflecting the actual discussion), tags (string[], optional 0-3 tags chosen STRICTLY from Available Tags by exact name or id — never invent tags not in Available Tags), overview (string), decisions (string[]), actions (Array<{id:string,text:string,owner?:string,done:boolean}>), risks (string[]), chapters (Array<{at:number,label:string}>). Use Chinese while keeping technical identifiers verbatim.',
 				userPrompt: [
 					`Meeting: ${detail.title} (${detail.scene})`,
+					`Scene Guidance: ${getSceneTemplate(detail.scene).promptGuidance}`,
 					`Agenda: ${detail.agenda || 'N/A'}`,
 					`Available Tags: ${JSON.stringify(availableTags.map((t) => ({ id: t.id, name: t.name })))}`,
 					`Entities: ${JSON.stringify(detail.workspace.entities)}`,
@@ -1866,6 +1880,7 @@ export class MeetingOrchestrator {
 		const promptSections = [
 			`MEETING_TITLE: ${detail.title}`,
 			`MEETING_SCENE: ${detail.scene}`,
+			`SCENE_TEMPLATE_GUIDANCE: ${getSceneTemplate(detail.scene).promptGuidance}`,
 			`AGENDA: ${detail.agenda || '(none)'}`,
 			`GLOSSARY: ${this.vault.getGlossary().join(', ')}`,
 			`CURRENT_WORKSPACE_JSON:\n${JSON.stringify(workspace)}`,
@@ -2114,6 +2129,9 @@ export class MeetingOrchestrator {
 				this.vault.upsertAnnotation(applied)
 				this.emit({ type: 'annotation_updated', meetingId, annotation: applied })
 			}
+			if (!activeAnnotation) {
+				await this.refinePendingTranscriptTurns(meetingId)
+			}
 		} catch (err) {
 			this.emitTelemetry({
 				id: telemetryId,
@@ -2181,6 +2199,101 @@ export class MeetingOrchestrator {
 				meetingId,
 			})
 			throw err
+		}
+	}
+
+	async refinePendingTranscriptTurns(meetingId: string): Promise<number> {
+		if (this.discarded.has(meetingId)) return 0
+		const detail = this.vault.getMeeting(meetingId)
+		if (!detail) return 0
+
+		const candidates = detail.turns
+			.filter((t) => t.final && !t.refined && t.text.trim().length >= 36)
+			.slice(0, 8)
+		if (candidates.length === 0) return 0
+
+		const telemetryId = this.emitTelemetry({
+			kind: 'workspace',
+			status: 'running',
+			label: '转录语义分段中…',
+			detail: `${candidates.length} 段`,
+			meetingId,
+		})
+		const t0 = performance.now()
+		try {
+			const raw = await this.getTranslationLlm().generateText({
+				systemPrompt: [
+					'You are TRANSCRIPT_REFINER for Rosō.',
+					'Clean spoken stumbles/fillers (e.g. 呃、嗯、那个、就是说) and fix punctuation in live transcript turns while preserving the speaker’s exact meaning, facts, and technical terms.',
+					'Never summarize, never rewrite into third-person notes, and never add new information.',
+					'Split long spoken turns into clean semantic paragraphs separated by double newlines (\\n\\n) at natural subtopic breaks.',
+					'Output strict JSON: {"turns":[{"id":"<turnId>","text":"<refined multi-paragraph text>"}]}.',
+				].join('\n'),
+				userPrompt: `TURNS_JSON: ${JSON.stringify(candidates.map((t) => ({ id: t.id, text: t.text })))}`,
+				reasoningEffort: 'low',
+			})
+
+			const parsed = extractJsonObject(raw)
+			const rawTurns = Array.isArray(parsed?.turns) ? parsed.turns : null
+			if (!rawTurns) {
+				this.emitTelemetry({
+					id: telemetryId,
+					kind: 'workspace',
+					status: 'fallback',
+					label: '保留原始转录',
+					latencyMs: Math.round(performance.now() - t0),
+					meetingId,
+				})
+				return 0
+			}
+
+			const candidateIds = new Set(candidates.map((c) => c.id))
+			const refinedById = new Map<string, string>()
+			for (const entry of rawTurns) {
+				if (!entry || typeof entry !== 'object') continue
+				const rec = entry as { id?: unknown; text?: unknown }
+				if (typeof rec.id === 'string' && typeof rec.text === 'string') {
+					refinedById.set(rec.id, rec.text.trim())
+				}
+			}
+
+			const fresh = this.vault.getMeeting(meetingId)
+			if (!fresh || this.discarded.has(meetingId)) return 0
+
+			let updatedCount = 0
+			const nextTurns = fresh.turns.map((turn) => {
+				if (!candidateIds.has(turn.id)) return turn
+				const nextText = refinedById.get(turn.id)
+				if (nextText && isSafeTranscriptRefinement(turn.text, nextText)) {
+					if (nextText !== turn.text) updatedCount += 1
+					return { ...turn, text: nextText, refined: true }
+				}
+				return { ...turn, refined: true }
+			})
+
+			this.vault.replaceAllTurns(meetingId, nextTurns)
+			this.emit({ type: 'transcript_updated', meetingId, turns: nextTurns })
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'workspace',
+				status: 'ok',
+				label: '转录已分段整理',
+				detail: `${updatedCount} 段已分段`,
+				latencyMs: Math.round(performance.now() - t0),
+				meetingId,
+			})
+			return updatedCount
+		} catch (err) {
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'workspace',
+				status: 'fallback',
+				label: '保留原始转录',
+				detail: err instanceof Error ? err.message : undefined,
+				latencyMs: Math.round(performance.now() - t0),
+				meetingId,
+			})
+			return 0
 		}
 	}
 

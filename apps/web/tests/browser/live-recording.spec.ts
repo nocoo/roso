@@ -114,7 +114,36 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await page.getByRole('button', { name: '加入时间线' }).last().click()
 		await expect(page.getByText('已交给 AI 写入时间线')).toBeVisible()
 
+		// 4. Collapse and re-expand Annotations / Copilot panel
+		await page.getByRole('button', { name: '收起批注面板' }).click()
+		await expect(page.getByRole('button', { name: '展开批注面板' })).toBeVisible()
+		await expect(page.getByRole('radio', { name: 'Copilot' })).toBeHidden()
+		await page.getByRole('button', { name: '展开批注面板' }).click()
+		await expect(page.getByRole('radio', { name: 'Copilot' })).toBeVisible()
+
+		// Verify fixed-height live caption stage prevents layout jumps
+		const stageBox = await page.locator('.roso-live-stage').boundingBox()
+		expect(Math.round(stageBox?.height ?? 0)).toBeGreaterThanOrEqual(110)
+
 		// Cleanly discard
+		await page.getByRole('button', { name: '结束', exact: true }).click()
+		await page.getByRole('button', { name: '放弃录制' }).click()
+	})
+
+	test('applies study-course Live Workspace template without Action Items', async ({ page }) => {
+		await waitForBoot(page)
+
+		await page.getByRole('button', { name: '新建会议' }).first().click()
+		await page.getByRole('combobox', { name: '场景' }).click()
+		await page.getByRole('option', { name: '学习课程' }).click()
+		await page.getByRole('button', { name: '开始录制' }).click()
+
+		await expect(page.getByText('课程摘要')).toBeVisible({ timeout: 10_000 })
+		await expect(page.getByText('核心知识点')).toBeVisible({ timeout: 10_000 })
+		await expect(page.getByText('关键概念与人物')).toBeVisible({ timeout: 10_000 })
+		await expect(page.getByText('核心议题梳理')).toBeVisible({ timeout: 10_000 })
+		await expect(page.getByText('Action Items')).toHaveCount(0)
+
 		await page.getByRole('button', { name: '结束', exact: true }).click()
 		await page.getByRole('button', { name: '放弃录制' }).click()
 	})

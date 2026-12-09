@@ -10,6 +10,7 @@ export type MeetingScene =
 	| '医疗问诊'
 	| '家庭讨论'
 	| '讲座'
+	| '学习课程'
 
 export const MEETING_SCENES: readonly MeetingScene[] = [
 	'技术评审',
@@ -19,6 +20,7 @@ export const MEETING_SCENES: readonly MeetingScene[] = [
 	'医疗问诊',
 	'家庭讨论',
 	'讲座',
+	'学习课程',
 ]
 
 export type TagColor =
@@ -82,6 +84,7 @@ export interface TranscriptTurn {
 	startMs: number
 	endMs: number
 	final: boolean
+	refined?: boolean
 }
 
 export interface ActionItem {

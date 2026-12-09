@@ -1223,6 +1223,33 @@ export class MockLlmProvider implements LlmProvider {
 	readonly id = 'mock-llm'
 
 	async generateText(options: { systemPrompt: string; userPrompt: string }): Promise<string> {
+		if (options.systemPrompt.includes('TRANSCRIPT_REFINER')) {
+			const jsonMatch = options.userPrompt.match(/TURNS_JSON:\s*(\[[\s\S]*\])/)
+			if (jsonMatch?.[1]) {
+				try {
+					const items = JSON.parse(jsonMatch[1]) as Array<{ id: string; text: string }>
+					const refined = items.map((item) => {
+						let clean = item.text.replace(/(?:呃、|嗯、|那个那个|就是说)/g, '').trim()
+						if (clean.length >= 36 && !clean.includes('\n\n')) {
+							const mid = Math.floor(clean.length / 2)
+							const splitIdx = clean.search(/[，。][^，。]*$/)
+							const cut =
+								splitIdx > 12 && splitIdx < clean.length - 8
+									? splitIdx + 1
+									: clean.indexOf('，', Math.max(10, mid - 12)) + 1 ||
+										clean.indexOf('。', Math.max(10, mid - 12)) + 1
+							if (cut > 10 && cut < clean.length - 6) {
+								clean = `${clean.slice(0, cut).trim()}\n\n${clean.slice(cut).trim()}`
+							}
+						}
+						return { id: item.id, text: clean || item.text }
+					})
+					return JSON.stringify({ turns: refined })
+				} catch {
+					return JSON.stringify({ turns: [] })
+				}
+			}
+		}
 		if (options.systemPrompt.includes('Translate') || options.systemPrompt.includes('翻译')) {
 			return '已对齐：采用 SQLite 双库存储并启用无密钥 MAI 双擎转录。'
 		}
@@ -1407,13 +1434,16 @@ export class MockLlmProvider implements LlmProvider {
 		calls.push(entCall2)
 		await options.executeTool(entCall2)
 
+		const isStudyOrTalk =
+			options.userPrompt.includes('MEETING_SCENE: 学习课程') ||
+			options.userPrompt.includes('MEETING_SCENE: 讲座')
 		const sumCall: LlmToolCall = {
 			id: 'tc-exec',
 			name: 'update_executive_summary',
 			arguments: {
 				overview: '已完成双轨存储与无密钥转录方案对齐。',
 				addDecision: '采用 app.sqlite + roso.sqlite 双库架构',
-				addAction: { text: '跟进真实会议音频回放测试', owner: '我' },
+				...(isStudyOrTalk ? {} : { addAction: { text: '跟进真实会议音频回放测试', owner: '我' } }),
 			},
 		}
 		calls.push(sumCall)

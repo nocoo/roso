@@ -443,6 +443,13 @@ describe('STT and LLM Providers', () => {
 			await mockLlm.generateText({ systemPrompt: 'QA', userPrompt: 'hi' }),
 			/app\.sqlite/,
 		)
+		const refinerOut = await mockLlm.generateText({
+			systemPrompt: 'TRANSCRIPT_REFINER',
+			userPrompt:
+				'TURNS_JSON: [{"id":"t-1","text":"呃、今天我们主要来看一下新版本的架构设计，接下来再同步一下各个子系统的具体进度。"}]',
+		})
+		assert.match(refinerOut, /\\n\\n/)
+		assert.ok(!refinerOut.includes('呃、'))
 
 		for (const prompt of [
 			'ANNOTATION_ID=n1 SCOPE=transcript TARGET=t1 NOTE=是 Magpie 不是 Magpy',

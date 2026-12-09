@@ -36,6 +36,7 @@ import {
 	X,
 } from '@nocoo/basalt/icons'
 import { useEffect, useRef, useState } from 'react'
+import { getSceneTemplate } from '../../shared/sceneTemplates.ts'
 import type {
 	AudioTrack,
 	MeetingDetail,
@@ -203,6 +204,8 @@ export function ReviewView({
 
 	const activeTrackToPlay: AudioTrack =
 		audioTrack === 'remote' && meeting.hasAudio.remote ? 'remote' : 'mic'
+	const template = getSceneTemplate(meeting.scene)
+	const showActionsSection = template.showActions || meeting.notes.actions.length > 0
 
 	return (
 		<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
@@ -354,7 +357,7 @@ export function ReviewView({
 
 							<section data-target="notes:summary">
 								<SectionRule
-									title="总览"
+									title={template.overviewTitle}
 									actions={
 										<Button
 											variant="ghost"
@@ -374,7 +377,9 @@ export function ReviewView({
 										/>
 									}
 								>
-									<Text>{meeting.notes.overview || meeting.overview || '暂无会后总览'}</Text>
+									<Text size="sm" className="leading-relaxed">
+										{meeting.notes.overview || meeting.overview || '暂无会后总览'}
+									</Text>
 								</SectionRule>
 							</section>
 
@@ -384,6 +389,7 @@ export function ReviewView({
 								<EntitiesSection
 									entities={meeting.workspace.entities ?? []}
 									focus={null}
+									title={template.entitiesTitle}
 									onNote={(targetId, quote, element) =>
 										composer.openFor({ scope: 'notes', targetId, quote }, element)
 									}
@@ -391,10 +397,10 @@ export function ReviewView({
 							) : null}
 
 							<section data-target="notes:summary">
-								<SectionRule title="关键决策">
+								<SectionRule title={template.decisionsTitle}>
 									<ol className="roso-decisions">
 										{meeting.notes.decisions.length === 0 ? (
-											<li className="roso-decision-empty">暂无记录的关键决策</li>
+											<li className="roso-decision-empty">{template.decisionsEmpty}</li>
 										) : (
 											meeting.notes.decisions.map((item) => <li key={item}>{item}</li>)
 										)}
@@ -409,49 +415,51 @@ export function ReviewView({
 								</div>
 							))}
 
-							<section data-target="notes:actions">
-								<SectionRule title="Action Items">
-									<ul className="space-y-basalt-space-sm text-basalt-md">
-										{meeting.notes.actions.length === 0 ? (
-											<li className="text-basalt-muted-foreground">暂无待办项</li>
-										) : (
-											meeting.notes.actions.map((item) => (
-												<li
-													key={item.id}
-													className="flex items-start justify-between gap-basalt-space-sm"
-												>
-													<div className="flex items-start gap-basalt-space-sm">
-														<Checkbox
-															aria-label={item.text}
-															checked={item.done}
-															onCheckedChange={() => void onToggleAction(meeting.id, item.id)}
-														/>
-														<span
-															className={
-																item.done
-																	? 'text-basalt-muted-foreground line-through'
-																	: 'text-basalt-foreground'
-															}
-														>
-															{item.text}
-														</span>
-													</div>
-													{item.owner ? (
-														<span className="shrink-0 text-basalt-sm text-basalt-muted-foreground">
-															@{item.owner}
-														</span>
-													) : null}
-												</li>
-											))
-										)}
-									</ul>
-								</SectionRule>
-							</section>
+							{showActionsSection ? (
+								<section data-target="notes:actions">
+									<SectionRule title={template.actionsTitle}>
+										<ul className="space-y-basalt-space-sm text-basalt-sm leading-relaxed">
+											{meeting.notes.actions.length === 0 ? (
+												<li className="text-basalt-muted-foreground">{template.actionsEmpty}</li>
+											) : (
+												meeting.notes.actions.map((item) => (
+													<li
+														key={item.id}
+														className="flex items-start justify-between gap-basalt-space-sm"
+													>
+														<div className="flex items-start gap-basalt-space-sm">
+															<Checkbox
+																aria-label={item.text}
+																checked={item.done}
+																onCheckedChange={() => void onToggleAction(meeting.id, item.id)}
+															/>
+															<span
+																className={
+																	item.done
+																		? 'text-basalt-muted-foreground line-through'
+																		: 'text-basalt-foreground'
+																}
+															>
+																{item.text}
+															</span>
+														</div>
+														{item.owner ? (
+															<span className="shrink-0 text-basalt-xs text-basalt-muted-foreground">
+																@{item.owner}
+															</span>
+														) : null}
+													</li>
+												))
+											)}
+										</ul>
+									</SectionRule>
+								</section>
+							) : null}
 
 							{meeting.notes.risks.length > 0 ? (
 								<section data-target="notes:risks">
-									<SectionRule title="风险与待确认">
-										<ul className="list-disc space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md">
+									<SectionRule title={template.risksTitle}>
+										<ul className="list-disc space-y-basalt-space-xs pl-basalt-space-lg text-basalt-sm leading-relaxed">
 											{meeting.notes.risks.map((item) => (
 												<li key={item}>{item}</li>
 											))}
@@ -490,7 +498,11 @@ export function ReviewView({
 													{turn.at}
 												</Button>
 											</header>
-											<Text>{turn.text}</Text>
+											<div className="roso-turn-paragraphs">
+												{turn.text.split(/\n{2,}/).map((para, pIdx) => (
+													<p key={`${turn.id}-p-${String(pIdx)}`}>{para}</p>
+												))}
+											</div>
 											{turn.translation ? (
 												<Text size="sm" tone="muted" className="roso-translation">
 													{turn.translation}

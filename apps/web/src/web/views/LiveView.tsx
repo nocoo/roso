@@ -13,7 +13,6 @@ import {
 	Spinner,
 	Text,
 } from '@nocoo/basalt'
-import { Banner } from '@nocoo/basalt/components/banner'
 import { Code } from '@nocoo/basalt/components/code'
 import { Empty } from '@nocoo/basalt/components/empty'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
@@ -26,11 +25,14 @@ import {
 } from '@nocoo/basalt/components/select'
 import { Toggle } from '@nocoo/basalt/components/toggle'
 import {
+	ArrowDown,
 	ArrowUp,
 	CornerDownRight,
 	Languages,
 	MessageSquarePlus,
 	Mic,
+	PanelRightClose,
+	PanelRightOpen,
 	Pause,
 	Play,
 	Plus,
@@ -129,6 +131,7 @@ export function LiveView({
 	notify: (text: string) => void
 }) {
 	const [rail, setRail] = useState<'notes' | 'copilot'>('notes')
+	const [railCollapsed, setRailCollapsed] = useState(false)
 	const [confirmEnd, setConfirmEnd] = useState(false)
 	const [liveSec, setLiveSec] = useState(0)
 	const composer = useSelectionComposer('transcript')
@@ -207,6 +210,17 @@ export function LiveView({
 				}
 				actions={
 					<>
+						{railCollapsed ? (
+							<Button
+								variant="outline"
+								icon={<PanelRightOpen />}
+								className="shrink-0 whitespace-nowrap"
+								aria-label="展开批注面板"
+								onClick={() => setRailCollapsed(false)}
+							>
+								{pendingCount > 0 ? `批注 · ${pendingCount}` : '批注'}
+							</Button>
+						) : null}
 						<Toggle
 							variant="outline"
 							pressed={translate}
@@ -268,7 +282,13 @@ export function LiveView({
 				}
 			/>
 
-			<div className="grid gap-basalt-layout md:min-h-0 md:flex-1 lg:grid-cols-[minmax(260px,1fr)_minmax(0,1.3fr)] xl:grid-cols-[minmax(260px,1fr)_minmax(340px,1.35fr)_minmax(260px,0.95fr)]">
+			<div
+				className={`grid gap-basalt-layout md:min-h-0 md:flex-1 ${
+					railCollapsed
+						? 'lg:grid-cols-[minmax(280px,1fr)_minmax(0,1.45fr)] xl:grid-cols-[minmax(300px,1fr)_minmax(0,1.55fr)]'
+						: 'lg:grid-cols-[minmax(260px,1fr)_minmax(0,1.3fr)] xl:grid-cols-[minmax(260px,1fr)_minmax(340px,1.35fr)_minmax(260px,0.95fr)]'
+				}`}
+			>
 				<LayerCard className="md:min-h-0">
 					<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
 						<LayerCard.Title className="shrink-0">实时转录</LayerCard.Title>
@@ -338,6 +358,7 @@ export function LiveView({
 							summary={meeting.workspace.executiveSummary}
 							entities={meeting.workspace.entities ?? []}
 							focus={aiStatus.focusId ?? null}
+							scene={meeting.scene}
 							newestFirst
 							onToggle={(actionId) => void onToggleAction(meeting.id, actionId)}
 							onNote={(targetId, quote, element) =>
@@ -347,58 +368,70 @@ export function LiveView({
 					</LayerCard.Body>
 				</LayerCard>
 
-				<LayerCard className="md:min-h-0 lg:col-span-2 xl:col-span-1">
-					<LayerCard.Header divided className="h-14 shrink-0 py-0">
-						<LayerCard.Title>{rail === 'notes' ? '批注' : 'Copilot'}</LayerCard.Title>
-						<SegmentControl
-							aria-label="辅助面板"
-							value={rail}
-							onValueChange={(value) => setRail(value as 'notes' | 'copilot')}
-							options={[
-								{ value: 'notes', label: pendingCount ? `批注 · ${pendingCount}` : '批注' },
-								{ value: 'copilot', label: 'Copilot' },
-							]}
-						/>
-					</LayerCard.Header>
-					{rail === 'notes' ? (
-						<NotesRail
-							annotations={meeting.annotations}
-							glossary={glossary}
-							onTry={() => {
-								const firstTurn = meeting.turns[0]
-								const targetEl =
-									document.querySelector<HTMLElement>('[data-target^="workspace:"]') ??
-									document.body
-								composer.openFor(
-									{
-										scope: firstTurn ? 'transcript' : 'workspace',
-										targetId: firstTurn ? firstTurn.id : 'summary',
-										quote: firstTurn ? firstTurn.text.slice(0, 40) : '全局总览',
-									},
-									targetEl,
-								)
-							}}
-						/>
-					) : (
-						<CopilotRail
-							meetingId={meeting.id}
-							onAsk={onAskCopilot}
-							onAdd={async (text) => {
-								const lastNode =
-									meeting.workspace.timelineNodes[meeting.workspace.timelineNodes.length - 1]
-								await onSubmitAnnotation({
-									meetingId: meeting.id,
-									scope: 'workspace',
-									targetId: lastNode?.id ?? 'summary',
-									quote: 'Copilot 问答摘录',
-									note: text,
-								})
-								setRail('notes')
-								notify('已交给 AI 写入时间线')
-							}}
-						/>
-					)}
-				</LayerCard>
+				{railCollapsed ? null : (
+					<LayerCard className="md:min-h-0 lg:col-span-2 xl:col-span-1">
+						<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
+							<LayerCard.Title>{rail === 'notes' ? '批注' : 'Copilot'}</LayerCard.Title>
+							<div className="flex items-center gap-basalt-space-xs">
+								<SegmentControl
+									aria-label="辅助面板"
+									value={rail}
+									onValueChange={(value) => setRail(value as 'notes' | 'copilot')}
+									options={[
+										{ value: 'notes', label: pendingCount ? `批注 · ${pendingCount}` : '批注' },
+										{ value: 'copilot', label: 'Copilot' },
+									]}
+								/>
+								<Button
+									variant="ghost"
+									size="icon-sm"
+									icon={<PanelRightClose />}
+									aria-label="收起批注面板"
+									title="收起批注与 Copilot"
+									onClick={() => setRailCollapsed(true)}
+								/>
+							</div>
+						</LayerCard.Header>
+						{rail === 'notes' ? (
+							<NotesRail
+								annotations={meeting.annotations}
+								glossary={glossary}
+								onTry={() => {
+									const firstTurn = meeting.turns[0]
+									const targetEl =
+										document.querySelector<HTMLElement>('[data-target^="workspace:"]') ??
+										document.body
+									composer.openFor(
+										{
+											scope: firstTurn ? 'transcript' : 'workspace',
+											targetId: firstTurn ? firstTurn.id : 'summary',
+											quote: firstTurn ? firstTurn.text.slice(0, 40) : '全局总览',
+										},
+										targetEl,
+									)
+								}}
+							/>
+						) : (
+							<CopilotRail
+								meetingId={meeting.id}
+								onAsk={onAskCopilot}
+								onAdd={async (text) => {
+									const lastNode =
+										meeting.workspace.timelineNodes[meeting.workspace.timelineNodes.length - 1]
+									await onSubmitAnnotation({
+										meetingId: meeting.id,
+										scope: 'workspace',
+										targetId: lastNode?.id ?? 'summary',
+										quote: 'Copilot 问答摘录',
+										note: text,
+									})
+									setRail('notes')
+									notify('已交给 AI 写入时间线')
+								}}
+							/>
+						)}
+					</LayerCard>
+				)}
 			</div>
 
 			{composer.target ? (
@@ -495,122 +528,192 @@ function TranscriptList({
 		() => new Set(recentCommittedTurnIds),
 		[recentCommittedTurnIds],
 	)
-	const orderedTurns = useMemo(() => [...turns].reverse(), [turns])
+	const scrollRef = useRef<HTMLDivElement>(null)
+	const stageRef = useRef<HTMLDivElement>(null)
+	const isNearBottomRef = useRef(true)
+	const [showJumpBottom, setShowJumpBottom] = useState(false)
+
+	useEffect(() => {
+		const el = scrollRef.current
+		if (!el || !isNearBottomRef.current) return
+		el.scrollTop = el.scrollHeight
+	}, [turns.length])
+
+	useEffect(() => {
+		const stage = stageRef.current
+		if (!stage) return
+		stage.scrollTop = stage.scrollHeight
+	}, [interimTurns])
+
+	const handleScroll = () => {
+		const el = scrollRef.current
+		if (!el) return
+		const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+		isNearBottomRef.current = nearBottom
+		setShowJumpBottom(!nearBottom && turns.length > 0)
+	}
+
+	const jumpToBottom = () => {
+		const el = scrollRef.current
+		if (!el) return
+		isNearBottomRef.current = true
+		setShowJumpBottom(false)
+		el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+	}
+
+	const renderHighlightedText = (text: string, keyPrefix: string) =>
+		glossaryRegex
+			? text.split(glossaryRegex).map((part, idx) =>
+					glossarySet.has(part) ? (
+						<mark key={`${keyPrefix}-${part}-${String(idx)}`} className="roso-term">
+							{part}
+						</mark>
+					) : (
+						part
+					),
+				)
+			: text
 
 	return (
-		<div
-			className={`-mx-basalt-space-lg min-h-0 flex-1 overflow-y-auto px-basalt-space-lg ${turns.length === 0 && interimTurns.length === 0 ? 'flex flex-col justify-center' : ''}`}
-			role="document"
-			onMouseUp={onMouseUp}
-		>
-			{paused ? (
-				<Banner
-					tone="warning"
-					size="sm"
-					description="已暂停 · 音频推流已挂起，继续后追加到同一 WAV"
-				/>
-			) : null}
+		<div className="-mx-basalt-space-lg -mb-basalt-space-lg flex min-h-0 flex-1 flex-col">
+			<div className="relative flex min-h-0 flex-1 flex-col">
+				<div
+					ref={scrollRef}
+					onScroll={handleScroll}
+					className={`min-h-0 flex-1 overflow-y-auto px-basalt-space-lg pb-basalt-space-md ${
+						turns.length === 0 ? 'flex flex-col justify-center' : ''
+					}`}
+					role="document"
+					onMouseUp={onMouseUp}
+				>
+					{turns.length === 0 ? (
+						<Empty
+							icon={<Mic />}
+							title="等待音频输入"
+							description="说话后将实时呈现双轨逐字稿…"
+							size="sm"
+						/>
+					) : null}
 
-			{turns.length === 0 && interimTurns.length === 0 ? (
-				<Empty
-					icon={<Mic />}
-					title="等待音频输入"
-					description="说话后将实时呈现双轨逐字稿…"
-					size="sm"
-				/>
-			) : null}
-
-			{interimTurns.map((interim) => {
-				const chunks = interimChunksByTrack[interim.track] ?? []
-				const hypothesisChunks = interimHypothesisChunksByTrack[interim.track] ?? []
-				const hypothesis = interim.hypothesisText ?? ''
-				const hasSplit = chunks.length > 0 || hypothesisChunks.length > 0 || hypothesis.length > 0
-				const tone = speakerTone(interim.track, interim.speaker)
-				return (
-					<article key={interim.id} className={`roso-turn interim ${tone}`}>
-						<header className="roso-turn-head">
-							<span className="roso-speaker">{interim.speaker}</span>
-							<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-								实时 · {interim.at}
-							</span>
-						</header>
-						<Text>
-							{hasSplit ? (
-								<>
-									{chunks.map((chunk) => (
-										<span key={chunk.id} className="roso-stream-chunk">
-											{chunk.text}
-										</span>
+					{turns.map((turn) => {
+						const tone = speakerTone(turn.track, turn.speaker)
+						const paragraphs = turn.text.split(/\n{2,}/)
+						return (
+							<article
+								key={turn.id}
+								className={`roso-turn ${tone} ${focus === turn.id ? 'roso-flash' : ''} ${
+									recentCommittedSet.has(turn.id) ? 'roso-just-committed' : ''
+								}`}
+								data-target={`transcript:${turn.id}`}
+							>
+								<header className="roso-turn-head">
+									<span className="roso-speaker">{turn.speaker}</span>
+									<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+										{turn.at}
+									</span>
+									<Button
+										variant="ghost"
+										size="icon-sm"
+										className="roso-reveal ml-auto"
+										icon={<MessageSquarePlus />}
+										aria-label={`批注 ${turn.id}`}
+										title="写 Note"
+										onClick={(e) => onQuickNote(turn.id, turn.text.slice(0, 60), e.currentTarget)}
+									/>
+								</header>
+								<div className="roso-turn-paragraphs">
+									{paragraphs.map((para, pIdx) => (
+										<p key={`${turn.id}-p-${String(pIdx)}`}>
+											{renderHighlightedText(para, `${turn.id}-p-${String(pIdx)}`)}
+										</p>
 									))}
-									{hypothesisChunks.length > 0 ? (
-										<span className="roso-stream-hypothesis">
-											{hypothesisChunks.map((chunk) => (
-												<span key={chunk.id} className="roso-stream-chunk roso-stream-chunk-live">
+								</div>
+								{translate && turn.translation ? (
+									<Text
+										size="sm"
+										tone="muted"
+										className="roso-translation whitespace-pre-wrap break-words"
+									>
+										{turn.translation}
+									</Text>
+								) : null}
+							</article>
+						)
+					})}
+				</div>
+
+				{showJumpBottom ? (
+					<div className="pointer-events-none absolute right-basalt-space-lg bottom-basalt-space-sm flex justify-end">
+						<Button
+							size="sm"
+							variant="secondary"
+							icon={<ArrowDown />}
+							className="pointer-events-auto shadow-basalt-control"
+							onClick={jumpToBottom}
+						>
+							回到底部
+						</Button>
+					</div>
+				) : null}
+			</div>
+
+			<div ref={stageRef} className="roso-live-stage">
+				{interimTurns.length > 0 ? (
+					interimTurns.map((interim) => {
+						const chunks = interimChunksByTrack[interim.track] ?? []
+						const hypothesisChunks = interimHypothesisChunksByTrack[interim.track] ?? []
+						const hypothesis = interim.hypothesisText ?? ''
+						const hasSplit =
+							chunks.length > 0 || hypothesisChunks.length > 0 || hypothesis.length > 0
+						const tone = speakerTone(interim.track, interim.speaker)
+						return (
+							<article key={interim.id} className={`roso-stage-turn ${tone}`}>
+								<header className="roso-turn-head">
+									<span className="roso-speaker">{interim.speaker}</span>
+									<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+										实时 · {interim.at}
+									</span>
+								</header>
+								<Text size="sm" className="leading-relaxed">
+									{hasSplit ? (
+										<>
+											{chunks.map((chunk) => (
+												<span key={chunk.id} className="roso-stream-chunk">
 													{chunk.text}
 												</span>
 											))}
-										</span>
-									) : hypothesis ? (
-										<span className="roso-stream-hypothesis">{hypothesis}</span>
-									) : null}
-								</>
-							) : (
-								interim.text
-							)}
-							<span className="roso-caret" />
-						</Text>
-					</article>
-				)
-			})}
-
-			{orderedTurns.map((turn) => {
-				const tone = speakerTone(turn.track, turn.speaker)
-				return (
-					<article
-						key={turn.id}
-						className={`roso-turn ${tone} ${focus === turn.id ? 'roso-flash' : ''} ${recentCommittedSet.has(turn.id) ? 'roso-just-committed' : ''}`}
-						data-target={`transcript:${turn.id}`}
-					>
-						<header className="roso-turn-head">
-							<span className="roso-speaker">{turn.speaker}</span>
-							<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-								{turn.at}
-							</span>
-							<Button
-								variant="ghost"
-								size="icon-sm"
-								className="roso-reveal ml-auto"
-								icon={<MessageSquarePlus />}
-								aria-label={`批注 ${turn.id}`}
-								title="写 Note"
-								onClick={(e) => onQuickNote(turn.id, turn.text.slice(0, 60), e.currentTarget)}
-							/>
-						</header>
-						<Text className="whitespace-pre-wrap break-words">
-							{glossaryRegex
-								? turn.text.split(glossaryRegex).map((part, idx) =>
-										glossarySet.has(part) ? (
-											<mark key={`${part}-${String(idx)}`} className="roso-term">
-												{part}
-											</mark>
-										) : (
-											part
-										),
-									)
-								: turn.text}
-						</Text>
-						{translate && turn.translation ? (
-							<Text
-								size="sm"
-								tone="muted"
-								className="roso-translation whitespace-pre-wrap break-words"
-							>
-								{turn.translation}
-							</Text>
-						) : null}
-					</article>
-				)
-			})}
+											{hypothesisChunks.length > 0 ? (
+												<span className="roso-stream-hypothesis">
+													{hypothesisChunks.map((chunk) => (
+														<span
+															key={chunk.id}
+															className="roso-stream-chunk roso-stream-chunk-live"
+														>
+															{chunk.text}
+														</span>
+													))}
+												</span>
+											) : hypothesis ? (
+												<span className="roso-stream-hypothesis">{hypothesis}</span>
+											) : null}
+										</>
+									) : (
+										interim.text
+									)}
+									<span className="roso-caret" />
+								</Text>
+							</article>
+						)
+					})
+				) : (
+					<div className="flex h-full items-center gap-2 text-basalt-xs text-basalt-muted-foreground">
+						<span className="roso-monitor-dot ok" aria-hidden="true" />
+						<span>
+							{paused ? '已暂停 · 音频推流已挂起，继续后追加到同一 WAV' : '正在监听双轨语音…'}
+						</span>
+					</div>
+				)}
+			</div>
 		</div>
 	)
 }
