@@ -16,6 +16,7 @@ import {
 	AudioLines,
 	Bot,
 	ChevronRight,
+	Cpu,
 	FileText,
 	Languages,
 	Scissors,
@@ -92,6 +93,31 @@ function statusBadgeMeta(status: AiTelemetryStatus): {
 			return { tone: 'danger', text: '异常' }
 		default:
 			return { tone: 'success', text: '完成' }
+	}
+}
+
+function compactNodeLabel(label: string): string {
+	switch (label) {
+		case '已连接':
+			return '在线'
+		case '流异常':
+			return '异常'
+		case '未配置':
+			return '缺参'
+		case '运行中':
+			return '运行'
+		case '模拟跳过':
+			return '模拟'
+		case '评估中':
+			return '评估'
+		case '暂不分段':
+			return '暂缓'
+		case '已分段':
+			return '分段'
+		case '兜底分段':
+			return '兜底'
+		default:
+			return label
 	}
 }
 
@@ -184,105 +210,79 @@ export function SystemMonitorPanel({
 					<button
 						type="button"
 						aria-label="系统与 AI 监控面板"
-						className="roso-monitor-dock basalt-focus mt-basalt-space-sm w-full text-left"
+						className={`roso-monitor-dock basalt-focus mt-basalt-space-sm w-full text-left ${
+							summary.anyBusy ? 'is-active' : ''
+						} ${summary.hasError ? 'is-alert' : ''}`}
 					>
-						<div className="flex items-center justify-between gap-basalt-space-xs">
-							<span className="inline-flex min-w-0 items-center gap-1.5">
+						<div className="roso-hud-head">
+							<span className="inline-flex min-w-0 items-center gap-2">
 								<span
 									aria-hidden="true"
 									className={`roso-monitor-led shrink-0 ${healthDotClass(topLedState)}`}
 								/>
-								<span className="truncate text-basalt-xs font-medium text-basalt-foreground">
+								<span className="truncate text-[11.5px] font-semibold tracking-tight text-basalt-foreground">
 									{summary.subsystems.daemon.label}
 								</span>
 							</span>
-							<span className="inline-flex shrink-0 items-center gap-1">
-								{summary.anyBusy ? (
-									<Badge tone="info" variant="soft">
-										<Spinner size="sm" />
-										处理中
-									</Badge>
-								) : telemetry.length > 0 ? (
-									<Badge tone="neutral" variant="soft" className="font-basalt-mono tabular-nums">
-										{telemetry.length}
-									</Badge>
-								) : (
-									<span className="font-basalt-mono text-[11px] text-basalt-muted-foreground">
-										SQLite
-									</span>
-								)}
-								<ChevronRight className="size-3.5 text-basalt-muted-foreground" />
+							<span className="inline-flex shrink-0 items-center gap-1.5">
+								<span
+									aria-hidden="true"
+									className={`roso-hud-wave ${summary.anyBusy ? 'is-active' : ''}`}
+								>
+									<i />
+									<i />
+									<i />
+									<i />
+								</span>
+								<span className="font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+									{telemetry.length > 0 ? telemetry.length : 'SQL'}
+								</span>
+								<ChevronRight className="size-3 text-basalt-muted-foreground" />
 							</span>
 						</div>
 
-						<div className="roso-monitor-grid">
-							<div className="roso-monitor-cell">
-								<span className="inline-flex items-center gap-1 text-basalt-muted-foreground">
-									<span
-										aria-hidden="true"
-										className={`roso-monitor-dot ${healthDotClass(summary.subsystems.helper.status)}`}
-									/>
-									Helper
-								</span>
-								<span className="truncate font-basalt-mono tabular-nums text-basalt-foreground">
-									{summary.subsystems.helper.label}
-								</span>
-							</div>
+						<div className="roso-hud-nodes">
+							{(
+								[
+									{ key: 'helper', code: 'HLP', name: 'Helper', node: summary.subsystems.helper },
+									{ key: 'stt', code: 'STT', name: 'STT', node: summary.subsystems.stt },
+									{ key: 'llm', code: 'LLM', name: 'LLM', node: summary.subsystems.llm },
+									{ key: 'jev', code: 'JEV', name: 'Jev', node: summary.subsystems.jev },
+								] as const
+							).map((item) => (
+								<div
+									key={item.key}
+									className={`roso-hud-node is-${healthDotClass(item.node.status)}`}
+									title={`${item.name}: ${item.node.label} (${item.node.meta})`}
+								>
+									<span className="roso-hud-node-code font-basalt-mono">{item.code}</span>
+									<span className="roso-hud-node-state">{compactNodeLabel(item.node.label)}</span>
+								</div>
+							))}
+						</div>
 
-							<div className="roso-monitor-cell">
-								<span className="inline-flex items-center gap-1 text-basalt-muted-foreground">
-									<span
-										aria-hidden="true"
-										className={`roso-monitor-dot ${healthDotClass(summary.subsystems.stt.status)}`}
-									/>
-									STT
-								</span>
-								<span className="truncate font-basalt-mono tabular-nums text-basalt-foreground">
-									{summary.subsystems.stt.label}
-								</span>
-							</div>
-
-							<div className="roso-monitor-cell">
-								<span className="inline-flex items-center gap-1 text-basalt-muted-foreground">
-									<span
-										aria-hidden="true"
-										className={`roso-monitor-dot ${healthDotClass(summary.subsystems.llm.status)}`}
-									/>
-									LLM
-								</span>
-								<span className="truncate font-basalt-mono tabular-nums text-basalt-foreground">
-									{summary.subsystems.llm.label}
-								</span>
-							</div>
-
-							<div className="roso-monitor-cell">
-								<span className="inline-flex items-center gap-1 text-basalt-muted-foreground">
-									<span
-										aria-hidden="true"
-										className={`roso-monitor-dot ${healthDotClass(summary.subsystems.jev.status)}`}
-									/>
-									Jev
-								</span>
-								<span className="truncate font-basalt-mono tabular-nums text-basalt-foreground">
-									{summary.subsystems.jev.label}
-								</span>
-							</div>
-
-							<div className="roso-monitor-cell col-span-2 border-t border-basalt-border/50 pt-1">
-								<span className="inline-flex items-center gap-1 text-basalt-muted-foreground">
-									<span
-										aria-hidden="true"
-										className={`roso-monitor-dot ${healthDotClass(summary.subsystems.audioIntel.status)}`}
-									/>
+						<div
+							className={`roso-hud-sidecar is-${healthDotClass(summary.subsystems.audioIntel.status)}`}
+							title={`Sidecar: ${summary.subsystems.audioIntel.label} (${summary.subsystems.audioIntel.meta})`}
+						>
+							<span className="inline-flex min-w-0 items-center gap-1.5">
+								<Cpu className="size-3 shrink-0 text-basalt-muted-foreground" />
+								<span className="font-basalt-mono text-[11px] font-medium text-basalt-muted-foreground">
 									Sidecar
 								</span>
-								<span className="truncate font-basalt-mono tabular-nums text-basalt-foreground">
+							</span>
+							<span className="inline-flex min-w-0 items-center gap-1.5">
+								<span className="truncate font-basalt-mono text-[11px] font-medium tabular-nums text-basalt-foreground">
 									{summary.subsystems.audioIntel.status === 'ok' ||
 									summary.subsystems.audioIntel.status === 'busy'
 										? `${summary.subsystems.audioIntel.label} · ${summary.subsystems.audioIntel.meta}`
 										: summary.subsystems.audioIntel.label}
 								</span>
-							</div>
+								<span
+									aria-hidden="true"
+									className={`roso-monitor-dot ${healthDotClass(summary.subsystems.audioIntel.status)}`}
+								/>
+							</span>
 						</div>
 
 						<div className="roso-monitor-ticker">
@@ -305,7 +305,7 @@ export function SystemMonitorPanel({
 								<>
 									<Activity className="size-3 shrink-0 text-basalt-muted-foreground" />
 									<span className="min-w-0 flex-1 truncate text-[11px] text-basalt-muted-foreground">
-										等待 AI 请求 · 点击查看详情
+										等待信号 · 点击展开遥测
 									</span>
 								</>
 							)}

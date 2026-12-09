@@ -558,24 +558,24 @@ function LiveCaptionStage({
 			className={`roso-live-stage ${streaming ? 'is-streaming' : ''} ${paused ? 'is-paused' : ''}`}
 		>
 			<div className="roso-stage-bar">
-				<div className="flex min-w-0 items-center gap-2">
+				<div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
 					<span className={`roso-stage-onair ${streaming ? 'on' : paused ? 'paused' : ''}`}>
 						<span className="roso-stage-onair-dot" aria-hidden="true" />
 						{paused ? 'PAUSED' : streaming ? 'ON AIR' : 'LIVE'}
 					</span>
 					{primaryInterim ? (
-						<div className="flex min-w-0 items-center gap-1.5">
+						<div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
 							<span
-								className={`roso-speaker ${speakerTone(primaryInterim.track, primaryInterim.speaker)}`}
+								className={`roso-speaker shrink-0 whitespace-nowrap ${speakerTone(primaryInterim.track, primaryInterim.speaker)}`}
 							>
 								{primaryInterim.speaker}
 							</span>
-							<span className="font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
-								实时 · {primaryInterim.at}
+							<span className="shrink-0 whitespace-nowrap font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+								{primaryInterim.at}
 							</span>
 						</div>
 					) : (
-						<span className="truncate text-[11px] text-basalt-muted-foreground">
+						<span className="shrink-0 whitespace-nowrap text-[11px] text-basalt-muted-foreground">
 							{paused ? '推流已挂起' : '双轨监听就绪'}
 						</span>
 					)}

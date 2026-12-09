@@ -15,6 +15,7 @@ import {
 	MagpieLlmProvider,
 	MockLlmProvider,
 	MockSttProvider,
+	normalizeCjkSpacing,
 	normalizeGeminiModelName,
 	parseDurationToMs,
 	type SegmentDecider,
@@ -144,6 +145,11 @@ describe('STT and LLM Providers', () => {
 		assert.equal(joinTranscriptSegment('Hello', ', world'), 'Hello, world')
 		assert.equal(joinTranscriptSegment('我们讨论', '我们讨论新方案'), '我们讨论新方案')
 		assert.equal(joinTranscriptSegment('alpha', '   '), 'alpha')
+		assert.equal(
+			normalizeCjkSpacing('我 们 今 天 讨论 GPT 方案 ， 这个也是 done 。（ 测试 ）'),
+			'我们今天讨论 GPT 方案，这个也是 done。（测试）',
+		)
+		assert.equal(joinTranscriptSegment('我们今天', '讨 论 一下 。'), '我们今天讨论一下。')
 	})
 
 	it('streams Gemini 3.5 Transcribe Live WS, handles auth/HTTP errors, and calls Gemini 3.5 Transcribe batch API', async () => {

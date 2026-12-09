@@ -237,6 +237,17 @@ interface GeminiWordAnnotation {
 }
 
 const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/
+const CJK_INTER_SPACE_RE =
+	/(?<=[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff])[ \t]+(?=[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff])/g
+const CJK_BEFORE_PUNCT_SPACE_RE = /[ \t]+(?=[，。！？、；：）》」』】])/g
+const CJK_AFTER_OPEN_SPACE_RE = /(?<=[，。！？、；：（《「『【])[ \t]+/g
+
+export function normalizeCjkSpacing(text: string): string {
+	return text
+		.replace(CJK_INTER_SPACE_RE, '')
+		.replace(CJK_BEFORE_PUNCT_SPACE_RE, '')
+		.replace(CJK_AFTER_OPEN_SPACE_RE, '')
+}
 
 function joinTranscriptWords(words: string[]): string {
 	let out = ''
@@ -253,7 +264,7 @@ function joinTranscriptWords(words: string[]): string {
 			!CJK_CHAR_RE.test(prevChar) && !CJK_CHAR_RE.test(nextChar) && !/^[,.;:!?)]/.test(token)
 		out += needsSpace ? ` ${token}` : token
 	}
-	return out.trim()
+	return normalizeCjkSpacing(out.trim())
 }
 
 export function groupWordAnnotations(words: GeminiWordAnnotation[]): FastTranscribedPhrase[] {
@@ -412,21 +423,22 @@ export function dedupeHypothesis(confirmed: string, hypothesis: string): string 
 }
 
 export function joinTranscriptSegment(prefix: string, addition: string): string {
-	const cleaned = addition.trim()
-	if (!cleaned) return prefix
-	if (!prefix) return cleaned
-	if (cleaned.startsWith(prefix)) return cleaned
+	const cleaned = normalizeCjkSpacing(addition.trim())
+	const base = normalizeCjkSpacing(prefix)
+	if (!cleaned) return base
+	if (!base) return cleaned
+	if (cleaned.startsWith(base)) return cleaned
 
-	const tail = dedupeHypothesis(prefix, cleaned)
-	if (!tail) return prefix
+	const tail = dedupeHypothesis(base, cleaned)
+	if (!tail) return base
 
 	const firstChar = tail[0] ?? ''
 	const needsSpace =
-		!TRAILING_NO_SPACE_RE.test(prefix) &&
+		!TRAILING_NO_SPACE_RE.test(base) &&
 		!CJK_CHAR_RE.test(firstChar) &&
 		!TRAILING_PUNCT_RE.test(tail) &&
 		!/^\s/.test(tail)
-	return needsSpace ? `${prefix} ${tail}` : `${prefix}${tail}`
+	return normalizeCjkSpacing(needsSpace ? `${base} ${tail}` : `${base}${tail}`)
 }
 
 export class SilenceSegmenter {
