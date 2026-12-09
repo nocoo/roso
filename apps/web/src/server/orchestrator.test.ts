@@ -1837,4 +1837,88 @@ describe('MeetingOrchestrator', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('supports 3-state recording mode (dual/mic/remote) and live mid-meeting mode toggling', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-mode-'))
+		let vault: WorkspaceVault | undefined
+		let orch: MeetingOrchestrator | undefined
+		try {
+			vault = new WorkspaceVault(dir)
+			const mtg = vault.createMeeting({ title: '三态收音切换测试', mode: 'remote' })
+			const tracksCreated: string[] = []
+			const tracksClosed: string[] = []
+			const pushedTracks: string[] = []
+			const diarTracks: string[] = []
+
+			const fakeStt: SttProvider = {
+				id: 'fake-stt',
+				capabilities: {
+					supportsStreaming: true,
+					supportsDiarization: false,
+					supportsHotwords: false,
+					supportedLanguages: ['zh'],
+				},
+				async createStreamSession(opts) {
+					tracksCreated.push(opts.track)
+					return {
+						pushPcm(track) {
+							pushedTracks.push(track)
+						},
+						commit() {},
+						async close() {
+							tracksClosed.push(opts.track)
+						},
+					}
+				},
+			}
+
+			orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => fakeStt,
+				getLlmProvider: () => new MockLlmProvider(),
+				getDiarizationClient: async ({ track }) => {
+					diarTracks.push(track)
+					return { pushPcm() {}, async flush() {}, async close() {}, isOpen: () => true }
+				},
+				periodicIntervalMs: 60_000,
+			})
+
+			await orch.startMeeting(mtg.id)
+			assert.deepEqual(tracksCreated, ['remote'])
+			assert.deepEqual(diarTracks, ['remote'])
+
+			// In remote-only mode, mic frames are ignored while remote frames pass through
+			const sample = new Int16Array(320).fill(1000)
+			orch.ingestPcmFrame(mtg.id, 'mic', sample)
+			orch.ingestPcmFrame(mtg.id, 'remote', sample)
+			assert.deepEqual(pushedTracks, ['remote'])
+
+			// Live toggle remote -> dual (Mix) attaches mic stream without dropping remote
+			const dualDetail = await orch.setRecordingMode(mtg.id, 'dual')
+			assert.equal(dualDetail.mode, 'dual')
+			assert.deepEqual(tracksCreated, ['remote', 'mic'])
+			orch.ingestPcmFrame(mtg.id, 'mic', sample)
+			assert.deepEqual(pushedTracks, ['remote', 'mic'])
+
+			// Live toggle dual -> mic closes remote stream and switches diarizer track to mic
+			const micDetail = await orch.setRecordingMode(mtg.id, 'mic')
+			assert.equal(micDetail.mode, 'mic')
+			assert.ok(tracksClosed.includes('remote'))
+			assert.deepEqual(diarTracks, ['remote', 'mic'])
+			orch.ingestPcmFrame(mtg.id, 'remote', sample)
+			assert.deepEqual(pushedTracks, ['remote', 'mic'])
+
+			// Pause + toggle mode while paused + resume seamlessly restores writers
+			await orch.pauseMeeting(mtg.id)
+			const pausedSwitch = await orch.setRecordingMode(mtg.id, 'dual')
+			assert.equal(pausedSwitch.mode, 'dual')
+			await orch.resumeMeeting(mtg.id)
+			const ended = await orch.endMeeting(mtg.id)
+			assert.equal(ended.status, 'completed')
+		} finally {
+			await orch?.closeAll()
+			vault?.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })

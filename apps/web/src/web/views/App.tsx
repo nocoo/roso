@@ -44,7 +44,8 @@ import {
 import { useTheme } from '@nocoo/basalt/providers/theme'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { MeetingSummary } from '../../shared/types.ts'
-import { SystemMonitorPanel } from '../components/SystemMonitorPanel.tsx'
+import { AudioCaptureDock, SystemMonitorPanel } from '../components/SystemMonitorPanel.tsx'
+import { recordingModeShortLabel } from '../components/ui.tsx'
 import {
 	type AppViewTab,
 	filterMeetingsForView,
@@ -205,7 +206,13 @@ export function App() {
 		toast.success(text)
 	}, [])
 
-	const isLive = vm.state.meetings.some((m) => m.status === 'live' || m.status === 'paused')
+	const liveMeeting =
+		vm.state.activeDetail &&
+		(vm.state.activeDetail.status === 'live' || vm.state.activeDetail.status === 'paused')
+			? vm.state.activeDetail
+			: (vm.state.meetings.find((m) => m.status === 'live' || m.status === 'paused') ?? null)
+	const isLive = liveMeeting !== null
+	const [switchingMode, setSwitchingMode] = useState(false)
 	const workspaceLabel = vm.state.settings?.workspaceRootDir
 		? `工作区 · ${vm.state.settings.workspaceRootDir.split('/').slice(-2).join('/')}`
 		: '工作区 · 本地目录'
@@ -279,6 +286,29 @@ export function App() {
 
 				<SidebarFooter>
 					<Separator />
+					{liveMeeting ? (
+						<AudioCaptureDock
+							collapsed={isCollapsedRail}
+							mode={liveMeeting.mode}
+							paused={liveMeeting.status === 'paused'}
+							audioLevels={vm.state.audioLevels}
+							switching={switchingMode}
+							onChangeMode={(nextMode) => {
+								setSwitchingMode(true)
+								void vm
+									.updateMeetingMode(liveMeeting.id, nextMode)
+									.then(
+										() => {
+											notify(`已切换收音模式 · ${recordingModeShortLabel(nextMode)}`)
+										},
+										(err) => {
+											toast.danger(err instanceof Error ? err.message : '切换收音模式失败')
+										},
+									)
+									.finally(() => setSwitchingMode(false))
+							}}
+						/>
+					) : null}
 					<SystemMonitorPanel
 						collapsed={isCollapsedRail}
 						meetings={vm.state.meetings}

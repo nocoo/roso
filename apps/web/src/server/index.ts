@@ -40,7 +40,7 @@ const BUILTIN_PLUGINS_DIR = fileURLToPath(new URL('../../plugins', import.meta.u
 const CreateMeetingSchema = z.object({
 	title: z.string().max(200).optional(),
 	scene: z.enum(MEETING_SCENES as unknown as [MeetingScene, ...MeetingScene[]]).optional(),
-	mode: z.enum(['dual', 'mic']).optional(),
+	mode: z.enum(['dual', 'mic', 'remote']).optional(),
 	parentMeetingId: z.string().max(120).optional(),
 	seriesId: z.string().max(120).optional(),
 	tagIds: z.array(z.string().max(120)).optional(),
@@ -93,6 +93,10 @@ const TranslationPatchSchema = z.object({
 	enabled: z.boolean().optional(),
 	targetLang: z.enum(['zh', 'en', 'ja']).optional(),
 	scope: z.enum(['remote', 'all', 'auto']).optional(),
+})
+
+const ModePatchSchema = z.object({
+	mode: z.enum(['dual', 'mic', 'remote']),
 })
 
 const PluginRunInputSchema = z.object({
@@ -800,6 +804,19 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					return
 				}
 				const meeting = orchestrator.setTranslation(id, parsed.data)
+				sendJson(res, 200, { meeting })
+				return
+			}
+
+			const modeMatch = path.match(/^\/api\/meetings\/([^/]+)\/mode$/)
+			if (method === 'PUT' && modeMatch?.[1]) {
+				const id = decodeURIComponent(modeMatch[1])
+				const parsed = ModePatchSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_MODE_PATCH' })
+					return
+				}
+				const meeting = await orchestrator.setRecordingMode(id, parsed.data.mode)
 				sendJson(res, 200, { meeting })
 				return
 			}

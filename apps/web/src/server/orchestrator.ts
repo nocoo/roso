@@ -10,6 +10,7 @@ import type {
 	MeetingDetail,
 	PostMeetingNotes,
 	ReasoningEffort,
+	RecordingMode,
 	RosoProgressState,
 	TimelineNode,
 	TranscriptTurn,
@@ -1011,10 +1012,12 @@ export function extractJsonObject(raw: string): Record<string, unknown> | null {
 
 interface ActiveSession {
 	meetingId: string
+	mode: RecordingMode
+	helperStreamMode: 'dual' | 'mic'
 	startedAtMs: number
 	accumulatedMs: number
 	paused: boolean
-	micWriter: IncrementalWavWriter
+	micWriter: IncrementalWavWriter | null
 	remoteWriter: IncrementalWavWriter | null
 	micStt: SttStreamSession | null
 	remoteStt: SttStreamSession | null
@@ -1238,16 +1241,14 @@ export class MeetingOrchestrator {
 			detail.status === 'paused' ||
 			detail.durationSec > 0 ||
 			detail.turns.length > 0
-		const micWriter = new IncrementalWavWriter(
-			this.vault.audioPath(detail.dirName, 'mic'),
-			16000,
-			1,
-			{
-				append: shouldAppendAudio,
-			},
-		)
+		const micWriter =
+			detail.mode === 'dual' || detail.mode === 'mic'
+				? new IncrementalWavWriter(this.vault.audioPath(detail.dirName, 'mic'), 16000, 1, {
+						append: shouldAppendAudio,
+					})
+				: null
 		const remoteWriter =
-			detail.mode === 'dual'
+			detail.mode === 'dual' || detail.mode === 'remote'
 				? new IncrementalWavWriter(this.vault.audioPath(detail.dirName, 'remote'), 16000, 1, {
 						append: shouldAppendAudio,
 					})
@@ -1262,11 +1263,13 @@ export class MeetingOrchestrator {
 			}
 		}
 		const lastTurnEndMs = detail.turns.reduce((max, t) => Math.max(max, t.endMs), 0)
-		const existingAudioMs = Math.max(micWriter.durationMs, remoteWriter?.durationMs ?? 0)
+		const existingAudioMs = Math.max(micWriter?.durationMs ?? 0, remoteWriter?.durationMs ?? 0)
 		const accumulatedMs = Math.max(detail.durationSec * 1000, existingAudioMs, lastTurnEndMs)
 
 		const session: ActiveSession = {
 			meetingId,
+			mode: detail.mode,
+			helperStreamMode: detail.mode === 'mic' ? 'mic' : 'dual',
 			startedAtMs: Date.now(),
 			accumulatedMs,
 			paused: false,
@@ -1284,7 +1287,7 @@ export class MeetingOrchestrator {
 			periodicTimer: null,
 			hasRunFirstTick: detail.turns.length > 0 || detail.workspace.timelineNodes.length > 0,
 			nextTickAtMs: 0,
-			diarTrack: detail.mode === 'dual' ? 'remote' : 'mic',
+			diarTrack: detail.mode === 'mic' ? 'mic' : 'remote',
 			diarizer: null,
 			diarSegments: [],
 			activeDiarizedSpeaker: null,
@@ -1299,7 +1302,7 @@ export class MeetingOrchestrator {
 			this.sessions.delete(meetingId)
 			await session.micStt?.close().catch(() => {})
 			await session.remoteStt?.close().catch(() => {})
-			session.micWriter.close()
+			session.micWriter?.close()
 			session.remoteWriter?.close()
 			throw err
 		}
@@ -1324,26 +1327,30 @@ export class MeetingOrchestrator {
 	private async attachSttStreams(
 		session: ActiveSession,
 		stt: SttProvider,
-		mode: 'dual' | 'mic',
+		mode: RecordingMode,
 		hotwords: string[],
 	): Promise<void> {
-		session.micStt = await stt.createStreamSession({
-			track: 'mic',
-			hotwords,
-			onEvent: (ev) => this.handleSttEvent(session, ev),
-		})
-		if (mode === 'dual') {
+		if (mode === 'dual' || mode === 'mic') {
+			session.micStt = await stt.createStreamSession({
+				track: 'mic',
+				hotwords,
+				onEvent: (ev) => this.handleSttEvent(session, ev),
+			})
+		}
+		if (mode === 'dual' || mode === 'remote') {
 			session.remoteStt = await stt.createStreamSession({
 				track: 'remote',
 				hotwords,
 				onEvent: (ev) => this.handleSttEvent(session, ev),
 			})
 		}
+		const modeLabel =
+			mode === 'dual' ? 'Mix · mic + speaker' : mode === 'mic' ? 'Mic · 麦克风' : 'Speaker · 扬声器'
 		this.emitTelemetry({
 			kind: 'stt',
 			status: 'ok',
 			label: 'STT 流已连接',
-			detail: mode === 'dual' ? '双轨 · mic + remote' : '纯麦 · mic',
+			detail: modeLabel,
 			model: stt.id,
 			meetingId: session.meetingId,
 		})
@@ -1351,11 +1358,11 @@ export class MeetingOrchestrator {
 
 	private async attachDiarizerIfAvailable(
 		session: ActiveSession,
-		mode: 'dual' | 'mic',
+		mode: RecordingMode,
 		restart = false,
 	): Promise<void> {
 		if (!this.getDiarizationClient) return
-		const prefix = mode === 'dual' ? '远端' : '参会者'
+		const prefix = mode === 'mic' ? '参会者' : '远端'
 		try {
 			const client = await this.getDiarizationClient({
 				meetingId: session.meetingId,
@@ -1390,7 +1397,7 @@ export class MeetingOrchestrator {
 
 	private handleDiarizerClose(
 		session: ActiveSession,
-		mode: 'dual' | 'mic',
+		mode: RecordingMode,
 		info: { code: number; intentional: boolean },
 	): void {
 		if (info.intentional || session.paused || this.discarded.has(session.meetingId)) return
@@ -1516,7 +1523,7 @@ export class MeetingOrchestrator {
 	private connectHelperOrMockPulse(
 		session: ActiveSession,
 		stt: SttProvider,
-		mode: 'dual' | 'mic',
+		mode: RecordingMode,
 	): void {
 		const startMockPulsesIfConfigured = () => {
 			if (
@@ -1533,11 +1540,20 @@ export class MeetingOrchestrator {
 					for (let i = 0; i < samples.length; i++) {
 						samples[i] = Math.round(Math.sin((i + tick) * 0.25) * 4200)
 					}
-					const track: AudioTrack = mode === 'dual' && tick % 2 === 0 ? 'remote' : 'mic'
+					const activeMode = session.mode
+					const track: AudioTrack =
+						activeMode === 'remote'
+							? 'remote'
+							: activeMode === 'dual' && tick % 2 === 0
+								? 'remote'
+								: 'mic'
 					this.ingestPcmFrame(session.meetingId, track, samples)
 				}, this.mockAutoPulseMs)
 			}
 		}
+
+		const helperMode: 'dual' | 'mic' = mode === 'mic' ? 'mic' : 'dual'
+		session.helperStreamMode = helperMode
 
 		if (!this.helperWsUrl) {
 			startMockPulsesIfConfigured()
@@ -1545,9 +1561,12 @@ export class MeetingOrchestrator {
 		}
 
 		try {
-			const ws = new WebSocket(`${this.helperWsUrl.replace(/\/+$/, '')}/stream?mode=${mode}`, {
-				handshakeTimeout: 1500,
-			})
+			const ws = new WebSocket(
+				`${this.helperWsUrl.replace(/\/+$/, '')}/stream?mode=${helperMode}`,
+				{
+					handshakeTimeout: 1500,
+				},
+			)
 			session.helperWs = ws
 			ws.on('message', (data, isBinary) => {
 				if (!isBinary) return
@@ -1582,6 +1601,10 @@ export class MeetingOrchestrator {
 
 		const frameMs = Math.round((pcm16.length / 16000) * 1000)
 		if (track === 'mic') {
+			if (session.mode === 'remote' || !session.micWriter) {
+				session.micLevel = 0
+				return
+			}
 			session.micWriter.appendPcm16(pcm16)
 			session.micLevel = level
 			const endMs = session.micWriter.durationMs
@@ -1589,7 +1612,11 @@ export class MeetingOrchestrator {
 			if (session.diarTrack === 'mic') {
 				session.diarizer?.pushPcm(pcm16, Math.max(0, endMs - frameMs))
 			}
-		} else if (session.remoteWriter) {
+		} else {
+			if (session.mode === 'mic' || !session.remoteWriter) {
+				session.remoteLevel = 0
+				return
+			}
 			session.remoteWriter.appendPcm16(pcm16)
 			session.remoteLevel = level
 			const endMs = session.remoteWriter.durationMs
@@ -1949,7 +1976,7 @@ export class MeetingOrchestrator {
 			session.diarizer = null
 		}
 		const audioMs = session
-			? Math.max(session.micWriter.durationMs, session.remoteWriter?.durationMs ?? 0)
+			? Math.max(session.micWriter?.durationMs ?? 0, session.remoteWriter?.durationMs ?? 0)
 			: 0
 		const durationSec = session
 			? audioMs > 0
@@ -1970,7 +1997,21 @@ export class MeetingOrchestrator {
 		}
 		if (session.paused) {
 			session.paused = false
+			session.mode = detail.mode
+			session.diarTrack = detail.mode === 'mic' ? 'mic' : 'remote'
 			session.startedAtMs = Date.now()
+			if ((detail.mode === 'dual' || detail.mode === 'mic') && !session.micWriter) {
+				const micPath = this.vault.audioPath(detail.dirName, 'mic')
+				session.micWriter = new IncrementalWavWriter(micPath, 16000, 1, {
+					append: existsSync(micPath),
+				})
+			}
+			if ((detail.mode === 'dual' || detail.mode === 'remote') && !session.remoteWriter) {
+				const remotePath = this.vault.audioPath(detail.dirName, 'remote')
+				session.remoteWriter = new IncrementalWavWriter(remotePath, 16000, 1, {
+					append: existsSync(remotePath),
+				})
+			}
 			const stt = this.getStt()
 			await this.attachSttStreams(session, stt, detail.mode, this.vault.getGlossary())
 			await this.attachDiarizerIfAvailable(session, detail.mode)
@@ -1979,6 +2020,110 @@ export class MeetingOrchestrator {
 		}
 		const summary = this.vault.updateMeetingStatus(meetingId, { status: 'live' })
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
+		return this.vault.getMeeting(meetingId) as MeetingDetail
+	}
+
+	async setRecordingMode(meetingId: string, mode: RecordingMode): Promise<MeetingDetail> {
+		const detail = this.vault.getMeeting(meetingId)
+		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
+		const prevMode = detail.mode
+		if (prevMode === mode) return detail
+
+		const summary = this.vault.updateMeetingStatus(meetingId, { mode })
+		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
+
+		const session = this.sessions.get(meetingId)
+		if (!session) {
+			return this.vault.getMeeting(meetingId) as MeetingDetail
+		}
+
+		session.mode = mode
+		if (mode === 'remote') session.micLevel = 0
+		if (mode === 'mic') session.remoteLevel = 0
+		this.emit({
+			type: 'audio_level',
+			meetingId,
+			mic: session.micLevel,
+			remote: session.remoteLevel,
+		})
+
+		if (session.paused) {
+			session.diarTrack = mode === 'mic' ? 'mic' : 'remote'
+			return this.vault.getMeeting(meetingId) as MeetingDetail
+		}
+
+		const stt = this.getStt()
+		const hotwords = this.vault.getGlossary()
+		const wantMic = mode === 'dual' || mode === 'mic'
+		const wantRemote = mode === 'dual' || mode === 'remote'
+
+		if (wantMic && !session.micWriter) {
+			const micPath = this.vault.audioPath(detail.dirName, 'mic')
+			session.micWriter = new IncrementalWavWriter(micPath, 16000, 1, {
+				append: existsSync(micPath),
+			})
+		}
+		if (wantRemote && !session.remoteWriter) {
+			const remotePath = this.vault.audioPath(detail.dirName, 'remote')
+			session.remoteWriter = new IncrementalWavWriter(remotePath, 16000, 1, {
+				append: existsSync(remotePath),
+			})
+		}
+
+		if (wantMic && !session.micStt) {
+			session.micStt = await stt.createStreamSession({
+				track: 'mic',
+				hotwords,
+				onEvent: (ev) => this.handleSttEvent(session, ev),
+			})
+		} else if (!wantMic && session.micStt) {
+			const closing = session.micStt
+			session.micStt = null
+			await closing.close().catch(() => {})
+		}
+
+		if (wantRemote && !session.remoteStt) {
+			session.remoteStt = await stt.createStreamSession({
+				track: 'remote',
+				hotwords,
+				onEvent: (ev) => this.handleSttEvent(session, ev),
+			})
+		} else if (!wantRemote && session.remoteStt) {
+			const closing = session.remoteStt
+			session.remoteStt = null
+			await closing.close().catch(() => {})
+		}
+
+		if (wantRemote && session.helperStreamMode === 'mic' && this.helperWsUrl) {
+			session.helperWs?.close()
+			session.helperWs = null
+			this.connectHelperOrMockPulse(session, stt, mode)
+		}
+
+		const nextDiarTrack: AudioTrack = mode === 'mic' ? 'mic' : 'remote'
+		if (session.diarTrack !== nextDiarTrack) {
+			session.diarTrack = nextDiarTrack
+			const oldDiar = session.diarizer
+			session.diarizer = null
+			session.diarSegments = []
+			session.activeDiarizedSpeaker = null
+			session.hasLiveDiarization = false
+			await oldDiar?.flush().catch(() => {})
+			await oldDiar?.close().catch(() => {})
+			await this.attachDiarizerIfAvailable(session, mode)
+		}
+
+		const modeLabel =
+			mode === 'dual' ? 'Mix · mic + speaker' : mode === 'mic' ? 'Mic · 麦克风' : 'Speaker · 扬声器'
+		this.emitTelemetry({
+			kind: 'stt',
+			status: 'ok',
+			label: '已切换收音模式',
+			detail: modeLabel,
+			model: stt.id,
+			meetingId,
+		})
+
 		return this.vault.getMeeting(meetingId) as MeetingDetail
 	}
 
@@ -2017,8 +2162,11 @@ export class MeetingOrchestrator {
 			const wallMs = session.paused
 				? session.accumulatedMs
 				: session.accumulatedMs + (Date.now() - session.startedAtMs)
-			const audioMs = Math.max(session.micWriter.durationMs, session.remoteWriter?.durationMs ?? 0)
-			session.micWriter.close()
+			const audioMs = Math.max(
+				session.micWriter?.durationMs ?? 0,
+				session.remoteWriter?.durationMs ?? 0,
+			)
+			session.micWriter?.close()
 			session.remoteWriter?.close()
 			durationSec =
 				audioMs > 0
@@ -2027,7 +2175,7 @@ export class MeetingOrchestrator {
 		} else {
 			const diskAudioMs = Math.max(
 				readWavDurationMs(this.vault.audioPath(detail.dirName, 'mic')),
-				detail.mode === 'dual'
+				detail.mode === 'dual' || detail.mode === 'remote'
 					? readWavDurationMs(this.vault.audioPath(detail.dirName, 'remote'))
 					: 0,
 			)
@@ -2135,7 +2283,7 @@ export class MeetingOrchestrator {
 			await session.diarizer?.close().catch(() => {})
 			await session.micStt?.close().catch(() => {})
 			await session.remoteStt?.close().catch(() => {})
-			session.micWriter.close()
+			session.micWriter?.close()
 			session.remoteWriter?.close()
 		}
 
@@ -3200,7 +3348,7 @@ export class MeetingOrchestrator {
 			await session.diarizer?.close().catch(() => {})
 			await session.micStt?.close().catch(() => {})
 			await session.remoteStt?.close().catch(() => {})
-			session.micWriter.close()
+			session.micWriter?.close()
 			session.remoteWriter?.close()
 		}
 		this.sessions.clear()

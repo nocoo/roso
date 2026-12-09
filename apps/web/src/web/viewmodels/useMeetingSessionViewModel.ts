@@ -443,6 +443,18 @@ export function useMeetingSessionViewModel() {
 		[],
 	)
 
+	const updateMeetingMode = useCallback(async (meetingId: string, mode: RecordingMode) => {
+		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/mode`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ mode }),
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+		setState((prev) => hydrateMeetingDetail(prev, meeting))
+		return meeting
+	}, [])
+
 	const toggleAction = useCallback(async (meetingId: string, actionId: string) => {
 		const res = await fetch(
 			`/api/meetings/${encodeURIComponent(meetingId)}/actions/${encodeURIComponent(actionId)}/toggle`,
@@ -650,6 +662,7 @@ export function useMeetingSessionViewModel() {
 		deleteTag,
 		createSeries,
 		updateMeetingTranslation,
+		updateMeetingMode,
 		toggleAction,
 		submitAnnotation,
 		askCopilot,

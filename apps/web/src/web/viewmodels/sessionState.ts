@@ -700,18 +700,32 @@ export function summarizeSystemMonitor(input: {
 
 export type LiveStageModelState = 'busy' | 'ok' | 'wait' | 'error' | 'idle'
 
+export type LiveAgentCapsuleKey =
+	| 'stt'
+	| 'diarization'
+	| 'audio_jev'
+	| 'jev'
+	| 'workspace'
+	| 'translation'
+
 export interface LiveStageModelChip {
-	key: 'stt' | 'diarization' | 'jev' | 'translation'
+	key: LiveAgentCapsuleKey
+	telemetryKind: AiTelemetryKind
 	label: string
+	title: string
 	model: string
 	state: LiveStageModelState
+	statusText: string
 	detail?: string
+	meta?: string
 }
 
 export interface LiveStageModelsSummary {
 	stt: LiveStageModelChip
 	diarization?: LiveStageModelChip
+	audioJev?: LiveStageModelChip
 	jev: LiveStageModelChip
+	workspace: LiveStageModelChip
 	translation: LiveStageModelChip
 }
 
@@ -719,6 +733,7 @@ export function deriveLiveStageModels(input: {
 	settings: PublicAppSettings | null
 	audioIntelHealth?: AudioIntelHealth | null
 	telemetry: readonly AiTelemetryEntry[]
+	aiStatus?: MeetingSessionState['aiStatus']
 	paused: boolean
 	interimActive: boolean
 	audioActive: boolean
@@ -727,14 +742,27 @@ export function deriveLiveStageModels(input: {
 }): LiveStageModelsSummary {
 	let latestStt: AiTelemetryEntry | undefined
 	let latestDiarization: AiTelemetryEntry | undefined
+	let latestAudioJev: AiTelemetryEntry | undefined
 	let latestJev: AiTelemetryEntry | undefined
+	let latestWorkspace: AiTelemetryEntry | undefined
 	let latestTranslation: AiTelemetryEntry | undefined
 	for (const entry of input.telemetry) {
 		if (entry.kind === 'stt' && !latestStt) latestStt = entry
 		else if (entry.kind === 'diarization' && !latestDiarization) latestDiarization = entry
+		else if (entry.kind === 'audio_jev' && !latestAudioJev) latestAudioJev = entry
 		else if (entry.kind === 'jev' && !latestJev) latestJev = entry
+		else if (entry.kind === 'workspace' && !latestWorkspace) latestWorkspace = entry
 		else if (entry.kind === 'translation' && !latestTranslation) latestTranslation = entry
-		if (latestStt && latestDiarization && latestJev && latestTranslation) break
+		if (
+			latestStt &&
+			latestDiarization &&
+			latestAudioJev &&
+			latestJev &&
+			latestWorkspace &&
+			latestTranslation
+		) {
+			break
+		}
 	}
 
 	const isMockStt = input.settings?.stt.provider === 'mock'
@@ -742,16 +770,23 @@ export function deriveLiveStageModels(input: {
 		? 'mock-stt'
 		: input.settings?.stt.streamingModel || latestStt?.model || 'gemini-3.5-transcribe-live'
 	let sttState: LiveStageModelState = 'ok'
+	let sttStatusText = '监听中'
 	if (input.paused) {
 		sttState = 'idle'
+		sttStatusText = '已暂停'
 	} else if (latestStt?.status === 'error') {
 		sttState = 'error'
+		sttStatusText = '流异常'
 	} else if (latestStt?.status === 'running' || input.interimActive || input.audioActive) {
 		sttState = 'busy'
+		sttStatusText = '实时识别中'
 	}
 
+	const audioIntelOn = Boolean(
+		input.settings?.audioIntel.enabled && input.settings.audioIntel.profile !== 'off',
+	)
 	let diarizationChip: LiveStageModelChip | undefined
-	if (input.settings?.audioIntel.enabled && input.settings.audioIntel.profile !== 'off') {
+	if (audioIntelOn && input.settings) {
 		const rawDiarModel =
 			latestDiarization?.model ||
 			input.audioIntelHealth?.diarization.model ||
@@ -759,91 +794,205 @@ export function deriveLiveStageModels(input: {
 			'Nemotron-3-Diarization-8bit'
 		const diarModel = rawDiarModel.split('/').pop() || rawDiarModel
 		let diarState: LiveStageModelState = 'ok'
-		let diarDetail = latestDiarization?.label || '本地说话人分离'
+		let diarStatusText = '就绪'
+		let diarDetail = latestDiarization?.label || '本地声纹说话人分离'
 		if (input.paused) {
 			diarState = 'idle'
-			diarDetail = '已暂停'
+			diarStatusText = '已暂停'
+			diarDetail = '音频推流已挂起'
 		} else if (
 			(input.audioIntelHealth && !input.audioIntelHealth.reachable) ||
 			latestDiarization?.status === 'error'
 		) {
 			diarState = 'error'
+			diarStatusText = '异常'
 			diarDetail = latestDiarization?.label || input.audioIntelHealth?.error || 'Sidecar 未连接'
 		} else if (
 			latestDiarization?.status === 'running' ||
 			(input.remoteAudioActive ?? input.audioActive)
 		) {
 			diarState = 'busy'
-		} else if (input.audioIntelHealth?.diarization.vramMb) {
-			diarDetail = `${Math.round(input.audioIntelHealth.diarization.vramMb)} MB VRAM`
+			diarStatusText = '声纹追踪中'
 		}
+		const diarVram = input.audioIntelHealth?.diarization.vramMb
 		diarizationChip = {
 			key: 'diarization',
-			label: '分离',
+			telemetryKind: 'diarization',
+			label: '声纹',
+			title: '说话人分离 Agent',
 			model: diarModel,
 			state: diarState,
+			statusText: diarStatusText,
 			detail: diarDetail,
+			meta: diarVram ? `${Math.round(diarVram)} MB VRAM` : 'Ultra-RT · 0.64s',
+		}
+	}
+
+	let audioJevChip: LiveStageModelChip | undefined
+	if (
+		audioIntelOn &&
+		input.settings &&
+		(input.settings.audioIntel.profile === 'lite' || input.settings.audioIntel.profile === 'full')
+	) {
+		const rawJevAudioModel =
+			latestAudioJev?.model ||
+			input.audioIntelHealth?.audioJev.model ||
+			input.settings.audioIntel.audioJevModel ||
+			'Qwen-Audio-3.1-Jev-MLX-4bit'
+		const jevAudioModel = rawJevAudioModel.split('/').pop() || rawJevAudioModel
+		let audioJevState: LiveStageModelState = 'ok'
+		let audioJevStatus = input.audioIntelHealth?.audioJev.loaded ? '热态就绪' : '按需待命'
+		let audioJevDetail = latestAudioJev?.detail || latestAudioJev?.label || '逐句分析情绪与冲突倾向'
+		if (input.paused) {
+			audioJevState = 'idle'
+			audioJevStatus = '已暂停'
+		} else if (
+			(input.audioIntelHealth &&
+				(!input.audioIntelHealth.reachable || !input.audioIntelHealth.audioJev.ready)) ||
+			latestAudioJev?.status === 'error'
+		) {
+			audioJevState = 'error'
+			audioJevStatus = '未就绪'
+			audioJevDetail = latestAudioJev?.detail || 'Audio-Jev 不可用'
+		} else if (latestAudioJev?.status === 'running') {
+			audioJevState = 'busy'
+			audioJevStatus = '分析中'
+		} else if (latestAudioJev?.status === 'fallback') {
+			audioJevState = 'wait'
+			audioJevStatus = '冲突预警'
+		}
+		const jevVram = input.audioIntelHealth?.audioJev.vramMb ?? 0
+		audioJevChip = {
+			key: 'audio_jev',
+			telemetryKind: 'audio_jev',
+			label: '语调',
+			title: 'Audio-Jev 情绪分析 Agent',
+			model: jevAudioModel,
+			state: audioJevState,
+			statusText: audioJevStatus,
+			detail: audioJevDetail,
+			meta:
+				jevVram >= 1024
+					? `${(jevVram / 1024).toFixed(1)} GB VRAM`
+					: input.audioIntelHealth?.audioJev.loaded
+						? '已加载'
+						: `档位 ${input.settings.audioIntel.profile}`,
 		}
 	}
 
 	const jevModel =
 		latestJev?.model || input.settings?.stt.segmentationModel || 'typesafe/jev-latest'
 	let jevState: LiveStageModelState = 'idle'
-	let jevDetail = isMockStt ? '模拟模式' : '待命'
+	let jevStatusText = isMockStt ? '模拟模式' : '待命'
+	let jevDetail = isMockStt ? '本地模拟分段' : '句末确认后评估语义分段'
 	if (input.paused) {
 		jevState = 'idle'
-		jevDetail = '已暂停'
+		jevStatusText = '已暂停'
 	} else if (latestJev) {
 		if (latestJev.status === 'running') {
 			jevState = 'busy'
-			jevDetail = latestJev.label || '评估中…'
+			jevStatusText = '评估中'
+			jevDetail = latestJev.label || '评估句末分段…'
 		} else if (latestJev.status === 'wait') {
 			jevState = 'wait'
-			jevDetail = latestJev.label || '暂不分段'
+			jevStatusText = '暂不分段'
+			jevDetail = latestJev.detail || latestJev.label || '等待更多上下文'
 		} else if (latestJev.status === 'split' || latestJev.status === 'ok') {
 			jevState = 'ok'
-			jevDetail = latestJev.label || '确认分段'
+			jevStatusText = '已分段'
+			jevDetail = latestJev.detail || latestJev.label || '确认分段'
 		} else if (latestJev.status === 'fallback' || latestJev.status === 'error') {
 			jevState = 'error'
-			jevDetail = latestJev.label || '兜底分段'
+			jevStatusText = '兜底分段'
+			jevDetail = latestJev.detail || latestJev.label || '兜底切分'
 		}
+	}
+
+	const llmModel = input.settings?.llm.model || latestWorkspace?.model || 'group/workflow'
+	const wsBusy = Boolean(input.aiStatus?.busy || latestWorkspace?.status === 'running')
+	const wsError = latestWorkspace?.status === 'error'
+	let wsState: LiveStageModelState = 'ok'
+	let wsStatusText = input.aiStatus?.label || '监听中'
+	if (input.paused) {
+		wsState = 'idle'
+		wsStatusText = '已暂停整理'
+	} else if (wsBusy) {
+		wsState = 'busy'
+		wsStatusText = input.aiStatus?.label || '整理中…'
+	} else if (wsError) {
+		wsState = 'error'
+		wsStatusText = '整理异常'
+	} else if (input.aiStatus && input.aiStatus.countdown > 0) {
+		wsStatusText = `监听中 · ${input.aiStatus.countdown}s`
 	}
 
 	const translationModel =
 		latestTranslation?.model || input.settings?.translationLlm.model || 'group/coding'
 	let translationState: LiveStageModelState = 'idle'
+	let translationStatusText = '已关闭'
 	if (!input.translateEnabled || input.paused) {
 		translationState = 'idle'
+		translationStatusText = input.paused ? '已暂停' : '已关闭'
 	} else if (latestTranslation?.status === 'running') {
 		translationState = 'busy'
+		translationStatusText = '翻译中'
 	} else if (latestTranslation?.status === 'error') {
 		translationState = 'error'
+		translationStatusText = '翻译异常'
 	} else {
 		translationState = 'ok'
+		translationStatusText = '就绪'
 	}
 
 	return {
 		stt: {
 			key: 'stt',
-			label: 'STT',
+			telemetryKind: 'stt',
+			label: '转录',
+			title: '流式语音转录 Agent',
 			model: sttModel,
 			state: sttState,
-			detail: latestStt?.label,
+			statusText: sttStatusText,
+			detail: latestStt?.detail || latestStt?.label || '实时流式语音识别',
+			meta: isMockStt ? 'Mock' : '16kHz PCM',
 		},
 		...(diarizationChip ? { diarization: diarizationChip } : {}),
+		...(audioJevChip ? { audioJev: audioJevChip } : {}),
 		jev: {
 			key: 'jev',
-			label: 'JEV',
+			telemetryKind: 'jev',
+			label: '分段',
+			title: 'Jev 语义分段 Agent',
 			model: jevModel,
 			state: jevState,
+			statusText: jevStatusText,
 			detail: jevDetail,
+			meta: '句号确认 + 语义兜底',
+		},
+		workspace: {
+			key: 'workspace',
+			telemetryKind: 'workspace',
+			label: '整理',
+			title: 'Rosō Live Workspace Agent',
+			model: llmModel,
+			state: wsState,
+			statusText: wsStatusText,
+			detail: latestWorkspace?.detail || latestWorkspace?.label || '周期性增量梳理与结构化',
+			meta:
+				input.aiStatus && !input.paused && input.aiStatus.countdown > 0
+					? `距下轮整理 ${input.aiStatus.countdown}s`
+					: 'AI 单写者',
 		},
 		translation: {
 			key: 'translation',
+			telemetryKind: 'translation',
 			label: '翻译',
+			title: '并行实时翻译 Agent',
 			model: translationModel,
 			state: translationState,
-			detail: latestTranslation?.label,
+			statusText: translationStatusText,
+			detail: latestTranslation?.detail || latestTranslation?.label || '定稿句异步并行翻译',
+			meta: input.translateEnabled ? '并行队列' : '待命',
 		},
 	}
 }

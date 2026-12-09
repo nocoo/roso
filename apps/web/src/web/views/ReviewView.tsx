@@ -49,6 +49,7 @@ import type {
 } from '../../shared/types.ts'
 import { PluginResultsList, PluginRunModal } from '../components/PluginWidgets.tsx'
 import {
+	buildSpeakerOrderMap,
 	NoteComposer,
 	ParalinguisticBadge,
 	SeriesPicker,
@@ -163,6 +164,7 @@ export function ReviewView({
 		(a) => a.scope === 'notes' && a.status !== 'applied',
 	)
 	const succeededRuns = meeting.pluginRuns.filter((r) => r.status === 'succeeded')
+	const speakerOrderMap = buildSpeakerOrderMap(meeting.turns)
 	const noteSuggestions = succeededRuns
 		.flatMap((r) => r.results)
 		.filter((res) => res.kind === 'note-suggestion')
@@ -481,7 +483,7 @@ export function ReviewView({
 								<Empty title="本场会议没有转录片段" size="sm" />
 							) : (
 								meeting.turns.map((turn) => {
-									const tone = speakerTone(turn.track, turn.speaker)
+									const tone = speakerTone(turn.track, turn.speaker, speakerOrderMap)
 									return (
 										<article
 											key={turn.id}

@@ -64,7 +64,12 @@ import {
 } from '../../shared/types.ts'
 import { formatDefaultMeetingTitle } from '../../shared/workspaceMarkdown.ts'
 import { PluginRunModal } from '../components/PluginWidgets.tsx'
-import { AudioLevelMeter, SeriesPicker, TagPicker } from '../components/ui.tsx'
+import {
+	AudioLevelMeter,
+	recordingModeShortLabel,
+	SeriesPicker,
+	TagPicker,
+} from '../components/ui.tsx'
 import {
 	type AppViewTab,
 	filterMeetingsForView,
@@ -480,7 +485,7 @@ export function MeetingsView({
 										<div className="min-w-0 flex-1 space-y-basalt-space-xs">
 											<LayerCard.Title className="wrap-break-word">{active.title}</LayerCard.Title>
 											<LayerCard.Description className="tabular-nums">
-												{`${formatClockHm(active.createdAt)} · ${active.scene} · ${active.mode === 'dual' ? '双轨' : '纯麦'} · ${active.languages}`}
+												{`${formatClockHm(active.createdAt)} · ${active.scene} · ${recordingModeShortLabel(active.mode)} · ${active.languages}`}
 											</LayerCard.Description>
 										</div>
 										{active.status === 'completed' ? (
@@ -567,7 +572,14 @@ export function MeetingsView({
 											<li>transcript.md</li>
 											<li>workspace.md</li>
 											{active.status === 'completed' ? <li>notes.md</li> : null}
-											<li>audio/ mic.wav{active.mode === 'dual' ? ' · remote.wav' : ''}</li>
+											<li>
+												audio/{' '}
+												{active.mode === 'dual'
+													? 'mic.wav · remote.wav'
+													: active.mode === 'mic'
+														? 'mic.wav'
+														: 'remote.wav'}
+											</li>
 											{active.artifactCount > 0 ? (
 												<li>artifacts/ {active.artifactCount} 个产物</li>
 											) : null}
@@ -891,8 +903,9 @@ export function NewMeetingModal({
 								value={mode}
 								onValueChange={(v) => setMode(v as RecordingMode)}
 								options={[
-									{ value: 'dual', label: '双轨' },
-									{ value: 'mic', label: '纯麦' },
+									{ value: 'dual', label: 'Mix' },
+									{ value: 'mic', label: 'Mic' },
+									{ value: 'remote', label: 'Speaker' },
 								]}
 							/>
 						</Field>
@@ -948,15 +961,17 @@ export function NewMeetingModal({
 					</Field>
 
 					<LayerCard padding="sm" className="space-y-basalt-space-xs">
-						<div className="flex items-center gap-basalt-space-sm text-basalt-sm text-basalt-foreground">
-							<AudioLines className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
-							<span>麦克风 · 默认输入设备</span>
-							<AudioLevelMeter active label="麦克风电平" />
-						</div>
-						{mode === 'dual' ? (
+						{mode === 'dual' || mode === 'mic' ? (
 							<div className="flex items-center gap-basalt-space-sm text-basalt-sm text-basalt-foreground">
 								<AudioLines className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
-								<span>系统音频 · ScreenCaptureKit</span>
+								<span>麦克风 · 默认输入设备</span>
+								<AudioLevelMeter active label="麦克风电平" />
+							</div>
+						) : null}
+						{mode === 'dual' || mode === 'remote' ? (
+							<div className="flex items-center gap-basalt-space-sm text-basalt-sm text-basalt-foreground">
+								<AudioLines className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
+								<span>扬声器 · ScreenCaptureKit</span>
 								<AudioLevelMeter active label="系统音频电平" />
 							</div>
 						) : null}
@@ -964,7 +979,15 @@ export function NewMeetingModal({
 							<Badge tone={helperReachable ? 'success' : 'neutral'} dot>
 								{helperReachable ? 'macOS 音频桥已就绪' : 'Daemon 托管就绪'}
 							</Badge>
-							<Code>{helperReachable ? '16kHz 双轨 PCM' : '支持回放注入与重连'}</Code>
+							<Code>
+								{helperReachable
+									? mode === 'dual'
+										? '16kHz Mix 双轨 PCM'
+										: mode === 'mic'
+											? '16kHz Mic 麦克风 PCM'
+											: '16kHz Speaker 扬声器 PCM'
+									: '支持回放注入与重连'}
+							</Code>
 						</div>
 					</LayerCard>
 

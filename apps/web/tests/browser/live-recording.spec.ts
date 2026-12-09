@@ -49,18 +49,31 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 			beforeChecked === 'true' ? 'false' : 'true',
 		)
 
-		// Toggle real-time translation ON from inside the broadcast stage, verify model chips & translation
+		// Verify top broadcast banner absorbs status+timer and shows compact agent capsules (no raw model names)
 		const stage = page.locator('.roso-live-stage')
 		await expect(stage).toBeVisible()
-		await expect(stage).toContainText('mock-stt')
-		await expect(stage).toContainText('typesafe/jev-latest')
+		await expect(stage).toContainText('录制中')
+		await expect(stage).toContainText('转录')
+		await expect(stage).toContainText('分段')
+		await expect(stage).toContainText('整理')
+		await expect(stage).not.toContainText('mock-stt')
+		await expect(stage).not.toContainText('typesafe/jev-latest')
 
-		const trToggle = stage.getByRole('button', { name: '实时翻译' })
+		// Clicking an agent capsule opens a detail popover showing concrete model metadata
+		await stage.getByTestId('agent-capsule-jev').click()
+		await expect(page.getByText('Jev 语义分段 Agent')).toBeVisible()
+		await expect(page.getByText('typesafe/jev-latest')).toBeVisible()
+		await page.keyboard.press('Escape')
+
+		const trToggle = stage.getByRole('button', { name: '实时翻译', exact: true })
 		await expect(trToggle).toHaveAttribute('aria-pressed', 'false')
 		await trToggle.click()
 		await expect(trToggle).toHaveAttribute('aria-pressed', 'true')
 		await expect(trToggle).toContainText('翻译中')
-		await expect(stage).toContainText('group/coding')
+		await expect(stage.getByTestId('agent-capsule-translation')).toBeVisible()
+		await stage.getByTestId('agent-capsule-translation').click()
+		await expect(page.getByText('group/coding')).toBeVisible()
+		await page.keyboard.press('Escape')
 
 		const langTrigger = stage.getByRole('combobox', { name: '目标语言' })
 		await expect(langTrigger).toBeVisible()

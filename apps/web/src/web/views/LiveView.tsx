@@ -9,7 +9,11 @@ import {
 	DialogTitle,
 	Input,
 	LayerCard,
+	Popover,
+	PopoverContent,
+	PopoverTrigger,
 	SegmentControl,
+	Separator,
 	Spinner,
 	Text,
 	toast,
@@ -28,6 +32,7 @@ import { Toggle } from '@nocoo/basalt/components/toggle'
 import {
 	ArrowDown,
 	ArrowUp,
+	AudioLines,
 	CornerDownRight,
 	Languages,
 	MessageSquarePlus,
@@ -38,24 +43,28 @@ import {
 	Play,
 	Plus,
 	Radio,
+	Scissors,
 	Sparkles,
 	Square,
-	Volume2,
+	Users,
 } from '@nocoo/basalt/icons'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type {
 	AiTelemetryEntry,
+	AiTelemetryStatus,
 	AudioIntelHealth,
 	MeetingDetail,
 	PublicAppSettings,
+	RecordingMode,
 	TranscriptTurn,
 	TranslationSettings,
 	UserAnnotation,
 } from '../../shared/types.ts'
 import {
-	AudioLevelMeter,
+	buildSpeakerOrderMap,
 	NoteComposer,
 	ParalinguisticBadge,
+	recordingModeLabel,
 	speakerTone,
 	useSelectionComposer,
 } from '../components/ui.tsx'
@@ -64,6 +73,7 @@ import {
 	type AppViewTab,
 	deriveLiveStageModels,
 	formatDurationClock,
+	type LiveStageModelChip,
 	type LiveStageModelsSummary,
 	type StreamChunk,
 } from '../viewmodels/sessionState.ts'
@@ -196,10 +206,12 @@ export function LiveView({
 	const interimTurns = [interimByTrack.mic, interimByTrack.remote].filter(
 		(t): t is TranscriptTurn => Boolean(t),
 	)
+	const speakerOrderMap = buildSpeakerOrderMap([...meeting.turns, ...interimTurns])
 	const stageModels = deriveLiveStageModels({
 		settings,
 		audioIntelHealth,
 		telemetry,
+		aiStatus,
 		paused,
 		interimActive: interimTurns.length > 0,
 		audioActive: !paused && (audioLevels.mic > 0.03 || audioLevels.remote > 0.03),
@@ -229,7 +241,7 @@ export function LiveView({
 				description={[
 					meeting.scene,
 					meeting.parentTitle ? `关联 ${meeting.parentTitle}` : '',
-					meeting.mode === 'dual' ? '双轨录制' : '纯麦录制',
+					recordingModeLabel(meeting.mode),
 					meeting.description,
 				]
 					.filter(Boolean)
@@ -273,10 +285,14 @@ export function LiveView({
 				interimTurns={interimTurns}
 				interimChunksByTrack={interimChunksByTrack}
 				interimHypothesisChunksByTrack={interimHypothesisChunksByTrack}
+				speakerOrderMap={speakerOrderMap}
+				mode={meeting.mode}
+				liveSec={liveSec}
 				paused={paused}
 				translate={translate}
 				targetLang={targetLang}
 				stageModels={stageModels}
+				telemetry={telemetry}
 				onUpdateTranslation={(patch) => void onUpdateTranslation(meeting.id, patch)}
 			/>
 
@@ -291,38 +307,14 @@ export function LiveView({
 				<LayerCard className="md:min-h-0">
 					<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
 						<LayerCard.Title className="shrink-0">实时转录</LayerCard.Title>
-						<div className="roso-capsule">
-							<span className={`roso-rec ${paused ? 'paused' : ''}`}>
-								<span className="roso-rec-dot" aria-hidden="true" />
-								{paused ? '已暂停' : '录制中'}
-							</span>
-							<span className="font-basalt-mono text-basalt-foreground tabular-nums">
-								{formatDurationClock(liveSec)}
-							</span>
-							<span className="roso-capsule-sep" aria-hidden="true" />
-							<span className="roso-track" title="我 · 麦克风">
-								<Mic className="size-basalt-icon-sm" />
-								<AudioLevelMeter
-									active={!paused && audioLevels.mic >= 0}
-									bars={4}
-									label="麦克风电平"
-								/>
-							</span>
-							{meeting.mode === 'dual' ? (
-								<span className="roso-track" title="远端 · 系统音频">
-									<Volume2 className="size-basalt-icon-sm" />
-									<AudioLevelMeter
-										active={!paused && audioLevels.remote >= 0}
-										bars={4}
-										label="系统音频电平"
-									/>
-								</span>
-							) : null}
-						</div>
+						{meeting.turns.length > 0 ? (
+							<Badge tone="neutral">{meeting.turns.length} 条</Badge>
+						) : null}
 					</LayerCard.Header>
 					<LayerCard.Body className="flex flex-col md:min-h-0 md:flex-1">
 						<TranscriptList
 							turns={meeting.turns}
+							speakerOrderMap={speakerOrderMap}
 							recentCommittedTurnIds={recentCommittedTurnIds}
 							translate={translate}
 							focus={aiStatus.focusId ?? null}
@@ -338,10 +330,6 @@ export function LiveView({
 				<LayerCard className="md:min-h-0">
 					<LayerCard.Header divided className="h-14 shrink-0 py-0">
 						<LayerCard.Title title="workspace.md · AI 单写者">Live Workspace</LayerCard.Title>
-						<Badge tone={aiStatus.busy ? 'info' : 'neutral'}>
-							{aiStatus.busy ? <Spinner size="sm" /> : <Sparkles className="size-basalt-icon-sm" />}
-							{aiStatus.busy ? aiStatus.label : paused ? '已暂停整理' : aiStatus.label || '监听中'}
-						</Badge>
 					</LayerCard.Header>
 					<LayerCard.Body
 						className="md:min-h-0 md:flex-1 md:overflow-y-auto"
@@ -496,32 +484,215 @@ export function LiveView({
 	)
 }
 
+function agentCapsuleIcon(key: LiveStageModelChip['key']) {
+	switch (key) {
+		case 'stt':
+			return Mic
+		case 'diarization':
+			return Users
+		case 'audio_jev':
+			return AudioLines
+		case 'jev':
+			return Scissors
+		case 'workspace':
+			return Sparkles
+		case 'translation':
+			return Languages
+	}
+}
+
+function agentBadgeTone(
+	state: LiveStageModelChip['state'],
+): 'info' | 'success' | 'warning' | 'danger' | 'neutral' {
+	switch (state) {
+		case 'busy':
+			return 'info'
+		case 'ok':
+			return 'success'
+		case 'wait':
+			return 'warning'
+		case 'error':
+			return 'danger'
+		default:
+			return 'neutral'
+	}
+}
+
+function telemetryStatusMeta(
+	status: AiTelemetryStatus,
+	kind: LiveStageModelChip['telemetryKind'],
+): { tone: 'info' | 'success' | 'warning' | 'danger' | 'neutral'; label: string } {
+	switch (status) {
+		case 'running':
+			return { tone: 'info', label: '进行中' }
+		case 'wait':
+			return { tone: 'warning', label: '暂不分段' }
+		case 'split':
+			return { tone: 'success', label: '确认分段' }
+		case 'fallback':
+			return kind === 'audio_jev'
+				? { tone: 'danger', label: '冲突预警' }
+				: { tone: 'danger', label: '兜底分段' }
+		case 'error':
+			return { tone: 'danger', label: '异常' }
+		default:
+			return { tone: 'success', label: '完成' }
+	}
+}
+
+function formatEntryClock(iso: string): string {
+	const d = new Date(iso)
+	if (Number.isNaN(d.getTime())) return ''
+	return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
+}
+
+function AgentStatusCapsule({
+	chip,
+	telemetry,
+}: {
+	chip: LiveStageModelChip
+	telemetry: readonly AiTelemetryEntry[]
+}) {
+	const Icon = agentCapsuleIcon(chip.key)
+	const recentEntries = useMemo(
+		() => telemetry.filter((e) => e.kind === chip.telemetryKind).slice(0, 6),
+		[telemetry, chip.telemetryKind],
+	)
+
+	return (
+		<Popover>
+			<PopoverTrigger asChild>
+				<button
+					type="button"
+					data-testid={`agent-capsule-${chip.key}`}
+					aria-label={`${chip.title} · ${chip.statusText}`}
+					title={`${chip.title} · ${chip.statusText}`}
+					className={`roso-agent-capsule is-${chip.state}`}
+				>
+					<span className={`roso-agent-orb is-${chip.state}`} aria-hidden="true" />
+					<span className="roso-agent-label">{chip.label}</span>
+				</button>
+			</PopoverTrigger>
+			<PopoverContent side="bottom" align="center" sideOffset={8} className="w-[320px] p-0">
+				<div className="space-y-basalt-space-md p-basalt-space-lg">
+					<div className="flex items-start justify-between gap-basalt-space-sm">
+						<div className="min-w-0">
+							<div className="flex items-center gap-1.5">
+								<Icon className="size-3.5 shrink-0 text-basalt-primary" />
+								<Text size="sm" className="truncate font-semibold">
+									{chip.title}
+								</Text>
+							</div>
+							{chip.detail ? (
+								<Text size="xs" tone="muted" className="mt-0.5 truncate">
+									{chip.detail}
+								</Text>
+							) : null}
+						</div>
+						<Badge tone={agentBadgeTone(chip.state)} dot className="shrink-0">
+							{chip.state === 'busy' ? <Spinner size="sm" /> : null}
+							{chip.statusText}
+						</Badge>
+					</div>
+
+					<div className="grid grid-cols-2 gap-basalt-space-sm">
+						<div className="roso-monitor-subcard">
+							<div className="text-[11px] text-basalt-muted-foreground">底层模型</div>
+							<div
+								className="mt-0.5 truncate font-basalt-mono text-basalt-xs font-medium text-basalt-foreground"
+								title={chip.model}
+							>
+								{chip.model}
+							</div>
+						</div>
+						<div className="roso-monitor-subcard">
+							<div className="text-[11px] text-basalt-muted-foreground">运行参数</div>
+							<div className="mt-0.5 truncate font-basalt-mono text-basalt-xs font-medium text-basalt-foreground">
+								{chip.meta || chip.statusText}
+							</div>
+						</div>
+					</div>
+
+					<Separator />
+
+					<div className="space-y-1.5">
+						<Text size="xs" tone="muted" className="font-medium">
+							近期执行记录
+						</Text>
+						{recentEntries.length === 0 ? (
+							<div className="rounded-basalt-md border border-dashed border-basalt-border/80 px-3 py-4 text-center text-basalt-xs text-basalt-muted-foreground">
+								暂无调用记录，检测到语音或周期触发后实时更新。
+							</div>
+						) : (
+							<div className="max-h-48 space-y-1.5 overflow-y-auto pr-0.5">
+								{recentEntries.map((entry) => {
+									const badge = telemetryStatusMeta(entry.status, chip.telemetryKind)
+									return (
+										<div key={entry.id} className="roso-monitor-row">
+											<div className="flex items-center justify-between gap-2">
+												<span className="truncate text-basalt-xs font-medium text-basalt-foreground">
+													{entry.label}
+												</span>
+												<Badge tone={badge.tone} className="shrink-0">
+													{entry.status === 'running' ? <Spinner size="sm" /> : null}
+													{badge.label}
+												</Badge>
+											</div>
+											<div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-basalt-muted-foreground">
+												<span className="min-w-0 truncate">{entry.detail || entry.model}</span>
+												<span className="shrink-0 font-basalt-mono tabular-nums">
+													{typeof entry.latencyMs === 'number' ? `${entry.latencyMs}ms · ` : ''}
+													{formatEntryClock(entry.at)}
+												</span>
+											</div>
+										</div>
+									)
+								})}
+							</div>
+						)}
+					</div>
+				</div>
+			</PopoverContent>
+		</Popover>
+	)
+}
+
 function LiveCaptionStage({
 	interimTurns,
 	interimChunksByTrack,
 	interimHypothesisChunksByTrack,
+	speakerOrderMap,
+	mode,
+	liveSec,
 	paused,
 	translate,
 	targetLang,
 	stageModels,
+	telemetry,
 	onUpdateTranslation,
 }: {
 	interimTurns: TranscriptTurn[]
 	interimChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
 	interimHypothesisChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
+	speakerOrderMap: ReadonlyMap<string, number>
+	mode: RecordingMode
+	liveSec: number
 	paused: boolean
 	translate: boolean
 	targetLang: TranslationSettings['targetLang']
 	stageModels: LiveStageModelsSummary
+	telemetry: readonly AiTelemetryEntry[]
 	onUpdateTranslation: (patch: Partial<TranslationSettings>) => void
 }) {
 	const viewportRef = useRef<HTMLDivElement>(null)
 	const streaming = !paused && interimTurns.length > 0
 	const primaryInterim = interimTurns[interimTurns.length - 1] ?? null
-	const chips = [
+	const capsules: LiveStageModelChip[] = [
 		stageModels.stt,
 		...(stageModels.diarization ? [stageModels.diarization] : []),
+		...(stageModels.audioJev ? [stageModels.audioJev] : []),
 		stageModels.jev,
+		stageModels.workspace,
 		...(translate ? [stageModels.translation] : []),
 	]
 
@@ -571,39 +742,28 @@ function LiveCaptionStage({
 		>
 			<div className="roso-stage-bar">
 				<div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
-					<span className={`roso-stage-onair ${streaming ? 'on' : paused ? 'paused' : ''}`}>
-						<span className="roso-stage-onair-dot" aria-hidden="true" />
-						{paused ? 'PAUSED' : streaming ? 'ON AIR' : 'LIVE'}
+					<span className={`roso-stage-rec ${paused ? 'paused' : ''}`}>
+						<span className="roso-rec-dot" aria-hidden="true" />
+						<span>{paused ? '已暂停' : '录制中'}</span>
+						<span className="roso-stage-rec-sep" aria-hidden="true" />
+						<span className="font-basalt-mono tabular-nums text-basalt-foreground">
+							{formatDurationClock(liveSec)}
+						</span>
 					</span>
 					{primaryInterim ? (
 						<div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
 							<span
-								className={`roso-speaker shrink-0 whitespace-nowrap ${speakerTone(primaryInterim.track, primaryInterim.speaker)}`}
+								className={`roso-speaker shrink-0 whitespace-nowrap ${speakerTone(primaryInterim.track, primaryInterim.speaker, speakerOrderMap)}`}
 							>
 								{primaryInterim.speaker}
 							</span>
-							<span className="shrink-0 whitespace-nowrap font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
-								{primaryInterim.at}
-							</span>
 						</div>
-					) : (
-						<span className="shrink-0 whitespace-nowrap text-[11px] text-basalt-muted-foreground">
-							{paused ? '推流已挂起' : '双轨监听就绪'}
-						</span>
-					)}
+					) : null}
 				</div>
 
-				<div className="roso-model-strip">
-					{chips.map((chip) => (
-						<span
-							key={chip.key}
-							className={`roso-model-chip is-${chip.state}`}
-							title={`${chip.label}: ${chip.model}${chip.detail ? ` · ${chip.detail}` : ''}`}
-						>
-							<span className={`roso-model-led is-${chip.state}`} aria-hidden="true" />
-							<span className="roso-model-key">{chip.label}</span>
-							<span className="roso-model-name font-basalt-mono">{chip.model}</span>
-						</span>
+				<div className="roso-agent-strip">
+					{capsules.map((chip) => (
+						<AgentStatusCapsule key={chip.key} chip={chip} telemetry={telemetry} />
 					))}
 				</div>
 
@@ -661,7 +821,11 @@ function LiveCaptionStage({
 						<span className="truncate">
 							{paused
 								? '已暂停 · 音频推流已挂起，继续后追加到同一 WAV'
-								: '正在监听双轨语音，开口后实时字幕将在此流式呈现…'}
+								: mode === 'remote'
+									? '正在监听系统扬声器，声音输入后实时字幕将在此流式呈现…'
+									: mode === 'mic'
+										? '正在监听麦克风，开口后实时字幕将在此流式呈现…'
+										: '正在监听双轨语音，开口后实时字幕将在此流式呈现…'}
 						</span>
 					</div>
 				) : interimTurns.length === 1 ? (
@@ -674,7 +838,7 @@ function LiveCaptionStage({
 						{interimTurns.map((interim) => (
 							<p key={interim.id} className="roso-stage-line">
 								<span
-									className={`roso-speaker mr-1.5 ${speakerTone(interim.track, interim.speaker)}`}
+									className={`roso-speaker mr-1.5 ${speakerTone(interim.track, interim.speaker, speakerOrderMap)}`}
 								>
 									{interim.speaker}
 								</span>
@@ -693,6 +857,7 @@ function LiveCaptionStage({
 
 function TranscriptList({
 	turns,
+	speakerOrderMap,
 	recentCommittedTurnIds,
 	translate,
 	focus,
@@ -701,6 +866,7 @@ function TranscriptList({
 	onQuickNote,
 }: {
 	turns: TranscriptTurn[]
+	speakerOrderMap: ReadonlyMap<string, number>
 	recentCommittedTurnIds: string[]
 	translate: boolean
 	focus: string | null
@@ -780,7 +946,7 @@ function TranscriptList({
 				) : null}
 
 				{turns.map((turn) => {
-					const tone = speakerTone(turn.track, turn.speaker)
+					const tone = speakerTone(turn.track, turn.speaker, speakerOrderMap)
 					const paragraphs = turn.text.split(/\n{2,}/)
 					return (
 						<article

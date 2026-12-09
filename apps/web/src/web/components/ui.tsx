@@ -22,6 +22,7 @@ import { useEffect, useRef, useState } from 'react'
 import type {
 	AudioTrack,
 	MeetingSeries,
+	RecordingMode,
 	TurnEmotion,
 	TurnParalinguistics,
 	WorkspaceTag,
@@ -193,13 +194,57 @@ export function TagPicker({
 	)
 }
 
-export function speakerTone(track: AudioTrack, speaker: string): 'me' | 'remote-a' | 'remote-b' {
-	if (track === 'mic') return 'me'
-	const match = speaker.match(/-(\d+)/)
-	if (match?.[1]) {
-		return Number.parseInt(match[1], 10) % 2 === 0 ? 'remote-b' : 'remote-a'
+export const CANDY_SPEAKER_COUNT = 12
+
+export function normalizeSpeakerKey(speaker: string): string {
+	return speaker.replace(/\s*\([^)]*\)\s*$/, '').trim() || speaker.trim()
+}
+
+export function buildSpeakerOrderMap(
+	turns: ReadonlyArray<{ track: AudioTrack; speaker: string }>,
+): Map<string, number> {
+	const map = new Map<string, number>()
+	for (const turn of turns) {
+		if (turn.track !== 'remote') continue
+		const key = normalizeSpeakerKey(turn.speaker)
+		if (key && !map.has(key)) {
+			map.set(key, map.size)
+		}
 	}
-	return speaker.includes('2') ? 'remote-b' : 'remote-a'
+	return map
+}
+
+export function speakerTone(
+	track: AudioTrack,
+	speaker: string,
+	orderMap?: ReadonlyMap<string, number>,
+): string {
+	if (track === 'mic') return 'me'
+	const key = normalizeSpeakerKey(speaker)
+	if (orderMap?.has(key)) {
+		const idx = orderMap.get(key) ?? 0
+		return `remote-${(idx % CANDY_SPEAKER_COUNT) + 1}`
+	}
+	const match = key.match(/-(\d+)$/)
+	if (match?.[1]) {
+		const num = Number.parseInt(match[1], 10)
+		if (num >= 1) {
+			return `remote-${((num - 1) % CANDY_SPEAKER_COUNT) + 1}`
+		}
+	}
+	return 'remote-1'
+}
+
+export function recordingModeShortLabel(mode: RecordingMode): string {
+	if (mode === 'dual') return 'Mix'
+	if (mode === 'mic') return 'Mic'
+	return 'Speaker'
+}
+
+export function recordingModeLabel(mode: RecordingMode): string {
+	if (mode === 'dual') return 'Mix 双轨'
+	if (mode === 'mic') return 'Mic 麦克风'
+	return 'Speaker 扬声器'
 }
 
 const EMOTION_BADGE_META: Record<

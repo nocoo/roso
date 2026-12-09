@@ -815,7 +815,149 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(diarReady.diarization?.model, 'Nemotron-3-Diarization-8bit')
 		assert.equal(diarReady.diarization?.state, 'ok')
-		assert.equal(diarReady.diarization?.detail, '102 MB VRAM')
+		assert.equal(diarReady.diarization?.meta, '102 MB VRAM')
+		assert.equal(diarReady.workspace.label, '整理')
+		assert.equal(diarReady.workspace.state, 'ok')
+
+		const audioJevStates = deriveLiveStageModels({
+			settings: enabledSettings,
+			audioIntelHealth: {
+				...reachableHealth,
+				audioJev: { ...reachableHealth.audioJev, ready: true, loaded: true, vramMb: 20_480 },
+			},
+			telemetry: [
+				{
+					id: 'aj-warn',
+					at: '2026-12-09T01:12:00.000Z',
+					kind: 'audio_jev',
+					status: 'fallback',
+					label: '语气冲突预警',
+					detail: '远端-1 · 急躁 88%',
+				},
+			],
+			aiStatus: { busy: true, label: '正在梳理…', countdown: 0 },
+			paused: false,
+			interimActive: false,
+			audioActive: false,
+			remoteAudioActive: false,
+			translateEnabled: false,
+		})
+		assert.equal(audioJevStates.audioJev?.label, '语调')
+		assert.equal(audioJevStates.audioJev?.state, 'wait')
+		assert.equal(audioJevStates.audioJev?.meta, '20.0 GB VRAM')
+		assert.equal(audioJevStates.workspace.state, 'busy')
+		assert.equal(audioJevStates.workspace.statusText, '正在梳理…')
+
+		const audioJevRunningAndCountdown = deriveLiveStageModels({
+			settings: {
+				...enabledSettings,
+				audioIntel: { ...enabledSettings.audioIntel, profile: 'lite' },
+			},
+			audioIntelHealth: {
+				...reachableHealth,
+				profile: 'lite',
+				audioJev: { ...reachableHealth.audioJev, ready: true, loaded: false, vramMb: 0 },
+			},
+			telemetry: [
+				{
+					id: 'aj-run',
+					at: '2026-12-09T01:13:00.000Z',
+					kind: 'audio_jev',
+					status: 'running',
+					label: 'Audio-Jev 语调分析…',
+				},
+				{
+					id: 'stt-ok',
+					at: '2026-12-09T01:13:01.000Z',
+					kind: 'stt',
+					status: 'ok',
+					label: 'STT 流已连接',
+				},
+				{
+					id: 'diar-ok',
+					at: '2026-12-09T01:13:02.000Z',
+					kind: 'diarization',
+					status: 'ok',
+					label: 'Nemotron 分离已连接',
+				},
+				{
+					id: 'jev-ok',
+					at: '2026-12-09T01:13:03.000Z',
+					kind: 'jev',
+					status: 'split',
+					label: 'Jev 确认分段',
+				},
+				{
+					id: 'ws-ok',
+					at: '2026-12-09T01:13:04.000Z',
+					kind: 'workspace',
+					status: 'ok',
+					label: '增量整理完成',
+				},
+				{
+					id: 'tr-err',
+					at: '2026-12-09T01:13:05.000Z',
+					kind: 'translation',
+					status: 'error',
+					label: '翻译失败',
+				},
+			],
+			aiStatus: { busy: false, label: '监听中', countdown: 42 },
+			paused: false,
+			interimActive: false,
+			audioActive: false,
+			remoteAudioActive: false,
+			translateEnabled: true,
+		})
+		assert.equal(audioJevRunningAndCountdown.audioJev?.state, 'busy')
+		assert.equal(audioJevRunningAndCountdown.audioJev?.meta, '档位 lite')
+		assert.equal(audioJevRunningAndCountdown.workspace.statusText, '监听中 · 42s')
+		assert.equal(audioJevRunningAndCountdown.translation.state, 'error')
+
+		const audioJevErrorAndWsError = deriveLiveStageModels({
+			settings: enabledSettings,
+			audioIntelHealth: {
+				...reachableHealth,
+				audioJev: { ...reachableHealth.audioJev, ready: true, loaded: true, vramMb: 512 },
+			},
+			telemetry: [
+				{
+					id: 'aj-err',
+					at: '2026-12-09T01:14:00.000Z',
+					kind: 'audio_jev',
+					status: 'error',
+					label: 'Audio-Jev 失败',
+					detail: 'GPU busy',
+				},
+				{
+					id: 'ws-err',
+					at: '2026-12-09T01:14:01.000Z',
+					kind: 'workspace',
+					status: 'error',
+					label: '整理失败',
+				},
+			],
+			paused: false,
+			interimActive: false,
+			audioActive: false,
+			translateEnabled: false,
+		})
+		assert.equal(audioJevErrorAndWsError.audioJev?.state, 'error')
+		assert.equal(audioJevErrorAndWsError.audioJev?.meta, '已加载')
+		assert.equal(audioJevErrorAndWsError.workspace.state, 'error')
+
+		const allPaused = deriveLiveStageModels({
+			settings: enabledSettings,
+			audioIntelHealth: reachableHealth,
+			telemetry: [],
+			paused: true,
+			interimActive: false,
+			audioActive: false,
+			translateEnabled: false,
+		})
+		assert.equal(allPaused.audioJev?.state, 'idle')
+		assert.equal(allPaused.workspace.state, 'idle')
+		assert.equal(allPaused.workspace.statusText, '已暂停整理')
 
 		const diarBusy = deriveLiveStageModels({
 			settings: enabledSettings,

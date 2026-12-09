@@ -19,9 +19,13 @@ import {
 	Cpu,
 	FileText,
 	Languages,
+	Mic,
+	MicOff,
 	Scissors,
 	Sparkles,
 	Users,
+	Volume2,
+	VolumeX,
 } from '@nocoo/basalt/icons'
 import { useMemo, useState } from 'react'
 import type {
@@ -31,9 +35,11 @@ import type {
 	AudioIntelHealth,
 	MeetingSummary,
 	PublicAppSettings,
+	RecordingMode,
 	SubsystemHealth,
 } from '../../shared/types.ts'
 import { type MeetingSessionState, summarizeSystemMonitor } from '../viewmodels/sessionState.ts'
+import { AudioLevelMeter, recordingModeShortLabel } from './ui.tsx'
 
 type FilterKind = 'all' | AiTelemetryKind
 
@@ -450,5 +456,158 @@ export function SystemMonitorPanel({
 				</div>
 			</PopoverContent>
 		</Popover>
+	)
+}
+
+const CAPTURE_MODES: ReadonlyArray<{ value: RecordingMode; label: string; title: string }> = [
+	{ value: 'mic', label: 'Mic', title: '仅采集麦克风' },
+	{ value: 'dual', label: 'Mix', title: '同时采集麦克风与扬声器' },
+	{ value: 'remote', label: 'Speaker', title: '仅采集系统扬声器' },
+]
+
+export function AudioCaptureDock({
+	collapsed,
+	mode,
+	paused,
+	audioLevels,
+	switching = false,
+	onChangeMode,
+}: {
+	collapsed: boolean
+	mode: RecordingMode
+	paused: boolean
+	audioLevels: { mic: number; remote: number }
+	switching?: boolean
+	onChangeMode: (next: RecordingMode) => void
+}) {
+	const micOn = mode === 'dual' || mode === 'mic'
+	const speakerOn = mode === 'dual' || mode === 'remote'
+
+	const toggleMic = () => {
+		if (switching) return
+		if (mode === 'dual') onChangeMode('remote')
+		else onChangeMode('dual')
+	}
+
+	const toggleSpeaker = () => {
+		if (switching) return
+		if (mode === 'dual') onChangeMode('mic')
+		else onChangeMode('dual')
+	}
+
+	const cycleMode = () => {
+		if (switching) return
+		const next: RecordingMode = mode === 'dual' ? 'mic' : mode === 'mic' ? 'remote' : 'dual'
+		onChangeMode(next)
+	}
+
+	if (collapsed) {
+		return (
+			<Tooltip delayDuration={0}>
+				<TooltipTrigger asChild>
+					<button
+						type="button"
+						disabled={switching}
+						aria-label={`收音模式 ${recordingModeShortLabel(mode)}，点击切换`}
+						data-testid="audio-capture-dock-collapsed"
+						onClick={cycleMode}
+						className="relative flex size-10 items-center justify-center rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/45 text-basalt-foreground transition-colors hover:bg-basalt-accent"
+					>
+						{mode === 'remote' ? (
+							<Volume2 className="size-4 text-basalt-primary" />
+						) : (
+							<Mic className="size-4 text-basalt-primary" />
+						)}
+						<span
+							aria-hidden="true"
+							className={`roso-monitor-led roso-monitor-led-float ${paused ? 'idle' : 'busy'}`}
+						/>
+					</button>
+				</TooltipTrigger>
+				<TooltipContent side="right">
+					收音：{recordingModeShortLabel(mode)}（点击切换 Mic / Mix / Speaker）
+				</TooltipContent>
+			</Tooltip>
+		)
+	}
+
+	return (
+		<section
+			className={`roso-capture-dock ${paused ? 'is-paused' : ''}`}
+			data-testid="audio-capture-dock"
+			aria-label="收音通道控制"
+		>
+			<div className="roso-capture-channels">
+				<button
+					type="button"
+					disabled={switching}
+					aria-pressed={micOn}
+					aria-label="切换麦克风通道"
+					title={micOn ? '点击关闭麦克风，切至仅 Speaker' : '点击开启麦克风，切至 Mix'}
+					className={`roso-capture-ch ${micOn ? 'is-on' : 'is-off'}`}
+					onClick={toggleMic}
+				>
+					{micOn ? (
+						<Mic className="size-3.5 shrink-0 text-basalt-primary" />
+					) : (
+						<MicOff className="size-3.5 shrink-0 text-basalt-muted-foreground" />
+					)}
+					<span className="font-basalt-mono text-[11px] font-medium">Mic</span>
+					<span className="ml-auto">
+						<AudioLevelMeter
+							active={!paused && micOn && audioLevels.mic >= 0}
+							bars={4}
+							label="麦克风电平"
+						/>
+					</span>
+				</button>
+
+				<button
+					type="button"
+					disabled={switching}
+					aria-pressed={speakerOn}
+					aria-label="切换扬声器通道"
+					title={speakerOn ? '点击关闭扬声器，切至仅 Mic' : '点击开启扬声器，切至 Mix'}
+					className={`roso-capture-ch ${speakerOn ? 'is-on' : 'is-off'}`}
+					onClick={toggleSpeaker}
+				>
+					{speakerOn ? (
+						<Volume2 className="size-3.5 shrink-0 text-basalt-primary" />
+					) : (
+						<VolumeX className="size-3.5 shrink-0 text-basalt-muted-foreground" />
+					)}
+					<span className="font-basalt-mono text-[11px] font-medium">Spk</span>
+					<span className="ml-auto">
+						<AudioLevelMeter
+							active={!paused && speakerOn && audioLevels.remote >= 0}
+							bars={4}
+							label="系统音频电平"
+						/>
+					</span>
+				</button>
+			</div>
+
+			<div className="roso-capture-modes">
+				{CAPTURE_MODES.map((item) => {
+					const active = mode === item.value
+					return (
+						<button
+							key={item.value}
+							type="button"
+							disabled={switching}
+							aria-pressed={active}
+							title={item.title}
+							data-testid={`capture-mode-${item.value}`}
+							className={`roso-capture-mode-btn font-basalt-mono ${active ? 'is-active' : ''}`}
+							onClick={() => {
+								if (!active) onChangeMode(item.value)
+							}}
+						>
+							{item.label}
+						</button>
+					)
+				})}
+			</div>
+		</section>
 	)
 }

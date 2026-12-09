@@ -52,14 +52,33 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		await expect(page.getByText('核心版本评审 v2').first()).toBeVisible()
 		await expect(page.getByText('版本例会系列').first()).toBeVisible()
 
-		// Create follow-up mic-only meeting linked to parent
+		// Create follow-up mic-only meeting linked to parent, then toggle live capture mode in bottom-left dock
 		await page.getByRole('button', { name: '新建关联会议' }).click()
 		await page.getByLabel('标题', { exact: true }).fill('后续跟进会')
-		await page.getByRole('radio', { name: '纯麦' }).click()
+		await page.getByRole('radio', { name: 'Mic' }).click()
 		await page.getByRole('button', { name: '开始录制' }).click()
-		await expect(page.getByText('关联 核心版本评审 v2 · 纯麦录制')).toBeVisible()
-		await expect(page.getByLabel('麦克风电平')).toBeVisible()
-		await expect(page.getByLabel('系统音频电平')).toBeHidden()
+		await expect(page.getByText('关联 核心版本评审 v2 · Mic 麦克风')).toBeVisible()
+		const captureDock = page.getByTestId('audio-capture-dock')
+		await expect(captureDock).toBeVisible()
+		await expect(captureDock.getByTestId('capture-mode-mic')).toHaveAttribute(
+			'aria-pressed',
+			'true',
+		)
+		await expect(captureDock.getByLabel('麦克风电平')).toBeVisible()
+
+		// Toggle live to Speaker and Mix right from the bottom-left dock
+		await captureDock.getByTestId('capture-mode-remote').click()
+		await expect(captureDock.getByTestId('capture-mode-remote')).toHaveAttribute(
+			'aria-pressed',
+			'true',
+		)
+		await expect(page.getByText('关联 核心版本评审 v2 · Speaker 扬声器')).toBeVisible()
+		await captureDock.getByTestId('capture-mode-dual').click()
+		await expect(captureDock.getByTestId('capture-mode-dual')).toHaveAttribute(
+			'aria-pressed',
+			'true',
+		)
+		await expect(page.getByText('关联 核心版本评审 v2 · Mix 双轨')).toBeVisible()
 
 		// End follow-up cleanly
 		await page.getByRole('button', { name: '结束', exact: true }).click()

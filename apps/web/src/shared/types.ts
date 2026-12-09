@@ -1,6 +1,6 @@
 export type AudioTrack = 'mic' | 'remote'
 
-export type RecordingMode = 'dual' | 'mic'
+export type RecordingMode = 'dual' | 'mic' | 'remote'
 
 export type MeetingScene =
 	| '技术评审'

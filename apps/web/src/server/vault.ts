@@ -703,6 +703,7 @@ export class WorkspaceVault {
 		id: string,
 		patch: {
 			status?: MeetingStatus
+			mode?: RecordingMode
 			durationSec?: number
 			translation?: TranslationSettings
 			languages?: string
@@ -711,6 +712,7 @@ export class WorkspaceVault {
 		const detail = this.getMeeting(id)
 		if (!detail) return null
 		const status = patch.status ?? detail.status
+		const mode = patch.mode ?? detail.mode
 		const durationSec = patch.durationSec ?? detail.durationSec
 		const translation = patch.translation ?? detail.translation
 		const languages = patch.languages ?? detail.languages
@@ -719,10 +721,10 @@ export class WorkspaceVault {
 		this.db
 			.prepare(
 				`UPDATE meetings
-				 SET status = ?, duration_sec = ?, translation_json = ?, languages = ?, updated_at = ?
+				 SET status = ?, mode = ?, duration_sec = ?, translation_json = ?, languages = ?, updated_at = ?
 				 WHERE id = ?`,
 			)
-			.run(status, durationSec, JSON.stringify(translation), languages, updatedAt, id)
+			.run(status, mode, durationSec, JSON.stringify(translation), languages, updatedAt, id)
 
 		const updated = this.getMeeting(id)
 		if (updated) {
