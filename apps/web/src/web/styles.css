@@ -953,6 +953,20 @@ body::before {
 	overflow-y: auto;
 	scrollbar-width: none;
 	padding: 0.5rem 0.875rem;
+	background: repeating-linear-gradient(
+		to bottom,
+		transparent 0 2px,
+		hsl(var(--basalt-foreground) / 0.028) 2px 3px
+	);
+}
+
+.dark .roso-stage-viewport,
+[data-mode="dark"] .roso-stage-viewport {
+	background: repeating-linear-gradient(
+		to bottom,
+		transparent 0 2px,
+		hsl(var(--basalt-foreground) / 0.065) 2px 3px
+	);
 }
 
 .roso-stage-viewport::-webkit-scrollbar {
