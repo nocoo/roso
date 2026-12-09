@@ -950,9 +950,11 @@ body::before {
 	z-index: 1;
 	flex: 1;
 	min-height: 0;
-	overflow-y: auto;
-	scrollbar-width: none;
-	padding: 0.5rem 0.875rem;
+	display: grid;
+	grid-template-columns: 8.125rem minmax(0, 1fr);
+	align-items: stretch;
+	gap: 0.625rem;
+	overflow: hidden;
 	background: repeating-linear-gradient(
 		to bottom,
 		transparent 0 2px,
@@ -969,32 +971,40 @@ body::before {
 	);
 }
 
-.roso-stage-viewport::-webkit-scrollbar {
+.roso-stage-speaker-rail {
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	align-items: flex-start;
+	gap: 0.25rem;
+	min-width: 0;
+	overflow: hidden;
+	padding: 0.5rem 0 0.5rem 0.875rem;
+}
+
+.roso-stage-text-scroll {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+	min-height: 0;
+	height: 100%;
+	overflow-y: auto;
+	scrollbar-width: none;
+	padding: 0.5rem 0.875rem 0.5rem 0;
+}
+
+.roso-stage-text-scroll::-webkit-scrollbar {
 	display: none;
+}
+
+.roso-stage-text-body {
+	margin-block: auto;
 }
 
 .roso-stage-dual {
 	display: flex;
 	flex-direction: column;
 	gap: 0.3125rem;
-}
-
-.roso-stage-row {
-	display: grid;
-	grid-template-columns: 7.25rem minmax(0, 1fr);
-	align-items: baseline;
-	gap: 0.625rem;
-}
-
-.roso-stage-row.is-idle {
-	height: 100%;
-	align-items: center;
-}
-
-.roso-stage-speaker-slot {
-	display: flex;
-	align-items: center;
-	min-width: 0;
 }
 
 .roso-stage-speaker-pill {

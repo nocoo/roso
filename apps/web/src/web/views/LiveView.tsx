@@ -791,19 +791,32 @@ function LiveCaptionStage({
 						</button>
 					</div>
 
-					<div ref={viewportRef} className="roso-stage-viewport">
-						{interimTurns.length === 0 ? (
-							<div className="roso-stage-row is-idle">
-								<span className="roso-stage-speaker-slot">
-									<span className="roso-stage-speaker-idle">
-										<span
-											className={`roso-monitor-dot ${paused ? 'idle' : 'ok'}`}
-											aria-hidden="true"
-										/>
-										{paused ? '挂起' : '待命'}
-									</span>
+					<div className="roso-stage-viewport">
+						<div className="roso-stage-speaker-rail" data-testid="stage-speaker-rail">
+							{interimTurns.length === 0 ? (
+								<span className="roso-stage-speaker-idle">
+									<span
+										className={`roso-monitor-dot ${paused ? 'idle' : 'ok'}`}
+										aria-hidden="true"
+									/>
+									{paused ? '挂起' : '待命'}
 								</span>
-								<span className="truncate text-basalt-xs text-basalt-muted-foreground">
+							) : (
+								interimTurns.map((interim) => (
+									<span
+										key={interim.id}
+										title={interim.speaker}
+										className={`roso-speaker roso-stage-speaker-pill ${speakerTone(interim.track, interim.speaker, speakerOrderMap)}`}
+									>
+										<span className="truncate">{interim.speaker}</span>
+									</span>
+								))
+							)}
+						</div>
+
+						<div ref={viewportRef} className="roso-stage-text-scroll">
+							{interimTurns.length === 0 ? (
+								<span className="roso-stage-text-body truncate text-basalt-xs text-basalt-muted-foreground">
 									{paused
 										? '已暂停 · 音频推流已挂起，继续后追加到同一 WAV'
 										: mode === 'remote'
@@ -812,29 +825,19 @@ function LiveCaptionStage({
 												? '正在监听麦克风，开口后实时字幕将在此流式呈现…'
 												: '正在监听双轨语音，开口后实时字幕将在此流式呈现…'}
 								</span>
-							</div>
-						) : (
-							<div className="roso-stage-dual">
-								{interimTurns.map((interim) => (
-									<div key={interim.id} className="roso-stage-row">
-										<span className="roso-stage-speaker-slot">
-											<span
-												title={interim.speaker}
-												className={`roso-speaker roso-stage-speaker-pill ${speakerTone(interim.track, interim.speaker, speakerOrderMap)}`}
-											>
-												<span className="truncate">{interim.speaker}</span>
-											</span>
-										</span>
-										<p className="roso-stage-line">
+							) : (
+								<div className="roso-stage-text-body roso-stage-dual">
+									{interimTurns.map((interim) => (
+										<p key={interim.id} className="roso-stage-line">
 											{renderUtterance(interim)}
 											{interim.id === primaryInterim?.id ? (
 												<span className="roso-caret" aria-hidden="true" />
 											) : null}
 										</p>
-									</div>
-								))}
-							</div>
-						)}
+									))}
+								</div>
+							)}
+						</div>
 					</div>
 				</div>
 			</section>

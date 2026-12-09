@@ -54,6 +54,11 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await expect(stage).toBeVisible()
 		await expect(stage.locator('.roso-stage-ring')).toBeAttached()
 		await expect(stage.locator('.roso-stage-glow')).toBeAttached()
+		await expect(stage.getByTestId('stage-speaker-rail')).toBeVisible()
+		const railOverflowY = await stage
+			.getByTestId('stage-speaker-rail')
+			.evaluate((el) => getComputedStyle(el).overflowY)
+		expect(railOverflowY).toBe('hidden')
 		await expect(stage).toContainText('录制中')
 		await expect(stage).toContainText('转录')
 		await expect(stage).toContainText('分段')
