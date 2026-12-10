@@ -38,6 +38,7 @@ import {
 import { AppMain, AppShell, AppSkipLink } from '@nocoo/basalt/components/app-shell'
 import {
 	Clapperboard,
+	Globe,
 	Library,
 	Moon,
 	Radio,
@@ -250,9 +251,7 @@ export function App() {
 			: (vm.state.meetings.find((m) => m.status === 'live' || m.status === 'paused') ?? null)
 	const isLive = liveMeeting !== null
 	const [switchingMode, setSwitchingMode] = useState(false)
-	const workspaceLabel = vm.state.settings?.workspaceRootDir
-		? `${t('工作区', 'Workspace')} · ${vm.state.settings.workspaceRootDir.split('/').slice(-2).join('/')}`
-		: t('工作区 · 本地目录', 'Workspace · Local')
+	const workspaceLabel = t('工作区', 'Workspace')
 
 	const selectNav = (tab: AppViewTab) => {
 		vm.setView(tab)
@@ -450,9 +449,7 @@ export function App() {
 									}
 									onClick={toggleLocale}
 								>
-									<span className="font-basalt-mono text-basalt-xs font-semibold leading-none">
-										{locale === 'zh' ? 'EN' : '中'}
-									</span>
+									<Globe />
 								</HeaderAction>
 								<ThemeToggle
 									aria-label={t('切换主题', 'Toggle theme')}
@@ -697,9 +694,7 @@ export function App() {
 								setSearchOpen(false)
 							}}
 						>
-							<span className="inline-flex size-basalt-icon-lg shrink-0 items-center justify-center font-basalt-mono text-basalt-xs font-semibold text-basalt-muted-foreground">
-								{locale === 'zh' ? 'EN' : '中'}
-							</span>
+							<Globe className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
 							<span>
 								{locale === 'zh' ? 'Switch UI & AI to English' : '切换界面与 AI 输出为中文'}
 							</span>
