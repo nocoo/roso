@@ -151,9 +151,9 @@ export function SettingsView({
 	const [editingSttKey, setEditingSttKey] = useState(false)
 	const [sttApiKeyDraft, setSttApiKeyDraft] = useState('')
 	const [streamingModel, setStreamingModel] = useState(
-		settings?.stt.streamingModel ?? 'gemini-3.5-transcribe-live',
+		settings?.stt.streamingModel ?? 'gemini-transcribe-live-1',
 	)
-	const [batchModel, setBatchModel] = useState(settings?.stt.batchModel ?? 'gemini-3.5-transcribe')
+	const [batchModel, setBatchModel] = useState(settings?.stt.batchModel ?? 'gemini-transcribe-1')
 	const [maiHost, setMaiHost] = useState(settings?.stt.maiHost ?? '')
 	const [azureTenantId, setAzureTenantId] = useState(settings?.stt.azureTenantId ?? '')
 	const [maiStreamingDeployment, setMaiStreamingDeployment] = useState(
@@ -578,8 +578,8 @@ export function SettingsView({
 										: sttProvider === 'mock'
 											? t('本地模拟引擎（离线测试与自检）', 'Local mock engine for offline testing')
 											: t(
-													'Gemini 3.5 Transcribe 双擎（自动复用本机 Magpie Google Key）',
-													'Gemini 3.5 Transcribe dual-engine (reuses local Magpie Google Key automatically)',
+													'Gemini Transcribe 1 双擎（Live 1 实时流式 + Transcribe 1 批量校准，自动复用 Magpie Google Key）',
+													'Gemini Transcribe 1 dual-engine (Live 1 streaming + Transcribe 1 batch, reuses Magpie Google Key)',
 												)
 								}
 							>
@@ -601,7 +601,7 @@ export function SettingsView({
 												</SelectTrigger>
 												<SelectContent>
 													<SelectItem value="gemini">
-														Gemini · 3.5-Transcribe-Live + 3.5-Transcribe
+														Gemini · Transcribe-Live-1 + Transcribe-1
 													</SelectItem>
 													<SelectItem value="mai">
 														Azure AI Foundry · MAI-Transcribe-2-Streaming + MAI-Transcribe-2.5
@@ -759,8 +759,8 @@ export function SettingsView({
 												<Field
 													label={t('流式与校准模型', 'Streaming & Batch Models')}
 													hint={t(
-														'会中 Live WS 转写 + 会后 Diarization 说话人分离',
-														'Live WS transcription + post-meeting speaker diarization',
+														'Live 1 低延迟流式（抗噪/字母数字增强）+ Transcribe 1 批量（8h 词级时间戳，15 分钟内支持 8 说话人分离）',
+														'Live 1 streaming (noisy/alphanumeric enhanced) + Transcribe 1 batch (up to 8h word timestamps, 8-speaker diarization under 15 min)',
 													)}
 												>
 													<div className="flex flex-wrap items-center gap-basalt-space-sm">

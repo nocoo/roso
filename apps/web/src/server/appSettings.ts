@@ -19,14 +19,19 @@ import type {
 	SttProviderType,
 	UiLocale,
 } from '../shared/types.ts'
-import { DEFAULT_SEGMENTATION_MODEL } from './providers.ts'
+import {
+	DEFAULT_GEMINI_API_BASE_URL,
+	DEFAULT_GEMINI_BATCH_MODEL,
+	DEFAULT_GEMINI_STREAMING_MODEL,
+	DEFAULT_MAI_FAST_MODEL,
+	DEFAULT_MAI_STREAMING_DEPLOYMENT,
+	DEFAULT_SEGMENTATION_MODEL,
+} from './providers.ts'
 
 const DEFAULT_ENABLED_PLUGINS = ['pptx-deck', 'weekly-report']
-const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
-const DEFAULT_GEMINI_STREAMING_MODEL = 'gemini-3.5-transcribe-live'
-const DEFAULT_GEMINI_BATCH_MODEL = 'gemini-3.5-transcribe'
-const DEFAULT_MAI_STREAMING_DEPLOYMENT = 'mai-transcribe-2-streaming'
-const DEFAULT_MAI_FAST_MODEL = 'MAI-Transcribe-2.5'
+const DEFAULT_GEMINI_BASE_URL = DEFAULT_GEMINI_API_BASE_URL
+const LEGACY_GEMINI_STREAMING_MODELS = new Set(['gemini-3.5-transcribe-live'])
+const LEGACY_GEMINI_BATCH_MODELS = new Set(['gemini-3.5-transcribe'])
 const DEFAULT_AUDIO_INTEL_URL = 'http://127.0.0.1:57068'
 const DEFAULT_DIARIZATION_MODEL = 'mlx-community/Nemotron-3-Diarization-8bit'
 const DEFAULT_AUDIO_JEV_MODEL = 'vanch007/Qwen-Audio-3.1-Jev-MLX-4bit'
@@ -290,6 +295,12 @@ export class AppSettingsStore {
 				| (Partial<AppSettings['stt']> & { provider?: string })
 				| undefined
 			const normalizedProvider = normalizeSttProvider(savedStt?.provider, defaults.stt.provider)
+			const rawStreamingModel = savedStt?.streamingModel?.trim()
+			const rawBatchModel = savedStt?.batchModel?.trim()
+			const upgradedStreaming = Boolean(
+				rawStreamingModel && LEGACY_GEMINI_STREAMING_MODELS.has(rawStreamingModel),
+			)
+			const upgradedBatch = Boolean(rawBatchModel && LEGACY_GEMINI_BATCH_MODELS.has(rawBatchModel))
 			this.current = {
 				...defaults,
 				...saved,
@@ -300,8 +311,11 @@ export class AppSettingsStore {
 					provider: normalizedProvider,
 					baseUrl: (savedStt?.baseUrl?.trim() || defaults.stt.baseUrl).replace(/\/+$/, ''),
 					apiKey: typeof savedStt?.apiKey === 'string' ? savedStt.apiKey : defaults.stt.apiKey,
-					streamingModel: savedStt?.streamingModel?.trim() || defaults.stt.streamingModel,
-					batchModel: savedStt?.batchModel?.trim() || defaults.stt.batchModel,
+					streamingModel:
+						!rawStreamingModel || upgradedStreaming
+							? defaults.stt.streamingModel
+							: rawStreamingModel,
+					batchModel: !rawBatchModel || upgradedBatch ? defaults.stt.batchModel : rawBatchModel,
 					maiHost:
 						typeof savedStt?.maiHost === 'string' ? savedStt.maiHost.trim() : defaults.stt.maiHost,
 					azureTenantId:
@@ -378,6 +392,9 @@ export class AppSettingsStore {
 							: defaults.liveTranslate.useGlossary,
 				},
 				enabledPlugins: saved.enabledPlugins ?? defaults.enabledPlugins,
+			}
+			if (upgradedStreaming || upgradedBatch) {
+				this.persist()
 			}
 		} else {
 			this.current = defaults

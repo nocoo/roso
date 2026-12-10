@@ -265,8 +265,8 @@ export async function runPipelineEvaluation(): Promise<PipelineEvalReport> {
 		const events: SttTranscriptEvent[] = []
 		const gemini = new GeminiSttProvider({
 			apiKey: 'eval-gemini-key',
-			streamingModel: 'gemini-3.5-transcribe-live',
-			batchModel: 'gemini-3.5-transcribe',
+			streamingModel: 'gemini-transcribe-live-1',
+			batchModel: 'gemini-transcribe-1',
 			createWebSocket: () => {
 				const ws = new EvalWs()
 				setImmediate(() => ws.emit('open'))

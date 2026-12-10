@@ -639,8 +639,8 @@ describe('sessionState ViewModel reducer', () => {
 				baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
 				hasApiKey: true,
 				apiKeySource: 'env' as const,
-				streamingModel: 'gemini-3.5-transcribe-live',
-				batchModel: 'gemini-3.5-transcribe',
+				streamingModel: 'gemini-transcribe-live-1',
+				batchModel: 'gemini-transcribe-1',
 				maiHost: '',
 				azureTenantId: '',
 				maiStreamingDeployment: 'mai-transcribe-2-streaming',
@@ -698,7 +698,7 @@ describe('sessionState ViewModel reducer', () => {
 			audioActive: false,
 			translateEnabled: true,
 		})
-		assert.equal(busy.stt.model, 'gemini-3.5-transcribe-live')
+		assert.equal(busy.stt.model, 'gemini-transcribe-live-1')
 		assert.equal(busy.stt.state, 'busy')
 		assert.equal(busy.jev.model, 'typesafe/jev-latest')
 		assert.equal(busy.jev.state, 'busy')
@@ -776,7 +776,7 @@ describe('sessionState ViewModel reducer', () => {
 			audioActive: true,
 			translateEnabled: true,
 		})
-		assert.equal(pausedState.stt.model, 'gemini-3.5-transcribe-live')
+		assert.equal(pausedState.stt.model, 'gemini-transcribe-live-1')
 		assert.equal(pausedState.stt.state, 'idle')
 		assert.equal(pausedState.jev.state, 'idle')
 		assert.equal(pausedState.translation.state, 'idle')

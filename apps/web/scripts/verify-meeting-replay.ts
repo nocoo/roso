@@ -182,12 +182,12 @@ async function main() {
 			const streamingModel = (
 				process.env.GEMINI_STT_STREAMING_MODEL ??
 				extraEnv.GEMINI_STT_STREAMING_MODEL ??
-				'gemini-3.5-transcribe-live'
+				'gemini-transcribe-live-1'
 			).trim()
 			const batchModel = (
 				process.env.GEMINI_STT_BATCH_MODEL ??
 				extraEnv.GEMINI_STT_BATCH_MODEL ??
-				'gemini-3.5-transcribe'
+				'gemini-transcribe-1'
 			).trim()
 
 			const cfgRes = await fetch(`${baseUrl}/api/settings`, {

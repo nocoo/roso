@@ -92,11 +92,11 @@ class FakeGeminiWs extends EventEmitter {
 describe('STT and LLM Providers', () => {
 	it('builds Gemini Live URLs, parses durations/word annotations, and runs SilenceSegmenter', () => {
 		assert.equal(
-			normalizeGeminiModelName('gemini-3.5-transcribe-live'),
-			'models/gemini-3.5-transcribe-live',
+			normalizeGeminiModelName('gemini-transcribe-live-1'),
+			'models/gemini-transcribe-live-1',
 		)
 		assert.equal(normalizeGeminiModelName('models/custom'), 'models/custom')
-		assert.equal(normalizeGeminiModelName(''), 'models/gemini-3.5-transcribe-live')
+		assert.equal(normalizeGeminiModelName(''), 'models/gemini-transcribe-live-1')
 
 		assert.equal(
 			buildGeminiLiveWsUrl('https://generativelanguage.googleapis.com/v1beta', 'k-1'),
@@ -160,7 +160,7 @@ describe('STT and LLM Providers', () => {
 		assert.equal(joinTranscriptSegment('我们今天', '讨 论 一下 。'), '我们今天讨论一下。')
 	})
 
-	it('streams Gemini 3.5 Transcribe Live WS, handles auth/HTTP errors, and calls Gemini 3.5 Transcribe batch API', async () => {
+	it('streams Gemini Transcribe Live 1 WS, handles auth/HTTP errors, and calls Gemini Transcribe 1 batch API', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'roso-gemini-test-'))
 		try {
 			const wavPath = join(dir, 'sample.wav')
@@ -198,13 +198,13 @@ describe('STT and LLM Providers', () => {
 			})
 			assert.equal((await netErrGemini.probeConnection()).ok, false)
 
-			let capturedBody: Record<string, unknown> | null = null
+			const capturedBodies: Array<Record<string, unknown>> = []
 			let returnWordInfo = true
 			const sockets: FakeGeminiWs[] = []
 			const gemini = new GeminiSttProvider({
 				apiKey: 'gemini-key',
-				streamingModel: 'gemini-3.5-transcribe-live',
-				batchModel: 'gemini-3.5-transcribe',
+				streamingModel: 'gemini-transcribe-live-1',
+				batchModel: 'gemini-transcribe-1',
 				createWebSocket: () => {
 					const ws = new FakeGeminiWs()
 					sockets.push(ws)
@@ -214,11 +214,11 @@ describe('STT and LLM Providers', () => {
 				fetchImpl: (async (url, init) => {
 					const target = String(url)
 					if (target.includes('/models/')) {
-						return new Response(JSON.stringify({ name: 'models/gemini-3.5-transcribe-live' }), {
+						return new Response(JSON.stringify({ name: 'models/gemini-transcribe-live-1' }), {
 							status: 200,
 						})
 					}
-					capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>
+					capturedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
 					if (!returnWordInfo) {
 						return new Response(
 							JSON.stringify({
@@ -302,7 +302,40 @@ describe('STT and LLM Providers', () => {
 			assert.equal(phrases[0]?.speaker, 0)
 			assert.equal(phrases[1]?.text, 'Confirmed')
 			assert.equal(phrases[1]?.speaker, 1)
-			assert.ok(capturedBody)
+			const shortBody = capturedBodies[0]
+			assert.ok(shortBody)
+			assert.equal(shortBody.model, 'gemini-transcribe-1')
+			const shortMode = (
+				(shortBody.generation_config as Record<string, unknown>)?.transcription_config as Record<
+					string,
+					unknown
+				>
+			)?.mode as Record<string, unknown>
+			assert.equal(shortMode?.diarization_mode, 'speaker')
+
+			// Recordings >= 15 min omit diarization_mode (Gemini Transcribe 1 limit) while preserving word timestamps
+			const longWavPath = join(dir, 'long-sample.wav')
+			writeFileSync(longWavPath, Buffer.alloc(44 + 32000)) // 1s WAV @ 16kHz
+			let longCaptured: Record<string, unknown> | null = null
+			const cappedGemini = new GeminiSttProvider({
+				apiKey: 'gemini-key',
+				diarizationMaxMs: 500,
+				fetchImpl: (async (_url, init) => {
+					longCaptured = JSON.parse(String(init?.body)) as Record<string, unknown>
+					return new Response(JSON.stringify({ output_text: '长音频转写结果' }), { status: 200 })
+				}) as typeof fetch,
+			})
+			await cappedGemini.transcribeFile({ wavPath: longWavPath })
+			const longMode = (
+				(
+					(longCaptured as Record<string, unknown> | null)?.generation_config as Record<
+						string,
+						unknown
+					>
+				)?.transcription_config as Record<string, unknown>
+			)?.mode as Record<string, unknown>
+			assert.equal(longMode?.diarization_mode, undefined)
+			assert.deepEqual(longMode?.timestamp_granularities, ['word'])
 
 			returnWordInfo = false
 			const plainPhrases = await gemini.transcribeFile({ wavPath })
@@ -311,6 +344,7 @@ describe('STT and LLM Providers', () => {
 
 			const probe = await gemini.probeConnection()
 			assert.equal(probe.ok, true)
+			assert.match(probe.message, /gemini-transcribe-live-1/)
 		} finally {
 			rmSync(dir, { recursive: true, force: true })
 		}

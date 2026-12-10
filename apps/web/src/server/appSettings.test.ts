@@ -17,8 +17,8 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 		const def = defaultAppSettings({})
 		assert.equal(def.stt.provider, 'gemini')
 		assert.equal(def.stt.baseUrl, 'https://generativelanguage.googleapis.com/v1beta')
-		assert.equal(def.stt.streamingModel, 'gemini-3.5-transcribe-live')
-		assert.equal(def.stt.batchModel, 'gemini-3.5-transcribe')
+		assert.equal(def.stt.streamingModel, 'gemini-transcribe-live-1')
+		assert.equal(def.stt.batchModel, 'gemini-transcribe-1')
 		assert.equal(def.llm.baseUrl, 'http://127.0.0.1:3425/v1')
 		assert.equal(def.llm.model, 'group/workflow')
 		assert.equal(def.llm.reasoningEffort, 'medium')
@@ -156,8 +156,8 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 				stt: {
 					baseUrl: 'https://generativelanguage.googleapis.com/v1beta/',
 					apiKey: 'custom-gemini-key',
-					streamingModel: 'gemini-3.5-transcribe-live',
-					batchModel: 'gemini-3.5-transcribe',
+					streamingModel: 'gemini-transcribe-live-1',
+					batchModel: 'gemini-transcribe-1',
 				},
 				translation: { enabled: true, targetLang: 'en' },
 				enabledPlugins: ['pptx-deck'],
@@ -201,7 +201,7 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(loaded.translationLlm.reasoningEffort, 'medium')
 			assert.equal(loaded.translationLlm.apiKey, '')
 			assert.equal(loaded.stt.apiKey, 'custom-gemini-key')
-			assert.equal(loaded.stt.streamingModel, 'gemini-3.5-transcribe-live')
+			assert.equal(loaded.stt.streamingModel, 'gemini-transcribe-live-1')
 			assert.equal(loaded.translation.enabled, true)
 			assert.deepEqual(loaded.enabledPlugins, ['pptx-deck'])
 			// Persisting Azure MAI provider with Entra host/tenant/models survives reopen cleanly
@@ -234,14 +234,19 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(reopenedMai.get().stt.azureTenantId, 'tenant-guid-1')
 			reopenedMai.close()
 
-			// Unknown legacy provider, invalid locale, and missing translationLlm normalize cleanly to defaults
+			// Unknown legacy provider, invalid locale, legacy Gemini 3.5 model defaults, and missing translationLlm normalize cleanly
 			const rawDb = new DatabaseSync(dbPath)
 			const { translationLlm: _omitted, ...legacyPayload } = loaded
 			rawDb.prepare("UPDATE app_settings SET value_json = ? WHERE key = 'primary'").run(
 				JSON.stringify({
 					...legacyPayload,
 					locale: 'fr',
-					stt: { provider: 'legacy-unknown', maiHost: 'old.services.ai.azure.com' },
+					stt: {
+						provider: 'legacy-unknown',
+						streamingModel: 'gemini-3.5-transcribe-live',
+						batchModel: 'gemini-3.5-transcribe',
+						maiHost: 'old.services.ai.azure.com',
+					},
 				}),
 			)
 			rawDb.close()
@@ -251,7 +256,8 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(backfilled.locale, 'zh')
 			assert.equal(backfilled.stt.provider, 'gemini')
 			assert.equal(backfilled.stt.maiHost, 'old.services.ai.azure.com')
-			assert.equal(backfilled.stt.streamingModel, 'gemini-3.5-transcribe-live')
+			assert.equal(backfilled.stt.streamingModel, 'gemini-transcribe-live-1')
+			assert.equal(backfilled.stt.batchModel, 'gemini-transcribe-1')
 			assert.equal(backfilled.translationLlm.baseUrl, 'http://127.0.0.1:3425/v1')
 			assert.equal(backfilled.translationLlm.model, 'group/coding')
 			assert.equal(backfilled.translationLlm.reasoningEffort, 'low')

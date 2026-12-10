@@ -3,12 +3,14 @@ import { readFileSync } from 'node:fs'
 import { promisify } from 'node:util'
 import WebSocket from 'ws'
 import type { AudioTrack, ReasoningEffort } from '../shared/types.ts'
+import { readWavDurationMs } from './wavWriter.ts'
 
 const execFileAsync = promisify(execFile)
 
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
-export const DEFAULT_GEMINI_STREAMING_MODEL = 'gemini-3.5-transcribe-live'
-export const DEFAULT_GEMINI_BATCH_MODEL = 'gemini-3.5-transcribe'
+export const DEFAULT_GEMINI_STREAMING_MODEL = 'gemini-transcribe-live-1'
+export const DEFAULT_GEMINI_BATCH_MODEL = 'gemini-transcribe-1'
+export const GEMINI_BATCH_DIARIZATION_MAX_MS = 15 * 60 * 1000
 export const DEFAULT_MAI_STREAMING_DEPLOYMENT = 'mai-transcribe-2-streaming'
 export const DEFAULT_MAI_FAST_MODEL = 'MAI-Transcribe-2.5'
 export const DEFAULT_SEGMENTATION_MODEL = 'typesafe/jev-latest'
@@ -1355,6 +1357,7 @@ export interface GeminiSttOptions {
 	maxParagraphMs?: number
 	amplitudeThreshold?: number
 	flushGraceMs?: number
+	diarizationMaxMs?: number
 	createWebSocket?: (url: string) => WebSocket
 	fetchImpl?: typeof globalThis.fetch
 }
@@ -1383,6 +1386,7 @@ export class GeminiSttProvider implements SttProvider {
 	private readonly maxParagraphMs: number
 	private readonly amplitudeThreshold: number
 	private readonly flushGraceMs: number
+	private readonly diarizationMaxMs: number
 	private readonly createWs: (url: string) => WebSocket
 	private readonly fetchFn: typeof globalThis.fetch
 
@@ -1402,6 +1406,7 @@ export class GeminiSttProvider implements SttProvider {
 		this.maxParagraphMs = options.maxParagraphMs ?? 55_000
 		this.amplitudeThreshold = options.amplitudeThreshold ?? 380
 		this.flushGraceMs = options.flushGraceMs ?? 250
+		this.diarizationMaxMs = options.diarizationMaxMs ?? GEMINI_BATCH_DIARIZATION_MAX_MS
 		this.createWs =
 			options.createWebSocket ?? ((url) => new WebSocket(url, { handshakeTimeout: 15_000 }))
 		this.fetchFn = options.fetchImpl ?? globalThis.fetch
@@ -1635,10 +1640,12 @@ export class GeminiSttProvider implements SttProvider {
 			throw new Error('Gemini API key is not configured')
 		}
 		const wavBytes = readFileSync(options.wavPath)
+		const wavDurationMs = readWavDurationMs(options.wavPath)
+		const enableDiarization = wavDurationMs === 0 || wavDurationMs < this.diarizationMaxMs
 		const transcriptionConfig: Record<string, unknown> = {
 			mode: {
 				type: 'verbatim',
-				diarization_mode: 'speaker',
+				...(enableDiarization ? { diarization_mode: 'speaker' } : {}),
 				timestamp_granularities: ['word'],
 			},
 		}
@@ -1652,7 +1659,7 @@ export class GeminiSttProvider implements SttProvider {
 				'x-goog-api-key': this.apiKey,
 				'Content-Type': 'application/json',
 			},
-			signal: AbortSignal.timeout(20_000),
+			signal: AbortSignal.timeout(60_000),
 			body: JSON.stringify({
 				model: this.batchModel.replace(/^models\//, ''),
 				input: [
@@ -1737,7 +1744,7 @@ export class GeminiSttProvider implements SttProvider {
 			return {
 				ok: true,
 				latencyMs: Math.round(performance.now() - t0),
-				message: 'Gemini STT 连接正常',
+				message: `Gemini STT 连接正常 (${this.streamingModel})`,
 			}
 		} catch (err) {
 			return {
