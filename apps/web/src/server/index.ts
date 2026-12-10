@@ -11,6 +11,7 @@ import {
 	type LiveWsEvent,
 	MEETING_SCENES,
 	type MeetingScene,
+	type MeetingStatus,
 	type PublicAppSettings,
 	TAG_COLORS,
 	type TagColor,
@@ -707,11 +708,31 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				return
 			}
 
+			if (method === 'GET' && path === '/api/vault/metrics') {
+				sendJson(res, 200, { metrics: vault.vaultMetrics() })
+				return
+			}
+
 			if (method === 'GET' && path === '/api/meetings') {
 				const query = url.searchParams.get('q') ?? undefined
 				const tagId = url.searchParams.get('tag') ?? undefined
 				const seriesId = url.searchParams.get('series') ?? undefined
-				sendJson(res, 200, { meetings: vault.listMeetings({ query, tagId, seriesId }) })
+				const rawStatus = url.searchParams.get('status') ?? undefined
+				const rawScene = url.searchParams.get('scene') ?? undefined
+				const rawLimit = url.searchParams.get('limit')
+				const rawOffset = url.searchParams.get('offset')
+				const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined
+				const offset = rawOffset ? Number.parseInt(rawOffset, 10) : undefined
+				const page = vault.listMeetingsPage({
+					query,
+					tagId,
+					seriesId,
+					status: rawStatus as MeetingStatus | undefined,
+					scene: rawScene as MeetingScene | undefined,
+					limit: Number.isFinite(limit) ? limit : undefined,
+					offset: Number.isFinite(offset) ? offset : undefined,
+				})
+				sendJson(res, 200, page)
 				return
 			}
 

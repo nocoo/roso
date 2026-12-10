@@ -180,12 +180,20 @@ export function hydrateMeetingDetail(
 	} = detail
 	const exists = state.meetings.some((m) => m.id === summary.id)
 	const nextMeetings = exists
-		? state.meetings.map((m) => (m.id === summary.id ? summary : m))
+		? state.meetings.map((m) =>
+				m.id === summary.id && m.updatedAt <= summary.updatedAt ? summary : m,
+			)
 		: [summary, ...state.meetings]
 
 	const sameMeeting = state.activeMeetingId === detail.id
+	const resolvedDetail =
+		state.activeDetail?.id === detail.id && state.activeDetail.updatedAt > detail.updatedAt
+			? state.activeDetail
+			: detail
 	const keepIdleWarning =
-		state.idleWarning && state.idleWarning.meetingId === detail.id && detail.status === 'live'
+		state.idleWarning &&
+		state.idleWarning.meetingId === detail.id &&
+		resolvedDetail.status === 'live'
 			? state.idleWarning
 			: null
 	return {
@@ -193,7 +201,7 @@ export function hydrateMeetingDetail(
 		activeView: switchView ?? state.activeView,
 		meetings: nextMeetings,
 		activeMeetingId: detail.id,
-		activeDetail: detail,
+		activeDetail: resolvedDetail,
 		idleWarning: keepIdleWarning,
 		interimByTrack: sameMeeting ? state.interimByTrack : {},
 		interimChunksByTrack: sameMeeting ? state.interimChunksByTrack : {},

@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import type {
+	AudioTrack,
 	MeetingDetail,
 	MeetingScene,
 	MeetingSeries,
@@ -14,6 +15,7 @@ import type {
 	TagColor,
 	TranscriptTurn,
 	TranslationSettings,
+	TurnParalinguistics,
 	UserAnnotation,
 	WorkspaceDocument,
 	WorkspaceTag,
@@ -28,6 +30,7 @@ import {
 	serializeTranscriptToMarkdown,
 	serializeWorkspaceToMarkdown,
 } from '../shared/workspaceMarkdown.ts'
+import { initializeVaultDatabase } from './vaultSchema.ts'
 
 const DEFAULT_GLOSSARY = [
 	'Rosō',
@@ -48,6 +51,34 @@ export interface CreateMeetingInput {
 	tagIds?: string[]
 	agenda?: string
 	translation?: Partial<TranslationSettings>
+}
+
+export interface ListMeetingsOptions {
+	query?: string
+	tagId?: string | null
+	seriesId?: string | null
+	status?: MeetingStatus | null
+	scene?: MeetingScene | null
+	limit?: number
+	offset?: number
+}
+
+export interface MeetingsPage {
+	meetings: MeetingSummary[]
+	total: number
+	hasMore: boolean
+}
+
+export interface VaultSqlMetrics {
+	totalMeetings: number
+	liveCount: number
+	completedCount: number
+	totalDurationSec: number
+	totalTurns: number
+	totalDecisions: number
+	totalArtifacts: number
+	seriesCount: number
+	sceneBreakdown: Array<{ scene: MeetingScene; count: number }>
 }
 
 function slugifyTitle(title: string): string {
@@ -73,9 +104,85 @@ const DEFAULT_TAG_PALETTE: readonly TagColor[] = [
 	'slate',
 ]
 
+function parseRosoProgress(raw: unknown): RosoProgressState | undefined {
+	if (typeof raw !== 'string' || !raw.trim() || raw.trim() === '{}') return undefined
+	try {
+		const parsed = JSON.parse(raw) as Partial<RosoProgressState>
+		if (!parsed || typeof parsed !== 'object') return undefined
+		return {
+			...(typeof parsed.lastProcessedTurnId === 'string' && parsed.lastProcessedTurnId
+				? { lastProcessedTurnId: parsed.lastProcessedTurnId }
+				: {}),
+			lastProcessedTurnSeq:
+				typeof parsed.lastProcessedTurnSeq === 'number' ? parsed.lastProcessedTurnSeq : 0,
+			incrementalRunsSinceConsolidation:
+				typeof parsed.incrementalRunsSinceConsolidation === 'number'
+					? parsed.incrementalRunsSinceConsolidation
+					: 0,
+			turnsSinceConsolidation:
+				typeof parsed.turnsSinceConsolidation === 'number' ? parsed.turnsSinceConsolidation : 0,
+			charsSinceConsolidation:
+				typeof parsed.charsSinceConsolidation === 'number' ? parsed.charsSinceConsolidation : 0,
+			annotationsSinceConsolidation:
+				typeof parsed.annotationsSinceConsolidation === 'number'
+					? parsed.annotationsSinceConsolidation
+					: 0,
+			...(typeof parsed.lastRunAt === 'string' && parsed.lastRunAt
+				? { lastRunAt: parsed.lastRunAt }
+				: {}),
+			...(typeof parsed.lastConsolidatedAt === 'string' && parsed.lastConsolidatedAt
+				? { lastConsolidatedAt: parsed.lastConsolidatedAt }
+				: {}),
+		}
+	} catch {
+		return undefined
+	}
+}
+
+function mapTurnRow(row: Record<string, unknown>): TranscriptTurn {
+	const turn: TranscriptTurn = {
+		id: String(row.id),
+		at: String(row.at_clock),
+		track: (row.track === 'mic' ? 'mic' : 'remote') as AudioTrack,
+		speaker: String(row.speaker),
+		text: String(row.text),
+		startMs: Number(row.start_ms),
+		endMs: Number(row.end_ms),
+		final: Number(row.is_final) !== 0,
+	}
+	if (typeof row.translation === 'string' && row.translation.length > 0) {
+		turn.translation = row.translation
+	}
+	if (Number(row.refined) !== 0) turn.refined = true
+	if (Number(row.overlap) !== 0) turn.overlap = true
+	if (typeof row.paralinguistics_json === 'string' && row.paralinguistics_json) {
+		try {
+			turn.paralinguistics = JSON.parse(row.paralinguistics_json) as TurnParalinguistics
+		} catch {
+			// Ignore malformed optional paralinguistics JSON
+		}
+	}
+	return turn
+}
+
+function mapAnnotationRow(row: Record<string, unknown>): UserAnnotation {
+	return {
+		id: String(row.id),
+		meetingId: String(row.meeting_id),
+		scope: String(row.scope) as UserAnnotation['scope'],
+		targetId: String(row.target_id),
+		quote: String(row.quote),
+		note: String(row.note),
+		status: String(row.status) as UserAnnotation['status'],
+		...(typeof row.result === 'string' && row.result ? { result: row.result } : {}),
+		createdAt: String(row.created_at),
+	}
+}
+
 export class WorkspaceVault {
 	readonly rootDir: string
 	private readonly db: DatabaseSync
+	private txDepth = 0
 
 	constructor(rootDir: string) {
 		this.rootDir = rootDir
@@ -91,85 +198,22 @@ export class WorkspaceVault {
 		}
 
 		this.db = new DatabaseSync(join(rootDir, '.roso', 'roso.sqlite'))
-		this.db.exec(`
-			CREATE TABLE IF NOT EXISTS meetings (
-				id TEXT PRIMARY KEY,
-				title TEXT NOT NULL,
-				scene TEXT NOT NULL,
-				status TEXT NOT NULL,
-				mode TEXT NOT NULL,
-				languages TEXT NOT NULL,
-				dir_name TEXT NOT NULL,
-				parent_meeting_id TEXT,
-				series_id TEXT,
-				tag_ids_json TEXT NOT NULL DEFAULT '[]',
-				agenda TEXT NOT NULL,
-				description TEXT NOT NULL DEFAULT '',
-				duration_sec INTEGER NOT NULL DEFAULT 0,
-				artifact_count INTEGER NOT NULL DEFAULT 0,
-				snippet TEXT NOT NULL DEFAULT '',
-				overview TEXT NOT NULL DEFAULT '',
-				decisions_json TEXT NOT NULL DEFAULT '[]',
-				translation_json TEXT NOT NULL,
-				workspace_json TEXT NOT NULL,
-				notes_json TEXT NOT NULL,
-				roso_progress_json TEXT NOT NULL DEFAULT '{}',
-				created_at TEXT NOT NULL,
-				updated_at TEXT NOT NULL
-			);
-			CREATE TABLE IF NOT EXISTS transcript_turns (
-				id TEXT NOT NULL,
-				meeting_id TEXT NOT NULL,
-				seq INTEGER NOT NULL,
-				turn_json TEXT NOT NULL,
-				PRIMARY KEY (meeting_id, id)
-			);
-			CREATE TABLE IF NOT EXISTS annotations (
-				id TEXT PRIMARY KEY,
-				meeting_id TEXT NOT NULL,
-				seq INTEGER NOT NULL,
-				annotation_json TEXT NOT NULL
-			);
-			CREATE TABLE IF NOT EXISTS plugin_runs (
-				run_id TEXT PRIMARY KEY,
-				scope TEXT NOT NULL,
-				meeting_ids_json TEXT NOT NULL,
-				run_json TEXT NOT NULL,
-				created_at TEXT NOT NULL
-			);
-			CREATE TABLE IF NOT EXISTS tags (
-				id TEXT PRIMARY KEY,
-				name TEXT NOT NULL UNIQUE,
-				color TEXT NOT NULL,
-				sort_order INTEGER NOT NULL,
-				created_at TEXT NOT NULL
-			);
-			CREATE TABLE IF NOT EXISTS meeting_series (
-				id TEXT PRIMARY KEY,
-				name TEXT NOT NULL UNIQUE,
-				created_at TEXT NOT NULL
-			);
-			CREATE VIRTUAL TABLE IF NOT EXISTS meetings_fts USING fts5(
-				meeting_id UNINDEXED,
-				title,
-				body_text
-			);
-		`)
+		initializeVaultDatabase(this.db)
+	}
 
-		const cols = (
-			this.db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>
-		).map((c) => c.name)
-		if (!cols.includes('series_id')) {
-			this.db.exec('ALTER TABLE meetings ADD COLUMN series_id TEXT')
-		}
-		if (!cols.includes('tag_ids_json')) {
-			this.db.exec("ALTER TABLE meetings ADD COLUMN tag_ids_json TEXT NOT NULL DEFAULT '[]'")
-		}
-		if (!cols.includes('description')) {
-			this.db.exec("ALTER TABLE meetings ADD COLUMN description TEXT NOT NULL DEFAULT ''")
-		}
-		if (!cols.includes('roso_progress_json')) {
-			this.db.exec("ALTER TABLE meetings ADD COLUMN roso_progress_json TEXT NOT NULL DEFAULT '{}'")
+	private transaction<T>(fn: () => T): T {
+		if (this.txDepth > 0) return fn()
+		this.txDepth += 1
+		this.db.exec('BEGIN IMMEDIATE')
+		try {
+			const result = fn()
+			this.db.exec('COMMIT')
+			return result
+		} catch (err) {
+			this.db.exec('ROLLBACK')
+			throw err
+		} finally {
+			this.txDepth -= 1
 		}
 	}
 
@@ -203,16 +247,61 @@ export class WorkspaceVault {
 	}
 
 	stats(): { meetingCount: number; turnCount: number } {
-		const mRow = this.db.prepare('SELECT COUNT(*) AS c FROM meetings').get() as { c: number }
-		const tRow = this.db.prepare('SELECT COUNT(*) AS c FROM transcript_turns').get() as {
+		const row = this.db
+			.prepare(
+				'SELECT COUNT(*) AS meeting_count, COALESCE(SUM(turn_count), 0) AS turn_count FROM meetings',
+			)
+			.get() as { meeting_count: number; turn_count: number }
+		return {
+			meetingCount: Number(row.meeting_count),
+			turnCount: Number(row.turn_count),
+		}
+	}
+
+	vaultMetrics(): VaultSqlMetrics {
+		const agg = this.db
+			.prepare(`
+				SELECT
+					COUNT(*) AS total_meetings,
+					SUM(CASE WHEN status IN ('live', 'paused') THEN 1 ELSE 0 END) AS live_count,
+					SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_count,
+					COALESCE(SUM(duration_sec), 0) AS total_duration_sec,
+					COALESCE(SUM(turn_count), 0) AS total_turns,
+					COALESCE(SUM(json_array_length(decisions_json)), 0) AS total_decisions,
+					COALESCE(SUM(artifact_count), 0) AS total_artifacts
+				FROM meetings
+			`)
+			.get() as Record<string, unknown>
+
+		const seriesRow = this.db.prepare('SELECT COUNT(*) AS c FROM meeting_series').get() as {
 			c: number
 		}
-		return { meetingCount: mRow.c, turnCount: tRow.c }
+
+		const sceneRows = this.db
+			.prepare('SELECT scene, COUNT(*) AS c FROM meetings GROUP BY scene ORDER BY c DESC')
+			.all() as Array<{ scene: string; c: number }>
+
+		return {
+			totalMeetings: Number(agg.total_meetings ?? 0),
+			liveCount: Number(agg.live_count ?? 0),
+			completedCount: Number(agg.completed_count ?? 0),
+			totalDurationSec: Number(agg.total_duration_sec ?? 0),
+			totalTurns: Number(agg.total_turns ?? 0),
+			totalDecisions: Number(agg.total_decisions ?? 0),
+			totalArtifacts: Number(agg.total_artifacts ?? 0),
+			seriesCount: Number(seriesRow.c ?? 0),
+			sceneBreakdown: sceneRows.map((r) => ({
+				scene: r.scene as MeetingScene,
+				count: Number(r.c),
+			})),
+		}
 	}
 
 	listTags(): WorkspaceTag[] {
 		const rows = this.db
-			.prepare('SELECT * FROM tags ORDER BY sort_order ASC, created_at ASC')
+			.prepare(
+				'SELECT id, name, color, sort_order, created_at FROM tags ORDER BY sort_order ASC, created_at ASC',
+			)
 			.all() as Array<Record<string, unknown>>
 		return rows.map((r) => ({
 			id: String(r.id),
@@ -228,20 +317,35 @@ export class WorkspaceVault {
 	createTag(input: { name: string; color?: TagColor }): WorkspaceTag {
 		const clean = input.name.trim().slice(0, 32)
 		if (!clean) throw new Error('Tag name cannot be empty')
-		const existing = this.listTags().find((t) => t.name.toLowerCase() === clean.toLowerCase())
-		if (existing) return existing
+		const existing = this.db
+			.prepare(
+				'SELECT id, name, color, sort_order, created_at FROM tags WHERE name = ? COLLATE NOCASE',
+			)
+			.get(clean) as Record<string, unknown> | undefined
+		if (existing) {
+			return {
+				id: String(existing.id),
+				name: String(existing.name),
+				color: (TAG_COLORS.includes(String(existing.color) as TagColor)
+					? String(existing.color)
+					: 'blue') as TagColor,
+				sortOrder: Number(existing.sort_order),
+				createdAt: String(existing.created_at),
+			}
+		}
 
-		const all = this.listTags()
-		const maxOrder = all.reduce((max, t) => Math.max(max, t.sortOrder), 0)
+		const countRow = this.db
+			.prepare('SELECT COUNT(*) AS cnt, COALESCE(MAX(sort_order), 0) AS max_order FROM tags')
+			.get() as { cnt: number; max_order: number }
 		const color: TagColor =
 			input.color && TAG_COLORS.includes(input.color)
 				? input.color
-				: (DEFAULT_TAG_PALETTE[all.length % DEFAULT_TAG_PALETTE.length] ?? 'blue')
+				: (DEFAULT_TAG_PALETTE[Number(countRow.cnt) % DEFAULT_TAG_PALETTE.length] ?? 'blue')
 		const tag: WorkspaceTag = {
 			id: `tag-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
 			name: clean,
 			color,
-			sortOrder: maxOrder + 1,
+			sortOrder: Number(countRow.max_order) + 1,
 			createdAt: new Date().toISOString(),
 		}
 		this.db
@@ -251,13 +355,24 @@ export class WorkspaceVault {
 	}
 
 	updateTag(tagId: string, patch: { name?: string; color?: TagColor }): WorkspaceTag | null {
-		const existing = this.listTags().find((t) => t.id === tagId)
-		if (!existing) return null
+		const existingRow = this.db
+			.prepare('SELECT id, name, color, sort_order, created_at FROM tags WHERE id = ?')
+			.get(tagId) as Record<string, unknown> | undefined
+		if (!existingRow) return null
+		const existing: WorkspaceTag = {
+			id: String(existingRow.id),
+			name: String(existingRow.name),
+			color: (TAG_COLORS.includes(String(existingRow.color) as TagColor)
+				? String(existingRow.color)
+				: 'blue') as TagColor,
+			sortOrder: Number(existingRow.sort_order),
+			createdAt: String(existingRow.created_at),
+		}
 		const nextName = patch.name !== undefined ? patch.name.trim().slice(0, 32) : existing.name
 		if (!nextName) throw new Error('Tag name cannot be empty')
-		const conflict = this.listTags().find(
-			(t) => t.id !== tagId && t.name.toLowerCase() === nextName.toLowerCase(),
-		)
+		const conflict = this.db
+			.prepare('SELECT id FROM tags WHERE name = ? COLLATE NOCASE AND id != ?')
+			.get(nextName, tagId) as { id: string } | undefined
 		if (conflict) throw new Error('Tag name already exists')
 		const nextColor: TagColor =
 			patch.color && TAG_COLORS.includes(patch.color) ? patch.color : existing.color
@@ -282,43 +397,18 @@ export class WorkspaceVault {
 		for (const tag of current) {
 			if (!seen.has(tag.id)) finalOrder.push(tag)
 		}
-		const stmt = this.db.prepare('UPDATE tags SET sort_order = ? WHERE id = ?')
-		finalOrder.forEach((tag, index) => {
-			stmt.run(index + 1, tag.id)
+		this.transaction(() => {
+			const stmt = this.db.prepare('UPDATE tags SET sort_order = ? WHERE id = ?')
+			finalOrder.forEach((tag, index) => {
+				stmt.run(index + 1, tag.id)
+			})
 		})
-		// Re-normalize stored tag_ids_json on all meetings to match the updated fixed order
-		const rows = this.db.prepare('SELECT id, tag_ids_json FROM meetings').all() as Array<{
-			id: string
-			tag_ids_json: string
-		}>
-		const updateMtg = this.db.prepare('UPDATE meetings SET tag_ids_json = ? WHERE id = ?')
-		for (const row of rows) {
-			const ids = JSON.parse(String(row.tag_ids_json || '[]')) as string[]
-			if (ids.length > 1) {
-				const normalized = this.normalizeTagIds(ids)
-				updateMtg.run(JSON.stringify(normalized), row.id)
-			}
-		}
 		return this.listTags()
 	}
 
 	deleteTag(tagId: string): boolean {
 		const res = this.db.prepare('DELETE FROM tags WHERE id = ?').run(tagId)
-		if (Number(res.changes) === 0) return false
-		const rows = this.db.prepare('SELECT id, tag_ids_json FROM meetings').all() as Array<{
-			id: string
-			tag_ids_json: string
-		}>
-		for (const row of rows) {
-			const ids = JSON.parse(String(row.tag_ids_json || '[]')) as string[]
-			if (ids.includes(tagId)) {
-				const filtered = ids.filter((id) => id !== tagId)
-				this.db
-					.prepare('UPDATE meetings SET tag_ids_json = ? WHERE id = ?')
-					.run(JSON.stringify(filtered), row.id)
-			}
-		}
-		return true
+		return Number(res.changes) > 0
 	}
 
 	private normalizeTagIds(tagIds: readonly string[] | undefined): string[] {
@@ -329,9 +419,49 @@ export class WorkspaceVault {
 			.map((t) => t.id)
 	}
 
+	private replaceMeetingTags(meetingId: string, tagIds: readonly string[]): void {
+		this.db.prepare('DELETE FROM meeting_tags WHERE meeting_id = ?').run(meetingId)
+		if (tagIds.length === 0) return
+		const stmt = this.db.prepare(
+			'INSERT OR IGNORE INTO meeting_tags (meeting_id, tag_id) VALUES (?, ?)',
+		)
+		for (const tid of tagIds) {
+			stmt.run(meetingId, tid)
+		}
+	}
+
+	private loadTagIdsByMeetings(meetingIds: readonly string[]): Map<string, string[]> {
+		const map = new Map<string, string[]>()
+		if (meetingIds.length === 0) return map
+		// Chunk IN clauses to stay comfortably under SQLite's parameter limit (even for 5,000 meetings)
+		const chunkSize = 400
+		for (let i = 0; i < meetingIds.length; i += chunkSize) {
+			const slice = meetingIds.slice(i, i + chunkSize)
+			const placeholders = slice.map(() => '?').join(', ')
+			const rows = this.db
+				.prepare(
+					`SELECT mt.meeting_id, mt.tag_id
+					 FROM meeting_tags mt
+					 JOIN tags t ON t.id = mt.tag_id
+					 WHERE mt.meeting_id IN (${placeholders})
+					 ORDER BY t.sort_order ASC, t.created_at ASC`,
+				)
+				.all(...slice) as Array<{ meeting_id: string; tag_id: string }>
+			for (const row of rows) {
+				const list = map.get(row.meeting_id)
+				if (list) {
+					list.push(row.tag_id)
+				} else {
+					map.set(row.meeting_id, [row.tag_id])
+				}
+			}
+		}
+		return map
+	}
+
 	listSeries(): MeetingSeries[] {
 		const rows = this.db
-			.prepare('SELECT * FROM meeting_series ORDER BY created_at DESC')
+			.prepare('SELECT id, name, created_at FROM meeting_series ORDER BY created_at DESC')
 			.all() as Array<Record<string, unknown>>
 		return rows.map((r) => ({
 			id: String(r.id),
@@ -343,8 +473,16 @@ export class WorkspaceVault {
 	createSeries(name: string): MeetingSeries {
 		const clean = name.trim().slice(0, 80)
 		if (!clean) throw new Error('Series name cannot be empty')
-		const existing = this.listSeries().find((s) => s.name.toLowerCase() === clean.toLowerCase())
-		if (existing) return existing
+		const existing = this.db
+			.prepare('SELECT id, name, created_at FROM meeting_series WHERE name = ? COLLATE NOCASE')
+			.get(clean) as Record<string, unknown> | undefined
+		if (existing) {
+			return {
+				id: String(existing.id),
+				name: String(existing.name),
+				createdAt: String(existing.created_at),
+			}
+		}
 
 		const series: MeetingSeries = {
 			id: `ser-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
@@ -377,10 +515,16 @@ export class WorkspaceVault {
 		mkdirSync(join(dir, 'audio'), { recursive: true })
 		mkdirSync(join(dir, 'artifacts'), { recursive: true })
 
-		const parent = input.parentMeetingId ? this.getMeeting(input.parentMeetingId) : null
-		const series = input.seriesId
-			? (this.listSeries().find((s) => s.id === input.seriesId) ?? null)
-			: null
+		const parentRow = input.parentMeetingId
+			? (this.db
+					.prepare('SELECT id, title FROM meetings WHERE id = ?')
+					.get(input.parentMeetingId) as { id: string; title: string } | undefined)
+			: undefined
+		const seriesRow = input.seriesId
+			? (this.db.prepare('SELECT id, name FROM meeting_series WHERE id = ?').get(input.seriesId) as
+					| { id: string; name: string }
+					| undefined)
+			: undefined
 		const tagIds = this.normalizeTagIds(input.tagIds)
 		const tagNameMap = new Map(this.listTags().map((t) => [t.id, t.name]))
 
@@ -419,10 +563,10 @@ export class WorkspaceVault {
 			mode,
 			languages: '中文',
 			dirName,
-			parentMeetingId: parent?.id,
-			parentTitle: parent?.title,
-			seriesId: series?.id,
-			seriesName: series?.name,
+			parentMeetingId: parentRow?.id,
+			parentTitle: parentRow?.title,
+			seriesId: seriesRow?.id,
+			seriesName: seriesRow?.name,
 			tagIds,
 			agenda,
 			description: '',
@@ -444,8 +588,8 @@ export class WorkspaceVault {
 				scene,
 				agenda,
 				description: summary.description,
-				parentTitle: parent?.title,
-				seriesName: series?.name,
+				parentTitle: parentRow?.title,
+				seriesName: seriesRow?.name,
 				tagNames: tagIds.map((tid) => tagNameMap.get(tid)).filter((v): v is string => Boolean(v)),
 				annotations: [],
 			}),
@@ -455,41 +599,48 @@ export class WorkspaceVault {
 		writeFileSync(join(dir, 'workspace.md'), serializeWorkspaceToMarkdown(workspace), 'utf8')
 		writeFileSync(join(dir, 'notes.md'), serializeNotesToMarkdown(title, notes), 'utf8')
 
-		this.db
-			.prepare(
-				`INSERT INTO meetings (
-					id, title, scene, status, mode, languages, dir_name, parent_meeting_id,
-					series_id, tag_ids_json, agenda, description, duration_sec, artifact_count, snippet, overview,
-					decisions_json, translation_json, workspace_json, notes_json, roso_progress_json, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			)
-			.run(
-				id,
-				title,
-				scene,
-				summary.status,
-				mode,
-				summary.languages,
-				dirName,
-				parent?.id ?? null,
-				series?.id ?? null,
-				JSON.stringify(tagIds),
-				agenda,
-				'',
-				0,
-				0,
-				summary.snippet,
-				'',
-				'[]',
-				JSON.stringify(translation),
-				JSON.stringify(workspace),
-				JSON.stringify(notes),
-				'{}',
-				iso,
-				iso,
-			)
+		this.transaction(() => {
+			this.db
+				.prepare(
+					`INSERT INTO meetings (
+						id, title, scene, status, mode, languages, dir_name, parent_meeting_id,
+						series_id, agenda, description, duration_sec, turn_count, artifact_count,
+						snippet, overview, decisions_json, translation_json, created_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				)
+				.run(
+					id,
+					title,
+					scene,
+					summary.status,
+					mode,
+					summary.languages,
+					dirName,
+					parentRow?.id ?? null,
+					seriesRow?.id ?? null,
+					agenda,
+					'',
+					0,
+					0,
+					0,
+					summary.snippet,
+					'',
+					'[]',
+					JSON.stringify(translation),
+					iso,
+					iso,
+				)
 
-		this.updateFts(id, title, agenda)
+			this.db
+				.prepare(
+					`INSERT INTO meeting_documents (meeting_id, workspace_json, notes_json, roso_progress_json, updated_at)
+					 VALUES (?, ?, ?, '{}', ?)`,
+				)
+				.run(id, JSON.stringify(workspace), JSON.stringify(notes), iso)
+
+			this.replaceMeetingTags(id, tagIds)
+			this.updateFts(id, title, agenda)
+		})
 
 		return {
 			...summary,
@@ -502,18 +653,11 @@ export class WorkspaceVault {
 		}
 	}
 
-	private mapSummaryRow(
-		row: Record<string, unknown>,
-		parentMap: Map<string, string>,
-		seriesMap: Map<string, string>,
-		tagOrderMap: Map<string, number>,
-	): MeetingSummary {
+	private mapSummaryRow(row: Record<string, unknown>, tagIds: string[]): MeetingSummary {
 		const parentId = typeof row.parent_meeting_id === 'string' ? row.parent_meeting_id : undefined
+		const parentTitle = typeof row.parent_title === 'string' ? row.parent_title : undefined
 		const seriesId = typeof row.series_id === 'string' ? row.series_id : undefined
-		const rawTagIds = JSON.parse(String(row.tag_ids_json || '[]')) as string[]
-		const tagIds = rawTagIds
-			.filter((tid) => tagOrderMap.has(tid))
-			.sort((a, b) => (tagOrderMap.get(a) ?? 0) - (tagOrderMap.get(b) ?? 0))
+		const seriesName = typeof row.series_name === 'string' ? row.series_name : undefined
 		return {
 			id: String(row.id),
 			title: String(row.title),
@@ -523,9 +667,9 @@ export class WorkspaceVault {
 			languages: String(row.languages),
 			dirName: String(row.dir_name),
 			parentMeetingId: parentId,
-			parentTitle: parentId ? parentMap.get(parentId) : undefined,
-			seriesId: seriesId && seriesMap.has(seriesId) ? seriesId : undefined,
-			seriesName: seriesId ? seriesMap.get(seriesId) : undefined,
+			parentTitle,
+			seriesId: seriesId && seriesName ? seriesId : undefined,
+			seriesName,
 			tagIds,
 			agenda: String(row.agenda),
 			description: typeof row.description === 'string' ? row.description : '',
@@ -540,128 +684,182 @@ export class WorkspaceVault {
 		}
 	}
 
-	listMeetings(options?: {
-		query?: string
-		tagId?: string | null
-		seriesId?: string | null
-	}): MeetingSummary[] {
-		const allRows = this.db
-			.prepare('SELECT * FROM meetings ORDER BY created_at DESC')
-			.all() as Array<Record<string, unknown>>
-		const parentMap = new Map<string, string>()
-		for (const r of allRows) parentMap.set(String(r.id), String(r.title))
-		const seriesMap = new Map(this.listSeries().map((s) => [s.id, s.name]))
-		const tagOrderMap = new Map(this.listTags().map((t) => [t.id, t.sortOrder]))
+	listMeetingsPage(options?: ListMeetingsOptions): MeetingsPage {
+		const where: string[] = []
+		const params: SQLInputValue[] = []
 
-		let matchedIds: Set<string> | null = null
+		if (options?.seriesId) {
+			where.push('m.series_id = ?')
+			params.push(options.seriesId)
+		}
+		if (options?.status) {
+			where.push('m.status = ?')
+			params.push(options.status)
+		}
+		if (options?.scene) {
+			where.push('m.scene = ?')
+			params.push(options.scene)
+		}
+		if (options?.tagId) {
+			where.push(
+				'EXISTS (SELECT 1 FROM meeting_tags mt WHERE mt.meeting_id = m.id AND mt.tag_id = ?)',
+			)
+			params.push(options.tagId)
+		}
+
 		const q = options?.query?.trim()
 		if (q) {
+			const ftsIds: string[] = []
 			const safeFts = `"${q.replaceAll('"', '""')}"*`
 			try {
 				const ftsRows = this.db
 					.prepare('SELECT meeting_id FROM meetings_fts WHERE meetings_fts MATCH ?')
 					.all(safeFts) as Array<{ meeting_id: string }>
-				matchedIds = new Set(ftsRows.map((r) => r.meeting_id))
+				for (const r of ftsRows) ftsIds.push(r.meeting_id)
 			} catch {
-				matchedIds = new Set()
+				// Fallback to LIKE match below
 			}
-			const lower = q.toLowerCase()
-			for (const r of allRows) {
-				const hay =
-					`${String(r.title)} ${String(r.description ?? '')} ${String(r.snippet)} ${String(r.overview)}`.toLowerCase()
-				if (hay.includes(lower)) matchedIds.add(String(r.id))
+			const likePattern = `%${q.replace(/[%_\\]/g, '\\$&')}%`
+			const likeClause =
+				"(m.title LIKE ? ESCAPE '\\' OR m.description LIKE ? ESCAPE '\\' OR m.snippet LIKE ? ESCAPE '\\' OR m.overview LIKE ? ESCAPE '\\')"
+			if (ftsIds.length > 0 && ftsIds.length <= 500) {
+				const placeholders = ftsIds.map(() => '?').join(', ')
+				where.push(`(m.id IN (${placeholders}) OR ${likeClause})`)
+				params.push(...ftsIds, likePattern, likePattern, likePattern, likePattern)
+			} else if (ftsIds.length > 500) {
+				where.push(
+					`(m.id IN (SELECT meeting_id FROM meetings_fts WHERE meetings_fts MATCH ?) OR ${likeClause})`,
+				)
+				params.push(safeFts, likePattern, likePattern, likePattern, likePattern)
+			} else {
+				where.push(likeClause)
+				params.push(likePattern, likePattern, likePattern, likePattern)
 			}
 		}
 
-		return allRows
-			.map((row) => this.mapSummaryRow(row, parentMap, seriesMap, tagOrderMap))
-			.filter((m) => {
-				if (matchedIds && !matchedIds.has(m.id)) return false
-				if (options?.tagId && !m.tagIds.includes(options.tagId)) return false
-				if (options?.seriesId && m.seriesId !== options.seriesId) return false
-				return true
-			})
+		const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+		const totalRow = this.db
+			.prepare(`SELECT COUNT(*) AS c FROM meetings m ${whereSql}`)
+			.get(...params) as { c: number }
+		const total = Number(totalRow.c)
+
+		const limit =
+			typeof options?.limit === 'number' && options.limit > 0
+				? Math.min(500, Math.floor(options.limit))
+				: null
+		const offset =
+			typeof options?.offset === 'number' && options.offset > 0 ? Math.floor(options.offset) : 0
+
+		const limitSql = limit !== null ? 'LIMIT ? OFFSET ?' : ''
+		const queryParams: SQLInputValue[] = limit !== null ? [...params, limit, offset] : [...params]
+
+		const rows = this.db
+			.prepare(
+				`SELECT
+					m.id, m.title, m.scene, m.status, m.mode, m.languages, m.dir_name,
+					m.parent_meeting_id, p.title AS parent_title,
+					m.series_id, s.name AS series_name,
+					m.agenda, m.description, m.duration_sec, m.artifact_count,
+					m.snippet, m.overview, m.decisions_json, m.translation_json,
+					m.created_at, m.updated_at
+				 FROM meetings m
+				 LEFT JOIN meetings p ON p.id = m.parent_meeting_id
+				 LEFT JOIN meeting_series s ON s.id = m.series_id
+				 ${whereSql}
+				 ORDER BY m.created_at DESC
+				 ${limitSql}`,
+			)
+			.all(...queryParams) as Array<Record<string, unknown>>
+
+		const ids = rows.map((r) => String(r.id))
+		const tagMap = this.loadTagIdsByMeetings(ids)
+		const meetings = rows.map((row) => this.mapSummaryRow(row, tagMap.get(String(row.id)) ?? []))
+
+		return {
+			meetings,
+			total,
+			hasMore: limit !== null ? offset + meetings.length < total : false,
+		}
+	}
+
+	listMeetings(options?: ListMeetingsOptions): MeetingSummary[] {
+		return this.listMeetingsPage(options).meetings
 	}
 
 	getMeeting(id: string): MeetingDetail | null {
-		const row = this.db.prepare('SELECT * FROM meetings WHERE id = ?').get(id) as
-			| Record<string, unknown>
-			| undefined
+		const row = this.db
+			.prepare(
+				`SELECT
+					m.id, m.title, m.scene, m.status, m.mode, m.languages, m.dir_name,
+					m.parent_meeting_id, p.title AS parent_title,
+					m.series_id, s.name AS series_name,
+					m.agenda, m.description, m.duration_sec, m.artifact_count,
+					m.snippet, m.overview, m.decisions_json, m.translation_json,
+					m.created_at, m.updated_at,
+					d.workspace_json, d.notes_json, d.roso_progress_json
+				 FROM meetings m
+				 LEFT JOIN meetings p ON p.id = m.parent_meeting_id
+				 LEFT JOIN meeting_series s ON s.id = m.series_id
+				 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
+				 WHERE m.id = ?`,
+			)
+			.get(id) as Record<string, unknown> | undefined
 		if (!row) return null
 
-		const parentMap = new Map<string, string>()
-		if (typeof row.parent_meeting_id === 'string') {
-			const p = this.db
-				.prepare('SELECT title FROM meetings WHERE id = ?')
-				.get(row.parent_meeting_id) as { title: string } | undefined
-			if (p) parentMap.set(row.parent_meeting_id, p.title)
-		}
-		const seriesMap = new Map(this.listSeries().map((s) => [s.id, s.name]))
-		const tagOrderMap = new Map(this.listTags().map((t) => [t.id, t.sortOrder]))
+		const tagMap = this.loadTagIdsByMeetings([id])
+		const summary = this.mapSummaryRow(row, tagMap.get(id) ?? [])
 
-		const summary = this.mapSummaryRow(row, parentMap, seriesMap, tagOrderMap)
 		const turnRows = this.db
-			.prepare('SELECT turn_json FROM transcript_turns WHERE meeting_id = ? ORDER BY seq ASC')
-			.all(id) as Array<{ turn_json: string }>
-		const turns = turnRows.map((r) => JSON.parse(r.turn_json) as TranscriptTurn)
+			.prepare(
+				`SELECT id, track, speaker, at_clock, start_ms, end_ms, text, translation,
+					is_final, refined, overlap, paralinguistics_json
+				 FROM transcript_turns
+				 WHERE meeting_id = ?
+				 ORDER BY seq ASC`,
+			)
+			.all(id) as Array<Record<string, unknown>>
+		const turns = turnRows.map(mapTurnRow)
 
 		const annRows = this.db
-			.prepare('SELECT annotation_json FROM annotations WHERE meeting_id = ? ORDER BY seq DESC')
-			.all(id) as Array<{ annotation_json: string }>
-		const annotations = annRows.map((r) => JSON.parse(r.annotation_json) as UserAnnotation)
+			.prepare(
+				`SELECT id, meeting_id, scope, target_id, quote, note, status, result, created_at
+				 FROM annotations
+				 WHERE meeting_id = ?
+				 ORDER BY seq DESC`,
+			)
+			.all(id) as Array<Record<string, unknown>>
+		const annotations = annRows.map(mapAnnotationRow)
 
 		const runRows = this.db
-			.prepare('SELECT meeting_ids_json, run_json FROM plugin_runs ORDER BY created_at DESC')
-			.all() as Array<{ meeting_ids_json: string; run_json: string }>
-		const pluginRuns = runRows
-			.filter((r) => (JSON.parse(r.meeting_ids_json) as string[]).includes(id))
-			.map((r) => JSON.parse(r.run_json) as PluginRunRecord)
+			.prepare(
+				`SELECT pr.run_json
+				 FROM plugin_run_meetings prm
+				 JOIN plugin_runs pr ON pr.run_id = prm.run_id
+				 WHERE prm.meeting_id = ?
+				 ORDER BY pr.created_at DESC`,
+			)
+			.all(id) as Array<{ run_json: string }>
+		const pluginRuns = runRows.map((r) => JSON.parse(r.run_json) as PluginRunRecord)
 
-		const rawWorkspace = JSON.parse(String(row.workspace_json)) as WorkspaceDocument
+		const rawWorkspace =
+			typeof row.workspace_json === 'string'
+				? (JSON.parse(row.workspace_json) as WorkspaceDocument)
+				: {
+						meetingId: id,
+						revision: 1,
+						executiveSummary: { overview: '', decisions: [], actions: [] },
+						entities: [],
+						timelineNodes: [],
+					}
 		const workspace: WorkspaceDocument = {
 			...rawWorkspace,
 			entities: Array.isArray(rawWorkspace.entities) ? rawWorkspace.entities : [],
 		}
-		const notes = JSON.parse(String(row.notes_json)) as PostMeetingNotes
-		let rosoProgress: RosoProgressState | undefined
-		if (typeof row.roso_progress_json === 'string' && row.roso_progress_json.trim() !== '{}') {
-			try {
-				const parsed = JSON.parse(row.roso_progress_json) as Partial<RosoProgressState>
-				if (parsed && typeof parsed === 'object') {
-					rosoProgress = {
-						...(typeof parsed.lastProcessedTurnId === 'string' && parsed.lastProcessedTurnId
-							? { lastProcessedTurnId: parsed.lastProcessedTurnId }
-							: {}),
-						lastProcessedTurnSeq:
-							typeof parsed.lastProcessedTurnSeq === 'number' ? parsed.lastProcessedTurnSeq : 0,
-						incrementalRunsSinceConsolidation:
-							typeof parsed.incrementalRunsSinceConsolidation === 'number'
-								? parsed.incrementalRunsSinceConsolidation
-								: 0,
-						turnsSinceConsolidation:
-							typeof parsed.turnsSinceConsolidation === 'number'
-								? parsed.turnsSinceConsolidation
-								: 0,
-						charsSinceConsolidation:
-							typeof parsed.charsSinceConsolidation === 'number'
-								? parsed.charsSinceConsolidation
-								: 0,
-						annotationsSinceConsolidation:
-							typeof parsed.annotationsSinceConsolidation === 'number'
-								? parsed.annotationsSinceConsolidation
-								: 0,
-						...(typeof parsed.lastRunAt === 'string' && parsed.lastRunAt
-							? { lastRunAt: parsed.lastRunAt }
-							: {}),
-						...(typeof parsed.lastConsolidatedAt === 'string' && parsed.lastConsolidatedAt
-							? { lastConsolidatedAt: parsed.lastConsolidatedAt }
-							: {}),
-					}
-				}
-			} catch {
-				rosoProgress = undefined
-			}
-		}
+		const notes: PostMeetingNotes =
+			typeof row.notes_json === 'string'
+				? (JSON.parse(row.notes_json) as PostMeetingNotes)
+				: { overview: '', decisions: [], actions: [], risks: [], chapters: [] }
+		const rosoProgress = parseRosoProgress(row.roso_progress_json)
 
 		return {
 			...summary,
@@ -679,24 +877,59 @@ export class WorkspaceVault {
 	}
 
 	private refreshFtsForMeeting(id: string): void {
-		const detail = this.getMeeting(id)
-		if (!detail) return
-		const tagNameMap = new Map(this.listTags().map((t) => [t.id, t.name]))
+		const row = this.db
+			.prepare(
+				`SELECT m.title, m.description, m.agenda, m.overview, m.decisions_json,
+					s.name AS series_name, d.workspace_json, d.notes_json
+				 FROM meetings m
+				 LEFT JOIN meeting_series s ON s.id = m.series_id
+				 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
+				 WHERE m.id = ?`,
+			)
+			.get(id) as Record<string, unknown> | undefined
+		if (!row) return
+
+		const tagRows = this.db
+			.prepare(
+				`SELECT t.name
+				 FROM meeting_tags mt
+				 JOIN tags t ON t.id = mt.tag_id
+				 WHERE mt.meeting_id = ?`,
+			)
+			.all(id) as Array<{ name: string }>
+
+		const turnRows = this.db
+			.prepare(
+				'SELECT text, translation FROM transcript_turns WHERE meeting_id = ? ORDER BY seq ASC',
+			)
+			.all(id) as Array<{ text: string; translation: string | null }>
+
+		const decisions = JSON.parse(String(row.decisions_json || '[]')) as string[]
+		const workspace =
+			typeof row.workspace_json === 'string'
+				? (JSON.parse(row.workspace_json) as Partial<WorkspaceDocument>)
+				: undefined
+		const notes =
+			typeof row.notes_json === 'string'
+				? (JSON.parse(row.notes_json) as Partial<PostMeetingNotes>)
+				: undefined
+
 		const body = [
-			detail.description,
-			detail.agenda,
-			detail.overview,
-			detail.seriesName ?? '',
-			...detail.tagIds.map((tid) => tagNameMap.get(tid) ?? ''),
-			...detail.decisions,
-			...detail.workspace.entities.map((e) =>
-				[e.name, ...e.aliases, e.speakerLabel ?? '', e.relation ?? ''].join(' '),
+			String(row.description ?? ''),
+			String(row.agenda ?? ''),
+			String(row.overview ?? ''),
+			typeof row.series_name === 'string' ? row.series_name : '',
+			...tagRows.map((t) => t.name),
+			...decisions,
+			...(workspace?.entities ?? []).map((e) =>
+				[e.name, ...(e.aliases ?? []), e.speakerLabel ?? '', e.relation ?? ''].join(' '),
 			),
-			...detail.turns.map((t) => `${t.text} ${t.translation ?? ''}`),
-			...detail.notes.decisions,
-			detail.notes.overview,
+			...turnRows.map((t) => (t.translation ? `${t.text} ${t.translation}` : t.text)),
+			...(notes?.decisions ?? []),
+			notes?.overview ?? '',
 		].join('\n')
-		this.updateFts(id, detail.title, body)
+
+		this.updateFts(id, String(row.title), body)
 	}
 
 	updateMeetingStatus(
@@ -709,13 +942,18 @@ export class WorkspaceVault {
 			languages?: string
 		},
 	): MeetingSummary | null {
-		const detail = this.getMeeting(id)
-		if (!detail) return null
-		const status = patch.status ?? detail.status
-		const mode = patch.mode ?? detail.mode
-		const durationSec = patch.durationSec ?? detail.durationSec
-		const translation = patch.translation ?? detail.translation
-		const languages = patch.languages ?? detail.languages
+		const row = this.db
+			.prepare(
+				'SELECT status, mode, duration_sec, translation_json, languages FROM meetings WHERE id = ?',
+			)
+			.get(id) as Record<string, unknown> | undefined
+		if (!row) return null
+		const status = patch.status ?? (String(row.status) as MeetingStatus)
+		const mode = patch.mode ?? (String(row.mode) as RecordingMode)
+		const durationSec = patch.durationSec ?? Number(row.duration_sec)
+		const translation =
+			patch.translation ?? (JSON.parse(String(row.translation_json)) as TranslationSettings)
+		const languages = patch.languages ?? String(row.languages)
 		const updatedAt = new Date().toISOString()
 
 		this.db
@@ -726,19 +964,10 @@ export class WorkspaceVault {
 			)
 			.run(status, mode, durationSec, JSON.stringify(translation), languages, updatedAt, id)
 
-		const updated = this.getMeeting(id)
-		if (updated) {
-			const {
-				turns: _t,
-				workspace: _w,
-				annotations: _a,
-				notes: _n,
-				pluginRuns: _p,
-				hasAudio: _h,
-				...summary
-			} = updated
+		const summary = this.getMeetingSummary(id)
+		if (summary) {
 			writeFileSync(
-				join(this.meetingDir(updated.dirName), 'meta.json'),
+				join(this.meetingDir(summary.dirName), 'meta.json'),
 				`${JSON.stringify(summary, null, 2)}\n`,
 				'utf8',
 			)
@@ -747,33 +976,47 @@ export class WorkspaceVault {
 		return null
 	}
 
-	private writeMeetingMetaAndContext(updated: MeetingDetail): MeetingSummary {
-		const dir = this.meetingDir(updated.dirName)
+	private getMeetingSummary(id: string): MeetingSummary | null {
+		const row = this.db
+			.prepare(
+				`SELECT
+					m.id, m.title, m.scene, m.status, m.mode, m.languages, m.dir_name,
+					m.parent_meeting_id, p.title AS parent_title,
+					m.series_id, s.name AS series_name,
+					m.agenda, m.description, m.duration_sec, m.artifact_count,
+					m.snippet, m.overview, m.decisions_json, m.translation_json,
+					m.created_at, m.updated_at
+				 FROM meetings m
+				 LEFT JOIN meetings p ON p.id = m.parent_meeting_id
+				 LEFT JOIN meeting_series s ON s.id = m.series_id
+				 WHERE m.id = ?`,
+			)
+			.get(id) as Record<string, unknown> | undefined
+		if (!row) return null
+		const tagMap = this.loadTagIdsByMeetings([id])
+		return this.mapSummaryRow(row, tagMap.get(id) ?? [])
+	}
+
+	private writeMeetingMetaAndContext(
+		summary: MeetingSummary,
+		annotations: UserAnnotation[],
+	): MeetingSummary {
+		const dir = this.meetingDir(summary.dirName)
 		const tagNameMap = new Map(this.listTags().map((t) => [t.id, t.name]))
-		const {
-			turns: _t,
-			workspace: _w,
-			annotations: _a,
-			notes: _n,
-			pluginRuns: _p,
-			hasAudio: _h,
-			rosoProgress: _rp,
-			...summary
-		} = updated
 		writeFileSync(join(dir, 'meta.json'), `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
 		writeFileSync(
 			join(dir, 'context.md'),
 			serializeContextToMarkdown({
-				title: updated.title,
-				scene: updated.scene,
-				agenda: updated.agenda,
-				description: updated.description,
-				parentTitle: updated.parentTitle,
-				seriesName: updated.seriesName,
-				tagNames: updated.tagIds
+				title: summary.title,
+				scene: summary.scene,
+				agenda: summary.agenda,
+				description: summary.description,
+				parentTitle: summary.parentTitle,
+				seriesName: summary.seriesName,
+				tagNames: summary.tagIds
 					.map((tid) => tagNameMap.get(tid))
 					.filter((v): v is string => Boolean(v)),
-				annotations: updated.annotations,
+				annotations,
 			}),
 			'utf8',
 		)
@@ -795,255 +1038,441 @@ export class WorkspaceVault {
 			tagIds?: string[]
 		},
 	): MeetingSummary | null {
-		const detail = this.getMeeting(id)
-		if (!detail) return null
+		const existing = this.getMeetingSummary(id)
+		if (!existing) return null
 
 		const nextTitle =
 			typeof patch.title === 'string' && patch.title.trim()
 				? patch.title.trim().slice(0, 120)
-				: detail.title
+				: existing.title
 		const nextDescription =
 			typeof patch.description === 'string'
 				? patch.description.trim().slice(0, 240)
-				: detail.description
+				: existing.description
 		const nextSeriesId =
 			patch.seriesId === undefined
-				? (detail.seriesId ?? null)
+				? (existing.seriesId ?? null)
 				: patch.seriesId === null || patch.seriesId === ''
 					? null
-					: (this.listSeries().find((s) => s.id === patch.seriesId)?.id ?? null)
-		const nextTagIds =
-			patch.tagIds === undefined ? detail.tagIds : this.normalizeTagIds(patch.tagIds)
-		const nextSnippet = nextDescription ? nextDescription.slice(0, 90) : detail.snippet
+					: ((
+							this.db.prepare('SELECT id FROM meeting_series WHERE id = ?').get(patch.seriesId) as
+								| { id: string }
+								| undefined
+						)?.id ?? null)
+		const nextTagIds = patch.tagIds === undefined ? null : this.normalizeTagIds(patch.tagIds)
+		const nextSnippet = nextDescription ? nextDescription.slice(0, 90) : existing.snippet
 		const updatedAt = new Date().toISOString()
 
-		this.db
+		this.transaction(() => {
+			this.db
+				.prepare(
+					'UPDATE meetings SET title = ?, description = ?, series_id = ?, snippet = ?, updated_at = ? WHERE id = ?',
+				)
+				.run(nextTitle, nextDescription, nextSeriesId, nextSnippet, updatedAt, id)
+
+			if (nextTagIds !== null) {
+				this.replaceMeetingTags(id, nextTagIds)
+			}
+			this.refreshFtsForMeeting(id)
+		})
+
+		const updatedSummary = this.getMeetingSummary(id)
+		if (!updatedSummary) return null
+
+		const annRows = this.db
 			.prepare(
-				'UPDATE meetings SET title = ?, description = ?, series_id = ?, tag_ids_json = ?, snippet = ?, updated_at = ? WHERE id = ?',
+				`SELECT id, meeting_id, scope, target_id, quote, note, status, result, created_at
+				 FROM annotations WHERE meeting_id = ? ORDER BY seq DESC`,
 			)
-			.run(
-				nextTitle,
-				nextDescription,
-				nextSeriesId,
-				JSON.stringify(nextTagIds),
-				nextSnippet,
-				updatedAt,
-				id,
-			)
+			.all(id) as Array<Record<string, unknown>>
+		const annotations = annRows.map(mapAnnotationRow)
 
-		const updated = this.getMeeting(id)
-		if (!updated) return null
-
-		const summary = this.writeMeetingMetaAndContext(updated)
-		if (nextTitle !== detail.title) {
-			const dir = this.meetingDir(updated.dirName)
-			writeFileSync(
-				join(dir, 'transcript.md'),
-				serializeTranscriptToMarkdown(updated.title, updated.turns),
-				'utf8',
-			)
-			writeFileSync(
-				join(dir, 'notes.md'),
-				serializeNotesToMarkdown(updated.title, updated.notes),
-				'utf8',
-			)
+		this.writeMeetingMetaAndContext(updatedSummary, annotations)
+		if (nextTitle !== existing.title) {
+			const detail = this.getMeeting(id)
+			if (detail) {
+				const dir = this.meetingDir(detail.dirName)
+				writeFileSync(
+					join(dir, 'transcript.md'),
+					serializeTranscriptToMarkdown(detail.title, detail.turns),
+					'utf8',
+				)
+				writeFileSync(
+					join(dir, 'notes.md'),
+					serializeNotesToMarkdown(detail.title, detail.notes),
+					'utf8',
+				)
+			}
 		}
-		this.refreshFtsForMeeting(id)
-		return summary
+		return updatedSummary
 	}
 
 	saveRosoProgress(meetingId: string, progress: RosoProgressState): void {
 		this.db
-			.prepare('UPDATE meetings SET roso_progress_json = ? WHERE id = ?')
-			.run(JSON.stringify(progress), meetingId)
+			.prepare(
+				'UPDATE meeting_documents SET roso_progress_json = ?, updated_at = ? WHERE meeting_id = ?',
+			)
+			.run(JSON.stringify(progress), new Date().toISOString(), meetingId)
 	}
 
 	deleteMeeting(id: string): boolean {
-		const detail = this.getMeeting(id)
-		if (!detail) return false
+		const row = this.db.prepare('SELECT dir_name FROM meetings WHERE id = ?').get(id) as
+			| { dir_name: string }
+			| undefined
+		if (!row) return false
 
-		this.db
-			.prepare('UPDATE meetings SET parent_meeting_id = NULL WHERE parent_meeting_id = ?')
-			.run(id)
-		this.db
-			.prepare("DELETE FROM plugin_runs WHERE scope = 'meeting' AND meeting_ids_json = ?")
-			.run(JSON.stringify([id]))
-		this.db.prepare('DELETE FROM transcript_turns WHERE meeting_id = ?').run(id)
-		this.db.prepare('DELETE FROM annotations WHERE meeting_id = ?').run(id)
-		this.db.prepare('DELETE FROM meetings_fts WHERE meeting_id = ?').run(id)
-		this.db.prepare('DELETE FROM meetings WHERE id = ?').run(id)
-		rmSync(this.meetingDir(detail.dirName), { recursive: true, force: true })
+		this.transaction(() => {
+			this.db
+				.prepare(
+					`DELETE FROM plugin_runs
+					 WHERE scope = 'meeting'
+					   AND run_id IN (SELECT run_id FROM plugin_run_meetings WHERE meeting_id = ?)`,
+				)
+				.run(id)
+			this.db.prepare('DELETE FROM meetings_fts WHERE meeting_id = ?').run(id)
+			this.db.prepare('DELETE FROM meetings WHERE id = ?').run(id)
+		})
+
+		rmSync(this.meetingDir(row.dir_name), { recursive: true, force: true })
 		return true
 	}
 
 	appendOrUpdateTurn(meetingId: string, turn: TranscriptTurn): TranscriptTurn[] {
-		const detail = this.getMeeting(meetingId)
-		if (!detail) return []
+		const meta = this.db
+			.prepare('SELECT title, dir_name, snippet FROM meetings WHERE id = ?')
+			.get(meetingId) as { title: string; dir_name: string; snippet: string } | undefined
+		if (!meta) return []
 
-		const existingIdx = detail.turns.findIndex((t) => t.id === turn.id)
-		if (existingIdx >= 0) {
-			this.db
-				.prepare('UPDATE transcript_turns SET turn_json = ? WHERE meeting_id = ? AND id = ?')
-				.run(JSON.stringify(turn), meetingId, turn.id)
-		} else {
+		const nextTurns = this.transaction(() => {
+			const existing = this.db
+				.prepare('SELECT seq FROM transcript_turns WHERE meeting_id = ? AND id = ?')
+				.get(meetingId, turn.id) as { seq: number } | undefined
+
+			if (existing) {
+				this.db
+					.prepare(
+						`UPDATE transcript_turns
+						 SET track = ?, speaker = ?, at_clock = ?, start_ms = ?, end_ms = ?,
+							 text = ?, translation = ?, is_final = ?, refined = ?, overlap = ?, paralinguistics_json = ?
+						 WHERE meeting_id = ? AND id = ?`,
+					)
+					.run(
+						turn.track,
+						turn.speaker,
+						turn.at,
+						turn.startMs,
+						turn.endMs,
+						turn.text,
+						turn.translation ?? null,
+						turn.final ? 1 : 0,
+						turn.refined ? 1 : 0,
+						turn.overlap ? 1 : 0,
+						turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
+						meetingId,
+						turn.id,
+					)
+			} else {
+				const maxRow = this.db
+					.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM transcript_turns WHERE meeting_id = ?')
+					.get(meetingId) as { m: number }
+				this.db
+					.prepare(
+						`INSERT INTO transcript_turns (
+							meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms,
+							text, translation, is_final, refined, overlap, paralinguistics_json
+						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					)
+					.run(
+						meetingId,
+						turn.id,
+						Number(maxRow.m) + 1,
+						turn.track,
+						turn.speaker,
+						turn.at,
+						turn.startMs,
+						turn.endMs,
+						turn.text,
+						turn.translation ?? null,
+						turn.final ? 1 : 0,
+						turn.refined ? 1 : 0,
+						turn.overlap ? 1 : 0,
+						turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
+					)
+			}
+
+			const turnRows = this.db
+				.prepare(
+					`SELECT id, track, speaker, at_clock, start_ms, end_ms, text, translation,
+						is_final, refined, overlap, paralinguistics_json
+					 FROM transcript_turns WHERE meeting_id = ? ORDER BY seq ASC`,
+				)
+				.all(meetingId) as Array<Record<string, unknown>>
+			const turns = turnRows.map(mapTurnRow)
+
+			const snippet = turn.text.slice(0, 90) || meta.snippet
+			const hasEn = turns.some((t) => /[a-zA-Z]{4,}/.test(t.text))
+			const hasZh = turns.some((t) => /[\u4e00-\u9fff]/.test(t.text))
+			const languages = hasEn && hasZh ? '中英' : hasEn ? 'English' : '中文'
+
 			this.db
 				.prepare(
-					'INSERT INTO transcript_turns (id, meeting_id, seq, turn_json) VALUES (?, ?, ?, ?)',
+					'UPDATE meetings SET snippet = ?, languages = ?, turn_count = ?, updated_at = ? WHERE id = ?',
 				)
-				.run(turn.id, meetingId, detail.turns.length + 1, JSON.stringify(turn))
-		}
+				.run(snippet, languages, turns.length, new Date().toISOString(), meetingId)
 
-		const nextTurns =
-			existingIdx >= 0
-				? detail.turns.map((t, i) => (i === existingIdx ? turn : t))
-				: [...detail.turns, turn]
-
-		const snippet = turn.text.slice(0, 90) || detail.snippet
-		const hasEn = nextTurns.some((t) => /[a-zA-Z]{4,}/.test(t.text))
-		const hasZh = nextTurns.some((t) => /[\u4e00-\u9fff]/.test(t.text))
-		const languages = hasEn && hasZh ? '中英' : hasEn ? 'English' : '中文'
-
-		this.db
-			.prepare('UPDATE meetings SET snippet = ?, languages = ?, updated_at = ? WHERE id = ?')
-			.run(snippet, languages, new Date().toISOString(), meetingId)
+			this.refreshFtsForMeeting(meetingId)
+			return turns
+		})
 
 		writeFileSync(
-			join(this.meetingDir(detail.dirName), 'transcript.md'),
-			serializeTranscriptToMarkdown(detail.title, nextTurns),
+			join(this.meetingDir(meta.dir_name), 'transcript.md'),
+			serializeTranscriptToMarkdown(meta.title, nextTurns),
 			'utf8',
 		)
-		this.refreshFtsForMeeting(meetingId)
 		return nextTurns
 	}
 
 	replaceAllTurns(meetingId: string, turns: readonly TranscriptTurn[]): void {
-		const detail = this.getMeeting(meetingId)
-		if (!detail) return
-		this.db.prepare('DELETE FROM transcript_turns WHERE meeting_id = ?').run(meetingId)
-		const stmt = this.db.prepare(
-			'INSERT INTO transcript_turns (id, meeting_id, seq, turn_json) VALUES (?, ?, ?, ?)',
-		)
-		turns.forEach((turn, idx) => {
-			stmt.run(turn.id, meetingId, idx + 1, JSON.stringify(turn))
+		const meta = this.db
+			.prepare('SELECT title, dir_name FROM meetings WHERE id = ?')
+			.get(meetingId) as { title: string; dir_name: string } | undefined
+		if (!meta) return
+
+		this.transaction(() => {
+			this.db.prepare('DELETE FROM transcript_turns WHERE meeting_id = ?').run(meetingId)
+			const stmt = this.db.prepare(
+				`INSERT INTO transcript_turns (
+					meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms,
+					text, translation, is_final, refined, overlap, paralinguistics_json
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			turns.forEach((turn, idx) => {
+				stmt.run(
+					meetingId,
+					turn.id,
+					idx + 1,
+					turn.track,
+					turn.speaker,
+					turn.at,
+					turn.startMs,
+					turn.endMs,
+					turn.text,
+					turn.translation ?? null,
+					turn.final ? 1 : 0,
+					turn.refined ? 1 : 0,
+					turn.overlap ? 1 : 0,
+					turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
+				)
+			})
+			this.db
+				.prepare('UPDATE meetings SET turn_count = ?, updated_at = ? WHERE id = ?')
+				.run(turns.length, new Date().toISOString(), meetingId)
+			this.refreshFtsForMeeting(meetingId)
 		})
+
 		writeFileSync(
-			join(this.meetingDir(detail.dirName), 'transcript.md'),
-			serializeTranscriptToMarkdown(detail.title, turns),
+			join(this.meetingDir(meta.dir_name), 'transcript.md'),
+			serializeTranscriptToMarkdown(meta.title, turns),
 			'utf8',
 		)
-		this.refreshFtsForMeeting(meetingId)
 	}
 
 	saveWorkspace(meetingId: string, workspace: WorkspaceDocument): void {
-		const detail = this.getMeeting(meetingId)
-		if (!detail) return
-		const overview = workspace.executiveSummary.overview || detail.overview
-		const decisions = workspace.executiveSummary.decisions
-		const snippet = detail.description || overview.slice(0, 90) || detail.snippet
+		const meta = this.db
+			.prepare('SELECT dir_name, description, overview, snippet FROM meetings WHERE id = ?')
+			.get(meetingId) as
+			| { dir_name: string; description: string; overview: string; snippet: string }
+			| undefined
+		if (!meta) return
 
-		this.db
-			.prepare(
-				`UPDATE meetings
-				 SET workspace_json = ?, overview = ?, decisions_json = ?, snippet = ?, updated_at = ?
-				 WHERE id = ?`,
-			)
-			.run(
-				JSON.stringify(workspace),
-				overview,
-				JSON.stringify(decisions),
-				snippet,
-				new Date().toISOString(),
-				meetingId,
-			)
+		const overview = workspace.executiveSummary.overview || meta.overview
+		const decisions = workspace.executiveSummary.decisions
+		const snippet = meta.description || overview.slice(0, 90) || meta.snippet
+		const updatedAt = new Date().toISOString()
+
+		this.transaction(() => {
+			this.db
+				.prepare(
+					`UPDATE meetings
+					 SET overview = ?, decisions_json = ?, snippet = ?, updated_at = ?
+					 WHERE id = ?`,
+				)
+				.run(overview, JSON.stringify(decisions), snippet, updatedAt, meetingId)
+
+			this.db
+				.prepare(
+					'UPDATE meeting_documents SET workspace_json = ?, updated_at = ? WHERE meeting_id = ?',
+				)
+				.run(JSON.stringify(workspace), updatedAt, meetingId)
+
+			this.refreshFtsForMeeting(meetingId)
+		})
 
 		writeFileSync(
-			join(this.meetingDir(detail.dirName), 'workspace.md'),
+			join(this.meetingDir(meta.dir_name), 'workspace.md'),
 			serializeWorkspaceToMarkdown(workspace),
 			'utf8',
 		)
-		this.refreshFtsForMeeting(meetingId)
 	}
 
 	saveNotes(meetingId: string, notes: PostMeetingNotes): void {
-		const detail = this.getMeeting(meetingId)
-		if (!detail) return
-		const overview = notes.overview || detail.overview
-		const decisions = notes.decisions.length > 0 ? notes.decisions : detail.decisions
+		const meta = this.db
+			.prepare('SELECT title, dir_name, overview, decisions_json FROM meetings WHERE id = ?')
+			.get(meetingId) as
+			| { title: string; dir_name: string; overview: string; decisions_json: string }
+			| undefined
+		if (!meta) return
 
-		this.db
-			.prepare(
-				`UPDATE meetings
-				 SET notes_json = ?, overview = ?, decisions_json = ?, updated_at = ?
-				 WHERE id = ?`,
-			)
-			.run(
-				JSON.stringify(notes),
-				overview,
-				JSON.stringify(decisions),
-				new Date().toISOString(),
-				meetingId,
-			)
+		const existingDecisions = JSON.parse(meta.decisions_json || '[]') as string[]
+		const overview = notes.overview || meta.overview
+		const decisions = notes.decisions.length > 0 ? notes.decisions : existingDecisions
+		const updatedAt = new Date().toISOString()
+
+		this.transaction(() => {
+			this.db
+				.prepare(
+					`UPDATE meetings
+					 SET overview = ?, decisions_json = ?, updated_at = ?
+					 WHERE id = ?`,
+				)
+				.run(overview, JSON.stringify(decisions), updatedAt, meetingId)
+
+			this.db
+				.prepare('UPDATE meeting_documents SET notes_json = ?, updated_at = ? WHERE meeting_id = ?')
+				.run(JSON.stringify(notes), updatedAt, meetingId)
+
+			this.refreshFtsForMeeting(meetingId)
+		})
 
 		writeFileSync(
-			join(this.meetingDir(detail.dirName), 'notes.md'),
-			serializeNotesToMarkdown(detail.title, notes),
+			join(this.meetingDir(meta.dir_name), 'notes.md'),
+			serializeNotesToMarkdown(meta.title, notes),
 			'utf8',
 		)
-		this.refreshFtsForMeeting(meetingId)
 	}
 
 	upsertAnnotation(annotation: UserAnnotation): UserAnnotation {
-		const detail = this.getMeeting(annotation.meetingId)
-		if (!detail) return annotation
+		const summary = this.getMeetingSummary(annotation.meetingId)
+		if (!summary) return annotation
 
-		const exists = detail.annotations.some((a) => a.id === annotation.id)
-		if (exists) {
-			this.db
-				.prepare('UPDATE annotations SET annotation_json = ? WHERE id = ?')
-				.run(JSON.stringify(annotation), annotation.id)
-		} else {
-			this.db
-				.prepare(
-					'INSERT INTO annotations (id, meeting_id, seq, annotation_json) VALUES (?, ?, ?, ?)',
-				)
-				.run(
-					annotation.id,
-					annotation.meetingId,
-					detail.annotations.length + 1,
-					JSON.stringify(annotation),
-				)
-		}
+		this.transaction(() => {
+			const exists = this.db
+				.prepare('SELECT id FROM annotations WHERE id = ?')
+				.get(annotation.id) as { id: string } | undefined
 
-		const updated = this.getMeeting(annotation.meetingId)
-		if (updated) {
-			this.writeMeetingMetaAndContext(updated)
-		}
+			if (exists) {
+				this.db
+					.prepare(
+						`UPDATE annotations
+						 SET scope = ?, target_id = ?, quote = ?, note = ?, status = ?, result = ?
+						 WHERE id = ?`,
+					)
+					.run(
+						annotation.scope,
+						annotation.targetId,
+						annotation.quote,
+						annotation.note,
+						annotation.status,
+						annotation.result ?? null,
+						annotation.id,
+					)
+			} else {
+				const maxRow = this.db
+					.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM annotations WHERE meeting_id = ?')
+					.get(annotation.meetingId) as { m: number }
+				this.db
+					.prepare(
+						`INSERT INTO annotations (
+							id, meeting_id, seq, scope, target_id, quote, note, status, result, created_at
+						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					)
+					.run(
+						annotation.id,
+						annotation.meetingId,
+						Number(maxRow.m) + 1,
+						annotation.scope,
+						annotation.targetId,
+						annotation.quote,
+						annotation.note,
+						annotation.status,
+						annotation.result ?? null,
+						annotation.createdAt,
+					)
+			}
+		})
+
+		const annRows = this.db
+			.prepare(
+				`SELECT id, meeting_id, scope, target_id, quote, note, status, result, created_at
+				 FROM annotations WHERE meeting_id = ? ORDER BY seq DESC`,
+			)
+			.all(annotation.meetingId) as Array<Record<string, unknown>>
+		this.writeMeetingMetaAndContext(summary, annRows.map(mapAnnotationRow))
 		return annotation
 	}
 
 	savePluginRun(run: PluginRunRecord): void {
-		this.db
-			.prepare(
-				`INSERT INTO plugin_runs (run_id, scope, meeting_ids_json, run_json, created_at)
-				 VALUES (?, ?, ?, ?, ?)
-				 ON CONFLICT(run_id) DO UPDATE SET run_json = excluded.run_json`,
-			)
-			.run(run.runId, run.scope, JSON.stringify(run.meetingIds), JSON.stringify(run), run.createdAt)
+		const fileCount =
+			run.results.filter((r) => r.kind === 'file').length || (run.status === 'succeeded' ? 1 : 0)
+		this.transaction(() => {
+			this.db
+				.prepare(
+					`INSERT INTO plugin_runs (
+						run_id, plugin_id, command_id, scope, status, file_count, run_json, created_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(run_id) DO UPDATE SET
+						status = excluded.status,
+						file_count = excluded.file_count,
+						run_json = excluded.run_json`,
+				)
+				.run(
+					run.runId,
+					run.pluginId,
+					run.commandId,
+					run.scope,
+					run.status,
+					fileCount,
+					JSON.stringify(run),
+					run.createdAt,
+				)
 
-		if (run.status === 'succeeded' && run.scope === 'meeting') {
+			this.db.prepare('DELETE FROM plugin_run_meetings WHERE run_id = ?').run(run.runId)
+			const insertLink = this.db.prepare(
+				'INSERT OR IGNORE INTO plugin_run_meetings (run_id, meeting_id) VALUES (?, ?)',
+			)
+			const existsStmt = this.db.prepare('SELECT id FROM meetings WHERE id = ?')
+			const linkedIds: string[] = []
 			for (const meetingId of run.meetingIds) {
-				const fileCount = run.results.filter((r) => r.kind === 'file').length || 1
-				this.db
-					.prepare('UPDATE meetings SET artifact_count = artifact_count + ? WHERE id = ?')
-					.run(fileCount, meetingId)
+				if (existsStmt.get(meetingId)) {
+					insertLink.run(run.runId, meetingId)
+					linkedIds.push(meetingId)
+				}
 			}
-		}
+
+			if (run.scope === 'meeting') {
+				const recalcStmt = this.db.prepare(`
+					UPDATE meetings
+					SET artifact_count = COALESCE((
+						SELECT SUM(pr.file_count)
+						FROM plugin_run_meetings prm
+						JOIN plugin_runs pr ON pr.run_id = prm.run_id
+						WHERE prm.meeting_id = ?
+						  AND pr.status = 'succeeded'
+						  AND pr.scope = 'meeting'
+					), 0)
+					WHERE id = ?
+				`)
+				for (const meetingId of linkedIds) {
+					recalcStmt.run(meetingId, meetingId)
+				}
+			}
+		})
 	}
 
-	listPluginRuns(): PluginRunRecord[] {
+	listPluginRuns(limit = 200): PluginRunRecord[] {
 		const rows = this.db
-			.prepare('SELECT run_json FROM plugin_runs ORDER BY created_at DESC')
-			.all() as Array<{ run_json: string }>
+			.prepare('SELECT run_json FROM plugin_runs ORDER BY created_at DESC LIMIT ?')
+			.all(Math.max(1, limit)) as Array<{ run_json: string }>
 		return rows.map((r) => JSON.parse(r.run_json) as PluginRunRecord)
 	}
 
@@ -1052,29 +1481,31 @@ export class WorkspaceVault {
 		if (!existsSync(meetingsRoot)) return { rebuiltMeetings: 0 }
 		let count = 0
 
-		for (const entry of readdirSync(meetingsRoot, { withFileTypes: true })) {
-			if (!entry.isDirectory()) continue
-			const dir = join(meetingsRoot, entry.name)
-			const metaPath = join(dir, 'meta.json')
-			if (!existsSync(metaPath)) continue
-			try {
-				const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as MeetingSummary
-				const transcriptText = existsSync(join(dir, 'transcript.md'))
-					? readFileSync(join(dir, 'transcript.md'), 'utf8')
-					: ''
-				const notesText = existsSync(join(dir, 'notes.md'))
-					? readFileSync(join(dir, 'notes.md'), 'utf8')
-					: ''
-				this.updateFts(
-					meta.id,
-					meta.title,
-					`${meta.description ?? ''}\n${meta.agenda}\n${transcriptText}\n${notesText}`,
-				)
-				count++
-			} catch {
-				// Skip malformed directories
+		this.transaction(() => {
+			for (const entry of readdirSync(meetingsRoot, { withFileTypes: true })) {
+				if (!entry.isDirectory()) continue
+				const dir = join(meetingsRoot, entry.name)
+				const metaPath = join(dir, 'meta.json')
+				if (!existsSync(metaPath)) continue
+				try {
+					const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as MeetingSummary
+					const transcriptText = existsSync(join(dir, 'transcript.md'))
+						? readFileSync(join(dir, 'transcript.md'), 'utf8')
+						: ''
+					const notesText = existsSync(join(dir, 'notes.md'))
+						? readFileSync(join(dir, 'notes.md'), 'utf8')
+						: ''
+					this.updateFts(
+						meta.id,
+						meta.title,
+						`${meta.description ?? ''}\n${meta.agenda}\n${transcriptText}\n${notesText}`,
+					)
+					count++
+				} catch {
+					// Skip malformed directories
+				}
 			}
-		}
+		})
 		return { rebuiltMeetings: count }
 	}
 

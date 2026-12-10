@@ -196,6 +196,11 @@ export class AppSettingsStore {
 		this.dbPath = dbPath || env.ROSO_APP_DB_PATH?.trim() || join(homedir(), '.roso', 'app.sqlite')
 		mkdirSync(dirname(this.dbPath), { recursive: true })
 		this.db = new DatabaseSync(this.dbPath)
+		this.db.exec(`
+			PRAGMA journal_mode = WAL;
+			PRAGMA synchronous = NORMAL;
+			PRAGMA busy_timeout = 5000;
+		`)
 		try {
 			chmodSync(this.dbPath, 0o600)
 		} catch {

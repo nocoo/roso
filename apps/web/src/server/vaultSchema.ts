@@ -1,0 +1,469 @@
+import type { DatabaseSync } from 'node:sqlite'
+import type { PluginRunRecord, TranscriptTurn, UserAnnotation } from '../shared/types.ts'
+
+export const VAULT_SCHEMA_VERSION = 2
+
+export function configureSqlitePragmas(db: DatabaseSync): void {
+	db.exec(`
+		PRAGMA journal_mode = WAL;
+		PRAGMA synchronous = NORMAL;
+		PRAGMA foreign_keys = ON;
+		PRAGMA busy_timeout = 5000;
+		PRAGMA temp_store = MEMORY;
+		PRAGMA cache_size = -16000;
+	`)
+}
+
+export function getUserVersion(db: DatabaseSync): number {
+	const row = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined
+	return Number(row?.user_version ?? 0)
+}
+
+export function createVaultSchemaV2(db: DatabaseSync): void {
+	db.exec(`
+		CREATE TABLE IF NOT EXISTS meeting_series (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+			created_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_meeting_series_created
+			ON meeting_series (created_at DESC);
+
+		CREATE TABLE IF NOT EXISTS tags (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+			color TEXT NOT NULL,
+			sort_order INTEGER NOT NULL,
+			created_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_tags_order
+			ON tags (sort_order ASC, created_at ASC);
+
+		CREATE TABLE IF NOT EXISTS meetings (
+			id TEXT PRIMARY KEY,
+			title TEXT NOT NULL,
+			scene TEXT NOT NULL,
+			status TEXT NOT NULL,
+			mode TEXT NOT NULL,
+			languages TEXT NOT NULL,
+			dir_name TEXT NOT NULL UNIQUE,
+			parent_meeting_id TEXT REFERENCES meetings(id) ON DELETE SET NULL,
+			series_id TEXT REFERENCES meeting_series(id) ON DELETE SET NULL,
+			agenda TEXT NOT NULL DEFAULT '',
+			description TEXT NOT NULL DEFAULT '',
+			duration_sec INTEGER NOT NULL DEFAULT 0,
+			turn_count INTEGER NOT NULL DEFAULT 0,
+			artifact_count INTEGER NOT NULL DEFAULT 0,
+			snippet TEXT NOT NULL DEFAULT '',
+			overview TEXT NOT NULL DEFAULT '',
+			decisions_json TEXT NOT NULL DEFAULT '[]',
+			translation_json TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_meetings_created
+			ON meetings (created_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_meetings_series_created
+			ON meetings (series_id, created_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_meetings_status_created
+			ON meetings (status, created_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_meetings_scene_created
+			ON meetings (scene, created_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_meetings_parent
+			ON meetings (parent_meeting_id);
+
+		CREATE TABLE IF NOT EXISTS meeting_documents (
+			meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+			workspace_json TEXT NOT NULL,
+			notes_json TEXT NOT NULL,
+			roso_progress_json TEXT NOT NULL DEFAULT '{}',
+			updated_at TEXT NOT NULL
+		);
+
+		CREATE TABLE IF NOT EXISTS meeting_tags (
+			meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+			tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+			PRIMARY KEY (meeting_id, tag_id)
+		);
+		CREATE INDEX IF NOT EXISTS idx_meeting_tags_tag
+			ON meeting_tags (tag_id, meeting_id);
+
+		CREATE TABLE IF NOT EXISTS transcript_turns (
+			meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+			id TEXT NOT NULL,
+			seq INTEGER NOT NULL,
+			track TEXT NOT NULL,
+			speaker TEXT NOT NULL,
+			at_clock TEXT NOT NULL,
+			start_ms INTEGER NOT NULL,
+			end_ms INTEGER NOT NULL,
+			text TEXT NOT NULL,
+			translation TEXT,
+			is_final INTEGER NOT NULL DEFAULT 1,
+			refined INTEGER NOT NULL DEFAULT 0,
+			overlap INTEGER NOT NULL DEFAULT 0,
+			paralinguistics_json TEXT,
+			PRIMARY KEY (meeting_id, id)
+		);
+		CREATE INDEX IF NOT EXISTS idx_turns_meeting_seq
+			ON transcript_turns (meeting_id, seq ASC);
+		CREATE INDEX IF NOT EXISTS idx_turns_meeting_time
+			ON transcript_turns (meeting_id, start_ms ASC);
+		CREATE INDEX IF NOT EXISTS idx_turns_meeting_speaker
+			ON transcript_turns (meeting_id, speaker);
+
+		CREATE TABLE IF NOT EXISTS annotations (
+			id TEXT PRIMARY KEY,
+			meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+			seq INTEGER NOT NULL,
+			scope TEXT NOT NULL,
+			target_id TEXT NOT NULL,
+			quote TEXT NOT NULL DEFAULT '',
+			note TEXT NOT NULL,
+			status TEXT NOT NULL,
+			result TEXT,
+			created_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_annotations_meeting_seq
+			ON annotations (meeting_id, seq DESC);
+		CREATE INDEX IF NOT EXISTS idx_annotations_meeting_status
+			ON annotations (meeting_id, status);
+
+		CREATE TABLE IF NOT EXISTS plugin_runs (
+			run_id TEXT PRIMARY KEY,
+			plugin_id TEXT NOT NULL,
+			command_id TEXT NOT NULL,
+			scope TEXT NOT NULL,
+			status TEXT NOT NULL,
+			file_count INTEGER NOT NULL DEFAULT 0,
+			run_json TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_plugin_runs_created
+			ON plugin_runs (created_at DESC);
+
+		CREATE TABLE IF NOT EXISTS plugin_run_meetings (
+			run_id TEXT NOT NULL REFERENCES plugin_runs(run_id) ON DELETE CASCADE,
+			meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+			PRIMARY KEY (run_id, meeting_id)
+		);
+		CREATE INDEX IF NOT EXISTS idx_plugin_run_meetings_meeting
+			ON plugin_run_meetings (meeting_id, run_id);
+
+		CREATE VIRTUAL TABLE IF NOT EXISTS meetings_fts USING fts5(
+			meeting_id UNINDEXED,
+			title,
+			body_text
+		);
+	`)
+}
+
+function hasLegacyMeetingsTable(db: DatabaseSync): boolean {
+	const table = db
+		.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meetings'")
+		.get() as { name?: string } | undefined
+	if (!table?.name) return false
+	const cols = (db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>).map(
+		(c) => c.name,
+	)
+	return cols.includes('workspace_json') || cols.includes('tag_ids_json')
+}
+
+function safeParseJson<T>(raw: unknown, fallback: T): T {
+	if (typeof raw !== 'string' || !raw.trim()) return fallback
+	try {
+		return JSON.parse(raw) as T
+	} catch {
+		return fallback
+	}
+}
+
+function asStr(raw: unknown, fallback = ''): string {
+	return typeof raw === 'string' ? raw : fallback
+}
+
+function asNum(raw: unknown, fallback = 0): number {
+	return typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback
+}
+
+function selectIfTableExists(
+	db: DatabaseSync,
+	table: string,
+	sql: string,
+): Array<Record<string, unknown>> {
+	const exists = db
+		.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+		.get(table)
+	return exists ? (db.prepare(sql).all() as Array<Record<string, unknown>>) : []
+}
+
+function migrateV1ToV2(db: DatabaseSync): void {
+	const oldSeries = selectIfTableExists(
+		db,
+		'meeting_series',
+		'SELECT id, name, created_at FROM meeting_series',
+	)
+	const oldTags = selectIfTableExists(
+		db,
+		'tags',
+		'SELECT id, name, color, sort_order, created_at FROM tags',
+	)
+	const oldMeetings = db.prepare('SELECT * FROM meetings').all() as Array<Record<string, unknown>>
+	const oldTurns = selectIfTableExists(
+		db,
+		'transcript_turns',
+		'SELECT id, meeting_id, seq, turn_json FROM transcript_turns',
+	)
+	const oldAnnotations = selectIfTableExists(
+		db,
+		'annotations',
+		'SELECT id, meeting_id, seq, annotation_json FROM annotations',
+	)
+	const oldPluginRuns = selectIfTableExists(
+		db,
+		'plugin_runs',
+		'SELECT run_id, scope, meeting_ids_json, run_json, created_at FROM plugin_runs',
+	)
+	const oldFts = selectIfTableExists(
+		db,
+		'meetings_fts',
+		'SELECT meeting_id, title, body_text FROM meetings_fts',
+	)
+
+	db.exec('PRAGMA foreign_keys = OFF')
+	db.exec('BEGIN IMMEDIATE')
+	try {
+		db.exec(`
+			DROP TABLE IF EXISTS meetings_fts;
+			DROP TABLE IF EXISTS plugin_run_meetings;
+			DROP TABLE IF EXISTS plugin_runs;
+			DROP TABLE IF EXISTS annotations;
+			DROP TABLE IF EXISTS transcript_turns;
+			DROP TABLE IF EXISTS meeting_tags;
+			DROP TABLE IF EXISTS meeting_documents;
+			DROP TABLE IF EXISTS meetings;
+			DROP TABLE IF EXISTS tags;
+			DROP TABLE IF EXISTS meeting_series;
+		`)
+
+		createVaultSchemaV2(db)
+
+		const validSeriesIds = new Set<string>()
+		const insertSeries = db.prepare(
+			'INSERT OR IGNORE INTO meeting_series (id, name, created_at) VALUES (?, ?, ?)',
+		)
+		for (const s of oldSeries) {
+			const id = String(s.id)
+			insertSeries.run(id, String(s.name), String(s.created_at))
+			validSeriesIds.add(id)
+		}
+
+		const validTagIds = new Set<string>()
+		const insertTag = db.prepare(
+			'INSERT OR IGNORE INTO tags (id, name, color, sort_order, created_at) VALUES (?, ?, ?, ?, ?)',
+		)
+		for (const t of oldTags) {
+			const id = String(t.id)
+			insertTag.run(id, String(t.name), String(t.color), Number(t.sort_order), String(t.created_at))
+			validTagIds.add(id)
+		}
+
+		const validMeetingIds = new Set(oldMeetings.map((m) => String(m.id)))
+		const turnCountByMeeting = new Map<string, number>()
+		for (const tr of oldTurns) {
+			const mid = String(tr.meeting_id)
+			turnCountByMeeting.set(mid, (turnCountByMeeting.get(mid) ?? 0) + 1)
+		}
+
+		const insertMeeting = db.prepare(`
+			INSERT INTO meetings (
+				id, title, scene, status, mode, languages, dir_name, parent_meeting_id,
+				series_id, agenda, description, duration_sec, turn_count, artifact_count,
+				snippet, overview, decisions_json, translation_json, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+		const insertDoc = db.prepare(`
+			INSERT INTO meeting_documents (meeting_id, workspace_json, notes_json, roso_progress_json, updated_at)
+			VALUES (?, ?, ?, ?, ?)
+		`)
+		const insertMeetingTag = db.prepare(
+			'INSERT OR IGNORE INTO meeting_tags (meeting_id, tag_id) VALUES (?, ?)',
+		)
+
+		for (const m of oldMeetings) {
+			const id = String(m.id)
+			const parentRaw = asStr(m.parent_meeting_id)
+			const seriesRaw = asStr(m.series_id)
+			const updatedAt = String(m.updated_at)
+
+			insertMeeting.run(
+				id,
+				String(m.title),
+				String(m.scene),
+				String(m.status),
+				String(m.mode),
+				String(m.languages),
+				String(m.dir_name),
+				validMeetingIds.has(parentRaw) ? parentRaw : null,
+				validSeriesIds.has(seriesRaw) ? seriesRaw : null,
+				asStr(m.agenda),
+				asStr(m.description),
+				asNum(m.duration_sec),
+				turnCountByMeeting.get(id) ?? 0,
+				asNum(m.artifact_count),
+				asStr(m.snippet),
+				asStr(m.overview),
+				asStr(m.decisions_json, '[]'),
+				asStr(m.translation_json, '{"enabled":false,"targetLang":"zh","scope":"auto"}'),
+				String(m.created_at),
+				updatedAt,
+			)
+
+			insertDoc.run(
+				id,
+				asStr(
+					m.workspace_json,
+					JSON.stringify({
+						meetingId: id,
+						revision: 1,
+						executiveSummary: { overview: '', decisions: [], actions: [] },
+						entities: [],
+						timelineNodes: [],
+					}),
+				),
+				asStr(m.notes_json, '{"overview":"","decisions":[],"actions":[],"risks":[],"chapters":[]}'),
+				asStr(m.roso_progress_json, '{}'),
+				updatedAt,
+			)
+
+			for (const tid of safeParseJson<string[]>(m.tag_ids_json, [])) {
+				if (validTagIds.has(tid)) insertMeetingTag.run(id, tid)
+			}
+		}
+
+		const insertTurn = db.prepare(`
+			INSERT OR REPLACE INTO transcript_turns (
+				meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms,
+				text, translation, is_final, refined, overlap, paralinguistics_json
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+		for (const row of oldTurns) {
+			const meetingId = String(row.meeting_id)
+			if (!validMeetingIds.has(meetingId)) continue
+			const turn = safeParseJson<Partial<TranscriptTurn>>(row.turn_json, {})
+			insertTurn.run(
+				meetingId,
+				String(row.id),
+				asNum(row.seq, 1),
+				turn.track === 'mic' ? 'mic' : 'remote',
+				asStr(turn.speaker, '远端'),
+				asStr(turn.at, '00:00:00'),
+				asNum(turn.startMs),
+				asNum(turn.endMs),
+				asStr(turn.text),
+				typeof turn.translation === 'string' ? turn.translation : null,
+				turn.final === false ? 0 : 1,
+				turn.refined ? 1 : 0,
+				turn.overlap ? 1 : 0,
+				turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
+			)
+		}
+
+		const insertAnn = db.prepare(`
+			INSERT OR REPLACE INTO annotations (
+				id, meeting_id, seq, scope, target_id, quote, note, status, result, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+		for (const row of oldAnnotations) {
+			const meetingId = String(row.meeting_id)
+			if (!validMeetingIds.has(meetingId)) continue
+			const ann = safeParseJson<Partial<UserAnnotation>>(row.annotation_json, {})
+			insertAnn.run(
+				String(row.id),
+				meetingId,
+				asNum(row.seq, 1),
+				asStr(ann.scope, 'workspace'),
+				asStr(ann.targetId, 'summary'),
+				asStr(ann.quote),
+				asStr(ann.note),
+				asStr(ann.status, 'pending'),
+				typeof ann.result === 'string' ? ann.result : null,
+				asStr(ann.createdAt, new Date().toISOString()),
+			)
+		}
+
+		const insertRun = db.prepare(`
+			INSERT OR REPLACE INTO plugin_runs (
+				run_id, plugin_id, command_id, scope, status, file_count, run_json, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+		const insertRunMeeting = db.prepare(
+			'INSERT OR IGNORE INTO plugin_run_meetings (run_id, meeting_id) VALUES (?, ?)',
+		)
+		for (const row of oldPluginRuns) {
+			const run = safeParseJson<Partial<PluginRunRecord>>(row.run_json, {})
+			const runId = String(row.run_id)
+			const fileCount = Array.isArray(run.results)
+				? run.results.filter((r) => r.kind === 'file').length || 1
+				: 0
+			insertRun.run(
+				runId,
+				asStr(run.pluginId, 'unknown'),
+				asStr(run.commandId, 'run'),
+				String(row.scope),
+				asStr(run.status, 'succeeded'),
+				fileCount,
+				String(row.run_json),
+				String(row.created_at),
+			)
+			for (const mid of safeParseJson<string[]>(row.meeting_ids_json, [])) {
+				if (validMeetingIds.has(mid)) insertRunMeeting.run(runId, mid)
+			}
+		}
+
+		db.exec(`
+			UPDATE meetings
+			SET artifact_count = COALESCE((
+				SELECT SUM(pr.file_count)
+				FROM plugin_run_meetings prm
+				JOIN plugin_runs pr ON pr.run_id = prm.run_id
+				WHERE prm.meeting_id = meetings.id
+				  AND pr.status = 'succeeded'
+				  AND pr.scope = 'meeting'
+			), 0)
+		`)
+
+		const insertFts = db.prepare(
+			'INSERT INTO meetings_fts (meeting_id, title, body_text) VALUES (?, ?, ?)',
+		)
+		for (const f of oldFts) {
+			const mid = String(f.meeting_id)
+			if (validMeetingIds.has(mid)) {
+				insertFts.run(mid, asStr(f.title), asStr(f.body_text))
+			}
+		}
+
+		db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
+		db.exec('COMMIT')
+	} catch (err) {
+		db.exec('ROLLBACK')
+		throw err
+	} finally {
+		db.exec('PRAGMA foreign_keys = ON')
+	}
+}
+
+export function initializeVaultDatabase(db: DatabaseSync): void {
+	configureSqlitePragmas(db)
+	const version = getUserVersion(db)
+	if (version >= VAULT_SCHEMA_VERSION) {
+		createVaultSchemaV2(db)
+		return
+	}
+	if (hasLegacyMeetingsTable(db)) {
+		migrateV1ToV2(db)
+		return
+	}
+	createVaultSchemaV2(db)
+	db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
+}

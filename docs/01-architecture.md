@@ -153,7 +153,20 @@ flowchart LR
         └── artifacts/        # 单场会议插件输出目录（如 artifacts/pptx-deck/presentation.pptx）
 ```
 
-> `roso.sqlite` 提供事务级并发安全与毫秒级跨会议查询；同时每次结构化状态变更均同步刷新对应的 `.md` 文件，保证用户随时用外部阅读器或外部 Agent 直接消费标准 Markdown（v1 核心交付格式）。
+> `roso.sqlite`（Schema v2，`PRAGMA journal_mode=WAL` + `foreign_keys=ON`）提供事务级并发安全与毫秒级跨会议查询；同时每次结构化状态变更均同步刷新对应的 `.md` 文件，保证用户随时用外部阅读器或外部 Agent 直接消费标准 Markdown。
+
+### `roso.sqlite` Schema v2（千级会议扩展模型）
+
+| 表名                                  | 职责与隔离边界                                                                                                       | 核心索引 / 约束                                                                                                                     |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `meetings`                            | 轻量摘要行（不含大 JSON 文档），供列表、筛选、分页与 SQL 聚合扫描                                                    | `(created_at DESC)`, `(series_id, created_at DESC)`, `(status, created_at DESC)`, `(scene, created_at DESC)`, `(parent_meeting_id)` |
+| `meeting_documents`                   | 1:1 存放重型文档（`workspace_json`、`notes_json`、`roso_progress_json`），与列表查询物理隔离                         | `PRIMARY KEY (meeting_id)` `ON DELETE CASCADE`                                                                                      |
+| `tags` / `meeting_tags`               | 全局共享标签及 M:N 关联表；重排仅更新 `tags.sort_order`，删标签级联清理                                              | `idx_tags_order (sort_order, created_at)`, `idx_meeting_tags_tag (tag_id, meeting_id)`                                              |
+| `meeting_series`                      | 会议系列主表，删除系列时会议外键自动置空                                                                             | `UNIQUE COLLATE NOCASE (name)`, `(created_at DESC)`                                                                                 |
+| `transcript_turns`                    | 结构化逐字稿表（`track`, `speaker`, `start_ms`, `end_ms`, `text`, `translation`, `overlap`, `paralinguistics_json`） | `(meeting_id, seq ASC)`, `(meeting_id, start_ms ASC)`, `(meeting_id, speaker)`                                                      |
+| `annotations`                         | 结构化批注表（`scope`, `target_id`, `quote`, `note`, `status`, `result`）                                            | `(meeting_id, seq DESC)`, `(meeting_id, status)`                                                                                    |
+| `plugin_runs` / `plugin_run_meetings` | 插件运行记录及 M:N 会议关联表，精确重算 `artifact_count`                                                             | `(created_at DESC)`, `(meeting_id, run_id)`                                                                                         |
+| `meetings_fts`                        | FTS5 全文检索虚表，覆盖标题、摘要、标签、实体、逐字稿与纪要                                                          | `FTS5 (meeting_id UNINDEXED, title, body_text)`                                                                                     |
 
 ---
 

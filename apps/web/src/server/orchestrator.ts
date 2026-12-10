@@ -2696,6 +2696,9 @@ export class MeetingOrchestrator {
 		if (sealedSummary) this.emit({ type: 'meeting_status', meeting: sealedSummary })
 
 		const finalizeTask = (async () => {
+			if (options?.asyncFinalize) {
+				await new Promise<void>((resolve) => setImmediate(resolve))
+			}
 			const isAborted = () => this.discarded.has(meetingId) || this.sessions.has(meetingId)
 			try {
 				if (isAborted()) return
@@ -3950,11 +3953,20 @@ export class MeetingOrchestrator {
 	}> {
 		const clean = question.trim()
 		if (!clean) throw new Error('Question is required')
-		const allMeetings = this.vault.listMeetings()
-		const targetSummaries =
-			meetingIds && meetingIds.length > 0
-				? allMeetings.filter((m) => meetingIds.includes(m.id)).slice(0, 12)
-				: allMeetings.slice(0, 12)
+		let targetSummaries: ReturnType<WorkspaceVault['listMeetings']>
+		if (meetingIds && meetingIds.length > 0) {
+			const wanted = new Set(meetingIds)
+			targetSummaries = this.vault
+				.listMeetings({ limit: 500 })
+				.filter((m) => wanted.has(m.id))
+				.slice(0, 12)
+		} else {
+			// Combine FTS5 hits (if question matches specific topics) with most recent meetings for 1000+ scale
+			const ftsHits = this.vault.listMeetings({ query: clean, limit: 8 })
+			const seen = new Set(ftsHits.map((m) => m.id))
+			const recent = this.vault.listMeetings({ limit: 12 }).filter((m) => !seen.has(m.id))
+			targetSummaries = [...ftsHits, ...recent].slice(0, 12)
+		}
 
 		const digestBlocks = targetSummaries.map((m) => {
 			const detail = this.vault.getMeeting(m.id)
