@@ -1,6 +1,7 @@
 import {
 	Badge,
 	Button,
+	Checkbox,
 	Dialog,
 	DialogContent,
 	DialogDescription,
@@ -31,9 +32,12 @@ import {
 	SelectValue,
 } from '@nocoo/basalt/components/select'
 import {
-	ArrowDown,
+	AlertTriangle,
+	ArrowDownToLine,
 	ArrowUp,
 	AudioLines,
+	Check,
+	ChevronDown,
 	CornerDownRight,
 	Languages,
 	MessageSquarePlus,
@@ -49,17 +53,27 @@ import {
 	Square,
 	Users,
 } from '@nocoo/basalt/icons'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+	type PointerEvent as ReactPointerEvent,
+	useCallback,
+	useEffect,
+	useMemo,
+	useRef,
+	useState,
+} from 'react'
 import type {
 	AiTelemetryEntry,
 	AiTelemetryStatus,
 	AudioIntelHealth,
+	AudioTrack,
 	MeetingDetail,
 	PublicAppSettings,
 	RecordingMode,
+	TimelineNode,
 	TranscriptTurn,
 	TranslationSettings,
 	UserAnnotation,
+	WorkspaceEntity,
 } from '../../shared/types.ts'
 import {
 	buildSpeakerOrderMap,
@@ -72,10 +86,16 @@ import {
 import { WorkspaceDoc } from '../components/WorkspaceDoc.tsx'
 import {
 	type AppViewTab,
+	buildMeetingTimeline,
+	collectSpeakerCandidates,
 	deriveLiveStageModels,
+	findMatchingNodeIdByMs,
+	findNearestTurnIndexByMs,
 	formatDurationClock,
+	type IdleWarningState,
 	type LiveStageModelChip,
 	type LiveStageModelsSummary,
+	type MeetingTimelineModel,
 	type StreamChunk,
 } from '../viewmodels/sessionState.ts'
 
@@ -115,6 +135,7 @@ export function LiveView({
 	recentCommittedTurnIds,
 	audioLevels,
 	aiStatus,
+	idleWarning = null,
 	settings = null,
 	audioIntelHealth = null,
 	telemetry = [],
@@ -123,6 +144,8 @@ export function LiveView({
 	onPauseOrResume,
 	onEnd,
 	onDiscard,
+	onKeepAlive,
+	onOverrideSpeaker,
 	onUpdateTranslation,
 	onToggleAction,
 	onSubmitAnnotation,
@@ -143,6 +166,7 @@ export function LiveView({
 		focusId?: string
 		toolLabel?: string
 	}
+	idleWarning?: IdleWarningState | null
 	settings?: PublicAppSettings | null
 	audioIntelHealth?: AudioIntelHealth | null
 	telemetry?: readonly AiTelemetryEntry[]
@@ -151,6 +175,16 @@ export function LiveView({
 	onPauseOrResume: (id: string, status: string) => Promise<unknown>
 	onEnd: (id: string) => Promise<unknown>
 	onDiscard: (id: string) => Promise<void>
+	onKeepAlive?: (id: string) => Promise<void>
+	onOverrideSpeaker?: (
+		meetingId: string,
+		input: {
+			track: AudioTrack
+			currentSpeaker?: string
+			targetSpeaker: string
+			applyToRecentRun?: boolean
+		},
+	) => Promise<{ updatedCount: number; targetSpeaker: string }>
 	onUpdateTranslation: (id: string, patch: Partial<TranslationSettings>) => Promise<void>
 	onToggleAction: (meetingId: string, actionId: string) => Promise<void>
 	onSubmitAnnotation: (input: {
@@ -168,6 +202,18 @@ export function LiveView({
 	const [railCollapsed, setRailCollapsed] = useState(false)
 	const [confirmEnd, setConfirmEnd] = useState(false)
 	const [liveSec, setLiveSec] = useState(0)
+	const [followLive, setFollowLive] = useState(true)
+	const [syncedTimeMs, setSyncedTimeMs] = useState(0)
+	const [viewportSpan, setViewportSpan] = useState<{ start: number; end: number }>({
+		start: 0.72,
+		end: 1,
+	})
+	const transcriptScrollRef = useRef<HTMLDivElement>(null)
+	const workspaceScrollRef = useRef<HTMLDivElement>(null)
+	const scrollLockRef = useRef<{
+		source: 'transcript' | 'workspace' | 'rail' | null
+		until: number
+	}>({ source: null, until: 0 })
 	const composer = useSelectionComposer('transcript')
 
 	const isLiveOrPaused =
@@ -196,6 +242,238 @@ export function LiveView({
 		[interimByTrack],
 	)
 
+	const turns = meeting?.turns ?? []
+	const workspaceNodes = meeting?.workspace.timelineNodes ?? []
+	const workspaceEntities = meeting?.workspace.entities ?? []
+
+	const timelineModel = useMemo(
+		() => buildMeetingTimeline(turns, workspaceNodes, liveSec, 56),
+		[turns, workspaceNodes, liveSec],
+	)
+
+	const activeNodeId = useMemo(
+		() => (workspaceNodes.length > 0 ? findMatchingNodeIdByMs(workspaceNodes, syncedTimeMs) : null),
+		[workspaceNodes, syncedTimeMs],
+	)
+
+	const lockScroll = useCallback((source: 'transcript' | 'workspace' | 'rail', ms = 260) => {
+		scrollLockRef.current = { source, until: performance.now() + ms }
+	}, [])
+
+	const scrollTranscriptToMs = useCallback(
+		(targetMs: number, behavior: ScrollBehavior = 'smooth') => {
+			const container = transcriptScrollRef.current
+			if (!container || turns.length === 0) return
+			const idx = findNearestTurnIndexByMs(turns, targetMs)
+			if (idx < 0) return
+			const targetTurn = turns[idx]
+			if (!targetTurn) return
+			const el = container.querySelector<HTMLElement>(
+				`[data-turn-id="${CSS.escape(targetTurn.id)}"]`,
+			)
+			if (!el) return
+			const nextTop = Math.max(0, el.offsetTop - Math.round(container.clientHeight * 0.16))
+			container.scrollTo({ top: nextTop, behavior })
+		},
+		[turns],
+	)
+
+	const scrollWorkspaceToMs = useCallback(
+		(targetMs: number, behavior: ScrollBehavior = 'smooth') => {
+			const container = workspaceScrollRef.current
+			if (!container || workspaceNodes.length === 0) return
+			const nodeId = findMatchingNodeIdByMs(workspaceNodes, targetMs)
+			if (!nodeId) return
+			const el = container.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(nodeId)}"]`)
+			if (!el) return
+			const containerRect = container.getBoundingClientRect()
+			const elRect = el.getBoundingClientRect()
+			const relTop = elRect.top - containerRect.top + container.scrollTop
+			const nextTop = Math.max(0, relTop - Math.round(container.clientHeight * 0.16))
+			container.scrollTo({ top: nextTop, behavior })
+		},
+		[workspaceNodes],
+	)
+
+	const updateViewportFromTranscript = useCallback(
+		(container: HTMLDivElement): { anchorMs: number; nearBottom: boolean } => {
+			const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 48
+			const totalMs = Math.max(1000, timelineModel.totalMs)
+			const items = container.querySelectorAll<HTMLElement>('[data-turn-start-ms]')
+			if (items.length === 0) {
+				setViewportSpan({ start: 0, end: 1 })
+				return { anchorMs: totalMs, nearBottom }
+			}
+			const viewTop = container.scrollTop
+			const viewBottom = viewTop + container.clientHeight
+			let firstMs: number | null = null
+			let lastMs: number | null = null
+			for (const item of items) {
+				const top = item.offsetTop
+				const bottom = top + item.offsetHeight
+				if (bottom >= viewTop && top <= viewBottom) {
+					const sMs = Number(item.dataset.turnStartMs ?? 0)
+					const eMs = Number(item.dataset.turnEndMs ?? sMs)
+					if (firstMs === null) firstMs = sMs
+					lastMs = Math.max(sMs, eMs)
+				}
+			}
+			if (firstMs === null || lastMs === null) {
+				const fallbackRatio =
+					container.scrollHeight > container.clientHeight
+						? container.scrollTop / (container.scrollHeight - container.clientHeight)
+						: 1
+				const anchor = Math.round(fallbackRatio * totalMs)
+				setViewportSpan({
+					start: Math.max(0, fallbackRatio - 0.12),
+					end: Math.min(1, fallbackRatio + 0.12),
+				})
+				return { anchorMs: nearBottom ? totalMs : anchor, nearBottom }
+			}
+			const startRatio = Math.max(0, Math.min(0.96, firstMs / totalMs))
+			const endRatio = Math.max(Math.min(1, startRatio + 0.08), Math.min(1, lastMs / totalMs))
+			setViewportSpan({ start: startRatio, end: nearBottom ? 1 : endRatio })
+			return { anchorMs: nearBottom ? totalMs : firstMs, nearBottom }
+		},
+		[timelineModel.totalMs],
+	)
+
+	// Reset auto-follow when switching meeting
+	const activeMeetingId = meeting?.id ?? null
+	useEffect(() => {
+		if (!activeMeetingId) return
+		setFollowLive(true)
+	}, [activeMeetingId])
+
+	// Auto-follow bottom of transcript when live
+	useEffect(() => {
+		if (!followLive) return
+		const el = transcriptScrollRef.current
+		if (!el) return
+		lockScroll('rail', 180)
+		el.scrollTop = el.scrollHeight
+		setSyncedTimeMs(timelineModel.totalMs)
+		updateViewportFromTranscript(el)
+	}, [followLive, turns.length, timelineModel.totalMs, lockScroll, updateViewportFromTranscript])
+
+	// Auto-follow bottom of Live Workspace when live
+	const workspaceRevision = meeting?.workspace.revision ?? 0
+	useEffect(() => {
+		if (!followLive) return
+		const el = workspaceScrollRef.current
+		if (!el) return
+		lockScroll('rail', 180)
+		el.scrollTop = el.scrollHeight
+	}, [followLive, workspaceNodes.length, workspaceRevision, lockScroll])
+
+	const handleTranscriptScroll = useCallback(() => {
+		const el = transcriptScrollRef.current
+		if (!el) return
+		const lock = scrollLockRef.current
+		if (lock.source && lock.source !== 'transcript' && performance.now() < lock.until) {
+			return
+		}
+		const { anchorMs, nearBottom } = updateViewportFromTranscript(el)
+		setFollowLive(nearBottom)
+		setSyncedTimeMs(anchorMs)
+		lockScroll('transcript', 260)
+		if (nearBottom) {
+			const ws = workspaceScrollRef.current
+			if (ws) ws.scrollTo({ top: ws.scrollHeight, behavior: 'auto' })
+		} else {
+			scrollWorkspaceToMs(anchorMs, 'auto')
+		}
+	}, [lockScroll, scrollWorkspaceToMs, updateViewportFromTranscript])
+
+	const handleWorkspaceScroll = useCallback(() => {
+		const el = workspaceScrollRef.current
+		if (!el) return
+		const lock = scrollLockRef.current
+		if (lock.source && lock.source !== 'workspace' && performance.now() < lock.until) {
+			return
+		}
+		const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+		setFollowLive(nearBottom)
+		const nodeEls = el.querySelectorAll<HTMLElement>('[data-node-id][data-start-ms]')
+		if (nodeEls.length === 0) return
+		const containerRect = el.getBoundingClientRect()
+		const probeY = containerRect.top + containerRect.height * 0.25
+		let bestMs: number | null = null
+		let bestDist = Number.POSITIVE_INFINITY
+		for (const nodeEl of nodeEls) {
+			const rawMs = nodeEl.dataset.startMs
+			if (!rawMs) continue
+			const ms = Number(rawMs)
+			if (!Number.isFinite(ms)) continue
+			const rect = nodeEl.getBoundingClientRect()
+			const dist = Math.abs(rect.top - probeY)
+			if (dist < bestDist) {
+				bestDist = dist
+				bestMs = ms
+			}
+		}
+		if (bestMs === null) return
+		const targetMs = nearBottom ? timelineModel.totalMs : bestMs
+		setSyncedTimeMs(targetMs)
+		lockScroll('workspace', 260)
+		if (nearBottom) {
+			const tr = transcriptScrollRef.current
+			if (tr) {
+				tr.scrollTo({ top: tr.scrollHeight, behavior: 'auto' })
+				updateViewportFromTranscript(tr)
+			}
+		} else {
+			scrollTranscriptToMs(targetMs, 'auto')
+			const tr = transcriptScrollRef.current
+			if (tr) updateViewportFromTranscript(tr)
+		}
+	}, [lockScroll, scrollTranscriptToMs, timelineModel.totalMs, updateViewportFromTranscript])
+
+	const handleTimelineScrub = useCallback(
+		(targetMs: number, dragging: boolean) => {
+			const clampedMs = Math.max(0, Math.min(timelineModel.totalMs, targetMs))
+			const atLiveEdge = clampedMs >= timelineModel.totalMs - 500
+			setFollowLive(atLiveEdge)
+			setSyncedTimeMs(clampedMs)
+			const ratio = clampedMs / Math.max(1000, timelineModel.totalMs)
+			setViewportSpan({
+				start: Math.max(0, ratio - 0.08),
+				end: Math.min(1, ratio + 0.08),
+			})
+			lockScroll('rail', 300)
+			const behavior: ScrollBehavior = dragging ? 'auto' : 'smooth'
+			if (atLiveEdge) {
+				transcriptScrollRef.current?.scrollTo({
+					top: transcriptScrollRef.current.scrollHeight,
+					behavior,
+				})
+				workspaceScrollRef.current?.scrollTo({
+					top: workspaceScrollRef.current.scrollHeight,
+					behavior,
+				})
+			} else {
+				scrollTranscriptToMs(clampedMs, behavior)
+				scrollWorkspaceToMs(clampedMs, behavior)
+			}
+		},
+		[lockScroll, scrollTranscriptToMs, scrollWorkspaceToMs, timelineModel.totalMs],
+	)
+
+	const resetToLive = useCallback(() => {
+		setFollowLive(true)
+		setSyncedTimeMs(timelineModel.totalMs)
+		lockScroll('rail', 320)
+		const tr = transcriptScrollRef.current
+		if (tr) {
+			tr.scrollTo({ top: tr.scrollHeight, behavior: 'smooth' })
+			updateViewportFromTranscript(tr)
+		}
+		const ws = workspaceScrollRef.current
+		if (ws) {
+			ws.scrollTo({ top: ws.scrollHeight, behavior: 'smooth' })
+		}
+	}, [lockScroll, timelineModel.totalMs, updateViewportFromTranscript])
+
 	if (!meeting || !isLiveOrPaused) {
 		return (
 			<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
@@ -220,6 +498,9 @@ export function LiveView({
 	const translate = meeting.translation.enabled
 	const pendingCount = meeting.annotations.filter((item) => item.status !== 'applied').length
 	const speakerOrderMap = buildSpeakerOrderMap([...meeting.turns, ...interimTurns])
+	const activeIdleWarning =
+		!paused && idleWarning && idleWarning.meetingId === meeting.id ? idleWarning : null
+	const latestCommittedTurn = meeting.turns[meeting.turns.length - 1] ?? null
 	const stageModels = deriveLiveStageModels({
 		settings,
 		audioIntelHealth,
@@ -231,6 +512,25 @@ export function LiveView({
 		remoteAudioActive: !paused && audioLevels.remote > 0.03,
 		translateEnabled: translate,
 	})
+
+	const handleOverrideSpeaker = async (input: {
+		track: AudioTrack
+		currentSpeaker?: string
+		targetSpeaker: string
+		applyToRecentRun?: boolean
+	}) => {
+		if (!onOverrideSpeaker) return
+		try {
+			const res = await onOverrideSpeaker(meeting.id, input)
+			notify(
+				res.updatedCount > 0
+					? `说话人已修正为 ${res.targetSpeaker}（同步更新最近 ${res.updatedCount} 条发言）`
+					: `后续说话人已切换为 ${res.targetSpeaker}`,
+			)
+		} catch (err) {
+			toast.danger(err instanceof Error ? err.message : '修正说话人失败')
+		}
+	}
 
 	const submitNote = async (note: string) => {
 		if (!composer.target) return
@@ -297,6 +597,9 @@ export function LiveView({
 			<LiveCaptionStage
 				meetingId={meeting.id}
 				interimTurns={interimTurns}
+				latestCommittedTurn={latestCommittedTurn}
+				turns={meeting.turns}
+				entities={workspaceEntities}
 				interimChunksByTrack={interimChunksByTrack}
 				interimHypothesisChunksByTrack={interimHypothesisChunksByTrack}
 				speakerOrderMap={speakerOrderMap}
@@ -307,14 +610,35 @@ export function LiveView({
 				stageModels={stageModels}
 				telemetry={telemetry}
 				onUpdateTranslation={(patch) => void onUpdateTranslation(meeting.id, patch)}
+				onOverrideSpeaker={onOverrideSpeaker ? handleOverrideSpeaker : undefined}
 			/>
+
+			{activeIdleWarning ? (
+				<IdleWarningBanner
+					warning={activeIdleWarning}
+					busyAction={busyAction}
+					onKeepAlive={() => {
+						if (!onKeepAlive) return
+						void onKeepAlive(meeting.id).then(
+							() => notify('已重置静音检测计时，继续录制'),
+							(err) => toast.danger(err instanceof Error ? err.message : '重置计时失败'),
+						)
+					}}
+					onEndNow={() => {
+						void onEnd(meeting.id).then(
+							() => notify('录制已结束 · 音频已封存，终版纪要与标题正在后台生成'),
+							(err) => toast.danger(err instanceof Error ? err.message : '结束录制失败'),
+						)
+					}}
+				/>
+			) : null}
 
 			<div
 				data-testid="live-columns-grid"
 				className={`grid gap-basalt-layout md:min-h-0 md:flex-1 ${
 					railCollapsed
-						? 'lg:grid-cols-[minmax(280px,1fr)_minmax(0,1.45fr)] xl:grid-cols-[minmax(300px,1fr)_minmax(0,1.55fr)]'
-						: 'lg:grid-cols-[minmax(260px,1fr)_minmax(0,1.3fr)] xl:grid-cols-[minmax(260px,1fr)_minmax(340px,1.35fr)_minmax(260px,0.95fr)]'
+						? 'lg:grid-cols-[minmax(300px,1.05fr)_minmax(0,1.45fr)] xl:grid-cols-[minmax(320px,1.05fr)_minmax(0,1.5fr)]'
+						: 'lg:grid-cols-[minmax(290px,1.05fr)_minmax(0,1.3fr)] xl:grid-cols-[minmax(295px,1.05fr)_minmax(340px,1.3fr)_minmax(260px,0.92fr)]'
 				}`}
 			>
 				<LayerCard className="md:min-h-0">
@@ -323,44 +647,81 @@ export function LiveView({
 						{meeting.turns.length > 0 ? (
 							<Badge tone="neutral">{meeting.turns.length} 条</Badge>
 						) : null}
+						{!followLive && meeting.turns.length > 0 ? (
+							<Button
+								size="sm"
+								variant="secondary"
+								icon={<ArrowDownToLine />}
+								className="ml-auto shrink-0 whitespace-nowrap"
+								onClick={resetToLive}
+							>
+								回到最新
+							</Button>
+						) : null}
 					</LayerCard.Header>
 					<LayerCard.Body className="flex flex-col md:min-h-0 md:flex-1">
-						<TranscriptList
-							turns={meeting.turns}
-							speakerOrderMap={speakerOrderMap}
-							recentCommittedTurnIds={recentCommittedTurnIds}
-							translate={translate}
-							focus={aiStatus.focusId ?? null}
-							glossary={glossary}
-							onMouseUp={composer.onMouseUp}
-							onQuickNote={(turnId, quote, el) =>
-								composer.openFor({ scope: 'transcript', targetId: turnId, quote }, el)
-							}
-						/>
+						<div className="roso-transcript-shell -mx-basalt-space-lg -mb-basalt-space-lg flex min-h-0 flex-1">
+							<MeetingTimelineRail
+								model={timelineModel}
+								speakerOrderMap={speakerOrderMap}
+								viewportSpan={viewportSpan}
+								syncedTimeMs={syncedTimeMs}
+								followLive={followLive}
+								onScrub={handleTimelineScrub}
+								onResetLive={resetToLive}
+							/>
+							<TranscriptList
+								scrollRef={transcriptScrollRef}
+								onScroll={handleTranscriptScroll}
+								turns={meeting.turns}
+								speakerOrderMap={speakerOrderMap}
+								recentCommittedTurnIds={recentCommittedTurnIds}
+								translate={translate}
+								focus={aiStatus.focusId ?? null}
+								glossary={glossary}
+								onMouseUp={composer.onMouseUp}
+								onQuickNote={(turnId, quote, el) =>
+									composer.openFor({ scope: 'transcript', targetId: turnId, quote }, el)
+								}
+							/>
+						</div>
 					</LayerCard.Body>
 				</LayerCard>
 
 				<LayerCard className="md:min-h-0">
-					<LayerCard.Header divided className="h-14 shrink-0 py-0">
+					<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
 						<LayerCard.Title title="workspace.md · AI 单写者">Live Workspace</LayerCard.Title>
+						{!followLive && workspaceNodes.length > 0 ? (
+							<Badge tone="info" className="ml-auto shrink-0 font-basalt-mono tabular-nums">
+								同步 · {formatDurationClock(Math.round(syncedTimeMs / 1000))}
+							</Badge>
+						) : null}
 					</LayerCard.Header>
-					<LayerCard.Body
-						className="md:min-h-0 md:flex-1 md:overflow-y-auto"
-						role="document"
-						onMouseUp={composer.onMouseUp}
-					>
-						<WorkspaceDoc
-							nodes={meeting.workspace.timelineNodes}
-							summary={meeting.workspace.executiveSummary}
-							entities={meeting.workspace.entities ?? []}
-							focus={aiStatus.focusId ?? null}
-							scene={meeting.scene}
-							newestFirst
-							onToggle={(actionId) => void onToggleAction(meeting.id, actionId)}
-							onNote={(targetId, quote, element) =>
-								composer.openFor({ scope: 'workspace', targetId, quote }, element)
-							}
-						/>
+					<LayerCard.Body className="flex flex-col md:min-h-0 md:flex-1">
+						<div
+							ref={workspaceScrollRef}
+							onScroll={handleWorkspaceScroll}
+							className="-mx-basalt-space-lg -mb-basalt-space-lg min-h-0 flex-1 overflow-y-auto px-basalt-space-lg pb-basalt-space-lg"
+							role="document"
+							onMouseUp={composer.onMouseUp}
+						>
+							<WorkspaceDoc
+								nodes={meeting.workspace.timelineNodes}
+								summary={meeting.workspace.executiveSummary}
+								entities={meeting.workspace.entities ?? []}
+								focus={aiStatus.focusId ?? null}
+								activeNodeId={activeNodeId}
+								scene={meeting.scene}
+								onToggle={(actionId) => void onToggleAction(meeting.id, actionId)}
+								onNote={(targetId, quote, element) =>
+									composer.openFor({ scope: 'workspace', targetId, quote }, element)
+								}
+								onSelectNode={(_node: TimelineNode, startMs: number | null) => {
+									if (startMs === null) return
+									handleTimelineScrub(startMs, false)
+								}}
+							/>
+						</div>
 					</LayerCard.Body>
 				</LayerCard>
 
@@ -670,6 +1031,216 @@ function AgentStatusCapsule({
 	)
 }
 
+function IdleWarningBanner({
+	warning,
+	busyAction,
+	onKeepAlive,
+	onEndNow,
+}: {
+	warning: IdleWarningState
+	busyAction: boolean
+	onKeepAlive: () => void
+	onEndNow: () => void
+}) {
+	const [nowMs, setNowMs] = useState(() => Date.now())
+
+	useEffect(() => {
+		setNowMs(Date.now())
+		const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
+		return () => window.clearInterval(timer)
+	}, [warning.autoEndAtMs])
+
+	const remainingSec = Math.max(0, Math.ceil((warning.autoEndAtMs - nowMs) / 1000))
+	const idleMins = Math.max(1, Math.floor(warning.idleSec / 60))
+
+	return (
+		<div role="alert" data-testid="idle-warning-banner" className="roso-idle-banner">
+			<div className="flex min-w-0 items-center gap-basalt-space-sm">
+				<AlertTriangle className="size-4 shrink-0 text-basalt-warning" />
+				<Text size="sm" className="min-w-0 truncate">
+					已连续 {idleMins} 分钟未检测到新转录，将于{' '}
+					<strong className="font-basalt-mono tabular-nums text-basalt-foreground">
+						{formatDurationClock(remainingSec)}
+					</strong>{' '}
+					后自动结束并成稿
+				</Text>
+			</div>
+			<div className="flex shrink-0 items-center gap-basalt-space-sm">
+				<Button
+					size="sm"
+					variant="outline"
+					className="shrink-0 whitespace-nowrap"
+					onClick={onKeepAlive}
+				>
+					继续录制
+				</Button>
+				<Button
+					size="sm"
+					variant="destructive"
+					loading={busyAction}
+					className="shrink-0 whitespace-nowrap"
+					onClick={onEndNow}
+				>
+					立即结束
+				</Button>
+			</div>
+		</div>
+	)
+}
+
+function SpeakerOverridePill({
+	turn,
+	turns,
+	entities,
+	speakerOrderMap,
+	lingering = false,
+	onOverrideSpeaker,
+}: {
+	turn: TranscriptTurn
+	turns: readonly TranscriptTurn[]
+	entities: readonly WorkspaceEntity[]
+	speakerOrderMap: ReadonlyMap<string, number>
+	lingering?: boolean
+	onOverrideSpeaker?: (input: {
+		track: AudioTrack
+		currentSpeaker?: string
+		targetSpeaker: string
+		applyToRecentRun?: boolean
+	}) => Promise<void>
+}) {
+	const [open, setOpen] = useState(false)
+	const [customName, setCustomName] = useState('')
+	const [applyToRecentRun, setApplyToRecentRun] = useState(true)
+	const [submitting, setSubmitting] = useState(false)
+	const tone = speakerTone(turn.track, turn.speaker, speakerOrderMap)
+
+	const candidates = useMemo(
+		() => collectSpeakerCandidates(turns, entities, turn.track),
+		[turns, entities, turn.track],
+	)
+
+	const applySpeaker = async (targetSpeaker: string) => {
+		const clean = targetSpeaker.trim()
+		if (!clean || !onOverrideSpeaker || submitting) return
+		setSubmitting(true)
+		try {
+			await onOverrideSpeaker({
+				track: turn.track,
+				currentSpeaker: turn.speaker,
+				targetSpeaker: clean,
+				applyToRecentRun,
+			})
+			setCustomName('')
+			setOpen(false)
+		} finally {
+			setSubmitting(false)
+		}
+	}
+
+	if (!onOverrideSpeaker) {
+		return (
+			<span title={turn.speaker} className={`roso-speaker roso-stage-speaker-pill ${tone}`}>
+				<span className="truncate">{turn.speaker}</span>
+			</span>
+		)
+	}
+
+	return (
+		<Popover open={open} onOpenChange={setOpen}>
+			<PopoverTrigger asChild>
+				<button
+					type="button"
+					data-testid="stage-speaker-trigger"
+					aria-label={`纠正说话人 · 当前 ${turn.speaker}`}
+					title={`${turn.speaker} · 点击切换或纠正当前说话人`}
+					className={`roso-speaker roso-stage-speaker-pill roso-stage-speaker-btn ${tone} ${lingering ? 'is-lingering' : ''}`}
+				>
+					<span className="truncate">{turn.speaker}</span>
+					<ChevronDown className="size-3 shrink-0 opacity-70" />
+				</button>
+			</PopoverTrigger>
+			<PopoverContent side="bottom" align="start" sideOffset={8} className="w-[296px] p-0">
+				<div className="space-y-basalt-space-md p-basalt-space-lg">
+					<div className="flex items-center justify-between gap-basalt-space-sm">
+						<Text size="sm" className="font-semibold">
+							纠正当前说话人
+						</Text>
+						<Badge tone="neutral">{turn.track === 'mic' ? '麦克风' : '远端音轨'}</Badge>
+					</div>
+
+					<div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
+						{candidates.map((item) => {
+							const itemTone = speakerTone(item.track, item.label, speakerOrderMap)
+							const isCurrent = item.label === turn.speaker
+							return (
+								<button
+									key={item.label}
+									type="button"
+									disabled={submitting}
+									className={`roso-speaker-option ${isCurrent ? 'is-current' : ''}`}
+									onClick={() => void applySpeaker(item.label)}
+								>
+									<span className={`roso-speaker-swatch ${itemTone}`} aria-hidden="true" />
+									<span className="min-w-0 flex-1 truncate text-left text-basalt-xs font-medium text-basalt-foreground">
+										{item.label}
+									</span>
+									{item.count > 0 ? (
+										<span className="shrink-0 font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+											{item.count}
+										</span>
+									) : null}
+									{isCurrent ? <Check className="size-3.5 shrink-0 text-basalt-primary" /> : null}
+								</button>
+							)
+						})}
+					</div>
+
+					<Separator />
+
+					<div className="flex items-center gap-basalt-space-xs">
+						<Input
+							size="sm"
+							aria-label="自定义说话人"
+							placeholder="输入正确姓名，回车应用…"
+							value={customName}
+							disabled={submitting}
+							className="min-w-0 flex-1"
+							onChange={(e) => setCustomName(e.target.value)}
+							onKeyDown={(e) => {
+								if (e.key === 'Enter') {
+									e.preventDefault()
+									void applySpeaker(customName)
+								}
+							}}
+						/>
+						<Button
+							size="sm"
+							loading={submitting}
+							disabled={!customName.trim()}
+							className="shrink-0 whitespace-nowrap"
+							onClick={() => void applySpeaker(customName)}
+						>
+							应用
+						</Button>
+					</div>
+
+					<div className="flex items-center gap-basalt-space-sm text-basalt-xs text-basalt-muted-foreground">
+						<Checkbox
+							id={`roso-recent-run-${turn.track}`}
+							aria-label="同时修正最近连续同标签发言"
+							checked={applyToRecentRun}
+							onCheckedChange={(v) => setApplyToRecentRun(Boolean(v))}
+						/>
+						<label htmlFor={`roso-recent-run-${turn.track}`} className="cursor-pointer">
+							同时修正最近连续同标签发言
+						</label>
+					</div>
+				</div>
+			</PopoverContent>
+		</Popover>
+	)
+}
+
 const STAGE_IDLE_GRACE_MS = 6000
 
 interface StageHoldSnapshot {
@@ -682,6 +1253,9 @@ interface StageHoldSnapshot {
 function LiveCaptionStage({
 	meetingId,
 	interimTurns,
+	latestCommittedTurn,
+	turns,
+	entities,
 	interimChunksByTrack,
 	interimHypothesisChunksByTrack,
 	speakerOrderMap,
@@ -692,9 +1266,13 @@ function LiveCaptionStage({
 	stageModels,
 	telemetry,
 	onUpdateTranslation,
+	onOverrideSpeaker,
 }: {
 	meetingId: string
 	interimTurns: TranscriptTurn[]
+	latestCommittedTurn: TranscriptTurn | null
+	turns: readonly TranscriptTurn[]
+	entities: readonly WorkspaceEntity[]
 	interimChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
 	interimHypothesisChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
 	speakerOrderMap: ReadonlyMap<string, number>
@@ -705,6 +1283,12 @@ function LiveCaptionStage({
 	stageModels: LiveStageModelsSummary
 	telemetry: readonly AiTelemetryEntry[]
 	onUpdateTranslation: (patch: Partial<TranslationSettings>) => void
+	onOverrideSpeaker?: (input: {
+		track: AudioTrack
+		currentSpeaker?: string
+		targetSpeaker: string
+		applyToRecentRun?: boolean
+	}) => Promise<void>
 }) {
 	const viewportRef = useRef<HTMLDivElement>(null)
 	const [translationDialogOpen, setTranslationDialogOpen] = useState(false)
@@ -795,6 +1379,14 @@ function LiveCaptionStage({
 		)
 	}
 
+	const railTurns =
+		displayTurns.length > 0
+			? displayTurns
+			: !paused && latestCommittedTurn
+				? [latestCommittedTurn]
+				: []
+	const railIsFallback = displayTurns.length === 0 && railTurns.length > 0
+
 	return (
 		<>
 			<section
@@ -844,10 +1436,10 @@ function LiveCaptionStage({
 
 					<div className="roso-stage-viewport">
 						<div
-							className={`roso-stage-speaker-rail ${lingering ? 'is-lingering' : ''}`}
+							className={`roso-stage-speaker-rail ${lingering || railIsFallback ? 'is-lingering' : ''}`}
 							data-testid="stage-speaker-rail"
 						>
-							{displayTurns.length === 0 ? (
+							{railTurns.length === 0 ? (
 								<span className="roso-stage-speaker-idle">
 									<span
 										className={`roso-monitor-dot ${paused ? 'idle' : 'ok'}`}
@@ -856,14 +1448,16 @@ function LiveCaptionStage({
 									{paused ? '挂起' : '待命'}
 								</span>
 							) : (
-								displayTurns.map((interim) => (
-									<span
-										key={interim.id}
-										title={interim.speaker}
-										className={`roso-speaker roso-stage-speaker-pill ${speakerTone(interim.track, interim.speaker, speakerOrderMap)}`}
-									>
-										<span className="truncate">{interim.speaker}</span>
-									</span>
+								railTurns.map((turn) => (
+									<SpeakerOverridePill
+										key={`${turn.track}-${turn.id}`}
+										turn={turn}
+										turns={turns}
+										entities={entities}
+										speakerOrderMap={speakerOrderMap}
+										lingering={lingering || railIsFallback}
+										onOverrideSpeaker={onOverrideSpeaker}
+									/>
 								))
 							)}
 						</div>
@@ -962,7 +1556,225 @@ function LiveCaptionStage({
 	)
 }
 
+function MeetingTimelineRail({
+	model,
+	speakerOrderMap,
+	viewportSpan,
+	syncedTimeMs,
+	followLive,
+	onScrub,
+	onResetLive,
+}: {
+	model: MeetingTimelineModel
+	speakerOrderMap: ReadonlyMap<string, number>
+	viewportSpan: { start: number; end: number }
+	syncedTimeMs: number
+	followLive: boolean
+	onScrub: (targetMs: number, dragging: boolean) => void
+	onResetLive: () => void
+}) {
+	const trackRef = useRef<HTMLDivElement>(null)
+	const [dragging, setDragging] = useState(false)
+	const [hoverRatio, setHoverRatio] = useState<number | null>(null)
+
+	const ratioFromClientY = (clientY: number): number => {
+		const el = trackRef.current
+		if (!el) return 0
+		const rect = el.getBoundingClientRect()
+		if (rect.height <= 0) return 0
+		return Math.max(0, Math.min(1, (clientY - rect.top) / rect.height))
+	}
+
+	const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+		e.currentTarget.setPointerCapture(e.pointerId)
+		const ratio = ratioFromClientY(e.clientY)
+		setDragging(true)
+		setHoverRatio(ratio)
+		onScrub(Math.round(ratio * model.totalMs), false)
+	}
+
+	const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+		const ratio = ratioFromClientY(e.clientY)
+		setHoverRatio(ratio)
+		if (dragging) {
+			onScrub(Math.round(ratio * model.totalMs), true)
+		}
+	}
+
+	const handlePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+		if (dragging) {
+			if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+				e.currentTarget.releasePointerCapture(e.pointerId)
+			}
+			setDragging(false)
+		}
+	}
+
+	const activeRatio = hoverRatio
+	const activeBin =
+		activeRatio !== null && model.bins.length > 0
+			? model.bins[
+					Math.min(model.bins.length - 1, Math.max(0, Math.floor(activeRatio * model.bins.length)))
+				]
+			: null
+	const activeMs =
+		activeRatio !== null ? Math.round(activeRatio * model.totalMs) : Math.round(syncedTimeMs)
+	const activeMarker =
+		activeRatio !== null
+			? ([...model.nodeMarkers].reverse().find((m) => m.startMs <= activeMs + 15_000) ??
+				model.nodeMarkers[0])
+			: null
+	const lensTop = Math.max(0, Math.min(92, viewportSpan.start * 100))
+	const lensHeight = Math.max(
+		8,
+		Math.min(100 - lensTop, (viewportSpan.end - viewportSpan.start) * 100),
+	)
+
+	return (
+		<aside
+			aria-label="会议进程时间轴"
+			data-testid="meeting-timeline-rail"
+			className={`roso-timeline-rail ${dragging ? 'is-dragging' : ''}`}
+		>
+			<span className="roso-rail-clock" title="会议开始">
+				00:00
+			</span>
+
+			<div
+				ref={trackRef}
+				role="slider"
+				tabIndex={0}
+				aria-label="拖动导航会议进程"
+				aria-orientation="vertical"
+				aria-valuemin={0}
+				aria-valuemax={Math.round(model.totalMs / 1000)}
+				aria-valuenow={Math.round(syncedTimeMs / 1000)}
+				data-testid="meeting-timeline-track"
+				className="roso-rail-track"
+				onPointerDown={handlePointerDown}
+				onPointerMove={handlePointerMove}
+				onPointerUp={handlePointerUp}
+				onPointerCancel={handlePointerUp}
+				onPointerLeave={() => {
+					if (!dragging) setHoverRatio(null)
+				}}
+				onKeyDown={(e) => {
+					const step = Math.max(5000, Math.round(model.totalMs * 0.05))
+					if (e.key === 'ArrowDown') {
+						e.preventDefault()
+						onScrub(syncedTimeMs + step, false)
+					} else if (e.key === 'ArrowUp') {
+						e.preventDefault()
+						onScrub(syncedTimeMs - step, false)
+					} else if (e.key === 'End') {
+						e.preventDefault()
+						onResetLive()
+					} else if (e.key === 'Home') {
+						e.preventDefault()
+						onScrub(0, false)
+					}
+				}}
+			>
+				<div
+					className={`roso-rail-viewport ${followLive ? 'is-live' : ''}`}
+					style={{ top: `${lensTop}%`, height: `${lensHeight}%` }}
+					aria-hidden="true"
+				/>
+
+				<div className="roso-rail-bars" aria-hidden="true">
+					{model.bins.map((bin) => {
+						const track = bin.dominantTrack
+						const speaker = bin.dominantSpeaker
+						const hasSpeech = bin.density > 0 && speaker !== null && track !== null
+						const tone = hasSpeech ? speakerTone(track, speaker, speakerOrderMap) : ''
+						const widthPct = hasSpeech ? Math.round(18 + bin.density * 82) : 14
+						return (
+							<div key={bin.index} className="roso-rail-bin">
+								<span
+									className={`roso-rail-bar ${hasSpeech ? `is-voiced ${tone}` : 'is-silent'}`}
+									style={{ width: `${widthPct}%` }}
+								/>
+							</div>
+						)
+					})}
+				</div>
+
+				{model.nodeMarkers.map((marker) => (
+					<span
+						key={marker.nodeId}
+						className="roso-rail-node-mark"
+						style={{ top: `${Math.min(98, Math.max(2, marker.ratio * 100))}%` }}
+						title={`${marker.time} · ${marker.title}`}
+						aria-hidden="true"
+					/>
+				))}
+
+				{activeRatio !== null ? (
+					<>
+						<div
+							className="roso-rail-cursor"
+							style={{ top: `${activeRatio * 100}%` }}
+							aria-hidden="true"
+						/>
+						<div
+							className="roso-rail-tooltip"
+							style={{ top: `${Math.max(8, Math.min(92, activeRatio * 100))}%` }}
+						>
+							<div className="flex items-center gap-1.5">
+								<span className="font-basalt-mono text-[11px] font-semibold tabular-nums text-basalt-foreground">
+									{formatDurationClock(Math.round(activeMs / 1000))}
+								</span>
+								{activeBin?.dominantSpeaker && activeBin.dominantTrack ? (
+									<span
+										className={`roso-speaker ${speakerTone(activeBin.dominantTrack, activeBin.dominantSpeaker, speakerOrderMap)}`}
+									>
+										<span className="max-w-[110px] truncate">{activeBin.dominantSpeaker}</span>
+									</span>
+								) : (
+									<span className="text-[11px] text-basalt-muted-foreground">静音/间隔</span>
+								)}
+							</div>
+							{activeMarker ? (
+								<div className="mt-0.5 max-w-[190px] truncate text-[11px] text-basalt-muted-foreground">
+									{activeMarker.title}
+								</div>
+							) : null}
+						</div>
+					</>
+				) : null}
+			</div>
+
+			<span className="roso-rail-clock" title="当前总时长">
+				{formatDurationClock(Math.round(model.totalMs / 1000))}
+			</span>
+
+			<button
+				type="button"
+				data-testid="timeline-reset-live"
+				aria-label="重置回到最新位置"
+				title={followLive ? '已同步最新位置' : '点击重置并同步回到最新位置'}
+				className={`roso-rail-live-btn ${followLive ? 'is-live' : 'is-detached'}`}
+				onClick={onResetLive}
+			>
+				{followLive ? (
+					<>
+						<span className="roso-rail-live-dot" aria-hidden="true" />
+						<span>最新</span>
+					</>
+				) : (
+					<>
+						<ArrowDownToLine className="size-3 shrink-0" />
+						<span>最新</span>
+					</>
+				)}
+			</button>
+		</aside>
+	)
+}
+
 function TranscriptList({
+	scrollRef,
+	onScroll,
 	turns,
 	speakerOrderMap,
 	recentCommittedTurnIds,
@@ -972,6 +1784,8 @@ function TranscriptList({
 	onMouseUp,
 	onQuickNote,
 }: {
+	scrollRef: React.RefObject<HTMLDivElement | null>
+	onScroll: () => void
 	turns: TranscriptTurn[]
 	speakerOrderMap: ReadonlyMap<string, number>
 	recentCommittedTurnIds: string[]
@@ -993,31 +1807,6 @@ function TranscriptList({
 		() => new Set(recentCommittedTurnIds),
 		[recentCommittedTurnIds],
 	)
-	const scrollRef = useRef<HTMLDivElement>(null)
-	const isNearBottomRef = useRef(true)
-	const [showJumpBottom, setShowJumpBottom] = useState(false)
-
-	useEffect(() => {
-		const el = scrollRef.current
-		if (!el || !isNearBottomRef.current) return
-		el.scrollTop = el.scrollHeight
-	}, [turns.length])
-
-	const handleScroll = () => {
-		const el = scrollRef.current
-		if (!el) return
-		const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
-		isNearBottomRef.current = nearBottom
-		setShowJumpBottom(!nearBottom && turns.length > 0)
-	}
-
-	const jumpToBottom = () => {
-		const el = scrollRef.current
-		if (!el) return
-		isNearBottomRef.current = true
-		setShowJumpBottom(false)
-		el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
-	}
 
 	const renderHighlightedText = (text: string, keyPrefix: string) =>
 		glossaryRegex
@@ -1033,10 +1822,10 @@ function TranscriptList({
 			: text
 
 	return (
-		<div className="relative -mx-basalt-space-lg -mb-basalt-space-lg flex min-h-0 flex-1 flex-col">
+		<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
 			<div
 				ref={scrollRef}
-				onScroll={handleScroll}
+				onScroll={onScroll}
 				className={`min-h-0 flex-1 overflow-y-auto px-basalt-space-lg pb-basalt-space-md ${
 					turns.length === 0 ? 'flex flex-col justify-center' : ''
 				}`}
@@ -1058,6 +1847,9 @@ function TranscriptList({
 					return (
 						<article
 							key={turn.id}
+							data-turn-id={turn.id}
+							data-turn-start-ms={String(turn.startMs)}
+							data-turn-end-ms={String(turn.endMs)}
 							className={`roso-turn ${tone} ${focus === turn.id ? 'roso-flash' : ''} ${
 								recentCommittedSet.has(turn.id) ? 'roso-just-committed' : ''
 							}`}
@@ -1104,20 +1896,6 @@ function TranscriptList({
 					)
 				})}
 			</div>
-
-			{showJumpBottom ? (
-				<div className="pointer-events-none absolute right-basalt-space-lg bottom-basalt-space-sm flex justify-end">
-					<Button
-						size="sm"
-						variant="secondary"
-						icon={<ArrowDown />}
-						className="pointer-events-auto shadow-basalt-control"
-						onClick={jumpToBottom}
-					>
-						回到底部
-					</Button>
-				</div>
-			) : null}
 		</div>
 	)
 }

@@ -438,6 +438,7 @@ export function App() {
 									recentCommittedTurnIds={vm.state.recentCommittedTurnIds}
 									audioLevels={vm.state.audioLevels}
 									aiStatus={vm.state.aiStatus}
+									idleWarning={vm.state.idleWarning}
 									settings={vm.state.settings}
 									audioIntelHealth={vm.state.audioIntelHealth}
 									telemetry={vm.state.telemetry}
@@ -446,6 +447,8 @@ export function App() {
 									onPauseOrResume={vm.pauseOrResumeLive}
 									onEnd={vm.endLiveMeeting}
 									onDiscard={vm.discardLiveMeeting}
+									onKeepAlive={vm.keepAliveMeeting}
+									onOverrideSpeaker={vm.overrideLiveSpeaker}
 									onUpdateTranslation={vm.updateMeetingTranslation}
 									onToggleAction={vm.toggleAction}
 									onSubmitAnnotation={vm.submitAnnotation}

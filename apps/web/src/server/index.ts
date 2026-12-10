@@ -101,6 +101,13 @@ const ModePatchSchema = z.object({
 	mode: z.enum(['dual', 'mic', 'remote']),
 })
 
+const SpeakerOverrideSchema = z.object({
+	track: z.enum(['mic', 'remote']),
+	currentSpeaker: z.string().trim().max(120).optional(),
+	targetSpeaker: z.string().trim().min(1).max(120),
+	applyToRecentRun: z.boolean().optional(),
+})
+
 const PluginRunInputSchema = z.object({
 	commandId: z.string().min(1).max(120),
 	scope: z.enum(['meeting', 'workspace']),
@@ -147,6 +154,9 @@ export interface DaemonOptions {
 	periodicIntervalMs?: number
 	firstTickDelayMs?: number
 	mockAutoPulseMs?: number
+	idleWarningMs?: number
+	idleAutoEndMs?: number
+	idleCheckIntervalMs?: number
 }
 
 export interface DaemonInstance {
@@ -474,6 +484,9 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			periodicIntervalMs: options.periodicIntervalMs,
 			firstTickDelayMs: options.firstTickDelayMs,
 			mockAutoPulseMs: options.mockAutoPulseMs ?? (useMockEnv ? 750 : 0),
+			idleWarningMs: options.idleWarningMs,
+			idleAutoEndMs: options.idleAutoEndMs,
+			idleCheckIntervalMs: options.idleCheckIntervalMs,
 		})
 
 	let orchestrator = createOrchestratorForVault(vault)
@@ -839,6 +852,30 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				}
 				const meeting = await orchestrator.setRecordingMode(id, parsed.data.mode)
 				sendJson(res, 200, { meeting })
+				return
+			}
+
+			const keepAliveMatch = path.match(/^\/api\/meetings\/([^/]+)\/keep-alive$/)
+			if (method === 'POST' && keepAliveMatch?.[1]) {
+				const id = decodeURIComponent(keepAliveMatch[1])
+				const ok = orchestrator.keepAliveMeeting(id)
+				sendJson(res, 200, { ok })
+				return
+			}
+
+			const speakerOverrideMatch = path.match(/^\/api\/meetings\/([^/]+)\/speaker-override$/)
+			if (method === 'POST' && speakerOverrideMatch?.[1]) {
+				const id = decodeURIComponent(speakerOverrideMatch[1])
+				const parsed = SpeakerOverrideSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, {
+						error: 'INVALID_SPEAKER_OVERRIDE',
+						issues: parsed.error.issues,
+					})
+					return
+				}
+				const result = orchestrator.overrideLiveSpeaker(id, parsed.data)
+				sendJson(res, 200, result)
 				return
 			}
 

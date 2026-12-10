@@ -195,4 +195,55 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await page.getByRole('button', { name: '结束', exact: true }).click()
 		await page.getByRole('button', { name: '放弃录制' }).click()
 	})
+
+	test('allows correcting active speaker from top banner dropdown and scrubbing synced timeline rail', async ({
+		page,
+	}) => {
+		await waitForBoot(page)
+
+		await page.getByRole('button', { name: '新建会议' }).first().click()
+		await page.getByRole('button', { name: '开始录制' }).click()
+
+		// Wait for initial turns and workspace timeline node
+		await expect(page.locator('[data-turn-id]').first()).toBeVisible({ timeout: 10_000 })
+		await expect(page.getByText('核心议题梳理')).toBeVisible({ timeout: 10_000 })
+
+		// 1. Click speaker pill inside top banner and override active speaker to Xiaolin
+		const speakerTrigger = page.getByTestId('stage-speaker-trigger').first()
+		await expect(speakerTrigger).toBeVisible({ timeout: 10_000 })
+		await speakerTrigger.click()
+		await expect(page.getByText('纠正当前说话人')).toBeVisible()
+		await page.getByLabel('自定义说话人').fill('Xiaolin')
+		await page.getByRole('button', { name: '应用' }).click()
+		await expect(page.getByText(/Xiaolin/).first()).toBeVisible({ timeout: 10_000 })
+
+		// 2. Verify vertical meeting timeline rail renders voiced density bars and scrubs/resets cleanly
+		const rail = page.getByTestId('meeting-timeline-rail')
+		const track = page.getByTestId('meeting-timeline-track')
+		const resetBtn = page.getByTestId('timeline-reset-live')
+		await expect(rail).toBeVisible()
+		await expect(rail.locator('.roso-rail-bar.is-voiced').first()).toBeVisible({ timeout: 10_000 })
+		await expect(resetBtn).toHaveClass(/is-live/)
+
+		// Scrub near the top (00:00) -> detaches live follow -> click reset -> returns to live follow
+		const trackBox = await track.boundingBox()
+		expect(trackBox).not.toBeNull()
+		if (trackBox) {
+			await page.mouse.click(trackBox.x + trackBox.width / 2, trackBox.y + 6)
+		}
+		await expect(resetBtn).toHaveClass(/is-detached/)
+		await resetBtn.click()
+		await expect(resetBtn).toHaveClass(/is-live/)
+
+		// 3. Verify Live Workspace timeline nodes are ordered chronologically (00:00 -> latest)
+		const nodeTimes = await page
+			.locator('.roso-timeline [data-node-id][data-start-ms]')
+			.evaluateAll((els) => els.map((el) => Number(el.getAttribute('data-start-ms') ?? 0)))
+		for (let i = 1; i < nodeTimes.length; i++) {
+			expect(nodeTimes[i]).toBeGreaterThanOrEqual(nodeTimes[i - 1] ?? 0)
+		}
+
+		await page.getByRole('button', { name: '结束', exact: true }).click()
+		await page.getByRole('button', { name: '放弃录制' }).click()
+	})
 })

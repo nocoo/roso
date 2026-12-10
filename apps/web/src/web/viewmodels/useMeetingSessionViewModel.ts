@@ -1,8 +1,10 @@
+import { toast } from '@nocoo/basalt'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
 	AiTelemetryEntry,
 	AppSettings,
 	AudioIntelHealth,
+	AudioTrack,
 	LiveWsEvent,
 	MeetingDetail,
 	MeetingScene,
@@ -175,6 +177,11 @@ export function useMeetingSessionViewModel() {
 				try {
 					const parsed = JSON.parse(String(ev.data)) as LiveWsEvent
 					setState((prev) => reduceLiveWsEvent(prev, parsed))
+					if (parsed.type === 'meeting_auto_ended') {
+						const mins = Math.max(1, Math.round(parsed.idleSec / 60))
+						toast.warning(`已连续 ${mins} 分钟未检测到新转录，会议已自动结束`)
+						void fetchMeetingDetail(parsed.meetingId, 'review').catch(() => {})
+					}
 				} catch {
 					// Ignore malformed WS payloads
 				}
@@ -193,7 +200,7 @@ export function useMeetingSessionViewModel() {
 			if (retryTimer) window.clearTimeout(retryTimer)
 			wsRef.current?.close()
 		}
-	}, [])
+	}, [fetchMeetingDetail])
 
 	const setView = useCallback((view: AppViewTab) => {
 		setState((prev) => ({ ...prev, activeView: view }))
@@ -455,6 +462,58 @@ export function useMeetingSessionViewModel() {
 		return meeting
 	}, [])
 
+	const keepAliveMeeting = useCallback(async (meetingId: string) => {
+		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/keep-alive`, {
+			method: 'POST',
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		setState((prev) => reduceLiveWsEvent(prev, { type: 'idle_cleared', meetingId }))
+	}, [])
+
+	const overrideLiveSpeaker = useCallback(
+		async (
+			meetingId: string,
+			input: {
+				track: AudioTrack
+				currentSpeaker?: string
+				targetSpeaker: string
+				applyToRecentRun?: boolean
+			},
+		) => {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/speaker-override`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(input),
+			})
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as { error?: string }
+				throw new Error(errBody.error || `HTTP ${res.status}`)
+			}
+			const data = (await res.json()) as {
+				meeting: MeetingDetail
+				updatedCount: number
+				targetSpeaker: string
+			}
+			setState((prev) => {
+				const hydrated = hydrateMeetingDetail(prev, data.meeting)
+				const currentInterim = hydrated.interimByTrack[input.track]
+				if (!currentInterim) return hydrated
+				return {
+					...hydrated,
+					interimByTrack: {
+						...hydrated.interimByTrack,
+						[input.track]: {
+							...currentInterim,
+							speaker: data.targetSpeaker,
+						},
+					},
+				}
+			})
+			return data
+		},
+		[],
+	)
+
 	const toggleAction = useCallback(async (meetingId: string, actionId: string) => {
 		const res = await fetch(
 			`/api/meetings/${encodeURIComponent(meetingId)}/actions/${encodeURIComponent(actionId)}/toggle`,
@@ -663,6 +722,8 @@ export function useMeetingSessionViewModel() {
 		createSeries,
 		updateMeetingTranslation,
 		updateMeetingMode,
+		keepAliveMeeting,
+		overrideLiveSpeaker,
 		toggleAction,
 		submitAnnotation,
 		askCopilot,

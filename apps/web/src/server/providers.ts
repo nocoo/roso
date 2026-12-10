@@ -374,6 +374,7 @@ export interface SttStreamSession {
 	pushPcm(track: AudioTrack, pcm16: Int16Array, timestampMs: number): void
 	commit(): void
 	forceSplit?(options: { reason: 'speaker_change'; nextSpeakerLabel?: string }): void
+	setSpeakerLabel?(label: string): void
 	close(): Promise<void>
 }
 
@@ -385,6 +386,12 @@ export interface FastTranscribedPhrase {
 	text: string
 }
 
+export interface SttCloseInfo {
+	code: number
+	reason: string
+	intentional: boolean
+}
+
 export interface SttProvider {
 	readonly id: string
 	readonly capabilities: SttCapabilities
@@ -393,6 +400,7 @@ export interface SttProvider {
 		language?: string
 		hotwords?: string[]
 		onEvent: (event: SttTranscriptEvent) => void
+		onClose?: (info: SttCloseInfo) => void
 	}): Promise<SttStreamSession>
 	transcribeFile?(options: {
 		wavPath: string
@@ -1305,6 +1313,21 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 				if (hypothesisText) emitInterim()
 			}
 		},
+		setSpeakerLabel(label: string) {
+			const clean = label.trim()
+			if (!clean || clean === speakerLabel) return
+			speakerLabel = clean
+			if (committedText || hypothesisText) {
+				emitInterim()
+			}
+		},
+		flushOnDisconnect() {
+			if (closed) return
+			closed = true
+			graduationGeneration += 1
+			decisionInFlight = false
+			flushAll(false)
+		},
 		async prepareClose(waitForServerFlush: () => Promise<void>) {
 			closed = true
 			graduationGeneration += 1
@@ -1389,6 +1412,7 @@ export class GeminiSttProvider implements SttProvider {
 		language?: string
 		hotwords?: string[]
 		onEvent: (event: SttTranscriptEvent) => void
+		onClose?: (info: SttCloseInfo) => void
 	}): Promise<SttStreamSession> {
 		if (!this.apiKey) {
 			throw new Error('Gemini API key is not configured')
@@ -1397,6 +1421,8 @@ export class GeminiSttProvider implements SttProvider {
 		const ws = this.createWs(wsUrl)
 
 		let ready = false
+		let intentionalClose = false
+		let closeNotified = false
 		const pendingChunks: string[] = []
 
 		const sendAudioChunk = (b64: string) => {
@@ -1477,6 +1503,27 @@ export class GeminiSttProvider implements SttProvider {
 				)
 			})
 
+			ws.on('close', (code: number, reasonBuf?: Buffer) => {
+				clearTimeout(timer)
+				const reason = reasonBuf ? reasonBuf.toString('utf8') : ''
+				if (!ready) {
+					rejectReady(
+						new Error(`Gemini Live closed before ready (${code}${reason ? `: ${reason}` : ''})`),
+					)
+					return
+				}
+				if (closeNotified) return
+				closeNotified = true
+				if (!intentionalClose) {
+					tracker.flushOnDisconnect()
+				}
+				options.onClose?.({
+					code: typeof code === 'number' ? code : 1006,
+					reason,
+					intentional: intentionalClose,
+				})
+			})
+
 			ws.on('message', (raw) => {
 				let msg: Record<string, unknown>
 				try {
@@ -1492,6 +1539,18 @@ export class GeminiSttProvider implements SttProvider {
 						sendAudioChunk(b64)
 					}
 					resolveReady()
+					return
+				}
+
+				if (msg.goAway !== undefined) {
+					if (!intentionalClose && !closeNotified) {
+						closeNotified = true
+						tracker.flushOnDisconnect()
+						if (ws.readyState === WebSocket.OPEN) {
+							ws.close(1000, 'goAway')
+						}
+						options.onClose?.({ code: 1001, reason: 'goAway', intentional: false })
+					}
 					return
 				}
 
@@ -1550,7 +1609,11 @@ export class GeminiSttProvider implements SttProvider {
 			forceSplit(splitOpts) {
 				tracker.forceSplit(splitOpts)
 			},
+			setSpeakerLabel(label) {
+				tracker.setSpeakerLabel(label)
+			},
 			close: async () => {
+				intentionalClose = true
 				await tracker.prepareClose(async () => {
 					if (ws.readyState === WebSocket.OPEN) {
 						ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
@@ -1762,6 +1825,7 @@ export class AzureMaiSttProvider implements SttProvider {
 		language?: string
 		hotwords?: string[]
 		onEvent: (event: SttTranscriptEvent) => void
+		onClose?: (info: SttCloseInfo) => void
 	}): Promise<SttStreamSession> {
 		if (!isAllowedAzureAiHost(this.host)) {
 			throw new Error(`Invalid Azure AI host: ${this.host}`)
@@ -1772,6 +1836,8 @@ export class AzureMaiSttProvider implements SttProvider {
 		})
 
 		let ready = false
+		let intentionalClose = false
+		let closeNotified = false
 		let hasUncommittedAudio = false
 		const pendingChunks: string[] = []
 
@@ -1849,6 +1915,27 @@ export class AzureMaiSttProvider implements SttProvider {
 						},
 					}),
 				)
+			})
+
+			ws.on('close', (code: number, reasonBuf?: Buffer) => {
+				clearTimeout(timer)
+				const reason = reasonBuf ? reasonBuf.toString('utf8') : ''
+				if (!ready) {
+					rejectReady(
+						new Error(`MAI Realtime closed before ready (${code}${reason ? `: ${reason}` : ''})`),
+					)
+					return
+				}
+				if (closeNotified) return
+				closeNotified = true
+				if (!intentionalClose) {
+					tracker.flushOnDisconnect()
+				}
+				options.onClose?.({
+					code: typeof code === 'number' ? code : 1006,
+					reason,
+					intentional: intentionalClose,
+				})
 			})
 
 			ws.on('message', (raw) => {
@@ -1940,7 +2027,11 @@ export class AzureMaiSttProvider implements SttProvider {
 			forceSplit(splitOpts) {
 				tracker.forceSplit(splitOpts)
 			},
+			setSpeakerLabel(label) {
+				tracker.setSpeakerLabel(label)
+			},
 			close: async () => {
+				intentionalClose = true
 				await tracker.prepareClose(async () => {
 					if (ws.readyState === WebSocket.OPEN) {
 						if (hasUncommittedAudio) {

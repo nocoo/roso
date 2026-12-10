@@ -424,6 +424,33 @@ describe('Daemon HTTP & WS contract', () => {
 		})
 		assert.equal(badTrRes.status, 400)
 
+		// Keep-alive & speaker-override endpoints
+		const keepAliveRes = await fetch(`${baseUrl}/api/meetings/${m1.id}/keep-alive`, {
+			method: 'POST',
+		})
+		assert.equal(keepAliveRes.status, 200)
+		assert.equal(((await keepAliveRes.json()) as { ok: boolean }).ok, true)
+
+		const badOverrideRes = await fetch(`${baseUrl}/api/meetings/${m1.id}/speaker-override`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ track: 'invalid', targetSpeaker: '' }),
+		})
+		assert.equal(badOverrideRes.status, 400)
+
+		const overrideRes = await fetch(`${baseUrl}/api/meetings/${m1.id}/speaker-override`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				track: 'remote',
+				targetSpeaker: 'Xiaolin',
+				applyToRecentRun: true,
+			}),
+		})
+		assert.equal(overrideRes.status, 200)
+		const overrideBody = (await overrideRes.json()) as { targetSpeaker: string }
+		assert.equal(overrideBody.targetSpeaker, 'Xiaolin')
+
 		// Pause -> Resume -> End
 		const pauseRes = await fetch(`${baseUrl}/api/meetings/${m1.id}/pause`, { method: 'POST' })
 		assert.equal(pauseRes.status, 200)

@@ -1114,4 +1114,135 @@ describe('STT and LLM Providers', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('flushes buffered speech and notifies onClose on Gemini goAway and unexpected WS closes (Gemini & MAI)', async () => {
+		class DropWs extends EventEmitter {
+			readyState = 1
+			sent: Array<Record<string, unknown>> = []
+			send(raw: string) {
+				const parsed = JSON.parse(raw) as Record<string, unknown>
+				this.sent.push(parsed)
+				if (parsed.setup) {
+					setImmediate(() =>
+						this.emit('message', Buffer.from(JSON.stringify({ setupComplete: {} }))),
+					)
+				} else if (parsed.type === 'session.update') {
+					setImmediate(() =>
+						this.emit('message', Buffer.from(JSON.stringify({ type: 'session.updated' }))),
+					)
+				}
+			}
+			close() {
+				if (this.readyState === 3) return
+				this.readyState = 3
+				setImmediate(() => this.emit('close', 1000, Buffer.from('normal')))
+			}
+			terminate() {
+				this.readyState = 3
+			}
+		}
+
+		// 1. Gemini goAway flushes buffered partial under overridden speaker and fires onClose(goAway)
+		let gemWs1!: DropWs
+		const gemEvents1: SttTranscriptEvent[] = []
+		const gemCloses1: Array<{ code: number; reason: string; intentional: boolean }> = []
+		const gem1 = new GeminiSttProvider({
+			apiKey: 'k',
+			flushGraceMs: 15,
+			createWebSocket: () => {
+				gemWs1 = new DropWs()
+				setImmediate(() => gemWs1.emit('open'))
+				return gemWs1 as unknown as WebSocket
+			},
+		})
+		const s1 = await gem1.createStreamSession({
+			track: 'remote',
+			onEvent: (ev) => gemEvents1.push(ev),
+			onClose: (info) => gemCloses1.push(info),
+		})
+		s1.setSpeakerLabel?.('远端-2 (Xiaolin)')
+		gemWs1.emit(
+			'message',
+			Buffer.from(
+				JSON.stringify({ serverContent: { inputTranscription: { text: '准备切到新会话' } } }),
+			),
+		)
+		gemWs1.emit('message', Buffer.from(JSON.stringify({ goAway: { timeLeft: '5s' } })))
+		await new Promise((r) => setTimeout(r, 25))
+		assert.equal(gemEvents1.filter((e) => e.type === 'final')[0]?.text, '准备切到新会话')
+		assert.equal(gemEvents1.filter((e) => e.type === 'final')[0]?.speakerLabel, '远端-2 (Xiaolin)')
+		assert.equal(gemCloses1.length, 1)
+		assert.equal(gemCloses1[0]?.intentional, false)
+		assert.equal(gemCloses1[0]?.reason, 'goAway')
+
+		// 2. Gemini unexpected close (1011) flushes remaining text and notifies onClose
+		let gemWs2!: DropWs
+		const gemEvents2: SttTranscriptEvent[] = []
+		const gemCloses2: Array<{ code: number; reason: string; intentional: boolean }> = []
+		const gem2 = new GeminiSttProvider({
+			apiKey: 'k',
+			flushGraceMs: 15,
+			createWebSocket: () => {
+				gemWs2 = new DropWs()
+				setImmediate(() => gemWs2.emit('open'))
+				return gemWs2 as unknown as WebSocket
+			},
+		})
+		await gem2.createStreamSession({
+			track: 'remote',
+			onEvent: (ev) => gemEvents2.push(ev),
+			onClose: (info) => gemCloses2.push(info),
+		})
+		gemWs2.emit(
+			'message',
+			Buffer.from(
+				JSON.stringify({
+					serverContent: { interimInputTranscription: { text: '断线前最后一句话' } },
+				}),
+			),
+		)
+		gemWs2.readyState = 3
+		gemWs2.emit('close', 1011, Buffer.from('session limit'))
+		assert.equal(gemEvents2.filter((e) => e.type === 'final')[0]?.text, '断线前最后一句话')
+		assert.equal(gemCloses2.length, 1)
+		assert.equal(gemCloses2[0]?.code, 1011)
+		assert.equal(gemCloses2[0]?.intentional, false)
+
+		// 3. Azure MAI unexpected close flushes remaining text and notifies onClose + setSpeakerLabel
+		let maiWs!: DropWs
+		const maiEvents: SttTranscriptEvent[] = []
+		const maiCloses: Array<{ code: number; reason: string; intentional: boolean }> = []
+		const mai = new AzureMaiSttProvider({
+			host: 'demo.services.ai.azure.com',
+			tenantId: '',
+			tokenProvider: new AzCliTokenProvider('', async () => 'tok'),
+			flushGraceMs: 15,
+			createWebSocket: () => {
+				maiWs = new DropWs()
+				setImmediate(() => maiWs.emit('open'))
+				return maiWs as unknown as WebSocket
+			},
+		})
+		const maiSess = await mai.createStreamSession({
+			track: 'remote',
+			onEvent: (ev) => maiEvents.push(ev),
+			onClose: (info) => maiCloses.push(info),
+		})
+		maiSess.setSpeakerLabel?.('远端-2 (Xiaolin)')
+		maiWs.emit(
+			'message',
+			Buffer.from(
+				JSON.stringify({
+					type: 'conversation.item.input_audio_transcription.delta',
+					delta: 'MAI 断线前的残留',
+				}),
+			),
+		)
+		maiWs.readyState = 3
+		maiWs.emit('close', 1006, Buffer.from('abnormal'))
+		assert.equal(maiEvents.filter((e) => e.type === 'final')[0]?.text, 'MAI 断线前的残留')
+		assert.equal(maiEvents.filter((e) => e.type === 'final')[0]?.speakerLabel, '远端-2 (Xiaolin)')
+		assert.equal(maiCloses.length, 1)
+		assert.equal(maiCloses[0]?.intentional, false)
+	})
 })

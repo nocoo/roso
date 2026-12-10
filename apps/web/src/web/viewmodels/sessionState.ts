@@ -2,6 +2,7 @@ import type {
 	AiTelemetryEntry,
 	AiTelemetryKind,
 	AudioIntelHealth,
+	AudioTrack,
 	LiveWsEvent,
 	MeetingDetail,
 	MeetingSeries,
@@ -10,7 +11,9 @@ import type {
 	PluginRunRecord,
 	PublicAppSettings,
 	SubsystemHealth,
+	TimelineNode,
 	TranscriptTurn,
+	WorkspaceEntity,
 	WorkspaceTag,
 } from '../../shared/types.ts'
 
@@ -62,6 +65,13 @@ export function reconcileStreamChunks(
 	return kept
 }
 
+export interface IdleWarningState {
+	meetingId: string
+	idleSec: number
+	autoEndInSec: number
+	autoEndAtMs: number
+}
+
 export interface MeetingSessionState {
 	activeView: AppViewTab
 	meetings: MeetingSummary[]
@@ -80,6 +90,7 @@ export interface MeetingSessionState {
 		focusId?: string
 		toolLabel?: string
 	}
+	idleWarning: IdleWarningState | null
 	settings: PublicAppSettings | null
 	plugins: Array<PluginManifest & { enabled: boolean }>
 	pluginRuns: PluginRunRecord[]
@@ -109,6 +120,7 @@ export function createInitialSessionState(): MeetingSessionState {
 			label: '待命',
 			countdown: 15,
 		},
+		idleWarning: null,
 		settings: null,
 		plugins: [],
 		pluginRuns: [],
@@ -169,12 +181,17 @@ export function hydrateMeetingDetail(
 		: [summary, ...state.meetings]
 
 	const sameMeeting = state.activeMeetingId === detail.id
+	const keepIdleWarning =
+		state.idleWarning && state.idleWarning.meetingId === detail.id && detail.status === 'live'
+			? state.idleWarning
+			: null
 	return {
 		...state,
 		activeView: switchView ?? state.activeView,
 		meetings: nextMeetings,
 		activeMeetingId: detail.id,
 		activeDetail: detail,
+		idleWarning: keepIdleWarning,
 		interimByTrack: sameMeeting ? state.interimByTrack : {},
 		interimChunksByTrack: sameMeeting ? state.interimChunksByTrack : {},
 		interimHypothesisChunksByTrack: sameMeeting ? state.interimHypothesisChunksByTrack : {},
@@ -206,6 +223,7 @@ export function applyTranscriptTurn(
 		return {
 			...state,
 			chunkSeq: seq,
+			idleWarning: state.idleWarning?.meetingId === meetingId ? null : state.idleWarning,
 			interimByTrack: {
 				...state.interimByTrack,
 				[turn.track]: turn,
@@ -239,6 +257,7 @@ export function applyTranscriptTurn(
 
 	return {
 		...state,
+		idleWarning: state.idleWarning?.meetingId === meetingId ? null : state.idleWarning,
 		interimByTrack: nextInterim,
 		interimChunksByTrack: nextInterimChunks,
 		interimHypothesisChunksByTrack: nextInterimHypothesisChunks,
@@ -356,10 +375,13 @@ export function reduceLiveWsEvent(
 			const clearInterim =
 				state.activeDetail?.id === event.meeting.id &&
 				(event.meeting.status === 'paused' || event.meeting.status === 'completed')
+			const clearWarning =
+				state.idleWarning?.meetingId === event.meeting.id && event.meeting.status !== 'live'
 			return {
 				...state,
 				meetings: nextMeetings,
 				activeDetail: nextDetail,
+				idleWarning: clearWarning ? null : state.idleWarning,
 				...(clearInterim
 					? {
 							interimByTrack: {},
@@ -383,6 +405,7 @@ export function reduceLiveWsEvent(
 				meetings: nextMeetings,
 				activeMeetingId: nextMeetings[0]?.id ?? null,
 				activeDetail: null,
+				idleWarning: state.idleWarning?.meetingId === event.meetingId ? null : state.idleWarning,
 				interimByTrack: {},
 				interimChunksByTrack: {},
 				interimHypothesisChunksByTrack: {},
@@ -449,6 +472,30 @@ export function reduceLiveWsEvent(
 				...state,
 				pluginRuns: nextRuns,
 				activeDetail: nextDetail,
+			}
+		}
+		case 'idle_warning': {
+			return {
+				...state,
+				idleWarning: {
+					meetingId: event.meetingId,
+					idleSec: event.idleSec,
+					autoEndInSec: event.autoEndInSec,
+					autoEndAtMs: event.autoEndAtMs,
+				},
+			}
+		}
+		case 'idle_cleared': {
+			if (state.idleWarning?.meetingId !== event.meetingId) return state
+			return {
+				...state,
+				idleWarning: null,
+			}
+		}
+		case 'meeting_auto_ended': {
+			return {
+				...state,
+				idleWarning: state.idleWarning?.meetingId === event.meetingId ? null : state.idleWarning,
 			}
 		}
 		case 'telemetry_event': {
@@ -1004,4 +1051,258 @@ export function deriveLiveStageModels(input: {
 			meta: input.translateEnabled ? '并行队列' : '待命',
 		},
 	}
+}
+
+export function parseTimelineNodeStartMs(time: string): number | null {
+	const match = /(?:(\d+):)?(\d{1,2}):(\d{2})/.exec(time)
+	if (!match) return null
+	const hours = match[1] ? Number.parseInt(match[1], 10) : 0
+	const minutes = Number.parseInt(match[2] ?? '0', 10)
+	const seconds = Number.parseInt(match[3] ?? '0', 10)
+	return (hours * 3600 + minutes * 60 + seconds) * 1000
+}
+
+export interface MeetingTimelineBin {
+	index: number
+	startMs: number
+	endMs: number
+	density: number
+	turnCount: number
+	dominantSpeaker: string | null
+	dominantTrack: AudioTrack | null
+	nodeId: string | null
+	nodeTitle: string | null
+	firstTurnId: string | null
+}
+
+export interface MeetingTimelineNodeMarker {
+	nodeId: string
+	title: string
+	time: string
+	startMs: number
+	ratio: number
+}
+
+export interface MeetingTimelineModel {
+	totalMs: number
+	bins: MeetingTimelineBin[]
+	nodeMarkers: MeetingTimelineNodeMarker[]
+}
+
+export function buildMeetingTimeline(
+	turns: readonly TranscriptTurn[],
+	nodes: readonly TimelineNode[],
+	liveDurationSec = 0,
+	binCount = 56,
+): MeetingTimelineModel {
+	const safeBins = Math.max(12, Math.min(96, Math.round(binCount)))
+	let maxTurnMs = 0
+	for (const turn of turns) {
+		const end = Math.max(turn.startMs, turn.endMs)
+		if (end > maxTurnMs) maxTurnMs = end
+	}
+
+	const parsedNodes: Array<{ node: TimelineNode; startMs: number }> = []
+	let maxNodeMs = 0
+	for (const node of nodes) {
+		const ms = parseTimelineNodeStartMs(node.time)
+		if (ms === null) continue
+		parsedNodes.push({ node, startMs: ms })
+		if (ms > maxNodeMs) maxNodeMs = ms
+	}
+	parsedNodes.sort((a, b) => a.startMs - b.startMs)
+
+	const totalMs = Math.max(liveDurationSec * 1000, maxTurnMs, maxNodeMs, 1000)
+	const binSpanMs = totalMs / safeBins
+
+	const accumulators = Array.from({ length: safeBins }, (_, index) => ({
+		index,
+		startMs: Math.round(index * binSpanMs),
+		endMs: Math.round((index + 1) * binSpanMs),
+		weight: 0,
+		turnCount: 0,
+		speakerWeights: new Map<string, { track: AudioTrack; speaker: string; weight: number }>(),
+		firstTurnId: null as string | null,
+		nodeId: null as string | null,
+		nodeTitle: null as string | null,
+	}))
+
+	for (const turn of turns) {
+		const tStart = Math.max(0, turn.startMs)
+		const tEnd = Math.max(tStart + Math.min(2000, binSpanMs), turn.endMs)
+		const startBin = Math.min(safeBins - 1, Math.max(0, Math.floor(tStart / binSpanMs)))
+		const endBin = Math.min(safeBins - 1, Math.max(startBin, Math.floor((tEnd - 1) / binSpanMs)))
+		const textFactor = Math.max(1, Math.min(4, turn.text.trim().length / 28))
+		const spkKey = `${turn.track}::${turn.speaker}`
+
+		for (let i = startBin; i <= endBin; i++) {
+			const acc = accumulators[i]
+			if (!acc) continue
+			const overlapStart = Math.max(tStart, i * binSpanMs)
+			const overlapEnd = Math.min(tEnd, (i + 1) * binSpanMs)
+			const ratio = Math.max(0.2, (overlapEnd - overlapStart) / binSpanMs)
+			const w = ratio * textFactor
+			acc.weight += w
+			acc.turnCount += 1
+			if (!acc.firstTurnId) acc.firstTurnId = turn.id
+			const prev = acc.speakerWeights.get(spkKey)
+			if (prev) {
+				prev.weight += w
+			} else {
+				acc.speakerWeights.set(spkKey, { track: turn.track, speaker: turn.speaker, weight: w })
+			}
+		}
+	}
+
+	const nodeMarkers: MeetingTimelineNodeMarker[] = parsedNodes.map(({ node, startMs }) => {
+		const ratio = Math.min(1, Math.max(0, startMs / totalMs))
+		const binIdx = Math.min(safeBins - 1, Math.max(0, Math.floor(ratio * safeBins)))
+		const acc = accumulators[binIdx]
+		if (acc && !acc.nodeId) {
+			acc.nodeId = node.id
+			acc.nodeTitle = node.title
+		}
+		return {
+			nodeId: node.id,
+			title: node.title,
+			time: node.time,
+			startMs,
+			ratio,
+		}
+	})
+
+	let maxWeight = 0
+	for (const acc of accumulators) {
+		if (acc.weight > maxWeight) maxWeight = acc.weight
+	}
+
+	const bins: MeetingTimelineBin[] = accumulators.map((acc) => {
+		let dominantSpeaker: string | null = null
+		let dominantTrack: AudioTrack | null = null
+		let bestW = -1
+		for (const item of acc.speakerWeights.values()) {
+			if (item.weight > bestW) {
+				bestW = item.weight
+				dominantSpeaker = item.speaker
+				dominantTrack = item.track
+			}
+		}
+		const density =
+			acc.weight > 0 && maxWeight > 0
+				? Math.min(1, 0.2 + 0.8 * Math.sqrt(acc.weight / maxWeight))
+				: 0
+		return {
+			index: acc.index,
+			startMs: acc.startMs,
+			endMs: acc.endMs,
+			density,
+			turnCount: acc.turnCount,
+			dominantSpeaker,
+			dominantTrack,
+			nodeId: acc.nodeId,
+			nodeTitle: acc.nodeTitle,
+			firstTurnId: acc.firstTurnId,
+		}
+	})
+
+	return { totalMs, bins, nodeMarkers }
+}
+
+export function findNearestTurnIndexByMs(
+	turns: readonly TranscriptTurn[],
+	targetMs: number,
+): number {
+	if (turns.length === 0) return -1
+	let bestIdx = 0
+	let bestDist = Number.POSITIVE_INFINITY
+	for (let i = 0; i < turns.length; i++) {
+		const turn = turns[i]
+		if (!turn) continue
+		if (targetMs >= turn.startMs && targetMs <= Math.max(turn.startMs, turn.endMs)) {
+			return i
+		}
+		const dist = Math.abs(turn.startMs - targetMs)
+		if (dist < bestDist) {
+			bestDist = dist
+			bestIdx = i
+		}
+	}
+	return bestIdx
+}
+
+export function findMatchingNodeIdByMs(
+	nodes: readonly TimelineNode[],
+	targetMs: number,
+): string | null {
+	if (nodes.length === 0) return null
+	const parsed: Array<{ id: string; startMs: number }> = []
+	for (const node of nodes) {
+		const ms = parseTimelineNodeStartMs(node.time)
+		if (ms !== null) parsed.push({ id: node.id, startMs: ms })
+	}
+	if (parsed.length === 0) return nodes[0]?.id ?? null
+	parsed.sort((a, b) => a.startMs - b.startMs)
+	let chosen = parsed[0]
+	for (const item of parsed) {
+		if (item.startMs <= targetMs + 15_000) {
+			chosen = item
+		} else {
+			break
+		}
+	}
+	return chosen?.id ?? null
+}
+
+export interface SpeakerCandidate {
+	label: string
+	track: AudioTrack
+	count: number
+	fromEntity: boolean
+}
+
+export function collectSpeakerCandidates(
+	turns: readonly TranscriptTurn[],
+	entities: readonly WorkspaceEntity[],
+	preferredTrack: AudioTrack = 'remote',
+): SpeakerCandidate[] {
+	const map = new Map<string, SpeakerCandidate>()
+	const put = (label: string, track: AudioTrack, countDelta: number, fromEntity: boolean) => {
+		const clean = label.trim()
+		if (!clean) return
+		const existing = map.get(clean)
+		if (existing) {
+			existing.count += countDelta
+			existing.fromEntity = existing.fromEntity || fromEntity
+			return
+		}
+		map.set(clean, { label: clean, track, count: countDelta, fromEntity })
+	}
+
+	for (const entity of entities) {
+		if (entity.kind !== 'person') continue
+		const display = entity.speakerLabel?.trim()
+			? `${entity.speakerLabel.trim()} (${entity.name})`
+			: entity.name
+		const track: AudioTrack = entity.speakerLabel?.trim() === '我' ? 'mic' : 'remote'
+		put(display, track, 0, true)
+	}
+
+	for (const turn of turns) {
+		put(turn.speaker, turn.track, 1, false)
+	}
+
+	if (preferredTrack === 'mic') {
+		put('我', 'mic', 0, false)
+	} else {
+		put('远端-1', 'remote', 0, false)
+		put('远端-2', 'remote', 0, false)
+	}
+
+	return [...map.values()].sort((a, b) => {
+		if (a.track === preferredTrack && b.track !== preferredTrack) return -1
+		if (b.track === preferredTrack && a.track !== preferredTrack) return 1
+		if (a.fromEntity !== b.fromEntity) return a.fromEntity ? -1 : 1
+		if (b.count !== a.count) return b.count - a.count
+		return a.label.localeCompare(b.label)
+	})
 }

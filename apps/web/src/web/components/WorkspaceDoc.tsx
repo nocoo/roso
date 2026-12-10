@@ -17,6 +17,7 @@ import type {
 	WorkspaceEntity,
 	WorkspaceEntityKind,
 } from '../../shared/types.ts'
+import { parseTimelineNodeStartMs } from '../viewmodels/sessionState.ts'
 
 export type NoteHandler = (targetId: string, quote: string, element: HTMLElement) => void
 
@@ -237,22 +238,23 @@ export function WorkspaceDoc({
 	summary,
 	entities,
 	focus,
+	activeNodeId = null,
 	scene = '技术评审',
-	newestFirst = false,
 	onToggle,
 	onNote,
+	onSelectNode,
 }: {
 	nodes: TimelineNode[]
 	summary: ExecutiveSummary
 	entities: WorkspaceEntity[]
 	focus: string | null
+	activeNodeId?: string | null
 	scene?: MeetingScene
-	newestFirst?: boolean
 	onToggle: (id: string) => void
 	onNote: NoteHandler
+	onSelectNode?: (node: TimelineNode, startMs: number | null) => void
 }) {
 	const template = getSceneTemplate(scene)
-	const orderedNodes = newestFirst ? [...nodes].reverse() : nodes
 	const renderActionsSection = template.showActions || summary.actions.length > 0
 	return (
 		<div className="roso-workspace-doc space-y-basalt-layout">
@@ -338,36 +340,56 @@ export function WorkspaceDoc({
 			/>
 
 			<ol className="roso-timeline">
-				{orderedNodes.map((node) => (
-					<li key={node.id} className={`roso-node ${focus === node.id ? 'roso-flash' : ''}`}>
-						<div className="roso-node-head" data-target={`workspace:${node.id}`}>
-							<h3 className="min-w-0 break-words text-basalt-base font-semibold leading-snug text-basalt-foreground">
-								{node.title}
-							</h3>
-							<span className="shrink-0 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-								{node.time}
-							</span>
-							<span className="roso-reveal ml-auto">
-								<NoteButton targetId={node.id} quote={node.title} onNote={onNote} />
-							</span>
-						</div>
-						{node.blocks.map((block) => (
-							<div
-								key={block.id}
-								className={`roso-block ${focus === block.id ? 'roso-flash' : ''}`}
-								data-target={`workspace:${block.id}`}
-							>
-								<div className="min-w-0 flex-1">
-									<BlockView block={block} />
-								</div>
-								<div className="roso-reveal flex shrink-0 items-center gap-basalt-space-xs">
-									<Code>rev {block.revision}</Code>
-									<NoteButton targetId={block.id} quote={blockQuote(block)} onNote={onNote} />
-								</div>
+				{nodes.map((node) => {
+					const startMs = parseTimelineNodeStartMs(node.time)
+					const isSynced = activeNodeId === node.id
+					return (
+						<li
+							key={node.id}
+							data-node-id={node.id}
+							data-start-ms={startMs !== null ? String(startMs) : undefined}
+							className={`roso-node ${focus === node.id ? 'roso-flash' : ''} ${isSynced ? 'is-synced' : ''}`}
+						>
+							<div className="roso-node-head" data-target={`workspace:${node.id}`}>
+								<h3 className="min-w-0 break-words text-basalt-base font-semibold leading-snug text-basalt-foreground">
+									{node.title}
+								</h3>
+								{onSelectNode ? (
+									<button
+										type="button"
+										title="点击跳转到对应时间点的实时转录"
+										className="shrink-0 rounded-basalt-sm px-1.5 py-0.5 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums transition-colors hover:bg-basalt-muted hover:text-basalt-foreground"
+										onClick={() => onSelectNode(node, startMs)}
+									>
+										{node.time}
+									</button>
+								) : (
+									<span className="shrink-0 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+										{node.time}
+									</span>
+								)}
+								<span className="roso-reveal ml-auto">
+									<NoteButton targetId={node.id} quote={node.title} onNote={onNote} />
+								</span>
 							</div>
-						))}
-					</li>
-				))}
+							{node.blocks.map((block) => (
+								<div
+									key={block.id}
+									className={`roso-block ${focus === block.id ? 'roso-flash' : ''}`}
+									data-target={`workspace:${block.id}`}
+								>
+									<div className="min-w-0 flex-1">
+										<BlockView block={block} />
+									</div>
+									<div className="roso-reveal flex shrink-0 items-center gap-basalt-space-xs">
+										<Code>rev {block.revision}</Code>
+										<NoteButton targetId={block.id} quote={blockQuote(block)} onNote={onNote} />
+									</div>
+								</div>
+							))}
+						</li>
+					)
+				})}
 			</ol>
 		</div>
 	)

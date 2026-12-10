@@ -2,12 +2,17 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { MeetingDetail } from '../../shared/types.ts'
 import {
+	buildMeetingTimeline,
+	collectSpeakerCandidates,
 	createInitialSessionState,
 	deriveLiveStageModels,
 	filterMeetingsForView,
+	findMatchingNodeIdByMs,
+	findNearestTurnIndexByMs,
 	formatDurationClock,
 	hydrateMeetingDetail,
 	mergeTelemetryEntries,
+	parseTimelineNodeStartMs,
 	reconcileStreamChunks,
 	reduceLiveWsEvent,
 	summarizeSystemMonitor,
@@ -1165,5 +1170,216 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(maiStage.stt.model, 'mai-transcribe-2-streaming')
 		assert.equal(maiStage.stt.meta, 'Entra ID · 16kHz')
 		assert.equal(maiStage.stt.state, 'busy')
+	})
+
+	it('tracks idle_warning lifecycle and computes vertical meeting timeline bins, synced nodes, and speaker candidates', () => {
+		let state = hydrateMeetingDetail(createInitialSessionState(), makeSampleDetail('mtg-idle'))
+		state = reduceLiveWsEvent(state, {
+			type: 'idle_warning',
+			meetingId: 'mtg-idle',
+			idleSec: 180,
+			autoEndInSec: 120,
+			autoEndAtMs: 999_000,
+		})
+		assert.equal(state.idleWarning?.meetingId, 'mtg-idle')
+		assert.equal(state.idleWarning?.idleSec, 180)
+
+		// Ignored idle_cleared for another meeting
+		state = reduceLiveWsEvent(state, { type: 'idle_cleared', meetingId: 'other' })
+		assert.equal(state.idleWarning?.meetingId, 'mtg-idle')
+
+		// Cleared by matching idle_cleared
+		state = reduceLiveWsEvent(state, { type: 'idle_cleared', meetingId: 'mtg-idle' })
+		assert.equal(state.idleWarning, null)
+
+		// Re-warned then cleared by meeting_auto_ended
+		state = reduceLiveWsEvent(state, {
+			type: 'idle_warning',
+			meetingId: 'mtg-idle',
+			idleSec: 185,
+			autoEndInSec: 115,
+			autoEndAtMs: 999_000,
+		})
+		state = reduceLiveWsEvent(state, {
+			type: 'meeting_auto_ended',
+			meetingId: 'mtg-idle',
+			reason: 'idle_timeout',
+			idleSec: 300,
+		})
+		assert.equal(state.idleWarning, null)
+
+		// Re-warned then cleared when live transcript arrives
+		state = reduceLiveWsEvent(state, {
+			type: 'idle_warning',
+			meetingId: 'mtg-idle',
+			idleSec: 180,
+			autoEndInSec: 120,
+			autoEndAtMs: 999_000,
+		})
+		state = reduceLiveWsEvent(state, {
+			type: 'transcript_committed',
+			meetingId: 'mtg-idle',
+			turn: {
+				id: 't1',
+				at: '00:10',
+				track: 'remote',
+				speaker: '远端-2 (Xiaolin)',
+				text: '继续讨论 Agent 协作的整体架构与编排方案。',
+				startMs: 10_000,
+				endMs: 25_000,
+				final: true,
+			},
+		})
+		assert.equal(state.idleWarning, null)
+
+		// Re-warned then cleared on meeting_status(paused) and meeting_deleted
+		state = reduceLiveWsEvent(state, {
+			type: 'idle_warning',
+			meetingId: 'mtg-idle',
+			idleSec: 180,
+			autoEndInSec: 120,
+			autoEndAtMs: 999_000,
+		})
+		state = reduceLiveWsEvent(state, {
+			type: 'meeting_status',
+			meeting: { ...makeSampleDetail('mtg-idle'), status: 'paused' },
+		})
+		assert.equal(state.idleWarning, null)
+
+		state = reduceLiveWsEvent(state, {
+			type: 'idle_warning',
+			meetingId: 'mtg-idle',
+			idleSec: 180,
+			autoEndInSec: 120,
+			autoEndAtMs: 999_000,
+		})
+		state = reduceLiveWsEvent(state, {
+			type: 'transcript_interim',
+			meetingId: 'mtg-idle',
+			turn: {
+				id: 't-int',
+				at: '00:11',
+				track: 'mic',
+				speaker: '我',
+				text: 'speaking...',
+				startMs: 11_000,
+				endMs: 12_000,
+				final: false,
+			},
+		})
+		assert.equal(state.idleWarning, null)
+
+		state = reduceLiveWsEvent(state, {
+			type: 'idle_warning',
+			meetingId: 'mtg-idle',
+			idleSec: 180,
+			autoEndInSec: 120,
+			autoEndAtMs: 999_000,
+		})
+		state = reduceLiveWsEvent(state, { type: 'meeting_deleted', meetingId: 'mtg-idle' })
+		assert.equal(state.idleWarning, null)
+
+		// parseTimelineNodeStartMs
+		assert.equal(parseTimelineNodeStartMs('00:00 - 04:20'), 0)
+		assert.equal(parseTimelineNodeStartMs('11:52'), 712_000)
+		assert.equal(parseTimelineNodeStartMs('1:02:05'), 3_725_000)
+		assert.equal(parseTimelineNodeStartMs('无时间戳'), null)
+
+		// Empty timeline defaults cleanly
+		const emptyTimeline = buildMeetingTimeline([], [], 0, 8)
+		assert.equal(emptyTimeline.bins.length, 12)
+		assert.equal(emptyTimeline.totalMs, 1000)
+		assert.equal(emptyTimeline.nodeMarkers.length, 0)
+
+		// buildMeetingTimeline, findNearestTurnIndexByMs, findMatchingNodeIdByMs
+		const turns = [
+			{
+				id: 't-1',
+				at: '00:05',
+				track: 'remote' as const,
+				speaker: '远端-1 (Gavin)',
+				text: 'Gavin 简短开场介绍背景。',
+				startMs: 5_000,
+				endMs: 18_000,
+				final: true,
+			},
+			{
+				id: 't-1b',
+				at: '00:10',
+				track: 'remote' as const,
+				speaker: '远端-1 (Gavin)',
+				text: '补充同一时间窗的更多背景说明。',
+				startMs: 10_000,
+				endMs: 22_000,
+				final: true,
+			},
+			{
+				id: 't-2',
+				at: '01:00',
+				track: 'remote' as const,
+				speaker: '远端-2 (Xiaolin)',
+				text: 'Xiaolin 展开介绍多 Agent 协作与工具路由的详细设计，包含状态隔离与上下文压缩机制。',
+				startMs: 60_000,
+				endMs: 95_000,
+				final: true,
+			},
+			{
+				id: 't-3',
+				at: '02:30',
+				track: 'mic' as const,
+				speaker: '我',
+				text: '我补充一下本地权限和评测闭环的约束。',
+				startMs: 150_000,
+				endMs: 170_000,
+				final: true,
+			},
+		]
+		const nodes = [
+			{ id: 'n-1', time: '00:00 - 00:55', title: '开场背景', blocks: [] },
+			{ id: 'n-skip', time: '无时间', title: '跳过无时间节点', blocks: [] },
+			{ id: 'n-2', time: '01:00 - 02:20', title: 'Agent 编排方案', blocks: [] },
+			{ id: 'n-3', time: '02:30', title: '评测与收尾', blocks: [] },
+		]
+
+		const timeline = buildMeetingTimeline(turns, nodes, 180, 24)
+		assert.equal(timeline.bins.length, 24)
+		assert.equal(timeline.totalMs, 180_000)
+		assert.equal(timeline.nodeMarkers.length, 3)
+		assert.ok(timeline.bins.some((b) => b.dominantSpeaker === '远端-2 (Xiaolin)' && b.density > 0))
+		assert.ok(timeline.bins.some((b) => b.dominantTrack === 'mic' && b.dominantSpeaker === '我'))
+		assert.ok(timeline.bins.some((b) => b.density === 0))
+
+		assert.equal(findNearestTurnIndexByMs([], 1000), -1)
+		assert.equal(findNearestTurnIndexByMs(turns, 70_000), 2)
+		assert.equal(findNearestTurnIndexByMs(turns, 165_000), 3)
+		assert.equal(findNearestTurnIndexByMs(turns, 200_000), 3)
+
+		assert.equal(findMatchingNodeIdByMs([], 0), null)
+		assert.equal(findMatchingNodeIdByMs(nodes, 10_000), 'n-1')
+		assert.equal(findMatchingNodeIdByMs(nodes, 75_000), 'n-2')
+		assert.equal(findMatchingNodeIdByMs(nodes, 160_000), 'n-3')
+		assert.equal(
+			findMatchingNodeIdByMs([{ id: 'n-x', time: 'no-clock', title: 'X', blocks: [] }], 10_000),
+			'n-x',
+		)
+
+		// collectSpeakerCandidates (person with & without speakerLabel, mic vs remote sorting)
+		const candidates = collectSpeakerCandidates(
+			turns,
+			[
+				{ id: 'e-1', name: 'Xiaolin', kind: 'person', aliases: [], speakerLabel: '远端-2' },
+				{ id: 'e-4', name: 'Sam', kind: 'person', aliases: [] },
+				{ id: 'e-2', name: 'Rosō', kind: 'project', aliases: [] },
+				{ id: 'e-3', name: '我', kind: 'person', aliases: [], speakerLabel: '我' },
+			],
+			'remote',
+		)
+		assert.equal(candidates[0]?.label, '远端-2 (Xiaolin)')
+		assert.ok(candidates.some((c) => c.label === 'Sam' && c.fromEntity))
+		assert.ok(candidates.some((c) => c.label === '远端-1 (Gavin)' && c.count === 2))
+		assert.ok(candidates.some((c) => c.label === '我' && c.track === 'mic'))
+
+		const micCandidates = collectSpeakerCandidates(turns, [], 'mic')
+		assert.equal(micCandidates[0]?.label, '我')
 	})
 })

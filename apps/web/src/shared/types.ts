@@ -513,6 +513,23 @@ export type LiveWsEvent =
 			notes: PostMeetingNotes
 	  }
 	| {
+			type: 'idle_warning'
+			meetingId: string
+			idleSec: number
+			autoEndInSec: number
+			autoEndAtMs: number
+	  }
+	| {
+			type: 'idle_cleared'
+			meetingId: string
+	  }
+	| {
+			type: 'meeting_auto_ended'
+			meetingId: string
+			reason: 'idle_timeout'
+			idleSec: number
+	  }
+	| {
 			type: 'plugin_run'
 			run: PluginRunRecord
 	  }

@@ -19,9 +19,11 @@ import {
 	MeetingOrchestrator,
 	matchPhraseForTurn,
 	normalizeRosoProgress,
+	parseClockToMs,
 	propagateEntityInNotes,
 	propagateEntityInWorkspace,
 	replaceTermsInText,
+	resolveTargetSpeakerDisplay,
 	selectDeltaTurnsForPrompt,
 	shouldConsolidateRoso,
 	shouldTranslateText,
@@ -1915,6 +1917,363 @@ describe('MeetingOrchestrator', () => {
 			await orch.resumeMeeting(mtg.id)
 			const ended = await orch.endMeeting(mtg.id)
 			assert.equal(ended.status, 'completed')
+		} finally {
+			await orch?.closeAll()
+			vault?.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('auto-reconnects dropped STT streams with buffered PCM replay, enforces idle warning/auto-end, and corrects speakers via AI tool & live override', async () => {
+		assert.equal(parseClockToMs('11:52'), 712_000)
+		assert.equal(parseClockToMs('1:02:03'), 3_723_000)
+		assert.equal(parseClockToMs('invalid'), null)
+		assert.equal(
+			resolveTargetSpeakerDisplay('Xiaolin', [
+				{
+					id: 'ent-x',
+					name: 'Xiaolin Quan',
+					kind: 'person',
+					aliases: ['Xiaolin'],
+					speakerLabel: '远端-2',
+				},
+			]),
+			'远端-2 (Xiaolin Quan)',
+		)
+		assert.equal(
+			resolveTargetSpeakerDisplay('远端-2', [
+				{
+					id: 'ent-x',
+					name: 'Xiaolin Quan',
+					kind: 'person',
+					aliases: [],
+					speakerLabel: '远端-2',
+				},
+			]),
+			'远端-2 (Xiaolin Quan)',
+		)
+		assert.equal(resolveTargetSpeakerDisplay('远端-2 (Xiaolin)', []), '远端-2 (Xiaolin)')
+		assert.equal(resolveTargetSpeakerDisplay('   ', []), '')
+
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-resilience-'))
+		let vault: WorkspaceVault | null = null
+		let orch: MeetingOrchestrator | null = null
+		try {
+			vault = new WorkspaceVault(dir)
+			const events: LiveWsEvent[] = []
+			let connectCount = 0
+			let failNextConnect = false
+			const onCloseByTrack: Partial<
+				Record<
+					'mic' | 'remote',
+					(info: { code: number; reason: string; intentional: boolean }) => void
+				>
+			> = {}
+			const onEventByTrack: Partial<Record<'mic' | 'remote', (ev: SttTranscriptEvent) => void>> = {}
+			const replayedFramesBySession: number[] = []
+			const speakerLabelsSet: string[] = []
+
+			const flakyStt: SttProvider = {
+				id: 'flaky-stt',
+				capabilities: {
+					supportsStreaming: true,
+					supportsDiarization: false,
+					supportsHotwords: false,
+					supportedLanguages: ['zh'],
+				},
+				async createStreamSession(opts) {
+					if (failNextConnect) {
+						failNextConnect = false
+						throw new Error('transient dial error')
+					}
+					const idx = connectCount++
+					replayedFramesBySession[idx] = 0
+					onCloseByTrack[opts.track] = opts.onClose
+					onEventByTrack[opts.track] = opts.onEvent
+					return {
+						pushPcm() {
+							replayedFramesBySession[idx] = (replayedFramesBySession[idx] ?? 0) + 1
+						},
+						commit() {},
+						setSpeakerLabel(label) {
+							speakerLabelsSet.push(label)
+						},
+						async close() {},
+					}
+				},
+			}
+
+			const speakerFixLlm: LlmProvider = {
+				id: 'speaker-fix-llm',
+				async generateText() {
+					return '{"overview":"ok","decisions":[],"actions":[],"risks":[],"chapters":[]}'
+				},
+				async generateWithTools({ executeTool }) {
+					const calls: LlmToolCall[] = [
+						{
+							id: 'sp-1',
+							name: 'reassign_turn_speakers',
+							arguments: {
+								fromClock: '11:52',
+								toClock: '12:30',
+								fromSpeaker: '远端-1',
+								toSpeaker: 'Xiaolin',
+							},
+						},
+						{
+							id: 'sp-2',
+							name: 'reassign_turn_speakers',
+							arguments: {
+								turnIds: ['t-early'],
+								toSpeaker: 'Gavin',
+							},
+						},
+						{
+							id: 'sp-3',
+							name: 'reassign_turn_speakers',
+							arguments: {
+								fromTurnId: 't-late-1',
+								toTurnId: 't-late-2',
+								toSpeaker: 'Xiaolin',
+							},
+						},
+						{
+							id: 'sp-err1',
+							name: 'reassign_turn_speakers',
+							arguments: { toSpeaker: '' },
+						},
+						{
+							id: 'sp-err2',
+							name: 'reassign_turn_speakers',
+							arguments: { toSpeaker: 'Xiaolin' },
+						},
+					]
+					const results = []
+					for (const c of calls) {
+						results.push(await executeTool(c))
+					}
+					return { text: JSON.stringify(results), toolCalls: calls }
+				},
+			}
+
+			orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => flakyStt,
+				getLlmProvider: () => speakerFixLlm,
+				onEvent: (ev) => events.push(ev),
+				periodicIntervalMs: 60_000,
+				sttReconnectBaseMs: 25,
+				idleWarningMs: 150,
+				idleAutoEndMs: 320,
+				idleCheckIntervalMs: 25,
+			})
+
+			const mtg = vault.createMeeting({ title: 'Agent 协作分享', mode: 'dual' })
+			vault.saveWorkspace(mtg.id, {
+				...mtg.workspace,
+				entities: [
+					{
+						id: 'ent-g',
+						name: 'Gavin',
+						kind: 'person',
+						aliases: [],
+						speakerLabel: '远端-1',
+					},
+					{
+						id: 'ent-x',
+						name: 'Xiaolin',
+						kind: 'person',
+						aliases: ['Xiaolin Quan'],
+						speakerLabel: '远端-2',
+					},
+				],
+			})
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-early',
+				at: '01:00',
+				track: 'remote',
+				speaker: '远端-1',
+				text: 'Gavin 开场介绍。',
+				startMs: 60_000,
+				endMs: 65_000,
+				final: true,
+			})
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-late-1',
+				at: '11:52',
+				track: 'remote',
+				speaker: '远端-1 (Gavin)',
+				text: '实际上这里是 Xiaolin 在分享。',
+				startMs: 712_000,
+				endMs: 720_000,
+				final: true,
+			})
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-late-2',
+				at: '12:10',
+				track: 'remote',
+				speaker: '远端-1 (Gavin)',
+				text: '继续讲 Agent 编排。',
+				startMs: 730_000,
+				endMs: 738_000,
+				final: true,
+			})
+
+			await orch.startMeeting(mtg.id)
+			assert.equal(connectCount, 2)
+
+			// 1. Simulate 10-min Gemini disconnect on both remote & mic -> buffer PCM -> transient dial error -> auto-reconnect -> replay frames
+			failNextConnect = true
+			onCloseByTrack.remote?.({ code: 1011, reason: 'goAway', intentional: false })
+			onCloseByTrack.mic?.({ code: 1006, reason: 'drop', intentional: false })
+			const pcm = createTone(1600)
+			orch.ingestPcmFrame(mtg.id, 'remote', pcm)
+			orch.ingestPcmFrame(mtg.id, 'remote', pcm)
+			orch.ingestPcmFrame(mtg.id, 'mic', pcm)
+			await new Promise((r) => setTimeout(r, 120))
+			assert.equal(connectCount, 4)
+			assert.ok(replayedFramesBySession.some((count) => count >= 2))
+			assert.ok(replayedFramesBySession.some((count) => count >= 1))
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'telemetry_event' &&
+						e.entry.kind === 'stt' &&
+						e.entry.label.includes('已自动重连'),
+				),
+			)
+
+			// 2. AI tool reassign_turn_speakers via annotation fixes turns >= 11:52 and specific turnIds
+			await orch.submitAnnotation({
+				meetingId: mtg.id,
+				scope: 'transcript',
+				targetId: 't-late-1',
+				quote: 'Xiaolin',
+				note: '11:52 之后全部改成 Xiaolin',
+			})
+			await new Promise((r) => setTimeout(r, 45))
+			const afterTool = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.equal(afterTool[0]?.speaker, '远端-1 (Gavin)')
+			assert.equal(afterTool[1]?.speaker, '远端-2 (Xiaolin)')
+			assert.equal(afterTool[2]?.speaker, '远端-2 (Xiaolin)')
+
+			// 3. Manual live speaker override remaps active track + updates trailing contiguous run
+			const overrideRes = orch.overrideLiveSpeaker(mtg.id, {
+				track: 'remote',
+				currentSpeaker: '远端-2 (Xiaolin)',
+				targetSpeaker: 'Xiaolin Quan',
+				applyToRecentRun: true,
+			})
+			assert.equal(overrideRes.targetSpeaker, '远端-2 (Xiaolin)')
+			assert.ok(speakerLabelsSet.includes('远端-2 (Xiaolin)'))
+
+			// Override to a brand-new speaker updates trailing contiguous run (2 turns)
+			const renameRes = orch.overrideLiveSpeaker(mtg.id, {
+				track: 'remote',
+				targetSpeaker: 'Alex',
+				applyToRecentRun: true,
+			})
+			assert.equal(renameRes.updatedCount, 2)
+			assert.equal(renameRes.targetSpeaker, 'Alex')
+
+			// Override with applyToRecentRun: false updates future mapping only without changing history
+			const futureOnlyRes = orch.overrideLiveSpeaker(mtg.id, {
+				track: 'mic',
+				targetSpeaker: '我 (Host)',
+				applyToRecentRun: false,
+			})
+			assert.equal(futureOnlyRes.updatedCount, 0)
+			assert.throws(
+				() => orch?.overrideLiveSpeaker('missing-id', { track: 'remote', targetSpeaker: 'X' }),
+				/Meeting not found/,
+			)
+			assert.throws(
+				() => orch?.overrideLiveSpeaker(mtg.id, { track: 'remote', targetSpeaker: '   ' }),
+				/Target speaker is required/,
+			)
+
+			// New STT final after override inherits overridden speaker
+			onEventByTrack.remote?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: '重连后继续转录。',
+				startMs: 740_000,
+				endMs: 745_000,
+			})
+			onEventByTrack.mic?.({
+				type: 'final',
+				track: 'mic',
+				speakerLabel: '我',
+				text: '本地补充说明。',
+				startMs: 746_000,
+				endMs: 749_000,
+			})
+			const turnsAfterLive = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.equal(turnsAfterLive[turnsAfterLive.length - 2]?.speaker, 'Alex')
+			assert.equal(turnsAfterLive[turnsAfterLive.length - 1]?.speaker, '我 (Host)')
+
+			// 4. Idle warning -> keepAlive clears warning -> next idle window auto-ends meeting
+			events.length = 0
+			assert.equal(orch.keepAliveMeeting(mtg.id), true)
+			await new Promise((r) => setTimeout(r, 195))
+			assert.ok(events.some((e) => e.type === 'idle_warning' && e.meetingId === mtg.id))
+			assert.equal(orch.keepAliveMeeting(mtg.id), true)
+			assert.ok(events.some((e) => e.type === 'idle_cleared' && e.meetingId === mtg.id))
+
+			await new Promise((r) => setTimeout(r, 380))
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'meeting_auto_ended' &&
+						e.meetingId === mtg.id &&
+						e.reason === 'idle_timeout',
+				),
+			)
+			assert.equal(vault.getMeeting(mtg.id)?.status, 'completed')
+			assert.equal(orch.keepAliveMeeting(mtg.id), false)
+
+			// 5. Exhausted reconnect retries emit error telemetry and stop cleanly
+			const failingSttOrch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => ({
+					id: 'always-fail-reconnect',
+					capabilities: {
+						supportsStreaming: true,
+						supportsDiarization: false,
+						supportsHotwords: false,
+						supportedLanguages: ['zh'],
+					},
+					async createStreamSession(opts) {
+						if (connectCount > 100) throw new Error('hard fail')
+						connectCount += 100
+						onCloseByTrack.remote = opts.onClose
+						return { pushPcm() {}, commit() {}, async close() {} }
+					},
+				}),
+				getLlmProvider: () => new MockLlmProvider(),
+				onEvent: (ev) => events.push(ev),
+				periodicIntervalMs: 60_000,
+				sttReconnectBaseMs: 10,
+				maxSttReconnectAttempts: 2,
+				idleWarningMs: 0,
+				idleAutoEndMs: 0,
+			})
+			const mtg2 = vault.createMeeting({ title: '重连上限验证', mode: 'remote' })
+			await failingSttOrch.startMeeting(mtg2.id)
+			onCloseByTrack.remote?.({ code: 1006, reason: 'down', intentional: false })
+			await new Promise((r) => setTimeout(r, 90))
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'telemetry_event' &&
+						e.entry.kind === 'stt' &&
+						e.entry.status === 'error' &&
+						e.entry.label.includes('重连次数已耗尽'),
+				),
+			)
+			await failingSttOrch.discardMeeting(mtg2.id)
+			await failingSttOrch.closeAll()
 		} finally {
 			await orch?.closeAll()
 			vault?.close()
