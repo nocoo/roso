@@ -232,6 +232,8 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 			await page.mouse.click(trackBox.x + trackBox.width / 2, trackBox.y + 6)
 		}
 		await expect(resetBtn).toHaveClass(/is-detached/)
+		const detachedBox = await resetBtn.boundingBox()
+		expect(Math.round(detachedBox?.height ?? 0)).toBeLessThanOrEqual(24)
 		await resetBtn.click()
 		await expect(resetBtn).toHaveClass(/is-live/)
 
