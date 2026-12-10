@@ -9,6 +9,166 @@ enum TrackTag: UInt8 {
     case remote = 0x02
 }
 
+enum PlaybackCommand: UInt8 {
+    case playPcm = 0x10
+    case setVolume = 0x11
+    case flush = 0x12
+}
+
+// Plays translated audio inside this process so ScreenCaptureKit (excludesCurrentProcessAudio = true)
+// never re-captures translated speech into the remote system audio track.
+final class EchoFreeAudioPlayer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var engine = AVAudioEngine()
+    private var playerNode = AVAudioPlayerNode()
+    private var connectedSampleRate: Double = 0
+    private var engineStarted = false
+    private var currentVolume: Float = 1.0
+    private var outputListenerInstalled = false
+
+    func startReadingStdin() {
+        registerDefaultOutputDeviceListener()
+        let thread = Thread { [weak self] in
+            self?.readLoop()
+        }
+        thread.name = "roso.echo-free.playback"
+        thread.start()
+    }
+
+    private func readExact(_ count: Int) -> Data? {
+        var result = Data(capacity: count)
+        let fd = STDIN_FILENO
+        var buf = [UInt8](repeating: 0, count: min(count, 16384))
+        while result.count < count {
+            let need = min(buf.count, count - result.count)
+            let n = read(fd, &buf, need)
+            if n <= 0 {
+                return nil
+            }
+            result.append(contentsOf: buf[0..<n])
+        }
+        return result
+    }
+
+    private func readLoop() {
+        while let cmdData = readExact(1) {
+            let cmd = cmdData[0]
+            if cmd == PlaybackCommand.playPcm.rawValue {
+                guard let hdr = readExact(8) else { break }
+                let sampleRate = hdr.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self).littleEndian }
+                let byteLen = hdr.withUnsafeBytes { $0.load(fromByteOffset: 4, as: UInt32.self).littleEndian }
+                if byteLen == 0 || byteLen > 4 * 1024 * 1024 || byteLen % 2 != 0 {
+                    continue
+                }
+                guard let payload = readExact(Int(byteLen)) else { break }
+                schedulePcm16(payload: payload, sampleRate: Double(max(8000, min(96000, sampleRate))))
+            } else if cmd == PlaybackCommand.setVolume.rawValue {
+                guard let volData = readExact(4) else { break }
+                let bits = volData.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self).littleEndian }
+                let vol = Float(bitPattern: bits)
+                setVolume(max(0.0, min(1.5, vol.isFinite ? vol : 1.0)))
+            } else if cmd == PlaybackCommand.flush.rawValue {
+                flush()
+            }
+        }
+    }
+
+    private func ensureEngineLocked(sampleRate: Double) -> AVAudioFormat? {
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: 1,
+            interleaved: false
+        ) else {
+            return nil
+        }
+
+        if !engineStarted || connectedSampleRate != sampleRate {
+            playerNode.stop()
+            engine.stop()
+            engine = AVAudioEngine()
+            playerNode = AVAudioPlayerNode()
+            engine.attach(playerNode)
+            engine.connect(playerNode, to: engine.mainMixerNode, format: format)
+            playerNode.volume = currentVolume
+            engine.prepare()
+            do {
+                try engine.start()
+                connectedSampleRate = sampleRate
+                engineStarted = true
+            } catch {
+                engineStarted = false
+                return nil
+            }
+        }
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
+        return format
+    }
+
+    private func schedulePcm16(payload: Data, sampleRate: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let format = ensureEngineLocked(sampleRate: sampleRate) else { return }
+        let frameCount = AVAudioFrameCount(payload.count / MemoryLayout<Int16>.size)
+        guard frameCount > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
+            return
+        }
+        buffer.frameLength = frameCount
+        guard let dst = buffer.floatChannelData?[0] else { return }
+        payload.withUnsafeBytes { raw in
+            let samples = raw.bindMemory(to: Int16.self)
+            for i in 0..<Int(frameCount) {
+                dst[i] = Float(Int16(littleEndian: samples[i])) / 32768.0
+            }
+        }
+        playerNode.scheduleBuffer(buffer, completionHandler: nil)
+    }
+
+    private func setVolume(_ volume: Float) {
+        lock.lock()
+        defer { lock.unlock() }
+        currentVolume = volume
+        playerNode.volume = volume
+    }
+
+    private func flush() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard engineStarted else { return }
+        playerNode.stop()
+        playerNode.reset()
+    }
+
+    private func restartOnOutputDeviceChange() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard engineStarted else { return }
+        playerNode.stop()
+        engine.stop()
+        engineStarted = false
+        connectedSampleRate = 0
+    }
+
+    private func registerDefaultOutputDeviceListener() {
+        guard !outputListenerInstalled else { return }
+        outputListenerInstalled = true
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            DispatchQueue.main
+        ) { [weak self] _, _ in
+            self?.restartOnOutputDeviceChange()
+        }
+    }
+}
+
 final class FramedStdoutWriter: @unchecked Sendable {
     private let lock = NSLock()
     private let handle = FileHandle.standardOutput
@@ -154,6 +314,9 @@ struct RosoAudioCaptureMain {
         let mic = HotSwappableMicCapture(writer: writer)
         try? mic.start()
 
+        let player = EchoFreeAudioPlayer()
+        player.startReadingStdin()
+
         var streamHolder: SCStream?
         var outputHolder: SystemAudioOutput?
 
@@ -193,7 +356,7 @@ struct RosoAudioCaptureMain {
             }
         }
 
-        withExtendedLifetime((mic, streamHolder, outputHolder)) {
+        withExtendedLifetime((mic, player, streamHolder, outputHolder)) {
             RunLoop.main.run()
         }
     }

@@ -39,6 +39,8 @@ func NewHandlerWithSource(src capture.Source) http.Handler {
 	}
 
 	mux := http.NewServeMux()
+	bidiSrc, hasBidi := src.(capture.BidirectionalSource)
+	supportsPlayback := hasBidi && bidiSrc.SupportsPlayback()
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		if !IsAllowedOrigin(r.Header.Get("Origin")) {
@@ -47,10 +49,11 @@ func NewHandlerWithSource(src capture.Source) http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status": "ok",
-			"helper": "roso-macos",
-			"engine": src.Name(),
-			"tracks": []string{"mic", "remote"},
+			"status":   "ok",
+			"helper":   "roso-macos",
+			"engine":   src.Name(),
+			"tracks":   []string{"mic", "remote"},
+			"playback": supportsPlayback,
 		})
 	})
 
@@ -88,14 +91,35 @@ func NewHandlerWithSource(src capture.Source) http.Handler {
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 
+		var playbackIn chan []byte
+		if supportsPlayback {
+			playbackIn = make(chan []byte, 64)
+		}
+
 		go func() {
-			ws.ReadUntilClose()
+			ws.ReadUntilCloseWithHandler(func(payload []byte) {
+				if playbackIn == nil {
+					return
+				}
+				select {
+				case playbackIn <- payload:
+				default:
+					// Drop stale audio packet if playback queue is saturated
+				}
+			})
 			cancel()
+			if playbackIn != nil {
+				close(playbackIn)
+			}
 		}()
 
 		frames := make(chan capture.Frame, 64)
 		go func() {
-			_ = src.Stream(ctx, mode, frames)
+			if supportsPlayback {
+				_ = bidiSrc.StreamWithPlayback(ctx, mode, frames, playbackIn)
+			} else {
+				_ = src.Stream(ctx, mode, frames)
+			}
 			close(frames)
 		}()
 

@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -161,5 +162,105 @@ func TestWebSocketDualTrackBinaryStream(t *testing.T) {
 
 	if !sawMic || !sawRemote {
 		t.Fatalf("expected both mic and remote WS frames, got mic=%v remote=%v", sawMic, sawRemote)
+	}
+}
+
+type fakeBidiSource struct {
+	received chan []byte
+}
+
+func (f *fakeBidiSource) Name() string           { return "fake-bidi" }
+func (f *fakeBidiSource) SupportsPlayback() bool { return true }
+func (f *fakeBidiSource) Stream(ctx context.Context, mode string, out chan<- capture.Frame) error {
+	return f.StreamWithPlayback(ctx, mode, out, nil)
+}
+func (f *fakeBidiSource) StreamWithPlayback(
+	ctx context.Context,
+	_ string,
+	_ chan<- capture.Frame,
+	playbackIn <-chan []byte,
+) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case pkt, ok := <-playbackIn:
+			if !ok {
+				return nil
+			}
+			f.received <- pkt
+		}
+	}
+}
+
+func TestWebSocketBidirectionalPlaybackForwarding(t *testing.T) {
+	src := &fakeBidiSource{received: make(chan []byte, 4)}
+	handler := NewHandlerWithSource(src)
+
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	var health struct {
+		Playback bool `json:"playback"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
+		t.Fatalf("decode health failed: %v", err)
+	}
+	if !health.Playback {
+		t.Fatalf("expected playback=true for BidirectionalSource")
+	}
+
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	wsKey := base64.StdEncoding.EncodeToString([]byte("roso-bidi-nonce!"))
+	handshake := "GET /stream?mode=dual HTTP/1.1\r\n" +
+		"Host: " + addr + "\r\n" +
+		"Origin: http://127.0.0.1:7068\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: " + wsKey + "\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n"
+	if _, err := conn.Write([]byte(handshake)); err != nil {
+		t.Fatalf("write handshake failed: %v", err)
+	}
+
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "101") {
+		t.Fatalf("expected 101, got %q (%v)", statusLine, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read header failed: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+
+	// Send masked binary frame: flush command [0x12]
+	mask := [4]byte{0x11, 0x22, 0x33, 0x44}
+	frame := []byte{0x82, 0x81, mask[0], mask[1], mask[2], mask[3], 0x12 ^ mask[0]}
+	if _, err := conn.Write(frame); err != nil {
+		t.Fatalf("write binary frame failed: %v", err)
+	}
+
+	select {
+	case pkt := <-src.received:
+		if len(pkt) != 1 || pkt[0] != 0x12 {
+			t.Fatalf("unexpected playback payload: %v", pkt)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for playback packet")
 	}
 }

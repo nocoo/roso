@@ -29,6 +29,13 @@ type Source interface {
 	Stream(ctx context.Context, mode string, out chan<- Frame) error
 }
 
+// BidirectionalSource extends Source with echo-free playback command forwarding.
+type BidirectionalSource interface {
+	Source
+	SupportsPlayback() bool
+	StreamWithPlayback(ctx context.Context, mode string, out chan<- Frame, playbackIn <-chan []byte) error
+}
+
 // EncodeBinaryPacket serializes a frame into [trackByte][Int16LE...] wire format.
 func EncodeBinaryPacket(track byte, samples []int16) []byte {
 	buf := make([]byte, 1+len(samples)*2)
@@ -189,7 +196,20 @@ func (s *SubprocessSource) Name() string {
 	return "screencapturekit-swift"
 }
 
+func (s *SubprocessSource) SupportsPlayback() bool {
+	return true
+}
+
 func (s *SubprocessSource) Stream(ctx context.Context, mode string, out chan<- Frame) error {
+	return s.StreamWithPlayback(ctx, mode, out, nil)
+}
+
+func (s *SubprocessSource) StreamWithPlayback(
+	ctx context.Context,
+	mode string,
+	out chan<- Frame,
+	playbackIn <-chan []byte,
+) error {
 	if mode != "mic" {
 		mode = "dual"
 	}
@@ -198,8 +218,36 @@ func (s *SubprocessSource) Stream(ctx context.Context, mode string, out chan<- F
 	if err != nil {
 		return err
 	}
+	var stdin io.WriteCloser
+	if playbackIn != nil {
+		stdin, err = cmd.StdinPipe()
+		if err != nil {
+			return err
+		}
+	}
 	if err := cmd.Start(); err != nil {
 		return err
+	}
+	if stdin != nil && playbackIn != nil {
+		go func() {
+			defer stdin.Close()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case pkt, ok := <-playbackIn:
+					if !ok {
+						return
+					}
+					if len(pkt) == 0 {
+						continue
+					}
+					if _, wErr := stdin.Write(pkt); wErr != nil {
+						return
+					}
+				}
+			}
+		}()
 	}
 	readErr := ReadFramedStream(ctx, stdout, out)
 	_ = cmd.Wait()

@@ -104,6 +104,10 @@ func (c *wsConn) WriteBinary(payload []byte) error {
 }
 
 func (c *wsConn) ReadUntilClose() {
+	c.ReadUntilCloseWithHandler(nil)
+}
+
+func (c *wsConn) ReadUntilCloseWithHandler(onBinary func([]byte)) {
 	var hdr [2]byte
 	for {
 		if _, err := io.ReadFull(c.rw, hdr[:]); err != nil {
@@ -151,6 +155,10 @@ func (c *wsConn) ReadUntilClose() {
 		}
 
 		switch opcode {
+		case 0x02: // Binary playback command
+			if onBinary != nil && len(payload) > 0 {
+				onBinary(payload)
+			}
 		case 0x08: // Close
 			_ = c.writeFrame(0x08, nil)
 			return
