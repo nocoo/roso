@@ -905,6 +905,31 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				return
 			}
 
+			if (method === 'POST' && path === '/api/meetings/copilot') {
+				const body = (await readJsonBody(req)) as { question?: unknown; meetingIds?: unknown }
+				const question = typeof body.question === 'string' ? body.question.trim() : ''
+				if (!question) {
+					sendJson(res, 400, { error: 'EMPTY_QUESTION' })
+					return
+				}
+				const meetingIds = Array.isArray(body.meetingIds)
+					? body.meetingIds.filter((x): x is string => typeof x === 'string' && x.length > 0)
+					: undefined
+				const result = await orchestrator.askVaultCopilot(question, meetingIds)
+				sendJson(res, 200, result)
+				return
+			}
+
+			const regenMatch = path.match(/^\/api\/meetings\/([^/]+)\/regenerate-notes$/)
+			if (method === 'POST' && regenMatch?.[1]) {
+				const id = decodeURIComponent(regenMatch[1])
+				const body = (await readJsonBody(req)) as { focus?: unknown }
+				const focus = typeof body.focus === 'string' ? body.focus.trim() : undefined
+				const meeting = await orchestrator.regeneratePostMeetingNotes(id, focus)
+				sendJson(res, 200, { meeting })
+				return
+			}
+
 			const copilotMatch = path.match(/^\/api\/meetings\/([^/]+)\/copilot$/)
 			if (method === 'POST' && copilotMatch?.[1]) {
 				const id = decodeURIComponent(copilotMatch[1])

@@ -17,13 +17,17 @@ import {
 } from '@nocoo/basalt'
 import { Code } from '@nocoo/basalt/components/code'
 import { Empty } from '@nocoo/basalt/components/empty'
+import { Meter } from '@nocoo/basalt/components/meter'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
 import { SectionRule } from '@nocoo/basalt/components/section-rule'
 import { Slider } from '@nocoo/basalt/components/slider'
+import { TagBadge } from '@nocoo/basalt/components/tag-badge'
 import {
+	ArrowUp,
 	BookPlus,
 	Check,
 	Clapperboard,
+	Copy,
 	Mail,
 	MessageSquarePlus,
 	Mic,
@@ -33,9 +37,13 @@ import {
 	Play,
 	Plus,
 	Presentation,
+	RefreshCw,
+	Search,
+	Sparkles,
+	Users,
 	X,
 } from '@nocoo/basalt/icons'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { getSceneLabel, getSceneTemplate } from '../../shared/sceneTemplates.ts'
 import type {
 	AudioTrack,
@@ -59,9 +67,31 @@ import {
 } from '../components/ui.tsx'
 import { EntitiesSection } from '../components/WorkspaceDoc.tsx'
 import { useI18n } from '../i18n.tsx'
-import { type AppViewTab, formatDurationClock } from '../viewmodels/sessionState.ts'
+import {
+	type AppViewTab,
+	formatDurationClock,
+	formatNotesAsMarkdown,
+	sceneAccentColor,
+	summarizeMeetingReview,
+} from '../viewmodels/sessionState.ts'
 import type { CreateMeetingFormInput } from '../viewmodels/useMeetingSessionViewModel.ts'
 import { NewMeetingModal } from './MeetingsView.tsx'
+
+const REVIEW_COPILOT_PROMPTS_ZH = [
+	'提炼一段 30 秒可汇报的高管摘要',
+	'梳理所有待办事项、责任人与优先级',
+	'列出遗留风险与下次会议需要确认的问题',
+	'起草一份可发给团队的简洁跟进要点',
+]
+
+const REVIEW_COPILOT_PROMPTS_EN = [
+	'Draft a 30-second executive summary',
+	'List all action items with owners and priorities',
+	'Highlight open risks and next-meeting follow-ups',
+	'Draft concise follow-up bullets to share with the team',
+]
+
+const PLAYBACK_RATES = [1, 1.25, 1.5, 2] as const
 
 export function ReviewView({
 	meeting,
@@ -78,6 +108,8 @@ export function ReviewView({
 	onUpdateMeetingMeta,
 	onCreateSeries,
 	onRunPlugin,
+	onAskCopilot,
+	onRegenerateNotes,
 	onReveal,
 	onCreateFollowUp,
 	onResumeMeeting,
@@ -113,18 +145,30 @@ export function ReviewView({
 		meetingIds: string[]
 		inputs?: Record<string, unknown>
 	}) => Promise<PluginRunRecord>
+	onAskCopilot?: (meetingId: string, question: string) => Promise<string>
+	onRegenerateNotes?: (meetingId: string, focus?: string) => Promise<MeetingDetail>
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
 	onCreateFollowUp: (input: CreateMeetingFormInput) => Promise<MeetingDetail>
 	onResumeMeeting: (meetingId: string) => Promise<MeetingDetail>
 	onOpenView: (view: AppViewTab) => void
 	notify: (text: string) => void
 }) {
-	const { locale, t } = useI18n()
+	const { isEn, locale, t } = useI18n()
 	const [tab, setTab] = useState<'notes' | 'transcript' | 'artifacts'>('notes')
+	const [rightRailTab, setRightRailTab] = useState<'playback' | 'copilot'>('playback')
 	const [position, setPosition] = useState(0)
 	const [playing, setPlaying] = useState(false)
+	const [playbackRate, setPlaybackRate] = useState<number>(1)
 	const [audioTrack, setAudioTrack] = useState<AudioTrack>('mic')
 	const [audioDurationSec, setAudioDurationSec] = useState<number | null>(null)
+	const [transcriptQuery, setTranscriptQuery] = useState('')
+	const [speakerFilter, setSpeakerFilter] = useState<string | null>(null)
+	const [regenerating, setRegenerating] = useState(false)
+	const [copilotMessages, setCopilotMessages] = useState<
+		Array<{ id: string; role: 'user' | 'ai'; text: string }>
+	>([])
+	const [copilotDraft, setCopilotDraft] = useState('')
+	const [copilotAsking, setCopilotAsking] = useState(false)
 	const [runningPlugin, setRunningPlugin] = useState<'pptx-deck' | 'weekly-report' | null>(null)
 	const [creatingFollowUp, setCreatingFollowUp] = useState(false)
 	const [editingTitleForId, setEditingTitleForId] = useState<string | null>(null)
@@ -136,7 +180,18 @@ export function ReviewView({
 		setAudioDurationSec(null)
 		setPosition(0)
 		setPlaying(false)
+		setTranscriptQuery('')
+		setSpeakerFilter(null)
+		setCopilotMessages([])
 	}, [meeting?.id, audioTrack])
+
+	useEffect(() => {
+		if (audioRef.current) {
+			audioRef.current.playbackRate = playbackRate
+		}
+	}, [playbackRate])
+
+	const analytics = useMemo(() => (meeting ? summarizeMeetingReview(meeting) : null), [meeting])
 
 	if (!meeting) {
 		return (
@@ -222,6 +277,68 @@ export function ReviewView({
 		audioTrack === 'remote' && meeting.hasAudio.remote ? 'remote' : 'mic'
 	const template = getSceneTemplate(meeting.scene, locale)
 	const showActionsSection = template.showActions || meeting.notes.actions.length > 0
+
+	const filteredTurns = meeting.turns.filter((turn) => {
+		if (speakerFilter && turn.speaker !== speakerFilter) return false
+		const q = transcriptQuery.trim().toLowerCase()
+		if (!q) return true
+		return (
+			turn.text.toLowerCase().includes(q) ||
+			turn.speaker.toLowerCase().includes(q) ||
+			(turn.translation?.toLowerCase().includes(q) ?? false)
+		)
+	})
+
+	const handleCopyMarkdown = () => {
+		const md = formatNotesAsMarkdown(meeting, locale)
+		void navigator.clipboard?.writeText(md).then(
+			() => notify(t('已复制 Markdown 纪要到剪贴板', 'Copied Markdown notes to clipboard')),
+			() => toast.danger(t('复制失败', 'Failed to copy')),
+		)
+	}
+
+	const handleRegenerate = (focus?: string) => {
+		if (!onRegenerateNotes || regenerating) return
+		setRegenerating(true)
+		void onRegenerateNotes(meeting.id, focus)
+			.then(
+				() => notify(t('AI 已重新生成终版纪要', 'AI regenerated final notes')),
+				(err) =>
+					toast.danger(
+						err instanceof Error
+							? err.message
+							: t('重新生成纪要失败', 'Failed to regenerate notes'),
+					),
+			)
+			.finally(() => setRegenerating(false))
+	}
+
+	const askReviewCopilot = async (question: string) => {
+		const clean = question.trim()
+		if (!clean || !onAskCopilot || copilotAsking) return
+		const qId = String(Date.now())
+		setCopilotMessages((list) => [...list, { id: `${qId}-q`, role: 'user', text: clean }])
+		setCopilotDraft('')
+		setCopilotAsking(true)
+		try {
+			const answer = await onAskCopilot(meeting.id, clean)
+			setCopilotMessages((list) => [...list, { id: `${qId}-a`, role: 'ai', text: answer }])
+		} catch (err) {
+			setCopilotMessages((list) => [
+				...list,
+				{
+					id: `${qId}-err`,
+					role: 'ai',
+					text:
+						err instanceof Error
+							? t(`提问失败：${err.message}`, `Failed to ask: ${err.message}`)
+							: t('提问失败', 'Failed to ask'),
+				},
+			])
+		} finally {
+			setCopilotAsking(false)
+		}
+	}
 
 	return (
 		<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
@@ -371,6 +488,108 @@ export function ReviewView({
 				}
 			/>
 
+			{analytics &&
+			(analytics.speakers.length > 0 ||
+				analytics.actionStats.total > 0 ||
+				analytics.decisionCount > 0) ? (
+				<LayerCard padding="sm" className="flex-none" data-testid="review-insights-bar">
+					<div className="flex flex-col gap-basalt-space-sm lg:flex-row lg:items-center lg:justify-between lg:gap-basalt-layout">
+						<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+							<div className="flex flex-wrap items-center gap-basalt-space-xs">
+								<TagBadge
+									name={getSceneLabel(meeting.scene, locale)}
+									color={sceneAccentColor(meeting.scene)}
+									size="sm"
+								/>
+								{analytics.speakers.length > 0 ? (
+									<span className="inline-flex items-center gap-1 text-basalt-xs text-basalt-muted-foreground">
+										<Users className="size-3" />
+										{t(
+											`${analytics.speakers.length} 位说话人 · ${analytics.turnCount} 段发言`,
+											`${analytics.speakers.length} speakers · ${analytics.turnCount} turns`,
+										)}
+									</span>
+								) : null}
+								{analytics.decisionCount > 0 ? (
+									<Badge tone="info">
+										{t(`${analytics.decisionCount} 项决策`, `${analytics.decisionCount} decisions`)}
+									</Badge>
+								) : null}
+								{analytics.riskCount > 0 ? (
+									<Badge tone="warning">
+										{t(`${analytics.riskCount} 项风险`, `${analytics.riskCount} risks`)}
+									</Badge>
+								) : null}
+								{analytics.overlapCount > 0 ? (
+									<Badge tone="neutral">
+										{t(`${analytics.overlapCount} 次插话`, `${analytics.overlapCount} overlaps`)}
+									</Badge>
+								) : null}
+							</div>
+
+							{analytics.speakers.length > 0 ? (
+								<div className="space-y-1.5">
+									<div className="roso-speaker-bar">
+										{analytics.speakers.map((s) => {
+											const tone = speakerTone(s.track, s.speaker, speakerOrderMap)
+											const isActive = speakerFilter === s.speaker
+											return (
+												<button
+													key={s.speaker}
+													type="button"
+													title={`${s.speaker} · ${s.sharePct}% (${t(`${s.turnCount} 段`, `${s.turnCount} turns`)})`}
+													style={{ flexGrow: Math.max(1, s.sharePct) }}
+													className={`roso-speaker-segment ${tone} ${isActive ? 'is-active' : ''}`}
+													onClick={() => {
+														setSpeakerFilter((prev) => (prev === s.speaker ? null : s.speaker))
+														setTab('transcript')
+													}}
+												/>
+											)
+										})}
+									</div>
+									<div className="flex flex-wrap items-center gap-1.5">
+										{analytics.speakers.slice(0, 6).map((s) => {
+											const tone = speakerTone(s.track, s.speaker, speakerOrderMap)
+											const isActive = speakerFilter === s.speaker
+											return (
+												<button
+													key={s.speaker}
+													type="button"
+													className={`roso-speaker-chip ${tone} ${isActive ? 'is-active' : ''}`}
+													onClick={() => {
+														setSpeakerFilter((prev) => (prev === s.speaker ? null : s.speaker))
+														setTab('transcript')
+													}}
+												>
+													<span className="roso-speaker-chip-dot" aria-hidden="true" />
+													<span className="max-w-24 truncate font-medium">{s.speaker}</span>
+													<span className="font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+														{s.sharePct}%
+													</span>
+												</button>
+											)
+										})}
+									</div>
+								</div>
+							) : null}
+						</div>
+
+						{analytics.actionStats.total > 0 ? (
+							<div className="w-full shrink-0 lg:w-48">
+								<Meter
+									size="sm"
+									tone={analytics.actionStats.pct === 100 ? 'success' : 'default'}
+									label={t('待办完成率', 'Actions Done')}
+									value={analytics.actionStats.pct}
+									customValue={`${analytics.actionStats.done}/${analytics.actionStats.total}`}
+								/>
+							</div>
+						) : null}
+					</div>
+				</LayerCard>
+			) : null}
+
 			<div className="grid gap-basalt-layout md:min-h-0 md:flex-1 lg:grid-cols-[minmax(0,1fr)_minmax(340px,360px)]">
 				<LayerCard className="md:min-h-0">
 					{tab === 'notes' ? (
@@ -379,13 +598,82 @@ export function ReviewView({
 							role="document"
 							onMouseUp={composer.onMouseUp}
 						>
-							<div className="flex items-center justify-between gap-basalt-space-sm">
+							<div className="flex flex-wrap items-center justify-between gap-basalt-space-sm">
 								<Code>
 									{t(
 										'notes.md · 终版 · 选中文字可让 AI 继续精修',
 										'notes.md · Final · Select text to ask AI to refine',
 									)}
 								</Code>
+								<div className="flex items-center gap-basalt-space-xs">
+									<Button
+										size="sm"
+										variant="ghost"
+										icon={<Copy />}
+										className="shrink-0 whitespace-nowrap"
+										onClick={handleCopyMarkdown}
+									>
+										{t('复制 Markdown', 'Copy MD')}
+									</Button>
+									{onRegenerateNotes ? (
+										<DropdownMenu>
+											<DropdownMenuTrigger asChild>
+												<Button
+													size="sm"
+													variant="outline"
+													icon={<RefreshCw />}
+													loading={regenerating}
+													data-testid="review-regenerate-notes"
+													className="shrink-0 whitespace-nowrap"
+												>
+													{t('AI 重写纪要', 'AI Rewrite')}
+												</Button>
+											</DropdownMenuTrigger>
+											<DropdownMenuContent align="end">
+												<DropdownMenuItem onSelect={() => handleRegenerate()}>
+													<Sparkles className="size-basalt-icon" />
+													{t('全面精修（按当前语言）', 'Full Polish (Current Language)')}
+												</DropdownMenuItem>
+												<DropdownMenuItem
+													onSelect={() =>
+														handleRegenerate(
+															t(
+																'提炼为高管一页纸摘要，突出核心结论与商业影响',
+																'Condense into an executive one-pager highlighting key decisions and impact',
+															),
+														)
+													}
+												>
+													{t('高管一页纸摘要', 'Executive One-Pager')}
+												</DropdownMenuItem>
+												<DropdownMenuItem
+													onSelect={() =>
+														handleRegenerate(
+															t(
+																'重点细化行动项、责任人与阻塞风险',
+																'Emphasize concrete action items, owners, and blockers',
+															),
+														)
+													}
+												>
+													{t('行动项与风险优先', 'Action & Risk Focus')}
+												</DropdownMenuItem>
+												<DropdownMenuItem
+													onSelect={() =>
+														handleRegenerate(
+															t(
+																'保留完整技术方案细节、权衡与架构结论',
+																'Preserve technical design details, trade-offs, and architecture decisions',
+															),
+														)
+													}
+												>
+													{t('技术细节深度版', 'Technical Deep Dive')}
+												</DropdownMenuItem>
+											</DropdownMenuContent>
+										</DropdownMenu>
+									) : null}
+								</div>
 							</div>
 
 							<section data-target="notes:summary">
@@ -507,22 +795,77 @@ export function ReviewView({
 
 					{tab === 'transcript' ? (
 						<LayerCard.Body
-							className={`flex flex-col md:min-h-0 md:flex-1 md:overflow-y-auto ${meeting.turns.length === 0 ? 'items-center justify-center' : ''}`}
+							className={`flex flex-col gap-basalt-space-sm md:min-h-0 md:flex-1 md:overflow-y-auto ${meeting.turns.length === 0 ? 'items-center justify-center' : ''}`}
 							role="document"
 							onMouseUp={composer.onMouseUp}
 						>
+							{meeting.turns.length > 0 ? (
+								<div className="flex flex-wrap items-center gap-basalt-space-xs pb-basalt-space-xs">
+									<div className="relative min-w-44 flex-1">
+										<Input
+											size="sm"
+											aria-label={t('搜索逐字稿', 'Search transcript')}
+											placeholder={t(
+												'在逐字稿中检索关键词或说话人…',
+												'Search transcript or speaker…',
+											)}
+											value={transcriptQuery}
+											onChange={(e) => setTranscriptQuery(e.target.value)}
+										/>
+									</div>
+									{speakerFilter ? (
+										<Badge
+											tone="info"
+											dismissLabel={t('清除说话人筛选', 'Clear speaker filter')}
+											onDismiss={() => setSpeakerFilter(null)}
+										>
+											{t('仅看：', 'Speaker: ')}
+											{speakerFilter}
+										</Badge>
+									) : null}
+									{transcriptQuery || speakerFilter ? (
+										<Text size="xs" tone="muted" className="font-basalt-mono tabular-nums">
+											{filteredTurns.length}/{meeting.turns.length}
+										</Text>
+									) : null}
+								</div>
+							) : null}
+
 							{meeting.turns.length === 0 ? (
 								<Empty
 									title={t('本场会议没有转录片段', 'No transcript turns recorded')}
 									size="sm"
 								/>
+							) : filteredTurns.length === 0 ? (
+								<Empty
+									icon={<Search />}
+									title={t('没有匹配的转录片段', 'No matching transcript turns')}
+									size="sm"
+									action={
+										<Button
+											size="sm"
+											variant="outline"
+											onClick={() => {
+												setTranscriptQuery('')
+												setSpeakerFilter(null)
+											}}
+										>
+											{t('清除筛选', 'Clear Filters')}
+										</Button>
+									}
+								/>
 							) : (
-								meeting.turns.map((turn) => {
+								filteredTurns.map((turn) => {
 									const tone = speakerTone(turn.track, turn.speaker, speakerOrderMap)
+									const posMs = position * 1000
+									const isPlayingTurn =
+										playing &&
+										posMs >= turn.startMs &&
+										posMs <= Math.max(turn.endMs, turn.startMs + 2000)
 									return (
 										<article
 											key={turn.id}
-											className={`roso-turn ${tone}`}
+											className={`roso-turn ${tone} ${isPlayingTurn ? 'is-playing' : ''}`}
 											data-target={`transcript:${turn.id}`}
 										>
 											<header className="roso-turn-head">
@@ -541,6 +884,24 @@ export function ReviewView({
 												>
 													{turn.at}
 												</Button>
+												<Button
+													size="icon-sm"
+													variant="ghost"
+													className="roso-reveal"
+													icon={<MessageSquarePlus />}
+													aria-label={t(`批注 ${turn.id}`, `Annotate ${turn.id}`)}
+													title={t('写 Note', 'Add Note')}
+													onClick={(e) =>
+														composer.openFor(
+															{
+																scope: 'notes',
+																targetId: turn.id,
+																quote: turn.text.slice(0, 60),
+															},
+															e.currentTarget,
+														)
+													}
+												/>
 											</header>
 											<div className="roso-turn-paragraphs">
 												{turn.text.split(/\n{2,}/).map((para, pIdx) => (
@@ -589,163 +950,339 @@ export function ReviewView({
 				</LayerCard>
 
 				<div className="-m-2 flex min-w-0 flex-col gap-basalt-layout p-2 md:min-h-0 md:overflow-y-auto">
-					<LayerCard>
-						<LayerCard.Header>
-							<div className="min-w-0 flex-1 space-y-basalt-space-xs">
-								<LayerCard.Title>{t('回听', 'Playback')}</LayerCard.Title>
-								<LayerCard.Description className="truncate font-basalt-mono">
-									{meeting.hasAudio.mic && meeting.hasAudio.remote
-										? 'mic.wav · remote.wav'
-										: meeting.hasAudio.mic
-											? 'mic.wav'
-											: t('无录音文件', 'No audio files')}
-								</LayerCard.Description>
-							</div>
-							{meeting.hasAudio.mic && meeting.hasAudio.remote ? (
-								<SegmentControl
-									aria-label={t('音轨切换', 'Audio track')}
-									className="shrink-0"
-									value={activeTrackToPlay}
-									onValueChange={(v) => {
-										setPlaying(false)
-										setAudioTrack(v as AudioTrack)
-									}}
-									options={[
-										{ value: 'mic', label: t('我', 'Me') },
-										{ value: 'remote', label: t('远端', 'Remote') },
-									]}
-								/>
-							) : null}
-						</LayerCard.Header>
-						<LayerCard.Body className="space-y-basalt-space-md">
-							{(meeting.hasAudio.mic || meeting.hasAudio.remote) && (
-								// biome-ignore lint/a11y/useMediaCaption: transcripts are displayed directly alongside the player
-								<audio
-									ref={audioRef}
-									preload="metadata"
-									src={`/api/meetings/${encodeURIComponent(meeting.id)}/audio/${activeTrackToPlay}`}
-									onLoadedMetadata={(e) => {
-										const d = e.currentTarget.duration
-										if (Number.isFinite(d) && d > 0) {
-											setAudioDurationSec(Math.round(d))
-										}
-									}}
-									onTimeUpdate={(e) => setPosition(Math.floor(e.currentTarget.currentTime))}
-									onEnded={() => setPlaying(false)}
-								/>
-							)}
-							<div className="flex items-center gap-basalt-space-lg">
-								<Button
-									size="icon"
-									className="shrink-0"
-									icon={playing ? <Pause /> : <Play />}
-									aria-label={playing ? t('暂停', 'Pause') : t('播放', 'Play')}
-									disabled={!meeting.hasAudio.mic && !meeting.hasAudio.remote}
-									onClick={togglePlay}
-								/>
-								<div className="min-w-0 flex-1 space-y-basalt-space-xs">
-									<div className="px-0.5 py-1.5">
-										<Slider
-											aria-label={t('播放进度', 'Playback position')}
-											labels={[t('播放进度', 'Playback position')]}
-											min={0}
-											max={durationMax}
-											value={[Math.min(position, durationMax)]}
-											onValueChange={([sec]) => seekTo(sec ?? 0)}
-										/>
-									</div>
-									<div className="flex items-center justify-between gap-basalt-space-sm font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-										<span className="shrink-0">{formatDurationClock(position)}</span>
-										<span className="min-w-0 truncate">{activeChapter?.label}</span>
-										<span className="shrink-0">{formatDurationClock(durationMax)}</span>
-									</div>
+					{onAskCopilot ? (
+						<SegmentControl
+							aria-label={t('复盘侧栏模式', 'Review sidebar mode')}
+							value={rightRailTab}
+							onValueChange={(v) => setRightRailTab(v as 'playback' | 'copilot')}
+							options={[
+								{ value: 'playback', label: t('回听与信息', 'Playback') },
+								{ value: 'copilot', label: t('AI 复盘助手', 'AI Copilot') },
+							]}
+						/>
+					) : null}
+
+					{rightRailTab === 'copilot' && onAskCopilot ? (
+						<LayerCard className="flex min-h-0 flex-1 flex-col" data-testid="review-copilot-panel">
+							<LayerCard.Header divided>
+								<div className="flex items-center gap-basalt-space-xs">
+									<Sparkles className="size-4 text-basalt-primary" />
+									<LayerCard.Title>{t('会后 AI 复盘助手', 'Post-Meeting Copilot')}</LayerCard.Title>
 								</div>
-							</div>
-							<ol className="space-y-basalt-space-xs">
-								{chapters.map((item) => (
-									<li key={`${item.label}-${String(item.at)}`}>
+							</LayerCard.Header>
+							<LayerCard.Body
+								className={`flex flex-col gap-basalt-space-md md:min-h-0 md:flex-1 md:overflow-y-auto ${copilotMessages.length === 0 ? 'justify-center' : ''}`}
+							>
+								{copilotMessages.length === 0 ? (
+									<Empty
+										size="sm"
+										icon={<Sparkles />}
+										title={t('深度追问本场会议', 'Ask About This Meeting')}
+										description={t(
+											'基于终版纪要、完整逐字稿与实体关系作答，满意的结果可一键写入 notes.md。',
+											'Answers from final notes, full transcript, and entities. Apply useful answers directly to notes.md.',
+										)}
+									/>
+								) : (
+									copilotMessages.map((msg) => (
+										<LayerCard
+											key={msg.id}
+											padding="sm"
+											outlined={msg.role === 'user'}
+											className="space-y-basalt-space-sm"
+										>
+											<Text size="sm" className="whitespace-pre-wrap leading-relaxed">
+												{msg.text}
+											</Text>
+											{msg.role === 'ai' ? (
+												<Button
+													size="sm"
+													variant="outline"
+													icon={<Plus />}
+													onClick={() =>
+														void onSubmitAnnotation({
+															meetingId: meeting.id,
+															scope: 'notes',
+															targetId: 'summary',
+															quote: t('复盘 Copilot 提炼', 'Review Copilot insight'),
+															note: msg.text,
+														}).then(() =>
+															notify(t('已提交 AI 写入终版纪要', 'Sent to AI to update notes')),
+														)
+													}
+												>
+													{t('写入纪要', 'Add to Notes')}
+												</Button>
+											) : null}
+										</LayerCard>
+									))
+								)}
+							</LayerCard.Body>
+							<LayerCard.Well className="flex-none space-y-basalt-space-sm">
+								<div className="flex flex-wrap gap-basalt-space-xs">
+									{(isEn ? REVIEW_COPILOT_PROMPTS_EN : REVIEW_COPILOT_PROMPTS_ZH).map((prompt) => (
+										<Button
+											key={prompt}
+											size="sm"
+											variant="outline"
+											disabled={copilotAsking}
+											className="max-w-full shrink-0 whitespace-nowrap"
+											onClick={() => void askReviewCopilot(prompt)}
+										>
+											<span className="truncate">{prompt}</span>
+										</Button>
+									))}
+								</div>
+								<form
+									className="flex items-center gap-basalt-space-sm"
+									onSubmit={(event) => {
+										event.preventDefault()
+										void askReviewCopilot(copilotDraft)
+									}}
+								>
+									<Input
+										aria-label={t('向复盘助手提问', 'Ask Review Copilot')}
+										placeholder={t(
+											'追问决策依据、细节或行动项…',
+											'Ask about decisions, details, or actions…',
+										)}
+										value={copilotDraft}
+										className="min-w-0 flex-1"
+										onChange={(e) => setCopilotDraft(e.target.value)}
+									/>
+									<Button
+										type="submit"
+										size="icon"
+										icon={<ArrowUp />}
+										aria-label={t('发送', 'Send')}
+										loading={copilotAsking}
+										disabled={!copilotDraft.trim()}
+									/>
+								</form>
+							</LayerCard.Well>
+						</LayerCard>
+					) : (
+						<>
+							<LayerCard>
+								<LayerCard.Header>
+									<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+										<LayerCard.Title>{t('回听', 'Playback')}</LayerCard.Title>
+										<LayerCard.Description className="truncate font-basalt-mono">
+											{meeting.hasAudio.mic && meeting.hasAudio.remote
+												? 'mic.wav · remote.wav'
+												: meeting.hasAudio.mic
+													? 'mic.wav'
+													: t('无录音文件', 'No audio files')}
+										</LayerCard.Description>
+									</div>
+									<div className="flex shrink-0 items-center gap-basalt-space-xs">
 										<Button
 											size="sm"
 											variant="ghost"
-											aria-pressed={activeChapter?.label === item.label}
-											className="w-full justify-start"
-											onClick={() => seekTo(item.at)}
+											aria-label={t('切换播放倍速', 'Playback speed')}
+											className="font-basalt-mono tabular-nums"
+											onClick={() => {
+												const idx = PLAYBACK_RATES.indexOf(
+													playbackRate as (typeof PLAYBACK_RATES)[number],
+												)
+												const next = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length] ?? 1
+												setPlaybackRate(next)
+											}}
 										>
-											<span className="font-basalt-mono tabular-nums text-basalt-muted-foreground">
-												{formatDurationClock(item.at)}
-											</span>
-											<span className="truncate">{item.label}</span>
+											{playbackRate}x
 										</Button>
-									</li>
-								))}
-							</ol>
-						</LayerCard.Body>
-					</LayerCard>
+										{meeting.hasAudio.mic && meeting.hasAudio.remote ? (
+											<SegmentControl
+												aria-label={t('音轨切换', 'Audio track')}
+												className="shrink-0"
+												value={activeTrackToPlay}
+												onValueChange={(v) => {
+													setPlaying(false)
+													setAudioTrack(v as AudioTrack)
+												}}
+												options={[
+													{ value: 'mic', label: t('我', 'Me') },
+													{ value: 'remote', label: t('远端', 'Remote') },
+												]}
+											/>
+										) : null}
+									</div>
+								</LayerCard.Header>
+								<LayerCard.Body className="space-y-basalt-space-md">
+									{(meeting.hasAudio.mic || meeting.hasAudio.remote) && (
+										// biome-ignore lint/a11y/useMediaCaption: transcripts are displayed directly alongside the player
+										<audio
+											ref={audioRef}
+											preload="metadata"
+											src={`/api/meetings/${encodeURIComponent(meeting.id)}/audio/${activeTrackToPlay}`}
+											onLoadedMetadata={(e) => {
+												const d = e.currentTarget.duration
+												if (Number.isFinite(d) && d > 0) {
+													setAudioDurationSec(Math.round(d))
+												}
+											}}
+											onTimeUpdate={(e) => setPosition(Math.floor(e.currentTarget.currentTime))}
+											onEnded={() => setPlaying(false)}
+										/>
+									)}
+									<div className="flex items-center gap-basalt-space-lg">
+										<Button
+											size="icon"
+											className="shrink-0"
+											icon={playing ? <Pause /> : <Play />}
+											aria-label={playing ? t('暂停', 'Pause') : t('播放', 'Play')}
+											disabled={!meeting.hasAudio.mic && !meeting.hasAudio.remote}
+											onClick={togglePlay}
+										/>
+										<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+											<div className="px-0.5 py-1.5">
+												<Slider
+													aria-label={t('播放进度', 'Playback position')}
+													labels={[t('播放进度', 'Playback position')]}
+													min={0}
+													max={durationMax}
+													value={[Math.min(position, durationMax)]}
+													onValueChange={([sec]) => seekTo(sec ?? 0)}
+												/>
+											</div>
+											<div className="flex items-center justify-between gap-basalt-space-sm font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+												<span className="shrink-0">{formatDurationClock(position)}</span>
+												<span className="min-w-0 truncate">{activeChapter?.label}</span>
+												<span className="shrink-0">{formatDurationClock(durationMax)}</span>
+											</div>
+										</div>
+									</div>
+									<ol className="space-y-basalt-space-xs">
+										{chapters.map((item) => (
+											<li key={`${item.label}-${String(item.at)}`}>
+												<Button
+													size="sm"
+													variant="ghost"
+													aria-pressed={activeChapter?.label === item.label}
+													className="w-full justify-start"
+													onClick={() => seekTo(item.at)}
+												>
+													<span className="font-basalt-mono tabular-nums text-basalt-muted-foreground">
+														{formatDurationClock(item.at)}
+													</span>
+													<span className="truncate">{item.label}</span>
+												</Button>
+											</li>
+										))}
+									</ol>
+								</LayerCard.Body>
+							</LayerCard>
 
-					<LayerCard>
-						<LayerCard.Header>
-							<LayerCard.Title>{t('系列与标签', 'Series & Tags')}</LayerCard.Title>
-						</LayerCard.Header>
-						<LayerCard.Body>
-							<DescriptionList columns={1}>
-								<DescriptionList.Item term={t('系列', 'Series')}>
-									<SeriesPicker
-										size="sm"
-										aria-label={t('复盘所属系列', 'Review series')}
-										value={meeting.seriesId}
-										series={series}
-										onCreateSeries={onCreateSeries}
-										onChange={(nextSeriesId) =>
-											void onUpdateMeetingMeta(meeting.id, { seriesId: nextSeriesId }).then(() =>
-												notify(
-													nextSeriesId
-														? t('已关联到系列', 'Linked to series')
-														: t('已取消系列关联', 'Unlinked from series'),
-												),
-											)
-										}
-									/>
-								</DescriptionList.Item>
-								<DescriptionList.Item term={t('标签', 'Tags')}>
-									<TagPicker
-										tags={tags}
-										selectedIds={meeting.tagIds}
-										onChange={(nextTagIds) =>
-											void onUpdateMeetingMeta(meeting.id, { tagIds: nextTagIds })
-										}
-									/>
-								</DescriptionList.Item>
-							</DescriptionList>
-						</LayerCard.Body>
-					</LayerCard>
+							<LayerCard>
+								<LayerCard.Header>
+									<LayerCard.Title>{t('系列与标签', 'Series & Tags')}</LayerCard.Title>
+								</LayerCard.Header>
+								<LayerCard.Body>
+									<DescriptionList columns={1}>
+										<DescriptionList.Item term={t('系列', 'Series')}>
+											<SeriesPicker
+												size="sm"
+												aria-label={t('复盘所属系列', 'Review series')}
+												value={meeting.seriesId}
+												series={series}
+												onCreateSeries={onCreateSeries}
+												onChange={(nextSeriesId) =>
+													void onUpdateMeetingMeta(meeting.id, { seriesId: nextSeriesId }).then(
+														() =>
+															notify(
+																nextSeriesId
+																	? t('已关联到系列', 'Linked to series')
+																	: t('已取消系列关联', 'Unlinked from series'),
+															),
+													)
+												}
+											/>
+										</DescriptionList.Item>
+										<DescriptionList.Item term={t('标签', 'Tags')}>
+											<TagPicker
+												tags={tags}
+												selectedIds={meeting.tagIds}
+												onChange={(nextTagIds) =>
+													void onUpdateMeetingMeta(meeting.id, { tagIds: nextTagIds })
+												}
+											/>
+										</DescriptionList.Item>
+									</DescriptionList>
+								</LayerCard.Body>
+							</LayerCard>
 
-					{noteSuggestions.map((sug, idx) => (
-						<LayerCard key={`${sug.targetId}-${String(idx)}`}>
-							<LayerCard.Header>
-								<div className="min-w-0 space-y-basalt-space-xs">
-									<LayerCard.Title>{sug.title}</LayerCard.Title>
-									<LayerCard.Description>{t('AI 建议', 'AI Suggestion')}</LayerCard.Description>
-								</div>
-							</LayerCard.Header>
-							<LayerCard.Body className="space-y-basalt-space-md">
-								<Text size="sm">{sug.suggestedNote}</Text>
-								<Button
-									size="sm"
-									onClick={() =>
-										void onSubmitAnnotation({
-											meetingId: meeting.id,
-											scope: 'notes',
-											targetId: sug.targetId,
-											quote: sug.title,
-											note: sug.suggestedNote,
-										}).then(() => notify(t('已交由 AI 执行修订建议', 'Submitted suggestion to AI')))
-									}
-								>
-									{t('交由 AI 修改', 'Apply with AI')}
-								</Button>
-							</LayerCard.Body>
-						</LayerCard>
-					))}
+							{analytics && analytics.emotionHighlights.length > 0 ? (
+								<LayerCard>
+									<LayerCard.Header>
+										<LayerCard.Title>
+											{t('高光语气与情绪时刻', 'Vocal & Emotion Highlights')}
+										</LayerCard.Title>
+									</LayerCard.Header>
+									<LayerCard.Body className="flex flex-wrap gap-basalt-space-xs">
+										{analytics.emotionHighlights.map((h) => (
+											<Button
+												key={h.turnId}
+												size="sm"
+												variant="outline"
+												className="shrink-0 whitespace-nowrap"
+												onClick={() => {
+													seekTo(h.startMs / 1000)
+													setTab('transcript')
+												}}
+											>
+												<span className="font-basalt-mono text-basalt-muted-foreground tabular-nums">
+													{h.at}
+												</span>
+												<span>{h.speaker}</span>
+												<Badge
+													tone={
+														h.emotion === 'angry'
+															? 'danger'
+															: h.emotion === 'happy'
+																? 'success'
+																: 'warning'
+													}
+													variant="soft"
+												>
+													{h.label}
+												</Badge>
+											</Button>
+										))}
+									</LayerCard.Body>
+								</LayerCard>
+							) : null}
+
+							{noteSuggestions.map((sug, idx) => (
+								<LayerCard key={`${sug.targetId}-${String(idx)}`}>
+									<LayerCard.Header>
+										<div className="min-w-0 space-y-basalt-space-xs">
+											<LayerCard.Title>{sug.title}</LayerCard.Title>
+											<LayerCard.Description>{t('AI 建议', 'AI Suggestion')}</LayerCard.Description>
+										</div>
+									</LayerCard.Header>
+									<LayerCard.Body className="space-y-basalt-space-md">
+										<Text size="sm">{sug.suggestedNote}</Text>
+										<Button
+											size="sm"
+											onClick={() =>
+												void onSubmitAnnotation({
+													meetingId: meeting.id,
+													scope: 'notes',
+													targetId: sug.targetId,
+													quote: sug.title,
+													note: sug.suggestedNote,
+												}).then(() =>
+													notify(t('已交由 AI 执行修订建议', 'Submitted suggestion to AI')),
+												)
+											}
+										>
+											{t('交由 AI 修改', 'Apply with AI')}
+										</Button>
+									</LayerCard.Body>
+								</LayerCard>
+							))}
+						</>
+					)}
 				</div>
 			</div>
 

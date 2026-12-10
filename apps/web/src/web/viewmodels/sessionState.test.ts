@@ -9,13 +9,18 @@ import {
 	filterMeetingsForView,
 	findMatchingNodeIdByMs,
 	findNearestTurnIndexByMs,
+	formatCompactDuration,
 	formatDurationClock,
+	formatNotesAsMarkdown,
 	hydrateMeetingDetail,
 	mergeTelemetryEntries,
 	parseTimelineNodeStartMs,
 	reconcileStreamChunks,
 	reduceLiveWsEvent,
+	sceneAccentColor,
+	summarizeMeetingReview,
 	summarizeSystemMonitor,
+	summarizeVaultMetrics,
 } from './sessionState.ts'
 
 function makeSampleDetail(id = 'mtg-1'): MeetingDetail {
@@ -1409,5 +1414,106 @@ describe('sessionState ViewModel reducer', () => {
 
 		const micCandidates = collectSpeakerCandidates(turns, [], 'mic')
 		assert.equal(micCandidates[0]?.label, '我')
+	})
+
+	it('computes colorful vault KPIs, scene accents, review analytics, and markdown export', () => {
+		assert.equal(sceneAccentColor('技术评审'), 'blue')
+		assert.equal(sceneAccentColor('周会'), 'teal')
+		assert.equal(sceneAccentColor('头脑风暴'), 'amber')
+		assert.equal(sceneAccentColor('1:1'), 'rose')
+		assert.equal(sceneAccentColor('学习课程'), 'violet')
+		assert.equal(sceneAccentColor('讲座'), 'info')
+		assert.equal(sceneAccentColor('客户沟通'), 'success')
+		assert.equal(sceneAccentColor('医疗问诊'), 'danger')
+		assert.equal(sceneAccentColor('其他'), 'slate')
+
+		assert.equal(formatCompactDuration(3720, 'zh'), '1 小时 2 分')
+		assert.equal(formatCompactDuration(3720, 'en'), '1h 2m')
+		assert.equal(formatCompactDuration(180, 'zh'), '3 分钟')
+		assert.equal(formatCompactDuration(180, 'en'), '3m')
+		assert.equal(formatCompactDuration(25, 'zh'), '25 秒')
+		assert.equal(formatCompactDuration(25, 'en'), '25s')
+
+		const m1 = makeSampleDetail('m-1')
+		const m2: MeetingDetail = {
+			...makeSampleDetail('m-2'),
+			status: 'completed',
+			scene: '周会',
+			durationSec: 600,
+			decisions: ['D1', 'D2'],
+			artifactCount: 2,
+		}
+		const metrics = summarizeVaultMetrics([m1, m2], 3)
+		assert.equal(metrics.totalMeetings, 2)
+		assert.equal(metrics.liveCount, 1)
+		assert.equal(metrics.completedCount, 1)
+		assert.equal(metrics.totalDecisions, 2)
+		assert.equal(metrics.totalArtifacts, 2)
+		assert.equal(metrics.seriesCount, 3)
+		assert.equal(metrics.sceneBreakdown.length, 2)
+
+		const reviewDetail: MeetingDetail = {
+			...m2,
+			turns: [
+				{
+					id: 't1',
+					at: '00:00:05',
+					track: 'mic',
+					speaker: '我',
+					text: '我们先看结论',
+					startMs: 0,
+					endMs: 10_000,
+					final: true,
+				},
+				{
+					id: 't2',
+					at: '00:00:15',
+					track: 'remote',
+					speaker: 'Alice',
+					text: '完全同意！',
+					startMs: 10_000,
+					endMs: 30_000,
+					final: true,
+					overlap: true,
+					paralinguistics: {
+						emotion: 'happy',
+						emotionLabel: '积极',
+						emotionConfidence: 0.9,
+						conflictScore: 0.1,
+					},
+				},
+			],
+			notes: {
+				overview: 'Aligned on Q4 plan.',
+				decisions: ['Ship bilingual UI'],
+				actions: [
+					{ id: 'a1', text: 'Polish review view', owner: '我', done: true },
+					{ id: 'a2', text: 'Ship v0.2', done: false },
+				],
+				risks: ['Scope creep'],
+				chapters: [{ at: 0, label: 'Intro' }],
+			},
+		}
+		const analytics = summarizeMeetingReview(reviewDetail)
+		assert.equal(analytics.speakers.length, 2)
+		assert.equal(analytics.speakers[0]?.speaker, 'Alice')
+		assert.equal(analytics.actionStats.done, 1)
+		assert.equal(analytics.actionStats.total, 2)
+		assert.equal(analytics.actionStats.pct, 50)
+		assert.equal(analytics.overlapCount, 1)
+		assert.equal(analytics.emotionHighlights.length, 1)
+		assert.equal(analytics.decisionCount, 1)
+		assert.equal(analytics.riskCount, 1)
+
+		const mdZh = formatNotesAsMarkdown(reviewDetail, 'zh')
+		assert.match(mdZh, /## 总览/)
+		assert.match(mdZh, /## 关键决策/)
+		assert.match(mdZh, /- \[x\] Polish review view \(@我\)/)
+		assert.match(mdZh, /## 风险与待确认/)
+
+		const mdEn = formatNotesAsMarkdown(reviewDetail, 'en')
+		assert.match(mdEn, /## Overview/)
+		assert.match(mdEn, /## Action Items/)
+		assert.match(mdEn, /## Risks & Open Questions/)
 	})
 })

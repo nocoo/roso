@@ -37,9 +37,12 @@ import { TAG_COLORS as BASALT_TAG_COLORS, TagBadge } from '@nocoo/basalt/compone
 import { Toggle } from '@nocoo/basalt/components/toggle'
 import {
 	ArrowRight,
+	ArrowUp,
 	AudioLines,
 	BookPlus,
 	Check,
+	Clock,
+	FolderKanban,
 	Layers,
 	ListChecks,
 	Mic,
@@ -47,6 +50,7 @@ import {
 	Plus,
 	Radio,
 	Search,
+	Sparkles,
 	Trash2,
 	X,
 } from '@nocoo/basalt/icons'
@@ -76,7 +80,10 @@ import { useI18n } from '../i18n.tsx'
 import {
 	type AppViewTab,
 	filterMeetingsForView,
+	formatCompactDuration,
 	formatDurationClock,
+	sceneAccentColor,
+	summarizeVaultMetrics,
 } from '../viewmodels/sessionState.ts'
 import type { CreateMeetingFormInput } from '../viewmodels/useMeetingSessionViewModel.ts'
 
@@ -117,6 +124,18 @@ function highlight(text: string, query: string) {
 	)
 }
 
+const VAULT_AI_PROMPTS_ZH = [
+	'总结最近会议达成的核心决策',
+	'汇总所有未完成的待办与风险',
+	'梳理各系列会议的最新进展',
+]
+
+const VAULT_AI_PROMPTS_EN = [
+	'Summarize key decisions across recent meetings',
+	'List all open action items and risks',
+	'Compare progress across meeting series',
+]
+
 export function MeetingsView({
 	meetings,
 	tags,
@@ -140,6 +159,7 @@ export function MeetingsView({
 	onUpdateMeetingMeta,
 	onCreateSeries,
 	onRunPlugin,
+	onAskVaultCopilot,
 	onReveal,
 	notify,
 }: {
@@ -174,12 +194,28 @@ export function MeetingsView({
 		meetingIds: string[]
 		inputs?: Record<string, unknown>
 	}) => Promise<PluginRunRecord>
+	onAskVaultCopilot?: (
+		question: string,
+		meetingIds?: string[],
+	) => Promise<{
+		answer: string
+		citedMeetings: Array<{ id: string; title: string; createdAt: string }>
+	}>
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
 	notify: (text: string) => void
 }) {
-	const { locale, t } = useI18n()
+	const { isEn, locale, t } = useI18n()
 	const [selectMode, setSelectMode] = useState(false)
 	const [selected, setSelected] = useState<string[]>([])
+	const [selectedSeriesId, setSelectedSeriesId] = useState<string | null>(null)
+	const [vaultAiOpen, setVaultAiOpen] = useState(false)
+	const [vaultAiDraft, setVaultAiDraft] = useState('')
+	const [vaultAiLoading, setVaultAiLoading] = useState(false)
+	const [vaultAiResult, setVaultAiResult] = useState<{
+		question: string
+		answer: string
+		citedMeetings: Array<{ id: string; title: string; createdAt: string }>
+	} | null>(null)
 	const [creating, setCreating] = useState(false)
 	const [presetParentId, setPresetParentId] = useState<string | undefined>(undefined)
 	const [runningPlugin, setRunningPlugin] = useState<'pptx-deck' | 'weekly-report' | null>(null)
@@ -191,9 +227,42 @@ export function MeetingsView({
 	const tagById = useMemo(() => new Map(tags.map((t) => [t.id, t])), [tags])
 
 	const visible = useMemo(
-		() => filterMeetingsForView(meetings, { query: searchQuery, tagId: selectedTagId }),
-		[meetings, selectedTagId, searchQuery],
+		() =>
+			filterMeetingsForView(meetings, {
+				query: searchQuery,
+				tagId: selectedTagId,
+				seriesId: selectedSeriesId,
+			}),
+		[meetings, selectedTagId, selectedSeriesId, searchQuery],
 	)
+
+	const vaultMetrics = useMemo(
+		() => summarizeVaultMetrics(meetings, series.length),
+		[meetings, series.length],
+	)
+
+	const askVault = async (question: string) => {
+		const clean = question.trim()
+		if (!clean || !onAskVaultCopilot || vaultAiLoading) return
+		setVaultAiLoading(true)
+		setVaultAiDraft('')
+		try {
+			const scopeIds =
+				selectMode && selected.length > 0
+					? selected
+					: visible.length < meetings.length
+						? visible.map((m) => m.id)
+						: undefined
+			const res = await onAskVaultCopilot(clean, scopeIds)
+			setVaultAiResult({ question: clean, ...res })
+		} catch (err) {
+			toast.danger(
+				err instanceof Error ? err.message : t('知识库 AI 提问失败', 'Vault AI request failed'),
+			)
+		} finally {
+			setVaultAiLoading(false)
+		}
+	}
 
 	const days = useMemo(
 		() => [...new Set(visible.map((m) => formatDayGroup(m.createdAt, locale)))],
@@ -220,7 +289,7 @@ export function MeetingsView({
 		setCreating(true)
 	}
 
-	const showFilterBar = tags.length > 0 || Boolean(searchQuery)
+	const showFilterBar = tags.length > 0 || series.length > 0 || Boolean(searchQuery)
 
 	return (
 		<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
@@ -232,6 +301,18 @@ export function MeetingsView({
 				)}
 				actions={
 					<>
+						{meetings.length > 0 && onAskVaultCopilot ? (
+							<Button
+								variant={vaultAiOpen ? 'secondary' : 'outline'}
+								aria-pressed={vaultAiOpen}
+								data-testid="vault-ai-toggle"
+								icon={<Sparkles />}
+								className="shrink-0 whitespace-nowrap"
+								onClick={() => setVaultAiOpen((prev) => !prev)}
+							>
+								{t('知识库 AI', 'Vault AI')}
+							</Button>
+						) : null}
 						{meetings.length > 0 ? (
 							<Button
 								variant={selectMode ? 'secondary' : 'outline'}
@@ -256,11 +337,12 @@ export function MeetingsView({
 					showFilterBar ? (
 						<FilterBar
 							label={t('按标签与关键词筛选', 'Filter by tags and query')}
-							active={Boolean(searchQuery || selectedTagId)}
+							active={Boolean(searchQuery || selectedTagId || selectedSeriesId)}
 							clearLabel={t('清除筛选', 'Clear')}
 							onClear={() => {
 								onSearchQueryChange('')
 								onSelectTag(null)
+								setSelectedSeriesId(null)
 							}}
 						>
 							{searchQuery ? (
@@ -305,10 +387,223 @@ export function MeetingsView({
 									})}
 								</div>
 							) : null}
+
+							{series.length > 0 ? (
+								<div className="flex flex-wrap items-center gap-basalt-space-xs">
+									{series.slice(0, 6).map((item) => {
+										const activeSeries = selectedSeriesId === item.id
+										return (
+											<Toggle
+												key={item.id}
+												variant="outline"
+												pressed={activeSeries}
+												onPressedChange={() => setSelectedSeriesId(activeSeries ? null : item.id)}
+												className="shrink-0 gap-basalt-control-gap whitespace-nowrap"
+											>
+												<Layers className="size-3 shrink-0 text-basalt-muted-foreground" />
+												<span>{item.name}</span>
+											</Toggle>
+										)
+									})}
+								</div>
+							) : null}
 						</FilterBar>
 					) : undefined
 				}
 			/>
+
+			{meetings.length > 0 ? (
+				<div className="roso-kpi-strip flex-none" data-testid="vault-kpi-strip">
+					<div className="roso-kpi-tile is-indigo">
+						<span className="roso-kpi-icon" aria-hidden="true">
+							<Radio />
+						</span>
+						<div className="min-w-0 flex-1">
+							<div className="text-[11px] font-medium text-basalt-muted-foreground">
+								{t('会议总数', 'Meetings')}
+							</div>
+							<div className="flex items-baseline gap-1.5">
+								<span className="font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
+									{vaultMetrics.totalMeetings}
+								</span>
+								{vaultMetrics.liveCount > 0 ? (
+									<Badge tone="danger" dot>
+										{t(`${vaultMetrics.liveCount} 场进行中`, `${vaultMetrics.liveCount} live`)}
+									</Badge>
+								) : (
+									<span className="truncate text-basalt-xs text-basalt-muted-foreground">
+										{t(
+											`${vaultMetrics.completedCount} 已归档`,
+											`${vaultMetrics.completedCount} archived`,
+										)}
+									</span>
+								)}
+							</div>
+						</div>
+					</div>
+
+					<div className="roso-kpi-tile is-teal">
+						<span className="roso-kpi-icon" aria-hidden="true">
+							<Clock />
+						</span>
+						<div className="min-w-0 flex-1">
+							<div className="text-[11px] font-medium text-basalt-muted-foreground">
+								{t('累计录音时长', 'Recorded Time')}
+							</div>
+							<div className="truncate font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
+								{formatCompactDuration(vaultMetrics.totalDurationSec, locale)}
+							</div>
+						</div>
+					</div>
+
+					<div className="roso-kpi-tile is-amber">
+						<span className="roso-kpi-icon" aria-hidden="true">
+							<Sparkles />
+						</span>
+						<div className="min-w-0 flex-1">
+							<div className="text-[11px] font-medium text-basalt-muted-foreground">
+								{t('已沉淀决策', 'Decisions')}
+							</div>
+							<div className="flex items-baseline gap-1.5">
+								<span className="font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
+									{vaultMetrics.totalDecisions}
+								</span>
+								<span className="truncate text-basalt-xs text-basalt-muted-foreground">
+									{t('跨场可检索', 'searchable')}
+								</span>
+							</div>
+						</div>
+					</div>
+
+					<div className="roso-kpi-tile is-rose">
+						<span className="roso-kpi-icon" aria-hidden="true">
+							<FolderKanban />
+						</span>
+						<div className="min-w-0 flex-1">
+							<div className="text-[11px] font-medium text-basalt-muted-foreground">
+								{t('系列与交付产物', 'Series & Artifacts')}
+							</div>
+							<div className="flex items-baseline gap-1.5">
+								<span className="font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
+									{vaultMetrics.seriesCount}
+								</span>
+								<span className="truncate text-basalt-xs text-basalt-muted-foreground">
+									{t(
+										`系列 · ${vaultMetrics.totalArtifacts} 个产物`,
+										`series · ${vaultMetrics.totalArtifacts} files`,
+									)}
+								</span>
+							</div>
+						</div>
+					</div>
+				</div>
+			) : null}
+
+			{vaultAiOpen && meetings.length > 0 && onAskVaultCopilot ? (
+				<section
+					className="roso-vault-ai flex-none"
+					aria-label={t('跨会议知识库 AI', 'Cross-meeting Vault AI')}
+					data-testid="vault-ai-panel"
+				>
+					<div className="roso-vault-ai-inner space-y-basalt-space-sm">
+						<div className="flex flex-wrap items-center justify-between gap-basalt-space-sm">
+							<div className="flex items-center gap-basalt-space-xs">
+								<Sparkles className="size-4 text-basalt-primary" />
+								<Text size="sm" bold>
+									{t('跨会议知识库 AI', 'Cross-Meeting Vault AI')}
+								</Text>
+								<Badge tone="info">
+									{selectMode && selected.length > 0
+										? t(`范围：已选 ${selected.length} 场`, `Scope: ${selected.length} selected`)
+										: t(
+												`范围：当前 ${Math.min(visible.length, 12)} 场`,
+												`Scope: ${Math.min(visible.length, 12)} meetings`,
+											)}
+								</Badge>
+							</div>
+							<Button
+								size="icon-sm"
+								variant="ghost"
+								icon={<X />}
+								aria-label={t('关闭知识库 AI', 'Close Vault AI')}
+								onClick={() => setVaultAiOpen(false)}
+							/>
+						</div>
+
+						<form
+							className="flex items-center gap-basalt-space-sm"
+							onSubmit={(event) => {
+								event.preventDefault()
+								void askVault(vaultAiDraft)
+							}}
+						>
+							<Input
+								aria-label={t('向知识库提问', 'Ask Vault AI')}
+								placeholder={t(
+									'跨多场会议提问，例如：最近达成了哪些关键共识？有哪些遗留待办？',
+									'Ask across meetings, e.g. What decisions were made recently? Any open action items?',
+								)}
+								value={vaultAiDraft}
+								className="min-w-0 flex-1"
+								onChange={(e) => setVaultAiDraft(e.target.value)}
+							/>
+							<Button
+								type="submit"
+								icon={<ArrowUp />}
+								loading={vaultAiLoading}
+								disabled={!vaultAiDraft.trim()}
+								className="shrink-0 whitespace-nowrap"
+							>
+								{t('提问', 'Ask')}
+							</Button>
+						</form>
+
+						<div className="flex flex-wrap gap-basalt-space-xs">
+							{(isEn ? VAULT_AI_PROMPTS_EN : VAULT_AI_PROMPTS_ZH).map((prompt) => (
+								<Button
+									key={prompt}
+									size="sm"
+									variant="outline"
+									disabled={vaultAiLoading}
+									className="shrink-0 whitespace-nowrap"
+									onClick={() => void askVault(prompt)}
+								>
+									{prompt}
+								</Button>
+							))}
+						</div>
+
+						{vaultAiResult ? (
+							<div
+								data-testid="vault-ai-answer"
+								className="space-y-basalt-space-sm rounded-basalt-md border border-basalt-border/75 bg-basalt-muted/25 p-basalt-space-md"
+							>
+								<Text size="sm" className="whitespace-pre-wrap leading-relaxed">
+									{vaultAiResult.answer}
+								</Text>
+								{vaultAiResult.citedMeetings.length > 0 ? (
+									<div className="flex flex-wrap items-center gap-basalt-space-xs pt-1">
+										<Text size="xs" tone="muted">
+											{t('参考会议：', 'Sources:')}
+										</Text>
+										{vaultAiResult.citedMeetings.slice(0, 6).map((m) => (
+											<Button
+												key={m.id}
+												size="sm"
+												variant="ghost"
+												className="h-6 px-2 text-basalt-xs"
+												onClick={() => void onSelectMeeting(m.id, 'review')}
+											>
+												{m.title}
+											</Button>
+										))}
+									</div>
+								) : null}
+							</div>
+						) : null}
+					</div>
+				</section>
+			) : null}
 
 			{meetings.length === 0 ? (
 				<LayerCard className="flex flex-1 items-center justify-center md:min-h-0">
@@ -347,6 +642,7 @@ export function MeetingsView({
 									onClick={() => {
 										onSearchQueryChange('')
 										onSelectTag(null)
+										setSelectedSeriesId(null)
 									}}
 								>
 									{t('清除筛选', 'Clear Filters')}
@@ -375,9 +671,14 @@ export function MeetingsView({
 											.map((meeting) => {
 												const isCurrent = meeting.id === active?.id
 												const isChecked = selected.includes(meeting.id)
+												const firstTagColor = meeting.tagIds
+													.map((tid) => tagById.get(tid)?.color)
+													.find(Boolean)
+												const rowAccent = firstTagColor ?? sceneAccentColor(meeting.scene)
 												return (
 													<div
 														key={meeting.id}
+														data-accent={rowAccent}
 														className={`roso-meeting-row ${isCurrent && !selectMode ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
 													>
 														{selectMode ? (
@@ -451,9 +752,11 @@ export function MeetingsView({
 																		{formatDurationClock(meeting.durationSec)}
 																	</span>
 																)}
-																<span className="roso-meeting-scene">
-																	{getSceneLabel(meeting.scene, locale)}
-																</span>
+																<TagBadge
+																	name={getSceneLabel(meeting.scene, locale)}
+																	color={sceneAccentColor(meeting.scene)}
+																	size="sm"
+																/>
 															</span>
 														</button>
 													</div>

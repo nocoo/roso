@@ -135,5 +135,29 @@ test.describe('Post-meeting Review, audio replay, notes refinement, and single-m
 		await page.getByRole('menuitem', { name: '新建关联会议' }).click()
 		await expect(page.getByRole('dialog', { name: '新建会议' })).toBeVisible()
 		await page.getByRole('button', { name: '取消' }).click()
+
+		// Review Insights Bar, AI Rewrite Notes, and Post-Meeting AI Copilot
+		await expect(page.getByTestId('review-insights-bar')).toBeVisible()
+		await page.getByRole('radio', { name: '纪要' }).click()
+		await page.getByTestId('review-regenerate-notes').click()
+		await page.getByRole('menuitem', { name: '高管一页纸摘要' }).click()
+		await expect(page.getByText('AI 已重新生成终版纪要')).toBeVisible({ timeout: 10_000 })
+
+		await page.getByRole('radio', { name: 'AI 复盘助手' }).click()
+		await expect(page.getByTestId('review-copilot-panel')).toBeVisible()
+		await page.getByRole('textbox', { name: '向复盘助手提问' }).fill('总结关键结论')
+		await page.getByRole('button', { name: '发送' }).click()
+		await expect(page.getByRole('button', { name: '写入纪要' }).first()).toBeVisible({
+			timeout: 10_000,
+		})
+
+		// Return to Meetings library and verify Vault KPI strip + Cross-Meeting Vault AI
+		await page.getByRole('button', { name: '会议库', exact: true }).click()
+		await expect(page.getByTestId('vault-kpi-strip')).toBeVisible()
+		await page.getByTestId('vault-ai-toggle').click()
+		await expect(page.getByTestId('vault-ai-panel')).toBeVisible()
+		await page.getByRole('textbox', { name: '向知识库提问' }).fill('最近达成了什么共识？')
+		await page.getByRole('button', { name: '提问', exact: true }).click()
+		await expect(page.getByTestId('vault-ai-answer')).toBeVisible({ timeout: 10_000 })
 	})
 })

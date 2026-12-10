@@ -706,6 +706,36 @@ export function useMeetingSessionViewModel() {
 		return (await res.json()) as { ok: boolean; fullPath: string }
 	}, [])
 
+	const askVaultCopilot = useCallback(async (question: string, meetingIds?: string[]) => {
+		const res = await fetch('/api/meetings/copilot', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ question, ...(meetingIds?.length ? { meetingIds } : {}) }),
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		return (await res.json()) as {
+			answer: string
+			citedMeetings: Array<{ id: string; title: string; createdAt: string }>
+		}
+	}, [])
+
+	const regenerateNotes = useCallback(async (meetingId: string, focus?: string) => {
+		setBusyAction(true)
+		try {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/regenerate-notes`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(focus ? { focus } : {}),
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+			setState((prev) => hydrateMeetingDetail(prev, meeting))
+			return meeting
+		} finally {
+			setBusyAction(false)
+		}
+	}, [])
+
 	return {
 		state,
 		loading,
@@ -734,6 +764,8 @@ export function useMeetingSessionViewModel() {
 		toggleAction,
 		submitAnnotation,
 		askCopilot,
+		askVaultCopilot,
+		regenerateNotes,
 		runPlugin,
 		saveSettings,
 		testConnection,

@@ -493,6 +493,7 @@ export function App() {
 									onUpdateMeetingMeta={vm.updateMeetingMeta}
 									onCreateSeries={vm.createSeries}
 									onRunPlugin={vm.runPlugin}
+									onAskVaultCopilot={vm.askVaultCopilot}
 									onReveal={vm.revealArtifact}
 									notify={notify}
 								/>
@@ -547,6 +548,8 @@ export function App() {
 									onUpdateMeetingMeta={vm.updateMeetingMeta}
 									onCreateSeries={vm.createSeries}
 									onRunPlugin={vm.runPlugin}
+									onAskCopilot={vm.askCopilot}
+									onRegenerateNotes={vm.regenerateNotes}
 									onReveal={vm.revealArtifact}
 									onCreateFollowUp={vm.createAndStartMeeting}
 									onResumeMeeting={vm.resumeMeeting}

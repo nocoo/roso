@@ -2344,6 +2344,17 @@ describe('MeetingOrchestrator', () => {
 				),
 			)
 
+			// Regenerate post-meeting notes with custom focus instruction
+			const regenerated = await orch.regeneratePostMeetingNotes(mtg.id, 'Executive one-pager')
+			assert.equal(regenerated.notes.overview, 'Aligned on bilingual AI output.')
+
+			// Cross-meeting Vault Copilot returns cited meetings and English prompt
+			const vaultReply = await orch.askVaultCopilot('What was decided?', [mtg.id])
+			assert.equal(vaultReply.answer, 'English copilot reply')
+			assert.equal(vaultReply.citedMeetings.length, 1)
+			assert.equal(vaultReply.citedMeetings[0]?.id, mtg.id)
+			assert.ok(capturedTextSystemPrompts.some((p) => p.includes('Rosō Vault Copilot')))
+
 			await orch.closeAll()
 			vault.close()
 		} finally {

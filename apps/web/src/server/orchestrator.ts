@@ -2950,6 +2950,7 @@ export class MeetingOrchestrator {
 
 	private async synthesizePostMeetingNotes(
 		detail: MeetingDetail,
+		focus?: string,
 	): Promise<{ notes: PostMeetingNotes; suggestedTitle?: string; suggestedTagIds: string[] }> {
 		const availableTags = this.vault.listTags()
 		const fallbackChapters: MeetingChapter[] =
@@ -2996,6 +2997,7 @@ export class MeetingOrchestrator {
 				userPrompt: [
 					`Meeting: ${detail.title} (${detail.scene})`,
 					`Scene Guidance: ${getSceneTemplate(detail.scene, locale).promptGuidance}`,
+					...(focus?.trim() ? [`User Rewrite Focus: ${focus.trim()}`] : []),
 					`Agenda: ${detail.agenda || 'N/A'}`,
 					`Available Tags: ${JSON.stringify(availableTags.map((t) => ({ id: t.id, name: t.name })))}`,
 					`Entities: ${JSON.stringify(detail.workspace.entities)}`,
@@ -3923,6 +3925,101 @@ export class MeetingOrchestrator {
 				detail: err instanceof Error ? err.message : undefined,
 				latencyMs: Math.round(performance.now() - t0),
 				meetingId,
+			})
+			throw err
+		}
+	}
+
+	async regeneratePostMeetingNotes(meetingId: string, focus?: string): Promise<MeetingDetail> {
+		const detail = this.vault.getMeeting(meetingId)
+		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
+		const { notes } = await this.synthesizePostMeetingNotes(detail, focus)
+		this.vault.saveNotes(meetingId, notes)
+		const updated = this.vault.getMeeting(meetingId)
+		if (!updated) throw new Error(`Meeting not found after regenerate: ${meetingId}`)
+		this.emit({ type: 'notes_updated', meetingId, notes: updated.notes })
+		return updated
+	}
+
+	async askVaultCopilot(
+		question: string,
+		meetingIds?: string[],
+	): Promise<{
+		answer: string
+		citedMeetings: Array<{ id: string; title: string; createdAt: string }>
+	}> {
+		const clean = question.trim()
+		if (!clean) throw new Error('Question is required')
+		const allMeetings = this.vault.listMeetings()
+		const targetSummaries =
+			meetingIds && meetingIds.length > 0
+				? allMeetings.filter((m) => meetingIds.includes(m.id)).slice(0, 12)
+				: allMeetings.slice(0, 12)
+
+		const digestBlocks = targetSummaries.map((m) => {
+			const detail = this.vault.getMeeting(m.id)
+			const overview = detail?.notes.overview || m.overview || m.description || m.agenda || '(none)'
+			const decisions = (detail?.notes.decisions ?? m.decisions).slice(0, 5)
+			const openActions = (detail?.notes.actions ?? [])
+				.filter((a) => !a.done)
+				.slice(0, 6)
+				.map((a) => (a.owner ? `${a.text} (@${a.owner})` : a.text))
+			const risks = (detail?.notes.risks ?? []).slice(0, 4)
+			return [
+				`### [${m.createdAt.slice(0, 10)}] ${m.title} (${m.scene}${m.seriesName ? ` · ${m.seriesName}` : ''})`,
+				`Overview: ${overview}`,
+				decisions.length > 0 ? `Decisions: ${decisions.join(' | ')}` : '',
+				openActions.length > 0 ? `Open Actions: ${openActions.join(' | ')}` : '',
+				risks.length > 0 ? `Risks: ${risks.join(' | ')}` : '',
+			]
+				.filter(Boolean)
+				.join('\n')
+		})
+
+		const telemetryId = this.emitTelemetry({
+			kind: 'copilot',
+			status: 'running',
+			label: '知识库 Copilot 检索中…',
+			detail: `${targetSummaries.length} 场会议`,
+		})
+		const t0 = performance.now()
+		const locale = this.getLocale()
+		try {
+			const answer = await this.getLlm().generateText({
+				systemPrompt:
+					locale === 'en'
+						? 'You are Rosō Vault Copilot, a cross-meeting intelligence assistant. Synthesize answers concisely in natural English based ONLY on the provided meeting digests. Cite specific meeting titles and dates when referencing facts, decisions, action items, or trends. Use clean bullet points when comparing multiple meetings.'
+						: 'You are Rosō Vault Copilot, a cross-meeting intelligence assistant. Answer concisely in Chinese based ONLY on the provided meeting digests, keeping technical identifiers in English. Cite specific meeting titles and dates when referencing facts, decisions, action items, or trends. Use clean bullet points when comparing multiple meetings.',
+				userPrompt: [
+					`Meetings in Scope (${targetSummaries.length}):`,
+					digestBlocks.length > 0 ? digestBlocks.join('\n\n') : '(no meetings in vault)',
+					`Question: ${clean}`,
+				].join('\n\n'),
+				reasoningEffort: 'low',
+			})
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'copilot',
+				status: 'ok',
+				label: '知识库 Copilot 已回复',
+				latencyMs: Math.round(performance.now() - t0),
+			})
+			return {
+				answer,
+				citedMeetings: targetSummaries.map((m) => ({
+					id: m.id,
+					title: m.title,
+					createdAt: m.createdAt,
+				})),
+			}
+		} catch (err) {
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'copilot',
+				status: 'error',
+				label: '知识库 Copilot 失败',
+				detail: err instanceof Error ? err.message : undefined,
+				latencyMs: Math.round(performance.now() - t0),
 			})
 			throw err
 		}

@@ -1980,3 +1980,216 @@ body::before {
 .roso-monitor-led.idle {
 	background: hsl(var(--basalt-muted-foreground) / 0.55);
 }
+
+/* ── Colorful Meetings Library & Review Enhancements ─────────────────── */
+
+.roso-meeting-row {
+	position: relative;
+}
+
+.roso-meeting-row::before {
+	content: "";
+	position: absolute;
+	left: 0;
+	top: 0.4375rem;
+	bottom: 0.4375rem;
+	width: 3px;
+	border-radius: 999px;
+	background: var(--roso-row-accent, transparent);
+	opacity: 0.72;
+	transition: opacity var(--basalt-motion-fast) var(--basalt-motion-ease);
+	pointer-events: none;
+}
+
+.roso-meeting-row:hover::before,
+.roso-meeting-row.active::before {
+	opacity: 1;
+}
+
+.roso-meeting-row[data-accent="blue"] {
+	--roso-row-accent: #3b82f6;
+}
+.roso-meeting-row[data-accent="teal"] {
+	--roso-row-accent: #14b8a6;
+}
+.roso-meeting-row[data-accent="amber"] {
+	--roso-row-accent: #f59e0b;
+}
+.roso-meeting-row[data-accent="rose"] {
+	--roso-row-accent: #f43f5e;
+}
+.roso-meeting-row[data-accent="violet"] {
+	--roso-row-accent: #8b5cf6;
+}
+.roso-meeting-row[data-accent="info"] {
+	--roso-row-accent: #06b6d4;
+}
+.roso-meeting-row[data-accent="success"] {
+	--roso-row-accent: #10b981;
+}
+.roso-meeting-row[data-accent="warning"] {
+	--roso-row-accent: #f97316;
+}
+.roso-meeting-row[data-accent="danger"] {
+	--roso-row-accent: #ef4444;
+}
+.roso-meeting-row[data-accent="slate"] {
+	--roso-row-accent: hsl(var(--basalt-muted-foreground) / 0.45);
+}
+
+/* Vault KPI Strip */
+.roso-kpi-strip {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: var(--basalt-space-sm);
+}
+
+@media (min-width: 1024px) {
+	.roso-kpi-strip {
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+	}
+}
+
+.roso-kpi-tile {
+	position: relative;
+	overflow: hidden;
+	display: flex;
+	align-items: center;
+	gap: 0.625rem;
+	padding: 0.625rem 0.75rem;
+	border-radius: var(--basalt-radius-lg);
+	background: hsl(var(--basalt-card));
+	box-shadow: inset 0 0 0 1px hsl(var(--basalt-border) / 0.78);
+}
+
+.roso-kpi-tile::after {
+	content: "";
+	position: absolute;
+	inset: 0 auto 0 0;
+	width: 3px;
+	background: var(--roso-kpi-accent, hsl(var(--basalt-primary)));
+	opacity: 0.85;
+}
+
+.roso-kpi-icon {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 2rem;
+	height: 2rem;
+	border-radius: var(--basalt-radius-md);
+	background: color-mix(in srgb, var(--roso-kpi-accent, #6366f1) 14%, transparent);
+	color: var(--roso-kpi-accent, hsl(var(--basalt-primary)));
+	flex-shrink: 0;
+}
+
+.roso-kpi-icon svg {
+	width: 1rem;
+	height: 1rem;
+}
+
+.roso-kpi-tile.is-indigo {
+	--roso-kpi-accent: #6366f1;
+}
+.roso-kpi-tile.is-teal {
+	--roso-kpi-accent: #14b8a6;
+}
+.roso-kpi-tile.is-amber {
+	--roso-kpi-accent: #f59e0b;
+}
+.roso-kpi-tile.is-rose {
+	--roso-kpi-accent: #ec4899;
+}
+
+/* Cross-Meeting Vault AI Panel */
+.roso-vault-ai {
+	position: relative;
+	border-radius: var(--basalt-radius-lg);
+	padding: 1px;
+	background: linear-gradient(
+		120deg,
+		color-mix(in srgb, #6366f1 42%, transparent),
+		color-mix(in srgb, #06b6d4 38%, transparent),
+		color-mix(in srgb, #ec4899 38%, transparent),
+		color-mix(in srgb, #f59e0b 38%, transparent)
+	);
+}
+
+.roso-vault-ai-inner {
+	border-radius: calc(var(--basalt-radius-lg) - 1px);
+	background: hsl(var(--basalt-card));
+	padding: 0.75rem 0.875rem;
+}
+
+/* Review Speaker Talk-Time Distribution Bar */
+.roso-speaker-bar {
+	display: flex;
+	width: 100%;
+	height: 0.5625rem;
+	overflow: hidden;
+	border-radius: 999px;
+	background: hsl(var(--basalt-muted) / 0.55);
+	gap: 2px;
+}
+
+.roso-speaker-segment {
+	--roso-tone: var(--roso-tone-me);
+	height: 100%;
+	min-width: 6px;
+	border-radius: 999px;
+	background: var(--roso-tone);
+	opacity: 0.88;
+	cursor: pointer;
+	border: 0;
+	padding: 0;
+	transition:
+		opacity var(--basalt-motion-fast) var(--basalt-motion-ease),
+		transform var(--basalt-motion-fast) var(--basalt-motion-ease);
+}
+
+.roso-speaker-segment:hover,
+.roso-speaker-segment.is-active {
+	opacity: 1;
+	transform: scaleY(1.18);
+}
+
+.roso-speaker-chip {
+	--roso-tone: var(--roso-tone-me);
+	display: inline-flex;
+	align-items: center;
+	gap: 0.375rem;
+	padding: 0.1875rem 0.5rem;
+	border-radius: 999px;
+	border: 1px solid hsl(var(--basalt-border) / 0.75);
+	background: hsl(var(--basalt-card));
+	color: hsl(var(--basalt-foreground));
+	font-size: var(--basalt-text-xs);
+	cursor: pointer;
+	transition:
+		border-color var(--basalt-motion-fast) var(--basalt-motion-ease),
+		background-color var(--basalt-motion-fast) var(--basalt-motion-ease);
+}
+
+.roso-speaker-chip:hover {
+	border-color: var(--roso-tone);
+}
+
+.roso-speaker-chip.is-active {
+	border-color: var(--roso-tone);
+	background: color-mix(in srgb, var(--roso-tone) 14%, transparent);
+}
+
+.roso-speaker-chip-dot {
+	width: 0.4375rem;
+	height: 0.4375rem;
+	border-radius: 999px;
+	background: var(--roso-tone);
+	flex-shrink: 0;
+}
+
+/* Audio-synced active turn in Review Transcript */
+.roso-turn.is-playing {
+	background: hsl(var(--basalt-primary) / 0.08);
+	box-shadow: inset 3px 0 0 hsl(var(--basalt-primary));
+	border-radius: var(--basalt-radius-md);
+}

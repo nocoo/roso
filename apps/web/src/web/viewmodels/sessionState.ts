@@ -5,12 +5,14 @@ import type {
 	AudioTrack,
 	LiveWsEvent,
 	MeetingDetail,
+	MeetingScene,
 	MeetingSeries,
 	MeetingSummary,
 	PluginManifest,
 	PluginRunRecord,
 	PublicAppSettings,
 	SubsystemHealth,
+	TagColor,
 	TimelineNode,
 	TranscriptTurn,
 	UiLocale,
@@ -1357,4 +1359,204 @@ export function collectSpeakerCandidates(
 		if (b.count !== a.count) return b.count - a.count
 		return a.label.localeCompare(b.label)
 	})
+}
+
+export function sceneAccentColor(scene: MeetingScene | string): TagColor {
+	switch (scene) {
+		case '技术评审':
+			return 'blue'
+		case '周会':
+			return 'teal'
+		case '头脑风暴':
+			return 'amber'
+		case '1:1':
+			return 'rose'
+		case '学习课程':
+			return 'violet'
+		case '讲座':
+			return 'info'
+		case '客户沟通':
+			return 'success'
+		case '医疗问诊':
+			return 'danger'
+		default:
+			return 'slate'
+	}
+}
+
+export function formatCompactDuration(totalSec: number, locale: UiLocale = 'zh'): string {
+	const safe = Math.max(0, Math.round(totalSec))
+	const hours = Math.floor(safe / 3600)
+	const mins = Math.floor((safe % 3600) / 60)
+	if (hours > 0) {
+		return locale === 'en' ? `${hours}h ${mins}m` : `${hours} 小时 ${mins} 分`
+	}
+	if (mins > 0) {
+		return locale === 'en' ? `${mins}m` : `${mins} 分钟`
+	}
+	return locale === 'en' ? `${safe}s` : `${safe} 秒`
+}
+
+export interface VaultMetricsSummary {
+	totalMeetings: number
+	liveCount: number
+	completedCount: number
+	totalDurationSec: number
+	totalDecisions: number
+	totalArtifacts: number
+	seriesCount: number
+	sceneBreakdown: Array<{ scene: MeetingScene; count: number; color: TagColor }>
+}
+
+export function summarizeVaultMetrics(
+	meetings: readonly MeetingSummary[],
+	seriesCount = 0,
+): VaultMetricsSummary {
+	let liveCount = 0
+	let completedCount = 0
+	let totalDurationSec = 0
+	let totalDecisions = 0
+	let totalArtifacts = 0
+	const sceneCounts = new Map<MeetingScene, number>()
+
+	for (const m of meetings) {
+		if (m.status === 'live' || m.status === 'paused') liveCount += 1
+		if (m.status === 'completed') completedCount += 1
+		totalDurationSec += Math.max(0, m.durationSec)
+		totalDecisions += m.decisions.length
+		totalArtifacts += m.artifactCount
+		sceneCounts.set(m.scene, (sceneCounts.get(m.scene) ?? 0) + 1)
+	}
+
+	const sceneBreakdown = [...sceneCounts.entries()]
+		.map(([scene, count]) => ({ scene, count, color: sceneAccentColor(scene) }))
+		.sort((a, b) => b.count - a.count)
+
+	return {
+		totalMeetings: meetings.length,
+		liveCount,
+		completedCount,
+		totalDurationSec,
+		totalDecisions,
+		totalArtifacts,
+		seriesCount,
+		sceneBreakdown,
+	}
+}
+
+export interface ReviewSpeakerShare {
+	speaker: string
+	track: AudioTrack
+	turnCount: number
+	durationMs: number
+	sharePct: number
+}
+
+export interface ReviewEmotionHighlight {
+	turnId: string
+	at: string
+	startMs: number
+	speaker: string
+	emotion: string
+	label: string
+}
+
+export interface MeetingReviewAnalytics {
+	speakers: ReviewSpeakerShare[]
+	actionStats: { total: number; done: number; pct: number }
+	emotionHighlights: ReviewEmotionHighlight[]
+	overlapCount: number
+	entityCount: number
+	decisionCount: number
+	riskCount: number
+	turnCount: number
+}
+
+export function summarizeMeetingReview(meeting: MeetingDetail): MeetingReviewAnalytics {
+	const speakerMap = new Map<
+		string,
+		{ speaker: string; track: AudioTrack; turnCount: number; durationMs: number }
+	>()
+	let totalWeight = 0
+	let overlapCount = 0
+	const emotionHighlights: ReviewEmotionHighlight[] = []
+
+	for (const turn of meeting.turns) {
+		const durMs = Math.max(1200, turn.endMs - turn.startMs)
+		const existing = speakerMap.get(turn.speaker)
+		if (existing) {
+			existing.turnCount += 1
+			existing.durationMs += durMs
+		} else {
+			speakerMap.set(turn.speaker, {
+				speaker: turn.speaker,
+				track: turn.track,
+				turnCount: 1,
+				durationMs: durMs,
+			})
+		}
+		totalWeight += durMs
+		if (turn.overlap) overlapCount += 1
+
+		const p = turn.paralinguistics
+		if (p && (p.emotion !== 'calm' || p.conflictScore >= 0.6)) {
+			emotionHighlights.push({
+				turnId: turn.id,
+				at: turn.at,
+				startMs: turn.startMs,
+				speaker: turn.speaker,
+				emotion: p.emotion,
+				label: p.emotionLabel || p.emotion,
+			})
+		}
+	}
+
+	const speakers: ReviewSpeakerShare[] = [...speakerMap.values()]
+		.sort((a, b) => b.durationMs - a.durationMs)
+		.map((s) => ({
+			...s,
+			sharePct: totalWeight > 0 ? Math.max(1, Math.round((s.durationMs / totalWeight) * 100)) : 0,
+		}))
+
+	const actions = meeting.notes.actions
+	const done = actions.filter((a) => a.done).length
+	const total = actions.length
+	const pct = total > 0 ? Math.round((done / total) * 100) : 0
+
+	return {
+		speakers,
+		actionStats: { total, done, pct },
+		emotionHighlights: emotionHighlights.slice(0, 8),
+		overlapCount,
+		entityCount: meeting.workspace.entities?.length ?? 0,
+		decisionCount: meeting.notes.decisions.length,
+		riskCount: meeting.notes.risks.length,
+		turnCount: meeting.turns.length,
+	}
+}
+
+export function formatNotesAsMarkdown(meeting: MeetingDetail, locale: UiLocale = 'zh'): string {
+	const en = locale === 'en'
+	const lines: string[] = [`# ${meeting.title}`, '']
+	if (meeting.notes.overview || meeting.overview) {
+		lines.push(en ? '## Overview' : '## 总览', '', meeting.notes.overview || meeting.overview, '')
+	}
+	if (meeting.notes.decisions.length > 0) {
+		lines.push(en ? '## Key Decisions' : '## 关键决策', '')
+		for (const d of meeting.notes.decisions) lines.push(`- ${d}`)
+		lines.push('')
+	}
+	if (meeting.notes.actions.length > 0) {
+		lines.push(en ? '## Action Items' : '## 行动项', '')
+		for (const a of meeting.notes.actions) {
+			lines.push(`- [${a.done ? 'x' : ' '}] ${a.text}${a.owner ? ` (@${a.owner})` : ''}`)
+		}
+		lines.push('')
+	}
+	if (meeting.notes.risks.length > 0) {
+		lines.push(en ? '## Risks & Open Questions' : '## 风险与待确认', '')
+		for (const r of meeting.notes.risks) lines.push(`- ${r}`)
+		lines.push('')
+	}
+	return lines.join('\n').trim()
 }
