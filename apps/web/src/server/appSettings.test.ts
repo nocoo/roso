@@ -25,10 +25,12 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 		assert.equal(def.translationLlm.model, 'group/coding')
 		assert.equal(def.translationLlm.reasoningEffort, 'low')
 		assert.equal(def.translationLlm.apiKey, 'magpie')
+		assert.equal(def.locale, 'zh')
 		assert.equal(def.workspaceRootDir, join(homedir(), 'Documents', 'Roso'))
 
 		const mockDef = defaultAppSettings({
 			ROSO_AI_MOCK: '1',
+			ROSO_UI_LOCALE: 'en',
 			ROSO_WORKSPACE_DIR: '~/CustomRoso',
 			MAGPIE_BASE_URL: 'http://127.0.0.1:3425/v1///',
 			MAGPIE_API_KEY: '',
@@ -50,6 +52,7 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 		assert.equal(mockDef.translationLlm.model, 'group/fast-translate')
 		assert.equal(mockDef.translationLlm.reasoningEffort, 'low')
 		assert.equal(mockDef.translationLlm.apiKey, 'trans-secret')
+		assert.equal(mockDef.locale, 'en')
 	})
 
 	it('resolves Gemini API key from custom -> env -> Magpie providers.json -> none', () => {
@@ -202,6 +205,7 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.deepEqual(loaded.enabledPlugins, ['pptx-deck'])
 			// Persisting Azure MAI provider with Entra host/tenant/models survives reopen cleanly
 			const savedMai = reopened.update({
+				locale: 'en',
 				stt: {
 					provider: 'mai',
 					maiHost: '  demo.services.ai.azure.com  ',
@@ -210,10 +214,12 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 					maiFastModel: 'MAI-Transcribe-2.5',
 				},
 			})
+			assert.equal(savedMai.locale, 'en')
 			assert.equal(savedMai.stt.provider, 'mai')
 			assert.equal(savedMai.stt.maiHost, 'demo.services.ai.azure.com')
 			assert.equal(savedMai.stt.azureTenantId, 'tenant-guid-1')
 			const pubMai = reopened.getPublic({ meetingCount: 0, turnCount: 0 })
+			assert.equal(pubMai.locale, 'en')
 			assert.equal(pubMai.stt.provider, 'mai')
 			assert.equal(pubMai.stt.maiHost, 'demo.services.ai.azure.com')
 			assert.equal(pubMai.stt.maiStreamingDeployment, 'mai-transcribe-2-streaming')
@@ -221,17 +227,19 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			reopened.close()
 
 			const reopenedMai = new AppSettingsStore(dbPath, {}, magpiePath)
+			assert.equal(reopenedMai.get().locale, 'en')
 			assert.equal(reopenedMai.get().stt.provider, 'mai')
 			assert.equal(reopenedMai.get().stt.maiHost, 'demo.services.ai.azure.com')
 			assert.equal(reopenedMai.get().stt.azureTenantId, 'tenant-guid-1')
 			reopenedMai.close()
 
-			// Unknown legacy provider and missing translationLlm normalize cleanly to defaults
+			// Unknown legacy provider, invalid locale, and missing translationLlm normalize cleanly to defaults
 			const rawDb = new DatabaseSync(dbPath)
 			const { translationLlm: _omitted, ...legacyPayload } = loaded
 			rawDb.prepare("UPDATE app_settings SET value_json = ? WHERE key = 'primary'").run(
 				JSON.stringify({
 					...legacyPayload,
+					locale: 'fr',
 					stt: { provider: 'legacy-unknown', maiHost: 'old.services.ai.azure.com' },
 				}),
 			)
@@ -239,6 +247,7 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 
 			const migrated = new AppSettingsStore(dbPath, {}, magpiePath)
 			const backfilled = migrated.get()
+			assert.equal(backfilled.locale, 'zh')
 			assert.equal(backfilled.stt.provider, 'gemini')
 			assert.equal(backfilled.stt.maiHost, 'old.services.ai.azure.com')
 			assert.equal(backfilled.stt.streamingModel, 'gemini-3.5-transcribe-live')

@@ -51,6 +51,7 @@ import {
 	X,
 } from '@nocoo/basalt/icons'
 import { useEffect, useMemo, useState } from 'react'
+import { getSceneLabel } from '../../shared/sceneTemplates.ts'
 import {
 	MEETING_SCENES,
 	type MeetingDetail,
@@ -60,6 +61,7 @@ import {
 	type PluginRunRecord,
 	type PluginScope,
 	type RecordingMode,
+	type UiLocale,
 	type WorkspaceTag,
 } from '../../shared/types.ts'
 import { formatDefaultMeetingTitle } from '../../shared/workspaceMarkdown.ts'
@@ -70,6 +72,7 @@ import {
 	SeriesPicker,
 	TagPicker,
 } from '../components/ui.tsx'
+import { useI18n } from '../i18n.tsx'
 import {
 	type AppViewTab,
 	filterMeetingsForView,
@@ -77,14 +80,18 @@ import {
 } from '../viewmodels/sessionState.ts'
 import type { CreateMeetingFormInput } from '../viewmodels/useMeetingSessionViewModel.ts'
 
-function formatDayGroup(iso: string): string {
+function formatDayGroup(iso: string, locale: UiLocale = 'zh'): string {
 	const d = new Date(iso)
-	if (Number.isNaN(d.getTime())) return '近期'
+	if (Number.isNaN(d.getTime())) return locale === 'en' ? 'Recent' : '近期'
 	const now = new Date()
 	const sameDay =
 		d.getFullYear() === now.getFullYear() &&
 		d.getMonth() === now.getMonth() &&
 		d.getDate() === now.getDate()
+	if (locale === 'en') {
+		const label = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+		return sameDay ? `${label} · Today` : label
+	}
 	const label = `${d.getMonth() + 1} 月 ${d.getDate()} 日`
 	return sameDay ? `${label} · 今天` : label
 }
@@ -170,6 +177,7 @@ export function MeetingsView({
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
 	notify: (text: string) => void
 }) {
+	const { locale, t } = useI18n()
 	const [selectMode, setSelectMode] = useState(false)
 	const [selected, setSelected] = useState<string[]>([])
 	const [creating, setCreating] = useState(false)
@@ -188,8 +196,8 @@ export function MeetingsView({
 	)
 
 	const days = useMemo(
-		() => [...new Set(visible.map((m) => formatDayGroup(m.createdAt)))],
-		[visible],
+		() => [...new Set(visible.map((m) => formatDayGroup(m.createdAt, locale)))],
+		[visible, locale],
 	)
 
 	const active = visible.find((m) => m.id === activeMeetingId) ?? visible[0]
@@ -217,8 +225,11 @@ export function MeetingsView({
 	return (
 		<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
 			<PageHeader
-				title="会议库"
-				description={`${meetings.length} 场 · roso.sqlite FTS5`}
+				title={t('会议库', 'Meetings')}
+				description={t(
+					`${meetings.length} 场 · 本地知识库`,
+					`${meetings.length} meetings · Local Vault`,
+				)}
 				actions={
 					<>
 						{meetings.length > 0 ? (
@@ -229,7 +240,7 @@ export function MeetingsView({
 								className="shrink-0 whitespace-nowrap"
 								onClick={toggleSelectMode}
 							>
-								{selectMode ? '退出多选' : '批量选择'}
+								{selectMode ? t('退出多选', 'Exit Select') : t('批量选择', 'Select')}
 							</Button>
 						) : null}
 						<Button
@@ -237,16 +248,16 @@ export function MeetingsView({
 							className="shrink-0 whitespace-nowrap"
 							onClick={() => openNewModal()}
 						>
-							新建会议
+							{t('新建会议', 'New Meeting')}
 						</Button>
 					</>
 				}
 				filters={
 					showFilterBar ? (
 						<FilterBar
-							label="按标签与关键词筛选"
+							label={t('按标签与关键词筛选', 'Filter by tags and query')}
 							active={Boolean(searchQuery || selectedTagId)}
-							clearLabel="清除筛选"
+							clearLabel={t('清除筛选', 'Clear')}
 							onClear={() => {
 								onSearchQueryChange('')
 								onSelectTag(null)
@@ -255,11 +266,12 @@ export function MeetingsView({
 							{searchQuery ? (
 								<Badge
 									tone="info"
-									dismissLabel="清除搜索条件"
+									dismissLabel={t('清除搜索条件', 'Clear search')}
 									onDismiss={() => onSearchQueryChange('')}
 								>
 									<Search className="size-basalt-icon-sm" />
-									搜索：{searchQuery}
+									{t('搜索：', 'Search: ')}
+									{searchQuery}
 								</Badge>
 							) : null}
 
@@ -271,7 +283,7 @@ export function MeetingsView({
 										className="shrink-0 whitespace-nowrap"
 										onPressedChange={() => onSelectTag(null)}
 									>
-										全部
+										{t('全部', 'All')}
 									</Toggle>
 									{tags.map((tag) => {
 										const activeTag = selectedTagId === tag.id
@@ -302,11 +314,14 @@ export function MeetingsView({
 				<LayerCard className="flex flex-1 items-center justify-center md:min-h-0">
 					<Empty
 						icon={<Radio />}
-						title="还没有会议记录"
-						description="点击「新建会议」开启第一场双轨录制，Daemon 会在后台稳定托管音频与实时纪要。"
+						title={t('还没有会议记录', 'No meetings yet')}
+						description={t(
+							'点击「新建会议」开启第一场双轨录制，Daemon 会在后台稳定托管音频与实时纪要。',
+							'Click "New Meeting" to start dual-track recording with live AI workspace.',
+						)}
 						action={
 							<Button icon={<Plus />} onClick={() => openNewModal()}>
-								新建会议
+								{t('新建会议', 'New Meeting')}
 							</Button>
 						}
 					/>
@@ -315,8 +330,15 @@ export function MeetingsView({
 				<LayerCard className="flex flex-1 items-center justify-center md:min-h-0">
 					<Empty
 						icon={<Search />}
-						title={searchQuery ? `没有匹配「${searchQuery}」的会议` : '该标签下暂无匹配会议'}
-						description="可以清除当前筛选，或使用左上角搜索（⌘K）在全部会议中检索。"
+						title={
+							searchQuery
+								? t(`没有匹配「${searchQuery}」的会议`, `No meetings matching "${searchQuery}"`)
+								: t('该标签下暂无匹配会议', 'No meetings with this tag')
+						}
+						description={t(
+							'可以清除当前筛选，或使用左上角搜索（⌘K）在全部会议中检索。',
+							'Clear filters or press ⌘K to search across all meetings.',
+						)}
 						action={
 							<>
 								<Button
@@ -327,7 +349,7 @@ export function MeetingsView({
 										onSelectTag(null)
 									}}
 								>
-									清除筛选
+									{t('清除筛选', 'Clear Filters')}
 								</Button>
 								<Button
 									variant="outline"
@@ -335,7 +357,7 @@ export function MeetingsView({
 									className="shrink-0 whitespace-nowrap"
 									onClick={onOpenSearch}
 								>
-									重新搜索
+									{t('重新搜索', 'Search Again')}
 								</Button>
 							</>
 						}
@@ -349,7 +371,7 @@ export function MeetingsView({
 								<SectionRule key={day} title={day}>
 									<div className="flex flex-col gap-basalt-space-xs">
 										{visible
-											.filter((m) => formatDayGroup(m.createdAt) === day)
+											.filter((m) => formatDayGroup(m.createdAt, locale) === day)
 											.map((meeting) => {
 												const isCurrent = meeting.id === active?.id
 												const isChecked = selected.includes(meeting.id)
@@ -361,7 +383,7 @@ export function MeetingsView({
 														{selectMode ? (
 															<div className="flex shrink-0 items-center pt-0.5">
 																<Checkbox
-																	aria-label={`选择 ${meeting.title}`}
+																	aria-label={t(`选择 ${meeting.title}`, `Select ${meeting.title}`)}
 																	checked={isChecked}
 																	onCheckedChange={() => toggleSelect(meeting.id)}
 																/>
@@ -420,14 +442,18 @@ export function MeetingsView({
 																		tone={meeting.status === 'paused' ? 'warning' : 'danger'}
 																		dot
 																	>
-																		{meeting.status === 'paused' ? '已暂停' : '录制中'}
+																		{meeting.status === 'paused'
+																			? t('已暂停', 'Paused')
+																			: t('录制中', 'Live')}
 																	</Badge>
 																) : (
 																	<span className="roso-meeting-duration font-basalt-mono tabular-nums">
 																		{formatDurationClock(meeting.durationSec)}
 																	</span>
 																)}
-																<span className="roso-meeting-scene">{meeting.scene}</span>
+																<span className="roso-meeting-scene">
+																	{getSceneLabel(meeting.scene, locale)}
+																</span>
 															</span>
 														</button>
 													</div>
@@ -451,13 +477,13 @@ export function MeetingsView({
 											if (!clean) return
 											void onRenameMeeting(active.id, clean).then(() => {
 												setEditingTitleId(null)
-												notify('会议标题已更新')
+												notify(t('会议标题已更新', 'Meeting title updated'))
 											})
 										}}
 									>
 										<Input
 											size="sm"
-											aria-label="编辑会议标题"
+											aria-label={t('编辑会议标题', 'Edit meeting title')}
 											value={titleDraft}
 											className="min-w-0 flex-1"
 											onChange={(e) => setTitleDraft(e.target.value)}
@@ -468,7 +494,7 @@ export function MeetingsView({
 										<Button
 											size="icon-sm"
 											icon={<Check />}
-											aria-label="保存标题"
+											aria-label={t('保存标题', 'Save title')}
 											type="submit"
 											disabled={!titleDraft.trim()}
 										/>
@@ -476,7 +502,7 @@ export function MeetingsView({
 											size="icon-sm"
 											variant="outline"
 											icon={<X />}
-											aria-label="取消编辑标题"
+											aria-label={t('取消编辑标题', 'Cancel edit')}
 											onClick={() => setEditingTitleId(null)}
 										/>
 									</form>
@@ -485,7 +511,7 @@ export function MeetingsView({
 										<div className="min-w-0 flex-1 space-y-basalt-space-xs">
 											<LayerCard.Title className="wrap-break-word">{active.title}</LayerCard.Title>
 											<LayerCard.Description className="tabular-nums">
-												{`${formatClockHm(active.createdAt)} · ${active.scene} · ${recordingModeShortLabel(active.mode)} · ${active.languages}`}
+												{`${formatClockHm(active.createdAt)} · ${getSceneLabel(active.scene, locale)} · ${recordingModeShortLabel(active.mode)}`}
 											</LayerCard.Description>
 										</div>
 										{active.status === 'completed' ? (
@@ -493,7 +519,7 @@ export function MeetingsView({
 												size="icon-sm"
 												variant="ghost"
 												icon={<Pencil />}
-												aria-label="修改会议标题"
+												aria-label={t('修改会议标题', 'Rename meeting')}
 												onClick={() => {
 													setTitleDraft(active.title)
 													setEditingTitleId(active.id)
@@ -506,21 +532,25 @@ export function MeetingsView({
 
 							<LayerCard.Well className="flex-none">
 								<DescriptionList columns={1}>
-									<DescriptionList.Item term="系列">
+									<DescriptionList.Item term={t('系列', 'Series')}>
 										<SeriesPicker
 											size="sm"
-											aria-label="详情所属系列"
+											aria-label={t('详情所属系列', 'Meeting series')}
 											value={active.seriesId}
 											series={series}
 											onCreateSeries={onCreateSeries}
 											onChange={(nextSeriesId) =>
 												void onUpdateMeetingMeta(active.id, { seriesId: nextSeriesId }).then(() =>
-													notify(nextSeriesId ? '已关联到系列' : '已取消系列关联'),
+													notify(
+														nextSeriesId
+															? t('已关联到系列', 'Linked to series')
+															: t('已取消系列关联', 'Unlinked from series'),
+													),
 												)
 											}
 										/>
 									</DescriptionList.Item>
-									<DescriptionList.Item term="标签">
+									<DescriptionList.Item term={t('标签', 'Tags')}>
 										<TagPicker
 											tags={tags}
 											selectedIds={active.tagIds}
@@ -536,33 +566,38 @@ export function MeetingsView({
 								{active.parentTitle ? (
 									<div className="flex items-center gap-basalt-space-xs text-basalt-sm text-basalt-muted-foreground">
 										<Layers className="size-basalt-icon-sm shrink-0" />
-										<span>关联前序会议</span>
+										<span>{t('关联前序会议', 'Follow-up to')}</span>
 										<strong className="font-semibold text-basalt-foreground">
 											{active.parentTitle}
 										</strong>
 									</div>
 								) : null}
 
-								<SectionRule title="总览">
+								<SectionRule title={t('总览', 'Overview')}>
 									<Text>
 										{active.description ||
 											active.overview ||
 											active.agenda ||
-											'尚未生成会后总览，进入现场或复盘查看详情。'}
+											t(
+												'尚未生成会后总览，进入现场或复盘查看详情。',
+												'No summary yet. Open Live or Review for details.',
+											)}
 									</Text>
 								</SectionRule>
 
-								<SectionRule title="关键决策">
+								<SectionRule title={t('关键决策', 'Key Decisions')}>
 									<ol className="roso-decisions">
 										{active.decisions.length === 0 ? (
-											<li className="roso-decision-empty">暂无已归档决策</li>
+											<li className="roso-decision-empty">
+												{t('暂无已归档决策', 'No archived decisions yet')}
+											</li>
 										) : (
 											active.decisions.map((decision) => <li key={decision}>{decision}</li>)
 										)}
 									</ol>
 								</SectionRule>
 
-								<SectionRule title="文件" hint={active.dirName}>
+								<SectionRule title={t('文件', 'Files')} hint={active.dirName}>
 									<div className="roso-file-tree">
 										<p className="break-all">
 											<Code>{active.dirName}/</Code>
@@ -581,7 +616,10 @@ export function MeetingsView({
 														: 'remote.wav'}
 											</li>
 											{active.artifactCount > 0 ? (
-												<li>artifacts/ {active.artifactCount} 个产物</li>
+												<li>
+													artifacts/{' '}
+													{t(`${active.artifactCount} 个产物`, `${active.artifactCount} files`)}
+												</li>
 											) : null}
 										</ul>
 									</div>
@@ -593,8 +631,8 @@ export function MeetingsView({
 									variant="outline"
 									size="icon"
 									icon={<Trash2 />}
-									aria-label="删除"
-									title="删除会议"
+									aria-label={t('删除', 'Delete')}
+									title={t('删除会议', 'Delete meeting')}
 									className="mr-auto shrink-0 text-basalt-danger hover:text-basalt-danger"
 									disabled={busyAction || deleting}
 									onClick={() => setDeleteTargets([active])}
@@ -608,7 +646,7 @@ export function MeetingsView({
 											onOpenView('live')
 										}}
 									>
-										回到现场
+										{t('回到现场', 'Return to Live')}
 									</Button>
 								) : (
 									<>
@@ -616,8 +654,8 @@ export function MeetingsView({
 											variant="outline"
 											size="icon"
 											icon={<BookPlus />}
-											aria-label="新建关联会议"
-											title="新建关联会议"
+											aria-label={t('新建关联会议', 'New follow-up meeting')}
+											title={t('新建关联会议', 'New follow-up meeting')}
 											className="shrink-0"
 											onClick={() => openNewModal(active.id)}
 										/>
@@ -626,23 +664,31 @@ export function MeetingsView({
 											icon={<Mic />}
 											className="shrink-0 whitespace-nowrap"
 											disabled={busyAction || !sttConfigured}
-											title={!sttConfigured ? '请先在设置中配置语音转录 Key' : '继续录制此会议'}
+											title={
+												!sttConfigured
+													? t('请先在设置中配置语音转录 Key', 'Configure STT in Settings first')
+													: t('继续录制此会议', 'Resume recording this meeting')
+											}
 											onClick={() =>
 												void onResumeMeeting(active.id).then(
-													() => notify('已恢复会议录制'),
+													() => notify(t('已恢复会议录制', 'Resumed recording')),
 													(err) =>
-														toast.danger(err instanceof Error ? err.message : '恢复录制失败'),
+														toast.danger(
+															err instanceof Error
+																? err.message
+																: t('恢复录制失败', 'Failed to resume recording'),
+														),
 												)
 											}
 										>
-											继续录制
+											{t('继续录制', 'Resume')}
 										</Button>
 										<Button
 											icon={<ArrowRight />}
 											className="shrink-0 whitespace-nowrap"
 											onClick={() => void onSelectMeeting(active.id, 'review')}
 										>
-											打开复盘
+											{t('打开复盘', 'Open Review')}
 										</Button>
 									</>
 								)}
@@ -657,12 +703,17 @@ export function MeetingsView({
 					<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
 						<div className="flex flex-wrap items-center gap-basalt-space-md">
 							<Badge tone={selected.length > 0 ? 'info' : 'neutral'}>
-								{selected.length > 0 ? `已选 ${selected.length} 场` : '批量选择'}
+								{selected.length > 0
+									? t(`已选 ${selected.length} 场`, `${selected.length} selected`)
+									: t('批量选择', 'Select')}
 							</Badge>
 							<Text size="sm" tone="muted">
 								{selected.length > 0
-									? '跨会议插件 · scope: workspace'
-									: '点击列表中的会议以勾选，合并生成汇报 PPTX 或待办汇总'}
+									? t('跨会议插件 · 工作区范围', 'Cross-meeting plugins · Workspace scope')
+									: t(
+											'点击列表中的会议以勾选，合并生成汇报 PPTX 或待办汇总',
+											'Pick meetings to generate a combined PPTX deck or digest',
+										)}
 							</Text>
 						</div>
 						<div className="flex flex-wrap items-center gap-basalt-space-xs">
@@ -674,7 +725,7 @@ export function MeetingsView({
 									setSelected(allVisibleSelected ? [] : visible.map((meeting) => meeting.id))
 								}
 							>
-								{allVisibleSelected ? '取消全选' : '全选'}
+								{allVisibleSelected ? t('取消全选', 'Deselect All') : t('全选', 'Select All')}
 							</Button>
 							{selected.length > 0 ? (
 								<>
@@ -683,7 +734,7 @@ export function MeetingsView({
 										className="shrink-0 whitespace-nowrap"
 										onClick={() => setRunningPlugin('pptx-deck')}
 									>
-										生成汇报 PPTX
+										{t('生成汇报 PPTX', 'Build PPTX')}
 									</Button>
 									<Button
 										size="sm"
@@ -691,7 +742,7 @@ export function MeetingsView({
 										className="shrink-0 whitespace-nowrap"
 										onClick={() => setRunningPlugin('weekly-report')}
 									>
-										汇总待办
+										{t('汇总待办', 'Weekly Digest')}
 									</Button>
 									<Button
 										size="sm"
@@ -703,7 +754,7 @@ export function MeetingsView({
 											setDeleteTargets(meetings.filter((meeting) => selected.includes(meeting.id)))
 										}
 									>
-										删除所选
+										{t('删除所选', 'Delete Selected')}
 									</Button>
 								</>
 							) : null}
@@ -712,7 +763,7 @@ export function MeetingsView({
 								variant="ghost"
 								icon={<X />}
 								className="shrink-0"
-								aria-label="退出批量选择"
+								aria-label={t('退出批量选择', 'Exit selection')}
 								onClick={() => {
 									setSelectMode(false)
 									setSelected([])
@@ -742,7 +793,7 @@ export function MeetingsView({
 				onStart={async (form) => {
 					const started = await onCreateAndStart(form)
 					setCreating(false)
-					notify(`已开始录制 · ${started.title}`)
+					notify(`${t('已开始录制', 'Recording started')} · ${started.title}`)
 				}}
 			/>
 
@@ -768,17 +819,33 @@ export function MeetingsView({
 				}}
 				variant="destructive"
 				loading={deleting}
-				cancelLabel="取消"
-				confirmLabel={deleteTargets.length > 1 ? `确认删除 (${deleteTargets.length})` : '确认删除'}
+				cancelLabel={t('取消', 'Cancel')}
+				confirmLabel={
+					deleteTargets.length > 1
+						? t(`确认删除 (${deleteTargets.length})`, `Delete (${deleteTargets.length})`)
+						: t('确认删除', 'Delete')
+				}
 				title={
 					deleteTargets.length === 1
-						? `删除「${deleteTargets[0]?.title ?? ''}」？`
-						: `删除已选的 ${deleteTargets.length} 场会议？`
+						? t(
+								`删除「${deleteTargets[0]?.title ?? ''}」？`,
+								`Delete "${deleteTargets[0]?.title ?? ''}"?`,
+							)
+						: t(
+								`删除已选的 ${deleteTargets.length} 场会议？`,
+								`Delete ${deleteTargets.length} selected meetings?`,
+							)
 				}
 				description={
 					deleteTargets.some((m) => m.status === 'live' || m.status === 'paused')
-						? '将立即停止进行中的录制，并永久删除对应的 SQLite 记录及本地文件（audio/、transcript.md、workspace.md、notes.md），此操作不可恢复。'
-						: '将永久删除对应的 SQLite 索引记录及本地文件（audio/、transcript.md、workspace.md、notes.md），此操作不可恢复。'
+						? t(
+								'将立即停止进行中的录制，并永久删除对应的 SQLite 记录及本地文件（audio/、transcript.md、workspace.md、notes.md），此操作不可恢复。',
+								'This will stop active recording and permanently delete SQLite rows and local files. This cannot be undone.',
+							)
+						: t(
+								'将永久删除对应的 SQLite 索引记录及本地文件（audio/、transcript.md、workspace.md、notes.md），此操作不可恢复。',
+								'This will permanently delete SQLite records and local files. This cannot be undone.',
+							)
 				}
 				onConfirm={async () => {
 					const targets = [...deleteTargets]
@@ -795,11 +862,16 @@ export function MeetingsView({
 						setDeleteTargets([])
 						notify(
 							targets.length === 1
-								? `已删除会议「${targets[0]?.title ?? ''}」`
-								: `已删除 ${targets.length} 场会议`,
+								? t(
+										`已删除会议「${targets[0]?.title ?? ''}」`,
+										`Deleted "${targets[0]?.title ?? ''}"`,
+									)
+								: t(`已删除 ${targets.length} 场会议`, `Deleted ${targets.length} meetings`),
 						)
 					} catch (err) {
-						notify(`删除失败：${err instanceof Error ? err.message : '未知错误'}`)
+						notify(
+							`${t('删除失败：', 'Delete failed: ')}${err instanceof Error ? err.message : t('未知错误', 'Unknown error')}`,
+						)
 					} finally {
 						setDeleting(false)
 					}
@@ -838,6 +910,7 @@ export function NewMeetingModal({
 	notify?: (text: string) => void
 	onStart: (input: CreateMeetingFormInput) => Promise<void>
 }) {
+	const { locale, t } = useI18n()
 	const [title, setTitle] = useState('')
 	const [defaultTitlePreview, setDefaultTitlePreview] = useState(() => formatDefaultMeetingTitle())
 	const [scene, setScene] = useState<MeetingScene>('技术评审')
@@ -863,43 +936,49 @@ export function NewMeetingModal({
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
-			<DialogContent size="lg" closeLabel="关闭">
+			<DialogContent size="lg" closeLabel={t('关闭', 'Close')}>
 				<DialogHeader>
-					<DialogTitle>新建会议</DialogTitle>
+					<DialogTitle>{t('新建会议', 'New Meeting')}</DialogTitle>
 					<DialogDescription>
-						配置录音轨道、所属系列与会前议程；标题默认按开始时间生成并在会中自动演进。
+						{t(
+							'配置录音轨道、所属系列与会前议程；标题默认按开始时间生成并在会中自动演进。',
+							'Configure audio tracks, series, and agenda. The title auto-evolves as the meeting unfolds.',
+						)}
 					</DialogDescription>
 				</DialogHeader>
 
 				<div className="mt-basalt-layout space-y-basalt-layout">
-					<Field label="标题">
+					<Field label={t('标题', 'Title')}>
 						<Input
-							aria-label="标题"
-							placeholder={`默认 ${defaultTitlePreview} · 会中 Roso 自动更新`}
+							aria-label={t('标题', 'Title')}
+							placeholder={t(
+								`默认 ${defaultTitlePreview} · 会中 Roso 自动更新`,
+								`Default ${defaultTitlePreview} · auto-updated by Rosō`,
+							)}
 							value={title}
 							onChange={(e) => setTitle(e.target.value)}
 						/>
 					</Field>
 
 					<div className="grid gap-basalt-layout sm:grid-cols-2">
-						<Field label="场景模板">
+						<Field label={t('场景模板', 'Scene')}>
 							<Select value={scene} onValueChange={(v) => setScene(v as MeetingScene)}>
-								<SelectTrigger aria-label="场景模板">
+								<SelectTrigger aria-label={t('场景模板', 'Scene')}>
 									<SelectValue />
 								</SelectTrigger>
 								<SelectContent>
 									{MEETING_SCENES.map((s) => (
 										<SelectItem key={s} value={s}>
-											{s}
+											{getSceneLabel(s, locale)}
 										</SelectItem>
 									))}
 								</SelectContent>
 							</Select>
 						</Field>
 
-						<Field label="收音">
+						<Field label={t('收音', 'Audio')}>
 							<SegmentControl
-								aria-label="收音模式"
+								aria-label={t('收音模式', 'Audio mode')}
 								value={mode}
 								onValueChange={(v) => setMode(v as RecordingMode)}
 								options={[
@@ -912,9 +991,9 @@ export function NewMeetingModal({
 					</div>
 
 					{onCreateSeries ? (
-						<Field label="所属系列">
+						<Field label={t('所属系列', 'Series')}>
 							<SeriesPicker
-								aria-label="所属系列"
+								aria-label={t('所属系列', 'Series')}
 								value={seriesId || undefined}
 								series={series}
 								onChange={(next) => setSeriesId(next ?? '')}
@@ -924,16 +1003,16 @@ export function NewMeetingModal({
 					) : null}
 
 					{tags.length > 0 ? (
-						<Field label="标签">
+						<Field label={t('标签', 'Tags')}>
 							<TagPicker tags={tags} selectedIds={tagIds} onChange={setTagIds} />
 						</Field>
 					) : null}
 
-					<Field label="关联前序">
+					<Field label={t('关联前序', 'Follow-up')}>
 						<Combobox
-							label="关联前序会议"
-							placeholder="可选 · parentMeetingId"
-							searchPlaceholder="搜索前序会议…"
+							label={t('关联前序会议', 'Previous meeting')}
+							placeholder={t('可选 · 选择前序会议', 'Optional · link previous meeting')}
+							searchPlaceholder={t('搜索前序会议…', 'Search meetings…')}
 							clearable
 							value={parentMeetingId}
 							onValueChange={(v) => setParentMeetingId(typeof v === 'string' ? v : '')}
@@ -941,20 +1020,29 @@ export function NewMeetingModal({
 						/>
 					</Field>
 
-					<Field label="实时翻译">
+					<Field label={t('实时翻译', 'Live Translation')}>
 						<div className="flex items-center gap-basalt-space-md">
-							<Switch aria-label="实时翻译" checked={translate} onCheckedChange={setTranslate} />
+							<Switch
+								aria-label={t('实时翻译', 'Live Translation')}
+								checked={translate}
+								onCheckedChange={setTranslate}
+							/>
 							<Text size="sm" tone="muted">
-								{translate ? '远端 → 中文 · 同语种自动跳过' : '默认关闭，会中可随时开启'}
+								{translate
+									? t('远端自动翻译 · 同语种智能跳过', 'Auto-translate · skips same language')
+									: t('默认关闭，会中可随时开启', 'Off by default, toggle anytime while live')}
 							</Text>
 						</div>
 					</Field>
 
-					<Field label="议程">
+					<Field label={t('议程', 'Agenda')}>
 						<Textarea
-							aria-label="议程"
+							aria-label={t('议程', 'Agenda')}
 							rows={4}
-							placeholder="可选 · 填写会前议程或背景要点"
+							placeholder={t(
+								'可选 · 填写会前议程或背景要点',
+								'Optional · agenda or background notes',
+							)}
 							value={agenda}
 							onChange={(e) => setAgenda(e.target.value)}
 						/>
@@ -964,29 +1052,31 @@ export function NewMeetingModal({
 						{mode === 'dual' || mode === 'mic' ? (
 							<div className="flex items-center gap-basalt-space-sm text-basalt-sm text-basalt-foreground">
 								<AudioLines className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
-								<span>麦克风 · 默认输入设备</span>
-								<AudioLevelMeter active label="麦克风电平" />
+								<span>{t('麦克风 · 默认输入设备', 'Microphone · Default Input')}</span>
+								<AudioLevelMeter active label={t('麦克风电平', 'Mic level')} />
 							</div>
 						) : null}
 						{mode === 'dual' || mode === 'remote' ? (
 							<div className="flex items-center gap-basalt-space-sm text-basalt-sm text-basalt-foreground">
 								<AudioLines className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
-								<span>扬声器 · ScreenCaptureKit</span>
-								<AudioLevelMeter active label="系统音频电平" />
+								<span>{t('扬声器 · ScreenCaptureKit', 'Speaker · ScreenCaptureKit')}</span>
+								<AudioLevelMeter active label={t('系统音频电平', 'System audio level')} />
 							</div>
 						) : null}
 						<div className="flex items-center gap-basalt-space-sm pt-0.5">
 							<Badge tone={helperReachable ? 'success' : 'neutral'} dot>
-								{helperReachable ? 'macOS 音频桥已就绪' : 'Daemon 托管就绪'}
+								{helperReachable
+									? t('macOS 音频桥已就绪', 'macOS Audio Helper Ready')
+									: t('Daemon 托管就绪', 'Daemon Ready')}
 							</Badge>
 							<Code>
 								{helperReachable
 									? mode === 'dual'
-										? '16kHz Mix 双轨 PCM'
+										? '16kHz Mix PCM'
 										: mode === 'mic'
-											? '16kHz Mic 麦克风 PCM'
-											: '16kHz Speaker 扬声器 PCM'
-									: '支持回放注入与重连'}
+											? '16kHz Mic PCM'
+											: '16kHz Speaker PCM'
+									: t('支持回放注入与重连', 'Replay & auto-reconnect')}
 							</Code>
 						</div>
 					</LayerCard>
@@ -996,11 +1086,16 @@ export function NewMeetingModal({
 							<div className="flex flex-wrap items-center justify-between gap-basalt-space-sm">
 								<div className="flex items-center gap-basalt-space-sm">
 									<Badge tone={startError ? 'danger' : 'warning'} dot>
-										{startError ? '无法开始录制' : '未配置语音转录'}
+										{startError
+											? t('无法开始录制', 'Cannot Start')
+											: t('未配置语音转录', 'STT Not Configured')}
 									</Badge>
 									<Text size="sm" tone="muted">
 										{startError ??
-											'尚未配置 Gemini API Key，请先前往「设置 → 语音转录」完成配置后再开始会议。'}
+											t(
+												'尚未配置语音转录，请先前往「设置 → 语音转录」完成配置后再开始会议。',
+												'Speech-to-text is not configured yet. Open Settings → Speech-to-Text first.',
+											)}
 									</Text>
 								</div>
 								{onOpenSettings ? (
@@ -1010,7 +1105,7 @@ export function NewMeetingModal({
 										className="shrink-0 whitespace-nowrap"
 										onClick={onOpenSettings}
 									>
-										前往设置
+										{t('前往设置', 'Open Settings')}
 									</Button>
 								) : null}
 							</div>
@@ -1021,7 +1116,7 @@ export function NewMeetingModal({
 				<DialogFooter className="sm:flex-nowrap">
 					<DialogClose asChild>
 						<Button variant="outline" className="shrink-0 whitespace-nowrap">
-							取消
+							{t('取消', 'Cancel')}
 						</Button>
 					</DialogClose>
 					<Button
@@ -1030,8 +1125,10 @@ export function NewMeetingModal({
 						className="shrink-0 whitespace-nowrap"
 						onClick={() => {
 							if (!sttConfigured) {
-								const msg =
-									'尚未配置 Gemini API Key，请先前往「设置 → 语音转录」完成配置后再开始会议。'
+								const msg = t(
+									'尚未配置语音转录，请先前往「设置 → 语音转录」完成配置后再开始会议。',
+									'Speech-to-text is not configured yet. Open Settings first.',
+								)
 								setStartError(msg)
 								notify?.(msg)
 								return
@@ -1047,13 +1144,16 @@ export function NewMeetingModal({
 								agenda,
 								translationEnabled: translate,
 							}).catch((err: unknown) => {
-								const msg = err instanceof Error ? err.message : '开始录制失败，请检查语音转录配置'
+								const msg =
+									err instanceof Error
+										? err.message
+										: t('开始录制失败，请检查语音转录配置', 'Failed to start recording')
 								setStartError(msg)
 								notify?.(msg)
 							})
 						}}
 					>
-						开始录制
+						{t('开始录制', 'Start Recording')}
 					</Button>
 				</DialogFooter>
 			</DialogContent>

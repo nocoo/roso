@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { getSceneTemplate } from './sceneTemplates.ts'
+import { getSceneLabel, getSceneTemplate } from './sceneTemplates.ts'
 import { MEETING_SCENES, type WorkspaceDocument } from './types.ts'
 import {
 	formatClock,
@@ -193,11 +193,15 @@ describe('workspaceMarkdown serializers', () => {
 		assert.match(ctxMd, /是 Magpie 不是 Magpy/)
 	})
 
-	it('resolves tailored scene templates across all meeting scenes', () => {
+	it('resolves tailored scene templates across all meeting scenes in zh and en', () => {
 		for (const scene of MEETING_SCENES) {
 			const tpl = getSceneTemplate(scene)
 			assert.ok(tpl.overviewTitle.length > 0)
 			assert.ok(tpl.promptGuidance.length > 0)
+			const tplEn = getSceneTemplate(scene, 'en')
+			assert.ok(tplEn.overviewTitle.length > 0)
+			assert.ok(tplEn.promptGuidance.length > 0)
+			assert.ok(getSceneLabel(scene, 'en').length > 0)
 		}
 		assert.equal(getSceneTemplate('学习课程').showActions, false)
 		assert.equal(getSceneTemplate('学习课程').overviewTitle, '课程摘要')
@@ -206,5 +210,12 @@ describe('workspaceMarkdown serializers', () => {
 		assert.equal(getSceneTemplate('医疗问诊').actionsTitle, '用药与复查事项')
 		assert.equal(getSceneTemplate('技术评审').actionsTitle, 'Action Items')
 		assert.equal(getSceneTemplate('未知场景').overviewTitle, '全局总览')
+
+		assert.equal(getSceneLabel('技术评审', 'en'), 'Tech Review')
+		assert.equal(getSceneLabel('未知场景', 'en'), '未知场景')
+		assert.equal(getSceneTemplate('学习课程', 'en').overviewTitle, 'Course Summary')
+		assert.equal(getSceneTemplate('学习课程', 'en').showActions, false)
+		assert.equal(getSceneTemplate('医疗问诊', 'en').actionsTitle, 'Medication & Follow-up')
+		assert.equal(getSceneTemplate('未知场景', 'en').overviewTitle, 'Executive Overview')
 	})
 })

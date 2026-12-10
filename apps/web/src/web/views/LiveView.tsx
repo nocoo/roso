@@ -61,6 +61,7 @@ import {
 	useRef,
 	useState,
 } from 'react'
+import { getSceneLabel } from '../../shared/sceneTemplates.ts'
 import type {
 	AiTelemetryEntry,
 	AiTelemetryStatus,
@@ -72,6 +73,7 @@ import type {
 	TimelineNode,
 	TranscriptTurn,
 	TranslationSettings,
+	UiLocale,
 	UserAnnotation,
 	WorkspaceEntity,
 } from '../../shared/types.ts'
@@ -84,6 +86,7 @@ import {
 	useSelectionComposer,
 } from '../components/ui.tsx'
 import { WorkspaceDoc } from '../components/WorkspaceDoc.tsx'
+import { useI18n } from '../i18n.tsx'
 import {
 	type AppViewTab,
 	buildMeetingTimeline,
@@ -115,16 +118,26 @@ const LANGUAGES: Array<{
 	{ value: 'ja', label: '日本語', short: '日' },
 ]
 
-const TRANSLATION_SCOPES: Array<{ value: TranslationSettings['scope']; label: string }> = [
-	{ value: 'auto', label: '智能跳过' },
-	{ value: 'remote', label: '仅远端' },
-	{ value: 'all', label: '全部' },
+const TRANSLATION_SCOPES: Array<{
+	value: TranslationSettings['scope']
+	label: string
+	labelEn: string
+}> = [
+	{ value: 'auto', label: '智能跳过', labelEn: 'Smart Skip' },
+	{ value: 'remote', label: '仅远端', labelEn: 'Remote Only' },
+	{ value: 'all', label: '全部', labelEn: 'All' },
 ]
 
-const QUICK_PROMPTS = [
+const QUICK_PROMPTS_ZH = [
 	'当前已经达成了哪些核心结论？',
 	'还有哪些待确认的风险或行动项？',
 	'帮我梳理本场架构方案的要点',
+]
+
+const QUICK_PROMPTS_EN = [
+	'What key decisions have been reached so far?',
+	'What open risks or action items remain?',
+	'Summarize the core technical points discussed',
 ]
 
 export function LiveView({
@@ -198,6 +211,7 @@ export function LiveView({
 	onOpenView: (view: AppViewTab) => void
 	notify: (text: string) => void
 }) {
+	const { locale, t } = useI18n()
 	const [rail, setRail] = useState<'notes' | 'copilot'>('notes')
 	const [railCollapsed, setRailCollapsed] = useState(false)
 	const [confirmEnd, setConfirmEnd] = useState(false)
@@ -477,15 +491,24 @@ export function LiveView({
 	if (!meeting || !isLiveOrPaused) {
 		return (
 			<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
-				<PageHeader title="实时会议" description="双轨非侵入收音 · Daemon 后台常驻托管" />
+				<PageHeader
+					title={t('实时会议', 'Live Meeting')}
+					description={t(
+						'双轨非侵入收音 · Daemon 后台常驻托管',
+						'Dual-track capture · Background daemon managed',
+					)}
+				/>
 				<LayerCard className="flex flex-1 items-center justify-center md:min-h-0">
 					<Empty
 						icon={<Radio />}
-						title="当前没有进行中的会议"
-						description="开始一场会议后，Daemon 会在后台托管录制与转录，关掉网页也不会中断。"
+						title={t('当前没有进行中的会议', 'No active meeting')}
+						description={t(
+							'开始一场会议后，Daemon 会在后台托管录制与转录，关掉网页也不会中断。',
+							'Once started, the background daemon handles recording and transcription even if you close this tab.',
+						)}
 						action={
 							<Button icon={<Plus />} onClick={() => onOpenView('meetings')}>
-								去会议库新建
+								{t('去会议库新建', 'New Meeting')}
 							</Button>
 						}
 					/>
@@ -511,6 +534,7 @@ export function LiveView({
 		audioActive: !paused && (audioLevels.mic > 0.03 || audioLevels.remote > 0.03),
 		remoteAudioActive: !paused && audioLevels.remote > 0.03,
 		translateEnabled: translate,
+		locale,
 	})
 
 	const handleOverrideSpeaker = async (input: {
@@ -524,11 +548,19 @@ export function LiveView({
 			const res = await onOverrideSpeaker(meeting.id, input)
 			notify(
 				res.updatedCount > 0
-					? `说话人已修正为 ${res.targetSpeaker}（同步更新最近 ${res.updatedCount} 条发言）`
-					: `后续说话人已切换为 ${res.targetSpeaker}`,
+					? t(
+							`说话人已修正为 ${res.targetSpeaker}（同步更新最近 ${res.updatedCount} 条发言）`,
+							`Speaker updated to ${res.targetSpeaker} (${res.updatedCount} recent turns synced)`,
+						)
+					: t(
+							`后续说话人已切换为 ${res.targetSpeaker}`,
+							`Active speaker switched to ${res.targetSpeaker}`,
+						),
 			)
 		} catch (err) {
-			toast.danger(err instanceof Error ? err.message : '修正说话人失败')
+			toast.danger(
+				err instanceof Error ? err.message : t('修正说话人失败', 'Failed to update speaker'),
+			)
 		}
 	}
 
@@ -544,7 +576,7 @@ export function LiveView({
 			quote,
 			note,
 		})
-		notify('批注已插队提交 AI 修订')
+		notify(t('批注已插队提交 AI 修订', 'Note queued for priority AI revision'))
 	}
 
 	return (
@@ -552,9 +584,9 @@ export function LiveView({
 			<PageHeader
 				title={meeting.title}
 				description={[
-					meeting.scene,
-					meeting.parentTitle ? `关联 ${meeting.parentTitle}` : '',
-					recordingModeLabel(meeting.mode),
+					getSceneLabel(meeting.scene, locale),
+					meeting.parentTitle ? `${t('关联', 'Follow-up')} ${meeting.parentTitle}` : '',
+					recordingModeLabel(meeting.mode, locale),
 					meeting.description,
 				]
 					.filter(Boolean)
@@ -566,10 +598,10 @@ export function LiveView({
 								variant="outline"
 								icon={<PanelRightOpen />}
 								className="shrink-0 whitespace-nowrap"
-								aria-label="展开批注面板"
+								aria-label={t('展开批注面板', 'Expand notes panel')}
 								onClick={() => setRailCollapsed(false)}
 							>
-								{pendingCount > 0 ? `批注 · ${pendingCount}` : '批注'}
+								{pendingCount > 0 ? `${t('批注', 'Notes')} · ${pendingCount}` : t('批注', 'Notes')}
 							</Button>
 						) : null}
 
@@ -579,7 +611,7 @@ export function LiveView({
 							className="shrink-0 whitespace-nowrap"
 							onClick={() => void onPauseOrResume(meeting.id, meeting.status)}
 						>
-							{paused ? '继续' : '暂停'}
+							{paused ? t('继续', 'Resume') : t('暂停', 'Pause')}
 						</Button>
 						<Button
 							variant="destructive"
@@ -588,7 +620,7 @@ export function LiveView({
 							className="shrink-0 whitespace-nowrap"
 							onClick={() => setConfirmEnd(true)}
 						>
-							结束
+							{t('结束', 'End')}
 						</Button>
 					</>
 				}
@@ -620,14 +652,27 @@ export function LiveView({
 					onKeepAlive={() => {
 						if (!onKeepAlive) return
 						void onKeepAlive(meeting.id).then(
-							() => notify('已重置静音检测计时，继续录制'),
-							(err) => toast.danger(err instanceof Error ? err.message : '重置计时失败'),
+							() =>
+								notify(t('已重置静音检测计时，继续录制', 'Idle timer reset, continuing recording')),
+							(err) =>
+								toast.danger(
+									err instanceof Error ? err.message : t('重置计时失败', 'Failed to reset timer'),
+								),
 						)
 					}}
 					onEndNow={() => {
 						void onEnd(meeting.id).then(
-							() => notify('录制已结束 · 音频已封存，终版纪要与标题正在后台生成'),
-							(err) => toast.danger(err instanceof Error ? err.message : '结束录制失败'),
+							() =>
+								notify(
+									t(
+										'录制已结束 · 音频已封存，终版纪要与标题正在后台生成',
+										'Recording ended · audio sealed, generating final notes',
+									),
+								),
+							(err) =>
+								toast.danger(
+									err instanceof Error ? err.message : t('结束录制失败', 'Failed to end recording'),
+								),
 						)
 					}}
 				/>
@@ -643,9 +688,13 @@ export function LiveView({
 			>
 				<LayerCard className="md:min-h-0">
 					<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
-						<LayerCard.Title className="shrink-0">实时转录</LayerCard.Title>
+						<LayerCard.Title className="shrink-0">
+							{t('实时转录', 'Live Transcript')}
+						</LayerCard.Title>
 						{meeting.turns.length > 0 ? (
-							<Badge tone="neutral">{meeting.turns.length} 条</Badge>
+							<Badge tone="neutral">
+								{t(`${meeting.turns.length} 条`, `${meeting.turns.length}`)}
+							</Badge>
 						) : null}
 						{!followLive && meeting.turns.length > 0 ? (
 							<Button
@@ -655,7 +704,7 @@ export function LiveView({
 								className="ml-auto shrink-0 whitespace-nowrap"
 								onClick={resetToLive}
 							>
-								回到最新
+								{t('回到最新', 'Jump to Live')}
 							</Button>
 						) : null}
 					</LayerCard.Header>
@@ -690,10 +739,12 @@ export function LiveView({
 
 				<LayerCard className="md:min-h-0">
 					<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
-						<LayerCard.Title title="workspace.md · AI 单写者">Live Workspace</LayerCard.Title>
+						<LayerCard.Title title={t('实时纪要 · AI 单一写入', 'Live notes · AI single-writer')}>
+							Live Workspace
+						</LayerCard.Title>
 						{!followLive && workspaceNodes.length > 0 ? (
 							<Badge tone="info" className="ml-auto shrink-0 font-basalt-mono tabular-nums">
-								同步 · {formatDurationClock(Math.round(syncedTimeMs / 1000))}
+								{t('同步', 'Sync')} · {formatDurationClock(Math.round(syncedTimeMs / 1000))}
 							</Badge>
 						) : null}
 					</LayerCard.Header>
@@ -728,14 +779,19 @@ export function LiveView({
 				{railCollapsed ? null : (
 					<LayerCard className="md:min-h-0 lg:col-span-2 xl:col-span-1">
 						<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
-							<LayerCard.Title>{rail === 'notes' ? '批注' : 'Copilot'}</LayerCard.Title>
+							<LayerCard.Title>{rail === 'notes' ? t('批注', 'Notes') : 'Copilot'}</LayerCard.Title>
 							<div className="flex items-center gap-basalt-space-xs">
 								<SegmentControl
-									aria-label="辅助面板"
+									aria-label={t('辅助面板', 'Assistant panel')}
 									value={rail}
 									onValueChange={(value) => setRail(value as 'notes' | 'copilot')}
 									options={[
-										{ value: 'notes', label: pendingCount ? `批注 · ${pendingCount}` : '批注' },
+										{
+											value: 'notes',
+											label: pendingCount
+												? `${t('批注', 'Notes')} · ${pendingCount}`
+												: t('批注', 'Notes'),
+										},
 										{ value: 'copilot', label: 'Copilot' },
 									]}
 								/>
@@ -743,8 +799,8 @@ export function LiveView({
 									variant="ghost"
 									size="icon-sm"
 									icon={<PanelRightClose />}
-									aria-label="收起批注面板"
-									title="收起批注与 Copilot"
+									aria-label={t('收起批注面板', 'Collapse notes panel')}
+									title={t('收起批注与 Copilot', 'Collapse Notes & Copilot')}
 									onClick={() => setRailCollapsed(true)}
 								/>
 							</div>
@@ -762,7 +818,7 @@ export function LiveView({
 										{
 											scope: firstTurn ? 'transcript' : 'workspace',
 											targetId: firstTurn ? firstTurn.id : 'summary',
-											quote: firstTurn ? firstTurn.text.slice(0, 40) : '全局总览',
+											quote: firstTurn ? firstTurn.text.slice(0, 40) : t('全局总览', 'Overview'),
 										},
 										targetEl,
 									)
@@ -779,11 +835,11 @@ export function LiveView({
 										meetingId: meeting.id,
 										scope: 'workspace',
 										targetId: lastNode?.id ?? 'summary',
-										quote: 'Copilot 问答摘录',
+										quote: t('Copilot 问答摘录', 'Copilot excerpt'),
 										note: text,
 									})
 									setRail('notes')
-									notify('已交给 AI 写入时间线')
+									notify(t('已交给 AI 写入时间线', 'Sent to AI for timeline'))
 								}}
 							/>
 						)}
@@ -802,10 +858,12 @@ export function LiveView({
 			<Dialog open={confirmEnd} onOpenChange={setConfirmEnd}>
 				<DialogContent size="lg" showCloseButton={false}>
 					<DialogHeader>
-						<DialogTitle>结束这场会议？</DialogTitle>
+						<DialogTitle>{t('结束这场会议？', 'End this meeting?')}</DialogTitle>
 						<DialogDescription>
-							选择「结束并成稿」将封口双轨音频、生成终版 notes.md
-							并自动定稿会议标题；也可以选择「放弃录制」，直接丢弃本次录音与记录。
+							{t(
+								'选择「结束并成稿」将封口双轨音频、生成终版 notes.md 并自动定稿会议标题；也可以选择「放弃录制」，直接丢弃本次录音与记录。',
+								'Choose "End & Finalize" to seal audio, generate final notes.md, and refine the title—or "Discard" to delete this recording.',
+							)}
 						</DialogDescription>
 					</DialogHeader>
 					<DialogFooter className="sm:flex-nowrap">
@@ -814,7 +872,7 @@ export function LiveView({
 							className="shrink-0 whitespace-nowrap"
 							onClick={() => setConfirmEnd(false)}
 						>
-							继续开会
+							{t('继续开会', 'Keep Recording')}
 						</Button>
 						<Button
 							variant="destructive"
@@ -824,15 +882,19 @@ export function LiveView({
 								setConfirmEnd(false)
 								void onDiscard(meeting.id).then(
 									() => {
-										notify('已放弃本次录制，未保存音频与纪要')
+										notify(
+											t('已放弃本次录制，未保存音频与纪要', 'Recording discarded without saving'),
+										)
 									},
 									(err) => {
-										toast.danger(err instanceof Error ? err.message : '放弃录制失败')
+										toast.danger(
+											err instanceof Error ? err.message : t('放弃录制失败', 'Failed to discard'),
+										)
 									},
 								)
 							}}
 						>
-							放弃录制
+							{t('放弃录制', 'Discard')}
 						</Button>
 						<Button
 							className="shrink-0 whitespace-nowrap"
@@ -841,15 +903,22 @@ export function LiveView({
 								setConfirmEnd(false)
 								void onEnd(meeting.id).then(
 									() => {
-										notify('录制已结束 · 音频已封存，终版纪要与标题正在后台生成')
+										notify(
+											t(
+												'录制已结束 · 音频已封存，终版纪要与标题正在后台生成',
+												'Recording ended · audio sealed, generating final notes',
+											),
+										)
 									},
 									(err) => {
-										toast.danger(err instanceof Error ? err.message : '结束录制失败')
+										toast.danger(
+											err instanceof Error ? err.message : t('结束录制失败', 'Failed to end'),
+										)
 									},
 								)
 							}}
 						>
-							结束并成稿
+							{t('结束并成稿', 'End & Finalize')}
 						</Button>
 					</DialogFooter>
 				</DialogContent>
@@ -895,22 +964,24 @@ function agentBadgeTone(
 function telemetryStatusMeta(
 	status: AiTelemetryStatus,
 	kind: LiveStageModelChip['telemetryKind'],
+	locale: UiLocale = 'zh',
 ): { tone: 'info' | 'success' | 'warning' | 'danger' | 'neutral'; label: string } {
+	const en = locale === 'en'
 	switch (status) {
 		case 'running':
-			return { tone: 'info', label: '进行中' }
+			return { tone: 'info', label: en ? 'Running' : '进行中' }
 		case 'wait':
-			return { tone: 'warning', label: '暂不分段' }
+			return { tone: 'warning', label: en ? 'Hold' : '暂不分段' }
 		case 'split':
-			return { tone: 'success', label: '确认分段' }
+			return { tone: 'success', label: en ? 'Split' : '确认分段' }
 		case 'fallback':
 			return kind === 'audio_jev'
-				? { tone: 'danger', label: '冲突预警' }
-				: { tone: 'danger', label: '兜底分段' }
+				? { tone: 'danger', label: en ? 'Conflict' : '冲突预警' }
+				: { tone: 'danger', label: en ? 'Fallback' : '兜底分段' }
 		case 'error':
-			return { tone: 'danger', label: '异常' }
+			return { tone: 'danger', label: en ? 'Error' : '异常' }
 		default:
-			return { tone: 'success', label: '完成' }
+			return { tone: 'success', label: en ? 'Done' : '完成' }
 	}
 }
 
@@ -927,6 +998,7 @@ function AgentStatusCapsule({
 	chip: LiveStageModelChip
 	telemetry: readonly AiTelemetryEntry[]
 }) {
+	const { locale, t } = useI18n()
 	const Icon = agentCapsuleIcon(chip.key)
 	const recentEntries = useMemo(
 		() => telemetry.filter((e) => e.kind === chip.telemetryKind).slice(0, 6),
@@ -971,7 +1043,9 @@ function AgentStatusCapsule({
 
 					<div className="grid grid-cols-2 gap-basalt-space-sm">
 						<div className="roso-monitor-subcard">
-							<div className="text-[11px] text-basalt-muted-foreground">底层模型</div>
+							<div className="text-[11px] text-basalt-muted-foreground">
+								{t('底层模型', 'Model')}
+							</div>
 							<div
 								className="mt-0.5 truncate font-basalt-mono text-basalt-xs font-medium text-basalt-foreground"
 								title={chip.model}
@@ -980,7 +1054,9 @@ function AgentStatusCapsule({
 							</div>
 						</div>
 						<div className="roso-monitor-subcard">
-							<div className="text-[11px] text-basalt-muted-foreground">运行参数</div>
+							<div className="text-[11px] text-basalt-muted-foreground">
+								{t('运行参数', 'Parameters')}
+							</div>
 							<div className="mt-0.5 truncate font-basalt-mono text-basalt-xs font-medium text-basalt-foreground">
 								{chip.meta || chip.statusText}
 							</div>
@@ -991,16 +1067,19 @@ function AgentStatusCapsule({
 
 					<div className="space-y-1.5">
 						<Text size="xs" tone="muted" className="font-medium">
-							近期执行记录
+							{t('近期执行记录', 'Recent Activity')}
 						</Text>
 						{recentEntries.length === 0 ? (
 							<div className="rounded-basalt-md border border-dashed border-basalt-border/80 px-3 py-4 text-center text-basalt-xs text-basalt-muted-foreground">
-								暂无调用记录，检测到语音或周期触发后实时更新。
+								{t(
+									'暂无调用记录，检测到语音或周期触发后实时更新。',
+									'No activity yet. Updates live when speech or periodic sync runs.',
+								)}
 							</div>
 						) : (
 							<div className="max-h-48 space-y-1.5 overflow-y-auto pr-0.5">
 								{recentEntries.map((entry) => {
-									const badge = telemetryStatusMeta(entry.status, chip.telemetryKind)
+									const badge = telemetryStatusMeta(entry.status, chip.telemetryKind, locale)
 									return (
 										<div key={entry.id} className="roso-monitor-row">
 											<div className="flex items-center justify-between gap-2">
@@ -1042,6 +1121,7 @@ function IdleWarningBanner({
 	onKeepAlive: () => void
 	onEndNow: () => void
 }) {
+	const { isEn, t } = useI18n()
 	const [nowMs, setNowMs] = useState(() => Date.now())
 
 	useEffect(() => {
@@ -1058,11 +1138,22 @@ function IdleWarningBanner({
 			<div className="flex min-w-0 items-center gap-basalt-space-sm">
 				<AlertTriangle className="size-4 shrink-0 text-basalt-warning" />
 				<Text size="sm" className="min-w-0 truncate">
-					已连续 {idleMins} 分钟未检测到新转录，将于{' '}
-					<strong className="font-basalt-mono tabular-nums text-basalt-foreground">
-						{formatDurationClock(remainingSec)}
-					</strong>{' '}
-					后自动结束并成稿
+					{isEn ? (
+						<>
+							No new transcript for {idleMins} min. Auto-ending in{' '}
+							<strong className="font-basalt-mono tabular-nums text-basalt-foreground">
+								{formatDurationClock(remainingSec)}
+							</strong>
+						</>
+					) : (
+						<>
+							已连续 {idleMins} 分钟未检测到新转录，将于{' '}
+							<strong className="font-basalt-mono tabular-nums text-basalt-foreground">
+								{formatDurationClock(remainingSec)}
+							</strong>{' '}
+							后自动结束并成稿
+						</>
+					)}
 				</Text>
 			</div>
 			<div className="flex shrink-0 items-center gap-basalt-space-sm">
@@ -1072,7 +1163,7 @@ function IdleWarningBanner({
 					className="shrink-0 whitespace-nowrap"
 					onClick={onKeepAlive}
 				>
-					继续录制
+					{t('继续录制', 'Keep Recording')}
 				</Button>
 				<Button
 					size="sm"
@@ -1081,7 +1172,7 @@ function IdleWarningBanner({
 					className="shrink-0 whitespace-nowrap"
 					onClick={onEndNow}
 				>
-					立即结束
+					{t('立即结束', 'End Now')}
 				</Button>
 			</div>
 		</div>
@@ -1108,6 +1199,7 @@ function SpeakerOverridePill({
 		applyToRecentRun?: boolean
 	}) => Promise<void>
 }) {
+	const { t } = useI18n()
 	const [open, setOpen] = useState(false)
 	const [customName, setCustomName] = useState('')
 	const [applyToRecentRun, setApplyToRecentRun] = useState(true)
@@ -1151,8 +1243,11 @@ function SpeakerOverridePill({
 				<button
 					type="button"
 					data-testid="stage-speaker-trigger"
-					aria-label={`纠正说话人 · 当前 ${turn.speaker}`}
-					title={`${turn.speaker} · 点击切换或纠正当前说话人`}
+					aria-label={t(`纠正说话人 · 当前 ${turn.speaker}`, `Correct speaker · ${turn.speaker}`)}
+					title={t(
+						`${turn.speaker} · 点击切换或纠正当前说话人`,
+						`${turn.speaker} · Click to switch or correct speaker`,
+					)}
 					className={`roso-speaker roso-stage-speaker-pill roso-stage-speaker-btn ${tone} ${lingering ? 'is-lingering' : ''}`}
 				>
 					<span className="truncate">{turn.speaker}</span>
@@ -1163,9 +1258,11 @@ function SpeakerOverridePill({
 				<div className="space-y-basalt-space-md p-basalt-space-lg">
 					<div className="flex items-center justify-between gap-basalt-space-sm">
 						<Text size="sm" className="font-semibold">
-							纠正当前说话人
+							{t('纠正当前说话人', 'Correct Current Speaker')}
 						</Text>
-						<Badge tone="neutral">{turn.track === 'mic' ? '麦克风' : '远端音轨'}</Badge>
+						<Badge tone="neutral">
+							{turn.track === 'mic' ? t('麦克风', 'Mic') : t('远端音轨', 'Remote')}
+						</Badge>
 					</div>
 
 					<div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
@@ -1200,8 +1297,8 @@ function SpeakerOverridePill({
 					<div className="flex items-center gap-basalt-space-xs">
 						<Input
 							size="sm"
-							aria-label="自定义说话人"
-							placeholder="输入正确姓名，回车应用…"
+							aria-label={t('自定义说话人', 'Custom speaker')}
+							placeholder={t('输入正确姓名，回车应用…', 'Enter speaker name, press Enter…')}
 							value={customName}
 							disabled={submitting}
 							className="min-w-0 flex-1"
@@ -1220,19 +1317,19 @@ function SpeakerOverridePill({
 							className="shrink-0 whitespace-nowrap"
 							onClick={() => void applySpeaker(customName)}
 						>
-							应用
+							{t('应用', 'Apply')}
 						</Button>
 					</div>
 
 					<div className="flex items-center gap-basalt-space-sm text-basalt-xs text-basalt-muted-foreground">
 						<Checkbox
 							id={`roso-recent-run-${turn.track}`}
-							aria-label="同时修正最近连续同标签发言"
+							aria-label={t('同时修正最近连续同标签发言', 'Also update recent consecutive turns')}
 							checked={applyToRecentRun}
 							onCheckedChange={(v) => setApplyToRecentRun(Boolean(v))}
 						/>
 						<label htmlFor={`roso-recent-run-${turn.track}`} className="cursor-pointer">
-							同时修正最近连续同标签发言
+							{t('同时修正最近连续同标签发言', 'Also update recent consecutive turns')}
 						</label>
 					</div>
 				</div>
@@ -1290,6 +1387,7 @@ function LiveCaptionStage({
 		applyToRecentRun?: boolean
 	}) => Promise<void>
 }) {
+	const { isEn, t } = useI18n()
 	const viewportRef = useRef<HTMLDivElement>(null)
 	const [translationDialogOpen, setTranslationDialogOpen] = useState(false)
 	const [held, setHeld] = useState<StageHoldSnapshot | null>(null)
@@ -1390,7 +1488,7 @@ function LiveCaptionStage({
 	return (
 		<>
 			<section
-				aria-label="实时识别广播台"
+				aria-label={t('实时识别广播台', 'Live caption stage')}
 				className={`roso-live-stage ${streaming ? 'is-streaming' : ''} ${paused ? 'is-paused' : ''}`}
 			>
 				<span className="roso-stage-glow" aria-hidden="true" />
@@ -1399,7 +1497,7 @@ function LiveCaptionStage({
 					<div className="roso-stage-bar">
 						<span className={`roso-stage-rec shrink-0 ${paused ? 'paused' : ''}`}>
 							<span className="roso-rec-dot" aria-hidden="true" />
-							<span>{paused ? '已暂停' : '录制中'}</span>
+							<span>{paused ? t('已暂停', 'Paused') : t('录制中', 'Recording')}</span>
 							<span className="roso-stage-rec-sep" aria-hidden="true" />
 							<span className="font-basalt-mono tabular-nums text-basalt-foreground">
 								{formatDurationClock(liveSec)}
@@ -1415,12 +1513,15 @@ function LiveCaptionStage({
 						<button
 							type="button"
 							data-testid="translation-settings-trigger"
-							aria-label="翻译设置"
+							aria-label={t('翻译设置', 'Translation settings')}
 							aria-pressed={translation.enabled}
 							title={
 								translation.enabled
-									? `实时翻译已开启 (${activeLang?.label ?? translation.targetLang}) · 点击设置`
-									: '实时翻译已关闭 · 点击设置'
+									? t(
+											`实时翻译已开启 (${activeLang?.label ?? translation.targetLang}) · 点击设置`,
+											`Live translation on (${activeLang?.label ?? translation.targetLang}) · Click to configure`,
+										)
+									: t('实时翻译已关闭 · 点击设置', 'Live translation off · Click to configure')
 							}
 							className={`roso-translate-trigger ml-auto shrink-0 ${translation.enabled ? 'is-on' : ''}`}
 							onClick={() => setTranslationDialogOpen(true)}
@@ -1428,7 +1529,7 @@ function LiveCaptionStage({
 							<Languages className="size-3.5 shrink-0" />
 							{translation.enabled ? (
 								<span className="font-basalt-mono text-[11px] font-semibold">
-									{activeLang?.short ?? '译'}
+									{activeLang?.short ?? t('译', 'TR')}
 								</span>
 							) : null}
 						</button>
@@ -1445,7 +1546,7 @@ function LiveCaptionStage({
 										className={`roso-monitor-dot ${paused ? 'idle' : 'ok'}`}
 										aria-hidden="true"
 									/>
-									{paused ? '挂起' : '待命'}
+									{paused ? t('挂起', 'Hold') : t('待命', 'Ready')}
 								</span>
 							) : (
 								railTurns.map((turn) => (
@@ -1466,12 +1567,24 @@ function LiveCaptionStage({
 							{displayTurns.length === 0 ? (
 								<span className="roso-stage-text-body truncate text-basalt-xs text-basalt-muted-foreground">
 									{paused
-										? '已暂停 · 音频推流已挂起，继续后追加到同一 WAV'
+										? t(
+												'已暂停 · 音频推流已挂起，继续后追加到同一 WAV',
+												'Paused · Audio streaming suspended, resumes into the same recording',
+											)
 										: mode === 'remote'
-											? '正在监听系统扬声器，声音输入后实时字幕将在此流式呈现…'
+											? t(
+													'正在监听系统扬声器，声音输入后实时字幕将在此流式呈现…',
+													'Listening to system audio. Live captions will stream here…',
+												)
 											: mode === 'mic'
-												? '正在监听麦克风，开口后实时字幕将在此流式呈现…'
-												: '正在监听双轨语音，开口后实时字幕将在此流式呈现…'}
+												? t(
+														'正在监听麦克风，开口后实时字幕将在此流式呈现…',
+														'Listening to microphone. Live captions will stream here…',
+													)
+												: t(
+														'正在监听双轨语音，开口后实时字幕将在此流式呈现…',
+														'Listening to dual-track audio. Live captions will stream here…',
+													)}
 								</span>
 							) : (
 								<div
@@ -1493,28 +1606,33 @@ function LiveCaptionStage({
 			</section>
 
 			<Dialog open={translationDialogOpen} onOpenChange={setTranslationDialogOpen}>
-				<DialogContent size="sm" closeLabel="关闭">
+				<DialogContent size="sm" closeLabel={t('关闭', 'Close')}>
 					<DialogHeader>
-						<DialogTitle>实时翻译设置</DialogTitle>
+						<DialogTitle>{t('实时翻译设置', 'Live Translation')}</DialogTitle>
 						<DialogDescription>
-							开启后将对已定稿的逐字稿异步并行翻译，不阻塞实时字幕与语音识别。
+							{t(
+								'开启后将对已定稿的逐字稿异步并行翻译，不阻塞实时字幕与语音识别。',
+								'Translates committed transcript turns asynchronously without blocking live captions.',
+							)}
 						</DialogDescription>
 					</DialogHeader>
 					<div className="mt-basalt-layout space-y-basalt-layout">
-						<Field label="开启实时翻译">
+						<Field label={t('开启实时翻译', 'Enable Translation')}>
 							<div className="flex items-center justify-between gap-basalt-space-md rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/30 px-3 py-2">
 								<Text size="sm" className="font-medium">
-									{translation.enabled ? '已开启实时翻译' : '实时翻译已关闭'}
+									{translation.enabled
+										? t('已开启实时翻译', 'Live translation enabled')
+										: t('实时翻译已关闭', 'Live translation off')}
 								</Text>
 								<Switch
-									aria-label="开启实时翻译"
+									aria-label={t('开启实时翻译', 'Enable Translation')}
 									checked={translation.enabled}
 									onCheckedChange={(checked) => onUpdateTranslation({ enabled: checked })}
 								/>
 							</div>
 						</Field>
 
-						<Field label="目标语言">
+						<Field label={t('目标语言', 'Target Language')}>
 							<Select
 								value={translation.targetLang}
 								onValueChange={(v) =>
@@ -1523,7 +1641,7 @@ function LiveCaptionStage({
 									})
 								}
 							>
-								<SelectTrigger aria-label="目标语言">
+								<SelectTrigger aria-label={t('目标语言', 'Target Language')}>
 									<SelectValue />
 								</SelectTrigger>
 								<SelectContent>
@@ -1536,19 +1654,22 @@ function LiveCaptionStage({
 							</Select>
 						</Field>
 
-						<Field label="翻译范围">
+						<Field label={t('翻译范围', 'Scope')}>
 							<SegmentControl
-								aria-label="翻译范围"
+								aria-label={t('翻译范围', 'Scope')}
 								value={translation.scope}
 								onValueChange={(v) =>
 									onUpdateTranslation({ scope: v as TranslationSettings['scope'] })
 								}
-								options={TRANSLATION_SCOPES}
+								options={TRANSLATION_SCOPES.map((item) => ({
+									value: item.value,
+									label: isEn ? item.labelEn : item.label,
+								}))}
 							/>
 						</Field>
 					</div>
 					<DialogFooter>
-						<Button onClick={() => setTranslationDialogOpen(false)}>完成</Button>
+						<Button onClick={() => setTranslationDialogOpen(false)}>{t('完成', 'Done')}</Button>
 					</DialogFooter>
 				</DialogContent>
 			</Dialog>
@@ -1573,6 +1694,7 @@ function MeetingTimelineRail({
 	onScrub: (targetMs: number, dragging: boolean) => void
 	onResetLive: () => void
 }) {
+	const { t } = useI18n()
 	const trackRef = useRef<HTMLDivElement>(null)
 	const [dragging, setDragging] = useState(false)
 	const [hoverRatio, setHoverRatio] = useState<number | null>(null)
@@ -1632,11 +1754,11 @@ function MeetingTimelineRail({
 
 	return (
 		<aside
-			aria-label="会议进程时间轴"
+			aria-label={t('会议进程时间轴', 'Meeting timeline')}
 			data-testid="meeting-timeline-rail"
 			className={`roso-timeline-rail ${dragging ? 'is-dragging' : ''}`}
 		>
-			<span className="roso-rail-clock" title="会议开始">
+			<span className="roso-rail-clock" title={t('会议开始', 'Start')}>
 				00:00
 			</span>
 
@@ -1644,7 +1766,7 @@ function MeetingTimelineRail({
 				ref={trackRef}
 				role="slider"
 				tabIndex={0}
-				aria-label="拖动导航会议进程"
+				aria-label={t('拖动导航会议进程', 'Scrub meeting timeline')}
 				aria-orientation="vertical"
 				aria-valuemin={0}
 				aria-valuemax={Math.round(model.totalMs / 1000)}
@@ -1731,7 +1853,9 @@ function MeetingTimelineRail({
 										<span className="max-w-[110px] truncate">{activeBin.dominantSpeaker}</span>
 									</span>
 								) : (
-									<span className="text-[11px] text-basalt-muted-foreground">静音/间隔</span>
+									<span className="text-[11px] text-basalt-muted-foreground">
+										{t('静音/间隔', 'Silence')}
+									</span>
 								)}
 							</div>
 							{activeMarker ? (
@@ -1744,27 +1868,31 @@ function MeetingTimelineRail({
 				) : null}
 			</div>
 
-			<span className="roso-rail-clock" title="当前总时长">
+			<span className="roso-rail-clock" title={t('当前总时长', 'Total duration')}>
 				{formatDurationClock(Math.round(model.totalMs / 1000))}
 			</span>
 
 			<button
 				type="button"
 				data-testid="timeline-reset-live"
-				aria-label="重置回到最新位置"
-				title={followLive ? '已同步最新位置' : '点击重置并同步回到最新位置'}
+				aria-label={t('重置回到最新位置', 'Jump back to live')}
+				title={
+					followLive
+						? t('已同步最新位置', 'Following live')
+						: t('点击重置并同步回到最新位置', 'Click to jump back to live')
+				}
 				className={`roso-rail-live-btn ${followLive ? 'is-live' : 'is-detached'}`}
 				onClick={onResetLive}
 			>
 				{followLive ? (
 					<>
 						<span className="roso-rail-live-dot" aria-hidden="true" />
-						<span>最新</span>
+						<span>{t('最新', 'Live')}</span>
 					</>
 				) : (
 					<>
 						<ArrowDownToLine className="size-3 shrink-0" />
-						<span>最新</span>
+						<span>{t('最新', 'Live')}</span>
 					</>
 				)}
 			</button>
@@ -1795,6 +1923,7 @@ function TranscriptList({
 	onMouseUp: () => void
 	onQuickNote: (turnId: string, quote: string, el: HTMLElement) => void
 }) {
+	const { t } = useI18n()
 	const glossaryRegex = useMemo(() => {
 		const valid = glossary.map((w) => w.trim()).filter((w) => w.length >= 2)
 		if (valid.length === 0) return null
@@ -1835,8 +1964,11 @@ function TranscriptList({
 				{turns.length === 0 ? (
 					<Empty
 						icon={<Mic />}
-						title="等待音频输入"
-						description="说话后将实时呈现双轨逐字稿…"
+						title={t('等待音频输入', 'Waiting for Audio')}
+						description={t(
+							'说话后将实时呈现双轨逐字稿…',
+							'Live transcript will appear here once speech starts…',
+						)}
 						size="sm"
 					/>
 				) : null}
@@ -1860,7 +1992,7 @@ function TranscriptList({
 								<ParalinguisticBadge paralinguistics={turn.paralinguistics} />
 								{turn.overlap ? (
 									<Badge tone="warning" variant="soft">
-										重叠插话
+										{t('重叠插话', 'Overlap')}
 									</Badge>
 								) : null}
 								<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
@@ -1871,8 +2003,8 @@ function TranscriptList({
 									size="icon-sm"
 									className="roso-reveal ml-auto"
 									icon={<MessageSquarePlus />}
-									aria-label={`批注 ${turn.id}`}
-									title="写 Note"
+									aria-label={t(`批注 ${turn.id}`, `Annotate ${turn.id}`)}
+									title={t('写 Note', 'Add Note')}
 									onClick={(e) => onQuickNote(turn.id, turn.text.slice(0, 60), e.currentTarget)}
 								/>
 							</header>
@@ -1900,10 +2032,25 @@ function TranscriptList({
 	)
 }
 
-const STATUS_TEXT: Record<UserAnnotation['status'], string> = {
-	pending: '排队中',
-	revising: 'AI 修订中',
-	applied: '已应用',
+function annotationStatusLabel(status: UserAnnotation['status'], locale: UiLocale): string {
+	if (locale === 'en') {
+		switch (status) {
+			case 'pending':
+				return 'Queued'
+			case 'revising':
+				return 'Revising'
+			case 'applied':
+				return 'Applied'
+		}
+	}
+	switch (status) {
+		case 'pending':
+			return '排队中'
+		case 'revising':
+			return 'AI 修订中'
+		case 'applied':
+			return '已应用'
+	}
 }
 
 function NotesRail({
@@ -1915,6 +2062,7 @@ function NotesRail({
 	glossary: string[]
 	onTry: () => void
 }) {
+	const { locale, t } = useI18n()
 	return (
 		<>
 			<LayerCard.Body
@@ -1924,11 +2072,14 @@ function NotesRail({
 					<Empty
 						size="sm"
 						icon={<MessageSquarePlus />}
-						title="划选文字，写一句 Note"
-						description="在转录或 Workspace 中选中任意文字，或点块右上角的批注按钮。AI 会插队执行修订，你只负责阅读。"
+						title={t('划选文字，写一句 Note', 'Select text to leave a note')}
+						description={t(
+							'在转录或 Workspace 中选中任意文字，或点块右上角的批注按钮。AI 会插队执行修订，你只负责阅读。',
+							'Select any text in the transcript or Workspace, or click a block note button. AI applies revisions in priority.',
+						)}
 						action={
 							<Button size="sm" variant="outline" onClick={onTry}>
-								写第一条批注
+								{t('写第一条批注', 'Write First Note')}
 							</Button>
 						}
 					/>
@@ -1946,7 +2097,7 @@ function NotesRail({
 									}
 								>
 									{item.status === 'revising' ? <Spinner size="sm" /> : null}
-									{STATUS_TEXT[item.status]}
+									{annotationStatusLabel(item.status, locale)}
 								</Badge>
 								<Code>{item.targetId}</Code>
 							</div>
@@ -1971,7 +2122,7 @@ function NotesRail({
 				<LayerCard.Well className="flex-none">
 					<div className="flex flex-wrap items-center gap-basalt-space-xs">
 						<Text size="xs" tone="muted">
-							热词表 ({glossary.length})
+							{t(`热词表 (${glossary.length})`, `Glossary (${glossary.length})`)}
 						</Text>
 						{glossary.slice(-5).map((word) => (
 							<Badge key={word} tone="info">
@@ -1994,10 +2145,12 @@ function CopilotRail({
 	onAsk: (meetingId: string, question: string) => Promise<string>
 	onAdd: (text: string) => Promise<void>
 }) {
+	const { isEn, t } = useI18n()
 	const [messages, setMessages] = useState<CopilotMessage[]>([])
 	const [draft, setDraft] = useState('')
 	const [asking, setAsking] = useState(false)
 	const ref = useRef<HTMLDivElement>(null)
+	const quickPrompts = isEn ? QUICK_PROMPTS_EN : QUICK_PROMPTS_ZH
 
 	useEffect(() => {
 		ref.current?.scrollTo({ top: ref.current.scrollHeight })
@@ -2019,7 +2172,10 @@ function CopilotRail({
 				{
 					id: `${qId}-err`,
 					role: 'ai',
-					text: err instanceof Error ? `提问失败：${err.message}` : '提问失败',
+					text:
+						err instanceof Error
+							? t(`提问失败：${err.message}`, `Failed to ask: ${err.message}`)
+							: t('提问失败', 'Failed to ask'),
 				},
 			])
 		} finally {
@@ -2038,8 +2194,11 @@ function CopilotRail({
 						<Empty
 							size="sm"
 							icon={<Sparkles />}
-							title="会中随问随答"
-							description="只读当前 Workspace、转录与 context.md 作答，不会改动文档。需要时一键交给 AI 写入时间线。"
+							title={t('会中随问随答', 'Ask Copilot Anything')}
+							description={t(
+								'只读当前 Workspace、转录与前情作答，不会改动文档。需要时一键交给 AI 写入时间线。',
+								'Reads the current Workspace, transcript, and prior context without modifying notes. Add useful answers to the timeline with one click.',
+							)}
 						/>
 					) : (
 						messages.map((message) => (
@@ -2057,7 +2216,7 @@ function CopilotRail({
 										icon={<Plus />}
 										onClick={() => void onAdd(message.text)}
 									>
-										加入时间线
+										{t('加入时间线', 'Add to Timeline')}
 									</Button>
 								) : null}
 							</LayerCard>
@@ -2068,7 +2227,7 @@ function CopilotRail({
 
 			<LayerCard.Well className="flex-none space-y-basalt-space-sm">
 				<div className="flex flex-wrap gap-basalt-space-xs">
-					{QUICK_PROMPTS.map((prompt) => (
+					{quickPrompts.map((prompt) => (
 						<Button
 							key={prompt}
 							size="sm"
@@ -2090,8 +2249,8 @@ function CopilotRail({
 					}}
 				>
 					<Input
-						aria-label="提问"
-						placeholder="问问这场会…"
+						aria-label={t('提问', 'Ask')}
+						placeholder={t('问问这场会…', 'Ask about this meeting…')}
 						value={draft}
 						className="min-w-0 flex-1"
 						onChange={(e) => setDraft(e.target.value)}
@@ -2100,7 +2259,7 @@ function CopilotRail({
 						type="submit"
 						size="icon"
 						icon={<ArrowUp />}
-						aria-label="发送"
+						aria-label={t('发送', 'Send')}
 						loading={asking}
 						disabled={!draft.trim()}
 					/>

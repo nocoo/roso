@@ -13,6 +13,7 @@ import type {
 	SubsystemHealth,
 	TimelineNode,
 	TranscriptTurn,
+	UiLocale,
 	WorkspaceEntity,
 	WorkspaceTag,
 } from '../../shared/types.ts'
@@ -583,7 +584,10 @@ export function summarizeSystemMonitor(input: {
 	daemonError: string | null
 	telemetry: readonly AiTelemetryEntry[]
 	aiStatus: MeetingSessionState['aiStatus']
+	locale?: UiLocale
 }): SystemMonitorSummary {
+	const en = input.locale === 'en'
+	const t = (zh: string, enText: string) => (en ? enText : zh)
 	const categoryStats = Object.fromEntries(
 		TELEMETRY_KINDS.map((kind) => [kind, emptyStats()]),
 	) as Record<AiTelemetryKind, TelemetryCategoryStats>
@@ -638,25 +642,31 @@ export function summarizeSystemMonitor(input: {
 			: trActive
 				? 'ok'
 				: 'idle'
-	const trLabel = trRunning ? '翻译中' : trError ? '异常' : trActive ? '就绪' : '待命'
+	const trLabel = trRunning
+		? t('翻译中', 'Translating')
+		: trError
+			? t('异常', 'Error')
+			: trActive
+				? t('就绪', 'Ready')
+				: t('待命', 'Idle')
 
 	const jevLatest = categoryStats.jev.latest
 	const jevRunning = categoryStats.jev.running > 0
 	let jevStatus: SubsystemHealth = isMockStt ? 'idle' : 'ok'
-	let jevLabel = isMockStt ? '模拟跳过' : '待命'
+	let jevLabel = isMockStt ? t('模拟跳过', 'Mock') : t('待命', 'Idle')
 	if (jevRunning) {
 		jevStatus = 'busy'
-		jevLabel = '评估中'
+		jevLabel = t('评估中', 'Evaluating')
 	} else if (jevLatest) {
 		if (jevLatest.status === 'wait') {
 			jevStatus = 'busy'
-			jevLabel = '暂不分段'
+			jevLabel = t('暂不分段', 'Hold')
 		} else if (jevLatest.status === 'split') {
 			jevStatus = 'ok'
-			jevLabel = '已分段'
+			jevLabel = t('已分段', 'Split')
 		} else if (jevLatest.status === 'fallback') {
 			jevStatus = 'error'
-			jevLabel = '兜底分段'
+			jevLabel = t('兜底分段', 'Fallback')
 		}
 	}
 
@@ -672,7 +682,7 @@ export function summarizeSystemMonitor(input: {
 		categoryStats.audio_jev.latest?.status === 'error'
 	let audioIntelNode: SubsystemNodeSummary
 	if (!audioIntelEnabled) {
-		audioIntelNode = { status: 'idle', label: '未开启', meta: 'off' }
+		audioIntelNode = { status: 'idle', label: t('未开启', 'Off'), meta: 'off' }
 	} else if (input.audioIntelHealth?.reachable) {
 		const totalVram = Math.round(
 			(input.audioIntelHealth.diarization.vramMb || 0) +
@@ -687,13 +697,19 @@ export function summarizeSystemMonitor(input: {
 		const audioJevBusy = categoryStats.audio_jev.running > 0
 		audioIntelNode = {
 			status: diarError ? 'error' : diarRunning ? 'busy' : 'ok',
-			label: diarError ? '异常' : audioJevBusy ? '语调分析' : diarRunning ? '分离中' : '就绪',
+			label: diarError
+				? t('异常', 'Error')
+				: audioJevBusy
+					? t('语调分析', 'Tone')
+					: diarRunning
+						? t('分离中', 'Diarizing')
+						: t('就绪', 'Ready'),
 			meta: vramLabel,
 		}
 	} else if (input.audioIntelHealth) {
-		audioIntelNode = { status: 'error', label: '未连接', meta: ':57068' }
+		audioIntelNode = { status: 'error', label: t('未连接', 'Offline'), meta: ':57068' }
 	} else {
-		audioIntelNode = { status: 'idle', label: '探测中', meta: ':57068' }
+		audioIntelNode = { status: 'idle', label: t('探测中', 'Probing'), meta: ':57068' }
 	}
 	const audioIntelError = audioIntelEnabled && audioIntelNode.status === 'error'
 
@@ -711,22 +727,34 @@ export function summarizeSystemMonitor(input: {
 		subsystems: {
 			daemon: {
 				status: input.daemonError ? 'error' : 'ok',
-				label: input.daemonError ? 'Daemon 异常' : 'Daemon 运行中',
+				label: input.daemonError
+					? t('Daemon 异常', 'Daemon Error')
+					: t('Daemon 运行中', 'Daemon Online'),
 				meta: 'SQLite',
 			},
 			helper: {
 				status: input.helperReachable ? 'ok' : 'idle',
-				label: input.helperReachable ? '已连接' : '待命',
+				label: input.helperReachable ? t('已连接', 'Connected') : t('待命', 'Standby'),
 				meta: ':47068',
 			},
 			stt: {
 				status: sttError || !sttReady ? 'error' : sttRunning || activeSessions > 0 ? 'busy' : 'ok',
-				label: sttError ? '流异常' : !sttReady ? '未配置' : activeSessions > 0 ? '流式' : '就绪',
+				label: sttError
+					? t('流异常', 'Stream Err')
+					: !sttReady
+						? t('未配置', 'Unset')
+						: activeSessions > 0
+							? t('流式', 'Live')
+							: t('就绪', 'Ready'),
 				meta: isMockStt ? 'Mock' : isMaiStt ? 'MAI' : 'Gemini',
 			},
 			llm: {
 				status: llmRunning ? 'busy' : llmError ? 'error' : 'ok',
-				label: llmRunning ? '运行中' : llmError ? '异常' : '就绪',
+				label: llmRunning
+					? t('运行中', 'Running')
+					: llmError
+						? t('异常', 'Error')
+						: t('就绪', 'Ready'),
 				meta: shortModel,
 			},
 			translation: {
@@ -790,7 +818,10 @@ export function deriveLiveStageModels(input: {
 	audioActive: boolean
 	remoteAudioActive?: boolean
 	translateEnabled: boolean
+	locale?: UiLocale
 }): LiveStageModelsSummary {
+	const en = input.locale === 'en'
+	const t = (zh: string, enText: string) => (en ? enText : zh)
 	let latestStt: AiTelemetryEntry | undefined
 	let latestDiarization: AiTelemetryEntry | undefined
 	let latestAudioJev: AiTelemetryEntry | undefined
@@ -826,16 +857,16 @@ export function deriveLiveStageModels(input: {
 				'mai-transcribe-2-streaming'
 			: input.settings?.stt.streamingModel || latestStt?.model || 'gemini-3.5-transcribe-live'
 	let sttState: LiveStageModelState = 'ok'
-	let sttStatusText = '监听中'
+	let sttStatusText = t('监听中', 'Listening')
 	if (input.paused) {
 		sttState = 'idle'
-		sttStatusText = '已暂停'
+		sttStatusText = t('已暂停', 'Paused')
 	} else if (latestStt?.status === 'error') {
 		sttState = 'error'
-		sttStatusText = '流异常'
+		sttStatusText = t('流异常', 'Stream Error')
 	} else if (latestStt?.status === 'running' || input.interimActive || input.audioActive) {
 		sttState = 'busy'
-		sttStatusText = '实时识别中'
+		sttStatusText = t('实时识别中', 'Transcribing')
 	}
 
 	const audioIntelOn = Boolean(
@@ -850,32 +881,36 @@ export function deriveLiveStageModels(input: {
 			'Nemotron-3-Diarization-8bit'
 		const diarModel = rawDiarModel.split('/').pop() || rawDiarModel
 		let diarState: LiveStageModelState = 'ok'
-		let diarStatusText = '就绪'
-		let diarDetail = latestDiarization?.label || '本地声纹说话人分离'
+		let diarStatusText = t('就绪', 'Ready')
+		let diarDetail =
+			latestDiarization?.label || t('本地声纹说话人分离', 'Local speaker diarization')
 		if (input.paused) {
 			diarState = 'idle'
-			diarStatusText = '已暂停'
-			diarDetail = '音频推流已挂起'
+			diarStatusText = t('已暂停', 'Paused')
+			diarDetail = t('音频推流已挂起', 'Audio stream suspended')
 		} else if (
 			(input.audioIntelHealth && !input.audioIntelHealth.reachable) ||
 			latestDiarization?.status === 'error'
 		) {
 			diarState = 'error'
-			diarStatusText = '异常'
-			diarDetail = latestDiarization?.label || input.audioIntelHealth?.error || 'Sidecar 未连接'
+			diarStatusText = t('异常', 'Error')
+			diarDetail =
+				latestDiarization?.label ||
+				input.audioIntelHealth?.error ||
+				t('Sidecar 未连接', 'Sidecar offline')
 		} else if (
 			latestDiarization?.status === 'running' ||
 			(input.remoteAudioActive ?? input.audioActive)
 		) {
 			diarState = 'busy'
-			diarStatusText = '声纹追踪中'
+			diarStatusText = t('声纹追踪中', 'Tracking')
 		}
 		const diarVram = input.audioIntelHealth?.diarization.vramMb
 		diarizationChip = {
 			key: 'diarization',
 			telemetryKind: 'diarization',
-			label: '声纹',
-			title: '说话人分离 Agent',
+			label: t('声纹', 'Diar'),
+			title: t('说话人分离 Agent', 'Speaker Diarization Agent'),
 			model: diarModel,
 			state: diarState,
 			statusText: diarStatusText,
@@ -897,32 +932,37 @@ export function deriveLiveStageModels(input: {
 			'Qwen-Audio-3.1-Jev-MLX-4bit'
 		const jevAudioModel = rawJevAudioModel.split('/').pop() || rawJevAudioModel
 		let audioJevState: LiveStageModelState = 'ok'
-		let audioJevStatus = input.audioIntelHealth?.audioJev.loaded ? '热态就绪' : '按需待命'
-		let audioJevDetail = latestAudioJev?.detail || latestAudioJev?.label || '逐句分析情绪与冲突倾向'
+		let audioJevStatus = input.audioIntelHealth?.audioJev.loaded
+			? t('热态就绪', 'Warm')
+			: t('按需待命', 'On Demand')
+		let audioJevDetail =
+			latestAudioJev?.detail ||
+			latestAudioJev?.label ||
+			t('逐句分析情绪与冲突倾向', 'Per-turn emotion & tone analysis')
 		if (input.paused) {
 			audioJevState = 'idle'
-			audioJevStatus = '已暂停'
+			audioJevStatus = t('已暂停', 'Paused')
 		} else if (
 			(input.audioIntelHealth &&
 				(!input.audioIntelHealth.reachable || !input.audioIntelHealth.audioJev.ready)) ||
 			latestAudioJev?.status === 'error'
 		) {
 			audioJevState = 'error'
-			audioJevStatus = '未就绪'
-			audioJevDetail = latestAudioJev?.detail || 'Audio-Jev 不可用'
+			audioJevStatus = t('未就绪', 'Offline')
+			audioJevDetail = latestAudioJev?.detail || t('Audio-Jev 不可用', 'Audio-Jev unavailable')
 		} else if (latestAudioJev?.status === 'running') {
 			audioJevState = 'busy'
-			audioJevStatus = '分析中'
+			audioJevStatus = t('分析中', 'Analyzing')
 		} else if (latestAudioJev?.status === 'fallback') {
 			audioJevState = 'wait'
-			audioJevStatus = '冲突预警'
+			audioJevStatus = t('冲突预警', 'Tension')
 		}
 		const jevVram = input.audioIntelHealth?.audioJev.vramMb ?? 0
 		audioJevChip = {
 			key: 'audio_jev',
 			telemetryKind: 'audio_jev',
-			label: '语调',
-			title: 'Audio-Jev 情绪分析 Agent',
+			label: t('语调', 'Tone'),
+			title: t('Audio-Jev 情绪分析 Agent', 'Audio-Jev Tone Agent'),
 			model: jevAudioModel,
 			state: audioJevState,
 			statusText: audioJevStatus,
@@ -931,36 +971,38 @@ export function deriveLiveStageModels(input: {
 				jevVram >= 1024
 					? `${(jevVram / 1024).toFixed(1)} GB VRAM`
 					: input.audioIntelHealth?.audioJev.loaded
-						? '已加载'
-						: `档位 ${input.settings.audioIntel.profile}`,
+						? t('已加载', 'Loaded')
+						: `${t('档位', 'Profile')} ${input.settings.audioIntel.profile}`,
 		}
 	}
 
 	const jevModel =
 		latestJev?.model || input.settings?.stt.segmentationModel || 'typesafe/jev-latest'
 	let jevState: LiveStageModelState = 'idle'
-	let jevStatusText = isMockStt ? '模拟模式' : '待命'
-	let jevDetail = isMockStt ? '本地模拟分段' : '句末确认后评估语义分段'
+	let jevStatusText = isMockStt ? t('模拟模式', 'Mock') : t('待命', 'Standby')
+	let jevDetail = isMockStt
+		? t('本地模拟分段', 'Local mock segmentation')
+		: t('句末确认后评估语义分段', 'Semantic boundary evaluation')
 	if (input.paused) {
 		jevState = 'idle'
-		jevStatusText = '已暂停'
+		jevStatusText = t('已暂停', 'Paused')
 	} else if (latestJev) {
 		if (latestJev.status === 'running') {
 			jevState = 'busy'
-			jevStatusText = '评估中'
-			jevDetail = latestJev.label || '评估句末分段…'
+			jevStatusText = t('评估中', 'Evaluating')
+			jevDetail = latestJev.label || t('评估句末分段…', 'Evaluating boundary…')
 		} else if (latestJev.status === 'wait') {
 			jevState = 'wait'
-			jevStatusText = '暂不分段'
-			jevDetail = latestJev.detail || latestJev.label || '等待更多上下文'
+			jevStatusText = t('暂不分段', 'Hold')
+			jevDetail = latestJev.detail || latestJev.label || t('等待更多上下文', 'Waiting for context')
 		} else if (latestJev.status === 'split' || latestJev.status === 'ok') {
 			jevState = 'ok'
-			jevStatusText = '已分段'
-			jevDetail = latestJev.detail || latestJev.label || '确认分段'
+			jevStatusText = t('已分段', 'Split')
+			jevDetail = latestJev.detail || latestJev.label || t('确认分段', 'Confirmed split')
 		} else if (latestJev.status === 'fallback' || latestJev.status === 'error') {
 			jevState = 'error'
-			jevStatusText = '兜底分段'
-			jevDetail = latestJev.detail || latestJev.label || '兜底切分'
+			jevStatusText = t('兜底分段', 'Fallback')
+			jevDetail = latestJev.detail || latestJev.label || t('兜底切分', 'Fallback split')
 		}
 	}
 
@@ -968,48 +1010,49 @@ export function deriveLiveStageModels(input: {
 	const wsBusy = Boolean(input.aiStatus?.busy || latestWorkspace?.status === 'running')
 	const wsError = latestWorkspace?.status === 'error'
 	let wsState: LiveStageModelState = 'ok'
-	let wsStatusText = input.aiStatus?.label || '监听中'
+	let wsStatusText = input.aiStatus?.label || t('监听中', 'Listening')
 	if (input.paused) {
 		wsState = 'idle'
-		wsStatusText = '已暂停整理'
+		wsStatusText = t('已暂停整理', 'Paused')
 	} else if (wsBusy) {
 		wsState = 'busy'
-		wsStatusText = input.aiStatus?.label || '整理中…'
+		wsStatusText = en ? 'Organizing…' : input.aiStatus?.label || '整理中…'
 	} else if (wsError) {
 		wsState = 'error'
-		wsStatusText = '整理异常'
+		wsStatusText = t('整理异常', 'Error')
 	} else if (input.aiStatus && input.aiStatus.countdown > 0) {
-		wsStatusText = `监听中 · ${input.aiStatus.countdown}s`
+		wsStatusText = `${t('监听中', 'Listening')} · ${input.aiStatus.countdown}s`
 	}
 
 	const translationModel =
 		latestTranslation?.model || input.settings?.translationLlm.model || 'group/coding'
 	let translationState: LiveStageModelState = 'idle'
-	let translationStatusText = '已关闭'
+	let translationStatusText = t('已关闭', 'Off')
 	if (!input.translateEnabled || input.paused) {
 		translationState = 'idle'
-		translationStatusText = input.paused ? '已暂停' : '已关闭'
+		translationStatusText = input.paused ? t('已暂停', 'Paused') : t('已关闭', 'Off')
 	} else if (latestTranslation?.status === 'running') {
 		translationState = 'busy'
-		translationStatusText = '翻译中'
+		translationStatusText = t('翻译中', 'Translating')
 	} else if (latestTranslation?.status === 'error') {
 		translationState = 'error'
-		translationStatusText = '翻译异常'
+		translationStatusText = t('翻译异常', 'Error')
 	} else {
 		translationState = 'ok'
-		translationStatusText = '就绪'
+		translationStatusText = t('就绪', 'Ready')
 	}
 
 	return {
 		stt: {
 			key: 'stt',
 			telemetryKind: 'stt',
-			label: '转录',
-			title: '流式语音转录 Agent',
+			label: t('转录', 'STT'),
+			title: t('流式语音转录 Agent', 'Streaming STT Agent'),
 			model: sttModel,
 			state: sttState,
 			statusText: sttStatusText,
-			detail: latestStt?.detail || latestStt?.label || '实时流式语音识别',
+			detail:
+				latestStt?.detail || latestStt?.label || t('实时流式语音识别', 'Live speech recognition'),
 			meta: isMockStt ? 'Mock' : isMaiStt ? 'Entra ID · 16kHz' : '16kHz PCM',
 		},
 		...(diarizationChip ? { diarization: diarizationChip } : {}),
@@ -1017,38 +1060,47 @@ export function deriveLiveStageModels(input: {
 		jev: {
 			key: 'jev',
 			telemetryKind: 'jev',
-			label: '分段',
-			title: 'Jev 语义分段 Agent',
+			label: t('分段', 'Split'),
+			title: t('Jev 语义分段 Agent', 'Jev Segmentation Agent'),
 			model: jevModel,
 			state: jevState,
 			statusText: jevStatusText,
 			detail: jevDetail,
-			meta: '句号确认 + 语义兜底',
+			meta: t('句号确认 + 语义兜底', 'Period settle + semantic gate'),
 		},
 		workspace: {
 			key: 'workspace',
 			telemetryKind: 'workspace',
-			label: '整理',
-			title: 'Rosō Live Workspace Agent',
+			label: t('整理', 'Sync'),
+			title: t('Rosō Live Workspace Agent', 'Rosō Live Workspace Agent'),
 			model: llmModel,
 			state: wsState,
 			statusText: wsStatusText,
-			detail: latestWorkspace?.detail || latestWorkspace?.label || '周期性增量梳理与结构化',
+			detail:
+				latestWorkspace?.detail ||
+				latestWorkspace?.label ||
+				t('周期性增量梳理与结构化', 'Periodic incremental organization'),
 			meta:
 				input.aiStatus && !input.paused && input.aiStatus.countdown > 0
-					? `距下轮整理 ${input.aiStatus.countdown}s`
-					: 'AI 单写者',
+					? t(
+							`距下轮整理 ${input.aiStatus.countdown}s`,
+							`Next sync in ${input.aiStatus.countdown}s`,
+						)
+					: t('AI 单写者', 'AI Single-Writer'),
 		},
 		translation: {
 			key: 'translation',
 			telemetryKind: 'translation',
-			label: '翻译',
-			title: '并行实时翻译 Agent',
+			label: t('翻译', 'Trans'),
+			title: t('并行实时翻译 Agent', 'Parallel Translation Agent'),
 			model: translationModel,
 			state: translationState,
 			statusText: translationStatusText,
-			detail: latestTranslation?.detail || latestTranslation?.label || '定稿句异步并行翻译',
-			meta: input.translateEnabled ? '并行队列' : '待命',
+			detail:
+				latestTranslation?.detail ||
+				latestTranslation?.label ||
+				t('定稿句异步并行翻译', 'Async parallel turn translation'),
+			meta: input.translateEnabled ? t('并行队列', 'Parallel queue') : t('待命', 'Standby'),
 		},
 	}
 }

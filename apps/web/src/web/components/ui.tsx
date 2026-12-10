@@ -25,8 +25,10 @@ import type {
 	RecordingMode,
 	TurnEmotion,
 	TurnParalinguistics,
+	UiLocale,
 	WorkspaceTag,
 } from '../../shared/types.ts'
+import { useI18n } from '../i18n.tsx'
 
 const NONE_SERIES = '__none__'
 
@@ -36,7 +38,7 @@ export function SeriesPicker({
 	onChange,
 	onCreateSeries,
 	size = 'md',
-	'aria-label': ariaLabel = '所属系列',
+	'aria-label': ariaLabel,
 }: {
 	value?: string
 	series: readonly MeetingSeries[]
@@ -45,6 +47,8 @@ export function SeriesPicker({
 	size?: 'sm' | 'md'
 	'aria-label'?: string
 }) {
+	const { t } = useI18n()
+	const resolvedAriaLabel = ariaLabel ?? t('所属系列', 'Series')
 	const [creating, setCreating] = useState(false)
 	const [draft, setDraft] = useState('')
 	const [submitting, setSubmitting] = useState(false)
@@ -69,8 +73,8 @@ export function SeriesPicker({
 			<div className="flex min-w-0 flex-1 items-center gap-basalt-space-sm">
 				<Input
 					size={size}
-					aria-label="新系列名称"
-					placeholder="输入系列名称，回车创建并关联"
+					aria-label={t('新系列名称', 'New series name')}
+					placeholder={t('输入系列名称，回车创建并关联', 'Series name, press Enter to create')}
 					value={draft}
 					className="min-w-0 flex-1"
 					onChange={(event) => setDraft(event.target.value)}
@@ -87,7 +91,7 @@ export function SeriesPicker({
 				<Button
 					size={iconSize}
 					icon={<Check />}
-					aria-label="确认创建系列"
+					aria-label={t('确认创建系列', 'Confirm create series')}
 					loading={submitting}
 					disabled={!draft.trim()}
 					onClick={() => void handleCreate()}
@@ -96,7 +100,7 @@ export function SeriesPicker({
 					size={iconSize}
 					variant="outline"
 					icon={<X />}
-					aria-label="取消新建系列"
+					aria-label={t('取消新建系列', 'Cancel create series')}
 					onClick={() => {
 						setCreating(false)
 						setDraft('')
@@ -114,13 +118,13 @@ export function SeriesPicker({
 			>
 				<SelectTrigger
 					size={size}
-					aria-label={ariaLabel}
+					aria-label={resolvedAriaLabel}
 					className="min-w-32 flex-1 overflow-hidden [&>span]:truncate"
 				>
-					<SelectValue placeholder="未归属系列" />
+					<SelectValue placeholder={t('未归属系列', 'No series')} />
 				</SelectTrigger>
 				<SelectContent>
-					<SelectItem value={NONE_SERIES}>未归属系列</SelectItem>
+					<SelectItem value={NONE_SERIES}>{t('未归属系列', 'No series')}</SelectItem>
 					{series.map((s) => (
 						<SelectItem key={s.id} value={s.id}>
 							{s.name}
@@ -133,10 +137,10 @@ export function SeriesPicker({
 				variant="outline"
 				className="shrink-0 whitespace-nowrap"
 				icon={<Plus />}
-				aria-label="新建系列"
+				aria-label={t('新建系列', 'New series')}
 				onClick={() => setCreating(true)}
 			>
-				新建系列
+				{t('新建系列', 'New Series')}
 			</Button>
 		</div>
 	)
@@ -146,17 +150,20 @@ export function TagPicker({
 	tags,
 	selectedIds,
 	onChange,
-	emptyHint = '暂无标签 · 前往左侧「标签管理」新建',
+	emptyHint,
 }: {
 	tags: readonly WorkspaceTag[]
 	selectedIds: readonly string[]
 	onChange: (nextIds: string[]) => void
 	emptyHint?: string
 }) {
+	const { t } = useI18n()
+	const resolvedEmpty =
+		emptyHint ?? t('暂无标签 · 前往左侧「标签管理」新建', 'No tags yet · create in Tags view')
 	if (tags.length === 0) {
 		return (
 			<Text tone="muted" size="sm">
-				{emptyHint}
+				{resolvedEmpty}
 			</Text>
 		)
 	}
@@ -241,7 +248,12 @@ export function recordingModeShortLabel(mode: RecordingMode): string {
 	return 'Speaker'
 }
 
-export function recordingModeLabel(mode: RecordingMode): string {
+export function recordingModeLabel(mode: RecordingMode, locale: UiLocale = 'zh'): string {
+	if (locale === 'en') {
+		if (mode === 'dual') return 'Mix Dual'
+		if (mode === 'mic') return 'Mic Only'
+		return 'Speaker Only'
+	}
 	if (mode === 'dual') return 'Mix 双轨'
 	if (mode === 'mic') return 'Mic 麦克风'
 	return 'Speaker 扬声器'
@@ -249,12 +261,12 @@ export function recordingModeLabel(mode: RecordingMode): string {
 
 const EMOTION_BADGE_META: Record<
 	TurnEmotion,
-	{ label: string; tone: 'neutral' | 'success' | 'warning' | 'danger' }
+	{ label: string; labelEn: string; tone: 'neutral' | 'success' | 'warning' | 'danger' }
 > = {
-	calm: { label: '平静', tone: 'neutral' },
-	happy: { label: '愉悦', tone: 'success' },
-	anxious: { label: '紧张', tone: 'warning' },
-	angry: { label: '急躁', tone: 'danger' },
+	calm: { label: '平静', labelEn: 'Calm', tone: 'neutral' },
+	happy: { label: '愉悦', labelEn: 'Upbeat', tone: 'success' },
+	anxious: { label: '紧张', labelEn: 'Tense', tone: 'warning' },
+	angry: { label: '急躁', labelEn: 'Heated', tone: 'danger' },
 }
 
 export function ParalinguisticBadge({
@@ -262,21 +274,19 @@ export function ParalinguisticBadge({
 }: {
 	paralinguistics?: TurnParalinguistics
 }) {
+	const { locale, t } = useI18n()
 	if (!paralinguistics) return null
 	const base = EMOTION_BADGE_META[paralinguistics.emotion] ?? EMOTION_BADGE_META.calm
+	const baseLabel = locale === 'en' ? base.labelEn : base.label
 	const isConflict = paralinguistics.conflictScore >= 0.65
 	const tone = isConflict ? 'danger' : base.tone
-	const label = isConflict
-		? paralinguistics.emotion === 'angry'
-			? '急躁 · 冲突'
-			: `${base.label} · 冲突`
-		: base.label
+	const label = isConflict ? `${baseLabel} · ${t('冲突', 'Conflict')}` : baseLabel
 	const confPct = Math.round(paralinguistics.emotionConfidence * 100)
 	const conflictPct = Math.round(paralinguistics.conflictScore * 100)
 	const tip = [
-		`情绪：${base.label} (${confPct}%)`,
-		`冲突倾向：${conflictPct}%`,
-		paralinguistics.language ? `语种：${paralinguistics.language}` : null,
+		`${t('情绪', 'Emotion')}: ${baseLabel} (${confPct}%)`,
+		`${t('冲突倾向', 'Tension')}: ${conflictPct}%`,
+		paralinguistics.language ? `${t('语种', 'Lang')}: ${paralinguistics.language}` : null,
 	]
 		.filter(Boolean)
 		.join(' · ')
@@ -328,10 +338,15 @@ export interface ComposerTarget {
 }
 
 const ENTITY_QUICK_INTENTS = [
-	{ label: '改名', prefix: '改名为 ' },
-	{ label: '关联说话人', prefix: '关联为远端-1，' },
-	{ label: '补充角色', prefix: '负责 ' },
-	{ label: '合并别名', prefix: '合并为 ' },
+	{ label: '改名', labelEn: 'Rename', prefix: '改名为 ', prefixEn: 'Rename to ' },
+	{
+		label: '关联说话人',
+		labelEn: 'Link speaker',
+		prefix: '关联为远端-1，',
+		prefixEn: 'Link to 远端-1, ',
+	},
+	{ label: '补充角色', labelEn: 'Add role', prefix: '负责 ', prefixEn: 'Role: ' },
+	{ label: '合并别名', labelEn: 'Merge alias', prefix: '合并为 ', prefixEn: 'Merge into ' },
 ]
 
 export function NoteComposer({
@@ -343,14 +358,18 @@ export function NoteComposer({
 	onSubmit: (note: string) => void
 	onCancel: () => void
 }) {
+	const { locale, t } = useI18n()
 	const [note, setNote] = useState('')
 	const ref = useRef<HTMLDivElement>(null)
 	const isEntityTarget = target.targetId === 'entities' || target.targetId.startsWith('ent-')
 	const placeholder = isEntityTarget
-		? '例如：改名为刘伟，关联为远端-1，负责 OMTS'
+		? t(
+				'例如：改名为刘伟，关联为远端-1，负责 OMTS',
+				'e.g. Rename to Alex, link to 远端-1, owns backend',
+			)
 		: target.scope === 'transcript'
-			? '例如：这里是 Magpie 不是 Magpy'
-			: '例如：根据这几点补一张流程图'
+			? t('例如：这里是 Magpie 不是 Magpy', 'e.g. Replace Magpy with Magpie')
+			: t('例如：根据这几点补一张流程图', 'e.g. Add a sequence diagram for these steps')
 
 	useEffect(() => {
 		ref.current?.querySelector('input')?.focus()
@@ -373,13 +392,15 @@ export function NoteComposer({
 			>
 				<div className="flex items-center justify-between gap-basalt-space-md">
 					<Text size="sm" bold>
-						{isEntityTarget ? '批注名称 · AI 联动修正全文' : '写 Note · AI 修改'}
+						{isEntityTarget
+							? t('批注名称 · AI 联动修正全文', 'Annotate Entity · Global AI Sync')
+							: t('写 Note · AI 修改', 'Write Note · AI Revision')}
 					</Text>
 					<Button
 						variant="ghost"
 						size="icon-sm"
 						icon={<X />}
-						aria-label="取消"
+						aria-label={t('取消', 'Cancel')}
 						onClick={onCancel}
 					/>
 				</div>
@@ -396,13 +417,13 @@ export function NoteComposer({
 								variant="outline"
 								className="whitespace-nowrap"
 								onClick={() => {
-									setNote((prev) =>
-										prev.trim() ? `${prev.trim()}，${intent.prefix}` : intent.prefix,
-									)
+									const pref = locale === 'en' ? intent.prefixEn : intent.prefix
+									const sep = locale === 'en' ? ', ' : '，'
+									setNote((prev) => (prev.trim() ? `${prev.trim()}${sep}${pref}` : pref))
 									ref.current?.querySelector('input')?.focus()
 								}}
 							>
-								{intent.label}
+								{locale === 'en' ? intent.labelEn : intent.label}
 							</Button>
 						))}
 					</div>
@@ -415,7 +436,7 @@ export function NoteComposer({
 					}}
 				>
 					<Input
-						aria-label="批注"
+						aria-label={t('批注', 'Note')}
 						placeholder={placeholder}
 						value={note}
 						className="min-w-0 flex-1"
@@ -424,7 +445,7 @@ export function NoteComposer({
 					<Button
 						size="icon"
 						icon={<ArrowUp />}
-						aria-label="提交批注"
+						aria-label={t('提交批注', 'Submit note')}
 						type="submit"
 						disabled={!note.trim()}
 					/>

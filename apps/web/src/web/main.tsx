@@ -3,6 +3,7 @@ import { LinkProvider, ThemeProvider, Toaster, TooltipProvider } from '@nocoo/ba
 import { AccentProvider } from '@nocoo/basalt/providers/accent'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
+import { I18nProvider } from './i18n.tsx'
 import { App } from './views/App.tsx'
 
 const rootEl = document.getElementById('root')
@@ -14,12 +15,14 @@ if (rootEl) {
 					defaultAccent="primary"
 					paletteOverrides={{ primary: { light: '252 78% 64%', dark: '252 88% 74%' } }}
 				>
-					<LinkProvider>
-						<TooltipProvider>
-							<App />
-							<Toaster />
-						</TooltipProvider>
-					</LinkProvider>
+					<I18nProvider>
+						<LinkProvider>
+							<TooltipProvider>
+								<App />
+								<Toaster />
+							</TooltipProvider>
+						</LinkProvider>
+					</I18nProvider>
 				</AccentProvider>
 			</ThemeProvider>
 		</StrictMode>,

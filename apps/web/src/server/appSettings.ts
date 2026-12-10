@@ -8,6 +8,7 @@ import type {
 	PublicAppSettings,
 	SttApiKeySource,
 	SttProviderType,
+	UiLocale,
 } from '../shared/types.ts'
 import { DEFAULT_SEGMENTATION_MODEL } from './providers.ts'
 
@@ -28,6 +29,10 @@ function normalizeSttProvider(raw: unknown, fallback: SttProviderType): SttProvi
 	return typeof raw === 'string' && VALID_STT_PROVIDERS.has(raw as SttProviderType)
 		? (raw as SttProviderType)
 		: fallback
+}
+
+function normalizeUiLocale(raw: unknown, fallback: UiLocale = 'zh'): UiLocale {
+	return raw === 'en' ? 'en' : raw === 'zh' ? 'zh' : fallback
 }
 
 const VALID_AUDIO_INTEL_PROFILES = new Set<AudioIntelProfile>([
@@ -114,6 +119,7 @@ export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSet
 	return {
 		workspaceRootDir: resolve(workspaceRootDir.replace(/^~(?=$|\/)/, homedir())),
 		theme: 'light',
+		locale: normalizeUiLocale(env.ROSO_UI_LOCALE?.trim(), 'zh'),
 		llm: {
 			baseUrl: magpieBaseUrl,
 			model: env.MAGPIE_MODEL?.trim() || 'group/workflow',
@@ -164,6 +170,7 @@ export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSet
 export interface UpdateAppSettingsInput {
 	workspaceRootDir?: string
 	theme?: 'light' | 'dark'
+	locale?: UiLocale
 	llm?: Partial<AppSettings['llm']>
 	translationLlm?: Partial<AppSettings['translationLlm']>
 	stt?: Partial<AppSettings['stt']>
@@ -217,6 +224,7 @@ export class AppSettingsStore {
 			this.current = {
 				...defaults,
 				...saved,
+				locale: normalizeUiLocale(saved.locale, defaults.locale),
 				llm: { ...defaults.llm, ...saved.llm },
 				translationLlm: { ...defaults.translationLlm, ...saved.translationLlm },
 				stt: {
@@ -289,6 +297,7 @@ export class AppSettingsStore {
 		return {
 			workspaceRootDir: this.current.workspaceRootDir,
 			theme: this.current.theme,
+			locale: this.current.locale,
 			llm: {
 				baseUrl: this.current.llm.baseUrl,
 				model: this.current.llm.model,
@@ -330,6 +339,10 @@ export class AppSettingsStore {
 			...this.current,
 			workspaceRootDir: nextRoot,
 			theme: patch.theme ?? this.current.theme,
+			locale:
+				patch.locale !== undefined
+					? normalizeUiLocale(patch.locale, this.current.locale)
+					: this.current.locale,
 			llm: {
 				...this.current.llm,
 				...patch.llm,

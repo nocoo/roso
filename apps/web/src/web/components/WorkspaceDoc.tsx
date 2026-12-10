@@ -17,6 +17,7 @@ import type {
 	WorkspaceEntity,
 	WorkspaceEntityKind,
 } from '../../shared/types.ts'
+import { useI18n } from '../i18n.tsx'
 import { parseTimelineNodeStartMs } from '../viewmodels/sessionState.ts'
 
 export type NoteHandler = (targetId: string, quote: string, element: HTMLElement) => void
@@ -30,13 +31,15 @@ function NoteButton({
 	quote: string
 	onNote: NoteHandler
 }) {
+	const { t } = useI18n()
+	const label = t('写 Note', 'Add note')
 	return (
 		<Button
 			variant="ghost"
 			size="icon-sm"
 			icon={<MessageSquarePlus />}
-			aria-label="写 Note"
-			title="写 Note"
+			aria-label={label}
+			title={label}
 			onClick={(event) => onNote(targetId, quote, event.currentTarget)}
 		/>
 	)
@@ -147,7 +150,7 @@ function entityQuote(entity: WorkspaceEntity): string {
 export function EntitiesSection({
 	entities,
 	focus,
-	title = '人物与名称',
+	title,
 	onNote,
 }: {
 	entities: WorkspaceEntity[]
@@ -155,6 +158,8 @@ export function EntitiesSection({
 	title?: string
 	onNote: NoteHandler
 }) {
+	const { t } = useI18n()
+	const resolvedTitle = title ?? t('人物与名称', 'People & Terms')
 	return (
 		<LayerCard
 			className={focus === 'entities' ? 'roso-flash' : undefined}
@@ -162,25 +167,27 @@ export function EntitiesSection({
 		>
 			<LayerCard.Header>
 				<div className="flex items-center gap-basalt-space-sm">
-					<LayerCard.Title>{title}</LayerCard.Title>
+					<LayerCard.Title>{resolvedTitle}</LayerCard.Title>
 					{entities.length > 0 ? <Badge tone="neutral">{entities.length}</Badge> : null}
 				</div>
 				<Button
 					variant="outline"
 					size="sm"
 					icon={<MessageSquarePlus />}
-					aria-label="批注或补充名称"
+					aria-label={t('批注或补充名称', 'Annotate or add entity')}
 					className="shrink-0 whitespace-nowrap"
-					onClick={(event) => onNote('entities', title, event.currentTarget)}
+					onClick={(event) => onNote('entities', resolvedTitle, event.currentTarget)}
 				>
-					批注名称
+					{t('批注名称', 'Edit Terms')}
 				</Button>
 			</LayerCard.Header>
 			<LayerCard.Body>
 				{entities.length === 0 ? (
 					<Text tone="muted" size="sm">
-						AI 自动记录会议中提到的人名、项目与专有名词；点击任意名称可批注改名或关联，AI
-						将联动修正全文。
+						{t(
+							'AI 自动记录会议中提到的人名、项目与专有名词；点击任意名称可批注改名或关联，AI 将联动修正全文。',
+							'AI tracks people, projects, and key terms automatically. Click any chip to rename or link globally.',
+						)}
 					</Text>
 				) : (
 					<div className="roso-entity-grid">
@@ -254,7 +261,8 @@ export function WorkspaceDoc({
 	onNote: NoteHandler
 	onSelectNode?: (node: TimelineNode, startMs: number | null) => void
 }) {
-	const template = getSceneTemplate(scene)
+	const { locale, t } = useI18n()
+	const template = getSceneTemplate(scene, locale)
 	const renderActionsSection = template.showActions || summary.actions.length > 0
 	return (
 		<div className="roso-workspace-doc space-y-basalt-layout">
@@ -357,7 +365,10 @@ export function WorkspaceDoc({
 								{onSelectNode ? (
 									<button
 										type="button"
-										title="点击跳转到对应时间点的实时转录"
+										title={t(
+											'点击跳转到对应时间点的实时转录',
+											'Jump to this timestamp in transcript',
+										)}
 										className="shrink-0 rounded-basalt-sm px-1.5 py-0.5 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums transition-colors hover:bg-basalt-muted hover:text-basalt-foreground"
 										onClick={() => onSelectNode(node, startMs)}
 									>

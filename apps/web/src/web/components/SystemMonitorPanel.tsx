@@ -37,7 +37,9 @@ import type {
 	PublicAppSettings,
 	RecordingMode,
 	SubsystemHealth,
+	UiLocale,
 } from '../../shared/types.ts'
+import { useI18n } from '../i18n.tsx'
 import { type MeetingSessionState, summarizeSystemMonitor } from '../viewmodels/sessionState.ts'
 import { AudioLevelMeter, recordingModeShortLabel } from './ui.tsx'
 
@@ -45,16 +47,64 @@ type FilterKind = 'all' | AiTelemetryKind
 
 const CATEGORY_META: Record<
 	AiTelemetryKind,
-	{ label: string; shortLabel: string; icon: typeof Scissors }
+	{
+		label: string
+		labelEn: string
+		shortLabel: string
+		shortLabelEn: string
+		icon: typeof Scissors
+	}
 > = {
-	jev: { label: 'Jev 分段', shortLabel: 'Jev', icon: Scissors },
-	diarization: { label: '说话人分离', shortLabel: '分离', icon: Users },
-	audio_jev: { label: 'Audio-Jev', shortLabel: '声学', icon: AudioLines },
-	workspace: { label: 'Workspace', shortLabel: '梳理', icon: Sparkles },
-	translation: { label: '翻译', shortLabel: '翻译', icon: Languages },
-	stt: { label: 'STT', shortLabel: 'STT', icon: AudioLines },
-	notes: { label: '纪要', shortLabel: '纪要', icon: FileText },
-	copilot: { label: 'Copilot', shortLabel: '问答', icon: Bot },
+	jev: {
+		label: 'Jev 分段',
+		labelEn: 'Jev Split',
+		shortLabel: 'Jev',
+		shortLabelEn: 'Jev',
+		icon: Scissors,
+	},
+	diarization: {
+		label: '说话人分离',
+		labelEn: 'Diarization',
+		shortLabel: '分离',
+		shortLabelEn: 'Diar',
+		icon: Users,
+	},
+	audio_jev: {
+		label: 'Audio-Jev',
+		labelEn: 'Audio-Jev',
+		shortLabel: '声学',
+		shortLabelEn: 'Tone',
+		icon: AudioLines,
+	},
+	workspace: {
+		label: 'Workspace',
+		labelEn: 'Workspace',
+		shortLabel: '梳理',
+		shortLabelEn: 'Sync',
+		icon: Sparkles,
+	},
+	translation: {
+		label: '翻译',
+		labelEn: 'Translation',
+		shortLabel: '翻译',
+		shortLabelEn: 'Trans',
+		icon: Languages,
+	},
+	stt: { label: 'STT', labelEn: 'STT', shortLabel: 'STT', shortLabelEn: 'STT', icon: AudioLines },
+	notes: {
+		label: '纪要',
+		labelEn: 'Notes',
+		shortLabel: '纪要',
+		shortLabelEn: 'Notes',
+		icon: FileText,
+	},
+	copilot: {
+		label: 'Copilot',
+		labelEn: 'Copilot',
+		shortLabel: '问答',
+		shortLabelEn: 'Chat',
+		icon: Bot,
+	},
 }
 
 const FILTER_ORDER: readonly FilterKind[] = [
@@ -84,26 +134,28 @@ function healthDotClass(status: SubsystemHealth): string {
 
 function statusBadgeMeta(
 	status: AiTelemetryStatus,
-	kind?: AiTelemetryKind,
+	kind: AiTelemetryKind | undefined,
+	locale: UiLocale,
 ): {
 	tone: 'neutral' | 'info' | 'success' | 'warning' | 'danger'
 	text: string
 } {
+	const en = locale === 'en'
 	switch (status) {
 		case 'running':
-			return { tone: 'info', text: '进行中' }
+			return { tone: 'info', text: en ? 'Running' : '进行中' }
 		case 'wait':
-			return { tone: 'warning', text: '暂不分段' }
+			return { tone: 'warning', text: en ? 'Hold' : '暂不分段' }
 		case 'split':
-			return { tone: 'success', text: '确认分段' }
+			return { tone: 'success', text: en ? 'Split' : '确认分段' }
 		case 'fallback':
 			return kind === 'audio_jev'
-				? { tone: 'danger', text: '冲突预警' }
-				: { tone: 'danger', text: '兜底分段' }
+				? { tone: 'danger', text: en ? 'Tension' : '冲突预警' }
+				: { tone: 'danger', text: en ? 'Fallback' : '兜底分段' }
 		case 'error':
-			return { tone: 'danger', text: '异常' }
+			return { tone: 'danger', text: en ? 'Error' : '异常' }
 		default:
-			return { tone: 'success', text: '完成' }
+			return { tone: 'success', text: en ? 'Done' : '完成' }
 	}
 }
 
@@ -129,6 +181,16 @@ function compactNodeLabel(label: string): string {
 			return '分段'
 		case '兜底分段':
 			return '兜底'
+		case 'Connected':
+			return 'On'
+		case 'Standby':
+			return 'Idle'
+		case 'Running':
+			return 'Run'
+		case 'Evaluating':
+			return 'Eval'
+		case 'Stream Err':
+			return 'Err'
 		default:
 			return label
 	}
@@ -159,6 +221,7 @@ export function SystemMonitorPanel({
 	telemetry: readonly AiTelemetryEntry[]
 	aiStatus: MeetingSessionState['aiStatus']
 }) {
+	const { locale, t } = useI18n()
 	const [open, setOpen] = useState(false)
 	const [filter, setFilter] = useState<FilterKind>('all')
 
@@ -172,8 +235,18 @@ export function SystemMonitorPanel({
 				daemonError,
 				telemetry,
 				aiStatus,
+				locale,
 			}),
-		[meetings, settings, helperReachable, audioIntelHealth, daemonError, telemetry, aiStatus],
+		[
+			meetings,
+			settings,
+			helperReachable,
+			audioIntelHealth,
+			daemonError,
+			telemetry,
+			aiStatus,
+			locale,
+		],
 	)
 
 	const filteredEntries = useMemo(
@@ -198,8 +271,8 @@ export function SystemMonitorPanel({
 									size="icon"
 									aria-label={
 										daemonError
-											? '系统监控 · Daemon 异常'
-											: `系统监控 · ${summary.subsystems.daemon.label}`
+											? t('系统监控 · Daemon 异常', 'System Monitor · Daemon Error')
+											: `${t('系统监控', 'System Monitor')} · ${summary.subsystems.daemon.label}`
 									}
 									className="relative"
 								>
@@ -222,7 +295,7 @@ export function SystemMonitorPanel({
 				<PopoverTrigger asChild>
 					<button
 						type="button"
-						aria-label="系统与 AI 监控面板"
+						aria-label={t('系统与 AI 监控面板', 'System & AI Monitor')}
 						className={`roso-monitor-dock basalt-focus mt-basalt-space-sm w-full text-left ${
 							summary.anyBusy ? 'is-active' : ''
 						} ${summary.hasError ? 'is-alert' : ''}`}
@@ -318,7 +391,7 @@ export function SystemMonitorPanel({
 								<>
 									<Activity className="size-3 shrink-0 text-basalt-muted-foreground" />
 									<span className="min-w-0 flex-1 truncate text-[11px] text-basalt-muted-foreground">
-										等待信号 · 点击展开遥测
+										{t('等待信号 · 点击展开遥测', 'Waiting for signal · click for telemetry')}
 									</span>
 								</>
 							)}
@@ -332,7 +405,7 @@ export function SystemMonitorPanel({
 					<div className="flex items-start justify-between gap-basalt-space-sm">
 						<div className="min-w-0">
 							<Text size="sm" className="font-semibold">
-								系统与 AI 实时监控
+								{t('系统与 AI 实时监控', 'System & AI Telemetry')}
 							</Text>
 							<Text size="xs" tone="muted" variant="mono" className="truncate">
 								Daemon SQLite · Helper {summary.subsystems.helper.meta}
@@ -343,22 +416,38 @@ export function SystemMonitorPanel({
 							dot
 						>
 							{summary.hasError
-								? '存在异常'
+								? t('存在异常', 'Degraded')
 								: summary.activeSessions > 0
-									? `${summary.activeSessions} 场录制中`
-									: '全链路正常'}
+									? t(`${summary.activeSessions} 场录制中`, `${summary.activeSessions} live`)
+									: t('全链路正常', 'All Healthy')}
 						</Badge>
 					</div>
 
 					<div className="grid grid-cols-2 gap-basalt-space-sm">
 						{(
 							[
-								{ key: 'helper', title: 'Helper 音频', node: summary.subsystems.helper },
-								{ key: 'stt', title: 'STT 引擎', node: summary.subsystems.stt },
-								{ key: 'llm', title: 'LLM 编排', node: summary.subsystems.llm },
-								{ key: 'translation', title: '翻译引擎', node: summary.subsystems.translation },
-								{ key: 'jev', title: 'Jev 语义分段', node: summary.subsystems.jev },
-								{ key: 'audioIntel', title: '本地音频智能', node: summary.subsystems.audioIntel },
+								{
+									key: 'helper',
+									title: t('Helper 音频', 'Audio Helper'),
+									node: summary.subsystems.helper,
+								},
+								{ key: 'stt', title: t('STT 引擎', 'STT Engine'), node: summary.subsystems.stt },
+								{ key: 'llm', title: t('LLM 编排', 'LLM Engine'), node: summary.subsystems.llm },
+								{
+									key: 'translation',
+									title: t('翻译引擎', 'Translation'),
+									node: summary.subsystems.translation,
+								},
+								{
+									key: 'jev',
+									title: t('Jev 语义分段', 'Jev Splitter'),
+									node: summary.subsystems.jev,
+								},
+								{
+									key: 'audioIntel',
+									title: t('本地音频智能', 'Audio-Intel'),
+									node: summary.subsystems.audioIntel,
+								},
 							] as const
 						).map((item) => (
 							<div key={item.key} className="roso-monitor-subcard">
@@ -387,7 +476,12 @@ export function SystemMonitorPanel({
 						<div className="flex flex-wrap gap-1">
 							{FILTER_ORDER.map((kind) => {
 								const count = kind === 'all' ? telemetry.length : summary.categoryStats[kind].total
-								const label = kind === 'all' ? '全部' : CATEGORY_META[kind].shortLabel
+								const label =
+									kind === 'all'
+										? t('全部', 'All')
+										: locale === 'en'
+											? CATEGORY_META[kind].shortLabelEn
+											: CATEGORY_META[kind].shortLabel
 								const active = filter === kind
 								return (
 									<Button
@@ -406,11 +500,19 @@ export function SystemMonitorPanel({
 						{(filter === 'all' || filter === 'jev') && jevStats.total > 0 ? (
 							<div className="flex flex-wrap items-center gap-1.5 rounded-basalt-md bg-basalt-muted/40 px-2.5 py-1.5 text-[11px]">
 								<Scissors className="size-3 shrink-0 text-basalt-primary" />
-								<span className="font-medium text-basalt-foreground">Jev 分段决策</span>
-								<Badge tone="success">确认分段 {jevStats.split}</Badge>
-								<Badge tone="warning">暂不分段 {jevStats.wait}</Badge>
+								<span className="font-medium text-basalt-foreground">
+									{t('Jev 分段决策', 'Jev Split Decisions')}
+								</span>
+								<Badge tone="success">
+									{t('确认分段', 'Split')} {jevStats.split}
+								</Badge>
+								<Badge tone="warning">
+									{t('暂不分段', 'Hold')} {jevStats.wait}
+								</Badge>
 								{jevStats.fallback > 0 ? (
-									<Badge tone="danger">兜底 {jevStats.fallback}</Badge>
+									<Badge tone="danger">
+										{t('兜底', 'Fallback')} {jevStats.fallback}
+									</Badge>
 								) : null}
 							</div>
 						) : null}
@@ -418,12 +520,15 @@ export function SystemMonitorPanel({
 						<div className="max-h-60 space-y-1.5 overflow-y-auto pr-0.5">
 							{filteredEntries.length === 0 ? (
 								<div className="rounded-basalt-md border border-dashed border-basalt-border/80 px-3 py-5 text-center text-basalt-xs text-basalt-muted-foreground">
-									暂无该分类的 AI 请求记录，开始录制或对话后实时刷新。
+									{t(
+										'暂无该分类的 AI 请求记录，开始录制或对话后实时刷新。',
+										'No AI events in this category yet. Start recording to stream telemetry.',
+									)}
 								</div>
 							) : (
 								filteredEntries.map((entry) => {
 									const CategoryIcon = CATEGORY_META[entry.kind].icon
-									const badge = statusBadgeMeta(entry.status, entry.kind)
+									const badge = statusBadgeMeta(entry.status, entry.kind, locale)
 									return (
 										<div key={entry.id} className="roso-monitor-row">
 											<div className="flex items-center justify-between gap-2">
@@ -480,6 +585,7 @@ export function AudioCaptureDock({
 	switching?: boolean
 	onChangeMode: (next: RecordingMode) => void
 }) {
+	const { t } = useI18n()
 	const micOn = mode === 'dual' || mode === 'mic'
 	const speakerOn = mode === 'dual' || mode === 'remote'
 
@@ -508,7 +614,10 @@ export function AudioCaptureDock({
 					<button
 						type="button"
 						disabled={switching}
-						aria-label={`收音模式 ${recordingModeShortLabel(mode)}，点击切换`}
+						aria-label={t(
+							`收音模式 ${recordingModeShortLabel(mode)}，点击切换`,
+							`Audio mode ${recordingModeShortLabel(mode)}, click to switch`,
+						)}
 						data-testid="audio-capture-dock-collapsed"
 						onClick={cycleMode}
 						className="relative flex size-10 items-center justify-center rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/45 text-basalt-foreground transition-colors hover:bg-basalt-accent"
@@ -525,7 +634,10 @@ export function AudioCaptureDock({
 					</button>
 				</TooltipTrigger>
 				<TooltipContent side="right">
-					收音：{recordingModeShortLabel(mode)}（点击切换 Mic / Mix / Speaker）
+					{t(
+						`收音：${recordingModeShortLabel(mode)}（点击切换 Mic / Mix / Speaker）`,
+						`Capture: ${recordingModeShortLabel(mode)} (click to cycle Mic / Mix / Speaker)`,
+					)}
 				</TooltipContent>
 			</Tooltip>
 		)
@@ -535,15 +647,19 @@ export function AudioCaptureDock({
 		<section
 			className={`roso-capture-dock ${paused ? 'is-paused' : ''}`}
 			data-testid="audio-capture-dock"
-			aria-label="收音通道控制"
+			aria-label={t('收音通道控制', 'Audio capture channels')}
 		>
 			<div className="roso-capture-channels">
 				<button
 					type="button"
 					disabled={switching}
 					aria-pressed={micOn}
-					aria-label="切换麦克风通道"
-					title={micOn ? '点击关闭麦克风，切至仅 Speaker' : '点击开启麦克风，切至 Mix'}
+					aria-label={t('切换麦克风通道', 'Toggle microphone channel')}
+					title={
+						micOn
+							? t('点击关闭麦克风，切至仅 Speaker', 'Mute mic and switch to Speaker only')
+							: t('点击开启麦克风，切至 Mix', 'Enable mic and switch to Mix')
+					}
 					className={`roso-capture-ch ${micOn ? 'is-on' : 'is-off'}`}
 					onClick={toggleMic}
 				>
@@ -557,7 +673,7 @@ export function AudioCaptureDock({
 						<AudioLevelMeter
 							active={!paused && micOn && audioLevels.mic >= 0}
 							bars={4}
-							label="麦克风电平"
+							label={t('麦克风电平', 'Mic level')}
 						/>
 					</span>
 				</button>
@@ -566,8 +682,12 @@ export function AudioCaptureDock({
 					type="button"
 					disabled={switching}
 					aria-pressed={speakerOn}
-					aria-label="切换扬声器通道"
-					title={speakerOn ? '点击关闭扬声器，切至仅 Mic' : '点击开启扬声器，切至 Mix'}
+					aria-label={t('切换扬声器通道', 'Toggle speaker channel')}
+					title={
+						speakerOn
+							? t('点击关闭扬声器，切至仅 Mic', 'Mute speaker and switch to Mic only')
+							: t('点击开启扬声器，切至 Mix', 'Enable speaker and switch to Mix')
+					}
 					className={`roso-capture-ch ${speakerOn ? 'is-on' : 'is-off'}`}
 					onClick={toggleSpeaker}
 				>
@@ -581,7 +701,7 @@ export function AudioCaptureDock({
 						<AudioLevelMeter
 							active={!paused && speakerOn && audioLevels.remote >= 0}
 							bars={4}
-							label="系统音频电平"
+							label={t('系统音频电平', 'System audio level')}
 						/>
 					</span>
 				</button>

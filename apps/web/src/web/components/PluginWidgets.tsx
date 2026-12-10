@@ -35,6 +35,7 @@ import {
 } from '@nocoo/basalt/icons'
 import { useEffect, useState } from 'react'
 import type { PluginResult, PluginRunRecord, PluginScope, PluginSlide } from '../../shared/types.ts'
+import { useI18n } from '../i18n.tsx'
 
 export function formatBytes(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`
@@ -43,6 +44,7 @@ export function formatBytes(bytes: number): string {
 }
 
 export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; compact?: boolean }) {
+	const { t } = useI18n()
 	const [index, setIndex] = useState(0)
 	const safeIndex = Math.min(index, Math.max(0, slides.length - 1))
 	const slide = slides[safeIndex]
@@ -55,18 +57,18 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 					<Badge variant="outline" className="font-basalt-mono tabular-nums">
 						{String(safeIndex + 1).padStart(2, '0')} / {String(slides.length).padStart(2, '0')}
 					</Badge>
-					<Toolbar aria-label="幻灯片翻页">
+					<Toolbar aria-label={t('幻灯片翻页', 'Slide navigation')}>
 						<Toolbar.Button
 							size="icon-sm"
 							icon={<ChevronLeft />}
-							aria-label="上一页"
+							aria-label={t('上一页', 'Previous slide')}
 							disabled={safeIndex === 0}
 							onClick={() => setIndex(safeIndex - 1)}
 						/>
 						<Toolbar.Button
 							size="icon-sm"
 							icon={<ChevronRight />}
-							aria-label="下一页"
+							aria-label={t('下一页', 'Next slide')}
 							disabled={safeIndex === slides.length - 1}
 							onClick={() => setIndex(safeIndex + 1)}
 						/>
@@ -89,7 +91,7 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 						aria-pressed={itemIndex === safeIndex}
 						className="shrink-0 whitespace-nowrap"
 						onClick={() => setIndex(itemIndex)}
-						aria-label={`第 ${itemIndex + 1} 页`}
+						aria-label={t(`第 ${itemIndex + 1} 页`, `Slide ${itemIndex + 1}`)}
 					>
 						{item.title}
 					</Button>
@@ -99,7 +101,7 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 			{slide.notes ? (
 				<LayerCard padding="sm" outlined className="space-y-basalt-space-xs">
 					<Text size="xs" tone="muted" bold>
-						演讲备注
+						{t('演讲备注', 'Speaker Notes')}
 					</Text>
 					<Text size="sm">{slide.notes}</Text>
 				</LayerCard>
@@ -123,6 +125,7 @@ export function FileCard({
 	notify: (text: string) => void
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
 }) {
+	const { t } = useI18n()
 	const handleDownload = () => {
 		const link = document.createElement('a')
 		link.href = `/api/artifacts/download?path=${encodeURIComponent(artifactRelPath)}`
@@ -130,19 +133,19 @@ export function FileCard({
 		document.body.appendChild(link)
 		link.click()
 		link.remove()
-		notify(`已下载 ${name}`)
+		notify(t(`已下载 ${name}`, `Downloaded ${name}`))
 	}
 
 	const handleReveal = async () => {
 		try {
 			if (onReveal) {
 				const out = await onReveal(artifactRelPath)
-				notify(`本地路径：${out.fullPath}`)
+				notify(`${t('本地路径：', 'Local path: ')}${out.fullPath}`)
 			} else {
-				notify(`产物路径：${artifactRelPath}`)
+				notify(`${t('产物路径：', 'Artifact path: ')}${artifactRelPath}`)
 			}
 		} catch {
-			notify(`产物路径：${artifactRelPath}`)
+			notify(`${t('产物路径：', 'Artifact path: ')}${artifactRelPath}`)
 		}
 	}
 
@@ -169,14 +172,14 @@ export function FileCard({
 						size="icon-sm"
 						variant="outline"
 						icon={<FolderOpen />}
-						aria-label="定位本地文件"
+						aria-label={t('定位本地文件', 'Reveal local file')}
 						onClick={() => void handleReveal()}
 					/>
 					<Button
 						size="icon-sm"
 						variant="outline"
 						icon={<Download />}
-						aria-label="下载"
+						aria-label={t('下载', 'Download')}
 						onClick={handleDownload}
 					/>
 				</div>
@@ -270,6 +273,7 @@ export function PluginRunModal({
 	notify: (text: string) => void
 	onDone?: (run: PluginRunRecord) => void
 }) {
+	const { t } = useI18n()
 	const [phase, setPhase] = useState<'form' | 'running' | 'done'>('form')
 	const [pluginId, setPluginId] = useState<'pptx-deck' | 'weekly-report'>(defaultPluginId)
 	const [audience, setAudience] = useState('客户方案')
@@ -320,10 +324,10 @@ export function PluginRunModal({
 			})
 			setCompletedRun(run)
 			setPhase('done')
-			notify(`${pluginId} 执行完成`)
+			notify(t(`${pluginId} 执行完成`, `${pluginId} completed`))
 			onDone?.(run)
 		} catch (err) {
-			setRunError(err instanceof Error ? err.message : '插件运行失败')
+			setRunError(err instanceof Error ? err.message : t('插件运行失败', 'Plugin failed'))
 			setPhase('form')
 		}
 	}
@@ -331,31 +335,37 @@ export function PluginRunModal({
 	const title =
 		scope === 'meeting'
 			? pluginId === 'pptx-deck'
-				? '生成本场 PPTX'
-				: '生成跟进邮件'
-			: `跨 ${meetingTitles.length} 场会议运行插件`
+				? t('生成本场 PPTX', 'Generate Meeting PPTX')
+				: t('生成跟进邮件', 'Generate Follow-up Email')
+			: t(
+					`跨 ${meetingTitles.length} 场会议运行插件`,
+					`Run Plugin Across ${meetingTitles.length} Meetings`,
+				)
 
 	const steps = activeLiveRun?.steps ?? [
-		`启动插件 ${pluginId}`,
-		'按权限裁剪会议快照',
-		'调用 Roso 提炼结构化大纲',
-		'写入产物目录与 result.json',
+		t(`启动插件 ${pluginId}`, `Starting plugin ${pluginId}`),
+		t('按权限裁剪会议快照', 'Scoping meeting snapshot by permissions'),
+		t('调用 Roso 提炼结构化大纲', 'Distilling structured outline with Rosō'),
+		t('写入产物目录与 result.json', 'Writing artifacts and result.json'),
 	]
 	const stepIdx = activeLiveRun?.currentStep ?? 1
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
-			<DialogContent size="lg" closeLabel="关闭">
+			<DialogContent size="lg" closeLabel={t('关闭', 'Close')}>
 				<DialogHeader>
 					<DialogTitle>{title}</DialogTitle>
 					<DialogDescription>
-						按插件权限声明裁剪会议上下文后运行，产物保存在工作区 artifacts 目录。
+						{t(
+							'按插件权限声明裁剪会议上下文后运行，产物保存在工作区 artifacts 目录。',
+							'Runs with permission-scoped meeting context. Artifacts are saved under workspace artifacts/.',
+						)}
 					</DialogDescription>
 				</DialogHeader>
 
 				{phase === 'form' ? (
 					<div className="mt-basalt-layout space-y-basalt-layout">
-						<Field label="作用域">
+						<Field label={t('作用域', 'Scope')}>
 							<div className="flex flex-wrap gap-basalt-space-xs">
 								{meetingTitles.map((name) => (
 									<Badge key={name} tone="neutral">
@@ -366,46 +376,53 @@ export function PluginRunModal({
 						</Field>
 
 						{scope === 'workspace' ? (
-							<Field label="插件">
+							<Field label={t('插件', 'Plugin')}>
 								<RadioGroup
-									aria-label="插件"
+									aria-label={t('插件', 'Plugin')}
 									value={pluginId}
 									onValueChange={(v) => setPluginId(v as 'pptx-deck' | 'weekly-report')}
 								>
-									<Radio.Item value="pptx-deck">PPTX 演示文稿生成器 · 合并汇报</Radio.Item>
-									<Radio.Item value="weekly-report">跨会议周报 · Markdown</Radio.Item>
+									<Radio.Item value="pptx-deck">
+										{t('PPTX 演示文稿生成器 · 合并汇报', 'PPTX Deck Generator · Combined Report')}
+									</Radio.Item>
+									<Radio.Item value="weekly-report">
+										{t('跨会议周报 · Markdown', 'Cross-Meeting Weekly Digest · Markdown')}
+									</Radio.Item>
 								</RadioGroup>
 							</Field>
 						) : null}
 
 						{scope === 'workspace' ? (
-							<Field label="汇报标题">
+							<Field label={t('汇报标题', 'Report Title')}>
 								<Input
-									aria-label="汇报标题"
+									aria-label={t('汇报标题', 'Report Title')}
 									value={deckTitle}
 									onChange={(e) => setDeckTitle(e.target.value)}
 								/>
 							</Field>
 						) : pluginId === 'pptx-deck' ? (
-							<Field label="汇报对象">
+							<Field label={t('汇报对象', 'Audience')}>
 								<Select value={audience} onValueChange={setAudience}>
-									<SelectTrigger aria-label="汇报对象">
+									<SelectTrigger aria-label={t('汇报对象', 'Audience')}>
 										<SelectValue />
 									</SelectTrigger>
 									<SelectContent>
-										<SelectItem value="团队同步">团队同步</SelectItem>
-										<SelectItem value="管理层汇报">管理层汇报</SelectItem>
-										<SelectItem value="客户方案">客户方案</SelectItem>
+										<SelectItem value="团队同步">{t('团队同步', 'Team Sync')}</SelectItem>
+										<SelectItem value="管理层汇报">{t('管理层汇报', 'Executive Brief')}</SelectItem>
+										<SelectItem value="客户方案">{t('客户方案', 'Customer Proposal')}</SelectItem>
 									</SelectContent>
 								</Select>
 							</Field>
 						) : null}
 
 						{pluginId === 'pptx-deck' ? (
-							<Field label="页数上限" hint="支持 3–20 页">
+							<Field
+								label={t('页数上限', 'Max Slides')}
+								hint={t('支持 3–20 页', 'Supports 3–20 slides')}
+							>
 								<Input
 									type="number"
-									aria-label="页数上限"
+									aria-label={t('页数上限', 'Max Slides')}
 									min={3}
 									max={20}
 									value={String(maxSlides)}
@@ -424,7 +441,7 @@ export function PluginRunModal({
 						<LayerCard padding="sm">
 							<div className="flex flex-wrap items-center gap-basalt-space-xs">
 								<Text size="xs" tone="muted">
-									申请权限：
+									{t('申请权限：', 'Permissions:')}
 								</Text>
 								<Code>meta:read</Code>
 								<Code>workspace:read</Code>
@@ -432,7 +449,7 @@ export function PluginRunModal({
 								<Code>llm:invoke</Code>
 								<Code>artifacts:write</Code>
 								<Text size="xs" tone="muted">
-									· 插件拿不到明文 API Key
+									{t('· 插件拿不到明文 API Key', '· Plugins never see raw API keys')}
 								</Text>
 							</div>
 						</LayerCard>
@@ -441,7 +458,11 @@ export function PluginRunModal({
 
 				{phase === 'running' ? (
 					<div className="mt-basalt-layout space-y-basalt-layout">
-						<Progress aria-label="插件进度" value={stepIdx} max={steps.length} />
+						<Progress
+							aria-label={t('插件进度', 'Plugin progress')}
+							value={stepIdx}
+							max={steps.length}
+						/>
 						<ol className="space-y-basalt-space-sm">
 							{steps.map((label, index) => {
 								const done = index < stepIdx
@@ -452,7 +473,11 @@ export function PluginRunModal({
 										className="flex items-center gap-basalt-space-sm text-basalt-sm"
 									>
 										<Badge tone={done ? 'success' : current ? 'info' : 'neutral'} dot>
-											{done ? '完成' : current ? '进行中' : '等待'}
+											{done
+												? t('完成', 'Done')
+												: current
+													? t('进行中', 'Running')
+													: t('等待', 'Queued')}
 										</Badge>
 										<span className="font-basalt-mono text-basalt-foreground">{label}</span>
 									</li>
@@ -476,13 +501,13 @@ export function PluginRunModal({
 				<DialogFooter>
 					{phase === 'done' ? (
 						<Button className="shrink-0 whitespace-nowrap" onClick={() => onOpenChange(false)}>
-							完成
+							{t('完成', 'Done')}
 						</Button>
 					) : (
 						<>
 							<DialogClose asChild>
 								<Button variant="outline" className="shrink-0 whitespace-nowrap">
-									取消
+									{t('取消', 'Cancel')}
 								</Button>
 							</DialogClose>
 							<Button
@@ -491,7 +516,7 @@ export function PluginRunModal({
 								className="shrink-0 whitespace-nowrap"
 								onClick={() => void handleExecute()}
 							>
-								运行
+								{t('运行', 'Run')}
 							</Button>
 						</>
 					)}

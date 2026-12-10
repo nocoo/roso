@@ -29,7 +29,12 @@ import {
 	TooltipTrigger,
 	toast,
 } from '@nocoo/basalt'
-import { AppHeader, AppHeaderMenuButton, ProjectLinks } from '@nocoo/basalt/components/app-header'
+import {
+	AppHeader,
+	AppHeaderMenuButton,
+	HeaderAction,
+	ProjectLinks,
+} from '@nocoo/basalt/components/app-header'
 import { AppMain, AppShell, AppSkipLink } from '@nocoo/basalt/components/app-shell'
 import {
 	Clapperboard,
@@ -46,6 +51,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { MeetingSummary } from '../../shared/types.ts'
 import { AudioCaptureDock, SystemMonitorPanel } from '../components/SystemMonitorPanel.tsx'
 import { recordingModeShortLabel } from '../components/ui.tsx'
+import { useI18n } from '../i18n.tsx'
 import {
 	type AppViewTab,
 	filterMeetingsForView,
@@ -57,21 +63,6 @@ import { MeetingsView } from './MeetingsView.tsx'
 import { ReviewView } from './ReviewView.tsx'
 import { SettingsView } from './SettingsView.tsx'
 import { TagsView } from './TagsView.tsx'
-
-const PRIMARY_NAV_ITEMS: Array<{ value: AppViewTab; label: string; icon: typeof Library }> = [
-	{ value: 'meetings', label: '会议库', icon: Library },
-	{ value: 'live', label: '实时会议', icon: Radio },
-	{ value: 'review', label: '会后复盘', icon: Clapperboard },
-	{ value: 'tags', label: '标签管理', icon: Tags },
-]
-
-const VIEW_TITLES: Record<AppViewTab, string> = {
-	meetings: '会议库',
-	live: '实时会议',
-	review: '会后复盘',
-	tags: '标签管理',
-	settings: '设置',
-}
 
 const MOBILE_QUERY = '(width < 768px)'
 function subscribeMobile(notify: () => void) {
@@ -103,6 +94,7 @@ function RosoMark() {
 export function App() {
 	const vm = useMeetingSessionViewModel()
 	const { theme, setTheme } = useTheme()
+	const { locale, setLocale, t } = useI18n()
 	const mobile = useSyncExternalStore(subscribeMobile, isMobileViewport, serverMobileViewport)
 	const [collapsed, setCollapsed] = useState(false)
 	const [drawerOpen, setDrawerOpen] = useState(false)
@@ -112,6 +104,28 @@ export function App() {
 	const [remoteHits, setRemoteHits] = useState<MeetingSummary[] | null>(null)
 	const menuButtonRef = useRef<HTMLButtonElement>(null)
 	const hydratedThemeRef = useRef(false)
+	const hydratedLocaleRef = useRef(false)
+
+	const primaryNavItems = useMemo(
+		() => [
+			{ value: 'meetings' as const, label: t('会议库', 'Meetings'), icon: Library },
+			{ value: 'live' as const, label: t('实时会议', 'Live'), icon: Radio },
+			{ value: 'review' as const, label: t('会后复盘', 'Review'), icon: Clapperboard },
+			{ value: 'tags' as const, label: t('标签管理', 'Tags'), icon: Tags },
+		],
+		[t],
+	)
+
+	const viewTitles: Record<AppViewTab, string> = useMemo(
+		() => ({
+			meetings: t('会议库', 'Meetings'),
+			live: t('实时会议', 'Live Meeting'),
+			review: t('会后复盘', 'Review'),
+			tags: t('标签管理', 'Tags'),
+			settings: t('设置', 'Settings'),
+		}),
+		[t],
+	)
 
 	useEffect(() => {
 		const onKeyDown = (event: KeyboardEvent) => {
@@ -193,6 +207,30 @@ export function App() {
 		}
 	}, [vm.state.settings?.theme, setTheme])
 
+	useEffect(() => {
+		if (!hydratedLocaleRef.current && vm.state.settings?.locale) {
+			hydratedLocaleRef.current = true
+			try {
+				const stored = window.localStorage.getItem('roso-locale')
+				if (stored === 'zh' || stored === 'en') {
+					if (stored !== vm.state.settings.locale) {
+						void vm.saveSettings({ locale: stored }).catch(() => {})
+					}
+					return
+				}
+			} catch {
+				// Ignore storage access errors
+			}
+			setLocale(vm.state.settings.locale)
+		}
+	}, [vm.state.settings?.locale, vm.saveSettings, setLocale])
+
+	const toggleLocale = useCallback(() => {
+		const next = locale === 'zh' ? 'en' : 'zh'
+		setLocale(next)
+		void vm.saveSettings({ locale: next }).catch(() => {})
+	}, [locale, setLocale, vm.saveSettings])
+
 	const resolvedTheme: 'light' | 'dark' =
 		theme === 'dark' ||
 		(theme === 'system' &&
@@ -213,8 +251,8 @@ export function App() {
 	const isLive = liveMeeting !== null
 	const [switchingMode, setSwitchingMode] = useState(false)
 	const workspaceLabel = vm.state.settings?.workspaceRootDir
-		? `工作区 · ${vm.state.settings.workspaceRootDir.split('/').slice(-2).join('/')}`
-		: '工作区 · 本地目录'
+		? `${t('工作区', 'Workspace')} · ${vm.state.settings.workspaceRootDir.split('/').slice(-2).join('/')}`
+		: t('工作区 · 本地目录', 'Workspace · Local')
 
 	const selectNav = (tab: AppViewTab) => {
 		vm.setView(tab)
@@ -247,7 +285,7 @@ export function App() {
 					<span className="flex-1 truncate text-left">{item.label}</span>
 					{item.value === 'live' && isLive ? (
 						<Badge tone="danger" dot>
-							录制中
+							{t('录制中', 'Live')}
 						</Badge>
 					) : null}
 					{item.value === 'tags' && vm.state.tags.length > 0 ? (
@@ -257,11 +295,15 @@ export function App() {
 			)
 		}
 
-		const settingsItem = { value: 'settings' as const, label: '设置', icon: Settings2 }
+		const settingsItem = {
+			value: 'settings' as const,
+			label: t('设置', 'Settings'),
+			icon: Settings2,
+		}
 
 		return (
 			<>
-				<SidebarNav aria-label="主导航">
+				<SidebarNav aria-label={t('主导航', 'Primary navigation')}>
 					<SidebarSearch
 						shortcut="⌘K"
 						onClick={() => {
@@ -269,7 +311,7 @@ export function App() {
 							setSearchOpen(true)
 						}}
 					>
-						搜索会议…
+						{t('搜索会议…', 'Search meetings…')}
 					</SidebarSearch>
 					<SidebarPartition
 						className="truncate"
@@ -277,9 +319,9 @@ export function App() {
 					>
 						{workspaceLabel}
 					</SidebarPartition>
-					{PRIMARY_NAV_ITEMS.map((item) => renderItem(item))}
+					{primaryNavItems.map((item) => renderItem(item))}
 
-					<SidebarPartition>系统</SidebarPartition>
+					<SidebarPartition>{t('系统', 'System')}</SidebarPartition>
 					{renderItem(settingsItem)}
 				</SidebarNav>
 
@@ -298,10 +340,19 @@ export function App() {
 									.updateMeetingMode(liveMeeting.id, nextMode)
 									.then(
 										() => {
-											notify(`已切换收音模式 · ${recordingModeShortLabel(nextMode)}`)
+											notify(
+												t(
+													`已切换收音模式 · ${recordingModeShortLabel(nextMode)}`,
+													`Audio mode switched · ${recordingModeShortLabel(nextMode)}`,
+												),
+											)
 										},
 										(err) => {
-											toast.danger(err instanceof Error ? err.message : '切换收音模式失败')
+											toast.danger(
+												err instanceof Error
+													? err.message
+													: t('切换收音模式失败', 'Failed to switch audio mode'),
+											)
 										},
 									)
 									.finally(() => setSwitchingMode(false))
@@ -326,16 +377,21 @@ export function App() {
 	return (
 		<SidebarProvider collapsed={collapsed} onCollapsedChange={setCollapsed}>
 			<AppShell layout="responsive">
-				<AppSkipLink href="#main-content">跳到主要内容</AppSkipLink>
+				<AppSkipLink href="#main-content">{t('跳到主要内容', 'Skip to main content')}</AppSkipLink>
 
 				<div className="hidden md:block">
-					<Sidebar aria-label="导航">
+					<Sidebar aria-label={t('导航', 'Navigation')}>
 						<SidebarHeader>
 							<SidebarBrand
 								logo={<RosoMark />}
 								name="Rosō"
 								version="v0.1.0"
-								action={<SidebarToggle expandLabel="展开侧栏" collapseLabel="收起侧栏" />}
+								action={
+									<SidebarToggle
+										expandLabel={t('展开侧栏', 'Expand sidebar')}
+										collapseLabel={t('收起侧栏', 'Collapse sidebar')}
+									/>
+								}
 							/>
 						</SidebarHeader>
 						{renderNavBody(false)}
@@ -347,10 +403,13 @@ export function App() {
 					open={drawerOpen}
 					onOpenChange={setDrawerOpen}
 					returnFocusRef={menuButtonRef}
-					title="Rosō 导航"
-					description="切换会议库、实时会议、会后复盘、标签管理与设置"
+					title={t('Rosō 导航', 'Rosō Navigation')}
+					description={t(
+						'切换会议库、实时会议、会后复盘、标签管理与设置',
+						'Switch between Meetings, Live, Review, Tags, and Settings',
+					)}
 				>
-					<Sidebar aria-label="移动导航" resizable={false}>
+					<Sidebar aria-label={t('移动导航', 'Mobile navigation')} resizable={false}>
 						<SidebarHeader>
 							<SidebarBrand logo={<RosoMark />} name="Rosō" version="v0.1.0" />
 						</SidebarHeader>
@@ -364,30 +423,43 @@ export function App() {
 							mobile ? (
 								<AppHeaderMenuButton
 									ref={menuButtonRef}
-									label="打开导航"
+									label={t('打开导航', 'Open navigation')}
 									aria-expanded={drawerOpen}
 									aria-controls="roso-mobile-nav"
 									onClick={() => setDrawerOpen(true)}
 								/>
 							) : undefined
 						}
-						title={VIEW_TITLES[vm.state.activeView]}
+						title={viewTitles[vm.state.activeView]}
 						actions={
 							<>
 								<ProjectLinks
 									github="nocoo/roso"
 									hexly="roso"
 									name="Rosō"
-									githubLabel="GitHub 仓库"
+									githubLabel={t('GitHub 仓库', 'GitHub repository')}
 									hexlyLabel="Rosō on hexly.ai"
-									newTabLabel="（新标签页打开）"
+									newTabLabel={t('（新标签页打开）', ' (opens in new tab)')}
 								/>
+								<HeaderAction
+									data-testid="locale-toggle"
+									label={
+										locale === 'zh'
+											? 'Switch to English (AI outputs English)'
+											: '切换为中文（AI 输出中文）'
+									}
+									onClick={toggleLocale}
+								>
+									<span className="font-basalt-mono text-basalt-xs font-semibold leading-none">
+										{locale === 'zh' ? 'EN' : '中'}
+									</span>
+								</HeaderAction>
 								<ThemeToggle
-									aria-label="切换主题"
+									aria-label={t('切换主题', 'Toggle theme')}
 									labels={{
-										light: '切换到浅色主题',
-										dark: '切换到深色主题',
-										system: '跟随系统主题',
+										light: t('切换到浅色主题', 'Switch to light theme'),
+										dark: t('切换到深色主题', 'Switch to dark theme'),
+										system: t('跟随系统主题', 'Follow system theme'),
 									}}
 								/>
 							</>
@@ -523,13 +595,18 @@ export function App() {
 				<CommandInput
 					value={searchDraft}
 					onValueChange={setSearchDraft}
-					placeholder="搜索会议标题、摘要、逐字稿或跳转页面…"
+					placeholder={t(
+						'搜索会议标题、摘要、逐字稿或跳转页面…',
+						'Search meetings, summaries, transcripts, or jump to a view…',
+					)}
 				/>
-				<CommandList label="全局搜索">
-					<CommandEmpty>未找到匹配的会议或页面</CommandEmpty>
+				<CommandList label={t('全局搜索', 'Global search')}>
+					<CommandEmpty>
+						{t('未找到匹配的会议或页面', 'No matching meetings or views')}
+					</CommandEmpty>
 
 					{searchDraft.trim() ? (
-						<CommandGroup heading="快速筛选">
+						<CommandGroup heading={t('快速筛选', 'Quick filter')}>
 							<CommandItem
 								value={`filter-${searchDraft}`}
 								onSelect={() => {
@@ -539,13 +616,24 @@ export function App() {
 								}}
 							>
 								<Search className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
-								<span>在会议库中筛选「{searchDraft.trim()}」</span>
+								<span>
+									{t(
+										`在会议库中筛选「${searchDraft.trim()}」`,
+										`Filter meetings by "${searchDraft.trim()}"`,
+									)}
+								</span>
 							</CommandItem>
 						</CommandGroup>
 					) : null}
 
 					{paletteMeetings.length > 0 ? (
-						<CommandGroup heading={searchDraft.trim() ? '会议检索 (FTS5)' : '最近会议'}>
+						<CommandGroup
+							heading={
+								searchDraft.trim()
+									? t('会议检索 (FTS5)', 'Meeting Search (FTS5)')
+									: t('最近会议', 'Recent Meetings')
+							}
+						>
 							{paletteMeetings.map((meeting) => {
 								const targetView: AppViewTab =
 									meeting.status === 'live' || meeting.status === 'paused' ? 'live' : 'review'
@@ -567,9 +655,9 @@ export function App() {
 										{meeting.snippet ? <CommandItemMeta>{meeting.snippet}</CommandItemMeta> : null}
 										<CommandItemTrailing>
 											{meeting.status === 'live'
-												? '录制中'
+												? t('录制中', 'Live')
 												: meeting.status === 'paused'
-													? '已暂停'
+													? t('已暂停', 'Paused')
 													: formatDurationClock(meeting.durationSec)}
 										</CommandItemTrailing>
 									</CommandItem>
@@ -580,8 +668,11 @@ export function App() {
 
 					<CommandSeparator />
 
-					<CommandGroup heading="页面导航">
-						{[...PRIMARY_NAV_ITEMS, { value: 'settings' as const, label: '设置', icon: Settings2 }]
+					<CommandGroup heading={t('页面导航', 'Navigation')}>
+						{[
+							...primaryNavItems,
+							{ value: 'settings' as const, label: t('设置', 'Settings'), icon: Settings2 },
+						]
 							.filter((item) => {
 								const clean = searchDraft.trim().toLowerCase()
 								return !clean || item.label.toLowerCase().includes(clean)
@@ -600,6 +691,20 @@ export function App() {
 								</CommandItem>
 							))}
 						<CommandItem
+							value="action-toggle-locale"
+							onSelect={() => {
+								toggleLocale()
+								setSearchOpen(false)
+							}}
+						>
+							<span className="inline-flex size-basalt-icon-lg shrink-0 items-center justify-center font-basalt-mono text-basalt-xs font-semibold text-basalt-muted-foreground">
+								{locale === 'zh' ? 'EN' : '中'}
+							</span>
+							<span>
+								{locale === 'zh' ? 'Switch UI & AI to English' : '切换界面与 AI 输出为中文'}
+							</span>
+						</CommandItem>
+						<CommandItem
 							value="action-toggle-theme"
 							onSelect={() => {
 								setTheme(resolvedTheme === 'dark' ? 'light' : 'dark')
@@ -611,7 +716,11 @@ export function App() {
 							) : (
 								<Moon className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
 							)}
-							<span>切换到{resolvedTheme === 'dark' ? '浅色' : '深色'}主题</span>
+							<span>
+								{resolvedTheme === 'dark'
+									? t('切换到浅色主题', 'Switch to light theme')
+									: t('切换到深色主题', 'Switch to dark theme')}
+							</span>
 						</CommandItem>
 					</CommandGroup>
 				</CommandList>

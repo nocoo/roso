@@ -17,6 +17,7 @@ import type {
 	TranslationSettings,
 	TurnEmotion,
 	TurnParalinguistics,
+	UiLocale,
 	UserAnnotation,
 	WorkspaceBlock,
 	WorkspaceDocument,
@@ -54,6 +55,22 @@ export const WORKSPACE_SYSTEM_PROMPT = [
 	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS.',
 	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
 ].join('\n')
+
+export const WORKSPACE_SYSTEM_PROMPT_EN = [
+	'You are Rosō, a single-writer meeting workspace intelligence engine.',
+	'Organize dual-track transcripts incrementally or consolidate holistically via tool calls with minimal bounded context.',
+	'Rules:',
+	'1. Never fabricate facts, owners, or decisions not grounded in transcripts or user annotations.',
+	'2. Output all workspace titles, descriptions, summaries, timeline nodes, decisions, action items, entity relations, and annotation resolutions in concise, natural English while keeping proper nouns and identifiers verbatim. Only refine_transcript_turn should preserve the original spoken language of the transcript.',
+	'3. Always act strictly through tool calls; prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
+	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—refine spoken stumbles/paragraphs via refine_transcript_turn for [needs-refine] turns without changing meaning, update recent timeline nodes/entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags.',
+	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS.',
+	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
+].join('\n')
+
+export function getWorkspaceSystemPrompt(locale: UiLocale = 'zh'): string {
+	return locale === 'en' ? WORKSPACE_SYSTEM_PROMPT_EN : WORKSPACE_SYSTEM_PROMPT
+}
 
 export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	{
@@ -1182,6 +1199,7 @@ export interface OrchestratorOptions {
 	}) => Promise<TurnParalinguistics | null>
 	getReasoningEffort?: () => ReasoningEffort
 	getTranslationReasoningEffort?: () => ReasoningEffort
+	getUiLocale?: () => UiLocale
 	translationConcurrency?: number
 	onEvent?: (event: LiveWsEvent) => void
 	helperWsUrl?: string
@@ -1204,6 +1222,7 @@ export class MeetingOrchestrator {
 	private readonly analyzeTurnParalinguistics?: OrchestratorOptions['analyzeTurnParalinguistics']
 	private readonly getEffort: () => ReasoningEffort
 	private readonly getTranslationEffort: () => ReasoningEffort
+	private readonly getLocale: () => UiLocale
 	private readonly translationConcurrency: number
 	private readonly emit: (event: LiveWsEvent) => void
 	private readonly helperWsUrl?: string
@@ -1232,6 +1251,7 @@ export class MeetingOrchestrator {
 		this.analyzeTurnParalinguistics = options.analyzeTurnParalinguistics
 		this.getEffort = options.getReasoningEffort ?? (() => 'medium')
 		this.getTranslationEffort = options.getTranslationReasoningEffort ?? (() => 'low')
+		this.getLocale = options.getUiLocale ?? (() => 'zh')
 		this.translationConcurrency = Math.max(1, options.translationConcurrency ?? 3)
 		this.emit = options.onEvent ?? (() => {})
 		this.helperWsUrl = options.helperWsUrl
@@ -2965,13 +2985,17 @@ export class MeetingOrchestrator {
 			meetingId: detail.id,
 		})
 		const t0 = performance.now()
+		const locale = this.getLocale()
+		const notesSystemPrompt =
+			locale === 'en'
+				? 'Synthesize post-meeting notes from the provided meeting workspace and transcript. Output strict JSON with keys: title (string, concise final meeting title 3-10 words reflecting the actual discussion), tags (string[], optional 0-3 tags chosen STRICTLY from Available Tags by exact name or id — never invent tags not in Available Tags), overview (string), decisions (string[]), actions (Array<{id:string,text:string,owner?:string,done:boolean}>), risks (string[]), chapters (Array<{at:number,label:string}>). Output all prose in concise, natural English while keeping proper nouns and identifiers verbatim.'
+				: 'Synthesize post-meeting notes from the provided meeting workspace and transcript. Output strict JSON with keys: title (string, concise final meeting title 6-24 chars reflecting the actual discussion), tags (string[], optional 0-3 tags chosen STRICTLY from Available Tags by exact name or id — never invent tags not in Available Tags), overview (string), decisions (string[]), actions (Array<{id:string,text:string,owner?:string,done:boolean}>), risks (string[]), chapters (Array<{at:number,label:string}>). Use Chinese while keeping technical identifiers verbatim.'
 		try {
 			const raw = await this.getLlm().generateText({
-				systemPrompt:
-					'Synthesize post-meeting notes from the provided meeting workspace and transcript. Output strict JSON with keys: title (string, concise final meeting title 6-24 chars reflecting the actual discussion), tags (string[], optional 0-3 tags chosen STRICTLY from Available Tags by exact name or id — never invent tags not in Available Tags), overview (string), decisions (string[]), actions (Array<{id:string,text:string,owner?:string,done:boolean}>), risks (string[]), chapters (Array<{at:number,label:string}>). Use Chinese while keeping technical identifiers verbatim.',
+				systemPrompt: notesSystemPrompt,
 				userPrompt: [
 					`Meeting: ${detail.title} (${detail.scene})`,
-					`Scene Guidance: ${getSceneTemplate(detail.scene).promptGuidance}`,
+					`Scene Guidance: ${getSceneTemplate(detail.scene, locale).promptGuidance}`,
 					`Agenda: ${detail.agenda || 'N/A'}`,
 					`Available Tags: ${JSON.stringify(availableTags.map((t) => ({ id: t.id, name: t.name })))}`,
 					`Entities: ${JSON.stringify(detail.workspace.entities)}`,
@@ -3273,7 +3297,7 @@ export class MeetingOrchestrator {
 			`MEETING_DESCRIPTION: ${detail.description || '(none)'}`,
 			`CURRENT_TAG_IDS: ${JSON.stringify(detail.tagIds)}`,
 			`AVAILABLE_TAGS: ${JSON.stringify(availableTags)}`,
-			`SCENE_TEMPLATE_GUIDANCE: ${getSceneTemplate(detail.scene).promptGuidance}`,
+			`SCENE_TEMPLATE_GUIDANCE: ${getSceneTemplate(detail.scene, this.getLocale()).promptGuidance}`,
 			`AGENDA: ${detail.agenda || '(none)'}`,
 			`GLOSSARY: ${this.vault.getGlossary().slice(0, 40).join(', ')}`,
 			`ROSO_PROGRESS: ${JSON.stringify(progress)}`,
@@ -3760,7 +3784,7 @@ export class MeetingOrchestrator {
 		const t0 = performance.now()
 		try {
 			const res = await this.getLlm().generateWithTools({
-				systemPrompt: WORKSPACE_SYSTEM_PROMPT,
+				systemPrompt: getWorkspaceSystemPrompt(this.getLocale()),
 				userPrompt: promptSections.join('\n\n'),
 				tools: WORKSPACE_TOOLS,
 				reasoningEffort: this.getEffort(),
@@ -3864,10 +3888,13 @@ export class MeetingOrchestrator {
 			meetingId,
 		})
 		const t0 = performance.now()
+		const locale = this.getLocale()
 		try {
 			const reply = await this.getLlm().generateText({
 				systemPrompt:
-					'You are Rosō meeting copilot. Answer concisely in Chinese based ONLY on the provided meeting workspace, post-meeting notes, and transcript. Keep technical identifiers in English.',
+					locale === 'en'
+						? 'You are Rosō meeting copilot. Answer concisely in English based ONLY on the provided meeting workspace, post-meeting notes, and transcript.'
+						: 'You are Rosō meeting copilot. Answer concisely in Chinese based ONLY on the provided meeting workspace, post-meeting notes, and transcript. Keep technical identifiers in English.',
 				userPrompt: [
 					`Meeting: ${detail.title} (${detail.scene})`,
 					`Entities: ${JSON.stringify(detail.workspace.entities)}`,

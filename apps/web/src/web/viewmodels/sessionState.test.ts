@@ -616,6 +616,7 @@ describe('sessionState ViewModel reducer', () => {
 		const geminiSettings = {
 			workspaceRootDir: '/tmp/vault',
 			theme: 'light' as const,
+			locale: 'zh' as const,
 			llm: {
 				baseUrl: 'http://127.0.0.1:3425/v1',
 				model: 'group/workflow',
@@ -1170,6 +1171,33 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(maiStage.stt.model, 'mai-transcribe-2-streaming')
 		assert.equal(maiStage.stt.meta, 'Entra ID · 16kHz')
 		assert.equal(maiStage.stt.state, 'busy')
+
+		// English locale derives English labels across monitor and live stage chips
+		const enMonitor = summarizeSystemMonitor({
+			meetings: [],
+			settings: { ...maiConfigured, locale: 'en' },
+			helperReachable: false,
+			daemonError: null,
+			telemetry: [],
+			aiStatus: createInitialSessionState().aiStatus,
+			locale: 'en',
+		})
+		assert.equal(enMonitor.subsystems.daemon.label, 'Daemon Online')
+		assert.equal(enMonitor.subsystems.helper.label, 'Standby')
+		assert.equal(enMonitor.subsystems.stt.label, 'Ready')
+
+		const enStage = deriveLiveStageModels({
+			settings: { ...maiConfigured, locale: 'en' },
+			telemetry: [],
+			paused: false,
+			interimActive: false,
+			audioActive: false,
+			translateEnabled: false,
+			locale: 'en',
+		})
+		assert.equal(enStage.stt.label, 'STT')
+		assert.equal(enStage.stt.statusText, 'Listening')
+		assert.equal(enStage.translation.statusText, 'Off')
 	})
 
 	it('tracks idle_warning lifecycle and computes vertical meeting timeline bins, synced nodes, and speaker candidates', () => {

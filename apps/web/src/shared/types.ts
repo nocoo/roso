@@ -1,5 +1,7 @@
 export type AudioTrack = 'mic' | 'remote'
 
+export type UiLocale = 'zh' | 'en'
+
 export type RecordingMode = 'dual' | 'mic' | 'remote'
 
 export type MeetingScene =
@@ -300,6 +302,7 @@ export interface AudioIntelHealth {
 export interface AppSettings {
 	workspaceRootDir: string
 	theme: 'light' | 'dark'
+	locale: UiLocale
 	llm: LlmConfig
 	translationLlm: LlmConfig
 	stt: {
@@ -321,6 +324,7 @@ export interface AppSettings {
 export interface PublicAppSettings {
 	workspaceRootDir: string
 	theme: 'light' | 'dark'
+	locale: UiLocale
 	llm: PublicLlmConfig
 	translationLlm: PublicLlmConfig
 	stt: {

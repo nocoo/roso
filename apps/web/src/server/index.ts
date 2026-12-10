@@ -479,6 +479,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			},
 			getReasoningEffort: () => settings.get().llm.reasoningEffort,
 			getTranslationReasoningEffort: () => settings.get().translationLlm.reasoningEffort,
+			getUiLocale: () => settings.get().locale,
 			onEvent: broadcast,
 			helperWsUrl,
 			periodicIntervalMs: options.periodicIntervalMs,

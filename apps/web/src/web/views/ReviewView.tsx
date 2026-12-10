@@ -36,7 +36,7 @@ import {
 	X,
 } from '@nocoo/basalt/icons'
 import { useEffect, useRef, useState } from 'react'
-import { getSceneTemplate } from '../../shared/sceneTemplates.ts'
+import { getSceneLabel, getSceneTemplate } from '../../shared/sceneTemplates.ts'
 import type {
 	AudioTrack,
 	MeetingDetail,
@@ -58,6 +58,7 @@ import {
 	useSelectionComposer,
 } from '../components/ui.tsx'
 import { EntitiesSection } from '../components/WorkspaceDoc.tsx'
+import { useI18n } from '../i18n.tsx'
 import { type AppViewTab, formatDurationClock } from '../viewmodels/sessionState.ts'
 import type { CreateMeetingFormInput } from '../viewmodels/useMeetingSessionViewModel.ts'
 import { NewMeetingModal } from './MeetingsView.tsx'
@@ -118,6 +119,7 @@ export function ReviewView({
 	onOpenView: (view: AppViewTab) => void
 	notify: (text: string) => void
 }) {
+	const { locale, t } = useI18n()
 	const [tab, setTab] = useState<'notes' | 'transcript' | 'artifacts'>('notes')
 	const [position, setPosition] = useState(0)
 	const [playing, setPlaying] = useState(false)
@@ -139,15 +141,24 @@ export function ReviewView({
 	if (!meeting) {
 		return (
 			<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
-				<PageHeader title="会后复盘" description="音文同步回听 · 划选批注精修 · 插件交付物" />
+				<PageHeader
+					title={t('会后复盘', 'Review')}
+					description={t(
+						'音文同步回听 · 划选批注精修 · 插件交付物',
+						'Synced audio playback · AI note refinement · Plugin artifacts',
+					)}
+				/>
 				<LayerCard className="flex flex-1 items-center justify-center md:min-h-0">
 					<Empty
 						icon={<Clapperboard />}
-						title="尚未选择要复盘的会议"
-						description="从会议库选择任意已完成会议，即可对照双轨录音阅读纪要并运行 PPTX 等后处理插件。"
+						title={t('尚未选择要复盘的会议', 'No meeting selected')}
+						description={t(
+							'从会议库选择任意已完成会议，即可对照双轨录音阅读纪要并运行 PPTX 等后处理插件。',
+							'Pick any completed meeting from Meetings to replay audio, refine notes, and run plugins.',
+						)}
 						action={
 							<Button icon={<Plus />} onClick={() => onOpenView('meetings')}>
-								打开会议库
+								{t('打开会议库', 'Open Meetings')}
 							</Button>
 						}
 					/>
@@ -158,7 +169,9 @@ export function ReviewView({
 
 	const durationMax = Math.max(1, audioDurationSec ?? meeting.durationSec)
 	const chapters =
-		meeting.notes.chapters.length > 0 ? meeting.notes.chapters : [{ at: 0, label: '会议纪要总览' }]
+		meeting.notes.chapters.length > 0
+			? meeting.notes.chapters
+			: [{ at: 0, label: t('会议纪要总览', 'Meeting Overview') }]
 	const activeChapter = [...chapters].reverse().find((c) => c.at <= position) ?? chapters[0]
 	const revisingNotes = meeting.annotations.filter(
 		(a) => a.scope === 'notes' && a.status !== 'applied',
@@ -186,7 +199,7 @@ export function ReviewView({
 		} else {
 			void el.play().then(
 				() => setPlaying(true),
-				() => notify('当前会议暂无可播放音频轨'),
+				() => notify(t('当前会议暂无可播放音频轨', 'No playable audio track for this meeting')),
 			)
 		}
 	}
@@ -202,12 +215,12 @@ export function ReviewView({
 			quote,
 			note,
 		})
-		notify('已提交 AI 精修 notes.md')
+		notify(t('已提交 AI 精修 notes.md', 'Submitted note for AI revision'))
 	}
 
 	const activeTrackToPlay: AudioTrack =
 		audioTrack === 'remote' && meeting.hasAudio.remote ? 'remote' : 'mic'
-	const template = getSceneTemplate(meeting.scene)
+	const template = getSceneTemplate(meeting.scene, locale)
 	const showActionsSection = template.showActions || meeting.notes.actions.length > 0
 
 	return (
@@ -224,12 +237,12 @@ export function ReviewView({
 									if (!clean) return
 									void onRenameMeeting(meeting.id, clean).then(() => {
 										setEditingTitleForId(null)
-										notify('会议标题已更新')
+										notify(t('会议标题已更新', 'Meeting title updated'))
 									})
 								}}
 							>
 								<Input
-									aria-label="编辑会议标题"
+									aria-label={t('编辑会议标题', 'Edit meeting title')}
 									value={titleDraft}
 									className="min-w-56 max-w-md"
 									onChange={(e) => setTitleDraft(e.target.value)}
@@ -243,7 +256,7 @@ export function ReviewView({
 								<Button
 									size="icon"
 									icon={<Check />}
-									aria-label="保存标题"
+									aria-label={t('保存标题', 'Save title')}
 									type="submit"
 									disabled={!titleDraft.trim()}
 								/>
@@ -251,7 +264,7 @@ export function ReviewView({
 									size="icon"
 									variant="outline"
 									icon={<X />}
-									aria-label="取消编辑标题"
+									aria-label={t('取消编辑标题', 'Cancel edit')}
 									onClick={() => {
 										setEditingTitleForId(null)
 										setTitleDraft(meeting.title)
@@ -265,8 +278,8 @@ export function ReviewView({
 									variant="ghost"
 									size="icon-sm"
 									icon={<Pencil />}
-									aria-label="修改会议标题"
-									title="点击修改会议标题"
+									aria-label={t('修改会议标题', 'Rename meeting')}
+									title={t('点击修改会议标题', 'Rename meeting')}
 									onClick={() => {
 										setTitleDraft(meeting.title)
 										setEditingTitleForId(meeting.id)
@@ -278,19 +291,22 @@ export function ReviewView({
 						meeting.title
 					)
 				}
-				description={`${new Date(meeting.createdAt).toLocaleDateString('zh-CN')} · ${meeting.scene} · ${meeting.status === 'completed' ? '已完成' : '进行中'}`}
+				description={`${new Date(meeting.createdAt).toLocaleDateString(locale === 'en' ? 'en-US' : 'zh-CN')} · ${getSceneLabel(meeting.scene, locale)} · ${meeting.status === 'completed' ? t('已完成', 'Completed') : t('进行中', 'Active')}`}
 				actions={
 					<>
 						<SegmentControl
-							aria-label="视图"
+							aria-label={t('视图', 'View')}
 							value={tab}
 							onValueChange={(v) => setTab(v as 'notes' | 'transcript' | 'artifacts')}
 							options={[
-								{ value: 'notes', label: '纪要' },
-								{ value: 'transcript', label: '逐字稿' },
+								{ value: 'notes', label: t('纪要', 'Notes') },
+								{ value: 'transcript', label: t('逐字稿', 'Transcript') },
 								{
 									value: 'artifacts',
-									label: succeededRuns.length > 0 ? `产物 · ${succeededRuns.length}` : '产物',
+									label:
+										succeededRuns.length > 0
+											? `${t('产物', 'Artifacts')} · ${succeededRuns.length}`
+											: t('产物', 'Artifacts'),
 								},
 							]}
 						/>
@@ -301,15 +317,24 @@ export function ReviewView({
 								icon={<Mic />}
 								className="shrink-0 whitespace-nowrap"
 								disabled={busyAction || !sttConfigured}
-								title={!sttConfigured ? '请先在设置中配置语音转录 Key' : '恢复并继续录制'}
+								title={
+									!sttConfigured
+										? t('请先在设置中配置语音转录 Key', 'Configure STT in Settings first')
+										: t('恢复并继续录制', 'Resume recording')
+								}
 								onClick={() =>
 									void onResumeMeeting(meeting.id).then(
-										() => notify('已恢复会议录制'),
-										(err) => toast.danger(err instanceof Error ? err.message : '恢复录制失败'),
+										() => notify(t('已恢复会议录制', 'Resumed recording')),
+										(err) =>
+											toast.danger(
+												err instanceof Error
+													? err.message
+													: t('恢复录制失败', 'Failed to resume recording'),
+											),
 									)
 								}
 							>
-								继续录制
+								{t('继续录制', 'Resume')}
 							</Button>
 						) : null}
 
@@ -319,18 +344,18 @@ export function ReviewView({
 									variant="outline"
 									size="icon"
 									icon={<MoreHorizontal />}
-									aria-label="更多插件"
+									aria-label={t('更多插件', 'More actions')}
 								/>
 							</DropdownMenuTrigger>
 							<DropdownMenuContent align="end">
 								<DropdownMenuItem onSelect={() => setRunningPlugin('weekly-report')}>
 									<Mail className="size-basalt-icon" />
-									生成跟进邮件
+									{t('生成跟进邮件', 'Follow-up Email')}
 								</DropdownMenuItem>
 								<DropdownMenuSeparator />
 								<DropdownMenuItem onSelect={() => setCreatingFollowUp(true)}>
 									<BookPlus className="size-basalt-icon" />
-									新建关联会议
+									{t('新建关联会议', 'New Follow-up Meeting')}
 								</DropdownMenuItem>
 							</DropdownMenuContent>
 						</DropdownMenu>
@@ -340,7 +365,7 @@ export function ReviewView({
 							className="shrink-0 whitespace-nowrap"
 							onClick={() => setRunningPlugin('pptx-deck')}
 						>
-							生成 PPTX
+							{t('生成 PPTX', 'Build PPTX')}
 						</Button>
 					</>
 				}
@@ -355,7 +380,12 @@ export function ReviewView({
 							onMouseUp={composer.onMouseUp}
 						>
 							<div className="flex items-center justify-between gap-basalt-space-sm">
-								<Code>notes.md · 终版 · 选中文字可让 AI 继续精修</Code>
+								<Code>
+									{t(
+										'notes.md · 终版 · 选中文字可让 AI 继续精修',
+										'notes.md · Final · Select text to ask AI to refine',
+									)}
+								</Code>
 							</div>
 
 							<section data-target="notes:summary">
@@ -366,7 +396,7 @@ export function ReviewView({
 											variant="ghost"
 											size="icon-sm"
 											icon={<MessageSquarePlus />}
-											aria-label="批注纪要"
+											aria-label={t('批注纪要', 'Annotate notes')}
 											onClick={(e) =>
 												composer.openFor(
 													{
@@ -381,7 +411,9 @@ export function ReviewView({
 									}
 								>
 									<Text size="sm" className="leading-relaxed">
-										{meeting.notes.overview || meeting.overview || '暂无会后总览'}
+										{meeting.notes.overview ||
+											meeting.overview ||
+											t('暂无会后总览', 'No summary yet')}
 									</Text>
 								</SectionRule>
 							</section>
@@ -413,7 +445,7 @@ export function ReviewView({
 
 							{revisingNotes.map((ann) => (
 								<div key={ann.id} className="flex items-center gap-basalt-space-sm">
-									<Badge tone="info">AI 修订中</Badge>
+									<Badge tone="info">{t('AI 修订中', 'AI Revising')}</Badge>
 									<Text size="sm">{ann.note}</Text>
 								</div>
 							))}
@@ -480,7 +512,10 @@ export function ReviewView({
 							onMouseUp={composer.onMouseUp}
 						>
 							{meeting.turns.length === 0 ? (
-								<Empty title="本场会议没有转录片段" size="sm" />
+								<Empty
+									title={t('本场会议没有转录片段', 'No transcript turns recorded')}
+									size="sm"
+								/>
 							) : (
 								meeting.turns.map((turn) => {
 									const tone = speakerTone(turn.track, turn.speaker, speakerOrderMap)
@@ -495,7 +530,7 @@ export function ReviewView({
 												<ParalinguisticBadge paralinguistics={turn.paralinguistics} />
 												{turn.overlap ? (
 													<Badge tone="warning" variant="soft">
-														重叠插话
+														{t('重叠插话', 'Overlap')}
 													</Badge>
 												) : null}
 												<Button
@@ -531,11 +566,14 @@ export function ReviewView({
 							{succeededRuns.length === 0 ? (
 								<Empty
 									icon={<Presentation />}
-									title="尚未生成会后产物"
-									description="点击右上角「生成 PPTX」或菜单中的「生成跟进邮件」，由插件提炼交付物。"
+									title={t('尚未生成会后产物', 'No artifacts yet')}
+									description={t(
+										'点击右上角「生成 PPTX」或菜单中的「生成跟进邮件」，由插件提炼交付物。',
+										'Click "Build PPTX" or "Follow-up Email" above to generate deliverables.',
+									)}
 									action={
 										<Button icon={<Presentation />} onClick={() => setRunningPlugin('pptx-deck')}>
-											生成本场 PPTX
+											{t('生成本场 PPTX', 'Build Meeting PPTX')}
 										</Button>
 									}
 								/>
@@ -554,18 +592,18 @@ export function ReviewView({
 					<LayerCard>
 						<LayerCard.Header>
 							<div className="min-w-0 flex-1 space-y-basalt-space-xs">
-								<LayerCard.Title>回听</LayerCard.Title>
+								<LayerCard.Title>{t('回听', 'Playback')}</LayerCard.Title>
 								<LayerCard.Description className="truncate font-basalt-mono">
 									{meeting.hasAudio.mic && meeting.hasAudio.remote
 										? 'mic.wav · remote.wav'
 										: meeting.hasAudio.mic
 											? 'mic.wav'
-											: '无录音文件'}
+											: t('无录音文件', 'No audio files')}
 								</LayerCard.Description>
 							</div>
 							{meeting.hasAudio.mic && meeting.hasAudio.remote ? (
 								<SegmentControl
-									aria-label="音轨切换"
+									aria-label={t('音轨切换', 'Audio track')}
 									className="shrink-0"
 									value={activeTrackToPlay}
 									onValueChange={(v) => {
@@ -573,8 +611,8 @@ export function ReviewView({
 										setAudioTrack(v as AudioTrack)
 									}}
 									options={[
-										{ value: 'mic', label: '我' },
-										{ value: 'remote', label: '远端' },
+										{ value: 'mic', label: t('我', 'Me') },
+										{ value: 'remote', label: t('远端', 'Remote') },
 									]}
 								/>
 							) : null}
@@ -601,15 +639,15 @@ export function ReviewView({
 									size="icon"
 									className="shrink-0"
 									icon={playing ? <Pause /> : <Play />}
-									aria-label={playing ? '暂停' : '播放'}
+									aria-label={playing ? t('暂停', 'Pause') : t('播放', 'Play')}
 									disabled={!meeting.hasAudio.mic && !meeting.hasAudio.remote}
 									onClick={togglePlay}
 								/>
 								<div className="min-w-0 flex-1 space-y-basalt-space-xs">
 									<div className="px-0.5 py-1.5">
 										<Slider
-											aria-label="播放进度"
-											labels={['播放进度']}
+											aria-label={t('播放进度', 'Playback position')}
+											labels={[t('播放进度', 'Playback position')]}
 											min={0}
 											max={durationMax}
 											value={[Math.min(position, durationMax)]}
@@ -646,25 +684,29 @@ export function ReviewView({
 
 					<LayerCard>
 						<LayerCard.Header>
-							<LayerCard.Title>系列与标签</LayerCard.Title>
+							<LayerCard.Title>{t('系列与标签', 'Series & Tags')}</LayerCard.Title>
 						</LayerCard.Header>
 						<LayerCard.Body>
 							<DescriptionList columns={1}>
-								<DescriptionList.Item term="系列">
+								<DescriptionList.Item term={t('系列', 'Series')}>
 									<SeriesPicker
 										size="sm"
-										aria-label="复盘所属系列"
+										aria-label={t('复盘所属系列', 'Review series')}
 										value={meeting.seriesId}
 										series={series}
 										onCreateSeries={onCreateSeries}
 										onChange={(nextSeriesId) =>
 											void onUpdateMeetingMeta(meeting.id, { seriesId: nextSeriesId }).then(() =>
-												notify(nextSeriesId ? '已关联到系列' : '已取消系列关联'),
+												notify(
+													nextSeriesId
+														? t('已关联到系列', 'Linked to series')
+														: t('已取消系列关联', 'Unlinked from series'),
+												),
 											)
 										}
 									/>
 								</DescriptionList.Item>
-								<DescriptionList.Item term="标签">
+								<DescriptionList.Item term={t('标签', 'Tags')}>
 									<TagPicker
 										tags={tags}
 										selectedIds={meeting.tagIds}
@@ -682,7 +724,7 @@ export function ReviewView({
 							<LayerCard.Header>
 								<div className="min-w-0 space-y-basalt-space-xs">
 									<LayerCard.Title>{sug.title}</LayerCard.Title>
-									<LayerCard.Description>note-suggestion</LayerCard.Description>
+									<LayerCard.Description>{t('AI 建议', 'AI Suggestion')}</LayerCard.Description>
 								</div>
 							</LayerCard.Header>
 							<LayerCard.Body className="space-y-basalt-space-md">
@@ -696,10 +738,10 @@ export function ReviewView({
 											targetId: sug.targetId,
 											quote: sug.title,
 											note: sug.suggestedNote,
-										}).then(() => notify('已交由 AI 执行修订建议'))
+										}).then(() => notify(t('已交由 AI 执行修订建议', 'Submitted suggestion to AI')))
 									}
 								>
-									交由 AI 修改
+									{t('交由 AI 修改', 'Apply with AI')}
 								</Button>
 							</LayerCard.Body>
 						</LayerCard>
@@ -750,7 +792,7 @@ export function ReviewView({
 				onStart={async (form) => {
 					const started = await onCreateFollowUp(form)
 					setCreatingFollowUp(false)
-					notify(`已开启关联会议 · ${started.title}`)
+					notify(`${t('已开启关联会议', 'Started follow-up meeting')} · ${started.title}`)
 				}}
 			/>
 		</div>

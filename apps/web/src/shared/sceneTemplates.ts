@@ -1,4 +1,4 @@
-import type { MeetingScene } from './types.ts'
+import type { MeetingScene, UiLocale } from './types.ts'
 
 export interface SceneTemplate {
 	overviewTitle: string
@@ -14,6 +14,24 @@ export interface SceneTemplate {
 	promptGuidance: string
 }
 
+const SCENE_LABELS_EN: Record<MeetingScene, string> = {
+	技术评审: 'Tech Review',
+	'1v1': '1v1',
+	周会: 'Weekly Sync',
+	客户交流: 'Customer Call',
+	医疗问诊: 'Medical Visit',
+	家庭讨论: 'Family Chat',
+	讲座: 'Talk / Lecture',
+	学习课程: 'Study Course',
+}
+
+export function getSceneLabel(scene: MeetingScene | string, locale: UiLocale = 'zh'): string {
+	if (locale === 'en' && scene in SCENE_LABELS_EN) {
+		return SCENE_LABELS_EN[scene as MeetingScene]
+	}
+	return scene
+}
+
 const DEFAULT_TEMPLATE: SceneTemplate = {
 	overviewTitle: '全局总览',
 	overviewEmpty: '正在监听双轨转录，AI 将随讨论演进自动提炼总览、关键决策与待办事项…',
@@ -27,6 +45,22 @@ const DEFAULT_TEMPLATE: SceneTemplate = {
 	risksTitle: '风险与待确认',
 	promptGuidance:
 		'Standard team/engineering meeting: synthesize overview, explicit decisions, and concrete action items with owners.',
+}
+
+const DEFAULT_TEMPLATE_EN: SceneTemplate = {
+	overviewTitle: 'Executive Overview',
+	overviewEmpty:
+		'Listening to dual-track transcript. AI will distill overview, key decisions, and action items as the discussion unfolds…',
+	showDecisions: true,
+	decisionsTitle: 'Key Decisions',
+	decisionsEmpty: 'Waiting for explicit conclusions…',
+	showActions: true,
+	actionsTitle: 'Action Items',
+	actionsEmpty: 'No action items yet',
+	entitiesTitle: 'People & Terms',
+	risksTitle: 'Risks & Open Questions',
+	promptGuidance:
+		'Standard team/engineering meeting: synthesize overview, explicit decisions, and concrete action items with owners in concise English.',
 }
 
 const SCENE_TEMPLATES: Partial<Record<MeetingScene, SceneTemplate>> = {
@@ -116,9 +150,104 @@ const SCENE_TEMPLATES: Partial<Record<MeetingScene, SceneTemplate>> = {
 	},
 }
 
-export function getSceneTemplate(scene?: MeetingScene | string): SceneTemplate {
-	if (scene && scene in SCENE_TEMPLATES) {
-		return SCENE_TEMPLATES[scene as MeetingScene] ?? DEFAULT_TEMPLATE
+const SCENE_TEMPLATES_EN: Partial<Record<MeetingScene, SceneTemplate>> = {
+	学习课程: {
+		overviewTitle: 'Course Summary',
+		overviewEmpty:
+			'Listening to the course. AI will distill key concepts and structured knowledge…',
+		showDecisions: true,
+		decisionsTitle: 'Core Concepts',
+		decisionsEmpty: 'Waiting for key concepts and takeaways…',
+		showActions: false,
+		actionsTitle: 'Exercises',
+		actionsEmpty: 'No exercises yet',
+		entitiesTitle: 'Key Concepts & People',
+		risksTitle: 'Pitfalls & Follow-up',
+		promptGuidance:
+			'Course/study session: extract core concepts, definitions, frameworks, and key takeaways in English. Do NOT fabricate Action Items unless explicit assignments are stated.',
+	},
+	讲座: {
+		overviewTitle: 'Talk Summary',
+		overviewEmpty: 'Listening to the talk. AI will distill speaker theses, insights, and evidence…',
+		showDecisions: true,
+		decisionsTitle: 'Key Theses',
+		decisionsEmpty: 'Waiting for speaker arguments…',
+		showActions: false,
+		actionsTitle: 'Further Reading',
+		actionsEmpty: 'Nothing listed yet',
+		entitiesTitle: 'Speakers & Concepts',
+		risksTitle: 'Debates & Open Points',
+		promptGuidance:
+			'Talk/lecture session: capture speaker theses, insights, evidence, and notable examples in English. Do NOT fabricate Action Items.',
+	},
+	医疗问诊: {
+		overviewTitle: 'Consultation Summary',
+		overviewEmpty:
+			'Listening to the consultation. AI will organize symptoms, assessment, and medical advice…',
+		showDecisions: true,
+		decisionsTitle: 'Assessment & Advice',
+		decisionsEmpty: 'Waiting for clinical notes…',
+		showActions: true,
+		actionsTitle: 'Medication & Follow-up',
+		actionsEmpty: 'No follow-up items yet',
+		entitiesTitle: 'Symptoms, Meds & Clinicians',
+		risksTitle: 'Precautions & Risks',
+		promptGuidance:
+			'Medical consultation: accurately record symptoms, clinical assessment, medication dosage/frequency, precautions, and follow-up timing in English.',
+	},
+	家庭讨论: {
+		overviewTitle: 'Discussion Summary',
+		overviewEmpty: 'Listening to the discussion. AI will summarize agreements and family plans…',
+		showDecisions: true,
+		decisionsTitle: 'Agreements',
+		decisionsEmpty: 'Waiting for shared plans…',
+		showActions: true,
+		actionsTitle: 'Chores & Plans',
+		actionsEmpty: 'No plans yet',
+		entitiesTitle: 'Members & Topics',
+		risksTitle: 'Open Items',
+		promptGuidance:
+			'Family discussion: capture shared plans, preferences, and practical arrangements in concise, warm English.',
+	},
+	'1v1': {
+		overviewTitle: '1v1 Summary',
+		overviewEmpty: 'Listening to the 1v1. AI will capture feedback, goals, and next steps…',
+		showDecisions: true,
+		decisionsTitle: 'Alignment & Feedback',
+		decisionsEmpty: 'Waiting for key points…',
+		showActions: true,
+		actionsTitle: 'Follow-ups',
+		actionsEmpty: 'No follow-ups yet',
+		entitiesTitle: 'People & Projects',
+		risksTitle: 'Blockers & Risks',
+		promptGuidance:
+			'1v1 conversation: focus on mutual feedback, blockers, growth goals, and concrete next steps in English.',
+	},
+	客户交流: {
+		overviewTitle: 'Call Summary',
+		overviewEmpty:
+			'Listening to the customer call. AI will extract requirements, objections, and commitments…',
+		showDecisions: true,
+		decisionsTitle: 'Requirements & Outcomes',
+		decisionsEmpty: 'Waiting for customer requirements…',
+		showActions: true,
+		actionsTitle: 'Deliverables & Next Steps',
+		actionsEmpty: 'No follow-ups yet',
+		entitiesTitle: 'Customer & Product',
+		risksTitle: 'Objections & Risks',
+		promptGuidance:
+			'Customer call: capture customer pain points, requirements, objections, commitments, and concrete follow-ups in English.',
+	},
+}
+
+export function getSceneTemplate(
+	scene?: MeetingScene | string,
+	locale: UiLocale = 'zh',
+): SceneTemplate {
+	const table = locale === 'en' ? SCENE_TEMPLATES_EN : SCENE_TEMPLATES
+	const fallback = locale === 'en' ? DEFAULT_TEMPLATE_EN : DEFAULT_TEMPLATE
+	if (scene && scene in table) {
+		return table[scene as MeetingScene] ?? fallback
 	}
-	return DEFAULT_TEMPLATE
+	return fallback
 }

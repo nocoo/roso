@@ -17,6 +17,7 @@ import type {
 	RecordingMode,
 	TagColor,
 	TranslationSettings,
+	UiLocale,
 	UserAnnotation,
 	WorkspaceTag,
 } from '../../shared/types.ts'
@@ -179,7 +180,12 @@ export function useMeetingSessionViewModel() {
 					setState((prev) => reduceLiveWsEvent(prev, parsed))
 					if (parsed.type === 'meeting_auto_ended') {
 						const mins = Math.max(1, Math.round(parsed.idleSec / 60))
-						toast.warning(`已连续 ${mins} 分钟未检测到新转录，会议已自动结束`)
+						const isEn = typeof document !== 'undefined' && document.documentElement.lang === 'en'
+						toast.warning(
+							isEn
+								? `No new transcript for ${mins} min; meeting auto-ended`
+								: `已连续 ${mins} 分钟未检测到新转录，会议已自动结束`,
+						)
 						void fetchMeetingDetail(parsed.meetingId, 'review').catch(() => {})
 					}
 				} catch {
@@ -603,6 +609,7 @@ export function useMeetingSessionViewModel() {
 		async (patch: {
 			workspaceRootDir?: string
 			theme?: 'light' | 'dark'
+			locale?: UiLocale
 			llm?: Partial<AppSettings['llm']>
 			translationLlm?: Partial<AppSettings['translationLlm']>
 			stt?: Partial<AppSettings['stt']>

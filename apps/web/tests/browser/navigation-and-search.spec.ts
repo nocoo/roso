@@ -85,6 +85,22 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 			await themeBtn.click()
 		}
 		expect(flipped).toBe(true)
+
+		// Top-right language switcher toggles UI between ZH and EN and persists to /api/settings
+		const localeBtn = page.getByTestId('locale-toggle')
+		await expect(localeBtn).toBeVisible()
+		await localeBtn.click()
+		await expect(page.locator('html')).toHaveAttribute('lang', 'en')
+		await expect(page.getByRole('button', { name: 'Meetings', exact: true })).toBeVisible()
+		await expect(page.getByRole('button', { name: 'Live', exact: true })).toBeVisible()
+		await expect(page.getByRole('button', { name: 'Settings', exact: true })).toBeVisible()
+
+		const settingsAfterEn = await (await page.request.get('/api/settings')).json()
+		expect(settingsAfterEn.settings.locale).toBe('en')
+
+		await localeBtn.click()
+		await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN')
+		await expect(page.getByRole('button', { name: '会议库' })).toBeVisible()
 	})
 
 	test('searches meetings via CommandPalette FTS5, filters library, handles no-match state, and jumps directly', async ({

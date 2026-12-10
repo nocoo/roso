@@ -2280,4 +2280,74 @@ describe('MeetingOrchestrator', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('switches workspace, copilot, and post-meeting AI prompts to English when UI locale is en', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-en-locale-'))
+		try {
+			const vault = new WorkspaceVault(dir)
+			const capturedToolSystemPrompts: string[] = []
+			const capturedTextSystemPrompts: string[] = []
+			const orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => new MockSttProvider(),
+				getLlmProvider: () => ({
+					id: 'spy-llm',
+					async generateText(req) {
+						capturedTextSystemPrompts.push(req.systemPrompt)
+						if (req.systemPrompt.includes('Synthesize post-meeting notes')) {
+							return JSON.stringify({
+								title: 'Architecture Sync',
+								overview: 'Aligned on bilingual AI output.',
+								decisions: ['Output English when UI locale is English'],
+								actions: [],
+								risks: [],
+								chapters: [{ at: 0, label: 'Overview' }],
+							})
+						}
+						return 'English copilot reply'
+					},
+					async generateWithTools(req) {
+						capturedToolSystemPrompts.push(req.systemPrompt)
+						return { text: 'ok', toolCalls: [] }
+					},
+				}),
+				getUiLocale: () => 'en',
+				periodicIntervalMs: 60_000,
+			})
+
+			const mtg = vault.createMeeting({ title: 'English Sync', scene: '技术评审', mode: 'dual' })
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-1',
+				track: 'remote',
+				speaker: 'Alice',
+				at: '00:00:05',
+				startMs: 0,
+				endMs: 5000,
+				text: 'Let us ship the English UI mode today.',
+				final: true,
+			})
+
+			await orch.runWorkspaceJob(mtg.id)
+			assert.equal(capturedToolSystemPrompts.length, 1)
+			assert.match(capturedToolSystemPrompts[0] ?? '', /in concise, natural English/)
+
+			const copilotAns = await orch.askCopilot(mtg.id, 'What did Alice say?')
+			assert.equal(copilotAns, 'English copilot reply')
+			assert.ok(capturedTextSystemPrompts.some((p) => p.includes('Answer concisely in English')))
+
+			await orch.startMeeting(mtg.id)
+			const ended = await orch.endMeeting(mtg.id)
+			assert.equal(ended.notes?.overview, 'Aligned on bilingual AI output.')
+			assert.ok(
+				capturedTextSystemPrompts.some((p) =>
+					p.includes('Output all prose in concise, natural English'),
+				),
+			)
+
+			await orch.closeAll()
+			vault.close()
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })
