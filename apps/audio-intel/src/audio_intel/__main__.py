@@ -50,9 +50,7 @@ def main() -> None:
 		if args.profile in ("lite", "full"):
 			jev_engine = MockAudioJevEngine(model_id=args.audio_jev_model)
 	else:
-		nemotron = NemotronDiarizationEngine(model_id=args.diarization_model)
-		nemotron.load()
-		engine = nemotron
+		engine = NemotronDiarizationEngine(model_id=args.diarization_model)
 		if args.profile in ("lite", "full"):
 			jev_engine = AudioJevEngine(model_id=args.audio_jev_model)
 
@@ -62,6 +60,7 @@ def main() -> None:
 		profile=args.profile,
 		audio_jev_model=args.audio_jev_model,
 		idle_unload_sec=args.idle_unload_sec,
+		preload_engine=not use_mock,
 	)
 	uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 

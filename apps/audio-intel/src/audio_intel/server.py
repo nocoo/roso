@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import json
 import os
@@ -66,9 +68,22 @@ class AudioIntelRuntime:
 		self.audio_jev_model = audio_jev_model
 		self.idle_unload_sec = max(0, idle_unload_sec)
 		self.active_sessions: set[str] = set()
+		self.registries: OrderedDict[str, GlobalSpeakerRegistry] = OrderedDict()
 		self.last_activity_at = time.monotonic()
 		self.consecutive_diar_errors = 0
 		self.last_diar_error: str | None = None
+
+	def get_or_create_registry(self, key: str, prefix: str) -> GlobalSpeakerRegistry:
+		existing = self.registries.get(key)
+		if existing is not None:
+			self.registries.move_to_end(key)
+			existing.reset_local_map()
+			return existing
+		reg = GlobalSpeakerRegistry(prefix=prefix)
+		self.registries[key] = reg
+		while len(self.registries) > 16:
+			self.registries.popitem(last=False)
+		return reg
 
 	def touch(self) -> None:
 		self.last_activity_at = time.monotonic()
@@ -160,6 +175,7 @@ def create_app(
 	idle_unload_sec: int = 600,
 	jev_engine: AudioJevAnalyzer | None = None,
 	on_shutdown: Callable[[], None] | None = None,
+	preload_engine: bool = False,
 ) -> Starlette:
 	resolved_jev = jev_engine
 	if resolved_jev is None and profile in ("lite", "full"):
@@ -176,8 +192,17 @@ def create_app(
 		idle_unload_sec=idle_unload_sec,
 	)
 
+	# MLX Metal GPU streams are thread-local; pin every MLX call to one dedicated worker thread.
+	mlx_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx-gpu")
+
+	async def run_mlx(fn: Callable[..., Any], *args: Any) -> Any:
+		loop = asyncio.get_running_loop()
+		return await loop.run_in_executor(mlx_executor, fn, *args)
+
 	@asynccontextmanager
 	async def lifespan(_app: Starlette):
+		if preload_engine and hasattr(engine, "load"):
+			await run_mlx(engine.load)
 		stop_event = asyncio.Event()
 
 		async def idle_reaper() -> None:
@@ -195,7 +220,7 @@ def create_app(
 					idle_for = time.monotonic() - jev.last_used_at
 					if idle_for >= runtime.idle_unload_sec:
 						_log_stderr(f"Auto-unloading Audio-Jev after {idle_for:.0f}s idle")
-						await asyncio.to_thread(jev.unload)
+						await run_mlx(jev.unload)
 
 		task = asyncio.create_task(idle_reaper())
 		try:
@@ -207,6 +232,7 @@ def create_app(
 				await task
 			except asyncio.CancelledError:
 				pass
+			mlx_executor.shutdown(wait=False, cancel_futures=True)
 
 	async def health(_request: Request) -> JSONResponse:
 		payload = runtime.health_payload()
@@ -214,8 +240,8 @@ def create_app(
 
 	async def unload(_request: Request) -> JSONResponse:
 		if runtime.jev_engine is not None:
-			await asyncio.to_thread(runtime.jev_engine.unload)
-		await asyncio.to_thread(engine.unload)
+			await run_mlx(runtime.jev_engine.unload)
+		await run_mlx(engine.unload)
 		return JSONResponse({"ok": True, "vramMb": engine.vram_mb()})
 
 	async def shutdown(_request: Request) -> JSONResponse:
@@ -264,7 +290,7 @@ def create_app(
 
 		runtime.touch()
 		try:
-			res = await asyncio.to_thread(
+			res = await run_mlx(
 				jev.analyze_wav_slice,
 				wav_path,
 				start_ms,
@@ -287,7 +313,7 @@ def create_app(
 		runtime.active_sessions.add(session_key)
 		runtime.touch()
 		try:
-			session = await asyncio.to_thread(engine.create_session, sample_rate)
+			session = await run_mlx(engine.create_session, sample_rate)
 		except Exception as exc:
 			runtime.record_diar_error(str(exc))
 			_log_stderr(f"Failed to create diarization session: {exc}\n{traceback.format_exc()}")
@@ -296,7 +322,7 @@ def create_app(
 			runtime.active_sessions.discard(session_key)
 			return
 
-		registry = GlobalSpeakerRegistry(prefix=prefix)
+		registry = runtime.get_or_create_registry(f"{meeting_id}:{prefix}", prefix)
 		tracker = DiarizationTurnTracker(min_switch_ms=min_switch_ms)
 
 		try:
@@ -314,7 +340,7 @@ def create_app(
 						continue
 					offset_ms, pcm_f32 = decoded
 					try:
-						result = await asyncio.to_thread(engine.feed_pcm, session, pcm_f32, offset_ms)
+						result = await run_mlx(engine.feed_pcm, session, pcm_f32, offset_ms)
 						runtime.record_diar_ok()
 					except Exception as exc:
 						runtime.record_diar_error(str(exc))
@@ -335,7 +361,7 @@ def create_app(
 					action = ctrl.get("type")
 					if action == "flush":
 						try:
-							result = await asyncio.to_thread(engine.flush, session)
+							result = await run_mlx(engine.flush, session)
 							runtime.record_diar_ok()
 						except Exception as exc:
 							runtime.record_diar_error(str(exc))
@@ -347,7 +373,7 @@ def create_app(
 							await websocket.send_json(ev)
 						await websocket.send_json({"type": "flushed"})
 					elif action == "reset":
-						session = await asyncio.to_thread(engine.create_session, sample_rate)
+						session = await run_mlx(engine.create_session, sample_rate)
 						registry.reset_local_map()
 						await websocket.send_json({"type": "reset_ok"})
 		except WebSocketDisconnect:
