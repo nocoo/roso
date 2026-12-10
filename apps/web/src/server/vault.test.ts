@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, it } from 'node:test'
-import { WorkspaceVault } from './vault.ts'
+import { extractSearchExcerpt, WorkspaceVault } from './vault.ts'
 import { getUserVersion, VAULT_SCHEMA_VERSION } from './vaultSchema.ts'
 
 const tempDirs: string[] = []
@@ -817,6 +817,213 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			}
 		} finally {
 			// Ensure cleanup even if reopened failed
+		}
+	})
+
+	it('searches across all meeting metadata and content (CJK & English) with source badges and turn jump info', () => {
+		assert.equal(extractSearchExcerpt('', 'abc'), '')
+		assert.equal(extractSearchExcerpt('short text', ''), 'short text')
+		assert.equal(extractSearchExcerpt('short text', 'missing'), 'short text')
+		assert.match(extractSearchExcerpt('z'.repeat(120), 'missing', 30), /…$/)
+		const longExcerpt = extractSearchExcerpt(
+			`${'a'.repeat(80)}TargetKeyword${'b'.repeat(80)}`,
+			'TargetKeyword',
+			40,
+		)
+		assert.match(longExcerpt, /^….*TargetKeyword.*…$/)
+
+		const root = mkdtempSync(join(tmpdir(), 'roso-vault-search-'))
+		tempDirs.push(root)
+		const vault = new WorkspaceVault(root)
+		try {
+			const tag = vault.createTag({ name: '云原生部署', color: 'violet' })
+			const series = vault.createSeries('架构演进双周会')
+			const mtg = vault.createMeeting({
+				title: '边缘网关方案同步',
+				scene: '技术评审',
+				seriesId: series.id,
+				tagIds: [tag.id],
+				agenda: '评审零停机灰度发布策略',
+			})
+			vault.updateMeetingMeta(mtg.id, { description: '聚焦边缘节点热更新链路' })
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-search-1',
+				at: '00:03:15',
+				track: 'remote',
+				speaker: '林工',
+				text: '我们建议把熔断阈值调到两百毫秒以内避免雪崩效应',
+				translation: 'Keep circuit breaker threshold under 200ms',
+				startMs: 195_000,
+				endMs: 202_000,
+				final: true,
+			})
+			vault.saveWorkspace(mtg.id, {
+				meetingId: mtg.id,
+				revision: 2,
+				executiveSummary: {
+					overview: '网关热更新链路已确认',
+					decisions: ['引入金丝雀流量镜像'],
+					actions: [{ id: 'a-1', text: '补齐压测脚本', owner: '林工', done: false }],
+				},
+				entities: [{ id: 'e-1', name: 'EnvoyProxy', kind: 'term', aliases: ['边车代理'] }],
+				timelineNodes: [
+					{
+						id: 'n-1',
+						time: '00:03',
+						title: '熔断策略讨论',
+						blocks: [
+							{
+								id: 'b-1',
+								type: 'markdown',
+								content: '支持动态下发限流规则',
+								anchors: [],
+								revision: 1,
+							},
+							{
+								id: 'b-2',
+								type: 'list',
+								style: 'bullet',
+								items: [{ text: '优先灰度华东集群' }],
+								anchors: [],
+								revision: 1,
+							},
+							{
+								id: 'b-3',
+								type: 'diagram',
+								caption: '流量切换拓扑',
+								code: '',
+								steps: ['入口网关', '金丝雀池'],
+								anchors: [],
+								revision: 1,
+							},
+							{
+								id: 'b-4',
+								type: 'wireframe',
+								title: '监控大盘草图',
+								layout: {},
+								anchors: [],
+								revision: 1,
+							},
+						],
+					},
+				],
+			})
+			vault.saveNotes(mtg.id, {
+				overview: '终版纪要：采用渐进式发布',
+				decisions: ['引入金丝雀流量镜像'],
+				actions: [{ id: 'a-1', text: '补齐压测脚本', owner: '林工', done: false }],
+				risks: ['旧版本回滚兼容窗口'],
+				chapters: [{ at: 195, label: '熔断阈值确认' }],
+			})
+			vault.upsertAnnotation({
+				id: 'ann-s1',
+				meetingId: mtg.id,
+				scope: 'notes',
+				targetId: 'summary',
+				quote: '渐进式发布',
+				note: '需补充回滚演练清单',
+				status: 'applied',
+				createdAt: '00:04:00',
+			})
+
+			assert.deepEqual(vault.searchVault('   '), [])
+
+			// 1. Title & series & tag & meta matches
+			const titleHits = vault.searchVault('边缘网关', { scope: 'meta' })
+			assert.equal(titleHits.length, 1)
+			assert.ok(titleHits[0]?.matchedSources.includes('title'))
+
+			const tagHits = vault.searchVault('云原生', { scope: 'meta' })
+			assert.equal(tagHits.length, 1)
+			assert.ok(tagHits[0]?.matchedSources.includes('tag'))
+
+			const seriesHits = vault.searchVault('架构演进', { scope: 'meta' })
+			assert.equal(seriesHits.length, 1)
+			assert.ok(seriesHits[0]?.matchedSources.includes('series'))
+
+			const agendaHits = vault.searchVault('灰度发布', { scope: 'meta' })
+			assert.equal(agendaHits.length, 1)
+			assert.ok(agendaHits[0]?.matchedSources.includes('meta'))
+
+			// Match by description, overview, decision, scene, speaker, and annotation quote
+			assert.ok(
+				vault.searchVault('热更新链路', { scope: 'meta' })[0]?.matchedSources.includes('meta'),
+			)
+			assert.ok(
+				vault.searchVault('渐进式发布', { scope: 'meta' })[0]?.matchedSources.includes('meta'),
+			)
+			assert.ok(
+				vault.searchVault('金丝雀流量镜像', { scope: 'meta' })[0]?.matchedSources.includes('meta'),
+			)
+			assert.ok(
+				vault.searchVault('技术评审', { scope: 'meta' })[0]?.matchedSources.includes('meta'),
+			)
+			assert.ok(
+				vault.searchVault('林工', { scope: 'content' })[0]?.matchedSources.includes('transcript'),
+			)
+			assert.ok(
+				vault
+					.searchVault('渐进式发布', { scope: 'content' })[0]
+					?.matchedSources.includes('annotation'),
+			)
+
+			// Score ranking & recency tie-breaker across multiple meetings
+			const mtg2 = vault.createMeeting({
+				title: '熔断压测复盘',
+				scene: '周会',
+				agenda: '复盘服务熔断阈值',
+			})
+			const ranked = vault.searchVault('熔断')
+			assert.equal(ranked.length, 2)
+			assert.equal(ranked[0]?.meeting.id, mtg2.id) // title match outranks content-only match
+
+			const mtg3 = vault.createMeeting({
+				title: '另一场边缘网关同步',
+				scene: '技术评审',
+			})
+			const tied = vault.searchVault('边缘网关', { scope: 'meta' })
+			assert.equal(tied.length, 2)
+			assert.equal(tied[0]?.meeting.id, mtg3.id) // same score -> newer meeting first
+
+			// 2. CJK transcript substring match + translation match + speaker match
+			const cjkTranscriptHits = vault.searchVault('雪崩效应')
+			assert.equal(cjkTranscriptHits.length, 1)
+			assert.ok(cjkTranscriptHits[0]?.matchedSources.includes('transcript'))
+			assert.equal(cjkTranscriptHits[0]?.matchedTurn?.id, 't-search-1')
+			assert.equal(cjkTranscriptHits[0]?.matchedTurn?.at, '00:03:15')
+			assert.equal(cjkTranscriptHits[0]?.matchedTurn?.speaker, '林工')
+			assert.match(cjkTranscriptHits[0]?.excerpt ?? '', /雪崩效应/)
+
+			// listMeetings({ query }) also finds CJK transcript substrings
+			assert.equal(vault.listMeetings({ query: '雪崩效应' }).length, 1)
+
+			// Meta-only scope must exclude transcript-only keywords
+			assert.equal(vault.searchVault('雪崩效应', { scope: 'meta' }).length, 0)
+
+			// English translation match
+			const enHits = vault.searchVault('circuit breaker', { scope: 'content' })
+			assert.equal(enHits.length, 1)
+			assert.ok(enHits[0]?.matchedSources.includes('transcript'))
+
+			// 3. Notes, Workspace blocks/entities, and Annotation content matches
+			const notesHits = vault.searchVault('回滚兼容窗口', { scope: 'content' })
+			assert.equal(notesHits.length, 1)
+			assert.ok(notesHits[0]?.matchedSources.includes('notes'))
+			assert.doesNotMatch(notesHits[0]?.excerpt ?? '', /[{}]/)
+
+			const wsHits = vault.searchVault('华东集群', { scope: 'content' })
+			assert.equal(wsHits.length, 1)
+			assert.ok(wsHits[0]?.matchedSources.includes('workspace'))
+
+			const entityHits = vault.searchVault('边车代理', { scope: 'content' })
+			assert.equal(entityHits.length, 1)
+			assert.ok(entityHits[0]?.matchedSources.includes('workspace'))
+
+			const annHits = vault.searchVault('回滚演练清单', { scope: 'content' })
+			assert.equal(annHits.length, 1)
+			assert.ok(annHits[0]?.matchedSources.includes('annotation'))
+		} finally {
+			vault.close()
 		}
 	})
 })

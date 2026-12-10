@@ -713,6 +713,20 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				return
 			}
 
+			if (method === 'GET' && path === '/api/search') {
+				const q = (url.searchParams.get('q') ?? '').trim()
+				const rawScope = url.searchParams.get('scope')
+				const scope = rawScope === 'meta' || rawScope === 'content' ? rawScope : ('all' as const)
+				const rawLimit = url.searchParams.get('limit')
+				const limit = rawLimit ? Number.parseInt(rawLimit, 10) : 20
+				const hits = vault.searchVault(q, {
+					scope,
+					limit: Number.isFinite(limit) ? limit : 20,
+				})
+				sendJson(res, 200, { query: q, scope, total: hits.length, hits })
+				return
+			}
+
 			if (method === 'GET' && path === '/api/meetings') {
 				const query = url.searchParams.get('q') ?? undefined
 				const tagId = url.searchParams.get('tag') ?? undefined

@@ -151,6 +151,7 @@ export function MeetingsView({
 	selectedTagId,
 	onSelectTag,
 	searchQuery,
+	matchedMeetingIds,
 	onSearchQueryChange,
 	onOpenSearch,
 	activeMeetingId,
@@ -177,6 +178,7 @@ export function MeetingsView({
 	selectedTagId: string | null
 	onSelectTag: (tagId: string | null) => void
 	searchQuery: string
+	matchedMeetingIds?: string[] | null
 	onSearchQueryChange: (query: string) => void
 	onOpenSearch: () => void
 	activeMeetingId: string | null
@@ -234,15 +236,21 @@ export function MeetingsView({
 
 	const tagById = useMemo(() => new Map(tags.map((t) => [t.id, t])), [tags])
 
-	const visible = useMemo(
-		() =>
-			filterMeetingsForView(meetings, {
-				query: searchQuery,
+	const visible = useMemo(() => {
+		const cleanQuery = searchQuery.trim()
+		if (cleanQuery && matchedMeetingIds !== null && matchedMeetingIds !== undefined) {
+			const matchSet = new Set(matchedMeetingIds)
+			return filterMeetingsForView(meetings, {
 				tagId: selectedTagId,
 				seriesId: selectedSeriesId,
-			}),
-		[meetings, selectedTagId, selectedSeriesId, searchQuery],
-	)
+			}).filter((m) => matchSet.has(m.id))
+		}
+		return filterMeetingsForView(meetings, {
+			query: searchQuery,
+			tagId: selectedTagId,
+			seriesId: selectedSeriesId,
+		})
+	}, [meetings, selectedTagId, selectedSeriesId, searchQuery, matchedMeetingIds])
 
 	const vaultMetrics = useMemo(
 		() => summarizeVaultMetrics(meetings, series.length),

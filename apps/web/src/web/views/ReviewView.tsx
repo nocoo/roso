@@ -113,6 +113,8 @@ export function ReviewView({
 	onAskCopilot,
 	onRegenerateNotes,
 	onReveal,
+	initialFocus,
+	onConsumeFocus,
 	onCreateFollowUp,
 	onResumeMeeting,
 	onOpenView,
@@ -150,6 +152,13 @@ export function ReviewView({
 	onAskCopilot?: (meetingId: string, question: string) => Promise<string>
 	onRegenerateNotes?: (meetingId: string, focus?: string) => Promise<MeetingDetail>
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
+	initialFocus?: {
+		meetingId: string
+		tab?: 'notes' | 'transcript'
+		query?: string
+		seekSec?: number
+	} | null
+	onConsumeFocus?: () => void
 	onCreateFollowUp: (input: CreateMeetingFormInput) => Promise<MeetingDetail>
 	onResumeMeeting: (meetingId: string) => Promise<MeetingDetail>
 	onOpenView: (view: AppViewTab) => void
@@ -186,6 +195,19 @@ export function ReviewView({
 		setSpeakerFilter(null)
 		setCopilotMessages([])
 	}, [meeting?.id, audioTrack])
+
+	useEffect(() => {
+		if (!meeting || !initialFocus || initialFocus.meetingId !== meeting.id) return
+		if (initialFocus.tab) setTab(initialFocus.tab)
+		if (initialFocus.query) setTranscriptQuery(initialFocus.query)
+		if (typeof initialFocus.seekSec === 'number' && initialFocus.seekSec >= 0) {
+			setPosition(Math.floor(initialFocus.seekSec))
+			if (audioRef.current) {
+				audioRef.current.currentTime = initialFocus.seekSec
+			}
+		}
+		onConsumeFocus?.()
+	}, [meeting, initialFocus, onConsumeFocus])
 
 	useEffect(() => {
 		if (audioRef.current) {

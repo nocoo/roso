@@ -12,11 +12,14 @@ import type {
 	PostMeetingNotes,
 	RecordingMode,
 	RosoProgressState,
+	SearchMatchSource,
+	SearchScope,
 	TagColor,
 	TranscriptTurn,
 	TranslationSettings,
 	TurnParalinguistics,
 	UserAnnotation,
+	VaultSearchHit,
 	WorkspaceDocument,
 	WorkspaceTag,
 } from '../shared/types.ts'
@@ -177,6 +180,63 @@ function mapAnnotationRow(row: Record<string, unknown>): UserAnnotation {
 		...(typeof row.result === 'string' && row.result ? { result: row.result } : {}),
 		createdAt: String(row.created_at),
 	}
+}
+
+function escapeLike(raw: string): string {
+	return `%${raw.replace(/[%_\\]/g, '\\$&')}%`
+}
+
+export function extractSearchExcerpt(text: string, query: string, maxLen = 96): string {
+	const clean = text.replace(/\s+/g, ' ').trim()
+	if (!clean) return ''
+	const lower = clean.toLowerCase()
+	const q = query.trim().toLowerCase()
+	const idx = q ? lower.indexOf(q) : -1
+	if (idx < 0) return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen - 1)}…`
+	const half = Math.floor((maxLen - q.length) / 2)
+	const start = Math.max(0, idx - Math.max(16, half))
+	const end = Math.min(clean.length, start + maxLen)
+	const prefix = start > 0 ? '…' : ''
+	const suffix = end < clean.length ? '…' : ''
+	return `${prefix}${clean.slice(start, end)}${suffix}`
+}
+
+function extractWorkspaceTextLines(ws: Partial<WorkspaceDocument> | undefined): string[] {
+	if (!ws) return []
+	const lines: string[] = []
+	if (ws.executiveSummary?.overview) lines.push(ws.executiveSummary.overview)
+	for (const d of ws.executiveSummary?.decisions ?? []) lines.push(d)
+	for (const a of ws.executiveSummary?.actions ?? []) {
+		lines.push(a.owner ? `${a.text} @${a.owner}` : a.text)
+	}
+	for (const e of ws.entities ?? []) {
+		lines.push(
+			[e.name, ...(e.aliases ?? []), e.speakerLabel ?? '', e.relation ?? '']
+				.filter(Boolean)
+				.join(' '),
+		)
+	}
+	for (const node of ws.timelineNodes ?? []) {
+		if (node.title) lines.push(node.title)
+		for (const block of node.blocks ?? []) {
+			if (block.type === 'markdown') lines.push(block.content)
+			else if (block.type === 'list') lines.push(...block.items.map((it) => it.text))
+			else if (block.type === 'diagram') lines.push(block.caption, ...block.steps)
+			else if (block.type === 'wireframe') lines.push(block.title)
+		}
+	}
+	return lines.filter(Boolean)
+}
+
+function extractNotesTextLines(notes: Partial<PostMeetingNotes> | undefined): string[] {
+	if (!notes) return []
+	const lines: string[] = []
+	if (notes.overview) lines.push(notes.overview)
+	for (const d of notes.decisions ?? []) lines.push(d)
+	for (const a of notes.actions ?? []) lines.push(a.owner ? `${a.text} @${a.owner}` : a.text)
+	for (const r of notes.risks ?? []) lines.push(r)
+	for (const c of notes.chapters ?? []) lines.push(c.label)
+	return lines.filter(Boolean)
 }
 
 export class WorkspaceVault {
@@ -717,23 +777,36 @@ export class WorkspaceVault {
 					.all(safeFts) as Array<{ meeting_id: string }>
 				for (const r of ftsRows) ftsIds.push(r.meeting_id)
 			} catch {
-				// Fallback to LIKE match below
+				// Fallback to SQL LIKE match below
 			}
-			const likePattern = `%${q.replace(/[%_\\]/g, '\\$&')}%`
-			const likeClause =
-				"(m.title LIKE ? ESCAPE '\\' OR m.description LIKE ? ESCAPE '\\' OR m.snippet LIKE ? ESCAPE '\\' OR m.overview LIKE ? ESCAPE '\\')"
+			const likePattern = escapeLike(q)
+			const metaAndContentClause = [
+				"m.title LIKE ? ESCAPE '\\'",
+				"m.scene LIKE ? ESCAPE '\\'",
+				"m.description LIKE ? ESCAPE '\\'",
+				"m.agenda LIKE ? ESCAPE '\\'",
+				"m.snippet LIKE ? ESCAPE '\\'",
+				"m.overview LIKE ? ESCAPE '\\'",
+				"m.decisions_json LIKE ? ESCAPE '\\'",
+				"EXISTS (SELECT 1 FROM meeting_series ms WHERE ms.id = m.series_id AND ms.name LIKE ? ESCAPE '\\')",
+				"EXISTS (SELECT 1 FROM meeting_tags mt JOIN tags t ON t.id = mt.tag_id WHERE mt.meeting_id = m.id AND t.name LIKE ? ESCAPE '\\')",
+				"EXISTS (SELECT 1 FROM transcript_turns tt WHERE tt.meeting_id = m.id AND (tt.text LIKE ? ESCAPE '\\' OR tt.translation LIKE ? ESCAPE '\\' OR tt.speaker LIKE ? ESCAPE '\\'))",
+				"EXISTS (SELECT 1 FROM meeting_documents md WHERE md.meeting_id = m.id AND (md.notes_json LIKE ? ESCAPE '\\' OR md.workspace_json LIKE ? ESCAPE '\\'))",
+				"EXISTS (SELECT 1 FROM annotations an WHERE an.meeting_id = m.id AND (an.note LIKE ? ESCAPE '\\' OR an.quote LIKE ? ESCAPE '\\'))",
+			].join(' OR ')
+			const likeArgs = Array.from({ length: 16 }, () => likePattern)
 			if (ftsIds.length > 0 && ftsIds.length <= 500) {
 				const placeholders = ftsIds.map(() => '?').join(', ')
-				where.push(`(m.id IN (${placeholders}) OR ${likeClause})`)
-				params.push(...ftsIds, likePattern, likePattern, likePattern, likePattern)
+				where.push(`(m.id IN (${placeholders}) OR ${metaAndContentClause})`)
+				params.push(...ftsIds, ...likeArgs)
 			} else if (ftsIds.length > 500) {
 				where.push(
-					`(m.id IN (SELECT meeting_id FROM meetings_fts WHERE meetings_fts MATCH ?) OR ${likeClause})`,
+					`(m.id IN (SELECT meeting_id FROM meetings_fts WHERE meetings_fts MATCH ?) OR ${metaAndContentClause})`,
 				)
-				params.push(safeFts, likePattern, likePattern, likePattern, likePattern)
+				params.push(safeFts, ...likeArgs)
 			} else {
-				where.push(likeClause)
-				params.push(likePattern, likePattern, likePattern, likePattern)
+				where.push(`(${metaAndContentClause})`)
+				params.push(...likeArgs)
 			}
 		}
 
@@ -784,6 +857,233 @@ export class WorkspaceVault {
 
 	listMeetings(options?: ListMeetingsOptions): MeetingSummary[] {
 		return this.listMeetingsPage(options).meetings
+	}
+
+	searchVault(query: string, options?: { scope?: SearchScope; limit?: number }): VaultSearchHit[] {
+		const q = query.trim()
+		if (!q) return []
+		const scope: SearchScope = options?.scope ?? 'all'
+		const limit = Math.max(1, Math.min(50, Math.floor(options?.limit ?? 20)))
+		const like = escapeLike(q)
+		const lower = q.toLowerCase()
+
+		type HitAcc = {
+			score: number
+			sources: Set<SearchMatchSource>
+			excerpt: string
+			excerptPriority: number
+			matchedTurn?: VaultSearchHit['matchedTurn']
+		}
+		const accMap = new Map<string, HitAcc>()
+		const record = (
+			meetingId: string,
+			source: SearchMatchSource,
+			weight: number,
+			excerpt: string,
+			priority: number,
+			turn?: VaultSearchHit['matchedTurn'],
+		) => {
+			let acc = accMap.get(meetingId)
+			if (!acc) {
+				acc = { score: 0, sources: new Set(), excerpt: '', excerptPriority: -1 }
+				accMap.set(meetingId, acc)
+			}
+			if (!acc.sources.has(source)) {
+				acc.sources.add(source)
+				acc.score += weight
+			}
+			if (excerpt && priority > acc.excerptPriority) {
+				acc.excerpt = excerpt
+				acc.excerptPriority = priority
+			}
+			if (turn && !acc.matchedTurn) {
+				acc.matchedTurn = turn
+			}
+		}
+
+		// 1. Metadata matches: title, scene, description, agenda, overview, decisions, series, tags
+		if (scope === 'all' || scope === 'meta') {
+			const metaRows = this.db
+				.prepare(
+					`SELECT m.id, m.title, m.scene, m.description, m.agenda, m.overview, m.decisions_json, s.name AS series_name
+					 FROM meetings m
+					 LEFT JOIN meeting_series s ON s.id = m.series_id
+					 WHERE m.title LIKE ? ESCAPE '\\'
+						OR m.scene LIKE ? ESCAPE '\\'
+						OR m.description LIKE ? ESCAPE '\\'
+						OR m.agenda LIKE ? ESCAPE '\\'
+						OR m.overview LIKE ? ESCAPE '\\'
+						OR m.decisions_json LIKE ? ESCAPE '\\'
+						OR s.name LIKE ? ESCAPE '\\'
+					 ORDER BY m.created_at DESC
+					 LIMIT 80`,
+				)
+				.all(like, like, like, like, like, like, like) as Array<Record<string, unknown>>
+
+			for (const r of metaRows) {
+				const id = String(r.id)
+				const title = String(r.title)
+				const desc = String(r.description ?? '')
+				const agenda = String(r.agenda ?? '')
+				const overview = String(r.overview ?? '')
+				const scene = String(r.scene ?? '')
+				const seriesName = typeof r.series_name === 'string' ? r.series_name : ''
+				const decisions = JSON.parse(String(r.decisions_json || '[]')) as string[]
+				const matchedDecision = decisions.find((d) => d.toLowerCase().includes(lower))
+
+				if (title.toLowerCase().includes(lower)) {
+					record(id, 'title', 100, extractSearchExcerpt(desc || overview || agenda || title, q), 20)
+				}
+				if (seriesName.toLowerCase().includes(lower)) {
+					record(id, 'series', 65, seriesName, 40)
+				}
+				if (desc.toLowerCase().includes(lower)) {
+					record(id, 'meta', 55, extractSearchExcerpt(desc, q), 60)
+				} else if (agenda.toLowerCase().includes(lower)) {
+					record(id, 'meta', 50, extractSearchExcerpt(agenda, q), 55)
+				} else if (overview.toLowerCase().includes(lower)) {
+					record(id, 'meta', 50, extractSearchExcerpt(overview, q), 58)
+				} else if (matchedDecision) {
+					record(id, 'meta', 52, extractSearchExcerpt(matchedDecision, q), 59)
+				} else if (scene.toLowerCase().includes(lower)) {
+					record(id, 'meta', 45, scene, 30)
+				}
+			}
+
+			const tagRows = this.db
+				.prepare(
+					`SELECT mt.meeting_id, t.name
+					 FROM meeting_tags mt
+					 JOIN tags t ON t.id = mt.tag_id
+					 WHERE t.name LIKE ? ESCAPE '\\'
+					 LIMIT 80`,
+				)
+				.all(like) as Array<{ meeting_id: string; name: string }>
+			for (const r of tagRows) {
+				record(r.meeting_id, 'tag', 70, `#${r.name}`, 45)
+			}
+		}
+
+		// 2. Content matches: transcript turns, notes, workspace blocks/entities, annotations
+		if (scope === 'all' || scope === 'content') {
+			const turnRows = this.db
+				.prepare(
+					`SELECT meeting_id, id, at_clock, start_ms, speaker, text, translation
+					 FROM transcript_turns
+					 WHERE text LIKE ? ESCAPE '\\'
+						OR translation LIKE ? ESCAPE '\\'
+						OR speaker LIKE ? ESCAPE '\\'
+					 ORDER BY seq ASC
+					 LIMIT 200`,
+				)
+				.all(like, like, like) as Array<Record<string, unknown>>
+
+			for (const r of turnRows) {
+				const mid = String(r.meeting_id)
+				const text = String(r.text ?? '')
+				const translation = typeof r.translation === 'string' ? r.translation : ''
+				const speaker = String(r.speaker ?? '')
+				const rawText = text.toLowerCase().includes(lower)
+					? text
+					: translation.toLowerCase().includes(lower)
+						? translation
+						: `${speaker}: ${text}`
+				record(mid, 'transcript', 45, extractSearchExcerpt(rawText, q), 90, {
+					id: String(r.id),
+					at: String(r.at_clock),
+					startMs: Number(r.start_ms),
+					speaker,
+				})
+			}
+
+			const docRows = this.db
+				.prepare(
+					`SELECT meeting_id, notes_json, workspace_json
+					 FROM meeting_documents
+					 WHERE notes_json LIKE ? ESCAPE '\\'
+						OR workspace_json LIKE ? ESCAPE '\\'
+					 LIMIT 80`,
+				)
+				.all(like, like) as Array<{
+				meeting_id: string
+				notes_json: string
+				workspace_json: string
+			}>
+			for (const r of docRows) {
+				if (r.notes_json.toLowerCase().includes(lower)) {
+					const lines = extractNotesTextLines(JSON.parse(r.notes_json) as Partial<PostMeetingNotes>)
+					const hitLine = lines.find((line) => line.toLowerCase().includes(lower))
+					if (hitLine) {
+						record(r.meeting_id, 'notes', 55, extractSearchExcerpt(hitLine, q), 85)
+					}
+				}
+				if (r.workspace_json.toLowerCase().includes(lower)) {
+					const lines = extractWorkspaceTextLines(
+						JSON.parse(r.workspace_json) as Partial<WorkspaceDocument>,
+					)
+					const hitLine = lines.find((line) => line.toLowerCase().includes(lower))
+					if (hitLine) {
+						record(r.meeting_id, 'workspace', 42, extractSearchExcerpt(hitLine, q), 75)
+					}
+				}
+			}
+
+			const annRows = this.db
+				.prepare(
+					`SELECT meeting_id, quote, note
+					 FROM annotations
+					 WHERE note LIKE ? ESCAPE '\\' OR quote LIKE ? ESCAPE '\\'
+					 ORDER BY seq DESC
+					 LIMIT 80`,
+				)
+				.all(like, like) as Array<{ meeting_id: string; quote: string; note: string }>
+			for (const r of annRows) {
+				const raw = r.note.toLowerCase().includes(lower) ? r.note : r.quote
+				record(r.meeting_id, 'annotation', 38, extractSearchExcerpt(raw, q), 70)
+			}
+		}
+
+		if (accMap.size === 0) return []
+
+		const candidateIds = [...accMap.keys()]
+		const placeholders = candidateIds.map(() => '?').join(', ')
+		const rows = this.db
+			.prepare(
+				`SELECT
+					m.id, m.title, m.scene, m.status, m.mode, m.languages, m.dir_name,
+					m.parent_meeting_id, p.title AS parent_title,
+					m.series_id, s.name AS series_name,
+					m.agenda, m.description, m.duration_sec, m.artifact_count,
+					m.snippet, m.overview, m.decisions_json, m.translation_json,
+					m.created_at, m.updated_at
+				 FROM meetings m
+				 LEFT JOIN meetings p ON p.id = m.parent_meeting_id
+				 LEFT JOIN meeting_series s ON s.id = m.series_id
+				 WHERE m.id IN (${placeholders})`,
+			)
+			.all(...candidateIds) as Array<Record<string, unknown>>
+
+		const tagMap = this.loadTagIdsByMeetings(candidateIds)
+		const hits: VaultSearchHit[] = []
+		for (const row of rows) {
+			const id = String(row.id)
+			const acc = accMap.get(id)
+			if (!acc) continue
+			const meeting = this.mapSummaryRow(row, tagMap.get(id) ?? [])
+			hits.push({
+				meeting,
+				score: acc.score,
+				matchedSources: [...acc.sources],
+				excerpt: acc.excerpt || meeting.snippet || meeting.overview,
+				...(acc.matchedTurn ? { matchedTurn: acc.matchedTurn } : {}),
+			})
+		}
+
+		hits.sort((a, b) => {
+			if (b.score !== a.score) return b.score - a.score
+			return b.meeting.createdAt.localeCompare(a.meeting.createdAt)
+		})
+		return hits.slice(0, limit)
 	}
 
 	getMeeting(id: string): MeetingDetail | null {
@@ -879,7 +1179,7 @@ export class WorkspaceVault {
 	private refreshFtsForMeeting(id: string): void {
 		const row = this.db
 			.prepare(
-				`SELECT m.title, m.description, m.agenda, m.overview, m.decisions_json,
+				`SELECT m.title, m.scene, m.description, m.agenda, m.overview, m.decisions_json,
 					s.name AS series_name, d.workspace_json, d.notes_json
 				 FROM meetings m
 				 LEFT JOIN meeting_series s ON s.id = m.series_id
@@ -900,9 +1200,13 @@ export class WorkspaceVault {
 
 		const turnRows = this.db
 			.prepare(
-				'SELECT text, translation FROM transcript_turns WHERE meeting_id = ? ORDER BY seq ASC',
+				'SELECT speaker, text, translation FROM transcript_turns WHERE meeting_id = ? ORDER BY seq ASC',
 			)
-			.all(id) as Array<{ text: string; translation: string | null }>
+			.all(id) as Array<{ speaker: string; text: string; translation: string | null }>
+
+		const annRows = this.db
+			.prepare('SELECT quote, note FROM annotations WHERE meeting_id = ? ORDER BY seq DESC')
+			.all(id) as Array<{ quote: string; note: string }>
 
 		const decisions = JSON.parse(String(row.decisions_json || '[]')) as string[]
 		const workspace =
@@ -915,18 +1219,19 @@ export class WorkspaceVault {
 				: undefined
 
 		const body = [
+			String(row.scene ?? ''),
 			String(row.description ?? ''),
 			String(row.agenda ?? ''),
 			String(row.overview ?? ''),
 			typeof row.series_name === 'string' ? row.series_name : '',
 			...tagRows.map((t) => t.name),
 			...decisions,
-			...(workspace?.entities ?? []).map((e) =>
-				[e.name, ...(e.aliases ?? []), e.speakerLabel ?? '', e.relation ?? ''].join(' '),
+			...extractWorkspaceTextLines(workspace),
+			...extractNotesTextLines(notes),
+			...turnRows.map((t) =>
+				t.translation ? `${t.speaker} ${t.text} ${t.translation}` : `${t.speaker} ${t.text}`,
 			),
-			...turnRows.map((t) => (t.translation ? `${t.text} ${t.translation}` : t.text)),
-			...(notes?.decisions ?? []),
-			notes?.overview ?? '',
+			...annRows.map((a) => `${a.quote} ${a.note}`),
 		].join('\n')
 
 		this.updateFts(id, String(row.title), body)
@@ -1399,6 +1704,7 @@ export class WorkspaceVault {
 						annotation.createdAt,
 					)
 			}
+			this.refreshFtsForMeeting(annotation.meetingId)
 		})
 
 		const annRows = this.db

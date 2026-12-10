@@ -1515,5 +1515,24 @@ describe('sessionState ViewModel reducer', () => {
 		assert.match(mdEn, /## Overview/)
 		assert.match(mdEn, /## Action Items/)
 		assert.match(mdEn, /## Risks & Open Questions/)
+
+		// Stale HTTP hydrate snapshot must not overwrite newer WS activeDetail/meetings state
+		const newerState = hydrateMeetingDetail(createInitialSessionState(), {
+			...reviewDetail,
+			title: 'WS Finalized Title',
+			updatedAt: '2026-12-10T12:00:10.000Z',
+		})
+		const afterStaleHttp = hydrateMeetingDetail(
+			newerState,
+			{
+				...reviewDetail,
+				title: 'Stale Pre-Finalize Title',
+				updatedAt: '2026-12-10T12:00:00.000Z',
+			},
+			'review',
+		)
+		assert.equal(afterStaleHttp.activeView, 'review')
+		assert.equal(afterStaleHttp.activeDetail?.title, 'WS Finalized Title')
+		assert.equal(afterStaleHttp.meetings[0]?.title, 'WS Finalized Title')
 	})
 })

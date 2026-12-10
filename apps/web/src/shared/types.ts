@@ -453,6 +453,31 @@ export interface AiTelemetryEntry {
 	meetingId?: string
 }
 
+export type SearchMatchSource =
+	| 'title'
+	| 'meta'
+	| 'tag'
+	| 'series'
+	| 'transcript'
+	| 'notes'
+	| 'workspace'
+	| 'annotation'
+
+export type SearchScope = 'all' | 'meta' | 'content'
+
+export interface VaultSearchHit {
+	meeting: MeetingSummary
+	score: number
+	matchedSources: SearchMatchSource[]
+	excerpt: string
+	matchedTurn?: {
+		id: string
+		at: string
+		startMs: number
+		speaker: string
+	}
+}
+
 export type LiveWsEvent =
 	| {
 			type: 'audio_level'

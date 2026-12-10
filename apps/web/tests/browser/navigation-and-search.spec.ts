@@ -160,5 +160,26 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await page.getByRole('option', { name: /Q4 桌面端路线图评审/ }).click()
 		await expect(page.getByText(/notes\.md · 终版/)).toBeVisible()
 		await expect(page.getByText('Q4 桌面端路线图评审').first()).toBeVisible()
+
+		// Search by meeting content (transcript keyword not in title) and jump straight to Transcript tab
+		await page.getByRole('button', { name: /搜索会议/ }).click()
+		await searchInput.fill('权限隔离')
+		await expect(page.getByTestId('global-search-hit').first()).toBeVisible()
+		await page.getByRole('radio', { name: '元信息' }).click()
+		await expect(page.getByTestId('global-search-hit').first()).toContainText(
+			'SQLite 双库存储架构定稿',
+		)
+		await page.getByRole('radio', { name: '全部' }).click()
+
+		// Search transcript-only phrase from MockSttProvider and verify direct jump to Transcript tab
+		await searchInput.fill('存会议状态')
+		const contentHit = page.getByTestId('global-search-hit').first()
+		await expect(contentHit).toBeVisible()
+		await expect(contentHit).toContainText('逐字稿')
+		await contentHit.click()
+		await expect(page.getByRole('radio', { name: '逐字稿' })).toHaveAttribute(
+			'aria-checked',
+			'true',
+		)
 	})
 })

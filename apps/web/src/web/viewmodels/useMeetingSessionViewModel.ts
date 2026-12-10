@@ -15,10 +15,12 @@ import type {
 	PluginScope,
 	PublicAppSettings,
 	RecordingMode,
+	SearchScope,
 	TagColor,
 	TranslationSettings,
 	UiLocale,
 	UserAnnotation,
+	VaultSearchHit,
 	WorkspaceTag,
 } from '../../shared/types.ts'
 import {
@@ -696,6 +698,16 @@ export function useMeetingSessionViewModel() {
 		return data.meetings
 	}, [])
 
+	const searchVault = useCallback(async (query: string, scope: SearchScope = 'all') => {
+		const clean = query.trim()
+		if (!clean) return [] as VaultSearchHit[]
+		const qs = `?q=${encodeURIComponent(clean)}&scope=${encodeURIComponent(scope)}&limit=20`
+		const res = await fetch(`/api/search${qs}`)
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { hits: VaultSearchHit[] }
+		return data.hits
+	}, [])
+
 	const revealArtifact = useCallback(async (relPath: string) => {
 		const res = await fetch('/api/artifacts/reveal', {
 			method: 'POST',
@@ -772,6 +784,7 @@ export function useMeetingSessionViewModel() {
 		saveGlossary,
 		rebuildIndex,
 		searchMeetings,
+		searchVault,
 		revealArtifact,
 	}
 }

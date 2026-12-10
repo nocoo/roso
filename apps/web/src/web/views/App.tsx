@@ -4,12 +4,12 @@ import {
 	CommandGroup,
 	CommandInput,
 	CommandItem,
-	CommandItemMeta,
 	CommandItemTrailing,
 	CommandList,
 	CommandPalette,
 	CommandSeparator,
 	ContentIsland,
+	SegmentControl,
 	Separator,
 	Sidebar,
 	SidebarBrand,
@@ -23,6 +23,7 @@ import {
 	SidebarProvider,
 	SidebarSearch,
 	SidebarToggle,
+	Spinner,
 	ThemeToggle,
 	Tooltip,
 	TooltipContent,
@@ -49,7 +50,12 @@ import {
 } from '@nocoo/basalt/icons'
 import { useTheme } from '@nocoo/basalt/providers/theme'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import type { MeetingSummary } from '../../shared/types.ts'
+import type {
+	SearchMatchSource,
+	SearchScope,
+	UiLocale,
+	VaultSearchHit,
+} from '../../shared/types.ts'
 import { AudioCaptureDock, SystemMonitorPanel } from '../components/SystemMonitorPanel.tsx'
 import { recordingModeShortLabel } from '../components/ui.tsx'
 import { useI18n } from '../i18n.tsx'
@@ -92,6 +98,55 @@ function RosoMark() {
 	)
 }
 
+function highlightMatch(text: string, query: string) {
+	const q = query.trim()
+	if (!q) return text
+	const idx = text.toLowerCase().indexOf(q.toLowerCase())
+	if (idx < 0) return text
+	return (
+		<>
+			{text.slice(0, idx)}
+			<mark className="rounded-basalt-sm bg-basalt-warning-tint px-0.5 text-basalt-foreground">
+				{text.slice(idx, idx + q.length)}
+			</mark>
+			{text.slice(idx + q.length)}
+		</>
+	)
+}
+
+function searchSourceMeta(
+	source: SearchMatchSource,
+	locale: UiLocale,
+	matchedTurn?: VaultSearchHit['matchedTurn'],
+): { label: string; tone: 'info' | 'success' | 'warning' | 'danger' | 'neutral' } {
+	const en = locale === 'en'
+	switch (source) {
+		case 'title':
+			return { label: en ? 'Title' : '标题', tone: 'info' }
+		case 'tag':
+			return { label: en ? 'Tag' : '标签', tone: 'success' }
+		case 'series':
+			return { label: en ? 'Series' : '系列', tone: 'neutral' }
+		case 'meta':
+			return { label: en ? 'Meta' : '元信息', tone: 'neutral' }
+		case 'transcript':
+			return {
+				label: matchedTurn
+					? `${en ? 'Transcript' : '逐字稿'} ${matchedTurn.at}`
+					: en
+						? 'Transcript'
+						: '逐字稿',
+				tone: 'warning',
+			}
+		case 'notes':
+			return { label: en ? 'Notes' : '纪要', tone: 'success' }
+		case 'workspace':
+			return { label: 'Workspace', tone: 'info' }
+		case 'annotation':
+			return { label: en ? 'Note' : '批注', tone: 'danger' }
+	}
+}
+
 export function App() {
 	const vm = useMeetingSessionViewModel()
 	const { theme, setTheme } = useTheme()
@@ -101,8 +156,17 @@ export function App() {
 	const [drawerOpen, setDrawerOpen] = useState(false)
 	const [searchOpen, setSearchOpen] = useState(false)
 	const [searchDraft, setSearchDraft] = useState('')
+	const [searchScope, setSearchScope] = useState<SearchScope>('all')
+	const [searchHits, setSearchHits] = useState<VaultSearchHit[] | null>(null)
+	const [searching, setSearching] = useState(false)
 	const [meetingsQuery, setMeetingsQuery] = useState('')
-	const [remoteHits, setRemoteHits] = useState<MeetingSummary[] | null>(null)
+	const [meetingsMatchIds, setMeetingsMatchIds] = useState<string[] | null>(null)
+	const [reviewFocus, setReviewFocus] = useState<{
+		meetingId: string
+		tab?: 'notes' | 'transcript'
+		query?: string
+		seekSec?: number
+	} | null>(null)
 	const menuButtonRef = useRef<HTMLButtonElement>(null)
 	const hydratedThemeRef = useRef(false)
 	const hydratedLocaleRef = useRef(false)
@@ -157,39 +221,79 @@ export function App() {
 	useEffect(() => {
 		if (!searchOpen) {
 			setSearchDraft('')
-			setRemoteHits(null)
+			setSearchScope('all')
+			setSearchHits(null)
+			setSearching(false)
 			return
 		}
 		const clean = searchDraft.trim()
 		if (!clean) {
-			setRemoteHits(null)
+			setSearchHits(null)
+			setSearching(false)
 			return
 		}
 		let cancelled = false
+		setSearching(true)
 		const timer = window.setTimeout(() => {
-			void vm.searchMeetings(clean).then(
+			void vm.searchVault(clean, searchScope).then(
 				(hits) => {
-					if (!cancelled) setRemoteHits(hits)
+					if (!cancelled) {
+						setSearchHits(hits)
+						setSearching(false)
+					}
 				},
 				() => {
-					if (!cancelled) setRemoteHits(null)
+					if (!cancelled) {
+						setSearchHits(null)
+						setSearching(false)
+					}
 				},
 			)
-		}, 160)
+		}, 120)
 		return () => {
 			cancelled = true
 			window.clearTimeout(timer)
 		}
-	}, [searchOpen, searchDraft, vm.searchMeetings])
+	}, [searchOpen, searchDraft, searchScope, vm.searchVault])
 
-	const paletteMeetings = useMemo(() => {
+	useEffect(() => {
+		const clean = meetingsQuery.trim()
+		if (!clean) {
+			setMeetingsMatchIds(null)
+			return
+		}
+		let cancelled = false
+		void vm.searchMeetings(clean).then(
+			(hits) => {
+				if (!cancelled) setMeetingsMatchIds(hits.map((m) => m.id))
+			},
+			() => {
+				if (!cancelled) setMeetingsMatchIds(null)
+			},
+		)
+		return () => {
+			cancelled = true
+		}
+	}, [meetingsQuery, vm.searchMeetings])
+
+	const paletteHits: VaultSearchHit[] = useMemo(() => {
 		const clean = searchDraft.trim()
-		if (!clean) return vm.state.meetings.slice(0, 6)
-		const local = filterMeetingsForView(vm.state.meetings, { query: clean })
-		if (!remoteHits) return local
-		const seen = new Set(local.map((m) => m.id))
-		return [...local, ...remoteHits.filter((m) => !seen.has(m.id))]
-	}, [vm.state.meetings, searchDraft, remoteHits])
+		if (!clean) {
+			return vm.state.meetings.slice(0, 6).map((meeting) => ({
+				meeting,
+				score: 0,
+				matchedSources: [],
+				excerpt: meeting.snippet || meeting.overview,
+			}))
+		}
+		if (searchHits !== null) return searchHits
+		return filterMeetingsForView(vm.state.meetings, { query: clean }).map((meeting) => ({
+			meeting,
+			score: 50,
+			matchedSources: ['meta'],
+			excerpt: meeting.snippet || meeting.overview,
+		}))
+	}, [vm.state.meetings, searchDraft, searchHits])
 
 	useEffect(() => {
 		if (!mobile) setDrawerOpen(false)
@@ -473,6 +577,7 @@ export function App() {
 									selectedTagId={vm.state.selectedTagId}
 									onSelectTag={vm.setSelectedTagId}
 									searchQuery={meetingsQuery}
+									matchedMeetingIds={meetingsMatchIds}
 									onSearchQueryChange={setMeetingsQuery}
 									onOpenSearch={() => setSearchOpen(true)}
 									activeMeetingId={vm.state.activeMeetingId}
@@ -551,6 +656,8 @@ export function App() {
 									onAskCopilot={vm.askCopilot}
 									onRegenerateNotes={vm.regenerateNotes}
 									onReveal={vm.revealArtifact}
+									initialFocus={reviewFocus}
+									onConsumeFocus={() => setReviewFocus(null)}
 									onCreateFollowUp={vm.createAndStartMeeting}
 									onResumeMeeting={vm.resumeMeeting}
 									onOpenView={vm.setView}
@@ -597,9 +704,24 @@ export function App() {
 					onValueChange={setSearchDraft}
 					placeholder={t(
 						'搜索会议标题、摘要、逐字稿或跳转页面…',
-						'Search meetings, summaries, transcripts, or jump to a view…',
+						'Search meetings, meta, transcripts, notes, or jump to a view…',
 					)}
 				/>
+				{searchDraft.trim() ? (
+					<div className="flex items-center justify-between gap-basalt-space-sm border-b border-basalt-border/70 px-basalt-space-md py-basalt-space-xs">
+						<SegmentControl
+							aria-label={t('搜索范围', 'Search scope')}
+							value={searchScope}
+							onValueChange={(v) => setSearchScope(v as SearchScope)}
+							options={[
+								{ value: 'all', label: t('全部', 'All') },
+								{ value: 'meta', label: t('元信息', 'Meta') },
+								{ value: 'content', label: t('逐字稿与纪要', 'Content') },
+							]}
+						/>
+						{searching ? <Spinner size="sm" /> : null}
+					</div>
+				) : null}
 				<CommandList label={t('全局搜索', 'Global search')}>
 					<CommandEmpty>
 						{t('未找到匹配的会议或页面', 'No matching meetings or views')}
@@ -626,34 +748,74 @@ export function App() {
 						</CommandGroup>
 					) : null}
 
-					{paletteMeetings.length > 0 ? (
+					{paletteHits.length > 0 ? (
 						<CommandGroup
 							heading={
 								searchDraft.trim()
-									? t('会议检索 (FTS5)', 'Meeting Search (FTS5)')
+									? t(
+											`会议检索 · 命中 ${paletteHits.length} 场`,
+											`Meeting Search · ${paletteHits.length} matched`,
+										)
 									: t('最近会议', 'Recent Meetings')
 							}
 						>
-							{paletteMeetings.map((meeting) => {
+							{paletteHits.map((hit) => {
+								const { meeting } = hit
 								const targetView: AppViewTab =
 									meeting.status === 'live' || meeting.status === 'paused' ? 'live' : 'review'
+								const jumpToTranscript =
+									targetView === 'review' &&
+									Boolean(hit.matchedTurn) &&
+									hit.matchedSources.includes('transcript') &&
+									!hit.matchedSources.includes('title')
 								return (
 									<CommandItem
 										key={meeting.id}
+										data-testid="global-search-hit"
 										value={`meeting-${meeting.id}`}
+										className="items-start py-2"
 										onSelect={() => {
+											const cleanQ = searchDraft.trim()
 											setSearchOpen(false)
+											if (jumpToTranscript && hit.matchedTurn) {
+												setReviewFocus({
+													meetingId: meeting.id,
+													tab: 'transcript',
+													query: cleanQ,
+													seekSec: Math.floor(hit.matchedTurn.startMs / 1000),
+												})
+											} else {
+												setReviewFocus(null)
+											}
 											void vm.selectMeeting(meeting.id, targetView)
 										}}
 									>
 										{targetView === 'live' ? (
-											<Radio className="size-basalt-icon-lg shrink-0 text-basalt-danger" />
+											<Radio className="mt-0.5 size-basalt-icon-lg shrink-0 text-basalt-danger" />
 										) : (
-											<Clapperboard className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
+											<Clapperboard className="mt-0.5 size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
 										)}
-										<span className="truncate font-medium">{meeting.title}</span>
-										{meeting.snippet ? <CommandItemMeta>{meeting.snippet}</CommandItemMeta> : null}
-										<CommandItemTrailing>
+										<div className="min-w-0 flex-1 space-y-0.5">
+											<div className="flex flex-wrap items-center gap-1.5">
+												<span className="truncate font-medium">
+													{highlightMatch(meeting.title, searchDraft)}
+												</span>
+												{hit.matchedSources.slice(0, 3).map((src) => {
+													const meta = searchSourceMeta(src, locale, hit.matchedTurn)
+													return (
+														<Badge key={src} tone={meta.tone} className="shrink-0">
+															{meta.label}
+														</Badge>
+													)
+												})}
+											</div>
+											{hit.excerpt ? (
+												<div className="line-clamp-1 text-basalt-xs text-basalt-muted-foreground">
+													{highlightMatch(hit.excerpt, searchDraft)}
+												</div>
+											) : null}
+										</div>
+										<CommandItemTrailing className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
 											{meeting.status === 'live'
 												? t('录制中', 'Live')
 												: meeting.status === 'paused'
