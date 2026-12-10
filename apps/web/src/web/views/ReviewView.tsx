@@ -570,7 +570,7 @@ export function ReviewView({
 												>
 													<span className="roso-speaker-chip-dot" aria-hidden="true" />
 													<span className="max-w-24 truncate font-medium">{s.speaker}</span>
-													<span className="font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+													<span className="shrink-0 whitespace-nowrap font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
 														{s.sharePct}%
 													</span>
 												</button>
@@ -830,7 +830,11 @@ export function ReviewView({
 										</Badge>
 									) : null}
 									{transcriptQuery || speakerFilter ? (
-										<Text size="xs" tone="muted" className="font-basalt-mono tabular-nums">
+										<Text
+											size="xs"
+											tone="muted"
+											className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
+										>
 											{filteredTurns.length}/{meeting.turns.length}
 										</Text>
 									) : null}
@@ -885,7 +889,7 @@ export function ReviewView({
 												<Button
 													size="sm"
 													variant="ghost"
-													className="ml-auto font-basalt-mono tabular-nums"
+													className="ml-auto shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
 													onClick={() => seekTo(turn.startMs / 1000)}
 												>
 													{turn.at}
@@ -1143,7 +1147,7 @@ export function ReviewView({
 											size="sm"
 											variant="ghost"
 											aria-label={t('切换播放倍速', 'Playback speed')}
-											className="font-basalt-mono tabular-nums"
+											className="shrink-0 whitespace-nowrap px-1.5 font-basalt-mono tabular-nums"
 											onClick={() => {
 												const idx = PLAYBACK_RATES.indexOf(
 													playbackRate as (typeof PLAYBACK_RATES)[number],
@@ -1209,9 +1213,13 @@ export function ReviewView({
 												/>
 											</div>
 											<div className="flex items-center justify-between gap-basalt-space-sm font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-												<span className="shrink-0">{formatDurationClock(position)}</span>
+												<span className="shrink-0 whitespace-nowrap">
+													{formatDurationClock(position)}
+												</span>
 												<span className="min-w-0 truncate">{activeChapter?.label}</span>
-												<span className="shrink-0">{formatDurationClock(durationMax)}</span>
+												<span className="shrink-0 whitespace-nowrap">
+													{formatDurationClock(durationMax)}
+												</span>
 											</div>
 										</div>
 									</div>
@@ -1225,10 +1233,10 @@ export function ReviewView({
 													className="w-full justify-start"
 													onClick={() => seekTo(item.at)}
 												>
-													<span className="font-basalt-mono tabular-nums text-basalt-muted-foreground">
+													<span className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums text-basalt-muted-foreground">
 														{formatDurationClock(item.at)}
 													</span>
-													<span className="truncate">{item.label}</span>
+													<span className="min-w-0 flex-1 truncate text-left">{item.label}</span>
 												</Button>
 											</li>
 										))}
@@ -1293,7 +1301,7 @@ export function ReviewView({
 													setTab('transcript')
 												}}
 											>
-												<span className="font-basalt-mono text-basalt-muted-foreground tabular-nums">
+												<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-muted-foreground tabular-nums">
 													{h.at}
 												</span>
 												<span>{h.speaker}</span>

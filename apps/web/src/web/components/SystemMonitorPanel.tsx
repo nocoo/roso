@@ -320,7 +320,7 @@ export function SystemMonitorPanel({
 									<i />
 									<i />
 								</span>
-								<span className="font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+								<span className="shrink-0 whitespace-nowrap font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
 									{telemetry.length > 0 ? telemetry.length : 'SQL'}
 								</span>
 								<ChevronRight className="size-3 text-basalt-muted-foreground" />
@@ -382,7 +382,7 @@ export function SystemMonitorPanel({
 										{summary.latestEntry.label}
 									</span>
 									{typeof summary.latestEntry.latencyMs === 'number' ? (
-										<span className="shrink-0 font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+										<span className="shrink-0 whitespace-nowrap font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
 											{summary.latestEntry.latencyMs}ms
 										</span>
 									) : null}
@@ -547,7 +547,7 @@ export function SystemMonitorPanel({
 												<span className="min-w-0 truncate">
 													{entry.detail || entry.model || CATEGORY_META[entry.kind].label}
 												</span>
-												<span className="shrink-0 font-basalt-mono tabular-nums">
+												<span className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
 													{typeof entry.latencyMs === 'number' ? `${entry.latencyMs}ms · ` : ''}
 													{formatTelemetryClock(entry.at)}
 												</span>

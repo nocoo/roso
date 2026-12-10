@@ -54,7 +54,10 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 		<div className="space-y-basalt-space-md">
 			<LayerCard outlined padding={compact ? 'md' : 'lg'} className="space-y-basalt-space-md">
 				<div className="flex items-center justify-between gap-basalt-space-md">
-					<Badge variant="outline" className="font-basalt-mono tabular-nums">
+					<Badge
+						variant="outline"
+						className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
+					>
 						{String(safeIndex + 1).padStart(2, '0')} / {String(slides.length).padStart(2, '0')}
 					</Badge>
 					<Toolbar aria-label={t('幻灯片翻页', 'Slide navigation')}>

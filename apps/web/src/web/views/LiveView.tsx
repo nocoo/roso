@@ -743,7 +743,10 @@ export function LiveView({
 							Live Workspace
 						</LayerCard.Title>
 						{!followLive && workspaceNodes.length > 0 ? (
-							<Badge tone="info" className="ml-auto shrink-0 font-basalt-mono tabular-nums">
+							<Badge
+								tone="info"
+								className="ml-auto shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
+							>
 								{t('同步', 'Sync')} · {formatDurationClock(Math.round(syncedTimeMs / 1000))}
 							</Badge>
 						) : null}
@@ -1093,7 +1096,7 @@ function AgentStatusCapsule({
 											</div>
 											<div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-basalt-muted-foreground">
 												<span className="min-w-0 truncate">{entry.detail || entry.model}</span>
-												<span className="shrink-0 font-basalt-mono tabular-nums">
+												<span className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
 													{typeof entry.latencyMs === 'number' ? `${entry.latencyMs}ms · ` : ''}
 													{formatEntryClock(entry.at)}
 												</span>
@@ -1499,7 +1502,7 @@ function LiveCaptionStage({
 							<span className="roso-rec-dot" aria-hidden="true" />
 							<span>{paused ? t('已暂停', 'Paused') : t('录制中', 'Recording')}</span>
 							<span className="roso-stage-rec-sep" aria-hidden="true" />
-							<span className="font-basalt-mono tabular-nums text-basalt-foreground">
+							<span className="whitespace-nowrap font-basalt-mono tabular-nums text-basalt-foreground">
 								{formatDurationClock(liveSec)}
 							</span>
 						</span>
@@ -1995,7 +1998,7 @@ function TranscriptList({
 										{t('重叠插话', 'Overlap')}
 									</Badge>
 								) : null}
-								<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+								<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 									{turn.at}
 								</span>
 								<Button

@@ -1154,6 +1154,8 @@ body::before {
 	font-size: 0.625rem;
 	line-height: 1;
 	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+	flex-shrink: 0;
 	color: hsl(var(--basalt-muted-foreground));
 }
 

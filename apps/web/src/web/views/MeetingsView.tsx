@@ -710,7 +710,7 @@ export function MeetingsView({
 																}
 															}}
 														>
-															<span className="roso-meeting-time font-basalt-mono tabular-nums">
+															<span className="roso-meeting-time shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
 																{formatClockHm(meeting.createdAt)}
 															</span>
 															<span className="roso-meeting-body">
@@ -756,7 +756,7 @@ export function MeetingsView({
 																			: t('录制中', 'Live')}
 																	</Badge>
 																) : (
-																	<span className="roso-meeting-duration font-basalt-mono tabular-nums">
+																	<span className="roso-meeting-duration shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
 																		{formatDurationClock(meeting.durationSec)}
 																	</span>
 																)}
