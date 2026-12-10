@@ -6,6 +6,7 @@ import {
 	DropdownMenu,
 	DropdownMenuContent,
 	DropdownMenuItem,
+	DropdownMenuLabel,
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
 	Input,
@@ -26,12 +27,12 @@ import {
 	ArrowUp,
 	BookPlus,
 	Check,
+	ChevronDown,
 	Clapperboard,
 	Copy,
 	Mail,
 	MessageSquarePlus,
 	Mic,
-	MoreHorizontal,
 	Pause,
 	Pencil,
 	Play,
@@ -39,6 +40,7 @@ import {
 	Presentation,
 	RefreshCw,
 	Search,
+	Share2,
 	Sparkles,
 	Users,
 	X,
@@ -458,32 +460,36 @@ export function ReviewView({
 						<DropdownMenu>
 							<DropdownMenuTrigger asChild>
 								<Button
-									variant="outline"
-									size="icon"
-									icon={<MoreHorizontal />}
-									aria-label={t('更多插件', 'More actions')}
-								/>
+									icon={<Share2 />}
+									data-testid="review-export-menu"
+									className="shrink-0 whitespace-nowrap"
+								>
+									{t('导出与生成', 'Export & Build')}
+									<ChevronDown className="size-3.5 opacity-80" />
+								</Button>
 							</DropdownMenuTrigger>
-							<DropdownMenuContent align="end">
+							<DropdownMenuContent align="end" className="w-56">
+								<DropdownMenuLabel>{t('AI 交付物', 'AI Deliverables')}</DropdownMenuLabel>
+								<DropdownMenuItem onSelect={() => setRunningPlugin('pptx-deck')}>
+									<Presentation className="size-basalt-icon text-amber-500" />
+									{t('演示文稿 (PPTX)', 'Slide Deck (PPTX)')}
+								</DropdownMenuItem>
 								<DropdownMenuItem onSelect={() => setRunningPlugin('weekly-report')}>
-									<Mail className="size-basalt-icon" />
-									{t('生成跟进邮件', 'Follow-up Email')}
+									<Mail className="size-basalt-icon text-indigo-500" />
+									{t('跟进邮件', 'Follow-up Email')}
 								</DropdownMenuItem>
 								<DropdownMenuSeparator />
+								<DropdownMenuLabel>{t('导出与延续', 'Export & Follow-up')}</DropdownMenuLabel>
+								<DropdownMenuItem onSelect={handleCopyMarkdown}>
+									<Copy className="size-basalt-icon" />
+									{t('复制 Markdown 纪要', 'Copy Markdown Notes')}
+								</DropdownMenuItem>
 								<DropdownMenuItem onSelect={() => setCreatingFollowUp(true)}>
 									<BookPlus className="size-basalt-icon" />
 									{t('新建关联会议', 'New Follow-up Meeting')}
 								</DropdownMenuItem>
 							</DropdownMenuContent>
 						</DropdownMenu>
-
-						<Button
-							icon={<Presentation />}
-							className="shrink-0 whitespace-nowrap"
-							onClick={() => setRunningPlugin('pptx-deck')}
-						>
-							{t('生成 PPTX', 'Build PPTX')}
-						</Button>
 					</>
 				}
 			/>
@@ -921,26 +927,83 @@ export function ReviewView({
 					) : null}
 
 					{tab === 'artifacts' ? (
-						<LayerCard.Body
-							className={`md:min-h-0 md:flex-1 md:overflow-y-auto ${succeededRuns.length === 0 ? 'flex items-center justify-center' : 'space-y-basalt-layout'}`}
-						>
+						<LayerCard.Body className="space-y-basalt-layout md:min-h-0 md:flex-1 md:overflow-y-auto">
+							<SectionRule
+								title={t('交付物工作台', 'Deliverables Studio')}
+								hint={t(
+									'基于本场纪要与逐字稿一键提炼',
+									'Generated from meeting notes & transcript',
+								)}
+							>
+								<div className="roso-deliverable-grid" data-testid="deliverables-studio">
+									<button
+										type="button"
+										className="roso-deliverable-card is-amber basalt-focus"
+										onClick={() => setRunningPlugin('pptx-deck')}
+									>
+										<span className="roso-deliverable-icon" aria-hidden="true">
+											<Presentation />
+										</span>
+										<span className="min-w-0 flex-1">
+											<span className="block text-basalt-sm font-semibold text-basalt-foreground">
+												{t('演示文稿 (PPTX)', 'Slide Deck (PPTX)')}
+											</span>
+											<span className="block truncate text-basalt-xs text-basalt-muted-foreground">
+												{t(
+													'自动排版核心结论、议程与讲者备注',
+													'Slides with key takeaways & speaker notes',
+												)}
+											</span>
+										</span>
+									</button>
+
+									<button
+										type="button"
+										className="roso-deliverable-card is-indigo basalt-focus"
+										onClick={() => setRunningPlugin('weekly-report')}
+									>
+										<span className="roso-deliverable-icon" aria-hidden="true">
+											<Mail />
+										</span>
+										<span className="min-w-0 flex-1">
+											<span className="block text-basalt-sm font-semibold text-basalt-foreground">
+												{t('跟进邮件', 'Follow-up Email')}
+											</span>
+											<span className="block truncate text-basalt-xs text-basalt-muted-foreground">
+												{t(
+													'提炼共识、行动项与责任人同步清单',
+													'Recap decisions, owners & next steps',
+												)}
+											</span>
+										</span>
+									</button>
+								</div>
+							</SectionRule>
+
 							{succeededRuns.length === 0 ? (
-								<Empty
-									icon={<Presentation />}
-									title={t('尚未生成会后产物', 'No artifacts yet')}
-									description={t(
-										'点击右上角「生成 PPTX」或菜单中的「生成跟进邮件」，由插件提炼交付物。',
-										'Click "Build PPTX" or "Follow-up Email" above to generate deliverables.',
-									)}
-									action={
-										<Button icon={<Presentation />} onClick={() => setRunningPlugin('pptx-deck')}>
-											{t('生成本场 PPTX', 'Build Meeting PPTX')}
-										</Button>
-									}
-								/>
+								<div className="py-6">
+									<Empty
+										size="sm"
+										icon={<Sparkles />}
+										title={t('尚未生成会后产物', 'No deliverables generated yet')}
+										description={t(
+											'点击上方任意交付物卡片即可立即生成，历史产出将归档在此。',
+											'Pick any deliverable card above to generate; completed files will appear here.',
+										)}
+									/>
+								</div>
 							) : (
 								succeededRuns.map((run) => (
-									<SectionRule key={run.runId} title={`${run.pluginId} · ${run.commandId}`}>
+									<SectionRule
+										key={run.runId}
+										title={
+											run.pluginId === 'pptx-deck'
+												? t('演示文稿 (PPTX)', 'Slide Deck (PPTX)')
+												: run.pluginId === 'weekly-report'
+													? t('跟进邮件', 'Follow-up Email')
+													: `${run.pluginId} · ${run.commandId}`
+										}
+									>
 										<PluginResultsList results={run.results} notify={notify} onReveal={onReveal} />
 									</SectionRule>
 								))

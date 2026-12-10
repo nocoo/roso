@@ -106,16 +106,18 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		await page.getByRole('button', { name: '全选', exact: true }).click()
 		await expect(page.getByText('已选 2 场')).toBeVisible()
 
-		// Run cross-meeting weekly-report digest plugin
-		await page.getByRole('button', { name: '汇总待办' }).click()
+		// Run cross-meeting weekly-report digest plugin via Deliverables menu
+		await page.getByTestId('batch-deliverables-menu').click()
+		await page.getByRole('menuitem', { name: '汇总待办周报' }).click()
 		await expect(page.getByText('跨 2 场会议运行插件')).toBeVisible()
 		await page.getByRole('button', { name: '运行' }).click()
 		await expect(page.getByRole('button', { name: '完成' })).toBeVisible({ timeout: 15_000 })
 		await expect(page.getByText(/\.md/).first()).toBeVisible()
 		await page.getByRole('button', { name: '完成' }).click()
 
-		// Run cross-meeting PPTX deck plugin
-		await page.getByRole('button', { name: '生成汇报 PPTX' }).click()
+		// Run cross-meeting PPTX deck plugin via Deliverables menu
+		await page.getByTestId('batch-deliverables-menu').click()
+		await page.getByRole('menuitem', { name: '合并汇报 PPTX' }).click()
 		await page.getByRole('button', { name: '运行' }).click()
 		await expect(page.getByRole('button', { name: '完成' })).toBeVisible({ timeout: 15_000 })
 		await expect(page.getByText(/\.pptx/).first()).toBeVisible()
@@ -191,8 +193,7 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		await page.getByRole('button', { name: '全选', exact: true }).click()
 		const batchBarHeights = await Promise.all([
 			page.getByRole('button', { name: '取消全选', exact: true }).boundingBox(),
-			page.getByRole('button', { name: '生成汇报 PPTX' }).boundingBox(),
-			page.getByRole('button', { name: '汇总待办' }).boundingBox(),
+			page.getByTestId('batch-deliverables-menu').boundingBox(),
 			page.getByRole('button', { name: '删除所选' }).boundingBox(),
 			page.getByRole('button', { name: '退出批量选择' }).boundingBox(),
 		])

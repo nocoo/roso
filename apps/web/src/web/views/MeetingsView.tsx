@@ -11,6 +11,11 @@ import {
 	DialogFooter,
 	DialogHeader,
 	DialogTitle,
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuItem,
+	DropdownMenuLabel,
+	DropdownMenuTrigger,
 	Field,
 	Input,
 	LayerCard,
@@ -41,13 +46,16 @@ import {
 	AudioLines,
 	BookPlus,
 	Check,
+	ChevronDown,
 	Clock,
 	FolderKanban,
 	Layers,
 	ListChecks,
+	Mail,
 	Mic,
 	Pencil,
 	Plus,
+	Presentation,
 	Radio,
 	Search,
 	Sparkles,
@@ -1032,21 +1040,32 @@ export function MeetingsView({
 							</Button>
 							{selected.length > 0 ? (
 								<>
-									<Button
-										size="sm"
-										className="shrink-0 whitespace-nowrap"
-										onClick={() => setRunningPlugin('pptx-deck')}
-									>
-										{t('生成汇报 PPTX', 'Build PPTX')}
-									</Button>
-									<Button
-										size="sm"
-										variant="outline"
-										className="shrink-0 whitespace-nowrap"
-										onClick={() => setRunningPlugin('weekly-report')}
-									>
-										{t('汇总待办', 'Weekly Digest')}
-									</Button>
+									<DropdownMenu>
+										<DropdownMenuTrigger asChild>
+											<Button
+												size="sm"
+												icon={<Sparkles />}
+												data-testid="batch-deliverables-menu"
+												className="shrink-0 whitespace-nowrap"
+											>
+												{t('生成交付物', 'Deliverables')}
+												<ChevronDown className="size-3.5 opacity-80" />
+											</Button>
+										</DropdownMenuTrigger>
+										<DropdownMenuContent align="end" className="w-52">
+											<DropdownMenuLabel>
+												{t('跨会议 AI 插件', 'Cross-Meeting Plugins')}
+											</DropdownMenuLabel>
+											<DropdownMenuItem onSelect={() => setRunningPlugin('pptx-deck')}>
+												<Presentation className="size-basalt-icon text-amber-500" />
+												{t('合并汇报 PPTX', 'Combined PPTX Deck')}
+											</DropdownMenuItem>
+											<DropdownMenuItem onSelect={() => setRunningPlugin('weekly-report')}>
+												<Mail className="size-basalt-icon text-indigo-500" />
+												{t('汇总待办周报', 'Weekly Action Digest')}
+											</DropdownMenuItem>
+										</DropdownMenuContent>
+									</DropdownMenu>
 									<Button
 										size="sm"
 										variant="destructive"

@@ -2193,3 +2193,64 @@ body::before {
 	box-shadow: inset 3px 0 0 hsl(var(--basalt-primary));
 	border-radius: var(--basalt-radius-md);
 }
+
+/* Deliverable Studio Cards in Review Artifacts Tab */
+.roso-deliverable-grid {
+	display: grid;
+	grid-template-columns: repeat(1, minmax(0, 1fr));
+	gap: var(--basalt-space-sm);
+}
+
+@media (min-width: 640px) {
+	.roso-deliverable-grid {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
+
+.roso-deliverable-card {
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
+	width: 100%;
+	padding: 0.75rem 0.875rem;
+	border: 1px solid hsl(var(--basalt-border) / 0.8);
+	border-radius: var(--basalt-radius-lg);
+	background: hsl(var(--basalt-card));
+	text-align: left;
+	cursor: pointer;
+	transition:
+		border-color var(--basalt-motion-fast) var(--basalt-motion-ease),
+		background-color var(--basalt-motion-fast) var(--basalt-motion-ease),
+		transform var(--basalt-motion-fast) var(--basalt-motion-ease);
+}
+
+.roso-deliverable-card:hover {
+	border-color: var(--roso-deliv-accent, hsl(var(--basalt-primary)));
+	background: color-mix(in srgb, var(--roso-deliv-accent, #6366f1) 5%, hsl(var(--basalt-card)));
+	transform: translateY(-1px);
+}
+
+.roso-deliverable-card.is-amber {
+	--roso-deliv-accent: #f59e0b;
+}
+
+.roso-deliverable-card.is-indigo {
+	--roso-deliv-accent: #6366f1;
+}
+
+.roso-deliverable-icon {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 2.25rem;
+	height: 2.25rem;
+	border-radius: var(--basalt-radius-md);
+	background: color-mix(in srgb, var(--roso-deliv-accent, #6366f1) 14%, transparent);
+	color: var(--roso-deliv-accent, hsl(var(--basalt-primary)));
+	flex-shrink: 0;
+}
+
+.roso-deliverable-icon svg {
+	width: 1.0625rem;
+	height: 1.0625rem;
+}

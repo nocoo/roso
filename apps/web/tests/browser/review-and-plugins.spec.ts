@@ -88,12 +88,16 @@ test.describe('Post-meeting Review, audio replay, notes refinement, and single-m
 		await page.getByRole('button', { name: '打开复盘' }).click()
 		await expect(page.getByText(/notes\.md · 终版/)).toBeVisible()
 
-		// Artifacts tab empty state initially
+		// Artifacts tab shows Deliverables Studio and empty state initially
 		await page.getByRole('radio', { name: '产物' }).click()
+		await expect(page.getByTestId('deliverables-studio')).toBeVisible()
 		await expect(page.getByText('尚未生成会后产物')).toBeVisible()
 
-		// Run PPTX plugin
-		await page.getByRole('button', { name: '生成 PPTX' }).click()
+		// Run PPTX plugin directly from Deliverables Studio card
+		await page
+			.getByTestId('deliverables-studio')
+			.getByRole('button', { name: /演示文稿 \(PPTX\)/ })
+			.click()
 		await page.getByRole('button', { name: '运行' }).click()
 		await expect(page.getByRole('button', { name: '完成' })).toBeVisible({ timeout: 15_000 })
 		await expect(page.getByText(/\.pptx/).first()).toBeVisible()
@@ -115,9 +119,9 @@ test.describe('Post-meeting Review, audio replay, notes refinement, and single-m
 		await page.getByRole('button', { name: '定位本地文件' }).first().click()
 		await expect(page.getByText(/本地路径：/)).toBeVisible()
 
-		// Run Follow-up Email plugin from More menu
-		await page.getByRole('button', { name: '更多插件' }).click()
-		await page.getByRole('menuitem', { name: '生成跟进邮件' }).click()
+		// Run Follow-up Email plugin from unified Export & Build menu
+		await page.getByTestId('review-export-menu').click()
+		await page.getByRole('menuitem', { name: '跟进邮件' }).click()
 		await page.getByRole('button', { name: '运行' }).click()
 		await expect(page.getByRole('button', { name: '完成' })).toBeVisible({ timeout: 15_000 })
 		await page.getByRole('button', { name: '完成' }).click()
@@ -130,8 +134,8 @@ test.describe('Post-meeting Review, audio replay, notes refinement, and single-m
 			await expect(page.getByText('已交由 AI 执行修订建议')).toBeVisible()
 		}
 
-		// Open Follow-up meeting modal from More menu
-		await page.getByRole('button', { name: '更多插件' }).click()
+		// Open Follow-up meeting modal from unified Export & Build menu
+		await page.getByTestId('review-export-menu').click()
 		await page.getByRole('menuitem', { name: '新建关联会议' }).click()
 		await expect(page.getByRole('dialog', { name: '新建会议' })).toBeVisible()
 		await page.getByRole('button', { name: '取消' }).click()
