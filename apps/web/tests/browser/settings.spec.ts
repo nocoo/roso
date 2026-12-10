@@ -11,6 +11,7 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 		await expect(page.getByRole('link', { name: '语言模型' })).toBeVisible()
 		await expect(page.getByRole('link', { name: '本地音频智能' })).toBeVisible()
 		await expect(page.getByRole('link', { name: '翻译' })).toBeVisible()
+		await expect(page.getByRole('link', { name: '语音同传' })).toBeVisible()
 		await expect(
 			page.getByRole('button', { name: '系统与 AI 监控面板' }).getByText('Sidecar'),
 		).toBeVisible()
@@ -68,6 +69,12 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 		await transSection.getByRole('button', { name: '测试连接' }).click()
 		await expect(transSection.getByRole('button', { name: '连接正常' })).toBeVisible()
 
+		const ltSection = page.locator('#set-live-translate')
+		await ltSection.getByRole('button', { name: '测试连接' }).click()
+		await expect(ltSection.getByRole('button', { name: '连接正常' })).toBeVisible()
+		await ltSection.getByRole('radio', { name: 'Live Translate · 标准音' }).click()
+		await expect(ltSection.getByRole('combobox', { name: '预置播报音色' })).toBeVisible()
+
 		// Modify translation model, reasoning effort, default translation switch, audio-intel toggle, and save
 		await page.getByLabel('翻译模型', { exact: true }).fill('group/coding-fast')
 		await page
@@ -91,6 +98,9 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 		).toBeChecked()
 		await expect(page.getByRole('switch', { name: '默认开启翻译' })).toBeChecked()
 		await expect(page.getByRole('switch', { name: '启用本地音频智能' })).toBeChecked()
+		await expect(
+			page.locator('#set-live-translate').getByRole('radio', { name: 'Live Translate · 标准音' }),
+		).toBeChecked()
 	})
 
 	test('manages glossary hotwords, toggles plugins, rebuilds FTS5 index, and persists appearance theme', async ({

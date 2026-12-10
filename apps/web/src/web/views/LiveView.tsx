@@ -68,15 +68,23 @@ import type {
 	AudioIntelHealth,
 	AudioTrack,
 	MeetingDetail,
+	MeetingLiveTranslateState,
 	PublicAppSettings,
 	RecordingMode,
 	TimelineNode,
 	TranscriptTurn,
 	TranslationSettings,
 	UiLocale,
+	UpdateMeetingLiveTranslateInput,
 	UserAnnotation,
 	WorkspaceEntity,
 } from '../../shared/types.ts'
+import {
+	buildFallbackLiveTranslateState,
+	type LiveInterpretAudioHandle,
+	LiveInterpretControls,
+	LiveInterpretRibbon,
+} from '../components/LiveInterpretDeck.tsx'
 import {
 	buildSpeakerOrderMap,
 	NoteComposer,
@@ -160,6 +168,11 @@ export function LiveView({
 	onKeepAlive,
 	onOverrideSpeaker,
 	onUpdateTranslation,
+	liveTranslateState = null,
+	liveTranslateAudio = null,
+	helperPlaybackSupported = false,
+	onUpdateLiveTranslate,
+	onFlushLiveTranslate,
 	onToggleAction,
 	onSubmitAnnotation,
 	onAskCopilot,
@@ -199,6 +212,14 @@ export function LiveView({
 		},
 	) => Promise<{ updatedCount: number; targetSpeaker: string }>
 	onUpdateTranslation: (id: string, patch: Partial<TranslationSettings>) => Promise<void>
+	liveTranslateState?: MeetingLiveTranslateState | null
+	liveTranslateAudio?: LiveInterpretAudioHandle | null
+	helperPlaybackSupported?: boolean
+	onUpdateLiveTranslate?: (
+		meetingId: string,
+		patch: UpdateMeetingLiveTranslateInput,
+	) => Promise<unknown>
+	onFlushLiveTranslate?: (meetingId: string) => Promise<unknown>
 	onToggleAction: (meetingId: string, actionId: string) => Promise<void>
 	onSubmitAnnotation: (input: {
 		meetingId: string
@@ -639,9 +660,24 @@ export function LiveView({
 				liveSec={liveSec}
 				paused={paused}
 				translation={meeting.translation}
+				settings={settings}
+				liveTranslateState={
+					liveTranslateState ??
+					buildFallbackLiveTranslateState(
+						meeting.id,
+						meeting.mode,
+						settings,
+						helperPlaybackSupported,
+					)
+				}
+				liveTranslateAudio={liveTranslateAudio}
+				helperPlaybackSupported={helperPlaybackSupported}
 				stageModels={stageModels}
 				telemetry={telemetry}
 				onUpdateTranslation={(patch) => void onUpdateTranslation(meeting.id, patch)}
+				onUpdateLiveTranslate={onUpdateLiveTranslate}
+				onFlushLiveTranslate={onFlushLiveTranslate}
+				onOpenSettings={() => onOpenView('settings')}
 				onOverrideSpeaker={onOverrideSpeaker ? handleOverrideSpeaker : undefined}
 			/>
 
@@ -1363,9 +1399,16 @@ function LiveCaptionStage({
 	liveSec,
 	paused,
 	translation,
+	settings,
+	liveTranslateState,
+	liveTranslateAudio,
+	helperPlaybackSupported,
 	stageModels,
 	telemetry,
 	onUpdateTranslation,
+	onUpdateLiveTranslate,
+	onFlushLiveTranslate,
+	onOpenSettings,
 	onOverrideSpeaker,
 }: {
 	meetingId: string
@@ -1380,9 +1423,19 @@ function LiveCaptionStage({
 	liveSec: number
 	paused: boolean
 	translation: TranslationSettings
+	settings: PublicAppSettings | null
+	liveTranslateState: MeetingLiveTranslateState
+	liveTranslateAudio: LiveInterpretAudioHandle | null
+	helperPlaybackSupported: boolean
 	stageModels: LiveStageModelsSummary
 	telemetry: readonly AiTelemetryEntry[]
 	onUpdateTranslation: (patch: Partial<TranslationSettings>) => void
+	onUpdateLiveTranslate?: (
+		meetingId: string,
+		patch: UpdateMeetingLiveTranslateInput,
+	) => Promise<unknown>
+	onFlushLiveTranslate?: (meetingId: string) => Promise<unknown>
+	onOpenSettings: () => void
 	onOverrideSpeaker?: (input: {
 		track: AudioTrack
 		currentSpeaker?: string
@@ -1513,29 +1566,46 @@ function LiveCaptionStage({
 							))}
 						</div>
 
-						<button
-							type="button"
-							data-testid="translation-settings-trigger"
-							aria-label={t('翻译设置', 'Translation settings')}
-							aria-pressed={translation.enabled}
-							title={
-								translation.enabled
-									? t(
-											`实时翻译已开启 (${activeLang?.label ?? translation.targetLang}) · 点击设置`,
-											`Live translation on (${activeLang?.label ?? translation.targetLang}) · Click to configure`,
-										)
-									: t('实时翻译已关闭 · 点击设置', 'Live translation off · Click to configure')
-							}
-							className={`roso-translate-trigger ml-auto shrink-0 ${translation.enabled ? 'is-on' : ''}`}
-							onClick={() => setTranslationDialogOpen(true)}
-						>
-							<Languages className="size-3.5 shrink-0" />
-							{translation.enabled ? (
-								<span className="font-basalt-mono text-[11px] font-semibold">
-									{activeLang?.short ?? t('译', 'TR')}
-								</span>
+						<div className="ml-auto flex shrink-0 items-center gap-1.5">
+							{liveTranslateAudio && onUpdateLiveTranslate && onFlushLiveTranslate ? (
+								<LiveInterpretControls
+									meetingId={meetingId}
+									mode={mode}
+									paused={paused}
+									state={liveTranslateState}
+									settings={settings}
+									helperPlaybackSupported={helperPlaybackSupported}
+									audio={liveTranslateAudio}
+									onUpdate={onUpdateLiveTranslate}
+									onFlush={onFlushLiveTranslate}
+									onOpenSettings={onOpenSettings}
+								/>
 							) : null}
-						</button>
+
+							<button
+								type="button"
+								data-testid="translation-settings-trigger"
+								aria-label={t('翻译设置', 'Translation settings')}
+								aria-pressed={translation.enabled}
+								title={
+									translation.enabled
+										? t(
+												`实时翻译已开启 (${activeLang?.label ?? translation.targetLang}) · 点击设置`,
+												`Live translation on (${activeLang?.label ?? translation.targetLang}) · Click to configure`,
+											)
+										: t('实时翻译已关闭 · 点击设置', 'Live translation off · Click to configure')
+								}
+								className={`roso-translate-trigger shrink-0 ${translation.enabled ? 'is-on' : ''}`}
+								onClick={() => setTranslationDialogOpen(true)}
+							>
+								<Languages className="size-3.5 shrink-0" />
+								{translation.enabled ? (
+									<span className="font-basalt-mono text-[11px] font-semibold">
+										{activeLang?.short ?? t('译', 'TR')}
+									</span>
+								) : null}
+							</button>
+						</div>
 					</div>
 
 					<div className="roso-stage-viewport">
@@ -1605,6 +1675,17 @@ function LiveCaptionStage({
 							)}
 						</div>
 					</div>
+
+					{liveTranslateAudio && onUpdateLiveTranslate ? (
+						<LiveInterpretRibbon
+							state={liveTranslateState}
+							paused={paused}
+							audio={liveTranslateAudio}
+							onToggleMute={() =>
+								void onUpdateLiveTranslate(meetingId, { muted: !liveTranslateState.muted })
+							}
+						/>
+					) : null}
 				</div>
 			</section>
 

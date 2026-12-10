@@ -2,9 +2,18 @@ import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import {
+	clampLiveTranslateVolume,
+	normalizeLiveTranslateLanguage,
+	normalizeLiveTranslateOutputRoute,
+	normalizeLiveTranslateProfile,
+	normalizeLiveTranslateSourceTrack,
+	normalizeLiveTranslateVoice,
+} from '../shared/liveTranslate.ts'
 import type {
 	AppSettings,
 	AudioIntelProfile,
+	LiveTranslateApiKeySource,
 	PublicAppSettings,
 	SttApiKeySource,
 	SttProviderType,
@@ -98,7 +107,30 @@ export function resolveGeminiSttAuth(
 	if (stt.apiKey.trim()) {
 		return { apiKey: stt.apiKey.trim(), source: 'custom' }
 	}
-	const envKey = env.GEMINI_API_KEY?.trim() || ''
+	const envKey = env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim() || ''
+	if (envKey) {
+		return { apiKey: envKey, source: 'env' }
+	}
+	const magpieKey = resolveMagpieGeminiApiKey(magpieProvidersPath, env)
+	if (magpieKey) {
+		return { apiKey: magpieKey, source: 'magpie' }
+	}
+	return { apiKey: '', source: 'none' }
+}
+
+export function resolveLiveTranslateAuth(
+	liveTranslate: AppSettings['liveTranslate'],
+	stt: AppSettings['stt'],
+	env: NodeJS.ProcessEnv = process.env,
+	magpieProvidersPath?: string | null,
+): { apiKey: string; source: LiveTranslateApiKeySource } {
+	if (liveTranslate.apiKey.trim()) {
+		return { apiKey: liveTranslate.apiKey.trim(), source: 'custom' }
+	}
+	if (stt.apiKey.trim()) {
+		return { apiKey: stt.apiKey.trim(), source: 'stt' }
+	}
+	const envKey = env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim() || ''
 	if (envKey) {
 		return { apiKey: envKey, source: 'env' }
 	}
@@ -163,6 +195,37 @@ export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSet
 			targetLang: 'zh',
 			scope: 'auto',
 		},
+		liveTranslate: {
+			enabledByDefault: false,
+			baseUrl: (
+				env.GEMINI_LIVE_TRANSLATE_BASE_URL?.trim() ||
+				env.GEMINI_API_BASE_URL?.trim() ||
+				DEFAULT_GEMINI_BASE_URL
+			).replace(/\/+$/, ''),
+			apiKey: '',
+			profile: normalizeLiveTranslateProfile(
+				env.GEMINI_LIVE_TRANSLATE_PROFILE?.trim(),
+				'gemini-4-live-translate',
+			),
+			voiceName: normalizeLiveTranslateVoice(env.GEMINI_LIVE_TRANSLATE_VOICE?.trim(), 'Charon'),
+			targetLanguage: normalizeLiveTranslateLanguage(
+				env.GEMINI_LIVE_TRANSLATE_LANG?.trim(),
+				'zh-CN',
+			),
+			sourceTrack: normalizeLiveTranslateSourceTrack(
+				env.GEMINI_LIVE_TRANSLATE_TRACK?.trim(),
+				'remote',
+			),
+			outputRoute: normalizeLiveTranslateOutputRoute(
+				env.GEMINI_LIVE_TRANSLATE_OUTPUT?.trim(),
+				'auto',
+			),
+			volume: clampLiveTranslateVolume(
+				env.GEMINI_LIVE_TRANSLATE_VOLUME ? Number(env.GEMINI_LIVE_TRANSLATE_VOLUME) : 1,
+				1,
+			),
+			useGlossary: env.GEMINI_LIVE_TRANSLATE_GLOSSARY !== '0',
+		},
 		enabledPlugins: [...DEFAULT_ENABLED_PLUGINS],
 	}
 }
@@ -176,6 +239,7 @@ export interface UpdateAppSettingsInput {
 	stt?: Partial<AppSettings['stt']>
 	audioIntel?: Partial<AppSettings['audioIntel']>
 	translation?: Partial<AppSettings['translation']>
+	liveTranslate?: Partial<AppSettings['liveTranslate']>
 	enabledPlugins?: string[]
 }
 
@@ -271,6 +335,48 @@ export class AppSettingsStore {
 							: defaults.audioIntel.idleUnloadSec,
 				},
 				translation: { ...defaults.translation, ...saved.translation },
+				liveTranslate: {
+					enabledByDefault:
+						typeof saved.liveTranslate?.enabledByDefault === 'boolean'
+							? saved.liveTranslate.enabledByDefault
+							: defaults.liveTranslate.enabledByDefault,
+					baseUrl: (saved.liveTranslate?.baseUrl?.trim() || defaults.liveTranslate.baseUrl).replace(
+						/\/+$/,
+						'',
+					),
+					apiKey:
+						typeof saved.liveTranslate?.apiKey === 'string'
+							? saved.liveTranslate.apiKey
+							: defaults.liveTranslate.apiKey,
+					profile: normalizeLiveTranslateProfile(
+						saved.liveTranslate?.profile,
+						defaults.liveTranslate.profile,
+					),
+					voiceName: normalizeLiveTranslateVoice(
+						saved.liveTranslate?.voiceName,
+						defaults.liveTranslate.voiceName,
+					),
+					targetLanguage: normalizeLiveTranslateLanguage(
+						saved.liveTranslate?.targetLanguage,
+						defaults.liveTranslate.targetLanguage,
+					),
+					sourceTrack: normalizeLiveTranslateSourceTrack(
+						saved.liveTranslate?.sourceTrack,
+						defaults.liveTranslate.sourceTrack,
+					),
+					outputRoute: normalizeLiveTranslateOutputRoute(
+						saved.liveTranslate?.outputRoute,
+						defaults.liveTranslate.outputRoute,
+					),
+					volume: clampLiveTranslateVolume(
+						saved.liveTranslate?.volume,
+						defaults.liveTranslate.volume,
+					),
+					useGlossary:
+						typeof saved.liveTranslate?.useGlossary === 'boolean'
+							? saved.liveTranslate.useGlossary
+							: defaults.liveTranslate.useGlossary,
+				},
 				enabledPlugins: saved.enabledPlugins ?? defaults.enabledPlugins,
 			}
 		} else {
@@ -297,8 +403,18 @@ export class AppSettingsStore {
 		return resolveGeminiSttAuth(this.current.stt, this.env, this.magpieProvidersPath)
 	}
 
+	resolveLiveTranslateAuth(): { apiKey: string; source: LiveTranslateApiKeySource } {
+		return resolveLiveTranslateAuth(
+			this.current.liveTranslate,
+			this.current.stt,
+			this.env,
+			this.magpieProvidersPath,
+		)
+	}
+
 	getPublic(stats: { meetingCount: number; turnCount: number }): PublicAppSettings {
 		const sttAuth = this.resolveSttAuth()
+		const liveTranslateAuth = this.resolveLiveTranslateAuth()
 		return {
 			workspaceRootDir: this.current.workspaceRootDir,
 			theme: this.current.theme,
@@ -330,6 +446,19 @@ export class AppSettingsStore {
 			},
 			audioIntel: { ...this.current.audioIntel },
 			translation: { ...this.current.translation },
+			liveTranslate: {
+				enabledByDefault: this.current.liveTranslate.enabledByDefault,
+				baseUrl: this.current.liveTranslate.baseUrl,
+				hasApiKey: Boolean(liveTranslateAuth.apiKey),
+				apiKeySource: liveTranslateAuth.source,
+				profile: this.current.liveTranslate.profile,
+				voiceName: this.current.liveTranslate.voiceName,
+				targetLanguage: this.current.liveTranslate.targetLanguage,
+				sourceTrack: this.current.liveTranslate.sourceTrack,
+				outputRoute: this.current.liveTranslate.outputRoute,
+				volume: this.current.liveTranslate.volume,
+				useGlossary: this.current.liveTranslate.useGlossary,
+			},
 			enabledPlugins: [...this.current.enabledPlugins],
 			stats,
 		}
@@ -409,6 +538,50 @@ export class AppSettingsStore {
 			translation: {
 				...this.current.translation,
 				...patch.translation,
+			},
+			liveTranslate: {
+				enabledByDefault:
+					typeof patch.liveTranslate?.enabledByDefault === 'boolean'
+						? patch.liveTranslate.enabledByDefault
+						: this.current.liveTranslate.enabledByDefault,
+				baseUrl: (
+					patch.liveTranslate?.baseUrl?.trim() || this.current.liveTranslate.baseUrl
+				).replace(/\/+$/, ''),
+				apiKey:
+					patch.liveTranslate?.apiKey !== undefined
+						? patch.liveTranslate.apiKey
+						: this.current.liveTranslate.apiKey,
+				profile: normalizeLiveTranslateProfile(
+					patch.liveTranslate?.profile,
+					this.current.liveTranslate.profile,
+				),
+				voiceName: normalizeLiveTranslateVoice(
+					patch.liveTranslate?.voiceName,
+					this.current.liveTranslate.voiceName,
+				),
+				targetLanguage: normalizeLiveTranslateLanguage(
+					patch.liveTranslate?.targetLanguage,
+					this.current.liveTranslate.targetLanguage,
+				),
+				sourceTrack: normalizeLiveTranslateSourceTrack(
+					patch.liveTranslate?.sourceTrack,
+					this.current.liveTranslate.sourceTrack,
+				),
+				outputRoute: normalizeLiveTranslateOutputRoute(
+					patch.liveTranslate?.outputRoute,
+					this.current.liveTranslate.outputRoute,
+				),
+				volume:
+					patch.liveTranslate?.volume !== undefined
+						? clampLiveTranslateVolume(
+								patch.liveTranslate.volume,
+								this.current.liveTranslate.volume,
+							)
+						: this.current.liveTranslate.volume,
+				useGlossary:
+					typeof patch.liveTranslate?.useGlossary === 'boolean'
+						? patch.liveTranslate.useGlossary
+						: this.current.liveTranslate.useGlossary,
 			},
 			enabledPlugins: patch.enabledPlugins ?? this.current.enabledPlugins,
 		}

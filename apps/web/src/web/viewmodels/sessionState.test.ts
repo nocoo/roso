@@ -656,6 +656,19 @@ describe('sessionState ViewModel reducer', () => {
 				idleUnloadSec: 600,
 			},
 			translation: { enabled: false, targetLang: 'zh' as const, scope: 'auto' as const },
+			liveTranslate: {
+				enabledByDefault: false,
+				baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+				hasApiKey: true,
+				apiKeySource: 'magpie' as const,
+				profile: 'gemini-4-live-translate' as const,
+				voiceName: 'Charon' as const,
+				targetLanguage: 'zh-CN' as const,
+				sourceTrack: 'remote' as const,
+				outputRoute: 'auto' as const,
+				volume: 1,
+				useGlossary: true,
+			},
 			enabledPlugins: [],
 			stats: { meetingCount: 0, turnCount: 0 },
 		}
@@ -1534,5 +1547,41 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(afterStaleHttp.activeView, 'review')
 		assert.equal(afterStaleHttp.activeDetail?.title, 'WS Finalized Title')
 		assert.equal(afterStaleHttp.meetings[0]?.title, 'WS Finalized Title')
+	})
+
+	it('reduces live_translate_status, live_translate_flush, and clears state on meeting_deleted', () => {
+		let state = createInitialSessionState()
+		state = reduceLiveWsEvent(state, {
+			type: 'live_translate_status',
+			meetingId: 'mtg-lt',
+			state: {
+				meetingId: 'mtg-lt',
+				enabled: true,
+				phase: 'speaking',
+				profile: 'gemini-4-live-translate',
+				voiceName: 'Charon',
+				targetLanguage: 'zh-CN',
+				sourceTrack: 'remote',
+				effectiveSourceTrack: 'remote',
+				outputRoute: 'auto',
+				activeOutputRoute: 'browser',
+				volume: 1,
+				muted: false,
+				latencyMs: 410,
+				speaking: true,
+				level: 0.5,
+				sourceText: 'Hello everyone',
+				translatedText: '大家好',
+				translatedAudioSec: 2.4,
+			},
+		})
+		assert.equal(state.liveTranslateByMeeting['mtg-lt']?.translatedText, '大家好')
+		assert.equal(state.liveTranslateFlushSeq, 0)
+
+		state = reduceLiveWsEvent(state, { type: 'live_translate_flush', meetingId: 'mtg-lt' })
+		assert.equal(state.liveTranslateFlushSeq, 1)
+
+		state = reduceLiveWsEvent(state, { type: 'meeting_deleted', meetingId: 'mtg-lt' })
+		assert.equal(state.liveTranslateByMeeting['mtg-lt'], undefined)
 	})
 })

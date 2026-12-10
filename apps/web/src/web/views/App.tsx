@@ -56,6 +56,7 @@ import type {
 	UiLocale,
 	VaultSearchHit,
 } from '../../shared/types.ts'
+import { buildFallbackLiveTranslateState } from '../components/LiveInterpretDeck.tsx'
 import { AudioCaptureDock, SystemMonitorPanel } from '../components/SystemMonitorPanel.tsx'
 import { recordingModeShortLabel } from '../components/ui.tsx'
 import { useI18n } from '../i18n.tsx'
@@ -64,6 +65,7 @@ import {
 	filterMeetingsForView,
 	formatDurationClock,
 } from '../viewmodels/sessionState.ts'
+import { useLiveTranslateAudio } from '../viewmodels/useLiveTranslateAudio.ts'
 import { useMeetingSessionViewModel } from '../viewmodels/useMeetingSessionViewModel.ts'
 import { LiveView } from './LiveView.tsx'
 import { MeetingsView } from './MeetingsView.tsx'
@@ -354,6 +356,33 @@ export function App() {
 			? vm.state.activeDetail
 			: (vm.state.meetings.find((m) => m.status === 'live' || m.status === 'paused') ?? null)
 	const isLive = liveMeeting !== null
+	const activeLiveTranslateState = useMemo(() => {
+		if (!liveMeeting) return null
+		return (
+			vm.state.liveTranslateByMeeting[liveMeeting.id] ??
+			buildFallbackLiveTranslateState(
+				liveMeeting.id,
+				liveMeeting.mode,
+				vm.state.settings,
+				vm.state.helperPlaybackSupported,
+			)
+		)
+	}, [
+		liveMeeting,
+		vm.state.liveTranslateByMeeting,
+		vm.state.settings,
+		vm.state.helperPlaybackSupported,
+	])
+	const liveTranslateAudio = useLiveTranslateAudio({
+		meetingId: liveMeeting?.id ?? null,
+		enabled: Boolean(
+			liveMeeting && liveMeeting.status === 'live' && activeLiveTranslateState?.enabled,
+		),
+		activeOutputRoute: activeLiveTranslateState?.activeOutputRoute ?? 'browser',
+		volume: activeLiveTranslateState?.volume ?? 1,
+		muted: activeLiveTranslateState?.muted ?? false,
+		flushSeq: vm.state.liveTranslateFlushSeq,
+	})
 	const [switchingMode, setSwitchingMode] = useState(false)
 	const workspaceLabel = t('工作区', 'Workspace')
 
@@ -625,6 +654,21 @@ export function App() {
 									onKeepAlive={vm.keepAliveMeeting}
 									onOverrideSpeaker={vm.overrideLiveSpeaker}
 									onUpdateTranslation={vm.updateMeetingTranslation}
+									liveTranslateState={
+										vm.state.activeDetail
+											? (vm.state.liveTranslateByMeeting[vm.state.activeDetail.id] ??
+												buildFallbackLiveTranslateState(
+													vm.state.activeDetail.id,
+													vm.state.activeDetail.mode,
+													vm.state.settings,
+													vm.state.helperPlaybackSupported,
+												))
+											: null
+									}
+									liveTranslateAudio={liveTranslateAudio}
+									helperPlaybackSupported={vm.state.helperPlaybackSupported}
+									onUpdateLiveTranslate={vm.updateMeetingLiveTranslate}
+									onFlushLiveTranslate={vm.flushMeetingLiveTranslate}
 									onToggleAction={vm.toggleAction}
 									onSubmitAnnotation={vm.submitAnnotation}
 									onAskCopilot={vm.askCopilot}

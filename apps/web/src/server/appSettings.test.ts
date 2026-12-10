@@ -8,6 +8,7 @@ import {
 	AppSettingsStore,
 	defaultAppSettings,
 	resolveGeminiSttAuth,
+	resolveLiveTranslateAuth,
 	resolveMagpieGeminiApiKey,
 } from './appSettings.ts'
 
@@ -255,7 +256,120 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(backfilled.translationLlm.model, 'group/coding')
 			assert.equal(backfilled.translationLlm.reasoningEffort, 'low')
 			assert.equal(backfilled.translationLlm.apiKey, 'magpie')
+			assert.equal(backfilled.liveTranslate.profile, 'gemini-4-live-translate')
+			assert.equal(backfilled.liveTranslate.targetLanguage, 'zh-CN')
+			assert.equal(backfilled.liveTranslate.sourceTrack, 'remote')
+			assert.equal(backfilled.liveTranslate.outputRoute, 'auto')
+			assert.equal(backfilled.liveTranslate.volume, 1)
+			assert.equal(backfilled.liveTranslate.useGlossary, true)
 			migrated.close()
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('resolves liveTranslate auth fallback chain and persists liveTranslate settings', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-lt-settings-'))
+		try {
+			const dbPath = join(dir, 'app.sqlite')
+			const magpiePath = join(dir, 'providers.json')
+			writeFileSync(
+				magpiePath,
+				JSON.stringify({ providers: [{ id: 'google', key: 'magpie-g-key' }] }),
+			)
+
+			const def = defaultAppSettings({
+				GEMINI_LIVE_TRANSLATE_PROFILE: 'gemini-4-live-translate-native',
+				GEMINI_LIVE_TRANSLATE_VOICE: 'Puck',
+				GEMINI_LIVE_TRANSLATE_LANG: 'en',
+				GEMINI_LIVE_TRANSLATE_TRACK: 'both',
+				GEMINI_LIVE_TRANSLATE_OUTPUT: 'browser',
+				GEMINI_LIVE_TRANSLATE_VOLUME: '1.25',
+				GEMINI_LIVE_TRANSLATE_GLOSSARY: '0',
+			})
+			assert.equal(def.liveTranslate.profile, 'gemini-4-live-translate-native')
+			assert.equal(def.liveTranslate.voiceName, 'Puck')
+			assert.equal(def.liveTranslate.targetLanguage, 'en')
+			assert.equal(def.liveTranslate.sourceTrack, 'both')
+			assert.equal(def.liveTranslate.outputRoute, 'browser')
+			assert.equal(def.liveTranslate.volume, 1.25)
+			assert.equal(def.liveTranslate.useGlossary, false)
+
+			const base = defaultAppSettings({})
+			assert.deepEqual(
+				resolveLiveTranslateAuth(
+					{ ...base.liveTranslate, apiKey: 'lt-custom' },
+					{ ...base.stt, apiKey: 'stt-custom' },
+					{ GEMINI_API_KEY: 'env-key' },
+					magpiePath,
+				),
+				{ apiKey: 'lt-custom', source: 'custom' },
+			)
+			assert.deepEqual(
+				resolveLiveTranslateAuth(
+					base.liveTranslate,
+					{ ...base.stt, apiKey: 'stt-custom' },
+					{ GEMINI_API_KEY: 'env-key' },
+					magpiePath,
+				),
+				{ apiKey: 'stt-custom', source: 'stt' },
+			)
+			assert.deepEqual(
+				resolveLiveTranslateAuth(
+					base.liveTranslate,
+					base.stt,
+					{ GOOGLE_API_KEY: 'google-env' },
+					magpiePath,
+				),
+				{ apiKey: 'google-env', source: 'env' },
+			)
+			assert.deepEqual(resolveLiveTranslateAuth(base.liveTranslate, base.stt, {}, magpiePath), {
+				apiKey: 'magpie-g-key',
+				source: 'magpie',
+			})
+			assert.deepEqual(resolveLiveTranslateAuth(base.liveTranslate, base.stt, {}, null), {
+				apiKey: '',
+				source: 'none',
+			})
+
+			const store = new AppSettingsStore(dbPath, {}, magpiePath)
+			const pub0 = store.getPublic({ meetingCount: 0, turnCount: 0 })
+			assert.equal(pub0.liveTranslate.hasApiKey, true)
+			assert.equal(pub0.liveTranslate.apiKeySource, 'magpie')
+
+			store.update({
+				liveTranslate: {
+					enabledByDefault: true,
+					baseUrl: 'https://custom-gemini.example.com/v1beta///',
+					apiKey: 'secret-lt-key',
+					profile: 'gemini-4-live',
+					voiceName: 'Aoede',
+					targetLanguage: 'ja',
+					sourceTrack: 'mic',
+					outputRoute: 'helper',
+					volume: 1.4,
+					useGlossary: false,
+				},
+			})
+			const pub1 = store.getPublic({ meetingCount: 0, turnCount: 0 })
+			assert.equal(pub1.liveTranslate.enabledByDefault, true)
+			assert.equal(pub1.liveTranslate.baseUrl, 'https://custom-gemini.example.com/v1beta')
+			assert.equal(pub1.liveTranslate.hasApiKey, true)
+			assert.equal(pub1.liveTranslate.apiKeySource, 'custom')
+			assert.equal(pub1.liveTranslate.profile, 'gemini-4-live')
+			assert.equal(pub1.liveTranslate.voiceName, 'Aoede')
+			assert.equal(pub1.liveTranslate.targetLanguage, 'ja')
+			assert.equal(pub1.liveTranslate.sourceTrack, 'mic')
+			assert.equal(pub1.liveTranslate.outputRoute, 'helper')
+			assert.equal(pub1.liveTranslate.volume, 1.4)
+			assert.equal(pub1.liveTranslate.useGlossary, false)
+			store.close()
+
+			const reopened = new AppSettingsStore(dbPath, {}, magpiePath)
+			assert.equal(reopened.get().liveTranslate.targetLanguage, 'ja')
+			assert.equal(reopened.get().liveTranslate.apiKey, 'secret-lt-key')
+			assert.equal(reopened.get().liveTranslate.volume, 1.4)
+			reopened.close()
 		} finally {
 			rmSync(dir, { recursive: true, force: true })
 		}

@@ -22,6 +22,12 @@ import {
 	analyzeTurnAudio,
 	connectDiarizationStream,
 } from './audioIntel.ts'
+import {
+	encodeBrowserAudioPacket,
+	GeminiLiveTranslateSession,
+	MockLiveTranslateSession,
+	probeGeminiLiveTranslate,
+} from './liveTranslate.ts'
 import { MeetingOrchestrator } from './orchestrator.ts'
 import { PluginHost, resolveSafeArtifactPath } from './pluginHost.ts'
 import {
@@ -96,6 +102,19 @@ const TranslationPatchSchema = z.object({
 	enabled: z.boolean().optional(),
 	targetLang: z.enum(['zh', 'en', 'ja']).optional(),
 	scope: z.enum(['remote', 'all', 'auto']).optional(),
+})
+
+const LiveTranslatePatchSchema = z.object({
+	enabled: z.boolean().optional(),
+	profile: z
+		.enum(['gemini-4-live-translate', 'gemini-4-live-translate-native', 'gemini-4-live'])
+		.optional(),
+	voiceName: z.enum(['Charon', 'Puck', 'Kore', 'Fenrir', 'Aoede']).optional(),
+	targetLanguage: z.enum(['zh-CN', 'en', 'ja', 'ko', 'es', 'fr', 'de', 'ru']).optional(),
+	sourceTrack: z.enum(['remote', 'mic', 'both']).optional(),
+	outputRoute: z.enum(['auto', 'helper', 'browser']).optional(),
+	volume: z.number().min(0).max(1.5).optional(),
+	muted: z.boolean().optional(),
 })
 
 const ModePatchSchema = z.object({
@@ -337,6 +356,24 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 	}
 
 	const wsClients = new Set<WebSocket>()
+	const liveTranslateAudioClients = new Map<string, Set<WebSocket>>()
+	let lastHelperPlaybackSupported = false
+
+	const broadcastLiveTranslateAudio = (
+		meetingId: string,
+		pcm16: Int16Array,
+		sampleRate: number,
+	): void => {
+		const clients = liveTranslateAudioClients.get(meetingId)
+		if (!clients || clients.size === 0) return
+		const packet = encodeBrowserAudioPacket(pcm16, sampleRate)
+		for (const client of clients) {
+			if (client.readyState === WebSocket.OPEN) {
+				client.send(packet, { binary: true })
+			}
+		}
+	}
+
 	const broadcast = (event: LiveWsEvent): void => {
 		if (event.type === 'telemetry_event') {
 			recordTelemetry(event.entry)
@@ -481,6 +518,30 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			getReasoningEffort: () => settings.get().llm.reasoningEffort,
 			getTranslationReasoningEffort: () => settings.get().translationLlm.reasoningEffort,
 			getUiLocale: () => settings.get().locale,
+			getLiveTranslateDefaults: () => settings.get().liveTranslate,
+			isHelperPlaybackAvailable: () => lastHelperPlaybackSupported,
+			onLiveTranslateAudio: broadcastLiveTranslateAudio,
+			createLiveTranslateSession: ({ profile, targetLanguage, voiceName, glossary, callbacks }) => {
+				if (useMockEnv || options.sttProvider?.id === 'mock-stt') {
+					return new MockLiveTranslateSession({ targetLanguage, callbacks })
+				}
+				const cfg = settings.get().liveTranslate
+				const auth = settings.resolveLiveTranslateAuth()
+				if (!auth.apiKey) {
+					throw new Error(
+						'尚未配置 Gemini API Key，请前往「设置 → 语音同传」或「语音转录」填写 Key（或检查本机 Magpie Google 配置）。',
+					)
+				}
+				return new GeminiLiveTranslateSession({
+					baseUrl: cfg.baseUrl,
+					apiKey: auth.apiKey,
+					profile,
+					targetLanguage,
+					voiceName,
+					glossary,
+					callbacks,
+				})
+			},
 			onEvent: broadcast,
 			helperWsUrl,
 			periodicIntervalMs: options.periodicIntervalMs,
@@ -498,14 +559,26 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		onRunUpdate: (run) => broadcast({ type: 'plugin_run', run }),
 	})
 
-	async function checkHelperHealth(): Promise<{ reachable: boolean; url: string }> {
+	async function checkHelperHealth(): Promise<{
+		reachable: boolean
+		playback: boolean
+		url: string
+	}> {
 		try {
 			const res = await fetch(`${helperHttpUrl}/health`, {
 				signal: AbortSignal.timeout(350),
 			})
-			return { reachable: res.ok, url: helperHttpUrl }
+			if (!res.ok) {
+				lastHelperPlaybackSupported = false
+				return { reachable: false, playback: false, url: helperHttpUrl }
+			}
+			const body = (await res.json().catch(() => ({}))) as { playback?: boolean }
+			const playback = Boolean(body.playback)
+			lastHelperPlaybackSupported = playback
+			return { reachable: true, playback, url: helperHttpUrl }
 		} catch {
-			return { reachable: false, url: helperHttpUrl }
+			lastHelperPlaybackSupported = false
+			return { reachable: false, playback: false, url: helperHttpUrl }
 		}
 	}
 
@@ -533,6 +606,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					helper,
 					audioIntel,
 					recentTelemetry,
+					liveTranslateStates: orchestrator.listLiveTranslateStates(),
 				})
 				return
 			}
@@ -561,7 +635,28 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 
 			if (method === 'POST' && path === '/api/settings/test') {
 				const body = (await readJsonBody(req)) as {
-					target?: 'llm' | 'translationLlm' | 'stt' | 'audioIntel'
+					target?: 'llm' | 'translationLlm' | 'stt' | 'audioIntel' | 'liveTranslate'
+				}
+				if (body.target === 'liveTranslate') {
+					if (useMockEnv || options.sttProvider?.id === 'mock-stt') {
+						sendJson(res, 200, {
+							ok: true,
+							latencyMs: 12,
+							message: 'Gemini 4 Live Translate 模拟就绪 (Mock)',
+						})
+						return
+					}
+					const cfg = settings.get().liveTranslate
+					const auth = settings.resolveLiveTranslateAuth()
+					const result = await probeGeminiLiveTranslate({
+						baseUrl: cfg.baseUrl,
+						apiKey: auth.apiKey,
+						profile: cfg.profile,
+						targetLanguage: cfg.targetLanguage,
+						voiceName: cfg.voiceName,
+					})
+					sendJson(res, 200, result)
+					return
 				}
 				if (body.target === 'audioIntel') {
 					const t0 = performance.now()
@@ -878,6 +973,38 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				return
 			}
 
+			const liveTransMatch = path.match(/^\/api\/meetings\/([^/]+)\/live-translate$/)
+			if (method === 'GET' && liveTransMatch?.[1]) {
+				const id = decodeURIComponent(liveTransMatch[1])
+				sendJson(res, 200, { state: orchestrator.getLiveTranslateState(id) })
+				return
+			}
+			if (method === 'PUT' && liveTransMatch?.[1]) {
+				const id = decodeURIComponent(liveTransMatch[1])
+				const parsed = LiveTranslatePatchSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, {
+						error: 'INVALID_LIVE_TRANSLATE_PATCH',
+						issues: parsed.error.issues,
+					})
+					return
+				}
+				if (parsed.data.enabled === true) {
+					await checkHelperHealth()
+				}
+				const state = orchestrator.updateMeetingLiveTranslate(id, parsed.data)
+				sendJson(res, 200, { state })
+				return
+			}
+
+			const liveTransFlushMatch = path.match(/^\/api\/meetings\/([^/]+)\/live-translate\/flush$/)
+			if (method === 'POST' && liveTransFlushMatch?.[1]) {
+				const id = decodeURIComponent(liveTransFlushMatch[1])
+				const state = orchestrator.flushLiveTranslate(id)
+				sendJson(res, 200, { state })
+				return
+			}
+
 			const modeMatch = path.match(/^\/api\/meetings\/([^/]+)\/mode$/)
 			if (method === 'PUT' && modeMatch?.[1]) {
 				const id = decodeURIComponent(modeMatch[1])
@@ -1104,6 +1231,29 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			return
 		}
 		const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+		if (url.pathname === '/api/ws/live-translate-audio') {
+			const meetingId = (url.searchParams.get('meetingId') ?? '').trim()
+			if (!meetingId) {
+				socket.write('HTTP/1.1 400 Bad Request\r\n\r\n')
+				socket.destroy()
+				return
+			}
+			wss.handleUpgrade(req, socket, head, (ws) => {
+				let set = liveTranslateAudioClients.get(meetingId)
+				if (!set) {
+					set = new Set()
+					liveTranslateAudioClients.set(meetingId, set)
+				}
+				set.add(ws)
+				ws.on('close', () => {
+					set?.delete(ws)
+					if (set && set.size === 0) {
+						liveTranslateAudioClients.delete(meetingId)
+					}
+				})
+			})
+			return
+		}
 		if (url.pathname !== '/api/ws') {
 			socket.write('HTTP/1.1 404 Not Found\r\n\r\n')
 			socket.destroy()
@@ -1132,6 +1282,12 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				client.terminate()
 			}
 			wsClients.clear()
+			for (const clients of liveTranslateAudioClients.values()) {
+				for (const client of clients) {
+					client.terminate()
+				}
+			}
+			liveTranslateAudioClients.clear()
 			await orchestrator.closeAll()
 			await audioIntelManager.close()
 			await new Promise<void>((resolveClose) => {

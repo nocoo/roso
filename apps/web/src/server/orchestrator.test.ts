@@ -7,6 +7,7 @@ import { describe, it } from 'node:test'
 import { WebSocketServer } from 'ws'
 import type { LiveWsEvent, TranscriptTurn, WorkspaceDocument } from '../shared/types.ts'
 import type { DiarizationEvent } from './audioIntel.ts'
+import type { LiveTranslateStreamCallbacks, LiveTranslateStreamSession } from './liveTranslate.ts'
 import {
 	applyWorkspaceToolCall,
 	buildWorkspaceOutline,
@@ -2356,6 +2357,288 @@ describe('MeetingOrchestrator', () => {
 			const vaultUnscoped = await orch.askVaultCopilot('English Sync')
 			assert.equal(vaultUnscoped.citedMeetings.length, 1)
 			assert.ok(capturedTextSystemPrompts.some((p) => p.includes('Rosō Vault Copilot')))
+
+			await orch.closeAll()
+			vault.close()
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('manages Gemini 4 Live Translate lifecycle, PCM routing, hot-swap, flush, mute/volume, pause/resume, and helper playback', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-lt-'))
+		try {
+			const vault = new WorkspaceVault(dir)
+			vault.setGlossary(['Rosō', 'Magpie'])
+
+			// Mock macOS helper WS that records binary playback commands sent by daemon
+			const helperPkts: Buffer[] = []
+			const helperWss = new WebSocketServer({ port: 0, host: '127.0.0.1' })
+			await once(helperWss, 'listening')
+			helperWss.on('connection', (ws) => {
+				ws.on('message', (data, isBinary) => {
+					if (isBinary) {
+						helperPkts.push(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer))
+					}
+				})
+			})
+			const helperAddr = helperWss.address()
+			assert.ok(helperAddr && typeof helperAddr !== 'string')
+
+			const createdStreams: Array<{
+				profile: string
+				targetLanguage: string
+				voiceName: string
+				glossary: readonly string[]
+				callbacks: LiveTranslateStreamCallbacks
+				sentFrames: Int16Array[]
+				closed: boolean
+			}> = []
+			const browserAudioChunks: Array<{ meetingId: string; samples: number; rate: number }> = []
+			const events: LiveWsEvent[] = []
+
+			const orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => new MockSttProvider(),
+				getLlmProvider: () => new MockLlmProvider(),
+				helperWsUrl: `ws://127.0.0.1:${helperAddr.port}`,
+				isHelperPlaybackAvailable: () => true,
+				getLiveTranslateDefaults: () => ({
+					enabledByDefault: false,
+					baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+					apiKey: '',
+					profile: 'gemini-4-live-translate',
+					voiceName: 'Charon',
+					targetLanguage: 'zh-CN',
+					sourceTrack: 'remote',
+					outputRoute: 'auto',
+					volume: 1,
+					useGlossary: true,
+				}),
+				createLiveTranslateSession: (input): LiveTranslateStreamSession => {
+					const rec = {
+						profile: input.profile,
+						targetLanguage: input.targetLanguage,
+						voiceName: input.voiceName,
+						glossary: input.glossary,
+						callbacks: input.callbacks,
+						sentFrames: [] as Int16Array[],
+						closed: false,
+					}
+					createdStreams.push(rec)
+					return {
+						get ready() {
+							return !rec.closed
+						},
+						sendPcm16(pcm) {
+							rec.sentFrames.push(new Int16Array(pcm))
+						},
+						endAudioStream() {},
+						close() {
+							rec.closed = true
+						},
+					}
+				},
+				onLiveTranslateAudio: (meetingId, pcm16, sampleRate) => {
+					browserAudioChunks.push({ meetingId, samples: pcm16.length, rate: sampleRate })
+				},
+				onEvent: (ev) => events.push(ev),
+				periodicIntervalMs: 60_000,
+				sttReconnectBaseMs: 20,
+			})
+
+			const mtg = vault.createMeeting({ title: 'Cross-Lang Sync', scene: '技术评审', mode: 'dual' })
+			await orch.startMeeting(mtg.id)
+			await new Promise((r) => setTimeout(r, 40))
+
+			assert.equal(orch.getLiveTranslateState(mtg.id)?.enabled, false)
+			assert.equal(orch.listLiveTranslateStates().length, 1)
+
+			// Enable live translate (auto routes to echo-free macOS helper in dual mode)
+			const enabled = orch.updateMeetingLiveTranslate(mtg.id, { enabled: true })
+			assert.equal(enabled.enabled, true)
+			assert.equal(enabled.activeOutputRoute, 'helper')
+			assert.equal(createdStreams.length, 1)
+			assert.deepEqual(createdStreams[0]?.glossary, ['Rosō', 'Magpie'])
+
+			// Simulate setupComplete + remote PCM + downlink audio (idle filler ignored, voiced forwarded to helper)
+			createdStreams[0]?.callbacks.onReady?.()
+			orch.ingestPcmFrame(mtg.id, 'mic', createTone(320))
+			assert.equal(createdStreams[0]?.sentFrames.length, 0)
+			orch.ingestPcmFrame(mtg.id, 'remote', createTone(320))
+			assert.equal(createdStreams[0]?.sentFrames.length, 1)
+
+			createdStreams[0]?.callbacks.onInputTranscript?.('Hello team', false)
+			createdStreams[0]?.callbacks.onOutputTranscript?.('大家好', false)
+			createdStreams[0]?.callbacks.onAudio?.(new Int16Array([0, 1, -2, 0]), 24000)
+			createdStreams[0]?.callbacks.onAudio?.(new Int16Array([3000, -3200, 1800, -1500]), 24000)
+			await new Promise((r) => setTimeout(r, 30))
+			assert.ok(helperPkts.some((p) => p[0] === 0x10))
+			assert.equal(browserAudioChunks.length, 0)
+			assert.equal(orch.getLiveTranslateState(mtg.id)?.translatedText, '大家好')
+
+			// Switch to browser output without reconnecting Gemini stream
+			const browserState = orch.updateMeetingLiveTranslate(mtg.id, {
+				outputRoute: 'browser',
+				volume: 0.8,
+			})
+			assert.equal(browserState.activeOutputRoute, 'browser')
+			assert.equal(createdStreams.length, 1)
+			createdStreams[0]?.callbacks.onAudio?.(new Int16Array([3000, -3000]), 24000)
+			assert.equal(browserAudioChunks.length, 1)
+
+			// Mute suppresses audio output without reconnecting
+			orch.updateMeetingLiveTranslate(mtg.id, { muted: true })
+			createdStreams[0]?.callbacks.onAudio?.(new Int16Array([3000, -3000]), 24000)
+			assert.equal(browserAudioChunks.length, 1)
+			orch.updateMeetingLiveTranslate(mtg.id, { muted: false })
+
+			// Hot-swap language + profile + sourceTrack = both -> mixes mic & remote
+			const swapped = orch.updateMeetingLiveTranslate(mtg.id, {
+				targetLanguage: 'en',
+				profile: 'gemini-4-live-translate-native',
+				voiceName: 'Puck',
+				sourceTrack: 'both',
+			})
+			assert.equal(swapped.targetLanguage, 'en')
+			assert.equal(createdStreams.length, 2)
+			assert.equal(createdStreams[0]?.closed, true)
+			createdStreams[1]?.callbacks.onReady?.()
+			orch.ingestPcmFrame(mtg.id, 'mic', createTone(320))
+			orch.ingestPcmFrame(mtg.id, 'remote', createTone(320))
+			assert.equal(createdStreams[1]?.sentFrames.length, 1)
+
+			// Flush emits live_translate_flush
+			orch.flushLiveTranslate(mtg.id)
+			assert.ok(events.some((e) => e.type === 'live_translate_flush' && e.meetingId === mtg.id))
+
+			// turnComplete clears streaming caption buffer
+			createdStreams[1]?.callbacks.onTurnComplete?.()
+			assert.equal(orch.getLiveTranslateState(mtg.id)?.translatedText, '')
+
+			// Unexpected close triggers auto-reconnect
+			createdStreams[1]?.callbacks.onClose?.({
+				code: 1011,
+				reason: 'transient drop',
+				intentional: false,
+			})
+			await new Promise((r) => setTimeout(r, 60))
+			assert.equal(createdStreams.length, 3)
+
+			// Error callback marks error state cleanly
+			createdStreams[2]?.callbacks.onError?.(new Error('quota hit'))
+			assert.equal(orch.getLiveTranslateState(mtg.id)?.phase, 'error')
+
+			// Pause tears down stream, resume re-opens it
+			await orch.pauseMeeting(mtg.id)
+			assert.equal(orch.getLiveTranslateState(mtg.id)?.phase, 'paused')
+			await orch.resumeMeeting(mtg.id)
+			assert.equal(createdStreams.length, 4)
+
+			// Switching to mic-only recording auto-adapts effectiveSourceTrack to mic
+			await orch.setRecordingMode(mtg.id, 'mic')
+			assert.equal(orch.getLiveTranslateState(mtg.id)?.effectiveSourceTrack, 'mic')
+
+			// Disable cleanly
+			const disabled = orch.updateMeetingLiveTranslate(mtg.id, { enabled: false })
+			assert.equal(disabled.enabled, false)
+			assert.equal(disabled.phase, 'off')
+
+			await orch.closeAll()
+			helperWss.close()
+			vault.close()
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('handles Live Translate edge cases: enabledByDefault, factory error, missing factory, reconnect exhaustion, and single-side both-track flush', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-lt-edge-'))
+		try {
+			const vault = new WorkspaceVault(dir)
+
+			// 1. Missing factory surfaces error state cleanly
+			const noFactory = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => new MockSttProvider(),
+				getLlmProvider: () => new MockLlmProvider(),
+				getLiveTranslateDefaults: () => ({
+					enabledByDefault: true,
+					baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+					apiKey: '',
+					profile: 'gemini-4-live-translate',
+					voiceName: 'Charon',
+					targetLanguage: 'zh-CN',
+					sourceTrack: 'both',
+					outputRoute: 'helper',
+					volume: 1,
+					useGlossary: false,
+				}),
+				periodicIntervalMs: 60_000,
+			})
+			const m1 = vault.createMeeting({ title: 'No Factory', scene: '技术评审', mode: 'dual' })
+			await noFactory.startMeeting(m1.id)
+			const s1 = noFactory.getLiveTranslateState(m1.id)
+			assert.equal(s1?.phase, 'error')
+			assert.equal(s1?.activeOutputRoute, 'browser')
+			assert.throws(() => noFactory.flushLiveTranslate('missing'))
+			assert.throws(() => noFactory.updateMeetingLiveTranslate('missing', { enabled: true }))
+			await noFactory.pauseMeeting(m1.id)
+			const pausedPatch = noFactory.updateMeetingLiveTranslate(m1.id, {
+				enabled: true,
+				targetLanguage: 'ja',
+			})
+			assert.equal(pausedPatch.phase, 'paused')
+			await noFactory.closeAll()
+
+			// 2. Throwing factory + reconnect exhaustion + single-side both-track drain
+			let shouldThrow = true
+			const sent: Int16Array[] = []
+			const callbacksList: LiveTranslateStreamCallbacks[] = []
+			const orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => new MockSttProvider(),
+				getLlmProvider: () => new MockLlmProvider(),
+				sttReconnectBaseMs: 10,
+				periodicIntervalMs: 60_000,
+				createLiveTranslateSession: ({ callbacks }) => {
+					if (shouldThrow) {
+						shouldThrow = false
+						throw new Error('Missing Gemini Key')
+					}
+					callbacksList.push(callbacks)
+					return {
+						ready: true,
+						sendPcm16(pcm) {
+							sent.push(pcm)
+						},
+						endAudioStream() {},
+						close() {},
+					}
+				},
+			})
+
+			const m2 = vault.createMeeting({ title: 'Edge Cases', scene: '技术评审', mode: 'dual' })
+			await orch.startMeeting(m2.id)
+			const errState = orch.updateMeetingLiveTranslate(m2.id, { enabled: true })
+			assert.equal(errState.phase, 'error')
+			assert.match(errState.error ?? '', /Missing Gemini Key/)
+
+			// Retry succeeds, exercise single-side drain in 'both' mode for both mic & remote
+			orch.updateMeetingLiveTranslate(m2.id, { enabled: false })
+			orch.updateMeetingLiveTranslate(m2.id, { enabled: true, sourceTrack: 'both' })
+			callbacksList[0]?.onReady?.()
+			for (let i = 0; i < 5; i++) orch.ingestPcmFrame(m2.id, 'mic', createTone(160))
+			for (let i = 0; i < 5; i++) orch.ingestPcmFrame(m2.id, 'remote', createTone(160))
+			assert.ok(sent.length >= 2)
+
+			// Exhaust 4 reconnect attempts -> error state
+			for (let i = 0; i < 5; i++) {
+				const cb = callbacksList[callbacksList.length - 1]
+				cb?.onClose?.({ code: 1006, reason: 'dropped', intentional: false })
+				await new Promise((r) => setTimeout(r, 95))
+			}
+			assert.equal(orch.getLiveTranslateState(m2.id)?.phase, 'error')
 
 			await orch.closeAll()
 			vault.close()

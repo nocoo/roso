@@ -21,13 +21,20 @@ import {
 	SelectValue,
 } from '@nocoo/basalt/components/select'
 import { SensitiveInput } from '@nocoo/basalt/components/sensitive-input'
+import { Slider } from '@nocoo/basalt/components/slider'
 import { TableOfContents, TableOfContentsItem } from '@nocoo/basalt/components/table-of-contents'
 import { Check, FolderOpen, KeyRound, Plus, ShieldCheck } from '@nocoo/basalt/icons'
 import { useEffect, useState } from 'react'
+import { LIVE_TRANSLATE_LANGUAGES, LIVE_TRANSLATE_VOICES } from '../../shared/liveTranslate.ts'
 import type {
 	AppSettings,
 	AudioIntelHealth,
 	AudioIntelProfile,
+	LiveTranslateLanguageCode,
+	LiveTranslateOutputRoute,
+	LiveTranslateProfile,
+	LiveTranslateSourceTrack,
+	LiveTranslateVoiceName,
 	PluginManifest,
 	PublicAppSettings,
 	ReasoningEffort,
@@ -43,12 +50,13 @@ const SECTIONS = [
 	{ id: 'stt', label: '语音转录', labelEn: 'Speech-to-Text' },
 	{ id: 'audio-intel', label: '本地音频智能', labelEn: 'Audio-Intel' },
 	{ id: 'translation', label: '翻译', labelEn: 'Translation' },
+	{ id: 'live-translate', label: '语音同传', labelEn: 'Live Interpret' },
 	{ id: 'glossary', label: '热词表', labelEn: 'Glossary' },
 	{ id: 'plugins', label: '插件', labelEn: 'Plugins' },
 	{ id: 'appearance', label: '外观与语言', labelEn: 'Appearance' },
 ]
 
-type ConnectionTestTarget = 'llm' | 'translationLlm' | 'stt' | 'audioIntel'
+type ConnectionTestTarget = 'llm' | 'translationLlm' | 'stt' | 'audioIntel' | 'liveTranslate'
 
 function TestButton({
 	target,
@@ -114,6 +122,7 @@ export function SettingsView({
 		stt?: Partial<AppSettings['stt']>
 		audioIntel?: Partial<AppSettings['audioIntel']>
 		translation?: Partial<AppSettings['translation']>
+		liveTranslate?: Partial<AppSettings['liveTranslate']>
 		enabledPlugins?: string[]
 	}) => Promise<PublicAppSettings>
 	onTestConnection: (
@@ -186,6 +195,33 @@ export function SettingsView({
 	)
 	const [editingTransKey, setEditingTransKey] = useState(false)
 	const [transApiKeyDraft, setTransApiKeyDraft] = useState('')
+	const [ltEnabledByDefault, setLtEnabledByDefault] = useState(
+		settings?.liveTranslate.enabledByDefault ?? false,
+	)
+	const [ltBaseUrl, setLtBaseUrl] = useState(
+		settings?.liveTranslate.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta',
+	)
+	const [editingLtKey, setEditingLtKey] = useState(false)
+	const [ltApiKeyDraft, setLtApiKeyDraft] = useState('')
+	const [ltProfile, setLtProfile] = useState<LiveTranslateProfile>(
+		settings?.liveTranslate.profile ?? 'gemini-4-live-translate',
+	)
+	const [ltVoiceName, setLtVoiceName] = useState<LiveTranslateVoiceName>(
+		settings?.liveTranslate.voiceName ?? 'Charon',
+	)
+	const [ltTargetLanguage, setLtTargetLanguage] = useState<LiveTranslateLanguageCode>(
+		settings?.liveTranslate.targetLanguage ?? 'zh-CN',
+	)
+	const [ltSourceTrack, setLtSourceTrack] = useState<LiveTranslateSourceTrack>(
+		settings?.liveTranslate.sourceTrack ?? 'remote',
+	)
+	const [ltOutputRoute, setLtOutputRoute] = useState<LiveTranslateOutputRoute>(
+		settings?.liveTranslate.outputRoute ?? 'auto',
+	)
+	const [ltVolumePct, setLtVolumePct] = useState(
+		Math.round((settings?.liveTranslate.volume ?? 1) * 100),
+	)
+	const [ltUseGlossary, setLtUseGlossary] = useState(settings?.liveTranslate.useGlossary ?? true)
 	const [termDraft, setTermDraft] = useState('')
 	const [saving, setSaving] = useState(false)
 
@@ -218,6 +254,15 @@ export function SettingsView({
 		setTransEnabled(settings.translation.enabled)
 		setTransLang(settings.translation.targetLang)
 		setTransScope(settings.translation.scope)
+		setLtEnabledByDefault(settings.liveTranslate.enabledByDefault)
+		setLtBaseUrl(settings.liveTranslate.baseUrl)
+		setLtProfile(settings.liveTranslate.profile)
+		setLtVoiceName(settings.liveTranslate.voiceName)
+		setLtTargetLanguage(settings.liveTranslate.targetLanguage)
+		setLtSourceTrack(settings.liveTranslate.sourceTrack)
+		setLtOutputRoute(settings.liveTranslate.outputRoute)
+		setLtVolumePct(Math.round(settings.liveTranslate.volume * 100))
+		setLtUseGlossary(settings.liveTranslate.useGlossary)
 	}, [settings])
 
 	const handleSave = async () => {
@@ -261,6 +306,18 @@ export function SettingsView({
 					targetLang: transLang,
 					scope: transScope,
 				},
+				liveTranslate: {
+					enabledByDefault: ltEnabledByDefault,
+					baseUrl: ltBaseUrl,
+					...(editingLtKey ? { apiKey: ltApiKeyDraft } : {}),
+					profile: ltProfile,
+					voiceName: ltVoiceName,
+					targetLanguage: ltTargetLanguage,
+					sourceTrack: ltSourceTrack,
+					outputRoute: ltOutputRoute,
+					volume: ltVolumePct / 100,
+					useGlossary: ltUseGlossary,
+				},
 			})
 			setEditingKey(false)
 			setApiKeyDraft('')
@@ -268,6 +325,8 @@ export function SettingsView({
 			setSttApiKeyDraft('')
 			setEditingTransKey(false)
 			setTransApiKeyDraft('')
+			setEditingLtKey(false)
+			setLtApiKeyDraft('')
 			notify(t('设置已写入 app.sqlite', 'Settings saved to app.sqlite'))
 		} finally {
 			setSaving(false)
@@ -305,7 +364,17 @@ export function SettingsView({
 				transBaseUrl !== settings.translationLlm.baseUrl ||
 				transModel !== settings.translationLlm.model ||
 				transReasoningEffort !== settings.translationLlm.reasoningEffort ||
-				(editingTransKey && transApiKeyDraft.trim().length > 0)),
+				(editingTransKey && transApiKeyDraft.trim().length > 0) ||
+				ltEnabledByDefault !== settings.liveTranslate.enabledByDefault ||
+				ltBaseUrl !== settings.liveTranslate.baseUrl ||
+				(editingLtKey && ltApiKeyDraft.trim().length > 0) ||
+				ltProfile !== settings.liveTranslate.profile ||
+				ltVoiceName !== settings.liveTranslate.voiceName ||
+				ltTargetLanguage !== settings.liveTranslate.targetLanguage ||
+				ltSourceTrack !== settings.liveTranslate.sourceTrack ||
+				ltOutputRoute !== settings.liveTranslate.outputRoute ||
+				ltVolumePct !== Math.round(settings.liveTranslate.volume * 100) ||
+				ltUseGlossary !== settings.liveTranslate.useGlossary),
 	)
 
 	return (
@@ -1023,6 +1092,267 @@ export function SettingsView({
 												</Button>
 												<TestButton
 													target="translationLlm"
+													onTest={onTestConnection}
+													notify={notify}
+												/>
+											</div>
+										</Field>
+									</LayerCard.Body>
+								</LayerCard>
+							</SectionRule>
+						</section>
+
+						<section id="set-live-translate">
+							<SectionRule
+								title={t('实时语音同传', 'Live Voice Interpretation')}
+								hint={t(
+									'Gemini 4 Live Translate · 低延迟同声传译音频输出，支持保音色与防回声直出',
+									'Gemini 4 Live Translate · Low-latency simultaneous speech audio output with echo-free routing',
+								)}
+							>
+								<LayerCard>
+									<LayerCard.Body className="space-y-basalt-layout">
+										<div className="flex items-center justify-between gap-basalt-space-lg">
+											<div className="space-y-basalt-space-xs">
+												<Text size="md" bold>
+													{t('新会议默认开启语音同传', 'Enable Voice Interpret by Default')}
+												</Text>
+												<Text size="sm" tone="muted">
+													{t(
+														'默认关闭；会中可随时在顶部广播栏一键开启并热切换语种',
+														'Off by default; toggle and hot-swap languages anytime in the live stage bar',
+													)}
+												</Text>
+											</div>
+											<Switch
+												aria-label={t(
+													'新会议默认开启语音同传',
+													'Enable live voice interpret by default',
+												)}
+												checked={ltEnabledByDefault}
+												onCheckedChange={setLtEnabledByDefault}
+											/>
+										</div>
+
+										<Separator />
+
+										<Field
+											label={t('声线与引擎模式', 'Voice & Engine Profile')}
+											hint={t(
+												'保音色克隆原说话人音色；标准音使用预置母语主播音色播报',
+												'Preserve keeps speaker timbre; Native uses a crisp prebuilt voice with native accent',
+											)}
+										>
+											<div className="flex flex-wrap items-center gap-basalt-space-sm">
+												<SegmentControl
+													aria-label={t('声线与引擎模式', 'Voice & Engine Profile')}
+													value={ltProfile}
+													onValueChange={(v) => setLtProfile(v as LiveTranslateProfile)}
+													options={[
+														{
+															value: 'gemini-4-live-translate',
+															label: t('Live Translate · 保音色', 'Live Translate · Preserve'),
+														},
+														{
+															value: 'gemini-4-live-translate-native',
+															label: t('Live Translate · 标准音', 'Live Translate · Native'),
+														},
+														{ value: 'gemini-4-live', label: 'Gemini 4 Live' },
+													]}
+												/>
+												{ltProfile === 'gemini-4-live-translate-native' ? (
+													<Select
+														value={ltVoiceName}
+														onValueChange={(v) => setLtVoiceName(v as LiveTranslateVoiceName)}
+													>
+														<SelectTrigger
+															aria-label={t('预置播报音色', 'Prebuilt Voice')}
+															className="w-36"
+														>
+															<SelectValue />
+														</SelectTrigger>
+														<SelectContent>
+															{LIVE_TRANSLATE_VOICES.map((voice) => (
+																<SelectItem key={voice} value={voice}>
+																	{voice}
+																</SelectItem>
+															))}
+														</SelectContent>
+													</Select>
+												) : null}
+											</div>
+										</Field>
+
+										<div className="grid gap-basalt-layout sm:grid-cols-2">
+											<Field label={t('默认目标语言', 'Default Target Language')}>
+												<Select
+													value={ltTargetLanguage}
+													onValueChange={(v) => setLtTargetLanguage(v as LiveTranslateLanguageCode)}
+												>
+													<SelectTrigger
+														aria-label={t('同传默认目标语言', 'Live Interpret Target Language')}
+													>
+														<SelectValue />
+													</SelectTrigger>
+													<SelectContent>
+														{LIVE_TRANSLATE_LANGUAGES.map((lang) => (
+															<SelectItem key={lang.code} value={lang.code}>
+																{locale === 'en' ? lang.labelEn : lang.label}
+															</SelectItem>
+														))}
+													</SelectContent>
+												</Select>
+											</Field>
+
+											<Field
+												label={t('默认监听音轨', 'Default Source Track')}
+												hint={t(
+													'纯麦会议会自动回落到我方麦克风',
+													'Mic-only meetings automatically follow microphone input',
+												)}
+											>
+												<SegmentControl
+													aria-label={t('默认监听音轨', 'Default Source Track')}
+													value={ltSourceTrack}
+													onValueChange={(v) => setLtSourceTrack(v as LiveTranslateSourceTrack)}
+													options={[
+														{ value: 'remote', label: t('仅对方', 'Remote') },
+														{ value: 'mic', label: t('仅我方', 'Mic') },
+														{ value: 'both', label: t('双轨', 'Both') },
+													]}
+												/>
+											</Field>
+										</div>
+
+										<Field
+											label={t('音频输出路由', 'Audio Output Route')}
+											hint={t(
+												'智能防回声在连接 macOS Helper 时由原生进程直出，ScreenCaptureKit 自动排除同传声音，零回声污染',
+												'Auto routes through macOS Helper when connected so ScreenCaptureKit excludes translated audio with zero loopback',
+											)}
+										>
+											<SegmentControl
+												aria-label={t('音频输出路由', 'Audio Output Route')}
+												value={ltOutputRoute}
+												onValueChange={(v) => setLtOutputRoute(v as LiveTranslateOutputRoute)}
+												options={[
+													{ value: 'auto', label: t('智能防回声', 'Auto Echo-Free') },
+													{ value: 'helper', label: t('macOS 原生直出', 'macOS Helper') },
+													{ value: 'browser', label: t('浏览器 Web Audio', 'Browser Web Audio') },
+												]}
+											/>
+										</Field>
+
+										<div className="grid gap-basalt-layout sm:grid-cols-2">
+											<Field label={t('默认输出音量', 'Default Output Volume')}>
+												<div className="flex items-center gap-basalt-space-sm pt-1">
+													<Slider
+														min={0}
+														max={150}
+														step={5}
+														value={[ltVolumePct]}
+														labels={[t('默认输出音量', 'Default output volume')]}
+														className="flex-1"
+														onValueChange={([v]) => {
+															if (typeof v === 'number') setLtVolumePct(v)
+														}}
+													/>
+													<span className="w-11 text-right font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+														{ltVolumePct}%
+													</span>
+												</div>
+											</Field>
+
+											<div className="flex items-center justify-between gap-basalt-space-md rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/25 px-3 py-2">
+												<div className="space-y-0.5">
+													<Text size="sm" bold>
+														{t('注入热词表', 'Inject Glossary')}
+													</Text>
+													<Text size="xs" tone="muted">
+														{t(
+															'提示 Gemini 保留 glossary.md 专有名词',
+															'Preserve glossary.md terms in speech',
+														)}
+													</Text>
+												</div>
+												<Switch
+													aria-label={t('同传注入热词表', 'Inject glossary into live interpret')}
+													checked={ltUseGlossary}
+													onCheckedChange={setLtUseGlossary}
+												/>
+											</div>
+										</div>
+
+										<Separator />
+
+										<Field
+											label={t('Live Translate API Base URL', 'Live Translate API Base URL')}
+											hint={t(
+												'自动派生 v1beta BidiGenerateContent WebSocket 地址',
+												'Automatically derives v1beta BidiGenerateContent WebSocket URL',
+											)}
+										>
+											<Input
+												aria-label="Live Translate API Base URL"
+												value={ltBaseUrl}
+												onChange={(e) => setLtBaseUrl(e.target.value)}
+												className="font-basalt-mono"
+											/>
+										</Field>
+
+										<Field
+											label={t('同传专用 Gemini API Key', 'Live Translate Gemini API Key')}
+											hint={t(
+												'留空时自动依次复用 语音转录 Key → 环境变量 → 本机 Magpie Google Key',
+												'Leave blank to reuse STT Gemini Key → Env → local Magpie Google Key automatically',
+											)}
+										>
+											<div className="flex flex-wrap items-center gap-basalt-space-sm">
+												{editingLtKey ? (
+													<SensitiveInput
+														aria-label={t(
+															'同传专用 Gemini API Key',
+															'Live Translate Gemini API Key',
+														)}
+														placeholder={t(
+															'留空以自动复用，或输入专用 Key',
+															'Leave blank to auto-reuse, or enter dedicated key',
+														)}
+														revealLabel={t('显示凭证', 'Show key')}
+														hideLabel={t('隐藏凭证', 'Hide key')}
+														value={ltApiKeyDraft}
+														onChange={(e) => setLtApiKeyDraft(e.target.value)}
+														className="min-w-52 flex-1 font-basalt-mono"
+													/>
+												) : (
+													<Badge tone={settings?.liveTranslate.hasApiKey ? 'success' : 'neutral'}>
+														<KeyRound className="size-basalt-icon-sm" />
+														{settings?.liveTranslate.apiKeySource === 'magpie'
+															? t(
+																	'已从 Magpie 自动读取 · ••••••••',
+																	'Auto-loaded from Magpie · ••••••••',
+																)
+															: settings?.liveTranslate.apiKeySource === 'stt'
+																? t(
+																		'复用语音转录 Key · ••••••••',
+																		'Reusing STT Gemini Key · ••••••••',
+																	)
+																: settings?.liveTranslate.apiKeySource === 'env'
+																	? t('环境变量 · ••••••••', 'Env variable · ••••••••')
+																	: settings?.liveTranslate.hasApiKey
+																		? t('已保存 · ••••••••', 'Saved · ••••••••')
+																		: t('未配置', 'Not set')}
+													</Badge>
+												)}
+												<Button
+													variant="outline"
+													className="shrink-0 whitespace-nowrap"
+													onClick={() => setEditingLtKey(!editingLtKey)}
+												>
+													{editingLtKey ? t('取消', 'Cancel') : t('替换', 'Replace')}
+												</Button>
+												<TestButton
+													target="liveTranslate"
 													onTest={onTestConnection}
 													notify={notify}
 												/>

@@ -5,6 +5,7 @@ import type {
 	AudioTrack,
 	LiveWsEvent,
 	MeetingDetail,
+	MeetingLiveTranslateState,
 	MeetingScene,
 	MeetingSeries,
 	MeetingSummary,
@@ -102,8 +103,11 @@ export interface MeetingSessionState {
 	series: MeetingSeries[]
 	selectedTagId: string | null
 	helperReachable: boolean
+	helperPlaybackSupported: boolean
 	audioIntelHealth: AudioIntelHealth | null
 	telemetry: AiTelemetryEntry[]
+	liveTranslateByMeeting: Record<string, MeetingLiveTranslateState>
+	liveTranslateFlushSeq: number
 }
 
 export function createInitialSessionState(): MeetingSessionState {
@@ -132,8 +136,11 @@ export function createInitialSessionState(): MeetingSessionState {
 		series: [],
 		selectedTagId: null,
 		helperReachable: false,
+		helperPlaybackSupported: false,
 		audioIntelHealth: null,
 		telemetry: [],
+		liveTranslateByMeeting: {},
+		liveTranslateFlushSeq: 0,
 	}
 }
 
@@ -404,16 +411,20 @@ export function reduceLiveWsEvent(
 		}
 		case 'meeting_deleted': {
 			const nextMeetings = state.meetings.filter((m) => m.id !== event.meetingId)
+			const nextLiveTranslate = { ...state.liveTranslateByMeeting }
+			delete nextLiveTranslate[event.meetingId]
 			const removedActive = state.activeMeetingId === event.meetingId
 			if (!removedActive) {
 				return {
 					...state,
 					meetings: nextMeetings,
+					liveTranslateByMeeting: nextLiveTranslate,
 				}
 			}
 			return {
 				...state,
 				meetings: nextMeetings,
+				liveTranslateByMeeting: nextLiveTranslate,
 				activeMeetingId: nextMeetings[0]?.id ?? null,
 				activeDetail: null,
 				idleWarning: state.idleWarning?.meetingId === event.meetingId ? null : state.idleWarning,
@@ -515,6 +526,21 @@ export function reduceLiveWsEvent(
 				telemetry: mergeTelemetryEntries(state.telemetry, [event.entry]),
 			}
 		}
+		case 'live_translate_status': {
+			return {
+				...state,
+				liveTranslateByMeeting: {
+					...state.liveTranslateByMeeting,
+					[event.meetingId]: event.state,
+				},
+			}
+		}
+		case 'live_translate_flush': {
+			return {
+				...state,
+				liveTranslateFlushSeq: state.liveTranslateFlushSeq + 1,
+			}
+		}
 	}
 }
 
@@ -578,6 +604,7 @@ const TELEMETRY_KINDS: readonly AiTelemetryKind[] = [
 	'audio_jev',
 	'workspace',
 	'translation',
+	'live_translate',
 	'notes',
 	'copilot',
 ]

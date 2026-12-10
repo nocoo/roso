@@ -775,4 +775,105 @@ describe('Daemon HTTP & WS contract', () => {
 			}
 		}
 	})
+
+	it('serves Gemini 4 Live Translate REST endpoints, connection probe, and binary audio WebSocket', async () => {
+		const ltDir = mkdtempSync(join(tmpdir(), 'roso-daemon-lt-'))
+		const daemon = createDaemon({
+			workspaceDir: ltDir,
+			sttProvider: new MockSttProvider(),
+			llmProvider: new MockLlmProvider(),
+			translationLlmProvider: new MockLlmProvider(),
+			helperHttpUrl: 'http://127.0.0.1:1',
+			helperWsUrl: 'ws://127.0.0.1:1',
+		})
+		daemon.server.listen(0, '127.0.0.1')
+		await once(daemon.server, 'listening')
+		cleanupTasks.push(async () => {
+			await daemon.close()
+			rmSync(ltDir, { recursive: true, force: true })
+		})
+
+		const addr = daemon.server.address()
+		assert.ok(addr && typeof addr !== 'string')
+		const baseUrl = `http://127.0.0.1:${addr.port}`
+		const wsBase = `ws://127.0.0.1:${addr.port}`
+
+		const probeRes = await fetch(`${baseUrl}/api/settings/test`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ target: 'liveTranslate' }),
+		})
+		assert.equal(probeRes.status, 200)
+		const probeJson = (await probeRes.json()) as { ok: boolean; message: string }
+		assert.equal(probeJson.ok, true)
+
+		const createRes = await fetch(`${baseUrl}/api/meetings`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ title: 'Live Interpret Test', scene: '技术评审', mode: 'dual' }),
+		})
+		const { meeting } = (await createRes.json()) as { meeting: { id: string } }
+		await fetch(`${baseUrl}/api/meetings/${meeting.id}/start`, { method: 'POST' })
+
+		// Connect binary audio WS for this meeting
+		const audioPackets: Buffer[] = []
+		const audioWs = new WebSocket(
+			`${wsBase}/api/ws/live-translate-audio?meetingId=${encodeURIComponent(meeting.id)}`,
+		)
+		await once(audioWs, 'open')
+		audioWs.on('message', (data, isBinary) => {
+			if (isBinary) {
+				audioPackets.push(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer))
+			}
+		})
+
+		// Enable live translate
+		const putRes = await fetch(`${baseUrl}/api/meetings/${meeting.id}/live-translate`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ enabled: true, targetLanguage: 'en', outputRoute: 'browser' }),
+		})
+		assert.equal(putRes.status, 200)
+		const putJson = (await putRes.json()) as {
+			state: { enabled: boolean; targetLanguage: string; activeOutputRoute: string }
+		}
+		assert.equal(putJson.state.enabled, true)
+		assert.equal(putJson.state.targetLanguage, 'en')
+		assert.equal(putJson.state.activeOutputRoute, 'browser')
+
+		// Wait for mock session setupComplete, then ingest remote PCM and verify binary 24kHz audio arrives
+		await new Promise((r) => setTimeout(r, 35))
+		const pcm = new Int16Array(1600)
+		for (let i = 0; i < pcm.length; i++) pcm[i] = Math.round(Math.sin(i * 0.15) * 4000)
+		const pcmB64 = Buffer.from(pcm.buffer).toString('base64')
+		await fetch(`${baseUrl}/api/meetings/${meeting.id}/ingest-pcm`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ track: 'remote', pcmBase64: pcmB64 }),
+		})
+		await new Promise((r) => setTimeout(r, 40))
+
+		assert.ok(audioPackets.length > 0)
+		assert.equal(audioPackets[0]?.readUInt32LE(0), 24000)
+
+		const getState = (await (
+			await fetch(`${baseUrl}/api/meetings/${meeting.id}/live-translate`)
+		).json()) as { state: { enabled: boolean; translatedAudioSec: number } }
+		assert.equal(getState.state.enabled, true)
+		assert.ok(getState.state.translatedAudioSec > 0)
+
+		const flushRes = await fetch(`${baseUrl}/api/meetings/${meeting.id}/live-translate/flush`, {
+			method: 'POST',
+		})
+		assert.equal(flushRes.status, 200)
+
+		const badRes = await fetch(`${baseUrl}/api/meetings/${meeting.id}/live-translate`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ targetLanguage: 'invalid-lang' }),
+		})
+		assert.equal(badRes.status, 400)
+
+		audioWs.close()
+	})
 })

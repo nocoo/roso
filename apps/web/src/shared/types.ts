@@ -74,6 +74,83 @@ export interface TranslationSettings {
 	scope: 'remote' | 'all' | 'auto'
 }
 
+export type LiveTranslateLanguageCode = 'zh-CN' | 'en' | 'ja' | 'ko' | 'es' | 'fr' | 'de' | 'ru'
+
+export type LiveTranslateProfile =
+	| 'gemini-4-live-translate'
+	| 'gemini-4-live-translate-native'
+	| 'gemini-4-live'
+
+export type LiveTranslateVoiceName = 'Charon' | 'Puck' | 'Kore' | 'Fenrir' | 'Aoede'
+
+export type LiveTranslateSourceTrack = 'remote' | 'mic' | 'both'
+
+export type LiveTranslateOutputRoute = 'auto' | 'helper' | 'browser'
+
+export type LiveTranslatePhase = 'off' | 'connecting' | 'ready' | 'speaking' | 'paused' | 'error'
+
+export type LiveTranslateApiKeySource = 'custom' | 'stt' | 'env' | 'magpie' | 'none'
+
+export interface LiveTranslateSettings {
+	enabledByDefault: boolean
+	baseUrl: string
+	apiKey: string
+	profile: LiveTranslateProfile
+	voiceName: LiveTranslateVoiceName
+	targetLanguage: LiveTranslateLanguageCode
+	sourceTrack: LiveTranslateSourceTrack
+	outputRoute: LiveTranslateOutputRoute
+	volume: number
+	useGlossary: boolean
+}
+
+export interface PublicLiveTranslateSettings {
+	enabledByDefault: boolean
+	baseUrl: string
+	hasApiKey: boolean
+	apiKeySource: LiveTranslateApiKeySource
+	profile: LiveTranslateProfile
+	voiceName: LiveTranslateVoiceName
+	targetLanguage: LiveTranslateLanguageCode
+	sourceTrack: LiveTranslateSourceTrack
+	outputRoute: LiveTranslateOutputRoute
+	volume: number
+	useGlossary: boolean
+}
+
+export interface MeetingLiveTranslateState {
+	meetingId: string
+	enabled: boolean
+	phase: LiveTranslatePhase
+	profile: LiveTranslateProfile
+	voiceName: LiveTranslateVoiceName
+	targetLanguage: LiveTranslateLanguageCode
+	sourceTrack: LiveTranslateSourceTrack
+	effectiveSourceTrack: LiveTranslateSourceTrack
+	outputRoute: LiveTranslateOutputRoute
+	activeOutputRoute: 'helper' | 'browser'
+	volume: number
+	muted: boolean
+	latencyMs: number | null
+	speaking: boolean
+	level: number
+	sourceText: string
+	translatedText: string
+	translatedAudioSec: number
+	error?: string
+}
+
+export interface UpdateMeetingLiveTranslateInput {
+	enabled?: boolean
+	profile?: LiveTranslateProfile
+	voiceName?: LiveTranslateVoiceName
+	targetLanguage?: LiveTranslateLanguageCode
+	sourceTrack?: LiveTranslateSourceTrack
+	outputRoute?: LiveTranslateOutputRoute
+	volume?: number
+	muted?: boolean
+}
+
 export type TurnEmotion = 'calm' | 'angry' | 'happy' | 'anxious'
 
 export interface TurnParalinguistics {
@@ -318,6 +395,7 @@ export interface AppSettings {
 	}
 	audioIntel: AudioIntelSettings
 	translation: TranslationSettings
+	liveTranslate: LiveTranslateSettings
 	enabledPlugins: string[]
 }
 
@@ -342,6 +420,7 @@ export interface PublicAppSettings {
 	}
 	audioIntel: AudioIntelSettings
 	translation: TranslationSettings
+	liveTranslate: PublicLiveTranslateSettings
 	enabledPlugins: string[]
 	stats: {
 		meetingCount: number
@@ -434,6 +513,7 @@ export type AiTelemetryKind =
 	| 'audio_jev'
 	| 'workspace'
 	| 'translation'
+	| 'live_translate'
 	| 'notes'
 	| 'copilot'
 
@@ -565,4 +645,13 @@ export type LiveWsEvent =
 	| {
 			type: 'telemetry_event'
 			entry: AiTelemetryEntry
+	  }
+	| {
+			type: 'live_translate_status'
+			meetingId: string
+			state: MeetingLiveTranslateState
+	  }
+	| {
+			type: 'live_translate_flush'
+			meetingId: string
 	  }

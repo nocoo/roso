@@ -7,6 +7,7 @@ import type {
 	AudioTrack,
 	LiveWsEvent,
 	MeetingDetail,
+	MeetingLiveTranslateState,
 	MeetingScene,
 	MeetingSeries,
 	MeetingSummary,
@@ -19,6 +20,7 @@ import type {
 	TagColor,
 	TranslationSettings,
 	UiLocale,
+	UpdateMeetingLiveTranslateInput,
 	UserAnnotation,
 	VaultSearchHit,
 	WorkspaceTag,
@@ -74,9 +76,10 @@ export function useMeetingSessionViewModel() {
 
 				const liveData = liveRes.ok
 					? ((await liveRes.json()) as {
-							helper?: { reachable?: boolean }
+							helper?: { reachable?: boolean; playback?: boolean }
 							audioIntel?: AudioIntelHealth
 							recentTelemetry?: AiTelemetryEntry[]
+							liveTranslateStates?: MeetingLiveTranslateState[]
 						})
 					: {}
 				const settingsData = settingsRes.ok
@@ -106,6 +109,11 @@ export function useMeetingSessionViewModel() {
 				)
 				const targetId = liveMtg?.id ?? meetingsData.meetings[0]?.id ?? null
 
+				const liveTranslateMap: Record<string, MeetingLiveTranslateState> = {}
+				for (const item of liveData.liveTranslateStates ?? []) {
+					liveTranslateMap[item.meetingId] = item
+				}
+
 				setState((prev) => ({
 					...prev,
 					meetings: meetingsData.meetings,
@@ -116,8 +124,13 @@ export function useMeetingSessionViewModel() {
 					plugins: pluginsData.plugins,
 					pluginRuns: pluginsData.runs,
 					helperReachable: Boolean(liveData.helper?.reachable),
+					helperPlaybackSupported: Boolean(liveData.helper?.playback),
 					audioIntelHealth: liveData.audioIntel ?? prev.audioIntelHealth,
 					telemetry: mergeTelemetryEntries(prev.telemetry, liveData.recentTelemetry ?? []),
+					liveTranslateByMeeting: {
+						...prev.liveTranslateByMeeting,
+						...liveTranslateMap,
+					},
 					activeView: options?.preserveView ? prev.activeView : liveMtg ? 'live' : 'meetings',
 				}))
 
@@ -145,17 +158,27 @@ export function useMeetingSessionViewModel() {
 				.then(async (res) => {
 					if (!res.ok) throw new Error(`HTTP ${res.status}`)
 					const liveData = (await res.json()) as {
-						helper?: { reachable?: boolean }
+						helper?: { reachable?: boolean; playback?: boolean }
 						audioIntel?: AudioIntelHealth
 						recentTelemetry?: AiTelemetryEntry[]
+						liveTranslateStates?: MeetingLiveTranslateState[]
+					}
+					const liveTranslatePatch: Record<string, MeetingLiveTranslateState> = {}
+					for (const item of liveData.liveTranslateStates ?? []) {
+						liveTranslatePatch[item.meetingId] = item
 					}
 					setState((prev) => ({
 						...prev,
 						helperReachable: Boolean(liveData.helper?.reachable),
+						helperPlaybackSupported: Boolean(liveData.helper?.playback),
 						audioIntelHealth: liveData.audioIntel ?? prev.audioIntelHealth,
 						telemetry: liveData.recentTelemetry
 							? mergeTelemetryEntries(prev.telemetry, liveData.recentTelemetry)
 							: prev.telemetry,
+						liveTranslateByMeeting: {
+							...prev.liveTranslateByMeeting,
+							...liveTranslatePatch,
+						},
 					}))
 					setError(null)
 				})
@@ -458,6 +481,46 @@ export function useMeetingSessionViewModel() {
 		[],
 	)
 
+	const updateMeetingLiveTranslate = useCallback(
+		async (meetingId: string, patch: UpdateMeetingLiveTranslateInput) => {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/live-translate`, {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(patch),
+			})
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as { error?: string; message?: string }
+				throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+			}
+			const { state: ltState } = (await res.json()) as { state: MeetingLiveTranslateState }
+			setState((prev) =>
+				reduceLiveWsEvent(prev, {
+					type: 'live_translate_status',
+					meetingId,
+					state: ltState,
+				}),
+			)
+			return ltState
+		},
+		[],
+	)
+
+	const flushMeetingLiveTranslate = useCallback(async (meetingId: string) => {
+		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/live-translate/flush`, {
+			method: 'POST',
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const { state: ltState } = (await res.json()) as { state: MeetingLiveTranslateState }
+		setState((prev) =>
+			reduceLiveWsEvent(reduceLiveWsEvent(prev, { type: 'live_translate_flush', meetingId }), {
+				type: 'live_translate_status',
+				meetingId,
+				state: ltState,
+			}),
+		)
+		return ltState
+	}, [])
+
 	const updateMeetingMode = useCallback(async (meetingId: string, mode: RecordingMode) => {
 		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/mode`, {
 			method: 'PUT',
@@ -617,6 +680,7 @@ export function useMeetingSessionViewModel() {
 			stt?: Partial<AppSettings['stt']>
 			audioIntel?: Partial<AppSettings['audioIntel']>
 			translation?: Partial<AppSettings['translation']>
+			liveTranslate?: Partial<AppSettings['liveTranslate']>
 			enabledPlugins?: string[]
 		}) => {
 			const res = await fetch('/api/settings', {
@@ -648,7 +712,7 @@ export function useMeetingSessionViewModel() {
 	)
 
 	const testConnection = useCallback(
-		async (target: 'llm' | 'translationLlm' | 'stt' | 'audioIntel') => {
+		async (target: 'llm' | 'translationLlm' | 'stt' | 'audioIntel' | 'liveTranslate') => {
 			const res = await fetch('/api/settings/test', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -770,6 +834,8 @@ export function useMeetingSessionViewModel() {
 		deleteTag,
 		createSeries,
 		updateMeetingTranslation,
+		updateMeetingLiveTranslate,
+		flushMeetingLiveTranslate,
 		updateMeetingMode,
 		keepAliveMeeting,
 		overrideLiveSpeaker,

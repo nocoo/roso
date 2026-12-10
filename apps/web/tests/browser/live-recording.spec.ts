@@ -110,6 +110,30 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await expect(trTrigger).toHaveAttribute('aria-pressed', 'false')
 		await expect(page.locator('.roso-translation')).toHaveCount(0)
 
+		// Toggle Gemini 4 Live Voice Interpretation, hot-swap language, mute/unmute, and disable cleanly
+		const ltTrigger = stage.getByTestId('live-translate-trigger')
+		await expect(ltTrigger).toHaveAttribute('aria-pressed', 'false')
+		await ltTrigger.click()
+		await page.getByTestId('live-translate-switch').click()
+		await expect(ltTrigger).toHaveAttribute('aria-pressed', 'true')
+		await expect(stage.getByTestId('live-translate-ribbon')).toBeVisible()
+		await page.getByTestId('live-translate-lang-en').click()
+		await expect(ltTrigger).toContainText('EN')
+		await page.keyboard.press('Escape')
+
+		const ltMute = stage.getByTestId('live-translate-mute')
+		await expect(ltMute).toHaveAttribute('aria-pressed', 'false')
+		await ltMute.click()
+		await expect(ltMute).toHaveAttribute('aria-pressed', 'true')
+		await ltMute.click()
+		await expect(ltMute).toHaveAttribute('aria-pressed', 'false')
+
+		await ltTrigger.click()
+		await page.getByTestId('live-translate-switch').click()
+		await expect(ltTrigger).toHaveAttribute('aria-pressed', 'false')
+		await expect(stage.getByTestId('live-translate-ribbon')).toHaveCount(0)
+		await page.keyboard.press('Escape')
+
 		// Pause & Resume recording
 		await page.getByRole('button', { name: '暂停' }).click()
 		await expect(page.getByText('已暂停').first()).toBeVisible()
