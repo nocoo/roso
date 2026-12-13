@@ -647,7 +647,9 @@ export function summarizeSystemMonitor(input: {
 	const sttReady =
 		!input.settings ||
 		isMockStt ||
-		(isMaiStt ? Boolean(input.settings.stt.maiHost.trim()) : Boolean(input.settings.stt.hasApiKey))
+		(isMaiStt
+			? Boolean(input.settings.stt.maiBaseUrl.trim()) && Boolean(input.settings.stt.hasMaiApiKey)
+			: Boolean(input.settings.stt.hasApiKey))
 	const sttError = categoryStats.stt.latest?.status === 'error'
 	const sttRunning = categoryStats.stt.running > 0
 
@@ -1090,7 +1092,7 @@ export function deriveLiveStageModels(input: {
 			statusText: sttStatusText,
 			detail:
 				latestStt?.detail || latestStt?.label || t('实时流式语音识别', 'Live speech recognition'),
-			meta: isMockStt ? 'Mock' : isMaiStt ? 'Entra ID · 16kHz' : '16kHz PCM',
+			meta: isMockStt ? 'Mock' : isMaiStt ? 'Larky · 16kHz' : '16kHz PCM',
 		},
 		...(diarizationChip ? { diarization: diarizationChip } : {}),
 		...(audioJevChip ? { audioJev: audioJevChip } : {}),

@@ -647,8 +647,14 @@ describe('Daemon HTTP & WS contract', () => {
 		const envMagpieDir = mkdtempSync(join(tmpdir(), 'roso-daemon-env-magpie-'))
 		const prevGeminiKey = process.env.GEMINI_API_KEY
 		const prevMagpiePath = process.env.MAGPIE_PROVIDERS_PATH
+		const prevLarkyBase = process.env.LARKY_MAI_BASE_URL
+		const prevLarkyKey = process.env.LARKY_API_KEY
+		const prevLarkyEnvPath = process.env.LARKY_ENV_PATH
 		delete process.env.GEMINI_API_KEY
 		delete process.env.MAGPIE_PROVIDERS_PATH
+		delete process.env.LARKY_MAI_BASE_URL
+		delete process.env.LARKY_API_KEY
+		delete process.env.LARKY_ENV_PATH
 
 		try {
 			const mockDaemon = createDaemon({
@@ -707,11 +713,23 @@ describe('Daemon HTTP & WS contract', () => {
 			const bareBase = `http://127.0.0.1:${bareAddr.port}`
 
 			const bareSettings = (await (await fetch(`${bareBase}/api/settings`)).json()) as {
-				settings: { stt: { provider: string; hasApiKey: boolean; apiKeySource: string } }
+				settings: {
+					stt: {
+						provider: string
+						hasApiKey: boolean
+						apiKeySource: string
+						maiBaseUrl: string
+						hasMaiApiKey: boolean
+						maiApiKeySource: string
+					}
+				}
 			}
 			assert.equal(bareSettings.settings.stt.provider, 'gemini')
 			assert.equal(bareSettings.settings.stt.hasApiKey, false)
 			assert.equal(bareSettings.settings.stt.apiKeySource, 'none')
+			assert.equal(bareSettings.settings.stt.maiBaseUrl, '')
+			assert.equal(bareSettings.settings.stt.hasMaiApiKey, false)
+			assert.equal(bareSettings.settings.stt.maiApiKeySource, 'none')
 
 			const created = (await (
 				await fetch(`${bareBase}/api/meetings`, {
@@ -733,13 +751,31 @@ describe('Daemon HTTP & WS contract', () => {
 			assert.equal(bareResumeRes.status, 400)
 			assert.equal(((await bareResumeRes.json()) as { error: string }).error, 'STT_NOT_CONFIGURED')
 
-			// Explicit MAGPIE_PROVIDERS_PATH still works when !useGlobalAppDb
+			// Switching bare daemon to MAI without valid Larky gateway config also returns STT_NOT_CONFIGURED
+			await fetch(`${bareBase}/api/settings`, {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ stt: { provider: 'mai' } }),
+			})
+			const bareMaiStart = await fetch(`${bareBase}/api/meetings/${created.meeting.id}/start`, {
+				method: 'POST',
+			})
+			assert.equal(bareMaiStart.status, 400)
+			assert.equal(((await bareMaiStart.json()) as { error: string }).error, 'STT_NOT_CONFIGURED')
+
+			// Explicit MAGPIE_PROVIDERS_PATH and LARKY_ENV_PATH still work when !useGlobalAppDb
 			const explicitMagpieFile = join(envMagpieDir, 'providers.json')
 			writeFileSync(
 				explicitMagpieFile,
 				JSON.stringify({ providers: [{ id: 'google', preset: 'google', key: 'env-magpie-key' }] }),
 			)
+			const explicitLarkyFile = join(envMagpieDir, 'roso.env')
+			writeFileSync(
+				explicitLarkyFile,
+				'LARKY_MAI_BASE_URL=https://larky.example.com/mai\nLARKY_API_KEY=lky_test_secret\n',
+			)
 			process.env.MAGPIE_PROVIDERS_PATH = explicitMagpieFile
+			process.env.LARKY_ENV_PATH = explicitLarkyFile
 
 			const envMagpieDaemon = createDaemon({
 				workspaceDir: envMagpieDir,
@@ -759,11 +795,24 @@ describe('Daemon HTTP & WS contract', () => {
 			const envSettings = (await (
 				await fetch(`http://127.0.0.1:${envAddr.port}/api/settings`)
 			).json()) as {
-				settings: { stt: { provider: string; hasApiKey: boolean; apiKeySource: string } }
+				settings: {
+					stt: {
+						provider: string
+						hasApiKey: boolean
+						apiKeySource: string
+						maiBaseUrl: string
+						hasMaiApiKey: boolean
+						maiApiKeySource: string
+					}
+				}
 			}
 			assert.equal(envSettings.settings.stt.provider, 'gemini')
 			assert.equal(envSettings.settings.stt.hasApiKey, true)
 			assert.equal(envSettings.settings.stt.apiKeySource, 'magpie')
+			assert.equal(envSettings.settings.stt.maiBaseUrl, 'https://larky.example.com/mai')
+			assert.equal(envSettings.settings.stt.hasMaiApiKey, true)
+			assert.equal(envSettings.settings.stt.maiApiKeySource, 'larky')
+			assert.equal('maiApiKey' in envSettings.settings.stt, false)
 		} finally {
 			if (prevGeminiKey !== undefined) {
 				process.env.GEMINI_API_KEY = prevGeminiKey
@@ -772,6 +821,17 @@ describe('Daemon HTTP & WS contract', () => {
 				process.env.MAGPIE_PROVIDERS_PATH = prevMagpiePath
 			} else {
 				delete process.env.MAGPIE_PROVIDERS_PATH
+			}
+			if (prevLarkyBase !== undefined) {
+				process.env.LARKY_MAI_BASE_URL = prevLarkyBase
+			}
+			if (prevLarkyKey !== undefined) {
+				process.env.LARKY_API_KEY = prevLarkyKey
+			}
+			if (prevLarkyEnvPath !== undefined) {
+				process.env.LARKY_ENV_PATH = prevLarkyEnvPath
+			} else {
+				delete process.env.LARKY_ENV_PATH
 			}
 		}
 	})

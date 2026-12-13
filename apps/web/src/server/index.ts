@@ -31,10 +31,10 @@ import {
 import { MeetingOrchestrator } from './orchestrator.ts'
 import { PluginHost, resolveSafeArtifactPath } from './pluginHost.ts'
 import {
-	AzureMaiSttProvider,
 	DEFAULT_SEGMENTATION_MODEL,
 	GeminiSttProvider,
-	isAllowedAzureAiHost,
+	isValidLarkyGatewayUrl,
+	LarkyMaiSttProvider,
 	type LlmProvider,
 	MagpieJevSegmentDecider,
 	MagpieLlmProvider,
@@ -162,6 +162,7 @@ export interface DaemonOptions {
 	appDbPath?: string
 	useGlobalAppDb?: boolean
 	magpieProvidersPath?: string | null
+	larkyEnvPath?: string | null
 	staticDir?: string
 	helperHttpUrl?: string
 	helperWsUrl?: string
@@ -310,7 +311,19 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				? undefined
 				: process.env.MAGPIE_PROVIDERS_PATH?.trim() || null
 
-	const settings = new AppSettingsStore(resolvedAppDb, process.env, magpieProvidersPath)
+	const larkyEnvPath =
+		options.larkyEnvPath !== undefined
+			? options.larkyEnvPath
+			: options.useGlobalAppDb
+				? undefined
+				: process.env.LARKY_ENV_PATH?.trim() || null
+
+	const settings = new AppSettingsStore(
+		resolvedAppDb,
+		process.env,
+		magpieProvidersPath,
+		larkyEnvPath,
+	)
 	if (options.workspaceDir) {
 		settings.update({ workspaceRootDir: options.workspaceDir })
 	}
@@ -441,9 +454,10 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			},
 		})
 		if (cfg.provider === 'mai') {
-			return new AzureMaiSttProvider({
-				host: cfg.maiHost,
-				tenantId: cfg.azureTenantId,
+			const maiAuth = settings.resolveMaiAuth()
+			return new LarkyMaiSttProvider({
+				baseUrl: maiAuth.baseUrl,
+				apiKey: maiAuth.apiKey,
 				streamingDeployment: cfg.maiStreamingDeployment,
 				fastModel: cfg.maiFastModel,
 				segmentDecider,
@@ -937,13 +951,16 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 						})
 						return
 					}
-					if (sttCfg.provider === 'mai' && !isAllowedAzureAiHost(sttCfg.maiHost)) {
-						sendJson(res, 400, {
-							error: 'STT_NOT_CONFIGURED',
-							message:
-								'尚未配置合法的 Azure MAI Resource Host（*.services.ai.azure.com），请先前往「设置 → 语音转录」填写。',
-						})
-						return
+					if (sttCfg.provider === 'mai') {
+						const maiAuth = settings.resolveMaiAuth()
+						if (!isValidLarkyGatewayUrl(maiAuth.baseUrl) || !maiAuth.apiKey) {
+							sendJson(res, 400, {
+								error: 'STT_NOT_CONFIGURED',
+								message:
+									'尚未配置合法的 Larky Gateway URL 与 API Key，请先前往「设置 → 语音转录」填写（或检查 ~/.config/larky/keys/roso.env）。',
+							})
+							return
+						}
 					}
 				}
 				const meeting =

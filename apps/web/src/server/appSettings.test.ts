@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -8,6 +8,8 @@ import {
 	AppSettingsStore,
 	defaultAppSettings,
 	resolveGeminiSttAuth,
+	resolveLarkyEnvFile,
+	resolveLarkyMaiAuth,
 	resolveLiveTranslateAuth,
 	resolveMagpieGeminiApiKey,
 } from './appSettings.ts'
@@ -102,6 +104,82 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 				apiKey: '',
 				source: 'none',
 			})
+
+			// Larky MAI env file & auth fallback chain: custom -> env -> larky file -> none
+			const larkyDir = join(dir, 'larky-cfg')
+			const larkyKeysDir = join(larkyDir, 'keys')
+			mkdirSync(larkyKeysDir, { recursive: true })
+			const larkyEnvPath = join(larkyKeysDir, 'roso.env')
+			writeFileSync(
+				larkyEnvPath,
+				[
+					'# Larky gateway config',
+					'export LARKY_MAI_BASE_URL="https://larky.example.com/mai/"',
+					"LARKY_API_KEY='lky_file_secret'",
+					'INVALID_LINE_WITHOUT_EQ',
+				].join('\n'),
+			)
+			assert.deepEqual(resolveLarkyEnvFile(larkyEnvPath, {}), {
+				baseUrl: 'https://larky.example.com/mai',
+				apiKey: 'lky_file_secret',
+			})
+			assert.deepEqual(resolveLarkyEnvFile(undefined, { LARKY_ENV_PATH: larkyEnvPath }), {
+				baseUrl: 'https://larky.example.com/mai',
+				apiKey: 'lky_file_secret',
+			})
+			assert.deepEqual(resolveLarkyEnvFile(undefined, { LARKY_CONFIG_DIR: larkyDir }), {
+				baseUrl: 'https://larky.example.com/mai',
+				apiKey: 'lky_file_secret',
+			})
+			assert.deepEqual(resolveLarkyEnvFile(larkyEnvPath, { ROSO_AI_MOCK: '1' }), {
+				baseUrl: '',
+				apiKey: '',
+			})
+			assert.deepEqual(resolveLarkyEnvFile(null, {}), { baseUrl: '', apiKey: '' })
+			assert.deepEqual(resolveLarkyEnvFile(join(dir, 'missing.env'), {}), {
+				baseUrl: '',
+				apiKey: '',
+			})
+			assert.deepEqual(resolveLarkyEnvFile(larkyKeysDir, {}), { baseUrl: '', apiKey: '' })
+
+			assert.deepEqual(
+				resolveLarkyMaiAuth(
+					{ ...baseStt, maiBaseUrl: 'https://custom.example.com/mai/', maiApiKey: 'lky_custom' },
+					{ LARKY_MAI_BASE_URL: 'https://env.example.com/mai', LARKY_API_KEY: 'lky_env' },
+					larkyEnvPath,
+				),
+				{
+					baseUrl: 'https://custom.example.com/mai',
+					apiKey: 'lky_custom',
+					baseUrlSource: 'custom',
+					apiKeySource: 'custom',
+				},
+			)
+			assert.deepEqual(
+				resolveLarkyMaiAuth(
+					baseStt,
+					{ LARKY_MAI_BASE_URL: 'https://env.example.com/mai/', LARKY_API_KEY: 'lky_env' },
+					larkyEnvPath,
+				),
+				{
+					baseUrl: 'https://env.example.com/mai',
+					apiKey: 'lky_env',
+					baseUrlSource: 'env',
+					apiKeySource: 'env',
+				},
+			)
+			assert.deepEqual(resolveLarkyMaiAuth(baseStt, {}, larkyEnvPath), {
+				baseUrl: 'https://larky.example.com/mai',
+				apiKey: 'lky_file_secret',
+				baseUrlSource: 'larky',
+				apiKeySource: 'larky',
+			})
+			assert.deepEqual(resolveLarkyMaiAuth(baseStt, {}, null), {
+				baseUrl: '',
+				apiKey: '',
+				baseUrlSource: 'none',
+				apiKeySource: 'none',
+			})
 		} finally {
 			rmSync(dir, { recursive: true, force: true })
 		}
@@ -126,6 +204,7 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 					MAGPIE_API_KEY: 'secret-token',
 				},
 				magpiePath,
+				null,
 			)
 
 			const pub = store.getPublic({ meetingCount: 3, turnCount: 42 })
@@ -187,6 +266,7 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 				dbPath,
 				{ SEGMENTATION_MODEL: 'custom/jev-v2' },
 				magpiePath,
+				null,
 			)
 			assert.equal(
 				reopened.getPublic({ meetingCount: 0, turnCount: 0 }).stt.segmentationModel,
@@ -204,34 +284,37 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(loaded.stt.streamingModel, 'gemini-transcribe-live-1')
 			assert.equal(loaded.translation.enabled, true)
 			assert.deepEqual(loaded.enabledPlugins, ['pptx-deck'])
-			// Persisting Azure MAI provider with Entra host/tenant/models survives reopen cleanly
+			// Persisting Larky MAI provider with gateway URL/API key masks secret and survives reopen cleanly
 			const savedMai = reopened.update({
 				locale: 'en',
 				stt: {
 					provider: 'mai',
-					maiHost: '  demo.services.ai.azure.com  ',
-					azureTenantId: '  tenant-guid-1  ',
+					maiBaseUrl: '  https://larky.example.com/mai/  ',
+					maiApiKey: '  lky_test_secret  ',
 					maiStreamingDeployment: 'mai-transcribe-2-streaming',
 					maiFastModel: 'MAI-Transcribe-2.5',
 				},
 			})
 			assert.equal(savedMai.locale, 'en')
 			assert.equal(savedMai.stt.provider, 'mai')
-			assert.equal(savedMai.stt.maiHost, 'demo.services.ai.azure.com')
-			assert.equal(savedMai.stt.azureTenantId, 'tenant-guid-1')
+			assert.equal(savedMai.stt.maiBaseUrl, 'https://larky.example.com/mai')
+			assert.equal(savedMai.stt.maiApiKey, 'lky_test_secret')
 			const pubMai = reopened.getPublic({ meetingCount: 0, turnCount: 0 })
 			assert.equal(pubMai.locale, 'en')
 			assert.equal(pubMai.stt.provider, 'mai')
-			assert.equal(pubMai.stt.maiHost, 'demo.services.ai.azure.com')
+			assert.equal(pubMai.stt.maiBaseUrl, 'https://larky.example.com/mai')
+			assert.equal(pubMai.stt.hasMaiApiKey, true)
+			assert.equal(pubMai.stt.maiApiKeySource, 'custom')
+			assert.equal('maiApiKey' in pubMai.stt, false)
 			assert.equal(pubMai.stt.maiStreamingDeployment, 'mai-transcribe-2-streaming')
 			assert.equal(pubMai.stt.maiFastModel, 'MAI-Transcribe-2.5')
 			reopened.close()
 
-			const reopenedMai = new AppSettingsStore(dbPath, {}, magpiePath)
+			const reopenedMai = new AppSettingsStore(dbPath, {}, magpiePath, null)
 			assert.equal(reopenedMai.get().locale, 'en')
 			assert.equal(reopenedMai.get().stt.provider, 'mai')
-			assert.equal(reopenedMai.get().stt.maiHost, 'demo.services.ai.azure.com')
-			assert.equal(reopenedMai.get().stt.azureTenantId, 'tenant-guid-1')
+			assert.equal(reopenedMai.get().stt.maiBaseUrl, 'https://larky.example.com/mai')
+			assert.equal(reopenedMai.get().stt.maiApiKey, 'lky_test_secret')
 			reopenedMai.close()
 
 			// Unknown legacy provider, invalid locale, legacy Gemini 3.5 model defaults, and missing translationLlm normalize cleanly
@@ -245,17 +328,19 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 						provider: 'legacy-unknown',
 						streamingModel: 'gemini-3.5-transcribe-live',
 						batchModel: 'gemini-3.5-transcribe',
-						maiHost: 'old.services.ai.azure.com',
+						maiBaseUrl: 'https://saved-larky.example.com/mai/',
+						maiApiKey: 'lky_saved_secret',
 					},
 				}),
 			)
 			rawDb.close()
 
-			const migrated = new AppSettingsStore(dbPath, {}, magpiePath)
+			const migrated = new AppSettingsStore(dbPath, {}, magpiePath, null)
 			const backfilled = migrated.get()
 			assert.equal(backfilled.locale, 'zh')
 			assert.equal(backfilled.stt.provider, 'gemini')
-			assert.equal(backfilled.stt.maiHost, 'old.services.ai.azure.com')
+			assert.equal(backfilled.stt.maiBaseUrl, 'https://saved-larky.example.com/mai')
+			assert.equal(backfilled.stt.maiApiKey, 'lky_saved_secret')
 			assert.equal(backfilled.stt.streamingModel, 'gemini-transcribe-live-1')
 			assert.equal(backfilled.stt.batchModel, 'gemini-transcribe-1')
 			assert.equal(backfilled.translationLlm.baseUrl, 'http://127.0.0.1:3425/v1')
@@ -338,7 +423,7 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 				source: 'none',
 			})
 
-			const store = new AppSettingsStore(dbPath, {}, magpiePath)
+			const store = new AppSettingsStore(dbPath, {}, magpiePath, null)
 			const pub0 = store.getPublic({ meetingCount: 0, turnCount: 0 })
 			assert.equal(pub0.liveTranslate.hasApiKey, true)
 			assert.equal(pub0.liveTranslate.apiKeySource, 'magpie')
@@ -371,7 +456,7 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(pub1.liveTranslate.useGlossary, false)
 			store.close()
 
-			const reopened = new AppSettingsStore(dbPath, {}, magpiePath)
+			const reopened = new AppSettingsStore(dbPath, {}, magpiePath, null)
 			assert.equal(reopened.get().liveTranslate.targetLanguage, 'ja')
 			assert.equal(reopened.get().liveTranslate.apiKey, 'secret-lt-key')
 			assert.equal(reopened.get().liveTranslate.volume, 1.4)

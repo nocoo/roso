@@ -345,6 +345,8 @@ export type SttProviderType = 'gemini' | 'mai' | 'mock'
 
 export type SttApiKeySource = 'custom' | 'env' | 'magpie' | 'none'
 
+export type MaiConfigSource = 'custom' | 'env' | 'larky' | 'none'
+
 export type AudioIntelProfile = 'off' | 'diarization' | 'lite' | 'full'
 
 export interface AudioIntelSettings {
@@ -388,8 +390,8 @@ export interface AppSettings {
 		apiKey: string
 		streamingModel: string
 		batchModel: string
-		maiHost: string
-		azureTenantId: string
+		maiBaseUrl: string
+		maiApiKey: string
 		maiStreamingDeployment: string
 		maiFastModel: string
 	}
@@ -412,8 +414,9 @@ export interface PublicAppSettings {
 		apiKeySource: SttApiKeySource
 		streamingModel: string
 		batchModel: string
-		maiHost: string
-		azureTenantId: string
+		maiBaseUrl: string
+		hasMaiApiKey: boolean
+		maiApiKeySource: MaiConfigSource
 		maiStreamingDeployment: string
 		maiFastModel: string
 		segmentationModel: string

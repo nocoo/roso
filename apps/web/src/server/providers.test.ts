@@ -6,16 +6,16 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import type WebSocket from 'ws'
 import {
-	AZURE_AI_SCOPE,
-	AzCliTokenProvider,
-	AzureMaiSttProvider,
 	buildGeminiLiveWsUrl,
+	buildLarkyMaiBatchUrl,
+	buildLarkyMaiRealtimeWsUrl,
 	dedupeHypothesis,
 	endsWithSentenceBoundary,
 	GeminiSttProvider,
 	groupWordAnnotations,
-	isAllowedAzureAiHost,
+	isValidLarkyGatewayUrl,
 	joinTranscriptSegment,
+	LarkyMaiSttProvider,
 	MagpieJevSegmentDecider,
 	MagpieLlmProvider,
 	MockLlmProvider,
@@ -893,25 +893,39 @@ describe('STT and LLM Providers', () => {
 		assert.equal(countAudioStreamEnds(), 1)
 	})
 
-	it('streams Azure MAI-Transcribe-2 via az Entra token, supports forceSplit, and calibrates via MAI-Transcribe-2.5', async () => {
-		assert.equal(isAllowedAzureAiHost('demo.services.ai.azure.com'), true)
-		assert.equal(isAllowedAzureAiHost('demo.openai.azure.com'), true)
-		assert.equal(isAllowedAzureAiHost('demo.cognitiveservices.azure.com.'), true)
-		assert.equal(isAllowedAzureAiHost('evil.example.com'), false)
-		assert.equal(isAllowedAzureAiHost('demo.services.ai.azure.com/path'), false)
-		assert.equal(isAllowedAzureAiHost('demo.services.ai.azure.com:443'), false)
-		assert.equal(isAllowedAzureAiHost(''), false)
+	it('streams MAI-Transcribe-2 via Larky Gateway api-key, supports forceSplit, and calibrates via MAI-Transcribe-2.5', async () => {
+		assert.equal(isValidLarkyGatewayUrl('https://larky.example.com/mai'), true)
+		assert.equal(isValidLarkyGatewayUrl('https://larky.example.com/mai/'), true)
+		assert.equal(isValidLarkyGatewayUrl('http://127.0.0.1:37071/mai'), true)
+		assert.equal(isValidLarkyGatewayUrl('http://localhost:8080/mai'), true)
+		assert.equal(isValidLarkyGatewayUrl('http://[::1]:8080/mai'), true)
+		assert.equal(isValidLarkyGatewayUrl('http://larky.example.com/mai'), false)
+		assert.equal(isValidLarkyGatewayUrl('ftp://larky.example.com/mai'), false)
+		assert.equal(isValidLarkyGatewayUrl('https://user:pass@larky.example.com/mai'), false)
+		assert.equal(isValidLarkyGatewayUrl('https://larky.example.com/mai?foo=1'), false)
+		assert.equal(isValidLarkyGatewayUrl('https://larky.example.com/mai#frag'), false)
+		assert.equal(isValidLarkyGatewayUrl('https://169.254.169.254/mai'), false)
+		assert.equal(isValidLarkyGatewayUrl('http://169.254.169.254/latest'), false)
+		assert.equal(isValidLarkyGatewayUrl('https://[::ffff:169.254.169.254]/mai'), false)
+		assert.equal(isValidLarkyGatewayUrl('https://[fe80::1]/mai'), false)
+		assert.equal(isValidLarkyGatewayUrl('https://[fd00:ec2::254]/mai'), false)
+		assert.equal(isValidLarkyGatewayUrl('https://0.0.0.0/mai'), false)
+		assert.equal(isValidLarkyGatewayUrl('https://metadata.google.internal/mai'), false)
+		assert.equal(isValidLarkyGatewayUrl('not-a-url'), false)
+		assert.equal(isValidLarkyGatewayUrl(''), false)
 
-		let tokenCalls = 0
-		const tokenProvider = new AzCliTokenProvider('tenant-1', async (tenantId, scope) => {
-			tokenCalls += 1
-			assert.equal(tenantId, 'tenant-1')
-			assert.equal(scope, AZURE_AI_SCOPE)
-			return 'entra-bearer-token'
-		})
-		assert.equal(await tokenProvider.getToken(), 'entra-bearer-token')
-		assert.equal(await tokenProvider.getToken(), 'entra-bearer-token')
-		assert.equal(tokenCalls, 1)
+		assert.equal(
+			buildLarkyMaiBatchUrl('https://larky.example.com/mai///'),
+			'https://larky.example.com/mai/speechtotext/transcriptions:transcribe?api-version=2025-10-15',
+		)
+		assert.equal(
+			buildLarkyMaiRealtimeWsUrl('https://larky.example.com/mai/'),
+			'wss://larky.example.com/mai/mai/v1/realtime?intent=transcription',
+		)
+		assert.equal(
+			buildLarkyMaiRealtimeWsUrl('http://127.0.0.1:37071/mai/'),
+			'ws://127.0.0.1:37071/mai/mai/v1/realtime?intent=transcription',
+		)
 
 		class FakeMaiWs extends EventEmitter {
 			readyState = 1
@@ -963,15 +977,14 @@ describe('STT and LLM Providers', () => {
 			writeFileSync(wavPath, Buffer.from('RIFF0000WAVEfmt '))
 
 			let fetchCalls = 0
-			const mai = new AzureMaiSttProvider({
-				host: 'demo.services.ai.azure.com',
-				tenantId: 'tenant-1',
+			const mai = new LarkyMaiSttProvider({
+				baseUrl: 'https://larky.example.com/mai/',
+				apiKey: 'lky_test_secret',
 				streamingDeployment: 'mai-transcribe-2-streaming',
 				fastModel: 'MAI-Transcribe-2.5',
 				flushGraceMs: 25,
-				tokenProvider,
 				createWebSocket: (url, headers) => {
-					assert.equal(url, 'wss://demo.services.ai.azure.com/mai/v1/realtime?intent=transcription')
+					assert.equal(url, 'wss://larky.example.com/mai/mai/v1/realtime?intent=transcription')
 					capturedHeaders.push(headers)
 					const ws = new FakeMaiWs()
 					sockets.push(ws)
@@ -982,10 +995,10 @@ describe('STT and LLM Providers', () => {
 					fetchCalls += 1
 					assert.equal(
 						String(url),
-						'https://demo.services.ai.azure.com/speechtotext/transcriptions:transcribe?api-version=2025-10-15',
+						'https://larky.example.com/mai/speechtotext/transcriptions:transcribe?api-version=2025-10-15',
 					)
 					const hdrs = init?.headers as Record<string, string>
-					assert.equal(hdrs.Authorization, 'Bearer entra-bearer-token')
+					assert.equal(hdrs['api-key'], 'lky_test_secret')
 					assert.equal(init?.redirect, 'manual')
 					if (fetchCalls === 1) {
 						return new Response(
@@ -1014,7 +1027,7 @@ describe('STT and LLM Providers', () => {
 				language: 'zh',
 				onEvent: (ev) => events.push(ev),
 			})
-			assert.equal(capturedHeaders[0]?.Authorization, 'Bearer entra-bearer-token')
+			assert.equal(capturedHeaders[0]?.['api-key'], 'lky_test_secret')
 			const activeWs = sockets[0]
 			assert.ok(activeWs)
 			const setupMsg = activeWs.sent.find((m) => m.type === 'session.update') as {
@@ -1117,32 +1130,50 @@ describe('STT and LLM Providers', () => {
 			assert.equal(phrases[0]?.text, '已启用 MAI-Transcribe-2.5 校准')
 			await assert.rejects(() => mai.transcribeFile({ wavPath }), /MAI-Transcribe-2\.5 HTTP 401/)
 
-			// Probe success, probe failure on token error, & invalid host failure
+			// Probe success, probe failure on WS error, missing key, & invalid URL failure
 			const probeOk = await mai.probeConnection()
 			assert.equal(probeOk.ok, true)
-			assert.match(probeOk.message, /Entra ID/)
+			assert.match(probeOk.message, /Larky MAI/)
 
-			const failingTokenMai = new AzureMaiSttProvider({
-				host: 'demo.services.ai.azure.com',
-				tenantId: '',
-				tokenProvider: new AzCliTokenProvider('', async () => {
-					throw new Error('az login required')
-				}),
+			const failingWsMai = new LarkyMaiSttProvider({
+				baseUrl: 'https://larky.example.com/mai',
+				apiKey: 'lky_test_secret',
+				createWebSocket: () => {
+					const ws = new EventEmitter() as EventEmitter & { terminate: () => void }
+					ws.terminate = () => {}
+					setImmediate(() => ws.emit('error', new Error('gateway refused')))
+					return ws as unknown as WebSocket
+				},
 			})
-			const probeFail = await failingTokenMai.probeConnection()
+			const probeFail = await failingWsMai.probeConnection()
 			assert.equal(probeFail.ok, false)
-			assert.match(probeFail.message, /az login required/)
+			assert.match(probeFail.message, /gateway refused/)
 
-			const invalidHostMai = new AzureMaiSttProvider({ host: 'evil.example.com', tenantId: '' })
-			const probeBad = await invalidHostMai.probeConnection()
+			const missingKeyMai = new LarkyMaiSttProvider({
+				baseUrl: 'https://larky.example.com/mai',
+				apiKey: '',
+			})
+			const probeNoKey = await missingKeyMai.probeConnection()
+			assert.equal(probeNoKey.ok, false)
+			await assert.rejects(
+				() => missingKeyMai.createStreamSession({ track: 'mic', onEvent: () => {} }),
+				/Missing Larky API key/,
+			)
+			await assert.rejects(() => missingKeyMai.transcribeFile({ wavPath }), /Missing Larky API key/)
+
+			const invalidUrlMai = new LarkyMaiSttProvider({
+				baseUrl: 'http://169.254.169.254/mai',
+				apiKey: 'lky_test_secret',
+			})
+			const probeBad = await invalidUrlMai.probeConnection()
 			assert.equal(probeBad.ok, false)
 			await assert.rejects(
-				() => invalidHostMai.createStreamSession({ track: 'mic', onEvent: () => {} }),
-				/Invalid Azure AI host/,
+				() => invalidUrlMai.createStreamSession({ track: 'mic', onEvent: () => {} }),
+				/Invalid Larky gateway URL/,
 			)
 			await assert.rejects(
-				() => invalidHostMai.transcribeFile({ wavPath }),
-				/Invalid Azure AI host/,
+				() => invalidUrlMai.transcribeFile({ wavPath }),
+				/Invalid Larky gateway URL/,
 			)
 		} finally {
 			rmSync(dir, { recursive: true, force: true })
@@ -1242,14 +1273,13 @@ describe('STT and LLM Providers', () => {
 		assert.equal(gemCloses2[0]?.code, 1011)
 		assert.equal(gemCloses2[0]?.intentional, false)
 
-		// 3. Azure MAI unexpected close flushes remaining text and notifies onClose + setSpeakerLabel
+		// 3. Larky MAI unexpected close flushes remaining text and notifies onClose + setSpeakerLabel
 		let maiWs!: DropWs
 		const maiEvents: SttTranscriptEvent[] = []
 		const maiCloses: Array<{ code: number; reason: string; intentional: boolean }> = []
-		const mai = new AzureMaiSttProvider({
-			host: 'demo.services.ai.azure.com',
-			tenantId: '',
-			tokenProvider: new AzCliTokenProvider('', async () => 'tok'),
+		const mai = new LarkyMaiSttProvider({
+			baseUrl: 'https://larky.example.com/mai',
+			apiKey: 'lky_test_secret',
 			flushGraceMs: 15,
 			createWebSocket: () => {
 				maiWs = new DropWs()

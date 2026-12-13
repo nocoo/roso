@@ -1,11 +1,7 @@
-import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { promisify } from 'node:util'
 import WebSocket from 'ws'
 import type { AudioTrack, ReasoningEffort } from '../shared/types.ts'
 import { readWavDurationMs } from './wavWriter.ts'
-
-const execFileAsync = promisify(execFile)
 
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
 export const DEFAULT_GEMINI_STREAMING_MODEL = 'gemini-transcribe-live-1'
@@ -15,18 +11,47 @@ export const DEFAULT_MAI_STREAMING_DEPLOYMENT = 'mai-transcribe-2-streaming'
 export const DEFAULT_MAI_FAST_MODEL = 'MAI-Transcribe-2.5'
 export const DEFAULT_SEGMENTATION_MODEL = 'typesafe/jev-latest'
 
-export const AZURE_AI_SCOPE = 'https://ai.azure.com/.default'
+const BLOCKED_GATEWAY_HOSTS = new Set(['0.0.0.0', 'metadata.google.internal', 'metadata.goog'])
 
-const ALLOWED_AZURE_SUFFIXES = [
-	'.services.ai.azure.com',
-	'.openai.azure.com',
-	'.cognitiveservices.azure.com',
-]
+export function isValidLarkyGatewayUrl(rawUrl: string): boolean {
+	const trimmed = rawUrl.trim()
+	if (!trimmed) return false
+	let url: URL
+	try {
+		url = new URL(trimmed)
+	} catch {
+		return false
+	}
+	if (url.username || url.password || url.search || url.hash) return false
+	const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+	if (
+		!host ||
+		BLOCKED_GATEWAY_HOSTS.has(host) ||
+		host.startsWith('169.254.') ||
+		host.startsWith('::ffff:a9fe:') ||
+		host.startsWith('fe80:') ||
+		host === 'fd00:ec2::254'
+	) {
+		return false
+	}
+	if (url.protocol === 'https:') return true
+	if (url.protocol === 'http:') {
+		return host === '127.0.0.1' || host === 'localhost' || host === '::1'
+	}
+	return false
+}
 
-export function isAllowedAzureAiHost(host: string): boolean {
-	const cleaned = host.trim().toLowerCase().replace(/\.$/, '')
-	if (!cleaned || cleaned.includes('/') || cleaned.includes(':')) return false
-	return ALLOWED_AZURE_SUFFIXES.some((suffix) => cleaned.endsWith(suffix))
+export function buildLarkyMaiBatchUrl(baseUrl: string): string {
+	return `${baseUrl.trim().replace(/\/+$/, '')}/speechtotext/transcriptions:transcribe?api-version=2025-10-15`
+}
+
+export function buildLarkyMaiRealtimeWsUrl(baseUrl: string): string {
+	const clean = baseUrl
+		.trim()
+		.replace(/\/+$/, '')
+		.replace(/^https:/i, 'wss:')
+		.replace(/^http:/i, 'ws:')
+	return `${clean}/mai/v1/realtime?intent=transcription`
 }
 
 export type SegmentDecision = 'split' | 'wait'
@@ -768,74 +793,6 @@ export class SilenceSegmenter {
 			return true
 		}
 		return false
-	}
-}
-
-const AZ_CLI_CANDIDATES = ['az', '/opt/homebrew/bin/az', '/usr/local/bin/az']
-
-export class AzCliTokenProvider {
-	private cachedToken = ''
-	private expiresAtMs = 0
-	private readonly tenantId: string
-	private readonly fetchTokenFn?: (tenantId: string, scope: string) => Promise<string>
-
-	constructor(
-		tenantId: string,
-		fetchTokenFn?: (tenantId: string, scope: string) => Promise<string>,
-	) {
-		this.tenantId = tenantId.trim()
-		this.fetchTokenFn = fetchTokenFn
-	}
-
-	async getToken(scope = AZURE_AI_SCOPE): Promise<string> {
-		if (this.cachedToken && Date.now() + 120_000 < this.expiresAtMs) {
-			return this.cachedToken
-		}
-		if (this.fetchTokenFn) {
-			this.cachedToken = await this.fetchTokenFn(this.tenantId, scope)
-			this.expiresAtMs = Date.now() + 15 * 60_000
-			return this.cachedToken
-		}
-
-		const args = ['account', 'get-access-token', '--scope', scope, '--output', 'json']
-		if (this.tenantId) {
-			args.push('--tenant', this.tenantId)
-		}
-		const candidates = process.env.AZ_CLI_PATH?.trim()
-			? [process.env.AZ_CLI_PATH.trim(), ...AZ_CLI_CANDIDATES]
-			: AZ_CLI_CANDIDATES
-
-		let stdout = ''
-		let lastErr: unknown
-		for (const bin of candidates) {
-			try {
-				const out = await execFileAsync(bin, args, { timeout: 15_000 })
-				stdout = out.stdout
-				lastErr = null
-				break
-			} catch (err) {
-				lastErr = err
-				const code = (err as NodeJS.ErrnoException | undefined)?.code
-				if (code !== 'ENOENT') {
-					break
-				}
-			}
-		}
-		if (lastErr) {
-			const detail =
-				(lastErr as { stderr?: string }).stderr?.trim() ||
-				(lastErr instanceof Error ? lastErr.message : String(lastErr))
-			throw new Error(
-				`Azure CLI token error (请先确认本机 az login / Managed Identity 有效): ${detail.slice(0, 240)}`,
-			)
-		}
-
-		const parsed = JSON.parse(stdout) as { accessToken: string; expiresOn?: string }
-		this.cachedToken = parsed.accessToken.trim()
-		this.expiresAtMs = parsed.expiresOn
-			? new Date(parsed.expiresOn).getTime()
-			: Date.now() + 30 * 60_000
-		return this.cachedToken
 	}
 }
 
@@ -1756,9 +1713,9 @@ export class GeminiSttProvider implements SttProvider {
 	}
 }
 
-export interface AzureMaiOptions {
-	host: string
-	tenantId: string
+export interface LarkyMaiOptions {
+	baseUrl: string
+	apiKey: string
 	streamingDeployment?: string
 	fastModel?: string
 	segmentDecider?: SegmentDecider
@@ -1772,13 +1729,12 @@ export interface AzureMaiOptions {
 	maxParagraphMs?: number
 	amplitudeThreshold?: number
 	flushGraceMs?: number
-	tokenProvider?: AzCliTokenProvider
 	createWebSocket?: (url: string, headers: Record<string, string>) => WebSocket
 	fetchImpl?: typeof globalThis.fetch
 }
 
-export class AzureMaiSttProvider implements SttProvider {
-	readonly id = 'azure-mai'
+export class LarkyMaiSttProvider implements SttProvider {
+	readonly id = 'larky-mai'
 	readonly capabilities: SttCapabilities = {
 		supportsStreaming: true,
 		supportsDiarization: true,
@@ -1786,7 +1742,8 @@ export class AzureMaiSttProvider implements SttProvider {
 		supportedLanguages: ['zh', 'en', 'ja'],
 	}
 
-	private readonly host: string
+	private readonly baseUrl: string
+	private readonly apiKey: string
 	private readonly streamingDeployment: string
 	private readonly fastModel: string
 	private readonly segmentDecider?: SegmentDecider
@@ -1800,12 +1757,12 @@ export class AzureMaiSttProvider implements SttProvider {
 	private readonly maxParagraphMs: number
 	private readonly amplitudeThreshold: number
 	private readonly flushGraceMs: number
-	private readonly tokens: AzCliTokenProvider
 	private readonly createWs: (url: string, headers: Record<string, string>) => WebSocket
 	private readonly fetchFn: typeof globalThis.fetch
 
-	constructor(options: AzureMaiOptions) {
-		this.host = options.host.trim()
+	constructor(options: LarkyMaiOptions) {
+		this.baseUrl = options.baseUrl.trim().replace(/\/+$/, '')
+		this.apiKey = options.apiKey.trim()
 		this.streamingDeployment =
 			options.streamingDeployment?.trim() || DEFAULT_MAI_STREAMING_DEPLOYMENT
 		this.fastModel = options.fastModel?.trim() || DEFAULT_MAI_FAST_MODEL
@@ -1820,7 +1777,6 @@ export class AzureMaiSttProvider implements SttProvider {
 		this.maxParagraphMs = options.maxParagraphMs ?? 55_000
 		this.amplitudeThreshold = options.amplitudeThreshold ?? 380
 		this.flushGraceMs = options.flushGraceMs ?? 250
-		this.tokens = options.tokenProvider ?? new AzCliTokenProvider(options.tenantId)
 		this.createWs =
 			options.createWebSocket ??
 			((url, headers) => new WebSocket(url, { headers, handshakeTimeout: 15_000 }))
@@ -1834,12 +1790,14 @@ export class AzureMaiSttProvider implements SttProvider {
 		onEvent: (event: SttTranscriptEvent) => void
 		onClose?: (info: SttCloseInfo) => void
 	}): Promise<SttStreamSession> {
-		if (!isAllowedAzureAiHost(this.host)) {
-			throw new Error(`Invalid Azure AI host: ${this.host}`)
+		if (!isValidLarkyGatewayUrl(this.baseUrl)) {
+			throw new Error(`Invalid Larky gateway URL: ${this.baseUrl}`)
 		}
-		const token = await this.tokens.getToken(AZURE_AI_SCOPE)
-		const ws = this.createWs(`wss://${this.host}/mai/v1/realtime?intent=transcription`, {
-			Authorization: `Bearer ${token}`,
+		if (!this.apiKey) {
+			throw new Error('Missing Larky API key')
+		}
+		const ws = this.createWs(buildLarkyMaiRealtimeWsUrl(this.baseUrl), {
+			'api-key': this.apiKey,
 		})
 
 		let ready = false
@@ -2059,10 +2017,12 @@ export class AzureMaiSttProvider implements SttProvider {
 		wavPath: string
 		hotwords?: string[]
 	}): Promise<FastTranscribedPhrase[]> {
-		if (!isAllowedAzureAiHost(this.host)) {
-			throw new Error(`Invalid Azure AI host: ${this.host}`)
+		if (!isValidLarkyGatewayUrl(this.baseUrl)) {
+			throw new Error(`Invalid Larky gateway URL: ${this.baseUrl}`)
 		}
-		const token = await this.tokens.getToken(AZURE_AI_SCOPE)
+		if (!this.apiKey) {
+			throw new Error('Missing Larky API key')
+		}
 		const wavBytes = readFileSync(options.wavPath)
 		const form = new FormData()
 		form.append('audio', new Blob([wavBytes], { type: 'audio/wav' }), 'audio.wav')
@@ -2077,16 +2037,13 @@ export class AzureMaiSttProvider implements SttProvider {
 		}
 		form.append('definition', JSON.stringify(definition))
 
-		const res = await this.fetchFn(
-			`https://${this.host}/speechtotext/transcriptions:transcribe?api-version=2025-10-15`,
-			{
-				method: 'POST',
-				headers: { Authorization: `Bearer ${token}` },
-				redirect: 'manual',
-				signal: AbortSignal.timeout(30_000),
-				body: form,
-			},
-		)
+		const res = await this.fetchFn(buildLarkyMaiBatchUrl(this.baseUrl), {
+			method: 'POST',
+			headers: { 'api-key': this.apiKey },
+			redirect: 'manual',
+			signal: AbortSignal.timeout(30_000),
+			body: form,
+		})
 
 		if (!res.ok) {
 			const detail = await res.text()
@@ -2115,8 +2072,19 @@ export class AzureMaiSttProvider implements SttProvider {
 
 	async probeConnection(): Promise<{ ok: boolean; latencyMs: number; message: string }> {
 		const t0 = performance.now()
-		if (!isAllowedAzureAiHost(this.host)) {
-			return { ok: false, latencyMs: 0, message: '请填写合法的 *.services.ai.azure.com 域名' }
+		if (!isValidLarkyGatewayUrl(this.baseUrl)) {
+			return {
+				ok: false,
+				latencyMs: 0,
+				message: '请填写合法的 Larky Gateway Base URL（https:// 或本机 http://127.0.0.1）',
+			}
+		}
+		if (!this.apiKey) {
+			return {
+				ok: false,
+				latencyMs: 0,
+				message: '请填写 Larky API Key（或配置 ~/.config/larky/keys/roso.env）',
+			}
 		}
 		try {
 			const session = await this.createStreamSession({
@@ -2127,13 +2095,13 @@ export class AzureMaiSttProvider implements SttProvider {
 			return {
 				ok: true,
 				latencyMs: Math.round(performance.now() - t0),
-				message: 'Azure MAI 语音转录连接正常 (Entra ID)',
+				message: 'Larky MAI 语音转录连接正常',
 			}
 		} catch (err) {
 			return {
 				ok: false,
 				latencyMs: Math.round(performance.now() - t0),
-				message: err instanceof Error ? err.message : 'Azure MAI 连接失败',
+				message: err instanceof Error ? err.message : 'Larky MAI 连接失败',
 			}
 		}
 	}

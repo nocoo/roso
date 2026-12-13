@@ -14,6 +14,7 @@ import type {
 	AppSettings,
 	AudioIntelProfile,
 	LiveTranslateApiKeySource,
+	MaiConfigSource,
 	PublicAppSettings,
 	SttApiKeySource,
 	SttProviderType,
@@ -36,6 +37,7 @@ const DEFAULT_AUDIO_INTEL_URL = 'http://127.0.0.1:57068'
 const DEFAULT_DIARIZATION_MODEL = 'mlx-community/Nemotron-3-Diarization-8bit'
 const DEFAULT_AUDIO_JEV_MODEL = 'vanch007/Qwen-Audio-3.1-Jev-MLX-4bit'
 export const DEFAULT_MAGPIE_PROVIDERS_PATH = join(homedir(), '.config', 'magpie', 'providers.json')
+export const DEFAULT_LARKY_ENV_PATH = join(homedir(), '.config', 'larky', 'keys', 'roso.env')
 
 const VALID_STT_PROVIDERS = new Set<SttProviderType>(['gemini', 'mai', 'mock'])
 
@@ -146,6 +148,89 @@ export function resolveLiveTranslateAuth(
 	return { apiKey: '', source: 'none' }
 }
 
+export function resolveLarkyEnvFile(
+	larkyEnvPath?: string | null,
+	env: NodeJS.ProcessEnv = process.env,
+): { baseUrl: string; apiKey: string } {
+	if (larkyEnvPath === null || env.ROSO_AI_MOCK === '1') {
+		return { baseUrl: '', apiKey: '' }
+	}
+	const targetPath =
+		larkyEnvPath ??
+		(env.LARKY_ENV_PATH?.trim() ||
+			(env.LARKY_CONFIG_DIR?.trim()
+				? join(env.LARKY_CONFIG_DIR.trim(), 'keys', 'roso.env')
+				: DEFAULT_LARKY_ENV_PATH))
+	if (!targetPath || !existsSync(targetPath)) {
+		return { baseUrl: '', apiKey: '' }
+	}
+	try {
+		const parsed: Record<string, string> = {}
+		for (const rawLine of readFileSync(targetPath, 'utf8').split(/\r?\n/)) {
+			const line = rawLine.trim()
+			if (!line || line.startsWith('#')) continue
+			const eq = line.indexOf('=')
+			if (eq <= 0) continue
+			const key = line
+				.slice(0, eq)
+				.replace(/^export\s+/, '')
+				.trim()
+			let val = line.slice(eq + 1).trim()
+			if (
+				(val.startsWith('"') && val.endsWith('"')) ||
+				(val.startsWith("'") && val.endsWith("'"))
+			) {
+				val = val.slice(1, -1)
+			}
+			parsed[key] = val
+		}
+		return {
+			baseUrl: (parsed.LARKY_MAI_BASE_URL?.trim() || '').replace(/\/+$/, ''),
+			apiKey: parsed.LARKY_API_KEY?.trim() || '',
+		}
+	} catch {
+		return { baseUrl: '', apiKey: '' }
+	}
+}
+
+export function resolveLarkyMaiAuth(
+	stt: AppSettings['stt'],
+	env: NodeJS.ProcessEnv = process.env,
+	larkyEnvPath?: string | null,
+): {
+	baseUrl: string
+	apiKey: string
+	baseUrlSource: MaiConfigSource
+	apiKeySource: MaiConfigSource
+} {
+	const customUrl = stt.maiBaseUrl.trim().replace(/\/+$/, '')
+	const envUrl = (env.LARKY_MAI_BASE_URL?.trim() || '').replace(/\/+$/, '')
+	const customKey = stt.maiApiKey.trim()
+	const envKey = env.LARKY_API_KEY?.trim() || ''
+
+	const needFile = (!customUrl && !envUrl) || (!customKey && !envKey)
+	const fileCfg = needFile ? resolveLarkyEnvFile(larkyEnvPath, env) : { baseUrl: '', apiKey: '' }
+
+	const baseUrl = customUrl || envUrl || fileCfg.baseUrl
+	const baseUrlSource: MaiConfigSource = customUrl
+		? 'custom'
+		: envUrl
+			? 'env'
+			: fileCfg.baseUrl
+				? 'larky'
+				: 'none'
+	const apiKey = customKey || envKey || fileCfg.apiKey
+	const apiKeySource: MaiConfigSource = customKey
+		? 'custom'
+		: envKey
+			? 'env'
+			: fileCfg.apiKey
+				? 'larky'
+				: 'none'
+
+	return { baseUrl, apiKey, baseUrlSource, apiKeySource }
+}
+
 export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSettings {
 	const workspaceRootDir = env.ROSO_WORKSPACE_DIR?.trim() || join(homedir(), 'Documents', 'Roso')
 	const magpieBaseUrl = (env.MAGPIE_BASE_URL?.trim() || 'http://127.0.0.1:3425/v1').replace(
@@ -178,11 +263,11 @@ export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSet
 			apiKey: '',
 			streamingModel: env.GEMINI_STT_STREAMING_MODEL?.trim() || DEFAULT_GEMINI_STREAMING_MODEL,
 			batchModel: env.GEMINI_STT_BATCH_MODEL?.trim() || DEFAULT_GEMINI_BATCH_MODEL,
-			maiHost: env.AZURE_MAI_HOST?.trim() || '',
-			azureTenantId: env.AZURE_TENANT_ID?.trim() || '',
+			maiBaseUrl: '',
+			maiApiKey: '',
 			maiStreamingDeployment:
-				env.AZURE_MAI_STREAMING_DEPLOYMENT?.trim() || DEFAULT_MAI_STREAMING_DEPLOYMENT,
-			maiFastModel: env.AZURE_MAI_FAST_MODEL?.trim() || DEFAULT_MAI_FAST_MODEL,
+				env.LARKY_MAI_STREAMING_DEPLOYMENT?.trim() || DEFAULT_MAI_STREAMING_DEPLOYMENT,
+			maiFastModel: env.LARKY_MAI_FAST_MODEL?.trim() || DEFAULT_MAI_FAST_MODEL,
 		},
 		audioIntel: {
 			enabled: env.ROSO_AUDIO_INTEL_ENABLED === '1',
@@ -253,15 +338,18 @@ export class AppSettingsStore {
 	private readonly db: DatabaseSync
 	private readonly env: NodeJS.ProcessEnv
 	private readonly magpieProvidersPath?: string | null
+	private readonly larkyEnvPath?: string | null
 	private current: AppSettings
 
 	constructor(
 		dbPath?: string,
 		env: NodeJS.ProcessEnv = process.env,
 		magpieProvidersPath?: string | null,
+		larkyEnvPath?: string | null,
 	) {
 		this.env = env
 		this.magpieProvidersPath = magpieProvidersPath
+		this.larkyEnvPath = larkyEnvPath
 		this.dbPath = dbPath || env.ROSO_APP_DB_PATH?.trim() || join(homedir(), '.roso', 'app.sqlite')
 		mkdirSync(dirname(this.dbPath), { recursive: true })
 		this.db = new DatabaseSync(this.dbPath)
@@ -316,12 +404,14 @@ export class AppSettingsStore {
 							? defaults.stt.streamingModel
 							: rawStreamingModel,
 					batchModel: !rawBatchModel || upgradedBatch ? defaults.stt.batchModel : rawBatchModel,
-					maiHost:
-						typeof savedStt?.maiHost === 'string' ? savedStt.maiHost.trim() : defaults.stt.maiHost,
-					azureTenantId:
-						typeof savedStt?.azureTenantId === 'string'
-							? savedStt.azureTenantId.trim()
-							: defaults.stt.azureTenantId,
+					maiBaseUrl:
+						typeof savedStt?.maiBaseUrl === 'string'
+							? savedStt.maiBaseUrl.trim().replace(/\/+$/, '')
+							: defaults.stt.maiBaseUrl,
+					maiApiKey:
+						typeof savedStt?.maiApiKey === 'string'
+							? savedStt.maiApiKey.trim()
+							: defaults.stt.maiApiKey,
 					maiStreamingDeployment:
 						savedStt?.maiStreamingDeployment?.trim() || defaults.stt.maiStreamingDeployment,
 					maiFastModel: savedStt?.maiFastModel?.trim() || defaults.stt.maiFastModel,
@@ -420,6 +510,15 @@ export class AppSettingsStore {
 		return resolveGeminiSttAuth(this.current.stt, this.env, this.magpieProvidersPath)
 	}
 
+	resolveMaiAuth(): {
+		baseUrl: string
+		apiKey: string
+		baseUrlSource: MaiConfigSource
+		apiKeySource: MaiConfigSource
+	} {
+		return resolveLarkyMaiAuth(this.current.stt, this.env, this.larkyEnvPath)
+	}
+
 	resolveLiveTranslateAuth(): { apiKey: string; source: LiveTranslateApiKeySource } {
 		return resolveLiveTranslateAuth(
 			this.current.liveTranslate,
@@ -431,6 +530,7 @@ export class AppSettingsStore {
 
 	getPublic(stats: { meetingCount: number; turnCount: number }): PublicAppSettings {
 		const sttAuth = this.resolveSttAuth()
+		const maiAuth = this.resolveMaiAuth()
 		const liveTranslateAuth = this.resolveLiveTranslateAuth()
 		return {
 			workspaceRootDir: this.current.workspaceRootDir,
@@ -455,8 +555,9 @@ export class AppSettingsStore {
 				apiKeySource: sttAuth.source,
 				streamingModel: this.current.stt.streamingModel,
 				batchModel: this.current.stt.batchModel,
-				maiHost: this.current.stt.maiHost,
-				azureTenantId: this.current.stt.azureTenantId,
+				maiBaseUrl: maiAuth.baseUrl,
+				hasMaiApiKey: Boolean(maiAuth.apiKey),
+				maiApiKeySource: maiAuth.apiKeySource,
 				maiStreamingDeployment: this.current.stt.maiStreamingDeployment,
 				maiFastModel: this.current.stt.maiFastModel,
 				segmentationModel: this.env.SEGMENTATION_MODEL?.trim() || DEFAULT_SEGMENTATION_MODEL,
@@ -521,12 +622,14 @@ export class AppSettingsStore {
 				apiKey: patch.stt?.apiKey !== undefined ? patch.stt.apiKey : this.current.stt.apiKey,
 				streamingModel: patch.stt?.streamingModel?.trim() || this.current.stt.streamingModel,
 				batchModel: patch.stt?.batchModel?.trim() || this.current.stt.batchModel,
-				maiHost:
-					patch.stt?.maiHost !== undefined ? patch.stt.maiHost.trim() : this.current.stt.maiHost,
-				azureTenantId:
-					patch.stt?.azureTenantId !== undefined
-						? patch.stt.azureTenantId.trim()
-						: this.current.stt.azureTenantId,
+				maiBaseUrl:
+					patch.stt?.maiBaseUrl !== undefined
+						? patch.stt.maiBaseUrl.trim().replace(/\/+$/, '')
+						: this.current.stt.maiBaseUrl,
+				maiApiKey:
+					patch.stt?.maiApiKey !== undefined
+						? patch.stt.maiApiKey.trim()
+						: this.current.stt.maiApiKey,
 				maiStreamingDeployment:
 					patch.stt?.maiStreamingDeployment?.trim() || this.current.stt.maiStreamingDeployment,
 				maiFastModel: patch.stt?.maiFastModel?.trim() || this.current.stt.maiFastModel,

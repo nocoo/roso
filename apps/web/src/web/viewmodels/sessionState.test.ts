@@ -641,8 +641,9 @@ describe('sessionState ViewModel reducer', () => {
 				apiKeySource: 'env' as const,
 				streamingModel: 'gemini-transcribe-live-1',
 				batchModel: 'gemini-transcribe-1',
-				maiHost: '',
-				azureTenantId: '',
+				maiBaseUrl: '',
+				hasMaiApiKey: false,
+				maiApiKeySource: 'none' as const,
 				maiStreamingDeployment: 'mai-transcribe-2-streaming',
 				maiFastModel: 'MAI-Transcribe-2.5',
 				segmentationModel: 'typesafe/jev-latest',
@@ -1141,10 +1142,16 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(monAudioJevBusy.subsystems.audioIntel.label, '语调分析')
 		assert.equal(monAudioJevBusy.subsystems.audioIntel.meta, '20.0GB')
 
-		// Azure MAI provider monitor + live stage model derivation
+		// Larky MAI provider monitor + live stage model derivation
 		const maiUnconfigured = {
 			...geminiSettings,
-			stt: { ...geminiSettings.stt, provider: 'mai' as const, maiHost: '' },
+			stt: {
+				...geminiSettings.stt,
+				provider: 'mai' as const,
+				maiBaseUrl: '',
+				hasMaiApiKey: false,
+				maiApiKeySource: 'none' as const,
+			},
 		}
 		const monMaiUnconfigured = summarizeSystemMonitor({
 			meetings: [],
@@ -1158,12 +1165,34 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(monMaiUnconfigured.subsystems.stt.label, '未配置')
 		assert.equal(monMaiUnconfigured.subsystems.stt.meta, 'MAI')
 
+		const maiMissingKey = {
+			...geminiSettings,
+			stt: {
+				...geminiSettings.stt,
+				provider: 'mai' as const,
+				maiBaseUrl: 'https://larky.example.com/mai',
+				hasMaiApiKey: false,
+				maiApiKeySource: 'none' as const,
+			},
+		}
+		const monMaiMissingKey = summarizeSystemMonitor({
+			meetings: [],
+			settings: maiMissingKey,
+			helperReachable: true,
+			daemonError: null,
+			telemetry: [],
+			aiStatus: createInitialSessionState().aiStatus,
+		})
+		assert.equal(monMaiMissingKey.subsystems.stt.status, 'error')
+
 		const maiConfigured = {
 			...geminiSettings,
 			stt: {
 				...geminiSettings.stt,
 				provider: 'mai' as const,
-				maiHost: 'demo.services.ai.azure.com',
+				maiBaseUrl: 'https://larky.example.com/mai',
+				hasMaiApiKey: true,
+				maiApiKeySource: 'larky' as const,
 				maiStreamingDeployment: 'mai-transcribe-2-streaming',
 			},
 		}
@@ -1187,7 +1216,7 @@ describe('sessionState ViewModel reducer', () => {
 			translateEnabled: false,
 		})
 		assert.equal(maiStage.stt.model, 'mai-transcribe-2-streaming')
-		assert.equal(maiStage.stt.meta, 'Entra ID · 16kHz')
+		assert.equal(maiStage.stt.meta, 'Larky · 16kHz')
 		assert.equal(maiStage.stt.state, 'busy')
 
 		// English locale derives English labels across monitor and live stage chips

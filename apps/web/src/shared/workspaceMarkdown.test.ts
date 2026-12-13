@@ -44,7 +44,7 @@ describe('workspaceMarkdown serializers', () => {
 			revision: 3,
 			executiveSummary: {
 				overview: 'Aligned on dual-engine MAI.',
-				decisions: ['Use zero-secret Entra auth'],
+				decisions: ['Route MAI traffic via Larky Gateway'],
 				actions: [
 					{ id: 'a-1', text: 'Wire MAI 2.5', owner: '我', done: false },
 					{ id: 'a-2', text: 'Ship UI', done: true },

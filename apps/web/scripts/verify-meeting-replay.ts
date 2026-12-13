@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium } from '@playwright/test'
-import { DEFAULT_MAGPIE_PROVIDERS_PATH } from '../src/server/appSettings.ts'
+import { DEFAULT_LARKY_ENV_PATH, DEFAULT_MAGPIE_PROVIDERS_PATH } from '../src/server/appSettings.ts'
 import { createDaemon } from '../src/server/index.ts'
 import { MockLlmProvider, MockSttProvider } from '../src/server/providers.ts'
 import type { MeetingDetail, PluginRunRecord } from '../src/shared/types.ts'
@@ -120,7 +120,7 @@ async function main() {
 	const confirmed = argv.includes('--confirm-provider-usage')
 	if (!useMock && !confirmed) {
 		console.error(
-			'Refusing to invoke live Azure MAI / Magpie without --confirm-provider-usage (or pass --mock).',
+			'Refusing to invoke live STT (Gemini / Larky MAI) / Magpie without --confirm-provider-usage (or pass --mock).',
 		)
 		process.exit(1)
 	}
@@ -152,12 +152,14 @@ async function main() {
 		...(useMock
 			? {
 					magpieProvidersPath: null,
+					larkyEnvPath: null,
 					sttProvider: new MockSttProvider(),
 					llmProvider: new MockLlmProvider(),
 				}
 			: {
 					magpieProvidersPath:
 						process.env.MAGPIE_PROVIDERS_PATH?.trim() || DEFAULT_MAGPIE_PROVIDERS_PATH,
+					larkyEnvPath: process.env.LARKY_ENV_PATH?.trim() || DEFAULT_LARKY_ENV_PATH,
 				}),
 	})
 
@@ -173,6 +175,11 @@ async function main() {
 
 	try {
 		if (!useMock) {
+			const sttProvider =
+				readArg(argv, '--stt') ??
+				process.env.ROSO_STT_PROVIDER ??
+				extraEnv.ROSO_STT_PROVIDER ??
+				'gemini'
 			const geminiApiKey = (process.env.GEMINI_API_KEY ?? extraEnv.GEMINI_API_KEY ?? '').trim()
 			const geminiBaseUrl = (
 				process.env.GEMINI_API_BASE_URL ??
@@ -189,6 +196,12 @@ async function main() {
 				extraEnv.GEMINI_STT_BATCH_MODEL ??
 				'gemini-transcribe-1'
 			).trim()
+			const larkyBaseUrl = (
+				process.env.LARKY_MAI_BASE_URL ??
+				extraEnv.LARKY_MAI_BASE_URL ??
+				''
+			).trim()
+			const larkyApiKey = (process.env.LARKY_API_KEY ?? extraEnv.LARKY_API_KEY ?? '').trim()
 
 			const cfgRes = await fetch(`${baseUrl}/api/settings`, {
 				method: 'PUT',
@@ -200,13 +213,20 @@ async function main() {
 						apiKey: process.env.MAGPIE_API_KEY ?? 'magpie',
 						reasoningEffort: 'low',
 					},
-					stt: {
-						provider: 'gemini',
-						baseUrl: geminiBaseUrl,
-						...(geminiApiKey ? { apiKey: geminiApiKey } : {}),
-						streamingModel,
-						batchModel,
-					},
+					stt:
+						sttProvider === 'mai'
+							? {
+									provider: 'mai',
+									...(larkyBaseUrl ? { maiBaseUrl: larkyBaseUrl } : {}),
+									...(larkyApiKey ? { maiApiKey: larkyApiKey } : {}),
+								}
+							: {
+									provider: 'gemini',
+									baseUrl: geminiBaseUrl,
+									...(geminiApiKey ? { apiKey: geminiApiKey } : {}),
+									streamingModel,
+									batchModel,
+								},
 				}),
 			})
 			if (!cfgRes.ok) throw new Error(`Failed to configure settings: HTTP ${cfgRes.status}`)

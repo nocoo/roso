@@ -26,6 +26,7 @@ export async function startBrowserServer(port = E2E_BASE_PORT): Promise<BrowserS
 	const daemon = createDaemon({
 		workspaceDir,
 		magpieProvidersPath: null,
+		larkyEnvPath: null,
 		staticDir,
 		sttProvider: new MockSttProvider(),
 		llmProvider: new MockLlmProvider(),

@@ -48,20 +48,23 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 		await page.locator('#set-stt').getByRole('button', { name: '测试连接' }).click()
 		await expect(page.locator('#set-stt').getByRole('button', { name: '连接正常' })).toBeVisible()
 
-		// Switching STT provider to Azure MAI exposes Entra ID (az login / Managed Identity) + MAI-2 / 2.5 controls
+		// Switching STT provider to Larky MAI exposes Gateway Base URL + SensitiveInput API Key + MAI-2 / 2.5 controls
 		await page.getByRole('combobox', { name: 'STT Provider' }).click()
 		await page
 			.getByRole('option', {
-				name: 'Azure AI Foundry · MAI-Transcribe-2-Streaming + MAI-Transcribe-2.5',
+				name: 'Larky Gateway · MAI-Transcribe-2-Streaming + MAI-Transcribe-2.5',
 			})
 			.click()
-		await expect(page.getByLabel('Resource Host')).toBeVisible()
-		await expect(page.getByLabel('Entra Tenant ID')).toBeVisible()
-		await expect(page.getByLabel('MAI Streaming Deployment')).toHaveValue(
+		const sttSection = page.locator('#set-stt')
+		await expect(sttSection.getByLabel('Larky Gateway Base URL')).toBeVisible()
+		await expect(sttSection.getByText('未配置')).toBeVisible()
+		await sttSection.getByRole('button', { name: '替换' }).click()
+		await expect(sttSection.getByLabel('Larky API Key')).toBeVisible()
+		await sttSection.getByRole('button', { name: '取消' }).click()
+		await expect(sttSection.getByLabel('MAI Streaming Deployment')).toHaveValue(
 			'mai-transcribe-2-streaming',
 		)
-		await expect(page.getByLabel('MAI Fast Model')).toHaveValue('MAI-Transcribe-2.5')
-		await expect(page.getByText('本机 az login / Managed Identity · 无密钥')).toBeVisible()
+		await expect(sttSection.getByLabel('MAI Fast Model')).toHaveValue('MAI-Transcribe-2.5')
 		// Switch back to Mock for E2E isolation before saving
 		await page.getByRole('combobox', { name: 'STT Provider' }).click()
 		await page.getByRole('option', { name: '本地模拟引擎 (Mock / 离线自测)' }).click()

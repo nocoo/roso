@@ -23,7 +23,7 @@ import {
 import { SensitiveInput } from '@nocoo/basalt/components/sensitive-input'
 import { Slider } from '@nocoo/basalt/components/slider'
 import { TableOfContents, TableOfContentsItem } from '@nocoo/basalt/components/table-of-contents'
-import { Check, FolderOpen, KeyRound, Plus, ShieldCheck } from '@nocoo/basalt/icons'
+import { Check, FolderOpen, KeyRound, Plus } from '@nocoo/basalt/icons'
 import { useEffect, useState } from 'react'
 import { LIVE_TRANSLATE_LANGUAGES, LIVE_TRANSLATE_VOICES } from '../../shared/liveTranslate.ts'
 import type {
@@ -154,8 +154,9 @@ export function SettingsView({
 		settings?.stt.streamingModel ?? 'gemini-transcribe-live-1',
 	)
 	const [batchModel, setBatchModel] = useState(settings?.stt.batchModel ?? 'gemini-transcribe-1')
-	const [maiHost, setMaiHost] = useState(settings?.stt.maiHost ?? '')
-	const [azureTenantId, setAzureTenantId] = useState(settings?.stt.azureTenantId ?? '')
+	const [maiBaseUrl, setMaiBaseUrl] = useState(settings?.stt.maiBaseUrl ?? '')
+	const [editingMaiKey, setEditingMaiKey] = useState(false)
+	const [maiApiKeyDraft, setMaiApiKeyDraft] = useState('')
 	const [maiStreamingDeployment, setMaiStreamingDeployment] = useState(
 		settings?.stt.maiStreamingDeployment ?? 'mai-transcribe-2-streaming',
 	)
@@ -238,8 +239,7 @@ export function SettingsView({
 		setSttBaseUrl(settings.stt.baseUrl)
 		setStreamingModel(settings.stt.streamingModel)
 		setBatchModel(settings.stt.batchModel)
-		setMaiHost(settings.stt.maiHost)
-		setAzureTenantId(settings.stt.azureTenantId)
+		setMaiBaseUrl(settings.stt.maiBaseUrl)
 		setMaiStreamingDeployment(settings.stt.maiStreamingDeployment)
 		setMaiFastModel(settings.stt.maiFastModel)
 		setAudioIntelEnabled(settings.audioIntel.enabled)
@@ -289,8 +289,8 @@ export function SettingsView({
 					...(editingSttKey ? { apiKey: sttApiKeyDraft } : {}),
 					streamingModel,
 					batchModel,
-					maiHost,
-					azureTenantId,
+					...(maiBaseUrl !== settings?.stt.maiBaseUrl ? { maiBaseUrl } : {}),
+					...(editingMaiKey ? { maiApiKey: maiApiKeyDraft } : {}),
 					maiStreamingDeployment,
 					maiFastModel,
 				},
@@ -323,6 +323,8 @@ export function SettingsView({
 			setApiKeyDraft('')
 			setEditingSttKey(false)
 			setSttApiKeyDraft('')
+			setEditingMaiKey(false)
+			setMaiApiKeyDraft('')
 			setEditingTransKey(false)
 			setTransApiKeyDraft('')
 			setEditingLtKey(false)
@@ -345,8 +347,8 @@ export function SettingsView({
 				(editingSttKey && sttApiKeyDraft.trim().length > 0) ||
 				streamingModel !== settings.stt.streamingModel ||
 				batchModel !== settings.stt.batchModel ||
-				maiHost !== settings.stt.maiHost ||
-				azureTenantId !== settings.stt.azureTenantId ||
+				maiBaseUrl !== settings.stt.maiBaseUrl ||
+				(editingMaiKey && maiApiKeyDraft.trim().length > 0) ||
 				maiStreamingDeployment !== settings.stt.maiStreamingDeployment ||
 				maiFastModel !== settings.stt.maiFastModel ||
 				audioIntelEnabled !== settings.audioIntel.enabled ||
@@ -572,8 +574,8 @@ export function SettingsView({
 								hint={
 									sttProvider === 'mai'
 										? t(
-												'Azure AI Foundry MAI-Transcribe-2 / 2.5（本机 az login / Managed Identity 无密钥）',
-												'Azure AI Foundry MAI-Transcribe-2 / 2.5 (keyless via local az login / Managed Identity)',
+												'Azure MAI-Transcribe-2 / 2.5（经 Larky Gateway 鉴权转发，自动读取 ~/.config/larky/keys/roso.env）',
+												'Azure MAI-Transcribe-2 / 2.5 via Larky Gateway (auto-loads ~/.config/larky/keys/roso.env)',
 											)
 										: sttProvider === 'mock'
 											? t('本地模拟引擎（离线测试与自检）', 'Local mock engine for offline testing')
@@ -604,7 +606,7 @@ export function SettingsView({
 														Gemini · Transcribe-Live-1 + Transcribe-1
 													</SelectItem>
 													<SelectItem value="mai">
-														Azure AI Foundry · MAI-Transcribe-2-Streaming + MAI-Transcribe-2.5
+														Larky Gateway · MAI-Transcribe-2-Streaming + MAI-Transcribe-2.5
 													</SelectItem>
 													<SelectItem value="mock">
 														{t('本地模拟引擎 (Mock / 离线自测)', 'Local Mock Engine (Offline)')}
@@ -616,52 +618,64 @@ export function SettingsView({
 										{sttProvider === 'mai' ? (
 											<>
 												<Field
-													label="Resource Host"
+													label="Larky Gateway Base URL"
 													hint={t(
-														'仅允许 *.services.ai.azure.com / *.openai.azure.com / *.cognitiveservices.azure.com',
-														'Allowed hosts: *.services.ai.azure.com / *.openai.azure.com / *.cognitiveservices.azure.com',
+														'需以 https://（或本机 http://127.0.0.1）开头；留空自动读取 ~/.config/larky/keys/roso.env',
+														'Must use https:// (or local http://127.0.0.1); leave blank to auto-load ~/.config/larky/keys/roso.env',
 													)}
 												>
 													<Input
-														aria-label="Resource Host"
-														placeholder="example.services.ai.azure.com"
-														value={maiHost}
-														onChange={(e) => setMaiHost(e.target.value)}
+														aria-label="Larky Gateway Base URL"
+														placeholder="https://larky.example.com/mai"
+														value={maiBaseUrl}
+														onChange={(e) => setMaiBaseUrl(e.target.value)}
 														className="font-basalt-mono"
 													/>
 												</Field>
 
 												<Field
-													label="Entra Tenant ID"
+													label="Larky API Key"
 													hint={t(
-														'可选 · 透传给 az account get-access-token；留空使用当前 az login / Managed Identity 默认租户',
-														'Optional · Passed to az account get-access-token; leave blank for default tenant',
-													)}
-												>
-													<Input
-														aria-label="Entra Tenant ID"
-														placeholder={t('可选租户 GUID', 'Optional tenant GUID')}
-														value={azureTenantId}
-														onChange={(e) => setAzureTenantId(e.target.value)}
-														className="font-basalt-mono"
-													/>
-												</Field>
-
-												<Field
-													label={t('身份认证', 'Authentication')}
-													hint={t(
-														'通过本机 az CLI 获取 https://ai.azure.com/.default 访问令牌，无需配置 API Key',
-														'Acquires https://ai.azure.com/.default token via local az CLI; no API key required',
+														'留空自动读取 ~/.config/larky/keys/roso.env，不向前端回传明文',
+														'Leave blank to auto-load ~/.config/larky/keys/roso.env; plaintext keys are never sent back',
 													)}
 												>
 													<div className="flex flex-wrap items-center gap-basalt-space-sm">
-														<Badge tone="info">
-															<ShieldCheck className="size-basalt-icon-sm" />
-															{t(
-																'本机 az login / Managed Identity · 无密钥',
-																'Local az login / Managed Identity · Keyless',
-															)}
-														</Badge>
+														{editingMaiKey ? (
+															<SensitiveInput
+																aria-label="Larky API Key"
+																placeholder={t(
+																	'留空以复用 Larky 配置文件，或输入 lky_...',
+																	'Leave blank to reuse Larky config file, or enter lky_...',
+																)}
+																revealLabel={t('显示凭证', 'Show key')}
+																hideLabel={t('隐藏凭证', 'Hide key')}
+																value={maiApiKeyDraft}
+																onChange={(e) => setMaiApiKeyDraft(e.target.value)}
+																className="min-w-52 flex-1 font-basalt-mono"
+															/>
+														) : (
+															<Badge tone={settings?.stt.hasMaiApiKey ? 'success' : 'neutral'}>
+																<KeyRound className="size-basalt-icon-sm" />
+																{settings?.stt.maiApiKeySource === 'larky'
+																	? t(
+																			'已从 Larky 自动读取 · ••••••••',
+																			'Auto-loaded from Larky · ••••••••',
+																		)
+																	: settings?.stt.maiApiKeySource === 'env'
+																		? t('环境变量 · ••••••••', 'Env variable · ••••••••')
+																		: settings?.stt.hasMaiApiKey
+																			? t('已保存 · ••••••••', 'Saved · ••••••••')
+																			: t('未配置', 'Not set')}
+															</Badge>
+														)}
+														<Button
+															variant="outline"
+															className="shrink-0 whitespace-nowrap"
+															onClick={() => setEditingMaiKey(!editingMaiKey)}
+														>
+															{editingMaiKey ? t('取消', 'Cancel') : t('替换', 'Replace')}
+														</Button>
 														<TestButton target="stt" onTest={onTestConnection} notify={notify} />
 													</div>
 												</Field>
