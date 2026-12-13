@@ -846,7 +846,7 @@ export function SettingsView({
 												value={batchProvider}
 												onValueChange={(v) => setBatchProvider(v as BatchSttProviderType)}
 											>
-												<SelectTrigger aria-label="Batch STT Provider">
+												<SelectTrigger aria-label="Offline Batch Engine">
 													<SelectValue />
 												</SelectTrigger>
 												<SelectContent>
