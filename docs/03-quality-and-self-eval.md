@@ -46,7 +46,7 @@
 
 ## 3. 完全自举的自动测试与自我完善机制（参考 `mico`）
 
-针对「Azure AI Foundry `MAI-Transcribe-2.5` 实时转录、按需翻译、Magpie `group/workflow` 周期性 Workspace Tool Call、用户划选 Note 修订与长会稳定性」，`roso` 建立与 `mico` 同款的**自举合成语料 → 真实音频回放评测 → 指标对比与自我调优**闭环。
+针对「Larky Gateway `MAI-Transcribe-2 / 2.5`（或 Gemini）实时转录、按需翻译、Magpie `group/workflow` 周期性 Workspace Tool Call、用户划选 Note 修订与长会稳定性」，`roso` 建立与 `mico` 同款的**自举合成语料 → 真实音频回放评测 → 指标对比与自我调优**闭环。
 
 ```mermaid
 flowchart TB
@@ -97,7 +97,7 @@ flowchart TB
 
 ### 3.3 真实音频回放端到端自测（`apps/web/scripts/verify-meeting-replay.ts`）
 
-参考 `mico/scripts/verify-real-audio.ts`，在显式传入 `--confirm-provider-usage` 授权调用真实 Azure AI Foundry `MAI-Transcribe-2.5` 与本机 Magpie `group/workflow` 时执行全链路回放：
+参考 `mico/scripts/verify-real-audio.ts`，在显式传入 `--confirm-provider-usage` 授权调用真实 STT（Gemini 或 Larky Gateway `MAI-Transcribe-2 / 2.5`）与本机 Magpie `group/workflow` 时执行全链路回放：
 
 1. 启动完全隔离的临时 Daemon（独立临时 `app.sqlite` 与 `roso.sqlite`）、临时 Vault、静态包与 Headless Chromium。
 2. 通过虚拟音频回放源模拟 `apps/macos` 推送双轨 `mic.wav` + `remote.wav` PCM 流，并在剧本指定时刻自动模拟用户划选文字提交 Note 与触发会后插件。

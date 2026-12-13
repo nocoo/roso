@@ -1,6 +1,6 @@
 # 02 · 音频采集、MAI 实时转录与 AI Workspace 编排
 
-> 本文档定义 `roso` 从 macOS 双轨采集、Daemon 后台常驻保活、Azure AI Foundry `MAI-Transcribe-2.5` 实时转录，到按需翻译、Magpie `group/workflow` 驱动的周期性 Workspace 演进与**「用户划选写 Note → AI 定向修订」**完整技术流水线。
+> 本文档定义 `roso` 从 macOS 双轨采集、Daemon 后台常驻保活、经 Larky Gateway 转发的 `MAI-Transcribe-2 / 2.5` 实时转录，到按需翻译、Magpie `group/workflow` 驱动的周期性 Workspace 演进与**「用户划选写 Note → AI 定向修订」**完整技术流水线。
 
 ---
 
@@ -36,28 +36,25 @@ stateDiagram-v2
 
 ---
 
-## 2. 实时转录：Azure AI Foundry `MAI-Transcribe-2.5` 与抽象适配
+## 2. 实时转录与高精校准：Larky Gateway MAI 双擎架构
 
-## 2. 实时转录与高精校准：无密钥 MAI 双擎架构（已实测验证）
+### 2.1 Larky Gateway 鉴权与安全边界
 
-### 2.1 纯 Entra ID（`az`）无 Secret 认证契约
+所有 Azure MAI 流量统一经 **Larky Gateway** 转发（由 Larky 网关使用云端 Managed Identity 向 Azure 换签 Entra 令牌），`roso` 服务端不再直连 Azure 资源或调用本机 `az` CLI：
 
-企业级 Azure AI Foundry 资源开启 `disableLocalAuth: true`，禁止一切 API Key 认证。`roso` 服务端统一采用无密钥 Bearer Token 方案：
-
-- **Token 获取**：Daemon 在服务端通过 `@azure/identity`（本机使用 `AzureCliCredential({ tenantId })` 显式指定租户 ID，避免被全局默认 `az account` 污染；托管环境兼容 `ManagedIdentityCredential`）获取并自动刷新 Token。
-- **统一 Host 与统一 Scope**：实测验证同一资源域名 `<resource>.services.ai.azure.com` 与同一 Scope **`https://ai.azure.com/.default`** 同时通吃 **MAI Realtime WebSocket** 与 **MAI-Transcribe-2.5 Fast Transcription REST** 两条链路（仅需为账号赋予资源级 **`Cognitive Services User`** 角色；`Cognitive Services OpenAI User` 不含 MAI 与 Speech 数据面权限）。
-- **域名与重定向防护**：严格校验 `*.services.ai.azure.com` 后缀，强制 `redirect: 'manual'` 拒绝 3xx 重定向，Token 仅驻留 Daemon 内存，绝不下发浏览器。
+- **凭证解析链**：优先读取 `~/.roso/app.sqlite` 用户配置，其次读取环境变量 `LARKY_MAI_BASE_URL` / `LARKY_API_KEY`，两者均为空时自动回退读取 `~/.config/larky/keys/roso.env`（`0600` 权限，仅驻留本机，不入 Git）。
+- **URL 校验与重定向防护**：严格校验网关 Base URL 仅允许 `https://` 或本机回环 `http://127.0.0.1` / `http://localhost`，拒绝 URL 内嵌凭证（userinfo）及云元数据地址（如 `169.254.0.0/16`）；批处理请求强制 `redirect: 'manual'` 拒绝 3xx 重定向；`api-key` 仅驻留 Daemon 服务端，接口仅向前端暴露 `hasMaiApiKey` 与来源标记。
 
 ### 2.2 双擎协同链路（`MAI-Transcribe-2-Streaming` + `MAI-Transcribe-2.5`）
 
-由于 `MAI-Transcribe-2.5` 当前仅提供高速文件/分片接口（尚未开放 Streaming 部署），`roso` 组合两代模型实现「毫秒级实时看 + 高精度说话人区分与热词校准」：
+由于 `MAI-Transcribe-2.5` 当前仅提供高速文件/分片接口（尚未开放 Streaming 部署），`roso` 经 Larky Gateway 组合两代模型实现「毫秒级实时看 + 高精度说话人区分与热词校准」：
 
 1. **实时流式引擎（`MAI-Transcribe-2-Streaming`）**：
-   - 连接 `wss://<maiHost>/mai/v1/realtime?intent=transcription`（Header：`Authorization: Bearer <token>`），为 `mic` 与 `remote` 分别建流。
+   - 连接 `${maiBaseUrl -> wss/ws}/mai/v1/realtime?intent=transcription`（Header：`api-key: <apiKey>`），为 `mic` 与 `remote` 分别建流。
    - `onopen` 发送 `session.update`（`type: 'transcription'`，`format: { type: 'audio/pcm', rate: 16000 }`，`transcription: { model: streamingDeployment }`，`turn_detection: null`），收到 `session.updated` 后持续推送 `input_audio_buffer.append`，由本地 VAD 静音检测触发 `input_audio_buffer.commit`（静默忽略 `input_audio_buffer_commit_empty`）。
    - 实时消费 `*.intermediate` / `*.delta`（草稿流动）与 `*.completed`（句末初稿），第一时间驱动前端展示、按需翻译与周期 Workspace 演进。
 2. **高精校准与多人分离引擎（`MAI-Transcribe-2.5` Fast Transcription）**：
-   - 调用同一域名 `POST https://<maiHost>/speechtotext/transcriptions:transcribe?api-version=2025-10-15`（Header：`Authorization: Bearer <token>`，无需单独创建模型 deployment），在阶段检查点或会后收口时上传 `audio/remote.wav`（及 `mic.wav`）精修定稿。
+   - 调用 `${maiBaseUrl}/speechtotext/transcriptions:transcribe?api-version=2025-10-15`（POST `multipart/form-data`，Header：`api-key: <apiKey>`，`redirect: 'manual'`），在阶段检查点或会后收口时上传 `audio/remote.wav`（及 `mic.wav`）精修定稿。
    - **实测验证通过的 `definition` 参数契约与硬性避坑约束**：
 
      ```json

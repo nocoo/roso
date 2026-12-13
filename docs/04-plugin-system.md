@@ -6,7 +6,7 @@
 
 ## 1. 设计目标：多语言、跨会议的本地智能基座
 
-`roso` 内核专注做好三件事：**可靠采集与存储会议数据（SQLite + 音频/Markdown 目录）**、**统一管理模型路由（默认 Magpie `group/workflow` + Foundry `MAI-Transcribe-2.5`）**、**提供一致的 `@nocoo/basalt` 阅读与审阅界面**。
+`roso` 内核专注做好三件事：**可靠采集与存储会议数据（SQLite + 音频/Markdown 目录）**、**统一管理模型路由（默认 Magpie `group/workflow` + Gemini / Larky Gateway `MAI-Transcribe-2.5`）**、**提供一致的 `@nocoo/basalt` 阅读与审阅界面**。
 
 在此基座之上，任何语言编写的插件都能轻松接入：
 

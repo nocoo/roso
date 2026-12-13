@@ -1,6 +1,6 @@
 # 01 · Rosō 总体架构与领域设计
 
-> 本文档定义 `roso` 的产品定位、系统总体拓扑、MVVM 分层架构、模型无关抽象与默认接入（Magpie + Azure AI Foundry MAI）、SQLite 与用户目录协同存储模型、只读划选批注交互范式及全生命周期流程。配套细则见 [02-audio-and-ai-pipeline.md](./02-audio-and-ai-pipeline.md)、[03-quality-and-self-eval.md](./03-quality-and-self-eval.md) 与 [04-plugin-system.md](./04-plugin-system.md)。
+> 本文档定义 `roso` 的产品定位、系统总体拓扑、MVVM 分层架构、模型无关抽象与默认接入（Magpie + Gemini / Larky Gateway MAI）、SQLite 与用户目录协同存储模型、只读划选批注交互范式及全生命周期流程。配套细则见 [02-audio-and-ai-pipeline.md](./02-audio-and-ai-pipeline.md)、[03-quality-and-self-eval.md](./03-quality-and-self-eval.md) 与 [04-plugin-system.md](./04-plugin-system.md)。
 
 ---
 
@@ -13,7 +13,7 @@
 1. **非侵入式全局收音**：不与 Zoom、Teams、飞书、腾讯会议、微信语音等任何会议软件耦合；由 `apps/macos` 直接抓取全局系统音频与默认麦克风双轨声音（自动适配耳机/外接麦热插拔）。
 2. **本地网页运行，Daemon 后台托管**：采用「macOS 音频助手 + 本地 Node/SQLite Daemon + 本地浏览器 Web UI」三层架构；录制与转录生命周期由 Daemon 托管，刷新或误关网页不断录，重开即接回现场。
 3. **阅读为主，划选批注驱动 AI 修改**：用户在会中与会后无需手动编辑排版或改源码；**界面以清晰阅读为主，用户只需选中任意文字或块写一句短批注（Note），由 AI 助手精准执行修订**，彻底消除人机并发写冲突。
-4. **模型接口抽象，开箱对接无密钥 MAI 双擎与 Magpie**：通过 `SttProvider` 与 `LlmProvider` 解耦模型厂商；默认内置 **Azure AI Foundry 纯 Entra ID（`az` 无 Secret）认证的双擎转录（`MAI-Transcribe-2-Streaming` 实时流 + `MAI-Transcribe-2.5` 高精快转校准）** 与 **Magpie `group/workflow`** 大模型，配置通过 **Web 设置页可视化管理**（`.env` 仅提供初始默认值）。
+4. **模型接口抽象，开箱对接双擎转录与 Magpie**：通过 `SttProvider` 与 `LlmProvider` 解耦模型厂商；内置 Gemini Transcribe 与经 **Larky Gateway 鉴权转发的双擎 MAI 转录（`MAI-Transcribe-2-Streaming` 实时流 + `MAI-Transcribe-2.5` 高精快转校准）** 及 **Magpie `group/workflow`** 大模型，配置通过 **Web 设置页可视化管理**（`.env` 与 `~/.config/larky/keys/roso.env` 提供初始回退值）。
 5. **SQLite 结构化存储 + 用户目录文件落盘**：用 SQLite 统一管理应用设置、会议结构化状态与全文检索；同时将原始音频（`.wav`）、Markdown 文档（`.md`）与插件产物（`artifacts/`）持久化在用户指定文件夹中。
 6. **天然插件化基座**：贯穿会前、会中、会后与跨会议全局作用域的标准化数据流，原生支持 Node 与多语言（`stdio` JSON-RPC）插件扩展及声明式界面结果展示。
 7. **MVVM 严格分离与自举完善**：前端逻辑与视图彻底解耦，内置测试会议生成与音频回放评测闭环。
@@ -96,15 +96,15 @@ flowchart LR
 
 接口层保持完全厂商无关（`apps/web/src/server/providers.ts`），同时在首版内置与 `mico` 对齐的高质量默认实现。**所有配置均可在 Web 设置页修改并持久化到 SQLite，环境变量 `.env` 仅作为首次未配置时的默认值种子（优先级：`SQLite 用户保存设置 > 环境变量 > 代码内置默认值`）**。
 
-### 4.1 `SttProvider` 与默认 Azure AI Foundry 无密钥双擎（`2-Streaming` + `2.5`）
+### 4.1 `SttProvider` 与 Larky Gateway MAI 双擎（`2-Streaming` + `2.5`）
 
 - **抽象契约**：支持流式 PCM16 会话（`createStreamSession`）、高速文件/分片精修（`transcribeFile`）及能力声明（`supportsStreaming`、`supportsDiarization`、`supportsHotwords`）。
-- **无 Secret 认证（纯 Entra ID / `az`）**：
-  - 遵循企业 `disableLocalAuth: true` 规范，**不存储、不使用任何 Foundry API Key**。
-  - Daemon 服务端通过 `@azure/identity`（本机默认 `AzureCliCredential` **显式绑定配置的 `tenantId`**，避免全局默认 `az account` 切换干扰）动态获取并缓存 Bearer Token，统一使用实测验证通过的 **`https://ai.azure.com/.default`** Scope（账号需具备资源级 `Cognitive Services User` 角色）。
+- **Larky Gateway 统一鉴权与凭证加载**：
+  - 所有 Azure MAI 流量全部经 **Larky Gateway** 转发（客户端仅持 `api-key: lky_...`，由 Larky 服务端负责云端 Managed Identity 身份换签，本机无需安装或登录 `az` CLI）。
+  - 凭证解析优先级：`~/.roso/app.sqlite`（Web 设置页自定义保存） → 环境变量（`LARKY_MAI_BASE_URL` / `LARKY_API_KEY`） → 本机配置文件 `~/.config/larky/keys/roso.env`（`0600` 权限，位于仓库外）。
 - **双擎协同（应对 `MAI-Transcribe-2.5` 暂无 Streaming 的最优解）**：
-  1. **会中实时层（`MAI-Transcribe-2-Streaming`）**：Daemon 服务端直连 `wss://<maiHost>/mai/v1/realtime?intent=transcription`（`maiHost` 为 `<resource>.services.ai.azure.com`），输出 `<300ms` 级实时草稿与初稿，驱动会中实时阅读与周期 Workspace 更新。
-  2. **分段/会后高精校准层（`MAI-Transcribe-2.5` Fast Transcription）**：调用同一 Host 上的 `POST https://<maiHost>/speechtotext/transcriptions:transcribe?api-version=2025-10-15`（无需额外建 deployment），利用其 1 小时音频 < 6 秒的吞吐，注入个人 `glossary.md`（最高 10,000 热词）对已落盘音频做中英混说纠偏与**远端多说话人精准区分（Diarization）**。
+  1. **会中实时层（`MAI-Transcribe-2-Streaming`）**：Daemon 服务端连接 `wss://<larkyHost>/mai/mai/v1/realtime?intent=transcription`（Header：`api-key: <apiKey>`），输出 `<300ms` 级实时草稿与初稿，驱动会中实时阅读与周期 Workspace 更新。
+  2. **分段/会后高精校准层（`MAI-Transcribe-2.5` Fast Transcription）**：调用同一网关前缀下的 `POST https://<larkyHost>/mai/speechtotext/transcriptions:transcribe?api-version=2025-10-15`（Header：`api-key: <apiKey>`，强制 `redirect: 'manual'`），利用其 1 小时音频 < 6 秒的吞吐，注入个人 `glossary.md`（最高 10,000 热词）对已落盘音频做中英混说纠偏与**远端多说话人精准区分（Diarization）**。
   - 待未来 `MAI-Transcribe-2.5-Streaming` 上线，直接在 Web 设置页修改 `streamingDeployment` 即可无缝切换。
 
 ### 4.2 `LlmProvider` 与默认 Magpie `group/workflow`
@@ -125,7 +125,7 @@ flowchart LR
 
 存放**机器级设置与敏感凭据**（不放进用户可同步/分享的会议目录，彻底杜绝网盘或 Git 同步泄露 API Key）：
 
-- `settings` 表：当前激活的 `workspaceRootDir`、主 LLM 配置（`llm`：`baseUrl`、`model`、`reasoningEffort`、本机网关令牌）、独立翻译 LLM 配置（`translationLlm`：默认本机 Magpie `group/coding` + `reasoningEffort: low`）、STT 无密钥配置（`provider`、`maiHost`、`azureTenantId`、`streamingDeployment`、`fastModel`）、默认翻译策略（默认 `enabled = false`）、已启用插件开关。
+- `settings` 表：当前激活的 `workspaceRootDir`、主 LLM 配置（`llm`：`baseUrl`、`model`、`reasoningEffort`、本机网关令牌）、独立翻译 LLM 配置（`translationLlm`：默认本机 Magpie `group/coding` + `reasoningEffort: low`）、STT 配置（`provider`、Gemini 端点/Key/模型、Larky Gateway `maiBaseUrl` / `maiApiKey` / `maiStreamingDeployment` / `maiFastModel`）、默认翻译策略（默认 `enabled = false`）、已启用插件开关。
 - Web UI 通过 `GET / PUT /api/settings` 读写配置；接口向前端返回脱敏视图（仅返回 `hasApiKey: true/false`，不回传明文密钥），支持一键「测试连接（Test Connection）」。
 
 ### 5.2 用户工作区目录（`<UserWorkspaceRoot>/`）
@@ -205,6 +205,6 @@ flowchart LR
 
 | 阶段                     | v1 首期范围（重点围绕会中与基座闭环）                                                                                                                                                                                                                                                                                                      | Phase 2+ 演进方向                                                                                    |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
-| **会前<br>Pre-meeting**  | • Web 设置页配置工作区目录、Magpie `group/workflow` 与 Foundry `MAI-Transcribe-2.5`<br>• 零摩擦一键开会、选择场景模板、关联前序会议（`parentMeetingId`）<br>• 填写议程/背景至 `context.md`、配置热词表与翻译开关（默认关）<br>• 双轨 / 纯麦模式切换与 Helper 连通性检查                                                                    | • 日历同步插件（`pre:prepare` 自动拉取议程）<br>• 历史关联会议自动前情简报插件                       |
+| **会前<br>Pre-meeting**  | • Web 设置页配置工作区目录、Magpie `group/workflow` 与 Gemini / Larky Gateway `MAI-Transcribe-2.5`<br>• 零摩擦一键开会、选择场景模板、关联前序会议（`parentMeetingId`）<br>• 填写议程/背景至 `context.md`、配置热词表与翻译开关（默认关）<br>• 双轨 / 纯麦模式切换与 Helper 连通性检查                                                     | • 日历同步插件（`pre:prepare` 自动拉取议程）<br>• 历史关联会议自动前情简报插件                       |
 | **会中<br>In-meeting**   | • Daemon 后台常驻录制与 MAI 流式转录（关网页不断录，支持暂停/继续，支持耳机热插拔）<br>• 物理分轨 + 按 STT 能力显示说话人；按需开启自动翻译与目标语言<br>• AI 周期性通过 Tool Call 增改 **Live Workspace 时间线**（文字、列表、Mermaid、线框图）<br>• **用户划选文字/块写 Note 驱动 AI 定向修订**<br>• 会中 Copilot 随时问答与人工重点星标 | • 议程进度追踪与偏题提示插件<br>• 桌面极简悬浮状态窗<br>• 本地离线 STT 模型扩展适配                  |
 | **会后<br>Post-meeting** | • 停录封存音频并自动生成终版 `notes.md`（续聊可一键新建关联会议）<br>• 音文同步点击回听；继续支持**划选写 Note 让 AI 修订纪要或重整结构**，修正术语一键沉淀至 `glossary.md`<br>• 基于 `roso.sqlite` FTS5 的跨会议检索<br>• **插件化基座运行**（支持单会与跨会议多语言插件，如生成 PPTX 并在界面预览结果）                                  | • 跨会议全局 RAG 深度问答<br>• 远端独立声纹聚类<br>• 丰富官方插件生态（PPTX、周报、飞书/Notion/MCP） |

@@ -12,7 +12,7 @@
 - **非侵入常驻收音**：不接入任何会议软件内部 API，由 `apps/macos` 全局采集系统音频与麦克风双轨声音（支持默认输入设备热插拔与 `16 kHz` 重采样）；录制由 Daemon 后台托管，关掉网页也不中断。
 - **双 SQLite 存储 + 用户目录落盘**：Web 设置页可视化管理配置并存入 `~/.roso/app.sqlite`（`0600` 权限，`.env` 仅作初始默认值）；会议状态与 FTS5 全文检索索引存入 `<Workspace>/.roso/roso.sqlite`，同时将音频（`audio/mic.wav`、`audio/remote.wav`）、Markdown（`context.md`、`transcript.md`、`workspace.md`、`notes.md`）与插件产物落盘在用户文件夹。
 - **只读阅读 + 划选写 Note 驱动 AI 修改**：用户开会与复盘专注阅读，选中任意文字或点击块右上角批注按钮写一句短 Note，即可高优插队指挥 AI 助手通过 Tool Call 精准修订时间线结构、图表、线框图或修正热词。
-- **无密钥双擎转录与多语言跨会议插件**：通过 Entra ID（`az` Bearer Token，零 API Key）接入 Azure AI Foundry `MAI-Transcribe-2-Streaming`（会中实时流）与 `MAI-Transcribe-2.5`（会后多说话人校准），搭配本机 Magpie `group/workflow`；支持 Node ESM 与多语言 `stdio` JSON-RPC 2.0 插件在单场或跨多场会议上扩展功能（内置零依赖 Python `.pptx` 演示文稿生成器与跨会周报插件）。
+- **双擎转录与多语言跨会议插件**：支持 Gemini Transcribe 与经 Larky Gateway 鉴权转发的 Azure `MAI-Transcribe-2-Streaming`（会中实时流）+ `MAI-Transcribe-2.5`（会后多说话人校准），搭配本机 Magpie `group/workflow`；支持 Node ESM 与多语言 `stdio` JSON-RPC 2.0 插件在单场或跨多场会议上扩展功能（内置零依赖 Python `.pptx` 演示文稿生成器与跨会周报插件）。
 
 ## 功能
 
@@ -40,7 +40,7 @@ pnpm run roso -- meetings list
 
 ## 开发
 
-需要 **Node.js >= 26**、**pnpm 12+** 与 **Go 1.27+**（macOS 原生音频采集另需 Swift 6 / macOS 15+）。初始环境变量种子见 `.env.example`（日常配置通过 Web 设置页完成，不提交真实凭证或租户域名）：
+需要 **Node.js >= 26**、**pnpm 12+** 与 **Go 1.27+**（macOS 原生音频采集另需 Swift 6 / macOS 15+）。初始环境变量种子见 `.env.example`（日常配置通过 Web 设置页完成，Larky MAI 凭证默认自动读取 `~/.config/larky/keys/roso.env`，不提交真实凭证或网关域名）：
 
 ```sh
 pnpm run check        # Biome 代码规范（0 warning）与 TypeScript 7 类型检查
@@ -64,7 +64,7 @@ pnpm run verify:replay -- --mock       # 端到端双轨音频回放自测（传
 ## 技术栈
 
 - **Web 与 Daemon（`apps/web`）**：TypeScript 7、Vite 8、React 19、`@nocoo/basalt`、Tailwind CSS v4、Node.js 26 原生 `node:sqlite`（FTS5）、`zod`、`ws`
-- **默认接入模型**：Azure AI Foundry 无密钥双擎（`MAI-Transcribe-2-Streaming` 实时流 + `MAI-Transcribe-2.5` 高精快转与说话人分离，经 Entra ID / `az` 认证）、Magpie `group/workflow`（LLM）
+- **默认接入模型**：Gemini Transcribe / Larky Gateway MAI 双擎（`MAI-Transcribe-2-Streaming` 实时流 + `MAI-Transcribe-2.5` 高精快转与说话人分离）、Magpie `group/workflow`（LLM）
 - **macOS 音频助手（`apps/macos`）**：Go 1.27（纯标准库 RFC 6455 WebSocket 桥接与重采样）+ Swift 6 `ScreenCaptureKit` & `CoreAudio`
 - **内置插件与工程质量**：Python 3 标准库 OOXML `.pptx` 插件、Node ESM 周报插件、Biome、Playwright、System1 `base-ci` 12 槽位
 

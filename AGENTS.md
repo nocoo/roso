@@ -15,11 +15,11 @@ Docs: [README](README.md) · [Architecture](docs/01-architecture.md) · [Audio &
 - Keep `apps/macos` (Go + Swift `ScreenCaptureKit`/`CoreAudio`) and `apps/web` (`@roso/web`) independent; share contracts via loopback HTTP/WS only.
 - Persist Web settings/keys in `~/.roso/app.sqlite` (`0600`; `.env` is seed fallback) and meeting data in `<Workspace>/.roso/roso.sqlite` + `.md`/`audio/`.
 - Keep workspace UI read-first (AI single-writer): users submit text/block notes for AI tool-call revisions rather than editing raw Markdown concurrently.
-- Keep STT/LLM in `apps/web/src/server/providers.ts` (Entra/`az` zero-secret MAI `2-streaming`/`2.5`, Magpie `group/workflow`); default translation off.
+- Keep STT/LLM in `apps/web/src/server/providers.ts` (Gemini Transcribe, Larky Gateway MAI `2-streaming`/`2.5`, Magpie `group/workflow`); default translation off.
 - Never touch `~/.roso/app.sqlite`, daily vaults, or daily ports in tests; Node uses `mkdtempSync` + port `0`, Playwright uses `:27068+` (`ROSO_AI_MOCK=1`).
 - Keep `pnpm-lock.yaml` free of mirror `tarball:` URLs (`rg -c 'tarball:' pnpm-lock.yaml` = `0`) and CI `PNPM_VERSION` on pure-JS `11.x` (`--ignore-scripts`).
 - Follow `system1-design-basalt` (`>= 3.5.1`) for web UI chrome, matte surfaces, and `@nocoo/basalt/icons`; avoid custom raw controls or hand-written colors.
-- Keep API keys, Azure resource hostnames, tenant GUIDs, and personal audio out of Git.
+- Keep API keys (`lky_...`, Gemini, Magpie), Larky gateway hostnames, and personal audio out of Git; local Larky credentials live in `~/.config/larky/keys/roso.env` (`0600`).
 
 ## Quality Exceptions
 
