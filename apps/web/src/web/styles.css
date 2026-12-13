@@ -1543,21 +1543,10 @@ body::before {
 	}
 }
 
-/* Domain-specific motion: streaming transcript reveal, audio level bars, AI revision flash */
-
-.roso-stream-chunk {
-	display: inline;
-	animation: roso-chunk-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.roso-stream-chunk-live {
-	animation-name: roso-chunk-live-in;
-	animation-duration: 320ms;
-}
+/* Domain-specific motion: audio level bars, AI revision flash */
 
 .roso-stream-hypothesis {
 	opacity: 0.78;
-	transition: opacity var(--basalt-motion-fast) var(--basalt-motion-ease);
 }
 
 .roso-caret {
@@ -1660,32 +1649,6 @@ body::before {
 	}
 }
 
-@keyframes roso-chunk-in {
-	from {
-		opacity: 0;
-		filter: blur(1px);
-	}
-	to {
-		opacity: 1;
-		filter: blur(0);
-	}
-}
-
-@keyframes roso-chunk-live-in {
-	from {
-		opacity: 0;
-		color: hsl(var(--basalt-primary));
-		text-shadow: 0 0 8px hsl(var(--basalt-primary) / 0.42);
-		filter: blur(1.5px);
-	}
-	to {
-		opacity: 1;
-		color: inherit;
-		text-shadow: none;
-		filter: blur(0);
-	}
-}
-
 @keyframes roso-turn-settle {
 	from {
 		opacity: 0.75;
@@ -1738,8 +1701,6 @@ body::before {
 	.roso-monitor-dock::after,
 	.roso-hud-wave.is-active > i,
 	.roso-hud-node.is-busy::before,
-	.roso-stream-chunk,
-	.roso-stream-chunk-live,
 	.roso-just-committed,
 	.roso-flash,
 	.roso-caret,

@@ -753,6 +753,37 @@ export function stripGraduatedPrefix(
 	return dedupeHypothesis(prefix, cleaned).trim()
 }
 
+export function trimConsumedHypothesis(
+	committed: string,
+	delta: string,
+	hypothesis: string,
+): string {
+	const hyp = hypothesis.trim()
+	if (!hyp) return ''
+
+	const exactTrimmed = dedupeHypothesis(committed, hyp).trim()
+	if (exactTrimmed.length < hyp.length) {
+		return exactTrimmed
+	}
+
+	const deltaUnits = toCanonicalUnits(delta)
+	if (deltaUnits.length === 0) {
+		return hyp.replace(TRAILING_PUNCT_RE, '').trim() || hyp
+	}
+
+	const committedTail = committed.slice(-80)
+	const canonicalTrimmed = stripGraduatedPrefix(committedTail, hyp, 1).trim()
+	if (canonicalTrimmed.length < hyp.length) {
+		return canonicalTrimmed
+	}
+
+	const hypUnits = toCanonicalUnits(hyp)
+	if (deltaUnits.length >= hypUnits.length) {
+		return ''
+	}
+	return hyp
+}
+
 export class SilenceSegmenter {
 	private silentSamples = 0
 	private speechSamples = 0
@@ -841,6 +872,7 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 	let flushTimer: ReturnType<typeof setTimeout> | null = null
 	let closed = false
 	let speakerLabel = opts.track === 'mic' ? '我' : '远端'
+	let lastInterimSignature = ''
 
 	const resetCandidateTracking = () => {
 		periodCandidateHead = ''
@@ -860,6 +892,9 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 			committedText && fullText.startsWith(committedText)
 				? fullText.slice(committedText.length)
 				: hypothesisText
+		const sig = `${speakerLabel}\0${committedText}\0${displayHypothesis}`
+		if (sig === lastInterimSignature) return
+		lastInterimSignature = sig
 		const startMs = paragraphStartMs ?? speechStartMs ?? latestTimestampMs
 		const endMs = Math.max(startMs, lastSpeechEndMs > 0 ? lastSpeechEndMs : latestTimestampMs)
 		opts.onEvent({
@@ -905,6 +940,7 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 
 		committedText = remainingCommitted
 		hypothesisText = remainingHypothesis
+		lastInterimSignature = ''
 		resetCandidateTracking()
 		const cleanConsumedHyp = normalizeCjkSpacing(consumedHypothesisText).trim()
 		if (cleanConsumedHyp) {
@@ -1119,6 +1155,7 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		}
 		committedText = ''
 		hypothesisText = ''
+		lastInterimSignature = ''
 		resetCandidateTracking()
 		paragraphStartMs = null
 		speechStartMs = null
@@ -1189,6 +1226,9 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 				hypothesisText = deduped
 				emitInterim()
 				evaluateSegmentation(latestTimestampMs)
+			} else if (afterPrefix && committedText && hypothesisText) {
+				hypothesisText = ''
+				emitInterim()
 			}
 		},
 		onDelta(rawDelta: string) {
@@ -1201,8 +1241,7 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 			if (paragraphStartMs === null) paragraphStartMs = speechStartMs ?? latestTimestampMs
 			committedText = joinTranscriptSegment(committedText, deduped)
 			if (hypothesisText) {
-				const trimmed = dedupeHypothesis(committedText, hypothesisText)
-				hypothesisText = trimmed.length < hypothesisText.length ? trimmed : ''
+				hypothesisText = trimConsumedHypothesis(committedText, deduped, hypothesisText)
 			}
 			emitInterim()
 			evaluateSegmentation(latestTimestampMs)
@@ -1244,6 +1283,7 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 			}
 			committedText = ''
 			hypothesisText = ''
+			lastInterimSignature = ''
 			resetCandidateTracking()
 			paragraphStartMs = null
 			speechStartMs = null
@@ -1541,14 +1581,14 @@ export class GeminiSttProvider implements SttProvider {
 					| undefined
 				if (!serverContent) return
 
-				const rawInterim = serverContent.interimInputTranscription?.text?.trim()
-				if (rawInterim) {
-					tracker.onHypothesis(rawInterim)
-				}
-
 				const rawFinal = serverContent.inputTranscription?.text?.trim()
 				if (rawFinal) {
 					tracker.onCommitted(rawFinal)
+				}
+
+				const rawInterim = serverContent.interimInputTranscription?.text?.trim()
+				if (rawInterim) {
+					tracker.onHypothesis(rawInterim)
 				}
 			})
 		})

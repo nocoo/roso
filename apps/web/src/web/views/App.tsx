@@ -637,8 +637,6 @@ export function App() {
 								<LiveView
 									meeting={vm.state.activeDetail}
 									interimByTrack={vm.state.interimByTrack}
-									interimChunksByTrack={vm.state.interimChunksByTrack}
-									interimHypothesisChunksByTrack={vm.state.interimHypothesisChunksByTrack}
 									recentCommittedTurnIds={vm.state.recentCommittedTurnIds}
 									audioLevels={vm.state.audioLevels}
 									aiStatus={vm.state.aiStatus}

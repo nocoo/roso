@@ -107,7 +107,6 @@ import {
 	type LiveStageModelChip,
 	type LiveStageModelsSummary,
 	type MeetingTimelineModel,
-	type StreamChunk,
 } from '../viewmodels/sessionState.ts'
 
 interface CopilotMessage {
@@ -151,8 +150,6 @@ const QUICK_PROMPTS_EN = [
 export function LiveView({
 	meeting,
 	interimByTrack,
-	interimChunksByTrack,
-	interimHypothesisChunksByTrack = {},
 	recentCommittedTurnIds,
 	audioLevels,
 	aiStatus,
@@ -181,8 +178,6 @@ export function LiveView({
 }: {
 	meeting: MeetingDetail | null
 	interimByTrack: Partial<Record<'mic' | 'remote', TranscriptTurn>>
-	interimChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
-	interimHypothesisChunksByTrack?: Partial<Record<'mic' | 'remote', StreamChunk[]>>
 	recentCommittedTurnIds: string[]
 	audioLevels: { mic: number; remote: number }
 	aiStatus: {
@@ -653,8 +648,6 @@ export function LiveView({
 				latestCommittedTurn={latestCommittedTurn}
 				turns={meeting.turns}
 				entities={workspaceEntities}
-				interimChunksByTrack={interimChunksByTrack}
-				interimHypothesisChunksByTrack={interimHypothesisChunksByTrack}
 				speakerOrderMap={speakerOrderMap}
 				mode={meeting.mode}
 				liveSec={liveSec}
@@ -1382,8 +1375,6 @@ const STAGE_IDLE_GRACE_MS = 6000
 interface StageHoldSnapshot {
 	meetingId: string
 	turns: TranscriptTurn[]
-	chunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
-	hypothesisChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
 }
 
 function LiveCaptionStage({
@@ -1392,8 +1383,6 @@ function LiveCaptionStage({
 	latestCommittedTurn,
 	turns,
 	entities,
-	interimChunksByTrack,
-	interimHypothesisChunksByTrack,
 	speakerOrderMap,
 	mode,
 	liveSec,
@@ -1416,8 +1405,6 @@ function LiveCaptionStage({
 	latestCommittedTurn: TranscriptTurn | null
 	turns: readonly TranscriptTurn[]
 	entities: readonly WorkspaceEntity[]
-	interimChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
-	interimHypothesisChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
 	speakerOrderMap: ReadonlyMap<string, number>
 	mode: RecordingMode
 	liveSec: number
@@ -1450,12 +1437,6 @@ function LiveCaptionStage({
 	const hasLiveInterim = !paused && interimTurns.length > 0
 	const activeHeld = !paused && held && held.meetingId === meetingId ? held : null
 	const displayTurns = hasLiveInterim ? interimTurns : (activeHeld?.turns ?? [])
-	const displayChunksByTrack = hasLiveInterim
-		? interimChunksByTrack
-		: (activeHeld?.chunksByTrack ?? {})
-	const displayHypothesisChunksByTrack = hasLiveInterim
-		? interimHypothesisChunksByTrack
-		: (activeHeld?.hypothesisChunksByTrack ?? {})
 	const lingering = !hasLiveInterim && displayTurns.length > 0
 	const streaming = hasLiveInterim
 	const primaryInterim = hasLiveInterim ? (interimTurns[interimTurns.length - 1] ?? null) : null
@@ -1480,11 +1461,9 @@ function LiveCaptionStage({
 			setHeld({
 				meetingId,
 				turns: interimTurns,
-				chunksByTrack: interimChunksByTrack,
-				hypothesisChunksByTrack: interimHypothesisChunksByTrack,
 			})
 		}
-	}, [paused, meetingId, interimTurns, interimChunksByTrack, interimHypothesisChunksByTrack])
+	}, [paused, meetingId, interimTurns])
 
 	useEffect(() => {
 		if (paused || interimTurns.length > 0 || !hasHeldForMeeting) return
@@ -1501,34 +1480,15 @@ function LiveCaptionStage({
 	}, [displayTurns])
 
 	const renderUtterance = (interim: TranscriptTurn) => {
-		const chunks = displayChunksByTrack[interim.track] ?? []
-		const hypothesisChunks = displayHypothesisChunksByTrack[interim.track] ?? []
+		const confirmed = interim.confirmedText !== undefined ? interim.confirmedText : interim.text
 		const hypothesis = interim.hypothesisText ?? ''
-		const hasSplit = chunks.length > 0 || hypothesisChunks.length > 0 || hypothesis.length > 0
+		if (!hypothesis) {
+			return <span>{interim.text}</span>
+		}
 		return (
 			<>
-				{hasSplit ? (
-					<>
-						{chunks.map((chunk) => (
-							<span key={chunk.id} className="roso-stream-chunk">
-								{chunk.text}
-							</span>
-						))}
-						{hypothesisChunks.length > 0 ? (
-							<span className="roso-stream-hypothesis">
-								{hypothesisChunks.map((chunk) => (
-									<span key={chunk.id} className="roso-stream-chunk roso-stream-chunk-live">
-										{chunk.text}
-									</span>
-								))}
-							</span>
-						) : hypothesis ? (
-							<span className="roso-stream-hypothesis">{hypothesis}</span>
-						) : null}
-					</>
-				) : (
-					<span className="roso-stream-chunk">{interim.text}</span>
-				)}
+				{confirmed ? <span>{confirmed}</span> : null}
+				<span className="roso-stream-hypothesis">{hypothesis}</span>
 			</>
 		)
 	}

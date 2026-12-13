@@ -23,52 +23,6 @@ import type {
 
 export type AppViewTab = 'meetings' | 'live' | 'review' | 'tags' | 'settings'
 
-export interface StreamChunk {
-	id: number
-	text: string
-}
-
-export function reconcileStreamChunks(
-	prevChunks: readonly StreamChunk[],
-	nextText: string,
-	nextId: () => number,
-): StreamChunk[] {
-	if (!nextText) return []
-	const prevText = prevChunks.map((c) => c.text).join('')
-	if (prevText === nextText) return [...prevChunks]
-	if (nextText.startsWith(prevText)) {
-		const added = nextText.slice(prevText.length)
-		return [...prevChunks, { id: nextId(), text: added }]
-	}
-
-	let lcp = 0
-	const maxLen = Math.min(prevText.length, nextText.length)
-	while (lcp < maxLen && prevText.charCodeAt(lcp) === nextText.charCodeAt(lcp)) {
-		lcp++
-	}
-
-	const kept: StreamChunk[] = []
-	let offset = 0
-	for (const chunk of prevChunks) {
-		const end = offset + chunk.text.length
-		if (end <= lcp) {
-			kept.push(chunk)
-		} else if (offset < lcp) {
-			kept.push({ id: chunk.id, text: chunk.text.slice(0, lcp - offset) })
-			break
-		} else {
-			break
-		}
-		offset = end
-	}
-
-	const suffix = nextText.slice(lcp)
-	if (suffix) {
-		kept.push({ id: nextId(), text: suffix })
-	}
-	return kept
-}
-
 export interface IdleWarningState {
 	meetingId: string
 	idleSec: number
@@ -82,9 +36,6 @@ export interface MeetingSessionState {
 	activeMeetingId: string | null
 	activeDetail: MeetingDetail | null
 	interimByTrack: Partial<Record<'mic' | 'remote', TranscriptTurn>>
-	interimChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
-	interimHypothesisChunksByTrack: Partial<Record<'mic' | 'remote', StreamChunk[]>>
-	chunkSeq: number
 	recentCommittedTurnIds: string[]
 	audioLevels: { mic: number; remote: number }
 	aiStatus: {
@@ -117,9 +68,6 @@ export function createInitialSessionState(): MeetingSessionState {
 		activeMeetingId: null,
 		activeDetail: null,
 		interimByTrack: {},
-		interimChunksByTrack: {},
-		interimHypothesisChunksByTrack: {},
-		chunkSeq: 0,
 		recentCommittedTurnIds: [],
 		audioLevels: { mic: 0, remote: 0 },
 		aiStatus: {
@@ -211,8 +159,6 @@ export function hydrateMeetingDetail(
 		activeDetail: resolvedDetail,
 		idleWarning: keepIdleWarning,
 		interimByTrack: sameMeeting ? state.interimByTrack : {},
-		interimChunksByTrack: sameMeeting ? state.interimChunksByTrack : {},
-		interimHypothesisChunksByTrack: sameMeeting ? state.interimHypothesisChunksByTrack : {},
 		recentCommittedTurnIds: sameMeeting ? state.recentCommittedTurnIds : [],
 	}
 }
@@ -225,44 +171,30 @@ export function applyTranscriptTurn(
 	if (state.activeDetail?.id !== meetingId) return state
 
 	if (!turn.final) {
-		let seq = state.chunkSeq
-		const confirmedSource = turn.confirmedText !== undefined ? turn.confirmedText : turn.text
-		const hypothesisSource = turn.hypothesisText ?? ''
-		const prevChunks = state.interimChunksByTrack[turn.track] ?? []
-		const nextChunks = reconcileStreamChunks(prevChunks, confirmedSource, () => {
-			seq += 1
-			return seq
-		})
-		const prevHypChunks = state.interimHypothesisChunksByTrack[turn.track] ?? []
-		const nextHypChunks = reconcileStreamChunks(prevHypChunks, hypothesisSource, () => {
-			seq += 1
-			return seq
-		})
+		const prev = state.interimByTrack[turn.track]
+		const unchanged =
+			prev !== undefined &&
+			prev.text === turn.text &&
+			prev.confirmedText === turn.confirmedText &&
+			prev.hypothesisText === turn.hypothesisText &&
+			prev.speaker === turn.speaker
+		if (unchanged && state.idleWarning?.meetingId !== meetingId) {
+			return state
+		}
 		return {
 			...state,
-			chunkSeq: seq,
 			idleWarning: state.idleWarning?.meetingId === meetingId ? null : state.idleWarning,
-			interimByTrack: {
-				...state.interimByTrack,
-				[turn.track]: turn,
-			},
-			interimChunksByTrack: {
-				...state.interimChunksByTrack,
-				[turn.track]: nextChunks,
-			},
-			interimHypothesisChunksByTrack: {
-				...state.interimHypothesisChunksByTrack,
-				[turn.track]: nextHypChunks,
-			},
+			interimByTrack: unchanged
+				? state.interimByTrack
+				: {
+						...state.interimByTrack,
+						[turn.track]: turn,
+					},
 		}
 	}
 
 	const nextInterim = { ...state.interimByTrack }
 	delete nextInterim[turn.track]
-	const nextInterimChunks = { ...state.interimChunksByTrack }
-	delete nextInterimChunks[turn.track]
-	const nextInterimHypothesisChunks = { ...state.interimHypothesisChunksByTrack }
-	delete nextInterimHypothesisChunks[turn.track]
 
 	const turns = state.activeDetail.turns
 	const existingIdx = turns.findIndex((t) => t.id === turn.id)
@@ -277,8 +209,6 @@ export function applyTranscriptTurn(
 		...state,
 		idleWarning: state.idleWarning?.meetingId === meetingId ? null : state.idleWarning,
 		interimByTrack: nextInterim,
-		interimChunksByTrack: nextInterimChunks,
-		interimHypothesisChunksByTrack: nextInterimHypothesisChunks,
 		recentCommittedTurnIds: nextRecent,
 		activeDetail: {
 			...state.activeDetail,
@@ -403,8 +333,6 @@ export function reduceLiveWsEvent(
 				...(clearInterim
 					? {
 							interimByTrack: {},
-							interimChunksByTrack: {},
-							interimHypothesisChunksByTrack: {},
 						}
 					: {}),
 			}
@@ -429,8 +357,6 @@ export function reduceLiveWsEvent(
 				activeDetail: null,
 				idleWarning: state.idleWarning?.meetingId === event.meetingId ? null : state.idleWarning,
 				interimByTrack: {},
-				interimChunksByTrack: {},
-				interimHypothesisChunksByTrack: {},
 				recentCommittedTurnIds: [],
 				activeView:
 					state.activeView === 'live' || state.activeView === 'review'

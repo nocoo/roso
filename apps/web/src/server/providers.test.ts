@@ -31,6 +31,7 @@ import {
 	splitAtClauseBoundary,
 	splitAtSentenceBoundary,
 	stripGraduatedPrefix,
+	trimConsumedHypothesis,
 } from './providers.ts'
 
 class FakeGeminiWs extends EventEmitter {
@@ -149,6 +150,11 @@ describe('STT and LLM Providers', () => {
 		assert.equal(dedupeHypothesis('今天我们讨论', '讨论 release 进度'), ' release 进度')
 		assert.equal(dedupeHypothesis('abc', 'xyz'), 'xyz')
 		assert.equal(dedupeHypothesis('', 'xyz'), 'xyz')
+		assert.equal(trimConsumedHypothesis('今天，', '，', '我们来讨论这个方案'), '我们来讨论这个方案')
+		assert.equal(trimConsumedHypothesis('今天，', '今天，', '今天我们来讨论'), '我们来讨论')
+		assert.equal(trimConsumedHypothesis('在', '在', '再讨论一下方案细节'), '再讨论一下方案细节')
+		assert.equal(trimConsumedHypothesis('已经确认了整段话', '已经确认了整段话', '短尾'), '')
+		assert.equal(trimConsumedHypothesis('你好', '你好', ''), '')
 
 		assert.equal(joinTranscriptSegment('我们今天', '讨论架构'), '我们今天讨论架构')
 		assert.equal(joinTranscriptSegment('Hello', 'world'), 'Hello world')
@@ -1065,6 +1071,45 @@ describe('STT and LLM Providers', () => {
 				events.some((e) => e.type === 'interim' && e.text === 'Hello MAI!'),
 				true,
 			)
+
+			// Identical repeated intermediate does not emit redundant interim flicker
+			const countBeforeRepeat = events.length
+			activeWs.emit(
+				'message',
+				Buffer.from(
+					JSON.stringify({
+						type: 'conversation.item.input_audio_transcription.intermediate',
+						intermediate: 'Hello MAI!',
+					}),
+				),
+			)
+			assert.equal(events.length, countBeforeRepeat)
+
+			// Punctuation-only delta does not wipe an active unconfirmed hypothesis tail
+			activeWs.emit(
+				'message',
+				Buffer.from(
+					JSON.stringify({
+						type: 'conversation.item.input_audio_transcription.delta',
+						delta: ',',
+					}),
+				),
+			)
+			const afterPunct = events[events.length - 1]
+			assert.equal(afterPunct?.type, 'interim')
+			assert.ok(afterPunct?.hypothesisText?.includes('MAI!'))
+
+			// Intermediate absorbed by committed clears stale hypothesis cleanly
+			activeWs.emit(
+				'message',
+				Buffer.from(
+					JSON.stringify({
+						type: 'conversation.item.input_audio_transcription.intermediate',
+						intermediate: 'Hello,',
+					}),
+				),
+			)
+			assert.equal(events[events.length - 1]?.hypothesisText, '')
 
 			// Speaker switch forceSplit graduates confirmed text under old speaker and switches label
 			session.forceSplit?.({ reason: 'speaker_change', nextSpeakerLabel: '远端-2' })
