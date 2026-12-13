@@ -465,4 +465,52 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('seeds, validates, and persists Kiwy batch STT settings without altering streaming provider', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-kiwy-settings-'))
+		try {
+			const dbPath = join(dir, 'app.sqlite')
+			const def = defaultAppSettings({})
+			assert.equal(def.stt.batchProvider, 'auto')
+			assert.equal(def.stt.kiwyBaseUrl, 'http://127.0.0.1:37070/v1')
+			assert.equal(def.stt.kiwyModel, 'stt/default')
+
+			const envSeeded = defaultAppSettings({
+				ROSO_BATCH_STT_PROVIDER: 'kiwy',
+				KIWY_BASE_URL: 'http://127.0.0.1:37070/v1/',
+				KIWY_STT_MODEL: 'cohere-transcribe-2.0',
+			})
+			assert.equal(envSeeded.stt.batchProvider, 'kiwy')
+			assert.equal(envSeeded.stt.kiwyBaseUrl, 'http://127.0.0.1:37070/v1')
+			assert.equal(envSeeded.stt.kiwyModel, 'cohere-transcribe-2.0')
+
+			const store = new AppSettingsStore(dbPath, {}, null, null)
+			store.update({
+				stt: {
+					batchProvider: 'kiwy',
+					kiwyBaseUrl: 'http://127.0.0.1:37070/v1/',
+					kiwyModel: 'cohere-transcribe-2.0',
+				},
+			})
+			const pub = store.getPublic({ meetingCount: 0, turnCount: 0 })
+			assert.equal(pub.stt.provider, 'gemini')
+			assert.equal(pub.stt.batchProvider, 'kiwy')
+			assert.equal(pub.stt.kiwyBaseUrl, 'http://127.0.0.1:37070/v1')
+			assert.equal(pub.stt.kiwyModel, 'cohere-transcribe-2.0')
+			store.close()
+
+			const reopened = new AppSettingsStore(dbPath, {}, null, null)
+			assert.equal(reopened.get().stt.batchProvider, 'kiwy')
+			assert.equal(reopened.get().stt.kiwyModel, 'cohere-transcribe-2.0')
+			reopened.update({
+				stt: {
+					batchProvider: 'unknown' as unknown as 'auto',
+				},
+			})
+			assert.equal(reopened.get().stt.batchProvider, 'kiwy')
+			reopened.close()
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })

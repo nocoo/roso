@@ -9,6 +9,8 @@ export const DEFAULT_GEMINI_BATCH_MODEL = 'gemini-transcribe-1'
 export const GEMINI_BATCH_DIARIZATION_MAX_MS = 15 * 60 * 1000
 export const DEFAULT_MAI_STREAMING_DEPLOYMENT = 'mai-transcribe-2-streaming'
 export const DEFAULT_MAI_FAST_MODEL = 'MAI-Transcribe-2.5'
+export const DEFAULT_KIWY_BASE_URL = 'http://127.0.0.1:37070/v1'
+export const DEFAULT_KIWY_STT_MODEL = 'stt/default'
 export const DEFAULT_SEGMENTATION_MODEL = 'typesafe/jev-latest'
 
 const BLOCKED_GATEWAY_HOSTS = new Set(['0.0.0.0', 'metadata.google.internal', 'metadata.goog'])
@@ -2102,6 +2104,232 @@ export class LarkyMaiSttProvider implements SttProvider {
 				ok: false,
 				latencyMs: Math.round(performance.now() - t0),
 				message: err instanceof Error ? err.message : 'Larky MAI 连接失败',
+			}
+		}
+	}
+}
+
+export interface KiwyWordTiming {
+	word?: string
+	start?: number
+	end?: number
+}
+
+export function groupKiwyWords(
+	words: KiwyWordTiming[],
+	language?: string,
+): FastTranscribedPhrase[] {
+	const phrases: FastTranscribedPhrase[] = []
+	let currentStartMs = 0
+	let currentEndMs = 0
+	let currentTokens: string[] = []
+
+	const flush = () => {
+		const text = joinTranscriptWords(currentTokens)
+		if (text) {
+			phrases.push({
+				speaker: 0,
+				locale: language?.trim() || (CJK_CHAR_RE.test(text) ? 'zh' : 'en'),
+				offsetMs: currentStartMs,
+				durationMs: Math.max(0, currentEndMs - currentStartMs),
+				text,
+			})
+		}
+		currentTokens = []
+	}
+
+	for (const item of words) {
+		const token = (item.word ?? '').trim()
+		if (!token) continue
+		const startMs = Math.max(0, Math.round((item.start ?? 0) * 1000))
+		const endMs = Math.max(startMs, Math.round((item.end ?? 0) * 1000))
+		const gapMs = currentTokens.length > 0 && startMs > 0 ? startMs - currentEndMs : 0
+
+		if (currentTokens.length > 0 && gapMs > 1500) {
+			flush()
+		}
+		if (currentTokens.length === 0) {
+			currentStartMs = startMs
+		}
+		currentEndMs = Math.max(currentEndMs, endMs)
+		currentTokens.push(token)
+	}
+	flush()
+	return phrases
+}
+
+export interface KiwyBatchSttOptions {
+	baseUrl?: string
+	model?: string
+	caller?: string
+	timeoutMs?: number
+	fetchImpl?: typeof globalThis.fetch
+}
+
+interface KiwyErrorPayload {
+	error?: {
+		code?: string
+		message?: string
+		requiredMb?: number
+		availableMb?: number
+	}
+}
+
+function isConnectionRefusedError(err: unknown): boolean {
+	if (!(err instanceof Error)) return false
+	const cause = (err as Error & { cause?: { code?: string } }).cause
+	if (cause?.code === 'ECONNREFUSED') return true
+	return /ECONNREFUSED|fetch failed|Unable to connect/i.test(err.message)
+}
+
+export class KiwyBatchSttProvider {
+	readonly id = 'kiwy-batch-stt'
+	readonly capabilities: SttCapabilities = {
+		supportsStreaming: false,
+		supportsDiarization: false,
+		supportsHotwords: true,
+		supportedLanguages: ['zh', 'en', 'ja', 'ko', 'de', 'fr', 'es'],
+	}
+	private readonly baseUrl: string
+	private readonly model: string
+	private readonly caller: string
+	private readonly timeoutMs: number
+	private readonly fetchFn: typeof globalThis.fetch
+
+	constructor(options: KiwyBatchSttOptions = {}) {
+		this.baseUrl = (options.baseUrl?.trim() || DEFAULT_KIWY_BASE_URL).replace(/\/+$/, '')
+		this.model = options.model?.trim() || DEFAULT_KIWY_STT_MODEL
+		this.caller = options.caller?.trim() || 'roso'
+		this.timeoutMs = options.timeoutMs ?? 120_000
+		this.fetchFn = options.fetchImpl ?? globalThis.fetch
+	}
+
+	async transcribeFile(options: {
+		wavPath: string
+		hotwords?: string[]
+		language?: string
+	}): Promise<FastTranscribedPhrase[]> {
+		if (!isValidLarkyGatewayUrl(this.baseUrl)) {
+			throw new Error(`Invalid Kiwy gateway URL: ${this.baseUrl}`)
+		}
+		const wavBytes = readFileSync(options.wavPath)
+		const form = new FormData()
+		form.append('file', new Blob([wavBytes], { type: 'audio/wav' }), 'audio.wav')
+		form.append('model', this.model)
+		form.append('response_format', 'verbose_json')
+		form.append('timestamp_granularities[]', 'word')
+		if (options.language?.trim()) {
+			form.append('language', options.language.trim())
+		}
+		if (options.hotwords && options.hotwords.length > 0) {
+			form.append('prompt', options.hotwords.slice(0, 64).join(', '))
+		}
+
+		let res: Response
+		try {
+			res = await this.fetchFn(`${this.baseUrl}/audio/transcriptions`, {
+				method: 'POST',
+				headers: { 'X-Kiwy-Caller': this.caller },
+				signal: AbortSignal.timeout(this.timeoutMs),
+				body: form,
+			})
+		} catch (err) {
+			if (isConnectionRefusedError(err)) {
+				throw new Error(
+					`Kiwy gateway unreachable at ${this.baseUrl} (connection refused; ensure Kiwy daemon is running)`,
+				)
+			}
+			throw err instanceof Error ? err : new Error(`Kiwy STT request failed: ${String(err)}`)
+		}
+
+		if (!res.ok) {
+			const detail = await res.text()
+			if (res.status === 503) {
+				let parsed: KiwyErrorPayload | null = null
+				try {
+					parsed = JSON.parse(detail) as KiwyErrorPayload
+				} catch {
+					parsed = null
+				}
+				if (parsed?.error?.code === 'memory_budget_exceeded') {
+					const memHint =
+						typeof parsed.error.availableMb === 'number' &&
+						typeof parsed.error.requiredMb === 'number'
+							? ` (available ${parsed.error.availableMb} MB < required ${parsed.error.requiredMb} MB)`
+							: ''
+					throw new Error(
+						`Kiwy memory_budget_exceeded${memHint}: ${parsed.error.message || 'unload idle models in Kiwy or retry later'}`,
+					)
+				}
+			}
+			throw new Error(`Kiwy STT HTTP ${res.status}: ${detail.slice(0, 240)}`)
+		}
+
+		const payload = (await res.json()) as {
+			text?: string
+			language?: string
+			duration?: number
+			words?: KiwyWordTiming[]
+		}
+		if (Array.isArray(payload.words) && payload.words.length > 0) {
+			const grouped = groupKiwyWords(payload.words, payload.language)
+			if (grouped.length > 0) return grouped
+		}
+
+		const plain = (payload.text ?? '').trim()
+		if (!plain) return []
+		return [
+			{
+				speaker: 0,
+				locale: payload.language?.trim() || (CJK_CHAR_RE.test(plain) ? 'zh' : 'en'),
+				offsetMs: 0,
+				durationMs: Math.max(0, Math.round((payload.duration ?? 0) * 1000)),
+				text: plain,
+			},
+		]
+	}
+
+	async probeConnection(): Promise<{ ok: boolean; latencyMs: number; message: string }> {
+		const t0 = performance.now()
+		if (!isValidLarkyGatewayUrl(this.baseUrl)) {
+			return {
+				ok: false,
+				latencyMs: 0,
+				message: '请填写合法的 Kiwy Gateway URL（如 http://127.0.0.1:37070/v1）',
+			}
+		}
+		try {
+			const res = await this.fetchFn(`${this.baseUrl}/models`, {
+				headers: { 'X-Kiwy-Caller': this.caller },
+				signal: AbortSignal.timeout(5_000),
+			})
+			const latencyMs = Math.round(performance.now() - t0)
+			if (!res.ok) {
+				return {
+					ok: false,
+					latencyMs,
+					message: `Kiwy Gateway HTTP ${res.status}`,
+				}
+			}
+			const body = (await res.json().catch(() => ({}))) as {
+				data?: Array<{ id?: string; kiwy?: { task?: string } }>
+			}
+			const sttCount = (body.data ?? []).filter((m) => m.kiwy?.task === 'stt').length
+			return {
+				ok: true,
+				latencyMs,
+				message: `Kiwy 本地网关就绪 (${this.model}${sttCount > 0 ? ` · ${sttCount} STT 模型` : ''})`,
+			}
+		} catch (err) {
+			const latencyMs = Math.round(performance.now() - t0)
+			return {
+				ok: false,
+				latencyMs,
+				message: isConnectionRefusedError(err)
+					? `Kiwy 网关未启动 (${this.baseUrl})`
+					: err instanceof Error
+						? err.message
+						: 'Kiwy 网关不可达',
 			}
 		}
 	}

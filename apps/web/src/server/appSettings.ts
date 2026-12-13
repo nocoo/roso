@@ -13,6 +13,7 @@ import {
 import type {
 	AppSettings,
 	AudioIntelProfile,
+	BatchSttProviderType,
 	LiveTranslateApiKeySource,
 	MaiConfigSource,
 	PublicAppSettings,
@@ -24,6 +25,8 @@ import {
 	DEFAULT_GEMINI_API_BASE_URL,
 	DEFAULT_GEMINI_BATCH_MODEL,
 	DEFAULT_GEMINI_STREAMING_MODEL,
+	DEFAULT_KIWY_BASE_URL,
+	DEFAULT_KIWY_STT_MODEL,
 	DEFAULT_MAI_FAST_MODEL,
 	DEFAULT_MAI_STREAMING_DEPLOYMENT,
 	DEFAULT_SEGMENTATION_MODEL,
@@ -40,10 +43,20 @@ export const DEFAULT_MAGPIE_PROVIDERS_PATH = join(homedir(), '.config', 'magpie'
 export const DEFAULT_LARKY_ENV_PATH = join(homedir(), '.config', 'larky', 'keys', 'roso.env')
 
 const VALID_STT_PROVIDERS = new Set<SttProviderType>(['gemini', 'mai', 'mock'])
+const VALID_BATCH_STT_PROVIDERS = new Set<BatchSttProviderType>(['auto', 'kiwy'])
 
 function normalizeSttProvider(raw: unknown, fallback: SttProviderType): SttProviderType {
 	return typeof raw === 'string' && VALID_STT_PROVIDERS.has(raw as SttProviderType)
 		? (raw as SttProviderType)
+		: fallback
+}
+
+function normalizeBatchSttProvider(
+	raw: unknown,
+	fallback: BatchSttProviderType,
+): BatchSttProviderType {
+	return typeof raw === 'string' && VALID_BATCH_STT_PROVIDERS.has(raw as BatchSttProviderType)
+		? (raw as BatchSttProviderType)
 		: fallback
 }
 
@@ -268,6 +281,9 @@ export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSet
 			maiStreamingDeployment:
 				env.LARKY_MAI_STREAMING_DEPLOYMENT?.trim() || DEFAULT_MAI_STREAMING_DEPLOYMENT,
 			maiFastModel: env.LARKY_MAI_FAST_MODEL?.trim() || DEFAULT_MAI_FAST_MODEL,
+			batchProvider: normalizeBatchSttProvider(env.ROSO_BATCH_STT_PROVIDER?.trim(), 'auto'),
+			kiwyBaseUrl: (env.KIWY_BASE_URL?.trim() || DEFAULT_KIWY_BASE_URL).replace(/\/+$/, ''),
+			kiwyModel: env.KIWY_STT_MODEL?.trim() || DEFAULT_KIWY_STT_MODEL,
 		},
 		audioIntel: {
 			enabled: env.ROSO_AUDIO_INTEL_ENABLED === '1',
@@ -415,6 +431,15 @@ export class AppSettingsStore {
 					maiStreamingDeployment:
 						savedStt?.maiStreamingDeployment?.trim() || defaults.stt.maiStreamingDeployment,
 					maiFastModel: savedStt?.maiFastModel?.trim() || defaults.stt.maiFastModel,
+					batchProvider: normalizeBatchSttProvider(
+						savedStt?.batchProvider,
+						defaults.stt.batchProvider,
+					),
+					kiwyBaseUrl: (savedStt?.kiwyBaseUrl?.trim() || defaults.stt.kiwyBaseUrl).replace(
+						/\/+$/,
+						'',
+					),
+					kiwyModel: savedStt?.kiwyModel?.trim() || defaults.stt.kiwyModel,
 				},
 				audioIntel: {
 					enabled:
@@ -560,6 +585,9 @@ export class AppSettingsStore {
 				maiApiKeySource: maiAuth.apiKeySource,
 				maiStreamingDeployment: this.current.stt.maiStreamingDeployment,
 				maiFastModel: this.current.stt.maiFastModel,
+				batchProvider: this.current.stt.batchProvider,
+				kiwyBaseUrl: this.current.stt.kiwyBaseUrl,
+				kiwyModel: this.current.stt.kiwyModel,
 				segmentationModel: this.env.SEGMENTATION_MODEL?.trim() || DEFAULT_SEGMENTATION_MODEL,
 			},
 			audioIntel: { ...this.current.audioIntel },
@@ -633,6 +661,15 @@ export class AppSettingsStore {
 				maiStreamingDeployment:
 					patch.stt?.maiStreamingDeployment?.trim() || this.current.stt.maiStreamingDeployment,
 				maiFastModel: patch.stt?.maiFastModel?.trim() || this.current.stt.maiFastModel,
+				batchProvider: normalizeBatchSttProvider(
+					patch.stt?.batchProvider,
+					this.current.stt.batchProvider,
+				),
+				kiwyBaseUrl: (patch.stt?.kiwyBaseUrl?.trim() || this.current.stt.kiwyBaseUrl).replace(
+					/\/+$/,
+					'',
+				),
+				kiwyModel: patch.stt?.kiwyModel?.trim() || this.current.stt.kiwyModel,
 			},
 			audioIntel: {
 				enabled:

@@ -934,6 +934,16 @@ describe('Daemon HTTP & WS contract', () => {
 		})
 		assert.equal(badRes.status, 400)
 
+		const kiwyProbeRes = await fetch(`${baseUrl}/api/settings/test`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ target: 'kiwy' }),
+		})
+		assert.equal(kiwyProbeRes.status, 200)
+		const kiwyProbeJson = (await kiwyProbeRes.json()) as { ok: boolean; message: string }
+		assert.equal(kiwyProbeJson.ok, true)
+		assert.match(kiwyProbeJson.message, /Kiwy/)
+
 		audioWs.close()
 	})
 })

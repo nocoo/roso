@@ -34,6 +34,7 @@ import {
 	DEFAULT_SEGMENTATION_MODEL,
 	GeminiSttProvider,
 	isValidLarkyGatewayUrl,
+	KiwyBatchSttProvider,
 	LarkyMaiSttProvider,
 	type LlmProvider,
 	MagpieJevSegmentDecider,
@@ -168,6 +169,7 @@ export interface DaemonOptions {
 	helperWsUrl?: string
 	builtinPluginsDir?: string
 	sttProvider?: SttProvider
+	batchSttProvider?: Pick<SttProvider, 'id' | 'transcribeFile' | 'probeConnection'>
 	llmProvider?: LlmProvider
 	translationLlmProvider?: LlmProvider
 	audioIntelManager?: AudioIntelSidecarManager
@@ -472,6 +474,18 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		})
 	}
 
+	const getBatchSttProvider = () => {
+		if (options.batchSttProvider) return options.batchSttProvider
+		const cfg = settings.get().stt
+		if (!useMockEnv && cfg.batchProvider === 'kiwy') {
+			return new KiwyBatchSttProvider({
+				baseUrl: cfg.kiwyBaseUrl,
+				model: cfg.kiwyModel,
+			})
+		}
+		return null
+	}
+
 	const getLlmProvider = (): LlmProvider => {
 		if (options.llmProvider) return options.llmProvider
 		if (useMockEnv) return new MockLlmProvider()
@@ -498,6 +512,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		new MeetingOrchestrator({
 			vault: targetVault,
 			getSttProvider,
+			getBatchSttProvider,
 			getLlmProvider,
 			getTranslationLlmProvider,
 			getDiarizationClient: async ({ meetingId, track, prefix, restart, onEvent, onClose }) => {
@@ -649,7 +664,28 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 
 			if (method === 'POST' && path === '/api/settings/test') {
 				const body = (await readJsonBody(req)) as {
-					target?: 'llm' | 'translationLlm' | 'stt' | 'audioIntel' | 'liveTranslate'
+					target?: 'llm' | 'translationLlm' | 'stt' | 'kiwy' | 'audioIntel' | 'liveTranslate'
+				}
+				if (body.target === 'kiwy') {
+					if (options.batchSttProvider?.probeConnection) {
+						sendJson(res, 200, await options.batchSttProvider.probeConnection())
+						return
+					}
+					if (useMockEnv || options.sttProvider?.id === 'mock-stt') {
+						sendJson(res, 200, {
+							ok: true,
+							latencyMs: 1,
+							message: 'Kiwy 本地批量 STT 模拟就绪 (Mock)',
+						})
+						return
+					}
+					const cfg = settings.get().stt
+					const provider = new KiwyBatchSttProvider({
+						baseUrl: cfg.kiwyBaseUrl,
+						model: cfg.kiwyModel,
+					})
+					sendJson(res, 200, await provider.probeConnection())
+					return
 				}
 				if (body.target === 'liveTranslate') {
 					if (useMockEnv || options.sttProvider?.id === 'mock-stt') {

@@ -12,9 +12,11 @@ import {
 	dedupeHypothesis,
 	endsWithSentenceBoundary,
 	GeminiSttProvider,
+	groupKiwyWords,
 	groupWordAnnotations,
 	isValidLarkyGatewayUrl,
 	joinTranscriptSegment,
+	KiwyBatchSttProvider,
 	LarkyMaiSttProvider,
 	MagpieJevSegmentDecider,
 	MagpieLlmProvider,
@@ -1308,5 +1310,204 @@ describe('STT and LLM Providers', () => {
 		assert.equal(maiEvents.filter((e) => e.type === 'final')[0]?.speakerLabel, '远端-2 (Xiaolin)')
 		assert.equal(maiCloses.length, 1)
 		assert.equal(maiCloses[0]?.intentional, false)
+	})
+
+	it('transcribes offline WAV via KiwyBatchSttProvider and handles 503 memory_budget_exceeded & connection errors', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-kiwy-test-'))
+		try {
+			const wavPath = join(dir, 'remote.wav')
+			writeFileSync(wavPath, Buffer.alloc(64))
+
+			let capturedUrl = ''
+			let capturedCaller = ''
+			let capturedForm: FormData | null = null
+			let callCount = 0
+
+			const kiwy = new KiwyBatchSttProvider({
+				baseUrl: 'http://127.0.0.1:37070/v1/',
+				model: 'stt/default',
+				fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+					capturedUrl = String(url)
+					const headers = (init?.headers ?? {}) as Record<string, string>
+					capturedCaller = headers['X-Kiwy-Caller'] ?? ''
+					capturedForm = init?.body instanceof FormData ? init.body : null
+					callCount += 1
+
+					if (capturedUrl.endsWith('/models')) {
+						if (callCount === 1) {
+							return new Response(
+								JSON.stringify({
+									data: [
+										{ id: 'whisper-large-v3-turbo', kiwy: { task: 'stt' } },
+										{ id: 'fish-drama-3', kiwy: { task: 'tts' } },
+									],
+								}),
+								{ status: 200 },
+							)
+						}
+						if (callCount === 2) {
+							return new Response(JSON.stringify({ data: [] }), { status: 200 })
+						}
+						return new Response('down', { status: 502 })
+					}
+
+					if (callCount === 4) {
+						return new Response(
+							JSON.stringify({
+								task: 'transcribe',
+								language: 'zh',
+								duration: 4.5,
+								text: '你好世界 下一句',
+								words: [
+									{ word: '  ', start: 0.0, end: 0.1 },
+									{ word: '你好', start: 0.1, end: 0.5 },
+									{ word: '世界', start: 0.55, end: 0.9 },
+									{ word: '下一句', start: 3.0, end: 3.8 },
+								],
+							}),
+							{ status: 200 },
+						)
+					}
+					if (callCount === 5) {
+						return new Response(
+							JSON.stringify({
+								text: 'Hello plain fallback',
+								duration: 2.25,
+								words: [],
+							}),
+							{ status: 200 },
+						)
+					}
+					if (callCount === 6) {
+						return new Response(JSON.stringify({ text: '   ' }), { status: 200 })
+					}
+					if (callCount === 7) {
+						return new Response(
+							JSON.stringify({
+								error: {
+									code: 'memory_budget_exceeded',
+									message: 'Not enough unified memory',
+									availableMb: 4096,
+									requiredMb: 12000,
+								},
+							}),
+							{ status: 503 },
+						)
+					}
+					if (callCount === 8) {
+						return new Response(
+							JSON.stringify({
+								error: { code: 'memory_budget_exceeded' },
+							}),
+							{ status: 503 },
+						)
+					}
+					if (callCount === 9) {
+						return new Response('service unavailable', { status: 503 })
+					}
+					return new Response('model not found', { status: 404 })
+				}) as typeof globalThis.fetch,
+			})
+
+			assert.equal(kiwy.id, 'kiwy-batch-stt')
+			assert.equal(kiwy.capabilities.supportsStreaming, false)
+
+			// Probe success with STT model count, without STT models, and HTTP 502
+			const probe1 = await kiwy.probeConnection()
+			assert.equal(probe1.ok, true)
+			assert.match(probe1.message, /1 STT 模型/)
+			assert.equal(capturedCaller, 'roso')
+
+			const probe2 = await kiwy.probeConnection()
+			assert.equal(probe2.ok, true)
+			assert.doesNotMatch(probe2.message, /STT 模型/)
+
+			const probe3 = await kiwy.probeConnection()
+			assert.equal(probe3.ok, false)
+			assert.match(probe3.message, /HTTP 502/)
+
+			// Transcribe with word timestamps + hotwords + language
+			const phrases = await kiwy.transcribeFile({
+				wavPath,
+				hotwords: ['Rosō', 'Kiwy'],
+				language: 'zh',
+			})
+			assert.equal(capturedUrl, 'http://127.0.0.1:37070/v1/audio/transcriptions')
+			assert.equal(capturedCaller, 'roso')
+			const form = capturedForm as FormData | null
+			assert.ok(form)
+			assert.equal(form.get('model'), 'stt/default')
+			assert.equal(form.get('response_format'), 'verbose_json')
+			assert.deepEqual(form.getAll('timestamp_granularities[]'), ['word'])
+			assert.equal(form.get('language'), 'zh')
+			assert.equal(form.get('prompt'), 'Rosō, Kiwy')
+			assert.equal(phrases.length, 2)
+			assert.equal(phrases[0]?.text, '你好世界')
+			assert.equal(phrases[0]?.offsetMs, 100)
+			assert.equal(phrases[0]?.durationMs, 800)
+			assert.equal(phrases[1]?.text, '下一句')
+			assert.equal(phrases[1]?.offsetMs, 3000)
+
+			// Fallback to plain text when words[] is empty
+			const plainPhrases = await kiwy.transcribeFile({ wavPath })
+			assert.equal(plainPhrases.length, 1)
+			assert.equal(plainPhrases[0]?.text, 'Hello plain fallback')
+			assert.equal(plainPhrases[0]?.locale, 'en')
+			assert.equal(plainPhrases[0]?.durationMs, 2250)
+
+			// Blank text returns []
+			assert.deepEqual(await kiwy.transcribeFile({ wavPath }), [])
+
+			// 503 memory_budget_exceeded (with & without MB details) + plain 503 + 404
+			await assert.rejects(
+				() => kiwy.transcribeFile({ wavPath }),
+				/memory_budget_exceeded \(available 4096 MB < required 12000 MB\): Not enough unified memory/,
+			)
+			await assert.rejects(
+				() => kiwy.transcribeFile({ wavPath }),
+				/memory_budget_exceeded: unload idle models/,
+			)
+			await assert.rejects(() => kiwy.transcribeFile({ wavPath }), /Kiwy STT HTTP 503/)
+			await assert.rejects(() => kiwy.transcribeFile({ wavPath }), /Kiwy STT HTTP 404/)
+
+			// Connection refused error paths (ECONNREFUSED cause + generic error)
+			const connRefusedErr = new Error('fetch failed') as Error & { cause?: { code?: string } }
+			connRefusedErr.cause = { code: 'ECONNREFUSED' }
+			const downKiwy = new KiwyBatchSttProvider({
+				baseUrl: 'http://127.0.0.1:37070/v1',
+				fetchImpl: (async () => {
+					throw connRefusedErr
+				}) as typeof globalThis.fetch,
+			})
+			await assert.rejects(() => downKiwy.transcribeFile({ wavPath }), /Kiwy gateway unreachable/)
+			const downProbe = await downKiwy.probeConnection()
+			assert.equal(downProbe.ok, false)
+			assert.match(downProbe.message, /Kiwy 网关未启动/)
+
+			const timeoutKiwy = new KiwyBatchSttProvider({
+				fetchImpl: (async () => {
+					throw new Error('Request timed out')
+				}) as typeof globalThis.fetch,
+			})
+			await assert.rejects(() => timeoutKiwy.transcribeFile({ wavPath }), /Request timed out/)
+			const timeoutProbe = await timeoutKiwy.probeConnection()
+			assert.equal(timeoutProbe.ok, false)
+			assert.match(timeoutProbe.message, /Request timed out/)
+
+			// Invalid URL rejected cleanly
+			const badUrlKiwy = new KiwyBatchSttProvider({ baseUrl: 'http://169.254.169.254/v1' })
+			await assert.rejects(() => badUrlKiwy.transcribeFile({ wavPath }), /Invalid Kiwy gateway URL/)
+			const badProbe = await badUrlKiwy.probeConnection()
+			assert.equal(badProbe.ok, false)
+			assert.match(badProbe.message, /合法的 Kiwy Gateway URL/)
+
+			// groupKiwyWords handles English words and missing timestamps
+			const groupedEn = groupKiwyWords([{ word: 'Hello' }, { word: 'world', start: 0.2, end: 0.6 }])
+			assert.equal(groupedEn.length, 1)
+			assert.equal(groupedEn[0]?.text, 'Hello world')
+			assert.equal(groupedEn[0]?.locale, 'en')
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
 	})
 })

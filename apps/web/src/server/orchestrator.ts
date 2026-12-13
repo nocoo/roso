@@ -1239,6 +1239,7 @@ interface TranslationLane {
 export interface OrchestratorOptions {
 	vault: WorkspaceVault
 	getSttProvider: () => SttProvider
+	getBatchSttProvider?: () => Pick<SttProvider, 'id' | 'transcribeFile'> | null
 	getLlmProvider: () => LlmProvider
 	getTranslationLlmProvider?: () => LlmProvider
 	getDiarizationClient?: (input: {
@@ -1286,6 +1287,7 @@ export interface OrchestratorOptions {
 export class MeetingOrchestrator {
 	private readonly vault: WorkspaceVault
 	private readonly getStt: () => SttProvider
+	private readonly getBatchStt?: () => Pick<SttProvider, 'id' | 'transcribeFile'> | null
 	private readonly getLlm: () => LlmProvider
 	private readonly getTranslationLlm: () => LlmProvider
 	private readonly getDiarizationClient?: OrchestratorOptions['getDiarizationClient']
@@ -1323,6 +1325,7 @@ export class MeetingOrchestrator {
 	constructor(options: OrchestratorOptions) {
 		this.vault = options.vault
 		this.getStt = options.getSttProvider
+		this.getBatchStt = options.getBatchSttProvider
 		this.getLlm = options.getLlmProvider
 		this.getTranslationLlm = options.getTranslationLlmProvider ?? options.getLlmProvider
 		this.getDiarizationClient = options.getDiarizationClient
@@ -2985,7 +2988,7 @@ export class MeetingOrchestrator {
 	}
 
 	private async calibrateSpeakersIfAvailable(meetingId: string): Promise<void> {
-		const stt = this.getStt()
+		const stt = this.getBatchStt?.() ?? this.getStt()
 		if (!stt.transcribeFile) return
 		const detail = this.vault.getMeeting(meetingId)
 		if (detail?.mode !== 'dual') return

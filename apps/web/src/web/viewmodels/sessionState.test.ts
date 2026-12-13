@@ -646,6 +646,9 @@ describe('sessionState ViewModel reducer', () => {
 				maiApiKeySource: 'none' as const,
 				maiStreamingDeployment: 'mai-transcribe-2-streaming',
 				maiFastModel: 'MAI-Transcribe-2.5',
+				batchProvider: 'auto' as const,
+				kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
+				kiwyModel: 'stt/default',
 				segmentationModel: 'typesafe/jev-latest',
 			},
 			audioIntel: {

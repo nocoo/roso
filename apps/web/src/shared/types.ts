@@ -343,6 +343,8 @@ export interface PublicLlmConfig {
 
 export type SttProviderType = 'gemini' | 'mai' | 'mock'
 
+export type BatchSttProviderType = 'auto' | 'kiwy'
+
 export type SttApiKeySource = 'custom' | 'env' | 'magpie' | 'none'
 
 export type MaiConfigSource = 'custom' | 'env' | 'larky' | 'none'
@@ -394,6 +396,9 @@ export interface AppSettings {
 		maiApiKey: string
 		maiStreamingDeployment: string
 		maiFastModel: string
+		batchProvider: BatchSttProviderType
+		kiwyBaseUrl: string
+		kiwyModel: string
 	}
 	audioIntel: AudioIntelSettings
 	translation: TranslationSettings
@@ -419,6 +424,9 @@ export interface PublicAppSettings {
 		maiApiKeySource: MaiConfigSource
 		maiStreamingDeployment: string
 		maiFastModel: string
+		batchProvider: BatchSttProviderType
+		kiwyBaseUrl: string
+		kiwyModel: string
 		segmentationModel: string
 	}
 	audioIntel: AudioIntelSettings

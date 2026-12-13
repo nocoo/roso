@@ -30,6 +30,7 @@ import type {
 	AppSettings,
 	AudioIntelHealth,
 	AudioIntelProfile,
+	BatchSttProviderType,
 	LiveTranslateLanguageCode,
 	LiveTranslateOutputRoute,
 	LiveTranslateProfile,
@@ -56,7 +57,13 @@ const SECTIONS = [
 	{ id: 'appearance', label: '外观与语言', labelEn: 'Appearance' },
 ]
 
-type ConnectionTestTarget = 'llm' | 'translationLlm' | 'stt' | 'audioIntel' | 'liveTranslate'
+type ConnectionTestTarget =
+	| 'llm'
+	| 'translationLlm'
+	| 'stt'
+	| 'kiwy'
+	| 'audioIntel'
+	| 'liveTranslate'
 
 function TestButton({
 	target,
@@ -163,6 +170,13 @@ export function SettingsView({
 	const [maiFastModel, setMaiFastModel] = useState(
 		settings?.stt.maiFastModel ?? 'MAI-Transcribe-2.5',
 	)
+	const [batchProvider, setBatchProvider] = useState<BatchSttProviderType>(
+		settings?.stt.batchProvider ?? 'auto',
+	)
+	const [kiwyBaseUrl, setKiwyBaseUrl] = useState(
+		settings?.stt.kiwyBaseUrl ?? 'http://127.0.0.1:37070/v1',
+	)
+	const [kiwyModel, setKiwyModel] = useState(settings?.stt.kiwyModel ?? 'stt/default')
 
 	const [audioIntelEnabled, setAudioIntelEnabled] = useState(settings?.audioIntel.enabled ?? false)
 	const [audioIntelProfile, setAudioIntelProfile] = useState<AudioIntelProfile>(
@@ -242,6 +256,9 @@ export function SettingsView({
 		setMaiBaseUrl(settings.stt.maiBaseUrl)
 		setMaiStreamingDeployment(settings.stt.maiStreamingDeployment)
 		setMaiFastModel(settings.stt.maiFastModel)
+		setBatchProvider(settings.stt.batchProvider)
+		setKiwyBaseUrl(settings.stt.kiwyBaseUrl)
+		setKiwyModel(settings.stt.kiwyModel)
 		setAudioIntelEnabled(settings.audioIntel.enabled)
 		setAudioIntelProfile(
 			settings.audioIntel.profile && settings.audioIntel.profile !== 'off'
@@ -293,6 +310,9 @@ export function SettingsView({
 					...(editingMaiKey ? { maiApiKey: maiApiKeyDraft } : {}),
 					maiStreamingDeployment,
 					maiFastModel,
+					batchProvider,
+					kiwyBaseUrl,
+					kiwyModel,
 				},
 				audioIntel: {
 					enabled: audioIntelEnabled,
@@ -351,6 +371,9 @@ export function SettingsView({
 				(editingMaiKey && maiApiKeyDraft.trim().length > 0) ||
 				maiStreamingDeployment !== settings.stt.maiStreamingDeployment ||
 				maiFastModel !== settings.stt.maiFastModel ||
+				batchProvider !== settings.stt.batchProvider ||
+				kiwyBaseUrl !== settings.stt.kiwyBaseUrl ||
+				kiwyModel !== settings.stt.kiwyModel ||
 				audioIntelEnabled !== settings.audioIntel.enabled ||
 				audioIntelProfile !==
 					(settings.audioIntel.profile && settings.audioIntel.profile !== 'off'
@@ -809,6 +832,75 @@ export function SettingsView({
 												</div>
 											</Field>
 										)}
+
+										<Separator />
+
+										<Field
+											label={t('离线批量转录', 'Offline Batch STT')}
+											hint={t(
+												'仅用于会后离线批量精转（实时流式仍由上方服务商负责）',
+												'Post-meeting offline batch transcription only (real-time streaming stays on the provider above)',
+											)}
+										>
+											<Select
+												value={batchProvider}
+												onValueChange={(v) => setBatchProvider(v as BatchSttProviderType)}
+											>
+												<SelectTrigger aria-label="Batch STT Provider">
+													<SelectValue />
+												</SelectTrigger>
+												<SelectContent>
+													<SelectItem value="auto">
+														{t('跟随实时服务商默认设置', 'Follow Streaming Provider Default')}
+													</SelectItem>
+													<SelectItem value="kiwy">
+														{t(
+															'Kiwy 本地回环网关 (离线零云端成本)',
+															'Kiwy Local Loopback Gateway (Offline)',
+														)}
+													</SelectItem>
+												</SelectContent>
+											</Select>
+										</Field>
+
+										{batchProvider === 'kiwy' ? (
+											<>
+												<Field
+													label="Kiwy Gateway Base URL"
+													hint={t(
+														'本机回环地址，无需 API Key，不暴露宿主机模型路径',
+														'Local loopback endpoint; no API key required and no host model paths exposed',
+													)}
+												>
+													<div className="flex flex-wrap items-center gap-basalt-space-sm">
+														<Input
+															aria-label="Kiwy Gateway Base URL"
+															placeholder="http://127.0.0.1:37070/v1"
+															value={kiwyBaseUrl}
+															onChange={(e) => setKiwyBaseUrl(e.target.value)}
+															className="min-w-52 flex-1 font-basalt-mono"
+														/>
+														<TestButton target="kiwy" onTest={onTestConnection} notify={notify} />
+													</div>
+												</Field>
+
+												<Field
+													label={t('Kiwy 批量模型', 'Kiwy Batch Model')}
+													hint={t(
+														'填写 Kiwy 逻辑模型 ID 或别名（如 stt/default、cohere-transcribe-2.0）',
+														'Logical model ID or alias managed by Kiwy (e.g. stt/default, cohere-transcribe-2.0)',
+													)}
+												>
+													<Input
+														aria-label="Kiwy Batch Model"
+														placeholder="stt/default"
+														value={kiwyModel}
+														onChange={(e) => setKiwyModel(e.target.value)}
+														className="font-basalt-mono"
+													/>
+												</Field>
+											</>
+										) : null}
 									</LayerCard.Body>
 								</LayerCard>
 							</SectionRule>
