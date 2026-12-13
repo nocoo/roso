@@ -83,10 +83,7 @@ func NewHandlerWithSource(src capture.Source) http.Handler {
 		}
 		defer ws.Close()
 
-		mode := r.URL.Query().Get("mode")
-		if mode != "mic" {
-			mode = "dual"
-		}
+		mode := capture.NormalizeMode(r.URL.Query().Get("mode"))
 
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()

@@ -17,6 +17,16 @@ const (
 	TargetRate  int  = 16000
 )
 
+// NormalizeMode validates capture mode ("dual", "mic", or "remote"), defaulting unknown values to "dual".
+func NormalizeMode(mode string) string {
+	switch mode {
+	case "mic", "remote", "dual":
+		return mode
+	default:
+		return "dual"
+	}
+}
+
 // Frame carries a single 16kHz mono PCM16 chunk for either mic or remote system audio.
 type Frame struct {
 	Track   byte
@@ -107,6 +117,7 @@ func (s *SyntheticSource) Name() string {
 }
 
 func (s *SyntheticSource) Stream(ctx context.Context, mode string, out chan<- Frame) error {
+	mode = NormalizeMode(mode)
 	interval := s.Interval
 	if interval <= 0 {
 		interval = 20 * time.Millisecond
@@ -126,14 +137,16 @@ func (s *SyntheticSource) Stream(ctx context.Context, mode string, out chan<- Fr
 			return nil
 		case <-ticker.C:
 			step++
-			mic := make([]int16, n)
-			for i := 0; i < n; i++ {
-				mic[i] = int16(math.Sin(float64(i+step*13)*0.18) * 4800)
-			}
-			select {
-			case out <- Frame{Track: TrackMic, Samples: mic}:
-			case <-ctx.Done():
-				return nil
+			if mode != "remote" {
+				mic := make([]int16, n)
+				for i := 0; i < n; i++ {
+					mic[i] = int16(math.Sin(float64(i+step*13)*0.18) * 4800)
+				}
+				select {
+				case out <- Frame{Track: TrackMic, Samples: mic}:
+				case <-ctx.Done():
+					return nil
+				}
 			}
 
 			if mode != "mic" {
@@ -210,9 +223,7 @@ func (s *SubprocessSource) StreamWithPlayback(
 	out chan<- Frame,
 	playbackIn <-chan []byte,
 ) error {
-	if mode != "mic" {
-		mode = "dual"
-	}
+	mode = NormalizeMode(mode)
 	cmd := exec.CommandContext(ctx, s.BinaryPath, "--mode", mode)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

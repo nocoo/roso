@@ -1845,6 +1845,7 @@ describe('MeetingOrchestrator', () => {
 		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-mode-'))
 		let vault: WorkspaceVault | undefined
 		let orch: MeetingOrchestrator | undefined
+		let wss: WebSocketServer | undefined
 		try {
 			vault = new WorkspaceVault(dir)
 			const mtg = vault.createMeeting({ title: '三态收音切换测试', mode: 'remote' })
@@ -1852,6 +1853,15 @@ describe('MeetingOrchestrator', () => {
 			const tracksClosed: string[] = []
 			const pushedTracks: string[] = []
 			const diarTracks: string[] = []
+			const helperUrls: string[] = []
+			const server = new WebSocketServer({ port: 0 })
+			wss = server
+			server.on('connection', (ws, req) => {
+				if (req.url) helperUrls.push(req.url)
+				ws.on('error', () => {})
+			})
+			await new Promise<void>((resolve) => server.once('listening', resolve))
+			const helperPort = (server.address() as { port: number }).port
 
 			const fakeStt: SttProvider = {
 				id: 'fake-stt',
@@ -1879,6 +1889,7 @@ describe('MeetingOrchestrator', () => {
 				vault,
 				getSttProvider: () => fakeStt,
 				getLlmProvider: () => new MockLlmProvider(),
+				helperWsUrl: `ws://127.0.0.1:${helperPort}`,
 				getDiarizationClient: async ({ track }) => {
 					diarTracks.push(track)
 					return { pushPcm() {}, async flush() {}, async close() {}, isOpen: () => true }
@@ -1887,8 +1898,10 @@ describe('MeetingOrchestrator', () => {
 			})
 
 			await orch.startMeeting(mtg.id)
+			await new Promise((r) => setTimeout(r, 40))
 			assert.deepEqual(tracksCreated, ['remote'])
 			assert.deepEqual(diarTracks, ['remote'])
+			assert.equal(helperUrls[0], '/stream?mode=remote')
 
 			// In remote-only mode, mic frames are ignored while remote frames pass through
 			const sample = new Int16Array(320).fill(1000)
@@ -1896,18 +1909,22 @@ describe('MeetingOrchestrator', () => {
 			orch.ingestPcmFrame(mtg.id, 'remote', sample)
 			assert.deepEqual(pushedTracks, ['remote'])
 
-			// Live toggle remote -> dual (Mix) attaches mic stream without dropping remote
+			// Live toggle remote -> dual (Mix) attaches mic stream and reconnects helper WS
 			const dualDetail = await orch.setRecordingMode(mtg.id, 'dual')
+			await new Promise((r) => setTimeout(r, 40))
 			assert.equal(dualDetail.mode, 'dual')
 			assert.deepEqual(tracksCreated, ['remote', 'mic'])
+			assert.ok(helperUrls.includes('/stream?mode=dual'))
 			orch.ingestPcmFrame(mtg.id, 'mic', sample)
 			assert.deepEqual(pushedTracks, ['remote', 'mic'])
 
-			// Live toggle dual -> mic closes remote stream and switches diarizer track to mic
+			// Live toggle dual -> mic closes remote stream, switches diarizer track, and reconnects helper WS
 			const micDetail = await orch.setRecordingMode(mtg.id, 'mic')
+			await new Promise((r) => setTimeout(r, 40))
 			assert.equal(micDetail.mode, 'mic')
 			assert.ok(tracksClosed.includes('remote'))
 			assert.deepEqual(diarTracks, ['remote', 'mic'])
+			assert.ok(helperUrls.includes('/stream?mode=mic'))
 			orch.ingestPcmFrame(mtg.id, 'remote', sample)
 			assert.deepEqual(pushedTracks, ['remote', 'mic'])
 
@@ -1920,6 +1937,7 @@ describe('MeetingOrchestrator', () => {
 			assert.equal(ended.status, 'completed')
 		} finally {
 			await orch?.closeAll()
+			wss?.close()
 			vault?.close()
 			rmSync(dir, { recursive: true, force: true })
 		}

@@ -1159,7 +1159,7 @@ interface LiveTranslateRuntime {
 interface ActiveSession {
 	meetingId: string
 	mode: RecordingMode
-	helperStreamMode: 'dual' | 'mic'
+	helperStreamMode: RecordingMode
 	helperPlaybackSupported: boolean
 	startedAtMs: number
 	accumulatedMs: number
@@ -1683,7 +1683,7 @@ export class MeetingOrchestrator {
 		const session: ActiveSession = {
 			meetingId,
 			mode: detail.mode,
-			helperStreamMode: detail.mode === 'mic' ? 'mic' : 'dual',
+			helperStreamMode: detail.mode,
 			helperPlaybackSupported: Boolean(this.isHelperPlaybackAvailable?.()),
 			startedAtMs: Date.now(),
 			accumulatedMs,
@@ -2136,7 +2136,7 @@ export class MeetingOrchestrator {
 			}
 		}
 
-		const helperMode: 'dual' | 'mic' = mode === 'mic' ? 'mic' : 'dual'
+		const helperMode: RecordingMode = mode
 		session.helperStreamMode = helperMode
 
 		if (!this.helperWsUrl) {
@@ -2733,7 +2733,7 @@ export class MeetingOrchestrator {
 			await closing.close().catch(() => {})
 		}
 
-		if (wantRemote && session.helperStreamMode === 'mic' && this.helperWsUrl) {
+		if (session.helperStreamMode !== mode && this.helperWsUrl) {
 			session.helperWs?.close()
 			session.helperWs = null
 			this.connectHelperOrMockPulse(session, stt, mode)

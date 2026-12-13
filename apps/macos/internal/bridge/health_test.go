@@ -167,6 +167,7 @@ func TestWebSocketDualTrackBinaryStream(t *testing.T) {
 
 type fakeBidiSource struct {
 	received chan []byte
+	lastMode chan string
 }
 
 func (f *fakeBidiSource) Name() string           { return "fake-bidi" }
@@ -176,10 +177,16 @@ func (f *fakeBidiSource) Stream(ctx context.Context, mode string, out chan<- cap
 }
 func (f *fakeBidiSource) StreamWithPlayback(
 	ctx context.Context,
-	_ string,
+	mode string,
 	_ chan<- capture.Frame,
 	playbackIn <-chan []byte,
 ) error {
+	if f.lastMode != nil {
+		select {
+		case f.lastMode <- mode:
+		default:
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -194,7 +201,10 @@ func (f *fakeBidiSource) StreamWithPlayback(
 }
 
 func TestWebSocketBidirectionalPlaybackForwarding(t *testing.T) {
-	src := &fakeBidiSource{received: make(chan []byte, 4)}
+	src := &fakeBidiSource{
+		received: make(chan []byte, 4),
+		lastMode: make(chan string, 4),
+	}
 	handler := NewHandlerWithSource(src)
 
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
@@ -222,7 +232,7 @@ func TestWebSocketBidirectionalPlaybackForwarding(t *testing.T) {
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 
 	wsKey := base64.StdEncoding.EncodeToString([]byte("roso-bidi-nonce!"))
-	handshake := "GET /stream?mode=dual HTTP/1.1\r\n" +
+	handshake := "GET /stream?mode=remote HTTP/1.1\r\n" +
 		"Host: " + addr + "\r\n" +
 		"Origin: http://127.0.0.1:7068\r\n" +
 		"Upgrade: websocket\r\n" +
@@ -246,6 +256,15 @@ func TestWebSocketBidirectionalPlaybackForwarding(t *testing.T) {
 		if line == "\r\n" {
 			break
 		}
+	}
+
+	select {
+	case gotMode := <-src.lastMode:
+		if gotMode != "remote" {
+			t.Fatalf("expected mode=remote forwarded to source, got %q", gotMode)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for mode forwarding")
 	}
 
 	// Send masked binary frame: flush command [0x12]

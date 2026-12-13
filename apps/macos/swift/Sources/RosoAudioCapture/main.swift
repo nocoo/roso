@@ -1,4 +1,5 @@
 import AVFoundation
+import AudioToolbox
 import CoreAudio
 import CoreMedia
 import Foundation
@@ -17,10 +18,11 @@ enum PlaybackCommand: UInt8 {
 
 // Plays translated audio inside this process so ScreenCaptureKit (excludesCurrentProcessAudio = true)
 // never re-captures translated speech into the remote system audio track.
+// Engine is instantiated lazily so normal recording never registers an extra CoreAudio output client.
 final class EchoFreeAudioPlayer: @unchecked Sendable {
     private let lock = NSLock()
-    private var engine = AVAudioEngine()
-    private var playerNode = AVAudioPlayerNode()
+    private var engine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
     private var connectedSampleRate: Double = 0
     private var engineStarted = false
     private var currentVolume: Float = 1.0
@@ -73,7 +75,7 @@ final class EchoFreeAudioPlayer: @unchecked Sendable {
         }
     }
 
-    private func ensureEngineLocked(sampleRate: Double) -> AVAudioFormat? {
+    private func ensureEngineLocked(sampleRate: Double) -> (AVAudioFormat, AVAudioPlayerNode)? {
         guard let format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: sampleRate,
@@ -83,34 +85,39 @@ final class EchoFreeAudioPlayer: @unchecked Sendable {
             return nil
         }
 
-        if !engineStarted || connectedSampleRate != sampleRate {
-            playerNode.stop()
-            engine.stop()
-            engine = AVAudioEngine()
-            playerNode = AVAudioPlayerNode()
-            engine.attach(playerNode)
-            engine.connect(playerNode, to: engine.mainMixerNode, format: format)
-            playerNode.volume = currentVolume
-            engine.prepare()
+        if !engineStarted || connectedSampleRate != sampleRate || engine == nil || playerNode == nil {
+            playerNode?.stop()
+            engine?.stop()
+            let nextEngine = AVAudioEngine()
+            let nextNode = AVAudioPlayerNode()
+            nextEngine.attach(nextNode)
+            nextEngine.connect(nextNode, to: nextEngine.mainMixerNode, format: format)
+            nextNode.volume = currentVolume
+            nextEngine.prepare()
             do {
-                try engine.start()
+                try nextEngine.start()
+                engine = nextEngine
+                playerNode = nextNode
                 connectedSampleRate = sampleRate
                 engineStarted = true
             } catch {
+                engine = nil
+                playerNode = nil
                 engineStarted = false
                 return nil
             }
         }
-        if !playerNode.isPlaying {
-            playerNode.play()
+        guard let activeNode = playerNode else { return nil }
+        if !activeNode.isPlaying {
+            activeNode.play()
         }
-        return format
+        return (format, activeNode)
     }
 
     private func schedulePcm16(payload: Data, sampleRate: Double) {
         lock.lock()
         defer { lock.unlock() }
-        guard let format = ensureEngineLocked(sampleRate: sampleRate) else { return }
+        guard let (format, node) = ensureEngineLocked(sampleRate: sampleRate) else { return }
         let frameCount = AVAudioFrameCount(payload.count / MemoryLayout<Int16>.size)
         guard frameCount > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
             return
@@ -123,30 +130,32 @@ final class EchoFreeAudioPlayer: @unchecked Sendable {
                 dst[i] = Float(Int16(littleEndian: samples[i])) / 32768.0
             }
         }
-        playerNode.scheduleBuffer(buffer, completionHandler: nil)
+        node.scheduleBuffer(buffer, completionHandler: nil)
     }
 
     private func setVolume(_ volume: Float) {
         lock.lock()
         defer { lock.unlock() }
         currentVolume = volume
-        playerNode.volume = volume
+        playerNode?.volume = volume
     }
 
     private func flush() {
         lock.lock()
         defer { lock.unlock() }
         guard engineStarted else { return }
-        playerNode.stop()
-        playerNode.reset()
+        playerNode?.stop()
+        playerNode?.reset()
     }
 
     private func restartOnOutputDeviceChange() {
         lock.lock()
         defer { lock.unlock() }
         guard engineStarted else { return }
-        playerNode.stop()
-        engine.stop()
+        playerNode?.stop()
+        engine?.stop()
+        engine = nil
+        playerNode = nil
         engineStarted = false
         connectedSampleRate = 0
     }
@@ -169,9 +178,15 @@ final class EchoFreeAudioPlayer: @unchecked Sendable {
     }
 }
 
+// Offloads stdout pipe writes to a bounded background serial queue so real-time audio callbacks
+// never stall on pipe I/O or lock contention.
 final class FramedStdoutWriter: @unchecked Sendable {
     private let lock = NSLock()
     private let handle = FileHandle.standardOutput
+    private let writeQueue = DispatchQueue(label: "roso.stdout.writer", qos: .utility)
+    private var pending: [Data] = []
+    private var draining = false
+    private let maxPending = 64
 
     func write(track: TrackTag, pcm16: UnsafeBufferPointer<Int16>) {
         guard !pcm16.isEmpty else { return }
@@ -183,16 +198,59 @@ final class FramedStdoutWriter: @unchecked Sendable {
         pcm16.withMemoryRebound(to: UInt8.self) { packet.append($0) }
 
         lock.lock()
-        defer { lock.unlock() }
-        try? handle.write(contentsOf: packet)
+        if pending.count >= maxPending {
+            pending.removeFirst()
+        }
+        pending.append(packet)
+        let shouldStartDrain = !draining
+        if shouldStartDrain {
+            draining = true
+        }
+        lock.unlock()
+
+        if shouldStartDrain {
+            writeQueue.async { [weak self] in
+                self?.drain()
+            }
+        }
+    }
+
+    private func drain() {
+        while true {
+            lock.lock()
+            if pending.isEmpty {
+                draining = false
+                lock.unlock()
+                return
+            }
+            let batch = pending
+            pending.removeAll(keepingCapacity: true)
+            lock.unlock()
+
+            for packet in batch {
+                try? handle.write(contentsOf: packet)
+            }
+        }
     }
 }
 
-final class SystemAudioOutput: NSObject, SCStreamOutput, SCStreamDelegate {
+// Captures system playback via ScreenCaptureKit at native 48kHz (avoiding CoreAudio HAL SRC glitches
+// on Bluetooth devices) and downsamples to 16kHz mono Int16 in user space.
+final class SystemAudioOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let writer: FramedStdoutWriter
+    private let targetRate: Double = 16000.0
+    private var fractionalPhase: Double = 0.0
+    private var prevSample: Float = 0.0
+    private var lastSourceRate: Double = 0.0
 
     init(writer: FramedStdoutWriter) {
         self.writer = writer
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        FileHandle.standardError.write(
+            Data("ScreenCaptureKit stream stopped: \(error.localizedDescription)\n".utf8)
+        )
     }
 
     func stream(
@@ -201,91 +259,275 @@ final class SystemAudioOutput: NSObject, SCStreamOutput, SCStreamDelegate {
         of outputType: SCStreamOutputType
     ) {
         guard outputType == .audio, sampleBuffer.isValid else { return }
-        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
-        var totalLength = 0
-        var dataPointer: UnsafeMutablePointer<Int8>?
-        let status = CMBlockBufferGetDataPointer(
-            blockBuffer,
-            atOffset: 0,
-            lengthAtOffsetOut: nil,
-            totalLengthOut: &totalLength,
-            dataPointerOut: &dataPointer
-        )
-        guard status == kCMBlockBufferNoErr, let ptr = dataPointer, totalLength >= 4 else { return }
-
-        let floatCount = totalLength / MemoryLayout<Float32>.size
-        ptr.withMemoryRebound(to: Float32.self, capacity: floatCount) { floats in
-            var pcm = [Int16](repeating: 0, count: floatCount)
-            for i in 0..<floatCount {
-                let clamped = max(-1.0, min(1.0, floats[i]))
-                pcm[i] = Int16(clamped * 32767.0)
-            }
-            pcm.withUnsafeBufferPointer { writer.write(track: .remote, pcm16: $0) }
+        guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
+            return
         }
+        let asbd = asbdPtr.pointee
+        let srcRate = asbd.mSampleRate > 0 ? asbd.mSampleRate : 48000.0
+        let channels = max(1, Int(asbd.mChannelsPerFrame))
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let bitsPerChannel = Int(asbd.mBitsPerChannel)
+
+        var blockBuffer: CMBlockBuffer?
+        let listSize = MemoryLayout<AudioBufferList>.size + max(0, channels - 1) * MemoryLayout<AudioBuffer>.size
+        let rawList = UnsafeMutableRawPointer.allocate(
+            byteCount: listSize,
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawList.deallocate() }
+        let audioBufferListPtr = rawList.bindMemory(to: AudioBufferList.self, capacity: 1)
+
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: audioBufferListPtr,
+            bufferListSize: listSize,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr else { return }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(audioBufferListPtr)
+        guard !buffers.isEmpty else { return }
+
+        var mono = [Float]()
+        if isFloat && bitsPerChannel == 32 {
+            if isNonInterleaved {
+                guard let firstData = buffers[0].mData else { return }
+                let frameCount = Int(buffers[0].mDataByteSize) / MemoryLayout<Float>.size
+                guard frameCount > 0 else { return }
+                mono = [Float](repeating: 0, count: frameCount)
+                let bufCount = buffers.count
+                let invCount = 1.0 / Float(max(1, bufCount))
+                if bufCount == 1 {
+                    let src = firstData.assumingMemoryBound(to: Float.self)
+                    for i in 0..<frameCount {
+                        mono[i] = src[i]
+                    }
+                } else {
+                    for ch in 0..<bufCount {
+                        guard let chData = buffers[ch].mData else { continue }
+                        let src = chData.assumingMemoryBound(to: Float.self)
+                        let chFrames = min(frameCount, Int(buffers[ch].mDataByteSize) / MemoryLayout<Float>.size)
+                        for i in 0..<chFrames {
+                            mono[i] += src[i] * invCount
+                        }
+                    }
+                }
+            } else {
+                guard let data = buffers[0].mData else { return }
+                let totalFloats = Int(buffers[0].mDataByteSize) / MemoryLayout<Float>.size
+                let frameCount = totalFloats / channels
+                guard frameCount > 0 else { return }
+                let src = data.assumingMemoryBound(to: Float.self)
+                mono = [Float](repeating: 0, count: frameCount)
+                if channels == 1 {
+                    for i in 0..<frameCount {
+                        mono[i] = src[i]
+                    }
+                } else {
+                    let invCh = 1.0 / Float(channels)
+                    for i in 0..<frameCount {
+                        var sum: Float = 0
+                        let base = i * channels
+                        for c in 0..<channels {
+                            sum += src[base + c]
+                        }
+                        mono[i] = sum * invCh
+                    }
+                }
+            }
+        } else if !isFloat && bitsPerChannel == 16 {
+            guard let data = buffers[0].mData else { return }
+            let totalSamples = Int(buffers[0].mDataByteSize) / MemoryLayout<Int16>.size
+            let frameCount = totalSamples / channels
+            guard frameCount > 0 else { return }
+            let src = data.assumingMemoryBound(to: Int16.self)
+            mono = [Float](repeating: 0, count: frameCount)
+            let invScale = 1.0 / (32768.0 * Float(channels))
+            for i in 0..<frameCount {
+                var sum: Float = 0
+                let base = i * channels
+                for c in 0..<channels {
+                    sum += Float(src[base + c])
+                }
+                mono[i] = sum * invScale
+            }
+        } else {
+            return
+        }
+
+        let pcm16 = downsampleTo16k(mono: mono, srcRate: srcRate)
+        if !pcm16.isEmpty {
+            pcm16.withUnsafeBufferPointer { writer.write(track: .remote, pcm16: $0) }
+        }
+    }
+
+    private func downsampleTo16k(mono: [Float], srcRate: Double) -> [Int16] {
+        guard !mono.isEmpty else { return [] }
+        if abs(srcRate - lastSourceRate) > 1.0 {
+            fractionalPhase = 0.0
+            prevSample = mono[0]
+            lastSourceRate = srcRate
+        }
+
+        if abs(srcRate - targetRate) < 1.0 {
+            return mono.map { floatToPCM16($0) }
+        }
+
+        let step = srcRate / targetRate
+        let intStep = Int(step.rounded())
+        if step > 1.0 && abs(step - Double(intStep)) < 1e-6 && fractionalPhase == 0.0 && mono.count % intStep == 0 {
+            let outCount = mono.count / intStep
+            var out = [Int16]()
+            out.reserveCapacity(outCount)
+            let inv = 1.0 / Float(intStep)
+            for i in 0..<outCount {
+                var acc: Float = 0
+                let base = i * intStep
+                for k in 0..<intStep {
+                    acc += mono[base + k]
+                }
+                out.append(floatToPCM16(acc * inv))
+            }
+            prevSample = mono[mono.count - 1]
+            return out
+        }
+
+        var out = [Int16]()
+        out.reserveCapacity(Int(Double(mono.count) / step) + 2)
+        var pos = fractionalPhase
+        let count = mono.count
+        while pos < Double(count) {
+            let idx = Int(floor(pos))
+            let frac = Float(pos - Double(idx))
+            let s0: Float = idx < 0 ? prevSample : mono[idx]
+            let s1: Float = (idx + 1) < count ? mono[idx + 1] : mono[count - 1]
+            out.append(floatToPCM16(s0 + (s1 - s0) * frac))
+            pos += step
+        }
+        fractionalPhase = pos - Double(count)
+        prevSample = mono[count - 1]
+        return out
+    }
+
+    private func floatToPCM16(_ v: Float) -> Int16 {
+        let clamped = max(-1.0, min(1.0, v))
+        return Int16((clamped * 32767.0).rounded())
     }
 }
 
-final class HotSwappableMicCapture: @unchecked Sendable {
+// Input-only microphone capture backed by AudioQueueNewInputWithDispatchQueue.
+// Unlike AVAudioEngine, AudioQueue never constructs a full-duplex CADefaultDeviceAggregate
+// that opens a competing output stream on Bluetooth headphones.
+final class InputOnlyMicCapture: @unchecked Sendable {
     private let writer: FramedStdoutWriter
-    private var engine = AVAudioEngine()
-    private let targetFormat = AVAudioFormat(
-        commonFormat: .pcmFormatInt16,
-        sampleRate: 16000,
-        channels: 1,
-        interleaved: true
-    )!
+    private let controlQueue = DispatchQueue(label: "roso.mic.control")
+    private let callbackQueue = DispatchQueue(label: "roso.mic.callback", qos: .userInitiated)
+    private var queueRef: AudioQueueRef?
+    private var restartWorkItem: DispatchWorkItem?
+    private var listenerInstalled = false
+    private let bufferCount = 4
+    private let bufferByteSize: UInt32 = 1280 // 640 samples = 40ms @ 16kHz Int16 mono
 
     init(writer: FramedStdoutWriter) {
         self.writer = writer
     }
 
-    func start() throws {
-        try installTapAndStart()
-        registerDefaultInputDeviceListener()
+    func start() {
+        controlQueue.async { [weak self] in
+            self?.startQueueLocked()
+            self?.registerDefaultInputDeviceListener()
+        }
     }
 
-    private func installTapAndStart() throws {
-        let input = engine.inputNode
-        let hwFormat = input.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0 else { return }
-        guard let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else { return }
+    private func startQueueLocked() {
+        stopQueueLocked()
 
-        input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+        var format = AudioStreamBasicDescription(
+            mSampleRate: 16000.0,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+            mBytesPerPacket: 2,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 2,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+
+        var newQueue: AudioQueueRef?
+        let createStatus = AudioQueueNewInputWithDispatchQueue(
+            &newQueue,
+            &format,
+            0,
+            callbackQueue
+        ) { [weak self] aq, buf, _, _, _ in
             guard let self else { return }
-            let ratio = 16000.0 / hwFormat.sampleRate
-            let outCapacity = AVAudioFrameCount(max(64, Double(buffer.frameLength) * ratio + 16))
-            guard let converted = AVAudioPCMBuffer(pcmFormat: self.targetFormat, frameCapacity: outCapacity) else {
-                return
+            let byteSize = Int(buf.pointee.mAudioDataByteSize)
+            if byteSize >= 2 {
+                let sampleCount = byteSize / MemoryLayout<Int16>.size
+                let samples = buf.pointee.mAudioData.assumingMemoryBound(to: Int16.self)
+                let ptr = UnsafeBufferPointer(start: samples, count: sampleCount)
+                self.writer.write(track: .mic, pcm16: ptr)
             }
-            var error: NSError?
-            var consumed = false
-            converter.convert(to: converted, error: &error) { _, outStatus in
-                if consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                consumed = true
-                outStatus.pointee = .haveData
-                return buffer
-            }
-            if error == nil, let ch = converted.int16ChannelData?[0], converted.frameLength > 0 {
-                let bufPtr = UnsafeBufferPointer(start: ch, count: Int(converted.frameLength))
-                self.writer.write(track: .mic, pcm16: bufPtr)
+            _ = AudioQueueEnqueueBuffer(aq, buf, 0, nil)
+        }
+
+        guard createStatus == noErr, let aq = newQueue else {
+            FileHandle.standardError.write(
+                Data("AudioQueue mic init warning: OSStatus \(createStatus)\n".utf8)
+            )
+            return
+        }
+
+        for _ in 0..<bufferCount {
+            var bufRef: AudioQueueBufferRef?
+            let allocStatus = AudioQueueAllocateBuffer(aq, bufferByteSize, &bufRef)
+            if allocStatus == noErr, let buf = bufRef {
+                _ = AudioQueueEnqueueBuffer(aq, buf, 0, nil)
             }
         }
-        engine.prepare()
-        try engine.start()
+
+        let startStatus = AudioQueueStart(aq, nil)
+        if startStatus != noErr {
+            AudioQueueDispose(aq, true)
+            FileHandle.standardError.write(
+                Data("AudioQueue mic start warning: OSStatus \(startStatus)\n".utf8)
+            )
+            return
+        }
+
+        queueRef = aq
     }
 
-    private func restartOnDeviceChange() {
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        engine = AVAudioEngine()
-        try? installTapAndStart()
+    private func stopQueueLocked() {
+        if let aq = queueRef {
+            queueRef = nil
+            AudioQueueStop(aq, true)
+            AudioQueueDispose(aq, true)
+        }
+    }
+
+    private func scheduleDebouncedRestart() {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.restartWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.startQueueLocked()
+            }
+            self.restartWorkItem = item
+            self.controlQueue.asyncAfter(deadline: .now() + .milliseconds(350), execute: item)
+        }
     }
 
     private func registerDefaultInputDeviceListener() {
+        guard !listenerInstalled else { return }
+        listenerInstalled = true
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -294,9 +536,9 @@ final class HotSwappableMicCapture: @unchecked Sendable {
         AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
             &address,
-            DispatchQueue.main
+            controlQueue
         ) { [weak self] _, _ in
-            self?.restartOnDeviceChange()
+            self?.scheduleDebouncedRestart()
         }
     }
 }
@@ -307,12 +549,19 @@ struct RosoAudioCaptureMain {
         let args = CommandLine.arguments
         var mode = "dual"
         if let idx = args.firstIndex(of: "--mode"), idx + 1 < args.count {
-            mode = args[idx + 1]
+            let candidate = args[idx + 1]
+            if candidate == "mic" || candidate == "remote" || candidate == "dual" {
+                mode = candidate
+            }
         }
 
         let writer = FramedStdoutWriter()
-        let mic = HotSwappableMicCapture(writer: writer)
-        try? mic.start()
+        var micHolder: InputOnlyMicCapture?
+        if mode != "remote" {
+            let mic = InputOnlyMicCapture(writer: writer)
+            mic.start()
+            micHolder = mic
+        }
 
         let player = EchoFreeAudioPlayer()
         player.startReadingStdin()
@@ -333,8 +582,15 @@ struct RosoAudioCaptureMain {
                         exceptingWindows: []
                     )
                     let config = SCStreamConfiguration()
+                    // Minimize video capture overhead: audio-only capture still requires a display filter.
+                    config.width = 2
+                    config.height = 2
+                    config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+                    config.queueDepth = 1
+                    config.showsCursor = false
+
                     config.capturesAudio = true
-                    config.sampleRate = 16000
+                    config.sampleRate = 48000
                     config.channelCount = 1
                     config.excludesCurrentProcessAudio = true
 
@@ -343,7 +599,12 @@ struct RosoAudioCaptureMain {
                     try stream.addStreamOutput(
                         output,
                         type: .audio,
-                        sampleHandlerQueue: DispatchQueue(label: "roso.system.audio")
+                        sampleHandlerQueue: DispatchQueue(label: "roso.system.audio", qos: .userInitiated)
+                    )
+                    try stream.addStreamOutput(
+                        output,
+                        type: .screen,
+                        sampleHandlerQueue: DispatchQueue(label: "roso.system.screen.discard", qos: .background)
                     )
                     try await stream.startCapture()
                     streamHolder = stream
@@ -356,7 +617,7 @@ struct RosoAudioCaptureMain {
             }
         }
 
-        withExtendedLifetime((mic, player, streamHolder, outputHolder)) {
+        withExtendedLifetime((micHolder, player, streamHolder, outputHolder)) {
             RunLoop.main.run()
         }
     }

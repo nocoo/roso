@@ -78,3 +78,41 @@ func TestSyntheticSourceAndFramedReader(t *testing.T) {
 		t.Fatalf("unexpected framed output: %+v", got)
 	}
 }
+
+func TestNormalizeModeAndSingleTrackStreams(t *testing.T) {
+	if NormalizeMode("remote") != "remote" || NormalizeMode("mic") != "mic" || NormalizeMode("dual") != "dual" || NormalizeMode("") != "dual" {
+		t.Fatalf("unexpected NormalizeMode behavior")
+	}
+
+	src := &SyntheticSource{Interval: 5 * time.Millisecond, FrameLength: 160}
+
+	for _, tc := range []struct {
+		mode       string
+		wantMic    bool
+		wantRemote bool
+	}{
+		{"remote", false, true},
+		{"mic", true, false},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Millisecond)
+		ch := make(chan Frame, 32)
+		if err := src.Stream(ctx, tc.mode, ch); err != nil {
+			cancel()
+			t.Fatalf("Stream(%q) failed: %v", tc.mode, err)
+		}
+		cancel()
+		close(ch)
+		var sawMic, sawRemote bool
+		for f := range ch {
+			if f.Track == TrackMic {
+				sawMic = true
+			}
+			if f.Track == TrackRemote {
+				sawRemote = true
+			}
+		}
+		if sawMic != tc.wantMic || sawRemote != tc.wantRemote {
+			t.Fatalf("mode=%q got mic=%v remote=%v, want mic=%v remote=%v", tc.mode, sawMic, sawRemote, tc.wantMic, tc.wantRemote)
+		}
+	}
+}
