@@ -503,17 +503,14 @@ export interface CloudSyncOverviewPayload {
 export interface AudioIntelSettings {
 	enabled: boolean
 	profile: AudioIntelProfile
-	sidecarUrl: string
 	diarizationModel: string
 	audioJevModel: string
-	idleUnloadSec: number
 }
 
 export interface AudioIntelHealth {
 	reachable: boolean
-	managed: boolean
 	profile: AudioIntelProfile
-	sidecarUrl: string
+	gatewayUrl: string
 	diarization: {
 		ready: boolean
 		model: string

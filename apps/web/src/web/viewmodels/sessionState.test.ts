@@ -651,10 +651,8 @@ describe('sessionState ViewModel reducer', () => {
 			audioIntel: {
 				enabled: false,
 				profile: 'full' as const,
-				sidecarUrl: 'http://127.0.0.1:57068',
-				diarizationModel: 'mlx-community/Nemotron-3-Diarization-8bit',
-				audioJevModel: 'vanch007/Qwen-Audio-3.1-Jev-MLX-4bit',
-				idleUnloadSec: 600,
+				diarizationModel: 'diarization/default',
+				audioJevModel: 'audio-decision/default',
 			},
 			translation: { enabled: false, targetLang: 'zh' as const, scope: 'auto' as const },
 			liveTranslate: {
@@ -819,18 +817,17 @@ describe('sessionState ViewModel reducer', () => {
 		}
 		const reachableHealth = {
 			reachable: true,
-			managed: true,
 			profile: 'full' as const,
-			sidecarUrl: 'http://127.0.0.1:57068',
+			gatewayUrl: 'http://127.0.0.1:37070/v1',
 			diarization: {
 				ready: true,
-				model: 'mlx-community/Nemotron-3-Diarization-8bit',
+				model: 'nemotron-3-diarization-8bit',
 				activeSessions: 0,
 				vramMb: 102.4,
 			},
 			audioJev: {
 				ready: false,
-				model: 'vanch007/Qwen-Audio-3.1-Jev-MLX-4bit',
+				model: 'qwen-audio-3.1-jev-4bit',
 				loaded: false,
 				vramMb: 0,
 			},
@@ -851,7 +848,7 @@ describe('sessionState ViewModel reducer', () => {
 			remoteAudioActive: false,
 			translateEnabled: false,
 		})
-		assert.equal(diarReady.diarization?.model, 'Nemotron-3-Diarization-8bit')
+		assert.equal(diarReady.diarization?.model, 'nemotron-3-diarization-8bit')
 		assert.equal(diarReady.diarization?.state, 'ok')
 		assert.equal(diarReady.diarization?.meta, '102 MB VRAM')
 		assert.equal(diarReady.workspace.label, '整理')
@@ -1677,10 +1674,8 @@ describe('sessionState ViewModel reducer', () => {
 				audioIntel: {
 					enabled: false,
 					profile: 'off',
-					sidecarUrl: '',
 					diarizationModel: '',
 					audioJevModel: '',
-					idleUnloadSec: 600,
 				},
 				translation: { enabled: false, targetLang: 'zh', scope: 'auto' },
 				liveTranslate: {

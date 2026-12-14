@@ -714,9 +714,9 @@ export function summarizeSystemMonitor(input: {
 			meta: vramLabel,
 		}
 	} else if (input.audioIntelHealth) {
-		audioIntelNode = { status: 'error', label: t('未连接', 'Offline'), meta: ':57068' }
+		audioIntelNode = { status: 'error', label: t('未连接', 'Offline'), meta: ':37070' }
 	} else {
-		audioIntelNode = { status: 'idle', label: t('探测中', 'Probing'), meta: ':57068' }
+		audioIntelNode = { status: 'idle', label: t('探测中', 'Probing'), meta: ':37070' }
 	}
 	const audioIntelError = audioIntelEnabled && audioIntelNode.status === 'error'
 
@@ -904,7 +904,7 @@ export function deriveLiveStageModels(input: {
 			diarDetail =
 				latestDiarization?.label ||
 				input.audioIntelHealth?.error ||
-				t('Sidecar 未连接', 'Sidecar offline')
+				t('Kiwy 未连接', 'Kiwy offline')
 		} else if (
 			latestDiarization?.status === 'running' ||
 			(input.remoteAudioActive ?? input.audioActive)

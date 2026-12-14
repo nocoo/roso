@@ -250,12 +250,20 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(pubAfter.stt.segmentationModel, 'typesafe/jev-latest')
 			assert.equal(pubAfter.audioIntel.enabled, false)
 			assert.equal(pubAfter.audioIntel.profile, 'full')
+			assert.equal(pubAfter.audioIntel.diarizationModel, 'diarization/default')
+			assert.equal(pubAfter.audioIntel.audioJevModel, 'audio-decision/default')
 			const updatedIntel = store.update({
-				audioIntel: { enabled: true, profile: 'diarization', idleUnloadSec: 300 },
+				audioIntel: {
+					enabled: true,
+					profile: 'diarization',
+					diarizationModel: 'nemotron-3-diarization-8bit',
+					audioJevModel: 'qwen-audio-3.1-jev-4bit',
+				},
 			})
 			assert.equal(updatedIntel.audioIntel.enabled, true)
 			assert.equal(updatedIntel.audioIntel.profile, 'diarization')
-			assert.equal(updatedIntel.audioIntel.idleUnloadSec, 300)
+			assert.equal(updatedIntel.audioIntel.diarizationModel, 'nemotron-3-diarization-8bit')
+			assert.equal(updatedIntel.audioIntel.audioJevModel, 'qwen-audio-3.1-jev-4bit')
 			// Empty patch preserves existing values across all fallback branches
 			const unchanged = store.update({})
 			assert.equal(unchanged.theme, 'dark')

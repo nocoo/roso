@@ -1,7 +1,4 @@
-import { type ChildProcess, spawn } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs'
-import { dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { readFileSync } from 'node:fs'
 import WebSocket from 'ws'
 import type {
 	AudioIntelHealth,
@@ -11,6 +8,28 @@ import type {
 	TurnEmotion,
 	TurnParalinguistics,
 } from '../shared/types.ts'
+
+export const AUDIO_JEV_EMOTIONS = [
+	'Calm / Neutral',
+	'Angry / Frustrated',
+	'Happy / Amused',
+	'Anxious / Tense',
+] as const
+
+export const AUDIO_JEV_EMOTION_CODES: Record<string, TurnEmotion> = {
+	'Calm / Neutral': 'calm',
+	'Angry / Frustrated': 'angry',
+	'Happy / Amused': 'happy',
+	'Anxious / Tense': 'anxious',
+}
+
+export const AUDIO_JEV_LANGUAGES = [
+	'English',
+	'Mandarin Chinese',
+	'Cantonese',
+	'Japanese',
+	'Spanish',
+] as const
 
 export interface DiarizationSegment {
 	startMs: number
@@ -58,6 +77,17 @@ export interface DiarizationStreamClient {
 	flush(): Promise<void>
 	close(): Promise<void>
 	isOpen(): boolean
+}
+
+export function normalizeKiwyV1BaseUrl(baseUrl: string): string {
+	const cleaned = baseUrl.trim().replace(/\/+$/, '')
+	if (!cleaned) return 'http://127.0.0.1:37070/v1'
+	return cleaned.endsWith('/v1') ? cleaned : `${cleaned}/v1`
+}
+
+export function kiwyOriginFromBaseUrl(baseUrl: string): string {
+	const v1 = normalizeKiwyV1BaseUrl(baseUrl)
+	return v1.slice(0, -'/v1'.length)
 }
 
 export function encodeDiarizePcmFrame(offsetMs: number, pcm16: Int16Array): Buffer {
@@ -121,19 +151,21 @@ export function resolveDiarizedSpeaker(
 }
 
 export function buildDiarizeWsUrl(
-	sidecarUrl: string,
+	kiwyBaseUrl: string,
 	options: {
 		meetingId: string
 		track: AudioTrack
 		prefix: string
+		model?: string
 		sampleRate?: number
 		minSwitchMs?: number
 	},
 ): string {
-	const parsed = new URL(sidecarUrl)
+	const v1 = normalizeKiwyV1BaseUrl(kiwyBaseUrl)
+	const parsed = new URL(`${v1}/audio/diarization/realtime`)
 	parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:'
-	parsed.pathname = `/ws/diarize/${encodeURIComponent(options.meetingId)}`
-	parsed.searchParams.set('track', options.track)
+	parsed.searchParams.set('model', options.model?.trim() || 'diarization/default')
+	parsed.searchParams.set('session_id', `${options.meetingId}:${options.track}`)
 	parsed.searchParams.set('sampleRate', String(options.sampleRate ?? 16000))
 	parsed.searchParams.set('prefix', options.prefix)
 	if (options.minSwitchMs !== undefined) {
@@ -212,10 +244,103 @@ export function parseDiarizationEvent(raw: string): DiarizationEvent | null {
 	return null
 }
 
-const VALID_EMOTIONS = new Set<TurnEmotion>(['calm', 'angry', 'happy', 'anxious'])
+/**
+ * Pure-TS RIFF WAV parser and slice extractor.
+ * Scans chunks properly (never assumes a fixed 44-byte header) and caps clips to maxClipSec.
+ */
+export function extractWavClipBuffer(
+	wavPath: string,
+	startMs: number,
+	endMs: number,
+	maxClipSec = 12,
+): Buffer {
+	const raw = readFileSync(wavPath)
+	if (
+		raw.byteLength < 12 ||
+		raw.toString('ascii', 0, 4) !== 'RIFF' ||
+		raw.toString('ascii', 8, 12) !== 'WAVE'
+	) {
+		throw new Error('Invalid RIFF WAVE file')
+	}
+
+	let audioFormat = 1
+	let channels = 1
+	let sampleRate = 16000
+	let bitsPerSample = 16
+	let blockAlign = 2
+	let fmtFound = false
+	let dataOffset = -1
+	let dataSize = 0
+
+	let offset = 12
+	while (offset + 8 <= raw.byteLength) {
+		const chunkId = raw.toString('ascii', offset, offset + 4)
+		const chunkSize = raw.readUInt32LE(offset + 4)
+		const bodyStart = offset + 8
+		if (chunkId === 'fmt ' && bodyStart + 16 <= raw.byteLength) {
+			audioFormat = raw.readUInt16LE(bodyStart)
+			channels = raw.readUInt16LE(bodyStart + 2)
+			sampleRate = raw.readUInt32LE(bodyStart + 4)
+			blockAlign = raw.readUInt16LE(bodyStart + 12)
+			bitsPerSample = raw.readUInt16LE(bodyStart + 14)
+			fmtFound = true
+		} else if (chunkId === 'data') {
+			dataOffset = bodyStart
+			const remaining = raw.byteLength - bodyStart
+			// Streaming WAV writers may leave placeholder 0xffffffff / >=0x7fffff00 until finalized.
+			dataSize = chunkSize >= 0x7fffff00 || chunkSize > remaining ? remaining : chunkSize
+			break
+		}
+		offset = bodyStart + chunkSize + (chunkSize % 2)
+	}
+
+	if (!fmtFound || dataOffset < 0 || blockAlign <= 0 || sampleRate <= 0) {
+		throw new Error('WAV missing required fmt or data chunks')
+	}
+
+	const totalFrames = Math.floor(dataSize / blockAlign)
+	if (totalFrames <= 0) {
+		throw new Error('WAV contains no audio frames')
+	}
+
+	let safeStartMs = Math.max(0, Math.round(startMs))
+	const safeEndMs = Math.max(safeStartMs, Math.round(endMs))
+	const maxMs = Math.round(maxClipSec * 1000)
+	if (safeEndMs - safeStartMs > maxMs) {
+		safeStartMs = safeEndMs - maxMs
+	}
+
+	const startFrame = Math.min(totalFrames - 1, Math.floor((safeStartMs / 1000) * sampleRate))
+	const requestedEndFrame =
+		safeEndMs > safeStartMs
+			? Math.min(totalFrames, Math.ceil((safeEndMs / 1000) * sampleRate))
+			: totalFrames
+	const endFrame = Math.max(startFrame + 1, requestedEndFrame)
+	const pcmSlice = raw.subarray(
+		dataOffset + startFrame * blockAlign,
+		dataOffset + endFrame * blockAlign,
+	)
+
+	const header = Buffer.alloc(44)
+	header.write('RIFF', 0, 'ascii')
+	header.writeUInt32LE(36 + pcmSlice.byteLength, 4)
+	header.write('WAVE', 8, 'ascii')
+	header.write('fmt ', 12, 'ascii')
+	header.writeUInt32LE(16, 16)
+	header.writeUInt16LE(audioFormat, 20)
+	header.writeUInt16LE(channels, 22)
+	header.writeUInt32LE(sampleRate, 24)
+	header.writeUInt32LE(sampleRate * blockAlign, 28)
+	header.writeUInt16LE(blockAlign, 32)
+	header.writeUInt16LE(bitsPerSample, 34)
+	header.write('data', 36, 'ascii')
+	header.writeUInt32LE(pcmSlice.byteLength, 40)
+	return Buffer.concat([header, pcmSlice])
+}
 
 export async function analyzeTurnAudio(options: {
-	sidecarUrl: string
+	kiwyBaseUrl: string
+	model?: string
 	wavPath: string
 	startMs: number
 	endMs: number
@@ -223,47 +348,106 @@ export async function analyzeTurnAudio(options: {
 	timeoutMs?: number
 	fetchFn?: typeof fetch
 }): Promise<TurnParalinguistics> {
-	const url = `${options.sidecarUrl.replace(/\/+$/, '')}/api/analyze-turn`
+	const v1 = normalizeKiwyV1BaseUrl(options.kiwyBaseUrl)
+	const modelRef = options.model?.trim() || 'audio-decision/default'
+	const profile = options.profile ?? 'full'
+	const clipBytes = extractWavClipBuffer(options.wavPath, options.startMs, options.endMs, 12)
+
+	const queries: Array<Record<string, unknown>> = [
+		{
+			id: 'emotion',
+			task: 'choice',
+			question: 'What is the dominant emotional tone of the speech in audio_0?',
+			criteria: [...AUDIO_JEV_EMOTIONS],
+		},
+		{
+			id: 'conflict',
+			task: 'noul',
+			question: 'Is the speaker arguing, confronting someone, or expressing frustration?',
+		},
+	]
+	if (profile === 'full') {
+		queries.push({
+			id: 'language',
+			task: 'choice',
+			question: 'What language is spoken in audio_0?',
+			criteria: [...AUDIO_JEV_LANGUAGES],
+		})
+	}
+
+	const form = new FormData()
+	form.append('file', new Blob([new Uint8Array(clipBytes)], { type: 'audio/wav' }), 'turn.wav')
+	form.append('model', modelRef)
+	form.append('queries', JSON.stringify(queries))
+
 	const fetchImpl = options.fetchFn ?? fetch
-	const res = await fetchImpl(url, {
+	const t0 = performance.now()
+	const res = await fetchImpl(`${v1}/audio/decisions`, {
 		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({
-			wavPath: options.wavPath,
-			startMs: Math.max(0, Math.round(options.startMs)),
-			endMs: Math.max(0, Math.round(options.endMs)),
-			profile: options.profile ?? 'full',
-		}),
+		headers: { 'X-Kiwy-Caller': 'roso' },
+		body: form,
 		signal: AbortSignal.timeout(options.timeoutMs ?? 25_000),
 	})
 	const data = (await res.json().catch(() => ({}))) as {
-		ok?: boolean
-		error?: string
-		result?: Record<string, unknown>
+		model?: string
+		results?: Array<{
+			id?: string
+			choice?: string
+			probabilities?: Record<string, number>
+			noul?: number
+		}>
+		error?: { message?: string }
 	}
-	if (!res.ok || !data.ok || !data.result) {
-		throw new Error(data.error || `Audio-Jev HTTP ${res.status}`)
+	if (!res.ok || !Array.isArray(data.results)) {
+		throw new Error(data.error?.message || `Kiwy Audio-Decision HTTP ${res.status}`)
 	}
-	const r = data.result
-	const rawEmotion = typeof r.emotion === 'string' ? (r.emotion as TurnEmotion) : 'calm'
-	const emotion: TurnEmotion = VALID_EMOTIONS.has(rawEmotion) ? rawEmotion : 'calm'
+
+	const emoEntry = data.results.find((r) => r.id === 'emotion')
+	const conflictEntry = data.results.find((r) => r.id === 'conflict')
+	const langEntry = data.results.find((r) => r.id === 'language')
+
+	const emotionLabel =
+		typeof emoEntry?.choice === 'string' && emoEntry.choice.trim()
+			? emoEntry.choice.trim()
+			: 'Calm / Neutral'
+	const emotion: TurnEmotion = AUDIO_JEV_EMOTION_CODES[emotionLabel] ?? 'calm'
+	const emotionConfidence =
+		typeof emoEntry?.probabilities?.[emotionLabel] === 'number'
+			? emoEntry.probabilities[emotionLabel]
+			: 0
+	const conflictScore = typeof conflictEntry?.noul === 'number' ? conflictEntry.noul : 0
+	const language =
+		typeof langEntry?.choice === 'string' && langEntry.choice.trim()
+			? langEntry.choice.trim()
+			: undefined
+	const languageConfidence =
+		language && typeof langEntry?.probabilities?.[language] === 'number'
+			? langEntry.probabilities[language]
+			: undefined
+
+	const decodeHeader = Number(res.headers.get('X-Decode-Ms'))
+	const latencyMs =
+		Number.isFinite(decodeHeader) && decodeHeader > 0
+			? Math.round(decodeHeader)
+			: Math.max(1, Math.round(performance.now() - t0))
+
 	return {
 		emotion,
-		emotionLabel:
-			typeof r.emotionLabel === 'string' && r.emotionLabel.trim() ? r.emotionLabel.trim() : emotion,
-		emotionConfidence: typeof r.emotionConfidence === 'number' ? r.emotionConfidence : 0,
-		conflictScore: typeof r.conflictScore === 'number' ? r.conflictScore : 0,
-		...(typeof r.language === 'string' && r.language.trim() ? { language: r.language.trim() } : {}),
-		...(typeof r.languageConfidence === 'number'
-			? { languageConfidence: r.languageConfidence }
+		emotionLabel,
+		emotionConfidence: Number(emotionConfidence.toFixed(4)),
+		conflictScore: Number(conflictScore.toFixed(4)),
+		...(language ? { language } : {}),
+		...(languageConfidence !== undefined
+			? { languageConfidence: Number(languageConfidence.toFixed(4)) }
 			: {}),
-		...(typeof r.latencyMs === 'number' ? { latencyMs: Math.round(r.latencyMs) } : {}),
-		...(typeof r.model === 'string' && r.model.trim() ? { model: r.model.trim() } : {}),
+		latencyMs,
+		model: typeof data.model === 'string' && data.model.trim() ? data.model.trim() : modelRef,
 	}
 }
 
 export async function connectDiarizationStream(options: {
-	sidecarUrl: string
+	kiwyBaseUrl: string
+	model?: string
 	meetingId: string
 	track: AudioTrack
 	prefix: string
@@ -273,14 +457,16 @@ export async function connectDiarizationStream(options: {
 	onEvent: (event: DiarizationEvent) => void
 	onClose?: (info: { code: number; intentional: boolean }) => void
 }): Promise<DiarizationStreamClient> {
-	const wsUrl = buildDiarizeWsUrl(options.sidecarUrl, options)
-	const timeoutMs = options.connectTimeoutMs ?? 2500
+	const wsUrl = buildDiarizeWsUrl(options.kiwyBaseUrl, options)
+	const timeoutMs = options.connectTimeoutMs ?? 5000
 
 	const ws = await new Promise<WebSocket>((resolveWs, rejectWs) => {
-		const socket = new WebSocket(wsUrl)
+		const socket = new WebSocket(wsUrl, {
+			headers: { 'X-Kiwy-Caller': 'roso' },
+		})
 		const timer = setTimeout(() => {
 			socket.terminate()
-			rejectWs(new Error(`Audio-Intel WS connect timeout (${timeoutMs}ms)`))
+			rejectWs(new Error(`Kiwy diarization WS connect timeout (${timeoutMs}ms)`))
 		}, timeoutMs)
 
 		socket.once('open', () => {
@@ -315,7 +501,7 @@ export async function connectDiarizationStream(options: {
 		options.onClose?.({ code, intentional: closingIntentionally })
 	})
 	ws.on('error', () => {
-		// Non-fatal sidecar stream drop: audio capture & STT continue unaffected
+		// Non-fatal diarization stream drop: audio capture & STT continue unaffected
 	})
 
 	return {
@@ -358,17 +544,15 @@ export async function connectDiarizationStream(options: {
 	}
 }
 
-const DEFAULT_SIDECAR_DIR = fileURLToPath(new URL('../../../audio-intel', import.meta.url))
-const DEFAULT_PYTHON_BIN = fileURLToPath(
-	new URL('../../../audio-intel/.venv/bin/python', import.meta.url),
-)
-
-export function offlineAudioIntelHealth(cfg: AudioIntelSettings, error?: string): AudioIntelHealth {
+export function offlineAudioIntelHealth(
+	cfg: AudioIntelSettings,
+	gatewayUrl: string,
+	error?: string,
+): AudioIntelHealth {
 	return {
 		reachable: false,
-		managed: false,
 		profile: cfg.enabled ? cfg.profile : 'off',
-		sidecarUrl: cfg.sidecarUrl,
+		gatewayUrl,
 		diarization: {
 			ready: false,
 			model: cfg.diarizationModel,
@@ -385,272 +569,108 @@ export function offlineAudioIntelHealth(cfg: AudioIntelSettings, error?: string)
 	}
 }
 
-export interface AudioIntelManagerOptions {
-	autoSpawn?: boolean
-	pythonBin?: string
-	sidecarDir?: string
-	logFilePath?: string
-	spawnCommand?: {
-		command: string
-		args: (cfg: AudioIntelSettings) => string[]
+interface KiwyModelEntry {
+	id: string
+	kiwy?: {
+		task?: string
+		runtimeId?: string
+		aliases?: string[]
 	}
-	readyTimeoutMs?: number
-	fetchFn?: typeof fetch
 }
 
-export class AudioIntelSidecarManager {
-	private readonly autoSpawn: boolean
-	private readonly pythonBin: string
-	private readonly sidecarDir: string
-	private readonly logFilePath?: string
-	private readonly spawnCommand?: AudioIntelManagerOptions['spawnCommand']
-	private readonly readyTimeoutMs: number
-	private readonly fetchFn: typeof fetch
-	private child: ChildProcess | null = null
-	private childConfigKey = ''
-	private lastConfig: AudioIntelSettings = {
-		enabled: false,
-		profile: 'full',
-		sidecarUrl: 'http://127.0.0.1:57068',
-		diarizationModel: 'mlx-community/Nemotron-3-Diarization-8bit',
-		audioJevModel: 'vanch007/Qwen-Audio-3.1-Jev-MLX-4bit',
-		idleUnloadSec: 600,
-	}
+interface KiwyRuntimeEntry {
+	id: string
+	status?: string
+	vramMb?: number
+	activeStreams?: number
+}
 
-	constructor(options: AudioIntelManagerOptions = {}) {
-		this.autoSpawn = options.autoSpawn ?? true
-		this.pythonBin = options.pythonBin ?? DEFAULT_PYTHON_BIN
-		this.sidecarDir = options.sidecarDir ?? DEFAULT_SIDECAR_DIR
-		this.logFilePath = options.logFilePath
-		this.spawnCommand = options.spawnCommand
-		this.readyTimeoutMs = options.readyTimeoutMs ?? 10_000
-		this.fetchFn = options.fetchFn ?? fetch
-	}
+function findKiwyModel(
+	models: readonly KiwyModelEntry[],
+	ref: string,
+	expectedTask: 'diarization' | 'audio_decision',
+): KiwyModelEntry | undefined {
+	const trimmed = ref.trim()
+	return models.find(
+		(m) =>
+			m.kiwy?.task === expectedTask &&
+			(m.id === trimmed || (Array.isArray(m.kiwy.aliases) && m.kiwy.aliases.includes(trimmed))),
+	)
+}
 
-	isManagingProcess(): boolean {
-		return Boolean(this.child && this.child.exitCode === null && !this.child.killed)
-	}
+export async function probeKiwyAudioIntel(options: {
+	kiwyBaseUrl: string
+	audioIntel: AudioIntelSettings
+	timeoutMs?: number
+	fetchFn?: typeof fetch
+}): Promise<AudioIntelHealth> {
+	const v1 = normalizeKiwyV1BaseUrl(options.kiwyBaseUrl)
+	const origin = kiwyOriginFromBaseUrl(v1)
+	const cfg = options.audioIntel
+	const fetchImpl = options.fetchFn ?? fetch
+	const timeoutMs = options.timeoutMs ?? 600
 
-	async checkHealth(cfg: AudioIntelSettings = this.lastConfig): Promise<AudioIntelHealth> {
-		const url = cfg.sidecarUrl.replace(/\/+$/, '')
-		try {
-			const res = await this.fetchFn(`${url}/health`, {
-				signal: AbortSignal.timeout(350),
-			})
-			if (!res.ok) {
-				return offlineAudioIntelHealth(cfg, `HTTP ${res.status}`)
-			}
-			const data = (await res.json()) as {
-				ok?: boolean
-				profile?: string
-				diarization?: {
-					ready?: boolean
-					model?: string
-					activeSessions?: number
-					vramMb?: number
-				}
-				audioJev?: {
-					ready?: boolean
-					model?: string
-					loaded?: boolean
-					vramMb?: number
-				}
-			}
-			return {
-				reachable: Boolean(data.ok),
-				managed: this.isManagingProcess(),
-				profile:
-					data.profile === 'off' ||
-					data.profile === 'diarization' ||
-					data.profile === 'lite' ||
-					data.profile === 'full'
-						? data.profile
-						: cfg.profile,
-				sidecarUrl: url,
-				diarization: {
-					ready: Boolean(data.diarization?.ready),
-					model: data.diarization?.model || cfg.diarizationModel,
-					activeSessions: Number(data.diarization?.activeSessions ?? 0),
-					vramMb: Number(data.diarization?.vramMb ?? 0),
-				},
-				audioJev: {
-					ready: Boolean(data.audioJev?.ready),
-					model: data.audioJev?.model || cfg.audioJevModel,
-					loaded: Boolean(data.audioJev?.loaded),
-					vramMb: Number(data.audioJev?.vramMb ?? 0),
-				},
-			}
-		} catch {
-			return offlineAudioIntelHealth(cfg, 'Audio-Intel Sidecar 未运行')
-		}
-	}
-
-	async syncWithSettings(cfg: AudioIntelSettings): Promise<AudioIntelHealth> {
-		this.lastConfig = { ...cfg }
-		if (!cfg.enabled || cfg.profile === 'off') {
-			await this.stopChild()
-			return offlineAudioIntelHealth({ ...cfg, enabled: false, profile: 'off' })
-		}
-
-		const configKey = JSON.stringify([
-			cfg.sidecarUrl,
-			cfg.profile,
-			cfg.diarizationModel,
-			cfg.audioJevModel,
-			cfg.idleUnloadSec,
+	try {
+		const [modelsRes, runtimesRes] = await Promise.all([
+			fetchImpl(`${v1}/models`, {
+				headers: { 'X-Kiwy-Caller': 'roso' },
+				signal: AbortSignal.timeout(timeoutMs),
+			}),
+			fetchImpl(`${origin}/api/runtimes`, {
+				headers: { 'X-Kiwy-Caller': 'roso' },
+				signal: AbortSignal.timeout(timeoutMs),
+			}).catch(() => null),
 		])
 
-		if (this.isManagingProcess() && this.childConfigKey === configKey) {
-			const current = await this.checkHealth(cfg)
-			if (current.reachable) return current
+		if (!modelsRes.ok) {
+			return offlineAudioIntelHealth(cfg, v1, `Kiwy HTTP ${modelsRes.status}`)
 		}
 
-		if (this.isManagingProcess() && this.childConfigKey !== configKey) {
-			await this.stopChild()
-		}
+		const modelsBody = (await modelsRes.json()) as { data?: KiwyModelEntry[] }
+		const models = Array.isArray(modelsBody.data) ? modelsBody.data : []
 
-		const existing = await this.checkHealth(cfg)
-		if (existing.reachable) {
-			return existing
-		}
-
-		if (!this.autoSpawn) {
-			return existing
-		}
-
-		// If a degraded sidecar is still bound to the port (e.g. HTTP 503 after GPU errors),
-		// ask it to shut down cleanly before spawning a fresh managed instance.
-		if (existing.error?.startsWith('HTTP ')) {
-			await this.requestRemoteShutdown(cfg)
-		}
-
-		const cmd = this.spawnCommand?.command ?? this.pythonBin
-		if (!this.spawnCommand && !existsSync(cmd)) {
-			return offlineAudioIntelHealth(cfg, `未找到 Python 环境：${cmd}`)
-		}
-
-		const parsed = new URL(cfg.sidecarUrl)
-		const host = parsed.hostname || '127.0.0.1'
-		const port = parsed.port || '57068'
-		const args = this.spawnCommand
-			? this.spawnCommand.args(cfg)
-			: [
-					'-m',
-					'audio_intel',
-					'--host',
-					host,
-					'--port',
-					port,
-					'--profile',
-					cfg.profile,
-					'--diarization-model',
-					cfg.diarizationModel,
-					'--audio-jev-model',
-					cfg.audioJevModel,
-					'--idle-unload-sec',
-					String(cfg.idleUnloadSec),
-				]
-
-		let logFd: number | null = null
-		if (this.logFilePath) {
-			try {
-				mkdirSync(dirname(this.logFilePath), { recursive: true })
-				logFd = openSync(this.logFilePath, 'a')
-			} catch {
-				logFd = null
+		let runtimes: KiwyRuntimeEntry[] = []
+		if (runtimesRes?.ok) {
+			const rtBody = (await runtimesRes.json().catch(() => ({}))) as {
+				runtimes?: KiwyRuntimeEntry[]
+			}
+			if (Array.isArray(rtBody.runtimes)) {
+				runtimes = rtBody.runtimes
 			}
 		}
-		const spawned = spawn(cmd, args, {
-			cwd: existsSync(this.sidecarDir) ? this.sidecarDir : process.cwd(),
-			stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore',
-			env: { ...process.env },
-		})
-		if (logFd !== null) {
-			try {
-				closeSync(logFd)
-			} catch {
-				// Ignore close error
-			}
+
+		const diarModel = findKiwyModel(models, cfg.diarizationModel, 'diarization')
+		const jevModel = findKiwyModel(models, cfg.audioJevModel, 'audio_decision')
+		const diarRt = diarModel?.kiwy?.runtimeId
+			? runtimes.find((r) => r.id === diarModel.kiwy?.runtimeId)
+			: undefined
+		const jevRt = jevModel?.kiwy?.runtimeId
+			? runtimes.find((r) => r.id === jevModel.kiwy?.runtimeId)
+			: undefined
+
+		const diarReady = Boolean(diarModel)
+		const jevReady = Boolean(jevModel)
+		const jevLoaded = jevRt?.status === 'ready' || jevRt?.status === 'busy'
+
+		return {
+			reachable: diarReady,
+			profile: cfg.enabled ? cfg.profile : 'off',
+			gatewayUrl: v1,
+			diarization: {
+				ready: diarReady,
+				model: diarModel?.id || cfg.diarizationModel,
+				activeSessions: diarRt?.activeStreams ?? 0,
+				vramMb: diarRt?.vramMb ?? 0,
+			},
+			audioJev: {
+				ready: jevReady,
+				model: jevModel?.id || cfg.audioJevModel,
+				loaded: jevLoaded,
+				vramMb: jevRt?.vramMb ?? 0,
+			},
+			...(!diarReady ? { error: `Kiwy 缺少分离模型：${cfg.diarizationModel}` } : {}),
 		}
-		this.child = spawned
-		this.childConfigKey = configKey
-		let spawnErr: string | null = null
-		spawned.once('error', (err) => {
-			spawnErr = err.message
-			if (this.child === spawned) {
-				this.child = null
-				this.childConfigKey = ''
-			}
-		})
-		spawned.once('exit', () => {
-			if (this.child === spawned) {
-				this.child = null
-				this.childConfigKey = ''
-			}
-		})
-
-		const deadline = Date.now() + this.readyTimeoutMs
-		while (Date.now() < deadline) {
-			if (spawnErr) {
-				return offlineAudioIntelHealth(cfg, `Audio-Intel 启动失败：${spawnErr}`)
-			}
-			if (!this.isManagingProcess()) {
-				return offlineAudioIntelHealth(cfg, 'Audio-Intel 进程意外退出')
-			}
-			const h = await this.checkHealth(cfg)
-			if (h.reachable) return h
-			await new Promise((r) => setTimeout(r, 150))
-		}
-		return offlineAudioIntelHealth(cfg, 'Audio-Intel 启动超时')
-	}
-
-	async stopChild(): Promise<void> {
-		const proc = this.child
-		this.child = null
-		this.childConfigKey = ''
-		if (!proc || proc.exitCode !== null) return
-		await new Promise<void>((resolveStop) => {
-			const killTimer = setTimeout(() => {
-				try {
-					proc.kill('SIGKILL')
-				} catch {
-					// Ignore already exited
-				}
-				resolveStop()
-			}, 1500)
-			proc.once('exit', () => {
-				clearTimeout(killTimer)
-				resolveStop()
-			})
-			try {
-				proc.kill('SIGTERM')
-			} catch {
-				clearTimeout(killTimer)
-				resolveStop()
-			}
-		})
-	}
-
-	async requestRemoteShutdown(cfg: AudioIntelSettings = this.lastConfig): Promise<void> {
-		const url = cfg.sidecarUrl.replace(/\/+$/, '')
-		try {
-			await this.fetchFn(`${url}/api/shutdown`, {
-				method: 'POST',
-				signal: AbortSignal.timeout(800),
-			})
-			await new Promise((r) => setTimeout(r, 250))
-		} catch {
-			// Ignore unreachable sidecar
-		}
-	}
-
-	async restartSidecar(cfg: AudioIntelSettings = this.lastConfig): Promise<AudioIntelHealth> {
-		await this.requestRemoteShutdown(cfg)
-		await this.stopChild()
-		return this.syncWithSettings(cfg)
-	}
-
-	async close(): Promise<void> {
-		await this.stopChild()
+	} catch {
+		return offlineAudioIntelHealth(cfg, v1, 'Kiwy 本地网关未运行')
 	}
 }

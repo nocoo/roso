@@ -296,7 +296,7 @@ export function SystemMonitorPanel({
 							</PopoverTrigger>
 						</TooltipTrigger>
 						<TooltipContent side="right">
-							{`${summary.subsystems.daemon.label} · Helper ${summary.subsystems.helper.label} · Sidecar ${summary.subsystems.audioIntel.label} · Jev ${summary.subsystems.jev.label}`}
+							{`${summary.subsystems.daemon.label} · Helper ${summary.subsystems.helper.label} · Kiwy ${summary.subsystems.audioIntel.label} · Jev ${summary.subsystems.jev.label}`}
 						</TooltipContent>
 					</Tooltip>
 				</div>
@@ -358,12 +358,12 @@ export function SystemMonitorPanel({
 
 						<div
 							className={`roso-hud-sidecar is-${healthDotClass(summary.subsystems.audioIntel.status)}`}
-							title={`Sidecar: ${summary.subsystems.audioIntel.label} (${summary.subsystems.audioIntel.meta})`}
+							title={`Kiwy: ${summary.subsystems.audioIntel.label} (${summary.subsystems.audioIntel.meta})`}
 						>
 							<span className="inline-flex min-w-0 items-center gap-1.5">
 								<Cpu className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
 								<span className="font-basalt-mono text-basalt-xs font-medium text-basalt-muted-foreground">
-									Sidecar
+									Kiwy
 								</span>
 							</span>
 							<span className="inline-flex min-w-0 items-center gap-1.5">

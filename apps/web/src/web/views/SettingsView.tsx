@@ -214,14 +214,11 @@ export function SettingsView({
 			? settings.audioIntel.profile
 			: 'full',
 	)
-	const [audioIntelSidecarUrl, setAudioIntelSidecarUrl] = useState(
-		settings?.audioIntel.sidecarUrl ?? 'http://127.0.0.1:57068',
-	)
 	const [audioIntelDiarModel, setAudioIntelDiarModel] = useState(
-		settings?.audioIntel.diarizationModel ?? 'mlx-community/Nemotron-3-Diarization-8bit',
+		settings?.audioIntel.diarizationModel ?? 'diarization/default',
 	)
-	const [audioIntelIdleMin, setAudioIntelIdleMin] = useState(
-		String(Math.round((settings?.audioIntel.idleUnloadSec ?? 600) / 60)),
+	const [audioIntelJevModel, setAudioIntelJevModel] = useState(
+		settings?.audioIntel.audioJevModel ?? 'audio-decision/default',
 	)
 
 	const [transEnabled, setTransEnabled] = useState(settings?.translation.enabled ?? false)
@@ -308,9 +305,8 @@ export function SettingsView({
 				? settings.audioIntel.profile
 				: 'full',
 		)
-		setAudioIntelSidecarUrl(settings.audioIntel.sidecarUrl)
 		setAudioIntelDiarModel(settings.audioIntel.diarizationModel)
-		setAudioIntelIdleMin(String(Math.round(settings.audioIntel.idleUnloadSec / 60)))
+		setAudioIntelJevModel(settings.audioIntel.audioJevModel)
 		setTransEnabled(settings.translation.enabled)
 		setTransLang(settings.translation.targetLang)
 		setTransScope(settings.translation.scope)
@@ -364,9 +360,8 @@ export function SettingsView({
 				audioIntel: {
 					enabled: audioIntelEnabled,
 					profile: audioIntelProfile,
-					sidecarUrl: audioIntelSidecarUrl,
 					diarizationModel: audioIntelDiarModel,
-					idleUnloadSec: Math.max(0, (Number.parseInt(audioIntelIdleMin, 10) || 0) * 60),
+					audioJevModel: audioIntelJevModel,
 				},
 				translation: {
 					enabled: transEnabled,
@@ -432,10 +427,8 @@ export function SettingsView({
 					(settings.audioIntel.profile && settings.audioIntel.profile !== 'off'
 						? settings.audioIntel.profile
 						: 'full') ||
-				audioIntelSidecarUrl !== settings.audioIntel.sidecarUrl ||
 				audioIntelDiarModel !== settings.audioIntel.diarizationModel ||
-				Math.max(0, (Number.parseInt(audioIntelIdleMin, 10) || 0) * 60) !==
-					settings.audioIntel.idleUnloadSec ||
+				audioIntelJevModel !== settings.audioIntel.audioJevModel ||
 				transEnabled !== settings.translation.enabled ||
 				transLang !== settings.translation.targetLang ||
 				transScope !== settings.translation.scope ||
@@ -1288,8 +1281,8 @@ export function SettingsView({
 							<SectionRule
 								title={t('本地音频智能', 'Local Audio Intel')}
 								hint={t(
-									'Apple Silicon MLX Sidecar · Nemotron 实时说话人分离与 Audio-Jev 声学理解',
-									'Apple Silicon MLX Sidecar · Nemotron real-time diarization & Audio-Jev paralinguistics',
+									'通过本机 Kiwy 网关运行 · Nemotron 实时说话人分离与 Audio-Jev 声学理解',
+									'Powered by local Kiwy gateway · Nemotron real-time diarization & Audio-Jev paralinguistics',
 								)}
 							>
 								<LayerCard>
@@ -1301,8 +1294,8 @@ export function SettingsView({
 												</Text>
 												<Text size="sm" tone="muted">
 													{t(
-														'开启后 Daemon 自动托管本机 MLX 进程，实时分离说话人并跳过云端批量校准',
-														'Daemon manages the local MLX process for real-time diarization and skips cloud batch calibration',
+														'开启后通过本机 Kiwy 网关执行实时说话人分离与副语言分析，权重与显存由 Kiwy 统一托管',
+														'Runs real-time diarization and paralinguistics via local Kiwy gateway with unified weight & VRAM lifecycle',
 													)}
 												</Text>
 											</div>
@@ -1318,8 +1311,8 @@ export function SettingsView({
 										<Field
 											label={t('音频智能档位', 'Audio Intel Profile')}
 											hint={t(
-												'分离模型常驻约 130 MB；Audio-Jev 按需加载，空闲后自动卸载释放内存',
-												'Diarization stays resident (~130 MB); Audio-Jev loads on demand and unloads when idle',
+												'分离模型常驻约 130 MB；Audio-Jev 按需加载并由 Kiwy 空闲回收显存',
+												'Diarization uses ~130 MB; Audio-Jev loads on demand and is idle-reaped by Kiwy',
 											)}
 										>
 											<Select
@@ -1338,8 +1331,8 @@ export function SettingsView({
 													</SelectItem>
 													<SelectItem value="lite">
 														{t(
-															'轻量声学理解 · Nemotron + Audio-Jev Tiny (~2.2 GB)',
-															'Lite Audio Intel · Nemotron + Audio-Jev Tiny (~2.2 GB)',
+															'轻量声学理解 · Nemotron + Audio-Jev（仅情绪与冲突）',
+															'Lite Audio Intel · Nemotron + Audio-Jev (emotion & conflict)',
 														)}
 													</SelectItem>
 													<SelectItem value="full">
@@ -1353,56 +1346,35 @@ export function SettingsView({
 										</Field>
 
 										<Field
-											label={t('说话人分离模型', 'Diarization Model')}
+											label={t('Kiwy 模型别名', 'Kiwy Model Aliases')}
 											hint={t(
-												'使用 Nemotron-3-Diarization-8bit 内置 512 维声纹锚点实现跨段全局对齐',
-												'Uses Nemotron-3-Diarization-8bit 512-dim voiceprint anchors for cross-segment alignment',
-											)}
-										>
-											<Input
-												aria-label={t('说话人分离模型', 'Diarization Model')}
-												value={audioIntelDiarModel}
-												onChange={(e) => setAudioIntelDiarModel(e.target.value)}
-												className="font-basalt-mono"
-											/>
-										</Field>
-
-										<Field
-											label={t('Sidecar 地址与空闲卸载', 'Sidecar URL & Idle Unload')}
-											hint={t(
-												'默认由 Daemon 自动拉起 127.0.0.1:57068；填 0 表示常驻不自动卸载',
-												'Auto-spawned on 127.0.0.1:57068 by default; set 0 to keep resident',
+												'复用上方「语音转录」中的 Kiwy Base URL（默认 http://127.0.0.1:37070/v1），使用逻辑别名解耦权重路径',
+												'Reuses Kiwy Base URL from Speech-to-Text (default http://127.0.0.1:37070/v1) with logical aliases',
 											)}
 										>
 											<div className="flex flex-wrap items-center gap-basalt-space-sm">
 												<Input
-													aria-label={t('Audio-Intel Sidecar 地址', 'Audio-Intel Sidecar URL')}
-													value={audioIntelSidecarUrl}
-													onChange={(e) => setAudioIntelSidecarUrl(e.target.value)}
-													className="min-w-48 flex-1 font-basalt-mono"
+													aria-label={t('说话人分离模型', 'Diarization Model')}
+													value={audioIntelDiarModel}
+													onChange={(e) => setAudioIntelDiarModel(e.target.value)}
+													className="min-w-44 flex-1 font-basalt-mono"
 												/>
 												<Input
-													aria-label={t('空闲卸载分钟数', 'Idle unload minutes')}
-													type="number"
-													min={0}
-													max={180}
-													value={audioIntelIdleMin}
-													onChange={(e) => setAudioIntelIdleMin(e.target.value)}
-													className="w-28 font-basalt-mono tabular-nums"
+													aria-label={t('声学决策模型', 'Audio-Jev Model')}
+													value={audioIntelJevModel}
+													onChange={(e) => setAudioIntelJevModel(e.target.value)}
+													className="min-w-44 flex-1 font-basalt-mono"
 												/>
-												<Text size="sm" tone="muted" className="shrink-0">
-													{t('分钟后卸载', 'min idle unload')}
-												</Text>
 											</div>
 										</Field>
 
 										<Separator />
 
 										<Field
-											label={t('Sidecar 状态', 'Sidecar Status')}
+											label={t('Kiwy 音频智能状态', 'Kiwy Audio-Intel Status')}
 											hint={t(
-												'保存设置后会立即按开关拉起或停止本地 MLX 进程',
-												'Starts or stops the local MLX process immediately after saving',
+												'由本机 Kiwy 网关按需拉起 worker 并在空闲时自动卸载释放显存',
+												'Kiwy spawns isolated MLX workers on demand and unloads them when idle',
 											)}
 										>
 											<div className="flex flex-wrap items-center gap-basalt-space-sm">
@@ -1418,11 +1390,11 @@ export function SettingsView({
 												>
 													{audioIntelHealth?.reachable
 														? t(
-																`运行中 · ${Math.round(audioIntelHealth.diarization.vramMb + audioIntelHealth.audioJev.vramMb)} MB VRAM`,
-																`Running · ${Math.round(audioIntelHealth.diarization.vramMb + audioIntelHealth.audioJev.vramMb)} MB VRAM`,
+																`Kiwy 就绪 · ${Math.round(audioIntelHealth.diarization.vramMb + audioIntelHealth.audioJev.vramMb)} MB VRAM`,
+																`Kiwy Ready · ${Math.round(audioIntelHealth.diarization.vramMb + audioIntelHealth.audioJev.vramMb)} MB VRAM`,
 															)
 														: audioIntelEnabled
-															? t('未连接（保存后自动拉起）', 'Offline (starts on save)')
+															? t('Kiwy 未连接', 'Kiwy Offline')
 															: t('已关闭', 'Disabled')}
 												</Badge>
 												<TestButton target="audioIntel" onTest={onTestConnection} notify={notify} />

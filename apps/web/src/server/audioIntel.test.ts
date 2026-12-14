@@ -1,22 +1,68 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { createServer } from 'node:http'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { WebSocketServer } from 'ws'
 import type { AudioIntelSettings } from '../shared/types.ts'
 import {
-	AudioIntelSidecarManager,
 	analyzeTurnAudio,
 	buildDiarizeWsUrl,
 	connectDiarizationStream,
 	type DiarizationEvent,
 	encodeDiarizePcmFrame,
+	extractWavClipBuffer,
+	kiwyOriginFromBaseUrl,
+	normalizeKiwyV1BaseUrl,
+	offlineAudioIntelHealth,
 	parseDiarizationEvent,
+	probeKiwyAudioIntel,
 	resolveDiarizedSpeaker,
 } from './audioIntel.ts'
 
-describe('AudioIntel Client & Sidecar Manager', () => {
-	it('encodes binary PCM frames, builds WS URLs, parses events, and resolves dominant speakers', () => {
+function makeTestWav(
+	durationMs: number,
+	options: { sampleRate?: number; junkChunk?: boolean; streamingDataSize?: boolean } = {},
+): Buffer {
+	const sampleRate = options.sampleRate ?? 16000
+	const sampleCount = Math.max(1, Math.round((durationMs / 1000) * sampleRate))
+	const pcm = Buffer.alloc(sampleCount * 2)
+	for (let i = 0; i < sampleCount; i += 1) {
+		pcm.writeInt16LE((i % 200) * 50 - 5000, i * 2)
+	}
+	const fmt = Buffer.alloc(24)
+	fmt.write('fmt ', 0, 'ascii')
+	fmt.writeUInt32LE(16, 4)
+	fmt.writeUInt16LE(1, 8)
+	fmt.writeUInt16LE(1, 10)
+	fmt.writeUInt32LE(sampleRate, 12)
+	fmt.writeUInt32LE(sampleRate * 2, 16)
+	fmt.writeUInt16LE(2, 20)
+	fmt.writeUInt16LE(16, 22)
+
+	const junk = options.junkChunk
+		? Buffer.concat([Buffer.from('JUNK'), Buffer.from([5, 0, 0, 0]), Buffer.alloc(6)])
+		: Buffer.alloc(0)
+	const dataHeader = Buffer.alloc(8)
+	dataHeader.write('data', 0, 'ascii')
+	dataHeader.writeUInt32LE(options.streamingDataSize ? 0xffffffff : pcm.byteLength, 4)
+
+	const body = Buffer.concat([fmt, junk, dataHeader, pcm])
+	const riff = Buffer.alloc(12)
+	riff.write('RIFF', 0, 'ascii')
+	riff.writeUInt32LE(4 + body.byteLength, 4)
+	riff.write('WAVE', 8, 'ascii')
+	return Buffer.concat([riff, body])
+}
+
+describe('AudioIntel Kiwy Client & Health Probe', () => {
+	it('normalizes Kiwy URLs, encodes PCM frames, parses events, and resolves dominant speakers', () => {
+		assert.equal(normalizeKiwyV1BaseUrl('http://127.0.0.1:37070/'), 'http://127.0.0.1:37070/v1')
+		assert.equal(normalizeKiwyV1BaseUrl('http://127.0.0.1:37070/v1/'), 'http://127.0.0.1:37070/v1')
+		assert.equal(normalizeKiwyV1BaseUrl(''), 'http://127.0.0.1:37070/v1')
+		assert.equal(kiwyOriginFromBaseUrl('http://127.0.0.1:37070/v1'), 'http://127.0.0.1:37070')
+
 		const pcm = new Int16Array([1000, -1000, 2000])
 		const frame = encodeDiarizePcmFrame(1250, pcm)
 		assert.equal(frame.byteLength, 8 + 6)
@@ -24,14 +70,24 @@ describe('AudioIntel Client & Sidecar Manager', () => {
 		assert.equal(frame.readInt16LE(8), 1000)
 		assert.equal(frame.readInt16LE(10), -1000)
 
-		const wsUrl = buildDiarizeWsUrl('http://127.0.0.1:57068', {
+		const wsUrl = buildDiarizeWsUrl('http://127.0.0.1:37070/v1', {
 			meetingId: 'mtg 1',
 			track: 'remote',
 			prefix: '远端',
+			model: 'diarization/default',
 			minSwitchMs: 500,
 		})
-		assert.match(wsUrl, /^ws:\/\/127\.0\.0\.1:57068\/ws\/diarize\/mtg%201\?/)
+		assert.match(wsUrl, /^ws:\/\/127\.0\.0\.1:37070\/v1\/audio\/diarization\/realtime\?/)
+		assert.match(wsUrl, /model=diarization%2Fdefault/)
+		assert.match(wsUrl, /session_id=mtg\+1%3Aremote/)
 		assert.match(wsUrl, /minSwitchMs=500/)
+
+		const wssUrl = buildDiarizeWsUrl('https://kiwy.dev.hexly.ai', {
+			meetingId: 'mtg2',
+			track: 'mic',
+			prefix: 'speaker',
+		})
+		assert.match(wssUrl, /^wss:\/\/kiwy\.dev\.hexly\.ai\/v1\/audio\/diarization\/realtime\?/)
 
 		assert.equal(parseDiarizationEvent('invalid-json'), null)
 		assert.equal(parseDiarizationEvent('{"type":"unknown"}'), null)
@@ -87,7 +143,6 @@ describe('AudioIntel Client & Sidecar Manager', () => {
 			{ type: 'error', message: 'Metal crash' },
 		)
 
-		// Overlap & nearest fallback resolution
 		assert.deepEqual(resolveDiarizedSpeaker({ startMs: 0, endMs: 1000 }, [], '远端'), {
 			speaker: '远端',
 			overlap: false,
@@ -110,14 +165,134 @@ describe('AudioIntel Client & Sidecar Manager', () => {
 		})
 	})
 
-	it('streams binary frames over WS and receives diarization events + flush', async () => {
+	it('slices RIFF WAV files cleanly and calls Kiwy /v1/audio/decisions', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-audio-intel-'))
+		try {
+			const wavPath = join(dir, 'meeting.wav')
+			writeFileSync(wavPath, makeTestWav(15_000, { junkChunk: true, streamingDataSize: true }))
+
+			// Long slice >12s is capped cleanly to 12s
+			const capped = extractWavClipBuffer(wavPath, 0, 15_000, 12)
+			assert.equal(capped.toString('ascii', 0, 4), 'RIFF')
+			assert.equal(capped.readUInt32LE(40), 12 * 16000 * 2)
+
+			const badWavPath = join(dir, 'bad.wav')
+			writeFileSync(badWavPath, Buffer.from('not-a-wav'))
+			assert.throws(() => extractWavClipBuffer(badWavPath, 0, 1000), /Invalid RIFF WAVE/)
+
+			const noDataWavPath = join(dir, 'nodata.wav')
+			const noData = Buffer.alloc(12)
+			noData.write('RIFF', 0, 'ascii')
+			noData.writeUInt32LE(4, 4)
+			noData.write('WAVE', 8, 'ascii')
+			writeFileSync(noDataWavPath, noData)
+			assert.throws(() => extractWavClipBuffer(noDataWavPath, 0, 1000), /missing required/)
+
+			const emptyWavPath = join(dir, 'empty.wav')
+			const emptyWav = makeTestWav(100)
+			emptyWav.writeUInt32LE(0, 40)
+			writeFileSync(emptyWavPath, emptyWav.subarray(0, 44))
+			assert.throws(() => extractWavClipBuffer(emptyWavPath, 0, 1000), /no audio frames/)
+
+			// Full profile decision call to Kiwy
+			let capturedUrl = ''
+			let capturedCaller = ''
+			const okPara = await analyzeTurnAudio({
+				kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
+				model: 'audio-decision/default',
+				wavPath,
+				startMs: 1000,
+				endMs: 4200,
+				profile: 'full',
+				fetchFn: (async (url: string | URL | Request, init?: RequestInit) => {
+					capturedUrl = String(url)
+					capturedCaller = (init?.headers as Record<string, string>)?.['X-Kiwy-Caller'] ?? ''
+					return new Response(
+						JSON.stringify({
+							task: 'audio_decision',
+							model: 'qwen-audio-3.1-jev-4bit',
+							duration: 3.2,
+							results: [
+								{
+									id: 'emotion',
+									task: 'choice',
+									choice: 'Angry / Frustrated',
+									probabilities: { 'Angry / Frustrated': 0.89 },
+								},
+								{ id: 'conflict', task: 'noul', noul: 0.92 },
+								{
+									id: 'language',
+									task: 'choice',
+									choice: 'English',
+									probabilities: { English: 0.98 },
+								},
+							],
+						}),
+						{ status: 200, headers: { 'X-Decode-Ms': '310.4' } },
+					)
+				}) as typeof fetch,
+			})
+			assert.equal(capturedUrl, 'http://127.0.0.1:37070/v1/audio/decisions')
+			assert.equal(capturedCaller, 'roso')
+			assert.equal(okPara.emotion, 'angry')
+			assert.equal(okPara.emotionConfidence, 0.89)
+			assert.equal(okPara.conflictScore, 0.92)
+			assert.equal(okPara.language, 'English')
+			assert.equal(okPara.languageConfidence, 0.98)
+			assert.equal(okPara.latencyMs, 310)
+			assert.equal(okPara.model, 'qwen-audio-3.1-jev-4bit')
+
+			// Lite profile without language & non-ok error handling
+			const litePara = await analyzeTurnAudio({
+				kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
+				wavPath,
+				startMs: 0,
+				endMs: 1000,
+				profile: 'lite',
+				fetchFn: (async () =>
+					new Response(
+						JSON.stringify({
+							task: 'audio_decision',
+							results: [
+								{ id: 'emotion', task: 'choice', choice: 'Calm / Neutral', probabilities: {} },
+								{ id: 'conflict', task: 'noul', noul: 0.05 },
+							],
+						}),
+						{ status: 200 },
+					)) as typeof fetch,
+			})
+			assert.equal(litePara.emotion, 'calm')
+			assert.equal(litePara.language, undefined)
+
+			await assert.rejects(
+				() =>
+					analyzeTurnAudio({
+						kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
+						wavPath,
+						startMs: 0,
+						endMs: 2000,
+						fetchFn: (async () =>
+							new Response(JSON.stringify({ error: { message: 'Audio too long' } }), {
+								status: 400,
+							})) as typeof fetch,
+					}),
+				/Audio too long/,
+			)
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('streams binary frames over Kiwy WS and probes Kiwy /v1/models + /api/runtimes health', async () => {
 		const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' })
 		await once(wss, 'listening')
 		const addr = wss.address()
 		const port = typeof addr === 'object' && addr ? addr.port : 0
 
 		const offsetsReceived: number[] = []
-		wss.on('connection', (socket) => {
+		let seenCaller = ''
+		wss.on('connection', (socket, req) => {
+			seenCaller = String(req.headers['x-kiwy-caller'] ?? '')
 			socket.on('message', (data, isBinary) => {
 				if (isBinary && Buffer.isBuffer(data) && data.byteLength >= 8) {
 					offsetsReceived.push(Number(data.readBigUInt64LE(0)))
@@ -148,7 +323,8 @@ describe('AudioIntel Client & Sidecar Manager', () => {
 		try {
 			const events: DiarizationEvent[] = []
 			const client = await connectDiarizationStream({
-				sidecarUrl: `http://127.0.0.1:${port}`,
+				kiwyBaseUrl: `http://127.0.0.1:${port}/v1`,
+				model: 'diarization/default',
 				meetingId: 'mtg-ws',
 				track: 'remote',
 				prefix: '远端',
@@ -160,158 +336,18 @@ describe('AudioIntel Client & Sidecar Manager', () => {
 			await client.flush()
 			await client.close()
 			assert.equal(client.isOpen(), false)
+			assert.equal(seenCaller, 'roso')
 			assert.deepEqual(offsetsReceived, [1000])
 			assert.equal(events.length, 2)
 			assert.equal(events[1]?.type, 'speaker_change')
 		} finally {
 			wss.close()
 		}
-	})
 
-	it('spawns, probes, restarts on profile change, and stops sidecar process according to settings', async () => {
-		// Reserve an ephemeral free port for our lightweight Node mock sidecar process
-		const probeSrv = createServer()
-		probeSrv.listen(0, '127.0.0.1')
-		await once(probeSrv, 'listening')
-		const freePort =
-			typeof probeSrv.address() === 'object' && probeSrv.address()
-				? (probeSrv.address() as { port: number }).port
-				: 0
-		probeSrv.close()
-		await once(probeSrv, 'close')
-
-		const mockServerScript = `
-			const http = require('node:http');
-			const port = Number(process.argv[1]);
-			const profile = process.argv[2];
-			const srv = http.createServer((req, res) => {
-				if (req.url === '/health') {
-					res.writeHead(200, { 'Content-Type': 'application/json' });
-					res.end(JSON.stringify({
-						ok: true,
-						profile,
-						diarization: { ready: true, model: 'mock-nemotron', activeSessions: 0, vramMb: 102.4 },
-						audioJev: { ready: false, model: 'mock-jev', loaded: false, vramMb: 0 },
-					}));
-					return;
-				}
-				res.writeHead(404);
-				res.end();
-			});
-			srv.listen(port, '127.0.0.1');
-			process.on('SIGTERM', () => srv.close(() => process.exit(0)));
-		`
-
-		const baseCfg: AudioIntelSettings = {
-			enabled: true,
-			profile: 'diarization',
-			sidecarUrl: `http://127.0.0.1:${freePort}`,
-			diarizationModel: 'mock-nemotron',
-			audioJevModel: 'mock-jev',
-			idleUnloadSec: 600,
-		}
-
-		const manager = new AudioIntelSidecarManager({
-			autoSpawn: true,
-			readyTimeoutMs: 4000,
-			spawnCommand: {
-				command: process.execPath,
-				args: (cfg) => ['-e', mockServerScript, String(freePort), cfg.profile],
-			},
-		})
-
-		try {
-			// 1. Disabled setting does not spawn
-			const offHealth = await manager.syncWithSettings({ ...baseCfg, enabled: false })
-			assert.equal(offHealth.reachable, false)
-			assert.equal(manager.isManagingProcess(), false)
-
-			// 2. Enabling spawns sidecar and reaches healthy state
-			const onHealth = await manager.syncWithSettings(baseCfg)
-			assert.equal(onHealth.reachable, true)
-			assert.equal(onHealth.managed, true)
-			assert.equal(onHealth.profile, 'diarization')
-			assert.equal(onHealth.diarization.vramMb, 102.4)
-			assert.equal(manager.isManagingProcess(), true)
-
-			// 3. Re-syncing identical config reuses existing managed process
-			const sameHealth = await manager.syncWithSettings(baseCfg)
-			assert.equal(sameHealth.reachable, true)
-
-			// 4. Changing profile restarts sidecar cleanly with updated profile
-			const fullHealth = await manager.syncWithSettings({ ...baseCfg, profile: 'full' })
-			assert.equal(fullHealth.reachable, true)
-			assert.equal(fullHealth.profile, 'full')
-
-			// 5. Disabling stops managed sidecar cleanly
-			const stoppedHealth = await manager.syncWithSettings({ ...baseCfg, enabled: false })
-			assert.equal(stoppedHealth.reachable, false)
-			assert.equal(manager.isManagingProcess(), false)
-		} finally {
-			await manager.close()
-		}
-
-		// Non-200 HTTP response & autoSpawn=false & already-reachable external sidecar
-		const httpErrManager = new AudioIntelSidecarManager({
-			autoSpawn: false,
-			fetchFn: (async () => new Response('down', { status: 503 })) as typeof fetch,
-		})
-		const errHealth = await httpErrManager.syncWithSettings(baseCfg)
-		assert.equal(errHealth.reachable, false)
-		assert.equal(errHealth.error, 'HTTP 503')
-
-		const externalManager = new AudioIntelSidecarManager({
-			autoSpawn: false,
-			fetchFn: (async () =>
-				new Response(
-					JSON.stringify({
-						ok: true,
-						profile: 'unknown-profile',
-						diarization: { ready: true },
-						audioJev: { ready: false },
-					}),
-					{ status: 200 },
-				)) as typeof fetch,
-		})
-		const extHealth = await externalManager.syncWithSettings(baseCfg)
-		assert.equal(extHealth.reachable, true)
-		assert.equal(extHealth.managed, false)
-		assert.equal(extHealth.profile, 'diarization')
-
-		// Early crash exit reports cleanly
-		const crashManager = new AudioIntelSidecarManager({
-			autoSpawn: true,
-			readyTimeoutMs: 1500,
-			spawnCommand: {
-				command: process.execPath,
-				args: () => ['-e', 'process.exit(1)'],
-			},
-		})
-		const crashHealth = await crashManager.syncWithSettings({
-			...baseCfg,
-			sidecarUrl: 'http://127.0.0.1:1',
-		})
-		assert.equal(crashHealth.reachable, false)
-		assert.match(crashHealth.error ?? '', /退出/)
-
-		// Missing python binary gracefully reports offline without throwing
-		const missingManager = new AudioIntelSidecarManager({
-			autoSpawn: true,
-			pythonBin: '/nonexistent/python-bin',
-			readyTimeoutMs: 500,
-		})
-		const missingHealth = await missingManager.syncWithSettings({
-			...baseCfg,
-			sidecarUrl: 'http://127.0.0.1:1',
-		})
-		assert.equal(missingHealth.reachable, false)
-		assert.match(missingHealth.error ?? '', /Python/)
-
-		// WS connection failure rejects cleanly
 		await assert.rejects(
 			() =>
 				connectDiarizationStream({
-					sidecarUrl: 'http://127.0.0.1:1',
+					kiwyBaseUrl: 'http://127.0.0.1:1/v1',
 					meetingId: 'mtg-fail',
 					track: 'remote',
 					prefix: '远端',
@@ -321,61 +357,91 @@ describe('AudioIntel Client & Sidecar Manager', () => {
 			/ECONNREFUSED|timeout|connect/i,
 		)
 
-		// analyzeTurnAudio success + error contract
-		const okPara = await analyzeTurnAudio({
-			sidecarUrl: 'http://127.0.0.1:57068',
-			wavPath: '/tmp/sample.wav',
-			startMs: 1000,
-			endMs: 4200,
+		const baseCfg: AudioIntelSettings = {
+			enabled: true,
 			profile: 'full',
-			fetchFn: (async () =>
-				new Response(
+			diarizationModel: 'diarization/default',
+			audioJevModel: 'audio-decision/default',
+		}
+
+		const healthy = await probeKiwyAudioIntel({
+			kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
+			audioIntel: baseCfg,
+			fetchFn: (async (url: string | URL | Request) => {
+				const s = String(url)
+				if (s.endsWith('/v1/models')) {
+					return new Response(
+						JSON.stringify({
+							data: [
+								{
+									id: 'nemotron-3-diarization-8bit',
+									kiwy: {
+										task: 'diarization',
+										runtimeId: 'mlx-audio-diarizer',
+										aliases: ['diarization/default'],
+									},
+								},
+								{
+									id: 'qwen-audio-3.1-jev-4bit',
+									kiwy: {
+										task: 'audio_decision',
+										runtimeId: 'mlx-audio-jev',
+										aliases: ['audio-decision/default'],
+									},
+								},
+							],
+						}),
+						{ status: 200 },
+					)
+				}
+				return new Response(
 					JSON.stringify({
-						ok: true,
-						result: {
-							emotion: 'angry',
-							emotionLabel: 'Angry / Frustrated',
-							emotionConfidence: 0.89,
-							conflictScore: 0.92,
-							language: 'English',
-							languageConfidence: 0.98,
-							latencyMs: 310,
-							model: 'mock-jev',
-						},
+						runtimes: [
+							{ id: 'mlx-audio-diarizer', status: 'ready', vramMb: 102.1, activeStreams: 1 },
+							{ id: 'mlx-audio-jev', status: 'ready', vramMb: 20358.9, activeStreams: 0 },
+						],
 					}),
 					{ status: 200 },
-				)) as typeof fetch,
-		})
-		assert.equal(okPara.emotion, 'angry')
-		assert.equal(okPara.conflictScore, 0.92)
-		assert.equal(okPara.language, 'English')
-
-		await assert.rejects(
-			() =>
-				analyzeTurnAudio({
-					sidecarUrl: 'http://127.0.0.1:57068',
-					wavPath: '/tmp/missing.wav',
-					startMs: 0,
-					endMs: 2000,
-					fetchFn: (async () =>
-						new Response(JSON.stringify({ ok: false, error: 'WAV not found' }), {
-							status: 400,
-						})) as typeof fetch,
-				}),
-			/WAV not found/,
-		)
-
-		// restartSidecar triggers /api/shutdown then re-syncs
-		const requestedUrls: string[] = []
-		const restartMgr = new AudioIntelSidecarManager({
-			autoSpawn: false,
-			fetchFn: (async (url: string | URL) => {
-				requestedUrls.push(String(url))
-				return new Response(JSON.stringify({ ok: true }), { status: 200 })
+				)
 			}) as typeof fetch,
 		})
-		await restartMgr.restartSidecar(baseCfg)
-		assert.ok(requestedUrls.some((u) => u.endsWith('/api/shutdown')))
-		assert.ok(requestedUrls.some((u) => u.endsWith('/health')))
+		assert.equal(healthy.reachable, true)
+		assert.equal(healthy.diarization.ready, true)
+		assert.equal(healthy.diarization.model, 'nemotron-3-diarization-8bit')
+		assert.equal(healthy.diarization.activeSessions, 1)
+		assert.equal(healthy.diarization.vramMb, 102.1)
+		assert.equal(healthy.audioJev.ready, true)
+		assert.equal(healthy.audioJev.loaded, true)
+		assert.equal(healthy.audioJev.vramMb, 20358.9)
+
+		const missingModel = await probeKiwyAudioIntel({
+			kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
+			audioIntel: baseCfg,
+			fetchFn: (async () =>
+				new Response(JSON.stringify({ data: [] }), { status: 200 })) as typeof fetch,
+		})
+		assert.equal(missingModel.reachable, false)
+		assert.match(missingModel.error ?? '', /缺少分离模型/)
+
+		const httpErr = await probeKiwyAudioIntel({
+			kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
+			audioIntel: baseCfg,
+			fetchFn: (async () => new Response('down', { status: 503 })) as typeof fetch,
+		})
+		assert.equal(httpErr.reachable, false)
+		assert.equal(httpErr.error, 'Kiwy HTTP 503')
+
+		const netErr = await probeKiwyAudioIntel({
+			kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
+			audioIntel: baseCfg,
+			fetchFn: (async () => {
+				throw new Error('ECONNREFUSED')
+			}) as typeof fetch,
+		})
+		assert.equal(netErr.reachable, false)
+		assert.match(netErr.error ?? '', /Kiwy/)
+
+		const off = offlineAudioIntelHealth({ ...baseCfg, enabled: false }, 'http://127.0.0.1:37070/v1')
+		assert.equal(off.profile, 'off')
 	})
 })

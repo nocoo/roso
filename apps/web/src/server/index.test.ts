@@ -995,7 +995,6 @@ describe('Daemon HTTP & WS contract', () => {
 			appDbPath,
 			sttProvider: new MockSttProvider(),
 			llmProvider: new MockLlmProvider(),
-			autoSpawnAudioIntel: false,
 			syncAutoStart: false,
 			syncFetchImpl: (async (input: string | URL | Request) => {
 				const url =

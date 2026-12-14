@@ -38,9 +38,10 @@ const DEFAULT_ENABLED_PLUGINS = ['pptx-deck', 'pdf-report', 'weekly-report']
 const DEFAULT_GEMINI_BASE_URL = DEFAULT_GEMINI_API_BASE_URL
 const LEGACY_GEMINI_STREAMING_MODELS = new Set(['gemini-3.5-transcribe-live'])
 const LEGACY_GEMINI_BATCH_MODELS = new Set(['gemini-3.5-transcribe'])
-const DEFAULT_AUDIO_INTEL_URL = 'http://127.0.0.1:57068'
-const DEFAULT_DIARIZATION_MODEL = 'mlx-community/Nemotron-3-Diarization-8bit'
-const DEFAULT_AUDIO_JEV_MODEL = 'vanch007/Qwen-Audio-3.1-Jev-MLX-4bit'
+const DEFAULT_DIARIZATION_MODEL = 'diarization/default'
+const DEFAULT_AUDIO_JEV_MODEL = 'audio-decision/default'
+const LEGACY_DIARIZATION_MODELS = new Set(['mlx-community/Nemotron-3-Diarization-8bit'])
+const LEGACY_AUDIO_JEV_MODELS = new Set(['vanch007/Qwen-Audio-3.1-Jev-MLX-4bit'])
 export const DEFAULT_MAGPIE_PROVIDERS_PATH = join(homedir(), '.config', 'magpie', 'providers.json')
 export const DEFAULT_LARKY_ENV_PATH = join(homedir(), '.config', 'larky', 'keys', 'roso.env')
 export const DEFAULT_CLOUD_SYNC_ENDPOINT = 'https://roso-sync.worker.hexly.ai'
@@ -301,13 +302,8 @@ export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSet
 		audioIntel: {
 			enabled: env.ROSO_AUDIO_INTEL_ENABLED === '1',
 			profile: normalizeAudioIntelProfile(env.ROSO_AUDIO_INTEL_PROFILE, 'full'),
-			sidecarUrl: (env.ROSO_AUDIO_INTEL_URL?.trim() || DEFAULT_AUDIO_INTEL_URL).replace(/\/+$/, ''),
 			diarizationModel: env.ROSO_DIARIZATION_MODEL?.trim() || DEFAULT_DIARIZATION_MODEL,
 			audioJevModel: env.ROSO_AUDIO_JEV_MODEL?.trim() || DEFAULT_AUDIO_JEV_MODEL,
-			idleUnloadSec: Math.max(
-				0,
-				Number.parseInt(env.ROSO_AUDIO_INTEL_IDLE_SEC ?? '600', 10) || 600,
-			),
 		},
 		translation: {
 			enabled: false,
@@ -436,6 +432,13 @@ export class AppSettingsStore {
 				rawStreamingModel && LEGACY_GEMINI_STREAMING_MODELS.has(rawStreamingModel),
 			)
 			const upgradedBatch = Boolean(rawBatchModel && LEGACY_GEMINI_BATCH_MODELS.has(rawBatchModel))
+			const rawDiarModel = saved.audioIntel?.diarizationModel?.trim()
+			const rawJevModel = saved.audioIntel?.audioJevModel?.trim()
+			const upgradedDiarModel = Boolean(rawDiarModel && LEGACY_DIARIZATION_MODELS.has(rawDiarModel))
+			const upgradedJevModel = Boolean(rawJevModel && LEGACY_AUDIO_JEV_MODELS.has(rawJevModel))
+			const legacySidecarFields =
+				saved.audioIntel !== undefined &&
+				('sidecarUrl' in saved.audioIntel || 'idleUnloadSec' in saved.audioIntel)
 			const legacyDefaultPlugins =
 				Array.isArray(saved.enabledPlugins) &&
 				saved.enabledPlugins.length === 2 &&
@@ -486,18 +489,12 @@ export class AppSettingsStore {
 						saved.audioIntel?.profile,
 						defaults.audioIntel.profile,
 					),
-					sidecarUrl: (
-						saved.audioIntel?.sidecarUrl?.trim() || defaults.audioIntel.sidecarUrl
-					).replace(/\/+$/, ''),
 					diarizationModel:
-						saved.audioIntel?.diarizationModel?.trim() || defaults.audioIntel.diarizationModel,
+						!rawDiarModel || upgradedDiarModel
+							? defaults.audioIntel.diarizationModel
+							: rawDiarModel,
 					audioJevModel:
-						saved.audioIntel?.audioJevModel?.trim() || defaults.audioIntel.audioJevModel,
-					idleUnloadSec:
-						typeof saved.audioIntel?.idleUnloadSec === 'number' &&
-						saved.audioIntel.idleUnloadSec >= 0
-							? Math.round(saved.audioIntel.idleUnloadSec)
-							: defaults.audioIntel.idleUnloadSec,
+						!rawJevModel || upgradedJevModel ? defaults.audioIntel.audioJevModel : rawJevModel,
 				},
 				translation: { ...defaults.translation, ...saved.translation },
 				liveTranslate: {
@@ -573,6 +570,9 @@ export class AppSettingsStore {
 			if (
 				upgradedStreaming ||
 				upgradedBatch ||
+				upgradedDiarModel ||
+				upgradedJevModel ||
+				legacySidecarFields ||
 				!saved.cloudSync?.deviceId ||
 				legacyDefaultPlugins
 			) {
@@ -758,17 +758,10 @@ export class AppSettingsStore {
 					patch.audioIntel?.profile,
 					this.current.audioIntel.profile,
 				),
-				sidecarUrl: (
-					patch.audioIntel?.sidecarUrl?.trim() || this.current.audioIntel.sidecarUrl
-				).replace(/\/+$/, ''),
 				diarizationModel:
 					patch.audioIntel?.diarizationModel?.trim() || this.current.audioIntel.diarizationModel,
 				audioJevModel:
 					patch.audioIntel?.audioJevModel?.trim() || this.current.audioIntel.audioJevModel,
-				idleUnloadSec:
-					typeof patch.audioIntel?.idleUnloadSec === 'number' && patch.audioIntel.idleUnloadSec >= 0
-						? Math.round(patch.audioIntel.idleUnloadSec)
-						: this.current.audioIntel.idleUnloadSec,
 			},
 			translation: {
 				...this.current.translation,

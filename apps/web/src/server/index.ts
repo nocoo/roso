@@ -1,6 +1,5 @@
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { homedir } from 'node:os'
 import { basename, extname, join, normalize, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { WebSocket, WebSocketServer } from 'ws'
@@ -8,6 +7,8 @@ import { z } from 'zod'
 import webPkg from '../../package.json' with { type: 'json' }
 import {
 	type AiTelemetryEntry,
+	type AudioIntelHealth,
+	type AudioIntelSettings,
 	type AudioTrack,
 	type LiveWsEvent,
 	MEETING_SCENES,
@@ -19,9 +20,10 @@ import {
 } from '../shared/types.ts'
 import { AppSettingsStore, type UpdateAppSettingsInput } from './appSettings.ts'
 import {
-	AudioIntelSidecarManager,
 	analyzeTurnAudio,
 	connectDiarizationStream,
+	offlineAudioIntelHealth,
+	probeKiwyAudioIntel,
 } from './audioIntel.ts'
 import {
 	encodeBrowserAudioPacket,
@@ -176,8 +178,7 @@ export interface DaemonOptions {
 	batchSttProvider?: Pick<SttProvider, 'id' | 'transcribeFile' | 'probeConnection'>
 	llmProvider?: LlmProvider
 	translationLlmProvider?: LlmProvider
-	audioIntelManager?: AudioIntelSidecarManager
-	autoSpawnAudioIntel?: boolean
+	probeAudioIntel?: (cfg: AudioIntelSettings, kiwyBaseUrl: string) => Promise<AudioIntelHealth>
 	periodicIntervalMs?: number
 	firstTickDelayMs?: number
 	mockAutoPulseMs?: number
@@ -355,13 +356,18 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 	const helperHttpUrl = options.helperHttpUrl ?? `http://127.0.0.1:${helperPort}`
 	const helperWsUrl = options.helperWsUrl ?? `ws://127.0.0.1:${helperPort}`
 	const useMockEnv = process.env.ROSO_AI_MOCK === '1'
-	const audioIntelManager =
-		options.audioIntelManager ??
-		new AudioIntelSidecarManager({
-			autoSpawn: options.autoSpawnAudioIntel ?? (!useMockEnv && !options.sttProvider),
-			logFilePath: options.useGlobalAppDb ? join(homedir(), '.roso', 'audio-intel.log') : undefined,
-		})
-	void audioIntelManager.syncWithSettings(settings.get().audioIntel)
+	const checkAudioIntelHealth = async (): Promise<AudioIntelHealth> => {
+		const snap = settings.get()
+		const cfg = snap.audioIntel
+		const kiwyBaseUrl = snap.stt.kiwyBaseUrl
+		if (options.probeAudioIntel) {
+			return options.probeAudioIntel(cfg, kiwyBaseUrl)
+		}
+		if (useMockEnv || options.sttProvider?.id === 'mock-stt') {
+			return offlineAudioIntelHealth(cfg, kiwyBaseUrl, 'Mock 模式下未连接本机 Kiwy')
+		}
+		return probeKiwyAudioIntel({ kiwyBaseUrl, audioIntel: cfg })
+	}
 
 	const getPublicSettings = (): PublicAppSettings => {
 		const pub = settings.getPublic(vault.stats())
@@ -551,15 +557,15 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			getBatchSttProvider,
 			getLlmProvider,
 			getTranslationLlmProvider,
-			getDiarizationClient: async ({ meetingId, track, prefix, restart, onEvent, onClose }) => {
-				const cfg = settings.get().audioIntel
+			getDiarizationClient: async ({ meetingId, track, prefix, onEvent, onClose }) => {
+				const snap = settings.get()
+				const cfg = snap.audioIntel
 				if (!cfg.enabled || cfg.profile === 'off') return null
-				const health = restart
-					? await audioIntelManager.restartSidecar(cfg)
-					: await audioIntelManager.syncWithSettings(cfg)
+				const health = await checkAudioIntelHealth()
 				if (!health.reachable) return null
 				return connectDiarizationStream({
-					sidecarUrl: cfg.sidecarUrl,
+					kiwyBaseUrl: snap.stt.kiwyBaseUrl,
+					model: cfg.diarizationModel,
 					meetingId,
 					track,
 					prefix,
@@ -568,12 +574,14 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				})
 			},
 			analyzeTurnParalinguistics: async ({ wavPath, startMs, endMs }) => {
-				const cfg = settings.get().audioIntel
+				const snap = settings.get()
+				const cfg = snap.audioIntel
 				if (!cfg.enabled || (cfg.profile !== 'lite' && cfg.profile !== 'full')) return null
-				const health = await audioIntelManager.checkHealth(cfg)
+				const health = await checkAudioIntelHealth()
 				if (!health.reachable || !health.audioJev.ready) return null
 				return analyzeTurnAudio({
-					sidecarUrl: cfg.sidecarUrl,
+					kiwyBaseUrl: snap.stt.kiwyBaseUrl,
+					model: cfg.audioJevModel,
 					wavPath,
 					startMs,
 					endMs,
@@ -671,7 +679,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			if (method === 'GET' && path === '/api/live') {
 				const [helper, audioIntel] = await Promise.all([
 					checkHelperHealth(),
-					audioIntelManager.checkHealth(settings.get().audioIntel),
+					checkAudioIntelHealth(),
 				])
 				sendJson(res, 200, {
 					status: 'ok',
@@ -718,9 +726,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 						void syncEngine.syncNow().catch(() => {})
 					}
 				}
-				const audioIntel = patch.audioIntel
-					? await audioIntelManager.syncWithSettings(updated.audioIntel)
-					: await audioIntelManager.checkHealth(updated.audioIntel)
+				const audioIntel = await checkAudioIntelHealth()
 				sendJson(res, 200, {
 					settings: getPublicSettings(),
 					audioIntel,
@@ -788,17 +794,14 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				}
 				if (body.target === 'audioIntel') {
 					const t0 = performance.now()
-					const cfg = settings.get().audioIntel
-					const health = cfg.enabled
-						? await audioIntelManager.syncWithSettings(cfg)
-						: await audioIntelManager.checkHealth(cfg)
+					const health = await checkAudioIntelHealth()
 					const latencyMs = Math.round(performance.now() - t0)
 					sendJson(res, 200, {
 						ok: health.reachable,
 						latencyMs,
 						message: health.reachable
-							? `Audio-Intel 就绪 (${health.profile} · Nemotron ${health.diarization.vramMb} MB${health.audioJev.ready ? ' · Audio-Jev 就绪' : ''})`
-							: health.error || 'Audio-Intel Sidecar 未运行',
+							? `Kiwy 音频智能就绪 (${health.profile} · ${health.diarization.model} ${health.diarization.vramMb} MB${health.audioJev.ready ? ` · ${health.audioJev.model} 就绪` : ''})`
+							: health.error || 'Kiwy 本地网关未运行',
 						health,
 					})
 					return
@@ -1553,7 +1556,6 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			}
 			liveTranslateAudioClients.clear()
 			await orchestrator.closeAll()
-			await audioIntelManager.close()
 			await new Promise<void>((resolveClose) => {
 				wss.close(() => {
 					if (server.listening) {
