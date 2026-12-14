@@ -946,4 +946,77 @@ describe('Daemon HTTP & WS contract', () => {
 
 		audioWs.close()
 	})
+
+	it('serves optional Cloud Sync HTTP login redirect, status, probe, and logout endpoints cleanly', async () => {
+		const workspaceDir = mkdtempSync(join(tmpdir(), 'roso-daemon-sync-'))
+		cleanupTasks.push(() => rmSync(workspaceDir, { recursive: true, force: true }))
+		const appDbPath = join(workspaceDir, 'app.sqlite')
+		const daemon = createDaemon({
+			workspaceDir,
+			appDbPath,
+			sttProvider: new MockSttProvider(),
+			llmProvider: new MockLlmProvider(),
+			autoSpawnAudioIntel: false,
+			syncAutoStart: false,
+			syncFetchImpl: (async (input: string | URL | Request) => {
+				const url =
+					typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+				if (url.endsWith('/api/live')) {
+					return new Response(JSON.stringify({ status: 'ok', service: 'roso-sync' }), {
+						status: 200,
+						headers: { 'Content-Type': 'application/json' },
+					})
+				}
+				return new Response(JSON.stringify({ error: 'NOT_FOUND' }), { status: 404 })
+			}) as typeof fetch,
+		})
+		await new Promise<void>((resolveListen) => daemon.server.listen(0, '127.0.0.1', resolveListen))
+		const port = (daemon.server.address() as { port: number }).port
+		const baseUrl = `http://127.0.0.1:${port}`
+		cleanupTasks.push(async () => {
+			await daemon.close()
+		})
+
+		const statusRes = await fetch(`${baseUrl}/api/sync/status`)
+		assert.equal(statusRes.status, 200)
+		const statusJson = (await statusRes.json()) as {
+			status: { enabled: boolean; connected: boolean }
+		}
+		assert.equal(statusJson.status.enabled, false)
+		assert.equal(statusJson.status.connected, false)
+
+		const probeRes = await fetch(`${baseUrl}/api/settings/test`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ target: 'cloudSync' }),
+		})
+		assert.equal(probeRes.status, 200)
+		const probeJson = (await probeRes.json()) as { ok: boolean }
+		assert.equal(probeJson.ok, true)
+
+		const startRes = await fetch(
+			`${baseUrl}/api/sync/auth/start?origin=${encodeURIComponent('https://roso.dev.hexly.ai')}`,
+			{ redirect: 'manual' },
+		)
+		assert.equal(startRes.status, 302)
+		const location = startRes.headers.get('location') ?? ''
+		assert.match(location, /^https:\/\/roso-sync\.worker\.hexly\.ai\/auth\/login\?/)
+		assert.match(
+			location,
+			/redirect_uri=https%3A%2F%2Froso\.dev\.hexly\.ai%2Fapi%2Fsync%2Fauth%2Fcallback/,
+		)
+
+		const badCallback = await fetch(`${baseUrl}/api/sync/auth/callback?code=x&state=bad`, {
+			redirect: 'manual',
+		})
+		assert.equal(badCallback.status, 302)
+		assert.match(badCallback.headers.get('location') ?? '', /sync=error/)
+
+		const logoutRes = await fetch(`${baseUrl}/api/sync/logout`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ revokeRemote: false }),
+		})
+		assert.equal(logoutRes.status, 200)
+	})
 })

@@ -43,6 +43,7 @@ import {
 	MockSttProvider,
 	type SttProvider,
 } from './providers.ts'
+import { type AudioTranscoder, CloudSyncEngine } from './syncEngine.ts'
 import { WorkspaceVault } from './vault.ts'
 
 const BUILTIN_PLUGINS_DIR = fileURLToPath(new URL('../../plugins', import.meta.url))
@@ -152,6 +153,7 @@ const MIME_TYPES: Record<string, string> = {
 	'.ico': 'image/x-icon',
 	'.woff2': 'font/woff2',
 	'.wav': 'audio/wav',
+	'.m4a': 'audio/mp4',
 	'.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 	'.md': 'text/markdown; charset=utf-8',
 }
@@ -180,6 +182,9 @@ export interface DaemonOptions {
 	idleWarningMs?: number
 	idleAutoEndMs?: number
 	idleCheckIntervalMs?: number
+	syncFetchImpl?: typeof fetch
+	syncTranscodeAudio?: AudioTranscoder
+	syncAutoStart?: boolean
 }
 
 export interface DaemonInstance {
@@ -187,6 +192,7 @@ export interface DaemonInstance {
 	readonly vault: WorkspaceVault
 	readonly settings: AppSettingsStore
 	readonly orchestrator: MeetingOrchestrator
+	readonly syncEngine: CloudSyncEngine
 	broadcast(event: LiveWsEvent): void
 	close(): Promise<void>
 }
@@ -231,7 +237,12 @@ function isAllowedOrigin(origin: string | undefined): boolean {
 	}
 }
 
-function serveAudioFile(filePath: string, req: IncomingMessage, res: ServerResponse): void {
+function serveAudioFile(
+	filePath: string,
+	req: IncomingMessage,
+	res: ServerResponse,
+	mimeType = 'audio/wav',
+): void {
 	if (!existsSync(filePath)) {
 		sendJson(res, 404, { error: 'AUDIO_NOT_FOUND' })
 		return
@@ -248,7 +259,7 @@ function serveAudioFile(filePath: string, req: IncomingMessage, res: ServerRespo
 			return
 		}
 		res.writeHead(206, {
-			'Content-Type': 'audio/wav',
+			'Content-Type': mimeType,
 			'Accept-Ranges': 'bytes',
 			'Content-Range': `bytes ${start}-${end}/${total}`,
 			'Content-Length': end - start + 1,
@@ -258,7 +269,7 @@ function serveAudioFile(filePath: string, req: IncomingMessage, res: ServerRespo
 	}
 
 	res.writeHead(200, {
-		'Content-Type': 'audio/wav',
+		'Content-Type': mimeType,
 		'Accept-Ranges': 'bytes',
 		'Content-Length': total,
 	})
@@ -605,6 +616,15 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		onRunUpdate: (run) => broadcast({ type: 'plugin_run', run }),
 	})
 
+	const syncEngine = new CloudSyncEngine({
+		settings,
+		getVault: () => vault,
+		broadcast,
+		fetchImpl: options.syncFetchImpl,
+		transcodeAudio: options.syncTranscodeAudio,
+		autoStart: options.syncAutoStart ?? !useMockEnv,
+	})
+
 	async function checkHelperHealth(): Promise<{
 		reachable: boolean
 		playback: boolean
@@ -651,6 +671,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					workspaceDir: vault.rootDir,
 					helper,
 					audioIntel,
+					cloudSync: syncEngine.getStatus(),
 					recentTelemetry,
 					liveTranslateStates: orchestrator.listLiveTranslateStates(),
 				})
@@ -671,17 +692,39 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					vault.close()
 					vault = new WorkspaceVault(updated.workspaceRootDir)
 					orchestrator = createOrchestratorForVault(vault)
+					syncEngine.attachVault(vault)
+				}
+				if (patch.cloudSync) {
+					syncEngine.reconfigureScheduler()
+					if (updated.cloudSync.enabled && updated.cloudSync.refreshToken) {
+						void syncEngine.syncNow().catch(() => {})
+					}
 				}
 				const audioIntel = patch.audioIntel
 					? await audioIntelManager.syncWithSettings(updated.audioIntel)
 					: await audioIntelManager.checkHealth(updated.audioIntel)
-				sendJson(res, 200, { settings: getPublicSettings(), audioIntel })
+				sendJson(res, 200, {
+					settings: getPublicSettings(),
+					audioIntel,
+					cloudSync: syncEngine.getStatus(),
+				})
 				return
 			}
 
 			if (method === 'POST' && path === '/api/settings/test') {
 				const body = (await readJsonBody(req)) as {
-					target?: 'llm' | 'translationLlm' | 'stt' | 'kiwy' | 'audioIntel' | 'liveTranslate'
+					target?:
+						| 'llm'
+						| 'translationLlm'
+						| 'stt'
+						| 'kiwy'
+						| 'audioIntel'
+						| 'liveTranslate'
+						| 'cloudSync'
+				}
+				if (body.target === 'cloudSync') {
+					sendJson(res, 200, await syncEngine.probeConnection())
+					return
 				}
 				if (body.target === 'kiwy') {
 					if (options.batchSttProvider?.probeConnection) {
@@ -756,6 +799,97 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					? await provider.probeConnection()
 					: { ok: true, latencyMs: 1, message: `${provider.id} ready` }
 				sendJson(res, 200, result)
+				return
+			}
+
+			if (method === 'GET' && path === '/api/sync/status') {
+				sendJson(res, 200, { status: syncEngine.getStatus() })
+				return
+			}
+
+			if (method === 'GET' && path === '/api/sync/auth/start') {
+				const requestedOrigin = (url.searchParams.get('origin') ?? '').trim()
+				const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '')
+					.split(',')[0]
+					?.trim()
+				const forwardedHost = String(req.headers['x-forwarded-host'] ?? '')
+					.split(',')[0]
+					?.trim()
+				const fallbackOrigin = forwardedHost
+					? `${forwardedProto || 'https'}://${forwardedHost}`
+					: `http://${req.headers.host || '127.0.0.1:37068'}`
+				const callbackOrigin =
+					requestedOrigin && isAllowedOrigin(requestedOrigin) ? requestedOrigin : fallbackOrigin
+				if (!isAllowedOrigin(callbackOrigin)) {
+					sendJson(res, 403, { error: 'FORBIDDEN_CALLBACK_ORIGIN' })
+					return
+				}
+				const returnTo = url.searchParams.get('returnTo') ?? '/?view=settings&sync=connected'
+				const endpoint = url.searchParams.get('endpoint') ?? undefined
+				const { loginUrl } = syncEngine.startLogin({ callbackOrigin, returnTo, endpoint })
+				res.writeHead(302, {
+					Location: loginUrl,
+					'Cache-Control': 'no-store',
+				})
+				res.end()
+				return
+			}
+
+			if (method === 'GET' && path === '/api/sync/auth/callback') {
+				const code = (url.searchParams.get('code') ?? '').trim()
+				const state = (url.searchParams.get('state') ?? '').trim()
+				try {
+					if (!code || !state) {
+						throw new Error('缺少授权参数')
+					}
+					const out = await syncEngine.completeLoginCallback({ code, state })
+					res.writeHead(302, {
+						Location: out.returnTo,
+						'Cache-Control': 'no-store',
+					})
+					res.end()
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : '登录失败'
+					res.writeHead(302, {
+						Location: `/?view=settings&sync=error&message=${encodeURIComponent(msg)}`,
+						'Cache-Control': 'no-store',
+					})
+					res.end()
+				}
+				return
+			}
+
+			if (method === 'POST' && path === '/api/sync/now') {
+				const status = await syncEngine.syncNow()
+				sendJson(res, 200, { status })
+				return
+			}
+
+			if (method === 'POST' && path === '/api/sync/logout') {
+				const body = (await readJsonBody(req)) as { revokeRemote?: boolean }
+				const status = await syncEngine.logout({ revokeRemote: body.revokeRemote })
+				sendJson(res, 200, { status, settings: getPublicSettings() })
+				return
+			}
+
+			if (method === 'GET' && path === '/api/sync/devices') {
+				const devices = await syncEngine.listDevices()
+				sendJson(res, 200, { devices })
+				return
+			}
+
+			const revokeDeviceMatch = path.match(/^\/api\/sync\/devices\/([^/]+)\/revoke$/)
+			if (method === 'POST' && revokeDeviceMatch?.[1]) {
+				const targetDeviceId = decodeURIComponent(revokeDeviceMatch[1])
+				await syncEngine.revokeDevice(targetDeviceId)
+				const connected = syncEngine.getStatus().connected
+				const devices = connected ? await syncEngine.listDevices().catch(() => []) : []
+				sendJson(res, 200, {
+					ok: true,
+					status: syncEngine.getStatus(),
+					settings: getPublicSettings(),
+					devices,
+				})
 				return
 			}
 
@@ -1199,7 +1333,12 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
 					return
 				}
-				serveAudioFile(vault.audioPath(detail.dirName, track), req, res)
+				const resolved = await syncEngine.ensureAudioAvailable(id, track)
+				if (!resolved) {
+					sendJson(res, 404, { error: 'AUDIO_NOT_FOUND' })
+					return
+				}
+				serveAudioFile(resolved.filePath, req, res, resolved.mimeType)
 				return
 			}
 
@@ -1363,8 +1502,12 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		get orchestrator() {
 			return orchestrator
 		},
+		get syncEngine() {
+			return syncEngine
+		},
 		broadcast,
 		async close() {
+			syncEngine.close()
 			clearInterval(wsKeepaliveTimer)
 			for (const client of wsClients) {
 				client.terminate()

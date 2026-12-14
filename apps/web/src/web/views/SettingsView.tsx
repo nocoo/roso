@@ -23,7 +23,17 @@ import {
 import { SensitiveInput } from '@nocoo/basalt/components/sensitive-input'
 import { Slider } from '@nocoo/basalt/components/slider'
 import { TableOfContents, TableOfContentsItem } from '@nocoo/basalt/components/table-of-contents'
-import { Check, FolderOpen, KeyRound, Plus } from '@nocoo/basalt/icons'
+import {
+	Check,
+	Cloud,
+	FolderOpen,
+	KeyRound,
+	Laptop,
+	LogIn,
+	LogOut,
+	Plus,
+	RefreshCw,
+} from '@nocoo/basalt/icons'
 import { useEffect, useState } from 'react'
 import { LIVE_TRANSLATE_LANGUAGES, LIVE_TRANSLATE_VOICES } from '../../shared/liveTranslate.ts'
 import type {
@@ -31,6 +41,9 @@ import type {
 	AudioIntelHealth,
 	AudioIntelProfile,
 	BatchSttProviderType,
+	CloudSyncAudioPolicy,
+	CloudSyncDevice,
+	CloudSyncStatus,
 	LiveTranslateLanguageCode,
 	LiveTranslateOutputRoute,
 	LiveTranslateProfile,
@@ -47,6 +60,7 @@ import { useI18n } from '../i18n.tsx'
 
 const SECTIONS = [
 	{ id: 'workspace', label: '工作区', labelEn: 'Workspace' },
+	{ id: 'cloud-sync', label: '云端同步', labelEn: 'Cloud Sync' },
 	{ id: 'llm', label: '语言模型', labelEn: 'LLM' },
 	{ id: 'stt', label: '语音转录', labelEn: 'Speech-to-Text' },
 	{ id: 'audio-intel', label: '本地音频智能', labelEn: 'Audio-Intel' },
@@ -64,6 +78,7 @@ type ConnectionTestTarget =
 	| 'kiwy'
 	| 'audioIntel'
 	| 'liveTranslate'
+	| 'cloudSync'
 
 function TestButton({
 	target,
@@ -104,6 +119,7 @@ function TestButton({
 export function SettingsView({
 	settings,
 	audioIntelHealth = null,
+	cloudSyncStatus = null,
 	glossary,
 	plugins,
 	theme,
@@ -112,10 +128,16 @@ export function SettingsView({
 	onTestConnection,
 	onSaveGlossary,
 	onRebuildIndex,
+	onStartCloudSyncLogin,
+	onTriggerCloudSyncNow,
+	onLogoutCloudSync,
+	onListCloudSyncDevices,
+	onRevokeCloudSyncDevice,
 	notify,
 }: {
 	settings: PublicAppSettings | null
 	audioIntelHealth?: AudioIntelHealth | null
+	cloudSyncStatus?: CloudSyncStatus | null
 	glossary: string[]
 	plugins: Array<PluginManifest & { enabled: boolean }>
 	theme: 'light' | 'dark'
@@ -130,6 +152,7 @@ export function SettingsView({
 		audioIntel?: Partial<AppSettings['audioIntel']>
 		translation?: Partial<AppSettings['translation']>
 		liveTranslate?: Partial<AppSettings['liveTranslate']>
+		cloudSync?: Partial<AppSettings['cloudSync']>
 		enabledPlugins?: string[]
 	}) => Promise<PublicAppSettings>
 	onTestConnection: (
@@ -137,6 +160,11 @@ export function SettingsView({
 	) => Promise<{ ok: boolean; latencyMs: number; message: string }>
 	onSaveGlossary: (terms: string[]) => Promise<string[]>
 	onRebuildIndex: () => Promise<{ rebuiltMeetings: number }>
+	onStartCloudSyncLogin?: (endpoint?: string) => void
+	onTriggerCloudSyncNow?: () => Promise<CloudSyncStatus>
+	onLogoutCloudSync?: (revokeRemote?: boolean) => Promise<CloudSyncStatus>
+	onListCloudSyncDevices?: () => Promise<CloudSyncDevice[]>
+	onRevokeCloudSyncDevice?: (deviceId: string) => Promise<CloudSyncDevice[]>
 	notify: (text: string) => void
 }) {
 	const { locale, setLocale, t } = useI18n()
@@ -237,6 +265,19 @@ export function SettingsView({
 		Math.round((settings?.liveTranslate.volume ?? 1) * 100),
 	)
 	const [ltUseGlossary, setLtUseGlossary] = useState(settings?.liveTranslate.useGlossary ?? true)
+	const [cloudSyncEnabled, setCloudSyncEnabled] = useState(settings?.cloudSync.enabled ?? false)
+	const [cloudSyncEndpoint, setCloudSyncEndpoint] = useState(
+		settings?.cloudSync.endpoint ?? 'https://roso-sync.worker.hexly.ai',
+	)
+	const [cloudSyncDeviceName, setCloudSyncDeviceName] = useState(
+		settings?.cloudSync.deviceName ?? '',
+	)
+	const [cloudSyncAudioPolicy, setCloudSyncAudioPolicy] = useState<CloudSyncAudioPolicy>(
+		settings?.cloudSync.audioPolicy ?? 'compressed',
+	)
+	const [syncingNow, setSyncingNow] = useState(false)
+	const [syncDevices, setSyncDevices] = useState<CloudSyncDevice[] | null>(null)
+	const [loadingDevices, setLoadingDevices] = useState(false)
 	const [termDraft, setTermDraft] = useState('')
 	const [saving, setSaving] = useState(false)
 
@@ -280,6 +321,10 @@ export function SettingsView({
 		setLtOutputRoute(settings.liveTranslate.outputRoute)
 		setLtVolumePct(Math.round(settings.liveTranslate.volume * 100))
 		setLtUseGlossary(settings.liveTranslate.useGlossary)
+		setCloudSyncEnabled(settings.cloudSync.enabled)
+		setCloudSyncEndpoint(settings.cloudSync.endpoint)
+		setCloudSyncDeviceName(settings.cloudSync.deviceName)
+		setCloudSyncAudioPolicy(settings.cloudSync.audioPolicy)
 	}, [settings])
 
 	const handleSave = async () => {
@@ -337,6 +382,12 @@ export function SettingsView({
 					outputRoute: ltOutputRoute,
 					volume: ltVolumePct / 100,
 					useGlossary: ltUseGlossary,
+				},
+				cloudSync: {
+					enabled: cloudSyncEnabled,
+					endpoint: cloudSyncEndpoint,
+					deviceName: cloudSyncDeviceName,
+					audioPolicy: cloudSyncAudioPolicy,
 				},
 			})
 			setEditingKey(false)
@@ -399,7 +450,11 @@ export function SettingsView({
 				ltSourceTrack !== settings.liveTranslate.sourceTrack ||
 				ltOutputRoute !== settings.liveTranslate.outputRoute ||
 				ltVolumePct !== Math.round(settings.liveTranslate.volume * 100) ||
-				ltUseGlossary !== settings.liveTranslate.useGlossary),
+				ltUseGlossary !== settings.liveTranslate.useGlossary ||
+				cloudSyncEnabled !== settings.cloudSync.enabled ||
+				cloudSyncEndpoint !== settings.cloudSync.endpoint ||
+				cloudSyncDeviceName !== settings.cloudSync.deviceName ||
+				cloudSyncAudioPolicy !== settings.cloudSync.audioPolicy),
 	)
 
 	return (
@@ -496,6 +551,307 @@ export function SettingsView({
 												{t('从文件重建', 'Rebuild Index')}
 											</Button>
 										</div>
+									</LayerCard.Body>
+								</LayerCard>
+							</SectionRule>
+						</section>
+
+						<section id="set-cloud-sync">
+							<SectionRule
+								title={t('云端同步', 'Cloud Sync')}
+								hint={t(
+									'可选功能 · Cloudflare Access 登录 · D1 + R2 多机自动同步',
+									'Optional · Cloudflare Access login · D1 + R2 automatic multi-Mac sync',
+								)}
+							>
+								<LayerCard>
+									<LayerCard.Body className="space-y-basalt-layout">
+										{settings?.cloudSync.connected ? (
+											<>
+												<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
+													<div className="space-y-basalt-space-xs">
+														<div className="flex flex-wrap items-center gap-basalt-space-sm">
+															<Cloud className="size-basalt-icon-lg text-basalt-success" />
+															<Text size="md" bold>
+																{settings.cloudSync.userEmail}
+															</Text>
+															<Badge
+																tone={
+																	cloudSyncStatus?.phase === 'error'
+																		? 'danger'
+																		: cloudSyncStatus?.phase === 'offline'
+																			? 'warning'
+																			: cloudSyncStatus?.phase === 'syncing'
+																				? 'info'
+																				: cloudSyncEnabled
+																					? 'success'
+																					: 'neutral'
+																}
+																variant="soft"
+															>
+																{cloudSyncStatus?.phase === 'syncing'
+																	? t('同步中…', 'Syncing…')
+																	: cloudSyncStatus?.phase === 'offline'
+																		? t('离线待同步', 'Offline')
+																		: cloudSyncStatus?.phase === 'error'
+																			? t('同步异常', 'Error')
+																			: cloudSyncEnabled
+																				? t('自动同步已开启', 'Auto-sync on')
+																				: t('已暂停同步', 'Paused')}
+															</Badge>
+														</div>
+														<Text size="sm" tone="muted" className="tabular-nums">
+															{t(
+																`设备：${settings.cloudSync.deviceName} · 游标 #${cloudSyncStatus?.lastCursor ?? 0} · 待推 ${cloudSyncStatus?.pendingCount ?? 0} 项${cloudSyncStatus?.lastSyncAt ? ` · 最近同步 ${new Date(cloudSyncStatus.lastSyncAt).toLocaleTimeString()}` : ''}`,
+																`Device: ${settings.cloudSync.deviceName} · Cursor #${cloudSyncStatus?.lastCursor ?? 0} · ${cloudSyncStatus?.pendingCount ?? 0} pending${cloudSyncStatus?.lastSyncAt ? ` · Last synced ${new Date(cloudSyncStatus.lastSyncAt).toLocaleTimeString()}` : ''}`,
+															)}
+														</Text>
+														{cloudSyncStatus?.lastError ? (
+															<Text size="xs" className="text-basalt-danger">
+																{cloudSyncStatus.lastError}
+															</Text>
+														) : null}
+													</div>
+													<div className="flex flex-wrap items-center gap-basalt-space-sm">
+														<Button
+															variant="outline"
+															loading={syncingNow}
+															icon={<RefreshCw />}
+															data-testid="cloud-sync-now-btn"
+															onClick={() => {
+																if (!onTriggerCloudSyncNow) return
+																setSyncingNow(true)
+																void onTriggerCloudSyncNow()
+																	.then((st) => {
+																		notify(
+																			st.lastError
+																				? st.lastError
+																				: t('云端同步已完成', 'Cloud sync completed'),
+																		)
+																	})
+																	.finally(() => setSyncingNow(false))
+															}}
+														>
+															{t('立即同步', 'Sync Now')}
+														</Button>
+														<Button
+															variant="outline"
+															icon={<LogOut />}
+															data-testid="cloud-sync-logout-btn"
+															onClick={() => {
+																if (!onLogoutCloudSync) return
+																void onLogoutCloudSync(true).then(() => {
+																	setSyncDevices(null)
+																	notify(
+																		t(
+																			'已退出云端同步，本地会议数据完整保留',
+																			'Signed out of Cloud Sync; local vault data kept intact',
+																		),
+																	)
+																})
+															}}
+														>
+															{t('退出登录', 'Sign Out')}
+														</Button>
+													</div>
+												</div>
+
+												<Separator />
+
+												<div className="flex items-center justify-between gap-basalt-space-md">
+													<div className="space-y-basalt-space-xs">
+														<Text size="md" bold>
+															{t('后台自动同步', 'Automatic Background Sync')}
+														</Text>
+														<Text size="sm" tone="muted">
+															{t(
+																'会议封存与修订后自动推送，每 60 秒拉取其他机器变更',
+																'Push completed meetings & edits automatically, pull every 60s',
+															)}
+														</Text>
+													</div>
+													<Switch
+														checked={cloudSyncEnabled}
+														onCheckedChange={setCloudSyncEnabled}
+														aria-label={t('后台自动同步', 'Automatic Background Sync')}
+													/>
+												</div>
+
+												<Field
+													label={t('音频同步策略', 'Audio Sync Policy')}
+													hint={t(
+														'文本与纪要全量自动同步，音频默认按需点击回放时拉取',
+														'Transcripts & notes always sync; audio downloads on demand when played',
+													)}
+												>
+													<RadioGroup
+														value={cloudSyncAudioPolicy}
+														onValueChange={(v) =>
+															setCloudSyncAudioPolicy(v as CloudSyncAudioPolicy)
+														}
+														className="space-y-2"
+													>
+														<Radio value="compressed">
+															{t(
+																'压缩为 AAC (.m4a) 后上传 + 按需下载（推荐，省 8–10x 空间）',
+																'Compress to AAC (.m4a) + on-demand download (Recommended)',
+															)}
+														</Radio>
+														<Radio value="wav">
+															{t(
+																'上传原始 WAV + 按需下载（无损，约 220 MiB/小时）',
+																'Upload original WAV + on-demand download (~220 MiB/hr)',
+															)}
+														</Radio>
+														<Radio value="off">
+															{t(
+																'不同步音频（仅同步逐字稿、Workspace、纪要与插件产物）',
+																'Do not sync audio (text, notes & artifacts only)',
+															)}
+														</Radio>
+													</RadioGroup>
+												</Field>
+
+												<Separator />
+
+												<div className="space-y-basalt-space-sm">
+													<div className="flex items-center justify-between gap-basalt-space-md">
+														<div className="space-y-basalt-space-xs">
+															<Text size="md" bold>
+																{t('已登录设备', 'Connected Devices')}
+															</Text>
+															<Text size="sm" tone="muted">
+																{t(
+																	'随时吊销不再使用的 Mac，吊销后该设备令牌立刻失效',
+																	'Revoke any Mac immediately to invalidate its sync token',
+																)}
+															</Text>
+														</div>
+														<Button
+															variant="outline"
+															loading={loadingDevices}
+															onClick={() => {
+																if (!onListCloudSyncDevices) return
+																setLoadingDevices(true)
+																void onListCloudSyncDevices()
+																	.then((list) => setSyncDevices(list))
+																	.catch((err: unknown) =>
+																		notify(
+																			err instanceof Error
+																				? err.message
+																				: t('获取设备列表失败', 'Failed to load devices'),
+																		),
+																	)
+																	.finally(() => setLoadingDevices(false))
+															}}
+														>
+															{syncDevices
+																? t('刷新设备', 'Refresh')
+																: t('查看设备列表', 'Load Devices')}
+														</Button>
+													</div>
+													{syncDevices && syncDevices.length > 0 ? (
+														<div className="space-y-2 pt-1">
+															{syncDevices.map((dev) => (
+																<div
+																	key={dev.id}
+																	className="flex flex-wrap items-center justify-between gap-2 rounded-basalt-md border border-basalt-border/70 px-3 py-2"
+																>
+																	<div className="flex items-center gap-2">
+																		<Laptop className="size-basalt-icon-md text-basalt-muted-foreground" />
+																		<div>
+																			<div className="flex items-center gap-2">
+																				<Text size="sm" bold>
+																					{dev.name}
+																				</Text>
+																				{dev.current ? (
+																					<Badge tone="info" variant="soft">
+																						{t('本机', 'This Mac')}
+																					</Badge>
+																				) : null}
+																				{dev.revokedAt ? (
+																					<Badge tone="neutral" variant="soft">
+																						{t('已吊销', 'Revoked')}
+																					</Badge>
+																				) : null}
+																			</div>
+																			<Text size="xs" tone="muted" className="font-basalt-mono">
+																				{dev.id} · {new Date(dev.lastSeenAt).toLocaleString()}
+																			</Text>
+																		</div>
+																	</div>
+																	{!dev.revokedAt ? (
+																		<Button
+																			variant="outline"
+																			onClick={() => {
+																				if (!onRevokeCloudSyncDevice) return
+																				void onRevokeCloudSyncDevice(dev.id).then((next) => {
+																					setSyncDevices(next)
+																					notify(t(`已吊销设备 ${dev.name}`, `Revoked ${dev.name}`))
+																				})
+																			}}
+																		>
+																			{t('吊销', 'Revoke')}
+																		</Button>
+																	) : null}
+																</div>
+															))}
+														</div>
+													) : null}
+												</div>
+											</>
+										) : (
+											<>
+												<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
+													<div className="space-y-basalt-space-xs">
+														<div className="flex items-center gap-basalt-space-sm">
+															<Cloud className="size-basalt-icon-lg text-basalt-muted-foreground" />
+															<Text size="md" bold>
+																{t('未登录 · 纯本地模式运行中', 'Signed out · Local-only mode')}
+															</Text>
+														</div>
+														<Text size="sm" tone="muted">
+															{t(
+																'云端同步完全可选，不登录不影响本地任何功能；点击右侧按钮经 Cloudflare Access 一键跳转完成登录。',
+																'Cloud sync is completely optional. Click to sign in via Cloudflare Access in one redirect.',
+															)}
+														</Text>
+													</div>
+													<Button
+														icon={<LogIn />}
+														data-testid="cloud-sync-login-btn"
+														className="shrink-0 whitespace-nowrap"
+														onClick={() => onStartCloudSyncLogin?.(cloudSyncEndpoint)}
+													>
+														{t('登录 Cloudflare 自动同步', 'Sign in with Cloudflare')}
+													</Button>
+												</div>
+
+												<Separator />
+
+												<Field
+													label={t('同步服务端点', 'Sync Worker Endpoint')}
+													hint={t(
+														'默认指向 roso-sync.worker.hexly.ai，自托管时可修改',
+														'Defaults to roso-sync.worker.hexly.ai; override for self-hosting',
+													)}
+												>
+													<div className="flex items-center gap-basalt-space-sm">
+														<Input
+															aria-label={t('同步服务端点', 'Sync Worker Endpoint')}
+															value={cloudSyncEndpoint}
+															onChange={(e) => setCloudSyncEndpoint(e.target.value)}
+															className="font-basalt-mono"
+														/>
+														<TestButton
+															target="cloudSync"
+															onTest={onTestConnection}
+															notify={notify}
+														/>
+													</div>
+												</Field>
+											</>
+										)}
 									</LayerCard.Body>
 								</LayerCard>
 							</SectionRule>

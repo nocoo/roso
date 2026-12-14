@@ -3,6 +3,7 @@ import type {
 	AiTelemetryKind,
 	AudioIntelHealth,
 	AudioTrack,
+	CloudSyncStatus,
 	LiveWsEvent,
 	MeetingDetail,
 	MeetingLiveTranslateState,
@@ -56,6 +57,7 @@ export interface MeetingSessionState {
 	helperReachable: boolean
 	helperPlaybackSupported: boolean
 	audioIntelHealth: AudioIntelHealth | null
+	cloudSync: CloudSyncStatus | null
 	telemetry: AiTelemetryEntry[]
 	liveTranslateByMeeting: Record<string, MeetingLiveTranslateState>
 	liveTranslateFlushSeq: number
@@ -86,6 +88,7 @@ export function createInitialSessionState(): MeetingSessionState {
 		helperReachable: false,
 		helperPlaybackSupported: false,
 		audioIntelHealth: null,
+		cloudSync: null,
 		telemetry: [],
 		liveTranslateByMeeting: {},
 		liveTranslateFlushSeq: 0,
@@ -465,6 +468,32 @@ export function reduceLiveWsEvent(
 			return {
 				...state,
 				liveTranslateFlushSeq: state.liveTranslateFlushSeq + 1,
+			}
+		}
+		case 'sync_status': {
+			return {
+				...state,
+				cloudSync: event.status,
+				settings: state.settings
+					? {
+							...state.settings,
+							cloudSync: {
+								enabled: event.status.enabled,
+								connected: event.status.connected,
+								endpoint: event.status.endpoint,
+								deviceId: event.status.deviceId,
+								deviceName: event.status.deviceName,
+								userEmail: event.status.userEmail,
+								audioPolicy: event.status.audioPolicy,
+							},
+						}
+					: state.settings,
+			}
+		}
+		case 'glossary_updated': {
+			return {
+				...state,
+				glossary: event.terms,
 			}
 		}
 	}

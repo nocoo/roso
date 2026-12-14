@@ -659,6 +659,15 @@ describe('sessionState ViewModel reducer', () => {
 				volume: 1,
 				useGlossary: true,
 			},
+			cloudSync: {
+				enabled: false,
+				connected: false,
+				endpoint: 'https://roso-sync.worker.hexly.ai',
+				deviceId: 'dev-test',
+				deviceName: 'TestMac',
+				userEmail: '',
+				audioPolicy: 'compressed' as const,
+			},
 			enabledPlugins: [],
 			stats: { meetingCount: 0, turnCount: 0 },
 		}
@@ -1601,5 +1610,98 @@ describe('sessionState ViewModel reducer', () => {
 
 		state = reduceLiveWsEvent(state, { type: 'meeting_deleted', meetingId: 'mtg-lt' })
 		assert.equal(state.liveTranslateByMeeting['mtg-lt'], undefined)
+
+		const syncStatus = {
+			enabled: true,
+			connected: true,
+			endpoint: 'https://roso-sync.worker.hexly.ai',
+			userEmail: 'architie@gmail.com',
+			deviceId: 'dev-1',
+			deviceName: 'MacBook',
+			audioPolicy: 'compressed' as const,
+			phase: 'idle' as const,
+			lastSyncAt: '2026-12-14T00:00:00.000Z',
+			lastCursor: 5,
+			pendingCount: 0,
+			lastError: null,
+		}
+		state = reduceLiveWsEvent(state, { type: 'sync_status', status: syncStatus })
+		assert.equal(state.cloudSync?.userEmail, 'architie@gmail.com')
+
+		state = {
+			...state,
+			settings: {
+				workspaceRootDir: '/tmp/roso',
+				theme: 'light',
+				locale: 'zh',
+				llm: {
+					baseUrl: 'http://127.0.0.1:3425/v1',
+					model: 'group/workflow',
+					reasoningEffort: 'medium',
+					hasApiKey: true,
+				},
+				translationLlm: {
+					baseUrl: 'http://127.0.0.1:3425/v1',
+					model: 'group/coding',
+					reasoningEffort: 'low',
+					hasApiKey: true,
+				},
+				stt: {
+					provider: 'mock',
+					baseUrl: '',
+					hasApiKey: false,
+					apiKeySource: 'none',
+					streamingModel: '',
+					batchModel: '',
+					maiBaseUrl: '',
+					hasMaiApiKey: false,
+					maiApiKeySource: 'none',
+					maiStreamingDeployment: '',
+					maiFastModel: '',
+					batchProvider: 'auto',
+					kiwyBaseUrl: '',
+					kiwyModel: '',
+					segmentationModel: '',
+				},
+				audioIntel: {
+					enabled: false,
+					profile: 'off',
+					sidecarUrl: '',
+					diarizationModel: '',
+					audioJevModel: '',
+					idleUnloadSec: 600,
+				},
+				translation: { enabled: false, targetLang: 'zh', scope: 'auto' },
+				liveTranslate: {
+					enabledByDefault: false,
+					baseUrl: '',
+					hasApiKey: false,
+					apiKeySource: 'none',
+					profile: 'gemini-4-live-translate',
+					voiceName: 'Charon',
+					targetLanguage: 'zh-CN',
+					sourceTrack: 'remote',
+					outputRoute: 'auto',
+					volume: 1,
+					useGlossary: true,
+				},
+				cloudSync: {
+					enabled: false,
+					connected: false,
+					endpoint: 'https://roso-sync.worker.hexly.ai',
+					deviceId: 'dev-1',
+					deviceName: 'MacBook',
+					userEmail: '',
+					audioPolicy: 'compressed',
+				},
+				enabledPlugins: [],
+				stats: { meetingCount: 0, turnCount: 0 },
+			},
+		}
+		state = reduceLiveWsEvent(state, { type: 'sync_status', status: syncStatus })
+		assert.equal(state.settings?.cloudSync.connected, true)
+
+		state = reduceLiveWsEvent(state, { type: 'glossary_updated', terms: ['Rosō', 'D1'] })
+		assert.deepEqual(state.glossary, ['Rosō', 'D1'])
 	})
 })

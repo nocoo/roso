@@ -1,0 +1,876 @@
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
+import { afterEach, describe, it } from 'node:test'
+import { handleSyncRequest } from '../../../sync/src/handler.ts'
+import type {
+	D1DatabaseLike,
+	D1PreparedStatementLike,
+	R2BucketLike,
+	R2HttpMetadataLike,
+	R2MultipartUploadLike,
+	R2ObjectBodyLike,
+	R2ObjectLike,
+	R2RangeLike,
+	R2UploadedPartLike,
+	SyncWorkerEnv,
+} from '../../../sync/src/types.ts'
+import type { LiveWsEvent } from '../shared/types.ts'
+import { AppSettingsStore } from './appSettings.ts'
+import { CloudSyncEngine, defaultAfconvertTranscoder } from './syncEngine.ts'
+import { WorkspaceVault } from './vault.ts'
+import { createVaultSchemaV2, initializeVaultDatabase } from './vaultSchema.ts'
+import { IncrementalWavWriter } from './wavWriter.ts'
+
+const MIGRATION_SQL = readFileSync(
+	new URL('../../../sync/migrations/0001_initial.sql', import.meta.url),
+	'utf8',
+)
+
+const tempDirs: string[] = []
+function makeTempDir(prefix: string): string {
+	const dir = mkdtempSync(join(tmpdir(), prefix))
+	tempDirs.push(dir)
+	return dir
+}
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop()
+		if (dir) rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+function createInMemoryCloudServer() {
+	const db = new DatabaseSync(':memory:')
+	db.exec('PRAGMA foreign_keys = ON;')
+	db.exec(MIGRATION_SQL)
+
+	const d1: D1DatabaseLike = {
+		prepare(query: string): D1PreparedStatementLike {
+			let bound: SQLInputValue[] = []
+			const stmt: D1PreparedStatementLike = {
+				bind(...values: unknown[]) {
+					bound = values as SQLInputValue[]
+					return stmt
+				},
+				async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
+					const row = db.prepare(query).get(...bound) as Record<string, unknown> | undefined
+					if (!row) return null
+					if (colName) return (row[colName] ?? null) as T | null
+					return row as T
+				},
+				async all<T = Record<string, unknown>>(): Promise<{ results: T[] }> {
+					return { results: db.prepare(query).all(...bound) as T[] }
+				},
+				async run() {
+					const res = db.prepare(query).run(...bound)
+					return { success: true, meta: { changes: Number(res.changes ?? 0) } }
+				},
+			}
+			return stmt
+		},
+	}
+
+	const objects = new Map<
+		string,
+		{ data: Uint8Array; httpMetadata?: R2HttpMetadataLike; customMetadata?: Record<string, string> }
+	>()
+	const multiparts = new Map<
+		string,
+		{
+			key: string
+			httpMetadata?: R2HttpMetadataLike
+			customMetadata?: Record<string, string>
+			parts: Map<number, { etag: string; data: Uint8Array }>
+		}
+	>()
+
+	async function toBytes(
+		value: ReadableStream<Uint8Array> | ArrayBuffer | ArrayBufferView | string | null,
+	): Promise<Uint8Array> {
+		if (value === null) return new Uint8Array(0)
+		if (typeof value === 'string') return new TextEncoder().encode(value)
+		if (value instanceof ArrayBuffer) return new Uint8Array(value)
+		if (ArrayBuffer.isView(value)) {
+			return new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+		}
+		const chunks: Uint8Array[] = []
+		const reader = value.getReader()
+		while (true) {
+			const { done, value: chunk } = await reader.read()
+			if (done) break
+			if (chunk) chunks.push(chunk)
+		}
+		const total = chunks.reduce((sum, c) => sum + c.byteLength, 0)
+		const out = new Uint8Array(total)
+		let offset = 0
+		for (const c of chunks) {
+			out.set(c, offset)
+			offset += c.byteLength
+		}
+		return out
+	}
+
+	function makeMp(uploadId: string, key: string): R2MultipartUploadLike {
+		return {
+			key,
+			uploadId,
+			async uploadPart(partNumber, value): Promise<R2UploadedPartLike> {
+				const mp = multiparts.get(uploadId)
+				if (!mp) throw new Error('UPLOAD_NOT_FOUND')
+				const data = await toBytes(value)
+				const etag = `etag-${partNumber}`
+				mp.parts.set(partNumber, { etag, data })
+				return { partNumber, etag }
+			},
+			async abort() {
+				multiparts.delete(uploadId)
+			},
+			async complete(parts): Promise<R2ObjectLike> {
+				const mp = multiparts.get(uploadId)
+				if (!mp) throw new Error('UPLOAD_NOT_FOUND')
+				const sorted = [...parts].sort((a, b) => a.partNumber - b.partNumber)
+				const chunks = sorted.map((p) => mp.parts.get(p.partNumber)?.data ?? new Uint8Array(0))
+				const total = chunks.reduce((sum, c) => sum + c.byteLength, 0)
+				const out = new Uint8Array(total)
+				let off = 0
+				for (const c of chunks) {
+					out.set(c, off)
+					off += c.byteLength
+				}
+				objects.set(mp.key, {
+					data: out,
+					httpMetadata: mp.httpMetadata,
+					customMetadata: mp.customMetadata,
+				})
+				multiparts.delete(uploadId)
+				return { key: mp.key, size: out.byteLength, etag: `mp-${out.byteLength}` }
+			},
+		}
+	}
+
+	const bucket: R2BucketLike = {
+		async head(key) {
+			const item = objects.get(key)
+			if (!item) return null
+			return {
+				key,
+				size: item.data.byteLength,
+				etag: `etag-${item.data.byteLength}`,
+				httpMetadata: item.httpMetadata,
+				customMetadata: item.customMetadata,
+			}
+		},
+		async get(key, options?: { range?: R2RangeLike }): Promise<R2ObjectBodyLike | null> {
+			const item = objects.get(key)
+			if (!item) return null
+			let slice = item.data
+			if (options?.range && typeof options.range.offset === 'number') {
+				const end =
+					typeof options.range.length === 'number'
+						? Math.min(item.data.byteLength, options.range.offset + options.range.length)
+						: item.data.byteLength
+				slice = item.data.subarray(options.range.offset, end)
+			}
+			return {
+				key,
+				size: item.data.byteLength,
+				etag: `etag-${item.data.byteLength}`,
+				httpMetadata: item.httpMetadata,
+				customMetadata: item.customMetadata,
+				body: new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(slice)
+						controller.close()
+					},
+				}),
+				async arrayBuffer() {
+					return new Uint8Array(slice).buffer
+				},
+			}
+		},
+		async put(key, value, options) {
+			const data = await toBytes(value)
+			objects.set(key, {
+				data,
+				httpMetadata: options?.httpMetadata,
+				customMetadata: options?.customMetadata,
+			})
+			return { key, size: data.byteLength, etag: `etag-${data.byteLength}` }
+		},
+		async delete(keys) {
+			for (const k of Array.isArray(keys) ? keys : [keys]) objects.delete(k)
+		},
+		async createMultipartUpload(key, options) {
+			const uploadId = `mp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+			multiparts.set(uploadId, {
+				key,
+				httpMetadata: options?.httpMetadata,
+				customMetadata: options?.customMetadata,
+				parts: new Map(),
+			})
+			return makeMp(uploadId, key)
+		},
+		resumeMultipartUpload(key, uploadId) {
+			return makeMp(uploadId, key)
+		},
+	}
+
+	const env: SyncWorkerEnv = {
+		DB: d1,
+		BUCKET: bucket,
+		CF_ACCESS_TEAM_DOMAIN: 'https://nocoo.cloudflareaccess.com',
+		CF_ACCESS_AUD: 'test-aud',
+		JWT_SIGNING_SECRET: 'test-jwt-secret-key-for-sync-engine-tests',
+	}
+
+	let requestCount = 0
+	const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+		requestCount += 1
+		const req = input instanceof Request ? input : new Request(String(input), init)
+		return handleSyncRequest(req, env, {
+			verifyAccessJwt: async () => ({ sub: 'user-1', email: 'architie@gmail.com' }),
+		})
+	}) as typeof fetch
+
+	return {
+		env,
+		fetchImpl,
+		get requestCount() {
+			return requestCount
+		},
+		close: () => db.close(),
+	}
+}
+
+async function loginMachine(
+	engine: CloudSyncEngine,
+	cloud: ReturnType<typeof createInMemoryCloudServer>,
+) {
+	const { loginUrl } = engine.startLogin({
+		callbackOrigin: 'https://roso.dev.hexly.ai',
+		returnTo: '/?view=settings&sync=connected',
+	})
+	const loginRes = await cloud.fetchImpl(loginUrl)
+	assert.equal(loginRes.status, 302)
+	const callback = new URL(loginRes.headers.get('location') ?? '')
+	const code = callback.searchParams.get('code') ?? ''
+	const state = callback.searchParams.get('state') ?? ''
+	return engine.completeLoginCallback({ code, state })
+}
+
+describe('CloudSyncEngine two-Mac end-to-end sync', () => {
+	it('stays completely silent and local-only when disabled / signed out', async () => {
+		const cloud = createInMemoryCloudServer()
+		const root = makeTempDir('roso-sync-off-')
+		const settings = new AppSettingsStore(join(root, 'app.sqlite'), {}, null, null)
+		const vault = new WorkspaceVault(join(root, 'vault'))
+		const events: LiveWsEvent[] = []
+		const engine = new CloudSyncEngine({
+			settings,
+			getVault: () => vault,
+			broadcast: (e) => events.push(e),
+			fetchImpl: cloud.fetchImpl,
+			autoStart: false,
+		})
+
+		try {
+			assert.equal(engine.getStatus().enabled, false)
+			assert.equal(engine.getStatus().connected, false)
+			assert.equal(engine.getStatus().phase, 'disabled')
+
+			vault.createMeeting({ title: 'Offline Local Meeting' })
+			const st = await engine.syncNow()
+			assert.equal(st.phase, 'disabled')
+			assert.equal(cloud.requestCount, 0)
+
+			const probe = await engine.probeConnection()
+			assert.equal(probe.ok, true)
+			assert.match(probe.message, /roso-sync/)
+		} finally {
+			engine.close()
+			vault.close()
+			settings.close()
+			cloud.close()
+		}
+	})
+
+	it('syncs meetings, tags, series, glossary, compressed audio (lazy pull), deletes, conflicts, and device revocation across Mac A and Mac B', async () => {
+		const cloud = createInMemoryCloudServer()
+		const rootA = makeTempDir('roso-mac-a-')
+		const rootB = makeTempDir('roso-mac-b-')
+
+		const settingsA = new AppSettingsStore(
+			join(rootA, 'app.sqlite'),
+			{ ROSO_DEVICE_ID: 'mac-a', ROSO_DEVICE_NAME: 'MacBook-A' },
+			null,
+			null,
+		)
+		const settingsB = new AppSettingsStore(
+			join(rootB, 'app.sqlite'),
+			{ ROSO_DEVICE_ID: 'mac-b', ROSO_DEVICE_NAME: 'MacBook-B' },
+			null,
+			null,
+		)
+		const vaultA = new WorkspaceVault(join(rootA, 'vault'))
+		const vaultB = new WorkspaceVault(join(rootB, 'vault'))
+		const eventsA: LiveWsEvent[] = []
+		const eventsB: LiveWsEvent[] = []
+
+		const fakeTranscoder = async (_src: string, dst: string) => {
+			writeFileSync(dst, Buffer.from('FAKE_AAC_M4A_BYTES_123456'))
+			return true
+		}
+
+		const engineA = new CloudSyncEngine({
+			settings: settingsA,
+			getVault: () => vaultA,
+			broadcast: (e) => eventsA.push(e),
+			fetchImpl: cloud.fetchImpl,
+			transcodeAudio: fakeTranscoder,
+			autoStart: false,
+		})
+		const engineB = new CloudSyncEngine({
+			settings: settingsB,
+			getVault: () => vaultB,
+			broadcast: (e) => eventsB.push(e),
+			fetchImpl: cloud.fetchImpl,
+			transcodeAudio: fakeTranscoder,
+			autoStart: false,
+		})
+
+		try {
+			// Mac A creates data BEFORE signing in (tests existing-vault migration on first login!)
+			const tagA = vaultA.createTag({ name: 'Architecture', color: 'blue' })
+			const seriesA = vaultA.createSeries('Weekly Sync')
+			vaultA.setGlossary(['Rosō', 'Cloudflare', 'D1'])
+			const mtgA = vaultA.createMeeting({
+				title: 'Cloud Sync Kickoff',
+				scene: '技术评审',
+				tagIds: [tagA.id],
+				seriesId: seriesA.id,
+				agenda: 'Design D1 + R2 sync',
+			})
+			vaultA.appendOrUpdateTurn(mtgA.id, {
+				id: 'turn-1',
+				at: '00:00:05',
+				track: 'mic',
+				speaker: '我',
+				text: 'Let us use Cloudflare Access and R2.',
+				startMs: 5000,
+				endMs: 9000,
+				final: true,
+			})
+			vaultA.saveNotes(mtgA.id, {
+				overview: 'Aligned on D1 ledger + R2 bundles',
+				decisions: ['Use roso-sync.worker.hexly.ai'],
+				actions: [{ id: 'act-1', text: 'Deploy worker', owner: 'Me', done: false }],
+				risks: [],
+				chapters: [{ at: 0, label: 'Intro' }],
+			})
+			// Create local WAV audio + plugin artifact and mark meeting completed
+			writeFileSync(vaultA.audioPath(mtgA.dirName, 'mic'), Buffer.from('RIFF_FAKE_WAV_DATA'))
+			const artDir = join(vaultA.meetingDir(mtgA.dirName), 'artifacts', 'pptx-deck')
+			mkdirSync(artDir, { recursive: true })
+			writeFileSync(join(artDir, 'deck.txt'), 'slide 1')
+			vaultA.savePluginRun({
+				runId: 'run-1',
+				pluginId: 'pptx-deck',
+				commandId: 'generate',
+				scope: 'meeting',
+				meetingIds: [mtgA.id],
+				status: 'succeeded',
+				steps: ['done'],
+				currentStep: 0,
+				results: [
+					{
+						kind: 'file',
+						title: 'Deck',
+						fileName: 'deck.txt',
+						mimeType: 'text/plain',
+						sizeBytes: 7,
+						artifactRelPath: `meetings/${mtgA.dirName}/artifacts/pptx-deck/deck.txt`,
+					},
+				],
+				createdAt: '2026-12-14T00:00:00Z',
+			})
+			vaultA.updateMeetingStatus(mtgA.id, { status: 'completed', durationSec: 120 })
+
+			// Also create an in-progress live meeting on Mac A (must NOT be pushed while live!)
+			const liveMtg = vaultA.createMeeting({ title: 'Active Live Recording' })
+			vaultA.updateMeetingStatus(liveMtg.id, { status: 'live' })
+
+			// 1. Mac A logs in and syncs
+			const loginA = await loginMachine(engineA, cloud)
+			assert.equal(loginA.userEmail, 'architie@gmail.com')
+			const statusA = await engineA.syncNow()
+			assert.equal(statusA.phase, 'idle')
+			assert.equal(statusA.lastError, null)
+
+			// 2. Mac B creates an offline duplicate-name tag ("architecture") before signing in
+			const dupTagB = vaultB.createTag({ name: 'architecture', color: 'rose' })
+			const dupSeriesB = vaultB.createSeries('weekly sync')
+			const localMtgB = vaultB.createMeeting({
+				title: 'Mac B Local Note',
+				tagIds: [dupTagB.id],
+				seriesId: dupSeriesB.id,
+			})
+			vaultB.updateMeetingStatus(localMtgB.id, { status: 'completed' })
+
+			// Mac B signs in and syncs -> pulls Mac A data, deduplicates tag/series, pushes localMtgB
+			await loginMachine(engineB, cloud)
+			const statusB = await engineB.syncNow()
+			assert.equal(statusB.phase, 'idle')
+			assert.equal(statusB.lastError, null)
+
+			// Verify Mac B received Mac A's completed meeting (and NOT the live meeting)
+			const syncedOnB = vaultB.getMeeting(mtgA.id)
+			assert.ok(syncedOnB)
+			assert.equal(syncedOnB.title, 'Cloud Sync Kickoff')
+			assert.equal(syncedOnB.turns.length, 1)
+			assert.equal(syncedOnB.notes.decisions[0], 'Use roso-sync.worker.hexly.ai')
+			assert.equal(vaultB.getMeeting(liveMtg.id), null)
+
+			// Derived Markdown files materialized on Mac B disk & FTS5 searchable!
+			assert.equal(existsSync(join(vaultB.meetingDir(syncedOnB.dirName), 'notes.md')), true)
+			assert.equal(existsSync(join(vaultB.meetingDir(syncedOnB.dirName), 'transcript.md')), true)
+			const hitsOnB = vaultB.searchVault('Cloudflare Access')
+			assert.ok(hitsOnB.some((h) => h.meeting.id === mtgA.id))
+
+			// Tag deduplicated on Mac B without crashing!
+			assert.equal(vaultB.listTags().length, 1)
+			assert.equal(vaultB.listTags()[0]?.id, tagA.id)
+			assert.deepEqual(vaultB.getGlossary(), ['Rosō', 'Cloudflare', 'D1'])
+
+			// Lazy audio on Mac B: audio is NOT downloaded yet, but hasAudio.mic is true!
+			assert.equal(syncedOnB.hasAudio.mic, true)
+			assert.equal(vaultB.resolveLocalAudioFile(syncedOnB.dirName, 'mic'), null)
+			const lazyAudio = await engineB.ensureAudioAvailable(mtgA.id, 'mic')
+			assert.ok(lazyAudio)
+			assert.equal(lazyAudio.mimeType, 'audio/mp4')
+			assert.equal(readFileSync(lazyAudio.filePath, 'utf8'), 'FAKE_AAC_M4A_BYTES_123456')
+
+			// 3. Mac A pulls Mac B's meeting
+			await engineA.syncNow()
+			assert.ok(vaultA.getMeeting(localMtgB.id))
+
+			// 4. Offline concurrent edit conflict on mtgA -> merges annotations cleanly without dropping data
+			vaultA.upsertAnnotation({
+				id: 'ann-a',
+				meetingId: mtgA.id,
+				scope: 'notes',
+				targetId: 'overview',
+				quote: 'D1',
+				note: 'Note from Mac A',
+				status: 'applied',
+				createdAt: '2026-12-14T00:10:00Z',
+			})
+			vaultB.upsertAnnotation({
+				id: 'ann-b',
+				meetingId: mtgA.id,
+				scope: 'notes',
+				targetId: 'overview',
+				quote: 'R2',
+				note: 'Note from Mac B',
+				status: 'applied',
+				createdAt: '2026-12-14T00:11:00Z',
+			})
+			await engineA.syncNow()
+			await engineB.syncNow()
+			await engineA.syncNow()
+
+			const mergedA = vaultA.getMeeting(mtgA.id)
+			const mergedB = vaultB.getMeeting(mtgA.id)
+			assert.ok(mergedA?.annotations.some((a) => a.id === 'ann-a'))
+			assert.ok(mergedA?.annotations.some((a) => a.id === 'ann-b'))
+			assert.ok(mergedB?.annotations.some((a) => a.id === 'ann-a'))
+			assert.ok(mergedB?.annotations.some((a) => a.id === 'ann-b'))
+
+			// 5. Delete tombstone propagation: Mac B deletes localMtgB -> Mac A removes it too
+			vaultB.deleteMeeting(localMtgB.id)
+			await engineB.syncNow()
+			await engineA.syncNow()
+			assert.equal(vaultA.getMeeting(localMtgB.id), null)
+
+			// 6. Device list & remote revocation: Mac A revokes Mac B
+			const devices = await engineA.listDevices()
+			assert.equal(devices.length, 2)
+			await engineA.revokeDevice('mac-b')
+			const stBAfterRevoke = await engineB.syncNow()
+			assert.equal(stBAfterRevoke.connected, false)
+			assert.equal(stBAfterRevoke.enabled, false)
+			// Local meetings on Mac B remain intact after revocation!
+			assert.ok(vaultB.getMeeting(mtgA.id))
+
+			// 7. Clean logout on Mac A keeps local vault intact
+			const outA = await engineA.logout()
+			assert.equal(outA.connected, false)
+			assert.ok(vaultA.getMeeting(mtgA.id))
+		} finally {
+			engineA.close()
+			engineB.close()
+			vaultA.close()
+			vaultB.close()
+			settingsA.close()
+			settingsB.close()
+			cloud.close()
+		}
+	})
+
+	it('covers afconvert transcoding, wav/off audio policies, token refresh retry, errors, tag/series deletes, and v2->v3 schema migration', async () => {
+		const root = makeTempDir('roso-sync-edge-')
+
+		// 1. Test v2 -> v3 additive migration
+		const v2DbPath = join(root, 'v2.sqlite')
+		const v2Db = new DatabaseSync(v2DbPath)
+		createVaultSchemaV2(v2Db)
+		v2Db.exec(
+			'DROP TABLE IF EXISTS sync_blobs; DROP TABLE IF EXISTS sync_entities; DROP TABLE IF EXISTS sync_meta; PRAGMA user_version = 2;',
+		)
+		initializeVaultDatabase(v2Db)
+		const uv = v2Db.prepare('PRAGMA user_version').get() as { user_version: number }
+		assert.equal(uv.user_version, 3)
+		v2Db.close()
+
+		// 2. Test defaultAfconvertTranscoder on real tiny WAV + missing file error path
+		const wavFile = join(root, 'tone.wav')
+		const writer = new IncrementalWavWriter(wavFile, 16000, 1)
+		const pcm = new Int16Array(3200)
+		for (let i = 0; i < pcm.length; i++) pcm[i] = Math.round(Math.sin(i * 0.1) * 6000)
+		writer.appendPcm16(pcm)
+		writer.close()
+		const m4aFile = join(root, 'out', 'tone.m4a')
+		const okConvert = await defaultAfconvertTranscoder(wavFile, m4aFile)
+		if (process.platform === 'darwin') {
+			assert.equal(okConvert, true)
+			assert.equal(existsSync(m4aFile), true)
+		}
+		assert.equal(
+			await defaultAfconvertTranscoder(join(root, 'missing.wav'), join(root, 'x.m4a')),
+			false,
+		)
+
+		// 3. Test login errors, probe failure, wav fallback, audioPolicy=off, tag delete, and network offline error
+		const cloud = createInMemoryCloudServer()
+		const settings = new AppSettingsStore(
+			join(root, 'app.sqlite'),
+			{ ROSO_DEVICE_ID: 'mac-edge', ROSO_DEVICE_NAME: 'EdgeMac' },
+			null,
+			null,
+		)
+		const vault = new WorkspaceVault(join(root, 'vault'))
+		let failNextCall = false
+		let force401Once = false
+		const flakyFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			if (failNextCall) {
+				failNextCall = false
+				throw new Error('fetch failed ECONNREFUSED')
+			}
+			const url =
+				typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+			if (force401Once && url.includes('/v1/sync/changes')) {
+				force401Once = false
+				return new Response('unauthorized', { status: 401 })
+			}
+			return cloud.fetchImpl(input, init)
+		}) as typeof fetch
+
+		const engine = new CloudSyncEngine({
+			settings,
+			getVault: () => vault,
+			broadcast: () => {},
+			fetchImpl: flakyFetch,
+			transcodeAudio: async () => false,
+			pollIntervalMs: 60_000,
+			pushDebounceMs: 15,
+			autoStart: true,
+		})
+
+		try {
+			await assert.rejects(
+				() => engine.completeLoginCallback({ code: 'bad', state: 'unknown-state' }),
+				/过期或无效/,
+			)
+
+			// Probe error path
+			failNextCall = true
+			const badProbe = await engine.probeConnection()
+			assert.equal(badProbe.ok, false)
+
+			// Login, verify token 401 refresh retry, transcoder fallback to wav, and tag deletion sync
+			await loginMachine(engine, cloud)
+			const t1 = vault.createTag({ name: 'TempTag', color: 'amber' })
+			const mtg = vault.createMeeting({ title: 'Wav Fallback Test', tagIds: [t1.id] })
+			writeFileSync(vault.audioPath(mtg.dirName, 'mic'), readFileSync(wavFile))
+			vault.updateMeetingStatus(mtg.id, { status: 'completed', durationSec: 1 })
+			force401Once = true
+			const st1 = await engine.syncNow()
+			assert.equal(st1.phase, 'idle')
+			const micBlob = vault.getSyncBlob(mtg.id, 'audio', 'mic')
+			assert.equal(micBlob?.codec, 'wav')
+
+			// Test audioPolicy = 'wav' and 'off'
+			settings.update({ cloudSync: { audioPolicy: 'wav' } })
+			vault.deleteTag(t1.id)
+			await new Promise((r) => setTimeout(r, 40))
+			const st2 = await engine.syncNow()
+			assert.equal(st2.phase, 'idle')
+
+			// Offline error handling sets phase = 'offline'
+			failNextCall = true
+			const stOffline = await engine.syncNow()
+			assert.equal(stOffline.phase, 'offline')
+			assert.ok(stOffline.lastError)
+
+			// Missing audio / meeting returns null cleanly
+			assert.equal(await engine.ensureAudioAvailable('no-such-mtg', 'mic'), null)
+			assert.equal(await engine.ensureAudioAvailable(mtg.id, 'remote'), null)
+		} finally {
+			engine.close()
+			vault.close()
+			settings.close()
+			cloud.close()
+		}
+	})
+
+	it('covers multipart blob upload, pre-compressed m4a upload, audioPolicy off, self-revoke, and HTTP error branches', async () => {
+		const cloud = createInMemoryCloudServer()
+		const root = makeTempDir('roso-sync-mp-')
+		const settings = new AppSettingsStore(
+			join(root, 'app.sqlite'),
+			{ ROSO_DEVICE_ID: 'mac-mp', ROSO_DEVICE_NAME: 'MultipartMac' },
+			null,
+			null,
+		)
+		const vault = new WorkspaceVault(join(root, 'vault'))
+		let overrideResponse: Response | null = null
+		const customFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			if (overrideResponse) {
+				const r = overrideResponse
+				overrideResponse = null
+				return r
+			}
+			return cloud.fetchImpl(input, init)
+		}) as typeof fetch
+
+		const engine = new CloudSyncEngine({
+			settings,
+			getVault: () => vault,
+			broadcast: () => {},
+			fetchImpl: customFetch,
+			multipartThresholdBytes: 10,
+			multipartChunkBytes: 6,
+			autoStart: false,
+		})
+
+		try {
+			// Probe non-200 and non-ok status payload
+			overrideResponse = new Response('bad gateway', { status: 502 })
+			assert.equal((await engine.probeConnection()).ok, false)
+			overrideResponse = new Response(JSON.stringify({ status: 'degraded' }), { status: 200 })
+			assert.equal((await engine.probeConnection()).ok, false)
+
+			// Exchange HTTP failure branch
+			const { state } = engine.startLogin({ callbackOrigin: 'http://127.0.0.1:37068' })
+			overrideResponse = new Response('bad code', { status: 401 })
+			await assert.rejects(() => engine.completeLoginCallback({ code: 'x', state }), /HTTP 401/)
+
+			// Proper login
+			await loginMachine(engine, cloud)
+
+			// Pre-compressed .m4a > 10 bytes exercises multipart upload path!
+			const mtg = vault.createMeeting({ title: 'Multipart Audio Meeting' })
+			writeFileSync(
+				vault.compressedAudioPath(mtg.dirName, 'mic'),
+				Buffer.from('0123456789ABCDEFGH'),
+			)
+			vault.updateMeetingStatus(mtg.id, { status: 'completed', durationSec: 5 })
+			const st = await engine.syncNow()
+			assert.equal(st.phase, 'idle')
+			const blob = vault.getSyncBlob(mtg.id, 'audio', 'mic')
+			assert.equal(blob?.sizeBytes, 18)
+
+			// Remove local m4a and verify concurrent ensureAudioAvailable deduplicates and restores exact bytes
+			rmSync(vault.compressedAudioPath(mtg.dirName, 'mic'))
+			const [dl1, dl2] = await Promise.all([
+				engine.ensureAudioAvailable(mtg.id, 'mic'),
+				engine.ensureAudioAvailable(mtg.id, 'mic'),
+			])
+			assert.ok(dl1 && dl2)
+			assert.equal(dl1.filePath, dl2.filePath)
+			assert.equal(readFileSync(dl1.filePath, 'utf8'), '0123456789ABCDEFGH')
+
+			// Re-syncing identical bundle hits deduplication HEAD fast path
+			vault.updateMeetingMeta(mtg.id, { description: 'small note' })
+			assert.equal((await engine.syncNow()).phase, 'idle')
+
+			// audioPolicy = 'off' skips audio upload
+			settings.update({ cloudSync: { audioPolicy: 'off' } })
+			const mtgOff = vault.createMeeting({ title: 'No Audio Sync' })
+			writeFileSync(vault.audioPath(mtgOff.dirName, 'mic'), Buffer.from('SKIP_ME'))
+			vault.updateMeetingStatus(mtgOff.id, { status: 'completed' })
+			await engine.syncNow()
+			assert.equal(vault.getSyncBlob(mtgOff.id, 'audio', 'mic'), null)
+
+			// Self-revoke automatically logs out locally
+			await engine.revokeDevice('mac-mp')
+			assert.equal(engine.getStatus().connected, false)
+			assert.equal(engine.getStatus().phase, 'disabled')
+		} finally {
+			engine.close()
+			vault.close()
+			settings.close()
+			cloud.close()
+		}
+	})
+
+	it('covers wav audioPolicy download, dirName collision, remote tag/series delete, concurrent syncNow dedup, and HTTP 500 error phase', async () => {
+		const cloud = createInMemoryCloudServer()
+		const rootA = makeTempDir('roso-sync-cov-a-')
+		const rootB = makeTempDir('roso-sync-cov-b-')
+		const settingsA = new AppSettingsStore(
+			join(rootA, 'app.sqlite'),
+			{ ROSO_DEVICE_ID: 'cov-a', ROSO_DEVICE_NAME: 'CovA' },
+			null,
+			null,
+		)
+		const settingsB = new AppSettingsStore(
+			join(rootB, 'app.sqlite'),
+			{ ROSO_DEVICE_ID: 'cov-b', ROSO_DEVICE_NAME: 'CovB' },
+			null,
+			null,
+		)
+		const vaultA = new WorkspaceVault(join(rootA, 'vault'))
+		const vaultB = new WorkspaceVault(join(rootB, 'vault'))
+
+		let injectStatus: number | null = null
+		const wrappedFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			if (injectStatus !== null) {
+				const st = injectStatus
+				injectStatus = null
+				return new Response('err', { status: st })
+			}
+			return cloud.fetchImpl(input, init)
+		}) as typeof fetch
+
+		const engineA = new CloudSyncEngine({
+			settings: settingsA,
+			getVault: () => vaultA,
+			broadcast: () => {},
+			fetchImpl: wrappedFetch,
+			autoStart: false,
+		})
+		const engineB = new CloudSyncEngine({
+			settings: settingsB,
+			getVault: () => vaultB,
+			broadcast: () => {},
+			fetchImpl: cloud.fetchImpl,
+			autoStart: false,
+		})
+
+		try {
+			await loginMachine(engineA, cloud)
+			await loginMachine(engineB, cloud)
+
+			// audioPolicy = 'wav' uploads WAV and Mac B downloads WAV lazily
+			settingsA.update({ cloudSync: { audioPolicy: 'wav' } })
+			const tag = vaultA.createTag({ name: 'DeleteMe', color: 'rose' })
+			const mtg = vaultA.createMeeting({ title: 'Wav Only Meeting', tagIds: [tag.id] })
+			writeFileSync(vaultA.audioPath(mtg.dirName, 'mic'), Buffer.from('RIFF_RAW_WAV_123'))
+			vaultA.updateMeetingStatus(mtg.id, { status: 'completed', durationSec: 2 })
+
+			// Concurrent syncNow calls deduplicate cleanly
+			const [s1, s2] = await Promise.all([engineA.syncNow(), engineA.syncNow()])
+			assert.equal(s1.phase, 'idle')
+			assert.equal(s2.phase, 'idle')
+
+			await engineB.syncNow()
+			const wavOnB = await engineB.ensureAudioAvailable(mtg.id, 'mic')
+			assert.ok(wavOnB)
+			assert.equal(wavOnB.mimeType, 'audio/wav')
+			assert.equal(readFileSync(wavOnB.filePath, 'utf8'), 'RIFF_RAW_WAV_123')
+
+			// Propagate tag delete to Mac B
+			vaultA.deleteTag(tag.id)
+			await engineA.syncNow()
+			await engineB.syncNow()
+			assert.equal(
+				vaultB.listTags().some((t) => t.id === tag.id),
+				false,
+			)
+
+			// HTTP 500 during syncNow sets phase = 'error'
+			injectStatus = 500
+			const errSt = await engineA.syncNow()
+			assert.equal(errSt.phase, 'error')
+			assert.match(errSt.lastError ?? '', /500/)
+
+			// listDevices / revokeDevice HTTP error paths
+			injectStatus = 500
+			await assert.rejects(() => engineA.listDevices(), /HTTP 500/)
+			injectStatus = 500
+			await assert.rejects(() => engineA.revokeDevice('cov-b'), /HTTP 500/)
+
+			// ensureAudioAvailable non-200 download returns null cleanly
+			rmSync(vaultB.audioPath(mtg.dirName, 'mic'))
+			const badDlEngine = new CloudSyncEngine({
+				settings: settingsB,
+				getVault: () => vaultB,
+				broadcast: () => {},
+				fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+					const u =
+						typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+					if (u.includes('/v1/blobs/')) return new Response('missing', { status: 404 })
+					return cloud.fetchImpl(input, init)
+				}) as typeof fetch,
+				autoStart: false,
+			})
+			assert.equal(await badDlEngine.ensureAudioAvailable(mtg.id, 'mic'), null)
+			badDlEngine.close()
+
+			// Owner user switch resets cursor cleanly on login
+			vaultA.setSyncMeta('owner_user_id', 'different-prev-user')
+			vaultA.setSyncMeta('cursor', '999')
+			await loginMachine(engineA, cloud)
+			assert.equal(
+				vaultA.getSyncMeta('cursor') === '0' || Number(vaultA.getSyncMeta('cursor')) < 999,
+				true,
+			)
+
+			// Direct vault edge helpers: dirName collision, remote series delete, missing delete, same-id remap
+			const bundle = vaultA.exportMeetingBundle(mtg.id)
+			assert.ok(bundle)
+			vaultB.applyRemoteMeetingBundle(
+				{ ...bundle, meeting: { ...bundle.meeting, id: 'mtg-dup-dir' } },
+				1,
+				'a'.repeat(64),
+			)
+			const dupMtg = vaultB.getMeeting('mtg-dup-dir')
+			assert.ok(dupMtg)
+			assert.notEqual(dupMtg.dirName, mtg.dirName)
+			vaultB.applyRemoteDeleteSeries('ser-missing', 2, new Date().toISOString())
+			assert.equal(
+				vaultB.applyRemoteDeleteMeeting('mtg-nonexistent', 2, new Date().toISOString()),
+				false,
+			)
+			vaultB.remapTagId(
+				'same-t',
+				'same-t',
+				{ name: 'X', color: 'blue', sortOrder: 1, createdAt: '2026-12-14T00:00:00Z' },
+				1,
+			)
+			vaultB.remapSeriesId('same-s', 'same-s', { name: 'S', createdAt: '2026-12-14T00:00:00Z' }, 1)
+		} finally {
+			engineA.close()
+			engineB.close()
+			vaultA.close()
+			vaultB.close()
+			settingsA.close()
+			settingsB.close()
+			cloud.close()
+		}
+	})
+})

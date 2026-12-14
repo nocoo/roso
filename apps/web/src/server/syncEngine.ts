@@ -1,0 +1,1169 @@
+import { execFile } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	statSync,
+	unlinkSync,
+	writeFileSync,
+} from 'node:fs'
+import { dirname, join } from 'node:path'
+import { promisify } from 'node:util'
+import { gunzipSync, gzipSync } from 'node:zlib'
+import type {
+	CloudSyncDevice,
+	CloudSyncPhase,
+	CloudSyncStatus,
+	LiveWsEvent,
+	MeetingSeries,
+	TagColor,
+	WorkspaceTag,
+} from '../shared/types.ts'
+import type { AppSettingsStore } from './appSettings.ts'
+import type { SyncedMeetingBundle, WorkspaceVault } from './vault.ts'
+
+const execFileAsync = promisify(execFile)
+
+const LOGIN_TTL_MS = 10 * 60_000
+const MULTIPART_THRESHOLD_BYTES = 45 * 1024 * 1024
+const MULTIPART_CHUNK_BYTES = 20 * 1024 * 1024
+const DEFAULT_POLL_INTERVAL_MS = 60_000
+const DEFAULT_PUSH_DEBOUNCE_MS = 3_000
+
+export type AudioTranscoder = (srcWavPath: string, dstM4aPath: string) => Promise<boolean>
+
+export async function defaultAfconvertTranscoder(
+	srcWavPath: string,
+	dstM4aPath: string,
+): Promise<boolean> {
+	if (process.platform !== 'darwin' || !existsSync('/usr/bin/afconvert')) {
+		return false
+	}
+	const tmpDst = `${dstM4aPath}.tmp-${process.pid}-${Date.now()}`
+	try {
+		mkdirSync(dirname(dstM4aPath), { recursive: true })
+		await execFileAsync(
+			'/usr/bin/afconvert',
+			['-f', 'm4af', '-d', 'aac', '-b', '48000', srcWavPath, tmpDst],
+			{ timeout: 120_000 },
+		)
+		if (!existsSync(tmpDst) || statSync(tmpDst).size === 0) {
+			return false
+		}
+		renameSync(tmpDst, dstM4aPath)
+		return true
+	} catch {
+		try {
+			if (existsSync(tmpDst)) unlinkSync(tmpDst)
+		} catch {
+			// Ignore cleanup errors
+		}
+		return false
+	}
+}
+
+function sha256HexBuf(data: Uint8Array | string): string {
+	return createHash('sha256').update(data).digest('hex')
+}
+
+function base64Url(buf: Buffer): string {
+	return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+
+function computePkceChallenge(verifier: string): string {
+	return base64Url(createHash('sha256').update(verifier).digest())
+}
+
+interface PendingLogin {
+	codeVerifier: string
+	returnTo: string
+	endpoint: string
+	createdAtMs: number
+}
+
+interface RemoteSyncEvent {
+	seq: number
+	entityType: 'meeting' | 'tag' | 'series' | 'glossary'
+	entityId: string
+	op: 'upsert' | 'delete'
+	version: number
+	payload: Record<string, unknown>
+	createdAt: string
+}
+
+export interface SyncEngineOptions {
+	settings: AppSettingsStore
+	getVault: () => WorkspaceVault
+	broadcast: (event: LiveWsEvent) => void
+	fetchImpl?: typeof fetch
+	transcodeAudio?: AudioTranscoder
+	pollIntervalMs?: number
+	pushDebounceMs?: number
+	autoStart?: boolean
+	multipartThresholdBytes?: number
+	multipartChunkBytes?: number
+}
+
+export class CloudSyncEngine {
+	private readonly settings: AppSettingsStore
+	private readonly getVault: () => WorkspaceVault
+	private readonly broadcast: (event: LiveWsEvent) => void
+	private readonly fetchImpl: typeof fetch
+	private readonly transcodeAudio: AudioTranscoder
+	private readonly pollIntervalMs: number
+	private readonly pushDebounceMs: number
+	private readonly multipartThresholdBytes: number
+	private readonly multipartChunkBytes: number
+
+	private readonly pendingLogins = new Map<string, PendingLogin>()
+	private readonly audioDownloads = new Map<string, Promise<string | null>>()
+	private accessToken: string | null = null
+	private accessTokenExpiresAtMs = 0
+	private phase: CloudSyncPhase = 'disabled'
+	private lastError: string | null = null
+	private syncInFlight: Promise<CloudSyncStatus> | null = null
+	private pollTimer: ReturnType<typeof setInterval> | null = null
+	private debounceTimer: ReturnType<typeof setTimeout> | null = null
+	private unsubscribeVault: (() => void) | null = null
+	private closed = false
+
+	constructor(options: SyncEngineOptions) {
+		this.settings = options.settings
+		this.getVault = options.getVault
+		this.broadcast = options.broadcast
+		this.fetchImpl = options.fetchImpl ?? fetch
+		this.transcodeAudio = options.transcodeAudio ?? defaultAfconvertTranscoder
+		this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
+		this.pushDebounceMs = options.pushDebounceMs ?? DEFAULT_PUSH_DEBOUNCE_MS
+		this.multipartThresholdBytes = options.multipartThresholdBytes ?? MULTIPART_THRESHOLD_BYTES
+		this.multipartChunkBytes = options.multipartChunkBytes ?? MULTIPART_CHUNK_BYTES
+		this.attachVault(this.getVault())
+		if (options.autoStart !== false) {
+			this.reconfigureScheduler()
+		}
+	}
+
+	attachVault(vault: WorkspaceVault): void {
+		this.unsubscribeVault?.()
+		this.unsubscribeVault = vault.onSyncMutation((ev) => {
+			const cfg = this.settings.get().cloudSync
+			if (!cfg.enabled || !cfg.refreshToken || !cfg.userEmail) return
+			if (ev.immediate) {
+				this.clearDebounce()
+				void this.syncNow().catch(() => {})
+				return
+			}
+			this.schedulePush()
+		})
+	}
+
+	private clearDebounce(): void {
+		if (this.debounceTimer !== null) {
+			clearTimeout(this.debounceTimer)
+			this.debounceTimer = null
+		}
+	}
+
+	private schedulePush(): void {
+		if (this.closed) return
+		this.clearDebounce()
+		this.debounceTimer = setTimeout(() => {
+			this.debounceTimer = null
+			void this.syncNow().catch(() => {})
+		}, this.pushDebounceMs)
+		this.debounceTimer.unref?.()
+	}
+
+	reconfigureScheduler(): void {
+		if (this.pollTimer !== null) {
+			clearInterval(this.pollTimer)
+			this.pollTimer = null
+		}
+		const cfg = this.settings.get().cloudSync
+		const active = Boolean(cfg.enabled && cfg.refreshToken.trim() && cfg.userEmail.trim())
+		if (!active) {
+			this.phase = 'disabled'
+			this.lastError = null
+			this.emitStatus()
+			return
+		}
+		if (this.phase === 'disabled') {
+			this.phase = 'idle'
+		}
+		if (!this.closed && this.pollIntervalMs > 0) {
+			this.pollTimer = setInterval(() => {
+				void this.syncNow().catch(() => {})
+			}, this.pollIntervalMs)
+			this.pollTimer.unref?.()
+		}
+		this.emitStatus()
+	}
+
+	getStatus(): CloudSyncStatus {
+		const cfg = this.settings.get().cloudSync
+		const vault = this.getVault()
+		const connected = Boolean(cfg.refreshToken.trim() && cfg.userEmail.trim())
+		const active = cfg.enabled && connected
+		const lastSyncAt = vault.getSyncMeta('last_sync_at')
+		const lastCursor = Number.parseInt(vault.getSyncMeta('cursor') ?? '0', 10) || 0
+		return {
+			enabled: cfg.enabled,
+			connected,
+			endpoint: cfg.endpoint,
+			userEmail: cfg.userEmail,
+			deviceId: cfg.deviceId,
+			deviceName: cfg.deviceName,
+			audioPolicy: cfg.audioPolicy,
+			phase: active ? (this.phase === 'disabled' ? 'idle' : this.phase) : 'disabled',
+			lastSyncAt,
+			lastCursor,
+			pendingCount: active ? vault.countDirtySyncEntities() : 0,
+			lastError: active ? this.lastError : null,
+		}
+	}
+
+	private emitStatus(): void {
+		this.broadcast({ type: 'sync_status', status: this.getStatus() })
+	}
+
+	private pruneExpiredLogins(): void {
+		const cutoff = Date.now() - LOGIN_TTL_MS
+		for (const [state, entry] of this.pendingLogins) {
+			if (entry.createdAtMs < cutoff) {
+				this.pendingLogins.delete(state)
+			}
+		}
+	}
+
+	startLogin(options: { callbackOrigin: string; returnTo?: string; endpoint?: string }): {
+		loginUrl: string
+		state: string
+	} {
+		this.pruneExpiredLogins()
+		const cfg = this.settings.get().cloudSync
+		const endpoint = (options.endpoint?.trim() || cfg.endpoint).replace(/\/+$/, '')
+		const codeVerifier = base64Url(randomBytes(48))
+		const codeChallenge = computePkceChallenge(codeVerifier)
+		const state = base64Url(randomBytes(24))
+		const returnTo = options.returnTo?.startsWith('/') ? options.returnTo : '/?sync=connected'
+		this.pendingLogins.set(state, {
+			codeVerifier,
+			returnTo,
+			endpoint,
+			createdAtMs: Date.now(),
+		})
+		const callbackOrigin = options.callbackOrigin.replace(/\/+$/, '')
+		const loginUrl = new URL(`${endpoint}/auth/login`)
+		loginUrl.searchParams.set('code_challenge', codeChallenge)
+		loginUrl.searchParams.set('state', state)
+		loginUrl.searchParams.set('redirect_uri', `${callbackOrigin}/api/sync/auth/callback`)
+		loginUrl.searchParams.set('device_name', cfg.deviceName)
+		return { loginUrl: loginUrl.toString(), state }
+	}
+
+	async completeLoginCallback(options: {
+		code: string
+		state: string
+	}): Promise<{ ok: true; userEmail: string; returnTo: string }> {
+		this.pruneExpiredLogins()
+		const pending = this.pendingLogins.get(options.state)
+		if (!pending) {
+			throw new Error('登录状态已过期或无效，请重新发起登录。')
+		}
+		this.pendingLogins.delete(options.state)
+
+		const cfg = this.settings.get().cloudSync
+		const res = await this.fetchImpl(`${pending.endpoint}/v1/auth/exchange`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				code: options.code,
+				code_verifier: pending.codeVerifier,
+				device_id: cfg.deviceId,
+				device_name: cfg.deviceName,
+				platform: process.platform,
+			}),
+		})
+		if (!res.ok) {
+			const detail = await res.text().catch(() => '')
+			throw new Error(`云端换取设备凭据失败 (HTTP ${res.status}): ${detail.slice(0, 180)}`)
+		}
+		const body = (await res.json()) as {
+			access_token: string
+			expires_in: number
+			refresh_token: string
+			user: { id: string; email: string }
+		}
+		this.accessToken = body.access_token
+		this.accessTokenExpiresAtMs = Date.now() + Math.max(60, body.expires_in - 60) * 1000
+		this.lastError = null
+
+		this.settings.update({
+			cloudSync: {
+				enabled: true,
+				endpoint: pending.endpoint,
+				userId: body.user.id,
+				userEmail: body.user.email,
+				refreshToken: body.refresh_token,
+			},
+		})
+
+		const vault = this.getVault()
+		const prevOwner = vault.getSyncMeta('owner_user_id')
+		if (prevOwner && prevOwner !== body.user.id) {
+			vault.setSyncMeta('cursor', '0')
+		}
+		vault.setSyncMeta('owner_user_id', body.user.id)
+		vault.seedUntrackedEntitiesForSync()
+
+		this.reconfigureScheduler()
+		void this.syncNow().catch(() => {})
+
+		return {
+			ok: true,
+			userEmail: body.user.email,
+			returnTo: pending.returnTo,
+		}
+	}
+
+	async probeConnection(endpointOverride?: string): Promise<{
+		ok: boolean
+		latencyMs: number
+		message: string
+	}> {
+		const endpoint = (endpointOverride?.trim() || this.settings.get().cloudSync.endpoint).replace(
+			/\/+$/,
+			'',
+		)
+		const t0 = performance.now()
+		try {
+			const res = await this.fetchImpl(`${endpoint}/api/live`, {
+				signal: AbortSignal.timeout(5000),
+			})
+			const latencyMs = Math.round(performance.now() - t0)
+			if (!res.ok) {
+				return { ok: false, latencyMs, message: `云端同步网关异常 (HTTP ${res.status})` }
+			}
+			const data = (await res.json().catch(() => ({}))) as { service?: string; status?: string }
+			return {
+				ok: data.status === 'ok',
+				latencyMs,
+				message:
+					data.status === 'ok'
+						? `Cloudflare 同步服务就绪 (${data.service ?? 'roso-sync'})`
+						: '云端同步返回格式异常',
+			}
+		} catch (err) {
+			const latencyMs = Math.round(performance.now() - t0)
+			return {
+				ok: false,
+				latencyMs,
+				message: err instanceof Error ? err.message : '无法连接云端同步网关',
+			}
+		}
+	}
+
+	private async ensureAccessToken(forceRefresh = false): Promise<string> {
+		if (!forceRefresh && this.accessToken && Date.now() < this.accessTokenExpiresAtMs) {
+			return this.accessToken
+		}
+		const cfg = this.settings.get().cloudSync
+		if (!cfg.refreshToken.trim()) {
+			throw new Error('CLOUD_SYNC_NOT_CONNECTED')
+		}
+		const res = await this.fetchImpl(`${cfg.endpoint}/v1/auth/refresh`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				device_id: cfg.deviceId,
+				refresh_token: cfg.refreshToken,
+			}),
+		})
+		if (res.status === 401) {
+			this.accessToken = null
+			this.accessTokenExpiresAtMs = 0
+			this.settings.update({
+				cloudSync: {
+					enabled: false,
+					refreshToken: '',
+				},
+			})
+			this.phase = 'disabled'
+			this.lastError = '设备登录已失效或被吊销，请重新登录。'
+			this.reconfigureScheduler()
+			throw new Error('CLOUD_SYNC_REVOKED')
+		}
+		if (!res.ok) {
+			throw new Error(`TOKEN_REFRESH_FAILED_${res.status}`)
+		}
+		const data = (await res.json()) as {
+			access_token: string
+			expires_in: number
+			refresh_token: string
+		}
+		this.accessToken = data.access_token
+		this.accessTokenExpiresAtMs = Date.now() + Math.max(60, data.expires_in - 60) * 1000
+		this.settings.update({
+			cloudSync: {
+				refreshToken: data.refresh_token,
+			},
+		})
+		return data.access_token
+	}
+
+	private async fetchAuthed(path: string, init: RequestInit = {}): Promise<Response> {
+		const endpoint = this.settings.get().cloudSync.endpoint
+		const doCall = async (token: string) => {
+			const headers = new Headers(init.headers)
+			headers.set('Authorization', `Bearer ${token}`)
+			return this.fetchImpl(`${endpoint}${path}`, { ...init, headers })
+		}
+		let token = await this.ensureAccessToken(false)
+		let res = await doCall(token)
+		if (res.status === 401) {
+			token = await this.ensureAccessToken(true)
+			res = await doCall(token)
+		}
+		return res
+	}
+
+	async listDevices(): Promise<CloudSyncDevice[]> {
+		const res = await this.fetchAuthed('/v1/devices')
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { devices: CloudSyncDevice[] }
+		return data.devices ?? []
+	}
+
+	async revokeDevice(deviceId: string): Promise<void> {
+		const res = await this.fetchAuthed(`/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {
+			method: 'POST',
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		if (deviceId === this.settings.get().cloudSync.deviceId) {
+			await this.logout({ revokeRemote: false })
+		}
+	}
+
+	async logout(options?: { revokeRemote?: boolean }): Promise<CloudSyncStatus> {
+		const cfg = this.settings.get().cloudSync
+		if (options?.revokeRemote !== false && cfg.refreshToken.trim()) {
+			try {
+				await this.fetchAuthed(`/v1/devices/${encodeURIComponent(cfg.deviceId)}/revoke`, {
+					method: 'POST',
+				})
+			} catch {
+				// Best-effort remote revoke; always clear local credentials
+			}
+		}
+		this.clearDebounce()
+		this.accessToken = null
+		this.accessTokenExpiresAtMs = 0
+		this.lastError = null
+		this.phase = 'disabled'
+		this.settings.update({
+			cloudSync: {
+				enabled: false,
+				userId: '',
+				userEmail: '',
+				refreshToken: '',
+			},
+		})
+		this.reconfigureScheduler()
+		return this.getStatus()
+	}
+
+	async syncNow(): Promise<CloudSyncStatus> {
+		const cfg = this.settings.get().cloudSync
+		if (!cfg.enabled || !cfg.refreshToken.trim() || !cfg.userEmail.trim()) {
+			this.phase = 'disabled'
+			return this.getStatus()
+		}
+		if (this.syncInFlight) return this.syncInFlight
+
+		const run = (async (): Promise<CloudSyncStatus> => {
+			this.phase = 'syncing'
+			this.lastError = null
+			this.emitStatus()
+			try {
+				await this.pullChanges()
+				const hadConflicts = await this.pushDirty()
+				if (hadConflicts) {
+					await this.pullChanges()
+					await this.pushDirty()
+				}
+				this.getVault().setSyncMeta('last_sync_at', new Date().toISOString())
+				this.phase = 'idle'
+				this.lastError = null
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : '同步失败'
+				if (msg === 'CLOUD_SYNC_REVOKED' || msg === 'CLOUD_SYNC_NOT_CONNECTED') {
+					this.phase = 'disabled'
+				} else {
+					this.phase = msg.includes('fetch') || msg.includes('ECONN') ? 'offline' : 'error'
+					this.lastError = msg
+				}
+			} finally {
+				this.syncInFlight = null
+				this.emitStatus()
+			}
+			return this.getStatus()
+		})()
+
+		this.syncInFlight = run
+		return run
+	}
+
+	private async downloadBundle(meetingId: string, sha256: string): Promise<SyncedMeetingBundle> {
+		const res = await this.fetchAuthed(`/v1/bundles/${encodeURIComponent(meetingId)}/${sha256}`)
+		if (!res.ok) {
+			throw new Error(`BUNDLE_DOWNLOAD_FAILED_${res.status}`)
+		}
+		const buf = Buffer.from(await res.arrayBuffer())
+		const raw = buf[0] === 0x1f && buf[1] === 0x8b ? gunzipSync(buf) : buf
+		return JSON.parse(raw.toString('utf8')) as SyncedMeetingBundle
+	}
+
+	private async uploadBundle(meetingId: string, bundle: SyncedMeetingBundle): Promise<string> {
+		const jsonStr = JSON.stringify(bundle)
+		const sha256 = sha256HexBuf(jsonStr)
+		const headRes = await this.fetchAuthed(
+			`/v1/bundles/${encodeURIComponent(meetingId)}/${sha256}`,
+			{ method: 'HEAD' },
+		)
+		if (headRes.ok) return sha256
+
+		const gz = gzipSync(Buffer.from(jsonStr, 'utf8'))
+		const putRes = await this.fetchAuthed(
+			`/v1/bundles/${encodeURIComponent(meetingId)}/${sha256}`,
+			{
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/gzip' },
+				body: gz,
+			},
+		)
+		if (!putRes.ok) {
+			throw new Error(`BUNDLE_UPLOAD_FAILED_${putRes.status}`)
+		}
+		return sha256
+	}
+
+	private async uploadBlobFile(options: {
+		filePath: string
+		kind: 'audio' | 'artifact'
+		mimeType: string
+		meetingId: string
+	}): Promise<{ sha256: string; sizeBytes: number }> {
+		const bytes = readFileSync(options.filePath)
+		const sha256 = sha256HexBuf(bytes)
+		const sizeBytes = bytes.byteLength
+
+		const headRes = await this.fetchAuthed(`/v1/blobs/${sha256}`, { method: 'HEAD' })
+		if (headRes.ok) {
+			return { sha256, sizeBytes }
+		}
+
+		if (sizeBytes <= this.multipartThresholdBytes) {
+			const qs = new URLSearchParams({
+				kind: options.kind,
+				meetingId: options.meetingId,
+			})
+			const putRes = await this.fetchAuthed(`/v1/blobs/${sha256}?${qs.toString()}`, {
+				method: 'PUT',
+				headers: { 'Content-Type': options.mimeType },
+				body: bytes,
+			})
+			if (!putRes.ok) throw new Error(`BLOB_UPLOAD_FAILED_${putRes.status}`)
+			return { sha256, sizeBytes }
+		}
+
+		const initRes = await this.fetchAuthed(`/v1/blobs/${sha256}/multipart`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				kind: options.kind,
+				mimeType: options.mimeType,
+				meetingId: options.meetingId,
+			}),
+		})
+		if (!initRes.ok) throw new Error(`BLOB_MP_INIT_FAILED_${initRes.status}`)
+		const initData = (await initRes.json()) as { exists?: boolean; uploadId?: string }
+		if (initData.exists || !initData.uploadId) {
+			return { sha256, sizeBytes }
+		}
+
+		const parts: Array<{ partNumber: number; etag: string }> = []
+		let partNumber = 1
+		for (let offset = 0; offset < sizeBytes; offset += this.multipartChunkBytes) {
+			const chunk = bytes.subarray(offset, Math.min(sizeBytes, offset + this.multipartChunkBytes))
+			const partRes = await this.fetchAuthed(
+				`/v1/blobs/${sha256}/multipart/${encodeURIComponent(initData.uploadId)}/parts/${partNumber}`,
+				{ method: 'PUT', body: chunk },
+			)
+			if (!partRes.ok) throw new Error(`BLOB_MP_PART_FAILED_${partRes.status}`)
+			const partData = (await partRes.json()) as { partNumber: number; etag: string }
+			parts.push(partData)
+			partNumber += 1
+		}
+
+		const compRes = await this.fetchAuthed(
+			`/v1/blobs/${sha256}/multipart/${encodeURIComponent(initData.uploadId)}/complete`,
+			{
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					parts,
+					kind: options.kind,
+					mimeType: options.mimeType,
+					meetingId: options.meetingId,
+				}),
+			},
+		)
+		if (!compRes.ok) throw new Error(`BLOB_MP_COMPLETE_FAILED_${compRes.status}`)
+		return { sha256, sizeBytes }
+	}
+
+	private async prepareAndUploadMeetingBlobs(meetingId: string): Promise<void> {
+		const vault = this.getVault()
+		const detail = vault.getMeeting(meetingId)
+		if (detail?.status !== 'completed') return
+
+		const audioPolicy = this.settings.get().cloudSync.audioPolicy
+		if (audioPolicy !== 'off') {
+			for (const track of ['mic', 'remote'] as const) {
+				const existingBlob = vault.getSyncBlob(meetingId, 'audio', track)
+				const wavPath = vault.audioPath(detail.dirName, track)
+				const m4aPath = vault.compressedAudioPath(detail.dirName, track)
+
+				let uploadPath: string | null = null
+				let mimeType = 'audio/wav'
+				let codec = 'wav'
+
+				if (audioPolicy === 'compressed') {
+					if (existsSync(wavPath)) {
+						if (!existsSync(m4aPath) || statSync(m4aPath).mtimeMs < statSync(wavPath).mtimeMs) {
+							const converted = await this.transcodeAudio(wavPath, m4aPath)
+							if (converted && existsSync(m4aPath)) {
+								uploadPath = m4aPath
+								mimeType = 'audio/mp4'
+								codec = 'aac-m4a'
+							} else {
+								uploadPath = wavPath
+								mimeType = 'audio/wav'
+								codec = 'wav'
+							}
+						} else {
+							uploadPath = m4aPath
+							mimeType = 'audio/mp4'
+							codec = 'aac-m4a'
+						}
+					} else if (existsSync(m4aPath)) {
+						uploadPath = m4aPath
+						mimeType = 'audio/mp4'
+						codec = 'aac-m4a'
+					}
+				} else if (existsSync(wavPath)) {
+					uploadPath = wavPath
+					mimeType = 'audio/wav'
+					codec = 'wav'
+				}
+
+				if (!uploadPath) continue
+				const localSize = statSync(uploadPath).size
+				if (
+					existingBlob?.uploaded &&
+					existingBlob.codec === codec &&
+					existingBlob.sizeBytes === localSize
+				) {
+					continue
+				}
+				const uploaded = await this.uploadBlobFile({
+					filePath: uploadPath,
+					kind: 'audio',
+					mimeType,
+					meetingId,
+				})
+				vault.upsertSyncBlob({
+					meetingId,
+					kind: 'audio',
+					slot: track,
+					sha256: uploaded.sha256,
+					mimeType,
+					sizeBytes: uploaded.sizeBytes,
+					codec,
+					uploaded: true,
+					localRelPath: `meetings/${detail.dirName}/audio/${track}.${codec === 'aac-m4a' ? 'm4a' : 'wav'}`,
+				})
+			}
+		}
+
+		// Sync single-meeting plugin artifacts
+		for (const run of detail.pluginRuns) {
+			for (const result of run.results) {
+				if (result.kind !== 'file' || !result.artifactRelPath) continue
+				const fullPath = join(vault.rootDir, result.artifactRelPath)
+				if (!existsSync(fullPath)) continue
+				const existing = vault.getSyncBlob(meetingId, 'artifact', result.artifactRelPath)
+				const localSize = statSync(fullPath).size
+				if (existing?.uploaded && existing.sizeBytes === localSize) continue
+				const uploaded = await this.uploadBlobFile({
+					filePath: fullPath,
+					kind: 'artifact',
+					mimeType: result.mimeType || 'application/octet-stream',
+					meetingId,
+				})
+				vault.upsertSyncBlob({
+					meetingId,
+					kind: 'artifact',
+					slot: result.artifactRelPath,
+					sha256: uploaded.sha256,
+					mimeType: result.mimeType || 'application/octet-stream',
+					sizeBytes: uploaded.sizeBytes,
+					codec: 'file',
+					uploaded: true,
+					localRelPath: result.artifactRelPath,
+				})
+			}
+		}
+	}
+
+	async ensureAudioAvailable(
+		meetingId: string,
+		track: 'mic' | 'remote',
+	): Promise<{ filePath: string; mimeType: string } | null> {
+		const vault = this.getVault()
+		const detail = vault.getMeeting(meetingId)
+		if (!detail) return null
+		const local = vault.resolveLocalAudioFile(detail.dirName, track)
+		if (local) return { filePath: local.filePath, mimeType: local.mimeType }
+
+		const blob = vault.getSyncBlob(meetingId, 'audio', track)
+		if (!blob) return null
+		const cfg = this.settings.get().cloudSync
+		if (!cfg.enabled || !cfg.refreshToken.trim()) return null
+
+		const key = `${meetingId}:${track}:${blob.sha256}`
+		let inflight = this.audioDownloads.get(key)
+		if (!inflight) {
+			inflight = (async () => {
+				const res = await this.fetchAuthed(`/v1/blobs/${blob.sha256}`)
+				if (!res.ok) return null
+				const bytes = Buffer.from(await res.arrayBuffer())
+				const targetPath =
+					blob.codec === 'wav' || blob.mimeType === 'audio/wav'
+						? vault.audioPath(detail.dirName, track)
+						: vault.compressedAudioPath(detail.dirName, track)
+				mkdirSync(dirname(targetPath), { recursive: true })
+				const tmpPath = `${targetPath}.dl-${process.pid}-${Date.now()}`
+				writeFileSync(tmpPath, bytes)
+				renameSync(tmpPath, targetPath)
+				return targetPath
+			})().finally(() => {
+				this.audioDownloads.delete(key)
+			})
+			this.audioDownloads.set(key, inflight)
+		}
+
+		const downloadedPath = await inflight
+		if (!downloadedPath) return null
+		return {
+			filePath: downloadedPath,
+			mimeType: blob.mimeType || (downloadedPath.endsWith('.wav') ? 'audio/wav' : 'audio/mp4'),
+		}
+	}
+
+	private mergeMeetingConflict(
+		local: SyncedMeetingBundle,
+		remote: SyncedMeetingBundle,
+	): SyncedMeetingBundle {
+		const preferRemoteWorkspace =
+			remote.workspace.revision > local.workspace.revision ||
+			(remote.workspace.revision === local.workspace.revision &&
+				remote.meeting.updatedAt >= local.meeting.updatedAt)
+		const mergedAnnsMap = new Map(remote.annotations.map((a) => [a.id, a]))
+		for (const ann of local.annotations) {
+			if (!mergedAnnsMap.has(ann.id)) {
+				mergedAnnsMap.set(ann.id, ann)
+			}
+		}
+		const mergedTags = [...new Set([...remote.meeting.tagIds, ...local.meeting.tagIds])]
+		const mergedBlobsMap = new Map(remote.blobs.map((b) => [`${b.kind}:${b.slot}`, b]))
+		for (const b of local.blobs) {
+			mergedBlobsMap.set(`${b.kind}:${b.slot}`, b)
+		}
+		const base = preferRemoteWorkspace ? remote : local
+		return {
+			schemaVersion: 1,
+			meeting: {
+				...base.meeting,
+				tagIds: mergedTags,
+				updatedAt: new Date().toISOString(),
+			},
+			turns: remote.turns.length >= local.turns.length ? remote.turns : local.turns,
+			workspace: base.workspace,
+			annotations: [...mergedAnnsMap.values()],
+			notes: base.notes,
+			pluginRuns:
+				remote.pluginRuns.length >= local.pluginRuns.length ? remote.pluginRuns : local.pluginRuns,
+			rosoProgress: base.rosoProgress,
+			blobs: [...mergedBlobsMap.values()],
+		}
+	}
+
+	private async pullChanges(): Promise<number> {
+		const vault = this.getVault()
+		let cursor = Number.parseInt(vault.getSyncMeta('cursor') ?? '0', 10) || 0
+		let appliedCount = 0
+		let tagsChanged = false
+		let seriesChanged = false
+		let glossaryChanged = false
+
+		while (true) {
+			const res = await this.fetchAuthed(`/v1/sync/changes?cursor=${cursor}&limit=200`)
+			if (!res.ok) throw new Error(`SYNC_PULL_FAILED_${res.status}`)
+			const page = (await res.json()) as {
+				nextCursor: number
+				hasMore: boolean
+				events: RemoteSyncEvent[]
+			}
+
+			for (const ev of page.events) {
+				const localSync = vault.getSyncEntity(ev.entityType, ev.entityId)
+				if (localSync && ev.version <= localSync.cloudVersion) {
+					continue
+				}
+				if (ev.entityType === 'tag') {
+					if (ev.op === 'delete') {
+						vault.applyRemoteDeleteTag(
+							ev.entityId,
+							ev.version,
+							String(ev.payload.deletedAt ?? ev.createdAt),
+						)
+					} else {
+						vault.applyRemoteTag(
+							{
+								id: ev.entityId,
+								name: String(ev.payload.name ?? ''),
+								color: String(ev.payload.color ?? 'blue') as TagColor,
+								sortOrder: Number(ev.payload.sortOrder ?? 1),
+								createdAt: String(ev.payload.createdAt ?? ev.createdAt),
+							} as WorkspaceTag,
+							ev.version,
+						)
+					}
+					tagsChanged = true
+					appliedCount += 1
+				} else if (ev.entityType === 'series') {
+					if (ev.op === 'delete') {
+						vault.applyRemoteDeleteSeries(
+							ev.entityId,
+							ev.version,
+							String(ev.payload.deletedAt ?? ev.createdAt),
+						)
+					} else {
+						vault.applyRemoteSeries(
+							{
+								id: ev.entityId,
+								name: String(ev.payload.name ?? ''),
+								createdAt: String(ev.payload.createdAt ?? ev.createdAt),
+							} as MeetingSeries,
+							ev.version,
+						)
+					}
+					seriesChanged = true
+					appliedCount += 1
+				} else if (ev.entityType === 'glossary') {
+					const terms = Array.isArray(ev.payload.terms)
+						? ev.payload.terms.map(String)
+						: vault.getGlossary()
+					vault.applyRemoteGlossary(terms, ev.version)
+					glossaryChanged = true
+					appliedCount += 1
+				} else if (ev.entityType === 'meeting') {
+					if (ev.op === 'delete') {
+						const removed = vault.applyRemoteDeleteMeeting(
+							ev.entityId,
+							ev.version,
+							String(ev.payload.deletedAt ?? ev.createdAt),
+						)
+						if (removed) {
+							this.broadcast({ type: 'meeting_deleted', meetingId: ev.entityId })
+						}
+						appliedCount += 1
+					} else {
+						const sha = String(ev.payload.contentSha256 ?? '')
+						const remoteBundle = await this.downloadBundle(ev.entityId, sha)
+						if (localSync?.dirty && !localSync.deletedAt) {
+							const localBundle = vault.exportMeetingBundle(ev.entityId)
+							if (localBundle) {
+								const merged = this.mergeMeetingConflict(localBundle, remoteBundle)
+								vault.applyRemoteMeetingBundle(merged, ev.version, sha)
+								vault.updateMeetingMeta(ev.entityId, { title: merged.meeting.title })
+								appliedCount += 1
+								continue
+							}
+						}
+						const hydrated = vault.applyRemoteMeetingBundle(remoteBundle, ev.version, sha)
+						const {
+							turns: _t,
+							workspace: _w,
+							annotations: _a,
+							notes: _n,
+							pluginRuns: _p,
+							hasAudio: _h,
+							rosoProgress: _rp,
+							...summary
+						} = hydrated
+						this.broadcast({ type: 'meeting_status', meeting: summary })
+						this.broadcast({
+							type: 'workspace_updated',
+							meetingId: hydrated.id,
+							workspace: hydrated.workspace,
+						})
+						this.broadcast({
+							type: 'notes_updated',
+							meetingId: hydrated.id,
+							notes: hydrated.notes,
+						})
+						appliedCount += 1
+					}
+				}
+			}
+
+			cursor = Math.max(cursor, Number(page.nextCursor ?? cursor))
+			vault.setSyncMeta('cursor', String(cursor))
+			if (!page.hasMore || page.events.length === 0) break
+		}
+
+		if (tagsChanged) {
+			this.broadcast({ type: 'tags_updated', tags: vault.listTags() })
+		}
+		if (seriesChanged) {
+			this.broadcast({ type: 'series_updated', series: vault.listSeries() })
+		}
+		if (glossaryChanged) {
+			this.broadcast({ type: 'glossary_updated', terms: vault.getGlossary() })
+		}
+
+		return appliedCount
+	}
+
+	private async pushDirty(): Promise<boolean> {
+		const vault = this.getVault()
+		const dirtyRows = vault.listDirtySyncEntities()
+		if (dirtyRows.length === 0) return false
+
+		const tagsById = new Map(vault.listTags().map((t) => [t.id, t]))
+		const seriesById = new Map(vault.listSeries().map((s) => [s.id, s]))
+
+		const mutations: Array<Record<string, unknown>> = []
+		const meetingShaById = new Map<string, string>()
+
+		for (const row of dirtyRows) {
+			if (row.entityType === 'tag') {
+				if (row.deletedAt) {
+					mutations.push({
+						entityType: 'tag',
+						entityId: row.entityId,
+						op: 'delete',
+						baseVersion: row.cloudVersion,
+					})
+				} else {
+					const tag = tagsById.get(row.entityId)
+					if (!tag) continue
+					mutations.push({
+						entityType: 'tag',
+						entityId: tag.id,
+						op: 'upsert',
+						baseVersion: row.cloudVersion,
+						record: {
+							name: tag.name,
+							color: tag.color,
+							sortOrder: tag.sortOrder,
+							createdAt: tag.createdAt,
+						},
+					})
+				}
+			} else if (row.entityType === 'series') {
+				if (row.deletedAt) {
+					mutations.push({
+						entityType: 'series',
+						entityId: row.entityId,
+						op: 'delete',
+						baseVersion: row.cloudVersion,
+					})
+				} else {
+					const ser = seriesById.get(row.entityId)
+					if (!ser) continue
+					mutations.push({
+						entityType: 'series',
+						entityId: ser.id,
+						op: 'upsert',
+						baseVersion: row.cloudVersion,
+						record: {
+							name: ser.name,
+							createdAt: ser.createdAt,
+						},
+					})
+				}
+			} else if (row.entityType === 'glossary') {
+				const currentTerms = vault.getGlossary()
+				const prevSyncedRaw = vault.getSyncMeta('glossary_synced_terms_json')
+				const prevTerms = prevSyncedRaw ? (JSON.parse(prevSyncedRaw) as string[]) : []
+				const prevSet = new Set(prevTerms)
+				const currSet = new Set(currentTerms)
+				const added = currentTerms.filter((t) => !prevSet.has(t))
+				const removed = prevTerms.filter((t) => !currSet.has(t))
+				mutations.push({
+					entityType: 'glossary',
+					entityId: 'default',
+					op: 'upsert',
+					baseVersion: row.cloudVersion,
+					added: added.length > 0 ? added : currentTerms,
+					removed,
+				})
+			} else if (row.entityType === 'meeting') {
+				if (row.deletedAt) {
+					mutations.push({
+						entityType: 'meeting',
+						entityId: row.entityId,
+						op: 'delete',
+						baseVersion: row.cloudVersion,
+					})
+					continue
+				}
+				const detail = vault.getMeeting(row.entityId)
+				if (!detail) continue
+				// Never push actively recording or paused meetings until they settle
+				if (detail.status === 'live' || detail.status === 'paused') continue
+
+				await this.prepareAndUploadMeetingBlobs(detail.id)
+				const bundle = vault.exportMeetingBundle(detail.id)
+				if (!bundle) continue
+				const sha256 = await this.uploadBundle(detail.id, bundle)
+				meetingShaById.set(detail.id, sha256)
+				mutations.push({
+					entityType: 'meeting',
+					entityId: detail.id,
+					op: 'upsert',
+					baseVersion: row.cloudVersion,
+					contentSha256: sha256,
+					meta: {
+						id: detail.id,
+						title: detail.title,
+						scene: detail.scene,
+						status: detail.status,
+						dirName: detail.dirName,
+						createdAt: detail.createdAt,
+						updatedAt: detail.updatedAt,
+						durationSec: detail.durationSec,
+					},
+				})
+			}
+		}
+
+		if (mutations.length === 0) return false
+
+		const res = await this.fetchAuthed('/v1/sync/push', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ mutations }),
+		})
+		if (!res.ok) throw new Error(`SYNC_PUSH_FAILED_${res.status}`)
+
+		const result = (await res.json()) as {
+			applied: Array<{
+				entityType: 'meeting' | 'tag' | 'series' | 'glossary'
+				entityId: string
+				op?: string
+				version: number
+				status?: string
+				canonicalId?: string
+				record?: Record<string, unknown>
+				terms?: string[]
+			}>
+			conflicts: Array<{
+				entityType: string
+				entityId: string
+				reason: string
+			}>
+		}
+
+		let tagsChanged = false
+		let seriesChanged = false
+		for (const item of result.applied) {
+			if (
+				item.entityType === 'tag' &&
+				item.status === 'merged' &&
+				item.canonicalId &&
+				item.record
+			) {
+				vault.remapTagId(
+					item.entityId,
+					item.canonicalId,
+					{
+						name: String(item.record.name ?? ''),
+						color: String(item.record.color ?? 'blue') as TagColor,
+						sortOrder: Number(item.record.sortOrder ?? 1),
+						createdAt: String(item.record.createdAt ?? new Date().toISOString()),
+					},
+					item.version,
+				)
+				tagsChanged = true
+			} else if (
+				item.entityType === 'series' &&
+				item.status === 'merged' &&
+				item.canonicalId &&
+				item.record
+			) {
+				vault.remapSeriesId(
+					item.entityId,
+					item.canonicalId,
+					{
+						name: String(item.record.name ?? ''),
+						createdAt: String(item.record.createdAt ?? new Date().toISOString()),
+					},
+					item.version,
+				)
+				seriesChanged = true
+			} else if (item.entityType === 'glossary') {
+				if (Array.isArray(item.terms)) {
+					vault.applyRemoteGlossary(item.terms, item.version)
+					this.broadcast({ type: 'glossary_updated', terms: item.terms })
+				} else {
+					vault.markSyncEntitySynced('glossary', 'default', item.version)
+				}
+			} else {
+				const sha = item.entityType === 'meeting' ? (meetingShaById.get(item.entityId) ?? '') : ''
+				vault.markSyncEntitySynced(
+					item.entityType,
+					item.entityId,
+					item.version,
+					sha,
+					item.op === 'delete' ? new Date().toISOString() : null,
+				)
+			}
+		}
+
+		if (tagsChanged) {
+			this.broadcast({ type: 'tags_updated', tags: vault.listTags() })
+		}
+		if (seriesChanged) {
+			this.broadcast({ type: 'series_updated', series: vault.listSeries() })
+		}
+
+		return result.conflicts.length > 0
+	}
+
+	close(): void {
+		this.closed = true
+		this.clearDebounce()
+		if (this.pollTimer !== null) {
+			clearInterval(this.pollTimer)
+			this.pollTimer = null
+		}
+		this.unsubscribeVault?.()
+		this.unsubscribeVault = null
+	}
+}

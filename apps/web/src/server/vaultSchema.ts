@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { PluginRunRecord, TranscriptTurn, UserAnnotation } from '../shared/types.ts'
 
-export const VAULT_SCHEMA_VERSION = 2
+export const VAULT_SCHEMA_VERSION = 3
 
 export function configureSqlitePragmas(db: DatabaseSync): void {
 	db.exec(`
@@ -155,6 +155,45 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 			title,
 			body_text
 		);
+	`)
+	createVaultSyncTables(db)
+}
+
+export function createVaultSyncTables(db: DatabaseSync): void {
+	db.exec(`
+		CREATE TABLE IF NOT EXISTS sync_meta (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);
+
+		CREATE TABLE IF NOT EXISTS sync_entities (
+			entity_type TEXT NOT NULL,
+			entity_id TEXT NOT NULL,
+			cloud_version INTEGER NOT NULL DEFAULT 0,
+			dirty INTEGER NOT NULL DEFAULT 1,
+			deleted_at TEXT,
+			content_sha256 TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (entity_type, entity_id)
+		);
+		CREATE INDEX IF NOT EXISTS idx_sync_entities_dirty
+			ON sync_entities (dirty, entity_type);
+
+		CREATE TABLE IF NOT EXISTS sync_blobs (
+			meeting_id TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			slot TEXT NOT NULL,
+			sha256 TEXT NOT NULL,
+			mime_type TEXT NOT NULL,
+			size_bytes INTEGER NOT NULL,
+			codec TEXT NOT NULL DEFAULT '',
+			uploaded INTEGER NOT NULL DEFAULT 0,
+			local_rel_path TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (meeting_id, kind, slot)
+		);
+		CREATE INDEX IF NOT EXISTS idx_sync_blobs_sha
+			ON sync_blobs (sha256);
 	`)
 }
 
@@ -458,6 +497,11 @@ export function initializeVaultDatabase(db: DatabaseSync): void {
 	const version = getUserVersion(db)
 	if (version >= VAULT_SCHEMA_VERSION) {
 		createVaultSchemaV2(db)
+		return
+	}
+	if (version === 2) {
+		createVaultSyncTables(db)
+		db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
 		return
 	}
 	if (hasLegacyMeetingsTable(db)) {

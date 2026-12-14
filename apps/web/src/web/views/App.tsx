@@ -39,10 +39,13 @@ import {
 import { AppMain, AppShell, AppSkipLink } from '@nocoo/basalt/components/app-shell'
 import {
 	Clapperboard,
+	Cloud,
+	CloudOff,
 	Globe,
 	Library,
 	Moon,
 	Radio,
+	RefreshCw,
 	Search,
 	Settings2,
 	Sun,
@@ -219,6 +222,23 @@ export function App() {
 		window.addEventListener('keydown', onKeyDown)
 		return () => window.removeEventListener('keydown', onKeyDown)
 	}, [])
+
+	useEffect(() => {
+		const params = new URLSearchParams(window.location.search)
+		const viewParam = params.get('view')
+		const syncParam = params.get('sync')
+		if (!viewParam && !syncParam) return
+		if (viewParam === 'settings') {
+			vm.setView('settings')
+		}
+		if (syncParam === 'connected') {
+			toast.success(t('已登录 Cloudflare 云端同步', 'Connected to Cloudflare Cloud Sync'))
+		} else if (syncParam === 'error') {
+			const msg = params.get('message') || t('云端同步登录失败', 'Cloud sync login failed')
+			toast.danger(msg)
+		}
+		window.history.replaceState({}, '', window.location.pathname)
+	}, [t, vm.setView])
 
 	useEffect(() => {
 		if (!searchOpen) {
@@ -587,6 +607,42 @@ export function App() {
 									newTabLabel={t('（新标签页打开）', ' (opens in new tab)')}
 								/>
 								<HeaderAction
+									data-testid="cloud-sync-header-action"
+									label={
+										vm.state.cloudSync?.connected
+											? vm.state.cloudSync.phase === 'syncing'
+												? t('云端同步中…', 'Cloud sync running…')
+												: t(
+														`云端同步已连接 (${vm.state.cloudSync.userEmail}) · 点击立即同步`,
+														`Cloud sync connected (${vm.state.cloudSync.userEmail}) · Click to sync now`,
+													)
+											: t('云端同步（未登录）· 点击配置', 'Cloud Sync (signed out) · Configure')
+									}
+									onClick={() => {
+										if (vm.state.cloudSync?.connected && vm.state.cloudSync.enabled) {
+											void vm.triggerCloudSyncNow().then((st) => {
+												if (st.lastError) {
+													toast.danger(st.lastError)
+												} else {
+													toast.success(t('云端同步完成', 'Cloud sync complete'))
+												}
+											})
+										} else {
+											vm.setView('settings')
+										}
+									}}
+								>
+									{vm.state.cloudSync?.connected ? (
+										vm.state.cloudSync.phase === 'syncing' ? (
+											<RefreshCw className="animate-spin" />
+										) : (
+											<Cloud className="text-basalt-success" />
+										)
+									) : (
+										<CloudOff />
+									)}
+								</HeaderAction>
+								<HeaderAction
 									data-testid="locale-toggle"
 									label={
 										locale === 'zh'
@@ -737,6 +793,7 @@ export function App() {
 								<SettingsView
 									settings={vm.state.settings}
 									audioIntelHealth={vm.state.audioIntelHealth}
+									cloudSyncStatus={vm.state.cloudSync}
 									glossary={vm.state.glossary}
 									plugins={vm.state.plugins}
 									theme={resolvedTheme}
@@ -745,6 +802,11 @@ export function App() {
 									onTestConnection={vm.testConnection}
 									onSaveGlossary={vm.saveGlossary}
 									onRebuildIndex={vm.rebuildIndex}
+									onStartCloudSyncLogin={vm.startCloudSyncLogin}
+									onTriggerCloudSyncNow={vm.triggerCloudSyncNow}
+									onLogoutCloudSync={vm.logoutCloudSync}
+									onListCloudSyncDevices={vm.listCloudSyncDevices}
+									onRevokeCloudSyncDevice={vm.revokeCloudSyncDevice}
 									notify={notify}
 								/>
 							) : null}

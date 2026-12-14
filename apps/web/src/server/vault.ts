@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
@@ -82,6 +83,60 @@ export interface VaultSqlMetrics {
 	totalArtifacts: number
 	seriesCount: number
 	sceneBreakdown: Array<{ scene: MeetingScene; count: number }>
+}
+
+export type SyncEntityType = 'meeting' | 'tag' | 'series' | 'glossary'
+
+export interface SyncEntityRow {
+	entityType: SyncEntityType
+	entityId: string
+	cloudVersion: number
+	dirty: boolean
+	deletedAt: string | null
+	contentSha256: string
+	updatedAt: string
+}
+
+export interface SyncBlobRow {
+	meetingId: string
+	kind: 'audio' | 'artifact'
+	slot: string
+	sha256: string
+	mimeType: string
+	sizeBytes: number
+	codec: string
+	uploaded: boolean
+	localRelPath: string
+	updatedAt: string
+}
+
+export interface SyncedMeetingBlobRef {
+	kind: 'audio' | 'artifact'
+	slot: string
+	sha256: string
+	mimeType: string
+	sizeBytes: number
+	codec: string
+	relPath?: string
+}
+
+export interface SyncedMeetingBundle {
+	schemaVersion: 1
+	meeting: MeetingSummary
+	turns: TranscriptTurn[]
+	workspace: WorkspaceDocument
+	annotations: UserAnnotation[]
+	notes: PostMeetingNotes
+	pluginRuns: PluginRunRecord[]
+	rosoProgress?: RosoProgressState
+	blobs: SyncedMeetingBlobRef[]
+}
+
+export interface VaultSyncMutationEvent {
+	entityType: SyncEntityType
+	entityId: string
+	op: 'upsert' | 'delete'
+	immediate: boolean
 }
 
 function slugifyTitle(title: string): string {
@@ -243,6 +298,7 @@ export class WorkspaceVault {
 	readonly rootDir: string
 	private readonly db: DatabaseSync
 	private txDepth = 0
+	private readonly mutationListeners = new Set<(event: VaultSyncMutationEvent) => void>()
 
 	constructor(rootDir: string) {
 		this.rootDir = rootDir
@@ -285,6 +341,51 @@ export class WorkspaceVault {
 		return join(this.meetingDir(dirName), 'audio', `${track}.wav`)
 	}
 
+	compressedAudioPath(dirName: string, track: 'mic' | 'remote'): string {
+		return join(this.meetingDir(dirName), 'audio', `${track}.m4a`)
+	}
+
+	resolveLocalAudioFile(
+		dirName: string,
+		track: 'mic' | 'remote',
+	): { filePath: string; mimeType: string; codec: 'wav' | 'm4a' } | null {
+		const wav = this.audioPath(dirName, track)
+		if (existsSync(wav)) return { filePath: wav, mimeType: 'audio/wav', codec: 'wav' }
+		const m4a = this.compressedAudioPath(dirName, track)
+		if (existsSync(m4a)) return { filePath: m4a, mimeType: 'audio/mp4', codec: 'm4a' }
+		return null
+	}
+
+	onSyncMutation(listener: (event: VaultSyncMutationEvent) => void): () => void {
+		this.mutationListeners.add(listener)
+		return () => {
+			this.mutationListeners.delete(listener)
+		}
+	}
+
+	private markSyncDirty(
+		entityType: SyncEntityType,
+		entityId: string,
+		op: 'upsert' | 'delete',
+		immediate = false,
+	): void {
+		const nowIso = new Date().toISOString()
+		const deletedAt = op === 'delete' ? nowIso : null
+		this.db
+			.prepare(
+				`INSERT INTO sync_entities (entity_type, entity_id, cloud_version, dirty, deleted_at, content_sha256, updated_at)
+				 VALUES (?, ?, 0, 1, ?, '', ?)
+				 ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+					dirty = 1,
+					deleted_at = excluded.deleted_at,
+					updated_at = excluded.updated_at`,
+			)
+			.run(entityType, entityId, deletedAt, nowIso)
+		for (const listener of this.mutationListeners) {
+			listener({ entityType, entityId, op, immediate })
+		}
+	}
+
 	getGlossary(): string[] {
 		try {
 			return parseGlossaryMarkdown(readFileSync(join(this.rootDir, 'glossary.md'), 'utf8'))
@@ -296,6 +397,7 @@ export class WorkspaceVault {
 	setGlossary(terms: readonly string[]): string[] {
 		const md = serializeGlossaryMarkdown(terms)
 		writeFileSync(join(this.rootDir, 'glossary.md'), md, 'utf8')
+		this.markSyncDirty('glossary', 'default', 'upsert')
 		return parseGlossaryMarkdown(md)
 	}
 
@@ -402,7 +504,7 @@ export class WorkspaceVault {
 				? input.color
 				: (DEFAULT_TAG_PALETTE[Number(countRow.cnt) % DEFAULT_TAG_PALETTE.length] ?? 'blue')
 		const tag: WorkspaceTag = {
-			id: `tag-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+			id: `tag-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`,
 			name: clean,
 			color,
 			sortOrder: Number(countRow.max_order) + 1,
@@ -411,6 +513,7 @@ export class WorkspaceVault {
 		this.db
 			.prepare('INSERT INTO tags (id, name, color, sort_order, created_at) VALUES (?, ?, ?, ?, ?)')
 			.run(tag.id, tag.name, tag.color, tag.sortOrder, tag.createdAt)
+		this.markSyncDirty('tag', tag.id, 'upsert')
 		return tag
 	}
 
@@ -439,6 +542,7 @@ export class WorkspaceVault {
 		this.db
 			.prepare('UPDATE tags SET name = ?, color = ? WHERE id = ?')
 			.run(nextName, nextColor, tagId)
+		this.markSyncDirty('tag', tagId, 'upsert')
 		return { ...existing, name: nextName, color: nextColor }
 	}
 
@@ -461,6 +565,7 @@ export class WorkspaceVault {
 			const stmt = this.db.prepare('UPDATE tags SET sort_order = ? WHERE id = ?')
 			finalOrder.forEach((tag, index) => {
 				stmt.run(index + 1, tag.id)
+				this.markSyncDirty('tag', tag.id, 'upsert')
 			})
 		})
 		return this.listTags()
@@ -468,7 +573,11 @@ export class WorkspaceVault {
 
 	deleteTag(tagId: string): boolean {
 		const res = this.db.prepare('DELETE FROM tags WHERE id = ?').run(tagId)
-		return Number(res.changes) > 0
+		const deleted = Number(res.changes) > 0
+		if (deleted) {
+			this.markSyncDirty('tag', tagId, 'delete')
+		}
+		return deleted
 	}
 
 	private normalizeTagIds(tagIds: readonly string[] | undefined): string[] {
@@ -545,13 +654,14 @@ export class WorkspaceVault {
 		}
 
 		const series: MeetingSeries = {
-			id: `ser-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+			id: `ser-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`,
 			name: clean,
 			createdAt: new Date().toISOString(),
 		}
 		this.db
 			.prepare('INSERT INTO meeting_series (id, name, created_at) VALUES (?, ?, ?)')
 			.run(series.id, series.name, series.createdAt)
+		this.markSyncDirty('series', series.id, 'upsert')
 		return series
 	}
 
@@ -568,7 +678,7 @@ export class WorkspaceVault {
 		const scene: MeetingScene = input.scene ?? '技术评审'
 		const mode: RecordingMode = input.mode ?? 'dual'
 		const iso = now.toISOString()
-		const id = `mtg-${now.getTime().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+		const id = `mtg-${now.getTime().toString(36)}-${randomUUID().slice(0, 8)}`
 		const dirName = `${formatDirStamp(now)}_${slugifyTitle(title)}_${id.slice(-4)}`
 		const dir = this.meetingDir(dirName)
 
@@ -700,6 +810,7 @@ export class WorkspaceVault {
 
 			this.replaceMeetingTags(id, tagIds)
 			this.updateFts(id, title, agenda)
+			this.markSyncDirty('meeting', id, 'upsert')
 		})
 
 		return {
@@ -1169,8 +1280,14 @@ export class WorkspaceVault {
 			notes,
 			pluginRuns,
 			hasAudio: {
-				mic: existsSync(this.audioPath(summary.dirName, 'mic')),
-				remote: existsSync(this.audioPath(summary.dirName, 'remote')),
+				mic: Boolean(
+					this.resolveLocalAudioFile(summary.dirName, 'mic') ||
+						this.getSyncBlob(id, 'audio', 'mic'),
+				),
+				remote: Boolean(
+					this.resolveLocalAudioFile(summary.dirName, 'remote') ||
+						this.getSyncBlob(id, 'audio', 'remote'),
+				),
 			},
 			...(rosoProgress ? { rosoProgress } : {}),
 		}
@@ -1268,6 +1385,7 @@ export class WorkspaceVault {
 				 WHERE id = ?`,
 			)
 			.run(status, mode, durationSec, JSON.stringify(translation), languages, updatedAt, id)
+		this.markSyncDirty('meeting', id, 'upsert', status === 'completed')
 
 		const summary = this.getMeetingSummary(id)
 		if (summary) {
@@ -1379,6 +1497,7 @@ export class WorkspaceVault {
 				this.replaceMeetingTags(id, nextTagIds)
 			}
 			this.refreshFtsForMeeting(id)
+			this.markSyncDirty('meeting', id, 'upsert')
 		})
 
 		const updatedSummary = this.getMeetingSummary(id)
@@ -1435,7 +1554,9 @@ export class WorkspaceVault {
 				)
 				.run(id)
 			this.db.prepare('DELETE FROM meetings_fts WHERE meeting_id = ?').run(id)
+			this.db.prepare('DELETE FROM sync_blobs WHERE meeting_id = ?').run(id)
 			this.db.prepare('DELETE FROM meetings WHERE id = ?').run(id)
+			this.markSyncDirty('meeting', id, 'delete', true)
 		})
 
 		rmSync(this.meetingDir(row.dir_name), { recursive: true, force: true })
@@ -1526,6 +1647,7 @@ export class WorkspaceVault {
 				.run(snippet, languages, turns.length, new Date().toISOString(), meetingId)
 
 			this.refreshFtsForMeeting(meetingId)
+			this.markSyncDirty('meeting', meetingId, 'upsert')
 			return turns
 		})
 
@@ -1573,6 +1695,7 @@ export class WorkspaceVault {
 				.prepare('UPDATE meetings SET turn_count = ?, updated_at = ? WHERE id = ?')
 				.run(turns.length, new Date().toISOString(), meetingId)
 			this.refreshFtsForMeeting(meetingId)
+			this.markSyncDirty('meeting', meetingId, 'upsert')
 		})
 
 		writeFileSync(
@@ -1611,6 +1734,7 @@ export class WorkspaceVault {
 				.run(JSON.stringify(workspace), updatedAt, meetingId)
 
 			this.refreshFtsForMeeting(meetingId)
+			this.markSyncDirty('meeting', meetingId, 'upsert')
 		})
 
 		writeFileSync(
@@ -1647,6 +1771,7 @@ export class WorkspaceVault {
 				.run(JSON.stringify(notes), updatedAt, meetingId)
 
 			this.refreshFtsForMeeting(meetingId)
+			this.markSyncDirty('meeting', meetingId, 'upsert')
 		})
 
 		writeFileSync(
@@ -1705,6 +1830,7 @@ export class WorkspaceVault {
 					)
 			}
 			this.refreshFtsForMeeting(annotation.meetingId)
+			this.markSyncDirty('meeting', annotation.meetingId, 'upsert')
 		})
 
 		const annRows = this.db
@@ -1770,6 +1896,7 @@ export class WorkspaceVault {
 				`)
 				for (const meetingId of linkedIds) {
 					recalcStmt.run(meetingId, meetingId)
+					this.markSyncDirty('meeting', meetingId, 'upsert')
 				}
 			}
 		})
@@ -1813,6 +1940,647 @@ export class WorkspaceVault {
 			}
 		})
 		return { rebuiltMeetings: count }
+	}
+
+	getSyncMeta(key: string): string | null {
+		const row = this.db.prepare('SELECT value FROM sync_meta WHERE key = ?').get(key) as
+			| { value: string }
+			| undefined
+		return row ? String(row.value) : null
+	}
+
+	setSyncMeta(key: string, value: string): void {
+		this.db
+			.prepare(
+				`INSERT INTO sync_meta (key, value) VALUES (?, ?)
+				 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+			)
+			.run(key, value)
+	}
+
+	getSyncEntity(entityType: SyncEntityType, entityId: string): SyncEntityRow | null {
+		const row = this.db
+			.prepare(
+				`SELECT entity_type, entity_id, cloud_version, dirty, deleted_at, content_sha256, updated_at
+				 FROM sync_entities WHERE entity_type = ? AND entity_id = ?`,
+			)
+			.get(entityType, entityId) as Record<string, unknown> | undefined
+		if (!row) return null
+		return {
+			entityType: String(row.entity_type) as SyncEntityType,
+			entityId: String(row.entity_id),
+			cloudVersion: Number(row.cloud_version),
+			dirty: Number(row.dirty) !== 0,
+			deletedAt: typeof row.deleted_at === 'string' ? row.deleted_at : null,
+			contentSha256: String(row.content_sha256 ?? ''),
+			updatedAt: String(row.updated_at),
+		}
+	}
+
+	listDirtySyncEntities(): SyncEntityRow[] {
+		const rows = this.db
+			.prepare(
+				`SELECT entity_type, entity_id, cloud_version, dirty, deleted_at, content_sha256, updated_at
+				 FROM sync_entities
+				 WHERE dirty = 1
+				 ORDER BY
+					CASE entity_type
+						WHEN 'tag' THEN 1
+						WHEN 'series' THEN 2
+						WHEN 'glossary' THEN 3
+						ELSE 4
+					END ASC,
+					updated_at ASC`,
+			)
+			.all() as Array<Record<string, unknown>>
+		return rows.map((row) => ({
+			entityType: String(row.entity_type) as SyncEntityType,
+			entityId: String(row.entity_id),
+			cloudVersion: Number(row.cloud_version),
+			dirty: true,
+			deletedAt: typeof row.deleted_at === 'string' ? row.deleted_at : null,
+			contentSha256: String(row.content_sha256 ?? ''),
+			updatedAt: String(row.updated_at),
+		}))
+	}
+
+	countDirtySyncEntities(): number {
+		const row = this.db
+			.prepare('SELECT COUNT(*) AS c FROM sync_entities WHERE dirty = 1')
+			.get() as { c: number }
+		return Number(row.c ?? 0)
+	}
+
+	markSyncEntitySynced(
+		entityType: SyncEntityType,
+		entityId: string,
+		cloudVersion: number,
+		contentSha256 = '',
+		deletedAt: string | null = null,
+	): void {
+		const nowIso = new Date().toISOString()
+		this.db
+			.prepare(
+				`INSERT INTO sync_entities (entity_type, entity_id, cloud_version, dirty, deleted_at, content_sha256, updated_at)
+				 VALUES (?, ?, ?, 0, ?, ?, ?)
+				 ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+					cloud_version = excluded.cloud_version,
+					dirty = 0,
+					deleted_at = excluded.deleted_at,
+					content_sha256 = CASE WHEN excluded.content_sha256 != '' THEN excluded.content_sha256 ELSE sync_entities.content_sha256 END,
+					updated_at = excluded.updated_at`,
+			)
+			.run(entityType, entityId, cloudVersion, deletedAt, contentSha256, nowIso)
+	}
+
+	seedUntrackedEntitiesForSync(): number {
+		const nowIso = new Date().toISOString()
+		let seeded = 0
+		this.transaction(() => {
+			const insert = this.db.prepare(
+				`INSERT OR IGNORE INTO sync_entities
+				 (entity_type, entity_id, cloud_version, dirty, deleted_at, content_sha256, updated_at)
+				 VALUES (?, ?, 0, 1, NULL, '', ?)`,
+			)
+			for (const tag of this.listTags()) {
+				const r = insert.run('tag', tag.id, nowIso)
+				seeded += Number(r.changes ?? 0)
+			}
+			for (const ser of this.listSeries()) {
+				const r = insert.run('series', ser.id, nowIso)
+				seeded += Number(r.changes ?? 0)
+			}
+			if (this.getGlossary().length > 0) {
+				const r = insert.run('glossary', 'default', nowIso)
+				seeded += Number(r.changes ?? 0)
+			}
+			const mtgRows = this.db.prepare('SELECT id FROM meetings').all() as Array<{ id: string }>
+			for (const m of mtgRows) {
+				const r = insert.run('meeting', m.id, nowIso)
+				seeded += Number(r.changes ?? 0)
+			}
+		})
+		return seeded
+	}
+
+	upsertSyncBlob(blob: Omit<SyncBlobRow, 'updatedAt'>): void {
+		const nowIso = new Date().toISOString()
+		this.db
+			.prepare(
+				`INSERT INTO sync_blobs (
+					meeting_id, kind, slot, sha256, mime_type, size_bytes, codec, uploaded, local_rel_path, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(meeting_id, kind, slot) DO UPDATE SET
+					sha256 = excluded.sha256,
+					mime_type = excluded.mime_type,
+					size_bytes = excluded.size_bytes,
+					codec = excluded.codec,
+					uploaded = excluded.uploaded,
+					local_rel_path = CASE WHEN excluded.local_rel_path != '' THEN excluded.local_rel_path ELSE sync_blobs.local_rel_path END,
+					updated_at = excluded.updated_at`,
+			)
+			.run(
+				blob.meetingId,
+				blob.kind,
+				blob.slot,
+				blob.sha256,
+				blob.mimeType,
+				blob.sizeBytes,
+				blob.codec,
+				blob.uploaded ? 1 : 0,
+				blob.localRelPath,
+				nowIso,
+			)
+	}
+
+	getSyncBlob(meetingId: string, kind: 'audio' | 'artifact', slot: string): SyncBlobRow | null {
+		const row = this.db
+			.prepare(
+				`SELECT meeting_id, kind, slot, sha256, mime_type, size_bytes, codec, uploaded, local_rel_path, updated_at
+				 FROM sync_blobs WHERE meeting_id = ? AND kind = ? AND slot = ?`,
+			)
+			.get(meetingId, kind, slot) as Record<string, unknown> | undefined
+		if (!row) return null
+		return {
+			meetingId: String(row.meeting_id),
+			kind: String(row.kind) as 'audio' | 'artifact',
+			slot: String(row.slot),
+			sha256: String(row.sha256),
+			mimeType: String(row.mime_type),
+			sizeBytes: Number(row.size_bytes),
+			codec: String(row.codec ?? ''),
+			uploaded: Number(row.uploaded) !== 0,
+			localRelPath: String(row.local_rel_path ?? ''),
+			updatedAt: String(row.updated_at),
+		}
+	}
+
+	listMeetingSyncBlobs(meetingId: string): SyncBlobRow[] {
+		const rows = this.db
+			.prepare(
+				`SELECT meeting_id, kind, slot, sha256, mime_type, size_bytes, codec, uploaded, local_rel_path, updated_at
+				 FROM sync_blobs WHERE meeting_id = ? ORDER BY kind ASC, slot ASC`,
+			)
+			.all(meetingId) as Array<Record<string, unknown>>
+		return rows.map((row) => ({
+			meetingId: String(row.meeting_id),
+			kind: String(row.kind) as 'audio' | 'artifact',
+			slot: String(row.slot),
+			sha256: String(row.sha256),
+			mimeType: String(row.mime_type),
+			sizeBytes: Number(row.size_bytes),
+			codec: String(row.codec ?? ''),
+			uploaded: Number(row.uploaded) !== 0,
+			localRelPath: String(row.local_rel_path ?? ''),
+			updatedAt: String(row.updated_at),
+		}))
+	}
+
+	remapTagId(
+		oldId: string,
+		canonicalId: string,
+		canonicalRecord: { name: string; color: TagColor; sortOrder: number; createdAt: string },
+		cloudVersion: number,
+	): void {
+		if (oldId === canonicalId) {
+			this.markSyncEntitySynced('tag', canonicalId, cloudVersion)
+			return
+		}
+		this.transaction(() => {
+			this.db
+				.prepare('DELETE FROM tags WHERE id != ? AND name = ? COLLATE NOCASE')
+				.run(canonicalId, canonicalRecord.name)
+			const safeColor: TagColor = TAG_COLORS.includes(canonicalRecord.color)
+				? canonicalRecord.color
+				: 'blue'
+			this.db
+				.prepare(
+					`INSERT INTO tags (id, name, color, sort_order, created_at)
+					 VALUES (?, ?, ?, ?, ?)
+					 ON CONFLICT(id) DO UPDATE SET
+						name = excluded.name,
+						color = excluded.color,
+						sort_order = excluded.sort_order`,
+				)
+				.run(
+					canonicalId,
+					canonicalRecord.name,
+					safeColor,
+					canonicalRecord.sortOrder,
+					canonicalRecord.createdAt,
+				)
+			const linkedMeetings = this.db
+				.prepare('SELECT meeting_id FROM meeting_tags WHERE tag_id = ?')
+				.all(oldId) as Array<{ meeting_id: string }>
+			const ins = this.db.prepare(
+				'INSERT OR IGNORE INTO meeting_tags (meeting_id, tag_id) VALUES (?, ?)',
+			)
+			for (const row of linkedMeetings) {
+				ins.run(row.meeting_id, canonicalId)
+			}
+			this.db.prepare('DELETE FROM tags WHERE id = ?').run(oldId)
+			this.db
+				.prepare("DELETE FROM sync_entities WHERE entity_type = 'tag' AND entity_id = ?")
+				.run(oldId)
+			this.markSyncEntitySynced('tag', canonicalId, cloudVersion)
+		})
+	}
+
+	remapSeriesId(
+		oldId: string,
+		canonicalId: string,
+		canonicalRecord: { name: string; createdAt: string },
+		cloudVersion: number,
+	): void {
+		if (oldId === canonicalId) {
+			this.markSyncEntitySynced('series', canonicalId, cloudVersion)
+			return
+		}
+		this.transaction(() => {
+			this.db
+				.prepare('DELETE FROM meeting_series WHERE id != ? AND name = ? COLLATE NOCASE')
+				.run(canonicalId, canonicalRecord.name)
+			this.db
+				.prepare(
+					`INSERT INTO meeting_series (id, name, created_at)
+					 VALUES (?, ?, ?)
+					 ON CONFLICT(id) DO UPDATE SET name = excluded.name`,
+				)
+				.run(canonicalId, canonicalRecord.name, canonicalRecord.createdAt)
+			this.db
+				.prepare('UPDATE meetings SET series_id = ? WHERE series_id = ?')
+				.run(canonicalId, oldId)
+			this.db.prepare('DELETE FROM meeting_series WHERE id = ?').run(oldId)
+			this.db
+				.prepare("DELETE FROM sync_entities WHERE entity_type = 'series' AND entity_id = ?")
+				.run(oldId)
+			this.markSyncEntitySynced('series', canonicalId, cloudVersion)
+		})
+	}
+
+	applyRemoteTag(tag: WorkspaceTag, cloudVersion: number): void {
+		const safeColor: TagColor = TAG_COLORS.includes(tag.color) ? tag.color : 'blue'
+		this.transaction(() => {
+			const conflict = this.db
+				.prepare('SELECT id FROM tags WHERE name = ? COLLATE NOCASE AND id != ?')
+				.get(tag.name, tag.id) as { id: string } | undefined
+			if (conflict) {
+				this.remapTagId(
+					conflict.id,
+					tag.id,
+					{ name: tag.name, color: safeColor, sortOrder: tag.sortOrder, createdAt: tag.createdAt },
+					cloudVersion,
+				)
+				return
+			}
+			this.db
+				.prepare(
+					`INSERT INTO tags (id, name, color, sort_order, created_at)
+					 VALUES (?, ?, ?, ?, ?)
+					 ON CONFLICT(id) DO UPDATE SET
+						name = excluded.name,
+						color = excluded.color,
+						sort_order = excluded.sort_order`,
+				)
+				.run(tag.id, tag.name, safeColor, tag.sortOrder, tag.createdAt)
+			this.markSyncEntitySynced('tag', tag.id, cloudVersion)
+		})
+	}
+
+	applyRemoteDeleteTag(tagId: string, cloudVersion: number, deletedAt: string): void {
+		this.transaction(() => {
+			this.db.prepare('DELETE FROM tags WHERE id = ?').run(tagId)
+			this.markSyncEntitySynced('tag', tagId, cloudVersion, '', deletedAt)
+		})
+	}
+
+	applyRemoteSeries(series: MeetingSeries, cloudVersion: number): void {
+		this.transaction(() => {
+			const conflict = this.db
+				.prepare('SELECT id FROM meeting_series WHERE name = ? COLLATE NOCASE AND id != ?')
+				.get(series.name, series.id) as { id: string } | undefined
+			if (conflict) {
+				this.remapSeriesId(
+					conflict.id,
+					series.id,
+					{ name: series.name, createdAt: series.createdAt },
+					cloudVersion,
+				)
+				return
+			}
+			this.db
+				.prepare(
+					`INSERT INTO meeting_series (id, name, created_at)
+					 VALUES (?, ?, ?)
+					 ON CONFLICT(id) DO UPDATE SET name = excluded.name`,
+				)
+				.run(series.id, series.name, series.createdAt)
+			this.markSyncEntitySynced('series', series.id, cloudVersion)
+		})
+	}
+
+	applyRemoteDeleteSeries(seriesId: string, cloudVersion: number, deletedAt: string): void {
+		this.transaction(() => {
+			this.db.prepare('DELETE FROM meeting_series WHERE id = ?').run(seriesId)
+			this.markSyncEntitySynced('series', seriesId, cloudVersion, '', deletedAt)
+		})
+	}
+
+	applyRemoteGlossary(terms: readonly string[], cloudVersion: number): string[] {
+		const md = serializeGlossaryMarkdown(terms)
+		writeFileSync(join(this.rootDir, 'glossary.md'), md, 'utf8')
+		const normalized = parseGlossaryMarkdown(md)
+		this.setSyncMeta('glossary_synced_terms_json', JSON.stringify(normalized))
+		this.markSyncEntitySynced('glossary', 'default', cloudVersion)
+		return normalized
+	}
+
+	exportMeetingBundle(meetingId: string): SyncedMeetingBundle | null {
+		const detail = this.getMeeting(meetingId)
+		if (!detail) return null
+		const {
+			turns,
+			workspace,
+			annotations,
+			notes,
+			pluginRuns,
+			hasAudio: _ha,
+			rosoProgress,
+			...summary
+		} = detail
+		const blobs = this.listMeetingSyncBlobs(meetingId).map((b) => ({
+			kind: b.kind,
+			slot: b.slot,
+			sha256: b.sha256,
+			mimeType: b.mimeType,
+			sizeBytes: b.sizeBytes,
+			codec: b.codec,
+			...(b.localRelPath ? { relPath: b.localRelPath } : {}),
+		}))
+		return {
+			schemaVersion: 1,
+			meeting: summary,
+			turns,
+			workspace,
+			annotations,
+			notes,
+			pluginRuns,
+			...(rosoProgress ? { rosoProgress } : {}),
+			blobs,
+		}
+	}
+
+	applyRemoteMeetingBundle(
+		bundle: SyncedMeetingBundle,
+		cloudVersion: number,
+		contentSha256: string,
+	): MeetingDetail {
+		const m = bundle.meeting
+		const existingDirRow = this.db
+			.prepare('SELECT dir_name FROM meetings WHERE id = ?')
+			.get(m.id) as { dir_name: string } | undefined
+		let dirName = existingDirRow?.dir_name || m.dirName
+		const dirCollision = this.db
+			.prepare('SELECT id FROM meetings WHERE dir_name = ? AND id != ?')
+			.get(dirName, m.id) as { id: string } | undefined
+		if (dirCollision) {
+			dirName = `${dirName}_${m.id.slice(-4)}`
+		}
+
+		const parentExists = m.parentMeetingId
+			? Boolean(this.db.prepare('SELECT id FROM meetings WHERE id = ?').get(m.parentMeetingId))
+			: false
+		const seriesExists = m.seriesId
+			? Boolean(this.db.prepare('SELECT id FROM meeting_series WHERE id = ?').get(m.seriesId))
+			: false
+		const validTagIds = this.normalizeTagIds(m.tagIds)
+
+		this.transaction(() => {
+			this.db
+				.prepare(
+					`INSERT INTO meetings (
+						id, title, scene, status, mode, languages, dir_name, parent_meeting_id,
+						series_id, agenda, description, duration_sec, turn_count, artifact_count,
+						snippet, overview, decisions_json, translation_json, created_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(id) DO UPDATE SET
+						title = excluded.title,
+						scene = excluded.scene,
+						status = excluded.status,
+						mode = excluded.mode,
+						languages = excluded.languages,
+						parent_meeting_id = excluded.parent_meeting_id,
+						series_id = excluded.series_id,
+						agenda = excluded.agenda,
+						description = excluded.description,
+						duration_sec = excluded.duration_sec,
+						turn_count = excluded.turn_count,
+						artifact_count = excluded.artifact_count,
+						snippet = excluded.snippet,
+						overview = excluded.overview,
+						decisions_json = excluded.decisions_json,
+						translation_json = excluded.translation_json,
+						updated_at = excluded.updated_at`,
+				)
+				.run(
+					m.id,
+					m.title,
+					m.scene,
+					m.status,
+					m.mode,
+					m.languages,
+					dirName,
+					parentExists ? (m.parentMeetingId ?? null) : null,
+					seriesExists ? (m.seriesId ?? null) : null,
+					m.agenda,
+					m.description,
+					m.durationSec,
+					bundle.turns.length,
+					m.artifactCount,
+					m.snippet,
+					m.overview,
+					JSON.stringify(m.decisions ?? []),
+					JSON.stringify(m.translation),
+					m.createdAt,
+					m.updatedAt,
+				)
+
+			this.db
+				.prepare(
+					`INSERT INTO meeting_documents (meeting_id, workspace_json, notes_json, roso_progress_json, updated_at)
+					 VALUES (?, ?, ?, ?, ?)
+					 ON CONFLICT(meeting_id) DO UPDATE SET
+						workspace_json = excluded.workspace_json,
+						notes_json = excluded.notes_json,
+						roso_progress_json = excluded.roso_progress_json,
+						updated_at = excluded.updated_at`,
+				)
+				.run(
+					m.id,
+					JSON.stringify(bundle.workspace),
+					JSON.stringify(bundle.notes),
+					JSON.stringify(bundle.rosoProgress ?? {}),
+					m.updatedAt,
+				)
+
+			this.replaceMeetingTags(m.id, validTagIds)
+
+			this.db.prepare('DELETE FROM transcript_turns WHERE meeting_id = ?').run(m.id)
+			const insertTurn = this.db.prepare(
+				`INSERT INTO transcript_turns (
+					meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms,
+					text, translation, is_final, refined, overlap, paralinguistics_json
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			bundle.turns.forEach((turn, idx) => {
+				insertTurn.run(
+					m.id,
+					turn.id,
+					idx + 1,
+					turn.track,
+					turn.speaker,
+					turn.at,
+					turn.startMs,
+					turn.endMs,
+					turn.text,
+					turn.translation ?? null,
+					turn.final ? 1 : 0,
+					turn.refined ? 1 : 0,
+					turn.overlap ? 1 : 0,
+					turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
+				)
+			})
+
+			this.db.prepare('DELETE FROM annotations WHERE meeting_id = ?').run(m.id)
+			const insertAnn = this.db.prepare(
+				`INSERT INTO annotations (
+					id, meeting_id, seq, scope, target_id, quote, note, status, result, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			const chronologicalAnns = [...bundle.annotations].reverse()
+			chronologicalAnns.forEach((ann, idx) => {
+				insertAnn.run(
+					ann.id,
+					m.id,
+					idx + 1,
+					ann.scope,
+					ann.targetId,
+					ann.quote,
+					ann.note,
+					ann.status,
+					ann.result ?? null,
+					ann.createdAt,
+				)
+			})
+
+			for (const run of bundle.pluginRuns ?? []) {
+				const fileCount =
+					run.results.filter((r) => r.kind === 'file').length ||
+					(run.status === 'succeeded' ? 1 : 0)
+				this.db
+					.prepare(
+						`INSERT INTO plugin_runs (
+							run_id, plugin_id, command_id, scope, status, file_count, run_json, created_at
+						) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+						ON CONFLICT(run_id) DO UPDATE SET
+							status = excluded.status,
+							file_count = excluded.file_count,
+							run_json = excluded.run_json`,
+					)
+					.run(
+						run.runId,
+						run.pluginId,
+						run.commandId,
+						run.scope,
+						run.status,
+						fileCount,
+						JSON.stringify(run),
+						run.createdAt,
+					)
+				this.db
+					.prepare('INSERT OR IGNORE INTO plugin_run_meetings (run_id, meeting_id) VALUES (?, ?)')
+					.run(run.runId, m.id)
+			}
+
+			for (const b of bundle.blobs ?? []) {
+				this.upsertSyncBlob({
+					meetingId: m.id,
+					kind: b.kind,
+					slot: b.slot,
+					sha256: b.sha256,
+					mimeType: b.mimeType,
+					sizeBytes: b.sizeBytes,
+					codec: b.codec,
+					uploaded: true,
+					localRelPath: b.relPath ?? '',
+				})
+			}
+
+			this.refreshFtsForMeeting(m.id)
+			this.markSyncEntitySynced('meeting', m.id, cloudVersion, contentSha256)
+		})
+
+		// Materialize local readable directory + derived Markdown files
+		const dir = this.meetingDir(dirName)
+		mkdirSync(join(dir, 'audio'), { recursive: true })
+		mkdirSync(join(dir, 'artifacts'), { recursive: true })
+		const hydrated = this.getMeeting(m.id)
+		if (!hydrated) {
+			throw new Error(`Failed to hydrate synced meeting: ${m.id}`)
+		}
+		const {
+			turns: _t,
+			workspace: _w,
+			annotations: _a,
+			notes: _n,
+			pluginRuns: _p,
+			hasAudio: _h,
+			rosoProgress: _rp,
+			...summary
+		} = hydrated
+		this.writeMeetingMetaAndContext(summary, hydrated.annotations)
+		writeFileSync(
+			join(dir, 'transcript.md'),
+			serializeTranscriptToMarkdown(hydrated.title, hydrated.turns),
+			'utf8',
+		)
+		writeFileSync(
+			join(dir, 'workspace.md'),
+			serializeWorkspaceToMarkdown(hydrated.workspace),
+			'utf8',
+		)
+		writeFileSync(
+			join(dir, 'notes.md'),
+			serializeNotesToMarkdown(hydrated.title, hydrated.notes),
+			'utf8',
+		)
+		return hydrated
+	}
+
+	applyRemoteDeleteMeeting(meetingId: string, cloudVersion: number, deletedAt: string): boolean {
+		const row = this.db.prepare('SELECT dir_name FROM meetings WHERE id = ?').get(meetingId) as
+			| { dir_name: string }
+			| undefined
+		this.transaction(() => {
+			if (row) {
+				this.db
+					.prepare(
+						`DELETE FROM plugin_runs
+						 WHERE scope = 'meeting'
+						   AND run_id IN (SELECT run_id FROM plugin_run_meetings WHERE meeting_id = ?)`,
+					)
+					.run(meetingId)
+				this.db.prepare('DELETE FROM meetings_fts WHERE meeting_id = ?').run(meetingId)
+				this.db.prepare('DELETE FROM sync_blobs WHERE meeting_id = ?').run(meetingId)
+				this.db.prepare('DELETE FROM meetings WHERE id = ?').run(meetingId)
+			}
+			this.markSyncEntitySynced('meeting', meetingId, cloudVersion, '', deletedAt)
+		})
+		if (row) {
+			rmSync(this.meetingDir(row.dir_name), { recursive: true, force: true })
+			return true
+		}
+		return false
 	}
 
 	close(): void {

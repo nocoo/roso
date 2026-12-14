@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, hostname } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
@@ -14,6 +15,7 @@ import type {
 	AppSettings,
 	AudioIntelProfile,
 	BatchSttProviderType,
+	CloudSyncAudioPolicy,
 	LiveTranslateApiKeySource,
 	MaiConfigSource,
 	PublicAppSettings,
@@ -41,9 +43,20 @@ const DEFAULT_DIARIZATION_MODEL = 'mlx-community/Nemotron-3-Diarization-8bit'
 const DEFAULT_AUDIO_JEV_MODEL = 'vanch007/Qwen-Audio-3.1-Jev-MLX-4bit'
 export const DEFAULT_MAGPIE_PROVIDERS_PATH = join(homedir(), '.config', 'magpie', 'providers.json')
 export const DEFAULT_LARKY_ENV_PATH = join(homedir(), '.config', 'larky', 'keys', 'roso.env')
+export const DEFAULT_CLOUD_SYNC_ENDPOINT = 'https://roso-sync.worker.hexly.ai'
 
 const VALID_STT_PROVIDERS = new Set<SttProviderType>(['gemini', 'mai', 'mock'])
 const VALID_BATCH_STT_PROVIDERS = new Set<BatchSttProviderType>(['auto', 'kiwy'])
+const VALID_CLOUD_SYNC_AUDIO_POLICIES = new Set<CloudSyncAudioPolicy>(['compressed', 'wav', 'off'])
+
+function normalizeCloudSyncAudioPolicy(
+	raw: unknown,
+	fallback: CloudSyncAudioPolicy = 'compressed',
+): CloudSyncAudioPolicy {
+	return typeof raw === 'string' && VALID_CLOUD_SYNC_AUDIO_POLICIES.has(raw as CloudSyncAudioPolicy)
+		? (raw as CloudSyncAudioPolicy)
+		: fallback
+}
 
 function normalizeSttProvider(raw: unknown, fallback: SttProviderType): SttProviderType {
 	return typeof raw === 'string' && VALID_STT_PROVIDERS.has(raw as SttProviderType)
@@ -332,6 +345,23 @@ export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSet
 			),
 			useGlossary: env.GEMINI_LIVE_TRANSLATE_GLOSSARY !== '0',
 		},
+		cloudSync: {
+			enabled: false,
+			endpoint: (env.ROSO_CLOUD_SYNC_URL?.trim() || DEFAULT_CLOUD_SYNC_ENDPOINT).replace(
+				/\/+$/,
+				'',
+			),
+			deviceId: env.ROSO_DEVICE_ID?.trim() || `dev-${randomUUID()}`,
+			deviceName: (
+				env.ROSO_DEVICE_NAME?.trim() ||
+				hostname().replace(/\.local$/i, '') ||
+				'Mac'
+			).slice(0, 80),
+			userId: '',
+			userEmail: '',
+			refreshToken: '',
+			audioPolicy: normalizeCloudSyncAudioPolicy(env.ROSO_CLOUD_SYNC_AUDIO_POLICY, 'compressed'),
+		},
 		enabledPlugins: [...DEFAULT_ENABLED_PLUGINS],
 	}
 }
@@ -346,6 +376,7 @@ export interface UpdateAppSettingsInput {
 	audioIntel?: Partial<AppSettings['audioIntel']>
 	translation?: Partial<AppSettings['translation']>
 	liveTranslate?: Partial<AppSettings['liveTranslate']>
+	cloudSync?: Partial<AppSettings['cloudSync']>
 	enabledPlugins?: string[]
 }
 
@@ -506,9 +537,33 @@ export class AppSettingsStore {
 							? saved.liveTranslate.useGlossary
 							: defaults.liveTranslate.useGlossary,
 				},
+				cloudSync: {
+					enabled:
+						typeof saved.cloudSync?.enabled === 'boolean'
+							? saved.cloudSync.enabled
+							: defaults.cloudSync.enabled,
+					endpoint: (saved.cloudSync?.endpoint?.trim() || defaults.cloudSync.endpoint).replace(
+						/\/+$/,
+						'',
+					),
+					deviceId: saved.cloudSync?.deviceId?.trim() || defaults.cloudSync.deviceId,
+					deviceName: (saved.cloudSync?.deviceName?.trim() || defaults.cloudSync.deviceName).slice(
+						0,
+						80,
+					),
+					userId: typeof saved.cloudSync?.userId === 'string' ? saved.cloudSync.userId.trim() : '',
+					userEmail:
+						typeof saved.cloudSync?.userEmail === 'string' ? saved.cloudSync.userEmail.trim() : '',
+					refreshToken:
+						typeof saved.cloudSync?.refreshToken === 'string' ? saved.cloudSync.refreshToken : '',
+					audioPolicy: normalizeCloudSyncAudioPolicy(
+						saved.cloudSync?.audioPolicy,
+						defaults.cloudSync.audioPolicy,
+					),
+				},
 				enabledPlugins: saved.enabledPlugins ?? defaults.enabledPlugins,
 			}
-			if (upgradedStreaming || upgradedBatch) {
+			if (upgradedStreaming || upgradedBatch || !saved.cloudSync?.deviceId) {
 				this.persist()
 			}
 		} else {
@@ -604,6 +659,17 @@ export class AppSettingsStore {
 				outputRoute: this.current.liveTranslate.outputRoute,
 				volume: this.current.liveTranslate.volume,
 				useGlossary: this.current.liveTranslate.useGlossary,
+			},
+			cloudSync: {
+				enabled: this.current.cloudSync.enabled,
+				connected: Boolean(
+					this.current.cloudSync.refreshToken.trim() && this.current.cloudSync.userEmail.trim(),
+				),
+				endpoint: this.current.cloudSync.endpoint,
+				deviceId: this.current.cloudSync.deviceId,
+				deviceName: this.current.cloudSync.deviceName,
+				userEmail: this.current.cloudSync.userEmail,
+				audioPolicy: this.current.cloudSync.audioPolicy,
 			},
 			enabledPlugins: [...this.current.enabledPlugins],
 			stats,
@@ -739,6 +805,36 @@ export class AppSettingsStore {
 					typeof patch.liveTranslate?.useGlossary === 'boolean'
 						? patch.liveTranslate.useGlossary
 						: this.current.liveTranslate.useGlossary,
+			},
+			cloudSync: {
+				enabled:
+					typeof patch.cloudSync?.enabled === 'boolean'
+						? patch.cloudSync.enabled
+						: this.current.cloudSync.enabled,
+				endpoint: (patch.cloudSync?.endpoint?.trim() || this.current.cloudSync.endpoint).replace(
+					/\/+$/,
+					'',
+				),
+				deviceId: patch.cloudSync?.deviceId?.trim() || this.current.cloudSync.deviceId,
+				deviceName: (
+					patch.cloudSync?.deviceName?.trim() || this.current.cloudSync.deviceName
+				).slice(0, 80),
+				userId:
+					patch.cloudSync?.userId !== undefined
+						? patch.cloudSync.userId.trim()
+						: this.current.cloudSync.userId,
+				userEmail:
+					patch.cloudSync?.userEmail !== undefined
+						? patch.cloudSync.userEmail.trim()
+						: this.current.cloudSync.userEmail,
+				refreshToken:
+					patch.cloudSync?.refreshToken !== undefined
+						? patch.cloudSync.refreshToken
+						: this.current.cloudSync.refreshToken,
+				audioPolicy: normalizeCloudSyncAudioPolicy(
+					patch.cloudSync?.audioPolicy,
+					this.current.cloudSync.audioPolicy,
+				),
 			},
 			enabledPlugins: patch.enabledPlugins ?? this.current.enabledPlugins,
 		}

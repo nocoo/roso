@@ -5,6 +5,8 @@ import type {
 	AppSettings,
 	AudioIntelHealth,
 	AudioTrack,
+	CloudSyncDevice,
+	CloudSyncStatus,
 	LiveWsEvent,
 	MeetingDetail,
 	MeetingLiveTranslateState,
@@ -80,6 +82,7 @@ export function useMeetingSessionViewModel() {
 					? ((await liveRes.json()) as {
 							helper?: { reachable?: boolean; playback?: boolean }
 							audioIntel?: AudioIntelHealth
+							cloudSync?: CloudSyncStatus
 							recentTelemetry?: AiTelemetryEntry[]
 							liveTranslateStates?: MeetingLiveTranslateState[]
 						})
@@ -128,6 +131,7 @@ export function useMeetingSessionViewModel() {
 					helperReachable: Boolean(liveData.helper?.reachable),
 					helperPlaybackSupported: Boolean(liveData.helper?.playback),
 					audioIntelHealth: liveData.audioIntel ?? prev.audioIntelHealth,
+					cloudSync: liveData.cloudSync ?? prev.cloudSync,
 					telemetry: mergeTelemetryEntries(prev.telemetry, liveData.recentTelemetry ?? []),
 					liveTranslateByMeeting: {
 						...prev.liveTranslateByMeeting,
@@ -165,6 +169,7 @@ export function useMeetingSessionViewModel() {
 				const liveData = (await liveRes.json()) as {
 					helper?: { reachable?: boolean; playback?: boolean }
 					audioIntel?: AudioIntelHealth
+					cloudSync?: CloudSyncStatus
 					recentTelemetry?: AiTelemetryEntry[]
 					liveTranslateStates?: MeetingLiveTranslateState[]
 				}
@@ -181,6 +186,7 @@ export function useMeetingSessionViewModel() {
 					helperReachable: Boolean(liveData.helper?.reachable),
 					helperPlaybackSupported: Boolean(liveData.helper?.playback),
 					audioIntelHealth: liveData.audioIntel ?? prev.audioIntelHealth,
+					cloudSync: liveData.cloudSync ?? prev.cloudSync,
 					telemetry: liveData.recentTelemetry
 						? mergeTelemetryEntries(prev.telemetry, liveData.recentTelemetry)
 						: prev.telemetry,
@@ -760,6 +766,7 @@ export function useMeetingSessionViewModel() {
 			audioIntel?: Partial<AppSettings['audioIntel']>
 			translation?: Partial<AppSettings['translation']>
 			liveTranslate?: Partial<AppSettings['liveTranslate']>
+			cloudSync?: Partial<AppSettings['cloudSync']>
 			enabledPlugins?: string[]
 		}) => {
 			const res = await fetch('/api/settings', {
@@ -771,6 +778,7 @@ export function useMeetingSessionViewModel() {
 			const data = (await res.json()) as {
 				settings: PublicAppSettings
 				audioIntel?: AudioIntelHealth
+				cloudSync?: CloudSyncStatus
 			}
 			const pluginsRes = await fetch('/api/plugins')
 			const pluginsData = pluginsRes.ok
@@ -783,6 +791,7 @@ export function useMeetingSessionViewModel() {
 				...prev,
 				settings: data.settings,
 				audioIntelHealth: data.audioIntel ?? prev.audioIntelHealth,
+				cloudSync: data.cloudSync ?? prev.cloudSync,
 				plugins: pluginsData?.plugins ?? prev.plugins,
 			}))
 			return data.settings
@@ -791,7 +800,16 @@ export function useMeetingSessionViewModel() {
 	)
 
 	const testConnection = useCallback(
-		async (target: 'llm' | 'translationLlm' | 'stt' | 'kiwy' | 'audioIntel' | 'liveTranslate') => {
+		async (
+			target:
+				| 'llm'
+				| 'translationLlm'
+				| 'stt'
+				| 'kiwy'
+				| 'audioIntel'
+				| 'liveTranslate'
+				| 'cloudSync',
+		) => {
 			const res = await fetch('/api/settings/test', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -891,6 +909,66 @@ export function useMeetingSessionViewModel() {
 		}
 	}, [])
 
+	const startCloudSyncLogin = useCallback((endpoint?: string) => {
+		const params = new URLSearchParams({
+			origin: window.location.origin,
+			returnTo: '/?view=settings&sync=connected',
+		})
+		if (endpoint?.trim()) {
+			params.set('endpoint', endpoint.trim())
+		}
+		window.location.assign(`/api/sync/auth/start?${params.toString()}`)
+	}, [])
+
+	const triggerCloudSyncNow = useCallback(async () => {
+		const res = await fetch('/api/sync/now', { method: 'POST' })
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { status: CloudSyncStatus }
+		setState((prev) => reduceLiveWsEvent(prev, { type: 'sync_status', status: data.status }))
+		return data.status
+	}, [])
+
+	const logoutCloudSync = useCallback(async (revokeRemote = true) => {
+		const res = await fetch('/api/sync/logout', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ revokeRemote }),
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { status: CloudSyncStatus; settings: PublicAppSettings }
+		setState((prev) => ({
+			...prev,
+			cloudSync: data.status,
+			settings: data.settings,
+		}))
+		return data.status
+	}, [])
+
+	const listCloudSyncDevices = useCallback(async () => {
+		const res = await fetch('/api/sync/devices')
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { devices: CloudSyncDevice[] }
+		return data.devices
+	}, [])
+
+	const revokeCloudSyncDevice = useCallback(async (deviceId: string) => {
+		const res = await fetch(`/api/sync/devices/${encodeURIComponent(deviceId)}/revoke`, {
+			method: 'POST',
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as {
+			status: CloudSyncStatus
+			settings: PublicAppSettings
+			devices: CloudSyncDevice[]
+		}
+		setState((prev) => ({
+			...prev,
+			cloudSync: data.status,
+			settings: data.settings,
+		}))
+		return data.devices
+	}, [])
+
 	return {
 		state,
 		loading,
@@ -931,5 +1009,10 @@ export function useMeetingSessionViewModel() {
 		searchMeetings,
 		searchVault,
 		revealArtifact,
+		startCloudSyncLogin,
+		triggerCloudSyncNow,
+		logoutCloudSync,
+		listCloudSyncDevices,
+		revokeCloudSyncDevice,
 	}
 }

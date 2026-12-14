@@ -351,6 +351,56 @@ export type MaiConfigSource = 'custom' | 'env' | 'larky' | 'none'
 
 export type AudioIntelProfile = 'off' | 'diarization' | 'lite' | 'full'
 
+export type CloudSyncAudioPolicy = 'compressed' | 'wav' | 'off'
+
+export type CloudSyncPhase = 'disabled' | 'idle' | 'syncing' | 'error' | 'offline'
+
+export interface CloudSyncSettings {
+	enabled: boolean
+	endpoint: string
+	deviceId: string
+	deviceName: string
+	userId: string
+	userEmail: string
+	refreshToken: string
+	audioPolicy: CloudSyncAudioPolicy
+}
+
+export interface PublicCloudSyncSettings {
+	enabled: boolean
+	connected: boolean
+	endpoint: string
+	deviceId: string
+	deviceName: string
+	userEmail: string
+	audioPolicy: CloudSyncAudioPolicy
+}
+
+export interface CloudSyncStatus {
+	enabled: boolean
+	connected: boolean
+	endpoint: string
+	userEmail: string
+	deviceId: string
+	deviceName: string
+	audioPolicy: CloudSyncAudioPolicy
+	phase: CloudSyncPhase
+	lastSyncAt: string | null
+	lastCursor: number
+	pendingCount: number
+	lastError: string | null
+}
+
+export interface CloudSyncDevice {
+	id: string
+	name: string
+	platform: string
+	createdAt: string
+	lastSeenAt: string
+	revokedAt: string | null
+	current: boolean
+}
+
 export interface AudioIntelSettings {
 	enabled: boolean
 	profile: AudioIntelProfile
@@ -403,6 +453,7 @@ export interface AppSettings {
 	audioIntel: AudioIntelSettings
 	translation: TranslationSettings
 	liveTranslate: LiveTranslateSettings
+	cloudSync: CloudSyncSettings
 	enabledPlugins: string[]
 }
 
@@ -432,6 +483,7 @@ export interface PublicAppSettings {
 	audioIntel: AudioIntelSettings
 	translation: TranslationSettings
 	liveTranslate: PublicLiveTranslateSettings
+	cloudSync: PublicCloudSyncSettings
 	enabledPlugins: string[]
 	stats: {
 		meetingCount: number
@@ -665,4 +717,12 @@ export type LiveWsEvent =
 	| {
 			type: 'live_translate_flush'
 			meetingId: string
+	  }
+	| {
+			type: 'sync_status'
+			status: CloudSyncStatus
+	  }
+	| {
+			type: 'glossary_updated'
+			terms: string[]
 	  }

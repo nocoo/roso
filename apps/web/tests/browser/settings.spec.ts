@@ -8,10 +8,13 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 		await page.getByRole('button', { name: '设置' }).click()
 
 		// Verify TOC renders all sections and bottom-left monitor dock displays Sidecar status
+		await expect(page.getByRole('link', { name: '云端同步' })).toBeVisible()
 		await expect(page.getByRole('link', { name: '语言模型' })).toBeVisible()
 		await expect(page.getByRole('link', { name: '本地音频智能' })).toBeVisible()
 		await expect(page.getByRole('link', { name: '翻译' })).toBeVisible()
 		await expect(page.getByRole('link', { name: '语音同传' })).toBeVisible()
+		await expect(page.getByTestId('cloud-sync-login-btn')).toBeVisible()
+		await expect(page.getByLabel('同步服务端点')).toHaveValue('https://roso-sync.worker.hexly.ai')
 		await expect(
 			page.getByRole('button', { name: '系统与 AI 监控面板' }).getByText('Sidecar'),
 		).toBeVisible()
