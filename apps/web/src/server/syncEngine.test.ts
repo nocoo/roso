@@ -24,10 +24,10 @@ import { WorkspaceVault } from './vault.ts'
 import { createVaultSchemaV2, initializeVaultDatabase } from './vaultSchema.ts'
 import { IncrementalWavWriter } from './wavWriter.ts'
 
-const MIGRATION_SQL = readFileSync(
-	new URL('../../../sync/migrations/0001_initial.sql', import.meta.url),
-	'utf8',
-)
+const MIGRATION_SQL = [
+	readFileSync(new URL('../../../sync/migrations/0001_initial.sql', import.meta.url), 'utf8'),
+	readFileSync(new URL('../../../sync/migrations/0002_source_device.sql', import.meta.url), 'utf8'),
+].join('\n')
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -204,6 +204,15 @@ function createInMemoryCloudServer() {
 		async delete(keys) {
 			for (const k of Array.isArray(keys) ? keys : [keys]) objects.delete(k)
 		},
+		async list(options) {
+			const prefix = options?.prefix ?? ''
+			const limit = options?.limit ?? 1000
+			const matched = [...objects.keys()]
+				.filter((k) => k.startsWith(prefix))
+				.slice(0, limit)
+				.map((key) => ({ key }))
+			return { objects: matched, truncated: false }
+		},
 		async createMultipartUpload(key, options) {
 			const uploadId = `mp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
 			multiparts.set(uploadId, {
@@ -290,6 +299,13 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			const probe = await engine.probeConnection()
 			assert.equal(probe.ok, true)
 			assert.match(probe.message, /roso-sync/)
+
+			const offOverview = await engine.getOverview()
+			assert.equal(offOverview.remote, null)
+			assert.equal(offOverview.remoteError, null)
+			assert.equal(offOverview.local.counts.totalMeetings, 1)
+			assert.equal(offOverview.local.counts.localMeetings, 1)
+			assert.equal(offOverview.local.counts.syncedMeetings, 0)
 		} finally {
 			engine.close()
 			vault.close()
@@ -315,8 +331,12 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			null,
 			null,
 		)
-		const vaultA = new WorkspaceVault(join(rootA, 'vault'))
-		const vaultB = new WorkspaceVault(join(rootB, 'vault'))
+		const vaultA = new WorkspaceVault(join(rootA, 'vault'), {
+			localDevice: { id: 'mac-a', name: 'MacBook-A' },
+		})
+		const vaultB = new WorkspaceVault(join(rootB, 'vault'), {
+			localDevice: { id: 'mac-b', name: 'MacBook-B' },
+		})
 		const eventsA: LiveWsEvent[] = []
 		const eventsB: LiveWsEvent[] = []
 
@@ -404,11 +424,36 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			vaultA.updateMeetingStatus(liveMtg.id, { status: 'live' })
 
 			// 1. Mac A logs in and syncs
+			const beforeSyncMtg = vaultA.getMeeting(mtgA.id)
+			assert.equal(beforeSyncMtg?.syncStatus, 'local')
+			assert.equal(beforeSyncMtg?.sourceDeviceName, 'MacBook-A')
+
 			const loginA = await loginMachine(engineA, cloud)
 			assert.equal(loginA.userEmail, 'architie@gmail.com')
 			const statusA = await engineA.syncNow()
 			assert.equal(statusA.phase, 'idle')
 			assert.equal(statusA.lastError, null)
+
+			const afterSyncMtg = vaultA.getMeeting(mtgA.id)
+			assert.equal(afterSyncMtg?.syncStatus, 'synced')
+			assert.equal(afterSyncMtg?.syncVersion, 1)
+			assert.equal(vaultA.listMeetingsPage({ syncStatus: 'synced' }).total, 1)
+			assert.equal(vaultA.listMeetingsPage({ syncStatus: 'live' }).total, 1)
+			assert.equal(vaultA.listMeetingsPage({ syncStatus: 'local' }).total, 0)
+
+			// Cloud overview reports source device & blob counts accurately
+			const overviewA = await engineA.getOverview()
+			assert.equal(overviewA.remoteError, null)
+			assert.ok(overviewA.remote)
+			assert.equal(overviewA.remote.counts.meetings, 1)
+			assert.equal(overviewA.remote.meetings[0]?.sourceDeviceId, 'mac-a')
+			assert.equal(overviewA.remote.meetings[0]?.sourceDeviceName, 'MacBook-A')
+			assert.equal(overviewA.remote.meetings[0]?.audioCount, 1)
+			assert.equal(overviewA.remote.meetings[0]?.artifactCount, 1)
+			assert.equal(overviewA.local.counts.syncedMeetings, 1)
+			assert.equal(overviewA.local.counts.liveMeetings, 1)
+			assert.equal(overviewA.local.counts.audioBlobs, 1)
+			assert.equal(overviewA.local.counts.artifactBlobs, 1)
 
 			// 2. Mac B creates an offline duplicate-name tag ("architecture") before signing in
 			const dupTagB = vaultB.createTag({ name: 'architecture', color: 'rose' })
@@ -430,6 +475,9 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			const syncedOnB = vaultB.getMeeting(mtgA.id)
 			assert.ok(syncedOnB)
 			assert.equal(syncedOnB.title, 'Cloud Sync Kickoff')
+			assert.equal(syncedOnB.sourceDeviceId, 'mac-a')
+			assert.equal(syncedOnB.sourceDeviceName, 'MacBook-A')
+			assert.equal(syncedOnB.syncStatus, 'synced')
 			assert.equal(syncedOnB.turns.length, 1)
 			assert.equal(syncedOnB.notes.decisions[0], 'Use roso-sync.worker.hexly.ai')
 			assert.equal(vaultB.getMeeting(liveMtg.id), null)
@@ -488,12 +536,23 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			assert.ok(mergedA?.annotations.some((a) => a.id === 'ann-b'))
 			assert.ok(mergedB?.annotations.some((a) => a.id === 'ann-a'))
 			assert.ok(mergedB?.annotations.some((a) => a.id === 'ann-b'))
+			// Source machine preserved across conflict merge
+			assert.equal(mergedB?.sourceDeviceName, 'MacBook-A')
 
-			// 5. Delete tombstone propagation: Mac B deletes localMtgB -> Mac A removes it too
+			// 5. Mandatory cloud delete even when auto-sync is paused while connected
+			settingsB.update({ cloudSync: { enabled: false } })
 			vaultB.deleteMeeting(localMtgB.id)
+			await new Promise((r) => setTimeout(r, 40))
+			settingsB.update({ cloudSync: { enabled: true } })
 			await engineB.syncNow()
 			await engineA.syncNow()
 			assert.equal(vaultA.getMeeting(localMtgB.id), null)
+			const afterDelOverview = await engineA.getOverview()
+			assert.equal(afterDelOverview.remote?.counts.meetings, 1)
+			assert.equal(
+				afterDelOverview.remote?.meetings.some((m) => m.id === localMtgB.id),
+				false,
+			)
 
 			// 6. Device list & remote revocation: Mac A revokes Mac B
 			const devices = await engineA.listDevices()
@@ -523,7 +582,7 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 	it('covers afconvert transcoding, wav/off audio policies, token refresh retry, errors, tag/series deletes, and v2->v3 schema migration', async () => {
 		const root = makeTempDir('roso-sync-edge-')
 
-		// 1. Test v2 -> v3 additive migration
+		// 1. Test v2 -> v4 & v3 -> v4 additive migration
 		const v2DbPath = join(root, 'v2.sqlite')
 		const v2Db = new DatabaseSync(v2DbPath)
 		createVaultSchemaV2(v2Db)
@@ -532,8 +591,29 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 		)
 		initializeVaultDatabase(v2Db)
 		const uv = v2Db.prepare('PRAGMA user_version').get() as { user_version: number }
-		assert.equal(uv.user_version, 3)
+		assert.equal(uv.user_version, 4)
+		const v4Cols = (
+			v2Db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>
+		).map((c) => c.name)
+		assert.equal(v4Cols.includes('source_device_id'), true)
+		assert.equal(v4Cols.includes('source_device_name'), true)
 		v2Db.close()
+
+		// Simulate a v3 DB lacking source_device columns
+		const v3Db = new DatabaseSync(join(root, 'v3.sqlite'))
+		v3Db.exec(`
+			CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT NOT NULL);
+			PRAGMA user_version = 3;
+		`)
+		initializeVaultDatabase(v3Db)
+		const v3Uv = v3Db.prepare('PRAGMA user_version').get() as { user_version: number }
+		assert.equal(v3Uv.user_version, 4)
+		const v3Cols = (
+			v3Db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>
+		).map((c) => c.name)
+		assert.equal(v3Cols.includes('source_device_id'), true)
+		assert.equal(v3Cols.includes('source_device_name'), true)
+		v3Db.close()
 
 		// 2. Test defaultAfconvertTranscoder on real tiny WAV + missing file error path
 		const wavFile = join(root, 'tone.wav')
@@ -808,11 +888,49 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			assert.equal(errSt.phase, 'error')
 			assert.match(errSt.lastError ?? '', /500/)
 
-			// listDevices / revokeDevice HTTP error paths
+			// listDevices / revokeDevice / getOverview HTTP error paths + pending/unsynced filter
+			vaultA.setLocalDevice({ id: 'cov-a', name: 'CovMac-A' })
+			vaultA.updateMeetingMeta(mtg.id, { title: 'Pending Local Edit' })
+			assert.equal(vaultA.listMeetingsPage({ syncStatus: 'pending' }).total, 1)
+			assert.equal(vaultA.listMeetingsPage({ syncStatus: 'unsynced' }).total, 1)
+			assert.equal(vaultA.listLocalSyncInventory().counts.pendingMeetings, 1)
+
 			injectStatus = 500
 			await assert.rejects(() => engineA.listDevices(), /HTTP 500/)
 			injectStatus = 500
 			await assert.rejects(() => engineA.revokeDevice('cov-b'), /HTTP 500/)
+			injectStatus = 500
+			const errOverview = await engineA.getOverview()
+			assert.equal(errOverview.remote, null)
+			assert.match(errOverview.remoteError ?? '', /HTTP 500/)
+
+			// getOverview network throw + ensureMeetingSourceDevice empty no-op + unuploaded blob
+			vaultA.ensureMeetingSourceDevice(mtg.id, '', '')
+			vaultA.upsertSyncBlob({
+				meetingId: mtg.id,
+				kind: 'artifact',
+				slot: 'pending-art',
+				sha256: 'b'.repeat(64),
+				mimeType: 'text/plain',
+				sizeBytes: 12,
+				codec: 'file',
+				uploaded: false,
+				localRelPath: '',
+			})
+			assert.equal(vaultA.listLocalSyncInventory().counts.artifactBlobs, 1)
+			const throwEngine = new CloudSyncEngine({
+				settings: settingsA,
+				getVault: () => vaultA,
+				broadcast: () => {},
+				fetchImpl: (async () => {
+					throw new Error('offline overview')
+				}) as typeof fetch,
+				autoStart: false,
+			})
+			const throwOv = await throwEngine.getOverview()
+			assert.equal(throwOv.remote, null)
+			assert.match(throwOv.remoteError ?? '', /offline overview/)
+			throwEngine.close()
 
 			// ensureAudioAvailable non-200 download returns null cleanly
 			rmSync(vaultB.audioPath(mtg.dirName, 'mic'))

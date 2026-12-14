@@ -14,10 +14,12 @@ import { promisify } from 'node:util'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import type {
 	CloudSyncDevice,
+	CloudSyncOverviewPayload,
 	CloudSyncPhase,
 	CloudSyncStatus,
 	LiveWsEvent,
 	MeetingSeries,
+	RemoteCloudSyncOverview,
 	TagColor,
 	WorkspaceTag,
 } from '../shared/types.ts'
@@ -149,7 +151,14 @@ export class CloudSyncEngine {
 		this.unsubscribeVault?.()
 		this.unsubscribeVault = vault.onSyncMutation((ev) => {
 			const cfg = this.settings.get().cloudSync
-			if (!cfg.enabled || !cfg.refreshToken || !cfg.userEmail) return
+			const connected = Boolean(cfg.refreshToken.trim() && cfg.userEmail.trim())
+			if (!connected) return
+			if (!cfg.enabled) {
+				if (ev.op === 'delete') {
+					void this.pushDirty(true).catch(() => {})
+				}
+				return
+			}
 			if (ev.immediate) {
 				this.clearDebounce()
 				void this.syncNow().catch(() => {})
@@ -436,6 +445,29 @@ export class CloudSyncEngine {
 		return data.devices ?? []
 	}
 
+	async getOverview(): Promise<CloudSyncOverviewPayload> {
+		const status = this.getStatus()
+		const local = this.getVault().listLocalSyncInventory()
+		if (!status.connected) {
+			return { status, local, remote: null, remoteError: null }
+		}
+		try {
+			const res = await this.fetchAuthed('/v1/sync/overview')
+			if (!res.ok) {
+				return { status: this.getStatus(), local, remote: null, remoteError: `HTTP ${res.status}` }
+			}
+			const remote = (await res.json()) as RemoteCloudSyncOverview
+			return { status: this.getStatus(), local, remote, remoteError: null }
+		} catch (err) {
+			return {
+				status: this.getStatus(),
+				local,
+				remote: null,
+				remoteError: err instanceof Error ? err.message : '无法获取云端同步详情',
+			}
+		}
+	}
+
 	async revokeDevice(deviceId: string): Promise<void> {
 		const res = await this.fetchAuthed(`/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {
 			method: 'POST',
@@ -554,6 +586,8 @@ export class CloudSyncEngine {
 		kind: 'audio' | 'artifact'
 		mimeType: string
 		meetingId: string
+		sourceDeviceId?: string
+		sourceDeviceName?: string
 	}): Promise<{ sha256: string; sizeBytes: number }> {
 		const bytes = readFileSync(options.filePath)
 		const sha256 = sha256HexBuf(bytes)
@@ -569,6 +603,8 @@ export class CloudSyncEngine {
 				kind: options.kind,
 				meetingId: options.meetingId,
 			})
+			if (options.sourceDeviceId) qs.set('sourceDeviceId', options.sourceDeviceId)
+			if (options.sourceDeviceName) qs.set('sourceDeviceName', options.sourceDeviceName)
 			const putRes = await this.fetchAuthed(`/v1/blobs/${sha256}?${qs.toString()}`, {
 				method: 'PUT',
 				headers: { 'Content-Type': options.mimeType },
@@ -585,6 +621,8 @@ export class CloudSyncEngine {
 				kind: options.kind,
 				mimeType: options.mimeType,
 				meetingId: options.meetingId,
+				...(options.sourceDeviceId ? { sourceDeviceId: options.sourceDeviceId } : {}),
+				...(options.sourceDeviceName ? { sourceDeviceName: options.sourceDeviceName } : {}),
 			}),
 		})
 		if (!initRes.ok) throw new Error(`BLOB_MP_INIT_FAILED_${initRes.status}`)
@@ -617,6 +655,8 @@ export class CloudSyncEngine {
 					kind: options.kind,
 					mimeType: options.mimeType,
 					meetingId: options.meetingId,
+					...(options.sourceDeviceId ? { sourceDeviceId: options.sourceDeviceId } : {}),
+					...(options.sourceDeviceName ? { sourceDeviceName: options.sourceDeviceName } : {}),
 				}),
 			},
 		)
@@ -629,7 +669,14 @@ export class CloudSyncEngine {
 		const detail = vault.getMeeting(meetingId)
 		if (detail?.status !== 'completed') return
 
-		const audioPolicy = this.settings.get().cloudSync.audioPolicy
+		const cfg = this.settings.get().cloudSync
+		const sourceDeviceId = detail.sourceDeviceId || cfg.deviceId
+		const sourceDeviceName = detail.sourceDeviceName || cfg.deviceName
+		if (!detail.sourceDeviceId || !detail.sourceDeviceName) {
+			vault.ensureMeetingSourceDevice(meetingId, sourceDeviceId, sourceDeviceName)
+		}
+
+		const audioPolicy = cfg.audioPolicy
 		if (audioPolicy !== 'off') {
 			for (const track of ['mic', 'remote'] as const) {
 				const existingBlob = vault.getSyncBlob(meetingId, 'audio', track)
@@ -683,6 +730,8 @@ export class CloudSyncEngine {
 					kind: 'audio',
 					mimeType,
 					meetingId,
+					sourceDeviceId,
+					sourceDeviceName,
 				})
 				vault.upsertSyncBlob({
 					meetingId,
@@ -712,6 +761,8 @@ export class CloudSyncEngine {
 					kind: 'artifact',
 					mimeType: result.mimeType || 'application/octet-stream',
 					meetingId,
+					sourceDeviceId,
+					sourceDeviceName,
 				})
 				vault.upsertSyncBlob({
 					meetingId,
@@ -797,6 +848,8 @@ export class CloudSyncEngine {
 			schemaVersion: 1,
 			meeting: {
 				...base.meeting,
+				sourceDeviceId: remote.meeting.sourceDeviceId || local.meeting.sourceDeviceId,
+				sourceDeviceName: remote.meeting.sourceDeviceName || local.meeting.sourceDeviceName,
 				tagIds: mergedTags,
 				updatedAt: new Date().toISOString(),
 			},
@@ -949,9 +1002,11 @@ export class CloudSyncEngine {
 		return appliedCount
 	}
 
-	private async pushDirty(): Promise<boolean> {
+	private async pushDirty(deletesOnly = false): Promise<boolean> {
 		const vault = this.getVault()
-		const dirtyRows = vault.listDirtySyncEntities()
+		const dirtyRows = vault
+			.listDirtySyncEntities()
+			.filter((r) => !deletesOnly || Boolean(r.deletedAt))
 		if (dirtyRows.length === 0) return false
 
 		const tagsById = new Map(vault.listTags().map((t) => [t.id, t]))
@@ -1039,6 +1094,12 @@ export class CloudSyncEngine {
 				if (detail.status === 'live' || detail.status === 'paused') continue
 
 				await this.prepareAndUploadMeetingBlobs(detail.id)
+				const cfg = this.settings.get().cloudSync
+				const sourceDeviceId = detail.sourceDeviceId || cfg.deviceId
+				const sourceDeviceName = detail.sourceDeviceName || cfg.deviceName
+				if (!detail.sourceDeviceId || !detail.sourceDeviceName) {
+					vault.ensureMeetingSourceDevice(detail.id, sourceDeviceId, sourceDeviceName)
+				}
 				const bundle = vault.exportMeetingBundle(detail.id)
 				if (!bundle) continue
 				const sha256 = await this.uploadBundle(detail.id, bundle)
@@ -1058,6 +1119,8 @@ export class CloudSyncEngine {
 						createdAt: detail.createdAt,
 						updatedAt: detail.updatedAt,
 						durationSec: detail.durationSec,
+						sourceDeviceId,
+						sourceDeviceName,
 					},
 				})
 			}
@@ -1143,6 +1206,22 @@ export class CloudSyncEngine {
 					sha,
 					item.op === 'delete' ? new Date().toISOString() : null,
 				)
+				if (item.entityType === 'meeting' && item.op !== 'delete') {
+					const refreshed = vault.getMeeting(item.entityId)
+					if (refreshed) {
+						const {
+							turns: _t,
+							workspace: _w,
+							annotations: _a,
+							notes: _n,
+							pluginRuns: _p,
+							hasAudio: _h,
+							rosoProgress: _rp,
+							...summary
+						} = refreshed
+						this.broadcast({ type: 'meeting_status', meeting: summary })
+					}
+				}
 			}
 		}
 

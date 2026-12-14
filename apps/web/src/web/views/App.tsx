@@ -70,6 +70,7 @@ import {
 } from '../viewmodels/sessionState.ts'
 import { useLiveTranslateAudio } from '../viewmodels/useLiveTranslateAudio.ts'
 import { useMeetingSessionViewModel } from '../viewmodels/useMeetingSessionViewModel.ts'
+import { CloudSyncView } from './CloudSyncView.tsx'
 import { LiveView } from './LiveView.tsx'
 import { MeetingsView } from './MeetingsView.tsx'
 import { ReviewView } from './ReviewView.tsx'
@@ -192,6 +193,7 @@ export function App() {
 			live: t('实时会议', 'Live Meeting'),
 			review: t('会后复盘', 'Review'),
 			tags: t('标签管理', 'Tags'),
+			sync: t('云端同步', 'Cloud Sync'),
 			settings: t('设置', 'Settings'),
 		}),
 		[t],
@@ -228,7 +230,9 @@ export function App() {
 		const viewParam = params.get('view')
 		const syncParam = params.get('sync')
 		if (!viewParam && !syncParam) return
-		if (viewParam === 'settings') {
+		if (viewParam === 'sync') {
+			vm.setView('sync')
+		} else if (viewParam === 'settings') {
 			vm.setView('settings')
 		}
 		if (syncParam === 'connected') {
@@ -456,10 +460,24 @@ export function App() {
 					{item.value === 'tags' && vm.state.tags.length > 0 ? (
 						<Badge tone="neutral">{vm.state.tags.length}</Badge>
 					) : null}
+					{item.value === 'sync' && vm.state.cloudSync?.connected ? (
+						vm.state.cloudSync.pendingCount > 0 ? (
+							<Badge tone="warning">{vm.state.cloudSync.pendingCount}</Badge>
+						) : (
+							<Badge tone="success" dot>
+								{t('已连', 'On')}
+							</Badge>
+						)
+					) : null}
 				</SidebarItem>
 			)
 		}
 
+		const syncItem = {
+			value: 'sync' as const,
+			label: t('云端同步', 'Cloud Sync'),
+			icon: Cloud,
+		}
 		const settingsItem = {
 			value: 'settings' as const,
 			label: t('设置', 'Settings'),
@@ -487,6 +505,7 @@ export function App() {
 					{primaryNavItems.map((item) => renderItem(item))}
 
 					<SidebarPartition>{t('系统', 'System')}</SidebarPartition>
+					{renderItem(syncItem)}
 					{renderItem(settingsItem)}
 				</SidebarNav>
 
@@ -611,25 +630,15 @@ export function App() {
 									label={
 										vm.state.cloudSync?.connected
 											? vm.state.cloudSync.phase === 'syncing'
-												? t('云端同步中…', 'Cloud sync running…')
+												? t('云端同步中… 点击查看详情', 'Cloud sync running… View details')
 												: t(
-														`云端同步已连接 (${vm.state.cloudSync.userEmail}) · 点击立即同步`,
-														`Cloud sync connected (${vm.state.cloudSync.userEmail}) · Click to sync now`,
+														`云端同步已连接 (${vm.state.cloudSync.userEmail}) · 点击查看状态`,
+														`Cloud sync connected (${vm.state.cloudSync.userEmail}) · View status`,
 													)
-											: t('云端同步（未登录）· 点击配置', 'Cloud Sync (signed out) · Configure')
+											: t('云端同步（未登录）· 点击查看', 'Cloud Sync (signed out) · Open')
 									}
 									onClick={() => {
-										if (vm.state.cloudSync?.connected && vm.state.cloudSync.enabled) {
-											void vm.triggerCloudSyncNow().then((st) => {
-												if (st.lastError) {
-													toast.danger(st.lastError)
-												} else {
-													toast.success(t('云端同步完成', 'Cloud sync complete'))
-												}
-											})
-										} else {
-											vm.setView('settings')
-										}
+										vm.setView('sync')
 									}}
 								>
 									{vm.state.cloudSync?.connected ? (
@@ -679,6 +688,8 @@ export function App() {
 									onSearchQueryChange={setMeetingsQuery}
 									onOpenSearch={() => setSearchOpen(true)}
 									activeMeetingId={vm.state.activeMeetingId}
+									cloudSyncConnected={Boolean(vm.state.cloudSync?.connected)}
+									localDeviceName={vm.state.settings?.cloudSync.deviceName ?? ''}
 									helperReachable={vm.state.helperReachable}
 									sttConfigured={
 										!vm.state.settings ||
@@ -780,11 +791,28 @@ export function App() {
 								<TagsView
 									tags={vm.state.tags}
 									meetings={vm.state.meetings}
+									cloudSyncConnected={Boolean(vm.state.cloudSync?.connected)}
 									onCreateTag={vm.createTag}
 									onUpdateTag={vm.updateTag}
 									onReorderTags={vm.reorderTags}
 									onDeleteTag={vm.deleteTag}
 									onFilterByTag={(tagId) => vm.setSelectedTagId(tagId, true)}
+									notify={notify}
+								/>
+							) : null}
+
+							{vm.state.activeView === 'sync' ? (
+								<CloudSyncView
+									settings={vm.state.settings}
+									cloudSyncStatus={vm.state.cloudSync}
+									onFetchOverview={vm.fetchCloudSyncOverview}
+									onStartLogin={vm.startCloudSyncLogin}
+									onTriggerSyncNow={vm.triggerCloudSyncNow}
+									onLogout={vm.logoutCloudSync}
+									onRevokeDevice={vm.revokeCloudSyncDevice}
+									onSaveSettings={vm.saveSettings}
+									onTestConnection={vm.testConnection}
+									onSelectMeeting={vm.selectMeeting}
 									notify={notify}
 								/>
 							) : null}
@@ -807,6 +835,7 @@ export function App() {
 									onLogoutCloudSync={vm.logoutCloudSync}
 									onListCloudSyncDevices={vm.listCloudSyncDevices}
 									onRevokeCloudSyncDevice={vm.revokeCloudSyncDevice}
+									onOpenCloudSyncView={() => vm.setView('sync')}
 									notify={notify}
 								/>
 							) : null}
@@ -950,6 +979,7 @@ export function App() {
 					<CommandGroup heading={t('页面导航', 'Navigation')}>
 						{[
 							...primaryNavItems,
+							{ value: 'sync' as const, label: t('云端同步', 'Cloud Sync'), icon: Cloud },
 							{ value: 'settings' as const, label: t('设置', 'Settings'), icon: Settings2 },
 						]
 							.filter((item) => {

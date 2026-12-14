@@ -22,7 +22,7 @@ import type {
 	WorkspaceTag,
 } from '../../shared/types.ts'
 
-export type AppViewTab = 'meetings' | 'live' | 'review' | 'tags' | 'settings'
+export type AppViewTab = 'meetings' | 'live' | 'review' | 'tags' | 'sync' | 'settings'
 
 export interface IdleWarningState {
 	meetingId: string
@@ -108,15 +108,22 @@ export function formatDurationClock(totalSec: number): string {
 
 export function filterMeetingsForView(
 	meetings: readonly MeetingSummary[],
-	options?: { query?: string; tagId?: string | null; seriesId?: string | null },
+	options?: {
+		query?: string
+		tagId?: string | null
+		seriesId?: string | null
+		syncFilter?: 'all' | 'synced' | 'unsynced'
+	},
 ): MeetingSummary[] {
 	const q = options?.query?.trim().toLowerCase() ?? ''
 	return meetings.filter((m) => {
 		if (options?.tagId && !m.tagIds.includes(options.tagId)) return false
 		if (options?.seriesId && m.seriesId !== options.seriesId) return false
+		if (options?.syncFilter === 'synced' && m.syncStatus !== 'synced') return false
+		if (options?.syncFilter === 'unsynced' && m.syncStatus === 'synced') return false
 		if (!q) return true
 		const hay =
-			`${m.title} ${m.scene} ${m.description} ${m.seriesName ?? ''} ${m.snippet} ${m.overview} ${m.decisions.join(' ')}`.toLowerCase()
+			`${m.title} ${m.scene} ${m.description} ${m.seriesName ?? ''} ${m.sourceDeviceName ?? ''} ${m.snippet} ${m.overview} ${m.decisions.join(' ')}`.toLowerCase()
 		return hay.includes(q)
 	})
 }
@@ -320,6 +327,12 @@ export function reduceLiveWsEvent(
 							durationSec: event.meeting.durationSec,
 							translation: event.meeting.translation,
 							languages: event.meeting.languages,
+							sourceDeviceId: event.meeting.sourceDeviceId ?? state.activeDetail.sourceDeviceId,
+							sourceDeviceName:
+								event.meeting.sourceDeviceName ?? state.activeDetail.sourceDeviceName,
+							syncStatus: event.meeting.syncStatus,
+							syncVersion: event.meeting.syncVersion,
+							syncedAt: event.meeting.syncedAt,
 							updatedAt: event.meeting.updatedAt,
 						}
 					: state.activeDetail

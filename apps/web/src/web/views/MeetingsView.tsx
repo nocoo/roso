@@ -48,7 +48,11 @@ import {
 	Check,
 	ChevronDown,
 	Clock,
+	Cloud,
+	CloudOff,
+	CloudUpload,
 	FolderKanban,
+	Laptop,
 	Layers,
 	ListChecks,
 	Mail,
@@ -156,6 +160,8 @@ export function MeetingsView({
 	onSearchQueryChange,
 	onOpenSearch,
 	activeMeetingId,
+	cloudSyncConnected = false,
+	localDeviceName = '',
 	helperReachable,
 	sttConfigured = true,
 	liveRuns,
@@ -183,6 +189,8 @@ export function MeetingsView({
 	onSearchQueryChange: (query: string) => void
 	onOpenSearch: () => void
 	activeMeetingId: string | null
+	cloudSyncConnected?: boolean
+	localDeviceName?: string
 	helperReachable: boolean
 	sttConfigured?: boolean
 	liveRuns: PluginRunRecord[]
@@ -219,6 +227,7 @@ export function MeetingsView({
 	const [selectMode, setSelectMode] = useState(false)
 	const [selected, setSelected] = useState<string[]>([])
 	const [selectedSeriesId, setSelectedSeriesId] = useState<string | null>(null)
+	const [syncFilter, setSyncFilter] = useState<'all' | 'synced' | 'unsynced'>('all')
 	const [vaultAiOpen, setVaultAiOpen] = useState(false)
 	const [vaultAiDraft, setVaultAiDraft] = useState('')
 	const [vaultAiLoading, setVaultAiLoading] = useState(false)
@@ -244,14 +253,22 @@ export function MeetingsView({
 			return filterMeetingsForView(meetings, {
 				tagId: selectedTagId,
 				seriesId: selectedSeriesId,
+				syncFilter,
 			}).filter((m) => matchSet.has(m.id))
 		}
 		return filterMeetingsForView(meetings, {
 			query: searchQuery,
 			tagId: selectedTagId,
 			seriesId: selectedSeriesId,
+			syncFilter,
 		})
-	}, [meetings, selectedTagId, selectedSeriesId, searchQuery, matchedMeetingIds])
+	}, [meetings, selectedTagId, selectedSeriesId, syncFilter, searchQuery, matchedMeetingIds])
+
+	const syncedCount = useMemo(
+		() => meetings.filter((m) => m.syncStatus === 'synced').length,
+		[meetings],
+	)
+	const unsyncedCount = meetings.length - syncedCount
 
 	const vaultMetrics = useMemo(
 		() => summarizeVaultMetrics(meetings, series.length),
@@ -306,7 +323,8 @@ export function MeetingsView({
 		setCreating(true)
 	}
 
-	const showFilterBar = tags.length > 0 || series.length > 0 || Boolean(searchQuery)
+	const showFilterBar =
+		tags.length > 0 || series.length > 0 || Boolean(searchQuery) || meetings.length > 0
 
 	return (
 		<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
@@ -354,12 +372,15 @@ export function MeetingsView({
 					showFilterBar ? (
 						<FilterBar
 							label={t('按标签与关键词筛选', 'Filter by tags and query')}
-							active={Boolean(searchQuery || selectedTagId || selectedSeriesId)}
+							active={Boolean(
+								searchQuery || selectedTagId || selectedSeriesId || syncFilter !== 'all',
+							)}
 							clearLabel={t('清除筛选', 'Clear')}
 							onClear={() => {
 								onSearchQueryChange('')
 								onSelectTag(null)
 								setSelectedSeriesId(null)
+								setSyncFilter('all')
 							}}
 						>
 							{searchQuery ? (
@@ -422,6 +443,33 @@ export function MeetingsView({
 											</Toggle>
 										)
 									})}
+								</div>
+							) : null}
+
+							{meetings.length > 0 ? (
+								<div className="sync-filter-bar flex flex-wrap items-center gap-basalt-space-xs">
+									<Toggle
+										variant="outline"
+										pressed={syncFilter === 'synced'}
+										onPressedChange={() =>
+											setSyncFilter((prev) => (prev === 'synced' ? 'all' : 'synced'))
+										}
+										className="shrink-0 gap-basalt-control-gap whitespace-nowrap"
+									>
+										<Cloud className="size-3 shrink-0 text-basalt-success" />
+										<span>{t(`已同步 (${syncedCount})`, `Synced (${syncedCount})`)}</span>
+									</Toggle>
+									<Toggle
+										variant="outline"
+										pressed={syncFilter === 'unsynced'}
+										onPressedChange={() =>
+											setSyncFilter((prev) => (prev === 'unsynced' ? 'all' : 'unsynced'))
+										}
+										className="shrink-0 gap-basalt-control-gap whitespace-nowrap"
+									>
+										<CloudOff className="size-3 shrink-0 text-basalt-muted-foreground" />
+										<span>{t(`未同步 (${unsyncedCount})`, `Unsynced (${unsyncedCount})`)}</span>
+									</Toggle>
 								</div>
 							) : null}
 						</FilterBar>
@@ -658,6 +706,7 @@ export function MeetingsView({
 										onSearchQueryChange('')
 										onSelectTag(null)
 										setSelectedSeriesId(null)
+										setSyncFilter('all')
 									}}
 								>
 									{t('清除筛选', 'Clear Filters')}
@@ -729,12 +778,24 @@ export function MeetingsView({
 																		{highlight(meeting.snippet, searchQuery)}
 																	</span>
 																) : null}
-																{meeting.seriesName || meeting.tagIds.length > 0 ? (
+																{meeting.seriesName ||
+																meeting.tagIds.length > 0 ||
+																(meeting.sourceDeviceName &&
+																	localDeviceName &&
+																	meeting.sourceDeviceName !== localDeviceName) ? (
 																	<span className="roso-meeting-meta">
 																		{meeting.seriesName ? (
 																			<Badge tone="neutral">
 																				<Layers className="size-basalt-icon-sm" />
 																				{meeting.seriesName}
+																			</Badge>
+																		) : null}
+																		{meeting.sourceDeviceName &&
+																		localDeviceName &&
+																		meeting.sourceDeviceName !== localDeviceName ? (
+																			<Badge tone="info">
+																				<Laptop className="size-basalt-icon-sm" />
+																				{meeting.sourceDeviceName}
 																			</Badge>
 																		) : null}
 																		{meeting.tagIds.map((tid) => {
@@ -767,11 +828,43 @@ export function MeetingsView({
 																		{formatDurationClock(meeting.durationSec)}
 																	</span>
 																)}
-																<TagBadge
-																	name={getSceneLabel(meeting.scene, locale)}
-																	color={sceneAccentColor(meeting.scene)}
-																	size="sm"
-																/>
+																<span className="inline-flex items-center gap-basalt-space-xs">
+																	{meeting.status !== 'live' && meeting.status !== 'paused' ? (
+																		meeting.syncStatus === 'synced' ? (
+																			<Badge
+																				tone="success"
+																				data-testid="meeting-sync-badge"
+																				data-sync-status="synced"
+																			>
+																				<Cloud className="size-basalt-icon-sm" />
+																				{t('已同步', 'Synced')}
+																			</Badge>
+																		) : meeting.syncStatus === 'pending' ? (
+																			<Badge
+																				tone="warning"
+																				data-testid="meeting-sync-badge"
+																				data-sync-status="pending"
+																			>
+																				<CloudUpload className="size-basalt-icon-sm" />
+																				{t('待同步', 'Pending')}
+																			</Badge>
+																		) : (
+																			<Badge
+																				tone="neutral"
+																				data-testid="meeting-sync-badge"
+																				data-sync-status="local"
+																			>
+																				<CloudOff className="size-basalt-icon-sm" />
+																				{t('未同步', 'Local')}
+																			</Badge>
+																		)
+																	) : null}
+																	<TagBadge
+																		name={getSceneLabel(meeting.scene, locale)}
+																		color={sceneAccentColor(meeting.scene)}
+																		size="sm"
+																	/>
+																</span>
 															</span>
 														</button>
 													</div>
@@ -876,6 +969,49 @@ export function MeetingsView({
 												void onUpdateMeetingMeta(active.id, { tagIds: nextTagIds })
 											}
 										/>
+									</DescriptionList.Item>
+									<DescriptionList.Item term={t('云端同步', 'Cloud Sync')}>
+										<div className="flex flex-wrap items-center gap-basalt-space-xs">
+											{active.syncStatus === 'synced' ? (
+												<Badge tone="success">
+													<Cloud className="size-basalt-icon-sm" />
+													{t(
+														`已同步${active.syncVersion ? ` v${active.syncVersion}` : ''}`,
+														`Synced${active.syncVersion ? ` v${active.syncVersion}` : ''}`,
+													)}
+												</Badge>
+											) : active.syncStatus === 'pending' ? (
+												<Badge tone="warning">
+													<CloudUpload className="size-basalt-icon-sm" />
+													{t('待同步', 'Pending')}
+												</Badge>
+											) : active.syncStatus === 'live' ? (
+												<Badge tone="danger" dot>
+													{t('录制结束后同步', 'Syncs after stop')}
+												</Badge>
+											) : (
+												<Badge tone="neutral">
+													<CloudOff className="size-basalt-icon-sm" />
+													{t('未同步（仅本地）', 'Local only')}
+												</Badge>
+											)}
+											<Button
+												size="sm"
+												variant="ghost"
+												className="h-6 px-2 text-basalt-xs"
+												onClick={() => onOpenView('sync')}
+											>
+												{t('同步详情', 'Details')}
+											</Button>
+										</div>
+									</DescriptionList.Item>
+									<DescriptionList.Item term={t('来源设备', 'Recorded On')}>
+										<div className="inline-flex items-center gap-1.5 text-basalt-sm text-basalt-foreground">
+											<Laptop className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
+											<span className="truncate">
+												{active.sourceDeviceName || localDeviceName || t('本机', 'This Mac')}
+											</span>
+										</div>
 									</DescriptionList.Item>
 								</DescriptionList>
 							</LayerCard.Well>
@@ -1167,14 +1303,24 @@ export function MeetingsView({
 				}
 				description={
 					deleteTargets.some((m) => m.status === 'live' || m.status === 'paused')
-						? t(
-								'将立即停止进行中的录制，并永久删除对应的 SQLite 记录及本地文件（audio/、transcript.md、workspace.md、notes.md），此操作不可恢复。',
-								'This will stop active recording and permanently delete SQLite rows and local files. This cannot be undone.',
-							)
-						: t(
-								'将永久删除对应的 SQLite 索引记录及本地文件（audio/、transcript.md、workspace.md、notes.md），此操作不可恢复。',
-								'This will permanently delete SQLite records and local files. This cannot be undone.',
-							)
+						? cloudSyncConnected
+							? t(
+									'将立即停止进行中的录制，并同时永久删除本机与云端（含 R2 录音文件及其他已同步设备）中的全部记录。云端删除默认执行且不可取消，无法恢复。',
+									'This will stop active recording and permanently delete local and cloud copies (including R2 audio and synced devices). Cloud deletion is mandatory and cannot be undone.',
+								)
+							: t(
+									'将立即停止进行中的录制，并永久删除对应的 SQLite 记录及本地文件（audio/、transcript.md、workspace.md、notes.md）；若已关联云端同步，云端副本也将同步删除且不可取消，此操作不可恢复。',
+									'This will stop active recording and permanently delete SQLite rows and local files (and cloud copies if synced). This cannot be undone.',
+								)
+						: cloudSyncConnected
+							? t(
+									'将同时永久删除本机与云端（含 R2 录音文件及其他已同步设备）中的全部会议数据与文件。云端删除默认执行且不可取消，无法恢复。',
+									'This will permanently delete local and cloud copies (including R2 audio and synced devices). Cloud deletion is mandatory and cannot be undone.',
+								)
+							: t(
+									'将永久删除对应的 SQLite 索引记录及本地文件（audio/、transcript.md、workspace.md、notes.md）；若曾同步至云端，云端副本也会一并永久删除且不可取消，此操作不可恢复。',
+									'This will permanently delete SQLite records and local files (and any synced cloud copies). This cannot be undone.',
+								)
 				}
 				onConfirm={async () => {
 					const targets = [...deleteTargets]

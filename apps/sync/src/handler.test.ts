@@ -25,10 +25,10 @@ import type {
 	SyncWorkerEnv,
 } from './types.ts'
 
-const MIGRATION_SQL = readFileSync(
-	new URL('../migrations/0001_initial.sql', import.meta.url),
-	'utf8',
-)
+const MIGRATION_SQL = [
+	readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'),
+	readFileSync(new URL('../migrations/0002_source_device.sql', import.meta.url), 'utf8'),
+].join('\n')
 
 function createMockD1(): { d1: D1DatabaseLike; db: DatabaseSync } {
 	const db = new DatabaseSync(':memory:')
@@ -211,6 +211,15 @@ function createMockR2(): R2BucketLike {
 			for (const k of Array.isArray(keys) ? keys : [keys]) {
 				objects.delete(k)
 			}
+		},
+		async list(options) {
+			const prefix = options?.prefix ?? ''
+			const limit = options?.limit ?? 1000
+			const matched = [...objects.keys()]
+				.filter((k) => k.startsWith(prefix))
+				.slice(0, limit)
+				.map((key) => ({ key }))
+			return { objects: matched, truncated: false }
 		},
 		async createMultipartUpload(key, options) {
 			const uploadId = `mp-${randomToken(8)}`
@@ -759,6 +768,82 @@ describe('roso-sync Worker HTTP end-to-end', () => {
 				env,
 			)
 			assert.deepEqual(new Uint8Array(await getMp.arrayBuffer()), mpData)
+
+			// 7. Overview reports meetings with source device + blob totals
+			const overviewRes = await handleSyncRequest(
+				new Request('https://roso-sync.worker.hexly.ai/v1/sync/overview', {
+					headers: { Authorization: `Bearer ${token}` },
+				}),
+				env,
+			)
+			assert.equal(overviewRes.status, 200)
+			const overviewJson = (await overviewRes.json()) as {
+				counts: {
+					meetings: number
+					tags: number
+					series: number
+					glossaryTerms: number
+					blobs: number
+					totalBlobBytes: number
+				}
+				meetings: Array<{
+					id: string
+					sourceDeviceId: string
+					sourceDeviceName: string
+					blobCount: number
+					blobBytes: number
+					audioCount: number
+				}>
+				devices: Array<{ id: string; name: string; current: boolean }>
+			}
+			assert.equal(overviewJson.counts.meetings, 1)
+			assert.equal(overviewJson.counts.tags, 1)
+			assert.equal(overviewJson.counts.series, 1)
+			assert.equal(overviewJson.counts.glossaryTerms, 2)
+			assert.equal(overviewJson.counts.blobs, 2)
+			assert.equal(overviewJson.counts.totalBlobBytes, 16)
+			assert.equal(overviewJson.meetings[0]?.id, 'mtg-1')
+			assert.equal(overviewJson.meetings[0]?.sourceDeviceName, 'Mac')
+			assert.equal(overviewJson.meetings[0]?.blobCount, 2)
+			assert.equal(overviewJson.meetings[0]?.audioCount, 2)
+			assert.equal(overviewJson.devices[0]?.current, true)
+
+			// 8. Deleting a meeting purges its R2 bundle & R2 blobs + D1 blobs rows
+			const delRes = await handleSyncRequest(
+				new Request('https://roso-sync.worker.hexly.ai/v1/sync/push', {
+					method: 'POST',
+					headers: authHeaders,
+					body: JSON.stringify({
+						mutations: [{ entityType: 'meeting', entityId: 'mtg-1', op: 'delete' }],
+					}),
+				}),
+				env,
+			)
+			assert.equal(delRes.status, 200)
+			const deletedBundle = await handleSyncRequest(
+				new Request(`https://roso-sync.worker.hexly.ai/v1/bundles/mtg-1/${sha}`, {
+					headers: { Authorization: `Bearer ${token}` },
+				}),
+				env,
+			)
+			assert.equal(deletedBundle.status, 404)
+			const deletedBlob = await handleSyncRequest(
+				new Request(`https://roso-sync.worker.hexly.ai/v1/blobs/${audioSha}`, {
+					headers: { Authorization: `Bearer ${token}` },
+				}),
+				env,
+			)
+			assert.equal(deletedBlob.status, 404)
+			const afterDelOverview = (await (
+				await handleSyncRequest(
+					new Request('https://roso-sync.worker.hexly.ai/v1/sync/overview', {
+						headers: { Authorization: `Bearer ${token}` },
+					}),
+					env,
+				)
+			).json()) as { counts: { meetings: number; blobs: number } }
+			assert.equal(afterDelOverview.counts.meetings, 0)
+			assert.equal(afterDelOverview.counts.blobs, 0)
 		} finally {
 			close()
 		}

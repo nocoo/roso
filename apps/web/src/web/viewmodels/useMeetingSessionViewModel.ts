@@ -6,6 +6,7 @@ import type {
 	AudioIntelHealth,
 	AudioTrack,
 	CloudSyncDevice,
+	CloudSyncOverviewPayload,
 	CloudSyncStatus,
 	LiveWsEvent,
 	MeetingDetail,
@@ -909,15 +910,26 @@ export function useMeetingSessionViewModel() {
 		}
 	}, [])
 
-	const startCloudSyncLogin = useCallback((endpoint?: string) => {
-		const params = new URLSearchParams({
-			origin: window.location.origin,
-			returnTo: '/?view=settings&sync=connected',
-		})
-		if (endpoint?.trim()) {
-			params.set('endpoint', endpoint.trim())
-		}
-		window.location.assign(`/api/sync/auth/start?${params.toString()}`)
+	const startCloudSyncLogin = useCallback(
+		(endpoint?: string, returnTo = '/?view=sync&sync=connected') => {
+			const params = new URLSearchParams({
+				origin: window.location.origin,
+				returnTo,
+			})
+			if (endpoint?.trim()) {
+				params.set('endpoint', endpoint.trim())
+			}
+			window.location.assign(`/api/sync/auth/start?${params.toString()}`)
+		},
+		[],
+	)
+
+	const fetchCloudSyncOverview = useCallback(async () => {
+		const res = await fetch('/api/sync/overview')
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as CloudSyncOverviewPayload
+		setState((prev) => reduceLiveWsEvent(prev, { type: 'sync_status', status: data.status }))
+		return data
 	}, [])
 
 	const triggerCloudSyncNow = useCallback(async () => {
@@ -1010,6 +1022,7 @@ export function useMeetingSessionViewModel() {
 		searchVault,
 		revealArtifact,
 		startCloudSyncLogin,
+		fetchCloudSyncOverview,
 		triggerCloudSyncNow,
 		logoutCloudSync,
 		listCloudSyncDevices,

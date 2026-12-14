@@ -985,6 +985,17 @@ describe('Daemon HTTP & WS contract', () => {
 		assert.equal(statusJson.status.enabled, false)
 		assert.equal(statusJson.status.connected, false)
 
+		const overviewRes = await fetch(`${baseUrl}/api/sync/overview`)
+		assert.equal(overviewRes.status, 200)
+		const overviewJson = (await overviewRes.json()) as {
+			status: { connected: boolean }
+			local: { counts: { totalMeetings: number } }
+			remote: unknown
+		}
+		assert.equal(overviewJson.status.connected, false)
+		assert.equal(overviewJson.remote, null)
+		assert.equal(typeof overviewJson.local.counts.totalMeetings, 'number')
+
 		const probeRes = await fetch(`${baseUrl}/api/settings/test`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },

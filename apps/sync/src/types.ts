@@ -62,6 +62,11 @@ export interface R2BucketLike {
 		},
 	): Promise<R2ObjectLike | null>
 	delete(keys: string | string[]): Promise<void>
+	list?(options?: {
+		prefix?: string
+		limit?: number
+		cursor?: string
+	}): Promise<{ objects: Array<{ key: string }>; truncated?: boolean; cursor?: string }>
 	createMultipartUpload(
 		key: string,
 		options?: {
@@ -132,6 +137,8 @@ export interface SyncMeetingMeta {
 	updatedAt: string
 	createdAt: string
 	durationSec: number
+	sourceDeviceId?: string
+	sourceDeviceName?: string
 	blobs?: SyncMeetingBlobRef[]
 }
 

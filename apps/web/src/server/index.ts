@@ -341,7 +341,13 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		settings.update({ workspaceRootDir: options.workspaceDir })
 	}
 
-	let vault = new WorkspaceVault(settings.get().workspaceRootDir)
+	const currentCloudSync = settings.get().cloudSync
+	let vault = new WorkspaceVault(settings.get().workspaceRootDir, {
+		localDevice: {
+			id: currentCloudSync.deviceId,
+			name: currentCloudSync.deviceName,
+		},
+	})
 	const staticDir = options.staticDir
 	const helperPort = Number(process.env.ROSO_HELPER_PORT ?? 47068)
 	const helperHttpUrl = options.helperHttpUrl ?? `http://127.0.0.1:${helperPort}`
@@ -690,11 +696,20 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				if (updated.workspaceRootDir !== prevDir) {
 					await orchestrator.closeAll()
 					vault.close()
-					vault = new WorkspaceVault(updated.workspaceRootDir)
+					vault = new WorkspaceVault(updated.workspaceRootDir, {
+						localDevice: {
+							id: updated.cloudSync.deviceId,
+							name: updated.cloudSync.deviceName,
+						},
+					})
 					orchestrator = createOrchestratorForVault(vault)
 					syncEngine.attachVault(vault)
 				}
 				if (patch.cloudSync) {
+					vault.setLocalDevice({
+						id: updated.cloudSync.deviceId,
+						name: updated.cloudSync.deviceName,
+					})
 					syncEngine.reconfigureScheduler()
 					if (updated.cloudSync.enabled && updated.cloudSync.refreshToken) {
 						void syncEngine.syncNow().catch(() => {})
@@ -807,6 +822,12 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				return
 			}
 
+			if (method === 'GET' && path === '/api/sync/overview') {
+				const overview = await syncEngine.getOverview()
+				sendJson(res, 200, overview)
+				return
+			}
+
 			if (method === 'GET' && path === '/api/sync/auth/start') {
 				const requestedOrigin = (url.searchParams.get('origin') ?? '').trim()
 				const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '')
@@ -824,7 +845,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					sendJson(res, 403, { error: 'FORBIDDEN_CALLBACK_ORIGIN' })
 					return
 				}
-				const returnTo = url.searchParams.get('returnTo') ?? '/?view=settings&sync=connected'
+				const returnTo = url.searchParams.get('returnTo') ?? '/?view=sync&sync=connected'
 				const endpoint = url.searchParams.get('endpoint') ?? undefined
 				const { loginUrl } = syncEngine.startLogin({ callbackOrigin, returnTo, endpoint })
 				res.writeHead(302, {
@@ -851,7 +872,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				} catch (err) {
 					const msg = err instanceof Error ? err.message : '登录失败'
 					res.writeHead(302, {
-						Location: `/?view=settings&sync=error&message=${encodeURIComponent(msg)}`,
+						Location: `/?view=sync&sync=error&message=${encodeURIComponent(msg)}`,
 						'Cache-Control': 'no-store',
 					})
 					res.end()
@@ -1029,6 +1050,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				const seriesId = url.searchParams.get('series') ?? undefined
 				const rawStatus = url.searchParams.get('status') ?? undefined
 				const rawScene = url.searchParams.get('scene') ?? undefined
+				const rawSyncStatus = url.searchParams.get('syncStatus') ?? undefined
 				const rawLimit = url.searchParams.get('limit')
 				const rawOffset = url.searchParams.get('offset')
 				const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined
@@ -1039,6 +1061,13 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					seriesId,
 					status: rawStatus as MeetingStatus | undefined,
 					scene: rawScene as MeetingScene | undefined,
+					syncStatus: rawSyncStatus as
+						| 'synced'
+						| 'unsynced'
+						| 'pending'
+						| 'local'
+						| 'live'
+						| undefined,
 					limit: Number.isFinite(limit) ? limit : undefined,
 					offset: Number.isFinite(offset) ? offset : undefined,
 				})

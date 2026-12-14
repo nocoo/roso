@@ -179,11 +179,21 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		expect(tagRowHeights.length).toBeGreaterThanOrEqual(4)
 		expect(Math.max(...tagRowHeights) - Math.min(...tagRowHeights)).toBeLessThanOrEqual(0.5)
 
-		// Return to Meetings library and test single meeting delete
+		// Return to Meetings library, verify sync status badge + Cloud Sync view, and test single meeting delete
+		await page.getByRole('button', { name: '会议库' }).click()
+		await expect(page.getByTestId('meeting-sync-badge').first()).toContainText('未同步')
+
+		await page.getByRole('button', { name: '云端同步', exact: true }).click()
+		await expect(page.getByTestId('cloud-sync-view')).toBeVisible()
+		await expect(page.getByTestId('sync-kpi-strip')).toBeVisible()
+		await expect(page.getByTestId('sync-local-meeting-row')).toHaveCount(3)
+		await expect(page.getByTestId('sync-page-login-btn')).toBeVisible()
+
 		await page.getByRole('button', { name: '会议库' }).click()
 		await page.getByRole('button', { name: /待单删会议 Alpha/ }).click()
 		await page.getByRole('button', { name: '删除', exact: true }).click()
 		await expect(page.getByText('删除「待单删会议 Alpha」？')).toBeVisible()
+		await expect(page.getByText(/云端副本也会一并永久删除且不可取消/)).toBeVisible()
 		await page.getByRole('button', { name: '确认删除' }).click()
 		await expect(page.getByText('已删除会议「待单删会议 Alpha」')).toBeVisible()
 		await expect(page.getByText('待单删会议 Alpha')).toBeHidden()

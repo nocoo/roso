@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { PluginRunRecord, TranscriptTurn, UserAnnotation } from '../shared/types.ts'
 
-export const VAULT_SCHEMA_VERSION = 3
+export const VAULT_SCHEMA_VERSION = 4
 
 export function configureSqlitePragmas(db: DatabaseSync): void {
 	db.exec(`
@@ -58,6 +58,8 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 			overview TEXT NOT NULL DEFAULT '',
 			decisions_json TEXT NOT NULL DEFAULT '[]',
 			translation_json TEXT NOT NULL,
+			source_device_id TEXT NOT NULL DEFAULT '',
+			source_device_name TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		);
@@ -195,6 +197,18 @@ export function createVaultSyncTables(db: DatabaseSync): void {
 		CREATE INDEX IF NOT EXISTS idx_sync_blobs_sha
 			ON sync_blobs (sha256);
 	`)
+}
+
+export function ensureMeetingsSourceDeviceColumns(db: DatabaseSync): void {
+	const cols = new Set(
+		(db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>).map((c) => c.name),
+	)
+	if (!cols.has('source_device_id')) {
+		db.exec("ALTER TABLE meetings ADD COLUMN source_device_id TEXT NOT NULL DEFAULT ''")
+	}
+	if (!cols.has('source_device_name')) {
+		db.exec("ALTER TABLE meetings ADD COLUMN source_device_name TEXT NOT NULL DEFAULT ''")
+	}
 }
 
 function hasLegacyMeetingsTable(db: DatabaseSync): boolean {
@@ -497,10 +511,12 @@ export function initializeVaultDatabase(db: DatabaseSync): void {
 	const version = getUserVersion(db)
 	if (version >= VAULT_SCHEMA_VERSION) {
 		createVaultSchemaV2(db)
+		ensureMeetingsSourceDeviceColumns(db)
 		return
 	}
-	if (version === 2) {
+	if (version === 2 || version === 3) {
 		createVaultSyncTables(db)
+		ensureMeetingsSourceDeviceColumns(db)
 		db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
 		return
 	}

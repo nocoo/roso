@@ -133,6 +133,7 @@ export function SettingsView({
 	onLogoutCloudSync,
 	onListCloudSyncDevices,
 	onRevokeCloudSyncDevice,
+	onOpenCloudSyncView,
 	notify,
 }: {
 	settings: PublicAppSettings | null
@@ -165,6 +166,7 @@ export function SettingsView({
 	onLogoutCloudSync?: (revokeRemote?: boolean) => Promise<CloudSyncStatus>
 	onListCloudSyncDevices?: () => Promise<CloudSyncDevice[]>
 	onRevokeCloudSyncDevice?: (deviceId: string) => Promise<CloudSyncDevice[]>
+	onOpenCloudSyncView?: () => void
 	notify: (text: string) => void
 }) {
 	const { locale, setLocale, t } = useI18n()
@@ -613,6 +615,15 @@ export function SettingsView({
 														) : null}
 													</div>
 													<div className="flex flex-wrap items-center gap-basalt-space-sm">
+														{onOpenCloudSyncView ? (
+															<Button
+																variant="outline"
+																onClick={onOpenCloudSyncView}
+																className="shrink-0 whitespace-nowrap"
+															>
+																{t('同步详情与内容', 'View Synced Content')}
+															</Button>
+														) : null}
 														<Button
 															variant="outline"
 															loading={syncingNow}
@@ -817,14 +828,25 @@ export function SettingsView({
 															)}
 														</Text>
 													</div>
-													<Button
-														icon={<LogIn />}
-														data-testid="cloud-sync-login-btn"
-														className="shrink-0 whitespace-nowrap"
-														onClick={() => onStartCloudSyncLogin?.(cloudSyncEndpoint)}
-													>
-														{t('登录 Cloudflare 自动同步', 'Sign in with Cloudflare')}
-													</Button>
+													<div className="flex flex-wrap items-center gap-basalt-space-sm">
+														{onOpenCloudSyncView ? (
+															<Button
+																variant="outline"
+																onClick={onOpenCloudSyncView}
+																className="shrink-0 whitespace-nowrap"
+															>
+																{t('查看同步状态', 'Open Sync Status')}
+															</Button>
+														) : null}
+														<Button
+															icon={<LogIn />}
+															data-testid="cloud-sync-login-btn"
+															className="shrink-0 whitespace-nowrap"
+															onClick={() => onStartCloudSyncLogin?.(cloudSyncEndpoint)}
+														>
+															{t('登录 Cloudflare 自动同步', 'Sign in with Cloudflare')}
+														</Button>
+													</div>
 												</div>
 
 												<Separator />

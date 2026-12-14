@@ -62,12 +62,20 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(formatDurationClock(65), '01:05')
 		assert.equal(formatDurationClock(3665), '1:01:05')
 
-		const m1 = { ...makeSampleDetail('m1'), seriesId: 'ser-1', tagIds: ['tag-1'] }
+		const m1 = {
+			...makeSampleDetail('m1'),
+			seriesId: 'ser-1',
+			tagIds: ['tag-1'],
+			syncStatus: 'synced' as const,
+			sourceDeviceName: 'MacBook-A',
+		}
 		const m2 = {
 			...makeSampleDetail('m2'),
 			title: '儿科复诊',
 			scene: '医疗问诊' as const,
 			tagIds: ['tag-2'],
+			syncStatus: 'local' as const,
+			sourceDeviceName: 'MacBook-B',
 		}
 
 		assert.equal(filterMeetingsForView([m1, m2]).length, 2)
@@ -75,6 +83,8 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(filterMeetingsForView([m1, m2], { tagId: 'tag-2' })[0]?.id, 'm2')
 		assert.equal(filterMeetingsForView([m1, m2], { seriesId: 'ser-1' })[0]?.id, 'm1')
 		assert.equal(filterMeetingsForView([m1, m2], { query: '儿科' })[0]?.id, 'm2')
+		assert.equal(filterMeetingsForView([m1, m2], { syncFilter: 'synced' })[0]?.id, 'm1')
+		assert.equal(filterMeetingsForView([m1, m2], { syncFilter: 'unsynced' })[0]?.id, 'm2')
 
 		let s = createInitialSessionState()
 		s = reduceLiveWsEvent(s, {

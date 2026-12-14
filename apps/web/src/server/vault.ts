@@ -4,11 +4,15 @@ import { join } from 'node:path'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import type {
 	AudioTrack,
+	LocalSyncBlobItem,
+	LocalSyncInventory,
+	LocalSyncMeetingItem,
 	MeetingDetail,
 	MeetingScene,
 	MeetingSeries,
 	MeetingStatus,
 	MeetingSummary,
+	MeetingSyncStatus,
 	PluginRunRecord,
 	PostMeetingNotes,
 	RecordingMode,
@@ -63,6 +67,7 @@ export interface ListMeetingsOptions {
 	seriesId?: string | null
 	status?: MeetingStatus | null
 	scene?: MeetingScene | null
+	syncStatus?: MeetingSyncStatus | 'unsynced' | null
 	limit?: number
 	offset?: number
 }
@@ -294,14 +299,29 @@ function extractNotesTextLines(notes: Partial<PostMeetingNotes> | undefined): st
 	return lines.filter(Boolean)
 }
 
+function computeMeetingSyncStatus(
+	status: MeetingStatus,
+	cloudVersion: number,
+	dirty: number | null,
+): MeetingSyncStatus {
+	if (status === 'live' || status === 'paused') return 'live'
+	if (cloudVersion > 0) return dirty === 0 ? 'synced' : 'pending'
+	return 'local'
+}
+
 export class WorkspaceVault {
 	readonly rootDir: string
 	private readonly db: DatabaseSync
 	private txDepth = 0
+	private localDevice: { id: string; name: string }
 	private readonly mutationListeners = new Set<(event: VaultSyncMutationEvent) => void>()
 
-	constructor(rootDir: string) {
+	constructor(rootDir: string, options?: { localDevice?: { id: string; name: string } }) {
 		this.rootDir = rootDir
+		this.localDevice = {
+			id: options?.localDevice?.id ?? '',
+			name: options?.localDevice?.name ?? '',
+		}
 		mkdirSync(join(rootDir, '.roso'), { recursive: true })
 		mkdirSync(join(rootDir, 'meetings'), { recursive: true })
 		mkdirSync(join(rootDir, 'profiles'), { recursive: true })
@@ -315,6 +335,22 @@ export class WorkspaceVault {
 
 		this.db = new DatabaseSync(join(rootDir, '.roso', 'roso.sqlite'))
 		initializeVaultDatabase(this.db)
+	}
+
+	setLocalDevice(device: { id: string; name: string }): void {
+		this.localDevice = { id: device.id, name: device.name }
+	}
+
+	ensureMeetingSourceDevice(meetingId: string, deviceId: string, deviceName: string): void {
+		if (!deviceId && !deviceName) return
+		this.db
+			.prepare(
+				`UPDATE meetings
+				 SET source_device_id = CASE WHEN source_device_id = '' THEN ? ELSE source_device_id END,
+					 source_device_name = CASE WHEN source_device_name = '' THEN ? ELSE source_device_name END
+				 WHERE id = ?`,
+			)
+			.run(deviceId, deviceName, meetingId)
 	}
 
 	private transaction<T>(fn: () => T): T {
@@ -575,7 +611,7 @@ export class WorkspaceVault {
 		const res = this.db.prepare('DELETE FROM tags WHERE id = ?').run(tagId)
 		const deleted = Number(res.changes) > 0
 		if (deleted) {
-			this.markSyncDirty('tag', tagId, 'delete')
+			this.markSyncDirty('tag', tagId, 'delete', true)
 		}
 		return deleted
 	}
@@ -746,6 +782,9 @@ export class WorkspaceVault {
 			overview: '',
 			decisions: [],
 			translation,
+			...(this.localDevice.id ? { sourceDeviceId: this.localDevice.id } : {}),
+			...(this.localDevice.name ? { sourceDeviceName: this.localDevice.name } : {}),
+			syncStatus: 'local',
 			createdAt: iso,
 			updatedAt: iso,
 		}
@@ -775,8 +814,9 @@ export class WorkspaceVault {
 					`INSERT INTO meetings (
 						id, title, scene, status, mode, languages, dir_name, parent_meeting_id,
 						series_id, agenda, description, duration_sec, turn_count, artifact_count,
-						snippet, overview, decisions_json, translation_json, created_at, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+						snippet, overview, decisions_json, translation_json, source_device_id, source_device_name,
+						created_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				)
 				.run(
 					id,
@@ -797,6 +837,8 @@ export class WorkspaceVault {
 					'',
 					'[]',
 					JSON.stringify(translation),
+					this.localDevice.id,
+					this.localDevice.name,
 					iso,
 					iso,
 				)
@@ -829,11 +871,28 @@ export class WorkspaceVault {
 		const parentTitle = typeof row.parent_title === 'string' ? row.parent_title : undefined
 		const seriesId = typeof row.series_id === 'string' ? row.series_id : undefined
 		const seriesName = typeof row.series_name === 'string' ? row.series_name : undefined
+		const status = String(row.status) as MeetingStatus
+		const cloudVersion = Number(row.sync_cloud_version ?? 0)
+		const dirty =
+			row.sync_dirty === null || row.sync_dirty === undefined ? null : Number(row.sync_dirty)
+		const syncStatus = computeMeetingSyncStatus(status, cloudVersion, dirty)
+		const sourceDeviceId =
+			typeof row.source_device_id === 'string' && row.source_device_id
+				? row.source_device_id
+				: undefined
+		const sourceDeviceName =
+			typeof row.source_device_name === 'string' && row.source_device_name
+				? row.source_device_name
+				: undefined
+		const syncedAt =
+			cloudVersion > 0 && typeof row.sync_updated_at === 'string' && row.sync_updated_at
+				? row.sync_updated_at
+				: undefined
 		return {
 			id: String(row.id),
 			title: String(row.title),
 			scene: String(row.scene) as MeetingScene,
-			status: String(row.status) as MeetingStatus,
+			status,
 			mode: String(row.mode) as RecordingMode,
 			languages: String(row.languages),
 			dirName: String(row.dir_name),
@@ -850,6 +909,11 @@ export class WorkspaceVault {
 			overview: String(row.overview),
 			decisions: JSON.parse(String(row.decisions_json)) as string[],
 			translation: JSON.parse(String(row.translation_json)) as TranslationSettings,
+			...(sourceDeviceId ? { sourceDeviceId } : {}),
+			...(sourceDeviceName ? { sourceDeviceName } : {}),
+			syncStatus,
+			...(cloudVersion > 0 ? { syncVersion: cloudVersion } : {}),
+			...(syncedAt ? { syncedAt } : {}),
 			createdAt: String(row.created_at),
 			updatedAt: String(row.updated_at),
 		}
@@ -876,6 +940,23 @@ export class WorkspaceVault {
 				'EXISTS (SELECT 1 FROM meeting_tags mt WHERE mt.meeting_id = m.id AND mt.tag_id = ?)',
 			)
 			params.push(options.tagId)
+		}
+		if (options?.syncStatus === 'synced') {
+			where.push(
+				"m.status NOT IN ('live', 'paused') AND COALESCE(se.cloud_version, 0) > 0 AND COALESCE(se.dirty, 1) = 0",
+			)
+		} else if (options?.syncStatus === 'unsynced') {
+			where.push(
+				"m.status NOT IN ('live', 'paused') AND (COALESCE(se.cloud_version, 0) = 0 OR COALESCE(se.dirty, 1) != 0)",
+			)
+		} else if (options?.syncStatus === 'pending') {
+			where.push(
+				"m.status NOT IN ('live', 'paused') AND COALESCE(se.cloud_version, 0) > 0 AND COALESCE(se.dirty, 1) != 0",
+			)
+		} else if (options?.syncStatus === 'local') {
+			where.push("m.status NOT IN ('live', 'paused') AND COALESCE(se.cloud_version, 0) = 0")
+		} else if (options?.syncStatus === 'live') {
+			where.push("m.status IN ('live', 'paused')")
 		}
 
 		const q = options?.query?.trim()
@@ -922,8 +1003,10 @@ export class WorkspaceVault {
 		}
 
 		const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+		const syncJoin =
+			"LEFT JOIN sync_entities se ON se.entity_type = 'meeting' AND se.entity_id = m.id AND se.deleted_at IS NULL"
 		const totalRow = this.db
-			.prepare(`SELECT COUNT(*) AS c FROM meetings m ${whereSql}`)
+			.prepare(`SELECT COUNT(*) AS c FROM meetings m ${syncJoin} ${whereSql}`)
 			.get(...params) as { c: number }
 		const total = Number(totalRow.c)
 
@@ -945,10 +1028,13 @@ export class WorkspaceVault {
 					m.series_id, s.name AS series_name,
 					m.agenda, m.description, m.duration_sec, m.artifact_count,
 					m.snippet, m.overview, m.decisions_json, m.translation_json,
+					m.source_device_id, m.source_device_name,
+					se.cloud_version AS sync_cloud_version, se.dirty AS sync_dirty, se.updated_at AS sync_updated_at,
 					m.created_at, m.updated_at
 				 FROM meetings m
 				 LEFT JOIN meetings p ON p.id = m.parent_meeting_id
 				 LEFT JOIN meeting_series s ON s.id = m.series_id
+				 ${syncJoin}
 				 ${whereSql}
 				 ORDER BY m.created_at DESC
 				 ${limitSql}`,
@@ -1166,10 +1252,13 @@ export class WorkspaceVault {
 					m.series_id, s.name AS series_name,
 					m.agenda, m.description, m.duration_sec, m.artifact_count,
 					m.snippet, m.overview, m.decisions_json, m.translation_json,
+					m.source_device_id, m.source_device_name,
+					se.cloud_version AS sync_cloud_version, se.dirty AS sync_dirty, se.updated_at AS sync_updated_at,
 					m.created_at, m.updated_at
 				 FROM meetings m
 				 LEFT JOIN meetings p ON p.id = m.parent_meeting_id
 				 LEFT JOIN meeting_series s ON s.id = m.series_id
+				 LEFT JOIN sync_entities se ON se.entity_type = 'meeting' AND se.entity_id = m.id AND se.deleted_at IS NULL
 				 WHERE m.id IN (${placeholders})`,
 			)
 			.all(...candidateIds) as Array<Record<string, unknown>>
@@ -1206,11 +1295,14 @@ export class WorkspaceVault {
 					m.series_id, s.name AS series_name,
 					m.agenda, m.description, m.duration_sec, m.artifact_count,
 					m.snippet, m.overview, m.decisions_json, m.translation_json,
+					m.source_device_id, m.source_device_name,
+					se.cloud_version AS sync_cloud_version, se.dirty AS sync_dirty, se.updated_at AS sync_updated_at,
 					m.created_at, m.updated_at,
 					d.workspace_json, d.notes_json, d.roso_progress_json
 				 FROM meetings m
 				 LEFT JOIN meetings p ON p.id = m.parent_meeting_id
 				 LEFT JOIN meeting_series s ON s.id = m.series_id
+				 LEFT JOIN sync_entities se ON se.entity_type = 'meeting' AND se.entity_id = m.id AND se.deleted_at IS NULL
 				 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
 				 WHERE m.id = ?`,
 			)
@@ -1408,10 +1500,13 @@ export class WorkspaceVault {
 					m.series_id, s.name AS series_name,
 					m.agenda, m.description, m.duration_sec, m.artifact_count,
 					m.snippet, m.overview, m.decisions_json, m.translation_json,
+					m.source_device_id, m.source_device_name,
+					se.cloud_version AS sync_cloud_version, se.dirty AS sync_dirty, se.updated_at AS sync_updated_at,
 					m.created_at, m.updated_at
 				 FROM meetings m
 				 LEFT JOIN meetings p ON p.id = m.parent_meeting_id
 				 LEFT JOIN meeting_series s ON s.id = m.series_id
+				 LEFT JOIN sync_entities se ON se.entity_type = 'meeting' AND se.entity_id = m.id AND se.deleted_at IS NULL
 				 WHERE m.id = ?`,
 			)
 			.get(id) as Record<string, unknown> | undefined
@@ -2361,8 +2456,9 @@ export class WorkspaceVault {
 					`INSERT INTO meetings (
 						id, title, scene, status, mode, languages, dir_name, parent_meeting_id,
 						series_id, agenda, description, duration_sec, turn_count, artifact_count,
-						snippet, overview, decisions_json, translation_json, created_at, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+						snippet, overview, decisions_json, translation_json, source_device_id, source_device_name,
+						created_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 					ON CONFLICT(id) DO UPDATE SET
 						title = excluded.title,
 						scene = excluded.scene,
@@ -2380,6 +2476,8 @@ export class WorkspaceVault {
 						overview = excluded.overview,
 						decisions_json = excluded.decisions_json,
 						translation_json = excluded.translation_json,
+						source_device_id = CASE WHEN excluded.source_device_id != '' THEN excluded.source_device_id ELSE meetings.source_device_id END,
+						source_device_name = CASE WHEN excluded.source_device_name != '' THEN excluded.source_device_name ELSE meetings.source_device_name END,
 						updated_at = excluded.updated_at`,
 				)
 				.run(
@@ -2401,6 +2499,8 @@ export class WorkspaceVault {
 					m.overview,
 					JSON.stringify(m.decisions ?? []),
 					JSON.stringify(m.translation),
+					m.sourceDeviceId ?? '',
+					m.sourceDeviceName ?? '',
 					m.createdAt,
 					m.updatedAt,
 				)
@@ -2581,6 +2681,132 @@ export class WorkspaceVault {
 			return true
 		}
 		return false
+	}
+
+	listLocalSyncInventory(): LocalSyncInventory {
+		const meetingRows = this.db
+			.prepare(
+				`SELECT
+					m.id, m.title, m.scene, m.status, m.duration_sec,
+					m.source_device_id, m.source_device_name,
+					m.created_at, m.updated_at,
+					se.cloud_version AS sync_cloud_version,
+					se.dirty AS sync_dirty,
+					se.updated_at AS sync_updated_at
+				 FROM meetings m
+				 LEFT JOIN sync_entities se
+				   ON se.entity_type = 'meeting' AND se.entity_id = m.id AND se.deleted_at IS NULL
+				 ORDER BY m.created_at DESC`,
+			)
+			.all() as Array<Record<string, unknown>>
+
+		const blobRows = this.db
+			.prepare(
+				`SELECT meeting_id, kind, slot, sha256, mime_type, size_bytes, codec, uploaded, local_rel_path, updated_at
+				 FROM sync_blobs
+				 ORDER BY kind ASC, slot ASC`,
+			)
+			.all() as Array<Record<string, unknown>>
+
+		const blobsByMeeting = new Map<string, LocalSyncBlobItem[]>()
+		let audioBlobs = 0
+		let artifactBlobs = 0
+		let totalBlobBytes = 0
+		for (const row of blobRows) {
+			const item: LocalSyncBlobItem = {
+				kind: String(row.kind) as 'audio' | 'artifact',
+				slot: String(row.slot),
+				sha256: String(row.sha256),
+				mimeType: String(row.mime_type),
+				sizeBytes: Number(row.size_bytes),
+				codec: String(row.codec ?? ''),
+				uploaded: Number(row.uploaded) !== 0,
+				localRelPath: String(row.local_rel_path ?? ''),
+				updatedAt: String(row.updated_at),
+			}
+			const mid = String(row.meeting_id)
+			const list = blobsByMeeting.get(mid)
+			if (list) list.push(item)
+			else blobsByMeeting.set(mid, [item])
+			if (item.kind === 'audio') audioBlobs += 1
+			else artifactBlobs += 1
+			totalBlobBytes += item.sizeBytes
+		}
+
+		let syncedMeetings = 0
+		let pendingMeetings = 0
+		let localMeetings = 0
+		let liveMeetings = 0
+
+		const meetings: LocalSyncMeetingItem[] = meetingRows.map((row) => {
+			const id = String(row.id)
+			const status = String(row.status) as MeetingStatus
+			const cloudVersion = Number(row.sync_cloud_version ?? 0)
+			const dirty =
+				row.sync_dirty === null || row.sync_dirty === undefined ? null : Number(row.sync_dirty)
+			const syncStatus = computeMeetingSyncStatus(status, cloudVersion, dirty)
+			if (syncStatus === 'synced') syncedMeetings += 1
+			else if (syncStatus === 'pending') pendingMeetings += 1
+			else if (syncStatus === 'live') liveMeetings += 1
+			else localMeetings += 1
+
+			const blobs = blobsByMeeting.get(id) ?? []
+			let audioUploadedCount = 0
+			let artifactUploadedCount = 0
+			let blobBytes = 0
+			for (const b of blobs) {
+				blobBytes += b.sizeBytes
+				if (b.uploaded) {
+					if (b.kind === 'audio') audioUploadedCount += 1
+					else artifactUploadedCount += 1
+				}
+			}
+
+			return {
+				id,
+				title: String(row.title),
+				scene: String(row.scene) as MeetingScene,
+				status,
+				durationSec: Number(row.duration_sec),
+				createdAt: String(row.created_at),
+				updatedAt: String(row.updated_at),
+				sourceDeviceId: String(row.source_device_id ?? ''),
+				sourceDeviceName: String(row.source_device_name ?? ''),
+				syncStatus,
+				cloudVersion,
+				syncedAt:
+					cloudVersion > 0 && typeof row.sync_updated_at === 'string' ? row.sync_updated_at : null,
+				blobCount: blobs.length,
+				audioUploadedCount,
+				artifactUploadedCount,
+				blobBytes,
+				blobs,
+			}
+		})
+
+		const tagCount = Number(
+			(this.db.prepare('SELECT COUNT(*) AS c FROM tags').get() as { c: number }).c ?? 0,
+		)
+		const seriesCount = Number(
+			(this.db.prepare('SELECT COUNT(*) AS c FROM meeting_series').get() as { c: number }).c ?? 0,
+		)
+
+		return {
+			counts: {
+				totalMeetings: meetings.length,
+				syncedMeetings,
+				pendingMeetings,
+				localMeetings,
+				liveMeetings,
+				tags: tagCount,
+				series: seriesCount,
+				glossaryTerms: this.getGlossary().length,
+				audioBlobs,
+				artifactBlobs,
+				totalBlobBytes,
+			},
+			meetings,
+		}
 	}
 
 	close(): void {

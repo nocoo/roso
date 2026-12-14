@@ -119,7 +119,7 @@ async function authenticateBearer(
 	request: Request,
 	env: SyncWorkerEnv,
 	nowSec: number,
-): Promise<AccessTokenPayload | null> {
+): Promise<(AccessTokenPayload & { deviceName: string }) | null> {
 	const auth = request.headers.get('authorization') ?? ''
 	if (!auth.startsWith('Bearer ')) return null
 	const token = auth.slice('Bearer '.length).trim()
@@ -127,12 +127,12 @@ async function authenticateBearer(
 	const payload = await verifyHs256Jwt(token, env.JWT_SIGNING_SECRET, nowSec)
 	if (!payload) return null
 	const device = await env.DB.prepare(
-		'SELECT id, revoked_at FROM devices WHERE id = ? AND user_id = ?',
+		'SELECT id, name, revoked_at FROM devices WHERE id = ? AND user_id = ?',
 	)
 		.bind(payload.did, payload.sub)
-		.first<{ id: string; revoked_at: string | null }>()
+		.first<{ id: string; name: string; revoked_at: string | null }>()
 	if (!device || device.revoked_at) return null
-	return payload
+	return { ...payload, deviceName: device.name || 'Mac' }
 }
 
 async function defaultVerifyAccess(
@@ -408,6 +408,151 @@ export async function handleSyncRequest(
 			.bind(nowIso, targetId, userId)
 			.run()
 		return jsonResponse({ ok: true, deviceId: targetId })
+	}
+
+	if (method === 'GET' && path === '/v1/sync/overview') {
+		const userRow = await env.DB.prepare('SELECT id, email, next_sync_seq FROM users WHERE id = ?')
+			.bind(userId)
+			.first<{ id: string; email: string; next_sync_seq: number }>()
+		const { results: meetingRows } = await env.DB.prepare(
+			`SELECT id, version, title, scene, status, dir_name, content_sha256, meta_json,
+				source_device_id, source_device_name, updated_at
+			 FROM meetings
+			 WHERE user_id = ? AND deleted_at IS NULL
+			 ORDER BY updated_at DESC`,
+		)
+			.bind(userId)
+			.all<{
+				id: string
+				version: number
+				title: string
+				scene: string
+				status: string
+				dir_name: string
+				content_sha256: string
+				meta_json: string
+				source_device_id: string
+				source_device_name: string
+				updated_at: string
+			}>()
+		const { results: blobRows } = await env.DB.prepare(
+			`SELECT meeting_id, kind, mime_type, size_bytes, source_device_id, source_device_name, created_at
+			 FROM blobs WHERE user_id = ?`,
+		)
+			.bind(userId)
+			.all<{
+				meeting_id: string | null
+				kind: string
+				mime_type: string
+				size_bytes: number
+				source_device_id: string
+				source_device_name: string
+				created_at: string
+			}>()
+		const blobsByMeeting = new Map<
+			string,
+			{ count: number; bytes: number; audioCount: number; artifactCount: number }
+		>()
+		let totalBlobBytes = 0
+		for (const b of blobRows) {
+			const sz = Number(b.size_bytes ?? 0)
+			totalBlobBytes += sz
+			if (b.meeting_id) {
+				const cur = blobsByMeeting.get(b.meeting_id) ?? {
+					count: 0,
+					bytes: 0,
+					audioCount: 0,
+					artifactCount: 0,
+				}
+				cur.count += 1
+				cur.bytes += sz
+				if (b.kind === 'audio') cur.audioCount += 1
+				else cur.artifactCount += 1
+				blobsByMeeting.set(b.meeting_id, cur)
+			}
+		}
+
+		const tagCountRow = await env.DB.prepare(
+			'SELECT COUNT(*) AS c FROM tags WHERE user_id = ? AND deleted_at IS NULL',
+		)
+			.bind(userId)
+			.first<{ c: number }>()
+		const seriesCountRow = await env.DB.prepare(
+			'SELECT COUNT(*) AS c FROM meeting_series WHERE user_id = ? AND deleted_at IS NULL',
+		)
+			.bind(userId)
+			.first<{ c: number }>()
+		const glossaryRow = await env.DB.prepare(
+			'SELECT terms_json FROM glossary_state WHERE user_id = ?',
+		)
+			.bind(userId)
+			.first<{ terms_json: string }>()
+		const glossaryTerms = glossaryRow ? (JSON.parse(glossaryRow.terms_json) as string[]) : []
+
+		const { results: deviceRows } = await env.DB.prepare(
+			`SELECT id, name, platform, created_at, last_seen_at, revoked_at
+			 FROM devices WHERE user_id = ? ORDER BY last_seen_at DESC`,
+		)
+			.bind(userId)
+			.all<{
+				id: string
+				name: string
+				platform: string
+				created_at: string
+				last_seen_at: string
+				revoked_at: string | null
+			}>()
+
+		return jsonResponse({
+			user: {
+				id: userRow?.id ?? userId,
+				email: userRow?.email ?? session.email,
+				latestSeq: Number(userRow?.next_sync_seq ?? 0),
+			},
+			counts: {
+				meetings: meetingRows.length,
+				tags: Number(tagCountRow?.c ?? 0),
+				series: Number(seriesCountRow?.c ?? 0),
+				glossaryTerms: glossaryTerms.length,
+				blobs: blobRows.length,
+				totalBlobBytes,
+			},
+			meetings: meetingRows.map((m) => {
+				const meta = JSON.parse(m.meta_json || '{}') as Partial<SyncMeetingMeta>
+				const blobStats = blobsByMeeting.get(m.id) ?? {
+					count: 0,
+					bytes: 0,
+					audioCount: 0,
+					artifactCount: 0,
+				}
+				return {
+					id: m.id,
+					title: m.title,
+					scene: m.scene,
+					status: m.status,
+					dirName: m.dir_name,
+					version: Number(m.version),
+					durationSec: Number(meta.durationSec ?? 0),
+					createdAt: meta.createdAt ?? m.updated_at,
+					updatedAt: m.updated_at,
+					sourceDeviceId: m.source_device_id || meta.sourceDeviceId || '',
+					sourceDeviceName: m.source_device_name || meta.sourceDeviceName || '',
+					blobCount: blobStats.count,
+					blobBytes: blobStats.bytes,
+					audioCount: blobStats.audioCount,
+					artifactCount: blobStats.artifactCount,
+				}
+			}),
+			devices: deviceRows.map((d) => ({
+				id: d.id,
+				name: d.name,
+				platform: d.platform,
+				createdAt: d.created_at,
+				lastSeenAt: d.last_seen_at,
+				revokedAt: d.revoked_at,
+				current: d.id === session.did,
+			})),
+		})
 	}
 
 	if (method === 'GET' && path === '/v1/sync/changes') {
@@ -796,7 +941,7 @@ export async function handleSyncRequest(
 
 			if (m.entityType === 'meeting') {
 				const existing = await env.DB.prepare(
-					`SELECT id, version, bundle_key, content_sha256, meta_json, deleted_at
+					`SELECT id, version, bundle_key, content_sha256, meta_json, source_device_id, source_device_name, deleted_at
 					 FROM meetings WHERE user_id = ? AND id = ?`,
 				)
 					.bind(userId, m.entityId)
@@ -806,6 +951,8 @@ export async function handleSyncRequest(
 						bundle_key: string
 						content_sha256: string
 						meta_json: string
+						source_device_id: string
+						source_device_name: string
 						deleted_at: string | null
 					}>()
 
@@ -823,9 +970,38 @@ export async function handleSyncRequest(
 						})
 						continue
 					}
+					const { results: blobKeys } = await env.DB.prepare(
+						'SELECT r2_key FROM blobs WHERE user_id = ? AND meeting_id = ?',
+					)
+						.bind(userId, m.entityId)
+						.all<{ r2_key: string }>()
+					const keysToPurge = new Set<string>(blobKeys.map((b) => b.r2_key))
+					if (existing.bundle_key) keysToPurge.add(existing.bundle_key)
+					if (typeof env.BUCKET.list === 'function') {
+						try {
+							const listed = await env.BUCKET.list({
+								prefix: `users/${userId}/meetings/${m.entityId}/`,
+								limit: 500,
+							})
+							for (const obj of listed.objects) keysToPurge.add(obj.key)
+						} catch {
+							// Fallback to active bundle_key only
+						}
+					}
+					if (keysToPurge.size > 0) {
+						try {
+							await env.BUCKET.delete([...keysToPurge])
+						} catch {
+							// Best-effort R2 purge; tombstone still commits cleanly
+						}
+					}
+					await env.DB.prepare('DELETE FROM blobs WHERE user_id = ? AND meeting_id = ?')
+						.bind(userId, m.entityId)
+						.run()
+
 					const nextVer = Number(existing.version) + 1
 					await env.DB.prepare(
-						'UPDATE meetings SET deleted_at = ?, updated_at = ?, version = ? WHERE user_id = ? AND id = ?',
+						"UPDATE meetings SET deleted_at = ?, bundle_key = '', content_sha256 = '', updated_at = ?, version = ? WHERE user_id = ? AND id = ?",
 					)
 						.bind(nowIso, nowIso, nextVer, userId, m.entityId)
 						.run()
@@ -903,6 +1079,16 @@ export async function handleSyncRequest(
 				}
 
 				const nextVer = existing ? Number(existing.version) + 1 : 1
+				const sourceDeviceId = (
+					existing?.source_device_id ||
+					m.meta.sourceDeviceId ||
+					session.did
+				).slice(0, 120)
+				const sourceDeviceName = (
+					existing?.source_device_name ||
+					m.meta.sourceDeviceName ||
+					session.deviceName
+				).slice(0, 100)
 				const meta: SyncMeetingMeta = {
 					id: m.entityId,
 					title: String(m.meta.title ?? '').slice(0, 200),
@@ -912,14 +1098,16 @@ export async function handleSyncRequest(
 					createdAt: String(m.meta.createdAt || nowIso),
 					updatedAt: String(m.meta.updatedAt || nowIso),
 					durationSec: Number(m.meta.durationSec ?? 0) || 0,
+					sourceDeviceId,
+					sourceDeviceName,
 					...(Array.isArray(m.meta.blobs) ? { blobs: m.meta.blobs } : {}),
 				}
 
 				await env.DB.prepare(
 					`INSERT INTO meetings (
 						user_id, id, version, title, scene, status, dir_name,
-						bundle_key, content_sha256, meta_json, updated_at, deleted_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+						bundle_key, content_sha256, meta_json, source_device_id, source_device_name, updated_at, deleted_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
 					ON CONFLICT(user_id, id) DO UPDATE SET
 						version = excluded.version,
 						title = excluded.title,
@@ -929,6 +1117,8 @@ export async function handleSyncRequest(
 						bundle_key = excluded.bundle_key,
 						content_sha256 = excluded.content_sha256,
 						meta_json = excluded.meta_json,
+						source_device_id = CASE WHEN meetings.source_device_id != '' THEN meetings.source_device_id ELSE excluded.source_device_id END,
+						source_device_name = CASE WHEN meetings.source_device_name != '' THEN meetings.source_device_name ELSE excluded.source_device_name END,
 						updated_at = excluded.updated_at,
 						deleted_at = NULL`,
 				)
@@ -943,6 +1133,8 @@ export async function handleSyncRequest(
 						expectedKey,
 						sha,
 						JSON.stringify(meta),
+						sourceDeviceId,
+						sourceDeviceName,
 						nowIso,
 					)
 					.run()
@@ -1028,18 +1220,28 @@ export async function handleSyncRequest(
 	const mpInitMatch = path.match(/^\/v1\/blobs\/([a-f0-9]{64})\/multipart$/)
 	if (method === 'POST' && mpInitMatch?.[1]) {
 		const sha256 = mpInitMatch[1]
-		const body = await readJson<{ mimeType?: string; kind?: string; meetingId?: string }>(request)
+		const body = await readJson<{
+			mimeType?: string
+			kind?: string
+			meetingId?: string
+			sourceDeviceId?: string
+			sourceDeviceName?: string
+		}>(request)
 		const r2Key = `users/${userId}/blobs/${sha256}`
 		const existing = await env.BUCKET.head(r2Key)
 		if (existing) {
 			return jsonResponse({ exists: true, key: r2Key, sizeBytes: existing.size })
 		}
+		const sourceDeviceId = (body?.sourceDeviceId || session.did).slice(0, 120)
+		const sourceDeviceName = (body?.sourceDeviceName || session.deviceName).slice(0, 100)
 		const mp = await env.BUCKET.createMultipartUpload(r2Key, {
 			httpMetadata: { contentType: body?.mimeType || 'application/octet-stream' },
 			customMetadata: {
 				userId,
 				sha256,
 				kind: body?.kind === 'artifact' ? 'artifact' : 'audio',
+				sourceDeviceId,
+				sourceDeviceName,
 				...(body?.meetingId ? { meetingId: body.meetingId } : {}),
 			},
 		})
@@ -1070,6 +1272,8 @@ export async function handleSyncRequest(
 			kind?: string
 			mimeType?: string
 			meetingId?: string
+			sourceDeviceId?: string
+			sourceDeviceName?: string
 		}>(request)
 		if (!body?.parts || body.parts.length === 0) {
 			return jsonResponse({ error: 'MISSING_PARTS' }, 400)
@@ -1079,14 +1283,27 @@ export async function handleSyncRequest(
 		const completed = await mp.complete(body.parts)
 		const kind = body.kind === 'artifact' ? 'artifact' : 'audio'
 		const mimeType = body.mimeType || 'application/octet-stream'
+		const sourceDeviceId = (body.sourceDeviceId || session.did).slice(0, 120)
+		const sourceDeviceName = (body.sourceDeviceName || session.deviceName).slice(0, 100)
 		await env.DB.prepare(
-			`INSERT INTO blobs (user_id, sha256, r2_key, kind, mime_type, size_bytes, meeting_id, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			`INSERT INTO blobs (user_id, sha256, r2_key, kind, mime_type, size_bytes, meeting_id, source_device_id, source_device_name, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(user_id, sha256) DO UPDATE SET
 				size_bytes = excluded.size_bytes,
 				mime_type = excluded.mime_type`,
 		)
-			.bind(userId, sha256, r2Key, kind, mimeType, completed.size, body.meetingId ?? null, nowIso)
+			.bind(
+				userId,
+				sha256,
+				r2Key,
+				kind,
+				mimeType,
+				completed.size,
+				body.meetingId ?? null,
+				sourceDeviceId,
+				sourceDeviceName,
+				nowIso,
+			)
 			.run()
 		return jsonResponse({ ok: true, key: r2Key, sizeBytes: completed.size })
 	}
@@ -1115,6 +1332,10 @@ export async function handleSyncRequest(
 				url.searchParams.get('mime') ||
 				'application/octet-stream'
 			const meetingId = url.searchParams.get('meetingId') ?? null
+			const sourceDeviceId = (url.searchParams.get('sourceDeviceId') || session.did).slice(0, 120)
+			const sourceDeviceName = (
+				url.searchParams.get('sourceDeviceName') || session.deviceName
+			).slice(0, 100)
 
 			const existing = await env.BUCKET.head(r2Key)
 			let sizeBytes = existing?.size ?? 0
@@ -1125,6 +1346,8 @@ export async function handleSyncRequest(
 						userId,
 						sha256,
 						kind,
+						sourceDeviceId,
+						sourceDeviceName,
 						...(meetingId ? { meetingId } : {}),
 					},
 				})
@@ -1132,13 +1355,24 @@ export async function handleSyncRequest(
 			}
 
 			await env.DB.prepare(
-				`INSERT INTO blobs (user_id, sha256, r2_key, kind, mime_type, size_bytes, meeting_id, created_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+				`INSERT INTO blobs (user_id, sha256, r2_key, kind, mime_type, size_bytes, meeting_id, source_device_id, source_device_name, created_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				 ON CONFLICT(user_id, sha256) DO UPDATE SET
 					size_bytes = excluded.size_bytes,
 					mime_type = excluded.mime_type`,
 			)
-				.bind(userId, sha256, r2Key, kind, mimeType, sizeBytes, meetingId, nowIso)
+				.bind(
+					userId,
+					sha256,
+					r2Key,
+					kind,
+					mimeType,
+					sizeBytes,
+					meetingId,
+					sourceDeviceId,
+					sourceDeviceName,
+					nowIso,
+				)
 				.run()
 
 			return jsonResponse(

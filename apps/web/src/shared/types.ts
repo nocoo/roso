@@ -66,6 +66,8 @@ export interface MeetingSeries {
 
 export type MeetingStatus = 'pre' | 'live' | 'paused' | 'completed'
 
+export type MeetingSyncStatus = 'synced' | 'pending' | 'local' | 'live'
+
 export type ReasoningEffort = 'low' | 'medium' | 'high'
 
 export interface TranslationSettings {
@@ -313,6 +315,11 @@ export interface MeetingSummary {
 	overview: string
 	decisions: string[]
 	translation: TranslationSettings
+	sourceDeviceId?: string
+	sourceDeviceName?: string
+	syncStatus?: MeetingSyncStatus
+	syncVersion?: number
+	syncedAt?: string
 	createdAt: string
 	updatedAt: string
 }
@@ -399,6 +406,98 @@ export interface CloudSyncDevice {
 	lastSeenAt: string
 	revokedAt: string | null
 	current: boolean
+}
+
+export interface LocalSyncBlobItem {
+	kind: 'audio' | 'artifact'
+	slot: string
+	sha256: string
+	mimeType: string
+	sizeBytes: number
+	codec: string
+	uploaded: boolean
+	localRelPath: string
+	updatedAt: string
+}
+
+export interface LocalSyncMeetingItem {
+	id: string
+	title: string
+	scene: MeetingScene
+	status: MeetingStatus
+	durationSec: number
+	createdAt: string
+	updatedAt: string
+	sourceDeviceId: string
+	sourceDeviceName: string
+	syncStatus: MeetingSyncStatus
+	cloudVersion: number
+	syncedAt: string | null
+	blobCount: number
+	audioUploadedCount: number
+	artifactUploadedCount: number
+	blobBytes: number
+	blobs: LocalSyncBlobItem[]
+}
+
+export interface LocalSyncInventory {
+	counts: {
+		totalMeetings: number
+		syncedMeetings: number
+		pendingMeetings: number
+		localMeetings: number
+		liveMeetings: number
+		tags: number
+		series: number
+		glossaryTerms: number
+		audioBlobs: number
+		artifactBlobs: number
+		totalBlobBytes: number
+	}
+	meetings: LocalSyncMeetingItem[]
+}
+
+export interface RemoteCloudSyncMeeting {
+	id: string
+	title: string
+	scene: string
+	status: string
+	dirName: string
+	version: number
+	durationSec: number
+	createdAt: string
+	updatedAt: string
+	sourceDeviceId: string
+	sourceDeviceName: string
+	blobCount: number
+	blobBytes: number
+	audioCount: number
+	artifactCount: number
+}
+
+export interface RemoteCloudSyncOverview {
+	user: {
+		id: string
+		email: string
+		latestSeq: number
+	}
+	counts: {
+		meetings: number
+		tags: number
+		series: number
+		glossaryTerms: number
+		blobs: number
+		totalBlobBytes: number
+	}
+	meetings: RemoteCloudSyncMeeting[]
+	devices: CloudSyncDevice[]
+}
+
+export interface CloudSyncOverviewPayload {
+	status: CloudSyncStatus
+	local: LocalSyncInventory
+	remote: RemoteCloudSyncOverview | null
+	remoteError: string | null
 }
 
 export interface AudioIntelSettings {

@@ -43,6 +43,7 @@ const COLOR_LABELS_EN: Record<TagColor, string> = {
 interface TagsViewProps {
 	tags: readonly WorkspaceTag[]
 	meetings: readonly MeetingSummary[]
+	cloudSyncConnected?: boolean
 	onCreateTag: (input: { name: string; color?: TagColor }) => Promise<WorkspaceTag>
 	onUpdateTag: (tagId: string, patch: { name?: string; color?: TagColor }) => Promise<WorkspaceTag>
 	onReorderTags: (ids: string[]) => Promise<void>
@@ -54,6 +55,7 @@ interface TagsViewProps {
 export function TagsView({
 	tags,
 	meetings,
+	cloudSyncConnected = false,
 	onCreateTag,
 	onUpdateTag,
 	onReorderTags,
@@ -126,10 +128,17 @@ export function TagsView({
 		<div className="w-full max-w-4xl space-y-basalt-layout-lg">
 			<PageHeader
 				title={t('标签管理', 'Tags')}
-				description={t(
-					`${tags.length} 个共享标签 · 固定排序 · AI 总结时自动从此范围匹配`,
-					`${tags.length} shared tags · Fixed order · AI matches from this catalog`,
-				)}
+				description={
+					cloudSyncConnected
+						? t(
+								`${tags.length} 个共享标签 · 固定排序 · 删除标签将同步移除云端记录（不可仅本地删除）`,
+								`${tags.length} shared tags · Fixed order · Deleting a tag also deletes it in cloud (mandatory)`,
+							)
+						: t(
+								`${tags.length} 个共享标签 · 固定排序 · AI 总结时自动从此范围匹配`,
+								`${tags.length} shared tags · Fixed order · AI matches from this catalog`,
+							)
+				}
 			/>
 
 			<SectionRule
