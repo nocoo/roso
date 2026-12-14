@@ -1,3 +1,4 @@
+import syncPkg from '../package.json' with { type: 'json' }
 import {
 	extractCfAccessToken,
 	isAllowedRedirectUri,
@@ -163,6 +164,7 @@ export async function handleSyncRequest(
 		return jsonResponse({
 			status: 'ok',
 			service: 'roso-sync',
+			version: syncPkg.version,
 			timestamp: nowIso,
 		})
 	}

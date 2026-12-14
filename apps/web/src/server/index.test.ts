@@ -53,8 +53,13 @@ describe('Daemon HTTP & WS contract', () => {
 		// 1. Live & Origin protection
 		const liveRes = await fetch(`${baseUrl}/api/live`)
 		assert.equal(liveRes.status, 200)
-		const liveJson = (await liveRes.json()) as { status: string; service: string }
+		const liveJson = (await liveRes.json()) as {
+			status: string
+			service: string
+			version: string
+		}
 		assert.equal(liveJson.status, 'ok')
+		assert.equal(liveJson.version, '0.2.0')
 
 		const evilRes = await fetch(`${baseUrl}/api/meetings`, {
 			headers: { Origin: 'https://evil.example' },

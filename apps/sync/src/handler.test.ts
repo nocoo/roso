@@ -364,9 +364,14 @@ describe('roso-sync Worker HTTP end-to-end', () => {
 				env,
 			)
 			assert.equal(liveRes.status, 200)
-			const liveJson = (await liveRes.json()) as { status: string; service: string }
+			const liveJson = (await liveRes.json()) as {
+				status: string
+				service: string
+				version: string
+			}
 			assert.equal(liveJson.status, 'ok')
 			assert.equal(liveJson.service, 'roso-sync')
+			assert.equal(liveJson.version, '0.2.0')
 
 			const verifier = randomToken(48)
 			const challenge = await computePkceChallenge(verifier)

@@ -5,6 +5,7 @@ import { basename, extname, join, normalize, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { WebSocket, WebSocketServer } from 'ws'
 import { z } from 'zod'
+import webPkg from '../../package.json' with { type: 'json' }
 import {
 	type AiTelemetryEntry,
 	type AudioTrack,
@@ -674,6 +675,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				sendJson(res, 200, {
 					status: 'ok',
 					service: 'roso-daemon',
+					version: webPkg.version,
 					workspaceDir: vault.rootDir,
 					helper,
 					audioIntel,

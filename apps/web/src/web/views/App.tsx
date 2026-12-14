@@ -53,6 +53,7 @@ import {
 } from '@nocoo/basalt/icons'
 import { useTheme } from '@nocoo/basalt/providers/theme'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import webPkg from '../../../package.json' with { type: 'json' }
 import type {
 	SearchMatchSource,
 	SearchScope,
@@ -569,7 +570,7 @@ export function App() {
 							<SidebarBrand
 								logo={<RosoMark />}
 								name="Rosō"
-								version="v0.1.0"
+								version={`v${webPkg.version}`}
 								action={
 									<SidebarToggle
 										expandLabel={t('展开侧栏', 'Expand sidebar')}
@@ -595,7 +596,7 @@ export function App() {
 				>
 					<Sidebar aria-label={t('移动导航', 'Mobile navigation')} resizable={false}>
 						<SidebarHeader>
-							<SidebarBrand logo={<RosoMark />} name="Rosō" version="v0.1.0" />
+							<SidebarBrand logo={<RosoMark />} name="Rosō" version={`v${webPkg.version}`} />
 						</SidebarHeader>
 						{renderNavBody(true)}
 					</Sidebar>
