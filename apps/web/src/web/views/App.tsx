@@ -41,7 +41,7 @@ import {
 	Clapperboard,
 	Cloud,
 	CloudOff,
-	Globe,
+	Languages,
 	Library,
 	Moon,
 	Radio,
@@ -654,14 +654,20 @@ export function App() {
 								</HeaderAction>
 								<HeaderAction
 									data-testid="locale-toggle"
+									data-locale={locale}
 									label={
+										locale === 'zh'
+											? 'Switch to English (AI outputs English)'
+											: '切换为中文（AI 输出中文）'
+									}
+									tooltip={
 										locale === 'zh'
 											? 'Switch to English (AI outputs English)'
 											: '切换为中文（AI 输出中文）'
 									}
 									onClick={toggleLocale}
 								>
-									<Globe />
+									<Languages aria-hidden="true" strokeWidth={1.5} />
 								</HeaderAction>
 								<ThemeToggle
 									aria-label={t('切换主题', 'Toggle theme')}
@@ -1007,7 +1013,7 @@ export function App() {
 								setSearchOpen(false)
 							}}
 						>
-							<Globe className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
+							<Languages className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
 							<span>
 								{locale === 'zh' ? 'Switch UI & AI to English' : '切换界面与 AI 输出为中文'}
 							</span>
