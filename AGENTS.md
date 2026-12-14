@@ -1,11 +1,11 @@
 # Rosō
 
-Local-first meeting intelligence monorepo: `apps/web` (React + `@nocoo/basalt` Tailwind v4 MVVM UI, Node/SQLite daemon, `roso` CLI) and `apps/macos` (Go + Swift `ScreenCaptureKit` audio helper).
+Local-first meeting intelligence monorepo: `apps/web` (React + `@nocoo/basalt` Tailwind v4 MVVM UI, Node/SQLite daemon, `roso` CLI), `apps/macos` (Go + Swift `ScreenCaptureKit` audio helper), and `apps/sync` (optional Cloudflare Workers + D1 `roso-db` + R2 `roso` + Access `roso-auth` multi-Mac sync backend at `https://roso-sync.worker.hexly.ai`).
 Docs: [README](README.md) · [Architecture](docs/01-architecture.md) · [Audio & AI](docs/02-audio-and-ai-pipeline.md) · [Quality](docs/03-quality-and-self-eval.md) · [Plugins](docs/04-plugin-system.md) · [macOS](apps/macos/AGENTS.md) · [Retrospective](Retrospective.md)
 
 ## Commands & Pitfalls
 
-- Local dev: `pnpm run dev` (`https://roso.dev.hexly.ai`, `:7068`), `pnpm run daemon` (`:37068`), `pnpm run macos:dev` (`:47068`); seed env in `.env.example`.
+- Local dev: `pnpm run dev` (`https://roso.dev.hexly.ai`, `:7068`), `pnpm run daemon` (`:37068`), `pnpm run macos:dev` (`:47068`), `pnpm run sync:build` / `pnpm run sync:deploy` (`apps/sync`, `cf 1.0`); seed env in `.env.example`.
 - Setup: run `pnpm install --frozen-lockfile` and `pnpm run hooks:install` (sets `core.hooksPath` to `.githooks/`) once per clone.
 - E2E order: run `pnpm run build` before `pnpm run test:e2e`; never build inside `test:e2e` or run a dev server (`browser-server.ts` serves `apps/web/dist/`).
 - Evals & replay: `pnpm run eval:pipeline` runs offline L1–L5 checks; `pnpm run verify:replay` requires `--confirm-provider-usage` for live audio replay.
