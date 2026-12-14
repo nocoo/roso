@@ -1176,6 +1176,8 @@ interface ActiveSession {
 	remotePendingPcm: PendingPcmFrame[]
 	sttReconnectTimers: Set<ReturnType<typeof setTimeout>>
 	helperWs: WebSocket | null
+	helperReconnectTimer: ReturnType<typeof setTimeout> | null
+	helperReconnectAttempts: number
 	mockPulseTimer: ReturnType<typeof setInterval> | null
 	micLevel: number
 	remoteLevel: number
@@ -1385,6 +1387,14 @@ export class MeetingOrchestrator {
 		session.remoteReconnecting = false
 		session.micPendingPcm.length = 0
 		session.remotePendingPcm.length = 0
+	}
+
+	private clearHelperReconnectTimer(session: ActiveSession): void {
+		if (session.helperReconnectTimer) {
+			clearTimeout(session.helperReconnectTimer)
+			session.helperReconnectTimer = null
+		}
+		session.helperReconnectAttempts = 0
 	}
 
 	private armIdleTimer(session: ActiveSession): void {
@@ -1700,6 +1710,8 @@ export class MeetingOrchestrator {
 			remotePendingPcm: [],
 			sttReconnectTimers: new Set(),
 			helperWs: null,
+			helperReconnectTimer: null,
+			helperReconnectAttempts: 0,
 			mockPulseTimer: null,
 			micLevel: 0,
 			remoteLevel: 0,
@@ -2138,6 +2150,10 @@ export class MeetingOrchestrator {
 
 		const helperMode: RecordingMode = mode
 		session.helperStreamMode = helperMode
+		if (session.helperReconnectTimer) {
+			clearTimeout(session.helperReconnectTimer)
+			session.helperReconnectTimer = null
+		}
 
 		if (!this.helperWsUrl) {
 			startMockPulsesIfConfigured()
@@ -2152,8 +2168,11 @@ export class MeetingOrchestrator {
 				},
 			)
 			session.helperWs = ws
+			let opened = false
 			ws.on('open', () => {
 				if (session.helperWs !== ws) return
+				opened = true
+				session.helperReconnectAttempts = 0
 				session.helperPlaybackSupported = Boolean(this.isHelperPlaybackAvailable?.())
 				if (session.liveTranslate.enabled && this.resolveActiveOutputRoute(session) === 'helper') {
 					this.syncHelperPlaybackVolume(session)
@@ -2174,16 +2193,41 @@ export class MeetingOrchestrator {
 				this.ingestPcmFrame(session.meetingId, track, pcm)
 			})
 			ws.on('error', () => {
-				session.helperWs = null
-				session.helperPlaybackSupported = false
-				this.emitLiveTranslateState(session)
-				startMockPulsesIfConfigured()
-			})
-			ws.on('close', () => {
 				if (session.helperWs === ws) {
 					session.helperWs = null
 					session.helperPlaybackSupported = false
 					this.emitLiveTranslateState(session)
+				}
+				startMockPulsesIfConfigured()
+			})
+			ws.on('close', () => {
+				if (session.helperWs !== ws) return
+				session.helperWs = null
+				session.helperPlaybackSupported = false
+				this.emitLiveTranslateState(session)
+				if (
+					opened &&
+					!session.paused &&
+					this.sessions.get(session.meetingId) === session &&
+					session.helperReconnectAttempts < 8
+				) {
+					const attempt = session.helperReconnectAttempts + 1
+					session.helperReconnectAttempts = attempt
+					const delayMs = Math.min(5000, this.sttReconnectBaseMs * attempt)
+					this.emitTelemetry({
+						kind: 'stt',
+						status: 'running',
+						label: '音频采集桥接重连中…',
+						detail: `第 ${attempt} 次重连`,
+						meetingId: session.meetingId,
+					})
+					const timer = setTimeout(() => {
+						session.helperReconnectTimer = null
+						if (session.paused || this.sessions.get(session.meetingId) !== session) return
+						this.connectHelperOrMockPulse(session, this.getStt(), session.mode)
+					}, delayMs)
+					timer.unref?.()
+					session.helperReconnectTimer = timer
 				}
 			})
 		} catch {
@@ -2604,8 +2648,10 @@ export class MeetingOrchestrator {
 				clearInterval(session.mockPulseTimer)
 				session.mockPulseTimer = null
 			}
-			session.helperWs?.close()
+			this.clearHelperReconnectTimer(session)
+			const pausingHelper = session.helperWs
 			session.helperWs = null
+			pausingHelper?.close()
 			await session.micStt?.close()
 			await session.remoteStt?.close()
 			await session.diarizer?.flush().catch(() => {})
@@ -2734,8 +2780,10 @@ export class MeetingOrchestrator {
 		}
 
 		if (session.helperStreamMode !== mode && this.helperWsUrl) {
-			session.helperWs?.close()
+			this.clearHelperReconnectTimer(session)
+			const prevHelper = session.helperWs
 			session.helperWs = null
+			prevHelper?.close()
 			this.connectHelperOrMockPulse(session, stt, mode)
 		}
 
@@ -2801,7 +2849,10 @@ export class MeetingOrchestrator {
 				this.emit({ type: 'idle_cleared', meetingId })
 			}
 			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
-			session.helperWs?.close()
+			this.clearHelperReconnectTimer(session)
+			const endingHelper = session.helperWs
+			session.helperWs = null
+			endingHelper?.close()
 			await session.diarizer?.flush().catch(() => {})
 			await session.diarizer?.close().catch(() => {})
 			await session.micStt?.close().catch(() => {})
@@ -2933,7 +2984,10 @@ export class MeetingOrchestrator {
 			this.clearSttReconnectTimers(session)
 			this.teardownLiveTranslate(session, { nextPhase: 'off', disable: true })
 			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
-			session.helperWs?.close()
+			this.clearHelperReconnectTimer(session)
+			const closingHelper = session.helperWs
+			session.helperWs = null
+			closingHelper?.close()
 			await session.diarizer?.close().catch(() => {})
 			await session.micStt?.close().catch(() => {})
 			await session.remoteStt?.close().catch(() => {})
@@ -4644,7 +4698,10 @@ export class MeetingOrchestrator {
 			this.clearSttReconnectTimers(session)
 			this.teardownLiveTranslate(session, { nextPhase: 'off', disable: true })
 			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
-			session.helperWs?.close()
+			this.clearHelperReconnectTimer(session)
+			const closingHelper = session.helperWs
+			session.helperWs = null
+			closingHelper?.close()
 			await session.diarizer?.close().catch(() => {})
 			await session.micStt?.close().catch(() => {})
 			await session.remoteStt?.close().catch(() => {})

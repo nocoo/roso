@@ -1854,10 +1854,12 @@ describe('MeetingOrchestrator', () => {
 			const pushedTracks: string[] = []
 			const diarTracks: string[] = []
 			const helperUrls: string[] = []
+			const helperSockets: Array<{ close: () => void }> = []
 			const server = new WebSocketServer({ port: 0 })
 			wss = server
 			server.on('connection', (ws, req) => {
 				if (req.url) helperUrls.push(req.url)
+				helperSockets.push(ws)
 				ws.on('error', () => {})
 			})
 			await new Promise<void>((resolve) => server.once('listening', resolve))
@@ -1890,6 +1892,7 @@ describe('MeetingOrchestrator', () => {
 				getSttProvider: () => fakeStt,
 				getLlmProvider: () => new MockLlmProvider(),
 				helperWsUrl: `ws://127.0.0.1:${helperPort}`,
+				sttReconnectBaseMs: 25,
 				getDiarizationClient: async ({ track }) => {
 					diarTracks.push(track)
 					return { pushPcm() {}, async flush() {}, async close() {}, isOpen: () => true }
@@ -1927,6 +1930,13 @@ describe('MeetingOrchestrator', () => {
 			assert.ok(helperUrls.includes('/stream?mode=mic'))
 			orch.ingestPcmFrame(mtg.id, 'remote', sample)
 			assert.deepEqual(pushedTracks, ['remote', 'mic'])
+
+			// Unexpected helper WS drop while live auto-reconnects without losing the meeting
+			const countBeforeDrop = helperUrls.length
+			helperSockets[helperSockets.length - 1]?.close()
+			await new Promise((r) => setTimeout(r, 80))
+			assert.equal(helperUrls.length, countBeforeDrop + 1)
+			assert.equal(helperUrls[helperUrls.length - 1], '/stream?mode=mic')
 
 			// Pause + toggle mode while paused + resume seamlessly restores writers
 			await orch.pauseMeeting(mtg.id)

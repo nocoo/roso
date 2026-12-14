@@ -555,6 +555,12 @@ struct RosoAudioCaptureMain {
             }
         }
 
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Rosō real-time meeting audio capture"
+        )
+        defer { ProcessInfo.processInfo.endActivity(activity) }
+
         let writer = FramedStdoutWriter()
         var micHolder: InputOnlyMicCapture?
         if mode != "remote" {
@@ -617,7 +623,7 @@ struct RosoAudioCaptureMain {
             }
         }
 
-        withExtendedLifetime((micHolder, player, streamHolder, outputHolder)) {
+        withExtendedLifetime((activity, micHolder, player, streamHolder, outputHolder)) {
             RunLoop.main.run()
         }
     }

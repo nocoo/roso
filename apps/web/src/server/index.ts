@@ -372,6 +372,8 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 
 	const wsClients = new Set<WebSocket>()
 	const liveTranslateAudioClients = new Map<string, Set<WebSocket>>()
+	const WS_EPHEMERAL_BACKPRESSURE_BYTES = 256 * 1024
+	const WS_TERMINATE_BACKPRESSURE_BYTES = 4 * 1024 * 1024
 	let lastHelperPlaybackSupported = false
 
 	const broadcastLiveTranslateAudio = (
@@ -382,10 +384,17 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		const clients = liveTranslateAudioClients.get(meetingId)
 		if (!clients || clients.size === 0) return
 		const packet = encodeBrowserAudioPacket(pcm16, sampleRate)
-		for (const client of clients) {
-			if (client.readyState === WebSocket.OPEN) {
-				client.send(packet, { binary: true })
+		for (const client of [...clients]) {
+			if (client.readyState !== WebSocket.OPEN) continue
+			if (client.bufferedAmount > WS_TERMINATE_BACKPRESSURE_BYTES) {
+				clients.delete(client)
+				client.terminate()
+				continue
 			}
+			if (client.bufferedAmount > WS_EPHEMERAL_BACKPRESSURE_BYTES) {
+				continue
+			}
+			client.send(packet, { binary: true })
 		}
 	}
 
@@ -393,11 +402,19 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		if (event.type === 'telemetry_event') {
 			recordTelemetry(event.entry)
 		}
+		const isEphemeral = event.type === 'audio_level' || event.type === 'transcript_interim'
 		const payload = JSON.stringify(event)
-		for (const client of wsClients) {
-			if (client.readyState === WebSocket.OPEN) {
-				client.send(payload)
+		for (const client of [...wsClients]) {
+			if (client.readyState !== WebSocket.OPEN) continue
+			if (client.bufferedAmount > WS_TERMINATE_BACKPRESSURE_BYTES) {
+				wsClients.delete(client)
+				client.terminate()
+				continue
 			}
+			if (isEphemeral && client.bufferedAmount > WS_EPHEMERAL_BACKPRESSURE_BYTES) {
+				continue
+			}
+			client.send(payload)
 		}
 	}
 
@@ -1276,6 +1293,21 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 	})
 
 	const wss = new WebSocketServer({ noServer: true })
+	const wsKeepaliveTimer = setInterval(() => {
+		for (const client of wsClients) {
+			if (client.readyState === WebSocket.OPEN) {
+				client.ping()
+			}
+		}
+		for (const clients of liveTranslateAudioClients.values()) {
+			for (const client of clients) {
+				if (client.readyState === WebSocket.OPEN) {
+					client.ping()
+				}
+			}
+		}
+	}, 25_000)
+	wsKeepaliveTimer.unref?.()
 
 	server.on('upgrade', (req, socket, head) => {
 		if (!isAllowedOrigin(req.headers.origin)) {
@@ -1298,6 +1330,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					liveTranslateAudioClients.set(meetingId, set)
 				}
 				set.add(ws)
+				ws.on('error', () => {})
 				ws.on('close', () => {
 					set?.delete(ws)
 					if (set && set.size === 0) {
@@ -1314,6 +1347,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		}
 		wss.handleUpgrade(req, socket, head, (ws) => {
 			wsClients.add(ws)
+			ws.on('error', () => {})
 			ws.on('close', () => wsClients.delete(ws))
 		})
 	})
@@ -1331,6 +1365,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		},
 		broadcast,
 		async close() {
+			clearInterval(wsKeepaliveTimer)
 			for (const client of wsClients) {
 				client.terminate()
 			}

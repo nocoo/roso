@@ -356,6 +356,19 @@ export function App() {
 			? vm.state.activeDetail
 			: (vm.state.meetings.find((m) => m.status === 'live' || m.status === 'paused') ?? null)
 	const isLive = liveMeeting !== null
+
+	useEffect(() => {
+		if (!liveMeeting) {
+			document.title = 'Rosō'
+			return
+		}
+		const prefix =
+			liveMeeting.status === 'live' ? t('● 录制中', '● REC') : t('❚❚ 已暂停', '❚❚ Paused')
+		document.title = `${prefix} · ${liveMeeting.title} — Rosō`
+		return () => {
+			document.title = 'Rosō'
+		}
+	}, [liveMeeting, t])
 	const activeLiveTranslateState = useMemo(() => {
 		if (!liveMeeting) return null
 		return (

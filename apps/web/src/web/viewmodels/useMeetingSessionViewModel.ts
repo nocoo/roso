@@ -51,6 +51,8 @@ export function useMeetingSessionViewModel() {
 	const [busyAction, setBusyAction] = useState(false)
 	const [error, setError] = useState<string | null>(null)
 	const wsRef = useRef<WebSocket | null>(null)
+	const activeMeetingIdRef = useRef<string | null>(null)
+	activeMeetingIdRef.current = state.activeMeetingId
 
 	const fetchMeetingDetail = useCallback(async (id: string, switchView?: AppViewTab) => {
 		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}`)
@@ -151,53 +153,96 @@ export function useMeetingSessionViewModel() {
 		void bootstrap()
 	}, [bootstrap])
 
+	const syncLiveSnapshot = useCallback(
+		async (includeActiveMeeting = false) => {
+			try {
+				const activeId = activeMeetingIdRef.current
+				const [liveRes, meetingsRes] = await Promise.all([
+					fetch('/api/live'),
+					includeActiveMeeting ? fetch('/api/meetings') : Promise.resolve(null),
+				])
+				if (!liveRes.ok) throw new Error(`HTTP ${liveRes.status}`)
+				const liveData = (await liveRes.json()) as {
+					helper?: { reachable?: boolean; playback?: boolean }
+					audioIntel?: AudioIntelHealth
+					recentTelemetry?: AiTelemetryEntry[]
+					liveTranslateStates?: MeetingLiveTranslateState[]
+				}
+				const meetingsData = meetingsRes?.ok
+					? ((await meetingsRes.json()) as { meetings: MeetingSummary[] })
+					: null
+				const liveTranslatePatch: Record<string, MeetingLiveTranslateState> = {}
+				for (const item of liveData.liveTranslateStates ?? []) {
+					liveTranslatePatch[item.meetingId] = item
+				}
+				setState((prev) => ({
+					...prev,
+					...(meetingsData ? { meetings: meetingsData.meetings } : {}),
+					helperReachable: Boolean(liveData.helper?.reachable),
+					helperPlaybackSupported: Boolean(liveData.helper?.playback),
+					audioIntelHealth: liveData.audioIntel ?? prev.audioIntelHealth,
+					telemetry: liveData.recentTelemetry
+						? mergeTelemetryEntries(prev.telemetry, liveData.recentTelemetry)
+						: prev.telemetry,
+					liveTranslateByMeeting: {
+						...prev.liveTranslateByMeeting,
+						...liveTranslatePatch,
+					},
+				}))
+				if (includeActiveMeeting && activeId) {
+					await fetchMeetingDetail(activeId).catch(() => {})
+				}
+				setError(null)
+			} catch (err) {
+				setError(err instanceof Error ? err.message : 'Daemon 连接中断')
+			}
+		},
+		[fetchMeetingDetail],
+	)
+
 	useEffect(() => {
 		const timer = window.setInterval(() => {
 			if (document.hidden) return
-			void fetch('/api/live')
-				.then(async (res) => {
-					if (!res.ok) throw new Error(`HTTP ${res.status}`)
-					const liveData = (await res.json()) as {
-						helper?: { reachable?: boolean; playback?: boolean }
-						audioIntel?: AudioIntelHealth
-						recentTelemetry?: AiTelemetryEntry[]
-						liveTranslateStates?: MeetingLiveTranslateState[]
-					}
-					const liveTranslatePatch: Record<string, MeetingLiveTranslateState> = {}
-					for (const item of liveData.liveTranslateStates ?? []) {
-						liveTranslatePatch[item.meetingId] = item
-					}
-					setState((prev) => ({
-						...prev,
-						helperReachable: Boolean(liveData.helper?.reachable),
-						helperPlaybackSupported: Boolean(liveData.helper?.playback),
-						audioIntelHealth: liveData.audioIntel ?? prev.audioIntelHealth,
-						telemetry: liveData.recentTelemetry
-							? mergeTelemetryEntries(prev.telemetry, liveData.recentTelemetry)
-							: prev.telemetry,
-						liveTranslateByMeeting: {
-							...prev.liveTranslateByMeeting,
-							...liveTranslatePatch,
-						},
-					}))
-					setError(null)
-				})
-				.catch((err) => {
-					setError(err instanceof Error ? err.message : 'Daemon 连接中断')
-				})
+			void syncLiveSnapshot(false)
 		}, 15_000)
 		return () => window.clearInterval(timer)
-	}, [])
+	}, [syncLiveSnapshot])
 
 	useEffect(() => {
 		let disposed = false
 		let retryTimer: number | undefined
+		let hasOpenedOnce = false
+		let lastHiddenAtMs = 0
+
+		const clearRetry = () => {
+			if (retryTimer !== undefined) {
+				window.clearTimeout(retryTimer)
+				retryTimer = undefined
+			}
+		}
 
 		const connect = () => {
 			if (disposed) return
+			clearRetry()
+			const current = wsRef.current
+			if (
+				current &&
+				(current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)
+			) {
+				return
+			}
 			const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
 			const ws = new WebSocket(`${proto}//${window.location.host}/api/ws`)
 			wsRef.current = ws
+
+			ws.onopen = () => {
+				if (disposed || wsRef.current !== ws) return
+				const isReconnect = hasOpenedOnce
+				hasOpenedOnce = true
+				if (isReconnect) {
+					void syncLiveSnapshot(true)
+				}
+			}
 
 			ws.onmessage = (ev) => {
 				try {
@@ -219,19 +264,53 @@ export function useMeetingSessionViewModel() {
 			}
 
 			ws.onclose = () => {
+				if (wsRef.current === ws) {
+					wsRef.current = null
+				}
 				if (!disposed) {
 					retryTimer = window.setTimeout(connect, 1500)
 				}
 			}
 		}
 
+		const onVisibilityOrWake = () => {
+			if (disposed) return
+			if (document.visibilityState === 'hidden') {
+				lastHiddenAtMs = Date.now()
+				return
+			}
+			const ws = wsRef.current
+			const needsReconnect =
+				!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING)
+			if (needsReconnect) {
+				connect()
+			}
+			// Returning from a background/occluded tab or wake: immediately catch up missed live state.
+			if (needsReconnect || (lastHiddenAtMs > 0 && Date.now() - lastHiddenAtMs >= 1000)) {
+				lastHiddenAtMs = 0
+				void syncLiveSnapshot(true)
+			}
+		}
+
+		const onOnline = () => {
+			if (disposed) return
+			connect()
+			void syncLiveSnapshot(true)
+		}
+
 		connect()
+		document.addEventListener('visibilitychange', onVisibilityOrWake)
+		window.addEventListener('focus', onVisibilityOrWake)
+		window.addEventListener('online', onOnline)
 		return () => {
 			disposed = true
-			if (retryTimer) window.clearTimeout(retryTimer)
+			clearRetry()
+			document.removeEventListener('visibilitychange', onVisibilityOrWake)
+			window.removeEventListener('focus', onVisibilityOrWake)
+			window.removeEventListener('online', onOnline)
 			wsRef.current?.close()
 		}
-	}, [fetchMeetingDetail])
+	}, [fetchMeetingDetail, syncLiveSnapshot])
 
 	const setView = useCallback((view: AppViewTab) => {
 		setState((prev) => ({ ...prev, activeView: view }))

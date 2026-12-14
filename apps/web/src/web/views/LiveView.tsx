@@ -263,7 +263,14 @@ export function LiveView({
 		}
 		updateClock()
 		const timer = window.setInterval(updateClock, 1000)
-		return () => window.clearInterval(timer)
+		const onVisible = () => {
+			if (document.visibilityState === 'visible') updateClock()
+		}
+		document.addEventListener('visibilitychange', onVisible)
+		return () => {
+			window.clearInterval(timer)
+			document.removeEventListener('visibilitychange', onVisible)
+		}
 	}, [meeting])
 
 	const interimTurns = useMemo(

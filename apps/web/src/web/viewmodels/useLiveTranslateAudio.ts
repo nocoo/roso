@@ -436,9 +436,33 @@ export function useLiveTranslateAudio(options: {
 			}
 		}
 
+		const onVisible = () => {
+			if (disposed || document.visibilityState !== 'visible') return
+			const ctx = ctxRef.current
+			if (ctx && ctx.state === 'suspended') {
+				void ctx.resume().then(
+					() => setAudioSuspended(ctx.state === 'suspended'),
+					() => {},
+				)
+			}
+			const current = wsRef.current
+			if (
+				!current ||
+				(current.readyState !== WebSocket.OPEN && current.readyState !== WebSocket.CONNECTING)
+			) {
+				if (retryTimer) {
+					window.clearTimeout(retryTimer)
+					retryTimer = undefined
+				}
+				connect()
+			}
+		}
+
 		connect()
+		document.addEventListener('visibilitychange', onVisible)
 		return () => {
 			disposed = true
+			document.removeEventListener('visibilitychange', onVisible)
 			if (retryTimer) window.clearTimeout(retryTimer)
 			wsRef.current?.close()
 			wsRef.current = null
