@@ -494,9 +494,12 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			assert.deepEqual(vaultB.getGlossary(), ['Rosō', 'Cloudflare', 'D1'])
 
 			// Lazy audio on Mac B: audio is NOT downloaded yet, but hasAudio.mic is true!
+			// Works even when automatic background sync is temporarily paused while still signed in.
 			assert.equal(syncedOnB.hasAudio.mic, true)
 			assert.equal(vaultB.resolveLocalAudioFile(syncedOnB.dirName, 'mic'), null)
+			settingsB.update({ cloudSync: { enabled: false } })
 			const lazyAudio = await engineB.ensureAudioAvailable(mtgA.id, 'mic')
+			settingsB.update({ cloudSync: { enabled: true } })
 			assert.ok(lazyAudio)
 			assert.equal(lazyAudio.mimeType, 'audio/mp4')
 			assert.equal(readFileSync(lazyAudio.filePath, 'utf8'), 'FAKE_AAC_M4A_BYTES_123456')

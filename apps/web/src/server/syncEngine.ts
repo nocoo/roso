@@ -792,7 +792,7 @@ export class CloudSyncEngine {
 		const blob = vault.getSyncBlob(meetingId, 'audio', track)
 		if (!blob) return null
 		const cfg = this.settings.get().cloudSync
-		if (!cfg.enabled || !cfg.refreshToken.trim()) return null
+		if (!cfg.refreshToken.trim()) return null
 
 		const key = `${meetingId}:${track}:${blob.sha256}`
 		let inflight = this.audioDownloads.get(key)
