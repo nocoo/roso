@@ -1701,7 +1701,7 @@ describe('MeetingOrchestrator', () => {
 			let sttEmit: ((ev: SttTranscriptEvent) => void) | undefined
 			let diarEmit: ((ev: DiarizationEvent) => void) | undefined
 			let diarClose: ((info: { code: number; intentional: boolean }) => void) | undefined
-			const diarConnects: Array<{ restart?: boolean }> = []
+			let diarConnectCount = 0
 			let analyzeStep = 0
 
 			const fakeStt: SttProvider = {
@@ -1722,8 +1722,8 @@ describe('MeetingOrchestrator', () => {
 				vault,
 				getSttProvider: () => fakeStt,
 				getLlmProvider: () => new MockLlmProvider(),
-				getDiarizationClient: async ({ restart, onEvent, onClose }) => {
-					diarConnects.push({ restart })
+				getDiarizationClient: async ({ onEvent, onClose }) => {
+					diarConnectCount += 1
 					diarEmit = onEvent
 					diarClose = onClose
 					return { pushPcm() {}, async flush() {}, async close() {}, isOpen: () => true }
@@ -1774,8 +1774,16 @@ describe('MeetingOrchestrator', () => {
 			diarClose?.({ code: 1011, intentional: false })
 			await new Promise((r) => setTimeout(r, 30))
 
-			assert.equal(diarConnects.length, 2)
-			assert.equal(diarConnects[1]?.restart, true)
+			assert.equal(diarConnectCount, 2)
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'telemetry_event' &&
+						e.entry.kind === 'diarization' &&
+						e.entry.status === 'ok' &&
+						e.entry.label.includes('重连'),
+				),
+			)
 			assert.ok(
 				events.some(
 					(e) =>

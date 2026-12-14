@@ -7,7 +7,7 @@
 	},
 	"files": {
 		"ignoreUnknown": true,
-		"includes": ["**", "!pnpm-lock.yaml", "!evals/**/runs"]
+		"includes": ["**", "!pnpm-lock.yaml", "!evals/**/runs", "!.agents/skills"]
 	},
 	"formatter": {
 		"indentStyle": "tab",

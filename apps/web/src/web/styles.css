@@ -2137,7 +2137,7 @@ body::before {
 	color: hsl(var(--basalt-primary));
 }
 
-.roso-hud-sidecar {
+.roso-hud-kiwy {
 	position: relative;
 	overflow: hidden;
 	display: flex;
@@ -2150,15 +2150,15 @@ body::before {
 	box-shadow: inset 0 0 0 1px hsl(var(--basalt-border) / 0.6);
 }
 
-.roso-hud-sidecar.is-busy {
+.roso-hud-kiwy.is-busy {
 	box-shadow: inset 0 0 0 1px hsl(var(--basalt-primary) / 0.4);
 }
 
-.roso-hud-sidecar.is-ok {
+.roso-hud-kiwy.is-ok {
 	box-shadow: inset 0 0 0 1px hsl(var(--basalt-success) / 0.35);
 }
 
-.roso-hud-sidecar.is-error {
+.roso-hud-kiwy.is-error {
 	box-shadow: inset 0 0 0 1px hsl(var(--basalt-danger) / 0.42);
 }
 

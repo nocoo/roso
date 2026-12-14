@@ -12,7 +12,7 @@
 - **Non-invasive resident capture**: Captures global system audio and microphone tracks via `apps/macos` (with automatic default-input hot-swap and `16 kHz` resampling) without hooking into meeting apps; the daemon hosts recording so closing the browser tab never drops an active session.
 - **Dual-SQLite storage + user folder artifacts**: Settings and credentials are configured in the Web UI and persisted in `~/.roso/app.sqlite` (`0600` mode; `.env` serves only as initial seed defaults), while structured meeting state and FTS5 indexes live in `<Workspace>/.roso/roso.sqlite` alongside raw `audio/mic.wav`, `audio/remote.wav`, `.md` files, and plugin `artifacts/` in the user's chosen directory.
 - **Read-first UI + selection notes for AI revision**: Users focus on reading during and after meetings; selecting any text span or clicking a block's note action submits a high-priority annotation that jumps the queue so the AI assistant revises timeline blocks, diagrams, wireframes, or glossary terms via tool calls.
-- **Dual-engine STT & multi-language cross-meeting plugins**: Supports Gemini Transcribe and Larky Gateway-routed Azure `MAI-Transcribe-2-Streaming` (live utterances) + `MAI-Transcribe-2.5` (post-meeting multi-speaker calibration), paired with local Magpie `group/workflow`; supports both Node ESM and `stdio` JSON-RPC 2.0 subprocess plugins across single or multiple meetings (bundling a zero-dependency Python OOXML `.pptx` generator and a cross-meeting digest plugin).
+- **Dual-engine STT, Kiwy local audio intelligence & cross-meeting plugins**: Supports Gemini Transcribe and Larky Gateway-routed Azure `MAI-Transcribe-2-Streaming` + `MAI-Transcribe-2.5` with local Magpie `group/workflow`; optional offline batch STT, real-time Nemotron diarization, and Audio-Jev paralinguistics route through the local **Kiwy** loopback gateway (`http://127.0.0.1:37070/v1`) via logical aliases so Rosō owns zero Python ML sidecars or model weights; supports Node ESM and `stdio` JSON-RPC 2.0 plugins.
 
 ## Features
 
@@ -64,7 +64,7 @@ pnpm run verify:replay -- --mock       # End-to-end dual-track audio replay (--c
 ## Stack
 
 - **Web & Daemon (`apps/web`)**: TypeScript 7, Vite 8, React 19, `@nocoo/basalt`, Tailwind CSS v4, Node.js 26 built-in `node:sqlite` (FTS5), `zod`, `ws`
-- **Default AI Integrations**: Gemini Transcribe / Larky Gateway MAI dual-engine STT (`MAI-Transcribe-2-Streaming` live WS + `MAI-Transcribe-2.5` fast calibration/diarization), Magpie `group/workflow` (LLM)
+- **Default AI Integrations**: Gemini Transcribe / Larky Gateway MAI dual-engine STT (`MAI-Transcribe-2-Streaming` live WS + `MAI-Transcribe-2.5` fast calibration/diarization), Magpie `group/workflow` (LLM), and optional local **Kiwy** loopback gateway (`stt/default`, `diarization/default`, `audio-decision/default`)
 - **macOS Audio Helper (`apps/macos`)**: Go 1.27 (stdlib RFC 6455 WebSocket bridge & resampler) + Swift 6 `ScreenCaptureKit` & `CoreAudio`
 - **Plugins & Quality**: Zero-dependency Python 3 OOXML `.pptx` plugin, Node ESM digest plugin, Biome, Playwright, System1 `base-ci` 12 slots
 

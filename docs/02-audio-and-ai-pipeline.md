@@ -69,11 +69,11 @@ stateDiagram-v2
      - **不传多语种 `locales` 数组**：`enhancedMode` 指定模型时传超过 1 个 locale 会返回 HTTP 400 `"Enhanced mode with model requires at most one locale."`；**直接省略 `locales` 字段**即可原生激活 65 语种自动识别（LID）与中英混说（Code-Switching），自动为每句标注 `"locale": "zh"` / `"en"` 与毫秒级 `offsetMilliseconds`。
      - **热词注入字段为 `phraseList.phrases`**：将工作区 `glossary.md` 热词表直接映射进 `phraseList.phrases`（最高支持 10,000 词），实测对专有名词拼写与连字符格式纠偏立竿见影。
 
-### 2.3 说话人区分与双写持久化（SQLite + `transcript.md`）
+### 2.3 说话人区分、Kiwy 本地音频智能与双写持久化（SQLite + `transcript.md`）
 
-1. **两级说话人区分**：
+1. **两级说话人区分与 Kiwy 本地音频智能**：
    - 第一级物理隔离：`track = mic` 恒为 **「我（Me）」**，`track = remote` 为 **「远端（Remote）」**。
-   - 第二级多说话人校准：经 `MAI-Transcribe-2.5` 校准后，`remote` 轨自动细分为 `远端-1`（`speaker: 0`）、`远端-2`（`speaker: 1`）……支持用户在界面映射真实姓名并持久化至 `roso.sqlite` 与 `meta.json`。
+   - 第二级多说话人区分：开启本地音频智能后，Daemon 直接经 `WS ws://127.0.0.1:37070/v1/audio/diarization/realtime`（别名 `diarization/default`）向 **Kiwy** 推流获取实时说话人分离，并在 `lite`/`full` 档位下通过纯 TS RIFF WAV 切片器向 `POST /v1/audio/decisions`（别名 `audio-decision/default`）发送片段字节完成情绪、冲突与语种判断；未启用时则回退由 `MAI-Transcribe-2.5`（或 Kiwy 批量 `stt/default`）在会后校准区分 `远端-1`、`远端-2`……。Rosō 仓内不保留任何 Python ML sidecar 或模型权重。
 2. **双写持久化**：定稿与校准结果写入 `.roso/roso.sqlite` 的 `transcript_turns` 表与 FTS5 索引，并同步刷新 `transcript.md`：
 
 ```markdown

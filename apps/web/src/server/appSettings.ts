@@ -40,8 +40,6 @@ const LEGACY_GEMINI_STREAMING_MODELS = new Set(['gemini-3.5-transcribe-live'])
 const LEGACY_GEMINI_BATCH_MODELS = new Set(['gemini-3.5-transcribe'])
 const DEFAULT_DIARIZATION_MODEL = 'diarization/default'
 const DEFAULT_AUDIO_JEV_MODEL = 'audio-decision/default'
-const LEGACY_DIARIZATION_MODELS = new Set(['mlx-community/Nemotron-3-Diarization-8bit'])
-const LEGACY_AUDIO_JEV_MODELS = new Set(['vanch007/Qwen-Audio-3.1-Jev-MLX-4bit'])
 export const DEFAULT_MAGPIE_PROVIDERS_PATH = join(homedir(), '.config', 'magpie', 'providers.json')
 export const DEFAULT_LARKY_ENV_PATH = join(homedir(), '.config', 'larky', 'keys', 'roso.env')
 export const DEFAULT_CLOUD_SYNC_ENDPOINT = 'https://roso-sync.worker.hexly.ai'
@@ -432,13 +430,6 @@ export class AppSettingsStore {
 				rawStreamingModel && LEGACY_GEMINI_STREAMING_MODELS.has(rawStreamingModel),
 			)
 			const upgradedBatch = Boolean(rawBatchModel && LEGACY_GEMINI_BATCH_MODELS.has(rawBatchModel))
-			const rawDiarModel = saved.audioIntel?.diarizationModel?.trim()
-			const rawJevModel = saved.audioIntel?.audioJevModel?.trim()
-			const upgradedDiarModel = Boolean(rawDiarModel && LEGACY_DIARIZATION_MODELS.has(rawDiarModel))
-			const upgradedJevModel = Boolean(rawJevModel && LEGACY_AUDIO_JEV_MODELS.has(rawJevModel))
-			const legacySidecarFields =
-				saved.audioIntel !== undefined &&
-				('sidecarUrl' in saved.audioIntel || 'idleUnloadSec' in saved.audioIntel)
 			const legacyDefaultPlugins =
 				Array.isArray(saved.enabledPlugins) &&
 				saved.enabledPlugins.length === 2 &&
@@ -490,11 +481,9 @@ export class AppSettingsStore {
 						defaults.audioIntel.profile,
 					),
 					diarizationModel:
-						!rawDiarModel || upgradedDiarModel
-							? defaults.audioIntel.diarizationModel
-							: rawDiarModel,
+						saved.audioIntel?.diarizationModel?.trim() || defaults.audioIntel.diarizationModel,
 					audioJevModel:
-						!rawJevModel || upgradedJevModel ? defaults.audioIntel.audioJevModel : rawJevModel,
+						saved.audioIntel?.audioJevModel?.trim() || defaults.audioIntel.audioJevModel,
 				},
 				translation: { ...defaults.translation, ...saved.translation },
 				liveTranslate: {
@@ -570,9 +559,6 @@ export class AppSettingsStore {
 			if (
 				upgradedStreaming ||
 				upgradedBatch ||
-				upgradedDiarModel ||
-				upgradedJevModel ||
-				legacySidecarFields ||
 				!saved.cloudSync?.deviceId ||
 				legacyDefaultPlugins
 			) {

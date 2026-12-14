@@ -10,10 +10,8 @@ evals/runs/
 .build/
 apps/macos/swift/.build/
 apps/macos/aec/target/
-.venv/
 __pycache__/
 *.pyc
-.pytest_cache/
 .env
 *.local
 .DS_Store

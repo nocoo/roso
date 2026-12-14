@@ -1337,7 +1337,6 @@ export interface OrchestratorOptions {
 		meetingId: string
 		track: AudioTrack
 		prefix: string
-		restart?: boolean
 		onEvent: (event: DiarizationEvent) => void
 		onClose?: (info: { code: number; intentional: boolean }) => void
 	}) => Promise<DiarizationStreamClient | null>
@@ -2045,7 +2044,7 @@ export class MeetingOrchestrator {
 	private async attachDiarizerIfAvailable(
 		session: ActiveSession,
 		mode: RecordingMode,
-		restart = false,
+		reconnect = false,
 	): Promise<void> {
 		if (!this.getDiarizationClient) return
 		const prefix = mode === 'mic' ? '参会者' : '远端'
@@ -2054,7 +2053,6 @@ export class MeetingOrchestrator {
 				meetingId: session.meetingId,
 				track: session.diarTrack,
 				prefix,
-				restart,
 				onEvent: (ev) => this.handleDiarizationEvent(session, ev),
 				onClose: (info) => this.handleDiarizerClose(session, mode, info),
 			})
@@ -2063,7 +2061,7 @@ export class MeetingOrchestrator {
 			this.emitTelemetry({
 				kind: 'diarization',
 				status: 'ok',
-				label: restart ? 'Nemotron 分离已重连' : 'Nemotron 分离已连接',
+				label: reconnect ? 'Nemotron 分离已重连' : 'Nemotron 分离已连接',
 				detail: `${session.diarTrack} · Very-Low RT`,
 				model: 'nemotron-3-8bit',
 				meetingId: session.meetingId,

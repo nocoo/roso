@@ -357,7 +357,7 @@ export function SystemMonitorPanel({
 						</div>
 
 						<div
-							className={`roso-hud-sidecar is-${healthDotClass(summary.subsystems.audioIntel.status)}`}
+							className={`roso-hud-kiwy is-${healthDotClass(summary.subsystems.audioIntel.status)}`}
 							title={`Kiwy: ${summary.subsystems.audioIntel.label} (${summary.subsystems.audioIntel.meta})`}
 						>
 							<span className="inline-flex min-w-0 items-center gap-1.5">
