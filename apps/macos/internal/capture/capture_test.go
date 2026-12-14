@@ -79,6 +79,28 @@ func TestSyntheticSourceAndFramedReader(t *testing.T) {
 	}
 }
 
+func TestNormalizeAecModeAndResolution(t *testing.T) {
+	if NormalizeAecMode("auto") != "auto" ||
+		NormalizeAecMode("on") != "on" ||
+		NormalizeAecMode("off") != "off" ||
+		NormalizeAecMode("bogus") != "auto" {
+		t.Fatalf("unexpected NormalizeAecMode behavior")
+	}
+
+	t.Setenv("ROSO_AEC_MODE", "on")
+	src := &SubprocessSource{BinaryPath: "dummy"}
+	if got := src.ResolveAecMode(""); got != "on" {
+		t.Fatalf("expected env fallback aec=on, got %q", got)
+	}
+	if got := src.ResolveAecMode("off"); got != "off" {
+		t.Fatalf("expected explicit request aec=off, got %q", got)
+	}
+	src.AecMode = "auto"
+	if got := src.ResolveAecMode(""); got != "auto" {
+		t.Fatalf("expected struct field aec=auto, got %q", got)
+	}
+}
+
 func TestNormalizeModeAndSingleTrackStreams(t *testing.T) {
 	if NormalizeMode("remote") != "remote" || NormalizeMode("mic") != "mic" || NormalizeMode("dual") != "dual" || NormalizeMode("") != "dual" {
 		t.Fatalf("unexpected NormalizeMode behavior")

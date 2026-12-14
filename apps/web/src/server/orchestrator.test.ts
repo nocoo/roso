@@ -16,6 +16,7 @@ import {
 	extractJsonObject,
 	formatMsClock,
 	formatSpeakerWithEntities,
+	isCrossTrackEcho,
 	isSafeTranscriptRefinement,
 	MeetingOrchestrator,
 	matchPhraseForTurn,
@@ -2667,6 +2668,143 @@ describe('MeetingOrchestrator', () => {
 				await new Promise((r) => setTimeout(r, 95))
 			}
 			assert.equal(orch.getLiveTranslateState(m2.id)?.phase, 'error')
+
+			await orch.closeAll()
+			vault.close()
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('suppresses cross-track acoustic bleed in dual mode while preserving double-talk and mic mode', async () => {
+		const remoteTurns = [
+			{ text: '请大家看一下第三季度交付时间表', startMs: 1000, endMs: 4000 },
+			{ text: '下周二之前完成联调验收', startMs: 4200, endMs: 6500 },
+		]
+
+		// 1. Pure unit checks for isCrossTrackEcho
+		assert.equal(isCrossTrackEcho('，。', 1200, 2000, remoteTurns), false)
+		assert.equal(isCrossTrackEcho('请大家看一下第三季度交付时间表', 1300, 3800, remoteTurns), true)
+		assert.equal(isCrossTrackEcho('看一下第三季度交付', 1500, 3200, remoteTurns), true)
+		assert.equal(isCrossTrackEcho('第三季度交付时间表下周二之前', 3600, 5200, remoteTurns), true)
+		assert.equal(
+			isCrossTrackEcho('请大家看一下第三季度交付时间表现场版', 1100, 3900, remoteTurns),
+			true,
+		)
+		assert.equal(
+			isCrossTrackEcho('我们这边也确认一下周二的接口变更', 1200, 3900, remoteTurns),
+			false,
+		)
+		assert.equal(isCrossTrackEcho('好的', 1200, 2000, remoteTurns), false)
+		assert.equal(
+			isCrossTrackEcho('请大家看一下第三季度交付时间表', 20_000, 22_000, remoteTurns, {
+				text: '请大家看一下第三季度',
+				updatedAtMs: 5000,
+				nowMs: 9000,
+			}),
+			false,
+		)
+		assert.equal(
+			isCrossTrackEcho('下周二之前完成联调验收并发布', 6200, 7200, remoteTurns, {
+				text: '并发布上线',
+				updatedAtMs: 6500,
+				nowMs: 7000,
+			}),
+			true,
+		)
+
+		// 2. Live orchestrator suppression (interim + final) and telemetry
+		const dir = mkdtempSync(join(tmpdir(), 'roso-echo-guard-'))
+		try {
+			const vault = new WorkspaceVault(dir)
+			let emitMic: ((ev: SttTranscriptEvent) => void) | undefined
+			let emitRemote: ((ev: SttTranscriptEvent) => void) | undefined
+			const fakeStt: SttProvider = {
+				id: 'echo-test-stt',
+				capabilities: {
+					supportsStreaming: true,
+					supportsDiarization: false,
+					supportsHotwords: false,
+					supportedLanguages: ['zh'],
+				},
+				async createStreamSession(opts) {
+					if (opts.track === 'mic') emitMic = opts.onEvent
+					else emitRemote = opts.onEvent
+					return { pushPcm() {}, commit() {}, async close() {} }
+				},
+			}
+
+			const events: LiveWsEvent[] = []
+			const orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => fakeStt,
+				getLlmProvider: () => new MockLlmProvider(),
+				onEvent: (ev) => events.push(ev),
+				periodicIntervalMs: 60_000,
+			})
+
+			const m = vault.createMeeting({ title: '外放回声抑制测试', scene: '周会', mode: 'dual' })
+			await orch.startMeeting(m.id)
+
+			emitRemote?.({
+				type: 'interim',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: '今天主要同步一下架构',
+				startMs: 800,
+				endMs: 1800,
+			})
+			// Interim mic bleed matching remote interim -> suppressed
+			emitMic?.({
+				type: 'interim',
+				track: 'mic',
+				speakerLabel: '我',
+				text: '今天主要同步一下架构',
+				startMs: 900,
+				endMs: 1850,
+			})
+			assert.equal(
+				events.some((e) => e.type === 'transcript_interim' && e.turn.track === 'mic'),
+				false,
+			)
+
+			// Final remote turn, followed by slightly mangled mic echo -> suppressed + telemetry
+			emitRemote?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: '今天主要同步一下架构升级方案和排期。',
+				startMs: 800,
+				endMs: 2800,
+			})
+			emitMic?.({
+				type: 'final',
+				track: 'mic',
+				speakerLabel: '我',
+				text: '今天主要同步一下架构升级方案',
+				startMs: 920,
+				endMs: 2700,
+			})
+
+			// Double-talk: near-end distinct speech passes through cleanly
+			emitMic?.({
+				type: 'final',
+				track: 'mic',
+				speakerLabel: '我',
+				text: '我这边补充一下客户端的兼容性问题。',
+				startMs: 1500,
+				endMs: 3200,
+			})
+
+			const saved = vault.getMeeting(m.id)
+			assert.ok(saved)
+			assert.equal(saved.turns.length, 2)
+			assert.equal(saved.turns[0]?.track, 'remote')
+			assert.equal(saved.turns[1]?.track, 'mic')
+			assert.match(saved.turns[1]?.text ?? '', /兼容性问题/)
+			assert.ok(
+				events.some((e) => e.type === 'telemetry_event' && e.entry.label === '已抑制外放回声'),
+			)
 
 			await orch.closeAll()
 			vault.close()

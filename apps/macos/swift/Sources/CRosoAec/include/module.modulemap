@@ -1,0 +1,4 @@
+module CRosoAec {
+    header "roso_aec.h"
+    export *
+}

@@ -1,9 +1,429 @@
 import AVFoundation
 import AudioToolbox
+import CRosoAec
 import CoreAudio
 import CoreMedia
 import Foundation
 import ScreenCaptureKit
+
+enum AecMode: String {
+    case auto
+    case on
+    case off
+}
+
+// Classifies the macOS default output route (MacBook built-in speakers vs headphones/Bluetooth)
+// so WebRTC AEC3 automatically engages during speaker playback and bypasses cleanly on headsets.
+final class OutputSpeakerMonitor: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "roso.output.monitor")
+    private let onRouteChange: (Bool, String) -> Void
+    private var defaultDeviceBlock: AudioObjectPropertyListenerBlock?
+    private var dataSourceBlock: AudioObjectPropertyListenerBlock?
+    private var observedDeviceID: AudioObjectID = kAudioObjectUnknown
+    private var lastIsSpeaker: Bool?
+    private var lastDeviceName: String = ""
+
+    init(onRouteChange: @escaping (Bool, String) -> Void) {
+        self.onRouteChange = onRouteChange
+    }
+
+    func start() -> (isSpeaker: Bool, deviceName: String) {
+        let initial = queryCurrentRoute()
+        lastIsSpeaker = initial.isSpeaker
+        lastDeviceName = initial.deviceName
+        queue.async { [weak self] in
+            self?.installListenersLocked()
+        }
+        return initial
+    }
+
+    func stop() {
+        queue.sync {
+            removeDataSourceListenerLocked()
+            if let block = defaultDeviceBlock {
+                var address = AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                AudioObjectRemovePropertyListenerBlock(
+                    AudioObjectID(kAudioObjectSystemObject),
+                    &address,
+                    queue,
+                    block
+                )
+                defaultDeviceBlock = nil
+            }
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    private func installListenersLocked() {
+        if defaultDeviceBlock == nil {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.handleRouteChangedLocked(rebindDataSource: true)
+            }
+            defaultDeviceBlock = block
+            AudioObjectAddPropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &address,
+                queue,
+                block
+            )
+        }
+        rebindDataSourceListenerLocked()
+    }
+
+    private func removeDataSourceListenerLocked() {
+        guard observedDeviceID != kAudioObjectUnknown, let block = dataSourceBlock else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(observedDeviceID, &address, queue, block)
+        observedDeviceID = kAudioObjectUnknown
+        dataSourceBlock = nil
+    }
+
+    private func rebindDataSourceListenerLocked() {
+        removeDataSourceListenerLocked()
+        let deviceID = Self.defaultOutputDeviceID()
+        guard deviceID != kAudioObjectUnknown else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectHasProperty(deviceID, &address),
+              AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr else {
+            return
+        }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleRouteChangedLocked(rebindDataSource: false)
+        }
+        if AudioObjectAddPropertyListenerBlock(deviceID, &address, queue, block) == noErr {
+            observedDeviceID = deviceID
+            dataSourceBlock = block
+        }
+    }
+
+    private func handleRouteChangedLocked(rebindDataSource: Bool) {
+        if rebindDataSource {
+            rebindDataSourceListenerLocked()
+        }
+        let current = queryCurrentRoute()
+        if lastIsSpeaker != current.isSpeaker || lastDeviceName != current.deviceName {
+            lastIsSpeaker = current.isSpeaker
+            lastDeviceName = current.deviceName
+            onRouteChange(current.isSpeaker, current.deviceName)
+        }
+    }
+
+    private func queryCurrentRoute() -> (isSpeaker: Bool, deviceName: String) {
+        let deviceID = Self.defaultOutputDeviceID()
+        guard deviceID != kAudioObjectUnknown else {
+            return (false, "unknown")
+        }
+        let transport = Self.transportType(for: deviceID)
+        let dataSource = Self.outputDataSource(for: deviceID)
+        let name = Self.deviceName(for: deviceID)
+        let isSpeaker = Self.classifySpeakerOutput(
+            transportType: transport,
+            dataSource: dataSource,
+            deviceName: name
+        )
+        return (isSpeaker, name)
+    }
+
+    static func classifySpeakerOutput(
+        transportType: UInt32,
+        dataSource: UInt32?,
+        deviceName: String
+    ) -> Bool {
+        let lower = deviceName.lowercased()
+        let isHeadphoneName = lower.contains("headphone") || lower.contains("耳机")
+        if transportType == kAudioDeviceTransportTypeBuiltIn {
+            // 'hdpn' = 0x6864706E (3.5mm wired headphones plugged into MacBook jack)
+            if dataSource == 0x6864706E || isHeadphoneName {
+                return false
+            }
+            return true
+        }
+        if transportType == kAudioDeviceTransportTypeBluetooth ||
+            transportType == kAudioDeviceTransportTypeBluetoothLE {
+            return false
+        }
+        if transportType == kAudioDeviceTransportTypeHDMI ||
+            transportType == kAudioDeviceTransportTypeDisplayPort {
+            return true
+        }
+        return lower.contains("speaker") || lower.contains("扬声器") || lower.contains("display")
+    }
+
+    private static func defaultOutputDeviceID() -> AudioObjectID {
+        var deviceID = kAudioObjectUnknown
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &size,
+            &deviceID
+        )
+        return status == noErr ? deviceID : kAudioObjectUnknown
+    }
+
+    private static func transportType(for deviceID: AudioObjectID) -> UInt32 {
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &transport)
+        return status == noErr ? transport : 0
+    }
+
+    private static func outputDataSource(for deviceID: AudioObjectID) -> UInt32? {
+        var source: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceID, &address) else { return nil }
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &source)
+        return status == noErr ? source : nil
+    }
+
+    private static func deviceName(for deviceID: AudioObjectID) -> String {
+        var cfName: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceNameCFString,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = withUnsafeMutablePointer(to: &cfName) { ptr in
+            AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, ptr)
+        }
+        guard status == noErr, let str = cfName?.takeRetainedValue() else {
+            return "unknown"
+        }
+        return str as String
+    }
+}
+
+// Process-local WebRTC AEC3 processor pairing ScreenCaptureKit render frames with AudioQueue mic frames.
+// Kept inside this process so render/capture frame clocks never suffer stdout/WebSocket jitter.
+final class DualTrackAecProcessor: @unchecked Sendable {
+    private let lock = NSLock()
+    private let handle: OpaquePointer?
+    private let frameSamples = 160 // 10ms @ 16kHz mono Int16
+    private let captureMode: String
+    private let aecMode: AecMode
+    private var isSpeakerOutput: Bool
+    private var lastLoggedActive: Bool?
+    private var remoteResidual: [Int16] = []
+    private var micResidual: [Int16] = []
+    private var blockIn: [Int16]
+    private var blockOut: [Int16]
+    private let zeroBlock: [Int16]
+    private var pendingRenderBlocks = 0
+    private var lastRenderUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+
+    init(captureMode: String, aecMode: AecMode, initialSpeakerOutput: Bool = false) {
+        self.captureMode = captureMode
+        self.aecMode = aecMode
+        self.isSpeakerOutput = initialSpeakerOutput
+        self.blockIn = [Int16](repeating: 0, count: 160)
+        self.blockOut = [Int16](repeating: 0, count: 160)
+        self.zeroBlock = [Int16](repeating: 0, count: 160)
+        let created = roso_aec_create(16_000, true)
+        if let h = created {
+            roso_aec_set_stream_delay_ms(h, 40)
+        }
+        self.handle = created
+        self.logStateLocked(reason: "init")
+    }
+
+    deinit {
+        if let h = handle {
+            roso_aec_destroy(h)
+        }
+    }
+
+    var isActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isActiveLocked()
+    }
+
+    private func isActiveLocked() -> Bool {
+        guard handle != nil, captureMode == "dual" else { return false }
+        switch aecMode {
+        case .on:
+            return true
+        case .off:
+            return false
+        case .auto:
+            return isSpeakerOutput
+        }
+    }
+
+    private func logStateLocked(reason: String, deviceName: String? = nil) {
+        let active = isActiveLocked()
+        if lastLoggedActive == active && reason != "route" {
+            return
+        }
+        lastLoggedActive = active
+        let devLabel = deviceName.map { " device=\"\($0)\"" } ?? ""
+        FileHandle.standardError.write(
+            Data("AEC3 \(active ? "active" : "bypassed") (reason=\(reason), mode=\(aecMode.rawValue), capture=\(captureMode)\(devLabel))\n".utf8)
+        )
+    }
+
+    func updateOutputRoute(isSpeaker: Bool, deviceName: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let wasActive = isActiveLocked()
+        isSpeakerOutput = isSpeaker
+        let nowActive = isActiveLocked()
+        if wasActive != nowActive || nowActive {
+            resetLocked()
+        }
+        logStateLocked(reason: "route", deviceName: deviceName)
+    }
+
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        resetLocked()
+    }
+
+    private func resetLocked() {
+        remoteResidual.removeAll(keepingCapacity: true)
+        micResidual.removeAll(keepingCapacity: true)
+        pendingRenderBlocks = 0
+        lastRenderUptimeNs = DispatchTime.now().uptimeNanoseconds
+        if let h = handle {
+            roso_aec_reset(h)
+            roso_aec_set_stream_delay_ms(h, 40)
+        }
+    }
+
+    func feedRemote(_ pcm16: UnsafeBufferPointer<Int16>) {
+        guard !pcm16.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard isActiveLocked(), let h = handle else { return }
+
+        remoteResidual.append(contentsOf: pcm16)
+        // Bound stale far-end backlog to 100ms (1600 samples) if capture callbacks lag.
+        if remoteResidual.count > frameSamples * 10 {
+            remoteResidual.removeFirst(remoteResidual.count - frameSamples * 10)
+        }
+
+        var offset = 0
+        let total = remoteResidual.count
+        while offset + frameSamples <= total {
+            for i in 0..<frameSamples {
+                blockIn[i] = remoteResidual[offset + i]
+            }
+            _ = blockIn.withUnsafeBufferPointer { buf in
+                roso_aec_process_render_i16(h, buf.baseAddress, frameSamples)
+            }
+            pendingRenderBlocks = min(16, pendingRenderBlocks + 1)
+            lastRenderUptimeNs = DispatchTime.now().uptimeNanoseconds
+            offset += frameSamples
+        }
+        if offset > 0 {
+            remoteResidual.removeFirst(offset)
+        }
+    }
+
+    func processMic(_ pcm16: UnsafeBufferPointer<Int16>) -> [Int16] {
+        guard !pcm16.isEmpty else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard isActiveLocked(), let h = handle else {
+            remoteResidual.removeAll(keepingCapacity: true)
+            micResidual.removeAll(keepingCapacity: true)
+            pendingRenderBlocks = 0
+            return Array(pcm16)
+        }
+
+        micResidual.append(contentsOf: pcm16)
+        if micResidual.count < frameSamples {
+            return []
+        }
+
+        var output = [Int16]()
+        output.reserveCapacity(micResidual.count)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+
+        var offset = 0
+        let total = micResidual.count
+        while offset + frameSamples <= total {
+            if pendingRenderBlocks > 0 {
+                pendingRenderBlocks -= 1
+            } else if nowNs > lastRenderUptimeNs && nowNs - lastRenderUptimeNs > 40_000_000 {
+                // Keep AEC3 reverse-stream timing synchronized during OS silence when SCStream stalls.
+                _ = zeroBlock.withUnsafeBufferPointer { buf in
+                    roso_aec_process_render_i16(h, buf.baseAddress, frameSamples)
+                }
+            }
+
+            for i in 0..<frameSamples {
+                blockIn[i] = micResidual[offset + i]
+            }
+            let rc = blockIn.withUnsafeBufferPointer { inBuf in
+                blockOut.withUnsafeMutableBufferPointer { outBuf in
+                    roso_aec_process_capture_i16(h, inBuf.baseAddress, outBuf.baseAddress, frameSamples)
+                }
+            }
+            if rc == 0 {
+                output.append(contentsOf: blockOut)
+            } else {
+                output.append(contentsOf: blockIn)
+            }
+            offset += frameSamples
+        }
+        if offset > 0 {
+            micResidual.removeFirst(offset)
+        }
+        return output
+    }
+
+    func stats() -> RosoAecStats {
+        lock.lock()
+        defer { lock.unlock() }
+        var st = RosoAecStats()
+        if let h = handle {
+            roso_aec_get_stats(h, &st)
+        }
+        return st
+    }
+}
 
 enum TrackTag: UInt8 {
     case mic = 0x01
@@ -238,13 +658,15 @@ final class FramedStdoutWriter: @unchecked Sendable {
 // on Bluetooth devices) and downsamples to 16kHz mono Int16 in user space.
 final class SystemAudioOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let writer: FramedStdoutWriter
+    private let aec: DualTrackAecProcessor?
     private let targetRate: Double = 16000.0
     private var fractionalPhase: Double = 0.0
     private var prevSample: Float = 0.0
     private var lastSourceRate: Double = 0.0
 
-    init(writer: FramedStdoutWriter) {
+    init(writer: FramedStdoutWriter, aec: DualTrackAecProcessor? = nil) {
         self.writer = writer
+        self.aec = aec
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -363,7 +785,10 @@ final class SystemAudioOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unch
 
         let pcm16 = downsampleTo16k(mono: mono, srcRate: srcRate)
         if !pcm16.isEmpty {
-            pcm16.withUnsafeBufferPointer { writer.write(track: .remote, pcm16: $0) }
+            pcm16.withUnsafeBufferPointer { buf in
+                aec?.feedRemote(buf)
+                writer.write(track: .remote, pcm16: buf)
+            }
         }
     }
 
@@ -426,16 +851,18 @@ final class SystemAudioOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unch
 // that opens a competing output stream on Bluetooth headphones.
 final class InputOnlyMicCapture: @unchecked Sendable {
     private let writer: FramedStdoutWriter
+    private let aec: DualTrackAecProcessor?
     private let controlQueue = DispatchQueue(label: "roso.mic.control")
     private let callbackQueue = DispatchQueue(label: "roso.mic.callback", qos: .userInitiated)
     private var queueRef: AudioQueueRef?
     private var restartWorkItem: DispatchWorkItem?
     private var listenerInstalled = false
-    private let bufferCount = 4
-    private let bufferByteSize: UInt32 = 1280 // 640 samples = 40ms @ 16kHz Int16 mono
+    private let bufferCount = 6
+    private let bufferByteSize: UInt32 = 640 // 320 samples = 20ms @ 16kHz Int16 mono (2 x 10ms AEC3 frames)
 
-    init(writer: FramedStdoutWriter) {
+    init(writer: FramedStdoutWriter, aec: DualTrackAecProcessor? = nil) {
         self.writer = writer
+        self.aec = aec
     }
 
     func start() {
@@ -473,7 +900,14 @@ final class InputOnlyMicCapture: @unchecked Sendable {
                 let sampleCount = byteSize / MemoryLayout<Int16>.size
                 let samples = buf.pointee.mAudioData.assumingMemoryBound(to: Int16.self)
                 let ptr = UnsafeBufferPointer(start: samples, count: sampleCount)
-                self.writer.write(track: .mic, pcm16: ptr)
+                if let aec = self.aec {
+                    let processed = aec.processMic(ptr)
+                    if !processed.isEmpty {
+                        processed.withUnsafeBufferPointer { self.writer.write(track: .mic, pcm16: $0) }
+                    }
+                } else {
+                    self.writer.write(track: .mic, pcm16: ptr)
+                }
             }
             _ = AudioQueueEnqueueBuffer(aq, buf, 0, nil)
         }
@@ -518,6 +952,7 @@ final class InputOnlyMicCapture: @unchecked Sendable {
             guard let self else { return }
             self.restartWorkItem?.cancel()
             let item = DispatchWorkItem { [weak self] in
+                self?.aec?.reset()
                 self?.startQueueLocked()
             }
             self.restartWorkItem = item
@@ -545,13 +980,83 @@ final class InputOnlyMicCapture: @unchecked Sendable {
 
 @main
 struct RosoAudioCaptureMain {
+    private static func runSelfTestAec() -> Int32 {
+        let rate = 16_000
+        let frame = 160
+        let totalSamples = 4 * rate
+        let delaySamples = 800 // 50ms acoustic delay
+        var far = [Int16](repeating: 0, count: totalSamples)
+        var rawMic = [Int16](repeating: 0, count: totalSamples)
+
+        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+        var prev: Float = 0.0
+        var farF32 = [Float](repeating: 0, count: totalSamples)
+        for i in 0..<totalSamples {
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            let white = Float(state >> 40) / Float(UInt64(1) << 24) * 2.0 - 1.0
+            let env = 0.65 + 0.35 * sin(2.0 * Float.pi * Float(i) / 3200.0)
+            prev = 0.72 * prev + 0.28 * white
+            let s = max(-0.95, min(0.95, prev * env * 0.55))
+            farF32[i] = s
+            far[i] = Int16((s * 32767.0).rounded())
+            if i >= delaySamples {
+                let echo = 0.42 * farF32[i - delaySamples]
+                rawMic[i] = Int16((max(-0.95, min(0.95, echo)) * 32767.0).rounded())
+            }
+        }
+
+        let processor = DualTrackAecProcessor(captureMode: "dual", aecMode: .on, initialSpeakerOutput: true)
+        var clean = [Int16]()
+        clean.reserveCapacity(totalSamples)
+
+        for chunk in 0..<(totalSamples / frame) {
+            let start = chunk * frame
+            far[start..<(start + frame)].withUnsafeBufferPointer { processor.feedRemote($0) }
+            let out = rawMic[start..<(start + frame)].withUnsafeBufferPointer { processor.processMic($0) }
+            clean.append(contentsOf: out)
+        }
+
+        let tailStart = totalSamples - rate
+        func rms(_ slice: ArraySlice<Int16>) -> Double {
+            let sumSq = slice.reduce(0.0) { $0 + Double($1) * Double($1) }
+            return sqrt(sumSq / Double(max(1, slice.count)))
+        }
+        let rawRms = rms(rawMic[tailStart..<totalSamples])
+        let cleanRms = rms(clean[tailStart..<totalSamples])
+        let attenuationDb = 20.0 * log10(rawRms / max(cleanRms, 1e-6))
+        let stats = processor.stats()
+        print(
+            String(
+                format: "AEC self-test %@: attenuation=%.2f dB, erle=%.2f dB (rawRms=%.1f, cleanRms=%.1f)",
+                attenuationDb >= 15.0 ? "PASS" : "FAIL",
+                attenuationDb,
+                stats.erle_db,
+                rawRms,
+                cleanRms
+            )
+        )
+        return attenuationDb >= 15.0 ? 0 : 1
+    }
+
     static func main() async {
         let args = CommandLine.arguments
+        if args.contains("--self-test-aec") {
+            exit(runSelfTestAec())
+        }
+
         var mode = "dual"
         if let idx = args.firstIndex(of: "--mode"), idx + 1 < args.count {
             let candidate = args[idx + 1]
             if candidate == "mic" || candidate == "remote" || candidate == "dual" {
                 mode = candidate
+            }
+        }
+        var aecMode: AecMode = .auto
+        if let idx = args.firstIndex(of: "--aec"), idx + 1 < args.count {
+            if let parsed = AecMode(rawValue: args[idx + 1]) {
+                aecMode = parsed
             }
         }
 
@@ -561,10 +1066,29 @@ struct RosoAudioCaptureMain {
         )
         defer { ProcessInfo.processInfo.endActivity(activity) }
 
+        let aecHolder: DualTrackAecProcessor?
+        var monitorHolder: OutputSpeakerMonitor?
+        if mode == "dual" {
+            let aec = DualTrackAecProcessor(
+                captureMode: mode,
+                aecMode: aecMode,
+                initialSpeakerOutput: false
+            )
+            let monitor = OutputSpeakerMonitor { isSpeaker, deviceName in
+                aec.updateOutputRoute(isSpeaker: isSpeaker, deviceName: deviceName)
+            }
+            let initialRoute = monitor.start()
+            aec.updateOutputRoute(isSpeaker: initialRoute.isSpeaker, deviceName: initialRoute.deviceName)
+            monitorHolder = monitor
+            aecHolder = aec
+        } else {
+            aecHolder = nil
+        }
+
         let writer = FramedStdoutWriter()
         var micHolder: InputOnlyMicCapture?
         if mode != "remote" {
-            let mic = InputOnlyMicCapture(writer: writer)
+            let mic = InputOnlyMicCapture(writer: writer, aec: aecHolder)
             mic.start()
             micHolder = mic
         }
@@ -600,7 +1124,7 @@ struct RosoAudioCaptureMain {
                     config.channelCount = 1
                     config.excludesCurrentProcessAudio = true
 
-                    let output = SystemAudioOutput(writer: writer)
+                    let output = SystemAudioOutput(writer: writer, aec: aecHolder)
                     let stream = SCStream(filter: filter, configuration: config, delegate: output)
                     try stream.addStreamOutput(
                         output,
@@ -623,7 +1147,7 @@ struct RosoAudioCaptureMain {
             }
         }
 
-        withExtendedLifetime((activity, micHolder, player, streamHolder, outputHolder)) {
+        withExtendedLifetime((activity, monitorHolder, aecHolder, micHolder, player, streamHolder, outputHolder)) {
             RunLoop.main.run()
         }
     }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"os"
 	"os/exec"
 	"time"
 )
@@ -27,6 +28,16 @@ func NormalizeMode(mode string) string {
 	}
 }
 
+// NormalizeAecMode validates acoustic echo cancellation mode ("auto", "on", or "off"), defaulting to "auto".
+func NormalizeAecMode(mode string) string {
+	switch mode {
+	case "auto", "on", "off":
+		return mode
+	default:
+		return "auto"
+	}
+}
+
 // Frame carries a single 16kHz mono PCM16 chunk for either mic or remote system audio.
 type Frame struct {
 	Track   byte
@@ -44,6 +55,17 @@ type BidirectionalSource interface {
 	Source
 	SupportsPlayback() bool
 	StreamWithPlayback(ctx context.Context, mode string, out chan<- Frame, playbackIn <-chan []byte) error
+}
+
+// AecStreamSource allows passing per-stream AEC mode overrides ("auto" | "on" | "off").
+type AecStreamSource interface {
+	StreamWithAecPlayback(
+		ctx context.Context,
+		mode string,
+		aecMode string,
+		out chan<- Frame,
+		playbackIn <-chan []byte,
+	) error
 }
 
 // EncodeBinaryPacket serializes a frame into [trackByte][Int16LE...] wire format.
@@ -203,6 +225,7 @@ func ReadFramedStream(ctx context.Context, r io.Reader, out chan<- Frame) error 
 // SubprocessSource runs the native Swift ScreenCaptureKit/CoreAudio helper binary.
 type SubprocessSource struct {
 	BinaryPath string
+	AecMode    string
 }
 
 func (s *SubprocessSource) Name() string {
@@ -213,8 +236,18 @@ func (s *SubprocessSource) SupportsPlayback() bool {
 	return true
 }
 
+func (s *SubprocessSource) ResolveAecMode(requested string) string {
+	if requested != "" {
+		return NormalizeAecMode(requested)
+	}
+	if s.AecMode != "" {
+		return NormalizeAecMode(s.AecMode)
+	}
+	return NormalizeAecMode(os.Getenv("ROSO_AEC_MODE"))
+}
+
 func (s *SubprocessSource) Stream(ctx context.Context, mode string, out chan<- Frame) error {
-	return s.StreamWithPlayback(ctx, mode, out, nil)
+	return s.StreamWithAecPlayback(ctx, mode, "", out, nil)
 }
 
 func (s *SubprocessSource) StreamWithPlayback(
@@ -223,8 +256,19 @@ func (s *SubprocessSource) StreamWithPlayback(
 	out chan<- Frame,
 	playbackIn <-chan []byte,
 ) error {
+	return s.StreamWithAecPlayback(ctx, mode, "", out, playbackIn)
+}
+
+func (s *SubprocessSource) StreamWithAecPlayback(
+	ctx context.Context,
+	mode string,
+	aecMode string,
+	out chan<- Frame,
+	playbackIn <-chan []byte,
+) error {
 	mode = NormalizeMode(mode)
-	cmd := exec.CommandContext(ctx, s.BinaryPath, "--mode", mode)
+	resolvedAec := s.ResolveAecMode(aecMode)
+	cmd := exec.CommandContext(ctx, s.BinaryPath, "--mode", mode, "--aec", resolvedAec)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err

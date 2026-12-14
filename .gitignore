@@ -9,6 +9,7 @@ evals/runs/
 .roso-vault/
 .build/
 apps/macos/swift/.build/
+apps/macos/aec/target/
 .venv/
 __pycache__/
 *.pyc

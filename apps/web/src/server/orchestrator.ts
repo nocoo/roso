@@ -1115,6 +1115,94 @@ export function extractJsonObject(raw: string): Record<string, unknown> | null {
 	}
 }
 
+export interface CrossTrackEchoCandidate {
+	text: string
+	startMs: number
+	endMs: number
+}
+
+function normalizeEchoText(raw: string): string {
+	return raw.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
+}
+
+function charBigrams(norm: string): string[] {
+	const out: string[] = []
+	for (let i = 0; i < norm.length - 1; i++) {
+		out.push(norm.slice(i, i + 2))
+	}
+	return out
+}
+
+function matchesRemoteCandidate(micNorm: string, remNorm: string): boolean {
+	if (micNorm === remNorm) return true
+	const isPureAscii = /^[\x20-\x7f]+$/.test(micNorm)
+	const minContainmentLen = isPureAscii ? 10 : 4
+	if (micNorm.length >= minContainmentLen && remNorm.includes(micNorm)) return true
+	if (
+		remNorm.length >= minContainmentLen &&
+		micNorm.includes(remNorm) &&
+		remNorm.length / micNorm.length >= 0.75
+	) {
+		return true
+	}
+	if (micNorm.length < 4 || remNorm.length < 4) return false
+
+	const remCounts = new Map<string, number>()
+	for (const bg of charBigrams(remNorm)) {
+		remCounts.set(bg, (remCounts.get(bg) ?? 0) + 1)
+	}
+	const micBigrams = charBigrams(micNorm)
+	let hits = 0
+	for (const bg of micBigrams) {
+		const left = remCounts.get(bg) ?? 0
+		if (left > 0) {
+			hits += 1
+			remCounts.set(bg, left - 1)
+		}
+	}
+	return hits / micBigrams.length >= 0.72
+}
+
+export function isCrossTrackEcho(
+	micText: string,
+	micStartMs: number,
+	micEndMs: number,
+	recentRemoteTurns: readonly CrossTrackEchoCandidate[],
+	remoteInterim?: { text: string; updatedAtMs: number; nowMs: number } | null,
+): boolean {
+	const micNorm = normalizeEchoText(micText)
+	if (micNorm.length < 2) return false
+
+	const windowStart = micStartMs - 2500
+	const windowEnd = micEndMs + 1500
+	const candidates: string[] = []
+	const overlappingNorms: string[] = []
+
+	for (const turn of recentRemoteTurns) {
+		if (turn.endMs >= windowStart && turn.startMs <= windowEnd) {
+			const norm = normalizeEchoText(turn.text)
+			if (norm.length >= 2) {
+				candidates.push(norm)
+				overlappingNorms.push(norm)
+			}
+		}
+	}
+	if (overlappingNorms.length >= 2) {
+		candidates.push(overlappingNorms.slice(-2).join(''))
+	}
+	if (remoteInterim && remoteInterim.nowMs - remoteInterim.updatedAtMs <= 3000) {
+		const interimNorm = normalizeEchoText(remoteInterim.text)
+		if (interimNorm.length >= 2) {
+			candidates.push(interimNorm)
+			if (overlappingNorms.length >= 1) {
+				candidates.push(`${overlappingNorms[overlappingNorms.length - 1]}${interimNorm}`)
+			}
+		}
+	}
+
+	return candidates.some((cand) => matchesRemoteCandidate(micNorm, cand))
+}
+
 const DEFAULT_IDLE_WARNING_MS = 180_000
 const DEFAULT_IDLE_AUTO_END_MS = 300_000
 const DEFAULT_IDLE_CHECK_INTERVAL_MS = 5_000
@@ -1196,6 +1284,7 @@ interface ActiveSession {
 	diarReconnectAttempts: number
 	speakerOverrides: Map<string, string>
 	lastRawSpeakerByTrack: Partial<Record<AudioTrack, string>>
+	lastRemoteInterim: { text: string; updatedAtMs: number } | null
 	lastTranscriptActivityAtMs: number
 	idleWarningEmitted: boolean
 	idleTimer: ReturnType<typeof setInterval> | null
@@ -1730,6 +1819,7 @@ export class MeetingOrchestrator {
 			diarReconnectAttempts: 0,
 			speakerOverrides: new Map(),
 			lastRawSpeakerByTrack: {},
+			lastRemoteInterim: null,
 			lastTranscriptActivityAtMs: Date.now(),
 			idleWarningEmitted: false,
 			idleTimer: null,
@@ -2313,9 +2403,29 @@ export class MeetingOrchestrator {
 		this.markTranscriptActivity(session)
 		const startMs = Math.max(0, ev.startMs)
 		const endMs = Math.max(startMs + 200, ev.endMs)
-		const currentEntities = this.vault.getMeeting(session.meetingId)?.workspace.entities ?? []
+		const existingMeeting = this.vault.getMeeting(session.meetingId)
+		const currentEntities = existingMeeting?.workspace.entities ?? []
+		const recentRemoteTurns =
+			session.mode === 'dual' && ev.track === 'mic' && existingMeeting
+				? existingMeeting.turns.filter((t) => t.track === 'remote' && t.final).slice(-6)
+				: []
 
 		if (ev.type === 'interim') {
+			const trimmedInterim = ev.text.trim()
+			if (ev.track === 'remote') {
+				session.lastRemoteInterim = { text: trimmedInterim, updatedAtMs: Date.now() }
+			} else if (
+				session.mode === 'dual' &&
+				isCrossTrackEcho(
+					trimmedInterim,
+					startMs,
+					endMs,
+					recentRemoteTurns,
+					session.lastRemoteInterim ? { ...session.lastRemoteInterim, nowMs: Date.now() } : null,
+				)
+			) {
+				return
+			}
 			const baseSpeaker =
 				ev.track === session.diarTrack &&
 				session.hasLiveDiarization &&
@@ -2332,7 +2442,7 @@ export class MeetingOrchestrator {
 					at: formatMsClock(startMs),
 					track: ev.track,
 					speaker,
-					text: ev.text.trim(),
+					text: trimmedInterim,
 					...(ev.confirmedText !== undefined ? { confirmedText: ev.confirmedText } : {}),
 					...(ev.hypothesisText !== undefined ? { hypothesisText: ev.hypothesisText } : {}),
 					startMs,
@@ -2341,6 +2451,10 @@ export class MeetingOrchestrator {
 				},
 			})
 			return
+		}
+
+		if (ev.track === 'remote') {
+			session.lastRemoteInterim = null
 		}
 
 		let resolvedSpeaker = ev.speakerLabel
@@ -2357,9 +2471,28 @@ export class MeetingOrchestrator {
 		session.lastRawSpeakerByTrack[ev.track] = resolvedSpeaker
 		const speaker = this.resolveEffectiveSpeaker(session, resolvedSpeaker, currentEntities)
 
-		// Final turn-level safety net: suppress or trim overlapping echoes within the current live stream
-		const existingMeeting = this.vault.getMeeting(session.meetingId)
+		// Final turn-level safety net: suppress overlapping same-stream echoes and cross-track acoustic bleed
 		let finalText = ev.text.trim()
+		if (
+			session.mode === 'dual' &&
+			ev.track === 'mic' &&
+			isCrossTrackEcho(
+				finalText,
+				startMs,
+				endMs,
+				recentRemoteTurns,
+				session.lastRemoteInterim ? { ...session.lastRemoteInterim, nowMs: Date.now() } : null,
+			)
+		) {
+			this.emitTelemetry({
+				kind: 'stt',
+				status: 'ok',
+				label: '已抑制外放回声',
+				detail: finalText.slice(0, 60),
+				meetingId: session.meetingId,
+			})
+			return
+		}
 		if (existingMeeting && session.turnSeq > session.sessionStartTurnSeq) {
 			const currentStreamTurns = existingMeeting.turns
 				.slice(-(session.turnSeq - session.sessionStartTurnSeq))

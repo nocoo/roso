@@ -59,12 +59,25 @@ func TestHealthAndPermissionsEndpoints(t *testing.T) {
 		Helper string   `json:"helper"`
 		Engine string   `json:"engine"`
 		Tracks []string `json:"tracks"`
+		Aec    string   `json:"aec"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("failed to decode body: %v", err)
 	}
-	if payload.Status != "ok" || payload.Helper != "roso-macos" || len(payload.Tracks) != 2 {
+	if payload.Status != "ok" || payload.Helper != "roso-macos" || len(payload.Tracks) != 2 || payload.Aec != "none" {
 		t.Fatalf("unexpected health payload: %+v", payload)
+	}
+
+	swiftRec := httptest.NewRecorder()
+	NewHandlerWithSource(&capture.SubprocessSource{}).ServeHTTP(swiftRec, req)
+	var swiftHealth struct {
+		Aec string `json:"aec"`
+	}
+	if err := json.Unmarshal(swiftRec.Body.Bytes(), &swiftHealth); err != nil {
+		t.Fatalf("decode swift health failed: %v", err)
+	}
+	if swiftHealth.Aec != "webrtc-aec3" {
+		t.Fatalf("expected aec=webrtc-aec3 for SubprocessSource, got %q", swiftHealth.Aec)
 	}
 
 	permReq := httptest.NewRequest(http.MethodPost, "/open-permissions", nil)

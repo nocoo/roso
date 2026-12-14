@@ -41,6 +41,10 @@ func NewHandlerWithSource(src capture.Source) http.Handler {
 	mux := http.NewServeMux()
 	bidiSrc, hasBidi := src.(capture.BidirectionalSource)
 	supportsPlayback := hasBidi && bidiSrc.SupportsPlayback()
+	aecEngine := "none"
+	if src.Name() == "screencapturekit-swift" {
+		aecEngine = "webrtc-aec3"
+	}
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		if !IsAllowedOrigin(r.Header.Get("Origin")) {
@@ -54,6 +58,7 @@ func NewHandlerWithSource(src capture.Source) http.Handler {
 			"engine":   src.Name(),
 			"tracks":   []string{"mic", "remote"},
 			"playback": supportsPlayback,
+			"aec":      aecEngine,
 		})
 	})
 
@@ -84,6 +89,7 @@ func NewHandlerWithSource(src capture.Source) http.Handler {
 		defer ws.Close()
 
 		mode := capture.NormalizeMode(r.URL.Query().Get("mode"))
+		aecMode := r.URL.Query().Get("aec")
 
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
@@ -112,7 +118,9 @@ func NewHandlerWithSource(src capture.Source) http.Handler {
 
 		frames := make(chan capture.Frame, 64)
 		go func() {
-			if supportsPlayback {
+			if aecSrc, ok := src.(capture.AecStreamSource); ok {
+				_ = aecSrc.StreamWithAecPlayback(ctx, mode, aecMode, frames, playbackIn)
+			} else if supportsPlayback {
 				_ = bidiSrc.StreamWithPlayback(ctx, mode, frames, playbackIn)
 			} else {
 				_ = src.Stream(ctx, mode, frames)
