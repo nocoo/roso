@@ -474,8 +474,8 @@ body::before {
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;
-	gap: var(--basalt-space-sm);
-	padding-top: var(--basalt-space-xs);
+	gap: var(--basalt-space-md);
+	padding-top: var(--basalt-space-sm);
 }
 
 .roso-meeting-aside {
@@ -552,7 +552,7 @@ body::before {
 .roso-entity-grid {
 	display: grid;
 	grid-template-columns: minmax(0, 1fr);
-	gap: var(--basalt-space-sm);
+	gap: var(--basalt-space-lg);
 }
 
 @container (min-width: 460px) {
@@ -565,7 +565,7 @@ body::before {
 	display: block;
 	width: 100%;
 	min-width: 0;
-	padding: 0.5rem 0.625rem;
+	padding: 0.5625rem 0.75rem;
 	border-radius: var(--basalt-radius-md);
 	border: 1px solid hsl(var(--basalt-border) / 0.72);
 	background: var(--roso-well);
@@ -2295,7 +2295,7 @@ body::before {
 .roso-kpi-strip {
 	display: grid;
 	grid-template-columns: repeat(2, minmax(0, 1fr));
-	gap: var(--basalt-space-sm);
+	gap: var(--basalt-space-layout-sm);
 }
 
 @media (min-width: 1024px) {
@@ -2309,8 +2309,8 @@ body::before {
 	overflow: hidden;
 	display: flex;
 	align-items: center;
-	gap: 0.625rem;
-	padding: 0.625rem 0.75rem;
+	gap: 0.75rem;
+	padding: 0.75rem 0.875rem;
 	border-radius: var(--basalt-radius-lg);
 	background: hsl(var(--basalt-card));
 	box-shadow: inset 0 0 0 1px hsl(var(--basalt-border) / 0.78);
@@ -2452,7 +2452,7 @@ body::before {
 .roso-deliverable-grid {
 	display: grid;
 	grid-template-columns: repeat(1, minmax(0, 1fr));
-	gap: var(--basalt-space-sm);
+	gap: var(--basalt-space-layout-sm);
 }
 
 @media (min-width: 640px) {
@@ -2461,12 +2461,18 @@ body::before {
 	}
 }
 
+@media (min-width: 1024px) {
+	.roso-deliverable-grid {
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+	}
+}
+
 .roso-deliverable-card {
 	display: flex;
 	align-items: center;
 	gap: 0.75rem;
 	width: 100%;
-	padding: 0.75rem 0.875rem;
+	padding: 0.875rem 1rem;
 	border: 1px solid hsl(var(--basalt-border) / 0.8);
 	border-radius: var(--basalt-radius-lg);
 	background: hsl(var(--basalt-card));
@@ -2484,15 +2490,23 @@ body::before {
 	transform: translateY(-1px);
 }
 
-.roso-deliverable-card.is-amber {
+.roso-deliverable-card.is-amber,
+.roso-file-icon.is-amber {
 	--roso-deliv-accent: #f59e0b;
 }
 
-.roso-deliverable-card.is-indigo {
+.roso-deliverable-card.is-rose,
+.roso-file-icon.is-rose {
+	--roso-deliv-accent: #e11d48;
+}
+
+.roso-deliverable-card.is-indigo,
+.roso-file-icon.is-indigo {
 	--roso-deliv-accent: #6366f1;
 }
 
-.roso-deliverable-icon {
+.roso-deliverable-icon,
+.roso-file-icon {
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
@@ -2504,7 +2518,8 @@ body::before {
 	flex-shrink: 0;
 }
 
-.roso-deliverable-icon svg {
-	width: 1.0625rem;
-	height: 1.0625rem;
+.roso-deliverable-icon svg,
+.roso-file-icon svg {
+	width: var(--basalt-size-icon-lg);
+	height: var(--basalt-size-icon-lg);
 }

@@ -10,6 +10,7 @@ import {
 	findMatchingNodeIdByMs,
 	findNearestTurnIndexByMs,
 	formatCompactDuration,
+	formatDocumentTitle,
 	formatDurationClock,
 	formatNotesAsMarkdown,
 	hydrateMeetingDetail,
@@ -1713,5 +1714,44 @@ describe('sessionState ViewModel reducer', () => {
 
 		state = reduceLiveWsEvent(state, { type: 'glossary_updated', terms: ['Rosō', 'D1'] })
 		assert.deepEqual(state.glossary, ['Rosō', 'D1'])
+	})
+
+	it('formats bilingual HTML document titles for live, paused, and all views', () => {
+		assert.equal(
+			formatDocumentTitle({
+				activeView: 'live',
+				locale: 'zh',
+				liveMeeting: { title: '架构周会', status: 'live' },
+			}),
+			'● 录制中 · 架构周会 — Rosō',
+		)
+		assert.equal(
+			formatDocumentTitle({
+				activeView: 'meetings',
+				locale: 'en',
+				liveMeeting: { title: 'Design Sync', status: 'paused' },
+			}),
+			'❚❚ Paused · Design Sync — Rosō',
+		)
+		assert.equal(
+			formatDocumentTitle({ activeView: 'review', locale: 'zh', activeTitle: 'Q4 规划' }),
+			'Q4 规划 · 会后复盘 — Rosō',
+		)
+		assert.equal(
+			formatDocumentTitle({ activeView: 'review', locale: 'en', activeTitle: null }),
+			'Review — Rosō',
+		)
+		assert.equal(
+			formatDocumentTitle({ activeView: 'meetings', locale: 'zh' }),
+			'会议库 — Rosō · 个人会议智能工作台',
+		)
+		assert.equal(
+			formatDocumentTitle({ activeView: 'meetings', locale: 'en' }),
+			'Meetings — Rosō · Meeting Intelligence Workspace',
+		)
+		assert.equal(formatDocumentTitle({ activeView: 'live', locale: 'zh' }), '实时会议 — Rosō')
+		assert.equal(formatDocumentTitle({ activeView: 'tags', locale: 'en' }), 'Tags — Rosō')
+		assert.equal(formatDocumentTitle({ activeView: 'sync', locale: 'zh' }), '云端同步 — Rosō')
+		assert.equal(formatDocumentTitle({ activeView: 'settings', locale: 'en' }), 'Settings — Rosō')
 	})
 })

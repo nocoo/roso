@@ -51,6 +51,7 @@ import {
 	Cloud,
 	CloudOff,
 	CloudUpload,
+	FileText,
 	FolderKanban,
 	Laptop,
 	Layers,
@@ -82,7 +83,7 @@ import {
 } from '../../shared/types.ts'
 import { formatDefaultMeetingTitle } from '../../shared/workspaceMarkdown.ts'
 import { MarkdownContent } from '../components/MarkdownContent.tsx'
-import { PluginRunModal } from '../components/PluginWidgets.tsx'
+import { type BuiltinPluginId, PluginRunModal } from '../components/PluginWidgets.tsx'
 import {
 	AudioLevelMeter,
 	recordingModeShortLabel,
@@ -238,7 +239,7 @@ export function MeetingsView({
 	} | null>(null)
 	const [creating, setCreating] = useState(false)
 	const [presetParentId, setPresetParentId] = useState<string | undefined>(undefined)
-	const [runningPlugin, setRunningPlugin] = useState<'pptx-deck' | 'weekly-report' | null>(null)
+	const [runningPlugin, setRunningPlugin] = useState<BuiltinPluginId | null>(null)
 	const [editingTitleId, setEditingTitleId] = useState<string | null>(null)
 	const [titleDraft, setTitleDraft] = useState('')
 	const [deleteTargets, setDeleteTargets] = useState<MeetingSummary[]>([])
@@ -389,14 +390,14 @@ export function MeetingsView({
 									dismissLabel={t('清除搜索条件', 'Clear search')}
 									onDismiss={() => onSearchQueryChange('')}
 								>
-									<Search className="size-basalt-icon-sm" />
+									<Search className="size-basalt-icon-sm shrink-0" />
 									{t('搜索：', 'Search: ')}
 									{searchQuery}
 								</Badge>
 							) : null}
 
 							{tags.length > 0 ? (
-								<div className="tag-filter-bar flex flex-wrap items-center gap-basalt-space-xs">
+								<div className="tag-filter-bar flex flex-wrap items-center gap-basalt-space-md">
 									<Toggle
 										variant="outline"
 										pressed={selectedTagId === null}
@@ -427,7 +428,7 @@ export function MeetingsView({
 							) : null}
 
 							{series.length > 0 ? (
-								<div className="flex flex-wrap items-center gap-basalt-space-xs">
+								<div className="flex flex-wrap items-center gap-basalt-space-md">
 									{series.slice(0, 6).map((item) => {
 										const activeSeries = selectedSeriesId === item.id
 										return (
@@ -438,7 +439,7 @@ export function MeetingsView({
 												onPressedChange={() => setSelectedSeriesId(activeSeries ? null : item.id)}
 												className="shrink-0 gap-basalt-control-gap whitespace-nowrap"
 											>
-												<Layers className="size-3 shrink-0 text-basalt-muted-foreground" />
+												<Layers className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
 												<span>{item.name}</span>
 											</Toggle>
 										)
@@ -447,7 +448,7 @@ export function MeetingsView({
 							) : null}
 
 							{meetings.length > 0 ? (
-								<div className="sync-filter-bar flex flex-wrap items-center gap-basalt-space-xs">
+								<div className="sync-filter-bar flex flex-wrap items-center gap-basalt-space-md">
 									<Toggle
 										variant="outline"
 										pressed={syncFilter === 'synced'}
@@ -456,7 +457,7 @@ export function MeetingsView({
 										}
 										className="shrink-0 gap-basalt-control-gap whitespace-nowrap"
 									>
-										<Cloud className="size-3 shrink-0 text-basalt-success" />
+										<Cloud className="size-basalt-icon-sm shrink-0 text-basalt-success" />
 										<span>{t(`已同步 (${syncedCount})`, `Synced (${syncedCount})`)}</span>
 									</Toggle>
 									<Toggle
@@ -467,7 +468,7 @@ export function MeetingsView({
 										}
 										className="shrink-0 gap-basalt-control-gap whitespace-nowrap"
 									>
-										<CloudOff className="size-3 shrink-0 text-basalt-muted-foreground" />
+										<CloudOff className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
 										<span>{t(`未同步 (${unsyncedCount})`, `Unsynced (${unsyncedCount})`)}</span>
 									</Toggle>
 								</div>
@@ -483,11 +484,11 @@ export function MeetingsView({
 						<span className="roso-kpi-icon" aria-hidden="true">
 							<Radio />
 						</span>
-						<div className="min-w-0 flex-1">
-							<div className="text-[11px] font-medium text-basalt-muted-foreground">
+						<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+							<div className="text-basalt-sm font-medium text-basalt-muted-foreground">
 								{t('会议总数', 'Meetings')}
 							</div>
-							<div className="flex items-baseline gap-1.5">
+							<div className="flex items-baseline gap-basalt-space-md">
 								<span className="font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
 									{vaultMetrics.totalMeetings}
 								</span>
@@ -511,8 +512,8 @@ export function MeetingsView({
 						<span className="roso-kpi-icon" aria-hidden="true">
 							<Clock />
 						</span>
-						<div className="min-w-0 flex-1">
-							<div className="text-[11px] font-medium text-basalt-muted-foreground">
+						<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+							<div className="text-basalt-sm font-medium text-basalt-muted-foreground">
 								{t('累计录音时长', 'Recorded Time')}
 							</div>
 							<div className="truncate font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
@@ -525,11 +526,11 @@ export function MeetingsView({
 						<span className="roso-kpi-icon" aria-hidden="true">
 							<Sparkles />
 						</span>
-						<div className="min-w-0 flex-1">
-							<div className="text-[11px] font-medium text-basalt-muted-foreground">
+						<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+							<div className="text-basalt-sm font-medium text-basalt-muted-foreground">
 								{t('已沉淀决策', 'Decisions')}
 							</div>
-							<div className="flex items-baseline gap-1.5">
+							<div className="flex items-baseline gap-basalt-space-md">
 								<span className="font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
 									{vaultMetrics.totalDecisions}
 								</span>
@@ -544,11 +545,11 @@ export function MeetingsView({
 						<span className="roso-kpi-icon" aria-hidden="true">
 							<FolderKanban />
 						</span>
-						<div className="min-w-0 flex-1">
-							<div className="text-[11px] font-medium text-basalt-muted-foreground">
+						<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+							<div className="text-basalt-sm font-medium text-basalt-muted-foreground">
 								{t('系列与交付产物', 'Series & Artifacts')}
 							</div>
-							<div className="flex items-baseline gap-1.5">
+							<div className="flex items-baseline gap-basalt-space-md">
 								<span className="font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
 									{vaultMetrics.seriesCount}
 								</span>
@@ -570,10 +571,10 @@ export function MeetingsView({
 					aria-label={t('跨会议知识库 AI', 'Cross-meeting Vault AI')}
 					data-testid="vault-ai-panel"
 				>
-					<div className="roso-vault-ai-inner space-y-basalt-space-sm">
-						<div className="flex flex-wrap items-center justify-between gap-basalt-space-sm">
-							<div className="flex items-center gap-basalt-space-xs">
-								<Sparkles className="size-4 text-basalt-primary" />
+					<div className="roso-vault-ai-inner space-y-basalt-space-md">
+						<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
+							<div className="flex items-center gap-basalt-space-lg">
+								<Sparkles className="size-basalt-icon-lg shrink-0 text-basalt-primary" />
 								<Text size="sm" bold>
 									{t('跨会议知识库 AI', 'Cross-Meeting Vault AI')}
 								</Text>
@@ -623,7 +624,7 @@ export function MeetingsView({
 							</Button>
 						</form>
 
-						<div className="flex flex-wrap gap-basalt-space-xs">
+						<div className="flex flex-wrap gap-basalt-space-md">
 							{(isEn ? VAULT_AI_PROMPTS_EN : VAULT_AI_PROMPTS_ZH).map((prompt) => (
 								<Button
 									key={prompt}
@@ -645,7 +646,7 @@ export function MeetingsView({
 							>
 								<MarkdownContent content={vaultAiResult.answer} />
 								{vaultAiResult.citedMeetings.length > 0 ? (
-									<div className="flex flex-wrap items-center gap-basalt-space-xs pt-1">
+									<div className="flex flex-wrap items-center gap-basalt-space-md pt-1">
 										<Text size="xs" tone="muted">
 											{t('参考会议：', 'Sources:')}
 										</Text>
@@ -786,7 +787,7 @@ export function MeetingsView({
 																	<span className="roso-meeting-meta">
 																		{meeting.seriesName ? (
 																			<Badge tone="neutral">
-																				<Layers className="size-basalt-icon-sm" />
+																				<Layers className="size-basalt-icon-sm shrink-0" />
 																				{meeting.seriesName}
 																			</Badge>
 																		) : null}
@@ -794,7 +795,7 @@ export function MeetingsView({
 																		localDeviceName &&
 																		meeting.sourceDeviceName !== localDeviceName ? (
 																			<Badge tone="info">
-																				<Laptop className="size-basalt-icon-sm" />
+																				<Laptop className="size-basalt-icon-sm shrink-0" />
 																				{meeting.sourceDeviceName}
 																			</Badge>
 																		) : null}
@@ -828,7 +829,7 @@ export function MeetingsView({
 																		{formatDurationClock(meeting.durationSec)}
 																	</span>
 																)}
-																<span className="inline-flex items-center gap-basalt-space-xs">
+																<span className="inline-flex items-center gap-basalt-space-md">
 																	{meeting.status !== 'live' && meeting.status !== 'paused' ? (
 																		meeting.syncStatus === 'synced' ? (
 																			<Badge
@@ -836,7 +837,7 @@ export function MeetingsView({
 																				data-testid="meeting-sync-badge"
 																				data-sync-status="synced"
 																			>
-																				<Cloud className="size-basalt-icon-sm" />
+																				<Cloud className="size-basalt-icon-sm shrink-0" />
 																				{t('已同步', 'Synced')}
 																			</Badge>
 																		) : meeting.syncStatus === 'pending' ? (
@@ -845,7 +846,7 @@ export function MeetingsView({
 																				data-testid="meeting-sync-badge"
 																				data-sync-status="pending"
 																			>
-																				<CloudUpload className="size-basalt-icon-sm" />
+																				<CloudUpload className="size-basalt-icon-sm shrink-0" />
 																				{t('待同步', 'Pending')}
 																			</Badge>
 																		) : (
@@ -854,7 +855,7 @@ export function MeetingsView({
 																				data-testid="meeting-sync-badge"
 																				data-sync-status="local"
 																			>
-																				<CloudOff className="size-basalt-icon-sm" />
+																				<CloudOff className="size-basalt-icon-sm shrink-0" />
 																				{t('未同步', 'Local')}
 																			</Badge>
 																		)
@@ -881,7 +882,7 @@ export function MeetingsView({
 							<LayerCard.Header>
 								{editingTitleId === active.id ? (
 									<form
-										className="flex min-w-0 flex-1 items-center gap-basalt-space-xs"
+										className="flex min-w-0 flex-1 items-center gap-basalt-space-md"
 										onSubmit={(event) => {
 											event.preventDefault()
 											const clean = titleDraft.trim()
@@ -971,10 +972,10 @@ export function MeetingsView({
 										/>
 									</DescriptionList.Item>
 									<DescriptionList.Item term={t('云端同步', 'Cloud Sync')}>
-										<div className="flex flex-wrap items-center gap-basalt-space-xs">
+										<div className="flex flex-wrap items-center gap-basalt-space-md">
 											{active.syncStatus === 'synced' ? (
 												<Badge tone="success">
-													<Cloud className="size-basalt-icon-sm" />
+													<Cloud className="size-basalt-icon-sm shrink-0" />
 													{t(
 														`已同步${active.syncVersion ? ` v${active.syncVersion}` : ''}`,
 														`Synced${active.syncVersion ? ` v${active.syncVersion}` : ''}`,
@@ -982,7 +983,7 @@ export function MeetingsView({
 												</Badge>
 											) : active.syncStatus === 'pending' ? (
 												<Badge tone="warning">
-													<CloudUpload className="size-basalt-icon-sm" />
+													<CloudUpload className="size-basalt-icon-sm shrink-0" />
 													{t('待同步', 'Pending')}
 												</Badge>
 											) : active.syncStatus === 'live' ? (
@@ -991,7 +992,7 @@ export function MeetingsView({
 												</Badge>
 											) : (
 												<Badge tone="neutral">
-													<CloudOff className="size-basalt-icon-sm" />
+													<CloudOff className="size-basalt-icon-sm shrink-0" />
 													{t('未同步（仅本地）', 'Local only')}
 												</Badge>
 											)}
@@ -1006,7 +1007,7 @@ export function MeetingsView({
 										</div>
 									</DescriptionList.Item>
 									<DescriptionList.Item term={t('来源设备', 'Recorded On')}>
-										<div className="inline-flex items-center gap-1.5 text-basalt-sm text-basalt-foreground">
+										<div className="inline-flex items-center gap-basalt-space-md text-basalt-sm text-basalt-foreground">
 											<Laptop className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
 											<span className="truncate">
 												{active.sourceDeviceName || localDeviceName || t('本机', 'This Mac')}
@@ -1018,7 +1019,7 @@ export function MeetingsView({
 
 							<LayerCard.Body className="space-y-basalt-layout md:min-h-0 md:flex-1 md:overflow-y-auto">
 								{active.parentTitle ? (
-									<div className="flex items-center gap-basalt-space-xs text-basalt-sm text-basalt-muted-foreground">
+									<div className="flex items-center gap-basalt-space-md text-basalt-sm text-basalt-muted-foreground">
 										<Layers className="size-basalt-icon-sm shrink-0" />
 										<span>{t('关联前序会议', 'Follow-up to')}</span>
 										<strong className="font-semibold text-basalt-foreground">
@@ -1170,7 +1171,7 @@ export function MeetingsView({
 										)}
 							</Text>
 						</div>
-						<div className="flex flex-wrap items-center gap-basalt-space-xs">
+						<div className="flex flex-wrap items-center gap-basalt-space-md">
 							<Button
 								size="sm"
 								variant="ghost"
@@ -1192,19 +1193,23 @@ export function MeetingsView({
 												className="shrink-0 whitespace-nowrap"
 											>
 												{t('生成交付物', 'Deliverables')}
-												<ChevronDown className="size-3.5 opacity-80" />
+												<ChevronDown className="size-basalt-icon-sm shrink-0 opacity-80" />
 											</Button>
 										</DropdownMenuTrigger>
-										<DropdownMenuContent align="end" className="w-52">
+										<DropdownMenuContent align="end" className="w-56">
 											<DropdownMenuLabel>
 												{t('跨会议 AI 插件', 'Cross-Meeting Plugins')}
 											</DropdownMenuLabel>
 											<DropdownMenuItem onSelect={() => setRunningPlugin('pptx-deck')}>
-												<Presentation className="size-basalt-icon text-amber-500" />
+												<Presentation className="size-basalt-icon-lg shrink-0 text-amber-500" />
 												{t('合并汇报 PPTX', 'Combined PPTX Deck')}
 											</DropdownMenuItem>
+											<DropdownMenuItem onSelect={() => setRunningPlugin('pdf-report')}>
+												<FileText className="size-basalt-icon-lg shrink-0 text-rose-500" />
+												{t('合并 PDF 报告', 'Combined PDF Report')}
+											</DropdownMenuItem>
 											<DropdownMenuItem onSelect={() => setRunningPlugin('weekly-report')}>
-												<Mail className="size-basalt-icon text-indigo-500" />
+												<Mail className="size-basalt-icon-lg shrink-0 text-indigo-500" />
 												{t('汇总待办周报', 'Weekly Action Digest')}
 											</DropdownMenuItem>
 										</DropdownMenuContent>

@@ -67,6 +67,7 @@ import { useI18n } from '../i18n.tsx'
 import {
 	type AppViewTab,
 	filterMeetingsForView,
+	formatDocumentTitle,
 	formatDurationClock,
 } from '../viewmodels/sessionState.ts'
 import { useLiveTranslateAudio } from '../viewmodels/useLiveTranslateAudio.ts'
@@ -382,18 +383,22 @@ export function App() {
 			: (vm.state.meetings.find((m) => m.status === 'live' || m.status === 'paused') ?? null)
 	const isLive = liveMeeting !== null
 
+	const activeTitle = vm.state.activeDetail?.title
+	const liveMeetingTitle = liveMeeting?.title
+	const liveMeetingStatus =
+		liveMeeting?.status === 'live' || liveMeeting?.status === 'paused' ? liveMeeting.status : null
+
 	useEffect(() => {
-		if (!liveMeeting) {
-			document.title = 'Rosō'
-			return
-		}
-		const prefix =
-			liveMeeting.status === 'live' ? t('● 录制中', '● REC') : t('❚❚ 已暂停', '❚❚ Paused')
-		document.title = `${prefix} · ${liveMeeting.title} — Rosō`
-		return () => {
-			document.title = 'Rosō'
-		}
-	}, [liveMeeting, t])
+		document.title = formatDocumentTitle({
+			activeView: vm.state.activeView,
+			locale,
+			activeTitle,
+			liveMeeting:
+				liveMeetingTitle && liveMeetingStatus
+					? { title: liveMeetingTitle, status: liveMeetingStatus }
+					: null,
+		})
+	}, [vm.state.activeView, locale, activeTitle, liveMeetingTitle, liveMeetingStatus])
 	const activeLiveTranslateState = useMemo(() => {
 		if (!liveMeeting) return null
 		return (

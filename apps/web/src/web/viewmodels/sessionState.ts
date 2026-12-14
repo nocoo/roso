@@ -1565,3 +1565,43 @@ export function formatNotesAsMarkdown(meeting: MeetingDetail, locale: UiLocale =
 	}
 	return lines.join('\n').trim()
 }
+
+export function formatDocumentTitle(options: {
+	activeView: AppViewTab
+	locale: UiLocale
+	activeTitle?: string | null
+	liveMeeting?: { title: string; status: 'live' | 'paused' } | null
+}): string {
+	const { activeView, locale, activeTitle, liveMeeting } = options
+	const en = locale === 'en'
+	if (liveMeeting) {
+		if (liveMeeting.status === 'live') {
+			return en ? `● REC · ${liveMeeting.title} — Rosō` : `● 录制中 · ${liveMeeting.title} — Rosō`
+		}
+		return en
+			? `❚❚ Paused · ${liveMeeting.title} — Rosō`
+			: `❚❚ 已暂停 · ${liveMeeting.title} — Rosō`
+	}
+
+	switch (activeView) {
+		case 'review': {
+			const cleanTitle = activeTitle?.trim()
+			if (cleanTitle) {
+				return en ? `${cleanTitle} · Review — Rosō` : `${cleanTitle} · 会后复盘 — Rosō`
+			}
+			return en ? 'Review — Rosō' : '会后复盘 — Rosō'
+		}
+		case 'meetings':
+			return en
+				? 'Meetings — Rosō · Meeting Intelligence Workspace'
+				: '会议库 — Rosō · 个人会议智能工作台'
+		case 'live':
+			return en ? 'Live Meeting — Rosō' : '实时会议 — Rosō'
+		case 'tags':
+			return en ? 'Tags — Rosō' : '标签管理 — Rosō'
+		case 'sync':
+			return en ? 'Cloud Sync — Rosō' : '云端同步 — Rosō'
+		case 'settings':
+			return en ? 'Settings — Rosō' : '设置 — Rosō'
+	}
+}

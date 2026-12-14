@@ -212,7 +212,11 @@ export function LiveInterpretControls({
 					disabled={busy}
 					onClick={() => void applyPatch({ muted: !state.muted })}
 				>
-					{state.muted ? <VolumeX className="size-3.5" /> : <Volume2 className="size-3.5" />}
+					{state.muted ? (
+						<VolumeX className="size-basalt-icon shrink-0" />
+					) : (
+						<Volume2 className="size-basalt-icon shrink-0" />
+					)}
 				</button>
 			) : null}
 
@@ -232,8 +236,12 @@ export function LiveInterpretControls({
 						title={triggerTitle}
 						className={`roso-interpret-trigger ${state.enabled ? 'is-on' : ''} ${isSpeaking ? 'is-speaking' : ''} ${state.muted ? 'is-muted' : ''} ${isError ? 'is-error' : ''}`}
 					>
-						{isConnecting ? <Spinner size="sm" /> : <Headphones className="size-3.5 shrink-0" />}
-						<span className="font-basalt-mono text-[11px] font-semibold">
+						{isConnecting ? (
+							<Spinner size="sm" />
+						) : (
+							<Headphones className="size-basalt-icon shrink-0" />
+						)}
+						<span className="font-basalt-mono text-basalt-xs font-semibold">
 							{state.enabled ? lang.short : t('同传', 'Live')}
 						</span>
 						{isSpeaking ? (
@@ -250,8 +258,8 @@ export function LiveInterpretControls({
 					<div className="space-y-basalt-space-md p-basalt-space-lg">
 						<div className="flex items-start justify-between gap-basalt-space-sm">
 							<div className="min-w-0 space-y-0.5">
-								<div className="flex items-center gap-1.5">
-									<Headphones className="size-4 shrink-0 text-basalt-primary" />
+								<div className="flex items-center gap-basalt-space-md">
+									<Headphones className="size-basalt-icon-lg shrink-0 text-basalt-primary" />
 									<Text size="sm" className="font-semibold">
 										{t('实时语音同传', 'Live Voice Interpret')}
 									</Text>
@@ -346,10 +354,10 @@ export function LiveInterpretControls({
 												})
 											}
 										>
-											<span className="font-basalt-mono text-[11px] font-semibold">
+											<span className="font-basalt-mono text-basalt-xs font-semibold">
 												{item.short}
 											</span>
-											<span className="truncate text-[11px]">
+											<span className="truncate text-basalt-xs">
 												{isEn ? item.labelEn.split(' ')[0] : item.label.split(' ')[0]}
 											</span>
 										</button>
@@ -432,21 +440,21 @@ export function LiveInterpretControls({
 										]}
 									/>
 
-									<div className="flex items-center justify-between gap-2 text-[11px] text-basalt-muted-foreground">
+									<div className="flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
 										{state.activeOutputRoute === 'helper' ? (
-											<span className="inline-flex items-center gap-1 text-basalt-success">
-												<ShieldCheck className="size-3.5 shrink-0" />
+											<span className="inline-flex items-center gap-basalt-space-md text-basalt-success">
+												<ShieldCheck className="size-basalt-icon shrink-0" />
 												{t(
 													'macOS Helper 零回声直出（自动排除录制）',
 													'macOS Helper echo-free output (excluded from capture)',
 												)}
 											</span>
 										) : (
-											<span className="inline-flex items-center gap-1">
+											<span className="inline-flex items-center gap-basalt-space-md">
 												{mode !== 'mic' ? (
-													<AlertTriangle className="size-3.5 shrink-0 text-basalt-warning" />
+													<AlertTriangle className="size-basalt-icon shrink-0 text-basalt-warning" />
 												) : (
-													<Volume2 className="size-3.5 shrink-0 text-basalt-primary" />
+													<Volume2 className="size-basalt-icon shrink-0 text-basalt-primary" />
 												)}
 												{mode !== 'mic'
 													? helperPlaybackSupported
@@ -514,7 +522,7 @@ export function LiveInterpretControls({
 										}
 									}}
 								/>
-								<span className="w-10 shrink-0 text-right font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+								<span className="w-10 shrink-0 text-right font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 									{state.muted ? '0%' : `${volumeDraft}%`}
 								</span>
 								{state.enabled ? (
@@ -536,7 +544,7 @@ export function LiveInterpretControls({
 						{state.enabled ? (
 							<>
 								<Separator />
-								<div className="flex flex-wrap items-center justify-between gap-2 font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+								<div className="flex flex-wrap items-center justify-between gap-2 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 									<span>
 										{state.latencyMs !== null
 											? t(`首音 ${state.latencyMs}ms`, `TTFA ${state.latencyMs}ms`)
@@ -611,7 +619,7 @@ export function LiveInterpretRibbon({
 		>
 			<div className="flex shrink-0 items-center gap-1.5">
 				<span className="roso-interpret-ribbon-badge font-basalt-mono">
-					<Headphones className="size-3 shrink-0" />
+					<Headphones className="size-basalt-icon-sm shrink-0" />
 					<span>{lang.short}</span>
 					{isSpeaking ? (
 						<span className="roso-interpret-eq" aria-hidden="true">
@@ -657,13 +665,13 @@ export function LiveInterpretRibbon({
 					<Button
 						size="sm"
 						variant="secondary"
-						className="h-6 px-2 text-[11px]"
+						className="h-6 px-2 text-basalt-xs"
 						onClick={() => void audio.unlockAudio()}
 					>
 						{t('恢复声音', 'Unlock Audio')}
 					</Button>
 				) : (
-					<span className="hidden font-basalt-mono text-[11px] text-basalt-muted-foreground sm:inline">
+					<span className="hidden font-basalt-mono text-basalt-xs text-basalt-muted-foreground sm:inline">
 						{state.activeOutputRoute === 'helper' ? t('零回声', 'Echo-free') : 'Web Audio'}
 						{state.latencyMs !== null ? ` · ${state.latencyMs}ms` : ''}
 					</span>
@@ -678,7 +686,11 @@ export function LiveInterpretRibbon({
 					className={`roso-interpret-mute ${state.muted ? 'is-muted' : ''}`}
 					onClick={onToggleMute}
 				>
-					{state.muted ? <VolumeX className="size-3.5" /> : <Volume2 className="size-3.5" />}
+					{state.muted ? (
+						<VolumeX className="size-basalt-icon shrink-0" />
+					) : (
+						<Volume2 className="size-basalt-icon shrink-0" />
+					)}
 				</button>
 			</div>
 		</div>

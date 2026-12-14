@@ -154,6 +154,7 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 			})
 			const discovered = host.discover(vault)
 			assert.ok(discovered.some((p) => p.manifest.id === 'pptx-deck'))
+			assert.ok(discovered.some((p) => p.manifest.id === 'pdf-report'))
 			assert.ok(discovered.some((p) => p.manifest.id === 'weekly-report'))
 			assert.ok(discovered.some((p) => p.manifest.id === 'unprivileged'))
 
@@ -282,7 +283,7 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 			const multiRun = await host.runPlugin({
 				vault,
 				llm,
-				enabledPlugins: ['pptx-deck', 'weekly-report'],
+				enabledPlugins: ['pptx-deck', 'pdf-report', 'weekly-report'],
 				pluginId: 'weekly-report',
 				commandId: 'weekly-digest',
 				scope: 'workspace',
@@ -291,6 +292,46 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 			})
 			assert.equal(multiRun.status, 'succeeded')
 			assert.ok(multiRun.results.some((r) => r.kind === 'markdown'))
+
+			const pdfSingleRun = await host.runPlugin({
+				vault,
+				llm,
+				enabledPlugins: ['pdf-report'],
+				pluginId: 'pdf-report',
+				commandId: 'generate-meeting-pdf',
+				scope: 'meeting',
+				meetingIds: [m1.id],
+				inputs: { style: 'executive', includeTranscript: false },
+			})
+			assert.equal(pdfSingleRun.status, 'succeeded')
+			const pdfFile = pdfSingleRun.results.find((r) => r.kind === 'file')
+			assert.ok(pdfFile && pdfFile.kind === 'file')
+			assert.equal(pdfFile.mimeType, 'application/pdf')
+			assert.ok(pdfFile.sizeBytes > 400)
+			const pdfBytes = readFileSync(join(root, pdfFile.artifactRelPath)).toString('latin1')
+			assert.ok(pdfBytes.startsWith('%PDF-1.4'))
+			assert.ok(pdfBytes.trimEnd().endsWith('%%EOF'))
+			assert.ok(pdfSingleRun.results.some((r) => r.kind === 'markdown'))
+
+			const pdfMultiRun = await host.runPlugin({
+				vault,
+				llm,
+				enabledPlugins: ['pdf-report'],
+				pluginId: 'pdf-report',
+				commandId: 'generate-multi-pdf',
+				scope: 'workspace',
+				meetingIds: [m1.id, m2.id],
+				inputs: { reportTitle: 'W50 双会 PDF 汇整' },
+			})
+			assert.equal(pdfMultiRun.status, 'succeeded')
+			const multiPdfFile = pdfMultiRun.results.find((r) => r.kind === 'file')
+			assert.ok(multiPdfFile && multiPdfFile.kind === 'file')
+			assert.equal(multiPdfFile.mimeType, 'application/pdf')
+			assert.ok(
+				readFileSync(join(root, multiPdfFile.artifactRelPath))
+					.toString('latin1')
+					.startsWith('%PDF-1.4'),
+			)
 		} finally {
 			vault.close()
 		}

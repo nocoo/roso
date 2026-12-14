@@ -308,7 +308,7 @@ export function TagsView({
 															</Text>
 														</div>
 
-														<div className="flex shrink-0 items-center gap-basalt-space-xs">
+														<div className="flex shrink-0 items-center gap-basalt-space-md">
 															<Button
 																variant="ghost"
 																className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"

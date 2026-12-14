@@ -314,6 +314,40 @@ describe('Daemon HTTP & WS contract', () => {
 		const pptxBytes = Buffer.from(await dlRes.arrayBuffer())
 		assert.equal(pptxBytes.subarray(0, 2).toString('ascii'), 'PK')
 
+		// 6a. Run Node ESM pdf-report plugin and verify attachment vs ?inline=1 download
+		const pdfRunRes = await fetch(`${baseUrl}/api/plugins/pdf-report/run`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				commandId: 'generate-meeting-pdf',
+				scope: 'meeting',
+				meetingIds: [created.id],
+				inputs: { style: 'executive', includeTranscript: true },
+			}),
+		})
+		assert.equal(pdfRunRes.status, 200)
+		const { run: pdfRun } = (await pdfRunRes.json()) as { run: PluginRunRecord }
+		assert.equal(pdfRun.status, 'succeeded')
+		const pdfFile = pdfRun.results.find((r) => r.kind === 'file')
+		assert.ok(pdfFile && pdfFile.kind === 'file')
+		assert.equal(pdfFile.mimeType, 'application/pdf')
+
+		const pdfAttachRes = await fetch(
+			`${baseUrl}/api/artifacts/download?path=${encodeURIComponent(pdfFile.artifactRelPath)}`,
+		)
+		assert.equal(pdfAttachRes.status, 200)
+		assert.equal(pdfAttachRes.headers.get('content-type'), 'application/pdf')
+		assert.match(pdfAttachRes.headers.get('content-disposition') ?? '', /^attachment;/)
+
+		const pdfInlineRes = await fetch(
+			`${baseUrl}/api/artifacts/download?path=${encodeURIComponent(pdfFile.artifactRelPath)}&inline=1`,
+		)
+		assert.equal(pdfInlineRes.status, 200)
+		assert.equal(pdfInlineRes.headers.get('content-type'), 'application/pdf')
+		assert.match(pdfInlineRes.headers.get('content-disposition') ?? '', /^inline;/)
+		const pdfBytes = Buffer.from(await pdfInlineRes.arrayBuffer())
+		assert.equal(pdfBytes.subarray(0, 8).toString('ascii'), '%PDF-1.4')
+
 		// 6b. DELETE /api/meetings/:id (404 for unknown, 200 for completed meeting)
 		const deleteMissing = await fetch(`${baseUrl}/api/meetings/missing-id`, {
 			method: 'DELETE',

@@ -820,7 +820,7 @@ export function LiveView({
 					<LayerCard className="md:min-h-0 lg:col-span-2 xl:col-span-1">
 						<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
 							<LayerCard.Title>{rail === 'notes' ? t('批注', 'Notes') : 'Copilot'}</LayerCard.Title>
-							<div className="flex items-center gap-basalt-space-xs">
+							<div className="flex items-center gap-basalt-space-md">
 								<SegmentControl
 									aria-label={t('辅助面板', 'Assistant panel')}
 									value={rail}
@@ -1063,8 +1063,8 @@ function AgentStatusCapsule({
 				<div className="space-y-basalt-space-md p-basalt-space-lg">
 					<div className="flex items-start justify-between gap-basalt-space-sm">
 						<div className="min-w-0">
-							<div className="flex items-center gap-1.5">
-								<Icon className="size-3.5 shrink-0 text-basalt-primary" />
+							<div className="flex items-center gap-basalt-space-md">
+								<Icon className="size-basalt-icon shrink-0 text-basalt-primary" />
 								<Text size="sm" className="truncate font-semibold">
 									{chip.title}
 								</Text>
@@ -1083,7 +1083,7 @@ function AgentStatusCapsule({
 
 					<div className="grid grid-cols-2 gap-basalt-space-sm">
 						<div className="roso-monitor-subcard">
-							<div className="text-[11px] text-basalt-muted-foreground">
+							<div className="text-basalt-xs text-basalt-muted-foreground">
 								{t('底层模型', 'Model')}
 							</div>
 							<div
@@ -1094,7 +1094,7 @@ function AgentStatusCapsule({
 							</div>
 						</div>
 						<div className="roso-monitor-subcard">
-							<div className="text-[11px] text-basalt-muted-foreground">
+							<div className="text-basalt-xs text-basalt-muted-foreground">
 								{t('运行参数', 'Parameters')}
 							</div>
 							<div className="mt-0.5 truncate font-basalt-mono text-basalt-xs font-medium text-basalt-foreground">
@@ -1131,7 +1131,7 @@ function AgentStatusCapsule({
 													{badge.label}
 												</Badge>
 											</div>
-											<div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-basalt-muted-foreground">
+											<div className="mt-0.5 flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
 												<span className="min-w-0 truncate">{entry.detail || entry.model}</span>
 												<span className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
 													{typeof entry.latencyMs === 'number' ? `${entry.latencyMs}ms · ` : ''}
@@ -1175,8 +1175,8 @@ function IdleWarningBanner({
 
 	return (
 		<div role="alert" data-testid="idle-warning-banner" className="roso-idle-banner">
-			<div className="flex min-w-0 items-center gap-basalt-space-sm">
-				<AlertTriangle className="size-4 shrink-0 text-basalt-warning" />
+			<div className="flex min-w-0 items-center gap-basalt-space-md">
+				<AlertTriangle className="size-basalt-icon-lg shrink-0 text-basalt-warning" />
 				<Text size="sm" className="min-w-0 truncate">
 					{isEn ? (
 						<>
@@ -1291,7 +1291,7 @@ function SpeakerOverridePill({
 					className={`roso-speaker roso-stage-speaker-pill roso-stage-speaker-btn ${tone} ${lingering ? 'is-lingering' : ''}`}
 				>
 					<span className="truncate">{turn.speaker}</span>
-					<ChevronDown className="size-3 shrink-0 opacity-70" />
+					<ChevronDown className="size-basalt-icon-sm shrink-0 opacity-70" />
 				</button>
 			</PopoverTrigger>
 			<PopoverContent side="bottom" align="start" sideOffset={8} className="w-[296px] p-0">
@@ -1322,11 +1322,13 @@ function SpeakerOverridePill({
 										{item.label}
 									</span>
 									{item.count > 0 ? (
-										<span className="shrink-0 font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+										<span className="shrink-0 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 											{item.count}
 										</span>
 									) : null}
-									{isCurrent ? <Check className="size-3.5 shrink-0 text-basalt-primary" /> : null}
+									{isCurrent ? (
+										<Check className="size-basalt-icon shrink-0 text-basalt-primary" />
+									) : null}
 								</button>
 							)
 						})}
@@ -1334,7 +1336,7 @@ function SpeakerOverridePill({
 
 					<Separator />
 
-					<div className="flex items-center gap-basalt-space-xs">
+					<div className="flex items-center gap-basalt-space-md">
 						<Input
 							size="sm"
 							aria-label={t('自定义说话人', 'Custom speaker')}
@@ -1566,9 +1568,9 @@ function LiveCaptionStage({
 								className={`roso-translate-trigger shrink-0 ${translation.enabled ? 'is-on' : ''}`}
 								onClick={() => setTranslationDialogOpen(true)}
 							>
-								<Languages className="size-3.5 shrink-0" />
+								<Languages className="size-basalt-icon shrink-0" />
 								{translation.enabled ? (
-									<span className="font-basalt-mono text-[11px] font-semibold">
+									<span className="font-basalt-mono text-basalt-xs font-semibold">
 										{activeLang?.short ?? t('译', 'TR')}
 									</span>
 								) : null}
@@ -1895,7 +1897,7 @@ function MeetingTimelineRail({
 							style={{ top: `${Math.max(8, Math.min(92, activeRatio * 100))}%` }}
 						>
 							<div className="flex items-center gap-1.5">
-								<span className="font-basalt-mono text-[11px] font-semibold tabular-nums text-basalt-foreground">
+								<span className="font-basalt-mono text-basalt-xs font-semibold tabular-nums text-basalt-foreground">
 									{formatDurationClock(Math.round(activeMs / 1000))}
 								</span>
 								{activeBin?.dominantSpeaker && activeBin.dominantTrack ? (
@@ -1905,13 +1907,13 @@ function MeetingTimelineRail({
 										<span className="max-w-[110px] truncate">{activeBin.dominantSpeaker}</span>
 									</span>
 								) : (
-									<span className="text-[11px] text-basalt-muted-foreground">
+									<span className="text-basalt-xs text-basalt-muted-foreground">
 										{t('静音/间隔', 'Silence')}
 									</span>
 								)}
 							</div>
 							{activeMarker ? (
-								<div className="mt-0.5 max-w-[190px] truncate text-[11px] text-basalt-muted-foreground">
+								<div className="mt-0.5 max-w-[190px] truncate text-basalt-xs text-basalt-muted-foreground">
 									{activeMarker.title}
 								</div>
 							) : null}
@@ -1943,7 +1945,7 @@ function MeetingTimelineRail({
 					</>
 				) : (
 					<>
-						<ArrowDownToLine className="size-3 shrink-0" />
+						<ArrowDownToLine className="size-basalt-icon-sm shrink-0" />
 						<span>{t('最新', 'Live')}</span>
 					</>
 				)}
@@ -2160,7 +2162,7 @@ function NotesRail({
 							) : null}
 							<Text>{item.note}</Text>
 							{item.result ? (
-								<div className="flex items-center gap-basalt-space-xs pt-0.5 font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
+								<div className="flex items-center gap-basalt-space-md pt-0.5 font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
 									<CornerDownRight className="size-basalt-icon-sm shrink-0" />
 									<span className="break-all">{item.result}</span>
 								</div>
@@ -2172,7 +2174,7 @@ function NotesRail({
 
 			{glossary.length > 0 ? (
 				<LayerCard.Well className="flex-none">
-					<div className="flex flex-wrap items-center gap-basalt-space-xs">
+					<div className="flex flex-wrap items-center gap-basalt-space-md">
 						<Text size="xs" tone="muted">
 							{t(`热词表 (${glossary.length})`, `Glossary (${glossary.length})`)}
 						</Text>
@@ -2284,7 +2286,7 @@ function CopilotRail({
 			</LayerCard.Body>
 
 			<LayerCard.Well className="flex-none space-y-basalt-space-sm">
-				<div className="flex flex-wrap gap-basalt-space-xs">
+				<div className="flex flex-wrap gap-basalt-space-md">
 					{quickPrompts.map((prompt) => (
 						<Button
 							key={prompt}

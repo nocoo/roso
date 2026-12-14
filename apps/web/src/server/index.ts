@@ -156,6 +156,7 @@ const MIME_TYPES: Record<string, string> = {
 	'.wav': 'audio/wav',
 	'.m4a': 'audio/mp4',
 	'.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+	'.pdf': 'application/pdf',
 	'.md': 'text/markdown; charset=utf-8',
 }
 
@@ -1418,10 +1419,11 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				}
 				const ext = extname(fullPath)
 				const fileName = basename(fullPath)
+				const inline = url.searchParams.get('inline') === '1'
 				res.writeHead(200, {
 					'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
 					'Content-Length': statSync(fullPath).size,
-					'Content-Disposition': `attachment; filename="${encodeURIComponent(fileName)}"`,
+					'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${encodeURIComponent(fileName)}"`,
 				})
 				createReadStream(fullPath).pipe(res)
 				return

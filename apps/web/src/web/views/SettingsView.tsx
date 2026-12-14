@@ -572,8 +572,8 @@ export function SettingsView({
 											<>
 												<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
 													<div className="space-y-basalt-space-xs">
-														<div className="flex flex-wrap items-center gap-basalt-space-sm">
-															<Cloud className="size-basalt-icon-lg text-basalt-success" />
+														<div className="flex flex-wrap items-center gap-basalt-space-md">
+															<Cloud className="size-basalt-icon-lg shrink-0 text-basalt-success" />
 															<Text size="md" bold>
 																{settings.cloudSync.userEmail}
 															</Text>
@@ -768,8 +768,8 @@ export function SettingsView({
 																	key={dev.id}
 																	className="flex flex-wrap items-center justify-between gap-2 rounded-basalt-md border border-basalt-border/70 px-3 py-2"
 																>
-																	<div className="flex items-center gap-2">
-																		<Laptop className="size-basalt-icon-md text-basalt-muted-foreground" />
+																	<div className="flex items-center gap-basalt-space-lg">
+																		<Laptop className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
 																		<div>
 																			<div className="flex items-center gap-2">
 																				<Text size="sm" bold>
@@ -815,8 +815,8 @@ export function SettingsView({
 											<>
 												<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
 													<div className="space-y-basalt-space-xs">
-														<div className="flex items-center gap-basalt-space-sm">
-															<Cloud className="size-basalt-icon-lg text-basalt-muted-foreground" />
+														<div className="flex items-center gap-basalt-space-md">
+															<Cloud className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
 															<Text size="md" bold>
 																{t('未登录 · 纯本地模式运行中', 'Signed out · Local-only mode')}
 															</Text>
@@ -948,7 +948,7 @@ export function SettingsView({
 													/>
 												) : (
 													<Badge tone={settings?.llm.hasApiKey ? 'success' : 'neutral'}>
-														<KeyRound className="size-basalt-icon-sm" />
+														<KeyRound className="size-basalt-icon-sm shrink-0" />
 														{settings?.llm.hasApiKey
 															? t('已保存 · ••••••••', 'Saved · ••••••••')
 															: t('未配置', 'Not set')}
@@ -1057,7 +1057,7 @@ export function SettingsView({
 															/>
 														) : (
 															<Badge tone={settings?.stt.hasMaiApiKey ? 'success' : 'neutral'}>
-																<KeyRound className="size-basalt-icon-sm" />
+																<KeyRound className="size-basalt-icon-sm shrink-0" />
 																{settings?.stt.maiApiKeySource === 'larky'
 																	? t(
 																			'已从 Larky 自动读取 · ••••••••',
@@ -1147,7 +1147,7 @@ export function SettingsView({
 															/>
 														) : (
 															<Badge tone={settings?.stt.hasApiKey ? 'success' : 'neutral'}>
-																<KeyRound className="size-basalt-icon-sm" />
+																<KeyRound className="size-basalt-icon-sm shrink-0" />
 																{settings?.stt.apiKeySource === 'magpie'
 																	? t(
 																			'已从 Magpie 自动读取 · ••••••••',
@@ -1561,7 +1561,7 @@ export function SettingsView({
 													/>
 												) : (
 													<Badge tone={settings?.translationLlm.hasApiKey ? 'success' : 'neutral'}>
-														<KeyRound className="size-basalt-icon-sm" />
+														<KeyRound className="size-basalt-icon-sm shrink-0" />
 														{settings?.translationLlm.hasApiKey
 															? t('已保存 · ••••••••', 'Saved · ••••••••')
 															: t('未配置', 'Not set')}
@@ -1810,7 +1810,7 @@ export function SettingsView({
 													/>
 												) : (
 													<Badge tone={settings?.liveTranslate.hasApiKey ? 'success' : 'neutral'}>
-														<KeyRound className="size-basalt-icon-sm" />
+														<KeyRound className="size-basalt-icon-sm shrink-0" />
 														{settings?.liveTranslate.apiKeySource === 'magpie'
 															? t(
 																	'已从 Magpie 自动读取 · ••••••••',
@@ -1861,7 +1861,7 @@ export function SettingsView({
 											<Text size="md" bold>
 												glossary.md
 											</Text>
-											<div className="flex flex-wrap gap-basalt-space-xs">
+											<div className="flex flex-wrap gap-basalt-space-md">
 												{glossary.length === 0 ? (
 													<Text size="sm" tone="muted">
 														{t('暂无热词', 'No glossary terms yet')}
@@ -1935,7 +1935,7 @@ export function SettingsView({
 											<LayerCard key={plugin.id} padding="sm">
 												<div className="flex items-start justify-between gap-basalt-space-lg">
 													<div className="min-w-0 flex-1 space-y-basalt-space-sm">
-														<div className="flex flex-wrap items-center gap-basalt-space-xs">
+														<div className="flex flex-wrap items-center gap-basalt-space-md">
 															<Text bold>{plugin.name}</Text>
 															<Badge tone="neutral">
 																{plugin.runtime.kind === 'stdio'
@@ -1953,7 +1953,7 @@ export function SettingsView({
 														<Text size="sm" tone="muted">
 															{plugin.description}
 														</Text>
-														<div className="flex flex-wrap gap-basalt-space-xs">
+														<div className="flex flex-wrap gap-basalt-space-md">
 															{plugin.permissions.map((permission) => (
 																<Badge
 																	key={permission}

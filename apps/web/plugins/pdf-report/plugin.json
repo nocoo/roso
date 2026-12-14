@@ -1,0 +1,47 @@
+{
+	"id": "pdf-report",
+	"name": "PDF 会议报告生成器",
+	"version": "0.1.0",
+	"description": "基于单场或多场会议纪要与行动项自动排版生成可打印、可检索的 .pdf 会议报告（支持中英文）",
+	"runtime": {
+		"kind": "node",
+		"entry": "index.mjs"
+	},
+	"scopes": ["meeting", "workspace"],
+	"stages": ["post"],
+	"permissions": ["meta:read", "workspace:read", "notes:read", "llm:invoke", "artifacts:write"],
+	"commands": [
+		{
+			"id": "generate-meeting-pdf",
+			"scope": "meeting",
+			"stage": "post",
+			"label": "生成本场 PDF 报告",
+			"inputSchema": {
+				"style": {
+					"type": "select",
+					"label": "报告版式",
+					"options": ["标准纪要", "高管一页纸", "完整复盘"],
+					"default": "标准纪要"
+				}
+			}
+		},
+		{
+			"id": "generate-multi-pdf",
+			"scope": "workspace",
+			"label": "合并所选会议生成 PDF 报告",
+			"inputSchema": {
+				"reportTitle": {
+					"type": "text",
+					"label": "报告标题",
+					"default": "阶段性会议汇总报告"
+				},
+				"style": {
+					"type": "select",
+					"label": "报告版式",
+					"options": ["标准纪要", "高管一页纸", "完整复盘"],
+					"default": "标准纪要"
+				}
+			}
+		}
+	]
+}

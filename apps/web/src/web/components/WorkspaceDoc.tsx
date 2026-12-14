@@ -64,7 +64,7 @@ function BlockView({ block }: { block: WorkspaceBlock }) {
 	}
 	if (block.type === 'list') {
 		return (
-			<ul className="space-y-basalt-space-xs pl-basalt-space-lg text-basalt-sm leading-relaxed">
+			<ul className="list-disc space-y-basalt-space-sm pl-5 text-basalt-sm leading-relaxed">
 				{block.items.map((item, idx) => (
 					<li
 						key={`${item.text}-${String(idx)}`}
@@ -72,7 +72,7 @@ function BlockView({ block }: { block: WorkspaceBlock }) {
 							item.checked ? 'text-basalt-muted-foreground line-through' : 'text-basalt-foreground'
 						}
 					>
-						{block.style === 'checklist' ? (item.checked ? '✓ ' : '○ ') : '• '}
+						{block.style === 'checklist' ? (item.checked ? '✓ ' : '○ ') : ''}
 						<span>{item.text}</span>
 					</li>
 				))}
@@ -87,10 +87,10 @@ function BlockView({ block }: { block: WorkspaceBlock }) {
 					{steps.map((step, index) => (
 						<span
 							key={`${step}-${String(index)}`}
-							className="inline-flex items-center gap-basalt-space-xs"
+							className="inline-flex items-center gap-basalt-space-md"
 						>
 							{index > 0 ? (
-								<ChevronRight className="size-basalt-icon-sm text-basalt-muted-foreground" />
+								<ChevronRight className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
 							) : null}
 							<Badge tone="info">{step}</Badge>
 						</span>
@@ -209,8 +209,8 @@ export function EntitiesSection({
 									}
 									onClick={(event) => onNote(entity.id, entityQuote(entity), event.currentTarget)}
 								>
-									<div className="flex min-w-0 items-center gap-1.5">
-										<span className="shrink-0 text-basalt-muted-foreground [&>svg]:size-3.5">
+									<div className="flex min-w-0 items-center gap-basalt-space-lg">
+										<span className="shrink-0 text-basalt-muted-foreground [&>svg]:size-basalt-icon">
 											<EntityKindIcon kind={entity.kind} />
 										</span>
 										<span className="min-w-0 flex-1 truncate text-basalt-sm font-medium text-basalt-foreground">
@@ -223,7 +223,7 @@ export function EntitiesSection({
 										) : null}
 									</div>
 									{secondary ? (
-										<div className="mt-0.5 truncate pl-5 text-basalt-xs text-basalt-muted-foreground">
+										<div className="mt-1 truncate pl-6 text-basalt-xs text-basalt-muted-foreground">
 											{secondary}
 										</div>
 									) : null}
@@ -306,10 +306,11 @@ export function WorkspaceDoc({
 												key={item.id}
 												className="flex items-start justify-between gap-basalt-space-sm"
 											>
-												<div className="flex items-start gap-basalt-space-sm">
+												<div className="flex items-start gap-basalt-space-lg">
 													<Checkbox
 														aria-label={item.text}
 														checked={item.done}
+														className="mt-0.5 shrink-0"
 														onCheckedChange={() => onToggle(item.id)}
 													/>
 													<span
@@ -389,7 +390,7 @@ export function WorkspaceDoc({
 									<div className="min-w-0 flex-1">
 										<BlockView block={block} />
 									</div>
-									<div className="roso-reveal flex shrink-0 items-center gap-basalt-space-xs">
+									<div className="roso-reveal flex shrink-0 items-center gap-basalt-space-md">
 										<Code>rev {block.revision}</Code>
 										<NoteButton targetId={block.id} quote={blockQuote(block)} onNote={onNote} />
 									</div>

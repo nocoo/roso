@@ -29,6 +29,7 @@ import {
 	ChevronLeft,
 	ChevronRight,
 	Download,
+	ExternalLink,
 	FileText,
 	FolderOpen,
 	Presentation,
@@ -36,6 +37,9 @@ import {
 import { useEffect, useState } from 'react'
 import type { PluginResult, PluginRunRecord, PluginScope, PluginSlide } from '../../shared/types.ts'
 import { useI18n } from '../i18n.tsx'
+import { MarkdownContent } from './MarkdownContent.tsx'
+
+export type BuiltinPluginId = 'pptx-deck' | 'pdf-report' | 'weekly-report'
 
 export function formatBytes(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`
@@ -51,8 +55,8 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 	if (!slide) return null
 
 	return (
-		<div className="space-y-basalt-space-md">
-			<LayerCard outlined padding={compact ? 'md' : 'lg'} className="space-y-basalt-space-md">
+		<div className="space-y-basalt-layout-sm">
+			<LayerCard outlined padding={compact ? 'md' : 'lg'} className="space-y-basalt-layout-sm">
 				<div className="flex items-center justify-between gap-basalt-space-md">
 					<Badge
 						variant="outline"
@@ -77,15 +81,17 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 						/>
 					</Toolbar>
 				</div>
-				<h3 className="text-basalt-lg font-semibold text-basalt-foreground">{slide.title}</h3>
-				<ul className="list-disc space-y-basalt-space-xs pl-basalt-space-lg text-basalt-md text-basalt-foreground">
+				<h3 className="text-basalt-lg font-semibold leading-snug text-basalt-foreground">
+					{slide.title}
+				</h3>
+				<ul className="list-disc space-y-basalt-space-md pl-5 text-basalt-base leading-relaxed text-basalt-foreground">
 					{slide.bullets.map((bullet, idx) => (
 						<li key={`${bullet}-${String(idx)}`}>{bullet}</li>
 					))}
 				</ul>
 			</LayerCard>
 
-			<div className="flex flex-wrap gap-basalt-space-xs">
+			<div className="flex flex-wrap gap-basalt-space-md">
 				{slides.map((item, itemIndex) => (
 					<Button
 						key={`${item.title}-${String(itemIndex)}`}
@@ -102,11 +108,13 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 			</div>
 
 			{slide.notes ? (
-				<LayerCard padding="sm" outlined className="space-y-basalt-space-xs">
+				<LayerCard padding="md" outlined className="space-y-basalt-space-sm">
 					<Text size="xs" tone="muted" bold>
 						{t('演讲备注', 'Speaker Notes')}
 					</Text>
-					<Text size="sm">{slide.notes}</Text>
+					<Text size="sm" className="leading-relaxed">
+						{slide.notes}
+					</Text>
 				</LayerCard>
 			) : null}
 		</div>
@@ -124,7 +132,7 @@ export function FileCard({
 	name: string
 	size: string
 	artifactRelPath: string
-	kind: 'pptx' | 'md'
+	kind: 'pptx' | 'pdf' | 'md'
 	notify: (text: string) => void
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
 }) {
@@ -137,6 +145,14 @@ export function FileCard({
 		link.click()
 		link.remove()
 		notify(t(`已下载 ${name}`, `Downloaded ${name}`))
+	}
+
+	const handlePreviewPdf = () => {
+		window.open(
+			`/api/artifacts/download?path=${encodeURIComponent(artifactRelPath)}&inline=1`,
+			'_blank',
+			'noopener,noreferrer',
+		)
 	}
 
 	const handleReveal = async () => {
@@ -152,16 +168,20 @@ export function FileCard({
 		}
 	}
 
+	const accentClass = kind === 'pptx' ? 'is-amber' : kind === 'pdf' ? 'is-rose' : 'is-indigo'
+
 	return (
-		<LayerCard padding="sm" outlined>
-			<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
-				<div className="flex min-w-0 flex-1 items-center gap-basalt-space-md">
-					{kind === 'pptx' ? (
-						<Presentation className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
-					) : (
-						<FileText className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
-					)}
-					<div className="min-w-0 flex-1">
+		<LayerCard padding="md" outlined>
+			<div className="flex flex-wrap items-center justify-between gap-basalt-layout-sm">
+				<div className="flex min-w-0 flex-1 items-center gap-basalt-layout-sm">
+					<span className={`roso-file-icon ${accentClass}`} aria-hidden="true">
+						{kind === 'pptx' ? (
+							<Presentation className="size-basalt-icon-lg shrink-0" />
+						) : (
+							<FileText className="size-basalt-icon-lg shrink-0" />
+						)}
+					</span>
+					<div className="min-w-0 flex-1 space-y-basalt-space-xs">
 						<Text size="md" bold truncate>
 							{name}
 						</Text>
@@ -170,12 +190,23 @@ export function FileCard({
 						</Text>
 					</div>
 				</div>
-				<div className="flex shrink-0 items-center gap-basalt-space-xs">
+				<div className="flex shrink-0 items-center gap-basalt-space-md">
+					{kind === 'pdf' ? (
+						<Button
+							size="icon-sm"
+							variant="outline"
+							icon={<ExternalLink />}
+							aria-label={t('浏览器预览 PDF', 'Preview PDF in browser')}
+							title={t('浏览器预览 PDF', 'Preview PDF in browser')}
+							onClick={handlePreviewPdf}
+						/>
+					) : null}
 					<Button
 						size="icon-sm"
 						variant="outline"
 						icon={<FolderOpen />}
 						aria-label={t('定位本地文件', 'Reveal local file')}
+						title={t('定位本地文件', 'Reveal local file')}
 						onClick={() => void handleReveal()}
 					/>
 					<Button
@@ -183,6 +214,7 @@ export function FileCard({
 						variant="outline"
 						icon={<Download />}
 						aria-label={t('下载', 'Download')}
+						title={t('下载', 'Download')}
 						onClick={handleDownload}
 					/>
 				</div>
@@ -203,7 +235,7 @@ export function PluginResultsList({
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
 }) {
 	return (
-		<div className="space-y-basalt-space-lg">
+		<div className="space-y-basalt-layout-sm">
 			{results.map((res, idx) => {
 				if (res.kind === 'slides') {
 					return (
@@ -211,14 +243,19 @@ export function PluginResultsList({
 					)
 				}
 				if (res.kind === 'file') {
-					const isPptx = res.fileName.endsWith('.pptx')
+					const lowerName = res.fileName.toLowerCase()
+					const kind = lowerName.endsWith('.pptx')
+						? 'pptx'
+						: lowerName.endsWith('.pdf')
+							? 'pdf'
+							: 'md'
 					return (
 						<FileCard
 							key={`file-${res.artifactRelPath}`}
 							name={res.fileName}
 							size={formatBytes(res.sizeBytes)}
 							artifactRelPath={res.artifactRelPath}
-							kind={isPptx ? 'pptx' : 'md'}
+							kind={kind}
 							notify={notify}
 							onReveal={onReveal}
 						/>
@@ -228,14 +265,14 @@ export function PluginResultsList({
 					return (
 						<LayerCard
 							key={`md-${String(idx)}`}
-							padding="sm"
+							padding="md"
 							outlined
-							className="space-y-basalt-space-sm"
+							className="space-y-basalt-space-md"
 						>
 							<h4 className="text-basalt-sm font-semibold text-basalt-muted-foreground">
 								{res.title}
 							</h4>
-							<Text className="whitespace-pre-wrap">{res.content}</Text>
+							<MarkdownContent content={res.content} />
 						</LayerCard>
 					)
 				}
@@ -263,7 +300,7 @@ export function PluginRunModal({
 	scope: PluginScope
 	meetingIds: string[]
 	meetingTitles: string[]
-	defaultPluginId?: 'pptx-deck' | 'weekly-report'
+	defaultPluginId?: BuiltinPluginId
 	liveRuns: PluginRunRecord[]
 	onRunPlugin: (input: {
 		pluginId: string
@@ -278,8 +315,9 @@ export function PluginRunModal({
 }) {
 	const { t } = useI18n()
 	const [phase, setPhase] = useState<'form' | 'running' | 'done'>('form')
-	const [pluginId, setPluginId] = useState<'pptx-deck' | 'weekly-report'>(defaultPluginId)
+	const [pluginId, setPluginId] = useState<BuiltinPluginId>(defaultPluginId)
 	const [audience, setAudience] = useState('客户方案')
+	const [pdfStyle, setPdfStyle] = useState('标准纪要')
 	const [deckTitle, setDeckTitle] = useState('阶段性会议复盘')
 	const [maxSlides, setMaxSlides] = useState(8)
 	const [completedRun, setCompletedRun] = useState<PluginRunRecord | null>(null)
@@ -304,18 +342,26 @@ export function PluginRunModal({
 				? scope === 'meeting'
 					? 'generate-meeting-pptx'
 					: 'generate-multi-pptx'
-				: scope === 'meeting'
-					? 'follow-up-email'
-					: 'weekly-digest'
+				: pluginId === 'pdf-report'
+					? scope === 'meeting'
+						? 'generate-meeting-pdf'
+						: 'generate-multi-pdf'
+					: scope === 'meeting'
+						? 'follow-up-email'
+						: 'weekly-digest'
 
 		const inputs =
 			pluginId === 'pptx-deck'
 				? scope === 'meeting'
 					? { audience, maxSlides }
 					: { deckTitle, maxSlides }
-				: scope === 'meeting'
-					? { tone: '简洁行动导向' }
-					: { reportTitle: deckTitle }
+				: pluginId === 'pdf-report'
+					? scope === 'meeting'
+						? { style: pdfStyle }
+						: { reportTitle: deckTitle, style: pdfStyle }
+					: scope === 'meeting'
+						? { tone: '简洁行动导向' }
+						: { reportTitle: deckTitle }
 
 		try {
 			const run = await onRunPlugin({
@@ -339,7 +385,9 @@ export function PluginRunModal({
 		scope === 'meeting'
 			? pluginId === 'pptx-deck'
 				? t('生成本场 PPTX', 'Generate Meeting PPTX')
-				: t('生成跟进邮件', 'Generate Follow-up Email')
+				: pluginId === 'pdf-report'
+					? t('生成本场 PDF 报告', 'Generate Meeting PDF Report')
+					: t('生成跟进邮件', 'Generate Follow-up Email')
 			: t(
 					`跨 ${meetingTitles.length} 场会议运行插件`,
 					`Run Plugin Across ${meetingTitles.length} Meetings`,
@@ -369,7 +417,7 @@ export function PluginRunModal({
 				{phase === 'form' ? (
 					<div className="mt-basalt-layout space-y-basalt-layout">
 						<Field label={t('作用域', 'Scope')}>
-							<div className="flex flex-wrap gap-basalt-space-xs">
+							<div className="flex flex-wrap gap-basalt-space-md">
 								{meetingTitles.map((name) => (
 									<Badge key={name} tone="neutral">
 										{name}
@@ -383,10 +431,13 @@ export function PluginRunModal({
 								<RadioGroup
 									aria-label={t('插件', 'Plugin')}
 									value={pluginId}
-									onValueChange={(v) => setPluginId(v as 'pptx-deck' | 'weekly-report')}
+									onValueChange={(v) => setPluginId(v as BuiltinPluginId)}
 								>
 									<Radio.Item value="pptx-deck">
 										{t('PPTX 演示文稿生成器 · 合并汇报', 'PPTX Deck Generator · Combined Report')}
+									</Radio.Item>
+									<Radio.Item value="pdf-report">
+										{t('PDF 会议报告生成器 · 排版归档', 'PDF Report Generator · Print Ready')}
 									</Radio.Item>
 									<Radio.Item value="weekly-report">
 										{t('跨会议周报 · Markdown', 'Cross-Meeting Weekly Digest · Markdown')}
@@ -418,6 +469,21 @@ export function PluginRunModal({
 							</Field>
 						) : null}
 
+						{pluginId === 'pdf-report' ? (
+							<Field label={t('报告版式', 'Report Layout')}>
+								<Select value={pdfStyle} onValueChange={setPdfStyle}>
+									<SelectTrigger aria-label={t('报告版式', 'Report Layout')}>
+										<SelectValue />
+									</SelectTrigger>
+									<SelectContent>
+										<SelectItem value="标准纪要">{t('标准纪要', 'Standard Minutes')}</SelectItem>
+										<SelectItem value="高管一页纸">{t('高管一页纸', 'Executive Brief')}</SelectItem>
+										<SelectItem value="完整复盘">{t('完整复盘', 'Full Review')}</SelectItem>
+									</SelectContent>
+								</Select>
+							</Field>
+						) : null}
+
 						{pluginId === 'pptx-deck' ? (
 							<Field
 								label={t('页数上限', 'Max Slides')}
@@ -442,7 +508,7 @@ export function PluginRunModal({
 						{runError ? <Banner tone="danger" size="sm" description={runError} /> : null}
 
 						<LayerCard padding="sm">
-							<div className="flex flex-wrap items-center gap-basalt-space-xs">
+							<div className="flex flex-wrap items-center gap-basalt-space-md">
 								<Text size="xs" tone="muted">
 									{t('申请权限：', 'Permissions:')}
 								</Text>
@@ -466,14 +532,14 @@ export function PluginRunModal({
 							value={stepIdx}
 							max={steps.length}
 						/>
-						<ol className="space-y-basalt-space-sm">
+						<ol className="space-y-basalt-space-md">
 							{steps.map((label, index) => {
 								const done = index < stepIdx
 								const current = index === stepIdx
 								return (
 									<li
 										key={`${label}-${String(index)}`}
-										className="flex items-center gap-basalt-space-sm text-basalt-sm"
+										className="flex items-center gap-basalt-space-lg text-basalt-sm"
 									>
 										<Badge tone={done ? 'success' : current ? 'info' : 'neutral'} dot>
 											{done

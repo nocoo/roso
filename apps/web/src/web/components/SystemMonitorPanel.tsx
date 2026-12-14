@@ -315,7 +315,7 @@ export function SystemMonitorPanel({
 									aria-hidden="true"
 									className={`roso-monitor-led shrink-0 ${healthDotClass(topLedState)}`}
 								/>
-								<span className="truncate text-[11.5px] font-semibold tracking-tight text-basalt-foreground">
+								<span className="truncate text-basalt-xs font-semibold tracking-tight text-basalt-foreground">
 									{summary.subsystems.daemon.label}
 								</span>
 							</span>
@@ -329,10 +329,10 @@ export function SystemMonitorPanel({
 									<i />
 									<i />
 								</span>
-								<span className="shrink-0 whitespace-nowrap font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+								<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 									{telemetry.length > 0 ? telemetry.length : 'SQL'}
 								</span>
-								<ChevronRight className="size-3 text-basalt-muted-foreground" />
+								<ChevronRight className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
 							</span>
 						</div>
 
@@ -361,13 +361,13 @@ export function SystemMonitorPanel({
 							title={`Sidecar: ${summary.subsystems.audioIntel.label} (${summary.subsystems.audioIntel.meta})`}
 						>
 							<span className="inline-flex min-w-0 items-center gap-1.5">
-								<Cpu className="size-3 shrink-0 text-basalt-muted-foreground" />
-								<span className="font-basalt-mono text-[11px] font-medium text-basalt-muted-foreground">
+								<Cpu className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
+								<span className="font-basalt-mono text-basalt-xs font-medium text-basalt-muted-foreground">
 									Sidecar
 								</span>
 							</span>
 							<span className="inline-flex min-w-0 items-center gap-1.5">
-								<span className="truncate font-basalt-mono text-[11px] font-medium tabular-nums text-basalt-foreground">
+								<span className="truncate font-basalt-mono text-basalt-xs font-medium tabular-nums text-basalt-foreground">
 									{summary.subsystems.audioIntel.status === 'ok' ||
 									summary.subsystems.audioIntel.status === 'busy'
 										? `${summary.subsystems.audioIntel.label} · ${summary.subsystems.audioIntel.meta}`
@@ -385,21 +385,23 @@ export function SystemMonitorPanel({
 								<>
 									{(() => {
 										const CategoryIcon = CATEGORY_META[summary.latestEntry.kind].icon
-										return <CategoryIcon className="size-3 shrink-0 text-basalt-primary" />
+										return (
+											<CategoryIcon className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
+										)
 									})()}
-									<span className="min-w-0 flex-1 truncate text-[11px] text-basalt-foreground">
+									<span className="min-w-0 flex-1 truncate text-basalt-xs text-basalt-foreground">
 										{summary.latestEntry.label}
 									</span>
 									{typeof summary.latestEntry.latencyMs === 'number' ? (
-										<span className="shrink-0 whitespace-nowrap font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+										<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 											{summary.latestEntry.latencyMs}ms
 										</span>
 									) : null}
 								</>
 							) : (
 								<>
-									<Activity className="size-3 shrink-0 text-basalt-muted-foreground" />
-									<span className="min-w-0 flex-1 truncate text-[11px] text-basalt-muted-foreground">
+									<Activity className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
+									<span className="min-w-0 flex-1 truncate text-basalt-xs text-basalt-muted-foreground">
 										{t('等待信号 · 点击展开遥测', 'Waiting for signal · click for telemetry')}
 									</span>
 								</>
@@ -461,14 +463,14 @@ export function SystemMonitorPanel({
 						).map((item) => (
 							<div key={item.key} className="roso-monitor-subcard">
 								<div className="flex items-center justify-between gap-1">
-									<span className="inline-flex items-center gap-1.5 text-[11px] text-basalt-muted-foreground">
+									<span className="inline-flex items-center gap-1.5 text-basalt-xs text-basalt-muted-foreground">
 										<span
 											aria-hidden="true"
 											className={`roso-monitor-dot ${healthDotClass(item.node.status)}`}
 										/>
 										{item.title}
 									</span>
-									<span className="font-basalt-mono text-[11px] text-basalt-muted-foreground">
+									<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
 										{item.node.meta}
 									</span>
 								</div>
@@ -497,7 +499,7 @@ export function SystemMonitorPanel({
 										key={kind}
 										size="sm"
 										variant={active ? 'secondary' : 'ghost'}
-										className="h-6 px-2 text-[11px]"
+										className="h-6 px-2 text-basalt-xs"
 										onClick={() => setFilter(kind)}
 									>
 										{count > 0 ? `${label} ${count}` : label}
@@ -507,8 +509,8 @@ export function SystemMonitorPanel({
 						</div>
 
 						{(filter === 'all' || filter === 'jev') && jevStats.total > 0 ? (
-							<div className="flex flex-wrap items-center gap-1.5 rounded-basalt-md bg-basalt-muted/40 px-2.5 py-1.5 text-[11px]">
-								<Scissors className="size-3 shrink-0 text-basalt-primary" />
+							<div className="flex flex-wrap items-center gap-1.5 rounded-basalt-md bg-basalt-muted/40 px-2.5 py-1.5 text-basalt-xs">
+								<Scissors className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
 								<span className="font-medium text-basalt-foreground">
 									{t('Jev 分段决策', 'Jev Split Decisions')}
 								</span>
@@ -541,8 +543,8 @@ export function SystemMonitorPanel({
 									return (
 										<div key={entry.id} className="roso-monitor-row">
 											<div className="flex items-center justify-between gap-2">
-												<span className="inline-flex min-w-0 items-center gap-1.5">
-													<CategoryIcon className="size-3.5 shrink-0 text-basalt-muted-foreground" />
+												<span className="inline-flex min-w-0 items-center gap-basalt-space-md">
+													<CategoryIcon className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
 													<span className="truncate text-basalt-xs font-medium text-basalt-foreground">
 														{entry.label}
 													</span>
@@ -552,7 +554,7 @@ export function SystemMonitorPanel({
 													{badge.text}
 												</Badge>
 											</div>
-											<div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-basalt-muted-foreground">
+											<div className="mt-0.5 flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
 												<span className="min-w-0 truncate">
 													{entry.detail || entry.model || CATEGORY_META[entry.kind].label}
 												</span>
@@ -632,9 +634,9 @@ export function AudioCaptureDock({
 						className="relative flex size-10 items-center justify-center rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/45 text-basalt-foreground transition-colors hover:bg-basalt-accent"
 					>
 						{mode === 'remote' ? (
-							<Volume2 className="size-4 text-basalt-primary" />
+							<Volume2 className="size-basalt-icon-lg shrink-0 text-basalt-primary" />
 						) : (
-							<Mic className="size-4 text-basalt-primary" />
+							<Mic className="size-basalt-icon-lg shrink-0 text-basalt-primary" />
 						)}
 						<span
 							aria-hidden="true"
@@ -673,11 +675,11 @@ export function AudioCaptureDock({
 					onClick={toggleMic}
 				>
 					{micOn ? (
-						<Mic className="size-3.5 shrink-0 text-basalt-primary" />
+						<Mic className="size-basalt-icon shrink-0 text-basalt-primary" />
 					) : (
-						<MicOff className="size-3.5 shrink-0 text-basalt-muted-foreground" />
+						<MicOff className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
 					)}
-					<span className="font-basalt-mono text-[11px] font-medium">Mic</span>
+					<span className="font-basalt-mono text-basalt-xs font-medium">Mic</span>
 					<span className="ml-auto">
 						<AudioLevelMeter
 							active={!paused && micOn && audioLevels.mic >= 0}
@@ -701,11 +703,11 @@ export function AudioCaptureDock({
 					onClick={toggleSpeaker}
 				>
 					{speakerOn ? (
-						<Volume2 className="size-3.5 shrink-0 text-basalt-primary" />
+						<Volume2 className="size-basalt-icon shrink-0 text-basalt-primary" />
 					) : (
-						<VolumeX className="size-3.5 shrink-0 text-basalt-muted-foreground" />
+						<VolumeX className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
 					)}
-					<span className="font-basalt-mono text-[11px] font-medium">Spk</span>
+					<span className="font-basalt-mono text-basalt-xs font-medium">Spk</span>
 					<span className="ml-auto">
 						<AudioLevelMeter
 							active={!paused && speakerOn && audioLevels.remote >= 0}

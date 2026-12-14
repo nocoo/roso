@@ -80,14 +80,20 @@ def build_minimal_pptx(out_path, slides):
 
         for idx, slide in enumerate(slides, start=1):
             title = html.escape(str(slide.get("title", f"Slide {idx}")))
-            paragraphs = [
-                f'<a:p><a:r><a:rPr lang="zh-CN" sz="2800" b="1"/><a:t>{title}</a:t></a:r></a:p>'
-            ]
+            bullet_paragraphs = []
             for bullet in slide.get("bullets", []):
                 btxt = html.escape(str(bullet))
-                paragraphs.append(
-                    f'<a:p><a:r><a:rPr lang="zh-CN" sz="1800"/><a:t>• {btxt}</a:t></a:r></a:p>'
+                bullet_paragraphs.append(
+                    '<a:p>'
+                    '<a:pPr marL="285750" indent="-228600">'
+                    '<a:lnSpc><a:spcPct val="130000"/></a:lnSpc>'
+                    '<a:spcAft><a:spcPts val="1200"/></a:spcAft>'
+                    '</a:pPr>'
+                    f'<a:r><a:rPr lang="zh-CN" sz="1800"/><a:t>• {btxt}</a:t></a:r>'
+                    '</a:p>'
                 )
+            if not bullet_paragraphs:
+                bullet_paragraphs.append('<a:p><a:r><a:rPr lang="zh-CN" sz="1800"/><a:t/></a:r></a:p>')
             slide_xml = (
                 '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                 '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
@@ -97,9 +103,19 @@ def build_minimal_pptx(out_path, slides):
                 "<p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>"
                 "<p:grpSpPr/>"
                 "<p:sp>"
-                "<p:nvSpPr><p:cNvPr id=\"2\" name=\"Content\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"
-                "<p:spPr><a:xfrm><a:off x=\"609600\" y=\"457200\"/><a:ext cx=\"10972800\" cy=\"5943600\"/></a:xfrm></p:spPr>"
-                f'<p:txBody><a:bodyPr/><a:lstStyle/>{"".join(paragraphs)}</p:txBody>'
+                "<p:nvSpPr><p:cNvPr id=\"2\" name=\"Title\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"
+                "<p:spPr><a:xfrm><a:off x=\"685800\" y=\"457200\"/><a:ext cx=\"10820400\" cy=\"914400\"/></a:xfrm></p:spPr>"
+                f'<p:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:r><a:rPr lang="zh-CN" sz="2800" b="1"/><a:t>{title}</a:t></a:r></a:p></p:txBody>'
+                "</p:sp>"
+                "<p:sp>"
+                "<p:nvSpPr><p:cNvPr id=\"3\" name=\"Content\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"
+                "<p:spPr><a:xfrm><a:off x=\"685800\" y=\"1524000\"/><a:ext cx=\"10820400\" cy=\"4724400\"/></a:xfrm></p:spPr>"
+                f'<p:txBody><a:bodyPr/><a:lstStyle/>{"".join(bullet_paragraphs)}</p:txBody>'
+                "</p:sp>"
+                "<p:sp>"
+                "<p:nvSpPr><p:cNvPr id=\"4\" name=\"PageNumber\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"
+                "<p:spPr><a:xfrm><a:off x=\"9906000\" y=\"6324600\"/><a:ext cx=\"1600200\" cy=\"304800\"/></a:xfrm></p:spPr>"
+                f'<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr algn="r"/><a:r><a:rPr lang="en-US" sz="1200"/><a:t>{idx} / {len(slides)}</a:t></a:r></a:p></p:txBody>'
                 "</p:sp>"
                 "</p:spTree></p:cSld>"
                 "</p:sld>"

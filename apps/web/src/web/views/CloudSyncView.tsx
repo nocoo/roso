@@ -280,7 +280,7 @@ export function CloudSyncView({
 							)
 				}
 				actions={
-					<div className="flex flex-wrap items-center gap-basalt-space-xs">
+					<div className="flex flex-wrap items-center gap-basalt-space-md">
 						<Badge tone={phaseBadge.tone} dot={status?.phase === 'syncing'}>
 							{phaseBadge.label}
 						</Badge>
@@ -343,11 +343,11 @@ export function CloudSyncView({
 					<span className="roso-kpi-icon" aria-hidden="true">
 						<CheckCircle2 />
 					</span>
-					<div className="min-w-0 flex-1">
-						<div className="text-[11px] font-medium text-basalt-muted-foreground">
+					<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+						<div className="text-basalt-sm font-medium text-basalt-muted-foreground">
 							{t('已同步会议', 'Synced Meetings')}
 						</div>
-						<div className="flex items-baseline gap-1.5">
+						<div className="flex items-baseline gap-basalt-space-md">
 							<span className="font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
 								{local ? `${local.counts.syncedMeetings} / ${local.counts.totalMeetings}` : '—'}
 							</span>
@@ -364,11 +364,11 @@ export function CloudSyncView({
 					<span className="roso-kpi-icon" aria-hidden="true">
 						<Clock />
 					</span>
-					<div className="min-w-0 flex-1">
-						<div className="text-[11px] font-medium text-basalt-muted-foreground">
+					<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+						<div className="text-basalt-sm font-medium text-basalt-muted-foreground">
 							{t('未同步 / 待推送', 'Unsynced / Pending')}
 						</div>
-						<div className="flex items-baseline gap-1.5">
+						<div className="flex items-baseline gap-basalt-space-md">
 							<span className="font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
 								{local ? unsyncedCount : '—'}
 							</span>
@@ -388,13 +388,13 @@ export function CloudSyncView({
 					<span className="roso-kpi-icon" aria-hidden="true">
 						<HardDrive />
 					</span>
-					<div className="min-w-0 flex-1">
-						<div className="text-[11px] font-medium text-basalt-muted-foreground">
+					<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+						<div className="text-basalt-sm font-medium text-basalt-muted-foreground">
 							{remote
 								? t('云端音频与产物 (R2)', 'Cloud Audio & Files (R2)')
 								: t('本机已索引音频/产物', 'Indexed Blobs')}
 						</div>
-						<div className="flex items-baseline gap-1.5">
+						<div className="flex items-baseline gap-basalt-space-md">
 							<span className="truncate font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
 								{formatBytes(
 									remote ? remote.counts.totalBlobBytes : (local?.counts.totalBlobBytes ?? 0),
@@ -416,11 +416,11 @@ export function CloudSyncView({
 					<span className="roso-kpi-icon" aria-hidden="true">
 						<Laptop />
 					</span>
-					<div className="min-w-0 flex-1">
-						<div className="text-[11px] font-medium text-basalt-muted-foreground">
+					<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+						<div className="text-basalt-sm font-medium text-basalt-muted-foreground">
 							{t('已连接设备', 'Connected Devices')}
 						</div>
-						<div className="flex items-baseline gap-1.5">
+						<div className="flex items-baseline gap-basalt-space-md">
 							<span className="truncate font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
 								{connected && remote ? activeDevicesCount : t('未登录', 'Offline')}
 							</span>
@@ -480,7 +480,7 @@ export function CloudSyncView({
 					]}
 				/>
 
-				<div className="flex items-center gap-basalt-space-xs text-basalt-xs text-basalt-muted-foreground">
+				<div className="flex items-center gap-basalt-space-md text-basalt-xs text-basalt-muted-foreground">
 					<ShieldCheck className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
 					<span>
 						{t(
@@ -572,8 +572,8 @@ export function CloudSyncView({
 											data-sync-status={m.syncStatus}
 											className="flex flex-wrap items-center justify-between gap-basalt-space-md py-basalt-space-md first:pt-0 last:pb-0"
 										>
-											<div className="min-w-0 flex-1 space-y-basalt-space-xs">
-												<div className="flex flex-wrap items-center gap-basalt-space-xs">
+											<div className="min-w-0 flex-1 space-y-basalt-space-sm">
+												<div className="flex flex-wrap items-center gap-basalt-space-md">
 													<Text size="md" bold className="truncate">
 														{m.title}
 													</Text>
@@ -587,8 +587,8 @@ export function CloudSyncView({
 														size="sm"
 													/>
 												</div>
-												<div className="flex flex-wrap items-center gap-x-basalt-space-md gap-y-1 text-basalt-xs text-basalt-muted-foreground">
-													<span className="inline-flex items-center gap-1">
+												<div className="flex flex-wrap items-center gap-x-basalt-space-lg gap-y-1 text-basalt-xs text-basalt-muted-foreground">
+													<span className="inline-flex items-center gap-basalt-space-md">
 														<Laptop className="size-basalt-icon-sm shrink-0" />
 														{t('录制机器：', 'Recorded on: ')}
 														<span className="text-basalt-foreground">
@@ -598,7 +598,7 @@ export function CloudSyncView({
 													<span className="font-basalt-mono tabular-nums">
 														{formatDurationClock(m.durationSec)}
 													</span>
-													<span className="inline-flex items-center gap-1">
+													<span className="inline-flex items-center gap-basalt-space-md">
 														<FileAudio className="size-basalt-icon-sm shrink-0" />
 														{m.blobCount > 0
 															? t(
@@ -703,8 +703,8 @@ export function CloudSyncView({
 											data-testid="sync-remote-meeting-row"
 											className="flex flex-wrap items-center justify-between gap-basalt-space-md py-basalt-space-md first:pt-0 last:pb-0"
 										>
-											<div className="min-w-0 flex-1 space-y-basalt-space-xs">
-												<div className="flex flex-wrap items-center gap-basalt-space-xs">
+											<div className="min-w-0 flex-1 space-y-basalt-space-sm">
+												<div className="flex flex-wrap items-center gap-basalt-space-md">
 													<Text size="md" bold className="truncate">
 														{m.title}
 													</Text>
@@ -715,8 +715,8 @@ export function CloudSyncView({
 															: t('仅在云端（待拉取）', 'Cloud only')}
 													</Badge>
 												</div>
-												<div className="flex flex-wrap items-center gap-x-basalt-space-md gap-y-1 text-basalt-xs text-basalt-muted-foreground">
-													<span className="inline-flex items-center gap-1">
+												<div className="flex flex-wrap items-center gap-x-basalt-space-lg gap-y-1 text-basalt-xs text-basalt-muted-foreground">
+													<span className="inline-flex items-center gap-basalt-space-md">
 														<Laptop className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
 														{t('录音来源机器：', 'Recorded on: ')}
 														<span className="font-medium text-basalt-foreground">
@@ -728,7 +728,7 @@ export function CloudSyncView({
 													<span className="font-basalt-mono tabular-nums">
 														{formatDurationClock(m.durationSec)}
 													</span>
-													<span className="inline-flex items-center gap-1">
+													<span className="inline-flex items-center gap-basalt-space-md">
 														<FileAudio className="size-basalt-icon-sm shrink-0" />
 														{t(
 															`音频 ${m.audioCount} · 产物 ${m.artifactCount} (${formatBytes(m.blobBytes)})`,
@@ -811,8 +811,8 @@ export function CloudSyncView({
 											key={dev.id}
 											className="flex flex-wrap items-center justify-between gap-basalt-space-sm py-basalt-space-md first:pt-0 last:pb-0"
 										>
-											<div className="min-w-0 flex-1 space-y-0.5">
-												<div className="flex flex-wrap items-center gap-basalt-space-xs">
+											<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+												<div className="flex flex-wrap items-center gap-basalt-space-md">
 													<Laptop className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
 													<Text size="sm" bold className="truncate">
 														{dev.name}
@@ -895,7 +895,7 @@ export function CloudSyncView({
 									<Field
 										label={t('本机设备名称（云端标记录音来源）', 'This Mac Name (Source Label)')}
 									>
-										<div className="flex items-center gap-basalt-space-xs">
+										<div className="flex items-center gap-basalt-space-md">
 											<Input
 												aria-label={t('本机设备名称', 'This Mac Name')}
 												value={deviceNameDraft}
@@ -957,7 +957,7 @@ export function CloudSyncView({
 							<SectionRule title={t('Cloudflare 同步网关', 'Cloudflare Sync Gateway')}>
 								<div className="space-y-basalt-space-sm">
 									<Field label={t('同步服务端点', 'Sync Worker Endpoint')}>
-										<div className="flex items-center gap-basalt-space-xs">
+										<div className="flex items-center gap-basalt-space-md">
 											<Input
 												aria-label={t('同步服务端点', 'Sync Worker Endpoint')}
 												value={endpointDraft}

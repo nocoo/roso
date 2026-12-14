@@ -176,7 +176,7 @@ export function TagPicker({
 	}
 
 	return (
-		<div className="flex w-full min-w-0 flex-wrap items-center gap-basalt-space-xs">
+		<div className="flex w-full min-w-0 flex-wrap items-center gap-basalt-space-md">
 			{tags.map((tag) => {
 				const active = selectedSet.has(tag.id)
 				return (
@@ -409,7 +409,7 @@ export function NoteComposer({
 				</blockquote>
 				<Separator />
 				{isEntityTarget ? (
-					<div className="flex flex-wrap gap-basalt-space-xs">
+					<div className="flex flex-wrap gap-basalt-space-md">
 						{ENTITY_QUICK_INTENTS.map((intent) => (
 							<Button
 								key={intent.label}

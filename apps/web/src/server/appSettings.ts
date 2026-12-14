@@ -34,7 +34,7 @@ import {
 	DEFAULT_SEGMENTATION_MODEL,
 } from './providers.ts'
 
-const DEFAULT_ENABLED_PLUGINS = ['pptx-deck', 'weekly-report']
+const DEFAULT_ENABLED_PLUGINS = ['pptx-deck', 'pdf-report', 'weekly-report']
 const DEFAULT_GEMINI_BASE_URL = DEFAULT_GEMINI_API_BASE_URL
 const LEGACY_GEMINI_STREAMING_MODELS = new Set(['gemini-3.5-transcribe-live'])
 const LEGACY_GEMINI_BATCH_MODELS = new Set(['gemini-3.5-transcribe'])
@@ -436,6 +436,11 @@ export class AppSettingsStore {
 				rawStreamingModel && LEGACY_GEMINI_STREAMING_MODELS.has(rawStreamingModel),
 			)
 			const upgradedBatch = Boolean(rawBatchModel && LEGACY_GEMINI_BATCH_MODELS.has(rawBatchModel))
+			const legacyDefaultPlugins =
+				Array.isArray(saved.enabledPlugins) &&
+				saved.enabledPlugins.length === 2 &&
+				saved.enabledPlugins.includes('pptx-deck') &&
+				saved.enabledPlugins.includes('weekly-report')
 			this.current = {
 				...defaults,
 				...saved,
@@ -561,9 +566,16 @@ export class AppSettingsStore {
 						defaults.cloudSync.audioPolicy,
 					),
 				},
-				enabledPlugins: saved.enabledPlugins ?? defaults.enabledPlugins,
+				enabledPlugins: legacyDefaultPlugins
+					? [...DEFAULT_ENABLED_PLUGINS]
+					: (saved.enabledPlugins ?? defaults.enabledPlugins),
 			}
-			if (upgradedStreaming || upgradedBatch || !saved.cloudSync?.deviceId) {
+			if (
+				upgradedStreaming ||
+				upgradedBatch ||
+				!saved.cloudSync?.deviceId ||
+				legacyDefaultPlugins
+			) {
 				this.persist()
 			}
 		} else {

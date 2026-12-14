@@ -85,8 +85,10 @@ test.describe('Post-meeting Review, audio replay, notes refinement, and single-m
 		})
 
 		await waitForBoot(page)
+		await expect(page).toHaveTitle(/会议库 — Rosō/)
 		await page.getByRole('button', { name: '打开复盘' }).click()
 		await expect(page.getByText(/notes\.md · 终版/)).toBeVisible()
+		await expect(page).toHaveTitle(/插件交付物验收会 · 会后复盘 — Rosō/)
 
 		// Artifacts tab shows Deliverables Studio and empty state initially
 		await page.getByRole('radio', { name: '产物' }).click()
@@ -126,6 +128,17 @@ test.describe('Post-meeting Review, audio replay, notes refinement, and single-m
 		await expect(page.getByRole('button', { name: '完成' })).toBeVisible({ timeout: 15_000 })
 		await page.getByRole('button', { name: '完成' }).click()
 		await expect(page.getByRole('radio', { name: /产物 · 2/ })).toBeVisible()
+
+		// Run PDF Report plugin directly from Deliverables Studio card
+		await page
+			.getByTestId('deliverables-studio')
+			.getByRole('button', { name: /PDF 会议报告/ })
+			.click()
+		await page.getByRole('button', { name: '运行' }).click()
+		await expect(page.getByRole('button', { name: '完成' })).toBeVisible({ timeout: 15_000 })
+		await expect(page.getByText(/\.pdf/).first()).toBeVisible()
+		await page.getByRole('button', { name: '完成' }).click()
+		await expect(page.getByRole('radio', { name: /产物 · 3/ })).toBeVisible()
 
 		// If plugin produced a note-suggestion card, verify one-click "交由 AI 修改" works
 		const applySuggestionBtn = page.getByRole('button', { name: '交由 AI 修改' }).first()
