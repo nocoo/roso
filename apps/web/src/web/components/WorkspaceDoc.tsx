@@ -19,6 +19,7 @@ import type {
 } from '../../shared/types.ts'
 import { useI18n } from '../i18n.tsx'
 import { parseTimelineNodeStartMs } from '../viewmodels/sessionState.ts'
+import { MarkdownContent } from './MarkdownContent.tsx'
 
 export type NoteHandler = (targetId: string, quote: string, element: HTMLElement) => void
 
@@ -59,11 +60,7 @@ function blockQuote(block: WorkspaceBlock): string {
 
 function BlockView({ block }: { block: WorkspaceBlock }) {
 	if (block.type === 'markdown') {
-		return (
-			<Text size="sm" className="leading-relaxed">
-				{block.content}
-			</Text>
-		)
+		return <MarkdownContent content={block.content} />
 	}
 	if (block.type === 'list') {
 		return (

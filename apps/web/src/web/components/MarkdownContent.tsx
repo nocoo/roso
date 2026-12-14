@@ -1,0 +1,142 @@
+import { Code, CodeBlock } from '@nocoo/basalt/components/code'
+import { Link } from '@nocoo/basalt/components/link'
+import { Fragment, type ReactNode, useMemo } from 'react'
+import {
+	type MarkdownBlock,
+	type MarkdownInlineToken,
+	parseMarkdownBlocks,
+} from '../../shared/markdown.ts'
+
+function renderInline(tokens: readonly MarkdownInlineToken[], keyPrefix: string): ReactNode[] {
+	return tokens.map((token, idx) => {
+		const key = `${keyPrefix}-${String(idx)}`
+		switch (token.type) {
+			case 'text':
+				return <Fragment key={key}>{token.text}</Fragment>
+			case 'code':
+				return (
+					<Code key={key} className="text-[0.8125rem]">
+						{token.code}
+					</Code>
+				)
+			case 'strong':
+				return <strong key={key}>{renderInline(token.children, key)}</strong>
+			case 'em':
+				return <em key={key}>{renderInline(token.children, key)}</em>
+			case 'del':
+				return <del key={key}>{renderInline(token.children, key)}</del>
+			case 'link':
+				return (
+					<Link key={key} href={token.href} target="_blank" rel="noopener noreferrer">
+						{renderInline(token.children, key)}
+					</Link>
+				)
+			default:
+				return null
+		}
+	})
+}
+
+function renderLines(lines: readonly MarkdownInlineToken[][], keyPrefix: string): ReactNode[] {
+	return lines.map((line, idx) => (
+		<Fragment key={`${keyPrefix}-l${String(idx)}`}>
+			{idx > 0 ? <br /> : null}
+			{renderInline(line, `${keyPrefix}-l${String(idx)}`)}
+		</Fragment>
+	))
+}
+
+function renderBlock(block: MarkdownBlock, idx: number): ReactNode {
+	const key = `md-b${String(idx)}`
+	switch (block.type) {
+		case 'heading': {
+			const children = renderInline(block.tokens, key)
+			if (block.level === 1) return <h1 key={key}>{children}</h1>
+			if (block.level === 2) return <h2 key={key}>{children}</h2>
+			if (block.level === 3) return <h3 key={key}>{children}</h3>
+			return <h4 key={key}>{children}</h4>
+		}
+		case 'paragraph':
+			return <p key={key}>{renderLines(block.lines, key)}</p>
+		case 'code':
+			return (
+				<CodeBlock key={key} title={block.lang || undefined} className="my-1.5">
+					{block.code}
+				</CodeBlock>
+			)
+		case 'blockquote':
+			return <blockquote key={key}>{renderLines(block.lines, key)}</blockquote>
+		case 'hr':
+			return <hr key={key} />
+		case 'list': {
+			const items = block.items.map((item, itemIdx) => {
+				const itemKey = `${key}-i${String(itemIdx)}`
+				return (
+					<li key={itemKey} className={item.checked !== undefined ? 'roso-md-task' : undefined}>
+						{item.checked !== undefined ? (
+							<span className="roso-md-task-box" aria-hidden="true">
+								{item.checked ? '✓' : '○'}
+							</span>
+						) : null}
+						<span
+							className={item.checked ? 'text-basalt-muted-foreground line-through' : undefined}
+						>
+							{renderInline(item.tokens, itemKey)}
+						</span>
+					</li>
+				)
+			})
+			if (block.ordered) {
+				return (
+					<ol key={key} start={block.start}>
+						{items}
+					</ol>
+				)
+			}
+			return <ul key={key}>{items}</ul>
+		}
+		case 'table':
+			return (
+				<div key={key} className="roso-md-table-wrap">
+					<table>
+						<thead>
+							<tr>
+								{block.headers.map((cell, cIdx) => (
+									<th
+										key={`${key}-h${String(cIdx)}`}
+										style={{ textAlign: block.alignments[cIdx] ?? 'left' }}
+									>
+										{renderInline(cell, `${key}-h${String(cIdx)}`)}
+									</th>
+								))}
+							</tr>
+						</thead>
+						<tbody>
+							{block.rows.map((row, rIdx) => (
+								<tr key={`${key}-r${String(rIdx)}`}>
+									{row.map((cell, cIdx) => (
+										<td
+											key={`${key}-r${String(rIdx)}-c${String(cIdx)}`}
+											style={{ textAlign: block.alignments[cIdx] ?? 'left' }}
+										>
+											{renderInline(cell, `${key}-r${String(rIdx)}-c${String(cIdx)}`)}
+										</td>
+									))}
+								</tr>
+							))}
+						</tbody>
+					</table>
+				</div>
+			)
+	}
+}
+
+export function MarkdownContent({ content, className }: { content: string; className?: string }) {
+	const blocks = useMemo(() => parseMarkdownBlocks(content), [content])
+	if (blocks.length === 0) return null
+	return (
+		<div className={className ? `roso-markdown ${className}` : 'roso-markdown'}>
+			{blocks.map((block, idx) => renderBlock(block, idx))}
+		</div>
+	)
+}

@@ -77,6 +77,7 @@ import {
 	type WorkspaceTag,
 } from '../../shared/types.ts'
 import { formatDefaultMeetingTitle } from '../../shared/workspaceMarkdown.ts'
+import { MarkdownContent } from '../components/MarkdownContent.tsx'
 import { PluginRunModal } from '../components/PluginWidgets.tsx'
 import {
 	AudioLevelMeter,
@@ -594,9 +595,7 @@ export function MeetingsView({
 								data-testid="vault-ai-answer"
 								className="space-y-basalt-space-sm rounded-basalt-md border border-basalt-border/75 bg-basalt-muted/25 p-basalt-space-md"
 							>
-								<Text size="sm" className="whitespace-pre-wrap leading-relaxed">
-									{vaultAiResult.answer}
-								</Text>
+								<MarkdownContent content={vaultAiResult.answer} />
 								{vaultAiResult.citedMeetings.length > 0 ? (
 									<div className="flex flex-wrap items-center gap-basalt-space-xs pt-1">
 										<Text size="xs" tone="muted">

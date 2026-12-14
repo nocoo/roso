@@ -57,6 +57,7 @@ import type {
 	UserAnnotation,
 	WorkspaceTag,
 } from '../../shared/types.ts'
+import { MarkdownContent } from '../components/MarkdownContent.tsx'
 import { PluginResultsList, PluginRunModal } from '../components/PluginWidgets.tsx'
 import {
 	buildSpeakerOrderMap,
@@ -1080,9 +1081,13 @@ export function ReviewView({
 											outlined={msg.role === 'user'}
 											className="space-y-basalt-space-sm"
 										>
-											<Text size="sm" className="whitespace-pre-wrap leading-relaxed">
-												{msg.text}
-											</Text>
+											{msg.role === 'ai' ? (
+												<MarkdownContent content={msg.text} />
+											) : (
+												<Text size="sm" className="whitespace-pre-wrap leading-relaxed">
+													{msg.text}
+												</Text>
+											)}
 											{msg.role === 'ai' ? (
 												<Button
 													size="sm"

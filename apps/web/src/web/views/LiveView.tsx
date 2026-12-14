@@ -85,6 +85,7 @@ import {
 	LiveInterpretControls,
 	LiveInterpretRibbon,
 } from '../components/LiveInterpretDeck.tsx'
+import { MarkdownContent } from '../components/MarkdownContent.tsx'
 import {
 	buildSpeakerOrderMap,
 	NoteComposer,
@@ -2259,7 +2260,13 @@ function CopilotRail({
 								outlined={message.role === 'user'}
 								className="space-y-basalt-space-sm"
 							>
-								<Text>{message.text}</Text>
+								{message.role === 'ai' ? (
+									<MarkdownContent content={message.text} />
+								) : (
+									<Text size="sm" className="whitespace-pre-wrap leading-relaxed">
+										{message.text}
+									</Text>
+								)}
 								{message.role === 'ai' ? (
 									<Button
 										size="sm"
