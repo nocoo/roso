@@ -2,6 +2,12 @@
 
 All notable changes to Rosō are documented in this file.
 
+## [0.2.1] - 2026-12-14
+
+### Changed
+
+- Updated the top-right locale toggle (and Command Palette action) to use the `Languages` icon (`strokeWidth={1.5}`) with explicit `tooltip` and `data-locale` attributes for visual consistency with Speedo.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added
