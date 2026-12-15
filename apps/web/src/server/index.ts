@@ -1365,6 +1365,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				const run = await pluginHost.runPlugin({
 					vault,
 					llm: getLlmProvider(),
+					fastLlm: getTranslationLlmProvider(),
 					enabledPlugins: settings.get().enabledPlugins,
 					pluginId,
 					...parsed.data,

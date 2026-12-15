@@ -107,6 +107,20 @@ const ENTITY_KIND_LABELS = {
 	term: '术语',
 }
 
+function collapseBlankLines(text) {
+	return String(text ?? '')
+		.replace(/\r\n?/g, '\n')
+		.split('\n')
+		.map((line) => line.trim())
+		.filter(Boolean)
+		.join(' ')
+		.replace(
+			/(?<=[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]) (?=[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff])/g,
+			'',
+		)
+		.trim()
+}
+
 export function escapeHtml(str) {
 	return String(str ?? '')
 		.replace(/&/g, '&amp;')
@@ -393,10 +407,10 @@ export function formatDocumentMarkdown({
 				}
 				const speaker = String(entry.speaker ?? '').trim() || '未知发言人'
 				const at = String(entry.at ?? '').trim()
-				const header = includeTimestamps && at ? `**${speaker}** · \`${at}\`` : `**${speaker}**`
-				lines.push(header, '', String(entry.text ?? '').trim())
+				const header = includeTimestamps && at ? `\`${at}\` **${speaker}**` : `**${speaker}**`
+				lines.push(header, collapseBlankLines(entry.text))
 				if (entry.translation && String(entry.translation).trim()) {
-					lines.push('', `> ${transPrefix}${String(entry.translation).trim()}`)
+					lines.push(`> ${transPrefix}${collapseBlankLines(entry.translation)}`)
 				}
 				lines.push('')
 			}
@@ -704,24 +718,23 @@ export function formatDocumentHtml({
 										currentSection = section
 										sectionHtml = `<div class="section-heading"><h3>${escapeHtml(currentSection)}</h3>${entry.sectionTranslation ? `<div class="section-heading-tr">${escapeHtml(entry.sectionTranslation)}</div>` : ''}</div>`
 									}
-									const translationHtml =
-										entry.translation && String(entry.translation).trim()
-											? `<blockquote class="turn-translation">${transTag ? `<span class="tr-lang">${escapeHtml(transTag)}</span>` : ''}${escapeHtml(String(entry.translation).trim())}</blockquote>`
-											: ''
+									const cleanText = collapseBlankLines(entry.text)
+									const cleanTrans = collapseBlankLines(entry.translation)
+									const translationHtml = cleanTrans
+										? `<blockquote class="turn-translation">${transTag ? `<span class="tr-lang">${escapeHtml(transTag)}</span>` : ''}${escapeHtml(cleanTrans)}</blockquote>`
+										: ''
 									const timeHtml =
 										includeTimestamps && at
 											? `<time class="turn-time">${escapeHtml(at)}</time>`
 											: ''
 
 									return `${sectionHtml}<article class="turn-row" data-speaker="${escapeHtml(speaker)}">
-  <div class="turn-speaker">
-    <span class="speaker-pill" style="--sp-color:${colorHex}"><span class="dot"></span><span class="sp-label">${escapeHtml(speaker)}</span></span>
+  <header class="turn-head">
     ${timeHtml}
-  </div>
-  <div class="turn-content">
-    <p class="turn-text">${escapeHtml(String(entry.text ?? '').trim())}</p>
-    ${translationHtml}
-  </div>
+    <span class="speaker-pill" style="--sp-color:${colorHex}"><span class="dot"></span><span class="sp-label">${escapeHtml(speaker)}</span></span>
+  </header>
+  <p class="turn-text">${escapeHtml(cleanText)}</p>
+  ${translationHtml}
 </article>`
 								})
 								.join('\n')
@@ -1384,64 +1397,67 @@ export function formatDocumentHtml({
   }
   .print-btn:hover { background: var(--roso-well); }
   .section-heading {
-    margin: 20px 0 6px;
-    padding-left: 10px;
+    margin: 14px 0 4px;
+    padding-left: 9px;
     border-left: 3px solid var(--primary);
     break-inside: avoid;
     break-after: avoid;
   }
   .section-heading h3 {
     margin: 0;
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 700;
     color: var(--ink);
   }
   .section-heading-tr {
-    margin-top: 2px;
-    font-size: 12px;
+    margin-top: 1px;
+    font-size: 11.5px;
     color: var(--muted);
   }
   .turn-row {
-    display: grid;
-    grid-template-columns: 152px minmax(0, 1fr);
-    gap: 8px 18px;
-    padding: 13px 0;
+    display: block;
+    padding: 8px 0;
     border-bottom: 1px solid var(--divider);
     break-inside: avoid;
   }
-  .turn-row:last-child { border-bottom: none; }
+  .turn-row:last-child { border-bottom: none; padding-bottom: 0; }
   .turn-row.is-hidden { display: none; }
-  .turn-speaker {
+  .turn-head {
     display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 5px;
-    padding-top: 1px;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+    margin: 0 0 3px;
+  }
+  .turn-head .speaker-pill {
+    padding: 1px 8px;
+    font-size: 11.5px;
+    line-height: 1.3;
   }
   .turn-time {
-    padding-left: 4px;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 11px;
     font-variant-numeric: tabular-nums;
     color: var(--subtle);
+    line-height: 1.3;
   }
   .turn-text {
     margin: 0;
-    font-size: 14px;
-    line-height: 1.76;
+    width: 100%;
+    font-size: 13.8px;
+    line-height: 1.62;
     color: var(--ink);
-    white-space: pre-wrap;
     word-break: break-word;
   }
   .turn-translation {
-    margin: 7px 0 0;
-    padding: 6px 11px;
+    margin: 4px 0 0;
+    padding: 4px 10px;
     border-left: 2px solid var(--primary-border);
     border-radius: 0 6px 6px 0;
     background: var(--roso-well);
     color: var(--muted);
-    font-size: 13px;
-    line-height: 1.62;
+    font-size: 12.5px;
+    line-height: 1.54;
   }
   .empty-state {
     padding: 20px 0;
@@ -1478,12 +1494,10 @@ export function formatDocumentHtml({
   @media (max-width: 640px) {
     .island { padding: 20px 16px 24px; }
     .meta-card, .entity-grid { grid-template-columns: 1fr; }
-    .turn-row { grid-template-columns: 1fr; gap: 6px; }
-    .turn-speaker { flex-direction: row; align-items: center; justify-content: space-between; width: 100%; }
   }
   @page {
     size: A4;
-    margin: 14mm 13mm 16mm 13mm;
+    margin: 11mm 11mm 13mm 11mm;
     @bottom-left {
       content: "${escapeHtml(brandText)}";
       font-family: "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", -apple-system, sans-serif;
@@ -1498,7 +1512,7 @@ export function formatDocumentHtml({
     }
   }
   @page :first {
-    margin-top: 10mm;
+    margin-top: 9mm;
   }
   @media print {
     html, body { background: #ffffff; }
@@ -1510,16 +1524,29 @@ export function formatDocumentHtml({
       box-shadow: none;
       background: #ffffff;
       max-width: none;
-      padding: 4px 0 0;
+      padding: 2px 0 0;
     }
-    h1.doc-title { font-size: 20px; }
-    .doc-stack { gap: 10px; }
-    .doc-card { padding: 12px 15px; border-radius: 10px; }
+    .doc-brand-bar { margin-bottom: 8px; }
+    .doc-title-row { margin-bottom: 12px; }
+    h1.doc-title { font-size: 19px; }
+    .doc-stack { gap: 8px; }
+    .doc-card { padding: 10px 13px; border-radius: 9px; }
     .doc-card:not(.transcript-card), .meta-card { break-inside: avoid; }
-    .meta-card { padding: 12px 15px; gap: 8px 18px; border-radius: 10px; }
-    .turn-row { grid-template-columns: 132px minmax(0, 1fr); gap: 6px 14px; padding: 10px 0; break-inside: avoid; }
-    .turn-text { font-size: 12.5px; line-height: 1.7; }
-    .turn-translation { font-size: 11.8px; line-height: 1.58; }
+    .meta-card { padding: 10px 13px; gap: 6px 16px; border-radius: 9px; }
+    .section-head { margin-bottom: 7px; padding-bottom: 5px; }
+    .prose-text { font-size: 12.2px; line-height: 1.56; }
+    .highlight-list { margin-top: 6px; gap: 4px; font-size: 12px; line-height: 1.5; }
+    .decision-list, .action-list, .risk-list, .timeline-list, .emotion-list { gap: 5px; font-size: 12px; line-height: 1.5; }
+    .entity-grid { gap: 6px; }
+    .entity-item { padding: 6px 9px; }
+    .section-heading { margin: 9px 0 3px; }
+    .section-heading h3 { font-size: 12.5px; }
+    .turn-row { padding: 5.5px 0; break-inside: avoid; }
+    .turn-head { gap: 6px; margin-bottom: 2px; }
+    .turn-head .speaker-pill { padding: 0.5px 7px; font-size: 10.5px; }
+    .turn-time { font-size: 10px; }
+    .turn-text { font-size: 12px; line-height: 1.54; }
+    .turn-translation { margin: 3px 0 0; padding: 3.5px 9px; font-size: 11px; line-height: 1.48; }
     .doc-footer { display: none; }
     .no-print { display: none !important; }
   }

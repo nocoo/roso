@@ -398,7 +398,7 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 				at: '00:00:02',
 				track: 'remote',
 				speaker: '远端-1 (张总)',
-				text: '嗯那个我们先看一下今天的架构方案，',
+				text: '嗯那个，我们我们先看一下今天的架构方案，\n\n\n',
 				startMs: 2000,
 				endMs: 4200,
 				final: true,
@@ -441,39 +441,47 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 				final: false,
 			})
 
-			let exportLlmCalls = 0
-			const richExportLlm = {
-				id: 'rich-doc-export-llm',
-				async generateText(req: { systemPrompt: string; userPrompt: string }) {
-					exportLlmCalls += 1
+			let slowLlmCalls = 0
+			let fastLlmCalls = 0
+			const slowGuardLlm = {
+				id: 'slow-guard-llm',
+				async generateText() {
+					slowLlmCalls += 1
+					return '{}'
+				},
+				generateWithTools: llm.generateWithTools.bind(llm),
+			}
+			const richFastLlm = {
+				id: 'rich-fast-doc-llm',
+				async generateText(req: {
+					systemPrompt: string
+					userPrompt: string
+					reasoningEffort?: string
+				}) {
+					fastLlmCalls += 1
+					assert.equal(req.reasoningEffort, 'low')
 					if (req.systemPrompt.includes('执行摘要')) {
 						return JSON.stringify({
 							headline: '锁定 50ms 低延迟目标并统一 Rosō 导出视觉',
 							summary: '团队对齐了本阶段低延迟架构方案，并确认明日启动 p99 压测。',
 							highlights: ['端到端延迟上限 50ms', '明日输出 p99 压测报告'],
+							headlineTranslation: '[EN] Lock 50ms latency target and unify Rosō export styling',
+							summaryTranslation: '[EN] 团队对齐了本阶段低延迟架构方案，并确认明日启动 p99 压测。',
+							highlightsTranslation: ['[EN] 50ms latency budget', '[EN] p99 report tomorrow'],
 						})
 					}
-					if (req.systemPrompt.includes('conference translator')) {
-						const parsed = JSON.parse(req.userPrompt) as { items: string[] }
-						return JSON.stringify({
-							translations: parsed.items.map((item) => `[EN] ${item}`),
-						})
+					if (req.systemPrompt.includes('Translate each numbered line')) {
+						return req.userPrompt
+							.split('\n')
+							.filter(Boolean)
+							.map((line) => {
+								const m = /^(\d+):\s*(.+)$/.exec(line)
+								return m ? `${m[1]}: [EN] ${m[2]}` : line
+							})
+							.join('\n')
 					}
 					return JSON.stringify({
-						entries: [
-							{
-								section: '核心架构目标',
-								speaker: '远端-1 (张总)',
-								at: '00:00:02',
-								text: '我们先看一下今天的架构方案，核心目标是把延迟降到 50ms 以内。',
-							},
-							{
-								section: '',
-								speaker: '我',
-								at: '00:00:12',
-								text: '收到，We will benchmark the p99 latency <script>alert(1)</script> tomorrow.',
-							},
-						],
+						sections: [{ index: 0, title: '核心架构目标' }],
 					})
 				},
 				generateWithTools: llm.generateWithTools.bind(llm),
@@ -481,7 +489,8 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 
 			const txAllRun = await host.runPlugin({
 				vault,
-				llm: richExportLlm,
+				llm: slowGuardLlm,
+				fastLlm: richFastLlm,
 				enabledPlugins: ['transcript-export'],
 				pluginId: 'transcript-export',
 				commandId: 'export-transcript',
@@ -496,7 +505,9 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 				},
 			})
 			assert.equal(txAllRun.status, 'succeeded')
-			assert.equal(exportLlmCalls, 4)
+			// Routed through fastLlm (1 bilingual summary + 1 structured translation batch + 1 transcript batch); chapters mapped locally in 0ms
+			assert.equal(slowLlmCalls, 0)
+			assert.equal(fastLlmCalls, 3)
 			const txFiles = txAllRun.results.filter((r) => r.kind === 'file')
 			assert.equal(txFiles.length, 3)
 			const txPreview = txAllRun.results.find((r) => r.kind === 'html-preview')
@@ -521,11 +532,20 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 			assert.match(txHtmlText, /hsl\(252 78% 64%\)/)
 			assert.equal(txHtmlText.includes('#be123c'), false)
 			assert.equal(txHtmlText.includes('#f6f5f1'), false)
+			// Stacked full-width transcript layout: <header class="turn-head"> with time BEFORE speaker pill, no left column
+			assert.match(
+				txHtmlText,
+				/<header class="turn-head">\s*<time class="turn-time">00:00:02<\/time>\s*<span class="speaker-pill"/,
+			)
+			assert.equal(txHtmlText.includes('turn-speaker'), false)
+			assert.equal(txHtmlText.includes('grid-template-columns: 152px'), false)
 			assert.match(txHtmlText, /data:image\/png;base64,/)
 			assert.match(txHtmlText, /Rosō/)
 			assert.match(txHtmlText, /v\d+\.\d+\.\d+/)
 			assert.match(txHtmlText, /锁定 50ms 低延迟目标并统一 Rosō 导出视觉/)
 			assert.match(txHtmlText, /\[EN\] 团队对齐了本阶段低延迟架构方案/)
+			// Template filler/stutter cleanup stripped "嗯那个，" and deduped "我们我们" -> "我们先看一下..."
+			assert.match(txHtmlText, /我们先看一下今天的架构方案，核心目标是把延迟降到 50ms 以内。/)
 			assert.match(txHtmlText, /\[EN\] 我们先看一下今天的架构方案/)
 			assert.match(txHtmlText, /发言统计与洞察/)
 			assert.match(txHtmlText, /Kiwy/)
@@ -533,7 +553,7 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 			assert.match(txHtmlText, /高并发场景下音频缓冲区可能出现抖动/)
 			assert.match(txHtmlText, /压测排期与风险确认/)
 			assert.match(txHtmlText, /急切关切/)
-			assert.match(txHtmlText, /核心架构目标/)
+			assert.match(txHtmlText, /架构目标对齐/)
 			assert.match(txHtmlText, /架构复盘/)
 			assert.equal(txHtmlText.includes('<script>alert(1)</script>'), false)
 			assert.ok(txHtmlText.includes('&lt;script&gt;alert(1)&lt;/script&gt;'))
@@ -550,13 +570,42 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 			assert.match(txMdText, /## 风险与待确认/)
 			assert.match(txMdText, /## 议程与章节/)
 			assert.match(txMdText, /## 语气与情绪高光/)
-			assert.match(txMdText, /### 核心架构目标/)
-			assert.match(txMdText, /\*\*远端-1 \(张总\)\*\* · `00:00:02`/)
+			assert.match(txMdText, /### 架构目标对齐/)
+			// Stacked Markdown header: timestamp before speaker, directly followed by body with zero blank lines
+			assert.match(txMdText, /`00:00:02` \*\*远端-1 \(张总\)\*\*\n我们先看一下今天的架构方案/)
 			assert.match(txMdText, /English：\[EN\]/)
 			assert.equal(txMdText.includes('未完成草稿不应导出'), false)
 			for (const term of forbiddenTerms) {
 				assert.equal(txMdText.includes(term), false, `Markdown leaked internal term: ${term}`)
 			}
+
+			// Clean mode with AI summary off uses 100% template cleanup (0 LLM calls!)
+			let templateCleanCalls = 0
+			const txTemplateCleanRun = await host.runPlugin({
+				vault,
+				llm: {
+					id: 'zero-clean-llm',
+					async generateText() {
+						templateCleanCalls += 1
+						return '{}'
+					},
+					generateWithTools: llm.generateWithTools.bind(llm),
+				},
+				enabledPlugins: ['transcript-export'],
+				pluginId: 'transcript-export',
+				commandId: 'export-transcript',
+				scope: 'meeting',
+				meetingIds: [mTx.id],
+				inputs: {
+					format: 'md',
+					polishMode: 'clean',
+					includeAiSummary: false,
+					translationLang: 'none',
+					includeTimestamps: true,
+				},
+			})
+			assert.equal(txTemplateCleanRun.status, 'succeeded')
+			assert.equal(templateCleanCalls, 0)
 
 			// PDF-only export with non-JSON fallback writes valid PDF + internal HTML preview for modal
 			const txFallbackRun = await host.runPlugin({

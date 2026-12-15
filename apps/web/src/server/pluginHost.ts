@@ -9,6 +9,7 @@ import type {
 	PluginResult,
 	PluginRunRecord,
 	PluginScope,
+	ReasoningEffort,
 } from '../shared/types.ts'
 import type { LlmProvider } from './providers.ts'
 import type { WorkspaceVault } from './vault.ts'
@@ -141,6 +142,7 @@ export class PluginHost {
 	async runPlugin(options: {
 		vault: WorkspaceVault
 		llm: LlmProvider
+		fastLlm?: LlmProvider
 		enabledPlugins: readonly string[]
 		pluginId: string
 		commandId: string
@@ -246,6 +248,7 @@ export class PluginHost {
 					artifactRelPrefix,
 					perms,
 					llm: options.llm,
+					fastLlm: options.fastLlm,
 					getSnapshots,
 					updateStep,
 				})
@@ -287,6 +290,7 @@ export class PluginHost {
 		artifactRelPrefix: string
 		perms: ReadonlySet<string>
 		llm: LlmProvider
+		fastLlm?: LlmProvider
 		getSnapshots: (ids: string[]) => ScopedMeetingSnapshot[]
 		updateStep: (step: number, msg?: string) => void
 	}): Promise<PluginResult[]> {
@@ -303,9 +307,19 @@ export class PluginHost {
 			inputs: args.inputs,
 			reportProgress: async (step: number, message: string) => args.updateStep(step, message),
 			getMeetingSnapshots: async (ids: string[]) => args.getSnapshots(ids),
-			invokeLlm: async (req: { systemPrompt: string; userPrompt: string }) => {
+			invokeLlm: async (req: {
+				systemPrompt: string
+				userPrompt: string
+				reasoningEffort?: ReasoningEffort
+				fast?: boolean
+			}) => {
 				if (!args.perms.has('llm:invoke')) throw new Error('Missing llm:invoke permission')
-				return args.llm.generateText(req)
+				const provider = req.fast && args.fastLlm ? args.fastLlm : args.llm
+				return provider.generateText({
+					systemPrompt: req.systemPrompt,
+					userPrompt: req.userPrompt,
+					reasoningEffort: req.reasoningEffort ?? (req.fast ? 'low' : undefined),
+				})
 			},
 			writeArtifact: async (relName: string, content: string | Uint8Array) => {
 				if (!args.perms.has('artifacts:write')) {

@@ -11,6 +11,7 @@ import { buildDocumentPdf } from './pdfBuilder.mjs'
 
 const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
+const MAX_PARALLEL_LLM = 12
 
 export const OPTIONAL_SECTION_KEYS = [
 	'overview',
@@ -53,8 +54,26 @@ function loadBrandMeta() {
 	return cachedBrand
 }
 
-function normalizeTranscriptText(text) {
-	return String(text ?? '')
+function joinUtterance(prevText, nextText) {
+	const a = prevText.trim()
+	const b = nextText.trim()
+	if (!a) return b
+	if (!b) return a
+	const lastChar = a[a.length - 1] ?? ''
+	const firstChar = b[0] ?? ''
+	const needsSpace = !CJK_RE.test(lastChar) && !CJK_RE.test(firstChar)
+	return needsSpace ? `${a} ${b}` : `${a}${b}`
+}
+
+export function normalizeTranscriptText(text) {
+	// Collapse blank lines and internal line breaks into continuous prose
+	const lines = String(text ?? '')
+		.replace(/\r\n?/g, '\n')
+		.split('\n')
+		.map((line) => line.trim())
+		.filter(Boolean)
+	const joined = lines.reduce((acc, line) => joinUtterance(acc, line), '')
+	return joined
 		.replace(
 			/(?<=[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff])[ \t]+(?=[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff])/g,
 			'',
@@ -65,15 +84,42 @@ function normalizeTranscriptText(text) {
 		.trim()
 }
 
-function joinUtterance(prevText, nextText) {
-	const a = prevText.trim()
-	const b = nextText.trim()
-	if (!a) return b
-	if (!b) return a
-	const lastChar = a[a.length - 1] ?? ''
-	const firstChar = b[0] ?? ''
-	const needsSpace = !CJK_RE.test(lastChar) && !CJK_RE.test(firstChar)
-	return needsSpace ? `${a} ${b}` : `${a}${b}`
+const CJK_STUTTER_RE = /(就是|然后|我们|这个|那个|可以|其实|所以|但是|因为)\1+/g
+const CJK_LEADING_FILLER_RE =
+	/^(?:(?:嗯+|啊+|呃+|额+|哦+)[，,、\s]*|(?:那个|就是说|然后呢)[，,、\s]+)+/g
+const CJK_INLINE_FILLER_RE =
+	/([，。！？；、])(?:(?:嗯+|啊+|呃+|额+|哦+)[，,、\s]+|(?:就是说|然后呢)[，,、]+)/g
+const EN_FILLER_RE = /\b(?:uh+|um+|erm+)\b[,.\s]*/gi
+const EN_STUTTER_RE = /\b(the|a|an|we|i|to|is|are|and|that|it|in|for|of)\s+\1\b/gi
+
+export function cleanTranscriptTextLocally(text) {
+	const base = normalizeTranscriptText(text)
+	if (!base) return ''
+
+	let cleaned = base
+		.replace(CJK_STUTTER_RE, '$1')
+		.replace(CJK_LEADING_FILLER_RE, '')
+		.replace(CJK_INLINE_FILLER_RE, '$1')
+		.replace(EN_FILLER_RE, '')
+		.replace(EN_STUTTER_RE, '$1')
+		.replace(/[，,]{2,}/g, '，')
+		.replace(/[。]{2,}/g, '。')
+		.replace(/[、]{2,}/g, '、')
+		.replace(/[，,、]+([。！？.!?])/g, '$1')
+		.replace(/^[，,、；;：\s]+/, '')
+		.replace(/[ \t]{2,}/g, ' ')
+		.trim()
+
+	if (!cleaned) return base
+
+	// Restore clean terminal punctuation when missing
+	const lastChar = cleaned[cleaned.length - 1] ?? ''
+	if (CJK_RE.test(lastChar)) {
+		cleaned += '。'
+	} else if (/[A-Za-z0-9]/.test(lastChar)) {
+		cleaned += '.'
+	}
+	return cleaned
 }
 
 export function normalizeSectionsInput(rawSections) {
@@ -95,8 +141,11 @@ export function normalizeSectionsInput(rawSections) {
 	return result
 }
 
-export function preMergeTurns(rawTurns) {
+export function preMergeTurns(rawTurns, polishMode = 'clean') {
 	const merged = []
+	const maxGapMs = polishMode === 'verbatim' ? 2500 : 5000
+	const maxChars = polishMode === 'verbatim' ? 320 : 440
+
 	for (const turn of rawTurns ?? []) {
 		if (turn?.final === false) continue
 		const text = normalizeTranscriptText(turn?.text)
@@ -106,15 +155,15 @@ export function preMergeTurns(rawTurns) {
 		const at = String(turn?.at ?? '').trim() || '00:00:00'
 		const startMs = Number(turn?.startMs ?? 0)
 		const endMs = Math.max(startMs, Number(turn?.endMs ?? startMs))
-		const existingTranslation = String(turn?.translation ?? '').trim()
+		const existingTranslation = normalizeTranscriptText(turn?.translation)
 
 		const prev = merged[merged.length - 1]
 		if (
 			prev &&
 			prev.speaker === speaker &&
 			prev.track === track &&
-			startMs - prev.endMs <= 2500 &&
-			prev.text.length + text.length <= 320
+			startMs - prev.endMs <= maxGapMs &&
+			prev.text.length + text.length <= maxChars
 		) {
 			prev.text = joinUtterance(prev.text, text)
 			prev.endMs = Math.max(prev.endMs, endMs)
@@ -137,6 +186,12 @@ export function preMergeTurns(rawTurns) {
 			sectionTranslation: '',
 		})
 	}
+
+	if (polishMode !== 'verbatim') {
+		for (const entry of merged) {
+			entry.text = cleanTranscriptTextLocally(entry.text)
+		}
+	}
 	return merged
 }
 
@@ -155,7 +210,7 @@ function extractJsonObject(rawText) {
 	}
 }
 
-function batchItems(items, getLen, maxCount = 30, maxChars = 4200) {
+function batchItems(items, getLen, maxCount = 8, maxChars = 950) {
 	const batches = []
 	let current = []
 	let chars = 0
@@ -173,6 +228,23 @@ function batchItems(items, getLen, maxCount = 30, maxChars = 4200) {
 	return batches
 }
 
+async function runWithConcurrency(tasks, limit = MAX_PARALLEL_LLM) {
+	if (tasks.length === 0) return []
+	const results = new Array(tasks.length)
+	let cursor = 0
+	const workerCount = Math.min(limit, tasks.length)
+	await Promise.all(
+		Array.from({ length: workerCount }, async () => {
+			while (cursor < tasks.length) {
+				const idx = cursor
+				cursor += 1
+				results[idx] = await tasks[idx]()
+			}
+		}),
+	)
+	return results
+}
+
 function formatChapterClock(totalSec) {
 	const safe = Math.max(0, Math.floor(Number(totalSec) || 0))
 	const hrs = Math.floor(safe / 3600)
@@ -182,6 +254,17 @@ function formatChapterClock(totalSec) {
 		return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
 	}
 	return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+}
+
+function parseClockToSec(clock) {
+	const parts = String(clock ?? '')
+		.trim()
+		.split(':')
+		.map((n) => Number.parseInt(n, 10))
+	if (parts.some((n) => Number.isNaN(n))) return 0
+	if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2]
+	if (parts.length === 2) return parts[0] * 60 + parts[1]
+	return parts[0] || 0
 }
 
 function summarizeTimelineBlock(block) {
@@ -263,15 +346,16 @@ export function extractReviewData(snapshot) {
 		}))
 		.filter((entity) => entity.name.length > 0)
 
-	// Merge notes.chapters and workspace.timelineNodes cleanly
 	const chapters = []
 	const seenChapterLabels = new Set()
 	for (const ch of Array.isArray(notes.chapters) ? notes.chapters : []) {
 		const label = String(ch?.label ?? '').trim()
 		if (!label) continue
 		seenChapterLabels.add(label)
+		const atSec = Math.max(0, Math.floor(Number(ch?.at ?? 0)))
 		chapters.push({
-			time: formatChapterClock(ch?.at ?? 0),
+			atSec,
+			time: formatChapterClock(atSec),
 			label,
 			summary: '',
 			translation: '',
@@ -290,8 +374,10 @@ export function extractReviewData(snapshot) {
 			if (!existing.summary && summary) existing.summary = summary
 		} else if (!seenChapterLabels.has(title)) {
 			seenChapterLabels.add(title)
+			const timeStr = String(node?.time ?? '').trim() || '00:00'
 			chapters.push({
-				time: String(node?.time ?? '').trim() || '00:00',
+				atSec: parseClockToSec(timeStr),
+				time: timeStr,
 				label: title,
 				summary,
 				translation: '',
@@ -299,7 +385,6 @@ export function extractReviewData(snapshot) {
 		}
 	}
 
-	// Analytics + Emotion Highlights (exact parity with ReviewView summarizeMeetingReview)
 	const speakerMap = new Map()
 	let totalWeight = 0
 	let overlapCount = 0
@@ -367,91 +452,77 @@ export function extractReviewData(snapshot) {
 	}
 }
 
-async function polishTurnsWithLlm(ctx, mergedTurns, title, polishMode) {
-	if (polishMode === 'verbatim' || mergedTurns.length === 0) {
-		return mergedTurns
-	}
-
-	const systemPrompt =
-		polishMode === 'structured'
-			? [
-					'你是专业会议记录编辑。请对输入的会议逐字稿进行忠实顺句整理：',
-					'1. 去除冗余语气词、结巴重复与明显语音识别错别字，补全标点并理顺病句；',
-					'2. 绝对禁止删减核心信息、不得篡改原意、不得杜撰原文未提及的事实或总结性套话；',
-					'3. 请在不打乱发言顺序的前提下，为话题切换段落添加简短的 "section" 小节标题（同主题后续条目 section 留空即可）；',
-					'4. 严格输出 JSON：{"entries":[{"section":"可选议题标题","speaker":"发言人","at":"00:00:00","text":"整理后正文"}]}。',
-				].join('\n')
-			: [
-					'你是专业会议记录编辑。请对输入的会议逐字稿进行忠实顺句整理：',
-					'1. 去除冗余语气词、结巴重复与明显语音识别错别字，补全标点并理顺语序；',
-					'2. 绝对禁止删减核心信息、不得改变发言人归属、不得压缩成摘要或添加原文没有的内容；',
-					'3. 严格输出 JSON：{"entries":[{"speaker":"发言人","at":"00:00:00","text":"整理后正文"}]}。',
-				].join('\n')
-
-	const batches = batchItems(mergedTurns, (item) => item.text.length + 40, 35, 4500)
-	const output = []
-
-	for (const batch of batches) {
-		const userPayload = {
-			meetingTitle: title,
-			turns: batch.map((item) => ({
-				speaker: item.speaker,
-				at: item.at,
-				text: item.text,
-			})),
+// Fast template sectioning: map existing chapters directly onto transcript turns by timestamp (0ms, 0 LLM calls)
+function applyChaptersToEntries(entries, chapters) {
+	if (!entries.length || !chapters || chapters.length === 0) return 0
+	const sorted = [...chapters].sort((a, b) => (a.atSec ?? 0) - (b.atSec ?? 0))
+	let assigned = 0
+	let lastIdx = -1
+	for (const ch of sorted) {
+		const targetMs = (ch.atSec ?? 0) * 1000
+		let idx = entries.findIndex((e, i) => i > lastIdx && e.startMs >= targetMs)
+		if (idx < 0 && lastIdx < entries.length - 1) {
+			idx = lastIdx + 1
 		}
-
-		let parsed = null
-		try {
-			const raw = await ctx.invokeLlm({
-				systemPrompt,
-				userPrompt: JSON.stringify(userPayload),
-			})
-			parsed = extractJsonObject(raw)
-		} catch {
-			parsed = null
-		}
-
-		const entries = Array.isArray(parsed?.entries) ? parsed.entries : null
-		const valid =
-			entries &&
-			entries.length >= Math.max(1, Math.floor(batch.length * 0.4)) &&
-			entries.every((e) => e && typeof e.text === 'string' && e.text.trim().length > 0)
-
-		if (!valid) {
-			output.push(...batch)
-			continue
-		}
-
-		for (let i = 0; i < entries.length; i++) {
-			const item = entries[i]
-			const source = batch[i] ?? batch[batch.length - 1]
-			output.push({
-				speaker: String(item.speaker ?? '').trim() || source.speaker,
-				track: source.track,
-				at: String(item.at ?? '').trim() || source.at,
-				startMs: source.startMs,
-				endMs: source.endMs,
-				text: String(item.text).trim(),
-				section: polishMode === 'structured' ? String(item.section ?? '').trim() : '',
-				sectionTranslation: '',
-				existingTranslation: entries.length === batch.length ? source.existingTranslation : '',
-				translation: '',
-			})
+		if (idx >= 0 && idx < entries.length && !entries[idx].section) {
+			entries[idx].section = ch.label
+			lastIdx = idx
+			assigned += 1
 		}
 	}
-
-	return output
+	return assigned
 }
 
-function sampleTranscriptExcerpt(turns, maxChars = 4200) {
+// Lightweight outline-only LLM fallback (~80 output tokens, ~1.5s) ONLY when structured mode has no chapters
+async function assignOutlineSectionsWithLlm(ctx, entries, title, targetLangSpec) {
+	if (entries.length < 2) return
+	const step = Math.max(1, Math.ceil(entries.length / 36))
+	const skeleton = []
+	for (let i = 0; i < entries.length; i += step) {
+		const e = entries[i]
+		skeleton.push(`${i}: [${e.speaker}] ${e.text.slice(0, 48)}`)
+	}
+
+	const schemaHint = targetLangSpec
+		? `{"sections":[{"index":0,"title":"议题标题","titleTranslation":"${targetLangSpec.label} translation"}]}`
+		: '{"sections":[{"index":0,"title":"议题标题"}]}'
+
+	const systemPrompt = [
+		'你是会议文档编辑。根据以下逐字稿索引大纲，划分 2–6 个自然议题小节。',
+		`严格输出 JSON（不要复述正文）：${schemaHint}。`,
+	].join('\n')
+
+	try {
+		const raw = await ctx.invokeLlm({
+			systemPrompt,
+			userPrompt: `会议主题：${title}\n${skeleton.join('\n')}`,
+			fast: true,
+			reasoningEffort: 'low',
+		})
+		const parsed = extractJsonObject(raw)
+		const list = Array.isArray(parsed?.sections) ? parsed.sections : []
+		for (const item of list) {
+			const idx = Number(item?.index)
+			const heading = String(item?.title ?? '').trim()
+			if (!Number.isInteger(idx) || idx < 0 || idx >= entries.length || !heading) continue
+			entries[idx].section = heading
+			if (targetLangSpec && item?.titleTranslation) {
+				entries[idx].sectionTranslation = String(item.titleTranslation).trim()
+			}
+		}
+	} catch {
+		// Keep entries without extra headings on fallback
+	}
+}
+
+function sampleTranscriptExcerpt(turns, maxChars = 2400) {
 	if (!turns || turns.length === 0) return []
 	let picked = turns
-	if (turns.length > 30) {
-		const head = turns.slice(0, 12)
-		const midStart = Math.max(12, Math.floor(turns.length / 2) - 4)
-		const mid = turns.slice(midStart, midStart + 8)
-		const tail = turns.slice(-10)
+	if (turns.length > 20) {
+		const head = turns.slice(0, 8)
+		const midStart = Math.max(8, Math.floor(turns.length / 2) - 3)
+		const mid = turns.slice(midStart, midStart + 6)
+		const tail = turns.slice(-6)
 		picked = [...head, ...mid, ...tail]
 	}
 	const lines = []
@@ -472,7 +543,7 @@ function buildFallbackAiSummary(meta, reviewData, turns) {
 			.slice(0, 3)
 			.map((t) => `${t.speaker}：${t.text}`)
 			.join(' ')
-			.slice(0, 260)
+			.slice(0, 240)
 	const highlights = []
 	for (const d of reviewData.decisions.slice(0, 3)) {
 		highlights.push(d.text)
@@ -493,8 +564,9 @@ function buildFallbackAiSummary(meta, reviewData, turns) {
 	}
 }
 
-async function generateAiSummary(ctx, { meta, reviewData, turns }) {
-	const excerpt = sampleTranscriptExcerpt(turns)
+async function generateAiSummary(ctx, { meta, reviewData, turns, targetLangSpec }) {
+	const hasRichNotes = Boolean(reviewData.overview) && reviewData.decisions.length > 0
+	const excerpt = sampleTranscriptExcerpt(turns, hasRichNotes ? 800 : 2000)
 	if (
 		!reviewData.overview &&
 		reviewData.decisions.length === 0 &&
@@ -504,11 +576,15 @@ async function generateAiSummary(ctx, { meta, reviewData, turns }) {
 		return null
 	}
 
+	const jsonContract = targetLangSpec
+		? `{"headline":"一句话核心结论（15-40字）","summary":"2-3句精炼总览","highlights":["要点1","要点2","要点3"],"headlineTranslation":"${targetLangSpec.promptName} translation","summaryTranslation":"${targetLangSpec.promptName} translation","highlightsTranslation":["...","...","..."]}`
+		: '{"headline":"一句话核心结论（15-40字）","summary":"2-3句精炼总览","highlights":["要点1","要点2","要点3"]}'
+
 	const systemPrompt = [
-		'你是资深会议文档主编。请基于提供的会议元数据、纪要要点与逐字稿摘录，撰写一段适合放在正式会议文档开头的执行摘要：',
-		'1. 保持客观克制、信息密度高，忠实于会议原始内容，不编造未提及的数据或结论；',
+		'你是资深会议文档主编。请基于提供的会议要点与逐字稿摘录，撰写放在文档开头的简明执行摘要：',
+		'1. 保持客观克制、信息密度高，忠实于会议原始内容，不编造事实；',
 		'2. 输出语言与会议主要语言保持一致；',
-		'3. 严格输出 JSON：{"headline":"一句话核心结论（15-45字）","summary":"2-4句精炼总览","highlights":["核心要点1","核心要点2","核心要点3"]}。',
+		`3. 严格输出 JSON：${jsonContract}。`,
 	].join('\n')
 
 	const payload = {
@@ -517,11 +593,11 @@ async function generateAiSummary(ctx, { meta, reviewData, turns }) {
 		duration: meta.durationLabel,
 		speakers: meta.speakers.map((s) => s.name),
 		overview: reviewData.overview,
-		decisions: reviewData.decisions.map((d) => d.text).slice(0, 10),
+		decisions: reviewData.decisions.map((d) => d.text).slice(0, 8),
 		actions: reviewData.actions
 			.map((a) => `${a.done ? '[已完成]' : '[待办]'} ${a.text}${a.owner ? ` (@${a.owner})` : ''}`)
-			.slice(0, 10),
-		risks: reviewData.risks.map((r) => r.text).slice(0, 6),
+			.slice(0, 8),
+		risks: reviewData.risks.map((r) => r.text).slice(0, 5),
 		transcriptExcerpt: excerpt,
 	}
 
@@ -529,6 +605,8 @@ async function generateAiSummary(ctx, { meta, reviewData, turns }) {
 		const raw = await ctx.invokeLlm({
 			systemPrompt,
 			userPrompt: JSON.stringify(payload),
+			fast: true,
+			reasoningEffort: 'low',
 		})
 		const parsed = extractJsonObject(raw)
 		const headline = String(parsed?.headline ?? '').trim()
@@ -537,16 +615,18 @@ async function generateAiSummary(ctx, { meta, reviewData, turns }) {
 			? parsed.highlights
 					.map((h) => String(h ?? '').trim())
 					.filter(Boolean)
-					.slice(0, 5)
+					.slice(0, 4)
 			: []
 		if (summary || highlights.length > 0) {
 			return {
 				headline,
 				summary,
 				highlights,
-				headlineTranslation: '',
-				summaryTranslation: '',
-				highlightsTranslation: [],
+				headlineTranslation: String(parsed?.headlineTranslation ?? '').trim(),
+				summaryTranslation: String(parsed?.summaryTranslation ?? '').trim(),
+				highlightsTranslation: Array.isArray(parsed?.highlightsTranslation)
+					? parsed.highlightsTranslation.map((h) => String(h ?? '').trim())
+					: [],
 			}
 		}
 	} catch {
@@ -556,61 +636,66 @@ async function generateAiSummary(ctx, { meta, reviewData, turns }) {
 	return buildFallbackAiSummary(meta, reviewData, turns)
 }
 
+function parseNumberedTranslations(rawText, expectedCount) {
+	// Support JSON fallback first if mock/provider returns {"translations":[...]}
+	const parsedJson = extractJsonObject(rawText)
+	if (Array.isArray(parsedJson?.translations) && parsedJson.translations.length === expectedCount) {
+		return parsedJson.translations.map((item) => normalizeTranscriptText(item))
+	}
+
+	const lines = String(rawText ?? '')
+		.replace(/```[^\n]*\n?/g, '')
+		.replace(/\r\n?/g, '\n')
+		.split('\n')
+		.map((l) => l.trim())
+		.filter(Boolean)
+
+	const out = new Array(expectedCount).fill('')
+	let matched = 0
+	for (const line of lines) {
+		const m = /^(\d+)\s*[:：.)]\s*(.+)$/.exec(line)
+		if (!m?.[1] || !m[2]) continue
+		const idx = Number.parseInt(m[1], 10) - 1
+		if (idx >= 0 && idx < expectedCount && !out[idx]) {
+			out[idx] = normalizeTranscriptText(m[2])
+			matched += 1
+		}
+	}
+	if (matched === expectedCount) return out
+	return null
+}
+
 async function translateStringsBatch(ctx, items, targetLangSpec) {
 	if (items.length === 0) return []
 	const systemPrompt = [
-		`You are a professional conference translator. Translate each string in "items" faithfully into ${targetLangSpec.promptName}.`,
-		'Rules:',
-		'1. Preserve technical terms, product names, metrics, and speaker names naturally.',
-		'2. Keep exact 1-to-1 array order and exact same array length as input.',
-		'3. Return STRICT JSON only: {"translations":["..."]}.',
+		`Translate each numbered line faithfully into ${targetLangSpec.promptName}.`,
+		'Rules: preserve technical terms, product names, and metrics; keep exact numbering "1: ..."; output ONLY the translated numbered lines with no extra prose.',
 	].join('\n')
+	const userPrompt = items
+		.map((text, idx) => `${idx + 1}: ${normalizeTranscriptText(text)}`)
+		.join('\n')
 
 	try {
 		const raw = await ctx.invokeLlm({
 			systemPrompt,
-			userPrompt: JSON.stringify({ items }),
+			userPrompt,
+			fast: true,
+			reasoningEffort: 'low',
 		})
-		const parsed = extractJsonObject(raw)
-		const translations = Array.isArray(parsed?.translations) ? parsed.translations : null
-		if (translations && translations.length === items.length) {
-			return translations.map((item) => String(item ?? '').trim())
-		}
+		return parseNumberedTranslations(raw, items.length)
 	} catch {
-		// Fallback handled by caller
+		return null
 	}
-	return null
 }
 
-async function applyExportTranslation(
-	ctx,
-	{ targetLang, snapshot, aiSummary, reviewData, entries, sections },
-) {
-	const langSpec = TRANSLATION_LANGUAGES[targetLang]
-	if (!langSpec) return
-
-	// 1. Collect all enabled structured non-transcript strings into a single compact request
+function collectStructuredTranslationSlots({ reviewData, entries, sections }) {
 	const slots = []
 	const pushSlot = (text, setter) => {
-		const clean = String(text ?? '').trim()
+		const clean = normalizeTranscriptText(text)
 		if (!clean) return
 		slots.push({ text: clean, setter })
 	}
 
-	if (aiSummary) {
-		pushSlot(aiSummary.headline, (val) => {
-			aiSummary.headlineTranslation = val
-		})
-		pushSlot(aiSummary.summary, (val) => {
-			aiSummary.summaryTranslation = val
-		})
-		aiSummary.highlightsTranslation = new Array(aiSummary.highlights.length).fill('')
-		aiSummary.highlights.forEach((h, idx) => {
-			pushSlot(h, (val) => {
-				aiSummary.highlightsTranslation[idx] = val
-			})
-		})
-	}
 	if (sections.overview && reviewData.overview) {
 		pushSlot(reviewData.overview, (val) => {
 			reviewData.overviewTranslation = val
@@ -645,66 +730,27 @@ async function applyExportTranslation(
 		}
 	}
 
-	// Collect unique transcript section headings if structured mode added them
-	const sectionHeadingMap = new Map()
+	// Unique section headings already mapped from chapters
+	const sectionHeadingTargets = new Map()
 	if (sections.transcript) {
 		for (const entry of entries) {
 			const sec = String(entry.section ?? '').trim()
-			if (sec && !sectionHeadingMap.has(sec)) {
-				sectionHeadingMap.set(sec, '')
-				pushSlot(sec, (val) => {
-					sectionHeadingMap.set(sec, val)
-				})
+			if (!sec || entry.sectionTranslation) continue
+			if (!sectionHeadingTargets.has(sec)) {
+				sectionHeadingTargets.set(sec, [])
 			}
+			sectionHeadingTargets.get(sec).push(entry)
+		}
+		for (const [sec, targetEntries] of sectionHeadingTargets.entries()) {
+			pushSlot(sec, (val) => {
+				for (const entry of targetEntries) {
+					entry.sectionTranslation = val
+				}
+			})
 		}
 	}
 
-	if (slots.length > 0) {
-		const slotBatches = batchItems(slots, (s) => s.text.length + 12, 40, 4200)
-		for (const batch of slotBatches) {
-			const translated = await translateStringsBatch(
-				ctx,
-				batch.map((s) => s.text),
-				langSpec,
-			)
-			if (translated) {
-				for (let i = 0; i < batch.length; i++) {
-					batch[i].setter(translated[i] ?? '')
-				}
-			}
-		}
-	}
-
-	if (sections.transcript && entries.length > 0) {
-		for (const entry of entries) {
-			if (entry.section && sectionHeadingMap.has(entry.section)) {
-				entry.sectionTranslation = sectionHeadingMap.get(entry.section) || ''
-			}
-		}
-
-		const liveTargetMatches =
-			snapshot?.meta?.translation?.enabled && snapshot?.meta?.translation?.targetLang === targetLang
-
-		const entryBatches = batchItems(entries, (e) => e.text.length + 24, 25, 3600)
-		for (const batch of entryBatches) {
-			const translated = await translateStringsBatch(
-				ctx,
-				batch.map((e) => e.text),
-				langSpec,
-			)
-			if (translated) {
-				for (let i = 0; i < batch.length; i++) {
-					batch[i].translation = translated[i] ?? ''
-				}
-			} else if (liveTargetMatches) {
-				for (const item of batch) {
-					if (item.existingTranslation) {
-						item.translation = item.existingTranslation
-					}
-				}
-			}
-		}
-	}
+	return slots
 }
 
 function buildSafeSlug(title) {
@@ -732,52 +778,110 @@ export async function execute(ctx) {
 		rawTranslationLang !== 'none' && rawTranslationLang in TRANSLATION_LANGUAGES
 			? rawTranslationLang
 			: 'none'
+	const targetLangSpec = translationLang !== 'none' ? TRANSLATION_LANGUAGES[translationLang] : null
 	const sections = normalizeSectionsInput(ctx.inputs?.sections)
 
+	// Stage 1: Instant template-based normalization, filler/stutter cleanup, and paragraph merging (<5ms)
 	const rawTurns = snapshot?.transcript?.turns ?? []
-	const mergedTurns = preMergeTurns(rawTurns)
 	const reviewData = extractReviewData(snapshot)
+	const mergedAll = preMergeTurns(rawTurns, polishMode)
+	const entries = sections.transcript ? mergedAll : []
 	const title = String(snapshot?.meta?.title ?? '').trim() || '未命名会议'
 	const brand = loadBrandMeta()
 
-	await ctx.reportProgress(
-		1,
-		sections.transcript
-			? polishMode === 'verbatim'
-				? '整理会议内容与相邻发言段落'
-				: '整理会议逐字稿并保持上下文连贯'
-			: '组装选定的会议复盘模块',
-	)
-	const entries = sections.transcript
-		? await polishTurnsWithLlm(ctx, mergedTurns, title, polishMode)
-		: []
+	await ctx.reportProgress(1, '模板化整理段落与复盘模块')
 
-	const meta = normalizeDocumentMeta(snapshot, entries.length > 0 ? entries : mergedTurns, {
+	// Fast template chapter mapping for structured mode (0ms when chapters exist)
+	let needsOutlineLlm = false
+	if (sections.transcript && polishMode === 'structured' && entries.length > 0) {
+		const mapped = applyChaptersToEntries(entries, reviewData.chapters)
+		if (mapped < 2 && entries.length >= 2) {
+			needsOutlineLlm = true
+		}
+	}
+
+	const meta = normalizeDocumentMeta(snapshot, entries.length > 0 ? entries : mergedAll, {
 		brand,
 		translationLang,
 	})
 
+	// Stage 2: Single parallel wave for AI summary, optional lightweight outline, and parallel translation
+	const parallelTasks = []
 	let aiSummary = null
+
 	if (includeAiSummary) {
-		await ctx.reportProgress(2, '生成开头 AI 摘要')
-		aiSummary = await generateAiSummary(ctx, {
-			meta,
-			reviewData,
-			turns: entries.length > 0 ? entries : mergedTurns,
+		parallelTasks.push(async () => {
+			aiSummary = await generateAiSummary(ctx, {
+				meta,
+				reviewData,
+				turns: entries.length > 0 ? entries : mergedAll,
+				targetLangSpec,
+			})
 		})
 	}
 
-	if (translationLang !== 'none') {
-		const langLabel = TRANSLATION_LANGUAGES[translationLang]?.label ?? translationLang
-		await ctx.reportProgress(2, `正在翻译导出内容（目标语言：${langLabel}）`)
-		await applyExportTranslation(ctx, {
-			targetLang: translationLang,
-			snapshot,
-			aiSummary,
-			reviewData,
-			entries,
-			sections,
+	if (needsOutlineLlm) {
+		parallelTasks.push(async () => {
+			await assignOutlineSectionsWithLlm(ctx, entries, title, targetLangSpec)
 		})
+	}
+
+	if (targetLangSpec) {
+		const slots = collectStructuredTranslationSlots({ reviewData, entries, sections })
+		for (const batch of batchItems(slots, (s) => s.text.length + 12, 10, 1100)) {
+			parallelTasks.push(async () => {
+				const translated = await translateStringsBatch(
+					ctx,
+					batch.map((s) => s.text),
+					targetLangSpec,
+				)
+				if (translated) {
+					for (let i = 0; i < batch.length; i++) {
+						batch[i].setter(translated[i] ?? '')
+					}
+				}
+			})
+		}
+
+		if (sections.transcript && entries.length > 0) {
+			const liveTargetMatches =
+				snapshot?.meta?.translation?.enabled &&
+				snapshot?.meta?.translation?.targetLang === translationLang
+
+			const toTranslate = []
+			for (const entry of entries) {
+				if (liveTargetMatches && entry.existingTranslation) {
+					entry.translation = entry.existingTranslation
+				} else {
+					toTranslate.push(entry)
+				}
+			}
+
+			for (const batch of batchItems(toTranslate, (e) => e.text.length + 12, 8, 950)) {
+				parallelTasks.push(async () => {
+					const translated = await translateStringsBatch(
+						ctx,
+						batch.map((e) => e.text),
+						targetLangSpec,
+					)
+					if (translated) {
+						for (let i = 0; i < batch.length; i++) {
+							batch[i].translation = translated[i] ?? ''
+						}
+					}
+				})
+			}
+		}
+	}
+
+	if (parallelTasks.length > 0) {
+		const label = targetLangSpec
+			? `并发生成摘要与 ${targetLangSpec.label} 翻译`
+			: includeAiSummary
+				? '生成开头 AI 摘要'
+				: '生成议题小节索引'
+		await ctx.reportProgress(2, label)
+		await runWithConcurrency(parallelTasks, MAX_PARALLEL_LLM)
 	}
 
 	await ctx.reportProgress(3, '渲染 Rosō 统一版式文档并写入产物')
@@ -838,7 +942,6 @@ export async function execute(ctx) {
 		})
 	}
 
-	// For PDF-only exports, save an internal preview HTML file so the modal displays the exact Rosō-styled layout
 	if (!htmlPreviewRelPath && format === 'pdf') {
 		const previewWritten = await ctx.writeArtifact('_preview.html', html)
 		htmlPreviewRelPath = previewWritten.artifactRelPath

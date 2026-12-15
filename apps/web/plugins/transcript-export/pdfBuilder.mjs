@@ -109,14 +109,10 @@ export async function renderHtmlToPdf(html) {
 
 const PAGE_WIDTH = 595.28
 const PAGE_HEIGHT = 841.89
-const MARGIN_X = 44
-const MARGIN_TOP = 50
-const MARGIN_BOTTOM = 48
+const MARGIN_X = 36
+const MARGIN_TOP = 44
+const MARGIN_BOTTOM = 44
 const CONTENT_WIDTH = PAGE_WIDTH - MARGIN_X * 2
-const LEFT_COL_W = 108
-const COL_GUTTER = 12
-const RIGHT_COL_X = MARGIN_X + LEFT_COL_W + COL_GUTTER
-const RIGHT_COL_W = CONTENT_WIDTH - LEFT_COL_W - COL_GUTTER
 
 const NO_LINE_START_PUNCT = new Set([
 	'。',
@@ -420,62 +416,58 @@ function buildFallbackDocumentPdf({
 			const speaker = String(entry.speaker ?? '').trim() || '未知发言人'
 			const colorRgb = speakerColorMap.get(speaker) ?? '0.40 0.28 0.90'
 			const at = includeTimestamps ? String(entry.at ?? '').trim() : ''
+			const flatText = String(entry.text ?? '')
+				.replace(/\r?\n+/g, ' ')
+				.replace(/\s{2,}/g, ' ')
+				.trim()
+			const flatTrans = String(entry.translation ?? '')
+				.replace(/\r?\n+/g, ' ')
+				.replace(/\s{2,}/g, ' ')
+				.trim()
 
-			const speakerLines = wrapEditorialText(speaker, LEFT_COL_W - 10, 9.2)
-			const textLines = wrapEditorialText(String(entry.text ?? '').trim(), RIGHT_COL_W, 9.8)
-			const transLines =
-				entry.translation && String(entry.translation).trim()
-					? wrapEditorialText(String(entry.translation).trim(), RIGHT_COL_W - 10, 8.8)
-					: []
+			const textLines = wrapEditorialText(flatText, CONTENT_WIDTH, 9.5)
+			const transLines = flatTrans ? wrapEditorialText(flatTrans, CONTENT_WIDTH - 10, 8.6) : []
 
-			const textLineH = 15
-			const transLineH = 13.5
-			const leftMinH = speakerLines.length * 13 + (at ? 12 : 0)
-			const minStartH = Math.max(leftMinH, Math.min(2, textLines.length) * textLineH + 10)
+			const textLineH = 14
+			const transLineH = 12.6
+			const minStartH = 14 + Math.min(2, textLines.length) * textLineH + 6
 			ensureSpace(minStartH)
 
-			let leftY = cursorY
-			drawRect(MARGIN_X, leftY + 1, 3, 8, colorRgb)
-			for (const spLine of speakerLines) {
-				drawText(MARGIN_X + 7, leftY, spLine, 9.2, '0.10 0.10 0.12')
-				leftY -= 13
-			}
+			// Line 1: Timestamp + Speaker (stacked header)
+			let headerX = MARGIN_X
 			if (at) {
-				drawText(MARGIN_X + 7, leftY, at, 8, '0.45 0.45 0.48')
-				leftY -= 12
+				drawText(headerX, cursorY, at, 8.2, '0.45 0.45 0.48')
+				headerX += at.length * 4.7 + 8
 			}
+			drawRect(headerX, cursorY + 1, 3, 7.8, colorRgb)
+			drawText(headerX + 6, cursorY, speaker, 9, '0.10 0.10 0.12')
+			cursorY -= 13.5
 
-			let rightY = cursorY
-			let continuedAcrossPage = false
+			// Line 2: Full-width transcript body with zero blank lines
 			for (const line of textLines) {
-				if (rightY - textLineH < MARGIN_BOTTOM) {
+				if (cursorY - textLineH < MARGIN_BOTTOM) {
 					startRunningPage()
-					rightY = cursorY
-					continuedAcrossPage = true
-					drawText(MARGIN_X + 7, rightY, `${speaker}（续）`, 8.2, '0.45 0.45 0.48')
 				}
-				drawText(RIGHT_COL_X, rightY, line, 9.8, '0.14 0.14 0.16')
-				rightY -= textLineH
+				drawText(MARGIN_X, cursorY, line, 9.5, '0.14 0.14 0.16')
+				cursorY -= textLineH
 			}
 
 			if (transLines.length > 0) {
-				rightY -= 3
+				cursorY -= 2
 				for (const tl of transLines) {
-					if (rightY - transLineH < MARGIN_BOTTOM) {
+					if (cursorY - transLineH < MARGIN_BOTTOM) {
 						startRunningPage()
-						rightY = cursorY
-						continuedAcrossPage = true
 					}
-					drawRect(RIGHT_COL_X, rightY - 2, 1.8, 10, '0.68 0.78 0.86')
-					drawText(RIGHT_COL_X + 8, rightY, tl, 8.8, '0.40 0.42 0.48')
-					rightY -= transLineH
+					drawRect(MARGIN_X, cursorY - 2, 1.8, 9.5, '0.68 0.65 0.90')
+					drawText(MARGIN_X + 7, cursorY, tl, 8.6, '0.40 0.42 0.48')
+					cursorY -= transLineH
 				}
 			}
 
-			cursorY = continuedAcrossPage ? rightY - 8 : Math.min(leftY, rightY) - 8
+			cursorY -= 5
 			if (idx < entries.length - 1) {
-				drawRule(MARGIN_X, cursorY + 4, PAGE_WIDTH - MARGIN_X, 0.35, '0.90 0.90 0.92')
-				cursorY -= 8
+				drawRule(MARGIN_X, cursorY + 3, PAGE_WIDTH - MARGIN_X, 0.35, '0.90 0.90 0.92')
+				cursorY -= 6
 			}
 		}
 	}
