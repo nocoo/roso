@@ -545,7 +545,7 @@ export async function connectTurnDetectionStream(options: {
 		model: options.model,
 		prerollChunks: options.prerollChunks,
 	})
-	const timeoutMs = options.connectTimeoutMs ?? 4000
+	const timeoutMs = options.connectTimeoutMs ?? 15000
 
 	const ws = await new Promise<WebSocket>((resolveWs, rejectWs) => {
 		const socket = new WebSocket(url, {

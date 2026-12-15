@@ -2010,6 +2010,34 @@ describe('MeetingOrchestrator', () => {
 			atdClose?.({ code: 1011, intentional: false })
 			await new Promise((r) => setTimeout(r, 20))
 			assert.equal(atdConnects, 2)
+
+			// Dual mode attaches ATD tracks sequentially to avoid cold-start worker races
+			const atdOrder: string[] = []
+			const dualOrch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => fakeStt,
+				getLlmProvider: () => new MockLlmProvider(),
+				getTurnDetectionClient: async ({ track }) => {
+					atdOrder.push(`start:${track}`)
+					if (track === 'mic') await new Promise((r) => setTimeout(r, 15))
+					atdOrder.push(`end:${track}`)
+					return {
+						pushPcm() {},
+						reset() {},
+						async close() {},
+						isOpen: () => true,
+					}
+				},
+				onEvent: () => {},
+				periodicIntervalMs: 60_000,
+			})
+			try {
+				const mtgDual = vault.createMeeting({ title: 'ATD 双轨顺序测试', mode: 'dual' })
+				await dualOrch.startMeeting(mtgDual.id)
+				assert.deepEqual(atdOrder, ['start:mic', 'end:mic', 'start:remote', 'end:remote'])
+			} finally {
+				await dualOrch.closeAll()
+			}
 		} finally {
 			await orch?.closeAll()
 			vault?.close()

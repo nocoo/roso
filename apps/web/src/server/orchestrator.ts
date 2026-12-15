@@ -2135,14 +2135,12 @@ export class MeetingOrchestrator {
 
 	private async attachAtdIfAvailable(session: ActiveSession, mode: RecordingMode): Promise<void> {
 		if (!this.getTurnDetectionClient) return
-		const tasks: Promise<void>[] = []
 		if (mode === 'dual' || mode === 'mic') {
-			tasks.push(this.attachAtdTrack(session, 'mic'))
+			await this.attachAtdTrack(session, 'mic')
 		}
 		if (mode === 'dual' || mode === 'remote') {
-			tasks.push(this.attachAtdTrack(session, 'remote'))
+			await this.attachAtdTrack(session, 'remote')
 		}
-		await Promise.all(tasks)
 	}
 
 	private async attachAtdTrack(
