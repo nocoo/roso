@@ -599,10 +599,10 @@ export type PluginScope = 'meeting' | 'workspace'
 export type PluginStage = 'pre' | 'live' | 'post'
 
 export interface PluginInputField {
-	type: 'text' | 'select' | 'number'
+	type: 'text' | 'select' | 'number' | 'boolean' | 'multiselect'
 	label: string
 	options?: string[]
-	default?: string | number
+	default?: string | number | boolean | string[]
 	min?: number
 	max?: number
 }
@@ -638,6 +638,11 @@ export type PluginResult =
 			kind: 'markdown'
 			title: string
 			content: string
+	  }
+	| {
+			kind: 'html-preview'
+			title: string
+			artifactRelPath: string
 	  }
 	| {
 			kind: 'slides'

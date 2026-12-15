@@ -140,6 +140,39 @@ test.describe('Post-meeting Review, audio replay, notes refinement, and single-m
 		await page.getByRole('button', { name: '完成' }).click()
 		await expect(page.getByRole('radio', { name: /产物 · 3/ })).toBeVisible()
 
+		// Run Export Document plugin ("导出文档") with modular selection, height-capped dialog & live in-dialog preview
+		await page
+			.getByTestId('deliverables-studio')
+			.getByRole('button', { name: /导出文档/ })
+			.click()
+		const exportDialog = page.getByRole('dialog', { name: '导出文档' })
+		await expect(exportDialog).toBeVisible()
+		await expect(exportDialog.getByRole('checkbox', { name: '元数据（必备）' })).toBeDisabled()
+		await expect(exportDialog.getByRole('checkbox', { name: '元数据（必备）' })).toBeChecked()
+		await expect(exportDialog.getByRole('switch', { name: '显示时间戳' })).toBeChecked()
+		await expect(exportDialog.getByRole('switch', { name: '开头包含 AI 总结' })).toBeChecked()
+		await exportDialog.getByRole('checkbox', { name: '风险与待确认' }).click()
+		await exportDialog.getByRole('button', { name: '导出文档' }).click()
+		await expect(exportDialog.getByRole('button', { name: '完成' })).toBeVisible({
+			timeout: 20_000,
+		})
+		await expect(exportDialog.getByTestId('doc-preview-iframe')).toBeVisible()
+		const dialogBox = await exportDialog.boundingBox()
+		const viewport = page.viewportSize()
+		expect(dialogBox).not.toBeNull()
+		expect(viewport).not.toBeNull()
+		if (dialogBox && viewport) {
+			expect(dialogBox.height).toBeLessThanOrEqual(viewport.height * 0.88)
+		}
+		await exportDialog.getByRole('radio', { name: 'Markdown' }).click()
+		await expect(
+			exportDialog.getByRole('heading', { name: /AI 摘要|会议总览|会议逐字稿/ }).first(),
+		).toBeVisible()
+		await exportDialog.getByRole('button', { name: '调整选项' }).click()
+		await expect(exportDialog.getByTestId('export-modules-card')).toBeVisible()
+		await exportDialog.getByRole('button', { name: '取消' }).click()
+		await expect(page.getByRole('radio', { name: /产物 · 4/ })).toBeVisible()
+
 		// If plugin produced a note-suggestion card, verify one-click "交由 AI 修改" works
 		const applySuggestionBtn = page.getByRole('button', { name: '交由 AI 修改' }).first()
 		if (await applySuggestionBtn.isVisible()) {

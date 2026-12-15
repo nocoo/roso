@@ -509,7 +509,7 @@ export function ReviewView({
 								</DropdownMenuItem>
 								<DropdownMenuItem onSelect={() => setRunningPlugin('transcript-export')}>
 									<ScrollText className="size-basalt-icon-lg shrink-0 text-emerald-600" />
-									{t('整理并导出逐字稿', 'Polish & Export Transcript')}
+									{t('导出文档', 'Export Document')}
 								</DropdownMenuItem>
 								<DropdownMenuItem onSelect={() => setRunningPlugin('weekly-report')}>
 									<Mail className="size-basalt-icon-lg shrink-0 text-indigo-500" />
@@ -1030,12 +1030,12 @@ export function ReviewView({
 										</span>
 										<span className="flex min-w-0 flex-1 flex-col gap-basalt-space-xs">
 											<span className="block text-basalt-md font-semibold leading-snug text-basalt-foreground">
-												{t('逐字稿整理导出', 'Polished Transcript')}
+												{t('导出文档', 'Export Document')}
 											</span>
 											<span className="block truncate text-basalt-sm leading-snug text-basalt-muted-foreground">
 												{t(
-													'去口癖顺句并导出 PDF / 单页 HTML / Markdown',
-													'Clean & export transcript to PDF, HTML or MD',
+													'自选复盘模块、AI 总结与翻译，导出 PDF / HTML / MD',
+													'Pick review modules, AI summary & translation to PDF / HTML / MD',
 												)}
 											</span>
 										</span>
@@ -1086,7 +1086,7 @@ export function ReviewView({
 												: run.pluginId === 'pdf-report'
 													? t('PDF 会议报告', 'PDF Report')
 													: run.pluginId === 'transcript-export'
-														? t('逐字稿整理导出', 'Transcript Export')
+														? t('导出文档', 'Export Document')
 														: run.pluginId === 'weekly-report'
 															? t('跟进邮件', 'Follow-up Email')
 															: `${run.pluginId} · ${run.commandId}`

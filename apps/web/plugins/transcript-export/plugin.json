@@ -1,21 +1,28 @@
 {
 	"id": "transcript-export",
-	"name": "逐字稿整理与导出",
-	"version": "0.1.0",
-	"description": "会后对会议逐字稿进行去口癖、顺句与段落整理，按专业出版版式导出为 PDF、单页 HTML 或 Markdown（顶部元数据 + 下方逐字稿）",
+	"name": "导出文档",
+	"version": "0.2.0",
+	"description": "按需组合会议元数据、开头 AI 总结、复盘全部模块与会议逐字稿，支持按目标语言翻译，并按 Rosō 统一视觉规范导出为 PDF、单页 HTML 或 Markdown",
 	"runtime": {
 		"kind": "node",
 		"entry": "index.mjs"
 	},
 	"scopes": ["meeting"],
 	"stages": ["post"],
-	"permissions": ["meta:read", "transcript:read", "llm:invoke", "artifacts:write"],
+	"permissions": [
+		"meta:read",
+		"workspace:read",
+		"notes:read",
+		"transcript:read",
+		"llm:invoke",
+		"artifacts:write"
+	],
 	"commands": [
 		{
 			"id": "export-transcript",
 			"scope": "meeting",
 			"stage": "post",
-			"label": "整理并导出逐字稿",
+			"label": "导出文档",
 			"inputSchema": {
 				"format": {
 					"type": "select",
@@ -25,14 +32,51 @@
 				},
 				"polishMode": {
 					"type": "select",
-					"label": "整理方式",
+					"label": "逐字稿模式",
 					"options": ["clean", "structured", "verbatim"],
 					"default": "clean"
+				},
+				"includeAiSummary": {
+					"type": "boolean",
+					"label": "开头包含 AI 总结",
+					"default": true
+				},
+				"translationLang": {
+					"type": "select",
+					"label": "导出翻译",
+					"options": ["none", "zh", "en", "ja", "ko", "fr", "de", "es"],
+					"default": "none"
 				},
 				"includeTimestamps": {
 					"type": "boolean",
 					"label": "显示时间戳",
 					"default": true
+				},
+				"sections": {
+					"type": "multiselect",
+					"label": "导出模块",
+					"options": [
+						"overview",
+						"analytics",
+						"entities",
+						"decisions",
+						"actions",
+						"risks",
+						"chapters",
+						"emotionHighlights",
+						"transcript"
+					],
+					"default": [
+						"overview",
+						"analytics",
+						"entities",
+						"decisions",
+						"actions",
+						"risks",
+						"chapters",
+						"emotionHighlights",
+						"transcript"
+					]
 				}
 			}
 		}

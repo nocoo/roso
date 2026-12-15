@@ -68,9 +68,9 @@ export async function renderHtmlToPdf(html) {
 	const browser = discoverChromiumBinary()
 	if (!browser || !html) return null
 
-	const tempDir = mkdtempSync(join(tmpdir(), 'roso-tx-pdf-'))
-	const htmlPath = join(tempDir, 'transcript.html')
-	const pdfPath = join(tempDir, 'transcript.pdf')
+	const tempDir = mkdtempSync(join(tmpdir(), 'roso-doc-pdf-'))
+	const htmlPath = join(tempDir, 'document.html')
+	const pdfPath = join(tempDir, 'document.pdf')
 
 	try {
 		writeFileSync(htmlPath, html, 'utf8')
@@ -109,11 +109,11 @@ export async function renderHtmlToPdf(html) {
 
 const PAGE_WIDTH = 595.28
 const PAGE_HEIGHT = 841.89
-const MARGIN_X = 46
-const MARGIN_TOP = 54
-const MARGIN_BOTTOM = 50
+const MARGIN_X = 44
+const MARGIN_TOP = 50
+const MARGIN_BOTTOM = 48
 const CONTENT_WIDTH = PAGE_WIDTH - MARGIN_X * 2
-const LEFT_COL_W = 104
+const LEFT_COL_W = 108
 const COL_GUTTER = 12
 const RIGHT_COL_X = MARGIN_X + LEFT_COL_W + COL_GUTTER
 const RIGHT_COL_W = CONTENT_WIDTH - LEFT_COL_W - COL_GUTTER
@@ -185,7 +185,6 @@ function wrapEditorialText(text, maxWidth, fontSize) {
 					curW = 0
 					continue
 				}
-				// Avoid breaking inside an ASCII word when possible
 				if (/[A-Za-z0-9]/.test(ch)) {
 					const m = /([A-Za-z0-9._-]+)$/.exec(cur)
 					if (m?.[1] && m[1].length < cur.length && m[1].length <= 24) {
@@ -213,12 +212,20 @@ function wrapEditorialText(text, maxWidth, fontSize) {
 	return lines.length > 0 ? lines : ['']
 }
 
-function buildFallbackTranscriptPdf({ meta, entries = [], includeTimestamps = true }) {
+function buildFallbackDocumentPdf({
+	meta,
+	aiSummary = null,
+	reviewData = {},
+	entries = [],
+	sections = {},
+	includeTimestamps = true,
+}) {
 	const pages = []
 	let ops = []
 	let cursorY = PAGE_HEIGHT - MARGIN_TOP
+	const brandTag = `${meta.brand?.name || 'Rosō'} v${meta.brand?.version || '0.2.1'}`
 
-	const drawText = (x, y, text, fontSize, rgb = '0.10 0.12 0.16') => {
+	const drawText = (x, y, text, fontSize, rgb = '0.10 0.10 0.10') => {
 		if (!text) return
 		ops.push(
 			`${rgb} rg BT /F1 ${fontSize.toFixed(2)} Tf ${x.toFixed(2)} ${y.toFixed(2)} Td ${utf16BeHex(text)} Tj ET`,
@@ -229,13 +236,13 @@ function buildFallbackTranscriptPdf({ meta, entries = [], includeTimestamps = tr
 		ops.push(`${rgb} rg ${x.toFixed(2)} ${y.toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re f`)
 	}
 
-	const strokeRect = (x, y, w, h, width = 0.6, rgb = '0.87 0.86 0.83') => {
+	const strokeRect = (x, y, w, h, width = 0.6, rgb = '0.88 0.88 0.90') => {
 		ops.push(
 			`${rgb} RG ${width.toFixed(2)} w ${x.toFixed(2)} ${y.toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re S`,
 		)
 	}
 
-	const drawRule = (x1, y, x2, width = 0.5, rgb = '0.86 0.87 0.89') => {
+	const drawRule = (x1, y, x2, width = 0.5, rgb = '0.88 0.88 0.90') => {
 		ops.push(
 			`${rgb} RG ${width.toFixed(2)} w ${x1.toFixed(2)} ${y.toFixed(2)} m ${x2.toFixed(2)} ${y.toFixed(2)} l S`,
 		)
@@ -244,9 +251,9 @@ function buildFallbackTranscriptPdf({ meta, entries = [], includeTimestamps = tr
 	const startRunningPage = () => {
 		if (ops.length > 0) pages.push(ops)
 		ops = []
-		const headerY = PAGE_HEIGHT - 32
-		drawText(MARGIN_X, headerY, `${meta.title} · 会议逐字稿`, 8.2, '0.45 0.48 0.54')
-		drawRule(MARGIN_X, headerY - 7, PAGE_WIDTH - MARGIN_X, 0.45, '0.89 0.90 0.92')
+		const headerY = PAGE_HEIGHT - 30
+		drawText(MARGIN_X, headerY, meta.title || '未命名会议', 8.2, '0.45 0.45 0.48')
+		drawRule(MARGIN_X, headerY - 7, PAGE_WIDTH - MARGIN_X, 0.45, '0.89 0.89 0.92')
 		cursorY = PAGE_HEIGHT - MARGIN_TOP - 8
 	}
 
@@ -256,169 +263,230 @@ function buildFallbackTranscriptPdf({ meta, entries = [], includeTimestamps = tr
 		}
 	}
 
-	// Page 1 Masthead
-	drawRect(MARGIN_X, PAGE_HEIGHT - 32, CONTENT_WIDTH, 3.2, '0.75 0.09 0.24')
-	drawText(MARGIN_X, PAGE_HEIGHT - 48, 'ROSŌ · MEETING TRANSCRIPT', 8.2, '0.75 0.09 0.24')
-	cursorY = PAGE_HEIGHT - 70
+	const drawSectionHeader = (title) => {
+		ensureSpace(34)
+		cursorY -= 6
+		drawText(MARGIN_X, cursorY, title, 11, '0.10 0.10 0.12')
+		cursorY -= 7
+		drawRule(MARGIN_X, cursorY, PAGE_WIDTH - MARGIN_X, 0.6, '0.88 0.88 0.91')
+		cursorY -= 14
+	}
 
-	const titleLines = wrapEditorialText(meta.title || '未命名会议', CONTENT_WIDTH, 18)
+	const drawParagraphs = (text, fontSize = 9.8, rgb = '0.16 0.16 0.18', indent = 0) => {
+		const lines = wrapEditorialText(text, CONTENT_WIDTH - indent, fontSize)
+		const lineH = fontSize * 1.55
+		for (const line of lines) {
+			ensureSpace(lineH + 4)
+			drawText(MARGIN_X + indent, cursorY, line, fontSize, rgb)
+			cursorY -= lineH
+		}
+	}
+
+	// Low-key brand line + Title
+	drawText(
+		MARGIN_X,
+		PAGE_HEIGHT - 38,
+		`${brandTag} · ${meta.dateTime.slice(0, 10)}`,
+		8.2,
+		'0.45 0.45 0.48',
+	)
+	cursorY = PAGE_HEIGHT - 62
+
+	const titleLines = wrapEditorialText(meta.title || '未命名会议', CONTENT_WIDTH, 17)
 	for (const tl of titleLines) {
-		ensureSpace(24)
-		drawText(MARGIN_X, cursorY, tl, 18, '0.09 0.10 0.13')
-		cursorY -= 24
+		ensureSpace(22)
+		drawText(MARGIN_X, cursorY, tl, 17, '0.10 0.10 0.10')
+		cursorY -= 22
 	}
 	cursorY -= 4
 
-	// Metadata Summary Card
+	// Metadata card (Rosō cool-mist well surface)
 	const speakerLine =
 		meta.speakers.length > 0 ? meta.speakers.map((s) => `${s.name} (${s.count})`).join('、') : '—'
-	const wrappedSpeakers = wrapEditorialText(`参会发言人：${speakerLine}`, CONTENT_WIDTH - 24, 9.2)
+	const wrappedSpeakers = wrapEditorialText(`参会发言人：${speakerLine}`, CONTENT_WIDTH - 24, 9)
 	const wrappedTags =
 		meta.tags.length > 0
-			? wrapEditorialText(`标签：${meta.tags.join(' / ')}`, CONTENT_WIDTH - 24, 9.0)
+			? wrapEditorialText(`标签：${meta.tags.join(' / ')}`, CONTENT_WIDTH - 24, 8.8)
 			: []
-
-	const metaCardPaddingTop = 14
-	const metaRowH = 16
-	const extraLines = wrappedSpeakers.length + wrappedTags.length
-	const cardHeight = metaCardPaddingTop * 2 + metaRowH * 2 + extraLines * 14 + 4
+	const cardHeight = 28 + 32 + (wrappedSpeakers.length + wrappedTags.length) * 14 + 4
 	const cardBottomY = cursorY - cardHeight
-	drawRect(MARGIN_X, cardBottomY, CONTENT_WIDTH, cardHeight, '0.97 0.968 0.957')
-	strokeRect(MARGIN_X, cardBottomY, CONTENT_WIDTH, cardHeight, 0.6, '0.87 0.86 0.83')
+	drawRect(MARGIN_X, cardBottomY, CONTENT_WIDTH, cardHeight, '0.96 0.96 0.98')
+	strokeRect(MARGIN_X, cardBottomY, CONTENT_WIDTH, cardHeight, 0.6, '0.88 0.88 0.91')
 
 	let metaY = cursorY - 16
 	const col2X = MARGIN_X + Math.round(CONTENT_WIDTH * 0.5)
-	drawText(MARGIN_X + 12, metaY, `日期时间：${meta.dateTime}`, 9.2, '0.22 0.24 0.28')
-	drawText(col2X, metaY, `会议时长：${meta.durationLabel}`, 9.2, '0.22 0.24 0.28')
-	metaY -= metaRowH
-	drawText(MARGIN_X + 12, metaY, `会议场景：${meta.sceneLabel}`, 9.2, '0.22 0.24 0.28')
+	drawText(MARGIN_X + 12, metaY, `日期时间：${meta.dateTime}`, 9, '0.22 0.22 0.25')
+	drawText(col2X, metaY, `会议时长：${meta.durationLabel}`, 9, '0.22 0.22 0.25')
+	metaY -= 16
+	drawText(MARGIN_X + 12, metaY, `会议场景：${meta.sceneLabel}`, 9, '0.22 0.22 0.25')
 	drawText(
 		col2X,
 		metaY,
 		`发言统计：${meta.turnCount} 段 · ${meta.charCount} 字`,
-		9.2,
-		'0.22 0.24 0.28',
+		9,
+		'0.22 0.22 0.25',
 	)
-	metaY -= metaRowH + 2
-	drawRule(MARGIN_X + 12, metaY + 10, PAGE_WIDTH - MARGIN_X - 12, 0.4, '0.88 0.87 0.84')
-
+	metaY -= 18
+	drawRule(MARGIN_X + 12, metaY + 10, PAGE_WIDTH - MARGIN_X - 12, 0.4, '0.88 0.88 0.91')
 	for (const sl of wrappedSpeakers) {
-		drawText(MARGIN_X + 12, metaY, sl, 9.2, '0.16 0.18 0.22')
+		drawText(MARGIN_X + 12, metaY, sl, 9, '0.16 0.16 0.20')
 		metaY -= 14
 	}
 	for (const tl of wrappedTags) {
-		drawText(MARGIN_X + 12, metaY, tl, 9.0, '0.38 0.41 0.48')
+		drawText(MARGIN_X + 12, metaY, tl, 8.8, '0.40 0.40 0.45')
 		metaY -= 14
 	}
+	cursorY = cardBottomY - 16
 
-	cursorY = cardBottomY - 22
-	drawText(MARGIN_X, cursorY, '会议逐字稿', 11.5, '0.28 0.30 0.36')
-	cursorY -= 8
-	drawRule(MARGIN_X, cursorY, PAGE_WIDTH - MARGIN_X, 0.75, '0.84 0.85 0.88')
-	cursorY -= 16
-
-	const speakerColorMap = new Map(meta.speakers.map((s) => [s.name, s.colorRgb]))
-
-	if (entries.length === 0) {
-		drawText(MARGIN_X, cursorY, '暂无可导出的已完成发言逐字稿。', 10, '0.45 0.48 0.54')
-		cursorY -= 18
+	if (aiSummary && (aiSummary.summary || (aiSummary.highlights?.length ?? 0) > 0)) {
+		drawSectionHeader('AI 摘要')
+		if (aiSummary.headline) drawParagraphs(aiSummary.headline, 10.2, '0.40 0.28 0.90')
+		if (aiSummary.summary) drawParagraphs(aiSummary.summary)
+		if (aiSummary.summaryTranslation)
+			drawParagraphs(aiSummary.summaryTranslation, 9, '0.40 0.42 0.48', 8)
+		for (const item of aiSummary.highlights ?? []) {
+			drawParagraphs(`• ${item}`, 9.4, '0.16 0.16 0.18', 6)
+		}
+		cursorY -= 6
 	}
 
-	let currentSection = ''
-	for (let idx = 0; idx < entries.length; idx++) {
-		const entry = entries[idx]
-		const section = String(entry.section ?? '').trim()
-		if (section && section !== currentSection) {
-			currentSection = section
-			const secLines = wrapEditorialText(currentSection, CONTENT_WIDTH - 14, 11.5)
-			ensureSpace(secLines.length * 17 + 26)
-			cursorY -= 6
-			drawRect(
-				MARGIN_X,
-				cursorY - (secLines.length - 1) * 17 - 2,
-				2.8,
-				11.5 + (secLines.length - 1) * 17,
-				'0.75 0.09 0.24',
-			)
-			for (const sl of secLines) {
-				drawText(MARGIN_X + 10, cursorY, sl, 11.5, '0.09 0.10 0.14')
-				cursorY -= 17
+	if (sections.overview && reviewData.overview) {
+		drawSectionHeader(meta.sectionTitles?.overview || '会议总览')
+		drawParagraphs(reviewData.overview)
+		if (reviewData.overviewTranslation)
+			drawParagraphs(reviewData.overviewTranslation, 9, '0.40 0.42 0.48', 8)
+		cursorY -= 6
+	}
+
+	if (sections.decisions && reviewData.decisions?.length > 0) {
+		drawSectionHeader(meta.sectionTitles?.decisions || '关键决策')
+		reviewData.decisions.forEach((d, idx) => {
+			drawParagraphs(`${String(idx + 1).padStart(2, '0')}. ${d.text}`, 9.6)
+			if (d.translation) drawParagraphs(d.translation, 8.8, '0.40 0.42 0.48', 14)
+		})
+		cursorY -= 6
+	}
+
+	if (sections.actions && reviewData.actions?.length > 0) {
+		drawSectionHeader(meta.sectionTitles?.actions || '行动项')
+		for (const a of reviewData.actions) {
+			const owner = a.owner ? ` (@${a.owner})` : ''
+			drawParagraphs(`${a.done ? '[x]' : '[ ]'} ${a.text}${owner}`, 9.6)
+			if (a.translation) drawParagraphs(a.translation, 8.8, '0.40 0.42 0.48', 14)
+		}
+		cursorY -= 6
+	}
+
+	if (sections.risks && reviewData.risks?.length > 0) {
+		drawSectionHeader(meta.sectionTitles?.risks || '风险与待确认')
+		for (const r of reviewData.risks) {
+			drawParagraphs(`• ${r.text}`, 9.6)
+			if (r.translation) drawParagraphs(r.translation, 8.8, '0.40 0.42 0.48', 10)
+		}
+		cursorY -= 6
+	}
+
+	if (sections.transcript) {
+		drawSectionHeader('会议逐字稿')
+		const speakerColorMap = new Map(meta.speakers.map((s) => [s.name, s.colorRgb]))
+
+		if (entries.length === 0) {
+			drawParagraphs('暂无可导出的已完成发言逐字稿。', 9.6, '0.45 0.45 0.48')
+		}
+
+		let currentSection = ''
+		for (let idx = 0; idx < entries.length; idx++) {
+			const entry = entries[idx]
+			const section = String(entry.section ?? '').trim()
+			if (section && section !== currentSection) {
+				currentSection = section
+				const secLines = wrapEditorialText(currentSection, CONTENT_WIDTH - 14, 11)
+				ensureSpace(secLines.length * 16 + 22)
+				cursorY -= 4
+				drawRect(
+					MARGIN_X,
+					cursorY - (secLines.length - 1) * 16 - 2,
+					2.6,
+					11 + (secLines.length - 1) * 16,
+					'0.40 0.28 0.90',
+				)
+				for (const sl of secLines) {
+					drawText(MARGIN_X + 10, cursorY, sl, 11, '0.10 0.10 0.12')
+					cursorY -= 16
+				}
+				cursorY -= 4
 			}
-			cursorY -= 6
-		}
 
-		const speaker = String(entry.speaker ?? '').trim() || '未知发言人'
-		const colorRgb = speakerColorMap.get(speaker) ?? '0.28 0.33 0.41'
-		const at = includeTimestamps ? String(entry.at ?? '').trim() : ''
+			const speaker = String(entry.speaker ?? '').trim() || '未知发言人'
+			const colorRgb = speakerColorMap.get(speaker) ?? '0.40 0.28 0.90'
+			const at = includeTimestamps ? String(entry.at ?? '').trim() : ''
 
-		const speakerLines = wrapEditorialText(speaker, LEFT_COL_W - 10, 9.5)
-		const textLines = wrapEditorialText(String(entry.text ?? '').trim(), RIGHT_COL_W, 10)
-		const transLines =
-			entry.translation && String(entry.translation).trim()
-				? wrapEditorialText(`译：${String(entry.translation).trim()}`, RIGHT_COL_W - 12, 9)
-				: []
+			const speakerLines = wrapEditorialText(speaker, LEFT_COL_W - 10, 9.2)
+			const textLines = wrapEditorialText(String(entry.text ?? '').trim(), RIGHT_COL_W, 9.8)
+			const transLines =
+				entry.translation && String(entry.translation).trim()
+					? wrapEditorialText(String(entry.translation).trim(), RIGHT_COL_W - 10, 8.8)
+					: []
 
-		const textLineH = 15.5
-		const transLineH = 14
-		const leftMinH = speakerLines.length * 13.5 + (at ? 12 : 0)
-		const minStartH = Math.max(leftMinH, Math.min(2, textLines.length) * textLineH + 10)
-		ensureSpace(minStartH)
+			const textLineH = 15
+			const transLineH = 13.5
+			const leftMinH = speakerLines.length * 13 + (at ? 12 : 0)
+			const minStartH = Math.max(leftMinH, Math.min(2, textLines.length) * textLineH + 10)
+			ensureSpace(minStartH)
 
-		// Draw left speaker block at entry start
-		let leftY = cursorY
-		drawRect(MARGIN_X, leftY + 1, 3, 8.5, colorRgb)
-		for (const spLine of speakerLines) {
-			drawText(MARGIN_X + 7, leftY, spLine, 9.5, '0.10 0.12 0.16')
-			leftY -= 13.5
-		}
-		if (at) {
-			drawText(MARGIN_X + 7, leftY, at, 8.2, '0.45 0.48 0.55')
-			leftY -= 12
-		}
-
-		// Draw right body text lines with clean page breaks when an entry spans pages
-		let rightY = cursorY
-		let continuedAcrossPage = false
-		for (const line of textLines) {
-			if (rightY - textLineH < MARGIN_BOTTOM) {
-				startRunningPage()
-				rightY = cursorY
-				continuedAcrossPage = true
-				drawText(MARGIN_X + 7, rightY, `${speaker}（续）`, 8.5, '0.45 0.48 0.55')
+			let leftY = cursorY
+			drawRect(MARGIN_X, leftY + 1, 3, 8, colorRgb)
+			for (const spLine of speakerLines) {
+				drawText(MARGIN_X + 7, leftY, spLine, 9.2, '0.10 0.10 0.12')
+				leftY -= 13
 			}
-			drawText(RIGHT_COL_X, rightY, line, 10, '0.15 0.17 0.21')
-			rightY -= textLineH
-		}
+			if (at) {
+				drawText(MARGIN_X + 7, leftY, at, 8, '0.45 0.45 0.48')
+				leftY -= 12
+			}
 
-		if (transLines.length > 0) {
-			rightY -= 3
-			for (const tl of transLines) {
-				if (rightY - transLineH < MARGIN_BOTTOM) {
+			let rightY = cursorY
+			let continuedAcrossPage = false
+			for (const line of textLines) {
+				if (rightY - textLineH < MARGIN_BOTTOM) {
 					startRunningPage()
 					rightY = cursorY
 					continuedAcrossPage = true
+					drawText(MARGIN_X + 7, rightY, `${speaker}（续）`, 8.2, '0.45 0.45 0.48')
 				}
-				drawRect(RIGHT_COL_X, rightY - 2, 1.8, 10.5, '0.78 0.81 0.86')
-				drawText(RIGHT_COL_X + 8, rightY, tl, 9, '0.40 0.44 0.52')
-				rightY -= transLineH
+				drawText(RIGHT_COL_X, rightY, line, 9.8, '0.14 0.14 0.16')
+				rightY -= textLineH
 			}
-		}
 
-		cursorY = continuedAcrossPage ? rightY - 8 : Math.min(leftY, rightY) - 8
-		if (idx < entries.length - 1) {
-			drawRule(MARGIN_X, cursorY + 4, PAGE_WIDTH - MARGIN_X, 0.35, '0.90 0.91 0.93')
-			cursorY -= 8
+			if (transLines.length > 0) {
+				rightY -= 3
+				for (const tl of transLines) {
+					if (rightY - transLineH < MARGIN_BOTTOM) {
+						startRunningPage()
+						rightY = cursorY
+						continuedAcrossPage = true
+					}
+					drawRect(RIGHT_COL_X, rightY - 2, 1.8, 10, '0.68 0.78 0.86')
+					drawText(RIGHT_COL_X + 8, rightY, tl, 8.8, '0.40 0.42 0.48')
+					rightY -= transLineH
+				}
+			}
+
+			cursorY = continuedAcrossPage ? rightY - 8 : Math.min(leftY, rightY) - 8
+			if (idx < entries.length - 1) {
+				drawRule(MARGIN_X, cursorY + 4, PAGE_WIDTH - MARGIN_X, 0.35, '0.90 0.90 0.92')
+				cursorY -= 8
+			}
 		}
 	}
 
 	if (ops.length > 0) pages.push(ops)
 
-	// Footers for all pages
 	const totalPages = pages.length
 	const pageStreamBytes = pages.map((pageOps, idx) => {
 		const footerOps = [
-			`0.88 0.89 0.91 RG 0.5 w ${MARGIN_X.toFixed(2)} 34.00 m ${(PAGE_WIDTH - MARGIN_X).toFixed(2)} 34.00 l S`,
-			`0.48 0.51 0.57 rg BT /F1 8.20 Tf ${MARGIN_X.toFixed(2)} 20.00 Td ${utf16BeHex(`Rosō Meeting Transcript · Page ${idx + 1} / ${totalPages}`)} Tj ET`,
+			`0.89 0.89 0.92 RG 0.45 w ${MARGIN_X.toFixed(2)} 34.00 m ${(PAGE_WIDTH - MARGIN_X).toFixed(2)} 34.00 l S`,
+			`0.45 0.45 0.48 rg BT /F1 8.00 Tf ${MARGIN_X.toFixed(2)} 20.00 Td ${utf16BeHex(`${brandTag} · Page ${idx + 1} / ${totalPages}`)} Tj ET`,
 		]
 		return deflateSync(Buffer.from([...pageOps, ...footerOps].join('\n'), 'ascii'))
 	})
@@ -482,15 +550,25 @@ function buildFallbackTranscriptPdf({ meta, entries = [], includeTimestamps = tr
 	return new Uint8Array(Buffer.concat(chunks))
 }
 
-export async function buildTranscriptPdf({
+export async function buildDocumentPdf({
 	html = '',
 	meta,
+	aiSummary = null,
+	reviewData = {},
 	entries = [],
+	sections = {},
 	includeTimestamps = true,
 }) {
 	if (html) {
 		const rendered = await renderHtmlToPdf(html)
 		if (rendered) return rendered
 	}
-	return buildFallbackTranscriptPdf({ meta, entries, includeTimestamps })
+	return buildFallbackDocumentPdf({
+		meta,
+		aiSummary,
+		reviewData,
+		entries,
+		sections,
+		includeTimestamps,
+	})
 }

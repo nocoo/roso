@@ -334,10 +334,65 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 					.startsWith('%PDF-1.4'),
 			)
 
-			// Seed transcript turns (consecutive same-speaker turns + second speaker + translation + XSS test)
+			// Seed full meeting (notes + workspace + entities + emotion highlights + transcript turns)
 			const mTx = vault.createMeeting({ title: '逐字稿排版 <test>', scene: '技术评审' })
 			const tagTx = vault.createTag({ name: '架构复盘', color: 'blue' })
 			vault.updateMeetingMeta(mTx.id, { tagIds: [tagTx.id] })
+			vault.saveNotes(mTx.id, {
+				overview: '本次技术评审聚焦低延迟双轨架构与导出文档体系升级。',
+				decisions: ['首阶段将端到端延迟目标锁定在 50ms 以内', '导出文档统一对齐 Rosō Basalt 视觉'],
+				actions: [
+					{ id: 'act-1', text: '完成 p99 延迟压测报告', owner: '我', done: false },
+					{ id: 'act-2', text: '同步统一视觉色板给插件体系', owner: '张总', done: true },
+				],
+				risks: ['高并发场景下音频缓冲区可能出现抖动'],
+				chapters: [
+					{ at: 2, label: '架构目标对齐' },
+					{ at: 12, label: '压测排期与风险确认' },
+				],
+			})
+			vault.saveWorkspace(mTx.id, {
+				meetingId: mTx.id,
+				revision: 2,
+				executiveSummary: {
+					overview: '低延迟架构评审',
+					decisions: [],
+					actions: [],
+				},
+				entities: [
+					{
+						id: 'ent-1',
+						name: '张总',
+						kind: 'person',
+						aliases: ['远端-1'],
+						speakerLabel: '远端-1 (张总)',
+						relation: '架构负责人',
+					},
+					{
+						id: 'ent-2',
+						name: 'Kiwy',
+						kind: 'project',
+						aliases: ['Audio Gateway'],
+						relation: '本地语音网关',
+					},
+				],
+				timelineNodes: [
+					{
+						id: 'tl-1',
+						time: '00:02',
+						title: '架构目标对齐',
+						blocks: [
+							{
+								id: 'blk-1',
+								type: 'markdown',
+								content: '确认 50ms 延迟预算与端侧优先原则。',
+								anchors: [],
+								revision: 1,
+							},
+						],
+					},
+				],
+			})
 			vault.appendOrUpdateTurn(mTx.id, {
 				id: 'tx-1',
 				at: '00:00:02',
@@ -347,6 +402,12 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 				startMs: 2000,
 				endMs: 4200,
 				final: true,
+				paralinguistics: {
+					emotion: 'anxious',
+					emotionLabel: '急切关切',
+					emotionConfidence: 0.88,
+					conflictScore: 0.25,
+				},
 			})
 			vault.appendOrUpdateTurn(mTx.id, {
 				id: 'tx-2',
@@ -380,11 +441,24 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 				final: false,
 			})
 
-			let structuredCalls = 0
-			const structuredLlm = {
-				id: 'structured-tx-llm',
-				async generateText() {
-					structuredCalls += 1
+			let exportLlmCalls = 0
+			const richExportLlm = {
+				id: 'rich-doc-export-llm',
+				async generateText(req: { systemPrompt: string; userPrompt: string }) {
+					exportLlmCalls += 1
+					if (req.systemPrompt.includes('执行摘要')) {
+						return JSON.stringify({
+							headline: '锁定 50ms 低延迟目标并统一 Rosō 导出视觉',
+							summary: '团队对齐了本阶段低延迟架构方案，并确认明日启动 p99 压测。',
+							highlights: ['端到端延迟上限 50ms', '明日输出 p99 压测报告'],
+						})
+					}
+					if (req.systemPrompt.includes('conference translator')) {
+						const parsed = JSON.parse(req.userPrompt) as { items: string[] }
+						return JSON.stringify({
+							translations: parsed.items.map((item) => `[EN] ${item}`),
+						})
+					}
 					return JSON.stringify({
 						entries: [
 							{
@@ -407,18 +481,26 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 
 			const txAllRun = await host.runPlugin({
 				vault,
-				llm: structuredLlm,
+				llm: richExportLlm,
 				enabledPlugins: ['transcript-export'],
 				pluginId: 'transcript-export',
 				commandId: 'export-transcript',
 				scope: 'meeting',
 				meetingIds: [mTx.id],
-				inputs: { format: 'all', polishMode: 'structured', includeTimestamps: true },
+				inputs: {
+					format: 'all',
+					polishMode: 'structured',
+					includeAiSummary: true,
+					translationLang: 'en',
+					includeTimestamps: true,
+				},
 			})
 			assert.equal(txAllRun.status, 'succeeded')
-			assert.equal(structuredCalls, 1)
+			assert.equal(exportLlmCalls, 4)
 			const txFiles = txAllRun.results.filter((r) => r.kind === 'file')
 			assert.equal(txFiles.length, 3)
+			const txPreview = txAllRun.results.find((r) => r.kind === 'html-preview')
+			assert.ok(txPreview && txPreview.kind === 'html-preview')
 			const txPdf = txFiles.find((f) => f.kind === 'file' && f.fileName.endsWith('.pdf'))
 			const txHtml = txFiles.find((f) => f.kind === 'file' && f.fileName.endsWith('.html'))
 			const txMd = txFiles.find((f) => f.kind === 'file' && f.fileName.endsWith('.md'))
@@ -435,6 +517,22 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 			const txHtmlText = readFileSync(join(root, txHtml.artifactRelPath), 'utf8')
 			assert.ok(txHtmlText.startsWith('<!DOCTYPE html>'))
 			assert.match(txHtmlText, /@media print/)
+			assert.match(txHtmlText, /--roso-canvas/)
+			assert.match(txHtmlText, /hsl\(252 78% 64%\)/)
+			assert.equal(txHtmlText.includes('#be123c'), false)
+			assert.equal(txHtmlText.includes('#f6f5f1'), false)
+			assert.match(txHtmlText, /data:image\/png;base64,/)
+			assert.match(txHtmlText, /Rosō/)
+			assert.match(txHtmlText, /v\d+\.\d+\.\d+/)
+			assert.match(txHtmlText, /锁定 50ms 低延迟目标并统一 Rosō 导出视觉/)
+			assert.match(txHtmlText, /\[EN\] 团队对齐了本阶段低延迟架构方案/)
+			assert.match(txHtmlText, /\[EN\] 我们先看一下今天的架构方案/)
+			assert.match(txHtmlText, /发言统计与洞察/)
+			assert.match(txHtmlText, /Kiwy/)
+			assert.match(txHtmlText, /完成 p99 延迟压测报告/)
+			assert.match(txHtmlText, /高并发场景下音频缓冲区可能出现抖动/)
+			assert.match(txHtmlText, /压测排期与风险确认/)
+			assert.match(txHtmlText, /急切关切/)
 			assert.match(txHtmlText, /核心架构目标/)
 			assert.match(txHtmlText, /架构复盘/)
 			assert.equal(txHtmlText.includes('<script>alert(1)</script>'), false)
@@ -445,14 +543,22 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 
 			const txMdText = readFileSync(join(root, txMd.artifactRelPath), 'utf8')
 			assert.match(txMdText, /\| 日期时间 \|/)
+			assert.match(txMdText, /## AI 摘要/)
+			assert.match(txMdText, /## 发言统计与洞察/)
+			assert.match(txMdText, /## 关键决策/)
+			assert.match(txMdText, /## 行动项/)
+			assert.match(txMdText, /## 风险与待确认/)
+			assert.match(txMdText, /## 议程与章节/)
+			assert.match(txMdText, /## 语气与情绪高光/)
 			assert.match(txMdText, /### 核心架构目标/)
 			assert.match(txMdText, /\*\*远端-1 \(张总\)\*\* · `00:00:02`/)
+			assert.match(txMdText, /English：\[EN\]/)
 			assert.equal(txMdText.includes('未完成草稿不应导出'), false)
 			for (const term of forbiddenTerms) {
 				assert.equal(txMdText.includes(term), false, `Markdown leaked internal term: ${term}`)
 			}
 
-			// Non-JSON LLM response falls back gracefully to merged verbatim turns and writes valid PDF
+			// PDF-only export with non-JSON fallback writes valid PDF + internal HTML preview for modal
 			const txFallbackRun = await host.runPlugin({
 				vault,
 				llm,
@@ -464,9 +570,49 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 				inputs: { format: 'pdf', polishMode: 'clean', includeTimestamps: true },
 			})
 			assert.equal(txFallbackRun.status, 'succeeded')
-			assert.ok(txFallbackRun.results.some((r) => r.kind === 'file'))
+			assert.equal(txFallbackRun.results.filter((r) => r.kind === 'file').length, 1)
+			const pdfPreview = txFallbackRun.results.find((r) => r.kind === 'html-preview')
+			assert.ok(pdfPreview && pdfPreview.kind === 'html-preview')
+			assert.ok(existsSync(join(root, pdfPreview.artifactRelPath)))
 
-			// Verbatim mode skips LLM and honors includeTimestamps: false
+			// Selective modules (overview + decisions only, excluding transcript & AI summary) make 0 LLM calls
+			let subsetLlmCalls = 0
+			const txSubsetRun = await host.runPlugin({
+				vault,
+				llm: {
+					id: 'subset-doc-llm',
+					async generateText() {
+						subsetLlmCalls += 1
+						return '{}'
+					},
+					generateWithTools: llm.generateWithTools.bind(llm),
+				},
+				enabledPlugins: ['transcript-export'],
+				pluginId: 'transcript-export',
+				commandId: 'export-transcript',
+				scope: 'meeting',
+				meetingIds: [mTx.id],
+				inputs: {
+					format: 'md',
+					polishMode: 'clean',
+					includeAiSummary: false,
+					translationLang: 'none',
+					sections: ['overview', 'decisions'],
+				},
+			})
+			assert.equal(txSubsetRun.status, 'succeeded')
+			assert.equal(subsetLlmCalls, 0)
+			const subMdFile = txSubsetRun.results.find((r) => r.kind === 'file')
+			assert.ok(subMdFile && subMdFile.kind === 'file')
+			const subMdContent = readFileSync(join(root, subMdFile.artifactRelPath), 'utf8')
+			assert.match(subMdContent, /\| 日期时间 \|/)
+			assert.match(subMdContent, /## 会议总览/)
+			assert.match(subMdContent, /## 关键决策/)
+			assert.equal(subMdContent.includes('## AI 摘要'), false)
+			assert.equal(subMdContent.includes('## 会议逐字稿'), false)
+			assert.equal(subMdContent.includes('## 行动项'), false)
+
+			// Verbatim mode with AI summary off skips LLM and honors includeTimestamps: false & translationLang: none
 			let verbatimLlmCalls = 0
 			const txVerbatimRun = await host.runPlugin({
 				vault,
@@ -483,7 +629,13 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 				commandId: 'export-transcript',
 				scope: 'meeting',
 				meetingIds: [mTx.id],
-				inputs: { format: 'md', polishMode: 'verbatim', includeTimestamps: false },
+				inputs: {
+					format: 'md',
+					polishMode: 'verbatim',
+					includeAiSummary: false,
+					translationLang: 'none',
+					includeTimestamps: false,
+				},
 			})
 			assert.equal(txVerbatimRun.status, 'succeeded')
 			assert.equal(verbatimLlmCalls, 0)
@@ -491,6 +643,7 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 			assert.ok(vMdFile && vMdFile.kind === 'file')
 			const vMdContent = readFileSync(join(root, vMdFile.artifactRelPath), 'utf8')
 			assert.equal(vMdContent.includes('00:00:02'), false)
+			assert.equal(vMdContent.includes('我们明天会压测 p99 延迟'), false)
 		} finally {
 			vault.close()
 		}

@@ -1,12 +1,33 @@
-const SPEAKER_PALETTE = [
-	{ hex: '#be123c', rgb: '0.75 0.07 0.24' },
-	{ hex: '#4338ca', rgb: '0.26 0.22 0.79' },
-	{ hex: '#047857', rgb: '0.02 0.47 0.34' },
-	{ hex: '#b45309', rgb: '0.71 0.33 0.04' },
-	{ hex: '#0369a1', rgb: '0.01 0.41 0.63' },
-	{ hex: '#6d28d9', rgb: '0.43 0.16 0.85' },
-	{ hex: '#0f766e', rgb: '0.06 0.46 0.43' },
-	{ hex: '#475569', rgb: '0.28 0.33 0.41' },
+export const TRANSLATION_LANGUAGES = {
+	zh: { label: '简体中文', promptName: 'Simplified Chinese (简体中文)' },
+	en: { label: 'English', promptName: 'natural, idiomatic English' },
+	ja: { label: '日本語', promptName: 'natural Japanese (日本語)' },
+	ko: { label: '한국어', promptName: 'natural Korean (한국어)' },
+	fr: { label: 'Français', promptName: 'natural French' },
+	de: { label: 'Deutsch', promptName: 'natural German' },
+	es: { label: 'Español', promptName: 'natural Spanish' },
+}
+
+// Mirrors Rosō's exact speaker palette: --roso-tone-me (Rosō primary violet 252 78% 64%) + --roso-candy-1..12
+const ME_SPEAKER_COLOR = {
+	css: 'hsl(252 72% 56%)',
+	hex: '#6548e5',
+	rgb: '0.40 0.28 0.90',
+}
+
+const REMOTE_CANDY_PALETTE = [
+	{ css: 'oklch(0.58 0.21 16)', hex: '#d63649', rgb: '0.84 0.21 0.29' },
+	{ css: 'oklch(0.55 0.17 242)', hex: '#1d74d8', rgb: '0.11 0.45 0.85' },
+	{ css: 'oklch(0.54 0.16 158)', hex: '#128558', rgb: '0.07 0.52 0.35' },
+	{ css: 'oklch(0.61 0.19 52)', hex: '#c86b15', rgb: '0.78 0.42 0.08' },
+	{ css: 'oklch(0.54 0.19 294)', hex: '#7c4dff', rgb: '0.49 0.30 1.00' },
+	{ css: 'oklch(0.56 0.22 342)', hex: '#cf2c82', rgb: '0.81 0.17 0.51' },
+	{ css: 'oklch(0.54 0.15 198)', hex: '#0c8194', rgb: '0.05 0.51 0.58' },
+	{ css: 'oklch(0.59 0.17 86)', hex: '#9a7c0c', rgb: '0.60 0.49 0.05' },
+	{ css: 'oklch(0.52 0.19 268)', hex: '#4f46e5', rgb: '0.31 0.27 0.90' },
+	{ css: 'oklch(0.60 0.18 32)', hex: '#d45526', rgb: '0.83 0.33 0.15' },
+	{ css: 'oklch(0.54 0.17 132)', hex: '#3d8420', rgb: '0.24 0.52 0.13' },
+	{ css: 'oklch(0.54 0.20 318)', hex: '#a834b8', rgb: '0.66 0.20 0.72' },
 ]
 
 const SCENE_LABELS = {
@@ -14,14 +35,76 @@ const SCENE_LABELS = {
 	standup: '站会同步',
 	review: '方案评审',
 	interview: '面试交流',
-	lecture: '讲座 / 课程',
+	lecture: '讲座',
 	brainstorm: '头脑风暴',
+	技术评审: '技术评审',
+	'1v1': '1v1',
+	周会: '周会',
+	客户交流: '客户交流',
+	医疗问诊: '医疗问诊',
+	家庭讨论: '家庭讨论',
+	讲座: '讲座',
+	学习课程: '学习课程',
 }
 
-const POLISH_MODE_LABELS = {
-	clean: '顺句去口癖',
-	structured: '分节精编',
-	verbatim: '原貌整理',
+const SCENE_SECTION_TITLES = {
+	学习课程: {
+		overview: '课程摘要',
+		entities: '关键概念与人物',
+		decisions: '核心知识点',
+		actions: '课后练习',
+		risks: '易错点与待查',
+	},
+	讲座: {
+		overview: '讲座摘要',
+		entities: '嘉宾与核心概念',
+		decisions: '核心观点',
+		actions: '延伸阅读',
+		risks: '争议与待核实',
+	},
+	医疗问诊: {
+		overview: '问诊摘要',
+		entities: '症状、药物与医生',
+		decisions: '诊断与医嘱要点',
+		actions: '用药与复查事项',
+		risks: '注意事项与风险',
+	},
+	家庭讨论: {
+		overview: '讨论摘要',
+		entities: '成员与事项',
+		decisions: '达成的共识',
+		actions: '分工与待办',
+		risks: '待确认事项',
+	},
+	'1v1': {
+		overview: '沟通摘要',
+		entities: '涉及人员与项目',
+		decisions: '共识与反馈',
+		actions: '跟进事项',
+		risks: '待跟进风险',
+	},
+	客户交流: {
+		overview: '交流摘要',
+		entities: '客户方与产品',
+		decisions: '客户诉求与结论',
+		actions: '跟进与交付项',
+		risks: '异议与风险',
+	},
+}
+
+const DEFAULT_SECTION_TITLES = {
+	overview: '会议总览',
+	entities: '人物与名称',
+	decisions: '关键决策',
+	actions: '行动项',
+	risks: '风险与待确认',
+}
+
+const ENTITY_KIND_LABELS = {
+	person: '人物',
+	project: '项目',
+	org: '组织',
+	term: '术语',
 }
 
 export function escapeHtml(str) {
@@ -44,33 +127,42 @@ export function formatDurationLabel(durationSec) {
 	return `${s}s`
 }
 
-export function getSpeakerColor(speakerName, speakerIndexMap) {
+export function getSpeakerColor(speakerName, track, remoteIndexMap) {
 	const key = String(speakerName ?? '').trim() || '未知发言人'
-	if (!speakerIndexMap.has(key)) {
-		speakerIndexMap.set(key, speakerIndexMap.size)
+	if (track === 'mic' || key === '我') {
+		return ME_SPEAKER_COLOR
 	}
-	const idx = speakerIndexMap.get(key)
-	return SPEAKER_PALETTE[idx % SPEAKER_PALETTE.length]
+	if (!remoteIndexMap.has(key)) {
+		remoteIndexMap.set(key, remoteIndexMap.size)
+	}
+	const idx = remoteIndexMap.get(key)
+	return REMOTE_CANDY_PALETTE[idx % REMOTE_CANDY_PALETTE.length]
 }
 
-export function normalizeMeetingMeta(snapshot, entries, polishMode = 'clean') {
+export function normalizeDocumentMeta(snapshot, entries = [], options = {}) {
 	const rawMeta = snapshot?.meta ?? {}
 	const speakerCounts = new Map()
-	const speakerColors = new Map()
+	const speakerTracks = new Map()
+	const remoteIndexMap = new Map()
 	let charCount = 0
 
 	for (const entry of entries) {
 		const speaker = String(entry.speaker ?? '').trim() || '未知发言人'
-		getSpeakerColor(speaker, speakerColors)
+		const track = entry.track === 'mic' || speaker === '我' ? 'mic' : 'remote'
+		if (!speakerTracks.has(speaker)) speakerTracks.set(speaker, track)
+		getSpeakerColor(speaker, track, remoteIndexMap)
 		speakerCounts.set(speaker, (speakerCounts.get(speaker) ?? 0) + 1)
 		charCount += String(entry.text ?? '').trim().length
 	}
 
 	const speakers = [...speakerCounts.entries()].map(([name, count]) => {
-		const color = getSpeakerColor(name, speakerColors)
+		const track = speakerTracks.get(name) ?? 'remote'
+		const color = getSpeakerColor(name, track, remoteIndexMap)
 		return {
 			name,
+			track,
 			count,
+			colorCss: color.css,
 			colorHex: color.hex,
 			colorRgb: color.rgb,
 		}
@@ -87,21 +179,28 @@ export function normalizeMeetingMeta(snapshot, entries, polishMode = 'clean') {
 		: new Date().toISOString().slice(0, 16).replace('T', ' ')
 	const sceneKey = String(rawMeta.scene ?? 'general').trim() || 'general'
 	const sceneLabel = SCENE_LABELS[sceneKey] ?? sceneKey
-	const modeKey = polishMode in POLISH_MODE_LABELS ? polishMode : 'clean'
+	const sectionTitles = SCENE_SECTION_TITLES[sceneKey] ?? DEFAULT_SECTION_TITLES
+	const brand = options.brand ?? { name: 'Rosō', version: '0.2.1', logoDataUri: '' }
+	const translationLang = options.translationLang ?? 'none'
+	const translationLabel =
+		translationLang !== 'none' ? (TRANSLATION_LANGUAGES[translationLang]?.label ?? '') : ''
 
 	return {
 		title: String(rawMeta.title ?? '').trim() || '未命名会议',
 		dateTime,
 		durationLabel: formatDurationLabel(rawMeta.durationSec),
+		sceneKey,
 		sceneLabel,
+		sectionTitles,
 		seriesName: String(rawMeta.seriesName ?? '').trim(),
-		polishMode: modeKey,
-		polishModeLabel: POLISH_MODE_LABELS[modeKey],
 		speakers,
 		tags,
 		turnCount: entries.length,
 		charCount,
 		generatedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+		brand,
+		translationLang,
+		translationLabel,
 	}
 }
 
@@ -111,9 +210,19 @@ function escapeMdTableCell(value) {
 		.replace(/\r?\n/g, ' ')
 }
 
-export function formatTranscriptMarkdown({ meta, entries, includeTimestamps = true }) {
+export function formatDocumentMarkdown({
+	meta,
+	aiSummary = null,
+	reviewData = {},
+	entries = [],
+	sections = {},
+	includeTimestamps = true,
+	translationLang = 'none',
+}) {
+	const titles = meta.sectionTitles ?? DEFAULT_SECTION_TITLES
 	const speakerText =
 		meta.speakers.length > 0 ? meta.speakers.map((s) => `${s.name} (${s.count})`).join('、') : '—'
+
 	const lines = [
 		`# ${meta.title}`,
 		'',
@@ -130,54 +239,210 @@ export function formatTranscriptMarkdown({ meta, entries, includeTimestamps = tr
 	if (meta.tags.length > 0) {
 		lines.push(`| 标签 | ${escapeMdTableCell(meta.tags.join(' / '))} |`)
 	}
-
-	lines.push('', '---', '', '## 会议逐字稿', '')
-
-	if (entries.length === 0) {
-		lines.push('> 暂无可导出的已完成发言逐字稿。', '')
-		return lines.join('\n')
+	if (meta.translationLabel) {
+		lines.push(`| 导出翻译 | ${escapeMdTableCell(meta.translationLabel)} |`)
 	}
 
-	let currentSection = ''
-	for (const entry of entries) {
-		const section = String(entry.section ?? '').trim()
-		if (section && section !== currentSection) {
-			currentSection = section
-			lines.push(`### ${currentSection}`, '')
+	const transPrefix =
+		translationLang !== 'none' && meta.translationLabel ? `${meta.translationLabel}：` : '译：'
+
+	if (aiSummary && (aiSummary.summary || (aiSummary.highlights?.length ?? 0) > 0)) {
+		lines.push('', '---', '', '## AI 摘要', '')
+		if (aiSummary.headline) {
+			lines.push(`**${aiSummary.headline}**`, '')
+			if (aiSummary.headlineTranslation) {
+				lines.push(`> ${transPrefix}${aiSummary.headlineTranslation}`, '')
+			}
 		}
-		const speaker = String(entry.speaker ?? '').trim() || '未知发言人'
-		const at = String(entry.at ?? '').trim()
-		const header = includeTimestamps && at ? `**${speaker}** · \`${at}\`` : `**${speaker}**`
-		lines.push(header, '', String(entry.text ?? '').trim())
-		if (entry.translation && String(entry.translation).trim()) {
-			lines.push('', `> 译：${String(entry.translation).trim()}`)
+		if (aiSummary.summary) {
+			lines.push(aiSummary.summary, '')
+			if (aiSummary.summaryTranslation) {
+				lines.push(`> ${transPrefix}${aiSummary.summaryTranslation}`, '')
+			}
+		}
+		if (aiSummary.highlights?.length > 0) {
+			aiSummary.highlights.forEach((item, idx) => {
+				lines.push(`- ${item}`)
+				const tr = aiSummary.highlightsTranslation?.[idx]
+				if (tr) lines.push(`  > ${transPrefix}${tr}`)
+			})
+			lines.push('')
+		}
+	}
+
+	const analytics = reviewData.analytics
+	if (
+		sections.analytics &&
+		analytics &&
+		(analytics.speakers?.length > 0 ||
+			analytics.actionStats?.total > 0 ||
+			analytics.decisionCount > 0 ||
+			analytics.riskCount > 0)
+	) {
+		lines.push('', '## 发言统计与洞察', '')
+		const statsBits = []
+		if (analytics.speakers?.length > 0) {
+			statsBits.push(`${analytics.speakers.length} 位说话人`)
+		}
+		if (analytics.turnCount > 0) statsBits.push(`${analytics.turnCount} 段发言`)
+		if (analytics.decisionCount > 0) statsBits.push(`${analytics.decisionCount} 项决策`)
+		if (analytics.riskCount > 0) statsBits.push(`${analytics.riskCount} 项风险`)
+		if (analytics.overlapCount > 0) statsBits.push(`${analytics.overlapCount} 次插话`)
+		if (analytics.actionStats?.total > 0) {
+			statsBits.push(
+				`待办完成率 ${analytics.actionStats.done}/${analytics.actionStats.total} (${analytics.actionStats.pct}%)`,
+			)
+		}
+		if (statsBits.length > 0) lines.push(statsBits.join(' · '), '')
+		if (analytics.speakers?.length > 0) {
+			lines.push('| 发言人 | 发言占比 | 发言段数 |', '| --- | ---: | ---: |')
+			for (const s of analytics.speakers) {
+				lines.push(`| ${escapeMdTableCell(s.speaker)} | ${s.sharePct}% | ${s.turnCount} |`)
+			}
+			lines.push('')
+		}
+	}
+
+	if (sections.overview && reviewData.overview) {
+		lines.push('', `## ${titles.overview}`, '', reviewData.overview, '')
+		if (reviewData.overviewTranslation) {
+			lines.push(`> ${transPrefix}${reviewData.overviewTranslation}`, '')
+		}
+	}
+
+	if (sections.entities && reviewData.entities?.length > 0) {
+		lines.push('', `## ${titles.entities}`, '')
+		for (const entity of reviewData.entities) {
+			const kindLabel = ENTITY_KIND_LABELS[entity.kind] ?? entity.kind
+			const extra = [
+				entity.speakerLabel ? `对应 ${entity.speakerLabel}` : '',
+				entity.relation,
+				entity.aliases?.length > 0 ? `别名：${entity.aliases.join('、')}` : '',
+			]
+				.filter(Boolean)
+				.join(' · ')
+			lines.push(`- **${entity.name}**（${kindLabel}）${extra ? ` — ${extra}` : ''}`)
 		}
 		lines.push('')
 	}
 
+	if (sections.decisions && reviewData.decisions?.length > 0) {
+		lines.push('', `## ${titles.decisions}`, '')
+		reviewData.decisions.forEach((item, idx) => {
+			lines.push(`${idx + 1}. ${item.text}`)
+			if (item.translation) lines.push(`   > ${transPrefix}${item.translation}`)
+		})
+		lines.push('')
+	}
+
+	if (sections.actions && reviewData.actions?.length > 0) {
+		lines.push('', `## ${titles.actions}`, '')
+		for (const item of reviewData.actions) {
+			const ownerSuffix = item.owner ? ` (@${item.owner})` : ''
+			lines.push(`- [${item.done ? 'x' : ' '}] ${item.text}${ownerSuffix}`)
+			if (item.translation) lines.push(`  > ${transPrefix}${item.translation}`)
+		}
+		lines.push('')
+	}
+
+	if (sections.risks && reviewData.risks?.length > 0) {
+		lines.push('', `## ${titles.risks}`, '')
+		for (const item of reviewData.risks) {
+			lines.push(`- ${item.text}`)
+			if (item.translation) lines.push(`  > ${transPrefix}${item.translation}`)
+		}
+		lines.push('')
+	}
+
+	if (sections.chapters && reviewData.chapters?.length > 0) {
+		lines.push('', '## 议程与章节', '')
+		for (const ch of reviewData.chapters) {
+			const sumSuffix = ch.summary ? ` — ${ch.summary}` : ''
+			const timePrefix = includeTimestamps && ch.time ? `\`${ch.time}\` ` : ''
+			lines.push(`- ${timePrefix}**${ch.label}**${sumSuffix}`)
+			if (ch.translation) lines.push(`  > ${transPrefix}${ch.translation}`)
+		}
+		lines.push('')
+	}
+
+	if (sections.emotionHighlights && reviewData.emotionHighlights?.length > 0) {
+		lines.push('', '## 语气与情绪高光', '')
+		for (const h of reviewData.emotionHighlights) {
+			const excerpt = h.excerpt ? `：${h.excerpt}` : ''
+			const timePrefix = includeTimestamps && h.at ? `\`${h.at}\` ` : ''
+			lines.push(`- ${timePrefix}**${h.speaker}** [${h.label}]${excerpt}`)
+		}
+		lines.push('')
+	}
+
+	if (sections.transcript) {
+		lines.push('', '---', '', '## 会议逐字稿', '')
+		if (entries.length === 0) {
+			lines.push('> 暂无可导出的已完成发言逐字稿。', '')
+		} else {
+			let currentSection = ''
+			for (const entry of entries) {
+				const section = String(entry.section ?? '').trim()
+				if (section && section !== currentSection) {
+					currentSection = section
+					lines.push(`### ${currentSection}`)
+					if (entry.sectionTranslation) {
+						lines.push('', `> ${transPrefix}${entry.sectionTranslation}`)
+					}
+					lines.push('')
+				}
+				const speaker = String(entry.speaker ?? '').trim() || '未知发言人'
+				const at = String(entry.at ?? '').trim()
+				const header = includeTimestamps && at ? `**${speaker}** · \`${at}\`` : `**${speaker}**`
+				lines.push(header, '', String(entry.text ?? '').trim())
+				if (entry.translation && String(entry.translation).trim()) {
+					lines.push('', `> ${transPrefix}${String(entry.translation).trim()}`)
+				}
+				lines.push('')
+			}
+		}
+	}
+
+	lines.push(
+		'---',
+		'',
+		`_${meta.brand.name} v${meta.brand.version} · ${meta.dateTime.slice(0, 10)}_`,
+		'',
+	)
 	return lines.join('\n')
 }
 
-export function formatTranscriptHtml({ meta, entries, includeTimestamps = true }) {
+export function formatDocumentHtml({
+	meta,
+	aiSummary = null,
+	reviewData = {},
+	entries = [],
+	sections = {},
+	includeTimestamps = true,
+	translationLang = 'none',
+}) {
+	const titles = meta.sectionTitles ?? DEFAULT_SECTION_TITLES
 	const speakerColorMap = new Map(meta.speakers.map((s) => [s.name, s.colorHex]))
+	const remoteFallbackMap = new Map()
+	const resolveColorHex = (speaker, track) =>
+		speakerColorMap.get(speaker) ?? getSpeakerColor(speaker, track, remoteFallbackMap).hex
 
-	const speakerFilterPills =
-		meta.speakers.length > 1
-			? [
-					`<button type="button" class="filter-pill is-active" data-filter-speaker="__all__">全部 (${meta.turnCount})</button>`,
-					...meta.speakers.map(
-						(s) =>
-							`<button type="button" class="filter-pill" data-filter-speaker="${escapeHtml(s.name)}"><span class="dot" style="background:${s.colorHex}"></span>${escapeHtml(s.name)} (${s.count})</button>`,
-					),
-				].join('')
-			: ''
+	const transTag = translationLang !== 'none' && meta.translationLabel ? meta.translationLabel : ''
+
+	const brandLogoHtml = meta.brand?.logoDataUri
+		? `<img class="brand-logo" src="${meta.brand.logoDataUri}" alt="" width="16" height="16" />`
+		: ''
+	const footerLogoHtml = meta.brand?.logoDataUri
+		? `<img class="footer-logo" src="${meta.brand.logoDataUri}" alt="" width="13" height="13" />`
+		: ''
+	const brandText = `${meta.brand?.name || 'Rosō'} v${meta.brand?.version || '0.2.1'}`
 
 	const speakerMetaChips =
 		meta.speakers.length > 0
 			? meta.speakers
 					.map(
 						(s) =>
-							`<span class="speaker-chip"><span class="dot" style="background:${s.colorHex}"></span>${escapeHtml(s.name)}<span class="chip-count">${s.count}</span></span>`,
+							`<span class="speaker-pill" style="--sp-color:${s.colorHex}"><span class="dot"></span><span class="sp-label">${escapeHtml(s.name)}</span><span class="sp-count">${s.count}</span></span>`,
 					)
 					.join('')
 			: '<span class="muted">—</span>'
@@ -185,35 +450,272 @@ export function formatTranscriptHtml({ meta, entries, includeTimestamps = true }
 	const tagsRow =
 		meta.tags.length > 0
 			? `<div class="meta-item meta-full"><span class="meta-label">标签</span><div class="meta-chips">${meta.tags
-					.map((tag) => `<span class="tag-chip">${escapeHtml(tag)}</span>`)
+					.map((tag) => `<span class="tag-pill">${escapeHtml(tag)}</span>`)
 					.join('')}</div></div>`
 			: ''
 
-	let currentSection = ''
-	const rowsHtml =
-		entries.length === 0
-			? '<div class="empty-state">暂无可导出的已完成发言逐字稿。</div>'
-			: entries
-					.map((entry) => {
-						const speaker = String(entry.speaker ?? '').trim() || '未知发言人'
-						const colorHex = speakerColorMap.get(speaker) ?? '#475569'
-						const at = String(entry.at ?? '').trim()
-						const section = String(entry.section ?? '').trim()
-						let sectionHtml = ''
-						if (section && section !== currentSection) {
-							currentSection = section
-							sectionHtml = `<h3 class="section-heading">${escapeHtml(currentSection)}</h3>`
-						}
-						const translationHtml =
-							entry.translation && String(entry.translation).trim()
-								? `<blockquote class="turn-translation">${escapeHtml(String(entry.translation).trim())}</blockquote>`
-								: ''
-						const timeHtml =
-							includeTimestamps && at ? `<time class="turn-time">${escapeHtml(at)}</time>` : ''
+	const aiSummaryHtml =
+		aiSummary && (aiSummary.summary || (aiSummary.highlights?.length ?? 0) > 0)
+			? `<section class="doc-card summary-card" aria-label="AI 摘要">
+  <div class="section-head">
+    <div class="section-title-group">
+      <span class="pill-badge pill-info">AI 摘要</span>
+      ${aiSummary.headline ? `<h2 class="summary-headline">${escapeHtml(aiSummary.headline)}</h2>` : ''}
+    </div>
+  </div>
+  ${aiSummary.headlineTranslation ? `<p class="translated-line summary-headline-tr">${escapeHtml(aiSummary.headlineTranslation)}</p>` : ''}
+  ${aiSummary.summary ? `<p class="prose-text">${escapeHtml(aiSummary.summary)}</p>` : ''}
+  ${aiSummary.summaryTranslation ? `<p class="translated-block">${transTag ? `<span class="tr-lang">${escapeHtml(transTag)}</span>` : ''}${escapeHtml(aiSummary.summaryTranslation)}</p>` : ''}
+  ${
+		aiSummary.highlights?.length > 0
+			? `<ul class="highlight-list">${aiSummary.highlights
+					.map((item, idx) => {
+						const tr = aiSummary.highlightsTranslation?.[idx]
+						return `<li><span>${escapeHtml(item)}</span>${tr ? `<div class="translated-sub">${escapeHtml(tr)}</div>` : ''}</li>`
+					})
+					.join('')}</ul>`
+			: ''
+	}
+</section>`
+			: ''
 
-						return `${sectionHtml}<article class="turn-row" data-speaker="${escapeHtml(speaker)}">
+	const analytics = reviewData.analytics
+	const analyticsHtml =
+		sections.analytics &&
+		analytics &&
+		(analytics.speakers?.length > 0 ||
+			analytics.actionStats?.total > 0 ||
+			analytics.decisionCount > 0 ||
+			analytics.riskCount > 0)
+			? (() => {
+					const statPills = [
+						analytics.speakers?.length > 0
+							? `<span class="pill-badge pill-neutral">${analytics.speakers.length} 位说话人 · ${analytics.turnCount} 段发言</span>`
+							: '',
+						analytics.decisionCount > 0
+							? `<span class="pill-badge pill-info">${analytics.decisionCount} 项决策</span>`
+							: '',
+						analytics.riskCount > 0
+							? `<span class="pill-badge pill-warning">${analytics.riskCount} 项风险</span>`
+							: '',
+						analytics.overlapCount > 0
+							? `<span class="pill-badge pill-neutral">${analytics.overlapCount} 次插话</span>`
+							: '',
+					]
+						.filter(Boolean)
+						.join('')
+
+					const barSegments = (analytics.speakers ?? [])
+						.map((s) => {
+							const hex = resolveColorHex(s.speaker, s.track)
+							return `<span class="speaker-bar-seg" style="flex-grow:${Math.max(1, s.sharePct)};background:${hex}" title="${escapeHtml(s.speaker)} · ${s.sharePct}%"></span>`
+						})
+						.join('')
+
+					const shareChips = (analytics.speakers ?? [])
+						.map((s) => {
+							const hex = resolveColorHex(s.speaker, s.track)
+							return `<span class="speaker-pill" style="--sp-color:${hex}"><span class="dot"></span><span class="sp-label">${escapeHtml(s.speaker)}</span><span class="sp-count">${s.sharePct}% · ${s.turnCount} 段</span></span>`
+						})
+						.join('')
+
+					const actionMeter =
+						analytics.actionStats?.total > 0
+							? `<div class="meter-box">
+  <div class="meter-head">
+    <span>待办完成率</span>
+    <span class="mono">${analytics.actionStats.done}/${analytics.actionStats.total} (${analytics.actionStats.pct}%)</span>
+  </div>
+  <div class="meter-track"><div class="meter-fill ${analytics.actionStats.pct === 100 ? 'is-done' : ''}" style="width:${analytics.actionStats.pct}%"></div></div>
+</div>`
+							: ''
+
+					return `<section class="doc-card" aria-label="发言统计与洞察">
+  <div class="section-head"><h2>发言统计与洞察</h2><div class="pill-row">${statPills}</div></div>
+  ${barSegments ? `<div class="speaker-bar">${barSegments}</div>` : ''}
+  ${shareChips ? `<div class="meta-chips">${shareChips}</div>` : ''}
+  ${actionMeter}
+</section>`
+				})()
+			: ''
+
+	const overviewHtml =
+		sections.overview && reviewData.overview
+			? `<section class="doc-card" aria-label="${escapeHtml(titles.overview)}">
+  <div class="section-head"><h2>${escapeHtml(titles.overview)}</h2></div>
+  <p class="prose-text">${escapeHtml(reviewData.overview)}</p>
+  ${reviewData.overviewTranslation ? `<p class="translated-block">${transTag ? `<span class="tr-lang">${escapeHtml(transTag)}</span>` : ''}${escapeHtml(reviewData.overviewTranslation)}</p>` : ''}
+</section>`
+			: ''
+
+	const entitiesHtml =
+		sections.entities && reviewData.entities?.length > 0
+			? `<section class="doc-card" aria-label="${escapeHtml(titles.entities)}">
+  <div class="section-head"><h2>${escapeHtml(titles.entities)}</h2><span class="pill-badge pill-neutral">${reviewData.entities.length}</span></div>
+  <div class="entity-grid">
+    ${reviewData.entities
+			.map((entity) => {
+				const kindLabel = ENTITY_KIND_LABELS[entity.kind] ?? entity.kind
+				const secondary = [
+					entity.relation,
+					entity.aliases?.length > 0 ? `≈ ${entity.aliases.join('、')}` : '',
+				]
+					.filter(Boolean)
+					.join(' · ')
+				return `<div class="entity-item">
+      <div class="entity-head">
+        <span class="entity-name">${escapeHtml(entity.name)}</span>
+        <span class="pill-badge pill-neutral">${escapeHtml(kindLabel)}</span>
+        ${entity.speakerLabel ? `<span class="pill-badge pill-info">${escapeHtml(entity.speakerLabel)}</span>` : ''}
+      </div>
+      ${secondary ? `<div class="entity-sub">${escapeHtml(secondary)}</div>` : ''}
+    </div>`
+			})
+			.join('\n')}
+  </div>
+</section>`
+			: ''
+
+	const decisionsHtml =
+		sections.decisions && reviewData.decisions?.length > 0
+			? `<section class="doc-card" aria-label="${escapeHtml(titles.decisions)}">
+  <div class="section-head"><h2>${escapeHtml(titles.decisions)}</h2><span class="pill-badge pill-info">${reviewData.decisions.length}</span></div>
+  <ol class="decision-list">
+    ${reviewData.decisions
+			.map(
+				(item, idx) =>
+					`<li><span class="decision-num">${String(idx + 1).padStart(2, '0')}</span><div class="decision-body"><div>${escapeHtml(item.text)}</div>${item.translation ? `<div class="translated-sub">${escapeHtml(item.translation)}</div>` : ''}</div></li>`,
+			)
+			.join('\n')}
+  </ol>
+</section>`
+			: ''
+
+	const actionsHtml =
+		sections.actions && reviewData.actions?.length > 0
+			? `<section class="doc-card" aria-label="${escapeHtml(titles.actions)}">
+  <div class="section-head"><h2>${escapeHtml(titles.actions)}</h2><span class="pill-badge pill-neutral">${reviewData.actions.length}</span></div>
+  <ul class="action-list">
+    ${reviewData.actions
+			.map(
+				(item) => `<li class="action-row ${item.done ? 'is-done' : ''}">
+      <span class="action-box ${item.done ? 'is-done' : ''}" aria-hidden="true">${item.done ? '✓' : ''}</span>
+      <div class="action-body">
+        <div class="action-text">${escapeHtml(item.text)}</div>
+        ${item.translation ? `<div class="translated-sub">${escapeHtml(item.translation)}</div>` : ''}
+      </div>
+      ${item.owner ? `<span class="action-owner">@${escapeHtml(item.owner)}</span>` : ''}
+    </li>`,
+			)
+			.join('\n')}
+  </ul>
+</section>`
+			: ''
+
+	const risksHtml =
+		sections.risks && reviewData.risks?.length > 0
+			? `<section class="doc-card" aria-label="${escapeHtml(titles.risks)}">
+  <div class="section-head"><h2>${escapeHtml(titles.risks)}</h2><span class="pill-badge pill-warning">${reviewData.risks.length}</span></div>
+  <ul class="risk-list">
+    ${reviewData.risks
+			.map(
+				(item) =>
+					`<li><div>${escapeHtml(item.text)}</div>${item.translation ? `<div class="translated-sub">${escapeHtml(item.translation)}</div>` : ''}</li>`,
+			)
+			.join('\n')}
+  </ul>
+</section>`
+			: ''
+
+	const chaptersHtml =
+		sections.chapters && reviewData.chapters?.length > 0
+			? `<section class="doc-card" aria-label="议程与章节">
+  <div class="section-head"><h2>议程与章节</h2><span class="pill-badge pill-neutral">${reviewData.chapters.length}</span></div>
+  <ol class="timeline-list">
+    ${reviewData.chapters
+			.map(
+				(ch) => `<li class="timeline-node">
+      <div class="timeline-head">
+        ${includeTimestamps && ch.time ? `<span class="timeline-time">${escapeHtml(ch.time)}</span>` : ''}
+        <span class="timeline-label">${escapeHtml(ch.label)}</span>
+      </div>
+      ${ch.translation ? `<div class="translated-sub">${escapeHtml(ch.translation)}</div>` : ''}
+      ${ch.summary ? `<div class="timeline-summary">${escapeHtml(ch.summary)}</div>` : ''}
+    </li>`,
+			)
+			.join('\n')}
+  </ol>
+</section>`
+			: ''
+
+	const emotionsHtml =
+		sections.emotionHighlights && reviewData.emotionHighlights?.length > 0
+			? `<section class="doc-card" aria-label="语气与情绪高光">
+  <div class="section-head"><h2>语气与情绪高光</h2><span class="pill-badge pill-neutral">${reviewData.emotionHighlights.length}</span></div>
+  <ul class="emotion-list">
+    ${reviewData.emotionHighlights
+			.map((h) => {
+				const hex = resolveColorHex(h.speaker, h.track)
+				const toneClass =
+					h.emotion === 'angry'
+						? 'pill-danger'
+						: h.emotion === 'happy'
+							? 'pill-success'
+							: 'pill-warning'
+				return `<li class="emotion-row">
+      <div class="emotion-meta">
+        ${includeTimestamps && h.at ? `<span class="mono muted">${escapeHtml(h.at)}</span>` : ''}
+        <span class="speaker-pill" style="--sp-color:${hex}"><span class="dot"></span><span class="sp-label">${escapeHtml(h.speaker)}</span></span>
+        <span class="pill-badge ${toneClass}">${escapeHtml(h.label)}</span>
+      </div>
+      ${h.excerpt ? `<p class="emotion-excerpt">${escapeHtml(h.excerpt)}</p>` : ''}
+    </li>`
+			})
+			.join('\n')}
+  </ul>
+</section>`
+			: ''
+
+	const transcriptHtml = sections.transcript
+		? (() => {
+				const speakerFilterPills =
+					meta.speakers.length > 1
+						? [
+								`<button type="button" class="filter-pill is-active" data-filter-speaker="__all__">全部 (${meta.turnCount})</button>`,
+								...meta.speakers.map(
+									(s) =>
+										`<button type="button" class="filter-pill" data-filter-speaker="${escapeHtml(s.name)}"><span class="dot" style="background:${s.colorHex}"></span>${escapeHtml(s.name)} (${s.count})</button>`,
+								),
+							].join('')
+						: ''
+
+				let currentSection = ''
+				const rowsHtml =
+					entries.length === 0
+						? '<div class="empty-state">暂无可导出的已完成发言逐字稿。</div>'
+						: entries
+								.map((entry) => {
+									const speaker = String(entry.speaker ?? '').trim() || '未知发言人'
+									const colorHex = resolveColorHex(speaker, entry.track)
+									const at = String(entry.at ?? '').trim()
+									const section = String(entry.section ?? '').trim()
+									let sectionHtml = ''
+									if (section && section !== currentSection) {
+										currentSection = section
+										sectionHtml = `<div class="section-heading"><h3>${escapeHtml(currentSection)}</h3>${entry.sectionTranslation ? `<div class="section-heading-tr">${escapeHtml(entry.sectionTranslation)}</div>` : ''}</div>`
+									}
+									const translationHtml =
+										entry.translation && String(entry.translation).trim()
+											? `<blockquote class="turn-translation">${transTag ? `<span class="tr-lang">${escapeHtml(transTag)}</span>` : ''}${escapeHtml(String(entry.translation).trim())}</blockquote>`
+											: ''
+									const timeHtml =
+										includeTimestamps && at
+											? `<time class="turn-time">${escapeHtml(at)}</time>`
+											: ''
+
+									return `${sectionHtml}<article class="turn-row" data-speaker="${escapeHtml(speaker)}">
   <div class="turn-speaker">
-    <div class="speaker-name-line"><span class="dot" style="background:${colorHex}"></span><span class="speaker-name">${escapeHtml(speaker)}</span></div>
+    <span class="speaker-pill" style="--sp-color:${colorHex}"><span class="dot"></span><span class="sp-label">${escapeHtml(speaker)}</span></span>
     ${timeHtml}
   </div>
   <div class="turn-content">
@@ -221,94 +723,202 @@ export function formatTranscriptHtml({ meta, entries, includeTimestamps = true }
     ${translationHtml}
   </div>
 </article>`
-					})
-					.join('\n')
+								})
+								.join('\n')
+
+				return `<section class="doc-card transcript-card" aria-label="会议逐字稿">
+  <div class="section-head">
+    <h2>会议逐字稿</h2>
+    <span class="pill-badge pill-neutral">${entries.length} 段</span>
+  </div>
+  ${
+		speakerFilterPills
+			? `<div class="toolbar no-print"><div class="filter-group">${speakerFilterPills}</div><button type="button" class="print-btn" id="roso-print-btn">打印 / 另存 PDF</button></div>`
+			: '<div class="toolbar toolbar-end no-print"><button type="button" class="print-btn" id="roso-print-btn">打印 / 另存 PDF</button></div>'
+	}
+  <div class="transcript-body">${rowsHtml}</div>
+</section>`
+			})()
+		: ''
+
+	const bodyModules = [
+		aiSummaryHtml,
+		analyticsHtml,
+		overviewHtml,
+		entitiesHtml,
+		decisionsHtml,
+		actionsHtml,
+		risksHtml,
+		chaptersHtml,
+		emotionsHtml,
+		transcriptHtml,
+	]
+		.filter(Boolean)
+		.join('\n')
+
+	const showStandalonePrintBtn = !sections.transcript
+		? '<div class="toolbar toolbar-end no-print"><button type="button" class="print-btn" id="roso-print-btn">打印 / 另存 PDF</button></div>'
+		: ''
 
 	return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>${escapeHtml(meta.title)} · 会议逐字稿</title>
+<title>${escapeHtml(meta.title)} · ${escapeHtml(meta.brand.name)}</title>
 <style>
   :root {
-    --bg-outer: #f6f5f1;
-    --bg-paper: #ffffff;
-    --bg-meta: #faf9f6;
-    --ink: #18181b;
-    --muted: #52525b;
-    --subtle: #71717a;
-    --border: #e6e3dc;
-    --divider: #efede8;
-    --accent: #be123c;
+    --roso-canvas: oklch(0.975 0.012 290);
+    --roso-blob-1: oklch(0.88 0.09 296 / 0.55);
+    --roso-blob-2: oklch(0.9 0.08 200 / 0.48);
+    --roso-blob-3: oklch(0.91 0.08 20 / 0.42);
+    --roso-blob-4: oklch(0.93 0.09 105 / 0.35);
+    --roso-glass: oklch(1 0 0 / 0.84);
+    --roso-glass-edge: oklch(1 0 0 / 0.92);
+    --roso-glass-shadow: oklch(0.45 0.13 285 / 0.14);
+    --roso-paper: #ffffff;
+    --roso-well: oklch(0.55 0.08 285 / 0.045);
+    --ink: hsl(0 0% 10%);
+    --muted: hsl(0 0% 40%);
+    --subtle: hsl(0 0% 48%);
+    --border: hsl(0 0% 89%);
+    --divider: oklch(0.45 0.08 285 / 0.09);
+    --primary: hsl(252 78% 64%);
+    --primary-ink: hsl(252 66% 48%);
+    --primary-tint: hsl(252 78% 64% / 0.10);
+    --primary-border: hsl(252 78% 64% / 0.28);
+    --info: hsl(252 66% 48%);
+    --info-tint: hsl(252 78% 64% / 0.10);
+    --success: hsl(150 64% 27%);
+    --success-tint: hsl(145 60% 94%);
+    --warning: hsl(28 72% 36%);
+    --warning-tint: hsl(40 86% 94%);
+    --danger: hsl(0 70% 40%);
+    --danger-tint: hsl(0 78% 96%);
+    --radius-island: 18px;
+    --radius-card: 12px;
+    --radius-md: 8px;
   }
   * { box-sizing: border-box; }
   html, body {
     margin: 0;
     padding: 0;
-    background: var(--bg-outer);
+    min-height: 100%;
+    background: var(--roso-canvas);
     color: var(--ink);
-    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", "Inter", system-ui, sans-serif;
+    font-family: "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     -webkit-font-smoothing: antialiased;
     print-color-adjust: exact;
     -webkit-print-color-adjust: exact;
     line-height: 1.65;
   }
+  body::before {
+    content: "";
+    position: fixed;
+    inset: -10vmax;
+    z-index: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(31vmax 31vmax at 12% 8%, var(--roso-blob-1), transparent),
+      radial-gradient(28vmax 28vmax at 92% 14%, var(--roso-blob-2), transparent),
+      radial-gradient(31vmax 31vmax at 46% 104%, var(--roso-blob-3), transparent),
+      radial-gradient(26vmax 26vmax at 88% 96%, var(--roso-blob-4), transparent);
+  }
   .page-wrap {
-    padding: 32px 18px 56px;
+    position: relative;
+    z-index: 1;
+    padding: 28px 18px 48px;
   }
-  .paper {
-    max-width: 860px;
+  .island {
+    max-width: 880px;
     margin: 0 auto;
-    background: var(--bg-paper);
+    background: var(--roso-glass);
     border: 1px solid var(--border);
-    border-radius: 10px;
-    box-shadow: 0 10px 30px rgba(24, 24, 27, 0.05);
-    overflow: hidden;
+    border-radius: var(--radius-island);
+    box-shadow:
+      inset 0 0 0 1px var(--roso-glass-edge),
+      0 24px 48px -28px var(--roso-glass-shadow),
+      0 3px 10px -4px var(--roso-glass-shadow);
+    padding: 28px 34px 32px;
   }
-  .brand-stripe {
-    height: 4px;
-    background: linear-gradient(90deg, #be123c 0%, #e11d48 55%, #f43f5e 100%);
-  }
-  .paper-inner {
-    padding: 36px 46px 44px;
-  }
-  .masthead-kicker {
+  .doc-brand-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    margin-bottom: 10px;
-  }
-  .kicker-label {
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-    color: var(--accent);
-  }
-  .doc-date {
-    font-size: 11.5px;
-    font-weight: 500;
-    font-variant-numeric: tabular-nums;
+    margin-bottom: 12px;
     color: var(--subtle);
   }
+  .brand-mark {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    opacity: 0.78;
+  }
+  .brand-logo {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    display: block;
+    object-fit: cover;
+  }
+  .brand-name {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    color: var(--muted);
+  }
+  .brand-version {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10px;
+    color: var(--subtle);
+    font-variant-numeric: tabular-nums;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--roso-well);
+    border: 1px solid var(--divider);
+    line-height: 1.45;
+  }
+  .doc-date {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    color: var(--subtle);
+    font-variant-numeric: tabular-nums;
+  }
+  .doc-title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 10px 12px;
+    margin-bottom: 18px;
+  }
   h1.doc-title {
-    margin: 0 0 22px;
-    font-size: 26px;
+    margin: 0;
+    font-size: 24px;
     font-weight: 700;
     line-height: 1.3;
     letter-spacing: -0.015em;
     color: var(--ink);
   }
-  .meta-card {
-    background: var(--bg-meta);
+  .doc-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .doc-card {
+    background: var(--roso-paper);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: var(--radius-card);
     padding: 16px 20px;
+  }
+  .meta-card {
+    background: var(--roso-well);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card);
+    padding: 15px 18px;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px 24px;
+    gap: 11px 22px;
   }
   .meta-item {
     display: flex;
@@ -318,60 +928,418 @@ export function formatTranscriptHtml({ meta, entries, includeTimestamps = true }
   }
   .meta-full {
     grid-column: 1 / -1;
-    padding-top: 8px;
-    border-top: 1px dashed var(--border);
+    padding-top: 9px;
+    border-top: 1px solid var(--divider);
   }
   .meta-label {
     font-size: 11px;
     font-weight: 600;
     color: var(--subtle);
-    letter-spacing: 0.04em;
+    letter-spacing: 0.02em;
   }
   .meta-value {
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 500;
     color: var(--ink);
+    font-variant-numeric: tabular-nums;
   }
   .meta-chips {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px 10px;
+    gap: 6px 8px;
     margin-top: 2px;
   }
-  .speaker-chip, .tag-chip {
+  .speaker-pill {
+    --sp-color: var(--primary);
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 12.5px;
-    font-weight: 500;
     padding: 2px 9px;
     border-radius: 999px;
-    background: #ffffff;
-    border: 1px solid var(--border);
-    color: var(--ink);
+    background: color-mix(in srgb, var(--sp-color) 11%, #ffffff);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sp-color) 28%, transparent);
+    color: var(--sp-color);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.35;
+    max-width: 100%;
   }
-  .chip-count {
-    font-size: 11px;
-    color: var(--subtle);
+  .speaker-pill .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: currentColor;
+    flex-shrink: 0;
+  }
+  .sp-label {
+    overflow-wrap: anywhere;
+  }
+  .sp-count {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--muted);
     font-variant-numeric: tabular-nums;
   }
-  .dot {
+  .tag-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--roso-paper);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 500;
+  }
+  .pill-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .pill-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+  .pill-neutral { background: var(--roso-well); color: var(--muted); border: 1px solid var(--divider); }
+  .pill-info { background: var(--info-tint); color: var(--info); }
+  .pill-success { background: var(--success-tint); color: var(--success); }
+  .pill-warning { background: var(--warning-tint); color: var(--warning); }
+  .pill-danger { background: var(--danger-tint); color: var(--danger); }
+  .section-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    margin-bottom: 11px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--divider);
+    break-after: avoid;
+  }
+  .section-head h2 {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--ink);
+    letter-spacing: 0.01em;
+  }
+  .section-title-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .summary-card {
+    border-left: 3px solid var(--primary);
+    background: linear-gradient(180deg, hsl(252 78% 64% / 0.045) 0%, #ffffff 48%);
+  }
+  .summary-headline {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .summary-headline-tr {
+    margin: -4px 0 8px;
+  }
+  .prose-text {
+    margin: 0;
+    font-size: 14px;
+    line-height: 1.75;
+    color: var(--ink);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .highlight-list {
+    margin: 10px 0 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 13.5px;
+    line-height: 1.65;
+  }
+  .translated-block {
+    margin: 9px 0 0;
+    padding: 7px 12px;
+    border-left: 2px solid var(--primary-border);
+    border-radius: 0 var(--radius-md) var(--radius-md) 0;
+    background: var(--roso-well);
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.65;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .translated-line, .translated-sub {
+    margin-top: 3px;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--muted);
+  }
+  .tr-lang {
     display: inline-block;
+    margin-right: 7px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--primary-ink);
+    letter-spacing: 0.02em;
+  }
+  .speaker-bar {
+    display: flex;
+    height: 8px;
+    border-radius: 999px;
+    overflow: hidden;
+    gap: 2px;
+    margin-bottom: 10px;
+    background: var(--roso-well);
+  }
+  .speaker-bar-seg {
+    min-width: 4px;
+    border-radius: 999px;
+  }
+  .meter-box {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--divider);
+  }
+  .meter-head {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 5px;
+  }
+  .meter-track {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--roso-well);
+    overflow: hidden;
+  }
+  .meter-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--primary);
+  }
+  .meter-fill.is-done {
+    background: var(--success);
+  }
+  .entity-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 9px;
+  }
+  .entity-item {
+    padding: 9px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--divider);
+    background: var(--roso-well);
+    break-inside: avoid;
+  }
+  .entity-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .entity-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .entity-sub {
+    margin-top: 4px;
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .decision-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .decision-list li {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    font-size: 13.5px;
+    line-height: 1.6;
+    break-inside: avoid;
+  }
+  .decision-num {
+    flex: none;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--primary-ink);
+    padding-top: 2px;
+    font-variant-numeric: tabular-nums;
+  }
+  .decision-body { flex: 1; min-width: 0; }
+  .action-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .action-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    font-size: 13.5px;
+    line-height: 1.6;
+    break-inside: avoid;
+  }
+  .action-row.is-done .action-text {
+    color: var(--muted);
+    text-decoration: line-through;
+  }
+  .action-box {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin-top: 3px;
+    border-radius: 4px;
+    border: 1.5px solid var(--border);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #ffffff;
+    background: #ffffff;
+  }
+  .action-box.is-done {
+    background: var(--success);
+    border-color: var(--success);
+  }
+  .action-body { flex: 1; min-width: 0; }
+  .action-owner {
+    flex: none;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11.5px;
+    color: var(--muted);
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--roso-well);
+    white-space: nowrap;
+  }
+  .risk-list {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    font-size: 13.5px;
+    line-height: 1.6;
+  }
+  .risk-list li::marker { color: var(--warning); }
+  .timeline-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .timeline-node {
+    position: relative;
+    padding-left: 18px;
+    break-inside: avoid;
+  }
+  .timeline-node::before {
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 7px;
     width: 7px;
     height: 7px;
     border-radius: 999px;
-    flex-shrink: 0;
+    background: var(--primary);
+    box-shadow: 0 0 0 3px var(--primary-tint);
+  }
+  .timeline-node:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: 5px;
+    top: 17px;
+    bottom: -12px;
+    width: 1px;
+    background: var(--border);
+  }
+  .timeline-head {
+    display: flex;
+    align-items: baseline;
+    gap: 9px;
+  }
+  .timeline-time {
+    flex: none;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11.5px;
+    color: var(--subtle);
+    font-variant-numeric: tabular-nums;
+  }
+  .timeline-label {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .timeline-summary {
+    margin-top: 2px;
+    font-size: 12.5px;
+    color: var(--muted);
+    line-height: 1.55;
+  }
+  .emotion-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .emotion-row {
+    padding: 9px 12px;
+    border-radius: var(--radius-md);
+    background: var(--roso-well);
+    border: 1px solid var(--divider);
+    break-inside: avoid;
+  }
+  .emotion-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+  }
+  .emotion-excerpt {
+    margin: 5px 0 0;
+    font-size: 13px;
+    color: var(--muted);
+    line-height: 1.55;
   }
   .toolbar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    margin-top: 18px;
-    padding-bottom: 14px;
-    border-bottom: 1px solid var(--border);
+    gap: 8px;
+    margin-bottom: 12px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--divider);
   }
+  .toolbar-end { justify-content: flex-end; }
   .filter-group {
     display: flex;
     flex-wrap: wrap;
@@ -381,156 +1349,177 @@ export function formatTranscriptHtml({ meta, entries, includeTimestamps = true }
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 4px 10px;
+    padding: 3px 10px;
     border-radius: 999px;
     border: 1px solid var(--border);
-    background: #ffffff;
+    background: var(--roso-paper);
     color: var(--muted);
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 500;
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: all 0.14s ease;
   }
-  .filter-pill:hover { border-color: #a1a1aa; color: var(--ink); }
+  .filter-pill:hover { border-color: var(--primary); color: var(--ink); }
   .filter-pill.is-active {
-    background: var(--ink);
+    background: var(--primary);
     color: #ffffff;
-    border-color: var(--ink);
+    border-color: var(--primary);
+  }
+  .dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    flex-shrink: 0;
   }
   .print-btn {
-    padding: 5px 12px;
-    border-radius: 6px;
+    padding: 4px 11px;
+    border-radius: var(--radius-md);
     border: 1px solid var(--border);
-    background: #ffffff;
+    background: var(--roso-paper);
     color: var(--ink);
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 600;
     cursor: pointer;
   }
-  .print-btn:hover { background: #f4f4f5; }
-  .transcript-header {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    margin: 26px 0 8px;
+  .print-btn:hover { background: var(--roso-well); }
+  .section-heading {
+    margin: 20px 0 6px;
+    padding-left: 10px;
+    border-left: 3px solid var(--primary);
+    break-inside: avoid;
+    break-after: avoid;
   }
-  .transcript-header h2 {
+  .section-heading h3 {
     margin: 0;
     font-size: 14px;
     font-weight: 700;
-    letter-spacing: 0.08em;
-    color: var(--muted);
-  }
-  .section-heading {
-    margin: 26px 0 8px;
-    padding-left: 10px;
-    border-left: 3px solid var(--accent);
-    font-size: 15px;
-    font-weight: 700;
     color: var(--ink);
-    break-after: avoid;
+  }
+  .section-heading-tr {
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--muted);
   }
   .turn-row {
     display: grid;
-    grid-template-columns: 148px minmax(0, 1fr);
-    gap: 10px 22px;
-    padding: 15px 0;
+    grid-template-columns: 152px minmax(0, 1fr);
+    gap: 8px 18px;
+    padding: 13px 0;
     border-bottom: 1px solid var(--divider);
     break-inside: avoid;
   }
+  .turn-row:last-child { border-bottom: none; }
   .turn-row.is-hidden { display: none; }
   .turn-speaker {
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    padding-top: 2px;
-  }
-  .speaker-name-line {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-  }
-  .speaker-name {
-    font-size: 13.5px;
-    font-weight: 600;
-    color: var(--ink);
-    word-break: break-word;
+    align-items: flex-start;
+    gap: 5px;
+    padding-top: 1px;
   }
   .turn-time {
-    padding-left: 14px;
+    padding-left: 4px;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 11.5px;
+    font-size: 11px;
     font-variant-numeric: tabular-nums;
     color: var(--subtle);
   }
   .turn-text {
     margin: 0;
-    font-size: 15px;
-    line-height: 1.8;
-    color: #27272a;
+    font-size: 14px;
+    line-height: 1.76;
+    color: var(--ink);
     white-space: pre-wrap;
     word-break: break-word;
   }
   .turn-translation {
-    margin: 8px 0 0;
-    padding: 6px 12px;
-    border-left: 2px solid #cbd5e1;
-    background: #f8fafc;
+    margin: 7px 0 0;
+    padding: 6px 11px;
+    border-left: 2px solid var(--primary-border);
+    border-radius: 0 6px 6px 0;
+    background: var(--roso-well);
     color: var(--muted);
-    font-size: 13.5px;
-    line-height: 1.65;
+    font-size: 13px;
+    line-height: 1.62;
   }
   .empty-state {
-    padding: 28px 0;
+    padding: 20px 0;
     color: var(--subtle);
-    font-size: 14px;
+    font-size: 13.5px;
   }
   .doc-footer {
-    margin-top: 28px;
-    padding-top: 14px;
-    border-top: 1px solid var(--border);
+    margin-top: 22px;
+    padding-top: 12px;
+    border-top: 1px solid var(--divider);
     display: flex;
+    align-items: center;
     justify-content: space-between;
-    font-size: 11.5px;
+    font-size: 11px;
     color: var(--subtle);
+  }
+  .footer-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    opacity: 0.72;
+  }
+  .footer-logo {
+    width: 13px;
+    height: 13px;
+    border-radius: 3px;
+    display: block;
+  }
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
   }
   .muted { color: var(--subtle); }
   @media (max-width: 640px) {
-    .paper-inner { padding: 24px 20px 32px; }
-    .meta-card { grid-template-columns: 1fr; }
+    .island { padding: 20px 16px 24px; }
+    .meta-card, .entity-grid { grid-template-columns: 1fr; }
     .turn-row { grid-template-columns: 1fr; gap: 6px; }
-    .turn-speaker { flex-direction: row; align-items: baseline; justify-content: space-between; }
-    .turn-time { padding-left: 0; }
+    .turn-speaker { flex-direction: row; align-items: center; justify-content: space-between; width: 100%; }
   }
   @page {
     size: A4;
-    margin: 15mm 14mm 17mm 14mm;
+    margin: 14mm 13mm 16mm 13mm;
     @bottom-left {
-      content: "Rosō · 会议逐字稿";
-      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
-      font-size: 8.5pt;
-      color: #71717a;
+      content: "${escapeHtml(brandText)}";
+      font-family: "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", -apple-system, sans-serif;
+      font-size: 8pt;
+      color: #737378;
     }
     @bottom-right {
       content: "第 " counter(page) " / " counter(pages) " 页";
-      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
-      font-size: 8.5pt;
-      color: #71717a;
+      font-family: "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", -apple-system, sans-serif;
+      font-size: 8pt;
+      color: #737378;
     }
   }
   @page :first {
-    margin-top: 11mm;
+    margin-top: 10mm;
   }
   @media print {
     html, body { background: #ffffff; }
+    body::before { display: none; }
     .page-wrap { padding: 0; }
-    .paper { border: none; border-radius: 0; box-shadow: none; max-width: none; }
-    .paper-inner { padding: 14px 0 0; }
-    h1.doc-title { font-size: 21px; margin-bottom: 16px; }
-    .meta-card { padding: 12px 16px; gap: 10px 20px; }
-    .turn-row { grid-template-columns: 128px minmax(0, 1fr); gap: 8px 16px; padding: 11px 0; break-inside: avoid; }
-    .turn-text { font-size: 13px; line-height: 1.72; }
-    .turn-translation { font-size: 12px; line-height: 1.6; }
+    .island {
+      border: none;
+      border-radius: 0;
+      box-shadow: none;
+      background: #ffffff;
+      max-width: none;
+      padding: 4px 0 0;
+    }
+    h1.doc-title { font-size: 20px; }
+    .doc-stack { gap: 10px; }
+    .doc-card { padding: 12px 15px; border-radius: 10px; }
+    .doc-card:not(.transcript-card), .meta-card { break-inside: avoid; }
+    .meta-card { padding: 12px 15px; gap: 8px 18px; border-radius: 10px; }
+    .turn-row { grid-template-columns: 132px minmax(0, 1fr); gap: 6px 14px; padding: 10px 0; break-inside: avoid; }
+    .turn-text { font-size: 12.5px; line-height: 1.7; }
+    .turn-translation { font-size: 11.8px; line-height: 1.58; }
     .doc-footer { display: none; }
     .no-print { display: none !important; }
   }
@@ -538,15 +1527,22 @@ export function formatTranscriptHtml({ meta, entries, includeTimestamps = true }
 </head>
 <body>
 <div class="page-wrap">
-  <main class="paper">
-    <div class="brand-stripe"></div>
-    <div class="paper-inner">
-      <div class="masthead-kicker">
-        <span class="kicker-label">ROSŌ · MEETING TRANSCRIPT</span>
-        <span class="doc-date">${escapeHtml(meta.dateTime.slice(0, 10))}</span>
+  <main class="island">
+    <header class="doc-brand-bar">
+      <div class="brand-mark">
+        ${brandLogoHtml}
+        <span class="brand-name">${escapeHtml(meta.brand.name)}</span>
+        <span class="brand-version">v${escapeHtml(meta.brand.version)}</span>
       </div>
-      <h1 class="doc-title">${escapeHtml(meta.title)}</h1>
+      <span class="doc-date">${escapeHtml(meta.dateTime.slice(0, 10))}</span>
+    </header>
 
+    <div class="doc-title-row">
+      <h1 class="doc-title">${escapeHtml(meta.title)}</h1>
+      ${meta.translationLabel ? `<span class="pill-badge pill-info">含 ${escapeHtml(meta.translationLabel)} 翻译</span>` : ''}
+    </div>
+
+    <div class="doc-stack">
       <section class="meta-card" aria-label="会议元数据">
         <div class="meta-item">
           <span class="meta-label">日期时间</span>
@@ -572,23 +1568,14 @@ export function formatTranscriptHtml({ meta, entries, includeTimestamps = true }
         ${tagsRow}
       </section>
 
-      <div class="toolbar no-print">
-        <div class="filter-group">${speakerFilterPills}</div>
-        <button type="button" class="print-btn" id="roso-print-btn">打印 / 另存 PDF</button>
-      </div>
-
-      <div class="transcript-header">
-        <h2>会议逐字稿</h2>
-      </div>
-      <section aria-label="会议逐字稿正文">
-        ${rowsHtml}
-      </section>
-
-      <footer class="doc-footer">
-        <span>Rosō · 会议逐字稿</span>
-        <span>${escapeHtml(meta.dateTime.slice(0, 10))}</span>
-      </footer>
+      ${showStandalonePrintBtn}
+      ${bodyModules}
     </div>
+
+    <footer class="doc-footer">
+      <span class="footer-brand">${footerLogoHtml}<span>${escapeHtml(brandText)}</span></span>
+      <span class="mono">${escapeHtml(meta.dateTime.slice(0, 10))}</span>
+    </footer>
   </main>
 </div>
 <script>
