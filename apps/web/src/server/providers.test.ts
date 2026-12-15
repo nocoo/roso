@@ -519,6 +519,37 @@ describe('STT and LLM Providers', () => {
 		}
 	})
 
+	class ControlledGeminiWs extends EventEmitter {
+		readyState = 1
+		sent: Array<Record<string, unknown>> = []
+		send(raw: string) {
+			const parsed = JSON.parse(raw) as Record<string, unknown>
+			this.sent.push(parsed)
+			if (parsed.setup) {
+				setImmediate(() => this.emit('message', Buffer.from(JSON.stringify({ setupComplete: {} }))))
+			}
+		}
+		pushServerTranscription(kind: 'interim' | 'final', text: string) {
+			this.emit(
+				'message',
+				Buffer.from(
+					JSON.stringify({
+						serverContent:
+							kind === 'interim'
+								? { interimInputTranscription: { text } }
+								: { inputTranscription: { text } },
+					}),
+				),
+			)
+		}
+		close() {
+			this.readyState = 3
+		}
+		terminate() {
+			this.readyState = 3
+		}
+	}
+
 	it('graduates paragraphs non-disruptively via Fish ATD turn signals, settled periods, and backstops', async () => {
 		// 1. Unit-test sentence/clause boundary helpers (CJK, Latin, decimals, abbreviations, quotes)
 		assert.deepEqual(splitAtSentenceBoundary('第一句结束了。第二句还在说'), {
@@ -595,39 +626,6 @@ describe('STT and LLM Providers', () => {
 		)
 
 		// 2. Full live stream flow with ATD acoustic turn gating + period/silence/cap backstops
-		class ControlledGeminiWs extends EventEmitter {
-			readyState = 1
-			sent: Array<Record<string, unknown>> = []
-			send(raw: string) {
-				const parsed = JSON.parse(raw) as Record<string, unknown>
-				this.sent.push(parsed)
-				if (parsed.setup) {
-					setImmediate(() =>
-						this.emit('message', Buffer.from(JSON.stringify({ setupComplete: {} }))),
-					)
-				}
-			}
-			pushServerTranscription(kind: 'interim' | 'final', text: string) {
-				this.emit(
-					'message',
-					Buffer.from(
-						JSON.stringify({
-							serverContent:
-								kind === 'interim'
-									? { interimInputTranscription: { text } }
-									: { inputTranscription: { text } },
-						}),
-					),
-				)
-			}
-			close() {
-				this.readyState = 3
-			}
-			terminate() {
-				this.readyState = 3
-			}
-		}
-
 		let ctrlWs!: ControlledGeminiWs
 		const events: SttTranscriptEvent[] = []
 		const gemini = new GeminiSttProvider({
@@ -688,7 +686,7 @@ describe('STT and LLM Providers', () => {
 		)
 		assert.equal(countAudioStreamEnds(), 0)
 
-		// Eager still holds while ATD speaking is active; turn_end graduates cleanly
+		// Eager still holds while ATD speaking is active; turn_end without trailing period holds to drain, then graduates
 		session.pushPcm('mic', speech, 910)
 		session.notifyTurnSignal?.({ type: 'turn_start', atMs: 910 })
 		ctrlWs.pushServerTranscription(
@@ -699,16 +697,18 @@ describe('STT and LLM Providers', () => {
 		session.notifyTurnSignal?.({ type: 'eager', atMs: 1260 })
 		assert.equal(events.filter((e) => e.type === 'final').length, 1)
 		session.notifyTurnSignal?.({ type: 'turn_end', atMs: 1270 })
+		assert.equal(events.filter((e) => e.type === 'final').length, 1)
+		session.pushPcm('mic', silence, 1800)
 		assert.equal(events.filter((e) => e.type === 'final').length, 2)
 
 		// Backstop 1: offline fallback / long pause (>= 400ms silence) graduates unpunctuated speech cleanly
-		session.pushPcm('mic', speech, 1300)
+		session.pushPcm('mic', speech, 1900)
 		ctrlWs.pushServerTranscription('final', '接下来看改进措施')
-		session.pushPcm('mic', silence, 1400)
-		session.pushPcm('mic', silence, 1500)
-		session.pushPcm('mic', silence, 1600)
+		session.pushPcm('mic', silence, 2000)
+		session.pushPcm('mic', silence, 2100)
+		session.pushPcm('mic', silence, 2200)
 		assert.equal(events.filter((e) => e.type === 'final').length, 2)
-		session.pushPcm('mic', silence, 1700)
+		session.pushPcm('mic', silence, 2300)
 		const finals2 = events.filter((e) => e.type === 'final')
 		assert.equal(finals2.length, 3)
 		assert.equal(finals2[2]?.text, '接下来看改进措施')
@@ -717,7 +717,7 @@ describe('STT and LLM Providers', () => {
 		assert.equal(countAudioStreamEnds(), 0)
 
 		// Backstop 2: hardParagraphChars cap (140) graduates settled cumulative interim immediately
-		session.pushPcm('mic', speech, 1800)
+		session.pushPcm('mic', speech, 2400)
 		ctrlWs.pushServerTranscription(
 			'interim',
 			'We should focus on system reliability first and verify every regional failover path carefully. Then we can measure real customer impact across all tenants. Next we will review',
@@ -738,9 +738,9 @@ describe('STT and LLM Providers', () => {
 
 		// Backstop 3: maxParagraphMs with zero periods splits cleanly at Chinese comma keeping trailing clause live
 		ctrlWs.pushServerTranscription('final', 'Next we will review rollout')
-		for (let t = 1900; t <= 2800; t += 100) {
+		for (let t = 2500; t <= 3400; t += 100) {
 			session.pushPcm('mic', speech, t)
-			if (t === 1900) {
+			if (t === 2500) {
 				ctrlWs.pushServerTranscription('final', '，这是一段没有句号的超长连续口述，后面留着尾巴')
 			}
 		}
@@ -749,9 +749,10 @@ describe('STT and LLM Providers', () => {
 		assert.equal(finals4[4]?.text, 'Next we will review rollout，这是一段没有句号的超长连续口述，')
 		assert.equal(countAudioStreamEnds(), 0)
 
-		// Speaker change forceSplit graduates stabilized text under old speaker and keeps new hypothesis under new speaker
+		// Speaker change forceSplit drains briefly then graduates stabilized text under old speaker and keeps new hypothesis under new speaker
 		ctrlWs.pushServerTranscription('interim', '新发言人的开场')
-		session.forceSplit?.({ reason: 'speaker_change', nextSpeakerLabel: '远端-2' })
+		session.forceSplit?.({ reason: 'speaker_change', atMs: 3400, nextSpeakerLabel: '远端-2' })
+		session.pushPcm('mic', silence, 4400)
 		const finals5 = events.filter((e) => e.type === 'final')
 		assert.equal(finals5.length, 6)
 		assert.equal(finals5[5]?.text, '后面留着尾巴')
@@ -765,10 +766,11 @@ describe('STT and LLM Providers', () => {
 		)
 		assert.equal(events.filter((e) => e.type === 'final').length, 6)
 
-		// Tiny unfinished 1-word fragment on forceSplit is NOT emitted as a stray turn
+		// Tiny unfinished 1-word fragment on forceSplit is NOT emitted as a stray turn even after drain
 		const prevCount = events.filter((e) => e.type === 'final').length
 		ctrlWs.pushServerTranscription('interim', 'But')
-		session.forceSplit?.({ reason: 'speaker_change', nextSpeakerLabel: '远端-3' })
+		session.forceSplit?.({ reason: 'speaker_change', atMs: 4500, nextSpeakerLabel: '远端-3' })
+		session.pushPcm('mic', silence, 5500)
 		assert.equal(events.filter((e) => e.type === 'final').length, prevCount)
 
 		// Explicit close sends audioStreamEnd once and flushes remaining hypothesis under new speaker
@@ -778,6 +780,172 @@ describe('STT and LLM Providers', () => {
 		assert.equal(afterCloseFinals[6]?.text, 'But')
 		assert.equal(afterCloseFinals[6]?.speakerLabel, '远端-3')
 		assert.equal(countAudioStreamEnds(), 1)
+	})
+
+	it('defers ATD turn_end and Nemotron speaker_change cuts until STT drains and aligns timestamps by lag', async () => {
+		const events: SttTranscriptEvent[] = []
+		let ctrlWs!: ControlledGeminiWs
+		const gemini = new GeminiSttProvider({
+			apiKey: 'gm_test_key',
+			sentenceSettleMs: 120,
+			sentenceRecentGraceMs: 40,
+			minParagraphChars: 20,
+			hardParagraphChars: 240,
+			longPauseMs: 5000,
+			maxParagraphMs: 30_000,
+			flushGraceMs: 25,
+			drainMinMs: 200,
+			drainMaxMs: 1400,
+			drainQuietMs: 350,
+			initialSttLagMs: 600,
+			createWebSocket: () => {
+				const ws = new ControlledGeminiWs()
+				ctrlWs = ws
+				setImmediate(() => ws.emit('open'))
+				return ws as unknown as WebSocket
+			},
+		})
+		const session = await gemini.createStreamSession({
+			track: 'remote',
+			onEvent: (ev) => events.push(ev),
+		})
+		session.setSpeakerLabel?.('远端-1')
+		const speech = new Int16Array(1600).fill(1500)
+		const silence = new Int16Array(1600).fill(0)
+
+		// 1. ATD turn_end mid-sentence holds instead of chopping, then delayed period completes the sentence
+		session.pushPcm('remote', speech, 100)
+		session.notifyTurnSignal?.({ type: 'turn_start', atMs: 100 })
+		session.pushPcm('remote', speech, 1000)
+		ctrlWs.pushServerTranscription('final', '这个接口')
+		session.notifyTurnSignal?.({ type: 'turn_end', atMs: 1000 })
+		assert.equal(events.filter((e) => e.type === 'final').length, 0)
+		session.pushPcm('remote', silence, 1250)
+		ctrlWs.pushServerTranscription('final', '明天上线。')
+		const finalsAfterDrain = events.filter((e) => e.type === 'final')
+		assert.equal(finalsAfterDrain.length, 1)
+		assert.equal(finalsAfterDrain[0]?.text, '这个接口明天上线。')
+		assert.ok((finalsAfterDrain[0]?.endMs ?? 9999) <= 1000)
+
+		// 2. False ATD turn_end + resumed cancels pending cut cleanly without splitting mid-sentence
+		session.pushPcm('remote', speech, 1500)
+		session.notifyTurnSignal?.({ type: 'turn_start', atMs: 1500 })
+		ctrlWs.pushServerTranscription('final', '我们先把')
+		session.notifyTurnSignal?.({ type: 'turn_end', atMs: 1800 })
+		assert.equal(events.filter((e) => e.type === 'final').length, 1)
+		session.notifyTurnSignal?.({ type: 'resumed', atMs: 2100 })
+		assert.equal(events.filter((e) => e.type === 'final').length, 1)
+		ctrlWs.pushServerTranscription('final', '监控补齐。')
+		session.notifyTurnSignal?.({ type: 'turn_end', atMs: 2400 })
+		assert.equal(events.filter((e) => e.type === 'final').length, 2)
+		assert.equal(events.filter((e) => e.type === 'final')[1]?.text, '我们先把监控补齐。')
+
+		// 3. Deferred speaker_change splits two-speaker buffer at lag-aligned sentence boundary
+		session.pushPcm('remote', speech, 3000)
+		ctrlWs.pushServerTranscription('final', '第一人先看指标。')
+		session.forceSplit?.({
+			reason: 'speaker_change',
+			atMs: 3200,
+			fromSpeakerLabel: '远端-1',
+			nextSpeakerLabel: '远端-2',
+		})
+		// While draining, late speaker label overwrite is ignored and first sentence is still held
+		session.setSpeakerLabel?.('远端-2')
+		assert.equal(events.filter((e) => e.type === 'final').length, 2)
+		session.pushPcm('remote', speech, 3950)
+		ctrlWs.pushServerTranscription('final', '第二人来接管。')
+		assert.equal(events.filter((e) => e.type === 'final').length, 3)
+		const turnA = events.filter((e) => e.type === 'final')[2]
+		assert.equal(turnA?.text, '第一人先看指标。')
+		assert.equal(turnA?.speakerLabel, '远端-1')
+		assert.ok((turnA?.endMs ?? 9999) <= 3200)
+		// Remaining sentence B stays in live buffer under 远端-2 until turn_end
+		const interimB = [...events].reverse().find((e) => e.type === 'interim')
+		assert.equal(interimB?.speakerLabel, '远端-2')
+		assert.equal(interimB?.text, '第二人来接管。')
+		session.notifyTurnSignal?.({ type: 'turn_end', atMs: 4200 })
+		const turnB = events.filter((e) => e.type === 'final')[3]
+		assert.equal(turnB?.text, '第二人来接管。')
+		assert.equal(turnB?.speakerLabel, '远端-2')
+		assert.ok((turnB?.startMs ?? 0) >= 3200)
+
+		// 4. ATD turn_end + Nemotron speaker_change within 1.5s merge into a single cut
+		session.pushPcm('remote', speech, 5000)
+		ctrlWs.pushServerTranscription('final', '合并边界验证。')
+		session.notifyTurnSignal?.({ type: 'turn_end', atMs: 5000 })
+		session.forceSplit?.({
+			reason: 'speaker_change',
+			atMs: 5150,
+			fromSpeakerLabel: '远端-2',
+			nextSpeakerLabel: '远端-3',
+		})
+		session.pushPcm('remote', silence, 5800)
+		assert.equal(events.filter((e) => e.type === 'final').length, 5)
+		assert.equal(events.filter((e) => e.type === 'final')[4]?.speakerLabel, '远端-2')
+
+		// 5. Slow STT lag updates calibrated timestamps closer to speech onset than arrival clock
+		session.pushPcm('remote', speech, 6000)
+		session.pushPcm('remote', speech, 7200)
+		ctrlWs.pushServerTranscription('final', '滞后校准验证。')
+		session.pushPcm('remote', silence, 7300)
+		session.notifyTurnSignal?.({ type: 'turn_end', atMs: 7400 })
+		const laggedTurn = events.filter((e) => e.type === 'final')[5]
+		assert.equal(laggedTurn?.text, '滞后校准验证。')
+		assert.ok((laggedTurn?.startMs ?? 9999) < 6200)
+
+		// 6. Empty buffer speaker_change & multi-sentence interior boundary pick & rapid A->B->C switch
+		session.forceSplit?.({
+			reason: 'speaker_change',
+			atMs: 7500,
+			fromSpeakerLabel: '远端-3',
+			nextSpeakerLabel: '远端-4',
+		})
+		session.pushPcm('remote', silence, 8500)
+		session.pushPcm('remote', speech, 9000)
+		session.notifyTurnSignal?.({ type: 'turn_start', atMs: 9000 })
+		ctrlWs.pushServerTranscription('final', '第三人首句。第三人第二句？')
+		session.pushPcm('remote', speech, 10500)
+		ctrlWs.pushServerTranscription('final', '第四人抢话。”')
+		session.forceSplit?.({
+			reason: 'speaker_change',
+			atMs: 9600,
+			fromSpeakerLabel: '远端-4',
+			nextSpeakerLabel: '远端-5',
+		})
+		// Rapid switch before silence drain completes preserves 远端-5 attribution cleanly
+		session.forceSplit?.({
+			reason: 'speaker_change',
+			atMs: 10600,
+			fromSpeakerLabel: '远端-5',
+			nextSpeakerLabel: '远端-6',
+		})
+		session.pushPcm('remote', silence, 11800)
+		const turn4 = events.filter((e) => e.type === 'final')[6]
+		assert.equal(turn4?.text, '第三人首句。第三人第二句？')
+		assert.equal(turn4?.speakerLabel, '远端-4')
+		const turn5 = events.filter((e) => e.type === 'final')[7]
+		assert.equal(turn5?.text, '第四人抢话。”')
+		assert.equal(turn5?.speakerLabel, '远端-5')
+
+		// 7. Timed-out turn_end during active speech cancels false cut when unpunctuated; speaker_change committed_only flush
+		session.pushPcm('remote', speech, 12000)
+		session.notifyTurnSignal?.({ type: 'turn_start', atMs: 12000 })
+		ctrlWs.pushServerTranscription('final', '未完待续的话没有标点')
+		session.notifyTurnSignal?.({ type: 'turn_end', atMs: 12100 })
+		session.pushPcm('remote', speech, 13700)
+		// Still active after drainMaxMs -> only committedText flushes on later speaker_change committed_only
+		session.forceSplit?.({
+			reason: 'speaker_change',
+			atMs: 13700,
+			fromSpeakerLabel: '远端-6',
+			nextSpeakerLabel: '远端-7',
+		})
+		session.pushPcm('remote', silence, 15000)
+		const turn6 = events.filter((e) => e.type === 'final')[8]
+		assert.equal(turn6?.text, '未完待续的话没有标点')
+		assert.equal(turn6?.speakerLabel, '远端-6')
+
+		await session.close()
 	})
 
 	it('streams MAI-Transcribe-2 via Larky Gateway api-key, supports forceSplit, and calibrates via MAI-Transcribe-2.5', async () => {
@@ -990,8 +1158,9 @@ describe('STT and LLM Providers', () => {
 			)
 			assert.equal(events[events.length - 1]?.hypothesisText, '')
 
-			// Speaker switch forceSplit graduates confirmed text under old speaker and switches label
-			session.forceSplit?.({ reason: 'speaker_change', nextSpeakerLabel: '远端-2' })
+			// Speaker switch forceSplit drains confirmed text under old speaker and switches label
+			session.forceSplit?.({ reason: 'speaker_change', atMs: 100, nextSpeakerLabel: '远端-2' })
+			session.pushPcm('remote', new Int16Array(1600).fill(0), 1100)
 			activeWs.emit(
 				'message',
 				Buffer.from(

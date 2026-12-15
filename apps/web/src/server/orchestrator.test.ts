@@ -1438,7 +1438,12 @@ describe('MeetingOrchestrator', () => {
 		try {
 			vault = new WorkspaceVault(dir)
 			const events: LiveWsEvent[] = []
-			const forceSplits: Array<{ reason: string; nextSpeakerLabel?: string }> = []
+			const forceSplits: Array<{
+				reason: string
+				atMs?: number
+				fromSpeakerLabel?: string
+				nextSpeakerLabel?: string
+			}> = []
 			const diarPcmOffsets: number[] = []
 			let emitDiar!: (ev: DiarizationEvent) => void
 			let emitRemoteStt!: (ev: {
@@ -1545,7 +1550,7 @@ describe('MeetingOrchestrator', () => {
 				'远端-1 (刘伟)',
 			)
 
-			// 2. Speaker change triggers immediate forceSplit on remote STT
+			// 2. Speaker change forwards timestamp & speaker labels to remote STT
 			emitDiar({
 				type: 'speaker_change',
 				atMs: 1200,
@@ -1553,13 +1558,15 @@ describe('MeetingOrchestrator', () => {
 				toSpeaker: '远端-3',
 			})
 			assert.equal(forceSplits.length, 1)
+			assert.equal(forceSplits[0]?.atMs, 1200)
+			assert.equal(forceSplits[0]?.fromSpeakerLabel, '远端-1')
 			assert.equal(forceSplits[0]?.nextSpeakerLabel, '远端-3')
 
-			// 3. Final turns align against diarSegments and stamp overlap
+			// 3. Drained final turn explicitly stamped with 远端-1 & overlap aligns cleanly even after active speaker moved
 			emitRemoteStt({
 				type: 'final',
 				track: 'remote',
-				speakerLabel: '远端',
+				speakerLabel: '远端-1',
 				text: '第一段发言',
 				startMs: 100,
 				endMs: 1100,

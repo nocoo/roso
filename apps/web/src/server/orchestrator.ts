@@ -2322,6 +2322,8 @@ export class MeetingOrchestrator {
 		if (ev.type === 'speaker_active') {
 			session.activeDiarizedSpeaker = ev.globalSpeaker
 			session.hasLiveDiarization = true
+			const targetStt = session.diarTrack === 'remote' ? session.remoteStt : session.micStt
+			targetStt?.setSpeakerLabel?.(ev.globalSpeaker)
 			return
 		}
 
@@ -2356,6 +2358,8 @@ export class MeetingOrchestrator {
 			const targetStt = session.diarTrack === 'remote' ? session.remoteStt : session.micStt
 			targetStt?.forceSplit?.({
 				reason: 'speaker_change',
+				atMs: ev.atMs,
+				fromSpeakerLabel: ev.fromSpeaker,
 				nextSpeakerLabel: ev.toSpeaker,
 			})
 			this.emitTelemetry({
@@ -2608,6 +2612,15 @@ export class MeetingOrchestrator {
 		const endMs = Math.max(startMs + 200, ev.endMs)
 		const existingMeeting = this.vault.getMeeting(session.meetingId)
 		const currentEntities = existingMeeting?.workspace.entities ?? []
+		const isSpecificDiarSpeaker = Boolean(
+			ev.speakerLabel &&
+				ev.speakerLabel !== '远端' &&
+				ev.speakerLabel !== '我' &&
+				ev.speakerLabel !== '参会者',
+		)
+		const diarFallbackSpeaker = isSpecificDiarSpeaker
+			? ev.speakerLabel
+			: session.activeDiarizedSpeaker || ev.speakerLabel
 		const recentRemoteTurns =
 			session.mode === 'dual' && ev.track === 'mic' && existingMeeting
 				? existingMeeting.turns.filter((t) => t.track === 'remote' && t.final).slice(-6)
@@ -2630,10 +2643,8 @@ export class MeetingOrchestrator {
 				return
 			}
 			const baseSpeaker =
-				ev.track === session.diarTrack &&
-				session.hasLiveDiarization &&
-				session.activeDiarizedSpeaker
-					? session.activeDiarizedSpeaker
+				ev.track === session.diarTrack && session.hasLiveDiarization
+					? diarFallbackSpeaker
 					: ev.speakerLabel
 			session.lastRawSpeakerByTrack[ev.track] = baseSpeaker
 			const speaker = this.resolveEffectiveSpeaker(session, baseSpeaker, currentEntities)
@@ -2666,7 +2677,7 @@ export class MeetingOrchestrator {
 			const matched = resolveDiarizedSpeaker(
 				{ startMs, endMs },
 				session.diarSegments,
-				session.activeDiarizedSpeaker || ev.speakerLabel,
+				diarFallbackSpeaker,
 			)
 			resolvedSpeaker = matched.speaker
 			overlap = matched.overlap

@@ -207,11 +207,18 @@ export interface SttTranscriptEvent {
 	message?: string
 }
 
+export interface SttSpeakerSplitOptions {
+	reason: 'speaker_change'
+	atMs?: number
+	fromSpeakerLabel?: string
+	nextSpeakerLabel?: string
+}
+
 export interface SttStreamSession {
 	pushPcm(track: AudioTrack, pcm16: Int16Array, timestampMs: number): void
 	commit(): void
 	notifyTurnSignal?(signal: SttTurnSignal): void
-	forceSplit?(options: { reason: 'speaker_change'; nextSpeakerLabel?: string }): void
+	forceSplit?(options: SttSpeakerSplitOptions): void
 	setSpeakerLabel?(label: string): void
 	close(): Promise<void>
 }
@@ -323,14 +330,8 @@ export function weightedTranscriptLength(text: string): number {
 	return score
 }
 
-export function splitAtSentenceBoundary(
-	text: string,
-): { head: string; tail: string; sentenceCount: number } | null {
-	const cleaned = normalizeCjkSpacing(text).trim()
-	if (!cleaned) return null
-
-	let lastBoundary = -1
-	let sentenceCount = 0
+function findSentenceBoundaryEnds(cleaned: string): number[] {
+	const boundaries: number[] = []
 	let i = 0
 	while (i < cleaned.length) {
 		const ch = cleaned[i] ?? ''
@@ -350,8 +351,7 @@ export function splitAtSentenceBoundary(
 		}
 
 		if (isCjkTerm) {
-			sentenceCount += 1
-			lastBoundary = end
+			boundaries.push(end)
 			i = end
 			continue
 		}
@@ -361,16 +361,48 @@ export function splitAtSentenceBoundary(
 		const before = cleaned.slice(0, i)
 		const isEllipsis = end - i >= 2 && cleaned.slice(i, i + 2) === '..'
 		if (atEndOrSpace && (ch !== '.' || isEllipsis || !ABBREV_BEFORE_DOT_RE.test(before))) {
-			sentenceCount += 1
-			lastBoundary = end
+			boundaries.push(end)
 		}
 		i = end
 	}
+	return boundaries
+}
 
+export function splitAtSentenceBoundary(
+	text: string,
+): { head: string; tail: string; sentenceCount: number } | null {
+	const cleaned = normalizeCjkSpacing(text).trim()
+	if (!cleaned) return null
+
+	const boundaries = findSentenceBoundaryEnds(cleaned)
+	const lastBoundary = boundaries[boundaries.length - 1] ?? -1
 	if (lastBoundary <= 0) return null
 	const head = cleaned.slice(0, lastBoundary).trim()
 	const tail = cleaned.slice(lastBoundary).trim()
-	return head ? { head, tail, sentenceCount } : null
+	return head ? { head, tail, sentenceCount: boundaries.length } : null
+}
+
+function splitAtSentenceBoundaryNearOffset(
+	text: string,
+	targetOffset: number,
+): { head: string; tail: string } | null {
+	const cleaned = normalizeCjkSpacing(text).trim()
+	if (!cleaned) return null
+	const interior = findSentenceBoundaryEnds(cleaned).filter((idx) => idx < cleaned.length)
+	if (interior.length === 0) return null
+	let bestIdx = interior[0] ?? 0
+	let bestDist = Math.abs(bestIdx - targetOffset)
+	for (let k = 1; k < interior.length; k += 1) {
+		const idx = interior[k] ?? 0
+		const dist = Math.abs(idx - targetOffset)
+		if (dist < bestDist) {
+			bestDist = dist
+			bestIdx = idx
+		}
+	}
+	const head = cleaned.slice(0, bestIdx).trim()
+	const tail = cleaned.slice(bestIdx).trim()
+	return head && tail ? { head, tail } : null
 }
 
 export function endsWithSentenceBoundary(text: string): boolean {
@@ -649,17 +681,45 @@ interface LiveParagraphTrackerOptions {
 	maxParagraphMs: number
 	amplitudeThreshold: number
 	flushGraceMs: number
+	drainMinMs?: number
+	drainMaxMs?: number
+	drainQuietMs?: number
+	initialSttLagMs?: number
 	sendExplicitCommit: () => void
 	onParagraphCleared?: () => void
 }
 
+interface PendingCut {
+	kind: 'turn_end' | 'speaker_change'
+	cutAtMs: number
+	armedAtAudioMs: number
+	fromSpeakerLabel?: string
+	nextSpeakerLabel?: string
+	lastTextActivityAudioMs: number
+}
+
+interface GraduationMeta {
+	speakerOverride?: string
+	maxEndMs?: number
+	nextSpeakerLabel?: string
+	nextMinStartMs?: number
+}
+
 function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
+	const drainMinMs = Math.max(0, opts.drainMinMs ?? 350)
+	const drainMaxMs = Math.max(drainMinMs, opts.drainMaxMs ?? 1600)
+	const drainQuietMs = Math.max(0, opts.drainQuietMs ?? 450)
+	let estimatedSttLagMs = Math.max(250, Math.min(2600, opts.initialSttLagMs ?? 900))
 	let lastStartMs = 0
 	let paragraphStartMs: number | null = null
 	let speechStartMs: number | null = null
+	let utteranceSpeechOnsetMs = 0
+	let awaitingFirstTextForOnset = false
 	let lastSpeechEndMs = 0
 	let latestTimestampMs = 0
+	let lastTextUpdateAudioMs = 0
 	let committedText = ''
+	const committedSpans: Array<{ chars: number; estAudioMs: number }> = []
 	let hypothesisText = ''
 	let graduatedPrefix = ''
 	const recentEmittedTurns: string[] = []
@@ -672,6 +732,7 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 	let speechMsInParagraph = 0
 	let silentMsSinceSpeech = 0
 	let pendingCommitFlush = false
+	let pendingCut: PendingCut | null = null
 	let flushTimer: ReturnType<typeof setTimeout> | null = null
 	let closed = false
 	let speakerLabel = opts.track === 'mic' ? '我' : '远端'
@@ -681,6 +742,56 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		periodCandidateHead = ''
 		periodFirstSeenAtMs = null
 		periodLastExtendedAtMs = 0
+	}
+
+	const recordTextArrival = (addedChars: number, isCommitted: boolean) => {
+		lastTextUpdateAudioMs = latestTimestampMs
+		if (pendingCut) {
+			pendingCut.lastTextActivityAudioMs = latestTimestampMs
+		}
+		if (awaitingFirstTextForOnset) {
+			const obs = latestTimestampMs - utteranceSpeechOnsetMs
+			if (obs >= 200 && obs <= 3500) {
+				estimatedSttLagMs = Math.max(
+					250,
+					Math.min(2600, Math.round(estimatedSttLagMs * 0.7 + obs * 0.3)),
+				)
+			}
+			awaitingFirstTextForOnset = false
+		}
+		const estAudioMs = Math.max(
+			lastStartMs,
+			Math.min(latestTimestampMs, Math.round(latestTimestampMs - estimatedSttLagMs)),
+		)
+		if (paragraphStartMs === null) {
+			paragraphStartMs =
+				speechStartMs !== null && speechStartMs <= latestTimestampMs ? speechStartMs : estAudioMs
+		}
+		if (isCommitted && addedChars > 0) {
+			committedSpans.push({ chars: addedChars, estAudioMs })
+		}
+	}
+
+	const consumeCommittedSpans = (
+		charCount: number,
+	): { minMs: number | null; maxMs: number | null } => {
+		let remaining = Math.max(0, charCount)
+		let minMs: number | null = null
+		let maxMs: number | null = null
+		while (remaining > 0 && committedSpans.length > 0) {
+			const headSpan = committedSpans[0]
+			if (!headSpan) break
+			minMs = minMs === null ? headSpan.estAudioMs : Math.min(minMs, headSpan.estAudioMs)
+			maxMs = maxMs === null ? headSpan.estAudioMs : Math.max(maxMs, headSpan.estAudioMs)
+			if (headSpan.chars <= remaining) {
+				remaining -= headSpan.chars
+				committedSpans.shift()
+			} else {
+				headSpan.chars -= remaining
+				remaining = 0
+			}
+		}
+		return { minMs, maxMs }
 	}
 
 	const emitInterim = () => {
@@ -722,20 +833,56 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		remainingHypothesis: string,
 		consumedHypothesisText = '',
 		notifyCleared = true,
+		meta?: GraduationMeta,
 	) => {
 		const cleanHead = stripAgainstRecentEmitted(normalizeCjkSpacing(head).trim(), 5)
-		const startMs = paragraphStartMs ?? speechStartMs ?? lastStartMs
-		const rawEndMs = Math.max(startMs, lastSpeechEndMs > 0 ? lastSpeechEndMs : latestTimestampMs)
+		const hasRemainder = Boolean(remainingCommitted || remainingHypothesis)
+		const consumedSpanChars = remainingCommitted
+			? Math.max(0, committedText.length - remainingCommitted.length)
+			: committedText.length
+		const spanBounds = consumeCommittedSpans(consumedSpanChars)
+		if (!remainingCommitted) {
+			committedSpans.length = 0
+		}
+
+		let startMs =
+			spanBounds.minMs !== null
+				? Math.min(paragraphStartMs ?? spanBounds.minMs, spanBounds.minMs)
+				: (paragraphStartMs ?? speechStartMs ?? lastStartMs)
+		if (lastStartMs > 0 && startMs < lastStartMs) {
+			startMs = lastStartMs
+		}
+
+		const fallbackRawEnd = Math.max(
+			startMs,
+			lastSpeechEndMs > 0 ? lastSpeechEndMs : latestTimestampMs,
+		)
 		const totalLen =
 			Math.max(1, head.trim().length) + remainingCommitted.length + remainingHypothesis.length
-		const hasRemainder = Boolean(remainingCommitted || remainingHypothesis)
-		const endMs = hasRemainder
-			? Math.max(
-					startMs,
-					Math.round(startMs + (rawEndMs - startMs) * (head.trim().length / Math.max(1, totalLen))),
-				)
-			: rawEndMs
+		let endMs: number
+		if (hasRemainder) {
+			endMs =
+				spanBounds.maxMs !== null
+					? Math.max(startMs, spanBounds.maxMs)
+					: Math.max(
+							startMs,
+							Math.round(
+								startMs + (fallbackRawEnd - startMs) * (head.trim().length / Math.max(1, totalLen)),
+							),
+						)
+		} else {
+			endMs =
+				spanBounds.maxMs !== null
+					? Math.max(startMs, spanBounds.maxMs, lastSpeechEndMs)
+					: fallbackRawEnd
+		}
 
+		if (meta?.maxEndMs !== undefined) {
+			endMs = Math.min(endMs, Math.max(lastStartMs, meta.maxEndMs))
+			startMs = Math.min(startMs, endMs)
+		}
+
+		const emitSpeaker = meta?.speakerOverride?.trim() || speakerLabel
 		committedText = remainingCommitted
 		hypothesisText = remainingHypothesis
 		lastInterimSignature = ''
@@ -745,30 +892,45 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 			graduatedPrefix = joinTranscriptSegment(graduatedPrefix, cleanConsumedHyp).slice(-1600)
 		}
 
-		paragraphStartMs = hasRemainder ? endMs : null
-		speechStartMs = hasRemainder ? endMs : null
-		if (!hasRemainder) {
-			lastSpeechEndMs = 0
-			hasSpeechInParagraph = false
-			speechMsInParagraph = 0
-			silentMsSinceSpeech = 0
-		} else {
-			speechMsInParagraph = Math.max(0, rawEndMs - endMs)
-			silentMsSinceSpeech = 0
+		if (meta?.nextSpeakerLabel?.trim()) {
+			speakerLabel = meta.nextSpeakerLabel.trim()
 		}
-
 		if (cleanHead) {
 			recentEmittedTurns.push(cleanHead)
 			if (recentEmittedTurns.length > 4) recentEmittedTurns.shift()
 			opts.onEvent({
 				type: 'final',
 				track: opts.track,
-				speakerLabel,
+				speakerLabel: emitSpeaker,
 				text: cleanHead,
 				startMs,
 				endMs,
 			})
 			lastStartMs = endMs
+		}
+		if (meta?.nextMinStartMs !== undefined) {
+			lastStartMs = Math.max(lastStartMs, meta.nextMinStartMs)
+		}
+
+		if (!hasRemainder) {
+			paragraphStartMs = null
+			speechStartMs = null
+			awaitingFirstTextForOnset = false
+			lastSpeechEndMs = 0
+			hasSpeechInParagraph = false
+			speechMsInParagraph = 0
+			silentMsSinceSpeech = 0
+		} else {
+			const nextStart = committedSpans[0]?.estAudioMs ?? endMs
+			const boundedStart =
+				meta?.nextMinStartMs !== undefined ? Math.max(nextStart, meta.nextMinStartMs) : nextStart
+			paragraphStartMs = boundedStart
+			speechStartMs = boundedStart
+			speechMsInParagraph = Math.min(
+				Math.max(0, fallbackRawEnd - endMs),
+				Math.round(opts.maxParagraphMs * 0.35),
+			)
+			silentMsSinceSpeech = 0
 		}
 
 		if (hasRemainder) {
@@ -778,19 +940,19 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		}
 	}
 
-	const graduateApprovedHead = (targetHead: string) => {
+	const graduateApprovedHead = (targetHead: string, meta?: GraduationMeta) => {
 		const cleanTarget = normalizeCjkSpacing(targetHead).trim()
 		if (!cleanTarget) return
 		if (committedText && (committedText === cleanTarget || committedText.startsWith(cleanTarget))) {
 			const remCommitted = committedText.slice(cleanTarget.length).trim()
-			emitGraduatedChunk(cleanTarget, remCommitted, hypothesisText, '')
+			emitGraduatedChunk(cleanTarget, remCommitted, hypothesisText, '', true, meta)
 			return
 		}
 		const hypConsumed = committedText
 			? stripGraduatedPrefix(committedText, cleanTarget)
 			: cleanTarget
 		const remHyp = hypConsumed ? stripGraduatedPrefix(hypConsumed, hypothesisText) : hypothesisText
-		emitGraduatedChunk(cleanTarget, '', remHyp, hypConsumed)
+		emitGraduatedChunk(cleanTarget, '', remHyp, hypConsumed, true, meta)
 	}
 
 	const findPeriodCandidate = (): {
@@ -801,6 +963,145 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		const combined = joinTranscriptSegment(committedText, hypothesisText)
 		if (!combined) return null
 		return splitAtSentenceBoundary(combined)
+	}
+
+	const findCutSplitCandidate = (cutAtMs: number): { head: string; tail: string } | null => {
+		const combined = joinTranscriptSegment(committedText, hypothesisText).trim()
+		if (!combined) return null
+		let offset = 0
+		let crossedOffset: number | null = null
+		for (const span of committedSpans) {
+			if (span.estAudioMs > cutAtMs) {
+				crossedOffset = offset
+				break
+			}
+			offset += span.chars
+		}
+		if (crossedOffset !== null && crossedOffset > 0) {
+			const near = splitAtSentenceBoundaryNearOffset(combined, crossedOffset)
+			if (near) return near
+		}
+		const candidate = splitAtSentenceBoundary(combined)
+		if (candidate && candidate.tail.length > 0) {
+			return { head: candidate.head, tail: candidate.tail }
+		}
+		return null
+	}
+
+	const executeCutAtBoundary = (
+		cut: PendingCut,
+		mode: 'full' | 'head' | 'committed_only',
+		splitHead?: string,
+	) => {
+		const meta: GraduationMeta =
+			cut.kind === 'speaker_change'
+				? {
+						speakerOverride: cut.fromSpeakerLabel || speakerLabel,
+						maxEndMs: cut.cutAtMs,
+						nextSpeakerLabel: cut.nextSpeakerLabel,
+						nextMinStartMs: cut.cutAtMs,
+					}
+				: {
+						maxEndMs: cut.cutAtMs,
+					}
+		if (mode === 'head' && splitHead) {
+			graduateApprovedHead(splitHead, meta)
+			return
+		}
+		if (mode === 'full') {
+			const buffered = joinTranscriptSegment(committedText, hypothesisText).trim()
+			if (buffered) {
+				emitGraduatedChunk(buffered, '', '', hypothesisText, true, meta)
+				return
+			}
+			if (cut.kind === 'speaker_change' && cut.nextSpeakerLabel?.trim()) {
+				speakerLabel = cut.nextSpeakerLabel.trim()
+				lastStartMs = Math.max(lastStartMs, cut.cutAtMs)
+			}
+			return
+		}
+		// committed_only: graduate confirmed words under previous speaker without emitting tiny 1-word scraps
+		if (committedText) {
+			emitGraduatedChunk(committedText, '', hypothesisText, '', true, meta)
+			return
+		}
+		if (
+			hypothesisText &&
+			(weightedTranscriptLength(hypothesisText) >= 10 || endsWithSentenceBoundary(hypothesisText))
+		) {
+			emitGraduatedChunk(hypothesisText, '', '', hypothesisText, true, meta)
+			return
+		}
+		if (cut.kind === 'speaker_change' && cut.nextSpeakerLabel?.trim()) {
+			speakerLabel = cut.nextSpeakerLabel.trim()
+			lastStartMs = Math.max(lastStartMs, cut.cutAtMs)
+			if (hypothesisText) emitInterim()
+		}
+	}
+
+	const evaluatePendingCut = (nowMs: number): boolean => {
+		if (!pendingCut) return false
+		const cut = pendingCut
+		const elapsedSinceArmed = Math.max(0, nowMs - cut.armedAtAudioMs)
+		const elapsedSinceCut = Math.max(0, nowMs - cut.cutAtMs)
+		const quietMs = Math.max(0, nowMs - cut.lastTextActivityAudioMs)
+		const lagTargetMs = Math.max(drainMinMs, Math.min(drainMaxMs, estimatedSttLagMs))
+		const caughtUp = elapsedSinceCut >= lagTargetMs
+		const timedOut = elapsedSinceArmed >= drainMaxMs
+		const settledQuiet = elapsedSinceCut >= drainMinMs && quietMs >= drainQuietMs
+		const buffered = joinTranscriptSegment(committedText, hypothesisText).trim()
+
+		if (!buffered) {
+			if (caughtUp || timedOut || settledQuiet) {
+				pendingCut = null
+				executeCutAtBoundary(cut, 'full')
+			}
+			return true
+		}
+
+		if (cut.kind === 'turn_end') {
+			if (endsWithSentenceBoundary(buffered)) {
+				pendingCut = null
+				executeCutAtBoundary(cut, 'full')
+				return true
+			}
+			if (settledQuiet && !atdSpeaking) {
+				pendingCut = null
+				executeCutAtBoundary(cut, 'full')
+				return true
+			}
+			if (timedOut) {
+				const candidate = findPeriodCandidate()
+				pendingCut = null
+				if (candidate && candidate.tail.length > 0) {
+					executeCutAtBoundary(cut, 'head', candidate.head)
+					return true
+				}
+				if (atdSpeaking) return false
+				executeCutAtBoundary(cut, 'full')
+				return true
+			}
+			return true
+		}
+
+		// speaker_change: wait until STT lag catches up or goes quiet so trailing A words stay with A
+		if (caughtUp || settledQuiet || timedOut) {
+			const cutSplit = findCutSplitCandidate(cut.cutAtMs)
+			if (cutSplit) {
+				pendingCut = null
+				executeCutAtBoundary(cut, 'head', cutSplit.head)
+				return true
+			}
+			if (endsWithSentenceBoundary(buffered)) {
+				pendingCut = null
+				executeCutAtBoundary(cut, 'full')
+				return true
+			}
+			pendingCut = null
+			executeCutAtBoundary(cut, 'committed_only')
+			return true
+		}
+		return true
 	}
 
 	const syncPeriodCandidate = (nowMs: number, eligible: boolean) => {
@@ -837,6 +1138,19 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 
 	const evaluateSegmentation = (nowMs: number) => {
 		if (closed || pendingCommitFlush) return
+
+		if (pendingCut) {
+			const handledOrHolding = evaluatePendingCut(nowMs)
+			if (handledOrHolding) {
+				// Still allow safety caps below if unpunctuated buffer grows unbounded while waiting
+				const bufLen = weightedTranscriptLength(
+					joinTranscriptSegment(committedText, hypothesisText),
+				)
+				if (bufLen < opts.hardParagraphChars && speechMsInParagraph < opts.maxParagraphMs) {
+					return
+				}
+			}
+		}
 
 		const buffered = joinTranscriptSegment(committedText, hypothesisText).trim()
 		if (!buffered) {
@@ -900,17 +1214,32 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 			flushTimer = null
 		}
 		pendingCommitFlush = false
+		const activePending = pendingCut
+		pendingCut = null
+		const pendingMeta: GraduationMeta | undefined =
+			activePending?.kind === 'speaker_change'
+				? {
+						speakerOverride: activePending.fromSpeakerLabel || speakerLabel,
+						nextSpeakerLabel: activePending.nextSpeakerLabel,
+						nextMinStartMs: activePending.cutAtMs,
+					}
+				: undefined
 		const finalText = joinTranscriptSegment(committedText, hypothesisText).trim()
 		if (finalText) {
-			emitGraduatedChunk(finalText, '', '', hypothesisText, notifyCleared)
+			emitGraduatedChunk(finalText, '', '', hypothesisText, notifyCleared, pendingMeta)
 			return
 		}
+		if (pendingMeta?.nextSpeakerLabel?.trim()) {
+			speakerLabel = pendingMeta.nextSpeakerLabel.trim()
+		}
 		committedText = ''
+		committedSpans.length = 0
 		hypothesisText = ''
 		lastInterimSignature = ''
 		resetCandidateTracking()
 		paragraphStartMs = null
 		speechStartMs = null
+		awaitingFirstTextForOnset = false
 		lastSpeechEndMs = 0
 		hasSpeechInParagraph = false
 		speechMsInParagraph = 0
@@ -948,7 +1277,11 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 
 			if (maxAmp >= opts.amplitudeThreshold) {
 				const frameStartMs = Math.max(0, Math.round(timestampMs - chunkMs))
-				if (speechStartMs === null) speechStartMs = frameStartMs
+				if (speechStartMs === null) {
+					speechStartMs = frameStartMs
+					utteranceSpeechOnsetMs = frameStartMs
+					awaitingFirstTextForOnset = true
+				}
 				lastSpeechEndMs = Math.max(lastSpeechEndMs, timestampMs)
 				hasSpeechInParagraph = true
 				silentMsSinceSpeech = 0
@@ -957,7 +1290,7 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 				return
 			}
 
-			if (!hasSpeechInParagraph && !committedText && !hypothesisText) return
+			if (!hasSpeechInParagraph && !committedText && !hypothesisText && !pendingCut) return
 			silentMsSinceSpeech += chunkMs
 			speechMsInParagraph += chunkMs
 			evaluateSegmentation(timestampMs)
@@ -974,8 +1307,8 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 				: afterPrefix
 			const deduped = stripAgainstRecentEmitted(afterCommitted, 5)
 			if (deduped) {
-				if (paragraphStartMs === null) paragraphStartMs = speechStartMs ?? latestTimestampMs
 				hypothesisText = deduped
+				recordTextArrival(0, false)
 				emitInterim()
 				evaluateSegmentation(latestTimestampMs)
 			} else if (afterPrefix && committedText && hypothesisText) {
@@ -990,8 +1323,9 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 				: rawDelta
 			const deduped = stripAgainstRecentEmitted(afterPrefix, 5)
 			if (!deduped) return
-			if (paragraphStartMs === null) paragraphStartMs = speechStartMs ?? latestTimestampMs
+			const prevLen = committedText.length
 			committedText = joinTranscriptSegment(committedText, deduped)
+			recordTextArrival(Math.max(0, committedText.length - prevLen), true)
 			if (hypothesisText) {
 				hypothesisText = trimConsumedHypothesis(committedText, deduped, hypothesisText)
 			}
@@ -1005,8 +1339,9 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 			graduatedPrefix = ''
 			const deduped = stripAgainstRecentEmitted(afterPrefix, 5)
 			if (deduped) {
-				if (paragraphStartMs === null) paragraphStartMs = speechStartMs ?? latestTimestampMs
+				const prevLen = committedText.length
 				committedText = joinTranscriptSegment(committedText, deduped)
+				recordTextArrival(Math.max(0, committedText.length - prevLen), true)
 				hypothesisText = ''
 				if (pendingCommitFlush) {
 					flushAll(false)
@@ -1029,16 +1364,32 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 				flushTimer = null
 			}
 			pendingCommitFlush = false
+			const activePending = pendingCut
+			pendingCut = null
+			const pendingMeta: GraduationMeta | undefined =
+				activePending?.kind === 'speaker_change'
+					? {
+							speakerOverride: activePending.fromSpeakerLabel || speakerLabel,
+							maxEndMs: activePending.cutAtMs,
+							nextSpeakerLabel: activePending.nextSpeakerLabel,
+							nextMinStartMs: activePending.cutAtMs,
+						}
+					: undefined
 			if (deduped) {
-				emitGraduatedChunk(deduped, '', '', '', false)
+				emitGraduatedChunk(deduped, '', '', '', false, pendingMeta)
 				return
 			}
+			if (pendingMeta?.nextSpeakerLabel?.trim()) {
+				speakerLabel = pendingMeta.nextSpeakerLabel.trim()
+			}
 			committedText = ''
+			committedSpans.length = 0
 			hypothesisText = ''
 			lastInterimSignature = ''
 			resetCandidateTracking()
 			paragraphStartMs = null
 			speechStartMs = null
+			awaitingFirstTextForOnset = false
 			lastSpeechEndMs = 0
 			hasSpeechInParagraph = false
 			speechMsInParagraph = 0
@@ -1052,21 +1403,39 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 			pendingCommitFlush = true
 			opts.sendExplicitCommit()
 		},
-		forceSplit(splitOpts: { reason: 'speaker_change'; nextSpeakerLabel?: string }) {
-			if (committedText) {
-				emitGraduatedChunk(committedText, '', hypothesisText, '')
-			} else if (
-				hypothesisText &&
-				(weightedTranscriptLength(hypothesisText) >= 10 || endsWithSentenceBoundary(hypothesisText))
-			) {
-				emitGraduatedChunk(hypothesisText, '', '', hypothesisText)
+		forceSplit(splitOpts: SttSpeakerSplitOptions) {
+			if (closed) return
+			const cutAtMs = splitOpts.atMs ?? latestTimestampMs
+			latestTimestampMs = Math.max(latestTimestampMs, cutAtMs)
+			if (pendingCut?.kind === 'speaker_change') {
+				const prevCut = pendingCut
+				pendingCut = null
+				const prevSplit = findCutSplitCandidate(prevCut.cutAtMs)
+				executeCutAtBoundary(prevCut, prevSplit ? 'head' : 'committed_only', prevSplit?.head)
 			}
-			if (splitOpts.nextSpeakerLabel?.trim()) {
-				speakerLabel = splitOpts.nextSpeakerLabel.trim()
-				if (hypothesisText) emitInterim()
+			if (pendingCut?.kind === 'turn_end' && Math.abs(cutAtMs - pendingCut.cutAtMs) <= 1500) {
+				pendingCut = {
+					kind: 'speaker_change',
+					cutAtMs: Math.max(pendingCut.cutAtMs, cutAtMs),
+					armedAtAudioMs: pendingCut.armedAtAudioMs,
+					fromSpeakerLabel: splitOpts.fromSpeakerLabel?.trim() || speakerLabel,
+					nextSpeakerLabel: splitOpts.nextSpeakerLabel?.trim(),
+					lastTextActivityAudioMs: pendingCut.lastTextActivityAudioMs,
+				}
+			} else {
+				pendingCut = {
+					kind: 'speaker_change',
+					cutAtMs,
+					armedAtAudioMs: latestTimestampMs,
+					fromSpeakerLabel: splitOpts.fromSpeakerLabel?.trim() || speakerLabel,
+					nextSpeakerLabel: splitOpts.nextSpeakerLabel?.trim(),
+					lastTextActivityAudioMs: lastTextUpdateAudioMs,
+				}
 			}
+			evaluatePendingCut(latestTimestampMs)
 		},
 		setSpeakerLabel(label: string) {
+			if (pendingCut?.kind === 'speaker_change') return
 			const clean = label.trim()
 			if (!clean || clean === speakerLabel) return
 			speakerLabel = clean
@@ -1080,15 +1449,35 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 			latestTimestampMs = Math.max(latestTimestampMs, signal.atMs)
 			if (signal.type === 'turn_start' || signal.type === 'resumed') {
 				atdSpeaking = true
+				if (pendingCut?.kind === 'turn_end') {
+					const activeCut = pendingCut
+					const candidate = findPeriodCandidate()
+					pendingCut = null
+					if (candidate) {
+						graduateApprovedHead(candidate.head, { maxEndMs: activeCut.cutAtMs })
+					}
+				}
 				return
 			}
 			if (signal.type === 'turn_end') {
 				atdSpeaking = false
 				if (pendingCommitFlush) return
-				const buffered = joinTranscriptSegment(committedText, hypothesisText).trim()
-				if (buffered) {
-					emitGraduatedChunk(buffered, '', '', hypothesisText)
+				if (!committedText && !hypothesisText) return
+				if (
+					pendingCut?.kind === 'speaker_change' &&
+					Math.abs(signal.atMs - pendingCut.cutAtMs) <= 1500
+				) {
+					pendingCut.cutAtMs = Math.min(pendingCut.cutAtMs, signal.atMs)
+					evaluatePendingCut(latestTimestampMs)
+					return
 				}
+				pendingCut = {
+					kind: 'turn_end',
+					cutAtMs: signal.atMs,
+					armedAtAudioMs: latestTimestampMs,
+					lastTextActivityAudioMs: lastTextUpdateAudioMs,
+				}
+				evaluatePendingCut(latestTimestampMs)
 			}
 		},
 		flushOnDisconnect() {
@@ -1118,6 +1507,10 @@ export interface GeminiSttOptions {
 	maxParagraphMs?: number
 	amplitudeThreshold?: number
 	flushGraceMs?: number
+	drainMinMs?: number
+	drainMaxMs?: number
+	drainQuietMs?: number
+	initialSttLagMs?: number
 	diarizationMaxMs?: number
 	createWebSocket?: (url: string) => WebSocket
 	fetchImpl?: typeof globalThis.fetch
@@ -1144,6 +1537,10 @@ export class GeminiSttProvider implements SttProvider {
 	private readonly maxParagraphMs: number
 	private readonly amplitudeThreshold: number
 	private readonly flushGraceMs: number
+	private readonly drainMinMs: number
+	private readonly drainMaxMs: number
+	private readonly drainQuietMs: number
+	private readonly initialSttLagMs: number
 	private readonly diarizationMaxMs: number
 	private readonly createWs: (url: string) => WebSocket
 	private readonly fetchFn: typeof globalThis.fetch
@@ -1161,6 +1558,10 @@ export class GeminiSttProvider implements SttProvider {
 		this.maxParagraphMs = options.maxParagraphMs ?? 55_000
 		this.amplitudeThreshold = options.amplitudeThreshold ?? 380
 		this.flushGraceMs = options.flushGraceMs ?? 250
+		this.drainMinMs = options.drainMinMs ?? 350
+		this.drainMaxMs = options.drainMaxMs ?? 1600
+		this.drainQuietMs = options.drainQuietMs ?? 450
+		this.initialSttLagMs = options.initialSttLagMs ?? 900
 		this.diarizationMaxMs = options.diarizationMaxMs ?? GEMINI_BATCH_DIARIZATION_MAX_MS
 		this.createWs =
 			options.createWebSocket ?? ((url) => new WebSocket(url, { handshakeTimeout: 15_000 }))
@@ -1209,6 +1610,10 @@ export class GeminiSttProvider implements SttProvider {
 			maxParagraphMs: this.maxParagraphMs,
 			amplitudeThreshold: this.amplitudeThreshold,
 			flushGraceMs: this.flushGraceMs,
+			drainMinMs: this.drainMinMs,
+			drainMaxMs: this.drainMaxMs,
+			drainQuietMs: this.drainQuietMs,
+			initialSttLagMs: this.initialSttLagMs,
 			sendExplicitCommit: () => {
 				if (ws.readyState === WebSocket.OPEN) {
 					ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))
@@ -1524,6 +1929,10 @@ export interface LarkyMaiOptions {
 	maxParagraphMs?: number
 	amplitudeThreshold?: number
 	flushGraceMs?: number
+	drainMinMs?: number
+	drainMaxMs?: number
+	drainQuietMs?: number
+	initialSttLagMs?: number
 	createWebSocket?: (url: string, headers: Record<string, string>) => WebSocket
 	fetchImpl?: typeof globalThis.fetch
 }
@@ -1549,6 +1958,10 @@ export class LarkyMaiSttProvider implements SttProvider {
 	private readonly maxParagraphMs: number
 	private readonly amplitudeThreshold: number
 	private readonly flushGraceMs: number
+	private readonly drainMinMs: number
+	private readonly drainMaxMs: number
+	private readonly drainQuietMs: number
+	private readonly initialSttLagMs: number
 	private readonly createWs: (url: string, headers: Record<string, string>) => WebSocket
 	private readonly fetchFn: typeof globalThis.fetch
 
@@ -1566,6 +1979,10 @@ export class LarkyMaiSttProvider implements SttProvider {
 		this.maxParagraphMs = options.maxParagraphMs ?? 55_000
 		this.amplitudeThreshold = options.amplitudeThreshold ?? 380
 		this.flushGraceMs = options.flushGraceMs ?? 250
+		this.drainMinMs = options.drainMinMs ?? 350
+		this.drainMaxMs = options.drainMaxMs ?? 1600
+		this.drainQuietMs = options.drainQuietMs ?? 450
+		this.initialSttLagMs = options.initialSttLagMs ?? 900
 		this.createWs =
 			options.createWebSocket ??
 			((url, headers) => new WebSocket(url, { headers, handshakeTimeout: 15_000 }))
@@ -1613,6 +2030,10 @@ export class LarkyMaiSttProvider implements SttProvider {
 			maxParagraphMs: this.maxParagraphMs,
 			amplitudeThreshold: this.amplitudeThreshold,
 			flushGraceMs: this.flushGraceMs,
+			drainMinMs: this.drainMinMs,
+			drainMaxMs: this.drainMaxMs,
+			drainQuietMs: this.drainQuietMs,
+			initialSttLagMs: this.initialSttLagMs,
 			sendExplicitCommit: () => {
 				if (ws.readyState === WebSocket.OPEN) {
 					hasUncommittedAudio = false
