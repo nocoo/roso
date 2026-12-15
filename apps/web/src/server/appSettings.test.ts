@@ -17,7 +17,12 @@ import {
 describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 	it('computes clean defaults for empty env and ROSO_AI_MOCK=1', () => {
 		const def = defaultAppSettings({})
-		assert.deepEqual(def.enabledPlugins, ['pptx-deck', 'pdf-report', 'weekly-report'])
+		assert.deepEqual(def.enabledPlugins, [
+			'pptx-deck',
+			'pdf-report',
+			'transcript-export',
+			'weekly-report',
+		])
 		assert.equal(def.stt.provider, 'gemini')
 		assert.equal(def.stt.baseUrl, 'https://generativelanguage.googleapis.com/v1beta')
 		assert.equal(def.stt.streamingModel, 'gemini-transcribe-live-1')
@@ -536,7 +541,7 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 		}
 	})
 
-	it('auto-enables pdf-report for legacy default plugins while preserving custom plugin selections', () => {
+	it('auto-enables pdf-report and transcript-export for legacy default plugins while preserving custom plugin selections', () => {
 		const dir = mkdtempSync(join(tmpdir(), 'roso-plugin-upgrade-'))
 		try {
 			const legacyDb = join(dir, 'legacy.sqlite')
@@ -545,8 +550,27 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			store1.close()
 
 			const upgraded = new AppSettingsStore(legacyDb, {}, null, null)
-			assert.deepEqual(upgraded.get().enabledPlugins, ['pptx-deck', 'pdf-report', 'weekly-report'])
+			assert.deepEqual(upgraded.get().enabledPlugins, [
+				'pptx-deck',
+				'pdf-report',
+				'transcript-export',
+				'weekly-report',
+			])
 			upgraded.close()
+
+			const prevDefaultDb = join(dir, 'prev3.sqlite')
+			const storePrev = new AppSettingsStore(prevDefaultDb, {}, null, null)
+			storePrev.update({ enabledPlugins: ['pptx-deck', 'pdf-report', 'weekly-report'] })
+			storePrev.close()
+
+			const upgradedFromPrev3 = new AppSettingsStore(prevDefaultDb, {}, null, null)
+			assert.deepEqual(upgradedFromPrev3.get().enabledPlugins, [
+				'pptx-deck',
+				'pdf-report',
+				'transcript-export',
+				'weekly-report',
+			])
+			upgradedFromPrev3.close()
 
 			const customDb = join(dir, 'custom.sqlite')
 			const store2 = new AppSettingsStore(customDb, {}, null, null)

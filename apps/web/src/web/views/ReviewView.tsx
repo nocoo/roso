@@ -40,6 +40,7 @@ import {
 	Plus,
 	Presentation,
 	RefreshCw,
+	ScrollText,
 	Search,
 	Share2,
 	Sparkles,
@@ -505,6 +506,10 @@ export function ReviewView({
 								<DropdownMenuItem onSelect={() => setRunningPlugin('pdf-report')}>
 									<FileText className="size-basalt-icon-lg shrink-0 text-rose-500" />
 									{t('PDF 会议报告', 'PDF Report')}
+								</DropdownMenuItem>
+								<DropdownMenuItem onSelect={() => setRunningPlugin('transcript-export')}>
+									<ScrollText className="size-basalt-icon-lg shrink-0 text-emerald-600" />
+									{t('整理并导出逐字稿', 'Polish & Export Transcript')}
 								</DropdownMenuItem>
 								<DropdownMenuItem onSelect={() => setRunningPlugin('weekly-report')}>
 									<Mail className="size-basalt-icon-lg shrink-0 text-indigo-500" />
@@ -1017,6 +1022,27 @@ export function ReviewView({
 
 									<button
 										type="button"
+										className="roso-deliverable-card is-emerald basalt-focus"
+										onClick={() => setRunningPlugin('transcript-export')}
+									>
+										<span className="roso-deliverable-icon" aria-hidden="true">
+											<ScrollText />
+										</span>
+										<span className="flex min-w-0 flex-1 flex-col gap-basalt-space-xs">
+											<span className="block text-basalt-md font-semibold leading-snug text-basalt-foreground">
+												{t('逐字稿整理导出', 'Polished Transcript')}
+											</span>
+											<span className="block truncate text-basalt-sm leading-snug text-basalt-muted-foreground">
+												{t(
+													'去口癖顺句并导出 PDF / 单页 HTML / Markdown',
+													'Clean & export transcript to PDF, HTML or MD',
+												)}
+											</span>
+										</span>
+									</button>
+
+									<button
+										type="button"
 										className="roso-deliverable-card is-indigo basalt-focus"
 										onClick={() => setRunningPlugin('weekly-report')}
 									>
@@ -1059,9 +1085,11 @@ export function ReviewView({
 												? t('演示文稿 (PPTX)', 'Slide Deck (PPTX)')
 												: run.pluginId === 'pdf-report'
 													? t('PDF 会议报告', 'PDF Report')
-													: run.pluginId === 'weekly-report'
-														? t('跟进邮件', 'Follow-up Email')
-														: `${run.pluginId} · ${run.commandId}`
+													: run.pluginId === 'transcript-export'
+														? t('逐字稿整理导出', 'Transcript Export')
+														: run.pluginId === 'weekly-report'
+															? t('跟进邮件', 'Follow-up Email')
+															: `${run.pluginId} · ${run.commandId}`
 										}
 									>
 										<PluginResultsList results={run.results} notify={notify} onReveal={onReveal} />

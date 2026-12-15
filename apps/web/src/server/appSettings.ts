@@ -33,7 +33,7 @@ import {
 	DEFAULT_MAI_STREAMING_DEPLOYMENT,
 } from './providers.ts'
 
-const DEFAULT_ENABLED_PLUGINS = ['pptx-deck', 'pdf-report', 'weekly-report']
+const DEFAULT_ENABLED_PLUGINS = ['pptx-deck', 'pdf-report', 'transcript-export', 'weekly-report']
 const DEFAULT_GEMINI_BASE_URL = DEFAULT_GEMINI_API_BASE_URL
 const LEGACY_GEMINI_STREAMING_MODELS = new Set(['gemini-3.5-transcribe-live'])
 const LEGACY_GEMINI_BATCH_MODELS = new Set(['gemini-3.5-transcribe'])
@@ -431,11 +431,18 @@ export class AppSettingsStore {
 				rawStreamingModel && LEGACY_GEMINI_STREAMING_MODELS.has(rawStreamingModel),
 			)
 			const upgradedBatch = Boolean(rawBatchModel && LEGACY_GEMINI_BATCH_MODELS.has(rawBatchModel))
-			const legacyDefaultPlugins =
+			const legacyTwoPlugins =
 				Array.isArray(saved.enabledPlugins) &&
 				saved.enabledPlugins.length === 2 &&
 				saved.enabledPlugins.includes('pptx-deck') &&
 				saved.enabledPlugins.includes('weekly-report')
+			const legacyThreePlugins =
+				Array.isArray(saved.enabledPlugins) &&
+				saved.enabledPlugins.length === 3 &&
+				saved.enabledPlugins.includes('pptx-deck') &&
+				saved.enabledPlugins.includes('pdf-report') &&
+				saved.enabledPlugins.includes('weekly-report')
+			const legacyDefaultPlugins = legacyTwoPlugins || legacyThreePlugins
 			this.current = {
 				...defaults,
 				...saved,

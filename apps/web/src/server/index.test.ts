@@ -348,6 +348,40 @@ describe('Daemon HTTP & WS contract', () => {
 		const pdfBytes = Buffer.from(await pdfInlineRes.arrayBuffer())
 		assert.equal(pdfBytes.subarray(0, 8).toString('ascii'), '%PDF-1.4')
 
+		// 6a-2. Run transcript-export plugin (format: all) and verify HTML sandbox CSP + PDF + MD downloads
+		const txRunRes = await fetch(`${baseUrl}/api/plugins/transcript-export/run`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				commandId: 'export-transcript',
+				scope: 'meeting',
+				meetingIds: [created.id],
+				inputs: { format: 'all', polishMode: 'verbatim', includeTimestamps: true },
+			}),
+		})
+		assert.equal(txRunRes.status, 200)
+		const { run: txRun } = (await txRunRes.json()) as { run: PluginRunRecord }
+		assert.equal(txRun.status, 'succeeded')
+		const txHtmlFile = txRun.results.find((r) => r.kind === 'file' && r.fileName.endsWith('.html'))
+		const txMdFile = txRun.results.find((r) => r.kind === 'file' && r.fileName.endsWith('.md'))
+		assert.ok(txHtmlFile && txHtmlFile.kind === 'file')
+		assert.ok(txMdFile && txMdFile.kind === 'file')
+
+		const txHtmlInlineRes = await fetch(
+			`${baseUrl}/api/artifacts/download?path=${encodeURIComponent(txHtmlFile.artifactRelPath)}&inline=1`,
+		)
+		assert.equal(txHtmlInlineRes.status, 200)
+		assert.equal(txHtmlInlineRes.headers.get('content-type'), 'text/html; charset=utf-8')
+		assert.match(txHtmlInlineRes.headers.get('content-security-policy') ?? '', /^sandbox /)
+		const txHtmlBody = await txHtmlInlineRes.text()
+		assert.ok(txHtmlBody.startsWith('<!DOCTYPE html>'))
+
+		const txMdAttachRes = await fetch(
+			`${baseUrl}/api/artifacts/download?path=${encodeURIComponent(txMdFile.artifactRelPath)}`,
+		)
+		assert.equal(txMdAttachRes.status, 200)
+		assert.equal(txMdAttachRes.headers.get('content-type'), 'text/markdown; charset=utf-8')
+
 		// 6b. DELETE /api/meetings/:id (404 for unknown, 200 for completed meeting)
 		const deleteMissing = await fetch(`${baseUrl}/api/meetings/missing-id`, {
 			method: 'DELETE',

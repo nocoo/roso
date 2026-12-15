@@ -2463,7 +2463,7 @@ body::before {
 
 @media (min-width: 1024px) {
 	.roso-deliverable-grid {
-		grid-template-columns: repeat(3, minmax(0, 1fr));
+		grid-template-columns: repeat(2, minmax(0, 1fr));
 	}
 }
 
@@ -2503,6 +2503,11 @@ body::before {
 .roso-deliverable-card.is-indigo,
 .roso-file-icon.is-indigo {
 	--roso-deliv-accent: #6366f1;
+}
+
+.roso-deliverable-card.is-emerald,
+.roso-file-icon.is-emerald {
+	--roso-deliv-accent: #059669;
 }
 
 .roso-deliverable-icon,

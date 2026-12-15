@@ -1387,11 +1387,16 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				const ext = extname(fullPath)
 				const fileName = basename(fullPath)
 				const inline = url.searchParams.get('inline') === '1'
-				res.writeHead(200, {
+				const headers: Record<string, string | number> = {
 					'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
 					'Content-Length': statSync(fullPath).size,
 					'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${encodeURIComponent(fileName)}"`,
-				})
+				}
+				if (inline && ext.toLowerCase() === '.html') {
+					headers['Content-Security-Policy'] =
+						"sandbox allow-scripts allow-modals; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:"
+				}
+				res.writeHead(200, headers)
 				createReadStream(fullPath).pipe(res)
 				return
 			}

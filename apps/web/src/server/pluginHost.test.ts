@@ -155,6 +155,7 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 			const discovered = host.discover(vault)
 			assert.ok(discovered.some((p) => p.manifest.id === 'pptx-deck'))
 			assert.ok(discovered.some((p) => p.manifest.id === 'pdf-report'))
+			assert.ok(discovered.some((p) => p.manifest.id === 'transcript-export'))
 			assert.ok(discovered.some((p) => p.manifest.id === 'weekly-report'))
 			assert.ok(discovered.some((p) => p.manifest.id === 'unprivileged'))
 
@@ -332,6 +333,156 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 					.toString('latin1')
 					.startsWith('%PDF-1.4'),
 			)
+
+			// Seed transcript turns (consecutive same-speaker turns + second speaker + translation + XSS test)
+			const mTx = vault.createMeeting({ title: '逐字稿排版 <test>', scene: '技术评审' })
+			const tagTx = vault.createTag({ name: '架构复盘', color: 'blue' })
+			vault.updateMeetingMeta(mTx.id, { tagIds: [tagTx.id] })
+			vault.appendOrUpdateTurn(mTx.id, {
+				id: 'tx-1',
+				at: '00:00:02',
+				track: 'remote',
+				speaker: '远端-1 (张总)',
+				text: '嗯那个我们先看一下今天的架构方案，',
+				startMs: 2000,
+				endMs: 4200,
+				final: true,
+			})
+			vault.appendOrUpdateTurn(mTx.id, {
+				id: 'tx-2',
+				at: '00:00:05',
+				track: 'remote',
+				speaker: '远端-1 (张总)',
+				text: '核心目标是把延迟降到 50ms 以内。',
+				startMs: 5000,
+				endMs: 7500,
+				final: true,
+			})
+			vault.appendOrUpdateTurn(mTx.id, {
+				id: 'tx-3',
+				at: '00:00:12',
+				track: 'mic',
+				speaker: '我',
+				text: '收到，We will benchmark the p99 latency <script>alert(1)</script> tomorrow.',
+				translation: '收到，我们明天会压测 p99 延迟。',
+				startMs: 12000,
+				endMs: 16000,
+				final: true,
+			})
+			vault.appendOrUpdateTurn(mTx.id, {
+				id: 'tx-interim',
+				at: '00:00:18',
+				track: 'mic',
+				speaker: '我',
+				text: '未完成草稿不应导出',
+				startMs: 18000,
+				endMs: 18500,
+				final: false,
+			})
+
+			let structuredCalls = 0
+			const structuredLlm = {
+				id: 'structured-tx-llm',
+				async generateText() {
+					structuredCalls += 1
+					return JSON.stringify({
+						entries: [
+							{
+								section: '核心架构目标',
+								speaker: '远端-1 (张总)',
+								at: '00:00:02',
+								text: '我们先看一下今天的架构方案，核心目标是把延迟降到 50ms 以内。',
+							},
+							{
+								section: '',
+								speaker: '我',
+								at: '00:00:12',
+								text: '收到，We will benchmark the p99 latency <script>alert(1)</script> tomorrow.',
+							},
+						],
+					})
+				},
+				generateWithTools: llm.generateWithTools.bind(llm),
+			}
+
+			const txAllRun = await host.runPlugin({
+				vault,
+				llm: structuredLlm,
+				enabledPlugins: ['transcript-export'],
+				pluginId: 'transcript-export',
+				commandId: 'export-transcript',
+				scope: 'meeting',
+				meetingIds: [mTx.id],
+				inputs: { format: 'all', polishMode: 'structured', includeTimestamps: true },
+			})
+			assert.equal(txAllRun.status, 'succeeded')
+			assert.equal(structuredCalls, 1)
+			const txFiles = txAllRun.results.filter((r) => r.kind === 'file')
+			assert.equal(txFiles.length, 3)
+			const txPdf = txFiles.find((f) => f.kind === 'file' && f.fileName.endsWith('.pdf'))
+			const txHtml = txFiles.find((f) => f.kind === 'file' && f.fileName.endsWith('.html'))
+			const txMd = txFiles.find((f) => f.kind === 'file' && f.fileName.endsWith('.md'))
+			assert.ok(txPdf && txPdf.kind === 'file' && txPdf.mimeType === 'application/pdf')
+			assert.ok(txHtml && txHtml.kind === 'file' && txHtml.mimeType === 'text/html; charset=utf-8')
+			assert.ok(txMd && txMd.kind === 'file' && txMd.mimeType === 'text/markdown; charset=utf-8')
+
+			const txPdfRaw = readFileSync(join(root, txPdf.artifactRelPath)).toString('latin1')
+			assert.ok(txPdfRaw.startsWith('%PDF-1.4'))
+			assert.ok(txPdfRaw.trimEnd().endsWith('%%EOF'))
+
+			const txHtmlText = readFileSync(join(root, txHtml.artifactRelPath), 'utf8')
+			assert.ok(txHtmlText.startsWith('<!DOCTYPE html>'))
+			assert.match(txHtmlText, /@media print/)
+			assert.match(txHtmlText, /核心架构目标/)
+			assert.match(txHtmlText, /架构复盘/)
+			assert.equal(txHtmlText.includes('<script>alert(1)</script>'), false)
+			assert.ok(txHtmlText.includes('&lt;script&gt;alert(1)&lt;/script&gt;'))
+
+			const txMdText = readFileSync(join(root, txMd.artifactRelPath), 'utf8')
+			assert.match(txMdText, /\| 日期时间 \|/)
+			assert.match(txMdText, /### 核心架构目标/)
+			assert.match(txMdText, /\*\*远端-1 \(张总\)\*\* · `00:00:02`/)
+			assert.equal(txMdText.includes('未完成草稿不应导出'), false)
+
+			// Non-JSON LLM response falls back gracefully to merged verbatim turns and writes valid PDF
+			const txFallbackRun = await host.runPlugin({
+				vault,
+				llm,
+				enabledPlugins: ['transcript-export'],
+				pluginId: 'transcript-export',
+				commandId: 'export-transcript',
+				scope: 'meeting',
+				meetingIds: [mTx.id],
+				inputs: { format: 'pdf', polishMode: 'clean', includeTimestamps: true },
+			})
+			assert.equal(txFallbackRun.status, 'succeeded')
+			assert.ok(txFallbackRun.results.some((r) => r.kind === 'file'))
+
+			// Verbatim mode skips LLM and honors includeTimestamps: false
+			let verbatimLlmCalls = 0
+			const txVerbatimRun = await host.runPlugin({
+				vault,
+				llm: {
+					id: 'verbatim-tx-llm',
+					async generateText() {
+						verbatimLlmCalls += 1
+						return '{}'
+					},
+					generateWithTools: llm.generateWithTools.bind(llm),
+				},
+				enabledPlugins: ['transcript-export'],
+				pluginId: 'transcript-export',
+				commandId: 'export-transcript',
+				scope: 'meeting',
+				meetingIds: [mTx.id],
+				inputs: { format: 'md', polishMode: 'verbatim', includeTimestamps: false },
+			})
+			assert.equal(txVerbatimRun.status, 'succeeded')
+			assert.equal(verbatimLlmCalls, 0)
+			const vMdFile = txVerbatimRun.results.find((r) => r.kind === 'file')
+			assert.ok(vMdFile && vMdFile.kind === 'file')
+			const vMdContent = readFileSync(join(root, vMdFile.artifactRelPath), 'utf8')
+			assert.equal(vMdContent.includes('00:00:02'), false)
 		} finally {
 			vault.close()
 		}

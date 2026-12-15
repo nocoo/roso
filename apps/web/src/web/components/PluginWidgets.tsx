@@ -12,6 +12,7 @@ import {
 	Input,
 	LayerCard,
 	Progress,
+	Switch,
 	Text,
 	Toolbar,
 } from '@nocoo/basalt'
@@ -32,6 +33,7 @@ import {
 	ExternalLink,
 	FileText,
 	FolderOpen,
+	Globe,
 	Presentation,
 } from '@nocoo/basalt/icons'
 import { useEffect, useState } from 'react'
@@ -39,7 +41,7 @@ import type { PluginResult, PluginRunRecord, PluginScope, PluginSlide } from '..
 import { useI18n } from '../i18n.tsx'
 import { MarkdownContent } from './MarkdownContent.tsx'
 
-export type BuiltinPluginId = 'pptx-deck' | 'pdf-report' | 'weekly-report'
+export type BuiltinPluginId = 'pptx-deck' | 'pdf-report' | 'transcript-export' | 'weekly-report'
 
 export function formatBytes(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`
@@ -132,7 +134,7 @@ export function FileCard({
 	name: string
 	size: string
 	artifactRelPath: string
-	kind: 'pptx' | 'pdf' | 'md'
+	kind: 'pptx' | 'pdf' | 'html' | 'md'
 	notify: (text: string) => void
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
 }) {
@@ -168,7 +170,14 @@ export function FileCard({
 		}
 	}
 
-	const accentClass = kind === 'pptx' ? 'is-amber' : kind === 'pdf' ? 'is-rose' : 'is-indigo'
+	const accentClass =
+		kind === 'pptx'
+			? 'is-amber'
+			: kind === 'pdf'
+				? 'is-rose'
+				: kind === 'html'
+					? 'is-emerald'
+					: 'is-indigo'
 
 	return (
 		<LayerCard padding="md" outlined>
@@ -177,6 +186,8 @@ export function FileCard({
 					<span className={`roso-file-icon ${accentClass}`} aria-hidden="true">
 						{kind === 'pptx' ? (
 							<Presentation className="size-basalt-icon-lg shrink-0" />
+						) : kind === 'html' ? (
+							<Globe className="size-basalt-icon-lg shrink-0" />
 						) : (
 							<FileText className="size-basalt-icon-lg shrink-0" />
 						)}
@@ -191,13 +202,21 @@ export function FileCard({
 					</div>
 				</div>
 				<div className="flex shrink-0 items-center gap-basalt-space-md">
-					{kind === 'pdf' ? (
+					{kind === 'pdf' || kind === 'html' ? (
 						<Button
 							size="icon-sm"
 							variant="outline"
 							icon={<ExternalLink />}
-							aria-label={t('浏览器预览 PDF', 'Preview PDF in browser')}
-							title={t('浏览器预览 PDF', 'Preview PDF in browser')}
+							aria-label={
+								kind === 'html'
+									? t('浏览器预览网页', 'Preview HTML in browser')
+									: t('浏览器预览 PDF', 'Preview PDF in browser')
+							}
+							title={
+								kind === 'html'
+									? t('浏览器预览网页', 'Preview HTML in browser')
+									: t('浏览器预览 PDF', 'Preview PDF in browser')
+							}
 							onClick={handlePreviewPdf}
 						/>
 					) : null}
@@ -248,7 +267,9 @@ export function PluginResultsList({
 						? 'pptx'
 						: lowerName.endsWith('.pdf')
 							? 'pdf'
-							: 'md'
+							: lowerName.endsWith('.html') || lowerName.endsWith('.htm')
+								? 'html'
+								: 'md'
 					return (
 						<FileCard
 							key={`file-${res.artifactRelPath}`}
@@ -318,6 +339,11 @@ export function PluginRunModal({
 	const [pluginId, setPluginId] = useState<BuiltinPluginId>(defaultPluginId)
 	const [audience, setAudience] = useState('客户方案')
 	const [pdfStyle, setPdfStyle] = useState('标准纪要')
+	const [transcriptFormat, setTranscriptFormat] = useState<'pdf' | 'html' | 'md' | 'all'>('pdf')
+	const [transcriptPolishMode, setTranscriptPolishMode] = useState<
+		'clean' | 'structured' | 'verbatim'
+	>('clean')
+	const [transcriptIncludeTimestamps, setTranscriptIncludeTimestamps] = useState(true)
 	const [deckTitle, setDeckTitle] = useState('阶段性会议复盘')
 	const [maxSlides, setMaxSlides] = useState(8)
 	const [completedRun, setCompletedRun] = useState<PluginRunRecord | null>(null)
@@ -346,9 +372,11 @@ export function PluginRunModal({
 					? scope === 'meeting'
 						? 'generate-meeting-pdf'
 						: 'generate-multi-pdf'
-					: scope === 'meeting'
-						? 'follow-up-email'
-						: 'weekly-digest'
+					: pluginId === 'transcript-export'
+						? 'export-transcript'
+						: scope === 'meeting'
+							? 'follow-up-email'
+							: 'weekly-digest'
 
 		const inputs =
 			pluginId === 'pptx-deck'
@@ -359,9 +387,15 @@ export function PluginRunModal({
 					? scope === 'meeting'
 						? { style: pdfStyle }
 						: { reportTitle: deckTitle, style: pdfStyle }
-					: scope === 'meeting'
-						? { tone: '简洁行动导向' }
-						: { reportTitle: deckTitle }
+					: pluginId === 'transcript-export'
+						? {
+								format: transcriptFormat,
+								polishMode: transcriptPolishMode,
+								includeTimestamps: transcriptIncludeTimestamps,
+							}
+						: scope === 'meeting'
+							? { tone: '简洁行动导向' }
+							: { reportTitle: deckTitle }
 
 		try {
 			const run = await onRunPlugin({
@@ -387,7 +421,9 @@ export function PluginRunModal({
 				? t('生成本场 PPTX', 'Generate Meeting PPTX')
 				: pluginId === 'pdf-report'
 					? t('生成本场 PDF 报告', 'Generate Meeting PDF Report')
-					: t('生成跟进邮件', 'Generate Follow-up Email')
+					: pluginId === 'transcript-export'
+						? t('整理并导出逐字稿', 'Polish & Export Transcript')
+						: t('生成跟进邮件', 'Generate Follow-up Email')
 			: t(
 					`跨 ${meetingTitles.length} 场会议运行插件`,
 					`Run Plugin Across ${meetingTitles.length} Meetings`,
@@ -484,6 +520,76 @@ export function PluginRunModal({
 							</Field>
 						) : null}
 
+						{pluginId === 'transcript-export' ? (
+							<div className="space-y-basalt-layout">
+								<Field label={t('导出格式', 'Export Format')}>
+									<Select
+										value={transcriptFormat}
+										onValueChange={(v) => setTranscriptFormat(v as 'pdf' | 'html' | 'md' | 'all')}
+									>
+										<SelectTrigger aria-label={t('导出格式', 'Export Format')}>
+											<SelectValue />
+										</SelectTrigger>
+										<SelectContent>
+											<SelectItem value="pdf">
+												{t('PDF 出版版式 (.pdf)', 'Editorial PDF (.pdf)')}
+											</SelectItem>
+											<SelectItem value="html">
+												{t('单页 HTML (.html)', 'Single-Page HTML (.html)')}
+											</SelectItem>
+											<SelectItem value="md">
+												{t('Markdown 文档 (.md)', 'Markdown (.md)')}
+											</SelectItem>
+											<SelectItem value="all">
+												{t('全部导出 (PDF + HTML + MD)', 'All Formats (PDF + HTML + MD)')}
+											</SelectItem>
+										</SelectContent>
+									</Select>
+								</Field>
+								<Field label={t('整理方式', 'Polish Mode')}>
+									<Select
+										value={transcriptPolishMode}
+										onValueChange={(v) =>
+											setTranscriptPolishMode(v as 'clean' | 'structured' | 'verbatim')
+										}
+									>
+										<SelectTrigger aria-label={t('整理方式', 'Polish Mode')}>
+											<SelectValue />
+										</SelectTrigger>
+										<SelectContent>
+											<SelectItem value="clean">
+												{t('顺句去口癖（推荐）', 'Clean Fillers & Smooth (Recommended)')}
+											</SelectItem>
+											<SelectItem value="structured">
+												{t('分节精编（含议题标题）', 'Topic Sections & Polish')}
+											</SelectItem>
+											<SelectItem value="verbatim">
+												{t('原貌整理（仅合并断句）', 'Verbatim Merge Only')}
+											</SelectItem>
+										</SelectContent>
+									</Select>
+								</Field>
+								<div className="flex items-center justify-between gap-basalt-layout-sm pt-basalt-space-xs">
+									<div className="min-w-0">
+										<Text size="sm" bold>
+											{t('显示时间戳', 'Include Timestamps')}
+										</Text>
+										<Text size="xs" tone="muted">
+											{t(
+												'在每位发言人旁标注说话起始时间',
+												'Show utterance start timestamp beside each speaker',
+											)}
+										</Text>
+									</div>
+									<Switch
+										aria-label={t('显示时间戳', 'Include Timestamps')}
+										checked={transcriptIncludeTimestamps}
+										onCheckedChange={setTranscriptIncludeTimestamps}
+									/>
+								</div>
+							</div>
+						) : null}
+
 						{pluginId === 'pptx-deck' ? (
 							<Field
 								label={t('页数上限', 'Max Slides')}
@@ -513,8 +619,14 @@ export function PluginRunModal({
 									{t('申请权限：', 'Permissions:')}
 								</Text>
 								<Code>meta:read</Code>
-								<Code>workspace:read</Code>
-								<Code>notes:read</Code>
+								{pluginId === 'transcript-export' ? (
+									<Code>transcript:read</Code>
+								) : (
+									<>
+										<Code>workspace:read</Code>
+										<Code>notes:read</Code>
+									</>
+								)}
 								<Code>llm:invoke</Code>
 								<Code>artifacts:write</Code>
 								<Text size="xs" tone="muted">

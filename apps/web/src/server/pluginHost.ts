@@ -17,7 +17,7 @@ export interface ScopedMeetingSnapshot {
 	meta?: Omit<
 		MeetingDetail,
 		'turns' | 'workspace' | 'annotations' | 'notes' | 'pluginRuns' | 'hasAudio'
-	>
+	> & { tags?: string[] }
 	preContext?: { agenda: string; markdown: string }
 	transcript?: { turns: MeetingDetail['turns']; markdown: string }
 	workspace?: { document: MeetingDetail['workspace']; markdown: string }
@@ -43,7 +43,13 @@ export function buildScopedSnapshot(
 			hasAudio: _h,
 			...meta
 		} = detail
-		snap.meta = meta
+		const tagNames = new Map(vault.listTags().map((tag) => [tag.id, tag.name]))
+		snap.meta = {
+			...meta,
+			tags: detail.tagIds
+				.map((id) => tagNames.get(id))
+				.filter((name): name is string => Boolean(name)),
+		}
 	}
 	if (permissions.has('context:read')) {
 		const p = join(dir, 'context.md')
