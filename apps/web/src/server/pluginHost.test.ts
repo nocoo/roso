@@ -427,9 +427,11 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 			assert.ok(txMd && txMd.kind === 'file' && txMd.mimeType === 'text/markdown; charset=utf-8')
 
 			const txPdfRaw = readFileSync(join(root, txPdf.artifactRelPath)).toString('latin1')
-			assert.ok(txPdfRaw.startsWith('%PDF-1.4'))
+			assert.match(txPdfRaw, /^%PDF-1\./)
 			assert.ok(txPdfRaw.trimEnd().endsWith('%%EOF'))
+			assert.ok(txPdf.sizeBytes > 10_000)
 
+			const forbiddenTerms = ['口癖', '顺句去口癖', '分节精编', '原貌整理', '整理方式']
 			const txHtmlText = readFileSync(join(root, txHtml.artifactRelPath), 'utf8')
 			assert.ok(txHtmlText.startsWith('<!DOCTYPE html>'))
 			assert.match(txHtmlText, /@media print/)
@@ -437,12 +439,18 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 			assert.match(txHtmlText, /架构复盘/)
 			assert.equal(txHtmlText.includes('<script>alert(1)</script>'), false)
 			assert.ok(txHtmlText.includes('&lt;script&gt;alert(1)&lt;/script&gt;'))
+			for (const term of forbiddenTerms) {
+				assert.equal(txHtmlText.includes(term), false, `HTML leaked internal term: ${term}`)
+			}
 
 			const txMdText = readFileSync(join(root, txMd.artifactRelPath), 'utf8')
 			assert.match(txMdText, /\| 日期时间 \|/)
 			assert.match(txMdText, /### 核心架构目标/)
 			assert.match(txMdText, /\*\*远端-1 \(张总\)\*\* · `00:00:02`/)
 			assert.equal(txMdText.includes('未完成草稿不应导出'), false)
+			for (const term of forbiddenTerms) {
+				assert.equal(txMdText.includes(term), false, `Markdown leaked internal term: ${term}`)
+			}
 
 			// Non-JSON LLM response falls back gracefully to merged verbatim turns and writes valid PDF
 			const txFallbackRun = await host.runPlugin({

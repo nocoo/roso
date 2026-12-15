@@ -1,4 +1,111 @@
+import { execFile } from 'node:child_process'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { promisify } from 'node:util'
 import { deflateSync } from 'node:zlib'
+
+const execFileAsync = promisify(execFile)
+
+export function discoverChromiumBinary() {
+	const custom = String(process.env.ROSO_PDF_CHROMIUM_PATH ?? '').trim()
+	if (custom) {
+		if (!existsSync(custom)) return null
+		return {
+			binPath: custom,
+			isHeadlessShell: custom.includes('headless-shell') || custom.includes('headless_shell'),
+		}
+	}
+
+	const pwDirs = [
+		join(homedir(), 'Library', 'Caches', 'ms-playwright'),
+		join(homedir(), '.cache', 'ms-playwright'),
+	]
+	for (const pwDir of pwDirs) {
+		if (!existsSync(pwDir)) continue
+		let entries = []
+		try {
+			entries = readdirSync(pwDir)
+				.filter((name) => name.startsWith('chromium_headless_shell-'))
+				.sort()
+				.reverse()
+		} catch {
+			entries = []
+		}
+		for (const dirName of entries) {
+			const candidates = [
+				join(pwDir, dirName, 'chrome-headless-shell-mac-arm64', 'chrome-headless-shell'),
+				join(pwDir, dirName, 'chrome-headless-shell-mac-x64', 'chrome-headless-shell'),
+				join(pwDir, dirName, 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
+				join(pwDir, dirName, 'chrome-linux', 'headless_shell'),
+			]
+			for (const binPath of candidates) {
+				if (existsSync(binPath)) {
+					return { binPath, isHeadlessShell: true }
+				}
+			}
+		}
+	}
+
+	const systemBrowsers = [
+		'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+		'/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+		'/Applications/Chromium.app/Contents/MacOS/Chromium',
+		'/usr/bin/chromium',
+		'/usr/bin/chromium-browser',
+		'/usr/bin/google-chrome',
+	]
+	for (const binPath of systemBrowsers) {
+		if (existsSync(binPath)) {
+			return { binPath, isHeadlessShell: false }
+		}
+	}
+	return null
+}
+
+export async function renderHtmlToPdf(html) {
+	const browser = discoverChromiumBinary()
+	if (!browser || !html) return null
+
+	const tempDir = mkdtempSync(join(tmpdir(), 'roso-tx-pdf-'))
+	const htmlPath = join(tempDir, 'transcript.html')
+	const pdfPath = join(tempDir, 'transcript.pdf')
+
+	try {
+		writeFileSync(htmlPath, html, 'utf8')
+		const args = browser.isHeadlessShell
+			? [
+					'--disable-gpu',
+					'--no-pdf-header-footer',
+					`--print-to-pdf=${pdfPath}`,
+					pathToFileURL(htmlPath).href,
+				]
+			: [
+					'--headless=new',
+					'--disable-gpu',
+					'--no-first-run',
+					'--no-default-browser-check',
+					'--disable-extensions',
+					`--user-data-dir=${join(tempDir, 'profile')}`,
+					'--no-pdf-header-footer',
+					`--print-to-pdf=${pdfPath}`,
+					pathToFileURL(htmlPath).href,
+				]
+
+		await execFileAsync(browser.binPath, args, { timeout: 20_000 })
+		if (!existsSync(pdfPath)) return null
+		const buf = readFileSync(pdfPath)
+		if (buf.byteLength < 100 || !buf.subarray(0, 5).toString('ascii').startsWith('%PDF-')) {
+			return null
+		}
+		return new Uint8Array(buf)
+	} catch {
+		return null
+	} finally {
+		rmSync(tempDir, { recursive: true, force: true })
+	}
+}
 
 const PAGE_WIDTH = 595.28
 const PAGE_HEIGHT = 841.89
@@ -106,7 +213,7 @@ function wrapEditorialText(text, maxWidth, fontSize) {
 	return lines.length > 0 ? lines : ['']
 }
 
-export function buildTranscriptPdf({ meta, entries = [], includeTimestamps = true }) {
+function buildFallbackTranscriptPdf({ meta, entries = [], includeTimestamps = true }) {
 	const pages = []
 	let ops = []
 	let cursorY = PAGE_HEIGHT - MARGIN_TOP
@@ -151,13 +258,7 @@ export function buildTranscriptPdf({ meta, entries = [], includeTimestamps = tru
 
 	// Page 1 Masthead
 	drawRect(MARGIN_X, PAGE_HEIGHT - 32, CONTENT_WIDTH, 3.2, '0.75 0.09 0.24')
-	drawText(
-		MARGIN_X,
-		PAGE_HEIGHT - 48,
-		`ROSŌ · MEETING TRANSCRIPT  |  ${meta.polishModeLabel}`,
-		8.2,
-		'0.75 0.09 0.24',
-	)
+	drawText(MARGIN_X, PAGE_HEIGHT - 48, 'ROSŌ · MEETING TRANSCRIPT', 8.2, '0.75 0.09 0.24')
 	cursorY = PAGE_HEIGHT - 70
 
 	const titleLines = wrapEditorialText(meta.title || '未命名会议', CONTENT_WIDTH, 18)
@@ -379,4 +480,17 @@ export function buildTranscriptPdf({ meta, entries = [], includeTimestamps = tru
 	chunks.push(Buffer.from(xrefLines.join('\n'), 'latin1'))
 
 	return new Uint8Array(Buffer.concat(chunks))
+}
+
+export async function buildTranscriptPdf({
+	html = '',
+	meta,
+	entries = [],
+	includeTimestamps = true,
+}) {
+	if (html) {
+		const rendered = await renderHtmlToPdf(html)
+		if (rendered) return rendered
+	}
+	return buildFallbackTranscriptPdf({ meta, entries, includeTimestamps })
 }

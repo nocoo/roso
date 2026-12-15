@@ -212,10 +212,12 @@ export async function execute(ctx) {
 	await ctx.reportProgress(3, '生成专业版式导出文件')
 	const slug = buildSafeSlug(meta.title)
 	const markdown = formatTranscriptMarkdown({ meta, entries, includeTimestamps })
+	const needHtml = format === 'pdf' || format === 'html' || format === 'all'
+	const html = needHtml ? formatTranscriptHtml({ meta, entries, includeTimestamps }) : ''
 	const fileResults = []
 
 	if (format === 'pdf' || format === 'all') {
-		const pdfBytes = buildTranscriptPdf({ meta, entries, includeTimestamps })
+		const pdfBytes = await buildTranscriptPdf({ html, meta, entries, includeTimestamps })
 		const pdfName = `${slug}-transcript.pdf`
 		const written = await ctx.writeArtifact(pdfName, pdfBytes)
 		fileResults.push({
@@ -229,7 +231,6 @@ export async function execute(ctx) {
 	}
 
 	if (format === 'html' || format === 'all') {
-		const html = formatTranscriptHtml({ meta, entries, includeTimestamps })
 		const htmlName = `${slug}-transcript.html`
 		const written = await ctx.writeArtifact(htmlName, html)
 		fileResults.push({
@@ -261,7 +262,7 @@ export async function execute(ctx) {
 			...fileResults,
 			{
 				kind: 'markdown',
-				title: `${meta.title} · 逐字稿整理预览`,
+				title: `${meta.title} · 会议逐字稿`,
 				content: markdown,
 			},
 		],
