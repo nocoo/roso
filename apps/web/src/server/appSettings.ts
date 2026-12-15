@@ -459,8 +459,13 @@ export class AppSettingsStore {
 							? savedStt.maiApiKey.trim()
 							: defaults.stt.maiApiKey,
 					maiStreamingDeployment:
-						savedStt?.maiStreamingDeployment?.trim() || defaults.stt.maiStreamingDeployment,
-					maiFastModel: savedStt?.maiFastModel?.trim() || defaults.stt.maiFastModel,
+						typeof savedStt?.maiStreamingDeployment === 'string'
+							? savedStt.maiStreamingDeployment.trim()
+							: defaults.stt.maiStreamingDeployment,
+					maiFastModel:
+						typeof savedStt?.maiFastModel === 'string'
+							? savedStt.maiFastModel.trim()
+							: defaults.stt.maiFastModel,
 					batchProvider: normalizeBatchSttProvider(
 						savedStt?.batchProvider,
 						defaults.stt.batchProvider,
@@ -723,8 +728,13 @@ export class AppSettingsStore {
 						? patch.stt.maiApiKey.trim()
 						: this.current.stt.maiApiKey,
 				maiStreamingDeployment:
-					patch.stt?.maiStreamingDeployment?.trim() || this.current.stt.maiStreamingDeployment,
-				maiFastModel: patch.stt?.maiFastModel?.trim() || this.current.stt.maiFastModel,
+					patch.stt?.maiStreamingDeployment !== undefined
+						? patch.stt.maiStreamingDeployment.trim()
+						: this.current.stt.maiStreamingDeployment,
+				maiFastModel:
+					patch.stt?.maiFastModel !== undefined
+						? patch.stt.maiFastModel.trim()
+						: this.current.stt.maiFastModel,
 				batchProvider: normalizeBatchSttProvider(
 					patch.stt?.batchProvider,
 					this.current.stt.batchProvider,

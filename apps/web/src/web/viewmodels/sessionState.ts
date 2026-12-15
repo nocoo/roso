@@ -859,9 +859,7 @@ export function deriveLiveStageModels(input: {
 	const sttModel = isMockStt
 		? 'mock-stt'
 		: isMaiStt
-			? input.settings?.stt.maiStreamingDeployment ||
-				latestStt?.model ||
-				'mai-transcribe-2-streaming'
+			? input.settings?.stt.maiStreamingDeployment || latestStt?.model || 'MAI Realtime'
 			: input.settings?.stt.streamingModel || latestStt?.model || 'gemini-transcribe-live-1'
 	let sttState: LiveStageModelState = 'ok'
 	let sttStatusText = t('监听中', 'Listening')

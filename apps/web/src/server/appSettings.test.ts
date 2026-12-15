@@ -22,6 +22,8 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 		assert.equal(def.stt.baseUrl, 'https://generativelanguage.googleapis.com/v1beta')
 		assert.equal(def.stt.streamingModel, 'gemini-transcribe-live-1')
 		assert.equal(def.stt.batchModel, 'gemini-transcribe-1')
+		assert.equal(def.stt.maiStreamingDeployment, '')
+		assert.equal(def.stt.maiFastModel, '')
 		assert.equal(def.llm.baseUrl, 'http://127.0.0.1:3425/v1')
 		assert.equal(def.llm.model, 'group/workflow')
 		assert.equal(def.llm.reasoningEffort, 'medium')
@@ -324,7 +326,21 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(reopenedMai.get().stt.provider, 'mai')
 			assert.equal(reopenedMai.get().stt.maiBaseUrl, 'https://larky.example.com/mai')
 			assert.equal(reopenedMai.get().stt.maiApiKey, 'lky_test_secret')
+			// Clearing MAI overrides back to blank persists gateway-managed protocol mapping across reopen
+			const clearedMai = reopenedMai.update({
+				stt: {
+					maiStreamingDeployment: '',
+					maiFastModel: '   ',
+				},
+			})
+			assert.equal(clearedMai.stt.maiStreamingDeployment, '')
+			assert.equal(clearedMai.stt.maiFastModel, '')
 			reopenedMai.close()
+
+			const reopenedClearedMai = new AppSettingsStore(dbPath, {}, magpiePath, null)
+			assert.equal(reopenedClearedMai.get().stt.maiStreamingDeployment, '')
+			assert.equal(reopenedClearedMai.get().stt.maiFastModel, '')
+			reopenedClearedMai.close()
 
 			// Unknown legacy provider, invalid locale, legacy Gemini 3.5 model defaults, and missing translationLlm normalize cleanly
 			const rawDb = new DatabaseSync(dbPath)

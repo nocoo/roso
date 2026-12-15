@@ -195,11 +195,9 @@ export function SettingsView({
 	const [editingMaiKey, setEditingMaiKey] = useState(false)
 	const [maiApiKeyDraft, setMaiApiKeyDraft] = useState('')
 	const [maiStreamingDeployment, setMaiStreamingDeployment] = useState(
-		settings?.stt.maiStreamingDeployment ?? 'mai-transcribe-2-streaming',
+		settings?.stt.maiStreamingDeployment ?? '',
 	)
-	const [maiFastModel, setMaiFastModel] = useState(
-		settings?.stt.maiFastModel ?? 'MAI-Transcribe-2.5',
-	)
+	const [maiFastModel, setMaiFastModel] = useState(settings?.stt.maiFastModel ?? '')
 	const [batchProvider, setBatchProvider] = useState<BatchSttProviderType>(
 		settings?.stt.batchProvider ?? 'auto',
 	)
@@ -1077,21 +1075,27 @@ export function SettingsView({
 												<Field
 													label={t('流式与校准模型', 'Streaming & Batch Models')}
 													hint={t(
-														'会中 MAI-Transcribe-2 Realtime WS + 会后 MAI-Transcribe-2.5 说话人分离',
-														'Live MAI-Transcribe-2 Realtime WS + post-meeting MAI-Transcribe-2.5 diarization',
+														'留空默认由 Larky Admin 协议映射自动注入；如需覆写可填写模型名',
+														'Leave blank to use Larky Admin protocol mapping; enter a model name to override',
 													)}
 												>
 													<div className="flex flex-wrap items-center gap-basalt-space-sm">
 														<Input
 															aria-label="MAI Streaming Deployment"
-															placeholder="mai-transcribe-2-streaming"
+															placeholder={t(
+																'留空使用 Larky Admin 实时流映射',
+																'Blank = Larky Admin Realtime mapping',
+															)}
 															value={maiStreamingDeployment}
 															onChange={(e) => setMaiStreamingDeployment(e.target.value)}
 															className="min-w-44 flex-1 font-basalt-mono"
 														/>
 														<Input
 															aria-label="MAI Fast Model"
-															placeholder="MAI-Transcribe-2.5"
+															placeholder={t(
+																'留空使用 Larky Admin 快转映射',
+																'Blank = Larky Admin Batch mapping',
+															)}
 															value={maiFastModel}
 															onChange={(e) => setMaiFastModel(e.target.value)}
 															className="min-w-40 flex-1 font-basalt-mono"

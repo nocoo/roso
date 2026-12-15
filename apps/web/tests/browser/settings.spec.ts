@@ -64,10 +64,8 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 		await sttSection.getByRole('button', { name: '替换' }).click()
 		await expect(sttSection.getByLabel('Larky API Key')).toBeVisible()
 		await sttSection.getByRole('button', { name: '取消' }).click()
-		await expect(sttSection.getByLabel('MAI Streaming Deployment')).toHaveValue(
-			'mai-transcribe-2-streaming',
-		)
-		await expect(sttSection.getByLabel('MAI Fast Model')).toHaveValue('MAI-Transcribe-2.5')
+		await expect(sttSection.getByLabel('MAI Streaming Deployment')).toHaveValue('')
+		await expect(sttSection.getByLabel('MAI Fast Model')).toHaveValue('')
 		// Switch back to Mock for E2E isolation before saving
 		await page.getByRole('combobox', { name: 'STT Provider' }).click()
 		await page.getByRole('option', { name: '本地模拟引擎 (Mock / 离线自测)' }).click()

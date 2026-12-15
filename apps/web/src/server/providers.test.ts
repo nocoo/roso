@@ -1177,6 +1177,62 @@ describe('STT and LLM Providers', () => {
 			assert.equal(phrases[0]?.text, '已启用 MAI-Transcribe-2.5 校准')
 			await assert.rejects(() => mai.transcribeFile({ wavPath }), /MAI-Transcribe-2\.5 HTTP 401/)
 
+			// Gateway-managed defaults (blank deployment/model): omit transcription when no language,
+			// omit model when language is set, omit enhancedMode.model in batch multipart, and use generic error label
+			const defaultSockets: FakeMaiWs[] = []
+			const capturedBatchDefs: Array<Record<string, unknown>> = []
+			let defaultBatchCalls = 0
+			const gatewayManagedMai = new LarkyMaiSttProvider({
+				baseUrl: 'https://larky.example.com/mai',
+				apiKey: 'lky_test_secret',
+				flushGraceMs: 15,
+				createWebSocket: () => {
+					const ws = new FakeMaiWs()
+					defaultSockets.push(ws)
+					setImmediate(() => ws.emit('open'))
+					return ws as unknown as WebSocket
+				},
+				fetchImpl: (async (_url, init) => {
+					defaultBatchCalls += 1
+					const form = init?.body as FormData
+					capturedBatchDefs.push(
+						JSON.parse(String(form.get('definition'))) as Record<string, unknown>,
+					)
+					if (defaultBatchCalls === 1) {
+						return new Response(JSON.stringify({ phrases: [] }), { status: 200 })
+					}
+					return new Response('bad gateway', { status: 502 })
+				}) as typeof fetch,
+			})
+
+			const noLangSession = await gatewayManagedMai.createStreamSession({
+				track: 'mic',
+				onEvent: () => {},
+			})
+			const noLangSetup = defaultSockets[0]?.sent.find((m) => m.type === 'session.update') as {
+				session?: { audio?: { input?: Record<string, unknown> } }
+			}
+			assert.equal('transcription' in (noLangSetup?.session?.audio?.input ?? {}), false)
+			await noLangSession.close()
+
+			const langOnlySession = await gatewayManagedMai.createStreamSession({
+				track: 'remote',
+				language: 'zh',
+				onEvent: () => {},
+			})
+			const langOnlySetup = defaultSockets[1]?.sent.find((m) => m.type === 'session.update') as {
+				session?: { audio?: { input?: { transcription?: Record<string, unknown> } } }
+			}
+			assert.deepEqual(langOnlySetup?.session?.audio?.input?.transcription, { language: 'zh' })
+			await langOnlySession.close()
+
+			await gatewayManagedMai.transcribeFile({ wavPath })
+			assert.deepEqual(capturedBatchDefs[0]?.enhancedMode, { enabled: true })
+			await assert.rejects(
+				() => gatewayManagedMai.transcribeFile({ wavPath }),
+				/MAI batch HTTP 502/,
+			)
+
 			// Probe success, probe failure on WS error, missing key, & invalid URL failure
 			const probeOk = await mai.probeConnection()
 			assert.equal(probeOk.ok, true)

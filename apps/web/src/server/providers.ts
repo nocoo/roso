@@ -7,8 +7,8 @@ export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapi
 export const DEFAULT_GEMINI_STREAMING_MODEL = 'gemini-transcribe-live-1'
 export const DEFAULT_GEMINI_BATCH_MODEL = 'gemini-transcribe-1'
 export const GEMINI_BATCH_DIARIZATION_MAX_MS = 15 * 60 * 1000
-export const DEFAULT_MAI_STREAMING_DEPLOYMENT = 'mai-transcribe-2-streaming'
-export const DEFAULT_MAI_FAST_MODEL = 'MAI-Transcribe-2.5'
+export const DEFAULT_MAI_STREAMING_DEPLOYMENT = ''
+export const DEFAULT_MAI_FAST_MODEL = ''
 export const DEFAULT_KIWY_BASE_URL = 'http://127.0.0.1:37070/v1'
 export const DEFAULT_KIWY_STT_MODEL = 'stt/default'
 export const DEFAULT_SEGMENTATION_MODEL = 'typesafe/jev-latest'
@@ -1902,6 +1902,13 @@ export class LarkyMaiSttProvider implements SttProvider {
 			})
 
 			ws.on('open', () => {
+				const transcription: Record<string, string> = {}
+				if (this.streamingDeployment) {
+					transcription.model = this.streamingDeployment
+				}
+				if (options.language) {
+					transcription.language = options.language
+				}
 				ws.send(
 					JSON.stringify({
 						type: 'session.update',
@@ -1911,10 +1918,7 @@ export class LarkyMaiSttProvider implements SttProvider {
 							audio: {
 								input: {
 									format: { type: 'audio/pcm', rate: 16000 },
-									transcription: {
-										model: this.streamingDeployment,
-										...(options.language ? { language: options.language } : {}),
-									},
+									...(Object.keys(transcription).length > 0 ? { transcription } : {}),
 									turn_detection: null,
 									noise_reduction: null,
 								},
@@ -2072,7 +2076,10 @@ export class LarkyMaiSttProvider implements SttProvider {
 		// Verified contract: omit locales for native 65-lang code-switching and omit diarization.maxSpeakers
 		const definition: Record<string, unknown> = {
 			diarization: { enabled: true },
-			enhancedMode: { enabled: true, model: this.fastModel },
+			enhancedMode: {
+				enabled: true,
+				...(this.fastModel ? { model: this.fastModel } : {}),
+			},
 		}
 		if (options.hotwords && options.hotwords.length > 0) {
 			definition.phraseList = { phrases: options.hotwords.slice(0, 10_000) }
@@ -2089,7 +2096,9 @@ export class LarkyMaiSttProvider implements SttProvider {
 
 		if (!res.ok) {
 			const detail = await res.text()
-			throw new Error(`MAI-Transcribe-2.5 HTTP ${res.status}: ${detail.slice(0, 240)}`)
+			throw new Error(
+				`${this.fastModel || 'MAI batch'} HTTP ${res.status}: ${detail.slice(0, 240)}`,
+			)
 		}
 
 		const payload = (await res.json()) as {

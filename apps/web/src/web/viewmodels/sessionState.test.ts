@@ -1225,6 +1225,20 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(maiStage.stt.meta, 'Larky · 16kHz')
 		assert.equal(maiStage.stt.state, 'busy')
 
+		const maiGatewayManagedStage = deriveLiveStageModels({
+			settings: {
+				...maiConfigured,
+				stt: { ...maiConfigured.stt, maiStreamingDeployment: '', maiFastModel: '' },
+			},
+			telemetry: [],
+			paused: false,
+			interimActive: false,
+			audioActive: false,
+			translateEnabled: false,
+		})
+		assert.equal(maiGatewayManagedStage.stt.model, 'MAI Realtime')
+		assert.equal(maiGatewayManagedStage.stt.meta, 'Larky · 16kHz')
+
 		// English locale derives English labels across monitor and live stage chips
 		const enMonitor = summarizeSystemMonitor({
 			meetings: [],
