@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { WebSocketServer } from 'ws'
 import type { LiveWsEvent, TranscriptTurn, WorkspaceDocument } from '../shared/types.ts'
-import type { DiarizationEvent } from './audioIntel.ts'
+import type { AtdTickEvent, DiarizationEvent } from './audioIntel.ts'
 import type { LiveTranslateStreamCallbacks, LiveTranslateStreamSession } from './liveTranslate.ts'
 import {
 	applyWorkspaceToolCall,
@@ -38,6 +38,7 @@ import {
 	MockSttProvider,
 	type SttProvider,
 	type SttTranscriptEvent,
+	type SttTurnSignal,
 } from './providers.ts'
 import { WorkspaceVault } from './vault.ts'
 import { IncrementalWavWriter } from './wavWriter.ts'
@@ -1736,8 +1737,8 @@ describe('MeetingOrchestrator', () => {
 							emotionLabel: 'Angry / Frustrated',
 							emotionConfidence: 0.89,
 							conflictScore: 0.91,
-							language: 'English',
-							languageConfidence: 0.98,
+							hesitationScore: 0.74,
+							urgencyScore: 0.86,
 							latencyMs: 320,
 							model: 'mock-audio-jev',
 						}
@@ -1794,7 +1795,7 @@ describe('MeetingOrchestrator', () => {
 				),
 			)
 
-			// Emit 3 turns >= 1600ms to cover ok/conflict, null-skip, and error branches
+			// Emit 3 turns >= 2500ms to cover ok/conflict, null-skip, and error branches
 			sttEmit?.({
 				type: 'final',
 				track: 'remote',
@@ -1807,17 +1808,17 @@ describe('MeetingOrchestrator', () => {
 				type: 'final',
 				track: 'remote',
 				speakerLabel: '远端',
-				text: 'Second turn skipped by analyzer.',
+				text: 'Second turn skipped by analyzer here.',
 				startMs: 2900,
-				endMs: 5000,
+				endMs: 5600,
 			})
 			sttEmit?.({
 				type: 'final',
 				track: 'remote',
 				speakerLabel: '远端',
-				text: 'Third turn hits analyzer error.',
-				startMs: 5100,
-				endMs: 7400,
+				text: 'Third turn hits analyzer error cleanly.',
+				startMs: 5700,
+				endMs: 8500,
 			})
 			await new Promise((r) => setTimeout(r, 60))
 
@@ -1826,7 +1827,7 @@ describe('MeetingOrchestrator', () => {
 			assert.equal(updated?.turns[0]?.paralinguistics?.emotion, 'angry')
 			assert.equal(updated?.turns[0]?.paralinguistics?.conflictScore, 0.91)
 			const compacted = compactTurnsForPrompt(updated?.turns ?? [])
-			assert.match(compacted, /tone=angry\(89%\) conflict=0\.91/)
+			assert.match(compacted, /tone=angry\(89%\) conflict=0\.91 hesitant=0\.74 urgent=0\.86/)
 			assert.ok(
 				events.some(
 					(e) =>
@@ -1843,6 +1844,172 @@ describe('MeetingOrchestrator', () => {
 						e.entry.status === 'error',
 				),
 			)
+		} finally {
+			await orch?.closeAll()
+			vault?.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('wires Fish ATD turn signals, emits atd telemetry, reconnects on drop, and skips Audio-Jev on backchannels', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-atd-'))
+		let vault: WorkspaceVault | undefined
+		let orch: MeetingOrchestrator | undefined
+		try {
+			vault = new WorkspaceVault(dir)
+			const mtg = vault.createMeeting({ title: 'ATD 联动测试', mode: 'remote' })
+			const events: LiveWsEvent[] = []
+			const forwardedSignals: SttTurnSignal[] = []
+			let sttEmit: ((ev: SttTranscriptEvent) => void) | undefined
+			let atdTick: ((tick: AtdTickEvent) => void) | undefined
+			let atdClose: ((info: { code: number; intentional: boolean }) => void) | undefined
+			let atdConnects = 0
+			let audioJevCalls = 0
+			let pushedSamples = 0
+
+			const fakeStt: SttProvider = {
+				id: 'atd-fake-stt',
+				capabilities: {
+					supportsStreaming: true,
+					supportsDiarization: false,
+					supportsHotwords: false,
+					supportedLanguages: ['zh'],
+				},
+				async createStreamSession(opts) {
+					if (opts.track === 'remote') sttEmit = opts.onEvent
+					return {
+						pushPcm() {},
+						commit() {},
+						notifyTurnSignal(sig) {
+							forwardedSignals.push(sig)
+						},
+						async close() {},
+					}
+				},
+			}
+
+			orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => fakeStt,
+				getLlmProvider: () => new MockLlmProvider(),
+				getTurnDetectionClient: async ({ onTick, onClose }) => {
+					atdConnects += 1
+					atdTick = onTick
+					atdClose = onClose
+					return {
+						pushPcm(pcm) {
+							pushedSamples += pcm.length
+						},
+						reset() {},
+						async close() {},
+						isOpen: () => true,
+					}
+				},
+				analyzeTurnParalinguistics: async () => {
+					audioJevCalls += 1
+					return {
+						emotion: 'calm',
+						emotionLabel: 'Calm / Neutral',
+						emotionConfidence: 0.9,
+						conflictScore: 0.1,
+						hesitationScore: 0.1,
+						urgencyScore: 0.1,
+					}
+				},
+				onEvent: (ev) => events.push(ev),
+				periodicIntervalMs: 60_000,
+			})
+
+			await orch.startMeeting(mtg.id)
+			assert.equal(atdConnects, 1)
+			orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(1600).fill(500))
+			assert.equal(pushedSamples, 1600)
+
+			atdTick?.({
+				type: 'tick',
+				chunk: 1,
+				endMs: 320,
+				token: 'resumed',
+				pEot: 0.1,
+				pSpeak: 0.9,
+				stepMs: 28,
+				events: [{ type: 'resumed', how: 'model' }],
+			})
+			atdTick?.({
+				type: 'tick',
+				chunk: 2,
+				endMs: 640,
+				token: 'turn_end',
+				pEot: 0.94,
+				pSpeak: 0.03,
+				stepMs: 30,
+				events: [{ type: 'turn_end', trigger: 'model' }],
+			})
+			assert.deepEqual(
+				forwardedSignals.map((s) => s.type),
+				['resumed', 'turn_end'],
+			)
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'telemetry_event' && e.entry.kind === 'atd' && e.entry.status === 'wait',
+				),
+			)
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'telemetry_event' && e.entry.kind === 'atd' && e.entry.status === 'split',
+				),
+			)
+
+			// Backchannel-only acoustic window skips Audio-Jev even if turn >= 2.5s
+			atdTick?.({
+				type: 'tick',
+				chunk: 3,
+				endMs: 960,
+				token: 'backchannel',
+				pEot: 0.1,
+				pSpeak: 0.2,
+				stepMs: 25,
+				events: [],
+			})
+			sttEmit?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: '嗯嗯好的我明白了继续吧',
+				startMs: 0,
+				endMs: 3000,
+			})
+			await new Promise((r) => setTimeout(r, 30))
+			assert.equal(audioJevCalls, 0)
+
+			// Substantive speech triggers Audio-Jev
+			atdTick?.({
+				type: 'tick',
+				chunk: 4,
+				endMs: 1280,
+				token: 'speak',
+				pEot: 0.05,
+				pSpeak: 0.95,
+				stepMs: 27,
+				events: [],
+			})
+			sttEmit?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: '我们需要立即确认本周的上线发布计划',
+				startMs: 3200,
+				endMs: 6500,
+			})
+			await new Promise((r) => setTimeout(r, 30))
+			assert.equal(audioJevCalls, 1)
+
+			// Unexpected close reconnects
+			atdClose?.({ code: 1011, intentional: false })
+			await new Promise((r) => setTimeout(r, 20))
+			assert.equal(atdConnects, 2)
 		} finally {
 			await orch?.closeAll()
 			vault?.close()

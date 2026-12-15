@@ -215,6 +215,9 @@ export function SettingsView({
 	const [audioIntelDiarModel, setAudioIntelDiarModel] = useState(
 		settings?.audioIntel.diarizationModel ?? 'diarization/default',
 	)
+	const [audioIntelAtdModel, setAudioIntelAtdModel] = useState(
+		settings?.audioIntel.turnDetectionModel ?? 'turn-detection/default',
+	)
 	const [audioIntelJevModel, setAudioIntelJevModel] = useState(
 		settings?.audioIntel.audioJevModel ?? 'audio-decision/default',
 	)
@@ -304,6 +307,7 @@ export function SettingsView({
 				: 'full',
 		)
 		setAudioIntelDiarModel(settings.audioIntel.diarizationModel)
+		setAudioIntelAtdModel(settings.audioIntel.turnDetectionModel)
 		setAudioIntelJevModel(settings.audioIntel.audioJevModel)
 		setTransEnabled(settings.translation.enabled)
 		setTransLang(settings.translation.targetLang)
@@ -359,6 +363,7 @@ export function SettingsView({
 					enabled: audioIntelEnabled,
 					profile: audioIntelProfile,
 					diarizationModel: audioIntelDiarModel,
+					turnDetectionModel: audioIntelAtdModel,
 					audioJevModel: audioIntelJevModel,
 				},
 				translation: {
@@ -426,6 +431,7 @@ export function SettingsView({
 						? settings.audioIntel.profile
 						: 'full') ||
 				audioIntelDiarModel !== settings.audioIntel.diarizationModel ||
+				audioIntelAtdModel !== settings.audioIntel.turnDetectionModel ||
 				audioIntelJevModel !== settings.audioIntel.audioJevModel ||
 				transEnabled !== settings.translation.enabled ||
 				transLang !== settings.translation.targetLang ||
@@ -1315,8 +1321,8 @@ export function SettingsView({
 										<Field
 											label={t('音频智能档位', 'Audio Intel Profile')}
 											hint={t(
-												'分离模型常驻约 130 MB；Audio-Jev 按需加载并由 Kiwy 空闲回收显存',
-												'Diarization uses ~130 MB; Audio-Jev loads on demand and is idle-reaped by Kiwy',
+												'分离与 ATD 分段模型仅占 ~5 GB 可全程常驻；Audio-Jev 仅对实质语句按需分析并由 Kiwy 空闲回收显存',
+												'Diarization + ATD take ~5 GB for live streaming; Audio-Jev runs on demand for substantive turns and is idle-reaped by Kiwy',
 											)}
 										>
 											<Select
@@ -1329,20 +1335,20 @@ export function SettingsView({
 												<SelectContent>
 													<SelectItem value="diarization">
 														{t(
-															'仅说话人分离 · Nemotron-3 8-bit (~130 MB)',
-															'Diarization Only · Nemotron-3 8-bit (~130 MB)',
+															'仅说话人分离 · Nemotron-3 8-bit (~150 MB)',
+															'Diarization Only · Nemotron-3 8-bit (~150 MB)',
 														)}
 													</SelectItem>
 													<SelectItem value="lite">
 														{t(
-															'轻量声学理解 · Nemotron + Audio-Jev（仅情绪与冲突）',
-															'Lite Audio Intel · Nemotron + Audio-Jev (emotion & conflict)',
+															'轻量实时 · Nemotron + Fish ATD 声学分段 (~5 GB，日常推荐)',
+															'Lite Real-time · Nemotron + Fish ATD Turn Detection (~5 GB, recommended)',
 														)}
 													</SelectItem>
 													<SelectItem value="full">
 														{t(
-															'完整声学理解 · Nemotron + Audio-Jev 4-bit (~20.5 GB，推荐 M5 Max)',
-															'Full Audio Intel · Nemotron + Audio-Jev 4-bit (~20.5 GB, M5 Max+)',
+															'完整声学理解 · Nemotron + ATD + Audio-Jev 情绪/冲突/犹豫/紧迫 (~25 GB，M5 Max)',
+															'Full Audio Intel · Nemotron + ATD + Audio-Jev 4-bit (~25 GB, M5 Max+)',
 														)}
 													</SelectItem>
 												</SelectContent>
@@ -1361,13 +1367,19 @@ export function SettingsView({
 													aria-label={t('说话人分离模型', 'Diarization Model')}
 													value={audioIntelDiarModel}
 													onChange={(e) => setAudioIntelDiarModel(e.target.value)}
-													className="min-w-44 flex-1 font-basalt-mono"
+													className="min-w-40 flex-1 font-basalt-mono"
+												/>
+												<Input
+													aria-label={t('声学分段模型', 'Turn Detection Model')}
+													value={audioIntelAtdModel}
+													onChange={(e) => setAudioIntelAtdModel(e.target.value)}
+													className="min-w-40 flex-1 font-basalt-mono"
 												/>
 												<Input
 													aria-label={t('声学决策模型', 'Audio-Jev Model')}
 													value={audioIntelJevModel}
 													onChange={(e) => setAudioIntelJevModel(e.target.value)}
-													className="min-w-44 flex-1 font-basalt-mono"
+													className="min-w-40 flex-1 font-basalt-mono"
 												/>
 											</div>
 										</Field>
@@ -1394,8 +1406,8 @@ export function SettingsView({
 												>
 													{audioIntelHealth?.reachable
 														? t(
-																`Kiwy 就绪 · ${Math.round(audioIntelHealth.diarization.vramMb + audioIntelHealth.audioJev.vramMb)} MB VRAM`,
-																`Kiwy Ready · ${Math.round(audioIntelHealth.diarization.vramMb + audioIntelHealth.audioJev.vramMb)} MB VRAM`,
+																`Kiwy 就绪 · ${Math.round(audioIntelHealth.diarization.vramMb + audioIntelHealth.turnDetection.vramMb + audioIntelHealth.audioJev.vramMb)} MB VRAM`,
+																`Kiwy Ready · ${Math.round(audioIntelHealth.diarization.vramMb + audioIntelHealth.turnDetection.vramMb + audioIntelHealth.audioJev.vramMb)} MB VRAM`,
 															)
 														: audioIntelEnabled
 															? t('Kiwy 未连接', 'Kiwy Offline')

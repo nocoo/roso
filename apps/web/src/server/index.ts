@@ -22,6 +22,7 @@ import { AppSettingsStore, type UpdateAppSettingsInput } from './appSettings.ts'
 import {
 	analyzeTurnAudio,
 	connectDiarizationStream,
+	connectTurnDetectionStream,
 	offlineAudioIntelHealth,
 	probeKiwyAudioIntel,
 } from './audioIntel.ts'
@@ -34,13 +35,11 @@ import {
 import { MeetingOrchestrator } from './orchestrator.ts'
 import { PluginHost, resolveSafeArtifactPath } from './pluginHost.ts'
 import {
-	DEFAULT_SEGMENTATION_MODEL,
 	GeminiSttProvider,
 	isValidLarkyGatewayUrl,
 	KiwyBatchSttProvider,
 	LarkyMaiSttProvider,
 	type LlmProvider,
-	MagpieJevSegmentDecider,
 	MagpieLlmProvider,
 	MockLlmProvider,
 	MockSttProvider,
@@ -450,53 +449,6 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			return new MockSttProvider()
 		}
 		const { apiKey } = settings.resolveSttAuth()
-		const llmCfg = settings.get().llm
-		const segmentDecider = new MagpieJevSegmentDecider({
-			baseUrl: process.env.SEGMENTATION_BASE_URL?.trim() || llmCfg.baseUrl,
-			apiKey: process.env.SEGMENTATION_API_KEY ?? llmCfg.apiKey,
-			model: process.env.SEGMENTATION_MODEL?.trim() || DEFAULT_SEGMENTATION_MODEL,
-			onDecisionStart: (meta) => {
-				const trackLabel = meta.track === 'mic' ? '我' : '远端'
-				broadcast({
-					type: 'telemetry_event',
-					entry: {
-						id: meta.id,
-						at: new Date().toISOString(),
-						kind: 'jev',
-						status: 'running',
-						label: 'Jev 评估句末分段…',
-						detail: `${trackLabel} · 句号确认后评估`,
-						model: meta.model,
-					},
-				})
-			},
-			onDecision: (meta) => {
-				const trackLabel = meta.track === 'mic' ? '我' : '远端'
-				const pct =
-					typeof meta.confidence === 'number' ? ` · ${Math.round(meta.confidence * 100)}%` : ''
-				broadcast({
-					type: 'telemetry_event',
-					entry: {
-						id: meta.id,
-						at: new Date().toISOString(),
-						kind: 'jev',
-						status: meta.outcome,
-						label:
-							meta.outcome === 'wait'
-								? 'Jev 暂不分段'
-								: meta.outcome === 'split'
-									? 'Jev 确认分段'
-									: 'Jev 兜底分段',
-						detail:
-							meta.outcome === 'wait'
-								? `${trackLabel} · 累积上下文第 ${meta.waitCount + 1} 轮${pct}`
-								: `${trackLabel} · 句末段落完整${pct}`,
-						latencyMs: meta.latencyMs,
-						model: meta.model,
-					},
-				})
-			},
-		})
 		if (cfg.provider === 'mai') {
 			const maiAuth = settings.resolveMaiAuth()
 			return new LarkyMaiSttProvider({
@@ -504,7 +456,6 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				apiKey: maiAuth.apiKey,
 				streamingDeployment: cfg.maiStreamingDeployment,
 				fastModel: cfg.maiFastModel,
-				segmentDecider,
 			})
 		}
 		return new GeminiSttProvider({
@@ -512,7 +463,6 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			apiKey,
 			streamingModel: cfg.streamingModel,
 			batchModel: cfg.batchModel,
-			segmentDecider,
 		})
 	}
 
@@ -573,10 +523,25 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					onClose,
 				})
 			},
-			analyzeTurnParalinguistics: async ({ wavPath, startMs, endMs }) => {
+			getTurnDetectionClient: async ({ meetingId, track, onTick, onClose }) => {
 				const snap = settings.get()
 				const cfg = snap.audioIntel
 				if (!cfg.enabled || (cfg.profile !== 'lite' && cfg.profile !== 'full')) return null
+				const health = await checkAudioIntelHealth()
+				if (!health.reachable || !health.turnDetection.ready) return null
+				return connectTurnDetectionStream({
+					kiwyBaseUrl: snap.stt.kiwyBaseUrl,
+					model: cfg.turnDetectionModel,
+					meetingId,
+					track,
+					onTick,
+					onClose,
+				})
+			},
+			analyzeTurnParalinguistics: async ({ wavPath, startMs, endMs }) => {
+				const snap = settings.get()
+				const cfg = snap.audioIntel
+				if (!cfg.enabled || cfg.profile !== 'full') return null
 				const health = await checkAudioIntelHealth()
 				if (!health.reachable || !health.audioJev.ready) return null
 				return analyzeTurnAudio({
@@ -585,7 +550,6 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					wavPath,
 					startMs,
 					endMs,
-					profile: cfg.profile,
 				})
 			},
 			getReasoningEffort: () => settings.get().llm.reasoningEffort,
@@ -800,7 +764,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 						ok: health.reachable,
 						latencyMs,
 						message: health.reachable
-							? `Kiwy 音频智能就绪 (${health.profile} · ${health.diarization.model} ${health.diarization.vramMb} MB${health.audioJev.ready ? ` · ${health.audioJev.model} 就绪` : ''})`
+							? `Kiwy 音频智能就绪 (${health.profile} · ${health.diarization.model} ${health.diarization.vramMb} MB${health.turnDetection.ready ? ` · ${health.turnDetection.model} ${health.turnDetection.vramMb} MB` : ''}${health.audioJev.ready ? ` · ${health.audioJev.model} 就绪` : ''})`
 							: health.error || 'Kiwy 本地网关未运行',
 						health,
 					})

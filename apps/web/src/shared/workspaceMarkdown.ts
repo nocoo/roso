@@ -130,9 +130,20 @@ export function serializeTranscriptToMarkdown(
 			lines.push('')
 			lines.push(`> 译：${turn.translation.trim()}`)
 		}
-		const paraMeta = turn.paralinguistics
-			? ` emotion=${turn.paralinguistics.emotion} conflict=${turn.paralinguistics.conflictScore.toFixed(2)}`
-			: ''
+		const paraParts: string[] = []
+		if (turn.paralinguistics) {
+			paraParts.push(
+				`emotion=${turn.paralinguistics.emotion}`,
+				`conflict=${turn.paralinguistics.conflictScore.toFixed(2)}`,
+			)
+			if ((turn.paralinguistics.hesitationScore ?? 0) >= 0.55) {
+				paraParts.push(`hesitation=${(turn.paralinguistics.hesitationScore ?? 0).toFixed(2)}`)
+			}
+			if ((turn.paralinguistics.urgencyScore ?? 0) >= 0.55) {
+				paraParts.push(`urgency=${(turn.paralinguistics.urgencyScore ?? 0).toFixed(2)}`)
+			}
+		}
+		const paraMeta = paraParts.length > 0 ? ` ${paraParts.join(' ')}` : ''
 		lines.push(
 			`<!-- roso:turn id=${turn.id} track=${turn.track} startMs=${turn.startMs} endMs=${turn.endMs}${paraMeta} -->`,
 		)

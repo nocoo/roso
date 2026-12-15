@@ -56,11 +56,11 @@ const CATEGORY_META: Record<
 		icon: typeof Scissors
 	}
 > = {
-	jev: {
-		label: 'Jev 分段',
-		labelEn: 'Jev Split',
-		shortLabel: 'Jev',
-		shortLabelEn: 'Jev',
+	atd: {
+		label: 'ATD 分段',
+		labelEn: 'ATD Split',
+		shortLabel: 'ATD',
+		shortLabelEn: 'ATD',
 		icon: Scissors,
 	},
 	diarization: {
@@ -117,7 +117,7 @@ const CATEGORY_META: Record<
 
 const FILTER_ORDER: readonly FilterKind[] = [
 	'all',
-	'jev',
+	'atd',
 	'diarization',
 	'audio_jev',
 	'workspace',
@@ -266,7 +266,7 @@ export function SystemMonitorPanel({
 	const topLedState: SubsystemHealth =
 		summary.subsystems.daemon.status === 'error' ? 'error' : summary.anyBusy ? 'busy' : 'ok'
 
-	const jevStats = summary.categoryStats.jev
+	const atdStats = summary.categoryStats.atd
 
 	return (
 		<Popover open={open} onOpenChange={setOpen}>
@@ -296,7 +296,7 @@ export function SystemMonitorPanel({
 							</PopoverTrigger>
 						</TooltipTrigger>
 						<TooltipContent side="right">
-							{`${summary.subsystems.daemon.label} · Helper ${summary.subsystems.helper.label} · Kiwy ${summary.subsystems.audioIntel.label} · Jev ${summary.subsystems.jev.label}`}
+							{`${summary.subsystems.daemon.label} · Helper ${summary.subsystems.helper.label} · Kiwy ${summary.subsystems.audioIntel.label} · ATD ${summary.subsystems.atd.label}`}
 						</TooltipContent>
 					</Tooltip>
 				</div>
@@ -342,7 +342,7 @@ export function SystemMonitorPanel({
 									{ key: 'helper', code: 'HLP', name: 'Helper', node: summary.subsystems.helper },
 									{ key: 'stt', code: 'STT', name: 'STT', node: summary.subsystems.stt },
 									{ key: 'llm', code: 'LLM', name: 'LLM', node: summary.subsystems.llm },
-									{ key: 'jev', code: 'JEV', name: 'Jev', node: summary.subsystems.jev },
+									{ key: 'atd', code: 'ATD', name: 'ATD', node: summary.subsystems.atd },
 								] as const
 							).map((item) => (
 								<div
@@ -450,9 +450,9 @@ export function SystemMonitorPanel({
 									node: summary.subsystems.translation,
 								},
 								{
-									key: 'jev',
-									title: t('Jev 语义分段', 'Jev Splitter'),
-									node: summary.subsystems.jev,
+									key: 'atd',
+									title: t('ATD 声学分段', 'ATD Splitter'),
+									node: summary.subsystems.atd,
 								},
 								{
 									key: 'audioIntel',
@@ -508,21 +508,21 @@ export function SystemMonitorPanel({
 							})}
 						</div>
 
-						{(filter === 'all' || filter === 'jev') && jevStats.total > 0 ? (
+						{(filter === 'all' || filter === 'atd') && atdStats.total > 0 ? (
 							<div className="flex flex-wrap items-center gap-1.5 rounded-basalt-md bg-basalt-muted/40 px-2.5 py-1.5 text-basalt-xs">
 								<Scissors className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
 								<span className="font-medium text-basalt-foreground">
-									{t('Jev 分段决策', 'Jev Split Decisions')}
+									{t('ATD 分段决策', 'ATD Turn Detection')}
 								</span>
 								<Badge tone="success">
-									{t('确认分段', 'Split')} {jevStats.split}
+									{t('完句分段', 'Split')} {atdStats.split}
 								</Badge>
 								<Badge tone="warning">
-									{t('暂不分段', 'Hold')} {jevStats.wait}
+									{t('续说按住', 'Hold')} {atdStats.wait}
 								</Badge>
-								{jevStats.fallback > 0 ? (
+								{atdStats.error > 0 || atdStats.fallback > 0 ? (
 									<Badge tone="danger">
-										{t('兜底', 'Fallback')} {jevStats.fallback}
+										{t('兜底', 'Fallback')} {atdStats.error + atdStats.fallback}
 									</Badge>
 								) : null}
 							</div>

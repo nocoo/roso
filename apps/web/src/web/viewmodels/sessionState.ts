@@ -555,7 +555,7 @@ export interface SystemMonitorSummary {
 		stt: SubsystemNodeSummary
 		llm: SubsystemNodeSummary
 		translation: SubsystemNodeSummary
-		jev: SubsystemNodeSummary
+		atd: SubsystemNodeSummary
 		audioIntel: SubsystemNodeSummary
 	}
 	categoryStats: Record<AiTelemetryKind, TelemetryCategoryStats>
@@ -566,7 +566,7 @@ export interface SystemMonitorSummary {
 }
 
 const TELEMETRY_KINDS: readonly AiTelemetryKind[] = [
-	'jev',
+	'atd',
 	'stt',
 	'diarization',
 	'audio_jev',
@@ -657,33 +657,50 @@ export function summarizeSystemMonitor(input: {
 				? t('就绪', 'Ready')
 				: t('待命', 'Idle')
 
-	const jevLatest = categoryStats.jev.latest
-	const jevRunning = categoryStats.jev.running > 0
-	let jevStatus: SubsystemHealth = isMockStt ? 'idle' : 'ok'
-	let jevLabel = isMockStt ? t('模拟跳过', 'Mock') : t('待命', 'Idle')
-	if (jevRunning) {
-		jevStatus = 'busy'
-		jevLabel = t('评估中', 'Evaluating')
-	} else if (jevLatest) {
-		if (jevLatest.status === 'wait') {
-			jevStatus = 'busy'
-			jevLabel = t('暂不分段', 'Hold')
-		} else if (jevLatest.status === 'split') {
-			jevStatus = 'ok'
-			jevLabel = t('已分段', 'Split')
-		} else if (jevLatest.status === 'fallback') {
-			jevStatus = 'error'
-			jevLabel = t('兜底分段', 'Fallback')
-		}
-	}
-
 	const audioIntelEnabled = Boolean(
 		input.settings?.audioIntel.enabled && input.settings.audioIntel.profile !== 'off',
 	)
+	const atdProfileActive = Boolean(
+		audioIntelEnabled &&
+			(input.settings?.audioIntel.profile === 'lite' ||
+				input.settings?.audioIntel.profile === 'full'),
+	)
+	const atdReady = Boolean(
+		input.audioIntelHealth?.reachable && input.audioIntelHealth.turnDetection.ready,
+	)
+	const atdLatest = categoryStats.atd.latest
+	const atdRunning =
+		categoryStats.atd.running > 0 || (input.audioIntelHealth?.turnDetection.activeSessions ?? 0) > 0
+	let atdStatus: SubsystemHealth = atdProfileActive ? (atdReady ? 'ok' : 'idle') : 'ok'
+	let atdLabel = isMockStt
+		? t('模拟跳过', 'Mock')
+		: atdProfileActive && atdReady
+			? t('声学就绪', 'ATD Ready')
+			: t('规则兜底', 'Rule Fallback')
+	if (atdLatest) {
+		if (atdLatest.status === 'wait') {
+			atdStatus = 'busy'
+			atdLabel = t('续说按住', 'Hold')
+		} else if (atdLatest.status === 'split') {
+			atdStatus = 'ok'
+			atdLabel = t('已分段', 'Split')
+		} else if (atdLatest.status === 'ok') {
+			atdStatus = 'ok'
+			atdLabel = t('短应答', 'Backchannel')
+		} else if (atdLatest.status === 'fallback' || atdLatest.status === 'error') {
+			atdStatus = 'error'
+			atdLabel = t('规则兜底', 'Fallback')
+		}
+	} else if (atdRunning) {
+		atdStatus = 'busy'
+		atdLabel = t('监听中', 'Listening')
+	}
+
 	const diarRunning =
 		categoryStats.diarization.running > 0 ||
 		categoryStats.audio_jev.running > 0 ||
-		(input.audioIntelHealth?.diarization.activeSessions ?? 0) > 0
+		(input.audioIntelHealth?.diarization.activeSessions ?? 0) > 0 ||
+		(input.audioIntelHealth?.turnDetection.activeSessions ?? 0) > 0
 	const diarError =
 		categoryStats.diarization.latest?.status === 'error' ||
 		categoryStats.audio_jev.latest?.status === 'error'
@@ -693,6 +710,7 @@ export function summarizeSystemMonitor(input: {
 	} else if (input.audioIntelHealth?.reachable) {
 		const totalVram = Math.round(
 			(input.audioIntelHealth.diarization.vramMb || 0) +
+				(input.audioIntelHealth.turnDetection.vramMb || 0) +
 				(input.audioIntelHealth.audioJev.vramMb || 0),
 		)
 		const vramLabel =
@@ -723,7 +741,7 @@ export function summarizeSystemMonitor(input: {
 	const anyBusy =
 		llmRunning ||
 		trRunning ||
-		jevRunning ||
+		atdRunning ||
 		sttRunning ||
 		diarRunning ||
 		input.telemetry.some((t) => t.status === 'running')
@@ -769,10 +787,10 @@ export function summarizeSystemMonitor(input: {
 				label: trLabel,
 				meta: shortTrModel,
 			},
-			jev: {
-				status: jevStatus,
-				label: jevLabel,
-				meta: 'jev',
+			atd: {
+				status: atdStatus,
+				label: atdLabel,
+				meta: atdProfileActive && atdReady ? 'ATD' : 'Rules',
 			},
 			audioIntel: audioIntelNode,
 		},
@@ -790,7 +808,7 @@ export type LiveAgentCapsuleKey =
 	| 'stt'
 	| 'diarization'
 	| 'audio_jev'
-	| 'jev'
+	| 'atd'
 	| 'workspace'
 	| 'translation'
 
@@ -810,7 +828,7 @@ export interface LiveStageModelsSummary {
 	stt: LiveStageModelChip
 	diarization?: LiveStageModelChip
 	audioJev?: LiveStageModelChip
-	jev: LiveStageModelChip
+	atd: LiveStageModelChip
 	workspace: LiveStageModelChip
 	translation: LiveStageModelChip
 }
@@ -832,21 +850,21 @@ export function deriveLiveStageModels(input: {
 	let latestStt: AiTelemetryEntry | undefined
 	let latestDiarization: AiTelemetryEntry | undefined
 	let latestAudioJev: AiTelemetryEntry | undefined
-	let latestJev: AiTelemetryEntry | undefined
+	let latestAtd: AiTelemetryEntry | undefined
 	let latestWorkspace: AiTelemetryEntry | undefined
 	let latestTranslation: AiTelemetryEntry | undefined
 	for (const entry of input.telemetry) {
 		if (entry.kind === 'stt' && !latestStt) latestStt = entry
 		else if (entry.kind === 'diarization' && !latestDiarization) latestDiarization = entry
 		else if (entry.kind === 'audio_jev' && !latestAudioJev) latestAudioJev = entry
-		else if (entry.kind === 'jev' && !latestJev) latestJev = entry
+		else if (entry.kind === 'atd' && !latestAtd) latestAtd = entry
 		else if (entry.kind === 'workspace' && !latestWorkspace) latestWorkspace = entry
 		else if (entry.kind === 'translation' && !latestTranslation) latestTranslation = entry
 		if (
 			latestStt &&
 			latestDiarization &&
 			latestAudioJev &&
-			latestJev &&
+			latestAtd &&
 			latestWorkspace &&
 			latestTranslation
 		) {
@@ -925,11 +943,7 @@ export function deriveLiveStageModels(input: {
 	}
 
 	let audioJevChip: LiveStageModelChip | undefined
-	if (
-		audioIntelOn &&
-		input.settings &&
-		(input.settings.audioIntel.profile === 'lite' || input.settings.audioIntel.profile === 'full')
-	) {
+	if (audioIntelOn && input.settings?.audioIntel.profile === 'full') {
 		const rawJevAudioModel =
 			latestAudioJev?.model ||
 			input.audioIntelHealth?.audioJev.model ||
@@ -943,7 +957,7 @@ export function deriveLiveStageModels(input: {
 		let audioJevDetail =
 			latestAudioJev?.detail ||
 			latestAudioJev?.label ||
-			t('逐句分析情绪与冲突倾向', 'Per-turn emotion & tone analysis')
+			t('逐句分析情绪、冲突、犹豫与紧迫度', 'Per-turn emotion, conflict, hesitation & urgency')
 		if (input.paused) {
 			audioJevState = 'idle'
 			audioJevStatus = t('已暂停', 'Paused')
@@ -981,35 +995,64 @@ export function deriveLiveStageModels(input: {
 		}
 	}
 
-	const jevModel =
-		latestJev?.model || input.settings?.stt.segmentationModel || 'typesafe/jev-latest'
-	let jevState: LiveStageModelState = 'idle'
-	let jevStatusText = isMockStt ? t('模拟模式', 'Mock') : t('待命', 'Standby')
-	let jevDetail = isMockStt
+	const atdWanted = Boolean(
+		audioIntelOn &&
+			(input.settings?.audioIntel.profile === 'lite' ||
+				input.settings?.audioIntel.profile === 'full'),
+	)
+	const atdReady = Boolean(
+		input.audioIntelHealth?.reachable && input.audioIntelHealth.turnDetection.ready,
+	)
+	const atdModel =
+		latestAtd?.model ||
+		(atdWanted
+			? input.audioIntelHealth?.turnDetection.model ||
+				input.settings?.audioIntel.turnDetectionModel ||
+				'turn-detection/default'
+			: t('规则兜底分段', 'Rule-Based Splitter'))
+	let atdState: LiveStageModelState = atdWanted && atdReady ? 'ok' : 'idle'
+	let atdStatusText = isMockStt
+		? t('模拟模式', 'Mock')
+		: atdWanted && atdReady
+			? t('声学就绪', 'ATD Ready')
+			: t('规则兜底', 'Rule Fallback')
+	let atdDetail = isMockStt
 		? t('本地模拟分段', 'Local mock segmentation')
-		: t('句末确认后评估语义分段', 'Semantic boundary evaluation')
+		: atdWanted
+			? t('Fish ATD 320ms 声学完句检测', 'Fish ATD 320ms acoustic turn detection')
+			: t('句号静置 + 静音时长兜底分段', 'Period settle + silence fallback splitter')
 	if (input.paused) {
-		jevState = 'idle'
-		jevStatusText = t('已暂停', 'Paused')
-	} else if (latestJev) {
-		if (latestJev.status === 'running') {
-			jevState = 'busy'
-			jevStatusText = t('评估中', 'Evaluating')
-			jevDetail = latestJev.label || t('评估句末分段…', 'Evaluating boundary…')
-		} else if (latestJev.status === 'wait') {
-			jevState = 'wait'
-			jevStatusText = t('暂不分段', 'Hold')
-			jevDetail = latestJev.detail || latestJev.label || t('等待更多上下文', 'Waiting for context')
-		} else if (latestJev.status === 'split' || latestJev.status === 'ok') {
-			jevState = 'ok'
-			jevStatusText = t('已分段', 'Split')
-			jevDetail = latestJev.detail || latestJev.label || t('确认分段', 'Confirmed split')
-		} else if (latestJev.status === 'fallback' || latestJev.status === 'error') {
-			jevState = 'error'
-			jevStatusText = t('兜底分段', 'Fallback')
-			jevDetail = latestJev.detail || latestJev.label || t('兜底切分', 'Fallback split')
+		atdState = 'idle'
+		atdStatusText = t('已暂停', 'Paused')
+	} else if (latestAtd) {
+		if (latestAtd.status === 'running') {
+			atdState = 'busy'
+			atdStatusText = t('检测中', 'Active')
+			atdDetail = latestAtd.detail || latestAtd.label
+		} else if (latestAtd.status === 'wait') {
+			atdState = 'wait'
+			atdStatusText = t('续说按住', 'Hold')
+			atdDetail =
+				latestAtd.detail || latestAtd.label || t('检测到续说，按住不分段', 'Speaker resumed')
+		} else if (latestAtd.status === 'split' || latestAtd.status === 'ok') {
+			atdState = 'ok'
+			atdStatusText = latestAtd.status === 'ok' ? t('短应答', 'Backchannel') : t('已分段', 'Split')
+			atdDetail = latestAtd.detail || latestAtd.label || t('声学完句分段', 'Acoustic turn end')
+		} else if (latestAtd.status === 'fallback' || latestAtd.status === 'error') {
+			atdState = 'error'
+			atdStatusText = t('规则兜底', 'Fallback')
+			atdDetail =
+				latestAtd.detail || latestAtd.label || t('ATD 断连，回退规则分段', 'Rule fallback')
 		}
+	} else if (
+		atdWanted &&
+		atdReady &&
+		(input.audioActive || (input.audioIntelHealth?.turnDetection.activeSessions ?? 0) > 0)
+	) {
+		atdState = 'busy'
+		atdStatusText = t('声学检测中', 'Streaming')
 	}
+	const atdVram = input.audioIntelHealth?.turnDetection.vramMb ?? 0
 
 	const llmModel = input.settings?.llm.model || latestWorkspace?.model || 'group/workflow'
 	const wsBusy = Boolean(input.aiStatus?.busy || latestWorkspace?.status === 'running')
@@ -1062,16 +1105,21 @@ export function deriveLiveStageModels(input: {
 		},
 		...(diarizationChip ? { diarization: diarizationChip } : {}),
 		...(audioJevChip ? { audioJev: audioJevChip } : {}),
-		jev: {
-			key: 'jev',
-			telemetryKind: 'jev',
+		atd: {
+			key: 'atd',
+			telemetryKind: 'atd',
 			label: t('分段', 'Split'),
-			title: t('Jev 语义分段 Agent', 'Jev Segmentation Agent'),
-			model: jevModel,
-			state: jevState,
-			statusText: jevStatusText,
-			detail: jevDetail,
-			meta: t('句号确认 + 语义兜底', 'Period settle + semantic gate'),
+			title: t('ATD 声学分段 Agent', 'ATD Turn Detection Agent'),
+			model: atdModel,
+			state: atdState,
+			statusText: atdStatusText,
+			detail: atdDetail,
+			meta:
+				atdVram >= 1024
+					? `${(atdVram / 1024).toFixed(1)} GB VRAM`
+					: atdWanted && atdReady
+						? '320ms RT'
+						: t('句号 + 静音兜底', 'Period + silence fallback'),
 		},
 		workspace: {
 			key: 'workspace',

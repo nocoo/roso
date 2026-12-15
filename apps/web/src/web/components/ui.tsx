@@ -279,13 +279,25 @@ export function ParalinguisticBadge({
 	const base = EMOTION_BADGE_META[paralinguistics.emotion] ?? EMOTION_BADGE_META.calm
 	const baseLabel = locale === 'en' ? base.labelEn : base.label
 	const isConflict = paralinguistics.conflictScore >= 0.65
-	const tone = isConflict ? 'danger' : base.tone
-	const label = isConflict ? `${baseLabel} · ${t('冲突', 'Conflict')}` : baseLabel
+	const isUrgent = (paralinguistics.urgencyScore ?? 0) >= 0.65
+	const isHesitant = (paralinguistics.hesitationScore ?? 0) >= 0.65
+	const tone = isConflict ? 'danger' : isUrgent ? 'warning' : base.tone
+	const cues: string[] = []
+	if (isConflict) cues.push(t('冲突', 'Conflict'))
+	if (isUrgent) cues.push(t('紧迫', 'Urgent'))
+	if (isHesitant) cues.push(t('犹豫', 'Hesitant'))
+	const label = cues.length > 0 ? `${baseLabel} · ${cues.join(' · ')}` : baseLabel
 	const confPct = Math.round(paralinguistics.emotionConfidence * 100)
 	const conflictPct = Math.round(paralinguistics.conflictScore * 100)
 	const tip = [
 		`${t('情绪', 'Emotion')}: ${baseLabel} (${confPct}%)`,
 		`${t('冲突倾向', 'Tension')}: ${conflictPct}%`,
+		paralinguistics.hesitationScore !== undefined
+			? `${t('犹豫', 'Hesitation')}: ${Math.round(paralinguistics.hesitationScore * 100)}%`
+			: null,
+		paralinguistics.urgencyScore !== undefined
+			? `${t('紧迫', 'Urgency')}: ${Math.round(paralinguistics.urgencyScore * 100)}%`
+			: null,
 		paralinguistics.language ? `${t('语种', 'Lang')}: ${paralinguistics.language}` : null,
 	]
 		.filter(Boolean)

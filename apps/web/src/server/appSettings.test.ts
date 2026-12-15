@@ -249,22 +249,24 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(pubAfter.translationLlm.hasApiKey, false)
 			assert.equal(pubAfter.stt.hasApiKey, true)
 			assert.equal(pubAfter.stt.apiKeySource, 'custom')
-			assert.equal(pubAfter.stt.segmentationModel, 'typesafe/jev-latest')
 			assert.equal(pubAfter.audioIntel.enabled, false)
 			assert.equal(pubAfter.audioIntel.profile, 'full')
 			assert.equal(pubAfter.audioIntel.diarizationModel, 'diarization/default')
+			assert.equal(pubAfter.audioIntel.turnDetectionModel, 'turn-detection/default')
 			assert.equal(pubAfter.audioIntel.audioJevModel, 'audio-decision/default')
 			const updatedIntel = store.update({
 				audioIntel: {
 					enabled: true,
 					profile: 'diarization',
 					diarizationModel: 'nemotron-3-diarization-8bit',
+					turnDetectionModel: 'realtime1-mini-atd-8bit',
 					audioJevModel: 'qwen-audio-3.1-jev-4bit',
 				},
 			})
 			assert.equal(updatedIntel.audioIntel.enabled, true)
 			assert.equal(updatedIntel.audioIntel.profile, 'diarization')
 			assert.equal(updatedIntel.audioIntel.diarizationModel, 'nemotron-3-diarization-8bit')
+			assert.equal(updatedIntel.audioIntel.turnDetectionModel, 'realtime1-mini-atd-8bit')
 			assert.equal(updatedIntel.audioIntel.audioJevModel, 'qwen-audio-3.1-jev-4bit')
 			// Empty patch preserves existing values across all fallback branches
 			const unchanged = store.update({})
@@ -273,15 +275,10 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(unchanged.translationLlm.reasoningEffort, 'medium')
 			store.close()
 
-			const reopened = new AppSettingsStore(
-				dbPath,
-				{ SEGMENTATION_MODEL: 'custom/jev-v2' },
-				magpiePath,
-				null,
-			)
+			const reopened = new AppSettingsStore(dbPath, {}, magpiePath, null)
 			assert.equal(
-				reopened.getPublic({ meetingCount: 0, turnCount: 0 }).stt.segmentationModel,
-				'custom/jev-v2',
+				reopened.getPublic({ meetingCount: 0, turnCount: 0 }).audioIntel.turnDetectionModel,
+				'realtime1-mini-atd-8bit',
 			)
 			const loaded = reopened.get()
 			assert.equal(loaded.theme, 'dark')

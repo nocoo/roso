@@ -11,7 +11,6 @@ export const DEFAULT_MAI_STREAMING_DEPLOYMENT = ''
 export const DEFAULT_MAI_FAST_MODEL = ''
 export const DEFAULT_KIWY_BASE_URL = 'http://127.0.0.1:37070/v1'
 export const DEFAULT_KIWY_STT_MODEL = 'stt/default'
-export const DEFAULT_SEGMENTATION_MODEL = 'typesafe/jev-latest'
 
 const BLOCKED_GATEWAY_HOSTS = new Set(['0.0.0.0', 'metadata.google.internal', 'metadata.goog'])
 
@@ -56,202 +55,11 @@ export function buildLarkyMaiRealtimeWsUrl(baseUrl: string): string {
 	return `${clean}/mai/v1/realtime?intent=transcription`
 }
 
-export type SegmentDecision = 'split' | 'wait'
-
-export interface SegmentDecisionInput {
-	track: AudioTrack
-	text: string
-	followingText?: string
-	sentenceCount?: number
-	silenceMs: number
-	speechDurationMs: number
-	waitCount: number
-}
-
-export interface SegmentDecider {
-	decideSplit(input: SegmentDecisionInput): Promise<SegmentDecision>
-}
-
-export interface MagpieJevSegmentDeciderOptions {
-	baseUrl: string
-	apiKey?: string
-	model?: string
-	timeoutMs?: number
-	fetchImpl?: typeof globalThis.fetch
-	onDecisionStart?: (meta: {
-		id: string
-		track: AudioTrack
-		silenceMs: number
-		waitCount: number
-		model: string
-	}) => void
-	onDecision?: (meta: {
-		id: string
-		track: AudioTrack
-		decision: SegmentDecision
-		outcome: 'split' | 'wait' | 'fallback'
-		confidence?: number
-		waitProb?: number
-		latencyMs: number
-		silenceMs: number
-		waitCount: number
-		model: string
-	}) => void
-}
-
-export class MagpieJevSegmentDecider implements SegmentDecider {
-	private readonly baseUrl: string
-	private readonly apiKey: string
-	private readonly model: string
-	private readonly timeoutMs: number
-	private readonly fetchFn: typeof globalThis.fetch
-	private readonly onDecisionStart?: MagpieJevSegmentDeciderOptions['onDecisionStart']
-	private readonly onDecision?: MagpieJevSegmentDeciderOptions['onDecision']
-	private seq = 0
-
-	constructor(options: MagpieJevSegmentDeciderOptions) {
-		this.baseUrl = options.baseUrl.replace(/\/+$/, '')
-		this.apiKey = (options.apiKey ?? '').trim()
-		this.model = options.model?.trim() || DEFAULT_SEGMENTATION_MODEL
-		this.timeoutMs = options.timeoutMs ?? 1800
-		this.fetchFn = options.fetchImpl ?? globalThis.fetch
-		this.onDecisionStart = options.onDecisionStart
-		this.onDecision = options.onDecision
-	}
-
-	async decideSplit(input: SegmentDecisionInput): Promise<SegmentDecision> {
-		const candidateParagraph = input.text.trim()
-		if (!candidateParagraph || !this.baseUrl) return 'split'
-
-		const id = `jev-${++this.seq}`
-		const t0 = performance.now()
-		const silenceMs = Math.round(input.silenceMs)
-		this.onDecisionStart?.({
-			id,
-			track: input.track,
-			silenceMs,
-			waitCount: input.waitCount,
-			model: this.model,
-		})
-
-		const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-		if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`
-
-		try {
-			const res = await this.fetchFn(`${this.baseUrl}/systemone`, {
-				method: 'POST',
-				headers,
-				signal: AbortSignal.timeout(this.timeoutMs),
-				body: JSON.stringify({
-					model: this.model,
-					state: {
-						track: input.track,
-						candidate_paragraph: candidateParagraph.slice(-1200),
-						following_context: (input.followingText ?? '').trim().slice(0, 300),
-						sentence_count: input.sentenceCount ?? 1,
-						silence_ms: silenceMs,
-						speech_duration_ms: Math.round(input.speechDurationMs),
-						wait_count: input.waitCount,
-					},
-					questions: {
-						segment_action: {
-							type: 'choice',
-							instructions:
-								'A sentence-ending period has settled in live meeting speech. Decide whether to split candidate_paragraph into a finalized transcript block now (so it can be translated cleanly), or wait for more sentences so translation has sufficient coherent context.',
-							criteria: {
-								split:
-									'candidate_paragraph expresses a complete, self-contained logical point with enough standalone context for accurate translation (or following_context shifts to a new point, or the paragraph is already substantial).',
-								wait: 'candidate_paragraph is still too short, fragmentary, or logically coupled to following speech (e.g. lead-in, setup, rhetorical question, or premise) such that waiting for 1-2 more sentences yields noticeably better translation context.',
-							},
-						},
-					},
-				}),
-			})
-			const latencyMs = Math.round(performance.now() - t0)
-			if (!res.ok) {
-				this.onDecision?.({
-					id,
-					track: input.track,
-					decision: 'split',
-					outcome: 'fallback',
-					latencyMs,
-					silenceMs,
-					waitCount: input.waitCount,
-					model: this.model,
-				})
-				return 'split'
-			}
-
-			const data = (await res.json()) as {
-				answers?: {
-					segment_action?: {
-						choice?: string
-						confidence?: number
-						probabilities?: Record<string, number>
-					}
-				}
-			}
-			const answer = data.answers?.segment_action
-			const waitProb = answer?.probabilities?.wait
-			const confidence = typeof answer?.confidence === 'number' ? answer.confidence : undefined
-			if (answer?.choice !== 'wait') {
-				this.onDecision?.({
-					id,
-					track: input.track,
-					decision: 'split',
-					outcome: 'split',
-					confidence,
-					waitProb,
-					latencyMs,
-					silenceMs,
-					waitCount: input.waitCount,
-					model: this.model,
-				})
-				return 'split'
-			}
-			if (typeof waitProb === 'number' && waitProb < 0.55) {
-				this.onDecision?.({
-					id,
-					track: input.track,
-					decision: 'split',
-					outcome: 'fallback',
-					confidence,
-					waitProb,
-					latencyMs,
-					silenceMs,
-					waitCount: input.waitCount,
-					model: this.model,
-				})
-				return 'split'
-			}
-			this.onDecision?.({
-				id,
-				track: input.track,
-				decision: 'wait',
-				outcome: 'wait',
-				confidence,
-				waitProb,
-				latencyMs,
-				silenceMs,
-				waitCount: input.waitCount,
-				model: this.model,
-			})
-			return 'wait'
-		} catch {
-			// Fail open to period-based graduation so live transcription never stalls
-			this.onDecision?.({
-				id,
-				track: input.track,
-				decision: 'split',
-				outcome: 'fallback',
-				latencyMs: Math.round(performance.now() - t0),
-				silenceMs,
-				waitCount: input.waitCount,
-				model: this.model,
-			})
-			return 'split'
-		}
-	}
+export interface SttTurnSignal {
+	type: 'turn_start' | 'eager' | 'resumed' | 'turn_end' | 'backchannel' | 'third_party'
+	atMs: number
+	pEot?: number
+	pSpeak?: number
 }
 
 export function normalizeGeminiModelName(model: string): string {
@@ -402,6 +210,7 @@ export interface SttTranscriptEvent {
 export interface SttStreamSession {
 	pushPcm(track: AudioTrack, pcm16: Int16Array, timestampMs: number): void
 	commit(): void
+	notifyTurnSignal?(signal: SttTurnSignal): void
 	forceSplit?(options: { reason: 'speaker_change'; nextSpeakerLabel?: string }): void
 	setSpeakerLabel?(label: string): void
 	close(): Promise<void>
@@ -832,13 +641,10 @@ export class SilenceSegmenter {
 interface LiveParagraphTrackerOptions {
 	track: AudioTrack
 	onEvent: (event: SttTranscriptEvent) => void
-	segmentDecider?: SegmentDecider
 	sentenceSettleMs: number
 	sentenceRecentGraceMs: number
 	minParagraphChars: number
 	hardParagraphChars: number
-	jevCooldownMs: number
-	maxJevWaits: number
 	longPauseMs: number
 	maxParagraphMs: number
 	amplitudeThreshold: number
@@ -860,11 +666,8 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 	let periodCandidateHead = ''
 	let periodFirstSeenAtMs: number | null = null
 	let periodLastExtendedAtMs = 0
-	let jevWaitCount = 0
-	let lastWaitedHead = ''
-	let nextJevEligibleAtMs = 0
-	let decisionInFlight = false
-	let graduationGeneration = 0
+	let atdActive = false
+	let atdSpeaking = false
 	let hasSpeechInParagraph = false
 	let speechMsInParagraph = 0
 	let silentMsSinceSpeech = 0
@@ -878,11 +681,6 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		periodCandidateHead = ''
 		periodFirstSeenAtMs = null
 		periodLastExtendedAtMs = 0
-		jevWaitCount = 0
-		lastWaitedHead = ''
-		nextJevEligibleAtMs = 0
-		decisionInFlight = false
-		graduationGeneration += 1
 	}
 
 	const emitInterim = () => {
@@ -1066,58 +864,12 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 				return
 			}
 
-			if (decisionInFlight || !hasEnoughContext || !isCandidateSettled(nowMs)) return
+			if (!hasEnoughContext || !isCandidateSettled(nowMs)) return
 
-			if (jevWaitCount >= opts.maxJevWaits) {
-				graduateApprovedHead(candidate.head)
-				return
-			}
+			// Hold sentence-boundary split while Fish ATD detects continuous active speech
+			if (atdActive && atdSpeaking) return
 
-			if (lastWaitedHead) {
-				const hasNewSentence = candidate.head.length > lastWaitedHead.length
-				const cooldownElapsed = nowMs >= nextJevEligibleAtMs
-				const pausedAgain = silentMsSinceSpeech >= opts.sentenceSettleMs
-				if ((!hasNewSentence && !pausedAgain) || !cooldownElapsed) {
-					return
-				}
-			}
-
-			if (!opts.segmentDecider) {
-				graduateApprovedHead(candidate.head)
-				return
-			}
-
-			const targetHead = candidate.head
-			const gen = graduationGeneration
-			decisionInFlight = true
-			void opts.segmentDecider
-				.decideSplit({
-					track: opts.track,
-					text: targetHead,
-					followingText: candidate.tail,
-					sentenceCount: candidate.sentenceCount,
-					silenceMs: silentMsSinceSpeech,
-					speechDurationMs: speechMsInParagraph,
-					waitCount: jevWaitCount,
-				})
-				.then(
-					(decision) => {
-						if (closed || gen !== graduationGeneration) return
-						decisionInFlight = false
-						if (decision === 'wait') {
-							jevWaitCount += 1
-							lastWaitedHead = targetHead
-							nextJevEligibleAtMs = latestTimestampMs + opts.jevCooldownMs
-							return
-						}
-						graduateApprovedHead(targetHead)
-					},
-					() => {
-						if (closed || gen !== graduationGeneration) return
-						decisionInFlight = false
-						graduateApprovedHead(targetHead)
-					},
-				)
+			graduateApprovedHead(candidate.head)
 			return
 		}
 
@@ -1322,17 +1074,30 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 				emitInterim()
 			}
 		},
+		onTurnSignal(signal: SttTurnSignal) {
+			if (closed) return
+			atdActive = true
+			latestTimestampMs = Math.max(latestTimestampMs, signal.atMs)
+			if (signal.type === 'turn_start' || signal.type === 'resumed') {
+				atdSpeaking = true
+				return
+			}
+			if (signal.type === 'turn_end') {
+				atdSpeaking = false
+				if (pendingCommitFlush) return
+				const buffered = joinTranscriptSegment(committedText, hypothesisText).trim()
+				if (buffered) {
+					emitGraduatedChunk(buffered, '', '', hypothesisText)
+				}
+			}
+		},
 		flushOnDisconnect() {
 			if (closed) return
 			closed = true
-			graduationGeneration += 1
-			decisionInFlight = false
 			flushAll(false)
 		},
 		async prepareClose(waitForServerFlush: () => Promise<void>) {
 			closed = true
-			graduationGeneration += 1
-			decisionInFlight = false
 			pendingCommitFlush = true
 			await waitForServerFlush()
 			flushAll(false)
@@ -1345,13 +1110,10 @@ export interface GeminiSttOptions {
 	baseUrl?: string
 	streamingModel?: string
 	batchModel?: string
-	segmentDecider?: SegmentDecider
 	sentenceSettleMs?: number
 	sentenceRecentGraceMs?: number
 	minParagraphChars?: number
 	hardParagraphChars?: number
-	jevCooldownMs?: number
-	maxJevWaits?: number
 	longPauseMs?: number
 	maxParagraphMs?: number
 	amplitudeThreshold?: number
@@ -1374,13 +1136,10 @@ export class GeminiSttProvider implements SttProvider {
 	private readonly baseUrl: string
 	private readonly streamingModel: string
 	private readonly batchModel: string
-	private readonly segmentDecider?: SegmentDecider
 	private readonly sentenceSettleMs: number
 	private readonly sentenceRecentGraceMs: number
 	private readonly minParagraphChars: number
 	private readonly hardParagraphChars: number
-	private readonly jevCooldownMs: number
-	private readonly maxJevWaits: number
 	private readonly longPauseMs: number
 	private readonly maxParagraphMs: number
 	private readonly amplitudeThreshold: number
@@ -1394,13 +1153,10 @@ export class GeminiSttProvider implements SttProvider {
 		this.baseUrl = (options.baseUrl?.trim() || DEFAULT_GEMINI_API_BASE_URL).replace(/\/+$/, '')
 		this.streamingModel = options.streamingModel?.trim() || DEFAULT_GEMINI_STREAMING_MODEL
 		this.batchModel = options.batchModel?.trim() || DEFAULT_GEMINI_BATCH_MODEL
-		this.segmentDecider = options.segmentDecider
 		this.sentenceSettleMs = options.sentenceSettleMs ?? 2400
 		this.sentenceRecentGraceMs = options.sentenceRecentGraceMs ?? 1200
 		this.minParagraphChars = options.minParagraphChars ?? 90
 		this.hardParagraphChars = options.hardParagraphChars ?? 340
-		this.jevCooldownMs = options.jevCooldownMs ?? 3000
-		this.maxJevWaits = options.maxJevWaits ?? 2
 		this.longPauseMs = options.longPauseMs ?? 2800
 		this.maxParagraphMs = options.maxParagraphMs ?? 55_000
 		this.amplitudeThreshold = options.amplitudeThreshold ?? 380
@@ -1445,13 +1201,10 @@ export class GeminiSttProvider implements SttProvider {
 		const tracker = createLiveParagraphTracker({
 			track: options.track,
 			onEvent: options.onEvent,
-			segmentDecider: this.segmentDecider,
 			sentenceSettleMs: this.sentenceSettleMs,
 			sentenceRecentGraceMs: this.sentenceRecentGraceMs,
 			minParagraphChars: this.minParagraphChars,
 			hardParagraphChars: this.hardParagraphChars,
-			jevCooldownMs: this.jevCooldownMs,
-			maxJevWaits: this.maxJevWaits,
 			longPauseMs: this.longPauseMs,
 			maxParagraphMs: this.maxParagraphMs,
 			amplitudeThreshold: this.amplitudeThreshold,
@@ -1610,6 +1363,9 @@ export class GeminiSttProvider implements SttProvider {
 			commit() {
 				tracker.commit()
 			},
+			notifyTurnSignal(signal) {
+				tracker.onTurnSignal(signal)
+			},
 			forceSplit(splitOpts) {
 				tracker.forceSplit(splitOpts)
 			},
@@ -1760,13 +1516,10 @@ export interface LarkyMaiOptions {
 	apiKey: string
 	streamingDeployment?: string
 	fastModel?: string
-	segmentDecider?: SegmentDecider
 	sentenceSettleMs?: number
 	sentenceRecentGraceMs?: number
 	minParagraphChars?: number
 	hardParagraphChars?: number
-	jevCooldownMs?: number
-	maxJevWaits?: number
 	longPauseMs?: number
 	maxParagraphMs?: number
 	amplitudeThreshold?: number
@@ -1788,13 +1541,10 @@ export class LarkyMaiSttProvider implements SttProvider {
 	private readonly apiKey: string
 	private readonly streamingDeployment: string
 	private readonly fastModel: string
-	private readonly segmentDecider?: SegmentDecider
 	private readonly sentenceSettleMs: number
 	private readonly sentenceRecentGraceMs: number
 	private readonly minParagraphChars: number
 	private readonly hardParagraphChars: number
-	private readonly jevCooldownMs: number
-	private readonly maxJevWaits: number
 	private readonly longPauseMs: number
 	private readonly maxParagraphMs: number
 	private readonly amplitudeThreshold: number
@@ -1808,13 +1558,10 @@ export class LarkyMaiSttProvider implements SttProvider {
 		this.streamingDeployment =
 			options.streamingDeployment?.trim() || DEFAULT_MAI_STREAMING_DEPLOYMENT
 		this.fastModel = options.fastModel?.trim() || DEFAULT_MAI_FAST_MODEL
-		this.segmentDecider = options.segmentDecider
 		this.sentenceSettleMs = options.sentenceSettleMs ?? 2400
 		this.sentenceRecentGraceMs = options.sentenceRecentGraceMs ?? 1200
 		this.minParagraphChars = options.minParagraphChars ?? 90
 		this.hardParagraphChars = options.hardParagraphChars ?? 340
-		this.jevCooldownMs = options.jevCooldownMs ?? 3000
-		this.maxJevWaits = options.maxJevWaits ?? 2
 		this.longPauseMs = options.longPauseMs ?? 2800
 		this.maxParagraphMs = options.maxParagraphMs ?? 55_000
 		this.amplitudeThreshold = options.amplitudeThreshold ?? 380
@@ -1858,13 +1605,10 @@ export class LarkyMaiSttProvider implements SttProvider {
 		const tracker = createLiveParagraphTracker({
 			track: options.track,
 			onEvent: options.onEvent,
-			segmentDecider: this.segmentDecider,
 			sentenceSettleMs: this.sentenceSettleMs,
 			sentenceRecentGraceMs: this.sentenceRecentGraceMs,
 			minParagraphChars: this.minParagraphChars,
 			hardParagraphChars: this.hardParagraphChars,
-			jevCooldownMs: this.jevCooldownMs,
-			maxJevWaits: this.maxJevWaits,
 			longPauseMs: this.longPauseMs,
 			maxParagraphMs: this.maxParagraphMs,
 			amplitudeThreshold: this.amplitudeThreshold,
@@ -2034,6 +1778,9 @@ export class LarkyMaiSttProvider implements SttProvider {
 			},
 			commit() {
 				tracker.commit()
+			},
+			notifyTurnSignal(signal) {
+				tracker.onTurnSignal(signal)
 			},
 			forceSplit(splitOpts) {
 				tracker.forceSplit(splitOpts)

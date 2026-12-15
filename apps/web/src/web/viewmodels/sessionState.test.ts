@@ -561,57 +561,57 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(summaryErr.subsystems.daemon.status, 'error')
 		assert.equal(summaryErr.hasError, true)
 
-		const summaryJev = summarizeSystemMonitor({
+		const summaryAtd = summarizeSystemMonitor({
 			meetings: [],
 			settings: null,
 			helperReachable: false,
 			daemonError: null,
 			telemetry: [
 				{
-					id: 'jev-1',
+					id: 'atd-1',
 					at: '2026-12-09T01:03:00.000Z',
-					kind: 'jev',
+					kind: 'atd',
 					status: 'wait',
-					label: 'Jev 暂不分段',
+					label: 'ATD 检测到续说，按住不分段',
 				},
 			],
 			aiStatus: telState.aiStatus,
 		})
-		assert.equal(summaryJev.subsystems.jev.label, '暂不分段')
-		const summaryJevSplit = summarizeSystemMonitor({
+		assert.equal(summaryAtd.subsystems.atd.label, '续说按住')
+		const summaryAtdSplit = summarizeSystemMonitor({
 			meetings: [],
 			settings: null,
 			helperReachable: false,
 			daemonError: null,
 			telemetry: [
 				{
-					id: 'jev-2',
+					id: 'atd-2',
 					at: '2026-12-09T01:04:00.000Z',
-					kind: 'jev',
+					kind: 'atd',
 					status: 'split',
-					label: 'Jev 确认分段',
+					label: 'ATD 声学完句分段',
 				},
 			],
 			aiStatus: telState.aiStatus,
 		})
-		assert.equal(summaryJevSplit.subsystems.jev.label, '已分段')
-		const summaryJevFb = summarizeSystemMonitor({
+		assert.equal(summaryAtdSplit.subsystems.atd.label, '已分段')
+		const summaryAtdFb = summarizeSystemMonitor({
 			meetings: [],
 			settings: null,
 			helperReachable: false,
 			daemonError: null,
 			telemetry: [
 				{
-					id: 'jev-3',
+					id: 'atd-3',
 					at: '2026-12-09T01:05:00.000Z',
-					kind: 'jev',
+					kind: 'atd',
 					status: 'fallback',
-					label: 'Jev 兜底分段',
+					label: 'ATD 断连，回退规则分段',
 				},
 			],
 			aiStatus: telState.aiStatus,
 		})
-		assert.equal(summaryJevFb.subsystems.jev.label, '兜底分段')
+		assert.equal(summaryAtdFb.subsystems.atd.label, '规则兜底')
 	})
 
 	it('derives live stage model chips with request-active blinking states', () => {
@@ -646,12 +646,12 @@ describe('sessionState ViewModel reducer', () => {
 				batchProvider: 'auto' as const,
 				kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
 				kiwyModel: 'stt/default',
-				segmentationModel: 'typesafe/jev-latest',
 			},
 			audioIntel: {
 				enabled: false,
 				profile: 'full' as const,
 				diarizationModel: 'diarization/default',
+				turnDetectionModel: 'turn-detection/default',
 				audioJevModel: 'audio-decision/default',
 			},
 			translation: { enabled: false, targetLang: 'zh' as const, scope: 'auto' as const },
@@ -681,17 +681,17 @@ describe('sessionState ViewModel reducer', () => {
 			stats: { meetingCount: 0, turnCount: 0 },
 		}
 
-		// Active interim audio + Jev running + translation running
+		// Active interim audio + ATD running + translation running
 		const busy = deriveLiveStageModels({
 			settings: geminiSettings,
 			telemetry: [
 				{
-					id: 'jev-run',
+					id: 'atd-run',
 					at: '2026-12-09T01:05:00.000Z',
-					kind: 'jev',
+					kind: 'atd',
 					status: 'running',
-					label: 'Jev 评估句末分段…',
-					model: 'typesafe/jev-latest',
+					label: 'ATD 声学检测中…',
+					model: 'realtime1-mini-atd-8bit',
 				},
 				{
 					id: 'tr-run',
@@ -708,21 +708,21 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(busy.stt.model, 'gemini-transcribe-live-1')
 		assert.equal(busy.stt.state, 'busy')
-		assert.equal(busy.jev.model, 'typesafe/jev-latest')
-		assert.equal(busy.jev.state, 'busy')
+		assert.equal(busy.atd.model, 'realtime1-mini-atd-8bit')
+		assert.equal(busy.atd.state, 'busy')
 		assert.equal(busy.translation.model, 'group/coding-fast')
 		assert.equal(busy.translation.state, 'busy')
 
-		// STT error + Jev wait + translation error
+		// STT error + ATD wait + translation error
 		const errState = deriveLiveStageModels({
 			settings: geminiSettings,
 			telemetry: [
 				{
-					id: 'jev-wait',
+					id: 'atd-wait',
 					at: '2026-12-09T01:06:00.000Z',
-					kind: 'jev',
+					kind: 'atd',
 					status: 'wait',
-					label: 'Jev 暂不分段',
+					label: 'ATD 检测到续说，按住不分段',
 				},
 				{
 					id: 'tr-err',
@@ -745,18 +745,18 @@ describe('sessionState ViewModel reducer', () => {
 			translateEnabled: true,
 		})
 		assert.equal(errState.stt.state, 'error')
-		assert.equal(errState.jev.state, 'wait')
+		assert.equal(errState.atd.state, 'wait')
 		assert.equal(errState.translation.state, 'error')
 
 		const mockIdle = deriveLiveStageModels({
 			settings: { ...geminiSettings, stt: { ...geminiSettings.stt, provider: 'mock' } },
 			telemetry: [
 				{
-					id: 'jev-split',
+					id: 'atd-split',
 					at: '2026-12-09T01:07:00.000Z',
-					kind: 'jev',
+					kind: 'atd',
 					status: 'split',
-					label: 'Jev 确认分段',
+					label: 'ATD 声学完句分段',
 				},
 				{
 					id: 'tr-ok',
@@ -773,7 +773,7 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(mockIdle.stt.model, 'mock-stt')
 		assert.equal(mockIdle.stt.state, 'ok')
-		assert.equal(mockIdle.jev.state, 'ok')
+		assert.equal(mockIdle.atd.state, 'ok')
 		assert.equal(mockIdle.translation.state, 'idle')
 
 		const pausedState = deriveLiveStageModels({
@@ -786,18 +786,18 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(pausedState.stt.model, 'gemini-transcribe-live-1')
 		assert.equal(pausedState.stt.state, 'idle')
-		assert.equal(pausedState.jev.state, 'idle')
+		assert.equal(pausedState.atd.state, 'idle')
 		assert.equal(pausedState.translation.state, 'idle')
 
 		const activeDefault = deriveLiveStageModels({
 			settings: null,
 			telemetry: [
 				{
-					id: 'jev-fb',
+					id: 'atd-fb',
 					at: '2026-12-09T01:08:00.000Z',
-					kind: 'jev',
+					kind: 'atd',
 					status: 'fallback',
-					label: 'Jev 兜底分段',
+					label: 'ATD 断连，回退规则分段',
 				},
 			],
 			paused: false,
@@ -806,11 +806,11 @@ describe('sessionState ViewModel reducer', () => {
 			translateEnabled: true,
 		})
 		assert.equal(activeDefault.stt.state, 'busy')
-		assert.equal(activeDefault.jev.state, 'error')
+		assert.equal(activeDefault.atd.state, 'error')
 		assert.equal(activeDefault.translation.state, 'ok')
 		assert.equal(activeDefault.diarization, undefined)
 
-		// Audio-Intel enabled: diarization chip + monitor subsystem states
+		// Audio-Intel enabled: diarization + ATD + Audio-Jev chips & monitor subsystem states
 		const enabledSettings = {
 			...geminiSettings,
 			audioIntel: { ...geminiSettings.audioIntel, enabled: true, profile: 'full' as const },
@@ -824,6 +824,12 @@ describe('sessionState ViewModel reducer', () => {
 				model: 'nemotron-3-diarization-8bit',
 				activeSessions: 0,
 				vramMb: 102.4,
+			},
+			turnDetection: {
+				ready: true,
+				model: 'realtime1-mini-atd-8bit',
+				activeSessions: 0,
+				vramMb: 0,
 			},
 			audioJev: {
 				ready: false,
@@ -851,6 +857,9 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(diarReady.diarization?.model, 'nemotron-3-diarization-8bit')
 		assert.equal(diarReady.diarization?.state, 'ok')
 		assert.equal(diarReady.diarization?.meta, '102 MB VRAM')
+		assert.equal(diarReady.atd.model, 'realtime1-mini-atd-8bit')
+		assert.equal(diarReady.atd.state, 'ok')
+		assert.equal(diarReady.atd.statusText, '声学就绪')
 		assert.equal(diarReady.workspace.label, '整理')
 		assert.equal(diarReady.workspace.state, 'ok')
 
@@ -883,7 +892,7 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(audioJevStates.workspace.state, 'busy')
 		assert.equal(audioJevStates.workspace.statusText, '正在梳理…')
 
-		const audioJevRunningAndCountdown = deriveLiveStageModels({
+		const liteAtdOnly = deriveLiveStageModels({
 			settings: {
 				...enabledSettings,
 				audioIntel: { ...enabledSettings.audioIntel, profile: 'lite' },
@@ -891,6 +900,24 @@ describe('sessionState ViewModel reducer', () => {
 			audioIntelHealth: {
 				...reachableHealth,
 				profile: 'lite',
+				turnDetection: { ...reachableHealth.turnDetection, activeSessions: 1, vramMb: 4855 },
+				audioJev: { ...reachableHealth.audioJev, ready: true, loaded: false, vramMb: 0 },
+			},
+			telemetry: [],
+			paused: false,
+			interimActive: false,
+			audioActive: true,
+			remoteAudioActive: false,
+			translateEnabled: false,
+		})
+		assert.equal(liteAtdOnly.audioJev, undefined)
+		assert.equal(liteAtdOnly.atd.state, 'busy')
+		assert.equal(liteAtdOnly.atd.meta, '4.7 GB VRAM')
+
+		const audioJevRunningAndCountdown = deriveLiveStageModels({
+			settings: enabledSettings,
+			audioIntelHealth: {
+				...reachableHealth,
 				audioJev: { ...reachableHealth.audioJev, ready: true, loaded: false, vramMb: 0 },
 			},
 			telemetry: [
@@ -916,11 +943,11 @@ describe('sessionState ViewModel reducer', () => {
 					label: 'Nemotron 分离已连接',
 				},
 				{
-					id: 'jev-ok',
+					id: 'atd-ok',
 					at: '2026-12-09T01:13:03.000Z',
-					kind: 'jev',
+					kind: 'atd',
 					status: 'split',
-					label: 'Jev 确认分段',
+					label: 'ATD 声学完句分段',
 				},
 				{
 					id: 'ws-ok',
@@ -945,7 +972,8 @@ describe('sessionState ViewModel reducer', () => {
 			translateEnabled: true,
 		})
 		assert.equal(audioJevRunningAndCountdown.audioJev?.state, 'busy')
-		assert.equal(audioJevRunningAndCountdown.audioJev?.meta, '档位 lite')
+		assert.equal(audioJevRunningAndCountdown.audioJev?.meta, '档位 full')
+		assert.equal(audioJevRunningAndCountdown.atd.state, 'ok')
 		assert.equal(audioJevRunningAndCountdown.workspace.statusText, '监听中 · 42s')
 		assert.equal(audioJevRunningAndCountdown.translation.state, 'error')
 
@@ -1683,12 +1711,12 @@ describe('sessionState ViewModel reducer', () => {
 					batchProvider: 'auto',
 					kiwyBaseUrl: '',
 					kiwyModel: '',
-					segmentationModel: '',
 				},
 				audioIntel: {
 					enabled: false,
 					profile: 'off',
 					diarizationModel: '',
+					turnDetectionModel: '',
 					audioJevModel: '',
 				},
 				translation: { enabled: false, targetLang: 'zh', scope: 'auto' },

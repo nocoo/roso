@@ -64,7 +64,7 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await expect(stage).toContainText('分段')
 		await expect(stage).toContainText('整理')
 		await expect(stage.getByTestId('agent-capsule-stt')).toHaveClass(/is-agent-stt/)
-		await expect(stage.getByTestId('agent-capsule-jev')).toHaveClass(/is-agent-jev/)
+		await expect(stage.getByTestId('agent-capsule-atd')).toHaveClass(/is-agent-atd/)
 		await expect(stage.getByTestId('agent-capsule-workspace')).toHaveClass(/is-agent-workspace/)
 		await expect(stage.getByTestId('agent-capsule-translation')).toHaveClass(/is-agent-translation/)
 		const capsuleBgAnims = await stage.locator('.roso-agent-capsule').evaluateAll((els) =>
@@ -78,12 +78,12 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 			expect(item.after).toBe('none')
 		}
 		await expect(stage).not.toContainText('mock-stt')
-		await expect(stage).not.toContainText('typesafe/jev-latest')
+		await expect(stage).not.toContainText('规则兜底分段')
 
 		// Clicking an agent capsule opens a detail popover showing concrete model metadata
-		await stage.getByTestId('agent-capsule-jev').click()
-		await expect(page.getByText('Jev 语义分段 Agent')).toBeVisible()
-		await expect(page.getByText('typesafe/jev-latest')).toBeVisible()
+		await stage.getByTestId('agent-capsule-atd').click()
+		await expect(page.getByText('ATD 声学分段 Agent')).toBeVisible()
+		await expect(page.getByText('规则兜底分段')).toBeVisible()
 		await page.keyboard.press('Escape')
 
 		// Open compact translation settings dialog from top banner, enable translation & pick English

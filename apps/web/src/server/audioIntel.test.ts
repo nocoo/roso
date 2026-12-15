@@ -7,18 +7,23 @@ import { describe, it } from 'node:test'
 import { WebSocketServer } from 'ws'
 import type { AudioIntelSettings } from '../shared/types.ts'
 import {
+	type AtdTickEvent,
 	analyzeTurnAudio,
 	buildDiarizeWsUrl,
+	buildTurnDetectionWsUrl,
 	connectDiarizationStream,
+	connectTurnDetectionStream,
 	type DiarizationEvent,
 	encodeDiarizePcmFrame,
 	extractWavClipBuffer,
 	kiwyOriginFromBaseUrl,
 	normalizeKiwyV1BaseUrl,
 	offlineAudioIntelHealth,
+	parseAtdTickEvent,
 	parseDiarizationEvent,
 	probeKiwyAudioIntel,
 	resolveDiarizedSpeaker,
+	shouldAnalyzeTurnAudio,
 } from './audioIntel.ts'
 
 function makeTestWav(
@@ -197,13 +202,31 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 			// Full profile decision call to Kiwy
 			let capturedUrl = ''
 			let capturedCaller = ''
+			assert.equal(
+				shouldAnalyzeTurnAudio({ startMs: 0, endMs: 1200, text: '你好世界今天天气不错啊' }),
+				false,
+			)
+			assert.equal(shouldAnalyzeTurnAudio({ startMs: 0, endMs: 4000, text: '嗯嗯好的' }), false)
+			assert.equal(
+				shouldAnalyzeTurnAudio({
+					startMs: 0,
+					endMs: 4000,
+					text: '这是一个超过八个字的句子',
+					lowValueAcoustic: true,
+				}),
+				false,
+			)
+			assert.equal(
+				shouldAnalyzeTurnAudio({ startMs: 0, endMs: 4000, text: '我们需要重新评估发布窗口与风险' }),
+				true,
+			)
+
 			const okPara = await analyzeTurnAudio({
 				kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
 				model: 'audio-decision/default',
 				wavPath,
 				startMs: 1000,
 				endMs: 4200,
-				profile: 'full',
 				fetchFn: (async (url: string | URL | Request, init?: RequestInit) => {
 					capturedUrl = String(url)
 					capturedCaller = (init?.headers as Record<string, string>)?.['X-Kiwy-Caller'] ?? ''
@@ -220,12 +243,8 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 									probabilities: { 'Angry / Frustrated': 0.89 },
 								},
 								{ id: 'conflict', task: 'noul', noul: 0.92 },
-								{
-									id: 'language',
-									task: 'choice',
-									choice: 'English',
-									probabilities: { English: 0.98 },
-								},
+								{ id: 'hesitation', task: 'noul', noul: 0.34 },
+								{ id: 'urgency', task: 'noul', noul: 0.88 },
 							],
 						}),
 						{ status: 200, headers: { 'X-Decode-Ms': '310.4' } },
@@ -237,18 +256,17 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 			assert.equal(okPara.emotion, 'angry')
 			assert.equal(okPara.emotionConfidence, 0.89)
 			assert.equal(okPara.conflictScore, 0.92)
-			assert.equal(okPara.language, 'English')
-			assert.equal(okPara.languageConfidence, 0.98)
+			assert.equal(okPara.hesitationScore, 0.34)
+			assert.equal(okPara.urgencyScore, 0.88)
 			assert.equal(okPara.latencyMs, 310)
 			assert.equal(okPara.model, 'qwen-audio-3.1-jev-4bit')
 
-			// Lite profile without language & non-ok error handling
-			const litePara = await analyzeTurnAudio({
+			// Minimal fallback defaults when optional scores omitted
+			const fallbackPara = await analyzeTurnAudio({
 				kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
 				wavPath,
 				startMs: 0,
 				endMs: 1000,
-				profile: 'lite',
 				fetchFn: (async () =>
 					new Response(
 						JSON.stringify({
@@ -261,8 +279,9 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 						{ status: 200 },
 					)) as typeof fetch,
 			})
-			assert.equal(litePara.emotion, 'calm')
-			assert.equal(litePara.language, undefined)
+			assert.equal(fallbackPara.emotion, 'calm')
+			assert.equal(fallbackPara.hesitationScore, 0)
+			assert.equal(fallbackPara.urgencyScore, 0)
 
 			await assert.rejects(
 				() =>
@@ -361,7 +380,86 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 			enabled: true,
 			profile: 'full',
 			diarizationModel: 'diarization/default',
+			turnDetectionModel: 'turn-detection/default',
 			audioJevModel: 'audio-decision/default',
+		}
+
+		// ATD URL builder, tick parser & raw PCM WS streaming
+		const atdUrl = buildTurnDetectionWsUrl('http://127.0.0.1:37070/v1', {
+			meetingId: 'mtg-atd',
+			track: 'remote',
+		})
+		assert.match(atdUrl, /^ws:\/\/127\.0\.0\.1:37070\/v1\/audio\/turn-detection\/realtime\?/)
+		assert.match(atdUrl, /model=turn-detection%2Fdefault/)
+		assert.match(atdUrl, /sr=16000/)
+		assert.match(atdUrl, /preroll_chunks=4/)
+		assert.equal(parseAtdTickEvent('not-json'), null)
+		assert.equal(parseAtdTickEvent('{"type":"pong"}'), null)
+		const parsedTick = parseAtdTickEvent(
+			JSON.stringify({
+				type: 'tick',
+				k: 12,
+				end_ms: 3840,
+				token: 'turn_end',
+				p_eot: 0.87,
+				p_speak: 0.09,
+				ms: 28.5,
+				events: [{ type: 'turn_end', trigger: 'model', start_ms: 1280 }],
+			}),
+		)
+		assert.equal(parsedTick?.chunk, 12)
+		assert.equal(parsedTick?.endMs, 3840)
+		assert.equal(parsedTick?.events[0]?.type, 'turn_end')
+		assert.equal(parsedTick?.events[0]?.startMs, 1280)
+
+		const atdWss = new WebSocketServer({ port: 0, host: '127.0.0.1' })
+		await once(atdWss, 'listening')
+		const atdAddr = atdWss.address()
+		const atdPort = typeof atdAddr === 'object' && atdAddr ? atdAddr.port : 0
+		const atdControls: string[] = []
+		let atdBinaryBytes = 0
+		atdWss.on('connection', (socket) => {
+			socket.on('message', (data, isBinary) => {
+				if (isBinary && Buffer.isBuffer(data)) {
+					atdBinaryBytes += data.byteLength
+					socket.send(
+						JSON.stringify({
+							type: 'tick',
+							k: 1,
+							end_ms: 320,
+							token: 'turn_end',
+							p_eot: 0.91,
+							p_speak: 0.04,
+							ms: 27.1,
+							events: [{ type: 'turn_end', trigger: 'model' }],
+						}),
+					)
+				} else if (!isBinary) {
+					atdControls.push(data.toString())
+				}
+			})
+		})
+		try {
+			const ticks: AtdTickEvent[] = []
+			const atdClient = await connectTurnDetectionStream({
+				kiwyBaseUrl: `http://127.0.0.1:${atdPort}/v1`,
+				meetingId: 'mtg-atd',
+				track: 'remote',
+				onTick: (t) => ticks.push(t),
+			})
+			assert.equal(atdClient.isOpen(), true)
+			atdClient.pushPcm(new Int16Array(512).fill(300))
+			atdClient.reset()
+			await new Promise((r) => setTimeout(r, 40))
+			await atdClient.close()
+			assert.equal(atdClient.isOpen(), false)
+			assert.equal(atdBinaryBytes, 1024)
+			assert.ok(atdControls.some((c) => c.includes('"playing"') && c.includes('false')))
+			assert.ok(atdControls.some((c) => c.includes('"reset"')))
+			assert.equal(ticks.length, 1)
+			assert.equal(ticks[0]?.pEot, 0.91)
+		} finally {
+			atdWss.close()
 		}
 
 		const healthy = await probeKiwyAudioIntel({
@@ -382,6 +480,14 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 									},
 								},
 								{
+									id: 'realtime1-mini-atd-8bit',
+									kiwy: {
+										task: 'turn_detection',
+										runtimeId: 'mlx-fish-atd',
+										aliases: ['turn-detection/default'],
+									},
+								},
+								{
 									id: 'qwen-audio-3.1-jev-4bit',
 									kiwy: {
 										task: 'audio_decision',
@@ -398,6 +504,7 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 					JSON.stringify({
 						runtimes: [
 							{ id: 'mlx-audio-diarizer', status: 'ready', vramMb: 102.1, activeStreams: 1 },
+							{ id: 'mlx-fish-atd', status: 'ready', vramMb: 4855.6, activeStreams: 1 },
 							{ id: 'mlx-audio-jev', status: 'ready', vramMb: 20358.9, activeStreams: 0 },
 						],
 					}),
@@ -410,6 +517,10 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 		assert.equal(healthy.diarization.model, 'nemotron-3-diarization-8bit')
 		assert.equal(healthy.diarization.activeSessions, 1)
 		assert.equal(healthy.diarization.vramMb, 102.1)
+		assert.equal(healthy.turnDetection.ready, true)
+		assert.equal(healthy.turnDetection.model, 'realtime1-mini-atd-8bit')
+		assert.equal(healthy.turnDetection.activeSessions, 1)
+		assert.equal(healthy.turnDetection.vramMb, 4855.6)
 		assert.equal(healthy.audioJev.ready, true)
 		assert.equal(healthy.audioJev.loaded, true)
 		assert.equal(healthy.audioJev.vramMb, 20358.9)

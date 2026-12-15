@@ -975,7 +975,7 @@ function agentCapsuleIcon(key: LiveStageModelChip['key']) {
 			return Users
 		case 'audio_jev':
 			return AudioLines
-		case 'jev':
+		case 'atd':
 			return Scissors
 		case 'workspace':
 			return Sparkles
@@ -1455,7 +1455,7 @@ function LiveCaptionStage({
 		stageModels.stt,
 		...(stageModels.diarization ? [stageModels.diarization] : []),
 		...(stageModels.audioJev ? [stageModels.audioJev] : []),
-		stageModels.jev,
+		stageModels.atd,
 		stageModels.workspace,
 		stageModels.translation,
 	]

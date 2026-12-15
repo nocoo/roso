@@ -44,10 +44,13 @@ import type {
 	WorkspaceEntityKind,
 } from '../shared/types.ts'
 import {
+	type AtdTickEvent,
 	type DiarizationEvent,
 	type DiarizationSegment,
 	type DiarizationStreamClient,
 	resolveDiarizedSpeaker,
+	shouldAnalyzeTurnAudio,
+	type TurnDetectionStreamClient,
 } from './audioIntel.ts'
 import {
 	analyzePcm16,
@@ -1024,6 +1027,12 @@ function formatTurnSignalMeta(turn: TranscriptTurn): string {
 		if (p.conflictScore >= 0.55) {
 			parts.push(`conflict=${p.conflictScore.toFixed(2)}`)
 		}
+		if ((p.hesitationScore ?? 0) >= 0.6) {
+			parts.push(`hesitant=${(p.hesitationScore ?? 0).toFixed(2)}`)
+		}
+		if ((p.urgencyScore ?? 0) >= 0.6) {
+			parts.push(`urgent=${(p.urgencyScore ?? 0).toFixed(2)}`)
+		}
 	}
 	return parts.length > 0 ? ` | ${parts.join(' ')}` : ''
 }
@@ -1278,6 +1287,13 @@ interface ActiveSession {
 	nextTickAtMs: number
 	diarTrack: AudioTrack
 	diarizer: DiarizationStreamClient | null
+	micAtd: TurnDetectionStreamClient | null
+	remoteAtd: TurnDetectionStreamClient | null
+	atdReconnectAttempts: Record<AudioTrack, number>
+	atdTrackStats: Record<
+		AudioTrack,
+		{ speechTicks: number; backchannelTicks: number; thirdPartyTicks: number }
+	>
 	diarSegments: DiarizationSegment[]
 	activeDiarizedSpeaker: string | null
 	hasLiveDiarization: boolean
@@ -1340,6 +1356,12 @@ export interface OrchestratorOptions {
 		onEvent: (event: DiarizationEvent) => void
 		onClose?: (info: { code: number; intentional: boolean }) => void
 	}) => Promise<DiarizationStreamClient | null>
+	getTurnDetectionClient?: (input: {
+		meetingId: string
+		track: AudioTrack
+		onTick: (tick: AtdTickEvent) => void
+		onClose?: (info: { code: number; intentional: boolean }) => void
+	}) => Promise<TurnDetectionStreamClient | null>
 	analyzeTurnParalinguistics?: (input: {
 		wavPath: string
 		startMs: number
@@ -1381,6 +1403,7 @@ export class MeetingOrchestrator {
 	private readonly getLlm: () => LlmProvider
 	private readonly getTranslationLlm: () => LlmProvider
 	private readonly getDiarizationClient?: OrchestratorOptions['getDiarizationClient']
+	private readonly getTurnDetectionClient?: OrchestratorOptions['getTurnDetectionClient']
 	private readonly analyzeTurnParalinguistics?: OrchestratorOptions['analyzeTurnParalinguistics']
 	private readonly getEffort: () => ReasoningEffort
 	private readonly getTranslationEffort: () => ReasoningEffort
@@ -1419,6 +1442,7 @@ export class MeetingOrchestrator {
 		this.getLlm = options.getLlmProvider
 		this.getTranslationLlm = options.getTranslationLlmProvider ?? options.getLlmProvider
 		this.getDiarizationClient = options.getDiarizationClient
+		this.getTurnDetectionClient = options.getTurnDetectionClient
 		this.analyzeTurnParalinguistics = options.analyzeTurnParalinguistics
 		this.getEffort = options.getReasoningEffort ?? (() => 'medium')
 		this.getTranslationEffort = options.getTranslationReasoningEffort ?? (() => 'low')
@@ -1812,6 +1836,13 @@ export class MeetingOrchestrator {
 			nextTickAtMs: 0,
 			diarTrack: detail.mode === 'mic' ? 'mic' : 'remote',
 			diarizer: null,
+			micAtd: null,
+			remoteAtd: null,
+			atdReconnectAttempts: { mic: 0, remote: 0 },
+			atdTrackStats: {
+				mic: { speechTicks: 0, backchannelTicks: 0, thirdPartyTicks: 0 },
+				remote: { speechTicks: 0, backchannelTicks: 0, thirdPartyTicks: 0 },
+			},
 			diarSegments: [],
 			activeDiarizedSpeaker: null,
 			hasLiveDiarization: false,
@@ -1838,6 +1869,7 @@ export class MeetingOrchestrator {
 			throw err
 		}
 		await this.attachDiarizerIfAvailable(session, detail.mode)
+		await this.attachAtdIfAvailable(session, detail.mode)
 		session.startedAtMs = Date.now()
 		session.lastTranscriptActivityAtMs = Date.now()
 		this.connectHelperOrMockPulse(session, stt, detail.mode)
@@ -2101,6 +2133,179 @@ export class MeetingOrchestrator {
 		void this.attachDiarizerIfAvailable(session, mode, true)
 	}
 
+	private async attachAtdIfAvailable(session: ActiveSession, mode: RecordingMode): Promise<void> {
+		if (!this.getTurnDetectionClient) return
+		const tasks: Promise<void>[] = []
+		if (mode === 'dual' || mode === 'mic') {
+			tasks.push(this.attachAtdTrack(session, 'mic'))
+		}
+		if (mode === 'dual' || mode === 'remote') {
+			tasks.push(this.attachAtdTrack(session, 'remote'))
+		}
+		await Promise.all(tasks)
+	}
+
+	private async attachAtdTrack(
+		session: ActiveSession,
+		track: AudioTrack,
+		reconnect = false,
+	): Promise<void> {
+		if (!this.getTurnDetectionClient) return
+		try {
+			const client = await this.getTurnDetectionClient({
+				meetingId: session.meetingId,
+				track,
+				onTick: (tick) => this.handleAtdTick(session, track, tick),
+				onClose: (info) => this.handleAtdClose(session, track, info),
+			})
+			if (!client) return
+			if (track === 'mic') {
+				session.micAtd = client
+			} else {
+				session.remoteAtd = client
+			}
+			this.emitTelemetry({
+				kind: 'atd',
+				status: 'ok',
+				label: reconnect ? 'ATD 声学分段已重连' : 'ATD 声学分段已就绪',
+				detail: `${track === 'mic' ? '我' : '远端'} · 320ms RT`,
+				model: 'realtime1-mini-atd-8bit',
+				meetingId: session.meetingId,
+			})
+		} catch (err) {
+			if (track === 'mic') session.micAtd = null
+			else session.remoteAtd = null
+			this.emitTelemetry({
+				kind: 'atd',
+				status: 'error',
+				label: 'ATD 声学分段未连接 · 规则兜底',
+				detail: err instanceof Error ? err.message : undefined,
+				model: 'realtime1-mini-atd-8bit',
+				meetingId: session.meetingId,
+			})
+		}
+	}
+
+	private async closeAtdTrack(session: ActiveSession, track: AudioTrack): Promise<void> {
+		const client = track === 'mic' ? session.micAtd : session.remoteAtd
+		if (track === 'mic') session.micAtd = null
+		else session.remoteAtd = null
+		await client?.close().catch(() => {})
+	}
+
+	private async closeAtdStreams(session: ActiveSession): Promise<void> {
+		await Promise.all([this.closeAtdTrack(session, 'mic'), this.closeAtdTrack(session, 'remote')])
+	}
+
+	private handleAtdClose(
+		session: ActiveSession,
+		track: AudioTrack,
+		info: { code: number; intentional: boolean },
+	): void {
+		if (info.intentional || session.paused || this.discarded.has(session.meetingId)) return
+		if (this.sessions.get(session.meetingId) !== session) return
+		const wantTrack =
+			session.mode === 'dual' ||
+			(session.mode === 'mic' && track === 'mic') ||
+			(session.mode === 'remote' && track === 'remote')
+		if (!wantTrack) return
+		if (track === 'mic') session.micAtd = null
+		else session.remoteAtd = null
+		const willRetry = session.atdReconnectAttempts[track] < 2
+		this.emitTelemetry({
+			kind: 'atd',
+			status: 'error',
+			label: willRetry ? 'ATD 断连 · 重连中' : 'ATD 断连 · 回退规则分段',
+			detail: `${track === 'mic' ? '我' : '远端'} · WS ${info.code}`,
+			model: 'realtime1-mini-atd-8bit',
+			meetingId: session.meetingId,
+		})
+		if (!willRetry) return
+		session.atdReconnectAttempts[track] += 1
+		void this.attachAtdTrack(session, track, true)
+	}
+
+	private handleAtdTick(session: ActiveSession, track: AudioTrack, tick: AtdTickEvent): void {
+		if (this.discarded.has(session.meetingId)) return
+		const stats = session.atdTrackStats[track]
+		if (tick.token === 'speak' || tick.token === 'taken' || tick.token === 'resumed') {
+			stats.speechTicks += 1
+		} else if (tick.token === 'backchannel') {
+			stats.backchannelTicks += 1
+		} else if (tick.token === 'third_party') {
+			stats.thirdPartyTicks += 1
+		}
+
+		const sttStream = track === 'mic' ? session.micStt : session.remoteStt
+		const trackLabel = track === 'mic' ? '我' : '远端'
+		const latencyMs = Math.round(tick.stepMs)
+
+		if (tick.token === 'backchannel' && tick.events.length === 0) {
+			sttStream?.notifyTurnSignal?.({
+				type: 'backchannel',
+				atMs: tick.endMs,
+				pEot: tick.pEot,
+				pSpeak: tick.pSpeak,
+			})
+			this.emitTelemetry({
+				kind: 'atd',
+				status: 'ok',
+				label: 'ATD 识别短应答',
+				detail: trackLabel,
+				latencyMs,
+				model: 'realtime1-mini-atd-8bit',
+				meetingId: session.meetingId,
+			})
+		} else if (tick.token === 'third_party' && tick.events.length === 0) {
+			sttStream?.notifyTurnSignal?.({
+				type: 'third_party',
+				atMs: tick.endMs,
+				pEot: tick.pEot,
+				pSpeak: tick.pSpeak,
+			})
+		}
+
+		for (const ev of tick.events) {
+			if (
+				ev.type === 'turn_start' ||
+				ev.type === 'eager' ||
+				ev.type === 'resumed' ||
+				ev.type === 'turn_end'
+			) {
+				sttStream?.notifyTurnSignal?.({
+					type: ev.type,
+					atMs: tick.endMs,
+					pEot: tick.pEot,
+					pSpeak: tick.pSpeak,
+				})
+			}
+			if (ev.type === 'turn_end') {
+				stats.speechTicks = 0
+				stats.backchannelTicks = 0
+				stats.thirdPartyTicks = 0
+				this.emitTelemetry({
+					kind: 'atd',
+					status: 'split',
+					label: 'ATD 声学完句分段',
+					detail: `${trackLabel} · 完句概率 ${Math.round(tick.pEot * 100)}%`,
+					latencyMs,
+					model: 'realtime1-mini-atd-8bit',
+					meetingId: session.meetingId,
+				})
+			} else if (ev.type === 'resumed') {
+				this.emitTelemetry({
+					kind: 'atd',
+					status: 'wait',
+					label: 'ATD 检测到续说，按住不分段',
+					detail: `${trackLabel} · 继续说话 ${Math.round(tick.pSpeak * 100)}%`,
+					latencyMs,
+					model: 'realtime1-mini-atd-8bit',
+					meetingId: session.meetingId,
+				})
+			}
+		}
+	}
+
 	private handleDiarizationEvent(session: ActiveSession, ev: DiarizationEvent): void {
 		if (this.discarded.has(session.meetingId)) return
 
@@ -2349,6 +2554,7 @@ export class MeetingOrchestrator {
 			if (session.diarTrack === 'mic') {
 				session.diarizer?.pushPcm(pcm16, Math.max(0, endMs - frameMs))
 			}
+			session.micAtd?.pushPcm(pcm16)
 		} else {
 			if (session.mode === 'mic' || !session.remoteWriter) {
 				session.remoteLevel = 0
@@ -2368,6 +2574,7 @@ export class MeetingOrchestrator {
 			if (session.diarTrack === 'remote') {
 				session.diarizer?.pushPcm(pcm16, Math.max(0, endMs - frameMs))
 			}
+			session.remoteAtd?.pushPcm(pcm16)
 		}
 
 		this.feedLiveTranslatePcm(session, track, pcm16)
@@ -2523,7 +2730,22 @@ export class MeetingOrchestrator {
 		if (detail && shouldTranslateText(turn.text, turn.track, detail.translation)) {
 			this.enqueueTranslation(session.meetingId, turn, detail.translation)
 		}
-		if (detail && this.analyzeTurnParalinguistics && turn.endMs - turn.startMs >= 1600) {
+		const atdStats = session.atdTrackStats[ev.track]
+		const lowValueAcoustic =
+			atdStats.speechTicks === 0 && (atdStats.backchannelTicks > 0 || atdStats.thirdPartyTicks > 0)
+		atdStats.speechTicks = 0
+		atdStats.backchannelTicks = 0
+		atdStats.thirdPartyTicks = 0
+		if (
+			detail &&
+			this.analyzeTurnParalinguistics &&
+			shouldAnalyzeTurnAudio({
+				startMs: turn.startMs,
+				endMs: turn.endMs,
+				text: turn.text,
+				lowValueAcoustic,
+			})
+		) {
 			const wavPath = this.vault.audioPath(detail.dirName, turn.track)
 			this.enqueueParalinguistics(session.meetingId, turn, wavPath)
 		}
@@ -2727,15 +2949,21 @@ export class MeetingOrchestrator {
 			const confPct = Math.round(para.emotionConfidence * 100)
 			const conflictPct = Math.round(para.conflictScore * 100)
 			const isConflict = para.conflictScore >= 0.65
-			const langPart = para.language ? ` · ${para.language}` : ''
+			const cueParts: string[] = []
+			if (isConflict) cueParts.push(`冲突 ${conflictPct}%`)
+			if ((para.hesitationScore ?? 0) >= 0.6) {
+				cueParts.push(`犹豫 ${Math.round((para.hesitationScore ?? 0) * 100)}%`)
+			}
+			if ((para.urgencyScore ?? 0) >= 0.6) {
+				cueParts.push(`紧迫 ${Math.round((para.urgencyScore ?? 0) * 100)}%`)
+			}
+			const cueSuffix = cueParts.length > 0 ? ` · ${cueParts.join(' · ')}` : ''
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'audio_jev',
 				status: isConflict ? 'fallback' : 'ok',
-				label: isConflict ? '语气冲突预警' : '语调情绪已标注',
-				detail: isConflict
-					? `${job.speaker} · ${emoZh} ${confPct}% · 冲突 ${conflictPct}%`
-					: `${job.speaker} · ${emoZh} ${confPct}%${langPart}`,
+				label: isConflict ? '语气冲突预警' : '声学副语言已标注',
+				detail: `${job.speaker} · ${emoZh} ${confPct}%${cueSuffix}`,
 				latencyMs: para.latencyMs ?? Math.round(performance.now() - t0),
 				model: para.model || 'qwen-audio-3.1-jev',
 				meetingId,
@@ -2787,6 +3015,7 @@ export class MeetingOrchestrator {
 			await session.remoteStt?.close()
 			await session.diarizer?.flush().catch(() => {})
 			await session.diarizer?.close().catch(() => {})
+			await this.closeAtdStreams(session)
 			session.micStt = null
 			session.remoteStt = null
 			session.diarizer = null
@@ -2834,6 +3063,7 @@ export class MeetingOrchestrator {
 			session.idleWarningEmitted = false
 			await this.attachSttStreams(session, stt, detail.mode, this.vault.getGlossary())
 			await this.attachDiarizerIfAvailable(session, detail.mode)
+			await this.attachAtdIfAvailable(session, detail.mode)
 			this.connectHelperOrMockPulse(session, stt, detail.mode)
 			if (session.liveTranslate.enabled) {
 				this.openLiveTranslateStream(session)
@@ -2908,6 +3138,17 @@ export class MeetingOrchestrator {
 			const closing = session.remoteStt
 			session.remoteStt = null
 			await closing.close().catch(() => {})
+		}
+
+		if (wantMic && !session.micAtd) {
+			await this.attachAtdTrack(session, 'mic')
+		} else if (!wantMic && session.micAtd) {
+			await this.closeAtdTrack(session, 'mic')
+		}
+		if (wantRemote && !session.remoteAtd) {
+			await this.attachAtdTrack(session, 'remote')
+		} else if (!wantRemote && session.remoteAtd) {
+			await this.closeAtdTrack(session, 'remote')
 		}
 
 		if (session.helperStreamMode !== mode && this.helperWsUrl) {
@@ -2986,6 +3227,7 @@ export class MeetingOrchestrator {
 			endingHelper?.close()
 			await session.diarizer?.flush().catch(() => {})
 			await session.diarizer?.close().catch(() => {})
+			await this.closeAtdStreams(session)
 			await session.micStt?.close().catch(() => {})
 			await session.remoteStt?.close().catch(() => {})
 
@@ -3120,6 +3362,7 @@ export class MeetingOrchestrator {
 			session.helperWs = null
 			closingHelper?.close()
 			await session.diarizer?.close().catch(() => {})
+			await this.closeAtdStreams(session)
 			await session.micStt?.close().catch(() => {})
 			await session.remoteStt?.close().catch(() => {})
 			session.micWriter?.close()
@@ -4834,6 +5077,7 @@ export class MeetingOrchestrator {
 			session.helperWs = null
 			closingHelper?.close()
 			await session.diarizer?.close().catch(() => {})
+			await this.closeAtdStreams(session)
 			await session.micStt?.close().catch(() => {})
 			await session.remoteStt?.close().catch(() => {})
 			session.micWriter?.close()

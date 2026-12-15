@@ -14,8 +14,9 @@ All three capabilities reuse `settings.stt.kiwyBaseUrl` (default `http://127.0.0
 | Rosō Feature | Kiwy Endpoint | Default Logical Alias | Underlying Model (in Kiwy) |
 | --- | --- | --- | --- |
 | Offline Batch STT | `POST /v1/audio/transcriptions` | `stt/default` | `whisper-large-v3-turbo` (or `cohere-transcribe-2.0`) |
-| Realtime Diarization | `WS /v1/audio/diarization/realtime` | `diarization/default` | `nemotron-3-diarization-8bit` (~102 MiB VRAM) |
-| Per-Turn Tone / Conflict | `POST /v1/audio/decisions` | `audio-decision/default` | `qwen-audio-3.1-jev-4bit` (~20 GiB VRAM, on-demand) |
+| Realtime Diarization | `WS /v1/audio/diarization/realtime` | `diarization/default` | `nemotron-3-diarization-8bit` (~150 MiB VRAM) |
+| Streaming Turn Detection (ATD) | `WS /v1/audio/turn-detection/realtime` | `turn-detection/default` | `realtime1-mini-atd-8bit` (~4.8 GiB VRAM) |
+| Per-Turn Emotion / Conflict / Hesitation / Urgency | `POST /v1/audio/decisions` | `audio-decision/default` | `qwen-audio-3.1-jev-4bit` (~20 GiB VRAM, on-demand) |
 | Health & VRAM Probe | `GET /v1/models` + `GET /api/runtimes` | — | Reports model readiness, `activeStreams`, and live `vramMb` |
 
 Implementation lives in:
@@ -29,11 +30,12 @@ Run inside `~/workspace/personal/kiwy`:
 ```sh
 # 1. Provision isolated uv workers (only needed once per machine)
 bash scripts/setup-runtimes.sh mlx-audio-diarizer
+bash scripts/setup-runtimes.sh mlx-fish-atd
 bash scripts/setup-runtimes.sh mlx-audio-jev
 
 # 2. Confirm required models & aliases are installed and verified
 bun run kiwy -- models
-# Expect: [stt/default], [diarization/default], [audio-decision/default]
+# Expect: [stt/default], [diarization/default], [turn-detection/default], [audio-decision/default]
 
 # 3. Start Kiwy gateway + dashboard
 bun run dev
@@ -50,9 +52,9 @@ curl -sf -X POST https://roso.dev.hexly.ai/api/settings/test -H 'Content-Type: a
 
 Configured under **Settings -> Local Audio Intel** (`app.sqlite` `audioIntel`):
 
-- `diarization`: Realtime speaker diarization only (`nemotron-3-diarization-8bit`, ~102 MiB). Skips cloud batch speaker calibration when live diarization succeeded.
-- `lite`: Realtime diarization + per-turn Audio-Jev `emotion` (`choice`) and `conflict` (`noul`) on clips sliced <= 12s in memory.
-- `full`: `lite` + per-turn spoken `language` (`choice`). Audio-Jev loads on demand in Kiwy and is auto-unloaded by Kiwy after idle timeout.
+- `diarization`: Realtime speaker diarization only (`nemotron-3-diarization-8bit`, ~150 MiB). Skips cloud batch speaker calibration when live diarization succeeded.
+- `lite`: Realtime diarization + streaming Fish ATD (`realtime1-mini-atd-8bit`, ~4.8 GiB) for acoustic end-of-turn segmentation & backchannel detection (no Audio-Jev loaded).
+- `full`: `lite` + per-turn Audio-Jev acoustic intelligence (`emotion`, `conflict`, `hesitation`, `urgency`) gated to substantive turns >= 2.5s (Audio-Jev loads on demand in Kiwy and is auto-unloaded after idle timeout).
 
 ## Invariants & Pitfalls
 

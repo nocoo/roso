@@ -160,6 +160,8 @@ export interface TurnParalinguistics {
 	emotionLabel: string
 	emotionConfidence: number
 	conflictScore: number
+	hesitationScore?: number
+	urgencyScore?: number
 	language?: string
 	languageConfidence?: number
 	latencyMs?: number
@@ -504,6 +506,7 @@ export interface AudioIntelSettings {
 	enabled: boolean
 	profile: AudioIntelProfile
 	diarizationModel: string
+	turnDetectionModel: string
 	audioJevModel: string
 }
 
@@ -512,6 +515,12 @@ export interface AudioIntelHealth {
 	profile: AudioIntelProfile
 	gatewayUrl: string
 	diarization: {
+		ready: boolean
+		model: string
+		activeSessions: number
+		vramMb: number
+	}
+	turnDetection: {
 		ready: boolean
 		model: string
 		activeSessions: number
@@ -574,7 +583,6 @@ export interface PublicAppSettings {
 		batchProvider: BatchSttProviderType
 		kiwyBaseUrl: string
 		kiwyModel: string
-		segmentationModel: string
 	}
 	audioIntel: AudioIntelSettings
 	translation: TranslationSettings
@@ -666,7 +674,7 @@ export interface PluginRunRecord {
 }
 
 export type AiTelemetryKind =
-	| 'jev'
+	| 'atd'
 	| 'stt'
 	| 'diarization'
 	| 'audio_jev'
