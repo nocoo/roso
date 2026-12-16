@@ -222,7 +222,10 @@ export function ReviewView({
 		}
 	}, [playbackRate])
 
-	const analytics = useMemo(() => (meeting ? summarizeMeetingReview(meeting) : null), [meeting])
+	const analytics = useMemo(
+		() => (meeting ? summarizeMeetingReview(meeting, locale) : null),
+		[meeting, locale],
+	)
 
 	if (!meeting) {
 		return (
@@ -1403,16 +1406,7 @@ export function ReviewView({
 													{h.at}
 												</span>
 												<span>{h.speaker}</span>
-												<Badge
-													tone={
-														h.emotion === 'angry'
-															? 'danger'
-															: h.emotion === 'happy'
-																? 'success'
-																: 'warning'
-													}
-													variant="soft"
-												>
+												<Badge tone={h.tone} variant="soft">
 													{h.label}
 												</Badge>
 											</Button>

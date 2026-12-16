@@ -23,12 +23,12 @@ import type {
 	AudioTrack,
 	MeetingSeries,
 	RecordingMode,
-	TurnEmotion,
 	TurnParalinguistics,
 	UiLocale,
 	WorkspaceTag,
 } from '../../shared/types.ts'
 import { useI18n } from '../i18n.tsx'
+import { formatParalinguisticBadge } from '../viewmodels/sessionState.ts'
 
 const NONE_SERIES = '__none__'
 
@@ -259,16 +259,6 @@ export function recordingModeLabel(mode: RecordingMode, locale: UiLocale = 'zh')
 	return 'Speaker 扬声器'
 }
 
-const EMOTION_BADGE_META: Record<
-	TurnEmotion,
-	{ label: string; labelEn: string; tone: 'neutral' | 'success' | 'warning' | 'danger' }
-> = {
-	calm: { label: '平静', labelEn: 'Calm', tone: 'neutral' },
-	happy: { label: '愉悦', labelEn: 'Upbeat', tone: 'success' },
-	anxious: { label: '紧张', labelEn: 'Tense', tone: 'warning' },
-	angry: { label: '急躁', labelEn: 'Heated', tone: 'danger' },
-}
-
 export function ParalinguisticBadge({
 	paralinguistics,
 }: {
@@ -276,17 +266,7 @@ export function ParalinguisticBadge({
 }) {
 	const { locale, t } = useI18n()
 	if (!paralinguistics) return null
-	const base = EMOTION_BADGE_META[paralinguistics.emotion] ?? EMOTION_BADGE_META.calm
-	const baseLabel = locale === 'en' ? base.labelEn : base.label
-	const isConflict = paralinguistics.conflictScore >= 0.65
-	const isUrgent = (paralinguistics.urgencyScore ?? 0) >= 0.65
-	const isHesitant = (paralinguistics.hesitationScore ?? 0) >= 0.65
-	const tone = isConflict ? 'danger' : isUrgent ? 'warning' : base.tone
-	const cues: string[] = []
-	if (isConflict) cues.push(t('冲突', 'Conflict'))
-	if (isUrgent) cues.push(t('紧迫', 'Urgent'))
-	if (isHesitant) cues.push(t('犹豫', 'Hesitant'))
-	const label = cues.length > 0 ? `${baseLabel} · ${cues.join(' · ')}` : baseLabel
+	const { baseLabel, label, tone } = formatParalinguisticBadge(paralinguistics, locale)
 	const confPct = Math.round(paralinguistics.emotionConfidence * 100)
 	const conflictPct = Math.round(paralinguistics.conflictScore * 100)
 	const tip = [

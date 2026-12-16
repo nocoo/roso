@@ -13,6 +13,7 @@ import {
 	formatDocumentTitle,
 	formatDurationClock,
 	formatNotesAsMarkdown,
+	formatParalinguisticBadge,
 	hydrateMeetingDetail,
 	mergeTelemetryEntries,
 	parseTimelineNodeStartMs,
@@ -1568,8 +1569,74 @@ describe('sessionState ViewModel reducer', () => {
 					overlap: true,
 					paralinguistics: {
 						emotion: 'happy',
-						emotionLabel: '积极',
+						emotionLabel: 'Happy / Amused',
 						emotionConfidence: 0.9,
+						conflictScore: 0.1,
+					},
+				},
+				{
+					id: 't3',
+					at: '00:00:35',
+					track: 'remote',
+					speaker: 'Bob',
+					text: '这里风险太高了！',
+					startMs: 30_000,
+					endMs: 42_000,
+					final: true,
+					paralinguistics: {
+						emotion: 'angry',
+						emotionLabel: 'Angry / Frustrated',
+						emotionConfidence: 0.85,
+						conflictScore: 0.72,
+					},
+				},
+				{
+					id: 't4',
+					at: '00:00:45',
+					track: 'mic',
+					speaker: '我',
+					text: '也许我们可以再确认下',
+					startMs: 42_000,
+					endMs: 52_000,
+					final: true,
+					paralinguistics: {
+						emotion: 'anxious',
+						emotionLabel: 'Anxious / Tense',
+						emotionConfidence: 0.8,
+						conflictScore: 0.2,
+						urgencyScore: 0.7,
+						hesitationScore: 0.68,
+					},
+				},
+				{
+					id: 't5',
+					at: '00:00:55',
+					track: 'remote',
+					speaker: 'Alice',
+					text: '不能再拖了',
+					startMs: 52_000,
+					endMs: 60_000,
+					final: true,
+					paralinguistics: {
+						emotion: 'calm',
+						emotionLabel: 'Calm / Neutral',
+						emotionConfidence: 0.75,
+						conflictScore: 0.68,
+					},
+				},
+				{
+					id: 't6',
+					at: '00:01:02',
+					track: 'mic',
+					speaker: '我',
+					text: '好的收到',
+					startMs: 60_000,
+					endMs: 65_000,
+					final: true,
+					paralinguistics: {
+						emotion: 'calm',
+						emotionLabel: 'Calm / Neutral',
+						emotionConfidence: 0.95,
 						conflictScore: 0.1,
 					},
 				},
@@ -1585,14 +1652,67 @@ describe('sessionState ViewModel reducer', () => {
 				chapters: [{ at: 0, label: 'Intro' }],
 			},
 		}
-		const analytics = summarizeMeetingReview(reviewDetail)
-		assert.equal(analytics.speakers.length, 2)
+		const analytics = summarizeMeetingReview(reviewDetail, 'zh')
+		assert.equal(analytics.speakers.length, 3)
 		assert.equal(analytics.speakers[0]?.speaker, 'Alice')
 		assert.equal(analytics.actionStats.done, 1)
 		assert.equal(analytics.actionStats.total, 2)
 		assert.equal(analytics.actionStats.pct, 50)
 		assert.equal(analytics.overlapCount, 1)
-		assert.equal(analytics.emotionHighlights.length, 1)
+		assert.equal(analytics.emotionHighlights.length, 4)
+		assert.deepEqual(
+			analytics.emotionHighlights.map((h) => ({
+				turnId: h.turnId,
+				label: h.label,
+				tone: h.tone,
+			})),
+			[
+				{ turnId: 't2', label: '愉悦', tone: 'success' },
+				{ turnId: 't3', label: '急躁 · 冲突', tone: 'danger' },
+				{ turnId: 't4', label: '紧张 · 紧迫 · 犹豫', tone: 'warning' },
+				{ turnId: 't5', label: '平静 · 冲突', tone: 'danger' },
+			],
+		)
+
+		const analyticsEn = summarizeMeetingReview(reviewDetail, 'en')
+		assert.deepEqual(
+			analyticsEn.emotionHighlights.map((h) => ({
+				turnId: h.turnId,
+				label: h.label,
+				tone: h.tone,
+			})),
+			[
+				{ turnId: 't2', label: 'Upbeat', tone: 'success' },
+				{ turnId: 't3', label: 'Heated · Conflict', tone: 'danger' },
+				{ turnId: 't4', label: 'Tense · Urgent · Hesitant', tone: 'warning' },
+				{ turnId: 't5', label: 'Calm · Conflict', tone: 'danger' },
+			],
+		)
+
+		assert.deepEqual(
+			formatParalinguisticBadge(
+				{
+					emotion: 'unknown' as unknown as 'calm',
+					emotionLabel: 'Unknown',
+					emotionConfidence: 0.5,
+					conflictScore: 0.1,
+				},
+				'zh',
+			),
+			{ baseLabel: '平静', label: '平静', tone: 'neutral' },
+		)
+		assert.deepEqual(
+			formatParalinguisticBadge(
+				{
+					emotion: 'unknown' as unknown as 'calm',
+					emotionLabel: 'Unknown',
+					emotionConfidence: 0.5,
+					conflictScore: 0.1,
+				},
+				'en',
+			),
+			{ baseLabel: 'Calm', label: 'Calm', tone: 'neutral' },
+		)
 		assert.equal(analytics.decisionCount, 1)
 		assert.equal(analytics.riskCount, 1)
 

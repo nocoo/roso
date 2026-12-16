@@ -17,6 +17,8 @@ import type {
 	TagColor,
 	TimelineNode,
 	TranscriptTurn,
+	TurnEmotion,
+	TurnParalinguistics,
 	UiLocale,
 	WorkspaceEntity,
 	WorkspaceTag,
@@ -1495,6 +1497,43 @@ export function summarizeVaultMetrics(
 	}
 }
 
+export type ParalinguisticBadgeTone = 'neutral' | 'success' | 'warning' | 'danger'
+
+export interface ParalinguisticBadgeInfo {
+	baseLabel: string
+	label: string
+	tone: ParalinguisticBadgeTone
+}
+
+const EMOTION_BADGE_META: Record<
+	TurnEmotion,
+	{ label: string; labelEn: string; tone: ParalinguisticBadgeTone }
+> = {
+	calm: { label: '平静', labelEn: 'Calm', tone: 'neutral' },
+	happy: { label: '愉悦', labelEn: 'Upbeat', tone: 'success' },
+	anxious: { label: '紧张', labelEn: 'Tense', tone: 'warning' },
+	angry: { label: '急躁', labelEn: 'Heated', tone: 'danger' },
+}
+
+export function formatParalinguisticBadge(
+	paralinguistics: TurnParalinguistics,
+	locale: UiLocale = 'zh',
+): ParalinguisticBadgeInfo {
+	const en = locale === 'en'
+	const base = EMOTION_BADGE_META[paralinguistics.emotion] ?? EMOTION_BADGE_META.calm
+	const baseLabel = en ? base.labelEn : base.label
+	const isConflict = paralinguistics.conflictScore >= 0.65
+	const isUrgent = (paralinguistics.urgencyScore ?? 0) >= 0.65
+	const isHesitant = (paralinguistics.hesitationScore ?? 0) >= 0.65
+	const tone: ParalinguisticBadgeTone = isConflict ? 'danger' : isUrgent ? 'warning' : base.tone
+	const cues: string[] = []
+	if (isConflict) cues.push(en ? 'Conflict' : '冲突')
+	if (isUrgent) cues.push(en ? 'Urgent' : '紧迫')
+	if (isHesitant) cues.push(en ? 'Hesitant' : '犹豫')
+	const label = cues.length > 0 ? `${baseLabel} · ${cues.join(' · ')}` : baseLabel
+	return { baseLabel, label, tone }
+}
+
 export interface ReviewSpeakerShare {
 	speaker: string
 	track: AudioTrack
@@ -1508,8 +1547,9 @@ export interface ReviewEmotionHighlight {
 	at: string
 	startMs: number
 	speaker: string
-	emotion: string
+	emotion: TurnEmotion
 	label: string
+	tone: ParalinguisticBadgeTone
 }
 
 export interface MeetingReviewAnalytics {
@@ -1523,7 +1563,10 @@ export interface MeetingReviewAnalytics {
 	turnCount: number
 }
 
-export function summarizeMeetingReview(meeting: MeetingDetail): MeetingReviewAnalytics {
+export function summarizeMeetingReview(
+	meeting: MeetingDetail,
+	locale: UiLocale = 'zh',
+): MeetingReviewAnalytics {
 	const speakerMap = new Map<
 		string,
 		{ speaker: string; track: AudioTrack; turnCount: number; durationMs: number }
@@ -1550,14 +1593,16 @@ export function summarizeMeetingReview(meeting: MeetingDetail): MeetingReviewAna
 		if (turn.overlap) overlapCount += 1
 
 		const p = turn.paralinguistics
-		if (p && (p.emotion !== 'calm' || p.conflictScore >= 0.6)) {
+		if (p && (p.emotion !== 'calm' || p.conflictScore >= 0.65)) {
+			const badge = formatParalinguisticBadge(p, locale)
 			emotionHighlights.push({
 				turnId: turn.id,
 				at: turn.at,
 				startMs: turn.startMs,
 				speaker: turn.speaker,
 				emotion: p.emotion,
-				label: p.emotionLabel || p.emotion,
+				label: badge.label,
+				tone: badge.tone,
 			})
 		}
 	}

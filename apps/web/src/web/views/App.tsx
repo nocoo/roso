@@ -471,7 +471,7 @@ export function App() {
 							<Badge tone="warning">{vm.state.cloudSync.pendingCount}</Badge>
 						) : (
 							<Badge tone="success" dot>
-								{t('已连', 'On')}
+								{t('已连接', 'On')}
 							</Badge>
 						)
 					) : null}
