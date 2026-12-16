@@ -34,6 +34,7 @@ import {
 import {
 	AlertTriangle,
 	ArrowDownToLine,
+	ArrowLeft,
 	ArrowUp,
 	AudioLines,
 	Check,
@@ -176,6 +177,7 @@ export function LiveView({
 	onSubmitAnnotation,
 	onAskCopilot,
 	onOpenView,
+	onBack,
 	notify,
 }: {
 	meeting: MeetingDetail | null
@@ -227,6 +229,7 @@ export function LiveView({
 	}) => Promise<unknown>
 	onAskCopilot: (meetingId: string, question: string) => Promise<string>
 	onOpenView: (view: AppViewTab) => void
+	onBack?: () => void
 	notify: (text: string) => void
 }) {
 	const { locale, t } = useI18n()
@@ -625,7 +628,25 @@ export function LiveView({
 	return (
 		<div className="roso-view-live">
 			<PageHeader
-				title={meeting.title}
+				title={
+					onBack ? (
+						<span className="inline-flex max-w-full items-start gap-basalt-space-sm">
+							<Button
+								variant="ghost"
+								size="icon-sm"
+								icon={<ArrowLeft />}
+								aria-label={t('返回', 'Back')}
+								title={t('返回上一页', 'Go back')}
+								data-testid="page-back-button"
+								className="mt-0.5 shrink-0 text-basalt-muted-foreground hover:text-basalt-foreground"
+								onClick={onBack}
+							/>
+							<span className="min-w-0 break-words">{meeting.title}</span>
+						</span>
+					) : (
+						meeting.title
+					)
+				}
 				description={
 					<span className="block truncate" title={fullHeaderDescription}>
 						{headerDescription}

@@ -9,6 +9,7 @@ import {
 	CommandPalette,
 	CommandSeparator,
 	ContentIsland,
+	LinkProvider,
 	SegmentControl,
 	Separator,
 	Sidebar,
@@ -52,7 +53,18 @@ import {
 	Tags,
 } from '@nocoo/basalt/icons'
 import { useTheme } from '@nocoo/basalt/providers/theme'
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import {
+	type AnchorHTMLAttributes,
+	createContext,
+	type MouseEvent,
+	useCallback,
+	useContext,
+	useEffect,
+	useMemo,
+	useRef,
+	useState,
+	useSyncExternalStore,
+} from 'react'
 import webPkg from '../../../package.json' with { type: 'json' }
 import type {
 	SearchMatchSource,
@@ -64,6 +76,7 @@ import { buildFallbackLiveTranslateState } from '../components/LiveInterpretDeck
 import { AudioCaptureDock, SystemMonitorPanel } from '../components/SystemMonitorPanel.tsx'
 import { recordingModeShortLabel } from '../components/ui.tsx'
 import { useI18n } from '../i18n.tsx'
+import { buildAppBreadcrumbs, parseAppRoute } from '../viewmodels/appRoute.ts'
 import {
 	type AppViewTab,
 	filterMeetingsForView,
@@ -155,6 +168,38 @@ function searchSourceMeta(
 	}
 }
 
+const AppLinkNavigationContext = createContext<(href: string) => void>(() => {})
+
+type AppRouterLinkProps = AnchorHTMLAttributes<HTMLAnchorElement> & {
+	href: string
+}
+
+function AppRouterLink({ href, onClick, target, children, ...rest }: AppRouterLinkProps) {
+	const navigate = useContext(AppLinkNavigationContext)
+	const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
+		onClick?.(event)
+		if (
+			event.defaultPrevented ||
+			event.button !== 0 ||
+			event.metaKey ||
+			event.ctrlKey ||
+			event.shiftKey ||
+			event.altKey ||
+			(target && target !== '_self') ||
+			!href.startsWith('/')
+		) {
+			return
+		}
+		event.preventDefault()
+		navigate(href)
+	}
+	return (
+		<a href={href} target={target} onClick={handleClick} {...rest}>
+			{children}
+		</a>
+	)
+}
+
 export function App() {
 	const vm = useMeetingSessionViewModel()
 	const { theme, setTheme } = useTheme()
@@ -189,18 +234,6 @@ export function App() {
 		[t],
 	)
 
-	const viewTitles: Record<AppViewTab, string> = useMemo(
-		() => ({
-			meetings: t('会议库', 'Meetings'),
-			live: t('实时会议', 'Live Meeting'),
-			review: t('会后复盘', 'Review'),
-			tags: t('标签管理', 'Tags'),
-			sync: t('云端同步', 'Cloud Sync'),
-			settings: t('设置', 'Settings'),
-		}),
-		[t],
-	)
-
 	useEffect(() => {
 		const onKeyDown = (event: KeyboardEvent) => {
 			if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
@@ -232,19 +265,14 @@ export function App() {
 		const viewParam = params.get('view')
 		const syncParam = params.get('sync')
 		if (!viewParam && !syncParam) return
-		if (viewParam === 'sync') {
-			vm.setView('sync')
-		} else if (viewParam === 'settings') {
-			vm.setView('settings')
-		}
 		if (syncParam === 'connected') {
 			toast.success(t('已登录 Cloudflare 云端同步', 'Connected to Cloudflare Cloud Sync'))
 		} else if (syncParam === 'error') {
 			const msg = params.get('message') || t('云端同步登录失败', 'Cloud sync login failed')
 			toast.danger(msg)
 		}
-		window.history.replaceState({}, '', window.location.pathname)
-	}, [t, vm.setView])
+		vm.replaceRoute(parseAppRoute(window.location.pathname, window.location.search))
+	}, [t, vm.replaceRoute])
 
 	useEffect(() => {
 		if (!searchOpen) {
@@ -387,6 +415,43 @@ export function App() {
 	const liveMeetingTitle = liveMeeting?.title
 	const liveMeetingStatus =
 		liveMeeting?.status === 'live' || liveMeeting?.status === 'paused' ? liveMeeting.status : null
+
+	const selectedTag = useMemo(
+		() =>
+			vm.state.selectedTagId
+				? (vm.state.tags.find((tag) => tag.id === vm.state.selectedTagId) ?? null)
+				: null,
+		[vm.state.selectedTagId, vm.state.tags],
+	)
+
+	const activeBreadcrumbTitle =
+		vm.state.activeView === 'live'
+			? liveMeetingTitle
+			: (activeTitle ??
+				(vm.state.activeMeetingId
+					? (vm.state.meetings.find((m) => m.id === vm.state.activeMeetingId)?.title ?? null)
+					: null))
+
+	const headerBreadcrumbs = useMemo(
+		() =>
+			buildAppBreadcrumbs({
+				activeView: vm.state.activeView,
+				locale,
+				activeMeetingTitle: activeBreadcrumbTitle,
+				activeMeetingIsLive: isLive,
+				selectedTag,
+			}).map((seg) => ({
+				...(seg.href ? { href: seg.href } : {}),
+				label: seg.truncate ? (
+					<span className="inline-block max-w-[28ch] truncate align-bottom" title={seg.label}>
+						{seg.label}
+					</span>
+				) : (
+					seg.label
+				),
+			})),
+		[vm.state.activeView, locale, activeBreadcrumbTitle, isLive, selectedTag],
+	)
 
 	useEffect(() => {
 		document.title = formatDocumentTitle({
@@ -565,485 +630,494 @@ export function App() {
 	}
 
 	return (
-		<SidebarProvider collapsed={collapsed} onCollapsedChange={setCollapsed}>
-			<AppShell layout="responsive">
-				<AppSkipLink href="#main-content">{t('跳到主要内容', 'Skip to main content')}</AppSkipLink>
+		<AppLinkNavigationContext.Provider value={vm.navigateToUrl}>
+			<LinkProvider render={AppRouterLink}>
+				<SidebarProvider collapsed={collapsed} onCollapsedChange={setCollapsed}>
+					<AppShell layout="responsive">
+						<AppSkipLink href="#main-content">
+							{t('跳到主要内容', 'Skip to main content')}
+						</AppSkipLink>
 
-				<div className="hidden md:block">
-					<Sidebar aria-label={t('导航', 'Navigation')}>
-						<SidebarHeader>
-							<SidebarBrand
-								logo={<RosoMark />}
-								name="Rosō"
-								version={`v${webPkg.version}`}
-								action={
-									<SidebarToggle
-										expandLabel={t('展开侧栏', 'Expand sidebar')}
-										collapseLabel={t('收起侧栏', 'Collapse sidebar')}
+						<div className="hidden md:block">
+							<Sidebar aria-label={t('导航', 'Navigation')}>
+								<SidebarHeader>
+									<SidebarBrand
+										logo={<RosoMark />}
+										name="Rosō"
+										version={`v${webPkg.version}`}
+										action={
+											<SidebarToggle
+												expandLabel={t('展开侧栏', 'Expand sidebar')}
+												collapseLabel={t('收起侧栏', 'Collapse sidebar')}
+											/>
+										}
 									/>
+								</SidebarHeader>
+								{renderNavBody(false)}
+							</Sidebar>
+						</div>
+
+						<SidebarDrawer
+							id="roso-mobile-nav"
+							open={drawerOpen}
+							onOpenChange={setDrawerOpen}
+							returnFocusRef={menuButtonRef}
+							title={t('Rosō 导航', 'Rosō Navigation')}
+							description={t(
+								'切换会议库、实时会议、会后复盘、标签管理与设置',
+								'Switch between Meetings, Live, Review, Tags, and Settings',
+							)}
+						>
+							<Sidebar aria-label={t('移动导航', 'Mobile navigation')} resizable={false}>
+								<SidebarHeader>
+									<SidebarBrand logo={<RosoMark />} name="Rosō" version={`v${webPkg.version}`} />
+								</SidebarHeader>
+								{renderNavBody(true)}
+							</Sidebar>
+						</SidebarDrawer>
+
+						<AppMain id="main-content" tabIndex={-1}>
+							<AppHeader
+								leading={
+									mobile ? (
+										<AppHeaderMenuButton
+											ref={menuButtonRef}
+											label={t('打开导航', 'Open navigation')}
+											aria-expanded={drawerOpen}
+											aria-controls="roso-mobile-nav"
+											onClick={() => setDrawerOpen(true)}
+										/>
+									) : undefined
+								}
+								breadcrumbs={headerBreadcrumbs}
+								breadcrumbsLabel={t('面包屑导航', 'Breadcrumb')}
+								actions={
+									<>
+										<ProjectLinks
+											github="nocoo/roso"
+											hexly="roso"
+											name="Rosō"
+											githubLabel={t('GitHub 仓库', 'GitHub repository')}
+											hexlyLabel="Rosō on hexly.ai"
+											newTabLabel={t('（新标签页打开）', ' (opens in new tab)')}
+										/>
+										<HeaderAction
+											data-testid="cloud-sync-header-action"
+											label={
+												vm.state.cloudSync?.connected
+													? vm.state.cloudSync.phase === 'syncing'
+														? t('云端同步中… 点击查看详情', 'Cloud sync running… View details')
+														: t(
+																`云端同步已连接 (${vm.state.cloudSync.userEmail}) · 点击查看状态`,
+																`Cloud sync connected (${vm.state.cloudSync.userEmail}) · View status`,
+															)
+													: t('云端同步（未登录）· 点击查看', 'Cloud Sync (signed out) · Open')
+											}
+											onClick={() => {
+												vm.setView('sync')
+											}}
+										>
+											{vm.state.cloudSync?.connected ? (
+												vm.state.cloudSync.phase === 'syncing' ? (
+													<RefreshCw className="animate-spin" />
+												) : (
+													<Cloud className="text-basalt-success" />
+												)
+											) : (
+												<CloudOff />
+											)}
+										</HeaderAction>
+										<HeaderAction
+											data-testid="locale-toggle"
+											data-locale={locale}
+											label={
+												locale === 'zh'
+													? 'Switch to English (AI outputs English)'
+													: '切换为中文（AI 输出中文）'
+											}
+											tooltip={
+												locale === 'zh'
+													? 'Switch to English (AI outputs English)'
+													: '切换为中文（AI 输出中文）'
+											}
+											onClick={toggleLocale}
+										>
+											<Languages aria-hidden="true" strokeWidth={1.5} />
+										</HeaderAction>
+										<ThemeToggle
+											aria-label={t('切换主题', 'Toggle theme')}
+											labels={{
+												light: t('切换到浅色主题', 'Switch to light theme'),
+												dark: t('切换到深色主题', 'Switch to dark theme'),
+												system: t('跟随系统主题', 'Follow system theme'),
+											}}
+										/>
+									</>
 								}
 							/>
-						</SidebarHeader>
-						{renderNavBody(false)}
-					</Sidebar>
-				</div>
 
-				<SidebarDrawer
-					id="roso-mobile-nav"
-					open={drawerOpen}
-					onOpenChange={setDrawerOpen}
-					returnFocusRef={menuButtonRef}
-					title={t('Rosō 导航', 'Rosō Navigation')}
-					description={t(
-						'切换会议库、实时会议、会后复盘、标签管理与设置',
-						'Switch between Meetings, Live, Review, Tags, and Settings',
-					)}
-				>
-					<Sidebar aria-label={t('移动导航', 'Mobile navigation')} resizable={false}>
-						<SidebarHeader>
-							<SidebarBrand logo={<RosoMark />} name="Rosō" version={`v${webPkg.version}`} />
-						</SidebarHeader>
-						{renderNavBody(true)}
-					</Sidebar>
-				</SidebarDrawer>
-
-				<AppMain id="main-content" tabIndex={-1}>
-					<AppHeader
-						leading={
-							mobile ? (
-								<AppHeaderMenuButton
-									ref={menuButtonRef}
-									label={t('打开导航', 'Open navigation')}
-									aria-expanded={drawerOpen}
-									aria-controls="roso-mobile-nav"
-									onClick={() => setDrawerOpen(true)}
-								/>
-							) : undefined
-						}
-						title={viewTitles[vm.state.activeView]}
-						actions={
-							<>
-								<ProjectLinks
-									github="nocoo/roso"
-									hexly="roso"
-									name="Rosō"
-									githubLabel={t('GitHub 仓库', 'GitHub repository')}
-									hexlyLabel="Rosō on hexly.ai"
-									newTabLabel={t('（新标签页打开）', ' (opens in new tab)')}
-								/>
-								<HeaderAction
-									data-testid="cloud-sync-header-action"
-									label={
-										vm.state.cloudSync?.connected
-											? vm.state.cloudSync.phase === 'syncing'
-												? t('云端同步中… 点击查看详情', 'Cloud sync running… View details')
-												: t(
-														`云端同步已连接 (${vm.state.cloudSync.userEmail}) · 点击查看状态`,
-														`Cloud sync connected (${vm.state.cloudSync.userEmail}) · View status`,
-													)
-											: t('云端同步（未登录）· 点击查看', 'Cloud Sync (signed out) · Open')
-									}
-									onClick={() => {
-										vm.setView('sync')
-									}}
-								>
-									{vm.state.cloudSync?.connected ? (
-										vm.state.cloudSync.phase === 'syncing' ? (
-											<RefreshCw className="animate-spin" />
-										) : (
-											<Cloud className="text-basalt-success" />
-										)
-									) : (
-										<CloudOff />
-									)}
-								</HeaderAction>
-								<HeaderAction
-									data-testid="locale-toggle"
-									data-locale={locale}
-									label={
-										locale === 'zh'
-											? 'Switch to English (AI outputs English)'
-											: '切换为中文（AI 输出中文）'
-									}
-									tooltip={
-										locale === 'zh'
-											? 'Switch to English (AI outputs English)'
-											: '切换为中文（AI 输出中文）'
-									}
-									onClick={toggleLocale}
-								>
-									<Languages aria-hidden="true" strokeWidth={1.5} />
-								</HeaderAction>
-								<ThemeToggle
-									aria-label={t('切换主题', 'Toggle theme')}
-									labels={{
-										light: t('切换到浅色主题', 'Switch to light theme'),
-										dark: t('切换到深色主题', 'Switch to dark theme'),
-										system: t('跟随系统主题', 'Follow system theme'),
-									}}
-								/>
-							</>
-						}
-					/>
-
-					<div className="flex min-h-0 min-w-0 flex-1 flex-col md:px-basalt-layout-sm md:pb-basalt-layout-sm">
-						<ContentIsland className="flex flex-col">
-							{vm.state.activeView === 'meetings' ? (
-								<MeetingsView
-									meetings={vm.state.meetings}
-									tags={vm.state.tags}
-									series={vm.state.series}
-									selectedTagId={vm.state.selectedTagId}
-									onSelectTag={vm.setSelectedTagId}
-									searchQuery={meetingsQuery}
-									matchedMeetingIds={meetingsMatchIds}
-									onSearchQueryChange={setMeetingsQuery}
-									onOpenSearch={() => setSearchOpen(true)}
-									activeMeetingId={vm.state.activeMeetingId}
-									cloudSyncConnected={Boolean(vm.state.cloudSync?.connected)}
-									localDeviceName={vm.state.settings?.cloudSync.deviceName ?? ''}
-									helperReachable={vm.state.helperReachable}
-									sttConfigured={
-										!vm.state.settings ||
-										vm.state.settings.stt.provider === 'mock' ||
-										vm.state.settings.stt.hasApiKey
-									}
-									liveRuns={vm.state.pluginRuns}
-									busyAction={vm.busyAction}
-									onSelectMeeting={vm.selectMeeting}
-									onOpenView={vm.setView}
-									onCreateAndStart={vm.createAndStartMeeting}
-									onResumeMeeting={vm.resumeMeeting}
-									onDeleteMeeting={vm.deleteMeeting}
-									onRenameMeeting={vm.renameMeeting}
-									onUpdateMeetingMeta={vm.updateMeetingMeta}
-									onCreateSeries={vm.createSeries}
-									onRunPlugin={vm.runPlugin}
-									onAskVaultCopilot={vm.askVaultCopilot}
-									onReveal={vm.revealArtifact}
-									notify={notify}
-								/>
-							) : null}
-
-							{vm.state.activeView === 'live' ? (
-								<LiveView
-									meeting={vm.state.activeDetail}
-									interimByTrack={vm.state.interimByTrack}
-									recentCommittedTurnIds={vm.state.recentCommittedTurnIds}
-									audioLevels={vm.state.audioLevels}
-									aiStatus={vm.state.aiStatus}
-									idleWarning={vm.state.idleWarning}
-									settings={vm.state.settings}
-									audioIntelHealth={vm.state.audioIntelHealth}
-									telemetry={vm.state.telemetry}
-									glossary={vm.state.glossary}
-									busyAction={vm.busyAction}
-									onPauseOrResume={vm.pauseOrResumeLive}
-									onEnd={vm.endLiveMeeting}
-									onDiscard={vm.discardLiveMeeting}
-									onKeepAlive={vm.keepAliveMeeting}
-									onOverrideSpeaker={vm.overrideLiveSpeaker}
-									onUpdateTranslation={vm.updateMeetingTranslation}
-									liveTranslateState={
-										vm.state.activeDetail
-											? (vm.state.liveTranslateByMeeting[vm.state.activeDetail.id] ??
-												buildFallbackLiveTranslateState(
-													vm.state.activeDetail.id,
-													vm.state.activeDetail.mode,
-													vm.state.settings,
-													vm.state.helperPlaybackSupported,
-												))
-											: null
-									}
-									liveTranslateAudio={liveTranslateAudio}
-									helperPlaybackSupported={vm.state.helperPlaybackSupported}
-									onUpdateLiveTranslate={vm.updateMeetingLiveTranslate}
-									onFlushLiveTranslate={vm.flushMeetingLiveTranslate}
-									onToggleAction={vm.toggleAction}
-									onSubmitAnnotation={vm.submitAnnotation}
-									onAskCopilot={vm.askCopilot}
-									onOpenView={vm.setView}
-									notify={notify}
-								/>
-							) : null}
-
-							{vm.state.activeView === 'review' ? (
-								<ReviewView
-									meeting={vm.state.activeDetail}
-									meetings={vm.state.meetings}
-									tags={vm.state.tags}
-									series={vm.state.series}
-									liveRuns={vm.state.pluginRuns}
-									helperReachable={vm.state.helperReachable}
-									sttConfigured={
-										!vm.state.settings ||
-										vm.state.settings.stt.provider === 'mock' ||
-										vm.state.settings.stt.hasApiKey
-									}
-									busyAction={vm.busyAction}
-									onToggleAction={vm.toggleAction}
-									onSubmitAnnotation={vm.submitAnnotation}
-									onRenameMeeting={vm.renameMeeting}
-									onUpdateMeetingMeta={vm.updateMeetingMeta}
-									onCreateSeries={vm.createSeries}
-									onRunPlugin={vm.runPlugin}
-									onAskCopilot={vm.askCopilot}
-									onRegenerateNotes={vm.regenerateNotes}
-									onReveal={vm.revealArtifact}
-									initialFocus={reviewFocus}
-									onConsumeFocus={() => setReviewFocus(null)}
-									onCreateFollowUp={vm.createAndStartMeeting}
-									onResumeMeeting={vm.resumeMeeting}
-									onOpenView={vm.setView}
-									notify={notify}
-								/>
-							) : null}
-
-							{vm.state.activeView === 'tags' ? (
-								<TagsView
-									tags={vm.state.tags}
-									meetings={vm.state.meetings}
-									cloudSyncConnected={Boolean(vm.state.cloudSync?.connected)}
-									onCreateTag={vm.createTag}
-									onUpdateTag={vm.updateTag}
-									onReorderTags={vm.reorderTags}
-									onDeleteTag={vm.deleteTag}
-									onFilterByTag={(tagId) => vm.setSelectedTagId(tagId, true)}
-									notify={notify}
-								/>
-							) : null}
-
-							{vm.state.activeView === 'sync' ? (
-								<CloudSyncView
-									settings={vm.state.settings}
-									cloudSyncStatus={vm.state.cloudSync}
-									onFetchOverview={vm.fetchCloudSyncOverview}
-									onStartLogin={vm.startCloudSyncLogin}
-									onTriggerSyncNow={vm.triggerCloudSyncNow}
-									onLogout={vm.logoutCloudSync}
-									onRevokeDevice={vm.revokeCloudSyncDevice}
-									onSaveSettings={vm.saveSettings}
-									onTestConnection={vm.testConnection}
-									onSelectMeeting={vm.selectMeeting}
-									notify={notify}
-								/>
-							) : null}
-
-							{vm.state.activeView === 'settings' ? (
-								<SettingsView
-									settings={vm.state.settings}
-									audioIntelHealth={vm.state.audioIntelHealth}
-									cloudSyncStatus={vm.state.cloudSync}
-									glossary={vm.state.glossary}
-									plugins={vm.state.plugins}
-									theme={resolvedTheme}
-									onThemeChange={(next) => setTheme(next)}
-									onSaveSettings={vm.saveSettings}
-									onTestConnection={vm.testConnection}
-									onSaveGlossary={vm.saveGlossary}
-									onRebuildIndex={vm.rebuildIndex}
-									onStartCloudSyncLogin={vm.startCloudSyncLogin}
-									onTriggerCloudSyncNow={vm.triggerCloudSyncNow}
-									onLogoutCloudSync={vm.logoutCloudSync}
-									onListCloudSyncDevices={vm.listCloudSyncDevices}
-									onRevokeCloudSyncDevice={vm.revokeCloudSyncDevice}
-									onOpenCloudSyncView={() => vm.setView('sync')}
-									notify={notify}
-								/>
-							) : null}
-						</ContentIsland>
-					</div>
-				</AppMain>
-			</AppShell>
-
-			<CommandPalette open={searchOpen} onOpenChange={setSearchOpen} shouldFilter={false}>
-				<CommandInput
-					value={searchDraft}
-					onValueChange={setSearchDraft}
-					placeholder={t(
-						'搜索会议标题、摘要、逐字稿或跳转页面…',
-						'Search meetings, meta, transcripts, notes, or jump to a view…',
-					)}
-				/>
-				{searchDraft.trim() ? (
-					<div className="flex items-center justify-between gap-basalt-space-sm border-b border-basalt-border/70 px-basalt-space-md py-basalt-space-xs">
-						<SegmentControl
-							aria-label={t('搜索范围', 'Search scope')}
-							value={searchScope}
-							onValueChange={(v) => setSearchScope(v as SearchScope)}
-							options={[
-								{ value: 'all', label: t('全部', 'All') },
-								{ value: 'meta', label: t('元信息', 'Meta') },
-								{ value: 'content', label: t('逐字稿与纪要', 'Content') },
-							]}
-						/>
-						{searching ? <Spinner size="sm" /> : null}
-					</div>
-				) : null}
-				<CommandList label={t('全局搜索', 'Global search')}>
-					<CommandEmpty>
-						{t('未找到匹配的会议或页面', 'No matching meetings or views')}
-					</CommandEmpty>
-
-					{searchDraft.trim() ? (
-						<CommandGroup heading={t('快速筛选', 'Quick filter')}>
-							<CommandItem
-								value={`filter-${searchDraft}`}
-								onSelect={() => {
-									setMeetingsQuery(searchDraft.trim())
-									vm.setView('meetings')
-									setSearchOpen(false)
-								}}
-							>
-								<Search className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
-								<span>
-									{t(
-										`在会议库中筛选「${searchDraft.trim()}」`,
-										`Filter meetings by "${searchDraft.trim()}"`,
-									)}
-								</span>
-							</CommandItem>
-						</CommandGroup>
-					) : null}
-
-					{paletteHits.length > 0 ? (
-						<CommandGroup
-							heading={
-								searchDraft.trim()
-									? t(
-											`会议检索 · 命中 ${paletteHits.length} 场`,
-											`Meeting Search · ${paletteHits.length} matched`,
-										)
-									: t('最近会议', 'Recent Meetings')
-							}
-						>
-							{paletteHits.map((hit) => {
-								const { meeting } = hit
-								const targetView: AppViewTab =
-									meeting.status === 'live' || meeting.status === 'paused' ? 'live' : 'review'
-								const jumpToTranscript =
-									targetView === 'review' &&
-									Boolean(hit.matchedTurn) &&
-									hit.matchedSources.includes('transcript') &&
-									!hit.matchedSources.includes('title')
-								return (
-									<CommandItem
-										key={meeting.id}
-										data-testid="global-search-hit"
-										value={`meeting-${meeting.id}`}
-										className="items-start py-2"
-										onSelect={() => {
-											const cleanQ = searchDraft.trim()
-											setSearchOpen(false)
-											if (jumpToTranscript && hit.matchedTurn) {
-												setReviewFocus({
-													meetingId: meeting.id,
-													tab: 'transcript',
-													query: cleanQ,
-													seekSec: Math.floor(hit.matchedTurn.startMs / 1000),
-												})
-											} else {
-												setReviewFocus(null)
+							<div className="flex min-h-0 min-w-0 flex-1 flex-col md:px-basalt-layout-sm md:pb-basalt-layout-sm">
+								<ContentIsland className="flex flex-col">
+									{vm.state.activeView === 'meetings' ? (
+										<MeetingsView
+											meetings={vm.state.meetings}
+											tags={vm.state.tags}
+											series={vm.state.series}
+											selectedTagId={vm.state.selectedTagId}
+											onSelectTag={vm.setSelectedTagId}
+											searchQuery={meetingsQuery}
+											matchedMeetingIds={meetingsMatchIds}
+											onSearchQueryChange={setMeetingsQuery}
+											onOpenSearch={() => setSearchOpen(true)}
+											activeMeetingId={vm.state.activeMeetingId}
+											cloudSyncConnected={Boolean(vm.state.cloudSync?.connected)}
+											localDeviceName={vm.state.settings?.cloudSync.deviceName ?? ''}
+											helperReachable={vm.state.helperReachable}
+											sttConfigured={
+												!vm.state.settings ||
+												vm.state.settings.stt.provider === 'mock' ||
+												vm.state.settings.stt.hasApiKey
 											}
-											void vm.selectMeeting(meeting.id, targetView)
+											liveRuns={vm.state.pluginRuns}
+											busyAction={vm.busyAction}
+											onSelectMeeting={vm.selectMeeting}
+											onOpenView={vm.setView}
+											onCreateAndStart={vm.createAndStartMeeting}
+											onResumeMeeting={vm.resumeMeeting}
+											onDeleteMeeting={vm.deleteMeeting}
+											onRenameMeeting={vm.renameMeeting}
+											onUpdateMeetingMeta={vm.updateMeetingMeta}
+											onCreateSeries={vm.createSeries}
+											onRunPlugin={vm.runPlugin}
+											onAskVaultCopilot={vm.askVaultCopilot}
+											onReveal={vm.revealArtifact}
+											notify={notify}
+										/>
+									) : null}
+
+									{vm.state.activeView === 'live' ? (
+										<LiveView
+											meeting={vm.state.activeDetail}
+											interimByTrack={vm.state.interimByTrack}
+											recentCommittedTurnIds={vm.state.recentCommittedTurnIds}
+											audioLevels={vm.state.audioLevels}
+											aiStatus={vm.state.aiStatus}
+											idleWarning={vm.state.idleWarning}
+											settings={vm.state.settings}
+											audioIntelHealth={vm.state.audioIntelHealth}
+											telemetry={vm.state.telemetry}
+											glossary={vm.state.glossary}
+											busyAction={vm.busyAction}
+											onPauseOrResume={vm.pauseOrResumeLive}
+											onEnd={vm.endLiveMeeting}
+											onDiscard={vm.discardLiveMeeting}
+											onKeepAlive={vm.keepAliveMeeting}
+											onOverrideSpeaker={vm.overrideLiveSpeaker}
+											onUpdateTranslation={vm.updateMeetingTranslation}
+											liveTranslateState={
+												vm.state.activeDetail
+													? (vm.state.liveTranslateByMeeting[vm.state.activeDetail.id] ??
+														buildFallbackLiveTranslateState(
+															vm.state.activeDetail.id,
+															vm.state.activeDetail.mode,
+															vm.state.settings,
+															vm.state.helperPlaybackSupported,
+														))
+													: null
+											}
+											liveTranslateAudio={liveTranslateAudio}
+											helperPlaybackSupported={vm.state.helperPlaybackSupported}
+											onUpdateLiveTranslate={vm.updateMeetingLiveTranslate}
+											onFlushLiveTranslate={vm.flushMeetingLiveTranslate}
+											onToggleAction={vm.toggleAction}
+											onSubmitAnnotation={vm.submitAnnotation}
+											onAskCopilot={vm.askCopilot}
+											onOpenView={vm.setView}
+											onBack={vm.goBack}
+											notify={notify}
+										/>
+									) : null}
+
+									{vm.state.activeView === 'review' ? (
+										<ReviewView
+											meeting={vm.state.activeDetail}
+											meetings={vm.state.meetings}
+											tags={vm.state.tags}
+											series={vm.state.series}
+											liveRuns={vm.state.pluginRuns}
+											helperReachable={vm.state.helperReachable}
+											sttConfigured={
+												!vm.state.settings ||
+												vm.state.settings.stt.provider === 'mock' ||
+												vm.state.settings.stt.hasApiKey
+											}
+											busyAction={vm.busyAction}
+											onToggleAction={vm.toggleAction}
+											onSubmitAnnotation={vm.submitAnnotation}
+											onRenameMeeting={vm.renameMeeting}
+											onUpdateMeetingMeta={vm.updateMeetingMeta}
+											onCreateSeries={vm.createSeries}
+											onRunPlugin={vm.runPlugin}
+											onAskCopilot={vm.askCopilot}
+											onRegenerateNotes={vm.regenerateNotes}
+											onReveal={vm.revealArtifact}
+											initialFocus={reviewFocus}
+											onConsumeFocus={() => setReviewFocus(null)}
+											onCreateFollowUp={vm.createAndStartMeeting}
+											onResumeMeeting={vm.resumeMeeting}
+											onOpenView={vm.setView}
+											onBack={vm.goBack}
+											notify={notify}
+										/>
+									) : null}
+
+									{vm.state.activeView === 'tags' ? (
+										<TagsView
+											tags={vm.state.tags}
+											meetings={vm.state.meetings}
+											cloudSyncConnected={Boolean(vm.state.cloudSync?.connected)}
+											onCreateTag={vm.createTag}
+											onUpdateTag={vm.updateTag}
+											onReorderTags={vm.reorderTags}
+											onDeleteTag={vm.deleteTag}
+											onFilterByTag={(tagId) => vm.setSelectedTagId(tagId, true)}
+											notify={notify}
+										/>
+									) : null}
+
+									{vm.state.activeView === 'sync' ? (
+										<CloudSyncView
+											settings={vm.state.settings}
+											cloudSyncStatus={vm.state.cloudSync}
+											onFetchOverview={vm.fetchCloudSyncOverview}
+											onStartLogin={vm.startCloudSyncLogin}
+											onTriggerSyncNow={vm.triggerCloudSyncNow}
+											onLogout={vm.logoutCloudSync}
+											onRevokeDevice={vm.revokeCloudSyncDevice}
+											onSaveSettings={vm.saveSettings}
+											onTestConnection={vm.testConnection}
+											onSelectMeeting={vm.selectMeeting}
+											notify={notify}
+										/>
+									) : null}
+
+									{vm.state.activeView === 'settings' ? (
+										<SettingsView
+											settings={vm.state.settings}
+											audioIntelHealth={vm.state.audioIntelHealth}
+											cloudSyncStatus={vm.state.cloudSync}
+											glossary={vm.state.glossary}
+											plugins={vm.state.plugins}
+											theme={resolvedTheme}
+											onThemeChange={(next) => setTheme(next)}
+											onSaveSettings={vm.saveSettings}
+											onTestConnection={vm.testConnection}
+											onSaveGlossary={vm.saveGlossary}
+											onRebuildIndex={vm.rebuildIndex}
+											onStartCloudSyncLogin={vm.startCloudSyncLogin}
+											onTriggerCloudSyncNow={vm.triggerCloudSyncNow}
+											onLogoutCloudSync={vm.logoutCloudSync}
+											onListCloudSyncDevices={vm.listCloudSyncDevices}
+											onRevokeCloudSyncDevice={vm.revokeCloudSyncDevice}
+											onOpenCloudSyncView={() => vm.setView('sync')}
+											notify={notify}
+										/>
+									) : null}
+								</ContentIsland>
+							</div>
+						</AppMain>
+					</AppShell>
+
+					<CommandPalette open={searchOpen} onOpenChange={setSearchOpen} shouldFilter={false}>
+						<CommandInput
+							value={searchDraft}
+							onValueChange={setSearchDraft}
+							placeholder={t(
+								'搜索会议标题、摘要、逐字稿或跳转页面…',
+								'Search meetings, meta, transcripts, notes, or jump to a view…',
+							)}
+						/>
+						{searchDraft.trim() ? (
+							<div className="flex items-center justify-between gap-basalt-space-sm border-b border-basalt-border/70 px-basalt-space-md py-basalt-space-xs">
+								<SegmentControl
+									aria-label={t('搜索范围', 'Search scope')}
+									value={searchScope}
+									onValueChange={(v) => setSearchScope(v as SearchScope)}
+									options={[
+										{ value: 'all', label: t('全部', 'All') },
+										{ value: 'meta', label: t('元信息', 'Meta') },
+										{ value: 'content', label: t('逐字稿与纪要', 'Content') },
+									]}
+								/>
+								{searching ? <Spinner size="sm" /> : null}
+							</div>
+						) : null}
+						<CommandList label={t('全局搜索', 'Global search')}>
+							<CommandEmpty>
+								{t('未找到匹配的会议或页面', 'No matching meetings or views')}
+							</CommandEmpty>
+
+							{searchDraft.trim() ? (
+								<CommandGroup heading={t('快速筛选', 'Quick filter')}>
+									<CommandItem
+										value={`filter-${searchDraft}`}
+										onSelect={() => {
+											setMeetingsQuery(searchDraft.trim())
+											vm.setView('meetings')
+											setSearchOpen(false)
 										}}
 									>
-										{targetView === 'live' ? (
-											<Radio className="mt-0.5 size-basalt-icon-lg shrink-0 text-basalt-danger" />
-										) : (
-											<Clapperboard className="mt-0.5 size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
-										)}
-										<div className="min-w-0 flex-1 space-y-0.5">
-											<div className="flex flex-wrap items-center gap-1.5">
-												<span className="truncate font-medium">
-													{highlightMatch(meeting.title, searchDraft)}
-												</span>
-												{hit.matchedSources.slice(0, 3).map((src) => {
-													const meta = searchSourceMeta(src, locale, hit.matchedTurn)
-													return (
-														<Badge key={src} tone={meta.tone} className="shrink-0">
-															{meta.label}
-														</Badge>
-													)
-												})}
-											</div>
-											{hit.excerpt ? (
-												<div className="line-clamp-1 text-basalt-xs text-basalt-muted-foreground">
-													{highlightMatch(hit.excerpt, searchDraft)}
-												</div>
-											) : null}
-										</div>
-										<CommandItemTrailing className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
-											{meeting.status === 'live'
-												? t('录制中', 'Live')
-												: meeting.status === 'paused'
-													? t('已暂停', 'Paused')
-													: formatDurationClock(meeting.durationSec)}
-										</CommandItemTrailing>
+										<Search className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
+										<span>
+											{t(
+												`在会议库中筛选「${searchDraft.trim()}」`,
+												`Filter meetings by "${searchDraft.trim()}"`,
+											)}
+										</span>
 									</CommandItem>
-								)
-							})}
-						</CommandGroup>
-					) : null}
+								</CommandGroup>
+							) : null}
 
-					<CommandSeparator />
+							{paletteHits.length > 0 ? (
+								<CommandGroup
+									heading={
+										searchDraft.trim()
+											? t(
+													`会议检索 · 命中 ${paletteHits.length} 场`,
+													`Meeting Search · ${paletteHits.length} matched`,
+												)
+											: t('最近会议', 'Recent Meetings')
+									}
+								>
+									{paletteHits.map((hit) => {
+										const { meeting } = hit
+										const targetView: AppViewTab =
+											meeting.status === 'live' || meeting.status === 'paused' ? 'live' : 'review'
+										const jumpToTranscript =
+											targetView === 'review' &&
+											Boolean(hit.matchedTurn) &&
+											hit.matchedSources.includes('transcript') &&
+											!hit.matchedSources.includes('title')
+										return (
+											<CommandItem
+												key={meeting.id}
+												data-testid="global-search-hit"
+												value={`meeting-${meeting.id}`}
+												className="items-start py-2"
+												onSelect={() => {
+													const cleanQ = searchDraft.trim()
+													setSearchOpen(false)
+													if (jumpToTranscript && hit.matchedTurn) {
+														setReviewFocus({
+															meetingId: meeting.id,
+															tab: 'transcript',
+															query: cleanQ,
+															seekSec: Math.floor(hit.matchedTurn.startMs / 1000),
+														})
+													} else {
+														setReviewFocus(null)
+													}
+													void vm.selectMeeting(meeting.id, targetView)
+												}}
+											>
+												{targetView === 'live' ? (
+													<Radio className="mt-0.5 size-basalt-icon-lg shrink-0 text-basalt-danger" />
+												) : (
+													<Clapperboard className="mt-0.5 size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
+												)}
+												<div className="min-w-0 flex-1 space-y-0.5">
+													<div className="flex flex-wrap items-center gap-1.5">
+														<span className="truncate font-medium">
+															{highlightMatch(meeting.title, searchDraft)}
+														</span>
+														{hit.matchedSources.slice(0, 3).map((src) => {
+															const meta = searchSourceMeta(src, locale, hit.matchedTurn)
+															return (
+																<Badge key={src} tone={meta.tone} className="shrink-0">
+																	{meta.label}
+																</Badge>
+															)
+														})}
+													</div>
+													{hit.excerpt ? (
+														<div className="line-clamp-1 text-basalt-xs text-basalt-muted-foreground">
+															{highlightMatch(hit.excerpt, searchDraft)}
+														</div>
+													) : null}
+												</div>
+												<CommandItemTrailing className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
+													{meeting.status === 'live'
+														? t('录制中', 'Live')
+														: meeting.status === 'paused'
+															? t('已暂停', 'Paused')
+															: formatDurationClock(meeting.durationSec)}
+												</CommandItemTrailing>
+											</CommandItem>
+										)
+									})}
+								</CommandGroup>
+							) : null}
 
-					<CommandGroup heading={t('页面导航', 'Navigation')}>
-						{[
-							...primaryNavItems,
-							{ value: 'sync' as const, label: t('云端同步', 'Cloud Sync'), icon: Cloud },
-							{ value: 'settings' as const, label: t('设置', 'Settings'), icon: Settings2 },
-						]
-							.filter((item) => {
-								const clean = searchDraft.trim().toLowerCase()
-								return !clean || item.label.toLowerCase().includes(clean)
-							})
-							.map((item) => (
+							<CommandSeparator />
+
+							<CommandGroup heading={t('页面导航', 'Navigation')}>
+								{[
+									...primaryNavItems,
+									{ value: 'sync' as const, label: t('云端同步', 'Cloud Sync'), icon: Cloud },
+									{ value: 'settings' as const, label: t('设置', 'Settings'), icon: Settings2 },
+								]
+									.filter((item) => {
+										const clean = searchDraft.trim().toLowerCase()
+										return !clean || item.label.toLowerCase().includes(clean)
+									})
+									.map((item) => (
+										<CommandItem
+											key={item.value}
+											value={`nav-${item.value}`}
+											onSelect={() => {
+												selectNav(item.value)
+												setSearchOpen(false)
+											}}
+										>
+											<item.icon className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
+											<span>{item.label}</span>
+										</CommandItem>
+									))}
 								<CommandItem
-									key={item.value}
-									value={`nav-${item.value}`}
+									value="action-toggle-locale"
 									onSelect={() => {
-										selectNav(item.value)
+										toggleLocale()
 										setSearchOpen(false)
 									}}
 								>
-									<item.icon className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
-									<span>{item.label}</span>
+									<Languages className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
+									<span>
+										{locale === 'zh' ? 'Switch UI & AI to English' : '切换界面与 AI 输出为中文'}
+									</span>
 								</CommandItem>
-							))}
-						<CommandItem
-							value="action-toggle-locale"
-							onSelect={() => {
-								toggleLocale()
-								setSearchOpen(false)
-							}}
-						>
-							<Languages className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
-							<span>
-								{locale === 'zh' ? 'Switch UI & AI to English' : '切换界面与 AI 输出为中文'}
-							</span>
-						</CommandItem>
-						<CommandItem
-							value="action-toggle-theme"
-							onSelect={() => {
-								setTheme(resolvedTheme === 'dark' ? 'light' : 'dark')
-								setSearchOpen(false)
-							}}
-						>
-							{resolvedTheme === 'dark' ? (
-								<Sun className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
-							) : (
-								<Moon className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
-							)}
-							<span>
-								{resolvedTheme === 'dark'
-									? t('切换到浅色主题', 'Switch to light theme')
-									: t('切换到深色主题', 'Switch to dark theme')}
-							</span>
-						</CommandItem>
-					</CommandGroup>
-				</CommandList>
-			</CommandPalette>
-		</SidebarProvider>
+								<CommandItem
+									value="action-toggle-theme"
+									onSelect={() => {
+										setTheme(resolvedTheme === 'dark' ? 'light' : 'dark')
+										setSearchOpen(false)
+									}}
+								>
+									{resolvedTheme === 'dark' ? (
+										<Sun className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
+									) : (
+										<Moon className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
+									)}
+									<span>
+										{resolvedTheme === 'dark'
+											? t('切换到浅色主题', 'Switch to light theme')
+											: t('切换到深色主题', 'Switch to dark theme')}
+									</span>
+								</CommandItem>
+							</CommandGroup>
+						</CommandList>
+					</CommandPalette>
+				</SidebarProvider>
+			</LinkProvider>
+		</AppLinkNavigationContext.Provider>
 	)
 }

@@ -1,0 +1,176 @@
+import type { UiLocale, WorkspaceTag } from '../../shared/types.ts'
+import type { AppViewTab, MeetingSessionState } from './sessionState.ts'
+
+export interface AppRoute {
+	view: AppViewTab
+	meetingId: string | null
+	tagId: string | null
+}
+
+export interface AppBreadcrumbSegment {
+	label: string
+	href?: string
+	truncate?: boolean
+}
+
+function safeDecode(segment: string): string {
+	try {
+		return decodeURIComponent(segment)
+	} catch {
+		return segment
+	}
+}
+
+function normalizePathname(pathname: string): string {
+	const trimmed = pathname.trim()
+	if (!trimmed || trimmed === '/') return '/'
+	const collapsed = trimmed.replace(/\/+$/, '')
+	return collapsed || '/'
+}
+
+const VALID_VIEWS = new Set<AppViewTab>(['meetings', 'live', 'review', 'tags', 'sync', 'settings'])
+
+export function parseAppRoute(pathname: string, search = ''): AppRoute {
+	const cleanPath = normalizePathname(pathname)
+	const params = new URLSearchParams(search)
+
+	if (cleanPath === '/' || cleanPath === '/meetings') {
+		if (cleanPath === '/') {
+			const viewParam = params.get('view')
+			if (viewParam && VALID_VIEWS.has(viewParam as AppViewTab) && viewParam !== 'meetings') {
+				return { view: viewParam as AppViewTab, meetingId: null, tagId: null }
+			}
+		}
+		const tagId = params.get('tag')?.trim() || null
+		return { view: 'meetings', meetingId: null, tagId }
+	}
+
+	const parts = cleanPath.slice(1).split('/')
+	const root = parts[0]
+	const rawId = parts[1] ? safeDecode(parts[1]).trim() : ''
+	const meetingId = rawId || null
+
+	if (root === 'live') return { view: 'live', meetingId, tagId: null }
+	if (root === 'review') return { view: 'review', meetingId, tagId: null }
+	if (root === 'tags') return { view: 'tags', meetingId: null, tagId: null }
+	if (root === 'sync') return { view: 'sync', meetingId: null, tagId: null }
+	if (root === 'settings') return { view: 'settings', meetingId: null, tagId: null }
+
+	return { view: 'meetings', meetingId: null, tagId: null }
+}
+
+export function formatAppRoute(route: AppRoute): string {
+	switch (route.view) {
+		case 'meetings':
+			return route.tagId ? `/?tag=${encodeURIComponent(route.tagId)}` : '/'
+		case 'live':
+			return route.meetingId ? `/live/${encodeURIComponent(route.meetingId)}` : '/live'
+		case 'review':
+			return route.meetingId ? `/review/${encodeURIComponent(route.meetingId)}` : '/review'
+		case 'tags':
+			return '/tags'
+		case 'sync':
+			return '/sync'
+		case 'settings':
+			return '/settings'
+	}
+}
+
+export function isExplicitInitialRoute(pathname: string, search = ''): boolean {
+	if (normalizePathname(pathname) !== '/') return true
+	const params = new URLSearchParams(search)
+	return params.has('view') || params.has('tag')
+}
+
+export function deriveRouteFromState(
+	state: Pick<
+		MeetingSessionState,
+		'activeView' | 'activeMeetingId' | 'activeDetail' | 'meetings' | 'selectedTagId'
+	>,
+): AppRoute {
+	switch (state.activeView) {
+		case 'meetings':
+			return { view: 'meetings', meetingId: null, tagId: state.selectedTagId }
+		case 'live': {
+			const detailLive =
+				state.activeDetail &&
+				(state.activeDetail.status === 'live' || state.activeDetail.status === 'paused')
+					? state.activeDetail.id
+					: null
+			if (detailLive) return { view: 'live', meetingId: detailLive, tagId: null }
+			const listLive =
+				state.activeMeetingId &&
+				state.meetings.some(
+					(m) => m.id === state.activeMeetingId && (m.status === 'live' || m.status === 'paused'),
+				)
+					? state.activeMeetingId
+					: null
+			return { view: 'live', meetingId: listLive, tagId: null }
+		}
+		case 'review': {
+			const meetingId = state.activeDetail?.id ?? state.activeMeetingId ?? null
+			return { view: 'review', meetingId, tagId: null }
+		}
+		case 'tags':
+		case 'sync':
+		case 'settings':
+			return { view: state.activeView, meetingId: null, tagId: null }
+	}
+}
+
+export function buildAppBreadcrumbs(input: {
+	activeView: AppViewTab
+	locale: UiLocale
+	activeMeetingTitle?: string | null
+	activeMeetingIsLive?: boolean
+	selectedTag?: Pick<WorkspaceTag, 'id' | 'name'> | null
+}): AppBreadcrumbSegment[] {
+	const en = input.locale === 'en'
+	const workspace = en ? 'Workspace' : '工作区'
+	const system = en ? 'System' : '系统'
+	const meetings = en ? 'Meetings' : '会议库'
+	const live = en ? 'Live Meeting' : '实时会议'
+	const review = en ? 'Review' : '会后复盘'
+	const tags = en ? 'Tags' : '标签管理'
+	const sync = en ? 'Cloud Sync' : '云端同步'
+	const settings = en ? 'Settings' : '设置'
+	const title = input.activeMeetingTitle?.trim() || ''
+
+	switch (input.activeView) {
+		case 'meetings':
+			if (input.selectedTag) {
+				return [
+					{ label: workspace },
+					{ label: meetings, href: '/' },
+					{ label: input.selectedTag.name, truncate: true },
+				]
+			}
+			return [{ label: workspace }, { label: meetings }]
+		case 'live':
+			if (input.activeMeetingIsLive && title) {
+				return [
+					{ label: workspace },
+					{ label: meetings, href: '/' },
+					{ label: live },
+					{ label: title, truncate: true },
+				]
+			}
+			return [{ label: workspace }, { label: live }]
+		case 'review':
+			if (title) {
+				return [
+					{ label: workspace },
+					{ label: meetings, href: '/' },
+					{ label: review },
+					{ label: title, truncate: true },
+				]
+			}
+			return [{ label: workspace }, { label: review }]
+		case 'tags':
+			return [{ label: workspace }, { label: tags }]
+		case 'sync':
+			return [{ label: system }, { label: sync }]
+		case 'settings':
+			return [{ label: system }, { label: settings }]
+	}
+}

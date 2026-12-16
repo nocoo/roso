@@ -1,0 +1,265 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import type { MeetingDetail } from '../../shared/types.ts'
+import {
+	buildAppBreadcrumbs,
+	deriveRouteFromState,
+	formatAppRoute,
+	isExplicitInitialRoute,
+	parseAppRoute,
+} from './appRoute.ts'
+import { createInitialSessionState } from './sessionState.ts'
+
+function makeSampleDetail(
+	id: string,
+	status: MeetingDetail['status'] = 'completed',
+): MeetingDetail {
+	return {
+		id,
+		title: 'Sample',
+		scene: '周会',
+		status,
+		mode: 'dual',
+		languages: 'zh',
+		dirName: 'd',
+		agenda: '',
+		description: '',
+		durationSec: 10,
+		artifactCount: 0,
+		snippet: '',
+		overview: '',
+		decisions: [],
+		translation: { enabled: false, targetLang: 'en', scope: 'auto' },
+		tagIds: [],
+		createdAt: '2026-12-10T00:00:00Z',
+		updatedAt: '2026-12-10T00:00:00Z',
+		turns: [],
+		workspace: {
+			meetingId: id,
+			revision: 1,
+			executiveSummary: { overview: '', decisions: [], actions: [] },
+			entities: [],
+			timelineNodes: [],
+		},
+		annotations: [],
+		notes: { overview: '', decisions: [], actions: [], risks: [], chapters: [] },
+		pluginRuns: [],
+		hasAudio: { mic: false, remote: false },
+	}
+}
+
+describe('appRoute helpers', () => {
+	it('parses and formats all route shapes including encoded IDs and legacy query redirects', () => {
+		assert.deepEqual(parseAppRoute('/'), { view: 'meetings', meetingId: null, tagId: null })
+		assert.deepEqual(parseAppRoute(''), { view: 'meetings', meetingId: null, tagId: null })
+		assert.deepEqual(parseAppRoute('/meetings/'), {
+			view: 'meetings',
+			meetingId: null,
+			tagId: null,
+		})
+		assert.deepEqual(parseAppRoute('/', '?tag=tag-1'), {
+			view: 'meetings',
+			meetingId: null,
+			tagId: 'tag-1',
+		})
+		assert.deepEqual(parseAppRoute('/', '?tag=%20'), {
+			view: 'meetings',
+			meetingId: null,
+			tagId: null,
+		})
+		assert.deepEqual(parseAppRoute('/', '?view=sync&sync=connected'), {
+			view: 'sync',
+			meetingId: null,
+			tagId: null,
+		})
+		assert.deepEqual(parseAppRoute('/', '?view=settings'), {
+			view: 'settings',
+			meetingId: null,
+			tagId: null,
+		})
+		assert.deepEqual(parseAppRoute('/', '?view=meetings&tag=t2'), {
+			view: 'meetings',
+			meetingId: null,
+			tagId: 't2',
+		})
+		assert.deepEqual(parseAppRoute('/live'), { view: 'live', meetingId: null, tagId: null })
+		assert.deepEqual(parseAppRoute('/live/mtg%201/'), {
+			view: 'live',
+			meetingId: 'mtg 1',
+			tagId: null,
+		})
+		assert.deepEqual(parseAppRoute('/review'), { view: 'review', meetingId: null, tagId: null })
+		assert.deepEqual(parseAppRoute('/review/mtg-42'), {
+			view: 'review',
+			meetingId: 'mtg-42',
+			tagId: null,
+		})
+		assert.deepEqual(parseAppRoute('/review/%E0%A4%A'), {
+			view: 'review',
+			meetingId: '%E0%A4%A',
+			tagId: null,
+		})
+		assert.deepEqual(parseAppRoute('/tags'), { view: 'tags', meetingId: null, tagId: null })
+		assert.deepEqual(parseAppRoute('/sync'), { view: 'sync', meetingId: null, tagId: null })
+		assert.deepEqual(parseAppRoute('/settings'), {
+			view: 'settings',
+			meetingId: null,
+			tagId: null,
+		})
+		assert.deepEqual(parseAppRoute('/unknown/path'), {
+			view: 'meetings',
+			meetingId: null,
+			tagId: null,
+		})
+
+		assert.equal(formatAppRoute({ view: 'meetings', meetingId: null, tagId: null }), '/')
+		assert.equal(
+			formatAppRoute({ view: 'meetings', meetingId: null, tagId: 'tag 1' }),
+			'/?tag=tag%201',
+		)
+		assert.equal(formatAppRoute({ view: 'live', meetingId: null, tagId: null }), '/live')
+		assert.equal(formatAppRoute({ view: 'live', meetingId: 'mtg 1', tagId: null }), '/live/mtg%201')
+		assert.equal(formatAppRoute({ view: 'review', meetingId: null, tagId: null }), '/review')
+		assert.equal(
+			formatAppRoute({ view: 'review', meetingId: 'mtg-42', tagId: null }),
+			'/review/mtg-42',
+		)
+		assert.equal(formatAppRoute({ view: 'tags', meetingId: null, tagId: null }), '/tags')
+		assert.equal(formatAppRoute({ view: 'sync', meetingId: null, tagId: null }), '/sync')
+		assert.equal(formatAppRoute({ view: 'settings', meetingId: null, tagId: null }), '/settings')
+	})
+
+	it('detects explicit initial routes accurately', () => {
+		assert.equal(isExplicitInitialRoute('/'), false)
+		assert.equal(isExplicitInitialRoute('/', '?sync=connected'), false)
+		assert.equal(isExplicitInitialRoute('/review/mtg-1'), true)
+		assert.equal(isExplicitInitialRoute('/tags'), true)
+		assert.equal(isExplicitInitialRoute('/', '?tag=t1'), true)
+		assert.equal(isExplicitInitialRoute('/', '?view=sync&sync=connected'), true)
+	})
+
+	it('derives routes from session state for every view', () => {
+		const base = createInitialSessionState()
+		assert.deepEqual(deriveRouteFromState({ ...base, selectedTagId: 't1' }), {
+			view: 'meetings',
+			meetingId: null,
+			tagId: 't1',
+		})
+		assert.deepEqual(
+			deriveRouteFromState({
+				...base,
+				activeView: 'live',
+				activeMeetingId: 'm-live',
+				meetings: [makeSampleDetail('m-live', 'paused')],
+			}),
+			{ view: 'live', meetingId: 'm-live', tagId: null },
+		)
+		assert.deepEqual(
+			deriveRouteFromState({
+				...base,
+				activeView: 'live',
+				activeMeetingId: 'm-done',
+				activeDetail: makeSampleDetail('m-done', 'completed'),
+			}),
+			{ view: 'live', meetingId: null, tagId: null },
+		)
+		assert.deepEqual(
+			deriveRouteFromState({
+				...base,
+				activeView: 'live',
+				activeDetail: makeSampleDetail('m-act', 'live'),
+			}),
+			{ view: 'live', meetingId: 'm-act', tagId: null },
+		)
+		assert.deepEqual(
+			deriveRouteFromState({ ...base, activeView: 'review', activeMeetingId: 'm-rev' }),
+			{ view: 'review', meetingId: 'm-rev', tagId: null },
+		)
+		assert.deepEqual(deriveRouteFromState({ ...base, activeView: 'review' }), {
+			view: 'review',
+			meetingId: null,
+			tagId: null,
+		})
+		assert.deepEqual(deriveRouteFromState({ ...base, activeView: 'tags' }), {
+			view: 'tags',
+			meetingId: null,
+			tagId: null,
+		})
+		assert.deepEqual(deriveRouteFromState({ ...base, activeView: 'sync' }), {
+			view: 'sync',
+			meetingId: null,
+			tagId: null,
+		})
+		assert.deepEqual(deriveRouteFromState({ ...base, activeView: 'settings' }), {
+			view: 'settings',
+			meetingId: null,
+			tagId: null,
+		})
+	})
+
+	it('builds accurate breadcrumbs across all views and locales', () => {
+		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'meetings', locale: 'zh' }), [
+			{ label: '工作区' },
+			{ label: '会议库' },
+		])
+		assert.deepEqual(
+			buildAppBreadcrumbs({
+				activeView: 'meetings',
+				locale: 'en',
+				selectedTag: { id: 't1', name: 'Architecture' },
+			}),
+			[
+				{ label: 'Workspace' },
+				{ label: 'Meetings', href: '/' },
+				{ label: 'Architecture', truncate: true },
+			],
+		)
+		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'live', locale: 'zh' }), [
+			{ label: '工作区' },
+			{ label: '实时会议' },
+		])
+		assert.deepEqual(
+			buildAppBreadcrumbs({
+				activeView: 'live',
+				locale: 'en',
+				activeMeetingTitle: 'Weekly Sync',
+				activeMeetingIsLive: true,
+			}),
+			[
+				{ label: 'Workspace' },
+				{ label: 'Meetings', href: '/' },
+				{ label: 'Live Meeting' },
+				{ label: 'Weekly Sync', truncate: true },
+			],
+		)
+		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'review', locale: 'en' }), [
+			{ label: 'Workspace' },
+			{ label: 'Review' },
+		])
+		assert.deepEqual(
+			buildAppBreadcrumbs({
+				activeView: 'review',
+				locale: 'zh',
+				activeMeetingTitle: 'Q4 架构评审',
+			}),
+			[
+				{ label: '工作区' },
+				{ label: '会议库', href: '/' },
+				{ label: '会后复盘' },
+				{ label: 'Q4 架构评审', truncate: true },
+			],
+		)
+		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'tags', locale: 'zh' }), [
+			{ label: '工作区' },
+			{ label: '标签管理' },
+		])
+		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'sync', locale: 'en' }), [
+			{ label: 'System' },
+			{ label: 'Cloud Sync' },
+		])
+		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'settings', locale: 'zh' }), [
+			{ label: '系统' },
+			{ label: '设置' },
+		])
+	})
+})

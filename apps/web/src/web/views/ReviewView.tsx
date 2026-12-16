@@ -24,6 +24,7 @@ import { SectionRule } from '@nocoo/basalt/components/section-rule'
 import { Slider } from '@nocoo/basalt/components/slider'
 import { TagBadge } from '@nocoo/basalt/components/tag-badge'
 import {
+	ArrowLeft,
 	ArrowUp,
 	BookPlus,
 	Check,
@@ -125,6 +126,7 @@ export function ReviewView({
 	onCreateFollowUp,
 	onResumeMeeting,
 	onOpenView,
+	onBack,
 	notify,
 }: {
 	meeting: MeetingDetail | null
@@ -169,6 +171,7 @@ export function ReviewView({
 	onCreateFollowUp: (input: CreateMeetingFormInput) => Promise<MeetingDetail>
 	onResumeMeeting: (meetingId: string) => Promise<MeetingDetail>
 	onOpenView: (view: AppViewTab) => void
+	onBack?: () => void
 	notify: (text: string) => void
 }) {
 	const { isEn, locale, t } = useI18n()
@@ -374,73 +377,92 @@ export function ReviewView({
 		}
 	}
 
+	const titleContent =
+		meeting.status === 'completed' ? (
+			editingTitleForId === meeting.id ? (
+				<form
+					className="flex flex-wrap items-center gap-basalt-space-md"
+					onSubmit={(event) => {
+						event.preventDefault()
+						const clean = titleDraft.trim()
+						if (!clean) return
+						void onRenameMeeting(meeting.id, clean).then(() => {
+							setEditingTitleForId(null)
+							notify(t('会议标题已更新', 'Meeting title updated'))
+						})
+					}}
+				>
+					<Input
+						aria-label={t('编辑会议标题', 'Edit meeting title')}
+						value={titleDraft}
+						className="min-w-56 max-w-md"
+						onChange={(e) => setTitleDraft(e.target.value)}
+						onKeyDown={(event) => {
+							if (event.key === 'Escape') {
+								setEditingTitleForId(null)
+								setTitleDraft(meeting.title)
+							}
+						}}
+					/>
+					<Button
+						size="icon"
+						icon={<Check />}
+						aria-label={t('保存标题', 'Save title')}
+						type="submit"
+						disabled={!titleDraft.trim()}
+					/>
+					<Button
+						size="icon"
+						variant="outline"
+						icon={<X />}
+						aria-label={t('取消编辑标题', 'Cancel edit')}
+						onClick={() => {
+							setEditingTitleForId(null)
+							setTitleDraft(meeting.title)
+						}}
+					/>
+				</form>
+			) : (
+				<span className="inline-flex max-w-full items-start gap-basalt-space-xs">
+					<span className="min-w-0 break-words">{meeting.title}</span>
+					<Button
+						variant="ghost"
+						size="icon-sm"
+						className="mt-1 shrink-0"
+						icon={<Pencil />}
+						aria-label={t('修改会议标题', 'Rename meeting')}
+						title={t('点击修改会议标题', 'Rename meeting')}
+						onClick={() => {
+							setTitleDraft(meeting.title)
+							setEditingTitleForId(meeting.id)
+						}}
+					/>
+				</span>
+			)
+		) : (
+			meeting.title
+		)
+
 	return (
 		<div className="roso-view-split">
 			<PageHeader
 				title={
-					meeting.status === 'completed' ? (
-						editingTitleForId === meeting.id ? (
-							<form
-								className="flex flex-wrap items-center gap-basalt-space-md"
-								onSubmit={(event) => {
-									event.preventDefault()
-									const clean = titleDraft.trim()
-									if (!clean) return
-									void onRenameMeeting(meeting.id, clean).then(() => {
-										setEditingTitleForId(null)
-										notify(t('会议标题已更新', 'Meeting title updated'))
-									})
-								}}
-							>
-								<Input
-									aria-label={t('编辑会议标题', 'Edit meeting title')}
-									value={titleDraft}
-									className="min-w-56 max-w-md"
-									onChange={(e) => setTitleDraft(e.target.value)}
-									onKeyDown={(event) => {
-										if (event.key === 'Escape') {
-											setEditingTitleForId(null)
-											setTitleDraft(meeting.title)
-										}
-									}}
-								/>
-								<Button
-									size="icon"
-									icon={<Check />}
-									aria-label={t('保存标题', 'Save title')}
-									type="submit"
-									disabled={!titleDraft.trim()}
-								/>
-								<Button
-									size="icon"
-									variant="outline"
-									icon={<X />}
-									aria-label={t('取消编辑标题', 'Cancel edit')}
-									onClick={() => {
-										setEditingTitleForId(null)
-										setTitleDraft(meeting.title)
-									}}
-								/>
-							</form>
-						) : (
-							<span className="inline-flex max-w-full items-start gap-basalt-space-xs">
-								<span className="min-w-0 break-words">{meeting.title}</span>
-								<Button
-									variant="ghost"
-									size="icon-sm"
-									className="mt-1 shrink-0"
-									icon={<Pencil />}
-									aria-label={t('修改会议标题', 'Rename meeting')}
-									title={t('点击修改会议标题', 'Rename meeting')}
-									onClick={() => {
-										setTitleDraft(meeting.title)
-										setEditingTitleForId(meeting.id)
-									}}
-								/>
-							</span>
-						)
+					onBack ? (
+						<span className="inline-flex max-w-full items-start gap-basalt-space-sm">
+							<Button
+								variant="ghost"
+								size="icon-sm"
+								icon={<ArrowLeft />}
+								aria-label={t('返回', 'Back')}
+								title={t('返回上一页', 'Go back')}
+								data-testid="page-back-button"
+								className="mt-0.5 shrink-0 text-basalt-muted-foreground hover:text-basalt-foreground"
+								onClick={onBack}
+							/>
+							{titleContent}
+						</span>
 					) : (
-						meeting.title
+						titleContent
 					)
 				}
 				description={`${new Date(meeting.createdAt).toLocaleDateString(locale === 'en' ? 'en-US' : 'zh-CN')} · ${getSceneLabel(meeting.scene, locale)} · ${meeting.status === 'completed' ? t('已完成', 'Completed') : t('进行中', 'Active')}`}

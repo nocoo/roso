@@ -182,4 +182,98 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 			'true',
 		)
 	})
+
+	test('manages History API back/forward, top breadcrumbs across views, and Review title-left back button', async ({
+		page,
+		isolatedServer,
+	}) => {
+		const seeded = await seedCompletedMeeting(isolatedServer.origin, {
+			finalTitle: '架构历史回退评审',
+		})
+
+		await waitForBoot(page)
+		const breadcrumb = page.getByRole('navigation', { name: '面包屑导航' })
+
+		// 1. Verify top breadcrumbs and URLs across all top-level views
+		await expect(page).toHaveURL(/\/$/)
+		await expect(breadcrumb).toContainText('工作区')
+		await expect(breadcrumb).toContainText('会议库')
+
+		await page.getByRole('button', { name: '标签管理' }).click()
+		await expect(page).toHaveURL(/\/tags$/)
+		await expect(breadcrumb).toContainText('工作区')
+		await expect(breadcrumb).toContainText('标签管理')
+
+		await page.getByRole('button', { name: '云端同步', exact: true }).click()
+		await expect(page).toHaveURL(/\/sync$/)
+		await expect(breadcrumb).toContainText('系统')
+		await expect(breadcrumb).toContainText('云端同步')
+
+		await page.getByRole('button', { name: '设置' }).click()
+		await expect(page).toHaveURL(/\/settings$/)
+		await expect(breadcrumb).toContainText('系统')
+		await expect(breadcrumb).toContainText('设置')
+
+		await page.getByRole('button', { name: '实时会议' }).click()
+		await expect(page).toHaveURL(/\/live$/)
+		await expect(breadcrumb).toContainText('工作区')
+		await expect(breadcrumb).toContainText('实时会议')
+
+		// 2. Navigate back to Meetings and enter Review
+		await page.getByRole('button', { name: '会议库', exact: true }).click()
+		await expect(page).toHaveURL(/\/$/)
+		await page.getByRole('button', { name: '打开复盘' }).click()
+
+		await expect(page).toHaveURL(new RegExp(`/review/${seeded.id}$`))
+		await expect(page.getByText(/notes\.md · 终版/)).toBeVisible()
+		await expect(breadcrumb).toContainText('工作区')
+		await expect(breadcrumb.getByRole('link', { name: '会议库' })).toHaveAttribute('href', '/')
+		await expect(breadcrumb).toContainText('会后复盘')
+		await expect(breadcrumb).toContainText('架构历史回退评审')
+
+		// 3. Back button sits to the left of the Review title and triggers browser back/forward cleanly
+		const backBtn = page.getByTestId('page-back-button')
+		await expect(backBtn).toBeVisible()
+		const backBox = await backBtn.boundingBox()
+		const titleBox = await page.getByText('架构历史回退评审').nth(1).boundingBox()
+		expect(backBox).not.toBeNull()
+		expect(titleBox).not.toBeNull()
+		if (backBox && titleBox) {
+			expect(backBox.x).toBeLessThan(titleBox.x)
+		}
+
+		await backBtn.click()
+		await expect(page).toHaveURL(/\/$/)
+		await expect(page.getByRole('button', { name: '打开复盘' })).toBeVisible()
+
+		await page.goForward()
+		await expect(page).toHaveURL(new RegExp(`/review/${seeded.id}$`))
+		await expect(page.getByText(/notes\.md · 终版/)).toBeVisible()
+
+		await page.goBack()
+		await expect(page).toHaveURL(/\/$/)
+
+		await page.goForward()
+		await expect(page).toHaveURL(new RegExp(`/review/${seeded.id}$`))
+
+		// 4. Breadcrumb link navigates in-app to Meetings and supports browser Back
+		await breadcrumb.getByRole('link', { name: '会议库' }).click()
+		await expect(page).toHaveURL(/\/$/)
+		await page.goBack()
+		await expect(page).toHaveURL(new RegExp(`/review/${seeded.id}$`))
+
+		// 5. Reload directly on Review URL preserves the Review page
+		await page.reload()
+		await expect(page.getByText('Daemon 运行中')).toBeVisible()
+		await expect(page).toHaveURL(new RegExp(`/review/${seeded.id}$`))
+		await expect(page.getByText(/notes\.md · 终版/)).toBeVisible()
+		await expect(breadcrumb).toContainText('架构历史回退评审')
+
+		// 6. Fresh direct entry to /review/:id without prior in-app history still falls back to Meetings
+		await page.goto(`/review/${seeded.id}`)
+		await expect(page.getByText('Daemon 运行中')).toBeVisible()
+		await page.getByTestId('page-back-button').click()
+		await expect(page).toHaveURL(/\/$/)
+		await expect(breadcrumb).toContainText('会议库')
+	})
 })

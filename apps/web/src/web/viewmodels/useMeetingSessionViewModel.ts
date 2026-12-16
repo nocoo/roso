@@ -29,6 +29,13 @@ import type {
 	WorkspaceTag,
 } from '../../shared/types.ts'
 import {
+	type AppRoute,
+	deriveRouteFromState,
+	formatAppRoute,
+	isExplicitInitialRoute,
+	parseAppRoute,
+} from './appRoute.ts'
+import {
 	type AppViewTab,
 	createInitialSessionState,
 	hydrateMeetingDetail,
@@ -48,14 +55,78 @@ export interface CreateMeetingFormInput {
 	translationEnabled: boolean
 }
 
+function readWindowLocation(): { pathname: string; search: string; rosoIdx: number } {
+	if (typeof window === 'undefined') {
+		return { pathname: '/', search: '', rosoIdx: 0 }
+	}
+	const rawState = window.history.state as { rosoIdx?: unknown } | null
+	return {
+		pathname: window.location.pathname,
+		search: window.location.search,
+		rosoIdx: typeof rawState?.rosoIdx === 'number' ? rawState.rosoIdx : 0,
+	}
+}
+
 export function useMeetingSessionViewModel() {
-	const [state, setState] = useState<MeetingSessionState>(createInitialSessionState)
+	const initialWindowRef = useRef<{
+		route: AppRoute
+		explicit: boolean
+		rosoIdx: number
+	} | null>(null)
+	if (!initialWindowRef.current) {
+		const loc = readWindowLocation()
+		initialWindowRef.current = {
+			route: parseAppRoute(loc.pathname, loc.search),
+			explicit: isExplicitInitialRoute(loc.pathname, loc.search),
+			rosoIdx: loc.rosoIdx,
+		}
+	}
+
+	const [state, setState] = useState<MeetingSessionState>(() => {
+		const base = createInitialSessionState()
+		const init = initialWindowRef.current?.route
+		if (!init) return base
+		return {
+			...base,
+			activeView: init.view,
+			activeMeetingId: init.meetingId,
+			selectedTagId: init.tagId,
+		}
+	})
 	const [loading, setLoading] = useState(true)
 	const [busyAction, setBusyAction] = useState(false)
 	const [error, setError] = useState<string | null>(null)
 	const wsRef = useRef<WebSocket | null>(null)
+	const stateRef = useRef<MeetingSessionState>(state)
+	stateRef.current = state
 	const activeMeetingIdRef = useRef<string | null>(null)
 	activeMeetingIdRef.current = state.activeMeetingId
+	const explicitInitialRouteRef = useRef(initialWindowRef.current.explicit)
+	const initialRouteRef = useRef(initialWindowRef.current.route)
+	const historyIdxRef = useRef(initialWindowRef.current.rosoIdx)
+	const navSeqRef = useRef(0)
+
+	const commitHistory = useCallback((route: AppRoute, mode: 'push' | 'replace') => {
+		if (typeof window === 'undefined') return
+		const nextUrl = formatAppRoute(route)
+		const currentUrl = `${window.location.pathname}${window.location.search}`
+		const rawState = window.history.state as { rosoIdx?: unknown } | null
+		const hasIdx = typeof rawState?.rosoIdx === 'number'
+		if (mode === 'push') {
+			if (currentUrl === nextUrl) {
+				if (!hasIdx) {
+					window.history.replaceState({ rosoIdx: historyIdxRef.current }, '', nextUrl)
+				}
+				return
+			}
+			historyIdxRef.current += 1
+			window.history.pushState({ rosoIdx: historyIdxRef.current }, '', nextUrl)
+			return
+		}
+		if (currentUrl !== nextUrl || !hasIdx) {
+			window.history.replaceState({ rosoIdx: historyIdxRef.current }, '', nextUrl)
+		}
+	}, [])
 
 	const fetchMeetingDetail = useCallback(async (id: string, switchView?: AppViewTab) => {
 		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}`)
@@ -64,6 +135,113 @@ export function useMeetingSessionViewModel() {
 		setState((prev) => hydrateMeetingDetail(prev, data.meeting, switchView))
 		return data.meeting
 	}, [])
+
+	const applyRoute = useCallback(
+		(route: AppRoute, mode: 'push' | 'replace' | 'pop') => {
+			const seq = ++navSeqRef.current
+			if (mode !== 'pop') {
+				commitHistory(route, mode)
+			}
+
+			if (route.view === 'meetings') {
+				setState((prev) => ({
+					...prev,
+					activeView: 'meetings',
+					selectedTagId: route.tagId,
+				}))
+				return
+			}
+
+			if (route.view === 'tags' || route.view === 'sync' || route.view === 'settings') {
+				setState((prev) => ({
+					...prev,
+					activeView: route.view,
+				}))
+				return
+			}
+
+			if (route.view === 'review') {
+				if (!route.meetingId) {
+					setState((prev) => ({
+						...prev,
+						activeView: 'review',
+						activeMeetingId: null,
+						activeDetail: null,
+					}))
+					return
+				}
+				const targetId = route.meetingId
+				setState((prev) => ({
+					...prev,
+					activeView: 'review',
+					activeMeetingId: targetId,
+				}))
+				if (stateRef.current.activeDetail?.id !== targetId) {
+					void fetch(`/api/meetings/${encodeURIComponent(targetId)}`)
+						.then(async (res) => {
+							if (!res.ok) throw new Error(`HTTP ${res.status}`)
+							return (await res.json()) as { meeting: MeetingDetail }
+						})
+						.then(
+							(data) => {
+								if (navSeqRef.current !== seq) return
+								setState((prev) => hydrateMeetingDetail(prev, data.meeting, 'review'))
+							},
+							() => {
+								if (navSeqRef.current !== seq) return
+								setState((prev) => ({
+									...prev,
+									activeView: 'review',
+									activeMeetingId: null,
+									activeDetail: null,
+								}))
+								commitHistory({ view: 'review', meetingId: null, tagId: null }, 'replace')
+							},
+						)
+				}
+				return
+			}
+
+			// route.view === 'live'
+			if (!route.meetingId) {
+				setState((prev) => ({
+					...prev,
+					activeView: 'live',
+				}))
+				return
+			}
+			const targetId = route.meetingId
+			setState((prev) => ({
+				...prev,
+				activeView: 'live',
+				activeMeetingId: targetId,
+			}))
+			if (stateRef.current.activeDetail?.id !== targetId) {
+				void fetch(`/api/meetings/${encodeURIComponent(targetId)}`)
+					.then(async (res) => {
+						if (!res.ok) throw new Error(`HTTP ${res.status}`)
+						return (await res.json()) as { meeting: MeetingDetail }
+					})
+					.then(
+						(data) => {
+							if (navSeqRef.current !== seq) return
+							setState((prev) => hydrateMeetingDetail(prev, data.meeting, 'live'))
+						},
+						() => {
+							if (navSeqRef.current !== seq) return
+							setState((prev) => ({
+								...prev,
+								activeView: 'live',
+								activeMeetingId: null,
+								activeDetail: null,
+							}))
+							commitHistory({ view: 'live', meetingId: null, tagId: null }, 'replace')
+						},
+					)
+			}
+		},
+		[commitHistory],
+	)
 
 	const bootstrap = useCallback(
 		async (options?: { preserveView?: boolean }) => {
@@ -114,6 +292,10 @@ export function useMeetingSessionViewModel() {
 					(m) => m.status === 'live' || m.status === 'paused',
 				)
 				const targetId = liveMtg?.id ?? meetingsData.meetings[0]?.id ?? null
+				const initRoute = initialRouteRef.current
+				const explicitInit = explicitInitialRouteRef.current
+				const hasPendingSyncQuery =
+					typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('sync')
 
 				const liveTranslateMap: Record<string, MeetingLiveTranslateState> = {}
 				for (const item of liveData.liveTranslateStates ?? []) {
@@ -138,11 +320,57 @@ export function useMeetingSessionViewModel() {
 						...prev.liveTranslateByMeeting,
 						...liveTranslateMap,
 					},
-					activeView: options?.preserveView ? prev.activeView : liveMtg ? 'live' : 'meetings',
+					activeView:
+						options?.preserveView || explicitInit ? prev.activeView : liveMtg ? 'live' : 'meetings',
 				}))
 
-				if (targetId) {
-					await fetchMeetingDetail(targetId, !options?.preserveView && liveMtg ? 'live' : undefined)
+				if (!options?.preserveView) {
+					if (explicitInit) {
+						if (initRoute.meetingId) {
+							try {
+								await fetchMeetingDetail(initRoute.meetingId, initRoute.view)
+								if (!hasPendingSyncQuery) {
+									commitHistory(initRoute, 'replace')
+								}
+							} catch {
+								setState((prev) => ({
+									...prev,
+									activeView: initRoute.view,
+									activeMeetingId: null,
+									activeDetail: null,
+								}))
+								if (!hasPendingSyncQuery) {
+									commitHistory({ view: initRoute.view, meetingId: null, tagId: null }, 'replace')
+								}
+							}
+						} else if (initRoute.view === 'live' && liveMtg) {
+							await fetchMeetingDetail(liveMtg.id, 'live')
+							if (!hasPendingSyncQuery) {
+								commitHistory({ view: 'live', meetingId: liveMtg.id, tagId: null }, 'replace')
+							}
+						} else {
+							if (initRoute.view !== 'review' && targetId) {
+								await fetchMeetingDetail(targetId)
+							}
+							if (!hasPendingSyncQuery) {
+								commitHistory(initRoute, 'replace')
+							}
+						}
+					} else if (liveMtg) {
+						await fetchMeetingDetail(liveMtg.id, 'live')
+						if (!hasPendingSyncQuery) {
+							commitHistory({ view: 'live', meetingId: liveMtg.id, tagId: null }, 'replace')
+						}
+					} else {
+						if (targetId) {
+							await fetchMeetingDetail(targetId)
+						}
+						if (!hasPendingSyncQuery) {
+							commitHistory({ view: 'meetings', meetingId: null, tagId: null }, 'replace')
+						}
+					}
+				} else if (targetId) {
+					await fetchMeetingDetail(targetId)
 				}
 				setError(null)
 			} catch (err) {
@@ -151,8 +379,19 @@ export function useMeetingSessionViewModel() {
 				setLoading(false)
 			}
 		},
-		[fetchMeetingDetail],
+		[commitHistory, fetchMeetingDetail],
 	)
+
+	useEffect(() => {
+		const onPopState = (event: PopStateEvent) => {
+			const rawState = event.state as { rosoIdx?: unknown } | null
+			historyIdxRef.current = typeof rawState?.rosoIdx === 'number' ? rawState.rosoIdx : 0
+			const nextRoute = parseAppRoute(window.location.pathname, window.location.search)
+			applyRoute(nextRoute, 'pop')
+		}
+		window.addEventListener('popstate', onPopState)
+		return () => window.removeEventListener('popstate', onPopState)
+	}, [applyRoute])
 
 	useEffect(() => {
 		void bootstrap()
@@ -254,7 +493,18 @@ export function useMeetingSessionViewModel() {
 			ws.onmessage = (ev) => {
 				try {
 					const parsed = JSON.parse(String(ev.data)) as LiveWsEvent
+					const prevSnap = stateRef.current
 					setState((prev) => reduceLiveWsEvent(prev, parsed))
+					if (
+						parsed.type === 'meeting_deleted' &&
+						prevSnap.activeMeetingId === parsed.meetingId &&
+						(prevSnap.activeView === 'live' || prevSnap.activeView === 'review')
+					) {
+						commitHistory(
+							{ view: 'meetings', meetingId: null, tagId: prevSnap.selectedTagId },
+							'replace',
+						)
+					}
 					if (parsed.type === 'meeting_auto_ended') {
 						const mins = Math.max(1, Math.round(parsed.idleSec / 60))
 						const isEn = typeof document !== 'undefined' && document.documentElement.lang === 'en'
@@ -263,7 +513,14 @@ export function useMeetingSessionViewModel() {
 								? `No new transcript for ${mins} min; meeting auto-ended`
 								: `已连续 ${mins} 分钟未检测到新转录，会议已自动结束`,
 						)
-						void fetchMeetingDetail(parsed.meetingId, 'review').catch(() => {})
+						void fetchMeetingDetail(parsed.meetingId, 'review')
+							.then(() => {
+								commitHistory(
+									{ view: 'review', meetingId: parsed.meetingId, tagId: null },
+									'replace',
+								)
+							})
+							.catch(() => {})
 					}
 				} catch {
 					// Ignore malformed WS payloads
@@ -317,73 +574,130 @@ export function useMeetingSessionViewModel() {
 			window.removeEventListener('online', onOnline)
 			wsRef.current?.close()
 		}
-	}, [fetchMeetingDetail, syncLiveSnapshot])
+	}, [commitHistory, fetchMeetingDetail, syncLiveSnapshot])
 
-	const setView = useCallback((view: AppViewTab) => {
-		setState((prev) => ({ ...prev, activeView: view }))
-	}, [])
+	const setView = useCallback(
+		(view: AppViewTab) => {
+			const snap = stateRef.current
+			if (view === 'live') {
+				const liveMtg = snap.meetings.find((m) => m.status === 'live' || m.status === 'paused')
+				if (liveMtg && snap.activeDetail?.id !== liveMtg.id) {
+					setState((prev) => ({ ...prev, activeView: 'live', activeMeetingId: liveMtg.id }))
+					commitHistory({ view: 'live', meetingId: liveMtg.id, tagId: null }, 'push')
+					void fetchMeetingDetail(liveMtg.id, 'live').catch(() => {})
+					return
+				}
+				const nextRoute = deriveRouteFromState({ ...snap, activeView: 'live' })
+				setState((prev) => ({ ...prev, activeView: 'live' }))
+				commitHistory(nextRoute, 'push')
+				return
+			}
+			const nextRoute = deriveRouteFromState({ ...snap, activeView: view })
+			setState((prev) => ({ ...prev, activeView: view }))
+			commitHistory(nextRoute, 'push')
+		},
+		[commitHistory, fetchMeetingDetail],
+	)
 
-	const setSelectedTagId = useCallback((tagId: string | null, switchToMeetings = false) => {
-		setState((prev) => ({
-			...prev,
-			selectedTagId: tagId,
-			...(switchToMeetings ? { activeView: 'meetings' as const } : {}),
-		}))
-	}, [])
+	const setSelectedTagId = useCallback(
+		(tagId: string | null, switchToMeetings = false) => {
+			const snap = stateRef.current
+			setState((prev) => ({
+				...prev,
+				selectedTagId: tagId,
+				...(switchToMeetings ? { activeView: 'meetings' as const } : {}),
+			}))
+			if (switchToMeetings || snap.activeView === 'meetings') {
+				commitHistory({ view: 'meetings', meetingId: null, tagId }, 'push')
+			}
+		},
+		[commitHistory],
+	)
 
 	const selectMeeting = useCallback(
 		async (meetingId: string, switchView?: AppViewTab) => {
 			await fetchMeetingDetail(meetingId, switchView)
+			if (switchView) {
+				commitHistory({ view: switchView, meetingId, tagId: null }, 'push')
+			}
 		},
-		[fetchMeetingDetail],
+		[commitHistory, fetchMeetingDetail],
 	)
 
-	const createAndStartMeeting = useCallback(async (input: CreateMeetingFormInput) => {
-		setBusyAction(true)
-		try {
-			const createRes = await fetch('/api/meetings', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					...(input.title.trim() ? { title: input.title.trim() } : {}),
-					scene: input.scene,
-					mode: input.mode,
-					parentMeetingId: input.parentMeetingId || undefined,
-					seriesId: input.seriesId || undefined,
-					tagIds: input.tagIds,
-					agenda: input.agenda,
-					translation: { enabled: input.translationEnabled },
-				}),
-			})
-			if (!createRes.ok) {
-				const errBody = (await createRes.json().catch(() => ({}))) as {
-					message?: string
-					error?: string
-				}
-				throw new Error(errBody.message || errBody.error || `HTTP ${createRes.status}`)
-			}
-			const { meeting: created } = (await createRes.json()) as { meeting: MeetingDetail }
+	const navigateToUrl = useCallback(
+		(href: string) => {
+			if (typeof window === 'undefined') return
+			const url = new URL(href, window.location.origin)
+			applyRoute(parseAppRoute(url.pathname, url.search), 'push')
+		},
+		[applyRoute],
+	)
 
-			const startRes = await fetch(`/api/meetings/${encodeURIComponent(created.id)}/start`, {
-				method: 'POST',
-			})
-			if (!startRes.ok) {
-				const errBody = (await startRes.json().catch(() => ({}))) as {
-					message?: string
-					error?: string
-				}
-				await fetch(`/api/meetings/${encodeURIComponent(created.id)}/discard`, {
-					method: 'POST',
-				}).catch(() => {})
-				throw new Error(errBody.message || errBody.error || `HTTP ${startRes.status}`)
-			}
-			const { meeting: started } = (await startRes.json()) as { meeting: MeetingDetail }
-			setState((prev) => hydrateMeetingDetail(prev, started, 'live'))
-			return started
-		} finally {
-			setBusyAction(false)
+	const replaceRoute = useCallback(
+		(route: AppRoute) => {
+			applyRoute(route, 'replace')
+		},
+		[applyRoute],
+	)
+
+	const goBack = useCallback(() => {
+		if (typeof window !== 'undefined' && historyIdxRef.current > 0) {
+			window.history.back()
+			return
 		}
-	}, [])
+		applyRoute({ view: 'meetings', meetingId: null, tagId: null }, 'push')
+	}, [applyRoute])
+
+	const createAndStartMeeting = useCallback(
+		async (input: CreateMeetingFormInput) => {
+			setBusyAction(true)
+			try {
+				const createRes = await fetch('/api/meetings', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({
+						...(input.title.trim() ? { title: input.title.trim() } : {}),
+						scene: input.scene,
+						mode: input.mode,
+						parentMeetingId: input.parentMeetingId || undefined,
+						seriesId: input.seriesId || undefined,
+						tagIds: input.tagIds,
+						agenda: input.agenda,
+						translation: { enabled: input.translationEnabled },
+					}),
+				})
+				if (!createRes.ok) {
+					const errBody = (await createRes.json().catch(() => ({}))) as {
+						message?: string
+						error?: string
+					}
+					throw new Error(errBody.message || errBody.error || `HTTP ${createRes.status}`)
+				}
+				const { meeting: created } = (await createRes.json()) as { meeting: MeetingDetail }
+
+				const startRes = await fetch(`/api/meetings/${encodeURIComponent(created.id)}/start`, {
+					method: 'POST',
+				})
+				if (!startRes.ok) {
+					const errBody = (await startRes.json().catch(() => ({}))) as {
+						message?: string
+						error?: string
+					}
+					await fetch(`/api/meetings/${encodeURIComponent(created.id)}/discard`, {
+						method: 'POST',
+					}).catch(() => {})
+					throw new Error(errBody.message || errBody.error || `HTTP ${startRes.status}`)
+				}
+				const { meeting: started } = (await startRes.json()) as { meeting: MeetingDetail }
+				setState((prev) => hydrateMeetingDetail(prev, started, 'live'))
+				commitHistory({ view: 'live', meetingId: started.id, tagId: null }, 'push')
+				return started
+			} finally {
+				setBusyAction(false)
+			}
+		},
+		[commitHistory],
+	)
 
 	const pauseOrResumeLive = useCallback(async (meetingId: string, currentStatus: string) => {
 		const action = currentStatus === 'paused' ? 'resume' : 'pause'
@@ -396,73 +710,101 @@ export function useMeetingSessionViewModel() {
 		return meeting
 	}, [])
 
-	const resumeMeeting = useCallback(async (meetingId: string) => {
-		setBusyAction(true)
-		try {
-			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/resume`, {
-				method: 'POST',
-			})
-			if (!res.ok) {
-				const errBody = (await res.json().catch(() => ({}))) as {
-					message?: string
-					error?: string
+	const resumeMeeting = useCallback(
+		async (meetingId: string) => {
+			setBusyAction(true)
+			try {
+				const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/resume`, {
+					method: 'POST',
+				})
+				if (!res.ok) {
+					const errBody = (await res.json().catch(() => ({}))) as {
+						message?: string
+						error?: string
+					}
+					throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
 				}
-				throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+				const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+				setState((prev) => hydrateMeetingDetail(prev, meeting, 'live'))
+				commitHistory({ view: 'live', meetingId: meeting.id, tagId: null }, 'replace')
+				return meeting
+			} finally {
+				setBusyAction(false)
 			}
-			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
-			setState((prev) => hydrateMeetingDetail(prev, meeting, 'live'))
-			return meeting
-		} finally {
-			setBusyAction(false)
-		}
-	}, [])
+		},
+		[commitHistory],
+	)
 
-	const endLiveMeeting = useCallback(async (meetingId: string) => {
-		setBusyAction(true)
-		try {
-			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/end?async=1`, {
-				method: 'POST',
-			})
-			if (!res.ok) {
-				const errBody = (await res.json().catch(() => ({}))) as {
-					message?: string
-					error?: string
+	const endLiveMeeting = useCallback(
+		async (meetingId: string) => {
+			setBusyAction(true)
+			try {
+				const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/end?async=1`, {
+					method: 'POST',
+				})
+				if (!res.ok) {
+					const errBody = (await res.json().catch(() => ({}))) as {
+						message?: string
+						error?: string
+					}
+					throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
 				}
-				throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+				const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+				setState((prev) => hydrateMeetingDetail(prev, meeting, 'review'))
+				commitHistory({ view: 'review', meetingId: meeting.id, tagId: null }, 'replace')
+				return meeting
+			} finally {
+				setBusyAction(false)
 			}
-			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
-			setState((prev) => hydrateMeetingDetail(prev, meeting, 'review'))
-			return meeting
-		} finally {
-			setBusyAction(false)
-		}
-	}, [])
+		},
+		[commitHistory],
+	)
 
-	const discardLiveMeeting = useCallback(async (meetingId: string) => {
-		setBusyAction(true)
-		try {
-			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/discard`, {
-				method: 'POST',
-			})
-			if (!res.ok) throw new Error(`HTTP ${res.status}`)
-			setState((prev) => reduceLiveWsEvent(prev, { type: 'meeting_deleted', meetingId }))
-		} finally {
-			setBusyAction(false)
-		}
-	}, [])
+	const discardLiveMeeting = useCallback(
+		async (meetingId: string) => {
+			setBusyAction(true)
+			try {
+				const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/discard`, {
+					method: 'POST',
+				})
+				if (!res.ok) throw new Error(`HTTP ${res.status}`)
+				const snap = stateRef.current
+				setState((prev) => reduceLiveWsEvent(prev, { type: 'meeting_deleted', meetingId }))
+				if (
+					snap.activeMeetingId === meetingId &&
+					(snap.activeView === 'live' || snap.activeView === 'review')
+				) {
+					commitHistory({ view: 'meetings', meetingId: null, tagId: snap.selectedTagId }, 'replace')
+				}
+			} finally {
+				setBusyAction(false)
+			}
+		},
+		[commitHistory],
+	)
 
-	const deleteMeeting = useCallback(async (meetingId: string) => {
-		setBusyAction(true)
-		try {
-			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
-				method: 'DELETE',
-			})
-			if (!res.ok) throw new Error(`HTTP ${res.status}`)
-			setState((prev) => reduceLiveWsEvent(prev, { type: 'meeting_deleted', meetingId }))
-		} finally {
-			setBusyAction(false)
-		}
-	}, [])
+	const deleteMeeting = useCallback(
+		async (meetingId: string) => {
+			setBusyAction(true)
+			try {
+				const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
+					method: 'DELETE',
+				})
+				if (!res.ok) throw new Error(`HTTP ${res.status}`)
+				const snap = stateRef.current
+				setState((prev) => reduceLiveWsEvent(prev, { type: 'meeting_deleted', meetingId }))
+				if (
+					snap.activeMeetingId === meetingId &&
+					(snap.activeView === 'live' || snap.activeView === 'review')
+				) {
+					commitHistory({ view: 'meetings', meetingId: null, tagId: snap.selectedTagId }, 'replace')
+				}
+			} finally {
+				setBusyAction(false)
+			}
+		},
+		[commitHistory],
+	)
 
 	const renameMeeting = useCallback(async (meetingId: string, title: string) => {
 		const clean = title.trim()
@@ -989,6 +1331,9 @@ export function useMeetingSessionViewModel() {
 		setView,
 		setSelectedTagId,
 		selectMeeting,
+		navigateToUrl,
+		replaceRoute,
+		goBack,
 		createAndStartMeeting,
 		pauseOrResumeLive,
 		resumeMeeting,
