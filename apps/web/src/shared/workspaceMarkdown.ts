@@ -6,6 +6,77 @@ import type {
 	WorkspaceDocument,
 } from './types.ts'
 
+export const MEETING_DESCRIPTION_MAX_UNITS = 64
+
+const WIDE_CHAR_RE = /[\u2E80-\u9FFF\uF900-\uFAFF\uFE10-\uFE6F\uFF00-\uFFEF\u3000-\u303F]/
+
+function charVisualUnits(char: string): number {
+	return WIDE_CHAR_RE.test(char) ? 2 : 1
+}
+
+export function normalizeMeetingDescription(
+	raw: string,
+	maxUnits = MEETING_DESCRIPTION_MAX_UNITS,
+): string {
+	const cleaned = raw.replace(/\s+/g, ' ').trim()
+	if (!cleaned) return ''
+
+	const chars = Array.from(cleaned)
+	let units = 0
+	let cutIndex = chars.length
+	let sentenceEnd = -1
+	const minSentenceUnits = Math.floor(maxUnits * 0.4)
+
+	for (let i = 0; i < chars.length; i++) {
+		const ch = chars[i] ?? ''
+		const nextUnits = units + charVisualUnits(ch)
+		if (nextUnits > maxUnits) {
+			cutIndex = i
+			break
+		}
+		units = nextUnits
+		if (units >= minSentenceUnits && '。！？.!?；;'.includes(ch)) {
+			const nextChar = chars[i + 1]
+			if (!nextChar || nextChar === ' ' || WIDE_CHAR_RE.test(ch)) {
+				sentenceEnd = i + 1
+			}
+		}
+	}
+
+	if (cutIndex === chars.length) return cleaned
+
+	if (sentenceEnd > 0) {
+		return chars
+			.slice(0, sentenceEnd)
+			.join('')
+			.replace(/[；;]+$/, '')
+			.trim()
+	}
+
+	let limit = cutIndex
+	while (limit > 0 && units > maxUnits - 1) {
+		limit--
+		units -= charVisualUnits(chars[limit] ?? '')
+	}
+	if (
+		limit > 0 &&
+		/[A-Za-z0-9]/.test(chars[limit - 1] ?? '') &&
+		/[A-Za-z0-9]/.test(chars[limit] ?? '')
+	) {
+		const lastSpace = chars.slice(0, limit).lastIndexOf(' ')
+		if (lastSpace > Math.floor(limit * 0.5)) {
+			limit = lastSpace
+		}
+	}
+
+	const truncated = chars
+		.slice(0, limit)
+		.join('')
+		.replace(/[，,、；;：:\-—\s]+$/, '')
+		.trim()
+	return truncated ? `${truncated}…` : ''
+}
+
 export function formatDefaultMeetingTitle(date = new Date()): string {
 	const pad = (n: number) => String(n).padStart(2, '0')
 	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())} 会议`

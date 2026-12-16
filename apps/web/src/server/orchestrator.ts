@@ -43,6 +43,7 @@ import type {
 	WorkspaceEntity,
 	WorkspaceEntityKind,
 } from '../shared/types.ts'
+import { normalizeMeetingDescription } from '../shared/workspaceMarkdown.ts'
 import {
 	type AtdTickEvent,
 	type DiarizationEvent,
@@ -82,7 +83,7 @@ export const WORKSPACE_SYSTEM_PROMPT = [
 	'1. Never fabricate facts, owners, or decisions not grounded in transcripts or user annotations.',
 	'2. Use concise Chinese by default while keeping English technical terms, identifiers, and proper nouns verbatim.',
 	'3. Always act strictly through tool calls; prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
-	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—refine spoken stumbles/paragraphs via refine_transcript_turn for [needs-refine] turns without changing meaning, update recent timeline nodes/entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags.',
+	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—refine spoken stumbles/paragraphs via refine_transcript_turn for [needs-refine] turns without changing meaning, update recent timeline nodes/entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single crisp subtitle (<=28 Chinese chars or <=60 English chars, one clause, no line breaks or disclaimers).',
 	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS.',
 	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
 ].join('\n')
@@ -94,7 +95,7 @@ export const WORKSPACE_SYSTEM_PROMPT_EN = [
 	'1. Never fabricate facts, owners, or decisions not grounded in transcripts or user annotations.',
 	'2. Output all workspace titles, descriptions, summaries, timeline nodes, decisions, action items, entity relations, and annotation resolutions in concise, natural English while keeping proper nouns and identifiers verbatim. Only refine_transcript_turn should preserve the original spoken language of the transcript.',
 	'3. Always act strictly through tool calls; prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
-	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—refine spoken stumbles/paragraphs via refine_transcript_turn for [needs-refine] turns without changing meaning, update recent timeline nodes/entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags.',
+	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—refine spoken stumbles/paragraphs via refine_transcript_turn for [needs-refine] turns without changing meaning, update recent timeline nodes/entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single concise subtitle (<=60 chars, one phrase, no line breaks or disclaimers).',
 	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS.',
 	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
 ].join('\n')
@@ -262,12 +263,17 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'update_meeting_meta',
-		description: 'Update title (6-24c), description, or tagIds.',
+		description:
+			'Update title (6-24c), one-line subtitle description (<=28 Chinese / <=60 English chars, no newlines), or tagIds.',
 		parameters: {
 			type: 'object',
 			properties: {
 				title: { type: 'string' },
-				description: { type: 'string' },
+				description: {
+					type: 'string',
+					description:
+						'Single-line subtitle under the title (<=28 Chinese chars or <=60 English chars, one clause, no newlines or disclaimers).',
+				},
 				tagIds: { type: 'array', items: { type: 'string' } },
 			},
 		},
@@ -3990,7 +3996,9 @@ export class MeetingOrchestrator {
 						? args.title.trim().slice(0, 120)
 						: undefined
 				const nextDescription =
-					typeof args.description === 'string' ? args.description.trim().slice(0, 240) : undefined
+					typeof args.description === 'string'
+						? normalizeMeetingDescription(args.description)
+						: undefined
 				let nextTagIds: string[] | undefined
 				if (Array.isArray(args.tagIds)) {
 					const catalog = this.vault.listTags()

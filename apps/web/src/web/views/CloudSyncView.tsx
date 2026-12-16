@@ -261,20 +261,24 @@ export function CloudSyncView({
 		}
 	}
 
+	const headerDescription = connected
+		? t(
+				`${status?.userEmail ?? ''} · 本机 ${currentDeviceName} · 游标 #${status?.lastCursor ?? 0}${status?.lastSyncAt ? ` · 最近同步 ${formatDateTime(status.lastSyncAt, locale)}` : ''}`,
+				`${status?.userEmail ?? ''} · This Mac: ${currentDeviceName} · Cursor #${status?.lastCursor ?? 0}${status?.lastSyncAt ? ` · Last synced ${formatDateTime(status.lastSyncAt, locale)}` : ''}`,
+			)
+		: t(
+				'可选功能 · 通过 Cloudflare Access 登录后自动在多台 Mac 之间同步会议、标签与音频',
+				'Optional · Sign in via Cloudflare Access to sync meetings, tags, and audio across Macs',
+			)
+
 	return (
 		<div className="roso-view-split" data-testid="cloud-sync-view">
 			<PageHeader
 				title={t('云端同步', 'Cloud Sync')}
 				description={
-					connected
-						? t(
-								`${status?.userEmail ?? ''} · 本机 ${currentDeviceName} · 游标 #${status?.lastCursor ?? 0}${status?.lastSyncAt ? ` · 最近同步 ${formatDateTime(status.lastSyncAt, locale)}` : ''}`,
-								`${status?.userEmail ?? ''} · This Mac: ${currentDeviceName} · Cursor #${status?.lastCursor ?? 0}${status?.lastSyncAt ? ` · Last synced ${formatDateTime(status.lastSyncAt, locale)}` : ''}`,
-							)
-						: t(
-								'可选功能 · 通过 Cloudflare Access 登录后自动在多台 Mac 之间同步会议、标签与音频',
-								'Optional · Sign in via Cloudflare Access to sync meetings, tags, and audio across Macs',
-							)
+					<span className="block truncate" title={headerDescription}>
+						{headerDescription}
+					</span>
 				}
 				actions={
 					<div className="flex flex-wrap items-center gap-basalt-space-md">

@@ -2361,6 +2361,13 @@ body::before {
 
 /* Container-aware view shells & grids inside Basalt ContentIsland (container-name: island) */
 
+[data-basalt-island] [data-slot="page-header"] p {
+	max-width: none;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
 .roso-view-live,
 .roso-view-split {
 	display: flex;

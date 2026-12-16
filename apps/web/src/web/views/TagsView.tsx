@@ -124,20 +124,24 @@ export function TagsView({
 		await onReorderTags(next.map((t) => t.id))
 	}
 
+	const headerDescription = cloudSyncConnected
+		? t(
+				`${tags.length} 个共享标签 · 固定排序 · 删除标签将同步移除云端记录（不可仅本地删除）`,
+				`${tags.length} shared tags · Fixed order · Deleting a tag also deletes it in cloud (mandatory)`,
+			)
+		: t(
+				`${tags.length} 个共享标签 · 固定排序 · AI 总结时自动从此范围匹配`,
+				`${tags.length} shared tags · Fixed order · AI matches from this catalog`,
+			)
+
 	return (
 		<div className="w-full max-w-4xl space-y-basalt-layout-lg">
 			<PageHeader
 				title={t('标签管理', 'Tags')}
 				description={
-					cloudSyncConnected
-						? t(
-								`${tags.length} 个共享标签 · 固定排序 · 删除标签将同步移除云端记录（不可仅本地删除）`,
-								`${tags.length} shared tags · Fixed order · Deleting a tag also deletes it in cloud (mandatory)`,
-							)
-						: t(
-								`${tags.length} 个共享标签 · 固定排序 · AI 总结时自动从此范围匹配`,
-								`${tags.length} shared tags · Fixed order · AI matches from this catalog`,
-							)
+					<span className="block truncate" title={headerDescription}>
+						{headerDescription}
+					</span>
 				}
 			/>
 

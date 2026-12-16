@@ -284,11 +284,16 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await expect(page.locator('[data-turn-id]').first()).toBeVisible({ timeout: 10_000 })
 		await expect(page.locator('.roso-block').first()).toBeVisible({ timeout: 10_000 })
 
-		// 1. No horizontal page overflow at 1024px medium width
+		// 1. No horizontal page overflow at 1024px medium width, and subtitle stays strictly single-line
 		const overflow1024 = await page.evaluate(
 			() => document.documentElement.scrollWidth - document.documentElement.clientWidth,
 		)
 		expect(overflow1024).toBeLessThanOrEqual(1)
+		const subtitleHeight1024 = await page
+			.locator('[data-slot="page-header"] p')
+			.first()
+			.evaluate((el) => Math.round(el.getBoundingClientRect().height))
+		expect(subtitleHeight1024).toBeLessThanOrEqual(28)
 
 		// 2. Speaker pills and emotion badges in transcript headers stay single-line (never squished vertically)
 		const speakerHeights = await page
@@ -340,12 +345,17 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		expect(paneBoxes[2]?.h ?? 0).toBeGreaterThanOrEqual(150)
 		expect(paneBoxes[2]?.h ?? 0).toBeLessThanOrEqual(250)
 
-		// 5. At narrow medium width (860px), stacked cards stay full-height and never collapse into slits
+		// 5. At narrow medium width (860px), stacked cards stay full-height and subtitle stays single-line
 		await page.setViewportSize({ width: 860, height: 800 })
 		const overflow860 = await page.evaluate(
 			() => document.documentElement.scrollWidth - document.documentElement.clientWidth,
 		)
 		expect(overflow860).toBeLessThanOrEqual(1)
+		const subtitleHeight860 = await page
+			.locator('[data-slot="page-header"] p')
+			.first()
+			.evaluate((el) => Math.round(el.getBoundingClientRect().height))
+		expect(subtitleHeight860).toBeLessThanOrEqual(28)
 		const stackedHeights = await page
 			.locator('[data-testid="live-columns-grid"] > *')
 			.evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().height)))

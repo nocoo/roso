@@ -1231,7 +1231,8 @@ describe('MeetingOrchestrator', () => {
 							name: 'update_meeting_meta',
 							arguments: {
 								title: '增量推进标题',
-								description: '验证增量整理与元数据更新。',
+								description:
+									'验证增量整理与元数据更新。\n涵盖大量冗余补充细节、长段背景说明以及未经独立核实的免责声明内容。',
 								tagIds: ['架构评审', 'unknown-tag'],
 							},
 						})

@@ -79,6 +79,7 @@ import type {
 	UserAnnotation,
 	WorkspaceEntity,
 } from '../../shared/types.ts'
+import { normalizeMeetingDescription } from '../../shared/workspaceMarkdown.ts'
 import {
 	buildFallbackLiveTranslateState,
 	type LiveInterpretAudioHandle,
@@ -603,7 +604,16 @@ export function LiveView({
 		notify(t('批注已插队提交 AI 修订', 'Note queued for priority AI revision'))
 	}
 
+	const compactDescription = normalizeMeetingDescription(meeting.description)
 	const headerDescription = [
+		getSceneLabel(meeting.scene, locale),
+		meeting.parentTitle ? `${t('关联', 'Follow-up')} ${meeting.parentTitle}` : '',
+		recordingModeLabel(meeting.mode, locale),
+		compactDescription,
+	]
+		.filter(Boolean)
+		.join(' · ')
+	const fullHeaderDescription = [
 		getSceneLabel(meeting.scene, locale),
 		meeting.parentTitle ? `${t('关联', 'Follow-up')} ${meeting.parentTitle}` : '',
 		recordingModeLabel(meeting.mode, locale),
@@ -617,7 +627,7 @@ export function LiveView({
 			<PageHeader
 				title={meeting.title}
 				description={
-					<span className="block line-clamp-2" title={headerDescription}>
+					<span className="block truncate" title={fullHeaderDescription}>
 						{headerDescription}
 					</span>
 				}

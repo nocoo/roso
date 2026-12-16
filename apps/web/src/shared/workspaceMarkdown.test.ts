@@ -6,6 +6,8 @@ import {
 	formatClock,
 	formatDefaultMeetingTitle,
 	formatDuration,
+	MEETING_DESCRIPTION_MAX_UNITS,
+	normalizeMeetingDescription,
 	parseGlossaryMarkdown,
 	serializeContextToMarkdown,
 	serializeGlossaryMarkdown,
@@ -217,5 +219,38 @@ describe('workspaceMarkdown serializers', () => {
 		assert.equal(getSceneTemplate('学习课程', 'en').showActions, false)
 		assert.equal(getSceneTemplate('医疗问诊', 'en').actionsTitle, 'Medication & Follow-up')
 		assert.equal(getSceneTemplate('未知场景', 'en').overviewTitle, 'Executive Overview')
+	})
+
+	it('normalizes and caps meeting subtitle descriptions cleanly without mid-word breaks', () => {
+		assert.equal(normalizeMeetingDescription('   \n\t  '), '')
+		assert.equal(
+			normalizeMeetingDescription('确定 SQLite 双库配置与无密钥双擎转录方案。'),
+			'确定 SQLite 双库配置与无密钥双擎转录方案。',
+		)
+		assert.equal(normalizeMeetingDescription('第一句\n  第二句'), '第一句 第二句')
+
+		// Stops cleanly at sentence boundary when first sentence fits within budget
+		const multiSentence =
+			'学习 Mitchell Hashimoto 的 AI 编程框架。涵盖 delegation、跨机器 agents、prompts 与自托管控制权。名称与主张按转录保留。'
+		assert.equal(
+			normalizeMeetingDescription(multiSentence),
+			'学习 Mitchell Hashimoto 的 AI 编程框架。',
+		)
+
+		// Does not split on decimal points like v2.5 and avoids cutting English words in half
+		const longEn =
+			'Reviewing v2.5 distributed consensus protocols and state replication strategies across multi-region clusters'
+		const clampedEn = normalizeMeetingDescription(longEn)
+		assert.ok(clampedEn.length <= MEETING_DESCRIPTION_MAX_UNITS)
+		assert.ok(clampedEn.endsWith('…'))
+		assert.ok(clampedEn.includes('v2.5'))
+		assert.ok(!clampedEn.includes('strateg…'))
+
+		// Truncates single long Chinese clause cleanly with ellipsis
+		const longZh =
+			'深入讨论跨团队架构治理与微服务网关流量调度方案，同时对齐全链路灰度发布与可观测性指标收敛规范'
+		const clampedZh = normalizeMeetingDescription(longZh)
+		assert.ok(clampedZh.endsWith('…'))
+		assert.ok(clampedZh.length <= 32)
 	})
 })

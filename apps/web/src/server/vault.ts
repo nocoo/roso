@@ -31,6 +31,7 @@ import type {
 import { TAG_COLORS } from '../shared/types.ts'
 import {
 	formatDefaultMeetingTitle,
+	normalizeMeetingDescription,
 	parseGlossaryMarkdown,
 	serializeContextToMarkdown,
 	serializeGlossaryMarkdown,
@@ -1565,7 +1566,7 @@ export class WorkspaceVault {
 				: existing.title
 		const nextDescription =
 			typeof patch.description === 'string'
-				? patch.description.trim().slice(0, 240)
+				? normalizeMeetingDescription(patch.description)
 				: existing.description
 		const nextSeriesId =
 			patch.seriesId === undefined
