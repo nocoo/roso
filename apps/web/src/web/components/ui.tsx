@@ -306,8 +306,13 @@ export function ParalinguisticBadge({
 	return (
 		<Tooltip>
 			<TooltipTrigger asChild>
-				<span className="inline-flex">
-					<Badge tone={tone} variant="soft" data-testid="turn-emotion-badge">
+				<span className="inline-flex shrink-0">
+					<Badge
+						tone={tone}
+						variant="soft"
+						className="shrink-0 whitespace-nowrap"
+						data-testid="turn-emotion-badge"
+					>
 						{label}
 					</Badge>
 				</span>

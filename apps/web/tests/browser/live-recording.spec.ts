@@ -272,4 +272,88 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await page.getByRole('button', { name: '结束', exact: true }).click()
 		await page.getByRole('button', { name: '放弃录制' }).click()
 	})
+
+	test('keeps medium-width live layout crisp without vertical pill wrapping or wasted workspace gutters', async ({
+		page,
+	}) => {
+		await page.setViewportSize({ width: 1024, height: 800 })
+		await waitForBoot(page)
+
+		await page.getByRole('button', { name: '新建会议' }).first().click()
+		await page.getByRole('button', { name: '开始录制' }).click()
+		await expect(page.locator('[data-turn-id]').first()).toBeVisible({ timeout: 10_000 })
+		await expect(page.locator('.roso-block').first()).toBeVisible({ timeout: 10_000 })
+
+		// 1. No horizontal page overflow at 1024px medium width
+		const overflow1024 = await page.evaluate(
+			() => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+		)
+		expect(overflow1024).toBeLessThanOrEqual(1)
+
+		// 2. Speaker pills and emotion badges in transcript headers stay single-line (never squished vertically)
+		const speakerHeights = await page
+			.locator('.roso-turn-head .roso-speaker')
+			.evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().height)))
+		expect(speakerHeights.length).toBeGreaterThan(0)
+		for (const h of speakerHeights) {
+			expect(h).toBeLessThanOrEqual(26)
+		}
+
+		const emotionHeights = await page
+			.locator('.roso-turn-head [data-testid="turn-emotion-badge"]')
+			.evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().height)))
+		for (const h of emotionHeights) {
+			expect(h).toBeLessThanOrEqual(26)
+		}
+
+		// 3. Workspace block content uses full block inner width (floating actions do not reserve a right gutter)
+		const blockRatio = await page
+			.locator('.roso-block')
+			.first()
+			.evaluate((el) => {
+				const style = getComputedStyle(el)
+				const padX = Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight)
+				const innerWidth = el.getBoundingClientRect().width - padX
+				const content = el.firstElementChild?.getBoundingClientRect().width ?? 0
+				return innerWidth > 0 ? content / innerWidth : 0
+			})
+		expect(blockRatio).toBeGreaterThanOrEqual(0.95)
+
+		// 4. At 1024px (2-col + bottom dock), upper panes stay tall & side-by-side and bottom rail stays bounded
+		const paneBoxes = await page
+			.locator('[data-testid="live-columns-grid"] > *')
+			.evaluateAll((els) =>
+				els.map((el) => {
+					const r = el.getBoundingClientRect()
+					return {
+						x: Math.round(r.x),
+						y: Math.round(r.y),
+						w: Math.round(r.width),
+						h: Math.round(r.height),
+					}
+				}),
+			)
+		expect(paneBoxes.length).toBe(3)
+		expect(Math.abs((paneBoxes[0]?.y ?? 0) - (paneBoxes[1]?.y ?? 0))).toBeLessThanOrEqual(2)
+		expect(paneBoxes[0]?.h ?? 0).toBeGreaterThanOrEqual(240)
+		expect(paneBoxes[2]?.y ?? 0).toBeGreaterThan(paneBoxes[0]?.y ?? 0)
+		expect(paneBoxes[2]?.h ?? 0).toBeGreaterThanOrEqual(150)
+		expect(paneBoxes[2]?.h ?? 0).toBeLessThanOrEqual(250)
+
+		// 5. At narrow medium width (860px), stacked cards stay full-height and never collapse into slits
+		await page.setViewportSize({ width: 860, height: 800 })
+		const overflow860 = await page.evaluate(
+			() => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+		)
+		expect(overflow860).toBeLessThanOrEqual(1)
+		const stackedHeights = await page
+			.locator('[data-testid="live-columns-grid"] > *')
+			.evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().height)))
+		expect(stackedHeights[0] ?? 0).toBeGreaterThanOrEqual(320)
+		expect(stackedHeights[1] ?? 0).toBeGreaterThanOrEqual(320)
+		expect(stackedHeights[2] ?? 0).toBeGreaterThanOrEqual(220)
+
+		await page.getByRole('button', { name: '结束', exact: true }).click()
+		await page.getByRole('button', { name: '放弃录制' }).click()
+	})
 })

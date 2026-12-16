@@ -217,7 +217,7 @@ export function EntitiesSection({
 											{entity.name}
 										</span>
 										{entity.speakerLabel ? (
-											<Badge tone="info" className="shrink-0">
+											<Badge tone="info" className="shrink-0 whitespace-nowrap">
 												{entity.speakerLabel}
 											</Badge>
 										) : null}
@@ -387,11 +387,11 @@ export function WorkspaceDoc({
 									className={`roso-block ${focus === block.id ? 'roso-flash' : ''}`}
 									data-target={`workspace:${block.id}`}
 								>
-									<div className="min-w-0 flex-1">
+									<div className="min-w-0">
 										<BlockView block={block} />
 									</div>
-									<div className="roso-reveal flex shrink-0 items-center gap-basalt-space-md">
-										<Code>rev {block.revision}</Code>
+									<div className="roso-reveal roso-block-actions">
+										<Code className="shrink-0 whitespace-nowrap">rev {block.revision}</Code>
 										<NoteButton targetId={block.id} quote={blockQuote(block)} onNote={onNote} />
 									</div>
 								</div>

@@ -262,10 +262,7 @@ export function CloudSyncView({
 	}
 
 	return (
-		<div
-			className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1"
-			data-testid="cloud-sync-view"
-		>
+		<div className="roso-view-split" data-testid="cloud-sync-view">
 			<PageHeader
 				title={t('云端同步', 'Cloud Sync')}
 				description={
@@ -492,8 +489,8 @@ export function CloudSyncView({
 			</div>
 
 			{activeTab === 'local' ? (
-				<LayerCard className="md:min-h-0 md:flex-1">
-					<LayerCard.Header>
+				<LayerCard className="roso-split-pane md:flex-1">
+					<LayerCard.Header className="flex-wrap gap-basalt-space-sm">
 						<div className="min-w-0 space-y-basalt-space-xs">
 							<LayerCard.Title>
 								{t('本机会议同步状态', 'Local Meeting Sync Status')}
@@ -509,6 +506,7 @@ export function CloudSyncView({
 						</div>
 						<SegmentControl
 							aria-label={t('按同步状态筛选', 'Filter by sync status')}
+							className="shrink-0"
 							value={localFilter}
 							onValueChange={(v) => setLocalFilter(v as 'all' | 'synced' | 'unsynced')}
 							options={[
@@ -530,7 +528,7 @@ export function CloudSyncView({
 							]}
 						/>
 					</LayerCard.Header>
-					<LayerCard.Body className="md:min-h-0 md:flex-1 md:overflow-y-auto">
+					<LayerCard.Body className="roso-split-scroll">
 						{loading && !local ? (
 							<div className="flex min-h-48 items-center justify-center">
 								<Spinner />
@@ -639,7 +637,7 @@ export function CloudSyncView({
 			) : null}
 
 			{activeTab === 'cloud' ? (
-				<LayerCard className="md:min-h-0 md:flex-1">
+				<LayerCard className="roso-split-pane md:flex-1">
 					<LayerCard.Header>
 						<div className="min-w-0 space-y-basalt-space-xs">
 							<LayerCard.Title>
@@ -658,7 +656,7 @@ export function CloudSyncView({
 							</LayerCard.Description>
 						</div>
 					</LayerCard.Header>
-					<LayerCard.Body className="md:min-h-0 md:flex-1 md:overflow-y-auto">
+					<LayerCard.Body className="roso-split-scroll">
 						{!connected ? (
 							<div className="flex min-h-60 items-center justify-center">
 								<Empty
@@ -775,8 +773,8 @@ export function CloudSyncView({
 			) : null}
 
 			{activeTab === 'devices' ? (
-				<div className="grid gap-basalt-layout lg:grid-cols-2 md:min-h-0 md:flex-1">
-					<LayerCard className="md:min-h-0">
+				<div className="roso-split-grid" data-split="equal">
+					<LayerCard className="roso-split-pane">
 						<LayerCard.Header>
 							<div className="min-w-0 space-y-basalt-space-xs">
 								<LayerCard.Title>{t('已连接设备', 'Connected Devices')}</LayerCard.Title>
@@ -788,7 +786,7 @@ export function CloudSyncView({
 								</LayerCard.Description>
 							</div>
 						</LayerCard.Header>
-						<LayerCard.Body className="md:min-h-0 md:flex-1 md:overflow-y-auto">
+						<LayerCard.Body className="roso-split-scroll">
 							{!connected ? (
 								<Empty
 									icon={<Laptop />}
@@ -853,7 +851,7 @@ export function CloudSyncView({
 						</LayerCard.Body>
 					</LayerCard>
 
-					<LayerCard className="md:min-h-0">
+					<LayerCard className="roso-split-pane">
 						<LayerCard.Header>
 							<div className="min-w-0 space-y-basalt-space-xs">
 								<LayerCard.Title>

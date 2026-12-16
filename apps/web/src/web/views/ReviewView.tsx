@@ -372,7 +372,7 @@ export function ReviewView({
 	}
 
 	return (
-		<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
+		<div className="roso-view-split">
 			<PageHeader
 				title={
 					meeting.status === 'completed' ? (
@@ -420,11 +420,12 @@ export function ReviewView({
 								/>
 							</form>
 						) : (
-							<span className="inline-flex flex-wrap items-center gap-basalt-space-sm">
-								<span className="break-words">{meeting.title}</span>
+							<span className="inline-flex max-w-full items-start gap-basalt-space-xs">
+								<span className="min-w-0 break-words">{meeting.title}</span>
 								<Button
 									variant="ghost"
 									size="icon-sm"
+									className="mt-1 shrink-0"
 									icon={<Pencil />}
 									aria-label={t('修改会议标题', 'Rename meeting')}
 									title={t('点击修改会议标题', 'Rename meeting')}
@@ -444,6 +445,7 @@ export function ReviewView({
 					<>
 						<SegmentControl
 							aria-label={t('视图', 'View')}
+							className="shrink-0"
 							value={tab}
 							onValueChange={(v) => setTab(v as 'notes' | 'transcript' | 'artifacts')}
 							options={[
@@ -633,11 +635,11 @@ export function ReviewView({
 				</LayerCard>
 			) : null}
 
-			<div className="grid gap-basalt-layout md:min-h-0 md:flex-1 lg:grid-cols-[minmax(0,1fr)_minmax(340px,360px)]">
-				<LayerCard className="md:min-h-0">
+			<div className="roso-split-grid" data-split="review">
+				<LayerCard className="roso-split-pane">
 					{tab === 'notes' ? (
 						<LayerCard.Body
-							className="space-y-basalt-layout md:min-h-0 md:flex-1 md:overflow-y-auto"
+							className="roso-split-scroll space-y-basalt-layout"
 							role="document"
 							onMouseUp={composer.onMouseUp}
 						>
@@ -839,7 +841,7 @@ export function ReviewView({
 
 					{tab === 'transcript' ? (
 						<LayerCard.Body
-							className={`flex flex-col gap-basalt-space-sm md:min-h-0 md:flex-1 md:overflow-y-auto ${meeting.turns.length === 0 ? 'items-center justify-center' : ''}`}
+							className={`roso-split-scroll flex flex-col gap-basalt-space-sm ${meeting.turns.length === 0 ? 'items-center justify-center' : ''}`}
 							role="document"
 							onMouseUp={composer.onMouseUp}
 						>
@@ -917,39 +919,47 @@ export function ReviewView({
 											data-target={`transcript:${turn.id}`}
 										>
 											<header className="roso-turn-head">
-												<span className="roso-speaker">{turn.speaker}</span>
+												<span className="roso-speaker" title={turn.speaker}>
+													<span className="roso-speaker-name">{turn.speaker}</span>
+												</span>
 												<ParalinguisticBadge paralinguistics={turn.paralinguistics} />
 												{turn.overlap ? (
-													<Badge tone="warning" variant="soft">
+													<Badge
+														tone="warning"
+														variant="soft"
+														className="shrink-0 whitespace-nowrap"
+													>
 														{t('重叠插话', 'Overlap')}
 													</Badge>
 												) : null}
-												<Button
-													size="sm"
-													variant="ghost"
-													className="ml-auto shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
-													onClick={() => seekTo(turn.startMs / 1000)}
-												>
-													{turn.at}
-												</Button>
-												<Button
-													size="icon-sm"
-													variant="ghost"
-													className="roso-reveal"
-													icon={<MessageSquarePlus />}
-													aria-label={t(`批注 ${turn.id}`, `Annotate ${turn.id}`)}
-													title={t('写 Note', 'Add Note')}
-													onClick={(e) =>
-														composer.openFor(
-															{
-																scope: 'notes',
-																targetId: turn.id,
-																quote: turn.text.slice(0, 60),
-															},
-															e.currentTarget,
-														)
-													}
-												/>
+												<div className="ml-auto flex shrink-0 items-center gap-0.5">
+													<Button
+														size="sm"
+														variant="ghost"
+														className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
+														onClick={() => seekTo(turn.startMs / 1000)}
+													>
+														{turn.at}
+													</Button>
+													<Button
+														size="icon-sm"
+														variant="ghost"
+														className="roso-reveal shrink-0"
+														icon={<MessageSquarePlus />}
+														aria-label={t(`批注 ${turn.id}`, `Annotate ${turn.id}`)}
+														title={t('写 Note', 'Add Note')}
+														onClick={(e) =>
+															composer.openFor(
+																{
+																	scope: 'notes',
+																	targetId: turn.id,
+																	quote: turn.text.slice(0, 60),
+																},
+																e.currentTarget,
+															)
+														}
+													/>
+												</div>
 											</header>
 											<div className="roso-turn-paragraphs">
 												{turn.text.split(/\n{2,}/).map((para, pIdx) => (
@@ -969,7 +979,7 @@ export function ReviewView({
 					) : null}
 
 					{tab === 'artifacts' ? (
-						<LayerCard.Body className="space-y-basalt-layout md:min-h-0 md:flex-1 md:overflow-y-auto">
+						<LayerCard.Body className="roso-split-scroll space-y-basalt-layout">
 							<SectionRule
 								title={t('交付物工作台', 'Deliverables Studio')}
 								hint={t(
@@ -1100,7 +1110,7 @@ export function ReviewView({
 					) : null}
 				</LayerCard>
 
-				<div className="-m-2 flex min-w-0 flex-col gap-basalt-layout p-2 md:min-h-0 md:overflow-y-auto">
+				<div className="roso-split-pane -m-2 flex min-w-0 flex-col gap-basalt-layout p-2 md:overflow-y-auto">
 					{onAskCopilot ? (
 						<SegmentControl
 							aria-label={t('复盘侧栏模式', 'Review sidebar mode')}

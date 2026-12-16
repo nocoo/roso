@@ -603,18 +603,24 @@ export function LiveView({
 		notify(t('批注已插队提交 AI 修订', 'Note queued for priority AI revision'))
 	}
 
+	const headerDescription = [
+		getSceneLabel(meeting.scene, locale),
+		meeting.parentTitle ? `${t('关联', 'Follow-up')} ${meeting.parentTitle}` : '',
+		recordingModeLabel(meeting.mode, locale),
+		meeting.description,
+	]
+		.filter(Boolean)
+		.join(' · ')
+
 	return (
-		<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
+		<div className="roso-view-live">
 			<PageHeader
 				title={meeting.title}
-				description={[
-					getSceneLabel(meeting.scene, locale),
-					meeting.parentTitle ? `${t('关联', 'Follow-up')} ${meeting.parentTitle}` : '',
-					recordingModeLabel(meeting.mode, locale),
-					meeting.description,
-				]
-					.filter(Boolean)
-					.join(' · ')}
+				description={
+					<span className="block line-clamp-2" title={headerDescription}>
+						{headerDescription}
+					</span>
+				}
 				actions={
 					<>
 						{railCollapsed ? (
@@ -717,13 +723,10 @@ export function LiveView({
 
 			<div
 				data-testid="live-columns-grid"
-				className={`grid gap-basalt-layout md:min-h-0 md:flex-1 ${
-					railCollapsed
-						? 'lg:grid-cols-[minmax(300px,1.05fr)_minmax(0,1.45fr)] xl:grid-cols-[minmax(320px,1.05fr)_minmax(0,1.5fr)]'
-						: 'lg:grid-cols-[minmax(290px,1.05fr)_minmax(0,1.3fr)] xl:grid-cols-[minmax(295px,1.05fr)_minmax(340px,1.3fr)_minmax(260px,0.92fr)]'
-				}`}
+				data-rail-collapsed={railCollapsed ? 'true' : 'false'}
+				className="roso-live-grid"
 			>
-				<LayerCard className="md:min-h-0">
+				<LayerCard className="roso-live-pane">
 					<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
 						<LayerCard.Title className="shrink-0">
 							{t('实时转录', 'Live Transcript')}
@@ -745,7 +748,7 @@ export function LiveView({
 							</Button>
 						) : null}
 					</LayerCard.Header>
-					<LayerCard.Body className="flex flex-col md:min-h-0 md:flex-1">
+					<LayerCard.Body className="flex min-h-0 flex-1 flex-col">
 						<div className="roso-transcript-shell -mx-basalt-space-lg -mb-basalt-space-lg flex min-h-0 flex-1">
 							<MeetingTimelineRail
 								model={timelineModel}
@@ -774,7 +777,7 @@ export function LiveView({
 					</LayerCard.Body>
 				</LayerCard>
 
-				<LayerCard className="md:min-h-0">
+				<LayerCard className="roso-live-pane">
 					<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
 						<LayerCard.Title title={t('实时纪要 · AI 单一写入', 'Live notes · AI single-writer')}>
 							Live Workspace
@@ -788,7 +791,7 @@ export function LiveView({
 							</Badge>
 						) : null}
 					</LayerCard.Header>
-					<LayerCard.Body className="flex flex-col md:min-h-0 md:flex-1">
+					<LayerCard.Body className="flex min-h-0 flex-1 flex-col">
 						<div
 							ref={workspaceScrollRef}
 							onScroll={handleWorkspaceScroll}
@@ -817,10 +820,12 @@ export function LiveView({
 				</LayerCard>
 
 				{railCollapsed ? null : (
-					<LayerCard className="md:min-h-0 lg:col-span-2 xl:col-span-1">
+					<LayerCard className="roso-live-rail-card">
 						<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
-							<LayerCard.Title>{rail === 'notes' ? t('批注', 'Notes') : 'Copilot'}</LayerCard.Title>
-							<div className="flex items-center gap-basalt-space-md">
+							<LayerCard.Title className="shrink-0 whitespace-nowrap">
+								{rail === 'notes' ? t('批注', 'Notes') : 'Copilot'}
+							</LayerCard.Title>
+							<div className="flex shrink-0 items-center gap-basalt-space-sm">
 								<SegmentControl
 									aria-label={t('辅助面板', 'Assistant panel')}
 									value={rail}
@@ -2042,26 +2047,29 @@ function TranscriptList({
 							data-target={`transcript:${turn.id}`}
 						>
 							<header className="roso-turn-head">
-								<span className="roso-speaker">{turn.speaker}</span>
+								<span className="roso-speaker" title={turn.speaker}>
+									<span className="roso-speaker-name">{turn.speaker}</span>
+								</span>
 								<ParalinguisticBadge paralinguistics={turn.paralinguistics} />
 								{turn.overlap ? (
-									<Badge tone="warning" variant="soft">
+									<Badge tone="warning" variant="soft" className="shrink-0 whitespace-nowrap">
 										{t('重叠插话', 'Overlap')}
 									</Badge>
 								) : null}
 								<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 									{turn.at}
 								</span>
+							</header>
+							<div className="roso-reveal roso-turn-action">
 								<Button
 									variant="ghost"
 									size="icon-sm"
-									className="roso-reveal ml-auto"
 									icon={<MessageSquarePlus />}
 									aria-label={t(`批注 ${turn.id}`, `Annotate ${turn.id}`)}
 									title={t('写 Note', 'Add Note')}
 									onClick={(e) => onQuickNote(turn.id, turn.text.slice(0, 60), e.currentTarget)}
 								/>
-							</header>
+							</div>
 							<div className="roso-turn-paragraphs">
 								{paragraphs.map((para, pIdx) => (
 									<p key={`${turn.id}-p-${String(pIdx)}`}>
@@ -2119,67 +2127,99 @@ function NotesRail({
 	const { locale, t } = useI18n()
 	return (
 		<>
-			<LayerCard.Body
-				className={`md:min-h-0 md:flex-1 md:overflow-y-auto ${annotations.length === 0 ? 'flex items-center justify-center' : 'space-y-basalt-space-md'}`}
-			>
-				{annotations.length === 0 ? (
-					<Empty
-						size="sm"
-						icon={<MessageSquarePlus />}
-						title={t('划选文字，写一句 Note', 'Select text to leave a note')}
-						description={t(
-							'在转录或 Workspace 中选中任意文字，或点块右上角的批注按钮。AI 会插队执行修订，你只负责阅读。',
-							'Select any text in the transcript or Workspace, or click a block note button. AI applies revisions in priority.',
-						)}
-						action={
-							<Button size="sm" variant="outline" onClick={onTry}>
-								{t('写第一条批注', 'Write First Note')}
-							</Button>
-						}
-					/>
-				) : (
-					annotations.map((item) => (
-						<LayerCard key={item.id} padding="sm" className="space-y-basalt-space-xs">
-							<div className="flex items-center justify-between gap-basalt-space-sm">
-								<Badge
-									tone={
-										item.status === 'applied'
-											? 'success'
-											: item.status === 'revising'
-												? 'info'
-												: 'neutral'
+			<LayerCard.Body className="flex min-h-0 flex-1 flex-col">
+				<div
+					className={`-m-1.5 flex min-h-0 flex-1 flex-col overflow-y-auto p-1.5 ${annotations.length === 0 ? '' : 'gap-basalt-space-md'}`}
+				>
+					{annotations.length === 0 ? (
+						<>
+							<div className="roso-dock-empty-full">
+								<Empty
+									size="sm"
+									icon={<MessageSquarePlus />}
+									title={t('划选文字，写一句 Note', 'Select text to leave a note')}
+									description={t(
+										'在转录或 Workspace 中选中任意文字，或点块右上角的批注按钮。AI 会插队执行修订，你只负责阅读。',
+										'Select any text in the transcript or Workspace, or click a block note button. AI applies revisions in priority.',
+									)}
+									action={
+										<Button size="sm" variant="outline" onClick={onTry}>
+											{t('写第一条批注', 'Write First Note')}
+										</Button>
 									}
-								>
-									{item.status === 'revising' ? <Spinner size="sm" /> : null}
-									{annotationStatusLabel(item.status, locale)}
-								</Badge>
-								<Code>{item.targetId}</Code>
+								/>
 							</div>
-							{item.quote ? (
-								<blockquote className="border-l-2 border-basalt-border pl-basalt-space-sm text-basalt-sm text-basalt-muted-foreground">
-									{item.quote}
-								</blockquote>
-							) : null}
-							<Text>{item.note}</Text>
-							{item.result ? (
-								<div className="flex items-center gap-basalt-space-md pt-0.5 font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
-									<CornerDownRight className="size-basalt-icon-sm shrink-0" />
-									<span className="break-all">{item.result}</span>
+							<div className="roso-dock-empty-compact">
+								<div className="flex min-w-0 items-center gap-basalt-space-md">
+									<span className="inline-flex size-8 shrink-0 items-center justify-center rounded-basalt-md bg-basalt-muted/60 text-basalt-muted-foreground">
+										<MessageSquarePlus className="size-basalt-icon" />
+									</span>
+									<div className="min-w-0">
+										<Text size="sm" bold className="truncate">
+											{t('划选文字，写一句 Note', 'Select text to leave a note')}
+										</Text>
+										<Text size="xs" tone="muted" className="line-clamp-1">
+											{t(
+												'选中转录或 Workspace 任意文字，或点块右上角批注按钮，AI 插队修订。',
+												'Select text or click a block note button; AI applies revisions in priority.',
+											)}
+										</Text>
+									</div>
 								</div>
-							) : null}
-						</LayerCard>
-					))
-				)}
+								<Button
+									size="sm"
+									variant="outline"
+									className="shrink-0 whitespace-nowrap"
+									onClick={onTry}
+								>
+									{t('写第一条批注', 'Write First Note')}
+								</Button>
+							</div>
+						</>
+					) : (
+						annotations.map((item) => (
+							<LayerCard key={item.id} padding="sm" className="space-y-basalt-space-xs">
+								<div className="flex items-center justify-between gap-basalt-space-sm">
+									<Badge
+										tone={
+											item.status === 'applied'
+												? 'success'
+												: item.status === 'revising'
+													? 'info'
+													: 'neutral'
+										}
+									>
+										{item.status === 'revising' ? <Spinner size="sm" /> : null}
+										{annotationStatusLabel(item.status, locale)}
+									</Badge>
+									<Code>{item.targetId}</Code>
+								</div>
+								{item.quote ? (
+									<blockquote className="border-l-2 border-basalt-border pl-basalt-space-sm text-basalt-sm text-basalt-muted-foreground">
+										{item.quote}
+									</blockquote>
+								) : null}
+								<Text>{item.note}</Text>
+								{item.result ? (
+									<div className="flex items-center gap-basalt-space-md pt-0.5 font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
+										<CornerDownRight className="size-basalt-icon-sm shrink-0" />
+										<span className="break-all">{item.result}</span>
+									</div>
+								) : null}
+							</LayerCard>
+						))
+					)}
+				</div>
 			</LayerCard.Body>
 
 			{glossary.length > 0 ? (
 				<LayerCard.Well className="flex-none">
-					<div className="flex flex-wrap items-center gap-basalt-space-md">
-						<Text size="xs" tone="muted">
+					<div className="flex flex-wrap items-center gap-1.5">
+						<Text size="xs" tone="muted" className="shrink-0 whitespace-nowrap">
 							{t(`热词表 (${glossary.length})`, `Glossary (${glossary.length})`)}
 						</Text>
 						{glossary.slice(-5).map((word) => (
-							<Badge key={word} tone="info">
+							<Badge key={word} tone="info" className="shrink-0 whitespace-nowrap">
 								{word}
 							</Badge>
 						))}
@@ -2239,21 +2279,43 @@ function CopilotRail({
 
 	return (
 		<>
-			<LayerCard.Body className="flex flex-col md:min-h-0 md:flex-1">
+			<LayerCard.Body className="flex min-h-0 flex-1 flex-col">
 				<div
 					ref={ref}
-					className={`-m-1.5 flex flex-col gap-basalt-space-md p-1.5 md:min-h-0 md:flex-1 md:overflow-y-auto ${messages.length === 0 ? 'justify-center' : ''}`}
+					className="-m-1.5 flex min-h-0 flex-1 flex-col gap-basalt-space-md overflow-y-auto p-1.5"
 				>
 					{messages.length === 0 ? (
-						<Empty
-							size="sm"
-							icon={<Sparkles />}
-							title={t('会中随问随答', 'Ask Copilot Anything')}
-							description={t(
-								'只读当前 Workspace、转录与前情作答，不会改动文档。需要时一键交给 AI 写入时间线。',
-								'Reads the current Workspace, transcript, and prior context without modifying notes. Add useful answers to the timeline with one click.',
-							)}
-						/>
+						<>
+							<div className="roso-dock-empty-full">
+								<Empty
+									size="sm"
+									icon={<Sparkles />}
+									title={t('会中随问随答', 'Ask Copilot Anything')}
+									description={t(
+										'只读当前 Workspace、转录与前情作答，不会改动文档。需要时一键交给 AI 写入时间线。',
+										'Reads the current Workspace, transcript, and prior context without modifying notes. Add useful answers to the timeline with one click.',
+									)}
+								/>
+							</div>
+							<div className="roso-dock-empty-compact">
+								<div className="flex min-w-0 items-center gap-basalt-space-md">
+									<span className="inline-flex size-8 shrink-0 items-center justify-center rounded-basalt-md bg-basalt-muted/60 text-basalt-muted-foreground">
+										<Sparkles className="size-basalt-icon" />
+									</span>
+									<div className="min-w-0">
+										<Text size="sm" bold className="truncate">
+											{t('会中随问随答', 'Ask Copilot Anything')}
+										</Text>
+										<Text size="xs" tone="muted" className="line-clamp-1">
+											{t(
+												'只读当前 Workspace、转录与前情作答，满意结果可一键写入时间线。',
+												'Reads Workspace, transcript, and prior context; add answers to the timeline in one click.',
+											)}
+										</Text>
+									</div>
+								</div>
+							</div>
+						</>
 					) : (
 						messages.map((message) => (
 							<LayerCard

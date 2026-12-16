@@ -151,13 +151,14 @@ test.describe('Post-meeting Review, audio replay, notes refinement, and single-m
 		await expect(exportDialog.getByRole('checkbox', { name: '元数据（必备）' })).toBeChecked()
 		await expect(exportDialog.getByRole('switch', { name: '显示时间戳' })).toBeChecked()
 		await expect(exportDialog.getByRole('switch', { name: '开头包含 AI 总结' })).toBeChecked()
-		const modalBodyBox = await exportDialog.getByTestId('plugin-modal-body').boundingBox()
-		const modulesCardBox = await exportDialog.getByTestId('export-modules-card').boundingBox()
-		expect(modalBodyBox).not.toBeNull()
-		expect(modulesCardBox).not.toBeNull()
-		if (modalBodyBox && modulesCardBox) {
-			expect(modulesCardBox.x - modalBodyBox.x).toBeGreaterThanOrEqual(4)
-		}
+		await expect
+			.poll(async () => {
+				const modalBodyBox = await exportDialog.getByTestId('plugin-modal-body').boundingBox()
+				const modulesCardBox = await exportDialog.getByTestId('export-modules-card').boundingBox()
+				if (!modalBodyBox || !modulesCardBox) return -1
+				return modulesCardBox.x - modalBodyBox.x
+			})
+			.toBeGreaterThanOrEqual(4)
 		await exportDialog.getByRole('checkbox', { name: '风险与待确认' }).click()
 		await exportDialog.getByRole('button', { name: '导出文档' }).click()
 		await expect(exportDialog.getByRole('button', { name: '完成' })).toBeVisible({

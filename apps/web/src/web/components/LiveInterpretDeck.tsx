@@ -234,7 +234,7 @@ export function LiveInterpretControls({
 						aria-label={t('实时语音同传设置', 'Live voice interpretation')}
 						aria-pressed={state.enabled}
 						title={triggerTitle}
-						className={`roso-interpret-trigger ${state.enabled ? 'is-on' : ''} ${isSpeaking ? 'is-speaking' : ''} ${state.muted ? 'is-muted' : ''} ${isError ? 'is-error' : ''}`}
+						className={`roso-interpret-trigger whitespace-nowrap ${state.enabled ? 'is-on' : ''} ${isSpeaking ? 'is-speaking' : ''} ${state.muted ? 'is-muted' : ''} ${isError ? 'is-error' : ''}`}
 					>
 						{isConnecting ? (
 							<Spinner size="sm" />

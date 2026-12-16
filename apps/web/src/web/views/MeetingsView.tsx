@@ -328,7 +328,7 @@ export function MeetingsView({
 		tags.length > 0 || series.length > 0 || Boolean(searchQuery) || meetings.length > 0
 
 	return (
-		<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
+		<div className="roso-view-split">
 			<PageHeader
 				title={t('会议库', 'Meetings')}
 				description={t(
@@ -725,9 +725,9 @@ export function MeetingsView({
 					/>
 				</LayerCard>
 			) : (
-				<div className="grid gap-basalt-layout md:min-h-0 md:flex-1 lg:grid-cols-[minmax(0,1fr)_minmax(340px,380px)]">
-					<LayerCard className="md:min-h-0">
-						<LayerCard.Body className="space-y-basalt-layout-lg md:min-h-0 md:flex-1 md:overflow-y-auto">
+				<div className="roso-split-grid" data-split="meetings">
+					<LayerCard className="roso-split-pane roso-split-pane-list">
+						<LayerCard.Body className="roso-split-scroll space-y-basalt-layout-lg">
 							{days.map((day) => (
 								<SectionRule key={day} title={day}>
 									<div className="flex flex-col gap-basalt-space-xs">
@@ -829,11 +829,12 @@ export function MeetingsView({
 																		{formatDurationClock(meeting.durationSec)}
 																	</span>
 																)}
-																<span className="inline-flex items-center gap-basalt-space-md">
+																<span className="inline-flex flex-wrap items-center justify-end gap-1.5">
 																	{meeting.status !== 'live' && meeting.status !== 'paused' ? (
 																		meeting.syncStatus === 'synced' ? (
 																			<Badge
 																				tone="success"
+																				className="shrink-0 whitespace-nowrap"
 																				data-testid="meeting-sync-badge"
 																				data-sync-status="synced"
 																			>
@@ -843,6 +844,7 @@ export function MeetingsView({
 																		) : meeting.syncStatus === 'pending' ? (
 																			<Badge
 																				tone="warning"
+																				className="shrink-0 whitespace-nowrap"
 																				data-testid="meeting-sync-badge"
 																				data-sync-status="pending"
 																			>
@@ -852,6 +854,7 @@ export function MeetingsView({
 																		) : (
 																			<Badge
 																				tone="neutral"
+																				className="shrink-0 whitespace-nowrap"
 																				data-testid="meeting-sync-badge"
 																				data-sync-status="local"
 																			>
@@ -878,7 +881,7 @@ export function MeetingsView({
 					</LayerCard>
 
 					{active ? (
-						<LayerCard className="md:min-h-0">
+						<LayerCard className="roso-split-pane">
 							<LayerCard.Header>
 								{editingTitleId === active.id ? (
 									<form
@@ -1017,7 +1020,7 @@ export function MeetingsView({
 								</DescriptionList>
 							</LayerCard.Well>
 
-							<LayerCard.Body className="space-y-basalt-layout md:min-h-0 md:flex-1 md:overflow-y-auto">
+							<LayerCard.Body className="roso-split-scroll space-y-basalt-layout">
 								{active.parentTitle ? (
 									<div className="flex items-center gap-basalt-space-md text-basalt-sm text-basalt-muted-foreground">
 										<Layers className="size-basalt-icon-sm shrink-0" />
