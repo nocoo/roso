@@ -680,7 +680,7 @@ export function summarizeSystemMonitor(input: {
 	if (atdLatest) {
 		if (atdLatest.status === 'wait') {
 			atdStatus = 'busy'
-			atdLabel = t('续说按住', 'Hold')
+			atdLabel = t('续说暂缓', 'Resumed')
 		} else if (atdLatest.status === 'split') {
 			atdStatus = 'ok'
 			atdLabel = t('已分段', 'Split')
@@ -1031,9 +1031,9 @@ export function deriveLiveStageModels(input: {
 			atdDetail = latestAtd.detail || latestAtd.label
 		} else if (latestAtd.status === 'wait') {
 			atdState = 'wait'
-			atdStatusText = t('续说按住', 'Hold')
+			atdStatusText = t('续说暂缓', 'Resumed')
 			atdDetail =
-				latestAtd.detail || latestAtd.label || t('检测到续说，按住不分段', 'Speaker resumed')
+				latestAtd.detail || latestAtd.label || t('检测到续说，暂缓分段', 'Speaker resumed')
 		} else if (latestAtd.status === 'split' || latestAtd.status === 'ok') {
 			atdState = 'ok'
 			atdStatusText = latestAtd.status === 'ok' ? t('短应答', 'Backchannel') : t('已分段', 'Split')

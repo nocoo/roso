@@ -193,12 +193,14 @@ function compactNodeLabel(label: string): string {
 			return '兜底'
 		case '声学就绪':
 			return '就绪'
-		case '续说按住':
-			return '按住'
+		case '续说暂缓':
+			return '续说'
 		case '短应答':
 			return '应答'
 		case 'ATD Ready':
 			return 'Ready'
+		case 'Resumed':
+			return 'Hold'
 		case 'Rule Fallback':
 			return 'Rule'
 		case 'Connected':
@@ -529,7 +531,7 @@ export function SystemMonitorPanel({
 									{t('完句分段', 'Split')} {atdStats.split}
 								</Badge>
 								<Badge tone="warning">
-									{t('续说按住', 'Hold')} {atdStats.wait}
+									{t('续说暂缓', 'Resumed')} {atdStats.wait}
 								</Badge>
 								{atdStats.error > 0 || atdStats.fallback > 0 ? (
 									<Badge tone="danger">

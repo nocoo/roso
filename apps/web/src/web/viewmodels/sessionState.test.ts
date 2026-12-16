@@ -577,7 +577,7 @@ describe('sessionState ViewModel reducer', () => {
 			],
 			aiStatus: telState.aiStatus,
 		})
-		assert.equal(summaryAtd.subsystems.atd.label, '续说按住')
+		assert.equal(summaryAtd.subsystems.atd.label, '续说暂缓')
 		const summaryAtdSplit = summarizeSystemMonitor({
 			meetings: [],
 			settings: null,
