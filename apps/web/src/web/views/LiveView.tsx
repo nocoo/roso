@@ -792,7 +792,7 @@ export function LiveView({
 						<div
 							ref={workspaceScrollRef}
 							onScroll={handleWorkspaceScroll}
-							className="-mx-basalt-space-lg -mb-basalt-space-lg min-h-0 flex-1 overflow-y-auto px-basalt-space-lg pb-basalt-space-lg"
+							className="-m-basalt-space-lg min-h-0 flex-1 overflow-y-auto p-basalt-space-lg"
 							role="document"
 							onMouseUp={composer.onMouseUp}
 						>
@@ -1117,7 +1117,7 @@ function AgentStatusCapsule({
 								)}
 							</div>
 						) : (
-							<div className="max-h-48 space-y-1.5 overflow-y-auto pr-0.5">
+							<div className="-mx-1 max-h-48 space-y-1.5 overflow-y-auto px-1 py-0.5">
 								{recentEntries.map((entry) => {
 									const badge = telemetryStatusMeta(entry.status, chip.telemetryKind, locale)
 									return (
@@ -1305,7 +1305,7 @@ function SpeakerOverridePill({
 						</Badge>
 					</div>
 
-					<div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
+					<div className="-mx-1 max-h-44 space-y-1 overflow-y-auto px-1 py-0.5">
 						{candidates.map((item) => {
 							const itemTone = speakerTone(item.track, item.label, speakerOrderMap)
 							const isCurrent = item.label === turn.speaker

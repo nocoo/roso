@@ -1082,6 +1082,7 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(monReady.subsystems.audioIntel.status, 'ok')
 		assert.equal(monReady.subsystems.audioIntel.meta, '102MB')
+		assert.equal(monReady.subsystems.atd.label, '就绪')
 		assert.equal(monReady.hasError, false)
 
 		const monBusy = summarizeSystemMonitor({

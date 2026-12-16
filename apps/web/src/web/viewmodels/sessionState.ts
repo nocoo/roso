@@ -675,7 +675,7 @@ export function summarizeSystemMonitor(input: {
 	let atdLabel = isMockStt
 		? t('模拟跳过', 'Mock')
 		: atdProfileActive && atdReady
-			? t('声学就绪', 'ATD Ready')
+			? t('就绪', 'Ready')
 			: t('规则兜底', 'Rule Fallback')
 	if (atdLatest) {
 		if (atdLatest.status === 'wait') {

@@ -421,7 +421,7 @@ function DocumentPreviewPanel({
 					data-testid="doc-preview-iframe"
 				/>
 			) : markdownPreview ? (
-				<div className="max-h-[46vh] overflow-y-auto pr-1">
+				<div className="-mx-1 max-h-[46vh] overflow-y-auto px-1 py-0.5">
 					<MarkdownContent content={markdownPreview.content} />
 				</div>
 			) : null}
@@ -691,7 +691,7 @@ export function PluginRunModal({
 				</DialogHeader>
 
 				<div
-					className="mt-basalt-layout min-h-0 flex-1 overflow-y-auto pr-1"
+					className="-mx-2 mt-basalt-layout-sm min-h-0 flex-1 overflow-y-auto px-2 py-2"
 					data-testid="plugin-modal-body"
 				>
 					{phase === 'form' ? (

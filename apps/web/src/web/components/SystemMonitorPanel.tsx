@@ -189,7 +189,18 @@ function compactNodeLabel(label: string): string {
 		case '已分段':
 			return '分段'
 		case '兜底分段':
+		case '规则兜底':
 			return '兜底'
+		case '声学就绪':
+			return '就绪'
+		case '续说按住':
+			return '按住'
+		case '短应答':
+			return '应答'
+		case 'ATD Ready':
+			return 'Ready'
+		case 'Rule Fallback':
+			return 'Rule'
 		case 'Connected':
 			return 'On'
 		case 'Standby':
@@ -528,7 +539,7 @@ export function SystemMonitorPanel({
 							</div>
 						) : null}
 
-						<div className="max-h-60 space-y-1.5 overflow-y-auto pr-0.5">
+						<div className="-mx-1 max-h-60 space-y-1.5 overflow-y-auto px-1 py-0.5">
 							{filteredEntries.length === 0 ? (
 								<div className="rounded-basalt-md border border-dashed border-basalt-border/80 px-3 py-5 text-center text-basalt-xs text-basalt-muted-foreground">
 									{t(
