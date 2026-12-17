@@ -50,6 +50,7 @@ import {
 	RefreshCw,
 	Search,
 	Settings2,
+	Sparkles,
 	Sun,
 	Tags,
 } from '@nocoo/basalt/icons'
@@ -93,6 +94,7 @@ import { ReviewView } from './ReviewView.tsx'
 import { SettingsView } from './SettingsView.tsx'
 import { StatsView } from './StatsView.tsx'
 import { TagsView } from './TagsView.tsx'
+import { VaultAiView } from './VaultAiView.tsx'
 
 const MOBILE_QUERY = '(width < 768px)'
 function subscribeMobile(notify: () => void) {
@@ -229,6 +231,7 @@ export function App() {
 	const primaryNavItems = useMemo(
 		() => [
 			{ value: 'meetings' as const, label: t('会议库', 'Meetings'), icon: Library },
+			{ value: 'vault-ai' as const, label: t('知识库 AI', 'Vault AI'), icon: Sparkles },
 			{ value: 'live' as const, label: t('实时会议', 'Live'), icon: Radio },
 			{ value: 'review' as const, label: t('会后复盘', 'Review'), icon: Clapperboard },
 			{ value: 'tags' as const, label: t('标签管理', 'Tags'), icon: Tags },
@@ -435,6 +438,13 @@ export function App() {
 					? (vm.state.meetings.find((m) => m.id === vm.state.activeMeetingId)?.title ?? null)
 					: null))
 
+	const activeVaultAiThreadTitle =
+		vm.state.activeVaultAiThread?.title ??
+		(vm.state.activeVaultAiThreadId
+			? (vm.state.vaultAiThreads.find((th) => th.id === vm.state.activeVaultAiThreadId)?.title ??
+				null)
+			: null)
+
 	const headerBreadcrumbs = useMemo(
 		() =>
 			buildAppBreadcrumbs({
@@ -443,6 +453,7 @@ export function App() {
 				activeMeetingTitle: activeBreadcrumbTitle,
 				activeMeetingIsLive: isLive,
 				selectedTag,
+				activeVaultAiThreadTitle,
 			}).map((seg) => ({
 				...(seg.href ? { href: seg.href } : {}),
 				label: seg.truncate ? (
@@ -453,20 +464,34 @@ export function App() {
 					seg.label
 				),
 			})),
-		[vm.state.activeView, locale, activeBreadcrumbTitle, isLive, selectedTag],
+		[
+			vm.state.activeView,
+			locale,
+			activeBreadcrumbTitle,
+			isLive,
+			selectedTag,
+			activeVaultAiThreadTitle,
+		],
 	)
 
 	useEffect(() => {
 		document.title = formatDocumentTitle({
 			activeView: vm.state.activeView,
 			locale,
-			activeTitle,
+			activeTitle: vm.state.activeView === 'vault-ai' ? activeVaultAiThreadTitle : activeTitle,
 			liveMeeting:
 				liveMeetingTitle && liveMeetingStatus
 					? { title: liveMeetingTitle, status: liveMeetingStatus }
 					: null,
 		})
-	}, [vm.state.activeView, locale, activeTitle, liveMeetingTitle, liveMeetingStatus])
+	}, [
+		vm.state.activeView,
+		locale,
+		activeTitle,
+		activeVaultAiThreadTitle,
+		liveMeetingTitle,
+		liveMeetingStatus,
+	])
 	const activeLiveTranslateState = useMemo(() => {
 		if (!liveMeeting) return null
 		return (
@@ -526,6 +551,9 @@ export function App() {
 				<SidebarItem key={item.value} active={active} onClick={() => selectNav(item.value)}>
 					<item.icon />
 					<span className="flex-1 truncate text-left">{item.label}</span>
+					{item.value === 'vault-ai' && vm.state.vaultAiThreads.length > 0 ? (
+						<Badge tone="neutral">{vm.state.vaultAiThreads.length}</Badge>
+					) : null}
 					{item.value === 'live' && isLive ? (
 						<Badge tone="danger" dot>
 							{t('录制中', 'Live')}
@@ -792,8 +820,65 @@ export function App() {
 											onUpdateMeetingMeta={vm.updateMeetingMeta}
 											onCreateSeries={vm.createSeries}
 											onRunPlugin={vm.runPlugin}
-											onAskVaultCopilot={vm.askVaultCopilot}
+											onOpenVaultAi={(meetingIds) => {
+												if (meetingIds && meetingIds.length > 0) {
+													void vm
+														.createVaultAiThread({
+															title: t(
+																`分析已选 ${meetingIds.length} 场会议`,
+																`Analyze ${meetingIds.length} selected meetings`,
+															),
+															mode: meetingIds.length > 1 ? 'compare' : 'qa',
+															scope: {
+																range: 'all',
+																scene: null,
+																seriesId: null,
+																tagIds: [],
+																meetingIds,
+															},
+														})
+														.catch((err) => {
+															toast.danger(
+																err instanceof Error
+																	? err.message
+																	: t('打开知识库 AI 失败', 'Failed to open Vault AI'),
+															)
+														})
+												} else {
+													vm.setView('vault-ai')
+												}
+											}}
 											onReveal={vm.revealArtifact}
+											notify={notify}
+										/>
+									) : null}
+
+									{vm.state.activeView === 'vault-ai' ? (
+										<VaultAiView
+											threads={vm.state.vaultAiThreads}
+											activeThread={vm.state.activeVaultAiThread}
+											meetings={vm.state.meetings}
+											tags={vm.state.tags}
+											series={vm.state.series}
+											cloudSyncConnected={Boolean(vm.state.cloudSync?.connected)}
+											onSelectThread={vm.selectVaultAiThread}
+											onCreateThread={vm.createVaultAiThread}
+											onUpdateThread={vm.updateVaultAiThread}
+											onDeleteThread={vm.deleteVaultAiThread}
+											onSendMessage={vm.sendVaultAiMessage}
+											onRegenerateMessage={vm.regenerateVaultAiMessage}
+											onOpenCitation={(citation) => {
+												if (typeof citation.turnStartSec === 'number') {
+													setReviewFocus({
+														meetingId: citation.meetingId,
+														tab: 'transcript',
+														seekSec: citation.turnStartSec,
+													})
+												} else {
+													setReviewFocus(null)
+												}
+												void vm.selectMeeting(citation.meetingId, 'review')
+											}}
 											notify={notify}
 										/>
 									) : null}
@@ -987,6 +1072,29 @@ export function App() {
 											{t(
 												`在会议库中筛选「${searchDraft.trim()}」`,
 												`Filter meetings by "${searchDraft.trim()}"`,
+											)}
+										</span>
+									</CommandItem>
+									<CommandItem
+										value={`ask-vault-ai-${searchDraft}`}
+										onSelect={() => {
+											const q = searchDraft.trim()
+											setSearchOpen(false)
+											vm.setView('vault-ai')
+											void vm.sendVaultAiMessage({ threadId: null, question: q }).catch((err) => {
+												toast.danger(
+													err instanceof Error
+														? err.message
+														: t('知识库 AI 提问失败', 'Vault AI request failed'),
+												)
+											})
+										}}
+									>
+										<Sparkles className="size-basalt-icon-lg shrink-0 text-basalt-link" />
+										<span>
+											{t(
+												`向知识库 AI 提问「${searchDraft.trim()}」`,
+												`Ask Vault AI "${searchDraft.trim()}"`,
 											)}
 										</span>
 									</CommandItem>

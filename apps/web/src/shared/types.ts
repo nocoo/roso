@@ -452,6 +452,7 @@ export interface LocalSyncInventory {
 		tags: number
 		series: number
 		glossaryTerms: number
+		vaultAiThreads: number
 		audioBlobs: number
 		artifactBlobs: number
 		totalBlobBytes: number
@@ -488,6 +489,7 @@ export interface RemoteCloudSyncOverview {
 		tags: number
 		series: number
 		glossaryTerms: number
+		vaultAiThreads?: number
 		blobs: number
 		totalBlobBytes: number
 	}
@@ -851,6 +853,84 @@ export type LiveWsEvent =
 			type: 'usage_updated'
 			meetingId: string | null
 	  }
+	| {
+			type: 'vault_ai_threads_updated'
+			threads: VaultAiThreadSummary[]
+	  }
+	| {
+			type: 'vault_ai_thread_updated'
+			thread: VaultAiThreadDetail
+	  }
+	| {
+			type: 'vault_ai_thread_deleted'
+			threadId: string
+	  }
+
+export type VaultAiMode = 'qa' | 'compare' | 'actions' | 'timeline'
+
+export interface VaultAiScope {
+	range: StatsRange
+	scene: MeetingScene | null
+	seriesId: string | null
+	tagIds: string[]
+	meetingIds: string[]
+}
+
+export interface VaultAiCitation {
+	meetingId: string
+	title: string
+	scene: MeetingScene
+	createdAt: string
+	excerpt?: string
+	turnAt?: string
+	turnStartSec?: number
+}
+
+export interface VaultAiToolTrace {
+	name: string
+	summary: string
+}
+
+export interface VaultAiMessage {
+	id: string
+	threadId: string
+	seq: number
+	role: 'user' | 'assistant'
+	content: string
+	mode: VaultAiMode
+	citations: VaultAiCitation[]
+	toolTrace: VaultAiToolTrace[]
+	scopeMeetingCount: number
+	model: string
+	reasoningEffort?: ReasoningEffort
+	latencyMs: number
+	inputTokens: number
+	outputTokens: number
+	createdAt: string
+}
+
+export type VaultAiThreadSyncStatus = 'synced' | 'pending' | 'local'
+
+export interface VaultAiThreadSummary {
+	id: string
+	title: string
+	pinned: boolean
+	mode: VaultAiMode
+	reasoningEffort: ReasoningEffort
+	scope: VaultAiScope
+	messageCount: number
+	lastMessagePreview: string
+	lastMessageRole: 'user' | 'assistant' | null
+	createdAt: string
+	updatedAt: string
+	syncStatus?: VaultAiThreadSyncStatus
+	syncVersion?: number
+	syncedAt?: string | null
+}
+
+export interface VaultAiThreadDetail extends VaultAiThreadSummary {
+	messages: VaultAiMessage[]
+}
 
 export type UsageCategory =
 	| 'stt_stream'

@@ -5,6 +5,7 @@ export interface AppRoute {
 	view: AppViewTab
 	meetingId: string | null
 	tagId: string | null
+	threadId?: string | null
 }
 
 export interface AppBreadcrumbSegment {
@@ -30,6 +31,7 @@ function normalizePathname(pathname: string): string {
 
 const VALID_VIEWS = new Set<AppViewTab>([
 	'meetings',
+	'vault-ai',
 	'live',
 	'review',
 	'tags',
@@ -58,6 +60,11 @@ export function parseAppRoute(pathname: string, search = ''): AppRoute {
 	const rawId = parts[1] ? safeDecode(parts[1]).trim() : ''
 	const meetingId = rawId || null
 
+	if (root === 'vault-ai') {
+		return rawId
+			? { view: 'vault-ai', meetingId: null, tagId: null, threadId: rawId }
+			: { view: 'vault-ai', meetingId: null, tagId: null }
+	}
 	if (root === 'live') return { view: 'live', meetingId, tagId: null }
 	if (root === 'review') return { view: 'review', meetingId, tagId: null }
 	if (root === 'tags') return { view: 'tags', meetingId: null, tagId: null }
@@ -72,6 +79,8 @@ export function formatAppRoute(route: AppRoute): string {
 	switch (route.view) {
 		case 'meetings':
 			return route.tagId ? `/?tag=${encodeURIComponent(route.tagId)}` : '/'
+		case 'vault-ai':
+			return route.threadId ? `/vault-ai/${encodeURIComponent(route.threadId)}` : '/vault-ai'
 		case 'live':
 			return route.meetingId ? `/live/${encodeURIComponent(route.meetingId)}` : '/live'
 		case 'review':
@@ -96,12 +105,26 @@ export function isExplicitInitialRoute(pathname: string, search = ''): boolean {
 export function deriveRouteFromState(
 	state: Pick<
 		MeetingSessionState,
-		'activeView' | 'activeMeetingId' | 'activeDetail' | 'meetings' | 'selectedTagId'
+		| 'activeView'
+		| 'activeMeetingId'
+		| 'activeDetail'
+		| 'meetings'
+		| 'selectedTagId'
+		| 'activeVaultAiThreadId'
 	>,
 ): AppRoute {
 	switch (state.activeView) {
 		case 'meetings':
 			return { view: 'meetings', meetingId: null, tagId: state.selectedTagId }
+		case 'vault-ai':
+			return state.activeVaultAiThreadId
+				? {
+						view: 'vault-ai',
+						meetingId: null,
+						tagId: null,
+						threadId: state.activeVaultAiThreadId,
+					}
+				: { view: 'vault-ai', meetingId: null, tagId: null }
 		case 'live': {
 			const detailLive =
 				state.activeDetail &&
@@ -136,11 +159,13 @@ export function buildAppBreadcrumbs(input: {
 	activeMeetingTitle?: string | null
 	activeMeetingIsLive?: boolean
 	selectedTag?: Pick<WorkspaceTag, 'id' | 'name'> | null
+	activeVaultAiThreadTitle?: string | null
 }): AppBreadcrumbSegment[] {
 	const en = input.locale === 'en'
 	const workspace = en ? 'Workspace' : '工作区'
 	const system = en ? 'System' : '系统'
 	const meetings = en ? 'Meetings' : '会议库'
+	const vaultAi = en ? 'Vault AI' : '知识库 AI'
 	const live = en ? 'Live Meeting' : '实时会议'
 	const review = en ? 'Review' : '会后复盘'
 	const tags = en ? 'Tags' : '标签管理'
@@ -148,6 +173,7 @@ export function buildAppBreadcrumbs(input: {
 	const sync = en ? 'Cloud Sync' : '云端同步'
 	const settings = en ? 'Settings' : '设置'
 	const title = input.activeMeetingTitle?.trim() || ''
+	const threadTitle = input.activeVaultAiThreadTitle?.trim() || ''
 
 	switch (input.activeView) {
 		case 'meetings':
@@ -159,6 +185,15 @@ export function buildAppBreadcrumbs(input: {
 				]
 			}
 			return [{ label: workspace }, { label: meetings }]
+		case 'vault-ai':
+			if (threadTitle) {
+				return [
+					{ label: workspace },
+					{ label: vaultAi, href: '/vault-ai' },
+					{ label: threadTitle, truncate: true },
+				]
+			}
+			return [{ label: workspace }, { label: vaultAi }]
 		case 'live':
 			if (input.activeMeetingIsLive && title) {
 				return [

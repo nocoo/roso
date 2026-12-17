@@ -2590,14 +2590,22 @@ describe('MeetingOrchestrator', () => {
 			const regenerated = await orch.regeneratePostMeetingNotes(mtg.id, 'Executive one-pager')
 			assert.equal(regenerated.notes.overview, 'Aligned on bilingual AI output.')
 
-			// Cross-meeting Vault Copilot (scoped & unscoped FTS+recent merge) returns cited meetings
-			const vaultReply = await orch.askVaultCopilot('What was decided?', [mtg.id])
-			assert.equal(vaultReply.answer, 'English copilot reply')
-			assert.equal(vaultReply.citedMeetings.length, 1)
-			assert.equal(vaultReply.citedMeetings[0]?.id, mtg.id)
-			const vaultUnscoped = await orch.askVaultCopilot('English Sync')
-			assert.equal(vaultUnscoped.citedMeetings.length, 1)
-			assert.ok(capturedTextSystemPrompts.some((p) => p.includes('Rosō Vault Copilot')))
+			// Cross-meeting Vault AI (persistent thread, scoped & unscoped) returns cited meetings
+			const vaultReply = await orch.sendVaultAiMessage({
+				question: 'What was decided?',
+				scope: { meetingIds: [mtg.id] },
+			})
+			assert.equal(vaultReply.assistantMessage.content, 'ok')
+			assert.equal(vaultReply.assistantMessage.citations.length, 1)
+			assert.equal(vaultReply.assistantMessage.citations[0]?.meetingId, mtg.id)
+			const vaultUnscoped = await orch.sendVaultAiMessage({
+				threadId: vaultReply.thread.id,
+				question: 'English Sync',
+				scope: { meetingIds: [] },
+			})
+			assert.equal(vaultUnscoped.thread.messages.length, 4)
+			assert.equal(vaultUnscoped.assistantMessage.citations.length, 1)
+			assert.ok(capturedToolSystemPrompts.some((p) => p.includes('You are Rosō Vault AI')))
 
 			await orch.closeAll()
 			vault.close()
@@ -3474,6 +3482,93 @@ describe('MeetingOrchestrator', () => {
 			const finalMtg = vault.getMeeting(mtg.id)
 			assert.equal(finalMtg?.status, 'completed')
 			assert.equal(finalMtg?.notes.overview, '会议在参会者道别并静默后由 AI 自动结束并总结。')
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('manages persistent Vault AI threads with tool retrieval, multi-turn history, regenerate, and WS broadcasts', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-vai-'))
+		const vault = new WorkspaceVault(dir)
+		const events: LiveWsEvent[] = []
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => new MockSttProvider(),
+			getLlmProvider: () => new MockLlmProvider(),
+			onEvent: (ev) => events.push(ev),
+		})
+		try {
+			const mtg = vault.createMeeting({ title: 'Storage Architecture Review', scene: '技术评审' })
+			vault.saveNotes(mtg.id, {
+				overview: 'Confirmed dual SQLite storage design.',
+				decisions: ['Keep app.sqlite separate from roso.sqlite'],
+				actions: [{ id: 'a1', text: 'Ship v6 schema migration', owner: '我', done: false }],
+				risks: ['Check WAL checkpoint latency'],
+				chapters: [],
+			})
+
+			// Create thread, verify auto-title on first message, verify MockLlmProvider tool calls & citations
+			const created = orch.createVaultAiThread({ mode: 'qa', reasoningEffort: 'medium' })
+			assert.equal(orch.listVaultAiThreads().length, 1)
+			assert.ok(events.some((e) => e.type === 'vault_ai_thread_updated'))
+
+			const first = await orch.sendVaultAiMessage({
+				threadId: created.id,
+				question: '总结最近的存储架构核心决策与未完成待办',
+				mode: 'actions',
+			})
+			assert.notEqual(first.thread.title, '新知识库对话')
+			assert.equal(first.thread.messages.length, 2)
+			assert.ok(first.assistantMessage.toolTrace.length >= 1)
+			assert.ok(first.assistantMessage.citations.some((c) => c.meetingId === mtg.id))
+
+			// Follow-up turn in compare mode + update title/pin
+			const second = await orch.sendVaultAiMessage({
+				threadId: created.id,
+				question: '对比双库方案的风险点',
+				mode: 'compare',
+				reasoningEffort: 'high',
+			})
+			assert.equal(second.thread.messages.length, 4)
+
+			const updated = orch.updateVaultAiThread(created.id, { title: '存储评审专题', pinned: true })
+			assert.equal(updated?.title, '存储评审专题')
+			assert.equal(updated?.pinned, true)
+			assert.equal(orch.updateVaultAiThread('missing', { pinned: true }), null)
+
+			// Regenerate last assistant message (and by specific messageId)
+			const regen = await orch.regenerateVaultAiMessage(created.id, {
+				messageId: second.assistantMessage.id,
+				mode: 'timeline',
+			})
+			assert.equal(regen.thread.messages.length, 4)
+			assert.notEqual(regen.assistantMessage.id, second.assistantMessage.id)
+
+			// Regenerate from user message ID truncates following assistant reply
+			const regenFromUser = await orch.regenerateVaultAiMessage(created.id, {
+				messageId: first.userMessage.id,
+			})
+			assert.equal(regenFromUser.thread.messages.length, 2)
+
+			// Error cases
+			const emptyThread = orch.createVaultAiThread({ title: 'Empty' })
+			await assert.rejects(
+				() => orch.regenerateVaultAiMessage(emptyThread.id),
+				/NO_USER_MESSAGE_TO_REGENERATE/,
+			)
+			await assert.rejects(() => orch.regenerateVaultAiMessage('missing-id'), /not found/)
+			await assert.rejects(
+				() => orch.sendVaultAiMessage({ question: '   ' }),
+				/Question is required/,
+			)
+
+			// Delete thread broadcasts vault_ai_thread_deleted
+			assert.equal(orch.deleteVaultAiThread(created.id), true)
+			assert.equal(orch.deleteVaultAiThread(created.id), false)
+			assert.equal(orch.getVaultAiThread(created.id), null)
+			assert.ok(events.some((e) => e.type === 'vault_ai_thread_deleted'))
 		} finally {
 			await orch.closeAll()
 			vault.close()

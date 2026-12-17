@@ -2628,26 +2628,6 @@ body::before {
 	--roso-kpi-accent: #ec4899;
 }
 
-/* Cross-Meeting Vault AI Panel */
-.roso-vault-ai {
-	position: relative;
-	border-radius: var(--basalt-radius-lg);
-	padding: 1px;
-	background: linear-gradient(
-		120deg,
-		color-mix(in srgb, #6366f1 42%, transparent),
-		color-mix(in srgb, #06b6d4 38%, transparent),
-		color-mix(in srgb, #ec4899 38%, transparent),
-		color-mix(in srgb, #f59e0b 38%, transparent)
-	);
-}
-
-.roso-vault-ai-inner {
-	border-radius: calc(var(--basalt-radius-lg) - 1px);
-	background: hsl(var(--basalt-card));
-	padding: 0.75rem 0.875rem;
-}
-
 /* Review Speaker Talk-Time Distribution Bar */
 .roso-speaker-bar {
 	display: flex;

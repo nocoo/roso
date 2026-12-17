@@ -272,6 +272,54 @@ describe('appRoute helpers', () => {
 			{ label: 'System' },
 			{ label: 'Cloud Sync' },
 		])
+		assert.deepEqual(parseAppRoute('/vault-ai'), {
+			view: 'vault-ai',
+			meetingId: null,
+			tagId: null,
+		})
+		assert.deepEqual(parseAppRoute('/vault-ai/vai-abc'), {
+			view: 'vault-ai',
+			meetingId: null,
+			tagId: null,
+			threadId: 'vai-abc',
+		})
+		assert.equal(formatAppRoute({ view: 'vault-ai', meetingId: null, tagId: null }), '/vault-ai')
+		assert.equal(
+			formatAppRoute({ view: 'vault-ai', meetingId: null, tagId: null, threadId: 'vai-abc' }),
+			'/vault-ai/vai-abc',
+		)
+		assert.deepEqual(
+			deriveRouteFromState({
+				...createInitialSessionState(),
+				activeView: 'vault-ai',
+				activeVaultAiThreadId: 'vai-abc',
+			}),
+			{ view: 'vault-ai', meetingId: null, tagId: null, threadId: 'vai-abc' },
+		)
+		assert.deepEqual(
+			deriveRouteFromState({
+				...createInitialSessionState(),
+				activeView: 'vault-ai',
+				activeVaultAiThreadId: null,
+			}),
+			{ view: 'vault-ai', meetingId: null, tagId: null },
+		)
+		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'vault-ai', locale: 'zh' }), [
+			{ label: '工作区' },
+			{ label: '知识库 AI' },
+		])
+		assert.deepEqual(
+			buildAppBreadcrumbs({
+				activeView: 'vault-ai',
+				locale: 'en',
+				activeVaultAiThreadTitle: 'Architecture Audit',
+			}),
+			[
+				{ label: 'Workspace' },
+				{ label: 'Vault AI', href: '/vault-ai' },
+				{ label: 'Architecture Audit', truncate: true },
+			],
+		)
 		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'settings', locale: 'zh' }), [
 			{ label: '系统' },
 			{ label: '设置' },

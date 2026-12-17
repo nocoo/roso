@@ -16,6 +16,7 @@ import type {
 	MeetingUsageSummary,
 	PluginRunRecord,
 	PostMeetingNotes,
+	ReasoningEffort,
 	RecordingMode,
 	RosoProgressState,
 	SearchMatchSource,
@@ -28,6 +29,14 @@ import type {
 	UsageEventInput,
 	UsageEventRecord,
 	UserAnnotation,
+	VaultAiCitation,
+	VaultAiMessage,
+	VaultAiMode,
+	VaultAiScope,
+	VaultAiThreadDetail,
+	VaultAiThreadSummary,
+	VaultAiThreadSyncStatus,
+	VaultAiToolTrace,
 	VaultSearchHit,
 	WorkspaceDocument,
 	WorkspaceTag,
@@ -97,7 +106,7 @@ export interface VaultSqlMetrics {
 	sceneBreakdown: Array<{ scene: MeetingScene; count: number }>
 }
 
-export type SyncEntityType = 'meeting' | 'tag' | 'series' | 'glossary'
+export type SyncEntityType = 'meeting' | 'tag' | 'series' | 'glossary' | 'vault_ai_thread'
 
 export interface SyncEntityRow {
 	entityType: SyncEntityType
@@ -142,6 +151,21 @@ export interface SyncedMeetingBundle {
 	pluginRuns: PluginRunRecord[]
 	rosoProgress?: RosoProgressState
 	blobs: SyncedMeetingBlobRef[]
+}
+
+export interface SyncedVaultAiThreadBundle {
+	schemaVersion: 1
+	thread: {
+		id: string
+		title: string
+		pinned: boolean
+		mode: VaultAiMode
+		reasoningEffort: ReasoningEffort
+		scope: VaultAiScope
+		createdAt: string
+		updatedAt: string
+	}
+	messages: VaultAiMessage[]
 }
 
 export interface VaultSyncMutationEvent {
@@ -2090,7 +2114,8 @@ export class WorkspaceVault {
 						WHEN 'tag' THEN 1
 						WHEN 'series' THEN 2
 						WHEN 'glossary' THEN 3
-						ELSE 4
+						WHEN 'meeting' THEN 4
+						ELSE 5
 					END ASC,
 					updated_at ASC`,
 			)
@@ -2159,6 +2184,13 @@ export class WorkspaceVault {
 			const mtgRows = this.db.prepare('SELECT id FROM meetings').all() as Array<{ id: string }>
 			for (const m of mtgRows) {
 				const r = insert.run('meeting', m.id, nowIso)
+				seeded += Number(r.changes ?? 0)
+			}
+			const threadRows = this.db.prepare('SELECT id FROM vault_ai_threads').all() as Array<{
+				id: string
+			}>
+			for (const th of threadRows) {
+				const r = insert.run('vault_ai_thread', th.id, nowIso)
 				seeded += Number(r.changes ?? 0)
 			}
 		})
@@ -2797,6 +2829,9 @@ export class WorkspaceVault {
 		const seriesCount = Number(
 			(this.db.prepare('SELECT COUNT(*) AS c FROM meeting_series').get() as { c: number }).c ?? 0,
 		)
+		const vaultAiThreadCount = Number(
+			(this.db.prepare('SELECT COUNT(*) AS c FROM vault_ai_threads').get() as { c: number }).c ?? 0,
+		)
 
 		return {
 			counts: {
@@ -2808,12 +2843,529 @@ export class WorkspaceVault {
 				tags: tagCount,
 				series: seriesCount,
 				glossaryTerms: this.getGlossary().length,
+				vaultAiThreads: vaultAiThreadCount,
 				audioBlobs,
 				artifactBlobs,
 				totalBlobBytes,
 			},
 			meetings,
 		}
+	}
+
+	private normalizeVaultAiScope(input?: Partial<VaultAiScope> | null): VaultAiScope {
+		const rawRange = input?.range
+		const range: StatsRange =
+			rawRange === '7d' || rawRange === '30d' || rawRange === '90d' || rawRange === 'all'
+				? rawRange
+				: 'all'
+		const scene =
+			typeof input?.scene === 'string' && input.scene.trim()
+				? (input.scene.trim() as MeetingScene)
+				: null
+		const seriesId =
+			typeof input?.seriesId === 'string' && input.seriesId.trim() ? input.seriesId.trim() : null
+		const tagIds = Array.isArray(input?.tagIds)
+			? [...new Set(input.tagIds.filter((x): x is string => typeof x === 'string' && x.length > 0))]
+			: []
+		const meetingIds = Array.isArray(input?.meetingIds)
+			? [
+					...new Set(
+						input.meetingIds.filter((x): x is string => typeof x === 'string' && x.length > 0),
+					),
+				]
+			: []
+		return { range, scene, seriesId, tagIds, meetingIds }
+	}
+
+	private normalizeVaultAiMode(value: unknown): VaultAiMode {
+		if (value === 'compare' || value === 'actions' || value === 'timeline') return value
+		return 'qa'
+	}
+
+	private normalizeVaultAiEffort(value: unknown): ReasoningEffort {
+		if (value === 'low' || value === 'high') return value
+		return 'medium'
+	}
+
+	private computeVaultAiSyncStatus(
+		cloudVersion: number,
+		dirty: number | null,
+	): VaultAiThreadSyncStatus {
+		if (cloudVersion > 0 && dirty === 0) return 'synced'
+		if (dirty === 1) return 'pending'
+		return 'local'
+	}
+
+	private hydrateVaultAiThreadSummary(row: Record<string, unknown>): VaultAiThreadSummary {
+		let parsedScope: Partial<VaultAiScope> | null = null
+		try {
+			parsedScope = JSON.parse(String(row.scope_json || '{}')) as Partial<VaultAiScope>
+		} catch {
+			parsedScope = null
+		}
+		const cloudVersion = Number(row.sync_cloud_version ?? 0)
+		const dirty =
+			row.sync_dirty === null || row.sync_dirty === undefined ? null : Number(row.sync_dirty)
+		const rawRole = row.last_message_role
+		const lastMessageRole = rawRole === 'user' || rawRole === 'assistant' ? rawRole : null
+		return {
+			id: String(row.id),
+			title: String(row.title),
+			pinned: Number(row.pinned ?? 0) !== 0,
+			mode: this.normalizeVaultAiMode(row.mode),
+			reasoningEffort: this.normalizeVaultAiEffort(row.reasoning_effort),
+			scope: this.normalizeVaultAiScope(parsedScope),
+			messageCount: Number(row.message_count ?? 0),
+			lastMessagePreview: String(row.last_message_preview ?? ''),
+			lastMessageRole,
+			createdAt: String(row.created_at),
+			updatedAt: String(row.updated_at),
+			syncStatus: this.computeVaultAiSyncStatus(cloudVersion, dirty),
+			syncVersion: cloudVersion,
+			syncedAt:
+				cloudVersion > 0 && typeof row.sync_updated_at === 'string' ? row.sync_updated_at : null,
+		}
+	}
+
+	private hydrateVaultAiMessage(row: Record<string, unknown>): VaultAiMessage {
+		let citations: VaultAiCitation[] = []
+		let toolTrace: VaultAiToolTrace[] = []
+		try {
+			const parsed = JSON.parse(String(row.citations_json || '[]'))
+			if (Array.isArray(parsed)) citations = parsed as VaultAiCitation[]
+		} catch {
+			citations = []
+		}
+		try {
+			const parsed = JSON.parse(String(row.tool_trace_json || '[]'))
+			if (Array.isArray(parsed)) toolTrace = parsed as VaultAiToolTrace[]
+		} catch {
+			toolTrace = []
+		}
+		const rawEffort = String(row.reasoning_effort ?? '')
+		const reasoningEffort =
+			rawEffort === 'low' || rawEffort === 'medium' || rawEffort === 'high' ? rawEffort : undefined
+		return {
+			id: String(row.id),
+			threadId: String(row.thread_id),
+			seq: Number(row.seq),
+			role: String(row.role) === 'user' ? 'user' : 'assistant',
+			content: String(row.content ?? ''),
+			mode: this.normalizeVaultAiMode(row.mode),
+			citations,
+			toolTrace,
+			scopeMeetingCount: Number(row.scope_meeting_count ?? 0),
+			model: String(row.model ?? ''),
+			...(reasoningEffort ? { reasoningEffort } : {}),
+			latencyMs: Number(row.latency_ms ?? 0),
+			inputTokens: Number(row.input_tokens ?? 0),
+			outputTokens: Number(row.output_tokens ?? 0),
+			createdAt: String(row.created_at),
+		}
+	}
+
+	listVaultAiThreads(options?: { query?: string; limit?: number }): VaultAiThreadSummary[] {
+		const limit = Math.max(1, Math.min(500, options?.limit ?? 200))
+		const q = options?.query?.trim() ?? ''
+		const rows = (
+			q
+				? this.db
+						.prepare(
+							`SELECT
+								t.id, t.title, t.pinned, t.mode, t.reasoning_effort, t.scope_json,
+								t.message_count, t.last_message_preview, t.last_message_role,
+								t.created_at, t.updated_at,
+								se.cloud_version AS sync_cloud_version,
+								se.dirty AS sync_dirty,
+								se.updated_at AS sync_updated_at
+							 FROM vault_ai_threads t
+							 LEFT JOIN sync_entities se
+							   ON se.entity_type = 'vault_ai_thread' AND se.entity_id = t.id AND se.deleted_at IS NULL
+							 WHERE LOWER(t.title) LIKE LOWER(?)
+								OR LOWER(t.last_message_preview) LIKE LOWER(?)
+								OR EXISTS (
+									SELECT 1 FROM vault_ai_messages m
+									WHERE m.thread_id = t.id AND LOWER(m.content) LIKE LOWER(?)
+								)
+							 ORDER BY t.pinned DESC, t.updated_at DESC
+							 LIMIT ?`,
+						)
+						.all(`%${q}%`, `%${q}%`, `%${q}%`, limit)
+				: this.db
+						.prepare(
+							`SELECT
+								t.id, t.title, t.pinned, t.mode, t.reasoning_effort, t.scope_json,
+								t.message_count, t.last_message_preview, t.last_message_role,
+								t.created_at, t.updated_at,
+								se.cloud_version AS sync_cloud_version,
+								se.dirty AS sync_dirty,
+								se.updated_at AS sync_updated_at
+							 FROM vault_ai_threads t
+							 LEFT JOIN sync_entities se
+							   ON se.entity_type = 'vault_ai_thread' AND se.entity_id = t.id AND se.deleted_at IS NULL
+							 ORDER BY t.pinned DESC, t.updated_at DESC
+							 LIMIT ?`,
+						)
+						.all(limit)
+		) as Array<Record<string, unknown>>
+		return rows.map((r) => this.hydrateVaultAiThreadSummary(r))
+	}
+
+	getVaultAiThread(threadId: string): VaultAiThreadDetail | null {
+		const row = this.db
+			.prepare(
+				`SELECT
+					t.id, t.title, t.pinned, t.mode, t.reasoning_effort, t.scope_json,
+					t.message_count, t.last_message_preview, t.last_message_role,
+					t.created_at, t.updated_at,
+					se.cloud_version AS sync_cloud_version,
+					se.dirty AS sync_dirty,
+					se.updated_at AS sync_updated_at
+				 FROM vault_ai_threads t
+				 LEFT JOIN sync_entities se
+				   ON se.entity_type = 'vault_ai_thread' AND se.entity_id = t.id AND se.deleted_at IS NULL
+				 WHERE t.id = ?`,
+			)
+			.get(threadId) as Record<string, unknown> | undefined
+		if (!row) return null
+		const msgRows = this.db
+			.prepare(
+				`SELECT
+					id, thread_id, seq, role, content, mode, citations_json, tool_trace_json,
+					scope_meeting_count, model, reasoning_effort, latency_ms,
+					input_tokens, output_tokens, created_at
+				 FROM vault_ai_messages
+				 WHERE thread_id = ?
+				 ORDER BY seq ASC, created_at ASC`,
+			)
+			.all(threadId) as Array<Record<string, unknown>>
+		return {
+			...this.hydrateVaultAiThreadSummary(row),
+			messages: msgRows.map((m) => this.hydrateVaultAiMessage(m)),
+		}
+	}
+
+	createVaultAiThread(input?: {
+		id?: string
+		title?: string
+		pinned?: boolean
+		mode?: VaultAiMode
+		reasoningEffort?: ReasoningEffort
+		scope?: Partial<VaultAiScope>
+	}): VaultAiThreadDetail {
+		const id = input?.id?.trim() || `vai-${randomUUID().slice(0, 12)}`
+		const nowIso = new Date().toISOString()
+		const title = (input?.title ?? '').trim().slice(0, 120) || '新知识库对话'
+		const pinned = input?.pinned ? 1 : 0
+		const mode = this.normalizeVaultAiMode(input?.mode)
+		const reasoningEffort = this.normalizeVaultAiEffort(input?.reasoningEffort)
+		const scope = this.normalizeVaultAiScope(input?.scope)
+		this.db
+			.prepare(
+				`INSERT INTO vault_ai_threads (
+					id, title, pinned, mode, reasoning_effort, scope_json,
+					message_count, last_message_preview, last_message_role,
+					created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, 0, '', NULL, ?, ?)`,
+			)
+			.run(id, title, pinned, mode, reasoningEffort, JSON.stringify(scope), nowIso, nowIso)
+		this.markSyncDirty('vault_ai_thread', id, 'upsert')
+		return this.getVaultAiThread(id) as VaultAiThreadDetail
+	}
+
+	updateVaultAiThread(
+		threadId: string,
+		patch: {
+			title?: string
+			pinned?: boolean
+			mode?: VaultAiMode
+			reasoningEffort?: ReasoningEffort
+			scope?: Partial<VaultAiScope>
+		},
+	): VaultAiThreadDetail | null {
+		const existing = this.getVaultAiThread(threadId)
+		if (!existing) return null
+		const nextTitle =
+			patch.title !== undefined
+				? patch.title.trim().slice(0, 120) || existing.title
+				: existing.title
+		const nextPinned = patch.pinned !== undefined ? patch.pinned : existing.pinned
+		const nextMode =
+			patch.mode !== undefined ? this.normalizeVaultAiMode(patch.mode) : existing.mode
+		const nextEffort =
+			patch.reasoningEffort !== undefined
+				? this.normalizeVaultAiEffort(patch.reasoningEffort)
+				: existing.reasoningEffort
+		const nextScope =
+			patch.scope !== undefined
+				? this.normalizeVaultAiScope({ ...existing.scope, ...patch.scope })
+				: existing.scope
+		const nowIso = new Date().toISOString()
+		this.db
+			.prepare(
+				`UPDATE vault_ai_threads
+				 SET title = ?, pinned = ?, mode = ?, reasoning_effort = ?, scope_json = ?, updated_at = ?
+				 WHERE id = ?`,
+			)
+			.run(
+				nextTitle,
+				nextPinned ? 1 : 0,
+				nextMode,
+				nextEffort,
+				JSON.stringify(nextScope),
+				nowIso,
+				threadId,
+			)
+		this.markSyncDirty('vault_ai_thread', threadId, 'upsert')
+		return this.getVaultAiThread(threadId)
+	}
+
+	appendVaultAiMessage(
+		threadId: string,
+		input: {
+			id?: string
+			role: 'user' | 'assistant'
+			content: string
+			mode?: VaultAiMode
+			citations?: VaultAiCitation[]
+			toolTrace?: VaultAiToolTrace[]
+			scopeMeetingCount?: number
+			model?: string
+			reasoningEffort?: ReasoningEffort
+			latencyMs?: number
+			inputTokens?: number
+			outputTokens?: number
+			createdAt?: string
+		},
+	): VaultAiMessage {
+		const existing = this.getVaultAiThread(threadId)
+		if (!existing) {
+			throw new Error(`VAULT_AI_THREAD_NOT_FOUND:${threadId}`)
+		}
+		const id = input.id?.trim() || `vmsg-${randomUUID().slice(0, 12)}`
+		const createdAt = input.createdAt || new Date().toISOString()
+		const seqRow = this.db
+			.prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM vault_ai_messages WHERE thread_id = ?')
+			.get(threadId) as { max_seq: number }
+		const seq = Number(seqRow.max_seq ?? 0) + 1
+		const mode = this.normalizeVaultAiMode(input.mode ?? existing.mode)
+		const citations = Array.isArray(input.citations) ? input.citations : []
+		const toolTrace = Array.isArray(input.toolTrace) ? input.toolTrace : []
+		const preview = input.content.replace(/\s+/g, ' ').trim().slice(0, 140)
+		this.transaction(() => {
+			this.db
+				.prepare(
+					`INSERT INTO vault_ai_messages (
+						id, thread_id, seq, role, content, mode, citations_json, tool_trace_json,
+						scope_meeting_count, model, reasoning_effort, latency_ms,
+						input_tokens, output_tokens, created_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				)
+				.run(
+					id,
+					threadId,
+					seq,
+					input.role,
+					input.content,
+					mode,
+					JSON.stringify(citations),
+					JSON.stringify(toolTrace),
+					Math.max(0, Math.round(input.scopeMeetingCount ?? 0)),
+					input.model ?? '',
+					input.reasoningEffort ?? '',
+					Math.max(0, Math.round(input.latencyMs ?? 0)),
+					Math.max(0, Math.round(input.inputTokens ?? 0)),
+					Math.max(0, Math.round(input.outputTokens ?? 0)),
+					createdAt,
+				)
+			this.db
+				.prepare(
+					`UPDATE vault_ai_threads
+					 SET message_count = (SELECT COUNT(*) FROM vault_ai_messages WHERE thread_id = ?),
+						last_message_preview = ?,
+						last_message_role = ?,
+						updated_at = ?
+					 WHERE id = ?`,
+				)
+				.run(threadId, preview, input.role, createdAt, threadId)
+		})
+		this.markSyncDirty('vault_ai_thread', threadId, 'upsert')
+		return {
+			id,
+			threadId,
+			seq,
+			role: input.role,
+			content: input.content,
+			mode,
+			citations,
+			toolTrace,
+			scopeMeetingCount: Math.max(0, Math.round(input.scopeMeetingCount ?? 0)),
+			model: input.model ?? '',
+			...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+			latencyMs: Math.max(0, Math.round(input.latencyMs ?? 0)),
+			inputTokens: Math.max(0, Math.round(input.inputTokens ?? 0)),
+			outputTokens: Math.max(0, Math.round(input.outputTokens ?? 0)),
+			createdAt,
+		}
+	}
+
+	truncateVaultAiMessagesFrom(threadId: string, fromSeq: number): VaultAiThreadDetail | null {
+		const existing = this.getVaultAiThread(threadId)
+		if (!existing) return null
+		const nowIso = new Date().toISOString()
+		this.transaction(() => {
+			this.db
+				.prepare('DELETE FROM vault_ai_messages WHERE thread_id = ? AND seq >= ?')
+				.run(threadId, fromSeq)
+			const lastRow = this.db
+				.prepare(
+					`SELECT role, content FROM vault_ai_messages
+					 WHERE thread_id = ? ORDER BY seq DESC LIMIT 1`,
+				)
+				.get(threadId) as { role?: string; content?: string } | undefined
+			const preview = lastRow?.content
+				? String(lastRow.content).replace(/\s+/g, ' ').trim().slice(0, 140)
+				: ''
+			const lastRole =
+				lastRow?.role === 'user' || lastRow?.role === 'assistant' ? lastRow.role : null
+			this.db
+				.prepare(
+					`UPDATE vault_ai_threads
+					 SET message_count = (SELECT COUNT(*) FROM vault_ai_messages WHERE thread_id = ?),
+						last_message_preview = ?,
+						last_message_role = ?,
+						updated_at = ?
+					 WHERE id = ?`,
+				)
+				.run(threadId, preview, lastRole, nowIso, threadId)
+		})
+		this.markSyncDirty('vault_ai_thread', threadId, 'upsert')
+		return this.getVaultAiThread(threadId)
+	}
+
+	deleteVaultAiThread(threadId: string): boolean {
+		const existing = this.db
+			.prepare('SELECT id FROM vault_ai_threads WHERE id = ?')
+			.get(threadId) as { id: string } | undefined
+		if (!existing) return false
+		this.db.prepare('DELETE FROM vault_ai_threads WHERE id = ?').run(threadId)
+		this.markSyncDirty('vault_ai_thread', threadId, 'delete', true)
+		return true
+	}
+
+	exportVaultAiThreadBundle(threadId: string): SyncedVaultAiThreadBundle | null {
+		const detail = this.getVaultAiThread(threadId)
+		if (!detail) return null
+		return {
+			schemaVersion: 1,
+			thread: {
+				id: detail.id,
+				title: detail.title,
+				pinned: detail.pinned,
+				mode: detail.mode,
+				reasoningEffort: detail.reasoningEffort,
+				scope: detail.scope,
+				createdAt: detail.createdAt,
+				updatedAt: detail.updatedAt,
+			},
+			messages: detail.messages,
+		}
+	}
+
+	applyRemoteVaultAiThread(
+		bundle: SyncedVaultAiThreadBundle,
+		cloudVersion: number,
+		contentSha256 = '',
+	): VaultAiThreadDetail {
+		const t = bundle.thread
+		const scope = this.normalizeVaultAiScope(t.scope)
+		const mode = this.normalizeVaultAiMode(t.mode)
+		const effort = this.normalizeVaultAiEffort(t.reasoningEffort)
+		const sortedMessages = [...(bundle.messages ?? [])].sort((a, b) =>
+			a.seq !== b.seq ? a.seq - b.seq : a.createdAt.localeCompare(b.createdAt),
+		)
+		const lastMsg = sortedMessages[sortedMessages.length - 1]
+		const preview = lastMsg ? lastMsg.content.replace(/\s+/g, ' ').trim().slice(0, 140) : ''
+		const lastRole = lastMsg ? lastMsg.role : null
+		this.transaction(() => {
+			this.db
+				.prepare(
+					`INSERT INTO vault_ai_threads (
+						id, title, pinned, mode, reasoning_effort, scope_json,
+						message_count, last_message_preview, last_message_role,
+						created_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(id) DO UPDATE SET
+						title = excluded.title,
+						pinned = excluded.pinned,
+						mode = excluded.mode,
+						reasoning_effort = excluded.reasoning_effort,
+						scope_json = excluded.scope_json,
+						message_count = excluded.message_count,
+						last_message_preview = excluded.last_message_preview,
+						last_message_role = excluded.last_message_role,
+						updated_at = excluded.updated_at`,
+				)
+				.run(
+					t.id,
+					t.title.trim().slice(0, 120) || '新知识库对话',
+					t.pinned ? 1 : 0,
+					mode,
+					effort,
+					JSON.stringify(scope),
+					sortedMessages.length,
+					preview,
+					lastRole,
+					t.createdAt,
+					t.updatedAt,
+				)
+			this.db.prepare('DELETE FROM vault_ai_messages WHERE thread_id = ?').run(t.id)
+			const insertMsg = this.db.prepare(
+				`INSERT INTO vault_ai_messages (
+					id, thread_id, seq, role, content, mode, citations_json, tool_trace_json,
+					scope_meeting_count, model, reasoning_effort, latency_ms,
+					input_tokens, output_tokens, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			for (let idx = 0; idx < sortedMessages.length; idx++) {
+				const msg = sortedMessages[idx]
+				if (!msg) continue
+				insertMsg.run(
+					msg.id,
+					t.id,
+					idx + 1,
+					msg.role === 'user' ? 'user' : 'assistant',
+					msg.content,
+					this.normalizeVaultAiMode(msg.mode),
+					JSON.stringify(Array.isArray(msg.citations) ? msg.citations : []),
+					JSON.stringify(Array.isArray(msg.toolTrace) ? msg.toolTrace : []),
+					Math.max(0, Math.round(msg.scopeMeetingCount ?? 0)),
+					msg.model ?? '',
+					msg.reasoningEffort ?? '',
+					Math.max(0, Math.round(msg.latencyMs ?? 0)),
+					Math.max(0, Math.round(msg.inputTokens ?? 0)),
+					Math.max(0, Math.round(msg.outputTokens ?? 0)),
+					msg.createdAt,
+				)
+			}
+		})
+		this.markSyncEntitySynced('vault_ai_thread', t.id, cloudVersion, contentSha256)
+		return this.getVaultAiThread(t.id) as VaultAiThreadDetail
+	}
+
+	applyRemoteDeleteVaultAiThread(
+		threadId: string,
+		cloudVersion: number,
+		deletedAt: string,
+	): boolean {
+		const existing = this.db
+			.prepare('SELECT id FROM vault_ai_threads WHERE id = ?')
+			.get(threadId) as { id: string } | undefined
+		if (existing) {
+			this.db.prepare('DELETE FROM vault_ai_threads WHERE id = ?').run(threadId)
+		}
+		this.markSyncEntitySynced('vault_ai_thread', threadId, cloudVersion, '', deletedAt)
+		return Boolean(existing)
 	}
 
 	recordUsage(input: UsageEventInput): UsageEventRecord | null {

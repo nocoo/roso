@@ -1984,6 +1984,11 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(formatDocumentTitle({ activeView: 'tags', locale: 'en' }), 'Tags — Rosō')
 		assert.equal(formatDocumentTitle({ activeView: 'stats', locale: 'zh' }), '资源统计 — Rosō')
 		assert.equal(formatDocumentTitle({ activeView: 'stats', locale: 'en' }), 'Usage Stats — Rosō')
+		assert.equal(formatDocumentTitle({ activeView: 'vault-ai', locale: 'zh' }), '知识库 AI — Rosō')
+		assert.equal(
+			formatDocumentTitle({ activeView: 'vault-ai', locale: 'en', activeTitle: 'Q4 Audit' }),
+			'Q4 Audit · Vault AI — Rosō',
+		)
 		assert.equal(formatDocumentTitle({ activeView: 'sync', locale: 'zh' }), '云端同步 — Rosō')
 		assert.equal(formatDocumentTitle({ activeView: 'settings', locale: 'en' }), 'Settings — Rosō')
 
@@ -1991,5 +1996,41 @@ describe('sessionState ViewModel reducer', () => {
 		nextState = reduceLiveWsEvent(nextState, { type: 'usage_updated', meetingId: 'mtg-1' })
 		assert.equal(nextState.usageRevision, 1)
 		assert.equal(nextState.lastUsageMeetingId, 'mtg-1')
+
+		const sampleThread = {
+			id: 'vai-1',
+			title: 'Consensus Check',
+			pinned: false,
+			mode: 'qa' as const,
+			reasoningEffort: 'medium' as const,
+			scope: { range: 'all' as const, scene: null, seriesId: null, tagIds: [], meetingIds: [] },
+			messageCount: 1,
+			lastMessagePreview: 'What was decided?',
+			lastMessageRole: 'user' as const,
+			createdAt: '2026-12-16T00:00:00Z',
+			updatedAt: '2026-12-16T00:00:00Z',
+			messages: [],
+		}
+		nextState = { ...nextState, activeVaultAiThreadId: 'vai-1' }
+		nextState = reduceLiveWsEvent(nextState, {
+			type: 'vault_ai_thread_updated',
+			thread: sampleThread,
+		})
+		assert.equal(nextState.vaultAiThreads.length, 1)
+		assert.equal(nextState.activeVaultAiThread?.id, 'vai-1')
+
+		nextState = reduceLiveWsEvent(nextState, {
+			type: 'vault_ai_threads_updated',
+			threads: [{ ...sampleThread, title: 'Renamed Thread' }],
+		})
+		assert.equal(nextState.vaultAiThreads[0]?.title, 'Renamed Thread')
+
+		nextState = reduceLiveWsEvent(nextState, {
+			type: 'vault_ai_thread_deleted',
+			threadId: 'vai-1',
+		})
+		assert.equal(nextState.vaultAiThreads.length, 0)
+		assert.equal(nextState.activeVaultAiThread, null)
+		assert.equal(nextState.activeVaultAiThreadId, null)
 	})
 })

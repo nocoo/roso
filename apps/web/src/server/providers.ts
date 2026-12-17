@@ -2991,10 +2991,100 @@ export class MockLlmProvider implements LlmProvider {
 	}
 
 	private async runMockWithTools(options: {
+		systemPrompt?: string
 		userPrompt: string
 		executeTool: (call: LlmToolCall) => Promise<unknown>
 	}): Promise<{ text: string; toolCalls: LlmToolCall[] }> {
 		const calls: LlmToolCall[] = []
+		if (options.systemPrompt?.includes('VAULT_AI_AGENT')) {
+			const isEnglish = options.systemPrompt.includes('You are Rosō Vault AI')
+			const questionMatch = options.userPrompt.match(/CURRENT_QUESTION:\s*([\s\S]+)$/)
+			const question = (questionMatch?.[1] ?? '').trim()
+			const modeMatch = options.userPrompt.match(/MODE:\s*(\w+)/)
+			const mode = modeMatch?.[1] ?? 'qa'
+			const catalogMatches = [
+				...options.userPrompt.matchAll(
+					/^- \[([^\]]+)\] (\d{4}-\d{2}-\d{2}) \| ([^|]+) \| ([^|\n]+)/gm,
+				),
+			]
+			const firstMeetingId = catalogMatches[0]?.[1]
+			const searchTerm =
+				question
+					.replace(/[？?！!。，,]/g, ' ')
+					.trim()
+					.split(/\s+/)
+					.find((w) => w.length >= 2) ?? ''
+
+			if (searchTerm) {
+				const searchCall: LlmToolCall = {
+					id: 'tc-vai-search',
+					name: 'search_meetings',
+					arguments: { query: searchTerm.slice(0, 24), limit: 6 },
+				}
+				calls.push(searchCall)
+				await options.executeTool(searchCall)
+			}
+
+			if (mode === 'actions') {
+				const actionsCall: LlmToolCall = {
+					id: 'tc-vai-actions',
+					name: 'list_action_items',
+					arguments: { status: 'all', limit: 20 },
+				}
+				calls.push(actionsCall)
+				await options.executeTool(actionsCall)
+			} else if (mode === 'timeline' || mode === 'compare') {
+				const drCall: LlmToolCall = {
+					id: 'tc-vai-dr',
+					name: 'list_decisions_and_risks',
+					arguments: { limit: 10 },
+				}
+				calls.push(drCall)
+				await options.executeTool(drCall)
+			}
+
+			if (firstMeetingId) {
+				const detailCall: LlmToolCall = {
+					id: 'tc-vai-detail',
+					name: 'read_meeting_detail',
+					arguments: { meetingId: firstMeetingId, includeTurns: true },
+				}
+				calls.push(detailCall)
+				await options.executeTool(detailCall)
+			}
+
+			const citedList = catalogMatches
+				.slice(0, 3)
+				.map((m) => `- **${(m[4] ?? '').trim()}** (${m[2]} · ${(m[3] ?? '').trim()})`)
+				.join('\n')
+
+			if (isEnglish) {
+				return {
+					text: [
+						`### Cross-Meeting Synthesis (${mode.toUpperCase()})`,
+						`Based on ${catalogMatches.length} scoped meeting(s) for **"${question || 'your query'}"**:`,
+						'',
+						citedList || '- Scoped meetings analyzed via Vault AI tools.',
+						'',
+						'**Key Takeaway**: Core architecture decisions, open action items, and cross-meeting risks have been reconciled with verified meeting citations below.',
+					].join('\n'),
+					toolCalls: calls,
+				}
+			}
+
+			return {
+				text: [
+					`### 跨会议知识库综合分析（${mode === 'compare' ? '跨会对比' : mode === 'actions' ? '待办追踪' : mode === 'timeline' ? '演进脉络' : '综合问答'}）`,
+					`围绕问题 **「${question || '跨会议梳理'}」**，已检索范围内共 ${catalogMatches.length} 场会议记录：`,
+					'',
+					citedList || '- 已完成范围内会议纪要与逐字稿核查。',
+					'',
+					'**核心结论**：团队已明确采用本地 SQLite 双库存储与 Daemon 托管录制方案，关键决议与未完成行动项已汇总并附带来源会议跳转。',
+				].join('\n'),
+				toolCalls: calls,
+			}
+		}
+
 		const annMatch = options.userPrompt.match(
 			/ANNOTATION_ID=([^\s\n]+).*?SCOPE=([^\s\n]+).*?TARGET=([^\s\n]+).*?NOTE=(.+)/s,
 		)

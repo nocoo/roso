@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { PluginRunRecord, TranscriptTurn, UserAnnotation } from '../shared/types.ts'
 
-export const VAULT_SCHEMA_VERSION = 5
+export const VAULT_SCHEMA_VERSION = 6
 
 export function configureSqlitePragmas(db: DatabaseSync): void {
 	db.exec(`
@@ -160,6 +160,47 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 	`)
 	createVaultSyncTables(db)
 	createVaultUsageTables(db)
+	createVaultAiTables(db)
+}
+
+export function createVaultAiTables(db: DatabaseSync): void {
+	db.exec(`
+		CREATE TABLE IF NOT EXISTS vault_ai_threads (
+			id TEXT PRIMARY KEY,
+			title TEXT NOT NULL,
+			pinned INTEGER NOT NULL DEFAULT 0,
+			mode TEXT NOT NULL DEFAULT 'qa',
+			reasoning_effort TEXT NOT NULL DEFAULT 'medium',
+			scope_json TEXT NOT NULL DEFAULT '{}',
+			message_count INTEGER NOT NULL DEFAULT 0,
+			last_message_preview TEXT NOT NULL DEFAULT '',
+			last_message_role TEXT,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_vault_ai_threads_updated
+			ON vault_ai_threads (pinned DESC, updated_at DESC);
+
+		CREATE TABLE IF NOT EXISTS vault_ai_messages (
+			id TEXT PRIMARY KEY,
+			thread_id TEXT NOT NULL REFERENCES vault_ai_threads(id) ON DELETE CASCADE,
+			seq INTEGER NOT NULL,
+			role TEXT NOT NULL,
+			content TEXT NOT NULL,
+			mode TEXT NOT NULL DEFAULT 'qa',
+			citations_json TEXT NOT NULL DEFAULT '[]',
+			tool_trace_json TEXT NOT NULL DEFAULT '[]',
+			scope_meeting_count INTEGER NOT NULL DEFAULT 0,
+			model TEXT NOT NULL DEFAULT '',
+			reasoning_effort TEXT NOT NULL DEFAULT '',
+			latency_ms INTEGER NOT NULL DEFAULT 0,
+			input_tokens INTEGER NOT NULL DEFAULT 0,
+			output_tokens INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL
+		);
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_ai_messages_thread_seq
+			ON vault_ai_messages (thread_id, seq);
+	`)
 }
 
 export function createVaultUsageTables(db: DatabaseSync): void {
@@ -552,6 +593,7 @@ export function initializeVaultDatabase(db: DatabaseSync): void {
 	if (version >= 2 && version < VAULT_SCHEMA_VERSION) {
 		createVaultSyncTables(db)
 		createVaultUsageTables(db)
+		createVaultAiTables(db)
 		ensureMeetingsSourceDeviceColumns(db)
 		db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
 		return

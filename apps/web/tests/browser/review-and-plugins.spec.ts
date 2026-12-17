@@ -209,13 +209,13 @@ test.describe('Post-meeting Review, audio replay, notes refinement, and single-m
 			timeout: 10_000,
 		})
 
-		// Return to Meetings library and verify Vault KPI strip + Cross-Meeting Vault AI
+		// Return to Meetings library and verify Vault KPI strip + navigation to standalone Vault AI page
 		await page.getByRole('button', { name: '会议库', exact: true }).click()
 		await expect(page.getByTestId('vault-kpi-strip')).toBeVisible()
-		await page.getByTestId('vault-ai-toggle').click()
-		await expect(page.getByTestId('vault-ai-panel')).toBeVisible()
-		await page.getByRole('textbox', { name: '向知识库提问' }).fill('最近达成了什么共识？')
-		await page.getByRole('button', { name: '提问', exact: true }).click()
+		await page.getByTestId('meetings-open-vault-ai').click()
+		await expect(page.getByTestId('vault-ai-view')).toBeVisible()
+		await page.getByTestId('vault-ai-composer').fill('最近达成了什么共识？')
+		await page.getByTestId('vault-ai-send-btn').click()
 		await expect(page.getByTestId('vault-ai-answer')).toBeVisible({ timeout: 10_000 })
 	})
 })

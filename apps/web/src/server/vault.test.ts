@@ -1026,4 +1026,98 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			vault.close()
 		}
 	})
+
+	it('persists, searches, truncates, exports, and applies remote sync for Vault AI threads (schema v6)', () => {
+		const root = mkdtempSync(join(tmpdir(), 'roso-vault-ai-crud-'))
+		tempDirs.push(root)
+		const vault = new WorkspaceVault(root)
+		try {
+			const created = vault.createVaultAiThread({
+				title: '架构决策追踪',
+				mode: 'compare',
+				reasoningEffort: 'high',
+				scope: { range: '30d', scene: '技术评审', tagIds: ['tag-a'], meetingIds: ['mtg-1'] },
+			})
+			assert.equal(created.title, '架构决策追踪')
+			assert.equal(created.mode, 'compare')
+			assert.equal(created.reasoningEffort, 'high')
+			assert.equal(created.syncStatus, 'pending')
+
+			const uMsg = vault.appendVaultAiMessage(created.id, {
+				role: 'user',
+				content: '对比 SQLite 和 Postgres 方案',
+				mode: 'compare',
+				scopeMeetingCount: 2,
+			})
+			const aMsg = vault.appendVaultAiMessage(created.id, {
+				role: 'assistant',
+				content: 'SQLite 本地优先零运维，已达成一致。',
+				mode: 'compare',
+				citations: [
+					{
+						meetingId: 'mtg-1',
+						title: '存储评审',
+						scene: '技术评审',
+						createdAt: '2026-12-15T10:00:00Z',
+						turnAt: '05:10',
+						turnStartSec: 310,
+					},
+				],
+				toolTrace: [{ name: 'search_meetings', summary: '检索命中 1 场' }],
+				scopeMeetingCount: 2,
+				model: 'workflow',
+				reasoningEffort: 'high',
+				latencyMs: 920,
+				inputTokens: 400,
+				outputTokens: 180,
+			})
+			assert.equal(uMsg.seq, 1)
+			assert.equal(aMsg.seq, 2)
+
+			const fetched = vault.getVaultAiThread(created.id)
+			assert.ok(fetched)
+			assert.equal(fetched.messageCount, 2)
+			assert.equal(fetched.messages.length, 2)
+			assert.equal(fetched.messages[1]?.citations[0]?.turnStartSec, 310)
+			assert.equal(fetched.messages[1]?.toolTrace.length, 1)
+
+			// Search by message content
+			assert.equal(vault.listVaultAiThreads({ query: '零运维' }).length, 1)
+			assert.equal(vault.listVaultAiThreads({ query: 'nonexistent-xyz' }).length, 0)
+
+			// Pin & update
+			const pinned = vault.updateVaultAiThread(created.id, { pinned: true, title: '置顶架构追踪' })
+			assert.equal(pinned?.pinned, true)
+			assert.equal(pinned?.title, '置顶架构追踪')
+			assert.equal(vault.updateVaultAiThread('missing-id', { pinned: true }), null)
+
+			// Truncate from assistant seq (for regenerate)
+			const truncated = vault.truncateVaultAiMessagesFrom(created.id, 2)
+			assert.equal(truncated?.messageCount, 1)
+			assert.equal(truncated?.lastMessageRole, 'user')
+			assert.equal(vault.truncateVaultAiMessagesFrom('missing-id', 1), null)
+
+			// Export & apply remote bundle
+			const bundle = vault.exportVaultAiThreadBundle(created.id)
+			assert.ok(bundle)
+			assert.equal(vault.exportVaultAiThreadBundle('missing-id'), null)
+			const applied = vault.applyRemoteVaultAiThread(bundle, 3, 'b'.repeat(64))
+			assert.equal(applied.syncStatus, 'synced')
+			assert.equal(applied.syncVersion, 3)
+
+			// Inventory count reflects active threads
+			assert.equal(vault.listLocalSyncInventory().counts.vaultAiThreads, 1)
+
+			// Delete & remote delete
+			assert.equal(vault.deleteVaultAiThread(created.id), true)
+			assert.equal(vault.deleteVaultAiThread(created.id), false)
+			assert.equal(vault.getVaultAiThread(created.id), null)
+			assert.equal(
+				vault.applyRemoteDeleteVaultAiThread(created.id, 4, new Date().toISOString()),
+				false,
+			)
+		} finally {
+			vault.close()
+		}
+	})
 })

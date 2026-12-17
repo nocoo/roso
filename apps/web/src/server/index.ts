@@ -140,6 +140,47 @@ const PluginRunInputSchema = z.object({
 	inputs: z.record(z.string(), z.unknown()).optional(),
 })
 
+const VaultAiScopePatchSchema = z.object({
+	range: z.enum(['7d', '30d', '90d', 'all']).optional(),
+	scene: z
+		.enum(MEETING_SCENES as unknown as [MeetingScene, ...MeetingScene[]])
+		.nullable()
+		.optional(),
+	seriesId: z.string().max(120).nullable().optional(),
+	tagIds: z.array(z.string().max(120)).optional(),
+	meetingIds: z.array(z.string().max(120)).optional(),
+})
+
+const CreateVaultAiThreadSchema = z.object({
+	title: z.string().max(120).optional(),
+	pinned: z.boolean().optional(),
+	mode: z.enum(['qa', 'compare', 'actions', 'timeline']).optional(),
+	reasoningEffort: z.enum(['low', 'medium', 'high']).optional(),
+	scope: VaultAiScopePatchSchema.optional(),
+})
+
+const UpdateVaultAiThreadSchema = z.object({
+	title: z.string().trim().min(1).max(120).optional(),
+	pinned: z.boolean().optional(),
+	mode: z.enum(['qa', 'compare', 'actions', 'timeline']).optional(),
+	reasoningEffort: z.enum(['low', 'medium', 'high']).optional(),
+	scope: VaultAiScopePatchSchema.optional(),
+})
+
+const SendVaultAiMessageSchema = z.object({
+	question: z.string().trim().min(1).max(8000),
+	mode: z.enum(['qa', 'compare', 'actions', 'timeline']).optional(),
+	reasoningEffort: z.enum(['low', 'medium', 'high']).optional(),
+	scope: VaultAiScopePatchSchema.optional(),
+})
+
+const RegenerateVaultAiMessageSchema = z.object({
+	messageId: z.string().max(120).optional(),
+	mode: z.enum(['qa', 'compare', 'actions', 'timeline']).optional(),
+	reasoningEffort: z.enum(['low', 'medium', 'high']).optional(),
+	scope: VaultAiScopePatchSchema.optional(),
+})
+
 const IngestPcmSchema = z.object({
 	track: z.enum(['mic', 'remote']),
 	pcmBase64: z.string().min(1),
@@ -1302,19 +1343,91 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				return
 			}
 
-			if (method === 'POST' && path === '/api/meetings/copilot') {
-				const body = (await readJsonBody(req)) as { question?: unknown; meetingIds?: unknown }
-				const question = typeof body.question === 'string' ? body.question.trim() : ''
-				if (!question) {
-					sendJson(res, 400, { error: 'EMPTY_QUESTION' })
+			if (method === 'GET' && path === '/api/vault-ai/threads') {
+				const q = url.searchParams.get('q')?.trim() || undefined
+				sendJson(res, 200, { threads: orchestrator.listVaultAiThreads(q) })
+				return
+			}
+
+			if (method === 'POST' && path === '/api/vault-ai/threads') {
+				const parsed = CreateVaultAiThreadSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_VAULT_AI_THREAD', issues: parsed.error.issues })
 					return
 				}
-				const meetingIds = Array.isArray(body.meetingIds)
-					? body.meetingIds.filter((x): x is string => typeof x === 'string' && x.length > 0)
-					: undefined
-				const result = await orchestrator.askVaultCopilot(question, meetingIds)
+				const thread = orchestrator.createVaultAiThread(parsed.data)
+				sendJson(res, 201, { thread })
+				return
+			}
+
+			const vaultAiMessagesMatch = path.match(/^\/api\/vault-ai\/threads\/([^/]+)\/messages$/)
+			if (method === 'POST' && vaultAiMessagesMatch?.[1]) {
+				const threadId = decodeURIComponent(vaultAiMessagesMatch[1])
+				const parsed = SendVaultAiMessageSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_VAULT_AI_MESSAGE', issues: parsed.error.issues })
+					return
+				}
+				const result = await orchestrator.sendVaultAiMessage({
+					threadId,
+					...parsed.data,
+				})
 				sendJson(res, 200, result)
 				return
+			}
+
+			const vaultAiRegenMatch = path.match(/^\/api\/vault-ai\/threads\/([^/]+)\/regenerate$/)
+			if (method === 'POST' && vaultAiRegenMatch?.[1]) {
+				const threadId = decodeURIComponent(vaultAiRegenMatch[1])
+				const parsed = RegenerateVaultAiMessageSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_VAULT_AI_REGENERATE', issues: parsed.error.issues })
+					return
+				}
+				if (!orchestrator.getVaultAiThread(threadId)) {
+					sendJson(res, 404, { error: 'VAULT_AI_THREAD_NOT_FOUND' })
+					return
+				}
+				const result = await orchestrator.regenerateVaultAiMessage(threadId, parsed.data)
+				sendJson(res, 200, result)
+				return
+			}
+
+			const vaultAiThreadMatch = path.match(/^\/api\/vault-ai\/threads\/([^/]+)$/)
+			if (vaultAiThreadMatch?.[1]) {
+				const threadId = decodeURIComponent(vaultAiThreadMatch[1])
+				if (method === 'GET') {
+					const thread = orchestrator.getVaultAiThread(threadId)
+					if (!thread) {
+						sendJson(res, 404, { error: 'VAULT_AI_THREAD_NOT_FOUND' })
+						return
+					}
+					sendJson(res, 200, { thread })
+					return
+				}
+				if (method === 'PATCH') {
+					const parsed = UpdateVaultAiThreadSchema.safeParse(await readJsonBody(req))
+					if (!parsed.success) {
+						sendJson(res, 400, { error: 'INVALID_VAULT_AI_PATCH', issues: parsed.error.issues })
+						return
+					}
+					const thread = orchestrator.updateVaultAiThread(threadId, parsed.data)
+					if (!thread) {
+						sendJson(res, 404, { error: 'VAULT_AI_THREAD_NOT_FOUND' })
+						return
+					}
+					sendJson(res, 200, { thread })
+					return
+				}
+				if (method === 'DELETE') {
+					const ok = orchestrator.deleteVaultAiThread(threadId)
+					if (!ok) {
+						sendJson(res, 404, { error: 'VAULT_AI_THREAD_NOT_FOUND' })
+						return
+					}
+					sendJson(res, 200, { ok: true })
+					return
+				}
 			}
 
 			const regenMatch = path.match(/^\/api\/meetings\/([^/]+)\/regenerate-notes$/)

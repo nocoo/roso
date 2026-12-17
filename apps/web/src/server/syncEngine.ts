@@ -24,7 +24,7 @@ import type {
 	WorkspaceTag,
 } from '../shared/types.ts'
 import type { AppSettingsStore } from './appSettings.ts'
-import type { SyncedMeetingBundle, WorkspaceVault } from './vault.ts'
+import type { SyncedMeetingBundle, SyncedVaultAiThreadBundle, WorkspaceVault } from './vault.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -87,7 +87,7 @@ interface PendingLogin {
 
 interface RemoteSyncEvent {
 	seq: number
-	entityType: 'meeting' | 'tag' | 'series' | 'glossary'
+	entityType: 'meeting' | 'tag' | 'series' | 'glossary' | 'vault_ai_thread'
 	entityId: string
 	op: 'upsert' | 'delete'
 	version: number
@@ -864,6 +864,34 @@ export class CloudSyncEngine {
 		}
 	}
 
+	private mergeVaultAiThreadConflict(
+		local: SyncedVaultAiThreadBundle,
+		remote: SyncedVaultAiThreadBundle,
+	): SyncedVaultAiThreadBundle {
+		const preferRemote = remote.thread.updatedAt >= local.thread.updatedAt
+		const base = preferRemote ? remote.thread : local.thread
+		const msgById = new Map(remote.messages.map((m) => [m.id, m]))
+		for (const msg of local.messages) {
+			if (!msgById.has(msg.id)) {
+				msgById.set(msg.id, msg)
+			}
+		}
+		const mergedMessages = [...msgById.values()]
+			.sort((a, b) =>
+				a.createdAt !== b.createdAt ? a.createdAt.localeCompare(b.createdAt) : a.seq - b.seq,
+			)
+			.map((m, idx) => ({ ...m, seq: idx + 1 }))
+		return {
+			schemaVersion: 1,
+			thread: {
+				...base,
+				pinned: remote.thread.pinned || local.thread.pinned,
+				updatedAt: new Date().toISOString(),
+			},
+			messages: mergedMessages,
+		}
+	}
+
 	private async pullChanges(): Promise<number> {
 		const vault = this.getVault()
 		let cursor = Number.parseInt(vault.getSyncMeta('cursor') ?? '0', 10) || 0
@@ -871,6 +899,7 @@ export class CloudSyncEngine {
 		let tagsChanged = false
 		let seriesChanged = false
 		let glossaryChanged = false
+		let vaultAiThreadsChanged = false
 
 		while (true) {
 			const res = await this.fetchAuthed(`/v1/sync/changes?cursor=${cursor}&limit=200`)
@@ -981,6 +1010,43 @@ export class CloudSyncEngine {
 						})
 						appliedCount += 1
 					}
+				} else if (ev.entityType === 'vault_ai_thread') {
+					if (ev.op === 'delete') {
+						const removed = vault.applyRemoteDeleteVaultAiThread(
+							ev.entityId,
+							ev.version,
+							String(ev.payload.deletedAt ?? ev.createdAt),
+						)
+						if (removed) {
+							this.broadcast({ type: 'vault_ai_thread_deleted', threadId: ev.entityId })
+						}
+						vaultAiThreadsChanged = true
+						appliedCount += 1
+					} else {
+						const sha = String(ev.payload.contentSha256 ?? '')
+						const remoteBundle = ev.payload.record as SyncedVaultAiThreadBundle | undefined
+						if (!remoteBundle?.thread) continue
+						if (localSync?.dirty && !localSync.deletedAt) {
+							const localBundle = vault.exportVaultAiThreadBundle(ev.entityId)
+							if (localBundle) {
+								const merged = this.mergeVaultAiThreadConflict(localBundle, remoteBundle)
+								vault.applyRemoteVaultAiThread(merged, ev.version, sha)
+								const updated = vault.updateVaultAiThread(ev.entityId, {
+									title: merged.thread.title,
+								})
+								if (updated) {
+									this.broadcast({ type: 'vault_ai_thread_updated', thread: updated })
+								}
+								vaultAiThreadsChanged = true
+								appliedCount += 1
+								continue
+							}
+						}
+						const hydrated = vault.applyRemoteVaultAiThread(remoteBundle, ev.version, sha)
+						this.broadcast({ type: 'vault_ai_thread_updated', thread: hydrated })
+						vaultAiThreadsChanged = true
+						appliedCount += 1
+					}
 				}
 			}
 
@@ -998,6 +1064,9 @@ export class CloudSyncEngine {
 		if (glossaryChanged) {
 			this.broadcast({ type: 'glossary_updated', terms: vault.getGlossary() })
 		}
+		if (vaultAiThreadsChanged) {
+			this.broadcast({ type: 'vault_ai_threads_updated', threads: vault.listVaultAiThreads() })
+		}
 
 		return appliedCount
 	}
@@ -1014,6 +1083,7 @@ export class CloudSyncEngine {
 
 		const mutations: Array<Record<string, unknown>> = []
 		const meetingShaById = new Map<string, string>()
+		const vaultAiShaById = new Map<string, string>()
 
 		for (const row of dirtyRows) {
 			if (row.entityType === 'tag') {
@@ -1123,6 +1193,28 @@ export class CloudSyncEngine {
 						sourceDeviceName,
 					},
 				})
+			} else if (row.entityType === 'vault_ai_thread') {
+				if (row.deletedAt) {
+					mutations.push({
+						entityType: 'vault_ai_thread',
+						entityId: row.entityId,
+						op: 'delete',
+						baseVersion: row.cloudVersion,
+					})
+					continue
+				}
+				const bundle = vault.exportVaultAiThreadBundle(row.entityId)
+				if (!bundle) continue
+				const sha256 = sha256HexBuf(JSON.stringify(bundle))
+				vaultAiShaById.set(row.entityId, sha256)
+				mutations.push({
+					entityType: 'vault_ai_thread',
+					entityId: row.entityId,
+					op: 'upsert',
+					baseVersion: row.cloudVersion,
+					contentSha256: sha256,
+					record: bundle,
+				})
 			}
 		}
 
@@ -1137,7 +1229,7 @@ export class CloudSyncEngine {
 
 		const result = (await res.json()) as {
 			applied: Array<{
-				entityType: 'meeting' | 'tag' | 'series' | 'glossary'
+				entityType: 'meeting' | 'tag' | 'series' | 'glossary' | 'vault_ai_thread'
 				entityId: string
 				op?: string
 				version: number
@@ -1155,6 +1247,7 @@ export class CloudSyncEngine {
 
 		let tagsChanged = false
 		let seriesChanged = false
+		let vaultAiThreadsChanged = false
 		for (const item of result.applied) {
 			if (
 				item.entityType === 'tag' &&
@@ -1198,7 +1291,12 @@ export class CloudSyncEngine {
 					vault.markSyncEntitySynced('glossary', 'default', item.version)
 				}
 			} else {
-				const sha = item.entityType === 'meeting' ? (meetingShaById.get(item.entityId) ?? '') : ''
+				const sha =
+					item.entityType === 'meeting'
+						? (meetingShaById.get(item.entityId) ?? '')
+						: item.entityType === 'vault_ai_thread'
+							? (vaultAiShaById.get(item.entityId) ?? '')
+							: ''
 				vault.markSyncEntitySynced(
 					item.entityType,
 					item.entityId,
@@ -1206,6 +1304,15 @@ export class CloudSyncEngine {
 					sha,
 					item.op === 'delete' ? new Date().toISOString() : null,
 				)
+				if (item.entityType === 'vault_ai_thread') {
+					vaultAiThreadsChanged = true
+					if (item.op !== 'delete') {
+						const refreshed = vault.getVaultAiThread(item.entityId)
+						if (refreshed) {
+							this.broadcast({ type: 'vault_ai_thread_updated', thread: refreshed })
+						}
+					}
+				}
 				if (item.entityType === 'meeting' && item.op !== 'delete') {
 					const refreshed = vault.getMeeting(item.entityId)
 					if (refreshed) {
@@ -1230,6 +1337,9 @@ export class CloudSyncEngine {
 		}
 		if (seriesChanged) {
 			this.broadcast({ type: 'series_updated', series: vault.listSeries() })
+		}
+		if (vaultAiThreadsChanged) {
+			this.broadcast({ type: 'vault_ai_threads_updated', threads: vault.listVaultAiThreads() })
 		}
 
 		return result.conflicts.length > 0

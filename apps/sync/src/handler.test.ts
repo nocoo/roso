@@ -28,6 +28,7 @@ import type {
 const MIGRATION_SQL = [
 	readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'),
 	readFileSync(new URL('../migrations/0002_source_device.sql', import.meta.url), 'utf8'),
+	readFileSync(new URL('../migrations/0003_vault_ai_threads.sql', import.meta.url), 'utf8'),
 ].join('\n')
 
 function createMockD1(): { d1: D1DatabaseLike; db: DatabaseSync } {
@@ -849,6 +850,167 @@ describe('roso-sync Worker HTTP end-to-end', () => {
 			).json()) as { counts: { meetings: number; blobs: number } }
 			assert.equal(afterDelOverview.counts.meetings, 0)
 			assert.equal(afterDelOverview.counts.blobs, 0)
+
+			// 9. Vault AI thread push, dedupe, conflict, overview count, and soft-delete tombstone
+			const threadRecord = {
+				schemaVersion: 1 as const,
+				thread: {
+					id: 'vai-thread-1',
+					title: 'Weekly Synthesis',
+					pinned: true,
+					mode: 'qa',
+					reasoningEffort: 'medium',
+					scope: { range: 'all', scene: null, seriesId: null, tagIds: [], meetingIds: [] },
+					createdAt: '2026-12-16T00:00:00Z',
+					updatedAt: '2026-12-16T00:01:00Z',
+				},
+				messages: [
+					{
+						id: 'vm-1',
+						role: 'user',
+						content: 'Key takeaways?',
+						seq: 1,
+						createdAt: '2026-12-16T00:00:30Z',
+					},
+				],
+			}
+			const threadSha = await sha256Hex(JSON.stringify(threadRecord))
+			const pushThreadRes = await handleSyncRequest(
+				new Request('https://roso-sync.worker.hexly.ai/v1/sync/push', {
+					method: 'POST',
+					headers: authHeaders,
+					body: JSON.stringify({
+						mutations: [
+							{
+								entityType: 'vault_ai_thread',
+								entityId: 'vai-thread-1',
+								op: 'upsert',
+								baseVersion: 0,
+								contentSha256: threadSha,
+								record: threadRecord,
+							},
+						],
+					}),
+				}),
+				env,
+			)
+			assert.equal(pushThreadRes.status, 200)
+			const pushThreadJson = (await pushThreadRes.json()) as {
+				applied: Array<{ entityType: string; version: number }>
+				conflicts: unknown[]
+			}
+			assert.equal(pushThreadJson.applied[0]?.entityType, 'vault_ai_thread')
+			assert.equal(pushThreadJson.applied[0]?.version, 1)
+
+			// Same sha dedupes cleanly even with stale baseVersion
+			const dedupeRes = await handleSyncRequest(
+				new Request('https://roso-sync.worker.hexly.ai/v1/sync/push', {
+					method: 'POST',
+					headers: authHeaders,
+					body: JSON.stringify({
+						mutations: [
+							{
+								entityType: 'vault_ai_thread',
+								entityId: 'vai-thread-1',
+								op: 'upsert',
+								baseVersion: 0,
+								contentSha256: threadSha,
+								record: threadRecord,
+							},
+						],
+					}),
+				}),
+				env,
+			)
+			const dedupeJson = (await dedupeRes.json()) as {
+				applied: Array<{ version: number }>
+				conflicts: unknown[]
+			}
+			assert.equal(dedupeJson.applied[0]?.version, 1)
+			assert.equal(dedupeJson.conflicts.length, 0)
+
+			// Stale baseVersion with different sha returns VERSION_CONFLICT
+			const threadConflictRes = await handleSyncRequest(
+				new Request('https://roso-sync.worker.hexly.ai/v1/sync/push', {
+					method: 'POST',
+					headers: authHeaders,
+					body: JSON.stringify({
+						mutations: [
+							{
+								entityType: 'vault_ai_thread',
+								entityId: 'vai-thread-1',
+								op: 'upsert',
+								baseVersion: 0,
+								contentSha256: 'c'.repeat(64),
+								record: threadRecord,
+							},
+						],
+					}),
+				}),
+				env,
+			)
+			const threadConflictJson = (await threadConflictRes.json()) as {
+				conflicts: Array<{ reason: string }>
+			}
+			assert.equal(threadConflictJson.conflicts[0]?.reason, 'VERSION_CONFLICT')
+
+			// Invalid payload rejected gracefully as conflict
+			const invalidRes = await handleSyncRequest(
+				new Request('https://roso-sync.worker.hexly.ai/v1/sync/push', {
+					method: 'POST',
+					headers: authHeaders,
+					body: JSON.stringify({
+						mutations: [
+							{
+								entityType: 'vault_ai_thread',
+								entityId: 'vai-thread-2',
+								op: 'upsert',
+								contentSha256: 'bad-sha',
+							},
+						],
+					}),
+				}),
+				env,
+			)
+			const invalidJson = (await invalidRes.json()) as {
+				conflicts: Array<{ reason: string }>
+			}
+			assert.equal(invalidJson.conflicts[0]?.reason, 'INVALID_VAULT_AI_THREAD')
+
+			// Overview reports vaultAiThreads = 1
+			const withThreadOv = (await (
+				await handleSyncRequest(
+					new Request('https://roso-sync.worker.hexly.ai/v1/sync/overview', {
+						headers: { Authorization: `Bearer ${token}` },
+					}),
+					env,
+				)
+			).json()) as { counts: { vaultAiThreads: number } }
+			assert.equal(withThreadOv.counts.vaultAiThreads, 1)
+
+			// Delete thread + idempotent second delete
+			const delThreadRes = await handleSyncRequest(
+				new Request('https://roso-sync.worker.hexly.ai/v1/sync/push', {
+					method: 'POST',
+					headers: authHeaders,
+					body: JSON.stringify({
+						mutations: [{ entityType: 'vault_ai_thread', entityId: 'vai-thread-1', op: 'delete' }],
+					}),
+				}),
+				env,
+			)
+			assert.equal(delThreadRes.status, 200)
+			const delAgainRes = await handleSyncRequest(
+				new Request('https://roso-sync.worker.hexly.ai/v1/sync/push', {
+					method: 'POST',
+					headers: authHeaders,
+					body: JSON.stringify({
+						mutations: [{ entityType: 'vault_ai_thread', entityId: 'vai-thread-1', op: 'delete' }],
+					}),
+				}),
+				env,
+			)
+			assert.equal(delAgainRes.status, 200)
 		} finally {
 			close()
 		}

@@ -142,6 +142,21 @@ export interface SyncMeetingMeta {
 	blobs?: SyncMeetingBlobRef[]
 }
 
+export interface SyncVaultAiThreadBundle {
+	schemaVersion: 1
+	thread: {
+		id: string
+		title: string
+		pinned: boolean
+		mode: string
+		reasoningEffort: string
+		scope: Record<string, unknown>
+		createdAt: string
+		updatedAt: string
+	}
+	messages: Array<Record<string, unknown>>
+}
+
 export type SyncPushMutation =
 	| {
 			entityType: 'tag'
@@ -181,4 +196,12 @@ export type SyncPushMutation =
 			bundleKey?: string
 			contentSha256?: string
 			meta?: SyncMeetingMeta
+	  }
+	| {
+			entityType: 'vault_ai_thread'
+			entityId: string
+			op: 'upsert' | 'delete'
+			baseVersion?: number
+			contentSha256?: string
+			record?: SyncVaultAiThreadBundle
 	  }

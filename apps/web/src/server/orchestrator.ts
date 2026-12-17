@@ -39,6 +39,11 @@ import type {
 	UpdateMeetingLiveTranslateInput,
 	UsageEventInput,
 	UserAnnotation,
+	VaultAiMessage,
+	VaultAiMode,
+	VaultAiScope,
+	VaultAiThreadDetail,
+	VaultAiThreadSummary,
 	WorkspaceBlock,
 	WorkspaceDocument,
 	WorkspaceEntity,
@@ -79,6 +84,11 @@ import {
 } from './providers.ts'
 import type { LlmTokenUsage } from './usageStats.ts'
 import type { WorkspaceVault } from './vault.ts'
+import {
+	deriveVaultAiThreadTitle,
+	filterMeetingsByVaultAiScope,
+	runVaultAiTurn,
+} from './vaultAi.ts'
 import { computePcmRmsLevel, IncrementalWavWriter, readWavDurationMs } from './wavWriter.ts'
 
 export const WORKSPACE_SYSTEM_PROMPT = [
@@ -5410,130 +5420,320 @@ export class MeetingOrchestrator {
 		return updated
 	}
 
-	async askVaultCopilot(
-		question: string,
-		meetingIds?: string[],
-	): Promise<{
-		answer: string
-		citedMeetings: Array<{ id: string; title: string; createdAt: string }>
+	listVaultAiThreads(query?: string): VaultAiThreadSummary[] {
+		return this.vault.listVaultAiThreads({ query })
+	}
+
+	getVaultAiThread(threadId: string): VaultAiThreadDetail | null {
+		return this.vault.getVaultAiThread(threadId)
+	}
+
+	createVaultAiThread(input?: {
+		title?: string
+		pinned?: boolean
+		mode?: VaultAiMode
+		reasoningEffort?: ReasoningEffort
+		scope?: Partial<VaultAiScope>
+	}): VaultAiThreadDetail {
+		const locale = this.getLocale()
+		const defaultTitle = locale === 'en' ? 'New Vault AI Chat' : '新知识库对话'
+		const thread = this.vault.createVaultAiThread({
+			...input,
+			title: input?.title?.trim() || defaultTitle,
+		})
+		this.emit({ type: 'vault_ai_thread_updated', thread })
+		this.emit({ type: 'vault_ai_threads_updated', threads: this.vault.listVaultAiThreads() })
+		return thread
+	}
+
+	updateVaultAiThread(
+		threadId: string,
+		patch: {
+			title?: string
+			pinned?: boolean
+			mode?: VaultAiMode
+			reasoningEffort?: ReasoningEffort
+			scope?: Partial<VaultAiScope>
+		},
+	): VaultAiThreadDetail | null {
+		const updated = this.vault.updateVaultAiThread(threadId, patch)
+		if (!updated) return null
+		this.emit({ type: 'vault_ai_thread_updated', thread: updated })
+		this.emit({ type: 'vault_ai_threads_updated', threads: this.vault.listVaultAiThreads() })
+		return updated
+	}
+
+	deleteVaultAiThread(threadId: string): boolean {
+		const ok = this.vault.deleteVaultAiThread(threadId)
+		if (!ok) return false
+		this.emit({ type: 'vault_ai_thread_deleted', threadId })
+		this.emit({ type: 'vault_ai_threads_updated', threads: this.vault.listVaultAiThreads() })
+		return true
+	}
+
+	async sendVaultAiMessage(input: {
+		threadId?: string
+		question: string
+		mode?: VaultAiMode
+		reasoningEffort?: ReasoningEffort
+		scope?: Partial<VaultAiScope>
+	}): Promise<{
+		thread: VaultAiThreadDetail
+		userMessage: VaultAiMessage
+		assistantMessage: VaultAiMessage
 	}> {
-		const clean = question.trim()
+		const clean = input.question.trim()
 		if (!clean) throw new Error('Question is required')
-		let targetSummaries: ReturnType<WorkspaceVault['listMeetings']>
-		if (meetingIds && meetingIds.length > 0) {
-			const wanted = new Set(meetingIds)
-			targetSummaries = this.vault
-				.listMeetings({ limit: 500 })
-				.filter((m) => wanted.has(m.id))
-				.slice(0, 12)
+		const locale = this.getLocale()
+
+		let thread: VaultAiThreadDetail | null = input.threadId
+			? this.vault.getVaultAiThread(input.threadId)
+			: null
+		const isFirstMessage = !thread || thread.messages.length === 0
+		if (!thread) {
+			thread = this.vault.createVaultAiThread({
+				title: deriveVaultAiThreadTitle(clean, locale),
+				mode: input.mode ?? 'qa',
+				reasoningEffort: input.reasoningEffort ?? 'medium',
+				scope: input.scope,
+			})
 		} else {
-			// Combine FTS5 hits (if question matches specific topics) with most recent meetings for 1000+ scale
-			const ftsHits = this.vault.listMeetings({ query: clean, limit: 8 })
-			const seen = new Set(ftsHits.map((m) => m.id))
-			const recent = this.vault.listMeetings({ limit: 12 }).filter((m) => !seen.has(m.id))
-			targetSummaries = [...ftsHits, ...recent].slice(0, 12)
+			const shouldAutoTitle =
+				isFirstMessage && (thread.title === '新知识库对话' || thread.title === 'New Vault AI Chat')
+			const patched = this.vault.updateVaultAiThread(thread.id, {
+				...(shouldAutoTitle ? { title: deriveVaultAiThreadTitle(clean, locale) } : {}),
+				...(input.mode !== undefined ? { mode: input.mode } : {}),
+				...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+				...(input.scope !== undefined ? { scope: input.scope } : {}),
+			})
+			if (patched) thread = patched
 		}
 
-		const digestBlocks = targetSummaries.map((m) => {
-			const detail = this.vault.getMeeting(m.id)
-			const overview = detail?.notes.overview || m.overview || m.description || m.agenda || '(none)'
-			const decisions = (detail?.notes.decisions ?? m.decisions).slice(0, 5)
-			const openActions = (detail?.notes.actions ?? [])
-				.filter((a) => !a.done)
-				.slice(0, 6)
-				.map((a) => (a.owner ? `${a.text} (@${a.owner})` : a.text))
-			const risks = (detail?.notes.risks ?? []).slice(0, 4)
-			return [
-				`### [${m.createdAt.slice(0, 10)}] ${m.title} (${m.scene}${m.seriesName ? ` · ${m.seriesName}` : ''})`,
-				`Overview: ${overview}`,
-				decisions.length > 0 ? `Decisions: ${decisions.join(' | ')}` : '',
-				openActions.length > 0 ? `Open Actions: ${openActions.join(' | ')}` : '',
-				risks.length > 0 ? `Risks: ${risks.join(' | ')}` : '',
-			]
-				.filter(Boolean)
-				.join('\n')
+		const priorHistory = thread.messages
+		const activeMode = thread.mode
+		const activeEffort = thread.reasoningEffort
+		const activeScope = thread.scope
+		const allMeetings = this.vault.listMeetings({ limit: 1000 })
+		const scopedMeetings = filterMeetingsByVaultAiScope(allMeetings, activeScope)
+
+		const userMessage = this.vault.appendVaultAiMessage(thread.id, {
+			role: 'user',
+			content: clean,
+			mode: activeMode,
+			scopeMeetingCount: scopedMeetings.length,
+			reasoningEffort: activeEffort,
+		})
+		const afterUser = this.vault.getVaultAiThread(thread.id)
+		if (afterUser) {
+			this.emit({ type: 'vault_ai_thread_updated', thread: afterUser })
+			this.emit({ type: 'vault_ai_threads_updated', threads: this.vault.listVaultAiThreads() })
+		}
+
+		const assistantMessage = await this.executeVaultAiReply({
+			threadId: thread.id,
+			question: clean,
+			priorHistory,
+			scopedMeetings,
+			mode: activeMode,
+			reasoningEffort: activeEffort,
+			scope: activeScope,
 		})
 
+		const finalThread = this.vault.getVaultAiThread(thread.id) as VaultAiThreadDetail
+		this.emit({ type: 'vault_ai_thread_updated', thread: finalThread })
+		this.emit({ type: 'vault_ai_threads_updated', threads: this.vault.listVaultAiThreads() })
+		return { thread: finalThread, userMessage, assistantMessage }
+	}
+
+	async regenerateVaultAiMessage(
+		threadId: string,
+		options?: {
+			messageId?: string
+			mode?: VaultAiMode
+			reasoningEffort?: ReasoningEffort
+			scope?: Partial<VaultAiScope>
+		},
+	): Promise<{ thread: VaultAiThreadDetail; assistantMessage: VaultAiMessage }> {
+		let thread = this.vault.getVaultAiThread(threadId)
+		if (!thread) throw new Error(`Vault AI thread not found: ${threadId}`)
+
+		if (
+			options?.mode !== undefined ||
+			options?.reasoningEffort !== undefined ||
+			options?.scope !== undefined
+		) {
+			const patched = this.vault.updateVaultAiThread(threadId, {
+				...(options.mode !== undefined ? { mode: options.mode } : {}),
+				...(options.reasoningEffort !== undefined
+					? { reasoningEffort: options.reasoningEffort }
+					: {}),
+				...(options.scope !== undefined ? { scope: options.scope } : {}),
+			})
+			if (patched) thread = patched
+		}
+
+		let targetIdx = -1
+		if (options?.messageId) {
+			targetIdx = thread.messages.findIndex((m) => m.id === options.messageId)
+		} else {
+			for (let i = thread.messages.length - 1; i >= 0; i--) {
+				if (thread.messages[i]?.role === 'assistant') {
+					targetIdx = i
+					break
+				}
+			}
+		}
+
+		let userMsg: VaultAiMessage | undefined
+		let truncateFromSeq: number | null = null
+		if (targetIdx >= 0) {
+			const target = thread.messages[targetIdx]
+			if (target?.role === 'assistant') {
+				truncateFromSeq = target.seq
+				for (let i = targetIdx - 1; i >= 0; i--) {
+					if (thread.messages[i]?.role === 'user') {
+						userMsg = thread.messages[i]
+						break
+					}
+				}
+			} else if (target?.role === 'user') {
+				userMsg = target
+				const nextMsg = thread.messages[targetIdx + 1]
+				if (nextMsg) truncateFromSeq = nextMsg.seq
+			}
+		} else {
+			for (let i = thread.messages.length - 1; i >= 0; i--) {
+				if (thread.messages[i]?.role === 'user') {
+					userMsg = thread.messages[i]
+					break
+				}
+			}
+		}
+
+		if (!userMsg) {
+			throw new Error('NO_USER_MESSAGE_TO_REGENERATE')
+		}
+
+		if (truncateFromSeq !== null) {
+			const truncated = this.vault.truncateVaultAiMessagesFrom(threadId, truncateFromSeq)
+			if (truncated) thread = truncated
+		}
+
+		const priorHistory = thread.messages.filter((m) => m.seq < userMsg.seq)
+		const allMeetings = this.vault.listMeetings({ limit: 1000 })
+		const scopedMeetings = filterMeetingsByVaultAiScope(allMeetings, thread.scope)
+
+		const assistantMessage = await this.executeVaultAiReply({
+			threadId: thread.id,
+			question: userMsg.content,
+			priorHistory,
+			scopedMeetings,
+			mode: thread.mode,
+			reasoningEffort: thread.reasoningEffort,
+			scope: thread.scope,
+		})
+
+		const finalThread = this.vault.getVaultAiThread(thread.id) as VaultAiThreadDetail
+		this.emit({ type: 'vault_ai_thread_updated', thread: finalThread })
+		this.emit({ type: 'vault_ai_threads_updated', threads: this.vault.listVaultAiThreads() })
+		return { thread: finalThread, assistantMessage }
+	}
+
+	private async executeVaultAiReply(options: {
+		threadId: string
+		question: string
+		priorHistory: readonly VaultAiMessage[]
+		scopedMeetings: ReturnType<WorkspaceVault['listMeetings']>
+		mode: VaultAiMode
+		reasoningEffort: ReasoningEffort
+		scope: VaultAiScope
+	}): Promise<VaultAiMessage> {
 		const telemetryId = this.emitTelemetry({
 			kind: 'copilot',
 			status: 'running',
-			label: '知识库 Copilot 检索中…',
-			detail: `${targetSummaries.length} 场会议`,
+			label: '知识库 AI 深度检索中…',
+			detail: `${options.scopedMeetings.length} 场会议`,
 		})
 		const t0 = performance.now()
 		const locale = this.getLocale()
 		const llm = this.getLlm()
-		const systemPrompt =
-			locale === 'en'
-				? 'You are Rosō Vault Copilot, a cross-meeting intelligence assistant. Synthesize answers concisely in natural English based ONLY on the provided meeting digests. Cite specific meeting titles and dates when referencing facts, decisions, action items, or trends. Use clean bullet points when comparing multiple meetings.'
-				: 'You are Rosō Vault Copilot, a cross-meeting intelligence assistant. Answer concisely in Chinese based ONLY on the provided meeting digests, keeping technical identifiers in English. Cite specific meeting titles and dates when referencing facts, decisions, action items, or trends. Use clean bullet points when comparing multiple meetings.'
-		const userPrompt = [
-			`Meetings in Scope (${targetSummaries.length}):`,
-			digestBlocks.length > 0 ? digestBlocks.join('\n\n') : '(no meetings in vault)',
-			`Question: ${clean}`,
-		].join('\n\n')
-		const scopedMeetingId = meetingIds?.length === 1 ? (meetingIds[0] ?? null) : null
-		let llmUsage: LlmTokenUsage | undefined
+		const glossary = this.vault.getGlossary()
+		const scopedMeetingId =
+			options.scope.meetingIds.length === 1 ? (options.scope.meetingIds[0] ?? null) : null
 		try {
-			const answer = await llm.generateText({
-				systemPrompt,
-				userPrompt,
-				reasoningEffort: 'low',
-				onUsage: (u) => {
-					llmUsage = u
-				},
+			const result = await runVaultAiTurn({
+				vault: this.vault,
+				llm,
+				scopedMeetings: options.scopedMeetings,
+				mode: options.mode,
+				reasoningEffort: options.reasoningEffort,
+				scope: options.scope,
+				history: options.priorHistory,
+				question: options.question,
+				locale,
+				glossary,
 			})
-			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'copilot',
 				status: 'ok',
-				label: '知识库 Copilot 已回复',
-				latencyMs,
+				label: '知识库 AI 已回复',
+				detail:
+					result.toolTrace.length > 0
+						? `${result.toolTrace.length} 步检索 · ${result.citations.length} 场引用`
+						: `${result.citations.length} 场引用`,
+				model: result.model,
+				latencyMs: result.latencyMs,
 			})
 			this.recordUsage({
 				meetingId: scopedMeetingId,
 				category: 'llm_copilot',
-				operation: 'vault_copilot',
+				operation: 'vault_ai_chat',
 				provider: llm.id,
-				model: llm.modelName ?? llm.id,
+				model: result.model,
 				status: 'ok',
-				requestCount: llmUsage?.httpRequests ?? 1,
-				inputTokens: llmUsage?.inputTokens ?? 0,
-				outputTokens: llmUsage?.outputTokens ?? 0,
-				cachedTokens: llmUsage?.cachedTokens ?? 0,
-				tokenEstimated: llmUsage?.estimated ?? false,
-				inputChars: systemPrompt.length + userPrompt.length,
-				outputChars: answer.length,
-				latencyMs,
+				requestCount: Math.max(1, result.usage.httpRequests),
+				toolCalls: result.toolCallCount,
+				inputTokens: result.usage.inputTokens,
+				outputTokens: result.usage.outputTokens,
+				cachedTokens: result.usage.cachedTokens,
+				tokenEstimated: result.usage.estimated,
+				inputChars: options.question.length,
+				outputChars: result.answer.length,
+				latencyMs: result.latencyMs,
 			})
-			return {
-				answer,
-				citedMeetings: targetSummaries.map((m) => ({
-					id: m.id,
-					title: m.title,
-					createdAt: m.createdAt,
-				})),
-			}
+			return this.vault.appendVaultAiMessage(options.threadId, {
+				role: 'assistant',
+				content: result.answer,
+				mode: options.mode,
+				citations: result.citations,
+				toolTrace: result.toolTrace,
+				scopeMeetingCount: result.scopeMeetingCount,
+				model: result.model,
+				reasoningEffort: options.reasoningEffort,
+				latencyMs: result.latencyMs,
+				inputTokens: result.usage.inputTokens,
+				outputTokens: result.usage.outputTokens,
+			})
 		} catch (err) {
 			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'copilot',
 				status: 'error',
-				label: '知识库 Copilot 失败',
+				label: '知识库 AI 失败',
 				detail: err instanceof Error ? err.message : undefined,
 				latencyMs,
 			})
 			this.recordUsage({
 				meetingId: scopedMeetingId,
 				category: 'llm_copilot',
-				operation: 'vault_copilot',
+				operation: 'vault_ai_chat',
 				provider: llm.id,
 				model: llm.modelName ?? llm.id,
 				status: 'error',
-				requestCount: llmUsage?.httpRequests ?? 1,
-				inputChars: systemPrompt.length + userPrompt.length,
+				requestCount: 1,
+				inputChars: options.question.length,
 				latencyMs,
 			})
 			throw err

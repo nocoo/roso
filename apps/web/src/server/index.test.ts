@@ -1196,4 +1196,133 @@ describe('Daemon HTTP & WS contract', () => {
 		assert.equal(statsSceneJson.stats.overview.meetingsCount, 1)
 		assert.equal(statsSceneJson.stats.meetings[0]?.id, mtg1.id)
 	})
+
+	it('serves full /api/vault-ai/threads CRUD, multi-turn messaging, and regenerate endpoints', async () => {
+		const workspaceDir = mkdtempSync(join(tmpdir(), 'roso-daemon-vai-'))
+		cleanupTasks.push(() => rmSync(workspaceDir, { recursive: true, force: true }))
+		const appDbPath = join(workspaceDir, 'app.sqlite')
+		const daemon = createDaemon({
+			workspaceDir,
+			appDbPath,
+			sttProvider: new MockSttProvider(),
+			llmProvider: new MockLlmProvider(),
+			syncAutoStart: false,
+		})
+		await new Promise<void>((resolveListen) => daemon.server.listen(0, '127.0.0.1', resolveListen))
+		const port = (daemon.server.address() as { port: number }).port
+		const baseUrl = `http://127.0.0.1:${port}`
+		cleanupTasks.push(async () => {
+			await daemon.close()
+		})
+
+		const resM = await fetch(`${baseUrl}/api/meetings`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ title: 'API Gateway Kickoff', scene: '技术评审', mode: 'mic' }),
+		})
+		assert.equal(resM.status, 201)
+		const { meeting: mtg } = (await resM.json()) as { meeting: { id: string } }
+
+		// Create thread
+		const createRes = await fetch(`${baseUrl}/api/vault-ai/threads`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				mode: 'qa',
+				reasoningEffort: 'medium',
+				scope: { range: 'all', scene: null, seriesId: null, tagIds: [], meetingIds: [mtg.id] },
+			}),
+		})
+		assert.equal(createRes.status, 201)
+		const { thread } = (await createRes.json()) as {
+			thread: { id: string; scope: { meetingIds: string[] } }
+		}
+		assert.deepEqual(thread.scope.meetingIds, [mtg.id])
+
+		// Send message
+		const msgRes = await fetch(`${baseUrl}/api/vault-ai/threads/${thread.id}/messages`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ question: '总结 API Gateway Kickoff 关键内容', mode: 'qa' }),
+		})
+		assert.equal(msgRes.status, 200)
+		const msgJson = (await msgRes.json()) as {
+			thread: {
+				id: string
+				messages: Array<{ id: string; role: string; citations: Array<{ meetingId: string }> }>
+			}
+			assistantMessage: { id: string; citations: Array<{ meetingId: string }> }
+		}
+		assert.equal(msgJson.thread.messages.length, 2)
+		assert.equal(msgJson.assistantMessage.citations[0]?.meetingId, mtg.id)
+
+		// Empty question returns 400
+		const badMsgRes = await fetch(`${baseUrl}/api/vault-ai/threads/${thread.id}/messages`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ question: '   ' }),
+		})
+		assert.equal(badMsgRes.status, 400)
+
+		// List & Get & Patch
+		const listRes = await fetch(`${baseUrl}/api/vault-ai/threads?q=Gateway`)
+		assert.equal(listRes.status, 200)
+		const listJson = (await listRes.json()) as { threads: Array<{ id: string }> }
+		assert.equal(listJson.threads.length, 1)
+
+		const patchRes = await fetch(`${baseUrl}/api/vault-ai/threads/${thread.id}`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ title: 'API 网关复盘', pinned: true }),
+		})
+		assert.equal(patchRes.status, 200)
+		const patchJson = (await patchRes.json()) as { thread: { title: string; pinned: boolean } }
+		assert.equal(patchJson.thread.title, 'API 网关复盘')
+		assert.equal(patchJson.thread.pinned, true)
+
+		const getRes = await fetch(`${baseUrl}/api/vault-ai/threads/${thread.id}`)
+		assert.equal(getRes.status, 200)
+
+		// Regenerate
+		const regenRes = await fetch(`${baseUrl}/api/vault-ai/threads/${thread.id}/regenerate`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ mode: 'actions' }),
+		})
+		assert.equal(regenRes.status, 200)
+
+		// 404 on unknown thread
+		assert.equal((await fetch(`${baseUrl}/api/vault-ai/threads/missing`)).status, 404)
+		assert.equal(
+			(
+				await fetch(`${baseUrl}/api/vault-ai/threads/missing`, {
+					method: 'PATCH',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ pinned: true }),
+				})
+			).status,
+			404,
+		)
+		assert.equal(
+			(
+				await fetch(`${baseUrl}/api/vault-ai/threads/missing/regenerate`, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({}),
+				})
+			).status,
+			404,
+		)
+
+		// Delete
+		const delRes = await fetch(`${baseUrl}/api/vault-ai/threads/${thread.id}`, {
+			method: 'DELETE',
+		})
+		assert.equal(delRes.status, 200)
+		assert.equal((await fetch(`${baseUrl}/api/vault-ai/threads/${thread.id}`)).status, 404)
+		assert.equal(
+			(await fetch(`${baseUrl}/api/vault-ai/threads/${thread.id}`, { method: 'DELETE' })).status,
+			404,
+		)
+	})
 })

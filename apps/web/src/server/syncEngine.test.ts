@@ -31,6 +31,10 @@ import { IncrementalWavWriter } from './wavWriter.ts'
 const MIGRATION_SQL = [
 	readFileSync(new URL('../../../sync/migrations/0001_initial.sql', import.meta.url), 'utf8'),
 	readFileSync(new URL('../../../sync/migrations/0002_source_device.sql', import.meta.url), 'utf8'),
+	readFileSync(
+		new URL('../../../sync/migrations/0003_vault_ai_threads.sql', import.meta.url),
+		'utf8',
+	),
 ].join('\n')
 
 const tempDirs: string[] = []
@@ -998,6 +1002,144 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 				1,
 			)
 			vaultB.remapSeriesId('same-s', 'same-s', { name: 'S', createdAt: '2026-12-14T00:00:00Z' }, 1)
+		} finally {
+			engineA.close()
+			engineB.close()
+			vaultA.close()
+			vaultB.close()
+			settingsA.close()
+			settingsB.close()
+			cloud.close()
+		}
+	})
+
+	it('syncs Vault AI conversation threads across two Macs, merges offline conflicts, and propagates deletions', async () => {
+		const cloud = createInMemoryCloudServer()
+		const dirA = makeTempDir('roso-vai-sync-a-')
+		const dirB = makeTempDir('roso-vai-sync-b-')
+		const settingsA = new AppSettingsStore(join(dirA, 'app.sqlite'))
+		const settingsB = new AppSettingsStore(join(dirB, 'app.sqlite'))
+		settingsA.update({
+			cloudSync: {
+				endpoint: 'https://roso-sync.worker.hexly.ai',
+				deviceId: 'mac-a',
+				deviceName: 'Mac-A',
+			},
+		})
+		settingsB.update({
+			cloudSync: {
+				endpoint: 'https://roso-sync.worker.hexly.ai',
+				deviceId: 'mac-b',
+				deviceName: 'Mac-B',
+			},
+		})
+		const vaultA = new WorkspaceVault(join(dirA, 'vault'))
+		const vaultB = new WorkspaceVault(join(dirB, 'vault'))
+		const eventsA: LiveWsEvent[] = []
+		const eventsB: LiveWsEvent[] = []
+		const engineA = new CloudSyncEngine({
+			settings: settingsA,
+			getVault: () => vaultA,
+			broadcast: (e) => eventsA.push(e),
+			fetchImpl: cloud.fetchImpl,
+			autoStart: false,
+		})
+		const engineB = new CloudSyncEngine({
+			settings: settingsB,
+			getVault: () => vaultB,
+			broadcast: (e) => eventsB.push(e),
+			fetchImpl: cloud.fetchImpl,
+			autoStart: false,
+		})
+
+		try {
+			await loginMachine(engineA, cloud)
+			await loginMachine(engineB, cloud)
+
+			// Mac A creates a Vault AI thread with user & assistant messages + citations
+			const threadA = vaultA.createVaultAiThread({
+				title: 'Cross-Meeting Sync Audit',
+				pinned: true,
+				mode: 'actions',
+				reasoningEffort: 'high',
+				scope: { range: '30d', scene: '技术评审', tagIds: [], meetingIds: [] },
+			})
+			vaultA.appendVaultAiMessage(threadA.id, {
+				role: 'user',
+				content: 'Summarize open actions',
+				mode: 'actions',
+				scopeMeetingCount: 3,
+			})
+			vaultA.appendVaultAiMessage(threadA.id, {
+				role: 'assistant',
+				content: '1. Verify sync worker deployment.',
+				mode: 'actions',
+				citations: [
+					{
+						meetingId: 'mtg-1',
+						title: 'Sync Architecture',
+						scene: '技术评审',
+						createdAt: '2026-12-15T10:00:00Z',
+						turnAt: '02:15',
+						turnStartSec: 135,
+					},
+				],
+				toolTrace: [{ name: 'list_action_items', summary: 'Found 1 action item' }],
+				scopeMeetingCount: 3,
+				model: 'workflow',
+				latencyMs: 650,
+				inputTokens: 200,
+				outputTokens: 80,
+			})
+
+			await engineA.syncNow()
+			await engineB.syncNow()
+
+			const syncedOnB = vaultB.getVaultAiThread(threadA.id)
+			assert.ok(syncedOnB)
+			assert.equal(syncedOnB.title, 'Cross-Meeting Sync Audit')
+			assert.equal(syncedOnB.pinned, true)
+			assert.equal(syncedOnB.syncStatus, 'synced')
+			assert.equal(syncedOnB.messages.length, 2)
+			assert.equal(syncedOnB.messages[1]?.citations[0]?.turnStartSec, 135)
+			assert.ok(eventsB.some((e) => e.type === 'vault_ai_thread_updated'))
+
+			// Overview counts vaultAiThreads on both local and cloud
+			const overviewB = await engineB.getOverview()
+			assert.equal(overviewB.local.counts.vaultAiThreads, 1)
+			assert.equal(overviewB.remote?.counts.vaultAiThreads, 1)
+
+			// Concurrent offline edits on both Macs merge without dropping messages from either Mac
+			vaultA.appendVaultAiMessage(threadA.id, {
+				id: 'msg-from-a',
+				role: 'user',
+				content: 'Follow-up from Mac A',
+				createdAt: '2026-12-16T10:01:00Z',
+			})
+			vaultB.appendVaultAiMessage(threadA.id, {
+				id: 'msg-from-b',
+				role: 'user',
+				content: 'Follow-up from Mac B',
+				createdAt: '2026-12-16T10:02:00Z',
+			})
+
+			await engineA.syncNow()
+			await engineB.syncNow()
+			await engineA.syncNow()
+
+			const mergedA = vaultA.getVaultAiThread(threadA.id)
+			const mergedB = vaultB.getVaultAiThread(threadA.id)
+			assert.equal(mergedA?.messages.length, 4)
+			assert.equal(mergedB?.messages.length, 4)
+			assert.ok(mergedA?.messages.some((m) => m.id === 'msg-from-a'))
+			assert.ok(mergedA?.messages.some((m) => m.id === 'msg-from-b'))
+
+			// Delete on Mac B propagates tombstone to Mac A
+			vaultB.deleteVaultAiThread(threadA.id)
+			await engineB.syncNow()
+			await engineA.syncNow()
+			assert.equal(vaultA.getVaultAiThread(threadA.id), null)
+			assert.ok(eventsA.some((e) => e.type === 'vault_ai_thread_deleted'))
 		} finally {
 			engineA.close()
 			engineB.close()

@@ -89,7 +89,7 @@ async function appendSyncEvent(
 	env: SyncWorkerEnv,
 	params: {
 		userId: string
-		entityType: 'meeting' | 'tag' | 'series' | 'glossary'
+		entityType: 'meeting' | 'tag' | 'series' | 'glossary' | 'vault_ai_thread'
 		entityId: string
 		op: 'upsert' | 'delete'
 		version: number
@@ -490,6 +490,11 @@ export async function handleSyncRequest(
 			.bind(userId)
 			.first<{ terms_json: string }>()
 		const glossaryTerms = glossaryRow ? (JSON.parse(glossaryRow.terms_json) as string[]) : []
+		const vaultAiCountRow = await env.DB.prepare(
+			'SELECT COUNT(*) AS c FROM vault_ai_threads WHERE user_id = ? AND deleted_at IS NULL',
+		)
+			.bind(userId)
+			.first<{ c: number }>()
 
 		const { results: deviceRows } = await env.DB.prepare(
 			`SELECT id, name, platform, created_at, last_seen_at, revoked_at
@@ -516,6 +521,7 @@ export async function handleSyncRequest(
 				tags: Number(tagCountRow?.c ?? 0),
 				series: Number(seriesCountRow?.c ?? 0),
 				glossaryTerms: glossaryTerms.length,
+				vaultAiThreads: Number(vaultAiCountRow?.c ?? 0),
 				blobs: blobRows.length,
 				totalBlobBytes,
 			},
@@ -1161,6 +1167,157 @@ export async function handleSyncRequest(
 					version: nextVer,
 					seq,
 					bundleKey: expectedKey,
+				})
+				continue
+			}
+
+			if (m.entityType === 'vault_ai_thread') {
+				const existing = await env.DB.prepare(
+					`SELECT id, version, content_sha256, record_json, deleted_at
+					 FROM vault_ai_threads WHERE user_id = ? AND id = ?`,
+				)
+					.bind(userId, m.entityId)
+					.first<{
+						id: string
+						version: number
+						content_sha256: string
+						record_json: string
+						deleted_at: string | null
+					}>()
+
+				if (m.op === 'delete') {
+					if (!existing || existing.deleted_at) {
+						applied.push({
+							entityType: 'vault_ai_thread',
+							entityId: m.entityId,
+							op: 'delete',
+							version: Number(existing?.version ?? 0),
+						})
+						continue
+					}
+					const nextVer = Number(existing.version) + 1
+					await env.DB.prepare(
+						"UPDATE vault_ai_threads SET deleted_at = ?, content_sha256 = '', record_json = '{}', message_count = 0, updated_at = ?, version = ? WHERE user_id = ? AND id = ?",
+					)
+						.bind(nowIso, nowIso, nextVer, userId, m.entityId)
+						.run()
+					const seq = await appendSyncEvent(env, {
+						userId,
+						entityType: 'vault_ai_thread',
+						entityId: m.entityId,
+						op: 'delete',
+						version: nextVer,
+						payload: { deletedAt: nowIso },
+						nowIso,
+					})
+					applied.push({
+						entityType: 'vault_ai_thread',
+						entityId: m.entityId,
+						op: 'delete',
+						version: nextVer,
+						seq,
+					})
+					continue
+				}
+
+				const rec = m.record
+				const sha = m.contentSha256 ?? ''
+				if (!rec?.thread || !Array.isArray(rec.messages) || !SHA256_RE.test(sha)) {
+					conflicts.push({
+						entityType: 'vault_ai_thread',
+						entityId: m.entityId,
+						reason: 'INVALID_VAULT_AI_THREAD',
+					})
+					continue
+				}
+
+				const baseVer = m.baseVersion ?? 0
+				if (existing && Number(existing.version) !== baseVer) {
+					if (existing.content_sha256 === sha && !existing.deleted_at) {
+						applied.push({
+							entityType: 'vault_ai_thread',
+							entityId: m.entityId,
+							op: 'upsert',
+							version: Number(existing.version),
+						})
+						continue
+					}
+					conflicts.push({
+						entityType: 'vault_ai_thread',
+						entityId: m.entityId,
+						reason: 'VERSION_CONFLICT',
+						cloudVersion: Number(existing.version),
+						cloudContentSha256: existing.content_sha256,
+						cloudDeletedAt: existing.deleted_at,
+					})
+					continue
+				}
+
+				const nextVer = existing ? Number(existing.version) + 1 : 1
+				const cleanTitle =
+					String(rec.thread.title ?? '')
+						.trim()
+						.slice(0, 120) || '新知识库对话'
+				const pinned = rec.thread.pinned ? 1 : 0
+				const normalizedRecord = {
+					schemaVersion: 1 as const,
+					thread: {
+						...rec.thread,
+						id: m.entityId,
+						title: cleanTitle,
+						pinned: Boolean(rec.thread.pinned),
+						updatedAt: String(rec.thread.updatedAt || nowIso),
+						createdAt: String(rec.thread.createdAt || nowIso),
+					},
+					messages: rec.messages,
+				}
+				const recordJson = JSON.stringify(normalizedRecord)
+
+				await env.DB.prepare(
+					`INSERT INTO vault_ai_threads (
+						user_id, id, version, title, pinned, message_count, content_sha256, record_json, updated_at, deleted_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+					ON CONFLICT(user_id, id) DO UPDATE SET
+						version = excluded.version,
+						title = excluded.title,
+						pinned = excluded.pinned,
+						message_count = excluded.message_count,
+						content_sha256 = excluded.content_sha256,
+						record_json = excluded.record_json,
+						updated_at = excluded.updated_at,
+						deleted_at = NULL`,
+				)
+					.bind(
+						userId,
+						m.entityId,
+						nextVer,
+						cleanTitle,
+						pinned,
+						rec.messages.length,
+						sha,
+						recordJson,
+						nowIso,
+					)
+					.run()
+
+				const seq = await appendSyncEvent(env, {
+					userId,
+					entityType: 'vault_ai_thread',
+					entityId: m.entityId,
+					op: 'upsert',
+					version: nextVer,
+					payload: {
+						contentSha256: sha,
+						record: normalizedRecord,
+					},
+					nowIso,
+				})
+				applied.push({
+					entityType: 'vault_ai_thread',
+					entityId: m.entityId,
+					op: 'upsert',
+					version: nextVer,
+					seq,
 				})
 			}
 		}

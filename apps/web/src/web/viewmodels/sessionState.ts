@@ -20,11 +20,21 @@ import type {
 	TurnEmotion,
 	TurnParalinguistics,
 	UiLocale,
+	VaultAiThreadDetail,
+	VaultAiThreadSummary,
 	WorkspaceEntity,
 	WorkspaceTag,
 } from '../../shared/types.ts'
 
-export type AppViewTab = 'meetings' | 'live' | 'review' | 'tags' | 'stats' | 'sync' | 'settings'
+export type AppViewTab =
+	| 'meetings'
+	| 'vault-ai'
+	| 'live'
+	| 'review'
+	| 'tags'
+	| 'stats'
+	| 'sync'
+	| 'settings'
 
 export interface IdleWarningState {
 	meetingId: string
@@ -73,6 +83,9 @@ export interface MeetingSessionState {
 	liveTranslateFlushSeq: number
 	usageRevision: number
 	lastUsageMeetingId: string | null
+	vaultAiThreads: VaultAiThreadSummary[]
+	activeVaultAiThreadId: string | null
+	activeVaultAiThread: VaultAiThreadDetail | null
 }
 
 export function createInitialSessionState(): MeetingSessionState {
@@ -107,6 +120,9 @@ export function createInitialSessionState(): MeetingSessionState {
 		liveTranslateFlushSeq: 0,
 		usageRevision: 0,
 		lastUsageMeetingId: null,
+		vaultAiThreads: [],
+		activeVaultAiThreadId: null,
+		activeVaultAiThread: null,
 	}
 }
 
@@ -567,6 +583,39 @@ export function reduceLiveWsEvent(
 				...state,
 				usageRevision: state.usageRevision + 1,
 				lastUsageMeetingId: event.meetingId,
+			}
+		}
+		case 'vault_ai_threads_updated': {
+			return {
+				...state,
+				vaultAiThreads: event.threads,
+			}
+		}
+		case 'vault_ai_thread_updated': {
+			const { messages: _m, ...summary } = event.thread
+			const exists = state.vaultAiThreads.some((t) => t.id === summary.id)
+			const nextThreads = exists
+				? state.vaultAiThreads.map((t) => (t.id === summary.id ? summary : t))
+				: [summary, ...state.vaultAiThreads]
+			return {
+				...state,
+				vaultAiThreads: nextThreads,
+				activeVaultAiThread:
+					state.activeVaultAiThreadId === event.thread.id
+						? event.thread
+						: state.activeVaultAiThread,
+			}
+		}
+		case 'vault_ai_thread_deleted': {
+			const nextThreads = state.vaultAiThreads.filter((t) => t.id !== event.threadId)
+			const removedActive = state.activeVaultAiThreadId === event.threadId
+			return {
+				...state,
+				vaultAiThreads: nextThreads,
+				activeVaultAiThreadId: removedActive
+					? (nextThreads[0]?.id ?? null)
+					: state.activeVaultAiThreadId,
+				activeVaultAiThread: removedActive ? null : state.activeVaultAiThread,
 			}
 		}
 	}
@@ -1744,6 +1793,13 @@ export function formatDocumentTitle(options: {
 			return en
 				? 'Meetings — Rosō · Meeting Intelligence Workspace'
 				: '会议库 — Rosō · 个人会议智能工作台'
+		case 'vault-ai': {
+			const cleanTitle = activeTitle?.trim()
+			if (cleanTitle) {
+				return en ? `${cleanTitle} · Vault AI — Rosō` : `${cleanTitle} · 知识库 AI — Rosō`
+			}
+			return en ? 'Vault AI — Rosō' : '知识库 AI — Rosō'
+		}
 		case 'live':
 			return en ? 'Live Meeting — Rosō' : '实时会议 — Rosō'
 		case 'tags':

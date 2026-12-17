@@ -42,7 +42,6 @@ import { TAG_COLORS as BASALT_TAG_COLORS, TagBadge } from '@nocoo/basalt/compone
 import { Toggle } from '@nocoo/basalt/components/toggle'
 import {
 	ArrowRight,
-	ArrowUp,
 	AudioLines,
 	BookPlus,
 	Check,
@@ -82,7 +81,6 @@ import {
 	type WorkspaceTag,
 } from '../../shared/types.ts'
 import { formatDefaultMeetingTitle } from '../../shared/workspaceMarkdown.ts'
-import { MarkdownContent } from '../components/MarkdownContent.tsx'
 import { type BuiltinPluginId, PluginRunModal } from '../components/PluginWidgets.tsx'
 import {
 	AudioLevelMeter,
@@ -138,18 +136,6 @@ function highlight(text: string, query: string) {
 	)
 }
 
-const VAULT_AI_PROMPTS_ZH = [
-	'总结最近会议达成的核心决策',
-	'汇总所有未完成的待办与风险',
-	'梳理各系列会议的最新进展',
-]
-
-const VAULT_AI_PROMPTS_EN = [
-	'Summarize key decisions across recent meetings',
-	'List all open action items and risks',
-	'Compare progress across meeting series',
-]
-
 export function MeetingsView({
 	meetings,
 	tags,
@@ -176,7 +162,7 @@ export function MeetingsView({
 	onUpdateMeetingMeta,
 	onCreateSeries,
 	onRunPlugin,
-	onAskVaultCopilot,
+	onOpenVaultAi,
 	onReveal,
 	notify,
 }: {
@@ -214,29 +200,15 @@ export function MeetingsView({
 		meetingIds: string[]
 		inputs?: Record<string, unknown>
 	}) => Promise<PluginRunRecord>
-	onAskVaultCopilot?: (
-		question: string,
-		meetingIds?: string[],
-	) => Promise<{
-		answer: string
-		citedMeetings: Array<{ id: string; title: string; createdAt: string }>
-	}>
+	onOpenVaultAi?: (meetingIds?: string[]) => void
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
 	notify: (text: string) => void
 }) {
-	const { isEn, locale, t } = useI18n()
+	const { locale, t } = useI18n()
 	const [selectMode, setSelectMode] = useState(false)
 	const [selected, setSelected] = useState<string[]>([])
 	const [selectedSeriesId, setSelectedSeriesId] = useState<string | null>(null)
 	const [syncFilter, setSyncFilter] = useState<'all' | 'synced' | 'unsynced'>('all')
-	const [vaultAiOpen, setVaultAiOpen] = useState(false)
-	const [vaultAiDraft, setVaultAiDraft] = useState('')
-	const [vaultAiLoading, setVaultAiLoading] = useState(false)
-	const [vaultAiResult, setVaultAiResult] = useState<{
-		question: string
-		answer: string
-		citedMeetings: Array<{ id: string; title: string; createdAt: string }>
-	} | null>(null)
 	const [creating, setCreating] = useState(false)
 	const [presetParentId, setPresetParentId] = useState<string | undefined>(undefined)
 	const [runningPlugin, setRunningPlugin] = useState<BuiltinPluginId | null>(null)
@@ -276,29 +248,6 @@ export function MeetingsView({
 		[meetings, series.length],
 	)
 
-	const askVault = async (question: string) => {
-		const clean = question.trim()
-		if (!clean || !onAskVaultCopilot || vaultAiLoading) return
-		setVaultAiLoading(true)
-		setVaultAiDraft('')
-		try {
-			const scopeIds =
-				selectMode && selected.length > 0
-					? selected
-					: visible.length < meetings.length
-						? visible.map((m) => m.id)
-						: undefined
-			const res = await onAskVaultCopilot(clean, scopeIds)
-			setVaultAiResult({ question: clean, ...res })
-		} catch (err) {
-			toast.danger(
-				err instanceof Error ? err.message : t('知识库 AI 提问失败', 'Vault AI request failed'),
-			)
-		} finally {
-			setVaultAiLoading(false)
-		}
-	}
-
 	const days = useMemo(
 		() => [...new Set(visible.map((m) => formatDayGroup(m.createdAt, locale)))],
 		[visible, locale],
@@ -337,14 +286,15 @@ export function MeetingsView({
 				)}
 				actions={
 					<>
-						{meetings.length > 0 && onAskVaultCopilot ? (
+						{meetings.length > 0 && onOpenVaultAi ? (
 							<Button
-								variant={vaultAiOpen ? 'secondary' : 'outline'}
-								aria-pressed={vaultAiOpen}
-								data-testid="vault-ai-toggle"
+								variant="outline"
+								data-testid="meetings-open-vault-ai"
 								icon={<Sparkles />}
 								className="shrink-0 whitespace-nowrap"
-								onClick={() => setVaultAiOpen((prev) => !prev)}
+								onClick={() =>
+									onOpenVaultAi(selectMode && selected.length > 0 ? selected : undefined)
+								}
 							>
 								{t('知识库 AI', 'Vault AI')}
 							</Button>
@@ -563,110 +513,6 @@ export function MeetingsView({
 						</div>
 					</div>
 				</div>
-			) : null}
-
-			{vaultAiOpen && meetings.length > 0 && onAskVaultCopilot ? (
-				<section
-					className="roso-vault-ai flex-none"
-					aria-label={t('跨会议知识库 AI', 'Cross-meeting Vault AI')}
-					data-testid="vault-ai-panel"
-				>
-					<div className="roso-vault-ai-inner space-y-basalt-space-md">
-						<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
-							<div className="flex items-center gap-basalt-space-lg">
-								<Sparkles className="size-basalt-icon-lg shrink-0 text-basalt-link" />
-								<Text size="sm" bold>
-									{t('跨会议知识库 AI', 'Cross-Meeting Vault AI')}
-								</Text>
-								<Badge tone="info">
-									{selectMode && selected.length > 0
-										? t(`范围：已选 ${selected.length} 场`, `Scope: ${selected.length} selected`)
-										: t(
-												`范围：当前 ${Math.min(visible.length, 12)} 场`,
-												`Scope: ${Math.min(visible.length, 12)} meetings`,
-											)}
-								</Badge>
-							</div>
-							<Button
-								size="icon-sm"
-								variant="ghost"
-								icon={<X />}
-								aria-label={t('关闭知识库 AI', 'Close Vault AI')}
-								onClick={() => setVaultAiOpen(false)}
-							/>
-						</div>
-
-						<form
-							className="flex items-center gap-basalt-space-sm"
-							onSubmit={(event) => {
-								event.preventDefault()
-								void askVault(vaultAiDraft)
-							}}
-						>
-							<Input
-								aria-label={t('向知识库提问', 'Ask Vault AI')}
-								placeholder={t(
-									'跨多场会议提问，例如：最近达成了哪些关键共识？有哪些遗留待办？',
-									'Ask across meetings, e.g. What decisions were made recently? Any open action items?',
-								)}
-								value={vaultAiDraft}
-								className="min-w-0 flex-1"
-								onChange={(e) => setVaultAiDraft(e.target.value)}
-							/>
-							<Button
-								type="submit"
-								icon={<ArrowUp />}
-								loading={vaultAiLoading}
-								disabled={!vaultAiDraft.trim()}
-								className="shrink-0 whitespace-nowrap"
-							>
-								{t('提问', 'Ask')}
-							</Button>
-						</form>
-
-						<div className="flex flex-wrap gap-basalt-space-md">
-							{(isEn ? VAULT_AI_PROMPTS_EN : VAULT_AI_PROMPTS_ZH).map((prompt) => (
-								<Button
-									key={prompt}
-									size="sm"
-									variant="outline"
-									disabled={vaultAiLoading}
-									className="shrink-0 whitespace-nowrap"
-									onClick={() => void askVault(prompt)}
-								>
-									{prompt}
-								</Button>
-							))}
-						</div>
-
-						{vaultAiResult ? (
-							<div
-								data-testid="vault-ai-answer"
-								className="space-y-basalt-space-sm rounded-basalt-md border border-basalt-border/75 bg-basalt-muted/25 p-basalt-space-md"
-							>
-								<MarkdownContent content={vaultAiResult.answer} />
-								{vaultAiResult.citedMeetings.length > 0 ? (
-									<div className="flex flex-wrap items-center gap-basalt-space-md pt-1">
-										<Text size="xs" tone="muted">
-											{t('参考会议：', 'Sources:')}
-										</Text>
-										{vaultAiResult.citedMeetings.slice(0, 6).map((m) => (
-											<Button
-												key={m.id}
-												size="sm"
-												variant="ghost"
-												className="h-6 px-2 text-basalt-xs"
-												onClick={() => void onSelectMeeting(m.id, 'review')}
-											>
-												{m.title}
-											</Button>
-										))}
-									</div>
-								) : null}
-							</div>
-						) : null}
-					</div>
-				</section>
 			) : null}
 
 			{meetings.length === 0 ? (
@@ -1207,6 +1053,23 @@ export function MeetingsView({
 							</Button>
 							{selected.length > 0 ? (
 								<>
+									{onOpenVaultAi ? (
+										<Button
+											size="sm"
+											variant="outline"
+											icon={<Sparkles />}
+											data-testid="batch-vault-ai-btn"
+											className="shrink-0 whitespace-nowrap"
+											onClick={() => {
+												const picked = [...selected]
+												setSelectMode(false)
+												setSelected([])
+												onOpenVaultAi(picked)
+											}}
+										>
+											{t('知识库 AI 分析', 'Analyze in Vault AI')}
+										</Button>
+									) : null}
 									<DropdownMenu>
 										<DropdownMenuTrigger asChild>
 											<Button

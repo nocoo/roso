@@ -19,6 +19,7 @@ import type {
 	PluginRunRecord,
 	PluginScope,
 	PublicAppSettings,
+	ReasoningEffort,
 	RecordingMode,
 	SearchScope,
 	StatsRange,
@@ -27,6 +28,11 @@ import type {
 	UiLocale,
 	UpdateMeetingLiveTranslateInput,
 	UserAnnotation,
+	VaultAiMessage,
+	VaultAiMode,
+	VaultAiScope,
+	VaultAiThreadDetail,
+	VaultAiThreadSummary,
 	VaultSearchHit,
 	WorkspaceTag,
 	WorkspaceUsageStats,
@@ -94,6 +100,7 @@ export function useMeetingSessionViewModel() {
 			activeView: init.view,
 			activeMeetingId: init.meetingId,
 			selectedTagId: init.tagId,
+			activeVaultAiThreadId: init.threadId ?? null,
 		}
 	})
 	const [loading, setLoading] = useState(true)
@@ -139,6 +146,18 @@ export function useMeetingSessionViewModel() {
 		return data.meeting
 	}, [])
 
+	const fetchVaultAiThread = useCallback(async (threadId: string) => {
+		const res = await fetch(`/api/vault-ai/threads/${encodeURIComponent(threadId)}`)
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { thread: VaultAiThreadDetail }
+		setState((prev) => ({
+			...prev,
+			activeVaultAiThreadId: data.thread.id,
+			activeVaultAiThread: data.thread,
+		}))
+		return data.thread
+	}, [])
+
 	const applyRoute = useCallback(
 		(route: AppRoute, mode: 'push' | 'replace' | 'pop') => {
 			const seq = ++navSeqRef.current
@@ -152,6 +171,53 @@ export function useMeetingSessionViewModel() {
 					activeView: 'meetings',
 					selectedTagId: route.tagId,
 				}))
+				return
+			}
+
+			if (route.view === 'vault-ai') {
+				const targetThreadId = route.threadId ?? null
+				if (!targetThreadId) {
+					setState((prev) => ({
+						...prev,
+						activeView: 'vault-ai',
+						activeVaultAiThreadId: null,
+						activeVaultAiThread: null,
+					}))
+					return
+				}
+				setState((prev) => ({
+					...prev,
+					activeView: 'vault-ai',
+					activeVaultAiThreadId: targetThreadId,
+				}))
+				if (stateRef.current.activeVaultAiThread?.id !== targetThreadId) {
+					void fetch(`/api/vault-ai/threads/${encodeURIComponent(targetThreadId)}`)
+						.then(async (res) => {
+							if (!res.ok) throw new Error(`HTTP ${res.status}`)
+							return (await res.json()) as { thread: VaultAiThreadDetail }
+						})
+						.then(
+							(data) => {
+								if (navSeqRef.current !== seq) return
+								setState((prev) => ({
+									...prev,
+									activeView: 'vault-ai',
+									activeVaultAiThreadId: data.thread.id,
+									activeVaultAiThread: data.thread,
+								}))
+							},
+							() => {
+								if (navSeqRef.current !== seq) return
+								setState((prev) => ({
+									...prev,
+									activeView: 'vault-ai',
+									activeVaultAiThreadId: null,
+									activeVaultAiThread: null,
+								}))
+								commitHistory({ view: 'vault-ai', meetingId: null, tagId: null }, 'replace')
+							},
+						)
+				}
 				return
 			}
 
@@ -254,16 +320,25 @@ export function useMeetingSessionViewModel() {
 	const bootstrap = useCallback(
 		async (options?: { preserveView?: boolean }) => {
 			try {
-				const [liveRes, settingsRes, glossaryRes, pluginsRes, meetingsRes, tagsRes, seriesRes] =
-					await Promise.all([
-						fetch('/api/live'),
-						fetch('/api/settings'),
-						fetch('/api/glossary'),
-						fetch('/api/plugins'),
-						fetch('/api/meetings'),
-						fetch('/api/tags'),
-						fetch('/api/series'),
-					])
+				const [
+					liveRes,
+					settingsRes,
+					glossaryRes,
+					pluginsRes,
+					meetingsRes,
+					tagsRes,
+					seriesRes,
+					vaultAiRes,
+				] = await Promise.all([
+					fetch('/api/live'),
+					fetch('/api/settings'),
+					fetch('/api/glossary'),
+					fetch('/api/plugins'),
+					fetch('/api/meetings'),
+					fetch('/api/tags'),
+					fetch('/api/series'),
+					fetch('/api/vault-ai/threads'),
+				])
 
 				const liveData = liveRes.ok
 					? ((await liveRes.json()) as {
@@ -295,6 +370,9 @@ export function useMeetingSessionViewModel() {
 				const seriesData = seriesRes.ok
 					? ((await seriesRes.json()) as { series: MeetingSeries[] })
 					: { series: [] }
+				const vaultAiData = vaultAiRes.ok
+					? ((await vaultAiRes.json()) as { threads: VaultAiThreadSummary[] })
+					: { threads: [] }
 
 				const liveMtg = meetingsData.meetings.find(
 					(m) => m.status === 'live' || m.status === 'paused',
@@ -317,6 +395,7 @@ export function useMeetingSessionViewModel() {
 					glossary: glossaryData.terms,
 					tags: tagsData.tags,
 					series: seriesData.series,
+					vaultAiThreads: vaultAiData.threads,
 					plugins: pluginsData.plugins,
 					pluginRuns: pluginsData.runs,
 					helperReachable: Boolean(liveData.helper?.reachable),
@@ -356,6 +435,34 @@ export function useMeetingSessionViewModel() {
 							if (!hasPendingSyncQuery) {
 								commitHistory({ view: 'live', meetingId: liveMtg.id, tagId: null }, 'replace')
 							}
+						} else if (initRoute.view === 'vault-ai') {
+							const threadId = initRoute.threadId ?? vaultAiData.threads[0]?.id ?? null
+							if (threadId) {
+								try {
+									await fetchVaultAiThread(threadId)
+									if (!hasPendingSyncQuery) {
+										commitHistory(
+											{ view: 'vault-ai', meetingId: null, tagId: null, threadId },
+											'replace',
+										)
+									}
+								} catch {
+									setState((prev) => ({
+										...prev,
+										activeView: 'vault-ai',
+										activeVaultAiThreadId: null,
+										activeVaultAiThread: null,
+									}))
+									if (!hasPendingSyncQuery) {
+										commitHistory({ view: 'vault-ai', meetingId: null, tagId: null }, 'replace')
+									}
+								}
+							} else if (!hasPendingSyncQuery) {
+								commitHistory(initRoute, 'replace')
+							}
+							if (targetId) {
+								await fetchMeetingDetail(targetId).catch(() => {})
+							}
 						} else {
 							if (initRoute.view !== 'review' && targetId) {
 								await fetchMeetingDetail(targetId)
@@ -387,7 +494,7 @@ export function useMeetingSessionViewModel() {
 				setLoading(false)
 			}
 		},
-		[commitHistory, fetchMeetingDetail],
+		[commitHistory, fetchMeetingDetail, fetchVaultAiThread],
 	)
 
 	useEffect(() => {
@@ -608,11 +715,31 @@ export function useMeetingSessionViewModel() {
 				commitHistory(nextRoute, 'push')
 				return
 			}
+			if (view === 'vault-ai') {
+				const existingId = snap.activeVaultAiThreadId ?? snap.vaultAiThreads[0]?.id ?? null
+				if (existingId && snap.activeVaultAiThread?.id !== existingId) {
+					setState((prev) => ({
+						...prev,
+						activeView: 'vault-ai',
+						activeVaultAiThreadId: existingId,
+					}))
+					commitHistory(
+						{ view: 'vault-ai', meetingId: null, tagId: null, threadId: existingId },
+						'push',
+					)
+					void fetchVaultAiThread(existingId).catch(() => {})
+					return
+				}
+				const nextRoute = deriveRouteFromState({ ...snap, activeView: 'vault-ai' })
+				setState((prev) => ({ ...prev, activeView: 'vault-ai' }))
+				commitHistory(nextRoute, 'push')
+				return
+			}
 			const nextRoute = deriveRouteFromState({ ...snap, activeView: view })
 			setState((prev) => ({ ...prev, activeView: view }))
 			commitHistory(nextRoute, 'push')
 		},
-		[commitHistory, fetchMeetingDetail],
+		[commitHistory, fetchMeetingDetail, fetchVaultAiThread],
 	)
 
 	const setSelectedTagId = useCallback(
@@ -1243,18 +1370,195 @@ export function useMeetingSessionViewModel() {
 		return (await res.json()) as { ok: boolean; fullPath: string }
 	}, [])
 
-	const askVaultCopilot = useCallback(async (question: string, meetingIds?: string[]) => {
-		const res = await fetch('/api/meetings/copilot', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ question, ...(meetingIds?.length ? { meetingIds } : {}) }),
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		return (await res.json()) as {
-			answer: string
-			citedMeetings: Array<{ id: string; title: string; createdAt: string }>
-		}
-	}, [])
+	const selectVaultAiThread = useCallback(
+		async (threadId: string | null) => {
+			if (!threadId) {
+				setState((prev) => ({
+					...prev,
+					activeView: 'vault-ai',
+					activeVaultAiThreadId: null,
+					activeVaultAiThread: null,
+				}))
+				commitHistory({ view: 'vault-ai', meetingId: null, tagId: null }, 'push')
+				return null
+			}
+			setState((prev) => ({
+				...prev,
+				activeView: 'vault-ai',
+				activeVaultAiThreadId: threadId,
+			}))
+			commitHistory({ view: 'vault-ai', meetingId: null, tagId: null, threadId }, 'push')
+			return fetchVaultAiThread(threadId)
+		},
+		[commitHistory, fetchVaultAiThread],
+	)
+
+	const createVaultAiThread = useCallback(
+		async (input?: {
+			title?: string
+			pinned?: boolean
+			mode?: VaultAiMode
+			reasoningEffort?: ReasoningEffort
+			scope?: Partial<VaultAiScope>
+		}) => {
+			const res = await fetch('/api/vault-ai/threads', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(input ?? {}),
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const { thread } = (await res.json()) as { thread: VaultAiThreadDetail }
+			const { messages: _m, ...summary } = thread
+			setState((prev) => ({
+				...prev,
+				activeView: 'vault-ai',
+				activeVaultAiThreadId: thread.id,
+				activeVaultAiThread: thread,
+				vaultAiThreads: [summary, ...prev.vaultAiThreads.filter((t) => t.id !== thread.id)],
+			}))
+			commitHistory({ view: 'vault-ai', meetingId: null, tagId: null, threadId: thread.id }, 'push')
+			return thread
+		},
+		[commitHistory],
+	)
+
+	const updateVaultAiThread = useCallback(
+		async (
+			threadId: string,
+			patch: {
+				title?: string
+				pinned?: boolean
+				mode?: VaultAiMode
+				reasoningEffort?: ReasoningEffort
+				scope?: Partial<VaultAiScope>
+			},
+		) => {
+			const res = await fetch(`/api/vault-ai/threads/${encodeURIComponent(threadId)}`, {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(patch),
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const { thread } = (await res.json()) as { thread: VaultAiThreadDetail }
+			const { messages: _m, ...summary } = thread
+			setState((prev) => ({
+				...prev,
+				vaultAiThreads: prev.vaultAiThreads.map((t) => (t.id === thread.id ? summary : t)),
+				activeVaultAiThread:
+					prev.activeVaultAiThreadId === thread.id ? thread : prev.activeVaultAiThread,
+			}))
+			return thread
+		},
+		[],
+	)
+
+	const deleteVaultAiThread = useCallback(
+		async (threadId: string) => {
+			const res = await fetch(`/api/vault-ai/threads/${encodeURIComponent(threadId)}`, {
+				method: 'DELETE',
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			let nextActiveId: string | null = null
+			setState((prev) => {
+				const remaining = prev.vaultAiThreads.filter((t) => t.id !== threadId)
+				const removedActive = prev.activeVaultAiThreadId === threadId
+				nextActiveId = removedActive ? (remaining[0]?.id ?? null) : prev.activeVaultAiThreadId
+				return {
+					...prev,
+					vaultAiThreads: remaining,
+					activeVaultAiThreadId: nextActiveId,
+					activeVaultAiThread: removedActive ? null : prev.activeVaultAiThread,
+				}
+			})
+			if (stateRef.current.activeView === 'vault-ai') {
+				commitHistory(
+					nextActiveId
+						? { view: 'vault-ai', meetingId: null, tagId: null, threadId: nextActiveId }
+						: { view: 'vault-ai', meetingId: null, tagId: null },
+					'replace',
+				)
+				if (nextActiveId) {
+					void fetchVaultAiThread(nextActiveId).catch(() => {})
+				}
+			}
+		},
+		[commitHistory, fetchVaultAiThread],
+	)
+
+	const sendVaultAiMessage = useCallback(
+		async (input: {
+			threadId?: string | null
+			question: string
+			mode?: VaultAiMode
+			reasoningEffort?: ReasoningEffort
+			scope?: Partial<VaultAiScope>
+		}) => {
+			const targetId = input.threadId || 'new'
+			const res = await fetch(`/api/vault-ai/threads/${encodeURIComponent(targetId)}/messages`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					question: input.question,
+					...(input.mode ? { mode: input.mode } : {}),
+					...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+					...(input.scope ? { scope: input.scope } : {}),
+				}),
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const data = (await res.json()) as {
+				thread: VaultAiThreadDetail
+				userMessage: VaultAiMessage
+				assistantMessage: VaultAiMessage
+			}
+			const { messages: _m, ...summary } = data.thread
+			setState((prev) => ({
+				...prev,
+				activeVaultAiThreadId: data.thread.id,
+				activeVaultAiThread: data.thread,
+				vaultAiThreads: [summary, ...prev.vaultAiThreads.filter((t) => t.id !== data.thread.id)],
+			}))
+			if (stateRef.current.activeView === 'vault-ai') {
+				commitHistory(
+					{ view: 'vault-ai', meetingId: null, tagId: null, threadId: data.thread.id },
+					targetId === 'new' ? 'push' : 'replace',
+				)
+			}
+			return data
+		},
+		[commitHistory],
+	)
+
+	const regenerateVaultAiMessage = useCallback(
+		async (
+			threadId: string,
+			options?: {
+				messageId?: string
+				mode?: VaultAiMode
+				reasoningEffort?: ReasoningEffort
+				scope?: Partial<VaultAiScope>
+			},
+		) => {
+			const res = await fetch(`/api/vault-ai/threads/${encodeURIComponent(threadId)}/regenerate`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(options ?? {}),
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const data = (await res.json()) as {
+				thread: VaultAiThreadDetail
+				assistantMessage: VaultAiMessage
+			}
+			const { messages: _m, ...summary } = data.thread
+			setState((prev) => ({
+				...prev,
+				activeVaultAiThreadId: data.thread.id,
+				activeVaultAiThread: data.thread,
+				vaultAiThreads: [summary, ...prev.vaultAiThreads.filter((t) => t.id !== data.thread.id)],
+			}))
+			return data
+		},
+		[],
+	)
 
 	const regenerateNotes = useCallback(async (meetingId: string, focus?: string) => {
 		setBusyAction(true)
@@ -1393,7 +1697,12 @@ export function useMeetingSessionViewModel() {
 		toggleAction,
 		submitAnnotation,
 		askCopilot,
-		askVaultCopilot,
+		selectVaultAiThread,
+		createVaultAiThread,
+		updateVaultAiThread,
+		deleteVaultAiThread,
+		sendVaultAiMessage,
+		regenerateVaultAiMessage,
 		regenerateNotes,
 		runPlugin,
 		saveSettings,

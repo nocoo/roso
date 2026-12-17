@@ -502,8 +502,8 @@ export function CloudSyncView({
 							<LayerCard.Description>
 								{local
 									? t(
-											`共享标签 ${local.counts.tags} 个 · 系列 ${local.counts.series} 个 · 词库 ${local.counts.glossaryTerms} 词`,
-											`${local.counts.tags} tags · ${local.counts.series} series · ${local.counts.glossaryTerms} glossary terms`,
+											`共享标签 ${local.counts.tags} 个 · 系列 ${local.counts.series} 个 · 词库 ${local.counts.glossaryTerms} 词 · 知识库 AI 对话 ${local.counts.vaultAiThreads} 组`,
+											`${local.counts.tags} tags · ${local.counts.series} series · ${local.counts.glossaryTerms} glossary terms · ${local.counts.vaultAiThreads} Vault AI chats`,
 										)
 									: t('正在加载本机同步明细…', 'Loading local sync inventory…')}
 							</LayerCard.Description>
@@ -650,8 +650,8 @@ export function CloudSyncView({
 							<LayerCard.Description>
 								{remote
 									? t(
-											`D1 账本：${remote.counts.meetings} 场会议 · ${remote.counts.tags} 标签 · ${remote.counts.series} 系列 · ${remote.counts.glossaryTerms} 热词 · R2 ${remote.counts.blobs} 对象 (${formatBytes(remote.counts.totalBlobBytes)})`,
-											`D1 ledger: ${remote.counts.meetings} meetings · ${remote.counts.tags} tags · ${remote.counts.series} series · ${remote.counts.glossaryTerms} terms · R2 ${remote.counts.blobs} objects (${formatBytes(remote.counts.totalBlobBytes)})`,
+											`D1 账本：${remote.counts.meetings} 场会议 · ${remote.counts.tags} 标签 · ${remote.counts.series} 系列 · ${remote.counts.glossaryTerms} 热词 · ${remote.counts.vaultAiThreads ?? 0} 组 AI 对话 · R2 ${remote.counts.blobs} 对象 (${formatBytes(remote.counts.totalBlobBytes)})`,
+											`D1 ledger: ${remote.counts.meetings} meetings · ${remote.counts.tags} tags · ${remote.counts.series} series · ${remote.counts.glossaryTerms} terms · ${remote.counts.vaultAiThreads ?? 0} AI chats · R2 ${remote.counts.blobs} objects (${formatBytes(remote.counts.totalBlobBytes)})`,
 										)
 									: t(
 											'登录 Cloudflare Access 后可实时查看 D1 与 R2 中的全部已同步会议及录音来源设备。',
