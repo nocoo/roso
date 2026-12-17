@@ -719,7 +719,7 @@ export function CloudSyncView({
 												</div>
 												<div className="flex flex-wrap items-center gap-x-basalt-space-lg gap-y-1 text-basalt-xs text-basalt-muted-foreground">
 													<span className="inline-flex items-center gap-basalt-space-md">
-														<Laptop className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
+														<Laptop className="size-basalt-icon-sm shrink-0 text-basalt-link" />
 														{t('录音来源机器：', 'Recorded on: ')}
 														<span className="font-medium text-basalt-foreground">
 															{m.sourceDeviceName ||

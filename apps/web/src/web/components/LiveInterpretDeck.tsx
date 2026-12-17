@@ -259,7 +259,7 @@ export function LiveInterpretControls({
 						<div className="flex items-start justify-between gap-basalt-space-sm">
 							<div className="min-w-0 space-y-0.5">
 								<div className="flex items-center gap-basalt-space-md">
-									<Headphones className="size-basalt-icon-lg shrink-0 text-basalt-primary" />
+									<Headphones className="size-basalt-icon-lg shrink-0 text-basalt-link" />
 									<Text size="sm" className="font-semibold">
 										{t('实时语音同传', 'Live Voice Interpret')}
 									</Text>
@@ -454,7 +454,7 @@ export function LiveInterpretControls({
 												{mode !== 'mic' ? (
 													<AlertTriangle className="size-basalt-icon shrink-0 text-basalt-warning" />
 												) : (
-													<Volume2 className="size-basalt-icon shrink-0 text-basalt-primary" />
+													<Volume2 className="size-basalt-icon shrink-0 text-basalt-link" />
 												)}
 												{mode !== 'mic'
 													? helperPlaybackSupported

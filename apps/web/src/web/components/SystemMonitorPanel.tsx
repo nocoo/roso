@@ -399,7 +399,7 @@ export function SystemMonitorPanel({
 									{(() => {
 										const CategoryIcon = CATEGORY_META[summary.latestEntry.kind].icon
 										return (
-											<CategoryIcon className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
+											<CategoryIcon className="size-basalt-icon-sm shrink-0 text-basalt-link" />
 										)
 									})()}
 									<span className="min-w-0 flex-1 truncate text-basalt-xs text-basalt-foreground">
@@ -523,7 +523,7 @@ export function SystemMonitorPanel({
 
 						{(filter === 'all' || filter === 'atd') && atdStats.total > 0 ? (
 							<div className="flex flex-wrap items-center gap-1.5 rounded-basalt-md bg-basalt-muted/40 px-2.5 py-1.5 text-basalt-xs">
-								<Scissors className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
+								<Scissors className="size-basalt-icon-sm shrink-0 text-basalt-link" />
 								<span className="font-medium text-basalt-foreground">
 									{t('ATD 分段决策', 'ATD Turn Detection')}
 								</span>
@@ -647,9 +647,9 @@ export function AudioCaptureDock({
 						className="relative flex size-10 items-center justify-center rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/45 text-basalt-foreground transition-colors hover:bg-basalt-accent"
 					>
 						{mode === 'remote' ? (
-							<Volume2 className="size-basalt-icon-lg shrink-0 text-basalt-primary" />
+							<Volume2 className="size-basalt-icon-lg shrink-0 text-basalt-link" />
 						) : (
-							<Mic className="size-basalt-icon-lg shrink-0 text-basalt-primary" />
+							<Mic className="size-basalt-icon-lg shrink-0 text-basalt-link" />
 						)}
 						<span
 							aria-hidden="true"
@@ -688,7 +688,7 @@ export function AudioCaptureDock({
 					onClick={toggleMic}
 				>
 					{micOn ? (
-						<Mic className="size-basalt-icon shrink-0 text-basalt-primary" />
+						<Mic className="size-basalt-icon shrink-0 text-basalt-link" />
 					) : (
 						<MicOff className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
 					)}
@@ -716,7 +716,7 @@ export function AudioCaptureDock({
 					onClick={toggleSpeaker}
 				>
 					{speakerOn ? (
-						<Volume2 className="size-basalt-icon shrink-0 text-basalt-primary" />
+						<Volume2 className="size-basalt-icon shrink-0 text-basalt-link" />
 					) : (
 						<VolumeX className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
 					)}

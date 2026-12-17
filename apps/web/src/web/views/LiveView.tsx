@@ -1100,7 +1100,7 @@ function AgentStatusCapsule({
 					<div className="flex items-start justify-between gap-basalt-space-sm">
 						<div className="min-w-0">
 							<div className="flex items-center gap-basalt-space-md">
-								<Icon className="size-basalt-icon shrink-0 text-basalt-primary" />
+								<Icon className="size-basalt-icon shrink-0 text-basalt-link" />
 								<Text size="sm" className="truncate font-semibold">
 									{chip.title}
 								</Text>
@@ -1363,7 +1363,7 @@ function SpeakerOverridePill({
 										</span>
 									) : null}
 									{isCurrent ? (
-										<Check className="size-basalt-icon shrink-0 text-basalt-primary" />
+										<Check className="size-basalt-icon shrink-0 text-basalt-link" />
 									) : null}
 								</button>
 							)

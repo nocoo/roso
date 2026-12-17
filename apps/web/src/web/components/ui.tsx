@@ -401,7 +401,7 @@ export function NoteComposer({
 						onClick={onCancel}
 					/>
 				</div>
-				<blockquote className="border-l-2 border-basalt-primary pl-basalt-space-md text-basalt-sm text-basalt-muted-foreground">
+				<blockquote className="border-l-2 border-basalt-link pl-basalt-space-md text-basalt-sm text-basalt-muted-foreground">
 					{target.quote}
 				</blockquote>
 				<Separator />

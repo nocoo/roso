@@ -539,7 +539,7 @@ export function ReviewView({
 									{t('导出文档', 'Export Document')}
 								</DropdownMenuItem>
 								<DropdownMenuItem onSelect={() => setRunningPlugin('weekly-report')}>
-									<Mail className="size-basalt-icon-lg shrink-0 text-indigo-500" />
+									<Mail className="size-basalt-icon-lg shrink-0 text-basalt-link" />
 									{t('跟进邮件', 'Follow-up Email')}
 								</DropdownMenuItem>
 								<DropdownMenuSeparator />
@@ -1152,7 +1152,7 @@ export function ReviewView({
 						<LayerCard className="flex min-h-0 flex-1 flex-col" data-testid="review-copilot-panel">
 							<LayerCard.Header divided>
 								<div className="flex items-center gap-basalt-space-lg">
-									<Sparkles className="size-basalt-icon-lg shrink-0 text-basalt-primary" />
+									<Sparkles className="size-basalt-icon-lg shrink-0 text-basalt-link" />
 									<LayerCard.Title>{t('会后 AI 复盘助手', 'Post-Meeting Copilot')}</LayerCard.Title>
 								</div>
 							</LayerCard.Header>

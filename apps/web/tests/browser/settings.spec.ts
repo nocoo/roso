@@ -140,10 +140,18 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 		await pluginSwitch.click()
 		await expect(pluginSwitch).toBeChecked()
 
-		// Toggle Appearance theme in Settings
+		// Toggle Appearance theme in Settings and verify lifted dark-mode accent contrast
 		const appearance = page.locator('#set-appearance')
 		await appearance.getByRole('radio', { name: '深色' }).click()
 		await expect(page.locator('html')).toHaveClass(/dark/)
+		const darkLinkLightness = await page.evaluate(() => {
+			const raw = getComputedStyle(document.documentElement)
+				.getPropertyValue('--basalt-link')
+				.trim()
+			const parts = raw.split(/\s+/)
+			return Number.parseFloat((parts[2] ?? '0').replace('%', ''))
+		})
+		expect(darkLinkLightness).toBeGreaterThanOrEqual(75)
 		await appearance.getByRole('radio', { name: '浅色' }).click()
 		await expect(page.locator('html')).not.toHaveClass(/dark/)
 	})

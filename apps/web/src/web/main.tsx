@@ -13,7 +13,7 @@ if (rootEl) {
 			<ThemeProvider>
 				<AccentProvider
 					defaultAccent="primary"
-					paletteOverrides={{ primary: { light: '252 78% 64%', dark: '252 88% 74%' } }}
+					paletteOverrides={{ primary: { light: '252 78% 64%', dark: '252 86% 78%' } }}
 				>
 					<I18nProvider>
 						<LinkProvider>

@@ -574,7 +574,7 @@ export function MeetingsView({
 					<div className="roso-vault-ai-inner space-y-basalt-space-md">
 						<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
 							<div className="flex items-center gap-basalt-space-lg">
-								<Sparkles className="size-basalt-icon-lg shrink-0 text-basalt-primary" />
+								<Sparkles className="size-basalt-icon-lg shrink-0 text-basalt-link" />
 								<Text size="sm" bold>
 									{t('跨会议知识库 AI', 'Cross-Meeting Vault AI')}
 								</Text>
@@ -1212,7 +1212,7 @@ export function MeetingsView({
 												{t('合并 PDF 报告', 'Combined PDF Report')}
 											</DropdownMenuItem>
 											<DropdownMenuItem onSelect={() => setRunningPlugin('weekly-report')}>
-												<Mail className="size-basalt-icon-lg shrink-0 text-indigo-500" />
+												<Mail className="size-basalt-icon-lg shrink-0 text-basalt-link" />
 												{t('汇总待办周报', 'Weekly Action Digest')}
 											</DropdownMenuItem>
 										</DropdownMenuContent>
@@ -1534,14 +1534,14 @@ export function NewMeetingModal({
 					<LayerCard padding="sm" className="space-y-basalt-space-xs">
 						{mode === 'dual' || mode === 'mic' ? (
 							<div className="flex items-center gap-basalt-space-sm text-basalt-sm text-basalt-foreground">
-								<AudioLines className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
+								<AudioLines className="size-basalt-icon-sm shrink-0 text-basalt-link" />
 								<span>{t('麦克风 · 默认输入设备', 'Microphone · Default Input')}</span>
 								<AudioLevelMeter active label={t('麦克风电平', 'Mic level')} />
 							</div>
 						) : null}
 						{mode === 'dual' || mode === 'remote' ? (
 							<div className="flex items-center gap-basalt-space-sm text-basalt-sm text-basalt-foreground">
-								<AudioLines className="size-basalt-icon-sm shrink-0 text-basalt-primary" />
+								<AudioLines className="size-basalt-icon-sm shrink-0 text-basalt-link" />
 								<span>{t('扬声器 · ScreenCaptureKit', 'Speaker · ScreenCaptureKit')}</span>
 								<AudioLevelMeter active label={t('系统音频电平', 'System audio level')} />
 							</div>
