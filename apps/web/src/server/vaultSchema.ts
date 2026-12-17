@@ -1,7 +1,51 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { PluginRunRecord, TranscriptTurn, UserAnnotation } from '../shared/types.ts'
+import type {
+	PluginRunRecord,
+	PostMeetingNotes,
+	TranscriptTurn,
+	UserAnnotation,
+	WorkspaceDocument,
+} from '../shared/types.ts'
 
-export const VAULT_SCHEMA_VERSION = 6
+export const VAULT_SCHEMA_VERSION = 7
+
+export function extractWorkspaceTextLines(ws: Partial<WorkspaceDocument> | undefined): string[] {
+	if (!ws) return []
+	const lines: string[] = []
+	if (ws.executiveSummary?.overview) lines.push(ws.executiveSummary.overview)
+	for (const d of ws.executiveSummary?.decisions ?? []) lines.push(d)
+	for (const a of ws.executiveSummary?.actions ?? []) {
+		lines.push(a.owner ? `${a.text} @${a.owner}` : a.text)
+	}
+	for (const e of ws.entities ?? []) {
+		lines.push(
+			[e.name, ...(e.aliases ?? []), e.speakerLabel ?? '', e.relation ?? '']
+				.filter(Boolean)
+				.join(' '),
+		)
+	}
+	for (const node of ws.timelineNodes ?? []) {
+		if (node.title) lines.push(node.title)
+		for (const block of node.blocks ?? []) {
+			if (block.type === 'markdown') lines.push(block.content)
+			else if (block.type === 'list') lines.push(...block.items.map((it) => it.text))
+			else if (block.type === 'diagram') lines.push(block.caption, ...block.steps)
+			else if (block.type === 'wireframe') lines.push(block.title)
+		}
+	}
+	return lines.filter(Boolean)
+}
+
+export function extractNotesTextLines(notes: Partial<PostMeetingNotes> | undefined): string[] {
+	if (!notes) return []
+	const lines: string[] = []
+	if (notes.overview) lines.push(notes.overview)
+	for (const d of notes.decisions ?? []) lines.push(d)
+	for (const a of notes.actions ?? []) lines.push(a.owner ? `${a.text} @${a.owner}` : a.text)
+	for (const r of notes.risks ?? []) lines.push(r)
+	for (const c of notes.chapters ?? []) lines.push(c.label)
+	return lines.filter(Boolean)
+}
 
 export function configureSqlitePragmas(db: DatabaseSync): void {
 	db.exec(`
@@ -155,7 +199,8 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 		CREATE VIRTUAL TABLE IF NOT EXISTS meetings_fts USING fts5(
 			meeting_id UNINDEXED,
 			title,
-			body_text
+			body_text,
+			tokenize='trigram'
 		);
 	`)
 	createVaultSyncTables(db)
@@ -200,6 +245,13 @@ export function createVaultAiTables(db: DatabaseSync): void {
 		);
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_ai_messages_thread_seq
 			ON vault_ai_messages (thread_id, seq);
+
+		CREATE VIRTUAL TABLE IF NOT EXISTS vault_ai_fts USING fts5(
+			thread_id UNINDEXED,
+			title,
+			content_text,
+			tokenize='trigram'
+		);
 	`)
 }
 
@@ -254,8 +306,9 @@ export function createVaultSyncTables(db: DatabaseSync): void {
 			updated_at TEXT NOT NULL,
 			PRIMARY KEY (entity_type, entity_id)
 		);
-		CREATE INDEX IF NOT EXISTS idx_sync_entities_dirty
-			ON sync_entities (dirty, entity_type);
+		CREATE INDEX IF NOT EXISTS idx_sync_entities_dirty_pending
+			ON sync_entities (entity_type, updated_at ASC)
+			WHERE dirty = 1;
 
 		CREATE TABLE IF NOT EXISTS sync_blobs (
 			meeting_id TEXT NOT NULL,
@@ -352,11 +405,6 @@ function migrateV1ToV2(db: DatabaseSync): void {
 		db,
 		'plugin_runs',
 		'SELECT run_id, scope, meeting_ids_json, run_json, created_at FROM plugin_runs',
-	)
-	const oldFts = selectIfTableExists(
-		db,
-		'meetings_fts',
-		'SELECT meeting_id, title, body_text FROM meetings_fts',
 	)
 
 	db.exec('PRAGMA foreign_keys = OFF')
@@ -562,14 +610,8 @@ function migrateV1ToV2(db: DatabaseSync): void {
 			), 0)
 		`)
 
-		const insertFts = db.prepare(
-			'INSERT INTO meetings_fts (meeting_id, title, body_text) VALUES (?, ?, ?)',
-		)
-		for (const f of oldFts) {
-			const mid = String(f.meeting_id)
-			if (validMeetingIds.has(mid)) {
-				insertFts.run(mid, asStr(f.title), asStr(f.body_text))
-			}
+		for (const mid of validMeetingIds) {
+			rebuildMeetingFtsRow(db, mid)
 		}
 
 		db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
@@ -579,6 +621,136 @@ function migrateV1ToV2(db: DatabaseSync): void {
 		throw err
 	} finally {
 		db.exec('PRAGMA foreign_keys = ON')
+	}
+}
+
+export function rebuildMeetingFtsRow(db: DatabaseSync, meetingId: string): void {
+	const row = db
+		.prepare(
+			`SELECT m.rowid AS row_id, m.title, m.scene, m.description, m.agenda, m.snippet,
+				m.overview, m.decisions_json, d.workspace_json, d.notes_json
+			 FROM meetings m
+			 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
+			 WHERE m.id = ?`,
+		)
+		.get(meetingId) as Record<string, unknown> | undefined
+	if (!row) return
+
+	const rowId = Number(row.row_id)
+	const turnRows = db
+		.prepare(
+			'SELECT speaker, text, translation FROM transcript_turns WHERE meeting_id = ? ORDER BY seq ASC',
+		)
+		.all(meetingId) as Array<{ speaker: string; text: string; translation: string | null }>
+
+	const annRows = db
+		.prepare('SELECT quote, note FROM annotations WHERE meeting_id = ? ORDER BY seq DESC')
+		.all(meetingId) as Array<{ quote: string; note: string }>
+
+	const decisions = safeParseJson<string[]>(row.decisions_json, [])
+	const workspace = safeParseJson<Partial<WorkspaceDocument> | undefined>(
+		row.workspace_json,
+		undefined,
+	)
+	const notes = safeParseJson<Partial<PostMeetingNotes> | undefined>(row.notes_json, undefined)
+
+	const body = [
+		asStr(row.scene),
+		asStr(row.description),
+		asStr(row.agenda),
+		asStr(row.snippet),
+		asStr(row.overview),
+		...decisions,
+		...extractWorkspaceTextLines(workspace),
+		...extractNotesTextLines(notes),
+		...turnRows.map((t) =>
+			t.translation ? `${t.speaker} ${t.text} ${t.translation}` : `${t.speaker} ${t.text}`,
+		),
+		...annRows.map((a) => `${a.quote} ${a.note}`),
+	]
+		.filter(Boolean)
+		.join('\n')
+
+	db.prepare('DELETE FROM meetings_fts WHERE rowid = ?').run(rowId)
+	db.prepare(
+		'INSERT INTO meetings_fts (rowid, meeting_id, title, body_text) VALUES (?, ?, ?, ?)',
+	).run(rowId, meetingId, asStr(row.title), body)
+}
+
+export function deleteMeetingFtsRow(db: DatabaseSync, meetingId: string): void {
+	const row = db.prepare('SELECT rowid AS row_id FROM meetings WHERE id = ?').get(meetingId) as
+		| { row_id: number }
+		| undefined
+	if (row) {
+		db.prepare('DELETE FROM meetings_fts WHERE rowid = ?').run(Number(row.row_id))
+	} else {
+		db.prepare('DELETE FROM meetings_fts WHERE meeting_id = ?').run(meetingId)
+	}
+}
+
+export function rebuildVaultAiFtsRow(db: DatabaseSync, threadId: string): void {
+	const row = db
+		.prepare('SELECT rowid AS row_id, title FROM vault_ai_threads WHERE id = ?')
+		.get(threadId) as { row_id: number; title: string } | undefined
+	if (!row) return
+
+	const msgRows = db
+		.prepare('SELECT content FROM vault_ai_messages WHERE thread_id = ? ORDER BY seq ASC')
+		.all(threadId) as Array<{ content: string }>
+
+	const contentText = msgRows.map((m) => m.content).join('\n')
+	db.prepare('DELETE FROM vault_ai_fts WHERE rowid = ?').run(Number(row.row_id))
+	db.prepare(
+		'INSERT INTO vault_ai_fts (rowid, thread_id, title, content_text) VALUES (?, ?, ?, ?)',
+	).run(Number(row.row_id), threadId, row.title, contentText)
+}
+
+export function deleteVaultAiFtsRow(db: DatabaseSync, threadId: string): void {
+	const row = db
+		.prepare('SELECT rowid AS row_id FROM vault_ai_threads WHERE id = ?')
+		.get(threadId) as { row_id: number } | undefined
+	if (row) {
+		db.prepare('DELETE FROM vault_ai_fts WHERE rowid = ?').run(Number(row.row_id))
+	} else {
+		db.prepare('DELETE FROM vault_ai_fts WHERE thread_id = ?').run(threadId)
+	}
+}
+
+function migrateToV7Indexes(db: DatabaseSync): void {
+	db.exec('BEGIN IMMEDIATE')
+	try {
+		db.exec(`
+			DROP INDEX IF EXISTS idx_sync_entities_dirty;
+			DROP TABLE IF EXISTS meetings_fts;
+			CREATE VIRTUAL TABLE meetings_fts USING fts5(
+				meeting_id UNINDEXED,
+				title,
+				body_text,
+				tokenize='trigram'
+			);
+			DROP TABLE IF EXISTS vault_ai_fts;
+			CREATE VIRTUAL TABLE vault_ai_fts USING fts5(
+				thread_id UNINDEXED,
+				title,
+				content_text,
+				tokenize='trigram'
+			);
+		`)
+
+		const meetingRows = db.prepare('SELECT id FROM meetings').all() as Array<{ id: string }>
+		for (const row of meetingRows) {
+			rebuildMeetingFtsRow(db, row.id)
+		}
+
+		const threadRows = db.prepare('SELECT id FROM vault_ai_threads').all() as Array<{ id: string }>
+		for (const row of threadRows) {
+			rebuildVaultAiFtsRow(db, row.id)
+		}
+
+		db.exec('COMMIT')
+	} catch (err) {
+		db.exec('ROLLBACK')
+		throw err
 	}
 }
 
@@ -595,6 +767,9 @@ export function initializeVaultDatabase(db: DatabaseSync): void {
 		createVaultUsageTables(db)
 		createVaultAiTables(db)
 		ensureMeetingsSourceDeviceColumns(db)
+		if (version < 7) {
+			migrateToV7Indexes(db)
+		}
 		db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
 		return
 	}

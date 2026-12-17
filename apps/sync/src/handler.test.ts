@@ -29,6 +29,7 @@ const MIGRATION_SQL = [
 	readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'),
 	readFileSync(new URL('../migrations/0002_source_device.sql', import.meta.url), 'utf8'),
 	readFileSync(new URL('../migrations/0003_vault_ai_threads.sql', import.meta.url), 'utf8'),
+	readFileSync(new URL('../migrations/0004_sync_indexes.sql', import.meta.url), 'utf8'),
 ].join('\n')
 
 function createMockD1(): { d1: D1DatabaseLike; db: DatabaseSync } {
@@ -1013,6 +1014,61 @@ describe('roso-sync Worker HTTP end-to-end', () => {
 			assert.equal(delAgainRes.status, 200)
 		} finally {
 			close()
+		}
+	})
+
+	it('uses partial active-row and covering D1 indexes across sync hot queries (0004)', () => {
+		const { db } = createMockD1()
+		try {
+			const planText = (sql: string, ...params: SQLInputValue[]) =>
+				(
+					db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{
+						detail: string
+					}>
+				)
+					.map((r) => r.detail)
+					.join(' | ')
+
+			assert.match(
+				planText(
+					'SELECT id FROM meetings WHERE user_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC',
+					'usr_1',
+				),
+				/idx_meetings_user_active_updated/,
+			)
+			assert.match(
+				planText(
+					'SELECT id FROM tags WHERE user_id = ? AND name_lower = ? AND deleted_at IS NULL',
+					'usr_1',
+					'arch',
+				),
+				/idx_tags_user_active_name/,
+			)
+			assert.match(
+				planText('SELECT COUNT(*) FROM tags WHERE user_id = ? AND deleted_at IS NULL', 'usr_1'),
+				/COVERING INDEX idx_tags_user_active_name/,
+			)
+			assert.match(
+				planText(
+					'SELECT id FROM meeting_series WHERE user_id = ? AND name_lower = ? AND deleted_at IS NULL',
+					'usr_1',
+					'weekly',
+				),
+				/idx_series_user_active_name/,
+			)
+			assert.match(
+				planText(
+					'SELECT COUNT(*) FROM vault_ai_threads WHERE user_id = ? AND deleted_at IS NULL',
+					'usr_1',
+				),
+				/COVERING INDEX idx_vault_ai_threads_user_active/,
+			)
+			assert.match(
+				planText('SELECT r2_key FROM blobs WHERE user_id = ? AND meeting_id = ?', 'usr_1', 'mtg-1'),
+				/COVERING INDEX idx_blobs_user_meeting_r2/,
+			)
+		} finally {
+			db.close()
 		}
 	})
 })

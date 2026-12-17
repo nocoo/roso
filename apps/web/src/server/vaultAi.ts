@@ -1,5 +1,6 @@
 import type {
 	MeetingSummary,
+	PostMeetingNotes,
 	ReasoningEffort,
 	StatsRange,
 	UiLocale,
@@ -8,6 +9,7 @@ import type {
 	VaultAiMode,
 	VaultAiScope,
 	VaultAiToolTrace,
+	WorkspaceDocument,
 } from '../shared/types.ts'
 import type { LlmProvider, LlmToolCall, LlmToolDefinition } from './providers.ts'
 import type { LlmTokenUsage } from './usageStats.ts'
@@ -201,20 +203,22 @@ export function buildVaultAiSystemPrompt(
 		.join('\n')
 }
 
-function summarizeMeetingDigest(vault: WorkspaceVault, summary: MeetingSummary): string {
-	const detail = vault.getMeeting(summary.id)
+function summarizeMeetingDigest(
+	summary: MeetingSummary,
+	doc?: { notes: PostMeetingNotes; workspace: WorkspaceDocument },
+): string {
 	const date = summary.createdAt.slice(0, 10)
-	const overview = detail?.notes.overview || summary.overview || summary.snippet || '暂无摘要'
-	const decisions = (detail?.notes.decisions.length ? detail.notes.decisions : summary.decisions)
+	const overview = doc?.notes.overview || summary.overview || summary.snippet || '暂无摘要'
+	const decisions = (doc?.notes.decisions.length ? doc.notes.decisions : summary.decisions)
 		.slice(0, 6)
 		.join('；')
-	const openActions = (detail?.notes.actions ?? [])
+	const openActions = (doc?.notes.actions ?? [])
 		.filter((a) => !a.done)
 		.slice(0, 6)
 		.map((a) => `${a.text}${a.owner ? `(${a.owner})` : ''}`)
 		.join('；')
-	const risks = (detail?.notes.risks ?? []).slice(0, 4).join('；')
-	const entities = (detail?.workspace.entities ?? [])
+	const risks = (doc?.notes.risks ?? []).slice(0, 4).join('；')
+	const entities = (doc?.workspace.entities ?? [])
 		.slice(0, 8)
 		.map((e) => `${e.name}${e.relation ? `:${e.relation}` : ''}`)
 		.join('、')
@@ -271,10 +275,11 @@ export function buildVaultAiUserPrompt(options: {
 		}
 	}
 	const meetingById = new Map(scopedMeetings.map((m) => [m.id, m]))
+	const preloadedDocs = vault.getMeetingDocumentsByIds(preloadedIds)
 	const preloadedDigests = preloadedIds
 		.map((id) => meetingById.get(id))
 		.filter((m): m is MeetingSummary => Boolean(m))
-		.map((m) => summarizeMeetingDigest(vault, m))
+		.map((m) => summarizeMeetingDigest(m, preloadedDocs.get(m.id)))
 
 	const recentHistory = history.slice(-8).map((msg) => {
 		const content = msg.content.length > 1200 ? `${msg.content.slice(0, 1200)}…` : msg.content
@@ -469,11 +474,12 @@ export function executeVaultAiTool(options: {
 			owner: string
 			done: boolean
 		}> = []
+		const docsById = vault.getMeetingDocumentsByIds(scopedMeetings.map((m) => m.id))
 		for (const summary of scopedMeetings) {
 			if (items.length >= limit) break
-			const detail = vault.getMeeting(summary.id)
-			if (!detail) continue
-			for (const act of detail.notes.actions) {
+			const doc = docsById.get(summary.id)
+			if (!doc) continue
+			for (const act of doc.notes.actions) {
 				if (status === 'open' && act.done) continue
 				if (status === 'done' && !act.done) continue
 				if (ownerFilter && !(act.owner ?? '').toLowerCase().includes(ownerFilter)) continue
@@ -513,16 +519,17 @@ export function executeVaultAiTool(options: {
 			decisions: string[]
 			risks: string[]
 		}> = []
+		const docsById = vault.getMeetingDocumentsByIds(chronological.map((m) => m.id))
 		for (const summary of chronological) {
 			if (entries.length >= limit) break
-			const detail = vault.getMeeting(summary.id)
-			if (!detail) continue
+			const doc = docsById.get(summary.id)
+			if (!doc) continue
 			const decisions = keyword
-				? detail.notes.decisions.filter((d) => d.toLowerCase().includes(keyword))
-				: detail.notes.decisions
+				? doc.notes.decisions.filter((d) => d.toLowerCase().includes(keyword))
+				: doc.notes.decisions
 			const risks = keyword
-				? detail.notes.risks.filter((r) => r.toLowerCase().includes(keyword))
-				: detail.notes.risks
+				? doc.notes.risks.filter((r) => r.toLowerCase().includes(keyword))
+				: doc.notes.risks
 			if (decisions.length === 0 && risks.length === 0) continue
 			entries.push({
 				meetingId: summary.id,
@@ -547,15 +554,18 @@ export function executeVaultAiTool(options: {
 	}
 
 	if (call.name === 'search_transcript_quotes') {
-		const query = String(args.query ?? '')
-			.trim()
-			.toLowerCase()
+		const rawQuery = String(args.query ?? '').trim()
 		const targetMeetingId = String(args.meetingId ?? '').trim()
 		const limit = Math.max(1, Math.min(20, Number(args.limit ?? 10) || 10))
-		if (!query) return { quotes: [] }
+		if (!rawQuery) return { quotes: [] }
 		const pool = targetMeetingId
 			? scopedMeetings.filter((m) => m.id === targetMeetingId)
 			: scopedMeetings
+		const turnHits = vault.searchTranscriptTurns({
+			query: rawQuery,
+			meetingIds: pool.map((m) => m.id),
+			limit,
+		})
 		const quotes: Array<{
 			meetingId: string
 			title: string
@@ -565,40 +575,31 @@ export function executeVaultAiTool(options: {
 			startSec: number
 			text: string
 		}> = []
-		for (const summary of pool) {
-			if (quotes.length >= limit) break
-			const detail = vault.getMeeting(summary.id)
-			if (!detail) continue
-			for (const turn of detail.turns) {
-				if (
-					turn.text.toLowerCase().includes(query) ||
-					(turn.translation ?? '').toLowerCase().includes(query)
-				) {
-					const startSec = Math.floor(turn.startMs / 1000)
-					quotes.push({
-						meetingId: summary.id,
-						title: summary.title,
-						date: summary.createdAt.slice(0, 10),
-						speaker: turn.speaker,
-						at: turn.at,
-						startSec,
-						text: turn.text.slice(0, 300),
-					})
-					recordCitation(citations, summary, {
-						excerpt: `${turn.speaker}: ${turn.text}`,
-						turnAt: turn.at,
-						turnStartSec: startSec,
-					})
-					if (quotes.length >= limit) break
-				}
-			}
+		for (const hit of turnHits) {
+			const summary = scopedById.get(hit.meetingId)
+			if (!summary) continue
+			const startSec = Math.floor(hit.turn.startMs / 1000)
+			quotes.push({
+				meetingId: summary.id,
+				title: summary.title,
+				date: summary.createdAt.slice(0, 10),
+				speaker: hit.turn.speaker,
+				at: hit.turn.at,
+				startSec,
+				text: hit.turn.text.slice(0, 300),
+			})
+			recordCitation(citations, summary, {
+				excerpt: `${hit.turn.speaker}: ${hit.turn.text}`,
+				turnAt: hit.turn.at,
+				turnStartSec: startSec,
+			})
 		}
 		toolTrace.push({
 			name: call.name,
 			summary:
 				locale === 'en'
-					? `Found ${quotes.length} transcript quotes for "${String(args.query ?? '').trim()}"`
-					: `检索原话「${String(args.query ?? '').trim()}」命中 ${quotes.length} 条`,
+					? `Found ${quotes.length} transcript quotes for "${rawQuery}"`
+					: `检索原话「${rawQuery}」命中 ${quotes.length} 条`,
 		})
 		return { quotes }
 	}

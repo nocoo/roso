@@ -527,28 +527,56 @@ export function getWorkspaceUsageStats(
 		.prepare(
 			`SELECT
 				m.id, m.title, m.scene, m.status, m.mode, m.dir_name,
-				m.duration_sec, m.turn_count, m.artifact_count, m.created_at,
-				COALESCE(t.transcript_chars, 0) AS transcript_chars,
-				COALESCE(t.translation_chars, 0) AS translation_chars,
-				COALESCE(a.ann_count, 0) AS ann_count
+				m.duration_sec, m.turn_count, m.artifact_count, m.created_at
 			 FROM meetings m
-			 LEFT JOIN (
-				SELECT
-					meeting_id,
-					COALESCE(SUM(LENGTH(text)), 0) AS transcript_chars,
-					COALESCE(SUM(CASE WHEN translation IS NOT NULL THEN LENGTH(translation) ELSE 0 END), 0) AS translation_chars
-				FROM transcript_turns
-				GROUP BY meeting_id
-			 ) t ON t.meeting_id = m.id
-			 LEFT JOIN (
-				SELECT meeting_id, COUNT(*) AS ann_count
-				FROM annotations
-				GROUP BY meeting_id
-			 ) a ON a.meeting_id = m.id
 			 ${meetingWhere}
 			 ORDER BY m.created_at DESC`,
 		)
 		.all(...meetingParams) as Array<Record<string, unknown>>
+
+	const turnAggByMeeting = new Map<string, { transcriptChars: number; translationChars: number }>()
+	const annCountByMeeting = new Map<string, number>()
+	if (meetingRows.length > 0) {
+		const matchedIds = meetingRows.map((r) => String(r.id))
+		const chunkSize = 400
+		for (let i = 0; i < matchedIds.length; i += chunkSize) {
+			const slice = matchedIds.slice(i, i + chunkSize)
+			const placeholders = slice.map(() => '?').join(', ')
+			const turnRows = db
+				.prepare(
+					`SELECT
+						meeting_id,
+						COALESCE(SUM(LENGTH(text)), 0) AS transcript_chars,
+						COALESCE(SUM(CASE WHEN translation IS NOT NULL THEN LENGTH(translation) ELSE 0 END), 0) AS translation_chars
+					 FROM transcript_turns
+					 WHERE meeting_id IN (${placeholders})
+					 GROUP BY meeting_id`,
+				)
+				.all(...slice) as Array<{
+				meeting_id: string
+				transcript_chars: number
+				translation_chars: number
+			}>
+			for (const tr of turnRows) {
+				turnAggByMeeting.set(tr.meeting_id, {
+					transcriptChars: Number(tr.transcript_chars ?? 0),
+					translationChars: Number(tr.translation_chars ?? 0),
+				})
+			}
+
+			const annRows = db
+				.prepare(
+					`SELECT meeting_id, COUNT(*) AS ann_count
+					 FROM annotations
+					 WHERE meeting_id IN (${placeholders})
+					 GROUP BY meeting_id`,
+				)
+				.all(...slice) as Array<{ meeting_id: string; ann_count: number }>
+			for (const ar of annRows) {
+				annCountByMeeting.set(ar.meeting_id, Number(ar.ann_count ?? 0))
+			}
+		}
+	}
 
 	const eventConds: string[] = []
 	const eventParams: SQLInputValue[] = []
@@ -561,12 +589,14 @@ export function getWorkspaceUsageStats(
 		eventParams.push(scene)
 	}
 	const eventWhere = eventConds.length > 0 ? `WHERE ${eventConds.join(' AND ')}` : ''
+	const eventFrom = scene
+		? 'FROM usage_events ue JOIN meetings m ON m.id = ue.meeting_id'
+		: 'FROM usage_events ue'
 
 	const eventRows = db
 		.prepare(
 			`SELECT ue.*
-			 FROM usage_events ue
-			 LEFT JOIN meetings m ON m.id = ue.meeting_id
+			 ${eventFrom}
 			 ${eventWhere}
 			 ORDER BY ue.created_at DESC`,
 		)
@@ -657,9 +687,10 @@ export function getWorkspaceUsageStats(
 		const status = String(row.status) as MeetingStatus
 		const durationSec = Number(row.duration_sec ?? 0)
 		const turnCount = Number(row.turn_count ?? 0)
-		const transcriptChars = Number(row.transcript_chars ?? 0)
-		const translationChars = Number(row.translation_chars ?? 0)
-		const annCount = Number(row.ann_count ?? 0)
+		const turnAgg = turnAggByMeeting.get(id)
+		const transcriptChars = turnAgg?.transcriptChars ?? 0
+		const translationChars = turnAgg?.translationChars ?? 0
+		const annCount = annCountByMeeting.get(id) ?? 0
 		const artifactCount = Number(row.artifact_count ?? 0)
 		const createdAt = String(row.created_at)
 

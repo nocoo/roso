@@ -1120,4 +1120,156 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			vault.close()
 		}
 	})
+
+	it('migrates v6 to v7 trigram FTS5 indexes, enforces indexed query plans, and serves batch Vault AI lookups', () => {
+		const root = mkdtempSync(join(tmpdir(), 'roso-vault-v6-v7-'))
+		tempDirs.push(root)
+		mkdirSync(join(root, '.roso'), { recursive: true })
+		const dbPath = join(root, '.roso', 'roso.sqlite')
+
+		// Seed a v6 database with legacy unicode61 meetings_fts, old idx_sync_entities_dirty, and no vault_ai_fts
+		const v6Vault = new WorkspaceVault(root)
+		const tagArch = v6Vault.createTag({ name: '云原生架构', color: 'blue' })
+		const seriesWeekly = v6Vault.createSeries('每周研发例会')
+		const mtg = v6Vault.createMeeting({
+			title: 'Anthropic Messages API 回顾',
+			scene: '技术评审',
+			seriesId: seriesWeekly.id,
+			tagIds: [tagArch.id],
+			agenda: '评估流式工具调用延迟',
+		})
+		v6Vault.appendOrUpdateTurn(mtg.id, {
+			id: 't-v6-1',
+			at: '00:12',
+			track: 'remote',
+			speaker: '嘉宾A',
+			text: '我们观测到流式缓存命中率提升了三倍。',
+			translation: 'Observed a 3x boost in streaming cache hit rate.',
+			startMs: 12_000,
+			endMs: 18_000,
+			final: true,
+		})
+		v6Vault.saveNotes(mtg.id, {
+			overview: '确认采用流式缓存架构。',
+			decisions: ['全量接入 Trigram 检索索引'],
+			actions: [{ id: 'a1', text: '补齐查询计划验证', owner: 'Alice', done: false }],
+			risks: ['旧库升级需原子化事务'],
+			chapters: [],
+		})
+		const thread = v6Vault.createVaultAiThread({ title: '检索性能专项复盘' })
+		v6Vault.appendVaultAiMessage(thread.id, {
+			role: 'user',
+			content: '汇总流式缓存相关的架构决策',
+		})
+		v6Vault.appendVaultAiMessage(thread.id, {
+			role: 'assistant',
+			content: '已决定全量接入 Trigram 索引以加速中文子串检索。',
+		})
+		v6Vault.close()
+
+		// Downgrade on-disk schema to v6 layout (unicode61 meetings_fts, legacy dirty index, no vault_ai_fts)
+		const rawDb = new DatabaseSync(dbPath)
+		rawDb.exec(`
+			DROP TABLE IF EXISTS meetings_fts;
+			CREATE VIRTUAL TABLE meetings_fts USING fts5(meeting_id UNINDEXED, title, body_text);
+			DROP TABLE IF EXISTS vault_ai_fts;
+			DROP INDEX IF EXISTS idx_sync_entities_dirty_pending;
+			CREATE INDEX idx_sync_entities_dirty ON sync_entities (dirty, entity_type);
+			PRAGMA user_version = 6;
+		`)
+		rawDb.close()
+
+		// Reopen via WorkspaceVault -> triggers atomic v6 -> v7 upgrade and backfills both trigram FTS tables
+		const vault = new WorkspaceVault(root)
+		try {
+			// CJK & case-insensitive English substring queries work immediately after migration
+			assert.equal(vault.listMeetings({ query: '缓存命中率' }).length, 1)
+			assert.equal(vault.listMeetings({ query: 'messages api' }).length, 1)
+			assert.equal(vault.listMeetings({ query: 'Trigram' }).length, 1)
+			assert.equal(vault.searchVault('缓存命中率', { scope: 'content' }).length, 1)
+			assert.equal(vault.listVaultAiThreads({ query: '中文子串' }).length, 1)
+			// Short (<3 chars) queries use LIKE fallback cleanly
+			assert.equal(vault.listMeetings({ query: '回顾' }).length, 1)
+			assert.equal(vault.listVaultAiThreads({ query: '专项' }).length, 1)
+
+			// Tag rename & delete reflect immediately in query search without stale FTS entries
+			vault.updateTag(tagArch.id, { name: '边缘计算平台' })
+			assert.equal(vault.listMeetings({ query: '边缘计算平台' }).length, 1)
+			assert.equal(vault.listMeetings({ query: '云原生架构' }).length, 0)
+			assert.equal(vault.searchVault('边缘计算平台', { scope: 'meta' }).length, 1)
+			assert.equal(vault.deleteTag(tagArch.id), true)
+			assert.equal(vault.listMeetings({ query: '边缘计算平台' }).length, 0)
+
+			// Batch helpers used by Vault AI avoid N+1 hydration
+			const docsMap = vault.getMeetingDocumentsByIds([mtg.id])
+			assert.equal(docsMap.get(mtg.id)?.notes.decisions[0], '全量接入 Trigram 检索索引')
+			assert.equal(vault.getMeetingDocumentsByIds([]).size, 0)
+
+			const turnHits = vault.searchTranscriptTurns({
+				query: '缓存命中率',
+				meetingIds: [mtg.id],
+				limit: 5,
+			})
+			assert.equal(turnHits.length, 1)
+			assert.equal(turnHits[0]?.turn.id, 't-v6-1')
+			// Short query (<3 chars) transcript search fallback + empty miss
+			assert.equal(
+				vault.searchTranscriptTurns({ query: '三倍', meetingIds: [mtg.id], limit: 5 }).length,
+				1,
+			)
+			assert.equal(
+				vault.searchTranscriptTurns({ query: 'DefinitelyAbsentPhrase', meetingIds: [mtg.id] })
+					.length,
+				0,
+			)
+			assert.equal(vault.searchTranscriptTurns({ query: '', meetingIds: [mtg.id] }).length, 0)
+
+			// Rebuild also refreshes vault_ai_fts
+			vault.rebuildIndexFromFiles()
+			assert.equal(vault.listVaultAiThreads({ query: '中文子串' }).length, 1)
+		} finally {
+			vault.close()
+		}
+
+		// Inspect schema DDL and EXPLAIN QUERY PLAN directly on disk
+		const checkDb = new DatabaseSync(dbPath)
+		try {
+			assert.equal(getUserVersion(checkDb), VAULT_SCHEMA_VERSION)
+			const ftsSql = checkDb
+				.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'meetings_fts'")
+				.get() as { sql: string }
+			assert.match(ftsSql.sql, /tokenize='trigram'/i)
+			const vaiFtsSql = checkDb
+				.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vault_ai_fts'")
+				.get() as { sql: string }
+			assert.match(vaiFtsSql.sql, /tokenize='trigram'/i)
+			const oldIdx = checkDb
+				.prepare(
+					"SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_sync_entities_dirty'",
+				)
+				.get()
+			assert.equal(oldIdx, undefined)
+
+			const plan = (sql: string, ...args: (string | number)[]) =>
+				(checkDb.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail: string }>)
+					.map((r) => r.detail)
+					.join(' | ')
+
+			assert.match(
+				plan('SELECT COUNT(*) FROM sync_entities WHERE dirty = 1'),
+				/idx_sync_entities_dirty_pending/,
+			)
+			assert.match(
+				plan('SELECT meeting_id FROM meetings_fts WHERE meetings_fts MATCH ?', '"缓存命中率"'),
+				/meetings_fts VIRTUAL TABLE/,
+			)
+			assert.match(
+				plan('SELECT thread_id FROM vault_ai_fts WHERE vault_ai_fts MATCH ?', '"中文子串"'),
+				/vault_ai_fts VIRTUAL TABLE/,
+			)
+			assert.match(plan('DELETE FROM meetings_fts WHERE rowid = ?', 1), /VIRTUAL TABLE INDEX 0:=/)
+		} finally {
+			checkDb.close()
+		}
+	})
 })

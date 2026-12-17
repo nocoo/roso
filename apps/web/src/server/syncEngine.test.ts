@@ -35,6 +35,7 @@ const MIGRATION_SQL = [
 		new URL('../../../sync/migrations/0003_vault_ai_threads.sql', import.meta.url),
 		'utf8',
 	),
+	readFileSync(new URL('../../../sync/migrations/0004_sync_indexes.sql', import.meta.url), 'utf8'),
 ].join('\n')
 
 const tempDirs: string[] = []

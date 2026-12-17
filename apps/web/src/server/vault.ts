@@ -54,7 +54,15 @@ import {
 	serializeWorkspaceToMarkdown,
 } from '../shared/workspaceMarkdown.ts'
 import { getMeetingUsageSummary, getWorkspaceUsageStats, recordUsageEvent } from './usageStats.ts'
-import { initializeVaultDatabase } from './vaultSchema.ts'
+import {
+	deleteMeetingFtsRow,
+	deleteVaultAiFtsRow,
+	extractNotesTextLines,
+	extractWorkspaceTextLines,
+	initializeVaultDatabase,
+	rebuildMeetingFtsRow,
+	rebuildVaultAiFtsRow,
+} from './vaultSchema.ts'
 
 const DEFAULT_GLOSSARY = [
 	'Rosō',
@@ -277,6 +285,11 @@ function escapeLike(raw: string): string {
 	return `%${raw.replace(/[%_\\]/g, '\\$&')}%`
 }
 
+function buildTrigramQuery(raw: string): string | null {
+	if ([...raw].length < 3) return null
+	return `"${raw.replaceAll('"', '""')}"`
+}
+
 export function extractSearchExcerpt(text: string, query: string, maxLen = 96): string {
 	const clean = text.replace(/\s+/g, ' ').trim()
 	if (!clean) return ''
@@ -290,44 +303,6 @@ export function extractSearchExcerpt(text: string, query: string, maxLen = 96): 
 	const prefix = start > 0 ? '…' : ''
 	const suffix = end < clean.length ? '…' : ''
 	return `${prefix}${clean.slice(start, end)}${suffix}`
-}
-
-function extractWorkspaceTextLines(ws: Partial<WorkspaceDocument> | undefined): string[] {
-	if (!ws) return []
-	const lines: string[] = []
-	if (ws.executiveSummary?.overview) lines.push(ws.executiveSummary.overview)
-	for (const d of ws.executiveSummary?.decisions ?? []) lines.push(d)
-	for (const a of ws.executiveSummary?.actions ?? []) {
-		lines.push(a.owner ? `${a.text} @${a.owner}` : a.text)
-	}
-	for (const e of ws.entities ?? []) {
-		lines.push(
-			[e.name, ...(e.aliases ?? []), e.speakerLabel ?? '', e.relation ?? '']
-				.filter(Boolean)
-				.join(' '),
-		)
-	}
-	for (const node of ws.timelineNodes ?? []) {
-		if (node.title) lines.push(node.title)
-		for (const block of node.blocks ?? []) {
-			if (block.type === 'markdown') lines.push(block.content)
-			else if (block.type === 'list') lines.push(...block.items.map((it) => it.text))
-			else if (block.type === 'diagram') lines.push(block.caption, ...block.steps)
-			else if (block.type === 'wireframe') lines.push(block.title)
-		}
-	}
-	return lines.filter(Boolean)
-}
-
-function extractNotesTextLines(notes: Partial<PostMeetingNotes> | undefined): string[] {
-	if (!notes) return []
-	const lines: string[] = []
-	if (notes.overview) lines.push(notes.overview)
-	for (const d of notes.decisions ?? []) lines.push(d)
-	for (const a of notes.actions ?? []) lines.push(a.owner ? `${a.text} @${a.owner}` : a.text)
-	for (const r of notes.risks ?? []) lines.push(r)
-	for (const c of notes.chapters ?? []) lines.push(c.label)
-	return lines.filter(Boolean)
 }
 
 function computeMeetingSyncStatus(
@@ -732,11 +707,50 @@ export class WorkspaceVault {
 		return series
 	}
 
-	private updateFts(meetingId: string, title: string, bodyText: string): void {
-		this.db.prepare('DELETE FROM meetings_fts WHERE meeting_id = ?').run(meetingId)
-		this.db
-			.prepare('INSERT INTO meetings_fts (meeting_id, title, body_text) VALUES (?, ?, ?)')
-			.run(meetingId, title, bodyText)
+	private queryMeetingsFtsIds(trigramQuery: string): string[] {
+		const rows = this.db
+			.prepare('SELECT meeting_id FROM meetings_fts WHERE meetings_fts MATCH ?')
+			.all(trigramQuery) as Array<{ meeting_id: string }>
+		return rows.map((r) => r.meeting_id)
+	}
+
+	private queryTagMeetingIds(likePattern: string): string[] {
+		const rows = this.db
+			.prepare(
+				`SELECT DISTINCT mt.meeting_id
+				 FROM tags t
+				 JOIN meeting_tags mt ON mt.tag_id = t.id
+				 WHERE t.name LIKE ? ESCAPE '\\'`,
+			)
+			.all(likePattern) as Array<{ meeting_id: string }>
+		return rows.map((r) => r.meeting_id)
+	}
+
+	private querySeriesMeetingIds(likePattern: string): string[] {
+		const rows = this.db
+			.prepare(
+				`SELECT m.id
+				 FROM meeting_series ms
+				 JOIN meetings m ON m.series_id = ms.id
+				 WHERE ms.name LIKE ? ESCAPE '\\'`,
+			)
+			.all(likePattern) as Array<{ id: string }>
+		return rows.map((r) => r.id)
+	}
+
+	private queryVaultAiFtsIds(trigramQuery: string): string[] {
+		const rows = this.db
+			.prepare('SELECT thread_id FROM vault_ai_fts WHERE vault_ai_fts MATCH ?')
+			.all(trigramQuery) as Array<{ thread_id: string }>
+		return rows.map((r) => r.thread_id)
+	}
+
+	private refreshVaultAiFts(threadId: string): void {
+		rebuildVaultAiFtsRow(this.db, threadId)
+	}
+
+	private deleteVaultAiFts(threadId: string): void {
+		deleteVaultAiFtsRow(this.db, threadId)
 	}
 
 	createMeeting(input: CreateMeetingInput): MeetingDetail {
@@ -882,7 +896,7 @@ export class WorkspaceVault {
 				.run(id, JSON.stringify(workspace), JSON.stringify(notes), iso)
 
 			this.replaceMeetingTags(id, tagIds)
-			this.updateFts(id, title, agenda)
+			this.refreshFtsForMeeting(id)
 			this.markSyncDirty('meeting', id, 'upsert')
 		})
 
@@ -992,44 +1006,52 @@ export class WorkspaceVault {
 
 		const q = options?.query?.trim()
 		if (q) {
-			const ftsIds: string[] = []
-			const safeFts = `"${q.replaceAll('"', '""')}"*`
-			try {
-				const ftsRows = this.db
-					.prepare('SELECT meeting_id FROM meetings_fts WHERE meetings_fts MATCH ?')
-					.all(safeFts) as Array<{ meeting_id: string }>
-				for (const r of ftsRows) ftsIds.push(r.meeting_id)
-			} catch {
-				// Fallback to SQL LIKE match below
-			}
 			const likePattern = escapeLike(q)
-			const metaAndContentClause = [
-				"m.title LIKE ? ESCAPE '\\'",
-				"m.scene LIKE ? ESCAPE '\\'",
-				"m.description LIKE ? ESCAPE '\\'",
-				"m.agenda LIKE ? ESCAPE '\\'",
-				"m.snippet LIKE ? ESCAPE '\\'",
-				"m.overview LIKE ? ESCAPE '\\'",
-				"m.decisions_json LIKE ? ESCAPE '\\'",
-				"EXISTS (SELECT 1 FROM meeting_series ms WHERE ms.id = m.series_id AND ms.name LIKE ? ESCAPE '\\')",
-				"EXISTS (SELECT 1 FROM meeting_tags mt JOIN tags t ON t.id = mt.tag_id WHERE mt.meeting_id = m.id AND t.name LIKE ? ESCAPE '\\')",
-				"EXISTS (SELECT 1 FROM transcript_turns tt WHERE tt.meeting_id = m.id AND (tt.text LIKE ? ESCAPE '\\' OR tt.translation LIKE ? ESCAPE '\\' OR tt.speaker LIKE ? ESCAPE '\\'))",
-				"EXISTS (SELECT 1 FROM meeting_documents md WHERE md.meeting_id = m.id AND (md.notes_json LIKE ? ESCAPE '\\' OR md.workspace_json LIKE ? ESCAPE '\\'))",
-				"EXISTS (SELECT 1 FROM annotations an WHERE an.meeting_id = m.id AND (an.note LIKE ? ESCAPE '\\' OR an.quote LIKE ? ESCAPE '\\'))",
-			].join(' OR ')
-			const likeArgs = Array.from({ length: 16 }, () => likePattern)
-			if (ftsIds.length > 0 && ftsIds.length <= 500) {
-				const placeholders = ftsIds.map(() => '?').join(', ')
-				where.push(`(m.id IN (${placeholders}) OR ${metaAndContentClause})`)
-				params.push(...ftsIds, ...likeArgs)
-			} else if (ftsIds.length > 500) {
-				where.push(
-					`(m.id IN (SELECT meeting_id FROM meetings_fts WHERE meetings_fts MATCH ?) OR ${metaAndContentClause})`,
-				)
-				params.push(safeFts, ...likeArgs)
+			const trigramQuery = buildTrigramQuery(q)
+			if (trigramQuery !== null) {
+				const ftsIds = this.queryMeetingsFtsIds(trigramQuery)
+				const tagIds = this.queryTagMeetingIds(likePattern)
+				const seriesIds = this.querySeriesMeetingIds(likePattern)
+				const candidateIds = [...new Set([...ftsIds, ...tagIds, ...seriesIds])]
+				if (candidateIds.length === 0) {
+					return { meetings: [], total: 0, hasMore: false }
+				}
+				if (candidateIds.length <= 500) {
+					const placeholders = candidateIds.map(() => '?').join(', ')
+					where.push(`m.id IN (${placeholders})`)
+					params.push(...candidateIds)
+				} else if (tagIds.length === 0 && seriesIds.length === 0) {
+					where.push('m.id IN (SELECT meeting_id FROM meetings_fts WHERE meetings_fts MATCH ?)')
+					params.push(trigramQuery)
+				} else {
+					where.push(
+						`m.id IN (
+							SELECT meeting_id FROM meetings_fts WHERE meetings_fts MATCH ?
+							UNION
+							SELECT mt.meeting_id FROM tags t JOIN meeting_tags mt ON mt.tag_id = t.id WHERE t.name LIKE ? ESCAPE '\\'
+							UNION
+							SELECT m2.id FROM meeting_series ms JOIN meetings m2 ON m2.series_id = ms.id WHERE ms.name LIKE ? ESCAPE '\\'
+						)`,
+					)
+					params.push(trigramQuery, likePattern, likePattern)
+				}
 			} else {
+				const metaAndContentClause = [
+					"m.title LIKE ? ESCAPE '\\'",
+					"m.scene LIKE ? ESCAPE '\\'",
+					"m.description LIKE ? ESCAPE '\\'",
+					"m.agenda LIKE ? ESCAPE '\\'",
+					"m.snippet LIKE ? ESCAPE '\\'",
+					"m.overview LIKE ? ESCAPE '\\'",
+					"m.decisions_json LIKE ? ESCAPE '\\'",
+					"EXISTS (SELECT 1 FROM meeting_series ms WHERE ms.id = m.series_id AND ms.name LIKE ? ESCAPE '\\')",
+					"EXISTS (SELECT 1 FROM meeting_tags mt JOIN tags t ON t.id = mt.tag_id WHERE mt.meeting_id = m.id AND t.name LIKE ? ESCAPE '\\')",
+					"EXISTS (SELECT 1 FROM transcript_turns tt WHERE tt.meeting_id = m.id AND (tt.text LIKE ? ESCAPE '\\' OR tt.translation LIKE ? ESCAPE '\\' OR tt.speaker LIKE ? ESCAPE '\\'))",
+					"EXISTS (SELECT 1 FROM meeting_documents md WHERE md.meeting_id = m.id AND (md.notes_json LIKE ? ESCAPE '\\' OR md.workspace_json LIKE ? ESCAPE '\\'))",
+					"EXISTS (SELECT 1 FROM annotations an WHERE an.meeting_id = m.id AND (an.note LIKE ? ESCAPE '\\' OR an.quote LIKE ? ESCAPE '\\'))",
+				].join(' OR ')
 				where.push(`(${metaAndContentClause})`)
-				params.push(...likeArgs)
+				params.push(...Array.from({ length: 16 }, () => likePattern))
 			}
 		}
 
@@ -1094,6 +1116,32 @@ export class WorkspaceVault {
 		const limit = Math.max(1, Math.min(50, Math.floor(options?.limit ?? 20)))
 		const like = escapeLike(q)
 		const lower = q.toLowerCase()
+		const trigramQuery = buildTrigramQuery(q)
+		const ftsIds = trigramQuery !== null ? this.queryMeetingsFtsIds(trigramQuery) : null
+
+		const buildScopedIdFilter = (
+			col: string,
+			ids: readonly string[],
+			includeSeries = false,
+		): { clause: string; args: SQLInputValue[] } => {
+			if (ids.length <= 500) {
+				return { clause: `${col} IN (${ids.map(() => '?').join(', ')})`, args: [...ids] }
+			}
+			if (includeSeries) {
+				return {
+					clause: `${col} IN (
+						SELECT meeting_id FROM meetings_fts WHERE meetings_fts MATCH ?
+						UNION
+						SELECT m2.id FROM meeting_series ms JOIN meetings m2 ON m2.series_id = ms.id WHERE ms.name LIKE ? ESCAPE '\\'
+					)`,
+					args: [trigramQuery as string, like],
+				}
+			}
+			return {
+				clause: `${col} IN (SELECT meeting_id FROM meetings_fts WHERE meetings_fts MATCH ?)`,
+				args: [trigramQuery as string],
+			}
+		}
 
 		type HitAcc = {
 			score: number
@@ -1131,22 +1179,45 @@ export class WorkspaceVault {
 
 		// 1. Metadata matches: title, scene, description, agenda, overview, decisions, series, tags
 		if (scope === 'all' || scope === 'meta') {
-			const metaRows = this.db
-				.prepare(
-					`SELECT m.id, m.title, m.scene, m.description, m.agenda, m.overview, m.decisions_json, s.name AS series_name
-					 FROM meetings m
-					 LEFT JOIN meeting_series s ON s.id = m.series_id
-					 WHERE m.title LIKE ? ESCAPE '\\'
-						OR m.scene LIKE ? ESCAPE '\\'
-						OR m.description LIKE ? ESCAPE '\\'
-						OR m.agenda LIKE ? ESCAPE '\\'
-						OR m.overview LIKE ? ESCAPE '\\'
-						OR m.decisions_json LIKE ? ESCAPE '\\'
-						OR s.name LIKE ? ESCAPE '\\'
-					 ORDER BY m.created_at DESC
-					 LIMIT 80`,
-				)
-				.all(like, like, like, like, like, like, like) as Array<Record<string, unknown>>
+			const metaCandidateIds =
+				ftsIds !== null ? [...new Set([...ftsIds, ...this.querySeriesMeetingIds(like)])] : null
+			const metaRows =
+				metaCandidateIds !== null && metaCandidateIds.length === 0
+					? []
+					: (() => {
+							const filter =
+								metaCandidateIds !== null
+									? buildScopedIdFilter('m.id', metaCandidateIds, true)
+									: null
+							const prefixWhere = filter ? `${filter.clause} AND ` : ''
+							return this.db
+								.prepare(
+									`SELECT m.id, m.title, m.scene, m.description, m.agenda, m.overview, m.decisions_json, s.name AS series_name
+									 FROM meetings m
+									 LEFT JOIN meeting_series s ON s.id = m.series_id
+									 WHERE ${prefixWhere}(
+										m.title LIKE ? ESCAPE '\\'
+										OR m.scene LIKE ? ESCAPE '\\'
+										OR m.description LIKE ? ESCAPE '\\'
+										OR m.agenda LIKE ? ESCAPE '\\'
+										OR m.overview LIKE ? ESCAPE '\\'
+										OR m.decisions_json LIKE ? ESCAPE '\\'
+										OR s.name LIKE ? ESCAPE '\\'
+									 )
+									 ORDER BY m.created_at DESC
+									 LIMIT 80`,
+								)
+								.all(
+									...(filter ? filter.args : []),
+									like,
+									like,
+									like,
+									like,
+									like,
+									like,
+									like,
+								) as Array<Record<string, unknown>>
+						})()
 
 			for (const r of metaRows) {
 				const id = String(r.id)
@@ -1181,8 +1252,8 @@ export class WorkspaceVault {
 			const tagRows = this.db
 				.prepare(
 					`SELECT mt.meeting_id, t.name
-					 FROM meeting_tags mt
-					 JOIN tags t ON t.id = mt.tag_id
+					 FROM tags t
+					 JOIN meeting_tags mt ON mt.tag_id = t.id
 					 WHERE t.name LIKE ? ESCAPE '\\'
 					 LIMIT 80`,
 				)
@@ -1193,18 +1264,24 @@ export class WorkspaceVault {
 		}
 
 		// 2. Content matches: transcript turns, notes, workspace blocks/entities, annotations
-		if (scope === 'all' || scope === 'content') {
+		if ((scope === 'all' || scope === 'content') && (ftsIds === null || ftsIds.length > 0)) {
+			const contentFilter = ftsIds !== null ? buildScopedIdFilter('meeting_id', ftsIds) : null
+			const prefixWhere = contentFilter ? `${contentFilter.clause} AND ` : ''
+			const filterArgs = contentFilter ? contentFilter.args : []
+
 			const turnRows = this.db
 				.prepare(
 					`SELECT meeting_id, id, at_clock, start_ms, speaker, text, translation
 					 FROM transcript_turns
-					 WHERE text LIKE ? ESCAPE '\\'
+					 WHERE ${prefixWhere}(
+						text LIKE ? ESCAPE '\\'
 						OR translation LIKE ? ESCAPE '\\'
 						OR speaker LIKE ? ESCAPE '\\'
+					 )
 					 ORDER BY seq ASC
 					 LIMIT 200`,
 				)
-				.all(like, like, like) as Array<Record<string, unknown>>
+				.all(...filterArgs, like, like, like) as Array<Record<string, unknown>>
 
 			for (const r of turnRows) {
 				const mid = String(r.meeting_id)
@@ -1228,11 +1305,13 @@ export class WorkspaceVault {
 				.prepare(
 					`SELECT meeting_id, notes_json, workspace_json
 					 FROM meeting_documents
-					 WHERE notes_json LIKE ? ESCAPE '\\'
+					 WHERE ${prefixWhere}(
+						notes_json LIKE ? ESCAPE '\\'
 						OR workspace_json LIKE ? ESCAPE '\\'
+					 )
 					 LIMIT 80`,
 				)
-				.all(like, like) as Array<{
+				.all(...filterArgs, like, like) as Array<{
 				meeting_id: string
 				notes_json: string
 				workspace_json: string
@@ -1260,11 +1339,15 @@ export class WorkspaceVault {
 				.prepare(
 					`SELECT meeting_id, quote, note
 					 FROM annotations
-					 WHERE note LIKE ? ESCAPE '\\' OR quote LIKE ? ESCAPE '\\'
+					 WHERE ${prefixWhere}(note LIKE ? ESCAPE '\\' OR quote LIKE ? ESCAPE '\\')
 					 ORDER BY seq DESC
 					 LIMIT 80`,
 				)
-				.all(like, like) as Array<{ meeting_id: string; quote: string; note: string }>
+				.all(...filterArgs, like, like) as Array<{
+				meeting_id: string
+				quote: string
+				note: string
+			}>
 			for (const r of annRows) {
 				const raw = r.note.toLowerCase().includes(lower) ? r.note : r.quote
 				record(r.meeting_id, 'annotation', 38, extractSearchExcerpt(raw, q), 70)
@@ -1416,65 +1499,98 @@ export class WorkspaceVault {
 		}
 	}
 
+	getMeetingDocumentsByIds(
+		meetingIds: readonly string[],
+	): Map<string, { notes: PostMeetingNotes; workspace: WorkspaceDocument }> {
+		const map = new Map<string, { notes: PostMeetingNotes; workspace: WorkspaceDocument }>()
+		if (meetingIds.length === 0) return map
+		const chunkSize = 400
+		for (let i = 0; i < meetingIds.length; i += chunkSize) {
+			const slice = meetingIds.slice(i, i + chunkSize)
+			const placeholders = slice.map(() => '?').join(', ')
+			const rows = this.db
+				.prepare(
+					`SELECT meeting_id, workspace_json, notes_json
+					 FROM meeting_documents
+					 WHERE meeting_id IN (${placeholders})`,
+				)
+				.all(...slice) as Array<{
+				meeting_id: string
+				workspace_json: string
+				notes_json: string
+			}>
+			for (const row of rows) {
+				const id = row.meeting_id
+				const rawWorkspace = JSON.parse(row.workspace_json) as WorkspaceDocument
+				const workspace: WorkspaceDocument = {
+					...rawWorkspace,
+					entities: Array.isArray(rawWorkspace.entities) ? rawWorkspace.entities : [],
+				}
+				const notes = JSON.parse(row.notes_json) as PostMeetingNotes
+				map.set(id, { notes, workspace })
+			}
+		}
+		return map
+	}
+
+	searchTranscriptTurns(options: {
+		query: string
+		meetingIds: readonly string[]
+		limit?: number
+	}): Array<{ meetingId: string; turn: TranscriptTurn }> {
+		const q = options.query.trim()
+		if (!q || options.meetingIds.length === 0) return []
+		const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 20)))
+		const trigramQuery = buildTrigramQuery(q)
+
+		let candidateIds: string[] = [...options.meetingIds]
+		if (trigramQuery !== null) {
+			const ftsSet = new Set(this.queryMeetingsFtsIds(trigramQuery))
+			candidateIds = candidateIds.filter((id) => ftsSet.has(id))
+			if (candidateIds.length === 0) return []
+		}
+
+		const like = escapeLike(q)
+		const orderIndex = new Map(candidateIds.map((id, idx) => [id, idx]))
+		const matched: Array<{ meetingId: string; seq: number; turn: TranscriptTurn }> = []
+		const chunkSize = 400
+		for (let i = 0; i < candidateIds.length; i += chunkSize) {
+			const slice = candidateIds.slice(i, i + chunkSize)
+			const placeholders = slice.map(() => '?').join(', ')
+			const rows = this.db
+				.prepare(
+					`SELECT meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms,
+						text, translation, is_final, refined, overlap, paralinguistics_json
+					 FROM transcript_turns
+					 WHERE meeting_id IN (${placeholders})
+					   AND (text LIKE ? ESCAPE '\\' OR translation LIKE ? ESCAPE '\\')
+					 ORDER BY seq ASC`,
+				)
+				.all(...slice, like, like) as Array<Record<string, unknown>>
+			for (const row of rows) {
+				matched.push({
+					meetingId: String(row.meeting_id),
+					seq: Number(row.seq),
+					turn: mapTurnRow(row),
+				})
+			}
+		}
+
+		matched.sort((a, b) => {
+			const ordA = orderIndex.get(a.meetingId) ?? Number.MAX_SAFE_INTEGER
+			const ordB = orderIndex.get(b.meetingId) ?? Number.MAX_SAFE_INTEGER
+			if (ordA !== ordB) return ordA - ordB
+			return a.seq - b.seq
+		})
+		return matched.slice(0, limit).map(({ meetingId, turn }) => ({ meetingId, turn }))
+	}
+
 	private refreshFtsForMeeting(id: string): void {
-		const row = this.db
-			.prepare(
-				`SELECT m.title, m.scene, m.description, m.agenda, m.overview, m.decisions_json,
-					s.name AS series_name, d.workspace_json, d.notes_json
-				 FROM meetings m
-				 LEFT JOIN meeting_series s ON s.id = m.series_id
-				 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
-				 WHERE m.id = ?`,
-			)
-			.get(id) as Record<string, unknown> | undefined
-		if (!row) return
+		rebuildMeetingFtsRow(this.db, id)
+	}
 
-		const tagRows = this.db
-			.prepare(
-				`SELECT t.name
-				 FROM meeting_tags mt
-				 JOIN tags t ON t.id = mt.tag_id
-				 WHERE mt.meeting_id = ?`,
-			)
-			.all(id) as Array<{ name: string }>
-
-		const turnRows = this.db
-			.prepare(
-				'SELECT speaker, text, translation FROM transcript_turns WHERE meeting_id = ? ORDER BY seq ASC',
-			)
-			.all(id) as Array<{ speaker: string; text: string; translation: string | null }>
-
-		const annRows = this.db
-			.prepare('SELECT quote, note FROM annotations WHERE meeting_id = ? ORDER BY seq DESC')
-			.all(id) as Array<{ quote: string; note: string }>
-
-		const decisions = JSON.parse(String(row.decisions_json || '[]')) as string[]
-		const workspace =
-			typeof row.workspace_json === 'string'
-				? (JSON.parse(row.workspace_json) as Partial<WorkspaceDocument>)
-				: undefined
-		const notes =
-			typeof row.notes_json === 'string'
-				? (JSON.parse(row.notes_json) as Partial<PostMeetingNotes>)
-				: undefined
-
-		const body = [
-			String(row.scene ?? ''),
-			String(row.description ?? ''),
-			String(row.agenda ?? ''),
-			String(row.overview ?? ''),
-			typeof row.series_name === 'string' ? row.series_name : '',
-			...tagRows.map((t) => t.name),
-			...decisions,
-			...extractWorkspaceTextLines(workspace),
-			...extractNotesTextLines(notes),
-			...turnRows.map((t) =>
-				t.translation ? `${t.speaker} ${t.text} ${t.translation}` : `${t.speaker} ${t.text}`,
-			),
-			...annRows.map((a) => `${a.quote} ${a.note}`),
-		].join('\n')
-
-		this.updateFts(id, String(row.title), body)
+	private deleteFtsForMeeting(id: string): void {
+		deleteMeetingFtsRow(this.db, id)
 	}
 
 	updateMeetingStatus(
@@ -1679,7 +1795,7 @@ export class WorkspaceVault {
 					   AND run_id IN (SELECT run_id FROM plugin_run_meetings WHERE meeting_id = ?)`,
 				)
 				.run(id)
-			this.db.prepare('DELETE FROM meetings_fts WHERE meeting_id = ?').run(id)
+			this.deleteFtsForMeeting(id)
 			this.db.prepare('DELETE FROM sync_blobs WHERE meeting_id = ?').run(id)
 			this.db.prepare('DELETE FROM meetings WHERE id = ?').run(id)
 			this.markSyncDirty('meeting', id, 'delete', true)
@@ -2048,21 +2164,36 @@ export class WorkspaceVault {
 				if (!existsSync(metaPath)) continue
 				try {
 					const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as MeetingSummary
-					const transcriptText = existsSync(join(dir, 'transcript.md'))
-						? readFileSync(join(dir, 'transcript.md'), 'utf8')
-						: ''
-					const notesText = existsSync(join(dir, 'notes.md'))
-						? readFileSync(join(dir, 'notes.md'), 'utf8')
-						: ''
-					this.updateFts(
-						meta.id,
-						meta.title,
-						`${meta.description ?? ''}\n${meta.agenda}\n${transcriptText}\n${notesText}`,
-					)
+					const exists = this.db.prepare('SELECT 1 FROM meetings WHERE id = ?').get(meta.id)
+					if (exists) {
+						this.refreshFtsForMeeting(meta.id)
+					} else {
+						const transcriptText = existsSync(join(dir, 'transcript.md'))
+							? readFileSync(join(dir, 'transcript.md'), 'utf8')
+							: ''
+						const notesText = existsSync(join(dir, 'notes.md'))
+							? readFileSync(join(dir, 'notes.md'), 'utf8')
+							: ''
+						this.db.prepare('DELETE FROM meetings_fts WHERE meeting_id = ?').run(meta.id)
+						this.db
+							.prepare('INSERT INTO meetings_fts (meeting_id, title, body_text) VALUES (?, ?, ?)')
+							.run(
+								meta.id,
+								meta.title,
+								`${meta.description ?? ''}\n${meta.agenda}\n${transcriptText}\n${notesText}`,
+							)
+					}
 					count++
 				} catch {
 					// Skip malformed directories
 				}
+			}
+
+			const threadRows = this.db.prepare('SELECT id FROM vault_ai_threads').all() as Array<{
+				id: string
+			}>
+			for (const row of threadRows) {
+				this.refreshVaultAiFts(row.id)
 			}
 		})
 		return { rebuiltMeetings: count }
@@ -2709,7 +2840,7 @@ export class WorkspaceVault {
 						   AND run_id IN (SELECT run_id FROM plugin_run_meetings WHERE meeting_id = ?)`,
 					)
 					.run(meetingId)
-				this.db.prepare('DELETE FROM meetings_fts WHERE meeting_id = ?').run(meetingId)
+				this.deleteFtsForMeeting(meetingId)
 				this.db.prepare('DELETE FROM sync_blobs WHERE meeting_id = ?').run(meetingId)
 				this.db.prepare('DELETE FROM meetings WHERE id = ?').run(meetingId)
 			}
@@ -2967,47 +3098,64 @@ export class WorkspaceVault {
 	listVaultAiThreads(options?: { query?: string; limit?: number }): VaultAiThreadSummary[] {
 		const limit = Math.max(1, Math.min(500, options?.limit ?? 200))
 		const q = options?.query?.trim() ?? ''
-		const rows = (
-			q
-				? this.db
+		const baseSelect = `SELECT
+				t.id, t.title, t.pinned, t.mode, t.reasoning_effort, t.scope_json,
+				t.message_count, t.last_message_preview, t.last_message_role,
+				t.created_at, t.updated_at,
+				se.cloud_version AS sync_cloud_version,
+				se.dirty AS sync_dirty,
+				se.updated_at AS sync_updated_at
+			 FROM vault_ai_threads t
+			 LEFT JOIN sync_entities se
+			   ON se.entity_type = 'vault_ai_thread' AND se.entity_id = t.id AND se.deleted_at IS NULL`
+
+		let rows: Array<Record<string, unknown>>
+		if (!q) {
+			rows = this.db
+				.prepare(`${baseSelect} ORDER BY t.pinned DESC, t.updated_at DESC LIMIT ?`)
+				.all(limit) as Array<Record<string, unknown>>
+		} else {
+			const trigramQuery = buildTrigramQuery(q)
+			if (trigramQuery !== null) {
+				const ftsIds = this.queryVaultAiFtsIds(trigramQuery)
+				if (ftsIds.length === 0) return []
+				if (ftsIds.length <= 500) {
+					const placeholders = ftsIds.map(() => '?').join(', ')
+					rows = this.db
 						.prepare(
-							`SELECT
-								t.id, t.title, t.pinned, t.mode, t.reasoning_effort, t.scope_json,
-								t.message_count, t.last_message_preview, t.last_message_role,
-								t.created_at, t.updated_at,
-								se.cloud_version AS sync_cloud_version,
-								se.dirty AS sync_dirty,
-								se.updated_at AS sync_updated_at
-							 FROM vault_ai_threads t
-							 LEFT JOIN sync_entities se
-							   ON se.entity_type = 'vault_ai_thread' AND se.entity_id = t.id AND se.deleted_at IS NULL
-							 WHERE LOWER(t.title) LIKE LOWER(?)
-								OR LOWER(t.last_message_preview) LIKE LOWER(?)
-								OR EXISTS (
-									SELECT 1 FROM vault_ai_messages m
-									WHERE m.thread_id = t.id AND LOWER(m.content) LIKE LOWER(?)
-								)
+							`${baseSelect}
+							 WHERE t.id IN (${placeholders})
 							 ORDER BY t.pinned DESC, t.updated_at DESC
 							 LIMIT ?`,
 						)
-						.all(`%${q}%`, `%${q}%`, `%${q}%`, limit)
-				: this.db
+						.all(...ftsIds, limit) as Array<Record<string, unknown>>
+				} else {
+					rows = this.db
 						.prepare(
-							`SELECT
-								t.id, t.title, t.pinned, t.mode, t.reasoning_effort, t.scope_json,
-								t.message_count, t.last_message_preview, t.last_message_role,
-								t.created_at, t.updated_at,
-								se.cloud_version AS sync_cloud_version,
-								se.dirty AS sync_dirty,
-								se.updated_at AS sync_updated_at
-							 FROM vault_ai_threads t
-							 LEFT JOIN sync_entities se
-							   ON se.entity_type = 'vault_ai_thread' AND se.entity_id = t.id AND se.deleted_at IS NULL
+							`${baseSelect}
+							 WHERE t.id IN (SELECT thread_id FROM vault_ai_fts WHERE vault_ai_fts MATCH ?)
 							 ORDER BY t.pinned DESC, t.updated_at DESC
 							 LIMIT ?`,
 						)
-						.all(limit)
-		) as Array<Record<string, unknown>>
+						.all(trigramQuery, limit) as Array<Record<string, unknown>>
+				}
+			} else {
+				const like = escapeLike(q)
+				rows = this.db
+					.prepare(
+						`${baseSelect}
+						 WHERE LOWER(t.title) LIKE LOWER(?) ESCAPE '\\'
+							OR LOWER(t.last_message_preview) LIKE LOWER(?) ESCAPE '\\'
+							OR EXISTS (
+								SELECT 1 FROM vault_ai_messages m
+								WHERE m.thread_id = t.id AND LOWER(m.content) LIKE LOWER(?) ESCAPE '\\'
+							)
+						 ORDER BY t.pinned DESC, t.updated_at DESC
+						 LIMIT ?`,
+					)
+					.all(like, like, like, limit) as Array<Record<string, unknown>>
+			}
+		}
 		return rows.map((r) => this.hydrateVaultAiThreadSummary(r))
 	}
 
@@ -3060,16 +3208,19 @@ export class WorkspaceVault {
 		const mode = this.normalizeVaultAiMode(input?.mode)
 		const reasoningEffort = this.normalizeVaultAiEffort(input?.reasoningEffort)
 		const scope = this.normalizeVaultAiScope(input?.scope)
-		this.db
-			.prepare(
-				`INSERT INTO vault_ai_threads (
-					id, title, pinned, mode, reasoning_effort, scope_json,
-					message_count, last_message_preview, last_message_role,
-					created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, 0, '', NULL, ?, ?)`,
-			)
-			.run(id, title, pinned, mode, reasoningEffort, JSON.stringify(scope), nowIso, nowIso)
-		this.markSyncDirty('vault_ai_thread', id, 'upsert')
+		this.transaction(() => {
+			this.db
+				.prepare(
+					`INSERT INTO vault_ai_threads (
+						id, title, pinned, mode, reasoning_effort, scope_json,
+						message_count, last_message_preview, last_message_role,
+						created_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, 0, '', NULL, ?, ?)`,
+				)
+				.run(id, title, pinned, mode, reasoningEffort, JSON.stringify(scope), nowIso, nowIso)
+			this.refreshVaultAiFts(id)
+			this.markSyncDirty('vault_ai_thread', id, 'upsert')
+		})
 		return this.getVaultAiThread(id) as VaultAiThreadDetail
 	}
 
@@ -3101,22 +3252,25 @@ export class WorkspaceVault {
 				? this.normalizeVaultAiScope({ ...existing.scope, ...patch.scope })
 				: existing.scope
 		const nowIso = new Date().toISOString()
-		this.db
-			.prepare(
-				`UPDATE vault_ai_threads
-				 SET title = ?, pinned = ?, mode = ?, reasoning_effort = ?, scope_json = ?, updated_at = ?
-				 WHERE id = ?`,
-			)
-			.run(
-				nextTitle,
-				nextPinned ? 1 : 0,
-				nextMode,
-				nextEffort,
-				JSON.stringify(nextScope),
-				nowIso,
-				threadId,
-			)
-		this.markSyncDirty('vault_ai_thread', threadId, 'upsert')
+		this.transaction(() => {
+			this.db
+				.prepare(
+					`UPDATE vault_ai_threads
+					 SET title = ?, pinned = ?, mode = ?, reasoning_effort = ?, scope_json = ?, updated_at = ?
+					 WHERE id = ?`,
+				)
+				.run(
+					nextTitle,
+					nextPinned ? 1 : 0,
+					nextMode,
+					nextEffort,
+					JSON.stringify(nextScope),
+					nowIso,
+					threadId,
+				)
+			this.refreshVaultAiFts(threadId)
+			this.markSyncDirty('vault_ai_thread', threadId, 'upsert')
+		})
 		return this.getVaultAiThread(threadId)
 	}
 
@@ -3188,6 +3342,7 @@ export class WorkspaceVault {
 					 WHERE id = ?`,
 				)
 				.run(threadId, preview, input.role, createdAt, threadId)
+			this.refreshVaultAiFts(threadId)
 		})
 		this.markSyncDirty('vault_ai_thread', threadId, 'upsert')
 		return {
@@ -3238,6 +3393,7 @@ export class WorkspaceVault {
 					 WHERE id = ?`,
 				)
 				.run(threadId, preview, lastRole, nowIso, threadId)
+			this.refreshVaultAiFts(threadId)
 		})
 		this.markSyncDirty('vault_ai_thread', threadId, 'upsert')
 		return this.getVaultAiThread(threadId)
@@ -3248,8 +3404,11 @@ export class WorkspaceVault {
 			.prepare('SELECT id FROM vault_ai_threads WHERE id = ?')
 			.get(threadId) as { id: string } | undefined
 		if (!existing) return false
-		this.db.prepare('DELETE FROM vault_ai_threads WHERE id = ?').run(threadId)
-		this.markSyncDirty('vault_ai_thread', threadId, 'delete', true)
+		this.transaction(() => {
+			this.deleteVaultAiFts(threadId)
+			this.db.prepare('DELETE FROM vault_ai_threads WHERE id = ?').run(threadId)
+			this.markSyncDirty('vault_ai_thread', threadId, 'delete', true)
+		})
 		return true
 	}
 
@@ -3348,6 +3507,7 @@ export class WorkspaceVault {
 					msg.createdAt,
 				)
 			}
+			this.refreshVaultAiFts(t.id)
 		})
 		this.markSyncEntitySynced('vault_ai_thread', t.id, cloudVersion, contentSha256)
 		return this.getVaultAiThread(t.id) as VaultAiThreadDetail
@@ -3361,10 +3521,13 @@ export class WorkspaceVault {
 		const existing = this.db
 			.prepare('SELECT id FROM vault_ai_threads WHERE id = ?')
 			.get(threadId) as { id: string } | undefined
-		if (existing) {
-			this.db.prepare('DELETE FROM vault_ai_threads WHERE id = ?').run(threadId)
-		}
-		this.markSyncEntitySynced('vault_ai_thread', threadId, cloudVersion, '', deletedAt)
+		this.transaction(() => {
+			if (existing) {
+				this.deleteVaultAiFts(threadId)
+				this.db.prepare('DELETE FROM vault_ai_threads WHERE id = ?').run(threadId)
+			}
+			this.markSyncEntitySynced('vault_ai_thread', threadId, cloudVersion, '', deletedAt)
+		})
 		return Boolean(existing)
 	}
 
