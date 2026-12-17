@@ -2421,9 +2421,11 @@ body::before {
 }
 
 .roso-split-scroll {
+	position: relative;
 	min-height: 0;
 	flex: 1 1 auto;
 	overflow-y: auto;
+	overscroll-behavior-y: contain;
 }
 
 @container island (max-width: 46rem) {

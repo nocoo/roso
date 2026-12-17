@@ -233,7 +233,7 @@ export function ActionsView({
 				}
 			/>
 
-			<div className="min-h-0 flex-1 overflow-y-auto">
+			<div className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain">
 				{error ? (
 					<LayerCard className="flex min-h-56 items-center justify-center">
 						<Empty

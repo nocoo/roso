@@ -196,9 +196,8 @@ export function SettingsView({
 	const { locale, setLocale, t } = useI18n()
 	const scrollContainerRef = useRef<HTMLDivElement>(null)
 
-	useEffect(() => {
-		if (!initialSectionId) return
-		const el = document.getElementById(`set-${initialSectionId}`)
+	const scrollToSection = (sectionId: string) => {
+		const el = document.getElementById(`set-${sectionId}`)
 		const scroller = scrollContainerRef.current
 		if (el && scroller) {
 			const top =
@@ -210,6 +209,11 @@ export function SettingsView({
 		} else if (el) {
 			el.scrollIntoView({ behavior: 'smooth', block: 'start' })
 		}
+	}
+
+	useEffect(() => {
+		if (!initialSectionId) return
+		scrollToSection(initialSectionId)
 		onConsumeSection?.()
 	}, [initialSectionId, onConsumeSection])
 	const [workspaceRootDir, setWorkspaceRootDir] = useState(settings?.workspaceRootDir ?? '')
@@ -499,7 +503,7 @@ export function SettingsView({
 	)
 
 	return (
-		<div className="flex w-full flex-col gap-basalt-layout md:min-h-0 md:flex-1">
+		<div className="flex w-full flex-col gap-basalt-layout md:min-h-0 md:flex-1 md:overflow-hidden">
 			<div className="sticky top-0 z-20 -mx-basalt-layout border-b border-basalt-border/60 bg-basalt-card/90 px-basalt-layout py-basalt-space-md backdrop-blur-md md:static md:mx-0 md:shrink-0 md:bg-transparent md:px-0 md:pt-0 md:pb-basalt-layout md:backdrop-blur-none">
 				<div className="w-full max-w-5xl">
 					<PageHeader
@@ -530,7 +534,8 @@ export function SettingsView({
 
 			<div
 				ref={scrollContainerRef}
-				className="-mx-2 px-2 pt-1 pb-2 md:min-h-0 md:flex-1 md:overflow-y-auto"
+				data-testid="settings-scroll-body"
+				className="relative -mx-2 px-2 pt-1 pb-2 md:min-h-0 md:flex-1 md:overflow-y-auto md:overscroll-contain"
 			>
 				<div className="grid w-full max-w-5xl items-start gap-basalt-layout-lg pb-basalt-layout-lg xl:grid-cols-[minmax(0,1fr)_200px]">
 					<div className="min-w-0 space-y-basalt-layout-lg">

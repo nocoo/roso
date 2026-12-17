@@ -23,9 +23,23 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 			page.getByRole('button', { name: '系统与 AI 监控面板' }).getByText('Kiwy'),
 		).toBeVisible()
 
-		// Scrolling to bottom section keeps the Save button pinned in viewport
-		await page.locator('#set-appearance').scrollIntoViewIfNeeded()
+		// ContentIsland must NOT develop a phantom outer scrollbar from escaped sr-only/absolute elements
+		const islandOverflow = await page.locator('[data-basalt-island]').evaluate((el) => ({
+			clientH: el.clientHeight,
+			scrollH: el.scrollHeight,
+			scrollTop: el.scrollTop,
+		}))
+		expect(islandOverflow.scrollH - islandOverflow.clientH).toBeLessThanOrEqual(1)
+
+		// Clicking TOC anchor scrolls only the inner settings body while keeping PageHeader & Save pinned
+		await page.getByRole('link', { name: '外观与语言' }).click()
+		await expect(page.locator('#set-appearance')).toBeInViewport()
+		await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeInViewport()
 		await expect(page.getByRole('button', { name: '保存' })).toBeInViewport()
+		const islandScrollTopAfterToc = await page
+			.locator('[data-basalt-island]')
+			.evaluate((el) => el.scrollTop)
+		expect(islandScrollTopAfterToc).toBe(0)
 		await page.locator('#set-workspace').scrollIntoViewIfNeeded()
 
 		// Verify main LLM defaults & dedicated translation LLM defaults (Magpie group/coding low)

@@ -1143,7 +1143,7 @@ export function ReviewView({
 					) : null}
 				</LayerCard>
 
-				<div className="roso-split-pane -m-2 flex min-w-0 flex-col gap-basalt-layout p-2 md:overflow-y-auto">
+				<div className="roso-split-pane relative -m-2 flex min-w-0 flex-col gap-basalt-layout p-2 md:overflow-y-auto">
 					{onAskCopilot ? (
 						<SegmentControl
 							aria-label={t('复盘侧栏模式', 'Review sidebar mode')}

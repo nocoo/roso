@@ -836,7 +836,7 @@ export function LiveView({
 						<div
 							ref={workspaceScrollRef}
 							onScroll={handleWorkspaceScroll}
-							className="min-h-0 flex-1 overflow-y-auto p-basalt-card"
+							className="relative min-h-0 flex-1 overflow-y-auto p-basalt-card"
 							role="document"
 							onMouseUp={composer.onMouseUp}
 						>
@@ -2608,7 +2608,7 @@ function LiveStartLobby({
 
 	return (
 		<div
-			className="flex min-h-0 flex-1 flex-col gap-basalt-layout overflow-y-auto"
+			className="relative flex min-h-0 flex-1 flex-col gap-basalt-layout overflow-y-auto overscroll-contain"
 			data-testid="live-start-lobby"
 		>
 			<PageHeader
