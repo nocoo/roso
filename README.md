@@ -74,6 +74,7 @@ pnpm run verify:replay -- --mock       # 端到端双轨音频回放自测（传
 - [02 · 音频采集、MAI 实时转录与 AI Workspace 编排](docs/02-audio-and-ai-pipeline.md)
 - [03 · 质量门禁、`base-ci` 槽位与自举评测体系](docs/03-quality-and-self-eval.md)
 - [04 · 插件化基座、多语言运行时与跨会议协议](docs/04-plugin-system.md)
+- [05 · 开放会议平台、MCP 协议与全周期演进设计](docs/05-open-platform-and-mcp.md)
 - [English Documentation](docs/README.en.md)
 - [AGENTS.md](AGENTS.md) · [apps/macos/AGENTS.md](apps/macos/AGENTS.md) · [Retrospective.md](Retrospective.md)
 

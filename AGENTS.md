@@ -1,7 +1,7 @@
 # Rosō
 
 Local-first meeting intelligence monorepo: `apps/web` (React + `@nocoo/basalt` MVVM UI, Node/SQLite daemon, CLI), `apps/macos` (Go/Swift/Rust AEC3 capture helper), and `apps/sync` (optional Cloudflare Worker sync).
-Docs: [README](README.md) · [Architecture](docs/01-architecture.md) · [Audio & AI](docs/02-audio-and-ai-pipeline.md) · [Quality](docs/03-quality-and-self-eval.md) · [Plugins](docs/04-plugin-system.md) · [macOS](apps/macos/AGENTS.md) · [Retrospective](Retrospective.md)
+Docs: [README](README.md) · [Architecture](docs/01-architecture.md) · [Audio & AI](docs/02-audio-and-ai-pipeline.md) · [Quality](docs/03-quality-and-self-eval.md) · [Plugins](docs/04-plugin-system.md) · [Open Platform & MCP](docs/05-open-platform-and-mcp.md) · [macOS](apps/macos/AGENTS.md) · [Retrospective](Retrospective.md)
 
 ## Commands & Pitfalls
 

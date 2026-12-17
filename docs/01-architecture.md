@@ -1,12 +1,12 @@
 # 01 · Rosō 总体架构与领域设计
 
-> 本文档定义 `roso` 的产品定位、系统总体拓扑、MVVM 分层架构、模型无关抽象与默认接入（Magpie + Gemini / Larky Gateway MAI）、SQLite 与用户目录协同存储模型、只读划选批注交互范式及全生命周期流程。配套细则见 [02-audio-and-ai-pipeline.md](./02-audio-and-ai-pipeline.md)、[03-quality-and-self-eval.md](./03-quality-and-self-eval.md) 与 [04-plugin-system.md](./04-plugin-system.md)。
+> 本文档定义 `roso` 的产品定位、系统总体拓扑、MVVM 分层架构、模型无关抽象与默认接入（Magpie + Gemini / Larky Gateway MAI）、SQLite 与用户目录协同存储模型、只读划选批注交互范式及全生命周期流程。配套细则见 [02-audio-and-ai-pipeline.md](./02-audio-and-ai-pipeline.md)、[03-quality-and-self-eval.md](./03-quality-and-self-eval.md)、[04-plugin-system.md](./04-plugin-system.md) 与 [05-open-platform-and-mcp.md](./05-open-platform-and-mcp.md)。
 
 ---
 
 ## 1. 产品定位与设计原则
 
-`roso` 是一个面向 AI 时代的**个人本地会议智能基座（Personal Meeting Intelligence Substrate）**。每个用户在自己的 Mac 上启动并独占使用，覆盖工作（技术评审、1v1、周会、跨语言沟通、客户交流）与生活（问诊、家庭决策、学习讲座、线下对话）等全部会议场景。
+`roso` 是一个面向 AI 时代的**开放式本地会议智能基座（Open Meeting Intelligence Substrate）**。每个用户在自己的 Mac 上启动并独占使用，严格围绕**会前（Pre-meeting）→ 会中（In-meeting）→ 会后（Post-meeting）**全生命周期组织体验，覆盖工作（技术评审、1v1、周会、跨语言沟通、客户交流）与生活（问诊、家庭决策、学习讲座、线下对话）等全部会议场景。
 
 ### 核心设计原则
 
@@ -15,7 +15,7 @@
 3. **阅读为主，划选批注驱动 AI 修改**：用户在会中与会后无需手动编辑排版或改源码；**界面以清晰阅读为主，用户只需选中任意文字或块写一句短批注（Note），由 AI 助手精准执行修订**，彻底消除人机并发写冲突。
 4. **模型接口抽象，开箱对接双擎转录与 Magpie**：通过 `SttProvider` 与 `LlmProvider` 解耦模型厂商；内置 Gemini Transcribe 与经 **Larky Gateway 鉴权转发的双擎 MAI 转录（`MAI-Transcribe-2-Streaming` 实时流 + `MAI-Transcribe-2.5` 高精快转校准）** 及 **Magpie `group/workflow`** 大模型，配置通过 **Web 设置页可视化管理**（`.env` 与 `~/.config/larky/keys/roso.env` 提供初始回退值）。
 5. **SQLite 结构化存储 + 用户目录文件落盘**：用 SQLite 统一管理应用设置、会议结构化状态与全文检索；同时将原始音频（`.wav`）、Markdown 文档（`.md`）与插件产物（`artifacts/`）持久化在用户指定文件夹中。
-6. **天然插件化基座**：贯穿会前、会中、会后与跨会议全局作用域的标准化数据流，原生支持 Node 与多语言（`stdio` JSON-RPC）插件扩展及声明式界面结果展示。
+6. **开放平台与多语言插件双轮驱动**：对内提供 Node ESM 与 `stdio` JSON-RPC 2.0 声明式插件基座；对外通过 **`roso mcp serve`（MCP Server）+ Daemon 薄 HTTP API + CLI** 向外部 Bot、定时任务与 Agent 充分开放会前写入与会后消费能力，且坚持字段克制、通用 `metadata` 扩展（详见 [05-open-platform-and-mcp.md](./05-open-platform-and-mcp.md)）。
 7. **MVVM 严格分离与自举完善**：前端逻辑与视图彻底解耦，内置测试会议生成与音频回放评测闭环。
 
 ---
@@ -40,6 +40,11 @@ flowchart LR
         Orchestrator["会话与 AI 编排器 (常驻录制 / 转录 / Workspace / 批注修订)"]
         Providers["Provider 抽象层 (默认 MAI-Transcribe-2.5 + Magpie group/workflow)"]
         PluginHost["多语言插件宿主 (Node ESM + stdio JSON-RPC, 单会 & 跨会)"]
+        McpBridge["开放接入层 (roso mcp serve + Open HTTP / CLI)"]
+    end
+
+    subgraph ExternalAgents["外部 Bot / Agent (会前写入 & 会后消费)"]
+        ExtBot["日程同步 Bot / 个人整理 Agent"]
     end
 
     subgraph Web["本地 Web UI (apps/web/src/web, React + Vite + @nocoo/basalt)"]
@@ -58,6 +63,9 @@ flowchart LR
     PluginHost -->|"artifacts/"| Vault
     PluginHost -->|"PluginResult / 进度"| VM
     PluginHost -.->|"复用模型路由"| Providers
+    ExtBot <-->|"MCP (stdio JSON-RPC) / HTTP"| McpBridge
+    McpBridge <--> Orchestrator
+    McpBridge <--> Vault
 ```
 
 ### 进程职责与入口约定
@@ -66,6 +74,7 @@ flowchart LR
 | ------------------------ | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
 | **macOS Helper**         | `apps/macos`（Go + Swift `ScreenCaptureKit` / `CoreAudio`） | 菜单栏常驻、TCC 权限引导、全局系统音 + 默认麦热插拔跟踪、采集双轨 `16kHz PCM`                                                                                                                                                     | Loopback HTTP/WS（默认 `127.0.0.1:47068`）           |
 | **本地 Daemon**          | `apps/web`（Node.js 26 + TS + `node:sqlite` + `ws`）        | **直连 Helper 与 STT 保活录制**、SQLite 设置与会议管理、AI 周期与批注编排、多语言插件宿主、Vault 文件输出                                                                                                                         | Loopback HTTP/WS（默认 `127.0.0.1:37068`）+ CLI      |
+| **MCP 开放桥接**         | `apps/web/src/mcp` + `roso mcp serve`（规划中 Phase 1）     | 暴露会前幂等写入（日程/背景/词表）与会后结构化读取/回写（纪要/待办/检索/`metadata`）的 `stdio` MCP 工具与只读 Markdown 资源，统一经 Daemon 读写                                                                                   | `roso mcp serve`（`stdio` JSON-RPC 2.0）             |
 | **本地 Web UI**          | `apps/web`（React 19 + Vite 8 + `@nocoo/basalt`）           | 阅读与审阅界面、划选文字提 Note、可视化模型/工作区设置页、插件触发与结果查看（通过 Caddy `https://roso.dev.hexly.ai`）                                                                                                            | 浏览器直接访问（关闭页面不中断 Daemon 正在录的会议） |
 | **本地语音网关（外部）** | **Kiwy**（`~/workspace/personal/kiwy`，仓外独立进程）       | 统一托管本地 MLX 权重与隔离 `uv` worker，为 Rosō 提供离线批量 STT（`stt/default`）、实时说话人分离（`diarization/default`）、实时 ATD 声学轮次检测（`turn-detection/default`）与 Audio-Jev 副语言决策（`audio-decision/default`） | Loopback HTTP/WS（默认 `127.0.0.1:37070/v1`）        |
 
@@ -154,20 +163,23 @@ flowchart LR
         └── artifacts/        # 单场会议插件输出目录（如 artifacts/pptx-deck/presentation.pptx）
 ```
 
-> `roso.sqlite`（Schema v2，`PRAGMA journal_mode=WAL` + `foreign_keys=ON`）提供事务级并发安全与毫秒级跨会议查询；同时每次结构化状态变更均同步刷新对应的 `.md` 文件，保证用户随时用外部阅读器或外部 Agent 直接消费标准 Markdown。
+> `roso.sqlite`（当前生产基线为 Schema v7，`PRAGMA journal_mode=WAL` + `foreign_keys=ON`）提供事务级并发安全与毫秒级跨会议查询；同时每次结构化状态变更均同步刷新对应的 `.md` 文件，保证用户随时用外部阅读器或外部 Agent 直接消费标准 Markdown。面向开放平台的 **Schema v8** 坚持零新表、仅在 `meetings` 增补 5 个克制字段（详见 [05-open-platform-and-mcp.md](./05-open-platform-and-mcp.md)）。
 
-### `roso.sqlite` Schema v2（千级会议扩展模型）
+### `roso.sqlite` Schema v7 基线（与 v8 克制扩展）
 
-| 表名                                  | 职责与隔离边界                                                                                                       | 核心索引 / 约束                                                                                                                     |
-| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `meetings`                            | 轻量摘要行（不含大 JSON 文档），供列表、筛选、分页与 SQL 聚合扫描                                                    | `(created_at DESC)`, `(series_id, created_at DESC)`, `(status, created_at DESC)`, `(scene, created_at DESC)`, `(parent_meeting_id)` |
-| `meeting_documents`                   | 1:1 存放重型文档（`workspace_json`、`notes_json`、`roso_progress_json`），与列表查询物理隔离                         | `PRIMARY KEY (meeting_id)` `ON DELETE CASCADE`                                                                                      |
-| `tags` / `meeting_tags`               | 全局共享标签及 M:N 关联表；重排仅更新 `tags.sort_order`，删标签级联清理                                              | `idx_tags_order (sort_order, created_at)`, `idx_meeting_tags_tag (tag_id, meeting_id)`                                              |
-| `meeting_series`                      | 会议系列主表，删除系列时会议外键自动置空                                                                             | `UNIQUE COLLATE NOCASE (name)`, `(created_at DESC)`                                                                                 |
-| `transcript_turns`                    | 结构化逐字稿表（`track`, `speaker`, `start_ms`, `end_ms`, `text`, `translation`, `overlap`, `paralinguistics_json`） | `(meeting_id, seq ASC)`, `(meeting_id, start_ms ASC)`, `(meeting_id, speaker)`                                                      |
-| `annotations`                         | 结构化批注表（`scope`, `target_id`, `quote`, `note`, `status`, `result`）                                            | `(meeting_id, seq DESC)`, `(meeting_id, status)`                                                                                    |
-| `plugin_runs` / `plugin_run_meetings` | 插件运行记录及 M:N 会议关联表，精确重算 `artifact_count`                                                             | `(created_at DESC)`, `(meeting_id, run_id)`                                                                                         |
-| `meetings_fts`                        | FTS5 全文检索虚表，覆盖标题、摘要、标签、实体、逐字稿与纪要                                                          | `FTS5 (meeting_id UNINDEXED, title, body_text)`                                                                                     |
+| 表名                                                      | 职责与隔离边界                                                                                                                          | 核心索引 / 约束                                                                                                                     |
+| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `meetings`                                                | 轻量摘要行（不含大 JSON 文档），供列表、筛选、分页与 SQL 聚合扫描（v8 新增排期时间、`external_key`、`attendees_json`、`metadata_json`） | `(created_at DESC)`, `(series_id, created_at DESC)`, `(status, created_at DESC)`, `(scene, created_at DESC)`, `(parent_meeting_id)` |
+| `meeting_documents`                                       | 1:1 存放重型文档（`workspace_json`、`notes_json`、`roso_progress_json`），与列表查询物理隔离                                            | `PRIMARY KEY (meeting_id)` `ON DELETE CASCADE`                                                                                      |
+| `tags` / `meeting_tags`                                   | 全局共享标签及 M:N 关联表；重排仅更新 `tags.sort_order`，删标签级联清理                                                                 | `idx_tags_order (sort_order, created_at)`, `idx_meeting_tags_tag (tag_id, meeting_id)`                                              |
+| `meeting_series`                                          | 会议系列主表，删除系列时会议外键自动置空                                                                                                | `UNIQUE COLLATE NOCASE (name)`, `(created_at DESC)`                                                                                 |
+| `transcript_turns`                                        | 结构化逐字稿表（`track`, `speaker`, `start_ms`, `end_ms`, `text`, `translation`, `overlap`, `paralinguistics_json`）                    | `(meeting_id, seq ASC)`, `(meeting_id, start_ms ASC)`, `(meeting_id, speaker)`                                                      |
+| `annotations`                                             | 结构化批注表（`scope`, `target_id`, `quote`, `note`, `status`, `result`）                                                               | `(meeting_id, seq DESC)`, `(meeting_id, status)`                                                                                    |
+| `plugin_runs` / `plugin_run_meetings`                     | 插件运行记录及 M:N 会议关联表，精确重算 `artifact_count`                                                                                | `(created_at DESC)`, `(meeting_id, run_id)`                                                                                         |
+| `meetings_fts`                                            | `trigram` FTS5 全文检索虚表，覆盖标题、摘要、标签、实体、逐字稿与纪要                                                                   | `FTS5 (meeting_id UNINDEXED, title, body_text, tokenize='trigram')`                                                                 |
+| `vault_ai_threads` / `vault_ai_messages` / `vault_ai_fts` | 跨会议 Vault AI 对话线程、工具轨迹与 `trigram` 全文检索                                                                                 | `(pinned DESC, updated_at DESC)`, `(thread_id, seq)`                                                                                |
+| `usage_events`                                            | 会话级与工作区级 AI/音频请求、Token、延迟与字节计量事件                                                                                 | `(meeting_id, created_at DESC)`, `(category, created_at DESC)`                                                                      |
+| `sync_meta` / `sync_entities` / `sync_blobs`              | 多 Mac 云端增量同步游标、脏标记与媒体/产物分片索引                                                                                      | `idx_sync_entities_dirty_pending (WHERE dirty = 1)`, `(sha256)`                                                                     |
 
 ---
 
@@ -202,10 +214,12 @@ flowchart LR
 
 ---
 
-## 7. 全生命周期能力与演进路线
+## 7. 全生命周期能力与演进路线（MCP First）
 
-| 阶段                     | v1 首期范围（重点围绕会中与基座闭环）                                                                                                                                                                                                                                                                                                      | Phase 2+ 演进方向                                                                                    |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
-| **会前<br>Pre-meeting**  | • Web 设置页配置工作区目录、Magpie `group/workflow` 与 Gemini / Larky Gateway `MAI-Transcribe-2.5`<br>• 零摩擦一键开会、选择场景模板、关联前序会议（`parentMeetingId`）<br>• 填写议程/背景至 `context.md`、配置热词表与翻译开关（默认关）<br>• 双轨 / 纯麦模式切换与 Helper 连通性检查                                                     | • 日历同步插件（`pre:prepare` 自动拉取议程）<br>• 历史关联会议自动前情简报插件                       |
-| **会中<br>In-meeting**   | • Daemon 后台常驻录制与 MAI 流式转录（关网页不断录，支持暂停/继续，支持耳机热插拔）<br>• 物理分轨 + 按 STT 能力显示说话人；按需开启自动翻译与目标语言<br>• AI 周期性通过 Tool Call 增改 **Live Workspace 时间线**（文字、列表、Mermaid、线框图）<br>• **用户划选文字/块写 Note 驱动 AI 定向修订**<br>• 会中 Copilot 随时问答与人工重点星标 | • 议程进度追踪与偏题提示插件<br>• 桌面极简悬浮状态窗<br>• 本地离线 STT 模型扩展适配                  |
-| **会后<br>Post-meeting** | • 停录封存音频并自动生成终版 `notes.md`（续聊可一键新建关联会议）<br>• 音文同步点击回听；继续支持**划选写 Note 让 AI 修订纪要或重整结构**，修正术语一键沉淀至 `glossary.md`<br>• 基于 `roso.sqlite` FTS5 的跨会议检索<br>• **插件化基座运行**（支持单会与跨会议多语言插件，如生成 PPTX 并在界面预览结果）                                  | • 跨会议全局 RAG 深度问答<br>• 远端独立声纹聚类<br>• 丰富官方插件生态（PPTX、周报、飞书/Notion/MCP） |
+当前已具备双轨采集、双擎转录、语音同传、单写者时间线、划选批注、跨会议 `Vault AI`、用量统计、多语言插件与可选云同步（`v0.3.0`）。后续严格按 **MCP 优先打通开放接入 → 纯音频+文本三阶段 AI 深化 → 按需扩展** 推进（详细契约见 [05-open-platform-and-mcp.md](./05-open-platform-and-mcp.md)）：
+
+| 阶段                     | 已落地基线（`v0.3.0`）                                                                                                                                               | Phase 1（优先：MCP 与开放接入）                                                                                                                                                                                       | Phase 2 / 3（三阶段体验深化与按需演进）                                                                                                                                                                          |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **会前<br>Pre-meeting**  | • 场景模板、`MeetingSeries` 与 `parentMeetingId`<br>• `context.md` 议程与 `glossary.md` 热词<br>• 双轨/纯麦切换与 Helper 连通性检查                                  | • Schema v8 5 字段（排期、`externalKey`、`attendees`、`metadata`）<br>• MCP `upsert_meeting` / `append_meeting_context` / `list_upcoming_meetings`<br>• `MeetingsView`「待开 / Up Next」区 + `attendees` 自动热词预热 | • Phase 2：一键 30 秒 Precap 简报卡、无痕隐私模式（会后仅留纪要）                                                                                                                                                |
+| **会中<br>In-meeting**   | • Daemon 常驻双轨录制与 WebRTC AEC3<br>• 实时转录、Gemini 4 实时语音同传与 Kiwy 声纹/ATD/副语言<br>• AI 单写者 Workspace + 划选批注插队修订 + Copilot + 告别自动结束 | • 保持现有稳定主干，允许外部辅助工具经统一接口读取状态与提交安全批注                                                                                                                                                  | • Phase 2：Live Interpret 2.0（眼耳同源/模式与倍速/发言回译预览/悬浮字幕条）、活议程追踪与对比/决策块、Off-the-Record 盾牌、副语言信号融入编排器与 AI 主动性档位<br>• _明确搁置_：会中视觉多模态（屏幕截帧/OCR） |
+| **会后<br>Post-meeting** | • 音文同步回听与高精校准<br>• 跨会议 `Vault AI`（4 模式 + 5 工具）与 Trigram FTS5 检索<br>• PPTX / Document / PDF / 周报插件与 Cloudflare 多端同步                   | • MCP `list_meetings` / `search_meetings` / `get_meeting`（按需裁剪）/ `list_actions` / `set_action_status` / `patch_meeting_metadata`<br>• 5 个只读 Markdown Resources 与对齐 CLI 子命令                             | • Phase 2：可定制系列纪要模板、决策演化状态机、全局语言切换、低置信度核对高亮、外发脱敏自审<br>• Phase 3（按需）：本地 Audio Recap 播客回听、Outbound Webhooks、系列级活文档                                     |

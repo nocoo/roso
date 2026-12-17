@@ -74,6 +74,7 @@ pnpm run verify:replay -- --mock       # End-to-end dual-track audio replay (--c
 - [02 · Audio Capture, MAI Real-Time Transcription & AI Workspace Pipeline](02-audio-and-ai-pipeline.md)
 - [03 · Quality Gates, base-ci Slots & Self-Evaluation](03-quality-and-self-eval.md)
 - [04 · Plugin Substrate, Multi-Language Runtime & Cross-Meeting Protocol](04-plugin-system.md)
+- [05 · Open Meeting Platform, MCP Protocol & Lifecycle Design](05-open-platform-and-mcp.md)
 - [简体中文文档](../README.md)
 - [AGENTS.md](../AGENTS.md) · [apps/macos/AGENTS.md](../apps/macos/AGENTS.md) · [Retrospective.md](../Retrospective.md)
 
