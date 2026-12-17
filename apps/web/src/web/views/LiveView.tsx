@@ -779,8 +779,8 @@ export function LiveView({
 							</Button>
 						) : null}
 					</LayerCard.Header>
-					<LayerCard.Body className="flex min-h-0 flex-1 flex-col">
-						<div className="roso-transcript-shell -mx-basalt-space-lg -mb-basalt-space-lg flex min-h-0 flex-1">
+					<LayerCard.Body className="flex min-h-0 flex-1 flex-col p-0">
+						<div className="roso-transcript-shell flex min-h-0 flex-1">
 							<MeetingTimelineRail
 								model={timelineModel}
 								speakerOrderMap={speakerOrderMap}
@@ -2045,8 +2045,8 @@ function TranscriptList({
 			<div
 				ref={scrollRef}
 				onScroll={onScroll}
-				className={`min-h-0 flex-1 overflow-y-auto px-basalt-space-lg pb-basalt-space-md ${
-					turns.length === 0 ? 'flex flex-col justify-center' : ''
+				className={`min-h-0 flex-1 overflow-y-auto pb-basalt-space-md ${
+					turns.length === 0 ? 'flex flex-col justify-center px-basalt-card' : ''
 				}`}
 				role="document"
 				onMouseUp={onMouseUp}

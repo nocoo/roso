@@ -317,7 +317,32 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 			expect(h).toBeLessThanOrEqual(26)
 		}
 
-		// 3. Workspace block content uses full block inner width (floating actions do not reserve a right gutter)
+		// 3. Transcript turns span flush edge-to-edge with zero border-radius, and Workspace blocks use full width
+		const turnGeometry = await page
+			.locator('.roso-turn')
+			.first()
+			.evaluate((el) => {
+				const style = getComputedStyle(el)
+				const turnRect = el.getBoundingClientRect()
+				const scroller = el.parentElement
+				const scrollerRect = scroller?.getBoundingClientRect()
+				const paneRect = el.closest('.roso-live-pane')?.getBoundingClientRect()
+				return {
+					borderRadius: style.borderRadius,
+					leftGap: scrollerRect ? Math.abs(turnRect.left - scrollerRect.left) : -1,
+					rightClientGap:
+						scroller && scrollerRect
+							? Math.abs(scrollerRect.left + scroller.clientWidth - turnRect.right)
+							: -1,
+					paneRightGap:
+						paneRect && scrollerRect ? Math.abs(paneRect.right - scrollerRect.right) : -1,
+				}
+			})
+		expect(turnGeometry.borderRadius).toBe('0px')
+		expect(turnGeometry.leftGap).toBeLessThanOrEqual(1)
+		expect(turnGeometry.rightClientGap).toBeLessThanOrEqual(1)
+		expect(turnGeometry.paneRightGap).toBeLessThanOrEqual(1)
+
 		const blockRatio = await page
 			.locator('.roso-block')
 			.first()

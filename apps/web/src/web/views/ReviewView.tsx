@@ -866,12 +866,12 @@ export function ReviewView({
 
 					{tab === 'transcript' ? (
 						<LayerCard.Body
-							className={`roso-split-scroll flex flex-col gap-basalt-space-sm ${meeting.turns.length === 0 ? 'items-center justify-center' : ''}`}
+							className={`roso-split-scroll flex flex-col gap-basalt-space-sm ${meeting.turns.length === 0 ? 'items-center justify-center' : 'px-0'}`}
 							role="document"
 							onMouseUp={composer.onMouseUp}
 						>
 							{meeting.turns.length > 0 ? (
-								<div className="flex flex-wrap items-center gap-basalt-space-md pb-basalt-space-sm">
+								<div className="flex flex-wrap items-center gap-basalt-space-md px-basalt-card pb-basalt-space-sm">
 									<div className="relative min-w-44 flex-1">
 										<Input
 											size="sm"
