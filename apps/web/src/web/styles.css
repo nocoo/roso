@@ -2537,7 +2537,7 @@ body::before {
 	.roso-split-grid {
 		flex: 1 1 0;
 		min-height: 0;
-		grid-template-columns: minmax(0, 1fr) minmax(270px, 310px);
+		grid-template-columns: minmax(0, 1fr) minmax(320px, 380px);
 	}
 
 	.roso-split-grid[data-split="equal"] {
@@ -2559,11 +2559,21 @@ body::before {
 
 @container island (min-width: 62rem) {
 	.roso-split-grid[data-split="review"] {
-		grid-template-columns: minmax(0, 1fr) minmax(330px, 360px);
+		grid-template-columns: minmax(0, 1fr) minmax(390px, 440px);
 	}
 
 	.roso-split-grid[data-split="meetings"] {
-		grid-template-columns: minmax(0, 1fr) minmax(340px, 380px);
+		grid-template-columns: minmax(0, 1fr) minmax(420px, 480px);
+	}
+}
+
+@container island (min-width: 80rem) {
+	.roso-split-grid[data-split="review"] {
+		grid-template-columns: minmax(0, 1fr) minmax(420px, 470px);
+	}
+
+	.roso-split-grid[data-split="meetings"] {
+		grid-template-columns: minmax(0, 1fr) minmax(460px, 520px);
 	}
 }
 
