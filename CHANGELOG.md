@@ -2,6 +2,27 @@
 
 All notable changes to Rosō are documented in this file.
 
+## [0.3.0] - 2026-12-17
+
+### Added
+
+- **Standalone Cross-Meeting Vault AI (`/vault-ai`)**: Dedicated multi-session cross-meeting AI analyst page with 4 modes (`Q&A` / `Compare` / `Actions` / `Timeline`), scope filters (date range, scene, series, tags, selected meetings), 5 agentic retrieval tools, persistent conversation threads (`vault_ai_threads` / `vault_ai_messages`), citation jumps, and multi-Mac Cloud Sync (`0003_vault_ai_threads.sql`).
+- **Usage & Resource Statistics (`/stats`)**: Per-meeting and workspace-wide telemetry tracking API requests, token/cache counts, audio minutes, latency P95, disk footprint, and daily trends (`usage_events`).
+- **AI Farewell Auto-End**: Detects meeting wrap-up/farewell turns combined with silence gating and opens a 20-second countdown confirmation dialog to stop and summarize automatically.
+- **Document Export & PDF Report Plugins**: Upgraded transcript export to configurable Document Export (Markdown, standalone HTML, and headless Chromium PDF with stacked transcript layout, optional AI summary/translation, and selectable modules) plus standalone PDF report generation.
+- **WebRTC AEC3 & Kiwy Audio Intelligence**: Integrated native Rust WebRTC AEC3 (`apps/macos/aec`) with cross-track echo guard for speakerphone `dual` mode, migrated local diarization / Fish ATD acoustic turn detection / Audio-Jev paralinguistics to Kiwy (`:37070/v1`), and added browser history routing with breadcrumbs.
+
+### Performance
+
+- **SQLite v7 Trigram FTS5 & Partial Indexes**: Upgraded `meetings_fts` and added `vault_ai_fts` with `tokenize='trigram'` and `rowid`-keyed updates for sub-millisecond CJK and case-insensitive English substring search across thousands of meetings; replaced full `sync_entities` dirty index with partial `idx_sync_entities_dirty_pending`.
+- **Eliminated N+1 & Full-Table Scans**: Added batch indexed Vault helpers (`getMeetingDocumentsByIds`, `searchTranscriptTurns`) for Vault AI tools and scoped `getWorkspaceUsageStats()` turn/annotation aggregation strictly to matched meetings.
+- **Cloudflare D1 Active-Row & Covering Indexes (`0004_sync_indexes.sql`)**: Added partial `WHERE deleted_at IS NULL` indexes on `meetings`, `tags`, `meeting_series`, `vault_ai_threads`, and covering `idx_blobs_user_meeting_r2` on `blobs`.
+
+### Fixed
+
+- Stabilized live segmentation by deferring ATD/speaker cuts until STT text alignment, deduplicating overlapping words, and coalescing short-gap mid-sentence shards.
+- Refined UI layout across medium viewports, Meetings Library compactness, stats per-meeting table scrolling, dark-mode accent contrast, flush live panel scrollports, and Vault AI composer alignment.
+
 ## [0.2.1] - 2026-12-14
 
 ### Changed
