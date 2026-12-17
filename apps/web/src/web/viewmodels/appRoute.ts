@@ -1,11 +1,12 @@
 import type { UiLocale, WorkspaceTag } from '../../shared/types.ts'
-import type { AppViewTab, MeetingSessionState } from './sessionState.ts'
+import type { AppViewTab, MeetingSessionState, SettingsTab } from './sessionState.ts'
 
 export interface AppRoute {
 	view: AppViewTab
 	meetingId: string | null
 	tagId: string | null
 	threadId?: string | null
+	settingsTab?: SettingsTab | null
 }
 
 export interface AppBreadcrumbSegment {
@@ -42,6 +43,12 @@ const VALID_VIEWS = new Set<AppViewTab>([
 	'settings',
 ])
 
+const VALID_SETTINGS_TABS = new Set<SettingsTab>(['general', 'models', 'audio', 'integrations'])
+
+function parseSettingsTab(raw: string): SettingsTab {
+	return VALID_SETTINGS_TABS.has(raw as SettingsTab) ? (raw as SettingsTab) : 'general'
+}
+
 export function parseAppRoute(pathname: string, search = ''): AppRoute {
 	const cleanPath = normalizePathname(pathname)
 	const params = new URLSearchParams(search)
@@ -50,6 +57,14 @@ export function parseAppRoute(pathname: string, search = ''): AppRoute {
 		if (cleanPath === '/') {
 			const viewParam = params.get('view')
 			if (viewParam && VALID_VIEWS.has(viewParam as AppViewTab) && viewParam !== 'meetings') {
+				if (viewParam === 'settings') {
+					return {
+						view: 'settings',
+						meetingId: null,
+						tagId: null,
+						settingsTab: parseSettingsTab(params.get('tab') ?? ''),
+					}
+				}
 				return { view: viewParam as AppViewTab, meetingId: null, tagId: null }
 			}
 		}
@@ -74,7 +89,14 @@ export function parseAppRoute(pathname: string, search = ''): AppRoute {
 	if (root === 'tags') return { view: 'tags', meetingId: null, tagId: null }
 	if (root === 'stats') return { view: 'stats', meetingId: null, tagId: null }
 	if (root === 'sync') return { view: 'sync', meetingId: null, tagId: null }
-	if (root === 'settings') return { view: 'settings', meetingId: null, tagId: null }
+	if (root === 'settings') {
+		return {
+			view: 'settings',
+			meetingId: null,
+			tagId: null,
+			settingsTab: parseSettingsTab(rawId),
+		}
+	}
 
 	return { view: 'meetings', meetingId: null, tagId: null }
 }
@@ -100,7 +122,7 @@ export function formatAppRoute(route: AppRoute): string {
 		case 'sync':
 			return '/sync'
 		case 'settings':
-			return '/settings'
+			return `/settings/${route.settingsTab ?? 'general'}`
 	}
 }
 
@@ -114,6 +136,7 @@ export function deriveRouteFromState(
 	state: Pick<
 		MeetingSessionState,
 		| 'activeView'
+		| 'settingsTab'
 		| 'activeMeetingId'
 		| 'activeDetail'
 		| 'meetings'
@@ -158,14 +181,16 @@ export function deriveRouteFromState(
 		case 'tags':
 		case 'stats':
 		case 'sync':
-		case 'settings':
 			return { view: state.activeView, meetingId: null, tagId: null }
+		case 'settings':
+			return { view: 'settings', meetingId: null, tagId: null, settingsTab: state.settingsTab }
 	}
 }
 
 export function buildAppBreadcrumbs(input: {
 	activeView: AppViewTab
 	locale: UiLocale
+	settingsTab?: SettingsTab
 	activeMeetingTitle?: string | null
 	activeMeetingIsLive?: boolean
 	selectedTag?: Pick<WorkspaceTag, 'id' | 'name'> | null
@@ -185,7 +210,22 @@ export function buildAppBreadcrumbs(input: {
 	const tags = en ? 'Tags & Series' : '标签与系列'
 	const stats = en ? 'Usage Stats' : '用量统计'
 	const sync = en ? 'Cloud Sync' : '云端同步'
-	const settings = en ? 'Settings' : '设置'
+	const settingsLabel =
+		input.settingsTab === 'models'
+			? en
+				? 'Models & Translation'
+				: '模型与翻译'
+			: input.settingsTab === 'audio'
+				? en
+					? 'Speech & Audio'
+					: '语音与音频'
+				: input.settingsTab === 'integrations'
+					? en
+						? 'AI Integrations'
+						: 'AI 接入'
+					: en
+						? 'General'
+						: '通用设置'
 	const title = input.activeMeetingTitle?.trim() || ''
 	const threadTitle = input.activeVaultAiThreadTitle?.trim() || ''
 
@@ -233,6 +273,6 @@ export function buildAppBreadcrumbs(input: {
 		case 'sync':
 			return [{ label: system }, { label: sync }]
 		case 'settings':
-			return [{ label: system }, { label: settings }]
+			return [{ label: system }, { label: settingsLabel }]
 	}
 }

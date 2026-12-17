@@ -53,6 +53,7 @@ import {
 	type MeetingSessionState,
 	mergeTelemetryEntries,
 	reduceLiveWsEvent,
+	type SettingsTab,
 } from './sessionState.ts'
 
 export interface CreateMeetingFormInput {
@@ -132,6 +133,7 @@ export function useMeetingSessionViewModel() {
 		return {
 			...base,
 			activeView: init.view,
+			settingsTab: init.settingsTab ?? 'general',
 			activeMeetingId: init.meetingId,
 			selectedTagId: init.tagId,
 			activeVaultAiThreadId: init.threadId ?? null,
@@ -271,12 +273,20 @@ export function useMeetingSessionViewModel() {
 				route.view === 'actions' ||
 				route.view === 'tags' ||
 				route.view === 'stats' ||
-				route.view === 'sync' ||
-				route.view === 'settings'
+				route.view === 'sync'
 			) {
 				setState((prev) => ({
 					...prev,
 					activeView: route.view,
+				}))
+				return
+			}
+
+			if (route.view === 'settings') {
+				setState((prev) => ({
+					...prev,
+					activeView: 'settings',
+					settingsTab: route.settingsTab ?? 'general',
 				}))
 				return
 			}
@@ -796,6 +806,14 @@ export function useMeetingSessionViewModel() {
 			commitHistory(nextRoute, 'push')
 		},
 		[commitHistory, fetchMeetingDetail, fetchVaultAiThread],
+	)
+
+	const setSettingsTab = useCallback(
+		(tab: SettingsTab) => {
+			setState((prev) => ({ ...prev, activeView: 'settings', settingsTab: tab }))
+			commitHistory({ view: 'settings', meetingId: null, tagId: null, settingsTab: tab }, 'push')
+		},
+		[commitHistory],
 	)
 
 	const setSelectedTagId = useCallback(
@@ -1850,6 +1868,7 @@ export function useMeetingSessionViewModel() {
 		busyAction,
 		error,
 		setView,
+		setSettingsTab,
 		setSelectedTagId,
 		selectMeeting,
 		navigateToUrl,

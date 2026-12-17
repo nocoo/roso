@@ -39,19 +39,22 @@ import {
 } from '@nocoo/basalt/components/app-header'
 import { AppMain, AppShell, AppSkipLink } from '@nocoo/basalt/components/app-shell'
 import {
+	AudioLines,
 	BarChart3,
 	CalendarClock,
 	Clapperboard,
 	Cloud,
 	CloudOff,
+	Cpu,
 	Languages,
 	Library,
 	ListChecks,
 	Moon,
+	Plug,
 	Radio,
 	RefreshCw,
 	Search,
-	Settings2,
+	SlidersHorizontal,
 	Sparkles,
 	Sun,
 	Tags,
@@ -88,6 +91,7 @@ import {
 	formatDocumentTitle,
 	formatDurationClock,
 	partitionUpcomingMeetings,
+	type SettingsTab,
 } from '../viewmodels/sessionState.ts'
 import { useLiveTranslateAudio } from '../viewmodels/useLiveTranslateAudio.ts'
 import { useMeetingSessionViewModel } from '../viewmodels/useMeetingSessionViewModel.ts'
@@ -240,7 +244,13 @@ export function App() {
 		Array<{
 			key: string
 			label: string
-			items: Array<{ value: AppViewTab; label: string; icon: typeof Library }>
+			items: Array<{
+				key: string
+				value: AppViewTab
+				settingsTab?: SettingsTab
+				label: string
+				icon: typeof Library
+			}>
 		}>
 	>(
 		() => [
@@ -248,31 +258,100 @@ export function App() {
 				key: 'prepare',
 				label: t('筹备', 'Prepare'),
 				items: [
-					{ value: 'upcoming' as const, label: t('待开日程', 'Upcoming'), icon: CalendarClock },
+					{
+						key: 'upcoming',
+						value: 'upcoming' as const,
+						label: t('待开日程', 'Upcoming'),
+						icon: CalendarClock,
+					},
 				],
 			},
 			{
 				key: 'live',
 				label: t('现场', 'Live'),
-				items: [{ value: 'live' as const, label: t('实时录制', 'Live Session'), icon: Radio }],
+				items: [
+					{
+						key: 'live',
+						value: 'live' as const,
+						label: t('实时录制', 'Live Session'),
+						icon: Radio,
+					},
+				],
 			},
 			{
 				key: 'vault',
 				label: t('沉淀', 'Vault'),
 				items: [
-					{ value: 'meetings' as const, label: t('会议记录', 'Meetings'), icon: Library },
-					{ value: 'actions' as const, label: t('行动待办', 'Actions'), icon: ListChecks },
-					{ value: 'vault-ai' as const, label: t('知识库 AI', 'Vault AI'), icon: Sparkles },
-					{ value: 'tags' as const, label: t('标签与系列', 'Tags & Series'), icon: Tags },
+					{
+						key: 'meetings',
+						value: 'meetings' as const,
+						label: t('会议记录', 'Meetings'),
+						icon: Library,
+					},
+					{
+						key: 'actions',
+						value: 'actions' as const,
+						label: t('行动待办', 'Actions'),
+						icon: ListChecks,
+					},
+					{
+						key: 'vault-ai',
+						value: 'vault-ai' as const,
+						label: t('知识库 AI', 'Vault AI'),
+						icon: Sparkles,
+					},
+					{
+						key: 'tags',
+						value: 'tags' as const,
+						label: t('标签与系列', 'Tags & Series'),
+						icon: Tags,
+					},
 				],
 			},
 			{
 				key: 'system',
 				label: t('系统', 'System'),
 				items: [
-					{ value: 'stats' as const, label: t('用量统计', 'Usage Stats'), icon: BarChart3 },
-					{ value: 'sync' as const, label: t('云端同步', 'Cloud Sync'), icon: Cloud },
-					{ value: 'settings' as const, label: t('设置', 'Settings'), icon: Settings2 },
+					{
+						key: 'stats',
+						value: 'stats' as const,
+						label: t('用量统计', 'Usage Stats'),
+						icon: BarChart3,
+					},
+					{
+						key: 'sync',
+						value: 'sync' as const,
+						label: t('云端同步', 'Cloud Sync'),
+						icon: Cloud,
+					},
+					{
+						key: 'settings-general',
+						value: 'settings' as const,
+						settingsTab: 'general' as const,
+						label: t('通用设置', 'General'),
+						icon: SlidersHorizontal,
+					},
+					{
+						key: 'settings-models',
+						value: 'settings' as const,
+						settingsTab: 'models' as const,
+						label: t('模型与翻译', 'Models & Translation'),
+						icon: Cpu,
+					},
+					{
+						key: 'settings-audio',
+						value: 'settings' as const,
+						settingsTab: 'audio' as const,
+						label: t('语音与音频', 'Speech & Audio'),
+						icon: AudioLines,
+					},
+					{
+						key: 'settings-integrations',
+						value: 'settings' as const,
+						settingsTab: 'integrations' as const,
+						label: t('AI 接入', 'AI Integrations'),
+						icon: Plug,
+					},
 				],
 			},
 		],
@@ -493,6 +572,7 @@ export function App() {
 		() =>
 			buildAppBreadcrumbs({
 				activeView: vm.state.activeView,
+				settingsTab: vm.state.settingsTab,
 				locale,
 				activeMeetingTitle: activeBreadcrumbTitle,
 				activeMeetingIsLive: isLive,
@@ -510,6 +590,7 @@ export function App() {
 			})),
 		[
 			vm.state.activeView,
+			vm.state.settingsTab,
 			locale,
 			activeBreadcrumbTitle,
 			isLive,
@@ -521,6 +602,7 @@ export function App() {
 	useEffect(() => {
 		document.title = formatDocumentTitle({
 			activeView: vm.state.activeView,
+			settingsTab: vm.state.settingsTab,
 			locale,
 			activeTitle: vm.state.activeView === 'vault-ai' ? activeVaultAiThreadTitle : activeTitle,
 			liveMeeting:
@@ -530,6 +612,7 @@ export function App() {
 		})
 	}, [
 		vm.state.activeView,
+		vm.state.settingsTab,
 		locale,
 		activeTitle,
 		activeVaultAiThreadTitle,
@@ -576,34 +659,53 @@ export function App() {
 				Boolean(vm.state.settings.stt.hasMaiApiKey)
 			: Boolean(vm.state.settings.stt.hasApiKey))
 
-	const selectNav = (tab: AppViewTab) => {
-		vm.setView(tab)
+	const selectNavItem = (item: { value: AppViewTab; settingsTab?: SettingsTab }) => {
+		if (item.settingsTab) {
+			vm.setSettingsTab(item.settingsTab)
+		} else {
+			vm.setView(item.value)
+		}
 		setDrawerOpen(false)
 	}
 
 	const openSettingsSection = useCallback(
 		(sectionId: string) => {
+			const targetTab: SettingsTab =
+				sectionId === 'llm' || sectionId === 'translation'
+					? 'models'
+					: sectionId === 'stt' || sectionId === 'audio-intel' || sectionId === 'live-translate'
+						? 'audio'
+						: sectionId === 'open-platform' || sectionId === 'plugins'
+							? 'integrations'
+							: 'general'
 			setSettingsSectionId(sectionId)
-			vm.setView('settings')
+			vm.setSettingsTab(targetTab)
 		},
-		[vm.setView],
+		[vm.setSettingsTab],
 	)
 
 	const renderNavBody = (inDrawer: boolean) => {
 		const isCollapsedRail = !inDrawer && collapsed
-		const renderItem = (item: { value: AppViewTab; label: string; icon: typeof Library }) => {
-			const active =
-				item.value === 'meetings'
+		const renderItem = (item: {
+			key: string
+			value: AppViewTab
+			settingsTab?: SettingsTab
+			label: string
+			icon: typeof Library
+		}) => {
+			const active = item.settingsTab
+				? vm.state.activeView === 'settings' && vm.state.settingsTab === item.settingsTab
+				: item.value === 'meetings'
 					? vm.state.activeView === 'meetings' || vm.state.activeView === 'review'
 					: vm.state.activeView === item.value
 			if (isCollapsedRail) {
 				return (
-					<Tooltip key={item.value} delayDuration={0}>
+					<Tooltip key={item.key} delayDuration={0}>
 						<TooltipTrigger asChild>
 							<SidebarIconItem
 								active={active}
 								aria-label={item.label}
-								onClick={() => selectNav(item.value)}
+								onClick={() => selectNavItem(item)}
 							>
 								<item.icon />
 							</SidebarIconItem>
@@ -613,7 +715,7 @@ export function App() {
 				)
 			}
 			return (
-				<SidebarItem key={item.value} active={active} onClick={() => selectNav(item.value)}>
+				<SidebarItem key={item.key} active={active} onClick={() => selectNavItem(item)}>
 					<item.icon />
 					<span className="flex-1 truncate text-left">{item.label}</span>
 					{item.value === 'upcoming' && upcomingMeetings.length > 0 ? (
@@ -1016,6 +1118,7 @@ export function App() {
 											onSubmitAnnotation={vm.submitAnnotation}
 											onAskCopilot={vm.askCopilot}
 											onOpenView={vm.setView}
+											onOpenAudioSettings={() => vm.setSettingsTab('audio')}
 											onBack={vm.goBack}
 											notify={notify}
 										/>
@@ -1099,6 +1202,7 @@ export function App() {
 
 									{vm.state.activeView === 'settings' ? (
 										<SettingsView
+											activeTab={vm.state.settingsTab}
 											settings={vm.state.settings}
 											audioIntelHealth={vm.state.audioIntelHealth}
 											cloudSyncStatus={vm.state.cloudSync}
@@ -1110,11 +1214,6 @@ export function App() {
 											onTestConnection={vm.testConnection}
 											onSaveGlossary={vm.saveGlossary}
 											onRebuildIndex={vm.rebuildIndex}
-											onStartCloudSyncLogin={vm.startCloudSyncLogin}
-											onTriggerCloudSyncNow={vm.triggerCloudSyncNow}
-											onLogoutCloudSync={vm.logoutCloudSync}
-											onListCloudSyncDevices={vm.listCloudSyncDevices}
-											onRevokeCloudSyncDevice={vm.revokeCloudSyncDevice}
 											onOpenCloudSyncView={() => vm.setView('sync')}
 											initialSectionId={settingsSectionId}
 											onConsumeSection={() => setSettingsSectionId(null)}
@@ -1299,10 +1398,10 @@ export function App() {
 									})
 									.map((item) => (
 										<CommandItem
-											key={item.value}
-											value={`nav-${item.value}`}
+											key={item.key}
+											value={`nav-${item.key}`}
 											onSelect={() => {
-												selectNav(item.value)
+												selectNavItem(item)
 												setSearchOpen(false)
 											}}
 										>

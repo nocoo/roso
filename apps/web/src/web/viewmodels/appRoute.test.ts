@@ -76,6 +76,13 @@ describe('appRoute helpers', () => {
 			view: 'settings',
 			meetingId: null,
 			tagId: null,
+			settingsTab: 'general',
+		})
+		assert.deepEqual(parseAppRoute('/', '?view=settings&tab=audio'), {
+			view: 'settings',
+			meetingId: null,
+			tagId: null,
+			settingsTab: 'audio',
 		})
 		assert.deepEqual(parseAppRoute('/', '?view=meetings&tag=t2'), {
 			view: 'meetings',
@@ -116,6 +123,31 @@ describe('appRoute helpers', () => {
 			view: 'settings',
 			meetingId: null,
 			tagId: null,
+			settingsTab: 'general',
+		})
+		assert.deepEqual(parseAppRoute('/settings/models'), {
+			view: 'settings',
+			meetingId: null,
+			tagId: null,
+			settingsTab: 'models',
+		})
+		assert.deepEqual(parseAppRoute('/settings/audio'), {
+			view: 'settings',
+			meetingId: null,
+			tagId: null,
+			settingsTab: 'audio',
+		})
+		assert.deepEqual(parseAppRoute('/settings/integrations'), {
+			view: 'settings',
+			meetingId: null,
+			tagId: null,
+			settingsTab: 'integrations',
+		})
+		assert.deepEqual(parseAppRoute('/settings/unknown'), {
+			view: 'settings',
+			meetingId: null,
+			tagId: null,
+			settingsTab: 'general',
 		})
 		assert.deepEqual(parseAppRoute('/unknown/path'), {
 			view: 'meetings',
@@ -140,7 +172,23 @@ describe('appRoute helpers', () => {
 		assert.equal(formatAppRoute({ view: 'tags', meetingId: null, tagId: null }), '/tags')
 		assert.equal(formatAppRoute({ view: 'stats', meetingId: null, tagId: null }), '/stats')
 		assert.equal(formatAppRoute({ view: 'sync', meetingId: null, tagId: null }), '/sync')
-		assert.equal(formatAppRoute({ view: 'settings', meetingId: null, tagId: null }), '/settings')
+		assert.equal(
+			formatAppRoute({ view: 'settings', meetingId: null, tagId: null }),
+			'/settings/general',
+		)
+		assert.equal(
+			formatAppRoute({ view: 'settings', meetingId: null, tagId: null, settingsTab: 'models' }),
+			'/settings/models',
+		)
+		assert.equal(
+			formatAppRoute({
+				view: 'settings',
+				meetingId: null,
+				tagId: null,
+				settingsTab: 'integrations',
+			}),
+			'/settings/integrations',
+		)
 	})
 
 	it('detects explicit initial routes accurately', () => {
@@ -223,7 +271,17 @@ describe('appRoute helpers', () => {
 			view: 'settings',
 			meetingId: null,
 			tagId: null,
+			settingsTab: 'general',
 		})
+		assert.deepEqual(
+			deriveRouteFromState({ ...base, activeView: 'settings', settingsTab: 'audio' }),
+			{
+				view: 'settings',
+				meetingId: null,
+				tagId: null,
+				settingsTab: 'audio',
+			},
+		)
 	})
 
 	it('builds accurate breadcrumbs across all views and locales', () => {
@@ -357,9 +415,21 @@ describe('appRoute helpers', () => {
 				{ label: 'Architecture Audit', truncate: true },
 			],
 		)
-		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'settings', locale: 'zh' }), [
-			{ label: '系统' },
-			{ label: '设置' },
-		])
+		assert.deepEqual(
+			buildAppBreadcrumbs({ activeView: 'settings', settingsTab: 'general', locale: 'zh' }),
+			[{ label: '系统' }, { label: '通用设置' }],
+		)
+		assert.deepEqual(
+			buildAppBreadcrumbs({ activeView: 'settings', settingsTab: 'models', locale: 'en' }),
+			[{ label: 'System' }, { label: 'Models & Translation' }],
+		)
+		assert.deepEqual(
+			buildAppBreadcrumbs({ activeView: 'settings', settingsTab: 'audio', locale: 'zh' }),
+			[{ label: '系统' }, { label: '语音与音频' }],
+		)
+		assert.deepEqual(
+			buildAppBreadcrumbs({ activeView: 'settings', settingsTab: 'integrations', locale: 'en' }),
+			[{ label: 'System' }, { label: 'AI Integrations' }],
+		)
 	})
 })

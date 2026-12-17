@@ -1999,7 +1999,26 @@ describe('sessionState ViewModel reducer', () => {
 			'Q4 Audit · Vault AI — Rosō',
 		)
 		assert.equal(formatDocumentTitle({ activeView: 'sync', locale: 'zh' }), '云端同步 — Rosō')
-		assert.equal(formatDocumentTitle({ activeView: 'settings', locale: 'en' }), 'Settings — Rosō')
+		assert.equal(
+			formatDocumentTitle({ activeView: 'settings', settingsTab: 'general', locale: 'zh' }),
+			'通用设置 — Rosō',
+		)
+		assert.equal(
+			formatDocumentTitle({ activeView: 'settings', settingsTab: 'general', locale: 'en' }),
+			'General Settings — Rosō',
+		)
+		assert.equal(
+			formatDocumentTitle({ activeView: 'settings', settingsTab: 'models', locale: 'zh' }),
+			'模型与翻译 — Rosō',
+		)
+		assert.equal(
+			formatDocumentTitle({ activeView: 'settings', settingsTab: 'audio', locale: 'en' }),
+			'Speech & Audio — Rosō',
+		)
+		assert.equal(
+			formatDocumentTitle({ activeView: 'settings', settingsTab: 'integrations', locale: 'zh' }),
+			'AI 接入 — Rosō',
+		)
 
 		let nextState = createInitialSessionState()
 		nextState = reduceLiveWsEvent(nextState, { type: 'usage_updated', meetingId: 'mtg-1' })

@@ -38,6 +38,8 @@ export type AppViewTab =
 	| 'sync'
 	| 'settings'
 
+export type SettingsTab = 'general' | 'models' | 'audio' | 'integrations'
+
 export interface IdleWarningState {
 	meetingId: string
 	idleSec: number
@@ -54,6 +56,7 @@ export interface AutoEndPromptState {
 
 export interface MeetingSessionState {
 	activeView: AppViewTab
+	settingsTab: SettingsTab
 	meetings: MeetingSummary[]
 	activeMeetingId: string | null
 	activeDetail: MeetingDetail | null
@@ -94,6 +97,7 @@ export interface MeetingSessionState {
 export function createInitialSessionState(): MeetingSessionState {
 	return {
 		activeView: 'meetings',
+		settingsTab: 'general',
 		meetings: [],
 		activeMeetingId: null,
 		activeDetail: null,
@@ -1839,9 +1843,10 @@ export function formatDocumentTitle(options: {
 	activeView: AppViewTab
 	locale: UiLocale
 	activeTitle?: string | null
+	settingsTab?: SettingsTab
 	liveMeeting?: { title: string; status: 'live' | 'paused' } | null
 }): string {
-	const { activeView, locale, activeTitle, liveMeeting } = options
+	const { activeView, locale, activeTitle, settingsTab = 'general', liveMeeting } = options
 	const en = locale === 'en'
 	if (liveMeeting) {
 		if (liveMeeting.status === 'live') {
@@ -1884,6 +1889,15 @@ export function formatDocumentTitle(options: {
 		case 'sync':
 			return en ? 'Cloud Sync — Rosō' : '云端同步 — Rosō'
 		case 'settings':
-			return en ? 'Settings — Rosō' : '设置 — Rosō'
+			switch (settingsTab) {
+				case 'models':
+					return en ? 'Models & Translation — Rosō' : '模型与翻译 — Rosō'
+				case 'audio':
+					return en ? 'Speech & Audio — Rosō' : '语音与音频 — Rosō'
+				case 'integrations':
+					return en ? 'AI Integrations — Rosō' : 'AI 接入 — Rosō'
+				default:
+					return en ? 'General Settings — Rosō' : '通用设置 — Rosō'
+			}
 	}
 }

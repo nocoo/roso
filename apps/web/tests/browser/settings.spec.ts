@@ -1,46 +1,25 @@
 import { expect, seedCompletedMeeting, test, waitForBoot } from './support.ts'
 
-test.describe('Settings persistence, dedicated translation LLM, connection tests, glossary, and plugins', () => {
-	test('verifies defaults, persists main & translation LLM settings, probes all connections, and handles API key masking', async ({
+test.describe('Split Settings pages: General, Models & Translation, Speech & Audio, and AI Integrations', () => {
+	test('persists LLM, translation, STT, Kiwy, and Live Translate across split settings pages with zero phantom scroll', async ({
 		page,
 	}) => {
 		await waitForBoot(page)
-		await page.getByRole('button', { name: '设置' }).click()
 
-		// Verify TOC renders all sections and bottom-left monitor dock displays Kiwy status
-		await expect(page.getByRole('link', { name: '云端同步' })).toBeVisible()
-		await expect(page.getByRole('link', { name: '语言模型' })).toBeVisible()
-		await expect(page.getByRole('link', { name: '本地音频智能' })).toBeVisible()
-		await expect(page.getByRole('link', { name: '翻译' })).toBeVisible()
-		await expect(page.getByRole('link', { name: '语音同传' })).toBeVisible()
-		await expect(page.getByRole('link', { name: '开放平台 · MCP' })).toBeVisible()
-		await expect(page.locator('#set-open-platform')).toContainText('10 个工具')
-		await expect(page.getByLabel('Daemon 本地端点')).toHaveValue('http://127.0.0.1:37068')
-		await expect(page.getByLabel('CLI 启动命令')).toHaveValue('pnpm run roso -- mcp serve')
-		await expect(page.getByTestId('cloud-sync-login-btn')).toBeVisible()
-		await expect(page.getByLabel('同步服务端点')).toHaveValue('https://roso-sync.worker.hexly.ai')
+		// 1. Models & Translation (/settings/models)
+		await page.getByRole('button', { name: '模型与翻译' }).click()
+		await expect(page).toHaveURL(/\/settings\/models$/)
+		await expect(page.getByTestId('settings-page-models')).toBeVisible()
 		await expect(
 			page.getByRole('button', { name: '系统与 AI 监控面板' }).getByText('Kiwy'),
 		).toBeVisible()
 
-		// ContentIsland must NOT develop a phantom outer scrollbar from escaped sr-only/absolute elements
-		const islandOverflow = await page.locator('[data-basalt-island]').evaluate((el) => ({
+		// Verify ContentIsland has zero phantom outer scrollbar
+		const modelsIsland = await page.locator('[data-basalt-island]').evaluate((el) => ({
 			clientH: el.clientHeight,
 			scrollH: el.scrollHeight,
-			scrollTop: el.scrollTop,
 		}))
-		expect(islandOverflow.scrollH - islandOverflow.clientH).toBeLessThanOrEqual(1)
-
-		// Clicking TOC anchor scrolls only the inner settings body while keeping PageHeader & Save pinned
-		await page.getByRole('link', { name: '外观与语言' }).click()
-		await expect(page.locator('#set-appearance')).toBeInViewport()
-		await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeInViewport()
-		await expect(page.getByRole('button', { name: '保存' })).toBeInViewport()
-		const islandScrollTopAfterToc = await page
-			.locator('[data-basalt-island]')
-			.evaluate((el) => el.scrollTop)
-		expect(islandScrollTopAfterToc).toBe(0)
-		await page.locator('#set-workspace').scrollIntoViewIfNeeded()
+		expect(modelsIsland.scrollH - modelsIsland.clientH).toBeLessThanOrEqual(1)
 
 		// Verify main LLM defaults & dedicated translation LLM defaults (Magpie group/coding low)
 		await expect(page.getByLabel('Base URL', { exact: true })).toHaveValue(
@@ -62,9 +41,32 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 		await transSection.getByRole('button', { name: '取消' }).click()
 		await expect(transSection.getByText('已保存 · ••••••••')).toBeVisible()
 
-		// Probe connections for Main LLM, STT, and dedicated Translation LLM
+		// Probe connections for Main LLM and dedicated Translation LLM
 		await page.locator('#set-llm').getByRole('button', { name: '测试连接' }).click()
 		await expect(page.locator('#set-llm').getByRole('button', { name: '连接正常' })).toBeVisible()
+
+		await transSection.getByRole('button', { name: '测试连接' }).click()
+		await expect(transSection.getByRole('button', { name: '连接正常' })).toBeVisible()
+
+		// Modify translation model, reasoning effort, and default translation switch
+		await page.getByLabel('翻译模型', { exact: true }).fill('group/coding-fast')
+		await page
+			.getByRole('radiogroup', { name: '翻译推理强度' })
+			.getByRole('radio', { name: '中' })
+			.click()
+		await page.getByRole('switch', { name: '默认开启翻译' }).click()
+
+		// 2. Switch to Speech & Audio (/settings/audio) — unsaved changes carry over cleanly
+		await page.getByRole('button', { name: '语音与音频' }).click()
+		await expect(page).toHaveURL(/\/settings\/audio$/)
+		await expect(page.getByTestId('settings-page-audio')).toBeVisible()
+		await expect(page.getByText('未保存')).toBeVisible()
+
+		const audioIsland = await page.locator('[data-basalt-island]').evaluate((el) => ({
+			clientH: el.clientHeight,
+			scrollH: el.scrollHeight,
+		}))
+		expect(audioIsland.scrollH - audioIsland.clientH).toBeLessThanOrEqual(1)
 
 		await page.locator('#set-stt').getByRole('button', { name: '测试连接' }).click()
 		await expect(page.locator('#set-stt').getByRole('button', { name: '连接正常' })).toBeVisible()
@@ -88,51 +90,47 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 		await page.getByRole('combobox', { name: 'STT Provider' }).click()
 		await page.getByRole('option', { name: '本地模拟引擎 (Mock / 离线自测)' }).click()
 
-		await transSection.getByRole('button', { name: '测试连接' }).click()
-		await expect(transSection.getByRole('button', { name: '连接正常' })).toBeVisible()
-
 		const ltSection = page.locator('#set-live-translate')
 		await ltSection.getByRole('button', { name: '测试连接' }).click()
 		await expect(ltSection.getByRole('button', { name: '连接正常' })).toBeVisible()
 		await ltSection.getByRole('radio', { name: 'Live Translate · 标准音' }).click()
 		await expect(ltSection.getByRole('combobox', { name: '预置播报音色' })).toBeVisible()
 
-		// Modify translation model, reasoning effort, default translation switch, audio-intel toggle, and save
-		await page.getByLabel('翻译模型', { exact: true }).fill('group/coding-fast')
-		await page
-			.getByRole('radiogroup', { name: '翻译推理强度' })
-			.getByRole('radio', { name: '中' })
-			.click()
-		await page.getByRole('switch', { name: '默认开启翻译' }).click()
 		await expect(page.getByRole('switch', { name: '启用本地音频智能' })).not.toBeChecked()
 		await page.getByRole('switch', { name: '启用本地音频智能' }).click()
 
 		await page.getByRole('button', { name: '保存' }).click()
 		await expect(page.getByText('设置已写入 app.sqlite')).toBeVisible()
 
-		// Reload page and confirm persistence
+		// Reload page on /settings/audio and confirm persistence across both pages
 		await page.reload()
 		await expect(page.getByText('Daemon 运行中')).toBeVisible()
-		await page.getByRole('button', { name: '设置' }).click()
+		await expect(page).toHaveURL(/\/settings\/audio$/)
+		await expect(page.getByRole('switch', { name: '启用本地音频智能' })).toBeChecked()
+		await expect(
+			page.locator('#set-live-translate').getByRole('radio', { name: 'Live Translate · 标准音' }),
+		).toBeChecked()
+
+		await page.getByRole('button', { name: '模型与翻译' }).click()
 		await expect(page.getByLabel('翻译模型', { exact: true })).toHaveValue('group/coding-fast')
 		await expect(
 			page.getByRole('radiogroup', { name: '翻译推理强度' }).getByRole('radio', { name: '中' }),
 		).toBeChecked()
 		await expect(page.getByRole('switch', { name: '默认开启翻译' })).toBeChecked()
-		await expect(page.getByRole('switch', { name: '启用本地音频智能' })).toBeChecked()
-		await expect(
-			page.locator('#set-live-translate').getByRole('radio', { name: 'Live Translate · 标准音' }),
-		).toBeChecked()
 	})
 
-	test('manages glossary hotwords, toggles plugins, rebuilds FTS5 index, and persists appearance theme', async ({
+	test('manages workspace rebuild, glossary, appearance, cloud sync shortcut, MCP config, and plugins', async ({
 		page,
 		isolatedServer,
 	}) => {
 		await seedCompletedMeeting(isolatedServer.origin, { finalTitle: '索引重建验证会议' })
 
 		await waitForBoot(page)
-		await page.getByRole('button', { name: '设置' }).click()
+
+		// 1. General Settings (/settings/general)
+		await page.getByRole('button', { name: '通用设置' }).click()
+		await expect(page).toHaveURL(/\/settings\/general$/)
+		await expect(page.getByTestId('settings-page-general')).toBeVisible()
 
 		// Rebuild FTS5 index from Markdown
 		await page.getByRole('button', { name: '从文件重建' }).click()
@@ -145,20 +143,12 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 
 		await page.reload()
 		await expect(page.getByText('Daemon 运行中')).toBeVisible()
-		await page.getByRole('button', { name: '设置' }).click()
+		await expect(page).toHaveURL(/\/settings\/general$/)
 		await page.getByRole('button', { name: '移除热词 ScreenCaptureKit2' }).click()
 		await expect(page.getByText('已移除热词「ScreenCaptureKit2」')).toBeVisible()
 		await expect(page.getByRole('button', { name: '移除热词 ScreenCaptureKit2' })).toBeHidden()
 
-		// Toggle plugin switch off and back on
-		const pluginSwitch = page.locator('#set-plugins [role="switch"]').first()
-		await expect(pluginSwitch).toBeChecked()
-		await pluginSwitch.click()
-		await expect(pluginSwitch).not.toBeChecked()
-		await pluginSwitch.click()
-		await expect(pluginSwitch).toBeChecked()
-
-		// Toggle Appearance theme in Settings and verify lifted dark-mode accent contrast
+		// Toggle Appearance theme in General Settings and verify lifted dark-mode accent contrast
 		const appearance = page.locator('#set-appearance')
 		await appearance.getByRole('radio', { name: '深色' }).click()
 		await expect(page.locator('html')).toHaveClass(/dark/)
@@ -172,5 +162,33 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 		expect(darkLinkLightness).toBeGreaterThanOrEqual(75)
 		await appearance.getByRole('radio', { name: '浅色' }).click()
 		await expect(page.locator('html')).not.toHaveClass(/dark/)
+
+		// Cloud Sync shortcut card navigates cleanly to dedicated /sync page
+		await page.getByRole('button', { name: '管理云端同步' }).click()
+		await expect(page).toHaveURL(/\/sync$/)
+		await expect(page.getByTestId('cloud-sync-view')).toBeVisible()
+
+		// 2. AI Integrations (/settings/integrations): MCP config + sandboxed plugins + zero phantom scroll
+		await page.getByRole('button', { name: 'AI 接入' }).click()
+		await expect(page).toHaveURL(/\/settings\/integrations$/)
+		await expect(page.getByTestId('settings-page-integrations')).toBeVisible()
+
+		const integrationsIsland = await page.locator('[data-basalt-island]').evaluate((el) => ({
+			clientH: el.clientHeight,
+			scrollH: el.scrollHeight,
+		}))
+		expect(integrationsIsland.scrollH - integrationsIsland.clientH).toBeLessThanOrEqual(1)
+
+		await expect(page.locator('#set-open-platform')).toContainText('10 个工具')
+		await expect(page.getByLabel('Daemon 本地端点')).toHaveValue('http://127.0.0.1:37068')
+		await expect(page.getByLabel('CLI 启动命令')).toHaveValue('pnpm run roso -- mcp serve')
+
+		// Toggle plugin switch off and back on
+		const pluginSwitch = page.locator('#set-plugins [role="switch"]').first()
+		await expect(pluginSwitch).toBeChecked()
+		await pluginSwitch.click()
+		await expect(pluginSwitch).not.toBeChecked()
+		await pluginSwitch.click()
+		await expect(pluginSwitch).toBeChecked()
 	})
 })

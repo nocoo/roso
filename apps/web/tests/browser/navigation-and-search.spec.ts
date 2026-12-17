@@ -29,9 +29,14 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await expect(page.getByText('还没有任何标签')).toBeVisible()
 		await expect(page.getByText('还没有会议系列')).toBeVisible()
 
-		// Settings view reachable (including Open Platform · MCP)
-		await page.getByRole('button', { name: '设置' }).click()
+		// Split Settings views reachable directly from System sidebar
+		await page.getByRole('button', { name: '通用设置' }).click()
 		await expect(page.getByRole('heading', { name: '工作区' })).toBeVisible()
+		await page.getByRole('button', { name: '模型与翻译' }).click()
+		await expect(page.getByRole('heading', { name: '语言模型' })).toBeVisible()
+		await page.getByRole('button', { name: '语音与音频' }).click()
+		await expect(page.getByRole('heading', { name: '语音转录' })).toBeVisible()
+		await page.getByRole('button', { name: 'AI 接入' }).click()
 		await expect(page.locator('#set-open-platform')).toBeVisible()
 
 		// Sidebar collapse & expand + unified monitor dock & inspector popover
@@ -103,7 +108,12 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await expect(page.getByRole('button', { name: 'Live Session', exact: true })).toBeVisible()
 		await expect(page.getByRole('button', { name: 'Meetings', exact: true })).toBeVisible()
 		await expect(page.getByRole('button', { name: 'Actions', exact: true })).toBeVisible()
-		await expect(page.getByRole('button', { name: 'Settings', exact: true })).toBeVisible()
+		await expect(page.getByRole('button', { name: 'General', exact: true })).toBeVisible()
+		await expect(
+			page.getByRole('button', { name: 'Models & Translation', exact: true }),
+		).toBeVisible()
+		await expect(page.getByRole('button', { name: 'Speech & Audio', exact: true })).toBeVisible()
+		await expect(page.getByRole('button', { name: 'AI Integrations', exact: true })).toBeVisible()
 
 		const settingsAfterEn = await (await page.request.get('/api/settings')).json()
 		expect(settingsAfterEn.settings.locale).toBe('en')
@@ -234,10 +244,15 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await expect(breadcrumb).toContainText('系统')
 		await expect(breadcrumb).toContainText('云端同步')
 
-		await page.getByRole('button', { name: '设置' }).click()
-		await expect(page).toHaveURL(/\/settings$/)
+		await page.getByRole('button', { name: '通用设置' }).click()
+		await expect(page).toHaveURL(/\/settings\/general$/)
 		await expect(breadcrumb).toContainText('系统')
-		await expect(breadcrumb).toContainText('设置')
+		await expect(breadcrumb).toContainText('通用设置')
+
+		await page.getByRole('button', { name: 'AI 接入' }).click()
+		await expect(page).toHaveURL(/\/settings\/integrations$/)
+		await expect(breadcrumb).toContainText('系统')
+		await expect(breadcrumb).toContainText('AI 接入')
 
 		// 2. Navigate back to Meetings and enter Review (Sidebar keeps Meetings active)
 		await page.getByRole('button', { name: '会议记录', exact: true }).click()

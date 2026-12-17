@@ -23,18 +23,14 @@ import {
 } from '@nocoo/basalt/components/select'
 import { SensitiveInput } from '@nocoo/basalt/components/sensitive-input'
 import { Slider } from '@nocoo/basalt/components/slider'
-import { TableOfContents, TableOfContentsItem } from '@nocoo/basalt/components/table-of-contents'
 import {
+	ArrowRight,
 	Check,
 	Cloud,
 	FolderOpen,
 	KeyRound,
-	Laptop,
-	LogIn,
-	LogOut,
 	Plug,
 	Plus,
-	RefreshCw,
 	Terminal,
 } from '@nocoo/basalt/icons'
 import { useEffect, useRef, useState } from 'react'
@@ -44,8 +40,6 @@ import type {
 	AudioIntelHealth,
 	AudioIntelProfile,
 	BatchSttProviderType,
-	CloudSyncAudioPolicy,
-	CloudSyncDevice,
 	CloudSyncStatus,
 	LiveTranslateLanguageCode,
 	LiveTranslateOutputRoute,
@@ -60,20 +54,7 @@ import type {
 	UiLocale,
 } from '../../shared/types.ts'
 import { useI18n } from '../i18n.tsx'
-
-const SECTIONS = [
-	{ id: 'workspace', label: '工作区', labelEn: 'Workspace' },
-	{ id: 'cloud-sync', label: '云端同步', labelEn: 'Cloud Sync' },
-	{ id: 'llm', label: '语言模型', labelEn: 'LLM' },
-	{ id: 'stt', label: '语音转录', labelEn: 'Speech-to-Text' },
-	{ id: 'audio-intel', label: '本地音频智能', labelEn: 'Audio-Intel' },
-	{ id: 'translation', label: '翻译', labelEn: 'Translation' },
-	{ id: 'live-translate', label: '语音同传', labelEn: 'Live Interpret' },
-	{ id: 'glossary', label: '热词表', labelEn: 'Glossary' },
-	{ id: 'plugins', label: '插件', labelEn: 'Plugins' },
-	{ id: 'open-platform', label: '开放平台 · MCP', labelEn: 'Open Platform · MCP' },
-	{ id: 'appearance', label: '外观与语言', labelEn: 'Appearance' },
-]
+import type { SettingsTab } from '../viewmodels/sessionState.ts'
 
 const MCP_SNIPPET_JSON = JSON.stringify(
 	{
@@ -137,6 +118,7 @@ function TestButton({
 }
 
 export function SettingsView({
+	activeTab,
 	settings,
 	audioIntelHealth = null,
 	cloudSyncStatus = null,
@@ -148,16 +130,12 @@ export function SettingsView({
 	onTestConnection,
 	onSaveGlossary,
 	onRebuildIndex,
-	onStartCloudSyncLogin,
-	onTriggerCloudSyncNow,
-	onLogoutCloudSync,
-	onListCloudSyncDevices,
-	onRevokeCloudSyncDevice,
 	onOpenCloudSyncView,
 	initialSectionId = null,
 	onConsumeSection,
 	notify,
 }: {
+	activeTab: SettingsTab
 	settings: PublicAppSettings | null
 	audioIntelHealth?: AudioIntelHealth | null
 	cloudSyncStatus?: CloudSyncStatus | null
@@ -175,7 +153,6 @@ export function SettingsView({
 		audioIntel?: Partial<AppSettings['audioIntel']>
 		translation?: Partial<AppSettings['translation']>
 		liveTranslate?: Partial<AppSettings['liveTranslate']>
-		cloudSync?: Partial<AppSettings['cloudSync']>
 		enabledPlugins?: string[]
 	}) => Promise<PublicAppSettings>
 	onTestConnection: (
@@ -183,11 +160,6 @@ export function SettingsView({
 	) => Promise<{ ok: boolean; latencyMs: number; message: string }>
 	onSaveGlossary: (terms: string[]) => Promise<string[]>
 	onRebuildIndex: () => Promise<{ rebuiltMeetings: number }>
-	onStartCloudSyncLogin?: (endpoint?: string) => void
-	onTriggerCloudSyncNow?: () => Promise<CloudSyncStatus>
-	onLogoutCloudSync?: (revokeRemote?: boolean) => Promise<CloudSyncStatus>
-	onListCloudSyncDevices?: () => Promise<CloudSyncDevice[]>
-	onRevokeCloudSyncDevice?: (deviceId: string) => Promise<CloudSyncDevice[]>
 	onOpenCloudSyncView?: () => void
 	initialSectionId?: string | null
 	onConsumeSection?: () => void
@@ -196,26 +168,27 @@ export function SettingsView({
 	const { locale, setLocale, t } = useI18n()
 	const scrollContainerRef = useRef<HTMLDivElement>(null)
 
-	const scrollToSection = (sectionId: string) => {
-		const el = document.getElementById(`set-${sectionId}`)
-		const scroller = scrollContainerRef.current
-		if (el && scroller) {
-			const top =
-				el.getBoundingClientRect().top -
-				scroller.getBoundingClientRect().top +
-				scroller.scrollTop -
-				8
-			scroller.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
-		} else if (el) {
-			el.scrollIntoView({ behavior: 'smooth', block: 'start' })
-		}
-	}
-
 	useEffect(() => {
-		if (!initialSectionId) return
-		scrollToSection(initialSectionId)
-		onConsumeSection?.()
-	}, [initialSectionId, onConsumeSection])
+		const scroller = scrollContainerRef.current
+		if (initialSectionId) {
+			const el = document.getElementById(`set-${initialSectionId}`)
+			if (el && scroller) {
+				const top =
+					el.getBoundingClientRect().top -
+					scroller.getBoundingClientRect().top +
+					scroller.scrollTop -
+					8
+				scroller.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
+			} else if (el) {
+				el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+			}
+			onConsumeSection?.()
+			return
+		}
+		if (scroller) {
+			scroller.scrollTop = 0
+		}
+	}, [activeTab, initialSectionId, onConsumeSection])
 	const [workspaceRootDir, setWorkspaceRootDir] = useState(settings?.workspaceRootDir ?? '')
 	const [baseUrl, setBaseUrl] = useState(settings?.llm.baseUrl ?? 'http://127.0.0.1:3425/v1')
 	const [model, setModel] = useState(settings?.llm.model ?? 'group/workflow')
@@ -311,19 +284,6 @@ export function SettingsView({
 		Math.round((settings?.liveTranslate.volume ?? 1) * 100),
 	)
 	const [ltUseGlossary, setLtUseGlossary] = useState(settings?.liveTranslate.useGlossary ?? true)
-	const [cloudSyncEnabled, setCloudSyncEnabled] = useState(settings?.cloudSync.enabled ?? false)
-	const [cloudSyncEndpoint, setCloudSyncEndpoint] = useState(
-		settings?.cloudSync.endpoint ?? 'https://roso-sync.worker.hexly.ai',
-	)
-	const [cloudSyncDeviceName, setCloudSyncDeviceName] = useState(
-		settings?.cloudSync.deviceName ?? '',
-	)
-	const [cloudSyncAudioPolicy, setCloudSyncAudioPolicy] = useState<CloudSyncAudioPolicy>(
-		settings?.cloudSync.audioPolicy ?? 'compressed',
-	)
-	const [syncingNow, setSyncingNow] = useState(false)
-	const [syncDevices, setSyncDevices] = useState<CloudSyncDevice[] | null>(null)
-	const [loadingDevices, setLoadingDevices] = useState(false)
 	const [termDraft, setTermDraft] = useState('')
 	const [saving, setSaving] = useState(false)
 
@@ -367,10 +327,6 @@ export function SettingsView({
 		setLtOutputRoute(settings.liveTranslate.outputRoute)
 		setLtVolumePct(Math.round(settings.liveTranslate.volume * 100))
 		setLtUseGlossary(settings.liveTranslate.useGlossary)
-		setCloudSyncEnabled(settings.cloudSync.enabled)
-		setCloudSyncEndpoint(settings.cloudSync.endpoint)
-		setCloudSyncDeviceName(settings.cloudSync.deviceName)
-		setCloudSyncAudioPolicy(settings.cloudSync.audioPolicy)
 	}, [settings])
 
 	const handleSave = async () => {
@@ -428,12 +384,6 @@ export function SettingsView({
 					outputRoute: ltOutputRoute,
 					volume: ltVolumePct / 100,
 					useGlossary: ltUseGlossary,
-				},
-				cloudSync: {
-					enabled: cloudSyncEnabled,
-					endpoint: cloudSyncEndpoint,
-					deviceName: cloudSyncDeviceName,
-					audioPolicy: cloudSyncAudioPolicy,
 				},
 			})
 			setEditingKey(false)
@@ -495,38 +445,71 @@ export function SettingsView({
 				ltSourceTrack !== settings.liveTranslate.sourceTrack ||
 				ltOutputRoute !== settings.liveTranslate.outputRoute ||
 				ltVolumePct !== Math.round(settings.liveTranslate.volume * 100) ||
-				ltUseGlossary !== settings.liveTranslate.useGlossary ||
-				cloudSyncEnabled !== settings.cloudSync.enabled ||
-				cloudSyncEndpoint !== settings.cloudSync.endpoint ||
-				cloudSyncDeviceName !== settings.cloudSync.deviceName ||
-				cloudSyncAudioPolicy !== settings.cloudSync.audioPolicy),
+				ltUseGlossary !== settings.liveTranslate.useGlossary),
 	)
 
+	const pageMeta =
+		activeTab === 'models'
+			? {
+					title: t('模型与翻译', 'Models & Translation'),
+					description: t(
+						'主语言模型与并行文本翻译模型 · 保存到 ~/.roso/app.sqlite',
+						'Primary LLM and parallel text translation · Saved to ~/.roso/app.sqlite',
+					),
+				}
+			: activeTab === 'audio'
+				? {
+						title: t('语音与音频', 'Speech & Audio'),
+						description: t(
+							'实时流式转录、本地 Kiwy 声学分段与 Gemini 4 语音同传',
+							'Streaming STT, local Kiwy diarization & ATD, and Gemini 4 Live Interpret',
+						),
+					}
+				: activeTab === 'integrations'
+					? {
+							title: t('AI 接入', 'AI Integrations'),
+							description: t(
+								'本地回环 stdio MCP 开放平台与沙盒交付插件',
+								'Local loopback stdio MCP open platform and sandboxed deliverable plugins',
+							),
+						}
+					: {
+							title: t('通用设置', 'General'),
+							description: t(
+								'本地工作区、外观语言、术语热词表 · 保存到 ~/.roso/app.sqlite',
+								'Workspace, appearance, language, and glossary · Saved to ~/.roso/app.sqlite',
+							),
+						}
+
+	const showSaveAction = activeTab !== 'integrations' || hasChanges
+
 	return (
-		<div className="flex w-full flex-col gap-basalt-layout md:min-h-0 md:flex-1 md:overflow-hidden">
+		<div
+			data-testid={`settings-page-${activeTab}`}
+			className="flex w-full flex-col gap-basalt-layout md:min-h-0 md:flex-1 md:overflow-hidden"
+		>
 			<div className="sticky top-0 z-20 -mx-basalt-layout border-b border-basalt-border/60 bg-basalt-card/90 px-basalt-layout py-basalt-space-md backdrop-blur-md md:static md:mx-0 md:shrink-0 md:bg-transparent md:px-0 md:pt-0 md:pb-basalt-layout md:backdrop-blur-none">
-				<div className="w-full max-w-5xl">
+				<div className="w-full max-w-4xl">
 					<PageHeader
-						title={t('设置', 'Settings')}
-						description={t(
-							'保存到 ~/.roso/app.sqlite · .env 仅作首次默认值',
-							'Saved to ~/.roso/app.sqlite · .env is initial fallback only',
-						)}
+						title={pageMeta.title}
+						description={pageMeta.description}
 						actions={
-							<div className="flex items-center gap-basalt-space-sm">
-								{hasChanges ? (
-									<Badge tone="warning" variant="soft">
-										{t('未保存', 'Unsaved')}
-									</Badge>
-								) : null}
-								<Button
-									loading={saving}
-									className="shrink-0 whitespace-nowrap"
-									onClick={() => void handleSave()}
-								>
-									{t('保存', 'Save')}
-								</Button>
-							</div>
+							showSaveAction ? (
+								<div className="flex items-center gap-basalt-space-sm">
+									{hasChanges ? (
+										<Badge tone="warning" variant="soft">
+											{t('未保存', 'Unsaved')}
+										</Badge>
+									) : null}
+									<Button
+										loading={saving}
+										className="shrink-0 whitespace-nowrap"
+										onClick={() => void handleSave()}
+									>
+										{t('保存', 'Save')}
+									</Button>
+								</div>
+							) : undefined
 						}
 					/>
 				</div>
@@ -537,395 +520,255 @@ export function SettingsView({
 				data-testid="settings-scroll-body"
 				className="relative -mx-2 px-2 pt-1 pb-2 md:min-h-0 md:flex-1 md:overflow-y-auto md:overscroll-contain"
 			>
-				<div className="grid w-full max-w-5xl items-start gap-basalt-layout-lg pb-basalt-layout-lg xl:grid-cols-[minmax(0,1fr)_200px]">
-					<div className="min-w-0 space-y-basalt-layout-lg">
-						<section id="set-workspace">
-							<SectionRule
-								title={t('工作区', 'Workspace')}
-								hint={t(
-									'本地音频、Markdown 与 SQLite 索引位置',
-									'Local audio, Markdown, and SQLite index directory',
-								)}
-							>
-								<LayerCard>
-									<LayerCard.Body className="space-y-basalt-layout">
-										<Field
-											label={t('工作区目录', 'Workspace Directory')}
-											hint={t(
-												'会议音频、Markdown 与插件产物落盘位置',
-												'Where recordings, notes, and plugin artifacts are stored',
-											)}
-										>
-											<InputGroup>
-												<InputGroup.Addon>
-													<FolderOpen />
-												</InputGroup.Addon>
-												<InputGroup.Input
-													aria-label={t('工作区目录', 'Workspace Directory')}
-													value={workspaceRootDir}
-													onChange={(e) => setWorkspaceRootDir(e.target.value)}
-													className="font-basalt-mono"
-												/>
-											</InputGroup>
-										</Field>
-
-										<Separator />
-
-										<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
-											<div className="space-y-basalt-space-xs">
-												<Text size="md" bold>
-													{t('索引', 'Index')}
-												</Text>
-												<Text size="sm" tone="muted" className="tabular-nums">
-													{t(
-														`roso.sqlite · FTS5 · ${settings?.stats.meetingCount ?? 0} 场会议 · ${settings?.stats.turnCount ?? 0} 条转录`,
-														`roso.sqlite · FTS5 · ${settings?.stats.meetingCount ?? 0} meetings · ${settings?.stats.turnCount ?? 0} turns`,
-													)}
-												</Text>
-											</div>
-											<Button
-												variant="outline"
-												className="shrink-0 whitespace-nowrap"
-												onClick={() =>
-													void onRebuildIndex().then((r) =>
-														notify(
-															t(
-																`已从 Markdown 重建 ${r.rebuiltMeetings} 场会议索引`,
-																`Rebuilt index for ${r.rebuiltMeetings} meetings from Markdown`,
-															),
-														),
-													)
-												}
+				<div className="w-full max-w-4xl space-y-basalt-layout-lg pb-basalt-layout-lg">
+					{activeTab === 'general' ? (
+						<>
+							<section id="set-workspace">
+								<SectionRule
+									title={t('工作区', 'Workspace')}
+									hint={t(
+										'本地音频、Markdown 与 SQLite 索引位置',
+										'Local audio, Markdown, and SQLite index directory',
+									)}
+								>
+									<LayerCard>
+										<LayerCard.Body className="space-y-basalt-layout">
+											<Field
+												label={t('工作区目录', 'Workspace Directory')}
+												hint={t(
+													'会议音频、Markdown 与插件产物落盘位置',
+													'Where recordings, notes, and plugin artifacts are stored',
+												)}
 											>
-												{t('从文件重建', 'Rebuild Index')}
-											</Button>
-										</div>
-									</LayerCard.Body>
-								</LayerCard>
-							</SectionRule>
-						</section>
-
-						<section id="set-cloud-sync">
-							<SectionRule
-								title={t('云端同步', 'Cloud Sync')}
-								hint={t(
-									'可选功能 · Cloudflare Access 登录 · D1 + R2 多机自动同步',
-									'Optional · Cloudflare Access login · D1 + R2 automatic multi-Mac sync',
-								)}
-							>
-								<LayerCard>
-									<LayerCard.Body className="space-y-basalt-layout">
-										{settings?.cloudSync.connected ? (
-											<>
-												<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
-													<div className="space-y-basalt-space-xs">
-														<div className="flex flex-wrap items-center gap-basalt-space-md">
-															<Cloud className="size-basalt-icon-lg shrink-0 text-basalt-success" />
-															<Text size="md" bold>
-																{settings.cloudSync.userEmail}
-															</Text>
-															<Badge
-																tone={
-																	cloudSyncStatus?.phase === 'error'
-																		? 'danger'
-																		: cloudSyncStatus?.phase === 'offline'
-																			? 'warning'
-																			: cloudSyncStatus?.phase === 'syncing'
-																				? 'info'
-																				: cloudSyncEnabled
-																					? 'success'
-																					: 'neutral'
-																}
-																variant="soft"
-															>
-																{cloudSyncStatus?.phase === 'syncing'
-																	? t('同步中…', 'Syncing…')
-																	: cloudSyncStatus?.phase === 'offline'
-																		? t('离线待同步', 'Offline')
-																		: cloudSyncStatus?.phase === 'error'
-																			? t('同步异常', 'Error')
-																			: cloudSyncEnabled
-																				? t('自动同步已开启', 'Auto-sync on')
-																				: t('已暂停同步', 'Paused')}
-															</Badge>
-														</div>
-														<Text size="sm" tone="muted" className="tabular-nums">
-															{t(
-																`设备：${settings.cloudSync.deviceName} · 游标 #${cloudSyncStatus?.lastCursor ?? 0} · 待推 ${cloudSyncStatus?.pendingCount ?? 0} 项${cloudSyncStatus?.lastSyncAt ? ` · 最近同步 ${new Date(cloudSyncStatus.lastSyncAt).toLocaleTimeString()}` : ''}`,
-																`Device: ${settings.cloudSync.deviceName} · Cursor #${cloudSyncStatus?.lastCursor ?? 0} · ${cloudSyncStatus?.pendingCount ?? 0} pending${cloudSyncStatus?.lastSyncAt ? ` · Last synced ${new Date(cloudSyncStatus.lastSyncAt).toLocaleTimeString()}` : ''}`,
-															)}
-														</Text>
-														{cloudSyncStatus?.lastError ? (
-															<Text size="xs" className="text-basalt-danger">
-																{cloudSyncStatus.lastError}
-															</Text>
-														) : null}
-													</div>
-													<div className="flex flex-wrap items-center gap-basalt-space-sm">
-														{onOpenCloudSyncView ? (
-															<Button
-																variant="outline"
-																onClick={onOpenCloudSyncView}
-																className="shrink-0 whitespace-nowrap"
-															>
-																{t('同步详情与内容', 'View Synced Content')}
-															</Button>
-														) : null}
-														<Button
-															variant="outline"
-															loading={syncingNow}
-															icon={<RefreshCw />}
-															data-testid="cloud-sync-now-btn"
-															onClick={() => {
-																if (!onTriggerCloudSyncNow) return
-																setSyncingNow(true)
-																void onTriggerCloudSyncNow()
-																	.then((st) => {
-																		notify(
-																			st.lastError
-																				? st.lastError
-																				: t('云端同步已完成', 'Cloud sync completed'),
-																		)
-																	})
-																	.finally(() => setSyncingNow(false))
-															}}
-														>
-															{t('立即同步', 'Sync Now')}
-														</Button>
-														<Button
-															variant="outline"
-															icon={<LogOut />}
-															data-testid="cloud-sync-logout-btn"
-															onClick={() => {
-																if (!onLogoutCloudSync) return
-																void onLogoutCloudSync(true).then(() => {
-																	setSyncDevices(null)
-																	notify(
-																		t(
-																			'已退出云端同步，本地会议数据完整保留',
-																			'Signed out of Cloud Sync; local vault data kept intact',
-																		),
-																	)
-																})
-															}}
-														>
-															{t('退出登录', 'Sign Out')}
-														</Button>
-													</div>
-												</div>
-
-												<Separator />
-
-												<div className="flex items-center justify-between gap-basalt-space-md">
-													<div className="space-y-basalt-space-xs">
-														<Text size="md" bold>
-															{t('后台自动同步', 'Automatic Background Sync')}
-														</Text>
-														<Text size="sm" tone="muted">
-															{t(
-																'会议封存与修订后自动推送，每 60 秒拉取其他机器变更',
-																'Push completed meetings & edits automatically, pull every 60s',
-															)}
-														</Text>
-													</div>
-													<Switch
-														checked={cloudSyncEnabled}
-														onCheckedChange={setCloudSyncEnabled}
-														aria-label={t('后台自动同步', 'Automatic Background Sync')}
+												<InputGroup>
+													<InputGroup.Addon>
+														<FolderOpen />
+													</InputGroup.Addon>
+													<InputGroup.Input
+														aria-label={t('工作区目录', 'Workspace Directory')}
+														value={workspaceRootDir}
+														onChange={(e) => setWorkspaceRootDir(e.target.value)}
+														className="font-basalt-mono"
 													/>
-												</div>
+												</InputGroup>
+											</Field>
 
-												<Field
-													label={t('音频同步策略', 'Audio Sync Policy')}
-													hint={t(
-														'文本与纪要全量自动同步，音频默认按需点击回放时拉取',
-														'Transcripts & notes always sync; audio downloads on demand when played',
-													)}
+											<Separator />
+
+											<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
+												<div className="space-y-basalt-space-xs">
+													<Text size="md" bold>
+														{t('索引', 'Index')}
+													</Text>
+													<Text size="sm" tone="muted" className="tabular-nums">
+														{t(
+															`roso.sqlite · FTS5 · ${settings?.stats.meetingCount ?? 0} 场会议 · ${settings?.stats.turnCount ?? 0} 条转录`,
+															`roso.sqlite · FTS5 · ${settings?.stats.meetingCount ?? 0} meetings · ${settings?.stats.turnCount ?? 0} turns`,
+														)}
+													</Text>
+												</div>
+												<Button
+													variant="outline"
+													className="shrink-0 whitespace-nowrap"
+													onClick={() =>
+														void onRebuildIndex().then((r) =>
+															notify(
+																t(
+																	`已从 Markdown 重建 ${r.rebuiltMeetings} 场会议索引`,
+																	`Rebuilt index for ${r.rebuiltMeetings} meetings from Markdown`,
+																),
+															),
+														)
+													}
 												>
-													<RadioGroup
-														value={cloudSyncAudioPolicy}
-														onValueChange={(v) =>
-															setCloudSyncAudioPolicy(v as CloudSyncAudioPolicy)
-														}
-														className="space-y-2"
-													>
-														<Radio value="compressed">
-															{t(
-																'压缩为 AAC (.m4a) 后上传 + 按需下载（推荐，省 8–10x 空间）',
-																'Compress to AAC (.m4a) + on-demand download (Recommended)',
-															)}
-														</Radio>
-														<Radio value="wav">
-															{t(
-																'上传原始 WAV + 按需下载（无损，约 220 MiB/小时）',
-																'Upload original WAV + on-demand download (~220 MiB/hr)',
-															)}
-														</Radio>
-														<Radio value="off">
-															{t(
-																'不同步音频（仅同步逐字稿、Workspace、纪要与插件产物）',
-																'Do not sync audio (text, notes & artifacts only)',
-															)}
-														</Radio>
-													</RadioGroup>
-												</Field>
+													{t('从文件重建', 'Rebuild Index')}
+												</Button>
+											</div>
+										</LayerCard.Body>
+									</LayerCard>
+								</SectionRule>
+							</section>
 
-												<Separator />
+							<section id="set-appearance">
+								<SectionRule
+									title={t('外观与语言', 'Appearance & Language')}
+									hint={t('明暗主题与界面 / AI 输出语言', 'Theme and UI / AI output language')}
+								>
+									<LayerCard>
+										<LayerCard.Body className="space-y-basalt-layout">
+											<Field label={t('主题', 'Theme')}>
+												<SegmentControl
+													aria-label={t('主题', 'Theme')}
+													value={theme}
+													onValueChange={(value) => {
+														const next = value as 'light' | 'dark'
+														onThemeChange(next)
+														void onSaveSettings({ theme: next })
+													}}
+													options={[
+														{ value: 'light', label: t('浅色', 'Light') },
+														{ value: 'dark', label: t('深色', 'Dark') },
+													]}
+												/>
+											</Field>
 
-												<div className="space-y-basalt-space-sm">
-													<div className="flex items-center justify-between gap-basalt-space-md">
-														<div className="space-y-basalt-space-xs">
-															<Text size="md" bold>
-																{t('已登录设备', 'Connected Devices')}
-															</Text>
-															<Text size="sm" tone="muted">
-																{t(
-																	'随时吊销不再使用的 Mac，吊销后该设备令牌立刻失效',
-																	'Revoke any Mac immediately to invalidate its sync token',
-																)}
-															</Text>
-														</div>
-														<Button
-															variant="outline"
-															loading={loadingDevices}
-															onClick={() => {
-																if (!onListCloudSyncDevices) return
-																setLoadingDevices(true)
-																void onListCloudSyncDevices()
-																	.then((list) => setSyncDevices(list))
-																	.catch((err: unknown) =>
-																		notify(
-																			err instanceof Error
-																				? err.message
-																				: t('获取设备列表失败', 'Failed to load devices'),
-																		),
-																	)
-																	.finally(() => setLoadingDevices(false))
-															}}
-														>
-															{syncDevices
-																? t('刷新设备', 'Refresh')
-																: t('查看设备列表', 'Load Devices')}
-														</Button>
-													</div>
-													{syncDevices && syncDevices.length > 0 ? (
-														<div className="space-y-2 pt-1">
-															{syncDevices.map((dev) => (
-																<div
-																	key={dev.id}
-																	className="flex flex-wrap items-center justify-between gap-2 rounded-basalt-md border border-basalt-border/70 px-3 py-2"
-																>
-																	<div className="flex items-center gap-basalt-space-lg">
-																		<Laptop className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
-																		<div>
-																			<div className="flex items-center gap-2">
-																				<Text size="sm" bold>
-																					{dev.name}
-																				</Text>
-																				{dev.current ? (
-																					<Badge tone="info" variant="soft">
-																						{t('本机', 'This Mac')}
-																					</Badge>
-																				) : null}
-																				{dev.revokedAt ? (
-																					<Badge tone="neutral" variant="soft">
-																						{t('已吊销', 'Revoked')}
-																					</Badge>
-																				) : null}
-																			</div>
-																			<Text size="xs" tone="muted" className="font-basalt-mono">
-																				{dev.id} · {new Date(dev.lastSeenAt).toLocaleString()}
-																			</Text>
-																		</div>
-																	</div>
-																	{!dev.revokedAt ? (
-																		<Button
-																			variant="outline"
-																			onClick={() => {
-																				if (!onRevokeCloudSyncDevice) return
-																				void onRevokeCloudSyncDevice(dev.id).then((next) => {
-																					setSyncDevices(next)
-																					notify(t(`已吊销设备 ${dev.name}`, `Revoked ${dev.name}`))
-																				})
-																			}}
-																		>
-																			{t('吊销', 'Revoke')}
-																		</Button>
-																	) : null}
-																</div>
-															))}
-														</div>
-													) : null}
-												</div>
-											</>
-										) : (
-											<>
-												<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
-													<div className="space-y-basalt-space-xs">
-														<div className="flex items-center gap-basalt-space-md">
-															<Cloud className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
-															<Text size="md" bold>
-																{t('未登录 · 纯本地模式运行中', 'Signed out · Local-only mode')}
-															</Text>
-														</div>
+											<Separator />
+
+											<Field
+												label={t('界面与 AI 语言', 'UI & AI Language')}
+												hint={t(
+													'切换为 English 后，Live Workspace、会议纪要与 Rosō AI 将自动输出英文',
+													'When set to English, Live Workspace, meeting notes, and Rosō AI output English',
+												)}
+											>
+												<SegmentControl
+													aria-label={t('界面与 AI 语言', 'UI & AI Language')}
+													value={locale}
+													onValueChange={(value) => {
+														const next = value as UiLocale
+														setLocale(next)
+														void onSaveSettings({ locale: next })
+													}}
+													options={[
+														{ value: 'zh', label: '中文' },
+														{ value: 'en', label: 'English' },
+													]}
+												/>
+											</Field>
+										</LayerCard.Body>
+									</LayerCard>
+								</SectionRule>
+							</section>
+
+							<section id="set-glossary">
+								<SectionRule
+									title={t('热词表', 'Glossary')}
+									hint={t(
+										'点击关闭图标可移除 · 转录热词与术语高亮共用',
+										'Click dismiss to remove · shared by STT boosting and transcript highlights',
+									)}
+								>
+									<LayerCard>
+										<LayerCard.Body className="space-y-basalt-layout">
+											<div className="space-y-basalt-space-sm">
+												<Text size="md" bold>
+													glossary.md
+												</Text>
+												<div className="flex flex-wrap gap-basalt-space-md">
+													{glossary.length === 0 ? (
 														<Text size="sm" tone="muted">
-															{t(
-																'云端同步完全可选，不登录不影响本地任何功能；点击右侧按钮经 Cloudflare Access 一键跳转完成登录。',
-																'Cloud sync is completely optional. Click to sign in via Cloudflare Access in one redirect.',
-															)}
+															{t('暂无热词', 'No glossary terms yet')}
+														</Text>
+													) : (
+														glossary.map((item) => (
+															<Badge
+																key={item}
+																tone="info"
+																dismissLabel={t(`移除热词 ${item}`, `Remove ${item}`)}
+																onDismiss={() =>
+																	void onSaveGlossary(
+																		glossary.filter((entry) => entry !== item),
+																	).then(() =>
+																		notify(t(`已移除热词「${item}」`, `Removed "${item}"`)),
+																	)
+																}
+															>
+																{item}
+															</Badge>
+														))
+													)}
+												</div>
+											</div>
+
+											<Separator />
+
+											<form
+												className="flex items-center gap-basalt-space-sm"
+												onSubmit={(event) => {
+													event.preventDefault()
+													const clean = termDraft.trim()
+													if (clean && !glossary.includes(clean)) {
+														void onSaveGlossary([...glossary, clean]).then(() =>
+															notify(t(`已添加热词「${clean}」`, `Added "${clean}"`)),
+														)
+													}
+													setTermDraft('')
+												}}
+											>
+												<Input
+													aria-label={t('新热词', 'New term')}
+													placeholder={t('人名或专有名词', 'Name or domain term')}
+													value={termDraft}
+													onChange={(e) => setTermDraft(e.target.value)}
+													className="max-w-sm min-w-44 flex-1"
+												/>
+												<Button
+													type="submit"
+													size="icon"
+													icon={<Plus />}
+													aria-label={t('添加热词', 'Add term')}
+												/>
+											</form>
+										</LayerCard.Body>
+									</LayerCard>
+								</SectionRule>
+							</section>
+
+							{onOpenCloudSyncView ? (
+								<section id="set-cloud-sync">
+									<SectionRule
+										title={t('云端同步', 'Cloud Sync')}
+										hint={t(
+											'已独立为专属页面管理登录、设备列表与同步策略',
+											'Managed in the dedicated Cloud Sync page for sign-in, devices, and sync policy',
+										)}
+									>
+										<LayerCard>
+											<LayerCard.Body className="flex flex-wrap items-center justify-between gap-basalt-space-md">
+												<div className="flex min-w-0 items-center gap-basalt-space-md">
+													<Cloud
+														className={`size-basalt-icon-lg shrink-0 ${settings?.cloudSync.connected ? 'text-basalt-success' : 'text-basalt-muted-foreground'}`}
+													/>
+													<div className="min-w-0 space-y-0.5">
+														<div className="flex flex-wrap items-center gap-basalt-space-sm">
+															<Text size="sm" bold className="truncate">
+																{settings?.cloudSync.connected
+																	? settings.cloudSync.userEmail
+																	: t('未登录 · 纯本地模式', 'Signed out · Local-only mode')}
+															</Text>
+															{settings?.cloudSync.connected ? (
+																<Badge
+																	tone={cloudSyncStatus?.phase === 'error' ? 'danger' : 'success'}
+																	dot
+																>
+																	{cloudSyncStatus?.phase === 'error'
+																		? t('异常', 'Error')
+																		: t('已连接', 'Connected')}
+																</Badge>
+															) : null}
+														</div>
+														<Text size="xs" tone="muted" className="truncate font-basalt-mono">
+															{settings?.cloudSync.endpoint ?? 'https://roso-sync.worker.hexly.ai'}
 														</Text>
 													</div>
-													<div className="flex flex-wrap items-center gap-basalt-space-sm">
-														{onOpenCloudSyncView ? (
-															<Button
-																variant="outline"
-																onClick={onOpenCloudSyncView}
-																className="shrink-0 whitespace-nowrap"
-															>
-																{t('查看同步状态', 'Open Sync Status')}
-															</Button>
-														) : null}
-														<Button
-															icon={<LogIn />}
-															data-testid="cloud-sync-login-btn"
-															className="shrink-0 whitespace-nowrap"
-															onClick={() => onStartCloudSyncLogin?.(cloudSyncEndpoint)}
-														>
-															{t('登录 Cloudflare 自动同步', 'Sign in with Cloudflare')}
-														</Button>
-													</div>
 												</div>
-
-												<Separator />
-
-												<Field
-													label={t('同步服务端点', 'Sync Worker Endpoint')}
-													hint={t(
-														'默认指向 roso-sync.worker.hexly.ai，自托管时可修改',
-														'Defaults to roso-sync.worker.hexly.ai; override for self-hosting',
-													)}
+												<Button
+													variant="outline"
+													icon={<ArrowRight />}
+													className="shrink-0 whitespace-nowrap"
+													onClick={onOpenCloudSyncView}
 												>
-													<div className="flex items-center gap-basalt-space-sm">
-														<Input
-															aria-label={t('同步服务端点', 'Sync Worker Endpoint')}
-															value={cloudSyncEndpoint}
-															onChange={(e) => setCloudSyncEndpoint(e.target.value)}
-															className="font-basalt-mono"
-														/>
-														<TestButton
-															target="cloudSync"
-															onTest={onTestConnection}
-															notify={notify}
-														/>
-													</div>
-												</Field>
-											</>
-										)}
-									</LayerCard.Body>
-								</LayerCard>
-							</SectionRule>
-						</section>
+													{t('管理云端同步', 'Manage Cloud Sync')}
+												</Button>
+											</LayerCard.Body>
+										</LayerCard>
+									</SectionRule>
+								</section>
+							) : null}
+						</>
+					) : null}
 
+					{activeTab === 'models' ? (
 						<section id="set-llm">
 							<SectionRule
 								title={t('语言模型', 'Language Model')}
@@ -1015,462 +858,475 @@ export function SettingsView({
 								</LayerCard>
 							</SectionRule>
 						</section>
+					) : null}
 
-						<section id="set-stt">
-							<SectionRule
-								title={t('语音转录', 'Transcription')}
-								hint={
-									sttProvider === 'mai'
-										? t(
-												'Azure MAI-Transcribe-2 / 2.5（经 Larky Gateway 鉴权转发，自动读取 ~/.config/larky/keys/roso.env）',
-												'Azure MAI-Transcribe-2 / 2.5 via Larky Gateway (auto-loads ~/.config/larky/keys/roso.env)',
-											)
-										: sttProvider === 'mock'
-											? t('本地模拟引擎（离线测试与自检）', 'Local mock engine for offline testing')
-											: t(
-													'Gemini Transcribe 1 双擎（Live 1 实时流式 + Transcribe 1 批量校准，自动复用 Magpie Google Key）',
-													'Gemini Transcribe 1 dual-engine (Live 1 streaming + Transcribe 1 batch, reuses Magpie Google Key)',
+					{activeTab === 'audio' ? (
+						<>
+							<section id="set-stt">
+								<SectionRule
+									title={t('语音转录', 'Transcription')}
+									hint={
+										sttProvider === 'mai'
+											? t(
+													'Azure MAI-Transcribe-2 / 2.5（经 Larky Gateway 鉴权转发，自动读取 ~/.config/larky/keys/roso.env）',
+													'Azure MAI-Transcribe-2 / 2.5 via Larky Gateway (auto-loads ~/.config/larky/keys/roso.env)',
 												)
-								}
-							>
-								<LayerCard>
-									<LayerCard.Body className="space-y-basalt-layout">
-										<Field
-											label={t('服务商', 'Provider')}
-											hint={t(
-												'实时流式转写 + 结束后的说话人分离校准',
-												'Real-time streaming + offline diarization alignment',
-											)}
-										>
-											<Select
-												value={sttProvider}
-												onValueChange={(v) => setSttProvider(v as SttProviderType)}
-											>
-												<SelectTrigger aria-label="STT Provider">
-													<SelectValue />
-												</SelectTrigger>
-												<SelectContent>
-													<SelectItem value="gemini">
-														Gemini · Transcribe-Live-1 + Transcribe-1
-													</SelectItem>
-													<SelectItem value="mai">
-														Larky Gateway · MAI-Transcribe-2-Streaming + MAI-Transcribe-2.5
-													</SelectItem>
-													<SelectItem value="mock">
-														{t('本地模拟引擎 (Mock / 离线自测)', 'Local Mock Engine (Offline)')}
-													</SelectItem>
-												</SelectContent>
-											</Select>
-										</Field>
-
-										{sttProvider === 'mai' ? (
-											<>
-												<Field
-													label="Larky Gateway Base URL"
-													hint={t(
-														'需以 https://（或本机 http://127.0.0.1）开头；留空自动读取 ~/.config/larky/keys/roso.env',
-														'Must use https:// (or local http://127.0.0.1); leave blank to auto-load ~/.config/larky/keys/roso.env',
-													)}
-												>
-													<Input
-														aria-label="Larky Gateway Base URL"
-														placeholder="https://larky.example.com/mai"
-														value={maiBaseUrl}
-														onChange={(e) => setMaiBaseUrl(e.target.value)}
-														className="font-basalt-mono"
-													/>
-												</Field>
-
-												<Field
-													label="Larky API Key"
-													hint={t(
-														'留空自动读取 ~/.config/larky/keys/roso.env，不向前端回传明文',
-														'Leave blank to auto-load ~/.config/larky/keys/roso.env; plaintext keys are never sent back',
-													)}
-												>
-													<div className="flex flex-wrap items-center gap-basalt-space-sm">
-														{editingMaiKey ? (
-															<SensitiveInput
-																aria-label="Larky API Key"
-																placeholder={t(
-																	'留空以复用 Larky 配置文件，或输入 lky_...',
-																	'Leave blank to reuse Larky config file, or enter lky_...',
-																)}
-																revealLabel={t('显示凭证', 'Show key')}
-																hideLabel={t('隐藏凭证', 'Hide key')}
-																value={maiApiKeyDraft}
-																onChange={(e) => setMaiApiKeyDraft(e.target.value)}
-																className="min-w-52 flex-1 font-basalt-mono"
-															/>
-														) : (
-															<Badge tone={settings?.stt.hasMaiApiKey ? 'success' : 'neutral'}>
-																<KeyRound className="size-basalt-icon-sm shrink-0" />
-																{settings?.stt.maiApiKeySource === 'larky'
-																	? t(
-																			'已从 Larky 自动读取 · ••••••••',
-																			'Auto-loaded from Larky · ••••••••',
-																		)
-																	: settings?.stt.maiApiKeySource === 'env'
-																		? t('环境变量 · ••••••••', 'Env variable · ••••••••')
-																		: settings?.stt.hasMaiApiKey
-																			? t('已保存 · ••••••••', 'Saved · ••••••••')
-																			: t('未配置', 'Not set')}
-															</Badge>
-														)}
-														<Button
-															variant="outline"
-															className="shrink-0 whitespace-nowrap"
-															onClick={() => setEditingMaiKey(!editingMaiKey)}
-														>
-															{editingMaiKey ? t('取消', 'Cancel') : t('替换', 'Replace')}
-														</Button>
-														<TestButton target="stt" onTest={onTestConnection} notify={notify} />
-													</div>
-												</Field>
-
-												<Field
-													label={t('流式与校准模型', 'Streaming & Batch Models')}
-													hint={t(
-														'留空默认由 Larky Admin 协议映射自动注入；如需覆写可填写模型名',
-														'Leave blank to use Larky Admin protocol mapping; enter a model name to override',
-													)}
-												>
-													<div className="flex flex-wrap items-center gap-basalt-space-sm">
-														<Input
-															aria-label="MAI Streaming Deployment"
-															placeholder={t(
-																'留空使用 Larky Admin 实时流映射',
-																'Blank = Larky Admin Realtime mapping',
-															)}
-															value={maiStreamingDeployment}
-															onChange={(e) => setMaiStreamingDeployment(e.target.value)}
-															className="min-w-44 flex-1 font-basalt-mono"
-														/>
-														<Input
-															aria-label="MAI Fast Model"
-															placeholder={t(
-																'留空使用 Larky Admin 快转映射',
-																'Blank = Larky Admin Batch mapping',
-															)}
-															value={maiFastModel}
-															onChange={(e) => setMaiFastModel(e.target.value)}
-															className="min-w-40 flex-1 font-basalt-mono"
-														/>
-													</div>
-												</Field>
-											</>
-										) : sttProvider === 'gemini' ? (
-											<>
-												<Field
-													label="Gemini API Base URL"
-													hint={t(
-														'默认直连官方端点，自动派生 Live WebSocket 地址',
-														'Connects to official endpoint by default; Live WebSocket URL is derived automatically',
-													)}
-												>
-													<Input
-														aria-label="Gemini API Base URL"
-														placeholder="https://generativelanguage.googleapis.com/v1beta"
-														value={sttBaseUrl}
-														onChange={(e) => setSttBaseUrl(e.target.value)}
-														className="font-basalt-mono"
-													/>
-												</Field>
-
-												<Field
-													label="Gemini API Key"
-													hint={t(
-														'留空时自动读取本机 Magpie 的 Google Key，不向前端回传明文',
-														'Leave blank to reuse local Magpie Google Key; plaintext keys are never sent back',
-													)}
-												>
-													<div className="flex flex-wrap items-center gap-basalt-space-sm">
-														{editingSttKey ? (
-															<SensitiveInput
-																aria-label="Gemini API Key"
-																placeholder={t(
-																	'留空以复用 Magpie Key，或输入自定义 Key',
-																	'Leave blank to reuse Magpie Key, or enter custom key',
-																)}
-																revealLabel={t('显示凭证', 'Show key')}
-																hideLabel={t('隐藏凭证', 'Hide key')}
-																value={sttApiKeyDraft}
-																onChange={(e) => setSttApiKeyDraft(e.target.value)}
-																className="min-w-52 flex-1 font-basalt-mono"
-															/>
-														) : (
-															<Badge tone={settings?.stt.hasApiKey ? 'success' : 'neutral'}>
-																<KeyRound className="size-basalt-icon-sm shrink-0" />
-																{settings?.stt.apiKeySource === 'magpie'
-																	? t(
-																			'已从 Magpie 自动读取 · ••••••••',
-																			'Auto-loaded from Magpie · ••••••••',
-																		)
-																	: settings?.stt.apiKeySource === 'env'
-																		? t('环境变量 · ••••••••', 'Env variable · ••••••••')
-																		: settings?.stt.hasApiKey
-																			? t('已保存 · ••••••••', 'Saved · ••••••••')
-																			: t('未配置', 'Not set')}
-															</Badge>
-														)}
-														<Button
-															variant="outline"
-															className="shrink-0 whitespace-nowrap"
-															onClick={() => setEditingSttKey(!editingSttKey)}
-														>
-															{editingSttKey ? t('取消', 'Cancel') : t('替换', 'Replace')}
-														</Button>
-														<TestButton target="stt" onTest={onTestConnection} notify={notify} />
-													</div>
-												</Field>
-
-												<Field
-													label={t('流式与校准模型', 'Streaming & Batch Models')}
-													hint={t(
-														'Live 1 低延迟流式（抗噪/字母数字增强）+ Transcribe 1 批量（8h 词级时间戳，15 分钟内支持 8 说话人分离）',
-														'Live 1 streaming (noisy/alphanumeric enhanced) + Transcribe 1 batch (up to 8h word timestamps, 8-speaker diarization under 15 min)',
-													)}
-												>
-													<div className="flex flex-wrap items-center gap-basalt-space-sm">
-														<Input
-															aria-label="Streaming Model"
-															value={streamingModel}
-															onChange={(e) => setStreamingModel(e.target.value)}
-															className="min-w-40 flex-1 font-basalt-mono"
-														/>
-														<Input
-															aria-label="Batch Model"
-															value={batchModel}
-															onChange={(e) => setBatchModel(e.target.value)}
-															className="min-w-40 flex-1 font-basalt-mono"
-														/>
-													</div>
-												</Field>
-											</>
-										) : (
+											: sttProvider === 'mock'
+												? t(
+														'本地模拟引擎（离线测试与自检）',
+														'Local mock engine for offline testing',
+													)
+												: t(
+														'Gemini Transcribe 1 双擎（Live 1 实时流式 + Transcribe 1 批量校准，自动复用 Magpie Google Key）',
+														'Gemini Transcribe 1 dual-engine (Live 1 streaming + Transcribe 1 batch, reuses Magpie Google Key)',
+													)
+									}
+								>
+									<LayerCard>
+										<LayerCard.Body className="space-y-basalt-layout">
 											<Field
-												label={t('连接检查', 'Connection Check')}
+												label={t('服务商', 'Provider')}
 												hint={t(
-													'使用内置本地模拟引擎，不发起任何外部语音转录请求',
-													'Uses built-in mock engine without making external transcription requests',
+													'实时流式转写 + 结束后的说话人分离校准',
+													'Real-time streaming + offline diarization alignment',
+												)}
+											>
+												<Select
+													value={sttProvider}
+													onValueChange={(v) => setSttProvider(v as SttProviderType)}
+												>
+													<SelectTrigger aria-label="STT Provider">
+														<SelectValue />
+													</SelectTrigger>
+													<SelectContent>
+														<SelectItem value="gemini">
+															Gemini · Transcribe-Live-1 + Transcribe-1
+														</SelectItem>
+														<SelectItem value="mai">
+															Larky Gateway · MAI-Transcribe-2-Streaming + MAI-Transcribe-2.5
+														</SelectItem>
+														<SelectItem value="mock">
+															{t('本地模拟引擎 (Mock / 离线自测)', 'Local Mock Engine (Offline)')}
+														</SelectItem>
+													</SelectContent>
+												</Select>
+											</Field>
+
+											{sttProvider === 'mai' ? (
+												<>
+													<Field
+														label="Larky Gateway Base URL"
+														hint={t(
+															'需以 https://（或本机 http://127.0.0.1）开头；留空自动读取 ~/.config/larky/keys/roso.env',
+															'Must use https:// (or local http://127.0.0.1); leave blank to auto-load ~/.config/larky/keys/roso.env',
+														)}
+													>
+														<Input
+															aria-label="Larky Gateway Base URL"
+															placeholder="https://larky.example.com/mai"
+															value={maiBaseUrl}
+															onChange={(e) => setMaiBaseUrl(e.target.value)}
+															className="font-basalt-mono"
+														/>
+													</Field>
+
+													<Field
+														label="Larky API Key"
+														hint={t(
+															'留空自动读取 ~/.config/larky/keys/roso.env，不向前端回传明文',
+															'Leave blank to auto-load ~/.config/larky/keys/roso.env; plaintext keys are never sent back',
+														)}
+													>
+														<div className="flex flex-wrap items-center gap-basalt-space-sm">
+															{editingMaiKey ? (
+																<SensitiveInput
+																	aria-label="Larky API Key"
+																	placeholder={t(
+																		'留空以复用 Larky 配置文件，或输入 lky_...',
+																		'Leave blank to reuse Larky config file, or enter lky_...',
+																	)}
+																	revealLabel={t('显示凭证', 'Show key')}
+																	hideLabel={t('隐藏凭证', 'Hide key')}
+																	value={maiApiKeyDraft}
+																	onChange={(e) => setMaiApiKeyDraft(e.target.value)}
+																	className="min-w-52 flex-1 font-basalt-mono"
+																/>
+															) : (
+																<Badge tone={settings?.stt.hasMaiApiKey ? 'success' : 'neutral'}>
+																	<KeyRound className="size-basalt-icon-sm shrink-0" />
+																	{settings?.stt.maiApiKeySource === 'larky'
+																		? t(
+																				'已从 Larky 自动读取 · ••••••••',
+																				'Auto-loaded from Larky · ••••••••',
+																			)
+																		: settings?.stt.maiApiKeySource === 'env'
+																			? t('环境变量 · ••••••••', 'Env variable · ••••••••')
+																			: settings?.stt.hasMaiApiKey
+																				? t('已保存 · ••••••••', 'Saved · ••••••••')
+																				: t('未配置', 'Not set')}
+																</Badge>
+															)}
+															<Button
+																variant="outline"
+																className="shrink-0 whitespace-nowrap"
+																onClick={() => setEditingMaiKey(!editingMaiKey)}
+															>
+																{editingMaiKey ? t('取消', 'Cancel') : t('替换', 'Replace')}
+															</Button>
+															<TestButton target="stt" onTest={onTestConnection} notify={notify} />
+														</div>
+													</Field>
+
+													<Field
+														label={t('流式与校准模型', 'Streaming & Batch Models')}
+														hint={t(
+															'留空默认由 Larky Admin 协议映射自动注入；如需覆写可填写模型名',
+															'Leave blank to use Larky Admin protocol mapping; enter a model name to override',
+														)}
+													>
+														<div className="flex flex-wrap items-center gap-basalt-space-sm">
+															<Input
+																aria-label="MAI Streaming Deployment"
+																placeholder={t(
+																	'留空使用 Larky Admin 实时流映射',
+																	'Blank = Larky Admin Realtime mapping',
+																)}
+																value={maiStreamingDeployment}
+																onChange={(e) => setMaiStreamingDeployment(e.target.value)}
+																className="min-w-44 flex-1 font-basalt-mono"
+															/>
+															<Input
+																aria-label="MAI Fast Model"
+																placeholder={t(
+																	'留空使用 Larky Admin 快转映射',
+																	'Blank = Larky Admin Batch mapping',
+																)}
+																value={maiFastModel}
+																onChange={(e) => setMaiFastModel(e.target.value)}
+																className="min-w-40 flex-1 font-basalt-mono"
+															/>
+														</div>
+													</Field>
+												</>
+											) : sttProvider === 'gemini' ? (
+												<>
+													<Field
+														label="Gemini API Base URL"
+														hint={t(
+															'默认直连官方端点，自动派生 Live WebSocket 地址',
+															'Connects to official endpoint by default; Live WebSocket URL is derived automatically',
+														)}
+													>
+														<Input
+															aria-label="Gemini API Base URL"
+															placeholder="https://generativelanguage.googleapis.com/v1beta"
+															value={sttBaseUrl}
+															onChange={(e) => setSttBaseUrl(e.target.value)}
+															className="font-basalt-mono"
+														/>
+													</Field>
+
+													<Field
+														label="Gemini API Key"
+														hint={t(
+															'留空时自动读取本机 Magpie 的 Google Key，不向前端回传明文',
+															'Leave blank to reuse local Magpie Google Key; plaintext keys are never sent back',
+														)}
+													>
+														<div className="flex flex-wrap items-center gap-basalt-space-sm">
+															{editingSttKey ? (
+																<SensitiveInput
+																	aria-label="Gemini API Key"
+																	placeholder={t(
+																		'留空以复用 Magpie Key，或输入自定义 Key',
+																		'Leave blank to reuse Magpie Key, or enter custom key',
+																	)}
+																	revealLabel={t('显示凭证', 'Show key')}
+																	hideLabel={t('隐藏凭证', 'Hide key')}
+																	value={sttApiKeyDraft}
+																	onChange={(e) => setSttApiKeyDraft(e.target.value)}
+																	className="min-w-52 flex-1 font-basalt-mono"
+																/>
+															) : (
+																<Badge tone={settings?.stt.hasApiKey ? 'success' : 'neutral'}>
+																	<KeyRound className="size-basalt-icon-sm shrink-0" />
+																	{settings?.stt.apiKeySource === 'magpie'
+																		? t(
+																				'已从 Magpie 自动读取 · ••••••••',
+																				'Auto-loaded from Magpie · ••••••••',
+																			)
+																		: settings?.stt.apiKeySource === 'env'
+																			? t('环境变量 · ••••••••', 'Env variable · ••••••••')
+																			: settings?.stt.hasApiKey
+																				? t('已保存 · ••••••••', 'Saved · ••••••••')
+																				: t('未配置', 'Not set')}
+																</Badge>
+															)}
+															<Button
+																variant="outline"
+																className="shrink-0 whitespace-nowrap"
+																onClick={() => setEditingSttKey(!editingSttKey)}
+															>
+																{editingSttKey ? t('取消', 'Cancel') : t('替换', 'Replace')}
+															</Button>
+															<TestButton target="stt" onTest={onTestConnection} notify={notify} />
+														</div>
+													</Field>
+
+													<Field
+														label={t('流式与校准模型', 'Streaming & Batch Models')}
+														hint={t(
+															'Live 1 低延迟流式（抗噪/字母数字增强）+ Transcribe 1 批量（8h 词级时间戳，15 分钟内支持 8 说话人分离）',
+															'Live 1 streaming (noisy/alphanumeric enhanced) + Transcribe 1 batch (up to 8h word timestamps, 8-speaker diarization under 15 min)',
+														)}
+													>
+														<div className="flex flex-wrap items-center gap-basalt-space-sm">
+															<Input
+																aria-label="Streaming Model"
+																value={streamingModel}
+																onChange={(e) => setStreamingModel(e.target.value)}
+																className="min-w-40 flex-1 font-basalt-mono"
+															/>
+															<Input
+																aria-label="Batch Model"
+																value={batchModel}
+																onChange={(e) => setBatchModel(e.target.value)}
+																className="min-w-40 flex-1 font-basalt-mono"
+															/>
+														</div>
+													</Field>
+												</>
+											) : (
+												<Field
+													label={t('连接检查', 'Connection Check')}
+													hint={t(
+														'使用内置本地模拟引擎，不发起任何外部语音转录请求',
+														'Uses built-in mock engine without making external transcription requests',
+													)}
+												>
+													<div className="flex flex-wrap items-center gap-basalt-space-sm">
+														<Badge tone="neutral">
+															{t('Mock · 本地离线模拟', 'Mock · Local Offline')}
+														</Badge>
+														<TestButton target="stt" onTest={onTestConnection} notify={notify} />
+													</div>
+												</Field>
+											)}
+
+											<Separator />
+
+											<Field
+												label={t('离线批量转录', 'Offline Batch STT')}
+												hint={t(
+													'仅用于录制结束后的离线批量精转（实时流式仍由上方服务商负责）',
+													'Offline batch transcription after recording ends (streaming stays on the provider above)',
+												)}
+											>
+												<Select
+													value={batchProvider}
+													onValueChange={(v) => setBatchProvider(v as BatchSttProviderType)}
+												>
+													<SelectTrigger aria-label="Offline Batch Engine">
+														<SelectValue />
+													</SelectTrigger>
+													<SelectContent>
+														<SelectItem value="auto">
+															{t('跟随实时服务商默认设置', 'Follow Streaming Provider Default')}
+														</SelectItem>
+														<SelectItem value="kiwy">
+															{t(
+																'Kiwy 本地回环网关 (离线零云端成本)',
+																'Kiwy Local Loopback Gateway (Offline)',
+															)}
+														</SelectItem>
+													</SelectContent>
+												</Select>
+											</Field>
+
+											{batchProvider === 'kiwy' ? (
+												<>
+													<Field
+														label="Kiwy Gateway Base URL"
+														hint={t(
+															'本机回环地址，无需 API Key，不暴露宿主机模型路径',
+															'Local loopback endpoint; no API key required and no host model paths exposed',
+														)}
+													>
+														<div className="flex flex-wrap items-center gap-basalt-space-sm">
+															<Input
+																aria-label="Kiwy Gateway Base URL"
+																placeholder="http://127.0.0.1:37070/v1"
+																value={kiwyBaseUrl}
+																onChange={(e) => setKiwyBaseUrl(e.target.value)}
+																className="min-w-52 flex-1 font-basalt-mono"
+															/>
+															<TestButton target="kiwy" onTest={onTestConnection} notify={notify} />
+														</div>
+													</Field>
+
+													<Field
+														label={t('Kiwy 批量模型', 'Kiwy Batch Model')}
+														hint={t(
+															'填写 Kiwy 逻辑模型 ID 或别名（如 stt/default、cohere-transcribe-2.0）',
+															'Logical model ID or alias managed by Kiwy (e.g. stt/default, cohere-transcribe-2.0)',
+														)}
+													>
+														<Input
+															aria-label="Kiwy Batch Model"
+															placeholder="stt/default"
+															value={kiwyModel}
+															onChange={(e) => setKiwyModel(e.target.value)}
+															className="font-basalt-mono"
+														/>
+													</Field>
+												</>
+											) : null}
+										</LayerCard.Body>
+									</LayerCard>
+								</SectionRule>
+							</section>
+
+							<section id="set-audio-intel">
+								<SectionRule
+									title={t('本地音频智能', 'Local Audio Intel')}
+									hint={t(
+										'通过本机 Kiwy 网关运行 · Nemotron 实时说话人分离与 Audio-Jev 声学理解',
+										'Powered by local Kiwy gateway · Nemotron real-time diarization & Audio-Jev paralinguistics',
+									)}
+								>
+									<LayerCard>
+										<LayerCard.Body className="space-y-basalt-layout">
+											<div className="flex items-center justify-between gap-basalt-space-lg">
+												<div className="space-y-basalt-space-xs">
+													<Text size="md" bold>
+														{t('启用本地音频智能', 'Enable Local Audio Intel')}
+													</Text>
+													<Text size="sm" tone="muted">
+														{t(
+															'开启后通过本机 Kiwy 网关执行实时说话人分离与副语言分析，权重与显存由 Kiwy 统一托管',
+															'Runs real-time diarization and paralinguistics via local Kiwy gateway with unified weight & VRAM lifecycle',
+														)}
+													</Text>
+												</div>
+												<Switch
+													aria-label={t('启用本地音频智能', 'Enable Local Audio Intel')}
+													checked={audioIntelEnabled}
+													onCheckedChange={setAudioIntelEnabled}
+												/>
+											</div>
+
+											<Separator />
+
+											<Field
+												label={t('音频智能档位', 'Audio Intel Profile')}
+												hint={t(
+													'分离与 ATD 分段模型仅占 ~5 GB 可全程常驻；Audio-Jev 仅对实质语句按需分析并由 Kiwy 空闲回收显存',
+													'Diarization + ATD take ~5 GB for live streaming; Audio-Jev runs on demand for substantive turns and is idle-reaped by Kiwy',
+												)}
+											>
+												<Select
+													value={audioIntelProfile}
+													onValueChange={(v) => setAudioIntelProfile(v as AudioIntelProfile)}
+												>
+													<SelectTrigger aria-label={t('音频智能档位', 'Audio Intel Profile')}>
+														<SelectValue />
+													</SelectTrigger>
+													<SelectContent>
+														<SelectItem value="diarization">
+															{t(
+																'仅说话人分离 · Nemotron-3 8-bit (~150 MB)',
+																'Diarization Only · Nemotron-3 8-bit (~150 MB)',
+															)}
+														</SelectItem>
+														<SelectItem value="lite">
+															{t(
+																'轻量实时 · Nemotron + Fish ATD 声学分段 (~5 GB，日常推荐)',
+																'Lite Real-time · Nemotron + Fish ATD Turn Detection (~5 GB, recommended)',
+															)}
+														</SelectItem>
+														<SelectItem value="full">
+															{t(
+																'完整声学理解 · Nemotron + ATD + Audio-Jev 情绪/冲突/犹豫/紧迫 (~25 GB，M5 Max)',
+																'Full Audio Intel · Nemotron + ATD + Audio-Jev 4-bit (~25 GB, M5 Max+)',
+															)}
+														</SelectItem>
+													</SelectContent>
+												</Select>
+											</Field>
+
+											<Field
+												label={t('Kiwy 模型别名', 'Kiwy Model Aliases')}
+												hint={t(
+													'复用上方「语音转录」中的 Kiwy Base URL（默认 http://127.0.0.1:37070/v1），使用逻辑别名解耦权重路径',
+													'Reuses Kiwy Base URL from Speech-to-Text (default http://127.0.0.1:37070/v1) with logical aliases',
 												)}
 											>
 												<div className="flex flex-wrap items-center gap-basalt-space-sm">
-													<Badge tone="neutral">
-														{t('Mock · 本地离线模拟', 'Mock · Local Offline')}
-													</Badge>
-													<TestButton target="stt" onTest={onTestConnection} notify={notify} />
+													<Input
+														aria-label={t('说话人分离模型', 'Diarization Model')}
+														value={audioIntelDiarModel}
+														onChange={(e) => setAudioIntelDiarModel(e.target.value)}
+														className="min-w-40 flex-1 font-basalt-mono"
+													/>
+													<Input
+														aria-label={t('声学分段模型', 'Turn Detection Model')}
+														value={audioIntelAtdModel}
+														onChange={(e) => setAudioIntelAtdModel(e.target.value)}
+														className="min-w-40 flex-1 font-basalt-mono"
+													/>
+													<Input
+														aria-label={t('声学决策模型', 'Audio-Jev Model')}
+														value={audioIntelJevModel}
+														onChange={(e) => setAudioIntelJevModel(e.target.value)}
+														className="min-w-40 flex-1 font-basalt-mono"
+													/>
 												</div>
 											</Field>
-										)}
 
-										<Separator />
+											<Separator />
 
-										<Field
-											label={t('离线批量转录', 'Offline Batch STT')}
-											hint={t(
-												'仅用于录制结束后的离线批量精转（实时流式仍由上方服务商负责）',
-												'Offline batch transcription after recording ends (streaming stays on the provider above)',
-											)}
-										>
-											<Select
-												value={batchProvider}
-												onValueChange={(v) => setBatchProvider(v as BatchSttProviderType)}
+											<Field
+												label={t('Kiwy 音频智能状态', 'Kiwy Audio-Intel Status')}
+												hint={t(
+													'由本机 Kiwy 网关按需拉起 worker 并在空闲时自动卸载释放显存',
+													'Kiwy spawns isolated MLX workers on demand and unloads them when idle',
+												)}
 											>
-												<SelectTrigger aria-label="Offline Batch Engine">
-													<SelectValue />
-												</SelectTrigger>
-												<SelectContent>
-													<SelectItem value="auto">
-														{t('跟随实时服务商默认设置', 'Follow Streaming Provider Default')}
-													</SelectItem>
-													<SelectItem value="kiwy">
-														{t(
-															'Kiwy 本地回环网关 (离线零云端成本)',
-															'Kiwy Local Loopback Gateway (Offline)',
-														)}
-													</SelectItem>
-												</SelectContent>
-											</Select>
-										</Field>
-
-										{batchProvider === 'kiwy' ? (
-											<>
-												<Field
-													label="Kiwy Gateway Base URL"
-													hint={t(
-														'本机回环地址，无需 API Key，不暴露宿主机模型路径',
-														'Local loopback endpoint; no API key required and no host model paths exposed',
-													)}
-												>
-													<div className="flex flex-wrap items-center gap-basalt-space-sm">
-														<Input
-															aria-label="Kiwy Gateway Base URL"
-															placeholder="http://127.0.0.1:37070/v1"
-															value={kiwyBaseUrl}
-															onChange={(e) => setKiwyBaseUrl(e.target.value)}
-															className="min-w-52 flex-1 font-basalt-mono"
-														/>
-														<TestButton target="kiwy" onTest={onTestConnection} notify={notify} />
-													</div>
-												</Field>
-
-												<Field
-													label={t('Kiwy 批量模型', 'Kiwy Batch Model')}
-													hint={t(
-														'填写 Kiwy 逻辑模型 ID 或别名（如 stt/default、cohere-transcribe-2.0）',
-														'Logical model ID or alias managed by Kiwy (e.g. stt/default, cohere-transcribe-2.0)',
-													)}
-												>
-													<Input
-														aria-label="Kiwy Batch Model"
-														placeholder="stt/default"
-														value={kiwyModel}
-														onChange={(e) => setKiwyModel(e.target.value)}
-														className="font-basalt-mono"
-													/>
-												</Field>
-											</>
-										) : null}
-									</LayerCard.Body>
-								</LayerCard>
-							</SectionRule>
-						</section>
-
-						<section id="set-audio-intel">
-							<SectionRule
-								title={t('本地音频智能', 'Local Audio Intel')}
-								hint={t(
-									'通过本机 Kiwy 网关运行 · Nemotron 实时说话人分离与 Audio-Jev 声学理解',
-									'Powered by local Kiwy gateway · Nemotron real-time diarization & Audio-Jev paralinguistics',
-								)}
-							>
-								<LayerCard>
-									<LayerCard.Body className="space-y-basalt-layout">
-										<div className="flex items-center justify-between gap-basalt-space-lg">
-											<div className="space-y-basalt-space-xs">
-												<Text size="md" bold>
-													{t('启用本地音频智能', 'Enable Local Audio Intel')}
-												</Text>
-												<Text size="sm" tone="muted">
-													{t(
-														'开启后通过本机 Kiwy 网关执行实时说话人分离与副语言分析，权重与显存由 Kiwy 统一托管',
-														'Runs real-time diarization and paralinguistics via local Kiwy gateway with unified weight & VRAM lifecycle',
-													)}
-												</Text>
-											</div>
-											<Switch
-												aria-label={t('启用本地音频智能', 'Enable Local Audio Intel')}
-												checked={audioIntelEnabled}
-												onCheckedChange={setAudioIntelEnabled}
-											/>
-										</div>
-
-										<Separator />
-
-										<Field
-											label={t('音频智能档位', 'Audio Intel Profile')}
-											hint={t(
-												'分离与 ATD 分段模型仅占 ~5 GB 可全程常驻；Audio-Jev 仅对实质语句按需分析并由 Kiwy 空闲回收显存',
-												'Diarization + ATD take ~5 GB for live streaming; Audio-Jev runs on demand for substantive turns and is idle-reaped by Kiwy',
-											)}
-										>
-											<Select
-												value={audioIntelProfile}
-												onValueChange={(v) => setAudioIntelProfile(v as AudioIntelProfile)}
-											>
-												<SelectTrigger aria-label={t('音频智能档位', 'Audio Intel Profile')}>
-													<SelectValue />
-												</SelectTrigger>
-												<SelectContent>
-													<SelectItem value="diarization">
-														{t(
-															'仅说话人分离 · Nemotron-3 8-bit (~150 MB)',
-															'Diarization Only · Nemotron-3 8-bit (~150 MB)',
-														)}
-													</SelectItem>
-													<SelectItem value="lite">
-														{t(
-															'轻量实时 · Nemotron + Fish ATD 声学分段 (~5 GB，日常推荐)',
-															'Lite Real-time · Nemotron + Fish ATD Turn Detection (~5 GB, recommended)',
-														)}
-													</SelectItem>
-													<SelectItem value="full">
-														{t(
-															'完整声学理解 · Nemotron + ATD + Audio-Jev 情绪/冲突/犹豫/紧迫 (~25 GB，M5 Max)',
-															'Full Audio Intel · Nemotron + ATD + Audio-Jev 4-bit (~25 GB, M5 Max+)',
-														)}
-													</SelectItem>
-												</SelectContent>
-											</Select>
-										</Field>
-
-										<Field
-											label={t('Kiwy 模型别名', 'Kiwy Model Aliases')}
-											hint={t(
-												'复用上方「语音转录」中的 Kiwy Base URL（默认 http://127.0.0.1:37070/v1），使用逻辑别名解耦权重路径',
-												'Reuses Kiwy Base URL from Speech-to-Text (default http://127.0.0.1:37070/v1) with logical aliases',
-											)}
-										>
-											<div className="flex flex-wrap items-center gap-basalt-space-sm">
-												<Input
-													aria-label={t('说话人分离模型', 'Diarization Model')}
-													value={audioIntelDiarModel}
-													onChange={(e) => setAudioIntelDiarModel(e.target.value)}
-													className="min-w-40 flex-1 font-basalt-mono"
-												/>
-												<Input
-													aria-label={t('声学分段模型', 'Turn Detection Model')}
-													value={audioIntelAtdModel}
-													onChange={(e) => setAudioIntelAtdModel(e.target.value)}
-													className="min-w-40 flex-1 font-basalt-mono"
-												/>
-												<Input
-													aria-label={t('声学决策模型', 'Audio-Jev Model')}
-													value={audioIntelJevModel}
-													onChange={(e) => setAudioIntelJevModel(e.target.value)}
-													className="min-w-40 flex-1 font-basalt-mono"
-												/>
-											</div>
-										</Field>
-
-										<Separator />
-
-										<Field
-											label={t('Kiwy 音频智能状态', 'Kiwy Audio-Intel Status')}
-											hint={t(
-												'由本机 Kiwy 网关按需拉起 worker 并在空闲时自动卸载释放显存',
-												'Kiwy spawns isolated MLX workers on demand and unloads them when idle',
-											)}
-										>
-											<div className="flex flex-wrap items-center gap-basalt-space-sm">
-												<Badge
-													tone={
-														audioIntelHealth?.reachable
-															? 'success'
+												<div className="flex flex-wrap items-center gap-basalt-space-sm">
+													<Badge
+														tone={
+															audioIntelHealth?.reachable
+																? 'success'
+																: audioIntelEnabled
+																	? 'warning'
+																	: 'neutral'
+														}
+														dot
+													>
+														{audioIntelHealth?.reachable
+															? t(
+																	`Kiwy 就绪 · ${Math.round(audioIntelHealth.diarization.vramMb + audioIntelHealth.turnDetection.vramMb + audioIntelHealth.audioJev.vramMb)} MB VRAM`,
+																	`Kiwy Ready · ${Math.round(audioIntelHealth.diarization.vramMb + audioIntelHealth.turnDetection.vramMb + audioIntelHealth.audioJev.vramMb)} MB VRAM`,
+																)
 															: audioIntelEnabled
-																? 'warning'
-																: 'neutral'
-													}
-													dot
-												>
-													{audioIntelHealth?.reachable
-														? t(
-																`Kiwy 就绪 · ${Math.round(audioIntelHealth.diarization.vramMb + audioIntelHealth.turnDetection.vramMb + audioIntelHealth.audioJev.vramMb)} MB VRAM`,
-																`Kiwy Ready · ${Math.round(audioIntelHealth.diarization.vramMb + audioIntelHealth.turnDetection.vramMb + audioIntelHealth.audioJev.vramMb)} MB VRAM`,
-															)
-														: audioIntelEnabled
-															? t('Kiwy 未连接', 'Kiwy Offline')
-															: t('已关闭', 'Disabled')}
-												</Badge>
-												<TestButton target="audioIntel" onTest={onTestConnection} notify={notify} />
-											</div>
-										</Field>
-									</LayerCard.Body>
-								</LayerCard>
-							</SectionRule>
-						</section>
+																? t('Kiwy 未连接', 'Kiwy Offline')
+																: t('已关闭', 'Disabled')}
+													</Badge>
+													<TestButton
+														target="audioIntel"
+														onTest={onTestConnection}
+														notify={notify}
+													/>
+												</div>
+											</Field>
+										</LayerCard.Body>
+									</LayerCard>
+								</SectionRule>
+							</section>
+						</>
+					) : null}
 
+					{activeTab === 'models' ? (
 						<section id="set-translation">
 							<SectionRule
 								title={t('翻译', 'Translation')}
@@ -1623,7 +1479,9 @@ export function SettingsView({
 								</LayerCard>
 							</SectionRule>
 						</section>
+					) : null}
 
+					{activeTab === 'audio' ? (
 						<section id="set-live-translate">
 							<SectionRule
 								title={t('实时语音同传', 'Live Voice Interpretation')}
@@ -1884,269 +1742,139 @@ export function SettingsView({
 								</LayerCard>
 							</SectionRule>
 						</section>
+					) : null}
 
-						<section id="set-glossary">
-							<SectionRule
-								title={t('热词表', 'Glossary')}
-								hint={t(
-									'点击关闭图标可移除 · 转录热词与术语高亮共用',
-									'Click dismiss to remove · shared by STT boosting and transcript highlights',
-								)}
-							>
-								<LayerCard>
-									<LayerCard.Body className="space-y-basalt-layout">
-										<div className="space-y-basalt-space-sm">
-											<Text size="md" bold>
-												glossary.md
-											</Text>
-											<div className="flex flex-wrap gap-basalt-space-md">
-												{glossary.length === 0 ? (
-													<Text size="sm" tone="muted">
-														{t('暂无热词', 'No glossary terms yet')}
-													</Text>
-												) : (
-													glossary.map((item) => (
-														<Badge
-															key={item}
-															tone="info"
-															dismissLabel={t(`移除热词 ${item}`, `Remove ${item}`)}
-															onDismiss={() =>
-																void onSaveGlossary(
-																	glossary.filter((entry) => entry !== item),
-																).then(() =>
-																	notify(t(`已移除热词「${item}」`, `Removed "${item}"`)),
-																)
-															}
-														>
-															{item}
-														</Badge>
-													))
-												)}
+					{activeTab === 'integrations' ? (
+						<>
+							<section id="set-open-platform">
+								<SectionRule
+									title={t('开放平台 · MCP', 'Open Platform · MCP')}
+									hint={t(
+										'本地回环 stdio MCP Server，供外部 AI Agent 读写日程、检索纪要与回写待办',
+										'Local loopback stdio MCP Server for external AI agents to sync upcoming meetings, search notes, and update actions',
+									)}
+								>
+									<LayerCard>
+										<LayerCard.Body className="space-y-basalt-layout">
+											<div className="flex flex-wrap items-center gap-basalt-space-sm">
+												<Badge tone="info">
+													<Plug className="size-basalt-icon-sm shrink-0" />
+													{t('10 个工具', '10 Tools')}
+												</Badge>
+												<Badge tone="neutral">{t('5 个只读资源', '5 Read-Only Resources')}</Badge>
+												<Badge tone="success">{t('仅限本机回环', 'Loopback Only')}</Badge>
+												<Badge tone="neutral">{t('零密钥暴露', 'Zero Secrets')}</Badge>
 											</div>
-										</div>
 
-										<Separator />
-
-										<form
-											className="flex items-center gap-basalt-space-sm"
-											onSubmit={(event) => {
-												event.preventDefault()
-												const clean = termDraft.trim()
-												if (clean && !glossary.includes(clean)) {
-													void onSaveGlossary([...glossary, clean]).then(() =>
-														notify(t(`已添加热词「${clean}」`, `Added "${clean}"`)),
-													)
-												}
-												setTermDraft('')
-											}}
-										>
-											<Input
-												aria-label={t('新热词', 'New term')}
-												placeholder={t('人名或专有名词', 'Name or domain term')}
-												value={termDraft}
-												onChange={(e) => setTermDraft(e.target.value)}
-												className="max-w-sm min-w-44 flex-1"
-											/>
-											<Button
-												type="submit"
-												size="icon"
-												icon={<Plus />}
-												aria-label={t('添加热词', 'Add term')}
-											/>
-										</form>
-									</LayerCard.Body>
-								</LayerCard>
-							</SectionRule>
-						</section>
-
-						<section id="set-plugins">
-							<SectionRule
-								title={t('插件', 'Plugins')}
-								hint={t(
-									'沙盒插件清单与最小权限声明',
-									'Sandboxed plugin manifests and least-privilege permissions',
-								)}
-							>
-								<LayerCard>
-									<LayerCard.Body className="space-y-basalt-space-md">
-										{plugins.map((plugin) => (
-											<LayerCard key={plugin.id} padding="sm">
-												<div className="flex items-start justify-between gap-basalt-space-lg">
-													<div className="min-w-0 flex-1 space-y-basalt-space-sm">
-														<div className="flex flex-wrap items-center gap-basalt-space-md">
-															<Text bold>{plugin.name}</Text>
-															<Badge tone="neutral">
-																{plugin.runtime.kind === 'stdio'
-																	? `stdio · ${plugin.runtime.command}`
-																	: 'node · ESM'}
-															</Badge>
-															{plugin.scopes.map((scope) => (
-																<Badge key={scope} tone="info">
-																	{scope === 'meeting'
-																		? t('单场', 'Single Meeting')
-																		: t('跨会议', 'Cross-Meeting')}
-																</Badge>
-															))}
-														</div>
-														<Text size="sm" tone="muted">
-															{plugin.description}
-														</Text>
-														<div className="flex flex-wrap gap-basalt-space-md">
-															{plugin.permissions.map((permission) => (
-																<Badge
-																	key={permission}
-																	tone={
-																		permission === 'network:external' || permission === 'audio:read'
-																			? 'danger'
-																			: 'neutral'
-																	}
-																>
-																	{permission}
-																</Badge>
-															))}
-														</div>
-													</div>
-													<Switch
-														aria-label={t(`启用 ${plugin.name}`, `Enable ${plugin.name}`)}
-														checked={plugin.enabled}
-														onCheckedChange={(enabled) => {
-															const currentIds = plugins.filter((p) => p.enabled).map((p) => p.id)
-															const nextIds = enabled
-																? [...new Set([...currentIds, plugin.id])]
-																: currentIds.filter((id) => id !== plugin.id)
-															void onSaveSettings({ enabledPlugins: nextIds }).then(() =>
-																notify(
-																	t(
-																		`${plugin.name} 已${enabled ? '启用' : '停用'}`,
-																		`${plugin.name} ${enabled ? 'enabled' : 'disabled'}`,
-																	),
-																),
-															)
-														}}
+											<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
+												<Field label={t('Daemon 本地端点', 'Daemon Loopback Endpoint')}>
+													<Input
+														readOnly
+														aria-label={t('Daemon 本地端点', 'Daemon loopback endpoint')}
+														value="http://127.0.0.1:37068"
+														className="font-basalt-mono"
 													/>
-												</div>
-											</LayerCard>
-										))}
-									</LayerCard.Body>
-								</LayerCard>
-							</SectionRule>
-						</section>
+												</Field>
+												<Field label={t('CLI 启动命令', 'CLI Launch Command')}>
+													<Input
+														readOnly
+														aria-label={t('CLI 启动命令', 'CLI launch command')}
+														value="pnpm run roso -- mcp serve"
+														className="font-basalt-mono"
+													/>
+												</Field>
+											</div>
 
-						<section id="set-open-platform">
-							<SectionRule
-								title={t('开放平台 · MCP', 'Open Platform · MCP')}
-								hint={t(
-									'本地回环 stdio MCP Server，供外部 AI Agent 读写日程、检索纪要与回写待办',
-									'Local loopback stdio MCP Server for external AI agents to sync upcoming meetings, search notes, and update actions',
-								)}
-							>
-								<LayerCard>
-									<LayerCard.Body className="space-y-basalt-layout">
-										<div className="flex flex-wrap items-center gap-basalt-space-sm">
-											<Badge tone="info">
-												<Plug className="size-basalt-icon-sm shrink-0" />
-												{t('10 个工具', '10 Tools')}
-											</Badge>
-											<Badge tone="neutral">{t('5 个只读资源', '5 Read-Only Resources')}</Badge>
-											<Badge tone="success">{t('仅限本机回环', 'Loopback Only')}</Badge>
-											<Badge tone="neutral">{t('零密钥暴露', 'Zero Secrets')}</Badge>
-										</div>
+											<CodeBlock
+												title={t(
+													'宿主客户端配置 (mcpServers.json)',
+													'Host Client Config (mcpServers.json)',
+												)}
+												icon={<Terminal />}
+												copyable
+											>
+												{MCP_SNIPPET_JSON}
+											</CodeBlock>
+										</LayerCard.Body>
+									</LayerCard>
+								</SectionRule>
+							</section>
 
-										<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
-											<Field label={t('Daemon 本地端点', 'Daemon Loopback Endpoint')}>
-												<Input
-													readOnly
-													aria-label={t('Daemon 本地端点', 'Daemon loopback endpoint')}
-													value="http://127.0.0.1:37068"
-													className="font-basalt-mono"
-												/>
-											</Field>
-											<Field label={t('CLI 启动命令', 'CLI Launch Command')}>
-												<Input
-													readOnly
-													aria-label={t('CLI 启动命令', 'CLI launch command')}
-													value="pnpm run roso -- mcp serve"
-													className="font-basalt-mono"
-												/>
-											</Field>
-										</div>
-
-										<CodeBlock
-											title={t(
-												'宿主客户端配置 (mcpServers.json)',
-												'Host Client Config (mcpServers.json)',
-											)}
-											icon={<Terminal />}
-											copyable
-										>
-											{MCP_SNIPPET_JSON}
-										</CodeBlock>
-									</LayerCard.Body>
-								</LayerCard>
-							</SectionRule>
-						</section>
-
-						<section id="set-appearance">
-							<SectionRule
-								title={t('外观与语言', 'Appearance & Language')}
-								hint={t('明暗主题与界面 / AI 输出语言', 'Theme and UI / AI output language')}
-							>
-								<LayerCard>
-									<LayerCard.Body className="space-y-basalt-layout">
-										<Field label={t('主题', 'Theme')}>
-											<SegmentControl
-												aria-label={t('主题', 'Theme')}
-												value={theme}
-												onValueChange={(value) => {
-													const next = value as 'light' | 'dark'
-													onThemeChange(next)
-													void onSaveSettings({ theme: next })
-												}}
-												options={[
-													{ value: 'light', label: t('浅色', 'Light') },
-													{ value: 'dark', label: t('深色', 'Dark') },
-												]}
-											/>
-										</Field>
-
-										<Separator />
-
-										<Field
-											label={t('界面与 AI 语言', 'UI & AI Language')}
-											hint={t(
-												'切换为 English 后，Live Workspace、会议纪要与 Rosō AI 将自动输出英文',
-												'When set to English, Live Workspace, meeting notes, and Rosō AI output English',
-											)}
-										>
-											<SegmentControl
-												aria-label={t('界面与 AI 语言', 'UI & AI Language')}
-												value={locale}
-												onValueChange={(value) => {
-													const next = value as UiLocale
-													setLocale(next)
-													void onSaveSettings({ locale: next })
-												}}
-												options={[
-													{ value: 'zh', label: '中文' },
-													{ value: 'en', label: 'English' },
-												]}
-											/>
-										</Field>
-									</LayerCard.Body>
-								</LayerCard>
-							</SectionRule>
-						</section>
-					</div>
-
-					<aside className="sticky top-0 hidden xl:block">
-						<TableOfContents title={t('设置分区', 'Sections')}>
-							{SECTIONS.map((section) => (
-								<TableOfContentsItem key={section.id} href={`#set-${section.id}`}>
-									{locale === 'en' ? section.labelEn : section.label}
-								</TableOfContentsItem>
-							))}
-						</TableOfContents>
-					</aside>
+							<section id="set-plugins">
+								<SectionRule
+									title={t('沙盒插件', 'Sandboxed Plugins')}
+									hint={t(
+										'沙盒插件清单与最小权限声明',
+										'Sandboxed plugin manifests and least-privilege permissions',
+									)}
+								>
+									<LayerCard>
+										<LayerCard.Body className="space-y-basalt-space-md">
+											{plugins.map((plugin) => (
+												<LayerCard key={plugin.id} padding="sm">
+													<div className="flex items-start justify-between gap-basalt-space-lg">
+														<div className="min-w-0 flex-1 space-y-basalt-space-sm">
+															<div className="flex flex-wrap items-center gap-basalt-space-md">
+																<Text bold>{plugin.name}</Text>
+																<Badge tone="neutral">
+																	{plugin.runtime.kind === 'stdio'
+																		? `stdio · ${plugin.runtime.command}`
+																		: 'node · ESM'}
+																</Badge>
+																{plugin.scopes.map((scope) => (
+																	<Badge key={scope} tone="info">
+																		{scope === 'meeting'
+																			? t('单场', 'Single Meeting')
+																			: t('跨会议', 'Cross-Meeting')}
+																	</Badge>
+																))}
+															</div>
+															<Text size="sm" tone="muted">
+																{plugin.description}
+															</Text>
+															<div className="flex flex-wrap gap-basalt-space-md">
+																{plugin.permissions.map((permission) => (
+																	<Badge
+																		key={permission}
+																		tone={
+																			permission === 'network:external' ||
+																			permission === 'audio:read'
+																				? 'danger'
+																				: 'neutral'
+																		}
+																	>
+																		{permission}
+																	</Badge>
+																))}
+															</div>
+														</div>
+														<Switch
+															aria-label={t(`启用 ${plugin.name}`, `Enable ${plugin.name}`)}
+															checked={plugin.enabled}
+															onCheckedChange={(enabled) => {
+																const currentIds = plugins.filter((p) => p.enabled).map((p) => p.id)
+																const nextIds = enabled
+																	? [...new Set([...currentIds, plugin.id])]
+																	: currentIds.filter((id) => id !== plugin.id)
+																void onSaveSettings({ enabledPlugins: nextIds }).then(() =>
+																	notify(
+																		t(
+																			`${plugin.name} 已${enabled ? '启用' : '停用'}`,
+																			`${plugin.name} ${enabled ? 'enabled' : 'disabled'}`,
+																		),
+																	),
+																)
+															}}
+														/>
+													</div>
+												</LayerCard>
+											))}
+										</LayerCard.Body>
+									</LayerCard>
+								</SectionRule>
+							</section>
+						</>
+					) : null}
 				</div>
 			</div>
 		</div>

@@ -196,6 +196,7 @@ export function LiveView({
 	onSubmitAnnotation,
 	onAskCopilot,
 	onOpenView,
+	onOpenAudioSettings,
 	onBack,
 	notify,
 }: {
@@ -253,6 +254,7 @@ export function LiveView({
 	}) => Promise<unknown>
 	onAskCopilot: (meetingId: string, question: string) => Promise<string>
 	onOpenView: (view: AppViewTab) => void
+	onOpenAudioSettings?: () => void
 	onBack?: () => void
 	notify: (text: string) => void
 }) {
@@ -549,6 +551,7 @@ export function LiveView({
 				onCreateAndStart={onCreateAndStart}
 				onResumeMeeting={onResumeMeeting}
 				onOpenView={onOpenView}
+				onOpenAudioSettings={onOpenAudioSettings}
 			/>
 		)
 	}
@@ -2571,6 +2574,7 @@ function LiveStartLobby({
 	onCreateAndStart,
 	onResumeMeeting,
 	onOpenView,
+	onOpenAudioSettings,
 }: {
 	upcomingMeetings: readonly MeetingSummary[]
 	sttConfigured: boolean
@@ -2578,6 +2582,7 @@ function LiveStartLobby({
 	onCreateAndStart?: (input: CreateMeetingFormInput) => Promise<MeetingDetail>
 	onResumeMeeting?: (id: string) => Promise<MeetingDetail>
 	onOpenView: (view: AppViewTab) => void
+	onOpenAudioSettings?: () => void
 }) {
 	const { locale, t } = useI18n()
 	const [scene, setScene] = useState<MeetingScene>('技术评审')
@@ -2629,8 +2634,8 @@ function LiveStartLobby({
 								</Text>
 								<Text size="xs" tone="muted">
 									{t(
-										'请先在「设置 → 语音转录」配置 Gemini / MAI 密钥或切换离线模拟引擎。',
-										'Configure a Gemini/MAI API key or switch to Mock STT in Settings first.',
+										'请先在「语音与音频」配置 Gemini / MAI 密钥或切换离线模拟引擎。',
+										'Configure a Gemini/MAI API key or switch to Mock STT in Speech & Audio first.',
 									)}
 								</Text>
 							</div>
@@ -2638,9 +2643,11 @@ function LiveStartLobby({
 								variant="outline"
 								icon={<Settings2 />}
 								className="shrink-0 whitespace-nowrap"
-								onClick={() => onOpenView('settings')}
+								onClick={() =>
+									onOpenAudioSettings ? onOpenAudioSettings() : onOpenView('settings')
+								}
 							>
-								{t('前往设置', 'Open Settings')}
+								{t('前往配置', 'Configure')}
 							</Button>
 						</LayerCard.Body>
 					</LayerCard>
