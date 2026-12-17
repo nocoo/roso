@@ -226,4 +226,43 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		await page.reload()
 		await expect(page.getByText('还没有会议记录')).toBeVisible()
 	})
+
+	test('shows scheduled Up Next pre-meetings with attendees and starts live recording in one click', async ({
+		page,
+		isolatedServer,
+	}) => {
+		const upsertRes = await fetch(`${isolatedServer.origin}/api/meetings/upsert`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				externalKey: 'cal:e2e-upnext-1',
+				title: 'Q4 开放平台对齐会',
+				scheduledStartAt: '2026-12-18T10:00:00.000Z',
+				scheduledEndAt: '2026-12-18T11:00:00.000Z',
+				seriesName: '架构双周会',
+				agenda: '对齐 MCP 与会前同步工作流',
+				attendees: [
+					{ name: 'Alice', role: 'PM' },
+					{ name: 'Bob', role: 'Eng' },
+				],
+			}),
+		})
+		expect(upsertRes.status).toBe(201)
+
+		await waitForBoot(page)
+
+		const upNext = page.getByTestId('up-next-list')
+		await expect(upNext).toBeVisible()
+		await expect(upNext).toContainText('Q4 开放平台对齐会')
+		await expect(upNext).toContainText('2 人')
+
+		// Detail pane shows schedule window and attendees
+		await expect(page.getByText('Alice、Bob')).toBeVisible()
+
+		// One-click start enters live recording view
+		await upNext.getByRole('button', { name: '开始录制' }).click()
+		await expect(page.getByRole('button', { name: '结束并生成终版纪要' })).toBeVisible({
+			timeout: 15_000,
+		})
+	})
 })
