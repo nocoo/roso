@@ -1799,8 +1799,14 @@ export class WorkspaceVault {
 
 	getMeetingDocumentsByIds(
 		meetingIds: readonly string[],
-	): Map<string, { notes: PostMeetingNotes; workspace: WorkspaceDocument }> {
-		const map = new Map<string, { notes: PostMeetingNotes; workspace: WorkspaceDocument }>()
+	): Map<
+		string,
+		{ notes: PostMeetingNotes; workspace: WorkspaceDocument; rosoProgress?: RosoProgressState }
+	> {
+		const map = new Map<
+			string,
+			{ notes: PostMeetingNotes; workspace: WorkspaceDocument; rosoProgress?: RosoProgressState }
+		>()
 		if (meetingIds.length === 0) return map
 		const chunkSize = 400
 		for (let i = 0; i < meetingIds.length; i += chunkSize) {
@@ -1808,7 +1814,7 @@ export class WorkspaceVault {
 			const placeholders = slice.map(() => '?').join(', ')
 			const rows = this.db
 				.prepare(
-					`SELECT meeting_id, workspace_json, notes_json
+					`SELECT meeting_id, workspace_json, notes_json, roso_progress_json
 					 FROM meeting_documents
 					 WHERE meeting_id IN (${placeholders})`,
 				)
@@ -1816,6 +1822,7 @@ export class WorkspaceVault {
 				meeting_id: string
 				workspace_json: string
 				notes_json: string
+				roso_progress_json?: string
 			}>
 			for (const row of rows) {
 				const id = row.meeting_id
@@ -1825,7 +1832,8 @@ export class WorkspaceVault {
 					entities: Array.isArray(rawWorkspace.entities) ? rawWorkspace.entities : [],
 				}
 				const notes = JSON.parse(row.notes_json) as PostMeetingNotes
-				map.set(id, { notes, workspace })
+				const rosoProgress = parseRosoProgress(row.roso_progress_json)
+				map.set(id, { notes, workspace, ...(rosoProgress ? { rosoProgress } : {}) })
 			}
 		}
 		return map

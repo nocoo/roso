@@ -25,7 +25,9 @@ import type {
 	LiveWsEvent,
 	MeetingChapter,
 	MeetingDetail,
+	MeetingLifecycleFlags,
 	MeetingLiveTranslateState,
+	MeetingSummary,
 	PostMeetingNotes,
 	ReasoningEffort,
 	RecordingMode,
@@ -49,7 +51,10 @@ import type {
 	WorkspaceEntity,
 	WorkspaceEntityKind,
 } from '../shared/types.ts'
-import { normalizeMeetingDescription } from '../shared/workspaceMarkdown.ts'
+import {
+	isPostMeetingNotesPopulated,
+	normalizeMeetingDescription,
+} from '../shared/workspaceMarkdown.ts'
 import {
 	type AtdTickEvent,
 	type DiarizationEvent,
@@ -1547,7 +1552,84 @@ export class MeetingOrchestrator {
 	private readonly paralinguisticLanes = new Map<string, ParalinguisticLane>()
 	private readonly finalizing = new Map<string, Promise<void>>()
 	private readonly discarded = new Set<string>()
+	private readonly writeLocks = new Map<string, Promise<void>>()
+	private readonly finalizeFailed = new Set<string>()
 	private telemetrySeq = 0
+
+	private runWithWriteLock<T>(meetingId: string, fn: () => Promise<T> | T): Promise<T> {
+		const prev = this.writeLocks.get(meetingId) ?? Promise.resolve()
+		const run = prev.then(fn, fn)
+		const settled = run.then(
+			() => undefined,
+			() => undefined,
+		)
+		this.writeLocks.set(meetingId, settled)
+		void settled.then(() => {
+			if (this.writeLocks.get(meetingId) === settled) this.writeLocks.delete(meetingId)
+		})
+		return run
+	}
+
+	buildMeetingHotwords(detail?: Pick<MeetingSummary, 'attendees'> | null): string[] {
+		const glossary = this.vault.getGlossary()
+		if (!detail?.attendees?.length) return glossary
+		const merged = new Set<string>(glossary)
+		for (const att of detail.attendees) {
+			const clean = att.name.trim()
+			if (clean) merged.add(clean)
+		}
+		return [...merged]
+	}
+
+	getMeetingLifecycle(
+		meetingId: string,
+		preloaded?: {
+			summary?: MeetingSummary
+			notes?: PostMeetingNotes
+			rosoProgress?: RosoProgressState
+		},
+	): MeetingLifecycleFlags | null {
+		const summary = preloaded?.summary ?? this.vault.getMeetingSummary(meetingId)
+		if (!summary) return null
+		let notes = preloaded?.notes
+		let rosoProgress = preloaded?.rosoProgress
+		if (!notes && !preloaded) {
+			const doc = this.vault.getMeetingDocumentsByIds([meetingId]).get(meetingId)
+			notes = doc?.notes
+			rosoProgress = doc?.rosoProgress
+		}
+		const hasSession = this.sessions.has(meetingId)
+		const starting = hasSession && summary.status === 'pre'
+		const finalizing = this.finalizing.has(meetingId)
+		const notesReady =
+			summary.status === 'completed' &&
+			!hasSession &&
+			!finalizing &&
+			!this.finalizeFailed.has(meetingId) &&
+			!rosoProgress?.notesStale &&
+			isPostMeetingNotesPopulated(notes)
+		const editableForPreSync = summary.status === 'pre' && !hasSession && !finalizing
+		return {
+			starting,
+			finalizing,
+			notesReady,
+			editableForPreSync,
+		}
+	}
+
+	enrichMeetingSummariesWithLifecycle(summaries: readonly MeetingSummary[]): MeetingSummary[] {
+		if (summaries.length === 0) return []
+		const docs = this.vault.getMeetingDocumentsByIds(summaries.map((s) => s.id))
+		return summaries.map((summary) => {
+			const doc = docs.get(summary.id)
+			const lifecycle = this.getMeetingLifecycle(summary.id, {
+				summary,
+				notes: doc?.notes,
+				rosoProgress: doc?.rosoProgress,
+			})
+			return lifecycle ? { ...summary, lifecycle } : summary
+		})
+	}
 
 	constructor(options: OrchestratorOptions) {
 		this.vault = options.vault
@@ -2172,7 +2254,7 @@ export class MeetingOrchestrator {
 		}
 
 		const stt = this.getStt()
-		const hotwords = this.vault.getGlossary()
+		const hotwords = this.buildMeetingHotwords(detail)
 		const shouldAppendAudio =
 			detail.status === 'completed' ||
 			detail.status === 'paused' ||
@@ -2374,7 +2456,12 @@ export class MeetingOrchestrator {
 		this.armPeriodicTimer(session, this.periodicIntervalMs)
 		this.armIdleTimer(session)
 
-		const summary = this.vault.updateMeetingStatus(meetingId, { status: 'live' })
+		const summary = this.vault.updateMeetingStatus(
+			meetingId,
+			{ status: 'live' },
+			{ setNotesStale: true },
+		)
+		this.finalizeFailed.delete(meetingId)
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
 		this.emitLiveTranslateState(session)
 		this.emit({
@@ -2522,8 +2609,9 @@ export class MeetingOrchestrator {
 		if (!wantsTrack) return
 
 		const stt = this.getStt()
+		const hotwords = this.buildMeetingHotwords(this.vault.getMeetingSummary(session.meetingId))
 		try {
-			const stream = await this.openTrackSttStream(session, stt, track, this.vault.getGlossary())
+			const stream = await this.openTrackSttStream(session, stt, track, hotwords)
 			if (
 				session.paused ||
 				this.discarded.has(session.meetingId) ||
@@ -3734,7 +3822,7 @@ export class MeetingOrchestrator {
 			session.lastAudioActivityAtMs = nowResume
 			session.idleWarningEmitted = false
 			this.clearAutoEndState(session, false)
-			await this.attachSttStreams(session, stt, detail.mode, this.vault.getGlossary())
+			await this.attachSttStreams(session, stt, detail.mode, this.buildMeetingHotwords(detail))
 			await this.attachDiarizerIfAvailable(session, detail.mode)
 			await this.attachAtdIfAvailable(session, detail.mode)
 			this.connectHelperOrMockPulse(session, stt, detail.mode)
@@ -3744,7 +3832,12 @@ export class MeetingOrchestrator {
 			this.armPeriodicTimer(session, this.periodicIntervalMs)
 			this.armIdleTimer(session)
 		}
-		const summary = this.vault.updateMeetingStatus(meetingId, { status: 'live' })
+		const summary = this.vault.updateMeetingStatus(
+			meetingId,
+			{ status: 'live' },
+			{ setNotesStale: true },
+		)
+		this.finalizeFailed.delete(meetingId)
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
 		if (session) this.emitLiveTranslateState(session)
 		return this.vault.getMeeting(meetingId) as MeetingDetail
@@ -3780,7 +3873,7 @@ export class MeetingOrchestrator {
 		}
 
 		const stt = this.getStt()
-		const hotwords = this.vault.getGlossary()
+		const hotwords = this.buildMeetingHotwords(detail)
 		const wantMic = mode === 'dual' || mode === 'mic'
 		const wantRemote = mode === 'dual' || mode === 'remote'
 
@@ -3964,31 +4057,40 @@ export class MeetingOrchestrator {
 					current.turns.some((t) => t.final && !t.refined && t.text.trim().length >= 36) ||
 					endProgress.incrementalRunsSinceConsolidation > 0
 				if (hasPendingForClose) {
-					await this.runWorkspaceJob(meetingId, undefined, { forceConsolidation: true })
+					await this.runWithWriteLock(meetingId, () =>
+						this.runWorkspaceJob(meetingId, undefined, { forceConsolidation: true }),
+					)
 				}
 				if (isAborted()) return
 
-				const afterWs = this.vault.getMeeting(meetingId)
-				if (!afterWs) return
-				const { notes, suggestedTitle, suggestedTagIds } =
-					await this.synthesizePostMeetingNotes(afterWs)
-				if (isAborted()) return
-				this.vault.saveNotes(meetingId, notes)
-				this.emit({ type: 'notes_updated', meetingId, notes })
+				await this.runWithWriteLock(meetingId, async () => {
+					const afterWs = this.vault.getMeeting(meetingId)
+					if (!afterWs || isAborted()) return
+					const { notes, suggestedTitle, suggestedTagIds } =
+						await this.synthesizePostMeetingNotes(afterWs)
+					if (isAborted()) return
+					this.vault.saveNotes(meetingId, notes, { clearNotesStale: true })
+					this.finalizeFailed.delete(meetingId)
+					this.emit({ type: 'notes_updated', meetingId, notes })
 
-				if (suggestedTitle) {
-					this.vault.updateMeetingTitle(meetingId, suggestedTitle)
-				}
-				if (suggestedTagIds.length > 0) {
-					const mergedTags = [...new Set([...afterWs.tagIds, ...suggestedTagIds])]
-					this.vault.updateMeetingMeta(meetingId, { tagIds: mergedTags })
-				}
+					if (suggestedTitle) {
+						this.vault.updateMeetingTitle(meetingId, suggestedTitle)
+					}
+					if (suggestedTagIds.length > 0) {
+						const mergedTags = [...new Set([...afterWs.tagIds, ...suggestedTagIds])]
+						this.vault.updateMeetingMeta(meetingId, { tagIds: mergedTags })
+					}
+				})
+				if (isAborted()) return
 
 				const summary = this.vault.updateMeetingStatus(meetingId, {
 					status: 'completed',
 					durationSec,
 				})
 				if (summary) this.emit({ type: 'meeting_status', meeting: summary })
+			} catch (err) {
+				this.finalizeFailed.add(meetingId)
+				throw err
 			} finally {
 				this.finalizing.delete(meetingId)
 			}
@@ -4129,7 +4231,7 @@ export class MeetingOrchestrator {
 		try {
 			const phrases = await stt.transcribeFile({
 				wavPath: remoteWav,
-				hotwords: this.vault.getGlossary(),
+				hotwords: this.buildMeetingHotwords(this.vault.getMeetingSummary(meetingId)),
 			})
 			const latencyMs = Math.round(performance.now() - t0)
 			const outputChars = phrases.reduce((sum, p) => sum + p.text.length, 0)
@@ -4231,6 +4333,41 @@ export class MeetingOrchestrator {
 		const summary = this.vault.updateMeetingMeta(meetingId, patch)
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
 		return this.vault.getMeeting(meetingId) as MeetingDetail
+	}
+
+	private reconcileSynthesizedActions(
+		candidates: readonly ActionItem[],
+		existingNotesActions: readonly ActionItem[],
+		existingWorkspaceActions: readonly ActionItem[],
+	): ActionItem[] {
+		const priorById = new Map<string, ActionItem>()
+		const priorByNorm = new Map<string, ActionItem>()
+		const normKey = (text: string, owner?: string) =>
+			`${text.trim().toLowerCase()}::${(owner ?? '').trim().toLowerCase()}`
+		for (const item of [...existingNotesActions, ...existingWorkspaceActions]) {
+			if (!item.id) continue
+			if (!priorById.has(item.id)) priorById.set(item.id, item)
+			const k = normKey(item.text, item.owner)
+			if (!priorByNorm.has(k)) priorByNorm.set(k, item)
+		}
+		const usedIds = new Set<string>()
+		let seq = 1
+		return candidates.map((item) => {
+			const k = normKey(item.text, item.owner)
+			const prior = (item.id ? priorById.get(item.id) : undefined) ?? priorByNorm.get(k)
+			let id = prior?.id || item.id
+			while (!id || usedIds.has(id)) {
+				id = `act-${seq}`
+				seq += 1
+			}
+			usedIds.add(id)
+			return {
+				id,
+				text: item.text,
+				...(item.owner ? { owner: item.owner } : {}),
+				done: prior ? prior.done || item.done : item.done,
+			}
+		})
 	}
 
 	private async synthesizePostMeetingNotes(
@@ -4374,7 +4511,7 @@ export class MeetingOrchestrator {
 				}
 			}
 
-			const actions: ActionItem[] = Array.isArray(parsed.actions)
+			const rawActions: ActionItem[] = Array.isArray(parsed.actions)
 				? parsed.actions
 						.filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
 						.map((a, idx) => ({
@@ -4385,6 +4522,12 @@ export class MeetingOrchestrator {
 						}))
 						.filter((a) => Boolean(a.text))
 				: fallback.actions
+
+			const actions = this.reconcileSynthesizedActions(
+				rawActions.length > 0 ? rawActions : fallback.actions,
+				detail.notes.actions,
+				detail.workspace.executiveSummary.actions,
+			)
 
 			const chapters: MeetingChapter[] = Array.isArray(parsed.chapters)
 				? parsed.chapters
@@ -4407,7 +4550,7 @@ export class MeetingOrchestrator {
 					decisions: Array.isArray(parsed.decisions)
 						? parsed.decisions.map((d) => String(d).trim()).filter(Boolean)
 						: fallback.decisions,
-					actions: actions.length > 0 ? actions : fallback.actions,
+					actions,
 					risks: Array.isArray(parsed.risks)
 						? parsed.risks.map((r) => String(r).trim()).filter(Boolean)
 						: fallback.risks,
@@ -4504,6 +4647,30 @@ export class MeetingOrchestrator {
 		return this.vault.getMeeting(meetingId) ?? detail
 	}
 
+	async setActionItemStatus(
+		meetingId: string,
+		actionId: string,
+		done: boolean,
+	): Promise<{
+		changed: boolean
+		workspaceUpdated: boolean
+		notesUpdated: boolean
+		meeting: MeetingDetail
+	}> {
+		const res = await this.runWithWriteLock(meetingId, () =>
+			this.vault.setActionItemStatus(meetingId, actionId, done),
+		)
+		if (res.changed) {
+			if (res.workspaceUpdated) {
+				this.emit({ type: 'workspace_updated', meetingId, workspace: res.meeting.workspace })
+			}
+			if (res.notesUpdated) {
+				this.emit({ type: 'notes_updated', meetingId, notes: res.meeting.notes })
+			}
+		}
+		return res
+	}
+
 	async submitAnnotation(input: {
 		meetingId: string
 		scope: UserAnnotation['scope']
@@ -4565,12 +4732,14 @@ export class MeetingOrchestrator {
 			while (q.annotations.length > 0 || q.periodicScheduled) {
 				const nextAnn = q.annotations.shift()
 				if (nextAnn) {
-					await this.runWorkspaceJob(meetingId, nextAnn)
+					await this.runWithWriteLock(meetingId, () => this.runWorkspaceJob(meetingId, nextAnn))
 				} else if (q.periodicScheduled) {
 					const forceConsolidation = q.forceConsolidation
 					q.periodicScheduled = false
 					q.forceConsolidation = false
-					await this.runWorkspaceJob(meetingId, undefined, { forceConsolidation })
+					await this.runWithWriteLock(meetingId, () =>
+						this.runWorkspaceJob(meetingId, undefined, { forceConsolidation }),
+					)
 				}
 			}
 		} finally {
@@ -5410,14 +5579,17 @@ export class MeetingOrchestrator {
 	}
 
 	async regeneratePostMeetingNotes(meetingId: string, focus?: string): Promise<MeetingDetail> {
-		const detail = this.vault.getMeeting(meetingId)
-		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
-		const { notes } = await this.synthesizePostMeetingNotes(detail, focus)
-		this.vault.saveNotes(meetingId, notes)
-		const updated = this.vault.getMeeting(meetingId)
-		if (!updated) throw new Error(`Meeting not found after regenerate: ${meetingId}`)
-		this.emit({ type: 'notes_updated', meetingId, notes: updated.notes })
-		return updated
+		return this.runWithWriteLock(meetingId, async () => {
+			const detail = this.vault.getMeeting(meetingId)
+			if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
+			const { notes } = await this.synthesizePostMeetingNotes(detail, focus)
+			this.vault.saveNotes(meetingId, notes, { clearNotesStale: true })
+			this.finalizeFailed.delete(meetingId)
+			const updated = this.vault.getMeeting(meetingId)
+			if (!updated) throw new Error(`Meeting not found after regenerate: ${meetingId}`)
+			this.emit({ type: 'notes_updated', meetingId, notes: updated.notes })
+			return updated
+		})
 	}
 
 	listVaultAiThreads(query?: string): VaultAiThreadSummary[] {

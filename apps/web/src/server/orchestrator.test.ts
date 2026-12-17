@@ -3575,4 +3575,154 @@ describe('MeetingOrchestrator', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('merges attendee hotwords, tracks starting/finalizing/notesReady lifecycle, preserves action done, and queues action status', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-open-'))
+		const vault = new WorkspaceVault(dir)
+		const seenHotwords: string[][] = []
+		let releaseStream!: () => void
+		const streamGate = new Promise<void>((resolve) => {
+			releaseStream = resolve
+		})
+
+		const customStt: SttProvider = {
+			id: 'custom-mock',
+			modelName: 'custom-mock',
+			capabilities: new MockSttProvider().capabilities,
+			async createStreamSession(options) {
+				seenHotwords.push(options.hotwords ?? [])
+				await streamGate
+				return {
+					pushPcm: () => {},
+					commit: () => {},
+					close: async () => {},
+				}
+			},
+			async transcribeFile() {
+				return []
+			},
+		}
+
+		const customLlm: LlmProvider = {
+			id: 'mock-llm',
+			modelName: 'mock-llm',
+			async generateText() {
+				return JSON.stringify({
+					overview: 'Post meeting synthesis complete',
+					decisions: ['Ship Phase 1'],
+					actions: [
+						{ id: 'llm-generated-1', text: 'Send recap mail', owner: 'Alice', done: false },
+						{ id: 'act-new', text: 'Follow up with vendor', owner: 'Bob', done: false },
+					],
+					risks: [],
+					chapters: [{ at: 0, label: 'Intro' }],
+				})
+			},
+			async generateWithTools() {
+				return { text: '', toolCalls: [] }
+			},
+		}
+
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => customStt,
+			getLlmProvider: () => customLlm,
+		})
+
+		try {
+			const mtg = vault.createMeeting({
+				title: 'Lifecycle Test',
+				externalKey: 'cal:orch-1',
+				attendees: [{ name: 'Alice Zhang', role: 'PM' }, { name: 'Rosō' }],
+			})
+			vault.saveNotes(mtg.id, {
+				overview: '',
+				decisions: [],
+				actions: [{ id: 'stable-1', text: 'Send recap mail', owner: 'Alice', done: true }],
+				risks: [],
+				chapters: [],
+			})
+
+			// Pre state
+			assert.deepEqual(orch.getMeetingLifecycle(mtg.id), {
+				starting: false,
+				finalizing: false,
+				notesReady: false,
+				editableForPreSync: true,
+			})
+			assert.equal(orch.getMeetingLifecycle('nonexistent'), null)
+
+			// Starting window: session exists while status is still 'pre'
+			const startPromise = orch.startMeeting(mtg.id)
+			await new Promise((r) => setTimeout(r, 15))
+			const startingLifecycle = orch.getMeetingLifecycle(mtg.id)
+			assert.equal(startingLifecycle?.starting, true)
+			assert.equal(startingLifecycle?.editableForPreSync, false)
+			assert.equal(startingLifecycle?.notesReady, false)
+
+			releaseStream()
+			await startPromise
+
+			// Attendee hotwords merged cleanly without duplicates
+			assert.ok(seenHotwords[0]?.includes('Alice Zhang'))
+			assert.equal(seenHotwords[0]?.filter((w) => w === 'Rosō').length, 1)
+
+			// Live state sets persistent notesStale = true
+			assert.equal(vault.getRosoProgress(mtg.id)?.notesStale, true)
+
+			// End with asyncFinalize: finalizing = true -> wait -> notesReady = true
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-1',
+				at: '00:01',
+				track: 'mic',
+				speaker: 'Me',
+				text: 'We should send recap mail and follow up with vendor.',
+				startMs: 0,
+				endMs: 1000,
+				final: true,
+			})
+			await orch.endMeeting(mtg.id, { asyncFinalize: true })
+			const duringFinalize = orch.getMeetingLifecycle(mtg.id)
+			assert.equal(duringFinalize?.finalizing, true)
+			assert.equal(duringFinalize?.notesReady, false)
+
+			await orch.endMeeting(mtg.id, { asyncFinalize: false })
+			const readyLifecycle = orch.getMeetingLifecycle(mtg.id)
+			assert.equal(readyLifecycle?.finalizing, false)
+			assert.equal(readyLifecycle?.notesReady, true)
+			assert.equal(vault.getRosoProgress(mtg.id)?.notesStale, undefined)
+
+			// Synthesized actions reconciled against prior stable ID + done=true state
+			const afterNotes = vault.getMeeting(mtg.id)?.notes
+			const matchedRecap = afterNotes?.actions.find((a) => a.text === 'Send recap mail')
+			assert.equal(matchedRecap?.id, 'stable-1')
+			assert.equal(matchedRecap?.done, true)
+
+			// Queued setActionItemStatus + idempotent no-op
+			const s1 = await orch.setActionItemStatus(mtg.id, 'act-new', true)
+			assert.equal(s1.changed, true)
+			assert.equal(s1.notesUpdated, true)
+			const s2 = await orch.setActionItemStatus(mtg.id, 'act-new', true)
+			assert.equal(s2.changed, false)
+
+			// Append recording on completed meeting re-arms notesStale -> even if sealed early before new notes save, notesReady is false
+			await orch.resumeMeeting(mtg.id)
+			assert.equal(vault.getRosoProgress(mtg.id)?.notesStale, true)
+			vault.updateMeetingStatus(mtg.id, { status: 'completed' }, { setNotesStale: true })
+			// Simulate restart by closing orchestrator session cleanly while notesStale stays persisted
+			await orch.closeAll()
+			const summaryAfterRestart = vault.getMeetingSummary(mtg.id)
+			assert.ok(summaryAfterRestart)
+			const enrichedAfterRestart = orch.enrichMeetingSummariesWithLifecycle([summaryAfterRestart])
+			assert.equal(enrichedAfterRestart[0]?.lifecycle?.notesReady, false)
+
+			// Manual regenerate clears notesStale again
+			await orch.regeneratePostMeetingNotes(mtg.id)
+			assert.equal(orch.getMeetingLifecycle(mtg.id)?.notesReady, true)
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })
