@@ -17,6 +17,7 @@ import {
 	getVaultAiRangeLabel,
 	isVaultAiScopeFiltered,
 	sortAndFilterVaultAiThreads,
+	stripMarkdownPreview,
 } from './vaultAiState.ts'
 
 function makeMeeting(overrides: Partial<MeetingSummary> & { id: string }): MeetingSummary {
@@ -254,5 +255,10 @@ describe('vaultAiState pure viewmodel helpers', () => {
 		const mdEn = exportVaultAiThreadToMarkdown(detail, 'en')
 		assert.match(mdEn, /Sources/)
 		assert.match(mdEn, /Rosō Vault AI/)
+
+		assert.equal(
+			stripMarkdownPreview('### 标题\n- 在 **14 场会议**中参考 [文档](https://example.com) `code`'),
+			'标题 在 14 场会议中参考 文档 code',
+		)
 	})
 })

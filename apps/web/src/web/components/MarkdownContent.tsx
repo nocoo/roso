@@ -46,6 +46,14 @@ function renderLines(lines: readonly MarkdownInlineToken[][], keyPrefix: string)
 	))
 }
 
+const COMPACT_CELL_RE = /^[\d:/.-]{2,16}$/
+
+function isCompactTableCell(tokens: readonly MarkdownInlineToken[]): boolean {
+	if (tokens.length !== 1) return false
+	const first = tokens[0]
+	return first?.type === 'text' && COMPACT_CELL_RE.test(first.text.trim())
+}
+
 function renderBlock(block: MarkdownBlock, idx: number): ReactNode {
 	const key = `md-b${String(idx)}`
 	switch (block.type) {
@@ -104,6 +112,7 @@ function renderBlock(block: MarkdownBlock, idx: number): ReactNode {
 								{block.headers.map((cell, cIdx) => (
 									<th
 										key={`${key}-h${String(cIdx)}`}
+										className="whitespace-nowrap"
 										style={{ textAlign: block.alignments[cIdx] ?? 'left' }}
 									>
 										{renderInline(cell, `${key}-h${String(cIdx)}`)}
@@ -117,6 +126,9 @@ function renderBlock(block: MarkdownBlock, idx: number): ReactNode {
 									{row.map((cell, cIdx) => (
 										<td
 											key={`${key}-r${String(rIdx)}-c${String(cIdx)}`}
+											className={
+												isCompactTableCell(cell) ? 'whitespace-nowrap tabular-nums' : undefined
+											}
 											style={{ textAlign: block.alignments[cIdx] ?? 'left' }}
 										>
 											{renderInline(cell, `${key}-r${String(rIdx)}-c${String(cIdx)}`)}

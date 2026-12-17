@@ -72,6 +72,20 @@ export function isVaultAiScopeFiltered(scope: VaultAiScope): boolean {
 	)
 }
 
+export function stripMarkdownPreview(text: string): string {
+	return text
+		.replace(/```[\s\S]*?```/g, ' ')
+		.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+		.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+		.replace(/^[ \t]*\|?[-:|\s]{3,}\|?[ \t]*$/gm, ' ')
+		.replace(/\|/g, ' ')
+		.replace(/^[ \t]*#{1,6}[ \t]+/gm, '')
+		.replace(/^[ \t]*[-*+>][ \t]+/gm, '')
+		.replace(/[*_`~]/g, '')
+		.replace(/\s+/g, ' ')
+		.trim()
+}
+
 export function sortAndFilterVaultAiThreads(
 	threads: readonly VaultAiThreadSummary[],
 	query: string,

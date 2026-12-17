@@ -2484,6 +2484,26 @@ body::before {
 	.roso-live-rail-card {
 		grid-column: 1 / -1;
 	}
+
+	.roso-view-split[data-testid="vault-ai-view"] {
+		flex: 1 1 0;
+		min-height: 0;
+	}
+
+	.roso-split-grid[data-split="vault-ai"] {
+		flex: 1 1 0;
+		min-height: 0;
+		grid-template-columns: 14rem minmax(0, 1fr);
+	}
+
+	.roso-split-grid[data-split="vault-ai"] > .roso-split-pane {
+		min-height: 0;
+		max-height: none;
+	}
+
+	.roso-split-grid[data-split="vault-ai"] .roso-split-scroll {
+		flex: 1 1 0%;
+	}
 }
 
 .roso-dock-empty-compact {
@@ -2544,6 +2564,10 @@ body::before {
 		grid-template-columns: repeat(2, minmax(0, 1fr));
 	}
 
+	.roso-split-grid[data-split="vault-ai"] {
+		grid-template-columns: 15.5rem minmax(0, 1fr);
+	}
+
 	.roso-split-pane {
 		min-height: 0;
 	}
@@ -2564,6 +2588,10 @@ body::before {
 
 	.roso-split-grid[data-split="meetings"] {
 		grid-template-columns: minmax(0, 1fr) minmax(420px, 480px);
+	}
+
+	.roso-split-grid[data-split="vault-ai"] {
+		grid-template-columns: 17.5rem minmax(0, 1fr);
 	}
 }
 
