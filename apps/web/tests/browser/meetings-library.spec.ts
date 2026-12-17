@@ -179,9 +179,16 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		expect(tagRowHeights.length).toBeGreaterThanOrEqual(4)
 		expect(Math.max(...tagRowHeights) - Math.min(...tagRowHeights)).toBeLessThanOrEqual(0.5)
 
-		// Return to Meetings library, verify sync status badge + Cloud Sync view, and test single meeting delete
+		// Return to Meetings library, verify compact row height + sync status badge, and test single meeting delete
 		await page.getByRole('button', { name: '会议库' }).click()
 		await expect(page.getByTestId('meeting-sync-badge').first()).toContainText('未同步')
+		const rowHeights = await page
+			.locator('.roso-meeting-row')
+			.evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().height)))
+		expect(rowHeights.length).toBeGreaterThanOrEqual(3)
+		for (const h of rowHeights) {
+			expect(h).toBeLessThanOrEqual(68)
+		}
 
 		await page.getByRole('button', { name: '云端同步', exact: true }).click()
 		await expect(page.getByTestId('cloud-sync-view')).toBeVisible()
