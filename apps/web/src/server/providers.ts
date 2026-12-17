@@ -288,13 +288,36 @@ const MAX_HYPOTHESIS_OVERLAP = 80
 const TRAILING_PUNCT_RE = /^[，。！？、；：,.!?;:)\]}”’》」』]/
 const TRAILING_NO_SPACE_RE = /[\s\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff（([{"“‘《「『]$/
 
+const ASCII_WORD_CHAR_RE = /[A-Za-z0-9]/
+
 export function dedupeHypothesis(confirmed: string, hypothesis: string): string {
 	if (!confirmed || !hypothesis) return hypothesis
 	const limit = Math.min(confirmed.length, hypothesis.length, MAX_HYPOTHESIS_OVERLAP)
 	for (let length = limit; length > 0; length--) {
-		if (confirmed.endsWith(hypothesis.slice(0, length))) {
-			return hypothesis.slice(length)
+		const overlap = hypothesis.slice(0, length)
+		if (!confirmed.endsWith(overlap)) continue
+
+		// Never eat letters across an incomplete ASCII word boundary (e.g. "makes" + "sense" -> "makes ense")
+		const leftIdx = confirmed.length - length
+		const prevChar = leftIdx > 0 ? (confirmed[leftIdx - 1] ?? '') : ''
+		const firstOverlapChar = overlap[0] ?? ''
+		if (
+			prevChar &&
+			ASCII_WORD_CHAR_RE.test(prevChar) &&
+			ASCII_WORD_CHAR_RE.test(firstOverlapChar)
+		) {
+			continue
 		}
+		const lastOverlapChar = overlap[length - 1] ?? ''
+		const nextChar = length < hypothesis.length ? (hypothesis[length] ?? '') : ''
+		if (nextChar && ASCII_WORD_CHAR_RE.test(lastOverlapChar) && ASCII_WORD_CHAR_RE.test(nextChar)) {
+			continue
+		}
+		// Avoid eating a single stray CJK character across unrelated consecutive phrases
+		if (length === 1 && CJK_CHAR_RE.test(firstOverlapChar) && hypothesis.length > 1) {
+			continue
+		}
+		return hypothesis.slice(length)
 	}
 	return hypothesis
 }
@@ -385,24 +408,26 @@ export function splitAtSentenceBoundary(
 function splitAtSentenceBoundaryNearOffset(
 	text: string,
 	targetOffset: number,
+	maxDistance?: number,
 ): { head: string; tail: string } | null {
 	const cleaned = normalizeCjkSpacing(text).trim()
 	if (!cleaned) return null
-	const interior = findSentenceBoundaryEnds(cleaned).filter((idx) => idx < cleaned.length)
-	if (interior.length === 0) return null
-	let bestIdx = interior[0] ?? 0
+	const boundaries = findSentenceBoundaryEnds(cleaned)
+	if (boundaries.length === 0) return null
+	let bestIdx = boundaries[0] ?? 0
 	let bestDist = Math.abs(bestIdx - targetOffset)
-	for (let k = 1; k < interior.length; k += 1) {
-		const idx = interior[k] ?? 0
+	for (let k = 1; k < boundaries.length; k += 1) {
+		const idx = boundaries[k] ?? 0
 		const dist = Math.abs(idx - targetOffset)
 		if (dist < bestDist) {
 			bestDist = dist
 			bestIdx = idx
 		}
 	}
+	if (maxDistance !== undefined && bestDist > maxDistance) return null
 	const head = cleaned.slice(0, bestIdx).trim()
 	const tail = cleaned.slice(bestIdx).trim()
-	return head && tail ? { head, tail } : null
+	return head ? { head, tail } : null
 }
 
 export function endsWithSentenceBoundary(text: string): boolean {
@@ -556,7 +581,7 @@ export function stripGraduatedPrefix(
 		if (
 			best.iEnd >= iUnits.length &&
 			best.matched >= Math.max(1, Math.ceil(iUnits.length * 0.8)) &&
-			(iUnits.length >= minOverlapUnits || best.pEnd >= pUnits.length)
+			(iUnits.length >= minOverlapUnits || (iUnits.length >= 2 && best.pEnd >= pUnits.length))
 		) {
 			return ''
 		}
@@ -686,7 +711,6 @@ interface LiveParagraphTrackerOptions {
 	drainQuietMs?: number
 	initialSttLagMs?: number
 	sendExplicitCommit: () => void
-	onParagraphCleared?: () => void
 }
 
 interface PendingCut {
@@ -832,7 +856,6 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		remainingCommitted: string,
 		remainingHypothesis: string,
 		consumedHypothesisText = '',
-		notifyCleared = true,
 		meta?: GraduationMeta,
 	) => {
 		const cleanHead = stripAgainstRecentEmitted(normalizeCjkSpacing(head).trim(), 5)
@@ -935,8 +958,6 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 
 		if (hasRemainder) {
 			emitInterim()
-		} else if (notifyCleared) {
-			opts.onParagraphCleared?.()
 		}
 	}
 
@@ -945,14 +966,14 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		if (!cleanTarget) return
 		if (committedText && (committedText === cleanTarget || committedText.startsWith(cleanTarget))) {
 			const remCommitted = committedText.slice(cleanTarget.length).trim()
-			emitGraduatedChunk(cleanTarget, remCommitted, hypothesisText, '', true, meta)
+			emitGraduatedChunk(cleanTarget, remCommitted, hypothesisText, '', meta)
 			return
 		}
 		const hypConsumed = committedText
 			? stripGraduatedPrefix(committedText, cleanTarget)
 			: cleanTarget
 		const remHyp = hypConsumed ? stripGraduatedPrefix(hypConsumed, hypothesisText) : hypothesisText
-		emitGraduatedChunk(cleanTarget, '', remHyp, hypConsumed, true, meta)
+		emitGraduatedChunk(cleanTarget, '', remHyp, hypConsumed, meta)
 	}
 
 	const findPeriodCandidate = (): {
@@ -965,7 +986,10 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		return splitAtSentenceBoundary(combined)
 	}
 
-	const findCutSplitCandidate = (cutAtMs: number): { head: string; tail: string } | null => {
+	const findCutSplitCandidate = (
+		cutAtMs: number,
+		strictDistance = false,
+	): { head: string; tail: string } | null => {
 		const combined = joinTranscriptSegment(committedText, hypothesisText).trim()
 		if (!combined) return null
 		let offset = 0
@@ -978,11 +1002,17 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 			offset += span.chars
 		}
 		if (crossedOffset !== null && crossedOffset > 0) {
-			const near = splitAtSentenceBoundaryNearOffset(combined, crossedOffset)
+			const near = splitAtSentenceBoundaryNearOffset(
+				combined,
+				crossedOffset,
+				strictDistance ? 50 : undefined,
+			)
 			if (near) return near
+			if (strictDistance) return null
 		}
 		const candidate = splitAtSentenceBoundary(combined)
 		if (candidate && candidate.tail.length > 0) {
+			if (strictDistance && candidate.tail.length > 40) return null
 			return { head: candidate.head, tail: candidate.tail }
 		}
 		return null
@@ -1011,7 +1041,7 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		if (mode === 'full') {
 			const buffered = joinTranscriptSegment(committedText, hypothesisText).trim()
 			if (buffered) {
-				emitGraduatedChunk(buffered, '', '', hypothesisText, true, meta)
+				emitGraduatedChunk(buffered, '', '', hypothesisText, meta)
 				return
 			}
 			if (cut.kind === 'speaker_change' && cut.nextSpeakerLabel?.trim()) {
@@ -1022,14 +1052,14 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		}
 		// committed_only: graduate confirmed words under previous speaker without emitting tiny 1-word scraps
 		if (committedText) {
-			emitGraduatedChunk(committedText, '', hypothesisText, '', true, meta)
+			emitGraduatedChunk(committedText, '', hypothesisText, '', meta)
 			return
 		}
 		if (
 			hypothesisText &&
 			(weightedTranscriptLength(hypothesisText) >= 10 || endsWithSentenceBoundary(hypothesisText))
 		) {
-			emitGraduatedChunk(hypothesisText, '', '', hypothesisText, true, meta)
+			emitGraduatedChunk(hypothesisText, '', '', hypothesisText, meta)
 			return
 		}
 		if (cut.kind === 'speaker_change' && cut.nextSpeakerLabel?.trim()) {
@@ -1049,6 +1079,11 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		const caughtUp = elapsedSinceCut >= lagTargetMs
 		const timedOut = elapsedSinceArmed >= drainMaxMs
 		const settledQuiet = elapsedSinceCut >= drainMinMs && quietMs >= drainQuietMs
+		const effectiveSilenceMs =
+			lastSpeechEndMs > 0
+				? Math.max(silentMsSinceSpeech, Math.max(0, nowMs - lastSpeechEndMs))
+				: silentMsSinceSpeech
+		const audioSilent = effectiveSilenceMs >= Math.min(drainQuietMs, 250)
 		const buffered = joinTranscriptSegment(committedText, hypothesisText).trim()
 
 		if (!buffered) {
@@ -1060,12 +1095,13 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		}
 
 		if (cut.kind === 'turn_end') {
-			if (endsWithSentenceBoundary(buffered)) {
+			const bufScore = weightedTranscriptLength(buffered)
+			if (endsWithSentenceBoundary(buffered) && (bufScore >= 15 || settledQuiet || timedOut)) {
 				pendingCut = null
 				executeCutAtBoundary(cut, 'full')
 				return true
 			}
-			if (settledQuiet && !atdSpeaking) {
+			if (settledQuiet && !atdSpeaking && audioSilent) {
 				pendingCut = null
 				executeCutAtBoundary(cut, 'full')
 				return true
@@ -1073,11 +1109,11 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 			if (timedOut) {
 				const candidate = findPeriodCandidate()
 				pendingCut = null
-				if (candidate && candidate.tail.length > 0) {
+				if (candidate && candidate.tail.length > 0 && audioSilent) {
 					executeCutAtBoundary(cut, 'head', candidate.head)
 					return true
 				}
-				if (atdSpeaking) return false
+				if (atdSpeaking || !audioSilent) return false
 				executeCutAtBoundary(cut, 'full')
 				return true
 			}
@@ -1086,15 +1122,19 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 
 		// speaker_change: wait until STT lag catches up or goes quiet so trailing A words stay with A
 		if (caughtUp || settledQuiet || timedOut) {
-			const cutSplit = findCutSplitCandidate(cut.cutAtMs)
+			const cutSplit = findCutSplitCandidate(cut.cutAtMs, !timedOut && !settledQuiet)
 			if (cutSplit) {
 				pendingCut = null
-				executeCutAtBoundary(cut, 'head', cutSplit.head)
+				executeCutAtBoundary(cut, cutSplit.tail ? 'head' : 'full', cutSplit.head)
 				return true
 			}
 			if (endsWithSentenceBoundary(buffered)) {
 				pendingCut = null
 				executeCutAtBoundary(cut, 'full')
+				return true
+			}
+			// If caughtUp fired mid-sentence while STT deltas are still arriving, wait for the period or quiet/timeout
+			if (!timedOut && !settledQuiet) {
 				return true
 			}
 			pendingCut = null
@@ -1180,8 +1220,9 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 
 			if (!hasEnoughContext || !isCandidateSettled(nowMs)) return
 
-			// Hold sentence-boundary split while Fish ATD detects continuous active speech
+			// Never split an ongoing monologue on a sentence period while speech is still active without a real pause
 			if (atdActive && atdSpeaking) return
+			if (silentMsSinceSpeech < opts.sentenceRecentGraceMs) return
 
 			graduateApprovedHead(candidate.head)
 			return
@@ -1208,7 +1249,7 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		}
 	}
 
-	const flushAll = (notifyCleared = false) => {
+	const flushAll = () => {
 		if (flushTimer) {
 			clearTimeout(flushTimer)
 			flushTimer = null
@@ -1226,7 +1267,7 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 				: undefined
 		const finalText = joinTranscriptSegment(committedText, hypothesisText).trim()
 		if (finalText) {
-			emitGraduatedChunk(finalText, '', '', hypothesisText, notifyCleared, pendingMeta)
+			emitGraduatedChunk(finalText, '', '', hypothesisText, pendingMeta)
 			return
 		}
 		if (pendingMeta?.nextSpeakerLabel?.trim()) {
@@ -1252,7 +1293,7 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		opts.sendExplicitCommit()
 		flushTimer = setTimeout(() => {
 			flushTimer = null
-			flushAll(false)
+			flushAll()
 		}, opts.flushGraceMs)
 	}
 
@@ -1344,13 +1385,13 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 				recordTextArrival(Math.max(0, committedText.length - prevLen), true)
 				hypothesisText = ''
 				if (pendingCommitFlush) {
-					flushAll(false)
+					flushAll()
 				} else {
 					emitInterim()
 					evaluateSegmentation(latestTimestampMs)
 				}
 			} else if (pendingCommitFlush) {
-				flushAll(false)
+				flushAll()
 			}
 		},
 		onServerCompleted(rawTranscript: string) {
@@ -1359,6 +1400,18 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 			const afterPrefix = stripGraduatedPrefix(graduatedPrefix, candidate)
 			graduatedPrefix = ''
 			const deduped = stripAgainstRecentEmitted(afterPrefix, 5)
+			if (!pendingCommitFlush && !closed) {
+				// Spontaneous server-side completed event during live speech: merge into buffer instead of forcing a shard
+				if (deduped) {
+					const prevLen = committedText.length
+					committedText = joinTranscriptSegment(committedText, deduped)
+					recordTextArrival(Math.max(0, committedText.length - prevLen), true)
+					hypothesisText = ''
+					emitInterim()
+					evaluateSegmentation(latestTimestampMs)
+				}
+				return
+			}
 			if (flushTimer) {
 				clearTimeout(flushTimer)
 				flushTimer = null
@@ -1376,7 +1429,7 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 						}
 					: undefined
 			if (deduped) {
-				emitGraduatedChunk(deduped, '', '', '', false, pendingMeta)
+				emitGraduatedChunk(deduped, '', '', '', pendingMeta)
 				return
 			}
 			if (pendingMeta?.nextSpeakerLabel?.trim()) {
@@ -1411,7 +1464,11 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 				const prevCut = pendingCut
 				pendingCut = null
 				const prevSplit = findCutSplitCandidate(prevCut.cutAtMs)
-				executeCutAtBoundary(prevCut, prevSplit ? 'head' : 'committed_only', prevSplit?.head)
+				executeCutAtBoundary(
+					prevCut,
+					prevSplit ? (prevSplit.tail ? 'head' : 'full') : 'committed_only',
+					prevSplit?.head,
+				)
 			}
 			if (pendingCut?.kind === 'turn_end' && Math.abs(cutAtMs - pendingCut.cutAtMs) <= 1500) {
 				pendingCut = {
@@ -1450,16 +1507,14 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 			if (signal.type === 'turn_start' || signal.type === 'resumed') {
 				atdSpeaking = true
 				if (pendingCut?.kind === 'turn_end') {
-					const activeCut = pendingCut
-					const candidate = findPeriodCandidate()
 					pendingCut = null
-					if (candidate) {
-						graduateApprovedHead(candidate.head, { maxEndMs: activeCut.cutAtMs })
-					}
 				}
 				return
 			}
 			if (signal.type === 'turn_end') {
+				if (signal.pEot !== undefined && signal.pEot < 0.55) {
+					return
+				}
 				atdSpeaking = false
 				if (pendingCommitFlush) return
 				if (!committedText && !hypothesisText) return
@@ -1483,13 +1538,13 @@ function createLiveParagraphTracker(opts: LiveParagraphTrackerOptions) {
 		flushOnDisconnect() {
 			if (closed) return
 			closed = true
-			flushAll(false)
+			flushAll()
 		},
 		async prepareClose(waitForServerFlush: () => Promise<void>) {
 			closed = true
 			pendingCommitFlush = true
 			await waitForServerFlush()
-			flushAll(false)
+			flushAll()
 		},
 	}
 }
@@ -1552,10 +1607,10 @@ export class GeminiSttProvider implements SttProvider {
 		this.batchModel = options.batchModel?.trim() || DEFAULT_GEMINI_BATCH_MODEL
 		this.sentenceSettleMs = options.sentenceSettleMs ?? 2400
 		this.sentenceRecentGraceMs = options.sentenceRecentGraceMs ?? 1200
-		this.minParagraphChars = options.minParagraphChars ?? 90
-		this.hardParagraphChars = options.hardParagraphChars ?? 340
+		this.minParagraphChars = options.minParagraphChars ?? 160
+		this.hardParagraphChars = options.hardParagraphChars ?? 900
 		this.longPauseMs = options.longPauseMs ?? 2800
-		this.maxParagraphMs = options.maxParagraphMs ?? 55_000
+		this.maxParagraphMs = options.maxParagraphMs ?? 60_000
 		this.amplitudeThreshold = options.amplitudeThreshold ?? 380
 		this.flushGraceMs = options.flushGraceMs ?? 250
 		this.drainMinMs = options.drainMinMs ?? 350
@@ -1973,10 +2028,10 @@ export class LarkyMaiSttProvider implements SttProvider {
 		this.fastModel = options.fastModel?.trim() || DEFAULT_MAI_FAST_MODEL
 		this.sentenceSettleMs = options.sentenceSettleMs ?? 2400
 		this.sentenceRecentGraceMs = options.sentenceRecentGraceMs ?? 1200
-		this.minParagraphChars = options.minParagraphChars ?? 90
-		this.hardParagraphChars = options.hardParagraphChars ?? 340
+		this.minParagraphChars = options.minParagraphChars ?? 160
+		this.hardParagraphChars = options.hardParagraphChars ?? 900
 		this.longPauseMs = options.longPauseMs ?? 2800
-		this.maxParagraphMs = options.maxParagraphMs ?? 55_000
+		this.maxParagraphMs = options.maxParagraphMs ?? 60_000
 		this.amplitudeThreshold = options.amplitudeThreshold ?? 380
 		this.flushGraceMs = options.flushGraceMs ?? 250
 		this.drainMinMs = options.drainMinMs ?? 350
@@ -2012,13 +2067,6 @@ export class LarkyMaiSttProvider implements SttProvider {
 		let hasUncommittedAudio = false
 		const pendingChunks: string[] = []
 
-		const sendCommitIfOpen = () => {
-			if (ws.readyState === WebSocket.OPEN && hasUncommittedAudio) {
-				hasUncommittedAudio = false
-				ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }))
-			}
-		}
-
 		const tracker = createLiveParagraphTracker({
 			track: options.track,
 			onEvent: options.onEvent,
@@ -2040,7 +2088,6 @@ export class LarkyMaiSttProvider implements SttProvider {
 					ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }))
 				}
 			},
-			onParagraphCleared: sendCommitIfOpen,
 		})
 
 		await new Promise<void>((resolveReady, rejectReady) => {

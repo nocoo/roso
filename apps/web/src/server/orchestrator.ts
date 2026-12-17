@@ -63,7 +63,9 @@ import {
 	mixPcm16Frames,
 } from './liveTranslate.ts'
 import {
+	endsWithSentenceBoundary,
 	type FastTranscribedPhrase,
+	joinTranscriptSegment,
 	type LlmProvider,
 	type LlmToolCall,
 	type LlmToolDefinition,
@@ -72,6 +74,7 @@ import {
 	type SttStreamSession,
 	type SttTranscriptEvent,
 	stripGraduatedPrefix,
+	weightedTranscriptLength,
 } from './providers.ts'
 import type { WorkspaceVault } from './vault.ts'
 import { computePcmRmsLevel, IncrementalWavWriter, readWavDurationMs } from './wavWriter.ts'
@@ -2269,7 +2272,11 @@ export class MeetingOrchestrator {
 			})
 		}
 
+		const hasSameTickStart = tick.events.some((e) => e.type === 'turn_start')
 		for (const ev of tick.events) {
+			if (ev.type === 'turn_end' && (hasSameTickStart || tick.pEot < 0.55)) {
+				continue
+			}
 			if (
 				ev.type === 'turn_start' ||
 				ev.type === 'eager' ||
@@ -2300,7 +2307,7 @@ export class MeetingOrchestrator {
 				this.emitTelemetry({
 					kind: 'atd',
 					status: 'wait',
-					label: 'ATD 检测到续说，按住不分段',
+					label: 'ATD 检测到续说，暂缓分段',
 					detail: `${trackLabel} · 继续说话 ${Math.round(tick.pSpeak * 100)}%`,
 					latencyMs,
 					model: 'realtime1-mini-atd-8bit',
@@ -2713,11 +2720,13 @@ export class MeetingOrchestrator {
 			})
 			return
 		}
+		let latestSameTrackTurn: TranscriptTurn | undefined
 		if (existingMeeting && session.turnSeq > session.sessionStartTurnSeq) {
 			const currentStreamTurns = existingMeeting.turns
 				.slice(-(session.turnSeq - session.sessionStartTurnSeq))
 				.filter((t) => t.track === ev.track && t.final && startMs - t.endMs <= 15_000)
 				.slice(-2)
+			latestSameTrackTurn = currentStreamTurns[currentStreamTurns.length - 1]
 			for (const prev of currentStreamTurns) {
 				if (!finalText) break
 				finalText = stripGraduatedPrefix(prev.text, finalText, 5)
@@ -2725,17 +2734,47 @@ export class MeetingOrchestrator {
 		}
 		if (!finalText) return
 
-		session.turnSeq += 1
-		const turn: TranscriptTurn = {
-			id: `t-${String(session.turnSeq).padStart(3, '0')}`,
-			at: formatMsClock(startMs),
-			track: ev.track,
-			speaker,
-			text: finalText,
-			startMs,
-			endMs,
-			final: true,
-			...(overlap ? { overlap: true } : {}),
+		// Coalesce same-speaker short-gap mid-sentence breaks or tiny orphan shards in place
+		const gapMs = latestSameTrackTurn
+			? startMs - latestSameTrackTurn.endMs
+			: Number.POSITIVE_INFINITY
+		const endsWithClausePunct =
+			latestSameTrackTurn !== undefined && /[,，、;；:：\-—]$/.test(latestSameTrackTurn.text.trim())
+		const startsLowerContinuation = /^[a-z,;:]/.test(finalText)
+		const canCoalesce =
+			latestSameTrackTurn !== undefined &&
+			latestSameTrackTurn.speaker === speaker &&
+			gapMs <= 1200 &&
+			endMs - latestSameTrackTurn.startMs <= 75_000 &&
+			(startsLowerContinuation ||
+				endsWithClausePunct ||
+				(gapMs <= 350 &&
+					(!endsWithSentenceBoundary(latestSameTrackTurn.text) ||
+						weightedTranscriptLength(finalText) <= 8)))
+
+		let turn: TranscriptTurn
+		if (canCoalesce && latestSameTrackTurn) {
+			const mergedText = joinTranscriptSegment(latestSameTrackTurn.text, finalText)
+			turn = {
+				...latestSameTrackTurn,
+				text: mergedText,
+				endMs: Math.max(latestSameTrackTurn.endMs, endMs),
+				...(latestSameTrackTurn.overlap || overlap ? { overlap: true } : {}),
+				refined: false,
+			}
+		} else {
+			session.turnSeq += 1
+			turn = {
+				id: `t-${String(session.turnSeq).padStart(3, '0')}`,
+				at: formatMsClock(startMs),
+				track: ev.track,
+				speaker,
+				text: finalText,
+				startMs,
+				endMs,
+				final: true,
+				...(overlap ? { overlap: true } : {}),
+			}
 		}
 
 		this.vault.appendOrUpdateTurn(session.meetingId, turn)
@@ -2747,7 +2786,8 @@ export class MeetingOrchestrator {
 		}
 		const atdStats = session.atdTrackStats[ev.track]
 		const lowValueAcoustic =
-			atdStats.speechTicks === 0 && (atdStats.backchannelTicks > 0 || atdStats.thirdPartyTicks > 0)
+			atdStats.speechTicks === 0 &&
+			(atdStats.backchannelTicks > 0 || (ev.track === 'mic' && atdStats.thirdPartyTicks > 0))
 		atdStats.speechTicks = 0
 		atdStats.backchannelTicks = 0
 		atdStats.thirdPartyTicks = 0

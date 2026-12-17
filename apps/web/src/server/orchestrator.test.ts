@@ -3023,4 +3023,213 @@ describe('MeetingOrchestrator', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('filters noisy ATD turn_end ticks, keeps remote third_party Audio-Jev, and coalesces short-gap mid-sentence shards', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-seg-regress-'))
+		try {
+			const vault = new WorkspaceVault(dir)
+			const forwardedSignals: Record<'mic' | 'remote', SttTurnSignal[]> = { mic: [], remote: [] }
+			let emitMic: ((ev: SttTranscriptEvent) => void) | undefined
+			let emitRemote: ((ev: SttTranscriptEvent) => void) | undefined
+			const fakeStt: SttProvider = {
+				id: 'seg-regress-stt',
+				capabilities: {
+					supportsStreaming: true,
+					supportsDiarization: false,
+					supportsHotwords: false,
+					supportedLanguages: ['en', 'zh'],
+				},
+				async createStreamSession(opts) {
+					if (opts.track === 'mic') emitMic = opts.onEvent
+					else emitRemote = opts.onEvent
+					return {
+						pushPcm() {},
+						commit() {},
+						notifyTurnSignal(sig) {
+							forwardedSignals[opts.track].push(sig)
+						},
+						async close() {},
+					}
+				},
+			}
+
+			const atdCallbacks: Partial<Record<'mic' | 'remote', (tick: AtdTickEvent) => void>> = {}
+			const audioJevTracks: Array<'mic' | 'remote'> = []
+			const events: LiveWsEvent[] = []
+			const orch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => fakeStt,
+				getLlmProvider: () => new MockLlmProvider(),
+				getTurnDetectionClient: async ({ track, onTick }) => {
+					atdCallbacks[track] = onTick
+					return {
+						pushPcm() {},
+						reset() {},
+						async close() {},
+						isOpen: () => true,
+					}
+				},
+				analyzeTurnParalinguistics: async ({ track }) => {
+					audioJevTracks.push(track)
+					return {
+						emotion: 'calm',
+						emotionLabel: 'Calm / Neutral',
+						emotionConfidence: 0.9,
+						conflictScore: 0.1,
+						hesitationScore: 0.1,
+						urgencyScore: 0.1,
+					}
+				},
+				onEvent: (ev) => events.push(ev),
+				periodicIntervalMs: 60_000,
+			})
+
+			const m = vault.createMeeting({ title: '分段与ATD回归', scene: '周会', mode: 'dual' })
+			await orch.startMeeting(m.id)
+
+			// 1. Low-pEot turn_end and same-tick turn_start+turn_end are filtered out; resumed emits updated Chinese label
+			atdCallbacks.remote?.({
+				type: 'tick',
+				chunk: 1,
+				token: 'speak',
+				events: [{ type: 'turn_end', trigger: 'model' }],
+				pEot: 0.0028,
+				pSpeak: 0.95,
+				endMs: 1000,
+				stepMs: 12,
+			})
+			atdCallbacks.remote?.({
+				type: 'tick',
+				chunk: 2,
+				token: 'speak',
+				events: [{ type: 'turn_start' }, { type: 'turn_end', trigger: 'model' }],
+				pEot: 0.85,
+				pSpeak: 0.9,
+				endMs: 1320,
+				stepMs: 11,
+			})
+			atdCallbacks.remote?.({
+				type: 'tick',
+				chunk: 3,
+				token: 'resumed',
+				events: [{ type: 'resumed', how: 'model' }],
+				pEot: 0.1,
+				pSpeak: 0.88,
+				endMs: 1640,
+				stepMs: 10,
+			})
+			assert.deepEqual(
+				forwardedSignals.remote.map((s) => s.type),
+				['turn_start', 'resumed'],
+			)
+			assert.ok(
+				events.some(
+					(e) => e.type === 'telemetry_event' && e.entry.label === 'ATD 检测到续说，暂缓分段',
+				),
+			)
+
+			// 2. Remote third_party ticks do NOT suppress Audio-Jev, while mic third_party ticks DO
+			atdCallbacks.remote?.({
+				type: 'tick',
+				chunk: 4,
+				token: 'third_party',
+				events: [],
+				pEot: 0.02,
+				pSpeak: 0.8,
+				endMs: 2000,
+				stepMs: 9,
+			})
+			atdCallbacks.mic?.({
+				type: 'tick',
+				chunk: 1,
+				token: 'third_party',
+				events: [],
+				pEot: 0.02,
+				pSpeak: 0.8,
+				endMs: 2000,
+				stepMs: 9,
+			})
+
+			// Feed enough PCM frames so WAV covers [0..6500ms] for Audio-Jev turn slicing
+			for (let i = 0; i < 65; i++) {
+				orch.ingestPcmFrame(m.id, 'remote', createTone(1600))
+				orch.ingestPcmFrame(m.id, 'mic', createTone(1600))
+			}
+
+			// 3. Coalescing: zero-gap mid-sentence + comma continuation + tiny trailing shard merge into t-001
+			emitRemote?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端-1',
+				text: 'We migrated the Messages API because',
+				startMs: 500,
+				endMs: 3200,
+			})
+			emitRemote?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端-1',
+				text: 'The legacy endpoint lacked streaming,',
+				startMs: 3300,
+				endMs: 4200,
+			})
+			emitRemote?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端-1',
+				text: 'So latency dropped across every tier.',
+				startMs: 5000,
+				endMs: 5800,
+			})
+			emitRemote?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端-1',
+				text: 'Right.',
+				startMs: 6000,
+				endMs: 6200,
+			})
+
+			// Distinct complete sentence after real pause (>= 800ms) creates t-002
+			emitRemote?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端-1',
+				text: 'Next let us review the rollout timeline.',
+				startMs: 7100,
+				endMs: 8400,
+			})
+
+			// Mic turn with only third_party ticks -> Audio-Jev skipped even when >= 2.5s
+			emitMic?.({
+				type: 'final',
+				track: 'mic',
+				speakerLabel: '我',
+				text: 'Background noise from hallway.',
+				startMs: 500,
+				endMs: 3500,
+			})
+
+			await new Promise((r) => setTimeout(r, 40))
+
+			const saved = vault.getMeeting(m.id)
+			assert.ok(saved)
+			const remoteTurns = saved.turns.filter((t) => t.track === 'remote')
+			assert.equal(remoteTurns.length, 2)
+			assert.equal(
+				remoteTurns[0]?.text,
+				'We migrated the Messages API because The legacy endpoint lacked streaming, So latency dropped across every tier. Right.',
+			)
+			assert.equal(remoteTurns[1]?.text, 'Next let us review the rollout timeline.')
+
+			// Remote third_party turn WAS analyzed by Audio-Jev; mic third_party turn was skipped
+			assert.ok(audioJevTracks.includes('remote'))
+			assert.equal(audioJevTracks.includes('mic'), false)
+
+			await orch.closeAll()
+			vault.close()
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })

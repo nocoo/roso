@@ -1659,4 +1659,169 @@ describe('STT and LLM Providers', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('prevents mid-word dedupe corruption, spurious MAI commits, noisy ATD cuts, and speaker-cut sentence theft', async () => {
+		// 1. Word-boundary & single-CJK dedupe guards (fixes "makes ense" / "grab ag" / "a pple")
+		assert.equal(dedupeHypothesis('makes', 'sense'), 'sense')
+		assert.equal(dedupeHypothesis('a', 'apple'), 'apple')
+		assert.equal(
+			joinTranscriptSegment('the shell makes', 'sense because'),
+			'the shell makes sense because',
+		)
+		assert.equal(joinTranscriptSegment('a grab', 'bag of tricks'), 'a grab bag of tricks')
+		assert.equal(joinTranscriptSegment('foo bar', 'bar baz'), 'foo bar baz')
+		assert.equal(joinTranscriptSegment('我觉得', '得看看细节'), '我觉得得看看细节')
+		assert.equal(joinTranscriptSegment('我觉得不错', '得不错啊'), '我觉得不错啊')
+
+		// 2. Single-word token is never eaten by a prior turn ending with the same word
+		assert.equal(stripGraduatedPrefix('we really liked it.', 'It', 5), 'It')
+		assert.equal(stripGraduatedPrefix('we really liked it.', 'liked it.', 5), '')
+
+		// 3. MAI live session: no mid-session commit, spontaneous completed merges, ATD noise ignored,
+		//    and speaker_change aligns to terminal period without stealing speaker A's last sentence.
+		class RegressMaiWs extends EventEmitter {
+			readyState = 1
+			sent: Array<Record<string, unknown>> = []
+			send(data: string) {
+				const parsed = JSON.parse(data) as Record<string, unknown>
+				this.sent.push(parsed)
+				if (parsed.type === 'session.update') {
+					setImmediate(() => {
+						this.emit('message', Buffer.from(JSON.stringify({ type: 'session.updated' })))
+					})
+				} else if (parsed.type === 'input_audio_buffer.commit') {
+					setImmediate(() => {
+						this.emit(
+							'message',
+							Buffer.from(
+								JSON.stringify({
+									type: 'conversation.item.input_audio_transcription.completed',
+									transcript: '',
+								}),
+							),
+						)
+					})
+				}
+			}
+			close() {
+				this.readyState = 3
+			}
+			terminate() {
+				this.readyState = 3
+			}
+		}
+
+		let activeWs!: RegressMaiWs
+		const mai = new LarkyMaiSttProvider({
+			baseUrl: 'https://larky.example.com/mai/',
+			apiKey: 'lky_test_secret',
+			sentenceSettleMs: 300,
+			sentenceRecentGraceMs: 250,
+			minParagraphChars: 20,
+			hardParagraphChars: 900,
+			maxParagraphMs: 60_000,
+			drainMinMs: 250,
+			drainMaxMs: 1200,
+			drainQuietMs: 400,
+			initialSttLagMs: 400,
+			flushGraceMs: 20,
+			createWebSocket: () => {
+				activeWs = new RegressMaiWs()
+				setImmediate(() => activeWs.emit('open'))
+				return activeWs as unknown as WebSocket
+			},
+		})
+
+		const events: SttTranscriptEvent[] = []
+		const session = await mai.createStreamSession({
+			track: 'remote',
+			onEvent: (ev) => events.push(ev),
+		})
+		const speech = new Int16Array(1600).fill(2000)
+		const emitDelta = (delta: string) => {
+			activeWs.emit(
+				'message',
+				Buffer.from(
+					JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', delta }),
+				),
+			)
+		}
+
+		// Continuous speech with ATD third_party must NOT chop at sentenceSettleMs
+		session.pushPcm('remote', speech, 100)
+		session.notifyTurnSignal?.({ type: 'third_party', atMs: 100, pEot: 0.01, pSpeak: 0.9 })
+		emitDelta('First sentence finishes cleanly here.')
+		for (let t = 200; t <= 900; t += 100) {
+			session.pushPcm('remote', speech, t)
+		}
+		assert.equal(events.filter((e) => e.type === 'final').length, 0)
+
+		// Low-confidence ATD turn_end (pEot < 0.55) is ignored
+		session.notifyTurnSignal?.({ type: 'turn_end', atMs: 950, pEot: 0.0028, pSpeak: 0.8 })
+		assert.equal(events.filter((e) => e.type === 'final').length, 0)
+
+		// High-confidence turn_end without trailing period, canceled by resumed -> stays buffered
+		emitDelta(' Continuing the thought without ending yet')
+		session.notifyTurnSignal?.({ type: 'turn_end', atMs: 1000, pEot: 0.85, pSpeak: 0.1 })
+		session.notifyTurnSignal?.({ type: 'resumed', atMs: 1100, pEot: 0.1, pSpeak: 0.9 })
+		assert.equal(events.filter((e) => e.type === 'final').length, 0)
+
+		// Spontaneous server completed event during live speech merges into buffer instead of emitting a shard
+		activeWs.emit(
+			'message',
+			Buffer.from(
+				JSON.stringify({
+					type: 'conversation.item.input_audio_transcription.completed',
+					transcript: 'and adding a clause',
+				}),
+			),
+		)
+		assert.equal(events.filter((e) => e.type === 'final').length, 0)
+
+		// Speaker change cut arrives slightly before the terminal period finishes arriving:
+		// must hold past caughtUp while deltas are still streaming, then align cleanly to terminal idx === cleaned.length!
+		session.forceSplit?.({
+			reason: 'speaker_change',
+			atMs: 1200,
+			fromSpeakerLabel: '远端-1',
+			nextSpeakerLabel: '远端-2',
+		})
+		// Mid-sentence delta arrives at t=1450 -> keeps quietMs < drainQuietMs while advancing past lagTargetMs (400ms)
+		session.pushPcm('remote', speech, 1450)
+		emitDelta(' still speaking')
+		session.pushPcm('remote', speech, 1650)
+		assert.equal(events.filter((e) => e.type === 'final').length, 0)
+
+		// Terminal period arrives -> immediately graduates ENTIRE speaker A turn cleanly!
+		emitDelta(' right before handoff.')
+		const finalsAfterSplit = events.filter((e) => e.type === 'final')
+		assert.equal(finalsAfterSplit.length, 1)
+		assert.equal(finalsAfterSplit[0]?.speakerLabel, '远端-1')
+		assert.match(finalsAfterSplit[0]?.text ?? '', /right before handoff\.$/)
+
+		// Speaker B speaks, then rapid back-to-back forceSplit flushes pending speaker_change cleanly
+		session.pushPcm('remote', speech, 1800)
+		emitDelta('Speaker B replies clearly.')
+		session.forceSplit?.({
+			reason: 'speaker_change',
+			atMs: 1900,
+			fromSpeakerLabel: '远端-2',
+			nextSpeakerLabel: '远端-1',
+		})
+		session.forceSplit?.({
+			reason: 'speaker_change',
+			atMs: 1950,
+			fromSpeakerLabel: '远端-1',
+			nextSpeakerLabel: '远端-2',
+		})
+		const finalsAfterSecondSplit = events.filter((e) => e.type === 'final')
+		assert.equal(finalsAfterSecondSplit.length, 2)
+		assert.equal(finalsAfterSecondSplit[1]?.speakerLabel, '远端-2')
+		assert.equal(finalsAfterSecondSplit[1]?.text, 'Speaker B replies clearly.')
+
+		// Zero spurious input_audio_buffer.commit calls were sent before close()
+		assert.equal(activeWs.sent.filter((m) => m.type === 'input_audio_buffer.commit').length, 0)
+
+		await session.close()
+	})
 })
