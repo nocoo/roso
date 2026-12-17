@@ -12,6 +12,7 @@ import {
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { gunzipSync, gzipSync } from 'node:zlib'
+import { MAX_METADATA_BYTES, mergeExternalContextSections } from '../shared/contextSections.ts'
 import type {
 	CloudSyncDevice,
 	CloudSyncOverviewPayload,
@@ -844,10 +845,31 @@ export class CloudSyncEngine {
 			mergedBlobsMap.set(`${b.kind}:${b.slot}`, b)
 		}
 		const base = preferRemoteWorkspace ? remote : local
+		const loser = preferRemoteWorkspace ? local : remote
+		let mergedMetadata: Record<string, unknown> | undefined
+		if (base.meeting.metadata || loser.meeting.metadata) {
+			const candidate = { ...(loser.meeting.metadata ?? {}), ...(base.meeting.metadata ?? {}) }
+			if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= MAX_METADATA_BYTES) {
+				mergedMetadata = candidate
+			} else {
+				console.warn(
+					`Metadata merge for meeting '${base.meeting.id}' exceeded ${MAX_METADATA_BYTES} bytes; keeping winning side metadata`,
+				)
+				mergedMetadata = base.meeting.metadata
+			}
+		}
+		const mergedSections = mergeExternalContextSections(
+			base.externalContextSections ?? [],
+			loser.externalContextSections ?? [],
+		)
+		const { metadata: _dropMeta, ...baseMeetingWithoutMeta } = base.meeting
 		return {
 			schemaVersion: 1,
 			meeting: {
-				...base.meeting,
+				...baseMeetingWithoutMeta,
+				...(mergedMetadata && Object.keys(mergedMetadata).length > 0
+					? { metadata: mergedMetadata }
+					: {}),
 				sourceDeviceId: remote.meeting.sourceDeviceId || local.meeting.sourceDeviceId,
 				sourceDeviceName: remote.meeting.sourceDeviceName || local.meeting.sourceDeviceName,
 				tagIds: mergedTags,
@@ -860,6 +882,7 @@ export class CloudSyncEngine {
 			pluginRuns:
 				remote.pluginRuns.length >= local.pluginRuns.length ? remote.pluginRuns : local.pluginRuns,
 			rosoProgress: base.rosoProgress,
+			...(mergedSections.length > 0 ? { externalContextSections: mergedSections } : {}),
 			blobs: [...mergedBlobsMap.values()],
 		}
 	}

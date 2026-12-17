@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, it } from 'node:test'
+import {
+	MAX_METADATA_BYTES,
+	OpenPlatformConflictError,
+	OpenPlatformNotFoundError,
+	OpenPlatformPayloadTooLargeError,
+	OpenPlatformValidationError,
+} from '../shared/contextSections.ts'
 import { extractSearchExcerpt, WorkspaceVault } from './vault.ts'
-import { getUserVersion, VAULT_SCHEMA_VERSION } from './vaultSchema.ts'
+import { getUserVersion, initializeVaultDatabase, VAULT_SCHEMA_VERSION } from './vaultSchema.ts'
 
 const tempDirs: string[] = []
 
@@ -1270,6 +1277,372 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			assert.match(plan('DELETE FROM meetings_fts WHERE rowid = ?', 1), /VIRTUAL TABLE INDEX 0:=/)
 		} finally {
 			checkDb.close()
+		}
+	})
+
+	it('upgrades v7 database to Schema v8 cleanly and runs open-platform upsert/context/actions/projection flows', async () => {
+		const root = mkdtempSync(join(tmpdir(), 'roso-v8-'))
+		tempDirs.push(root)
+
+		// 1. Seed a genuine v7 DB lacking v8 columns & partial indexes
+		const legacyDbPath = join(root, 'v7-legacy.sqlite')
+		const v7Db = new DatabaseSync(legacyDbPath)
+		v7Db.exec(`
+			CREATE TABLE meeting_series (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, created_at TEXT NOT NULL);
+			CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, color TEXT NOT NULL, sort_order INTEGER NOT NULL, created_at TEXT NOT NULL);
+			CREATE TABLE meetings (
+				id TEXT PRIMARY KEY, title TEXT NOT NULL, scene TEXT NOT NULL, status TEXT NOT NULL,
+				mode TEXT NOT NULL, languages TEXT NOT NULL, dir_name TEXT NOT NULL UNIQUE,
+				parent_meeting_id TEXT, series_id TEXT, agenda TEXT NOT NULL DEFAULT '',
+				description TEXT NOT NULL DEFAULT '', duration_sec INTEGER NOT NULL DEFAULT 0,
+				turn_count INTEGER NOT NULL DEFAULT 0, artifact_count INTEGER NOT NULL DEFAULT 0,
+				snippet TEXT NOT NULL DEFAULT '', overview TEXT NOT NULL DEFAULT '',
+				decisions_json TEXT NOT NULL DEFAULT '[]', translation_json TEXT NOT NULL,
+				source_device_id TEXT NOT NULL DEFAULT '', source_device_name TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+			);
+			CREATE TABLE meeting_documents (
+				meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+				workspace_json TEXT NOT NULL, notes_json TEXT NOT NULL,
+				roso_progress_json TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL
+			);
+			CREATE TABLE meeting_tags (meeting_id TEXT NOT NULL, tag_id TEXT NOT NULL, PRIMARY KEY (meeting_id, tag_id));
+			CREATE TABLE transcript_turns (meeting_id TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, track TEXT NOT NULL, speaker TEXT NOT NULL, at_clock TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, text TEXT NOT NULL, translation TEXT, is_final INTEGER NOT NULL, refined INTEGER NOT NULL, overlap INTEGER NOT NULL, paralinguistics_json TEXT, PRIMARY KEY (meeting_id, id));
+			CREATE TABLE annotations (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, seq INTEGER NOT NULL, scope TEXT NOT NULL, target_id TEXT NOT NULL, quote TEXT NOT NULL, note TEXT NOT NULL, status TEXT NOT NULL, result TEXT, created_at TEXT NOT NULL);
+			CREATE TABLE plugin_runs (run_id TEXT PRIMARY KEY, plugin_id TEXT NOT NULL, command_id TEXT NOT NULL, scope TEXT NOT NULL, status TEXT NOT NULL, file_count INTEGER NOT NULL, run_json TEXT NOT NULL, created_at TEXT NOT NULL);
+			CREATE TABLE plugin_run_meetings (run_id TEXT NOT NULL, meeting_id TEXT NOT NULL, PRIMARY KEY (run_id, meeting_id));
+			CREATE VIRTUAL TABLE meetings_fts USING fts5(meeting_id UNINDEXED, title, body_text, tokenize='trigram');
+			CREATE TABLE vault_ai_threads (id TEXT PRIMARY KEY, title TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, mode TEXT NOT NULL, reasoning_effort TEXT NOT NULL, scope_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+			CREATE TABLE vault_ai_messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, seq INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, citations_json TEXT NOT NULL DEFAULT '[]', tool_trace_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL);
+			CREATE VIRTUAL TABLE vault_ai_fts USING fts5(thread_id UNINDEXED, title, content_text, tokenize='trigram');
+			INSERT INTO meetings (id, title, scene, status, mode, languages, dir_name, translation_json, created_at, updated_at)
+			VALUES ('mtg-old', 'Legacy Meeting', '周会', 'completed', 'dual', '中文', 'legacy_dir', '{"enabled":false,"targetLang":"zh","scope":"auto"}', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+			PRAGMA user_version = 7;
+		`)
+		initializeVaultDatabase(v7Db)
+		assert.equal(getUserVersion(v7Db), VAULT_SCHEMA_VERSION)
+		const v8Cols = new Set(
+			(v7Db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>).map(
+				(c) => c.name,
+			),
+		)
+		for (const col of [
+			'scheduled_start_at',
+			'scheduled_end_at',
+			'external_key',
+			'attendees_json',
+			'metadata_json',
+		]) {
+			assert.equal(v8Cols.has(col), true, `Missing v8 column ${col}`)
+		}
+		const rowOld = v7Db
+			.prepare('SELECT external_key, attendees_json, metadata_json FROM meetings WHERE id = ?')
+			.get('mtg-old') as Record<string, unknown>
+		assert.equal(rowOld.external_key, null)
+		assert.equal(rowOld.attendees_json, '[]')
+		assert.equal(rowOld.metadata_json, '{}')
+		v7Db.close()
+
+		// 2. Open real Vault for v8 open-platform flows
+		const vault = new WorkspaceVault(join(root, 'vault'))
+		try {
+			const tag = vault.createTag({ name: 'Platform', color: 'teal' })
+
+			// Upsert create
+			const u1 = vault.upsertMeetingByExternalKey({
+				externalKey: '  cal:sync-101  ',
+				title: 'Architecture Review',
+				scene: '技术评审',
+				scheduledStartAt: '2026-12-18T10:00:00+08:00',
+				scheduledEndAt: '2026-12-18T11:00:00+08:00',
+				seriesName: 'Weekly Arch',
+				tagIds: [tag.id],
+				agenda: '1. Review Schema v8',
+				attendees: [{ name: 'Alice Zhang', role: 'Lead', email: 'alice@example.com' }],
+				metadata: { joinUrl: 'https://meet.example.com/101', source: 'gcal' },
+			})
+			assert.equal(u1.created, true)
+			assert.equal(u1.changed, true)
+			assert.equal(u1.meeting.externalKey, 'cal:sync-101')
+			assert.equal(u1.meeting.scheduledStartAt, '2026-12-18T02:00:00.000Z')
+			assert.equal(u1.meeting.seriesName, 'Weekly Arch')
+
+			// Canonical no-op upsert does not bump updatedAt
+			await new Promise((r) => setTimeout(r, 10))
+			const uNoop = vault.upsertMeetingByExternalKey({
+				externalKey: 'cal:sync-101',
+				title: 'Architecture Review',
+				scheduledStartAt: '2026-12-18T02:00:00.000Z',
+				scheduledEndAt: '2026-12-18T03:00:00.000Z',
+				attendees: [{ name: 'Alice Zhang', role: 'Lead', email: 'alice@example.com' }],
+				metadata: { source: 'gcal', joinUrl: 'https://meet.example.com/101' },
+			})
+			assert.equal(uNoop.created, false)
+			assert.equal(uNoop.changed, false)
+			assert.equal(uNoop.meeting.updatedAt, u1.meeting.updatedAt)
+
+			// Duplicate createMeeting with same externalKey rejects 409
+			assert.throws(
+				() => vault.createMeeting({ title: 'Dup', externalKey: 'cal:sync-101' }),
+				OpenPlatformConflictError,
+			)
+
+			// Context sections inject + preserve across meta/annotation rewrites + index in FTS
+			const p1 = vault.updateMeetingOpenMeta('cal:sync-101', {
+				context: {
+					mode: 'upsert_section',
+					sectionId: 'prep-brief',
+					title: '会前背景',
+					content: '上一季度遗留项: QuarkTokenMigration',
+				},
+			})
+			assert.equal(p1.changed, true)
+			assert.equal(p1.contextSectionsCount, 1)
+			assert.equal(vault.searchVault('QuarkTokenMigration').length, 1)
+			assert.equal(vault.searchVault('Alice Zhang').length, 1)
+
+			// Metadata update rewrites context.md while keeping external section intact
+			vault.updateMeetingMeta(u1.meeting.id, { title: 'Architecture Review v2' })
+			const ctxAfterRename = readFileSync(
+				join(root, 'vault', 'meetings', u1.meeting.dirName, 'context.md'),
+				'utf8',
+			)
+			assert.match(ctxAfterRename, /Architecture Review v2/)
+			assert.match(ctxAfterRename, /QuarkTokenMigration/)
+
+			// Corrupted tail is preserved on meta rewrite, rejected 409 on append & export
+			const ctxPath = join(root, 'vault', 'meetings', u1.meeting.dirName, 'context.md')
+			writeFileSync(
+				ctxPath,
+				`${ctxAfterRename}\n<!-- roso:external-sections -->\n<!-- roso:section id="broken" -->\nunclosed`,
+				'utf8',
+			)
+			assert.throws(
+				() =>
+					vault.updateMeetingOpenMeta(u1.meeting.id, {
+						context: { mode: 'upsert_section', sectionId: 'a', content: 'hi' },
+					}),
+				OpenPlatformConflictError,
+			)
+			assert.throws(() => vault.exportMeetingBundle(u1.meeting.id), OpenPlatformConflictError)
+			vault.updateMeetingMeta(u1.meeting.id, { description: 'Keep tail safely' })
+			assert.match(readFileSync(ctxPath, 'utf8'), /id="broken"/)
+
+			// Clean up corrupted tail for remainder of flow
+			writeFileSync(ctxPath, ctxAfterRename, 'utf8')
+
+			// Locked meeting guard (`isEditable: () => false`) skips core fields & merges metadata
+			const lockedUpsert = vault.upsertMeetingByExternalKey(
+				{
+					externalKey: 'cal:sync-101',
+					title: 'Should Skip',
+					agenda: 'Should Skip',
+					metadata: { archivedAt: '2026-12-18T12:00:00Z', source: null as unknown as string },
+				},
+				{ isEditable: () => false },
+			)
+			assert.equal(lockedUpsert.changed, true)
+			assert.deepEqual(lockedUpsert.skippedFields, ['title', 'agenda'])
+			assert.equal(lockedUpsert.meeting.title, 'Architecture Review v2')
+			assert.equal(lockedUpsert.meeting.metadata?.archivedAt, '2026-12-18T12:00:00Z')
+			assert.equal(lockedUpsert.meeting.metadata?.source, undefined)
+
+			// Atomic glossary append
+			const gRes1 = vault.addGlossaryTerms(['Rosō', 'OAuth2', 'WebSocket'])
+			assert.deepEqual(gRes1.added, ['OAuth2', 'WebSocket'])
+			const gRes2 = vault.addGlossaryTerms(['OAuth2'])
+			assert.deepEqual(gRes2.added, [])
+			assert.throws(() => vault.addGlossaryTerms(['']), OpenPlatformValidationError)
+
+			// Cursor pagination + updatedSince + externalKey + scheduledFrom/To filters
+			vault.upsertMeetingByExternalKey({
+				externalKey: 'cal:sync-102',
+				title: 'Design Sync',
+				scheduledStartAt: '2026-12-18T04:00:00.000Z',
+			})
+			const page1 = vault.listMeetingsPage({
+				updatedSince: '2026-01-01T00:00:00Z',
+				limit: 1,
+			})
+			assert.equal(page1.meetings.length, 1)
+			assert.equal(page1.hasMore, true)
+			assert.ok(page1.nextCursor)
+			const page2 = vault.listMeetingsPage({
+				updatedSince: '2026-01-01T00:00:00Z',
+				cursor: page1.nextCursor,
+				limit: 1,
+			})
+			assert.equal(page2.meetings.length, 1)
+			assert.notEqual(page2.meetings[0]?.id, page1.meetings[0]?.id)
+			assert.equal(vault.listMeetings({ externalKey: 'cal:sync-102' }).length, 1)
+			assert.equal(
+				vault.listMeetings({
+					scheduledFrom: '2026-12-18T00:00:00Z',
+					scheduledTo: '2026-12-18T23:59:59Z',
+				}).length,
+				2,
+			)
+
+			// Projected read + bounded transcript markdown
+			vault.saveWorkspace(u1.meeting.id, {
+				meetingId: u1.meeting.id,
+				revision: 2,
+				executiveSummary: {
+					overview: 'Summary',
+					decisions: [],
+					actions: [
+						{ id: 'act-1', text: 'Publish spec', owner: 'Alice', done: false },
+						{ id: 'act-ws-only', text: 'Setup CI', done: false },
+					],
+				},
+				entities: [],
+				timelineNodes: [],
+			})
+			vault.saveNotes(
+				u1.meeting.id,
+				{
+					overview: 'Final Overview',
+					decisions: ['Ship v8'],
+					actions: [
+						{ id: 'act-1', text: 'Publish spec', owner: 'Alice', done: false },
+						{ id: 'act-notes-only', text: 'Send recap', done: true },
+					],
+					risks: [],
+					chapters: [],
+				},
+				{ clearNotesStale: true },
+			)
+			for (let i = 0; i < 6; i += 1) {
+				vault.appendOrUpdateTurn(u1.meeting.id, {
+					id: `t-${i + 1}`,
+					at: `00:0${i}`,
+					track: 'mic',
+					speaker: 'Me',
+					text: `Turn content line ${i + 1} `.repeat(30),
+					startMs: i * 1000,
+					endMs: (i + 1) * 1000,
+					final: true,
+				})
+			}
+
+			const projected = vault.getMeetingProjected(u1.meeting.id, {
+				include: ['meta', 'notes'],
+				transcriptLimit: 2,
+			})
+			assert.equal(projected?.meeting.notes?.overview, 'Final Overview')
+			assert.equal(projected?.meeting.turns, undefined)
+			assert.equal(projected?.transcriptTotal, 6)
+
+			const projectedWithTurns = vault.getMeetingProjected('cal:sync-101', {
+				include: ['transcript'],
+				transcriptOffset: 2,
+				transcriptLimit: 2,
+			})
+			assert.equal(projectedWithTurns?.meeting.turns?.length, 2)
+			assert.equal(projectedWithTurns?.meeting.turns?.[0]?.id, 't-3')
+
+			const mdBounded = vault.readMeetingMarkdown(u1.meeting.id, 'transcript.md', {
+				maxTurns: 3,
+				maxBytes: 256,
+			})
+			assert.equal(mdBounded?.truncated, true)
+			assert.match(mdBounded?.content ?? '', /truncated/)
+
+			// Actions aggregation & idempotent status updates
+			const openActions = vault.listAggregatedActions({ status: 'open', owner: 'alice' })
+			assert.equal(openActions.length, 1)
+			assert.equal(openActions[0]?.source, 'both')
+
+			assert.throws(
+				() => vault.setActionItemStatus(u1.meeting.id, 'nonexistent', true),
+				OpenPlatformNotFoundError,
+			)
+			assert.throws(
+				() => vault.setActionItemStatus('missing-mtg', 'act-1', true),
+				OpenPlatformNotFoundError,
+			)
+
+			const actDone = vault.setActionItemStatus(u1.meeting.id, 'act-1', true)
+			assert.equal(actDone.changed, true)
+			assert.equal(actDone.workspaceUpdated, true)
+			assert.equal(actDone.notesUpdated, true)
+			const revAfterChange = actDone.meeting.workspace.revision
+
+			// Repeating same state is a strict no-op (no revision bump!)
+			const actNoop = vault.setActionItemStatus(u1.meeting.id, 'act-1', true)
+			assert.equal(actNoop.changed, false)
+			assert.equal(actNoop.meeting.workspace.revision, revAfterChange)
+
+			// notesStale persistence across saveRosoProgress & saveNotes
+			vault.updateMeetingStatus(u1.meeting.id, { status: 'live' }, { setNotesStale: true })
+			assert.equal(vault.getRosoProgress(u1.meeting.id)?.notesStale, true)
+			vault.saveRosoProgress(u1.meeting.id, {
+				lastProcessedTurnSeq: 5,
+				incrementalRunsSinceConsolidation: 1,
+				turnsSinceConsolidation: 0,
+				charsSinceConsolidation: 0,
+				annotationsSinceConsolidation: 0,
+			})
+			assert.equal(vault.getRosoProgress(u1.meeting.id)?.notesStale, true)
+			vault.saveNotes(u1.meeting.id, actNoop.meeting.notes, { clearNotesStale: true })
+			assert.equal(vault.getRosoProgress(u1.meeting.id)?.notesStale, undefined)
+
+			// Bundle export/import & externalKey collision handling across Macs
+			const exported = vault.exportMeetingBundle(u1.meeting.id)
+			assert.ok(exported?.externalContextSections?.length)
+			if (!exported) throw new Error('expected exported bundle')
+
+			// Importing another remote meeting with different ID colliding on cal:sync-101 where local is active -> remote loses externalKey
+			const remoteBundle = {
+				...exported,
+				meeting: {
+					...exported.meeting,
+					id: 'mtg-remote-dup',
+					status: 'pre' as const,
+					durationSec: 0,
+					metadata: { remoteTag: 'kept', oversize: 'm'.repeat(MAX_METADATA_BYTES - 60) },
+				},
+				turns: [],
+			}
+			const appliedRemoteLoser = vault.applyRemoteMeetingBundle(remoteBundle, 2, 'sha-remote')
+			assert.equal(appliedRemoteLoser.externalKey, undefined)
+			assert.equal(appliedRemoteLoser.metadata?.remoteTag, 'kept')
+			assert.equal(appliedRemoteLoser.metadata?.conflictExternalKey, undefined)
+			assert.equal(vault.findMeetingByExternalKey('cal:sync-101')?.id, u1.meeting.id)
+
+			// Local idle pre meeting loses to active remote meeting with same externalKey
+			const localIdle = vault.upsertMeetingByExternalKey({
+				externalKey: 'cal:sync-202',
+				title: 'Idle Local',
+			})
+			const remoteWinner = {
+				...exported,
+				meeting: {
+					...exported.meeting,
+					id: 'mtg-remote-winner',
+					externalKey: 'cal:sync-202',
+					status: 'completed' as const,
+					durationSec: 120,
+					metadata: { winner: true },
+				},
+			}
+			const appliedWinner = vault.applyRemoteMeetingBundle(remoteWinner, 3, 'sha-win')
+			assert.equal(appliedWinner.externalKey, 'cal:sync-202')
+			const demotedLocal = vault.getMeeting(localIdle.meeting.id)
+			assert.equal(demotedLocal?.externalKey, undefined)
+			assert.equal(demotedLocal?.metadata?.conflictExternalKey, 'cal:sync-202')
+
+			// Oversized metadata rejected on upsert
+			assert.throws(
+				() =>
+					vault.upsertMeetingByExternalKey({
+						externalKey: 'cal:too-big',
+						metadata: { blob: 'x'.repeat(MAX_METADATA_BYTES) },
+					}),
+				OpenPlatformPayloadTooLargeError,
+			)
+		} finally {
+			vault.close()
 		}
 	})
 })

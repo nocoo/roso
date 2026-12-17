@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type {
+	MeetingAttendee,
 	PluginRunRecord,
 	PostMeetingNotes,
 	TranscriptTurn,
@@ -7,7 +8,7 @@ import type {
 	WorkspaceDocument,
 } from '../shared/types.ts'
 
-export const VAULT_SCHEMA_VERSION = 7
+export const VAULT_SCHEMA_VERSION = 8
 
 export function extractWorkspaceTextLines(ws: Partial<WorkspaceDocument> | undefined): string[] {
 	if (!ws) return []
@@ -104,6 +105,11 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 			translation_json TEXT NOT NULL,
 			source_device_id TEXT NOT NULL DEFAULT '',
 			source_device_name TEXT NOT NULL DEFAULT '',
+			scheduled_start_at TEXT,
+			scheduled_end_at TEXT,
+			external_key TEXT,
+			attendees_json TEXT NOT NULL DEFAULT '[]',
+			metadata_json TEXT NOT NULL DEFAULT '{}',
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		);
@@ -117,6 +123,12 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 			ON meetings (scene, created_at DESC);
 		CREATE INDEX IF NOT EXISTS idx_meetings_parent
 			ON meetings (parent_meeting_id);
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_meetings_external_key
+			ON meetings (external_key)
+			WHERE external_key IS NOT NULL;
+		CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
+			ON meetings (scheduled_start_at ASC)
+			WHERE status = 'pre' AND scheduled_start_at IS NOT NULL;
 
 		CREATE TABLE IF NOT EXISTS meeting_documents (
 			meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
@@ -337,6 +349,50 @@ export function ensureMeetingsSourceDeviceColumns(db: DatabaseSync): void {
 	}
 	if (!cols.has('source_device_name')) {
 		db.exec("ALTER TABLE meetings ADD COLUMN source_device_name TEXT NOT NULL DEFAULT ''")
+	}
+}
+
+export function ensureV8OpenPlatformColumnsAndIndexes(db: DatabaseSync): void {
+	const cols = new Set(
+		(db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>).map((c) => c.name),
+	)
+	if (!cols.has('scheduled_start_at')) {
+		db.exec('ALTER TABLE meetings ADD COLUMN scheduled_start_at TEXT')
+	}
+	if (!cols.has('scheduled_end_at')) {
+		db.exec('ALTER TABLE meetings ADD COLUMN scheduled_end_at TEXT')
+	}
+	if (!cols.has('external_key')) {
+		db.exec('ALTER TABLE meetings ADD COLUMN external_key TEXT')
+	}
+	if (!cols.has('attendees_json')) {
+		db.exec("ALTER TABLE meetings ADD COLUMN attendees_json TEXT NOT NULL DEFAULT '[]'")
+	}
+	if (!cols.has('metadata_json')) {
+		db.exec("ALTER TABLE meetings ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'")
+	}
+	db.exec(`
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_meetings_external_key
+			ON meetings (external_key)
+			WHERE external_key IS NOT NULL;
+	`)
+	if (cols.has('status')) {
+		db.exec(`
+			CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
+				ON meetings (scheduled_start_at ASC)
+				WHERE status = 'pre' AND scheduled_start_at IS NOT NULL;
+		`)
+	}
+}
+
+function migrateToV8OpenPlatform(db: DatabaseSync): void {
+	db.exec('BEGIN IMMEDIATE')
+	try {
+		ensureV8OpenPlatformColumnsAndIndexes(db)
+		db.exec('COMMIT')
+	} catch (err) {
+		db.exec('ROLLBACK')
+		throw err
 	}
 }
 
@@ -624,11 +680,15 @@ function migrateV1ToV2(db: DatabaseSync): void {
 	}
 }
 
-export function rebuildMeetingFtsRow(db: DatabaseSync, meetingId: string): void {
+export function rebuildMeetingFtsRow(
+	db: DatabaseSync,
+	meetingId: string,
+	extraBodyLines: readonly string[] = [],
+): void {
 	const row = db
 		.prepare(
 			`SELECT m.rowid AS row_id, m.title, m.scene, m.description, m.agenda, m.snippet,
-				m.overview, m.decisions_json, d.workspace_json, d.notes_json
+				m.overview, m.decisions_json, m.attendees_json, d.workspace_json, d.notes_json
 			 FROM meetings m
 			 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
 			 WHERE m.id = ?`,
@@ -648,6 +708,7 @@ export function rebuildMeetingFtsRow(db: DatabaseSync, meetingId: string): void 
 		.all(meetingId) as Array<{ quote: string; note: string }>
 
 	const decisions = safeParseJson<string[]>(row.decisions_json, [])
+	const attendees = safeParseJson<MeetingAttendee[]>(row.attendees_json, [])
 	const workspace = safeParseJson<Partial<WorkspaceDocument> | undefined>(
 		row.workspace_json,
 		undefined,
@@ -661,6 +722,8 @@ export function rebuildMeetingFtsRow(db: DatabaseSync, meetingId: string): void 
 		asStr(row.snippet),
 		asStr(row.overview),
 		...decisions,
+		...attendees.map((a) => [a.name, a.role ?? '', a.email ?? ''].filter(Boolean).join(' ')),
+		...extraBodyLines,
 		...extractWorkspaceTextLines(workspace),
 		...extractNotesTextLines(notes),
 		...turnRows.map((t) =>
@@ -760,6 +823,7 @@ export function initializeVaultDatabase(db: DatabaseSync): void {
 	if (version >= VAULT_SCHEMA_VERSION) {
 		createVaultSchemaV2(db)
 		ensureMeetingsSourceDeviceColumns(db)
+		ensureV8OpenPlatformColumnsAndIndexes(db)
 		return
 	}
 	if (version >= 2 && version < VAULT_SCHEMA_VERSION) {
@@ -767,6 +831,7 @@ export function initializeVaultDatabase(db: DatabaseSync): void {
 		createVaultUsageTables(db)
 		createVaultAiTables(db)
 		ensureMeetingsSourceDeviceColumns(db)
+		migrateToV8OpenPlatform(db)
 		if (version < 7) {
 			migrateToV7Indexes(db)
 		}

@@ -266,6 +266,7 @@ export function serializeContextToMarkdown(options: {
 	seriesName?: string
 	tagNames?: readonly string[]
 	annotations: readonly UserAnnotation[]
+	externalTail?: string
 }): string {
 	const lines: string[] = [
 		`# 会前上下文：${options.title}`,
@@ -290,7 +291,30 @@ export function serializeContextToMarkdown(options: {
 			)
 		}
 	}
-	return `${lines.join('\n').trimEnd()}\n`
+	const base = `${lines.join('\n').trimEnd()}\n`
+	const tail = options.externalTail?.trim()
+	return tail ? `${base}\n${tail}\n` : base
+}
+
+export function isPostMeetingNotesPopulated(
+	notes:
+		| {
+				overview?: string
+				decisions?: readonly unknown[]
+				actions?: readonly unknown[]
+				risks?: readonly unknown[]
+				chapters?: readonly unknown[]
+		  }
+		| undefined,
+): boolean {
+	if (!notes) return false
+	return Boolean(
+		(notes.overview && notes.overview.trim().length > 0) ||
+			(notes.decisions && notes.decisions.length > 0) ||
+			(notes.actions && notes.actions.length > 0) ||
+			(notes.risks && notes.risks.length > 0) ||
+			(notes.chapters && notes.chapters.length > 0),
+	)
 }
 
 export function parseGlossaryMarkdown(markdown: string): string[] {

@@ -1141,6 +1141,52 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			await engineA.syncNow()
 			assert.equal(vaultA.getVaultAiThread(threadA.id), null)
 			assert.ok(eventsA.some((e) => e.type === 'vault_ai_thread_deleted'))
+
+			// Open-platform 5 fields + externalContextSections + key-level metadata conflict merge across Macs
+			const calMtgA = vaultA.upsertMeetingByExternalKey({
+				externalKey: 'cal:cross-mac-1',
+				title: 'Cross Mac Sync',
+				scheduledStartAt: '2026-12-18T10:00:00Z',
+				attendees: [{ name: 'Alice' }],
+				metadata: { sharedKey: 'from-a', onlyA: 'keep-a' },
+			})
+			vaultA.updateMeetingOpenMeta(calMtgA.meeting.id, {
+				context: { mode: 'upsert_section', sectionId: 'sec-a', content: 'Context from Mac A' },
+			})
+			await engineA.syncNow()
+			await engineB.syncNow()
+			const calOnB = vaultB.findMeetingByExternalKey('cal:cross-mac-1')
+			assert.equal(calOnB?.scheduledStartAt, '2026-12-18T10:00:00.000Z')
+			assert.equal(calOnB?.attendees?.[0]?.name, 'Alice')
+			assert.equal(calOnB?.metadata?.onlyA, 'keep-a')
+			assert.match(
+				vaultB.readMeetingMarkdown(calMtgA.meeting.id, 'context.md')?.content ?? '',
+				/Context from Mac A/,
+			)
+
+			// Concurrent metadata & external section edits merge without dropping either Mac's keys/sections
+			vaultA.updateMeetingOpenMeta(calMtgA.meeting.id, {
+				metadata: { fromA2: 'vA' },
+				context: { mode: 'upsert_section', sectionId: 'sec-a2', content: 'Note A2' },
+			})
+			vaultB.updateMeetingOpenMeta(calMtgA.meeting.id, {
+				metadata: { fromB2: 'vB' },
+				context: { mode: 'upsert_section', sectionId: 'sec-b2', content: 'Note B2' },
+			})
+			const wsB = vaultB.getMeeting(calMtgA.meeting.id)?.workspace
+			if (!wsB) throw new Error('expected workspace on B')
+			vaultB.saveWorkspace(calMtgA.meeting.id, { ...wsB, revision: wsB.revision + 5 })
+
+			await engineA.syncNow()
+			await engineB.syncNow()
+			await engineA.syncNow()
+
+			const mergedCrossA = vaultA.getMeetingSummary(calMtgA.meeting.id)
+			assert.equal(mergedCrossA?.metadata?.fromA2, 'vA')
+			assert.equal(mergedCrossA?.metadata?.fromB2, 'vB')
+			const mergedCtxA = vaultA.readMeetingMarkdown(calMtgA.meeting.id, 'context.md')?.content ?? ''
+			assert.match(mergedCtxA, /Note A2/)
+			assert.match(mergedCtxA, /Note B2/)
 		} finally {
 			engineA.close()
 			engineB.close()

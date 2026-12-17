@@ -292,8 +292,39 @@ export interface RosoProgressState {
 	turnsSinceConsolidation: number
 	charsSinceConsolidation: number
 	annotationsSinceConsolidation: number
+	notesStale?: boolean
 	lastRunAt?: string
 	lastConsolidatedAt?: string
+}
+
+export interface MeetingAttendee {
+	name: string
+	role?: string
+	email?: string
+}
+
+export interface ExternalContextSection {
+	id: string
+	title?: string
+	content: string
+	updatedAt: string
+}
+
+export interface MeetingLifecycleFlags {
+	starting: boolean
+	finalizing: boolean
+	notesReady: boolean
+	editableForPreSync: boolean
+}
+
+export interface AggregatedActionItem {
+	meetingId: string
+	meetingTitle: string
+	seriesId?: string
+	seriesName?: string
+	meetingUpdatedAt: string
+	action: ActionItem
+	source: 'notes' | 'workspace' | 'both'
 }
 
 export interface MeetingSummary {
@@ -319,6 +350,12 @@ export interface MeetingSummary {
 	translation: TranslationSettings
 	sourceDeviceId?: string
 	sourceDeviceName?: string
+	scheduledStartAt?: string
+	scheduledEndAt?: string
+	externalKey?: string
+	attendees?: MeetingAttendee[]
+	metadata?: Record<string, unknown>
+	lifecycle?: MeetingLifecycleFlags
 	syncStatus?: MeetingSyncStatus
 	syncVersion?: number
 	syncedAt?: string

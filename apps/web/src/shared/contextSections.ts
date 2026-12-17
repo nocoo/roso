@@ -1,0 +1,599 @@
+import type { ExternalContextSection, MeetingAttendee } from './types.ts'
+
+export const MAX_METADATA_BYTES = 65_536
+export const MAX_CONTEXT_WRITE_BYTES = 32_768
+export const MAX_CONTEXT_TOTAL_BYTES = 131_072
+export const MAX_ATTENDEES = 200
+export const MAX_GLOSSARY_ADD_BATCH = 100
+export const MAX_MCP_RESOURCE_BYTES = 262_144
+export const SECTION_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+
+const RESERVED_MARKER_RE = /(?:<!--\s*\/?\s*roso:(?:section|external-sections)\b|-->)/
+
+export class OpenPlatformError extends Error {
+	readonly statusCode: number
+	readonly code: string
+
+	constructor(statusCode: number, code: string, message: string) {
+		super(message)
+		this.name = new.target.name
+		this.statusCode = statusCode
+		this.code = code
+	}
+}
+
+export class OpenPlatformValidationError extends OpenPlatformError {
+	constructor(code: string, message: string) {
+		super(400, code, message)
+	}
+}
+
+export class OpenPlatformNotFoundError extends OpenPlatformError {
+	constructor(code: string, message: string) {
+		super(404, code, message)
+	}
+}
+
+export class OpenPlatformConflictError extends OpenPlatformError {
+	constructor(code: string, message: string) {
+		super(409, code, message)
+	}
+}
+
+export class OpenPlatformPayloadTooLargeError extends OpenPlatformError {
+	constructor(code: string, message: string) {
+		super(413, code, message)
+	}
+}
+
+export function normalizeUtcIso(raw: string, fieldName = 'timestamp'): string {
+	const trimmed = raw.trim()
+	if (!trimmed) {
+		throw new OpenPlatformValidationError('INVALID_TIMESTAMP', `${fieldName} cannot be empty`)
+	}
+	const date = new Date(trimmed)
+	if (Number.isNaN(date.getTime())) {
+		throw new OpenPlatformValidationError(
+			'INVALID_TIMESTAMP',
+			`${fieldName} must be a valid ISO 8601 timestamp`,
+		)
+	}
+	return date.toISOString()
+}
+
+export function validateScheduledRange(
+	startRaw?: string,
+	endRaw?: string,
+): { scheduledStartAt?: string; scheduledEndAt?: string } {
+	const scheduledStartAt =
+		startRaw !== undefined ? normalizeUtcIso(startRaw, 'scheduledStartAt') : undefined
+	const scheduledEndAt =
+		endRaw !== undefined ? normalizeUtcIso(endRaw, 'scheduledEndAt') : undefined
+	if (scheduledStartAt && scheduledEndAt && scheduledEndAt < scheduledStartAt) {
+		throw new OpenPlatformValidationError(
+			'INVALID_SCHEDULE_RANGE',
+			'scheduledEndAt cannot be earlier than scheduledStartAt',
+		)
+	}
+	return { scheduledStartAt, scheduledEndAt }
+}
+
+export function normalizeExternalKey(raw: string): string {
+	const trimmed = raw.trim()
+	if (!trimmed || trimmed.length > 256 || /[\r\n]/.test(trimmed)) {
+		throw new OpenPlatformValidationError(
+			'INVALID_EXTERNAL_KEY',
+			'externalKey must be a non-empty single-line string up to 256 characters',
+		)
+	}
+	return trimmed
+}
+
+export function normalizeAttendees(raw: unknown): MeetingAttendee[] {
+	if (!Array.isArray(raw)) {
+		throw new OpenPlatformValidationError('INVALID_ATTENDEES', 'attendees must be an array')
+	}
+	if (raw.length > MAX_ATTENDEES) {
+		throw new OpenPlatformPayloadTooLargeError(
+			'ATTENDEES_TOO_MANY',
+			`attendees cannot exceed ${MAX_ATTENDEES} entries`,
+		)
+	}
+	const result: MeetingAttendee[] = []
+	for (const entry of raw) {
+		if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+			throw new OpenPlatformValidationError('INVALID_ATTENDEES', 'attendee must be an object')
+		}
+		const rec = entry as Record<string, unknown>
+		const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+		if (!name || name.length > 120) {
+			throw new OpenPlatformValidationError(
+				'INVALID_ATTENDEES',
+				'attendee.name must be 1..120 characters',
+			)
+		}
+		const attendee: MeetingAttendee = { name }
+		if (rec.role !== undefined) {
+			if (typeof rec.role !== 'string' || rec.role.trim().length > 256) {
+				throw new OpenPlatformValidationError(
+					'INVALID_ATTENDEES',
+					'attendee.role must be <= 256 characters',
+				)
+			}
+			const cleanRole = rec.role.trim()
+			if (cleanRole) attendee.role = cleanRole
+		}
+		if (rec.email !== undefined) {
+			if (typeof rec.email !== 'string' || rec.email.trim().length > 256) {
+				throw new OpenPlatformValidationError(
+					'INVALID_ATTENDEES',
+					'attendee.email must be <= 256 characters',
+				)
+			}
+			const cleanEmail = rec.email.trim()
+			if (cleanEmail) attendee.email = cleanEmail
+		}
+		result.push(attendee)
+	}
+	return result
+}
+
+function stableSortValue(value: unknown): unknown {
+	if (Array.isArray(value)) {
+		return value.map(stableSortValue)
+	}
+	if (value && typeof value === 'object') {
+		const rec = value as Record<string, unknown>
+		const out: Record<string, unknown> = {}
+		for (const key of Object.keys(rec).sort()) {
+			const v = rec[key]
+			if (v !== undefined) {
+				out[key] = stableSortValue(v)
+			}
+		}
+		return out
+	}
+	return value
+}
+
+export function canonicalJsonEqual(a: unknown, b: unknown): boolean {
+	return JSON.stringify(stableSortValue(a)) === JSON.stringify(stableSortValue(b))
+}
+
+export function assertPlainMetadataRecord(raw: unknown): Record<string, unknown> {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+		throw new OpenPlatformValidationError('INVALID_METADATA', 'metadata must be a JSON object')
+	}
+	return raw as Record<string, unknown>
+}
+
+export function shallowMergeMetadata(
+	existing: Record<string, unknown> | undefined,
+	patch: Record<string, unknown> | undefined,
+	maxBytes = MAX_METADATA_BYTES,
+): { merged: Record<string, unknown>; changed: boolean; byteLength: number } {
+	const base = existing ? { ...existing } : {}
+	if (!patch) {
+		const serialized = JSON.stringify(base)
+		const byteLength = Buffer.byteLength(serialized, 'utf8')
+		if (byteLength > maxBytes) {
+			throw new OpenPlatformPayloadTooLargeError(
+				'METADATA_TOO_LARGE',
+				`metadata exceeds ${maxBytes} bytes limit`,
+			)
+		}
+		return { merged: base, changed: false, byteLength }
+	}
+	assertPlainMetadataRecord(patch)
+	const next: Record<string, unknown> = { ...base }
+	for (const [key, val] of Object.entries(patch)) {
+		if (val === undefined) continue
+		if (val === null) {
+			delete next[key]
+		} else {
+			next[key] = val
+		}
+	}
+	const serialized = JSON.stringify(next)
+	const byteLength = Buffer.byteLength(serialized, 'utf8')
+	if (byteLength > maxBytes) {
+		throw new OpenPlatformPayloadTooLargeError(
+			'METADATA_TOO_LARGE',
+			`metadata exceeds ${maxBytes} bytes limit (got ${byteLength})`,
+		)
+	}
+	return {
+		merged: next,
+		changed: !canonicalJsonEqual(base, next),
+		byteLength,
+	}
+}
+
+export type ParsedExternalSections =
+	| { status: 'empty'; sections: []; rawTail: '' }
+	| { status: 'ok'; sections: ExternalContextSection[]; rawTail: string }
+	| { status: 'corrupted'; sections: []; rawTail: string; reason: string }
+
+function unescapeAttr(value: string): string {
+	return value.replaceAll('&quot;', '"').replaceAll('&amp;', '&')
+}
+
+function escapeAttr(value: string): string {
+	return value.replaceAll('&', '&amp;').replaceAll('"', '&quot;')
+}
+
+function isFenceLine(trimmed: string): string | null {
+	const m = trimmed.match(/^(```+|~~~+)/)
+	return m?.[1]?.[0] ?? null
+}
+
+const ZONE_START_RE = /^<!--\s*roso:external-sections\s*-->$/
+const ZONE_END_RE = /^<!--\s*\/roso:external-sections\s*-->$/
+const SECTION_START_RE =
+	/^<!--\s*roso:section\s+id="([^"]+)"(?:\s+title="([^"]*)")?(?:\s+updatedAt="([^"]*)")?\s*-->$/
+const SECTION_END_RE = /^<!--\s*\/roso:section\s*-->$/
+const ANY_ROSO_MARKER_RE = /^<!--\s*\/?\s*roso:(?:section|external-sections)\b/
+
+export function parseExternalContextSections(markdown: string): ParsedExternalSections {
+	if (!markdown) return { status: 'empty', sections: [], rawTail: '' }
+	const lines = markdown.split(/\r?\n/)
+	let activeFence: string | null = null
+	let firstMarkerLine = -1
+	let inZone = false
+	let zoneStartCount = 0
+	let zoneEndCount = 0
+	let currentSection: {
+		id: string
+		title?: string
+		updatedAt: string
+		bodyLines: string[]
+	} | null = null
+	const seenIds = new Set<string>()
+	const sections: ExternalContextSection[] = []
+
+	const fail = (lineIdx: number, reason: string): ParsedExternalSections => {
+		const start = firstMarkerLine >= 0 ? firstMarkerLine : lineIdx
+		return {
+			status: 'corrupted',
+			sections: [],
+			rawTail: `${lines.slice(start).join('\n').trimEnd()}\n`,
+			reason,
+		}
+	}
+
+	for (let i = 0; i < lines.length; i += 1) {
+		const line = lines[i] ?? ''
+		const trimmed = line.trim()
+		const fenceChar = isFenceLine(trimmed)
+		if (fenceChar) {
+			if (activeFence === null) activeFence = fenceChar
+			else if (activeFence === fenceChar) activeFence = null
+			if (currentSection) currentSection.bodyLines.push(line)
+			continue
+		}
+		if (activeFence !== null) {
+			if (currentSection) currentSection.bodyLines.push(line)
+			continue
+		}
+
+		if (ZONE_START_RE.test(trimmed)) {
+			if (firstMarkerLine < 0) firstMarkerLine = i
+			if (inZone || zoneStartCount > 0) {
+				return fail(i, 'Duplicate or nested external-sections zone marker')
+			}
+			inZone = true
+			zoneStartCount += 1
+			continue
+		}
+
+		if (ZONE_END_RE.test(trimmed)) {
+			if (firstMarkerLine < 0) firstMarkerLine = i
+			if (!inZone) {
+				return fail(i, 'Unexpected closing external-sections marker outside zone')
+			}
+			if (currentSection) {
+				return fail(i, `Unclosed section '${currentSection.id}' before closing zone`)
+			}
+			inZone = false
+			zoneEndCount += 1
+			continue
+		}
+
+		if (SECTION_START_RE.test(trimmed)) {
+			if (firstMarkerLine < 0) firstMarkerLine = i
+			if (!inZone) {
+				return fail(i, 'Section marker found outside external-sections zone')
+			}
+			if (currentSection) {
+				return fail(i, `Nested section marker inside '${currentSection.id}'`)
+			}
+			const match = trimmed.match(SECTION_START_RE)
+			const id = match?.[1] ?? ''
+			if (!SECTION_ID_RE.test(id)) {
+				return fail(i, `Invalid section id '${id}'`)
+			}
+			if (seenIds.has(id)) {
+				return fail(i, `Duplicate section id '${id}'`)
+			}
+			seenIds.add(id)
+			currentSection = {
+				id,
+				...(match?.[2] ? { title: unescapeAttr(match[2]) } : {}),
+				updatedAt: match?.[3] ? unescapeAttr(match[3]) : '',
+				bodyLines: [],
+			}
+			continue
+		}
+
+		if (SECTION_END_RE.test(trimmed)) {
+			if (firstMarkerLine < 0) firstMarkerLine = i
+			if (!inZone || !currentSection) {
+				return fail(i, 'Unexpected closing section marker')
+			}
+			let content = currentSection.bodyLines.join('\n').trim()
+			if (currentSection.title) {
+				const headingPrefix = `### ${currentSection.title}`
+				if (content === headingPrefix) {
+					content = ''
+				} else if (content.startsWith(`${headingPrefix}\n`)) {
+					content = content.slice(headingPrefix.length + 1).trim()
+				}
+			}
+			sections.push({
+				id: currentSection.id,
+				...(currentSection.title ? { title: currentSection.title } : {}),
+				content,
+				updatedAt: currentSection.updatedAt,
+			})
+			currentSection = null
+			continue
+		}
+
+		if (ANY_ROSO_MARKER_RE.test(trimmed)) {
+			if (firstMarkerLine < 0) firstMarkerLine = i
+			return fail(i, `Malformed roso marker line: ${trimmed}`)
+		}
+
+		if (currentSection) {
+			currentSection.bodyLines.push(line)
+		} else if (inZone && trimmed.length > 0) {
+			return fail(i, 'Unexpected stray text inside external-sections zone outside section markers')
+		} else if (zoneEndCount > 0 && trimmed.length > 0) {
+			return fail(i, 'Unexpected trailing content after closing external-sections marker')
+		}
+	}
+
+	if (inZone || currentSection || zoneStartCount !== zoneEndCount) {
+		return fail(Math.max(0, firstMarkerLine), 'Unclosed external-sections zone or section marker')
+	}
+
+	if (zoneStartCount === 0) {
+		return { status: 'empty', sections: [], rawTail: '' }
+	}
+
+	return {
+		status: 'ok',
+		sections,
+		rawTail: serializeExternalContextTail(sections),
+	}
+}
+
+export function serializeExternalContextTail(sections: readonly ExternalContextSection[]): string {
+	if (sections.length === 0) return ''
+	const lines: string[] = ['<!-- roso:external-sections -->']
+	for (const sec of sections) {
+		const attrs = [`id="${sec.id}"`]
+		if (sec.title) attrs.push(`title="${escapeAttr(sec.title)}"`)
+		if (sec.updatedAt) attrs.push(`updatedAt="${escapeAttr(sec.updatedAt)}"`)
+		lines.push(`<!-- roso:section ${attrs.join(' ')} -->`)
+		if (sec.title) {
+			lines.push(`### ${sec.title}`)
+			if (sec.content.trim()) {
+				lines.push('', sec.content.trim())
+			}
+		} else if (sec.content.trim()) {
+			lines.push(sec.content.trim())
+		}
+		lines.push('<!-- /roso:section -->')
+	}
+	lines.push('<!-- /roso:external-sections -->')
+	return `${lines.join('\n')}\n`
+}
+
+export function extractExternalSectionsPlainText(
+	sections: readonly ExternalContextSection[],
+): string[] {
+	const lines: string[] = []
+	for (const sec of sections) {
+		if (sec.title) lines.push(sec.title)
+		if (sec.content.trim()) lines.push(sec.content.trim())
+	}
+	return lines
+}
+
+function validateSectionText(content: string, title?: string): { content: string; title?: string } {
+	const cleanContent = content.trim()
+	if (!cleanContent) {
+		throw new OpenPlatformValidationError('INVALID_CONTEXT', 'context.content cannot be empty')
+	}
+	if (RESERVED_MARKER_RE.test(cleanContent)) {
+		throw new OpenPlatformValidationError(
+			'INVALID_CONTEXT',
+			'context.content cannot contain reserved roso marker syntax or HTML comment closings',
+		)
+	}
+	let cleanTitle: string | undefined
+	if (title !== undefined) {
+		const trimmedTitle = title.trim()
+		if (trimmedTitle) {
+			if (
+				trimmedTitle.length > 160 ||
+				/[\r\n]/.test(trimmedTitle) ||
+				RESERVED_MARKER_RE.test(trimmedTitle)
+			) {
+				throw new OpenPlatformValidationError(
+					'INVALID_CONTEXT',
+					'context.title must be a single line <= 160 chars without reserved markers',
+				)
+			}
+			cleanTitle = trimmedTitle
+		}
+	}
+	const writeBytes =
+		Buffer.byteLength(cleanContent, 'utf8') +
+		(cleanTitle ? Buffer.byteLength(cleanTitle, 'utf8') : 0)
+	if (writeBytes > MAX_CONTEXT_WRITE_BYTES) {
+		throw new OpenPlatformPayloadTooLargeError(
+			'CONTEXT_WRITE_TOO_LARGE',
+			`context write exceeds ${MAX_CONTEXT_WRITE_BYTES} bytes limit`,
+		)
+	}
+	return { content: cleanContent, ...(cleanTitle ? { title: cleanTitle } : {}) }
+}
+
+export interface ContextUpdateInput {
+	content: string
+	mode?: 'upsert_section' | 'append' | 'replace'
+	sectionId?: string
+	title?: string
+}
+
+export function applyExternalContextUpdate(
+	existingMarkdown: string,
+	input: ContextUpdateInput,
+	nowIso = new Date().toISOString(),
+): { sections: ExternalContextSection[]; rawTail: string; changed: boolean } {
+	const parsed = parseExternalContextSections(existingMarkdown)
+	if (parsed.status === 'corrupted') {
+		throw new OpenPlatformConflictError(
+			'CORRUPTED_EXTERNAL_SECTIONS',
+			`Cannot update external sections: ${parsed.reason}`,
+		)
+	}
+
+	const mode = input.mode ?? 'upsert_section'
+	const { content, title } = validateSectionText(input.content, input.title)
+	const existing = [...parsed.sections]
+	let nextSections: ExternalContextSection[]
+
+	if (mode === 'upsert_section') {
+		const sectionId = input.sectionId?.trim() ?? ''
+		if (!SECTION_ID_RE.test(sectionId)) {
+			throw new OpenPlatformValidationError(
+				'INVALID_SECTION_ID',
+				'upsert_section requires sectionId matching ^[a-z0-9][a-z0-9_-]{0,63}$',
+			)
+		}
+		const prevIdx = existing.findIndex((s) => s.id === sectionId)
+		const prev = prevIdx >= 0 ? existing[prevIdx] : undefined
+		if (prev && prev.content === content && (prev.title ?? undefined) === title) {
+			return {
+				sections: existing,
+				rawTail: serializeExternalContextTail(existing),
+				changed: false,
+			}
+		}
+		const entry: ExternalContextSection = {
+			id: sectionId,
+			...(title ? { title } : {}),
+			content,
+			updatedAt: nowIso,
+		}
+		if (prevIdx >= 0) {
+			existing[prevIdx] = entry
+		} else {
+			existing.push(entry)
+		}
+		nextSections = existing
+	} else if (mode === 'append') {
+		const baseId = input.sectionId?.trim()
+		if (baseId !== undefined && baseId !== '' && !SECTION_ID_RE.test(baseId)) {
+			throw new OpenPlatformValidationError(
+				'INVALID_SECTION_ID',
+				'sectionId must match ^[a-z0-9][a-z0-9_-]{0,63}$',
+			)
+		}
+		const candidate = baseId || `note-${Date.now().toString(36)}`
+		let finalId = candidate.slice(0, 64)
+		let suffix = 2
+		const used = new Set(existing.map((s) => s.id))
+		while (used.has(finalId)) {
+			const tail = `-${suffix}`
+			finalId = `${candidate.slice(0, 64 - tail.length)}${tail}`
+			suffix += 1
+		}
+		nextSections = [
+			...existing,
+			{
+				id: finalId,
+				...(title ? { title } : {}),
+				content,
+				updatedAt: nowIso,
+			},
+		]
+	} else {
+		const replaceId = input.sectionId?.trim() || 'external'
+		if (!SECTION_ID_RE.test(replaceId)) {
+			throw new OpenPlatformValidationError(
+				'INVALID_SECTION_ID',
+				'sectionId must match ^[a-z0-9][a-z0-9_-]{0,63}$',
+			)
+		}
+		const nextEntry: ExternalContextSection = {
+			id: replaceId,
+			...(title ? { title } : {}),
+			content,
+			updatedAt: nowIso,
+		}
+		if (
+			existing.length === 1 &&
+			existing[0]?.id === nextEntry.id &&
+			existing[0]?.content === nextEntry.content &&
+			(existing[0]?.title ?? undefined) === nextEntry.title
+		) {
+			return {
+				sections: existing,
+				rawTail: serializeExternalContextTail(existing),
+				changed: false,
+			}
+		}
+		nextSections = [nextEntry]
+	}
+
+	const rawTail = serializeExternalContextTail(nextSections)
+	const totalBytes = Buffer.byteLength(rawTail, 'utf8')
+	if (totalBytes > MAX_CONTEXT_TOTAL_BYTES) {
+		throw new OpenPlatformPayloadTooLargeError(
+			'CONTEXT_TOTAL_TOO_LARGE',
+			`external context sections exceed ${MAX_CONTEXT_TOTAL_BYTES} bytes limit`,
+		)
+	}
+	return { sections: nextSections, rawTail, changed: true }
+}
+
+export function mergeExternalContextSections(
+	primary: readonly ExternalContextSection[],
+	secondary: readonly ExternalContextSection[],
+): ExternalContextSection[] {
+	const byId = new Map<string, ExternalContextSection>()
+	for (const item of secondary) {
+		if (!SECTION_ID_RE.test(item.id)) continue
+		byId.set(item.id, item)
+	}
+	for (const item of primary) {
+		if (!SECTION_ID_RE.test(item.id)) continue
+		const prev = byId.get(item.id)
+		if (!prev || item.updatedAt >= prev.updatedAt) {
+			byId.set(item.id, item)
+		}
+	}
+	const merged = [...byId.values()]
+	const rendered = serializeExternalContextTail(merged)
+	if (Buffer.byteLength(rendered, 'utf8') > MAX_CONTEXT_TOTAL_BYTES) {
+		throw new OpenPlatformPayloadTooLargeError(
+			'CONTEXT_TOTAL_TOO_LARGE',
+			`merged external context sections exceed ${MAX_CONTEXT_TOTAL_BYTES} bytes limit`,
+		)
+	}
+	return merged
+}
