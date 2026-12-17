@@ -1581,6 +1581,34 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			assert.equal(actNoop.changed, false)
 			assert.equal(actNoop.meeting.workspace.revision, revAfterChange)
 
+			// Rewritten notes text sharing the same sequential action ID updates only the authoritative store
+			const rewrittenMtg = vault.createMeeting({ title: 'Rewritten Notes Action' })
+			vault.updateMeetingStatus(rewrittenMtg.id, { status: 'completed' })
+			vault.saveWorkspace(rewrittenMtg.id, {
+				meetingId: rewrittenMtg.id,
+				revision: 2,
+				executiveSummary: {
+					overview: 'Live',
+					decisions: [],
+					actions: [{ id: 'act-1', text: 'Rough live action', done: false }],
+				},
+				entities: [],
+				timelineNodes: [],
+			})
+			vault.saveNotes(rewrittenMtg.id, {
+				overview: 'Final',
+				decisions: [],
+				actions: [{ id: 'act-1', text: 'Polished final action', done: false }],
+				risks: [],
+				chapters: [],
+			})
+			const rewrittenRes = vault.setActionItemStatus(rewrittenMtg.id, 'act-1', true)
+			assert.equal(rewrittenRes.changed, true)
+			assert.equal(rewrittenRes.notesUpdated, true)
+			assert.equal(rewrittenRes.workspaceUpdated, false)
+			assert.equal(rewrittenRes.meeting.notes.actions[0]?.done, true)
+			assert.equal(rewrittenRes.meeting.workspace.executiveSummary.actions[0]?.done, false)
+
 			// notesStale persistence across saveRosoProgress & saveNotes
 			vault.updateMeetingStatus(u1.meeting.id, { status: 'live' }, { setNotesStale: true })
 			assert.equal(vault.getRosoProgress(u1.meeting.id)?.notesStale, true)

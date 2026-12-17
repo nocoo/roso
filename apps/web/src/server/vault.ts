@@ -2995,7 +2995,7 @@ export class WorkspaceVault {
 	setActionItemStatus(meetingId: string, actionId: string, done: boolean): SetActionStatusResult {
 		const row = this.db
 			.prepare(
-				`SELECT m.title, m.dir_name, m.overview, m.decisions_json, d.workspace_json, d.notes_json
+				`SELECT m.title, m.status, m.dir_name, m.overview, m.decisions_json, d.workspace_json, d.notes_json, d.roso_progress_json
 				 FROM meetings m
 				 JOIN meeting_documents d ON d.meeting_id = m.id
 				 WHERE m.id = ?`,
@@ -3003,11 +3003,13 @@ export class WorkspaceVault {
 			.get(meetingId) as
 			| {
 					title: string
+					status: MeetingStatus
 					dir_name: string
 					overview: string
 					decisions_json: string
 					workspace_json: string
 					notes_json: string
+					roso_progress_json: string | null
 			  }
 			| undefined
 		if (!row) {
@@ -3028,15 +3030,27 @@ export class WorkspaceVault {
 
 		const wsText = wsMatches[0]?.text.trim().toLowerCase()
 		const notesText = notesMatches[0]?.text.trim().toLowerCase()
+		let updateWorkspace = wsMatches.length > 0
+		let updateNotes = notesMatches.length > 0
 		if (wsText !== undefined && notesText !== undefined && wsText !== notesText) {
-			throw new OpenPlatformConflictError(
-				'ACTION_SEMANTIC_CONFLICT',
-				`Action item '${actionId}' has mismatched text between workspace and notes`,
-			)
+			// Notes synthesis / regeneration often rewrites action phrasing under the same sequential ID.
+			// Update only the authoritative source (matching listAggregatedActions) instead of failing.
+			let notesStale = false
+			if (row.roso_progress_json) {
+				try {
+					const parsed = JSON.parse(row.roso_progress_json) as RosoProgressState
+					notesStale = Boolean(parsed.notesStale)
+				} catch {
+					notesStale = false
+				}
+			}
+			const notesAuthoritative = row.status === 'completed' && !notesStale
+			updateNotes = notesAuthoritative
+			updateWorkspace = !notesAuthoritative
 		}
 
-		const wsNeedsUpdate = wsMatches.some((a) => a.done !== done)
-		const notesNeedsUpdate = notesMatches.some((a) => a.done !== done)
+		const wsNeedsUpdate = updateWorkspace && wsMatches.some((a) => a.done !== done)
+		const notesNeedsUpdate = updateNotes && notesMatches.some((a) => a.done !== done)
 
 		if (!wsNeedsUpdate && !notesNeedsUpdate) {
 			return {
