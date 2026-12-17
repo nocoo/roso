@@ -261,7 +261,7 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 
 		// One-click start enters live recording view
 		await upNext.getByRole('button', { name: '开始录制' }).click()
-		await expect(page.getByRole('button', { name: '结束并生成终版纪要' })).toBeVisible({
+		await expect(page.getByRole('button', { name: '结束', exact: true })).toBeVisible({
 			timeout: 15_000,
 		})
 	})
