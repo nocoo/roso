@@ -1,5 +1,6 @@
 import { existsSync, statSync } from 'node:fs'
 import WebSocket from 'ws'
+import { OpenPlatformConflictError, OpenPlatformNotFoundError } from '../shared/contextSections.ts'
 import {
 	appendLiveTranslateTranscript,
 	clampLiveTranslateVolume,
@@ -27,6 +28,7 @@ import type {
 	MeetingDetail,
 	MeetingLifecycleFlags,
 	MeetingLiveTranslateState,
+	MeetingStatus,
 	MeetingSummary,
 	PostMeetingNotes,
 	ReasoningEffort,
@@ -1554,6 +1556,7 @@ export class MeetingOrchestrator {
 	private readonly discarded = new Set<string>()
 	private readonly writeLocks = new Map<string, Promise<void>>()
 	private readonly finalizeFailed = new Set<string>()
+	private readonly regenerating = new Set<string>()
 	private telemetrySeq = 0
 
 	private runWithWriteLock<T>(meetingId: string, fn: () => Promise<T> | T): Promise<T> {
@@ -1581,6 +1584,23 @@ export class MeetingOrchestrator {
 		return [...merged]
 	}
 
+	isMeetingNotesReady(
+		meetingId: string,
+		status: MeetingStatus,
+		notes: PostMeetingNotes | undefined,
+		rosoProgress?: RosoProgressState,
+	): boolean {
+		return (
+			status === 'completed' &&
+			!this.sessions.has(meetingId) &&
+			!this.finalizing.has(meetingId) &&
+			!this.regenerating.has(meetingId) &&
+			!this.finalizeFailed.has(meetingId) &&
+			!rosoProgress?.notesStale &&
+			isPostMeetingNotesPopulated(notes)
+		)
+	}
+
 	getMeetingLifecycle(
 		meetingId: string,
 		preloaded?: {
@@ -1593,21 +1613,15 @@ export class MeetingOrchestrator {
 		if (!summary) return null
 		let notes = preloaded?.notes
 		let rosoProgress = preloaded?.rosoProgress
-		if (!notes && !preloaded) {
+		if (notes === undefined) {
 			const doc = this.vault.getMeetingDocumentsByIds([meetingId]).get(meetingId)
 			notes = doc?.notes
-			rosoProgress = doc?.rosoProgress
+			rosoProgress = rosoProgress ?? doc?.rosoProgress
 		}
 		const hasSession = this.sessions.has(meetingId)
 		const starting = hasSession && summary.status === 'pre'
-		const finalizing = this.finalizing.has(meetingId)
-		const notesReady =
-			summary.status === 'completed' &&
-			!hasSession &&
-			!finalizing &&
-			!this.finalizeFailed.has(meetingId) &&
-			!rosoProgress?.notesStale &&
-			isPostMeetingNotesPopulated(notes)
+		const finalizing = this.finalizing.has(meetingId) || this.regenerating.has(meetingId)
+		const notesReady = this.isMeetingNotesReady(meetingId, summary.status, notes, rosoProgress)
 		const editableForPreSync = summary.status === 'pre' && !hasSession && !finalizing
 		return {
 			starting,
@@ -2246,6 +2260,12 @@ export class MeetingOrchestrator {
 	async startMeeting(meetingId: string): Promise<MeetingDetail> {
 		const detail = this.vault.getMeeting(meetingId)
 		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
+		if (this.regenerating.has(meetingId)) {
+			throw new OpenPlatformConflictError(
+				'NOTES_REGENERATION_IN_PROGRESS',
+				'Cannot start recording while post-meeting notes are regenerating',
+			)
+		}
 		this.discarded.delete(meetingId)
 		const existing = this.sessions.get(meetingId)
 		if (existing) {
@@ -3522,7 +3542,7 @@ export class MeetingOrchestrator {
 					: job.settings.targetLang === 'en'
 						? 'English'
 						: 'Japanese'
-			const glossary = this.vault.getGlossary()
+			const glossary = this.buildMeetingHotwords(this.vault.getMeetingSummary(meetingId))
 			const glossaryHint =
 				glossary.length > 0
 					? ` Keep these domain terms accurate: ${glossary.slice(0, 40).join(', ')}.`
@@ -4066,11 +4086,16 @@ export class MeetingOrchestrator {
 				await this.runWithWriteLock(meetingId, async () => {
 					const afterWs = this.vault.getMeeting(meetingId)
 					if (!afterWs || isAborted()) return
-					const { notes, suggestedTitle, suggestedTagIds } =
+					const { notes, suggestedTitle, suggestedTagIds, synthesized } =
 						await this.synthesizePostMeetingNotes(afterWs)
 					if (isAborted()) return
-					this.vault.saveNotes(meetingId, notes, { clearNotesStale: true })
-					this.finalizeFailed.delete(meetingId)
+					if (synthesized) {
+						this.vault.saveNotes(meetingId, notes, { clearNotesStale: true })
+						this.finalizeFailed.delete(meetingId)
+					} else {
+						this.vault.saveNotes(meetingId, notes, { setNotesStale: true })
+						this.finalizeFailed.add(meetingId)
+					}
 					this.emit({ type: 'notes_updated', meetingId, notes })
 
 					if (suggestedTitle) {
@@ -4336,36 +4361,58 @@ export class MeetingOrchestrator {
 	}
 
 	private reconcileSynthesizedActions(
-		candidates: readonly ActionItem[],
+		candidates: ReadonlyArray<{ id?: string; text: string; owner?: string; done: boolean }>,
 		existingNotesActions: readonly ActionItem[],
 		existingWorkspaceActions: readonly ActionItem[],
+		preferWorkspacePrior = false,
 	): ActionItem[] {
 		const priorById = new Map<string, ActionItem>()
 		const priorByNorm = new Map<string, ActionItem>()
 		const normKey = (text: string, owner?: string) =>
 			`${text.trim().toLowerCase()}::${(owner ?? '').trim().toLowerCase()}`
-		for (const item of [...existingNotesActions, ...existingWorkspaceActions]) {
+		const priorSources = preferWorkspacePrior
+			? [...existingWorkspaceActions, ...existingNotesActions]
+			: [...existingNotesActions, ...existingWorkspaceActions]
+		for (const item of priorSources) {
 			if (!item.id) continue
 			if (!priorById.has(item.id)) priorById.set(item.id, item)
 			const k = normKey(item.text, item.owner)
 			if (!priorByNorm.has(k)) priorByNorm.set(k, item)
 		}
 		const usedIds = new Set<string>()
-		let seq = 1
-		return candidates.map((item) => {
+		const provisional = candidates.map((item) => {
 			const k = normKey(item.text, item.owner)
 			const prior = (item.id ? priorById.get(item.id) : undefined) ?? priorByNorm.get(k)
-			let id = prior?.id || item.id
-			while (!id || usedIds.has(id)) {
-				id = `act-${seq}`
-				seq += 1
+			let chosenId = prior?.id || item.id
+			if (chosenId && !usedIds.has(chosenId)) {
+				usedIds.add(chosenId)
+			} else {
+				chosenId = undefined
 			}
-			usedIds.add(id)
 			return {
-				id,
+				id: chosenId,
 				text: item.text,
 				...(item.owner ? { owner: item.owner } : {}),
-				done: prior ? prior.done || item.done : item.done,
+				done: prior ? prior.done : item.done,
+			}
+		})
+		let seq = 1
+		return provisional.map((item) => {
+			if (item.id) {
+				return { ...item, id: item.id }
+			}
+			let nextId = `act-${seq}`
+			while (usedIds.has(nextId) || priorById.has(nextId)) {
+				seq += 1
+				nextId = `act-${seq}`
+			}
+			seq += 1
+			usedIds.add(nextId)
+			return {
+				id: nextId,
+				text: item.text,
+				...(item.owner ? { owner: item.owner } : {}),
+				done: item.done,
 			}
 		})
 	}
@@ -4373,7 +4420,12 @@ export class MeetingOrchestrator {
 	private async synthesizePostMeetingNotes(
 		detail: MeetingDetail,
 		focus?: string,
-	): Promise<{ notes: PostMeetingNotes; suggestedTitle?: string; suggestedTagIds: string[] }> {
+	): Promise<{
+		notes: PostMeetingNotes
+		suggestedTitle?: string
+		suggestedTagIds: string[]
+		synthesized: boolean
+	}> {
 		const availableTags = this.vault.listTags()
 		const fallbackChapters: MeetingChapter[] =
 			detail.workspace.timelineNodes.length > 0
@@ -4398,7 +4450,7 @@ export class MeetingOrchestrator {
 		}
 
 		if (detail.turns.length === 0 && detail.workspace.timelineNodes.length === 0) {
-			return { notes: fallback, suggestedTagIds: [] }
+			return { notes: fallback, suggestedTagIds: [], synthesized: true }
 		}
 
 		const telemetryId = this.emitTelemetry({
@@ -4463,7 +4515,7 @@ export class MeetingOrchestrator {
 					outputChars: raw.length,
 					latencyMs,
 				})
-				return { notes: fallback, suggestedTagIds: [] }
+				return { notes: fallback, suggestedTagIds: [], synthesized: false }
 			}
 			this.emitTelemetry({
 				id: telemetryId,
@@ -4511,22 +4563,24 @@ export class MeetingOrchestrator {
 				}
 			}
 
-			const rawActions: ActionItem[] = Array.isArray(parsed.actions)
-				? parsed.actions
-						.filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
-						.map((a, idx) => ({
-							id: typeof a.id === 'string' && a.id ? a.id : `act-${idx + 1}`,
-							text: String(a.text ?? '').trim(),
-							owner: typeof a.owner === 'string' ? a.owner : undefined,
-							done: Boolean(a.done),
-						}))
-						.filter((a) => Boolean(a.text))
-				: fallback.actions
+			const rawActions: Array<{ id?: string; text: string; owner?: string; done: boolean }> =
+				Array.isArray(parsed.actions)
+					? parsed.actions
+							.filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+							.map((a) => ({
+								...(typeof a.id === 'string' && a.id.trim() ? { id: a.id.trim() } : {}),
+								text: String(a.text ?? '').trim(),
+								owner: typeof a.owner === 'string' ? a.owner : undefined,
+								done: Boolean(a.done),
+							}))
+							.filter((a) => Boolean(a.text))
+					: fallback.actions
 
 			const actions = this.reconcileSynthesizedActions(
 				rawActions.length > 0 ? rawActions : fallback.actions,
 				detail.notes.actions,
 				detail.workspace.executiveSummary.actions,
+				Boolean(detail.rosoProgress?.notesStale),
 			)
 
 			const chapters: MeetingChapter[] = Array.isArray(parsed.chapters)
@@ -4542,6 +4596,7 @@ export class MeetingOrchestrator {
 			return {
 				suggestedTitle,
 				suggestedTagIds,
+				synthesized: true,
 				notes: {
 					overview:
 						typeof parsed.overview === 'string' && parsed.overview.trim()
@@ -4583,7 +4638,7 @@ export class MeetingOrchestrator {
 				inputChars: notesSystemPrompt.length + userPrompt.length,
 				latencyMs,
 			})
-			return { notes: fallback, suggestedTagIds: [] }
+			return { notes: fallback, suggestedTagIds: [], synthesized: false }
 		}
 	}
 
@@ -5581,14 +5636,48 @@ export class MeetingOrchestrator {
 	async regeneratePostMeetingNotes(meetingId: string, focus?: string): Promise<MeetingDetail> {
 		return this.runWithWriteLock(meetingId, async () => {
 			const detail = this.vault.getMeeting(meetingId)
-			if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
-			const { notes } = await this.synthesizePostMeetingNotes(detail, focus)
-			this.vault.saveNotes(meetingId, notes, { clearNotesStale: true })
-			this.finalizeFailed.delete(meetingId)
-			const updated = this.vault.getMeeting(meetingId)
-			if (!updated) throw new Error(`Meeting not found after regenerate: ${meetingId}`)
-			this.emit({ type: 'notes_updated', meetingId, notes: updated.notes })
-			return updated
+			if (!detail) {
+				throw new OpenPlatformNotFoundError('MEETING_NOT_FOUND', `Meeting not found: ${meetingId}`)
+			}
+			if (
+				detail.status !== 'completed' ||
+				this.sessions.has(meetingId) ||
+				this.finalizing.has(meetingId)
+			) {
+				throw new OpenPlatformConflictError(
+					'MEETING_NOT_COMPLETED',
+					'Post-meeting notes can only be regenerated for settled completed meetings',
+				)
+			}
+			this.regenerating.add(meetingId)
+			try {
+				const { notes, synthesized } = await this.synthesizePostMeetingNotes(detail, focus)
+				const latest = this.vault.getMeeting(meetingId)
+				if (
+					latest?.status !== 'completed' ||
+					this.discarded.has(meetingId) ||
+					this.sessions.has(meetingId) ||
+					this.finalizing.has(meetingId)
+				) {
+					throw new OpenPlatformConflictError(
+						'MEETING_STATE_CHANGED',
+						'Meeting state changed during notes regeneration',
+					)
+				}
+				if (synthesized) {
+					this.vault.saveNotes(meetingId, notes, { clearNotesStale: true })
+					this.finalizeFailed.delete(meetingId)
+				} else {
+					this.vault.saveNotes(meetingId, notes, { setNotesStale: true })
+					this.finalizeFailed.add(meetingId)
+				}
+				const updated = this.vault.getMeeting(meetingId)
+				if (!updated) throw new Error(`Meeting not found after regenerate: ${meetingId}`)
+				this.emit({ type: 'notes_updated', meetingId, notes: updated.notes })
+				return updated
+			} finally {
+				this.regenerating.delete(meetingId)
+			}
 		})
 	}
 
@@ -6052,7 +6141,9 @@ export class MeetingOrchestrator {
 			return
 		}
 
-		const glossary = lt.useGlossary ? this.vault.getGlossary() : []
+		const glossary = lt.useGlossary
+			? this.buildMeetingHotwords(this.vault.getMeetingSummary(session.meetingId))
+			: []
 		const lang = getLiveTranslateLanguage(lt.targetLanguage)
 		const telemetryId = this.emitTelemetry({
 			kind: 'live_translate',
@@ -6389,6 +6480,10 @@ export class MeetingOrchestrator {
 			this.discarded.add(meetingId)
 		}
 		this.finalizing.clear()
+		for (const meetingId of this.regenerating) {
+			this.discarded.add(meetingId)
+		}
+		this.regenerating.clear()
 		for (const [, session] of this.sessions) {
 			this.clearPeriodicTimer(session)
 			this.clearIdleTimer(session)

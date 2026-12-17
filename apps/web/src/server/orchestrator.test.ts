@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { WebSocketServer } from 'ws'
+import { OpenPlatformConflictError, OpenPlatformNotFoundError } from '../shared/contextSections.ts'
 import type { LiveWsEvent, TranscriptTurn, WorkspaceDocument } from '../shared/types.ts'
 import type { AtdTickEvent, DiarizationEvent } from './audioIntel.ts'
 import type { LiveTranslateStreamCallbacks, LiveTranslateStreamSession } from './liveTranslate.ts'
@@ -3718,6 +3719,177 @@ describe('MeetingOrchestrator', () => {
 
 			// Manual regenerate clears notesStale again
 			await orch.regeneratePostMeetingNotes(mtg.id)
+			assert.equal(orch.getMeetingLifecycle(mtg.id)?.notesReady, true)
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('preserves notesStale on LLM fallback, blocks regenerate while live/recording, reconciles exact done, and injects attendee hotwords into translation', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-guards-'))
+		const vault = new WorkspaceVault(dir)
+		const seenTranslatePrompts: string[] = []
+		const seenLiveTranslateGlossaries: string[][] = []
+		let llmMode: 'throw' | 'bad-json' | 'reconcile' | 'gated' = 'throw'
+		let releaseRegenGate!: () => void
+		let enterRegenGate!: () => void
+		const regenGateStarted = new Promise<void>((resolve) => {
+			enterRegenGate = resolve
+		})
+		const regenGateWait = new Promise<void>((resolve) => {
+			releaseRegenGate = resolve
+		})
+
+		const mainLlm: LlmProvider = {
+			id: 'main-mock',
+			modelName: 'main-mock',
+			async generateText() {
+				if (llmMode === 'throw') throw new Error('Simulated LLM outage')
+				if (llmMode === 'bad-json') return 'not valid json output'
+				if (llmMode === 'gated') {
+					enterRegenGate()
+					await regenGateWait
+				}
+				return JSON.stringify({
+					overview: 'Clean final synthesis',
+					decisions: ['Approved'],
+					actions: [
+						{ text: 'Brand new unindexed task', done: true },
+						{ text: 'Reopened task', owner: 'Alice Chen', done: true },
+					],
+					risks: [],
+					chapters: [{ at: 0, label: 'Summary' }],
+				})
+			},
+			async generateWithTools() {
+				return { text: '', toolCalls: [] }
+			},
+		}
+
+		const translateLlm: LlmProvider = {
+			id: 'trans-mock',
+			modelName: 'trans-mock',
+			async generateText(opts) {
+				seenTranslatePrompts.push(opts.systemPrompt)
+				return 'Translated output'
+			},
+			async generateWithTools() {
+				return { text: '', toolCalls: [] }
+			},
+		}
+
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => new MockSttProvider(),
+			getLlmProvider: () => mainLlm,
+			getTranslationLlmProvider: () => translateLlm,
+			createLiveTranslateSession: (opts): LiveTranslateStreamSession => {
+				seenLiveTranslateGlossaries.push([...(opts.glossary ?? [])])
+				return {
+					ready: true,
+					sendPcm16: () => {},
+					endAudioStream: () => {},
+					close: () => {},
+				}
+			},
+		})
+
+		try {
+			const mtg = vault.createMeeting({
+				title: 'Guard Checks',
+				attendees: [{ name: 'Alice Chen' }, { name: 'Bob Wu' }],
+			})
+			vault.saveWorkspace(mtg.id, {
+				meetingId: mtg.id,
+				revision: 2,
+				executiveSummary: {
+					overview: 'Live ws',
+					decisions: [],
+					actions: [
+						{ id: 'stable-false', text: 'Reopened task', owner: 'Alice Chen', done: false },
+						{ id: 'act-1', text: 'Already numbered', owner: 'Bob Wu', done: true },
+					],
+				},
+				entities: [],
+				timelineNodes: [],
+			})
+
+			// Regenerate rejected before completion
+			await assert.rejects(
+				() => orch.regeneratePostMeetingNotes('missing-id'),
+				OpenPlatformNotFoundError,
+			)
+			await assert.rejects(() => orch.regeneratePostMeetingNotes(mtg.id), OpenPlatformConflictError)
+
+			await orch.startMeeting(mtg.id)
+			// Rejected while active live session exists
+			await assert.rejects(() => orch.regeneratePostMeetingNotes(mtg.id), OpenPlatformConflictError)
+
+			// Text translation and live translation both receive attendee hotwords
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-tr-1',
+				at: '00:01',
+				track: 'remote',
+				speaker: 'Alice Chen',
+				text: 'Please review the Alice Chen proposal today.',
+				startMs: 0,
+				endMs: 1200,
+				final: true,
+			})
+			orch.setTranslation(mtg.id, { enabled: true, targetLang: 'en', scope: 'all' })
+			orch.updateMeetingLiveTranslate(mtg.id, { enabled: true })
+			await new Promise((r) => setTimeout(r, 40))
+			assert.ok(seenTranslatePrompts.some((p) => p.includes('Alice Chen')))
+			assert.ok(seenLiveTranslateGlossaries.some((g) => g.includes('Alice Chen')))
+
+			// End with LLM throwing -> fallback notes MUST keep notesStale=true & notesReady=false even across restart
+			llmMode = 'throw'
+			await orch.endMeeting(mtg.id, { asyncFinalize: false })
+			assert.equal(vault.getRosoProgress(mtg.id)?.notesStale, true)
+			assert.equal(orch.getMeetingLifecycle(mtg.id)?.notesReady, false)
+
+			const secondOrch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => new MockSttProvider(),
+				getLlmProvider: () => mainLlm,
+			})
+			assert.equal(secondOrch.getMeetingLifecycle(mtg.id)?.notesReady, false)
+			await secondOrch.closeAll()
+
+			// Regenerate returning invalid JSON still keeps notesStale=true & notesReady=false
+			llmMode = 'bad-json'
+			await orch.regeneratePostMeetingNotes(mtg.id)
+			assert.equal(vault.getRosoProgress(mtg.id)?.notesStale, true)
+			assert.equal(orch.getMeetingLifecycle(mtg.id)?.notesReady, false)
+
+			// Valid synthesis reconciles reordered ID-less actions without flipping reopened done=false to true
+			llmMode = 'reconcile'
+			const regenerated = await orch.regeneratePostMeetingNotes(mtg.id)
+			assert.equal(orch.getMeetingLifecycle(mtg.id)?.notesReady, true)
+			const reopened = regenerated.notes.actions.find((a) => a.text === 'Reopened task')
+			assert.equal(reopened?.id, 'stable-false')
+			assert.equal(reopened?.done, false)
+			const freshAction = regenerated.notes.actions.find(
+				(a) => a.text === 'Brand new unindexed task',
+			)
+			assert.ok(freshAction?.id)
+			assert.notEqual(freshAction?.id, 'act-1')
+
+			// getMeetingLifecycle returns identical notesReady even when preloaded omits notes
+			const summaryOnly = vault.getMeetingSummary(mtg.id)
+			assert.ok(summaryOnly)
+			assert.equal(orch.getMeetingLifecycle(mtg.id, { summary: summaryOnly })?.notesReady, true)
+
+			// startMeeting is blocked while regeneratePostMeetingNotes is running
+			llmMode = 'gated'
+			const regenPromise = orch.regeneratePostMeetingNotes(mtg.id)
+			await regenGateStarted
+			assert.equal(orch.getMeetingLifecycle(mtg.id)?.finalizing, true)
+			await assert.rejects(() => orch.startMeeting(mtg.id), OpenPlatformConflictError)
+			releaseRegenGate()
+			await regenPromise
 			assert.equal(orch.getMeetingLifecycle(mtg.id)?.notesReady, true)
 		} finally {
 			await orch.closeAll()

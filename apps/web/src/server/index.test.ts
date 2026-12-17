@@ -269,12 +269,33 @@ describe('Daemon HTTP & WS contract', () => {
 		}
 		assert.match(tempMeeting.title, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} 会议$/)
 		await fetch(`${baseUrl}/api/meetings/${tempMeeting.id}/start`, { method: 'POST' })
-		const earlyRename = await fetch(`${baseUrl}/api/meetings/${tempMeeting.id}`, {
+		const liveRegenRes = await fetch(`${baseUrl}/api/meetings/${tempMeeting.id}/regenerate-notes`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({}),
+		})
+		assert.equal(liveRegenRes.status, 409)
+		const livePatchRes = await fetch(`${baseUrl}/api/meetings/${tempMeeting.id}`, {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ title: '不允许中途手改' }),
+			body: JSON.stringify({
+				title: '记录中更新标题',
+				mode: 'dual',
+				scheduledStartAt: '2026-12-18T12:00:00Z',
+				attendees: [{ name: 'Late Attendee' }],
+			}),
 		})
-		assert.equal(earlyRename.status, 400)
+		assert.equal(livePatchRes.status, 200)
+		const livePatchBody = (await livePatchRes.json()) as {
+			skippedFields: string[]
+			meeting: { title: string }
+		}
+		assert.equal(livePatchBody.meeting.title, '记录中更新标题')
+		assert.deepEqual([...livePatchBody.skippedFields].sort(), [
+			'attendees',
+			'mode',
+			'scheduledStartAt',
+		])
 		const discardRes = await fetch(`${baseUrl}/api/meetings/${tempMeeting.id}/discard`, {
 			method: 'POST',
 		})
@@ -1409,17 +1430,115 @@ describe('Daemon HTTP & WS contract', () => {
 		assert.match(((await mdRes.json()) as { content: string }).content, /Brief/)
 		assert.equal((await fetch(`${baseUrl}/api/meetings/missing/markdown/context.md`)).status, 404)
 
-		// Seed notes action, test GET /api/actions & idempotent PATCH /api/meetings/:id/actions/:actionId
-		daemon.vault.saveNotes(u1Body.meeting.id, {
-			overview: 'Summary',
-			decisions: [],
-			actions: [{ id: 'act-http-1', text: 'Ship SDK', owner: 'Alice', done: false }],
-			risks: [],
-			chapters: [],
+		// Seed populated completed notes and check projected GET still reports notesReady: true (#13)
+		daemon.vault.updateMeetingStatus(u1Body.meeting.id, { status: 'completed' })
+		daemon.vault.saveNotes(
+			u1Body.meeting.id,
+			{
+				overview: 'Summary',
+				decisions: [],
+				actions: [{ id: 'act-http-1', text: 'Ship SDK', owner: 'Alice', done: false }],
+				risks: [],
+				chapters: [],
+			},
+			{ clearNotesStale: true },
+		)
+		const projMetaOnly = await fetch(`${baseUrl}/api/meetings/${u1Body.meeting.id}?include=meta`)
+		assert.equal(projMetaOnly.status, 200)
+		const projMetaJson = (await projMetaOnly.json()) as {
+			meeting: { lifecycle?: { notesReady: boolean } }
+		}
+		assert.equal(projMetaJson.meeting.lifecycle?.notesReady, true)
+
+		// GET /api/actions prefers fresh workspace over stale notes (#11)
+		const staleWs = daemon.vault.getMeeting(u1Body.meeting.id)?.workspace
+		assert.ok(staleWs)
+		daemon.vault.updateMeetingStatus(
+			u1Body.meeting.id,
+			{ status: 'completed' },
+			{ setNotesStale: true },
+		)
+		daemon.vault.saveWorkspace(u1Body.meeting.id, {
+			...staleWs,
+			revision: staleWs.revision + 1,
+			executiveSummary: {
+				...staleWs.executiveSummary,
+				actions: [{ id: 'act-http-1', text: 'Ship SDK (fresh)', owner: 'Alice', done: true }],
+			},
+		})
+		const actionsStaleOpen = await fetch(`${baseUrl}/api/actions?status=open&owner=alice`)
+		assert.equal(
+			(
+				(await actionsStaleOpen.json()) as { actions: Array<{ action: { id: string } }> }
+			).actions.some((a) => a.action.id === 'act-http-1'),
+			false,
+		)
+		const actionsStaleDone = await fetch(`${baseUrl}/api/actions?status=done&owner=alice`)
+		assert.equal(
+			(
+				(await actionsStaleDone.json()) as { actions: Array<{ action: { text: string } }> }
+			).actions.some((a) => a.action.text === 'Ship SDK (fresh)'),
+			true,
+		)
+		// Restore clear notesStale to verify clean completed actions & PATCH action idempotency
+		daemon.vault.saveNotes(
+			u1Body.meeting.id,
+			{
+				overview: 'Summary',
+				decisions: [],
+				actions: [{ id: 'act-http-1', text: 'Ship SDK', owner: 'Alice', done: false }],
+				risks: [],
+				chapters: [],
+			},
+			{ clearNotesStale: true },
+		)
+		daemon.vault.saveWorkspace(u1Body.meeting.id, {
+			...staleWs,
+			revision: staleWs.revision + 2,
+			executiveSummary: {
+				...staleWs.executiveSummary,
+				actions: [{ id: 'act-http-1', text: 'Ship SDK', owner: 'Alice', done: false }],
+			},
 		})
 		const actionsRes = await fetch(`${baseUrl}/api/actions?status=open&owner=alice`)
 		assert.equal(actionsRes.status, 200)
 		assert.equal(((await actionsRes.json()) as { actions: unknown[] }).actions.length >= 1, true)
+
+		// GET /api/meetings?status=pre&sort=scheduled sorts by scheduled_start_at ASC with unscheduled last (#16)
+		await fetch(`${baseUrl}/api/meetings/upsert`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				externalKey: 'cal:sort-later',
+				title: 'Later Scheduled',
+				scheduledStartAt: '2026-12-20T10:00:00Z',
+			}),
+		})
+		await fetch(`${baseUrl}/api/meetings/upsert`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				externalKey: 'cal:sort-sooner',
+				title: 'Sooner Scheduled',
+				scheduledStartAt: '2026-12-19T10:00:00Z',
+			}),
+		})
+		await fetch(`${baseUrl}/api/meetings`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ title: 'Unscheduled Pre' }),
+		})
+		const sortedPreRes = await fetch(`${baseUrl}/api/meetings?status=pre&sort=scheduled&limit=20`)
+		assert.equal(sortedPreRes.status, 200)
+		const sortedPreList = (
+			(await sortedPreRes.json()) as {
+				meetings: Array<{ title: string; scheduledStartAt?: string }>
+			}
+		).meetings
+		const soonerIdx = sortedPreList.findIndex((m) => m.title === 'Sooner Scheduled')
+		const laterIdx = sortedPreList.findIndex((m) => m.title === 'Later Scheduled')
+		const unschedIdx = sortedPreList.findIndex((m) => m.title === 'Unscheduled Pre')
+		assert.ok(soonerIdx >= 0 && laterIdx > soonerIdx && unschedIdx > laterIdx)
 
 		const patchAction1 = await fetch(
 			`${baseUrl}/api/meetings/${u1Body.meeting.id}/actions/act-http-1`,

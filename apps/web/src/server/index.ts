@@ -113,6 +113,7 @@ const CreateMeetingSchema = z.object({
 
 const UpdateMeetingSchema = z.object({
 	title: z.string().trim().min(1).max(200).optional(),
+	mode: z.enum(['dual', 'mic', 'remote']).optional(),
 	seriesId: z.string().max(120).nullable().optional(),
 	tagIds: z.array(z.string().max(120)).optional(),
 	agenda: z.string().max(20_000).optional(),
@@ -1157,6 +1158,13 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				const scheduledFrom = url.searchParams.get('scheduledFrom') ?? undefined
 				const scheduledTo = url.searchParams.get('scheduledTo') ?? undefined
 				const externalKey = url.searchParams.get('externalKey') ?? undefined
+				const rawSort = url.searchParams.get('sort')
+				const sort =
+					rawSort === 'scheduled' || rawSort === 'scheduled_asc'
+						? ('scheduled_asc' as const)
+						: rawSort === 'updated_asc'
+							? ('updated_asc' as const)
+							: undefined
 				const rawLimit = url.searchParams.get('limit')
 				const rawOffset = url.searchParams.get('offset')
 				const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined
@@ -1179,6 +1187,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					scheduledFrom,
 					scheduledTo,
 					externalKey,
+					sort,
 					limit: Number.isFinite(limit) ? limit : undefined,
 					offset: Number.isFinite(offset) ? offset : undefined,
 				})
@@ -1228,6 +1237,8 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					owner,
 					updatedSince,
 					limit: Number.isFinite(limit) ? limit : undefined,
+					isNotesReady: ({ meetingId, status: mStatus, notes, rosoProgress }) =>
+						orchestrator.isMeetingNotesReady(meetingId, mStatus, notes, rosoProgress),
 				})
 				sendJson(res, 200, { actions, total: actions.length })
 				return
