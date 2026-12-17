@@ -822,11 +822,11 @@ export function LiveView({
 							</Badge>
 						) : null}
 					</LayerCard.Header>
-					<LayerCard.Body className="flex min-h-0 flex-1 flex-col">
+					<LayerCard.Body className="flex min-h-0 flex-1 flex-col p-0">
 						<div
 							ref={workspaceScrollRef}
 							onScroll={handleWorkspaceScroll}
-							className="-m-basalt-space-lg min-h-0 flex-1 overflow-y-auto p-basalt-space-lg"
+							className="min-h-0 flex-1 overflow-y-auto p-basalt-card"
 							role="document"
 							onMouseUp={composer.onMouseUp}
 						>
@@ -2158,9 +2158,9 @@ function NotesRail({
 	const { locale, t } = useI18n()
 	return (
 		<>
-			<LayerCard.Body className="flex min-h-0 flex-1 flex-col">
+			<LayerCard.Body className="flex min-h-0 flex-1 flex-col p-0">
 				<div
-					className={`-m-1.5 flex min-h-0 flex-1 flex-col overflow-y-auto p-1.5 ${annotations.length === 0 ? '' : 'gap-basalt-space-md'}`}
+					className={`flex min-h-0 flex-1 flex-col overflow-y-auto p-basalt-card ${annotations.length === 0 ? '' : 'gap-basalt-space-md'}`}
 				>
 					{annotations.length === 0 ? (
 						<>
@@ -2315,10 +2315,10 @@ function CopilotRail({
 
 	return (
 		<>
-			<LayerCard.Body className="flex min-h-0 flex-1 flex-col">
+			<LayerCard.Body className="flex min-h-0 flex-1 flex-col p-0">
 				<div
 					ref={ref}
-					className="-m-1.5 flex min-h-0 flex-1 flex-col gap-basalt-space-md overflow-y-auto p-1.5"
+					className="flex min-h-0 flex-1 flex-col gap-basalt-space-md overflow-y-auto p-basalt-card"
 				>
 					{messages.length === 0 ? (
 						<>

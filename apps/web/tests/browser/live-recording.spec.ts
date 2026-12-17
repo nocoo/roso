@@ -343,6 +343,21 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		expect(turnGeometry.rightClientGap).toBeLessThanOrEqual(1)
 		expect(turnGeometry.paneRightGap).toBeLessThanOrEqual(1)
 
+		// All 3 live panels use flush p-0 LayerCard.Body so scrollports never show top/bottom cutoff gaps
+		const bodyPaddings = await page
+			.locator('[data-testid="live-columns-grid"] > * > [data-slot="card-body"]')
+			.evaluateAll((bodies) =>
+				bodies.map((el) => {
+					const s = getComputedStyle(el)
+					return { top: s.paddingTop, bottom: s.paddingBottom }
+				}),
+			)
+		expect(bodyPaddings).toEqual([
+			{ top: '0px', bottom: '0px' },
+			{ top: '0px', bottom: '0px' },
+			{ top: '0px', bottom: '0px' },
+		])
+
 		const blockRatio = await page
 			.locator('.roso-block')
 			.first()
