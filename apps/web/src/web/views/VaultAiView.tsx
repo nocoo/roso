@@ -695,6 +695,7 @@ export function VaultAiView({
 									variant={scopeExpanded || scopeFiltered ? 'secondary' : 'outline'}
 									icon={<SlidersHorizontal />}
 									data-testid="vault-ai-scope-toggle"
+									title={scopeSummary}
 									className="h-8 shrink-0 whitespace-nowrap"
 									onClick={() => setScopeExpanded((prev) => !prev)}
 								>
@@ -1129,9 +1130,9 @@ export function VaultAiView({
 					</LayerCard.Body>
 
 					{/* Integrated Bottom Composer Dock — native LayerCard.Footer */}
-					<LayerCard.Footer className="flex-col flex-nowrap items-stretch justify-start gap-basalt-space-lg py-basalt-card-sm">
+					<LayerCard.Footer className="flex-nowrap items-end justify-start gap-basalt-space-lg py-basalt-card-sm">
 						<Textarea
-							rows={2}
+							rows={1}
 							autoResize
 							maxRows={5}
 							value={questionDraft}
@@ -1146,55 +1147,29 @@ export function VaultAiView({
 							aria-label={t('向知识库 AI 提问', 'Ask Vault AI')}
 							placeholder={
 								draftMode === 'compare'
-									? t(
-											'输入想跨会议对比的主题、方案或指标…（Enter 发送，Shift+Enter 换行）',
-											'Ask to compare proposals, decisions, or metrics across meetings… (Enter to send)',
-										)
+									? t('输入想对比的主题、方案或指标…', 'Compare proposals, decisions, or metrics…')
 									: draftMode === 'actions'
 										? t(
-												'输入想追踪的负责人、项目待办或决议核查…（Enter 发送）',
-												'Ask to audit open actions, owners, or binding decisions… (Enter to send)',
+												'输入想追踪的负责人、待办或决议…',
+												'Track open actions, owners, or decisions…',
 											)
 										: draftMode === 'timeline'
-											? t(
-													'输入想追溯演进脉络的议题、项目或风险…（Enter 发送）',
-													'Ask to trace how a topic, project, or risk evolved over time… (Enter to send)',
-												)
-											: t(
-													'向跨会议知识库提问，支持多轮追问与原话查证…（Enter 发送，Shift+Enter 换行）',
-													'Ask anything across your meeting vault… (Enter to send, Shift+Enter for newline)',
-												)
+											? t('输入想追溯演进脉络的议题或风险…', 'Trace topic or risk evolution…')
+											: t('向知识库 AI 提问…', 'Ask Vault AI…')
 							}
 							disabled={sending || meetings.length === 0}
-							className="min-h-[3.25rem] w-full resize-none"
+							className="min-h-basalt-control flex-1 resize-none py-basalt-space-md"
 						/>
-						<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
-							<div className="flex flex-wrap items-center gap-basalt-space-md text-basalt-xs text-basalt-muted-foreground">
-								<span>
-									{t(
-										`范围：${scopeSummary}（${scopedMeetings.length} 场）`,
-										`Scope: ${scopeSummary} (${scopedMeetings.length} meetings)`,
-									)}
-								</span>
-								<span aria-hidden="true" className="hidden sm:inline">
-									·
-								</span>
-								<span className="hidden sm:inline">
-									{t('Enter 发送 · Shift+Enter 换行', 'Enter to send · Shift+Enter newline')}
-								</span>
-							</div>
-							<Button
-								size="sm"
-								icon={<Send />}
-								loading={sending}
-								disabled={sending || !questionDraft.trim() || meetings.length === 0}
-								data-testid="vault-ai-send-btn"
-								className="h-8 shrink-0 whitespace-nowrap"
-								onClick={() => void submitQuestion(questionDraft)}
-							>
-								{t('发送', 'Send')}
-							</Button>
-						</div>
+						<Button
+							icon={<Send />}
+							loading={sending}
+							disabled={sending || !questionDraft.trim() || meetings.length === 0}
+							data-testid="vault-ai-send-btn"
+							className="shrink-0 whitespace-nowrap"
+							onClick={() => void submitQuestion(questionDraft)}
+						>
+							{t('发送', 'Send')}
+						</Button>
 					</LayerCard.Footer>
 				</LayerCard>
 			</div>
