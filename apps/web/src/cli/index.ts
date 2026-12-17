@@ -1,5 +1,9 @@
+import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createMcpDaemonClient } from '../mcp/daemonClient.ts'
+import { RosoMcpServer } from '../mcp/server.ts'
+import { runMcpStdioTransport } from '../mcp/stdio.ts'
 
 export interface CliResult {
 	code: number
@@ -21,12 +25,16 @@ export async function runCli(argv: readonly string[], daemonUrl: string): Promis
 				'',
 				'Usage:',
 				'  roso live [--url <daemonUrl>]',
+				'  roso mcp serve [--url <daemonUrl>]',
 				'  roso settings show [--url <daemonUrl>]',
 				'  roso workspace rebuild [--url <daemonUrl>]',
 				'  roso meetings list [--q <query>] [--url <daemonUrl>]',
 				'  roso meetings create <title> [--scene <scene>] [--mode dual|mic]',
+				'  roso meetings upsert --external-key <key> --title <title> [--start <iso>] [--end <iso>] [--series <name>] [--attendees-json <json>] [--agenda-file <path>]',
+				'  roso meetings attach <meetingId> (--text <str> | --file <path>) [--section <id>] [--title <title>]',
 				'  roso meetings show <meetingId>',
 				'  roso meetings start|pause|resume|end <meetingId>',
+				'  roso actions list [--status open|done|all] [--series <id>]',
 				'  roso plugins list',
 				'  roso plugins run <pluginId> <commandId> <meetingId[,meetingId2]>',
 			].join('\n'),
@@ -74,6 +82,68 @@ export async function runCli(argv: readonly string[], daemonUrl: string): Promis
 			if (!res.ok) return { code: 1, stdout: `Daemon error: HTTP ${res.status}` }
 			return { code: 0, stdout: await res.text() }
 		}
+		if (sub === 'upsert') {
+			const externalKey = readFlag(argv, '--external-key')
+			if (!externalKey) {
+				return { code: 1, stdout: 'Missing required --external-key' }
+			}
+			const title = readFlag(argv, '--title')
+			const scheduledStartAt = readFlag(argv, '--start')
+			const scheduledEndAt = readFlag(argv, '--end')
+			const seriesName = readFlag(argv, '--series')
+			const attendeesRaw = readFlag(argv, '--attendees-json')
+			const agendaFile = readFlag(argv, '--agenda-file')
+			let attendees: unknown
+			if (attendeesRaw) {
+				try {
+					attendees = JSON.parse(attendeesRaw)
+				} catch {
+					return { code: 1, stdout: 'Invalid JSON in --attendees-json' }
+				}
+			}
+			const agenda = agendaFile ? readFileSync(agendaFile, 'utf8') : undefined
+			const res = await fetch(`${daemonUrl}/api/meetings/upsert`, {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					externalKey,
+					...(title ? { title } : {}),
+					...(scheduledStartAt ? { scheduledStartAt } : {}),
+					...(scheduledEndAt ? { scheduledEndAt } : {}),
+					...(seriesName ? { seriesName } : {}),
+					...(attendees !== undefined ? { attendees } : {}),
+					...(agenda !== undefined ? { agenda } : {}),
+				}),
+			})
+			if (!res.ok)
+				return { code: 1, stdout: `Daemon error: HTTP ${res.status} ${await res.text()}` }
+			return { code: 0, stdout: await res.text() }
+		}
+		if (sub === 'attach' && arg1) {
+			const inlineText = readFlag(argv, '--text')
+			const filePath = readFlag(argv, '--file')
+			const sectionId = readFlag(argv, '--section')
+			const title = readFlag(argv, '--title')
+			const content = inlineText ?? (filePath ? readFileSync(filePath, 'utf8') : '')
+			if (!content.trim()) {
+				return { code: 1, stdout: 'Provide non-empty --text or --file' }
+			}
+			const res = await fetch(`${daemonUrl}/api/meetings/${encodeURIComponent(arg1)}`, {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					context: {
+						content,
+						mode: sectionId ? 'upsert_section' : 'append',
+						...(sectionId ? { sectionId } : {}),
+						...(title ? { title } : {}),
+					},
+				}),
+			})
+			if (!res.ok)
+				return { code: 1, stdout: `Daemon error: HTTP ${res.status} ${await res.text()}` }
+			return { code: 0, stdout: await res.text() }
+		}
 		if (sub === 'show' && arg1) {
 			const res = await fetch(`${daemonUrl}/api/meetings/${encodeURIComponent(arg1)}`)
 			if (!res.ok) return { code: 1, stdout: `Daemon error: HTTP ${res.status}` }
@@ -86,6 +156,18 @@ export async function runCli(argv: readonly string[], daemonUrl: string): Promis
 			if (!res.ok) return { code: 1, stdout: `Daemon error: HTTP ${res.status}` }
 			return { code: 0, stdout: await res.text() }
 		}
+	}
+
+	if (cmd === 'actions' && sub === 'list') {
+		const status = readFlag(argv, '--status')
+		const seriesId = readFlag(argv, '--series')
+		const params = new URLSearchParams()
+		if (status) params.set('status', status)
+		if (seriesId) params.set('seriesId', seriesId)
+		const qs = params.toString()
+		const res = await fetch(`${daemonUrl}/api/actions${qs ? `?${qs}` : ''}`)
+		if (!res.ok) return { code: 1, stdout: `Daemon error: HTTP ${res.status}` }
+		return { code: 0, stdout: await res.text() }
 	}
 
 	if (cmd === 'plugins') {
@@ -124,8 +206,17 @@ if (isEntrypoint) {
 			? (args[urlIdx + 1] ?? '')
 			: `http://127.0.0.1:${process.env.ROSO_DAEMON_PORT ?? 37068}`
 	const cleanedArgs = args.filter((_, i) => i !== urlIdx && i !== urlIdx + 1)
-	runCli(cleanedArgs, daemonUrl).then((result) => {
-		console.log(result.stdout)
-		process.exit(result.code)
-	})
+	if (cleanedArgs[0] === 'mcp' && cleanedArgs[1] === 'serve') {
+		const client = createMcpDaemonClient(daemonUrl)
+		const server = new RosoMcpServer(client)
+		runMcpStdioTransport({ server }).catch((err) => {
+			console.error(err instanceof Error ? err.message : String(err))
+			process.exit(1)
+		})
+	} else {
+		runCli(cleanedArgs, daemonUrl).then((result) => {
+			console.log(result.stdout)
+			process.exit(result.code)
+		})
+	}
 }

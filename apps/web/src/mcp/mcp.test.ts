@@ -1,0 +1,323 @@
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { afterEach, describe, it } from 'node:test'
+import { createDaemon } from '../server/index.ts'
+import { MockLlmProvider, MockSttProvider } from '../server/providers.ts'
+import { assertLoopbackDaemonUrl, createMcpDaemonClient, isAllowedMcpPath } from './daemonClient.ts'
+import { type JsonRpcResponse, MCP_TOOLS, RosoMcpServer } from './server.ts'
+import { runMcpStdioTransport } from './stdio.ts'
+
+const cleanups: Array<() => Promise<void> | void> = []
+
+afterEach(async () => {
+	while (cleanups.length > 0) {
+		const fn = cleanups.pop()
+		if (fn) await fn()
+	}
+})
+
+describe('Roso MCP Client, Server, and Stdio Transport', () => {
+	it('enforces loopback-only URLs, route allowlist, and blocks HTTP redirects', async () => {
+		assert.equal(assertLoopbackDaemonUrl('http://127.0.0.1:37068/'), 'http://127.0.0.1:37068')
+		assert.equal(assertLoopbackDaemonUrl('http://localhost:37068'), 'http://localhost:37068')
+		assert.equal(assertLoopbackDaemonUrl('http://[::1]:37068'), 'http://[::1]:37068')
+
+		assert.throws(() => assertLoopbackDaemonUrl('not-a-url'))
+		assert.throws(() => assertLoopbackDaemonUrl('ftp://127.0.0.1:37068'))
+		assert.throws(() => assertLoopbackDaemonUrl('http://user:pass@127.0.0.1:37068'))
+		assert.throws(() => assertLoopbackDaemonUrl('https://evil.example.com'))
+
+		assert.equal(isAllowedMcpPath('GET', '/api/meetings?limit=10'), true)
+		assert.equal(isAllowedMcpPath('PUT', '/api/meetings/upsert'), true)
+		assert.equal(isAllowedMcpPath('GET', '/api/meetings/mtg-1'), true)
+		assert.equal(isAllowedMcpPath('PATCH', '/api/meetings/mtg-1'), true)
+		assert.equal(isAllowedMcpPath('GET', '/api/meetings/mtg-1/markdown/context.md'), true)
+		assert.equal(isAllowedMcpPath('PATCH', '/api/meetings/mtg-1/actions/act-1'), true)
+		assert.equal(isAllowedMcpPath('GET', '/api/actions'), true)
+		assert.equal(isAllowedMcpPath('GET', '/api/search?q=hi'), true)
+		assert.equal(isAllowedMcpPath('GET', '/api/glossary'), true)
+		assert.equal(isAllowedMcpPath('POST', '/api/glossary/terms'), true)
+
+		// Blocked routes & traversal
+		assert.equal(isAllowedMcpPath('GET', '/api/settings'), false)
+		assert.equal(isAllowedMcpPath('POST', '/api/sync/login'), false)
+		assert.equal(isAllowedMcpPath('GET', '/api/providers'), false)
+		assert.equal(isAllowedMcpPath('POST', '/api/meetings/mtg-1/start'), false)
+		assert.equal(isAllowedMcpPath('GET', '/api/meetings/upsert'), false)
+		assert.equal(isAllowedMcpPath('GET', '/api/meetings/../settings'), false)
+		assert.equal(isAllowedMcpPath('GET', '/api/meetings/%2e%2e/settings'), false)
+
+		// Redirect server rejected
+		const redirServer = createServer((_req, res) => {
+			res.writeHead(302, { Location: 'https://evil.example.com' })
+			res.end()
+		})
+		redirServer.listen(0, '127.0.0.1')
+		await once(redirServer, 'listening')
+		cleanups.push(() => new Promise<void>((resolve) => redirServer.close(() => resolve())))
+		const addr = redirServer.address()
+		assert.ok(addr && typeof addr !== 'string')
+		const client = createMcpDaemonClient(`http://127.0.0.1:${addr.port}`)
+		await assert.rejects(() => client.request('GET', '/api/settings'), /blocked disallowed/)
+		await assert.rejects(() => client.request('GET', '/api/glossary'), /redirect/i)
+	})
+
+	it('serves all 10 tools and 5 resources end-to-end over stdio JSON-RPC 2.0', async () => {
+		const workspaceDir = mkdtempSync(join(tmpdir(), 'roso-mcp-e2e-'))
+		const daemon = createDaemon({
+			workspaceDir,
+			sttProvider: new MockSttProvider(),
+			llmProvider: new MockLlmProvider(),
+			translationLlmProvider: new MockLlmProvider(),
+			helperHttpUrl: 'http://127.0.0.1:1',
+			helperWsUrl: 'ws://127.0.0.1:1',
+		})
+		daemon.server.listen(0, '127.0.0.1')
+		await once(daemon.server, 'listening')
+		cleanups.push(async () => {
+			await daemon.close()
+			rmSync(workspaceDir, { recursive: true, force: true })
+		})
+
+		const addr = daemon.server.address()
+		assert.ok(addr && typeof addr !== 'string')
+		const client = createMcpDaemonClient(`http://127.0.0.1:${addr.port}`)
+		const server = new RosoMcpServer(client)
+
+		const input = new PassThrough()
+		const output = new PassThrough()
+		const responses: JsonRpcResponse[] = []
+		let outBuf = ''
+		output.on('data', (chunk) => {
+			outBuf += String(chunk)
+			let nl = outBuf.indexOf('\n')
+			while (nl >= 0) {
+				const line = outBuf.slice(0, nl).trim()
+				outBuf = outBuf.slice(nl + 1)
+				if (line) responses.push(JSON.parse(line) as JsonRpcResponse)
+				nl = outBuf.indexOf('\n')
+			}
+		})
+
+		const transportPromise = runMcpStdioTransport({ server, input, output })
+		const sendLine = (obj: unknown) => {
+			input.write(`${JSON.stringify(obj)}\n`)
+		}
+
+		// Raw invalid JSON & invalid request & notification
+		input.write('{bad json\n')
+		sendLine({ jsonrpc: '2.0', id: 'bad-req', method: 123 })
+		sendLine({ jsonrpc: '2.0', method: 'notifications/initialized' })
+		sendLine({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
+		sendLine({ jsonrpc: '2.0', id: 2, method: 'ping' })
+		sendLine({ jsonrpc: '2.0', id: 3, method: 'tools/list' })
+		sendLine({ jsonrpc: '2.0', id: 4, method: 'resources/list' })
+		sendLine({ jsonrpc: '2.0', id: 5, method: 'resources/templates/list' })
+		sendLine({ jsonrpc: '2.0', id: 6, method: 'unknown/method' })
+
+		// Exercise all 10 tools via stdio
+		sendLine({
+			jsonrpc: '2.0',
+			id: 10,
+			method: 'tools/call',
+			params: {
+				name: 'upsert_meeting',
+				arguments: {
+					externalKey: 'cal:mcp-1',
+					title: 'MCP Planning',
+					scheduledStartAt: '2026-12-18T10:00:00Z',
+					scheduledEndAt: '2026-12-18T11:00:00Z',
+					seriesName: 'Core Sync',
+					agenda: 'Review MCP schema',
+					attendees: [{ name: 'Alice', role: 'Lead' }],
+					metadata: { source: 'cron' },
+				},
+			},
+		})
+		sendLine({
+			jsonrpc: '2.0',
+			id: 11,
+			method: 'tools/call',
+			params: {
+				name: 'append_meeting_context',
+				arguments: {
+					externalKey: 'cal:mcp-1',
+					sectionId: 'prep',
+					title: 'Preparation',
+					content: 'Key context for QuartzSearchKey',
+				},
+			},
+		})
+		sendLine({
+			jsonrpc: '2.0',
+			id: 12,
+			method: 'tools/call',
+			params: {
+				name: 'list_upcoming_meetings',
+				arguments: { from: '2026-12-18T00:00:00Z', to: '2026-12-18T23:59:59Z', limit: 10 },
+			},
+		})
+		sendLine({
+			jsonrpc: '2.0',
+			id: 13,
+			method: 'tools/call',
+			params: { name: 'update_glossary', arguments: { action: 'add', terms: ['QuartzTerm'] } },
+		})
+		sendLine({
+			jsonrpc: '2.0',
+			id: 14,
+			method: 'tools/call',
+			params: { name: 'update_glossary', arguments: { action: 'get' } },
+		})
+		sendLine({
+			jsonrpc: '2.0',
+			id: 15,
+			method: 'tools/call',
+			params: { name: 'list_meetings', arguments: { updatedSince: '2026-01-01T00:00:00Z' } },
+		})
+		sendLine({
+			jsonrpc: '2.0',
+			id: 16,
+			method: 'tools/call',
+			params: { name: 'search_meetings', arguments: { query: 'QuartzSearchKey', scope: 'all' } },
+		})
+		sendLine({
+			jsonrpc: '2.0',
+			id: 17,
+			method: 'tools/call',
+			params: { name: 'get_meeting', arguments: { externalKey: 'cal:mcp-1' } },
+		})
+		sendLine({
+			jsonrpc: '2.0',
+			id: 18,
+			method: 'tools/call',
+			params: {
+				name: 'patch_meeting_metadata',
+				arguments: { externalKey: 'cal:mcp-1', patch: { digestSent: true } },
+			},
+		})
+		sendLine({
+			jsonrpc: '2.0',
+			id: 19,
+			method: 'resources/read',
+			params: { uri: 'roso://glossary.md' },
+		})
+		sendLine({
+			jsonrpc: '2.0',
+			id: 20,
+			method: 'resources/read',
+			params: { uri: 'roso://meetings/cal%3Amcp-1/context.md' },
+		})
+		// Validation & error cases
+		sendLine({
+			jsonrpc: '2.0',
+			id: 21,
+			method: 'resources/read',
+			params: { uri: 'roso://unknown' },
+		})
+		sendLine({ jsonrpc: '2.0', id: 22, method: 'tools/call', params: { name: 'no_such_tool' } })
+		sendLine({
+			jsonrpc: '2.0',
+			id: 23,
+			method: 'tools/call',
+			params: { name: 'upsert_meeting', arguments: {} },
+		})
+		sendLine({
+			jsonrpc: '2.0',
+			id: 24,
+			method: 'tools/call',
+			params: {
+				name: 'set_action_status',
+				arguments: { meetingId: 'missing', actionId: 'a1', done: true },
+			},
+		})
+
+		input.end()
+		await transportPromise
+
+		const byId = new Map(responses.map((r) => [r.id, r]))
+		assert.equal(byId.get(null)?.error?.code, -32700)
+		assert.equal(byId.get('bad-req')?.error?.code, -32600)
+		assert.equal((byId.get(3)?.result as { tools: unknown[] })?.tools.length, MCP_TOOLS.length)
+		assert.equal(MCP_TOOLS.length, 10)
+		assert.equal((byId.get(4)?.result as { resources: unknown[] })?.resources.length, 1)
+		assert.equal(
+			(byId.get(5)?.result as { resourceTemplates: unknown[] })?.resourceTemplates.length,
+			4,
+		)
+		assert.equal(byId.get(6)?.error?.code, -32601)
+
+		const parseToolText = (id: number) => {
+			const res = byId.get(id)?.result as { content: Array<{ text: string }>; isError?: boolean }
+			return { ...res, json: JSON.parse(res.content[0]?.text ?? '{}') }
+		}
+
+		const upserted = parseToolText(10)
+		const meetingId = (upserted.json as { meeting: { id: string } }).meeting.id
+		assert.equal((upserted.json as { created: boolean }).created, true)
+		assert.equal(
+			(parseToolText(11).json as { contextSectionsCount: number }).contextSectionsCount,
+			1,
+		)
+		assert.equal((parseToolText(12).json as { meetings: unknown[] }).meetings.length, 1)
+		assert.ok((parseToolText(14).json as { terms: string[] }).terms.includes('QuartzTerm'))
+		assert.equal((parseToolText(16).json as { hits: unknown[] }).hits.length, 1)
+		assert.equal((parseToolText(17).json as { meeting: { id: string } }).meeting.id, meetingId)
+		assert.equal(
+			(parseToolText(18).json as { meeting: { metadata?: { digestSent?: boolean } } }).meeting
+				.metadata?.digestSent,
+			true,
+		)
+
+		// Resource reads
+		const glossRes = byId.get(19)?.result as { contents: Array<{ text: string }> }
+		assert.match(glossRes.contents[0]?.text ?? '', /QuartzTerm/)
+		const ctxRes = byId.get(20)?.result as { contents: Array<{ text: string }> }
+		assert.match(ctxRes.contents[0]?.text ?? '', /QuartzSearchKey/)
+
+		assert.equal(byId.get(21)?.error?.code, -32602)
+		assert.equal(byId.get(22)?.error?.code, -32601)
+		assert.equal(byId.get(23)?.error?.code, -32602)
+		assert.equal((byId.get(24)?.result as { isError?: boolean })?.isError, true)
+
+		// Seed an action & test list_actions + set_action_status via handleRequest directly
+		daemon.vault.saveNotes(meetingId, {
+			overview: 'Notes',
+			decisions: [],
+			actions: [{ id: 'act-mcp-1', text: 'Verify MCP action', done: false }],
+			risks: [],
+			chapters: [],
+		})
+		const listActResp = await server.handleRequest({
+			jsonrpc: '2.0',
+			id: 30,
+			method: 'tools/call',
+			params: { name: 'list_actions', arguments: { status: 'open' } },
+		})
+		const listedActions = JSON.parse(
+			(listActResp?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]
+				?.text ?? '{}',
+		) as { actions: Array<{ meetingId: string; action: { id: string } }> }
+		assert.equal(listedActions.actions[0]?.action.id, 'act-mcp-1')
+
+		const setActResp = await server.handleRequest({
+			jsonrpc: '2.0',
+			id: 31,
+			method: 'tools/call',
+			params: {
+				name: 'set_action_status',
+				arguments: { meetingId, actionId: 'act-mcp-1', done: true },
+			},
+		})
+		const setActJson = JSON.parse(
+			(setActResp?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]
+				?.text ?? '{}',
+		) as { changed: boolean }
+		assert.equal(setActJson.changed, true)
+	})
+})

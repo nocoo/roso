@@ -112,6 +112,58 @@ describe('roso CLI', () => {
 		assert.equal(missingShow.code, 1)
 		assert.match(missingShow.stdout, /Daemon error: HTTP 404/)
 
+		// Milestone 4 CLI automation subset (meetings upsert, attach, actions list)
+		const upsertCli = await runCli(
+			[
+				'meetings',
+				'upsert',
+				'--external-key',
+				'cal:cli-1',
+				'--title',
+				'CLI Scheduled Sync',
+				'--start',
+				'2026-12-18T14:00:00Z',
+				'--series',
+				'CLI Series',
+				'--attendees-json',
+				'[{"name":"Alice"}]',
+			],
+			url,
+		)
+		assert.equal(upsertCli.code, 0)
+		const upsertedId = (JSON.parse(upsertCli.stdout) as { meeting: { id: string } }).meeting.id
+
+		const attachCli = await runCli(
+			[
+				'meetings',
+				'attach',
+				upsertedId,
+				'--section',
+				'cli-notes',
+				'--title',
+				'From CLI',
+				'--text',
+				'Context attached via CLI',
+			],
+			url,
+		)
+		assert.equal(attachCli.code, 0)
+		assert.match(attachCli.stdout, /"contextSectionsCount":1/)
+
+		daemon.vault.saveNotes(upsertedId, {
+			overview: 'CLI summary',
+			decisions: [],
+			actions: [{ id: 'act-cli-1', text: 'Run cron script', done: false }],
+			risks: [],
+			chapters: [],
+		})
+		const actionsCli = await runCli(['actions', 'list', '--status', 'open'], url)
+		assert.equal(actionsCli.code, 0)
+		assert.match(actionsCli.stdout, /act-cli-1/)
+
+		const badUpsertCli = await runCli(['meetings', 'upsert', '--title', 'Missing key'], url)
+		assert.equal(badUpsertCli.code, 1)
+
 		const unknown = await runCli(['bogus'], url)
 		assert.equal(unknown.code, 1)
 	})
