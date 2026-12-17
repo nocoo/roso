@@ -862,8 +862,8 @@ export class CloudSyncEngine {
 			mergedMetadata = candidate
 		}
 		const mergedSections = mergeExternalContextSections(
-			base.externalContextSections ?? [],
-			loser.externalContextSections ?? [],
+			base.externalContextSections === undefined ? [] : base.externalContextSections,
+			loser.externalContextSections === undefined ? [] : loser.externalContextSections,
 		)
 		const { metadata: _dropMeta, ...baseMeetingWithoutMeta } = base.meeting
 		return {

@@ -1772,6 +1772,29 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 					),
 				OpenPlatformValidationError,
 			)
+
+			// Remote bundle with unclosed fence in agenda fails BEFORE touching DB/cloudVersion (#6)
+			const syncVersionBefore =
+				vault.getSyncEntity('meeting', guardedMtg.meeting.id)?.cloudVersion ?? 0
+			const guardedBundle = vault.exportMeetingBundle(guardedMtg.meeting.id)
+			assert.ok(guardedBundle)
+			assert.throws(
+				() =>
+					vault.applyRemoteMeetingBundle(
+						{
+							...guardedBundle,
+							meeting: { ...guardedBundle.meeting, agenda: '```ts\nconst unclosed = true' },
+						},
+						syncVersionBefore + 10,
+						'sha-remote-fence',
+					),
+				OpenPlatformValidationError,
+			)
+			assert.equal(
+				vault.getSyncEntity('meeting', guardedMtg.meeting.id)?.cloudVersion ?? 0,
+				syncVersionBefore,
+			)
+			assert.equal(vault.getMeetingSummary(guardedMtg.meeting.id)?.agenda, '')
 		} finally {
 			vault.close()
 		}

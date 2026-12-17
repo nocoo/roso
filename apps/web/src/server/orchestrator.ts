@@ -4498,33 +4498,39 @@ export class MeetingOrchestrator {
 				parsed && typeof parsed.overview === 'string' ? parsed.overview.trim() : ''
 			const parsedDecisions =
 				parsed && Array.isArray(parsed.decisions)
-					? parsed.decisions.map((d) => String(d).trim()).filter(Boolean)
+					? parsed.decisions
+							.filter((d): d is string => typeof d === 'string')
+							.map((d) => d.trim())
+							.filter(Boolean)
 					: []
 			const parsedActions: Array<{ id?: string; text: string; owner?: string; done: boolean }> =
 				parsed && Array.isArray(parsed.actions)
 					? parsed.actions
 							.filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+							.filter((a) => typeof a.text === 'string' && a.text.trim().length > 0)
 							.map((a) => ({
 								...(typeof a.id === 'string' && a.id.trim() ? { id: a.id.trim() } : {}),
-								text: String(a.text ?? '').trim(),
+								text: String(a.text).trim(),
 								owner: typeof a.owner === 'string' ? a.owner : undefined,
 								done: Boolean(a.done),
 							}))
-							.filter((a) => Boolean(a.text))
 					: []
 			const parsedRisks =
 				parsed && Array.isArray(parsed.risks)
-					? parsed.risks.map((r) => String(r).trim()).filter(Boolean)
+					? parsed.risks
+							.filter((r): r is string => typeof r === 'string')
+							.map((r) => r.trim())
+							.filter(Boolean)
 					: []
 			const parsedChapters: MeetingChapter[] =
 				parsed && Array.isArray(parsed.chapters)
 					? parsed.chapters
 							.filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+							.filter((c) => typeof c.label === 'string' && c.label.trim().length > 0)
 							.map((c, idx) => ({
 								at: typeof c.at === 'number' ? Math.max(0, Math.round(c.at)) : idx * 60,
-								label: String(c.label ?? '').trim(),
+								label: String(c.label).trim(),
 							}))
-							.filter((c) => Boolean(c.label))
 					: []
 			const hasValidModelContent =
 				Boolean(parsed) &&
@@ -4593,9 +4599,8 @@ export class MeetingOrchestrator {
 			const suggestedTagIds: string[] = []
 			if (Array.isArray(parsed.tags) && availableTags.length > 0) {
 				for (const rawTag of parsed.tags) {
-					const clean = String(rawTag ?? '')
-						.trim()
-						.toLowerCase()
+					if (typeof rawTag !== 'string') continue
+					const clean = rawTag.trim().toLowerCase()
 					if (!clean) continue
 					const matched = availableTags.find(
 						(t) => t.id.toLowerCase() === clean || t.name.toLowerCase() === clean,

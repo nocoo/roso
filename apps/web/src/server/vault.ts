@@ -3983,6 +3983,7 @@ export class WorkspaceVault {
 			bundle.externalContextSections === undefined
 				? []
 				: validateExternalContextSections(bundle.externalContextSections)
+		let expectedSections: ExternalContextSection[]
 		let externalTailOverride: string | undefined
 		if (localContextState.status === 'corrupted') {
 			throw new OpenPlatformConflictError(
@@ -3990,22 +3991,46 @@ export class WorkspaceVault {
 				`Cannot apply remote meeting '${m.id}' with corrupted local context.md tail: ${localContextState.reason}`,
 			)
 		} else if (options?.isConflictMerge) {
-			const mergedSections = mergeExternalContextSections(
+			expectedSections = mergeExternalContextSections(
 				validatedRemoteSections,
 				localContextState.sections,
 			)
-			externalTailOverride = serializeExternalContextTail(mergedSections)
+			externalTailOverride = serializeExternalContextTail(expectedSections)
 		} else {
+			expectedSections = validatedRemoteSections
 			externalTailOverride = serializeExternalContextTail(validatedRemoteSections)
 		}
 
-		const parentExists = m.parentMeetingId
-			? Boolean(this.db.prepare('SELECT id FROM meetings WHERE id = ?').get(m.parentMeetingId))
-			: false
-		const seriesExists = m.seriesId
-			? Boolean(this.db.prepare('SELECT id FROM meeting_series WHERE id = ?').get(m.seriesId))
-			: false
+		const parentRow = m.parentMeetingId
+			? (this.db.prepare('SELECT id, title FROM meetings WHERE id = ?').get(m.parentMeetingId) as
+					| { id: string; title: string }
+					| undefined)
+			: undefined
+		const seriesRow = m.seriesId
+			? (this.db.prepare('SELECT id, name FROM meeting_series WHERE id = ?').get(m.seriesId) as
+					| { id: string; name: string }
+					| undefined)
+			: undefined
+		const parentExists = Boolean(parentRow)
+		const seriesExists = Boolean(seriesRow)
 		const validTagIds = this.normalizeTagIds(m.tagIds)
+		const tagNameMapPre = new Map(this.listTags().map((t) => [t.id, t.name]))
+		this.renderSafeContextMarkdown(
+			{
+				title: m.title,
+				scene: m.scene,
+				agenda: m.agenda,
+				description: m.description,
+				parentTitle: parentRow?.title,
+				seriesName: seriesRow?.name,
+				tagNames: validTagIds
+					.map((tid) => tagNameMapPre.get(tid))
+					.filter((v): v is string => Boolean(v)),
+				annotations: bundle.annotations ?? [],
+				...(externalTailOverride ? { externalTail: externalTailOverride } : {}),
+			},
+			expectedSections,
+		)
 		let demotedLocalMeetingId: string | null = null
 
 		this.transaction(() => {

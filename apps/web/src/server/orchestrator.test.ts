@@ -3748,7 +3748,15 @@ describe('MeetingOrchestrator', () => {
 			async generateText() {
 				if (llmMode === 'throw') throw new Error('Simulated LLM outage')
 				if (llmMode === 'bad-json') return 'not valid json output'
-				if (llmMode === 'empty-json') return JSON.stringify({ overview: '', actions: [] })
+				if (llmMode === 'empty-json') {
+					return JSON.stringify({
+						overview: '',
+						decisions: [null, { bad: true }],
+						actions: [{ text: 123 }],
+						risks: [null],
+						chapters: [{ label: null }],
+					})
+				}
 				if (llmMode === 'gated') {
 					enterRegenGate()
 					await regenGateWait

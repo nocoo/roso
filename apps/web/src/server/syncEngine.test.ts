@@ -1265,6 +1265,28 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			assert.equal(deletedMidDownload, true)
 			assert.equal(vaultB.getMeeting(delRaceMtg.id), null)
 			assert.ok(vaultB.getSyncEntity('meeting', delRaceMtg.id)?.deletedAt)
+
+			// Conflict merge rejects remote externalContextSections: null instead of coercing (#10)
+			const mergeErrEngine = new CloudSyncEngine({
+				settings: settingsA,
+				getVault: () => vaultA,
+				broadcast: () => {},
+				fetchImpl: cloud.fetchImpl,
+				autoStart: false,
+			})
+			assert.throws(
+				() =>
+					(
+						mergeErrEngine as unknown as {
+							mergeMeetingConflict: (a: unknown, b: unknown) => unknown
+						}
+					).mergeMeetingConflict(vaultA.exportMeetingBundle(delRaceMtg.id), {
+						...vaultA.exportMeetingBundle(delRaceMtg.id),
+						externalContextSections: null,
+					}),
+				/must be an array/,
+			)
+			mergeErrEngine.close()
 		} finally {
 			engineA.close()
 			engineB.close()
