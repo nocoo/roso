@@ -7,14 +7,14 @@ Docs: [README](README.md) · [Architecture](docs/01-architecture.md) · [Audio &
 
 - Local dev: `pnpm run dev` (`https://roso.dev.hexly.ai`, `:7068`), `pnpm run daemon` (`:37068`), `pnpm run macos:dev` (`:47068`); seed env in `.env.example`.
 - First setup: `pnpm install --frozen-lockfile`, `pnpm run hooks:install`, and `pnpm run macos:build:capture` (macOS 15+); see `roso-setup` skill.
-- Local ML audio: Rosō owns zero Python ML sidecars or weights; run Kiwy (`~/workspace/personal/kiwy`, `:37070/v1`) for batch STT, diarization, ATD turn detection, and Audio-Jev.
+- Local ML audio: Rosō owns zero Python ML/weights; run Kiwy (`~/workspace/personal/kiwy`, `:37070/v1`) for batch STT, diarization, ATD, and Audio-Jev.
 - E2E order: run `pnpm run build` before `pnpm run test:e2e`; never build inside `test:e2e` or run a dev server (`browser-server.ts` serves `apps/web/dist/`).
 - Evals & replay: `pnpm run eval:pipeline` runs offline L1–L5 checks; `pnpm run verify:replay` requires `--confirm-provider-usage` for live audio replay.
 
 ## Invariants
 
 - Keep `apps/macos` (Go/Swift/Rust capture) and `apps/web` (`@roso/web`) independent; share contracts via loopback HTTP/WS only.
-- Keep ML weights and Python workers in Kiwy; address local models only by Kiwy aliases (`stt/default`, `diarization/default`, `turn-detection/default`, `audio-decision/default`).
+- Keep ML weights/workers in Kiwy; use only Kiwy aliases (`stt/default`, `diarization/default`, `turn-detection/default`, `audio-decision/default`).
 - Persist Web settings/keys in `~/.roso/app.sqlite` (`0600`; `.env` is seed fallback) and meeting data in `<Workspace>/.roso/roso.sqlite` + `.md`/`audio/`.
 - Keep workspace UI read-first (AI single-writer): users submit text/block notes for AI tool-call revisions rather than editing raw Markdown concurrently.
 - Keep STT/LLM in `apps/web/src/server/providers.ts` (Gemini, Larky MAI, Kiwy batch STT, Magpie `group/workflow`); default translation off.
@@ -33,8 +33,9 @@ Follows `system1-quality` ([quality-slots.yml](.github/workflows/quality-slots.y
 
 ## Skills
 
-- `roso-setup` ([SKILL.md](.agents/skills/roso-setup/SKILL.md)): first-time setup, service topology, macOS helper build, credentials, and smoke verification.
-- `roso-kiwy-audio` ([SKILL.md](.agents/skills/roso-kiwy-audio/SKILL.md)): Kiwy gateway integration for batch STT, realtime diarization, and Audio-Jev.
+- `roso-setup` ([SKILL.md](.agents/skills/roso-setup/SKILL.md)): local setup, service topology, macOS helper build, credentials, and smoke checks.
+- `roso-kiwy-audio` ([SKILL.md](.agents/skills/roso-kiwy-audio/SKILL.md)): Kiwy gateway for batch STT, realtime diarization, ATD, and Audio-Jev.
+- `roso-mcp` ([SKILL.md](.agents/skills/roso-mcp/SKILL.md)): stdio MCP (`roso mcp serve`), 10 tools / 5 resources, automation CLI, and host setup.
 
 ## Resources & Isolation
 
