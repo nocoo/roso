@@ -36,6 +36,20 @@ test.describe('Resource stats page and review usage visualization', () => {
 		await expect(table.getByRole('button', { name: m1.title })).toBeVisible()
 		await expect(table.getByRole('button', { name: m2.title })).toBeVisible()
 
+		// Verify Per-Meeting Resource Usage card is never vertically crushed/clipped and the body scrolls cleanly
+		const tableOverflow = await table.evaluate((el) => el.scrollHeight - el.clientHeight)
+		expect(tableOverflow).toBeLessThanOrEqual(1)
+		const scrollMetrics = await page.getByTestId('stats-scroll-body').evaluate((el) => {
+			el.scrollTop = el.scrollHeight
+			return {
+				scrollHeight: el.scrollHeight,
+				clientHeight: el.clientHeight,
+				scrollTop: el.scrollTop,
+			}
+		})
+		expect(scrollMetrics.scrollHeight).toBeGreaterThan(scrollMetrics.clientHeight)
+		expect(scrollMetrics.scrollTop).toBeGreaterThan(0)
+
 		// Switch range and scene filters
 		await page.getByRole('radio', { name: '7 天' }).click()
 		await expect(table.getByRole('button', { name: m1.title })).toBeVisible()
