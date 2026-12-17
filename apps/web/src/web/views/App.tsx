@@ -40,11 +40,13 @@ import {
 import { AppMain, AppShell, AppSkipLink } from '@nocoo/basalt/components/app-shell'
 import {
 	BarChart3,
+	CalendarClock,
 	Clapperboard,
 	Cloud,
 	CloudOff,
 	Languages,
 	Library,
+	ListChecks,
 	Moon,
 	Radio,
 	RefreshCw,
@@ -58,6 +60,7 @@ import { useTheme } from '@nocoo/basalt/providers/theme'
 import {
 	type AnchorHTMLAttributes,
 	createContext,
+	Fragment,
 	type MouseEvent,
 	useCallback,
 	useContext,
@@ -84,9 +87,11 @@ import {
 	filterMeetingsForView,
 	formatDocumentTitle,
 	formatDurationClock,
+	partitionUpcomingMeetings,
 } from '../viewmodels/sessionState.ts'
 import { useLiveTranslateAudio } from '../viewmodels/useLiveTranslateAudio.ts'
 import { useMeetingSessionViewModel } from '../viewmodels/useMeetingSessionViewModel.ts'
+import { ActionsView } from './ActionsView.tsx'
 import { CloudSyncView } from './CloudSyncView.tsx'
 import { LiveView } from './LiveView.tsx'
 import { MeetingsView } from './MeetingsView.tsx'
@@ -94,6 +99,7 @@ import { ReviewView } from './ReviewView.tsx'
 import { SettingsView } from './SettingsView.tsx'
 import { StatsView } from './StatsView.tsx'
 import { TagsView } from './TagsView.tsx'
+import { UpcomingView } from './UpcomingView.tsx'
 import { VaultAiView } from './VaultAiView.tsx'
 
 const MOBILE_QUERY = '(width < 768px)'
@@ -218,6 +224,8 @@ export function App() {
 	const [searching, setSearching] = useState(false)
 	const [meetingsQuery, setMeetingsQuery] = useState('')
 	const [meetingsMatchIds, setMeetingsMatchIds] = useState<string[] | null>(null)
+	const [meetingsSeriesId, setMeetingsSeriesId] = useState<string | null>(null)
+	const [settingsSectionId, setSettingsSectionId] = useState<string | null>(null)
 	const [reviewFocus, setReviewFocus] = useState<{
 		meetingId: string
 		tab?: 'notes' | 'transcript'
@@ -228,16 +236,52 @@ export function App() {
 	const hydratedThemeRef = useRef(false)
 	const hydratedLocaleRef = useRef(false)
 
-	const primaryNavItems = useMemo(
+	const navPartitions = useMemo<
+		Array<{
+			key: string
+			label: string
+			items: Array<{ value: AppViewTab; label: string; icon: typeof Library }>
+		}>
+	>(
 		() => [
-			{ value: 'meetings' as const, label: t('会议库', 'Meetings'), icon: Library },
-			{ value: 'vault-ai' as const, label: t('知识库 AI', 'Vault AI'), icon: Sparkles },
-			{ value: 'live' as const, label: t('实时会议', 'Live'), icon: Radio },
-			{ value: 'review' as const, label: t('会后复盘', 'Review'), icon: Clapperboard },
-			{ value: 'tags' as const, label: t('标签管理', 'Tags'), icon: Tags },
-			{ value: 'stats' as const, label: t('资源统计', 'Usage Stats'), icon: BarChart3 },
+			{
+				key: 'prepare',
+				label: t('筹备', 'Prepare'),
+				items: [
+					{ value: 'upcoming' as const, label: t('待开日程', 'Upcoming'), icon: CalendarClock },
+				],
+			},
+			{
+				key: 'live',
+				label: t('现场', 'Live'),
+				items: [{ value: 'live' as const, label: t('实时录制', 'Live Session'), icon: Radio }],
+			},
+			{
+				key: 'vault',
+				label: t('沉淀', 'Vault'),
+				items: [
+					{ value: 'meetings' as const, label: t('会议记录', 'Meetings'), icon: Library },
+					{ value: 'actions' as const, label: t('行动待办', 'Actions'), icon: ListChecks },
+					{ value: 'vault-ai' as const, label: t('知识库 AI', 'Vault AI'), icon: Sparkles },
+					{ value: 'tags' as const, label: t('标签与系列', 'Tags & Series'), icon: Tags },
+				],
+			},
+			{
+				key: 'system',
+				label: t('系统', 'System'),
+				items: [
+					{ value: 'stats' as const, label: t('用量统计', 'Usage Stats'), icon: BarChart3 },
+					{ value: 'sync' as const, label: t('云端同步', 'Cloud Sync'), icon: Cloud },
+					{ value: 'settings' as const, label: t('设置', 'Settings'), icon: Settings2 },
+				],
+			},
 		],
 		[t],
+	)
+
+	const allNavItems = useMemo(
+		() => navPartitions.flatMap((partition) => partition.items),
+		[navPartitions],
 	)
 
 	useEffect(() => {
@@ -520,17 +564,38 @@ export function App() {
 		flushSeq: vm.state.liveTranslateFlushSeq,
 	})
 	const [switchingMode, setSwitchingMode] = useState(false)
-	const workspaceLabel = t('工作区', 'Workspace')
+	const upcomingMeetings = useMemo(
+		() => partitionUpcomingMeetings(vm.state.meetings).upcoming,
+		[vm.state.meetings],
+	)
+	const sttConfigured =
+		!vm.state.settings ||
+		vm.state.settings.stt.provider === 'mock' ||
+		(vm.state.settings.stt.provider === 'mai'
+			? Boolean(vm.state.settings.stt.maiBaseUrl.trim()) &&
+				Boolean(vm.state.settings.stt.hasMaiApiKey)
+			: Boolean(vm.state.settings.stt.hasApiKey))
 
 	const selectNav = (tab: AppViewTab) => {
 		vm.setView(tab)
 		setDrawerOpen(false)
 	}
 
+	const openSettingsSection = useCallback(
+		(sectionId: string) => {
+			setSettingsSectionId(sectionId)
+			vm.setView('settings')
+		},
+		[vm.setView],
+	)
+
 	const renderNavBody = (inDrawer: boolean) => {
 		const isCollapsedRail = !inDrawer && collapsed
 		const renderItem = (item: { value: AppViewTab; label: string; icon: typeof Library }) => {
-			const active = vm.state.activeView === item.value
+			const active =
+				item.value === 'meetings'
+					? vm.state.activeView === 'meetings' || vm.state.activeView === 'review'
+					: vm.state.activeView === item.value
 			if (isCollapsedRail) {
 				return (
 					<Tooltip key={item.value} delayDuration={0}>
@@ -551,13 +616,19 @@ export function App() {
 				<SidebarItem key={item.value} active={active} onClick={() => selectNav(item.value)}>
 					<item.icon />
 					<span className="flex-1 truncate text-left">{item.label}</span>
-					{item.value === 'vault-ai' && vm.state.vaultAiThreads.length > 0 ? (
-						<Badge tone="neutral">{vm.state.vaultAiThreads.length}</Badge>
+					{item.value === 'upcoming' && upcomingMeetings.length > 0 ? (
+						<Badge tone="info">{upcomingMeetings.length}</Badge>
 					) : null}
 					{item.value === 'live' && isLive ? (
 						<Badge tone="danger" dot>
 							{t('录制中', 'Live')}
 						</Badge>
+					) : null}
+					{item.value === 'actions' && vm.state.openActionsCount > 0 ? (
+						<Badge tone="warning">{vm.state.openActionsCount}</Badge>
+					) : null}
+					{item.value === 'vault-ai' && vm.state.vaultAiThreads.length > 0 ? (
+						<Badge tone="neutral">{vm.state.vaultAiThreads.length}</Badge>
 					) : null}
 					{item.value === 'tags' && vm.state.tags.length > 0 ? (
 						<Badge tone="neutral">{vm.state.tags.length}</Badge>
@@ -575,17 +646,6 @@ export function App() {
 			)
 		}
 
-		const syncItem = {
-			value: 'sync' as const,
-			label: t('云端同步', 'Cloud Sync'),
-			icon: Cloud,
-		}
-		const settingsItem = {
-			value: 'settings' as const,
-			label: t('设置', 'Settings'),
-			icon: Settings2,
-		}
-
 		return (
 			<>
 				<SidebarNav aria-label={t('主导航', 'Primary navigation')}>
@@ -598,17 +658,21 @@ export function App() {
 					>
 						{t('搜索会议…', 'Search meetings…')}
 					</SidebarSearch>
-					<SidebarPartition
-						className="truncate"
-						title={vm.state.settings?.workspaceRootDir ?? workspaceLabel}
-					>
-						{workspaceLabel}
-					</SidebarPartition>
-					{primaryNavItems.map((item) => renderItem(item))}
-
-					<SidebarPartition>{t('系统', 'System')}</SidebarPartition>
-					{renderItem(syncItem)}
-					{renderItem(settingsItem)}
+					{navPartitions.map((partition) => (
+						<Fragment key={partition.key}>
+							<SidebarPartition
+								className="truncate"
+								title={
+									partition.key === 'vault'
+										? (vm.state.settings?.workspaceRootDir ?? partition.label)
+										: partition.label
+								}
+							>
+								{partition.label}
+							</SidebarPartition>
+							{partition.items.map((item) => renderItem(item))}
+						</Fragment>
+					))}
 				</SidebarNav>
 
 				<SidebarFooter>
@@ -695,8 +759,8 @@ export function App() {
 							returnFocusRef={menuButtonRef}
 							title={t('Rosō 导航', 'Rosō Navigation')}
 							description={t(
-								'切换会议库、实时会议、会后复盘、标签管理与设置',
-								'Switch between Meetings, Live, Review, Tags, and Settings',
+								'切换待开日程、实时录制、会议记录、行动待办与系统设置',
+								'Switch between Upcoming, Live Session, Meetings, Actions, and Settings',
 							)}
 						>
 							<Sidebar aria-label={t('移动导航', 'Mobile navigation')} resizable={false}>
@@ -789,6 +853,24 @@ export function App() {
 
 							<div className="flex min-h-0 min-w-0 flex-1 flex-col md:px-basalt-layout-sm md:pb-basalt-layout-sm">
 								<ContentIsland className="flex flex-col">
+									{vm.state.activeView === 'upcoming' ? (
+										<UpcomingView
+											meetings={vm.state.meetings}
+											tags={vm.state.tags}
+											series={vm.state.series}
+											sttConfigured={sttConfigured}
+											busyAction={vm.busyAction}
+											onCreateScheduled={vm.createScheduledMeeting}
+											onUpdateMeetingDetails={vm.updateMeetingDetails}
+											onFetchContextMarkdown={vm.fetchMeetingContextMarkdown}
+											onCreateSeries={vm.createSeries}
+											onResumeMeeting={vm.resumeMeeting}
+											onDeleteMeeting={vm.deleteMeeting}
+											onOpenSettingsSection={openSettingsSection}
+											notify={notify}
+										/>
+									) : null}
+
 									{vm.state.activeView === 'meetings' ? (
 										<MeetingsView
 											meetings={vm.state.meetings}
@@ -796,6 +878,8 @@ export function App() {
 											series={vm.state.series}
 											selectedTagId={vm.state.selectedTagId}
 											onSelectTag={vm.setSelectedTagId}
+											selectedSeriesId={meetingsSeriesId}
+											onSelectSeries={setMeetingsSeriesId}
 											searchQuery={meetingsQuery}
 											matchedMeetingIds={meetingsMatchIds}
 											onSearchQueryChange={setMeetingsQuery}
@@ -804,11 +888,7 @@ export function App() {
 											cloudSyncConnected={Boolean(vm.state.cloudSync?.connected)}
 											localDeviceName={vm.state.settings?.cloudSync.deviceName ?? ''}
 											helperReachable={vm.state.helperReachable}
-											sttConfigured={
-												!vm.state.settings ||
-												vm.state.settings.stt.provider === 'mock' ||
-												vm.state.settings.stt.hasApiKey
-											}
+											sttConfigured={sttConfigured}
 											liveRuns={vm.state.pluginRuns}
 											busyAction={vm.busyAction}
 											onSelectMeeting={vm.selectMeeting}
@@ -883,9 +963,21 @@ export function App() {
 										/>
 									) : null}
 
+									{vm.state.activeView === 'actions' ? (
+										<ActionsView
+											series={vm.state.series}
+											onFetchActions={vm.fetchActions}
+											onSetActionStatus={vm.setActionStatus}
+											onSelectMeeting={vm.selectMeeting}
+											notify={notify}
+										/>
+									) : null}
+
 									{vm.state.activeView === 'live' ? (
 										<LiveView
 											meeting={vm.state.activeDetail}
+											upcomingMeetings={upcomingMeetings}
+											sttConfigured={sttConfigured}
 											interimByTrack={vm.state.interimByTrack}
 											recentCommittedTurnIds={vm.state.recentCommittedTurnIds}
 											audioLevels={vm.state.audioLevels}
@@ -897,6 +989,8 @@ export function App() {
 											telemetry={vm.state.telemetry}
 											glossary={vm.state.glossary}
 											busyAction={vm.busyAction}
+											onCreateAndStart={vm.createAndStartMeeting}
+											onResumeMeeting={vm.resumeMeeting}
 											onPauseOrResume={vm.pauseOrResumeLive}
 											onEnd={vm.endLiveMeeting}
 											onDiscard={vm.discardLiveMeeting}
@@ -935,11 +1029,7 @@ export function App() {
 											series={vm.state.series}
 											liveRuns={vm.state.pluginRuns}
 											helperReachable={vm.state.helperReachable}
-											sttConfigured={
-												!vm.state.settings ||
-												vm.state.settings.stt.provider === 'mock' ||
-												vm.state.settings.stt.hasApiKey
-											}
+											sttConfigured={sttConfigured}
 											busyAction={vm.busyAction}
 											onToggleAction={vm.toggleAction}
 											onSubmitAnnotation={vm.submitAnnotation}
@@ -966,13 +1056,19 @@ export function App() {
 									{vm.state.activeView === 'tags' ? (
 										<TagsView
 											tags={vm.state.tags}
+											series={vm.state.series}
 											meetings={vm.state.meetings}
 											cloudSyncConnected={Boolean(vm.state.cloudSync?.connected)}
 											onCreateTag={vm.createTag}
 											onUpdateTag={vm.updateTag}
 											onReorderTags={vm.reorderTags}
 											onDeleteTag={vm.deleteTag}
+											onCreateSeries={vm.createSeries}
 											onFilterByTag={(tagId) => vm.setSelectedTagId(tagId, true)}
+											onFilterBySeries={(seriesId) => {
+												setMeetingsSeriesId(seriesId)
+												vm.setView('meetings')
+											}}
 											notify={notify}
 										/>
 									) : null}
@@ -1020,6 +1116,8 @@ export function App() {
 											onListCloudSyncDevices={vm.listCloudSyncDevices}
 											onRevokeCloudSyncDevice={vm.revokeCloudSyncDevice}
 											onOpenCloudSyncView={() => vm.setView('sync')}
+											initialSectionId={settingsSectionId}
+											onConsumeSection={() => setSettingsSectionId(null)}
 											notify={notify}
 										/>
 									) : null}
@@ -1070,7 +1168,7 @@ export function App() {
 										<Search className="size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
 										<span>
 											{t(
-												`在会议库中筛选「${searchDraft.trim()}」`,
+												`在会议记录中筛选「${searchDraft.trim()}」`,
 												`Filter meetings by "${searchDraft.trim()}"`,
 											)}
 										</span>
@@ -1115,7 +1213,11 @@ export function App() {
 									{paletteHits.map((hit) => {
 										const { meeting } = hit
 										const targetView: AppViewTab =
-											meeting.status === 'live' || meeting.status === 'paused' ? 'live' : 'review'
+											meeting.status === 'live' || meeting.status === 'paused'
+												? 'live'
+												: meeting.status === 'pre'
+													? 'upcoming'
+													: 'review'
 										const jumpToTranscript =
 											targetView === 'review' &&
 											Boolean(hit.matchedTurn) &&
@@ -1130,6 +1232,10 @@ export function App() {
 												onSelect={() => {
 													const cleanQ = searchDraft.trim()
 													setSearchOpen(false)
+													if (targetView === 'upcoming') {
+														vm.setView('upcoming')
+														return
+													}
 													if (jumpToTranscript && hit.matchedTurn) {
 														setReviewFocus({
 															meetingId: meeting.id,
@@ -1145,6 +1251,8 @@ export function App() {
 											>
 												{targetView === 'live' ? (
 													<Radio className="mt-0.5 size-basalt-icon-lg shrink-0 text-basalt-danger" />
+												) : targetView === 'upcoming' ? (
+													<CalendarClock className="mt-0.5 size-basalt-icon-lg shrink-0 text-basalt-link" />
 												) : (
 													<Clapperboard className="mt-0.5 size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
 												)}
@@ -1184,11 +1292,7 @@ export function App() {
 							<CommandSeparator />
 
 							<CommandGroup heading={t('页面导航', 'Navigation')}>
-								{[
-									...primaryNavItems,
-									{ value: 'sync' as const, label: t('云端同步', 'Cloud Sync'), icon: Cloud },
-									{ value: 'settings' as const, label: t('设置', 'Settings'), icon: Settings2 },
-								]
+								{allNavItems
 									.filter((item) => {
 										const clean = searchDraft.trim().toLowerCase()
 										return !clean || item.label.toLowerCase().includes(clean)

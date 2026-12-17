@@ -20,6 +20,16 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await page.getByRole('button', { name: '放弃录制' }).click()
 		await expect(page.getByText('已放弃本次录制，未保存音频与纪要')).toBeVisible()
 		await expect(page.getByText('还没有会议记录')).toBeVisible()
+
+		// Also verify starting directly from the /live Quick Start Lobby without bouncing back to Meetings
+		await page.getByRole('button', { name: '实时录制' }).click()
+		await expect(page.getByTestId('live-start-lobby')).toBeVisible()
+		await page.getByLabel('快速录制标题').fill('大厅快速开录验证')
+		await page.getByRole('button', { name: '立即开始录制' }).click()
+		await expect(page.getByText('大厅快速开录验证').first()).toBeVisible({ timeout: 10_000 })
+		await page.getByRole('button', { name: '结束', exact: true }).click()
+		await page.getByRole('button', { name: '放弃录制' }).click()
+		await expect(page.getByText('还没有会议记录')).toBeVisible()
 	})
 
 	test('streams live transcript, highlights glossary, pauses/resumes, toggles live translation & language, and toggles workspace action', async ({
@@ -169,8 +179,8 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await expect(page.locator('.entity-chip', { hasText: '刘伟' })).toBeVisible({ timeout: 10_000 })
 		await expect(page.getByText('远端-1 (刘伟)').first()).toBeVisible({ timeout: 10_000 })
 
-		// 3. Read-only Copilot quick prompt + custom question + push answer into timeline
-		await page.getByRole('radio', { name: 'Copilot' }).click()
+		// 3. Read-only Rosō AI quick prompt + custom question + push answer into timeline
+		await page.getByRole('radio', { name: 'Rosō AI' }).click()
 		await page.getByRole('button', { name: '当前已经达成了哪些核心结论？' }).click()
 		await expect(page.getByRole('button', { name: '加入时间线' }).first()).toBeVisible({
 			timeout: 10_000,
@@ -182,12 +192,12 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await page.getByRole('button', { name: '加入时间线' }).last().click()
 		await expect(page.getByText('已交给 AI 写入时间线')).toBeVisible()
 
-		// 4. Collapse and re-expand Annotations / Copilot panel, and verify annotation cards never clip vertically
+		// 4. Collapse and re-expand Annotations / Rosō AI panel, and verify annotation cards never clip vertically
 		await page.getByRole('button', { name: '收起批注面板' }).click()
 		await expect(page.getByRole('button', { name: '展开批注面板' })).toBeVisible()
-		await expect(page.getByRole('radio', { name: 'Copilot' })).toBeHidden()
+		await expect(page.getByRole('radio', { name: 'Rosō AI' })).toBeHidden()
 		await page.getByRole('button', { name: '展开批注面板' }).click()
-		await expect(page.getByRole('radio', { name: 'Copilot' })).toBeVisible()
+		await expect(page.getByRole('radio', { name: 'Rosō AI' })).toBeVisible()
 		await page.getByRole('radio', { name: /^批注/ }).click()
 		await expect(page.getByTestId('annotation-card')).toHaveCount(3, { timeout: 10_000 })
 		const clippedCardCount = await page.getByTestId('annotation-card').evaluateAll((cards) => {

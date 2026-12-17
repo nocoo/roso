@@ -85,15 +85,15 @@ test.describe('Post-meeting Review, audio replay, notes refinement, and single-m
 		})
 
 		await waitForBoot(page)
-		await expect(page).toHaveTitle(/会议库 — Rosō/)
+		await expect(page).toHaveTitle(/会议记录 — Rosō/)
 		await page.getByRole('button', { name: '打开复盘' }).click()
 		await expect(page.getByText(/notes\.md · 终版/)).toBeVisible()
-		await expect(page).toHaveTitle(/插件交付物验收会 · 会后复盘 — Rosō/)
+		await expect(page).toHaveTitle(/插件交付物验收会 · 会议复盘 — Rosō/)
 
 		// Artifacts tab shows Deliverables Studio and empty state initially
 		await page.getByRole('radio', { name: '产物' }).click()
 		await expect(page.getByTestId('deliverables-studio')).toBeVisible()
-		await expect(page.getByText('尚未生成会后产物')).toBeVisible()
+		await expect(page.getByText('尚未生成交付产物')).toBeVisible()
 
 		// Run PPTX plugin directly from Deliverables Studio card
 		await page
@@ -201,16 +201,29 @@ test.describe('Post-meeting Review, audio replay, notes refinement, and single-m
 		await page.getByRole('menuitem', { name: '高管一页纸摘要' }).click()
 		await expect(page.getByText('AI 已重新生成终版纪要')).toBeVisible({ timeout: 10_000 })
 
-		await page.getByRole('radio', { name: 'AI 复盘助手' }).click()
+		await page.getByRole('radio', { name: 'Rosō AI' }).click()
 		await expect(page.getByTestId('review-copilot-panel')).toBeVisible()
-		await page.getByRole('textbox', { name: '向复盘助手提问' }).fill('总结关键结论')
+		await page.getByRole('textbox', { name: '向 Rosō AI 提问' }).fill('总结关键结论')
 		await page.getByRole('button', { name: '发送' }).click()
 		await expect(page.getByRole('button', { name: '写入纪要' }).first()).toBeVisible({
 			timeout: 10_000,
 		})
 
+		// Verify cross-meeting Actions page aggregates this meeting's actions, toggles done, and jumps back to Review
+		await page.getByRole('button', { name: /行动待办/ }).click()
+		await expect(page).toHaveURL(/\/actions$/)
+		await expect(page.getByTestId('actions-view')).toBeVisible()
+		const firstActionRow = page.getByTestId('action-row').first()
+		await expect(firstActionRow).toBeVisible()
+		await firstActionRow.getByRole('checkbox').click()
+		await expect(page.getByText('已标记为完成')).toBeVisible()
+		await page.getByRole('radio', { name: '已完成' }).click()
+		await expect(page.getByTestId('action-row').first()).toBeVisible()
+		await page.getByRole('button', { name: '查看复盘' }).first().click()
+		await expect(page).toHaveURL(/\/review\//)
+
 		// Return to Meetings library and verify Vault KPI strip + navigation to standalone Vault AI page
-		await page.getByRole('button', { name: '会议库', exact: true }).click()
+		await page.getByRole('button', { name: '会议记录', exact: true }).click()
 		await expect(page.getByTestId('vault-kpi-strip')).toBeVisible()
 		await page.getByTestId('meetings-open-vault-ai').click()
 		await expect(page.getByTestId('vault-ai-view')).toBeVisible()

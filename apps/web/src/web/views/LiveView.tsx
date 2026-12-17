@@ -20,11 +20,13 @@ import {
 	Spinner,
 	Switch,
 	Text,
+	Textarea,
 	toast,
 } from '@nocoo/basalt'
 import { Code } from '@nocoo/basalt/components/code'
 import { Empty } from '@nocoo/basalt/components/empty'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
+import { SectionRule } from '@nocoo/basalt/components/section-rule'
 import {
 	Select,
 	SelectContent,
@@ -32,14 +34,18 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from '@nocoo/basalt/components/select'
+import { Toggle } from '@nocoo/basalt/components/toggle'
 import {
 	AlertTriangle,
 	ArrowDownToLine,
 	ArrowLeft,
+	ArrowRight,
 	ArrowUp,
 	AudioLines,
+	CalendarClock,
 	Check,
 	ChevronDown,
+	Clock,
 	CornerDownRight,
 	Languages,
 	MessageSquarePlus,
@@ -51,6 +57,7 @@ import {
 	Plus,
 	Radio,
 	Scissors,
+	Settings2,
 	Sparkles,
 	Square,
 	Users,
@@ -64,22 +71,25 @@ import {
 	useState,
 } from 'react'
 import { getSceneLabel } from '../../shared/sceneTemplates.ts'
-import type {
-	AiTelemetryEntry,
-	AiTelemetryStatus,
-	AudioIntelHealth,
-	AudioTrack,
-	MeetingDetail,
-	MeetingLiveTranslateState,
-	PublicAppSettings,
-	RecordingMode,
-	TimelineNode,
-	TranscriptTurn,
-	TranslationSettings,
-	UiLocale,
-	UpdateMeetingLiveTranslateInput,
-	UserAnnotation,
-	WorkspaceEntity,
+import {
+	type AiTelemetryEntry,
+	type AiTelemetryStatus,
+	type AudioIntelHealth,
+	type AudioTrack,
+	MEETING_SCENES,
+	type MeetingDetail,
+	type MeetingLiveTranslateState,
+	type MeetingScene,
+	type MeetingSummary,
+	type PublicAppSettings,
+	type RecordingMode,
+	type TimelineNode,
+	type TranscriptTurn,
+	type TranslationSettings,
+	type UiLocale,
+	type UpdateMeetingLiveTranslateInput,
+	type UserAnnotation,
+	type WorkspaceEntity,
 } from '../../shared/types.ts'
 import { normalizeMeetingDescription } from '../../shared/workspaceMarkdown.ts'
 import {
@@ -108,11 +118,13 @@ import {
 	findMatchingNodeIdByMs,
 	findNearestTurnIndexByMs,
 	formatDurationClock,
+	formatScheduledWindow,
 	type IdleWarningState,
 	type LiveStageModelChip,
 	type LiveStageModelsSummary,
 	type MeetingTimelineModel,
 } from '../viewmodels/sessionState.ts'
+import type { CreateMeetingFormInput } from '../viewmodels/useMeetingSessionViewModel.ts'
 
 interface CopilotMessage {
 	id: string
@@ -154,6 +166,8 @@ const QUICK_PROMPTS_EN = [
 
 export function LiveView({
 	meeting,
+	upcomingMeetings = [],
+	sttConfigured = true,
 	interimByTrack,
 	recentCommittedTurnIds,
 	audioLevels,
@@ -165,6 +179,8 @@ export function LiveView({
 	telemetry = [],
 	glossary,
 	busyAction,
+	onCreateAndStart,
+	onResumeMeeting,
 	onPauseOrResume,
 	onEnd,
 	onDiscard,
@@ -184,6 +200,8 @@ export function LiveView({
 	notify,
 }: {
 	meeting: MeetingDetail | null
+	upcomingMeetings?: readonly MeetingSummary[]
+	sttConfigured?: boolean
 	interimByTrack: Partial<Record<'mic' | 'remote', TranscriptTurn>>
 	recentCommittedTurnIds: string[]
 	audioLevels: { mic: number; remote: number }
@@ -201,6 +219,8 @@ export function LiveView({
 	telemetry?: readonly AiTelemetryEntry[]
 	glossary: string[]
 	busyAction: boolean
+	onCreateAndStart?: (input: CreateMeetingFormInput) => Promise<MeetingDetail>
+	onResumeMeeting?: (id: string) => Promise<MeetingDetail>
 	onPauseOrResume: (id: string, status: string) => Promise<unknown>
 	onEnd: (id: string) => Promise<unknown>
 	onDiscard: (id: string) => Promise<void>
@@ -522,30 +542,14 @@ export function LiveView({
 
 	if (!meeting || !isLiveOrPaused) {
 		return (
-			<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
-				<PageHeader
-					title={t('实时会议', 'Live Meeting')}
-					description={t(
-						'双轨非侵入收音 · Daemon 后台常驻托管',
-						'Dual-track capture · Background daemon managed',
-					)}
-				/>
-				<LayerCard className="flex flex-1 items-center justify-center md:min-h-0">
-					<Empty
-						icon={<Radio />}
-						title={t('当前没有进行中的会议', 'No active meeting')}
-						description={t(
-							'开始一场会议后，Daemon 会在后台托管录制与转录，关掉网页也不会中断。',
-							'Once started, the background daemon handles recording and transcription even if you close this tab.',
-						)}
-						action={
-							<Button icon={<Plus />} onClick={() => onOpenView('meetings')}>
-								{t('去会议库新建', 'New Meeting')}
-							</Button>
-						}
-					/>
-				</LayerCard>
-			</div>
+			<LiveStartLobby
+				upcomingMeetings={upcomingMeetings}
+				sttConfigured={sttConfigured}
+				busyAction={busyAction}
+				onCreateAndStart={onCreateAndStart}
+				onResumeMeeting={onResumeMeeting}
+				onOpenView={onOpenView}
+			/>
 		)
 	}
 
@@ -860,7 +864,7 @@ export function LiveView({
 					<LayerCard className="roso-live-rail-card">
 						<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
 							<LayerCard.Title className="shrink-0 whitespace-nowrap">
-								{rail === 'notes' ? t('批注', 'Notes') : 'Copilot'}
+								{rail === 'notes' ? t('批注', 'Notes') : 'Rosō AI'}
 							</LayerCard.Title>
 							<div className="flex shrink-0 items-center gap-basalt-space-sm">
 								<SegmentControl
@@ -874,7 +878,7 @@ export function LiveView({
 												? `${t('批注', 'Notes')} · ${pendingCount}`
 												: t('批注', 'Notes'),
 										},
-										{ value: 'copilot', label: 'Copilot' },
+										{ value: 'copilot', label: 'Rosō AI' },
 									]}
 								/>
 								<Button
@@ -882,7 +886,7 @@ export function LiveView({
 									size="icon-sm"
 									icon={<PanelRightClose />}
 									aria-label={t('收起批注面板', 'Collapse notes panel')}
-									title={t('收起批注与 Copilot', 'Collapse Notes & Copilot')}
+									title={t('收起批注与 Rosō AI', 'Collapse Notes & Rosō AI')}
 									onClick={() => setRailCollapsed(true)}
 								/>
 							</div>
@@ -917,7 +921,7 @@ export function LiveView({
 										meetingId: meeting.id,
 										scope: 'workspace',
 										targetId: lastNode?.id ?? 'summary',
-										quote: t('Copilot 问答摘录', 'Copilot excerpt'),
+										quote: t('Rosō AI 问答摘录', 'Rosō AI excerpt'),
 										note: text,
 									})
 									setRail('notes')
@@ -2459,7 +2463,7 @@ function CopilotRail({
 								<Empty
 									size="sm"
 									icon={<Sparkles />}
-									title={t('会中随问随答', 'Ask Copilot Anything')}
+									title={t('问 Rosō AI', 'Ask Rosō AI')}
 									description={t(
 										'只读当前 Workspace、转录与前情作答，不会改动文档。需要时一键交给 AI 写入时间线。',
 										'Reads the current Workspace, transcript, and prior context without modifying notes. Add useful answers to the timeline with one click.',
@@ -2473,7 +2477,7 @@ function CopilotRail({
 									</span>
 									<div className="min-w-0">
 										<Text size="sm" bold className="truncate">
-											{t('会中随问随答', 'Ask Copilot Anything')}
+											{t('问 Rosō AI', 'Ask Rosō AI')}
 										</Text>
 										<Text size="xs" tone="muted" className="line-clamp-1">
 											{t(
@@ -2557,5 +2561,259 @@ function CopilotRail({
 				</form>
 			</LayerCard.Well>
 		</>
+	)
+}
+
+function LiveStartLobby({
+	upcomingMeetings,
+	sttConfigured,
+	busyAction,
+	onCreateAndStart,
+	onResumeMeeting,
+	onOpenView,
+}: {
+	upcomingMeetings: readonly MeetingSummary[]
+	sttConfigured: boolean
+	busyAction: boolean
+	onCreateAndStart?: (input: CreateMeetingFormInput) => Promise<MeetingDetail>
+	onResumeMeeting?: (id: string) => Promise<MeetingDetail>
+	onOpenView: (view: AppViewTab) => void
+}) {
+	const { locale, t } = useI18n()
+	const [scene, setScene] = useState<MeetingScene>('技术评审')
+	const [mode, setMode] = useState<RecordingMode>('dual')
+	const [title, setTitle] = useState('')
+	const [agenda, setAgenda] = useState('')
+	const [translationEnabled, setTranslationEnabled] = useState(false)
+
+	const nextMeeting = upcomingMeetings[0] ?? null
+
+	const handleQuickStart = async (event: React.FormEvent) => {
+		event.preventDefault()
+		if (!onCreateAndStart || busyAction) return
+		try {
+			await onCreateAndStart({
+				title: title.trim(),
+				scene,
+				mode,
+				agenda: agenda.trim(),
+				translationEnabled,
+			})
+		} catch (err) {
+			toast.danger(
+				err instanceof Error ? err.message : t('开始录制失败', 'Failed to start recording'),
+			)
+		}
+	}
+
+	return (
+		<div
+			className="flex min-h-0 flex-1 flex-col gap-basalt-layout overflow-y-auto"
+			data-testid="live-start-lobby"
+		>
+			<PageHeader
+				title={t('实时录制', 'Live Session')}
+				description={t(
+					'双轨非侵入收音 · Daemon 后台常驻托管，关闭页面也不中断',
+					'Dual-track capture · Background daemon managed, safe to switch tabs',
+				)}
+			/>
+
+			<div className="w-full max-w-4xl space-y-basalt-layout pb-basalt-layout">
+				{!sttConfigured ? (
+					<LayerCard outlined>
+						<LayerCard.Body className="flex flex-wrap items-center justify-between gap-basalt-space-md">
+							<div className="min-w-0 space-y-basalt-space-xs">
+								<Text size="sm" bold>
+									{t('尚未配置语音转录凭证', 'Speech-to-Text not configured')}
+								</Text>
+								<Text size="xs" tone="muted">
+									{t(
+										'请先在「设置 → 语音转录」配置 Gemini / MAI 密钥或切换离线模拟引擎。',
+										'Configure a Gemini/MAI API key or switch to Mock STT in Settings first.',
+									)}
+								</Text>
+							</div>
+							<Button
+								variant="outline"
+								icon={<Settings2 />}
+								className="shrink-0 whitespace-nowrap"
+								onClick={() => onOpenView('settings')}
+							>
+								{t('前往设置', 'Open Settings')}
+							</Button>
+						</LayerCard.Body>
+					</LayerCard>
+				) : null}
+
+				{nextMeeting && onResumeMeeting ? (
+					<SectionRule
+						title={t('下一场待开会议', 'Next Scheduled Meeting')}
+						actions={
+							<Button
+								size="sm"
+								variant="ghost"
+								icon={<ArrowRight />}
+								className="shrink-0 whitespace-nowrap"
+								onClick={() => onOpenView('upcoming')}
+							>
+								{t(
+									`全部待开 (${upcomingMeetings.length})`,
+									`All Upcoming (${upcomingMeetings.length})`,
+								)}
+							</Button>
+						}
+					>
+						<LayerCard>
+							<LayerCard.Body className="flex flex-wrap items-center justify-between gap-basalt-space-lg">
+								<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+									<div className="flex flex-wrap items-center gap-basalt-space-sm">
+										<CalendarClock className="size-basalt-icon shrink-0 text-basalt-link" />
+										<Text size="md" bold className="truncate">
+											{nextMeeting.title}
+										</Text>
+										<Badge tone="neutral">{getSceneLabel(nextMeeting.scene, locale)}</Badge>
+										{(nextMeeting.attendees?.length ?? 0) > 0 ? (
+											<Badge tone="info">
+												{t(
+													`${nextMeeting.attendees?.length} 人`,
+													`${nextMeeting.attendees?.length} attendees`,
+												)}
+											</Badge>
+										) : null}
+									</div>
+									<div className="flex flex-wrap items-center gap-basalt-space-md text-basalt-xs text-basalt-muted-foreground">
+										{nextMeeting.scheduledStartAt ? (
+											<span className="inline-flex items-center gap-1 font-basalt-mono tabular-nums">
+												<Clock className="size-basalt-icon-sm shrink-0" />
+												{formatScheduledWindow(
+													nextMeeting.scheduledStartAt,
+													nextMeeting.scheduledEndAt,
+												)}
+											</span>
+										) : null}
+										{nextMeeting.agenda ? (
+											<span className="line-clamp-1">{nextMeeting.agenda}</span>
+										) : null}
+									</div>
+								</div>
+								<Button
+									icon={<Radio />}
+									className="shrink-0 whitespace-nowrap"
+									disabled={busyAction || !sttConfigured}
+									onClick={() =>
+										void onResumeMeeting(nextMeeting.id).catch((err) =>
+											toast.danger(
+												err instanceof Error
+													? err.message
+													: t('开始录制失败', 'Failed to start recording'),
+											),
+										)
+									}
+								>
+									{t('开始这场会议', 'Start This Meeting')}
+								</Button>
+							</LayerCard.Body>
+						</LayerCard>
+					</SectionRule>
+				) : null}
+
+				<SectionRule
+					title={t('快速发起录制', 'Quick Start Recording')}
+					hint={t(
+						'选择场景与收音通道，直接进入实时转写与 Live Workspace',
+						'Pick a scene and capture mode to start live transcription immediately',
+					)}
+				>
+					<LayerCard data-testid="live-quick-start">
+						<LayerCard.Body>
+							<form className="space-y-basalt-layout" onSubmit={(e) => void handleQuickStart(e)}>
+								<Field label={t('会议场景', 'Scene Template')}>
+									<div className="flex flex-wrap gap-basalt-space-sm">
+										{MEETING_SCENES.map((item) => (
+											<Toggle
+												key={item}
+												variant="outline"
+												pressed={scene === item}
+												onPressedChange={() => setScene(item)}
+												className="shrink-0 whitespace-nowrap"
+											>
+												{getSceneLabel(item, locale)}
+											</Toggle>
+										))}
+									</div>
+								</Field>
+
+								<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
+									<Field label={t('会议标题（可选）', 'Title (optional)')}>
+										<Input
+											aria-label={t('快速录制标题', 'Quick start meeting title')}
+											placeholder={t(
+												'留空则按场景与时间自动命名，结束后 AI 自动定稿',
+												'Leave blank to auto-name; AI refines title on finish',
+											)}
+											value={title}
+											onChange={(e) => setTitle(e.target.value)}
+										/>
+									</Field>
+
+									<Field label={t('收音模式', 'Capture Mode')}>
+										<SegmentControl
+											aria-label={t('快速录制收音模式', 'Quick start capture mode')}
+											value={mode}
+											onValueChange={(v) => setMode(v as RecordingMode)}
+											options={[
+												{ value: 'dual', label: 'Mix' },
+												{ value: 'mic', label: 'Mic' },
+												{ value: 'remote', label: 'Speaker' },
+											]}
+										/>
+									</Field>
+								</div>
+
+								<Field label={t('背景议程（可选）', 'Agenda / Context (optional)')}>
+									<Textarea
+										aria-label={t('快速录制议程', 'Quick start agenda')}
+										rows={2}
+										placeholder={t(
+											'输入本次讨论主题或关键词，提升实时梳理与专词识别准确度…',
+											'Optional topic or key terms to prime live structuring…',
+										)}
+										value={agenda}
+										onChange={(e) => setAgenda(e.target.value)}
+									/>
+								</Field>
+
+								<div className="flex flex-wrap items-center justify-between gap-basalt-space-md border-t border-basalt-border/70 pt-basalt-space-md">
+									<div className="flex items-center gap-basalt-space-md">
+										<Switch
+											aria-label={t('开启实时文本翻译', 'Enable real-time text translation')}
+											checked={translationEnabled}
+											onCheckedChange={setTranslationEnabled}
+										/>
+										<Text size="sm" tone="muted">
+											{t('开启实时逐句翻译', 'Enable real-time text translation')}
+										</Text>
+									</div>
+									<div className="flex items-center gap-basalt-space-sm">
+										<Button type="button" variant="outline" onClick={() => onOpenView('upcoming')}>
+											{t('先去筹备日程', 'Schedule Instead')}
+										</Button>
+										<Button
+											type="submit"
+											icon={<Radio />}
+											loading={busyAction}
+											disabled={!onCreateAndStart || !sttConfigured}
+										>
+											{t('立即开始录制', 'Start Recording Now')}
+										</Button>
+									</div>
+								</div>
+							</form>
+						</LayerCard.Body>
+					</LayerCard>
+				</SectionRule>
+			</div>
+		</div>
 	)
 }

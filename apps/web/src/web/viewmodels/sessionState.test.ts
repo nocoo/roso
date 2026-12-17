@@ -15,6 +15,7 @@ import {
 	formatNotesAsMarkdown,
 	formatParalinguisticBadge,
 	formatScheduledWindow,
+	groupUpcomingMeetings,
 	hydrateMeetingDetail,
 	mergeTelemetryEntries,
 	parseTimelineNodeStartMs,
@@ -1966,25 +1967,31 @@ describe('sessionState ViewModel reducer', () => {
 			}),
 			'❚❚ Paused · Design Sync — Rosō',
 		)
+		assert.equal(formatDocumentTitle({ activeView: 'upcoming', locale: 'zh' }), '待开日程 — Rosō')
+		assert.equal(formatDocumentTitle({ activeView: 'upcoming', locale: 'en' }), 'Upcoming — Rosō')
+		assert.equal(formatDocumentTitle({ activeView: 'actions', locale: 'zh' }), '行动待办 — Rosō')
+		assert.equal(formatDocumentTitle({ activeView: 'actions', locale: 'en' }), 'Actions — Rosō')
 		assert.equal(
 			formatDocumentTitle({ activeView: 'review', locale: 'zh', activeTitle: 'Q4 规划' }),
-			'Q4 规划 · 会后复盘 — Rosō',
+			'Q4 规划 · 会议复盘 — Rosō',
 		)
 		assert.equal(
 			formatDocumentTitle({ activeView: 'review', locale: 'en', activeTitle: null }),
-			'Review — Rosō',
+			'Meeting Review — Rosō',
 		)
 		assert.equal(
 			formatDocumentTitle({ activeView: 'meetings', locale: 'zh' }),
-			'会议库 — Rosō · 个人会议智能工作台',
+			'会议记录 — Rosō · 个人会议智能工作台',
 		)
 		assert.equal(
 			formatDocumentTitle({ activeView: 'meetings', locale: 'en' }),
 			'Meetings — Rosō · Meeting Intelligence Workspace',
 		)
-		assert.equal(formatDocumentTitle({ activeView: 'live', locale: 'zh' }), '实时会议 — Rosō')
-		assert.equal(formatDocumentTitle({ activeView: 'tags', locale: 'en' }), 'Tags — Rosō')
-		assert.equal(formatDocumentTitle({ activeView: 'stats', locale: 'zh' }), '资源统计 — Rosō')
+		assert.equal(formatDocumentTitle({ activeView: 'live', locale: 'zh' }), '实时录制 — Rosō')
+		assert.equal(formatDocumentTitle({ activeView: 'live', locale: 'en' }), 'Live Session — Rosō')
+		assert.equal(formatDocumentTitle({ activeView: 'tags', locale: 'zh' }), '标签与系列 — Rosō')
+		assert.equal(formatDocumentTitle({ activeView: 'tags', locale: 'en' }), 'Tags & Series — Rosō')
+		assert.equal(formatDocumentTitle({ activeView: 'stats', locale: 'zh' }), '用量统计 — Rosō')
 		assert.equal(formatDocumentTitle({ activeView: 'stats', locale: 'en' }), 'Usage Stats — Rosō')
 		assert.equal(formatDocumentTitle({ activeView: 'vault-ai', locale: 'zh' }), '知识库 AI — Rosō')
 		assert.equal(
@@ -2081,6 +2088,39 @@ describe('sessionState ViewModel reducer', () => {
 		assert.match(
 			formatScheduledWindow('2026-12-18T09:30:00Z', '2026-12-18T10:15:00Z'),
 			/^\d{2}:\d{2}–\d{2}:\d{2}$/,
+		)
+
+		const now = new Date(2026, 11, 18, 9, 0, 0)
+		const preToday: MeetingDetail = {
+			...base,
+			id: 'm-today',
+			status: 'pre',
+			scheduledStartAt: new Date(2026, 11, 18, 14, 0, 0).toISOString(),
+		}
+		const preLater: MeetingDetail = {
+			...base,
+			id: 'm-later',
+			status: 'pre',
+			scheduledStartAt: new Date(2026, 11, 20, 10, 0, 0).toISOString(),
+		}
+		const preInvalid: MeetingDetail = {
+			...base,
+			id: 'm-bad',
+			status: 'pre',
+			scheduledStartAt: 'not-a-date',
+		}
+		const grouped = groupUpcomingMeetings([preToday, preLater, preUnscheduled, preInvalid], now)
+		assert.deepEqual(
+			grouped.today.map((m) => m.id),
+			['m-today'],
+		)
+		assert.deepEqual(
+			grouped.later.map((m) => m.id),
+			['m-later'],
+		)
+		assert.deepEqual(
+			grouped.unscheduled.map((m) => m.id),
+			['m-pre-3', 'm-bad'],
 		)
 	})
 })

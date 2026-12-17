@@ -242,7 +242,7 @@ export function ReviewView({
 		return (
 			<div className="flex flex-col gap-basalt-layout md:min-h-0 md:flex-1">
 				<PageHeader
-					title={t('会后复盘', 'Review')}
+					title={t('会议复盘', 'Meeting Review')}
 					description={t(
 						'音文同步回听 · 划选批注精修 · 插件交付物',
 						'Synced audio playback · AI note refinement · Plugin artifacts',
@@ -253,12 +253,12 @@ export function ReviewView({
 						icon={<Clapperboard />}
 						title={t('尚未选择要复盘的会议', 'No meeting selected')}
 						description={t(
-							'从会议库选择任意已完成会议，即可对照双轨录音阅读纪要并运行 PPTX 等后处理插件。',
+							'从会议记录选择任意已完成会议，即可对照双轨录音阅读纪要并运行 PPTX 等后处理插件。',
 							'Pick any completed meeting from Meetings to replay audio, refine notes, and run plugins.',
 						)}
 						action={
 							<Button icon={<Plus />} onClick={() => onOpenView('meetings')}>
-								{t('打开会议库', 'Open Meetings')}
+								{t('打开会议记录', 'Open Meetings')}
 							</Button>
 						}
 					/>
@@ -779,7 +779,7 @@ export function ReviewView({
 									<Text size="sm" className="leading-relaxed">
 										{meeting.notes.overview ||
 											meeting.overview ||
-											t('暂无会后总览', 'No summary yet')}
+											t('暂无会议总览', 'No summary yet')}
 									</Text>
 								</SectionRule>
 							</section>
@@ -823,9 +823,9 @@ export function ReviewView({
 											{meeting.notes.actions.length === 0 ? (
 												<li className="text-basalt-muted-foreground">{template.actionsEmpty}</li>
 											) : (
-												meeting.notes.actions.map((item) => (
+												meeting.notes.actions.map((item, idx) => (
 													<li
-														key={item.id}
+														key={`${item.id}-${idx}`}
 														className="flex items-start justify-between gap-basalt-space-md"
 													>
 														<div className="flex items-start gap-basalt-space-lg">
@@ -1112,7 +1112,7 @@ export function ReviewView({
 									<Empty
 										size="sm"
 										icon={<Sparkles />}
-										title={t('尚未生成会后产物', 'No deliverables generated yet')}
+										title={t('尚未生成交付产物', 'No deliverables generated yet')}
 										description={t(
 											'点击上方任意交付物卡片即可立即生成，历史产出将归档在此。',
 											'Pick any deliverable card above to generate; completed files will appear here.',
@@ -1151,7 +1151,7 @@ export function ReviewView({
 							onValueChange={(v) => setRightRailTab(v as 'playback' | 'copilot')}
 							options={[
 								{ value: 'playback', label: t('回听与信息', 'Playback') },
-								{ value: 'copilot', label: t('AI 复盘助手', 'AI Copilot') },
+								{ value: 'copilot', label: 'Rosō AI' },
 							]}
 						/>
 					) : null}
@@ -1161,7 +1161,7 @@ export function ReviewView({
 							<LayerCard.Header divided>
 								<div className="flex items-center gap-basalt-space-lg">
 									<Sparkles className="size-basalt-icon-lg shrink-0 text-basalt-link" />
-									<LayerCard.Title>{t('会后 AI 复盘助手', 'Post-Meeting Copilot')}</LayerCard.Title>
+									<LayerCard.Title>{t('Rosō AI 复盘助手', 'Rosō AI Review')}</LayerCard.Title>
 								</div>
 							</LayerCard.Header>
 							<LayerCard.Body
@@ -1202,7 +1202,7 @@ export function ReviewView({
 															meetingId: meeting.id,
 															scope: 'notes',
 															targetId: 'summary',
-															quote: t('复盘 Copilot 提炼', 'Review Copilot insight'),
+															quote: t('Rosō AI 提炼', 'Rosō AI insight'),
 															note: msg.text,
 														}).then(() =>
 															notify(t('已提交 AI 写入终版纪要', 'Sent to AI to update notes')),
@@ -1239,7 +1239,7 @@ export function ReviewView({
 									}}
 								>
 									<Input
-										aria-label={t('向复盘助手提问', 'Ask Review Copilot')}
+										aria-label={t('向 Rosō AI 提问', 'Ask Rosō AI')}
 										placeholder={t(
 											'追问决策依据、细节或行动项…',
 											'Ask about decisions, details, or actions…',

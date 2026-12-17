@@ -171,8 +171,8 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		expect(Math.max(...footerHValues) - Math.min(...footerHValues)).toBeLessThanOrEqual(0.5)
 		expect(Math.max(...footerYValues) - Math.min(...footerYValues)).toBeLessThanOrEqual(0.5)
 
-		// Check TagsView horizontal button row heights (including Toolbar move arrows)
-		await page.getByRole('button', { name: '标签管理' }).click()
+		// Check Tags & Series horizontal button row heights (including Toolbar move arrows)
+		await page.getByRole('button', { name: '标签与系列' }).click()
 		const tagRowHeights = await page
 			.locator('ul li button')
 			.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height))
@@ -180,7 +180,7 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		expect(Math.max(...tagRowHeights) - Math.min(...tagRowHeights)).toBeLessThanOrEqual(0.5)
 
 		// Return to Meetings library, verify compact row height + sync status badge, and test single meeting delete
-		await page.getByRole('button', { name: '会议库' }).click()
+		await page.getByRole('button', { name: '会议记录' }).click()
 		await expect(page.getByTestId('meeting-sync-badge').first()).toContainText('未同步')
 		const rowHeights = await page
 			.locator('.roso-meeting-row')
@@ -196,7 +196,7 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		await expect(page.getByTestId('sync-local-meeting-row')).toHaveCount(3)
 		await expect(page.getByTestId('sync-page-login-btn')).toBeVisible()
 
-		await page.getByRole('button', { name: '会议库' }).click()
+		await page.getByRole('button', { name: '会议记录' }).click()
 		await page.getByRole('button', { name: /待单删会议 Alpha/ }).click()
 		await page.getByRole('button', { name: '删除', exact: true }).click()
 		await expect(page.getByText('删除「待单删会议 Alpha」？')).toBeVisible()
@@ -259,8 +259,25 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		// Detail pane shows schedule window and attendees
 		await expect(page.getByText('Alice、Bob')).toBeVisible()
 
-		// One-click start enters live recording view
-		await upNext.getByRole('button', { name: '开始录制' }).click()
+		// Open dedicated Upcoming prep workspace, schedule another meeting, and start recording
+		await page.getByRole('button', { name: '筹备管理' }).click()
+		await expect(page).toHaveURL(/\/upcoming$/)
+		await expect(page.getByTestId('upcoming-view')).toBeVisible()
+		await expect(page.getByText('Alice · PM')).toBeVisible()
+
+		await page.getByRole('button', { name: '预约会议' }).click()
+		await page.getByLabel('预约会议标题').fill('新预约架构对齐')
+		await page.getByLabel('预约参会人').fill('Carol (Arch)')
+		await page.getByRole('button', { name: '保存日程' }).click()
+		await expect(page.getByText('已预约「新预约架构对齐」')).toBeVisible()
+		await expect(page.getByTestId('upcoming-meeting-row')).toHaveCount(2)
+
+		// One-click start from Upcoming enters live recording view
+		await page
+			.getByTestId('upcoming-meeting-row')
+			.first()
+			.getByRole('button', { name: '开始录制' })
+			.click()
 		await expect(page.getByRole('button', { name: '结束', exact: true })).toBeVisible({
 			timeout: 15_000,
 		})

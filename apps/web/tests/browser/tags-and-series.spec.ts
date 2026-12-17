@@ -5,7 +5,7 @@ test.describe('Tags management and cross-view tag filtering', () => {
 		page,
 	}) => {
 		await waitForBoot(page)
-		await page.getByRole('button', { name: '标签管理' }).click()
+		await page.getByRole('button', { name: '标签与系列' }).click()
 		await expect(page.getByRole('heading', { name: '新建标签' })).toBeVisible()
 
 		// Create first tag
@@ -37,7 +37,7 @@ test.describe('Tags management and cross-view tag filtering', () => {
 		// Reload and confirm order + edited name persisted in roso.sqlite
 		await page.reload()
 		await expect(page.getByText('Daemon 运行中')).toBeVisible()
-		await page.getByRole('button', { name: '标签管理' }).click()
+		await page.getByRole('button', { name: '标签与系列' }).click()
 		const listItems = page.locator('ul.divide-y > li')
 		await expect(listItems.nth(0)).toContainText('深度访谈')
 		await expect(listItems.nth(1)).toContainText('架构评审')
@@ -46,6 +46,12 @@ test.describe('Tags management and cross-view tag filtering', () => {
 		await page.getByRole('button', { name: '删除标签 架构评审' }).click()
 		await expect(page.getByText('已删除标签「架构评审」')).toBeVisible()
 		await expect(page.locator('ul.divide-y > li')).toHaveCount(1)
+
+		// Create a meeting series in the unified Tags & Series view
+		await page.getByLabel('新会议系列名称').fill('双周技术评审')
+		await page.getByRole('button', { name: '新建系列' }).click()
+		await expect(page.getByText('已创建系列「双周技术评审」')).toBeVisible()
+		await expect(page.getByText('双周技术评审').first()).toBeVisible()
 	})
 
 	test('filters Meetings library when clicking tag usage count in Tags view', async ({
@@ -74,7 +80,7 @@ test.describe('Tags management and cross-view tag filtering', () => {
 		})
 
 		await waitForBoot(page)
-		await page.getByRole('button', { name: '标签管理' }).click()
+		await page.getByRole('button', { name: '标签与系列' }).click()
 		await expect(page.getByRole('button', { name: '1 场会议' })).toBeVisible()
 
 		// Jump straight to Meetings library filtered by that tag

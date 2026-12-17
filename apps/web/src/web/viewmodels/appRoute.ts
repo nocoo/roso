@@ -30,10 +30,12 @@ function normalizePathname(pathname: string): string {
 }
 
 const VALID_VIEWS = new Set<AppViewTab>([
-	'meetings',
-	'vault-ai',
+	'upcoming',
 	'live',
+	'meetings',
 	'review',
+	'actions',
+	'vault-ai',
 	'tags',
 	'stats',
 	'sync',
@@ -60,6 +62,8 @@ export function parseAppRoute(pathname: string, search = ''): AppRoute {
 	const rawId = parts[1] ? safeDecode(parts[1]).trim() : ''
 	const meetingId = rawId || null
 
+	if (root === 'upcoming') return { view: 'upcoming', meetingId: null, tagId: null }
+	if (root === 'actions') return { view: 'actions', meetingId: null, tagId: null }
 	if (root === 'vault-ai') {
 		return rawId
 			? { view: 'vault-ai', meetingId: null, tagId: null, threadId: rawId }
@@ -77,6 +81,10 @@ export function parseAppRoute(pathname: string, search = ''): AppRoute {
 
 export function formatAppRoute(route: AppRoute): string {
 	switch (route.view) {
+		case 'upcoming':
+			return '/upcoming'
+		case 'actions':
+			return '/actions'
 		case 'meetings':
 			return route.tagId ? `/?tag=${encodeURIComponent(route.tagId)}` : '/'
 		case 'vault-ai':
@@ -145,6 +153,8 @@ export function deriveRouteFromState(
 			const meetingId = state.activeDetail?.id ?? state.activeMeetingId ?? null
 			return { view: 'review', meetingId, tagId: null }
 		}
+		case 'upcoming':
+		case 'actions':
 		case 'tags':
 		case 'stats':
 		case 'sync':
@@ -162,62 +172,64 @@ export function buildAppBreadcrumbs(input: {
 	activeVaultAiThreadTitle?: string | null
 }): AppBreadcrumbSegment[] {
 	const en = input.locale === 'en'
-	const workspace = en ? 'Workspace' : '工作区'
+	const prepare = en ? 'Prepare' : '筹备'
+	const liveGroup = en ? 'Live' : '现场'
+	const vault = en ? 'Vault' : '沉淀'
 	const system = en ? 'System' : '系统'
-	const meetings = en ? 'Meetings' : '会议库'
+	const upcoming = en ? 'Upcoming' : '待开日程'
+	const live = en ? 'Live Session' : '实时录制'
+	const meetings = en ? 'Meetings' : '会议记录'
+	const review = en ? 'Meeting Review' : '会议复盘'
+	const actions = en ? 'Actions' : '行动待办'
 	const vaultAi = en ? 'Vault AI' : '知识库 AI'
-	const live = en ? 'Live Meeting' : '实时会议'
-	const review = en ? 'Review' : '会后复盘'
-	const tags = en ? 'Tags' : '标签管理'
-	const stats = en ? 'Usage Stats' : '资源统计'
+	const tags = en ? 'Tags & Series' : '标签与系列'
+	const stats = en ? 'Usage Stats' : '用量统计'
 	const sync = en ? 'Cloud Sync' : '云端同步'
 	const settings = en ? 'Settings' : '设置'
 	const title = input.activeMeetingTitle?.trim() || ''
 	const threadTitle = input.activeVaultAiThreadTitle?.trim() || ''
 
 	switch (input.activeView) {
+		case 'upcoming':
+			return [{ label: prepare }, { label: upcoming }]
+		case 'live':
+			if (input.activeMeetingIsLive && title) {
+				return [
+					{ label: liveGroup },
+					{ label: live, href: '/live' },
+					{ label: title, truncate: true },
+				]
+			}
+			return [{ label: liveGroup }, { label: live }]
 		case 'meetings':
 			if (input.selectedTag) {
 				return [
-					{ label: workspace },
+					{ label: vault },
 					{ label: meetings, href: '/' },
 					{ label: input.selectedTag.name, truncate: true },
 				]
 			}
-			return [{ label: workspace }, { label: meetings }]
+			return [{ label: vault }, { label: meetings }]
+		case 'review':
+			if (title) {
+				return [{ label: vault }, { label: meetings, href: '/' }, { label: title, truncate: true }]
+			}
+			return [{ label: vault }, { label: meetings, href: '/' }, { label: review }]
+		case 'actions':
+			return [{ label: vault }, { label: actions }]
 		case 'vault-ai':
 			if (threadTitle) {
 				return [
-					{ label: workspace },
+					{ label: vault },
 					{ label: vaultAi, href: '/vault-ai' },
 					{ label: threadTitle, truncate: true },
 				]
 			}
-			return [{ label: workspace }, { label: vaultAi }]
-		case 'live':
-			if (input.activeMeetingIsLive && title) {
-				return [
-					{ label: workspace },
-					{ label: meetings, href: '/' },
-					{ label: live },
-					{ label: title, truncate: true },
-				]
-			}
-			return [{ label: workspace }, { label: live }]
-		case 'review':
-			if (title) {
-				return [
-					{ label: workspace },
-					{ label: meetings, href: '/' },
-					{ label: review },
-					{ label: title, truncate: true },
-				]
-			}
-			return [{ label: workspace }, { label: review }]
+			return [{ label: vault }, { label: vaultAi }]
 		case 'tags':
-			return [{ label: workspace }, { label: tags }]
+			return [{ label: vault }, { label: tags }]
 		case 'stats':
-			return [{ label: workspace }, { label: stats }]
+			return [{ label: system }, { label: stats }]
 		case 'sync':
 			return [{ label: system }, { label: sync }]
 		case 'settings':

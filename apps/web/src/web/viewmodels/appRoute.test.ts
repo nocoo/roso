@@ -82,6 +82,16 @@ describe('appRoute helpers', () => {
 			meetingId: null,
 			tagId: 't2',
 		})
+		assert.deepEqual(parseAppRoute('/upcoming'), {
+			view: 'upcoming',
+			meetingId: null,
+			tagId: null,
+		})
+		assert.deepEqual(parseAppRoute('/actions'), {
+			view: 'actions',
+			meetingId: null,
+			tagId: null,
+		})
 		assert.deepEqual(parseAppRoute('/live'), { view: 'live', meetingId: null, tagId: null })
 		assert.deepEqual(parseAppRoute('/live/mtg%201/'), {
 			view: 'live',
@@ -113,6 +123,8 @@ describe('appRoute helpers', () => {
 			tagId: null,
 		})
 
+		assert.equal(formatAppRoute({ view: 'upcoming', meetingId: null, tagId: null }), '/upcoming')
+		assert.equal(formatAppRoute({ view: 'actions', meetingId: null, tagId: null }), '/actions')
 		assert.equal(formatAppRoute({ view: 'meetings', meetingId: null, tagId: null }), '/')
 		assert.equal(
 			formatAppRoute({ view: 'meetings', meetingId: null, tagId: 'tag 1' }),
@@ -182,6 +194,16 @@ describe('appRoute helpers', () => {
 			meetingId: null,
 			tagId: null,
 		})
+		assert.deepEqual(deriveRouteFromState({ ...base, activeView: 'upcoming' }), {
+			view: 'upcoming',
+			meetingId: null,
+			tagId: null,
+		})
+		assert.deepEqual(deriveRouteFromState({ ...base, activeView: 'actions' }), {
+			view: 'actions',
+			meetingId: null,
+			tagId: null,
+		})
 		assert.deepEqual(deriveRouteFromState({ ...base, activeView: 'tags' }), {
 			view: 'tags',
 			meetingId: null,
@@ -205,9 +227,17 @@ describe('appRoute helpers', () => {
 	})
 
 	it('builds accurate breadcrumbs across all views and locales', () => {
+		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'upcoming', locale: 'zh' }), [
+			{ label: '筹备' },
+			{ label: '待开日程' },
+		])
+		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'upcoming', locale: 'en' }), [
+			{ label: 'Prepare' },
+			{ label: 'Upcoming' },
+		])
 		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'meetings', locale: 'zh' }), [
-			{ label: '工作区' },
-			{ label: '会议库' },
+			{ label: '沉淀' },
+			{ label: '会议记录' },
 		])
 		assert.deepEqual(
 			buildAppBreadcrumbs({
@@ -216,14 +246,22 @@ describe('appRoute helpers', () => {
 				selectedTag: { id: 't1', name: 'Architecture' },
 			}),
 			[
-				{ label: 'Workspace' },
+				{ label: 'Vault' },
 				{ label: 'Meetings', href: '/' },
 				{ label: 'Architecture', truncate: true },
 			],
 		)
+		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'actions', locale: 'zh' }), [
+			{ label: '沉淀' },
+			{ label: '行动待办' },
+		])
+		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'actions', locale: 'en' }), [
+			{ label: 'Vault' },
+			{ label: 'Actions' },
+		])
 		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'live', locale: 'zh' }), [
-			{ label: '工作区' },
-			{ label: '实时会议' },
+			{ label: '现场' },
+			{ label: '实时录制' },
 		])
 		assert.deepEqual(
 			buildAppBreadcrumbs({
@@ -233,15 +271,15 @@ describe('appRoute helpers', () => {
 				activeMeetingIsLive: true,
 			}),
 			[
-				{ label: 'Workspace' },
-				{ label: 'Meetings', href: '/' },
-				{ label: 'Live Meeting' },
+				{ label: 'Live' },
+				{ label: 'Live Session', href: '/live' },
 				{ label: 'Weekly Sync', truncate: true },
 			],
 		)
 		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'review', locale: 'en' }), [
-			{ label: 'Workspace' },
-			{ label: 'Review' },
+			{ label: 'Vault' },
+			{ label: 'Meetings', href: '/' },
+			{ label: 'Meeting Review' },
 		])
 		assert.deepEqual(
 			buildAppBreadcrumbs({
@@ -250,22 +288,21 @@ describe('appRoute helpers', () => {
 				activeMeetingTitle: 'Q4 架构评审',
 			}),
 			[
-				{ label: '工作区' },
-				{ label: '会议库', href: '/' },
-				{ label: '会后复盘' },
+				{ label: '沉淀' },
+				{ label: '会议记录', href: '/' },
 				{ label: 'Q4 架构评审', truncate: true },
 			],
 		)
 		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'tags', locale: 'zh' }), [
-			{ label: '工作区' },
-			{ label: '标签管理' },
+			{ label: '沉淀' },
+			{ label: '标签与系列' },
 		])
 		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'stats', locale: 'zh' }), [
-			{ label: '工作区' },
-			{ label: '资源统计' },
+			{ label: '系统' },
+			{ label: '用量统计' },
 		])
 		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'stats', locale: 'en' }), [
-			{ label: 'Workspace' },
+			{ label: 'System' },
 			{ label: 'Usage Stats' },
 		])
 		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'sync', locale: 'en' }), [
@@ -305,7 +342,7 @@ describe('appRoute helpers', () => {
 			{ view: 'vault-ai', meetingId: null, tagId: null },
 		)
 		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'vault-ai', locale: 'zh' }), [
-			{ label: '工作区' },
+			{ label: '沉淀' },
 			{ label: '知识库 AI' },
 		])
 		assert.deepEqual(
@@ -315,7 +352,7 @@ describe('appRoute helpers', () => {
 				activeVaultAiThreadTitle: 'Architecture Audit',
 			}),
 			[
-				{ label: 'Workspace' },
+				{ label: 'Vault' },
 				{ label: 'Vault AI', href: '/vault-ai' },
 				{ label: 'Architecture Audit', truncate: true },
 			],

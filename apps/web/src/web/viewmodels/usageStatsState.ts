@@ -68,8 +68,8 @@ const CATEGORY_META_TABLE: Record<
 		colorIndex: 2,
 	},
 	llm_copilot: {
-		zh: 'Copilot 问答',
-		en: 'Copilot Chat',
+		zh: 'Rosō AI 问答',
+		en: 'Rosō AI Chat',
 		shortZh: '问答',
 		shortEn: 'Chat',
 		group: 'llm',

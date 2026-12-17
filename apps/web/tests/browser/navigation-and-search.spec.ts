@@ -10,21 +10,29 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await expect(page.getByText('还没有会议记录')).toBeVisible()
 		await expect(page.getByRole('button', { name: '批量选择' })).toBeHidden()
 
-		// Empty Live view
-		await page.getByRole('button', { name: '实时会议' }).click()
-		await expect(page.getByText('当前没有进行中的会议')).toBeVisible()
+		// Empty Upcoming view
+		await page.getByRole('button', { name: '待开日程' }).click()
+		await expect(page.getByText('暂无待开日程')).toBeVisible()
 
-		// Empty Review view
-		await page.getByRole('button', { name: '会后复盘' }).click()
-		await expect(page.getByText('尚未选择要复盘的会议')).toBeVisible()
+		// Idle Live view renders actionable Quick Start Lobby
+		await page.getByRole('button', { name: '实时录制' }).click()
+		await expect(page.getByTestId('live-start-lobby')).toBeVisible()
+		await expect(page.getByTestId('live-quick-start')).toBeVisible()
 
-		// Empty Tags view
-		await page.getByRole('button', { name: '标签管理' }).click()
+		// Empty Actions view
+		await page.getByRole('button', { name: '行动待办' }).click()
+		await expect(page.getByTestId('actions-view')).toBeVisible()
+		await expect(page.getByText('暂无未完成的行动待办')).toBeVisible()
+
+		// Empty Tags & Series view
+		await page.getByRole('button', { name: '标签与系列' }).click()
 		await expect(page.getByText('还没有任何标签')).toBeVisible()
+		await expect(page.getByText('还没有会议系列')).toBeVisible()
 
-		// Settings view reachable
+		// Settings view reachable (including Open Platform · MCP)
 		await page.getByRole('button', { name: '设置' }).click()
 		await expect(page.getByRole('heading', { name: '工作区' })).toBeVisible()
+		await expect(page.locator('#set-open-platform')).toBeVisible()
 
 		// Sidebar collapse & expand + unified monitor dock & inspector popover
 		const dockTrigger = page.getByRole('button', { name: '系统与 AI 监控面板' })
@@ -91,8 +99,10 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await expect(localeBtn).toBeVisible()
 		await localeBtn.click()
 		await expect(page.locator('html')).toHaveAttribute('lang', 'en')
+		await expect(page.getByRole('button', { name: 'Upcoming', exact: true })).toBeVisible()
+		await expect(page.getByRole('button', { name: 'Live Session', exact: true })).toBeVisible()
 		await expect(page.getByRole('button', { name: 'Meetings', exact: true })).toBeVisible()
-		await expect(page.getByRole('button', { name: 'Live', exact: true })).toBeVisible()
+		await expect(page.getByRole('button', { name: 'Actions', exact: true })).toBeVisible()
 		await expect(page.getByRole('button', { name: 'Settings', exact: true })).toBeVisible()
 
 		const settingsAfterEn = await (await page.request.get('/api/settings')).json()
@@ -100,7 +110,7 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 
 		await localeBtn.click()
 		await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN')
-		await expect(page.getByRole('button', { name: '会议库' })).toBeVisible()
+		await expect(page.getByRole('button', { name: '会议记录' })).toBeVisible()
 	})
 
 	test('searches meetings via CommandPalette FTS5, filters library, handles no-match state, and jumps directly', async ({
@@ -130,7 +140,7 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 
 		// Apply filter to Meetings library with a keyword unique to meeting 2
 		await searchInput.fill('路线图')
-		await page.getByText('在会议库中筛选「路线图」').click()
+		await page.getByText('在会议记录中筛选「路线图」').click()
 		await expect(page.getByText('搜索：路线图')).toBeVisible()
 		await expect(
 			page.locator('.roso-meeting-row', { hasText: 'Q4 桌面端路线图评审' }),
@@ -149,7 +159,7 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await page.keyboard.press(process.platform === 'darwin' ? 'Meta+k' : 'Control+k')
 		await expect(searchInput).toBeVisible()
 		await searchInput.fill('不存在的关键词XYZ')
-		await page.getByText('在会议库中筛选「不存在的关键词XYZ」').click()
+		await page.getByText('在会议记录中筛选「不存在的关键词XYZ」').click()
 		await expect(page.getByText('没有匹配「不存在的关键词XYZ」的会议')).toBeVisible()
 		await page.getByRole('button', { name: '清除筛选' }).first().click()
 		await expect(page.getByText('SQLite 双库存储架构定稿').first()).toBeVisible()
@@ -194,15 +204,30 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await waitForBoot(page)
 		const breadcrumb = page.getByRole('navigation', { name: '面包屑导航' })
 
-		// 1. Verify top breadcrumbs and URLs across all top-level views
+		// 1. Verify top breadcrumbs and URLs across all 4 lifecycle partitions
 		await expect(page).toHaveURL(/\/$/)
-		await expect(breadcrumb).toContainText('工作区')
-		await expect(breadcrumb).toContainText('会议库')
+		await expect(breadcrumb).toContainText('沉淀')
+		await expect(breadcrumb).toContainText('会议记录')
 
-		await page.getByRole('button', { name: '标签管理' }).click()
+		await page.getByRole('button', { name: '待开日程' }).click()
+		await expect(page).toHaveURL(/\/upcoming$/)
+		await expect(breadcrumb).toContainText('筹备')
+		await expect(breadcrumb).toContainText('待开日程')
+
+		await page.getByRole('button', { name: '实时录制' }).click()
+		await expect(page).toHaveURL(/\/live$/)
+		await expect(breadcrumb).toContainText('现场')
+		await expect(breadcrumb).toContainText('实时录制')
+
+		await page.getByRole('button', { name: '行动待办' }).click()
+		await expect(page).toHaveURL(/\/actions$/)
+		await expect(breadcrumb).toContainText('沉淀')
+		await expect(breadcrumb).toContainText('行动待办')
+
+		await page.getByRole('button', { name: '标签与系列' }).click()
 		await expect(page).toHaveURL(/\/tags$/)
-		await expect(breadcrumb).toContainText('工作区')
-		await expect(breadcrumb).toContainText('标签管理')
+		await expect(breadcrumb).toContainText('沉淀')
+		await expect(breadcrumb).toContainText('标签与系列')
 
 		await page.getByRole('button', { name: '云端同步', exact: true }).click()
 		await expect(page).toHaveURL(/\/sync$/)
@@ -214,21 +239,19 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await expect(breadcrumb).toContainText('系统')
 		await expect(breadcrumb).toContainText('设置')
 
-		await page.getByRole('button', { name: '实时会议' }).click()
-		await expect(page).toHaveURL(/\/live$/)
-		await expect(breadcrumb).toContainText('工作区')
-		await expect(breadcrumb).toContainText('实时会议')
-
-		// 2. Navigate back to Meetings and enter Review
-		await page.getByRole('button', { name: '会议库', exact: true }).click()
+		// 2. Navigate back to Meetings and enter Review (Sidebar keeps Meetings active)
+		await page.getByRole('button', { name: '会议记录', exact: true }).click()
 		await expect(page).toHaveURL(/\/$/)
 		await page.getByRole('button', { name: '打开复盘' }).click()
 
 		await expect(page).toHaveURL(new RegExp(`/review/${seeded.id}$`))
 		await expect(page.getByText(/notes\.md · 终版/)).toBeVisible()
-		await expect(breadcrumb).toContainText('工作区')
-		await expect(breadcrumb.getByRole('link', { name: '会议库' })).toHaveAttribute('href', '/')
-		await expect(breadcrumb).toContainText('会后复盘')
+		await expect(page.getByRole('button', { name: '会议记录', exact: true })).toHaveAttribute(
+			'aria-current',
+			'page',
+		)
+		await expect(breadcrumb).toContainText('沉淀')
+		await expect(breadcrumb.getByRole('link', { name: '会议记录' })).toHaveAttribute('href', '/')
 		await expect(breadcrumb).toContainText('架构历史回退评审')
 
 		// 3. Back button sits to the left of the Review title and triggers browser back/forward cleanly
@@ -257,7 +280,7 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await expect(page).toHaveURL(new RegExp(`/review/${seeded.id}$`))
 
 		// 4. Breadcrumb link navigates in-app to Meetings and supports browser Back
-		await breadcrumb.getByRole('link', { name: '会议库' }).click()
+		await breadcrumb.getByRole('link', { name: '会议记录' }).click()
 		await expect(page).toHaveURL(/\/$/)
 		await page.goBack()
 		await expect(page).toHaveURL(new RegExp(`/review/${seeded.id}$`))
@@ -274,6 +297,6 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await expect(page.getByText('Daemon 运行中')).toBeVisible()
 		await page.getByTestId('page-back-button').click()
 		await expect(page).toHaveURL(/\/$/)
-		await expect(breadcrumb).toContainText('会议库')
+		await expect(breadcrumb).toContainText('会议记录')
 	})
 })

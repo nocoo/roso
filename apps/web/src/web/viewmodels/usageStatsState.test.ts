@@ -30,6 +30,8 @@ describe('usageStatsState pure ViewModel helpers', () => {
 			assert.ok(en.shortLabel.length > 0)
 			assert.ok(zh.colorIndex >= 0)
 		}
+		assert.equal(getUsageCategoryMeta('llm_copilot', 'zh').label, 'Rosō AI 问答')
+		assert.equal(getUsageCategoryMeta('llm_copilot', 'en').label, 'Rosō AI Chat')
 	})
 
 	it('formats compact numbers, bytes, audio length, duration, and latencies', () => {

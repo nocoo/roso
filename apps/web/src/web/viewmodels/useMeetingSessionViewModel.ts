@@ -1,6 +1,7 @@
 import { toast } from '@nocoo/basalt'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
+	AggregatedActionItem,
 	AiTelemetryEntry,
 	AppSettings,
 	AudioIntelHealth,
@@ -9,6 +10,7 @@ import type {
 	CloudSyncOverviewPayload,
 	CloudSyncStatus,
 	LiveWsEvent,
+	MeetingAttendee,
 	MeetingDetail,
 	MeetingLiveTranslateState,
 	MeetingScene,
@@ -62,6 +64,38 @@ export interface CreateMeetingFormInput {
 	tagIds?: string[]
 	agenda: string
 	translationEnabled: boolean
+}
+
+export interface CreateScheduledMeetingInput {
+	title: string
+	scene: MeetingScene
+	mode: RecordingMode
+	seriesId?: string
+	tagIds?: string[]
+	agenda?: string
+	description?: string
+	scheduledStartAt?: string
+	scheduledEndAt?: string
+	attendees?: MeetingAttendee[]
+	translationEnabled?: boolean
+}
+
+export interface UpdateMeetingDetailsPatch {
+	title?: string
+	mode?: RecordingMode
+	seriesId?: string | null
+	tagIds?: string[]
+	agenda?: string
+	description?: string
+	scheduledStartAt?: string | null
+	scheduledEndAt?: string | null
+	attendees?: MeetingAttendee[]
+	context?: {
+		content: string
+		mode?: 'upsert_section' | 'append' | 'replace'
+		sectionId?: string
+		title?: string
+	}
 }
 
 function readWindowLocation(): { pathname: string; search: string; rosoIdx: number } {
@@ -158,6 +192,17 @@ export function useMeetingSessionViewModel() {
 		return data.thread
 	}, [])
 
+	const refreshOpenActionsCount = useCallback(async () => {
+		try {
+			const res = await fetch('/api/actions?status=open')
+			if (!res.ok) return
+			const data = (await res.json()) as { total: number }
+			setState((prev) => ({ ...prev, openActionsCount: data.total }))
+		} catch {
+			// Ignore background badge refresh errors
+		}
+	}, [])
+
 	const applyRoute = useCallback(
 		(route: AppRoute, mode: 'push' | 'replace' | 'pop') => {
 			const seq = ++navSeqRef.current
@@ -222,6 +267,8 @@ export function useMeetingSessionViewModel() {
 			}
 
 			if (
+				route.view === 'upcoming' ||
+				route.view === 'actions' ||
 				route.view === 'tags' ||
 				route.view === 'stats' ||
 				route.view === 'sync' ||
@@ -329,6 +376,7 @@ export function useMeetingSessionViewModel() {
 					tagsRes,
 					seriesRes,
 					vaultAiRes,
+					actionsRes,
 				] = await Promise.all([
 					fetch('/api/live'),
 					fetch('/api/settings'),
@@ -338,6 +386,7 @@ export function useMeetingSessionViewModel() {
 					fetch('/api/tags'),
 					fetch('/api/series'),
 					fetch('/api/vault-ai/threads'),
+					fetch('/api/actions?status=open'),
 				])
 
 				const liveData = liveRes.ok
@@ -373,6 +422,9 @@ export function useMeetingSessionViewModel() {
 				const vaultAiData = vaultAiRes.ok
 					? ((await vaultAiRes.json()) as { threads: VaultAiThreadSummary[] })
 					: { threads: [] }
+				const actionsData = actionsRes.ok
+					? ((await actionsRes.json()) as { actions: AggregatedActionItem[]; total: number })
+					: { actions: [], total: 0 }
 
 				const liveMtg = meetingsData.meetings.find(
 					(m) => m.status === 'live' || m.status === 'paused',
@@ -396,6 +448,7 @@ export function useMeetingSessionViewModel() {
 					tags: tagsData.tags,
 					series: seriesData.series,
 					vaultAiThreads: vaultAiData.threads,
+					openActionsCount: actionsData.total,
 					plugins: pluginsData.plugins,
 					pluginRuns: pluginsData.runs,
 					helperReachable: Boolean(liveData.helper?.reachable),
@@ -620,6 +673,9 @@ export function useMeetingSessionViewModel() {
 							'replace',
 						)
 					}
+					if (parsed.type === 'notes_updated' || parsed.type === 'meeting_deleted') {
+						void refreshOpenActionsCount()
+					}
 					if (parsed.type === 'meeting_auto_ended') {
 						const isEn = typeof document !== 'undefined' && document.documentElement.lang === 'en'
 						if (parsed.reason === 'ai_farewell') {
@@ -697,7 +753,7 @@ export function useMeetingSessionViewModel() {
 			window.removeEventListener('online', onOnline)
 			wsRef.current?.close()
 		}
-	}, [commitHistory, fetchMeetingDetail, syncLiveSnapshot])
+	}, [commitHistory, fetchMeetingDetail, refreshOpenActionsCount, syncLiveSnapshot])
 
 	const setView = useCallback(
 		(view: AppViewTab) => {
@@ -1161,15 +1217,139 @@ export function useMeetingSessionViewModel() {
 		[],
 	)
 
-	const toggleAction = useCallback(async (meetingId: string, actionId: string) => {
-		const res = await fetch(
-			`/api/meetings/${encodeURIComponent(meetingId)}/actions/${encodeURIComponent(actionId)}/toggle`,
-			{ method: 'POST' },
-		)
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const { meeting } = (await res.json()) as { meeting: MeetingDetail }
-		setState((prev) => hydrateMeetingDetail(prev, meeting))
+	const createScheduledMeeting = useCallback(async (input: CreateScheduledMeetingInput) => {
+		setBusyAction(true)
+		try {
+			const res = await fetch('/api/meetings', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					...(input.title.trim() ? { title: input.title.trim() } : {}),
+					scene: input.scene,
+					mode: input.mode,
+					seriesId: input.seriesId || undefined,
+					tagIds: input.tagIds,
+					agenda: input.agenda,
+					description: input.description,
+					scheduledStartAt: input.scheduledStartAt || undefined,
+					scheduledEndAt: input.scheduledEndAt || undefined,
+					attendees: input.attendees && input.attendees.length > 0 ? input.attendees : undefined,
+					...(input.translationEnabled !== undefined
+						? { translation: { enabled: input.translationEnabled } }
+						: {}),
+				}),
+			})
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as {
+					message?: string
+					error?: string
+				}
+				throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+			}
+			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+			setState((prev) => hydrateMeetingDetail(prev, meeting))
+			return meeting
+		} finally {
+			setBusyAction(false)
+		}
 	}, [])
+
+	const updateMeetingDetails = useCallback(
+		async (meetingId: string, patch: UpdateMeetingDetailsPatch) => {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(patch),
+			})
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as {
+					message?: string
+					error?: string
+				}
+				throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+			}
+			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+			setState((prev) => hydrateMeetingDetail(prev, meeting))
+			return meeting
+		},
+		[],
+	)
+
+	const fetchMeetingContextMarkdown = useCallback(async (meetingId: string) => {
+		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/markdown/context.md`)
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { content: string }
+		return data.content
+	}, [])
+
+	const fetchActions = useCallback(
+		async (options?: {
+			status?: 'open' | 'done' | 'all'
+			seriesId?: string
+			owner?: string
+			limit?: number
+		}) => {
+			const params = new URLSearchParams()
+			if (options?.status) params.set('status', options.status)
+			if (options?.seriesId) params.set('seriesId', options.seriesId)
+			if (options?.owner?.trim()) params.set('owner', options.owner.trim())
+			if (options?.limit) params.set('limit', String(options.limit))
+			const qs = params.toString()
+			const res = await fetch(`/api/actions${qs ? `?${qs}` : ''}`)
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const data = (await res.json()) as { actions: AggregatedActionItem[]; total: number }
+			if (
+				(!options?.status || options.status === 'open') &&
+				!options?.seriesId &&
+				!options?.owner?.trim() &&
+				!options?.limit
+			) {
+				setState((prev) => ({ ...prev, openActionsCount: data.total }))
+			}
+			return data.actions
+		},
+		[],
+	)
+
+	const setActionStatus = useCallback(
+		async (meetingId: string, actionId: string, done: boolean) => {
+			const res = await fetch(
+				`/api/meetings/${encodeURIComponent(meetingId)}/actions/${encodeURIComponent(actionId)}`,
+				{
+					method: 'PATCH',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ done }),
+				},
+			)
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as { error?: string }
+				throw new Error(errBody.error || `HTTP ${res.status}`)
+			}
+			const data = (await res.json()) as { meeting?: MeetingDetail }
+			if (data.meeting) {
+				const updated = data.meeting
+				setState((prev) =>
+					prev.activeDetail?.id === updated.id ? hydrateMeetingDetail(prev, updated) : prev,
+				)
+			}
+			void refreshOpenActionsCount()
+		},
+		[refreshOpenActionsCount],
+	)
+
+	const toggleAction = useCallback(
+		async (meetingId: string, actionId: string) => {
+			const res = await fetch(
+				`/api/meetings/${encodeURIComponent(meetingId)}/actions/${encodeURIComponent(actionId)}/toggle`,
+				{ method: 'POST' },
+			)
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+			setState((prev) => hydrateMeetingDetail(prev, meeting))
+			void refreshOpenActionsCount()
+		},
+		[refreshOpenActionsCount],
+	)
 
 	const submitAnnotation = useCallback(
 		async (input: {
@@ -1676,6 +1856,7 @@ export function useMeetingSessionViewModel() {
 		replaceRoute,
 		goBack,
 		createAndStartMeeting,
+		createScheduledMeeting,
 		pauseOrResumeLive,
 		resumeMeeting,
 		endLiveMeeting,
@@ -1683,6 +1864,11 @@ export function useMeetingSessionViewModel() {
 		deleteMeeting,
 		renameMeeting,
 		updateMeetingMeta,
+		updateMeetingDetails,
+		fetchMeetingContextMarkdown,
+		fetchActions,
+		setActionStatus,
+		refreshOpenActionsCount,
 		createTag,
 		updateTag,
 		reorderTags,

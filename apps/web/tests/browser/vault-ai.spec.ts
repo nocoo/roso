@@ -17,7 +17,7 @@ test.describe('Standalone Vault AI Page', () => {
 		})
 
 		await waitForBoot(page)
-		await expect(page.getByRole('heading', { name: '会议库' })).toBeVisible()
+		await expect(page.getByRole('heading', { name: '会议记录' })).toBeVisible()
 
 		// Navigate to standalone Vault AI page from sidebar
 		await page.getByRole('button', { name: '知识库 AI' }).first().click()
@@ -58,7 +58,7 @@ test.describe('Standalone Vault AI Page', () => {
 		await expect(page).toHaveURL(/\/review\//)
 
 		// Return to Meetings library, multi-select 1 meeting, and launch scoped Vault AI analysis
-		await page.getByRole('button', { name: '会议库', exact: true }).click()
+		await page.getByRole('button', { name: '会议记录', exact: true }).click()
 		await page.getByRole('button', { name: '批量选择' }).click()
 		await page.getByRole('checkbox', { name: '选择 边缘网关架构评审' }).click()
 		await page.getByTestId('batch-vault-ai-btn').click()

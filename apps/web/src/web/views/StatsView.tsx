@@ -73,7 +73,7 @@ export function StatsView({
 			setStats(data)
 		} catch (err) {
 			toast.danger(
-				err instanceof Error ? err.message : t('加载资源统计失败', 'Failed to load usage stats'),
+				err instanceof Error ? err.message : t('加载用量统计失败', 'Failed to load usage stats'),
 			)
 		} finally {
 			setLoading(false)
@@ -118,7 +118,7 @@ export function StatsView({
 	return (
 		<div className="flex min-h-0 flex-1 flex-col gap-basalt-layout" data-testid="stats-view">
 			<PageHeader
-				title={t('资源与 API 统计', 'Resource & API Stats')}
+				title={t('用量统计', 'Usage Stats')}
 				description={t(
 					'汇总全部会议的时长、逐字稿与译文长度、音频产物占用、各模型 API 请求与 Token 消耗',
 					'Aggregate meeting durations, transcript length, disk footprint, API requests, and token consumption',

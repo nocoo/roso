@@ -107,8 +107,8 @@ const CATEGORY_META: Record<
 		icon: FileText,
 	},
 	copilot: {
-		label: 'Copilot',
-		labelEn: 'Copilot',
+		label: 'Rosō AI',
+		labelEn: 'Rosō AI',
 		shortLabel: '问答',
 		shortLabelEn: 'Chat',
 		icon: Bot,

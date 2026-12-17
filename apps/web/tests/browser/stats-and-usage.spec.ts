@@ -21,7 +21,7 @@ test.describe('Resource stats page and review usage visualization', () => {
 		await waitForBoot(page)
 
 		// Navigate via sidebar nav item to /stats
-		await page.getByRole('button', { name: '资源统计' }).click()
+		await page.getByRole('button', { name: '用量统计' }).click()
 		await expect(page).toHaveURL(/\/stats$/)
 		await expect(page.getByTestId('stats-view')).toBeVisible()
 		await expect(page.getByText('会议与总时长')).toBeVisible()

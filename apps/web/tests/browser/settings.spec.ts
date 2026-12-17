@@ -13,6 +13,10 @@ test.describe('Settings persistence, dedicated translation LLM, connection tests
 		await expect(page.getByRole('link', { name: '本地音频智能' })).toBeVisible()
 		await expect(page.getByRole('link', { name: '翻译' })).toBeVisible()
 		await expect(page.getByRole('link', { name: '语音同传' })).toBeVisible()
+		await expect(page.getByRole('link', { name: '开放平台 · MCP' })).toBeVisible()
+		await expect(page.locator('#set-open-platform')).toContainText('10 个工具')
+		await expect(page.getByLabel('Daemon 本地端点')).toHaveValue('http://127.0.0.1:37068')
+		await expect(page.getByLabel('CLI 启动命令')).toHaveValue('pnpm run roso -- mcp serve')
 		await expect(page.getByTestId('cloud-sync-login-btn')).toBeVisible()
 		await expect(page.getByLabel('同步服务端点')).toHaveValue('https://roso-sync.worker.hexly.ai')
 		await expect(

@@ -144,6 +144,8 @@ export function MeetingsView({
 	series,
 	selectedTagId,
 	onSelectTag,
+	selectedSeriesId: controlledSeriesId,
+	onSelectSeries,
 	searchQuery,
 	matchedMeetingIds,
 	onSearchQueryChange,
@@ -173,6 +175,8 @@ export function MeetingsView({
 	series: MeetingSeries[]
 	selectedTagId: string | null
 	onSelectTag: (tagId: string | null) => void
+	selectedSeriesId?: string | null
+	onSelectSeries?: (seriesId: string | null) => void
 	searchQuery: string
 	matchedMeetingIds?: string[] | null
 	onSearchQueryChange: (query: string) => void
@@ -209,7 +213,9 @@ export function MeetingsView({
 	const { locale, t } = useI18n()
 	const [selectMode, setSelectMode] = useState(false)
 	const [selected, setSelected] = useState<string[]>([])
-	const [selectedSeriesId, setSelectedSeriesId] = useState<string | null>(null)
+	const [internalSeriesId, setInternalSeriesId] = useState<string | null>(null)
+	const selectedSeriesId = controlledSeriesId !== undefined ? controlledSeriesId : internalSeriesId
+	const setSelectedSeriesId = onSelectSeries ?? setInternalSeriesId
 	const [syncFilter, setSyncFilter] = useState<'all' | 'synced' | 'unsynced'>('all')
 	const [creating, setCreating] = useState(false)
 	const [presetParentId, setPresetParentId] = useState<string | undefined>(undefined)
@@ -283,7 +289,7 @@ export function MeetingsView({
 	return (
 		<div className="roso-view-split">
 			<PageHeader
-				title={t('会议库', 'Meetings')}
+				title={t('会议记录', 'Meetings')}
 				description={t(
 					`${meetings.length} 场 · 本地知识库`,
 					`${meetings.length} meetings · Local Vault`,
@@ -579,7 +585,20 @@ export function MeetingsView({
 					<LayerCard className="roso-split-pane roso-split-pane-list">
 						<LayerCard.Body className="roso-split-scroll space-y-basalt-layout">
 							{upcoming.length > 0 ? (
-								<SectionRule title={t('待开会议 · Up Next', 'Up Next')}>
+								<SectionRule
+									title={t('即将开始 · 待开日程', 'Up Next')}
+									actions={
+										<Button
+											size="sm"
+											variant="ghost"
+											icon={<ArrowRight />}
+											className="shrink-0 whitespace-nowrap"
+											onClick={() => onOpenView('upcoming')}
+										>
+											{t('筹备管理', 'Prepare')}
+										</Button>
+									}
+								>
 									<div className="flex flex-col gap-0.5" data-testid="up-next-list">
 										{upcoming.map((meeting) => {
 											const isCurrent = meeting.id === active?.id
@@ -1023,7 +1042,7 @@ export function MeetingsView({
 											active.overview ||
 											active.agenda ||
 											t(
-												'尚未生成会后总览，进入现场或复盘查看详情。',
+												'尚未生成会议总览，进入现场或复盘查看详情。',
 												'No summary yet. Open Live or Review for details.',
 											)}
 									</Text>
@@ -1446,7 +1465,7 @@ export function NewMeetingModal({
 					<DialogTitle>{t('新建会议', 'New Meeting')}</DialogTitle>
 					<DialogDescription>
 						{t(
-							'配置录音轨道、所属系列与会前议程；标题默认按开始时间生成并在会中自动演进。',
+							'配置录音轨道、所属系列与会议议程；标题默认按开始时间生成并在录制过程中自动演进。',
 							'Configure audio tracks, series, and agenda. The title auto-evolves as the meeting unfolds.',
 						)}
 					</DialogDescription>
@@ -1457,7 +1476,7 @@ export function NewMeetingModal({
 						<Input
 							aria-label={t('标题', 'Title')}
 							placeholder={t(
-								`默认 ${defaultTitlePreview} · 会中 Roso 自动更新`,
+								`默认 ${defaultTitlePreview} · 录制时 Rosō 自动更新`,
 								`Default ${defaultTitlePreview} · auto-updated by Rosō`,
 							)}
 							value={title}
@@ -1535,7 +1554,7 @@ export function NewMeetingModal({
 							<Text size="sm" tone="muted">
 								{translate
 									? t('远端自动翻译 · 同语种智能跳过', 'Auto-translate · skips same language')
-									: t('默认关闭，会中可随时开启', 'Off by default, toggle anytime while live')}
+									: t('默认关闭，录制时可随时开启', 'Off by default, toggle anytime while live')}
 							</Text>
 						</div>
 					</Field>
@@ -1545,7 +1564,7 @@ export function NewMeetingModal({
 							aria-label={t('议程', 'Agenda')}
 							rows={4}
 							placeholder={t(
-								'可选 · 填写会前议程或背景要点',
+								'可选 · 填写讨论议程或背景要点',
 								'Optional · agenda or background notes',
 							)}
 							value={agenda}

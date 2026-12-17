@@ -5571,7 +5571,7 @@ export class MeetingOrchestrator {
 		const telemetryId = this.emitTelemetry({
 			kind: 'copilot',
 			status: 'running',
-			label: 'Copilot 思考中…',
+			label: 'Rosō AI 思考中…',
 			meetingId,
 		})
 		const t0 = performance.now()
@@ -5604,7 +5604,7 @@ export class MeetingOrchestrator {
 				id: telemetryId,
 				kind: 'copilot',
 				status: 'ok',
-				label: 'Copilot 已回复',
+				label: 'Rosō AI 已回复',
 				latencyMs,
 				meetingId,
 			})
@@ -5631,7 +5631,7 @@ export class MeetingOrchestrator {
 				id: telemetryId,
 				kind: 'copilot',
 				status: 'error',
-				label: 'Copilot 请求失败',
+				label: 'Rosō AI 请求失败',
 				detail: err instanceof Error ? err.message : undefined,
 				latencyMs,
 				meetingId,

@@ -159,7 +159,7 @@ export function TagPicker({
 }) {
 	const { t } = useI18n()
 	const resolvedEmpty =
-		emptyHint ?? t('暂无标签 · 前往左侧「标签管理」新建', 'No tags yet · create in Tags view')
+		emptyHint ?? t('暂无标签 · 前往左侧「标签与系列」新建', 'No tags yet · create in Tags & Series')
 	if (tags.length === 0) {
 		return (
 			<Text tone="muted" size="sm">

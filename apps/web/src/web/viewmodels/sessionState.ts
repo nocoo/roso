@@ -27,10 +27,12 @@ import type {
 } from '../../shared/types.ts'
 
 export type AppViewTab =
-	| 'meetings'
-	| 'vault-ai'
+	| 'upcoming'
 	| 'live'
+	| 'meetings'
 	| 'review'
+	| 'actions'
+	| 'vault-ai'
 	| 'tags'
 	| 'stats'
 	| 'sync'
@@ -83,6 +85,7 @@ export interface MeetingSessionState {
 	liveTranslateFlushSeq: number
 	usageRevision: number
 	lastUsageMeetingId: string | null
+	openActionsCount: number
 	vaultAiThreads: VaultAiThreadSummary[]
 	activeVaultAiThreadId: string | null
 	activeVaultAiThread: VaultAiThreadDetail | null
@@ -120,6 +123,7 @@ export function createInitialSessionState(): MeetingSessionState {
 		liveTranslateFlushSeq: 0,
 		usageRevision: 0,
 		lastUsageMeetingId: null,
+		openActionsCount: 0,
 		vaultAiThreads: [],
 		activeVaultAiThreadId: null,
 		activeVaultAiThread: null,
@@ -193,6 +197,37 @@ export function formatScheduledWindow(startIso?: string, endIso?: string): strin
 	const end = new Date(endIso)
 	if (Number.isNaN(end.getTime())) return fmt(start)
 	return `${fmt(start)}–${fmt(end)}`
+}
+
+export function groupUpcomingMeetings(
+	upcoming: readonly MeetingSummary[],
+	now: Date = new Date(),
+): {
+	today: MeetingSummary[]
+	later: MeetingSummary[]
+	unscheduled: MeetingSummary[]
+} {
+	const today: MeetingSummary[] = []
+	const later: MeetingSummary[] = []
+	const unscheduled: MeetingSummary[] = []
+	const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999)
+	for (const m of upcoming) {
+		if (!m.scheduledStartAt) {
+			unscheduled.push(m)
+			continue
+		}
+		const start = new Date(m.scheduledStartAt)
+		if (Number.isNaN(start.getTime())) {
+			unscheduled.push(m)
+			continue
+		}
+		if (start.getTime() <= endOfToday.getTime()) {
+			today.push(m)
+		} else {
+			later.push(m)
+		}
+	}
+	return { today, later, unscheduled }
 }
 
 export function hydrateMeetingDetail(
@@ -1818,17 +1853,23 @@ export function formatDocumentTitle(options: {
 	}
 
 	switch (activeView) {
-		case 'review': {
-			const cleanTitle = activeTitle?.trim()
-			if (cleanTitle) {
-				return en ? `${cleanTitle} · Review — Rosō` : `${cleanTitle} · 会后复盘 — Rosō`
-			}
-			return en ? 'Review — Rosō' : '会后复盘 — Rosō'
-		}
+		case 'upcoming':
+			return en ? 'Upcoming — Rosō' : '待开日程 — Rosō'
+		case 'live':
+			return en ? 'Live Session — Rosō' : '实时录制 — Rosō'
 		case 'meetings':
 			return en
 				? 'Meetings — Rosō · Meeting Intelligence Workspace'
-				: '会议库 — Rosō · 个人会议智能工作台'
+				: '会议记录 — Rosō · 个人会议智能工作台'
+		case 'review': {
+			const cleanTitle = activeTitle?.trim()
+			if (cleanTitle) {
+				return en ? `${cleanTitle} · Meeting Review — Rosō` : `${cleanTitle} · 会议复盘 — Rosō`
+			}
+			return en ? 'Meeting Review — Rosō' : '会议复盘 — Rosō'
+		}
+		case 'actions':
+			return en ? 'Actions — Rosō' : '行动待办 — Rosō'
 		case 'vault-ai': {
 			const cleanTitle = activeTitle?.trim()
 			if (cleanTitle) {
@@ -1836,12 +1877,10 @@ export function formatDocumentTitle(options: {
 			}
 			return en ? 'Vault AI — Rosō' : '知识库 AI — Rosō'
 		}
-		case 'live':
-			return en ? 'Live Meeting — Rosō' : '实时会议 — Rosō'
 		case 'tags':
-			return en ? 'Tags — Rosō' : '标签管理 — Rosō'
+			return en ? 'Tags & Series — Rosō' : '标签与系列 — Rosō'
 		case 'stats':
-			return en ? 'Usage Stats — Rosō' : '资源统计 — Rosō'
+			return en ? 'Usage Stats — Rosō' : '用量统计 — Rosō'
 		case 'sync':
 			return en ? 'Cloud Sync — Rosō' : '云端同步 — Rosō'
 		case 'settings':

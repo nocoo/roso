@@ -1,12 +1,23 @@
-import { Button, Field, Input, LayerCard, Text, Toolbar } from '@nocoo/basalt'
+import { Badge, Button, Field, Input, LayerCard, Text, Toolbar } from '@nocoo/basalt'
 import { Empty } from '@nocoo/basalt/components/empty'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
 import { SectionRule } from '@nocoo/basalt/components/section-rule'
 import { TagBadge } from '@nocoo/basalt/components/tag-badge'
 import { TagColorPicker } from '@nocoo/basalt/components/tag-color-picker'
-import { ArrowDown, ArrowUp, Check, Pencil, Plus, Tags, Trash2, X } from '@nocoo/basalt/icons'
+import {
+	ArrowDown,
+	ArrowUp,
+	Check,
+	Layers,
+	Pencil,
+	Plus,
+	Tags,
+	Trash2,
+	X,
+} from '@nocoo/basalt/icons'
 import { useState } from 'react'
 import {
+	type MeetingSeries,
 	type MeetingSummary,
 	TAG_COLORS,
 	type TagColor,
@@ -42,25 +53,31 @@ const COLOR_LABELS_EN: Record<TagColor, string> = {
 
 interface TagsViewProps {
 	tags: readonly WorkspaceTag[]
+	series: readonly MeetingSeries[]
 	meetings: readonly MeetingSummary[]
 	cloudSyncConnected?: boolean
 	onCreateTag: (input: { name: string; color?: TagColor }) => Promise<WorkspaceTag>
 	onUpdateTag: (tagId: string, patch: { name?: string; color?: TagColor }) => Promise<WorkspaceTag>
 	onReorderTags: (ids: string[]) => Promise<void>
 	onDeleteTag: (tagId: string) => Promise<void>
+	onCreateSeries: (name: string) => Promise<MeetingSeries>
 	onFilterByTag: (tagId: string) => void
+	onFilterBySeries: (seriesId: string) => void
 	notify: (text: string) => void
 }
 
 export function TagsView({
 	tags,
+	series,
 	meetings,
 	cloudSyncConnected = false,
 	onCreateTag,
 	onUpdateTag,
 	onReorderTags,
 	onDeleteTag,
+	onCreateSeries,
 	onFilterByTag,
+	onFilterBySeries,
 	notify,
 }: TagsViewProps) {
 	const { locale, t } = useI18n()
@@ -75,6 +92,25 @@ export function TagsView({
 	const [editName, setEditName] = useState('')
 	const [editColor, setEditColor] = useState<TagColor>('rose')
 	const [savingEdit, setSavingEdit] = useState(false)
+
+	const [seriesDraft, setSeriesDraft] = useState('')
+	const [creatingSeries, setCreatingSeries] = useState(false)
+
+	const handleCreateSeries = async (event: React.FormEvent) => {
+		event.preventDefault()
+		const clean = seriesDraft.trim()
+		if (!clean || creatingSeries) return
+		setCreatingSeries(true)
+		try {
+			const created = await onCreateSeries(clean)
+			setSeriesDraft('')
+			notify(t(`已创建系列「${created.name}」`, `Created series "${created.name}"`))
+		} catch (err) {
+			notify(`${t('创建失败：', 'Create failed: ')}${(err as Error).message}`)
+		} finally {
+			setCreatingSeries(false)
+		}
+	}
 
 	const handleCreate = async (event: React.FormEvent) => {
 		event.preventDefault()
@@ -126,18 +162,18 @@ export function TagsView({
 
 	const headerDescription = cloudSyncConnected
 		? t(
-				`${tags.length} 个共享标签 · 固定排序 · 删除标签将同步移除云端记录（不可仅本地删除）`,
-				`${tags.length} shared tags · Fixed order · Deleting a tag also deletes it in cloud (mandatory)`,
+				`${tags.length} 个共享标签 · ${series.length} 个会议系列 · 删除标签将同步移除云端记录`,
+				`${tags.length} shared tags · ${series.length} meeting series · Deleting a tag also removes it from cloud`,
 			)
 		: t(
-				`${tags.length} 个共享标签 · 固定排序 · AI 总结时自动从此范围匹配`,
-				`${tags.length} shared tags · Fixed order · AI matches from this catalog`,
+				`${tags.length} 个共享标签 · ${series.length} 个会议系列 · AI 总结时自动匹配标签并延续系列上下文`,
+				`${tags.length} shared tags · ${series.length} meeting series · AI auto-tags and links series context`,
 			)
 
 	return (
 		<div className="w-full max-w-4xl space-y-basalt-layout-lg">
 			<PageHeader
-				title={t('标签管理', 'Tags')}
+				title={t('标签与系列', 'Tags & Series')}
 				description={
 					<span className="block truncate" title={headerDescription}>
 						{headerDescription}
@@ -158,7 +194,7 @@ export function TagsView({
 							<LayerCard.Title>{t('创建共享标签', 'Create Shared Tag')}</LayerCard.Title>
 							<LayerCard.Description>
 								{t(
-									'输入标签名称并挑选颜色，支持在会议库与复盘页多选关联。',
+									'输入标签名称并挑选颜色，支持在会议记录与复盘页多选关联。',
 									'Pick a name and color to organize and filter meetings.',
 								)}
 							</LayerCard.Description>
@@ -212,7 +248,7 @@ export function TagsView({
 			<SectionRule
 				title={t('全部标签', 'All Tags')}
 				hint={t(
-					'按固定顺序在会议库顶部筛选栏与会议卡片中展示',
+					'按固定顺序在会议记录顶部筛选栏与会议卡片中展示',
 					'Shown in this exact order in the filter bar and meeting cards',
 				)}
 			>
@@ -318,7 +354,7 @@ export function TagsView({
 																className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
 																onClick={() => onFilterByTag(tag.id)}
 																title={t(
-																	`在会议库中筛选「${tag.name}」`,
+																	`在会议记录中筛选「${tag.name}」`,
 																	`Filter by "${tag.name}"`,
 																)}
 															>
@@ -357,6 +393,92 @@ export function TagsView({
 								</ul>
 							</LayerCard.Body>
 						</>
+					)}
+				</LayerCard>
+			</SectionRule>
+
+			<SectionRule
+				title={t('会议系列', 'Meeting Series')}
+				hint={t(
+					'同一系列的例会与专题会可连续追踪行动待办并共享上下文',
+					'Group recurring meetings to track actions and share context across sessions',
+				)}
+			>
+				<LayerCard>
+					<LayerCard.Header divided>
+						<form
+							className="flex w-full flex-wrap items-center gap-basalt-space-md"
+							onSubmit={(e) => void handleCreateSeries(e)}
+						>
+							<Input
+								aria-label={t('新会议系列名称', 'New meeting series name')}
+								placeholder={t(
+									'例如：周会同步、架构评审双周会、Q1 冲刺…',
+									'e.g. Weekly Sync, Architecture Biweekly, Q1 Sprint…',
+								)}
+								value={seriesDraft}
+								onChange={(e) => setSeriesDraft(e.target.value)}
+								maxLength={80}
+								className="min-w-52 flex-1"
+							/>
+							<Button
+								type="submit"
+								variant="outline"
+								icon={<Plus />}
+								loading={creatingSeries}
+								disabled={!seriesDraft.trim()}
+								className="shrink-0 whitespace-nowrap"
+							>
+								{t('新建系列', 'New Series')}
+							</Button>
+						</form>
+					</LayerCard.Header>
+					{series.length === 0 ? (
+						<LayerCard.Body className="flex min-h-40 items-center justify-center">
+							<Empty
+								size="sm"
+								icon={<Layers />}
+								title={t('还没有会议系列', 'No meeting series yet')}
+								description={t(
+									'在上方创建一个系列，或通过 MCP 同步周期例会时自动归组。',
+									'Create a series above or let MCP group recurring meetings automatically.',
+								)}
+							/>
+						</LayerCard.Body>
+					) : (
+						<LayerCard.Body>
+							<ul className="divide-y divide-basalt-border">
+								{series.map((item) => {
+									const count = meetings.filter((m) => m.seriesId === item.id).length
+									return (
+										<li
+											key={item.id}
+											className="flex flex-wrap items-center justify-between gap-basalt-space-md py-basalt-space-md first:pt-0 last:pb-0"
+										>
+											<div className="flex min-w-0 flex-1 items-center gap-basalt-space-sm">
+												<Layers className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
+												<Text size="sm" bold className="truncate">
+													{item.name}
+												</Text>
+											</div>
+											<div className="flex shrink-0 items-center gap-basalt-space-sm">
+												<Badge tone="neutral" className="font-basalt-mono tabular-nums">
+													{t(`${count} 场`, `${count}`)}
+												</Badge>
+												<Button
+													size="sm"
+													variant="ghost"
+													className="shrink-0 whitespace-nowrap"
+													onClick={() => onFilterBySeries(item.id)}
+												>
+													{t('查看会议', 'View Meetings')}
+												</Button>
+											</div>
+										</li>
+									)
+								})}
+							</ul>
+						</LayerCard.Body>
 					)}
 				</LayerCard>
 			</SectionRule>

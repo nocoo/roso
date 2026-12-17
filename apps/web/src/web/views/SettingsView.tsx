@@ -9,6 +9,7 @@ import {
 	Switch,
 	Text,
 } from '@nocoo/basalt'
+import { CodeBlock } from '@nocoo/basalt/components/code'
 import { InputGroup } from '@nocoo/basalt/components/input-group'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
 import { Radio, RadioGroup } from '@nocoo/basalt/components/radio'
@@ -31,10 +32,12 @@ import {
 	Laptop,
 	LogIn,
 	LogOut,
+	Plug,
 	Plus,
 	RefreshCw,
+	Terminal,
 } from '@nocoo/basalt/icons'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { LIVE_TRANSLATE_LANGUAGES, LIVE_TRANSLATE_VOICES } from '../../shared/liveTranslate.ts'
 import type {
 	AppSettings,
@@ -68,8 +71,25 @@ const SECTIONS = [
 	{ id: 'live-translate', label: '语音同传', labelEn: 'Live Interpret' },
 	{ id: 'glossary', label: '热词表', labelEn: 'Glossary' },
 	{ id: 'plugins', label: '插件', labelEn: 'Plugins' },
+	{ id: 'open-platform', label: '开放平台 · MCP', labelEn: 'Open Platform · MCP' },
 	{ id: 'appearance', label: '外观与语言', labelEn: 'Appearance' },
 ]
+
+const MCP_SNIPPET_JSON = JSON.stringify(
+	{
+		mcpServers: {
+			roso: {
+				command: 'pnpm',
+				args: ['--dir', '<ROSO_REPO_DIR>', 'run', 'roso', '--', 'mcp', 'serve'],
+				env: {
+					ROSO_API_URL: 'http://127.0.0.1:37068',
+				},
+			},
+		},
+	},
+	null,
+	2,
+)
 
 type ConnectionTestTarget =
 	| 'llm'
@@ -134,6 +154,8 @@ export function SettingsView({
 	onListCloudSyncDevices,
 	onRevokeCloudSyncDevice,
 	onOpenCloudSyncView,
+	initialSectionId = null,
+	onConsumeSection,
 	notify,
 }: {
 	settings: PublicAppSettings | null
@@ -167,9 +189,29 @@ export function SettingsView({
 	onListCloudSyncDevices?: () => Promise<CloudSyncDevice[]>
 	onRevokeCloudSyncDevice?: (deviceId: string) => Promise<CloudSyncDevice[]>
 	onOpenCloudSyncView?: () => void
+	initialSectionId?: string | null
+	onConsumeSection?: () => void
 	notify: (text: string) => void
 }) {
 	const { locale, setLocale, t } = useI18n()
+	const scrollContainerRef = useRef<HTMLDivElement>(null)
+
+	useEffect(() => {
+		if (!initialSectionId) return
+		const el = document.getElementById(`set-${initialSectionId}`)
+		const scroller = scrollContainerRef.current
+		if (el && scroller) {
+			const top =
+				el.getBoundingClientRect().top -
+				scroller.getBoundingClientRect().top +
+				scroller.scrollTop -
+				8
+			scroller.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
+		} else if (el) {
+			el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+		}
+		onConsumeSection?.()
+	}, [initialSectionId, onConsumeSection])
 	const [workspaceRootDir, setWorkspaceRootDir] = useState(settings?.workspaceRootDir ?? '')
 	const [baseUrl, setBaseUrl] = useState(settings?.llm.baseUrl ?? 'http://127.0.0.1:3425/v1')
 	const [model, setModel] = useState(settings?.llm.model ?? 'group/workflow')
@@ -486,7 +528,10 @@ export function SettingsView({
 				</div>
 			</div>
 
-			<div className="-mx-2 px-2 pt-1 pb-2 md:min-h-0 md:flex-1 md:overflow-y-auto">
+			<div
+				ref={scrollContainerRef}
+				className="-mx-2 px-2 pt-1 pb-2 md:min-h-0 md:flex-1 md:overflow-y-auto"
+			>
 				<div className="grid w-full max-w-5xl items-start gap-basalt-layout-lg pb-basalt-layout-lg xl:grid-cols-[minmax(0,1fr)_200px]">
 					<div className="min-w-0 space-y-basalt-layout-lg">
 						<section id="set-workspace">
@@ -898,8 +943,8 @@ export function SettingsView({
 										<Field
 											label={t('模型', 'Model')}
 											hint={t(
-												'周期整理、批注修订、Copilot 共享前缀缓存',
-												'Shared across workspace sync, annotations, and Copilot',
+												'周期整理、批注修订、Rosō AI 共享前缀缓存',
+												'Shared across workspace sync, annotations, and Rosō AI',
 											)}
 										>
 											<Input
@@ -988,8 +1033,8 @@ export function SettingsView({
 										<Field
 											label={t('服务商', 'Provider')}
 											hint={t(
-												'实时流式转写 + 会后说话人分离校准',
-												'Real-time streaming + post-meeting diarization',
+												'实时流式转写 + 结束后的说话人分离校准',
+												'Real-time streaming + offline diarization alignment',
 											)}
 										>
 											<Select
@@ -1219,8 +1264,8 @@ export function SettingsView({
 										<Field
 											label={t('离线批量转录', 'Offline Batch STT')}
 											hint={t(
-												'仅用于会后离线批量精转（实时流式仍由上方服务商负责）',
-												'Post-meeting offline batch transcription only (real-time streaming stays on the provider above)',
+												'仅用于录制结束后的离线批量精转（实时流式仍由上方服务商负责）',
+												'Offline batch transcription after recording ends (streaming stays on the provider above)',
 											)}
 										>
 											<Select
@@ -1425,8 +1470,8 @@ export function SettingsView({
 							<SectionRule
 								title={t('翻译', 'Translation')}
 								hint={t(
-									'独立翻译模型与主模型并行运行，支持会中随时切换',
-									'Runs in parallel with the main LLM; toggleable during meetings',
+									'独立翻译模型与主模型并行运行，支持录制中随时切换',
+									'Runs in parallel with the main LLM; toggleable during live sessions',
 								)}
 							>
 								<LayerCard>
@@ -1438,7 +1483,7 @@ export function SettingsView({
 												</Text>
 												<Text size="sm" tone="muted">
 													{t(
-														'默认关闭，会中可在顶部栏随时切换',
+														'默认关闭，录制时可在顶部栏随时切换',
 														'Off by default; toggle anytime from the live banner',
 													)}
 												</Text>
@@ -1591,7 +1636,7 @@ export function SettingsView({
 												</Text>
 												<Text size="sm" tone="muted">
 													{t(
-														'默认关闭；会中可随时在顶部广播栏一键开启并热切换语种',
+														'默认关闭；录制时可随时在顶部广播栏一键开启并热切换语种',
 														'Off by default; toggle and hot-swap languages anytime in the live stage bar',
 													)}
 												</Text>
@@ -1982,6 +2027,60 @@ export function SettingsView({
 							</SectionRule>
 						</section>
 
+						<section id="set-open-platform">
+							<SectionRule
+								title={t('开放平台 · MCP', 'Open Platform · MCP')}
+								hint={t(
+									'本地回环 stdio MCP Server，供外部 AI Agent 读写日程、检索纪要与回写待办',
+									'Local loopback stdio MCP Server for external AI agents to sync upcoming meetings, search notes, and update actions',
+								)}
+							>
+								<LayerCard>
+									<LayerCard.Body className="space-y-basalt-layout">
+										<div className="flex flex-wrap items-center gap-basalt-space-sm">
+											<Badge tone="info">
+												<Plug className="size-basalt-icon-sm shrink-0" />
+												{t('10 个工具', '10 Tools')}
+											</Badge>
+											<Badge tone="neutral">{t('5 个只读资源', '5 Read-Only Resources')}</Badge>
+											<Badge tone="success">{t('仅限本机回环', 'Loopback Only')}</Badge>
+											<Badge tone="neutral">{t('零密钥暴露', 'Zero Secrets')}</Badge>
+										</div>
+
+										<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
+											<Field label={t('Daemon 本地端点', 'Daemon Loopback Endpoint')}>
+												<Input
+													readOnly
+													aria-label={t('Daemon 本地端点', 'Daemon loopback endpoint')}
+													value="http://127.0.0.1:37068"
+													className="font-basalt-mono"
+												/>
+											</Field>
+											<Field label={t('CLI 启动命令', 'CLI Launch Command')}>
+												<Input
+													readOnly
+													aria-label={t('CLI 启动命令', 'CLI launch command')}
+													value="pnpm run roso -- mcp serve"
+													className="font-basalt-mono"
+												/>
+											</Field>
+										</div>
+
+										<CodeBlock
+											title={t(
+												'宿主客户端配置 (mcpServers.json)',
+												'Host Client Config (mcpServers.json)',
+											)}
+											icon={<Terminal />}
+											copyable
+										>
+											{MCP_SNIPPET_JSON}
+										</CodeBlock>
+									</LayerCard.Body>
+								</LayerCard>
+							</SectionRule>
+						</section>
+
 						<section id="set-appearance">
 							<SectionRule
 								title={t('外观与语言', 'Appearance & Language')}
@@ -2010,8 +2109,8 @@ export function SettingsView({
 										<Field
 											label={t('界面与 AI 语言', 'UI & AI Language')}
 											hint={t(
-												'切换为 English 后，Live Workspace、终版纪要与 Copilot 将自动输出英文',
-												'When set to English, Live Workspace, post-meeting notes, and Copilot output English',
+												'切换为 English 后，Live Workspace、会议纪要与 Rosō AI 将自动输出英文',
+												'When set to English, Live Workspace, meeting notes, and Rosō AI output English',
 											)}
 										>
 											<SegmentControl

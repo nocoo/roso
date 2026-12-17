@@ -663,7 +663,7 @@ body::before {
 	overflow-wrap: anywhere;
 }
 
-/* Markdown formatted prose (Copilot answers & workspace markdown blocks) */
+/* Markdown formatted prose (Rosō AI answers & workspace markdown blocks) */
 
 .roso-markdown {
 	display: flex;
