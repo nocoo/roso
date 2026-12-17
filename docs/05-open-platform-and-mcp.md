@@ -29,12 +29,14 @@ flowchart LR
         PrepAgent["会前研究 Agent<br/>(注入项目近况/历史资料)"]
     end
 
-    subgraph Roso["Rosō Open Meeting Substrate (Daemon :37068)"]
-        MCP["MCP Server<br/>(roso mcp serve, stdio JSON-RPC 2.0)"]
-        HTTP["Daemon HTTP API<br/>(/api/meetings/upsert, /api/actions ...)"]
+    subgraph MCPBridge["独立 MCP 进程"]
+        MCP["MCP Server<br/>(apps/web/src/mcp, roso mcp serve, stdio JSON-RPC 2.0)"]
+    end
+
+    subgraph Roso["Rosō Local Daemon (:37068)"]
+        HTTP["Daemon HTTP API<br/>(/api/meetings/upsert, /api/actions, /api/glossary/terms ...)"]
         Core["单写者生命周期内核<br/>Pre (Up Next) → Live → Post"]
         Vault["本地存储双核<br/>roso.sqlite (Schema v8) + .md / audio/"]
-        MCP -->|"转发至 Loopback HTTP"| HTTP
         HTTP <--> Core <--> Vault
     end
 
@@ -45,9 +47,10 @@ flowchart LR
 
     CalSync -->|"upsert_meeting"| MCP
     PrepAgent -->|"append_meeting_context"| MCP
-    DigestAgent -->|"list_meetings / get_meeting"| MCP
-    TaskAgent <-->|"list_actions / set_action_status"| MCP
-    PostAgents -.->|"patch_meeting_metadata"| MCP
+    MCP -->|"Loopback HTTP Only (无直接 SQLite 访问)"| HTTP
+    MCP <--|"list_meetings / get_meeting / list_actions"| DigestAgent
+    MCP <-->|"list_actions / set_action_status"| TaskAgent
+    MCP -.->|"patch_meeting_metadata"| PostAgents
 ```
 
 ### 与既有插件系统的边界分工
@@ -61,15 +64,15 @@ flowchart LR
 
 对照当前生产基线 `apps/web/src/server/vaultSchema.ts`（`VAULT_SCHEMA_VERSION = 7`，包含 `meetings`、`meeting_documents`、`tags`、`meeting_tags`、`meeting_series`、`transcript_turns`、`annotations`、`plugin_runs`、`plugin_run_meetings`、`meetings_fts`、`vault_ai_threads`、`vault_ai_messages`、`vault_ai_fts`、`usage_events`、`sync_meta`、`sync_entities`、`sync_blobs`），Schema v8 **不新增任何业务表**，仅在 `meetings` 表增补 **5 个正交字段** 与 **2 个部分索引**：
 
-| 新增列名（`meetings`） | SQLite 类型与默认值          | API / TS 字段名                      | 用途与克制边界                                                                                          |
-| ---------------------- | ---------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------- |
-| `scheduled_start_at`   | `TEXT`（可空 ISO 8601）      | `scheduledStartAt?: string`          | 外部日历同步或手动排期的计划开始时间，用于「待开 / Up Next」排序与时间窗过滤                            |
-| `scheduled_end_at`     | `TEXT`（可空 ISO 8601）      | `scheduledEndAt?: string`            | 计划结束时间（可选），供前端展示时长或会中提醒参考                                                      |
-| `external_key`         | `TEXT`（可空）               | `externalKey?: string`               | 外部系统幂等键（建议 `<source>:<id>`，如 `cal:20261218-abc`），确保定时任务重复同步不重复建会           |
-| `attendees_json`       | `TEXT NOT NULL DEFAULT '[]'` | `attendees?: MeetingAttendee[]`      | 轻量 JSON 数组 `Array<{ name: string; role?: string; email?: string }>`，用于会前识人与开录热词自动预热 |
-| `metadata_json`        | `TEXT NOT NULL DEFAULT '{}'` | `metadata?: Record<string, unknown>` | **通用可扩展槽**：会议链接 `joinUrl`、来源标识、项目编号、外部笔记链接、Agent 归档回执等全量放于此列    |
+| 新增列名（`meetings`） | SQLite 类型与默认值          | API / TS 字段名                      | 用途与克制边界                                                                                                              |
+| ---------------------- | ---------------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| `scheduled_start_at`   | `TEXT`（可空 UTC ISO 8601）  | `scheduledStartAt?: string`          | 外部日历或手动排期开始时间，写入时统一标准化为 UTC ISO 8601，用于「待开 / Up Next」按字典序准确排序与时间窗过滤             |
+| `scheduled_end_at`     | `TEXT`（可空 UTC ISO 8601）  | `scheduledEndAt?: string`            | 计划结束时间（可选），标准化为 UTC ISO 8601；校验 `scheduledEndAt >= scheduledStartAt`                                      |
+| `external_key`         | `TEXT`（可空）               | `externalKey?: string`               | 外部幂等键（`trim()` 后非空且区分大小写，如 `cal:<uid>` 或周期实例 `cal:<seriesUid>:<occurrenceIso>`），禁止空串/纯空白写入 |
+| `attendees_json`       | `TEXT NOT NULL DEFAULT '[]'` | `attendees?: MeetingAttendee[]`      | 轻量数组 `Array<{ name, role?, email? }>`：单场上限 200 人，`name` 非空 `<= 120` 字符、`role`/`email` `<= 256` 字符         |
+| `metadata_json`        | `TEXT NOT NULL DEFAULT '{}'` | `metadata?: Record<string, unknown>` | **通用可扩展槽**：会议链接、外部来源 ID、归档回执等；**严禁存入凭据/Token**（该列会明文落入 `meta.json` 与同步 Bundle）     |
 
-### 3.1 索引与约束
+### 3.1 索引、迁移与跨端唯一键契约
 
 ```sql
 CREATE UNIQUE INDEX IF NOT EXISTS idx_meetings_external_key
@@ -81,18 +84,33 @@ CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
     WHERE status = 'pre' AND scheduled_start_at IS NOT NULL;
 ```
 
-- **部分唯一索引**：本地手动直接新建的会议 `external_key` 为 `NULL`，互不冲突；仅当传入非空 `externalKey` 时强制唯一。
-- **`metadata` 合并与容量守卫**：更新 `metadata` 时采用**顶层 key 浅合并**（传 `null` 删除对应 key，未提及的 key 保留），单场会议 `metadata_json` 序列化体积上限设为 `64 KB`，避免外部 Bot 误写入超大二进制或长文本。
+- **顺序迁移契约（`vaultSchema.ts` v7 → v8）**：
+  - 新建库直接在 `meetings` 建表声明包含上述 5 列与 2 个部分索引，并写入 `PRAGMA user_version = 8`；
+  - 既有 `v7` 工作区在同一事务内依次执行：`ALTER TABLE meetings ADD COLUMN ...` 补齐 5 列 → 创建 2 个部分索引 → 更新 `user_version = 8`；既有历史会议的排期与 `external_key` 默认为 `NULL`，`attendees_json = '[]'`、`metadata_json = '{}'`。
+- **部分唯一索引与多端冲突处理（`externalKey`）**：
+  - 本地手动直接新建的会议 `external_key` 为 `NULL`，互不冲突；入口统一 `trim()`，空串或纯空白直接返回 `400`。
+  - **幂等作用域与多 Mac 离线同步兜底**：`external_key` 幂等写入面向单一活跃日历写入端（或同步已完成的工作区）。若两台离线 Mac 对同一 `external_key` 分别创建了不同的 `meeting.id`，`applyRemoteMeetingBundle()` 在落库 `INSERT ... ON CONFLICT(id)` 前必须先检测同 `external_key` 异 `id` 碰撞：确定胜出方（优先保留非 `pre` / 已录音会议，同级按更早 `created_at` 与更小 `id`），将落败方本地行的 `external_key` 置 `NULL` 并把原键值记入 `metadata.conflictExternalKey`（不静默覆盖任何会议内容，也不因 `UNIQUE constraint` 报错阻塞整条同步队列）。
+- **`metadata` 容量与安全守卫（HTTP / MCP / Sync 一致）**：
+  - 更新 `metadata` 采用**顶层 key 浅合并**（传 `null` 删除对应 key，未提及的 key 保留）；
+  - 浅合并完成后的完整 JSON 按 UTF-8 编码计字节数上限为 `65,536 bytes`（`64 KiB`）；任一写入或远端同步超出上限时**整笔拒绝**（返回 `400` / `413`），绝不做部分写入；
+  - 外部 `joinUrl` 等字段不得携带签名凭证、Bearer Token 或带密码的直登 URL。
 
-### 3.2 复用既有载体（拒绝重复造概念）
+### 3.2 复用既有载体与 `context.md` / `Sync` 持久化契约
 
-| 业务需求                      | 复用的既有载体                                        | 说明                                                                                                                                                            |
-| ----------------------------- | ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **会前议程**                  | `meetings.agenda` + `context.md`                      | 无需单独建 `agenda_items` 表                                                                                                                                    |
-| **会前长背景 / 外部资料**     | `meetings/<dir>/context.md`                           | 外部 Bot 追加的参考资料直接写入 `context.md` 中的受控区块（如 `<!-- roso:section id=... -->`），Daemon 重写元信息时不覆盖外部注入区块，并同步触发 FTS5 索引更新 |
-| **会后纪要 / 决策 / 待办**    | `meeting_documents` (`notes_json` / `workspace_json`) | 通过标准工具与接口读取或回写 `actions[].done`，不额外拆分独立 `actions` 表                                                                                      |
-| **个人词汇与人名热词**        | `<WorkspaceRoot>/glossary.md`                         | 会前开录自动合并全局 `glossary.md` 与本场 `attendees[].name`，零额外配置                                                                                        |
-| **多端云同步（`apps/sync`）** | `SyncedMeetingBundle.meeting` + `meta.json`           | 上述 5 个字段随既有 `SyncedMeetingBundle` JSON 透传同步，D1/R2 表结构无需额外拆表                                                                               |
+| 业务需求                      | 复用的既有载体                                        | 明确契约（可信源、重写保留、FTS 与同步）                                                                                                                                        |
+| ----------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **会前议程**                  | `meetings.agenda` + `context.md`                      | 无需单独建 `agenda_items` 表                                                                                                                                                    |
+| **会前长背景 / 外部资料**     | `meetings/<dir>/context.md`（受控尾区）               | 外部注入段落集中保存在 `context.md` 尾部受控区 `<!-- roso:external-sections -->` 内（见 4.2）；Daemon 触发 `writeMeetingMetaAndContext()` 时先读取并保留该尾区，并同步写入 FTS5 |
+| **会后纪要 / 决策 / 待办**    | `meeting_documents` (`notes_json` / `workspace_json`) | 通过标准工具与接口读取或回写 `actions[].done`，保留既有双文档内稳定 ID；不拆分独立 `actions` 表                                                                                 |
+| **个人词汇与人名热词**        | `<WorkspaceRoot>/glossary.md`                         | 通过原子追加接口去重沉淀（见 4.1）；格式遵循 Rosō 标准 Markdown 词表序列化                                                                                                      |
+| **多端云同步（`apps/sync`）** | `SyncedMeetingBundle` + `meta.json`                   | **R2 Bundle 显式扩展、D1/R2 零新表**（详见下文 4 层契约）                                                                                                                       |
+
+#### 多端同步 4 层精确契约（`apps/web/src/server/vault.ts` & `apps/sync`）
+
+1. **Bundle 导出/导入**：`SyncedMeetingBundle.meeting` 显式序列化/映射新增 5 字段，并新增可选字段 `externalContextSections?: ExternalContextSection[]`（从 `context.md` 受控尾区解析）；导入旧版 Bundle 时缺失字段安全回落为 `undefined` / `[]` / `{}`。
+2. **字段约束一致性**：`applyRemoteMeetingBundle()` 执行与 HTTP/MCP 相同的 5 字段边界校验及同 `external_key` 异 `id` 碰撞消解。
+3. **冲突合并语义**：当同一 `meeting.id` 在双端同时更新，除按既有 revision/时间戳选择标量基准行外，对 `metadata` 执行确定性键级合并（同 key 取胜出方），对 `externalContextSections` 按 `(sectionId, updatedAt)` 分段合并后随 `writeMeetingMetaAndContext()` 一并落盘。
+4. **Cloudflare Worker D1（`apps/sync`）**：Worker 侧 `SyncMeetingMeta` 与 D1 表结构保持不变，5 字段与外部上下文仅作为加密/完整 R2 `SyncedMeetingBundle` JSON 在多台 Mac 间还原。
 
 ---
 
@@ -102,26 +120,54 @@ CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
 
 ### 4.1 最小增量接口
 
-1. **`PUT /api/meetings/upsert`（按 `externalKey` 幂等建会/更新）**
-   - **未命中 `externalKey`**：创建 `status = 'pre'` 的新会议（若传入 `seriesName` 可自动按名称匹配或创建 `meeting_series`），落盘 `meta.json` 与 `context.md`，返回 `201 { created: true, meeting }`。
-   - **命中且 `status === 'pre'`**：安全更新可编辑字段（`title`、`scene`、`mode`、`scheduledStartAt`、`scheduledEndAt`、`agenda`、`description`、`seriesId`/`seriesName`、`tagIds`、`attendees`），对 `metadata` 执行顶层浅合并；若传入 `context` / `contextSection`，同步写入 `context.md` 并更新 FTS5。返回 `200 { created: false, meeting }`。
-   - **命中且 `status IN ('live', 'paused', 'completed')`**：**严格保护已进入录制或已完成的历史数据**——禁止修改 `status`、`mode`、`title`、`agenda`、`scheduledStartAt` 等核心字段，仅允许安全浅合并 `metadata`（以及在未破坏正文的受控区块内按需追加备注）；响应中返回 `skippedFields` 与当前 `status`，保证外部日程 Cron 反复重跑绝对安全。
+1. **`PUT /api/meetings/upsert`（按 `externalKey` 幂等建会/更新，仅处理结构化元信息）**
+   - **未命中 `externalKey`**：创建 `status = 'pre'` 的新会议（若传入 `seriesName` 可自动按名称匹配或创建 `meeting_series`），落盘 `meta.json` 与 `context.md`，返回 `201 { created: true, changed: true, meeting }`。
+   - **命中且 `status === 'pre'` 且未进入启动窗口**：安全更新可编辑字段（`title`、`scene`、`mode`、`scheduledStartAt`、`scheduledEndAt`、`agenda`、`description`、`seriesId`/`seriesName`、`tagIds`、`attendees`），对 `metadata` 执行顶层浅合并，并按需刷新 `context.md`（保留已有外部段落）与 `meetings_fts`；**若规范化比较后无实质字段变化，返回 `200 { created: false, changed: false, meeting }`，且不刷新 `updatedAt`、不标记同步脏状态**。
+   - **命中且已启动/已开录/已完成（含启动窗口）**：严格保护状态——仅对 `metadata` 执行顶层浅合并，其余核心字段（`status`、`mode`、`title`、`agenda`、`scheduledStartAt`、`attendees` 等）一律跳过并列入响应 `skippedFields`；无变化同样不刷新 `updatedAt`。
+   - **职责边界**：`PUT /api/meetings/upsert` 不接受非幂等的文本 `context` 追加；外部背景资料统一通过下方 `PATCH /api/meetings/:id`（或 MCP `append_meeting_context`）按 `sectionId` 幂等写入。
 
 2. **扩展 `PATCH /api/meetings/:id`**
-   - 在现有 `title`、`seriesId`、`tagIds` 基础上，支持更新 `agenda`、`description`、`attendees`、`scheduledStartAt`、`scheduledEndAt`、`metadata`（顶层浅合并）以及 `context`：
-     - `context`: `{ content: string, mode?: 'append' | 'replace' | 'upsert_section', sectionId?: string, title?: string }`；
-     - `upsert_section` 模式通过 `<!-- roso:section id="<id>" --> ... <!-- /roso:section -->` 标记实现段落级幂等替换，防止定时任务每小时重复追加相同内容。
-   - 若会议已处于 `live` / `paused` / `completed`，除 `title`、`seriesId`、`tagIds`、`metadata` 与受控 `context` 段落外，其余排期字段拒绝覆盖或明确忽略。
+   - 在现有 `title`、`seriesId`、`tagIds` 基础上，支持更新 `agenda`、`description`、`attendees`、`scheduledStartAt`、`scheduledEndAt`、`metadata`（顶层浅合并，支持传 `externalKey` 解析等价目标）以及受控 `context` 写入：
+     - `context`: `{ content: string, mode?: 'upsert_section' | 'append' | 'replace', sectionId?: string, title?: string }`（默认 `upsert_section`）；
+     - 启动窗口、录制中（`live`/`paused`）或已完成（`completed`）的会议，允许更新 `title`、`seriesId`、`tagIds`、`metadata` 与受控 `context` 段落，但拒绝修改 `mode`、排期时间与 `attendees`（记录 `skippedFields` 或返回冲突提示）。
+   - 支持 **`POST /api/glossary/terms`**：入参 `{ terms: string[] }`（单次最多 100 条、每条 `trim()` 后非空且 `<= 120` 字符），在 Daemon 内以原子方式与现有 `glossary.md` 去重追加合并（已有词条永不删除/覆盖，输出按 Rosō 标准词表序列化），返回 `{ added: string[], terms: string[] }`，避免并发 `GET + PUT` 互相覆盖。
 
-3. **扩展 `GET /api/meetings`**
-   - 在既有 `q`、`tag`、`series`、`status`、`scene`、`syncStatus`、`limit`、`offset` 基础上，增补查询参数：
-     - `updatedSince`（ISO 时间戳，用于会后 Bot 增量拉取）；
-     - `scheduledFrom` / `scheduledTo`（ISO 时间戳，用于查询今日或未来日程窗）；
-     - `externalKey`（精确反查单场会议）。
+3. **扩展 `GET /api/meetings` 与 `GET /api/meetings/:id`（生命周期就绪语义 + 增量游标 + 按需裁剪）**
+   - **生命周期就绪字段**：不增加持久化 `status` 枚举（维持 `'pre' | 'live' | 'paused' | 'completed'`），由 `Orchestrator` 内存状态派生只读字段：
+     - `lifecycle`: `{ starting: boolean, finalizing: boolean, notesReady: boolean, editableForPreSync: boolean }`；
+     - `starting = true`（`sessions.has(id) && status === 'pre'`）表示 STT 正在初始化，会前同步 Bot 应视为已进入录制准备窗口、`editableForPreSync = false`；
+     - `finalizing = true`（`finalizing.has(id)`）表示刚结束录制，说话人校准、Workspace 整理或终版 `notes.md` 合成尚未完成；**会后归档 Bot 必须同时满足 `status === 'completed' && !lifecycle.finalizing && lifecycle.notesReady` 才可执行归档**（且当用户对已完成会议追加录音时，状态会短暂回到 `live` 并产出新的 `updatedAt`）。
+   - **`GET /api/meetings` 过滤与稳定游标**：在既有参数外增补 `updatedSince`、`cursor`、`scheduledFrom`、`scheduledTo`、`externalKey`。
+     - 启用 `updatedSince` 增量轮询时，采用 `(updated_at ASC, id ASC)` 稳定排序与 `(updatedAt, id)` 严格大于边界的复合游标（`nextCursor`），确保同毫秒内的多条变更不漏不重；Phase 1 不必为此再增第三个数据库索引。
+     - 启用 `scheduledFrom` / `scheduledTo` 时按 `(scheduled_start_at ASC, id ASC)` 排序。
+   - **`GET /api/meetings/:id` 按需裁剪**：新增可选查询参数 `include`（逗号分隔：`meta,context,notes,actions,entities,transcript`）与 `transcriptOffset` / `transcriptLimit`；未请求 `transcript` 或 `workspace` 全文时不从 `SQLite` 拉取全部逐字稿，控制 Daemon 与 MCP 负载。
 
-4. **新增跨会议待办接口**
-   - `GET /api/actions`：从有效会议的 `notes_json` / `workspace_json` 聚合待办（复用现有 `ActionItem` 结构），支持 `status=open|done|all`（默认 `open`）、`seriesId`、`owner`、`updatedSince`、`limit`。
-   - `PATCH /api/meetings/:id/actions/:actionId`：入参 `{ done: boolean }`，实现**幂等**状态设置（保留既有 Web UI 使用的 `POST .../toggle`，对外暴露幂等 `PATCH`）。
+4. **跨会议待办接口（`GET /api/actions` 与幂等 `PATCH`）**
+   - **稳定身份与聚合去重**：同一场会议内 `ActionItem.id` 在 `notes_json.actions` 与 `workspace_json.executiveSummary.actions` 间保持稳定映射；AI 合成/重生成终版纪要时按 `id` 或归一化 `(text, owner)` 继承既有 `done` 状态，防止重生成抹除外部回写结果。`GET /api/actions`（支持 `status=open|done|all`、`seriesId`、`owner`、`updatedSince`、`limit`）以已就绪 `notes.actions` 为先、`workspace` 补充，按 `(meetingId, actionId)` 去重并附带 `source`（`'notes' | 'workspace' | 'both'`）。
+   - **`PATCH /api/meetings/:id/actions/:actionId`**（入参 `{ done: boolean }`，保留 Web UI 使用的既有 `POST .../toggle`）：
+     - 进入该会议的 `Orchestrator` 串行队列执行（与 AI 修订互斥）；
+     - 行为矩阵：目标 `actionId` 在两份文档均不存在 → `404`；两份文档均包含同 ID 但文案语义明显不一致 → `409 Conflict`；**所有包含该 ID 的文档均已等于目标 `done` → 直接返回 `200 { changed: false }`，不递增 `workspace.revision`、不改 `updatedAt`、不标脏**；确实存在状态变更时在同一事务内同步更新包含该 ID 的文档（仅更新实际命中的文档），并统一刷新 `.md` 与单次同步脏标记。
+
+### 4.2 `context.md` 受控尾部区块协议与 FTS5 联动
+
+为保证 `writeMeetingMetaAndContext()` 重建 `context.md`、跨会议检索与多端同步均不丢失外部注入上下文，规定严格边界：
+
+- **文件分区**：`context.md` 上半部分由 `serializeContextToMarkdown()` 根据数据库字段与批注全量生成；尾部若存在外部注入内容，固定置于全局标记对之间：
+
+  ```markdown
+  <!-- roso:external-sections -->
+  <!-- roso:section id="prep-brief" title="会前背景" updatedAt="2026-12-18T08:30:00.000Z" -->
+  ### 会前背景
+  ...
+  <!-- /roso:section -->
+  <!-- /roso:external-sections -->
+  ```
+- **语法与异常保护**：
+  - `upsert_section` 模式要求非空 `sectionId`，匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`；未传 `sectionId` 仅可在显式 `mode: 'append'`（生成唯一时间戳 ID）下使用；
+  - 解析器仅识别位于行首且不在 Markdown 围栏代码块（` ``` `）内的 `<!-- roso:... -->` 标记；禁止写入 `content` 或 `title` 中包含保留标记字面量（直接返回 `400`）；
+  - `mode: 'replace'` **仅替换 `<!-- roso:external-sections -->` 尾区内部**，绝不允许覆盖上方自动生成的标题、议程与用户批注记录；
+  - **损坏保护**：若磁盘 `context.md` 尾区标记未闭合或嵌套损坏，`writeMeetingMetaAndContext()` 保留原尾区原文不截断，`append_meeting_context` 返回 `409 Conflict` 拒绝盲写；
+  - **体积与 FTS5 联动**：单次写入 `<= 32,768 bytes`（`32 KiB`），单场会议外区累计上限 `131,072 bytes`（`128 KiB`）；`refreshFtsForMeeting()` 同步提取合法外部段落纯文本并入 `meetings_fts.body_text`。
 
 ---
 
@@ -129,46 +175,47 @@ CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
 
 ### 5.1 运行时架构与安全边界
 
-- **实现形态**：位于 `apps/web/src/mcp/`，采用零重型外部依赖的纯 TypeScript `stdio` JSON-RPC 2.0 实现，通过 `pnpm run roso -- mcp serve`（或全局安装后的 `roso mcp serve [--url <daemonUrl>]`）启动，并将所有操作转发至本地 Daemon HTTP API。
-- **鉴权与隐私隔离**：
-  - 仅在本地 Loopback 通道工作，访问作用域严格限定于当前激活工作区的会议数据与 `glossary.md`；
-  - **永不读取或暴露 `~/.roso/app.sqlite` 中的模型 API Key 与第三方网关凭据**；
-  - 所有写操作经 `zod` 严格校验大小与结构边界，拒绝路径越界与超限载荷。
+- **实现形态**：位于 `apps/web/src/mcp/`，作为独立 `stdio` JSON-RPC 2.0 进程运行（零重型外部依赖），通过 `pnpm run roso -- mcp serve`（或 `roso mcp serve [--url <daemonUrl>]`）启动，并通过受控 HTTP 客户端调用本地 Daemon。
+- **Loopback 隔离、路由白名单与凭据边界**：
+  - 虽允许通用 CLI（`apps/web/src/cli/index.ts`）通过 `--url` 连接指定地址，但 `roso mcp serve` **强制校验 `--url` 主机仅限 Loopback（`127.0.0.1`、`::1`、`localhost`，默认 `http://127.0.0.1:37068`），并禁用 HTTP 重定向（`redirect: 'manual'` / 拒绝 `3xx` 跳转）**；开发期 Vite `/api` 代理仅服务浏览器 UI，不作为 MCP 通道。
+  - **MCP 允许路由白名单**：MCP 进程仅调用 `/api/meetings*`、`/api/actions*`、`/api/search` 与 `/api/glossary*`，严禁代理访问 `/api/settings*`、`/api/sync*`、`/api/providers*` 或实时录制控制接口；作用域严格限定于当前激活工作区；
+  - **永不读取或暴露 `~/.roso/app.sqlite` 中的模型 API Key、云同步认证信息或第三方网关凭据**；
+  - 所有写操作经 `zod` 严格校验结构、字节上限与标记语法，拒绝路径越界与超限载荷。
 
 ### 5.2 首批 10 个核心 Tools（覆盖会前 Ingress 与会后 Egress）
 
 设计坚持**正交、克制、防上下文溢出**：
 
-| 阶段     | Tool 名称                | 关键参数                                                                                                                                          | 幂等性                  | 返回与边界设计                                                                                                                               |
-| -------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| **会前** | `upsert_meeting`         | `externalKey`, `title`, `scene?`, `mode?`, `scheduledStartAt?`, `scheduledEndAt?`, `seriesName?`, `tagIds?`, `agenda?`, `attendees?`, `metadata?` | 是（按 `externalKey`）  | 创建或更新 `pre` 会议；已开录/已完成会议仅浅合并 `metadata` 并返回 `skippedFields`                                                           |
-| **会前** | `append_meeting_context` | `meetingId`（或 `externalKey`）, `content`, `sectionId?`, `title?`, `mode?`                                                                       | `upsert_section` 时幂等 | 写入/更新 `context.md` 受控段落并刷新 FTS5，单次限制 `<= 32 KB`                                                                              |
-| **会前** | `list_upcoming_meetings` | `from?`, `to?`, `limit?`                                                                                                                          | 是（只读）              | 返回按 `scheduledStartAt` 升序排列的 `pre` 会议摘要、参会人与议程预览                                                                        |
-| **通用** | `update_glossary`        | `terms?: string[]`, `action?: 'get' \| 'add'`                                                                                                     | 是（去重追加）          | `get` 返回当前热词；`add` 仅做去重追加写入 `glossary.md`，**不覆盖或删除既有词条**                                                           |
-| **会后** | `list_meetings`          | `status?`, `seriesId?`, `tagId?`, `updatedSince?`, `limit?`, `offset?`                                                                            | 是（只读）              | 支持会后 Bot 增量轮询新结束或新修订的会议摘要                                                                                                |
-| **会后** | `search_meetings`        | `query`, `scope?`, `limit?`                                                                                                                       | 是（只读）              | 复用 SQLite Trigram FTS5 跨会议全文检索，返回命中摘要与时间戳                                                                                |
-| **会后** | `get_meeting`            | `meetingId`（或 `externalKey`）, `include?`, `transcriptOffset?`, `transcriptLimit?`                                                              | 是（只读）              | **按需裁剪**：`include` 默认 `['meta','context','notes','actions','entities']`，`transcript` 仅在显式请求时返回且强制分页（默认最多 100 轮） |
-| **会后** | `list_actions`           | `status?` (`open\|done\|all`), `owner?`, `seriesId?`, `updatedSince?`, `limit?`                                                                   | 是（只读）              | 跨会议聚合拉取待办列表（含所属会议 ID、标题、责任人、完成状态）                                                                              |
-| **会后** | `set_action_status`      | `meetingId`, `actionId`, `done`                                                                                                                   | 是                      | 幂等回写某条待办的完成状态，同步刷新 `notes.md` / `workspace.md`                                                                             |
-| **会后** | `patch_meeting_metadata` | `meetingId`（或 `externalKey`）, `patch`                                                                                                          | 是（同 key 幂等）       | 浅合并外部 Bot 写回的关联地址、归档状态或自定义键值（传 `null` 删除 key）                                                                    |
+| 阶段     | Tool 名称                | 关键参数                                                                                                                                          | 幂等性                      | 返回与边界设计                                                                                                                                             |
+| -------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **会前** | `upsert_meeting`         | `externalKey`, `title`, `scene?`, `mode?`, `scheduledStartAt?`, `scheduledEndAt?`, `seriesName?`, `tagIds?`, `agenda?`, `attendees?`, `metadata?` | 是（按 `externalKey`）      | 创建或更新 `pre` 会议（仅处理结构化元信息）；启动/录制/已完成会议仅浅合并 `metadata` 并返回 `skippedFields`；无变更返回 `changed: false`                   |
+| **会前** | `append_meeting_context` | `meetingId`（或 `externalKey`）, `content`, `sectionId?`, `title?`, `mode?`                                                                       | `upsert_section` 时完全幂等 | 按 4.2 协议写入/替换 `context.md` 受控尾区并更新 `meetings_fts`（单次 `<= 32 KiB`，累计 `<= 128 KiB`）                                                     |
+| **会前** | `list_upcoming_meetings` | `from?`, `to?`, `limit?`                                                                                                                          | 是（只读）                  | 返回按 `(scheduledStartAt ASC, id ASC)` 排列的 `pre` 会议摘要、参会人与议程预览                                                                            |
+| **通用** | `update_glossary`        | `terms?: string[]`, `action?: 'get' \| 'add'`                                                                                                     | 是（原子去重）              | `get` 返回词表；`add` 调用 `POST /api/glossary/terms` 原子去重追加，保留既有词条不丢失                                                                     |
+| **会后** | `list_meetings`          | `status?`, `seriesId?`, `tagId?`, `updatedSince?`, `cursor?`, `limit?`, `offset?`                                                                 | 是（只读）                  | 带 `lifecycle`（含 `finalizing` / `notesReady`）；`updatedSince` 模式返回 `nextCursor` 稳定游标，供会后 Bot 安全增量拉取                                   |
+| **会后** | `search_meetings`        | `query`, `scope?`, `limit?`                                                                                                                       | 是（只读）                  | 复用 SQLite Trigram FTS5（配合标签/系列过滤）跨会议全文检索，返回命中摘要与可选时间戳（仅逐字稿命中含时间戳）                                              |
+| **会后** | `get_meeting`            | `meetingId`（或 `externalKey`）, `include?`, `transcriptOffset?`, `transcriptLimit?`                                                              | 是（只读）                  | 通过 Daemon `include` 参数裁剪，默认 `['meta','context','notes','actions','entities']` 不读完整逐字稿；显式请求 `transcript` 时分页（默认最多 100 轮）     |
+| **会后** | `list_actions`           | `status?` (`open\|done\|all`), `owner?`, `seriesId?`, `updatedSince?`, `limit?`                                                                   | 是（只读）                  | 从 `notes` 与 `workspace` 聚合去重待办（`notes` 优先，标注 `source`），含所属会议与完成状态                                                                |
+| **会后** | `set_action_status`      | `meetingId`, `actionId`, `done`                                                                                                                   | 是                          | 经 Orchestrator 串行队列执行幂等 `PATCH`；已同态则返回 `changed: false` 且零 revision/脏标变动；缺失返回 `404`、语义冲突返回 `409`                         |
+| **会后** | `patch_meeting_metadata` | `meetingId`（或 `externalKey`）, `patch`                                                                                                          | 是（同 key 幂等）           | 浅合并外部 Bot 写回的关联地址或归档标记（传 `null` 删除 key）；合并超 `64 KiB` 整笔拒绝，无变更不刷新 `updatedAt`；会后 Bot 据 `metadata` 字段防重循环触发 |
 
 > 注：后续如有需要，可平滑增补只读工具 `ask_vault_ai`，直接复用服务端 `runVaultAiTurn` 进行跨会议深度问答。
 
 ### 5.3 MCP Resources（5 个只读 Markdown 资源）
 
-直接暴露标准人类可读文本供外部 Agent 引用：
+直接暴露标准人类可读文本供外部 Agent 引用，单次读取上限 `256 KiB`（UTF-8）：
 
-- `roso://meetings/{id}/context.md`
+- `roso://meetings/{id}/context.md`（通过 Daemon 读接口返回，包含 `<!-- roso:external-sections -->` 尾区）
 - `roso://meetings/{id}/notes.md`
 - `roso://meetings/{id}/workspace.md`
-- `roso://meetings/{id}/transcript.md`
+- `roso://meetings/{id}/transcript.md`（按上限最多读取前 500 轮且不超过 `256 KiB`；超出时在末尾附截断提示并引导使用 `get_meeting` 的 `transcriptOffset` / `transcriptLimit` 分页获取完整内容）
 - `roso://glossary.md`
 
-### 5.4 CLI 对齐扩展（[apps/web/src/cli/index.ts](file:///Users/nocoo/workspace/personal/roso/apps/web/src/cli/index.ts)）
+### 5.4 CLI 高频自动化子集（[apps/web/src/cli/index.ts](../apps/web/src/cli/index.ts)）
 
-为便于纯 Shell 脚本与 Cron 定时任务调用，CLI 同步补充与 MCP 对等的命令：
+为便于 Shell 脚本与定时任务调用，CLI 优先提供 `mcp serve` 与高频自动化子集（不强求对全部 10 个 MCP Tool 做 1:1 命令行镜像）：
 
-- `roso mcp serve [--url <daemonUrl>]`
+- `roso mcp serve [--url <daemonUrl>]`（严格校验 Loopback URL）
 - `roso meetings upsert --external-key <key> --title <title> [--start <iso>] [--end <iso>] [--series <name>] [--attendees-json <json>] [--agenda-file <path>]`
 - `roso meetings attach <meetingId> (--text <str> | --file <path>) [--section <id>]`
 - `roso actions list [--status open|done|all] [--series <id>]`
@@ -197,11 +244,13 @@ sequenceDiagram
     Daemon->>Daemon: 双轨转录 + 单写者 Workspace 实时演进 + 划选 Note 修订
 
     Note over Daemon,PostBot: 会后闭环 (Post-meeting)
-    User->>Daemon: 结束会议，生成终版 notes.md
+    User->>Daemon: 结束会议（status=completed，异步合成 notes.md）
+    Daemon-->>Daemon: 校准与合成完成 → lifecycle.finalizing=false, notesReady=true
     PostBot->>MCP: list_meetings(status="completed", updatedSince=lastCursor)
+    MCP-->>PostBot: 仅归档 lifecycle.notesReady && !metadata.archivedAt 的会议
     PostBot->>MCP: get_meeting(id, include=["meta","notes","actions"])
     PostBot->>PostBot: 汇总生成外部文档 / 推送外部任务系统
-    PostBot->>MCP: set_action_status(id, actionId, done=true) & patch_meeting_metadata(patch)
+    PostBot->>MCP: set_action_status(id, actionId, done=true) & patch_meeting_metadata(archivedAt)
 ```
 
 ---
@@ -210,9 +259,9 @@ sequenceDiagram
 
 ### Phase 1：MCP 优先与会前/会后开放闭环（当前焦点）
 
-- **数据层**：`vaultSchema.ts` 升级至 Schema v8（仅 `meetings` 表 5 字段 + 2 索引，0 新表）及 `SyncedMeetingBundle` 透传兼容。
-- **服务层**：Daemon 补齐 `PUT /api/meetings/upsert`、`PATCH /api/meetings/:id`（扩展排期/参会人/`metadata`/分段 `context.md`）、`GET /api/meetings` 过滤参数、`GET /api/actions` 与幂等 `PATCH /api/meetings/:id/actions/:actionId`。
-- **开放层**：实现 `apps/web/src/mcp/`（`roso mcp serve` 10 个核心 Tool + 5 个 Markdown Resource）及对应 CLI 子命令。
+- **数据层**：`vaultSchema.ts` 顺序迁移升级至 Schema v8（仅 `meetings` 表 5 字段 + 2 部分索引，0 新表）、`SyncedMeetingBundle` 显式扩展与冲突消解，以及 `context.md` 受控尾区持久化与 FTS5 同步。
+- **服务层**：Daemon 补齐 `PUT /api/meetings/upsert`（幂等结构化建会/更新）、`PATCH /api/meetings/:id`（扩展排期/参会人/`metadata`/受控段落写入）、`POST /api/glossary/terms`（原子去重追加）、`GET /api/meetings`（`lifecycle` 就绪态与稳定游标）、`GET /api/meetings/:id`（按需裁剪）、`GET /api/actions` 与队列化的幂等 `PATCH /api/meetings/:id/actions/:actionId`。
+- **开放层**：实现独立进程 `apps/web/src/mcp/`（`roso mcp serve` 10 个核心 Tool + 5 个受限 Markdown Resource，强制 Loopback 与路由白名单）及高频自动化 CLI 子命令。
 - **界面与热词联动**：`MeetingsView` 顶部新增紧凑的「待开会议 / Up Next」分区展示外部写入的 `pre` 会议；开录时自动将 `attendees` 姓名并入本场 STT/翻译热词。
 
 ### Phase 2：会前 / 会中 / 会后 AI 原生体验深化（纯音频 + 文本）

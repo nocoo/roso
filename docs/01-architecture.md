@@ -40,10 +40,11 @@ flowchart LR
         Orchestrator["会话与 AI 编排器 (常驻录制 / 转录 / Workspace / 批注修订)"]
         Providers["Provider 抽象层 (默认 MAI-Transcribe-2.5 + Magpie group/workflow)"]
         PluginHost["多语言插件宿主 (Node ESM + stdio JSON-RPC, 单会 & 跨会)"]
-        McpBridge["开放接入层 (roso mcp serve + Open HTTP / CLI)"]
+        OpenAPI["Daemon HTTP API (:37068, 含开放同步/待办/上下文接口)"]
     end
 
-    subgraph ExternalAgents["外部 Bot / Agent (会前写入 & 会后消费)"]
+    subgraph ExternalAgents["外部开放接入 (MCP 独立进程 + 外部 Bot / Agent)"]
+        MCP["MCP 开放进程 (apps/web/src/mcp, roso mcp serve)"]
         ExtBot["日程同步 Bot / 个人整理 Agent"]
     end
 
@@ -63,9 +64,10 @@ flowchart LR
     PluginHost -->|"artifacts/"| Vault
     PluginHost -->|"PluginResult / 进度"| VM
     PluginHost -.->|"复用模型路由"| Providers
-    ExtBot <-->|"MCP (stdio JSON-RPC) / HTTP"| McpBridge
-    McpBridge <--> Orchestrator
-    McpBridge <--> Vault
+    ExtBot <-->|"MCP (stdio JSON-RPC 2.0)"| MCP
+    MCP -->|"Loopback HTTP Only"| OpenAPI
+    ExtBot -.->|"Loopback HTTP / CLI"| OpenAPI
+    OpenAPI <--> Orchestrator
 ```
 
 ### 进程职责与入口约定
@@ -73,8 +75,8 @@ flowchart LR
 | 组件                     | 技术栈                                                      | 职责边界                                                                                                                                                                                                                          | 本地入口约定                                         |
 | ------------------------ | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
 | **macOS Helper**         | `apps/macos`（Go + Swift `ScreenCaptureKit` / `CoreAudio`） | 菜单栏常驻、TCC 权限引导、全局系统音 + 默认麦热插拔跟踪、采集双轨 `16kHz PCM`                                                                                                                                                     | Loopback HTTP/WS（默认 `127.0.0.1:47068`）           |
-| **本地 Daemon**          | `apps/web`（Node.js 26 + TS + `node:sqlite` + `ws`）        | **直连 Helper 与 STT 保活录制**、SQLite 设置与会议管理、AI 周期与批注编排、多语言插件宿主、Vault 文件输出                                                                                                                         | Loopback HTTP/WS（默认 `127.0.0.1:37068`）+ CLI      |
-| **MCP 开放桥接**         | `apps/web/src/mcp` + `roso mcp serve`（规划中 Phase 1）     | 暴露会前幂等写入（日程/背景/词表）与会后结构化读取/回写（纪要/待办/检索/`metadata`）的 `stdio` MCP 工具与只读 Markdown 资源，统一经 Daemon 读写                                                                                   | `roso mcp serve`（`stdio` JSON-RPC 2.0）             |
+| **本地 Daemon**          | `apps/web`（Node.js 26 + TS + `node:sqlite` + `ws`）        | **直连 Helper 与 STT 保活录制**、SQLite 设置与会议管理、AI 周期与批注编排、多语言插件宿主、Vault 文件输出、开放 HTTP 接口                                                                                                         | Loopback HTTP/WS（默认 `127.0.0.1:37068`）+ CLI      |
+| **MCP 开放进程**         | `apps/web/src/mcp` + `roso mcp serve`（规划中 Phase 1）     | 独立 `stdio` MCP Server 进程，向外部 Agent 暴露会前幂等写入与会后读取/回写工具及只读 Markdown 资源；**严禁直连 `roso.sqlite`，统一经 Loopback HTTP 转发至 Daemon**                                                                | `roso mcp serve`（`stdio` JSON-RPC 2.0）             |
 | **本地 Web UI**          | `apps/web`（React 19 + Vite 8 + `@nocoo/basalt`）           | 阅读与审阅界面、划选文字提 Note、可视化模型/工作区设置页、插件触发与结果查看（通过 Caddy `https://roso.dev.hexly.ai`）                                                                                                            | 浏览器直接访问（关闭页面不中断 Daemon 正在录的会议） |
 | **本地语音网关（外部）** | **Kiwy**（`~/workspace/personal/kiwy`，仓外独立进程）       | 统一托管本地 MLX 权重与隔离 `uv` worker，为 Rosō 提供离线批量 STT（`stt/default`）、实时说话人分离（`diarization/default`）、实时 ATD 声学轮次检测（`turn-detection/default`）与 Audio-Jev 副语言决策（`audio-decision/default`） | Loopback HTTP/WS（默认 `127.0.0.1:37070/v1`）        |
 
@@ -176,7 +178,7 @@ flowchart LR
 | `transcript_turns`                                        | 结构化逐字稿表（`track`, `speaker`, `start_ms`, `end_ms`, `text`, `translation`, `overlap`, `paralinguistics_json`）                    | `(meeting_id, seq ASC)`, `(meeting_id, start_ms ASC)`, `(meeting_id, speaker)`                                                      |
 | `annotations`                                             | 结构化批注表（`scope`, `target_id`, `quote`, `note`, `status`, `result`）                                                               | `(meeting_id, seq DESC)`, `(meeting_id, status)`                                                                                    |
 | `plugin_runs` / `plugin_run_meetings`                     | 插件运行记录及 M:N 会议关联表，精确重算 `artifact_count`                                                                                | `(created_at DESC)`, `(meeting_id, run_id)`                                                                                         |
-| `meetings_fts`                                            | `trigram` FTS5 全文检索虚表，覆盖标题、摘要、标签、实体、逐字稿与纪要                                                                   | `FTS5 (meeting_id UNINDEXED, title, body_text, tokenize='trigram')`                                                                 |
+| `meetings_fts`                                            | `trigram` FTS5 全文检索虚表，覆盖标题、摘要、外部注入上下文（v8）、实体、逐字稿、批注与纪要；检索时配合标签及系列 SQL 关联过滤          | `FTS5 (meeting_id UNINDEXED, title, body_text, tokenize='trigram')`                                                                 |
 | `vault_ai_threads` / `vault_ai_messages` / `vault_ai_fts` | 跨会议 Vault AI 对话线程、工具轨迹与 `trigram` 全文检索                                                                                 | `(pinned DESC, updated_at DESC)`, `(thread_id, seq)`                                                                                |
 | `usage_events`                                            | 会话级与工作区级 AI/音频请求、Token、延迟与字节计量事件                                                                                 | `(meeting_id, created_at DESC)`, `(category, created_at DESC)`                                                                      |
 | `sync_meta` / `sync_entities` / `sync_blobs`              | 多 Mac 云端增量同步游标、脏标记与媒体/产物分片索引                                                                                      | `idx_sync_entities_dirty_pending (WHERE dirty = 1)`, `(sha256)`                                                                     |
