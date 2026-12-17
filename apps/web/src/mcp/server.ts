@@ -3,6 +3,7 @@ import {
 	MAX_CONTEXT_WRITE_BYTES,
 	MAX_GLOSSARY_ADD_BATCH,
 	MAX_MCP_RESOURCE_BYTES,
+	truncateUtf8WithNotice,
 } from '../shared/contextSections.ts'
 import { MEETING_SCENES, type MeetingScene } from '../shared/types.ts'
 import { serializeGlossaryMarkdown } from '../shared/workspaceMarkdown.ts'
@@ -428,11 +429,11 @@ export class RosoMcpServer {
 		if (uri === 'roso://glossary.md') {
 			const { terms } = await this.client.request<{ terms: string[] }>('GET', '/api/glossary')
 			const raw = serializeGlossaryMarkdown(terms)
-			const buf = Buffer.from(raw, 'utf8')
-			const text =
-				buf.byteLength <= MAX_MCP_RESOURCE_BYTES
-					? raw
-					: `${buf.subarray(0, MAX_MCP_RESOURCE_BYTES).toString('utf8')}\n`
+			const { content: text } = truncateUtf8WithNotice(
+				raw,
+				MAX_MCP_RESOURCE_BYTES,
+				'\n\n> [truncated at 256 KiB]\n',
+			)
 			return { contents: [{ uri, mimeType: 'text/markdown', text }] }
 		}
 
@@ -501,6 +502,7 @@ export class RosoMcpServer {
 				const args = parseOrThrow(ListUpcomingMeetingsArgs)
 				const qs = buildQuery({
 					status: 'pre',
+					sort: 'scheduled',
 					scheduledFrom: args.from,
 					scheduledTo: args.to,
 					limit: args.limit ?? 50,

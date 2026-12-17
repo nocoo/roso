@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { createDaemon } from '../server/index.ts'
 import { MockLlmProvider, MockSttProvider } from '../server/providers.ts'
 import { runCli } from './index.ts'
@@ -166,5 +168,46 @@ describe('roso CLI', () => {
 
 		const unknown = await runCli(['bogus'], url)
 		assert.equal(unknown.code, 1)
+
+		// Real entrypoint subprocess tests (#1): `mcp serve` without `--url`, missing `--url` value, and remote `--url` rejection
+		const cliEntry = fileURLToPath(new URL('./index.ts', import.meta.url))
+		const spawnCli = (argv: string[], stdinPayload?: string) =>
+			new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+				const child = spawn(process.execPath, [cliEntry, ...argv], {
+					env: { ...process.env, ROSO_DAEMON_PORT: new URL(url).port },
+					stdio: ['pipe', 'pipe', 'pipe'],
+				})
+				let stdout = ''
+				let stderr = ''
+				child.stdout.on('data', (d) => {
+					stdout += d.toString()
+				})
+				child.stderr.on('data', (d) => {
+					stderr += d.toString()
+				})
+				child.on('error', reject)
+				child.on('close', (code) => resolve({ code, stdout, stderr }))
+				if (stdinPayload !== undefined) child.stdin.write(stdinPayload)
+				child.stdin.end()
+			})
+
+		const mcpProc = await spawnCli(
+			['mcp', 'serve'],
+			`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`,
+		)
+		assert.equal(mcpProc.code, 0)
+		const initLine = mcpProc.stdout
+			.trim()
+			.split('\n')
+			.map((l) => JSON.parse(l) as { id?: number; result?: { serverInfo?: { name?: string } } })
+			.find((m) => m.id === 1)
+		assert.equal(initLine?.result?.serverInfo?.name, 'roso-mcp')
+
+		const missingUrlVal = await spawnCli(['meetings', 'list', '--url'])
+		assert.equal(missingUrlVal.code, 1)
+		assert.match(missingUrlVal.stderr, /Missing value for --url/)
+
+		const remoteUrlMcp = await spawnCli(['mcp', 'serve', '--url', 'https://evil.example.com'])
+		assert.equal(remoteUrlMcp.code, 1)
 	})
 })

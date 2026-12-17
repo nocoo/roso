@@ -201,11 +201,16 @@ const isEntrypoint =
 if (isEntrypoint) {
 	const args = process.argv.slice(2)
 	const urlIdx = args.indexOf('--url')
-	const daemonUrl =
-		urlIdx >= 0 && args[urlIdx + 1]
-			? (args[urlIdx + 1] ?? '')
-			: `http://127.0.0.1:${process.env.ROSO_DAEMON_PORT ?? 37068}`
-	const cleanedArgs = args.filter((_, i) => i !== urlIdx && i !== urlIdx + 1)
+	let daemonUrl = `http://127.0.0.1:${process.env.ROSO_DAEMON_PORT ?? 37068}`
+	if (urlIdx >= 0) {
+		const val = args[urlIdx + 1]
+		if (!val || val.startsWith('-')) {
+			console.error('Missing value for --url')
+			process.exit(1)
+		}
+		daemonUrl = val
+	}
+	const cleanedArgs = urlIdx >= 0 ? args.filter((_, i) => i !== urlIdx && i !== urlIdx + 1) : args
 	if (cleanedArgs[0] === 'mcp' && cleanedArgs[1] === 'serve') {
 		const client = createMcpDaemonClient(daemonUrl)
 		const server = new RosoMcpServer(client)

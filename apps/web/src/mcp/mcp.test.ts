@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream'
 import { afterEach, describe, it } from 'node:test'
 import { createDaemon } from '../server/index.ts'
 import { MockLlmProvider, MockSttProvider } from '../server/providers.ts'
+import { MAX_MCP_RESOURCE_BYTES } from '../shared/contextSections.ts'
 import { assertLoopbackDaemonUrl, createMcpDaemonClient, isAllowedMcpPath } from './daemonClient.ts'
 import { type JsonRpcResponse, MCP_TOOLS, RosoMcpServer } from './server.ts'
 import { runMcpStdioTransport } from './stdio.ts'
@@ -319,5 +320,50 @@ describe('Roso MCP Client, Server, and Stdio Transport', () => {
 				?.text ?? '{}',
 		) as { changed: boolean }
 		assert.equal(setActJson.changed, true)
+
+		// list_upcoming_meetings defaults to schedule order (soonest first, unscheduled last) (#16)
+		daemon.vault.upsertMeetingByExternalKey({
+			externalKey: 'cal:mcp-later',
+			title: 'MCP Later',
+			scheduledStartAt: '2026-12-22T10:00:00Z',
+		})
+		daemon.vault.upsertMeetingByExternalKey({
+			externalKey: 'cal:mcp-sooner',
+			title: 'MCP Sooner',
+			scheduledStartAt: '2026-12-17T10:00:00Z',
+		})
+		daemon.vault.createMeeting({ title: 'MCP Unscheduled' })
+		const upcomingResp = await server.handleRequest({
+			jsonrpc: '2.0',
+			id: 32,
+			method: 'tools/call',
+			params: { name: 'list_upcoming_meetings', arguments: { limit: 20 } },
+		})
+		const upcomingMeetings = (
+			JSON.parse(
+				(upcomingResp?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]
+					?.text ?? '{}',
+			) as { meetings: Array<{ title: string }> }
+		).meetings
+		const mcpSoonerIdx = upcomingMeetings.findIndex((m) => m.title === 'MCP Sooner')
+		const mcpLaterIdx = upcomingMeetings.findIndex((m) => m.title === 'MCP Later')
+		const mcpUnschedIdx = upcomingMeetings.findIndex((m) => m.title === 'MCP Unscheduled')
+		assert.ok(mcpSoonerIdx >= 0 && mcpLaterIdx > mcpSoonerIdx && mcpUnschedIdx > mcpLaterIdx)
+
+		// Oversized multi-byte glossary resource strictly respects MAX_MCP_RESOURCE_BYTES (#18)
+		const hugeTerms = Array.from({ length: 8500 }, (_, i) => `术语词条_${i}_🚀_GlossaryEntry`)
+		daemon.vault.setGlossary(hugeTerms)
+		const bigGlossResp = await server.handleRequest({
+			jsonrpc: '2.0',
+			id: 33,
+			method: 'resources/read',
+			params: { uri: 'roso://glossary.md' },
+		})
+		const bigGlossText =
+			(bigGlossResp?.result as { contents?: Array<{ text: string }> } | undefined)?.contents?.[0]
+				?.text ?? ''
+		assert.ok(Buffer.byteLength(bigGlossText, 'utf8') <= MAX_MCP_RESOURCE_BYTES)
+		assert.equal(bigGlossText.includes('\ufffd'), false)
+		assert.match(bigGlossText, /truncated at 256 KiB/)
 	})
 })
