@@ -89,7 +89,9 @@ CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
   - 既有 `v7` 工作区在同一事务内依次执行：`ALTER TABLE meetings ADD COLUMN ...` 补齐 5 列 → 创建 2 个部分索引 → 更新 `user_version = 8`；既有历史会议的排期与 `external_key` 默认为 `NULL`，`attendees_json = '[]'`、`metadata_json = '{}'`。
 - **部分唯一索引与多端冲突处理（`externalKey`）**：
   - 本地手动直接新建的会议 `external_key` 为 `NULL`，互不冲突；入口统一 `trim()`，空串或纯空白直接返回 `400`。
-  - **幂等作用域与多 Mac 离线同步兜底**：`external_key` 幂等写入面向单一活跃日历写入端（或同步已完成的工作区）。若两台离线 Mac 对同一 `external_key` 分别创建了不同的 `meeting.id`，`applyRemoteMeetingBundle()` 在落库 `INSERT ... ON CONFLICT(id)` 前必须先检测同 `external_key` 异 `id` 碰撞：确定胜出方（优先保留非 `pre` / 已录音会议，同级按更早 `created_at` 与更小 `id`），将落败方本地行的 `external_key` 置 `NULL` 并把原键值记入 `metadata.conflictExternalKey`（不静默覆盖任何会议内容，也不因 `UNIQUE constraint` 报错阻塞整条同步队列）。
+  - **幂等作用域与多 Mac 离线同步兜底**：`external_key` 幂等写入面向单一活跃日历写入端（或同步已完成的工作区）。若两台离线 Mac 对同一 `external_key` 分别创建了不同的 `meeting.id`，`applyRemoteMeetingBundle()` 在落库 `INSERT ... ON CONFLICT(id)` 前必须先检测同 `external_key` 异 `id` 碰撞并确定胜出方（优先保留非 `pre` / 已录音会议，同级按更早 `created_at` 与更小 `id`），按两条分支分别消解（不静默覆盖任何内容，也不阻塞同步队列）：
+    - **本地落败（远端胜出）**：先将本地冲突行的 `external_key` 置为 `NULL` 再执行远端 `upsert`；仅在合并后 `metadata_json` 不超过 `65,536 bytes` 时补充 `metadata.conflictExternalKey`（若追加该诊断字段会超限，则跳过写入诊断字段并记录告警日志，避免违反整笔拒绝原则或阻塞后续同步）；
+    - **远端落败（本地胜出）**：保留本地冲突行的 `external_key` 不变，在内存克隆并清除待导入远端副本的 `externalKey` 后再按 `meeting.id` 落库（同样仅在 `<= 65,536 bytes` 预算内附带 `metadata.conflictExternalKey`，超限则跳过并记告警）。
 - **`metadata` 容量与安全守卫（HTTP / MCP / Sync 一致）**：
   - 更新 `metadata` 采用**顶层 key 浅合并**（传 `null` 删除对应 key，未提及的 key 保留）；
   - 浅合并完成后的完整 JSON 按 UTF-8 编码计字节数上限为 `65,536 bytes`（`64 KiB`）；任一写入或远端同步超出上限时**整笔拒绝**（返回 `400` / `413`），绝不做部分写入；
@@ -133,10 +135,15 @@ CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
    - 支持 **`POST /api/glossary/terms`**：入参 `{ terms: string[] }`（单次最多 100 条、每条 `trim()` 后非空且 `<= 120` 字符），在 Daemon 内以原子方式与现有 `glossary.md` 去重追加合并（已有词条永不删除/覆盖，输出按 Rosō 标准词表序列化），返回 `{ added: string[], terms: string[] }`，避免并发 `GET + PUT` 互相覆盖。
 
 3. **扩展 `GET /api/meetings` 与 `GET /api/meetings/:id`（生命周期就绪语义 + 增量游标 + 按需裁剪）**
-   - **生命周期就绪字段**：不增加持久化 `status` 枚举（维持 `'pre' | 'live' | 'paused' | 'completed'`），由 `Orchestrator` 内存状态派生只读字段：
+   - **生命周期就绪字段**：不增加持久化 `status` 枚举（维持 `'pre' | 'live' | 'paused' | 'completed'`），由 `Orchestrator` 内存状态与已持久化 `notes_json` 联合派生只读字段：
      - `lifecycle`: `{ starting: boolean, finalizing: boolean, notesReady: boolean, editableForPreSync: boolean }`；
      - `starting = true`（`sessions.has(id) && status === 'pre'`）表示 STT 正在初始化，会前同步 Bot 应视为已进入录制准备窗口、`editableForPreSync = false`；
-     - `finalizing = true`（`finalizing.has(id)`）表示刚结束录制，说话人校准、Workspace 整理或终版 `notes.md` 合成尚未完成；**会后归档 Bot 必须同时满足 `status === 'completed' && !lifecycle.finalizing && lifecycle.notesReady` 才可执行归档**（且当用户对已完成会议追加录音时，状态会短暂回到 `live` 并产出新的 `updatedAt`）。
+     - `finalizing = true`（`finalizing.has(id)`）表示刚结束录制，说话人校准、Workspace 整理或终版 `notes.md` 合成尚未完成；
+     - **`notesReady` 可执行判定条件**：仅当同时满足 `(1) status === 'completed'`、`(2) !sessions.has(id) && !finalizing.has(id)`、`(3) 当前进程内未处于定稿失败状态（finalize 未抛错未恢复）`、且 `(4) meeting_documents.notes_json 存在非空合成内容（overview.trim().length > 0 或 decisions/actions/risks/chapters 任一非空，排除建会时的全空初始占位）` 时为 `true`。据此约束：
+       - **定稿失败**：`endMeeting()` 合成阶段抛错并在 `finally` 清理 `finalizing` 后，因不满足条件 (3)/(4)，`notesReady` 保持 `false`；
+       - **进程重启恢复**：若进程在早封口后、合成落盘前异常重启，`finalizing` 清空但 `notes_json` 仍为空占位，因此 `notesReady` 仍为 `false`；
+       - **追加录音期间**：对已完成会议追加录音会使会议重新进入 `sessions` 且 `status` 回到 `'live'`，`notesReady` 立即变为 `false` 直至新一轮定稿成功并产生新的 `updatedAt`。
+     - **会后归档 Bot 必须同时满足 `status === 'completed' && !lifecycle.finalizing && lifecycle.notesReady` 才可执行归档**。
    - **`GET /api/meetings` 过滤与稳定游标**：在既有参数外增补 `updatedSince`、`cursor`、`scheduledFrom`、`scheduledTo`、`externalKey`。
      - 启用 `updatedSince` 增量轮询时，采用 `(updated_at ASC, id ASC)` 稳定排序与 `(updatedAt, id)` 严格大于边界的复合游标（`nextCursor`），确保同毫秒内的多条变更不漏不重；Phase 1 不必为此再增第三个数据库索引。
      - 启用 `scheduledFrom` / `scheduledTo` 时按 `(scheduled_start_at ASC, id ASC)` 排序。
@@ -166,7 +173,7 @@ CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
   - `upsert_section` 模式要求非空 `sectionId`，匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`；未传 `sectionId` 仅可在显式 `mode: 'append'`（生成唯一时间戳 ID）下使用；
   - 解析器仅识别位于行首且不在 Markdown 围栏代码块（` ``` `）内的 `<!-- roso:... -->` 标记；禁止写入 `content` 或 `title` 中包含保留标记字面量（直接返回 `400`）；
   - `mode: 'replace'` **仅替换 `<!-- roso:external-sections -->` 尾区内部**，绝不允许覆盖上方自动生成的标题、议程与用户批注记录；
-  - **损坏保护**：若磁盘 `context.md` 尾区标记未闭合或嵌套损坏，`writeMeetingMetaAndContext()` 保留原尾区原文不截断，`append_meeting_context` 返回 `409 Conflict` 拒绝盲写；
+  - **损坏与重复 ID 保护**：若磁盘 `context.md` 尾区存在未闭合、嵌套损坏或**同一 `sectionId` 重复出现**，`writeMeetingMetaAndContext()` 保留原尾区原文不截断，`append_meeting_context` 与同步解析一律返回 `409 Conflict` / 显式冲突错误并拒绝盲写或隐式消歧；
   - **体积与 FTS5 联动**：单次写入 `<= 32,768 bytes`（`32 KiB`），单场会议外区累计上限 `131,072 bytes`（`128 KiB`）；`refreshFtsForMeeting()` 同步提取合法外部段落纯文本并入 `meetings_fts.body_text`。
 
 ---
