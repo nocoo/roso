@@ -12,7 +12,11 @@ import {
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { gunzipSync, gzipSync } from 'node:zlib'
-import { MAX_METADATA_BYTES, mergeExternalContextSections } from '../shared/contextSections.ts'
+import {
+	MAX_METADATA_BYTES,
+	mergeExternalContextSections,
+	OpenPlatformPayloadTooLargeError,
+} from '../shared/contextSections.ts'
 import type {
 	CloudSyncDevice,
 	CloudSyncOverviewPayload,
@@ -849,14 +853,13 @@ export class CloudSyncEngine {
 		let mergedMetadata: Record<string, unknown> | undefined
 		if (base.meeting.metadata || loser.meeting.metadata) {
 			const candidate = { ...(loser.meeting.metadata ?? {}), ...(base.meeting.metadata ?? {}) }
-			if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= MAX_METADATA_BYTES) {
-				mergedMetadata = candidate
-			} else {
-				console.warn(
-					`Metadata merge for meeting '${base.meeting.id}' exceeded ${MAX_METADATA_BYTES} bytes; keeping winning side metadata`,
+			if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') > MAX_METADATA_BYTES) {
+				throw new OpenPlatformPayloadTooLargeError(
+					'METADATA_TOO_LARGE',
+					`Merged metadata for meeting '${base.meeting.id}' exceeds ${MAX_METADATA_BYTES} bytes`,
 				)
-				mergedMetadata = base.meeting.metadata
 			}
+			mergedMetadata = candidate
 		}
 		const mergedSections = mergeExternalContextSections(
 			base.externalContextSections ?? [],
@@ -999,17 +1002,29 @@ export class CloudSyncEngine {
 					} else {
 						const sha = String(ev.payload.contentSha256 ?? '')
 						const remoteBundle = await this.downloadBundle(ev.entityId, sha)
-						if (localSync?.dirty && !localSync.deletedAt) {
+						const latestSync = vault.getSyncEntity('meeting', ev.entityId)
+						if (latestSync && ev.version <= latestSync.cloudVersion) {
+							continue
+						}
+						let hydrated: ReturnType<typeof vault.applyRemoteMeetingBundle>
+						if (latestSync?.dirty && !latestSync.deletedAt) {
 							const localBundle = vault.exportMeetingBundle(ev.entityId)
 							if (localBundle) {
 								const merged = this.mergeMeetingConflict(localBundle, remoteBundle)
-								vault.applyRemoteMeetingBundle(merged, ev.version, sha)
-								vault.updateMeetingMeta(ev.entityId, { title: merged.meeting.title })
-								appliedCount += 1
-								continue
+								hydrated = vault.applyRemoteMeetingBundle(merged, ev.version, sha, {
+									isConflictMerge: true,
+								})
+								vault.markEntitySyncDirty('meeting', ev.entityId)
+							} else {
+								hydrated = vault.applyRemoteMeetingBundle(remoteBundle, ev.version, sha, {
+									isConflictMerge: false,
+								})
 							}
+						} else {
+							hydrated = vault.applyRemoteMeetingBundle(remoteBundle, ev.version, sha, {
+								isConflictMerge: false,
+							})
 						}
-						const hydrated = vault.applyRemoteMeetingBundle(remoteBundle, ev.version, sha)
 						const {
 							turns: _t,
 							workspace: _w,
@@ -1107,10 +1122,14 @@ export class CloudSyncEngine {
 		const mutations: Array<Record<string, unknown>> = []
 		const meetingShaById = new Map<string, string>()
 		const vaultAiShaById = new Map<string, string>()
+		const genByEntity = new Map<string, number>()
 
 		for (const row of dirtyRows) {
+			const entityKey = `${row.entityType}:${row.entityId}`
+			const gen = vault.getSyncMutationGen(row.entityType, row.entityId)
 			if (row.entityType === 'tag') {
 				if (row.deletedAt) {
+					genByEntity.set(entityKey, gen)
 					mutations.push({
 						entityType: 'tag',
 						entityId: row.entityId,
@@ -1120,6 +1139,7 @@ export class CloudSyncEngine {
 				} else {
 					const tag = tagsById.get(row.entityId)
 					if (!tag) continue
+					genByEntity.set(entityKey, gen)
 					mutations.push({
 						entityType: 'tag',
 						entityId: tag.id,
@@ -1135,6 +1155,7 @@ export class CloudSyncEngine {
 				}
 			} else if (row.entityType === 'series') {
 				if (row.deletedAt) {
+					genByEntity.set(entityKey, gen)
 					mutations.push({
 						entityType: 'series',
 						entityId: row.entityId,
@@ -1144,6 +1165,7 @@ export class CloudSyncEngine {
 				} else {
 					const ser = seriesById.get(row.entityId)
 					if (!ser) continue
+					genByEntity.set(entityKey, gen)
 					mutations.push({
 						entityType: 'series',
 						entityId: ser.id,
@@ -1156,6 +1178,7 @@ export class CloudSyncEngine {
 					})
 				}
 			} else if (row.entityType === 'glossary') {
+				genByEntity.set(entityKey, gen)
 				const currentTerms = vault.getGlossary()
 				const prevSyncedRaw = vault.getSyncMeta('glossary_synced_terms_json')
 				const prevTerms = prevSyncedRaw ? (JSON.parse(prevSyncedRaw) as string[]) : []
@@ -1173,6 +1196,7 @@ export class CloudSyncEngine {
 				})
 			} else if (row.entityType === 'meeting') {
 				if (row.deletedAt) {
+					genByEntity.set(entityKey, gen)
 					mutations.push({
 						entityType: 'meeting',
 						entityId: row.entityId,
@@ -1186,6 +1210,7 @@ export class CloudSyncEngine {
 				// Never push actively recording or paused meetings until they settle
 				if (detail.status === 'live' || detail.status === 'paused') continue
 
+				genByEntity.set(entityKey, vault.getSyncMutationGen('meeting', row.entityId))
 				await this.prepareAndUploadMeetingBlobs(detail.id)
 				const cfg = this.settings.get().cloudSync
 				const sourceDeviceId = detail.sourceDeviceId || cfg.deviceId
@@ -1218,6 +1243,7 @@ export class CloudSyncEngine {
 				})
 			} else if (row.entityType === 'vault_ai_thread') {
 				if (row.deletedAt) {
+					genByEntity.set(entityKey, gen)
 					mutations.push({
 						entityType: 'vault_ai_thread',
 						entityId: row.entityId,
@@ -1226,6 +1252,7 @@ export class CloudSyncEngine {
 					})
 					continue
 				}
+				genByEntity.set(entityKey, gen)
 				const bundle = vault.exportVaultAiThreadBundle(row.entityId)
 				if (!bundle) continue
 				const sha256 = sha256HexBuf(JSON.stringify(bundle))
@@ -1307,11 +1334,17 @@ export class CloudSyncEngine {
 				)
 				seriesChanged = true
 			} else if (item.entityType === 'glossary') {
-				if (Array.isArray(item.terms)) {
+				const glossaryGen = genByEntity.get('glossary:default')
+				if (
+					glossaryGen !== undefined &&
+					vault.getSyncMutationGen('glossary', 'default') !== glossaryGen
+				) {
+					vault.markSyncEntitySynced('glossary', 'default', item.version, '', null, glossaryGen)
+				} else if (Array.isArray(item.terms)) {
 					vault.applyRemoteGlossary(item.terms, item.version)
 					this.broadcast({ type: 'glossary_updated', terms: item.terms })
 				} else {
-					vault.markSyncEntitySynced('glossary', 'default', item.version)
+					vault.markSyncEntitySynced('glossary', 'default', item.version, '', null, glossaryGen)
 				}
 			} else {
 				const sha =
@@ -1326,6 +1359,7 @@ export class CloudSyncEngine {
 					item.version,
 					sha,
 					item.op === 'delete' ? new Date().toISOString() : null,
+					genByEntity.get(`${item.entityType}:${item.entityId}`),
 				)
 				if (item.entityType === 'vault_ai_thread') {
 					vaultAiThreadsChanged = true

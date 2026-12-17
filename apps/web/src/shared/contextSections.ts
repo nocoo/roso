@@ -222,9 +222,41 @@ function escapeAttr(value: string): string {
 	return value.replaceAll('&', '&amp;').replaceAll('"', '&quot;')
 }
 
-function isFenceLine(trimmed: string): string | null {
-	const m = trimmed.match(/^(```+|~~~+)/)
-	return m?.[1]?.[0] ?? null
+type FenceState = { char: '`' | '~'; length: number }
+
+function matchFenceOpen(trimmed: string): FenceState | null {
+	const bt = trimmed.match(/^(```+)(.*)$/)
+	if (bt?.[1] && !bt[2]?.includes('`')) {
+		return { char: '`', length: bt[1].length }
+	}
+	const tilde = trimmed.match(/^(~~~+)(.*)$/)
+	if (tilde?.[1]) {
+		return { char: '~', length: tilde[1].length }
+	}
+	return null
+}
+
+function isFenceClose(trimmed: string, active: FenceState): boolean {
+	const m = trimmed.match(/^(`+|~+)\s*$/)
+	if (!m?.[1]) return false
+	return m[1][0] === active.char && m[1].length >= active.length
+}
+
+function splitLinesWithOffsets(text: string): Array<{ line: string; startOffset: number }> {
+	const out: Array<{ line: string; startOffset: number }> = []
+	let pos = 0
+	const len = text.length
+	while (pos <= len) {
+		const nl = text.indexOf('\n', pos)
+		if (nl < 0) {
+			out.push({ line: text.slice(pos), startOffset: pos })
+			break
+		}
+		const lineEnd = nl > pos && text[nl - 1] === '\r' ? nl - 1 : nl
+		out.push({ line: text.slice(pos, lineEnd), startOffset: pos })
+		pos = nl + 1
+	}
+	return out
 }
 
 const ZONE_START_RE = /^<!--\s*roso:external-sections\s*-->$/
@@ -236,8 +268,8 @@ const ANY_ROSO_MARKER_RE = /^<!--\s*\/?\s*roso:(?:section|external-sections)\b/
 
 export function parseExternalContextSections(markdown: string): ParsedExternalSections {
 	if (!markdown) return { status: 'empty', sections: [], rawTail: '' }
-	const lines = markdown.split(/\r?\n/)
-	let activeFence: string | null = null
+	const entries = splitLinesWithOffsets(markdown)
+	let activeFence: FenceState | null = null
 	let firstMarkerLine = -1
 	let inZone = false
 	let zoneStartCount = 0
@@ -253,25 +285,26 @@ export function parseExternalContextSections(markdown: string): ParsedExternalSe
 
 	const fail = (lineIdx: number, reason: string): ParsedExternalSections => {
 		const start = firstMarkerLine >= 0 ? firstMarkerLine : lineIdx
+		const startOffset = entries[start]?.startOffset ?? 0
 		return {
 			status: 'corrupted',
 			sections: [],
-			rawTail: `${lines.slice(start).join('\n').trimEnd()}\n`,
+			rawTail: markdown.slice(startOffset),
 			reason,
 		}
 	}
 
-	for (let i = 0; i < lines.length; i += 1) {
-		const line = lines[i] ?? ''
+	for (let i = 0; i < entries.length; i += 1) {
+		const line = entries[i]?.line ?? ''
 		const trimmed = line.trim()
-		const fenceChar = isFenceLine(trimmed)
-		if (fenceChar) {
-			if (activeFence === null) activeFence = fenceChar
-			else if (activeFence === fenceChar) activeFence = null
+		if (activeFence !== null) {
+			if (isFenceClose(trimmed, activeFence)) activeFence = null
 			if (currentSection) currentSection.bodyLines.push(line)
 			continue
 		}
-		if (activeFence !== null) {
+		const opened = matchFenceOpen(trimmed)
+		if (opened) {
+			activeFence = opened
 			if (currentSection) currentSection.bodyLines.push(line)
 			continue
 		}
@@ -411,6 +444,20 @@ export function extractExternalSectionsPlainText(
 	return lines
 }
 
+function hasUnclosedCodeFence(text: string): boolean {
+	let activeFence: FenceState | null = null
+	for (const { line } of splitLinesWithOffsets(text)) {
+		const trimmed = line.trim()
+		if (activeFence !== null) {
+			if (isFenceClose(trimmed, activeFence)) activeFence = null
+		} else {
+			const opened = matchFenceOpen(trimmed)
+			if (opened) activeFence = opened
+		}
+	}
+	return activeFence !== null
+}
+
 function validateSectionText(content: string, title?: string): { content: string; title?: string } {
 	const cleanContent = content.trim()
 	if (!cleanContent) {
@@ -420,6 +467,12 @@ function validateSectionText(content: string, title?: string): { content: string
 		throw new OpenPlatformValidationError(
 			'INVALID_CONTEXT',
 			'context.content cannot contain reserved roso marker syntax or HTML comment closings',
+		)
+	}
+	if (hasUnclosedCodeFence(cleanContent)) {
+		throw new OpenPlatformValidationError(
+			'UNCLOSED_CODE_FENCE',
+			'context.content cannot contain an unclosed Markdown code fence',
 		)
 	}
 	let cleanTitle: string | undefined
@@ -568,20 +621,81 @@ export function applyExternalContextUpdate(
 			`external context sections exceed ${MAX_CONTEXT_TOTAL_BYTES} bytes limit`,
 		)
 	}
+	if (nextSections.length > 0 && parseExternalContextSections(rawTail).status !== 'ok') {
+		throw new OpenPlatformValidationError(
+			'INVALID_CONTEXT',
+			'Serialized external context sections failed round-trip validation',
+		)
+	}
 	return { sections: nextSections, rawTail, changed: true }
+}
+
+export function validateExternalContextSections(raw: unknown): ExternalContextSection[] {
+	if (!Array.isArray(raw)) {
+		throw new OpenPlatformValidationError(
+			'INVALID_CONTEXT_SECTIONS',
+			'externalContextSections must be an array',
+		)
+	}
+	const seen = new Set<string>()
+	const validated: ExternalContextSection[] = []
+	for (const entry of raw) {
+		if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+			throw new OpenPlatformValidationError(
+				'INVALID_CONTEXT_SECTIONS',
+				'externalContextSections entry must be an object',
+			)
+		}
+		const rec = entry as Record<string, unknown>
+		const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+		if (!SECTION_ID_RE.test(id)) {
+			throw new OpenPlatformValidationError(
+				'INVALID_SECTION_ID',
+				`Invalid external context section id '${id}'`,
+			)
+		}
+		if (seen.has(id)) {
+			throw new OpenPlatformConflictError(
+				'DUPLICATE_SECTION_ID',
+				`Duplicate external context section id '${id}'`,
+			)
+		}
+		seen.add(id)
+		const rawContent = typeof rec.content === 'string' ? rec.content : ''
+		const rawTitle = rec.title !== undefined ? String(rec.title) : undefined
+		const { content, title } = validateSectionText(rawContent, rawTitle)
+		const updatedAt =
+			typeof rec.updatedAt === 'string' && rec.updatedAt.trim()
+				? normalizeUtcIso(rec.updatedAt, 'section.updatedAt')
+				: ''
+		validated.push({
+			id,
+			...(title ? { title } : {}),
+			content,
+			updatedAt,
+		})
+	}
+	const rendered = serializeExternalContextTail(validated)
+	if (Buffer.byteLength(rendered, 'utf8') > MAX_CONTEXT_TOTAL_BYTES) {
+		throw new OpenPlatformPayloadTooLargeError(
+			'CONTEXT_TOTAL_TOO_LARGE',
+			`external context sections exceed ${MAX_CONTEXT_TOTAL_BYTES} bytes limit`,
+		)
+	}
+	return validated
 }
 
 export function mergeExternalContextSections(
 	primary: readonly ExternalContextSection[],
 	secondary: readonly ExternalContextSection[],
 ): ExternalContextSection[] {
+	const cleanSecondary = validateExternalContextSections(secondary)
+	const cleanPrimary = validateExternalContextSections(primary)
 	const byId = new Map<string, ExternalContextSection>()
-	for (const item of secondary) {
-		if (!SECTION_ID_RE.test(item.id)) continue
+	for (const item of cleanSecondary) {
 		byId.set(item.id, item)
 	}
-	for (const item of primary) {
-		if (!SECTION_ID_RE.test(item.id)) continue
+	for (const item of cleanPrimary) {
 		const prev = byId.get(item.id)
 		if (!prev || item.updatedAt >= prev.updatedAt) {
 			byId.set(item.id, item)
@@ -596,4 +710,55 @@ export function mergeExternalContextSections(
 		)
 	}
 	return merged
+}
+
+export function truncateUtf8WithNotice(
+	raw: string,
+	maxBytes: number,
+	notice: string,
+): { content: string; truncated: boolean } {
+	const buf = Buffer.from(raw, 'utf8')
+	if (buf.byteLength <= maxBytes) {
+		return { content: raw, truncated: false }
+	}
+	const noticeBytes = Buffer.byteLength(notice, 'utf8')
+	const budget = Math.max(0, maxBytes - noticeBytes)
+	let cut = Math.min(buf.byteLength, budget)
+	while (cut > 0 && ((buf[cut] ?? 0) & 0b1100_0000) === 0b1000_0000) {
+		cut -= 1
+	}
+	if (cut > 0) {
+		const lead = buf[cut - 1] ?? 0
+		if (lead >= 0b1100_0000) {
+			// Lead byte of an incomplete trailing codepoint when cut == budget or similar; back off unless 1-byte ASCII
+			cut -= 1
+		}
+	}
+	// If cutting precisely inside a multi-byte char where lead was earlier than cut - 1: check character boundary cleanly
+	let prefix = buf.subarray(0, cut).toString('utf8')
+	while (prefix.endsWith('\ufffd') && !raw.slice(0, prefix.length).endsWith('\ufffd') && cut > 0) {
+		cut -= 1
+		prefix = buf.subarray(0, cut).toString('utf8')
+	}
+	const lastNewline = prefix.lastIndexOf('\n')
+	if (lastNewline > prefix.length * 0.5) {
+		prefix = prefix.slice(0, lastNewline)
+	}
+	let out = `${prefix.trimEnd()}${notice}`
+	if (Buffer.byteLength(out, 'utf8') > maxBytes) {
+		const hardBudget = Math.max(0, maxBytes - noticeBytes)
+		let c = hardBudget
+		while (
+			c > 0 &&
+			Buffer.byteLength(buf.subarray(0, c).toString('utf8') + notice, 'utf8') > maxBytes
+		) {
+			c -= 1
+		}
+		out = `${buf.subarray(0, c).toString('utf8')}${notice}`
+	}
+	return {
+		content:
+			out.slice(0) && Buffer.byteLength(out, 'utf8') <= maxBytes ? out : notice.slice(0, maxBytes),
+		truncated: true,
+	}
 }

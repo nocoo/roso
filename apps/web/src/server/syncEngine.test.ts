@@ -17,6 +17,7 @@ import type {
 	R2UploadedPartLike,
 	SyncWorkerEnv,
 } from '../../../sync/src/types.ts'
+import { MAX_METADATA_BYTES } from '../shared/contextSections.ts'
 import type { LiveWsEvent } from '../shared/types.ts'
 import { AppSettingsStore } from './appSettings.ts'
 import { CloudSyncEngine, defaultAfconvertTranscoder } from './syncEngine.ts'
@@ -1187,6 +1188,49 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			const mergedCtxA = vaultA.readMeetingMarkdown(calMtgA.meeting.id, 'context.md')?.content ?? ''
 			assert.match(mergedCtxA, /Note A2/)
 			assert.match(mergedCtxA, /Note B2/)
+
+			// Fast-forward section replace/delete on Mac A propagates to clean Mac B
+			vaultA.updateMeetingOpenMeta(calMtgA.meeting.id, {
+				context: { mode: 'replace', sectionId: 'only-final', content: 'Replaced Tail' },
+			})
+			await engineA.syncNow()
+			await engineB.syncNow()
+			const replacedCtxB =
+				vaultB.readMeetingMarkdown(calMtgA.meeting.id, 'context.md')?.content ?? ''
+			assert.match(replacedCtxB, /Replaced Tail/)
+			assert.equal(replacedCtxB.includes('Note B2'), false)
+
+			// Mutation generation guard keeps dirty=1 if entity mutates concurrently during export/markSyncEntitySynced
+			vaultA.updateMeetingOpenMeta(calMtgA.meeting.id, { metadata: { gen1: true } })
+			const currentCloudVersion =
+				vaultA.getSyncEntity('meeting', calMtgA.meeting.id)?.cloudVersion ?? 0
+			const capturedGen = vaultA.getSyncMutationGen('meeting', calMtgA.meeting.id)
+			vaultA.updateMeetingOpenMeta(calMtgA.meeting.id, { metadata: { gen2: true } })
+			vaultA.markSyncEntitySynced(
+				'meeting',
+				calMtgA.meeting.id,
+				currentCloudVersion,
+				'sha-concurrent',
+				null,
+				capturedGen,
+			)
+			assert.equal(vaultA.getSyncEntity('meeting', calMtgA.meeting.id)?.dirty, true)
+			await engineA.syncNow()
+			await engineB.syncNow()
+			assert.equal(vaultB.getMeetingSummary(calMtgA.meeting.id)?.metadata?.gen2, true)
+
+			// Merged metadata exceeding 64 KiB fails explicitly instead of silently dropping losing side
+			vaultA.updateMeetingOpenMeta(calMtgA.meeting.id, {
+				metadata: { bigA: 'a'.repeat(MAX_METADATA_BYTES - 1024) },
+			})
+			await engineA.syncNow()
+			vaultB.updateMeetingOpenMeta(calMtgA.meeting.id, {
+				metadata: { bigB: 'b'.repeat(MAX_METADATA_BYTES - 1024) },
+			})
+			const conflictStatus = await engineB.syncNow()
+			assert.equal(conflictStatus.phase, 'error')
+			assert.match(conflictStatus.lastError ?? '', /exceeds 65536 bytes/)
+			assert.ok(vaultB.getMeetingSummary(calMtgA.meeting.id)?.metadata?.bigB)
 		} finally {
 			engineA.close()
 			engineB.close()

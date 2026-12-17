@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -1631,16 +1639,107 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			const demotedLocal = vault.getMeeting(localIdle.meeting.id)
 			assert.equal(demotedLocal?.externalKey, undefined)
 			assert.equal(demotedLocal?.metadata?.conflictExternalKey, 'cal:sync-202')
+			assert.ok(vault.listDirtySyncEntities().some((e) => e.entityId === localIdle.meeting.id))
+			const demotedMetaDisk = JSON.parse(
+				readFileSync(join(vault.meetingDir(localIdle.meeting.dirName), 'meta.json'), 'utf8'),
+			) as { externalKey?: string; metadata?: Record<string, unknown> }
+			assert.equal(demotedMetaDisk.externalKey, undefined)
+			assert.equal(demotedMetaDisk.metadata?.conflictExternalKey, 'cal:sync-202')
 
-			// Oversized metadata rejected on upsert
+			// Oversized metadata rejected cleanly without creating orphan directories or series
+			const seriesBefore = vault.listSeries().length
+			const dirsBefore = readdirSync(join(vault.rootDir, 'meetings')).length
 			assert.throws(
 				() =>
 					vault.upsertMeetingByExternalKey({
 						externalKey: 'cal:too-big',
+						seriesName: 'ShouldNotExistSeries',
 						metadata: { blob: 'x'.repeat(MAX_METADATA_BYTES) },
 					}),
 				OpenPlatformPayloadTooLargeError,
 			)
+			assert.equal(vault.listSeries().length, seriesBefore)
+			assert.equal(readdirSync(join(vault.rootDir, 'meetings')).length, dirsBefore)
+
+			// Fast-forward remote bundle propagates external section deletions; corrupted local blocks both fast-forward & conflict merge
+			const ffClean = vault.applyRemoteMeetingBundle(
+				{ ...exported, externalContextSections: [] },
+				4,
+				'sha-ff-empty',
+			)
+			assert.equal(
+				vault
+					.readMeetingMarkdown(ffClean.id, 'context.md')
+					?.content.includes('<!-- roso:external-sections -->'),
+				false,
+			)
+
+			writeFileSync(
+				join(vault.meetingDir(ffClean.dirName), 'context.md'),
+				'# Corrupted\n<!-- roso:external-sections -->\nbroken tail\n',
+				'utf8',
+			)
+			assert.throws(
+				() => vault.applyRemoteMeetingBundle(exported, 5, 'sha-ff-corrupt'),
+				OpenPlatformConflictError,
+			)
+			assert.throws(
+				() =>
+					vault.applyRemoteMeetingBundle(exported, 5, 'sha-conflict', { isConflictMerge: true }),
+				OpenPlatformConflictError,
+			)
+
+			// Stale notes in listAggregatedActions prioritize fresh workspace actions
+			const staleMtg = vault.createMeeting({ title: 'Stale Notes Actions' })
+			vault.updateMeetingStatus(staleMtg.id, { status: 'completed' }, { setNotesStale: true })
+			vault.saveWorkspace(staleMtg.id, {
+				meetingId: staleMtg.id,
+				revision: 2,
+				executiveSummary: {
+					overview: 'Live',
+					decisions: [],
+					actions: [{ id: 'act-stale-check', text: 'Fresh Workspace Text', done: true }],
+				},
+				entities: [],
+				timelineNodes: [],
+			})
+			vault.saveNotes(
+				staleMtg.id,
+				{
+					overview: 'Old notes',
+					decisions: [],
+					actions: [{ id: 'act-stale-check', text: 'Old Notes Text', done: false }],
+					risks: [],
+					chapters: [],
+				},
+				{ clearNotesStale: false },
+			)
+			const openStale = vault.listAggregatedActions({ status: 'open' })
+			assert.equal(
+				openStale.some((a) => a.meetingId === staleMtg.id && a.action.id === 'act-stale-check'),
+				false,
+			)
+			const doneStale = vault.listAggregatedActions({ status: 'done' })
+			const matchedDone = doneStale.find(
+				(a) => a.meetingId === staleMtg.id && a.action.id === 'act-stale-check',
+			)
+			assert.equal(matchedDone?.action.text, 'Fresh Workspace Text')
+
+			// sort: 'scheduled_asc' puts scheduled meetings in ascending time with unscheduled last
+			const sortedPage = vault.listMeetingsPage({ sort: 'scheduled_asc', limit: 20 })
+			const scheduledIds = sortedPage.meetings
+				.filter((m) => Boolean(m.scheduledStartAt))
+				.map((m) => m.scheduledStartAt as string)
+			for (let i = 1; i < scheduledIds.length; i += 1) {
+				assert.ok((scheduledIds[i - 1] ?? '') <= (scheduledIds[i] ?? ''))
+			}
+			const firstUnscheduledIdx = sortedPage.meetings.findIndex((m) => !m.scheduledStartAt)
+			if (firstUnscheduledIdx >= 0) {
+				assert.equal(
+					sortedPage.meetings.slice(firstUnscheduledIdx).every((m) => !m.scheduledStartAt),
+					true,
+				)
+			}
 		} finally {
 			vault.close()
 		}

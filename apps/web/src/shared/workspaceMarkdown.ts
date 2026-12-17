@@ -267,6 +267,7 @@ export function serializeContextToMarkdown(options: {
 	tagNames?: readonly string[]
 	annotations: readonly UserAnnotation[]
 	externalTail?: string
+	externalTailVerbatim?: boolean
 }): string {
 	const lines: string[] = [
 		`# 会前上下文：${options.title}`,
@@ -292,7 +293,11 @@ export function serializeContextToMarkdown(options: {
 		}
 	}
 	const base = `${lines.join('\n').trimEnd()}\n`
-	const tail = options.externalTail?.trim()
+	if (!options.externalTail) return base
+	if (options.externalTailVerbatim) {
+		return `${base}\n${options.externalTail}`
+	}
+	const tail = options.externalTail.trim()
 	return tail ? `${base}\n${tail}\n` : base
 }
 

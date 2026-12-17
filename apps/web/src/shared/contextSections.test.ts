@@ -18,6 +18,8 @@ import {
 	parseExternalContextSections,
 	serializeExternalContextTail,
 	shallowMergeMetadata,
+	truncateUtf8WithNotice,
+	validateExternalContextSections,
 	validateScheduledRange,
 } from './contextSections.ts'
 import { isPostMeetingNotesPopulated, serializeContextToMarkdown } from './workspaceMarkdown.ts'
@@ -278,17 +280,72 @@ describe('contextSections & open-platform pure validators', () => {
 		)
 	})
 
-	it('merges external sections by updatedAt and checks populated notes', () => {
+	it('merges external sections by updatedAt, rejects invalid/corrupted inputs, and checks populated notes', () => {
 		const merged = mergeExternalContextSections(
 			[{ id: 'a', content: 'newer', updatedAt: '2026-12-18T02:00:00Z' }],
 			[
 				{ id: 'a', content: 'older', updatedAt: '2026-12-18T01:00:00Z' },
 				{ id: 'b', content: 'only-local', updatedAt: '2026-12-18T01:00:00Z' },
-				{ id: 'BAD!', content: 'skip', updatedAt: '2026-12-18T01:00:00Z' },
 			],
 		)
 		assert.equal(merged.length, 2)
 		assert.equal(merged.find((s) => s.id === 'a')?.content, 'newer')
+
+		assert.throws(
+			() =>
+				mergeExternalContextSections(
+					[],
+					[{ id: 'BAD!', content: 'skip', updatedAt: '2026-12-18T01:00:00Z' }],
+				),
+			OpenPlatformValidationError,
+		)
+		assert.throws(
+			() =>
+				validateExternalContextSections([
+					{ id: 'dup', content: 'one', updatedAt: '2026-12-18T01:00:00Z' },
+					{ id: 'dup', content: 'two', updatedAt: '2026-12-18T02:00:00Z' },
+				]),
+			OpenPlatformConflictError,
+		)
+
+		// Unclosed fences are rejected while matching/nested fences pass
+		assert.throws(
+			() =>
+				applyExternalContextUpdate('', {
+					sectionId: 'fence-bad',
+					content: '```ts\nconst x = 1',
+				}),
+			OpenPlatformValidationError,
+		)
+		const nestedFence = applyExternalContextUpdate('', {
+			sectionId: 'fence-nested',
+			content: '````md\n```ts\nconst x = 1\n```\n````',
+		})
+		assert.equal(nestedFence.sections.length, 1)
+
+		// Corrupted tail preserves CRLF and leading/trailing whitespace verbatim
+		const rawCorruptedDoc =
+			'# Title\r\n\r\n<!-- roso:external-sections -->\r\n  unparsed CRLF tail  \r\n'
+		const parsedCorrupted = parseExternalContextSections(rawCorruptedDoc)
+		assert.equal(parsedCorrupted.status, 'corrupted')
+		const preserved = serializeContextToMarkdown({
+			title: 'Title',
+			scene: '技术评审',
+			agenda: '',
+			annotations: [],
+			externalTail: parsedCorrupted.rawTail,
+			externalTailVerbatim: true,
+		})
+		assert.ok(preserved.endsWith(parsedCorrupted.rawTail))
+		assert.ok(preserved.includes('  unparsed CRLF tail  \r\n'))
+
+		// Multi-byte UTF-8 truncation respects exact byte limit without broken codepoints
+		const cjkRaw = '会议纪要：🚀测试文本\n'.repeat(20)
+		const notice = '\n> [cut]'
+		const cutResult = truncateUtf8WithNotice(cjkRaw, 45, notice)
+		assert.equal(cutResult.truncated, true)
+		assert.ok(Buffer.byteLength(cutResult.content, 'utf8') <= 45)
+		assert.equal(cutResult.content.includes('\ufffd'), false)
 
 		assert.throws(
 			() =>

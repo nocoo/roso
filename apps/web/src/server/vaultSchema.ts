@@ -385,10 +385,13 @@ export function ensureV8OpenPlatformColumnsAndIndexes(db: DatabaseSync): void {
 	}
 }
 
-function migrateToV8OpenPlatform(db: DatabaseSync): void {
+function migrateToV8OpenPlatform(db: DatabaseSync, setVersion: boolean): void {
 	db.exec('BEGIN IMMEDIATE')
 	try {
 		ensureV8OpenPlatformColumnsAndIndexes(db)
+		if (setVersion) {
+			db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
+		}
 		db.exec('COMMIT')
 	} catch (err) {
 		db.exec('ROLLBACK')
@@ -810,6 +813,7 @@ function migrateToV7Indexes(db: DatabaseSync): void {
 			rebuildVaultAiFtsRow(db, row.id)
 		}
 
+		db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
 		db.exec('COMMIT')
 	} catch (err) {
 		db.exec('ROLLBACK')
@@ -831,11 +835,10 @@ export function initializeVaultDatabase(db: DatabaseSync): void {
 		createVaultUsageTables(db)
 		createVaultAiTables(db)
 		ensureMeetingsSourceDeviceColumns(db)
-		migrateToV8OpenPlatform(db)
+		migrateToV8OpenPlatform(db, version >= 7)
 		if (version < 7) {
 			migrateToV7Indexes(db)
 		}
-		db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
 		return
 	}
 	if (hasLegacyMeetingsTable(db)) {
