@@ -100,6 +100,7 @@ describe('appRoute helpers', () => {
 			tagId: null,
 		})
 		assert.deepEqual(parseAppRoute('/tags'), { view: 'tags', meetingId: null, tagId: null })
+		assert.deepEqual(parseAppRoute('/stats'), { view: 'stats', meetingId: null, tagId: null })
 		assert.deepEqual(parseAppRoute('/sync'), { view: 'sync', meetingId: null, tagId: null })
 		assert.deepEqual(parseAppRoute('/settings'), {
 			view: 'settings',
@@ -125,6 +126,7 @@ describe('appRoute helpers', () => {
 			'/review/mtg-42',
 		)
 		assert.equal(formatAppRoute({ view: 'tags', meetingId: null, tagId: null }), '/tags')
+		assert.equal(formatAppRoute({ view: 'stats', meetingId: null, tagId: null }), '/stats')
 		assert.equal(formatAppRoute({ view: 'sync', meetingId: null, tagId: null }), '/sync')
 		assert.equal(formatAppRoute({ view: 'settings', meetingId: null, tagId: null }), '/settings')
 	})
@@ -182,6 +184,11 @@ describe('appRoute helpers', () => {
 		})
 		assert.deepEqual(deriveRouteFromState({ ...base, activeView: 'tags' }), {
 			view: 'tags',
+			meetingId: null,
+			tagId: null,
+		})
+		assert.deepEqual(deriveRouteFromState({ ...base, activeView: 'stats' }), {
+			view: 'stats',
 			meetingId: null,
 			tagId: null,
 		})
@@ -252,6 +259,14 @@ describe('appRoute helpers', () => {
 		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'tags', locale: 'zh' }), [
 			{ label: '工作区' },
 			{ label: '标签管理' },
+		])
+		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'stats', locale: 'zh' }), [
+			{ label: '工作区' },
+			{ label: '资源统计' },
+		])
+		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'stats', locale: 'en' }), [
+			{ label: 'Workspace' },
+			{ label: 'Usage Stats' },
 		])
 		assert.deepEqual(buildAppBreadcrumbs({ activeView: 'sync', locale: 'en' }), [
 			{ label: 'System' },

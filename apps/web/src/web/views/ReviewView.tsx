@@ -55,12 +55,14 @@ import type {
 	MeetingDetail,
 	MeetingSeries,
 	MeetingSummary,
+	MeetingUsageSummary,
 	PluginRunRecord,
 	PluginScope,
 	UserAnnotation,
 	WorkspaceTag,
 } from '../../shared/types.ts'
 import { MarkdownContent } from '../components/MarkdownContent.tsx'
+import { MeetingUsageCard } from '../components/MeetingUsageCard.tsx'
 import {
 	type BuiltinPluginId,
 	PluginResultsList,
@@ -120,6 +122,9 @@ export function ReviewView({
 	onRunPlugin,
 	onAskCopilot,
 	onRegenerateNotes,
+	onFetchMeetingUsage,
+	usageRevision = 0,
+	lastUsageMeetingId = null,
 	onReveal,
 	initialFocus,
 	onConsumeFocus,
@@ -160,6 +165,9 @@ export function ReviewView({
 	}) => Promise<PluginRunRecord>
 	onAskCopilot?: (meetingId: string, question: string) => Promise<string>
 	onRegenerateNotes?: (meetingId: string, focus?: string) => Promise<MeetingDetail>
+	onFetchMeetingUsage?: (meetingId: string) => Promise<MeetingUsageSummary>
+	usageRevision?: number
+	lastUsageMeetingId?: string | null
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
 	initialFocus?: {
 		meetingId: string
@@ -1404,6 +1412,16 @@ export function ReviewView({
 									</DescriptionList>
 								</LayerCard.Body>
 							</LayerCard>
+
+							{onFetchMeetingUsage ? (
+								<MeetingUsageCard
+									meetingId={meeting.id}
+									usageRevision={usageRevision}
+									lastUsageMeetingId={lastUsageMeetingId}
+									onFetchMeetingUsage={onFetchMeetingUsage}
+									onOpenStats={() => onOpenView('stats')}
+								/>
+							) : null}
 
 							{analytics && analytics.emotionHighlights.length > 0 ? (
 								<LayerCard className="shrink-0">

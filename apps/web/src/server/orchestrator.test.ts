@@ -16,6 +16,7 @@ import {
 	extractJsonObject,
 	formatMsClock,
 	formatSpeakerWithEntities,
+	hasFarewellSignal,
 	isCrossTrackEcho,
 	isSafeTranscriptRefinement,
 	MeetingOrchestrator,
@@ -3229,6 +3230,253 @@ describe('MeetingOrchestrator', () => {
 			await orch.closeAll()
 			vault.close()
 		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('records per-meeting API usage across streaming STT, workspace, notes, copilot, and stats aggregation', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-usage-'))
+		const vault = new WorkspaceVault(dir)
+		const events: LiveWsEvent[] = []
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => new MockSttProvider(),
+			getLlmProvider: () => new MockLlmProvider(),
+			onEvent: (ev) => events.push(ev),
+			periodicIntervalMs: 5000,
+		})
+
+		try {
+			const mtg = vault.createMeeting({
+				title: 'Usage Tracking Sync',
+				scene: '技术评审',
+				mode: 'dual',
+			})
+			await orch.startMeeting(mtg.id)
+			const pcm = new Int16Array(1600).fill(1800)
+			orch.ingestPcmFrame(mtg.id, 'mic', pcm)
+			orch.ingestPcmFrame(mtg.id, 'remote', pcm)
+			await orch.askCopilot(mtg.id, '总结重点')
+			await orch.endMeeting(mtg.id)
+
+			const usage = vault.getMeetingUsage(mtg.id)
+			assert.ok(usage)
+			assert.ok(usage.totals.requests >= 4)
+			assert.ok(usage.totals.totalTokens > 0)
+			assert.ok(usage.totals.audioMs >= 200)
+			const cats = new Set(usage.byCategory.map((c) => c.category))
+			assert.equal(cats.has('stt_stream'), true)
+			assert.equal(cats.has('llm_copilot'), true)
+			assert.equal(cats.has('llm_workspace'), true)
+			assert.equal(cats.has('llm_notes'), true)
+			assert.ok(events.some((e) => e.type === 'usage_updated' && e.meetingId === mtg.id))
+
+			const wsStats = vault.getWorkspaceUsageStats({ range: 'all' })
+			assert.equal(wsStats.overview.meetingsCount, 1)
+			assert.ok(wsStats.overview.requests >= 4)
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('detects farewell wrap-up with silence gating, handles speech/keep-alive cancellation, and auto-ends with summary', async () => {
+		// 1. Pure farewell cue helper
+		assert.equal(hasFarewellSignal([]), false)
+		assert.equal(hasFarewellSignal([{ text: '   ' }]), false)
+		assert.equal(hasFarewellSignal([{ text: '我们接下来讨论一下数据库分片方案。' }]), false)
+		assert.equal(hasFarewellSignal([{ text: '好了今天就到这里，大家拜拜！' }]), true)
+		assert.equal(hasFarewellSignal([{ text: 'Thanks everyone, that is a wrap, bye!' }]), true)
+		// Mid-monologue mention buried >100 chars before the end does not false-trigger
+		const longMidMention = `他说拜拜以后我们又聊了整整半小时关于服务治理、监控告警、灰度和回滚演练的全部具体实施方案以及下个月的性能压测指标，请大家继续看第三页的详细架构图和接口清单以及全链路压测报告。`
+		assert.equal(hasFarewellSignal([{ text: longMidMention }]), false)
+
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-ai-autoend-'))
+		const vault = new WorkspaceVault(dir)
+		const events: LiveWsEvent[] = []
+		let emitRemote: ((ev: SttTranscriptEvent) => void) | undefined
+		const fakeStt: SttProvider = {
+			id: 'farewell-stt',
+			capabilities: {
+				supportsStreaming: true,
+				supportsDiarization: false,
+				supportsHotwords: false,
+				supportedLanguages: ['zh', 'en'],
+			},
+			async createStreamSession(opts) {
+				if (opts.track === 'remote') emitRemote = opts.onEvent
+				return { pushPcm() {}, commit() {}, async close() {} }
+			},
+		}
+
+		let llmMode: 'low_conf' | 'normal' | 'duplicate' = 'low_conf'
+		const toolResults: Array<{ name: string; result: unknown }> = []
+		const customLlm: LlmProvider = {
+			id: 'farewell-llm',
+			async generateText() {
+				return JSON.stringify({
+					title: 'AI 自动结束总结定稿',
+					tags: [],
+					overview: '会议在参会者道别并静默后由 AI 自动结束并总结。',
+					decisions: ['完成本轮评审'],
+					actions: [],
+					risks: [],
+					slides: [],
+				})
+			},
+			async generateWithTools({ executeTool }) {
+				if (llmMode === 'low_conf') {
+					const call: LlmToolCall = {
+						id: 'tc-low',
+						name: 'suggest_end_meeting',
+						arguments: { reason: '不确定是否结束', confidence: 0.4 },
+					}
+					toolResults.push({ name: call.name, result: await executeTool(call) })
+					return { text: 'low conf', toolCalls: [call] }
+				}
+				const call: LlmToolCall = {
+					id: 'tc-end-1',
+					name: 'suggest_end_meeting',
+					arguments: { reason: '参会者已说拜拜并宣布散会', confidence: 0.95 },
+				}
+				toolResults.push({ name: call.name, result: await executeTool(call) })
+				if (llmMode === 'duplicate') {
+					const dup: LlmToolCall = {
+						id: 'tc-end-2',
+						name: 'suggest_end_meeting',
+						arguments: { reason: '重复提醒', confidence: 0.9 },
+					}
+					toolResults.push({ name: dup.name, result: await executeTool(dup) })
+					return { text: 'dup', toolCalls: [call, dup] }
+				}
+				return { text: 'end suggested', toolCalls: [call] }
+			},
+		}
+
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => fakeStt,
+			getLlmProvider: () => customLlm,
+			onEvent: (ev) => events.push(ev),
+			firstTickDelayMs: 60_000,
+			periodicIntervalMs: 60_000,
+			idleWarningMs: 0,
+			aiEndSilenceMs: 120,
+			aiAutoEndCountdownMs: 260,
+			aiAutoEndCooldownMs: 400,
+		})
+
+		try {
+			const mtg = vault.createMeeting({ title: 'AI 自动结束测试', scene: '周会', mode: 'remote' })
+			await orch.startMeeting(mtg.id)
+
+			// 2. Low-confidence tool call is ignored cleanly
+			emitRemote?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端-1',
+				text: '先同步一下背景。',
+				startMs: 500,
+				endMs: 1500,
+			})
+			orch.scheduleWorkspaceTick(mtg.id)
+			await new Promise((r) => setTimeout(r, 40))
+			assert.deepEqual(toolResults[0]?.result, { ok: false, skipped: 'low_confidence' })
+			assert.equal(orch.listActiveAutoEndPrompts().length, 0)
+
+			// 3. Tool called while still active (silentMs < aiEndSilenceMs) waits for silence, then opens prompt
+			llmMode = 'normal'
+			emitRemote?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端-1',
+				text: '那我们今天就聊到这里，大家拜拜！',
+				startMs: 2000,
+				endMs: 3600,
+			})
+			orch.scheduleWorkspaceTick(mtg.id)
+			await new Promise((r) => setTimeout(r, 30))
+			assert.deepEqual(toolResults[1]?.result, { ok: true, status: 'waiting_for_silence' })
+			assert.equal(
+				events.some((e) => e.type === 'auto_end_prompt'),
+				false,
+			)
+
+			// Wait for silence threshold (120ms) -> prompt opens automatically
+			await new Promise((r) => setTimeout(r, 170))
+			const prompts1 = events.filter((e) => e.type === 'auto_end_prompt')
+			assert.equal(prompts1.length, 1)
+			assert.equal(orch.listActiveAutoEndPrompts().length, 1)
+
+			// 4. Voiced speech during countdown (>= 4 frames) cancels auto-end prompt cleanly
+			for (let i = 0; i < 4; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
+			}
+			assert.equal(orch.listActiveAutoEndPrompts().length, 0)
+			assert.ok(events.some((e) => e.type === 'auto_end_cleared'))
+
+			// 5. After silence elapses again, duplicate tool call returns prompt_opened then prompt_already_open
+			llmMode = 'duplicate'
+			await new Promise((r) => setTimeout(r, 160))
+			orch.scheduleWorkspaceTick(mtg.id)
+			await new Promise((r) => setTimeout(r, 40))
+			const dupResults = toolResults.slice(-2).map((r) => r.result)
+			assert.equal((dupResults[0] as { status?: string })?.status, 'prompt_opened')
+			assert.deepEqual(dupResults[1], { ok: true, status: 'prompt_already_open' })
+
+			// 6. User clicks "Keep Recording" (keepAliveMeeting) -> clears prompt and enforces cooldown
+			assert.equal(orch.keepAliveMeeting(mtg.id), true)
+			assert.equal(orch.listActiveAutoEndPrompts().length, 0)
+			llmMode = 'normal'
+			orch.scheduleWorkspaceTick(mtg.id)
+			await new Promise((r) => setTimeout(r, 40))
+			assert.deepEqual(toolResults[toolResults.length - 1]?.result, {
+				ok: false,
+				skipped: 'cooldown_or_empty',
+			})
+
+			// 7. After cooldown expires + new farewell turn + silence -> fast-wake triggers MockLlm/AI and 260ms countdown auto-ends & summarizes!
+			await new Promise((r) => setTimeout(r, 420))
+			emitRemote?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端-1',
+				text: '真的散会啦，拜拜！',
+				startMs: 8000,
+				endMs: 9200,
+			})
+			// Do NOT call scheduleWorkspaceTick manually — verify farewell fast-wake triggers Roso automatically after silence!
+			const deadline = Date.now() + 2500
+			while (
+				!events.some((e) => e.type === 'meeting_auto_ended' && e.reason === 'ai_farewell') &&
+				Date.now() < deadline
+			) {
+				await new Promise((r) => setTimeout(r, 30))
+			}
+			const autoEnded = events.find(
+				(e): e is Extract<LiveWsEvent, { type: 'meeting_auto_ended' }> =>
+					e.type === 'meeting_auto_ended' && e.reason === 'ai_farewell',
+			)
+			assert.ok(autoEnded)
+			assert.equal(autoEnded.meetingId, mtg.id)
+			assert.equal(autoEnded.summaryReason, '参会者已说拜拜并宣布散会')
+
+			// Wait for asyncFinalize to seal meeting & generate summary
+			const finishDeadline = Date.now() + 2000
+			while (
+				vault.getMeeting(mtg.id)?.notes.overview !==
+					'会议在参会者道别并静默后由 AI 自动结束并总结。' &&
+				Date.now() < finishDeadline
+			) {
+				await new Promise((r) => setTimeout(r, 25))
+			}
+			const finalMtg = vault.getMeeting(mtg.id)
+			assert.equal(finalMtg?.status, 'completed')
+			assert.equal(finalMtg?.notes.overview, '会议在参会者道别并静默后由 AI 自动结束并总结。')
+		} finally {
+			await orch.closeAll()
+			vault.close()
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})

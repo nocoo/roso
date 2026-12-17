@@ -24,12 +24,19 @@ import type {
 	WorkspaceTag,
 } from '../../shared/types.ts'
 
-export type AppViewTab = 'meetings' | 'live' | 'review' | 'tags' | 'sync' | 'settings'
+export type AppViewTab = 'meetings' | 'live' | 'review' | 'tags' | 'stats' | 'sync' | 'settings'
 
 export interface IdleWarningState {
 	meetingId: string
 	idleSec: number
 	autoEndInSec: number
+	autoEndAtMs: number
+}
+
+export interface AutoEndPromptState {
+	meetingId: string
+	reason: string
+	countdownSec: number
 	autoEndAtMs: number
 }
 
@@ -49,6 +56,7 @@ export interface MeetingSessionState {
 		toolLabel?: string
 	}
 	idleWarning: IdleWarningState | null
+	autoEndPrompt: AutoEndPromptState | null
 	settings: PublicAppSettings | null
 	plugins: Array<PluginManifest & { enabled: boolean }>
 	pluginRuns: PluginRunRecord[]
@@ -63,6 +71,8 @@ export interface MeetingSessionState {
 	telemetry: AiTelemetryEntry[]
 	liveTranslateByMeeting: Record<string, MeetingLiveTranslateState>
 	liveTranslateFlushSeq: number
+	usageRevision: number
+	lastUsageMeetingId: string | null
 }
 
 export function createInitialSessionState(): MeetingSessionState {
@@ -80,6 +90,7 @@ export function createInitialSessionState(): MeetingSessionState {
 			countdown: 15,
 		},
 		idleWarning: null,
+		autoEndPrompt: null,
 		settings: null,
 		plugins: [],
 		pluginRuns: [],
@@ -94,6 +105,8 @@ export function createInitialSessionState(): MeetingSessionState {
 		telemetry: [],
 		liveTranslateByMeeting: {},
 		liveTranslateFlushSeq: 0,
+		usageRevision: 0,
+		lastUsageMeetingId: null,
 	}
 }
 
@@ -163,6 +176,12 @@ export function hydrateMeetingDetail(
 		resolvedDetail.status === 'live'
 			? state.idleWarning
 			: null
+	const keepAutoEndPrompt =
+		state.autoEndPrompt &&
+		state.autoEndPrompt.meetingId === detail.id &&
+		resolvedDetail.status === 'live'
+			? state.autoEndPrompt
+			: null
 	return {
 		...state,
 		activeView: switchView ?? state.activeView,
@@ -170,6 +189,7 @@ export function hydrateMeetingDetail(
 		activeMeetingId: detail.id,
 		activeDetail: resolvedDetail,
 		idleWarning: keepIdleWarning,
+		autoEndPrompt: keepAutoEndPrompt,
 		interimByTrack: sameMeeting ? state.interimByTrack : {},
 		recentCommittedTurnIds: sameMeeting ? state.recentCommittedTurnIds : [],
 	}
@@ -190,12 +210,17 @@ export function applyTranscriptTurn(
 			prev.confirmedText === turn.confirmedText &&
 			prev.hypothesisText === turn.hypothesisText &&
 			prev.speaker === turn.speaker
-		if (unchanged && state.idleWarning?.meetingId !== meetingId) {
+		if (
+			unchanged &&
+			state.idleWarning?.meetingId !== meetingId &&
+			state.autoEndPrompt?.meetingId !== meetingId
+		) {
 			return state
 		}
 		return {
 			...state,
 			idleWarning: state.idleWarning?.meetingId === meetingId ? null : state.idleWarning,
+			autoEndPrompt: state.autoEndPrompt?.meetingId === meetingId ? null : state.autoEndPrompt,
 			interimByTrack: unchanged
 				? state.interimByTrack
 				: {
@@ -220,6 +245,7 @@ export function applyTranscriptTurn(
 	return {
 		...state,
 		idleWarning: state.idleWarning?.meetingId === meetingId ? null : state.idleWarning,
+		autoEndPrompt: state.autoEndPrompt?.meetingId === meetingId ? null : state.autoEndPrompt,
 		interimByTrack: nextInterim,
 		recentCommittedTurnIds: nextRecent,
 		activeDetail: {
@@ -343,11 +369,14 @@ export function reduceLiveWsEvent(
 				(event.meeting.status === 'paused' || event.meeting.status === 'completed')
 			const clearWarning =
 				state.idleWarning?.meetingId === event.meeting.id && event.meeting.status !== 'live'
+			const clearAutoEnd =
+				state.autoEndPrompt?.meetingId === event.meeting.id && event.meeting.status !== 'live'
 			return {
 				...state,
 				meetings: nextMeetings,
 				activeDetail: nextDetail,
 				idleWarning: clearWarning ? null : state.idleWarning,
+				autoEndPrompt: clearAutoEnd ? null : state.autoEndPrompt,
 				...(clearInterim
 					? {
 							interimByTrack: {},
@@ -374,6 +403,8 @@ export function reduceLiveWsEvent(
 				activeMeetingId: nextMeetings[0]?.id ?? null,
 				activeDetail: null,
 				idleWarning: state.idleWarning?.meetingId === event.meetingId ? null : state.idleWarning,
+				autoEndPrompt:
+					state.autoEndPrompt?.meetingId === event.meetingId ? null : state.autoEndPrompt,
 				interimByTrack: {},
 				recentCommittedTurnIds: [],
 				activeView:
@@ -458,10 +489,30 @@ export function reduceLiveWsEvent(
 				idleWarning: null,
 			}
 		}
+		case 'auto_end_prompt': {
+			return {
+				...state,
+				autoEndPrompt: {
+					meetingId: event.meetingId,
+					reason: event.reason,
+					countdownSec: event.countdownSec,
+					autoEndAtMs: event.autoEndAtMs,
+				},
+			}
+		}
+		case 'auto_end_cleared': {
+			if (state.autoEndPrompt?.meetingId !== event.meetingId) return state
+			return {
+				...state,
+				autoEndPrompt: null,
+			}
+		}
 		case 'meeting_auto_ended': {
 			return {
 				...state,
 				idleWarning: state.idleWarning?.meetingId === event.meetingId ? null : state.idleWarning,
+				autoEndPrompt:
+					state.autoEndPrompt?.meetingId === event.meetingId ? null : state.autoEndPrompt,
 			}
 		}
 		case 'telemetry_event': {
@@ -509,6 +560,13 @@ export function reduceLiveWsEvent(
 			return {
 				...state,
 				glossary: event.terms,
+			}
+		}
+		case 'usage_updated': {
+			return {
+				...state,
+				usageRevision: state.usageRevision + 1,
+				lastUsageMeetingId: event.meetingId,
 			}
 		}
 	}
@@ -1690,6 +1748,8 @@ export function formatDocumentTitle(options: {
 			return en ? 'Live Meeting — Rosō' : '实时会议 — Rosō'
 		case 'tags':
 			return en ? 'Tags — Rosō' : '标签管理 — Rosō'
+		case 'stats':
+			return en ? 'Usage Stats — Rosō' : '资源统计 — Rosō'
 		case 'sync':
 			return en ? 'Cloud Sync — Rosō' : '云端同步 — Rosō'
 		case 'settings':

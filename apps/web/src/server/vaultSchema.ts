@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { PluginRunRecord, TranscriptTurn, UserAnnotation } from '../shared/types.ts'
 
-export const VAULT_SCHEMA_VERSION = 4
+export const VAULT_SCHEMA_VERSION = 5
 
 export function configureSqlitePragmas(db: DatabaseSync): void {
 	db.exec(`
@@ -159,6 +159,41 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 		);
 	`)
 	createVaultSyncTables(db)
+	createVaultUsageTables(db)
+}
+
+export function createVaultUsageTables(db: DatabaseSync): void {
+	db.exec(`
+		CREATE TABLE IF NOT EXISTS usage_events (
+			id TEXT PRIMARY KEY,
+			meeting_id TEXT REFERENCES meetings(id) ON DELETE CASCADE,
+			category TEXT NOT NULL,
+			operation TEXT NOT NULL,
+			provider TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'ok',
+			request_count INTEGER NOT NULL DEFAULT 1,
+			tool_calls INTEGER NOT NULL DEFAULT 0,
+			input_tokens INTEGER NOT NULL DEFAULT 0,
+			output_tokens INTEGER NOT NULL DEFAULT 0,
+			cached_tokens INTEGER NOT NULL DEFAULT 0,
+			token_estimated INTEGER NOT NULL DEFAULT 0,
+			input_chars INTEGER NOT NULL DEFAULT 0,
+			output_chars INTEGER NOT NULL DEFAULT 0,
+			audio_ms INTEGER NOT NULL DEFAULT 0,
+			output_audio_ms INTEGER NOT NULL DEFAULT 0,
+			input_bytes INTEGER NOT NULL DEFAULT 0,
+			output_bytes INTEGER NOT NULL DEFAULT 0,
+			latency_ms INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_usage_events_meeting
+			ON usage_events (meeting_id, created_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_usage_events_created
+			ON usage_events (created_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_usage_events_category
+			ON usage_events (category, created_at DESC);
+	`)
 }
 
 export function createVaultSyncTables(db: DatabaseSync): void {
@@ -514,8 +549,9 @@ export function initializeVaultDatabase(db: DatabaseSync): void {
 		ensureMeetingsSourceDeviceColumns(db)
 		return
 	}
-	if (version === 2 || version === 3) {
+	if (version >= 2 && version < VAULT_SCHEMA_VERSION) {
 		createVaultSyncTables(db)
+		createVaultUsageTables(db)
 		ensureMeetingsSourceDeviceColumns(db)
 		db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
 		return

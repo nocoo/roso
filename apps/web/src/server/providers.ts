@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import WebSocket from 'ws'
 import type { AudioTrack, ReasoningEffort } from '../shared/types.ts'
+import { estimateTokenCount, type LlmTokenUsage, parseOpenAiUsage } from './usageStats.ts'
 import { readWavDurationMs } from './wavWriter.ts'
 
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
@@ -239,6 +240,7 @@ export interface SttCloseInfo {
 
 export interface SttProvider {
 	readonly id: string
+	readonly modelName?: string
 	readonly capabilities: SttCapabilities
 	createStreamSession(options: {
 		track: AudioTrack
@@ -268,10 +270,12 @@ export interface LlmToolCall {
 
 export interface LlmProvider {
 	readonly id: string
+	readonly modelName?: string
 	generateText(options: {
 		systemPrompt: string
 		userPrompt: string
 		reasoningEffort?: ReasoningEffort
+		onUsage?: (usage: LlmTokenUsage) => void
 	}): Promise<string>
 	generateWithTools(options: {
 		systemPrompt: string
@@ -280,6 +284,7 @@ export interface LlmProvider {
 		reasoningEffort?: ReasoningEffort
 		maxSteps?: number
 		executeTool: (call: LlmToolCall) => Promise<unknown>
+		onUsage?: (usage: LlmTokenUsage) => void
 	}): Promise<{ text: string; toolCalls: LlmToolCall[] }>
 	probeConnection?(): Promise<{ ok: boolean; latencyMs: number; message: string }>
 }
@@ -1584,6 +1589,10 @@ export class GeminiSttProvider implements SttProvider {
 	private readonly baseUrl: string
 	private readonly streamingModel: string
 	private readonly batchModel: string
+
+	get modelName(): string {
+		return this.streamingModel
+	}
 	private readonly sentenceSettleMs: number
 	private readonly sentenceRecentGraceMs: number
 	private readonly minParagraphChars: number
@@ -2005,6 +2014,10 @@ export class LarkyMaiSttProvider implements SttProvider {
 	private readonly apiKey: string
 	private readonly streamingDeployment: string
 	private readonly fastModel: string
+
+	get modelName(): string {
+		return this.streamingDeployment || this.fastModel || 'mai-transcribe'
+	}
 	private readonly sentenceSettleMs: number
 	private readonly sentenceRecentGraceMs: number
 	private readonly minParagraphChars: number
@@ -2456,6 +2469,10 @@ export class KiwyBatchSttProvider {
 	}
 	private readonly baseUrl: string
 	private readonly model: string
+
+	get modelName(): string {
+		return this.model
+	}
 	private readonly caller: string
 	private readonly timeoutMs: number
 	private readonly fetchFn: typeof globalThis.fetch
@@ -2606,6 +2623,10 @@ export class MagpieLlmProvider implements LlmProvider {
 	private readonly apiKey: string
 	private readonly fetchFn: typeof globalThis.fetch
 
+	get modelName(): string {
+		return this.model
+	}
+
 	constructor(options: {
 		baseUrl: string
 		model: string
@@ -2628,6 +2649,7 @@ export class MagpieLlmProvider implements LlmProvider {
 		systemPrompt: string
 		userPrompt: string
 		reasoningEffort?: ReasoningEffort
+		onUsage?: (usage: LlmTokenUsage) => void
 	}): Promise<string> {
 		const res = await this.fetchFn(`${this.baseUrl}/chat/completions`, {
 			method: 'POST',
@@ -2647,11 +2669,16 @@ export class MagpieLlmProvider implements LlmProvider {
 		const data = (await res.json()) as {
 			error?: { message?: string }
 			choices?: Array<{ message?: { content?: string | null } }>
+			usage?: unknown
 		}
 		if (data.error) {
 			throw new Error(`LLM error: ${String(data.error.message ?? 'unknown').slice(0, 200)}`)
 		}
-		return (data.choices?.[0]?.message?.content ?? '').trim()
+		const text = (data.choices?.[0]?.message?.content ?? '').trim()
+		options.onUsage?.(
+			parseOpenAiUsage(data.usage, `${options.systemPrompt}\n${options.userPrompt}`, text),
+		)
+		return text
 	}
 
 	async generateWithTools(options: {
@@ -2661,6 +2688,7 @@ export class MagpieLlmProvider implements LlmProvider {
 		reasoningEffort?: ReasoningEffort
 		maxSteps?: number
 		executeTool: (call: LlmToolCall) => Promise<unknown>
+		onUsage?: (usage: LlmTokenUsage) => void
 	}): Promise<{ text: string; toolCalls: LlmToolCall[] }> {
 		const messages: Array<Record<string, unknown>> = [
 			{ role: 'system', content: options.systemPrompt },
@@ -2678,65 +2706,91 @@ export class MagpieLlmProvider implements LlmProvider {
 		const executedCalls: LlmToolCall[] = []
 		const maxSteps = options.maxSteps ?? 4
 		let finalText = ''
+		const usageTotals: LlmTokenUsage = {
+			inputTokens: 0,
+			outputTokens: 0,
+			cachedTokens: 0,
+			estimated: false,
+			httpRequests: 0,
+		}
 
-		for (let step = 0; step < maxSteps; step++) {
-			const res = await this.fetchFn(`${this.baseUrl}/chat/completions`, {
-				method: 'POST',
-				headers: this.headers(),
-				body: JSON.stringify({
-					model: this.model,
-					messages,
-					tools: openAiTools,
-					...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
-				}),
-			})
-			if (!res.ok) {
-				throw new Error(`LLM tool HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
-			}
-
-			const data = (await res.json()) as {
-				error?: { message?: string }
-				choices?: Array<{
-					message?: {
-						content?: string | null
-						tool_calls?: Array<{
-							id: string
-							function: { name: string; arguments: string }
-						}>
-					}
-				}>
-			}
-			if (data.error) {
-				throw new Error(`LLM tool error: ${String(data.error.message ?? 'unknown').slice(0, 200)}`)
-			}
-			const message = data.choices?.[0]?.message
-			if (!message) break
-
-			finalText = (message.content ?? '').trim()
-			const rawCalls = message.tool_calls ?? []
-			if (rawCalls.length === 0) break
-
-			messages.push(message as unknown as Record<string, unknown>)
-
-			for (const rc of rawCalls) {
-				let parsedArgs: Record<string, unknown> = {}
-				try {
-					parsedArgs = JSON.parse(rc.function.arguments || '{}') as Record<string, unknown>
-				} catch {
-					parsedArgs = {}
-				}
-				const call: LlmToolCall = {
-					id: rc.id,
-					name: rc.function.name,
-					arguments: parsedArgs,
-				}
-				executedCalls.push(call)
-				const result = await options.executeTool(call)
-				messages.push({
-					role: 'tool',
-					tool_call_id: rc.id,
-					content: JSON.stringify(result ?? { ok: true }),
+		try {
+			for (let step = 0; step < maxSteps; step++) {
+				const res = await this.fetchFn(`${this.baseUrl}/chat/completions`, {
+					method: 'POST',
+					headers: this.headers(),
+					body: JSON.stringify({
+						model: this.model,
+						messages,
+						tools: openAiTools,
+						...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
+					}),
 				})
+				if (!res.ok) {
+					throw new Error(`LLM tool HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+				}
+
+				const data = (await res.json()) as {
+					error?: { message?: string }
+					usage?: unknown
+					choices?: Array<{
+						message?: {
+							content?: string | null
+							tool_calls?: Array<{
+								id: string
+								function: { name: string; arguments: string }
+							}>
+						}
+					}>
+				}
+				if (data.error) {
+					throw new Error(
+						`LLM tool error: ${String(data.error.message ?? 'unknown').slice(0, 200)}`,
+					)
+				}
+				const message = data.choices?.[0]?.message
+				const stepText = (message?.content ?? '').trim()
+				const rawCalls = message?.tool_calls ?? []
+				const stepInputFallback = messages.map((m) => JSON.stringify(m)).join('\n')
+				const stepOutputFallback = `${stepText}\n${JSON.stringify(rawCalls)}`
+				const stepUsage = parseOpenAiUsage(data.usage, stepInputFallback, stepOutputFallback)
+				usageTotals.httpRequests += 1
+				usageTotals.inputTokens += stepUsage.inputTokens
+				usageTotals.outputTokens += stepUsage.outputTokens
+				usageTotals.cachedTokens += stepUsage.cachedTokens
+				if (stepUsage.estimated) usageTotals.estimated = true
+
+				if (!message) break
+
+				finalText = stepText
+				if (rawCalls.length === 0) break
+
+				messages.push(message as unknown as Record<string, unknown>)
+
+				for (const rc of rawCalls) {
+					let parsedArgs: Record<string, unknown> = {}
+					try {
+						parsedArgs = JSON.parse(rc.function.arguments || '{}') as Record<string, unknown>
+					} catch {
+						parsedArgs = {}
+					}
+					const call: LlmToolCall = {
+						id: rc.id,
+						name: rc.function.name,
+						arguments: parsedArgs,
+					}
+					executedCalls.push(call)
+					const result = await options.executeTool(call)
+					messages.push({
+						role: 'tool',
+						tool_call_id: rc.id,
+						content: JSON.stringify(result ?? { ok: true }),
+					})
+				}
+			}
+		} finally {
+			if (usageTotals.httpRequests > 0) {
+				options.onUsage?.(usageTotals)
 			}
 		}
 
@@ -2771,6 +2825,7 @@ export class MagpieLlmProvider implements LlmProvider {
 
 export class MockSttProvider implements SttProvider {
 	readonly id = 'mock-stt'
+	readonly modelName = 'mock-stt'
 	readonly capabilities: SttCapabilities = {
 		supportsStreaming: true,
 		supportsDiarization: true,
@@ -2831,8 +2886,25 @@ export class MockSttProvider implements SttProvider {
 
 export class MockLlmProvider implements LlmProvider {
 	readonly id = 'mock-llm'
+	readonly modelName = 'mock-llm'
 
-	async generateText(options: { systemPrompt: string; userPrompt: string }): Promise<string> {
+	async generateText(options: {
+		systemPrompt: string
+		userPrompt: string
+		onUsage?: (usage: LlmTokenUsage) => void
+	}): Promise<string> {
+		const out = this.computeMockText(options)
+		options.onUsage?.({
+			inputTokens: estimateTokenCount(`${options.systemPrompt}\n${options.userPrompt}`),
+			outputTokens: estimateTokenCount(out),
+			cachedTokens: 0,
+			estimated: true,
+			httpRequests: 1,
+		})
+		return out
+	}
+
+	private computeMockText(options: { systemPrompt: string; userPrompt: string }): string {
 		if (options.systemPrompt.includes('TRANSCRIPT_REFINER')) {
 			const jsonMatch = options.userPrompt.match(/TURNS_JSON:\s*(\[[\s\S]*\])/)
 			if (jsonMatch?.[1]) {
@@ -2902,6 +2974,23 @@ export class MockLlmProvider implements LlmProvider {
 	}
 
 	async generateWithTools(options: {
+		systemPrompt?: string
+		userPrompt: string
+		executeTool: (call: LlmToolCall) => Promise<unknown>
+		onUsage?: (usage: LlmTokenUsage) => void
+	}): Promise<{ text: string; toolCalls: LlmToolCall[] }> {
+		const result = await this.runMockWithTools(options)
+		options.onUsage?.({
+			inputTokens: estimateTokenCount(`${options.systemPrompt ?? ''}\n${options.userPrompt}`),
+			outputTokens: estimateTokenCount(`${result.text}\n${JSON.stringify(result.toolCalls)}`),
+			cachedTokens: 0,
+			estimated: true,
+			httpRequests: 1,
+		})
+		return result
+	}
+
+	private async runMockWithTools(options: {
 		userPrompt: string
 		executeTool: (call: LlmToolCall) => Promise<unknown>
 	}): Promise<{ text: string; toolCalls: LlmToolCall[] }> {
@@ -3010,6 +3099,24 @@ export class MockLlmProvider implements LlmProvider {
 			}
 			calls.push(readNodeCall)
 			await options.executeTool(readNodeCall)
+		}
+
+		const deltaSection = options.userPrompt.split('DELTA_TRANSCRIPT:')[1] ?? ''
+		if (
+			/(?:拜拜|散会|今天就到这里|先这样|再见|\bgoodbye\b|\bbye\b|\bthat'?s a wrap\b)/i.test(
+				deltaSection,
+			)
+		) {
+			const endCall: LlmToolCall = {
+				id: 'tc-suggest-end',
+				name: 'suggest_end_meeting',
+				arguments: {
+					reason: '检测到参会者告别并宣布会议结束',
+					confidence: 0.92,
+				},
+			}
+			calls.push(endCall)
+			await options.executeTool(endCall)
 		}
 
 		const refineMatch = options.userPrompt.match(/\[needs-refine \| ([^\s|]+) \|[^\]]*\] ([^\n]+)/)

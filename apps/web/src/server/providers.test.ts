@@ -31,6 +31,7 @@ import {
 	stripGraduatedPrefix,
 	trimConsumedHypothesis,
 } from './providers.ts'
+import type { LlmTokenUsage } from './usageStats.ts'
 
 class FakeGeminiWs extends EventEmitter {
 	readyState = 1
@@ -1823,5 +1824,109 @@ describe('STT and LLM Providers', () => {
 		assert.equal(activeWs.sent.filter((m) => m.type === 'input_audio_buffer.commit').length, 0)
 
 		await session.close()
+	})
+
+	it('exposes modelName and reports token usage via onUsage in MagpieLlmProvider and MockLlmProvider', async () => {
+		const gem = new GeminiSttProvider({ apiKey: 'k', streamingModel: 'gemini-live-test' })
+		assert.equal(gem.modelName, 'gemini-live-test')
+		const mai = new LarkyMaiSttProvider({
+			baseUrl: 'https://larky.example.com/mai',
+			apiKey: 'lky_123',
+			streamingDeployment: 'MAI-2-Stream',
+		})
+		assert.equal(mai.modelName, 'MAI-2-Stream')
+		const kiwy = new KiwyBatchSttProvider({ model: 'stt/whisper' })
+		assert.equal(kiwy.modelName, 'stt/whisper')
+		assert.equal(new MockSttProvider().modelName, 'mock-stt')
+
+		let step = 0
+		const magpie = new MagpieLlmProvider({
+			baseUrl: 'http://127.0.0.1:3425/v1',
+			model: 'group/workflow',
+			apiKey: 'key',
+			fetchImpl: async () => {
+				step += 1
+				if (step === 1) {
+					return new Response(
+						JSON.stringify({
+							choices: [{ message: { content: 'exact response' } }],
+							usage: {
+								prompt_tokens: 120,
+								completion_tokens: 30,
+								prompt_tokens_details: { cached_tokens: 40 },
+							},
+						}),
+						{ status: 200 },
+					)
+				}
+				if (step === 2) {
+					return new Response(
+						JSON.stringify({
+							choices: [
+								{
+									message: {
+										content: null,
+										tool_calls: [{ id: 'c1', function: { name: 't1', arguments: '{}' } }],
+									},
+								},
+							],
+							usage: { prompt_tokens: 200, completion_tokens: 25 },
+						}),
+						{ status: 200 },
+					)
+				}
+				return new Response(
+					JSON.stringify({
+						choices: [{ message: { content: 'done' } }],
+					}),
+					{ status: 200 },
+				)
+			},
+		})
+		assert.equal(magpie.modelName, 'group/workflow')
+
+		let textUsage: LlmTokenUsage | undefined
+		await magpie.generateText({
+			systemPrompt: 'sys',
+			userPrompt: 'usr',
+			onUsage: (u) => {
+				textUsage = u
+			},
+		})
+		assert.deepEqual(textUsage, {
+			inputTokens: 120,
+			outputTokens: 30,
+			cachedTokens: 40,
+			estimated: false,
+			httpRequests: 1,
+		})
+
+		let toolUsage: LlmTokenUsage | undefined
+		await magpie.generateWithTools({
+			systemPrompt: 'sys',
+			userPrompt: 'usr',
+			tools: [],
+			executeTool: async () => ({ ok: true }),
+			onUsage: (u) => {
+				toolUsage = u
+			},
+		})
+		assert.ok(toolUsage)
+		assert.equal(toolUsage.httpRequests, 2)
+		assert.equal(toolUsage.estimated, true)
+		assert.ok(toolUsage.inputTokens > 200)
+
+		const mockLlm = new MockLlmProvider()
+		assert.equal(mockLlm.modelName, 'mock-llm')
+		let mockUsage: LlmTokenUsage | undefined
+		await mockLlm.generateText({
+			systemPrompt: 's',
+			userPrompt: 'hello',
+			onUsage: (u) => {
+				mockUsage = u
+			},
+		})
+		assert.equal(mockUsage?.estimated, true)
+		assert.ok((mockUsage?.inputTokens ?? 0) >= 1)
 	})
 })

@@ -2823,3 +2823,21 @@ body::before {
 	border-radius: var(--basalt-radius-md);
 	background: #ffffff;
 }
+
+/* Resource & API usage proportion bar */
+.roso-usage-bar {
+	display: flex;
+	width: 100%;
+	height: 0.5rem;
+	overflow: hidden;
+	border-radius: 999px;
+	background: hsl(var(--basalt-muted) / 0.55);
+	gap: 2px;
+}
+
+.roso-usage-segment {
+	height: 100%;
+	min-width: 5px;
+	border-radius: 999px;
+	opacity: 0.9;
+}

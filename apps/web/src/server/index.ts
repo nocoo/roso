@@ -15,6 +15,7 @@ import {
 	type MeetingScene,
 	type MeetingStatus,
 	type PublicAppSettings,
+	type StatsRange,
 	TAG_COLORS,
 	type TagColor,
 } from '../shared/types.ts'
@@ -174,7 +175,7 @@ export interface DaemonOptions {
 	helperWsUrl?: string
 	builtinPluginsDir?: string
 	sttProvider?: SttProvider
-	batchSttProvider?: Pick<SttProvider, 'id' | 'transcribeFile' | 'probeConnection'>
+	batchSttProvider?: Pick<SttProvider, 'id' | 'modelName' | 'transcribeFile' | 'probeConnection'>
 	llmProvider?: LlmProvider
 	translationLlmProvider?: LlmProvider
 	probeAudioIntel?: (cfg: AudioIntelSettings, kiwyBaseUrl: string) => Promise<AudioIntelHealth>
@@ -184,6 +185,8 @@ export interface DaemonOptions {
 	idleWarningMs?: number
 	idleAutoEndMs?: number
 	idleCheckIntervalMs?: number
+	aiEndSilenceMs?: number
+	aiAutoEndCountdownMs?: number
 	syncFetchImpl?: typeof fetch
 	syncTranscodeAudio?: AudioTranscoder
 	syncAutoStart?: boolean
@@ -587,6 +590,8 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			idleWarningMs: options.idleWarningMs,
 			idleAutoEndMs: options.idleAutoEndMs,
 			idleCheckIntervalMs: options.idleCheckIntervalMs,
+			aiEndSilenceMs: options.aiEndSilenceMs,
+			aiAutoEndCountdownMs: options.aiAutoEndCountdownMs,
 		})
 
 	let orchestrator = createOrchestratorForVault(vault)
@@ -594,6 +599,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 	const pluginHost = new PluginHost({
 		builtinPluginsDir: options.builtinPluginsDir ?? BUILTIN_PLUGINS_DIR,
 		onRunUpdate: (run) => broadcast({ type: 'plugin_run', run }),
+		onUsageRecorded: (meetingId) => broadcast({ type: 'usage_updated', meetingId }),
 	})
 
 	const syncEngine = new CloudSyncEngine({
@@ -1000,6 +1006,21 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				return
 			}
 
+			if (method === 'GET' && path === '/api/stats') {
+				const rawRange = url.searchParams.get('range')
+				const range: StatsRange =
+					rawRange === '7d' || rawRange === '30d' || rawRange === '90d' || rawRange === 'all'
+						? rawRange
+						: '30d'
+				const rawScene = url.searchParams.get('scene')?.trim()
+				const scene =
+					rawScene && MEETING_SCENES.includes(rawScene as MeetingScene)
+						? (rawScene as MeetingScene)
+						: null
+				sendJson(res, 200, { stats: vault.getWorkspaceUsageStats({ range, scene }) })
+				return
+			}
+
 			if (method === 'GET' && path === '/api/search') {
 				const q = (url.searchParams.get('q') ?? '').trim()
 				const rawScope = url.searchParams.get('scope')
@@ -1068,6 +1089,17 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				} = meeting
 				broadcast({ type: 'meeting_status', meeting: summary })
 				sendJson(res, 201, { meeting })
+				return
+			}
+
+			const meetingUsageMatch = path.match(/^\/api\/meetings\/([^/]+)\/usage$/)
+			if (method === 'GET' && meetingUsageMatch?.[1]) {
+				const usage = vault.getMeetingUsage(decodeURIComponent(meetingUsageMatch[1]))
+				if (!usage) {
+					sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
+					return
+				}
+				sendJson(res, 200, { usage })
 				return
 			}
 
@@ -1492,6 +1524,9 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		}
 		wss.handleUpgrade(req, socket, head, (ws) => {
 			wsClients.add(ws)
+			for (const prompt of orchestrator.listActiveAutoEndPrompts()) {
+				ws.send(JSON.stringify(prompt))
+			}
 			ws.on('error', () => {})
 			ws.on('close', () => wsClients.delete(ws))
 		})

@@ -21,7 +21,11 @@ import type { LiveWsEvent } from '../shared/types.ts'
 import { AppSettingsStore } from './appSettings.ts'
 import { CloudSyncEngine, defaultAfconvertTranscoder } from './syncEngine.ts'
 import { WorkspaceVault } from './vault.ts'
-import { createVaultSchemaV2, initializeVaultDatabase } from './vaultSchema.ts'
+import {
+	createVaultSchemaV2,
+	initializeVaultDatabase,
+	VAULT_SCHEMA_VERSION,
+} from './vaultSchema.ts'
 import { IncrementalWavWriter } from './wavWriter.ts'
 
 const MIGRATION_SQL = [
@@ -594,12 +598,17 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 		)
 		initializeVaultDatabase(v2Db)
 		const uv = v2Db.prepare('PRAGMA user_version').get() as { user_version: number }
-		assert.equal(uv.user_version, 4)
+		assert.equal(uv.user_version, VAULT_SCHEMA_VERSION)
 		const v4Cols = (
 			v2Db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>
 		).map((c) => c.name)
 		assert.equal(v4Cols.includes('source_device_id'), true)
 		assert.equal(v4Cols.includes('source_device_name'), true)
+		assert.ok(
+			v2Db
+				.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'usage_events'")
+				.get(),
+		)
 		v2Db.close()
 
 		// Simulate a v3 DB lacking source_device columns
@@ -610,7 +619,12 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 		`)
 		initializeVaultDatabase(v3Db)
 		const v3Uv = v3Db.prepare('PRAGMA user_version').get() as { user_version: number }
-		assert.equal(v3Uv.user_version, 4)
+		assert.equal(v3Uv.user_version, VAULT_SCHEMA_VERSION)
+		assert.ok(
+			v3Db
+				.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'usage_events'")
+				.get(),
+		)
 		const v3Cols = (
 			v3Db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>
 		).map((c) => c.name)

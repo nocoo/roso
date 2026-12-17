@@ -1102,4 +1102,98 @@ describe('Daemon HTTP & WS contract', () => {
 		})
 		assert.equal(logoutRes.status, 200)
 	})
+
+	it('serves workspace usage stats and per-meeting usage summary endpoints', async () => {
+		const workspaceDir = mkdtempSync(join(tmpdir(), 'roso-daemon-stats-'))
+		cleanupTasks.push(() => rmSync(workspaceDir, { recursive: true, force: true }))
+		const appDbPath = join(workspaceDir, 'app.sqlite')
+		const daemon = createDaemon({
+			workspaceDir,
+			appDbPath,
+			sttProvider: new MockSttProvider(),
+			llmProvider: new MockLlmProvider(),
+			syncAutoStart: false,
+		})
+		await new Promise<void>((resolveListen) => daemon.server.listen(0, '127.0.0.1', resolveListen))
+		const port = (daemon.server.address() as { port: number }).port
+		const baseUrl = `http://127.0.0.1:${port}`
+		cleanupTasks.push(async () => {
+			await daemon.close()
+		})
+
+		const createRes1 = await fetch(`${baseUrl}/api/meetings`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ title: '统计评审会', scene: '技术评审', mode: 'dual' }),
+		})
+		assert.equal(createRes1.status, 201)
+		const { meeting: mtg1 } = (await createRes1.json()) as { meeting: { id: string } }
+
+		const createRes2 = await fetch(`${baseUrl}/api/meetings`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ title: '日常周会', scene: '周会', mode: 'mic' }),
+		})
+		assert.equal(createRes2.status, 201)
+
+		// Ask copilot on meeting 1 to generate real LLM usage telemetry
+		const copilotRes = await fetch(`${baseUrl}/api/meetings/${mtg1.id}/copilot`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ question: '本次会议的关键结论是什么？' }),
+		})
+		assert.equal(copilotRes.status, 200)
+
+		const mtgUsageRes = await fetch(`${baseUrl}/api/meetings/${mtg1.id}/usage`)
+		assert.equal(mtgUsageRes.status, 200)
+		const mtgUsageJson = (await mtgUsageRes.json()) as {
+			usage: {
+				meetingId: string
+				totals: { requests: number; totalTokens: number }
+				byCategory: Array<{ category: string; requests: number }>
+				resources: { workspaceChars: number }
+			}
+		}
+		assert.equal(mtgUsageJson.usage.meetingId, mtg1.id)
+		assert.ok(mtgUsageJson.usage.totals.requests >= 1)
+		assert.ok(mtgUsageJson.usage.totals.totalTokens > 0)
+		assert.ok(mtgUsageJson.usage.byCategory.some((c) => c.category === 'llm_copilot'))
+		assert.ok(mtgUsageJson.usage.resources.workspaceChars > 0)
+
+		const missingRes = await fetch(`${baseUrl}/api/meetings/missing/usage`)
+		assert.equal(missingRes.status, 404)
+
+		const statsAllRes = await fetch(`${baseUrl}/api/stats?range=30d`)
+		assert.equal(statsAllRes.status, 200)
+		const statsAllJson = (await statsAllRes.json()) as {
+			stats: {
+				range: string
+				overview: { meetingsCount: number; requests: number; totalTokens: number }
+				byScene: Array<{ scene: string }>
+				meetings: Array<{ id: string }>
+			}
+		}
+		assert.equal(statsAllJson.stats.range, '30d')
+		assert.equal(statsAllJson.stats.overview.meetingsCount, 2)
+		assert.ok(statsAllJson.stats.overview.requests >= 1)
+		assert.ok(statsAllJson.stats.overview.totalTokens > 0)
+		assert.equal(statsAllJson.stats.byScene.length, 2)
+
+		const statsSceneRes = await fetch(
+			`${baseUrl}/api/stats?range=all&scene=${encodeURIComponent('技术评审')}`,
+		)
+		assert.equal(statsSceneRes.status, 200)
+		const statsSceneJson = (await statsSceneRes.json()) as {
+			stats: {
+				range: string
+				scene: string | null
+				overview: { meetingsCount: number; requests: number }
+				meetings: Array<{ id: string }>
+			}
+		}
+		assert.equal(statsSceneJson.stats.range, 'all')
+		assert.equal(statsSceneJson.stats.scene, '技术评审')
+		assert.equal(statsSceneJson.stats.overview.meetingsCount, 1)
+		assert.equal(statsSceneJson.stats.meetings[0]?.id, mtg1.id)
+	})
 })

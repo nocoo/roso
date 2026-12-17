@@ -39,6 +39,7 @@ import {
 } from '@nocoo/basalt/components/app-header'
 import { AppMain, AppShell, AppSkipLink } from '@nocoo/basalt/components/app-shell'
 import {
+	BarChart3,
 	Clapperboard,
 	Cloud,
 	CloudOff,
@@ -90,6 +91,7 @@ import { LiveView } from './LiveView.tsx'
 import { MeetingsView } from './MeetingsView.tsx'
 import { ReviewView } from './ReviewView.tsx'
 import { SettingsView } from './SettingsView.tsx'
+import { StatsView } from './StatsView.tsx'
 import { TagsView } from './TagsView.tsx'
 
 const MOBILE_QUERY = '(width < 768px)'
@@ -230,6 +232,7 @@ export function App() {
 			{ value: 'live' as const, label: t('实时会议', 'Live'), icon: Radio },
 			{ value: 'review' as const, label: t('会后复盘', 'Review'), icon: Clapperboard },
 			{ value: 'tags' as const, label: t('标签管理', 'Tags'), icon: Tags },
+			{ value: 'stats' as const, label: t('资源统计', 'Usage Stats'), icon: BarChart3 },
 		],
 		[t],
 	)
@@ -803,6 +806,7 @@ export function App() {
 											audioLevels={vm.state.audioLevels}
 											aiStatus={vm.state.aiStatus}
 											idleWarning={vm.state.idleWarning}
+											autoEndPrompt={vm.state.autoEndPrompt}
 											settings={vm.state.settings}
 											audioIntelHealth={vm.state.audioIntelHealth}
 											telemetry={vm.state.telemetry}
@@ -860,6 +864,9 @@ export function App() {
 											onRunPlugin={vm.runPlugin}
 											onAskCopilot={vm.askCopilot}
 											onRegenerateNotes={vm.regenerateNotes}
+											onFetchMeetingUsage={vm.fetchMeetingUsage}
+											usageRevision={vm.state.usageRevision}
+											lastUsageMeetingId={vm.state.lastUsageMeetingId}
 											onReveal={vm.revealArtifact}
 											initialFocus={reviewFocus}
 											onConsumeFocus={() => setReviewFocus(null)}
@@ -882,6 +889,14 @@ export function App() {
 											onDeleteTag={vm.deleteTag}
 											onFilterByTag={(tagId) => vm.setSelectedTagId(tagId, true)}
 											notify={notify}
+										/>
+									) : null}
+
+									{vm.state.activeView === 'stats' ? (
+										<StatsView
+											usageRevision={vm.state.usageRevision}
+											onFetchStats={vm.fetchWorkspaceStats}
+											onSelectMeeting={vm.selectMeeting}
 										/>
 									) : null}
 

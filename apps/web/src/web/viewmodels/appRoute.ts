@@ -28,7 +28,15 @@ function normalizePathname(pathname: string): string {
 	return collapsed || '/'
 }
 
-const VALID_VIEWS = new Set<AppViewTab>(['meetings', 'live', 'review', 'tags', 'sync', 'settings'])
+const VALID_VIEWS = new Set<AppViewTab>([
+	'meetings',
+	'live',
+	'review',
+	'tags',
+	'stats',
+	'sync',
+	'settings',
+])
 
 export function parseAppRoute(pathname: string, search = ''): AppRoute {
 	const cleanPath = normalizePathname(pathname)
@@ -53,6 +61,7 @@ export function parseAppRoute(pathname: string, search = ''): AppRoute {
 	if (root === 'live') return { view: 'live', meetingId, tagId: null }
 	if (root === 'review') return { view: 'review', meetingId, tagId: null }
 	if (root === 'tags') return { view: 'tags', meetingId: null, tagId: null }
+	if (root === 'stats') return { view: 'stats', meetingId: null, tagId: null }
 	if (root === 'sync') return { view: 'sync', meetingId: null, tagId: null }
 	if (root === 'settings') return { view: 'settings', meetingId: null, tagId: null }
 
@@ -69,6 +78,8 @@ export function formatAppRoute(route: AppRoute): string {
 			return route.meetingId ? `/review/${encodeURIComponent(route.meetingId)}` : '/review'
 		case 'tags':
 			return '/tags'
+		case 'stats':
+			return '/stats'
 		case 'sync':
 			return '/sync'
 		case 'settings':
@@ -112,6 +123,7 @@ export function deriveRouteFromState(
 			return { view: 'review', meetingId, tagId: null }
 		}
 		case 'tags':
+		case 'stats':
 		case 'sync':
 		case 'settings':
 			return { view: state.activeView, meetingId: null, tagId: null }
@@ -132,6 +144,7 @@ export function buildAppBreadcrumbs(input: {
 	const live = en ? 'Live Meeting' : '实时会议'
 	const review = en ? 'Review' : '会后复盘'
 	const tags = en ? 'Tags' : '标签管理'
+	const stats = en ? 'Usage Stats' : '资源统计'
 	const sync = en ? 'Cloud Sync' : '云端同步'
 	const settings = en ? 'Settings' : '设置'
 	const title = input.activeMeetingTitle?.trim() || ''
@@ -168,6 +181,8 @@ export function buildAppBreadcrumbs(input: {
 			return [{ label: workspace }, { label: review }]
 		case 'tags':
 			return [{ label: workspace }, { label: tags }]
+		case 'stats':
+			return [{ label: workspace }, { label: stats }]
 		case 'sync':
 			return [{ label: system }, { label: sync }]
 		case 'settings':

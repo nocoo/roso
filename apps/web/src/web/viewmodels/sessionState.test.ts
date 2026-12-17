@@ -1404,6 +1404,79 @@ describe('sessionState ViewModel reducer', () => {
 		state = reduceLiveWsEvent(state, { type: 'meeting_deleted', meetingId: 'mtg-idle' })
 		assert.equal(state.idleWarning, null)
 
+		// auto_end_prompt lifecycle: set, hydrate keep/clear, clear on auto_end_cleared, transcript, status change, and meeting_auto_ended
+		const liveDetailForAutoEnd = makeSampleDetail('mtg-ai-end')
+		state = hydrateMeetingDetail(createInitialSessionState(), liveDetailForAutoEnd, 'live')
+		state = reduceLiveWsEvent(state, {
+			type: 'auto_end_prompt',
+			meetingId: 'mtg-ai-end',
+			reason: '参会者已告别结束会议',
+			countdownSec: 20,
+			autoEndAtMs: 888_000,
+		})
+		assert.equal(state.autoEndPrompt?.meetingId, 'mtg-ai-end')
+		assert.equal(state.autoEndPrompt?.countdownSec, 20)
+		// Preserved across live detail re-hydration, cleared on non-live detail
+		state = hydrateMeetingDetail(state, liveDetailForAutoEnd)
+		assert.equal(state.autoEndPrompt?.meetingId, 'mtg-ai-end')
+		// Cleared by auto_end_cleared (and ignored for other meetingId)
+		state = reduceLiveWsEvent(state, { type: 'auto_end_cleared', meetingId: 'other-mtg' })
+		assert.equal(state.autoEndPrompt?.meetingId, 'mtg-ai-end')
+		state = reduceLiveWsEvent(state, { type: 'auto_end_cleared', meetingId: 'mtg-ai-end' })
+		assert.equal(state.autoEndPrompt, null)
+		// Cleared by new interim or final transcript turn
+		state = reduceLiveWsEvent(state, {
+			type: 'auto_end_prompt',
+			meetingId: 'mtg-ai-end',
+			reason: 'bye',
+			countdownSec: 20,
+			autoEndAtMs: 888_000,
+		})
+		state = reduceLiveWsEvent(state, {
+			type: 'transcript_interim',
+			meetingId: 'mtg-ai-end',
+			turn: {
+				id: 't-int-2',
+				at: '00:10',
+				track: 'remote',
+				speaker: '远端-1',
+				text: '补充一句',
+				startMs: 10_000,
+				endMs: 11_000,
+				final: false,
+			},
+		})
+		assert.equal(state.autoEndPrompt, null)
+		// Cleared by meeting_auto_ended (ai_farewell)
+		state = reduceLiveWsEvent(state, {
+			type: 'auto_end_prompt',
+			meetingId: 'mtg-ai-end',
+			reason: 'bye',
+			countdownSec: 20,
+			autoEndAtMs: 888_000,
+		})
+		state = reduceLiveWsEvent(state, {
+			type: 'meeting_auto_ended',
+			meetingId: 'mtg-ai-end',
+			reason: 'ai_farewell',
+			idleSec: 28,
+			summaryReason: 'bye',
+		})
+		assert.equal(state.autoEndPrompt, null)
+		// Cleared when meeting status changes away from live
+		state = reduceLiveWsEvent(state, {
+			type: 'auto_end_prompt',
+			meetingId: 'mtg-ai-end',
+			reason: 'bye',
+			countdownSec: 20,
+			autoEndAtMs: 888_000,
+		})
+		state = reduceLiveWsEvent(state, {
+			type: 'meeting_status',
+			meeting: { ...liveDetailForAutoEnd, status: 'paused' },
+		})
+		assert.equal(state.autoEndPrompt, null)
+
 		// parseTimelineNodeStartMs
 		assert.equal(parseTimelineNodeStartMs('00:00 - 04:20'), 0)
 		assert.equal(parseTimelineNodeStartMs('11:52'), 712_000)
@@ -1909,7 +1982,14 @@ describe('sessionState ViewModel reducer', () => {
 		)
 		assert.equal(formatDocumentTitle({ activeView: 'live', locale: 'zh' }), '实时会议 — Rosō')
 		assert.equal(formatDocumentTitle({ activeView: 'tags', locale: 'en' }), 'Tags — Rosō')
+		assert.equal(formatDocumentTitle({ activeView: 'stats', locale: 'zh' }), '资源统计 — Rosō')
+		assert.equal(formatDocumentTitle({ activeView: 'stats', locale: 'en' }), 'Usage Stats — Rosō')
 		assert.equal(formatDocumentTitle({ activeView: 'sync', locale: 'zh' }), '云端同步 — Rosō')
 		assert.equal(formatDocumentTitle({ activeView: 'settings', locale: 'en' }), 'Settings — Rosō')
+
+		let nextState = createInitialSessionState()
+		nextState = reduceLiveWsEvent(nextState, { type: 'usage_updated', meetingId: 'mtg-1' })
+		assert.equal(nextState.usageRevision, 1)
+		assert.equal(nextState.lastUsageMeetingId, 'mtg-1')
 	})
 })

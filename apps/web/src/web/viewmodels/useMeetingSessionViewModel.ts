@@ -14,12 +14,14 @@ import type {
 	MeetingScene,
 	MeetingSeries,
 	MeetingSummary,
+	MeetingUsageSummary,
 	PluginManifest,
 	PluginRunRecord,
 	PluginScope,
 	PublicAppSettings,
 	RecordingMode,
 	SearchScope,
+	StatsRange,
 	TagColor,
 	TranslationSettings,
 	UiLocale,
@@ -27,6 +29,7 @@ import type {
 	UserAnnotation,
 	VaultSearchHit,
 	WorkspaceTag,
+	WorkspaceUsageStats,
 } from '../../shared/types.ts'
 import {
 	type AppRoute,
@@ -152,7 +155,12 @@ export function useMeetingSessionViewModel() {
 				return
 			}
 
-			if (route.view === 'tags' || route.view === 'sync' || route.view === 'settings') {
+			if (
+				route.view === 'tags' ||
+				route.view === 'stats' ||
+				route.view === 'sync' ||
+				route.view === 'settings'
+			) {
 				setState((prev) => ({
 					...prev,
 					activeView: route.view,
@@ -506,13 +514,21 @@ export function useMeetingSessionViewModel() {
 						)
 					}
 					if (parsed.type === 'meeting_auto_ended') {
-						const mins = Math.max(1, Math.round(parsed.idleSec / 60))
 						const isEn = typeof document !== 'undefined' && document.documentElement.lang === 'en'
-						toast.warning(
-							isEn
-								? `No new transcript for ${mins} min; meeting auto-ended`
-								: `已连续 ${mins} 分钟未检测到新转录，会议已自动结束`,
-						)
+						if (parsed.reason === 'ai_farewell') {
+							toast.info(
+								isEn
+									? `AI detected meeting wrap-up (${parsed.summaryReason || 'closing remarks'}); meeting ended and summarizing`
+									: `AI 检测到会议结束（${parsed.summaryReason || '参会者已告别'}），已自动结束并开始总结`,
+							)
+						} else {
+							const mins = Math.max(1, Math.round(parsed.idleSec / 60))
+							toast.warning(
+								isEn
+									? `No new transcript for ${mins} min; meeting auto-ended`
+									: `已连续 ${mins} 分钟未检测到新转录，会议已自动结束`,
+							)
+						}
 						void fetchMeetingDetail(parsed.meetingId, 'review')
 							.then(() => {
 								commitHistory(
@@ -966,7 +982,12 @@ export function useMeetingSessionViewModel() {
 			method: 'POST',
 		})
 		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		setState((prev) => reduceLiveWsEvent(prev, { type: 'idle_cleared', meetingId }))
+		setState((prev) =>
+			reduceLiveWsEvent(reduceLiveWsEvent(prev, { type: 'idle_cleared', meetingId }), {
+				type: 'auto_end_cleared',
+				meetingId,
+			}),
+		)
 	}, [])
 
 	const overrideLiveSpeaker = useCallback(
@@ -1323,6 +1344,22 @@ export function useMeetingSessionViewModel() {
 		return data.devices
 	}, [])
 
+	const fetchWorkspaceStats = useCallback(async (range: StatsRange, scene: MeetingScene | null) => {
+		const params = new URLSearchParams({ range })
+		if (scene) params.set('scene', scene)
+		const res = await fetch(`/api/stats?${params.toString()}`)
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { stats: WorkspaceUsageStats }
+		return data.stats
+	}, [])
+
+	const fetchMeetingUsage = useCallback(async (meetingId: string) => {
+		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/usage`)
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { usage: MeetingUsageSummary }
+		return data.usage
+	}, [])
+
 	return {
 		state,
 		loading,
@@ -1372,5 +1409,7 @@ export function useMeetingSessionViewModel() {
 		logoutCloudSync,
 		listCloudSyncDevices,
 		revokeCloudSyncDevice,
+		fetchWorkspaceStats,
+		fetchMeetingUsage,
 	}
 }

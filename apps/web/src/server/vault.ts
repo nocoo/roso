@@ -13,20 +13,25 @@ import type {
 	MeetingStatus,
 	MeetingSummary,
 	MeetingSyncStatus,
+	MeetingUsageSummary,
 	PluginRunRecord,
 	PostMeetingNotes,
 	RecordingMode,
 	RosoProgressState,
 	SearchMatchSource,
 	SearchScope,
+	StatsRange,
 	TagColor,
 	TranscriptTurn,
 	TranslationSettings,
 	TurnParalinguistics,
+	UsageEventInput,
+	UsageEventRecord,
 	UserAnnotation,
 	VaultSearchHit,
 	WorkspaceDocument,
 	WorkspaceTag,
+	WorkspaceUsageStats,
 } from '../shared/types.ts'
 import { TAG_COLORS } from '../shared/types.ts'
 import {
@@ -39,6 +44,7 @@ import {
 	serializeTranscriptToMarkdown,
 	serializeWorkspaceToMarkdown,
 } from '../shared/workspaceMarkdown.ts'
+import { getMeetingUsageSummary, getWorkspaceUsageStats, recordUsageEvent } from './usageStats.ts'
 import { initializeVaultDatabase } from './vaultSchema.ts'
 
 const DEFAULT_GLOSSARY = [
@@ -2808,6 +2814,21 @@ export class WorkspaceVault {
 			},
 			meetings,
 		}
+	}
+
+	recordUsage(input: UsageEventInput): UsageEventRecord | null {
+		return recordUsageEvent(this.db, input)
+	}
+
+	getMeetingUsage(meetingId: string): MeetingUsageSummary | null {
+		return getMeetingUsageSummary(this.db, this.rootDir, meetingId)
+	}
+
+	getWorkspaceUsageStats(options?: {
+		range?: StatsRange
+		scene?: MeetingScene | null
+	}): WorkspaceUsageStats {
+		return getWorkspaceUsageStats(this.db, this.rootDir, options)
 	}
 
 	close(): void {

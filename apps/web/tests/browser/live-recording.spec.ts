@@ -412,4 +412,74 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await page.getByRole('button', { name: '结束', exact: true }).click()
 		await page.getByRole('button', { name: '放弃录制' }).click()
 	})
+
+	test('shows 20s AI auto-end confirmation dialog, supports keep-recording cancel and immediate end-and-summarize', async ({
+		page,
+	}) => {
+		let simulateSilence = false
+		const wsRoutes: Array<{ send: (data: string) => void }> = []
+		await page.routeWebSocket(/\/api\/ws$/, (ws) => {
+			const server = ws.connectToServer()
+			wsRoutes.push(ws)
+			server.onMessage((msg) => {
+				if (simulateSilence && typeof msg === 'string') {
+					try {
+						const ev = JSON.parse(msg) as { type?: string }
+						if (ev.type === 'transcript_interim' || ev.type === 'transcript_committed') return
+					} catch {
+						// ignore
+					}
+				}
+				ws.send(msg)
+			})
+			ws.onMessage((msg) => server.send(msg))
+		})
+
+		await waitForBoot(page)
+		await page.getByRole('button', { name: '新建会议' }).first().click()
+		await page.getByRole('button', { name: '开始录制' }).click()
+		await expect(page.locator('[data-turn-id]').first()).toBeVisible({ timeout: 10_000 })
+
+		const meetingId = new URL(page.url()).pathname.split('/').pop() ?? ''
+		expect(meetingId).toMatch(/^mtg-/)
+		const activeWs = wsRoutes[wsRoutes.length - 1]
+		expect(activeWs).toBeDefined()
+
+		// 1. Simulate silence + AI farewell auto_end_prompt event -> modal opens with 20s countdown & reason
+		simulateSilence = true
+		activeWs?.send(
+			JSON.stringify({
+				type: 'auto_end_prompt',
+				meetingId,
+				reason: '检测到参会者道别并宣布本次会议结束',
+				countdownSec: 20,
+				autoEndAtMs: Date.now() + 20_000,
+			}),
+		)
+		const dialog = page.getByTestId('auto-end-dialog')
+		await expect(dialog).toBeVisible()
+		await expect(dialog).toContainText('检测到参会者道别并宣布本次会议结束')
+		await expect(page.getByTestId('auto-end-confirm-btn')).toContainText(/结束并总结 \(\d+s\)/)
+
+		// 2. Clicking "继续录制" calls /keep-alive and dismisses dialog cleanly while staying live
+		await page.getByTestId('auto-end-keep-btn').click()
+		await expect(dialog).toBeHidden()
+		await expect(page.getByRole('button', { name: '结束', exact: true })).toBeVisible()
+
+		// 3. Re-open prompt and click "结束并总结" -> ends meeting and transitions to Review view
+		activeWs?.send(
+			JSON.stringify({
+				type: 'auto_end_prompt',
+				meetingId,
+				reason: '参会者再次道别，声音已停止',
+				countdownSec: 20,
+				autoEndAtMs: Date.now() + 20_000,
+			}),
+		)
+		await expect(dialog).toBeVisible()
+		await page.getByTestId('auto-end-confirm-btn').click()
+		await expect(dialog).toBeHidden()
+		await expect(page).toHaveURL(new RegExp(`/review/${meetingId}$`), { timeout: 10_000 })
+		await expect(page.getByText(/notes\.md · 终版/)).toBeVisible({ timeout: 10_000 })
+	})
 })

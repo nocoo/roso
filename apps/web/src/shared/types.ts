@@ -805,10 +805,22 @@ export type LiveWsEvent =
 			meetingId: string
 	  }
 	| {
+			type: 'auto_end_prompt'
+			meetingId: string
+			reason: string
+			countdownSec: number
+			autoEndAtMs: number
+	  }
+	| {
+			type: 'auto_end_cleared'
+			meetingId: string
+	  }
+	| {
 			type: 'meeting_auto_ended'
 			meetingId: string
-			reason: 'idle_timeout'
+			reason: 'idle_timeout' | 'ai_farewell'
 			idleSec: number
+			summaryReason?: string
 	  }
 	| {
 			type: 'plugin_run'
@@ -835,3 +847,237 @@ export type LiveWsEvent =
 			type: 'glossary_updated'
 			terms: string[]
 	  }
+	| {
+			type: 'usage_updated'
+			meetingId: string | null
+	  }
+
+export type UsageCategory =
+	| 'stt_stream'
+	| 'stt_batch'
+	| 'llm_workspace'
+	| 'llm_notes'
+	| 'llm_translation'
+	| 'llm_copilot'
+	| 'llm_plugin'
+	| 'live_translate'
+	| 'diarization'
+	| 'turn_detection'
+	| 'audio_jev'
+
+export type UsageEventStatus = 'ok' | 'fallback' | 'error'
+
+export interface UsageEventInput {
+	meetingId?: string | null
+	category: UsageCategory
+	operation: string
+	provider?: string
+	model?: string
+	status?: UsageEventStatus
+	requestCount?: number
+	toolCalls?: number
+	inputTokens?: number
+	outputTokens?: number
+	cachedTokens?: number
+	tokenEstimated?: boolean
+	inputChars?: number
+	outputChars?: number
+	audioMs?: number
+	outputAudioMs?: number
+	inputBytes?: number
+	outputBytes?: number
+	latencyMs?: number
+	createdAt?: string
+}
+
+export interface UsageEventRecord {
+	id: string
+	meetingId: string | null
+	category: UsageCategory
+	operation: string
+	provider: string
+	model: string
+	status: UsageEventStatus
+	requestCount: number
+	toolCalls: number
+	inputTokens: number
+	outputTokens: number
+	cachedTokens: number
+	tokenEstimated: boolean
+	inputChars: number
+	outputChars: number
+	audioMs: number
+	outputAudioMs: number
+	inputBytes: number
+	outputBytes: number
+	latencyMs: number
+	createdAt: string
+}
+
+export interface UsageCategoryBreakdown {
+	category: UsageCategory
+	requests: number
+	errors: number
+	toolCalls: number
+	inputTokens: number
+	outputTokens: number
+	cachedTokens: number
+	totalTokens: number
+	estimatedTokens: boolean
+	inputChars: number
+	outputChars: number
+	audioMs: number
+	outputAudioMs: number
+	inputBytes: number
+	outputBytes: number
+	totalLatencyMs: number
+	avgLatencyMs: number
+	maxLatencyMs: number
+}
+
+export interface UsageModelBreakdown {
+	provider: string
+	model: string
+	category: UsageCategory
+	requests: number
+	errors: number
+	inputTokens: number
+	outputTokens: number
+	cachedTokens: number
+	totalTokens: number
+	audioMs: number
+	avgLatencyMs: number
+}
+
+export interface MeetingResourceMetrics {
+	durationSec: number
+	turnCount: number
+	transcriptChars: number
+	translationChars: number
+	annotationCount: number
+	pluginRunCount: number
+	artifactCount: number
+	micAudioBytes: number
+	remoteAudioBytes: number
+	audioBytes: number
+	artifactBytes: number
+	workspaceChars: number
+	notesChars: number
+}
+
+export interface UsageTotals {
+	requests: number
+	errors: number
+	toolCalls: number
+	inputTokens: number
+	outputTokens: number
+	cachedTokens: number
+	totalTokens: number
+	hasEstimatedTokens: boolean
+	inputChars: number
+	outputChars: number
+	audioMs: number
+	outputAudioMs: number
+	inputBytes: number
+	outputBytes: number
+	totalLatencyMs: number
+	avgLatencyMs: number
+	p95LatencyMs: number
+}
+
+export interface MeetingUsageSummary {
+	meetingId: string
+	title: string
+	scene: MeetingScene
+	status: MeetingStatus
+	mode: RecordingMode
+	createdAt: string
+	resources: MeetingResourceMetrics
+	totals: UsageTotals
+	byCategory: UsageCategoryBreakdown[]
+	byModel: UsageModelBreakdown[]
+	recentEvents: UsageEventRecord[]
+}
+
+export type StatsRange = '7d' | '30d' | '90d' | 'all'
+
+export interface StatsDailyPoint {
+	date: string
+	meetings: number
+	durationSec: number
+	requests: number
+	errors: number
+	totalTokens: number
+	audioMs: number
+}
+
+export interface StatsSceneBreakdown {
+	scene: MeetingScene
+	meetings: number
+	durationSec: number
+	transcriptChars: number
+	requests: number
+	totalTokens: number
+}
+
+export interface StatsMeetingRow {
+	id: string
+	title: string
+	scene: MeetingScene
+	status: MeetingStatus
+	mode: RecordingMode
+	durationSec: number
+	turnCount: number
+	transcriptChars: number
+	audioBytes: number
+	artifactBytes: number
+	requests: number
+	errors: number
+	totalTokens: number
+	audioMs: number
+	avgLatencyMs: number
+	createdAt: string
+}
+
+export interface WorkspaceUsageOverview {
+	meetingsCount: number
+	liveCount: number
+	completedCount: number
+	totalDurationSec: number
+	totalTurns: number
+	totalTranscriptChars: number
+	totalTranslationChars: number
+	totalAnnotations: number
+	totalArtifacts: number
+	totalAudioBytes: number
+	totalArtifactBytes: number
+	requests: number
+	errors: number
+	toolCalls: number
+	inputTokens: number
+	outputTokens: number
+	cachedTokens: number
+	totalTokens: number
+	hasEstimatedTokens: boolean
+	inputChars: number
+	outputChars: number
+	audioMs: number
+	outputAudioMs: number
+	inputBytes: number
+	outputBytes: number
+	totalLatencyMs: number
+	avgLatencyMs: number
+	p95LatencyMs: number
+}
+
+export interface WorkspaceUsageStats {
+	range: StatsRange
+	scene: MeetingScene | null
+	sinceIso: string | null
+	overview: WorkspaceUsageOverview
+	byCategory: UsageCategoryBreakdown[]
+	byModel: UsageModelBreakdown[]
+	byScene: StatsSceneBreakdown[]
+	dailyTrend: StatsDailyPoint[]
+	meetings: StatsMeetingRow[]
+}

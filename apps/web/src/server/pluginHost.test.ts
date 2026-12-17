@@ -697,4 +697,58 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 			vault.close()
 		}
 	})
+
+	it('records llm_plugin usage events and triggers onUsageRecorded for Node and stdio plugin LLM calls', async () => {
+		const root = mkdtempSync(join(tmpdir(), 'roso-plugin-usage-'))
+		dirs.push(root)
+		const vault = new WorkspaceVault(root)
+		const usageNotifications: Array<string | null> = []
+		const host = new PluginHost({
+			builtinPluginsDir: BUILTIN_PLUGINS_DIR,
+			onUsageRecorded: (mid) => usageNotifications.push(mid),
+		})
+		const llm = new MockLlmProvider()
+
+		try {
+			const mtg = vault.createMeeting({ title: '插件计量测试', scene: '技术评审', mode: 'mic' })
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-1',
+				at: '00:00:01',
+				track: 'mic',
+				speaker: '我',
+				text: '测试插件消耗统计与 LLM 调用记账。',
+				startMs: 1000,
+				endMs: 3000,
+				final: true,
+			})
+			vault.saveNotes(mtg.id, {
+				overview: '测试概览',
+				decisions: ['记录插件调用消耗'],
+				actions: [{ id: 'a1', text: '验证指标', owner: '我', done: false }],
+				risks: [],
+				chapters: [],
+			})
+
+			const run = await host.runPlugin({
+				vault,
+				llm,
+				enabledPlugins: ['weekly-report'],
+				pluginId: 'weekly-report',
+				commandId: 'follow-up-email',
+				scope: 'meeting',
+				meetingIds: [mtg.id],
+			})
+			assert.equal(run.status, 'succeeded')
+
+			const usage = vault.getMeetingUsage(mtg.id)
+			assert.ok(usage)
+			const pluginCat = usage.byCategory.find((c) => c.category === 'llm_plugin')
+			assert.ok(pluginCat)
+			assert.ok(pluginCat.requests >= 1)
+			assert.ok(pluginCat.totalTokens > 0)
+			assert.ok(usageNotifications.includes(mtg.id))
+		} finally {
+			vault.close()
+		}
+	})
 })

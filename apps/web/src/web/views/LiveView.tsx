@@ -14,6 +14,7 @@ import {
 	Popover,
 	PopoverContent,
 	PopoverTrigger,
+	Progress,
 	SegmentControl,
 	Separator,
 	Spinner,
@@ -100,6 +101,7 @@ import { WorkspaceDoc } from '../components/WorkspaceDoc.tsx'
 import { useI18n } from '../i18n.tsx'
 import {
 	type AppViewTab,
+	type AutoEndPromptState,
 	buildMeetingTimeline,
 	collectSpeakerCandidates,
 	deriveLiveStageModels,
@@ -157,6 +159,7 @@ export function LiveView({
 	audioLevels,
 	aiStatus,
 	idleWarning = null,
+	autoEndPrompt = null,
 	settings = null,
 	audioIntelHealth = null,
 	telemetry = [],
@@ -192,6 +195,7 @@ export function LiveView({
 		toolLabel?: string
 	}
 	idleWarning?: IdleWarningState | null
+	autoEndPrompt?: AutoEndPromptState | null
 	settings?: PublicAppSettings | null
 	audioIntelHealth?: AudioIntelHealth | null
 	telemetry?: readonly AiTelemetryEntry[]
@@ -551,6 +555,8 @@ export function LiveView({
 	const speakerOrderMap = buildSpeakerOrderMap([...meeting.turns, ...interimTurns])
 	const activeIdleWarning =
 		!paused && idleWarning && idleWarning.meetingId === meeting.id ? idleWarning : null
+	const activeAutoEndPrompt =
+		!paused && autoEndPrompt && autoEndPrompt.meetingId === meeting.id ? autoEndPrompt : null
 	const latestCommittedTurn = meeting.turns[meeting.turns.length - 1] ?? null
 	const stageModels = deriveLiveStageModels({
 		settings,
@@ -999,6 +1005,37 @@ export function LiveView({
 					</DialogFooter>
 				</DialogContent>
 			</Dialog>
+
+			{activeAutoEndPrompt ? (
+				<AutoEndPromptDialog
+					prompt={activeAutoEndPrompt}
+					busyAction={busyAction}
+					onKeepRecording={() => {
+						void onKeepAlive?.(meeting.id)
+							.then(() => {
+								notify(t('已取消自动结束，继续录制', 'Auto-end cancelled; continuing recording'))
+							})
+							.catch(() => {})
+					}}
+					onEndNow={() => {
+						void onEnd(meeting.id).then(
+							() => {
+								notify(
+									t(
+										'录制已结束 · 音频已封存，终版纪要与标题正在后台生成',
+										'Recording ended · audio sealed, generating final notes',
+									),
+								)
+							},
+							(err) => {
+								toast.danger(
+									err instanceof Error ? err.message : t('结束录制失败', 'Failed to end'),
+								)
+							},
+						)
+					}}
+				/>
+			) : null}
 		</div>
 	)
 }
@@ -1252,6 +1289,102 @@ function IdleWarningBanner({
 				</Button>
 			</div>
 		</div>
+	)
+}
+
+function AutoEndPromptDialog({
+	prompt,
+	busyAction,
+	onKeepRecording,
+	onEndNow,
+}: {
+	prompt: AutoEndPromptState
+	busyAction: boolean
+	onKeepRecording: () => void
+	onEndNow: () => void
+}) {
+	const { isEn, t } = useI18n()
+	const [nowMs, setNowMs] = useState(() => Date.now())
+
+	useEffect(() => {
+		setNowMs(Date.now())
+		const timer = window.setInterval(() => setNowMs(Date.now()), 250)
+		return () => window.clearInterval(timer)
+	}, [prompt.autoEndAtMs])
+
+	const totalMs = Math.max(1000, prompt.countdownSec * 1000)
+	const remainingMs = Math.max(0, prompt.autoEndAtMs - nowMs)
+	const remainingSec = Math.max(0, Math.ceil(remainingMs / 1000))
+	const progressPct = Math.max(0, Math.min(100, Math.round((remainingMs / totalMs) * 100)))
+
+	return (
+		<Dialog
+			open
+			onOpenChange={(open) => {
+				if (!open) onKeepRecording()
+			}}
+		>
+			<DialogContent size="md" showCloseButton={false} data-testid="auto-end-dialog">
+				<DialogHeader>
+					<DialogTitle className="flex items-center gap-basalt-space-md">
+						<Sparkles className="size-basalt-icon-lg shrink-0 text-basalt-link" />
+						<span>{t('检测到会议似乎已结束', 'Meeting Seems to Have Ended')}</span>
+					</DialogTitle>
+					<DialogDescription>
+						{isEn ? (
+							<>
+								Audio has stopped after closing remarks. Ending and summarizing automatically in{' '}
+								<strong className="font-basalt-mono tabular-nums text-basalt-foreground">
+									{remainingSec}s
+								</strong>{' '}
+								unless you choose to keep recording.
+							</>
+						) : (
+							<>
+								已检测到告别结束语义且声音停止，若无操作将于{' '}
+								<strong className="font-basalt-mono tabular-nums text-basalt-foreground">
+									{remainingSec}s
+								</strong>{' '}
+								后自动结束并总结会议。
+							</>
+						)}
+					</DialogDescription>
+				</DialogHeader>
+				<div className="space-y-basalt-space-md">
+					<div className="rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/45 px-basalt-space-lg py-basalt-space-md">
+						<Text size="xs" tone="muted">
+							{t('AI 判断依据', 'AI Detection Reason')}
+						</Text>
+						<Text size="sm" className="mt-1">
+							{prompt.reason}
+						</Text>
+					</div>
+					<Progress
+						size="sm"
+						value={progressPct}
+						aria-label={t('自动结束倒计时', 'Auto-end countdown')}
+					/>
+				</div>
+				<DialogFooter className="sm:flex-nowrap">
+					<Button
+						variant="outline"
+						className="shrink-0 whitespace-nowrap"
+						data-testid="auto-end-keep-btn"
+						onClick={onKeepRecording}
+					>
+						{t('继续录制', 'Keep Recording')}
+					</Button>
+					<Button
+						className="shrink-0 whitespace-nowrap"
+						loading={busyAction}
+						data-testid="auto-end-confirm-btn"
+						onClick={onEndNow}
+					>
+						{isEn ? `End & Summarize (${remainingSec}s)` : `结束并总结 (${remainingSec}s)`}
+					</Button>
+				</DialogFooter>
+			</DialogContent>
+		</Dialog>
 	)
 }
 

@@ -37,6 +37,7 @@ import type {
 	TurnParalinguistics,
 	UiLocale,
 	UpdateMeetingLiveTranslateInput,
+	UsageEventInput,
 	UserAnnotation,
 	WorkspaceBlock,
 	WorkspaceDocument,
@@ -76,6 +77,7 @@ import {
 	stripGraduatedPrefix,
 	weightedTranscriptLength,
 } from './providers.ts'
+import type { LlmTokenUsage } from './usageStats.ts'
 import type { WorkspaceVault } from './vault.ts'
 import { computePcmRmsLevel, IncrementalWavWriter, readWavDurationMs } from './wavWriter.ts'
 
@@ -89,6 +91,7 @@ export const WORKSPACE_SYSTEM_PROMPT = [
 	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—refine spoken stumbles/paragraphs via refine_transcript_turn for [needs-refine] turns without changing meaning, update recent timeline nodes/entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single crisp subtitle (<=28 Chinese chars or <=60 English chars, one clause, no line breaks or disclaimers).',
 	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS.',
 	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
+	'7. Only when the latest turns clearly signal meeting wrap-up or goodbyes (e.g., 拜拜/散会/今天就到这里/thanks everyone, bye) with no new topic following, call suggest_end_meeting(reason, confidence). Never call it during normal pauses or topic transitions.',
 ].join('\n')
 
 export const WORKSPACE_SYSTEM_PROMPT_EN = [
@@ -101,6 +104,7 @@ export const WORKSPACE_SYSTEM_PROMPT_EN = [
 	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—refine spoken stumbles/paragraphs via refine_transcript_turn for [needs-refine] turns without changing meaning, update recent timeline nodes/entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single concise subtitle (<=60 chars, one phrase, no line breaks or disclaimers).',
 	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS.',
 	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
+	'7. Only when the latest turns clearly signal meeting wrap-up or goodbyes (e.g., thanks everyone, bye, see you next week, that is a wrap) with no new topic following, call suggest_end_meeting(reason, confidence). Never call it during normal pauses or topic transitions.',
 ].join('\n')
 
 export function getWorkspaceSystemPrompt(locale: UiLocale = 'zh'): string {
@@ -211,7 +215,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'upsert_entity',
-		description: 'Upsert/merge entity; optional global propagate.',
+		description: 'Upsert/merge entity.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -240,7 +244,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'refine_transcript_turn',
-		description: 'Clean fillers and split a turn into \\n\\n paragraphs.',
+		description: 'Clean fillers and split turn paragraphs.',
 		parameters: {
 			type: 'object',
 			properties: { turnId: { type: 'string' }, text: { type: 'string' } },
@@ -249,7 +253,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'reassign_turn_speakers',
-		description: 'Fix speaker on turns by ids or MM:SS range.',
+		description: 'Fix speaker on turns.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -266,17 +270,12 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'update_meeting_meta',
-		description:
-			'Update title (6-24c), one-line subtitle description (<=28 Chinese / <=60 English chars, no newlines), or tagIds.',
+		description: 'Update title, 1-line subtitle (<=28c zh / <=60c en), or tagIds.',
 		parameters: {
 			type: 'object',
 			properties: {
 				title: { type: 'string' },
-				description: {
-					type: 'string',
-					description:
-						'Single-line subtitle under the title (<=28 Chinese chars or <=60 English chars, one clause, no newlines or disclaimers).',
-				},
+				description: { type: 'string' },
 				tagIds: { type: 'array', items: { type: 'string' } },
 			},
 		},
@@ -301,6 +300,18 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 			type: 'object',
 			properties: { annotationId: { type: 'string' }, summary: { type: 'string' } },
 			required: ['annotationId', 'summary'],
+		},
+	},
+	{
+		name: 'suggest_end_meeting',
+		description: 'Propose auto-ending on clear farewells.',
+		parameters: {
+			type: 'object',
+			properties: {
+				reason: { type: 'string' },
+				confidence: { type: 'number' },
+			},
+			required: ['reason'],
 		},
 	},
 ]
@@ -1221,9 +1232,33 @@ export function isCrossTrackEcho(
 	return candidates.some((cand) => matchesRemoteCandidate(micNorm, cand))
 }
 
+const FAREWELL_ZH_RE =
+	/(?:拜拜|再见|散会|先这样|今天就到这|到这儿|下周见|明天见|回头见|辛苦了|先挂了|挂了啊?|那先散|就先到这|感谢大家|谢谢大家)/
+const FAREWELL_EN_RE =
+	/\b(?:bye|goodbye|see you|see ya|talk soon|talk to you later|catch you later|thanks everyone|thank you (?:all|everyone)|that'?s (?:all|a wrap)|wrap(?:ping)? up|have a (?:good|great|nice) (?:day|one|evening|weekend)|take care|signing off|gotta (?:go|run))\b/i
+
+export function hasFarewellSignal(turns: readonly Pick<TranscriptTurn, 'text'>[]): boolean {
+	if (turns.length === 0) return false
+	const recent = turns
+		.slice(-2)
+		.map((t) => t.text.trim())
+		.filter(Boolean)
+	if (recent.length === 0) return false
+	const last = recent[recent.length - 1] ?? ''
+	// Only inspect the tail of a long monologue so mid-paragraph quotes don't false-trigger
+	const tailLimit = /[\u4e00-\u9fff]/.test(last) ? 48 : 100
+	const tailWindow = last.length > tailLimit ? last.slice(-tailLimit) : recent.join(' ')
+	return FAREWELL_ZH_RE.test(tailWindow) || FAREWELL_EN_RE.test(tailWindow)
+}
+
 const DEFAULT_IDLE_WARNING_MS = 180_000
 const DEFAULT_IDLE_AUTO_END_MS = 300_000
 const DEFAULT_IDLE_CHECK_INTERVAL_MS = 5_000
+const DEFAULT_AI_END_SILENCE_MS = 8_000
+const DEFAULT_AI_AUTO_END_COUNTDOWN_MS = 20_000
+const DEFAULT_AI_AUTO_END_COOLDOWN_MS = 120_000
+const AI_END_SPEECH_RMS_THRESHOLD = 0.025
+const AI_END_CANCEL_SPEECH_FRAMES = 4
 const DEFAULT_STT_RECONNECT_BASE_MS = 500
 const MAX_STT_RECONNECT_ATTEMPTS = 8
 const MAX_PENDING_RECONNECT_FRAMES = 60
@@ -1311,9 +1346,60 @@ interface ActiveSession {
 	lastRawSpeakerByTrack: Partial<Record<AudioTrack, string>>
 	lastRemoteInterim: { text: string; updatedAtMs: number } | null
 	lastTranscriptActivityAtMs: number
+	lastAudioActivityAtMs: number
 	idleWarningEmitted: boolean
 	idleTimer: ReturnType<typeof setInterval> | null
+	farewellCueAtMs: number | null
+	pendingAiEnd: { reason: string; detectedAtMs: number; turnSeq: number } | null
+	autoEndPrompt: { reason: string; autoEndAtMs: number } | null
+	autoEndTimer: ReturnType<typeof setTimeout> | null
+	farewellCheckTimer: ReturnType<typeof setInterval> | null
+	autoEndSpeechFrames: number
+	aiAutoEndCooldownUntilMs: number
+	aiAutoEndDismissedTurnSeq: number
 	liveTranslate: LiveTranslateRuntime
+	sttUsage: Record<
+		AudioTrack,
+		{
+			audioMs: number
+			inputBytes: number
+			outputChars: number
+			sessionsOpened: number
+			errors: number
+			provider: string
+			model: string
+		}
+	>
+	diarUsage: {
+		audioMs: number
+		inputBytes: number
+		sessionsOpened: number
+		errors: number
+		model: string
+	}
+	atdUsage: Record<
+		AudioTrack,
+		{
+			audioMs: number
+			inputBytes: number
+			sessionsOpened: number
+			errors: number
+			model: string
+		}
+	>
+	liveTranslateUsage: {
+		audioMs: number
+		inputBytes: number
+		outputAudioMs: number
+		outputBytes: number
+		inputChars: number
+		outputChars: number
+		sessionsOpened: number
+		errors: number
+		latencyMsSum: number
+		latencyCount: number
+		model: string
+	}
 }
 
 interface ParalinguisticJob {
@@ -1355,7 +1441,7 @@ interface TranslationLane {
 export interface OrchestratorOptions {
 	vault: WorkspaceVault
 	getSttProvider: () => SttProvider
-	getBatchSttProvider?: () => Pick<SttProvider, 'id' | 'transcribeFile'> | null
+	getBatchSttProvider?: () => Pick<SttProvider, 'id' | 'modelName' | 'transcribeFile'> | null
 	getLlmProvider: () => LlmProvider
 	getTranslationLlmProvider?: () => LlmProvider
 	getDiarizationClient?: (input: {
@@ -1401,6 +1487,9 @@ export interface OrchestratorOptions {
 	idleWarningMs?: number
 	idleAutoEndMs?: number
 	idleCheckIntervalMs?: number
+	aiEndSilenceMs?: number
+	aiAutoEndCountdownMs?: number
+	aiAutoEndCooldownMs?: number
 	sttReconnectBaseMs?: number
 	maxSttReconnectAttempts?: number
 }
@@ -1408,7 +1497,10 @@ export interface OrchestratorOptions {
 export class MeetingOrchestrator {
 	private readonly vault: WorkspaceVault
 	private readonly getStt: () => SttProvider
-	private readonly getBatchStt?: () => Pick<SttProvider, 'id' | 'transcribeFile'> | null
+	private readonly getBatchStt?: () => Pick<
+		SttProvider,
+		'id' | 'modelName' | 'transcribeFile'
+	> | null
 	private readonly getLlm: () => LlmProvider
 	private readonly getTranslationLlm: () => LlmProvider
 	private readonly getDiarizationClient?: OrchestratorOptions['getDiarizationClient']
@@ -1434,6 +1526,9 @@ export class MeetingOrchestrator {
 	private readonly idleWarningMs: number
 	private readonly idleAutoEndMs: number
 	private readonly idleCheckIntervalMs: number
+	private readonly aiEndSilenceMs: number
+	private readonly aiAutoEndCountdownMs: number
+	private readonly aiAutoEndCooldownMs: number
 	private readonly sttReconnectBaseMs: number
 	private readonly maxSttReconnectAttempts: number
 	private readonly sessions = new Map<string, ActiveSession>()
@@ -1475,6 +1570,15 @@ export class MeetingOrchestrator {
 			15,
 			options.idleCheckIntervalMs ?? DEFAULT_IDLE_CHECK_INTERVAL_MS,
 		)
+		this.aiEndSilenceMs = Math.max(0, options.aiEndSilenceMs ?? DEFAULT_AI_END_SILENCE_MS)
+		this.aiAutoEndCountdownMs = Math.max(
+			50,
+			options.aiAutoEndCountdownMs ?? DEFAULT_AI_AUTO_END_COUNTDOWN_MS,
+		)
+		this.aiAutoEndCooldownMs = Math.max(
+			0,
+			options.aiAutoEndCooldownMs ?? DEFAULT_AI_AUTO_END_COOLDOWN_MS,
+		)
 		this.sttReconnectBaseMs = Math.max(
 			10,
 			options.sttReconnectBaseMs ?? DEFAULT_STT_RECONNECT_BASE_MS,
@@ -1497,6 +1601,161 @@ export class MeetingOrchestrator {
 			clearInterval(session.idleTimer)
 			session.idleTimer = null
 		}
+	}
+
+	private clearAutoEndState(session: ActiveSession, emitCleared = false): void {
+		if (session.autoEndTimer) {
+			clearTimeout(session.autoEndTimer)
+			session.autoEndTimer = null
+		}
+		if (session.farewellCheckTimer) {
+			clearInterval(session.farewellCheckTimer)
+			session.farewellCheckTimer = null
+		}
+		const hadPrompt = session.autoEndPrompt !== null
+		session.farewellCueAtMs = null
+		session.pendingAiEnd = null
+		session.autoEndPrompt = null
+		session.autoEndSpeechFrames = 0
+		if (emitCleared && hadPrompt) {
+			this.emit({ type: 'auto_end_cleared', meetingId: session.meetingId })
+		}
+	}
+
+	private armFarewellCheckTimer(session: ActiveSession): void {
+		if (this.aiEndSilenceMs <= 0 || session.farewellCheckTimer) return
+		const intervalMs = Math.min(1000, Math.max(25, Math.floor(this.aiEndSilenceMs / 4)))
+		session.farewellCheckTimer = setInterval(() => {
+			if (
+				session.paused ||
+				this.discarded.has(session.meetingId) ||
+				this.sessions.get(session.meetingId) !== session
+			) {
+				this.clearAutoEndState(session, false)
+				return
+			}
+			if (!session.pendingAiEnd && session.farewellCueAtMs === null) {
+				if (session.farewellCheckTimer) {
+					clearInterval(session.farewellCheckTimer)
+					session.farewellCheckTimer = null
+				}
+				return
+			}
+			const now = Date.now()
+			const silentMs =
+				now - Math.max(session.lastAudioActivityAtMs, session.lastTranscriptActivityAtMs)
+			if (silentMs < this.aiEndSilenceMs) return
+
+			if (session.pendingAiEnd) {
+				const pending = session.pendingAiEnd
+				session.pendingAiEnd = null
+				session.farewellCueAtMs = null
+				if (session.farewellCheckTimer) {
+					clearInterval(session.farewellCheckTimer)
+					session.farewellCheckTimer = null
+				}
+				if (
+					now >= session.aiAutoEndCooldownUntilMs &&
+					session.turnSeq > session.aiAutoEndDismissedTurnSeq &&
+					!session.autoEndPrompt
+				) {
+					this.openAutoEndPrompt(session, pending.reason)
+				}
+				return
+			}
+
+			if (session.farewellCueAtMs !== null) {
+				session.farewellCueAtMs = null
+				if (session.farewellCheckTimer) {
+					clearInterval(session.farewellCheckTimer)
+					session.farewellCheckTimer = null
+				}
+				if (
+					session.dirtyTurnsSinceTick > 0 &&
+					now >= session.aiAutoEndCooldownUntilMs &&
+					session.turnSeq > session.aiAutoEndDismissedTurnSeq &&
+					!session.autoEndPrompt
+				) {
+					this.scheduleWorkspaceTick(session.meetingId)
+				}
+			}
+		}, intervalMs)
+		session.farewellCheckTimer.unref?.()
+	}
+
+	private openAutoEndPrompt(session: ActiveSession, reason: string): void {
+		if (
+			session.paused ||
+			session.autoEndPrompt ||
+			this.discarded.has(session.meetingId) ||
+			this.sessions.get(session.meetingId) !== session
+		) {
+			return
+		}
+		const now = Date.now()
+		const countdownSec = Math.max(1, Math.ceil(this.aiAutoEndCountdownMs / 1000))
+		const autoEndAtMs = now + this.aiAutoEndCountdownMs
+		session.autoEndPrompt = { reason, autoEndAtMs }
+		session.autoEndSpeechFrames = 0
+		session.pendingAiEnd = null
+		session.farewellCueAtMs = null
+		if (session.farewellCheckTimer) {
+			clearInterval(session.farewellCheckTimer)
+			session.farewellCheckTimer = null
+		}
+		this.emit({
+			type: 'auto_end_prompt',
+			meetingId: session.meetingId,
+			reason,
+			countdownSec,
+			autoEndAtMs,
+		})
+		this.emitTelemetry({
+			kind: 'workspace',
+			status: 'wait',
+			label: 'AI 检测到会议结束',
+			detail: reason.slice(0, 80),
+			meetingId: session.meetingId,
+		})
+		session.autoEndTimer = setTimeout(() => {
+			session.autoEndTimer = null
+			if (
+				session.paused ||
+				!session.autoEndPrompt ||
+				this.discarded.has(session.meetingId) ||
+				this.sessions.get(session.meetingId) !== session
+			) {
+				return
+			}
+			const activeReason = session.autoEndPrompt.reason
+			const idleSec = Math.max(
+				1,
+				Math.round(
+					(Date.now() -
+						Math.max(session.lastAudioActivityAtMs, session.lastTranscriptActivityAtMs)) /
+						1000,
+				),
+			)
+			this.clearAutoEndState(session, false)
+			this.clearIdleTimer(session)
+			session.idleWarningEmitted = false
+			this.emit({
+				type: 'meeting_auto_ended',
+				meetingId: session.meetingId,
+				reason: 'ai_farewell',
+				idleSec,
+				summaryReason: activeReason,
+			})
+			this.emitTelemetry({
+				kind: 'workspace',
+				status: 'ok',
+				label: 'AI 自动结束并总结会议',
+				detail: activeReason.slice(0, 80),
+				meetingId: session.meetingId,
+			})
+			void this.endMeeting(session.meetingId, { asyncFinalize: true }).catch(() => {})
+		}, this.aiAutoEndCountdownMs)
+		session.autoEndTimer.unref?.()
 	}
 
 	private clearSttReconnectTimers(session: ActiveSession): void {
@@ -1570,10 +1829,15 @@ export class MeetingOrchestrator {
 	}
 
 	private markTranscriptActivity(session: ActiveSession): void {
-		session.lastTranscriptActivityAtMs = Date.now()
+		const now = Date.now()
+		session.lastTranscriptActivityAtMs = now
+		session.lastAudioActivityAtMs = now
 		if (session.idleWarningEmitted) {
 			session.idleWarningEmitted = false
 			this.emit({ type: 'idle_cleared', meetingId: session.meetingId })
+		}
+		if (session.autoEndPrompt) {
+			this.clearAutoEndState(session, true)
 		}
 	}
 
@@ -1581,7 +1845,27 @@ export class MeetingOrchestrator {
 		const session = this.sessions.get(meetingId)
 		if (!session || session.paused) return false
 		this.markTranscriptActivity(session)
+		this.clearAutoEndState(session, true)
+		session.aiAutoEndCooldownUntilMs = Date.now() + this.aiAutoEndCooldownMs
+		session.aiAutoEndDismissedTurnSeq = session.turnSeq
 		return true
+	}
+
+	listActiveAutoEndPrompts(): Array<Extract<LiveWsEvent, { type: 'auto_end_prompt' }>> {
+		const out: Array<Extract<LiveWsEvent, { type: 'auto_end_prompt' }>> = []
+		const now = Date.now()
+		for (const session of this.sessions.values()) {
+			if (session.paused || !session.autoEndPrompt) continue
+			const remainingSec = Math.max(1, Math.ceil((session.autoEndPrompt.autoEndAtMs - now) / 1000))
+			out.push({
+				type: 'auto_end_prompt',
+				meetingId: session.meetingId,
+				reason: session.autoEndPrompt.reason,
+				countdownSec: remainingSec,
+				autoEndAtMs: session.autoEndPrompt.autoEndAtMs,
+			})
+		}
+		return out
 	}
 
 	private resolveEffectiveSpeaker(
@@ -1735,6 +2019,133 @@ export class MeetingOrchestrator {
 		return id
 	}
 
+	private recordUsage(input: UsageEventInput): void {
+		if (input.meetingId && this.discarded.has(input.meetingId)) return
+		const saved = this.vault.recordUsage(input)
+		if (saved) {
+			this.emit({ type: 'usage_updated', meetingId: saved.meetingId })
+		}
+	}
+
+	private flushSttUsage(session: ActiveSession, targetTrack?: AudioTrack): void {
+		const tracks: AudioTrack[] = targetTrack ? [targetTrack] : ['mic', 'remote']
+		for (const track of tracks) {
+			const acc = session.sttUsage[track]
+			if (
+				acc.sessionsOpened === 0 &&
+				acc.audioMs === 0 &&
+				acc.outputChars === 0 &&
+				acc.errors === 0
+			) {
+				continue
+			}
+			const snapshot = { ...acc }
+			acc.audioMs = 0
+			acc.inputBytes = 0
+			acc.outputChars = 0
+			acc.sessionsOpened = 0
+			acc.errors = 0
+			this.recordUsage({
+				meetingId: session.meetingId,
+				category: 'stt_stream',
+				operation: `stream_${track}`,
+				provider: snapshot.provider,
+				model: snapshot.model,
+				status: snapshot.errors > 0 && snapshot.outputChars === 0 ? 'error' : 'ok',
+				requestCount: Math.max(1, snapshot.sessionsOpened),
+				outputChars: snapshot.outputChars,
+				audioMs: snapshot.audioMs,
+				inputBytes: snapshot.inputBytes,
+			})
+		}
+	}
+
+	private flushDiarUsage(session: ActiveSession): void {
+		const acc = session.diarUsage
+		if (acc.sessionsOpened === 0 && acc.audioMs === 0 && acc.errors === 0) return
+		const snapshot = { ...acc }
+		acc.audioMs = 0
+		acc.inputBytes = 0
+		acc.sessionsOpened = 0
+		acc.errors = 0
+		this.recordUsage({
+			meetingId: session.meetingId,
+			category: 'diarization',
+			operation: `diarize_${session.diarTrack}`,
+			provider: 'kiwy',
+			model: snapshot.model,
+			status: snapshot.errors > 0 && snapshot.audioMs === 0 ? 'error' : 'ok',
+			requestCount: Math.max(1, snapshot.sessionsOpened),
+			audioMs: snapshot.audioMs,
+			inputBytes: snapshot.inputBytes,
+		})
+	}
+
+	private flushAtdUsage(session: ActiveSession, targetTrack?: AudioTrack): void {
+		const tracks: AudioTrack[] = targetTrack ? [targetTrack] : ['mic', 'remote']
+		for (const track of tracks) {
+			const acc = session.atdUsage[track]
+			if (acc.sessionsOpened === 0 && acc.audioMs === 0 && acc.errors === 0) continue
+			const snapshot = { ...acc }
+			acc.audioMs = 0
+			acc.inputBytes = 0
+			acc.sessionsOpened = 0
+			acc.errors = 0
+			this.recordUsage({
+				meetingId: session.meetingId,
+				category: 'turn_detection',
+				operation: `atd_${track}`,
+				provider: 'kiwy',
+				model: snapshot.model,
+				status: snapshot.errors > 0 && snapshot.audioMs === 0 ? 'error' : 'ok',
+				requestCount: Math.max(1, snapshot.sessionsOpened),
+				audioMs: snapshot.audioMs,
+				inputBytes: snapshot.inputBytes,
+			})
+		}
+	}
+
+	private flushLiveTranslateUsage(session: ActiveSession): void {
+		const acc = session.liveTranslateUsage
+		if (
+			acc.sessionsOpened === 0 &&
+			acc.audioMs === 0 &&
+			acc.outputAudioMs === 0 &&
+			acc.outputChars === 0 &&
+			acc.errors === 0
+		) {
+			return
+		}
+		const snapshot = { ...acc }
+		acc.audioMs = 0
+		acc.inputBytes = 0
+		acc.outputAudioMs = 0
+		acc.outputBytes = 0
+		acc.inputChars = 0
+		acc.outputChars = 0
+		acc.sessionsOpened = 0
+		acc.errors = 0
+		acc.latencyMsSum = 0
+		acc.latencyCount = 0
+		this.recordUsage({
+			meetingId: session.meetingId,
+			category: 'live_translate',
+			operation: 'live_interpret',
+			provider: 'gemini',
+			model: snapshot.model,
+			status: snapshot.errors > 0 && snapshot.outputAudioMs === 0 ? 'error' : 'ok',
+			requestCount: Math.max(1, snapshot.sessionsOpened),
+			inputChars: snapshot.inputChars,
+			outputChars: snapshot.outputChars,
+			audioMs: snapshot.audioMs,
+			outputAudioMs: snapshot.outputAudioMs,
+			inputBytes: snapshot.inputBytes,
+			outputBytes: snapshot.outputBytes,
+			latencyMs:
+				snapshot.latencyCount > 0 ? Math.round(snapshot.latencyMsSum / snapshot.latencyCount) : 0,
+		})
+	}
+
 	isRecording(meetingId: string): boolean {
 		const s = this.sessions.get(meetingId)
 		return Boolean(s && !s.paused)
@@ -1860,9 +2271,74 @@ export class MeetingOrchestrator {
 			lastRawSpeakerByTrack: {},
 			lastRemoteInterim: null,
 			lastTranscriptActivityAtMs: Date.now(),
+			lastAudioActivityAtMs: Date.now(),
 			idleWarningEmitted: false,
 			idleTimer: null,
+			farewellCueAtMs: null,
+			pendingAiEnd: null,
+			autoEndPrompt: null,
+			autoEndTimer: null,
+			farewellCheckTimer: null,
+			autoEndSpeechFrames: 0,
+			aiAutoEndCooldownUntilMs: 0,
+			aiAutoEndDismissedTurnSeq: 0,
 			liveTranslate,
+			sttUsage: {
+				mic: {
+					audioMs: 0,
+					inputBytes: 0,
+					outputChars: 0,
+					sessionsOpened: 0,
+					errors: 0,
+					provider: stt.id,
+					model: stt.modelName ?? stt.id,
+				},
+				remote: {
+					audioMs: 0,
+					inputBytes: 0,
+					outputChars: 0,
+					sessionsOpened: 0,
+					errors: 0,
+					provider: stt.id,
+					model: stt.modelName ?? stt.id,
+				},
+			},
+			diarUsage: {
+				audioMs: 0,
+				inputBytes: 0,
+				sessionsOpened: 0,
+				errors: 0,
+				model: 'nemotron-3-8bit',
+			},
+			atdUsage: {
+				mic: {
+					audioMs: 0,
+					inputBytes: 0,
+					sessionsOpened: 0,
+					errors: 0,
+					model: 'realtime1-mini-atd-8bit',
+				},
+				remote: {
+					audioMs: 0,
+					inputBytes: 0,
+					sessionsOpened: 0,
+					errors: 0,
+					model: 'realtime1-mini-atd-8bit',
+				},
+			},
+			liveTranslateUsage: {
+				audioMs: 0,
+				inputBytes: 0,
+				outputAudioMs: 0,
+				outputBytes: 0,
+				inputChars: 0,
+				outputChars: 0,
+				sessionsOpened: 0,
+				errors: 0,
+				latencyMsSum: 0,
+				latencyCount: 0,
+				model: liveTranslate.profile,
+			},
 		}
 		this.sessions.set(meetingId, session)
 
@@ -1914,6 +2390,9 @@ export class MeetingOrchestrator {
 			onEvent: (ev) => this.handleSttEvent(session, ev),
 			onClose: (info) => this.handleSttClose(session, track, info),
 		})
+		session.sttUsage[track].provider = stt.id
+		session.sttUsage[track].model = stt.modelName ?? stt.id
+		session.sttUsage[track].sessionsOpened += 1
 		const knownRaw =
 			session.lastRawSpeakerByTrack[track] ||
 			(track === session.diarTrack ? session.activeDiarizedSpeaker : null)
@@ -2099,6 +2578,7 @@ export class MeetingOrchestrator {
 			})
 			if (!client) return
 			session.diarizer = client
+			session.diarUsage.sessionsOpened += 1
 			this.emitTelemetry({
 				kind: 'diarization',
 				status: 'ok',
@@ -2109,6 +2589,7 @@ export class MeetingOrchestrator {
 			})
 		} catch (err) {
 			session.diarizer = null
+			session.diarUsage.errors += 1
 			this.emitTelemetry({
 				kind: 'diarization',
 				status: 'error',
@@ -2128,6 +2609,7 @@ export class MeetingOrchestrator {
 		if (info.intentional || session.paused || this.discarded.has(session.meetingId)) return
 		if (this.sessions.get(session.meetingId) !== session) return
 		session.diarizer = null
+		session.diarUsage.errors += 1
 		const willRetry = session.diarReconnectAttempts < 2
 		this.emitTelemetry({
 			kind: 'diarization',
@@ -2171,6 +2653,7 @@ export class MeetingOrchestrator {
 			} else {
 				session.remoteAtd = client
 			}
+			session.atdUsage[track].sessionsOpened += 1
 			this.emitTelemetry({
 				kind: 'atd',
 				status: 'ok',
@@ -2182,6 +2665,7 @@ export class MeetingOrchestrator {
 		} catch (err) {
 			if (track === 'mic') session.micAtd = null
 			else session.remoteAtd = null
+			session.atdUsage[track].errors += 1
 			this.emitTelemetry({
 				kind: 'atd',
 				status: 'error',
@@ -2198,6 +2682,7 @@ export class MeetingOrchestrator {
 		if (track === 'mic') session.micAtd = null
 		else session.remoteAtd = null
 		await client?.close().catch(() => {})
+		this.flushAtdUsage(session, track)
 	}
 
 	private async closeAtdStreams(session: ActiveSession): Promise<void> {
@@ -2218,6 +2703,7 @@ export class MeetingOrchestrator {
 		if (!wantTrack) return
 		if (track === 'mic') session.micAtd = null
 		else session.remoteAtd = null
+		session.atdUsage[track].errors += 1
 		const willRetry = session.atdReconnectAttempts[track] < 2
 		this.emitTelemetry({
 			kind: 'atd',
@@ -2560,16 +3046,24 @@ export class MeetingOrchestrator {
 			const endMs = session.micWriter.durationMs
 			if (session.micStt) {
 				session.micStt.pushPcm('mic', pcm16, endMs)
+				session.sttUsage.mic.audioMs += frameMs
+				session.sttUsage.mic.inputBytes += pcm16.byteLength
 			} else if (session.micReconnecting) {
 				session.micPendingPcm.push({ pcm16: new Int16Array(pcm16), endMs })
 				if (session.micPendingPcm.length > MAX_PENDING_RECONNECT_FRAMES) {
 					session.micPendingPcm.shift()
 				}
 			}
-			if (session.diarTrack === 'mic') {
-				session.diarizer?.pushPcm(pcm16, Math.max(0, endMs - frameMs))
+			if (session.diarTrack === 'mic' && session.diarizer) {
+				session.diarizer.pushPcm(pcm16, Math.max(0, endMs - frameMs))
+				session.diarUsage.audioMs += frameMs
+				session.diarUsage.inputBytes += pcm16.byteLength
 			}
-			session.micAtd?.pushPcm(pcm16)
+			if (session.micAtd) {
+				session.micAtd.pushPcm(pcm16)
+				session.atdUsage.mic.audioMs += frameMs
+				session.atdUsage.mic.inputBytes += pcm16.byteLength
+			}
 		} else {
 			if (session.mode === 'mic' || !session.remoteWriter) {
 				session.remoteLevel = 0
@@ -2580,21 +3074,46 @@ export class MeetingOrchestrator {
 			const endMs = session.remoteWriter.durationMs
 			if (session.remoteStt) {
 				session.remoteStt.pushPcm('remote', pcm16, endMs)
+				session.sttUsage.remote.audioMs += frameMs
+				session.sttUsage.remote.inputBytes += pcm16.byteLength
 			} else if (session.remoteReconnecting) {
 				session.remotePendingPcm.push({ pcm16: new Int16Array(pcm16), endMs })
 				if (session.remotePendingPcm.length > MAX_PENDING_RECONNECT_FRAMES) {
 					session.remotePendingPcm.shift()
 				}
 			}
-			if (session.diarTrack === 'remote') {
-				session.diarizer?.pushPcm(pcm16, Math.max(0, endMs - frameMs))
+			if (session.diarTrack === 'remote' && session.diarizer) {
+				session.diarizer.pushPcm(pcm16, Math.max(0, endMs - frameMs))
+				session.diarUsage.audioMs += frameMs
+				session.diarUsage.inputBytes += pcm16.byteLength
 			}
-			session.remoteAtd?.pushPcm(pcm16)
+			if (session.remoteAtd) {
+				session.remoteAtd.pushPcm(pcm16)
+				session.atdUsage.remote.audioMs += frameMs
+				session.atdUsage.remote.inputBytes += pcm16.byteLength
+			}
 		}
 
 		this.feedLiveTranslatePcm(session, track, pcm16)
 
 		const now = Date.now()
+		if (level >= AI_END_SPEECH_RMS_THRESHOLD) {
+			session.lastAudioActivityAtMs = now
+			if (session.autoEndPrompt) {
+				session.autoEndSpeechFrames += 1
+				if (session.autoEndSpeechFrames >= AI_END_CANCEL_SPEECH_FRAMES) {
+					this.clearAutoEndState(session, true)
+					this.emitTelemetry({
+						kind: 'workspace',
+						status: 'ok',
+						label: '检测到继续发言 · 已取消自动结束',
+						meetingId: session.meetingId,
+					})
+				}
+			}
+		} else if (session.autoEndPrompt && session.autoEndSpeechFrames > 0) {
+			session.autoEndSpeechFrames = Math.max(0, session.autoEndSpeechFrames - 1)
+		}
 		if (now - session.lastLevelEmitMs >= 80) {
 			session.lastLevelEmitMs = now
 			this.emit({
@@ -2609,6 +3128,7 @@ export class MeetingOrchestrator {
 	private handleSttEvent(session: ActiveSession, ev: SttTranscriptEvent): void {
 		if (this.discarded.has(session.meetingId)) return
 		if (ev.type === 'error') {
+			session.sttUsage[ev.track].errors += 1
 			this.emitTelemetry({
 				kind: 'stt',
 				status: 'error',
@@ -2778,6 +3298,7 @@ export class MeetingOrchestrator {
 		}
 
 		this.vault.appendOrUpdateTurn(session.meetingId, turn)
+		session.sttUsage[ev.track].outputChars += finalText.length
 		this.emit({ type: 'transcript_committed', meetingId: session.meetingId, turn })
 
 		const detail = this.vault.getMeeting(session.meetingId)
@@ -2806,6 +3327,23 @@ export class MeetingOrchestrator {
 		}
 
 		session.dirtyTurnsSinceTick += 1
+		if (this.aiEndSilenceMs > 0) {
+			const recentTurns = detail?.turns.slice(-2) ?? [turn]
+			const nowMs = Date.now()
+			if (
+				hasFarewellSignal(recentTurns) &&
+				nowMs >= session.aiAutoEndCooldownUntilMs &&
+				session.turnSeq > session.aiAutoEndDismissedTurnSeq
+			) {
+				session.farewellCueAtMs = nowMs
+				this.armFarewellCheckTimer(session)
+			} else {
+				session.farewellCueAtMs = null
+				if (session.pendingAiEnd && session.turnSeq > session.pendingAiEnd.turnSeq) {
+					session.pendingAiEnd = null
+				}
+			}
+		}
 		if (
 			!session.hasRunFirstTick &&
 			this.firstTickDelayMs < this.periodicIntervalMs &&
@@ -2877,6 +3415,8 @@ export class MeetingOrchestrator {
 			meetingId,
 		})
 		const t0 = performance.now()
+		const translationLlm = this.getTranslationLlm()
+		let llmUsage: LlmTokenUsage | undefined
 		try {
 			const langLabel =
 				job.settings.targetLang === 'zh'
@@ -2889,20 +3429,41 @@ export class MeetingOrchestrator {
 				glossary.length > 0
 					? ` Keep these domain terms accurate: ${glossary.slice(0, 40).join(', ')}.`
 					: ''
-			const translated = await this.getTranslationLlm().generateText({
-				systemPrompt: `Translate the user's meeting utterance accurately into ${langLabel}.${glossaryHint} Output ONLY the translated text without quotes or commentary.`,
+			const systemPrompt = `Translate the user's meeting utterance accurately into ${langLabel}.${glossaryHint} Output ONLY the translated text without quotes or commentary.`
+			const translated = await translationLlm.generateText({
+				systemPrompt,
 				userPrompt: job.sourceText,
 				reasoningEffort: this.getTranslationEffort(),
+				onUsage: (u) => {
+					llmUsage = u
+				},
 			})
 			const clean = translated.trim()
+			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'translation',
 				status: 'ok',
 				label: '翻译完成',
 				detail: `→ ${job.settings.targetLang}`,
-				latencyMs: Math.round(performance.now() - t0),
+				latencyMs,
 				meetingId,
+			})
+			this.recordUsage({
+				meetingId,
+				category: 'llm_translation',
+				operation: `translate_${job.settings.targetLang}`,
+				provider: translationLlm.id,
+				model: translationLlm.modelName ?? translationLlm.id,
+				status: 'ok',
+				requestCount: llmUsage?.httpRequests ?? 1,
+				inputTokens: llmUsage?.inputTokens ?? 0,
+				outputTokens: llmUsage?.outputTokens ?? 0,
+				cachedTokens: llmUsage?.cachedTokens ?? 0,
+				tokenEstimated: llmUsage?.estimated ?? false,
+				inputChars: systemPrompt.length + job.sourceText.length,
+				outputChars: clean.length,
+				latencyMs,
 			})
 			if (!clean || this.discarded.has(meetingId) || lane.generation !== job.generation) return
 			const latestTurn = this.vault.getMeeting(meetingId)?.turns.find((t) => t.id === job.turnId)
@@ -2911,14 +3472,26 @@ export class MeetingOrchestrator {
 			this.vault.appendOrUpdateTurn(meetingId, updated)
 			this.emit({ type: 'transcript_committed', meetingId, turn: updated })
 		} catch (err) {
+			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'translation',
 				status: 'error',
 				label: '翻译失败',
 				detail: err instanceof Error ? err.message : undefined,
-				latencyMs: Math.round(performance.now() - t0),
+				latencyMs,
 				meetingId,
+			})
+			this.recordUsage({
+				meetingId,
+				category: 'llm_translation',
+				operation: `translate_${job.settings.targetLang}`,
+				provider: translationLlm.id,
+				model: translationLlm.modelName ?? translationLlm.id,
+				status: 'error',
+				requestCount: 1,
+				inputChars: job.sourceText.length,
+				latencyMs,
 			})
 			// Non-fatal translation error leaves source utterance intact
 		}
@@ -2979,6 +3552,8 @@ export class MeetingOrchestrator {
 			meetingId,
 		})
 		const t0 = performance.now()
+		const clipMs = Math.min(12_000, Math.max(0, job.endMs - job.startMs))
+		const clipBytes = 44 + Math.round((clipMs / 1000) * 16000) * 2
 		try {
 			const para = await analyzer({
 				wavPath: job.wavPath,
@@ -3000,6 +3575,8 @@ export class MeetingOrchestrator {
 				})
 				return
 			}
+			const latencyMs = para.latencyMs ?? Math.round(performance.now() - t0)
+			const modelUsed = para.model || 'qwen-audio-3.1-jev'
 			const emoZh = EMOTION_ZH_LABELS[para.emotion] ?? para.emotionLabel
 			const confPct = Math.round(para.emotionConfidence * 100)
 			const conflictPct = Math.round(para.conflictScore * 100)
@@ -3019,9 +3596,21 @@ export class MeetingOrchestrator {
 				status: isConflict ? 'fallback' : 'ok',
 				label: isConflict ? '语气冲突预警' : '声学副语言已标注',
 				detail: `${job.speaker} · ${emoZh} ${confPct}%${cueSuffix}`,
-				latencyMs: para.latencyMs ?? Math.round(performance.now() - t0),
-				model: para.model || 'qwen-audio-3.1-jev',
+				latencyMs,
+				model: modelUsed,
 				meetingId,
+			})
+			this.recordUsage({
+				meetingId,
+				category: 'audio_jev',
+				operation: `analyze_${job.track}`,
+				provider: 'kiwy',
+				model: modelUsed,
+				status: 'ok',
+				requestCount: 1,
+				audioMs: clipMs,
+				inputBytes: clipBytes,
+				latencyMs,
 			})
 			if (this.discarded.has(meetingId) || lane.generation !== job.generation) return
 			const latestTurn = this.vault.getMeeting(meetingId)?.turns.find((t) => t.id === job.turnId)
@@ -3030,15 +3619,28 @@ export class MeetingOrchestrator {
 			this.vault.appendOrUpdateTurn(meetingId, updated)
 			this.emit({ type: 'transcript_committed', meetingId, turn: updated })
 		} catch (err) {
+			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'audio_jev',
 				status: 'error',
 				label: 'Audio-Jev 分析失败',
 				detail: err instanceof Error ? err.message.slice(0, 120) : undefined,
-				latencyMs: Math.round(performance.now() - t0),
+				latencyMs,
 				model: 'qwen-audio-3.1-jev',
 				meetingId,
+			})
+			this.recordUsage({
+				meetingId,
+				category: 'audio_jev',
+				operation: `analyze_${job.track}`,
+				provider: 'kiwy',
+				model: 'qwen-audio-3.1-jev',
+				status: 'error',
+				requestCount: 1,
+				audioMs: clipMs,
+				inputBytes: clipBytes,
+				latencyMs,
 			})
 		}
 	}
@@ -3052,6 +3654,7 @@ export class MeetingOrchestrator {
 			session.accumulatedMs += Date.now() - session.startedAtMs
 			this.clearPeriodicTimer(session)
 			this.clearIdleTimer(session)
+			this.clearAutoEndState(session, true)
 			this.clearSttReconnectTimers(session)
 			this.teardownLiveTranslate(session, { nextPhase: 'paused' })
 			if (session.idleWarningEmitted) {
@@ -3074,6 +3677,8 @@ export class MeetingOrchestrator {
 			session.micStt = null
 			session.remoteStt = null
 			session.diarizer = null
+			this.flushSttUsage(session)
+			this.flushDiarUsage(session)
 		}
 		const audioMs = session
 			? Math.max(session.micWriter?.durationMs ?? 0, session.remoteWriter?.durationMs ?? 0)
@@ -3114,8 +3719,11 @@ export class MeetingOrchestrator {
 				})
 			}
 			const stt = this.getStt()
-			session.lastTranscriptActivityAtMs = Date.now()
+			const nowResume = Date.now()
+			session.lastTranscriptActivityAtMs = nowResume
+			session.lastAudioActivityAtMs = nowResume
 			session.idleWarningEmitted = false
+			this.clearAutoEndState(session, false)
 			await this.attachSttStreams(session, stt, detail.mode, this.vault.getGlossary())
 			await this.attachDiarizerIfAvailable(session, detail.mode)
 			await this.attachAtdIfAvailable(session, detail.mode)
@@ -3185,6 +3793,7 @@ export class MeetingOrchestrator {
 			const closing = session.micStt
 			session.micStt = null
 			await closing.close().catch(() => {})
+			this.flushSttUsage(session, 'mic')
 		}
 
 		if (wantRemote && !session.remoteStt) {
@@ -3193,6 +3802,7 @@ export class MeetingOrchestrator {
 			const closing = session.remoteStt
 			session.remoteStt = null
 			await closing.close().catch(() => {})
+			this.flushSttUsage(session, 'remote')
 		}
 
 		if (wantMic && !session.micAtd) {
@@ -3216,7 +3826,6 @@ export class MeetingOrchestrator {
 
 		const nextDiarTrack: AudioTrack = mode === 'mic' ? 'mic' : 'remote'
 		if (session.diarTrack !== nextDiarTrack) {
-			session.diarTrack = nextDiarTrack
 			const oldDiar = session.diarizer
 			session.diarizer = null
 			session.diarSegments = []
@@ -3224,6 +3833,8 @@ export class MeetingOrchestrator {
 			session.hasLiveDiarization = false
 			await oldDiar?.flush().catch(() => {})
 			await oldDiar?.close().catch(() => {})
+			this.flushDiarUsage(session)
+			session.diarTrack = nextDiarTrack
 			await this.attachDiarizerIfAvailable(session, mode)
 		}
 
@@ -3269,6 +3880,7 @@ export class MeetingOrchestrator {
 			this.sessions.delete(meetingId)
 			this.clearPeriodicTimer(session)
 			this.clearIdleTimer(session)
+			this.clearAutoEndState(session, true)
 			this.clearSttReconnectTimers(session)
 			this.teardownLiveTranslate(session, { nextPhase: 'off', disable: true })
 			if (session.idleWarningEmitted) {
@@ -3285,6 +3897,8 @@ export class MeetingOrchestrator {
 			await this.closeAtdStreams(session)
 			await session.micStt?.close().catch(() => {})
 			await session.remoteStt?.close().catch(() => {})
+			this.flushSttUsage(session)
+			this.flushDiarUsage(session)
 
 			const wallMs = session.paused
 				? session.accumulatedMs
@@ -3409,6 +4023,7 @@ export class MeetingOrchestrator {
 			this.sessions.delete(meetingId)
 			this.clearPeriodicTimer(session)
 			this.clearIdleTimer(session)
+			this.clearAutoEndState(session, true)
 			this.clearSttReconnectTimers(session)
 			this.teardownLiveTranslate(session, { nextPhase: 'off', disable: true })
 			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
@@ -3500,11 +4115,14 @@ export class MeetingOrchestrator {
 			meetingId,
 		})
 		const t0 = performance.now()
+		const audioMs = readWavDurationMs(remoteWav)
 		try {
 			const phrases = await stt.transcribeFile({
 				wavPath: remoteWav,
 				hotwords: this.vault.getGlossary(),
 			})
+			const latencyMs = Math.round(performance.now() - t0)
+			const outputChars = phrases.reduce((sum, p) => sum + p.text.length, 0)
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'stt',
@@ -3512,8 +4130,21 @@ export class MeetingOrchestrator {
 				label: '校准完成',
 				detail: `${phrases.length} 段`,
 				model: stt.id,
-				latencyMs: Math.round(performance.now() - t0),
+				latencyMs,
 				meetingId,
+			})
+			this.recordUsage({
+				meetingId,
+				category: 'stt_batch',
+				operation: 'calibrate_speakers',
+				provider: stt.id,
+				model: stt.modelName ?? stt.id,
+				status: 'ok',
+				requestCount: 1,
+				outputChars,
+				audioMs,
+				inputBytes: wavSize,
+				latencyMs,
 			})
 			if (phrases.length === 0) return
 
@@ -3554,6 +4185,7 @@ export class MeetingOrchestrator {
 				this.emit({ type: 'transcript_updated', meetingId, turns: updated })
 			}
 		} catch (err) {
+			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'stt',
@@ -3561,8 +4193,20 @@ export class MeetingOrchestrator {
 				label: '保留实时逐字稿',
 				detail: err instanceof Error ? err.message : undefined,
 				model: stt.id,
-				latencyMs: Math.round(performance.now() - t0),
+				latencyMs,
 				meetingId,
+			})
+			this.recordUsage({
+				meetingId,
+				category: 'stt_batch',
+				operation: 'calibrate_speakers',
+				provider: stt.id,
+				model: stt.modelName ?? stt.id,
+				status: 'fallback',
+				requestCount: 1,
+				audioMs,
+				inputBytes: wavSize,
+				latencyMs,
 			})
 			// Keep live streaming transcript intact if post-calibration fails
 		}
@@ -3622,22 +4266,30 @@ export class MeetingOrchestrator {
 			locale === 'en'
 				? 'Synthesize post-meeting notes from the provided meeting workspace and transcript. Output strict JSON with keys: title (string, concise final meeting title 3-10 words reflecting the actual discussion), tags (string[], optional 0-3 tags chosen STRICTLY from Available Tags by exact name or id — never invent tags not in Available Tags), overview (string), decisions (string[]), actions (Array<{id:string,text:string,owner?:string,done:boolean}>), risks (string[]), chapters (Array<{at:number,label:string}>). Output all prose in concise, natural English while keeping proper nouns and identifiers verbatim.'
 				: 'Synthesize post-meeting notes from the provided meeting workspace and transcript. Output strict JSON with keys: title (string, concise final meeting title 6-24 chars reflecting the actual discussion), tags (string[], optional 0-3 tags chosen STRICTLY from Available Tags by exact name or id — never invent tags not in Available Tags), overview (string), decisions (string[]), actions (Array<{id:string,text:string,owner?:string,done:boolean}>), risks (string[]), chapters (Array<{at:number,label:string}>). Use Chinese while keeping technical identifiers verbatim.'
+		const llm = this.getLlm()
+		const operation = focus?.trim() ? 'regenerate_notes' : 'synthesize_notes'
+		const userPrompt = [
+			`Meeting: ${detail.title} (${detail.scene})`,
+			`Scene Guidance: ${getSceneTemplate(detail.scene, locale).promptGuidance}`,
+			...(focus?.trim() ? [`User Rewrite Focus: ${focus.trim()}`] : []),
+			`Agenda: ${detail.agenda || 'N/A'}`,
+			`Available Tags: ${JSON.stringify(availableTags.map((t) => ({ id: t.id, name: t.name })))}`,
+			`Entities: ${JSON.stringify(detail.workspace.entities)}`,
+			`Live Executive Summary: ${JSON.stringify(detail.workspace.executiveSummary)}`,
+			`Transcript:\n${compactTurnsForPrompt(detail.turns)}`,
+		].join('\n\n')
+		let llmUsage: LlmTokenUsage | undefined
 		try {
-			const raw = await this.getLlm().generateText({
+			const raw = await llm.generateText({
 				systemPrompt: notesSystemPrompt,
-				userPrompt: [
-					`Meeting: ${detail.title} (${detail.scene})`,
-					`Scene Guidance: ${getSceneTemplate(detail.scene, locale).promptGuidance}`,
-					...(focus?.trim() ? [`User Rewrite Focus: ${focus.trim()}`] : []),
-					`Agenda: ${detail.agenda || 'N/A'}`,
-					`Available Tags: ${JSON.stringify(availableTags.map((t) => ({ id: t.id, name: t.name })))}`,
-					`Entities: ${JSON.stringify(detail.workspace.entities)}`,
-					`Live Executive Summary: ${JSON.stringify(detail.workspace.executiveSummary)}`,
-					`Transcript:\n${compactTurnsForPrompt(detail.turns)}`,
-				].join('\n\n'),
+				userPrompt,
 				reasoningEffort: this.getEffort(),
+				onUsage: (u) => {
+					llmUsage = u
+				},
 			})
 
+			const latencyMs = Math.round(performance.now() - t0)
 			const parsed = extractJsonObject(raw)
 			if (!parsed) {
 				this.emitTelemetry({
@@ -3645,8 +4297,24 @@ export class MeetingOrchestrator {
 					kind: 'notes',
 					status: 'fallback',
 					label: '纪要兜底成稿',
-					latencyMs: Math.round(performance.now() - t0),
+					latencyMs,
 					meetingId: detail.id,
+				})
+				this.recordUsage({
+					meetingId: detail.id,
+					category: 'llm_notes',
+					operation,
+					provider: llm.id,
+					model: llm.modelName ?? llm.id,
+					status: 'fallback',
+					requestCount: llmUsage?.httpRequests ?? 1,
+					inputTokens: llmUsage?.inputTokens ?? 0,
+					outputTokens: llmUsage?.outputTokens ?? 0,
+					cachedTokens: llmUsage?.cachedTokens ?? 0,
+					tokenEstimated: llmUsage?.estimated ?? false,
+					inputChars: notesSystemPrompt.length + userPrompt.length,
+					outputChars: raw.length,
+					latencyMs,
 				})
 				return { notes: fallback, suggestedTagIds: [] }
 			}
@@ -3655,8 +4323,24 @@ export class MeetingOrchestrator {
 				kind: 'notes',
 				status: 'ok',
 				label: '终版纪要已生成',
-				latencyMs: Math.round(performance.now() - t0),
+				latencyMs,
 				meetingId: detail.id,
+			})
+			this.recordUsage({
+				meetingId: detail.id,
+				category: 'llm_notes',
+				operation,
+				provider: llm.id,
+				model: llm.modelName ?? llm.id,
+				status: 'ok',
+				requestCount: llmUsage?.httpRequests ?? 1,
+				inputTokens: llmUsage?.inputTokens ?? 0,
+				outputTokens: llmUsage?.outputTokens ?? 0,
+				cachedTokens: llmUsage?.cachedTokens ?? 0,
+				tokenEstimated: llmUsage?.estimated ?? false,
+				inputChars: notesSystemPrompt.length + userPrompt.length,
+				outputChars: raw.length,
+				latencyMs,
 			})
 
 			const suggestedTitle =
@@ -3721,14 +4405,30 @@ export class MeetingOrchestrator {
 				},
 			}
 		} catch (err) {
+			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'notes',
 				status: 'fallback',
 				label: '纪要兜底成稿',
 				detail: err instanceof Error ? err.message : undefined,
-				latencyMs: Math.round(performance.now() - t0),
+				latencyMs,
 				meetingId: detail.id,
+			})
+			this.recordUsage({
+				meetingId: detail.id,
+				category: 'llm_notes',
+				operation,
+				provider: llm.id,
+				model: llm.modelName ?? llm.id,
+				status: 'error',
+				requestCount: llmUsage?.httpRequests ?? 1,
+				inputTokens: llmUsage?.inputTokens ?? 0,
+				outputTokens: llmUsage?.outputTokens ?? 0,
+				cachedTokens: llmUsage?.cachedTokens ?? 0,
+				tokenEstimated: llmUsage?.estimated ?? false,
+				inputChars: notesSystemPrompt.length + userPrompt.length,
+				latencyMs,
 			})
 			return { notes: fallback, suggestedTagIds: [] }
 		}
@@ -3934,6 +4634,21 @@ export class MeetingOrchestrator {
 			`AGENDA: ${detail.agenda || '(none)'}`,
 			`GLOSSARY: ${this.vault.getGlossary().slice(0, 40).join(', ')}`,
 			`ROSO_PROGRESS: ${JSON.stringify(progress)}`,
+			...(this.sessions.has(meetingId)
+				? [
+						`AUDIO_SILENCE_SEC: ${Math.max(
+							0,
+							Math.floor(
+								(Date.now() -
+									Math.max(
+										this.sessions.get(meetingId)?.lastAudioActivityAtMs ?? Date.now(),
+										this.sessions.get(meetingId)?.lastTranscriptActivityAtMs ?? Date.now(),
+									)) /
+									1000,
+							),
+						)}`,
+					]
+				: []),
 			`WORKSPACE_OUTLINE_JSON:\n${JSON.stringify(outline)}`,
 			`DELTA_TRANSCRIPT:\n${delta.promptText}`,
 		]
@@ -4255,6 +4970,50 @@ export class MeetingOrchestrator {
 				return { ok: true, wrong, right, turnsUpdated, workspaceUpdated, notesUpdated }
 			}
 
+			if (call.name === 'suggest_end_meeting') {
+				const rawReason = typeof args.reason === 'string' ? args.reason.trim() : ''
+				const reason =
+					rawReason ||
+					(this.getLocale() === 'en' ? 'Closing remarks detected' : '检测到会议告别与结束语义')
+				const confidence = typeof args.confidence === 'number' ? args.confidence : 0.85
+				const activeSession = this.sessions.get(meetingId)
+				if (!activeSession || activeSession.paused || this.aiEndSilenceMs <= 0) {
+					return { ok: false, skipped: 'not_live' }
+				}
+				if (confidence < 0.7) {
+					return { ok: false, skipped: 'low_confidence' }
+				}
+				const now = Date.now()
+				if (
+					now < activeSession.aiAutoEndCooldownUntilMs ||
+					activeSession.turnSeq <= activeSession.aiAutoEndDismissedTurnSeq ||
+					activeSession.turnSeq === 0
+				) {
+					return { ok: false, skipped: 'cooldown_or_empty' }
+				}
+				if (activeSession.autoEndPrompt) {
+					return { ok: true, status: 'prompt_already_open' }
+				}
+				const silentMs =
+					now -
+					Math.max(activeSession.lastAudioActivityAtMs, activeSession.lastTranscriptActivityAtMs)
+				if (silentMs >= this.aiEndSilenceMs) {
+					this.openAutoEndPrompt(activeSession, reason)
+					return {
+						ok: true,
+						status: 'prompt_opened',
+						countdownSec: Math.max(1, Math.ceil(this.aiAutoEndCountdownMs / 1000)),
+					}
+				}
+				activeSession.pendingAiEnd = {
+					reason,
+					detectedAtMs: now,
+					turnSeq: activeSession.turnSeq,
+				}
+				this.armFarewellCheckTimer(activeSession)
+				return { ok: true, status: 'waiting_for_silence' }
+			}
+
 			if (call.name === 'resolve_annotation') {
 				const annId = String(args.annotationId || activeAnnotation?.id || '')
 				const summary = typeof args.summary === 'string' ? args.summary : '已按批注完成修订'
@@ -4417,15 +5176,23 @@ export class MeetingOrchestrator {
 			meetingId,
 		})
 		const t0 = performance.now()
+		const llm = this.getLlm()
+		const systemPrompt = getWorkspaceSystemPrompt(this.getLocale())
+		const userPrompt = promptSections.join('\n\n')
+		let llmUsage: LlmTokenUsage | undefined
 		try {
-			const res = await this.getLlm().generateWithTools({
-				systemPrompt: getWorkspaceSystemPrompt(this.getLocale()),
-				userPrompt: promptSections.join('\n\n'),
+			const res = await llm.generateWithTools({
+				systemPrompt,
+				userPrompt,
 				tools: WORKSPACE_TOOLS,
 				reasoningEffort: this.getEffort(),
 				maxSteps: 8,
 				executeTool,
+				onUsage: (u) => {
+					llmUsage = u
+				},
 			})
+			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'workspace',
@@ -4437,8 +5204,25 @@ export class MeetingOrchestrator {
 							? '全面整理完成'
 							: '增量整理完成',
 				detail: `${res.toolCalls.length} 次工具调用`,
-				latencyMs: Math.round(performance.now() - t0),
+				latencyMs,
 				meetingId,
+			})
+			this.recordUsage({
+				meetingId,
+				category: 'llm_workspace',
+				operation: runMode,
+				provider: llm.id,
+				model: llm.modelName ?? llm.id,
+				status: 'ok',
+				requestCount: llmUsage?.httpRequests ?? 1,
+				toolCalls: res.toolCalls.length,
+				inputTokens: llmUsage?.inputTokens ?? 0,
+				outputTokens: llmUsage?.outputTokens ?? 0,
+				cachedTokens: llmUsage?.cachedTokens ?? 0,
+				tokenEstimated: llmUsage?.estimated ?? false,
+				inputChars: systemPrompt.length + userPrompt.length,
+				outputChars: res.text.length,
+				latencyMs,
 			})
 
 			if (activeAnnotation && !annotationResolved && !this.discarded.has(meetingId)) {
@@ -4491,14 +5275,30 @@ export class MeetingOrchestrator {
 				this.vault.saveRosoProgress(meetingId, nextProgress)
 			}
 		} catch (err) {
+			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'workspace',
 				status: 'error',
 				label: 'Workspace 编排失败',
 				detail: err instanceof Error ? err.message : undefined,
-				latencyMs: Math.round(performance.now() - t0),
+				latencyMs,
 				meetingId,
+			})
+			this.recordUsage({
+				meetingId,
+				category: 'llm_workspace',
+				operation: runMode,
+				provider: llm.id,
+				model: llm.modelName ?? llm.id,
+				status: 'error',
+				requestCount: llmUsage?.httpRequests ?? 1,
+				inputTokens: llmUsage?.inputTokens ?? 0,
+				outputTokens: llmUsage?.outputTokens ?? 0,
+				cachedTokens: llmUsage?.cachedTokens ?? 0,
+				tokenEstimated: llmUsage?.estimated ?? false,
+				inputChars: systemPrompt.length + userPrompt.length,
+				latencyMs,
 			})
 			if (activeAnnotation && !annotationResolved && !this.discarded.has(meetingId)) {
 				const applied: UserAnnotation = {
@@ -4524,40 +5324,76 @@ export class MeetingOrchestrator {
 		})
 		const t0 = performance.now()
 		const locale = this.getLocale()
+		const llm = this.getLlm()
+		const systemPrompt =
+			locale === 'en'
+				? 'You are Rosō meeting copilot. Answer concisely in English based ONLY on the provided meeting workspace, post-meeting notes, and transcript.'
+				: 'You are Rosō meeting copilot. Answer concisely in Chinese based ONLY on the provided meeting workspace, post-meeting notes, and transcript. Keep technical identifiers in English.'
+		const userPrompt = [
+			`Meeting: ${detail.title} (${detail.scene})`,
+			`Entities: ${JSON.stringify(detail.workspace.entities)}`,
+			`Executive Summary: ${JSON.stringify(detail.workspace.executiveSummary)}`,
+			`Post-Meeting Notes: ${JSON.stringify(detail.notes)}`,
+			`Transcript:\n${compactTurnsForPrompt(detail.turns)}`,
+			`Question: ${question.trim()}`,
+		].join('\n\n')
+		let llmUsage: LlmTokenUsage | undefined
 		try {
-			const reply = await this.getLlm().generateText({
-				systemPrompt:
-					locale === 'en'
-						? 'You are Rosō meeting copilot. Answer concisely in English based ONLY on the provided meeting workspace, post-meeting notes, and transcript.'
-						: 'You are Rosō meeting copilot. Answer concisely in Chinese based ONLY on the provided meeting workspace, post-meeting notes, and transcript. Keep technical identifiers in English.',
-				userPrompt: [
-					`Meeting: ${detail.title} (${detail.scene})`,
-					`Entities: ${JSON.stringify(detail.workspace.entities)}`,
-					`Executive Summary: ${JSON.stringify(detail.workspace.executiveSummary)}`,
-					`Post-Meeting Notes: ${JSON.stringify(detail.notes)}`,
-					`Transcript:\n${compactTurnsForPrompt(detail.turns)}`,
-					`Question: ${question.trim()}`,
-				].join('\n\n'),
+			const reply = await llm.generateText({
+				systemPrompt,
+				userPrompt,
 				reasoningEffort: 'low',
+				onUsage: (u) => {
+					llmUsage = u
+				},
 			})
+			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'copilot',
 				status: 'ok',
 				label: 'Copilot 已回复',
-				latencyMs: Math.round(performance.now() - t0),
+				latencyMs,
 				meetingId,
+			})
+			this.recordUsage({
+				meetingId,
+				category: 'llm_copilot',
+				operation: 'meeting_copilot',
+				provider: llm.id,
+				model: llm.modelName ?? llm.id,
+				status: 'ok',
+				requestCount: llmUsage?.httpRequests ?? 1,
+				inputTokens: llmUsage?.inputTokens ?? 0,
+				outputTokens: llmUsage?.outputTokens ?? 0,
+				cachedTokens: llmUsage?.cachedTokens ?? 0,
+				tokenEstimated: llmUsage?.estimated ?? false,
+				inputChars: systemPrompt.length + userPrompt.length,
+				outputChars: reply.length,
+				latencyMs,
 			})
 			return reply
 		} catch (err) {
+			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'copilot',
 				status: 'error',
 				label: 'Copilot 请求失败',
 				detail: err instanceof Error ? err.message : undefined,
-				latencyMs: Math.round(performance.now() - t0),
+				latencyMs,
 				meetingId,
+			})
+			this.recordUsage({
+				meetingId,
+				category: 'llm_copilot',
+				operation: 'meeting_copilot',
+				provider: llm.id,
+				model: llm.modelName ?? llm.id,
+				status: 'error',
+				requestCount: llmUsage?.httpRequests ?? 1,
+				inputChars: systemPrompt.length + userPrompt.length,
+				latencyMs,
 			})
 			throw err
 		}
@@ -4626,25 +5462,50 @@ export class MeetingOrchestrator {
 		})
 		const t0 = performance.now()
 		const locale = this.getLocale()
+		const llm = this.getLlm()
+		const systemPrompt =
+			locale === 'en'
+				? 'You are Rosō Vault Copilot, a cross-meeting intelligence assistant. Synthesize answers concisely in natural English based ONLY on the provided meeting digests. Cite specific meeting titles and dates when referencing facts, decisions, action items, or trends. Use clean bullet points when comparing multiple meetings.'
+				: 'You are Rosō Vault Copilot, a cross-meeting intelligence assistant. Answer concisely in Chinese based ONLY on the provided meeting digests, keeping technical identifiers in English. Cite specific meeting titles and dates when referencing facts, decisions, action items, or trends. Use clean bullet points when comparing multiple meetings.'
+		const userPrompt = [
+			`Meetings in Scope (${targetSummaries.length}):`,
+			digestBlocks.length > 0 ? digestBlocks.join('\n\n') : '(no meetings in vault)',
+			`Question: ${clean}`,
+		].join('\n\n')
+		const scopedMeetingId = meetingIds?.length === 1 ? (meetingIds[0] ?? null) : null
+		let llmUsage: LlmTokenUsage | undefined
 		try {
-			const answer = await this.getLlm().generateText({
-				systemPrompt:
-					locale === 'en'
-						? 'You are Rosō Vault Copilot, a cross-meeting intelligence assistant. Synthesize answers concisely in natural English based ONLY on the provided meeting digests. Cite specific meeting titles and dates when referencing facts, decisions, action items, or trends. Use clean bullet points when comparing multiple meetings.'
-						: 'You are Rosō Vault Copilot, a cross-meeting intelligence assistant. Answer concisely in Chinese based ONLY on the provided meeting digests, keeping technical identifiers in English. Cite specific meeting titles and dates when referencing facts, decisions, action items, or trends. Use clean bullet points when comparing multiple meetings.',
-				userPrompt: [
-					`Meetings in Scope (${targetSummaries.length}):`,
-					digestBlocks.length > 0 ? digestBlocks.join('\n\n') : '(no meetings in vault)',
-					`Question: ${clean}`,
-				].join('\n\n'),
+			const answer = await llm.generateText({
+				systemPrompt,
+				userPrompt,
 				reasoningEffort: 'low',
+				onUsage: (u) => {
+					llmUsage = u
+				},
 			})
+			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'copilot',
 				status: 'ok',
 				label: '知识库 Copilot 已回复',
-				latencyMs: Math.round(performance.now() - t0),
+				latencyMs,
+			})
+			this.recordUsage({
+				meetingId: scopedMeetingId,
+				category: 'llm_copilot',
+				operation: 'vault_copilot',
+				provider: llm.id,
+				model: llm.modelName ?? llm.id,
+				status: 'ok',
+				requestCount: llmUsage?.httpRequests ?? 1,
+				inputTokens: llmUsage?.inputTokens ?? 0,
+				outputTokens: llmUsage?.outputTokens ?? 0,
+				cachedTokens: llmUsage?.cachedTokens ?? 0,
+				tokenEstimated: llmUsage?.estimated ?? false,
+				inputChars: systemPrompt.length + userPrompt.length,
+				outputChars: answer.length,
+				latencyMs,
 			})
 			return {
 				answer,
@@ -4655,13 +5516,25 @@ export class MeetingOrchestrator {
 				})),
 			}
 		} catch (err) {
+			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'copilot',
 				status: 'error',
 				label: '知识库 Copilot 失败',
 				detail: err instanceof Error ? err.message : undefined,
-				latencyMs: Math.round(performance.now() - t0),
+				latencyMs,
+			})
+			this.recordUsage({
+				meetingId: scopedMeetingId,
+				category: 'llm_copilot',
+				operation: 'vault_copilot',
+				provider: llm.id,
+				model: llm.modelName ?? llm.id,
+				status: 'error',
+				requestCount: llmUsage?.httpRequests ?? 1,
+				inputChars: systemPrompt.length + userPrompt.length,
+				latencyMs,
 			})
 			throw err
 		}
@@ -4761,6 +5634,7 @@ export class MeetingOrchestrator {
 		const prevStream = lt.stream
 		lt.stream = null
 		prevStream?.close()
+		this.flushLiveTranslateUsage(session)
 		this.flushLiveTranslateOutputs(session)
 		if (options?.disable) {
 			lt.enabled = false
@@ -4819,6 +5693,8 @@ export class MeetingOrchestrator {
 		const t0 = performance.now()
 
 		try {
+			session.liveTranslateUsage.model = lt.profile
+			session.liveTranslateUsage.sessionsOpened += 1
 			const stream = this.createLiveTranslateSession({
 				meetingId: session.meetingId,
 				profile: lt.profile,
@@ -4848,11 +5724,13 @@ export class MeetingOrchestrator {
 					},
 					onInputTranscript: (text) => {
 						if (lt.stream !== stream || session.paused || !lt.enabled) return
+						session.liveTranslateUsage.inputChars += text.length
 						lt.sourceText = appendLiveTranslateTranscript(lt.sourceText, text).slice(-260)
 						this.emitLiveTranslateState(session)
 					},
 					onOutputTranscript: (text) => {
 						if (lt.stream !== stream || session.paused || !lt.enabled) return
+						session.liveTranslateUsage.outputChars += text.length
 						lt.translatedText = appendLiveTranslateTranscript(lt.translatedText, text).slice(-320)
 						this.emitLiveTranslateState(session)
 					},
@@ -4862,6 +5740,9 @@ export class MeetingOrchestrator {
 						if (info.isIdlePadding) return
 
 						const now = Date.now()
+						const chunkOutMs = Math.round((pcm16.length / Math.max(1, sampleRate)) * 1000)
+						session.liveTranslateUsage.outputAudioMs += chunkOutMs
+						session.liveTranslateUsage.outputBytes += pcm16.byteLength
 						if (info.isSpeech) {
 							lt.lastSpeechAtMs = now
 							lt.speaking = true
@@ -4869,6 +5750,8 @@ export class MeetingOrchestrator {
 							lt.translatedAudioSec += pcm16.length / sampleRate
 							if (lt.latencyMs === null && lt.firstStreamSentAtMs > 0) {
 								lt.latencyMs = Math.max(1, now - lt.firstStreamSentAtMs)
+								session.liveTranslateUsage.latencyMsSum += lt.latencyMs
+								session.liveTranslateUsage.latencyCount += 1
 							}
 							if (lt.speakDecayTimer) clearTimeout(lt.speakDecayTimer)
 							lt.speakDecayTimer = setTimeout(() => {
@@ -4909,6 +5792,7 @@ export class MeetingOrchestrator {
 					},
 					onError: (err) => {
 						if (lt.stream !== stream) return
+						session.liveTranslateUsage.errors += 1
 						lt.error = err.message
 						lt.phase = 'error'
 						this.emitTelemetry({
@@ -4965,6 +5849,7 @@ export class MeetingOrchestrator {
 			})
 			lt.stream = stream
 		} catch (err) {
+			session.liveTranslateUsage.errors += 1
 			lt.phase = 'error'
 			lt.error = err instanceof Error ? err.message : '启动语音同传失败'
 			this.emitTelemetry({
@@ -4999,21 +5884,30 @@ export class MeetingOrchestrator {
 				const a = lt.bothMicPending.shift() as Int16Array
 				const b = lt.bothRemotePending.shift() as Int16Array
 				if (!lt.firstStreamSentAtMs) lt.firstStreamSentAtMs = Date.now()
-				lt.stream.sendPcm16(mixPcm16Frames(a, b))
+				const mixed = mixPcm16Frames(a, b)
+				lt.stream.sendPcm16(mixed)
+				session.liveTranslateUsage.audioMs += Math.round((mixed.length / 16000) * 1000)
+				session.liveTranslateUsage.inputBytes += mixed.byteLength
 			} else if (lt.bothMicPending.length >= 4) {
 				const a = lt.bothMicPending.shift() as Int16Array
 				if (!lt.firstStreamSentAtMs) lt.firstStreamSentAtMs = Date.now()
 				lt.stream.sendPcm16(a)
+				session.liveTranslateUsage.audioMs += Math.round((a.length / 16000) * 1000)
+				session.liveTranslateUsage.inputBytes += a.byteLength
 			} else if (lt.bothRemotePending.length >= 4) {
 				const b = lt.bothRemotePending.shift() as Int16Array
 				if (!lt.firstStreamSentAtMs) lt.firstStreamSentAtMs = Date.now()
 				lt.stream.sendPcm16(b)
+				session.liveTranslateUsage.audioMs += Math.round((b.length / 16000) * 1000)
+				session.liveTranslateUsage.inputBytes += b.byteLength
 			}
 			return
 		}
 
 		if (!lt.firstStreamSentAtMs) lt.firstStreamSentAtMs = Date.now()
 		lt.stream.sendPcm16(pcm16)
+		session.liveTranslateUsage.audioMs += Math.round((pcm16.length / 16000) * 1000)
+		session.liveTranslateUsage.inputBytes += pcm16.byteLength
 	}
 
 	getLiveTranslateState(meetingId: string): MeetingLiveTranslateState | null {
@@ -5126,6 +6020,7 @@ export class MeetingOrchestrator {
 		for (const [, session] of this.sessions) {
 			this.clearPeriodicTimer(session)
 			this.clearIdleTimer(session)
+			this.clearAutoEndState(session, false)
 			this.clearSttReconnectTimers(session)
 			this.teardownLiveTranslate(session, { nextPhase: 'off', disable: true })
 			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
@@ -5137,6 +6032,8 @@ export class MeetingOrchestrator {
 			await this.closeAtdStreams(session)
 			await session.micStt?.close().catch(() => {})
 			await session.remoteStt?.close().catch(() => {})
+			this.flushSttUsage(session)
+			this.flushDiarUsage(session)
 			session.micWriter?.close()
 			session.remoteWriter?.close()
 		}

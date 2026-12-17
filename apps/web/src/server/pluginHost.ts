@@ -12,6 +12,7 @@ import type {
 	ReasoningEffort,
 } from '../shared/types.ts'
 import type { LlmProvider } from './providers.ts'
+import type { LlmTokenUsage } from './usageStats.ts'
 import type { WorkspaceVault } from './vault.ts'
 
 export interface ScopedMeetingSnapshot {
@@ -108,13 +109,16 @@ export interface DiscoveredPlugin {
 export class PluginHost {
 	private readonly builtinPluginsDir: string
 	private readonly onRunUpdate?: (run: PluginRunRecord) => void
+	private readonly onUsageRecorded?: (meetingId: string | null) => void
 
 	constructor(options: {
 		builtinPluginsDir: string
 		onRunUpdate?: (run: PluginRunRecord) => void
+		onUsageRecorded?: (meetingId: string | null) => void
 	}) {
 		this.builtinPluginsDir = options.builtinPluginsDir
 		this.onRunUpdate = options.onRunUpdate
+		this.onUsageRecorded = options.onUsageRecorded
 	}
 
 	discover(vault: WorkspaceVault): DiscoveredPlugin[] {
@@ -224,6 +228,7 @@ export class PluginHost {
 			let results: PluginResult[]
 			if (found.manifest.runtime.kind === 'stdio') {
 				results = await this.executeStdioPlugin({
+					vault: options.vault,
 					plugin: found,
 					runId,
 					commandId: cmd.id,
@@ -239,6 +244,7 @@ export class PluginHost {
 				})
 			} else {
 				results = await this.executeNodePlugin({
+					vault: options.vault,
 					plugin: found,
 					commandId: cmd.id,
 					scope: options.scope,
@@ -280,7 +286,67 @@ export class PluginHost {
 		}
 	}
 
+	private async invokeTrackedPluginLlm(args: {
+		vault: WorkspaceVault
+		provider: LlmProvider
+		pluginId: string
+		commandId: string
+		meetingIds: string[]
+		systemPrompt: string
+		userPrompt: string
+		reasoningEffort?: ReasoningEffort
+	}): Promise<string> {
+		const scopedMeetingId = args.meetingIds.length === 1 ? (args.meetingIds[0] ?? null) : null
+		const t0 = performance.now()
+		let llmUsage: LlmTokenUsage | undefined
+		try {
+			const result = await args.provider.generateText({
+				systemPrompt: args.systemPrompt,
+				userPrompt: args.userPrompt,
+				reasoningEffort: args.reasoningEffort,
+				onUsage: (u) => {
+					llmUsage = u
+				},
+			})
+			const latencyMs = Math.round(performance.now() - t0)
+			const saved = args.vault.recordUsage({
+				meetingId: scopedMeetingId,
+				category: 'llm_plugin',
+				operation: `${args.pluginId}:${args.commandId}`,
+				provider: args.provider.id,
+				model: args.provider.modelName ?? args.provider.id,
+				status: 'ok',
+				requestCount: llmUsage?.httpRequests ?? 1,
+				inputTokens: llmUsage?.inputTokens ?? 0,
+				outputTokens: llmUsage?.outputTokens ?? 0,
+				cachedTokens: llmUsage?.cachedTokens ?? 0,
+				tokenEstimated: llmUsage?.estimated ?? false,
+				inputChars: args.systemPrompt.length + args.userPrompt.length,
+				outputChars: result.length,
+				latencyMs,
+			})
+			if (saved) this.onUsageRecorded?.(saved.meetingId)
+			return result
+		} catch (err) {
+			const latencyMs = Math.round(performance.now() - t0)
+			const saved = args.vault.recordUsage({
+				meetingId: scopedMeetingId,
+				category: 'llm_plugin',
+				operation: `${args.pluginId}:${args.commandId}`,
+				provider: args.provider.id,
+				model: args.provider.modelName ?? args.provider.id,
+				status: 'error',
+				requestCount: llmUsage?.httpRequests ?? 1,
+				inputChars: args.systemPrompt.length + args.userPrompt.length,
+				latencyMs,
+			})
+			if (saved) this.onUsageRecorded?.(saved.meetingId)
+			throw err
+		}
+	}
+
 	private async executeNodePlugin(args: {
+		vault: WorkspaceVault
 		plugin: DiscoveredPlugin
 		commandId: string
 		scope: PluginScope
@@ -315,7 +381,12 @@ export class PluginHost {
 			}) => {
 				if (!args.perms.has('llm:invoke')) throw new Error('Missing llm:invoke permission')
 				const provider = req.fast && args.fastLlm ? args.fastLlm : args.llm
-				return provider.generateText({
+				return this.invokeTrackedPluginLlm({
+					vault: args.vault,
+					provider,
+					pluginId: args.plugin.manifest.id,
+					commandId: args.commandId,
+					meetingIds: args.meetingIds,
 					systemPrompt: req.systemPrompt,
 					userPrompt: req.userPrompt,
 					reasoningEffort: req.reasoningEffort ?? (req.fast ? 'low' : undefined),
@@ -338,6 +409,7 @@ export class PluginHost {
 	}
 
 	private async executeStdioPlugin(args: {
+		vault: WorkspaceVault
 		plugin: DiscoveredPlugin
 		runId: string
 		commandId: string
@@ -419,7 +491,12 @@ export class PluginHost {
 								if (!args.perms.has('llm:invoke')) {
 									throw new Error('Missing llm:invoke permission')
 								}
-								result = await args.llm.generateText({
+								result = await this.invokeTrackedPluginLlm({
+									vault: args.vault,
+									provider: args.llm,
+									pluginId: args.plugin.manifest.id,
+									commandId: args.commandId,
+									meetingIds: args.meetingIds,
 									systemPrompt: String(params.systemPrompt ?? ''),
 									userPrompt: String(params.userPrompt ?? ''),
 								})
