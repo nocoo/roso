@@ -2209,7 +2209,12 @@ function NotesRail({
 						</>
 					) : (
 						annotations.map((item) => (
-							<LayerCard key={item.id} padding="sm" className="space-y-basalt-space-xs">
+							<LayerCard
+								key={item.id}
+								padding="sm"
+								className="shrink-0 space-y-basalt-space-xs"
+								data-testid="annotation-card"
+							>
 								<div className="flex items-center justify-between gap-basalt-space-sm">
 									<Badge
 										tone={
@@ -2232,9 +2237,9 @@ function NotesRail({
 								) : null}
 								<Text>{item.note}</Text>
 								{item.result ? (
-									<div className="flex items-center gap-basalt-space-md pt-0.5 font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
-										<CornerDownRight className="size-basalt-icon-sm shrink-0" />
-										<span className="break-all">{item.result}</span>
+									<div className="flex items-start gap-basalt-space-md pt-0.5 font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
+										<CornerDownRight className="mt-0.5 size-basalt-icon-sm shrink-0" />
+										<span className="min-w-0 break-words">{item.result}</span>
 									</div>
 								) : null}
 							</LayerCard>
@@ -2353,7 +2358,7 @@ function CopilotRail({
 								key={message.id}
 								padding="sm"
 								outlined={message.role === 'user'}
-								className="space-y-basalt-space-sm"
+								className="shrink-0 space-y-basalt-space-sm"
 							>
 								{message.role === 'ai' ? (
 									<MarkdownContent content={message.text} />

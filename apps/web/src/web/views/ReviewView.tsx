@@ -1175,7 +1175,7 @@ export function ReviewView({
 											key={msg.id}
 											padding="sm"
 											outlined={msg.role === 'user'}
-											className="space-y-basalt-space-sm"
+											className="shrink-0 space-y-basalt-space-sm"
 										>
 											{msg.role === 'ai' ? (
 												<MarkdownContent content={msg.text} />
@@ -1253,7 +1253,7 @@ export function ReviewView({
 						</LayerCard>
 					) : (
 						<>
-							<LayerCard>
+							<LayerCard className="shrink-0">
 								<LayerCard.Header>
 									<div className="min-w-0 flex-1 space-y-basalt-space-xs">
 										<LayerCard.Title>{t('回听', 'Playback')}</LayerCard.Title>
@@ -1367,7 +1367,7 @@ export function ReviewView({
 								</LayerCard.Body>
 							</LayerCard>
 
-							<LayerCard>
+							<LayerCard className="shrink-0">
 								<LayerCard.Header>
 									<LayerCard.Title>{t('系列与标签', 'Series & Tags')}</LayerCard.Title>
 								</LayerCard.Header>
@@ -1406,7 +1406,7 @@ export function ReviewView({
 							</LayerCard>
 
 							{analytics && analytics.emotionHighlights.length > 0 ? (
-								<LayerCard>
+								<LayerCard className="shrink-0">
 									<LayerCard.Header>
 										<LayerCard.Title>
 											{t('高光语气与情绪时刻', 'Vocal & Emotion Highlights')}
@@ -1438,7 +1438,7 @@ export function ReviewView({
 							) : null}
 
 							{noteSuggestions.map((sug, idx) => (
-								<LayerCard key={`${sug.targetId}-${String(idx)}`}>
+								<LayerCard key={`${sug.targetId}-${String(idx)}`} className="shrink-0">
 									<LayerCard.Header>
 										<div className="min-w-0 space-y-basalt-space-xs">
 											<LayerCard.Title>{sug.title}</LayerCard.Title>

@@ -182,12 +182,18 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await page.getByRole('button', { name: '加入时间线' }).last().click()
 		await expect(page.getByText('已交给 AI 写入时间线')).toBeVisible()
 
-		// 4. Collapse and re-expand Annotations / Copilot panel
+		// 4. Collapse and re-expand Annotations / Copilot panel, and verify annotation cards never clip vertically
 		await page.getByRole('button', { name: '收起批注面板' }).click()
 		await expect(page.getByRole('button', { name: '展开批注面板' })).toBeVisible()
 		await expect(page.getByRole('radio', { name: 'Copilot' })).toBeHidden()
 		await page.getByRole('button', { name: '展开批注面板' }).click()
 		await expect(page.getByRole('radio', { name: 'Copilot' })).toBeVisible()
+		await page.getByRole('radio', { name: /^批注/ }).click()
+		await expect(page.getByTestId('annotation-card')).toHaveCount(3, { timeout: 10_000 })
+		const clippedCardCount = await page.getByTestId('annotation-card').evaluateAll((cards) => {
+			return cards.filter((card) => card.scrollHeight > card.clientHeight + 1).length
+		})
+		expect(clippedCardCount).toBe(0)
 
 		// Verify full-width fixed-height live caption broadcast bar sits above the 3-column grid
 		const stageBox = await page.locator('.roso-live-stage').boundingBox()
