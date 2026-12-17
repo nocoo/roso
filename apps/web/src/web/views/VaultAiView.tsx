@@ -1130,64 +1130,70 @@ export function VaultAiView({
 
 					{/* Integrated Bottom Composer Dock — native LayerCard.Footer */}
 					<LayerCard.Footer className="flex-col flex-nowrap items-stretch justify-start gap-basalt-space-lg py-basalt-card-sm">
-						<div className="flex items-end gap-basalt-card-sm">
-							<Textarea
-								rows={2}
-								value={questionDraft}
-								onChange={(e) => setQuestionDraft(e.target.value)}
-								onKeyDown={(e) => {
-									if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-										e.preventDefault()
-										void submitQuestion(questionDraft)
-									}
-								}}
-								data-testid="vault-ai-composer"
-								aria-label={t('向知识库 AI 提问', 'Ask Vault AI')}
-								placeholder={
-									draftMode === 'compare'
-										? t(
-												'输入想跨会议对比的主题、方案或指标…（Enter 发送，Shift+Enter 换行）',
-												'Ask to compare proposals, decisions, or metrics across meetings… (Enter to send)',
-											)
-										: draftMode === 'actions'
-											? t(
-													'输入想追踪的负责人、项目待办或决议核查…（Enter 发送）',
-													'Ask to audit open actions, owners, or binding decisions… (Enter to send)',
-												)
-											: draftMode === 'timeline'
-												? t(
-														'输入想追溯演进脉络的议题、项目或风险…（Enter 发送）',
-														'Ask to trace how a topic, project, or risk evolved over time… (Enter to send)',
-													)
-												: t(
-														'向跨会议知识库提问，支持多轮追问与原话查证…（Enter 发送，Shift+Enter 换行）',
-														'Ask anything across your meeting vault… (Enter to send, Shift+Enter for newline)',
-													)
+						<Textarea
+							rows={2}
+							autoResize
+							maxRows={5}
+							value={questionDraft}
+							onChange={(e) => setQuestionDraft(e.target.value)}
+							onKeyDown={(e) => {
+								if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+									e.preventDefault()
+									void submitQuestion(questionDraft)
 								}
-								disabled={sending || meetings.length === 0}
-								className="min-h-[3.25rem] flex-1 resize-none"
-							/>
+							}}
+							data-testid="vault-ai-composer"
+							aria-label={t('向知识库 AI 提问', 'Ask Vault AI')}
+							placeholder={
+								draftMode === 'compare'
+									? t(
+											'输入想跨会议对比的主题、方案或指标…（Enter 发送，Shift+Enter 换行）',
+											'Ask to compare proposals, decisions, or metrics across meetings… (Enter to send)',
+										)
+									: draftMode === 'actions'
+										? t(
+												'输入想追踪的负责人、项目待办或决议核查…（Enter 发送）',
+												'Ask to audit open actions, owners, or binding decisions… (Enter to send)',
+											)
+										: draftMode === 'timeline'
+											? t(
+													'输入想追溯演进脉络的议题、项目或风险…（Enter 发送）',
+													'Ask to trace how a topic, project, or risk evolved over time… (Enter to send)',
+												)
+											: t(
+													'向跨会议知识库提问，支持多轮追问与原话查证…（Enter 发送，Shift+Enter 换行）',
+													'Ask anything across your meeting vault… (Enter to send, Shift+Enter for newline)',
+												)
+							}
+							disabled={sending || meetings.length === 0}
+							className="min-h-[3.25rem] w-full resize-none"
+						/>
+						<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
+							<div className="flex flex-wrap items-center gap-basalt-space-md text-basalt-xs text-basalt-muted-foreground">
+								<span>
+									{t(
+										`范围：${scopeSummary}（${scopedMeetings.length} 场）`,
+										`Scope: ${scopeSummary} (${scopedMeetings.length} meetings)`,
+									)}
+								</span>
+								<span aria-hidden="true" className="hidden sm:inline">
+									·
+								</span>
+								<span className="hidden sm:inline">
+									{t('Enter 发送 · Shift+Enter 换行', 'Enter to send · Shift+Enter newline')}
+								</span>
+							</div>
 							<Button
+								size="sm"
 								icon={<Send />}
 								loading={sending}
 								disabled={sending || !questionDraft.trim() || meetings.length === 0}
 								data-testid="vault-ai-send-btn"
-								className="shrink-0 whitespace-nowrap"
+								className="h-8 shrink-0 whitespace-nowrap"
 								onClick={() => void submitQuestion(questionDraft)}
 							>
 								{t('发送', 'Send')}
 							</Button>
-						</div>
-						<div className="flex flex-wrap items-center justify-between gap-basalt-space-sm text-basalt-xs text-basalt-muted-foreground">
-							<span>
-								{t(
-									`范围：${scopeSummary}（${scopedMeetings.length} 场）`,
-									`Scope: ${scopeSummary} (${scopedMeetings.length} meetings)`,
-								)}
-							</span>
-							<span>
-								{t('Enter 发送 · Shift+Enter 换行 · 历史自动保存', 'Enter to send · Auto-saved')}
-							</span>
 						</div>
 					</LayerCard.Footer>
 				</LayerCard>
