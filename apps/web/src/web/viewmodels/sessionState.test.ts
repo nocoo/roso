@@ -14,9 +14,11 @@ import {
 	formatDurationClock,
 	formatNotesAsMarkdown,
 	formatParalinguisticBadge,
+	formatScheduledWindow,
 	hydrateMeetingDetail,
 	mergeTelemetryEntries,
 	parseTimelineNodeStartMs,
+	partitionUpcomingMeetings,
 	reduceLiveWsEvent,
 	sceneAccentColor,
 	summarizeMeetingReview,
@@ -2032,5 +2034,53 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(nextState.vaultAiThreads.length, 0)
 		assert.equal(nextState.activeVaultAiThread, null)
 		assert.equal(nextState.activeVaultAiThreadId, null)
+	})
+
+	it('partitions upcoming pre meetings sorted by schedule and formats scheduled windows', () => {
+		const base = makeSampleDetail('m-done')
+		const done: MeetingDetail = { ...base, status: 'completed', createdAt: '2026-12-18T08:00:00Z' }
+		const preLate: MeetingDetail = {
+			...base,
+			id: 'm-pre-2',
+			status: 'pre',
+			scheduledStartAt: '2026-12-18T11:00:00Z',
+			createdAt: '2026-12-18T06:00:00Z',
+		}
+		const preEarly: MeetingDetail = {
+			...base,
+			id: 'm-pre-1',
+			status: 'pre',
+			scheduledStartAt: '2026-12-18T09:00:00Z',
+			createdAt: '2026-12-18T07:00:00Z',
+		}
+		const preUnscheduled: MeetingDetail = {
+			...base,
+			id: 'm-pre-3',
+			status: 'pre',
+			createdAt: '2026-12-18T05:00:00Z',
+		}
+		const { upcoming, history } = partitionUpcomingMeetings([
+			done,
+			preLate,
+			preUnscheduled,
+			preEarly,
+		])
+		assert.deepEqual(
+			upcoming.map((m) => m.id),
+			['m-pre-1', 'm-pre-2', 'm-pre-3'],
+		)
+		assert.deepEqual(
+			history.map((m) => m.id),
+			['m-done'],
+		)
+
+		assert.equal(formatScheduledWindow(undefined), '')
+		assert.equal(formatScheduledWindow('invalid'), '')
+		assert.match(formatScheduledWindow('2026-12-18T09:30:00Z'), /^\d{2}:\d{2}$/)
+		assert.match(formatScheduledWindow('2026-12-18T09:30:00Z', 'bad'), /^\d{2}:\d{2}$/)
+		assert.match(
+			formatScheduledWindow('2026-12-18T09:30:00Z', '2026-12-18T10:15:00Z'),
+			/^\d{2}:\d{2}–\d{2}:\d{2}$/,
+		)
 	})
 })

@@ -94,6 +94,8 @@ import {
 	filterMeetingsForView,
 	formatCompactDuration,
 	formatDurationClock,
+	formatScheduledWindow,
+	partitionUpcomingMeetings,
 	sceneAccentColor,
 	summarizeVaultMetrics,
 } from '../viewmodels/sessionState.ts'
@@ -248,9 +250,11 @@ export function MeetingsView({
 		[meetings, series.length],
 	)
 
+	const { upcoming, history } = useMemo(() => partitionUpcomingMeetings(visible), [visible])
+
 	const days = useMemo(
-		() => [...new Set(visible.map((m) => formatDayGroup(m.createdAt, locale)))],
-		[visible, locale],
+		() => [...new Set(history.map((m) => formatDayGroup(m.createdAt, locale)))],
+		[history, locale],
 	)
 
 	const active = visible.find((m) => m.id === activeMeetingId) ?? visible[0]
@@ -574,10 +578,108 @@ export function MeetingsView({
 				<div className="roso-split-grid" data-split="meetings">
 					<LayerCard className="roso-split-pane roso-split-pane-list">
 						<LayerCard.Body className="roso-split-scroll space-y-basalt-layout">
+							{upcoming.length > 0 ? (
+								<SectionRule title={t('待开会议 · Up Next', 'Up Next')}>
+									<div className="flex flex-col gap-0.5" data-testid="up-next-list">
+										{upcoming.map((meeting) => {
+											const isCurrent = meeting.id === active?.id
+											const isChecked = selected.includes(meeting.id)
+											const firstTagColor = meeting.tagIds
+												.map((tid) => tagById.get(tid)?.color)
+												.find(Boolean)
+											const rowAccent = firstTagColor ?? sceneAccentColor(meeting.scene)
+											const schedLabel =
+												formatScheduledWindow(meeting.scheduledStartAt, meeting.scheduledEndAt) ||
+												formatClockHm(meeting.createdAt)
+											const attendeeCount = meeting.attendees?.length ?? 0
+											return (
+												<div
+													key={meeting.id}
+													data-accent={rowAccent}
+													className={`roso-meeting-row ${isCurrent && !selectMode ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
+												>
+													{selectMode ? (
+														<div className="flex shrink-0 items-center pt-0.5">
+															<Checkbox
+																aria-label={t(`选择 ${meeting.title}`, `Select ${meeting.title}`)}
+																checked={isChecked}
+																onCheckedChange={() => toggleSelect(meeting.id)}
+															/>
+														</div>
+													) : null}
+													<button
+														type="button"
+														className="roso-meeting-trigger basalt-focus"
+														aria-current={isCurrent && !selectMode ? 'true' : undefined}
+														onClick={() => {
+															if (selectMode) {
+																toggleSelect(meeting.id)
+															} else {
+																void onSelectMeeting(meeting.id)
+															}
+														}}
+													>
+														<span className="roso-meeting-time shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
+															{schedLabel}
+														</span>
+														<span className="roso-meeting-body">
+															<span className="roso-meeting-top">
+																<span className="roso-meeting-title" title={meeting.title}>
+																	{highlight(meeting.title, searchQuery)}
+																</span>
+																<span className="roso-meeting-aside">
+																	{attendeeCount > 0 ? (
+																		<Badge tone="info" className="shrink-0 whitespace-nowrap">
+																			{t(`${attendeeCount} 人`, `${attendeeCount}`)}
+																		</Badge>
+																	) : null}
+																</span>
+															</span>
+															{meeting.seriesName || meeting.agenda ? (
+																<span className="roso-meeting-subrow">
+																	{meeting.seriesName ? (
+																		<Badge tone="neutral">{meeting.seriesName}</Badge>
+																	) : null}
+																	{meeting.agenda ? (
+																		<span className="roso-meeting-snippet">{meeting.agenda}</span>
+																	) : null}
+																</span>
+															) : null}
+														</span>
+													</button>
+													{!selectMode ? (
+														<div className="flex shrink-0 items-center pl-basalt-space-sm">
+															<Button
+																size="sm"
+																variant="outline"
+																icon={<Radio />}
+																className="shrink-0 whitespace-nowrap"
+																disabled={busyAction || !sttConfigured}
+																onClick={() =>
+																	void onResumeMeeting(meeting.id).catch((err) =>
+																		toast.danger(
+																			err instanceof Error
+																				? err.message
+																				: t('开始录制失败', 'Failed to start recording'),
+																		),
+																	)
+																}
+															>
+																{t('开始录制', 'Start')}
+															</Button>
+														</div>
+													) : null}
+												</div>
+											)
+										})}
+									</div>
+								</SectionRule>
+							) : null}
+
 							{days.map((day) => (
 								<SectionRule key={day} title={day}>
 									<div className="flex flex-col gap-0.5">
-										{visible
+										{history
 											.filter((m) => formatDayGroup(m.createdAt, locale) === day)
 											.map((meeting) => {
 												const isCurrent = meeting.id === active?.id
@@ -883,6 +985,24 @@ export function MeetingsView({
 											</span>
 										</div>
 									</DescriptionList.Item>
+									{active.scheduledStartAt ? (
+										<DescriptionList.Item term={t('排期时间', 'Scheduled')}>
+											<div className="inline-flex items-center gap-basalt-space-md font-basalt-mono text-basalt-sm text-basalt-foreground tabular-nums">
+												<Clock className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
+												<span>
+													{formatScheduledWindow(active.scheduledStartAt, active.scheduledEndAt) ||
+														formatClockHm(active.scheduledStartAt)}
+												</span>
+											</div>
+										</DescriptionList.Item>
+									) : null}
+									{active.attendees && active.attendees.length > 0 ? (
+										<DescriptionList.Item term={t('参会人', 'Attendees')}>
+											<span className="text-basalt-sm text-basalt-foreground">
+												{active.attendees.map((a) => a.name).join('、')}
+											</span>
+										</DescriptionList.Item>
+									) : null}
 								</DescriptionList>
 							</LayerCard.Well>
 
@@ -971,6 +1091,25 @@ export function MeetingsView({
 										}}
 									>
 										{t('回到现场', 'Return to Live')}
+									</Button>
+								) : active.status === 'pre' ? (
+									<Button
+										icon={<Radio />}
+										className="shrink-0 whitespace-nowrap"
+										disabled={busyAction || !sttConfigured}
+										onClick={() =>
+											void onResumeMeeting(active.id).then(
+												() => notify(t('已开始录制会议', 'Started recording')),
+												(err) =>
+													toast.danger(
+														err instanceof Error
+															? err.message
+															: t('开始录制失败', 'Failed to start recording'),
+													),
+											)
+										}
+									>
+										{t('开始录制', 'Start Recording')}
 									</Button>
 								) : (
 									<>

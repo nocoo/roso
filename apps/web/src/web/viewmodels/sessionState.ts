@@ -153,10 +153,46 @@ export function filterMeetingsForView(
 		if (options?.syncFilter === 'synced' && m.syncStatus !== 'synced') return false
 		if (options?.syncFilter === 'unsynced' && m.syncStatus === 'synced') return false
 		if (!q) return true
+		const attendeeNames = (m.attendees ?? []).map((a) => `${a.name} ${a.role ?? ''}`).join(' ')
 		const hay =
-			`${m.title} ${m.scene} ${m.description} ${m.seriesName ?? ''} ${m.sourceDeviceName ?? ''} ${m.snippet} ${m.overview} ${m.decisions.join(' ')}`.toLowerCase()
+			`${m.title} ${m.scene} ${m.description} ${m.agenda} ${attendeeNames} ${m.seriesName ?? ''} ${m.sourceDeviceName ?? ''} ${m.snippet} ${m.overview} ${m.decisions.join(' ')}`.toLowerCase()
 		return hay.includes(q)
 	})
+}
+
+export function partitionUpcomingMeetings(meetings: readonly MeetingSummary[]): {
+	upcoming: MeetingSummary[]
+	history: MeetingSummary[]
+} {
+	const upcoming: MeetingSummary[] = []
+	const history: MeetingSummary[] = []
+	for (const m of meetings) {
+		if (m.status === 'pre') {
+			upcoming.push(m)
+		} else {
+			history.push(m)
+		}
+	}
+	upcoming.sort((a, b) => {
+		const aKey = a.scheduledStartAt ?? '\uffff'
+		const bKey = b.scheduledStartAt ?? '\uffff'
+		if (aKey !== bKey) return aKey.localeCompare(bKey)
+		if (a.createdAt !== b.createdAt) return a.createdAt.localeCompare(b.createdAt)
+		return a.id.localeCompare(b.id)
+	})
+	return { upcoming, history }
+}
+
+export function formatScheduledWindow(startIso?: string, endIso?: string): string {
+	if (!startIso) return ''
+	const start = new Date(startIso)
+	if (Number.isNaN(start.getTime())) return ''
+	const fmt = (d: Date) =>
+		`${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+	if (!endIso) return fmt(start)
+	const end = new Date(endIso)
+	if (Number.isNaN(end.getTime())) return fmt(start)
+	return `${fmt(start)}–${fmt(end)}`
 }
 
 export function hydrateMeetingDetail(
