@@ -1740,6 +1740,38 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 					true,
 				)
 			}
+
+			// Unclosed fence in agenda is rejected cleanly before saving so external sections cannot be swallowed (#6)
+			const guardedMtg = vault.upsertMeetingByExternalKey({
+				externalKey: 'cal:fence-guard',
+				title: 'Fence Guarded',
+			})
+			vault.updateMeetingOpenMeta(guardedMtg.meeting.id, {
+				context: { mode: 'upsert_section', sectionId: 'sec-keep', content: 'Must survive' },
+			})
+			assert.throws(
+				() =>
+					vault.updateMeetingOpenMeta(guardedMtg.meeting.id, {
+						agenda: '```ts\nconst unclosed = true',
+					}),
+				OpenPlatformValidationError,
+			)
+			assert.match(
+				vault.readMeetingMarkdown(guardedMtg.meeting.id, 'context.md')?.content ?? '',
+				/Must survive/,
+			)
+			assert.throws(
+				() =>
+					vault.applyRemoteMeetingBundle(
+						{
+							...exported,
+							externalContextSections: null as unknown as [],
+						},
+						6,
+						'sha-null-sections',
+					),
+				OpenPlatformValidationError,
+			)
 		} finally {
 			vault.close()
 		}

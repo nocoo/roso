@@ -1231,6 +1231,40 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			assert.equal(conflictStatus.phase, 'error')
 			assert.match(conflictStatus.lastError ?? '', /exceeds 65536 bytes/)
 			assert.ok(vaultB.getMeetingSummary(calMtgA.meeting.id)?.metadata?.bigB)
+
+			// Local delete during pull downloadBundle must not be resurrected by stale pull response (#7)
+			const delRaceMtg = vaultA.createMeeting({ title: 'Delete Race Meeting' })
+			await engineA.syncNow()
+			vaultB.deleteMeeting(calMtgA.meeting.id)
+			await engineB.syncNow()
+			assert.ok(vaultB.getMeeting(delRaceMtg.id))
+
+			vaultA.updateMeetingOpenMeta(delRaceMtg.id, { agenda: 'Updated before B deletes' })
+			await engineA.syncNow()
+
+			let deletedMidDownload = false
+			const raceEngineB = new CloudSyncEngine({
+				settings: settingsB,
+				getVault: () => vaultB,
+				broadcast: () => {},
+				fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+					const u =
+						typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+					const res = await cloud.fetchImpl(input, init)
+					if (!deletedMidDownload && u.includes(`/v1/bundles/${delRaceMtg.id}`)) {
+						deletedMidDownload = true
+						vaultB.deleteMeeting(delRaceMtg.id)
+					}
+					return res
+				}) as typeof fetch,
+				autoStart: false,
+			})
+			await loginMachine(raceEngineB, cloud)
+			await raceEngineB.syncNow()
+			raceEngineB.close()
+			assert.equal(deletedMidDownload, true)
+			assert.equal(vaultB.getMeeting(delRaceMtg.id), null)
+			assert.ok(vaultB.getSyncEntity('meeting', delRaceMtg.id)?.deletedAt)
 		} finally {
 			engineA.close()
 			engineB.close()

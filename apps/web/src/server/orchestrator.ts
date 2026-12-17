@@ -1576,9 +1576,13 @@ export class MeetingOrchestrator {
 	buildMeetingHotwords(detail?: Pick<MeetingSummary, 'attendees'> | null): string[] {
 		const glossary = this.vault.getGlossary()
 		if (!detail?.attendees?.length) return glossary
-		const merged = new Set<string>(glossary)
+		const merged = new Set<string>()
 		for (const att of detail.attendees) {
 			const clean = att.name.trim()
+			if (clean) merged.add(clean)
+		}
+		for (const term of glossary) {
+			const clean = term.trim()
 			if (clean) merged.add(clean)
 		}
 		return [...merged]
@@ -4490,7 +4494,46 @@ export class MeetingOrchestrator {
 
 			const latencyMs = Math.round(performance.now() - t0)
 			const parsed = extractJsonObject(raw)
-			if (!parsed) {
+			const parsedOverview =
+				parsed && typeof parsed.overview === 'string' ? parsed.overview.trim() : ''
+			const parsedDecisions =
+				parsed && Array.isArray(parsed.decisions)
+					? parsed.decisions.map((d) => String(d).trim()).filter(Boolean)
+					: []
+			const parsedActions: Array<{ id?: string; text: string; owner?: string; done: boolean }> =
+				parsed && Array.isArray(parsed.actions)
+					? parsed.actions
+							.filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+							.map((a) => ({
+								...(typeof a.id === 'string' && a.id.trim() ? { id: a.id.trim() } : {}),
+								text: String(a.text ?? '').trim(),
+								owner: typeof a.owner === 'string' ? a.owner : undefined,
+								done: Boolean(a.done),
+							}))
+							.filter((a) => Boolean(a.text))
+					: []
+			const parsedRisks =
+				parsed && Array.isArray(parsed.risks)
+					? parsed.risks.map((r) => String(r).trim()).filter(Boolean)
+					: []
+			const parsedChapters: MeetingChapter[] =
+				parsed && Array.isArray(parsed.chapters)
+					? parsed.chapters
+							.filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+							.map((c, idx) => ({
+								at: typeof c.at === 'number' ? Math.max(0, Math.round(c.at)) : idx * 60,
+								label: String(c.label ?? '').trim(),
+							}))
+							.filter((c) => Boolean(c.label))
+					: []
+			const hasValidModelContent =
+				Boolean(parsed) &&
+				(parsedOverview.length > 0 ||
+					parsedDecisions.length > 0 ||
+					parsedActions.length > 0 ||
+					parsedRisks.length > 0 ||
+					parsedChapters.length > 0)
+			if (!parsed || !hasValidModelContent) {
 				this.emitTelemetry({
 					id: telemetryId,
 					kind: 'notes',
@@ -4563,53 +4606,23 @@ export class MeetingOrchestrator {
 				}
 			}
 
-			const rawActions: Array<{ id?: string; text: string; owner?: string; done: boolean }> =
-				Array.isArray(parsed.actions)
-					? parsed.actions
-							.filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
-							.map((a) => ({
-								...(typeof a.id === 'string' && a.id.trim() ? { id: a.id.trim() } : {}),
-								text: String(a.text ?? '').trim(),
-								owner: typeof a.owner === 'string' ? a.owner : undefined,
-								done: Boolean(a.done),
-							}))
-							.filter((a) => Boolean(a.text))
-					: fallback.actions
-
 			const actions = this.reconcileSynthesizedActions(
-				rawActions.length > 0 ? rawActions : fallback.actions,
+				parsedActions.length > 0 ? parsedActions : fallback.actions,
 				detail.notes.actions,
 				detail.workspace.executiveSummary.actions,
 				Boolean(detail.rosoProgress?.notesStale),
 			)
-
-			const chapters: MeetingChapter[] = Array.isArray(parsed.chapters)
-				? parsed.chapters
-						.filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
-						.map((c, idx) => ({
-							at: typeof c.at === 'number' ? Math.max(0, Math.round(c.at)) : idx * 60,
-							label: String(c.label ?? '').trim(),
-						}))
-						.filter((c) => Boolean(c.label))
-				: fallback.chapters
 
 			return {
 				suggestedTitle,
 				suggestedTagIds,
 				synthesized: true,
 				notes: {
-					overview:
-						typeof parsed.overview === 'string' && parsed.overview.trim()
-							? parsed.overview.trim()
-							: fallback.overview,
-					decisions: Array.isArray(parsed.decisions)
-						? parsed.decisions.map((d) => String(d).trim()).filter(Boolean)
-						: fallback.decisions,
+					overview: parsedOverview || fallback.overview,
+					decisions: parsedDecisions.length > 0 ? parsedDecisions : fallback.decisions,
 					actions,
-					risks: Array.isArray(parsed.risks)
-						? parsed.risks.map((r) => String(r).trim()).filter(Boolean)
-						: fallback.risks,
-					chapters: chapters.length > 0 ? chapters : fallback.chapters,
+					risks: parsedRisks.length > 0 ? parsedRisks : fallback.risks,
+					chapters: parsedChapters.length > 0 ? parsedChapters : fallback.chapters,
 				},
 			}
 		} catch (err) {

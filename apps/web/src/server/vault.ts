@@ -7,6 +7,7 @@ import {
 	type ContextUpdateInput,
 	canonicalJsonEqual,
 	extractExternalSectionsPlainText,
+	hasUnclosedCodeFence,
 	MAX_GLOSSARY_ADD_BATCH,
 	MAX_MCP_RESOURCE_BYTES,
 	MAX_METADATA_BYTES,
@@ -977,6 +978,17 @@ export class WorkspaceVault {
 		const tagIds = this.normalizeTagIds(input.tagIds)
 		const tagNameMap = new Map(this.listTags().map((t) => [t.id, t.name]))
 
+		const preRenderedContextMd = this.renderSafeContextMarkdown({
+			title,
+			scene,
+			agenda,
+			description,
+			parentTitle: parentRow?.title,
+			seriesName: seriesRow?.name,
+			tagNames: tagIds.map((tid) => tagNameMap.get(tid)).filter((v): v is string => Boolean(v)),
+			annotations: [],
+		})
+
 		mkdirSync(join(dir, 'audio'), { recursive: true })
 		mkdirSync(join(dir, 'artifacts'), { recursive: true })
 
@@ -1040,20 +1052,7 @@ export class WorkspaceVault {
 		}
 
 		writeFileSync(join(dir, 'meta.json'), `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
-		writeFileSync(
-			join(dir, 'context.md'),
-			serializeContextToMarkdown({
-				title,
-				scene,
-				agenda,
-				description: summary.description,
-				parentTitle: parentRow?.title,
-				seriesName: seriesRow?.name,
-				tagNames: tagIds.map((tid) => tagNameMap.get(tid)).filter((v): v is string => Boolean(v)),
-				annotations: [],
-			}),
-			'utf8',
-		)
+		writeFileSync(join(dir, 'context.md'), preRenderedContextMd, 'utf8')
 		writeFileSync(join(dir, 'transcript.md'), serializeTranscriptToMarkdown(title, []), 'utf8')
 		writeFileSync(join(dir, 'workspace.md'), serializeWorkspaceToMarkdown(workspace), 'utf8')
 		writeFileSync(join(dir, 'notes.md'), serializeNotesToMarkdown(title, notes), 'utf8')
@@ -2034,6 +2033,48 @@ export class WorkspaceVault {
 		return this.mapSummaryRow(row, tagMap.get(id) ?? [])
 	}
 
+	private renderSafeContextMarkdown(
+		options: Parameters<typeof serializeContextToMarkdown>[0],
+		expectedSections?: readonly ExternalContextSection[],
+		preserveCorruptedTail = false,
+	): string {
+		const rendered = serializeContextToMarkdown(options)
+		if (preserveCorruptedTail) {
+			const upperOnly = serializeContextToMarkdown({ ...options, externalTail: undefined })
+			if (
+				hasUnclosedCodeFence(upperOnly) ||
+				parseExternalContextSections(upperOnly).status !== 'empty'
+			) {
+				throw new OpenPlatformValidationError(
+					'INVALID_CONTEXT',
+					'Meeting metadata/agenda cannot contain unclosed fences or reserved markers',
+				)
+			}
+			return rendered
+		}
+		if (hasUnclosedCodeFence(rendered)) {
+			throw new OpenPlatformValidationError(
+				'UNCLOSED_CODE_FENCE',
+				'Context markdown cannot contain an unclosed Markdown code fence',
+			)
+		}
+		const reparsed = parseExternalContextSections(rendered)
+		if (expectedSections && expectedSections.length > 0) {
+			if (reparsed.status !== 'ok' || !canonicalJsonEqual(reparsed.sections, expectedSections)) {
+				throw new OpenPlatformValidationError(
+					'INVALID_CONTEXT',
+					'Meeting metadata/agenda would break external context sections in context.md',
+				)
+			}
+		} else if (reparsed.status !== 'empty') {
+			throw new OpenPlatformValidationError(
+				'INVALID_CONTEXT',
+				'Meeting metadata/agenda cannot contain reserved external context section markers',
+			)
+		}
+		return rendered
+	}
+
 	private writeMeetingMetaAndContext(
 		summary: MeetingSummary,
 		annotations: UserAnnotation[],
@@ -2046,10 +2087,13 @@ export class WorkspaceVault {
 		const externalTail =
 			externalTailOverride !== undefined ? externalTailOverride : (contextState?.rawTail ?? '')
 		const externalTailVerbatim = contextState?.status === 'corrupted'
-		writeFileSync(join(dir, 'meta.json'), `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
-		writeFileSync(
-			join(dir, 'context.md'),
-			serializeContextToMarkdown({
+		const expectedSections = externalTailVerbatim
+			? undefined
+			: externalTailOverride !== undefined
+				? parseExternalContextSections(externalTailOverride).sections
+				: contextState?.sections
+		const renderedContext = this.renderSafeContextMarkdown(
+			{
 				title: summary.title,
 				scene: summary.scene,
 				agenda: summary.agenda,
@@ -2066,9 +2110,12 @@ export class WorkspaceVault {
 							...(externalTailVerbatim ? { externalTailVerbatim: true } : {}),
 						}
 					: {}),
-			}),
-			'utf8',
+			},
+			expectedSections,
+			externalTailVerbatim,
 		)
+		writeFileSync(join(dir, 'meta.json'), `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
+		writeFileSync(join(dir, 'context.md'), renderedContext, 'utf8')
 		return summary
 	}
 
@@ -2317,18 +2364,57 @@ export class WorkspaceVault {
 				: (existing.attendees ?? [])
 		const metaMerge = shallowMergeMetadata(existing.metadata, input.metadata, MAX_METADATA_BYTES)
 
-		let nextSeriesId = existing.seriesId ?? null
+		let nextSeriesId: string | null = existing.seriesId ?? null
+		let nextSeriesName: string | undefined = existing.seriesName
+		let pendingSeriesCreateName: string | undefined
 		if (input.seriesId === null || input.seriesId === '') {
 			nextSeriesId = null
+			nextSeriesName = undefined
 		} else if (input.seriesId !== undefined) {
-			nextSeriesId =
-				(
-					this.db.prepare('SELECT id FROM meeting_series WHERE id = ?').get(input.seriesId) as
-						| { id: string }
-						| undefined
-				)?.id ?? null
+			const serRow = this.db
+				.prepare('SELECT id, name FROM meeting_series WHERE id = ?')
+				.get(input.seriesId) as { id: string; name: string } | undefined
+			nextSeriesId = serRow?.id ?? null
+			nextSeriesName = serRow?.name
 		} else if (input.seriesName?.trim()) {
-			nextSeriesId = this.createSeries(input.seriesName).id
+			const existingSer = this.db
+				.prepare('SELECT id, name FROM meeting_series WHERE LOWER(name) = LOWER(?)')
+				.get(input.seriesName.trim().slice(0, 60)) as { id: string; name: string } | undefined
+			if (existingSer) {
+				nextSeriesId = existingSer.id
+				nextSeriesName = existingSer.name
+			} else {
+				pendingSeriesCreateName = input.seriesName
+				nextSeriesName = input.seriesName.trim().slice(0, 60)
+			}
+		}
+
+		const tagNameMapPre = new Map(this.listTags().map((t) => [t.id, t.name]))
+		const currentCtxState = this.readExternalContextState(existing.dirName)
+		this.renderSafeContextMarkdown(
+			{
+				title: nextTitle,
+				scene: nextScene,
+				agenda: nextAgenda,
+				description: nextDescription,
+				parentTitle: existing.parentTitle,
+				seriesName: nextSeriesName,
+				tagNames: nextTagIds
+					.map((tid) => tagNameMapPre.get(tid))
+					.filter((v): v is string => Boolean(v)),
+				annotations: this.loadAnnotationsForMeeting(existing.id),
+				...(currentCtxState.rawTail
+					? {
+							externalTail: currentCtxState.rawTail,
+							...(currentCtxState.status === 'corrupted' ? { externalTailVerbatim: true } : {}),
+						}
+					: {}),
+			},
+			currentCtxState.status === 'corrupted' ? undefined : currentCtxState.sections,
+			currentCtxState.status === 'corrupted',
+		)
+		if (pendingSeriesCreateName) {
+			nextSeriesId = this.createSeries(pendingSeriesCreateName).id
 		}
 
 		const tagsChanged =
@@ -3893,9 +3979,10 @@ export class WorkspaceVault {
 		const localContextState = existingDirRow
 			? this.readExternalContextState(existingDirRow.dir_name)
 			: ({ status: 'empty', sections: [], rawTail: '' } as const)
-		const validatedRemoteSections = validateExternalContextSections(
-			bundle.externalContextSections ?? [],
-		)
+		const validatedRemoteSections =
+			bundle.externalContextSections === undefined
+				? []
+				: validateExternalContextSections(bundle.externalContextSections)
 		let externalTailOverride: string | undefined
 		if (localContextState.status === 'corrupted') {
 			throw new OpenPlatformConflictError(

@@ -444,7 +444,7 @@ export function extractExternalSectionsPlainText(
 	return lines
 }
 
-function hasUnclosedCodeFence(text: string): boolean {
+export function hasUnclosedCodeFence(text: string): boolean {
 	let activeFence: FenceState | null = null
 	for (const { line } of splitLinesWithOffsets(text)) {
 		const trimmed = line.trim()
@@ -647,7 +647,13 @@ export function validateExternalContextSections(raw: unknown): ExternalContextSe
 			)
 		}
 		const rec = entry as Record<string, unknown>
-		const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+		if (typeof rec.id !== 'string') {
+			throw new OpenPlatformValidationError(
+				'INVALID_SECTION_ID',
+				'externalContextSections[].id must be a string',
+			)
+		}
+		const id = rec.id.trim()
 		if (!SECTION_ID_RE.test(id)) {
 			throw new OpenPlatformValidationError(
 				'INVALID_SECTION_ID',
@@ -661,13 +667,35 @@ export function validateExternalContextSections(raw: unknown): ExternalContextSe
 			)
 		}
 		seen.add(id)
-		const rawContent = typeof rec.content === 'string' ? rec.content : ''
-		const rawTitle = rec.title !== undefined ? String(rec.title) : undefined
-		const { content, title } = validateSectionText(rawContent, rawTitle)
-		const updatedAt =
-			typeof rec.updatedAt === 'string' && rec.updatedAt.trim()
-				? normalizeUtcIso(rec.updatedAt, 'section.updatedAt')
-				: ''
+		if (typeof rec.content !== 'string') {
+			throw new OpenPlatformValidationError(
+				'INVALID_CONTEXT',
+				'externalContextSections[].content must be a string',
+			)
+		}
+		if (rec.title !== undefined && typeof rec.title !== 'string') {
+			throw new OpenPlatformValidationError(
+				'INVALID_CONTEXT',
+				'externalContextSections[].title must be a string',
+			)
+		}
+		if (rec.updatedAt !== undefined && typeof rec.updatedAt !== 'string') {
+			throw new OpenPlatformValidationError(
+				'INVALID_TIMESTAMP',
+				'externalContextSections[].updatedAt must be a string',
+			)
+		}
+		const { content, title } = validateSectionText(rec.content, rec.title)
+		let updatedAt = ''
+		if (typeof rec.updatedAt === 'string') {
+			if (!rec.updatedAt.trim()) {
+				throw new OpenPlatformValidationError(
+					'INVALID_TIMESTAMP',
+					'externalContextSections[].updatedAt cannot be empty',
+				)
+			}
+			updatedAt = normalizeUtcIso(rec.updatedAt, 'section.updatedAt')
+		}
 		validated.push({
 			id,
 			...(title ? { title } : {}),

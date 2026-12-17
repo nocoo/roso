@@ -3732,7 +3732,7 @@ describe('MeetingOrchestrator', () => {
 		const vault = new WorkspaceVault(dir)
 		const seenTranslatePrompts: string[] = []
 		const seenLiveTranslateGlossaries: string[][] = []
-		let llmMode: 'throw' | 'bad-json' | 'reconcile' | 'gated' = 'throw'
+		let llmMode: 'throw' | 'bad-json' | 'empty-json' | 'reconcile' | 'gated' = 'throw'
 		let releaseRegenGate!: () => void
 		let enterRegenGate!: () => void
 		const regenGateStarted = new Promise<void>((resolve) => {
@@ -3748,6 +3748,7 @@ describe('MeetingOrchestrator', () => {
 			async generateText() {
 				if (llmMode === 'throw') throw new Error('Simulated LLM outage')
 				if (llmMode === 'bad-json') return 'not valid json output'
+				if (llmMode === 'empty-json') return JSON.stringify({ overview: '', actions: [] })
 				if (llmMode === 'gated') {
 					enterRegenGate()
 					await regenGateWait
@@ -3827,6 +3828,11 @@ describe('MeetingOrchestrator', () => {
 			// Rejected while active live session exists
 			await assert.rejects(() => orch.regeneratePostMeetingNotes(mtg.id), OpenPlatformConflictError)
 
+			// Attendee hotwords appear ahead of a >40 term workspace glossary so translation never slices them off (#17)
+			vault.setGlossary(Array.from({ length: 45 }, (_, i) => `GlossaryTerm_${i}`))
+			const builtHotwords = orch.buildMeetingHotwords(vault.getMeetingSummary(mtg.id))
+			assert.ok(builtHotwords.slice(0, 40).includes('Alice Chen'))
+
 			// Text translation and live translation both receive attendee hotwords
 			vault.appendOrUpdateTurn(mtg.id, {
 				id: 't-tr-1',
@@ -3858,8 +3864,13 @@ describe('MeetingOrchestrator', () => {
 			assert.equal(secondOrch.getMeetingLifecycle(mtg.id)?.notesReady, false)
 			await secondOrch.closeAll()
 
-			// Regenerate returning invalid JSON still keeps notesStale=true & notesReady=false
+			// Regenerate returning invalid JSON or empty {} JSON still keeps notesStale=true & notesReady=false (#2)
 			llmMode = 'bad-json'
+			await orch.regeneratePostMeetingNotes(mtg.id)
+			assert.equal(vault.getRosoProgress(mtg.id)?.notesStale, true)
+			assert.equal(orch.getMeetingLifecycle(mtg.id)?.notesReady, false)
+
+			llmMode = 'empty-json'
 			await orch.regeneratePostMeetingNotes(mtg.id)
 			assert.equal(vault.getRosoProgress(mtg.id)?.notesStale, true)
 			assert.equal(orch.getMeetingLifecycle(mtg.id)?.notesReady, false)

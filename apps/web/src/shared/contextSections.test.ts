@@ -307,6 +307,28 @@ describe('contextSections & open-platform pure validators', () => {
 				]),
 			OpenPlatformConflictError,
 		)
+		// Non-string/null/object field coercion rejected strictly (#10)
+		assert.throws(() => validateExternalContextSections(null), OpenPlatformValidationError)
+		assert.throws(
+			() => validateExternalContextSections([{ id: 123, content: 'ok' }]),
+			OpenPlatformValidationError,
+		)
+		assert.throws(
+			() => validateExternalContextSections([{ id: 's1', content: { bad: true } }]),
+			OpenPlatformValidationError,
+		)
+		assert.throws(
+			() => validateExternalContextSections([{ id: 's1', content: 'ok', title: {} }]),
+			OpenPlatformValidationError,
+		)
+		assert.throws(
+			() => validateExternalContextSections([{ id: 's1', content: 'ok', updatedAt: 12345 }]),
+			OpenPlatformValidationError,
+		)
+		assert.throws(
+			() => validateExternalContextSections([{ id: 's1', content: 'ok', updatedAt: '   ' }]),
+			OpenPlatformValidationError,
+		)
 
 		// Unclosed fences are rejected while matching/nested fences pass
 		assert.throws(

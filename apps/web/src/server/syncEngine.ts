@@ -1006,6 +1006,9 @@ export class CloudSyncEngine {
 						if (latestSync && ev.version <= latestSync.cloudVersion) {
 							continue
 						}
+						if (latestSync?.dirty && latestSync.deletedAt) {
+							continue
+						}
 						let hydrated: ReturnType<typeof vault.applyRemoteMeetingBundle>
 						if (latestSync?.dirty && !latestSync.deletedAt) {
 							const localBundle = vault.exportMeetingBundle(ev.entityId)
