@@ -135,14 +135,17 @@ CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
    - 支持 **`POST /api/glossary/terms`**：入参 `{ terms: string[] }`（单次最多 100 条、每条 `trim()` 后非空且 `<= 120` 字符），在 Daemon 内以原子方式与现有 `glossary.md` 去重追加合并（已有词条永不删除/覆盖，输出按 Rosō 标准词表序列化），返回 `{ added: string[], terms: string[] }`，避免并发 `GET + PUT` 互相覆盖。
 
 3. **扩展 `GET /api/meetings` 与 `GET /api/meetings/:id`（生命周期就绪语义 + 增量游标 + 按需裁剪）**
-   - **生命周期就绪字段**：不增加持久化 `status` 枚举（维持 `'pre' | 'live' | 'paused' | 'completed'`），由 `Orchestrator` 内存状态与已持久化 `notes_json` 联合派生只读字段：
+   - **生命周期就绪字段**：不增加持久化 `status` 枚举或新增数据库列，由 `Orchestrator` 内存状态与既有 `meeting_documents.roso_progress_json`（复用 `RosoProgressState`，随 `SyncedMeetingBundle.rosoProgress` 同步）及 `notes_json` 联合派生只读字段：
      - `lifecycle`: `{ starting: boolean, finalizing: boolean, notesReady: boolean, editableForPreSync: boolean }`；
      - `starting = true`（`sessions.has(id) && status === 'pre'`）表示 STT 正在初始化，会前同步 Bot 应视为已进入录制准备窗口、`editableForPreSync = false`；
      - `finalizing = true`（`finalizing.has(id)`）表示刚结束录制，说话人校准、Workspace 整理或终版 `notes.md` 合成尚未完成；
-     - **`notesReady` 可执行判定条件**：仅当同时满足 `(1) status === 'completed'`、`(2) !sessions.has(id) && !finalizing.has(id)`、`(3) 当前进程内未处于定稿失败状态（finalize 未抛错未恢复）`、且 `(4) meeting_documents.notes_json 存在非空合成内容（overview.trim().length > 0 或 decisions/actions/risks/chapters 任一非空，排除建会时的全空初始占位）` 时为 `true`。据此约束：
-       - **定稿失败**：`endMeeting()` 合成阶段抛错并在 `finally` 清理 `finalizing` 后，因不满足条件 (3)/(4)，`notesReady` 保持 `false`；
-       - **进程重启恢复**：若进程在早封口后、合成落盘前异常重启，`finalizing` 清空但 `notes_json` 仍为空占位，因此 `notesReady` 仍为 `false`；
-       - **追加录音期间**：对已完成会议追加录音会使会议重新进入 `sessions` 且 `status` 回到 `'live'`，`notesReady` 立即变为 `false` 直至新一轮定稿成功并产生新的 `updatedAt`。
+     - **持久化 `notesStale` 状态流转**（在 `RosoProgressState` 扩展可选字段 `notesStale?: boolean`，未设置或旧数据默认 `false`）：
+       - **写入**：仅当录制实际进入 `status = 'live'` 时（含对既有 `completed` 会议追加录音）在同一状态转换中写入 `roso_progress_json.notesStale = true`（保留既有旧版 `notes_json` 可读不清空；若开录 STT 初始化失败回滚，则不污染原有已完成会议）；`endMeeting()` 早封口将 `status` 置为 `completed` 时保持 `notesStale = true`；若定稿失败或 Daemon 重启，`notesStale = true` 持续保留；
+       - **清除**：仅当新一轮终版纪要（`saveNotes()`）或手动重新生成纪要成功落盘时，在同一持久事务内清除 `notesStale = false`。
+     - **`notesReady` 可执行判定条件**：仅当同时满足 `(1) status === 'completed'`、`(2) !sessions.has(id) && !finalizing.has(id)`、`(3) !rosoProgress?.notesStale`、且 `(4) meeting_documents.notes_json` 存在非空合成内容（`overview.trim().length > 0` 或 `decisions`/`actions`/`risks`/`chapters` 任一非空，排除建会时的全空初始占位）时为 `true`。据此约束：
+       - **定稿失败**：`endMeeting()` 合成阶段抛错并在 `finally` 清理 `finalizing` 后，因 `notesStale` 仍为 `true`（即使在失败后重启），`notesReady` 恒为 `false`；
+       - **早封口崩溃重启**：若进程在 `endMeeting()` 提前写入 `completed` 后、新纪要落盘前崩溃重启，`finalizing` 清空但持久化的 `notesStale = true` 仍在，`notesReady` 仍为 `false`；
+       - **追加录音与重启**：对已完成会议追加录音后，`notesStale = true` 与 `status = 'live'` 立即使 `notesReady = false`；即便停止后早封口未完成合成即发生崩溃重启，旧 `notes_json` 虽非空，仍因持久化 `notesStale = true` 被可靠判定为 `notesReady = false`，直至新一轮 `saveNotes()` 成功清除标记。
      - **会后归档 Bot 必须同时满足 `status === 'completed' && !lifecycle.finalizing && lifecycle.notesReady` 才可执行归档**。
    - **`GET /api/meetings` 过滤与稳定游标**：在既有参数外增补 `updatedSince`、`cursor`、`scheduledFrom`、`scheduledTo`、`externalKey`。
      - 启用 `updatedSince` 增量轮询时，采用 `(updated_at ASC, id ASC)` 稳定排序与 `(updatedAt, id)` 严格大于边界的复合游标（`nextCursor`），确保同毫秒内的多条变更不漏不重；Phase 1 不必为此再增第三个数据库索引。
