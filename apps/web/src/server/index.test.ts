@@ -1324,5 +1324,145 @@ describe('Daemon HTTP & WS contract', () => {
 			(await fetch(`${baseUrl}/api/vault-ai/threads/${thread.id}`, { method: 'DELETE' })).status,
 			404,
 		)
+
+		// Open Platform Phase 1 HTTP contract (upsert, context section patch, query cursor, markdown, actions, glossary)
+		const upsertRes1 = await fetch(`${baseUrl}/api/meetings/upsert`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				externalKey: 'cal:http-1',
+				title: 'HTTP Upsert Meeting',
+				scheduledStartAt: '2026-12-18T10:00:00Z',
+				scheduledEndAt: '2026-12-18T11:00:00Z',
+				attendees: [{ name: 'Alice', role: 'Lead' }],
+				metadata: { joinUrl: 'https://meet.example.com/1' },
+			}),
+		})
+		assert.equal(upsertRes1.status, 201)
+		const u1Body = (await upsertRes1.json()) as {
+			created: boolean
+			changed: boolean
+			meeting: { id: string; lifecycle?: { editableForPreSync: boolean; notesReady: boolean } }
+		}
+		assert.equal(u1Body.created, true)
+		assert.equal(u1Body.changed, true)
+		assert.equal(u1Body.meeting.lifecycle?.editableForPreSync, true)
+		assert.equal(u1Body.meeting.lifecycle?.notesReady, false)
+
+		const upsertNoop = await fetch(`${baseUrl}/api/meetings/upsert`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				externalKey: 'cal:http-1',
+				title: 'HTTP Upsert Meeting',
+				metadata: { joinUrl: 'https://meet.example.com/1' },
+			}),
+		})
+		assert.equal(upsertNoop.status, 200)
+		assert.equal(((await upsertNoop.json()) as { changed: boolean }).changed, false)
+
+		const badUpsert = await fetch(`${baseUrl}/api/meetings/upsert`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				externalKey: 'cal:bad-range',
+				scheduledStartAt: '2026-12-18T11:00:00Z',
+				scheduledEndAt: '2026-12-18T10:00:00Z',
+			}),
+		})
+		assert.equal(badUpsert.status, 400)
+
+		const patchCtx = await fetch(`${baseUrl}/api/meetings/${encodeURIComponent('cal:http-1')}`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				context: {
+					mode: 'upsert_section',
+					sectionId: 'prep',
+					title: 'Brief',
+					content: 'Pre-read background notes',
+				},
+			}),
+		})
+		assert.equal(patchCtx.status, 200)
+
+		// Filter meetings & projected read & markdown read
+		const listExt = await fetch(
+			`${baseUrl}/api/meetings?externalKey=${encodeURIComponent('cal:http-1')}`,
+		)
+		assert.equal(listExt.status, 200)
+		assert.equal(((await listExt.json()) as { meetings: unknown[] }).meetings.length, 1)
+
+		const projRes = await fetch(
+			`${baseUrl}/api/meetings/${u1Body.meeting.id}?include=meta,context&transcriptLimit=5`,
+		)
+		assert.equal(projRes.status, 200)
+		const projJson = (await projRes.json()) as {
+			contextMarkdown?: string
+			meeting: { turns?: unknown }
+		}
+		assert.match(projJson.contextMarkdown ?? '', /Pre-read background notes/)
+		assert.equal(projJson.meeting.turns, undefined)
+
+		const mdRes = await fetch(`${baseUrl}/api/meetings/${u1Body.meeting.id}/markdown/context.md`)
+		assert.equal(mdRes.status, 200)
+		assert.match(((await mdRes.json()) as { content: string }).content, /Brief/)
+		assert.equal((await fetch(`${baseUrl}/api/meetings/missing/markdown/context.md`)).status, 404)
+
+		// Seed notes action, test GET /api/actions & idempotent PATCH /api/meetings/:id/actions/:actionId
+		daemon.vault.saveNotes(u1Body.meeting.id, {
+			overview: 'Summary',
+			decisions: [],
+			actions: [{ id: 'act-http-1', text: 'Ship SDK', owner: 'Alice', done: false }],
+			risks: [],
+			chapters: [],
+		})
+		const actionsRes = await fetch(`${baseUrl}/api/actions?status=open&owner=alice`)
+		assert.equal(actionsRes.status, 200)
+		assert.equal(((await actionsRes.json()) as { actions: unknown[] }).actions.length >= 1, true)
+
+		const patchAction1 = await fetch(
+			`${baseUrl}/api/meetings/${u1Body.meeting.id}/actions/act-http-1`,
+			{
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ done: true }),
+			},
+		)
+		assert.equal(patchAction1.status, 200)
+		assert.equal(((await patchAction1.json()) as { changed: boolean }).changed, true)
+
+		const patchActionNoop = await fetch(
+			`${baseUrl}/api/meetings/${u1Body.meeting.id}/actions/act-http-1`,
+			{
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ done: true }),
+			},
+		)
+		assert.equal(patchActionNoop.status, 200)
+		assert.equal(((await patchActionNoop.json()) as { changed: boolean }).changed, false)
+
+		assert.equal(
+			(
+				await fetch(`${baseUrl}/api/meetings/${u1Body.meeting.id}/actions/missing`, {
+					method: 'PATCH',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ done: true }),
+				})
+			).status,
+			404,
+		)
+
+		// Atomic glossary append
+		const glossAdd = await fetch(`${baseUrl}/api/glossary/terms`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ terms: ['MCP', 'GraphQL'] }),
+		})
+		assert.equal(glossAdd.status, 200)
+		const glossJson = (await glossAdd.json()) as { added: string[]; terms: string[] }
+		assert.deepEqual(glossJson.added, ['MCP', 'GraphQL'])
+		assert.ok(glossJson.terms.includes('MCP'))
 	})
 })

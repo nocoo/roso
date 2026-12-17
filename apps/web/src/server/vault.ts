@@ -2387,6 +2387,12 @@ export class WorkspaceVault {
 			throw new OpenPlatformNotFoundError('MEETING_NOT_FOUND', `Meeting not found: ${idOrKey}`)
 		}
 		const editable = options?.isEditable ? options.isEditable(existing) : existing.status === 'pre'
+		if (patch.title !== undefined && !editable && existing.status !== 'completed') {
+			throw new OpenPlatformValidationError(
+				'TITLE_LOCKED_DURING_LIVE',
+				'Meeting title cannot be edited while recording is active',
+			)
+		}
 		const skippedFields: string[] = []
 
 		const nextTitle =

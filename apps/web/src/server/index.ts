@@ -6,6 +6,11 @@ import { WebSocket, WebSocketServer } from 'ws'
 import { z } from 'zod'
 import webPkg from '../../package.json' with { type: 'json' }
 import {
+	MAX_CONTEXT_WRITE_BYTES,
+	MAX_GLOSSARY_ADD_BATCH,
+	OpenPlatformError,
+} from '../shared/contextSections.ts'
+import {
 	type AiTelemetryEntry,
 	type AudioIntelHealth,
 	type AudioIntelSettings,
@@ -51,6 +56,38 @@ import { WorkspaceVault } from './vault.ts'
 
 const BUILTIN_PLUGINS_DIR = fileURLToPath(new URL('../../plugins', import.meta.url))
 
+const AttendeeSchema = z.object({
+	name: z.string().trim().min(1).max(120),
+	role: z.string().max(256).optional(),
+	email: z.string().max(256).optional(),
+})
+
+const ContextSectionPatchSchema = z.object({
+	content: z
+		.string()
+		.min(1)
+		.max(MAX_CONTEXT_WRITE_BYTES * 2),
+	mode: z.enum(['upsert_section', 'append', 'replace']).optional(),
+	sectionId: z.string().max(120).optional(),
+	title: z.string().max(200).optional(),
+})
+
+const UpsertMeetingSchema = z.object({
+	externalKey: z.string().trim().min(1).max(256),
+	title: z.string().max(200).optional(),
+	scene: z.enum(MEETING_SCENES as unknown as [MeetingScene, ...MeetingScene[]]).optional(),
+	mode: z.enum(['dual', 'mic', 'remote']).optional(),
+	seriesId: z.string().max(120).nullable().optional(),
+	seriesName: z.string().trim().min(1).max(80).optional(),
+	tagIds: z.array(z.string().max(120)).optional(),
+	agenda: z.string().max(20_000).optional(),
+	description: z.string().max(4000).optional(),
+	scheduledStartAt: z.string().max(64).optional(),
+	scheduledEndAt: z.string().max(64).optional(),
+	attendees: z.array(AttendeeSchema).optional(),
+	metadata: z.record(z.string(), z.unknown()).optional(),
+})
+
 const CreateMeetingSchema = z.object({
 	title: z.string().max(200).optional(),
 	scene: z.enum(MEETING_SCENES as unknown as [MeetingScene, ...MeetingScene[]]).optional(),
@@ -59,6 +96,12 @@ const CreateMeetingSchema = z.object({
 	seriesId: z.string().max(120).optional(),
 	tagIds: z.array(z.string().max(120)).optional(),
 	agenda: z.string().max(20_000).optional(),
+	description: z.string().max(4000).optional(),
+	scheduledStartAt: z.string().max(64).optional(),
+	scheduledEndAt: z.string().max(64).optional(),
+	externalKey: z.string().max(256).optional(),
+	attendees: z.array(AttendeeSchema).optional(),
+	metadata: z.record(z.string(), z.unknown()).optional(),
 	translation: z
 		.object({
 			enabled: z.boolean().optional(),
@@ -72,6 +115,21 @@ const UpdateMeetingSchema = z.object({
 	title: z.string().trim().min(1).max(200).optional(),
 	seriesId: z.string().max(120).nullable().optional(),
 	tagIds: z.array(z.string().max(120)).optional(),
+	agenda: z.string().max(20_000).optional(),
+	description: z.string().max(4000).optional(),
+	scheduledStartAt: z.string().max(64).nullable().optional(),
+	scheduledEndAt: z.string().max(64).nullable().optional(),
+	attendees: z.array(AttendeeSchema).optional(),
+	metadata: z.record(z.string(), z.unknown()).optional(),
+	context: ContextSectionPatchSchema.optional(),
+})
+
+const GlossaryTermsAddSchema = z.object({
+	terms: z.array(z.string()).max(MAX_GLOSSARY_ADD_BATCH + 1),
+})
+
+const ActionStatusPatchSchema = z.object({
+	done: z.boolean(),
 })
 
 const CreateTagSchema = z.object({
@@ -936,6 +994,17 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				return
 			}
 
+			if (method === 'POST' && path === '/api/glossary/terms') {
+				const parsed = GlossaryTermsAddSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_GLOSSARY_TERMS', issues: parsed.error.issues })
+					return
+				}
+				const result = vault.addGlossaryTerms(parsed.data.terms)
+				sendJson(res, 200, result)
+				return
+			}
+
 			if (method === 'PUT' && path === '/api/glossary') {
 				const body = (await readJsonBody(req)) as { terms?: unknown }
 				const terms = Array.isArray(body.terms) ? body.terms.map(String) : []
@@ -1083,6 +1152,11 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				const rawStatus = url.searchParams.get('status') ?? undefined
 				const rawScene = url.searchParams.get('scene') ?? undefined
 				const rawSyncStatus = url.searchParams.get('syncStatus') ?? undefined
+				const updatedSince = url.searchParams.get('updatedSince') ?? undefined
+				const cursor = url.searchParams.get('cursor') ?? undefined
+				const scheduledFrom = url.searchParams.get('scheduledFrom') ?? undefined
+				const scheduledTo = url.searchParams.get('scheduledTo') ?? undefined
+				const externalKey = url.searchParams.get('externalKey') ?? undefined
 				const rawLimit = url.searchParams.get('limit')
 				const rawOffset = url.searchParams.get('offset')
 				const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined
@@ -1100,10 +1174,62 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 						| 'local'
 						| 'live'
 						| undefined,
+					updatedSince,
+					cursor,
+					scheduledFrom,
+					scheduledTo,
+					externalKey,
 					limit: Number.isFinite(limit) ? limit : undefined,
 					offset: Number.isFinite(offset) ? offset : undefined,
 				})
-				sendJson(res, 200, page)
+				sendJson(res, 200, {
+					...page,
+					meetings: orchestrator.enrichMeetingSummariesWithLifecycle(page.meetings),
+				})
+				return
+			}
+
+			if (method === 'PUT' && path === '/api/meetings/upsert') {
+				const parsed = UpsertMeetingSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_MEETING_UPSERT', issues: parsed.error.issues })
+					return
+				}
+				const result = vault.upsertMeetingByExternalKey(parsed.data, {
+					isEditable: (s) =>
+						orchestrator.getMeetingLifecycle(s.id, { summary: s })?.editableForPreSync ??
+						s.status === 'pre',
+				})
+				const lifecycle = orchestrator.getMeetingLifecycle(result.meeting.id, {
+					summary: result.meeting,
+				})
+				const enriched = lifecycle ? { ...result.meeting, lifecycle } : result.meeting
+				if (result.created || result.changed) {
+					broadcast({ type: 'meeting_status', meeting: enriched })
+				}
+				sendJson(res, result.created ? 201 : 200, {
+					...result,
+					meeting: enriched,
+				})
+				return
+			}
+
+			if (method === 'GET' && path === '/api/actions') {
+				const rawStatus = url.searchParams.get('status')
+				const status = rawStatus === 'done' || rawStatus === 'all' ? rawStatus : ('open' as const)
+				const seriesId = url.searchParams.get('seriesId') ?? undefined
+				const owner = url.searchParams.get('owner') ?? undefined
+				const updatedSince = url.searchParams.get('updatedSince') ?? undefined
+				const rawLimit = url.searchParams.get('limit')
+				const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined
+				const actions = vault.listAggregatedActions({
+					status,
+					seriesId,
+					owner,
+					updatedSince,
+					limit: Number.isFinite(limit) ? limit : undefined,
+				})
+				sendJson(res, 200, { actions, total: actions.length })
 				return
 			}
 
@@ -1126,10 +1252,31 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					notes: _n,
 					pluginRuns: _p,
 					hasAudio: _h,
+					rosoProgress: _rp,
+					lifecycle: _lc,
 					...summary
 				} = meeting
 				broadcast({ type: 'meeting_status', meeting: summary })
 				sendJson(res, 201, { meeting })
+				return
+			}
+
+			const meetingMarkdownMatch = path.match(
+				/^\/api\/meetings\/([^/]+)\/markdown\/(context\.md|notes\.md|workspace\.md|transcript\.md)$/,
+			)
+			if (method === 'GET' && meetingMarkdownMatch?.[1] && meetingMarkdownMatch[2]) {
+				const idOrKey = decodeURIComponent(meetingMarkdownMatch[1])
+				const doc = meetingMarkdownMatch[2] as
+					| 'context.md'
+					| 'notes.md'
+					| 'workspace.md'
+					| 'transcript.md'
+				const result = vault.readMeetingMarkdown(idOrKey, doc)
+				if (!result) {
+					sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
+					return
+				}
+				sendJson(res, 200, result)
 				return
 			}
 
@@ -1146,36 +1293,88 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 
 			const meetingMatch = path.match(/^\/api\/meetings\/([^/]+)$/)
 			if (method === 'GET' && meetingMatch?.[1]) {
-				const detail = vault.getMeeting(decodeURIComponent(meetingMatch[1]))
+				const idOrKey = decodeURIComponent(meetingMatch[1])
+				const includeParam = url.searchParams.get('include')
+				if (includeParam !== null) {
+					const allowed = new Set(['meta', 'context', 'notes', 'actions', 'entities', 'transcript'])
+					const include = includeParam
+						.split(',')
+						.map((s) => s.trim())
+						.filter(
+							(s): s is 'meta' | 'context' | 'notes' | 'actions' | 'entities' | 'transcript' =>
+								allowed.has(s),
+						)
+					const rawTrOffset = url.searchParams.get('transcriptOffset')
+					const rawTrLimit = url.searchParams.get('transcriptLimit')
+					const transcriptOffset = rawTrOffset ? Number.parseInt(rawTrOffset, 10) : undefined
+					const transcriptLimit = rawTrLimit ? Number.parseInt(rawTrLimit, 10) : undefined
+					const projected = vault.getMeetingProjected(idOrKey, {
+						include,
+						transcriptOffset: Number.isFinite(transcriptOffset) ? transcriptOffset : undefined,
+						transcriptLimit: Number.isFinite(transcriptLimit) ? transcriptLimit : undefined,
+					})
+					if (!projected) {
+						sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
+						return
+					}
+					const lifecycle = orchestrator.getMeetingLifecycle(projected.meeting.id, {
+						summary: projected.meeting,
+						notes: projected.meeting.notes,
+						rosoProgress: projected.meeting.rosoProgress,
+					})
+					sendJson(res, 200, {
+						...projected,
+						meeting: lifecycle ? { ...projected.meeting, lifecycle } : projected.meeting,
+					})
+					return
+				}
+				const resolved = vault.resolveMeetingIdOrExternalKey(idOrKey)
+				const detail = resolved ? vault.getMeeting(resolved.id) : null
 				if (!detail) {
 					sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
 					return
 				}
-				sendJson(res, 200, { meeting: detail })
+				const lifecycle = orchestrator.getMeetingLifecycle(detail.id, {
+					summary: detail,
+					notes: detail.notes,
+					rosoProgress: detail.rosoProgress,
+				})
+				sendJson(res, 200, { meeting: lifecycle ? { ...detail, lifecycle } : detail })
 				return
 			}
 			if (method === 'PATCH' && meetingMatch?.[1]) {
-				const id = decodeURIComponent(meetingMatch[1])
+				const idOrKey = decodeURIComponent(meetingMatch[1])
 				const parsed = UpdateMeetingSchema.safeParse(await readJsonBody(req))
 				if (!parsed.success) {
 					sendJson(res, 400, { error: 'INVALID_MEETING_UPDATE', issues: parsed.error.issues })
 					return
 				}
-				let meeting = vault.getMeeting(id)
-				if (!meeting) {
-					sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
-					return
-				}
-				if (parsed.data.title !== undefined) {
-					meeting = orchestrator.renameMeeting(id, parsed.data.title)
-				}
-				if (parsed.data.seriesId !== undefined || parsed.data.tagIds !== undefined) {
-					meeting = orchestrator.updateMeetingMeta(id, {
-						seriesId: parsed.data.seriesId,
-						tagIds: parsed.data.tagIds,
+				const result = vault.updateMeetingOpenMeta(idOrKey, parsed.data, {
+					isEditable: (s) =>
+						orchestrator.getMeetingLifecycle(s.id, { summary: s })?.editableForPreSync ??
+						s.status === 'pre',
+				})
+				const summary = vault.getMeetingSummary(result.meeting.id)
+				const lifecycle = orchestrator.getMeetingLifecycle(result.meeting.id, {
+					summary: summary ?? result.meeting,
+					notes: result.meeting.notes,
+					rosoProgress: result.meeting.rosoProgress,
+				})
+				const enrichedMeeting = lifecycle ? { ...result.meeting, lifecycle } : result.meeting
+				if (result.changed && summary) {
+					broadcast({
+						type: 'meeting_status',
+						meeting: lifecycle ? { ...summary, lifecycle } : summary,
 					})
 				}
-				sendJson(res, 200, { meeting })
+				sendJson(res, 200, {
+					changed: result.changed,
+					skippedFields: result.skippedFields,
+					...(result.contextSectionsCount !== undefined
+						? { contextSectionsCount: result.contextSectionsCount }
+						: {}),
+					meeting: enrichedMeeting,
+				})
 				return
 			}
 			if (method === 'DELETE' && meetingMatch?.[1]) {
@@ -1324,6 +1523,20 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				const actionId = decodeURIComponent(actionToggleMatch[2])
 				const meeting = orchestrator.toggleActionItem(id, actionId)
 				sendJson(res, 200, { meeting })
+				return
+			}
+
+			const actionPatchMatch = path.match(/^\/api\/meetings\/([^/]+)\/actions\/([^/]+)$/)
+			if (method === 'PATCH' && actionPatchMatch?.[1] && actionPatchMatch[2]) {
+				const id = decodeURIComponent(actionPatchMatch[1])
+				const actionId = decodeURIComponent(actionPatchMatch[2])
+				const parsed = ActionStatusPatchSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_ACTION_STATUS', issues: parsed.error.issues })
+					return
+				}
+				const result = await orchestrator.setActionItemStatus(id, actionId, parsed.data.done)
+				sendJson(res, 200, result)
 				return
 			}
 
@@ -1565,6 +1778,10 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 
 			sendJson(res, 404, { error: 'NOT_FOUND' })
 		} catch (err) {
+			if (err instanceof OpenPlatformError) {
+				sendJson(res, err.statusCode, { error: err.code, message: err.message })
+				return
+			}
 			const message = err instanceof Error ? err.message : 'INTERNAL_ERROR'
 			const status =
 				message.includes('not found') || message.includes('Not found')
