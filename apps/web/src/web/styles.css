@@ -3073,6 +3073,15 @@ body::before {
 	line-height: 1.4;
 }
 
+.roso-inspector-chip,
+.roso-inspector-badge {
+	min-height: 1.5rem;
+	padding-block: 0.125rem;
+	padding-inline: 0.5625rem;
+	font-size: var(--basalt-text-xs);
+	line-height: 1.25;
+}
+
 .roso-cal-offhours {
 	background: hsl(var(--basalt-muted) / 0.28);
 }

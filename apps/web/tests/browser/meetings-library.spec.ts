@@ -334,6 +334,22 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		await expect(inspector).toContainText('Principal PM')
 		await expect(inspector).toContainText('负责开放平台路线图与外部接入')
 
+		// Inspector header separates classification chips from the dedicated action bar with uniform chip height
+		const metaRow = inspector.getByTestId('upcoming-inspector-meta')
+		const actionsRow = inspector.getByTestId('upcoming-inspector-actions')
+		const metaBox = await metaRow.boundingBox()
+		const actionsBox = await actionsRow.boundingBox()
+		expect(metaBox).not.toBeNull()
+		expect(actionsBox).not.toBeNull()
+		if (metaBox && actionsBox) {
+			expect(actionsBox.y).toBeGreaterThanOrEqual(metaBox.y + metaBox.height - 1)
+		}
+		const chipHeights = await metaRow.evaluate((el) =>
+			Array.from(el.children).map((child) => Math.round(child.getBoundingClientRect().height)),
+		)
+		expect(chipHeights.length).toBeGreaterThanOrEqual(3)
+		expect(Math.max(...chipHeights) - Math.min(...chipHeights)).toBeLessThanOrEqual(2)
+
 		// Toggle attendance intent directly in UI -> persists to card data-attendance
 		await page.getByTestId('attendance-control').getByRole('radio', { name: '不参加' }).click()
 		await expect(card1).toHaveAttribute('data-attendance', 'declined')

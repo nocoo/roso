@@ -609,10 +609,10 @@ export function UpcomingView({
 		locale,
 	)
 
-	const renderInspectorBody = (meeting: MeetingSummary | null) => {
+	const renderInspectorBody = (meeting: MeetingSummary | null, inSheet = false) => {
 		if (!meeting) {
 			return (
-				<LayerCard className="flex min-h-72 flex-1 items-center justify-center">
+				<div className="flex min-h-72 flex-1 items-center justify-center">
 					<Empty
 						size="sm"
 						icon={<CalendarDays />}
@@ -633,7 +633,7 @@ export function UpcomingView({
 							</Button>
 						}
 					/>
-				</LayerCard>
+				</div>
 			)
 		}
 
@@ -645,81 +645,17 @@ export function UpcomingView({
 
 		return (
 			<div className="flex min-h-0 flex-1 flex-col" data-testid="upcoming-inspector">
-				<div className="space-y-basalt-space-sm border-b border-basalt-border pb-basalt-space-md">
-					<div className="flex flex-wrap items-center justify-between gap-basalt-space-sm">
-						<div className="flex min-w-0 flex-1 flex-wrap items-center gap-basalt-space-xs">
-							{meeting.seriesName ? (
-								<span className="roso-series-pill max-w-full" data-series-color={activeSeriesColor}>
-									<span className="roso-series-dot" />
-									<span className="truncate">{meeting.seriesName}</span>
-								</span>
-							) : null}
-							<Badge tone="neutral">{getSceneLabel(meeting.scene, locale)}</Badge>
-							<Badge tone="neutral">{recordingModeShortLabel(meeting.mode)}</Badge>
-							{meeting.status !== 'pre' ? (
-								<Badge tone={meeting.status === 'completed' ? 'success' : 'info'}>
-									{meeting.status === 'completed'
-										? t('已完成', 'Completed')
-										: meeting.status === 'paused'
-											? t('已暂停', 'Paused')
-											: t('录制中', 'Live')}
-								</Badge>
-							) : null}
-						</div>
-
-						<div className="flex shrink-0 flex-wrap items-center gap-basalt-space-xs">
-							{isPre ? (
-								<>
-									<Button
-										size="sm"
-										variant="outline"
-										icon={<Pencil />}
-										data-testid="edit-schedule-btn"
-										className="shrink-0 whitespace-nowrap"
-										onClick={() => setDialogMode('edit')}
-									>
-										{t('编辑日程', 'Edit')}
-									</Button>
-									<Button
-										size="sm"
-										icon={<Radio />}
-										disabled={busyAction}
-										data-testid="upcoming-start-recording-btn"
-										className="shrink-0 whitespace-nowrap"
-										onClick={() => void onResumeMeeting(meeting.id)}
-									>
-										{t('开始录制', 'Start Recording')}
-									</Button>
-								</>
-							) : onOpenMeeting ? (
-								<Button
-									size="sm"
-									icon={<ArrowUpRight />}
-									className="shrink-0 whitespace-nowrap"
-									onClick={() => onOpenMeeting(meeting.id)}
-								>
-									{meeting.status === 'completed'
-										? t('查看复盘', 'Open Review')
-										: t('回到录制', 'Open Live')}
-								</Button>
-							) : null}
-							<Button
-								size="sm"
-								variant="ghost"
-								icon={<Trash2 />}
-								aria-label={t('删除日程', 'Delete meeting')}
-								onClick={() => setDeleteTarget(meeting)}
-							/>
-						</div>
-					</div>
-
-					<div className="space-y-1">
+				<div
+					className="flex shrink-0 flex-col gap-basalt-space-sm border-b border-basalt-border pb-basalt-space-md"
+					data-testid="upcoming-inspector-header"
+				>
+					<div className={`space-y-1.5 ${inSheet ? 'pr-8' : ''}`}>
 						<Text size="lg" bold className="block break-words leading-snug">
 							{meeting.title}
 						</Text>
 
 						<div className="flex flex-wrap items-center gap-x-basalt-space-md gap-y-1 text-basalt-xs text-basalt-muted-foreground">
-							<span className="inline-flex items-center gap-1 whitespace-nowrap font-basalt-mono tabular-nums">
+							<span className="inline-flex items-center gap-1.5 whitespace-nowrap font-basalt-mono tabular-nums">
 								<Clock className="size-basalt-icon-sm shrink-0" />
 								{meeting.scheduledStartAt
 									? `${formatScheduleDate(meeting.scheduledStartAt, locale)} · ${formatScheduledWindow(
@@ -735,6 +671,96 @@ export function UpcomingView({
 								</span>
 							) : null}
 						</div>
+					</div>
+
+					<div
+						className="flex flex-wrap items-center gap-1.5"
+						data-testid="upcoming-inspector-meta"
+					>
+						{meeting.seriesName ? (
+							<span
+								className="roso-series-pill roso-inspector-chip max-w-full"
+								data-series-color={activeSeriesColor}
+							>
+								<span className="roso-series-dot" />
+								<span className="truncate">{meeting.seriesName}</span>
+							</span>
+						) : null}
+						<Badge tone="neutral" className="roso-inspector-badge">
+							{getSceneLabel(meeting.scene, locale)}
+						</Badge>
+						<Badge tone="neutral" className="roso-inspector-badge">
+							{recordingModeShortLabel(meeting.mode)}
+						</Badge>
+						{meeting.status !== 'pre' ? (
+							<Badge
+								tone={meeting.status === 'completed' ? 'success' : 'info'}
+								className="roso-inspector-badge"
+							>
+								{meeting.status === 'completed'
+									? t('已完成', 'Completed')
+									: meeting.status === 'paused'
+										? t('已暂停', 'Paused')
+										: t('录制中', 'Live')}
+							</Badge>
+						) : null}
+						{meeting.tagIds.map((tid) => {
+							const tag = tagById.get(tid)
+							return tag ? (
+								<Badge key={tid} tone="info" className="roso-inspector-badge">
+									{tag.name}
+								</Badge>
+							) : null
+						})}
+					</div>
+
+					<div
+						className="flex flex-wrap items-center gap-basalt-space-xs pt-1"
+						data-testid="upcoming-inspector-actions"
+					>
+						{isPre ? (
+							<>
+								<Button
+									size="sm"
+									icon={<Radio />}
+									disabled={busyAction}
+									data-testid="upcoming-start-recording-btn"
+									className="shrink-0 whitespace-nowrap"
+									onClick={() => void onResumeMeeting(meeting.id)}
+								>
+									{t('开始录制', 'Start Recording')}
+								</Button>
+								<Button
+									size="sm"
+									variant="outline"
+									icon={<Pencil />}
+									data-testid="edit-schedule-btn"
+									className="shrink-0 whitespace-nowrap"
+									onClick={() => setDialogMode('edit')}
+								>
+									{t('编辑日程', 'Edit')}
+								</Button>
+							</>
+						) : onOpenMeeting ? (
+							<Button
+								size="sm"
+								icon={<ArrowUpRight />}
+								className="shrink-0 whitespace-nowrap"
+								onClick={() => onOpenMeeting(meeting.id)}
+							>
+								{meeting.status === 'completed'
+									? t('查看复盘', 'Open Review')
+									: t('回到录制', 'Open Live')}
+							</Button>
+						) : null}
+						<Button
+							size="sm"
+							variant="ghost"
+							icon={<Trash2 />}
+							aria-label={t('删除日程', 'Delete meeting')}
+							className="ml-auto shrink-0 text-basalt-muted-foreground hover:text-basalt-danger"
+							onClick={() => setDeleteTarget(meeting)}
+						/>
 					</div>
 				</div>
 
@@ -773,19 +799,6 @@ export function UpcomingView({
 							<Text size="sm" className="leading-relaxed">
 								{meeting.description}
 							</Text>
-						</div>
-					) : null}
-
-					{meeting.tagIds.length > 0 ? (
-						<div className="flex flex-wrap items-center gap-1.5">
-							{meeting.tagIds.map((tid) => {
-								const tag = tagById.get(tid)
-								return tag ? (
-									<Badge key={tid} tone="info">
-										{tag.name}
-									</Badge>
-								) : null
-							})}
 						</div>
 					) : null}
 
@@ -1366,7 +1379,7 @@ export function UpcomingView({
 				<div className="roso-split-grid" data-split="calendar">
 					{calendarCard}
 					<LayerCard className="roso-split-pane flex min-h-0 flex-col p-basalt-card">
-						{renderInspectorBody(active)}
+						{renderInspectorBody(active, false)}
 					</LayerCard>
 				</div>
 			) : (
@@ -1390,7 +1403,7 @@ export function UpcomingView({
 							)}
 						</SheetDescription>
 					</SheetHeader>
-					{renderInspectorBody(active)}
+					{renderInspectorBody(active, true)}
 				</SheetContent>
 			</Sheet>
 
