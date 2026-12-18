@@ -618,8 +618,8 @@ export function UpcomingView({
 						icon={<CalendarDays />}
 						title={t('点击日程查看详情', 'Select a meeting to prepare')}
 						description={t(
-							'点击左侧日历中的会议卡片，或点击任意空白时段直接安排新日程。',
-							'Click a meeting block on the calendar, or click any empty time slot to schedule one.',
+							'点选日程预览参会人背景、议程与准备资料，或点击空白时段排期 —— 准备充分，让下一场会议更值得期待。',
+							'Pick a meeting to review attendees, agenda, and context, or click any slot to schedule — arrive prepared and look forward to the next one.',
 						)}
 						action={
 							<Button
@@ -1346,8 +1346,8 @@ export function UpcomingView({
 			<PageHeader
 				title={t('待开日程', 'Schedule')}
 				description={t(
-					`${allScheduledPreCount} 场待开会议 · 按日/周日历排期、标记参会意向、整理参会人与背景资料`,
-					`${allScheduledPreCount} upcoming · Day/Week calendar, attendance intent, attendees & prep briefs`,
+					`${allScheduledPreCount} 场待开 · 备好背景与参会人，从容期待下一场会议`,
+					`${allScheduledPreCount} upcoming · Arrive prepared and look forward to your next meeting`,
 				)}
 				actions={
 					<div className="flex flex-wrap items-center gap-basalt-space-sm">

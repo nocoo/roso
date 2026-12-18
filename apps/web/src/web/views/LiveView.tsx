@@ -153,15 +153,15 @@ const TRANSLATION_SCOPES: Array<{
 ]
 
 const QUICK_PROMPTS_ZH = [
+	'我刚走神了，概括下最近几分钟聊了什么？',
 	'当前已经达成了哪些核心结论？',
 	'还有哪些待确认的风险或行动项？',
-	'帮我梳理本场架构方案的要点',
 ]
 
 const QUICK_PROMPTS_EN = [
+	'I drifted off — catch me up on the last few minutes',
 	'What key decisions have been reached so far?',
 	'What open risks or action items remain?',
-	'Summarize the core technical points discussed',
 ]
 
 export function LiveView({
@@ -2196,8 +2196,8 @@ function TranscriptList({
 						icon={<Mic />}
 						title={t('等待音频输入', 'Waiting for Audio')}
 						description={t(
-							'说话后将实时呈现双轨逐字稿…',
-							'Live transcript will appear here once speech starts…',
+							'放心专注现场，也可以随时走神 —— 说话后将实时呈现双轨逐字稿与结构化要点…',
+							'Stay present or drift freely — live dual-track transcript and structured notes start as soon as speech begins…',
 						)}
 						size="sm"
 					/>
@@ -2468,8 +2468,8 @@ function CopilotRail({
 									icon={<Sparkles />}
 									title={t('问 Rosō AI', 'Ask Rosō AI')}
 									description={t(
-										'只读当前 Workspace、转录与前情作答，不会改动文档。需要时一键交给 AI 写入时间线。',
-										'Reads the current Workspace, transcript, and prior context without modifying notes. Add useful answers to the timeline with one click.',
+										'走神了想补课，或想确认某个结论？随时提问，只读当前上下文不改文档，满意结果一键加入时间线。',
+										'Drifted off or want to verify a conclusion? Ask anytime — read-only by default, with one-click insert to the timeline.',
 									)}
 								/>
 							</div>
@@ -2484,8 +2484,8 @@ function CopilotRail({
 										</Text>
 										<Text size="xs" tone="muted" className="line-clamp-1">
 											{t(
-												'只读当前 Workspace、转录与前情作答，满意结果可一键写入时间线。',
-												'Reads Workspace, transcript, and prior context; add answers to the timeline in one click.',
+												'走神随时补课，只读当前上下文作答，满意结果一键加入时间线。',
+												'Catch up anytime if you drift off; insert helpful answers into the timeline in one click.',
 											)}
 										</Text>
 									</div>
@@ -2619,8 +2619,8 @@ function LiveStartLobby({
 			<PageHeader
 				title={t('实时录制', 'Live Session')}
 				description={t(
-					'双轨非侵入收音 · Daemon 后台常驻托管，关闭页面也不中断',
-					'Dual-track capture · Background daemon managed, safe to switch tabs',
+					'从容赴会，专注现场，拥有走神的自由 —— Daemon 后台无感收音，散会即成终稿',
+					'Arrive prepared, stay present, keep the freedom to drift — background capture with zero post-meeting chore',
 				)}
 			/>
 
@@ -2820,6 +2820,64 @@ function LiveStartLobby({
 						</LayerCard.Body>
 					</LayerCard>
 				</SectionRule>
+
+				<div
+					className="grid grid-cols-1 gap-basalt-space-sm sm:grid-cols-2 lg:grid-cols-4"
+					data-testid="live-value-pillars"
+				>
+					{[
+						{
+							icon: CalendarClock,
+							title: t('更充分的准备', 'Arrive Prepared'),
+							desc: t(
+								'议程、系列上下文与参会人背景提前就位',
+								'Agenda, series context, and attendee backgrounds ready ahead of time',
+							),
+						},
+						{
+							icon: AudioLines,
+							title: t('真正的现场感', 'Stay Present'),
+							desc: t(
+								'告别低头狂记，安心参与对话与思考',
+								'No frantic note-taking — stay engaged in the conversation',
+							),
+						},
+						{
+							icon: Sparkles,
+							title: t('走神的自由', 'Freedom to Drift'),
+							desc: t(
+								'分神或切窗无压力，AI 与时间轴随时接回上下文',
+								'Step away or zone out — AI and timeline catch you right back up',
+							),
+						},
+						{
+							icon: Check,
+							title: t('告别会后整理', 'Zero Cleanup Chore'),
+							desc: t(
+								'散会自动沉淀纪要、待办与交付文档',
+								'Refined notes, actions, and exports ready the moment you finish',
+							),
+						},
+					].map((pillar) => {
+						const Icon = pillar.icon
+						return (
+							<div
+								key={pillar.title}
+								className="rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/20 p-basalt-space-md"
+							>
+								<div className="flex items-center gap-1.5 text-basalt-foreground">
+									<Icon className="size-basalt-icon-sm shrink-0 text-basalt-link" />
+									<Text size="xs" bold>
+										{pillar.title}
+									</Text>
+								</div>
+								<Text size="xs" tone="muted" className="mt-1.5 block leading-relaxed">
+									{pillar.desc}
+								</Text>
+							</div>
+						)
+					})}
+				</div>
 			</div>
 		</div>
 	)

@@ -291,8 +291,8 @@ export function MeetingsView({
 			<PageHeader
 				title={t('会议记录', 'Meetings')}
 				description={t(
-					`${meetings.length} 场 · 本地知识库`,
-					`${meetings.length} meetings · Local Vault`,
+					`${meetings.length} 场 · 告别会后繁琐整理，每一场讨论自动沉淀`,
+					`${meetings.length} meetings · Zero post-meeting chore — every conversation preserved`,
 				)}
 				actions={
 					<>
@@ -531,8 +531,8 @@ export function MeetingsView({
 						icon={<Radio />}
 						title={t('还没有会议记录', 'No meetings yet')}
 						description={t(
-							'点击「新建会议」开启第一场双轨录制，Daemon 会在后台稳定托管音频与实时纪要。',
-							'Click "New Meeting" to start dual-track recording with live AI workspace.',
+							'从容赴会，专注现场，拥有走神的自由 —— 开启第一场录制，散会后纪要、待办与知识沉淀自动就绪。',
+							'Arrive prepared, stay present, keep the freedom to drift — start your first session and let AI handle post-meeting notes.',
 						)}
 						action={
 							<Button icon={<Plus />} onClick={() => openNewModal()}>

@@ -253,8 +253,8 @@ export function ReviewView({
 						icon={<Clapperboard />}
 						title={t('尚未选择要复盘的会议', 'No meeting selected')}
 						description={t(
-							'从会议记录选择任意已完成会议，即可对照双轨录音阅读纪要并运行 PPTX 等后处理插件。',
-							'Pick any completed meeting from Meetings to replay audio, refine notes, and run plugins.',
+							'告别散会后的繁琐整理 —— 从会议记录选择任意已完成会议，即可对照双轨录音回听、划选批注精修并一键导出文档或幻灯片。',
+							'Leave post-meeting busywork behind — pick any completed meeting to replay audio, refine notes, and export deliverables.',
 						)}
 						action={
 							<Button icon={<Plus />} onClick={() => onOpenView('meetings')}>

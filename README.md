@@ -2,8 +2,17 @@
   <img src="assets/brand/icon-rounded.png" alt="Rosō" width="128" height="128" />
 </p>
 <h1 align="center">Rosō</h1>
-<p align="center">AI 时代的本地个人会议智能基座（Monorepo：`apps/web` + `apps/macos`），支持双轨实时转录、按需翻译、结构化时间线 Workspace 与多语言跨会议插件。</p>
+<p align="center">让每一场会议从焦虑变成期待 —— AI 时代的本地个人会议智能基座（<code>apps/web</code> + <code>apps/macos</code>）。</p>
 <p align="center"><a href="docs/README.en.md">English</a></p>
+
+## 为什么做 Rosō
+
+很多人对开会本能地感到抗拒：会前临时补课、会中生怕漏掉重点而不敢分神、散会后还要面对漫长繁琐的整理工作。Rosō 的核心产品诉求很简单——**让你重新期待下一场会议**：
+
+- **更充分的准备（Prepared）**：多天日历排期、会议系列上下文与结构化参会人背景提前就位，入场前已胸有成竹。
+- **真正的现场感（Present）**：无感双轨收音、实时声纹分离与 AI 单写者时间线在后台运转，告别低头狂记，安心投入对话与思考。
+- **走神的自由（Freedom to Drift）**：思绪飘走、切屏处理消息或短暂离席都无妨——时间轴密度轨、实时逐字稿与 Rosō AI 随时帮你一键接回现场。
+- **告别会后整理重负（Zero Chore）**：结束录制即自动完成纪要精修、行动待办提取与文档/PPTX 交付，不必再被会后整理消耗精力。
 
 ## 这是什么
 
@@ -17,7 +26,7 @@
 ## 功能
 
 - **会前准备与会议库（`MeetingsView`）**：基于 `roso.sqlite` FTS5 跨会议检索、工作/生活场景过滤、前序关联会议（`parentMeetingId`）、双轨/纯麦收音切换及多选跨会议插件批处理。
-- **会中实时工作台（`LiveView`）**：双轨独立 `IncrementalWavWriter` 边录边刷盘、实时转录与热词高亮、默认关闭的按需多语种翻译、共享前缀缓存的 AI 单写者时间线演进、划选批注插队修订与只读 Copilot 问答。
+- **会中实时工作台（`LiveView`）**：双轨独立 `IncrementalWavWriter` 边录边刷盘、实时转录与热词高亮、默认关闭的按需多语种翻译、共享前缀缓存的 AI 单写者时间线演进、划选批注插队修订与只读 Rosō AI 问答。
 - **会后复盘与多语言插件（`ReviewView`）**：支持 HTTP `Range` 拖动的双轨音频回听与章节联动、`MAI-Transcribe-2.5` 远端说话人分离校准、终版 `notes.md` 精修、Python `stdio` `pptx-deck` 幻灯片在线预览与下载、Node `weekly-report` 跟进邮件生成。
 - **可视化设置与自举评测（`SettingsView` & `scripts/`）**：Web 页面配置实时落盘 `app.sqlite` 并支持一键连接探活；内置离线确定性评测（`Eval L1–L5`）与真实历史双轨会议音频回放自举验证脚本。
 

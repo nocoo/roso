@@ -2,8 +2,17 @@
   <img src="../assets/brand/icon-rounded.png" alt="Rosō" width="128" height="128" />
 </p>
 <h1 align="center">Rosō</h1>
-<p align="center">A local-first personal meeting intelligence substrate (`apps/web` + `apps/macos`) for dual-track real-time transcription, on-demand translation, an AI-structured timeline workspace, and multi-language cross-meeting plugins.</p>
+<p align="center">Turn meeting dread into looking forward to the next one — a local-first personal meeting intelligence substrate (<code>apps/web</code> + <code>apps/macos</code>).</p>
 <p align="center"><a href="../README.md">简体中文</a></p>
+
+## Why Rosō
+
+Many people dread meetings: scrambling to prepare beforehand, staying tense for fear of missing a detail, and facing tedious note-taking cleanup afterward. Rosō exists to flip that feeling—**so you can actually look forward to your next meeting**:
+
+- **Arrive Prepared**: Multi-day calendar scheduling, series context, and structured attendee backgrounds are ready before you join.
+- **Stay Present**: Non-invasive dual-track capture, real-time diarization, and an AI single-writer timeline work quietly in the background so you can focus on the conversation instead of frantically taking notes.
+- **Freedom to Drift**: Lose focus, check a message, or step away without anxiety—the timeline density rail, live transcript, and Rosō AI catch you back up in one click.
+- **Zero Post-Meeting Chore**: End recording to get refined structured notes, extracted action items, and ready-to-share documents or slide decks without manual cleanup.
 
 ## What it does
 
@@ -17,7 +26,7 @@
 ## Features
 
 - **Pre-meeting & Meeting Library (`MeetingsView`)**: Cross-meeting FTS5 full-text search, Work/Life scene filtering, linked follow-up chains (`parentMeetingId`), dual-track vs. mic-only mode selection, and multi-meeting batch plugin execution.
-- **Live Meeting Workspace (`LiveView`)**: Crash-safe dual-track `IncrementalWavWriter`, live transcript with glossary highlighting, opt-in multi-language translation (off by default), KV-cache-friendly single-writer AI timeline evolution, priority selection-note revisions, and read-only Copilot Q&A.
+- **Live Meeting Workspace (`LiveView`)**: Crash-safe dual-track `IncrementalWavWriter`, live transcript with glossary highlighting, opt-in multi-language translation (off by default), KV-cache-friendly single-writer AI timeline evolution, priority selection-note revisions, and read-only Rosō AI Q&A.
 - **Post-Meeting Review & Plugins (`ReviewView`)**: HTTP `Range`-enabled dual-track audio playback with chapter seeking, `MAI-Transcribe-2.5` remote speaker calibration, post-meeting `notes.md` refinement, in-app Python `pptx-deck` slide preview & download, and Node `weekly-report` follow-up email generation.
 - **Visual Settings & Self-Bootstrapping Evals (`SettingsView` & `scripts/`)**: Web settings persisted in `app.sqlite` with live connection probes, deterministic offline pipeline checks (`Eval L1–L5`), and end-to-end dual-track meeting audio replay verification.
 
