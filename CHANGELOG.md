@@ -2,6 +2,12 @@
 
 All notable changes to Rosō are documented in this file.
 
+## [0.3.1] - 2026-12-18
+
+### Changed
+
+- Bump `nocoo/base-ci` to `v2026.27` (`a8a318475855`) and pin Node.js `26.15.1` (CVE-2026-143945).
+
 ## [0.3.0] - 2026-12-17
 
 ### Added
