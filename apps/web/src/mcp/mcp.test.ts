@@ -255,10 +255,12 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		})
 		assert.equal(initLatest.status, 200)
 		const initLatestResult = initLatest.json?.result as
-			| { protocolVersion: string; serverInfo: { name: string } }
+			| { protocolVersion: string; serverInfo: { name: string }; instructions?: string }
 			| undefined
 		assert.equal(initLatestResult?.protocolVersion, '2025-06-18')
 		assert.equal(initLatestResult?.serverInfo.name, 'roso-mcp')
+		assert.match(initLatestResult?.instructions ?? '', /roso:\/\/guide\.md/)
+		assert.match(initLatestResult?.instructions ?? '', /notesReady/)
 
 		const initFallback = await rpc({
 			jsonrpc: '2.0',
@@ -365,6 +367,12 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 			},
 			{
 				jsonrpc: '2.0',
+				id: 25,
+				method: 'resources/read',
+				params: { uri: 'roso://guide.md' },
+			},
+			{
+				jsonrpc: '2.0',
 				id: 20,
 				method: 'resources/read',
 				params: { uri: 'roso://meetings/cal%3Amcp-1/context.md' },
@@ -404,7 +412,7 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 
 		assert.equal((byId.get(3)?.result as { tools: unknown[] })?.tools.length, MCP_TOOLS.length)
 		assert.equal(MCP_TOOLS.length, 10)
-		assert.equal((byId.get(4)?.result as { resources: unknown[] })?.resources.length, 1)
+		assert.equal((byId.get(4)?.result as { resources: unknown[] })?.resources.length, 2)
 		assert.equal(
 			(byId.get(5)?.result as { resourceTemplates: unknown[] })?.resourceTemplates.length,
 			4,
@@ -436,6 +444,10 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		// Resource reads
 		const glossRes = byId.get(19)?.result as { contents: Array<{ text: string }> }
 		assert.match(glossRes.contents[0]?.text ?? '', /QuartzTerm/)
+		const guideRes = byId.get(25)?.result as { contents: Array<{ text: string }> }
+		const guideText = guideRes.contents[0]?.text ?? ''
+		assert.match(guideText, /# Rosō MCP Server/)
+		assert.equal(guideText.startsWith('---'), false)
 		const ctxRes = byId.get(20)?.result as { contents: Array<{ text: string }> }
 		assert.match(ctxRes.contents[0]?.text ?? '', /QuartzSearchKey/)
 

@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
 import webPkg from '../../package.json' with { type: 'json' }
 import {
@@ -11,6 +13,23 @@ import { serializeGlossaryMarkdown } from '../shared/workspaceMarkdown.ts'
 import type { McpDaemonClient } from './daemonClient.ts'
 
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'] as const
+
+export const MCP_SERVER_INSTRUCTIONS = [
+	'Rosō local meeting substrate (Daemon-embedded Streamable HTTP MCP, loopback-only, zero secrets exposed).',
+	'Pre-meeting sync: call upsert_meeting with a stable externalKey (e.g. cal:<uid>), UTC ISO timestamps, and attendees (auto-injected into STT hotwords); use append_meeting_context with mode="upsert_section" and a stable sectionId to avoid duplicate blocks; use update_glossary(action="add") to seed acronyms.',
+	'Post-meeting archive & tasks: poll list_meetings(status="completed", updatedSince, cursor) and gate exports strictly on status==="completed" && !lifecycle.finalizing && lifecycle.notesReady; skip meetings already stamped in metadata; call get_meeting (omits full transcript by default), set_action_status, and patch_meeting_metadata (never store tokens/secrets in metadata).',
+	'Read resource roso://guide.md for the complete tool table, resource URIs, and troubleshooting guide.',
+].join('\n')
+
+const SKILL_GUIDE_PATH = fileURLToPath(
+	new URL('../../../../skills/roso-mcp/SKILL.md', import.meta.url),
+)
+
+function loadGuideMarkdown(): string {
+	if (!existsSync(SKILL_GUIDE_PATH)) return MCP_SERVER_INSTRUCTIONS
+	const raw = readFileSync(SKILL_GUIDE_PATH, 'utf8')
+	return raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, '').trimStart()
+}
 
 export class McpProtocolError extends Error {
 	readonly rpcCode: number
@@ -320,6 +339,12 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
 
 export const MCP_RESOURCES: readonly McpResourceDefinition[] = [
 	{
+		uri: 'roso://guide.md',
+		name: 'Rosō MCP Usage Guide',
+		description: 'External agent workflows, idempotency rules, and troubleshooting guide',
+		mimeType: 'text/markdown',
+	},
+	{
 		uri: 'roso://glossary.md',
 		name: 'Personal Glossary',
 		description: 'Workspace global vocabulary and hotwords Markdown file',
@@ -404,6 +429,7 @@ export class RosoMcpServer {
 				protocolVersion,
 				capabilities: { tools: {}, resources: {} },
 				serverInfo: { name: 'roso-mcp', version: webPkg.version },
+				instructions: MCP_SERVER_INSTRUCTIONS,
 			}
 		}
 		if (method === 'ping') return {}
@@ -438,6 +464,15 @@ export class RosoMcpServer {
 	private async readResource(uri: string): Promise<{
 		contents: Array<{ uri: string; mimeType: string; text: string }>
 	}> {
+		if (uri === 'roso://guide.md') {
+			const { content: text } = truncateUtf8WithNotice(
+				loadGuideMarkdown(),
+				MAX_MCP_RESOURCE_BYTES,
+				'\n\n> [truncated at 256 KiB]\n',
+			)
+			return { contents: [{ uri, mimeType: 'text/markdown', text }] }
+		}
+
 		if (uri === 'roso://glossary.md') {
 			const { terms } = await this.client.request<{ terms: string[] }>('GET', '/api/glossary')
 			const raw = serializeGlossaryMarkdown(terms)

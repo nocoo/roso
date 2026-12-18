@@ -1763,7 +1763,7 @@ export function SettingsView({
 													<Plug className="size-basalt-icon-sm shrink-0" />
 													{t('10 个工具', '10 Tools')}
 												</Badge>
-												<Badge tone="neutral">{t('5 个只读资源', '5 Read-Only Resources')}</Badge>
+												<Badge tone="neutral">{t('6 个只读资源', '6 Read-Only Resources')}</Badge>
 												<Badge tone="neutral">Streamable HTTP</Badge>
 												<Badge tone="neutral">{t('仅限本机回环', 'Loopback Only')}</Badge>
 												<Badge tone="neutral">{t('零密钥暴露', 'Zero Secrets')}</Badge>
@@ -1772,8 +1772,8 @@ export function SettingsView({
 											<Field
 												label={t('MCP 端点 (Streamable HTTP)', 'MCP Endpoint (Streamable HTTP)')}
 												hint={t(
-													'Daemon 启动时自动挂载于本机回环端口，无需单独运行 CLI 或配置仓库路径',
-													'Automatically mounted on loopback when the daemon runs — no separate launch command or repo path required',
+													'Daemon 启动时自动挂载于本机回环端口，握手自带使用说明（roso://guide.md），无需单独运行 CLI',
+													'Automatically mounted on loopback when the daemon runs with built-in protocol instructions (roso://guide.md)',
 												)}
 											>
 												<Input

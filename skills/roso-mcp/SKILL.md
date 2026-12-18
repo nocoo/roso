@@ -1,16 +1,16 @@
 ---
 name: roso-mcp
-description: "Connect and integrate Rosō Daemon-embedded Streamable HTTP MCP (http://127.0.0.1:37068/mcp) and CLI for pre-meeting sync, notes retrieval, and action writeback."
+description: "Integrate external agents with Rosō Streamable HTTP MCP (/mcp) for pre-meeting sync, notes retrieval, and actions."
 ---
 
 # Rosō MCP Server & Open Platform Automation
 
-Rosō embeds a zero-dependency **stateless Streamable HTTP JSON-RPC 2.0 MCP Server** directly inside the local Rosō Daemon (`http://127.0.0.1:37068/mcp`) so it starts and stops automatically with the daemon—no separate launch command or subprocess needed. Full design contract: [docs/05-open-platform-and-mcp.md](../../../docs/05-open-platform-and-mcp.md).
+Rosō embeds a zero-dependency **stateless Streamable HTTP JSON-RPC 2.0 MCP Server** directly inside the local Rosō Daemon (`http://127.0.0.1:37068/mcp`) so it starts and stops automatically with the daemon—no separate launch command or subprocess needed. Full design contract: [docs/05-open-platform-and-mcp.md](../../docs/05-open-platform-and-mcp.md).
 
 ## Prerequisites & Host Configuration
 
 1. Ensure the local Rosō daemon is running (`pnpm run daemon`, default `http://127.0.0.1:37068`; MCP is automatically live at `http://127.0.0.1:37068/mcp`).
-2. Point any MCP host (Antigravity / Claude Code / Cursor / Codex) at the loopback HTTP URL:
+2. Point any external MCP host (Antigravity / Claude Code / Cursor / Codex) at the loopback HTTP URL:
 
 ```json
 {
@@ -23,9 +23,11 @@ Rosō embeds a zero-dependency **stateless Streamable HTTP JSON-RPC 2.0 MCP Serv
 }
 ```
 
+On `initialize`, Rosō returns concise protocol `instructions` directly in the handshake and exposes this complete guide as a read-only MCP resource at `roso://guide.md`.
+
 ## Security & Isolation Boundaries
 
-Implemented in [apps/web/src/mcp/httpTransport.ts](../../../apps/web/src/mcp/httpTransport.ts), [apps/web/src/mcp/daemonClient.ts](../../../apps/web/src/mcp/daemonClient.ts), and [apps/web/src/mcp/server.ts](../../../apps/web/src/mcp/server.ts):
+Implemented in [apps/web/src/mcp/httpTransport.ts](../../apps/web/src/mcp/httpTransport.ts), [apps/web/src/mcp/daemonClient.ts](../../apps/web/src/mcp/daemonClient.ts), and [apps/web/src/mcp/server.ts](../../apps/web/src/mcp/server.ts):
 
 - **Strict loopback transport**: `POST /mcp` validates both `Host` and `Origin` headers to loopback hosts only (`127.0.0.1`, `localhost`, `[::1]`) to block DNS rebinding and cross-site browser requests; payloads are capped at `1 MiB`; internal loopback calls disable HTTP `3xx` redirects (`redirect: 'manual'`).
 - **Strict route allowlist**: Proxies only `/api/meetings*`, `/api/actions*`, `/api/search`, and `/api/glossary*`. Never exposes `/api/settings*`, `/api/sync*`, `/api/providers*`, live recording controls, or `~/.roso/app.sqlite` secrets.
@@ -47,10 +49,11 @@ Implemented in [apps/web/src/mcp/httpTransport.ts](../../../apps/web/src/mcp/htt
 | Post | `set_action_status` | `meetingId`, `actionId`, `done` | Queued via Orchestrator; returns `changed: false` when already equal, `404` if missing, `409` on notes/workspace text mismatch. |
 | Post | `patch_meeting_metadata` | `meetingId` or `externalKey`, `patch` | Top-level shallow merge (`null` deletes key); merged UTF-8 JSON capped at `64 KiB` (`413` rejects whole write). |
 
-## 5 Read-Only MCP Resources
+## 6 Read-Only MCP Resources
 
 All resources return `text/markdown` capped at `256 KiB` UTF-8:
 
+- `roso://guide.md` — this usage guide (workflows, idempotency rules, and guardrails)
 - `roso://glossary.md` — workspace canonical glossary terms
 - `roso://meetings/{id}/context.md` — generated context plus `<!-- roso:external-sections -->` tail
 - `roso://meetings/{id}/notes.md` — post-meeting structured notes
@@ -74,7 +77,7 @@ All resources return `text/markdown` capped at `256 KiB` UTF-8:
 
 ## Companion Automation CLI
 
-For shell scripts and cron jobs without an MCP client ([apps/web/src/cli/index.ts](../../../apps/web/src/cli/index.ts)):
+For shell scripts and cron jobs without an MCP client ([apps/web/src/cli/index.ts](../../apps/web/src/cli/index.ts)):
 
 ```sh
 pnpm run roso -- meetings upsert --external-key cal:101 --title "Weekly Sync" --start 2026-12-19T02:00:00Z --end 2026-12-19T03:00:00Z --series "Engineering" --attendees-json '[{"name":"Alice"}]' --agenda-file ./agenda.md
@@ -91,7 +94,7 @@ node --test apps/web/src/mcp/mcp.test.ts apps/web/src/cli/index.test.ts
 # 2. Quick Streamable HTTP handshake probe against the running local daemon
 curl -sS -X POST http://127.0.0.1:37068/mcp \
   -H 'Content-Type: application/json' \
-  -d '[{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"probe","version":"1.0"},"capabilities":{}}},{"jsonrpc":"2.0","id":2,"method":"tools/list"}]'
+  -d '[{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"probe","version":"1.0"},"capabilities":{}}},{"jsonrpc":"2.0","id":2,"method":"tools/list"}]'
 ```
 
 - **`403 FORBIDDEN_HOST` / `FORBIDDEN_ORIGIN`**: `/mcp` only accepts loopback `Host` and `Origin` headers (`127.0.0.1`, `localhost`, `[::1]`)—never connect through a public or Caddy domain.

@@ -208,10 +208,11 @@ CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
 
 > 注：后续如有需要，可平滑增补只读工具 `ask_vault_ai`，直接复用服务端 `runVaultAiTurn` 进行跨会议深度问答。
 
-### 5.3 MCP Resources（5 个只读 Markdown 资源）
+### 5.3 MCP Resources（6 个只读 Markdown 资源）
 
-直接暴露标准人类可读文本供外部 Agent 引用，单次读取上限 `256 KiB`（UTF-8）：
+直接暴露标准人类可读文本供外部 Agent 引用，单次读取上限 `256 KiB`（UTF-8）；同时 `initialize` 响应自带精简 `instructions` 字段，让外部 Bot 零配置自描述接入：
 
+- `roso://guide.md`（直接由仓根对外分发技能 [skills/roso-mcp/SKILL.md](../skills/roso-mcp/SKILL.md) 提供）
 - `roso://meetings/{id}/context.md`（通过 Daemon 读接口返回，包含 `<!-- roso:external-sections -->` 尾区）
 - `roso://meetings/{id}/notes.md`
 - `roso://meetings/{id}/workspace.md`
@@ -267,7 +268,7 @@ sequenceDiagram
 
 - **数据层**：`vaultSchema.ts` 顺序迁移升级至 Schema v8（仅 `meetings` 表 5 字段 + 2 部分索引，0 新表）、`SyncedMeetingBundle` 显式扩展与冲突消解，以及 `context.md` 受控尾区持久化与 FTS5 同步。
 - **服务层**：Daemon 补齐 `PUT /api/meetings/upsert`（幂等结构化建会/更新）、`PATCH /api/meetings/:id`（扩展排期/参会人/`metadata`/受控段落写入）、`POST /api/glossary/terms`（原子去重追加）、`GET /api/meetings`（`lifecycle` 就绪态与稳定游标）、`GET /api/meetings/:id`（按需裁剪）、`GET /api/actions` 与队列化的幂等 `PATCH /api/meetings/:id/actions/:actionId`。
-- **开放层**：实现 Daemon 内置 `apps/web/src/mcp/`（随 Daemon 自动启停的 Streamable HTTP `/mcp` 端点，10 个核心 Tool + 5 个受限 Markdown Resource，强制 Loopback Host/Origin 与路由白名单）及高频自动化 CLI 子命令。
+- **开放层**：实现 Daemon 内置 `apps/web/src/mcp/`（随 Daemon 自动启停的 Streamable HTTP `/mcp` 端点，10 个核心 Tool + 6 个受限 Markdown Resource + `initialize.instructions` 自描述，强制 Loopback Host/Origin 与路由白名单）及高频自动化 CLI 子命令；对外分发技能位于 `skills/roso-mcp/SKILL.md`。
 - **界面与热词联动**：`MeetingsView` 顶部新增紧凑的「待开会议 / Up Next」分区展示外部写入的 `pre` 会议；开录时自动将 `attendees` 姓名并入本场 STT/翻译热词。
 
 ### Phase 2：会前 / 会中 / 会后 AI 原生体验深化（纯音频 + 文本）
