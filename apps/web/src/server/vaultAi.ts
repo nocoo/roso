@@ -1,3 +1,4 @@
+import { formatPreMeetingBriefForAi } from '../shared/meetingBrief.ts'
 import type {
 	MeetingSummary,
 	PostMeetingNotes,
@@ -40,7 +41,7 @@ export const VAULT_AI_TOOLS: readonly LlmToolDefinition[] = [
 	{
 		name: 'read_meeting_detail',
 		description:
-			'Read structured post-meeting notes (overview, decisions, actions, risks), workspace timeline highlights, entities, annotations, and optional transcript turns for one scoped meeting.',
+			'Read structured post-meeting notes (overview, decisions, actions, risks), pre-meeting context/attendees/agenda, workspace timeline highlights, entities, annotations, and optional transcript turns for one scoped meeting.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -222,8 +223,13 @@ function summarizeMeetingDigest(
 		.slice(0, 8)
 		.map((e) => `${e.name}${e.relation ? `:${e.relation}` : ''}`)
 		.join('、')
+	const attendees = (summary.attendees ?? [])
+		.slice(0, 10)
+		.map((a) => `${a.name}${a.title ? `(${a.title})` : ''}`)
+		.join('、')
 	return [
 		`### [${summary.id}] ${summary.title} (${date} · ${summary.scene}${summary.seriesName ? ` · ${summary.seriesName}` : ''})`,
+		attendees ? `参会人: ${attendees}` : '',
 		`摘要: ${overview}`,
 		decisions ? `决议: ${decisions}` : '',
 		openActions ? `待办: ${openActions}` : '',
@@ -430,6 +436,16 @@ export function executeVaultAiTool(options: {
 					? `Read "${detail.title}"${turnsOut.length > 0 ? ` (${turnsOut.length} turns)` : ''}`
 					: `读取「${detail.title}」${turnsOut.length > 0 ? `（含 ${turnsOut.length} 条逐字稿）` : ''}`,
 		})
+		const contextDoc = vault.readMeetingMarkdown(detail.id, 'context.md', { maxBytes: 12_000 })
+		const preBrief = formatPreMeetingBriefForAi({
+			title: detail.title,
+			agenda: detail.agenda,
+			description: detail.description,
+			attendees: detail.attendees,
+			people: detail.attendees?.length ? vault.listPeople() : [],
+			contextMarkdown: contextDoc?.content ?? '',
+			maxContextChars: 1600,
+		})
 		return {
 			meetingId: detail.id,
 			title: detail.title,
@@ -437,6 +453,9 @@ export function executeVaultAiTool(options: {
 			scene: detail.scene,
 			seriesName: detail.seriesName ?? '',
 			durationSec: detail.durationSec,
+			...(detail.agenda ? { agenda: detail.agenda } : {}),
+			...(preBrief.attendeesBlock ? { attendees: preBrief.attendeesBlock } : {}),
+			...(preBrief.contextBlock ? { preMeetingContext: preBrief.contextBlock } : {}),
 			overview: detail.notes.overview || detail.workspace.executiveSummary.overview,
 			decisions: detail.notes.decisions,
 			actions: detail.notes.actions,

@@ -2150,5 +2150,23 @@ describe('sessionState ViewModel reducer', () => {
 			grouped.unscheduled.map((m) => m.id),
 			['m-pre-3', 'm-bad'],
 		)
+
+		// meeting_status syncs updated metadata (aiHotwords), attendees, agenda, and description to activeDetail
+		let s = createInitialSessionState()
+		s = { ...s, activeDetail: base, meetings: [base] }
+		s = reduceLiveWsEvent(s, {
+			type: 'meeting_status',
+			meeting: {
+				...base,
+				description: 'Updated subtitle',
+				agenda: 'Review Silvermoon',
+				attendees: [{ name: 'Alice Chen' }],
+				metadata: { aiHotwords: ['Silvermoon', 'SOX'] },
+			},
+		})
+		assert.equal(s.activeDetail?.description, 'Updated subtitle')
+		assert.equal(s.activeDetail?.agenda, 'Review Silvermoon')
+		assert.deepEqual(s.activeDetail?.metadata?.aiHotwords, ['Silvermoon', 'SOX'])
+		assert.equal(s.activeDetail?.attendees?.[0]?.name, 'Alice Chen')
 	})
 })

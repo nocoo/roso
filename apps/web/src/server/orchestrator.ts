@@ -11,6 +11,14 @@ import {
 	normalizeLiveTranslateSourceTrack,
 	normalizeLiveTranslateVoice,
 } from '../shared/liveTranslate.ts'
+import {
+	extractAiHotwordsFromMetadata,
+	extractDeterministicHotwordsFromBrief,
+	type FormattedPreMeetingBrief,
+	formatPreMeetingBriefForAi,
+	mergeMeetingHotwords,
+	parseExtractedHotwordsJson,
+} from '../shared/meetingBrief.ts'
 import { buildSpeakerDisplayForPerson, matchPersonInDirectory } from '../shared/peopleMatch.ts'
 import { getSceneTemplate } from '../shared/sceneTemplates.ts'
 import type {
@@ -111,6 +119,7 @@ export const WORKSPACE_SYSTEM_PROMPT = [
 	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS.',
 	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
 	'7. Only when the latest turns clearly signal meeting wrap-up or goodbyes (e.g., 拜拜/散会/今天就到这里/thanks everyone, bye) with no new topic following, call suggest_end_meeting(reason, confidence). Never call it during normal pauses or topic transitions.',
+	'8. Treat PRE_MEETING_ATTENDEES, PRE_MEETING_CONTEXT, and MEETING_HOTWORDS as authoritative background for spelling of people, teams, projects, and acronyms (never fabricate that an agenda item was discussed unless transcripts confirm it). When transcripts contain phonetic/STT misspellings of known pre-meeting names or terms, correct them via refine_transcript_turn or replace_term_globally; when new domain acronyms or participant names emerge mid-meeting, call update_meeting_hotwords to guide ongoing transcription.',
 ].join('\n')
 
 export const WORKSPACE_SYSTEM_PROMPT_EN = [
@@ -124,6 +133,7 @@ export const WORKSPACE_SYSTEM_PROMPT_EN = [
 	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS.',
 	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
 	'7. Only when the latest turns clearly signal meeting wrap-up or goodbyes (e.g., thanks everyone, bye, see you next week, that is a wrap) with no new topic following, call suggest_end_meeting(reason, confidence). Never call it during normal pauses or topic transitions.',
+	'8. Treat PRE_MEETING_ATTENDEES, PRE_MEETING_CONTEXT, and MEETING_HOTWORDS as authoritative background for spelling of people, teams, projects, and acronyms (never claim an agenda item was discussed unless transcripts confirm it). When transcripts contain phonetic/STT misspellings of known pre-meeting names or terms, correct them via refine_transcript_turn or replace_term_globally; when new domain acronyms or participant names emerge mid-meeting, call update_meeting_hotwords to guide ongoing transcription.',
 ].join('\n')
 
 export function getWorkspaceSystemPrompt(locale: UiLocale = 'zh'): string {
@@ -133,7 +143,7 @@ export function getWorkspaceSystemPrompt(locale: UiLocale = 'zh'): string {
 export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	{
 		name: 'read_workspace_node',
-		description: 'Read blocks of one node.',
+		description: 'Read node blocks.',
 		parameters: {
 			type: 'object',
 			properties: { nodeId: { type: 'string' } },
@@ -142,7 +152,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'read_transcript',
-		description: 'Read turns by id range or query (<=20).',
+		description: 'Read turns (<=20).',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -155,7 +165,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'append_timeline_node',
-		description: 'Upsert a topic node.',
+		description: 'Upsert topic node.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -168,7 +178,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'add_block',
-		description: 'Add a block to a node.',
+		description: 'Add block.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -190,7 +200,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'update_block',
-		description: 'Edit or append an existing block.',
+		description: 'Edit/append block.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -207,7 +217,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'remove_block',
-		description: 'Remove a block.',
+		description: 'Delete block.',
 		parameters: {
 			type: 'object',
 			properties: { blockId: { type: 'string' } },
@@ -216,7 +226,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'update_executive_summary',
-		description: 'Update overview, decisions, or actions.',
+		description: 'Update summary/actions.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -234,7 +244,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'upsert_entity',
-		description: 'Upsert/merge entity.',
+		description: 'Upsert entity.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -254,7 +264,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'remove_entity',
-		description: 'Remove an entity.',
+		description: 'Delete entity.',
 		parameters: {
 			type: 'object',
 			properties: { entityId: { type: 'string' } },
@@ -263,7 +273,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'refine_transcript_turn',
-		description: 'Clean fillers and split turn paragraphs.',
+		description: 'Refine turn text.',
 		parameters: {
 			type: 'object',
 			properties: { turnId: { type: 'string' }, text: { type: 'string' } },
@@ -272,7 +282,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'reassign_turn_speakers',
-		description: 'Fix speaker on turns.',
+		description: 'Fix turn speaker.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -289,7 +299,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'update_meeting_meta',
-		description: 'Update title, 1-line subtitle (<=28c zh / <=60c en), or tagIds.',
+		description: 'Set title/subtitle/tags.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -301,7 +311,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'replace_term_globally',
-		description: 'Replace misheard term across meeting.',
+		description: 'Replace misheard term.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -314,7 +324,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'resolve_annotation',
-		description: 'Mark annotation applied.',
+		description: 'Resolve annotation.',
 		parameters: {
 			type: 'object',
 			properties: { annotationId: { type: 'string' }, summary: { type: 'string' } },
@@ -323,7 +333,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'suggest_end_meeting',
-		description: 'Propose auto-ending on clear farewells.',
+		description: 'Suggest meeting end.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -331,6 +341,17 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 				confidence: { type: 'number' },
 			},
 			required: ['reason'],
+		},
+	},
+	{
+		name: 'update_meeting_hotwords',
+		description: 'Add STT hotwords.',
+		parameters: {
+			type: 'object',
+			properties: {
+				hotwords: { type: 'array', items: { type: 'string' } },
+			},
+			required: ['hotwords'],
 		},
 	},
 ]
@@ -1561,6 +1582,8 @@ export class MeetingOrchestrator {
 	private readonly writeLocks = new Map<string, Promise<void>>()
 	private readonly finalizeFailed = new Set<string>()
 	private readonly regenerating = new Set<string>()
+	private readonly activeHotwordExtractions = new Map<string, Promise<string[]>>()
+	private closed = false
 	private telemetrySeq = 0
 
 	private runWithWriteLock<T>(meetingId: string, fn: () => Promise<T> | T): Promise<T> {
@@ -1577,19 +1600,217 @@ export class MeetingOrchestrator {
 		return run
 	}
 
-	buildMeetingHotwords(detail?: Pick<MeetingSummary, 'attendees'> | null): string[] {
+	private getPreMeetingBrief(
+		detail: Pick<MeetingSummary, 'id' | 'title' | 'agenda' | 'description' | 'attendees'>,
+		maxContextChars = 3200,
+	): FormattedPreMeetingBrief {
+		const contextDoc = this.vault.readMeetingMarkdown(detail.id, 'context.md', {
+			maxBytes: 24_000,
+		})
+		const people = detail.attendees?.length ? this.vault.listPeople() : []
+		return formatPreMeetingBriefForAi({
+			title: detail.title,
+			agenda: detail.agenda,
+			description: detail.description,
+			attendees: detail.attendees,
+			people,
+			contextMarkdown: contextDoc?.content ?? '',
+			maxContextChars,
+		})
+	}
+
+	buildMeetingHotwords(
+		detail?:
+			| (Partial<
+					Pick<MeetingSummary, 'id' | 'title' | 'agenda' | 'description' | 'attendees' | 'metadata'>
+			  > & {
+					workspace?: Pick<WorkspaceDocument, 'entities'>
+			  })
+			| null,
+	): string[] {
 		const glossary = this.vault.getGlossary()
-		if (!detail?.attendees?.length) return glossary
-		const merged = new Set<string>()
-		for (const att of detail.attendees) {
-			const clean = att.name.trim()
-			if (clean) merged.add(clean)
+		if (!detail) return glossary
+		const aiHotwords = extractAiHotwordsFromMetadata(detail.metadata)
+		const contextDoc = detail.id
+			? this.vault.readMeetingMarkdown(detail.id, 'context.md', { maxBytes: 24_000 })
+			: null
+		const people = detail.attendees?.length ? this.vault.listPeople() : []
+		const deterministic = extractDeterministicHotwordsFromBrief({
+			title: detail.title,
+			agenda: detail.agenda,
+			description: detail.description,
+			attendees: detail.attendees,
+			people,
+			entities: detail.workspace?.entities,
+			contextMarkdown: contextDoc?.content ?? '',
+		})
+		return mergeMeetingHotwords(
+			[
+				aiHotwords,
+				deterministic.attendeeTerms,
+				deterministic.entityTerms,
+				deterministic.briefTerms,
+				glossary,
+			],
+			200,
+			{ allowStopwords: true },
+		)
+	}
+
+	refreshSessionHotwords(meetingId: string): string[] {
+		const detail = this.vault.getMeeting(meetingId)
+		const hotwords = this.buildMeetingHotwords(detail)
+		const session = this.sessions.get(meetingId)
+		if (session) {
+			session.micStt?.updateHotwords?.(hotwords)
+			session.remoteStt?.updateHotwords?.(hotwords)
 		}
-		for (const term of glossary) {
-			const clean = term.trim()
-			if (clean) merged.add(clean)
+		return hotwords
+	}
+
+	extractMeetingHotwords(meetingId: string, options?: { force?: boolean }): Promise<string[]> {
+		const existing = this.activeHotwordExtractions.get(meetingId)
+		if (existing && !options?.force) return existing
+		const run = this.runExtractMeetingHotwords(meetingId, options).finally(() => {
+			if (this.activeHotwordExtractions.get(meetingId) === run) {
+				this.activeHotwordExtractions.delete(meetingId)
+			}
+		})
+		this.activeHotwordExtractions.set(meetingId, run)
+		return run
+	}
+
+	private async runExtractMeetingHotwords(
+		meetingId: string,
+		options?: { force?: boolean },
+	): Promise<string[]> {
+		if (this.closed || this.discarded.has(meetingId)) return []
+		const detail = this.vault.getMeeting(meetingId)
+		if (!detail) return []
+		const brief = this.getPreMeetingBrief(detail, 3200)
+		const existingAiHotwords = extractAiHotwordsFromMetadata(detail.metadata)
+		const prevFingerprint =
+			typeof detail.metadata?.aiHotwordsFingerprint === 'string'
+				? detail.metadata.aiHotwordsFingerprint
+				: undefined
+		if (!brief.hasMaterials) return existingAiHotwords
+		if (!options?.force && existingAiHotwords.length > 0 && prevFingerprint === brief.fingerprint) {
+			this.refreshSessionHotwords(meetingId)
+			return existingAiHotwords
 		}
-		return [...merged]
+
+		const contextDoc = this.vault.readMeetingMarkdown(detail.id, 'context.md', {
+			maxBytes: 24_000,
+		})
+		const people = detail.attendees?.length ? this.vault.listPeople() : []
+		const deterministic = extractDeterministicHotwordsFromBrief({
+			title: detail.title,
+			agenda: detail.agenda,
+			description: detail.description,
+			attendees: detail.attendees,
+			people,
+			entities: detail.workspace.entities,
+			contextMarkdown: contextDoc?.content ?? '',
+		})
+
+		const systemPrompt =
+			'Extract high-signal speech-recognition (STT) hotwords from pre-meeting materials and attendee roster. Output STRICT JSON only: {"hotwords": string[]}. Include participant full names and English/Chinese aliases or first names likely spoken aloud, product/project/team codenames, internal acronyms, domain jargon, and organization names (max 40 items, ordered by transcription difficulty/importance). Exclude generic words, dates, URLs, and full sentences.'
+		const userPrompt = [
+			`Meeting Title: ${detail.title}`,
+			...(detail.description ? [`Description: ${detail.description}`] : []),
+			...(detail.agenda ? [`Agenda: ${detail.agenda}`] : []),
+			...(brief.attendeesBlock ? [`Attendees:\n${brief.attendeesBlock}`] : []),
+			...(brief.contextBlock ? [`Pre-Meeting Context:\n${brief.contextBlock}`] : []),
+		].join('\n\n')
+
+		const telemetryId = this.emitTelemetry({
+			kind: 'workspace',
+			status: 'running',
+			label: '提取会议热词…',
+			meetingId,
+		})
+		const t0 = performance.now()
+		const llm = this.getLlm()
+		let llmUsage: LlmTokenUsage | undefined
+		let llmTerms: string[] = []
+		let failed = false
+		try {
+			const raw = await llm.generateText({
+				systemPrompt,
+				userPrompt,
+				reasoningEffort: 'low',
+				onUsage: (u) => {
+					llmUsage = u
+				},
+			})
+			llmTerms = parseExtractedHotwordsJson(raw)
+			const latencyMs = Math.round(performance.now() - t0)
+			this.recordUsage({
+				meetingId,
+				category: 'llm_workspace',
+				operation: 'extract_hotwords',
+				provider: llm.id,
+				model: llm.modelName ?? llm.id,
+				status: llmTerms.length > 0 ? 'ok' : 'fallback',
+				requestCount: llmUsage?.httpRequests ?? 1,
+				inputTokens: llmUsage?.inputTokens ?? 0,
+				outputTokens: llmUsage?.outputTokens ?? 0,
+				cachedTokens: llmUsage?.cachedTokens ?? 0,
+				tokenEstimated: llmUsage?.estimated ?? false,
+				inputChars: systemPrompt.length + userPrompt.length,
+				outputChars: raw.length,
+				latencyMs,
+			})
+		} catch (err) {
+			failed = true
+			const latencyMs = Math.round(performance.now() - t0)
+			this.recordUsage({
+				meetingId,
+				category: 'llm_workspace',
+				operation: 'extract_hotwords',
+				provider: llm.id,
+				model: llm.modelName ?? llm.id,
+				status: 'error',
+				requestCount: llmUsage?.httpRequests ?? 1,
+				inputChars: systemPrompt.length + userPrompt.length,
+				latencyMs,
+			})
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'workspace',
+				status: 'fallback',
+				label: '热词提取降级为本地规则',
+				detail: err instanceof Error ? err.message : undefined,
+				latencyMs,
+				meetingId,
+			})
+		}
+
+		const merged = mergeMeetingHotwords(
+			[llmTerms, deterministic.attendeeTerms, deterministic.briefTerms, existingAiHotwords],
+			50,
+		)
+		if (this.closed || this.discarded.has(meetingId)) return merged
+
+		if (merged.length > 0) {
+			const updated = this.vault.updateMeetingAiHotwords(meetingId, merged, brief.fingerprint)
+			if (updated) {
+				this.emit({ type: 'meeting_status', meeting: updated })
+			}
+		}
+		if (!failed) {
+			this.emitTelemetry({
+				id: telemetryId,
+				kind: 'workspace',
+				status: 'ok',
+				label: merged.length > 0 ? `已提取 ${merged.length} 个会议热词` : '无额外会议热词',
+				detail: merged.slice(0, 6).join(', ') || undefined,
+				latencyMs: Math.round(performance.now() - t0),
+				meetingId,
+			})
+		}
+		this.refreshSessionHotwords(meetingId)
+		return merged
 	}
 
 	isMeetingNotesReady(
@@ -2138,6 +2359,7 @@ export class MeetingOrchestrator {
 
 		if (matchedPerson) {
 			this.vault.linkPersonToMeeting(meetingId, matchedPerson.id)
+			this.refreshSessionHotwords(meetingId)
 		}
 
 		return {
@@ -2573,6 +2795,7 @@ export class MeetingOrchestrator {
 		)
 		this.finalizeFailed.delete(meetingId)
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
+		void this.extractMeetingHotwords(meetingId).catch(() => {})
 		this.emitLiveTranslateState(session)
 		this.emit({
 			type: 'ai_status',
@@ -4346,7 +4569,7 @@ export class MeetingOrchestrator {
 		try {
 			const phrases = await stt.transcribeFile({
 				wavPath: remoteWav,
-				hotwords: this.buildMeetingHotwords(this.vault.getMeetingSummary(meetingId)),
+				hotwords: this.buildMeetingHotwords(detail),
 			})
 			const latencyMs = Math.round(performance.now() - t0)
 			const outputChars = phrases.reduce((sum, p) => sum + p.text.length, 0)
@@ -4553,15 +4776,18 @@ export class MeetingOrchestrator {
 		const locale = this.getLocale()
 		const notesSystemPrompt =
 			locale === 'en'
-				? 'Synthesize post-meeting notes from the provided meeting workspace and transcript. Output strict JSON with keys: title (string, concise final meeting title 3-10 words reflecting the actual discussion), tags (string[], optional 0-3 tags chosen STRICTLY from Available Tags by exact name or id — never invent tags not in Available Tags), overview (string), decisions (string[]), actions (Array<{id:string,text:string,owner?:string,done:boolean}>), risks (string[]), chapters (Array<{at:number,label:string}>). Output all prose in concise, natural English while keeping proper nouns and identifiers verbatim.'
-				: 'Synthesize post-meeting notes from the provided meeting workspace and transcript. Output strict JSON with keys: title (string, concise final meeting title 6-24 chars reflecting the actual discussion), tags (string[], optional 0-3 tags chosen STRICTLY from Available Tags by exact name or id — never invent tags not in Available Tags), overview (string), decisions (string[]), actions (Array<{id:string,text:string,owner?:string,done:boolean}>), risks (string[]), chapters (Array<{at:number,label:string}>). Use Chinese while keeping technical identifiers verbatim.'
+				? 'Synthesize post-meeting notes from the provided meeting workspace and transcript. Use Pre-Meeting Attendees and Pre-Meeting Context for accurate spelling of names, roles, and domain terms, but only report decisions/actions/topics actually grounded in the meeting. Output strict JSON with keys: title (string, concise final meeting title 3-10 words reflecting the actual discussion), tags (string[], optional 0-3 tags chosen STRICTLY from Available Tags by exact name or id — never invent tags not in Available Tags), overview (string), decisions (string[]), actions (Array<{id:string,text:string,owner?:string,done:boolean}>), risks (string[]), chapters (Array<{at:number,label:string}>). Output all prose in concise, natural English while keeping proper nouns and identifiers verbatim.'
+				: 'Synthesize post-meeting notes from the provided meeting workspace and transcript. Use Pre-Meeting Attendees and Pre-Meeting Context for accurate spelling of names, roles, and domain terms, but only report decisions/actions/topics actually grounded in the meeting. Output strict JSON with keys: title (string, concise final meeting title 6-24 chars reflecting the actual discussion), tags (string[], optional 0-3 tags chosen STRICTLY from Available Tags by exact name or id — never invent tags not in Available Tags), overview (string), decisions (string[]), actions (Array<{id:string,text:string,owner?:string,done:boolean}>), risks (string[]), chapters (Array<{at:number,label:string}>). Use Chinese while keeping technical identifiers verbatim.'
 		const llm = this.getLlm()
 		const operation = focus?.trim() ? 'regenerate_notes' : 'synthesize_notes'
+		const brief = this.getPreMeetingBrief(detail, 2400)
 		const userPrompt = [
 			`Meeting: ${detail.title} (${detail.scene})`,
 			`Scene Guidance: ${getSceneTemplate(detail.scene, locale).promptGuidance}`,
 			...(focus?.trim() ? [`User Rewrite Focus: ${focus.trim()}`] : []),
 			`Agenda: ${detail.agenda || 'N/A'}`,
+			...(brief.attendeesBlock ? [`Pre-Meeting Attendees:\n${brief.attendeesBlock}`] : []),
+			...(brief.contextBlock ? [`Pre-Meeting Context:\n${brief.contextBlock}`] : []),
 			`Available Tags: ${JSON.stringify(availableTags.map((t) => ({ id: t.id, name: t.name })))}`,
 			`Entities: ${JSON.stringify(detail.workspace.entities)}`,
 			`Live Executive Summary: ${JSON.stringify(detail.workspace.executiveSummary)}`,
@@ -4960,6 +5186,8 @@ export class MeetingOrchestrator {
 		const availableTags = this.vault.listTags().map((t) => ({ id: t.id, name: t.name }))
 		const delta = selectDeltaTurnsForPrompt(detail.turns, progress)
 		const outline = buildWorkspaceOutline(workspace)
+		const brief = this.getPreMeetingBrief(detail, 2800)
+		const meetingHotwords = this.buildMeetingHotwords(detail)
 
 		const promptSections = [
 			`RUN_MODE: ${runMode.toUpperCase()}`,
@@ -4970,7 +5198,9 @@ export class MeetingOrchestrator {
 			`AVAILABLE_TAGS: ${JSON.stringify(availableTags)}`,
 			`SCENE_TEMPLATE_GUIDANCE: ${getSceneTemplate(detail.scene, this.getLocale()).promptGuidance}`,
 			`AGENDA: ${detail.agenda || '(none)'}`,
-			`GLOSSARY: ${this.vault.getGlossary().slice(0, 40).join(', ')}`,
+			...(brief.attendeesBlock ? [`PRE_MEETING_ATTENDEES:\n${brief.attendeesBlock}`] : []),
+			...(brief.contextBlock ? [`PRE_MEETING_CONTEXT:\n${brief.contextBlock}`] : []),
+			`MEETING_HOTWORDS: ${meetingHotwords.slice(0, 60).join(', ')}`,
 			`ROSO_PROGRESS: ${JSON.stringify(progress)}`,
 			...(this.sessions.has(meetingId)
 				? [
@@ -5321,7 +5551,26 @@ export class MeetingOrchestrator {
 						this.emit({ type: 'notes_updated', meetingId, notes })
 					}
 				}
+				const currentSummary = this.vault.getMeetingSummary(meetingId)
+				const prevHotwords = extractAiHotwordsFromMetadata(currentSummary?.metadata)
+				const nextHotwords = mergeMeetingHotwords([[right], prevHotwords], 60)
+				const updatedSummary = this.vault.updateMeetingAiHotwords(meetingId, nextHotwords)
+				if (updatedSummary) this.emit({ type: 'meeting_status', meeting: updatedSummary })
+				this.refreshSessionHotwords(meetingId)
 				return { ok: true, wrong, right, turnsUpdated, workspaceUpdated, notesUpdated }
+			}
+
+			if (call.name === 'update_meeting_hotwords') {
+				const rawTerms = Array.isArray(args.hotwords)
+					? args.hotwords.filter((item): item is string => typeof item === 'string')
+					: []
+				const currentSummary = this.vault.getMeetingSummary(meetingId)
+				const existingTerms = extractAiHotwordsFromMetadata(currentSummary?.metadata)
+				const nextTerms = mergeMeetingHotwords([rawTerms, existingTerms], 60)
+				const updatedSummary = this.vault.updateMeetingAiHotwords(meetingId, nextTerms)
+				if (updatedSummary) this.emit({ type: 'meeting_status', meeting: updatedSummary })
+				const activeHotwords = this.refreshSessionHotwords(meetingId)
+				return { ok: true, count: nextTerms.length, activeCount: activeHotwords.length }
 			}
 
 			if (call.name === 'suggest_end_meeting') {
@@ -5481,6 +5730,7 @@ export class MeetingOrchestrator {
 				}
 
 				this.vault.saveWorkspace(meetingId, workspace)
+				this.refreshSessionHotwords(meetingId)
 				this.emit({
 					type: 'workspace_updated',
 					meetingId,
@@ -5692,10 +5942,15 @@ export class MeetingOrchestrator {
 		const llm = this.getLlm()
 		const systemPrompt =
 			locale === 'en'
-				? 'You are Rosō meeting copilot. Answer concisely in English based ONLY on the provided meeting workspace, post-meeting notes, and transcript.'
-				: 'You are Rosō meeting copilot. Answer concisely in Chinese based ONLY on the provided meeting workspace, post-meeting notes, and transcript. Keep technical identifiers in English.'
+				? 'You are Rosō meeting copilot. Answer concisely in English based ONLY on the provided pre-meeting materials (agenda, attendees, context), meeting workspace, post-meeting notes, and transcript.'
+				: 'You are Rosō meeting copilot. Answer concisely in Chinese based ONLY on the provided pre-meeting materials (agenda, attendees, context), meeting workspace, post-meeting notes, and transcript. Keep technical identifiers in English.'
+		const brief = this.getPreMeetingBrief(detail, 3200)
 		const userPrompt = [
 			`Meeting: ${detail.title} (${detail.scene})`,
+			...(detail.description ? [`Description: ${detail.description}`] : []),
+			...(detail.agenda ? [`Agenda: ${detail.agenda}`] : []),
+			...(brief.attendeesBlock ? [`Pre-Meeting Attendees:\n${brief.attendeesBlock}`] : []),
+			...(brief.contextBlock ? [`Pre-Meeting Context:\n${brief.contextBlock}`] : []),
 			`Entities: ${JSON.stringify(detail.workspace.entities)}`,
 			`Executive Summary: ${JSON.stringify(detail.workspace.executiveSummary)}`,
 			`Post-Meeting Notes: ${JSON.stringify(detail.notes)}`,
@@ -6595,6 +6850,7 @@ export class MeetingOrchestrator {
 	}
 
 	async closeAll(): Promise<void> {
+		this.closed = true
 		for (const [meetingId, queue] of this.queues) {
 			this.discarded.add(meetingId)
 			queue.annotations.length = 0
@@ -6602,6 +6858,11 @@ export class MeetingOrchestrator {
 			queue.forceConsolidation = false
 		}
 		this.queues.clear()
+		const pendingHotwords = [...this.activeHotwordExtractions.values()]
+		this.activeHotwordExtractions.clear()
+		if (pendingHotwords.length > 0) {
+			await Promise.allSettled(pendingHotwords)
+		}
 		for (const lane of this.translationLanes.values()) {
 			lane.generation += 1
 			lane.pending.length = 0

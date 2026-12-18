@@ -34,6 +34,7 @@ import {
 	validateExternalContextSections,
 	validateScheduledRange,
 } from '../shared/contextSections.ts'
+import { mergeMeetingHotwords } from '../shared/meetingBrief.ts'
 import type {
 	ActionItem,
 	AggregatedActionItem,
@@ -1844,6 +1845,64 @@ export class WorkspaceVault {
 			this.markSyncDirty('meeting', meetingId, 'upsert')
 		})
 		return this.getMeeting(meetingId)
+	}
+
+	updateMeetingAiHotwords(
+		meetingId: string,
+		hotwords: readonly string[],
+		fingerprint?: string,
+	): MeetingSummary | null {
+		const existing = this.getMeetingSummary(meetingId)
+		if (!existing) return null
+		const cleaned = mergeMeetingHotwords([hotwords], 60)
+		const prevHotwords = Array.isArray(existing.metadata?.aiHotwords)
+			? existing.metadata.aiHotwords
+			: []
+		const prevFingerprint =
+			typeof existing.metadata?.aiHotwordsFingerprint === 'string'
+				? existing.metadata.aiHotwordsFingerprint
+				: undefined
+		const nextFingerprint = fingerprint ?? prevFingerprint
+		if (
+			canonicalJsonEqual(prevHotwords, cleaned) &&
+			(fingerprint === undefined || prevFingerprint === nextFingerprint)
+		) {
+			return existing
+		}
+		const nowIso = new Date().toISOString()
+		const buildPatch = (terms: string[]): Record<string, unknown> => ({
+			aiHotwords: terms,
+			...(nextFingerprint ? { aiHotwordsFingerprint: nextFingerprint } : {}),
+			aiHotwordsUpdatedAt: nowIso,
+		})
+		let mergedMeta: Record<string, unknown>
+		try {
+			mergedMeta = shallowMergeMetadata(
+				existing.metadata,
+				buildPatch(cleaned),
+				MAX_METADATA_BYTES,
+			).merged
+		} catch {
+			// If external metadata is already near MAX_METADATA_BYTES, keep a compact subset without failing
+			mergedMeta = shallowMergeMetadata(
+				existing.metadata,
+				buildPatch(cleaned.slice(0, 15)),
+				MAX_METADATA_BYTES,
+			).merged
+		}
+		this.transaction(() => {
+			this.db
+				.prepare('UPDATE meetings SET metadata_json = ?, updated_at = ? WHERE id = ?')
+				.run(JSON.stringify(mergedMeta), nowIso, meetingId)
+			this.markSyncDirty('meeting', meetingId, 'upsert')
+		})
+		const updated = this.getMeetingSummary(meetingId) as MeetingSummary
+		writeFileSync(
+			join(this.meetingDir(updated.dirName), 'meta.json'),
+			`${JSON.stringify(updated, null, 2)}\n`,
+			'utf8',
+		)
+		return updated
 	}
 
 	private queryMeetingsFtsIds(trigramQuery: string): string[] {

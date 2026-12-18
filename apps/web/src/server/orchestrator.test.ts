@@ -3963,4 +3963,188 @@ describe('MeetingOrchestrator', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('feeds pre-meeting materials & attendees to all Rosō AI surfaces and extracts live STT hotwords', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-brief-'))
+		const vault = new WorkspaceVault(dir)
+		const seenInitialHotwords: string[][] = []
+		const seenUpdatedHotwords: string[][] = []
+		const seenWorkspacePrompts: string[] = []
+		const seenGenerateTextPrompts: Array<{ systemPrompt: string; userPrompt: string }> = []
+		let extractCallCount = 0
+		let failExtraction = false
+
+		const customStt: SttProvider = {
+			id: 'mock-hotword-stt',
+			modelName: 'gpt-4o-transcribe',
+			capabilities: {
+				supportsStreaming: true,
+				supportsDiarization: false,
+				supportsHotwords: true,
+				supportedLanguages: ['zh', 'en'],
+			},
+			async createStreamSession(options) {
+				seenInitialHotwords.push([...(options.hotwords ?? [])])
+				return {
+					pushPcm: () => {},
+					commit: () => {},
+					updateHotwords: (next) => {
+						seenUpdatedHotwords.push([...next])
+					},
+					close: async () => {},
+				}
+			},
+		}
+
+		const customLlm: LlmProvider = {
+			id: 'mock-brief-llm',
+			modelName: 'mock-brief-llm',
+			async generateText(opts) {
+				seenGenerateTextPrompts.push({
+					systemPrompt: opts.systemPrompt,
+					userPrompt: opts.userPrompt,
+				})
+				if (opts.systemPrompt.includes('speech-recognition (STT) hotwords')) {
+					extractCallCount += 1
+					if (failExtraction) {
+						throw new Error('temporary llm timeout')
+					}
+					return JSON.stringify({
+						hotwords: ['Silvermoon', 'Devil Duck', 'Qihong Wang', 'SOX'],
+					})
+				}
+				if (opts.systemPrompt.includes('Synthesize post-meeting notes')) {
+					return JSON.stringify({
+						title: 'SOX + OPG Weekly',
+						overview: 'Reviewed Silvermoon timeline with Qihong Wang.',
+						decisions: ['Adopt Silvermoon in SOX'],
+						actions: [],
+						risks: [],
+						chapters: [{ at: 0, label: 'Silvermoon' }],
+					})
+				}
+				return 'Qihong Wang leads the SOX platform and Silvermoon is on the agenda.'
+			},
+			async generateWithTools(opts) {
+				seenWorkspacePrompts.push(opts.userPrompt)
+				const res = await opts.executeTool({
+					id: 'tc-hw-1',
+					name: 'update_meeting_hotwords',
+					arguments: { hotwords: ['KustoX', 'Silvermoon'] },
+				})
+				assert.equal((res as { ok?: boolean }).ok, true)
+				return { text: 'done', toolCalls: [] }
+			},
+		}
+
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => customStt,
+			getLlmProvider: () => customLlm,
+			periodicIntervalMs: 60_000,
+		})
+
+		try {
+			vault.upsertPerson({
+				name: 'Qihong Wang',
+				aliases: ['Qihong'],
+				title: 'Principal EM',
+				background: 'Leads SOX China Eng',
+			})
+			const mtg = vault.createMeeting({
+				title: 'SOX + OPG Weekly',
+				agenda: 'Review Silvermoon rollout plan',
+				attendees: [{ name: 'Qihong Wang' }, { name: 'Ramesh R', title: 'VP' }],
+			})
+			vault.updateMeetingOpenMeta(mtg.id, {
+				context: {
+					mode: 'upsert_section',
+					sectionId: 'brief',
+					title: '会前背景',
+					content: '通讯组：OPG-Core\n#### 术语\nSOX、EPG、Silvermoon',
+				},
+			})
+
+			// 1. startMeeting passes deterministic brief + attendee/alias hotwords immediately & triggers Rosō AI hotword extraction
+			await orch.startMeeting(mtg.id)
+			assert.ok(seenInitialHotwords.length > 0)
+			assert.ok(seenInitialHotwords[0]?.includes('Qihong Wang'))
+			assert.ok(seenInitialHotwords[0]?.includes('Qihong'))
+			assert.ok(seenInitialHotwords[0]?.includes('OPG-Core'))
+			assert.ok(seenInitialHotwords[0]?.includes('Silvermoon'))
+
+			const extracted = await orch.extractMeetingHotwords(mtg.id)
+			assert.ok(extracted.includes('Devil Duck'))
+			assert.ok(extracted.includes('Silvermoon'))
+			const storedAfterExtract = vault.getMeetingSummary(mtg.id)
+			const aiHotwords = storedAfterExtract?.metadata?.aiHotwords
+			assert.ok(Array.isArray(aiHotwords))
+			assert.ok(aiHotwords.includes('Devil Duck'))
+			assert.ok(seenUpdatedHotwords.some((list) => list.includes('Devil Duck')))
+
+			// Fingerprint cache avoids redundant LLM calls when materials are unchanged
+			const callsBeforeRepeat = extractCallCount
+			await orch.extractMeetingHotwords(mtg.id)
+			assert.equal(extractCallCount, callsBeforeRepeat)
+
+			// Force re-extract under LLM error degrades cleanly to deterministic hotwords
+			failExtraction = true
+			const fallbackExtracted = await orch.extractMeetingHotwords(mtg.id, { force: true })
+			assert.ok(fallbackExtracted.includes('Qihong Wang'))
+			assert.ok(fallbackExtracted.includes('Silvermoon'))
+			failExtraction = false
+
+			// 2. Live Workspace Agent sees PRE_MEETING_ATTENDEES, PRE_MEETING_CONTEXT, MEETING_HOTWORDS and can update hotwords mid-meeting
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-brief-1',
+				at: '00:05',
+				track: 'remote',
+				speaker: '远端-1',
+				text: 'Let us check KustoX telemetry for Silvermoon today.',
+				startMs: 5000,
+				endMs: 9000,
+				final: true,
+			})
+			await orch.submitAnnotation({
+				meetingId: mtg.id,
+				scope: 'transcript',
+				targetId: 't-brief-1',
+				quote: 'KustoX',
+				note: 'Add KustoX as hotword',
+			})
+			await new Promise((r) => setTimeout(r, 80))
+			assert.ok(seenWorkspacePrompts.length > 0)
+			assert.match(seenWorkspacePrompts[0] ?? '', /PRE_MEETING_ATTENDEES:/)
+			assert.match(seenWorkspacePrompts[0] ?? '', /Qihong Wang \[aka: Qihong\]/)
+			assert.match(seenWorkspacePrompts[0] ?? '', /PRE_MEETING_CONTEXT:/)
+			assert.match(seenWorkspacePrompts[0] ?? '', /OPG-Core/)
+			assert.match(seenWorkspacePrompts[0] ?? '', /MEETING_HOTWORDS:.*Devil Duck/)
+			assert.ok(seenUpdatedHotwords.some((list) => list.includes('KustoX')))
+
+			// 3. Live / Review Rosō AI Chat sees pre-meeting attendees and context
+			const reply = await orch.askCopilot(mtg.id, 'Who is Qihong Wang and what is on the agenda?')
+			assert.match(reply, /Qihong Wang/)
+			const copilotPrompt = seenGenerateTextPrompts.find((p) =>
+				p.systemPrompt.includes('meeting copilot'),
+			)
+			assert.ok(copilotPrompt)
+			assert.match(copilotPrompt.userPrompt, /Pre-Meeting Attendees:/)
+			assert.match(copilotPrompt.userPrompt, /Qihong Wang \[aka: Qihong\]/)
+			assert.match(copilotPrompt.userPrompt, /Pre-Meeting Context:/)
+			assert.match(copilotPrompt.userPrompt, /OPG-Core/)
+
+			// 4. Post-meeting notes synthesis also receives pre-meeting attendees and context
+			await orch.endMeeting(mtg.id, { asyncFinalize: false })
+			const notesPrompt = seenGenerateTextPrompts.find((p) =>
+				p.systemPrompt.includes('Synthesize post-meeting notes'),
+			)
+			assert.ok(notesPrompt)
+			assert.match(notesPrompt.userPrompt, /Pre-Meeting Attendees:/)
+			assert.match(notesPrompt.userPrompt, /Pre-Meeting Context:/)
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })

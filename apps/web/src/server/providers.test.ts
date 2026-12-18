@@ -9,6 +9,7 @@ import {
 	buildGeminiLiveWsUrl,
 	buildLarkyMaiBatchUrl,
 	buildLarkyMaiRealtimeWsUrl,
+	buildRealtimeHotwordPrompt,
 	dedupeHypothesis,
 	endsWithSentenceBoundary,
 	GeminiSttProvider,
@@ -29,6 +30,7 @@ import {
 	splitAtClauseBoundary,
 	splitAtSentenceBoundary,
 	stripGraduatedPrefix,
+	supportsMaiRealtimePrompt,
 	trimConsumedHypothesis,
 } from './providers.ts'
 import type { LlmTokenUsage } from './usageStats.ts'
@@ -1928,5 +1930,185 @@ describe('STT and LLM Providers', () => {
 		})
 		assert.equal(mockUsage?.estimated, true)
 		assert.ok((mockUsage?.inputTokens ?? 0) >= 1)
+	})
+
+	it('handles Larky MAI realtime hotword prompts, live updateHotwords, and invalid_value fallback', async () => {
+		assert.equal(supportsMaiRealtimePrompt(''), false)
+		assert.equal(supportsMaiRealtimePrompt('MAI-Transcribe-2-Streaming'), false)
+		assert.equal(supportsMaiRealtimePrompt('mai-transcribe-2'), false)
+		assert.equal(supportsMaiRealtimePrompt('gpt-4o-transcribe'), true)
+		assert.equal(supportsMaiRealtimePrompt('MAI-Transcribe-2.5-Streaming'), true)
+
+		assert.equal(buildRealtimeHotwordPrompt([]), undefined)
+		assert.equal(buildRealtimeHotwordPrompt(['   ']), undefined)
+		const prompt = buildRealtimeHotwordPrompt(['SOX', 'Silvermoon', 'Alice Chen'])
+		assert.equal(prompt, 'Domain terms and participant names: SOX, Silvermoon, Alice Chen.')
+		const huge = buildRealtimeHotwordPrompt(
+			Array.from({ length: 100 }, (_, i) => `LongTermName_${i}`),
+		)
+		assert.ok(huge && huge.length <= 660)
+
+		// 1. MAI-Transcribe-2-Streaming must NOT send prompt and ignores updateHotwords
+		const sentMai2: Array<Record<string, unknown>> = []
+		const mai2 = new LarkyMaiSttProvider({
+			baseUrl: 'https://larky.example.com/mai',
+			apiKey: 'lky_test',
+			streamingDeployment: 'MAI-Transcribe-2-Streaming',
+			createWebSocket: () => {
+				const ws = new EventEmitter() as EventEmitter & {
+					readyState: number
+					send: (data: string) => void
+					close: () => void
+					terminate: () => void
+				}
+				ws.readyState = 1
+				ws.send = (data: string) => {
+					const msg = JSON.parse(data) as Record<string, unknown>
+					sentMai2.push(msg)
+					if (msg.type === 'session.update') {
+						setImmediate(() =>
+							ws.emit('message', Buffer.from(JSON.stringify({ type: 'session.updated' }))),
+						)
+					}
+				}
+				ws.close = () => {
+					ws.readyState = 3
+				}
+				ws.terminate = ws.close
+				setImmediate(() => ws.emit('open'))
+				return ws as unknown as WebSocket
+			},
+		})
+		const s1 = await mai2.createStreamSession({
+			track: 'remote',
+			hotwords: ['SOX', 'Silvermoon'],
+			onEvent: () => {},
+		})
+		const initialTrans1 = (
+			((sentMai2[0]?.session as Record<string, unknown>)?.audio as Record<string, unknown>)
+				?.input as Record<string, unknown>
+		)?.transcription as Record<string, unknown>
+		assert.equal(initialTrans1.prompt, undefined)
+		s1.updateHotwords?.(['SOX', 'OPG'])
+		assert.equal(sentMai2.filter((m) => m.type === 'session.update').length, 1)
+		await s1.close()
+
+		// 2. Prompt-capable deployment sends initial prompt & live session.update via updateHotwords (deduped)
+		const sentGpt: Array<Record<string, unknown>> = []
+		const gptProvider = new LarkyMaiSttProvider({
+			baseUrl: 'https://larky.example.com/mai',
+			apiKey: 'lky_test',
+			streamingDeployment: 'gpt-4o-transcribe',
+			createWebSocket: () => {
+				const ws = new EventEmitter() as EventEmitter & {
+					readyState: number
+					send: (data: string) => void
+					close: () => void
+					terminate: () => void
+				}
+				ws.readyState = 1
+				ws.send = (data: string) => {
+					const msg = JSON.parse(data) as Record<string, unknown>
+					sentGpt.push(msg)
+					if (msg.type === 'session.update') {
+						setImmediate(() =>
+							ws.emit('message', Buffer.from(JSON.stringify({ type: 'session.updated' }))),
+						)
+					}
+				}
+				ws.close = () => {
+					ws.readyState = 3
+				}
+				ws.terminate = ws.close
+				setImmediate(() => ws.emit('open'))
+				return ws as unknown as WebSocket
+			},
+		})
+		const s2 = await gptProvider.createStreamSession({
+			track: 'remote',
+			language: 'en',
+			hotwords: ['SOX'],
+			onEvent: () => {},
+		})
+		s2.updateHotwords?.(['SOX']) // duplicate -> ignored
+		s2.updateHotwords?.(['SOX', 'Silvermoon']) // new -> sends session.update
+		const updates2 = sentGpt.filter((m) => m.type === 'session.update')
+		assert.equal(updates2.length, 2)
+		const prompt1 = (
+			((updates2[0]?.session as Record<string, unknown>)?.audio as Record<string, unknown>)
+				?.input as Record<string, unknown>
+		)?.transcription as Record<string, unknown>
+		const prompt2 = (
+			((updates2[1]?.session as Record<string, unknown>)?.audio as Record<string, unknown>)
+				?.input as Record<string, unknown>
+		)?.transcription as Record<string, unknown>
+		assert.match(String(prompt1.prompt), /SOX/)
+		assert.match(String(prompt2.prompt), /Silvermoon/)
+		await s2.close()
+
+		// 3. Server rejecting transcription.prompt triggers clean automatic retry without prompt
+		const sentFallback: Array<Record<string, unknown>> = []
+		const emittedErrors: SttTranscriptEvent[] = []
+		const fallbackProvider = new LarkyMaiSttProvider({
+			baseUrl: 'https://larky.example.com/mai',
+			apiKey: 'lky_test',
+			streamingDeployment: 'future-transcribe-model',
+			createWebSocket: () => {
+				const ws = new EventEmitter() as EventEmitter & {
+					readyState: number
+					send: (data: string) => void
+					close: () => void
+					terminate: () => void
+				}
+				ws.readyState = 1
+				ws.send = (data: string) => {
+					const msg = JSON.parse(data) as Record<string, unknown>
+					sentFallback.push(msg)
+					if (msg.type === 'session.update') {
+						const trans = (
+							((msg.session as Record<string, unknown>)?.audio as Record<string, unknown>)
+								?.input as Record<string, unknown>
+						)?.transcription as Record<string, unknown>
+						setImmediate(() => {
+							if (trans?.prompt) {
+								ws.emit(
+									'message',
+									Buffer.from(
+										JSON.stringify({
+											type: 'error',
+											error: {
+												code: 'invalid_value',
+												param: 'session.audio.input.transcription.prompt',
+												message: "The 'prompt' parameter is not supported for this model.",
+											},
+										}),
+									),
+								)
+							} else {
+								ws.emit('message', Buffer.from(JSON.stringify({ type: 'session.updated' })))
+							}
+						})
+					}
+				}
+				ws.close = () => {
+					ws.readyState = 3
+				}
+				ws.terminate = ws.close
+				setImmediate(() => ws.emit('open'))
+				return ws as unknown as WebSocket
+			},
+		})
+		const s3 = await fallbackProvider.createStreamSession({
+			track: 'mic',
+			hotwords: ['Silvermoon'],
+			onEvent: (ev) => {
+				if (ev.type === 'error') emittedErrors.push(ev)
+			},
+		})
+		assert.equal(emittedErrors.length, 0)
+		assert.equal(sentFallback.filter((m) => m.type === 'session.update').length, 2)
+		s3.updateHotwords?.(['NewTerm']) // disabled after fallback
+		assert.equal(sentFallback.filter((m) => m.type === 'session.update').length, 2)
+		await s3.close()
 	})
 })

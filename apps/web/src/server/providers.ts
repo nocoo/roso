@@ -221,6 +221,7 @@ export interface SttStreamSession {
 	notifyTurnSignal?(signal: SttTurnSignal): void
 	forceSplit?(options: SttSpeakerSplitOptions): void
 	setSpeakerLabel?(label: string): void
+	updateHotwords?(hotwords: string[]): void
 	close(): Promise<void>
 }
 
@@ -2001,6 +2002,30 @@ export interface LarkyMaiOptions {
 	fetchImpl?: typeof globalThis.fetch
 }
 
+export function supportsMaiRealtimePrompt(deployment: string): boolean {
+	const trimmed = deployment.trim()
+	if (!trimmed) return false
+	// Verified against Larky MAI gateway: MAI-Transcribe-2-Streaming rejects transcription.prompt
+	if (/^mai-transcribe-2(?:-streaming)?$/i.test(trimmed)) return false
+	return true
+}
+
+export function buildRealtimeHotwordPrompt(hotwords?: readonly string[]): string | undefined {
+	if (!hotwords || hotwords.length === 0) return undefined
+	const selected: string[] = []
+	let totalChars = 0
+	for (const raw of hotwords) {
+		const clean = raw.trim()
+		if (!clean) continue
+		const extra = selected.length > 0 ? clean.length + 2 : clean.length
+		if (totalChars + extra > 600 || selected.length >= 60) break
+		selected.push(clean)
+		totalChars += extra
+	}
+	if (selected.length === 0) return undefined
+	return `Domain terms and participant names: ${selected.join(', ')}.`
+}
+
 export class LarkyMaiSttProvider implements SttProvider {
 	readonly id = 'larky-mai'
 	readonly capabilities: SttCapabilities = {
@@ -2078,7 +2103,45 @@ export class LarkyMaiSttProvider implements SttProvider {
 		let intentionalClose = false
 		let closeNotified = false
 		let hasUncommittedAudio = false
+		let promptDisabled = !supportsMaiRealtimePrompt(this.streamingDeployment)
+		let configSeq = 0
+		let lastSentPrompt: string | undefined
 		const pendingChunks: string[] = []
+
+		const sendSessionUpdate = (hotwords?: readonly string[], force = false) => {
+			if (ws.readyState !== WebSocket.OPEN) return
+			const nextPrompt = promptDisabled ? undefined : buildRealtimeHotwordPrompt(hotwords)
+			if (!force && nextPrompt === lastSentPrompt) return
+			const transcription: Record<string, string> = {}
+			if (this.streamingDeployment) {
+				transcription.model = this.streamingDeployment
+			}
+			if (options.language) {
+				transcription.language = options.language
+			}
+			if (nextPrompt) {
+				transcription.prompt = nextPrompt
+			}
+			lastSentPrompt = nextPrompt
+			configSeq += 1
+			ws.send(
+				JSON.stringify({
+					type: 'session.update',
+					event_id: `roso-cfg-${configSeq}`,
+					session: {
+						type: 'transcription',
+						audio: {
+							input: {
+								format: { type: 'audio/pcm', rate: 16000 },
+								...(Object.keys(transcription).length > 0 ? { transcription } : {}),
+								turn_detection: null,
+								noise_reduction: null,
+							},
+						},
+					},
+				}),
+			)
+		}
 
 		const tracker = createLiveParagraphTracker({
 			track: options.track,
@@ -2127,30 +2190,7 @@ export class LarkyMaiSttProvider implements SttProvider {
 			})
 
 			ws.on('open', () => {
-				const transcription: Record<string, string> = {}
-				if (this.streamingDeployment) {
-					transcription.model = this.streamingDeployment
-				}
-				if (options.language) {
-					transcription.language = options.language
-				}
-				ws.send(
-					JSON.stringify({
-						type: 'session.update',
-						event_id: 'roso-cfg-1',
-						session: {
-							type: 'transcription',
-							audio: {
-								input: {
-									format: { type: 'audio/pcm', rate: 16000 },
-									...(Object.keys(transcription).length > 0 ? { transcription } : {}),
-									turn_detection: null,
-									noise_reduction: null,
-								},
-							},
-						},
-					}),
-				)
+				sendSessionUpdate(options.hotwords, true)
 			})
 
 			ws.on('close', (code: number, reasonBuf?: Buffer) => {
@@ -2183,24 +2223,40 @@ export class LarkyMaiSttProvider implements SttProvider {
 				}
 				const type = typeof msg.type === 'string' ? msg.type : ''
 				if (type === 'session.updated') {
-					clearTimeout(timer)
-					ready = true
-					for (const b64 of pendingChunks.splice(0)) {
-						hasUncommittedAudio = true
-						ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: b64 }))
+					if (!ready) {
+						clearTimeout(timer)
+						ready = true
+						for (const b64 of pendingChunks.splice(0)) {
+							hasUncommittedAudio = true
+							ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: b64 }))
+						}
+						resolveReady()
 					}
-					resolveReady()
 					return
 				}
 
 				if (type === 'error' || type.endsWith('.failed')) {
 					const errObj = (msg.error ?? msg) as Record<string, unknown>
 					const code = String(errObj.code ?? '')
+					const param = String(errObj.param ?? '')
 					const errMsg = String(errObj.message ?? '')
 					if (
 						code === 'input_audio_buffer_commit_empty' ||
 						errMsg.toLowerCase().includes('buffer is empty')
 					) {
+						return
+					}
+					if (
+						!promptDisabled &&
+						code === 'invalid_value' &&
+						(param.includes('prompt') ||
+							errMsg.toLowerCase().includes("'prompt' parameter is not supported"))
+					) {
+						promptDisabled = true
+						lastSentPrompt = undefined
+						if (!ready) {
+							sendSessionUpdate(undefined, true)
+						}
 						return
 					}
 					options.onEvent({
@@ -2268,6 +2324,10 @@ export class LarkyMaiSttProvider implements SttProvider {
 			},
 			setSpeakerLabel(label) {
 				tracker.setSpeakerLabel(label)
+			},
+			updateHotwords(nextHotwords) {
+				if (promptDisabled || !ready) return
+				sendSessionUpdate(nextHotwords)
 			},
 			close: async () => {
 				intentionalClose = true

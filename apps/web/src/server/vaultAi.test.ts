@@ -8,6 +8,7 @@ import type { LlmProvider } from './providers.ts'
 import { WorkspaceVault } from './vault.ts'
 import {
 	buildVaultAiSystemPrompt,
+	buildVaultAiUserPrompt,
 	DEFAULT_VAULT_AI_SCOPE,
 	deriveVaultAiThreadTitle,
 	executeVaultAiTool,
@@ -374,6 +375,52 @@ describe('vaultAi domain helpers & agentic runner', () => {
 		assert.equal(fallbackRes.citations[0]?.meetingId, m1.id)
 		assert.equal(fallbackRes.usage.inputTokens, 120)
 		assert.equal(fallbackRes.usage.outputTokens, 45)
+
+		// read_meeting_detail & digest expose pre-meeting attendees, agenda, and cleaned context.md
+		vault.upsertPerson({
+			name: 'Qihong Wang',
+			aliases: ['Qihong'],
+			title: 'Principal EM',
+		})
+		const mPre = vault.createMeeting({
+			title: 'Pre-Brief Vault AI Test',
+			agenda: 'Finalize Silvermoon rollout',
+			attendees: [{ name: 'Qihong Wang' }],
+		})
+		vault.updateMeetingOpenMeta(mPre.id, {
+			context: {
+				mode: 'upsert_section',
+				sectionId: 'brief',
+				title: '背景资料',
+				content: '核心代号：Silvermoon 与 SOX。',
+			},
+		})
+		const scopedWithPre = vault.listMeetings()
+		const detailRes = executeVaultAiTool({
+			vault,
+			scopedMeetings: scopedWithPre,
+			call: {
+				id: 'tc-pre-detail',
+				name: 'read_meeting_detail',
+				arguments: { meetingId: mPre.id },
+			},
+			locale: 'zh',
+			citations: new Map(),
+			toolTrace: [],
+		}) as Record<string, unknown>
+		assert.equal(detailRes.agenda, 'Finalize Silvermoon rollout')
+		assert.match(String(detailRes.attendees), /Qihong Wang \[aka: Qihong\]/)
+		assert.match(String(detailRes.preMeetingContext), /Silvermoon/)
+		const digestPrompt = buildVaultAiUserPrompt({
+			vault,
+			scopedMeetings: scopedWithPre,
+			tagNameById: new Map(),
+			mode: 'qa',
+			scope: DEFAULT_VAULT_AI_SCOPE,
+			history: [],
+			question: 'Who attended Pre-Brief Vault AI Test?',
+		})
+		assert.match(digestPrompt, /参会人: Qihong Wang/)
 		vault.close()
 	})
 })

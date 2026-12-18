@@ -59,9 +59,16 @@ test.describe('People Directory, Candy Avatars, MCP Avatar Injection & Live Link
 			externalKey: 'cal:e2e-people-1',
 			title: '人物目录联调评审会',
 			scene: '技术评审',
+			agenda: '评审 Silvermoon 与 SOX 架构升级方案',
 			scheduledStartAt: start.toISOString(),
 			scheduledEndAt: end.toISOString(),
 			attendees: [{ name: 'Alice' }, { name: 'Bob Lin' }],
+		})
+		await mcpCall(isolatedServer.origin, 'append_meeting_context', {
+			externalKey: 'cal:e2e-people-1',
+			sectionId: 'brief',
+			title: '会前背景',
+			content: '#### 术语\nSOX、Silvermoon、MAI-Transcribe-2',
 		})
 
 		await waitForBoot(page)
@@ -130,6 +137,12 @@ test.describe('People Directory, Candy Avatars, MCP Avatar Injection & Live Link
 		const attendeesBar = page.getByTestId('live-attendees-bar')
 		await expect(attendeesBar).toBeVisible()
 		await expect(attendeesBar.getByTestId('live-attendee-avatar')).toHaveCount(2)
+
+		// Rosō AI extracts meeting hotwords from pre-meeting context + attendees and surfaces them in LiveView
+		const liveAiHotwords = page.getByTestId('live-ai-hotwords')
+		await expect(liveAiHotwords).toBeVisible({ timeout: 10_000 })
+		await expect(liveAiHotwords).toContainText('Alice Chen')
+		await expect(liveAiHotwords).toContainText('Silvermoon')
 
 		// Link Clara Wu live mid-meeting via the Link button
 		await page.getByTestId('live-link-attendee-trigger').click()

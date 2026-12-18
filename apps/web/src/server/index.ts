@@ -1623,6 +1623,16 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 						type: 'meeting_status',
 						meeting: lifecycle ? { ...summary, lifecycle } : summary,
 					})
+					if (summary.status === 'live') {
+						orchestrator.refreshSessionHotwords(result.meeting.id)
+						if (
+							parsed.data.context !== undefined ||
+							parsed.data.attendees !== undefined ||
+							parsed.data.agenda !== undefined
+						) {
+							void orchestrator.extractMeetingHotwords(result.meeting.id).catch(() => {})
+						}
+					}
 				}
 				if (parsed.data.attendees !== undefined) {
 					broadcast({ type: 'people_updated', people: vault.listPeople() })
@@ -1774,6 +1784,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
 					return
 				}
+				orchestrator.refreshSessionHotwords(detail.id)
 				const summary = vault.getMeetingSummary(detail.id)
 				if (summary) {
 					const lifecycle = orchestrator.getMeetingLifecycle(detail.id, {

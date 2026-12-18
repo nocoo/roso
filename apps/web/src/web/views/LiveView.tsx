@@ -70,6 +70,7 @@ import {
 	useRef,
 	useState,
 } from 'react'
+import { extractAiHotwordsFromMetadata } from '../../shared/meetingBrief.ts'
 import { getSceneLabel } from '../../shared/sceneTemplates.ts'
 import {
 	type AiTelemetryEntry,
@@ -936,6 +937,7 @@ export function LiveView({
 						{rail === 'notes' ? (
 							<NotesRail
 								annotations={meeting.annotations}
+								aiHotwords={extractAiHotwordsFromMetadata(meeting.metadata)}
 								glossary={glossary}
 								onTry={() => {
 									const firstTurn = meeting.turns[0]
@@ -2564,10 +2566,12 @@ function annotationStatusLabel(status: UserAnnotation['status'], locale: UiLocal
 
 function NotesRail({
 	annotations,
+	aiHotwords,
 	glossary,
 	onTry,
 }: {
 	annotations: UserAnnotation[]
+	aiHotwords: string[]
 	glossary: string[]
 	onTry: () => void
 }) {
@@ -2664,17 +2668,38 @@ function NotesRail({
 				</div>
 			</LayerCard.Body>
 
-			{glossary.length > 0 ? (
+			{aiHotwords.length > 0 || glossary.length > 0 ? (
 				<LayerCard.Well className="flex-none">
-					<div className="flex flex-wrap items-center gap-1.5">
-						<Text size="xs" tone="muted" className="shrink-0 whitespace-nowrap">
-							{t(`热词表 (${glossary.length})`, `Glossary (${glossary.length})`)}
-						</Text>
-						{glossary.slice(-5).map((word) => (
-							<Badge key={word} tone="info" className="shrink-0 whitespace-nowrap">
-								{word}
-							</Badge>
-						))}
+					<div className="flex flex-col gap-1.5">
+						{aiHotwords.length > 0 ? (
+							<div data-testid="live-ai-hotwords" className="flex flex-wrap items-center gap-1.5">
+								<Text size="xs" tone="muted" className="shrink-0 whitespace-nowrap">
+									{t(`本场热词 (${aiHotwords.length})`, `Meeting Hotwords (${aiHotwords.length})`)}
+								</Text>
+								{aiHotwords.slice(0, 6).map((word) => (
+									<Badge key={word} tone="success" className="shrink-0 whitespace-nowrap">
+										{word}
+									</Badge>
+								))}
+								{aiHotwords.length > 6 ? (
+									<Text size="xs" tone="muted" className="shrink-0 whitespace-nowrap">
+										+{aiHotwords.length - 6}
+									</Text>
+								) : null}
+							</div>
+						) : null}
+						{glossary.length > 0 ? (
+							<div className="flex flex-wrap items-center gap-1.5">
+								<Text size="xs" tone="muted" className="shrink-0 whitespace-nowrap">
+									{t(`热词表 (${glossary.length})`, `Glossary (${glossary.length})`)}
+								</Text>
+								{glossary.slice(-5).map((word) => (
+									<Badge key={word} tone="info" className="shrink-0 whitespace-nowrap">
+										{word}
+									</Badge>
+								))}
+							</div>
+						) : null}
 					</div>
 				</LayerCard.Well>
 			) : null}
@@ -2744,8 +2769,8 @@ function CopilotRail({
 									icon={<Sparkles />}
 									title={t('问 Rosō AI', 'Ask Rosō AI')}
 									description={t(
-										'走神了想补课，或想确认某个结论？随时提问，只读当前上下文不改文档，满意结果一键加入时间线。',
-										'Drifted off or want to verify a conclusion? Ask anytime — read-only by default, with one-click insert to the timeline.',
+										'结合会前资料、参会人名单与实时转录作答。走神补课或确认结论随时提问，满意结果一键加入时间线。',
+										'Answers from pre-meeting brief, attendees, and live transcript. Catch up anytime and insert answers into the timeline in one click.',
 									)}
 								/>
 							</div>
@@ -2760,8 +2785,8 @@ function CopilotRail({
 										</Text>
 										<Text size="xs" tone="muted" className="line-clamp-1">
 											{t(
-												'走神随时补课，只读当前上下文作答，满意结果一键加入时间线。',
-												'Catch up anytime if you drift off; insert helpful answers into the timeline in one click.',
+												'已读取会前资料、参会人与实时转录，随时提问，满意结果一键加入时间线。',
+												'Reads pre-meeting brief, attendees & transcript; insert answers into the timeline in one click.',
 											)}
 										</Text>
 									</div>
