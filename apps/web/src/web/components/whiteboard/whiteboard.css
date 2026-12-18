@@ -1,0 +1,148 @@
+.roso-wb-root {
+	position: relative;
+	display: flex;
+	flex-direction: column;
+	width: 100%;
+	height: 100%;
+	overflow: hidden;
+	background: var(--basalt-bg, #f6f8fa);
+	color: var(--basalt-fg, #1e293b);
+}
+
+.roso-wb-canvas-area {
+	position: relative;
+	flex: 1 1 0%;
+	min-height: 0;
+	overflow: hidden;
+	background-image: radial-gradient(circle, rgba(148, 163, 184, 0.32) 1px, transparent 1px);
+	background-size: 24px 24px;
+	user-select: none;
+}
+
+.dark .roso-wb-canvas-area,
+[data-theme="dark"] .roso-wb-canvas-area {
+	background-image: radial-gradient(circle, rgba(148, 163, 184, 0.16) 1px, transparent 1px);
+}
+
+.roso-wb-svg {
+	display: block;
+	width: 100%;
+	height: 100%;
+	touch-action: none;
+}
+
+.roso-wb-frame-box {
+	fill: rgba(148, 163, 184, 0.06);
+	stroke: rgba(100, 116, 139, 0.38);
+	stroke-width: 1.5;
+	rx: 14px;
+}
+
+.roso-wb-note {
+	width: 100%;
+	height: 100%;
+	display: flex;
+	flex-direction: column;
+	justify-content: space-between;
+	padding: 10px 12px;
+	border-radius: 12px;
+	border: 1px solid rgba(15, 23, 42, 0.12);
+	box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
+	font-size: 12.5px;
+	line-height: 1.45;
+	overflow: hidden;
+}
+
+.roso-wb-note[data-tone="green"] {
+	background: #f1fadc;
+	color: #1f330d;
+	border-color: rgba(92, 140, 30, 0.32);
+}
+
+.roso-wb-note[data-tone="pink"] {
+	background: #ffe9f0;
+	color: #4a1525;
+	border-color: rgba(178, 63, 99, 0.32);
+}
+
+.roso-wb-note[data-tone="yellow"] {
+	background: #fff8d4;
+	color: #453800;
+	border-color: rgba(140, 115, 0, 0.32);
+}
+
+.roso-wb-note[data-tone="blue"] {
+	background: #e2f5fc;
+	color: #09354a;
+	border-color: rgba(11, 123, 168, 0.32);
+}
+
+.roso-wb-note[data-tone="ink"] {
+	background: #f3f5f4;
+	color: #1e293b;
+	border-color: rgba(71, 85, 105, 0.28);
+}
+
+.dark .roso-wb-note[data-tone="green"],
+[data-theme="dark"] .roso-wb-note[data-tone="green"] {
+	background: #1d2e14;
+	color: #d9f99d;
+	border-color: rgba(166, 217, 79, 0.35);
+}
+
+.dark .roso-wb-note[data-tone="pink"],
+[data-theme="dark"] .roso-wb-note[data-tone="pink"] {
+	background: #351621;
+	color: #fecdd3;
+	border-color: rgba(255, 127, 163, 0.35);
+}
+
+.dark .roso-wb-note[data-tone="yellow"],
+[data-theme="dark"] .roso-wb-note[data-tone="yellow"] {
+	background: #332b0d;
+	color: #fef08a;
+	border-color: rgba(247, 222, 75, 0.35);
+}
+
+.dark .roso-wb-note[data-tone="blue"],
+[data-theme="dark"] .roso-wb-note[data-tone="blue"] {
+	background: #102a38;
+	color: #bae6fd;
+	border-color: rgba(0, 162, 225, 0.35);
+}
+
+.dark .roso-wb-note[data-tone="ink"],
+[data-theme="dark"] .roso-wb-note[data-tone="ink"] {
+	background: #1e293b;
+	color: #e2e8f0;
+	border-color: rgba(148, 163, 184, 0.32);
+}
+
+.roso-wb-card {
+	width: 100%;
+	height: 100%;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 14px 16px;
+	border-radius: 16px;
+	border: 1px solid var(--basalt-border, rgba(148, 163, 184, 0.28));
+	background: var(--basalt-surface, #ffffff);
+	color: var(--basalt-fg, #0f172a);
+	box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+	font-size: 12.5px;
+	line-height: 1.45;
+	overflow: hidden;
+}
+
+.dark .roso-wb-card,
+[data-theme="dark"] .roso-wb-card {
+	background: #181c22;
+	color: #f1f5f9;
+	border-color: rgba(148, 163, 184, 0.24);
+}
+
+.roso-wb-dimmed {
+	opacity: 0.2;
+	transition: opacity 140ms ease;
+}

@@ -433,15 +433,24 @@ export function PluginResultsList({
 	results,
 	compact,
 	showHtmlPreview = false,
+	run,
+	meetingId,
+	whiteboardEnabled = false,
+	onOpenViewer,
 	notify,
 	onReveal,
 }: {
 	results: PluginResult[]
 	compact?: boolean
 	showHtmlPreview?: boolean
+	run?: PluginRunRecord
+	meetingId?: string
+	whiteboardEnabled?: boolean
+	onOpenViewer?: (args: { runId: string; meetingId: string; title: string }) => void
 	notify: (text: string) => void
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
 }) {
+	const { t } = useI18n()
 	const htmlPreview = showHtmlPreview
 		? results.find(
 				(r): r is Extract<PluginResult, { kind: 'html-preview' }> => r.kind === 'html-preview',
@@ -503,6 +512,71 @@ export function PluginResultsList({
 								{res.title}
 							</h4>
 							<MarkdownContent content={res.content} />
+						</LayerCard>
+					)
+				}
+				if (res.kind === 'viewer') {
+					const targetMeetingId = meetingId ?? run?.meetingIds[0]
+					const previewSrc =
+						whiteboardEnabled && run && targetMeetingId
+							? `/api/meetings/${encodeURIComponent(targetMeetingId)}/whiteboard/${encodeURIComponent(run.runId)}/preview.svg`
+							: null
+					return (
+						<LayerCard
+							key={`viewer-${run?.runId ?? String(idx)}`}
+							padding="md"
+							outlined
+							className="space-y-basalt-space-md"
+							data-testid="whiteboard-result-card"
+						>
+							<div className="flex flex-wrap items-start justify-between gap-basalt-space-md">
+								<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+									<div className="flex flex-wrap items-center gap-basalt-space-sm">
+										<Text bold>{res.title}</Text>
+										<Badge tone="neutral">{t('仅本机', 'Local Only')}</Badge>
+										{res.stats?.truncated ? (
+											<Badge tone="warning">{t('长会截断采样', 'Truncated')}</Badge>
+										) : null}
+									</div>
+									{res.stats ? (
+										<Text size="xs" tone="muted">
+											{t(
+												`${res.stats.topics} 议题 · ${res.stats.speakers} 位发言人 · ${res.stats.viewpoints} 条观点 · ${res.stats.nodes} 个节点`,
+												`${res.stats.topics} topics · ${res.stats.speakers} speakers · ${res.stats.viewpoints} viewpoints · ${res.stats.nodes} nodes`,
+											)}
+										</Text>
+									) : null}
+								</div>
+								{whiteboardEnabled && run && targetMeetingId && onOpenViewer ? (
+									<Button
+										size="sm"
+										data-testid="open-whiteboard-viewer-btn"
+										onClick={() =>
+											onOpenViewer({
+												runId: run.runId,
+												meetingId: targetMeetingId,
+												title: res.title,
+											})
+										}
+									>
+										{t('打开白板', 'Open Whiteboard')}
+									</Button>
+								) : (
+									<Badge tone="neutral">
+										{t('请先在设置中启用白板插件', 'Enable whiteboard plugin in Settings')}
+									</Badge>
+								)}
+							</div>
+							{previewSrc ? (
+								<div className="overflow-hidden rounded-basalt-md border border-basalt-border bg-basalt-surface p-2">
+									<img
+										src={previewSrc}
+										alt={res.title}
+										className="h-36 w-full object-contain"
+										loading="lazy"
+									/>
+								</div>
+							) : null}
 						</LayerCard>
 					)
 				}

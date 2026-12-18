@@ -1798,10 +1798,10 @@ export function SettingsView({
 
 							<section id="set-plugins">
 								<SectionRule
-									title={t('沙盒插件', 'Sandboxed Plugins')}
+									title={t('插件管理', 'Plugins')}
 									hint={t(
-										'沙盒插件清单与最小权限声明',
-										'Sandboxed plugin manifests and least-privilege permissions',
+										'内置插件与本地工作区插件清单及最小权限声明',
+										'Built-in and local workspace plugin manifests with least-privilege permissions',
 									)}
 								>
 									<LayerCard>
@@ -1812,6 +1812,11 @@ export function SettingsView({
 														<div className="min-w-0 flex-1 space-y-basalt-space-sm">
 															<div className="flex flex-wrap items-center gap-basalt-space-md">
 																<Text bold>{plugin.name}</Text>
+																<Badge tone={plugin.source === 'workspace' ? 'warning' : 'neutral'}>
+																	{plugin.source === 'workspace'
+																		? t('工作区本地', 'Workspace Local')
+																		: t('内置受信任', 'Built-in')}
+																</Badge>
 																<Badge tone="neutral">
 																	{plugin.runtime.kind === 'stdio'
 																		? `stdio · ${plugin.runtime.command}`

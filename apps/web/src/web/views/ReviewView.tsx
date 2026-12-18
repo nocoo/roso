@@ -32,6 +32,7 @@ import {
 	Clapperboard,
 	Copy,
 	FileText,
+	GitBranch,
 	Mail,
 	MessageSquarePlus,
 	Mic,
@@ -48,7 +49,7 @@ import {
 	Users,
 	X,
 } from '@nocoo/basalt/icons'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { getSceneLabel, getSceneTemplate } from '../../shared/sceneTemplates.ts'
 import type {
 	AudioTrack,
@@ -57,6 +58,7 @@ import type {
 	MeetingSummary,
 	MeetingUsageSummary,
 	PersonProfile,
+	PluginManifest,
 	PluginRunRecord,
 	PluginScope,
 	UserAnnotation,
@@ -113,6 +115,10 @@ const REVIEW_COPILOT_PROMPTS_EN = [
 
 const PLAYBACK_RATES = [1, 1.25, 1.5, 2] as const
 
+const WhiteboardViewerModal = lazy(
+	() => import('../components/whiteboard/WhiteboardViewerModal.tsx'),
+)
+
 export function ReviewView({
 	meeting,
 	meetings,
@@ -121,7 +127,10 @@ export function ReviewView({
 	people = [],
 	onOverrideSpeaker,
 	onOpenPerson,
+	plugins,
 	liveRuns,
+	onStartWhiteboard,
+	onCancelPluginRun,
 	helperReachable,
 	sttConfigured = true,
 	busyAction,
@@ -155,7 +164,10 @@ export function ReviewView({
 		input: SpeakerAssignSubmitInput,
 	) => Promise<{ updatedCount: number; targetSpeaker: string; matchedPerson?: PersonProfile }>
 	onOpenPerson?: (personId: string) => void
+	plugins?: Array<PluginManifest & { enabled: boolean; source?: 'builtin' | 'workspace' }>
 	liveRuns: PluginRunRecord[]
+	onStartWhiteboard?: (meetingId: string) => Promise<PluginRunRecord>
+	onCancelPluginRun?: (runId: string) => Promise<void>
 	helperReachable: boolean
 	sttConfigured?: boolean
 	busyAction: boolean
@@ -219,17 +231,44 @@ export function ReviewView({
 	const [creatingFollowUp, setCreatingFollowUp] = useState(false)
 	const [editingTitleForId, setEditingTitleForId] = useState<string | null>(null)
 	const [titleDraft, setTitleDraft] = useState('')
+	const [activeWhiteboardRun, setActiveWhiteboardRun] = useState<{
+		runId: string
+		meetingId: string
+		title: string
+	} | null>(null)
+	const [highlightedTurnId, setHighlightedTurnId] = useState<string | null>(null)
+	const highlightTimerRef = useRef<number | null>(null)
+	const pendingSeekRef = useRef<{ track: AudioTrack; sec: number } | null>(null)
 	const audioRef = useRef<HTMLAudioElement>(null)
 	const composer = useSelectionComposer('notes')
 
 	useEffect(() => {
+		pendingSeekRef.current = null
+		setHighlightedTurnId(null)
+		setActiveWhiteboardRun(null)
 		setAudioDurationSec(null)
 		setPosition(0)
 		setPlaying(false)
 		setTranscriptQuery('')
 		setSpeakerFilter(null)
 		setCopilotMessages([])
-	}, [meeting?.id, audioTrack])
+	}, [meeting?.id])
+
+	useEffect(() => {
+		setAudioDurationSec(null)
+		setPlaying(false)
+		if (pendingSeekRef.current?.track !== audioTrack) {
+			setPosition(0)
+		}
+	}, [audioTrack])
+
+	useEffect(() => {
+		return () => {
+			if (highlightTimerRef.current !== null) {
+				window.clearTimeout(highlightTimerRef.current)
+			}
+		}
+	}, [])
 
 	useEffect(() => {
 		if (!meeting || !initialFocus || initialFocus.meetingId !== meeting.id) return
@@ -372,7 +411,102 @@ export function ReviewView({
 	}
 
 	const activeTrackToPlay: AudioTrack =
-		audioTrack === 'remote' && meeting.hasAudio.remote ? 'remote' : 'mic'
+		audioTrack === 'remote' && meeting.hasAudio.remote
+			? 'remote'
+			: meeting.hasAudio.mic
+				? 'mic'
+				: meeting.hasAudio.remote
+					? 'remote'
+					: 'mic'
+	const whiteboardEnabled = Boolean(
+		plugins?.some((p) => p.id === 'meeting-whiteboard' && p.enabled),
+	)
+	const runningWhiteboard =
+		liveRuns.find(
+			(r) =>
+				r.pluginId === 'meeting-whiteboard' &&
+				r.status === 'running' &&
+				r.meetingIds[0] === meeting.id,
+		) ?? null
+
+	const handleStartWhiteboard = async () => {
+		if (!onStartWhiteboard) return
+		try {
+			setTab('artifacts')
+			await onStartWhiteboard(meeting.id)
+		} catch (err) {
+			toast.danger(
+				err instanceof Error
+					? err.message
+					: t('启动 AI 逻辑白板失败', 'Failed to start AI Logic Whiteboard'),
+			)
+		}
+	}
+
+	const applyAudioSeekAndPlay = (el: HTMLAudioElement, sec: number) => {
+		el.currentTime = sec
+		setPosition(Math.floor(sec))
+		void el.play().then(
+			() => setPlaying(true),
+			() => {},
+		)
+	}
+
+	const handleJumpToEvidence = (turnId: string, _quoteExcerpt?: string) => {
+		setActiveWhiteboardRun(null)
+		setTranscriptQuery('')
+		setSpeakerFilter(null)
+		setTab('transcript')
+		setRightRailTab('playback')
+
+		const turn = meeting.turns.find((item) => item.id === turnId)
+		if (!turn) {
+			notify(
+				t(
+					'未找到对应逐字稿段落，已切换到逐字稿视图',
+					'Transcript turn not found; switched to transcript view',
+				),
+			)
+			return
+		}
+
+		setHighlightedTurnId(turn.id)
+		if (highlightTimerRef.current !== null) {
+			window.clearTimeout(highlightTimerRef.current)
+		}
+		highlightTimerRef.current = window.setTimeout(() => {
+			setHighlightedTurnId((cur) => (cur === turn.id ? null : cur))
+		}, 3500)
+
+		requestAnimationFrame(() => {
+			const node = document.querySelector(`[data-target="transcript:${CSS.escape(turn.id)}"]`)
+			node?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+		})
+
+		const sec = Math.max(0, turn.startMs / 1000)
+		if (!meeting.hasAudio.mic && !meeting.hasAudio.remote) {
+			setPosition(Math.floor(sec))
+			return
+		}
+
+		const targetTrack: AudioTrack = meeting.hasAudio[turn.track]
+			? turn.track
+			: meeting.hasAudio.mic
+				? 'mic'
+				: 'remote'
+
+		if (targetTrack === activeTrackToPlay && audioRef.current && audioRef.current.readyState >= 1) {
+			pendingSeekRef.current = null
+			applyAudioSeekAndPlay(audioRef.current, sec)
+			return
+		}
+
+		pendingSeekRef.current = { track: targetTrack, sec }
+		if (audioTrack !== targetTrack) {
+			setAudioTrack(targetTrack)
+		}
+	}
+
 	const template = getSceneTemplate(meeting.scene, locale)
 	const showActionsSection = template.showActions || meeting.notes.actions.length > 0
 
@@ -618,6 +752,16 @@ export function ReviewView({
 									<Mail className="size-basalt-icon-lg shrink-0 text-basalt-link" />
 									{t('跟进邮件', 'Follow-up Email')}
 								</DropdownMenuItem>
+								{whiteboardEnabled && onStartWhiteboard ? (
+									<DropdownMenuItem
+										data-testid="review-export-whiteboard"
+										disabled={Boolean(runningWhiteboard)}
+										onSelect={() => void handleStartWhiteboard()}
+									>
+										<GitBranch className="size-basalt-icon-lg shrink-0 text-basalt-link" />
+										{t('AI 逻辑白板', 'AI Logic Whiteboard')}
+									</DropdownMenuItem>
+								) : null}
 								<DropdownMenuSeparator />
 								<DropdownMenuLabel>{t('导出与延续', 'Export & Follow-up')}</DropdownMenuLabel>
 								<DropdownMenuItem onSelect={handleCopyMarkdown}>
@@ -1189,8 +1333,9 @@ export function ReviewView({
 									return (
 										<article
 											key={turn.id}
-											className={`roso-turn ${tone} ${isPlayingTurn ? 'is-playing' : ''}`}
+											className={`roso-turn ${tone} ${isPlayingTurn ? 'is-playing' : ''} ${highlightedTurnId === turn.id ? 'ring-2 ring-basalt-link bg-basalt-link/5' : ''}`}
 											data-target={`transcript:${turn.id}`}
+											data-highlighted={highlightedTurnId === turn.id ? 'true' : undefined}
 										>
 											<header className="roso-turn-head">
 												{speakerBadge}
@@ -1343,10 +1488,60 @@ export function ReviewView({
 											</span>
 										</span>
 									</button>
+									{whiteboardEnabled && onStartWhiteboard ? (
+										<button
+											type="button"
+											data-testid="deliverable-whiteboard-card"
+											disabled={Boolean(runningWhiteboard)}
+											className="roso-deliverable-card is-indigo basalt-focus lg:col-span-2"
+											onClick={() => void handleStartWhiteboard()}
+										>
+											<span className="roso-deliverable-icon" aria-hidden="true">
+												<GitBranch />
+											</span>
+											<span className="flex min-w-0 flex-1 flex-col gap-basalt-space-xs">
+												<span className="block text-basalt-md font-semibold leading-snug text-basalt-foreground">
+													{t('AI 逻辑白板', 'AI Logic Whiteboard')}
+												</span>
+												<span className="block truncate text-basalt-sm leading-snug text-basalt-muted-foreground">
+													{t(
+														'自动提炼议题脉络、人物观点碰撞与可回听证据卡片（仅本机保存）',
+														'Map topics, speaker viewpoints & grounded evidence cards (local only)',
+													)}
+												</span>
+											</span>
+										</button>
+									) : null}
 								</div>
 							</SectionRule>
 
-							{succeededRuns.length === 0 ? (
+							{runningWhiteboard ? (
+								<LayerCard padding="md" outlined data-testid="whiteboard-running-card">
+									<div className="flex items-center justify-between gap-basalt-space-md">
+										<div className="min-w-0 space-y-basalt-space-xs">
+											<Text bold>
+												{t('正在生成 AI 逻辑白板…', 'Generating AI Logic Whiteboard…')}
+											</Text>
+											<Text size="xs" tone="muted">
+												{runningWhiteboard.steps[runningWhiteboard.currentStep] ??
+													t('正在梳理发言观点与议题逻辑', 'Extracting viewpoints and topic logic')}
+											</Text>
+										</div>
+										{onCancelPluginRun ? (
+											<Button
+												size="sm"
+												variant="outline"
+												data-testid="cancel-whiteboard-run-btn"
+												onClick={() => void onCancelPluginRun(runningWhiteboard.runId)}
+											>
+												{t('取消', 'Cancel')}
+											</Button>
+										) : null}
+									</div>
+								</LayerCard>
+							) : null}
+
+							{succeededRuns.length === 0 && !runningWhiteboard ? (
 								<div className="py-6">
 									<Empty
 										size="sm"
@@ -1371,10 +1566,20 @@ export function ReviewView({
 														? t('导出文档', 'Export Document')
 														: run.pluginId === 'weekly-report'
 															? t('跟进邮件', 'Follow-up Email')
-															: `${run.pluginId} · ${run.commandId}`
+															: run.pluginId === 'meeting-whiteboard'
+																? t('AI 逻辑白板', 'AI Logic Whiteboard')
+																: `${run.pluginId} · ${run.commandId}`
 										}
 									>
-										<PluginResultsList results={run.results} notify={notify} onReveal={onReveal} />
+										<PluginResultsList
+											results={run.results}
+											run={run}
+											meetingId={meeting.id}
+											whiteboardEnabled={whiteboardEnabled}
+											onOpenViewer={(args) => setActiveWhiteboardRun(args)}
+											notify={notify}
+											onReveal={onReveal}
+										/>
 									</SectionRule>
 								))
 							)}
@@ -1509,7 +1714,9 @@ export function ReviewView({
 												? 'mic.wav · remote.wav'
 												: meeting.hasAudio.mic
 													? 'mic.wav'
-													: t('无录音文件', 'No audio files')}
+													: meeting.hasAudio.remote
+														? 'remote.wav'
+														: t('无录音文件', 'No audio files')}
 										</LayerCard.Description>
 									</div>
 									<div className="flex shrink-0 items-center gap-basalt-space-md">
@@ -1555,6 +1762,18 @@ export function ReviewView({
 												const d = e.currentTarget.duration
 												if (Number.isFinite(d) && d > 0) {
 													setAudioDurationSec(Math.round(d))
+												}
+												const pending = pendingSeekRef.current
+												if (pending && pending.track === activeTrackToPlay) {
+													pendingSeekRef.current = null
+													applyAudioSeekAndPlay(e.currentTarget, pending.sec)
+												}
+											}}
+											onCanPlay={(e) => {
+												const pending = pendingSeekRef.current
+												if (pending && pending.track === activeTrackToPlay) {
+													pendingSeekRef.current = null
+													applyAudioSeekAndPlay(e.currentTarget, pending.sec)
 												}
 											}}
 											onTimeUpdate={(e) => setPosition(Math.floor(e.currentTarget.currentTime))}
@@ -1803,6 +2022,20 @@ export function ReviewView({
 					notify(`${t('已开启关联会议', 'Started follow-up meeting')} · ${started.title}`)
 				}}
 			/>
+			{activeWhiteboardRun ? (
+				<Suspense fallback={null}>
+					<WhiteboardViewerModal
+						open
+						onOpenChange={(next) => {
+							if (!next) setActiveWhiteboardRun(null)
+						}}
+						meetingId={activeWhiteboardRun.meetingId}
+						runId={activeWhiteboardRun.runId}
+						title={activeWhiteboardRun.title}
+						onJumpToEvidence={handleJumpToEvidence}
+					/>
+				</Suspense>
+			) : null}
 		</div>
 	)
 }

@@ -1166,7 +1166,10 @@ export function App() {
 											people={vm.state.people}
 											onOverrideSpeaker={vm.overrideLiveSpeaker}
 											onOpenPerson={openPersonProfile}
+											plugins={vm.state.plugins}
 											liveRuns={vm.state.pluginRuns}
+											onStartWhiteboard={vm.startWhiteboardRun}
+											onCancelPluginRun={vm.cancelPluginRun}
 											helperReachable={vm.state.helperReachable}
 											sttConfigured={sttConfigured}
 											busyAction={vm.busyAction}
