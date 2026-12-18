@@ -134,16 +134,17 @@ flowchart LR
 
 插件启停与权限授予均在 **Web 设置页 → 插件管理** 中可视化展示与控制（状态存入 `~/.roso/app.sqlite`）：
 
-| 权限标识                                                                           | 授予能力                                                                                         | 安全边界                                                   |
-| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
-| `meta:read` / `context:read` / `transcript:read` / `workspace:read` / `notes:read` | 读取授权范围内单场或所选多场会议的对应数据                                                       | 未声明的字段在快照中恒为 `undefined`                       |
-| `audio:read`                                                                       | 只读访问 `audio/*.wav` 文件路径                                                                  | 默认关闭，仅声学/语音类插件显式申请                        |
-| `llm:invoke`                                                                       | 通过宿主 `LlmProvider` 调用大模型                                                                | 走基座统一配额与路由，插件进程永远拿不到明文 API Key       |
-| `artifacts:write`                                                                  | 写入专属产物目录（单会 `meetings/<dir>/artifacts/<id>/`，跨会 `<Root>/artifacts/<id>/<runId>/`） | 严格校验相对路径，拒绝 `..` 越界与符号链接逃逸             |
-| `note:suggest`                                                                     | 向会议编排队列建议一条修订 Note                                                                  | 经用户点击确认后才交由 AI 修改 Workspace，插件不可直接改库 |
-| `network:external`                                                                 | 允许插件访问外部网络服务（如推送到飞书/Notion）                                                  | 默认关闭，需用户在设置页显式确认开启                       |
+| 权限标识                                                                           | 授予能力                                                                                         | 安全边界                                                                                         |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------ |
+| `meta:read` / `context:read` / `transcript:read` / `workspace:read` / `notes:read` | 读取授权范围内单场或所选多场会议的对应数据                                                       | 未声明的字段在快照中恒为 `undefined`；缺少 `annotations:read` 时 `context:read` 自动剥离用户批注 |
+| `annotations:read`                                                                 | 读取会议关联的用户修订批注（`annotations`）                                                      | 仅显式申请时注入，防止批注敏感备注意外透出                                                       |
+| `audio:read`                                                                       | 只读访问 `audio/*.wav` 文件路径                                                                  | 默认关闭，仅声学/语音类插件显式申请                                                              |
+| `llm:invoke`                                                                       | 通过宿主 `LlmProvider` 调用大模型                                                                | 走基座统一配额与路由，插件进程永远拿不到明文 API Key                                             |
+| `artifacts:write`                                                                  | 写入专属产物目录（单会 `meetings/<dir>/artifacts/<id>/`，跨会 `<Root>/artifacts/<id>/<runId>/`） | 严格校验相对路径，拒绝 `..` 越界与符号链接逃逸                                                   |
+| `note:suggest`                                                                     | 向会议编排队列建议一条修订 Note                                                                  | 经用户点击确认后才交由 AI 修改 Workspace，插件不可直接改库                                       |
+| `network:external`                                                                 | 允许插件访问外部网络服务（如推送到飞书/Notion）                                                  | 默认关闭，需用户在设置页显式确认开启                                                             |
 
-每次运行完成后，宿主将声明式结果清单写入对应 `artifactDir/result.json` 并登记到工作区 `.roso/roso.sqlite` 的 `plugin_runs` 表，确保历史记录与产物在页面刷新或索引重建后持久可查。
+此外，插件清单与发现机制区分 `source: "builtin" | "workspace"`：工作区插件禁止覆盖或劫持任何内置插件 ID（`BUILTIN_PLUGIN_IDS`），宿主在运行期强制校验 `meetingIds` 子集授权并拒绝跨会议越权读取。每次运行完成后，宿主将声明式结果清单写入对应 `artifactDir/result.json` 并登记到工作区 `.roso/roso.sqlite` 的 `plugin_runs` 表，确保历史记录与产物在页面刷新或索引重建后持久可查。
 
 ---
 
@@ -151,12 +152,19 @@ flowchart LR
 
 插件无需编写前端打包代码，只需返回以下标准 `PluginResult` 数组，由前端 `usePluginViewModel` 与统一 `@nocoo/basalt` 结果组件直接渲染在会议页或工作区抽屉中：
 
-| 结果类型 (`kind`)     | 数据载荷                                                                           | 前端渲染形态（Basalt UI）                                                |
-| --------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| **`markdown`**        | `{ title, content }`                                                               | 在 `LayerCard` 内渲染 Markdown + Mermaid 图表（带一键复制）              |
-| **`slides`**          | `{ title, slides: Array<{ index, title, bullets, speakerNotes?, diagramCode? }> }` | 幻灯片结构化翻页预览器：直接在界面浏览每一页标题、要点与演讲备注         |
-| **`file`**            | `{ title, fileName, mimeType, sizeBytes, artifactRelPath }`                        | 文件产物卡片：展示类型与大小，提供「下载」与「在 Finder 中显示」快捷操作 |
-| **`note-suggestion`** | `{ title, targetId, suggestedNote }`                                               | 修订建议卡片：用户点「交由 AI 修改」后即转入标准划选 Note 修订队列       |
+| 结果类型 (`kind`)     | 数据载荷                                                                                                                                         | 前端渲染形态（Basalt UI）                                                                |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| **`markdown`**        | `{ title, content }`                                                                                                                             | 在 `LayerCard` 内渲染 Markdown + Mermaid 图表（带一键复制）                              |
+| **`slides`**          | `{ title, slides: Array<{ index, title, bullets, speakerNotes?, diagramCode? }> }`                                                               | 幻灯片结构化翻页预览器：直接在界面浏览每一页标题、要点与演讲备注                         |
+| **`file`**            | `{ title, fileName, mimeType, sizeBytes, artifactRelPath }`                                                                                      | 文件产物卡片：展示类型与大小，提供「下载」与「在 Finder 中显示」快捷操作                 |
+| **`note-suggestion`** | `{ title, targetId, suggestedNote }`                                                                                                             | 修订建议卡片：用户点「交由 AI 修改」后即转入标准划选 Note 修订队列                       |
+| **`viewer`**          | `{ viewerId: 'meeting-whiteboard-v1', schemaVersion: 1, title, dataArtifactRelPath, previewSvgRelPath?, sha256, sizeBytes, localOnly?, stats? }` | 轻量预览卡 + 按需懒加载内置受信任交互式查看器（`React.lazy` 独立分包，不执行插件侧脚本） |
+
+### 5.1 内置会后逻辑白板插件（`meeting-whiteboard`，默认关闭）
+
+- **启用与隔离**：随内置插件随包分发但在设置页默认关闭（不入默认启用列表）；前端仅在启用且用户点击「打开白板」时才按需加载 `WhiteboardViewerModal` 懒分包，默认关闭和仅展示 `preview.svg` 卡片时零白板脚本请求。
+- **异步执行与就绪门禁**：要求单场会议已结束且终版纪要就绪（未就绪返回 `409 MEETING_NOT_READY`）；通过 `POST /api/plugins/meeting-whiteboard/run` (`async: true`) 返回 `202`，支持 `GET /api/plugins/runs/:runId` 与 `POST /api/plugins/runs/:runId/cancel`，并在 staging 目录原子校验落盘后整体发布到 `meetings/<dir>/artifacts/meeting-whiteboard/<runId>/`。
+- **仅本机存储与只读接口**：产物（`whiteboard.json` 与纯 UTF-8 `preview.svg`）标记 `localOnly: true`，不进入 Cloud Sync 导出与合并流；通过受控只读接口 `GET /api/meetings/:meetingId/whiteboard/:runId` 与 `/preview.svg`（校验启用状态/归属/`sha256`/`no-store`/`nosniff`）服务只读查看与点击原声时间戳跳转。
 
 ---
 
