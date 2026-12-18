@@ -74,6 +74,7 @@ import {
 	type MeetingScene,
 	type MeetingSeries,
 	type MeetingSummary,
+	type PersonProfile,
 	type PluginRunRecord,
 	type PluginScope,
 	type RecordingMode,
@@ -81,6 +82,7 @@ import {
 	type WorkspaceTag,
 } from '../../shared/types.ts'
 import { formatDefaultMeetingTitle } from '../../shared/workspaceMarkdown.ts'
+import { PersonAvatar, PersonHoverCard } from '../components/PersonAvatar.tsx'
 import { type BuiltinPluginId, PluginRunModal } from '../components/PluginWidgets.tsx'
 import {
 	AudioLevelMeter,
@@ -89,6 +91,7 @@ import {
 	TagPicker,
 } from '../components/ui.tsx'
 import { useI18n } from '../i18n.tsx'
+import { toResolvedPersonCard } from '../viewmodels/peopleState.ts'
 import {
 	type AppViewTab,
 	filterMeetingsForView,
@@ -142,6 +145,7 @@ export function MeetingsView({
 	meetings,
 	tags,
 	series,
+	people = [],
 	selectedTagId,
 	onSelectTag,
 	selectedSeriesId: controlledSeriesId,
@@ -167,12 +171,14 @@ export function MeetingsView({
 	onCreateSeries,
 	onRunPlugin,
 	onOpenVaultAi,
+	onOpenPerson,
 	onReveal,
 	notify,
 }: {
 	meetings: MeetingSummary[]
 	tags: WorkspaceTag[]
 	series: MeetingSeries[]
+	people?: readonly PersonProfile[]
 	selectedTagId: string | null
 	onSelectTag: (tagId: string | null) => void
 	selectedSeriesId?: string | null
@@ -207,6 +213,7 @@ export function MeetingsView({
 		inputs?: Record<string, unknown>
 	}) => Promise<PluginRunRecord>
 	onOpenVaultAi?: (meetingIds?: string[]) => void
+	onOpenPerson?: (personId: string) => void
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
 	notify: (text: string) => void
 }) {
@@ -1025,17 +1032,36 @@ export function MeetingsView({
 									) : null}
 									{active.attendees && active.attendees.length > 0 ? (
 										<DescriptionList.Item term={t('参会人', 'Attendees')}>
-											<div className="flex flex-wrap gap-1.5">
-												{active.attendees.map((a, idx) => (
-													<Badge
-														key={`${a.name}-${idx}`}
-														tone="neutral"
-														title={[a.title, a.background].filter(Boolean).join(' · ') || undefined}
-													>
-														{a.title ? `${a.name} · ${a.title}` : a.name}
-													</Badge>
-												))}
-											</div>
+											{(() => {
+												const dirById = new Map(people.map((p) => [p.id, p]))
+												return (
+													<div className="flex flex-wrap gap-1.5">
+														{active.attendees.map((a, idx) => {
+															const resolved = toResolvedPersonCard(a, dirById)
+															return (
+																<PersonHoverCard
+																	key={`${resolved.personId ?? resolved.name}-${idx}`}
+																	person={resolved}
+																	onOpenPerson={onOpenPerson}
+																	side="top"
+																>
+																	<span className="inline-flex max-w-full cursor-default items-center gap-1.5 rounded-full border border-basalt-border/75 bg-basalt-muted/40 py-0.5 pr-2 pl-0.5 text-basalt-xs font-medium text-basalt-foreground">
+																		<PersonAvatar
+																			name={resolved.name}
+																			avatar={resolved.avatar}
+																			personId={resolved.personId}
+																			email={resolved.email}
+																			color={resolved.color}
+																			size="xs"
+																		/>
+																		<span className="truncate">{resolved.name}</span>
+																	</span>
+																</PersonHoverCard>
+															)
+														})}
+													</div>
+												)
+											})()}
 										</DescriptionList.Item>
 									) : null}
 								</DescriptionList>

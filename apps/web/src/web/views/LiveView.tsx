@@ -116,7 +116,7 @@ import {
 } from '../components/ui.tsx'
 import { WorkspaceDoc } from '../components/WorkspaceDoc.tsx'
 import { useI18n } from '../i18n.tsx'
-import { filterPeopleDirectory, resolvePersonForSpeaker } from '../viewmodels/peopleState.ts'
+import { filterPeopleDirectory, resolveSpeakerDisplay } from '../viewmodels/peopleState.ts'
 import {
 	type AppViewTab,
 	type AutoEndPromptState,
@@ -591,6 +591,14 @@ export function LiveView({
 		if (!onOverrideSpeaker) return
 		try {
 			const res = await onOverrideSpeaker(meeting.id, input)
+			const cleanSpeaker =
+				res.matchedPerson?.name ??
+				resolveSpeakerDisplay(
+					res.targetSpeaker,
+					meeting.attendees ?? [],
+					people,
+					meeting.workspace.entities ?? [],
+				).displayName
 			notify(
 				res.matchedPerson
 					? res.updatedCount > 0
@@ -604,13 +612,10 @@ export function LiveView({
 							)
 					: res.updatedCount > 0
 						? t(
-								`说话人已修正为 ${res.targetSpeaker}（更新 ${res.updatedCount} 条发言）`,
-								`Speaker updated to ${res.targetSpeaker} (${res.updatedCount} turns updated)`,
+								`说话人已修正为 ${cleanSpeaker}（更新 ${res.updatedCount} 条发言）`,
+								`Speaker updated to ${cleanSpeaker} (${res.updatedCount} turns updated)`,
 							)
-						: t(
-								`后续说话人已切换为 ${res.targetSpeaker}`,
-								`Active speaker switched to ${res.targetSpeaker}`,
-							),
+						: t(`后续说话人已切换为 ${cleanSpeaker}`, `Active speaker switched to ${cleanSpeaker}`),
 			)
 		} catch (err) {
 			toast.danger(
@@ -832,6 +837,9 @@ export function LiveView({
 							<MeetingTimelineRail
 								model={timelineModel}
 								speakerOrderMap={speakerOrderMap}
+								attendees={meeting.attendees ?? []}
+								people={people}
+								entities={meeting.workspace.entities ?? []}
 								viewportSpan={viewportSpan}
 								syncedTimeMs={syncedTimeMs}
 								followLive={followLive}
@@ -887,6 +895,8 @@ export function LiveView({
 								nodes={meeting.workspace.timelineNodes}
 								summary={meeting.workspace.executiveSummary}
 								entities={meeting.workspace.entities ?? []}
+								attendees={meeting.attendees ?? []}
+								people={people}
 								focus={aiStatus.focusId ?? null}
 								activeNodeId={activeNodeId}
 								scene={meeting.scene}
@@ -898,6 +908,7 @@ export function LiveView({
 									if (startMs === null) return
 									handleTimelineScrub(startMs, false)
 								}}
+								onOpenPerson={onOpenPerson}
 							/>
 						</div>
 					</LayerCard.Body>
@@ -1633,15 +1644,16 @@ function SpeakerOverridePill({
 		() => collectSpeakerCandidates(turns, entities, turn.track),
 		[turns, entities, turn.track],
 	)
-	const resolvedSpeaker = useMemo(
-		() => resolvePersonForSpeaker(turn.speaker, attendees, people),
-		[turn.speaker, attendees, people],
+	const speakerDisplay = useMemo(
+		() => resolveSpeakerDisplay(turn.speaker, attendees, people, entities),
+		[turn.speaker, attendees, people, entities],
 	)
+	const resolvedSpeaker = speakerDisplay.person
 
 	if (!onOverrideSpeaker) {
 		const pill = (
 			<span
-				title={turn.speaker}
+				title={speakerDisplay.displayName}
 				className={`roso-speaker roso-stage-speaker-pill ${tone} ${resolvedSpeaker ? 'roso-speaker-with-avatar' : ''}`}
 			>
 				{resolvedSpeaker ? (
@@ -1654,7 +1666,7 @@ function SpeakerOverridePill({
 						size="xs"
 					/>
 				) : null}
-				<span className="truncate">{turn.speaker}</span>
+				<span className="truncate">{speakerDisplay.displayName}</span>
 			</span>
 		)
 		return resolvedSpeaker ? (
@@ -1670,10 +1682,13 @@ function SpeakerOverridePill({
 		<button
 			type="button"
 			data-testid="stage-speaker-trigger"
-			aria-label={t(`纠正说话人 · 当前 ${turn.speaker}`, `Correct speaker · ${turn.speaker}`)}
+			aria-label={t(
+				`纠正说话人 · 当前 ${speakerDisplay.displayName}`,
+				`Correct speaker · ${speakerDisplay.displayName}`,
+			)}
 			title={t(
-				`${turn.speaker} · 点击切换或关联参会人`,
-				`${turn.speaker} · Click to switch or link attendee`,
+				`${speakerDisplay.displayName} · 点击切换或关联参会人`,
+				`${speakerDisplay.displayName} · Click to switch or link attendee`,
 			)}
 			className={`roso-speaker roso-stage-speaker-pill roso-stage-speaker-btn ${tone} ${
 				resolvedSpeaker ? 'roso-speaker-with-avatar' : ''
@@ -1689,7 +1704,7 @@ function SpeakerOverridePill({
 					size="xs"
 				/>
 			) : null}
-			<span className="truncate">{turn.speaker}</span>
+			<span className="truncate">{speakerDisplay.displayName}</span>
 			<ChevronDown className="size-basalt-icon-sm shrink-0 opacity-70" />
 		</button>
 	)
@@ -1702,6 +1717,7 @@ function SpeakerOverridePill({
 			candidates={candidates}
 			attendees={attendees}
 			people={people}
+			entities={entities}
 			speakerOrderMap={speakerOrderMap}
 			resolvedPerson={resolvedSpeaker}
 			side="bottom"
@@ -2071,6 +2087,9 @@ function LiveCaptionStage({
 function MeetingTimelineRail({
 	model,
 	speakerOrderMap,
+	attendees,
+	people,
+	entities,
 	viewportSpan,
 	syncedTimeMs,
 	followLive,
@@ -2079,6 +2098,9 @@ function MeetingTimelineRail({
 }: {
 	model: MeetingTimelineModel
 	speakerOrderMap: ReadonlyMap<string, number>
+	attendees: readonly MeetingAttendee[]
+	people: readonly PersonProfile[]
+	entities: readonly WorkspaceEntity[]
 	viewportSpan: { start: number; end: number }
 	syncedTimeMs: number
 	followLive: boolean
@@ -2238,11 +2260,33 @@ function MeetingTimelineRail({
 									{formatDurationClock(Math.round(activeMs / 1000))}
 								</span>
 								{activeBin?.dominantSpeaker && activeBin.dominantTrack ? (
-									<span
-										className={`roso-speaker ${speakerTone(activeBin.dominantTrack, activeBin.dominantSpeaker, speakerOrderMap)}`}
-									>
-										<span className="max-w-[110px] truncate">{activeBin.dominantSpeaker}</span>
-									</span>
+									(() => {
+										const binDisplay = resolveSpeakerDisplay(
+											activeBin.dominantSpeaker,
+											attendees,
+											people,
+											entities,
+										)
+										return (
+											<span
+												className={`roso-speaker ${speakerTone(activeBin.dominantTrack, activeBin.dominantSpeaker, speakerOrderMap)} ${
+													binDisplay.person ? 'roso-speaker-with-avatar' : ''
+												}`}
+											>
+												{binDisplay.person ? (
+													<PersonAvatar
+														name={binDisplay.person.name}
+														avatar={binDisplay.person.avatar}
+														personId={binDisplay.person.personId}
+														email={binDisplay.person.email}
+														color={binDisplay.person.color}
+														size="xs"
+													/>
+												) : null}
+												<span className="max-w-[110px] truncate">{binDisplay.displayName}</span>
+											</span>
+										)
+									})()
 								) : (
 									<span className="text-basalt-xs text-basalt-muted-foreground">
 										{t('静音/间隔', 'Silence')}
@@ -2311,10 +2355,11 @@ function TurnSpeakerChip({
 	onOpenPerson?: (personId: string) => void
 }) {
 	const { t } = useI18n()
-	const resolved = useMemo(
-		() => resolvePersonForSpeaker(turn.speaker, attendees, people),
-		[turn.speaker, attendees, people],
+	const speakerDisplay = useMemo(
+		() => resolveSpeakerDisplay(turn.speaker, attendees, people, entities),
+		[turn.speaker, attendees, people, entities],
 	)
+	const resolved = speakerDisplay.person
 	const candidates = useMemo(
 		() => collectSpeakerCandidates(turns, entities, turn.track),
 		[turns, entities, turn.track],
@@ -2332,7 +2377,7 @@ function TurnSpeakerChip({
 					size="xs"
 				/>
 			) : null}
-			<span className="roso-speaker-name">{turn.speaker}</span>
+			<span className="roso-speaker-name">{speakerDisplay.displayName}</span>
 		</>
 	)
 
@@ -2340,7 +2385,7 @@ function TurnSpeakerChip({
 		const staticChip = (
 			<span
 				className={`roso-speaker ${resolved ? 'roso-speaker-with-avatar' : ''}`}
-				title={turn.speaker}
+				title={speakerDisplay.displayName}
 				data-testid="transcript-speaker-chip"
 			>
 				{chipInner}
@@ -2360,8 +2405,8 @@ function TurnSpeakerChip({
 			type="button"
 			data-testid="transcript-speaker-chip"
 			title={t(
-				`${turn.speaker} · 点击搜索人物目录或修正说话人`,
-				`${turn.speaker} · Click to search directory or rename speaker`,
+				`${speakerDisplay.displayName} · 点击搜索人物目录或修正说话人`,
+				`${speakerDisplay.displayName} · Click to search directory or rename speaker`,
 			)}
 			className={`roso-speaker cursor-pointer transition-opacity hover:opacity-90 ${
 				resolved ? 'roso-speaker-with-avatar' : ''
@@ -2380,6 +2425,7 @@ function TurnSpeakerChip({
 			candidates={candidates}
 			attendees={attendees}
 			people={people}
+			entities={entities}
 			speakerOrderMap={speakerOrderMap}
 			resolvedPerson={resolved}
 			side="bottom"

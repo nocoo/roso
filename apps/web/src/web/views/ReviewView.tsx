@@ -64,7 +64,7 @@ import type {
 } from '../../shared/types.ts'
 import { MarkdownContent } from '../components/MarkdownContent.tsx'
 import { MeetingUsageCard } from '../components/MeetingUsageCard.tsx'
-import { PersonAvatar, PersonHoverCard } from '../components/PersonAvatar.tsx'
+import { InlinePersonTag, PersonAvatar, PersonHoverCard } from '../components/PersonAvatar.tsx'
 import {
 	type BuiltinPluginId,
 	PluginResultsList,
@@ -85,7 +85,7 @@ import {
 } from '../components/ui.tsx'
 import { EntitiesSection } from '../components/WorkspaceDoc.tsx'
 import { useI18n } from '../i18n.tsx'
-import { resolvePersonForSpeaker } from '../viewmodels/peopleState.ts'
+import { resolveSpeakerDisplay } from '../viewmodels/peopleState.ts'
 import {
 	type AppViewTab,
 	collectSpeakerCandidates,
@@ -302,6 +302,14 @@ export function ReviewView({
 			if (speakerFilter && input.currentSpeaker && speakerFilter === input.currentSpeaker) {
 				setSpeakerFilter(res.targetSpeaker)
 			}
+			const cleanSpeaker =
+				res.matchedPerson?.name ??
+				resolveSpeakerDisplay(
+					res.targetSpeaker,
+					meeting.attendees ?? [],
+					people,
+					meeting.workspace.entities ?? [],
+				).displayName
 			notify(
 				res.matchedPerson
 					? res.updatedCount > 0
@@ -312,10 +320,10 @@ export function ReviewView({
 						: t(`已关联到 ${res.matchedPerson.name}`, `Linked to ${res.matchedPerson.name}`)
 					: res.updatedCount > 0
 						? t(
-								`说话人已更新为 ${res.targetSpeaker}（更新 ${res.updatedCount} 条发言）`,
-								`Speaker updated to ${res.targetSpeaker} (${res.updatedCount} turns updated)`,
+								`说话人已更新为 ${cleanSpeaker}（更新 ${res.updatedCount} 条发言）`,
+								`Speaker updated to ${cleanSpeaker} (${res.updatedCount} turns updated)`,
 							)
-						: t(`说话人已设为 ${res.targetSpeaker}`, `Speaker set to ${res.targetSpeaker}`),
+						: t(`说话人已设为 ${cleanSpeaker}`, `Speaker set to ${cleanSpeaker}`),
 			)
 		} catch (err) {
 			toast.danger(
@@ -372,12 +380,27 @@ export function ReviewView({
 		if (speakerFilter && turn.speaker !== speakerFilter) return false
 		const q = transcriptQuery.trim().toLowerCase()
 		if (!q) return true
+		const displayName = resolveSpeakerDisplay(
+			turn.speaker,
+			meeting.attendees ?? [],
+			people,
+			meeting.workspace.entities ?? [],
+		).displayName.toLowerCase()
 		return (
 			turn.text.toLowerCase().includes(q) ||
 			turn.speaker.toLowerCase().includes(q) ||
+			displayName.includes(q) ||
 			(turn.translation?.toLowerCase().includes(q) ?? false)
 		)
 	})
+	const speakerFilterDisplay = speakerFilter
+		? resolveSpeakerDisplay(
+				speakerFilter,
+				meeting.attendees ?? [],
+				people,
+				meeting.workspace.entities ?? [],
+			)
+		: null
 
 	const handleCopyMarkdown = () => {
 		const md = formatNotesAsMarkdown(meeting, locale)
@@ -656,11 +679,17 @@ export function ReviewView({
 										{analytics.speakers.map((s) => {
 											const tone = speakerTone(s.track, s.speaker, speakerOrderMap)
 											const isActive = speakerFilter === s.speaker
+											const segDisplay = resolveSpeakerDisplay(
+												s.speaker,
+												meeting.attendees ?? [],
+												people,
+												meeting.workspace.entities ?? [],
+											)
 											return (
 												<button
 													key={s.speaker}
 													type="button"
-													title={`${s.speaker} · ${s.sharePct}% (${t(`${s.turnCount} 段`, `${s.turnCount} turns`)})`}
+													title={`${segDisplay.displayName} · ${s.sharePct}% (${t(`${s.turnCount} 段`, `${s.turnCount} turns`)})`}
 													style={{ flexGrow: Math.max(1, s.sharePct) }}
 													className={`roso-speaker-segment ${tone} ${isActive ? 'is-active' : ''}`}
 													onClick={() => {
@@ -675,14 +704,17 @@ export function ReviewView({
 										{analytics.speakers.slice(0, 6).map((s) => {
 											const tone = speakerTone(s.track, s.speaker, speakerOrderMap)
 											const isActive = speakerFilter === s.speaker
-											const resolvedChipPerson = resolvePersonForSpeaker(
+											const chipDisplay = resolveSpeakerDisplay(
 												s.speaker,
 												meeting.attendees ?? [],
 												people,
+												meeting.workspace.entities ?? [],
 											)
+											const resolvedChipPerson = chipDisplay.person
 											const filterBtn = (
 												<button
 													type="button"
+													data-testid="review-speaker-chip-btn"
 													className="inline-flex min-w-0 items-center gap-1.5"
 													onClick={() => {
 														setSpeakerFilter((prev) => (prev === s.speaker ? null : s.speaker))
@@ -701,7 +733,9 @@ export function ReviewView({
 													) : (
 														<span className="roso-speaker-chip-dot" aria-hidden="true" />
 													)}
-													<span className="max-w-36 truncate font-medium">{s.speaker}</span>
+													<span className="max-w-36 truncate font-medium">
+														{chipDisplay.displayName}
+													</span>
 													<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 														{s.sharePct}%
 													</span>
@@ -737,6 +771,7 @@ export function ReviewView({
 															)}
 															attendees={meeting.attendees ?? []}
 															people={people}
+															entities={meeting.workspace.entities ?? []}
 															speakerOrderMap={speakerOrderMap}
 															resolvedPerson={resolvedChipPerson}
 															showHoverCard={false}
@@ -748,8 +783,8 @@ export function ReviewView({
 																	type="button"
 																	data-testid="review-speaker-link-btn"
 																	aria-label={t(
-																		`关联说话人 ${s.speaker}`,
-																		`Link speaker ${s.speaker}`,
+																		`关联说话人 ${chipDisplay.displayName}`,
+																		`Link speaker ${chipDisplay.displayName}`,
 																	)}
 																	title={t(
 																		'关联到人物目录或改名',
@@ -906,11 +941,14 @@ export function ReviewView({
 							{(meeting.workspace.entities?.length ?? 0) > 0 ? (
 								<EntitiesSection
 									entities={meeting.workspace.entities ?? []}
+									attendees={meeting.attendees ?? []}
+									people={people}
 									focus={null}
 									title={template.entitiesTitle}
 									onNote={(targetId, quote, element) =>
 										composer.openFor({ scope: 'notes', targetId, quote }, element)
 									}
+									onOpenPerson={onOpenPerson}
 								/>
 							) : null}
 
@@ -963,9 +1001,18 @@ export function ReviewView({
 															</span>
 														</div>
 														{item.owner ? (
-															<span className="shrink-0 text-basalt-xs text-basalt-muted-foreground">
-																@{item.owner}
-															</span>
+															<InlinePersonTag
+																person={
+																	resolveSpeakerDisplay(
+																		item.owner,
+																		meeting.attendees ?? [],
+																		people,
+																		meeting.workspace.entities ?? [],
+																	).person
+																}
+																fallbackLabel={`@${item.owner}`}
+																onOpenPerson={onOpenPerson}
+															/>
 														) : null}
 													</li>
 												))
@@ -1009,14 +1056,14 @@ export function ReviewView({
 											onChange={(e) => setTranscriptQuery(e.target.value)}
 										/>
 									</div>
-									{speakerFilter ? (
+									{speakerFilter && speakerFilterDisplay ? (
 										<Badge
 											tone="info"
 											dismissLabel={t('清除说话人筛选', 'Clear speaker filter')}
 											onDismiss={() => setSpeakerFilter(null)}
 										>
 											{t('仅看：', 'Speaker: ')}
-											{speakerFilter}
+											{speakerFilterDisplay.displayName}
 										</Badge>
 									) : null}
 									{transcriptQuery || speakerFilter ? (
@@ -1057,11 +1104,13 @@ export function ReviewView({
 							) : (
 								filteredTurns.map((turn) => {
 									const tone = speakerTone(turn.track, turn.speaker, speakerOrderMap)
-									const resolvedPerson = resolvePersonForSpeaker(
+									const turnDisplay = resolveSpeakerDisplay(
 										turn.speaker,
 										meeting.attendees ?? [],
 										people,
+										meeting.workspace.entities ?? [],
 									)
+									const resolvedPerson = turnDisplay.person
 									const posMs = position * 1000
 									const isPlayingTurn =
 										playing &&
@@ -1079,7 +1128,7 @@ export function ReviewView({
 													size="xs"
 												/>
 											) : null}
-											<span className="roso-speaker-name">{turn.speaker}</span>
+											<span className="roso-speaker-name">{turnDisplay.displayName}</span>
 										</>
 									)
 									const speakerBadge = onOverrideSpeaker ? (
@@ -1095,6 +1144,7 @@ export function ReviewView({
 											)}
 											attendees={meeting.attendees ?? []}
 											people={people}
+											entities={meeting.workspace.entities ?? []}
 											speakerOrderMap={speakerOrderMap}
 											resolvedPerson={resolvedPerson}
 											side="bottom"
@@ -1106,8 +1156,8 @@ export function ReviewView({
 													type="button"
 													data-testid="transcript-speaker-chip"
 													title={t(
-														`${turn.speaker} · 点击搜索人物目录或修正说话人`,
-														`${turn.speaker} · Click to search directory or rename speaker`,
+														`${turnDisplay.displayName} · 点击搜索人物目录或修正说话人`,
+														`${turnDisplay.displayName} · Click to search directory or rename speaker`,
 													)}
 													className={`roso-speaker cursor-pointer transition-opacity hover:opacity-90 ${
 														resolvedPerson ? 'roso-speaker-with-avatar' : ''
@@ -1121,7 +1171,7 @@ export function ReviewView({
 										<PersonHoverCard person={resolvedPerson} onOpenPerson={onOpenPerson} side="top">
 											<span
 												className="roso-speaker roso-speaker-with-avatar"
-												title={turn.speaker}
+												title={turnDisplay.displayName}
 												data-testid="transcript-speaker-chip"
 											>
 												{chipInner}
@@ -1130,7 +1180,7 @@ export function ReviewView({
 									) : (
 										<span
 											className="roso-speaker"
-											title={turn.speaker}
+											title={turnDisplay.displayName}
 											data-testid="transcript-speaker-chip"
 										>
 											{chipInner}
@@ -1620,26 +1670,56 @@ export function ReviewView({
 										</LayerCard.Title>
 									</LayerCard.Header>
 									<LayerCard.Body className="flex flex-wrap gap-basalt-space-md">
-										{analytics.emotionHighlights.map((h) => (
-											<Button
-												key={h.turnId}
-												size="sm"
-												variant="outline"
-												className="shrink-0 whitespace-nowrap"
-												onClick={() => {
-													seekTo(h.startMs / 1000)
-													setTab('transcript')
-												}}
-											>
-												<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-muted-foreground tabular-nums">
-													{h.at}
-												</span>
-												<span>{h.speaker}</span>
-												<Badge tone={h.tone} variant="soft">
-													{h.label}
-												</Badge>
-											</Button>
-										))}
+										{analytics.emotionHighlights.map((h) => {
+											const hDisplay = resolveSpeakerDisplay(
+												h.speaker,
+												meeting.attendees ?? [],
+												people,
+												meeting.workspace.entities ?? [],
+											)
+											const btn = (
+												<Button
+													key={h.turnId}
+													size="sm"
+													variant="outline"
+													className="shrink-0 whitespace-nowrap"
+													onClick={() => {
+														seekTo(h.startMs / 1000)
+														setTab('transcript')
+													}}
+												>
+													<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-muted-foreground tabular-nums">
+														{h.at}
+													</span>
+													{hDisplay.person ? (
+														<PersonAvatar
+															name={hDisplay.person.name}
+															avatar={hDisplay.person.avatar}
+															personId={hDisplay.person.personId}
+															email={hDisplay.person.email}
+															color={hDisplay.person.color}
+															size="xs"
+														/>
+													) : null}
+													<span>{hDisplay.displayName}</span>
+													<Badge tone={h.tone} variant="soft">
+														{h.label}
+													</Badge>
+												</Button>
+											)
+											return hDisplay.person ? (
+												<PersonHoverCard
+													key={h.turnId}
+													person={hDisplay.person}
+													onOpenPerson={onOpenPerson}
+													side="top"
+												>
+													{btn}
+												</PersonHoverCard>
+											) : (
+												btn
+											)
+										})}
 									</LayerCard.Body>
 								</LayerCard>
 							) : null}

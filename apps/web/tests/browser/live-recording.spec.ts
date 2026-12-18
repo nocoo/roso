@@ -171,13 +171,22 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await page.getByRole('button', { name: '提交批注' }).click()
 		await expect(page.getByText('已应用').first()).toBeVisible({ timeout: 10_000 })
 
-		// 2. Annotate entity chip to rename speaker and verify propagation
+		// 2. Annotate entity chip to rename speaker and verify propagation (strips "远端-1" and shows avatar + hover card)
 		await expect(page.getByRole('heading', { name: '人物与名称' })).toBeVisible()
 		await page.locator('.entity-chip', { hasText: '远端-1' }).click()
 		await page.getByRole('textbox', { name: '批注' }).fill('改名为刘伟，关联为远端-1，负责 OMTS')
 		await page.getByRole('button', { name: '提交批注' }).click()
-		await expect(page.locator('.entity-chip', { hasText: '刘伟' })).toBeVisible({ timeout: 10_000 })
-		await expect(page.getByText('远端-1 (刘伟)').first()).toBeVisible({ timeout: 10_000 })
+		const liuWeiEntity = page.locator('.entity-chip', { hasText: '刘伟' })
+		await expect(liuWeiEntity).toBeVisible({ timeout: 10_000 })
+		await expect(liuWeiEntity).not.toContainText('远端-1')
+		await expect(liuWeiEntity.getByTestId('person-avatar')).toBeVisible()
+		const liuWeiTurnChip = page
+			.getByTestId('transcript-speaker-chip')
+			.filter({ hasText: '刘伟' })
+			.first()
+		await expect(liuWeiTurnChip).toBeVisible({ timeout: 10_000 })
+		await expect(liuWeiTurnChip).not.toContainText('远端-1')
+		await expect(liuWeiTurnChip.getByTestId('person-avatar')).toBeVisible()
 
 		// 3. Read-only Rosō AI quick prompt + custom question + push answer into timeline
 		await page.getByRole('radio', { name: 'Rosō AI' }).click()

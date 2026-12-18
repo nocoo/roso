@@ -19,10 +19,12 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from '@nocoo/basalt/components/select'
-import { ArrowRight, CheckCircle2, ListChecks, RefreshCw, Search, User } from '@nocoo/basalt/icons'
+import { ArrowRight, CheckCircle2, ListChecks, RefreshCw, Search } from '@nocoo/basalt/icons'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { AggregatedActionItem, MeetingSeries } from '../../shared/types.ts'
+import type { AggregatedActionItem, MeetingSeries, PersonProfile } from '../../shared/types.ts'
+import { InlinePersonTag } from '../components/PersonAvatar.tsx'
 import { useI18n } from '../i18n.tsx'
+import { resolveSpeakerDisplay } from '../viewmodels/peopleState.ts'
 import type { AppViewTab } from '../viewmodels/sessionState.ts'
 
 type ActionFilterStatus = 'open' | 'done' | 'all'
@@ -38,12 +40,15 @@ interface MeetingActionGroup {
 
 export function ActionsView({
 	series,
+	people = [],
 	onFetchActions,
 	onSetActionStatus,
 	onSelectMeeting,
+	onOpenPerson,
 	notify,
 }: {
 	series: readonly MeetingSeries[]
+	people?: readonly PersonProfile[]
 	onFetchActions: (options?: {
 		status?: ActionFilterStatus
 		seriesId?: string
@@ -51,6 +56,7 @@ export function ActionsView({
 	}) => Promise<AggregatedActionItem[]>
 	onSetActionStatus: (meetingId: string, actionId: string, done: boolean) => Promise<void>
 	onSelectMeeting: (meetingId: string, switchView?: AppViewTab) => Promise<void>
+	onOpenPerson?: (personId: string) => void
 	notify: (text: string) => void
 }) {
 	const { t } = useI18n()
@@ -346,10 +352,13 @@ export function ActionsView({
 														</Text>
 														<div className="flex flex-wrap items-center gap-basalt-space-sm">
 															{item.action.owner ? (
-																<Badge tone="info">
-																	<User className="size-basalt-icon-sm shrink-0" />
-																	{item.action.owner}
-																</Badge>
+																<InlinePersonTag
+																	person={
+																		resolveSpeakerDisplay(item.action.owner, [], people).person
+																	}
+																	fallbackLabel={item.action.owner}
+																	onOpenPerson={onOpenPerson}
+																/>
 															) : null}
 															<Badge tone="neutral">{sourceBadgeLabel(item.source)}</Badge>
 														</div>

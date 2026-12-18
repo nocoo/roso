@@ -1001,6 +1001,7 @@ export function App() {
 											meetings={vm.state.meetings}
 											tags={vm.state.tags}
 											series={vm.state.series}
+											people={vm.state.people}
 											selectedTagId={vm.state.selectedTagId}
 											onSelectTag={vm.setSelectedTagId}
 											selectedSeriesId={meetingsSeriesId}
@@ -1053,6 +1054,7 @@ export function App() {
 													vm.setView('vault-ai')
 												}
 											}}
+											onOpenPerson={openPersonProfile}
 											onReveal={vm.revealArtifact}
 											notify={notify}
 										/>
@@ -1091,9 +1093,11 @@ export function App() {
 									{vm.state.activeView === 'actions' ? (
 										<ActionsView
 											series={vm.state.series}
+											people={vm.state.people}
 											onFetchActions={vm.fetchActions}
 											onSetActionStatus={vm.setActionStatus}
 											onSelectMeeting={vm.selectMeeting}
+											onOpenPerson={openPersonProfile}
 											notify={notify}
 										/>
 									) : null}

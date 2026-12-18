@@ -5,7 +5,12 @@ import {
 	normalizePersonLookupKey,
 	stripTrailingRoleTag,
 } from '../../shared/peopleMatch.ts'
-import { CANDY_AVATAR_TONES, type MeetingAttendee, type PersonProfile } from '../../shared/types.ts'
+import {
+	CANDY_AVATAR_TONES,
+	type MeetingAttendee,
+	type PersonProfile,
+	type WorkspaceEntity,
+} from '../../shared/types.ts'
 import {
 	buildSpeakerDisplayForPerson,
 	extractNamesFromSpeakerLabel,
@@ -16,7 +21,9 @@ import {
 	hashCandyAvatarTone,
 	matchPersonInDirectory,
 	parseAliasesInput,
+	resolvePersonForEntity,
 	resolvePersonForSpeaker,
+	resolveSpeakerDisplay,
 	searchPeopleDirectory,
 	toResolvedPersonCard,
 } from './peopleState.ts'
@@ -293,5 +300,117 @@ describe('peopleState pure ViewModel helpers', () => {
 		)
 		const tokenHit = searchPeopleDirectory(dir, 'wu')
 		assert.equal(tokenHit[0]?.id, 'per-xukai')
+	})
+
+	it('strips generic remote prefixes once identified and resolves avatars & cards for speakers and person entities', () => {
+		const dir: PersonProfile[] = [
+			{
+				id: 'per-ramesh',
+				name: 'Ramesh R',
+				aliases: ['Ramesh'],
+				title: 'Partner Director',
+				background: 'Leads SOX org',
+				avatar: '/api/people/per-ramesh/avatar?v=1',
+				color: 'cobalt',
+				meetingCount: 4,
+				createdAt: '2026-12-18T00:00:00Z',
+				updatedAt: '2026-12-18T00:00:00Z',
+			},
+			{
+				id: 'per-zheng',
+				name: 'Zheng Li',
+				aliases: ['我', 'Me'],
+				title: 'EM',
+				color: 'sky',
+				meetingCount: 3,
+				createdAt: '2026-12-18T00:00:00Z',
+				updatedAt: '2026-12-18T00:00:00Z',
+			},
+		]
+		const entities: WorkspaceEntity[] = [
+			{
+				id: 'ent-1',
+				name: 'Mitchell Hashimoto',
+				kind: 'person',
+				aliases: ['Mitchell', '远端-2'],
+				speakerLabel: '远端-2',
+				relation: 'HashiCorp co-founder',
+			},
+			{
+				id: 'ent-2',
+				name: 'Ramesh R',
+				kind: 'person',
+				aliases: ['RR'],
+				speakerLabel: '远端-1',
+				relation: 'Keynote speaker',
+			},
+			{
+				id: 'ent-3',
+				name: '远端-3',
+				kind: 'person',
+				aliases: [],
+				speakerLabel: '远端-3',
+				relation: '',
+			},
+			{
+				id: 'ent-4',
+				name: 'Silvermoon',
+				kind: 'project',
+				aliases: [],
+				relation: 'AI initiative',
+			},
+		]
+
+		// 1. Empty & unidentified generic slots keep raw slot with no avatar
+		assert.deepEqual(resolveSpeakerDisplay('  ', [], dir, entities), {
+			displayName: '',
+			person: null,
+			isIdentified: false,
+		})
+		const generic = resolveSpeakerDisplay('远端-3', [], dir, entities)
+		assert.equal(generic.displayName, '远端-3')
+		assert.equal(generic.person, null)
+		assert.equal(generic.isIdentified, false)
+
+		// 2. Directory-matched speaker drops "远端-1" prefix and merges entity aliases
+		const dirMatch = resolveSpeakerDisplay('远端-1 (Ramesh R.)', [], dir, entities)
+		assert.equal(dirMatch.displayName, 'Ramesh R')
+		assert.equal(dirMatch.isIdentified, true)
+		assert.equal(dirMatch.person?.personId, 'per-ramesh')
+		assert.equal(dirMatch.person?.avatar, '/api/people/per-ramesh/avatar?v=1')
+		assert.ok(dirMatch.person?.aliases.includes('RR'))
+
+		// 3. Raw generic slot "远端-2" matched via person entity resolves to clean name + synthesized candy card
+		const viaEntity = resolveSpeakerDisplay('远端-2', [], dir, entities)
+		assert.equal(viaEntity.displayName, 'Mitchell Hashimoto')
+		assert.equal(viaEntity.isIdentified, true)
+		assert.equal(viaEntity.person?.fromDirectory, false)
+		assert.equal(viaEntity.person?.background, 'HashiCorp co-founder')
+		assert.deepEqual(viaEntity.person?.aliases, ['Mitchell'])
+
+		// 4. Custom non-directory "远端-4 (刘伟)" strips "远端-4" and synthesizes avatar + card
+		const custom = resolveSpeakerDisplay('远端-4 (刘伟)', [], [], [])
+		assert.equal(custom.displayName, '刘伟')
+		assert.equal(custom.isIdentified, true)
+		assert.equal(custom.person?.name, '刘伟')
+		assert.equal(custom.person?.fromDirectory, false)
+
+		// 5. Self label "我" resolves to directory profile when aliased, stays raw "我" otherwise
+		assert.equal(resolveSpeakerDisplay('我', [], dir, entities).displayName, 'Zheng Li')
+		const unmappedSelf = resolveSpeakerDisplay('我', [], [], [])
+		assert.equal(unmappedSelf.displayName, '我')
+		assert.equal(unmappedSelf.person, null)
+		assert.equal(unmappedSelf.isIdentified, false)
+
+		// 6. resolvePersonForEntity returns avatars for identified persons and null for projects / unnamed slots
+		assert.equal(resolvePersonForEntity(entities[3] as WorkspaceEntity, [], dir), null)
+		assert.equal(resolvePersonForEntity(entities[2] as WorkspaceEntity, [], dir), null)
+		const rameshEnt = resolvePersonForEntity(entities[1] as WorkspaceEntity, [], dir)
+		assert.equal(rameshEnt?.personId, 'per-ramesh')
+		assert.equal(rameshEnt?.fromDirectory, true)
+		const mitchellEnt = resolvePersonForEntity(entities[0] as WorkspaceEntity, [], dir)
+		assert.equal(mitchellEnt?.name, 'Mitchell Hashimoto')
+		assert.equal(mitchellEnt?.background, 'HashiCorp co-founder')
+		assert.equal(mitchellEnt?.fromDirectory, false)
 	})
 })

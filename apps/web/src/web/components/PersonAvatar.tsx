@@ -165,7 +165,7 @@ export function PersonHoverCard({
 							) : !resolved.email ? (
 								<span className="inline-flex items-center gap-1">
 									<Users className="size-3 shrink-0" />
-									{t('会议参会人', 'Meeting attendee')}
+									{t('本场人物', 'In this meeting')}
 								</span>
 							) : null}
 						</div>
@@ -185,5 +185,48 @@ export function PersonHoverCard({
 				</div>
 			</HoverCardContent>
 		</HoverCard>
+	)
+}
+
+export function InlinePersonTag({
+	person,
+	fallbackLabel,
+	onOpenPerson,
+	side = 'top',
+	className = '',
+}: {
+	person: ResolvedPersonCardData | null
+	fallbackLabel: string
+	onOpenPerson?: (personId: string) => void
+	side?: 'top' | 'right' | 'bottom' | 'left'
+	className?: string
+}) {
+	if (!person) {
+		return (
+			<span className={`shrink-0 text-basalt-xs text-basalt-muted-foreground ${className}`}>
+				{fallbackLabel}
+			</span>
+		)
+	}
+	const chip = (
+		<span
+			data-testid="inline-person-tag"
+			className={`inline-flex max-w-44 shrink-0 items-center gap-1.5 rounded-full border border-basalt-border/70 bg-basalt-muted/45 py-0.5 pr-2 pl-0.5 text-basalt-xs font-medium text-basalt-foreground ${className}`}
+		>
+			<PersonAvatar
+				name={person.name}
+				avatar={person.avatar}
+				personId={person.personId}
+				email={person.email}
+				color={person.color}
+				size="xs"
+			/>
+			<span className="truncate">{person.name}</span>
+		</span>
+	)
+	return (
+		<PersonHoverCard person={person} onOpenPerson={onOpenPerson} side={side}>
+			{chip}
+		</PersonHoverCard>
 	)
 }

@@ -2,13 +2,18 @@ import { Badge, Button, Checkbox, Input, Separator, Text } from '@nocoo/basalt'
 import { Popover, PopoverContent, PopoverTrigger } from '@nocoo/basalt/components/popover'
 import { Check, Search, UserCheck } from '@nocoo/basalt/icons'
 import { type ReactElement, useEffect, useMemo, useRef, useState } from 'react'
-import type { AudioTrack, MeetingAttendee, PersonProfile } from '../../shared/types.ts'
+import type {
+	AudioTrack,
+	MeetingAttendee,
+	PersonProfile,
+	WorkspaceEntity,
+} from '../../shared/types.ts'
 import { useI18n } from '../i18n.tsx'
 import {
 	buildSpeakerDisplayForPerson,
 	matchPersonInDirectory,
 	type ResolvedPersonCardData,
-	resolvePersonForSpeaker,
+	resolveSpeakerDisplay,
 	searchPeopleDirectory,
 } from '../viewmodels/peopleState.ts'
 import type { SpeakerCandidate } from '../viewmodels/sessionState.ts'
@@ -35,6 +40,7 @@ export function SpeakerAssignPopover({
 	candidates = [],
 	attendees = [],
 	people = [],
+	entities = [],
 	speakerOrderMap,
 	resolvedPerson,
 	side = 'bottom',
@@ -51,6 +57,7 @@ export function SpeakerAssignPopover({
 	candidates?: readonly SpeakerCandidate[]
 	attendees?: readonly MeetingAttendee[]
 	people?: readonly PersonProfile[]
+	entities?: readonly WorkspaceEntity[]
 	speakerOrderMap: ReadonlyMap<string, number>
 	resolvedPerson?: ResolvedPersonCardData | null
 	side?: 'top' | 'right' | 'bottom' | 'left'
@@ -267,7 +274,8 @@ export function SpeakerAssignPopover({
 							<div className="-mx-1 max-h-28 space-y-1 overflow-y-auto px-1 py-0.5">
 								{candidates.map((item) => {
 									const itemTone = speakerTone(item.track, item.label, speakerOrderMap)
-									const itemPerson = resolvePersonForSpeaker(item.label, attendees, people)
+									const itemDisplay = resolveSpeakerDisplay(item.label, attendees, people, entities)
+									const itemPerson = itemDisplay.person
 									const isCurrent = item.label === currentSpeaker
 									return (
 										<button
@@ -290,7 +298,7 @@ export function SpeakerAssignPopover({
 												<span className={`roso-speaker-swatch ${itemTone}`} aria-hidden="true" />
 											)}
 											<span className="min-w-0 flex-1 truncate text-left text-basalt-xs font-medium text-basalt-foreground">
-												{item.label}
+												{itemDisplay.displayName}
 											</span>
 											{item.count > 0 ? (
 												<span className="shrink-0 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">

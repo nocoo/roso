@@ -164,10 +164,14 @@ test.describe('People Directory, Candy Avatars, MCP Avatar Injection & Live Link
 		await expect(page.getByTestId('speaker-auto-match-hint')).toContainText('Alice Chen')
 		await assignInput.press('Enter')
 		await expect(speakerTrigger).toContainText('Alice Chen')
+		await expect(speakerTrigger).not.toContainText('远端')
 		await expect(speakerTrigger.getByTestId('person-avatar')).toHaveAttribute(
 			'data-has-photo',
 			'true',
 		)
+		await speakerTrigger.hover()
+		await expect(page.getByTestId('person-hover-card')).toBeVisible()
+		await expect(page.getByTestId('person-hover-card')).toContainText('Principal Architect')
 
 		// 6. End meeting -> enter Review -> link speaker post-meeting via keyword search & verify persistence
 		await page.getByRole('button', { name: '结束', exact: true }).click()
@@ -181,7 +185,16 @@ test.describe('People Directory, Candy Avatars, MCP Avatar Injection & Live Link
 		await reviewInput.fill('Bob')
 		await expect(page.getByTestId('speaker-auto-match-hint')).toContainText('Bob Lin')
 		await reviewInput.press('Enter')
-		await expect(page.getByTestId('review-insights-bar')).toContainText('Bob Lin')
+		const bobSpeakerChip = page
+			.getByTestId('review-speaker-chip-btn')
+			.filter({ hasText: 'Bob Lin' })
+			.first()
+		await expect(bobSpeakerChip).toBeVisible()
+		await expect(bobSpeakerChip).not.toContainText('远端')
+		await expect(bobSpeakerChip.getByTestId('person-avatar')).toBeVisible()
+		await bobSpeakerChip.hover()
+		await expect(page.getByTestId('person-hover-card')).toBeVisible()
+		await expect(page.getByTestId('person-hover-card')).toContainText('Staff Product Manager')
 
 		// Switch to transcript tab -> click transcript speaker chip -> search by title keyword "Design" -> bind Clara Wu
 		await page.getByRole('radio', { name: '逐字稿' }).click()
@@ -191,6 +204,9 @@ test.describe('People Directory, Candy Avatars, MCP Avatar Injection & Live Link
 		const turnInput = page.getByTestId('speaker-assign-input')
 		await turnInput.fill('Design Lead')
 		await page.getByTestId('speaker-bind-person-option').filter({ hasText: 'Clara Wu' }).click()
-		await expect(page.getByTestId('transcript-speaker-chip').first()).toContainText('Clara Wu')
+		const updatedTurnChip = page.getByTestId('transcript-speaker-chip').first()
+		await expect(updatedTurnChip).toContainText('Clara Wu')
+		await expect(updatedTurnChip).not.toContainText('远端')
+		await expect(updatedTurnChip.getByTestId('person-avatar')).toBeVisible()
 	})
 })

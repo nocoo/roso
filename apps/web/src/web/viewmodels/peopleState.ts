@@ -1,6 +1,7 @@
 import {
 	buildSpeakerDisplayForPerson,
 	extractNamesFromSpeakerLabel,
+	isGenericSpeakerSlot,
 	matchPersonInDirectory,
 	normalizePersonLookupKey,
 	searchPeopleDirectory,
@@ -11,11 +12,13 @@ import {
 	type MeetingAttendee,
 	type PersonProfile,
 	type UiLocale,
+	type WorkspaceEntity,
 } from '../../shared/types.ts'
 
 export {
 	buildSpeakerDisplayForPerson,
 	extractNamesFromSpeakerLabel,
+	isGenericSpeakerSlot,
 	matchPersonInDirectory,
 	searchPeopleDirectory,
 }
@@ -180,6 +183,137 @@ export function resolvePersonForSpeaker(
 	}
 
 	return null
+}
+
+export interface ResolvedSpeakerDisplay {
+	displayName: string
+	person: ResolvedPersonCardData | null
+	isIdentified: boolean
+}
+
+const SELF_ONLY_RE = /^(?:我|Me)$/i
+
+function overlayEntityContext(
+	base: ResolvedPersonCardData,
+	entity?: WorkspaceEntity,
+): ResolvedPersonCardData {
+	if (!entity) return base
+	const existingAliases = new Set([
+		normalizePersonLookupKey(base.name),
+		...base.aliases.map(normalizePersonLookupKey),
+	])
+	const extraAliases = entity.aliases.filter((a) => {
+		const key = normalizePersonLookupKey(a)
+		return Boolean(key) && !existingAliases.has(key) && !isGenericSpeakerSlot(a)
+	})
+	return {
+		...base,
+		aliases: extraAliases.length > 0 ? [...base.aliases, ...extraAliases] : base.aliases,
+		background: base.background || entity.relation?.trim() || undefined,
+	}
+}
+
+function synthesizePersonCard(
+	name: string,
+	options?: { aliases?: readonly string[]; background?: string },
+): ResolvedPersonCardData {
+	const cleanName = name.trim()
+	const aliases = (options?.aliases ?? []).filter(
+		(a) =>
+			Boolean(a.trim()) &&
+			normalizePersonLookupKey(a) !== normalizePersonLookupKey(cleanName) &&
+			!isGenericSpeakerSlot(a),
+	)
+	return {
+		name: cleanName,
+		aliases,
+		background: options?.background?.trim() || undefined,
+		color: hashCandyAvatarTone(cleanName),
+		fromDirectory: false,
+	}
+}
+
+/**
+ * Resolves a speaker label (e.g. "远端-1 (Shuo Wang)", "远端-1 (Mitchell Hashimoto)", "我")
+ * into a clean display name (stripping generic "远端-N" prefixes once identified) plus a
+ * unified contact card for avatar + hover card rendering.
+ */
+export function resolveSpeakerDisplay(
+	speakerLabel: string,
+	attendees: readonly MeetingAttendee[] = [],
+	people: readonly PersonProfile[] = [],
+	entities: readonly WorkspaceEntity[] = [],
+): ResolvedSpeakerDisplay {
+	const raw = speakerLabel.trim()
+	if (!raw) return { displayName: '', person: null, isIdentified: false }
+
+	const probes = extractNamesFromSpeakerLabel(raw)
+	const probeKeys = new Set(probes.map(normalizePersonLookupKey))
+	const rawKey = normalizePersonLookupKey(raw)
+
+	const matchedEntity = entities.find((ent) => {
+		if (ent.kind !== 'person') return false
+		if (ent.speakerLabel && normalizePersonLookupKey(ent.speakerLabel) === rawKey) return true
+		const entKeys = [ent.name, ...ent.aliases].map(normalizePersonLookupKey).filter(Boolean)
+		return entKeys.some((k) => probeKeys.has(k))
+	})
+
+	const directPerson = resolvePersonForSpeaker(raw, attendees, people)
+	if (directPerson) {
+		const enriched = overlayEntityContext(directPerson, matchedEntity)
+		return { displayName: enriched.name, person: enriched, isIdentified: true }
+	}
+
+	if (
+		matchedEntity &&
+		!isGenericSpeakerSlot(matchedEntity.name) &&
+		!SELF_ONLY_RE.test(matchedEntity.name.trim())
+	) {
+		const entityPerson = resolvePersonForEntity(matchedEntity, attendees, people)
+		if (entityPerson) {
+			return { displayName: entityPerson.name, person: entityPerson, isIdentified: true }
+		}
+	}
+
+	const extractedName = probes.find((p) => !isGenericSpeakerSlot(p) && !SELF_ONLY_RE.test(p))
+	if (extractedName) {
+		return {
+			displayName: extractedName,
+			person: synthesizePersonCard(extractedName, {
+				aliases: matchedEntity?.aliases,
+				background: matchedEntity?.relation,
+			}),
+			isIdentified: true,
+		}
+	}
+
+	return { displayName: raw, person: null, isIdentified: false }
+}
+
+/**
+ * Resolves a WorkspaceEntity (kind === 'person') into a unified contact card for avatar + hover
+ * card rendering in "人物与名称" (People & Terms). Returns null for non-person or unnamed slots.
+ */
+export function resolvePersonForEntity(
+	entity: WorkspaceEntity,
+	attendees: readonly MeetingAttendee[] = [],
+	people: readonly PersonProfile[] = [],
+): ResolvedPersonCardData | null {
+	if (entity.kind !== 'person') return null
+	const cleanName = entity.name.trim()
+	const candidates = [cleanName, ...entity.aliases, entity.speakerLabel ?? '']
+	for (const probe of candidates) {
+		if (!probe.trim()) continue
+		const resolved = resolvePersonForSpeaker(probe, attendees, people)
+		if (resolved) return overlayEntityContext(resolved, entity)
+	}
+	if (!cleanName || isGenericSpeakerSlot(cleanName) || SELF_ONLY_RE.test(cleanName)) {
+		return null
+	}
+	return synthesizePersonCard(cleanName, {
+		aliases: entity.aliases,
+		background: entity.relation,
+	})
 }
 
 export function filterPeopleDirectory(

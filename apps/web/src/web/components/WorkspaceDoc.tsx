@@ -11,15 +11,23 @@ import {
 import { getSceneTemplate } from '../../shared/sceneTemplates.ts'
 import type {
 	ExecutiveSummary,
+	MeetingAttendee,
 	MeetingScene,
+	PersonProfile,
 	TimelineNode,
 	WorkspaceBlock,
 	WorkspaceEntity,
 	WorkspaceEntityKind,
 } from '../../shared/types.ts'
 import { useI18n } from '../i18n.tsx'
+import {
+	isGenericSpeakerSlot,
+	resolvePersonForEntity,
+	resolveSpeakerDisplay,
+} from '../viewmodels/peopleState.ts'
 import { parseTimelineNodeStartMs } from '../viewmodels/sessionState.ts'
 import { MarkdownContent } from './MarkdownContent.tsx'
+import { InlinePersonTag, PersonAvatar, PersonHoverCard } from './PersonAvatar.tsx'
 
 export type NoteHandler = (targetId: string, quote: string, element: HTMLElement) => void
 
@@ -146,14 +154,20 @@ function entityQuote(entity: WorkspaceEntity): string {
 
 export function EntitiesSection({
 	entities,
+	attendees = [],
+	people = [],
 	focus,
 	title,
 	onNote,
+	onOpenPerson,
 }: {
 	entities: WorkspaceEntity[]
+	attendees?: readonly MeetingAttendee[]
+	people?: readonly PersonProfile[]
 	focus: string | null
 	title?: string
 	onNote: NoteHandler
+	onOpenPerson?: (personId: string) => void
 }) {
 	const { t } = useI18n()
 	const resolvedTitle = title ?? t('人物与名称', 'People & Terms')
@@ -189,12 +203,25 @@ export function EntitiesSection({
 				) : (
 					<div className="roso-entity-grid">
 						{entities.map((entity) => {
+							const resolvedPerson = resolvePersonForEntity(entity, attendees, people)
+							const displayName = resolvedPerson?.name ?? entity.name
+							const visibleAliases = resolvedPerson
+								? entity.aliases.filter(
+										(a) =>
+											!isGenericSpeakerSlot(a) &&
+											a.trim().toLowerCase() !== displayName.trim().toLowerCase(),
+									)
+								: entity.aliases
 							const aliasText =
-								entity.aliases.length > 0
-									? `≈ ${entity.aliases[0]}${entity.aliases.length > 1 ? ` +${entity.aliases.length - 1}` : ''}`
+								visibleAliases.length > 0
+									? `≈ ${visibleAliases[0]}${visibleAliases.length > 1 ? ` +${visibleAliases.length - 1}` : ''}`
 									: ''
 							const secondary = [entity.relation, aliasText].filter(Boolean).join(' · ')
-							return (
+							const showSpeakerBadge =
+								Boolean(entity.speakerLabel) &&
+								!resolvedPerson &&
+								entity.speakerLabel?.trim().toLowerCase() !== entity.name.trim().toLowerCase()
+							const buttonEl = (
 								<button
 									key={entity.id}
 									type="button"
@@ -202,32 +229,72 @@ export function EntitiesSection({
 										focus === entity.id ? 'roso-flash' : ''
 									}`}
 									data-target={`workspace:${entity.id}`}
+									data-entity-kind={entity.kind}
 									title={
-										entity.aliases.length > 0
-											? `点击批注改名或关联 · 别名：${entity.aliases.join('、')}`
-											: '点击批注改名或关联'
+										visibleAliases.length > 0
+											? t(
+													`点击批注改名或关联 · 别名：${visibleAliases.join('、')}`,
+													`Click to annotate or link · Also: ${visibleAliases.join(', ')}`,
+												)
+											: t('点击批注改名或关联', 'Click to annotate or link')
 									}
 									onClick={(event) => onNote(entity.id, entityQuote(entity), event.currentTarget)}
 								>
-									<div className="flex min-w-0 items-center gap-basalt-space-lg">
-										<span className="shrink-0 text-basalt-muted-foreground [&>svg]:size-basalt-icon">
-											<EntityKindIcon kind={entity.kind} />
-										</span>
-										<span className="min-w-0 flex-1 truncate text-basalt-sm font-medium text-basalt-foreground">
-											{entity.name}
-										</span>
-										{entity.speakerLabel ? (
-											<Badge tone="info" className="shrink-0 whitespace-nowrap">
-												{entity.speakerLabel}
-											</Badge>
-										) : null}
-									</div>
-									{secondary ? (
-										<div className="mt-1 truncate pl-6 text-basalt-xs text-basalt-muted-foreground">
-											{secondary}
+									<div
+										className={`flex min-w-0 gap-basalt-space-md ${
+											secondary ? 'items-start' : 'items-center'
+										}`}
+									>
+										{resolvedPerson ? (
+											<PersonAvatar
+												name={resolvedPerson.name}
+												avatar={resolvedPerson.avatar}
+												personId={resolvedPerson.personId}
+												email={resolvedPerson.email}
+												color={resolvedPerson.color}
+												size="sm"
+												className={secondary ? 'mt-0.5' : ''}
+											/>
+										) : (
+											<span
+												className={`shrink-0 text-basalt-muted-foreground [&>svg]:size-basalt-icon ${
+													secondary ? 'mt-0.5' : ''
+												}`}
+											>
+												<EntityKindIcon kind={entity.kind} />
+											</span>
+										)}
+										<div className="min-w-0 flex-1">
+											<div className="flex min-w-0 items-center gap-basalt-space-sm">
+												<span className="min-w-0 flex-1 truncate text-basalt-sm font-medium text-basalt-foreground">
+													{displayName}
+												</span>
+												{showSpeakerBadge ? (
+													<Badge tone="info" className="shrink-0 whitespace-nowrap">
+														{entity.speakerLabel}
+													</Badge>
+												) : null}
+											</div>
+											{secondary ? (
+												<div className="mt-0.5 truncate text-basalt-xs text-basalt-muted-foreground">
+													{secondary}
+												</div>
+											) : null}
 										</div>
-									) : null}
+									</div>
 								</button>
+							)
+							return resolvedPerson ? (
+								<PersonHoverCard
+									key={entity.id}
+									person={resolvedPerson}
+									onOpenPerson={onOpenPerson}
+									side="top"
+								>
+									{buttonEl}
+								</PersonHoverCard>
+							) : (
+								buttonEl
 							)
 						})}
 					</div>
@@ -241,22 +308,28 @@ export function WorkspaceDoc({
 	nodes,
 	summary,
 	entities,
+	attendees = [],
+	people = [],
 	focus,
 	activeNodeId = null,
 	scene = '技术评审',
 	onToggle,
 	onNote,
 	onSelectNode,
+	onOpenPerson,
 }: {
 	nodes: TimelineNode[]
 	summary: ExecutiveSummary
 	entities: WorkspaceEntity[]
+	attendees?: readonly MeetingAttendee[]
+	people?: readonly PersonProfile[]
 	focus: string | null
 	activeNodeId?: string | null
 	scene?: MeetingScene
 	onToggle: (id: string) => void
 	onNote: NoteHandler
 	onSelectNode?: (node: TimelineNode, startMs: number | null) => void
+	onOpenPerson?: (personId: string) => void
 }) {
 	const { locale, t } = useI18n()
 	const template = getSceneTemplate(scene, locale)
@@ -324,9 +397,13 @@ export function WorkspaceDoc({
 													</span>
 												</div>
 												{item.owner ? (
-													<span className="shrink-0 text-basalt-xs text-basalt-muted-foreground">
-														@{item.owner}
-													</span>
+													<InlinePersonTag
+														person={
+															resolveSpeakerDisplay(item.owner, attendees, people, entities).person
+														}
+														fallbackLabel={`@${item.owner}`}
+														onOpenPerson={onOpenPerson}
+													/>
 												) : null}
 											</li>
 										))
@@ -340,9 +417,12 @@ export function WorkspaceDoc({
 
 			<EntitiesSection
 				entities={entities}
+				attendees={attendees}
+				people={people}
 				focus={focus}
 				title={template.entitiesTitle}
 				onNote={onNote}
+				onOpenPerson={onOpenPerson}
 			/>
 
 			<ol className="roso-timeline">
