@@ -1596,7 +1596,12 @@ function ScheduleMeetingDialog({
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
-			<DialogContent className="max-h-[88vh] max-w-2xl overflow-y-auto">
+			<DialogContent
+				size="xl"
+				closeLabel={t('关闭', 'Close')}
+				data-testid="schedule-meeting-dialog"
+				className="max-h-[88vh] overflow-y-auto"
+			>
 				<form onSubmit={(e) => void handleSubmit(e)} className="space-y-basalt-layout">
 					<DialogHeader>
 						<DialogTitle>

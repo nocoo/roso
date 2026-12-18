@@ -367,8 +367,11 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		await page.getByTestId('attendance-control').getByRole('radio', { name: '不参加' }).click()
 		await expect(card1).toHaveAttribute('data-attendance', 'declined')
 
-		// Edit schedule dialog updates title & keeps structured attendees
+		// Edit schedule dialog renders spacious xl width (>= 680px), updates title & keeps structured attendees
 		await page.getByTestId('edit-schedule-btn').click()
+		const dialogBox = await page.getByTestId('schedule-meeting-dialog').boundingBox()
+		expect(dialogBox).not.toBeNull()
+		expect(dialogBox?.width ?? 0).toBeGreaterThanOrEqual(680)
 		await page.getByLabel('预约会议主题').fill('Q4 开放平台深度对齐会')
 		await page.getByTestId('schedule-dialog-submit-btn').click()
 		await expect(page.getByText('日程已更新「Q4 开放平台深度对齐会」')).toBeVisible()

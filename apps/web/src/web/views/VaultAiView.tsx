@@ -1176,7 +1176,11 @@ export function VaultAiView({
 
 			{/* Pick Specific Meetings Dialog */}
 			<Dialog open={meetingPickerOpen} onOpenChange={setMeetingPickerOpen}>
-				<DialogContent className="flex max-h-[80vh] max-w-xl flex-col gap-basalt-space-md">
+				<DialogContent
+					size="lg"
+					closeLabel={t('关闭', 'Close')}
+					className="flex max-h-[80vh] flex-col gap-basalt-space-md"
+				>
 					<DialogHeader>
 						<DialogTitle>{t('指定分析会议范围', 'Pick Meetings for Scope')}</DialogTitle>
 						<DialogDescription>
