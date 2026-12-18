@@ -1366,7 +1366,15 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 				seriesName: 'Weekly Arch',
 				tagIds: [tag.id],
 				agenda: '1. Review Schema v8',
-				attendees: [{ name: 'Alice Zhang', role: 'Lead', email: 'alice@example.com' }],
+				attendees: [
+					{
+						name: 'Alice Zhang',
+						title: 'Lead',
+						background: 'Core architecture',
+						email: 'alice@example.com',
+					},
+				],
+				attendance: 'tentative',
 				metadata: { joinUrl: 'https://meet.example.com/101', source: 'gcal' },
 			})
 			assert.equal(u1.created, true)
@@ -1374,6 +1382,30 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			assert.equal(u1.meeting.externalKey, 'cal:sync-101')
 			assert.equal(u1.meeting.scheduledStartAt, '2026-12-18T02:00:00.000Z')
 			assert.equal(u1.meeting.seriesName, 'Weekly Arch')
+			assert.equal(u1.meeting.attendance, 'tentative')
+			assert.ok(u1.meeting.seriesColor)
+
+			// Series CRUD: create, update color/description/name, conflict check, delete
+			const ser2 = vault.createSeries({
+				name: 'Design Crit',
+				color: 'rose',
+				description: 'Weekly UI reviews',
+			})
+			assert.equal(ser2.color, 'rose')
+			assert.equal(ser2.description, 'Weekly UI reviews')
+			const ser2Updated = vault.updateSeries(ser2.id, {
+				name: 'Design Critiques',
+				color: 'teal',
+				description: 'Updated UI reviews',
+			})
+			assert.equal(ser2Updated?.name, 'Design Critiques')
+			assert.equal(ser2Updated?.color, 'teal')
+			assert.throws(
+				() => vault.updateSeries(ser2.id, { name: 'weekly arch' }),
+				OpenPlatformConflictError,
+			)
+			assert.equal(vault.deleteSeries(ser2.id), true)
+			assert.equal(vault.deleteSeries('ser-missing'), false)
 
 			// Canonical no-op upsert does not bump updatedAt
 			await new Promise((r) => setTimeout(r, 10))
@@ -1382,7 +1414,15 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 				title: 'Architecture Review',
 				scheduledStartAt: '2026-12-18T02:00:00.000Z',
 				scheduledEndAt: '2026-12-18T03:00:00.000Z',
-				attendees: [{ name: 'Alice Zhang', role: 'Lead', email: 'alice@example.com' }],
+				attendance: 'tentative',
+				attendees: [
+					{
+						name: 'Alice Zhang',
+						title: 'Lead',
+						background: 'Core architecture',
+						email: 'alice@example.com',
+					},
+				],
 				metadata: { source: 'gcal', joinUrl: 'https://meet.example.com/101' },
 			})
 			assert.equal(uNoop.created, false)

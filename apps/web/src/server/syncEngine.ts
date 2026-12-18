@@ -23,7 +23,6 @@ import type {
 	CloudSyncPhase,
 	CloudSyncStatus,
 	LiveWsEvent,
-	MeetingSeries,
 	RemoteCloudSyncOverview,
 	TagColor,
 	WorkspaceTag,
@@ -974,8 +973,17 @@ export class CloudSyncEngine {
 							{
 								id: ev.entityId,
 								name: String(ev.payload.name ?? ''),
+								...(typeof ev.payload.color === 'string'
+									? { color: ev.payload.color as TagColor }
+									: {}),
+								...(typeof ev.payload.description === 'string'
+									? { description: ev.payload.description }
+									: {}),
 								createdAt: String(ev.payload.createdAt ?? ev.createdAt),
-							} as MeetingSeries,
+								...(typeof ev.payload.updatedAt === 'string'
+									? { updatedAt: ev.payload.updatedAt }
+									: {}),
+							},
 							ev.version,
 						)
 					}
@@ -1176,7 +1184,10 @@ export class CloudSyncEngine {
 						baseVersion: row.cloudVersion,
 						record: {
 							name: ser.name,
+							color: ser.color,
+							description: ser.description,
 							createdAt: ser.createdAt,
+							updatedAt: ser.updatedAt,
 						},
 					})
 				}
@@ -1331,7 +1342,16 @@ export class CloudSyncEngine {
 					item.canonicalId,
 					{
 						name: String(item.record.name ?? ''),
+						...(typeof item.record.color === 'string'
+							? { color: item.record.color as TagColor }
+							: {}),
+						...(typeof item.record.description === 'string'
+							? { description: item.record.description }
+							: {}),
 						createdAt: String(item.record.createdAt ?? new Date().toISOString()),
+						...(typeof item.record.updatedAt === 'string'
+							? { updatedAt: item.record.updatedAt }
+							: {}),
 					},
 					item.version,
 				)

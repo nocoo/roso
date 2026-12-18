@@ -112,7 +112,16 @@ describe('sessionState ViewModel reducer', () => {
 
 		s = reduceLiveWsEvent(s, {
 			type: 'series_updated',
-			series: [{ id: 'ser-1', name: '双周架构例会', createdAt: '2026-12-08T02:00:00.000Z' }],
+			series: [
+				{
+					id: 'ser-1',
+					name: '双周架构例会',
+					color: 'violet',
+					description: '',
+					createdAt: '2026-12-08T02:00:00.000Z',
+					updatedAt: '2026-12-08T02:00:00.000Z',
+				},
+			],
 		})
 		assert.equal(s.series.length, 1)
 	})

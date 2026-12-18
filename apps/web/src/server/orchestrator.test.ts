@@ -3634,7 +3634,7 @@ describe('MeetingOrchestrator', () => {
 			const mtg = vault.createMeeting({
 				title: 'Lifecycle Test',
 				externalKey: 'cal:orch-1',
-				attendees: [{ name: 'Alice Zhang', role: 'PM' }, { name: 'Rosō' }],
+				attendees: [{ name: 'Alice Zhang', title: 'PM' }, { name: 'Rosō' }],
 			})
 			vault.saveNotes(mtg.id, {
 				overview: '',

@@ -1,4 +1,11 @@
-import type { ExternalContextSection, MeetingAttendee } from './types.ts'
+import {
+	type ExternalContextSection,
+	MEETING_ATTENDANCES,
+	type MeetingAttendance,
+	type MeetingAttendee,
+	SERIES_COLORS,
+	type TagColor,
+} from './types.ts'
 
 export const MAX_METADATA_BYTES = 65_536
 export const MAX_CONTEXT_WRITE_BYTES = 32_768
@@ -89,6 +96,68 @@ export function normalizeExternalKey(raw: string): string {
 	return trimmed
 }
 
+export function normalizeAttendance(raw: unknown): MeetingAttendance {
+	if (typeof raw !== 'string') {
+		throw new OpenPlatformValidationError(
+			'INVALID_ATTENDANCE',
+			'attendance must be attending, tentative, or declined',
+		)
+	}
+	const trimmed = raw.trim() as MeetingAttendance
+	if (!(MEETING_ATTENDANCES as readonly string[]).includes(trimmed)) {
+		throw new OpenPlatformValidationError(
+			'INVALID_ATTENDANCE',
+			`Invalid attendance '${raw}'; expected attending, tentative, or declined`,
+		)
+	}
+	return trimmed
+}
+
+export function normalizeSeriesColor(raw: unknown): TagColor {
+	if (typeof raw !== 'string') {
+		throw new OpenPlatformValidationError('INVALID_SERIES_COLOR', 'series color must be a string')
+	}
+	const trimmed = raw.trim() as TagColor
+	if (!(SERIES_COLORS as readonly string[]).includes(trimmed)) {
+		throw new OpenPlatformValidationError(
+			'INVALID_SERIES_COLOR',
+			`Invalid series color '${raw}'; expected one of ${SERIES_COLORS.join(', ')}`,
+		)
+	}
+	return trimmed
+}
+
+export function pickNextSeriesColor(existingColors: readonly string[]): TagColor {
+	const counts = new Map<TagColor, number>()
+	for (const color of SERIES_COLORS) counts.set(color, 0)
+	for (const raw of existingColors) {
+		if ((SERIES_COLORS as readonly string[]).includes(raw)) {
+			const c = raw as TagColor
+			counts.set(c, (counts.get(c) ?? 0) + 1)
+		}
+	}
+	let best: TagColor = SERIES_COLORS[0] ?? 'violet'
+	let minCount = Number.POSITIVE_INFINITY
+	for (const color of SERIES_COLORS) {
+		const count = counts.get(color) ?? 0
+		if (count < minCount) {
+			minCount = count
+			best = color
+		}
+	}
+	return best
+}
+
+function isSafeAvatarUrl(raw: string): boolean {
+	if (raw.startsWith('data:image/')) return true
+	try {
+		const parsed = new URL(raw)
+		return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+	} catch {
+		return false
+	}
+}
+
 export function normalizeAttendees(raw: unknown): MeetingAttendee[] {
 	if (!Array.isArray(raw)) {
 		throw new OpenPlatformValidationError('INVALID_ATTENDEES', 'attendees must be an array')
@@ -113,15 +182,43 @@ export function normalizeAttendees(raw: unknown): MeetingAttendee[] {
 			)
 		}
 		const attendee: MeetingAttendee = { name }
-		if (rec.role !== undefined) {
-			if (typeof rec.role !== 'string' || rec.role.trim().length > 256) {
+		if (rec.avatar !== undefined) {
+			if (typeof rec.avatar !== 'string' || rec.avatar.trim().length > 2048) {
 				throw new OpenPlatformValidationError(
 					'INVALID_ATTENDEES',
-					'attendee.role must be <= 256 characters',
+					'attendee.avatar must be a string <= 2048 characters',
 				)
 			}
-			const cleanRole = rec.role.trim()
-			if (cleanRole) attendee.role = cleanRole
+			const cleanAvatar = rec.avatar.trim()
+			if (cleanAvatar) {
+				if (!isSafeAvatarUrl(cleanAvatar)) {
+					throw new OpenPlatformValidationError(
+						'INVALID_ATTENDEES',
+						'attendee.avatar must be an http(s) or data:image URL',
+					)
+				}
+				attendee.avatar = cleanAvatar
+			}
+		}
+		if (rec.title !== undefined) {
+			if (typeof rec.title !== 'string' || rec.title.trim().length > 256) {
+				throw new OpenPlatformValidationError(
+					'INVALID_ATTENDEES',
+					'attendee.title must be <= 256 characters',
+				)
+			}
+			const cleanTitle = rec.title.trim()
+			if (cleanTitle) attendee.title = cleanTitle
+		}
+		if (rec.background !== undefined) {
+			if (typeof rec.background !== 'string' || rec.background.trim().length > 1000) {
+				throw new OpenPlatformValidationError(
+					'INVALID_ATTENDEES',
+					'attendee.background must be <= 1000 characters',
+				)
+			}
+			const cleanBackground = rec.background.trim()
+			if (cleanBackground) attendee.background = cleanBackground
 		}
 		if (rec.email !== undefined) {
 			if (typeof rec.email !== 'string' || rec.email.trim().length > 256) {

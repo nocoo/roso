@@ -1355,7 +1355,7 @@ describe('Daemon HTTP & WS contract', () => {
 				title: 'HTTP Upsert Meeting',
 				scheduledStartAt: '2026-12-18T10:00:00Z',
 				scheduledEndAt: '2026-12-18T11:00:00Z',
-				attendees: [{ name: 'Alice', role: 'Lead' }],
+				attendees: [{ name: 'Alice', title: 'Lead', background: 'Core team' }],
 				metadata: { joinUrl: 'https://meet.example.com/1' },
 			}),
 		})

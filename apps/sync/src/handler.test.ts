@@ -30,6 +30,7 @@ const MIGRATION_SQL = [
 	readFileSync(new URL('../migrations/0002_source_device.sql', import.meta.url), 'utf8'),
 	readFileSync(new URL('../migrations/0003_vault_ai_threads.sql', import.meta.url), 'utf8'),
 	readFileSync(new URL('../migrations/0004_sync_indexes.sql', import.meta.url), 'utf8'),
+	readFileSync(new URL('../migrations/0005_series_color_desc.sql', import.meta.url), 'utf8'),
 ].join('\n')
 
 function createMockD1(): { d1: D1DatabaseLike; db: DatabaseSync } {

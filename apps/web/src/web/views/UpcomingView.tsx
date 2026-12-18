@@ -1,7 +1,9 @@
 import {
+	Avatar,
+	AvatarFallback,
+	AvatarImage,
 	Badge,
 	Button,
-	DescriptionList,
 	Dialog,
 	DialogClose,
 	DialogContent,
@@ -14,6 +16,11 @@ import {
 	LayerCard,
 	SegmentControl,
 	Separator,
+	Sheet,
+	SheetContent,
+	SheetDescription,
+	SheetHeader,
+	SheetTitle,
 	Spinner,
 	Switch,
 	Text,
@@ -32,10 +39,13 @@ import {
 	SelectValue,
 } from '@nocoo/basalt/components/select'
 import {
+	ArrowUpRight,
 	BookOpen,
-	CalendarClock,
+	CalendarDays,
 	CalendarPlus,
 	Check,
+	ChevronLeft,
+	ChevronRight,
 	Clock,
 	FileText,
 	Pencil,
@@ -43,18 +53,22 @@ import {
 	Plus,
 	Radio,
 	Trash2,
+	UserPlus,
 	Users,
+	X,
 } from '@nocoo/basalt/icons'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getSceneLabel } from '../../shared/sceneTemplates.ts'
 import {
 	MEETING_SCENES,
+	type MeetingAttendance,
 	type MeetingAttendee,
 	type MeetingDetail,
 	type MeetingScene,
 	type MeetingSeries,
 	type MeetingSummary,
 	type RecordingMode,
+	type TagColor,
 	type UiLocale,
 	type WorkspaceTag,
 } from '../../shared/types.ts'
@@ -62,15 +76,64 @@ import { MarkdownContent } from '../components/MarkdownContent.tsx'
 import { recordingModeShortLabel, SeriesPicker, TagPicker } from '../components/ui.tsx'
 import { useI18n } from '../i18n.tsx'
 import {
-	formatScheduledWindow,
-	groupUpcomingMeetings,
-	partitionUpcomingMeetings,
-	sceneAccentColor,
-} from '../viewmodels/sessionState.ts'
+	type CalendarPlacedEvent,
+	type CalendarViewMode,
+	formatCalendarRangeLabel,
+	formatClockTime,
+	formatSlotDateTimeLocal,
+	fromDateTimeLocalValue,
+	getAttendanceLabel,
+	getAttendeeInitials,
+	layoutCalendarMeetings,
+	shiftCalendarAnchor,
+	startOfLocalDay,
+	toDateTimeLocalValue,
+	toLocalDateKey,
+	WORK_HOURS_END,
+	WORK_HOURS_START,
+} from '../viewmodels/calendarState.ts'
+import { formatScheduledWindow } from '../viewmodels/sessionState.ts'
 import type {
 	CreateScheduledMeetingInput,
 	UpdateMeetingDetailsPatch,
 } from '../viewmodels/useMeetingSessionViewModel.ts'
+
+const HOUR_HEIGHT_PX = 64
+
+interface AttendeeDraftRow {
+	key: string
+	name: string
+	title: string
+	avatar: string
+	background: string
+	email: string
+}
+
+function toAttendeeDrafts(attendees?: readonly MeetingAttendee[]): AttendeeDraftRow[] {
+	return (attendees ?? []).map((a, idx) => ({
+		key: `att-${idx}-${a.name}`,
+		name: a.name,
+		title: a.title ?? '',
+		avatar: a.avatar ?? '',
+		background: a.background ?? '',
+		email: a.email ?? '',
+	}))
+}
+
+function serializeAttendeeDrafts(rows: readonly AttendeeDraftRow[]): MeetingAttendee[] {
+	const out: MeetingAttendee[] = []
+	for (const row of rows) {
+		const name = row.name.trim()
+		if (!name) continue
+		const entry: MeetingAttendee = { name }
+		if (row.avatar.trim()) entry.avatar = row.avatar.trim()
+		if (row.title.trim()) entry.title = row.title.trim()
+		if (row.background.trim()) entry.background = row.background.trim()
+		if (row.email.trim()) entry.email = row.email.trim()
+		out.push(entry)
+	}
+	return out
+}
 
 function formatScheduleDate(iso: string | undefined, locale: UiLocale): string {
 	if (!iso) return ''
@@ -83,34 +146,179 @@ function formatScheduleDate(iso: string | undefined, locale: UiLocale): string {
 	return `${d.getMonth() + 1}月${d.getDate()}日 ${weekdays[d.getDay()] ?? ''}`
 }
 
-function formatDateTimeLocalDefault(offsetHours: number): string {
-	const d = new Date(Date.now() + offsetHours * 3600 * 1000)
-	d.setMinutes(0, 0, 0)
-	const pad = (n: number) => String(n).padStart(2, '0')
-	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
-
-function parseAttendeesInput(raw: string): MeetingAttendee[] {
-	return raw
-		.split(/[,，\n]/)
-		.map((part) => part.trim())
-		.filter(Boolean)
-		.map((entry) => {
-			const match = entry.match(/^(.+?)\s*[（(](.+?)[）)]$/)
-			if (match?.[1] && match[2]) {
-				return { name: match[1].trim(), role: match[2].trim() }
-			}
-			return { name: entry }
-		})
-}
-
-function formatAttendeesInput(attendees?: readonly MeetingAttendee[]): string {
-	if (!attendees || attendees.length === 0) return ''
-	return attendees.map((a) => (a.role ? `${a.name} (${a.role})` : a.name)).join(', ')
-}
-
 function stripHtmlComments(markdown: string): string {
 	return markdown.replace(/<!--[\s\S]*?-->/g, '').trim()
+}
+
+function StructuredAttendeesEditor({
+	rows,
+	onChange,
+}: {
+	rows: readonly AttendeeDraftRow[]
+	onChange: (next: AttendeeDraftRow[]) => void
+}) {
+	const { t } = useI18n()
+
+	const updateRow = (key: string, patch: Partial<AttendeeDraftRow>) => {
+		onChange(rows.map((r) => (r.key === key ? { ...r, ...patch } : r)))
+	}
+
+	const removeRow = (key: string) => {
+		onChange(rows.filter((r) => r.key !== key))
+	}
+
+	const addRow = () => {
+		onChange([
+			...rows,
+			{
+				key: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+				name: '',
+				title: '',
+				avatar: '',
+				background: '',
+				email: '',
+			},
+		])
+	}
+
+	return (
+		<div className="space-y-basalt-space-sm" data-testid="attendees-structured-editor">
+			{rows.map((row, idx) => (
+				<div
+					key={row.key}
+					className="space-y-basalt-space-sm rounded-basalt-md border border-basalt-border/80 bg-basalt-muted/20 p-basalt-space-md"
+					data-testid="attendee-editor-row"
+				>
+					<div className="flex items-center justify-between gap-basalt-space-sm">
+						<div className="flex items-center gap-basalt-space-sm">
+							<Avatar className="size-7">
+								{row.avatar.trim() ? (
+									<AvatarImage src={row.avatar.trim()} alt={row.name || `Attendee ${idx + 1}`} />
+								) : null}
+								<AvatarFallback>{getAttendeeInitials(row.name || String(idx + 1))}</AvatarFallback>
+							</Avatar>
+							<Text size="xs" bold tone="muted">
+								{t(`参会人 #${idx + 1}`, `Attendee #${idx + 1}`)}
+							</Text>
+						</div>
+						<Button
+							type="button"
+							size="sm"
+							variant="ghost"
+							icon={<X />}
+							aria-label={t(`移除参会人 ${idx + 1}`, `Remove attendee ${idx + 1}`)}
+							onClick={() => removeRow(row.key)}
+						/>
+					</div>
+
+					<div className="grid grid-cols-1 gap-basalt-space-sm sm:grid-cols-2">
+						<Field label={t('姓名', 'Name')} required>
+							<Input
+								aria-label={t(`参会人 ${idx + 1} 姓名`, `Attendee ${idx + 1} name`)}
+								placeholder={t('例如：Scott Wei', 'e.g. Scott Wei')}
+								value={row.name}
+								onChange={(e) => updateRow(row.key, { name: e.target.value })}
+							/>
+						</Field>
+						<Field label={t('职位 / Title', 'Title')}>
+							<Input
+								aria-label={t(`参会人 ${idx + 1} 职位`, `Attendee ${idx + 1} title`)}
+								placeholder={t('例如：Principal PM', 'e.g. Principal PM')}
+								value={row.title}
+								onChange={(e) => updateRow(row.key, { title: e.target.value })}
+							/>
+						</Field>
+					</div>
+
+					<div className="grid grid-cols-1 gap-basalt-space-sm sm:grid-cols-2">
+						<Field label={t('头像 URL', 'Avatar URL')}>
+							<Input
+								aria-label={t(`参会人 ${idx + 1} 头像`, `Attendee ${idx + 1} avatar`)}
+								placeholder="https://..."
+								value={row.avatar}
+								onChange={(e) => updateRow(row.key, { avatar: e.target.value })}
+								className="font-basalt-mono"
+							/>
+						</Field>
+						<Field label={t('邮箱（可选）', 'Email (optional)')}>
+							<Input
+								aria-label={t(`参会人 ${idx + 1} 邮箱`, `Attendee ${idx + 1} email`)}
+								placeholder="name@company.com"
+								value={row.email}
+								onChange={(e) => updateRow(row.key, { email: e.target.value })}
+								className="font-basalt-mono"
+							/>
+						</Field>
+					</div>
+
+					<Field label={t('背景', 'Background')}>
+						<Textarea
+							rows={2}
+							aria-label={t(`参会人 ${idx + 1} 背景`, `Attendee ${idx + 1} background`)}
+							placeholder={t(
+								'所在团队、职责、与本次议题的关联背景…',
+								'Team, responsibilities, context relevant to this meeting…',
+							)}
+							value={row.background}
+							onChange={(e) => updateRow(row.key, { background: e.target.value })}
+						/>
+					</Field>
+				</div>
+			))}
+
+			<Button
+				type="button"
+				size="sm"
+				variant="outline"
+				icon={<UserPlus />}
+				data-testid="add-attendee-row-btn"
+				onClick={addRow}
+			>
+				{t('添加参会人', 'Add Attendee')}
+			</Button>
+		</div>
+	)
+}
+
+function AttendeeCardList({ attendees }: { attendees: readonly MeetingAttendee[] }) {
+	return (
+		<div className="grid grid-cols-1 gap-basalt-space-sm">
+			{attendees.map((person, idx) => (
+				<div
+					key={`${person.name}-${idx}`}
+					data-testid="attendee-card"
+					className="flex items-start gap-basalt-space-md rounded-basalt-md border border-basalt-border/75 bg-basalt-card/65 p-basalt-space-md"
+				>
+					<Avatar className="mt-0.5 size-9 shrink-0">
+						{person.avatar ? <AvatarImage src={person.avatar} alt={person.name} /> : null}
+						<AvatarFallback>{getAttendeeInitials(person.name)}</AvatarFallback>
+					</Avatar>
+					<div className="min-w-0 flex-1 space-y-1">
+						<div className="flex flex-wrap items-center gap-x-basalt-space-sm gap-y-1">
+							<Text size="sm" bold className="truncate">
+								{person.name}
+							</Text>
+							{person.title ? (
+								<Badge tone="neutral" className="max-w-full truncate">
+									{person.title}
+								</Badge>
+							) : null}
+							{person.email ? (
+								<Text size="xs" tone="muted" className="truncate font-basalt-mono">
+									{person.email}
+								</Text>
+							) : null}
+						</div>
+						{person.background ? (
+							<Text size="xs" tone="muted" className="leading-relaxed">
+								{person.background}
+							</Text>
+						) : null}
+					</div>
+				</div>
+			))}
+		</div>
+	)
 }
 
 export function UpcomingView({
@@ -124,6 +332,7 @@ export function UpcomingView({
 	onFetchContextMarkdown,
 	onCreateSeries,
 	onResumeMeeting,
+	onOpenMeeting,
 	onDeleteMeeting,
 	onOpenSettingsSection,
 	notify,
@@ -139,32 +348,93 @@ export function UpcomingView({
 		patch: UpdateMeetingDetailsPatch,
 	) => Promise<MeetingDetail>
 	onFetchContextMarkdown: (meetingId: string) => Promise<string>
-	onCreateSeries: (name: string) => Promise<MeetingSeries>
+	onCreateSeries: (
+		input: string | { name: string; color?: TagColor; description?: string },
+	) => Promise<MeetingSeries>
 	onResumeMeeting: (meetingId: string) => Promise<MeetingDetail>
+	onOpenMeeting?: (meetingId: string) => void
 	onDeleteMeeting: (meetingId: string) => Promise<void>
 	onOpenSettingsSection: (sectionId: string) => void
 	notify: (text: string) => void
 }) {
 	const { locale, t } = useI18n()
-	const { upcoming } = useMemo(() => partitionUpcomingMeetings(meetings), [meetings])
-	const grouped = useMemo(() => groupUpcomingMeetings(upcoming), [upcoming])
 	const tagById = useMemo(() => new Map(tags.map((tag) => [tag.id, tag])), [tags])
+	const seriesById = useMemo(() => new Map(series.map((s) => [s.id, s])), [series])
+	const seriesColorById = useMemo(
+		() => new Map<string, TagColor>(series.map((s) => [s.id, s.color])),
+		[series],
+	)
 
-	const [selectedId, setSelectedId] = useState<string | null>(() => upcoming[0]?.id ?? null)
-	const [scheduleOpen, setScheduleOpen] = useState(false)
+	const [viewMode, setViewMode] = useState<CalendarViewMode>('day')
+	const [anchorDate, setAnchorDate] = useState<Date>(() => startOfLocalDay(new Date()))
+	const [now, setNow] = useState<Date>(() => new Date())
+	const [selectedId, setSelectedId] = useState<string | null>(null)
+	const [weekSheetOpen, setWeekSheetOpen] = useState(false)
+
+	const [dialogMode, setDialogMode] = useState<'create' | 'edit' | null>(null)
+	const [dialogInitialSlot, setDialogInitialSlot] = useState<{ start: string; end: string } | null>(
+		null,
+	)
 	const [deleteTarget, setDeleteTarget] = useState<MeetingSummary | null>(null)
 	const [deleting, setDeleting] = useState(false)
 
-	const active = useMemo(
-		() => upcoming.find((m) => m.id === selectedId) ?? upcoming[0] ?? null,
-		[upcoming, selectedId],
+	const gridScrollRef = useRef<HTMLDivElement>(null)
+	const hasScrolledGridRef = useRef(false)
+
+	useEffect(() => {
+		const timer = setInterval(() => setNow(new Date()), 60_000)
+		return () => clearInterval(timer)
+	}, [])
+
+	const calendarLayout = useMemo(
+		() =>
+			layoutCalendarMeetings({
+				meetings,
+				anchorDate,
+				mode: viewMode,
+				locale,
+				now,
+				seriesColorById,
+			}),
+		[meetings, anchorDate, viewMode, locale, now, seriesColorById],
 	)
+
+	const visibleEventsFlat = useMemo(() => {
+		const out: CalendarPlacedEvent[] = []
+		for (const d of calendarLayout.days) {
+			out.push(...(calendarLayout.eventsByDay[d.dateKey] ?? []))
+		}
+		return out
+	}, [calendarLayout])
+
+	const allScheduledPreCount = useMemo(
+		() => meetings.filter((m) => m.status === 'pre').length,
+		[meetings],
+	)
+
+	const active = useMemo(() => {
+		if (selectedId) {
+			const exact = meetings.find((m) => m.id === selectedId)
+			if (exact) return exact
+		}
+		return visibleEventsFlat[0]?.meeting ?? calendarLayout.unscheduled[0] ?? null
+	}, [selectedId, meetings, visibleEventsFlat, calendarLayout.unscheduled])
+
+	useEffect(() => {
+		if (hasScrolledGridRef.current) return
+		const el = gridScrollRef.current
+		if (!el) return
+		hasScrolledGridRef.current = true
+		const focusHour = Math.max(calendarLayout.startHour, WORK_HOURS_START - 0.5)
+		el.scrollTop = Math.max(0, (focusHour - calendarLayout.startHour) * HOUR_HEIGHT_PX)
+	}, [calendarLayout.startHour])
 
 	const [agendaDraft, setAgendaDraft] = useState('')
 	const [savingAgenda, setSavingAgenda] = useState(false)
 	const [editingAttendees, setEditingAttendees] = useState(false)
-	const [attendeesDraft, setAttendeesDraft] = useState('')
+	const [attendeesDraft, setAttendeesDraft] = useState<AttendeeDraftRow[]>([])
 	const [savingAttendees, setSavingAttendees] = useState(false)
+	const [savingAttendance, setSavingAttendance] = useState(false)
 
 	const [contextMd, setContextMd] = useState('')
 	const [loadingContext, setLoadingContext] = useState(false)
@@ -176,15 +446,14 @@ export function UpcomingView({
 	useEffect(() => {
 		if (!active) {
 			setAgendaDraft('')
-			setAttendeesDraft('')
+			setAttendeesDraft([])
 			setContextMd('')
 			setEditingAttendees(false)
 			setContextFormOpen(false)
 			return
 		}
-		setSelectedId(active.id)
 		setAgendaDraft(active.agenda || '')
-		setAttendeesDraft(formatAttendeesInput(active.attendees))
+		setAttendeesDraft(toAttendeeDrafts(active.attendees))
 		setEditingAttendees(false)
 		setContextFormOpen(false)
 	}, [active?.id, active?.agenda, active?.attendees])
@@ -209,6 +478,34 @@ export function UpcomingView({
 		void loadContext(active.id)
 	}, [active?.id, active?.updatedAt, loadContext])
 
+	const handleSelectMeeting = (meeting: MeetingSummary, openDrawerIfWeek = true) => {
+		setSelectedId(meeting.id)
+		if (viewMode === 'week' && openDrawerIfWeek) {
+			setWeekSheetOpen(true)
+		}
+	}
+
+	const handleUpdateAttendance = async (nextAttendance: MeetingAttendance) => {
+		if (!active || savingAttendance) return
+		if ((active.attendance ?? 'attending') === nextAttendance) return
+		setSavingAttendance(true)
+		try {
+			await onUpdateMeetingDetails(active.id, { attendance: nextAttendance })
+			notify(
+				t(
+					`参会意向已设为「${getAttendanceLabel(nextAttendance, 'zh')}」`,
+					`Attendance set to ${getAttendanceLabel(nextAttendance, 'en')}`,
+				),
+			)
+		} catch (err) {
+			toast.danger(
+				err instanceof Error ? err.message : t('更新参会意向失败', 'Failed to update attendance'),
+			)
+		} finally {
+			setSavingAttendance(false)
+		}
+	}
+
 	const handleSaveAgenda = async () => {
 		if (!active || savingAgenda) return
 		setSavingAgenda(true)
@@ -227,7 +524,7 @@ export function UpcomingView({
 		setSavingAttendees(true)
 		try {
 			await onUpdateMeetingDetails(active.id, {
-				attendees: parseAttendeesInput(attendeesDraft),
+				attendees: serializeAttendeeDrafts(attendeesDraft),
 			})
 			setEditingAttendees(false)
 			notify(t('参会人已更新', 'Attendees updated'))
@@ -256,697 +553,1186 @@ export function UpcomingView({
 			setContextBody('')
 			setContextFormOpen(false)
 			await loadContext(active.id)
-			notify(t('背景资料已写入 context.md', 'Prep material added to context.md'))
+			notify(t('背景资料已追加到 context.md', 'Context appended to context.md'))
 		} catch (err) {
 			toast.danger(
-				err instanceof Error ? err.message : t('添加背景资料失败', 'Failed to add prep context'),
+				err instanceof Error ? err.message : t('写入背景资料失败', 'Failed to append context'),
 			)
 		} finally {
 			setSavingContext(false)
 		}
 	}
 
-	const handleStartRecording = (meeting: MeetingSummary) => {
-		void onResumeMeeting(meeting.id).catch((err) =>
-			toast.danger(
-				err instanceof Error ? err.message : t('开始录制失败', 'Failed to start recording'),
-			),
-		)
+	const handleDeleteConfirm = async () => {
+		if (!deleteTarget) return
+		setDeleting(true)
+		try {
+			await onDeleteMeeting(deleteTarget.id)
+			notify(t(`已移除日程「${deleteTarget.title}」`, `Removed "${deleteTarget.title}"`))
+			if (selectedId === deleteTarget.id) {
+				setSelectedId(null)
+				setWeekSheetOpen(false)
+			}
+			setDeleteTarget(null)
+		} catch (err) {
+			toast.danger(err instanceof Error ? err.message : t('删除失败', 'Delete failed'))
+		} finally {
+			setDeleting(false)
+		}
 	}
 
-	const renderBucket = (title: string, items: MeetingSummary[], showDate = false) => {
-		if (items.length === 0) return null
-		return (
-			<SectionRule title={title}>
-				<div className="flex flex-col gap-0.5">
-					{items.map((meeting) => {
-						const isCurrent = meeting.id === active?.id
-						const firstTagColor = meeting.tagIds.map((tid) => tagById.get(tid)?.color).find(Boolean)
-						const rowAccent = firstTagColor ?? sceneAccentColor(meeting.scene)
-						const windowLabel = formatScheduledWindow(
-							meeting.scheduledStartAt,
-							meeting.scheduledEndAt,
-						)
-						const dateLabel = showDate ? formatScheduleDate(meeting.scheduledStartAt, locale) : ''
-						const timeText = windowLabel || t('待排期', 'TBD')
-						const attendeeCount = meeting.attendees?.length ?? 0
+	const openCreateForSlot = (day: Date, hour: number) => {
+		const start = formatSlotDateTimeLocal(day, hour, 0)
+		const endHour = Math.min(23, hour + 1)
+		const end = formatSlotDateTimeLocal(day, endHour, hour >= 23 ? 45 : 0)
+		setDialogInitialSlot({ start, end })
+		setDialogMode('create')
+	}
 
-						return (
-							<div
-								key={meeting.id}
-								data-accent={rowAccent}
-								data-testid="upcoming-meeting-row"
-								className={`roso-meeting-row ${isCurrent ? 'active' : ''}`}
+	const hours = useMemo(
+		() =>
+			Array.from(
+				{ length: Math.max(1, calendarLayout.endHour - calendarLayout.startHour) },
+				(_, idx) => calendarLayout.startHour + idx,
+			),
+		[calendarLayout.startHour, calendarLayout.endHour],
+	)
+	const gridHeightPx = hours.length * HOUR_HEIGHT_PX
+	const nowMin = now.getHours() * 60 + now.getMinutes()
+	const nowTopPx = ((nowMin - calendarLayout.startHour * 60) / 60) * HOUR_HEIGHT_PX
+	const showNowLine =
+		nowMin >= calendarLayout.startHour * 60 && nowMin <= calendarLayout.endHour * 60
+	const todayKey = toLocalDateKey(now)
+	const rangeLabel = formatCalendarRangeLabel(
+		calendarLayout.days.map((d) => d.date),
+		viewMode,
+		locale,
+	)
+
+	const renderInspectorBody = (meeting: MeetingSummary | null) => {
+		if (!meeting) {
+			return (
+				<LayerCard className="flex min-h-72 flex-1 items-center justify-center">
+					<Empty
+						size="sm"
+						icon={<CalendarDays />}
+						title={t('点击日程查看详情', 'Select a meeting to prepare')}
+						description={t(
+							'点击左侧日历中的会议卡片，或点击任意空白时段直接安排新日程。',
+							'Click a meeting block on the calendar, or click any empty time slot to schedule one.',
+						)}
+						action={
+							<Button
+								icon={<CalendarPlus />}
+								onClick={() => {
+									setDialogInitialSlot(null)
+									setDialogMode('create')
+								}}
 							>
-								<button
-									type="button"
-									className="roso-meeting-trigger basalt-focus"
-									aria-current={isCurrent ? 'true' : undefined}
-									onClick={() => setSelectedId(meeting.id)}
-								>
-									<span className="roso-meeting-time shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
-										{timeText}
-									</span>
-									<span className="roso-meeting-body">
-										<span className="roso-meeting-top">
-											<span className="roso-meeting-title" title={meeting.title}>
-												{meeting.title}
-											</span>
-											<span className="roso-meeting-aside">
-												{dateLabel ? (
-													<Badge tone="neutral" className="shrink-0 whitespace-nowrap">
-														{dateLabel}
-													</Badge>
-												) : null}
-												{attendeeCount > 0 ? (
-													<Badge tone="info" className="shrink-0 whitespace-nowrap">
-														{t(`${attendeeCount} 人`, `${attendeeCount}`)}
-													</Badge>
-												) : null}
-											</span>
-										</span>
-										{meeting.seriesName || meeting.agenda ? (
-											<span className="roso-meeting-subrow">
-												{meeting.seriesName ? (
-													<Badge tone="neutral">{meeting.seriesName}</Badge>
-												) : null}
-												{meeting.agenda ? (
-													<span className="roso-meeting-snippet">{meeting.agenda}</span>
-												) : null}
-											</span>
-										) : null}
-									</span>
-								</button>
-								<div className="flex shrink-0 items-center pl-basalt-space-sm">
+								{t('新建日程', 'New Schedule')}
+							</Button>
+						}
+					/>
+				</LayerCard>
+			)
+		}
+
+		const isPre = meeting.status === 'pre'
+		const activeSeries = meeting.seriesId ? seriesById.get(meeting.seriesId) : undefined
+		const activeSeriesColor: TagColor | 'neutral' =
+			meeting.seriesColor ?? activeSeries?.color ?? 'neutral'
+		const activeAttendance: MeetingAttendance = meeting.attendance ?? 'attending'
+
+		return (
+			<div className="flex min-h-0 flex-1 flex-col" data-testid="upcoming-inspector">
+				<div className="space-y-basalt-space-sm border-b border-basalt-border pb-basalt-space-md">
+					<div className="flex flex-wrap items-center justify-between gap-basalt-space-sm">
+						<div className="flex min-w-0 flex-1 flex-wrap items-center gap-basalt-space-xs">
+							{meeting.seriesName ? (
+								<span className="roso-series-pill max-w-full" data-series-color={activeSeriesColor}>
+									<span className="roso-series-dot" />
+									<span className="truncate">{meeting.seriesName}</span>
+								</span>
+							) : null}
+							<Badge tone="neutral">{getSceneLabel(meeting.scene, locale)}</Badge>
+							<Badge tone="neutral">{recordingModeShortLabel(meeting.mode)}</Badge>
+							{meeting.status !== 'pre' ? (
+								<Badge tone={meeting.status === 'completed' ? 'success' : 'info'}>
+									{meeting.status === 'completed'
+										? t('已完成', 'Completed')
+										: meeting.status === 'paused'
+											? t('已暂停', 'Paused')
+											: t('录制中', 'Live')}
+								</Badge>
+							) : null}
+						</div>
+
+						<div className="flex shrink-0 flex-wrap items-center gap-basalt-space-xs">
+							{isPre ? (
+								<>
 									<Button
 										size="sm"
 										variant="outline"
-										icon={<Radio />}
+										icon={<Pencil />}
+										data-testid="edit-schedule-btn"
 										className="shrink-0 whitespace-nowrap"
-										disabled={busyAction || !sttConfigured}
-										onClick={() => handleStartRecording(meeting)}
+										onClick={() => setDialogMode('edit')}
 									>
-										{t('开始录制', 'Start')}
+										{t('编辑日程', 'Edit')}
+									</Button>
+									<Button
+										size="sm"
+										icon={<Radio />}
+										disabled={busyAction}
+										data-testid="upcoming-start-recording-btn"
+										className="shrink-0 whitespace-nowrap"
+										onClick={() => void onResumeMeeting(meeting.id)}
+									>
+										{t('开始录制', 'Start Recording')}
+									</Button>
+								</>
+							) : onOpenMeeting ? (
+								<Button
+									size="sm"
+									icon={<ArrowUpRight />}
+									className="shrink-0 whitespace-nowrap"
+									onClick={() => onOpenMeeting(meeting.id)}
+								>
+									{meeting.status === 'completed'
+										? t('查看复盘', 'Open Review')
+										: t('回到录制', 'Open Live')}
+								</Button>
+							) : null}
+							<Button
+								size="sm"
+								variant="ghost"
+								icon={<Trash2 />}
+								aria-label={t('删除日程', 'Delete meeting')}
+								onClick={() => setDeleteTarget(meeting)}
+							/>
+						</div>
+					</div>
+
+					<div className="space-y-1">
+						<Text size="lg" bold className="block break-words leading-snug">
+							{meeting.title}
+						</Text>
+
+						<div className="flex flex-wrap items-center gap-x-basalt-space-md gap-y-1 text-basalt-xs text-basalt-muted-foreground">
+							<span className="inline-flex items-center gap-1 whitespace-nowrap font-basalt-mono tabular-nums">
+								<Clock className="size-basalt-icon-sm shrink-0" />
+								{meeting.scheduledStartAt
+									? `${formatScheduleDate(meeting.scheduledStartAt, locale)} · ${formatScheduledWindow(
+											meeting.scheduledStartAt,
+											meeting.scheduledEndAt,
+										)}`
+									: t('未排期', 'Unscheduled')}
+							</span>
+							{meeting.externalKey ? (
+								<span className="inline-flex items-center gap-1 whitespace-nowrap font-basalt-mono">
+									<Plug className="size-basalt-icon-sm shrink-0" />
+									{t('外部同步', 'Synced')}
+								</span>
+							) : null}
+						</div>
+					</div>
+				</div>
+
+				<div className="roso-split-scroll space-y-basalt-layout pt-basalt-space-md pr-1">
+					<div className="flex flex-wrap items-center justify-between gap-basalt-space-md rounded-basalt-md border border-basalt-border/75 bg-basalt-muted/20 px-basalt-space-md py-basalt-space-sm">
+						<div className="space-y-0.5">
+							<Text size="sm" bold>
+								{t('参会意向', 'Attendance')}
+							</Text>
+							<Text size="xs" tone="muted">
+								{t(
+									'标记是否打算参加，日历条纹同步反映',
+									'Indicate whether you plan to attend; calendar stripes reflect this',
+								)}
+							</Text>
+						</div>
+						<SegmentControl
+							aria-label={t('是否打算参加', 'Attendance intent')}
+							data-testid="attendance-control"
+							value={activeAttendance}
+							disabled={savingAttendance}
+							onValueChange={(v) => void handleUpdateAttendance(v as MeetingAttendance)}
+							options={[
+								{ value: 'attending', label: t('参加', 'Attending') },
+								{ value: 'tentative', label: t('待定', 'Tentative') },
+								{ value: 'declined', label: t('不参加', 'Skip') },
+							]}
+						/>
+					</div>
+
+					{meeting.description ? (
+						<div className="space-y-basalt-space-xs">
+							<Text size="xs" bold tone="muted" className="uppercase tracking-wider">
+								{t('会议说明', 'Description')}
+							</Text>
+							<Text size="sm" className="leading-relaxed">
+								{meeting.description}
+							</Text>
+						</div>
+					) : null}
+
+					{meeting.tagIds.length > 0 ? (
+						<div className="flex flex-wrap items-center gap-1.5">
+							{meeting.tagIds.map((tid) => {
+								const tag = tagById.get(tid)
+								return tag ? (
+									<Badge key={tid} tone="info">
+										{tag.name}
+									</Badge>
+								) : null
+							})}
+						</div>
+					) : null}
+
+					<div className="space-y-basalt-space-sm">
+						<div className="flex items-center justify-between gap-basalt-space-sm">
+							<div className="flex items-center gap-1.5">
+								<Users className="size-basalt-icon-sm text-basalt-muted-foreground" />
+								<Text size="sm" bold>
+									{t('参会人', 'Attendees')}
+								</Text>
+								{(meeting.attendees?.length ?? 0) > 0 ? (
+									<Badge tone="neutral">{meeting.attendees?.length}</Badge>
+								) : null}
+							</div>
+							{isPre && !editingAttendees ? (
+								<Button
+									size="sm"
+									variant="ghost"
+									icon={<Pencil />}
+									data-testid="edit-attendees-btn"
+									onClick={() => {
+										const base = toAttendeeDrafts(meeting.attendees)
+										setAttendeesDraft(
+											base.length > 0
+												? base
+												: [
+														{
+															key: `att-new-${Date.now()}`,
+															name: '',
+															title: '',
+															avatar: '',
+															background: '',
+															email: '',
+														},
+													],
+										)
+										setEditingAttendees(true)
+									}}
+								>
+									{t('编辑参会人', 'Edit Attendees')}
+								</Button>
+							) : null}
+						</div>
+
+						{editingAttendees ? (
+							<div className="space-y-basalt-space-sm">
+								<StructuredAttendeesEditor rows={attendeesDraft} onChange={setAttendeesDraft} />
+								<div className="flex items-center justify-end gap-basalt-space-sm pt-1">
+									<Button
+										size="sm"
+										variant="ghost"
+										onClick={() => {
+											setAttendeesDraft(toAttendeeDrafts(meeting.attendees))
+											setEditingAttendees(false)
+										}}
+									>
+										{t('取消', 'Cancel')}
+									</Button>
+									<Button
+										size="sm"
+										icon={<Check />}
+										loading={savingAttendees}
+										data-testid="save-attendees-btn"
+										onClick={() => void handleSaveAttendees()}
+									>
+										{t('保存参会人', 'Save Attendees')}
 									</Button>
 								</div>
+							</div>
+						) : (meeting.attendees?.length ?? 0) > 0 ? (
+							<AttendeeCardList attendees={meeting.attendees ?? []} />
+						) : (
+							<Text size="xs" tone="muted">
+								{t(
+									'尚未填写参会人 · 填写头像、姓名、职位与背景，开录时姓名自动注入 STT 热词',
+									'No attendees yet · Add avatar, name, title, and background; names auto-seed STT hotwords',
+								)}
+							</Text>
+						)}
+					</div>
+
+					<Separator />
+
+					<div className="space-y-basalt-space-sm">
+						<div className="flex items-center justify-between gap-basalt-space-sm">
+							<div className="flex items-center gap-1.5">
+								<FileText className="size-basalt-icon-sm text-basalt-muted-foreground" />
+								<Text size="sm" bold>
+									{t('会前议程', 'Agenda')}
+								</Text>
+							</div>
+							{isPre && agendaDraft !== (meeting.agenda || '') ? (
+								<Button
+									size="sm"
+									icon={<Check />}
+									loading={savingAgenda}
+									onClick={() => void handleSaveAgenda()}
+								>
+									{t('保存议程', 'Save Agenda')}
+								</Button>
+							) : null}
+						</div>
+						{isPre ? (
+							<Textarea
+								rows={3}
+								aria-label={t('会前议程', 'Meeting agenda')}
+								placeholder={t(
+									'记录本次会议的核心议题、决策点与需同步事项…',
+									'Capture key topics, decisions needed, and alignment points…',
+								)}
+								value={agendaDraft}
+								onChange={(e) => setAgendaDraft(e.target.value)}
+							/>
+						) : meeting.agenda ? (
+							<Text size="sm" className="whitespace-pre-wrap leading-relaxed">
+								{meeting.agenda}
+							</Text>
+						) : (
+							<Text size="xs" tone="muted">
+								{t('无议程记录', 'No agenda recorded')}
+							</Text>
+						)}
+					</div>
+
+					<Separator />
+
+					<div className="space-y-basalt-space-sm">
+						<div className="flex items-center justify-between gap-basalt-space-sm">
+							<div className="flex items-center gap-1.5">
+								<BookOpen className="size-basalt-icon-sm text-basalt-muted-foreground" />
+								<Text size="sm" bold>
+									{t('背景资料 (context.md)', 'Pre-meeting Context')}
+								</Text>
+							</div>
+							{!contextFormOpen ? (
+								<Button
+									size="sm"
+									variant="outline"
+									icon={<Plus />}
+									onClick={() => setContextFormOpen(true)}
+								>
+									{t('追加资料', 'Add Context')}
+								</Button>
+							) : null}
+						</div>
+
+						{contextFormOpen ? (
+							<form
+								onSubmit={(e) => void handleAppendContext(e)}
+								className="space-y-basalt-space-sm rounded-basalt-md border border-basalt-border p-basalt-space-md"
+							>
+								<Input
+									aria-label={t('资料段落标题', 'Context section title')}
+									placeholder={t('段落标题（可选，如：项目近况）', 'Section title (optional)')}
+									value={contextTitle}
+									onChange={(e) => setContextTitle(e.target.value)}
+								/>
+								<Textarea
+									rows={4}
+									aria-label={t('背景资料正文', 'Context content')}
+									placeholder={t(
+										'粘贴历史纪要、链接摘要或背景说明（支持 Markdown）…',
+										'Paste relevant notes, briefs, or background context (Markdown)…',
+									)}
+									value={contextBody}
+									onChange={(e) => setContextBody(e.target.value)}
+								/>
+								<div className="flex items-center justify-end gap-basalt-space-sm">
+									<Button
+										type="button"
+										size="sm"
+										variant="ghost"
+										onClick={() => setContextFormOpen(false)}
+									>
+										{t('取消', 'Cancel')}
+									</Button>
+									<Button
+										type="submit"
+										size="sm"
+										loading={savingContext}
+										disabled={!contextBody.trim()}
+									>
+										{t('写入资料', 'Save Context')}
+									</Button>
+								</div>
+							</form>
+						) : null}
+
+						{loadingContext ? (
+							<div className="flex items-center gap-basalt-space-sm py-3 text-basalt-xs text-basalt-muted-foreground">
+								<Spinner />
+								{t('加载背景资料…', 'Loading context…')}
+							</div>
+						) : contextMd ? (
+							<div className="rounded-basalt-md border border-basalt-border/75 bg-basalt-muted/20 p-basalt-space-md">
+								<MarkdownContent content={contextMd} />
+							</div>
+						) : (
+							<Text size="xs" tone="muted">
+								{t(
+									'暂无外部或手动注入的背景资料，可通过上方按钮或 MCP append_meeting_context 写入。',
+									'No pre-meeting context yet. Add notes above or inject via MCP append_meeting_context.',
+								)}
+							</Text>
+						)}
+					</div>
+				</div>
+			</div>
+		)
+	}
+
+	const calendarCard = (
+		<LayerCard className="roso-split-pane flex min-h-0 flex-1 flex-col overflow-hidden">
+			<LayerCard.Header divided className="flex-wrap gap-y-basalt-space-sm py-basalt-space-sm">
+				<div className="flex flex-wrap items-center gap-basalt-space-sm">
+					<SegmentControl
+						aria-label={t('日历视图模式', 'Calendar view mode')}
+						data-testid="calendar-mode-switcher"
+						value={viewMode}
+						onValueChange={(v) => setViewMode(v as CalendarViewMode)}
+						options={[
+							{ value: 'day', label: t('日', 'Day') },
+							{ value: 'week', label: t('周', 'Week') },
+						]}
+					/>
+					<div className="flex items-center gap-1">
+						<Button
+							size="sm"
+							variant="outline"
+							icon={<ChevronLeft />}
+							aria-label={t('上一周期', 'Previous')}
+							data-testid="calendar-prev-btn"
+							onClick={() => setAnchorDate((d) => shiftCalendarAnchor(d, viewMode, -1))}
+						/>
+						<Button
+							size="sm"
+							variant="outline"
+							data-testid="calendar-today-btn"
+							className="shrink-0 whitespace-nowrap"
+							onClick={() => setAnchorDate(startOfLocalDay(new Date()))}
+						>
+							{t('今天', 'Today')}
+						</Button>
+						<Button
+							size="sm"
+							variant="outline"
+							icon={<ChevronRight />}
+							aria-label={t('下一周期', 'Next')}
+							data-testid="calendar-next-btn"
+							onClick={() => setAnchorDate((d) => shiftCalendarAnchor(d, viewMode, 1))}
+						/>
+					</div>
+					<Text size="sm" bold className="whitespace-nowrap" data-testid="calendar-range-label">
+						{rangeLabel}
+					</Text>
+				</div>
+
+				<div className="flex flex-wrap items-center gap-basalt-space-md text-basalt-xs text-basalt-muted-foreground">
+					<span className="inline-flex items-center gap-1.5">
+						<span className="h-3 w-1 rounded-full bg-basalt-link" />
+						{t('参加', 'Attending')}
+					</span>
+					<span className="inline-flex items-center gap-1.5">
+						<span
+							className="h-3 w-1 rounded-full"
+							style={{
+								background:
+									'repeating-linear-gradient(-45deg, hsl(var(--basalt-link)) 0 2px, transparent 2px 4px)',
+								boxShadow: 'inset 0 0 0 1px hsl(var(--basalt-link))',
+							}}
+						/>
+						{t('待定', 'Tentative')}
+					</span>
+					<span className="inline-flex items-center gap-1.5">
+						<span className="h-3 w-1 rounded-full border border-basalt-muted-foreground/60" />
+						{t('不参加', 'Skip')}
+					</span>
+				</div>
+			</LayerCard.Header>
+
+			{calendarLayout.unscheduled.length > 0 ? (
+				<div
+					className="flex flex-wrap items-center gap-1.5 border-b border-basalt-border/75 bg-basalt-muted/15 px-basalt-card py-basalt-space-xs"
+					data-testid="unscheduled-tray"
+				>
+					<Text size="xs" bold tone="muted" className="mr-1 shrink-0">
+						{t(
+							`未排期 (${calendarLayout.unscheduled.length})`,
+							`Unscheduled (${calendarLayout.unscheduled.length})`,
+						)}
+					</Text>
+					{calendarLayout.unscheduled.map((m) => {
+						const serColor: TagColor | 'neutral' =
+							m.seriesColor ??
+							(m.seriesId ? seriesColorById.get(m.seriesId) : undefined) ??
+							'neutral'
+						return (
+							<button
+								key={m.id}
+								type="button"
+								data-testid="unscheduled-meeting-chip"
+								data-series-color={serColor}
+								onClick={() => handleSelectMeeting(m)}
+								className={`roso-series-pill cursor-pointer transition-shadow ${
+									active?.id === m.id ? 'ring-2 ring-basalt-link' : 'hover:brightness-95'
+								}`}
+							>
+								<span className="roso-series-dot" />
+								<span className="max-w-44 truncate">{m.title}</span>
+							</button>
+						)
+					})}
+				</div>
+			) : null}
+
+			{/* Sticky day column headers */}
+			<div
+				className="grid shrink-0 border-b border-basalt-border/80 bg-basalt-card/60"
+				style={{
+					gridTemplateColumns: `3.5rem repeat(${calendarLayout.days.length}, minmax(0, 1fr))`,
+				}}
+			>
+				<div className="flex items-center justify-end border-r border-basalt-border/60 pr-2 py-2 font-basalt-mono text-[10px] text-basalt-muted-foreground">
+					{t('工作时', 'Hours')}
+				</div>
+				{calendarLayout.days.map((day) => {
+					const dayCount = calendarLayout.eventsByDay[day.dateKey]?.length ?? 0
+					return (
+						<div
+							key={day.dateKey}
+							className={`flex items-center justify-between gap-1 border-r border-basalt-border/50 px-2.5 py-2 last:border-r-0 ${
+								day.isWeekend ? 'bg-basalt-muted/20' : ''
+							}`}
+						>
+							<div className="flex items-center gap-1.5 min-w-0">
+								<Text
+									size="xs"
+									tone={day.isToday ? 'default' : 'muted'}
+									bold={day.isToday}
+									className="shrink-0"
+								>
+									{day.weekday}
+								</Text>
+								<span
+									className={`inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 font-basalt-mono text-basalt-xs font-semibold tabular-nums ${
+										day.isToday ? 'bg-basalt-link text-white' : 'text-basalt-foreground'
+									}`}
+								>
+									{day.dayNum}
+								</span>
+							</div>
+							{dayCount > 0 ? (
+								<span className="shrink-0 font-basalt-mono text-[10px] text-basalt-muted-foreground tabular-nums">
+									{dayCount}
+								</span>
+							) : null}
+						</div>
+					)
+				})}
+			</div>
+
+			{/* Scrollable working-hours grid */}
+			<div
+				ref={gridScrollRef}
+				data-testid="calendar-grid"
+				className="roso-split-scroll relative overflow-x-auto"
+			>
+				<div
+					className="relative grid"
+					style={{
+						height: `${gridHeightPx}px`,
+						minWidth: viewMode === 'week' ? '44rem' : '100%',
+						gridTemplateColumns: `3.5rem repeat(${calendarLayout.days.length}, minmax(0, 1fr))`,
+					}}
+				>
+					{/* Time gutter */}
+					<div className="relative border-r border-basalt-border/60 select-none">
+						{hours.map((hour, idx) => (
+							<div
+								key={hour}
+								style={{ top: `${idx * HOUR_HEIGHT_PX}px`, height: `${HOUR_HEIGHT_PX}px` }}
+								className={`absolute inset-x-0 flex items-start justify-end pr-2 ${
+									hour < WORK_HOURS_START || hour >= WORK_HOURS_END ? 'roso-cal-offhours' : ''
+								}`}
+							>
+								<span className="-translate-y-1/2 font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+									{idx === 0 ? '' : `${String(hour).padStart(2, '0')}:00`}
+								</span>
+							</div>
+						))}
+					</div>
+
+					{/* Day columns */}
+					{calendarLayout.days.map((day) => {
+						const dayEvents = calendarLayout.eventsByDay[day.dateKey] ?? []
+						const isTodayCol = day.dateKey === todayKey
+						return (
+							<div
+								key={day.dateKey}
+								data-testid="calendar-day-col"
+								data-date-key={day.dateKey}
+								className={`relative border-r border-basalt-border/50 last:border-r-0 ${
+									day.isWeekend ? 'bg-basalt-muted/15' : ''
+								}`}
+							>
+								{/* Hour slot rows (click to schedule at that hour) */}
+								{hours.map((hour, idx) => {
+									const isOffHours = hour < WORK_HOURS_START || hour >= WORK_HOURS_END
+									return (
+										<button
+											key={hour}
+											type="button"
+											aria-label={t(
+												`在 ${day.dateKey} ${String(hour).padStart(2, '0')}:00 新建日程`,
+												`Schedule meeting on ${day.dateKey} at ${String(hour).padStart(2, '0')}:00`,
+											)}
+											onClick={() => openCreateForSlot(day.date, hour)}
+											style={{
+												top: `${idx * HOUR_HEIGHT_PX}px`,
+												height: `${HOUR_HEIGHT_PX}px`,
+											}}
+											className={`absolute inset-x-0 block w-full border-b border-basalt-border/45 text-left transition-colors hover:bg-basalt-link/5 ${
+												isOffHours ? 'roso-cal-offhours' : ''
+											}`}
+										>
+											<span
+												aria-hidden="true"
+												className="pointer-events-none absolute inset-x-0 top-1/2 border-t border-dashed border-basalt-border/25"
+											/>
+										</button>
+									)
+								})}
+
+								{/* Live current-time indicator */}
+								{showNowLine ? (
+									<div
+										style={{ top: `${nowTopPx}px` }}
+										className={`roso-cal-now-line ${isTodayCol ? '' : 'is-other-day'}`}
+									>
+										{isTodayCol ? <span className="roso-cal-now-dot" /> : null}
+									</div>
+								) : null}
+
+								{/* Non-overlapping calendar event cards */}
+								{dayEvents.map((ev) => {
+									const topPx =
+										((ev.startMin - calendarLayout.startHour * 60) / 60) * HOUR_HEIGHT_PX + 1
+									const rawHeightPx = ((ev.visualEndMin - ev.startMin) / 60) * HOUR_HEIGHT_PX - 2
+									const heightPx = Math.max(26, rawHeightPx)
+									const leftPct = (ev.col / ev.totalCols) * 100
+									const widthPct = (ev.colSpan / ev.totalCols) * 100
+									const isSelected = active?.id === ev.meeting.id
+									const isCompact = heightPx < 44
+									const isTall = heightPx >= 64
+									const timeRange = `${formatClockTime(ev.startMin)}–${formatClockTime(ev.endMin)}`
+									const attendeeCount = ev.meeting.attendees?.length ?? 0
+
+									return (
+										<button
+											key={`${ev.meeting.id}-${ev.dayKey}`}
+											type="button"
+											data-testid="calendar-event-card"
+											data-meeting-id={ev.meeting.id}
+											data-series-color={ev.seriesColor}
+											data-attendance={ev.attendance}
+											onClick={(e) => {
+												e.stopPropagation()
+												handleSelectMeeting(ev.meeting)
+											}}
+											style={{
+												top: `${topPx}px`,
+												height: `${heightPx}px`,
+												left: `calc(${leftPct}% + 3px)`,
+												width: `calc(${widthPct}% - 6px)`,
+											}}
+											className={`roso-cal-event cursor-pointer ${isSelected ? 'is-selected' : ''}`}
+										>
+											<span className="roso-cal-event-bar" aria-hidden="true" />
+											<div className="min-w-0 flex-1 overflow-hidden">
+												{isCompact ? (
+													<div className="flex items-center gap-1.5 truncate text-basalt-xs leading-tight">
+														<span
+															className={`truncate font-semibold ${
+																ev.attendance === 'declined' ? 'line-through' : ''
+															}`}
+														>
+															{ev.meeting.title}
+														</span>
+														<span className="shrink-0 font-basalt-mono text-[10px] opacity-75 tabular-nums">
+															{formatClockTime(ev.startMin)}
+														</span>
+													</div>
+												) : (
+													<div className="flex h-full flex-col justify-between gap-0.5">
+														<div className="min-w-0">
+															<div
+																className={`truncate text-basalt-xs font-semibold leading-snug ${
+																	ev.attendance === 'declined' ? 'line-through' : ''
+																}`}
+															>
+																{ev.continuesBefore ? '↳ ' : ''}
+																{ev.meeting.title}
+																{ev.continuesAfter ? ' →' : ''}
+															</div>
+															<div className="flex items-center gap-1.5 font-basalt-mono text-[10px] opacity-80 tabular-nums">
+																<span>{timeRange}</span>
+																{ev.attendance === 'tentative' ? (
+																	<span className="truncate font-sans">· {t('待定', 'Maybe')}</span>
+																) : ev.attendance === 'declined' ? (
+																	<span className="truncate font-sans">
+																		· {t('不参加', 'Skip')}
+																	</span>
+																) : null}
+															</div>
+														</div>
+														{isTall && (ev.meeting.seriesName || attendeeCount > 0) ? (
+															<div className="flex items-center gap-1.5 truncate text-[10px] opacity-75">
+																{ev.meeting.seriesName ? (
+																	<span className="truncate">{ev.meeting.seriesName}</span>
+																) : null}
+																{attendeeCount > 0 ? (
+																	<span className="inline-flex shrink-0 items-center gap-0.5 font-basalt-mono">
+																		<Users className="size-2.5" />
+																		{attendeeCount}
+																	</span>
+																) : null}
+															</div>
+														) : null}
+													</div>
+												)}
+											</div>
+										</button>
+									)
+								})}
 							</div>
 						)
 					})}
 				</div>
-			</SectionRule>
-		)
-	}
+			</div>
+		</LayerCard>
+	)
 
 	return (
 		<div className="roso-view-split" data-testid="upcoming-view">
 			<PageHeader
-				title={t('待开日程', 'Upcoming')}
+				title={t('待开日程', 'Schedule')}
 				description={t(
-					`${upcoming.length} 场待开会议 · 议程、参会人与背景资料筹备`,
-					`${upcoming.length} scheduled meetings · Prepare agendas, attendees & context`,
+					`${allScheduledPreCount} 场待开会议 · 按日/周日历排期、标记参会意向、整理参会人与背景资料`,
+					`${allScheduledPreCount} upcoming · Day/Week calendar, attendance intent, attendees & prep briefs`,
 				)}
 				actions={
-					<>
-						<Button
-							variant="outline"
-							icon={<BookOpen />}
-							className="shrink-0 whitespace-nowrap"
-							onClick={() => onOpenSettingsSection('glossary')}
-						>
-							{t('热词表', 'Glossary')}
-						</Button>
+					<div className="flex flex-wrap items-center gap-basalt-space-sm">
+						{!sttConfigured ? (
+							<Button
+								variant="outline"
+								className="shrink-0 whitespace-nowrap"
+								onClick={() => onOpenSettingsSection('stt')}
+							>
+								{t('配置转录引擎', 'Configure STT')}
+							</Button>
+						) : null}
 						<Button
 							icon={<CalendarPlus />}
+							data-testid="new-schedule-btn"
 							className="shrink-0 whitespace-nowrap"
-							onClick={() => setScheduleOpen(true)}
+							onClick={() => {
+								setDialogInitialSlot(null)
+								setDialogMode('create')
+							}}
 						>
-							{t('预约会议', 'Schedule Meeting')}
+							{t('新建日程', 'New Schedule')}
 						</Button>
-					</>
+					</div>
 				}
 			/>
 
-			{upcoming.length === 0 ? (
-				<LayerCard className="flex flex-1 items-center justify-center md:min-h-0">
-					<Empty
-						icon={<CalendarClock />}
-						title={t('暂无待开日程', 'No upcoming meetings')}
-						description={t(
-							'提前登记议程、参会人与参考资料，或通过开放平台 MCP 同步外部日历，到点即可一键开录。',
-							'Schedule agendas and prep material ahead of time, or sync calendars via MCP to start recording in one click.',
-						)}
-						action={
-							<>
-								<Button
-									icon={<CalendarPlus />}
-									className="shrink-0 whitespace-nowrap"
-									onClick={() => setScheduleOpen(true)}
-								>
-									{t('预约会议', 'Schedule Meeting')}
-								</Button>
-								<Button
-									variant="outline"
-									icon={<Plug />}
-									className="shrink-0 whitespace-nowrap"
-									onClick={() => onOpenSettingsSection('open-platform')}
-								>
-									{t('配置 MCP 同步', 'Configure MCP Sync')}
-								</Button>
-							</>
-						}
-					/>
-				</LayerCard>
-			) : (
-				<div className="roso-split-grid" data-split="meetings">
-					<LayerCard className="roso-split-pane roso-split-pane-list">
-						<LayerCard.Body className="roso-split-scroll space-y-basalt-layout">
-							{renderBucket(t('今日待开', 'Today & Due'), grouped.today, false)}
-							{renderBucket(t('后续日程', 'Later'), grouped.later, true)}
-							{renderBucket(t('待排期', 'Unscheduled'), grouped.unscheduled, false)}
-						</LayerCard.Body>
+			{viewMode === 'day' ? (
+				<div className="roso-split-grid" data-split="calendar">
+					{calendarCard}
+					<LayerCard className="roso-split-pane flex min-h-0 flex-col p-basalt-card">
+						{renderInspectorBody(active)}
 					</LayerCard>
-
-					{active ? (
-						<LayerCard className="roso-split-pane">
-							<LayerCard.Header divided>
-								<div className="min-w-0 flex-1 space-y-basalt-space-xs">
-									<div className="flex flex-wrap items-center gap-basalt-space-sm">
-										<LayerCard.Title className="truncate">{active.title}</LayerCard.Title>
-										<Badge tone="info" dot>
-											{t('待开', 'Scheduled')}
-										</Badge>
-										<Badge tone="neutral">{getSceneLabel(active.scene, locale)}</Badge>
-									</div>
-									<LayerCard.Description className="flex flex-wrap items-center gap-basalt-space-md font-basalt-mono">
-										{active.scheduledStartAt ? (
-											<span className="inline-flex items-center gap-1">
-												<Clock className="size-basalt-icon-sm shrink-0" />
-												{formatScheduleDate(active.scheduledStartAt, locale)}{' '}
-												{formatScheduledWindow(active.scheduledStartAt, active.scheduledEndAt)}
-											</span>
-										) : (
-											<span>{t('未指定时间', 'Unscheduled')}</span>
-										)}
-										<span>· {recordingModeShortLabel(active.mode)}</span>
-										{active.externalKey ? (
-											<Badge tone="neutral">{t('外部同步', 'Synced')}</Badge>
-										) : null}
-									</LayerCard.Description>
-								</div>
-								<div className="flex shrink-0 items-center gap-basalt-space-sm">
-									<Button
-										icon={<Radio />}
-										className="shrink-0 whitespace-nowrap"
-										disabled={busyAction || !sttConfigured}
-										onClick={() => handleStartRecording(active)}
-									>
-										{t('开始录制', 'Start Recording')}
-									</Button>
-								</div>
-							</LayerCard.Header>
-
-							<LayerCard.Body className="roso-split-scroll space-y-basalt-layout">
-								<DescriptionList columns={2}>
-									<DescriptionList.Item term={t('会议系列', 'Series')}>
-										<SeriesPicker
-											series={series}
-											value={active.seriesId ?? undefined}
-											onChange={(seriesId) =>
-												void onUpdateMeetingDetails(active.id, { seriesId }).then(() =>
-													notify(t('已更新会议系列', 'Updated series')),
-												)
-											}
-											onCreateSeries={onCreateSeries}
-										/>
-									</DescriptionList.Item>
-									<DescriptionList.Item term={t('标签', 'Tags')}>
-										<TagPicker
-											tags={tags}
-											selectedIds={active.tagIds}
-											onChange={(tagIds) =>
-												void onUpdateMeetingDetails(active.id, { tagIds }).then(() =>
-													notify(t('已更新标签', 'Updated tags')),
-												)
-											}
-										/>
-									</DescriptionList.Item>
-								</DescriptionList>
-
-								<Separator />
-
-								<div className="space-y-basalt-space-sm">
-									<div className="flex items-center justify-between gap-basalt-space-sm">
-										<div className="flex items-center gap-basalt-space-sm">
-											<Users className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
-											<Text size="sm" bold>
-												{t('参会人', 'Attendees')}
-											</Text>
-											{(active.attendees?.length ?? 0) > 0 ? (
-												<Badge tone="neutral">{active.attendees?.length}</Badge>
-											) : null}
-										</div>
-										{!editingAttendees ? (
-											<Button
-												size="sm"
-												variant="ghost"
-												icon={<Pencil />}
-												className="shrink-0 whitespace-nowrap"
-												onClick={() => setEditingAttendees(true)}
-											>
-												{t('编辑', 'Edit')}
-											</Button>
-										) : null}
-									</div>
-
-									{editingAttendees ? (
-										<div className="space-y-basalt-space-sm">
-											<Input
-												aria-label={t('参会人列表', 'Attendees list')}
-												placeholder={t(
-													'逗号分隔，支持角色括号，如：Alice (PM), Bob (Eng)',
-													'Comma-separated, optional roles: Alice (PM), Bob (Eng)',
-												)}
-												value={attendeesDraft}
-												onChange={(e) => setAttendeesDraft(e.target.value)}
-											/>
-											<div className="flex items-center justify-end gap-basalt-space-sm">
-												<Button
-													size="sm"
-													variant="outline"
-													onClick={() => {
-														setAttendeesDraft(formatAttendeesInput(active.attendees))
-														setEditingAttendees(false)
-													}}
-												>
-													{t('取消', 'Cancel')}
-												</Button>
-												<Button
-													size="sm"
-													icon={<Check />}
-													loading={savingAttendees}
-													onClick={() => void handleSaveAttendees()}
-												>
-													{t('保存参会人', 'Save Attendees')}
-												</Button>
-											</div>
-										</div>
-									) : (active.attendees?.length ?? 0) > 0 ? (
-										<div className="flex flex-wrap gap-basalt-space-sm">
-											{active.attendees?.map((person) => (
-												<Badge key={`${person.name}-${person.email ?? ''}`} tone="neutral">
-													{person.role ? `${person.name} · ${person.role}` : person.name}
-												</Badge>
-											))}
-										</div>
-									) : (
-										<Text size="sm" tone="muted">
-											{t(
-												'暂未填写参会人 · 登记后开录时可辅助 AI 更快识别发言角色',
-												'No attendees listed · Helps AI identify speakers faster once recording begins',
-											)}
-										</Text>
-									)}
-								</div>
-
-								<Separator />
-
-								<div className="space-y-basalt-space-sm">
-									<div className="flex items-center justify-between gap-basalt-space-sm">
-										<Text size="sm" bold>
-											{t('会议议程', 'Agenda')}
-										</Text>
-										<Button
-											size="sm"
-											variant="outline"
-											icon={<Check />}
-											loading={savingAgenda}
-											disabled={agendaDraft === (active.agenda || '')}
-											className="shrink-0 whitespace-nowrap"
-											onClick={() => void handleSaveAgenda()}
-										>
-											{t('保存议程', 'Save Agenda')}
-										</Button>
-									</div>
-									<Textarea
-										aria-label={t('会议议程', 'Meeting agenda')}
-										rows={4}
-										placeholder={t(
-											'记录本次讨论目标、待决策问题或议题清单，开录时会自动注入 AI 上下文…',
-											'List topics, goals, or decisions needed; automatically loaded into AI context when recording starts…',
-										)}
-										value={agendaDraft}
-										onChange={(e) => setAgendaDraft(e.target.value)}
-									/>
-								</div>
-
-								<Separator />
-
-								<div className="space-y-basalt-space-sm">
-									<div className="flex items-center justify-between gap-basalt-space-sm">
-										<div className="flex items-center gap-basalt-space-sm">
-											<FileText className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
-											<Text size="sm" bold>
-												{t('背景资料 (context.md)', 'Prep Context (context.md)')}
-											</Text>
-										</div>
-										<Button
-											size="sm"
-											variant="outline"
-											icon={<Plus />}
-											className="shrink-0 whitespace-nowrap"
-											onClick={() => setContextFormOpen((v) => !v)}
-										>
-											{t('补充资料', 'Add Context')}
-										</Button>
-									</div>
-
-									{contextFormOpen ? (
-										<form
-											className="space-y-basalt-space-sm rounded-basalt-md border border-basalt-border bg-basalt-muted/35 p-basalt-space-md"
-											onSubmit={(e) => void handleAppendContext(e)}
-										>
-											<Field label={t('小节标题（可选）', 'Section Title (optional)')}>
-												<Input
-													placeholder={t(
-														'例如：上次会议遗留项 / PR 链接 / 客户背景',
-														'e.g. Carry-over items / Spec summary / Background',
-													)}
-													value={contextTitle}
-													onChange={(e) => setContextTitle(e.target.value)}
-												/>
-											</Field>
-											<Field label={t('资料内容（支持 Markdown）', 'Material (Markdown)')}>
-												<Textarea
-													rows={4}
-													placeholder={t(
-														'粘贴参考文档要点、链接或背景同步摘要…',
-														'Paste reference notes, links, or pre-read highlights…',
-													)}
-													value={contextBody}
-													onChange={(e) => setContextBody(e.target.value)}
-												/>
-											</Field>
-											<div className="flex items-center justify-end gap-basalt-space-sm">
-												<Button
-													type="button"
-													size="sm"
-													variant="outline"
-													onClick={() => setContextFormOpen(false)}
-												>
-													{t('取消', 'Cancel')}
-												</Button>
-												<Button
-													type="submit"
-													size="sm"
-													loading={savingContext}
-													disabled={!contextBody.trim()}
-												>
-													{t('写入背景资料', 'Append Context')}
-												</Button>
-											</div>
-										</form>
-									) : null}
-
-									{loadingContext ? (
-										<div className="flex items-center gap-basalt-space-sm py-basalt-space-md text-basalt-sm text-basalt-muted-foreground">
-											<Spinner size="sm" />
-											<span>{t('加载背景资料…', 'Loading context…')}</span>
-										</div>
-									) : contextMd ? (
-										<LayerCard padding="sm" outlined>
-											<MarkdownContent content={contextMd} />
-										</LayerCard>
-									) : (
-										<Text size="sm" tone="muted">
-											{t(
-												'暂无附加背景资料。可点击「补充资料」手动粘贴，或由 MCP / 自动化脚本注入。',
-												'No prep context yet. Add notes above or inject automatically via MCP.',
-											)}
-										</Text>
-									)}
-								</div>
-							</LayerCard.Body>
-
-							<LayerCard.Footer className="justify-between">
-								<Button
-									variant="outline"
-									icon={<Trash2 />}
-									className="shrink-0 whitespace-nowrap text-basalt-danger"
-									onClick={() => setDeleteTarget(active)}
-								>
-									{t('删除日程', 'Delete')}
-								</Button>
-								<Button
-									icon={<Radio />}
-									className="shrink-0 whitespace-nowrap"
-									disabled={busyAction || !sttConfigured}
-									onClick={() => handleStartRecording(active)}
-								>
-									{t('到点开始录制', 'Start Recording')}
-								</Button>
-							</LayerCard.Footer>
-						</LayerCard>
-					) : null}
 				</div>
+			) : (
+				<div className="flex min-h-0 flex-1 flex-col">{calendarCard}</div>
 			)}
 
-			<ScheduleMeetingModal
-				open={scheduleOpen}
-				onOpenChange={setScheduleOpen}
+			<Sheet
+				open={viewMode === 'week' && weekSheetOpen && Boolean(active)}
+				onOpenChange={setWeekSheetOpen}
+			>
+				<SheetContent
+					side="right"
+					className="flex w-full max-w-xl flex-col overflow-hidden p-basalt-card sm:max-w-xl"
+				>
+					<SheetHeader className="sr-only">
+						<SheetTitle>{active?.title ?? t('日程详情', 'Meeting Details')}</SheetTitle>
+						<SheetDescription>
+							{t(
+								'查看或编辑日程时间、参会意向、参会人与背景资料',
+								'Inspect and edit schedule details',
+							)}
+						</SheetDescription>
+					</SheetHeader>
+					{renderInspectorBody(active)}
+				</SheetContent>
+			</Sheet>
+
+			<ScheduleMeetingDialog
+				open={dialogMode !== null}
+				mode={dialogMode ?? 'create'}
+				meeting={dialogMode === 'edit' ? active : null}
+				initialSlot={dialogMode === 'create' ? dialogInitialSlot : null}
+				defaultAnchorDate={anchorDate}
+				onOpenChange={(open) => {
+					if (!open) {
+						setDialogMode(null)
+						setDialogInitialSlot(null)
+					}
+				}}
 				tags={tags}
 				series={series}
-				busy={busyAction}
 				onCreateSeries={onCreateSeries}
-				onSubmit={async (input) => {
+				onCreate={async (input) => {
 					const created = await onCreateScheduled(input)
 					setSelectedId(created.id)
-					setScheduleOpen(false)
-					notify(t(`已预约「${created.title}」`, `Scheduled "${created.title}"`))
+					if (created.scheduledStartAt) {
+						setAnchorDate(startOfLocalDay(new Date(created.scheduledStartAt)))
+					}
+					notify(t(`已安排日程「${created.title}」`, `Scheduled "${created.title}"`))
+				}}
+				onUpdate={async (meetingId, patch) => {
+					const updated = await onUpdateMeetingDetails(meetingId, patch)
+					if (updated.scheduledStartAt) {
+						setAnchorDate(startOfLocalDay(new Date(updated.scheduledStartAt)))
+					}
+					notify(t(`日程已更新「${updated.title}」`, `Updated "${updated.title}"`))
 				}}
 			/>
 
 			<ConfirmDialog
-				open={deleteTarget !== null}
+				open={Boolean(deleteTarget)}
 				onOpenChange={(open) => {
-					if (!open && !deleting) setDeleteTarget(null)
+					if (!open) setDeleteTarget(null)
 				}}
+				title={t('删除待开日程', 'Delete Scheduled Meeting')}
+				description={
+					deleteTarget
+						? t(
+								`确认删除「${deleteTarget.title}」？其已准备的议程与背景资料也将移除。`,
+								`Delete "${deleteTarget.title}" and its prepared agenda/context?`,
+							)
+						: ''
+				}
 				variant="destructive"
-				title={t(
-					`删除待开日程「${deleteTarget?.title ?? ''}」？`,
-					`Delete "${deleteTarget?.title ?? ''}"?`,
-				)}
-				description={t(
-					'将移除该待开日程及其筹备议程与背景资料，且不可恢复。',
-					'This permanently removes the scheduled meeting and its prep context.',
-				)}
 				confirmLabel={t('确认删除', 'Delete')}
 				cancelLabel={t('取消', 'Cancel')}
 				loading={deleting}
-				onConfirm={async () => {
-					if (!deleteTarget) return
-					setDeleting(true)
-					try {
-						const title = deleteTarget.title
-						await onDeleteMeeting(deleteTarget.id)
-						setDeleteTarget(null)
-						notify(t(`已删除日程「${title}」`, `Deleted "${title}"`))
-					} finally {
-						setDeleting(false)
-					}
-				}}
+				onConfirm={() => void handleDeleteConfirm()}
 			/>
 		</div>
 	)
 }
 
-function ScheduleMeetingModal({
+function ScheduleMeetingDialog({
 	open,
+	mode,
+	meeting,
+	initialSlot,
+	defaultAnchorDate,
 	onOpenChange,
 	tags,
 	series,
-	busy,
 	onCreateSeries,
-	onSubmit,
+	onCreate,
+	onUpdate,
 }: {
 	open: boolean
+	mode: 'create' | 'edit'
+	meeting: MeetingSummary | null
+	initialSlot: { start: string; end: string } | null
+	defaultAnchorDate: Date
 	onOpenChange: (open: boolean) => void
 	tags: readonly WorkspaceTag[]
 	series: readonly MeetingSeries[]
-	busy: boolean
-	onCreateSeries: (name: string) => Promise<MeetingSeries>
-	onSubmit: (input: CreateScheduledMeetingInput) => Promise<void>
+	onCreateSeries: (
+		input: string | { name: string; color?: TagColor; description?: string },
+	) => Promise<MeetingSeries>
+	onCreate: (input: CreateScheduledMeetingInput) => Promise<void>
+	onUpdate: (meetingId: string, patch: UpdateMeetingDetailsPatch) => Promise<void>
 }) {
 	const { locale, t } = useI18n()
 	const [title, setTitle] = useState('')
-	const [scene, setScene] = useState<MeetingScene>('技术评审')
-	const [mode, setMode] = useState<RecordingMode>('dual')
-	const [startLocal, setStartLocal] = useState(() => formatDateTimeLocalDefault(1))
-	const [endLocal, setEndLocal] = useState(() => formatDateTimeLocalDefault(2))
+	const [scene, setScene] = useState<MeetingScene>('周会')
+	const [recMode, setRecMode] = useState<RecordingMode>('dual')
+	const [attendance, setAttendance] = useState<MeetingAttendance>('attending')
 	const [seriesId, setSeriesId] = useState<string | null>(null)
 	const [tagIds, setTagIds] = useState<string[]>([])
-	const [attendeesText, setAttendeesText] = useState('')
+	const [startLocal, setStartLocal] = useState('')
+	const [endLocal, setEndLocal] = useState('')
 	const [agenda, setAgenda] = useState('')
+	const [description, setDescription] = useState('')
+	const [attendeesDraft, setAttendeesDraft] = useState<AttendeeDraftRow[]>([])
 	const [translationEnabled, setTranslationEnabled] = useState(false)
+	const [submitting, setSubmitting] = useState(false)
 
 	useEffect(() => {
 		if (!open) return
+		if (mode === 'edit' && meeting) {
+			setTitle(meeting.title)
+			setScene(meeting.scene)
+			setRecMode(meeting.mode)
+			setAttendance(meeting.attendance ?? 'attending')
+			setSeriesId(meeting.seriesId ?? null)
+			setTagIds(meeting.tagIds)
+			setStartLocal(toDateTimeLocalValue(meeting.scheduledStartAt))
+			setEndLocal(toDateTimeLocalValue(meeting.scheduledEndAt))
+			setAgenda(meeting.agenda)
+			setDescription(meeting.description)
+			setAttendeesDraft(toAttendeeDrafts(meeting.attendees))
+			setTranslationEnabled(meeting.translation.enabled)
+			return
+		}
+		const baseHour = Math.min(22, Math.max(9, new Date().getHours() + 1))
 		setTitle('')
-		setScene('技术评审')
-		setMode('dual')
-		setStartLocal(formatDateTimeLocalDefault(1))
-		setEndLocal(formatDateTimeLocalDefault(2))
+		setScene('周会')
+		setRecMode('dual')
+		setAttendance('attending')
 		setSeriesId(null)
 		setTagIds([])
-		setAttendeesText('')
+		setStartLocal(initialSlot?.start ?? formatSlotDateTimeLocal(defaultAnchorDate, baseHour, 0))
+		setEndLocal(
+			initialSlot?.end ?? formatSlotDateTimeLocal(defaultAnchorDate, Math.min(23, baseHour + 1), 0),
+		)
 		setAgenda('')
+		setDescription('')
+		setAttendeesDraft([])
 		setTranslationEnabled(false)
-	}, [open])
+	}, [open, mode, meeting, initialSlot, defaultAnchorDate])
 
-	const handleSubmit = async (event: React.FormEvent) => {
-		event.preventDefault()
-		const toIso = (val: string) => {
-			if (!val.trim()) return undefined
-			const d = new Date(val)
-			return Number.isNaN(d.getTime()) ? undefined : d.toISOString()
+	const handleSubmit = async (e: React.FormEvent) => {
+		e.preventDefault()
+		if (submitting) return
+		const scheduledStartAt = fromDateTimeLocalValue(startLocal)
+		const scheduledEndAt = fromDateTimeLocalValue(endLocal)
+		if (scheduledStartAt && scheduledEndAt && scheduledEndAt < scheduledStartAt) {
+			toast.danger(t('结束时间不能早于开始时间', 'End time cannot be earlier than start time'))
+			return
 		}
+		setSubmitting(true)
 		try {
-			await onSubmit({
-				title: title.trim(),
-				scene,
-				mode,
-				seriesId: seriesId ?? undefined,
-				tagIds,
-				agenda: agenda.trim(),
-				scheduledStartAt: toIso(startLocal),
-				scheduledEndAt: toIso(endLocal),
-				attendees: parseAttendeesInput(attendeesText),
-				translationEnabled,
-			})
+			const cleanAttendees = serializeAttendeeDrafts(attendeesDraft)
+			if (mode === 'edit' && meeting) {
+				await onUpdate(meeting.id, {
+					title: title.trim() || meeting.title,
+					scene,
+					mode: recMode,
+					attendance,
+					seriesId: seriesId ?? null,
+					tagIds,
+					scheduledStartAt: scheduledStartAt ?? null,
+					scheduledEndAt: scheduledEndAt ?? null,
+					agenda,
+					description,
+					attendees: cleanAttendees,
+				})
+			} else {
+				await onCreate({
+					title: title.trim() || t('未命名日程', 'Untitled Meeting'),
+					scene,
+					mode: recMode,
+					attendance,
+					seriesId: seriesId ?? undefined,
+					tagIds,
+					scheduledStartAt,
+					scheduledEndAt,
+					agenda,
+					description,
+					attendees: cleanAttendees,
+					translationEnabled,
+				})
+			}
+			onOpenChange(false)
 		} catch (err) {
 			toast.danger(
-				err instanceof Error ? err.message : t('预约会议失败', 'Failed to schedule meeting'),
+				err instanceof Error ? err.message : t('保存日程失败', 'Failed to save schedule'),
 			)
+		} finally {
+			setSubmitting(false)
 		}
 	}
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
-			<DialogContent size="lg">
-				<DialogHeader>
-					<DialogTitle>{t('预约待开会议', 'Schedule Upcoming Meeting')}</DialogTitle>
-					<DialogDescription>
-						{t(
-							'先建立会议日程与筹备资料，不会立即开启录音；到点后可一键开始录制。',
-							'Create a scheduled meeting with agenda and attendees without starting audio capture yet.',
-						)}
-					</DialogDescription>
-				</DialogHeader>
+			<DialogContent className="max-h-[88vh] max-w-2xl overflow-y-auto">
+				<form onSubmit={(e) => void handleSubmit(e)} className="space-y-basalt-layout">
+					<DialogHeader>
+						<DialogTitle>
+							{mode === 'edit' ? t('编辑日程', 'Edit Schedule') : t('新建日程', 'New Schedule')}
+						</DialogTitle>
+						<DialogDescription>
+							{t(
+								'支持跨天排期、选择彩色会议系列、标记是否参加，并分别填写每位参会人的头像、姓名、职位与背景。',
+								'Supports multi-day schedules, colored series, attendance intent, and structured attendees.',
+							)}
+						</DialogDescription>
+					</DialogHeader>
 
-				<form className="space-y-basalt-layout" onSubmit={(e) => void handleSubmit(e)}>
-					<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
-						<Field label={t('会议标题', 'Title')} className="sm:col-span-2">
+					<div className="space-y-basalt-space-md">
+						<Field label={t('会议主题', 'Meeting Title')} required>
 							<Input
-								aria-label={t('预约会议标题', 'Scheduled meeting title')}
-								placeholder={t('例如：Q1 架构评审 / 产品周会', 'e.g. Q1 Architecture Review')}
+								aria-label={t('预约会议主题', 'Scheduled meeting title')}
+								placeholder={t(
+									'例如：Q2 产品路线图评审、1:1 沟通…',
+									'e.g. Q2 Roadmap Review, 1:1 Sync…',
+								)}
 								value={title}
 								onChange={(e) => setTitle(e.target.value)}
 							/>
 						</Field>
 
-						<Field label={t('开始时间', 'Start Time')}>
-							<Input
-								type="datetime-local"
-								aria-label={t('开始时间', 'Start time')}
-								value={startLocal}
-								onChange={(e) => setStartLocal(e.target.value)}
-							/>
-						</Field>
-						<Field label={t('结束时间', 'End Time')}>
-							<Input
-								type="datetime-local"
-								aria-label={t('结束时间', 'End time')}
-								value={endLocal}
-								onChange={(e) => setEndLocal(e.target.value)}
-							/>
-						</Field>
-
-						<Field label={t('会议场景', 'Scene')}>
-							<Select value={scene} onValueChange={(v) => setScene(v as MeetingScene)}>
-								<SelectTrigger aria-label={t('会议场景', 'Scene')}>
-									<SelectValue />
-								</SelectTrigger>
-								<SelectContent>
-									{MEETING_SCENES.map((s) => (
-										<SelectItem key={s} value={s}>
-											{getSceneLabel(s, locale)}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
-						</Field>
-
-						<Field label={t('默认收音模式', 'Capture Mode')}>
-							<SegmentControl
-								aria-label={t('默认收音模式', 'Capture mode')}
-								value={mode}
-								onValueChange={(v) => setMode(v as RecordingMode)}
-								options={[
-									{ value: 'dual', label: 'Mix' },
-									{ value: 'mic', label: 'Mic' },
-									{ value: 'remote', label: 'Speaker' },
-								]}
-							/>
-						</Field>
-					</div>
-
-					<Field label={t('会议系列', 'Series')}>
-						<SeriesPicker
-							series={series}
-							value={seriesId ?? undefined}
-							onChange={setSeriesId}
-							onCreateSeries={onCreateSeries}
-						/>
-					</Field>
-
-					{tags.length > 0 ? (
-						<Field label={t('标签', 'Tags')}>
-							<TagPicker tags={tags} selectedIds={tagIds} onChange={setTagIds} />
-						</Field>
-					) : null}
-
-					<Field label={t('参会人（可选）', 'Attendees (optional)')}>
-						<Input
-							aria-label={t('预约参会人', 'Scheduled attendees')}
-							placeholder={t('例如：Alice (PM), Bob (Eng)', 'e.g. Alice (PM), Bob (Eng)')}
-							value={attendeesText}
-							onChange={(e) => setAttendeesText(e.target.value)}
-						/>
-					</Field>
-
-					<Field label={t('议程要点（可选）', 'Agenda (optional)')}>
-						<Textarea
-							aria-label={t('预约会议议程', 'Scheduled agenda')}
-							rows={3}
-							placeholder={t(
-								'本次需要讨论的议题、目标或背景提示…',
-								'Key topics, goals, or background context…',
-							)}
-							value={agenda}
-							onChange={(e) => setAgenda(e.target.value)}
-						/>
-					</Field>
-
-					<div className="flex items-center justify-between gap-basalt-space-md rounded-basalt-md border border-basalt-border/70 px-basalt-space-md py-basalt-space-sm">
-						<div className="min-w-0">
-							<Text size="sm" bold>
-								{t('开录时自动开启文本翻译', 'Auto-enable text translation on start')}
-							</Text>
+						<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
+							<Field label={t('开始时间', 'Start Time')}>
+								<Input
+									type="datetime-local"
+									aria-label={t('开始时间', 'Start time')}
+									value={startLocal}
+									onChange={(e) => setStartLocal(e.target.value)}
+								/>
+							</Field>
+							<Field label={t('结束时间（可跨天）', 'End Time (multi-day supported)')}>
+								<Input
+									type="datetime-local"
+									aria-label={t('结束时间', 'End time')}
+									value={endLocal}
+									onChange={(e) => setEndLocal(e.target.value)}
+								/>
+							</Field>
 						</div>
-						<Switch
-							aria-label={t('开录时自动开启文本翻译', 'Auto-enable text translation')}
-							checked={translationEnabled}
-							onCheckedChange={setTranslationEnabled}
-						/>
+
+						<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
+							<Field label={t('参会意向', 'Attendance Intent')}>
+								<SegmentControl
+									aria-label={t('表单参会意向', 'Form attendance intent')}
+									value={attendance}
+									onValueChange={(v) => setAttendance(v as MeetingAttendance)}
+									options={[
+										{ value: 'attending', label: t('参加', 'Attending') },
+										{ value: 'tentative', label: t('待定', 'Tentative') },
+										{ value: 'declined', label: t('不参加', 'Skip') },
+									]}
+								/>
+							</Field>
+							<Field label={t('场景模板', 'Scene')}>
+								<Select value={scene} onValueChange={(v) => setScene(v as MeetingScene)}>
+									<SelectTrigger aria-label={t('预约场景模板', 'Scheduled scene')}>
+										<SelectValue />
+									</SelectTrigger>
+									<SelectContent>
+										{MEETING_SCENES.map((s) => (
+											<SelectItem key={s} value={s}>
+												{getSceneLabel(s, locale)}
+											</SelectItem>
+										))}
+									</SelectContent>
+								</Select>
+							</Field>
+						</div>
+
+						<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
+							<Field label={t('收音模式', 'Capture Mode')}>
+								<SegmentControl
+									aria-label={t('预约收音模式', 'Scheduled capture mode')}
+									value={recMode}
+									onValueChange={(v) => setRecMode(v as RecordingMode)}
+									options={[
+										{ value: 'dual', label: t('双轨', 'Dual') },
+										{ value: 'mic', label: t('纯麦', 'Mic') },
+										{ value: 'remote', label: t('扬声器', 'Spk') },
+									]}
+								/>
+							</Field>
+							<Field label={t('会议系列（按系列配色）', 'Meeting Series (Color-Coded)')}>
+								<SeriesPicker
+									series={series}
+									value={seriesId}
+									onChange={setSeriesId}
+									onCreateSeries={onCreateSeries}
+								/>
+							</Field>
+						</div>
+
+						{tags.length > 0 ? (
+							<Field label={t('标签', 'Tags')}>
+								<TagPicker tags={tags} selectedIds={tagIds} onChange={setTagIds} />
+							</Field>
+						) : null}
+
+						<Field label={t('会议说明', 'Description')}>
+							<Input
+								aria-label={t('会议说明', 'Meeting description')}
+								placeholder={t('简短背景或会议目的（可选）', 'Short context or goal (optional)')}
+								value={description}
+								onChange={(e) => setDescription(e.target.value)}
+							/>
+						</Field>
+
+						<Field label={t('会前议程', 'Agenda')}>
+							<Textarea
+								rows={3}
+								aria-label={t('预约会议议程', 'Scheduled agenda')}
+								placeholder={t(
+									'列出核心讨论项、待决策问题…',
+									'Key discussion items and decisions…',
+								)}
+								value={agenda}
+								onChange={(e) => setAgenda(e.target.value)}
+							/>
+						</Field>
+
+						<SectionRule
+							title={t('参会人明细', 'Structured Attendees')}
+							hint={t(
+								'头像、姓名、职位、背景分字段记录；开录时姓名自动注入热词',
+								'Separate avatar, name, title, and background fields; names auto-seed STT hotwords',
+							)}
+						>
+							<StructuredAttendeesEditor rows={attendeesDraft} onChange={setAttendeesDraft} />
+						</SectionRule>
+
+						{mode === 'create' ? (
+							<div className="flex items-center justify-between gap-basalt-space-md rounded-basalt-md border border-basalt-border/75 px-basalt-space-md py-basalt-space-sm">
+								<div className="space-y-0.5">
+									<Text size="sm" bold>
+										{t('开录时自动开启实时文本翻译', 'Enable text translation on start')}
+									</Text>
+									<Text size="xs" tone="muted">
+										{t('跨语言会议推荐开启', 'Recommended for multilingual sessions')}
+									</Text>
+								</div>
+								<Switch
+									aria-label={t('默认开启翻译', 'Enable translation')}
+									checked={translationEnabled}
+									onCheckedChange={setTranslationEnabled}
+								/>
+							</div>
+						) : null}
 					</div>
 
 					<DialogFooter>
@@ -955,8 +1741,8 @@ function ScheduleMeetingModal({
 								{t('取消', 'Cancel')}
 							</Button>
 						</DialogClose>
-						<Button type="submit" icon={<CalendarPlus />} loading={busy}>
-							{t('保存日程', 'Save Schedule')}
+						<Button type="submit" loading={submitting} data-testid="schedule-dialog-submit-btn">
+							{mode === 'edit' ? t('保存修改', 'Save Changes') : t('创建日程', 'Create Schedule')}
 						</Button>
 					</DialogFooter>
 				</form>

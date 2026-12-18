@@ -9,13 +9,16 @@ import {
 	MAX_CONTEXT_WRITE_BYTES,
 	MAX_METADATA_BYTES,
 	mergeExternalContextSections,
+	normalizeAttendance,
 	normalizeAttendees,
 	normalizeExternalKey,
+	normalizeSeriesColor,
 	normalizeUtcIso,
 	OpenPlatformConflictError,
 	OpenPlatformPayloadTooLargeError,
 	OpenPlatformValidationError,
 	parseExternalContextSections,
+	pickNextSeriesColor,
 	serializeExternalContextTail,
 	shallowMergeMetadata,
 	truncateUtf8WithNotice,
@@ -45,19 +48,43 @@ describe('contextSections & open-platform pure validators', () => {
 		assert.throws(() => normalizeExternalKey('cal:line1\nline2'), OpenPlatformValidationError)
 
 		const list = normalizeAttendees([
-			{ name: ' Alice ', role: ' PM ', email: ' alice@example.com ' },
-			{ name: 'Bob' },
+			{
+				name: ' Alice ',
+				avatar: ' https://example.com/alice.png ',
+				title: ' Principal PM ',
+				background: ' Leads platform team ',
+				email: ' alice@example.com ',
+			},
+			{ name: 'Bob', avatar: 'data:image/png;base64,iVBORw0KGgo=' },
 		])
 		assert.deepEqual(list, [
-			{ name: 'Alice', role: 'PM', email: 'alice@example.com' },
-			{ name: 'Bob' },
+			{
+				name: 'Alice',
+				avatar: 'https://example.com/alice.png',
+				title: 'Principal PM',
+				background: 'Leads platform team',
+				email: 'alice@example.com',
+			},
+			{ name: 'Bob', avatar: 'data:image/png;base64,iVBORw0KGgo=' },
 		])
 
 		assert.throws(() => normalizeAttendees('bad'), OpenPlatformValidationError)
 		assert.throws(() => normalizeAttendees([null]), OpenPlatformValidationError)
 		assert.throws(() => normalizeAttendees([{ name: '' }]), OpenPlatformValidationError)
 		assert.throws(
-			() => normalizeAttendees([{ name: 'Ok', role: 123 }]),
+			() => normalizeAttendees([{ name: 'Ok', title: 123 }]),
+			OpenPlatformValidationError,
+		)
+		assert.throws(
+			() => normalizeAttendees([{ name: 'Ok', avatar: 'javascript:alert(1)' }]),
+			OpenPlatformValidationError,
+		)
+		assert.throws(
+			() => normalizeAttendees([{ name: 'Ok', avatar: 123 }]),
+			OpenPlatformValidationError,
+		)
+		assert.throws(
+			() => normalizeAttendees([{ name: 'Ok', background: 'x'.repeat(1005) }]),
 			OpenPlatformValidationError,
 		)
 		assert.throws(
@@ -66,6 +93,20 @@ describe('contextSections & open-platform pure validators', () => {
 		)
 		const tooMany = Array.from({ length: MAX_ATTENDEES + 1 }, (_, i) => ({ name: `User ${i}` }))
 		assert.throws(() => normalizeAttendees(tooMany), OpenPlatformPayloadTooLargeError)
+
+		assert.equal(normalizeAttendance('attending'), 'attending')
+		assert.equal(normalizeAttendance(' tentative '), 'tentative')
+		assert.equal(normalizeAttendance('declined'), 'declined')
+		assert.throws(() => normalizeAttendance('maybe'), OpenPlatformValidationError)
+		assert.throws(() => normalizeAttendance(123), OpenPlatformValidationError)
+
+		assert.equal(normalizeSeriesColor('teal'), 'teal')
+		assert.throws(() => normalizeSeriesColor('neon'), OpenPlatformValidationError)
+		assert.throws(() => normalizeSeriesColor(42), OpenPlatformValidationError)
+
+		assert.equal(pickNextSeriesColor([]), 'violet')
+		assert.equal(pickNextSeriesColor(['violet']), 'blue')
+		assert.equal(pickNextSeriesColor(['violet', 'blue', 'invalid']), 'teal')
 	})
 
 	it('performs top-level shallow merge on metadata and guards UTF-8 size', () => {

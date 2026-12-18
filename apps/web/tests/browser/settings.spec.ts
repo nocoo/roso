@@ -221,7 +221,7 @@ test.describe('Split Settings pages: General, Models & Translation, Speech & Aud
 		expect(integrationsLayout?.leftShadowGutter).toBeGreaterThanOrEqual(10)
 
 		await expect(page.locator('#set-open-platform')).toContainText('随 Daemon 自动启停')
-		await expect(page.locator('#set-open-platform')).toContainText('10 个工具')
+		await expect(page.locator('#set-open-platform')).toContainText('15 个工具')
 		await expect(page.locator('#set-open-platform')).toContainText('6 个只读资源')
 		await expect(page.getByLabel('MCP 端点 (Streamable HTTP)')).toHaveValue(
 			'http://127.0.0.1:37068/mcp',

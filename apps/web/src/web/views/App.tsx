@@ -967,6 +967,7 @@ export function App() {
 											onFetchContextMarkdown={vm.fetchMeetingContextMarkdown}
 											onCreateSeries={vm.createSeries}
 											onResumeMeeting={vm.resumeMeeting}
+											onOpenMeeting={(meetingId) => void vm.selectMeeting(meetingId)}
 											onDeleteMeeting={vm.deleteMeeting}
 											onOpenSettingsSection={openSettingsSection}
 											notify={notify}
@@ -1167,6 +1168,8 @@ export function App() {
 											onReorderTags={vm.reorderTags}
 											onDeleteTag={vm.deleteTag}
 											onCreateSeries={vm.createSeries}
+											onUpdateSeries={vm.updateSeries}
+											onDeleteSeries={vm.deleteSeries}
 											onFilterByTag={(tagId) => vm.setSelectedTagId(tagId, true)}
 											onFilterBySeries={(seriesId) => {
 												setMeetingsSeriesId(seriesId)

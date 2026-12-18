@@ -19,10 +19,13 @@ import {
 	type AudioIntelSettings,
 	type AudioTrack,
 	type LiveWsEvent,
+	MEETING_ATTENDANCES,
 	MEETING_SCENES,
+	type MeetingAttendance,
 	type MeetingScene,
 	type MeetingStatus,
 	type PublicAppSettings,
+	SERIES_COLORS,
 	type StatsRange,
 	TAG_COLORS,
 	type TagColor,
@@ -61,9 +64,17 @@ const BUILTIN_PLUGINS_DIR = fileURLToPath(new URL('../../plugins', import.meta.u
 
 const AttendeeSchema = z.object({
 	name: z.string().trim().min(1).max(120),
-	role: z.string().max(256).optional(),
+	avatar: z.string().max(2048).optional(),
+	title: z.string().max(256).optional(),
+	background: z.string().max(1000).optional(),
 	email: z.string().max(256).optional(),
 })
+
+const AttendanceSchema = z.enum(
+	MEETING_ATTENDANCES as unknown as [MeetingAttendance, ...MeetingAttendance[]],
+)
+
+const SeriesColorSchema = z.enum(SERIES_COLORS as unknown as [TagColor, ...TagColor[]])
 
 const ContextSectionPatchSchema = z.object({
 	content: z
@@ -87,6 +98,7 @@ const UpsertMeetingSchema = z.object({
 	description: z.string().max(4000).optional(),
 	scheduledStartAt: z.string().max(64).optional(),
 	scheduledEndAt: z.string().max(64).optional(),
+	attendance: AttendanceSchema.optional(),
 	attendees: z.array(AttendeeSchema).optional(),
 	metadata: z.record(z.string(), z.unknown()).optional(),
 })
@@ -102,6 +114,7 @@ const CreateMeetingSchema = z.object({
 	description: z.string().max(4000).optional(),
 	scheduledStartAt: z.string().max(64).optional(),
 	scheduledEndAt: z.string().max(64).optional(),
+	attendance: AttendanceSchema.optional(),
 	externalKey: z.string().max(256).optional(),
 	attendees: z.array(AttendeeSchema).optional(),
 	metadata: z.record(z.string(), z.unknown()).optional(),
@@ -116,6 +129,7 @@ const CreateMeetingSchema = z.object({
 
 const UpdateMeetingSchema = z.object({
 	title: z.string().trim().min(1).max(200).optional(),
+	scene: z.enum(MEETING_SCENES as unknown as [MeetingScene, ...MeetingScene[]]).optional(),
 	mode: z.enum(['dual', 'mic', 'remote']).optional(),
 	seriesId: z.string().max(120).nullable().optional(),
 	tagIds: z.array(z.string().max(120)).optional(),
@@ -123,6 +137,7 @@ const UpdateMeetingSchema = z.object({
 	description: z.string().max(4000).optional(),
 	scheduledStartAt: z.string().max(64).nullable().optional(),
 	scheduledEndAt: z.string().max(64).nullable().optional(),
+	attendance: AttendanceSchema.optional(),
 	attendees: z.array(AttendeeSchema).optional(),
 	metadata: z.record(z.string(), z.unknown()).optional(),
 	context: ContextSectionPatchSchema.optional(),
@@ -156,7 +171,19 @@ const ReorderTagsSchema = z.object({
 
 const CreateSeriesSchema = z.object({
 	name: z.string().trim().min(1).max(80),
+	color: SeriesColorSchema.optional(),
+	description: z.string().max(1000).optional(),
 })
+
+const UpdateSeriesSchema = z
+	.object({
+		name: z.string().trim().min(1).max(80).optional(),
+		color: SeriesColorSchema.optional(),
+		description: z.string().max(1000).optional(),
+	})
+	.refine((v) => v.name !== undefined || v.color !== undefined || v.description !== undefined, {
+		message: 'At least one of name, color, or description is required',
+	})
 
 const AnnotationInputSchema = z.object({
 	scope: z.enum(['transcript', 'workspace', 'notes']),
@@ -1124,10 +1151,42 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					sendJson(res, 400, { error: 'INVALID_SERIES', issues: parsed.error.issues })
 					return
 				}
-				const seriesItem = vault.createSeries(parsed.data.name)
+				const seriesItem = vault.createSeries(parsed.data)
 				const series = vault.listSeries()
 				broadcast({ type: 'series_updated', series })
 				sendJson(res, 201, { seriesItem, series })
+				return
+			}
+
+			const seriesItemMatch = path.match(/^\/api\/series\/([^/]+)$/)
+			if (method === 'PATCH' && seriesItemMatch?.[1]) {
+				const seriesId = decodeURIComponent(seriesItemMatch[1])
+				const parsed = UpdateSeriesSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_SERIES_UPDATE', issues: parsed.error.issues })
+					return
+				}
+				const seriesItem = vault.updateSeries(seriesId, parsed.data)
+				if (!seriesItem) {
+					sendJson(res, 404, { error: 'SERIES_NOT_FOUND' })
+					return
+				}
+				const series = vault.listSeries()
+				broadcast({ type: 'series_updated', series })
+				sendJson(res, 200, { seriesItem, series })
+				return
+			}
+
+			if (method === 'DELETE' && seriesItemMatch?.[1]) {
+				const seriesId = decodeURIComponent(seriesItemMatch[1])
+				const deleted = vault.deleteSeries(seriesId)
+				if (!deleted) {
+					sendJson(res, 404, { error: 'SERIES_NOT_FOUND' })
+					return
+				}
+				const series = vault.listSeries()
+				broadcast({ type: 'series_updated', series })
+				sendJson(res, 200, { ok: true, series })
 				return
 			}
 
@@ -1223,11 +1282,16 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					sendJson(res, 400, { error: 'INVALID_MEETING_UPSERT', issues: parsed.error.issues })
 					return
 				}
+				const prevSeriesCount = vault.listSeries().length
 				const result = vault.upsertMeetingByExternalKey(parsed.data, {
 					isEditable: (s) =>
 						orchestrator.getMeetingLifecycle(s.id, { summary: s })?.editableForPreSync ??
 						s.status === 'pre',
 				})
+				const nextSeriesList = vault.listSeries()
+				if (nextSeriesList.length !== prevSeriesCount) {
+					broadcast({ type: 'series_updated', series: nextSeriesList })
+				}
 				const lifecycle = orchestrator.getMeetingLifecycle(result.meeting.id, {
 					summary: result.meeting,
 				})

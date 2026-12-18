@@ -35,6 +35,10 @@ export function isAllowedMcpPath(method: string, rawPathAndQuery: string): boole
 	if (upper === 'GET' && pathname === '/api/search') return true
 	if (upper === 'GET' && pathname === '/api/glossary') return true
 	if (upper === 'POST' && pathname === '/api/glossary/terms') return true
+	if ((upper === 'GET' || upper === 'POST') && pathname === '/api/series') return true
+	if ((upper === 'PATCH' || upper === 'DELETE') && /^\/api\/series\/[^/]+$/.test(pathname)) {
+		return true
+	}
 
 	const singleMeetingMatch = pathname.match(/^\/api\/meetings\/([^/]+)$/)
 	if (singleMeetingMatch?.[1] && singleMeetingMatch[1] !== 'upsert') {
@@ -60,7 +64,7 @@ export function isAllowedMcpPath(method: string, rawPathAndQuery: string): boole
 export interface McpDaemonClient {
 	readonly baseUrl: string
 	request<T = unknown>(
-		method: 'GET' | 'POST' | 'PUT' | 'PATCH',
+		method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
 		pathAndQuery: string,
 		body?: unknown,
 	): Promise<T>
@@ -74,7 +78,7 @@ export function createMcpDaemonClient(
 	return {
 		baseUrl,
 		async request<T = unknown>(
-			method: 'GET' | 'POST' | 'PUT' | 'PATCH',
+			method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
 			pathAndQuery: string,
 			body?: unknown,
 		): Promise<T> {

@@ -1,14 +1,16 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type {
-	MeetingAttendee,
-	PluginRunRecord,
-	PostMeetingNotes,
-	TranscriptTurn,
-	UserAnnotation,
-	WorkspaceDocument,
+import { pickNextSeriesColor } from '../shared/contextSections.ts'
+import {
+	type MeetingAttendee,
+	type PluginRunRecord,
+	type PostMeetingNotes,
+	SERIES_COLORS,
+	type TranscriptTurn,
+	type UserAnnotation,
+	type WorkspaceDocument,
 } from '../shared/types.ts'
 
-export const VAULT_SCHEMA_VERSION = 8
+export const VAULT_SCHEMA_VERSION = 9
 
 export function extractWorkspaceTextLines(ws: Partial<WorkspaceDocument> | undefined): string[] {
 	if (!ws) return []
@@ -69,7 +71,10 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 		CREATE TABLE IF NOT EXISTS meeting_series (
 			id TEXT PRIMARY KEY,
 			name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-			created_at TEXT NOT NULL
+			color TEXT NOT NULL DEFAULT 'violet',
+			description TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL DEFAULT ''
 		);
 		CREATE INDEX IF NOT EXISTS idx_meeting_series_created
 			ON meeting_series (created_at DESC);
@@ -107,6 +112,7 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 			source_device_name TEXT NOT NULL DEFAULT '',
 			scheduled_start_at TEXT,
 			scheduled_end_at TEXT,
+			attendance TEXT NOT NULL DEFAULT 'attending',
 			external_key TEXT,
 			attendees_json TEXT NOT NULL DEFAULT '[]',
 			metadata_json TEXT NOT NULL DEFAULT '{}',
@@ -399,6 +405,96 @@ function migrateToV8OpenPlatform(db: DatabaseSync, setVersion: boolean): void {
 	}
 }
 
+export function ensureV9SeriesAndCalendarColumns(db: DatabaseSync): void {
+	const seriesCols = new Set(
+		(db.prepare('PRAGMA table_info(meeting_series)').all() as Array<{ name: string }>).map(
+			(c) => c.name,
+		),
+	)
+	if (seriesCols.size > 0) {
+		if (!seriesCols.has('color')) {
+			db.exec("ALTER TABLE meeting_series ADD COLUMN color TEXT NOT NULL DEFAULT ''")
+		}
+		if (!seriesCols.has('description')) {
+			db.exec("ALTER TABLE meeting_series ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+		}
+		if (!seriesCols.has('updated_at')) {
+			db.exec("ALTER TABLE meeting_series ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
+		}
+
+		const seriesRows = db
+			.prepare(
+				'SELECT id, color, created_at, updated_at FROM meeting_series ORDER BY created_at ASC',
+			)
+			.all() as Array<{ id: string; color: string; created_at: string; updated_at: string }>
+		const usedColors: string[] = []
+		for (const row of seriesRows) {
+			if ((SERIES_COLORS as readonly string[]).includes(row.color)) {
+				usedColors.push(row.color)
+			}
+		}
+		const updateSeriesStmt = db.prepare(
+			'UPDATE meeting_series SET color = ?, updated_at = ? WHERE id = ?',
+		)
+		for (const row of seriesRows) {
+			const validColor = (SERIES_COLORS as readonly string[]).includes(row.color)
+			const nextColor = validColor ? row.color : pickNextSeriesColor(usedColors)
+			if (!validColor) usedColors.push(nextColor)
+			const nextUpdatedAt = row.updated_at || row.created_at
+			if (!validColor || !row.updated_at) {
+				updateSeriesStmt.run(nextColor, nextUpdatedAt, row.id)
+			}
+		}
+	}
+
+	const meetingCols = new Set(
+		(db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>).map((c) => c.name),
+	)
+	if (meetingCols.size > 0 && !meetingCols.has('attendance')) {
+		db.exec("ALTER TABLE meetings ADD COLUMN attendance TEXT NOT NULL DEFAULT 'attending'")
+	}
+
+	if (meetingCols.has('attendees_json')) {
+		const rows = db
+			.prepare('SELECT id, attendees_json FROM meetings WHERE attendees_json LIKE \'%"role"%\'')
+			.all() as Array<{ id: string; attendees_json: string }>
+		const updateAttendeesStmt = db.prepare('UPDATE meetings SET attendees_json = ? WHERE id = ?')
+		for (const row of rows) {
+			const parsed = safeParseJson<Array<Record<string, unknown>>>(row.attendees_json, [])
+			let changed = false
+			const migrated = parsed.map((entry) => {
+				if (!entry || typeof entry !== 'object') return entry
+				const role = typeof entry.role === 'string' ? entry.role.trim() : ''
+				if (!('role' in entry)) return entry
+				changed = true
+				const next: Record<string, unknown> = { ...entry }
+				delete next.role
+				if (role && !next.background) {
+					next.background = role
+				}
+				return next
+			})
+			if (changed) {
+				updateAttendeesStmt.run(JSON.stringify(migrated), row.id)
+			}
+		}
+	}
+}
+
+function migrateToV9SeriesAndCalendar(db: DatabaseSync, setVersion: boolean): void {
+	db.exec('BEGIN IMMEDIATE')
+	try {
+		ensureV9SeriesAndCalendarColumns(db)
+		if (setVersion) {
+			db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
+		}
+		db.exec('COMMIT')
+	} catch (err) {
+		db.exec('ROLLBACK')
+		throw err
+	}
+}
+
 function hasLegacyMeetingsTable(db: DatabaseSync): boolean {
 	const table = db
 		.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meetings'")
@@ -486,11 +582,15 @@ function migrateV1ToV2(db: DatabaseSync): void {
 
 		const validSeriesIds = new Set<string>()
 		const insertSeries = db.prepare(
-			'INSERT OR IGNORE INTO meeting_series (id, name, created_at) VALUES (?, ?, ?)',
+			'INSERT OR IGNORE INTO meeting_series (id, name, color, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
 		)
+		const usedColors: string[] = []
 		for (const s of oldSeries) {
 			const id = String(s.id)
-			insertSeries.run(id, String(s.name), String(s.created_at))
+			const createdAt = String(s.created_at)
+			const color = pickNextSeriesColor(usedColors)
+			usedColors.push(color)
+			insertSeries.run(id, String(s.name), color, '', createdAt, createdAt)
 			validSeriesIds.add(id)
 		}
 
@@ -725,7 +825,9 @@ export function rebuildMeetingFtsRow(
 		asStr(row.snippet),
 		asStr(row.overview),
 		...decisions,
-		...attendees.map((a) => [a.name, a.role ?? '', a.email ?? ''].filter(Boolean).join(' ')),
+		...attendees.map((a) =>
+			[a.name, a.title ?? '', a.background ?? '', a.email ?? ''].filter(Boolean).join(' '),
+		),
 		...extraBodyLines,
 		...extractWorkspaceTextLines(workspace),
 		...extractNotesTextLines(notes),
@@ -828,6 +930,7 @@ export function initializeVaultDatabase(db: DatabaseSync): void {
 		createVaultSchemaV2(db)
 		ensureMeetingsSourceDeviceColumns(db)
 		ensureV8OpenPlatformColumnsAndIndexes(db)
+		ensureV9SeriesAndCalendarColumns(db)
 		return
 	}
 	if (version >= 2 && version < VAULT_SCHEMA_VERSION) {
@@ -835,7 +938,8 @@ export function initializeVaultDatabase(db: DatabaseSync): void {
 		createVaultUsageTables(db)
 		createVaultAiTables(db)
 		ensureMeetingsSourceDeviceColumns(db)
-		migrateToV8OpenPlatform(db, version >= 7)
+		migrateToV8OpenPlatform(db, false)
+		migrateToV9SeriesAndCalendar(db, version >= 7)
 		if (version < 7) {
 			migrateToV7Indexes(db)
 		}

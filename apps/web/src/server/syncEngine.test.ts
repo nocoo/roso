@@ -37,6 +37,10 @@ const MIGRATION_SQL = [
 		'utf8',
 	),
 	readFileSync(new URL('../../../sync/migrations/0004_sync_indexes.sql', import.meta.url), 'utf8'),
+	readFileSync(
+		new URL('../../../sync/migrations/0005_series_color_desc.sql', import.meta.url),
+		'utf8',
+	),
 ].join('\n')
 
 const tempDirs: string[] = []

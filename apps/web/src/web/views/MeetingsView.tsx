@@ -606,7 +606,8 @@ export function MeetingsView({
 											const firstTagColor = meeting.tagIds
 												.map((tid) => tagById.get(tid)?.color)
 												.find(Boolean)
-											const rowAccent = firstTagColor ?? sceneAccentColor(meeting.scene)
+											const rowAccent =
+												meeting.seriesColor ?? firstTagColor ?? sceneAccentColor(meeting.scene)
 											const schedLabel =
 												formatScheduledWindow(meeting.scheduledStartAt, meeting.scheduledEndAt) ||
 												formatClockHm(meeting.createdAt)
@@ -657,7 +658,13 @@ export function MeetingsView({
 															{meeting.seriesName || meeting.agenda ? (
 																<span className="roso-meeting-subrow">
 																	{meeting.seriesName ? (
-																		<Badge tone="neutral">{meeting.seriesName}</Badge>
+																		<span
+																			className="roso-series-pill shrink-0"
+																			data-series-color={meeting.seriesColor ?? 'neutral'}
+																		>
+																			<span className="roso-series-dot" />
+																			<span>{meeting.seriesName}</span>
+																		</span>
 																	) : null}
 																	{meeting.agenda ? (
 																		<span className="roso-meeting-snippet">{meeting.agenda}</span>
@@ -706,7 +713,8 @@ export function MeetingsView({
 												const firstTagColor = meeting.tagIds
 													.map((tid) => tagById.get(tid)?.color)
 													.find(Boolean)
-												const rowAccent = firstTagColor ?? sceneAccentColor(meeting.scene)
+												const rowAccent =
+													meeting.seriesColor ?? firstTagColor ?? sceneAccentColor(meeting.scene)
 												const showRemoteDevice = Boolean(
 													meeting.sourceDeviceName &&
 														localDeviceName &&
@@ -822,13 +830,13 @@ export function MeetingsView({
 																		{hasMetaBadges ? (
 																			<span className="roso-meeting-meta">
 																				{meeting.seriesName ? (
-																					<Badge
-																						tone="neutral"
-																						className="shrink-0 whitespace-nowrap"
+																					<span
+																						className="roso-series-pill shrink-0 whitespace-nowrap"
+																						data-series-color={meeting.seriesColor ?? 'neutral'}
 																					>
-																						<Layers className="size-basalt-icon-sm shrink-0" />
-																						{meeting.seriesName}
-																					</Badge>
+																						<span className="roso-series-dot" />
+																						<span>{meeting.seriesName}</span>
+																					</span>
 																				) : null}
 																				{showRemoteDevice ? (
 																					<Badge tone="info" className="shrink-0 whitespace-nowrap">
@@ -1017,9 +1025,17 @@ export function MeetingsView({
 									) : null}
 									{active.attendees && active.attendees.length > 0 ? (
 										<DescriptionList.Item term={t('参会人', 'Attendees')}>
-											<span className="text-basalt-sm text-basalt-foreground">
-												{active.attendees.map((a) => a.name).join('、')}
-											</span>
+											<div className="flex flex-wrap gap-1.5">
+												{active.attendees.map((a, idx) => (
+													<Badge
+														key={`${a.name}-${idx}`}
+														tone="neutral"
+														title={[a.title, a.background].filter(Boolean).join(' · ') || undefined}
+													>
+														{a.title ? `${a.name} · ${a.title}` : a.name}
+													</Badge>
+												))}
+											</div>
 										</DescriptionList.Item>
 									) : null}
 								</DescriptionList>

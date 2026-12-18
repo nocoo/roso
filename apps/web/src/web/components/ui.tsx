@@ -40,7 +40,7 @@ export function SeriesPicker({
 	size = 'md',
 	'aria-label': ariaLabel,
 }: {
-	value?: string
+	value?: string | null
 	series: readonly MeetingSeries[]
 	onChange: (seriesId: string | null) => void
 	onCreateSeries: (name: string) => Promise<MeetingSeries>
@@ -127,7 +127,10 @@ export function SeriesPicker({
 					<SelectItem value={NONE_SERIES}>{t('未归属系列', 'No series')}</SelectItem>
 					{series.map((s) => (
 						<SelectItem key={s.id} value={s.id}>
-							{s.name}
+							<span className="inline-flex items-center gap-1.5" data-series-color={s.color}>
+								<span className="roso-series-dot" />
+								<span>{s.name}</span>
+							</span>
 						</SelectItem>
 					))}
 				</SelectContent>

@@ -10,9 +10,11 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await expect(page.getByText('还没有会议记录')).toBeVisible()
 		await expect(page.getByRole('button', { name: '批量选择' })).toBeHidden()
 
-		// Empty Upcoming view
+		// Empty Upcoming calendar view defaults to Day view
 		await page.getByRole('button', { name: '待开日程' }).click()
-		await expect(page.getByText('暂无待开日程')).toBeVisible()
+		await expect(page.getByTestId('upcoming-view')).toBeVisible()
+		await expect(page.getByTestId('calendar-grid')).toBeVisible()
+		await expect(page.getByText('点击日程查看详情')).toBeVisible()
 
 		// Idle Live view renders actionable Quick Start Lobby
 		await page.getByRole('button', { name: '实时录制' }).click()

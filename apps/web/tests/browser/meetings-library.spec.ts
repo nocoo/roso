@@ -227,27 +227,72 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		await expect(page.getByText('还没有会议记录')).toBeVisible()
 	})
 
-	test('shows scheduled Up Next pre-meetings with attendees and starts live recording in one click', async ({
+	test('renders Day/Week calendar without overlaps, series colors, attendance intent, structured attendees, and starts live recording', async ({
 		page,
 		isolatedServer,
 	}) => {
-		const upsertRes = await fetch(`${isolatedServer.origin}/api/meetings/upsert`, {
+		const now = new Date()
+		const todaySlot = (h: number, m: number) =>
+			new Date(now.getFullYear(), now.getMonth(), now.getDate(), h, m, 0, 0).toISOString()
+
+		// Create two distinct colored series via HTTP API
+		const serA = (await (
+			await fetch(`${isolatedServer.origin}/api/series`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ name: '架构双周会', color: 'violet', description: '双周架构同步' }),
+			})
+		).json()) as { seriesItem: { id: string } }
+		const serB = (await (
+			await fetch(`${isolatedServer.origin}/api/series`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ name: 'Fireside Chat', color: 'teal' }),
+			})
+		).json()) as { seriesItem: { id: string } }
+
+		// Seed two OVERLAPPING meetings today in different series + attendance states
+		const upsert1 = await fetch(`${isolatedServer.origin}/api/meetings/upsert`, {
 			method: 'PUT',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({
 				externalKey: 'cal:e2e-upnext-1',
 				title: 'Q4 开放平台对齐会',
-				scheduledStartAt: '2026-12-18T10:00:00.000Z',
-				scheduledEndAt: '2026-12-18T11:00:00.000Z',
-				seriesName: '架构双周会',
+				scheduledStartAt: todaySlot(13, 30),
+				scheduledEndAt: todaySlot(14, 30),
+				attendance: 'attending',
+				seriesId: serA.seriesItem.id,
 				agenda: '对齐 MCP 与会前同步工作流',
 				attendees: [
-					{ name: 'Alice', role: 'PM' },
-					{ name: 'Bob', role: 'Eng' },
+					{
+						name: 'Alice',
+						title: 'Principal PM',
+						background: '负责开放平台路线图与外部接入',
+					},
+					{
+						name: 'Bob',
+						title: 'Staff Engineer',
+						background: '负责 Daemon 与同步引擎',
+					},
 				],
 			}),
 		})
-		expect(upsertRes.status).toBe(201)
+		expect(upsert1.status).toBe(201)
+
+		const upsert2 = await fetch(`${isolatedServer.origin}/api/meetings/upsert`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				externalKey: 'cal:e2e-upnext-2',
+				title: '团队炉边谈话',
+				scheduledStartAt: todaySlot(14, 0),
+				scheduledEndAt: todaySlot(15, 0),
+				attendance: 'tentative',
+				seriesId: serB.seriesItem.id,
+				agenda: '双周动态交流',
+			}),
+		})
+		expect(upsert2.status).toBe(201)
 
 		await waitForBoot(page)
 
@@ -256,28 +301,59 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		await expect(upNext).toContainText('Q4 开放平台对齐会')
 		await expect(upNext).toContainText('2 人')
 
-		// Detail pane shows schedule window and attendees
-		await expect(page.getByText('Alice、Bob')).toBeVisible()
-
-		// Open dedicated Upcoming prep workspace, schedule another meeting, and start recording
+		// Open Upcoming Calendar (defaults to Day view)
 		await page.getByRole('button', { name: '筹备管理' }).click()
 		await expect(page).toHaveURL(/\/upcoming$/)
 		await expect(page.getByTestId('upcoming-view')).toBeVisible()
-		await expect(page.getByText('Alice · PM')).toBeVisible()
+		await expect(page.getByTestId('calendar-day-col')).toHaveCount(1)
 
-		await page.getByRole('button', { name: '预约会议' }).click()
-		await page.getByLabel('预约会议标题').fill('新预约架构对齐')
-		await page.getByLabel('预约参会人').fill('Carol (Arch)')
-		await page.getByRole('button', { name: '保存日程' }).click()
-		await expect(page.getByText('已预约「新预约架构对齐」')).toBeVisible()
-		await expect(page.getByTestId('upcoming-meeting-row')).toHaveCount(2)
+		// Both overlapping meetings render side-by-side with distinct series colors & ZERO horizontal overlap
+		const cards = page.getByTestId('calendar-event-card')
+		await expect(cards).toHaveCount(2)
+		const card1 = cards.filter({ hasText: 'Q4 开放平台对齐会' })
+		const card2 = cards.filter({ hasText: '团队炉边谈话' })
+		await expect(card1).toHaveAttribute('data-series-color', 'violet')
+		await expect(card1).toHaveAttribute('data-attendance', 'attending')
+		await expect(card2).toHaveAttribute('data-series-color', 'teal')
+		await expect(card2).toHaveAttribute('data-attendance', 'tentative')
 
-		// One-click start from Upcoming enters live recording view
+		const box1 = await card1.boundingBox()
+		const box2 = await card2.boundingBox()
+		expect(box1).not.toBeNull()
+		expect(box2).not.toBeNull()
+		if (box1 && box2) {
+			const noHorizontalOverlap =
+				box1.x + box1.width <= box2.x + 1 || box2.x + box2.width <= box1.x + 1
+			expect(noHorizontalOverlap).toBe(true)
+		}
+
+		// Inspector renders structured attendee fields (name, title, background)
+		await card1.click()
+		const inspector = page.getByTestId('upcoming-inspector')
+		await expect(inspector).toContainText('Alice')
+		await expect(inspector).toContainText('Principal PM')
+		await expect(inspector).toContainText('负责开放平台路线图与外部接入')
+
+		// Toggle attendance intent directly in UI -> persists to card data-attendance
+		await page.getByTestId('attendance-control').getByRole('radio', { name: '不参加' }).click()
+		await expect(card1).toHaveAttribute('data-attendance', 'declined')
+
+		// Edit schedule dialog updates title & keeps structured attendees
+		await page.getByTestId('edit-schedule-btn').click()
+		await page.getByLabel('预约会议主题').fill('Q4 开放平台深度对齐会')
+		await page.getByTestId('schedule-dialog-submit-btn').click()
+		await expect(page.getByText('日程已更新「Q4 开放平台深度对齐会」')).toBeVisible()
+
+		// Switch to Week view (7 day columns) and verify full-week grid renders cleanly
+		await page.getByTestId('calendar-mode-switcher').getByRole('radio', { name: '周' }).click()
+		await expect(page.getByTestId('calendar-day-col')).toHaveCount(7)
+
+		// Click event in Week view -> opens Sheet inspector and starts recording in 1 click
 		await page
-			.getByTestId('upcoming-meeting-row')
-			.first()
-			.getByRole('button', { name: '开始录制' })
+			.getByTestId('calendar-event-card')
+			.filter({ hasText: 'Q4 开放平台深度对齐会' })
 			.click()
+		await page.getByTestId('upcoming-start-recording-btn').click()
 		await expect(page.getByRole('button', { name: '结束', exact: true })).toBeVisible({
 			timeout: 15_000,
 		})

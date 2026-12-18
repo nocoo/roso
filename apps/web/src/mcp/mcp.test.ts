@@ -105,6 +105,10 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		assert.equal(isAllowedMcpPath('GET', '/api/search?q=hi'), true)
 		assert.equal(isAllowedMcpPath('GET', '/api/glossary'), true)
 		assert.equal(isAllowedMcpPath('POST', '/api/glossary/terms'), true)
+		assert.equal(isAllowedMcpPath('GET', '/api/series'), true)
+		assert.equal(isAllowedMcpPath('POST', '/api/series'), true)
+		assert.equal(isAllowedMcpPath('PATCH', '/api/series/ser-1'), true)
+		assert.equal(isAllowedMcpPath('DELETE', '/api/series/ser-1'), true)
 
 		// Blocked routes & traversal
 		assert.equal(isAllowedMcpPath('GET', '/api/settings'), false)
@@ -291,8 +295,16 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 						scheduledStartAt: '2026-12-18T10:00:00Z',
 						scheduledEndAt: '2026-12-18T11:00:00Z',
 						seriesName: 'Core Sync',
+						attendance: 'tentative',
 						agenda: 'Review MCP schema',
-						attendees: [{ name: 'Alice', role: 'Lead' }],
+						attendees: [
+							{
+								name: 'Alice',
+								avatar: 'https://example.com/alice.png',
+								title: 'Lead',
+								background: 'Owns open platform',
+							},
+						],
 						metadata: { source: 'cron' },
 					},
 				},
@@ -411,7 +423,7 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		const byId = new Map(responses.map((r) => [r.id, r]))
 
 		assert.equal((byId.get(3)?.result as { tools: unknown[] })?.tools.length, MCP_TOOLS.length)
-		assert.equal(MCP_TOOLS.length, 10)
+		assert.equal(MCP_TOOLS.length, 15)
 		assert.equal((byId.get(4)?.result as { resources: unknown[] })?.resources.length, 2)
 		assert.equal(
 			(byId.get(5)?.result as { resourceTemplates: unknown[] })?.resourceTemplates.length,
@@ -519,6 +531,99 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		const mcpLaterIdx = upcomingMeetings.findIndex((m) => m.title === 'MCP Later')
 		const mcpUnschedIdx = upcomingMeetings.findIndex((m) => m.title === 'MCP Unscheduled')
 		assert.ok(mcpSoonerIdx >= 0 && mcpLaterIdx > mcpSoonerIdx && mcpUnschedIdx > mcpLaterIdx)
+
+		// Test Series CRUD & update_meeting over HTTP /mcp
+		const createdSeriesResp = await rpc({
+			jsonrpc: '2.0',
+			id: 40,
+			method: 'tools/call',
+			params: {
+				name: 'create_series',
+				arguments: { name: 'AI Native Weekly', color: 'teal', description: 'Weekly AI sync' },
+			},
+		})
+		const createdSeriesJson = JSON.parse(
+			(createdSeriesResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as { seriesItem: { id: string; name: string; color: string; description: string } }
+		assert.equal(createdSeriesJson.seriesItem.color, 'teal')
+		assert.equal(createdSeriesJson.seriesItem.description, 'Weekly AI sync')
+
+		const updatedSeriesResp = await rpc({
+			jsonrpc: '2.0',
+			id: 41,
+			method: 'tools/call',
+			params: {
+				name: 'update_series',
+				arguments: {
+					seriesId: createdSeriesJson.seriesItem.id,
+					name: 'AI Native Biweekly',
+					color: 'rose',
+				},
+			},
+		})
+		const updatedSeriesJson = JSON.parse(
+			(updatedSeriesResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as { seriesItem: { name: string; color: string } }
+		assert.equal(updatedSeriesJson.seriesItem.name, 'AI Native Biweekly')
+		assert.equal(updatedSeriesJson.seriesItem.color, 'rose')
+
+		const listSeriesResp = await rpc({
+			jsonrpc: '2.0',
+			id: 42,
+			method: 'tools/call',
+			params: { name: 'list_series', arguments: {} },
+		})
+		const listSeriesJson = JSON.parse(
+			(listSeriesResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as { series: Array<{ id: string; name: string; color: string }> }
+		assert.ok(
+			listSeriesJson.series.some(
+				(s) => s.id === createdSeriesJson.seriesItem.id && s.color === 'rose',
+			),
+		)
+
+		const updateMeetingResp = await rpc({
+			jsonrpc: '2.0',
+			id: 43,
+			method: 'tools/call',
+			params: {
+				name: 'update_meeting',
+				arguments: {
+					meetingId,
+					seriesId: createdSeriesJson.seriesItem.id,
+					attendance: 'declined',
+					attendees: [
+						{
+							name: 'Alice',
+							title: 'Staff PM',
+							background: 'Updated bio',
+						},
+					],
+				},
+			},
+		})
+		const updateMeetingJson = JSON.parse(
+			(updateMeetingResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as { changed: boolean; meeting: { attendance: string; seriesColor?: string } }
+		assert.equal(updateMeetingJson.changed, true)
+		assert.equal(updateMeetingJson.meeting.attendance, 'declined')
+		assert.equal(updateMeetingJson.meeting.seriesColor, 'rose')
+
+		const deletedSeriesResp = await rpc({
+			jsonrpc: '2.0',
+			id: 44,
+			method: 'tools/call',
+			params: { name: 'delete_series', arguments: { seriesId: createdSeriesJson.seriesItem.id } },
+		})
+		const deletedSeriesJson = JSON.parse(
+			(deletedSeriesResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as { ok: boolean }
+		assert.equal(deletedSeriesJson.ok, true)
 
 		// Oversized multi-byte glossary resource strictly respects MAX_MCP_RESOURCE_BYTES
 		const hugeTerms = Array.from({ length: 8500 }, (_, i) => `术语词条_${i}_🚀_GlossaryEntry`)

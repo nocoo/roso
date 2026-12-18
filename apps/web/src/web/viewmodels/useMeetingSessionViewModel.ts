@@ -10,6 +10,7 @@ import type {
 	CloudSyncOverviewPayload,
 	CloudSyncStatus,
 	LiveWsEvent,
+	MeetingAttendance,
 	MeetingAttendee,
 	MeetingDetail,
 	MeetingLiveTranslateState,
@@ -77,12 +78,14 @@ export interface CreateScheduledMeetingInput {
 	description?: string
 	scheduledStartAt?: string
 	scheduledEndAt?: string
+	attendance?: MeetingAttendance
 	attendees?: MeetingAttendee[]
 	translationEnabled?: boolean
 }
 
 export interface UpdateMeetingDetailsPatch {
 	title?: string
+	scene?: MeetingScene
 	mode?: RecordingMode
 	seriesId?: string | null
 	tagIds?: string[]
@@ -90,6 +93,7 @@ export interface UpdateMeetingDetailsPatch {
 	description?: string
 	scheduledStartAt?: string | null
 	scheduledEndAt?: string | null
+	attendance?: MeetingAttendance
 	attendees?: MeetingAttendee[]
 	context?: {
 		content: string
@@ -1100,16 +1104,50 @@ export function useMeetingSessionViewModel() {
 		setState((prev) => reduceLiveWsEvent(prev, { type: 'tags_updated', tags: data.tags }))
 	}, [])
 
-	const createSeries = useCallback(async (name: string) => {
-		const res = await fetch('/api/series', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ name }),
+	const createSeries = useCallback(
+		async (input: string | { name: string; color?: TagColor; description?: string }) => {
+			const payload = typeof input === 'string' ? { name: input } : input
+			const res = await fetch('/api/series', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(payload),
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const data = (await res.json()) as { seriesItem: MeetingSeries; series: MeetingSeries[] }
+			setState((prev) => reduceLiveWsEvent(prev, { type: 'series_updated', series: data.series }))
+			return data.seriesItem
+		},
+		[],
+	)
+
+	const updateSeries = useCallback(
+		async (seriesId: string, patch: { name?: string; color?: TagColor; description?: string }) => {
+			const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}`, {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(patch),
+			})
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as {
+					message?: string
+					error?: string
+				}
+				throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+			}
+			const data = (await res.json()) as { seriesItem: MeetingSeries; series: MeetingSeries[] }
+			setState((prev) => reduceLiveWsEvent(prev, { type: 'series_updated', series: data.series }))
+			return data.seriesItem
+		},
+		[],
+	)
+
+	const deleteSeries = useCallback(async (seriesId: string) => {
+		const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}`, {
+			method: 'DELETE',
 		})
 		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { seriesItem: MeetingSeries; series: MeetingSeries[] }
+		const data = (await res.json()) as { series: MeetingSeries[] }
 		setState((prev) => reduceLiveWsEvent(prev, { type: 'series_updated', series: data.series }))
-		return data.seriesItem
 	}, [])
 
 	const updateMeetingTranslation = useCallback(
@@ -1251,6 +1289,7 @@ export function useMeetingSessionViewModel() {
 					description: input.description,
 					scheduledStartAt: input.scheduledStartAt || undefined,
 					scheduledEndAt: input.scheduledEndAt || undefined,
+					attendance: input.attendance,
 					attendees: input.attendees && input.attendees.length > 0 ? input.attendees : undefined,
 					...(input.translationEnabled !== undefined
 						? { translation: { enabled: input.translationEnabled } }
@@ -1893,6 +1932,8 @@ export function useMeetingSessionViewModel() {
 		reorderTags,
 		deleteTag,
 		createSeries,
+		updateSeries,
+		deleteSeries,
 		updateMeetingTranslation,
 		updateMeetingLiveTranslate,
 		flushMeetingLiveTranslate,

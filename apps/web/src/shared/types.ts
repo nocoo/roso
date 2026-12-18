@@ -58,11 +58,35 @@ export interface WorkspaceTag {
 	createdAt: string
 }
 
+export const SERIES_COLORS: readonly TagColor[] = [
+	'violet',
+	'blue',
+	'teal',
+	'rose',
+	'amber',
+	'success',
+	'info',
+	'warning',
+	'danger',
+	'slate',
+]
+
 export interface MeetingSeries {
 	id: string
 	name: string
+	color: TagColor
+	description: string
 	createdAt: string
+	updatedAt: string
 }
+
+export type MeetingAttendance = 'attending' | 'tentative' | 'declined'
+
+export const MEETING_ATTENDANCES: readonly MeetingAttendance[] = [
+	'attending',
+	'tentative',
+	'declined',
+]
 
 export type MeetingStatus = 'pre' | 'live' | 'paused' | 'completed'
 
@@ -299,7 +323,9 @@ export interface RosoProgressState {
 
 export interface MeetingAttendee {
 	name: string
-	role?: string
+	avatar?: string
+	title?: string
+	background?: string
 	email?: string
 }
 
@@ -339,6 +365,7 @@ export interface MeetingSummary {
 	parentTitle?: string
 	seriesId?: string
 	seriesName?: string
+	seriesColor?: TagColor
 	tagIds: string[]
 	agenda: string
 	description: string
@@ -352,6 +379,7 @@ export interface MeetingSummary {
 	sourceDeviceName?: string
 	scheduledStartAt?: string
 	scheduledEndAt?: string
+	attendance?: MeetingAttendance
 	externalKey?: string
 	attendees?: MeetingAttendee[]
 	metadata?: Record<string, unknown>

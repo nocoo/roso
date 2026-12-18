@@ -8,7 +8,14 @@ import {
 	MAX_MCP_RESOURCE_BYTES,
 	truncateUtf8WithNotice,
 } from '../shared/contextSections.ts'
-import { MEETING_SCENES, type MeetingScene } from '../shared/types.ts'
+import {
+	MEETING_ATTENDANCES,
+	MEETING_SCENES,
+	type MeetingAttendance,
+	type MeetingScene,
+	SERIES_COLORS,
+	type TagColor,
+} from '../shared/types.ts'
 import { serializeGlossaryMarkdown } from '../shared/workspaceMarkdown.ts'
 import type { McpDaemonClient } from './daemonClient.ts'
 
@@ -16,7 +23,8 @@ export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '202
 
 export const MCP_SERVER_INSTRUCTIONS = [
 	'Rosō local meeting substrate (Daemon-embedded Streamable HTTP MCP, loopback-only, zero secrets exposed).',
-	'Pre-meeting sync: call upsert_meeting with a stable externalKey (e.g. cal:<uid>), UTC ISO timestamps, and attendees (auto-injected into STT hotwords); use append_meeting_context with mode="upsert_section" and a stable sectionId to avoid duplicate blocks; use update_glossary(action="add") to seed acronyms.',
+	'Series CRUD: use list_series, create_series, update_series, and delete_series to manage color-coded meeting series (colors: violet, blue, teal, rose, amber, success, info, warning, danger, slate).',
+	'Pre-meeting sync & updates: call upsert_meeting (by externalKey) or update_meeting (by meetingId or externalKey) with UTC ISO timestamps, attendance ("attending" | "tentative" | "declined"), and structured attendees ({ name, avatar?, title?, background?, email? }); use append_meeting_context with mode="upsert_section" and a stable sectionId; use update_glossary(action="add") to seed acronyms.',
 	'Post-meeting archive & tasks: poll list_meetings(status="completed", updatedSince, cursor) and gate exports strictly on status==="completed" && !lifecycle.finalizing && lifecycle.notesReady; skip meetings already stamped in metadata; call get_meeting (omits full transcript by default), set_action_status, and patch_meeting_metadata (never store tokens/secrets in metadata).',
 	'Read resource roso://guide.md for the complete tool table, resource URIs, and troubleshooting guide.',
 ].join('\n')
@@ -76,9 +84,17 @@ export interface JsonRpcResponse {
 
 const AttendeeSchema = z.object({
 	name: z.string().trim().min(1).max(120),
-	role: z.string().max(256).optional(),
+	avatar: z.string().max(2048).optional(),
+	title: z.string().max(256).optional(),
+	background: z.string().max(1000).optional(),
 	email: z.string().max(256).optional(),
 })
+
+const AttendanceSchema = z.enum(
+	MEETING_ATTENDANCES as unknown as [MeetingAttendance, ...MeetingAttendance[]],
+)
+
+const SeriesColorSchema = z.enum(SERIES_COLORS as unknown as [TagColor, ...TagColor[]])
 
 const UpsertMeetingArgs = z.object({
 	externalKey: z.string().trim().min(1).max(256),
@@ -87,6 +103,8 @@ const UpsertMeetingArgs = z.object({
 	mode: z.enum(['dual', 'mic', 'remote']).optional(),
 	scheduledStartAt: z.string().max(64).optional(),
 	scheduledEndAt: z.string().max(64).optional(),
+	attendance: AttendanceSchema.optional(),
+	seriesId: z.string().max(120).nullable().optional(),
 	seriesName: z.string().trim().min(1).max(80).optional(),
 	tagIds: z.array(z.string().max(120)).optional(),
 	agenda: z.string().max(20_000).optional(),
@@ -103,6 +121,44 @@ const MeetingTargetSchema = z
 	.refine((v) => Boolean(v.meetingId || v.externalKey), {
 		message: 'Either meetingId or externalKey is required',
 	})
+
+const UpdateMeetingArgs = MeetingTargetSchema.and(
+	z.object({
+		title: z.string().trim().min(1).max(200).optional(),
+		scene: z.enum(MEETING_SCENES as unknown as [MeetingScene, ...MeetingScene[]]).optional(),
+		mode: z.enum(['dual', 'mic', 'remote']).optional(),
+		seriesId: z.string().max(120).nullable().optional(),
+		tagIds: z.array(z.string().max(120)).optional(),
+		agenda: z.string().max(20_000).optional(),
+		description: z.string().max(4000).optional(),
+		scheduledStartAt: z.string().max(64).nullable().optional(),
+		scheduledEndAt: z.string().max(64).nullable().optional(),
+		attendance: AttendanceSchema.optional(),
+		attendees: z.array(AttendeeSchema).optional(),
+		metadata: z.record(z.string(), z.unknown()).optional(),
+	}),
+)
+
+const CreateSeriesArgs = z.object({
+	name: z.string().trim().min(1).max(80),
+	color: SeriesColorSchema.optional(),
+	description: z.string().max(1000).optional(),
+})
+
+const UpdateSeriesArgs = z
+	.object({
+		seriesId: z.string().trim().min(1).max(120),
+		name: z.string().trim().min(1).max(80).optional(),
+		color: SeriesColorSchema.optional(),
+		description: z.string().max(1000).optional(),
+	})
+	.refine((v) => v.name !== undefined || v.color !== undefined || v.description !== undefined, {
+		message: 'At least one of name, color, or description is required',
+	})
+
+const DeleteSeriesArgs = z.object({
+	seriesId: z.string().trim().min(1).max(120),
+})
 
 const AppendMeetingContextArgs = MeetingTargetSchema.and(
 	z.object({
@@ -180,7 +236,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
 	{
 		name: 'upsert_meeting',
 		description:
-			'Idempotently create or update a pre-meeting schedule entry by externalKey. Locked meetings only shallow-merge metadata.',
+			'Idempotently create or update a pre-meeting schedule entry by externalKey (including attendance and structured attendees). Locked meetings still update attendance and shallow-merge metadata.',
 		inputSchema: {
 			type: 'object',
 			required: ['externalKey'],
@@ -191,12 +247,109 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
 				mode: { type: 'string', enum: ['dual', 'mic', 'remote'] },
 				scheduledStartAt: { type: 'string' },
 				scheduledEndAt: { type: 'string' },
+				attendance: { type: 'string', enum: ['attending', 'tentative', 'declined'] },
+				seriesId: { type: ['string', 'null'] },
 				seriesName: { type: 'string' },
 				tagIds: { type: 'array', items: { type: 'string' } },
 				agenda: { type: 'string' },
 				description: { type: 'string' },
-				attendees: { type: 'array', items: { type: 'object' } },
+				attendees: {
+					type: 'array',
+					items: {
+						type: 'object',
+						required: ['name'],
+						properties: {
+							name: { type: 'string' },
+							avatar: { type: 'string' },
+							title: { type: 'string' },
+							background: { type: 'string' },
+							email: { type: 'string' },
+						},
+					},
+				},
 				metadata: { type: 'object' },
+			},
+		},
+	},
+	{
+		name: 'update_meeting',
+		description:
+			'Modify an existing meeting by meetingId or externalKey (title, schedule, seriesId, attendance, structured attendees, agenda, description, scene, mode, tags, metadata).',
+		inputSchema: {
+			type: 'object',
+			properties: {
+				meetingId: { type: 'string' },
+				externalKey: { type: 'string' },
+				title: { type: 'string' },
+				scene: { type: 'string' },
+				mode: { type: 'string', enum: ['dual', 'mic', 'remote'] },
+				seriesId: { type: ['string', 'null'] },
+				tagIds: { type: 'array', items: { type: 'string' } },
+				scheduledStartAt: { type: ['string', 'null'] },
+				scheduledEndAt: { type: ['string', 'null'] },
+				attendance: { type: 'string', enum: ['attending', 'tentative', 'declined'] },
+				agenda: { type: 'string' },
+				description: { type: 'string' },
+				attendees: {
+					type: 'array',
+					items: {
+						type: 'object',
+						required: ['name'],
+						properties: {
+							name: { type: 'string' },
+							avatar: { type: 'string' },
+							title: { type: 'string' },
+							background: { type: 'string' },
+							email: { type: 'string' },
+						},
+					},
+				},
+				metadata: { type: 'object' },
+			},
+		},
+	},
+	{
+		name: 'list_series',
+		description: 'List all meeting series with their id, name, color, description, and timestamps.',
+		inputSchema: { type: 'object', properties: {} },
+	},
+	{
+		name: 'create_series',
+		description:
+			'Create a meeting series (idempotent on case-insensitive name) with optional color and description.',
+		inputSchema: {
+			type: 'object',
+			required: ['name'],
+			properties: {
+				name: { type: 'string' },
+				color: { type: 'string', enum: [...SERIES_COLORS] },
+				description: { type: 'string' },
+			},
+		},
+	},
+	{
+		name: 'update_series',
+		description: 'Update an existing meeting series name, color, or description by seriesId.',
+		inputSchema: {
+			type: 'object',
+			required: ['seriesId'],
+			properties: {
+				seriesId: { type: 'string' },
+				name: { type: 'string' },
+				color: { type: 'string', enum: [...SERIES_COLORS] },
+				description: { type: 'string' },
+			},
+		},
+	},
+	{
+		name: 'delete_series',
+		description:
+			'Delete a meeting series by seriesId (meetings remain intact with seriesId cleared).',
+		inputSchema: {
+			type: 'object',
+			required: ['seriesId'],
+			properties: {
+				seriesId: { type: 'string' },
 			},
 		},
 	},
@@ -533,6 +686,27 @@ export class RosoMcpServer {
 			case 'upsert_meeting': {
 				const args = parseOrThrow(UpsertMeetingArgs)
 				return this.client.request('PUT', '/api/meetings/upsert', args)
+			}
+			case 'update_meeting': {
+				const args = parseOrThrow(UpdateMeetingArgs)
+				const { meetingId: _mid, externalKey: _ek, ...patch } = args
+				return this.client.request('PATCH', `/api/meetings/${targetRef(args)}`, patch)
+			}
+			case 'list_series': {
+				return this.client.request('GET', '/api/series')
+			}
+			case 'create_series': {
+				const args = parseOrThrow(CreateSeriesArgs)
+				return this.client.request('POST', '/api/series', args)
+			}
+			case 'update_series': {
+				const args = parseOrThrow(UpdateSeriesArgs)
+				const { seriesId, ...patch } = args
+				return this.client.request('PATCH', `/api/series/${encodeURIComponent(seriesId)}`, patch)
+			}
+			case 'delete_series': {
+				const args = parseOrThrow(DeleteSeriesArgs)
+				return this.client.request('DELETE', `/api/series/${encodeURIComponent(args.seriesId)}`)
 			}
 			case 'append_meeting_context': {
 				const args = parseOrThrow(AppendMeetingContextArgs)

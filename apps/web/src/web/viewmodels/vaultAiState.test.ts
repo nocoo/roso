@@ -51,7 +51,14 @@ describe('vaultAiState pure viewmodel helpers', () => {
 			{ id: 't3', name: 'Ops', color: 'teal', sortOrder: 3, createdAt: '2026-12-01T00:00:00Z' },
 		]
 		const series: MeetingSeries[] = [
-			{ id: 's1', name: 'Weekly Arch', createdAt: '2026-12-01T00:00:00Z' },
+			{
+				id: 's1',
+				name: 'Weekly Arch',
+				color: 'blue',
+				description: '',
+				createdAt: '2026-12-01T00:00:00Z',
+				updatedAt: '2026-12-01T00:00:00Z',
+			},
 		]
 		const meetings = [
 			makeMeeting({

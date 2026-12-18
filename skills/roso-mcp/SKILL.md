@@ -1,6 +1,6 @@
 ---
 name: roso-mcp
-description: "Integrate external agents with Rosō Streamable HTTP MCP (/mcp) for pre-meeting sync, notes retrieval, and actions."
+description: "Integrate external agents with Rosō Streamable HTTP MCP (/mcp) for calendar sync, series CRUD, notes, and actions."
 ---
 
 # Rosō MCP Server & Open Platform Automation
@@ -30,20 +30,61 @@ On `initialize`, Rosō returns concise protocol `instructions` directly in the h
 Implemented in [apps/web/src/mcp/httpTransport.ts](../../apps/web/src/mcp/httpTransport.ts), [apps/web/src/mcp/daemonClient.ts](../../apps/web/src/mcp/daemonClient.ts), and [apps/web/src/mcp/server.ts](../../apps/web/src/mcp/server.ts):
 
 - **Strict loopback transport**: `POST /mcp` validates both `Host` and `Origin` headers to loopback hosts only (`127.0.0.1`, `localhost`, `[::1]`) to block DNS rebinding and cross-site browser requests; payloads are capped at `1 MiB`; internal loopback calls disable HTTP `3xx` redirects (`redirect: 'manual'`).
-- **Strict route allowlist**: Proxies only `/api/meetings*`, `/api/actions*`, `/api/search`, and `/api/glossary*`. Never exposes `/api/settings*`, `/api/sync*`, `/api/providers*`, live recording controls, or `~/.roso/app.sqlite` secrets.
+- **Strict route allowlist**: Proxies only `/api/meetings*`, `/api/series*`, `/api/actions*`, `/api/search`, and `/api/glossary*`. Never exposes `/api/settings*`, `/api/sync*`, `/api/providers*`, live recording controls, or `~/.roso/app.sqlite` secrets.
 - **No direct SQLite access**: External scripts must always go through `/mcp` or Daemon HTTP so single-writer queues, Markdown dual-writes, Trigram FTS5 indexes, and Cloud Sync dirty flags stay consistent.
 - **No secrets in `metadata`**: `metadata` is persisted in plain text in `meta.json` and Cloud Sync R2 bundles—never store tokens, signed URLs, or passwords there.
 
-## 10 MCP Tools
+## Canonical Data Contracts
+
+### Structured Attendee Object (`attendees[]`)
+
+Always pass structured fields instead of cramming metadata into a single string:
+
+```json
+{
+	"name": "Scott Wei",
+	"avatar": "https://example.com/avatars/scott.png",
+	"title": "Principal Group Engineering Manager",
+	"background": "Speaker · Suzhou Win in China; leads collaborative docs & human-AI UI",
+	"email": "scott@example.com"
+}
+```
+
+- `name` (required, `1..120` chars) — auto-seeded into live STT hotwords on recording start.
+- `avatar` (optional, `<= 2048` chars, `https://` / `http://` / `data:image/` URL).
+- `title` (optional, `<= 256` chars) — role or job title.
+- `background` (optional, `<= 1000` chars) — team, org, bio, or meeting-specific context.
+- `email` (optional, `<= 256` chars).
+
+### Attendance Intent (`attendance`)
+
+Whether the user plans to attend a meeting:
+
+- `"attending"` (default) — user plans to attend (solid series bar in Calendar view).
+- `"tentative"` — uncertain / optional (diagonal-striped series bar in Calendar view).
+- `"declined"` — user plans to skip (hollow dashed bar & dimmed card in Calendar view).
+
+Writable via `upsert_meeting` or `update_meeting` (works even after a meeting is locked/completed) and freely editable in the Rosō UI.
+
+### Series Palette (`color`)
+
+Valid series colors (rendered per-series on the Day/Week Calendar view): `violet`, `blue`, `teal`, `rose`, `amber`, `success`, `info`, `warning`, `danger`, `slate`. Omitting `color` on `create_series` automatically assigns the least-used distinct color.
+
+## 15 MCP Tools
 
 | Phase | Tool | Key Arguments | Idempotency & Guardrails |
 | --- | --- | --- | --- |
-| Pre | `upsert_meeting` | `externalKey`, `title?`, `scene?`, `mode?`, `scheduledStartAt?`, `scheduledEndAt?`, `seriesName?`, `tagIds?`, `agenda?`, `description?`, `attendees?`, `metadata?` | Idempotent on `externalKey`; returns `changed: false` when unchanged. Started/live/completed meetings only shallow-merge `metadata` and report `skippedFields`. |
+| Series | `list_series` | *(none)* | Lists all meeting series with `id`, `name`, `color`, `description`, `createdAt`, `updatedAt`. |
+| Series | `create_series` | `name`, `color?`, `description?` | Idempotent on case-insensitive `name`; auto-picks a distinct color when `color` is omitted. |
+| Series | `update_series` | `seriesId`, `name?`, `color?`, `description?` | Updates an existing series (`404` if missing, `409` on case-insensitive name collision). |
+| Series | `delete_series` | `seriesId` | Deletes a series; linked meetings remain intact with `seriesId` cleared (`NULL`). |
+| Pre | `upsert_meeting` | `externalKey`, `title?`, `scene?`, `mode?`, `scheduledStartAt?`, `scheduledEndAt?`, `attendance?`, `seriesId?`, `seriesName?`, `tagIds?`, `agenda?`, `description?`, `attendees?`, `metadata?` | Idempotent on `externalKey`; returns `changed: false` when unchanged. Locked/live/completed meetings still update `attendance` and shallow-merge `metadata` while reporting `skippedFields`. |
+| Pre / Shared | `update_meeting` | `meetingId` or `externalKey`, `title?`, `scene?`, `mode?`, `seriesId?`, `tagIds?`, `scheduledStartAt?`, `scheduledEndAt?`, `attendance?`, `agenda?`, `description?`, `attendees?`, `metadata?` | Modifies an existing meeting (supports clearing `seriesId` / schedule times with `null`). `title`, `seriesId`, `tagIds`, `attendance`, and `metadata` remain editable across statuses. |
 | Pre | `append_meeting_context` | `meetingId` or `externalKey`, `content`, `sectionId?`, `title?`, `mode?` (`upsert_section` \| `append` \| `replace`) | `upsert_section` requires `sectionId` (`^[a-z0-9][a-z0-9_-]{0,63}$`); writes only inside `<!-- roso:external-sections -->` tail (`<= 32 KiB`/write, `<= 128 KiB`/meeting) and indexes into FTS5. |
-| Pre | `list_upcoming_meetings` | `from?`, `to?`, `limit?` | Lists `pre` meetings sorted by `(scheduledStartAt ASC, id ASC)` matching the UI **Up Next** section. |
+| Pre | `list_upcoming_meetings` | `from?`, `to?`, `limit?` | Lists `pre` meetings sorted by `(scheduledStartAt ASC, id ASC)` for multi-day schedule queries. |
 | Shared | `update_glossary` | `action` (`get` \| `add`), `terms?` | `add` atomically deduplicates up to 100 terms (`<= 120` chars each) into `<Workspace>/glossary.md` without removing existing terms. |
-| Post | `list_meetings` | `status?`, `seriesId?`, `tagId?`, `updatedSince?`, `cursor?`, `limit?`, `offset?` | Includes `lifecycle` (`starting`, `finalizing`, `notesReady`, `editableForPreSync`). `updatedSince` returns stable `(updatedAt, id)` `nextCursor`. |
-| Post | `search_meetings` | `query`, `scope?` (`all` \| `meta` \| `content`), `limit?` | Backed by SQLite v8 Trigram FTS5 across titles, notes, workspace, transcripts, attendees, and external context sections. |
+| Post | `list_meetings` | `status?`, `seriesId?`, `tagId?`, `updatedSince?`, `cursor?`, `limit?`, `offset?` | Includes `lifecycle` (`starting`, `finalizing`, `notesReady`, `editableForPreSync`), `seriesColor`, and `attendance`. `updatedSince` returns stable `(updatedAt, id)` `nextCursor`. |
+| Post | `search_meetings` | `query`, `scope?` (`all` \| `meta` \| `content`), `limit?` | Backed by SQLite v9 Trigram FTS5 across titles, notes, workspace, transcripts, structured attendees (`name`/`title`/`background`), and external context sections. |
 | Post | `get_meeting` | `meetingId` or `externalKey`, `include?`, `transcriptOffset?`, `transcriptLimit?` | Default `include` omits full transcript to protect context budget; request `include: ["transcript"]` with pagination when needed. |
 | Post | `list_actions` | `status?` (`open` \| `done` \| `all`), `owner?`, `seriesId?`, `updatedSince?`, `limit?` | Deduplicates actions across `notes` (preferred) and `workspace` with `source` (`notes` \| `workspace` \| `both`). |
 | Post | `set_action_status` | `meetingId`, `actionId`, `done` | Queued via Orchestrator; returns `changed: false` when already equal, `404` if missing, `409` on notes/workspace text mismatch. |
@@ -64,9 +105,10 @@ All resources return `text/markdown` capped at `256 KiB` UTF-8:
 
 ### Pre-Meeting Sync (Calendar & Prep Bots)
 
-1. Call `upsert_meeting` with a deterministic `externalKey` (e.g. `cal:<uid>` or `cal:<seriesUid>:<occurrenceIso>`), UTC ISO timestamps, and `attendees` (names are automatically prioritized into live STT hotwords when recording starts).
-2. Call `append_meeting_context` with a stable `sectionId` (e.g. `prep-brief`) and `mode: "upsert_section"` so re-runs overwrite cleanly without duplicating blocks.
-3. Optionally call `update_glossary` (`action: "add"`) to seed domain acronyms before recording.
+1. Call `list_series` / `create_series` / `update_series` to keep recurring series cleanly named, described, and color-coded.
+2. Call `upsert_meeting` with a deterministic `externalKey` (e.g. `cal:<uid>` or `cal:<seriesUid>:<occurrenceIso>`), UTC ISO timestamps (multi-day supported), `attendance` (`attending` / `tentative` / `declined`), `seriesId` or `seriesName`, and structured `attendees` (`name`, `avatar?`, `title?`, `background?`, `email?`).
+3. Call `append_meeting_context` with a stable `sectionId` (e.g. `prep-brief`) and `mode: "upsert_section"` so re-runs overwrite cleanly without duplicating blocks.
+4. Optionally call `update_glossary` (`action: "add"`) to seed domain acronyms before recording.
 
 ### Post-Meeting Archive & Task Sync
 
@@ -80,7 +122,7 @@ All resources return `text/markdown` capped at `256 KiB` UTF-8:
 For shell scripts and cron jobs without an MCP client ([apps/web/src/cli/index.ts](../../apps/web/src/cli/index.ts)):
 
 ```sh
-pnpm run roso -- meetings upsert --external-key cal:101 --title "Weekly Sync" --start 2026-12-19T02:00:00Z --end 2026-12-19T03:00:00Z --series "Engineering" --attendees-json '[{"name":"Alice"}]' --agenda-file ./agenda.md
+pnpm run roso -- meetings upsert --external-key cal:101 --title "Weekly Sync" --start 2026-12-19T02:00:00Z --end 2026-12-19T03:00:00Z --series "Engineering" --attendees-json '[{"name":"Alice","title":"Staff Engineer","background":"Leads platform"}]' --agenda-file ./agenda.md
 pnpm run roso -- meetings attach <meetingId> --section prep-brief --title "Prep" --file ./brief.md
 pnpm run roso -- actions list --status open
 ```

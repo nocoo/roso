@@ -12,14 +12,17 @@ import {
 	MAX_MCP_RESOURCE_BYTES,
 	MAX_METADATA_BYTES,
 	mergeExternalContextSections,
+	normalizeAttendance,
 	normalizeAttendees,
 	normalizeExternalKey,
+	normalizeSeriesColor,
 	normalizeUtcIso,
 	OpenPlatformConflictError,
 	OpenPlatformNotFoundError,
 	OpenPlatformPayloadTooLargeError,
 	OpenPlatformValidationError,
 	parseExternalContextSections,
+	pickNextSeriesColor,
 	serializeExternalContextTail,
 	shallowMergeMetadata,
 	truncateUtf8WithNotice,
@@ -34,6 +37,7 @@ import type {
 	LocalSyncBlobItem,
 	LocalSyncInventory,
 	LocalSyncMeetingItem,
+	MeetingAttendance,
 	MeetingAttendee,
 	MeetingDetail,
 	MeetingScene,
@@ -70,7 +74,7 @@ import type {
 	WorkspaceTag,
 	WorkspaceUsageStats,
 } from '../shared/types.ts'
-import { TAG_COLORS } from '../shared/types.ts'
+import { MEETING_ATTENDANCES, SERIES_COLORS, TAG_COLORS } from '../shared/types.ts'
 import {
 	formatDefaultMeetingTitle,
 	normalizeMeetingDescription,
@@ -102,6 +106,18 @@ const DEFAULT_GLOSSARY = [
 	'ScreenCaptureKit',
 ]
 
+export interface CreateSeriesInput {
+	name: string
+	color?: TagColor
+	description?: string
+}
+
+export interface UpdateSeriesInput {
+	name?: string
+	color?: TagColor
+	description?: string
+}
+
 export interface CreateMeetingInput {
 	title?: string
 	scene?: MeetingScene
@@ -114,6 +130,7 @@ export interface CreateMeetingInput {
 	translation?: Partial<TranslationSettings>
 	scheduledStartAt?: string
 	scheduledEndAt?: string
+	attendance?: MeetingAttendance
 	externalKey?: string
 	attendees?: MeetingAttendee[]
 	metadata?: Record<string, unknown>
@@ -131,6 +148,7 @@ export interface UpsertMeetingInput {
 	description?: string
 	scheduledStartAt?: string
 	scheduledEndAt?: string
+	attendance?: MeetingAttendance
 	attendees?: MeetingAttendee[]
 	metadata?: Record<string, unknown>
 }
@@ -144,6 +162,7 @@ export interface UpsertMeetingResult {
 
 export interface OpenMeetingPatchInput {
 	title?: string
+	scene?: MeetingScene
 	description?: string
 	agenda?: string
 	mode?: RecordingMode
@@ -151,6 +170,7 @@ export interface OpenMeetingPatchInput {
 	tagIds?: string[]
 	scheduledStartAt?: string | null
 	scheduledEndAt?: string | null
+	attendance?: MeetingAttendance
 	attendees?: MeetingAttendee[]
 	metadata?: Record<string, unknown>
 	context?: ContextUpdateInput
@@ -362,11 +382,11 @@ function parseRosoProgress(raw: unknown): RosoProgressState | undefined {
 const MEETING_SUMMARY_SELECT_COLS = `
 	m.id, m.title, m.scene, m.status, m.mode, m.languages, m.dir_name,
 	m.parent_meeting_id, p.title AS parent_title,
-	m.series_id, s.name AS series_name,
+	m.series_id, s.name AS series_name, s.color AS series_color,
 	m.agenda, m.description, m.duration_sec, m.artifact_count,
 	m.snippet, m.overview, m.decisions_json, m.translation_json,
 	m.source_device_id, m.source_device_name,
-	m.scheduled_start_at, m.scheduled_end_at, m.external_key,
+	m.scheduled_start_at, m.scheduled_end_at, m.attendance, m.external_key,
 	m.attendees_json, m.metadata_json,
 	se.cloud_version AS sync_cloud_version, se.dirty AS sync_dirty, se.updated_at AS sync_updated_at,
 	m.created_at, m.updated_at
@@ -852,41 +872,147 @@ export class WorkspaceVault {
 		return map
 	}
 
-	listSeries(): MeetingSeries[] {
-		const rows = this.db
-			.prepare('SELECT id, name, created_at FROM meeting_series ORDER BY created_at DESC')
-			.all() as Array<Record<string, unknown>>
-		return rows.map((r) => ({
+	private mapSeriesRow(r: Record<string, unknown>): MeetingSeries {
+		const rawColor = typeof r.color === 'string' ? r.color : ''
+		const color: TagColor = (SERIES_COLORS as readonly string[]).includes(rawColor)
+			? (rawColor as TagColor)
+			: 'violet'
+		const createdAt = String(r.created_at)
+		const updatedAt = typeof r.updated_at === 'string' && r.updated_at ? r.updated_at : createdAt
+		return {
 			id: String(r.id),
 			name: String(r.name),
-			createdAt: String(r.created_at),
-		}))
+			color,
+			description: typeof r.description === 'string' ? r.description : '',
+			createdAt,
+			updatedAt,
+		}
 	}
 
-	createSeries(name: string): MeetingSeries {
-		const clean = name.trim().slice(0, 80)
-		if (!clean) throw new Error('Series name cannot be empty')
+	listSeries(): MeetingSeries[] {
+		const rows = this.db
+			.prepare(
+				'SELECT id, name, color, description, created_at, updated_at FROM meeting_series ORDER BY created_at DESC',
+			)
+			.all() as Array<Record<string, unknown>>
+		return rows.map((r) => this.mapSeriesRow(r))
+	}
+
+	getSeries(seriesId: string): MeetingSeries | null {
+		const row = this.db
+			.prepare(
+				'SELECT id, name, color, description, created_at, updated_at FROM meeting_series WHERE id = ?',
+			)
+			.get(seriesId) as Record<string, unknown> | undefined
+		return row ? this.mapSeriesRow(row) : null
+	}
+
+	createSeries(input: string | CreateSeriesInput): MeetingSeries {
+		const rawName = typeof input === 'string' ? input : input.name
+		const clean = rawName.trim().slice(0, 80)
+		if (!clean) {
+			throw new OpenPlatformValidationError('INVALID_SERIES_NAME', 'Series name cannot be empty')
+		}
 		const existing = this.db
-			.prepare('SELECT id, name, created_at FROM meeting_series WHERE name = ? COLLATE NOCASE')
+			.prepare(
+				'SELECT id, name, color, description, created_at, updated_at FROM meeting_series WHERE name = ? COLLATE NOCASE',
+			)
 			.get(clean) as Record<string, unknown> | undefined
 		if (existing) {
-			return {
-				id: String(existing.id),
-				name: String(existing.name),
-				createdAt: String(existing.created_at),
-			}
+			return this.mapSeriesRow(existing)
 		}
 
+		const requestedColor = typeof input === 'string' ? undefined : input.color
+		const color: TagColor =
+			requestedColor !== undefined
+				? normalizeSeriesColor(requestedColor)
+				: pickNextSeriesColor(this.listSeries().map((s) => s.color))
+		const description =
+			typeof input === 'string' ? '' : (input.description ?? '').trim().slice(0, 1000)
+		const nowIso = new Date().toISOString()
 		const series: MeetingSeries = {
 			id: `ser-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`,
 			name: clean,
-			createdAt: new Date().toISOString(),
+			color,
+			description,
+			createdAt: nowIso,
+			updatedAt: nowIso,
 		}
 		this.db
-			.prepare('INSERT INTO meeting_series (id, name, created_at) VALUES (?, ?, ?)')
-			.run(series.id, series.name, series.createdAt)
+			.prepare(
+				'INSERT INTO meeting_series (id, name, color, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+			)
+			.run(
+				series.id,
+				series.name,
+				series.color,
+				series.description,
+				series.createdAt,
+				series.updatedAt,
+			)
 		this.markSyncDirty('series', series.id, 'upsert')
 		return series
+	}
+
+	updateSeries(seriesId: string, patch: UpdateSeriesInput): MeetingSeries | null {
+		const existing = this.getSeries(seriesId)
+		if (!existing) return null
+
+		let nextName = existing.name
+		if (patch.name !== undefined) {
+			const clean = patch.name.trim().slice(0, 80)
+			if (!clean) {
+				throw new OpenPlatformValidationError('INVALID_SERIES_NAME', 'Series name cannot be empty')
+			}
+			const conflict = this.db
+				.prepare('SELECT id FROM meeting_series WHERE name = ? COLLATE NOCASE AND id != ?')
+				.get(clean, seriesId) as { id: string } | undefined
+			if (conflict) {
+				throw new OpenPlatformConflictError(
+					'SERIES_NAME_CONFLICT',
+					`Meeting series '${clean}' already exists`,
+				)
+			}
+			nextName = clean
+		}
+
+		const nextColor = patch.color !== undefined ? normalizeSeriesColor(patch.color) : existing.color
+		const nextDescription =
+			patch.description !== undefined
+				? patch.description.trim().slice(0, 1000)
+				: existing.description
+
+		if (
+			nextName === existing.name &&
+			nextColor === existing.color &&
+			nextDescription === existing.description
+		) {
+			return existing
+		}
+
+		const updatedAt = new Date().toISOString()
+		this.db
+			.prepare(
+				'UPDATE meeting_series SET name = ?, color = ?, description = ?, updated_at = ? WHERE id = ?',
+			)
+			.run(nextName, nextColor, nextDescription, updatedAt, seriesId)
+		this.markSyncDirty('series', seriesId, 'upsert')
+		return {
+			...existing,
+			name: nextName,
+			color: nextColor,
+			description: nextDescription,
+			updatedAt,
+		}
+	}
+
+	deleteSeries(seriesId: string): boolean {
+		const res = this.db.prepare('DELETE FROM meeting_series WHERE id = ?').run(seriesId)
+		const deleted = Number(res.changes) > 0
+		if (deleted) {
+			this.markSyncDirty('series', seriesId, 'delete', true)
+		}
+		return deleted
 	}
 
 	private queryMeetingsFtsIds(trigramQuery: string): string[] {
@@ -960,6 +1086,8 @@ export class WorkspaceVault {
 			)
 		}
 		const attendees = input.attendees !== undefined ? normalizeAttendees(input.attendees) : []
+		const attendance: MeetingAttendance =
+			input.attendance !== undefined ? normalizeAttendance(input.attendance) : 'attending'
 		const metadata =
 			input.metadata !== undefined
 				? shallowMergeMetadata(undefined, input.metadata, MAX_METADATA_BYTES).merged
@@ -971,9 +1099,9 @@ export class WorkspaceVault {
 					.get(input.parentMeetingId) as { id: string; title: string } | undefined)
 			: undefined
 		const seriesRow = input.seriesId
-			? (this.db.prepare('SELECT id, name FROM meeting_series WHERE id = ?').get(input.seriesId) as
-					| { id: string; name: string }
-					| undefined)
+			? (this.db
+					.prepare('SELECT id, name, color FROM meeting_series WHERE id = ?')
+					.get(input.seriesId) as { id: string; name: string; color: string } | undefined)
 			: undefined
 		const tagIds = this.normalizeTagIds(input.tagIds)
 		const tagNameMap = new Map(this.listTags().map((t) => [t.id, t.name]))
@@ -1030,6 +1158,9 @@ export class WorkspaceVault {
 			parentTitle: parentRow?.title,
 			seriesId: seriesRow?.id,
 			seriesName: seriesRow?.name,
+			...(seriesRow?.color && (SERIES_COLORS as readonly string[]).includes(seriesRow.color)
+				? { seriesColor: seriesRow.color as TagColor }
+				: {}),
 			tagIds,
 			agenda,
 			description,
@@ -1043,6 +1174,7 @@ export class WorkspaceVault {
 			...(this.localDevice.name ? { sourceDeviceName: this.localDevice.name } : {}),
 			...(scheduledStartAt ? { scheduledStartAt } : {}),
 			...(scheduledEndAt ? { scheduledEndAt } : {}),
+			attendance,
 			...(externalKey ? { externalKey } : {}),
 			...(attendees.length > 0 ? { attendees } : {}),
 			...(Object.keys(metadata).length > 0 ? { metadata } : {}),
@@ -1064,9 +1196,9 @@ export class WorkspaceVault {
 						id, title, scene, status, mode, languages, dir_name, parent_meeting_id,
 						series_id, agenda, description, duration_sec, turn_count, artifact_count,
 						snippet, overview, decisions_json, translation_json, source_device_id, source_device_name,
-						scheduled_start_at, scheduled_end_at, external_key, attendees_json, metadata_json,
+						scheduled_start_at, scheduled_end_at, attendance, external_key, attendees_json, metadata_json,
 						created_at, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				)
 				.run(
 					id,
@@ -1091,6 +1223,7 @@ export class WorkspaceVault {
 					this.localDevice.name,
 					scheduledStartAt ?? null,
 					scheduledEndAt ?? null,
+					attendance,
 					externalKey ?? null,
 					JSON.stringify(attendees),
 					JSON.stringify(metadata),
@@ -1126,6 +1259,20 @@ export class WorkspaceVault {
 		const parentTitle = typeof row.parent_title === 'string' ? row.parent_title : undefined
 		const seriesId = typeof row.series_id === 'string' ? row.series_id : undefined
 		const seriesName = typeof row.series_name === 'string' ? row.series_name : undefined
+		const rawSeriesColor = typeof row.series_color === 'string' ? row.series_color : undefined
+		const seriesColor: TagColor | undefined =
+			seriesId &&
+			seriesName &&
+			rawSeriesColor &&
+			(SERIES_COLORS as readonly string[]).includes(rawSeriesColor)
+				? (rawSeriesColor as TagColor)
+				: undefined
+		const rawAttendance = typeof row.attendance === 'string' ? row.attendance : ''
+		const attendance: MeetingAttendance = (MEETING_ATTENDANCES as readonly string[]).includes(
+			rawAttendance,
+		)
+			? (rawAttendance as MeetingAttendance)
+			: 'attending'
 		const status = String(row.status) as MeetingStatus
 		const cloudVersion = Number(row.sync_cloud_version ?? 0)
 		const dirty =
@@ -1185,6 +1332,7 @@ export class WorkspaceVault {
 			parentTitle,
 			seriesId: seriesId && seriesName ? seriesId : undefined,
 			seriesName,
+			...(seriesColor ? { seriesColor } : {}),
 			tagIds,
 			agenda: String(row.agenda),
 			description: typeof row.description === 'string' ? row.description : '',
@@ -1198,6 +1346,7 @@ export class WorkspaceVault {
 			...(sourceDeviceName ? { sourceDeviceName } : {}),
 			...(scheduledStartAt ? { scheduledStartAt } : {}),
 			...(scheduledEndAt ? { scheduledEndAt } : {}),
+			attendance,
 			...(externalKey ? { externalKey } : {}),
 			...(attendees.length > 0 ? { attendees } : {}),
 			...(Object.keys(metadata).length > 0 ? { metadata } : {}),
@@ -1541,7 +1690,9 @@ export class WorkspaceVault {
 				} else if (attendeesRaw.toLowerCase().includes(lower)) {
 					const parsedAttendees = JSON.parse(attendeesRaw || '[]') as MeetingAttendee[]
 					const matchedAtt = parsedAttendees.find((a) =>
-						`${a.name} ${a.role ?? ''} ${a.email ?? ''}`.toLowerCase().includes(lower),
+						`${a.name} ${a.title ?? ''} ${a.background ?? ''} ${a.email ?? ''}`
+							.toLowerCase()
+							.includes(lower),
 					)
 					if (matchedAtt) {
 						record(
@@ -1549,7 +1700,9 @@ export class WorkspaceVault {
 							'meta',
 							50,
 							extractSearchExcerpt(
-								[matchedAtt.name, matchedAtt.role, matchedAtt.email].filter(Boolean).join(' '),
+								[matchedAtt.name, matchedAtt.title, matchedAtt.background, matchedAtt.email]
+									.filter(Boolean)
+									.join(' '),
 								q,
 							),
 							56,
@@ -2291,6 +2444,7 @@ export class WorkspaceVault {
 				description: input.description,
 				scheduledStartAt: input.scheduledStartAt,
 				scheduledEndAt: input.scheduledEndAt,
+				attendance: input.attendance,
 				externalKey,
 				attendees: input.attendees,
 				metadata: input.metadata,
@@ -2317,18 +2471,26 @@ export class WorkspaceVault {
 			recordSkipped(input.tagIds !== undefined, 'tagIds')
 			recordSkipped(input.attendees !== undefined, 'attendees')
 
-			if (input.metadata === undefined) {
-				return { created: false, changed: false, skippedFields, meeting: existing }
-			}
-			const metaMerge = shallowMergeMetadata(existing.metadata, input.metadata, MAX_METADATA_BYTES)
-			if (!metaMerge.changed) {
+			const nextAttendance =
+				input.attendance !== undefined
+					? normalizeAttendance(input.attendance)
+					: (existing.attendance ?? 'attending')
+			const attendanceChanged = nextAttendance !== (existing.attendance ?? 'attending')
+			const metaMerge =
+				input.metadata !== undefined
+					? shallowMergeMetadata(existing.metadata, input.metadata, MAX_METADATA_BYTES)
+					: { merged: existing.metadata ?? {}, changed: false }
+
+			if (!metaMerge.changed && !attendanceChanged) {
 				return { created: false, changed: false, skippedFields, meeting: existing }
 			}
 			const updatedAt = new Date().toISOString()
 			this.transaction(() => {
 				this.db
-					.prepare('UPDATE meetings SET metadata_json = ?, updated_at = ? WHERE id = ?')
-					.run(JSON.stringify(metaMerge.merged), updatedAt, existing.id)
+					.prepare(
+						'UPDATE meetings SET attendance = ?, metadata_json = ?, updated_at = ? WHERE id = ?',
+					)
+					.run(nextAttendance, JSON.stringify(metaMerge.merged), updatedAt, existing.id)
 				this.markSyncDirty('meeting', existing.id, 'upsert')
 			})
 			const updated = this.getMeetingSummary(existing.id) as MeetingSummary
@@ -2362,6 +2524,10 @@ export class WorkspaceVault {
 			input.attendees !== undefined
 				? normalizeAttendees(input.attendees)
 				: (existing.attendees ?? [])
+		const nextAttendance: MeetingAttendance =
+			input.attendance !== undefined
+				? normalizeAttendance(input.attendance)
+				: (existing.attendance ?? 'attending')
 		const metaMerge = shallowMergeMetadata(existing.metadata, input.metadata, MAX_METADATA_BYTES)
 
 		let nextSeriesId: string | null = existing.seriesId ?? null
@@ -2429,6 +2595,7 @@ export class WorkspaceVault {
 			nextDescription !== existing.description ||
 			(range.scheduledStartAt ?? undefined) !== existing.scheduledStartAt ||
 			(range.scheduledEndAt ?? undefined) !== existing.scheduledEndAt ||
+			nextAttendance !== (existing.attendance ?? 'attending') ||
 			nextSeriesId !== (existing.seriesId ?? null) ||
 			tagsChanged ||
 			attendeesChanged ||
@@ -2450,8 +2617,8 @@ export class WorkspaceVault {
 				.prepare(
 					`UPDATE meetings
 					 SET title = ?, scene = ?, mode = ?, series_id = ?, agenda = ?, description = ?,
-					     snippet = ?, scheduled_start_at = ?, scheduled_end_at = ?, attendees_json = ?,
-					     metadata_json = ?, updated_at = ?
+					     snippet = ?, scheduled_start_at = ?, scheduled_end_at = ?, attendance = ?,
+					     attendees_json = ?, metadata_json = ?, updated_at = ?
 					 WHERE id = ?`,
 				)
 				.run(
@@ -2464,6 +2631,7 @@ export class WorkspaceVault {
 					nextSnippet,
 					range.scheduledStartAt ?? null,
 					range.scheduledEndAt ?? null,
+					nextAttendance,
 					JSON.stringify(nextAttendees),
 					JSON.stringify(metaMerge.merged),
 					updatedAt,
@@ -2528,6 +2696,7 @@ export class WorkspaceVault {
 			patch.tagIds !== undefined ? this.normalizeTagIds(patch.tagIds) : existing.tagIds
 		const metaMerge = shallowMergeMetadata(existing.metadata, patch.metadata, MAX_METADATA_BYTES)
 
+		let nextScene = existing.scene
 		let nextAgenda = existing.agenda
 		let nextDescription = existing.description
 		let nextMode = existing.mode
@@ -2535,8 +2704,13 @@ export class WorkspaceVault {
 		let nextScheduledEnd = existing.scheduledEndAt
 		let nextAttendees = existing.attendees ?? []
 		let attendeesChanged = false
+		const nextAttendance: MeetingAttendance =
+			patch.attendance !== undefined
+				? normalizeAttendance(patch.attendance)
+				: (existing.attendance ?? 'attending')
 
 		if (editable) {
+			if (patch.scene !== undefined) nextScene = patch.scene
 			if (patch.agenda !== undefined) nextAgenda = patch.agenda.trim()
 			if (patch.description !== undefined) {
 				nextDescription = normalizeMeetingDescription(patch.description)
@@ -2564,6 +2738,7 @@ export class WorkspaceVault {
 				attendeesChanged = !canonicalJsonEqual(existing.attendees ?? [], nextAttendees)
 			}
 		} else {
+			if (patch.scene !== undefined) skippedFields.push('scene')
 			if (patch.agenda !== undefined) skippedFields.push('agenda')
 			if (patch.description !== undefined) skippedFields.push('description')
 			if (patch.mode !== undefined) skippedFields.push('mode')
@@ -2595,6 +2770,7 @@ export class WorkspaceVault {
 			patch.tagIds !== undefined && !canonicalJsonEqual(existing.tagIds, nextTagIds)
 		const dbChanged =
 			nextTitle !== existing.title ||
+			nextScene !== existing.scene ||
 			nextSeriesId !== (existing.seriesId ?? null) ||
 			tagsChanged ||
 			nextMode !== existing.mode ||
@@ -2602,6 +2778,7 @@ export class WorkspaceVault {
 			nextDescription !== existing.description ||
 			nextScheduledStart !== existing.scheduledStartAt ||
 			nextScheduledEnd !== existing.scheduledEndAt ||
+			nextAttendance !== (existing.attendance ?? 'attending') ||
 			attendeesChanged ||
 			metaMerge.changed
 		const anyChanged = dbChanged || Boolean(contextUpdate?.changed)
@@ -2627,13 +2804,14 @@ export class WorkspaceVault {
 			this.db
 				.prepare(
 					`UPDATE meetings
-					 SET title = ?, mode = ?, description = ?, agenda = ?, series_id = ?, snippet = ?,
-					     scheduled_start_at = ?, scheduled_end_at = ?, attendees_json = ?,
+					 SET title = ?, scene = ?, mode = ?, description = ?, agenda = ?, series_id = ?, snippet = ?,
+					     scheduled_start_at = ?, scheduled_end_at = ?, attendance = ?, attendees_json = ?,
 					     metadata_json = ?, updated_at = ?
 					 WHERE id = ?`,
 				)
 				.run(
 					nextTitle,
+					nextScene,
 					nextMode,
 					nextDescription,
 					nextAgenda,
@@ -2641,6 +2819,7 @@ export class WorkspaceVault {
 					nextSnippet,
 					nextScheduledStart ?? null,
 					nextScheduledEnd ?? null,
+					nextAttendance,
 					JSON.stringify(nextAttendees),
 					JSON.stringify(metaMerge.merged),
 					updatedAt,
@@ -3797,7 +3976,13 @@ export class WorkspaceVault {
 	remapSeriesId(
 		oldId: string,
 		canonicalId: string,
-		canonicalRecord: { name: string; createdAt: string },
+		canonicalRecord: {
+			name: string
+			color?: TagColor
+			description?: string
+			createdAt: string
+			updatedAt?: string
+		},
 		cloudVersion: number,
 	): void {
 		if (oldId === canonicalId) {
@@ -3805,16 +3990,35 @@ export class WorkspaceVault {
 			return
 		}
 		this.transaction(() => {
+			const existingLocal = this.getSeries(oldId) ?? this.getSeries(canonicalId)
+			const safeColor: TagColor =
+				canonicalRecord.color &&
+				(SERIES_COLORS as readonly string[]).includes(canonicalRecord.color)
+					? canonicalRecord.color
+					: (existingLocal?.color ?? pickNextSeriesColor(this.listSeries().map((s) => s.color)))
+			const safeDesc = canonicalRecord.description ?? existingLocal?.description ?? ''
+			const safeUpdatedAt = canonicalRecord.updatedAt || canonicalRecord.createdAt
 			this.db
 				.prepare('DELETE FROM meeting_series WHERE id != ? AND name = ? COLLATE NOCASE')
 				.run(canonicalId, canonicalRecord.name)
 			this.db
 				.prepare(
-					`INSERT INTO meeting_series (id, name, created_at)
-					 VALUES (?, ?, ?)
-					 ON CONFLICT(id) DO UPDATE SET name = excluded.name`,
+					`INSERT INTO meeting_series (id, name, color, description, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?)
+					 ON CONFLICT(id) DO UPDATE SET
+						name = excluded.name,
+						color = excluded.color,
+						description = excluded.description,
+						updated_at = excluded.updated_at`,
 				)
-				.run(canonicalId, canonicalRecord.name, canonicalRecord.createdAt)
+				.run(
+					canonicalId,
+					canonicalRecord.name,
+					safeColor,
+					safeDesc,
+					canonicalRecord.createdAt,
+					safeUpdatedAt,
+				)
 			this.db
 				.prepare('UPDATE meetings SET series_id = ? WHERE series_id = ?')
 				.run(canonicalId, oldId)
@@ -3862,7 +4066,17 @@ export class WorkspaceVault {
 		})
 	}
 
-	applyRemoteSeries(series: MeetingSeries, cloudVersion: number): void {
+	applyRemoteSeries(
+		series: {
+			id: string
+			name: string
+			color?: TagColor
+			description?: string
+			createdAt: string
+			updatedAt?: string
+		},
+		cloudVersion: number,
+	): void {
 		this.transaction(() => {
 			const conflict = this.db
 				.prepare('SELECT id FROM meeting_series WHERE name = ? COLLATE NOCASE AND id != ?')
@@ -3871,18 +4085,36 @@ export class WorkspaceVault {
 				this.remapSeriesId(
 					conflict.id,
 					series.id,
-					{ name: series.name, createdAt: series.createdAt },
+					{
+						name: series.name,
+						color: series.color,
+						description: series.description,
+						createdAt: series.createdAt,
+						updatedAt: series.updatedAt,
+					},
 					cloudVersion,
 				)
 				return
 			}
+			const existing = this.getSeries(series.id)
+			const safeColor: TagColor =
+				series.color && (SERIES_COLORS as readonly string[]).includes(series.color)
+					? series.color
+					: (existing?.color ?? pickNextSeriesColor(this.listSeries().map((s) => s.color)))
+			const safeDesc =
+				series.description !== undefined ? series.description : (existing?.description ?? '')
+			const safeUpdatedAt = series.updatedAt || series.createdAt
 			this.db
 				.prepare(
-					`INSERT INTO meeting_series (id, name, created_at)
-					 VALUES (?, ?, ?)
-					 ON CONFLICT(id) DO UPDATE SET name = excluded.name`,
+					`INSERT INTO meeting_series (id, name, color, description, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?)
+					 ON CONFLICT(id) DO UPDATE SET
+						name = excluded.name,
+						color = excluded.color,
+						description = excluded.description,
+						updated_at = excluded.updated_at`,
 				)
-				.run(series.id, series.name, series.createdAt)
+				.run(series.id, series.name, safeColor, safeDesc, series.createdAt, safeUpdatedAt)
 			this.markSyncEntitySynced('series', series.id, cloudVersion)
 		})
 	}
@@ -3974,6 +4206,8 @@ export class WorkspaceVault {
 		let effectiveExternalKey =
 			m.externalKey !== undefined ? normalizeExternalKey(m.externalKey) : undefined
 		const normalizedAttendees = m.attendees !== undefined ? normalizeAttendees(m.attendees) : []
+		const normalizedAttendance: MeetingAttendance =
+			m.attendance !== undefined ? normalizeAttendance(m.attendance) : 'attending'
 		let effectiveMetadata =
 			m.metadata !== undefined
 				? shallowMergeMetadata(undefined, m.metadata, MAX_METADATA_BYTES).merged
@@ -4108,9 +4342,9 @@ export class WorkspaceVault {
 						id, title, scene, status, mode, languages, dir_name, parent_meeting_id,
 						series_id, agenda, description, duration_sec, turn_count, artifact_count,
 						snippet, overview, decisions_json, translation_json, source_device_id, source_device_name,
-						scheduled_start_at, scheduled_end_at, external_key, attendees_json, metadata_json,
+						scheduled_start_at, scheduled_end_at, attendance, external_key, attendees_json, metadata_json,
 						created_at, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 					ON CONFLICT(id) DO UPDATE SET
 						title = excluded.title,
 						scene = excluded.scene,
@@ -4132,6 +4366,7 @@ export class WorkspaceVault {
 						source_device_name = CASE WHEN excluded.source_device_name != '' THEN excluded.source_device_name ELSE meetings.source_device_name END,
 						scheduled_start_at = excluded.scheduled_start_at,
 						scheduled_end_at = excluded.scheduled_end_at,
+						attendance = excluded.attendance,
 						external_key = excluded.external_key,
 						attendees_json = excluded.attendees_json,
 						metadata_json = excluded.metadata_json,
@@ -4160,6 +4395,7 @@ export class WorkspaceVault {
 					m.sourceDeviceName ?? '',
 					range.scheduledStartAt ?? null,
 					range.scheduledEndAt ?? null,
+					normalizedAttendance,
 					effectiveExternalKey ?? null,
 					JSON.stringify(normalizedAttendees),
 					JSON.stringify(effectiveMetadata),

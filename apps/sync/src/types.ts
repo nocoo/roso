@@ -177,7 +177,10 @@ export type SyncPushMutation =
 			baseVersion?: number
 			record?: {
 				name: string
+				color?: string
+				description?: string
 				createdAt: string
+				updatedAt?: string
 			}
 	  }
 	| {

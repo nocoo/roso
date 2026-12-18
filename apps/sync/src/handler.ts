@@ -818,15 +818,23 @@ export async function handleSyncRequest(
 					continue
 				}
 				const cleanName = rec.name.trim().slice(0, 80)
+				const cleanColor =
+					typeof rec.color === 'string' && rec.color.trim()
+						? rec.color.trim().slice(0, 24)
+						: 'violet'
+				const cleanDesc =
+					typeof rec.description === 'string' ? rec.description.trim().slice(0, 1000) : ''
 				const nameLower = cleanName.toLowerCase()
 				const byName = await env.DB.prepare(
-					`SELECT id, name, version, created_at, updated_at
+					`SELECT id, name, color, description, version, created_at, updated_at
 					 FROM meeting_series WHERE user_id = ? AND name_lower = ? AND deleted_at IS NULL`,
 				)
 					.bind(userId, nameLower)
 					.first<{
 						id: string
 						name: string
+						color: string
+						description: string
 						version: number
 						created_at: string
 						updated_at: string
@@ -842,6 +850,8 @@ export async function handleSyncRequest(
 						record: {
 							id: byName.id,
 							name: byName.name,
+							color: byName.color || 'violet',
+							description: byName.description || '',
 							createdAt: byName.created_at,
 							updatedAt: byName.updated_at,
 						},
@@ -857,19 +867,38 @@ export async function handleSyncRequest(
 				const nextVer = existing ? Number(existing.version) + 1 : 1
 				const createdAt = rec.createdAt || nowIso
 				await env.DB.prepare(
-					`INSERT INTO meeting_series (user_id, id, name, name_lower, version, created_at, updated_at, deleted_at)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+					`INSERT INTO meeting_series (user_id, id, name, name_lower, color, description, version, created_at, updated_at, deleted_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
 					 ON CONFLICT(user_id, id) DO UPDATE SET
 						name = excluded.name,
 						name_lower = excluded.name_lower,
+						color = excluded.color,
+						description = excluded.description,
 						version = excluded.version,
 						updated_at = excluded.updated_at,
 						deleted_at = NULL`,
 				)
-					.bind(userId, m.entityId, cleanName, nameLower, nextVer, createdAt, nowIso)
+					.bind(
+						userId,
+						m.entityId,
+						cleanName,
+						nameLower,
+						cleanColor,
+						cleanDesc,
+						nextVer,
+						createdAt,
+						nowIso,
+					)
 					.run()
 
-				const payload = { id: m.entityId, name: cleanName, createdAt, updatedAt: nowIso }
+				const payload = {
+					id: m.entityId,
+					name: cleanName,
+					color: cleanColor,
+					description: cleanDesc,
+					createdAt,
+					updatedAt: nowIso,
+				}
 				const seq = await appendSyncEvent(env, {
 					userId,
 					entityType: 'series',

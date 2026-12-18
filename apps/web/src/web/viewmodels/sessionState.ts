@@ -161,7 +161,9 @@ export function filterMeetingsForView(
 		if (options?.syncFilter === 'synced' && m.syncStatus !== 'synced') return false
 		if (options?.syncFilter === 'unsynced' && m.syncStatus === 'synced') return false
 		if (!q) return true
-		const attendeeNames = (m.attendees ?? []).map((a) => `${a.name} ${a.role ?? ''}`).join(' ')
+		const attendeeNames = (m.attendees ?? [])
+			.map((a) => `${a.name} ${a.title ?? ''} ${a.background ?? ''}`)
+			.join(' ')
 		const hay =
 			`${m.title} ${m.scene} ${m.description} ${m.agenda} ${attendeeNames} ${m.seriesName ?? ''} ${m.sourceDeviceName ?? ''} ${m.snippet} ${m.overview} ${m.decisions.join(' ')}`.toLowerCase()
 		return hay.includes(q)
@@ -523,9 +525,30 @@ export function reduceLiveWsEvent(
 			}
 		}
 		case 'series_updated': {
+			const seriesById = new Map(event.series.map((s) => [s.id, s]))
+			const syncSeries = <T extends MeetingSummary>(m: T): T => {
+				if (!m.seriesId) return m
+				const matched = seriesById.get(m.seriesId)
+				if (!matched) {
+					return {
+						...m,
+						seriesId: undefined,
+						seriesName: undefined,
+						seriesColor: undefined,
+					}
+				}
+				if (m.seriesName === matched.name && m.seriesColor === matched.color) return m
+				return {
+					...m,
+					seriesName: matched.name,
+					seriesColor: matched.color,
+				}
+			}
 			return {
 				...state,
 				series: event.series,
+				meetings: state.meetings.map(syncSeries),
+				activeDetail: state.activeDetail ? syncSeries(state.activeDetail) : null,
 			}
 		}
 		case 'notes_updated': {

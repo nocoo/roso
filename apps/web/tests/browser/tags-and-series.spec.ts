@@ -10,13 +10,19 @@ test.describe('Tags management and cross-view tag filtering', () => {
 
 		// Create first tag
 		await page.getByLabel('新标签名称').fill('架构评审')
-		await page.getByRole('radio', { name: '晴空蓝' }).click()
+		await page
+			.getByRole('radiogroup', { name: '选择标签颜色' })
+			.getByRole('radio', { name: '晴空蓝' })
+			.click()
 		await page.getByRole('button', { name: '添加标签' }).click()
 		await expect(page.getByText('已创建标签「架构评审」')).toBeVisible()
 
 		// Create second tag
 		await page.getByLabel('新标签名称').fill('客户访谈')
-		await page.getByRole('radio', { name: '柠檬黄' }).click()
+		await page
+			.getByRole('radiogroup', { name: '选择标签颜色' })
+			.getByRole('radio', { name: '柠檬黄' })
+			.click()
 		await page.getByRole('button', { name: '添加标签' }).click()
 		await expect(page.getByText('已创建标签「客户访谈」')).toBeVisible()
 
@@ -47,11 +53,29 @@ test.describe('Tags management and cross-view tag filtering', () => {
 		await expect(page.getByText('已删除标签「架构评审」')).toBeVisible()
 		await expect(page.locator('ul.divide-y > li')).toHaveCount(1)
 
-		// Create a meeting series in the unified Tags & Series view
+		// Create, edit color/name, and delete a meeting series in the unified Tags & Series view
 		await page.getByLabel('新会议系列名称').fill('双周技术评审')
+		await page.getByLabel('新会议系列说明').fill('架构与关键决策双周会')
+		await page
+			.getByRole('radiogroup', { name: '新会议系列配色' })
+			.getByRole('radio', { name: '青瓷绿' })
+			.click()
 		await page.getByRole('button', { name: '新建系列' }).click()
 		await expect(page.getByText('已创建系列「双周技术评审」')).toBeVisible()
-		await expect(page.getByText('双周技术评审').first()).toBeVisible()
+		await expect(page.getByTestId('series-list-item')).toHaveCount(1)
+
+		await page.getByRole('button', { name: '编辑系列 双周技术评审' }).click()
+		await page.getByLabel('编辑系列名称').fill('架构双周评审')
+		await page
+			.getByRole('radiogroup', { name: '编辑系列配色' })
+			.getByRole('radio', { name: '草莓粉' })
+			.click()
+		await page.getByRole('button', { name: '保存' }).click()
+		await expect(page.getByText('已更新系列「架构双周评审」')).toBeVisible()
+
+		await page.getByRole('button', { name: '删除系列 架构双周评审' }).click()
+		await expect(page.getByText('已删除系列「架构双周评审」')).toBeVisible()
+		await expect(page.getByTestId('series-list-item')).toHaveCount(0)
 	})
 
 	test('filters Meetings library when clicking tag usage count in Tags view', async ({
