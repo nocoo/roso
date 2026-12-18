@@ -1,17 +1,20 @@
 import { formatPreMeetingBriefForAi } from '../shared/meetingBrief.ts'
 import { matchPersonInDirectory, normalizePersonLookupKey } from '../shared/peopleMatch.ts'
-import type {
-	MeetingSummary,
-	PostMeetingNotes,
-	ReasoningEffort,
-	StatsRange,
-	UiLocale,
-	VaultAiCitation,
-	VaultAiMessage,
-	VaultAiMode,
-	VaultAiScope,
-	VaultAiToolTrace,
-	WorkspaceDocument,
+import {
+	type MeetingSummary,
+	type PostMeetingNotes,
+	type ReasoningEffort,
+	SERIES_COLORS,
+	type StatsRange,
+	TAG_COLORS,
+	type TagColor,
+	type UiLocale,
+	type VaultAiCitation,
+	type VaultAiMessage,
+	type VaultAiMode,
+	type VaultAiScope,
+	type VaultAiToolTrace,
+	type WorkspaceDocument,
 } from '../shared/types.ts'
 import type { LlmProvider, LlmToolCall, LlmToolDefinition } from './providers.ts'
 import type { LlmTokenUsage } from './usageStats.ts'
@@ -61,7 +64,11 @@ export const VAULT_AI_TOOLS: readonly LlmToolDefinition[] = [
 				},
 				series: {
 					type: 'string',
-					description: 'Optional meeting series name substring filter (e.g. "SOX", "1:1").',
+					description: 'Optional meeting series name substring filter (e.g. "EM Weekly", "1:1").',
+				},
+				tag: {
+					type: 'string',
+					description: 'Optional label/tag name filter (e.g. "One-One", "SOX", "Teams", "Scrum").',
 				},
 				scene: {
 					type: 'string',
@@ -150,6 +157,104 @@ export const VAULT_AI_TOOLS: readonly LlmToolDefinition[] = [
 			required: ['query'],
 		},
 	},
+]
+
+export const TAXONOMY_MANAGEMENT_TOOLS: readonly LlmToolDefinition[] = [
+	{
+		name: 'list_tags_and_series',
+		description:
+			'List all existing workspace labels/tags and meeting series with their IDs, colors, descriptions, and meeting counts. Always inspect before creating or reorganizing labels/series.',
+		parameters: { type: 'object', properties: {} },
+	},
+	{
+		name: 'manage_tag',
+		description:
+			'Create, rename/recolor, or delete a workspace label/tag (cross-cutting facets such as One-One, SOX, Teams, OPG, Scrum, AI Native).',
+		parameters: {
+			type: 'object',
+			properties: {
+				action: { type: 'string', enum: ['create', 'update', 'delete'] },
+				tagId: {
+					type: 'string',
+					description: 'Target tag ID (required for update/delete unless name resolves it)',
+				},
+				name: {
+					type: 'string',
+					description: 'Tag name (for create, or new name for update, or lookup name for delete)',
+				},
+				color: { type: 'string', enum: [...TAG_COLORS] },
+			},
+			required: ['action'],
+		},
+	},
+	{
+		name: 'manage_series',
+		description:
+			'Create, update, delete, or merge a meeting series (concise recurring cadences such as "EM Weekly" or "Ronnie\'s One One"). Use action="merge" with seriesId (source) and targetSeriesId to eliminate duplicate/sprawling series.',
+		parameters: {
+			type: 'object',
+			properties: {
+				action: { type: 'string', enum: ['create', 'update', 'delete', 'merge'] },
+				seriesId: {
+					type: 'string',
+					description: 'Target or source series ID (for update/delete/merge)',
+				},
+				targetSeriesId: {
+					type: 'string',
+					description: 'Destination series ID (required for action="merge")',
+				},
+				name: { type: 'string', description: 'Series name (for create or update)' },
+				color: { type: 'string', enum: [...SERIES_COLORS] },
+				description: { type: 'string', description: 'Short series description' },
+			},
+			required: ['action'],
+		},
+	},
+	{
+		name: 'update_meeting_taxonomy',
+		description:
+			'Assign or update series and labels/tags on one or multiple meetings (works for upcoming and completed meetings). Prefer concise recurring series + orthogonal labels instead of sprawling series.',
+		parameters: {
+			type: 'object',
+			properties: {
+				meetingIds: {
+					type: 'array',
+					items: { type: 'string' },
+					description:
+						'Target meeting IDs to update (omit in single-meeting Rosō AI chat to update the current meeting)',
+				},
+				seriesId: {
+					type: ['string', 'null'],
+					description: 'Explicit series ID, or null to clear the series',
+				},
+				seriesName: {
+					type: ['string', 'null'],
+					description: 'Series name to reuse or create (or null/"" to clear)',
+				},
+				setTagNames: {
+					type: 'array',
+					items: { type: 'string' },
+					description:
+						'Replace all tags on the meeting(s) with these label names (auto-creates missing labels)',
+				},
+				addTagNames: {
+					type: 'array',
+					items: { type: 'string' },
+					description: 'Add these label names to existing tags (auto-creates missing labels)',
+				},
+				removeTagNames: {
+					type: 'array',
+					items: { type: 'string' },
+					description: 'Remove these label names from the meeting(s)',
+				},
+			},
+		},
+	},
+]
+
+export const ALL_VAULT_AI_TOOLS: readonly LlmToolDefinition[] = [
+	...VAULT_AI_TOOLS,
+	...TAXONOMY_MANAGEMENT_TOOLS,
 ]
 
 const WEEKDAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const
@@ -306,10 +411,11 @@ export function buildVaultAiSystemPrompt(
 			'VAULT_AI_AGENT: You are Rosō Vault AI, an agentic cross-meeting knowledge & schedule analyst.',
 			modeGuide,
 			'Rules:',
-			'1. Use the provided tools actively—do NOT rely only on keyword search! Call `query_schedule` to locate meetings by date/time window (today, tomorrow, this week, last week), upcoming/completed status, attendance intent, attendee/person name (resolved against the People Directory), series, or scene; then call `read_meeting_detail` for full pre-meeting briefs, notes, or transcripts. Combine with `search_meetings`, `list_action_items`, `list_decisions_and_risks`, and `search_transcript_quotes` when needed.',
-			'2. Use CURRENT_TIME as ground truth for relative dates ("today", "tomorrow", "this week", "yesterday", "last Friday"). Explicitly cite meeting titles, dates (YYYY-MM-DD), and schedule times when relevant, and include speaker + timestamp (MM:SS) when quoting transcripts.',
-			'3. Never fabricate decisions, owners, dates, attendance, or quotes. Distinguish clearly between upcoming scheduled meetings (status: pre, pre-meeting brief/agenda) and completed meetings (recorded notes/transcript). If information is missing, state that clearly.',
-			'4. Respond in clean Markdown in English, concise and scannable (headings, bullets, tables where helpful).',
+			'1. Use the provided tools actively—do NOT rely only on keyword search! Call `query_schedule` to locate meetings by date/time window (today, tomorrow, this week, last week), upcoming/completed status, attendance intent, attendee/person name (resolved against the People Directory), series, tag/label, or scene; then call `read_meeting_detail` for full pre-meeting briefs, notes, or transcripts. Combine with `search_meetings`, `list_action_items`, `list_decisions_and_risks`, and `search_transcript_quotes` when needed.',
+			'2. Taxonomy management: When the user asks to organize, tag, classify, rename, clean up, or merge labels/tags or meeting series, inspect via `list_tags_and_series` and execute cleanly via `manage_tag`, `manage_series`, and `update_meeting_taxonomy`. Always pair concise recurring Series (e.g. "EM Weekly", "Ronnie\'s One One") with cross-cutting Labels/Tags (e.g. "SOX", "Teams", "One-One", "Scrum") instead of letting series sprawl.',
+			'3. Use CURRENT_TIME as ground truth for relative dates ("today", "tomorrow", "this week", "yesterday", "last Friday"). Explicitly cite meeting titles, dates (YYYY-MM-DD), and schedule times when relevant, and include speaker + timestamp (MM:SS) when quoting transcripts.',
+			'4. Never fabricate decisions, owners, dates, attendance, or quotes. Distinguish clearly between upcoming scheduled meetings (status: pre, pre-meeting brief/agenda) and completed meetings (recorded notes/transcript). If information is missing, state that clearly.',
+			'5. Respond in clean Markdown in English, concise and scannable (headings, bullets, tables where helpful).',
 			glossaryBlock,
 		]
 			.filter(Boolean)
@@ -320,10 +426,11 @@ export function buildVaultAiSystemPrompt(
 		'VAULT_AI_AGENT：你是 Rosō 跨会议知识库与日程 AI 分析师，擅长结合日历日程、参会人、系列与会议内容进行检索、归纳、对比与证据追溯。',
 		modeGuide,
 		'工作准则：',
-		'1. 不要只依赖关键词检索！当用户按日期/相对时间（今天、明天、本周、上周等）、待开日程/已完成状态、参会意向、参会人/人物、或会议系列提问时，优先调用 `query_schedule` 精准定位会议，再结合 `read_meeting_detail` 读取会前资料/纪要/逐字稿，并按需配合 `search_meetings`、`list_action_items`、`list_decisions_and_risks`、`search_transcript_quotes` 查证细节。',
-		'2. 以 CURRENT_TIME 为基准换算相对日期。所有结论必须有据可查：明确标注来源会议标题与日期（YYYY-MM-DD，待开会议注明日程时段），引用原话时附带发言人与时间戳（MM:SS）。',
-		'3. 严禁编造不存在的结论、日程、负责人或数据；清晰区分待开会议的会前议程/背景与已结束会议的实际讨论结论；如无相关记录，如实说明信息缺口。',
-		'4. 使用简洁专业的中文 Markdown 输出（善用小标题、要点列表、对比/追踪表格），直奔结论。',
+		'1. 不要只依赖关键词检索！当用户按日期/相对时间（今天、明天、本周、上周等）、待开日程/已完成状态、参会意向、参会人/人物、标签或会议系列提问时，优先调用 `query_schedule` 精准定位会议，再结合 `read_meeting_detail` 读取会前资料/纪要/逐字稿，并按需配合 `search_meetings`、`list_action_items`、`list_decisions_and_risks`、`search_transcript_quotes` 查证细节。',
+		"2. 标签与系列管理：当用户要求整理、归类、重命名、合并或打标会议系列与标签时，先调用 `list_tags_and_series` 查看现状，再用 `manage_tag`、`manage_series`、`update_meeting_taxonomy` 执行修改。坚持「精简固定的周期系列（如 EM Weekly、Ronnie's One One）+ 横切多维标签（如 One-One、SOX、Teams、Scrum）」原则，避免系列无序膨胀。",
+		'3. 以 CURRENT_TIME 为基准换算相对日期。所有结论必须有据可查：明确标注来源会议标题与日期（YYYY-MM-DD，待开会议注明日程时段），引用原话时附带发言人与时间戳（MM:SS）。',
+		'4. 严禁编造不存在的结论、日程、负责人或数据；清晰区分待开会议的会前议程/背景与已结束会议的实际讨论结论；如无相关记录，如实说明信息缺口。',
+		'5. 使用简洁专业的中文 Markdown 输出（善用小标题、要点列表、对比/追踪表格），直奔结论。',
 		glossaryBlock,
 	]
 		.filter(Boolean)
@@ -517,6 +624,338 @@ function recordCitation(
 	}
 }
 
+export interface TaxonomyChangeSignal {
+	tagsChanged?: boolean
+	seriesChanged?: boolean
+	updatedMeetingIds?: string[]
+}
+
+export function executeTaxonomyTool(options: {
+	vault: WorkspaceVault
+	call: LlmToolCall
+	locale: UiLocale
+	allowedMeetingIds?: ReadonlySet<string>
+	defaultMeetingId?: string
+	citations?: Map<string, VaultAiCitation>
+	toolTrace?: VaultAiToolTrace[]
+	onTaxonomyChanged?: (signal: TaxonomyChangeSignal) => void
+}): { handled: true; result: unknown } | { handled: false } {
+	const {
+		vault,
+		call,
+		locale,
+		allowedMeetingIds,
+		defaultMeetingId,
+		citations,
+		toolTrace,
+		onTaxonomyChanged,
+	} = options
+	const args = call.arguments ?? {}
+
+	if (call.name === 'list_tags_and_series') {
+		const tags = vault.listTagsWithCounts()
+		const series = vault.listSeriesWithCounts()
+		toolTrace?.push({
+			name: call.name,
+			summary:
+				locale === 'en'
+					? `Listed ${tags.length} tag(s) and ${series.length} series`
+					: `查看标签（${tags.length} 个）与会议系列（${series.length} 个）`,
+		})
+		return {
+			handled: true,
+			result: {
+				tags: tags.map((t) => ({
+					id: t.id,
+					name: t.name,
+					color: t.color,
+					meetingCount: t.meetingCount,
+				})),
+				series: series.map((s) => ({
+					id: s.id,
+					name: s.name,
+					color: s.color,
+					description: s.description,
+					meetingCount: s.meetingCount,
+				})),
+			},
+		}
+	}
+
+	if (call.name === 'manage_tag') {
+		const action = String(args.action ?? '').trim()
+		const rawTagId = typeof args.tagId === 'string' ? args.tagId.trim() : ''
+		const rawName = typeof args.name === 'string' ? args.name.trim() : ''
+		const rawColor =
+			typeof args.color === 'string' && TAG_COLORS.includes(args.color as TagColor)
+				? (args.color as TagColor)
+				: undefined
+		const findTagByName = (name: string) =>
+			vault.listTags().find((t) => t.name.toLowerCase() === name.toLowerCase())
+
+		if (action === 'create') {
+			if (!rawName) return { handled: true, result: { ok: false, error: 'TAG_NAME_REQUIRED' } }
+			const tag = vault.createTag({ name: rawName, ...(rawColor ? { color: rawColor } : {}) })
+			onTaxonomyChanged?.({ tagsChanged: true })
+			toolTrace?.push({
+				name: call.name,
+				summary:
+					locale === 'en' ? `Created/reused tag "${tag.name}"` : `创建/复用标签「${tag.name}」`,
+			})
+			return { handled: true, result: { ok: true, tag } }
+		}
+		if (action === 'update') {
+			const targetId = rawTagId || (rawName ? (findTagByName(rawName)?.id ?? '') : '')
+			if (!targetId) return { handled: true, result: { ok: false, error: 'TAG_NOT_FOUND' } }
+			const updated = vault.updateTag(targetId, {
+				...(rawName && rawTagId ? { name: rawName } : {}),
+				...(rawColor ? { color: rawColor } : {}),
+			})
+			if (!updated) return { handled: true, result: { ok: false, error: 'TAG_NOT_FOUND' } }
+			onTaxonomyChanged?.({ tagsChanged: true })
+			toolTrace?.push({
+				name: call.name,
+				summary: locale === 'en' ? `Updated tag "${updated.name}"` : `更新标签「${updated.name}」`,
+			})
+			return { handled: true, result: { ok: true, tag: updated } }
+		}
+		if (action === 'delete') {
+			const targetId = rawTagId || (rawName ? (findTagByName(rawName)?.id ?? '') : '')
+			if (!targetId) return { handled: true, result: { ok: false, error: 'TAG_NOT_FOUND' } }
+			const deleted = vault.deleteTag(targetId)
+			if (deleted) onTaxonomyChanged?.({ tagsChanged: true })
+			toolTrace?.push({
+				name: call.name,
+				summary: locale === 'en' ? `Deleted tag ${targetId}` : `删除标签 ${rawName || targetId}`,
+			})
+			return { handled: true, result: { ok: deleted, tagId: targetId } }
+		}
+		return { handled: true, result: { ok: false, error: `INVALID_ACTION:${action}` } }
+	}
+
+	if (call.name === 'manage_series') {
+		const action = String(args.action ?? '').trim()
+		const rawSeriesId = typeof args.seriesId === 'string' ? args.seriesId.trim() : ''
+		const rawTargetId = typeof args.targetSeriesId === 'string' ? args.targetSeriesId.trim() : ''
+		const rawName = typeof args.name === 'string' ? args.name.trim() : ''
+		const rawColor =
+			typeof args.color === 'string' && SERIES_COLORS.includes(args.color as TagColor)
+				? (args.color as TagColor)
+				: undefined
+		const rawDesc = typeof args.description === 'string' ? args.description : undefined
+		const resolveSeriesId = (idOrName: string) => {
+			if (!idOrName) return ''
+			const all = vault.listSeries()
+			return (
+				all.find((s) => s.id === idOrName)?.id ??
+				all.find((s) => s.name.toLowerCase() === idOrName.toLowerCase())?.id ??
+				''
+			)
+		}
+
+		if (action === 'create') {
+			if (!rawName) return { handled: true, result: { ok: false, error: 'SERIES_NAME_REQUIRED' } }
+			const series = vault.createSeries({
+				name: rawName,
+				...(rawColor ? { color: rawColor } : {}),
+				...(rawDesc !== undefined ? { description: rawDesc } : {}),
+			})
+			onTaxonomyChanged?.({ seriesChanged: true })
+			toolTrace?.push({
+				name: call.name,
+				summary:
+					locale === 'en'
+						? `Created/reused series "${series.name}"`
+						: `创建/复用系列「${series.name}」`,
+			})
+			return { handled: true, result: { ok: true, series } }
+		}
+		if (action === 'update') {
+			const sid = resolveSeriesId(rawSeriesId)
+			if (!sid) return { handled: true, result: { ok: false, error: 'SERIES_NOT_FOUND' } }
+			const updated = vault.updateSeries(sid, {
+				...(rawName ? { name: rawName } : {}),
+				...(rawColor ? { color: rawColor } : {}),
+				...(rawDesc !== undefined ? { description: rawDesc } : {}),
+			})
+			if (!updated) return { handled: true, result: { ok: false, error: 'SERIES_NOT_FOUND' } }
+			onTaxonomyChanged?.({ seriesChanged: true })
+			toolTrace?.push({
+				name: call.name,
+				summary:
+					locale === 'en' ? `Updated series "${updated.name}"` : `更新系列「${updated.name}」`,
+			})
+			return { handled: true, result: { ok: true, series: updated } }
+		}
+		if (action === 'delete') {
+			const sid = resolveSeriesId(rawSeriesId || rawName)
+			if (!sid) return { handled: true, result: { ok: false, error: 'SERIES_NOT_FOUND' } }
+			const affected = vault
+				.listMeetings({ limit: 1000 })
+				.filter((m) => m.seriesId === sid)
+				.map((m) => m.id)
+			const deleted = vault.deleteSeries(sid)
+			if (deleted) {
+				onTaxonomyChanged?.({ seriesChanged: true, updatedMeetingIds: affected })
+			}
+			toolTrace?.push({
+				name: call.name,
+				summary: locale === 'en' ? `Deleted series ${sid}` : `删除系列 ${rawName || sid}`,
+			})
+			return { handled: true, result: { ok: deleted, seriesId: sid } }
+		}
+		if (action === 'merge') {
+			const srcId = resolveSeriesId(rawSeriesId)
+			const dstId = resolveSeriesId(rawTargetId)
+			if (!srcId || !dstId) {
+				return { handled: true, result: { ok: false, error: 'SERIES_NOT_FOUND' } }
+			}
+			const merged = vault.mergeSeries(srcId, dstId)
+			onTaxonomyChanged?.({ seriesChanged: true, updatedMeetingIds: merged.movedMeetingIds })
+			toolTrace?.push({
+				name: call.name,
+				summary:
+					locale === 'en'
+						? `Merged series into "${merged.target.name}" (${merged.movedMeetingIds.length} meetings)`
+						: `合并系列至「${merged.target.name}」（迁移 ${merged.movedMeetingIds.length} 场会议）`,
+			})
+			return {
+				handled: true,
+				result: {
+					ok: true,
+					target: merged.target,
+					movedCount: merged.movedMeetingIds.length,
+					movedMeetingIds: merged.movedMeetingIds,
+				},
+			}
+		}
+		return { handled: true, result: { ok: false, error: `INVALID_ACTION:${action}` } }
+	}
+
+	if (call.name === 'update_meeting_taxonomy') {
+		const rawIds = Array.isArray(args.meetingIds)
+			? args.meetingIds.filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+			: typeof args.meetingId === 'string' && args.meetingId.trim()
+				? [args.meetingId.trim()]
+				: defaultMeetingId
+					? [defaultMeetingId]
+					: []
+		if (rawIds.length === 0) {
+			return { handled: true, result: { ok: false, error: 'MEETING_IDS_REQUIRED' } }
+		}
+
+		const prevTagCount = vault.listTags().length
+		const prevSeriesCount = vault.listSeries().length
+
+		const setTagNames = Array.isArray(args.setTagNames)
+			? args.setTagNames.filter((v): v is string => typeof v === 'string')
+			: undefined
+		const addTagNames = Array.isArray(args.addTagNames)
+			? args.addTagNames.filter((v): v is string => typeof v === 'string')
+			: undefined
+		const removeTagNames = Array.isArray(args.removeTagNames)
+			? args.removeTagNames.filter((v): v is string => typeof v === 'string')
+			: undefined
+
+		let resolvedSeriesId: string | null | undefined
+		if (args.seriesId === null || args.seriesName === null || args.seriesName === '') {
+			resolvedSeriesId = null
+		} else if (typeof args.seriesId === 'string' && args.seriesId.trim()) {
+			resolvedSeriesId = args.seriesId.trim()
+		} else if (typeof args.seriesName === 'string' && args.seriesName.trim()) {
+			resolvedSeriesId = vault.createSeries(args.seriesName.trim()).id
+		}
+
+		const setIds = setTagNames !== undefined ? vault.resolveOrCreateTagIds(setTagNames) : undefined
+		const addIds = addTagNames?.length ? vault.resolveOrCreateTagIds(addTagNames) : []
+		const removeSet = new Set(
+			(removeTagNames ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean),
+		)
+
+		const updatedMeetings: Array<{
+			meetingId: string
+			title: string
+			seriesName: string
+			tags: string[]
+		}> = []
+		const skippedIds: string[] = []
+		const tagListNow = vault.listTags()
+		const tagById = new Map(tagListNow.map((t) => [t.id, t]))
+
+		for (const mid of [...new Set(rawIds)].slice(0, 40)) {
+			if (allowedMeetingIds && !allowedMeetingIds.has(mid)) {
+				skippedIds.push(mid)
+				continue
+			}
+			const summary = vault.getMeetingSummary(mid)
+			if (!summary) {
+				skippedIds.push(mid)
+				continue
+			}
+
+			let nextTagIds: string[] | undefined
+			if (setIds !== undefined) {
+				nextTagIds = [...setIds]
+			} else if (addIds.length > 0 || removeSet.size > 0) {
+				const kept = summary.tagIds.filter((tid) => {
+					const t = tagById.get(tid)
+					return !removeSet.has(tid.toLowerCase()) && (!t || !removeSet.has(t.name.toLowerCase()))
+				})
+				nextTagIds = [...new Set([...kept, ...addIds])]
+			}
+
+			const patchRes = vault.updateMeetingOpenMeta(mid, {
+				...(resolvedSeriesId !== undefined ? { seriesId: resolvedSeriesId } : {}),
+				...(nextTagIds !== undefined ? { tagIds: nextTagIds } : {}),
+			})
+			const after = vault.getMeetingSummary(mid) ?? patchRes.meeting
+			const freshTags = new Map(vault.listTags().map((t) => [t.id, t.name]))
+			updatedMeetings.push({
+				meetingId: after.id,
+				title: after.title,
+				seriesName: after.seriesName ?? '',
+				tags: after.tagIds.map((tid) => freshTags.get(tid) ?? tid),
+			})
+			if (citations) {
+				recordCitation(citations, after, {
+					excerpt: after.overview || after.agenda || after.snippet,
+				})
+			}
+		}
+
+		const tagsChanged = vault.listTags().length !== prevTagCount
+		const seriesChanged = vault.listSeries().length !== prevSeriesCount
+		const updatedIds = updatedMeetings.map((u) => u.meetingId)
+		if (tagsChanged || seriesChanged || updatedIds.length > 0) {
+			onTaxonomyChanged?.({
+				tagsChanged,
+				seriesChanged,
+				updatedMeetingIds: updatedIds,
+			})
+		}
+
+		toolTrace?.push({
+			name: call.name,
+			summary:
+				locale === 'en'
+					? `Updated tags/series on ${updatedMeetings.length} meeting(s)`
+					: `已更新 ${updatedMeetings.length} 场会议的标签与系列`,
+		})
+
+		return {
+			handled: true,
+			result: {
+				ok: true,
+				updatedCount: updatedMeetings.length,
+				updated: updatedMeetings,
+				...(skippedIds.length > 0 ? { skippedIds } : {}),
+			},
+		}
+	}
+
+	return { handled: false }
+}
+
 export function executeVaultAiTool(options: {
 	vault: WorkspaceVault
 	scopedMeetings: readonly MeetingSummary[]
@@ -524,10 +963,24 @@ export function executeVaultAiTool(options: {
 	citations: Map<string, VaultAiCitation>
 	toolTrace: VaultAiToolTrace[]
 	locale: UiLocale
+	onTaxonomyChanged?: (signal: TaxonomyChangeSignal) => void
 }): unknown {
-	const { vault, scopedMeetings, call, citations, toolTrace, locale } = options
+	const { vault, scopedMeetings, call, citations, toolTrace, locale, onTaxonomyChanged } = options
 	const scopedById = new Map(scopedMeetings.map((m) => [m.id, m]))
 	const args = call.arguments ?? {}
+
+	const taxonomyHandled = executeTaxonomyTool({
+		vault,
+		call,
+		locale,
+		allowedMeetingIds: new Set(scopedMeetings.map((m) => m.id)),
+		citations,
+		toolTrace,
+		onTaxonomyChanged,
+	})
+	if (taxonomyHandled.handled) {
+		return taxonomyHandled.result
+	}
 
 	if (call.name === 'query_schedule') {
 		const fromMs = parseScheduleBound(args.from, 'from')
@@ -549,9 +1002,13 @@ export function executeVaultAiTool(options: {
 		const seriesFilter = String(args.series ?? '')
 			.trim()
 			.toLowerCase()
+		const tagFilter = String(args.tag ?? '')
+			.trim()
+			.toLowerCase()
 		const sceneFilter = String(args.scene ?? '')
 			.trim()
 			.toLowerCase()
+		const tagNameById = new Map(vault.listTags().map((t) => [t.id, t.name]))
 		const limit = Math.max(1, Math.min(30, Number(args.limit ?? 20) || 20))
 		const defaultAsc = statusFilter === 'pre' || fromMs !== null || toMs !== null
 		const order: 'asc' | 'desc' =
@@ -625,6 +1082,14 @@ export function executeVaultAiTool(options: {
 				if (seriesFilter && !(m.seriesName ?? '').toLowerCase().includes(seriesFilter)) {
 					return false
 				}
+				if (tagFilter) {
+					const mTagNames = m.tagIds
+						.map((tid) => (tagNameById.get(tid) ?? '').toLowerCase())
+						.filter(Boolean)
+					if (!mTagNames.some((n) => n === tagFilter || n.includes(tagFilter))) {
+						return false
+					}
+				}
 				if (sceneFilter && !m.scene.toLowerCase().includes(sceneFilter)) return false
 				if (fromMs !== null || toMs !== null) {
 					const startMs = effectiveMeetingMs(m)
@@ -664,6 +1129,9 @@ export function executeVaultAiTool(options: {
 				locale === 'en' ? `series:${String(args.series)}` : `系列:${String(args.series)}`,
 			)
 		}
+		if (tagFilter) {
+			filterParts.push(locale === 'en' ? `tag:${String(args.tag)}` : `标签:${String(args.tag)}`)
+		}
 		const filterSummary = filterParts.length > 0 ? ` (${filterParts.join(' · ')})` : ''
 		toolTrace.push({
 			name: call.name,
@@ -686,6 +1154,7 @@ export function executeVaultAiTool(options: {
 				attendance: m.attendance ?? 'attending',
 				scene: m.scene,
 				seriesName: m.seriesName ?? '',
+				tags: m.tagIds.map((tid) => tagNameById.get(tid)).filter((v): v is string => Boolean(v)),
 				durationSec: m.durationSec,
 				attendees: (m.attendees ?? []).slice(0, 12).map((a) => ({
 					name: a.name,
@@ -795,6 +1264,7 @@ export function executeVaultAiTool(options: {
 			contextMarkdown: contextDoc?.content ?? '',
 			maxContextChars: 1600,
 		})
+		const tagNameMap = new Map(vault.listTags().map((t) => [t.id, t.name]))
 		return {
 			meetingId: detail.id,
 			title: detail.title,
@@ -808,6 +1278,7 @@ export function executeVaultAiTool(options: {
 			attendance: detail.attendance ?? 'attending',
 			scene: detail.scene,
 			seriesName: detail.seriesName ?? '',
+			tags: detail.tagIds.map((tid) => tagNameMap.get(tid)).filter((v): v is string => Boolean(v)),
 			durationSec: detail.durationSec,
 			...(detail.agenda ? { agenda: detail.agenda } : {}),
 			...(preBrief.attendeesBlock ? { attendees: preBrief.attendeesBlock } : {}),
@@ -994,6 +1465,7 @@ export async function runVaultAiTurn(options: {
 	locale: UiLocale
 	glossary: readonly string[]
 	nowMs?: number
+	onTaxonomyChanged?: (signal: TaxonomyChangeSignal) => void
 }): Promise<{
 	answer: string
 	citations: VaultAiCitation[]
@@ -1016,6 +1488,7 @@ export async function runVaultAiTurn(options: {
 		locale,
 		glossary,
 		nowMs,
+		onTaxonomyChanged,
 	} = options
 
 	const t0 = performance.now()
@@ -1078,9 +1551,9 @@ export async function runVaultAiTurn(options: {
 		const res = await llm.generateWithTools({
 			systemPrompt,
 			userPrompt,
-			tools: VAULT_AI_TOOLS,
+			tools: ALL_VAULT_AI_TOOLS,
 			reasoningEffort,
-			maxSteps: 8,
+			maxSteps: 10,
 			executeTool: async (call) => {
 				toolCallCount += 1
 				return executeVaultAiTool({
@@ -1090,6 +1563,7 @@ export async function runVaultAiTurn(options: {
 					citations: citationMap,
 					toolTrace,
 					locale,
+					onTaxonomyChanged,
 				})
 			},
 			onUsage: accumulateUsage,

@@ -16,6 +16,7 @@ import {
 	type MeetingAttendance,
 	type MeetingScene,
 	SERIES_COLORS,
+	TAG_COLORS,
 	type TagColor,
 } from '../shared/types.ts'
 import { serializeGlossaryMarkdown } from '../shared/workspaceMarkdown.ts'
@@ -26,7 +27,7 @@ export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '202
 export const MCP_SERVER_INSTRUCTIONS = [
 	'Rosō local meeting substrate (Daemon-embedded Streamable HTTP MCP, loopback-only, zero secrets exposed).',
 	'People directory & avatars: call list_people / upsert_person / update_person / delete_person to maintain a unified attendee directory; inject avatars via avatar (https/http/data:image/*) or avatarBase64 + avatarMimeType (stored locally and reused automatically across meetings). Missing avatars get deterministic candy-colored fallbacks.',
-	'Series CRUD: call list_series first to reuse existing series; use create_series, update_series, and delete_series to manage color-coded series (colors: violet, blue, teal, rose, amber, success, info, warning, danger, slate).',
+	'Labels (Tags) + Series taxonomy (prevent series sprawl): call list_tags and list_series first. Use Labels/Tags (list_tags, create_tag, update_tag, delete_tag) for cross-cutting facets like "One-One", "SOX", "Teams", "OPG", "Scrum", "AI Native", "AI学习", and keep Series (list_series, create_series, update_series, delete_series, merge_series) concise & cadence-focused (e.g. "EM Weekly" + tags ["SOX","Teams"]; "Ronnie\'s One One" + tag ["One-One"]). Never create catch-all pseudo-tag series or one-off series per title; pass tagNames/tagIds and seriesId/seriesName on upsert_meeting or update_meeting.',
 	'Pre-meeting sync & updates: call upsert_meeting (by externalKey) or update_meeting (by meetingId or externalKey) with UTC ISO timestamps (multi-day supported), scene ("技术评审"|"1v1"|"周会"|"客户交流"|"医疗问诊"|"家庭讨论"|"讲座"|"学习课程"), attendance ("attending"|"tentative"|"declined"), and structured attendees ({ personId?, name, avatar?, avatarBase64?, avatarMimeType?, title?, background?, email? } — never legacy role; attendees auto-deduplicate against the people directory); use append_meeting_context with mode="upsert_section" and a stable sectionId; use update_glossary(action="add") to seed acronyms.',
 	'Post-meeting archive & tasks: poll list_meetings(status="completed", updatedSince, cursor) and gate exports strictly on status==="completed" && !lifecycle.finalizing && lifecycle.notesReady; skip meetings already stamped in metadata; call get_meeting (omits full transcript by default), set_action_status, and patch_meeting_metadata (never store tokens/secrets in metadata).',
 	'Read resource roso://guide.md for the complete tool table, RSVP mapping, resource URIs, and troubleshooting guide.',
@@ -139,6 +140,7 @@ const AttendanceSchema = z.enum(
 )
 
 const SeriesColorSchema = z.enum(SERIES_COLORS as unknown as [TagColor, ...TagColor[]])
+const TagColorSchema = z.enum(TAG_COLORS as unknown as [TagColor, ...TagColor[]])
 
 const UpsertMeetingArgs = z.object({
 	externalKey: z.string().trim().min(1).max(256),
@@ -151,6 +153,7 @@ const UpsertMeetingArgs = z.object({
 	seriesId: z.string().max(120).nullable().optional(),
 	seriesName: z.string().trim().min(1).max(80).optional(),
 	tagIds: z.array(z.string().max(120)).optional(),
+	tagNames: z.array(z.string().trim().min(1).max(32)).max(30).optional(),
 	agenda: z.string().max(20_000).optional(),
 	description: z.string().max(4000).optional(),
 	attendees: z.array(AttendeeSchema).optional(),
@@ -172,7 +175,9 @@ const UpdateMeetingArgs = MeetingTargetSchema.and(
 		scene: z.enum(MEETING_SCENES as unknown as [MeetingScene, ...MeetingScene[]]).optional(),
 		mode: z.enum(['dual', 'mic', 'remote']).optional(),
 		seriesId: z.string().max(120).nullable().optional(),
+		seriesName: z.string().trim().min(1).max(80).optional(),
 		tagIds: z.array(z.string().max(120)).optional(),
+		tagNames: z.array(z.string().trim().min(1).max(32)).max(30).optional(),
 		agenda: z.string().max(20_000).optional(),
 		description: z.string().max(4000).optional(),
 		scheduledStartAt: z.string().max(64).nullable().optional(),
@@ -182,6 +187,25 @@ const UpdateMeetingArgs = MeetingTargetSchema.and(
 		metadata: z.record(z.string(), z.unknown()).optional(),
 	}),
 )
+
+const CreateTagArgs = z.object({
+	name: z.string().trim().min(1).max(32),
+	color: TagColorSchema.optional(),
+})
+
+const UpdateTagArgs = z
+	.object({
+		tagId: z.string().trim().min(1).max(120),
+		name: z.string().trim().min(1).max(32).optional(),
+		color: TagColorSchema.optional(),
+	})
+	.refine((v) => v.name !== undefined || v.color !== undefined, {
+		message: 'At least one of name or color is required',
+	})
+
+const DeleteTagArgs = z.object({
+	tagId: z.string().trim().min(1).max(120),
+})
 
 const CreateSeriesArgs = z.object({
 	name: z.string().trim().min(1).max(80),
@@ -202,6 +226,11 @@ const UpdateSeriesArgs = z
 
 const DeleteSeriesArgs = z.object({
 	seriesId: z.string().trim().min(1).max(120),
+})
+
+const MergeSeriesArgs = z.object({
+	sourceSeriesId: z.string().trim().min(1).max(120),
+	targetSeriesId: z.string().trim().min(1).max(120),
 })
 
 const AppendMeetingContextArgs = MeetingTargetSchema.and(
@@ -295,6 +324,12 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
 				seriesId: { type: ['string', 'null'] },
 				seriesName: { type: 'string' },
 				tagIds: { type: 'array', items: { type: 'string' } },
+				tagNames: {
+					type: 'array',
+					items: { type: 'string' },
+					description:
+						'Label/tag names (auto-resolved or created idempotently, e.g. ["SOX", "Teams"]).',
+				},
 				agenda: { type: 'string' },
 				description: { type: 'string' },
 				attendees: {
@@ -331,7 +366,13 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
 				scene: { type: 'string' },
 				mode: { type: 'string', enum: ['dual', 'mic', 'remote'] },
 				seriesId: { type: ['string', 'null'] },
+				seriesName: { type: 'string' },
 				tagIds: { type: 'array', items: { type: 'string' } },
+				tagNames: {
+					type: 'array',
+					items: { type: 'string' },
+					description: 'Label/tag names (auto-resolved or created idempotently).',
+				},
 				scheduledStartAt: { type: ['string', 'null'] },
 				scheduledEndAt: { type: ['string', 'null'] },
 				attendance: { type: 'string', enum: ['attending', 'tentative', 'declined'] },
@@ -436,6 +477,48 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
 		},
 	},
 	{
+		name: 'list_tags',
+		description: 'List all workspace labels/tags with their id, name, color, and sortOrder.',
+		inputSchema: { type: 'object', properties: {} },
+	},
+	{
+		name: 'create_tag',
+		description:
+			'Create a workspace label/tag (idempotent on case-insensitive name) for cross-cutting facets like One-One, SOX, Teams, Scrum.',
+		inputSchema: {
+			type: 'object',
+			required: ['name'],
+			properties: {
+				name: { type: 'string' },
+				color: { type: 'string', enum: [...TAG_COLORS] },
+			},
+		},
+	},
+	{
+		name: 'update_tag',
+		description: 'Rename or recolor an existing workspace label/tag by tagId.',
+		inputSchema: {
+			type: 'object',
+			required: ['tagId'],
+			properties: {
+				tagId: { type: 'string' },
+				name: { type: 'string' },
+				color: { type: 'string', enum: [...TAG_COLORS] },
+			},
+		},
+	},
+	{
+		name: 'delete_tag',
+		description: 'Delete a workspace label/tag by tagId (meetings stay intact).',
+		inputSchema: {
+			type: 'object',
+			required: ['tagId'],
+			properties: {
+				tagId: { type: 'string' },
+			},
+		},
+	},
+	{
 		name: 'list_series',
 		description: 'List all meeting series with their id, name, color, description, and timestamps.',
 		inputSchema: { type: 'object', properties: {} },
@@ -443,7 +526,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
 	{
 		name: 'create_series',
 		description:
-			'Create a meeting series (idempotent on case-insensitive name) with optional color and description.',
+			'Create a concise recurring meeting series (idempotent on case-insensitive name) with optional color and description. Use tags for org/domain facets instead of spawning sprawling series.',
 		inputSchema: {
 			type: 'object',
 			required: ['name'],
@@ -477,6 +560,19 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
 			required: ['seriesId'],
 			properties: {
 				seriesId: { type: 'string' },
+			},
+		},
+	},
+	{
+		name: 'merge_series',
+		description:
+			'Atomically move all meetings from sourceSeriesId into targetSeriesId and delete sourceSeriesId to eliminate duplicate or sprawling series.',
+		inputSchema: {
+			type: 'object',
+			required: ['sourceSeriesId', 'targetSeriesId'],
+			properties: {
+				sourceSeriesId: { type: 'string' },
+				targetSeriesId: { type: 'string' },
 			},
 		},
 	},
@@ -819,6 +915,22 @@ export class RosoMcpServer {
 				const { meetingId: _mid, externalKey: _ek, ...patch } = args
 				return this.client.request('PATCH', `/api/meetings/${targetRef(args)}`, patch)
 			}
+			case 'list_tags': {
+				return this.client.request('GET', '/api/tags')
+			}
+			case 'create_tag': {
+				const args = parseOrThrow(CreateTagArgs)
+				return this.client.request('POST', '/api/tags', args)
+			}
+			case 'update_tag': {
+				const args = parseOrThrow(UpdateTagArgs)
+				const { tagId, ...patch } = args
+				return this.client.request('PATCH', `/api/tags/${encodeURIComponent(tagId)}`, patch)
+			}
+			case 'delete_tag': {
+				const args = parseOrThrow(DeleteTagArgs)
+				return this.client.request('DELETE', `/api/tags/${encodeURIComponent(args.tagId)}`)
+			}
 			case 'list_series': {
 				return this.client.request('GET', '/api/series')
 			}
@@ -834,6 +946,14 @@ export class RosoMcpServer {
 			case 'delete_series': {
 				const args = parseOrThrow(DeleteSeriesArgs)
 				return this.client.request('DELETE', `/api/series/${encodeURIComponent(args.seriesId)}`)
+			}
+			case 'merge_series': {
+				const args = parseOrThrow(MergeSeriesArgs)
+				return this.client.request(
+					'POST',
+					`/api/series/${encodeURIComponent(args.sourceSeriesId)}/merge`,
+					{ targetSeriesId: args.targetSeriesId },
+				)
 			}
 			case 'list_people': {
 				const args = parseOrThrow(ListPeopleArgs)

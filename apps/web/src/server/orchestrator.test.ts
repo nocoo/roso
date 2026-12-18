@@ -2598,6 +2598,9 @@ describe('MeetingOrchestrator', () => {
 					},
 					async generateWithTools(req) {
 						capturedToolSystemPrompts.push(req.systemPrompt)
+						if (req.systemPrompt.includes('meeting copilot')) {
+							return { text: 'English copilot reply', toolCalls: [] }
+						}
 						return { text: 'ok', toolCalls: [] }
 					},
 				}),
@@ -2623,7 +2626,7 @@ describe('MeetingOrchestrator', () => {
 
 			const copilotAns = await orch.askCopilot(mtg.id, 'What did Alice say?')
 			assert.equal(copilotAns, 'English copilot reply')
-			assert.ok(capturedTextSystemPrompts.some((p) => p.includes('Answer concisely in English')))
+			assert.ok(capturedToolSystemPrompts.some((p) => p.includes('Answer concisely in English')))
 
 			await orch.startMeeting(mtg.id)
 			const ended = await orch.endMeeting(mtg.id)
@@ -4026,6 +4029,13 @@ describe('MeetingOrchestrator', () => {
 				return 'Qihong Wang leads the SOX platform and Silvermoon is on the agenda.'
 			},
 			async generateWithTools(opts) {
+				if (opts.systemPrompt.includes('meeting copilot')) {
+					seenGenerateTextPrompts.push({
+						systemPrompt: opts.systemPrompt,
+						userPrompt: opts.userPrompt,
+					})
+					return { text: '', toolCalls: [] }
+				}
 				seenWorkspacePrompts.push(opts.userPrompt)
 				const res = await opts.executeTool({
 					id: 'tc-hw-1',
@@ -4142,6 +4152,159 @@ describe('MeetingOrchestrator', () => {
 			assert.match(notesPrompt.userPrompt, /Pre-Meeting Attendees:/)
 			assert.match(notesPrompt.userPrompt, /Pre-Meeting Context:/)
 		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('manages series & labels across Live Workspace Agent, Rosō AI Chat (askCopilot), and Vault AI with live WS broadcasts', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-taxonomy-'))
+		const vault = new WorkspaceVault(dir)
+		const events: LiveWsEvent[] = []
+		let workspacePrompts: string[] = []
+		let copilotMode: 'assign' | 'throw' = 'assign'
+		let workspacePhase: 'set-series' | 'clear-series' = 'set-series'
+
+		const taxonomyLlm: LlmProvider = {
+			id: 'taxonomy-test-llm',
+			modelName: 'taxonomy-model',
+			async generateText() {
+				return 'Fallback text copilot answer'
+			},
+			async generateWithTools(opts) {
+				if (opts.systemPrompt.includes('meeting copilot')) {
+					if (copilotMode === 'throw') {
+						throw new Error('TOOL_UNAVAILABLE')
+					}
+					assert.match(opts.userPrompt, /Available Tags:/)
+					assert.match(opts.userPrompt, /Available Series:/)
+					const listed = await opts.executeTool({
+						id: 'cop-1',
+						name: 'list_tags_and_series',
+						arguments: {},
+					})
+					assert.ok(Array.isArray((listed as { tags: unknown[] }).tags))
+					const tagCreated = await opts.executeTool({
+						id: 'cop-2',
+						name: 'manage_tag',
+						arguments: { action: 'create', name: 'One-One', color: 'rose' },
+					})
+					assert.equal((tagCreated as { ok: boolean }).ok, true)
+					const assigned = await opts.executeTool({
+						id: 'cop-3',
+						name: 'update_meeting_taxonomy',
+						arguments: {
+							seriesName: "Ronnie's One One",
+							setTagNames: ['One-One', 'SOX'],
+						},
+					})
+					assert.equal((assigned as { ok: boolean }).ok, true)
+					const unknownRes = await opts.executeTool({
+						id: 'cop-4',
+						name: 'unknown_tool',
+						arguments: {},
+					})
+					assert.equal((unknownRes as { ok: boolean }).ok, false)
+					return {
+						text: "已更新为 Ronnie's One One 系列并打上 One-One / SOX 标签。",
+						toolCalls: [],
+					}
+				}
+				if (opts.systemPrompt.includes('VAULT_AI_AGENT')) {
+					await opts.executeTool({
+						id: 'vai-1',
+						name: 'manage_series',
+						arguments: { action: 'create', name: 'EM Weekly', color: 'blue' },
+					})
+					return { text: '已创建 EM Weekly 系列。', toolCalls: [] }
+				}
+				workspacePrompts.push(opts.userPrompt)
+				await opts.executeTool({
+					id: 'ws-meta',
+					name: 'update_meeting_meta',
+					arguments:
+						workspacePhase === 'set-series'
+							? { seriesId: 'EM Weekly', tagIds: ['SOX'] }
+							: { seriesId: null },
+				})
+				return { text: 'ok', toolCalls: [] }
+			},
+		}
+
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => new MockSttProvider(),
+			getLlmProvider: () => taxonomyLlm,
+			onEvent: (ev) => events.push(ev),
+			periodicIntervalMs: 60_000,
+		})
+
+		try {
+			const emSeries = vault.createSeries({ name: 'EM Weekly', color: 'blue' })
+			const soxTag = vault.createTag({ name: 'SOX', color: 'violet' })
+			const mtg = vault.createMeeting({ title: 'SOX Teams EM weekly meeting', scene: '周会' })
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-tx-1',
+				at: '00:02',
+				track: 'remote',
+				speaker: '远端-1',
+				text: 'Welcome to our weekly EM sync for SOX Teams.',
+				startMs: 2000,
+				endMs: 5000,
+				final: true,
+			})
+
+			// 1. Live Workspace Agent sees AVAILABLE_SERIES and assigns/clears seriesId via update_meeting_meta
+			await orch.runWorkspaceJob(mtg.id)
+			assert.match(workspacePrompts[0] ?? '', /AVAILABLE_SERIES:.*EM Weekly/)
+			assert.match(workspacePrompts[0] ?? '', /CURRENT_SERIES_ID: \(none\)/)
+			assert.equal(vault.getMeetingSummary(mtg.id)?.seriesId, emSeries.id)
+			assert.deepEqual(vault.getMeetingSummary(mtg.id)?.tagIds, [soxTag.id])
+
+			workspacePhase = 'clear-series'
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-tx-2',
+				at: '00:10',
+				track: 'remote',
+				speaker: '远端-1',
+				text: 'Actually this is a standalone ad-hoc meeting.',
+				startMs: 10_000,
+				endMs: 13_000,
+				final: true,
+			})
+			await orch.runWorkspaceJob(mtg.id)
+			assert.equal(vault.getMeetingSummary(mtg.id)?.seriesId, undefined)
+
+			// 2. Live / Review Rosō AI Chat (askCopilot) runs taxonomy tools & broadcasts tags_updated/series_updated/meeting_status
+			events.length = 0
+			const copilotAns = await orch.askCopilot(
+				mtg.id,
+				'归入 Ronnie 的 One One 系列并打上 One-One 和 SOX 标签',
+			)
+			assert.match(copilotAns, /Ronnie's One One/)
+			const afterCopilot = vault.getMeetingSummary(mtg.id)
+			assert.equal(afterCopilot?.seriesName, "Ronnie's One One")
+			assert.equal(afterCopilot?.tagIds.length, 2)
+			assert.ok(events.some((e) => e.type === 'tags_updated'))
+			assert.ok(events.some((e) => e.type === 'series_updated'))
+			assert.ok(events.some((e) => e.type === 'meeting_status' && e.meeting.id === mtg.id))
+
+			// askCopilot degrades gracefully to generateText when generateWithTools throws
+			copilotMode = 'throw'
+			const fallbackAns = await orch.askCopilot(mtg.id, '总结会议')
+			assert.equal(fallbackAns, 'Fallback text copilot answer')
+
+			// 3. Vault AI triggers emitTaxonomyChanges -> series_updated broadcast
+			events.length = 0
+			const vaultRes = await orch.sendVaultAiMessage({
+				question: '帮我新建一个 EM Weekly 系列',
+				scope: { meetingIds: [mtg.id] },
+			})
+			assert.match(vaultRes.assistantMessage.content, /EM Weekly/)
+			assert.ok(events.some((e) => e.type === 'series_updated'))
+		} finally {
+			workspacePrompts = []
 			await orch.closeAll()
 			vault.close()
 			rmSync(dir, { recursive: true, force: true })

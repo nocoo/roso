@@ -109,6 +109,11 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		assert.equal(isAllowedMcpPath('POST', '/api/series'), true)
 		assert.equal(isAllowedMcpPath('PATCH', '/api/series/ser-1'), true)
 		assert.equal(isAllowedMcpPath('DELETE', '/api/series/ser-1'), true)
+		assert.equal(isAllowedMcpPath('POST', '/api/series/ser-1/merge'), true)
+		assert.equal(isAllowedMcpPath('GET', '/api/tags'), true)
+		assert.equal(isAllowedMcpPath('POST', '/api/tags'), true)
+		assert.equal(isAllowedMcpPath('PATCH', '/api/tags/tag-1'), true)
+		assert.equal(isAllowedMcpPath('DELETE', '/api/tags/tag-1'), true)
 
 		// Blocked routes & traversal
 		assert.equal(isAllowedMcpPath('GET', '/api/settings'), false)
@@ -134,7 +139,7 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		await assert.rejects(() => client.request('GET', '/api/glossary'), /redirect/i)
 	})
 
-	it('auto-mounts /mcp on Daemon and serves all 10 tools and 5 resources via Streamable HTTP', async () => {
+	it('auto-mounts /mcp on Daemon and serves all 24 tools and 6 resources via Streamable HTTP', async () => {
 		const workspaceDir = mkdtempSync(join(tmpdir(), 'roso-mcp-e2e-'))
 		const daemon = createDaemon({
 			workspaceDir,
@@ -423,7 +428,7 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		const byId = new Map(responses.map((r) => [r.id, r]))
 
 		assert.equal((byId.get(3)?.result as { tools: unknown[] })?.tools.length, MCP_TOOLS.length)
-		assert.equal(MCP_TOOLS.length, 19)
+		assert.equal(MCP_TOOLS.length, 24)
 		assert.equal((byId.get(4)?.result as { resources: unknown[] })?.resources.length, 2)
 		assert.equal(
 			(byId.get(5)?.result as { resourceTemplates: unknown[] })?.resourceTemplates.length,
@@ -624,6 +629,139 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 				?.content?.[0]?.text ?? '{}',
 		) as { ok: boolean }
 		assert.equal(deletedSeriesJson.ok, true)
+
+		// Test Tag CRUD, merge_series, and tagNames/seriesName on upsert_meeting + update_meeting
+		const createdTagResp = await rpc({
+			jsonrpc: '2.0',
+			id: 45,
+			method: 'tools/call',
+			params: { name: 'create_tag', arguments: { name: 'One-One', color: 'rose' } },
+		})
+		const createdTagJson = JSON.parse(
+			(createdTagResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as { tag: { id: string; name: string; color: string } }
+		assert.equal(createdTagJson.tag.name, 'One-One')
+		assert.equal(createdTagJson.tag.color, 'rose')
+
+		const updatedTagResp = await rpc({
+			jsonrpc: '2.0',
+			id: 46,
+			method: 'tools/call',
+			params: {
+				name: 'update_tag',
+				arguments: { tagId: createdTagJson.tag.id, color: 'violet' },
+			},
+		})
+		const updatedTagJson = JSON.parse(
+			(updatedTagResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as { tag: { id: string; color: string } }
+		assert.equal(updatedTagJson.tag.color, 'violet')
+
+		const taggedMeetingResp = await rpc({
+			jsonrpc: '2.0',
+			id: 47,
+			method: 'tools/call',
+			params: {
+				name: 'upsert_meeting',
+				arguments: {
+					externalKey: 'cal:mcp-taxonomy-1',
+					title: "Ronnie's 1:1 with Zheng",
+					seriesName: "Ronnie's 1:1 with Zheng",
+					tagNames: ['One-One', 'SOX'],
+				},
+			},
+		})
+		const taggedMeetingJson = JSON.parse(
+			(taggedMeetingResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as { meeting: { id: string; seriesId?: string; seriesName?: string; tagIds: string[] } }
+		assert.equal(taggedMeetingJson.meeting.seriesName, "Ronnie's 1:1 with Zheng")
+		assert.equal(taggedMeetingJson.meeting.tagIds.length, 2)
+		assert.ok(taggedMeetingJson.meeting.tagIds.includes(createdTagJson.tag.id))
+
+		const listTagsResp = await rpc({
+			jsonrpc: '2.0',
+			id: 48,
+			method: 'tools/call',
+			params: { name: 'list_tags', arguments: {} },
+		})
+		const listTagsJson = JSON.parse(
+			(listTagsResp.json?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]
+				?.text ?? '{}',
+		) as { tags: Array<{ id: string; name: string }> }
+		assert.ok(listTagsJson.tags.some((t) => t.name === 'One-One'))
+		assert.ok(listTagsJson.tags.some((t) => t.name === 'SOX'))
+
+		// Merge duplicate series into concise target series via merge_series
+		const targetSerResp = await rpc({
+			jsonrpc: '2.0',
+			id: 49,
+			method: 'tools/call',
+			params: {
+				name: 'create_series',
+				arguments: { name: "Ronnie's One One", color: 'rose' },
+			},
+		})
+		const targetSerJson = JSON.parse(
+			(targetSerResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as { seriesItem: { id: string; name: string } }
+
+		const mergeSerResp = await rpc({
+			jsonrpc: '2.0',
+			id: 490,
+			method: 'tools/call',
+			params: {
+				name: 'merge_series',
+				arguments: {
+					sourceSeriesId: taggedMeetingJson.meeting.seriesId,
+					targetSeriesId: targetSerJson.seriesItem.id,
+				},
+			},
+		})
+		const mergeSerJson = JSON.parse(
+			(mergeSerResp.json?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]
+				?.text ?? '{}',
+		) as { ok: boolean; target: { id: string; name: string }; movedMeetingIds: string[] }
+		assert.equal(mergeSerJson.ok, true)
+		assert.equal(mergeSerJson.target.id, targetSerJson.seriesItem.id)
+		assert.deepEqual(mergeSerJson.movedMeetingIds, [taggedMeetingJson.meeting.id])
+
+		// update_meeting accepts seriesName + tagNames
+		const patchTaxResp = await rpc({
+			jsonrpc: '2.0',
+			id: 491,
+			method: 'tools/call',
+			params: {
+				name: 'update_meeting',
+				arguments: {
+					meetingId: taggedMeetingJson.meeting.id,
+					seriesName: 'EM Weekly',
+					tagNames: ['SOX', 'Teams'],
+				},
+			},
+		})
+		const patchTaxJson = JSON.parse(
+			(patchTaxResp.json?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]
+				?.text ?? '{}',
+		) as { changed: boolean; meeting: { seriesName?: string; tagIds: string[] } }
+		assert.equal(patchTaxJson.changed, true)
+		assert.equal(patchTaxJson.meeting.seriesName, 'EM Weekly')
+		assert.equal(patchTaxJson.meeting.tagIds.length, 2)
+
+		const deleteTagResp = await rpc({
+			jsonrpc: '2.0',
+			id: 492,
+			method: 'tools/call',
+			params: { name: 'delete_tag', arguments: { tagId: createdTagJson.tag.id } },
+		})
+		const deleteTagJson = JSON.parse(
+			(deleteTagResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as { ok: boolean }
+		assert.equal(deleteTagJson.ok, true)
 
 		// People directory MCP CRUD + base64 avatar injection + cross-meeting reuse
 		const tinyPngB64 =

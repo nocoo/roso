@@ -1583,5 +1583,84 @@ describe('Daemon HTTP & WS contract', () => {
 		const glossJson = (await glossAdd.json()) as { added: string[]; terms: string[] }
 		assert.deepEqual(glossJson.added, ['MCP', 'GraphQL'])
 		assert.ok(glossJson.terms.includes('MCP'))
+
+		// Taxonomy HTTP contract: tagNames/seriesName on upsert & patch + POST /api/series/:id/merge
+		const taxUpsert = await fetch(`${baseUrl}/api/meetings/upsert`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				externalKey: 'cal:http-tax-1',
+				title: 'SOX Teams EM weekly meeting',
+				seriesName: 'SOX Teams EM weekly meeting',
+				tagNames: ['SOX', 'Teams'],
+			}),
+		})
+		assert.equal(taxUpsert.status, 201)
+		const taxUpsertJson = (await taxUpsert.json()) as {
+			meeting: { id: string; seriesId?: string; seriesName?: string; tagIds: string[] }
+		}
+		assert.equal(taxUpsertJson.meeting.seriesName, 'SOX Teams EM weekly meeting')
+		assert.equal(taxUpsertJson.meeting.tagIds.length, 2)
+
+		const targetSerRes = await fetch(`${baseUrl}/api/series`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: 'EM Weekly', color: 'blue' }),
+		})
+		assert.equal(targetSerRes.status, 201)
+		const { seriesItem: targetSer } = (await targetSerRes.json()) as {
+			seriesItem: { id: string; name: string }
+		}
+
+		// Merge validation errors (missing targetSeriesId & self-merge)
+		assert.equal(
+			(
+				await fetch(`${baseUrl}/api/series/${taxUpsertJson.meeting.seriesId}/merge`, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({}),
+				})
+			).status,
+			400,
+		)
+		assert.equal(
+			(
+				await fetch(`${baseUrl}/api/series/${targetSer.id}/merge`, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ targetSeriesId: targetSer.id }),
+				})
+			).status,
+			400,
+		)
+
+		// Valid series merge moves meeting and removes source series
+		const mergeRes = await fetch(`${baseUrl}/api/series/${taxUpsertJson.meeting.seriesId}/merge`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ targetSeriesId: targetSer.id }),
+		})
+		assert.equal(mergeRes.status, 200)
+		const mergeJson = (await mergeRes.json()) as {
+			ok: boolean
+			target: { id: string }
+			movedMeetingIds: string[]
+		}
+		assert.equal(mergeJson.ok, true)
+		assert.equal(mergeJson.target.id, targetSer.id)
+		assert.deepEqual(mergeJson.movedMeetingIds, [taxUpsertJson.meeting.id])
+
+		// PATCH /api/meetings/:id with seriesName + tagNames
+		const taxPatchRes = await fetch(`${baseUrl}/api/meetings/${taxUpsertJson.meeting.id}`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ seriesName: "Ronnie's One One", tagNames: ['One-One'] }),
+		})
+		assert.equal(taxPatchRes.status, 200)
+		const taxPatchJson = (await taxPatchRes.json()) as {
+			meeting: { seriesName?: string; tagIds: string[] }
+		}
+		assert.equal(taxPatchJson.meeting.seriesName, "Ronnie's One One")
+		assert.equal(taxPatchJson.meeting.tagIds.length, 1)
 	})
 })

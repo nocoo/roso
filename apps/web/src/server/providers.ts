@@ -3056,6 +3056,13 @@ export class MockLlmProvider implements LlmProvider {
 		executeTool: (call: LlmToolCall) => Promise<unknown>
 	}): Promise<{ text: string; toolCalls: LlmToolCall[] }> {
 		const calls: LlmToolCall[] = []
+		if (options.systemPrompt?.includes('meeting copilot')) {
+			const text = await this.generateText({
+				systemPrompt: options.systemPrompt,
+				userPrompt: options.userPrompt,
+			})
+			return { text, toolCalls: [] }
+		}
 		if (options.systemPrompt?.includes('VAULT_AI_AGENT')) {
 			const isEnglish = options.systemPrompt.includes('You are Rosō Vault AI')
 			const questionMatch = options.userPrompt.match(/CURRENT_QUESTION:\s*([\s\S]+)$/)

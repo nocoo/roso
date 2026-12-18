@@ -103,8 +103,11 @@ import type { LlmTokenUsage } from './usageStats.ts'
 import type { WorkspaceVault } from './vault.ts'
 import {
 	deriveVaultAiThreadTitle,
+	executeTaxonomyTool,
 	filterMeetingsByVaultAiScope,
 	runVaultAiTurn,
+	TAXONOMY_MANAGEMENT_TOOLS,
+	type TaxonomyChangeSignal,
 } from './vaultAi.ts'
 import { computePcmRmsLevel, IncrementalWavWriter, readWavDurationMs } from './wavWriter.ts'
 
@@ -116,7 +119,7 @@ export const WORKSPACE_SYSTEM_PROMPT = [
 	'2. Use concise Chinese by default while keeping English technical terms, identifiers, and proper nouns verbatim.',
 	'3. Always act strictly through tool calls; prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
 	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—refine spoken stumbles/paragraphs via refine_transcript_turn for [needs-refine] turns without changing meaning, update recent timeline nodes/entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single crisp subtitle (<=28 Chinese chars or <=60 English chars, one clause, no line breaks or disclaimers).',
-	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS.',
+	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS (cross-cutting facets like One-One, SOX, Teams) and seriesId from AVAILABLE_SERIES (concise recurring cadences).',
 	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
 	'7. Only when the latest turns clearly signal meeting wrap-up or goodbyes (e.g., 拜拜/散会/今天就到这里/thanks everyone, bye) with no new topic following, call suggest_end_meeting(reason, confidence). Never call it during normal pauses or topic transitions.',
 	'8. Treat PRE_MEETING_ATTENDEES, PRE_MEETING_CONTEXT, and MEETING_HOTWORDS as authoritative background for spelling of people, teams, projects, and acronyms (never fabricate that an agenda item was discussed unless transcripts confirm it). When transcripts contain phonetic/STT misspellings of known pre-meeting names or terms, correct them via refine_transcript_turn or replace_term_globally; when new domain acronyms or participant names emerge mid-meeting, call update_meeting_hotwords to guide ongoing transcription.',
@@ -130,7 +133,7 @@ export const WORKSPACE_SYSTEM_PROMPT_EN = [
 	'2. Output all workspace titles, descriptions, summaries, timeline nodes, decisions, action items, entity relations, and annotation resolutions in concise, natural English while keeping proper nouns and identifiers verbatim. Only refine_transcript_turn should preserve the original spoken language of the transcript.',
 	'3. Always act strictly through tool calls; prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
 	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—refine spoken stumbles/paragraphs via refine_transcript_turn for [needs-refine] turns without changing meaning, update recent timeline nodes/entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single concise subtitle (<=60 chars, one phrase, no line breaks or disclaimers).',
-	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS.',
+	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS (cross-cutting facets like One-One, SOX, Teams) and seriesId from AVAILABLE_SERIES (concise recurring cadences).',
 	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
 	'7. Only when the latest turns clearly signal meeting wrap-up or goodbyes (e.g., thanks everyone, bye, see you next week, that is a wrap) with no new topic following, call suggest_end_meeting(reason, confidence). Never call it during normal pauses or topic transitions.',
 	'8. Treat PRE_MEETING_ATTENDEES, PRE_MEETING_CONTEXT, and MEETING_HOTWORDS as authoritative background for spelling of people, teams, projects, and acronyms (never claim an agenda item was discussed unless transcripts confirm it). When transcripts contain phonetic/STT misspellings of known pre-meeting names or terms, correct them via refine_transcript_turn or replace_term_globally; when new domain acronyms or participant names emerge mid-meeting, call update_meeting_hotwords to guide ongoing transcription.',
@@ -143,7 +146,7 @@ export function getWorkspaceSystemPrompt(locale: UiLocale = 'zh'): string {
 export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	{
 		name: 'read_workspace_node',
-		description: 'Read node blocks.',
+		description: 'Read node.',
 		parameters: {
 			type: 'object',
 			properties: { nodeId: { type: 'string' } },
@@ -152,7 +155,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'read_transcript',
-		description: 'Read turns (<=20).',
+		description: 'Read turns.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -226,7 +229,7 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'update_executive_summary',
-		description: 'Update summary/actions.',
+		description: 'Update summary.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -299,19 +302,20 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 	{
 		name: 'update_meeting_meta',
-		description: 'Set title/subtitle/tags.',
+		description: 'Set meta.',
 		parameters: {
 			type: 'object',
 			properties: {
 				title: { type: 'string' },
 				description: { type: 'string' },
+				seriesId: { type: ['string', 'null'] },
 				tagIds: { type: 'array', items: { type: 'string' } },
 			},
 		},
 	},
 	{
 		name: 'replace_term_globally',
-		description: 'Replace misheard term.',
+		description: 'Replace term.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -5184,6 +5188,7 @@ export class MeetingOrchestrator {
 		let annotationResolved = false
 
 		const availableTags = this.vault.listTags().map((t) => ({ id: t.id, name: t.name }))
+		const availableSeries = this.vault.listSeries().map((s) => ({ id: s.id, name: s.name }))
 		const delta = selectDeltaTurnsForPrompt(detail.turns, progress)
 		const outline = buildWorkspaceOutline(workspace)
 		const brief = this.getPreMeetingBrief(detail, 2800)
@@ -5194,6 +5199,8 @@ export class MeetingOrchestrator {
 			`MEETING_TITLE: ${detail.title}`,
 			`MEETING_SCENE: ${detail.scene}`,
 			`MEETING_DESCRIPTION: ${detail.description || '(none)'}`,
+			`CURRENT_SERIES_ID: ${detail.seriesId ?? '(none)'}`,
+			`AVAILABLE_SERIES: ${JSON.stringify(availableSeries)}`,
 			`CURRENT_TAG_IDS: ${JSON.stringify(detail.tagIds)}`,
 			`AVAILABLE_TAGS: ${JSON.stringify(availableTags)}`,
 			`SCENE_TEMPLATE_GUIDANCE: ${getSceneTemplate(detail.scene, this.getLocale()).promptGuidance}`,
@@ -5343,9 +5350,20 @@ export class MeetingOrchestrator {
 							? [...new Set([...fresh.tagIds, ...resolvedIds])]
 							: resolvedIds
 				}
+				let nextSeriesId: string | null | undefined
+				if (args.seriesId === null || args.seriesId === '') {
+					nextSeriesId = null
+				} else if (typeof args.seriesId === 'string' && args.seriesId.trim()) {
+					const cleanSeries = args.seriesId.trim().toLowerCase()
+					const matchedSeries = this.vault
+						.listSeries()
+						.find((s) => s.id.toLowerCase() === cleanSeries || s.name.toLowerCase() === cleanSeries)
+					if (matchedSeries) nextSeriesId = matchedSeries.id
+				}
 				const updatedSummary = this.vault.updateMeetingMeta(meetingId, {
 					...(nextTitle ? { title: nextTitle } : {}),
 					...(nextDescription !== undefined ? { description: nextDescription } : {}),
+					...(nextSeriesId !== undefined ? { seriesId: nextSeriesId } : {}),
 					...(nextTagIds !== undefined ? { tagIds: nextTagIds } : {}),
 				})
 				if (updatedSummary) {
@@ -5927,6 +5945,21 @@ export class MeetingOrchestrator {
 		}
 	}
 
+	private emitTaxonomyChanges(signal: TaxonomyChangeSignal): void {
+		if (signal.tagsChanged) {
+			this.emit({ type: 'tags_updated', tags: this.vault.listTags() })
+		}
+		if (signal.seriesChanged) {
+			this.emit({ type: 'series_updated', series: this.vault.listSeries() })
+		}
+		for (const mid of signal.updatedMeetingIds ?? []) {
+			const summary = this.vault.getMeetingSummary(mid)
+			if (summary) {
+				this.emit({ type: 'meeting_status', meeting: summary })
+			}
+		}
+	}
+
 	async askCopilot(meetingId: string, question: string): Promise<string> {
 		const detail = this.vault.getMeeting(meetingId)
 		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
@@ -5942,11 +5975,21 @@ export class MeetingOrchestrator {
 		const llm = this.getLlm()
 		const systemPrompt =
 			locale === 'en'
-				? 'You are Rosō meeting copilot. Answer concisely in English based ONLY on the provided pre-meeting materials (agenda, attendees, context), meeting workspace, post-meeting notes, and transcript.'
-				: 'You are Rosō meeting copilot. Answer concisely in Chinese based ONLY on the provided pre-meeting materials (agenda, attendees, context), meeting workspace, post-meeting notes, and transcript. Keep technical identifiers in English.'
+				? 'You are Rosō meeting copilot. Answer concisely in English based ONLY on the provided pre-meeting materials (agenda, attendees, context), meeting workspace, post-meeting notes, and transcript. When the user explicitly asks to view, create, update, merge, or assign labels/tags or meeting series, use the provided taxonomy tools (prefer concise recurring series + cross-cutting labels such as One-One, SOX, Teams).'
+				: 'You are Rosō meeting copilot. Answer concisely in Chinese based ONLY on the provided pre-meeting materials (agenda, attendees, context), meeting workspace, post-meeting notes, and transcript. Keep technical identifiers in English. When the user explicitly asks to view, create, rename, merge, or assign labels/tags or meeting series, call the provided taxonomy tools (pair concise recurring series with orthogonal labels like One-One, SOX, Teams).'
 		const brief = this.getPreMeetingBrief(detail, 3200)
+		const allTags = this.vault.listTags()
+		const allSeries = this.vault.listSeries()
+		const tagNameById = new Map(allTags.map((t) => [t.id, t.name]))
+		const currentTagNames = detail.tagIds
+			.map((id) => tagNameById.get(id))
+			.filter((v): v is string => Boolean(v))
 		const userPrompt = [
-			`Meeting: ${detail.title} (${detail.scene})`,
+			`Meeting: ${detail.title} (${detail.scene}) [id=${detail.id}]`,
+			`Current Series: ${detail.seriesName || '(none)'}`,
+			`Current Tags: ${currentTagNames.length > 0 ? currentTagNames.join(', ') : '(none)'}`,
+			`Available Tags: ${JSON.stringify(allTags.map((t) => ({ id: t.id, name: t.name })))}`,
+			`Available Series: ${JSON.stringify(allSeries.map((s) => ({ id: s.id, name: s.name })))}`,
 			...(detail.description ? [`Description: ${detail.description}`] : []),
 			...(detail.agenda ? [`Agenda: ${detail.agenda}`] : []),
 			...(brief.attendeesBlock ? [`Pre-Meeting Attendees:\n${brief.attendeesBlock}`] : []),
@@ -5958,15 +6001,47 @@ export class MeetingOrchestrator {
 			`Question: ${question.trim()}`,
 		].join('\n\n')
 		let llmUsage: LlmTokenUsage | undefined
+		let toolCallsCount = 0
 		try {
-			const reply = await llm.generateText({
-				systemPrompt,
-				userPrompt,
-				reasoningEffort: 'low',
-				onUsage: (u) => {
-					llmUsage = u
-				},
-			})
+			let reply = ''
+			try {
+				const toolRes = await llm.generateWithTools({
+					systemPrompt,
+					userPrompt,
+					tools: TAXONOMY_MANAGEMENT_TOOLS,
+					reasoningEffort: 'low',
+					maxSteps: 5,
+					executeTool: async (call) => {
+						toolCallsCount += 1
+						const handled = executeTaxonomyTool({
+							vault: this.vault,
+							call,
+							locale,
+							defaultMeetingId: meetingId,
+							onTaxonomyChanged: (sig) => this.emitTaxonomyChanges(sig),
+						})
+						return handled.handled
+							? handled.result
+							: { ok: false, error: `UNKNOWN_TOOL:${call.name}` }
+					},
+					onUsage: (u) => {
+						llmUsage = u
+					},
+				})
+				reply = toolRes.text.trim()
+			} catch {
+				reply = ''
+			}
+			if (!reply) {
+				reply = await llm.generateText({
+					systemPrompt,
+					userPrompt,
+					reasoningEffort: 'low',
+					onUsage: (u) => {
+						llmUsage = u
+					},
+				})
+			}
 			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
 				id: telemetryId,
@@ -5984,6 +6059,7 @@ export class MeetingOrchestrator {
 				model: llm.modelName ?? llm.id,
 				status: 'ok',
 				requestCount: llmUsage?.httpRequests ?? 1,
+				...(toolCallsCount > 0 ? { toolCalls: toolCallsCount } : {}),
 				inputTokens: llmUsage?.inputTokens ?? 0,
 				outputTokens: llmUsage?.outputTokens ?? 0,
 				cachedTokens: llmUsage?.cachedTokens ?? 0,
@@ -6319,6 +6395,7 @@ export class MeetingOrchestrator {
 				question: options.question,
 				locale,
 				glossary,
+				onTaxonomyChanged: (sig) => this.emitTaxonomyChanges(sig),
 			})
 			this.emitTelemetry({
 				id: telemetryId,

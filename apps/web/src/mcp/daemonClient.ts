@@ -35,10 +35,15 @@ export function isAllowedMcpPath(method: string, rawPathAndQuery: string): boole
 	if (upper === 'GET' && pathname === '/api/search') return true
 	if (upper === 'GET' && pathname === '/api/glossary') return true
 	if (upper === 'POST' && pathname === '/api/glossary/terms') return true
+	if ((upper === 'GET' || upper === 'POST') && pathname === '/api/tags') return true
+	if ((upper === 'PATCH' || upper === 'DELETE') && /^\/api\/tags\/[^/]+$/.test(pathname)) {
+		return true
+	}
 	if ((upper === 'GET' || upper === 'POST') && pathname === '/api/series') return true
 	if ((upper === 'PATCH' || upper === 'DELETE') && /^\/api\/series\/[^/]+$/.test(pathname)) {
 		return true
 	}
+	if (upper === 'POST' && /^\/api\/series\/[^/]+\/merge$/.test(pathname)) return true
 	if ((upper === 'GET' || upper === 'POST') && pathname === '/api/people') return true
 	if (
 		(upper === 'GET' || upper === 'PATCH' || upper === 'DELETE') &&

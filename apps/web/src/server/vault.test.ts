@@ -1964,4 +1964,82 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			vault.close()
 		}
 	})
+
+	it('manages orthogonal tags and concise series: resolveOrCreateTagIds, counts, mergeSeries, and upsert/patch by name', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-vault-taxonomy-'))
+		tempDirs.push(dir)
+		const vault = new WorkspaceVault(dir)
+		try {
+			const ids = vault.resolveOrCreateTagIds(['One-One', 'SOX', 'one-one', '   ', 'Teams'])
+			assert.equal(ids.length, 3)
+			// Canonical sort_order ordering ensures case-insensitive/order-independent idempotency
+			assert.deepEqual(vault.resolveOrCreateTagIds(['sox', 'ONE-ONE']), [ids[0], ids[1]])
+
+			const u1 = vault.upsertMeetingByExternalKey({
+				externalKey: 'cal:tax-em-1',
+				title: 'SOX Teams EM weekly meeting',
+				seriesName: 'SOX Teams EM weekly meeting',
+				tagNames: ['SOX', 'Teams'],
+			})
+			assert.equal(u1.created, true)
+			assert.equal(u1.meeting.seriesName, 'SOX Teams EM weekly meeting')
+			assert.equal(u1.meeting.tagIds.length, 2)
+
+			// Idempotent re-upsert with identical tagNames produces changed=false
+			const u1Repeat = vault.upsertMeetingByExternalKey({
+				externalKey: 'cal:tax-em-1',
+				title: 'SOX Teams EM weekly meeting',
+				seriesName: 'SOX Teams EM weekly meeting',
+				tagNames: ['sox', 'teams'],
+			})
+			assert.equal(u1Repeat.created, false)
+			assert.equal(u1Repeat.changed, false)
+
+			// Second meeting in target concise series
+			const emSeries = vault.createSeries({ name: 'EM Weekly', color: 'blue' })
+			const u2 = vault.createMeeting({
+				title: 'EM Weekly #2',
+				seriesId: emSeries.id,
+				tagIds: [ids[1] ?? '', ids[2] ?? ''],
+			})
+
+			// Counts reflect accurate meeting associations
+			const tagsWithCounts = vault.listTagsWithCounts()
+			assert.equal(tagsWithCounts.find((t) => t.name === 'SOX')?.meetingCount, 2)
+			assert.equal(tagsWithCounts.find((t) => t.name === 'One-One')?.meetingCount, 0)
+			const seriesWithCounts = vault.listSeriesWithCounts()
+			assert.equal(seriesWithCounts.find((s) => s.id === u1.meeting.seriesId)?.meetingCount, 1)
+			assert.equal(seriesWithCounts.find((s) => s.id === emSeries.id)?.meetingCount, 1)
+
+			// Merge sprawling series into EM Weekly
+			assert.throws(() => vault.mergeSeries(emSeries.id, emSeries.id), /itself/)
+			assert.throws(() => vault.mergeSeries('missing-src', emSeries.id), /not found/)
+			assert.throws(() => vault.mergeSeries(emSeries.id, 'missing-dst'), /not found/)
+
+			const merged = vault.mergeSeries(u1.meeting.seriesId ?? '', emSeries.id)
+			assert.equal(merged.target.id, emSeries.id)
+			assert.deepEqual(merged.movedMeetingIds, [u1.meeting.id])
+			assert.equal(vault.getMeetingSummary(u1.meeting.id)?.seriesId, emSeries.id)
+			assert.equal(vault.getMeetingSummary(u1.meeting.id)?.seriesName, 'EM Weekly')
+			assert.equal(vault.listSeriesWithCounts().find((s) => s.id === emSeries.id)?.meetingCount, 2)
+			assert.equal(
+				vault.listSeries().some((s) => s.id === u1.meeting.seriesId),
+				false,
+			)
+			// FTS updated so searching by new series name finds the moved meeting
+			assert.ok(vault.searchVault('EM Weekly').some((h) => h.meeting.id === u1.meeting.id))
+
+			// updateMeetingOpenMeta accepts seriesName + tagNames
+			const patched = vault.updateMeetingOpenMeta(u2.id, {
+				seriesName: "Ronnie's One One",
+				tagNames: ['One-One', 'Leadership'],
+			})
+			assert.equal(patched.changed, true)
+			assert.equal(patched.meeting.seriesName, "Ronnie's One One")
+			assert.equal(patched.meeting.tagIds.length, 2)
+			assert.ok(vault.listTags().some((t) => t.name === 'Leadership'))
+		} finally {
+			vault.close()
+		}
+	})
 })

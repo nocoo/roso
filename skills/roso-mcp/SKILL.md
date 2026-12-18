@@ -30,7 +30,7 @@ On `initialize`, Rosō returns concise protocol `instructions` directly in the h
 Implemented in [apps/web/src/mcp/httpTransport.ts](../../apps/web/src/mcp/httpTransport.ts), [apps/web/src/mcp/daemonClient.ts](../../apps/web/src/mcp/daemonClient.ts), and [apps/web/src/mcp/server.ts](../../apps/web/src/mcp/server.ts):
 
 - **Strict loopback transport**: `POST /mcp` validates both `Host` and `Origin` headers to loopback hosts only (`127.0.0.1`, `localhost`, `[::1]`) to block DNS rebinding and cross-site browser requests; payloads are capped at `4 MiB` (to accommodate base64 avatar injection); internal loopback calls disable HTTP `3xx` redirects (`redirect: 'manual'`).
-- **Strict route allowlist**: Proxies only `/api/meetings*`, `/api/series*`, `/api/people*`, `/api/actions*`, `/api/search`, and `/api/glossary*`. Never exposes `/api/settings*`, `/api/sync*`, `/api/providers*`, live recording controls, or `~/.roso/app.sqlite` secrets.
+- **Strict route allowlist**: Proxies only `/api/meetings*`, `/api/tags*`, `/api/series*`, `/api/people*`, `/api/actions*`, `/api/search`, and `/api/glossary*`. Never exposes `/api/settings*`, `/api/sync*`, `/api/providers*`, live recording controls, or `~/.roso/app.sqlite` secrets.
 - **No direct SQLite access**: External scripts must always go through `/mcp` or Daemon HTTP so single-writer queues, Markdown dual-writes, Trigram FTS5 indexes, and Cloud Sync dirty flags stay consistent.
 - **No secrets in `metadata`**: `metadata` is persisted in plain text in `meta.json` and Cloud Sync R2 bundles—never store tokens, signed URLs, or passwords there.
 
@@ -78,13 +78,17 @@ Whether the user plans to attend a meeting (rendered on the Day/Week Calendar vi
 
 Writable via `upsert_meeting` or `update_meeting` (works even after a meeting is live or completed). Omitting `attendance` on updates preserves the existing value (respecting any manual change the user made in Rosō).
 
-### Series Palette (`color`) & Reuse Strategy
+### Labels (Tags) + Series Taxonomy (Prevent Series Sprawl)
 
-Valid series colors (rendered per-series on the Day/Week Calendar view): `violet`, `blue`, `teal`, `rose`, `amber`, `success`, `info`, `warning`, `danger`, `slate`.
+Valid tag/series colors: `violet`, `blue`, `teal`, `rose`, `amber`, `success`, `info`, `warning`, `danger`, `slate`.
 
-- **Call `list_series` first** and reuse matching existing series whenever possible instead of creating a new series per one-off meeting.
-- For genuine recurring meetings or multi-episode topics, use `create_series` / `update_series` to maintain a clean `name`, concise `description`, and distinct `color` (omitting `color` on `create_series` automatically assigns the least-used color).
-- Leave `seriesId` / `seriesName` unset (or pass `seriesId: null` to `update_meeting`) for true one-off meetings.
+Always combine **Labels (Tags)** and **Series** orthogonally instead of letting meeting series grow unboundedly:
+
+- **Labels (Tags)** = cross-cutting facets for filtering across meetings (org, product, format, theme): e.g. `One-One`, `SOX`, `OPG`, `Teams`, `Scrum`, `Whiteboard`, `OMTS`, `AI Native`, `AI学习`, `Leadership`. Call `list_tags` first and reuse existing labels (or pass `tagNames` directly on `upsert_meeting` / `update_meeting`).
+- **Series** = concise recurring meeting cadence (not a full calendar invite title stuffed with org prefixes):
+  - Example 1: `"Ronnie’s 1:1 with Zheng"` → Tag: `["One-One"]`, Series: `"Ronnie's One One"` (so all 1:1s with anyone are filterable via the `One-One` label).
+  - Example 2: `"SOX Teams EM weekly meeting"` → Tags: `["SOX", "Teams"]`, Series: `"EM Weekly"`.
+- **Call `list_series` and `list_tags` first**: reuse matching series/tags, use `merge_series` to consolidate duplicates, and leave `seriesId` / `seriesName` unset (or `null`) for true one-off meetings (tag them instead).
 
 ### Schedule, `scene`, and `mode`
 
@@ -92,7 +96,7 @@ Valid series colors (rendered per-series on the Day/Week Calendar view): `violet
 - **`scene` enum** (pick the closest fit instead of defaulting every event to `技术评审`): `技术评审`, `1v1`, `周会`, `客户交流`, `医疗问诊`, `家庭讨论`, `讲座`, `学习课程`.
 - **`mode` enum**: `dual` (default, mic + speaker), `mic`, `remote` (recommended for listen-only talks/webinars).
 
-## 19 MCP Tools
+## 24 MCP Tools
 
 | Phase | Tool | Key Arguments | Idempotency & Guardrails |
 | --- | --- | --- | --- |
@@ -100,12 +104,17 @@ Valid series colors (rendered per-series on the Day/Week Calendar view): `violet
 | People | `upsert_person` | `name`, `personId?`, `aliases?`, `avatar?`, `avatarBase64?`, `avatarMimeType?`, `title?`, `background?`, `email?`, `color?` | Idempotent on `personId` → `email` → `name`/`alias`; stores base64/data-URL avatars locally under `<Workspace>/.roso/avatars/` and propagates updates to linked meetings. |
 | People | `update_person` | `personId`, `name?`, `aliases?`, `avatar?` (`null` clears), `avatarBase64?`, `avatarMimeType?`, `title?`, `background?`, `email?`, `color?` (`null` resets auto hash) | Updates an existing directory person (`404` if missing) and propagates changes across linked meetings. |
 | People | `delete_person` | `personId` | Removes a person from the directory and deletes any local avatar file; linked meetings retain attendee names with `personId` cleared. |
+| Tags | `list_tags` | *(none)* | Lists all workspace labels/tags (`id`, `name`, `color`, `sortOrder`). |
+| Tags | `create_tag` | `name`, `color?` | Idempotent on case-insensitive `name`; auto-picks a balanced color when omitted. |
+| Tags | `update_tag` | `tagId`, `name?`, `color?` | Renames or recolors an existing tag (`404` if missing, `400` on duplicate name). |
+| Tags | `delete_tag` | `tagId` | Removes a tag while leaving meetings intact. |
 | Series | `list_series` | *(none)* | Lists all meeting series with `id`, `name`, `color`, `description`, `createdAt`, `updatedAt`. |
 | Series | `create_series` | `name`, `color?`, `description?` | Idempotent on case-insensitive `name`; auto-picks a distinct color when `color` is omitted. |
 | Series | `update_series` | `seriesId`, `name?`, `color?`, `description?` | Updates an existing series (`404` if missing, `409` on case-insensitive name collision). |
 | Series | `delete_series` | `seriesId` | Deletes a series; linked meetings remain intact with `seriesId` cleared (`NULL`). |
-| Pre | `upsert_meeting` | `externalKey`, `title?`, `scene?`, `mode?`, `scheduledStartAt?`, `scheduledEndAt?`, `attendance?`, `seriesId?`, `seriesName?`, `tagIds?`, `agenda?`, `description?`, `attendees?`, `metadata?` | Idempotent on `externalKey`; returns `changed: false` when unchanged. Locked/live/completed meetings still update `attendance` and shallow-merge `metadata` while reporting `skippedFields`. |
-| Pre / Shared | `update_meeting` | `meetingId` or `externalKey`, `title?`, `scene?`, `mode?`, `seriesId?`, `tagIds?`, `scheduledStartAt?`, `scheduledEndAt?`, `attendance?`, `agenda?`, `description?`, `attendees?`, `metadata?` | Modifies an existing meeting (supports clearing `seriesId` / schedule times with `null`). `title`, `seriesId`, `tagIds`, `attendance`, and `metadata` remain editable across statuses. |
+| Series | `merge_series` | `sourceSeriesId`, `targetSeriesId` | Atomically moves all meetings from `sourceSeriesId` into `targetSeriesId` and deletes `sourceSeriesId`. |
+| Pre | `upsert_meeting` | `externalKey`, `title?`, `scene?`, `mode?`, `scheduledStartAt?`, `scheduledEndAt?`, `attendance?`, `seriesId?`, `seriesName?`, `tagIds?`, `tagNames?`, `agenda?`, `description?`, `attendees?`, `metadata?` | Idempotent on `externalKey`; returns `changed: false` when unchanged. `tagNames` auto-resolve/create labels. Locked/live/completed meetings still update `attendance` and shallow-merge `metadata` while reporting `skippedFields`. |
+| Pre / Shared | `update_meeting` | `meetingId` or `externalKey`, `title?`, `scene?`, `mode?`, `seriesId?`, `seriesName?`, `tagIds?`, `tagNames?`, `scheduledStartAt?`, `scheduledEndAt?`, `attendance?`, `agenda?`, `description?`, `attendees?`, `metadata?` | Modifies an existing meeting (supports clearing `seriesId` / schedule times with `null`). `title`, `seriesId`/`seriesName`, `tagIds`/`tagNames`, `attendance`, and `metadata` remain editable across statuses. |
 | Pre | `append_meeting_context` | `meetingId` or `externalKey`, `content`, `sectionId?`, `title?`, `mode?` (`upsert_section` \| `append` \| `replace`) | `upsert_section` requires `sectionId` (`^[a-z0-9][a-z0-9_-]{0,63}$`); writes only inside `<!-- roso:external-sections -->` tail (`<= 32 KiB`/write, `<= 128 KiB`/meeting) and indexes into FTS5. |
 | Pre | `list_upcoming_meetings` | `from?`, `to?`, `limit?` | Lists `pre` meetings sorted by `(scheduledStartAt ASC, id ASC)` for multi-day schedule queries. |
 | Shared | `update_glossary` | `action` (`get` \| `add`), `terms?` | `add` atomically deduplicates up to 100 terms (`<= 120` chars each) into `<Workspace>/glossary.md` without removing existing terms. |

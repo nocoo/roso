@@ -191,6 +191,7 @@ export interface UpsertMeetingInput {
 	seriesId?: string | null
 	seriesName?: string
 	tagIds?: string[]
+	tagNames?: string[]
 	agenda?: string
 	description?: string
 	scheduledStartAt?: string
@@ -214,7 +215,9 @@ export interface OpenMeetingPatchInput {
 	agenda?: string
 	mode?: RecordingMode
 	seriesId?: string | null
+	seriesName?: string
 	tagIds?: string[]
+	tagNames?: string[]
 	scheduledStartAt?: string | null
 	scheduledEndAt?: string | null
 	attendance?: MeetingAttendance
@@ -921,6 +924,29 @@ export class WorkspaceVault {
 		return deleted
 	}
 
+	resolveOrCreateTagIds(tagNames: readonly string[] | undefined): string[] {
+		if (!tagNames || tagNames.length === 0) return []
+		const ids: string[] = []
+		const seen = new Set<string>()
+		for (const raw of tagNames) {
+			const clean = raw.trim().slice(0, 32)
+			if (!clean) continue
+			const key = clean.toLowerCase()
+			if (seen.has(key)) continue
+			seen.add(key)
+			ids.push(this.createTag({ name: clean }).id)
+		}
+		return this.normalizeTagIds(ids)
+	}
+
+	listTagsWithCounts(): Array<WorkspaceTag & { meetingCount: number }> {
+		const rows = this.db
+			.prepare('SELECT tag_id, COUNT(*) AS cnt FROM meeting_tags GROUP BY tag_id')
+			.all() as Array<{ tag_id: string; cnt: number }>
+		const counts = new Map(rows.map((r) => [r.tag_id, Number(r.cnt)]))
+		return this.listTags().map((t) => ({ ...t, meetingCount: counts.get(t.id) ?? 0 }))
+	}
+
 	private normalizeTagIds(tagIds: readonly string[] | undefined): string[] {
 		if (!tagIds || tagIds.length === 0) return []
 		const wanted = new Set(tagIds)
@@ -1110,6 +1136,73 @@ export class WorkspaceVault {
 			this.markSyncDirty('series', seriesId, 'delete', true)
 		}
 		return deleted
+	}
+
+	listSeriesWithCounts(): Array<MeetingSeries & { meetingCount: number }> {
+		const rows = this.db
+			.prepare(
+				'SELECT series_id, COUNT(*) AS cnt FROM meetings WHERE series_id IS NOT NULL GROUP BY series_id',
+			)
+			.all() as Array<{ series_id: string; cnt: number }>
+		const counts = new Map(rows.map((r) => [r.series_id, Number(r.cnt)]))
+		return this.listSeries().map((s) => ({ ...s, meetingCount: counts.get(s.id) ?? 0 }))
+	}
+
+	mergeSeries(
+		sourceSeriesId: string,
+		targetSeriesId: string,
+	): { target: MeetingSeries; movedMeetingIds: string[] } {
+		if (sourceSeriesId === targetSeriesId) {
+			throw new OpenPlatformValidationError(
+				'SERIES_MERGE_SELF',
+				'Cannot merge a meeting series into itself',
+			)
+		}
+		const source = this.getSeries(sourceSeriesId)
+		if (!source) {
+			throw new OpenPlatformNotFoundError(
+				'SERIES_NOT_FOUND',
+				`Source meeting series not found: ${sourceSeriesId}`,
+			)
+		}
+		const target = this.getSeries(targetSeriesId)
+		if (!target) {
+			throw new OpenPlatformNotFoundError(
+				'SERIES_NOT_FOUND',
+				`Target meeting series not found: ${targetSeriesId}`,
+			)
+		}
+		const movedRows = this.db
+			.prepare('SELECT id FROM meetings WHERE series_id = ?')
+			.all(sourceSeriesId) as Array<{ id: string }>
+		const movedMeetingIds = movedRows.map((r) => r.id)
+		const nowIso = new Date().toISOString()
+
+		this.transaction(() => {
+			if (movedMeetingIds.length > 0) {
+				this.db
+					.prepare('UPDATE meetings SET series_id = ?, updated_at = ? WHERE series_id = ?')
+					.run(targetSeriesId, nowIso, sourceSeriesId)
+				for (const meetingId of movedMeetingIds) {
+					this.refreshFtsForMeeting(meetingId)
+					this.markSyncDirty('meeting', meetingId, 'upsert')
+				}
+			}
+			this.db.prepare('DELETE FROM meeting_series WHERE id = ?').run(sourceSeriesId)
+			this.markSyncDirty('series', sourceSeriesId, 'delete', true)
+		})
+
+		for (const meetingId of movedMeetingIds) {
+			const updated = this.getMeetingSummary(meetingId)
+			if (updated) {
+				this.writeMeetingMetaAndContext(updated, this.loadAnnotationsForMeeting(meetingId))
+			}
+		}
+
+		return {
+			target: (this.getSeries(targetSeriesId) ?? target) as MeetingSeries,
+			movedMeetingIds,
+		}
 	}
 
 	private mapPersonRow(
@@ -3325,12 +3418,19 @@ export class WorkspaceVault {
 			if (!seriesId && input.seriesName?.trim()) {
 				seriesId = this.createSeries(input.seriesName).id
 			}
+			const resolvedTagIds =
+				input.tagIds !== undefined || input.tagNames !== undefined
+					? this.normalizeTagIds([
+							...(input.tagIds ?? []),
+							...this.resolveOrCreateTagIds(input.tagNames),
+						])
+					: undefined
 			const created = this.createMeeting({
 				title: input.title,
 				scene: input.scene,
 				mode: input.mode,
 				seriesId,
-				tagIds: input.tagIds,
+				tagIds: resolvedTagIds,
 				agenda: input.agenda,
 				description: input.description,
 				scheduledStartAt: input.scheduledStartAt,
@@ -3359,7 +3459,7 @@ export class WorkspaceVault {
 			recordSkipped(input.agenda !== undefined, 'agenda')
 			recordSkipped(input.description !== undefined, 'description')
 			recordSkipped(input.seriesId !== undefined || input.seriesName !== undefined, 'seriesId')
-			recordSkipped(input.tagIds !== undefined, 'tagIds')
+			recordSkipped(input.tagIds !== undefined || input.tagNames !== undefined, 'tagIds')
 			recordSkipped(input.attendees !== undefined, 'attendees')
 
 			const nextAttendance =
@@ -3409,8 +3509,13 @@ export class WorkspaceVault {
 			input.scheduledStartAt !== undefined ? input.scheduledStartAt : existing.scheduledStartAt,
 			input.scheduledEndAt !== undefined ? input.scheduledEndAt : existing.scheduledEndAt,
 		)
-		const nextTagIds =
-			input.tagIds !== undefined ? this.normalizeTagIds(input.tagIds) : existing.tagIds
+		const hasTagPatch = input.tagIds !== undefined || input.tagNames !== undefined
+		const nextTagIds = hasTagPatch
+			? this.normalizeTagIds([
+					...(input.tagIds ?? []),
+					...this.resolveOrCreateTagIds(input.tagNames),
+				])
+			: existing.tagIds
 		const nextAttendees =
 			input.attendees !== undefined
 				? this.resolveAndSyncMeetingAttendees(input.attendees)
@@ -3436,13 +3541,13 @@ export class WorkspaceVault {
 		} else if (input.seriesName?.trim()) {
 			const existingSer = this.db
 				.prepare('SELECT id, name FROM meeting_series WHERE LOWER(name) = LOWER(?)')
-				.get(input.seriesName.trim().slice(0, 60)) as { id: string; name: string } | undefined
+				.get(input.seriesName.trim().slice(0, 80)) as { id: string; name: string } | undefined
 			if (existingSer) {
 				nextSeriesId = existingSer.id
 				nextSeriesName = existingSer.name
 			} else {
 				pendingSeriesCreateName = input.seriesName
-				nextSeriesName = input.seriesName.trim().slice(0, 60)
+				nextSeriesName = input.seriesName.trim().slice(0, 80)
 			}
 		}
 
@@ -3474,8 +3579,7 @@ export class WorkspaceVault {
 			nextSeriesId = this.createSeries(pendingSeriesCreateName).id
 		}
 
-		const tagsChanged =
-			input.tagIds !== undefined && !canonicalJsonEqual(existing.tagIds, nextTagIds)
+		const tagsChanged = hasTagPatch && !canonicalJsonEqual(existing.tagIds, nextTagIds)
 		const attendeesChanged =
 			input.attendees !== undefined && !canonicalJsonEqual(existing.attendees ?? [], nextAttendees)
 		const fieldsChanged =
@@ -3528,7 +3632,7 @@ export class WorkspaceVault {
 					updatedAt,
 					existing.id,
 				)
-			if (input.tagIds !== undefined) {
+			if (hasTagPatch) {
 				this.replaceMeetingTags(existing.id, nextTagIds)
 			}
 			this.refreshFtsForMeeting(existing.id)
@@ -3573,18 +3677,26 @@ export class WorkspaceVault {
 			typeof patch.title === 'string' && patch.title.trim()
 				? patch.title.trim().slice(0, 120)
 				: existing.title
-		const nextSeriesId =
-			patch.seriesId === undefined
-				? (existing.seriesId ?? null)
-				: patch.seriesId === null || patch.seriesId === ''
-					? null
-					: ((
-							this.db.prepare('SELECT id FROM meeting_series WHERE id = ?').get(patch.seriesId) as
-								| { id: string }
-								| undefined
-						)?.id ?? null)
-		const nextTagIds =
-			patch.tagIds !== undefined ? this.normalizeTagIds(patch.tagIds) : existing.tagIds
+		let nextSeriesId: string | null = existing.seriesId ?? null
+		if (patch.seriesId === null || patch.seriesId === '') {
+			nextSeriesId = null
+		} else if (patch.seriesId !== undefined) {
+			nextSeriesId =
+				(
+					this.db.prepare('SELECT id FROM meeting_series WHERE id = ?').get(patch.seriesId) as
+						| { id: string }
+						| undefined
+				)?.id ?? null
+		} else if (patch.seriesName?.trim()) {
+			nextSeriesId = this.createSeries(patch.seriesName).id
+		}
+		const hasTagPatch = patch.tagIds !== undefined || patch.tagNames !== undefined
+		const nextTagIds = hasTagPatch
+			? this.normalizeTagIds([
+					...(patch.tagIds ?? []),
+					...this.resolveOrCreateTagIds(patch.tagNames),
+				])
+			: existing.tagIds
 		const metaMerge = shallowMergeMetadata(existing.metadata, patch.metadata, MAX_METADATA_BYTES)
 
 		let nextScene = existing.scene
@@ -3657,8 +3769,7 @@ export class WorkspaceVault {
 			}
 		}
 
-		const tagsChanged =
-			patch.tagIds !== undefined && !canonicalJsonEqual(existing.tagIds, nextTagIds)
+		const tagsChanged = hasTagPatch && !canonicalJsonEqual(existing.tagIds, nextTagIds)
 		const dbChanged =
 			nextTitle !== existing.title ||
 			nextScene !== existing.scene ||
@@ -3716,7 +3827,7 @@ export class WorkspaceVault {
 					updatedAt,
 					existing.id,
 				)
-			if (patch.tagIds !== undefined) {
+			if (hasTagPatch) {
 				this.replaceMeetingTags(existing.id, nextTagIds)
 			}
 			const updatedSummary = this.getMeetingSummary(existing.id) as MeetingSummary

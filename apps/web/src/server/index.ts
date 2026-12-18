@@ -149,6 +149,7 @@ const UpsertMeetingSchema = z.object({
 	seriesId: z.string().max(120).nullable().optional(),
 	seriesName: z.string().trim().min(1).max(80).optional(),
 	tagIds: z.array(z.string().max(120)).optional(),
+	tagNames: z.array(z.string().trim().min(1).max(32)).max(30).optional(),
 	agenda: z.string().max(20_000).optional(),
 	description: z.string().max(4000).optional(),
 	scheduledStartAt: z.string().max(64).optional(),
@@ -187,7 +188,9 @@ const UpdateMeetingSchema = z.object({
 	scene: z.enum(MEETING_SCENES as unknown as [MeetingScene, ...MeetingScene[]]).optional(),
 	mode: z.enum(['dual', 'mic', 'remote']).optional(),
 	seriesId: z.string().max(120).nullable().optional(),
+	seriesName: z.string().trim().min(1).max(80).optional(),
 	tagIds: z.array(z.string().max(120)).optional(),
+	tagNames: z.array(z.string().trim().min(1).max(32)).max(30).optional(),
 	agenda: z.string().max(20_000).optional(),
 	description: z.string().max(4000).optional(),
 	scheduledStartAt: z.string().max(64).nullable().optional(),
@@ -1216,6 +1219,39 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				return
 			}
 
+			const seriesMergeMatch = path.match(/^\/api\/series\/([^/]+)\/merge$/)
+			if (method === 'POST' && seriesMergeMatch?.[1]) {
+				const sourceSeriesId = decodeURIComponent(seriesMergeMatch[1])
+				const body = (await readJsonBody(req)) as Record<string, unknown>
+				const targetSeriesId =
+					typeof body?.targetSeriesId === 'string' ? body.targetSeriesId.trim() : ''
+				if (!targetSeriesId) {
+					sendJson(res, 400, { error: 'INVALID_SERIES_MERGE', message: 'targetSeriesId required' })
+					return
+				}
+				const result = vault.mergeSeries(sourceSeriesId, targetSeriesId)
+				const series = vault.listSeries()
+				broadcast({ type: 'series_updated', series })
+				for (const meetingId of result.movedMeetingIds) {
+					const summary = vault.getMeetingSummary(meetingId)
+					if (summary) {
+						const lifecycle = orchestrator.getMeetingLifecycle(meetingId, { summary })
+						broadcast({
+							type: 'meeting_status',
+							meeting: lifecycle ? { ...summary, lifecycle } : summary,
+						})
+					}
+				}
+				sendJson(res, 200, {
+					ok: true,
+					target: result.target,
+					movedCount: result.movedMeetingIds.length,
+					movedMeetingIds: result.movedMeetingIds,
+					series,
+				})
+				return
+			}
+
 			const seriesItemMatch = path.match(/^\/api\/series\/([^/]+)$/)
 			if (method === 'PATCH' && seriesItemMatch?.[1]) {
 				const seriesId = decodeURIComponent(seriesItemMatch[1])
@@ -1440,6 +1476,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					return
 				}
 				const prevSeriesCount = vault.listSeries().length
+				const prevTagCount = vault.listTags().length
 				const result = vault.upsertMeetingByExternalKey(parsed.data, {
 					isEditable: (s) =>
 						orchestrator.getMeetingLifecycle(s.id, { summary: s })?.editableForPreSync ??
@@ -1448,6 +1485,10 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				const nextSeriesList = vault.listSeries()
 				if (nextSeriesList.length !== prevSeriesCount) {
 					broadcast({ type: 'series_updated', series: nextSeriesList })
+				}
+				const nextTagList = vault.listTags()
+				if (nextTagList.length !== prevTagCount) {
+					broadcast({ type: 'tags_updated', tags: nextTagList })
 				}
 				const lifecycle = orchestrator.getMeetingLifecycle(result.meeting.id, {
 					summary: result.meeting,
@@ -1606,11 +1647,21 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					sendJson(res, 400, { error: 'INVALID_MEETING_UPDATE', issues: parsed.error.issues })
 					return
 				}
+				const prevSeriesCount = vault.listSeries().length
+				const prevTagCount = vault.listTags().length
 				const result = vault.updateMeetingOpenMeta(idOrKey, parsed.data, {
 					isEditable: (s) =>
 						orchestrator.getMeetingLifecycle(s.id, { summary: s })?.editableForPreSync ??
 						s.status === 'pre',
 				})
+				const nextSeriesList = vault.listSeries()
+				if (nextSeriesList.length !== prevSeriesCount) {
+					broadcast({ type: 'series_updated', series: nextSeriesList })
+				}
+				const nextTagList = vault.listTags()
+				if (nextTagList.length !== prevTagCount) {
+					broadcast({ type: 'tags_updated', tags: nextTagList })
+				}
 				const summary = vault.getMeetingSummary(result.meeting.id)
 				const lifecycle = orchestrator.getMeetingLifecycle(result.meeting.id, {
 					summary: summary ?? result.meeting,

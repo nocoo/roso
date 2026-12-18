@@ -11,10 +11,12 @@ import {
 	buildVaultAiUserPrompt,
 	DEFAULT_VAULT_AI_SCOPE,
 	deriveVaultAiThreadTitle,
+	executeTaxonomyTool,
 	executeVaultAiTool,
 	filterMeetingsByVaultAiScope,
 	parseScheduleBound,
 	runVaultAiTurn,
+	type TaxonomyChangeSignal,
 } from './vaultAi.ts'
 
 const tempDirs: string[] = []
@@ -604,10 +606,45 @@ describe('vaultAi domain helpers & agentic runner', () => {
 		assert.match(buildVaultAiSystemPrompt('qa', 'zh', []), /query_schedule/)
 		assert.match(buildVaultAiSystemPrompt('qa', 'en', []), /query_schedule/)
 
-		// 6. read_meeting_detail includes schedule status, attendance, and localWindow
+		// 6. read_meeting_detail includes schedule status, attendance, tags, and localWindow
+		const tagSox = vault.createTag({ name: 'SOX', color: 'violet' })
+		vault.updateMeetingMeta(todayMorning.id, { tagIds: [tagSox.id] })
+		const refreshedAll = vault.listMeetings()
+		const byTagZh = executeVaultAiTool({
+			vault,
+			scopedMeetings: refreshedAll,
+			call: {
+				id: 'tc-sched-tag-zh',
+				name: 'query_schedule',
+				arguments: { tag: 'SOX' },
+			},
+			locale: 'zh',
+			citations: new Map(),
+			toolTrace: trace,
+		}) as { total: number; meetings: Array<{ meetingId: string; tags: string[] }> }
+		assert.equal(byTagZh.total, 1)
+		assert.equal(byTagZh.meetings[0]?.meetingId, todayMorning.id)
+		assert.deepEqual(byTagZh.meetings[0]?.tags, ['SOX'])
+		assert.match(trace[trace.length - 1]?.summary ?? '', /标签:SOX/)
+
+		const byTagEn = executeVaultAiTool({
+			vault,
+			scopedMeetings: refreshedAll,
+			call: {
+				id: 'tc-sched-tag-en',
+				name: 'query_schedule',
+				arguments: { tag: 'sox' },
+			},
+			locale: 'en',
+			citations: new Map(),
+			toolTrace: trace,
+		}) as { total: number }
+		assert.equal(byTagEn.total, 1)
+		assert.match(trace[trace.length - 1]?.summary ?? '', /tag:sox/)
+
 		const detail = executeVaultAiTool({
 			vault,
-			scopedMeetings: all,
+			scopedMeetings: refreshedAll,
 			call: {
 				id: 'tc-sched-detail',
 				name: 'read_meeting_detail',
@@ -620,7 +657,440 @@ describe('vaultAi domain helpers & agentic runner', () => {
 		assert.equal(detail.status, 'pre')
 		assert.equal(detail.attendance, 'attending')
 		assert.equal(detail.localWindow, '2026-12-18 10:00-10:30')
+		assert.deepEqual(detail.tags, ['SOX'])
 
 		vault.close()
+	})
+
+	it('executes taxonomy management tools (tags, series, merge, meeting assignment) with scope enforcement and change signals', () => {
+		const dir = makeTempDir('roso-vai-taxonomy-')
+		const vault = new WorkspaceVault(dir)
+		try {
+			const { tagArch, serCore, m1, m2 } = seedVaultFixtures(vault)
+			const all = vault.listMeetings({ limit: 50 })
+			const signals: TaxonomyChangeSignal[] = []
+			const trace: VaultAiToolTrace[] = []
+			const citations = new Map<string, VaultAiCitation>()
+
+			// Unrelated tool returns handled: false
+			assert.equal(
+				executeTaxonomyTool({
+					vault,
+					call: { id: 'u1', name: 'search_meetings', arguments: {} },
+					locale: 'en',
+				}).handled,
+				false,
+			)
+
+			// 1. list_tags_and_series (zh & en)
+			const listZh = executeVaultAiTool({
+				vault,
+				scopedMeetings: all,
+				call: { id: 'tx-1', name: 'list_tags_and_series', arguments: {} },
+				citations,
+				toolTrace: trace,
+				locale: 'zh',
+				onTaxonomyChanged: (s) => signals.push(s),
+			}) as { tags: Array<{ name: string; meetingCount: number }>; series: Array<{ name: string }> }
+			assert.equal(listZh.tags.length, 2)
+			assert.equal(listZh.series.length, 1)
+			assert.match(trace[trace.length - 1]?.summary ?? '', /查看标签/)
+
+			executeVaultAiTool({
+				vault,
+				scopedMeetings: all,
+				call: { id: 'tx-1b', name: 'list_tags_and_series', arguments: {} },
+				citations,
+				toolTrace: trace,
+				locale: 'en',
+			})
+			assert.match(trace[trace.length - 1]?.summary ?? '', /Listed 2 tag/)
+
+			// 2. manage_tag: create, update, delete & validation errors
+			assert.equal(
+				(
+					executeVaultAiTool({
+						vault,
+						scopedMeetings: all,
+						call: {
+							id: 'tx-t-err1',
+							name: 'manage_tag',
+							arguments: { action: 'create', name: '' },
+						},
+						citations,
+						toolTrace: trace,
+						locale: 'en',
+					}) as { error: string }
+				).error,
+				'TAG_NAME_REQUIRED',
+			)
+			const createdTag = executeVaultAiTool({
+				vault,
+				scopedMeetings: all,
+				call: {
+					id: 'tx-t-c',
+					name: 'manage_tag',
+					arguments: { action: 'create', name: 'One-One', color: 'rose' },
+				},
+				citations,
+				toolTrace: trace,
+				locale: 'en',
+				onTaxonomyChanged: (s) => signals.push(s),
+			}) as { ok: boolean; tag: { id: string; name: string; color: string } }
+			assert.equal(createdTag.ok, true)
+			assert.equal(createdTag.tag.color, 'rose')
+
+			const updatedTag = executeVaultAiTool({
+				vault,
+				scopedMeetings: all,
+				call: {
+					id: 'tx-t-u',
+					name: 'manage_tag',
+					arguments: {
+						action: 'update',
+						tagId: createdTag.tag.id,
+						name: '1-on-1',
+						color: 'violet',
+					},
+				},
+				citations,
+				toolTrace: trace,
+				locale: 'zh',
+				onTaxonomyChanged: (s) => signals.push(s),
+			}) as { ok: boolean; tag: { name: string; color: string } }
+			assert.equal(updatedTag.ok, true)
+			assert.equal(updatedTag.tag.name, '1-on-1')
+			assert.equal(updatedTag.tag.color, 'violet')
+
+			assert.equal(
+				(
+					executeVaultAiTool({
+						vault,
+						scopedMeetings: all,
+						call: {
+							id: 'tx-t-u-miss',
+							name: 'manage_tag',
+							arguments: { action: 'update', name: 'NoSuchTag' },
+						},
+						citations,
+						toolTrace: trace,
+						locale: 'en',
+					}) as { error: string }
+				).error,
+				'TAG_NOT_FOUND',
+			)
+			assert.equal(
+				(
+					executeVaultAiTool({
+						vault,
+						scopedMeetings: all,
+						call: {
+							id: 'tx-t-u-miss2',
+							name: 'manage_tag',
+							arguments: { action: 'update', tagId: 'tag-missing' },
+						},
+						citations,
+						toolTrace: trace,
+						locale: 'en',
+					}) as { error: string }
+				).error,
+				'TAG_NOT_FOUND',
+			)
+
+			const deletedTag = executeVaultAiTool({
+				vault,
+				scopedMeetings: all,
+				call: { id: 'tx-t-d', name: 'manage_tag', arguments: { action: 'delete', name: '1-on-1' } },
+				citations,
+				toolTrace: trace,
+				locale: 'en',
+				onTaxonomyChanged: (s) => signals.push(s),
+			}) as { ok: boolean }
+			assert.equal(deletedTag.ok, true)
+			assert.equal(
+				(
+					executeVaultAiTool({
+						vault,
+						scopedMeetings: all,
+						call: {
+							id: 'tx-t-d-miss',
+							name: 'manage_tag',
+							arguments: { action: 'delete', name: 'Missing' },
+						},
+						citations,
+						toolTrace: trace,
+						locale: 'zh',
+					}) as { error: string }
+				).error,
+				'TAG_NOT_FOUND',
+			)
+			assert.match(
+				(
+					executeVaultAiTool({
+						vault,
+						scopedMeetings: all,
+						call: { id: 'tx-t-bad', name: 'manage_tag', arguments: { action: 'bogus' } },
+						citations,
+						toolTrace: trace,
+						locale: 'zh',
+					}) as { error: string }
+				).error,
+				/INVALID_ACTION/,
+			)
+
+			// 3. manage_series: create, update, merge, delete & errors
+			assert.equal(
+				(
+					executeVaultAiTool({
+						vault,
+						scopedMeetings: all,
+						call: {
+							id: 'tx-s-err',
+							name: 'manage_series',
+							arguments: { action: 'create', name: '' },
+						},
+						citations,
+						toolTrace: trace,
+						locale: 'zh',
+					}) as { error: string }
+				).error,
+				'SERIES_NAME_REQUIRED',
+			)
+			const createdSeries = executeVaultAiTool({
+				vault,
+				scopedMeetings: all,
+				call: {
+					id: 'tx-s-c',
+					name: 'manage_series',
+					arguments: {
+						action: 'create',
+						name: 'EM Weekly',
+						color: 'blue',
+						description: 'Weekly EM sync',
+					},
+				},
+				citations,
+				toolTrace: trace,
+				locale: 'zh',
+				onTaxonomyChanged: (s) => signals.push(s),
+			}) as { ok: boolean; series: { id: string; name: string } }
+			assert.equal(createdSeries.ok, true)
+
+			const updatedSeries = executeVaultAiTool({
+				vault,
+				scopedMeetings: all,
+				call: {
+					id: 'tx-s-u',
+					name: 'manage_series',
+					arguments: {
+						action: 'update',
+						seriesId: 'EM Weekly',
+						name: 'EM Weekly Sync',
+						color: 'teal',
+						description: 'Updated EM sync',
+					},
+				},
+				citations,
+				toolTrace: trace,
+				locale: 'en',
+				onTaxonomyChanged: (s) => signals.push(s),
+			}) as { ok: boolean; series: { name: string; color: string } }
+			assert.equal(updatedSeries.ok, true)
+			assert.equal(updatedSeries.series.name, 'EM Weekly Sync')
+
+			assert.equal(
+				(
+					executeVaultAiTool({
+						vault,
+						scopedMeetings: all,
+						call: {
+							id: 'tx-s-umiss',
+							name: 'manage_series',
+							arguments: { action: 'update', seriesId: 'no-such' },
+						},
+						citations,
+						toolTrace: trace,
+						locale: 'en',
+					}) as { error: string }
+				).error,
+				'SERIES_NOT_FOUND',
+			)
+
+			// Merge Core Sync (containing m1) into EM Weekly Sync
+			const mergedSeries = executeVaultAiTool({
+				vault,
+				scopedMeetings: all,
+				call: {
+					id: 'tx-s-m',
+					name: 'manage_series',
+					arguments: {
+						action: 'merge',
+						seriesId: serCore.name,
+						targetSeriesId: createdSeries.series.id,
+					},
+				},
+				citations,
+				toolTrace: trace,
+				locale: 'zh',
+				onTaxonomyChanged: (s) => signals.push(s),
+			}) as { ok: boolean; movedCount: number; movedMeetingIds: string[] }
+			assert.equal(mergedSeries.ok, true)
+			assert.equal(mergedSeries.movedCount, 1)
+			assert.deepEqual(mergedSeries.movedMeetingIds, [m1.id])
+			assert.equal(
+				(
+					executeVaultAiTool({
+						vault,
+						scopedMeetings: all,
+						call: {
+							id: 'tx-s-mmiss',
+							name: 'manage_series',
+							arguments: { action: 'merge', seriesId: 'x', targetSeriesId: 'y' },
+						},
+						citations,
+						toolTrace: trace,
+						locale: 'en',
+					}) as { error: string }
+				).error,
+				'SERIES_NOT_FOUND',
+			)
+
+			// Delete EM Weekly Sync -> clears series on m1 and reports affected meetingId
+			const deletedSeries = executeVaultAiTool({
+				vault,
+				scopedMeetings: all,
+				call: {
+					id: 'tx-s-d',
+					name: 'manage_series',
+					arguments: { action: 'delete', seriesId: createdSeries.series.id },
+				},
+				citations,
+				toolTrace: trace,
+				locale: 'en',
+				onTaxonomyChanged: (s) => signals.push(s),
+			}) as { ok: boolean }
+			assert.equal(deletedSeries.ok, true)
+			assert.ok(signals.some((s) => s.seriesChanged && s.updatedMeetingIds?.includes(m1.id)))
+			assert.equal(
+				(
+					executeVaultAiTool({
+						vault,
+						scopedMeetings: all,
+						call: {
+							id: 'tx-s-dmiss',
+							name: 'manage_series',
+							arguments: { action: 'delete', name: 'Missing' },
+						},
+						citations,
+						toolTrace: trace,
+						locale: 'zh',
+					}) as { error: string }
+				).error,
+				'SERIES_NOT_FOUND',
+			)
+			assert.match(
+				(
+					executeVaultAiTool({
+						vault,
+						scopedMeetings: all,
+						call: { id: 'tx-s-bad', name: 'manage_series', arguments: { action: 'invalid' } },
+						citations,
+						toolTrace: trace,
+						locale: 'zh',
+					}) as { error: string }
+				).error,
+				/INVALID_ACTION/,
+			)
+
+			// 4. update_meeting_taxonomy: setTagNames, add/removeTagNames, seriesName, seriesId: null, scope & defaultMeetingId
+			assert.equal(
+				(
+					executeVaultAiTool({
+						vault,
+						scopedMeetings: all,
+						call: { id: 'tx-m-err', name: 'update_meeting_taxonomy', arguments: {} },
+						citations,
+						toolTrace: trace,
+						locale: 'zh',
+					}) as { error: string }
+				).error,
+				'MEETING_IDS_REQUIRED',
+			)
+
+			const assignRes = executeVaultAiTool({
+				vault,
+				scopedMeetings: all.filter((m) => m.id === m1.id),
+				call: {
+					id: 'tx-m-1',
+					name: 'update_meeting_taxonomy',
+					arguments: {
+						meetingIds: [m1.id, m2.id, 'mtg-nonexistent'],
+						seriesName: 'EM Weekly',
+						setTagNames: ['SOX', 'Teams'],
+					},
+				},
+				citations,
+				toolTrace: trace,
+				locale: 'zh',
+				onTaxonomyChanged: (s) => signals.push(s),
+			}) as {
+				ok: boolean
+				updatedCount: number
+				updated: Array<{ meetingId: string; seriesName: string; tags: string[] }>
+				skippedIds?: string[]
+			}
+			assert.equal(assignRes.ok, true)
+			assert.equal(assignRes.updatedCount, 1)
+			assert.equal(assignRes.updated[0]?.seriesName, 'EM Weekly')
+			assert.deepEqual(assignRes.updated[0]?.tags.sort(), ['SOX', 'Teams'])
+			assert.deepEqual(assignRes.skippedIds, [m2.id, 'mtg-nonexistent'])
+			assert.ok(citations.has(m1.id))
+
+			// Add/remove tags and clear series with defaultMeetingId (used by Rosō AI chat)
+			const deltaRes = executeTaxonomyTool({
+				vault,
+				call: {
+					id: 'tx-m-2',
+					name: 'update_meeting_taxonomy',
+					arguments: {
+						seriesName: '',
+						addTagNames: [tagArch.name],
+						removeTagNames: ['SOX'],
+					},
+				},
+				locale: 'en',
+				defaultMeetingId: m1.id,
+				toolTrace: trace,
+				onTaxonomyChanged: (s) => signals.push(s),
+			})
+			assert.equal(deltaRes.handled, true)
+			const deltaBody = deltaRes.result as {
+				ok: boolean
+				updated: Array<{ seriesName: string; tags: string[] }>
+			}
+			assert.equal(deltaBody.ok, true)
+			assert.equal(deltaBody.updated[0]?.seriesName, '')
+			assert.deepEqual(deltaBody.updated[0]?.tags.sort(), ['Architecture', 'Teams'])
+
+			// Single meetingId param + seriesId assignment + missing meetingId skip
+			const singleRes = executeTaxonomyTool({
+				vault,
+				call: {
+					id: 'tx-m-3',
+					name: 'update_meeting_taxonomy',
+					arguments: {
+						meetingId: 'mtg-does-not-exist',
+						seriesId: 'ser-x',
+					},
+				},
+				locale: 'en',
+			})
+			assert.equal(singleRes.handled, true)
+			assert.deepEqual((singleRes.result as { skippedIds?: string[] }).skippedIds, [
+				'mtg-does-not-exist',
+			])
+		} finally {
+			vault.close()
+		}
 	})
 })
