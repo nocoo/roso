@@ -2,7 +2,7 @@ import { z } from 'zod'
 
 export const WHITEBOARD_VIEWER_ID = 'meeting-whiteboard-v1' as const
 export const WHITEBOARD_SCHEMA_VERSION = 1 as const
-export const WHITEBOARD_ENGINE_VERSION = '1.0.0' as const
+export const WHITEBOARD_ENGINE_VERSION = '1.1.0' as const
 
 export const SPEAKER_IDENTITY_KINDS = [
 	'confirmed',

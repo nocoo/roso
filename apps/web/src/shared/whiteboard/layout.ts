@@ -58,27 +58,28 @@ const EDGE_RELATION_COLOR: Record<WhiteboardLogicEdge['relation'], WhiteboardCol
 	leads_to: 'blue',
 }
 
-// Column anchors and widths (world px)
-const COL1_X = 80
-const NOTE_W = 296
-const NOTE_H = 156
-const NOTE_GAP_X = 24
-const NOTE_GAP_Y = 24
-const FRAME_PAD = 32
+// Generous column anchors and widths (world px) — ensures wide connector gutters and breathing room
+const COL1_X = 100
+const NOTE_W = 308
+const NOTE_H = 176
+const NOTE_GAP_X = 36
+const NOTE_GAP_Y = 34
+const FRAME_PAD = 48
 
-const COL2_X = 800
-const NODE_W = 220
-const NODE_H = 76
-const NODE_GAP_X = 56
-const NODE_GAP_Y = 36
+const COL2_X = 960
+const NODE_W = 248
+const NODE_H = 92
+const NODE_GAP_X = 128
+const NODE_GAP_Y = 64
+const COL2_FRAME_PAD = 56
 
-const COL3_X = 1660
-const SUMMARY_CARD_W = 520
+const COL3_X = 2200
+const SUMMARY_CARD_W = 540
 
-const COL4_X = 2260
-const COL4_W = 440
+const COL4_X = 2900
+const COL4_W = 460
 
-const LANE_GAP_Y = 120
+const LANE_GAP_Y = 180
 const VIEWPOINT_TEXT_MAX_CHARS = 92
 
 function clipText(text: string, maxChars: number): { shown: string; overflow: boolean } {
@@ -247,16 +248,19 @@ function buildConnectorPath(
 	toShape: WhiteboardShape,
 	backEdgeChannelY: number | null,
 	allNodesInFrame: readonly WhiteboardShape[],
+	channelSlot = 0,
+	topChannelY: number | null = null,
 ): WhiteboardPoint[] {
 	const fromCenterX = fromShape.x + fromShape.w / 2
 	const fromCenterY = fromShape.y + fromShape.h / 2
 	const toCenterX = toShape.x + toShape.w / 2
 	const toCenterY = toShape.y + toShape.h / 2
 
-	// Back-edge or cyclic routing via empty vertical gutters + bottom corridor
+	// Back-edge or cyclic routing via wide vertical gutters + bottom corridor
 	if (backEdgeChannelY !== null) {
-		const fromGutter = fromShape.x + fromShape.w + 18
-		const toGutter = toShape.x - 18
+		const gutterStep = (channelSlot % 2) * 12
+		const fromGutter = fromShape.x + fromShape.w + 28 + gutterStep
+		const toGutter = toShape.x - 28 - gutterStep
 		return [
 			{ x: fromShape.x + fromShape.w, y: fromCenterY },
 			{ x: fromGutter, y: fromCenterY },
@@ -280,7 +284,7 @@ function buildConnectorPath(
 				n.y < maxY,
 		)
 		if (hasIntervening) {
-			const gutterX = fromShape.x + fromShape.w + 18
+			const gutterX = fromShape.x + fromShape.w + 30 + (channelSlot % 2) * 12
 			return [
 				{ x: fromShape.x + fromShape.w, y: fromCenterY },
 				{ x: gutterX, y: fromCenterY },
@@ -300,15 +304,19 @@ function buildConnectorPath(
 		]
 	}
 
-	// Left-to-right orthogonal corridor in the gutter between adjacent columns
+	// Left-to-right orthogonal corridor in the wide gutter between adjacent columns
 	const startX = toShape.x >= fromShape.x ? fromShape.x + fromShape.w : fromShape.x
 	const endX = toShape.x >= fromShape.x ? toShape.x : toShape.x + toShape.w
 	const startY = fromCenterY
 	const endY = toCenterY
 
-	const midX = Math.round((startX + endX) / 2)
 	const spansMultipleCols = Math.abs(toShape.x - fromShape.x) > NODE_W + NODE_GAP_X + 20
 	if (!spansMultipleCols) {
+		const staggerPattern = [0, -18, 18, -32, 32]
+		const offset = staggerPattern[channelSlot % staggerPattern.length] ?? 0
+		const minMid = Math.min(startX, endX) + 26
+		const maxMid = Math.max(startX, endX) - 26
+		const midX = Math.max(minMid, Math.min(maxMid, Math.round((startX + endX) / 2) + offset))
 		return [
 			{ x: startX, y: startY },
 			{ x: midX, y: startY },
@@ -319,9 +327,10 @@ function buildConnectorPath(
 
 	// Multi-column forward edge: exit to vertical gutter -> clear top corridor -> target left gutter
 	const minTop = Math.min(...allNodesInFrame.map((n) => n.y))
-	const safeChannelY = minTop - 16
-	const fromGutter = fromShape.x + fromShape.w + 18
-	const toGutter = toShape.x - 18
+	const safeChannelY = topChannelY ?? minTop - 26
+	const gutterStep = (channelSlot % 3) * 14
+	const fromGutter = fromShape.x + fromShape.w + 32 + gutterStep
+	const toGutter = toShape.x - 32 - gutterStep
 	return [
 		{ x: fromShape.x + fromShape.w, y: fromCenterY },
 		{ x: fromGutter, y: fromCenterY },
@@ -482,6 +491,15 @@ export function compileWhiteboardBoard(graph: MeetingSemanticGraph): CompiledWhi
 
 		// Column 2: Logic DAG
 		const dag = layoutDagWithCycleBreak(topic.logicNodes, topic.logicEdges, topic.pattern)
+		const multiColForwardCount = topic.logicEdges.filter((e) => {
+			if (dag.backEdgeIds.has(e.id)) return false
+			const fp = dag.nodeLayers.get(e.from)
+			const tp = dag.nodeLayers.get(e.to)
+			return Boolean(fp && tp && Math.abs(tp.layer - fp.layer) > 1)
+		}).length
+		const extraTopCorridor = multiColForwardCount > 0 ? 22 + multiColForwardCount * 16 : 0
+		const col2ContentTopY = curY + COL2_FRAME_PAD + extraTopCorridor
+
 		const logicShapes: WhiteboardShape[] = []
 		const logicShapeById = new Map<string, WhiteboardShape>()
 		const logicSpeakerKeys = new Set<string>()
@@ -492,8 +510,8 @@ export function compileWhiteboardBoard(graph: MeetingSemanticGraph): CompiledWhi
 			const pos = dag.nodeLayers.get(node.id) ?? { layer: 0, row: 0 }
 			maxLayer = Math.max(maxLayer, pos.layer)
 			maxRow = Math.max(maxRow, pos.row)
-			const x = COL2_X + FRAME_PAD + pos.layer * (NODE_W + NODE_GAP_X)
-			const y = contentTopY + pos.row * (NODE_H + NODE_GAP_Y)
+			const x = COL2_X + COL2_FRAME_PAD + pos.layer * (NODE_W + NODE_GAP_X)
+			const y = col2ContentTopY + pos.row * (NODE_H + NODE_GAP_Y)
 			const nodeShapeId = `${topic.id}--node-${node.id}`
 			const clipped = clipText(node.label, 38)
 			const keys = node.speakerKeys ?? []
@@ -527,20 +545,20 @@ export function compileWhiteboardBoard(graph: MeetingSemanticGraph): CompiledWhi
 		}
 
 		const hasBackEdges = dag.backEdgeIds.size > 0
-		const extraBottomCorridor = hasBackEdges ? 36 + dag.backEdgeIds.size * 14 : 0
+		const extraBottomCorridor = hasBackEdges ? 48 + dag.backEdgeIds.size * 22 : 0
 		const col2InnerW = Math.max(NODE_W, (maxLayer + 1) * NODE_W + maxLayer * NODE_GAP_X)
 		const col2InnerH =
 			logicShapes.length > 0
-				? (maxRow + 1) * NODE_H + maxRow * NODE_GAP_Y + extraBottomCorridor
-				: 120
+				? extraTopCorridor + (maxRow + 1) * NODE_H + maxRow * NODE_GAP_Y + extraBottomCorridor
+				: 140
 
 		const col2Frame: WhiteboardShape = {
 			id: `${topic.id}--col2-frame`,
 			type: 'frame',
 			x: COL2_X,
 			y: curY,
-			w: col2InnerW + FRAME_PAD * 2,
-			h: col2InnerH + FRAME_PAD * 2,
+			w: col2InnerW + COL2_FRAME_PAD * 2,
+			h: col2InnerH + COL2_FRAME_PAD * 2,
 			color: 'ink',
 			topicId: topic.id,
 			speakerKeys: [...logicSpeakerKeys],
@@ -549,14 +567,24 @@ export function compileWhiteboardBoard(graph: MeetingSemanticGraph): CompiledWhi
 		shapes.push(col2Frame, ...logicShapes)
 
 		let backChannelOffset = 0
-		const baseChannelY = curY + FRAME_PAD + (maxRow + 1) * NODE_H + maxRow * NODE_GAP_Y + 20
+		let topChannelOffset = 0
+		const gutterUsage = new Map<string, number>()
+		const baseChannelY = col2ContentTopY + (maxRow + 1) * NODE_H + maxRow * NODE_GAP_Y + 30
 		for (const edge of topic.logicEdges) {
 			const fromS = logicShapeById.get(edge.from)
 			const toS = logicShapeById.get(edge.to)
 			if (!fromS || !toS || fromS.id === toS.id) continue
 			const isBack = dag.backEdgeIds.has(edge.id)
-			const backChannelY = isBack ? baseChannelY + backChannelOffset * 14 : null
+			const backChannelY = isBack ? baseChannelY + backChannelOffset * 22 : null
 			if (isBack) backChannelOffset += 1
+
+			const isMultiColForward = !isBack && Math.abs(toS.x - fromS.x) > NODE_W + NODE_GAP_X + 20
+			const topChannelY = isMultiColForward ? col2ContentTopY - 24 - topChannelOffset * 16 : null
+			if (isMultiColForward) topChannelOffset += 1
+
+			const bucketKey = `${Math.round(fromS.x)}->${Math.round(toS.x)}`
+			const slot = gutterUsage.get(bucketKey) ?? 0
+			gutterUsage.set(bucketKey, slot + 1)
 
 			const connId = `${topic.id}--edge-${edge.id}`
 			const combinedKeys = [...new Set([...(fromS.speakerKeys ?? []), ...(toS.speakerKeys ?? [])])]
@@ -572,7 +600,14 @@ export function compileWhiteboardBoard(graph: MeetingSemanticGraph): CompiledWhi
 				orderBadge: dag.edgeOrderBadges.get(edge.id),
 				topicId: topic.id,
 				speakerKeys: combinedKeys,
-				points: buildConnectorPath(fromS, toS, backChannelY, logicShapes),
+				points: buildConnectorPath(
+					fromS,
+					toS,
+					backChannelY,
+					logicShapes,
+					isBack ? backChannelOffset - 1 : slot,
+					topChannelY,
+				),
 			})
 			shapeToSemanticMap[connId] = {
 				kind: 'logic_edge',
@@ -629,7 +664,7 @@ export function compileWhiteboardBoard(graph: MeetingSemanticGraph): CompiledWhi
 		const fromShape = shapes.find((s) => s.id === fromId)
 		const toShape = shapes.find((s) => s.id === toId)
 		if (!fromShape || !toShape) continue
-		const gutterX = Math.min(COL4_X - 12, COL3_X + SUMMARY_CARD_W + 20 + crossOffset * 8)
+		const gutterX = Math.min(COL4_X - 24, COL3_X + SUMMARY_CARD_W + 32 + crossOffset * 18)
 		crossOffset += 1
 		connectors.push({
 			id: `cross--${link.id}`,
