@@ -2613,7 +2613,7 @@ function LiveStartLobby({
 
 	return (
 		<div
-			className="relative flex min-h-0 flex-1 flex-col gap-basalt-layout overflow-y-auto overscroll-contain"
+			className="relative -mx-3 flex min-h-0 flex-1 flex-col gap-basalt-layout overflow-y-auto overscroll-contain px-3 pt-1"
 			data-testid="live-start-lobby"
 		>
 			<PageHeader

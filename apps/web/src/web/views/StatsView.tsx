@@ -171,7 +171,7 @@ export function StatsView({
 				</LayerCard>
 			) : ov && stats ? (
 				<div
-					className="relative -mx-2 min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pt-1 pb-basalt-layout-lg"
+					className="relative -mx-3 min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pt-1 pb-basalt-layout-lg"
 					data-testid="stats-scroll-body"
 				>
 					<div className="space-y-basalt-layout">

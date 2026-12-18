@@ -14,12 +14,27 @@ test.describe('Split Settings pages: General, Models & Translation, Speech & Aud
 			page.getByRole('button', { name: '系统与 AI 监控面板' }).getByText('Kiwy'),
 		).toBeVisible()
 
-		// Verify ContentIsland has zero phantom outer scrollbar
-		const modelsIsland = await page.locator('[data-basalt-island]').evaluate((el) => ({
-			clientH: el.clientHeight,
-			scrollH: el.scrollHeight,
-		}))
-		expect(modelsIsland.scrollH - modelsIsland.clientH).toBeLessThanOrEqual(1)
+		// Verify ContentIsland has zero phantom outer scrollbar and LayerCard left shadow is never clipped
+		const modelsLayout = await page.evaluate(() => {
+			const island = document.querySelector('[data-basalt-island]')
+			const root = document.querySelector('[data-testid="settings-page-models"]')
+			const scroller = document.querySelector('[data-testid="settings-scroll-body"]')
+			const card = scroller?.querySelector('[data-basalt-surface]')
+			if (!island || !root || !scroller || !card) return null
+			const scrollerRect = scroller.getBoundingClientRect()
+			const cardRect = card.getBoundingClientRect()
+			return {
+				islandOverflowY: island.scrollHeight - island.clientHeight,
+				islandOverflowX: island.scrollWidth - island.clientWidth,
+				rootOverflowX: getComputedStyle(root).overflowX,
+				leftShadowGutter: cardRect.left - scrollerRect.left,
+			}
+		})
+		expect(modelsLayout).not.toBeNull()
+		expect(modelsLayout?.islandOverflowY).toBeLessThanOrEqual(1)
+		expect(modelsLayout?.islandOverflowX).toBeLessThanOrEqual(1)
+		expect(modelsLayout?.rootOverflowX).toBe('visible')
+		expect(modelsLayout?.leftShadowGutter).toBeGreaterThanOrEqual(10)
 
 		// Verify main LLM defaults & dedicated translation LLM defaults (Magpie group/coding low)
 		await expect(page.getByLabel('Base URL', { exact: true })).toHaveValue(
@@ -62,11 +77,24 @@ test.describe('Split Settings pages: General, Models & Translation, Speech & Aud
 		await expect(page.getByTestId('settings-page-audio')).toBeVisible()
 		await expect(page.getByText('未保存')).toBeVisible()
 
-		const audioIsland = await page.locator('[data-basalt-island]').evaluate((el) => ({
-			clientH: el.clientHeight,
-			scrollH: el.scrollHeight,
-		}))
-		expect(audioIsland.scrollH - audioIsland.clientH).toBeLessThanOrEqual(1)
+		const audioLayout = await page.evaluate(() => {
+			const island = document.querySelector('[data-basalt-island]')
+			const root = document.querySelector('[data-testid="settings-page-audio"]')
+			const scroller = document.querySelector('[data-testid="settings-scroll-body"]')
+			const card = scroller?.querySelector('[data-basalt-surface]')
+			if (!island || !root || !scroller || !card) return null
+			return {
+				islandOverflowY: island.scrollHeight - island.clientHeight,
+				islandOverflowX: island.scrollWidth - island.clientWidth,
+				rootOverflowX: getComputedStyle(root).overflowX,
+				leftShadowGutter: card.getBoundingClientRect().left - scroller.getBoundingClientRect().left,
+			}
+		})
+		expect(audioLayout).not.toBeNull()
+		expect(audioLayout?.islandOverflowY).toBeLessThanOrEqual(1)
+		expect(audioLayout?.islandOverflowX).toBeLessThanOrEqual(1)
+		expect(audioLayout?.rootOverflowX).toBe('visible')
+		expect(audioLayout?.leftShadowGutter).toBeGreaterThanOrEqual(10)
 
 		await page.locator('#set-stt').getByRole('button', { name: '测试连接' }).click()
 		await expect(page.locator('#set-stt').getByRole('button', { name: '连接正常' })).toBeVisible()
@@ -173,11 +201,24 @@ test.describe('Split Settings pages: General, Models & Translation, Speech & Aud
 		await expect(page).toHaveURL(/\/settings\/integrations$/)
 		await expect(page.getByTestId('settings-page-integrations')).toBeVisible()
 
-		const integrationsIsland = await page.locator('[data-basalt-island]').evaluate((el) => ({
-			clientH: el.clientHeight,
-			scrollH: el.scrollHeight,
-		}))
-		expect(integrationsIsland.scrollH - integrationsIsland.clientH).toBeLessThanOrEqual(1)
+		const integrationsLayout = await page.evaluate(() => {
+			const island = document.querySelector('[data-basalt-island]')
+			const root = document.querySelector('[data-testid="settings-page-integrations"]')
+			const scroller = document.querySelector('[data-testid="settings-scroll-body"]')
+			const card = scroller?.querySelector('[data-basalt-surface]')
+			if (!island || !root || !scroller || !card) return null
+			return {
+				islandOverflowY: island.scrollHeight - island.clientHeight,
+				islandOverflowX: island.scrollWidth - island.clientWidth,
+				rootOverflowX: getComputedStyle(root).overflowX,
+				leftShadowGutter: card.getBoundingClientRect().left - scroller.getBoundingClientRect().left,
+			}
+		})
+		expect(integrationsLayout).not.toBeNull()
+		expect(integrationsLayout?.islandOverflowY).toBeLessThanOrEqual(1)
+		expect(integrationsLayout?.islandOverflowX).toBeLessThanOrEqual(1)
+		expect(integrationsLayout?.rootOverflowX).toBe('visible')
+		expect(integrationsLayout?.leftShadowGutter).toBeGreaterThanOrEqual(10)
 
 		await expect(page.locator('#set-open-platform')).toContainText('10 个工具')
 		await expect(page.getByLabel('Daemon 本地端点')).toHaveValue('http://127.0.0.1:37068')
