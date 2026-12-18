@@ -183,7 +183,10 @@ export function PeopleView({
 				) : null}
 			</div>
 
-			<div className="roso-split-scroll -mx-3 px-3 pb-basalt-layout">
+			<div
+				className="roso-split-scroll -mx-3 -mt-1.5 px-3 pt-1.5 pb-basalt-layout"
+				data-testid="people-scroll-body"
+			>
 				{people.length === 0 ? (
 					<LayerCard className="flex min-h-72 items-center justify-center">
 						<Empty

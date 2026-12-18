@@ -1552,7 +1552,7 @@ function LiveAttendeesBar({
 								value={query}
 								onChange={(e) => setQuery(e.target.value)}
 							/>
-							<div className="-mx-1 max-h-60 space-y-1 overflow-y-auto px-1">
+							<div className="-mx-1 max-h-60 space-y-1 overflow-y-auto px-1 py-0.5">
 								{visiblePeople.length === 0 ? (
 									<Text size="xs" tone="muted" className="block py-3 text-center">
 										{t('暂无匹配人物', 'No matching people')}
@@ -1815,7 +1815,7 @@ function SpeakerOverridePill({
 										onChange={(e) => setPersonQuery(e.target.value)}
 									/>
 								) : null}
-								<div className="-mx-1 max-h-40 space-y-1 overflow-y-auto px-1">
+								<div className="-mx-1 max-h-40 space-y-1 overflow-y-auto px-1 py-0.5">
 									{directoryOptions.map((person) => {
 										const targetDisplay = buildSpeakerDisplayForPerson(turn.speaker, person.name)
 										const isBound = resolvedSpeaker?.personId === person.id
@@ -2576,7 +2576,7 @@ function TurnSpeakerChip({
 					<Text size="xs" bold tone="muted">
 						{t('关联此发言人到人物目录', 'Link speaker to directory')}
 					</Text>
-					<div className="-mx-1 max-h-48 space-y-1 overflow-y-auto px-1">
+					<div className="-mx-1 max-h-48 space-y-1 overflow-y-auto px-1 py-0.5">
 						{people.map((person) => {
 							const isBound = resolved?.personId === person.id
 							return (

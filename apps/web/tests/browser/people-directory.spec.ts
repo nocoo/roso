@@ -77,6 +77,15 @@ test.describe('People Directory, Candy Avatars, MCP Avatar Injection & Live Link
 		const cards = page.getByTestId('person-directory-card')
 		await expect(cards).toHaveCount(2)
 
+		// Top row cards must have top clearance inside the scroll container so ring-1/ring-2 is never clipped
+		const scrollerBox = await page.getByTestId('people-scroll-body').boundingBox()
+		const firstCardBox = await cards.first().boundingBox()
+		expect(scrollerBox).toBeTruthy()
+		expect(firstCardBox).toBeTruthy()
+		if (scrollerBox && firstCardBox) {
+			expect(firstCardBox.y - scrollerBox.y).toBeGreaterThanOrEqual(4)
+		}
+
 		// Alice shows photo avatar; Bob shows deterministic candy fallback
 		const aliceCard = cards.filter({ hasText: 'Alice Chen' })
 		await expect(aliceCard.getByTestId('person-avatar')).toHaveAttribute('data-has-photo', 'true')
