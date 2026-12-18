@@ -52,8 +52,9 @@ export function filterMeetingsByScope(
 	return meetings.filter((m) => {
 		if (idSet && !idSet.has(m.id)) return false
 		if (cutoff !== null) {
-			const createdMs = Date.parse(m.createdAt)
-			if (Number.isFinite(createdMs) && createdMs < cutoff) return false
+			const schedMs = m.scheduledStartAt ? Date.parse(m.scheduledStartAt) : Number.NaN
+			const effectiveMs = Number.isFinite(schedMs) ? schedMs : Date.parse(m.createdAt)
+			if (Number.isFinite(effectiveMs) && effectiveMs < cutoff) return false
 		}
 		if (scope.scene && m.scene !== scope.scene) return false
 		if (scope.seriesId && m.seriesId !== scope.seriesId) return false
@@ -255,6 +256,17 @@ export function buildVaultAiStarterPrompts(
 	}
 
 	return [
+		{
+			id: 'qa-schedule',
+			title: en ? 'Brief upcoming schedule & prep' : '梳理近期日程与会前准备',
+			description: en
+				? 'Query your calendar by date, attendees, and pre-meeting materials'
+				: '按日程时间、参会人与会前资料快速盘点近期安排与准备要点',
+			prompt: en
+				? 'Query my upcoming schedule for today and this week, list key attendees and agendas, and highlight what I should prepare.'
+				: '请查询我今天与本周的待开日程，列出关键参会人、议程与需要提前准备的重点。',
+			mode: 'qa',
+		},
 		{
 			id: 'qa-consensus',
 			title: en ? 'Recent consensus & takeaways' : '总结近期核心共识与结论',

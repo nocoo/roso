@@ -403,6 +403,7 @@ export function UpcomingView({
 	tags,
 	series,
 	people = [],
+	initialMeetingId = null,
 	sttConfigured = true,
 	busyAction,
 	onCreateScheduled,
@@ -420,6 +421,7 @@ export function UpcomingView({
 	tags: readonly WorkspaceTag[]
 	series: readonly MeetingSeries[]
 	people?: readonly PersonProfile[]
+	initialMeetingId?: string | null
 	sttConfigured?: boolean
 	busyAction: boolean
 	onCreateScheduled: (input: CreateScheduledMeetingInput) => Promise<MeetingDetail>
@@ -448,10 +450,37 @@ export function UpcomingView({
 	)
 
 	const [viewMode, setViewMode] = useState<CalendarViewMode>('day')
-	const [anchorDate, setAnchorDate] = useState<Date>(() => startOfLocalDay(new Date()))
+	const [anchorDate, setAnchorDate] = useState<Date>(() => {
+		const initial = initialMeetingId
+			? meetings.find((m) => m.id === initialMeetingId && m.status === 'pre')
+			: undefined
+		if (initial?.scheduledStartAt) {
+			const ms = Date.parse(initial.scheduledStartAt)
+			if (Number.isFinite(ms)) return startOfLocalDay(new Date(ms))
+		}
+		return startOfLocalDay(new Date())
+	})
 	const [now, setNow] = useState<Date>(() => new Date())
-	const [selectedId, setSelectedId] = useState<string | null>(null)
+	const [selectedId, setSelectedId] = useState<string | null>(() => {
+		if (initialMeetingId && meetings.some((m) => m.id === initialMeetingId && m.status === 'pre')) {
+			return initialMeetingId
+		}
+		return null
+	})
 	const [weekSheetOpen, setWeekSheetOpen] = useState(false)
+	const lastSyncedInitialRef = useRef<string | null>(initialMeetingId)
+
+	useEffect(() => {
+		if (!initialMeetingId || initialMeetingId === lastSyncedInitialRef.current) return
+		const matched = meetings.find((m) => m.id === initialMeetingId && m.status === 'pre')
+		if (!matched) return
+		lastSyncedInitialRef.current = initialMeetingId
+		setSelectedId(matched.id)
+		if (matched.scheduledStartAt) {
+			const ms = Date.parse(matched.scheduledStartAt)
+			if (Number.isFinite(ms)) setAnchorDate(startOfLocalDay(new Date(ms)))
+		}
+	}, [initialMeetingId, meetings])
 
 	const [dialogMode, setDialogMode] = useState<'create' | 'edit' | null>(null)
 	const [dialogInitialSlot, setDialogInitialSlot] = useState<{ start: string; end: string } | null>(

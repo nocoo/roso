@@ -73,4 +73,53 @@ test.describe('Standalone Vault AI Page', () => {
 		await page.getByRole('button', { name: '删除', exact: true }).click()
 		await expect(page.getByTestId('vault-ai-thread-item')).toHaveCount(1)
 	})
+
+	test('queries scheduled calendar meetings via query_schedule tool and jumps pre-meeting citations to Upcoming calendar', async ({
+		page,
+		isolatedServer,
+	}) => {
+		const start = new Date()
+		start.setHours(15, 0, 0, 0)
+		const end = new Date(start.getTime() + 45 * 60_000)
+
+		const createRes = await fetch(`${isolatedServer.origin}/api/meetings/upsert`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				externalKey: 'cal:vault-ai-sched-1',
+				title: 'Silvermoon 架构规划日程',
+				scene: '技术评审',
+				agenda: '确定 Silvermoon 里程碑与负责人',
+				scheduledStartAt: start.toISOString(),
+				scheduledEndAt: end.toISOString(),
+				attendance: 'attending',
+				attendees: [{ name: 'Qihong Wang', title: 'Principal EM' }],
+			}),
+		})
+		expect(createRes.ok).toBeTruthy()
+
+		await waitForBoot(page)
+		await page.getByRole('button', { name: '知识库 AI' }).first().click()
+		await expect(page.getByTestId('vault-ai-view')).toBeVisible()
+
+		await page.getByTestId('vault-ai-composer').fill('查询今天和本周的待开日程有哪些需要准备？')
+		await page.getByTestId('vault-ai-send-btn').click()
+		await expect(page.getByTestId('vault-ai-assistant-message')).toHaveCount(1, { timeout: 10_000 })
+
+		// Tool trace shows schedule query step
+		const traceToggle = page.getByTestId('vault-ai-trace-toggle').first()
+		await expect(traceToggle).toBeVisible()
+		await traceToggle.click()
+		await expect(page.getByTestId('vault-ai-view')).toContainText('查询日程')
+
+		// Clicking the upcoming scheduled meeting citation opens Upcoming calendar with it selected
+		const schedCitation = page
+			.getByTestId('vault-ai-citation-btn')
+			.filter({ hasText: 'Silvermoon 架构规划日程' })
+			.first()
+		await expect(schedCitation).toBeVisible()
+		await schedCitation.click()
+		await expect(page).toHaveURL(/\/upcoming$/)
+		await expect(page.getByTestId('upcoming-inspector')).toContainText('Silvermoon 架构规划日程')
+	})
 })

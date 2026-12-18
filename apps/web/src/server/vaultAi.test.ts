@@ -13,6 +13,7 @@ import {
 	deriveVaultAiThreadTitle,
 	executeVaultAiTool,
 	filterMeetingsByVaultAiScope,
+	parseScheduleBound,
 	runVaultAiTurn,
 } from './vaultAi.ts'
 
@@ -421,6 +422,205 @@ describe('vaultAi domain helpers & agentic runner', () => {
 			question: 'Who attended Pre-Brief Vault AI Test?',
 		})
 		assert.match(digestPrompt, /参会人: Qihong Wang/)
+		vault.close()
+	})
+
+	it('queries calendar schedules by date window, status, attendance, directory attendee aliases, series, and injects CURRENT_TIME', () => {
+		const dir = makeTempDir('roso-vault-ai-sched-')
+		const vault = new WorkspaceVault(dir)
+
+		assert.equal(parseScheduleBound('', 'from'), null)
+		assert.equal(parseScheduleBound('not-a-date', 'to'), null)
+		const dayStart = parseScheduleBound('2026-12-18', 'from')
+		const dayEnd = parseScheduleBound('2026-12-18', 'to')
+		assert.ok(dayStart !== null && dayEnd !== null && dayEnd > dayStart)
+
+		vault.upsertPerson({
+			name: 'Qihong Wang',
+			aliases: ['Qihong', '王启鸿'],
+			title: 'Principal EM',
+			email: 'qihong@example.com',
+		})
+		const seriesSox = vault.createSeries('SOX Weekly')
+		const seriesOneOnOne = vault.createSeries('1:1')
+
+		const todayMorning = vault.createMeeting({
+			title: 'SOX + OPG Weekly Sync',
+			scene: '周会',
+			seriesId: seriesSox.id,
+			agenda: 'Review Silvermoon rollout',
+			scheduledStartAt: new Date(2026, 11, 18, 10, 0, 0).toISOString(),
+			scheduledEndAt: new Date(2026, 11, 18, 10, 30, 0).toISOString(),
+			attendance: 'attending',
+			attendees: [{ name: 'Qihong Wang' }, { name: 'Ramesh R' }],
+		})
+		const todayDeclined = vault.createMeeting({
+			title: 'Optional Town Hall',
+			scene: '客户交流',
+			scheduledStartAt: new Date(2026, 11, 18, 15, 0, 0).toISOString(),
+			scheduledEndAt: new Date(2026, 11, 18, 16, 0, 0).toISOString(),
+			attendance: 'declined',
+		})
+		const nextWeekOneOnOne = vault.createMeeting({
+			title: 'Qihong 1:1 Catch-up',
+			scene: '1v1',
+			seriesId: seriesOneOnOne.id,
+			scheduledStartAt: new Date(2026, 11, 22, 14, 0, 0).toISOString(),
+			scheduledEndAt: new Date(2026, 11, 22, 14, 30, 0).toISOString(),
+			attendance: 'tentative',
+		})
+		const pastCompleted = vault.createMeeting({
+			title: 'Past Architecture Sync',
+			scene: '技术评审',
+			seriesId: seriesSox.id,
+			scheduledStartAt: new Date(2026, 11, 10, 11, 0, 0).toISOString(),
+			scheduledEndAt: new Date(2026, 11, 10, 12, 0, 0).toISOString(),
+		})
+		vault.updateMeetingStatus(pastCompleted.id, { status: 'completed', durationSec: 3600 })
+		vault.saveWorkspace(pastCompleted.id, {
+			meetingId: pastCompleted.id,
+			revision: 1,
+			executiveSummary: { overview: 'Completed review', decisions: [], actions: [] },
+			entities: [{ id: 'e-qh', name: 'Qihong', kind: 'person', aliases: [], relation: 'Reviewer' }],
+			timelineNodes: [],
+		})
+		vault.saveNotes(pastCompleted.id, {
+			overview: 'Completed review',
+			decisions: ['Use SQLite'],
+			actions: [{ id: 'a1', text: 'Ship patch', owner: 'Ramesh R', done: false }],
+			risks: [],
+			chapters: [],
+		})
+
+		const all = vault.listMeetings()
+		const nowMs = new Date(2026, 11, 18, 9, 30, 0).getTime()
+
+		// 7d scope keeps future scheduled meetings using effective scheduledStartAt and excludes Dec 10 (>7d ago)
+		const scoped7d = filterMeetingsByVaultAiScope(
+			all,
+			{ ...DEFAULT_VAULT_AI_SCOPE, range: '7d' },
+			nowMs,
+		)
+		assert.ok(scoped7d.some((m) => m.id === todayMorning.id))
+		assert.ok(scoped7d.some((m) => m.id === nextWeekOneOnOne.id))
+		assert.ok(!scoped7d.some((m) => m.id === pastCompleted.id))
+
+		// 1. Date window query: today only (2026-12-18) + ascending order
+		const citations = new Map<string, VaultAiCitation>()
+		const trace: VaultAiToolTrace[] = []
+		const todayRes = executeVaultAiTool({
+			vault,
+			scopedMeetings: all,
+			call: {
+				id: 'tc-sched-1',
+				name: 'query_schedule',
+				arguments: { from: '2026-12-18', to: '2026-12-18', status: 'pre' },
+			},
+			locale: 'zh',
+			citations,
+			toolTrace: trace,
+		}) as {
+			total: number
+			meetings: Array<{ meetingId: string; localWindow?: string; attendance: string }>
+		}
+		assert.equal(todayRes.total, 2)
+		assert.deepEqual(
+			todayRes.meetings.map((m) => m.meetingId),
+			[todayMorning.id, todayDeclined.id],
+		)
+		assert.match(todayRes.meetings[0]?.localWindow ?? '', /^2026-12-18 10:00-10:30$/)
+		assert.equal(todayRes.meetings[1]?.attendance, 'declined')
+		assert.match(trace[0]?.summary ?? '', /查询日程.*命中 2 场会议/)
+
+		// 2. Attendee alias query ("王启鸿" -> Qihong Wang) finds attendee match + title match + past entity match
+		const byAlias = executeVaultAiTool({
+			vault,
+			scopedMeetings: all,
+			call: {
+				id: 'tc-sched-2',
+				name: 'query_schedule',
+				arguments: { attendee: '王启鸿', order: 'asc' },
+			},
+			locale: 'en',
+			citations: new Map(),
+			toolTrace: trace,
+		}) as { total: number; meetings: Array<{ meetingId: string }> }
+		assert.deepEqual(
+			byAlias.meetings.map((m) => m.meetingId),
+			[pastCompleted.id, todayMorning.id, nextWeekOneOnOne.id],
+		)
+
+		// 3. Attendance + series + scene filter
+		const attendingSox = executeVaultAiTool({
+			vault,
+			scopedMeetings: all,
+			call: {
+				id: 'tc-sched-3',
+				name: 'query_schedule',
+				arguments: { attendance: 'attending', series: 'SOX', scene: '周会', status: 'pre' },
+			},
+			locale: 'en',
+			citations: new Map(),
+			toolTrace: [],
+		}) as { total: number; meetings: Array<{ meetingId: string }> }
+		assert.deepEqual(
+			attendingSox.meetings.map((m) => m.meetingId),
+			[todayMorning.id],
+		)
+
+		// 4. Owner fallback in attendee filter finds pastCompleted via action owner "Ramesh"
+		const byOwner = executeVaultAiTool({
+			vault,
+			scopedMeetings: all,
+			call: {
+				id: 'tc-sched-4',
+				name: 'query_schedule',
+				arguments: { attendee: 'Ramesh', status: 'completed' },
+			},
+			locale: 'zh',
+			citations: new Map(),
+			toolTrace: [],
+		}) as { total: number; meetings: Array<{ meetingId: string }> }
+		assert.deepEqual(
+			byOwner.meetings.map((m) => m.meetingId),
+			[pastCompleted.id],
+		)
+
+		// 5. buildVaultAiUserPrompt includes CURRENT_TIME, upcoming count, local time windows, and status
+		const prompt = buildVaultAiUserPrompt({
+			vault,
+			scopedMeetings: all,
+			tagNameById: new Map(),
+			mode: 'qa',
+			scope: DEFAULT_VAULT_AI_SCOPE,
+			history: [],
+			question: 'What is on my schedule today?',
+			nowMs,
+		})
+		assert.match(prompt, /CURRENT_TIME: 2026-12-18 09:30 \(Fri, UTC/)
+		assert.match(prompt, /upcoming_pre=3/)
+		assert.match(prompt, /10:00-10:30 \| status:pre/)
+		assert.match(prompt, /status:pre\(declined\)/)
+		assert.match(buildVaultAiSystemPrompt('qa', 'zh', []), /query_schedule/)
+		assert.match(buildVaultAiSystemPrompt('qa', 'en', []), /query_schedule/)
+
+		// 6. read_meeting_detail includes schedule status, attendance, and localWindow
+		const detail = executeVaultAiTool({
+			vault,
+			scopedMeetings: all,
+			call: {
+				id: 'tc-sched-detail',
+				name: 'read_meeting_detail',
+				arguments: { meetingId: todayMorning.id },
+			},
+			locale: 'zh',
+			citations: new Map(),
+			toolTrace: [],
+		}) as Record<string, unknown>
+		assert.equal(detail.status, 'pre')
+		assert.equal(detail.attendance, 'attending')
+		assert.equal(detail.localWindow, '2026-12-18 10:00-10:30')
+
 		vault.close()
 	})
 })

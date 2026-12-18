@@ -267,5 +267,28 @@ describe('vaultAiState pure viewmodel helpers', () => {
 			stripMarkdownPreview('### 标题\n- 在 **14 场会议**中参考 [文档](https://example.com) `code`'),
 			'标题 在 14 场会议中参考 文档 code',
 		)
+
+		// qa starter prompts include schedule-aware briefing prompt
+		assert.ok(buildVaultAiStarterPrompts('qa', 'zh').some((p) => p.id === 'qa-schedule'))
+		assert.ok(buildVaultAiStarterPrompts('qa', 'en').some((p) => p.id === 'qa-schedule'))
+
+		// filterMeetingsByScope uses scheduledStartAt when present so upcoming meetings stay in 7d range
+		const nowMs = Date.parse('2026-12-18T10:00:00Z')
+		const upcomingFromOldSync = makeMeeting({
+			id: 'm-up',
+			title: 'Upcoming Review',
+			scene: '周会',
+			status: 'pre',
+			durationSec: 0,
+			createdAt: '2026-12-01T00:00:00Z',
+			updatedAt: '2026-12-01T00:00:00Z',
+			scheduledStartAt: '2026-12-20T09:00:00Z',
+			scheduledEndAt: '2026-12-20T09:30:00Z',
+		})
+		assert.equal(
+			filterMeetingsByScope([upcomingFromOldSync], { ...EMPTY_VAULT_AI_SCOPE, range: '7d' }, nowMs)
+				.length,
+			1,
+		)
 	})
 })

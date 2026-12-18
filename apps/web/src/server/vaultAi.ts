@@ -1,4 +1,5 @@
 import { formatPreMeetingBriefForAi } from '../shared/meetingBrief.ts'
+import { matchPersonInDirectory, normalizePersonLookupKey } from '../shared/peopleMatch.ts'
 import type {
 	MeetingSummary,
 	PostMeetingNotes,
@@ -25,6 +26,57 @@ export const DEFAULT_VAULT_AI_SCOPE: VaultAiScope = {
 }
 
 export const VAULT_AI_TOOLS: readonly LlmToolDefinition[] = [
+	{
+		name: 'query_schedule',
+		description:
+			'Query meetings by calendar schedule and metadata (date/time window, status, attendance intent, attendee/person name or alias, series, or scene) without relying on full-text keywords. Use this whenever the user asks about today/tomorrow/this week/last week, upcoming meetings, meetings with a specific person, or a recurring series.',
+		parameters: {
+			type: 'object',
+			properties: {
+				from: {
+					type: 'string',
+					description:
+						'Inclusive start date or ISO timestamp (e.g. "2026-12-18" or "2026-12-18T00:00:00+08:00"). Matches scheduledStartAt when present, else createdAt.',
+				},
+				to: {
+					type: 'string',
+					description:
+						'Inclusive end date or ISO timestamp (e.g. "2026-12-20"). Plain YYYY-MM-DD dates include the entire local day.',
+				},
+				status: {
+					type: 'string',
+					enum: ['all', 'pre', 'live', 'paused', 'completed'],
+					description:
+						'Filter by meeting lifecycle status (default "all"; use "pre" for upcoming scheduled meetings).',
+				},
+				attendance: {
+					type: 'string',
+					enum: ['all', 'attending', 'tentative', 'declined'],
+					description: 'Filter by user attendance intent (default "all").',
+				},
+				attendee: {
+					type: 'string',
+					description:
+						'Filter by attendee/participant name, alias, or email (resolved against the People Directory, attendees, titles, and person entities).',
+				},
+				series: {
+					type: 'string',
+					description: 'Optional meeting series name substring filter (e.g. "SOX", "1:1").',
+				},
+				scene: {
+					type: 'string',
+					description: 'Optional scene filter (e.g. "周会", "1:1", "技术评审").',
+				},
+				order: {
+					type: 'string',
+					enum: ['asc', 'desc'],
+					description:
+						'Sort order by schedule/meeting time (defaults to "asc" for upcoming or date-windowed queries, "desc" otherwise).',
+				},
+				limit: { type: 'number', description: 'Max meetings to return (1-30, default 20)' },
+			},
+		},
+	},
 	{
 		name: 'search_meetings',
 		description:
@@ -100,6 +152,80 @@ export const VAULT_AI_TOOLS: readonly LlmToolDefinition[] = [
 	},
 ]
 
+const WEEKDAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const
+
+function pad2(n: number): string {
+	return String(n).padStart(2, '0')
+}
+
+function formatLocalIsoDate(ms: number): string {
+	const d = new Date(ms)
+	return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+}
+
+function formatLocalHm(ms: number): string {
+	const d = new Date(ms)
+	return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
+function formatCurrentTimeLine(nowMs: number): string {
+	const d = new Date(nowMs)
+	const offsetMin = -d.getTimezoneOffset()
+	const sign = offsetMin >= 0 ? '+' : '-'
+	const absMin = Math.abs(offsetMin)
+	const tz = `UTC${sign}${pad2(Math.floor(absMin / 60))}:${pad2(absMin % 60)}`
+	const day = WEEKDAY_NAMES[d.getDay()] ?? 'Sun'
+	return `${formatLocalIsoDate(nowMs)} ${formatLocalHm(nowMs)} (${day}, ${tz})`
+}
+
+function effectiveMeetingMs(m: Pick<MeetingSummary, 'scheduledStartAt' | 'createdAt'>): number {
+	const schedMs = m.scheduledStartAt ? Date.parse(m.scheduledStartAt) : Number.NaN
+	if (Number.isFinite(schedMs)) return schedMs
+	const createdMs = Date.parse(m.createdAt)
+	return Number.isFinite(createdMs) ? createdMs : 0
+}
+
+function effectiveMeetingDate(m: Pick<MeetingSummary, 'scheduledStartAt' | 'createdAt'>): string {
+	const ms = effectiveMeetingMs(m)
+	return ms > 0 ? formatLocalIsoDate(ms) : m.createdAt.slice(0, 10)
+}
+
+function formatLocalScheduleWindow(
+	m: Pick<MeetingSummary, 'scheduledStartAt' | 'scheduledEndAt'>,
+): string | undefined {
+	if (!m.scheduledStartAt) return undefined
+	const startMs = Date.parse(m.scheduledStartAt)
+	if (!Number.isFinite(startMs)) return undefined
+	const datePart = formatLocalIsoDate(startMs)
+	const startHm = formatLocalHm(startMs)
+	if (!m.scheduledEndAt) return `${datePart} ${startHm}`
+	const endMs = Date.parse(m.scheduledEndAt)
+	if (!Number.isFinite(endMs) || endMs <= startMs) return `${datePart} ${startHm}`
+	const endDate = formatLocalIsoDate(endMs)
+	return endDate === datePart
+		? `${datePart} ${startHm}-${formatLocalHm(endMs)}`
+		: `${datePart} ${startHm} ~ ${endDate} ${formatLocalHm(endMs)}`
+}
+
+export function parseScheduleBound(raw: unknown, bound: 'from' | 'to'): number | null {
+	if (typeof raw !== 'string') return null
+	const trimmed = raw.trim()
+	if (!trimmed) return null
+	const dateOnly = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+	if (dateOnly) {
+		const year = Number(dateOnly[1])
+		const month = Number(dateOnly[2])
+		const day = Number(dateOnly[3])
+		const d =
+			bound === 'from'
+				? new Date(year, month - 1, day, 0, 0, 0, 0)
+				: new Date(year, month - 1, day, 23, 59, 59, 999)
+		return Number.isFinite(d.getTime()) ? d.getTime() : null
+	}
+	const parsed = Date.parse(trimmed)
+	return Number.isFinite(parsed) ? parsed : null
+}
+
 function rangeCutoffMs(range: StatsRange, nowMs: number): number | null {
 	const dayMs = 24 * 60 * 60 * 1000
 	switch (range) {
@@ -125,8 +251,8 @@ export function filterMeetingsByVaultAiScope(
 	return meetings.filter((m) => {
 		if (idSet && !idSet.has(m.id)) return false
 		if (cutoff !== null) {
-			const createdMs = Date.parse(m.createdAt)
-			if (Number.isFinite(createdMs) && createdMs < cutoff) return false
+			const effectiveMs = effectiveMeetingMs(m)
+			if (effectiveMs > 0 && effectiveMs < cutoff) return false
 		}
 		if (scope.scene && m.scene !== scope.scene) return false
 		if (scope.seriesId && m.seriesId !== scope.seriesId) return false
@@ -177,12 +303,12 @@ export function buildVaultAiSystemPrompt(
 
 	if (locale === 'en') {
 		return [
-			'VAULT_AI_AGENT: You are Rosō Vault AI, an agentic cross-meeting knowledge analyst.',
+			'VAULT_AI_AGENT: You are Rosō Vault AI, an agentic cross-meeting knowledge & schedule analyst.',
 			modeGuide,
 			'Rules:',
-			'1. Use the provided tools (search_meetings, read_meeting_detail, list_action_items, list_decisions_and_risks, search_transcript_quotes) whenever you need deeper details, verbatim quotes, or cross-meeting verification.',
-			'2. Ground every factual claim in meeting records. Explicitly cite meeting titles and dates (YYYY-MM-DD), and include speaker + timestamp (MM:SS) when quoting transcripts.',
-			'3. Never fabricate decisions, owners, dates, or quotes. If information is missing or uncertain, state that clearly.',
+			'1. Use the provided tools actively—do NOT rely only on keyword search! Call `query_schedule` to locate meetings by date/time window (today, tomorrow, this week, last week), upcoming/completed status, attendance intent, attendee/person name (resolved against the People Directory), series, or scene; then call `read_meeting_detail` for full pre-meeting briefs, notes, or transcripts. Combine with `search_meetings`, `list_action_items`, `list_decisions_and_risks`, and `search_transcript_quotes` when needed.',
+			'2. Use CURRENT_TIME as ground truth for relative dates ("today", "tomorrow", "this week", "yesterday", "last Friday"). Explicitly cite meeting titles, dates (YYYY-MM-DD), and schedule times when relevant, and include speaker + timestamp (MM:SS) when quoting transcripts.',
+			'3. Never fabricate decisions, owners, dates, attendance, or quotes. Distinguish clearly between upcoming scheduled meetings (status: pre, pre-meeting brief/agenda) and completed meetings (recorded notes/transcript). If information is missing, state that clearly.',
 			'4. Respond in clean Markdown in English, concise and scannable (headings, bullets, tables where helpful).',
 			glossaryBlock,
 		]
@@ -191,12 +317,12 @@ export function buildVaultAiSystemPrompt(
 	}
 
 	return [
-		'VAULT_AI_AGENT：你是 Rosō 跨会议知识库 AI 分析师，擅长跨多场会议检索、归纳、对比与追溯证据。',
+		'VAULT_AI_AGENT：你是 Rosō 跨会议知识库与日程 AI 分析师，擅长结合日历日程、参会人、系列与会议内容进行检索、归纳、对比与证据追溯。',
 		modeGuide,
 		'工作准则：',
-		'1. 当概览信息不足以完整回答时，主动调用工具（search_meetings / read_meeting_detail / list_action_items / list_decisions_and_risks / search_transcript_quotes）查证细节与逐字稿原话。',
-		'2. 所有结论必须有据可查：明确标注来源会议标题与日期（YYYY-MM-DD），引用原话时尽量附带发言人与时间戳（MM:SS）。',
-		'3. 严禁编造不存在的结论、负责人或数据；如知识库中无相关记录，如实说明并指出信息缺口。',
+		'1. 不要只依赖关键词检索！当用户按日期/相对时间（今天、明天、本周、上周等）、待开日程/已完成状态、参会意向、参会人/人物、或会议系列提问时，优先调用 `query_schedule` 精准定位会议，再结合 `read_meeting_detail` 读取会前资料/纪要/逐字稿，并按需配合 `search_meetings`、`list_action_items`、`list_decisions_and_risks`、`search_transcript_quotes` 查证细节。',
+		'2. 以 CURRENT_TIME 为基准换算相对日期。所有结论必须有据可查：明确标注来源会议标题与日期（YYYY-MM-DD，待开会议注明日程时段），引用原话时附带发言人与时间戳（MM:SS）。',
+		'3. 严禁编造不存在的结论、日程、负责人或数据；清晰区分待开会议的会前议程/背景与已结束会议的实际讨论结论；如无相关记录，如实说明信息缺口。',
 		'4. 使用简洁专业的中文 Markdown 输出（善用小标题、要点列表、对比/追踪表格），直奔结论。',
 		glossaryBlock,
 	]
@@ -208,8 +334,10 @@ function summarizeMeetingDigest(
 	summary: MeetingSummary,
 	doc?: { notes: PostMeetingNotes; workspace: WorkspaceDocument },
 ): string {
-	const date = summary.createdAt.slice(0, 10)
-	const overview = doc?.notes.overview || summary.overview || summary.snippet || '暂无摘要'
+	const date = effectiveMeetingDate(summary)
+	const localWindow = formatLocalScheduleWindow(summary)
+	const overview =
+		doc?.notes.overview || summary.overview || summary.agenda || summary.snippet || '暂无摘要'
 	const decisions = (doc?.notes.decisions.length ? doc.notes.decisions : summary.decisions)
 		.slice(0, 6)
 		.join('；')
@@ -227,9 +355,16 @@ function summarizeMeetingDigest(
 		.slice(0, 10)
 		.map((a) => `${a.name}${a.title ? `(${a.title})` : ''}`)
 		.join('、')
+	const statusTag =
+		summary.status === 'pre'
+			? `待开${summary.attendance && summary.attendance !== 'attending' ? `/${summary.attendance}` : ''}`
+			: summary.status === 'live' || summary.status === 'paused'
+				? '进行中'
+				: ''
 	return [
-		`### [${summary.id}] ${summary.title} (${date} · ${summary.scene}${summary.seriesName ? ` · ${summary.seriesName}` : ''})`,
+		`### [${summary.id}] ${summary.title} (${localWindow ?? date} · ${summary.scene}${statusTag ? ` · ${statusTag}` : ''}${summary.seriesName ? ` · ${summary.seriesName}` : ''})`,
 		attendees ? `参会人: ${attendees}` : '',
+		summary.agenda && summary.agenda !== overview ? `议程: ${summary.agenda.slice(0, 180)}` : '',
 		`摘要: ${overview}`,
 		decisions ? `决议: ${decisions}` : '',
 		openActions ? `待办: ${openActions}` : '',
@@ -240,6 +375,30 @@ function summarizeMeetingDigest(
 		.join('\n')
 }
 
+function selectCatalogMeetings(
+	scopedMeetings: readonly MeetingSummary[],
+	nowMs: number,
+	maxTotal = 50,
+): MeetingSummary[] {
+	if (scopedMeetings.length <= maxTotal) return [...scopedMeetings]
+	const dayMs = 24 * 60 * 60 * 1000
+	const upcoming = scopedMeetings
+		.filter((m) => {
+			if (m.status === 'live' || m.status === 'paused') return true
+			if (m.status !== 'pre') return false
+			const ms = effectiveMeetingMs(m)
+			return ms >= nowMs - dayMs && ms <= nowMs + 14 * dayMs
+		})
+		.sort((a, b) => effectiveMeetingMs(a) - effectiveMeetingMs(b))
+		.slice(0, 18)
+	const pickedIds = new Set(upcoming.map((m) => m.id))
+	const rest = [...scopedMeetings]
+		.filter((m) => !pickedIds.has(m.id))
+		.sort((a, b) => effectiveMeetingMs(b) - effectiveMeetingMs(a))
+		.slice(0, Math.max(0, maxTotal - upcoming.length))
+	return [...upcoming, ...rest]
+}
+
 export function buildVaultAiUserPrompt(options: {
 	vault: WorkspaceVault
 	scopedMeetings: readonly MeetingSummary[]
@@ -248,17 +407,35 @@ export function buildVaultAiUserPrompt(options: {
 	scope: VaultAiScope
 	history: readonly VaultAiMessage[]
 	question: string
+	nowMs?: number
 }): string {
-	const { vault, scopedMeetings, tagNameById, mode, scope, history, question } = options
+	const {
+		vault,
+		scopedMeetings,
+		tagNameById,
+		mode,
+		scope,
+		history,
+		question,
+		nowMs = Date.now(),
+	} = options
 
-	const catalogLines = scopedMeetings.slice(0, 40).map((m) => {
-		const date = m.createdAt.slice(0, 10)
+	const catalogMeetings = selectCatalogMeetings(scopedMeetings, nowMs, 50)
+	const catalogLines = catalogMeetings.map((m) => {
+		const date = effectiveMeetingDate(m)
+		const localWindow = formatLocalScheduleWindow(m)
+		const timePart = localWindow ? localWindow.slice(date.length).trim() : ''
 		const tagLabels = m.tagIds
 			.map((id) => tagNameById.get(id))
 			.filter(Boolean)
 			.join(',')
-		const brief = (m.overview || m.snippet || '').replace(/\s+/g, ' ').slice(0, 100)
-		return `- [${m.id}] ${date} | ${m.scene} | ${m.title}${m.seriesName ? ` | series:${m.seriesName}` : ''}${tagLabels ? ` | tags:${tagLabels}` : ''} | decisions:${m.decisions.length} | ${brief}`
+		const attendeeLabels = (m.attendees ?? [])
+			.slice(0, 4)
+			.map((a) => a.name)
+			.filter(Boolean)
+			.join(',')
+		const brief = (m.overview || m.agenda || m.snippet || '').replace(/\s+/g, ' ').slice(0, 100)
+		return `- [${m.id}] ${date} | ${m.scene} | ${m.title}${timePart ? ` | ${timePart}` : ''} | status:${m.status}${m.attendance && m.attendance !== 'attending' ? `(${m.attendance})` : ''}${m.seriesName ? ` | series:${m.seriesName}` : ''}${attendeeLabels ? ` | attendees:${attendeeLabels}` : ''}${tagLabels ? ` | tags:${tagLabels}` : ''} | decisions:${m.decisions.length} | ${brief}`
 	})
 
 	// Pre-load concise digests for small scopes or top keyword hits so simple queries resolve rapidly
@@ -274,7 +451,7 @@ export function buildVaultAiUserPrompt(options: {
 			preloadedIds.push(hit.meeting.id)
 		}
 		if (preloadedIds.length < 3) {
-			for (const m of scopedMeetings) {
+			for (const m of catalogMeetings) {
 				if (preloadedIds.length >= 4) break
 				if (!preloadedIds.includes(m.id)) preloadedIds.push(m.id)
 			}
@@ -292,9 +469,12 @@ export function buildVaultAiUserPrompt(options: {
 		return `${msg.role === 'user' ? 'User' : 'Assistant'}: ${content}`
 	})
 
+	const upcomingCount = scopedMeetings.filter((m) => m.status === 'pre').length
+
 	return [
+		`CURRENT_TIME: ${formatCurrentTimeLine(nowMs)}`,
 		`MODE: ${mode}`,
-		`SCOPED_MEETINGS_COUNT: ${scopedMeetings.length}`,
+		`SCOPED_MEETINGS_COUNT: ${scopedMeetings.length} (upcoming_pre=${upcomingCount})`,
 		`ACTIVE_SCOPE: ${JSON.stringify(scope)}`,
 		'',
 		`SCOPED_CATALOG (${catalogLines.length}/${scopedMeetings.length}):`,
@@ -348,6 +528,175 @@ export function executeVaultAiTool(options: {
 	const { vault, scopedMeetings, call, citations, toolTrace, locale } = options
 	const scopedById = new Map(scopedMeetings.map((m) => [m.id, m]))
 	const args = call.arguments ?? {}
+
+	if (call.name === 'query_schedule') {
+		const fromMs = parseScheduleBound(args.from, 'from')
+		const toMs = parseScheduleBound(args.to, 'to')
+		const statusFilter =
+			args.status === 'pre' ||
+			args.status === 'live' ||
+			args.status === 'paused' ||
+			args.status === 'completed'
+				? args.status
+				: 'all'
+		const attendanceFilter =
+			args.attendance === 'attending' ||
+			args.attendance === 'tentative' ||
+			args.attendance === 'declined'
+				? args.attendance
+				: 'all'
+		const attendeeQuery = String(args.attendee ?? '').trim()
+		const seriesFilter = String(args.series ?? '')
+			.trim()
+			.toLowerCase()
+		const sceneFilter = String(args.scene ?? '')
+			.trim()
+			.toLowerCase()
+		const limit = Math.max(1, Math.min(30, Number(args.limit ?? 20) || 20))
+		const defaultAsc = statusFilter === 'pre' || fromMs !== null || toMs !== null
+		const order: 'asc' | 'desc' =
+			args.order === 'asc' || args.order === 'desc' ? args.order : defaultAsc ? 'asc' : 'desc'
+
+		const attendeeProbes = new Set<string>()
+		const matchedPersonIds = new Set<string>()
+		if (attendeeQuery) {
+			const normQ = normalizePersonLookupKey(attendeeQuery)
+			if (normQ) attendeeProbes.add(normQ)
+			const allPeople = vault.listPeople()
+			const exactPerson = matchPersonInDirectory(attendeeQuery, allPeople)
+			const dirMatches = exactPerson
+				? [exactPerson]
+				: allPeople.filter((p) => {
+						const haystack = [p.name, ...p.aliases, p.email ?? ''].join(' ').toLowerCase()
+						return haystack.includes(normQ)
+					})
+			for (const p of dirMatches) {
+				matchedPersonIds.add(p.id)
+				for (const name of [p.name, ...p.aliases, p.email ?? '']) {
+					const k = normalizePersonLookupKey(name)
+					if (k && k.length >= 2) attendeeProbes.add(k)
+				}
+			}
+		}
+
+		const docsById = attendeeQuery
+			? vault.getMeetingDocumentsByIds(scopedMeetings.map((m) => m.id))
+			: null
+
+		const matchesAttendee = (m: MeetingSummary): boolean => {
+			if (!attendeeQuery) return true
+			for (const att of m.attendees ?? []) {
+				if (att.personId && matchedPersonIds.has(att.personId)) return true
+				const attKeys = [att.name, att.email ?? ''].map(normalizePersonLookupKey).filter(Boolean)
+				for (const probe of attendeeProbes) {
+					if (attKeys.some((k) => k === probe || k.includes(probe))) return true
+				}
+			}
+			const titleNorm = normalizePersonLookupKey(m.title)
+			for (const probe of attendeeProbes) {
+				if (probe.length >= 2 && titleNorm.includes(probe)) return true
+			}
+			const doc = docsById?.get(m.id)
+			if (doc) {
+				for (const ent of doc.workspace.entities) {
+					if (ent.kind !== 'person') continue
+					const entKeys = [ent.name, ...ent.aliases].map(normalizePersonLookupKey).filter(Boolean)
+					for (const probe of attendeeProbes) {
+						if (entKeys.some((k) => k === probe || k.includes(probe))) return true
+					}
+				}
+				for (const act of doc.notes.actions) {
+					const ownerNorm = normalizePersonLookupKey(act.owner ?? '')
+					if (!ownerNorm) continue
+					for (const probe of attendeeProbes) {
+						if (ownerNorm === probe || ownerNorm.includes(probe)) return true
+					}
+				}
+			}
+			return false
+		}
+
+		const matched = scopedMeetings
+			.filter((m) => {
+				if (statusFilter !== 'all' && m.status !== statusFilter) return false
+				if (attendanceFilter !== 'all' && (m.attendance ?? 'attending') !== attendanceFilter) {
+					return false
+				}
+				if (seriesFilter && !(m.seriesName ?? '').toLowerCase().includes(seriesFilter)) {
+					return false
+				}
+				if (sceneFilter && !m.scene.toLowerCase().includes(sceneFilter)) return false
+				if (fromMs !== null || toMs !== null) {
+					const startMs = effectiveMeetingMs(m)
+					const parsedEnd = m.scheduledEndAt ? Date.parse(m.scheduledEndAt) : Number.NaN
+					const endMs = Number.isFinite(parsedEnd) && parsedEnd >= startMs ? parsedEnd : startMs
+					if (fromMs !== null && endMs < fromMs) return false
+					if (toMs !== null && startMs > toMs) return false
+				}
+				return matchesAttendee(m)
+			})
+			.sort((a, b) => {
+				const diff = effectiveMeetingMs(a) - effectiveMeetingMs(b)
+				return order === 'asc' ? diff : -diff
+			})
+			.slice(0, limit)
+
+		for (const m of matched) {
+			recordCitation(citations, m, {
+				excerpt: m.overview || m.agenda || m.snippet || formatLocalScheduleWindow(m),
+			})
+		}
+
+		const filterParts: string[] = []
+		if (typeof args.from === 'string' && args.from.trim()) {
+			const toLabel = typeof args.to === 'string' && args.to.trim() ? args.to.trim() : '…'
+			filterParts.push(`${args.from.trim()}~${toLabel}`)
+		} else if (typeof args.to === 'string' && args.to.trim()) {
+			filterParts.push(`<= ${args.to.trim()}`)
+		}
+		if (statusFilter !== 'all') filterParts.push(statusFilter)
+		if (attendanceFilter !== 'all') filterParts.push(attendanceFilter)
+		if (attendeeQuery) {
+			filterParts.push(locale === 'en' ? `attendee:${attendeeQuery}` : `参会人:${attendeeQuery}`)
+		}
+		if (seriesFilter) {
+			filterParts.push(
+				locale === 'en' ? `series:${String(args.series)}` : `系列:${String(args.series)}`,
+			)
+		}
+		const filterSummary = filterParts.length > 0 ? ` (${filterParts.join(' · ')})` : ''
+		toolTrace.push({
+			name: call.name,
+			summary:
+				locale === 'en'
+					? `Queried schedule${filterSummary} -> ${matched.length} meeting(s)`
+					: `查询日程${filterSummary}命中 ${matched.length} 场会议`,
+		})
+
+		return {
+			total: matched.length,
+			meetings: matched.map((m) => ({
+				meetingId: m.id,
+				title: m.title,
+				status: m.status,
+				date: effectiveMeetingDate(m),
+				...(m.scheduledStartAt ? { scheduledStartAt: m.scheduledStartAt } : {}),
+				...(m.scheduledEndAt ? { scheduledEndAt: m.scheduledEndAt } : {}),
+				...(formatLocalScheduleWindow(m) ? { localWindow: formatLocalScheduleWindow(m) } : {}),
+				attendance: m.attendance ?? 'attending',
+				scene: m.scene,
+				seriesName: m.seriesName ?? '',
+				durationSec: m.durationSec,
+				attendees: (m.attendees ?? []).slice(0, 12).map((a) => ({
+					name: a.name,
+					...(a.title ? { title: a.title } : {}),
+				})),
+				...(m.agenda ? { agenda: m.agenda.slice(0, 240) } : {}),
+				overview: (m.overview || m.snippet || '').slice(0, 200),
+				decisionsCount: m.decisions.length,
+			})),
+		}
+	}
 
 	if (call.name === 'search_meetings') {
 		const query = String(args.query ?? '').trim()
@@ -449,7 +798,14 @@ export function executeVaultAiTool(options: {
 		return {
 			meetingId: detail.id,
 			title: detail.title,
-			date: detail.createdAt.slice(0, 10),
+			status: detail.status,
+			date: effectiveMeetingDate(detail),
+			...(detail.scheduledStartAt ? { scheduledStartAt: detail.scheduledStartAt } : {}),
+			...(detail.scheduledEndAt ? { scheduledEndAt: detail.scheduledEndAt } : {}),
+			...(formatLocalScheduleWindow(detail)
+				? { localWindow: formatLocalScheduleWindow(detail) }
+				: {}),
+			attendance: detail.attendance ?? 'attending',
 			scene: detail.scene,
 			seriesName: detail.seriesName ?? '',
 			durationSec: detail.durationSec,
@@ -637,6 +993,7 @@ export async function runVaultAiTurn(options: {
 	question: string
 	locale: UiLocale
 	glossary: readonly string[]
+	nowMs?: number
 }): Promise<{
 	answer: string
 	citations: VaultAiCitation[]
@@ -658,6 +1015,7 @@ export async function runVaultAiTurn(options: {
 		question,
 		locale,
 		glossary,
+		nowMs,
 	} = options
 
 	const t0 = performance.now()
@@ -693,6 +1051,7 @@ export async function runVaultAiTurn(options: {
 		scope,
 		history,
 		question,
+		nowMs,
 	})
 
 	const citationMap = new Map<string, VaultAiCitation>()
@@ -721,7 +1080,7 @@ export async function runVaultAiTurn(options: {
 			userPrompt,
 			tools: VAULT_AI_TOOLS,
 			reasoningEffort,
-			maxSteps: 6,
+			maxSteps: 8,
 			executeTool: async (call) => {
 				toolCallCount += 1
 				return executeVaultAiTool({

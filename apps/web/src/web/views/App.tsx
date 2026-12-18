@@ -981,6 +981,7 @@ export function App() {
 											tags={vm.state.tags}
 											series={vm.state.series}
 											people={vm.state.people}
+											initialMeetingId={vm.state.activeMeetingId}
 											sttConfigured={sttConfigured}
 											busyAction={vm.busyAction}
 											onCreateScheduled={vm.createScheduledMeeting}
@@ -1075,6 +1076,17 @@ export function App() {
 											onSendMessage={vm.sendVaultAiMessage}
 											onRegenerateMessage={vm.regenerateVaultAiMessage}
 											onOpenCitation={(citation) => {
+												const cited = vm.state.meetings.find((m) => m.id === citation.meetingId)
+												if (cited?.status === 'pre') {
+													setReviewFocus(null)
+													void vm.selectMeeting(citation.meetingId, 'upcoming')
+													return
+												}
+												if (cited?.status === 'live' || cited?.status === 'paused') {
+													setReviewFocus(null)
+													void vm.selectMeeting(citation.meetingId, 'live')
+													return
+												}
 												if (typeof citation.turnStartSec === 'number') {
 													setReviewFocus({
 														meetingId: citation.meetingId,

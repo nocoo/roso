@@ -3075,7 +3075,24 @@ export class MockLlmProvider implements LlmProvider {
 					.split(/\s+/)
 					.find((w) => w.length >= 2) ?? ''
 
-			if (searchTerm) {
+			const isScheduleQuery =
+				/(?:日程|今天|明天|本周|这周|下周|上周|待开|安排|什么时候|几场会|schedule|upcoming|today|tomorrow|week|calendar)/i.test(
+					question,
+				)
+			if (isScheduleQuery) {
+				const schedCall: LlmToolCall = {
+					id: 'tc-vai-schedule',
+					name: 'query_schedule',
+					arguments: {
+						status: /(?:待开|upcoming|明天|tomorrow|准备)/i.test(question) ? 'pre' : 'all',
+						limit: 15,
+					},
+				}
+				calls.push(schedCall)
+				await options.executeTool(schedCall)
+			}
+
+			if (searchTerm && !isScheduleQuery) {
 				const searchCall: LlmToolCall = {
 					id: 'tc-vai-search',
 					name: 'search_meetings',
