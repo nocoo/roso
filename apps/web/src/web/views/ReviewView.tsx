@@ -16,6 +16,7 @@ import {
 	Text,
 	toast,
 } from '@nocoo/basalt'
+import { Banner } from '@nocoo/basalt/components/banner'
 import { Code } from '@nocoo/basalt/components/code'
 import { Empty } from '@nocoo/basalt/components/empty'
 import { Meter } from '@nocoo/basalt/components/meter'
@@ -237,10 +238,32 @@ export function ReviewView({
 		title: string
 	} | null>(null)
 	const [highlightedTurnId, setHighlightedTurnId] = useState<string | null>(null)
+	const [wbElapsedSec, setWbElapsedSec] = useState(0)
 	const highlightTimerRef = useRef<number | null>(null)
 	const pendingSeekRef = useRef<{ track: AudioTrack; sec: number } | null>(null)
 	const audioRef = useRef<HTMLAudioElement>(null)
 	const composer = useSelectionComposer('notes')
+
+	const runningWbRun = meeting
+		? (liveRuns.find(
+				(r) =>
+					r.pluginId === 'meeting-whiteboard' &&
+					r.status === 'running' &&
+					r.meetingIds[0] === meeting.id,
+			) ?? null)
+		: null
+
+	useEffect(() => {
+		if (!runningWbRun) {
+			setWbElapsedSec(0)
+			return
+		}
+		const startedAtMs = Date.parse(runningWbRun.createdAt) || Date.now()
+		const tick = () => setWbElapsedSec(Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)))
+		tick()
+		const id = window.setInterval(tick, 1000)
+		return () => window.clearInterval(id)
+	}, [runningWbRun])
 
 	useEffect(() => {
 		pendingSeekRef.current = null
@@ -421,13 +444,22 @@ export function ReviewView({
 	const whiteboardEnabled = Boolean(
 		plugins?.some((p) => p.id === 'meeting-whiteboard' && p.enabled),
 	)
-	const runningWhiteboard =
-		liveRuns.find(
-			(r) =>
-				r.pluginId === 'meeting-whiteboard' &&
-				r.status === 'running' &&
-				r.meetingIds[0] === meeting.id,
-		) ?? null
+	const runningWhiteboard = runningWbRun
+	const whiteboardRunsMap = new Map<string, PluginRunRecord>()
+	for (const r of [...meeting.pluginRuns, ...liveRuns]) {
+		if (r.pluginId === 'meeting-whiteboard' && r.meetingIds[0] === meeting.id) {
+			whiteboardRunsMap.set(r.runId, r)
+		}
+	}
+	const whiteboardRunsForMeeting = [...whiteboardRunsMap.values()].sort((a, b) =>
+		b.createdAt.localeCompare(a.createdAt),
+	)
+	const latestFailedWhiteboard =
+		!runningWhiteboard &&
+		whiteboardRunsForMeeting[0]?.status === 'failed' &&
+		!whiteboardRunsForMeeting[0].cancelled
+			? whiteboardRunsForMeeting[0]
+			: null
 
 	const handleStartWhiteboard = async () => {
 		if (!onStartWhiteboard) return
@@ -1519,9 +1551,14 @@ export function ReviewView({
 								<LayerCard padding="md" outlined data-testid="whiteboard-running-card">
 									<div className="flex items-center justify-between gap-basalt-space-md">
 										<div className="min-w-0 space-y-basalt-space-xs">
-											<Text bold>
-												{t('正在生成 AI 逻辑白板…', 'Generating AI Logic Whiteboard…')}
-											</Text>
+											<div className="flex items-center gap-basalt-space-sm">
+												<Text bold>
+													{t('正在生成 AI 逻辑白板…', 'Generating AI Logic Whiteboard…')}
+												</Text>
+												<Badge tone="info" className="font-basalt-mono tabular-nums">
+													{t(`已用时 ${wbElapsedSec}s`, `${wbElapsedSec}s`)}
+												</Badge>
+											</div>
 											<Text size="xs" tone="muted">
 												{runningWhiteboard.steps[runningWhiteboard.currentStep] ??
 													t('正在梳理发言观点与议题逻辑', 'Extracting viewpoints and topic logic')}
@@ -1539,6 +1576,33 @@ export function ReviewView({
 										) : null}
 									</div>
 								</LayerCard>
+							) : null}
+
+							{latestFailedWhiteboard && whiteboardEnabled ? (
+								<Banner
+									tone="danger"
+									size="sm"
+									data-testid="whiteboard-error-banner"
+									title={t('上次 AI 逻辑白板生成未完成', 'Last AI Logic Whiteboard run failed')}
+									description={
+										latestFailedWhiteboard.error ||
+										t(
+											'模型响应超时或格式异常，请点击重试。',
+											'Model timed out or returned invalid format.',
+										)
+									}
+									action={
+										onStartWhiteboard ? (
+											<Button
+												size="sm"
+												variant="outline"
+												onClick={() => void handleStartWhiteboard()}
+											>
+												{t('重试生成', 'Retry')}
+											</Button>
+										) : undefined
+									}
+								/>
 							) : null}
 
 							{succeededRuns.length === 0 && !runningWhiteboard ? (

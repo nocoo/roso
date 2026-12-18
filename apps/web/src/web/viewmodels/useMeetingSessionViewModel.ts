@@ -1601,43 +1601,52 @@ export function useMeetingSessionViewModel() {
 		[fetchMeetingDetail],
 	)
 
-	const startWhiteboardRun = useCallback(async (meetingId: string) => {
-		const res = await fetch('/api/plugins/meeting-whiteboard/run', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				commandId: 'generate-whiteboard',
-				scope: 'meeting',
-				meetingIds: [meetingId],
-				async: true,
-			}),
-		})
-		if (!res.ok) {
-			const errBody = (await res.json().catch(() => ({}))) as { error?: string; message?: string }
-			throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
-		}
-		const { run } = (await res.json()) as { run: PluginRunRecord }
-		setState((prev) => reduceLiveWsEvent(prev, { type: 'plugin_run', run }))
-		if (run.status === 'running') {
-			void (async () => {
-				for (let attempt = 0; attempt < 75; attempt++) {
-					await new Promise((r) => setTimeout(r, 1200))
-					const pollRes = await fetch(`/api/plugins/runs/${encodeURIComponent(run.runId)}`).catch(
-						() => null,
-					)
-					if (!pollRes?.ok) break
-					const polled = (await pollRes.json().catch(() => null)) as {
-						run?: PluginRunRecord
-					} | null
-					if (!polled?.run) break
-					const latest = polled.run
-					setState((prev) => reduceLiveWsEvent(prev, { type: 'plugin_run', run: latest }))
-					if (latest.status !== 'running') break
+	const startWhiteboardRun = useCallback(
+		async (meetingId: string) => {
+			const res = await fetch('/api/plugins/meeting-whiteboard/run', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					commandId: 'generate-whiteboard',
+					scope: 'meeting',
+					meetingIds: [meetingId],
+					async: true,
+				}),
+			})
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as {
+					error?: string
+					message?: string
 				}
-			})()
-		}
-		return run
-	}, [])
+				throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+			}
+			const { run } = (await res.json()) as { run: PluginRunRecord }
+			setState((prev) => reduceLiveWsEvent(prev, { type: 'plugin_run', run }))
+			if (run.status === 'running') {
+				void (async () => {
+					for (let attempt = 0; attempt < 125; attempt++) {
+						await new Promise((r) => setTimeout(r, 1200))
+						const pollRes = await fetch(`/api/plugins/runs/${encodeURIComponent(run.runId)}`).catch(
+							() => null,
+						)
+						if (!pollRes?.ok) break
+						const polled = (await pollRes.json().catch(() => null)) as {
+							run?: PluginRunRecord
+						} | null
+						if (!polled?.run) break
+						const latest = polled.run
+						setState((prev) => reduceLiveWsEvent(prev, { type: 'plugin_run', run: latest }))
+						if (latest.status !== 'running') {
+							void fetchMeetingDetail(meetingId)
+							break
+						}
+					}
+				})()
+			}
+			return run
+		},
+		[fetchMeetingDetail],
+	)
 
 	const cancelPluginRun = useCallback(async (runId: string) => {
 		const res = await fetch(`/api/plugins/runs/${encodeURIComponent(runId)}/cancel`, {
