@@ -15,7 +15,7 @@
 3. **阅读为主，划选批注驱动 AI 修改**：用户在会中与会后无需手动编辑排版或改源码；**界面以清晰阅读为主，用户只需选中任意文字或块写一句短批注（Note），由 AI 助手精准执行修订**，彻底消除人机并发写冲突。
 4. **模型接口抽象，开箱对接双擎转录与 Magpie**：通过 `SttProvider` 与 `LlmProvider` 解耦模型厂商；内置 Gemini Transcribe 与经 **Larky Gateway 鉴权转发的双擎 MAI 转录（`MAI-Transcribe-2-Streaming` 实时流 + `MAI-Transcribe-2.5` 高精快转校准）** 及 **Magpie `group/workflow`** 大模型，配置通过 **Web 设置页可视化管理**（`.env` 与 `~/.config/larky/keys/roso.env` 提供初始回退值）。
 5. **SQLite 结构化存储 + 用户目录文件落盘**：用 SQLite 统一管理应用设置、会议结构化状态与全文检索；同时将原始音频（`.wav`）、Markdown 文档（`.md`）与插件产物（`artifacts/`）持久化在用户指定文件夹中。
-6. **开放平台与多语言插件双轮驱动**：对内提供 Node ESM 与 `stdio` JSON-RPC 2.0 声明式插件基座；对外通过 **`roso mcp serve`（MCP Server）+ Daemon 薄 HTTP API + CLI** 向外部 Bot、定时任务与 Agent 充分开放会前写入与会后消费能力，且坚持字段克制、通用 `metadata` 扩展（详见 [05-open-platform-and-mcp.md](./05-open-platform-and-mcp.md)）。
+6. **开放平台与多语言插件双轮驱动**：对内提供 Node ESM 与 `stdio` JSON-RPC 2.0 声明式插件基座；对外通过 **Daemon 内置 Streamable HTTP MCP（`http://127.0.0.1:37068/mcp`，随 Daemon 自动启停）+ 薄 HTTP API + CLI** 向外部 Bot、定时任务与 Agent 充分开放会前写入与会后消费能力，且坚持字段克制、通用 `metadata` 扩展（详见 [05-open-platform-and-mcp.md](./05-open-platform-and-mcp.md)）。
 7. **MVVM 严格分离与自举完善**：前端逻辑与视图彻底解耦，内置测试会议生成与音频回放评测闭环。
 
 ---
@@ -41,10 +41,10 @@ flowchart LR
         Providers["Provider 抽象层 (默认 MAI-Transcribe-2.5 + Magpie group/workflow)"]
         PluginHost["多语言插件宿主 (Node ESM + stdio JSON-RPC, 单会 & 跨会)"]
         OpenAPI["Daemon HTTP API (:37068, 含开放同步/待办/上下文接口)"]
+        MCP["内置 MCP 端点 (apps/web/src/mcp · POST /mcp)"]
     end
 
-    subgraph ExternalAgents["外部开放接入 (MCP 独立进程 + 外部 Bot / Agent)"]
-        MCP["MCP 开放进程 (apps/web/src/mcp, roso mcp serve)"]
+    subgraph ExternalAgents["外部开放接入 (Streamable HTTP MCP + 外部 Bot / Agent)"]
         ExtBot["日程同步 Bot / 个人整理 Agent"]
     end
 
@@ -64,8 +64,8 @@ flowchart LR
     PluginHost -->|"artifacts/"| Vault
     PluginHost -->|"PluginResult / 进度"| VM
     PluginHost -.->|"复用模型路由"| Providers
-    ExtBot <-->|"MCP (stdio JSON-RPC 2.0)"| MCP
-    MCP -->|"Loopback HTTP Only"| OpenAPI
+    ExtBot <-->|"MCP (Streamable HTTP JSON-RPC 2.0)"| MCP
+    MCP -->|"Allowlisted Loopback HTTP Only"| OpenAPI
     ExtBot -.->|"Loopback HTTP / CLI"| OpenAPI
     OpenAPI <--> Orchestrator
 ```
@@ -76,7 +76,7 @@ flowchart LR
 | ------------------------ | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
 | **macOS Helper**         | `apps/macos`（Go + Swift `ScreenCaptureKit` / `CoreAudio`） | 菜单栏常驻、TCC 权限引导、全局系统音 + 默认麦热插拔跟踪、采集双轨 `16kHz PCM`                                                                                                                                                     | Loopback HTTP/WS（默认 `127.0.0.1:47068`）           |
 | **本地 Daemon**          | `apps/web`（Node.js 26 + TS + `node:sqlite` + `ws`）        | **直连 Helper 与 STT 保活录制**、SQLite 设置与会议管理、AI 周期与批注编排、多语言插件宿主、Vault 文件输出、开放 HTTP 接口                                                                                                         | Loopback HTTP/WS（默认 `127.0.0.1:37068`）+ CLI      |
-| **MCP 开放进程**         | `apps/web/src/mcp` + `roso mcp serve`（规划中 Phase 1）     | 独立 `stdio` MCP Server 进程，向外部 Agent 暴露会前幂等写入与会后读取/回写工具及只读 Markdown 资源；**严禁直连 `roso.sqlite`，统一经 Loopback HTTP 转发至 Daemon**                                                                | `roso mcp serve`（`stdio` JSON-RPC 2.0）             |
+| **内置 MCP 端点**        | `apps/web/src/mcp`（Daemon 内置 `/mcp`）                    | 随 Daemon 自动启停的无状态 Streamable HTTP MCP Server，向外部 Agent 暴露会前幂等写入与会后读取/回写工具及只读 Markdown 资源；**严格校验 Loopback Host/Origin 并经路由白名单调用 Daemon**                                          | `http://127.0.0.1:37068/mcp`（Streamable HTTP）      |
 | **本地 Web UI**          | `apps/web`（React 19 + Vite 8 + `@nocoo/basalt`）           | 阅读与审阅界面、划选文字提 Note、可视化模型/工作区设置页、插件触发与结果查看（通过 Caddy `https://roso.dev.hexly.ai`）                                                                                                            | 浏览器直接访问（关闭页面不中断 Daemon 正在录的会议） |
 | **本地语音网关（外部）** | **Kiwy**（`~/workspace/personal/kiwy`，仓外独立进程）       | 统一托管本地 MLX 权重与隔离 `uv` worker，为 Rosō 提供离线批量 STT（`stt/default`）、实时说话人分离（`diarization/default`）、实时 ATD 声学轮次检测（`turn-detection/default`）与 Audio-Jev 副语言决策（`audio-decision/default`） | Loopback HTTP/WS（默认 `127.0.0.1:37070/v1`）        |
 

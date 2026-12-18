@@ -1,38 +1,23 @@
 ---
 name: roso-mcp
-description: "Run and integrate Rosō stdio MCP (roso mcp serve) and CLI for pre-meeting sync, notes retrieval, and action writeback."
+description: "Connect and integrate Rosō Daemon-embedded Streamable HTTP MCP (http://127.0.0.1:37068/mcp) and CLI for pre-meeting sync, notes retrieval, and action writeback."
 ---
 
 # Rosō MCP Server & Open Platform Automation
 
-Rosō exposes a standalone, zero-heavy-dependency **stdio JSON-RPC 2.0 MCP Server** (`roso-mcp`) and companion CLI subcommands so external bots, cron jobs, and AI agents can push pre-meeting context and consume/write back post-meeting notes without touching SQLite directly. Full design contract: [docs/05-open-platform-and-mcp.md](../../../docs/05-open-platform-and-mcp.md).
+Rosō embeds a zero-dependency **stateless Streamable HTTP JSON-RPC 2.0 MCP Server** directly inside the local Rosō Daemon (`http://127.0.0.1:37068/mcp`) so it starts and stops automatically with the daemon—no separate launch command or subprocess needed. Full design contract: [docs/05-open-platform-and-mcp.md](../../../docs/05-open-platform-and-mcp.md).
 
-## Prerequisites & Launch
+## Prerequisites & Host Configuration
 
-1. Ensure the local Rosō daemon is running (`pnpm run daemon`, default `http://127.0.0.1:37068`).
-2. Start the stdio MCP bridge from the repository root:
-
-```sh
-pnpm run roso -- mcp serve                                    # Default http://127.0.0.1:37068 (or $ROSO_DAEMON_PORT)
-pnpm run roso -- mcp serve --url http://127.0.0.1:37068       # Explicit loopback daemon URL
-```
-
-### MCP Host Configuration (Claude Desktop / Cursor / Codex / Antigravity)
-
-Point the MCP host directly at Node `>= 26` and the CLI entrypoint (no build step required):
+1. Ensure the local Rosō daemon is running (`pnpm run daemon`, default `http://127.0.0.1:37068`; MCP is automatically live at `http://127.0.0.1:37068/mcp`).
+2. Point any MCP host (Antigravity / Claude Code / Cursor / Codex) at the loopback HTTP URL:
 
 ```json
 {
 	"mcpServers": {
 		"roso": {
-			"command": "node",
-			"args": [
-				"/Users/nocoo/workspace/personal/roso/apps/web/src/cli/index.ts",
-				"mcp",
-				"serve",
-				"--url",
-				"http://127.0.0.1:37068"
-			]
+			"type": "http",
+			"url": "http://127.0.0.1:37068/mcp"
 		}
 	}
 }
@@ -40,11 +25,11 @@ Point the MCP host directly at Node `>= 26` and the CLI entrypoint (no build ste
 
 ## Security & Isolation Boundaries
 
-Implemented in [apps/web/src/mcp/daemonClient.ts](../../../apps/web/src/mcp/daemonClient.ts) and [apps/web/src/mcp/server.ts](../../../apps/web/src/mcp/server.ts):
+Implemented in [apps/web/src/mcp/httpTransport.ts](../../../apps/web/src/mcp/httpTransport.ts), [apps/web/src/mcp/daemonClient.ts](../../../apps/web/src/mcp/daemonClient.ts), and [apps/web/src/mcp/server.ts](../../../apps/web/src/mcp/server.ts):
 
-- **Loopback-only transport**: `--url` accepts only `127.0.0.1`, `localhost`, or `::1` with no embedded credentials; HTTP `3xx` redirects are rejected (`redirect: 'manual'`).
+- **Strict loopback transport**: `POST /mcp` validates both `Host` and `Origin` headers to loopback hosts only (`127.0.0.1`, `localhost`, `[::1]`) to block DNS rebinding and cross-site browser requests; payloads are capped at `1 MiB`; internal loopback calls disable HTTP `3xx` redirects (`redirect: 'manual'`).
 - **Strict route allowlist**: Proxies only `/api/meetings*`, `/api/actions*`, `/api/search`, and `/api/glossary*`. Never exposes `/api/settings*`, `/api/sync*`, `/api/providers*`, live recording controls, or `~/.roso/app.sqlite` secrets.
-- **No direct SQLite access**: External scripts must always go through MCP or Daemon HTTP so single-writer queues, Markdown dual-writes, Trigram FTS5 indexes, and Cloud Sync dirty flags stay consistent.
+- **No direct SQLite access**: External scripts must always go through `/mcp` or Daemon HTTP so single-writer queues, Markdown dual-writes, Trigram FTS5 indexes, and Cloud Sync dirty flags stay consistent.
 - **No secrets in `metadata`**: `metadata` is persisted in plain text in `meta.json` and Cloud Sync R2 bundles—never store tokens, signed URLs, or passwords there.
 
 ## 10 MCP Tools
@@ -100,15 +85,16 @@ pnpm run roso -- actions list --status open
 ## Verification & Troubleshooting
 
 ```sh
-# 1. Run MCP & CLI unit/stdio tests (isolated temp vault, port 0)
+# 1. Run MCP & CLI unit/integration tests (isolated temp vault, port 0)
 node --test apps/web/src/mcp/mcp.test.ts apps/web/src/cli/index.test.ts
 
-# 2. Quick stdio handshake probe against a running local daemon
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"probe","version":"1.0"},"capabilities":{}}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-  | node apps/web/src/cli/index.ts mcp serve --url http://127.0.0.1:37068
+# 2. Quick Streamable HTTP handshake probe against the running local daemon
+curl -sS -X POST http://127.0.0.1:37068/mcp \
+  -H 'Content-Type: application/json' \
+  -d '[{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"probe","version":"1.0"},"capabilities":{}}},{"jsonrpc":"2.0","id":2,"method":"tools/list"}]'
 ```
 
-- **Startup fails with `must target loopback host`**: `--url` must use `127.0.0.1`, `localhost`, or `::1` (never a Caddy/public hostname).
+- **`403 FORBIDDEN_HOST` / `FORBIDDEN_ORIGIN`**: `/mcp` only accepts loopback `Host` and `Origin` headers (`127.0.0.1`, `localhost`, `[::1]`)—never connect through a public or Caddy domain.
+- **`405 Method Not Allowed` on `GET /mcp`**: Expected for stateless Streamable HTTP; send JSON-RPC 2.0 requests via `POST /mcp`.
 - **`409 Conflict` on `append_meeting_context`**: The meeting's `context.md` external tail has duplicate `sectionId`s, malformed markers, or an unclosed code fence—inspect and repair the tail between `<!-- roso:external-sections -->` markers.
-- **`409 Conflict` on `set_action_status`**: Action IDs exist in both `notes` and `workspace` with diverged text; reconcile in Rosō before retrying.
 - **`notesReady` stays `false` on a completed meeting**: Finalization is still running, failed, or recording was appended without regenerating notes—trigger note synthesis in Rosō to clear `notesStale`.

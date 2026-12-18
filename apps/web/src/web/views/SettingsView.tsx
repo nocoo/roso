@@ -56,15 +56,14 @@ import type {
 import { useI18n } from '../i18n.tsx'
 import type { SettingsTab } from '../viewmodels/sessionState.ts'
 
+const MCP_ENDPOINT_URL = 'http://127.0.0.1:37068/mcp'
+
 const MCP_SNIPPET_JSON = JSON.stringify(
 	{
 		mcpServers: {
 			roso: {
-				command: 'pnpm',
-				args: ['--dir', '<ROSO_REPO_DIR>', 'run', 'roso', '--', 'mcp', 'serve'],
-				env: {
-					ROSO_API_URL: 'http://127.0.0.1:37068',
-				},
+				type: 'http',
+				url: MCP_ENDPOINT_URL,
 			},
 		},
 	},
@@ -469,8 +468,8 @@ export function SettingsView({
 					? {
 							title: t('AI 接入', 'AI Integrations'),
 							description: t(
-								'本地回环 stdio MCP 开放平台与沙盒交付插件',
-								'Local loopback stdio MCP open platform and sandboxed deliverable plugins',
+								'随 Daemon 自动启停的本地 MCP 开放平台与沙盒交付插件',
+								'Daemon-hosted loopback MCP open platform and sandboxed deliverable plugins',
 							),
 						}
 					: {
@@ -1750,40 +1749,43 @@ export function SettingsView({
 								<SectionRule
 									title={t('开放平台 · MCP', 'Open Platform · MCP')}
 									hint={t(
-										'本地回环 stdio MCP Server，供外部 AI Agent 读写日程、检索纪要与回写待办',
-										'Local loopback stdio MCP Server for external AI agents to sync upcoming meetings, search notes, and update actions',
+										'随 Daemon 自动启停的本地 Streamable HTTP MCP 端点，无需单独启动命令，供外部 AI Agent 读写日程、检索纪要与回写待办',
+										'Daemon-embedded Streamable HTTP MCP endpoint that starts and stops automatically with the daemon for external AI agents',
 									)}
 								>
 									<LayerCard>
 										<LayerCard.Body className="space-y-basalt-layout">
 											<div className="flex flex-wrap items-center gap-basalt-space-sm">
+												<Badge tone="success" dot>
+													{t('随 Daemon 自动启停', 'Auto-managed by Daemon')}
+												</Badge>
 												<Badge tone="info">
 													<Plug className="size-basalt-icon-sm shrink-0" />
 													{t('10 个工具', '10 Tools')}
 												</Badge>
 												<Badge tone="neutral">{t('5 个只读资源', '5 Read-Only Resources')}</Badge>
-												<Badge tone="success">{t('仅限本机回环', 'Loopback Only')}</Badge>
+												<Badge tone="neutral">Streamable HTTP</Badge>
+												<Badge tone="neutral">{t('仅限本机回环', 'Loopback Only')}</Badge>
 												<Badge tone="neutral">{t('零密钥暴露', 'Zero Secrets')}</Badge>
 											</div>
 
-											<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
-												<Field label={t('Daemon 本地端点', 'Daemon Loopback Endpoint')}>
-													<Input
-														readOnly
-														aria-label={t('Daemon 本地端点', 'Daemon loopback endpoint')}
-														value="http://127.0.0.1:37068"
-														className="font-basalt-mono"
-													/>
-												</Field>
-												<Field label={t('CLI 启动命令', 'CLI Launch Command')}>
-													<Input
-														readOnly
-														aria-label={t('CLI 启动命令', 'CLI launch command')}
-														value="pnpm run roso -- mcp serve"
-														className="font-basalt-mono"
-													/>
-												</Field>
-											</div>
+											<Field
+												label={t('MCP 端点 (Streamable HTTP)', 'MCP Endpoint (Streamable HTTP)')}
+												hint={t(
+													'Daemon 启动时自动挂载于本机回环端口，无需单独运行 CLI 或配置仓库路径',
+													'Automatically mounted on loopback when the daemon runs — no separate launch command or repo path required',
+												)}
+											>
+												<Input
+													readOnly
+													aria-label={t(
+														'MCP 端点 (Streamable HTTP)',
+														'MCP endpoint (Streamable HTTP)',
+													)}
+													value={MCP_ENDPOINT_URL}
+													className="font-basalt-mono"
+												/>
+											</Field>
 
 											<CodeBlock
 												title={t(

@@ -1,9 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createMcpDaemonClient } from '../mcp/daemonClient.ts'
-import { RosoMcpServer } from '../mcp/server.ts'
-import { runMcpStdioTransport } from '../mcp/stdio.ts'
 
 export interface CliResult {
 	code: number
@@ -25,7 +22,6 @@ export async function runCli(argv: readonly string[], daemonUrl: string): Promis
 				'',
 				'Usage:',
 				'  roso live [--url <daemonUrl>]',
-				'  roso mcp serve [--url <daemonUrl>]',
 				'  roso settings show [--url <daemonUrl>]',
 				'  roso workspace rebuild [--url <daemonUrl>]',
 				'  roso meetings list [--q <query>] [--url <daemonUrl>]',
@@ -211,17 +207,8 @@ if (isEntrypoint) {
 		daemonUrl = val
 	}
 	const cleanedArgs = urlIdx >= 0 ? args.filter((_, i) => i !== urlIdx && i !== urlIdx + 1) : args
-	if (cleanedArgs[0] === 'mcp' && cleanedArgs[1] === 'serve') {
-		const client = createMcpDaemonClient(daemonUrl)
-		const server = new RosoMcpServer(client)
-		runMcpStdioTransport({ server }).catch((err) => {
-			console.error(err instanceof Error ? err.message : String(err))
-			process.exit(1)
-		})
-	} else {
-		runCli(cleanedArgs, daemonUrl).then((result) => {
-			console.log(result.stdout)
-			process.exit(result.code)
-		})
-	}
+	runCli(cleanedArgs, daemonUrl).then((result) => {
+		console.log(result.stdout)
+		process.exit(result.code)
+	})
 }

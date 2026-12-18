@@ -5,6 +5,9 @@ import { fileURLToPath } from 'node:url'
 import { WebSocket, WebSocketServer } from 'ws'
 import { z } from 'zod'
 import webPkg from '../../package.json' with { type: 'json' }
+import { createMcpDaemonClient } from '../mcp/daemonClient.ts'
+import { handleMcpHttpRequest } from '../mcp/httpTransport.ts'
+import { RosoMcpServer } from '../mcp/server.ts'
 import {
 	MAX_CONTEXT_WRITE_BYTES,
 	MAX_GLOSSARY_ADD_BATCH,
@@ -734,16 +737,32 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		}
 	}
 
+	let mcpServer: RosoMcpServer | null = null
+	const getMcpServer = (): RosoMcpServer => {
+		if (!mcpServer) {
+			const addr = server.address()
+			const boundPort = typeof addr === 'object' && addr ? addr.port : (options.port ?? 37068)
+			const client = createMcpDaemonClient(`http://127.0.0.1:${boundPort}`)
+			mcpServer = new RosoMcpServer(client)
+		}
+		return mcpServer
+	}
+
 	const server = createServer(async (req, res) => {
+		const method = req.method ?? 'GET'
+		const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+		const path = url.pathname
+
+		if (path === '/mcp') {
+			await handleMcpHttpRequest(req, res, getMcpServer())
+			return
+		}
+
 		const origin = req.headers.origin
 		if (!isAllowedOrigin(origin)) {
 			sendJson(res, 403, { error: 'FORBIDDEN_ORIGIN' })
 			return
 		}
-
-		const method = req.method ?? 'GET'
-		const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-		const path = url.pathname
 
 		try {
 			if (method === 'GET' && path === '/api/live') {
@@ -1926,7 +1945,9 @@ if (isEntrypoint) {
 	const staticDir = resolve(process.cwd(), 'dist')
 	const daemon = createDaemon({ port, host, useGlobalAppDb: true, staticDir })
 	daemon.server.listen(port, host, () => {
-		console.log(`roso daemon listening on http://${host}:${port} (vault: ${daemon.vault.rootDir})`)
+		console.log(
+			`roso daemon listening on http://${host}:${port} (mcp: http://${host}:${port}/mcp, vault: ${daemon.vault.rootDir})`,
+		)
 	})
 	let shuttingDown = false
 	const handleSignal = () => {

@@ -35,7 +35,7 @@ Follows `system1-quality` ([quality-slots.yml](.github/workflows/quality-slots.y
 
 - `roso-setup` ([SKILL.md](.agents/skills/roso-setup/SKILL.md)): local setup, service topology, macOS helper build, credentials, and smoke checks.
 - `roso-kiwy-audio` ([SKILL.md](.agents/skills/roso-kiwy-audio/SKILL.md)): Kiwy gateway for batch STT, realtime diarization, ATD, and Audio-Jev.
-- `roso-mcp` ([SKILL.md](.agents/skills/roso-mcp/SKILL.md)): stdio MCP (`roso mcp serve`), 10 tools / 5 resources, automation CLI, and host setup.
+- `roso-mcp` ([SKILL.md](.agents/skills/roso-mcp/SKILL.md)): Daemon-embedded Streamable HTTP MCP (`http://127.0.0.1:37068/mcp`), 10 tools / 5 resources, automation CLI, and host setup.
 
 ## Resources & Isolation
 

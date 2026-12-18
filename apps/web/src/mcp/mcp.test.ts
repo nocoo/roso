@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { PassThrough } from 'node:stream'
 import { afterEach, describe, it } from 'node:test'
 import { createDaemon } from '../server/index.ts'
 import { MockLlmProvider, MockSttProvider } from '../server/providers.ts'
 import { MAX_MCP_RESOURCE_BYTES } from '../shared/contextSections.ts'
 import { assertLoopbackDaemonUrl, createMcpDaemonClient, isAllowedMcpPath } from './daemonClient.ts'
-import { type JsonRpcResponse, MCP_TOOLS, RosoMcpServer } from './server.ts'
-import { runMcpStdioTransport } from './stdio.ts'
+import {
+	isLoopbackHostHeader,
+	isLoopbackOriginHeader,
+	MAX_MCP_HTTP_BODY_BYTES,
+} from './httpTransport.ts'
+import { type JsonRpcResponse, MCP_TOOLS } from './server.ts'
 
 const cleanups: Array<() => Promise<void> | void> = []
 
@@ -22,8 +25,48 @@ afterEach(async () => {
 	}
 })
 
-describe('Roso MCP Client, Server, and Stdio Transport', () => {
-	it('enforces loopback-only URLs, route allowlist, and blocks HTTP redirects', async () => {
+function sendRawHttp(options: {
+	port: number
+	method: string
+	path: string
+	headers?: Record<string, string>
+	body?: string
+}): Promise<{
+	status: number
+	headers: Record<string, string | string[] | undefined>
+	text: string
+}> {
+	return new Promise((resolve, reject) => {
+		const req = httpRequest(
+			{
+				hostname: '127.0.0.1',
+				port: options.port,
+				method: options.method,
+				path: options.path,
+				headers: options.headers,
+			},
+			(res) => {
+				const chunks: Buffer[] = []
+				res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+				res.on('end', () => {
+					resolve({
+						status: res.statusCode ?? 0,
+						headers: res.headers,
+						text: Buffer.concat(chunks).toString('utf8'),
+					})
+				})
+			},
+		)
+		req.on('error', reject)
+		if (options.body !== undefined) {
+			req.write(options.body)
+		}
+		req.end()
+	})
+}
+
+describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
+	it('enforces loopback-only URLs, Host/Origin headers, route allowlist, and blocks HTTP redirects', async () => {
 		assert.equal(assertLoopbackDaemonUrl('http://127.0.0.1:37068/'), 'http://127.0.0.1:37068')
 		assert.equal(assertLoopbackDaemonUrl('http://localhost:37068'), 'http://localhost:37068')
 		assert.equal(assertLoopbackDaemonUrl('http://[::1]:37068'), 'http://[::1]:37068')
@@ -32,6 +75,25 @@ describe('Roso MCP Client, Server, and Stdio Transport', () => {
 		assert.throws(() => assertLoopbackDaemonUrl('ftp://127.0.0.1:37068'))
 		assert.throws(() => assertLoopbackDaemonUrl('http://user:pass@127.0.0.1:37068'))
 		assert.throws(() => assertLoopbackDaemonUrl('https://evil.example.com'))
+
+		assert.equal(isLoopbackHostHeader('127.0.0.1:37068'), true)
+		assert.equal(isLoopbackHostHeader('localhost:37068'), true)
+		assert.equal(isLoopbackHostHeader('[::1]:37068'), true)
+		assert.equal(isLoopbackHostHeader(undefined), false)
+		assert.equal(isLoopbackHostHeader(''), false)
+		assert.equal(isLoopbackHostHeader('evil.example.com'), false)
+		assert.equal(isLoopbackHostHeader('roso.dev.hexly.ai'), false)
+		assert.equal(isLoopbackHostHeader('127.0.0.1/bad'), false)
+		assert.equal(isLoopbackHostHeader('127.0.0.1:badport'), false)
+
+		assert.equal(isLoopbackOriginHeader(undefined), true)
+		assert.equal(isLoopbackOriginHeader('http://127.0.0.1:7068'), true)
+		assert.equal(isLoopbackOriginHeader('http://localhost:7068'), true)
+		assert.equal(isLoopbackOriginHeader('http://[::1]:7068'), true)
+		assert.equal(isLoopbackOriginHeader('ftp://127.0.0.1:7068'), false)
+		assert.equal(isLoopbackOriginHeader('https://roso.dev.hexly.ai'), false)
+		assert.equal(isLoopbackOriginHeader('https://evil.example.com'), false)
+		assert.equal(isLoopbackOriginHeader('not-a-url'), false)
 
 		assert.equal(isAllowedMcpPath('GET', '/api/meetings?limit=10'), true)
 		assert.equal(isAllowedMcpPath('PUT', '/api/meetings/upsert'), true)
@@ -68,7 +130,7 @@ describe('Roso MCP Client, Server, and Stdio Transport', () => {
 		await assert.rejects(() => client.request('GET', '/api/glossary'), /redirect/i)
 	})
 
-	it('serves all 10 tools and 5 resources end-to-end over stdio JSON-RPC 2.0', async () => {
+	it('auto-mounts /mcp on Daemon and serves all 10 tools and 5 resources via Streamable HTTP', async () => {
 		const workspaceDir = mkdtempSync(join(tmpdir(), 'roso-mcp-e2e-'))
 		const daemon = createDaemon({
 			workspaceDir,
@@ -87,163 +149,259 @@ describe('Roso MCP Client, Server, and Stdio Transport', () => {
 
 		const addr = daemon.server.address()
 		assert.ok(addr && typeof addr !== 'string')
-		const client = createMcpDaemonClient(`http://127.0.0.1:${addr.port}`)
-		const server = new RosoMcpServer(client)
+		const port = addr.port
+		const mcpUrl = `http://127.0.0.1:${port}/mcp`
 
-		const input = new PassThrough()
-		const output = new PassThrough()
-		const responses: JsonRpcResponse[] = []
-		let outBuf = ''
-		output.on('data', (chunk) => {
-			outBuf += String(chunk)
-			let nl = outBuf.indexOf('\n')
-			while (nl >= 0) {
-				const line = outBuf.slice(0, nl).trim()
-				outBuf = outBuf.slice(nl + 1)
-				if (line) responses.push(JSON.parse(line) as JsonRpcResponse)
-				nl = outBuf.indexOf('\n')
+		const rpc = async (
+			payload: unknown,
+		): Promise<{ status: number; json: JsonRpcResponse | null }> => {
+			const res = await fetch(mcpUrl, {
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					Accept: 'application/json, text/event-stream',
+				},
+				body: JSON.stringify(payload),
+			})
+			const text = await res.text()
+			return {
+				status: res.status,
+				json: text ? (JSON.parse(text) as JsonRpcResponse) : null,
 			}
-		})
-
-		const transportPromise = runMcpStdioTransport({ server, input, output })
-		const sendLine = (obj: unknown) => {
-			input.write(`${JSON.stringify(obj)}\n`)
 		}
 
-		// Raw invalid JSON & invalid request & notification
-		input.write('{bad json\n')
-		sendLine({ jsonrpc: '2.0', id: 'bad-req', method: 123 })
-		sendLine({ jsonrpc: '2.0', method: 'notifications/initialized' })
-		sendLine({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
-		sendLine({ jsonrpc: '2.0', id: 2, method: 'ping' })
-		sendLine({ jsonrpc: '2.0', id: 3, method: 'tools/list' })
-		sendLine({ jsonrpc: '2.0', id: 4, method: 'resources/list' })
-		sendLine({ jsonrpc: '2.0', id: 5, method: 'resources/templates/list' })
-		sendLine({ jsonrpc: '2.0', id: 6, method: 'unknown/method' })
+		// Security & HTTP method contracts on /mcp
+		const badHost = await sendRawHttp({
+			port,
+			method: 'POST',
+			path: '/mcp',
+			headers: { Host: 'evil.example.com', 'Content-Type': 'application/json' },
+			body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+		})
+		assert.equal(badHost.status, 403)
 
-		// Exercise all 10 tools via stdio
-		sendLine({
+		const badOrigin = await sendRawHttp({
+			port,
+			method: 'POST',
+			path: '/mcp',
+			headers: {
+				Host: `127.0.0.1:${port}`,
+				Origin: 'https://roso.dev.hexly.ai',
+				'Content-Type': 'application/json',
+			},
+			body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+		})
+		assert.equal(badOrigin.status, 403)
+
+		const optionsRes = await fetch(mcpUrl, { method: 'OPTIONS' })
+		assert.equal(optionsRes.status, 204)
+		assert.match(optionsRes.headers.get('allow') ?? '', /POST/)
+
+		const deleteRes = await fetch(mcpUrl, { method: 'DELETE' })
+		assert.equal(deleteRes.status, 204)
+
+		const getRes = await fetch(mcpUrl, { method: 'GET' })
+		assert.equal(getRes.status, 405)
+
+		// Malformed bodies, empty batch, oversized payload, notifications
+		const emptyRes = await fetch(mcpUrl, { method: 'POST', body: '   ' })
+		assert.equal(emptyRes.status, 400)
+		assert.equal(((await emptyRes.json()) as JsonRpcResponse).error?.code, -32700)
+
+		const badJsonRes = await fetch(mcpUrl, { method: 'POST', body: '{bad json' })
+		assert.equal(badJsonRes.status, 400)
+		assert.equal(((await badJsonRes.json()) as JsonRpcResponse).error?.code, -32700)
+
+		const emptyBatchRes = await rpc([])
+		assert.equal(emptyBatchRes.status, 400)
+		assert.equal(emptyBatchRes.json?.error?.code, -32600)
+
+		const badReqRes = await rpc({ jsonrpc: '2.0', id: 'bad-req', method: 123 })
+		assert.equal(badReqRes.status, 400)
+		assert.equal(badReqRes.json?.id, 'bad-req')
+		assert.equal(badReqRes.json?.error?.code, -32600)
+
+		const primitiveRes = await rpc('not-an-object')
+		assert.equal(primitiveRes.status, 400)
+		assert.equal(primitiveRes.json?.error?.code, -32600)
+
+		const oversizeRes = await fetch(mcpUrl, {
+			method: 'POST',
+			body: 'a'.repeat(MAX_MCP_HTTP_BODY_BYTES + 16),
+		})
+		assert.equal(oversizeRes.status, 413)
+
+		const notifRes = await rpc({ jsonrpc: '2.0', method: 'notifications/initialized' })
+		assert.equal(notifRes.status, 202)
+		assert.equal(notifRes.json, null)
+
+		const clientRespRes = await rpc({ jsonrpc: '2.0', id: 99, result: {} })
+		assert.equal(clientRespRes.status, 202)
+		assert.equal(clientRespRes.json, null)
+
+		const batchNotifRes = await fetch(mcpUrl, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify([{ jsonrpc: '2.0', method: 'notifications/initialized' }]),
+		})
+		assert.equal(batchNotifRes.status, 202)
+
+		// Protocol version negotiation
+		const initLatest = await rpc({
 			jsonrpc: '2.0',
-			id: 10,
-			method: 'tools/call',
-			params: {
-				name: 'upsert_meeting',
-				arguments: {
-					externalKey: 'cal:mcp-1',
-					title: 'MCP Planning',
-					scheduledStartAt: '2026-12-18T10:00:00Z',
-					scheduledEndAt: '2026-12-18T11:00:00Z',
-					seriesName: 'Core Sync',
-					agenda: 'Review MCP schema',
-					attendees: [{ name: 'Alice', role: 'Lead' }],
-					metadata: { source: 'cron' },
+			id: 1,
+			method: 'initialize',
+			params: { protocolVersion: '2025-06-18' },
+		})
+		assert.equal(initLatest.status, 200)
+		const initLatestResult = initLatest.json?.result as
+			| { protocolVersion: string; serverInfo: { name: string } }
+			| undefined
+		assert.equal(initLatestResult?.protocolVersion, '2025-06-18')
+		assert.equal(initLatestResult?.serverInfo.name, 'roso-mcp')
+
+		const initFallback = await rpc({
+			jsonrpc: '2.0',
+			id: 'init-fallback',
+			method: 'initialize',
+			params: { protocolVersion: '2099-01-01' },
+		})
+		const initFallbackResult = initFallback.json?.result as { protocolVersion: string } | undefined
+		assert.equal(initFallbackResult?.protocolVersion, '2025-03-26')
+
+		// Batch request exercising core discovery + all tools & resources sequentially
+		const batchPayloads = [
+			{ jsonrpc: '2.0', method: 'notifications/initialized' },
+			{ jsonrpc: '2.0', id: 2, method: 'ping' },
+			{ jsonrpc: '2.0', id: 3, method: 'tools/list' },
+			{ jsonrpc: '2.0', id: 4, method: 'resources/list' },
+			{ jsonrpc: '2.0', id: 5, method: 'resources/templates/list' },
+			{ jsonrpc: '2.0', id: 6, method: 'unknown/method' },
+			{
+				jsonrpc: '2.0',
+				id: 10,
+				method: 'tools/call',
+				params: {
+					name: 'upsert_meeting',
+					arguments: {
+						externalKey: 'cal:mcp-1',
+						title: 'MCP Planning',
+						scheduledStartAt: '2026-12-18T10:00:00Z',
+						scheduledEndAt: '2026-12-18T11:00:00Z',
+						seriesName: 'Core Sync',
+						agenda: 'Review MCP schema',
+						attendees: [{ name: 'Alice', role: 'Lead' }],
+						metadata: { source: 'cron' },
+					},
 				},
 			},
-		})
-		sendLine({
-			jsonrpc: '2.0',
-			id: 11,
-			method: 'tools/call',
-			params: {
-				name: 'append_meeting_context',
-				arguments: {
-					externalKey: 'cal:mcp-1',
-					sectionId: 'prep',
-					title: 'Preparation',
-					content: 'Key context for QuartzSearchKey',
+			{
+				jsonrpc: '2.0',
+				id: 11,
+				method: 'tools/call',
+				params: {
+					name: 'append_meeting_context',
+					arguments: {
+						externalKey: 'cal:mcp-1',
+						sectionId: 'prep',
+						title: 'Preparation',
+						content: 'Key context for QuartzSearchKey',
+					},
 				},
 			},
-		})
-		sendLine({
-			jsonrpc: '2.0',
-			id: 12,
-			method: 'tools/call',
-			params: {
-				name: 'list_upcoming_meetings',
-				arguments: { from: '2026-12-18T00:00:00Z', to: '2026-12-18T23:59:59Z', limit: 10 },
+			{
+				jsonrpc: '2.0',
+				id: 12,
+				method: 'tools/call',
+				params: {
+					name: 'list_upcoming_meetings',
+					arguments: { from: '2026-12-18T00:00:00Z', to: '2026-12-18T23:59:59Z', limit: 10 },
+				},
 			},
-		})
-		sendLine({
-			jsonrpc: '2.0',
-			id: 13,
-			method: 'tools/call',
-			params: { name: 'update_glossary', arguments: { action: 'add', terms: ['QuartzTerm'] } },
-		})
-		sendLine({
-			jsonrpc: '2.0',
-			id: 14,
-			method: 'tools/call',
-			params: { name: 'update_glossary', arguments: { action: 'get' } },
-		})
-		sendLine({
-			jsonrpc: '2.0',
-			id: 15,
-			method: 'tools/call',
-			params: { name: 'list_meetings', arguments: { updatedSince: '2026-01-01T00:00:00Z' } },
-		})
-		sendLine({
-			jsonrpc: '2.0',
-			id: 16,
-			method: 'tools/call',
-			params: { name: 'search_meetings', arguments: { query: 'QuartzSearchKey', scope: 'all' } },
-		})
-		sendLine({
-			jsonrpc: '2.0',
-			id: 17,
-			method: 'tools/call',
-			params: { name: 'get_meeting', arguments: { externalKey: 'cal:mcp-1' } },
-		})
-		sendLine({
-			jsonrpc: '2.0',
-			id: 18,
-			method: 'tools/call',
-			params: {
-				name: 'patch_meeting_metadata',
-				arguments: { externalKey: 'cal:mcp-1', patch: { digestSent: true } },
+			{
+				jsonrpc: '2.0',
+				id: 13,
+				method: 'tools/call',
+				params: { name: 'update_glossary', arguments: { action: 'add', terms: ['QuartzTerm'] } },
 			},
-		})
-		sendLine({
-			jsonrpc: '2.0',
-			id: 19,
-			method: 'resources/read',
-			params: { uri: 'roso://glossary.md' },
-		})
-		sendLine({
-			jsonrpc: '2.0',
-			id: 20,
-			method: 'resources/read',
-			params: { uri: 'roso://meetings/cal%3Amcp-1/context.md' },
-		})
-		// Validation & error cases
-		sendLine({
-			jsonrpc: '2.0',
-			id: 21,
-			method: 'resources/read',
-			params: { uri: 'roso://unknown' },
-		})
-		sendLine({ jsonrpc: '2.0', id: 22, method: 'tools/call', params: { name: 'no_such_tool' } })
-		sendLine({
-			jsonrpc: '2.0',
-			id: 23,
-			method: 'tools/call',
-			params: { name: 'upsert_meeting', arguments: {} },
-		})
-		sendLine({
-			jsonrpc: '2.0',
-			id: 24,
-			method: 'tools/call',
-			params: {
-				name: 'set_action_status',
-				arguments: { meetingId: 'missing', actionId: 'a1', done: true },
+			{
+				jsonrpc: '2.0',
+				id: 14,
+				method: 'tools/call',
+				params: { name: 'update_glossary', arguments: { action: 'get' } },
 			},
-		})
+			{
+				jsonrpc: '2.0',
+				id: 15,
+				method: 'tools/call',
+				params: { name: 'list_meetings', arguments: { updatedSince: '2026-01-01T00:00:00Z' } },
+			},
+			{
+				jsonrpc: '2.0',
+				id: 16,
+				method: 'tools/call',
+				params: { name: 'search_meetings', arguments: { query: 'QuartzSearchKey', scope: 'all' } },
+			},
+			{
+				jsonrpc: '2.0',
+				id: 17,
+				method: 'tools/call',
+				params: { name: 'get_meeting', arguments: { externalKey: 'cal:mcp-1' } },
+			},
+			{
+				jsonrpc: '2.0',
+				id: 18,
+				method: 'tools/call',
+				params: {
+					name: 'patch_meeting_metadata',
+					arguments: { externalKey: 'cal:mcp-1', patch: { digestSent: true } },
+				},
+			},
+			{
+				jsonrpc: '2.0',
+				id: 19,
+				method: 'resources/read',
+				params: { uri: 'roso://glossary.md' },
+			},
+			{
+				jsonrpc: '2.0',
+				id: 20,
+				method: 'resources/read',
+				params: { uri: 'roso://meetings/cal%3Amcp-1/context.md' },
+			},
+			{
+				jsonrpc: '2.0',
+				id: 21,
+				method: 'resources/read',
+				params: { uri: 'roso://unknown' },
+			},
+			{ jsonrpc: '2.0', id: 22, method: 'tools/call', params: { name: 'no_such_tool' } },
+			{
+				jsonrpc: '2.0',
+				id: 23,
+				method: 'tools/call',
+				params: { name: 'upsert_meeting', arguments: {} },
+			},
+			{
+				jsonrpc: '2.0',
+				id: 24,
+				method: 'tools/call',
+				params: {
+					name: 'set_action_status',
+					arguments: { meetingId: 'missing', actionId: 'a1', done: true },
+				},
+			},
+		]
 
-		input.end()
-		await transportPromise
-
+		const batchRes = await fetch(mcpUrl, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(batchPayloads),
+		})
+		assert.equal(batchRes.status, 200)
+		const responses = (await batchRes.json()) as JsonRpcResponse[]
 		const byId = new Map(responses.map((r) => [r.id, r]))
-		assert.equal(byId.get(null)?.error?.code, -32700)
-		assert.equal(byId.get('bad-req')?.error?.code, -32600)
+
 		assert.equal((byId.get(3)?.result as { tools: unknown[] })?.tools.length, MCP_TOOLS.length)
 		assert.equal(MCP_TOOLS.length, 10)
 		assert.equal((byId.get(4)?.result as { resources: unknown[] })?.resources.length, 1)
@@ -286,7 +444,7 @@ describe('Roso MCP Client, Server, and Stdio Transport', () => {
 		assert.equal(byId.get(23)?.error?.code, -32602)
 		assert.equal((byId.get(24)?.result as { isError?: boolean })?.isError, true)
 
-		// Seed an action & test list_actions + set_action_status via handleRequest directly
+		// Seed an action & test list_actions + set_action_status over HTTP /mcp
 		daemon.vault.saveNotes(meetingId, {
 			overview: 'Notes',
 			decisions: [],
@@ -294,19 +452,19 @@ describe('Roso MCP Client, Server, and Stdio Transport', () => {
 			risks: [],
 			chapters: [],
 		})
-		const listActResp = await server.handleRequest({
+		const listActResp = await rpc({
 			jsonrpc: '2.0',
 			id: 30,
 			method: 'tools/call',
 			params: { name: 'list_actions', arguments: { status: 'open' } },
 		})
 		const listedActions = JSON.parse(
-			(listActResp?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]
+			(listActResp.json?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]
 				?.text ?? '{}',
 		) as { actions: Array<{ meetingId: string; action: { id: string } }> }
 		assert.equal(listedActions.actions[0]?.action.id, 'act-mcp-1')
 
-		const setActResp = await server.handleRequest({
+		const setActResp = await rpc({
 			jsonrpc: '2.0',
 			id: 31,
 			method: 'tools/call',
@@ -316,12 +474,12 @@ describe('Roso MCP Client, Server, and Stdio Transport', () => {
 			},
 		})
 		const setActJson = JSON.parse(
-			(setActResp?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]
+			(setActResp.json?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]
 				?.text ?? '{}',
 		) as { changed: boolean }
 		assert.equal(setActJson.changed, true)
 
-		// list_upcoming_meetings defaults to schedule order (soonest first, unscheduled last) (#16)
+		// list_upcoming_meetings defaults to schedule order (soonest first, unscheduled last)
 		daemon.vault.upsertMeetingByExternalKey({
 			externalKey: 'cal:mcp-later',
 			title: 'MCP Later',
@@ -333,7 +491,7 @@ describe('Roso MCP Client, Server, and Stdio Transport', () => {
 			scheduledStartAt: '2026-12-17T10:00:00Z',
 		})
 		daemon.vault.createMeeting({ title: 'MCP Unscheduled' })
-		const upcomingResp = await server.handleRequest({
+		const upcomingResp = await rpc({
 			jsonrpc: '2.0',
 			id: 32,
 			method: 'tools/call',
@@ -341,8 +499,8 @@ describe('Roso MCP Client, Server, and Stdio Transport', () => {
 		})
 		const upcomingMeetings = (
 			JSON.parse(
-				(upcomingResp?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]
-					?.text ?? '{}',
+				(upcomingResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+					?.content?.[0]?.text ?? '{}',
 			) as { meetings: Array<{ title: string }> }
 		).meetings
 		const mcpSoonerIdx = upcomingMeetings.findIndex((m) => m.title === 'MCP Sooner')
@@ -350,18 +508,18 @@ describe('Roso MCP Client, Server, and Stdio Transport', () => {
 		const mcpUnschedIdx = upcomingMeetings.findIndex((m) => m.title === 'MCP Unscheduled')
 		assert.ok(mcpSoonerIdx >= 0 && mcpLaterIdx > mcpSoonerIdx && mcpUnschedIdx > mcpLaterIdx)
 
-		// Oversized multi-byte glossary resource strictly respects MAX_MCP_RESOURCE_BYTES (#18)
+		// Oversized multi-byte glossary resource strictly respects MAX_MCP_RESOURCE_BYTES
 		const hugeTerms = Array.from({ length: 8500 }, (_, i) => `术语词条_${i}_🚀_GlossaryEntry`)
 		daemon.vault.setGlossary(hugeTerms)
-		const bigGlossResp = await server.handleRequest({
+		const bigGlossResp = await rpc({
 			jsonrpc: '2.0',
 			id: 33,
 			method: 'resources/read',
 			params: { uri: 'roso://glossary.md' },
 		})
 		const bigGlossText =
-			(bigGlossResp?.result as { contents?: Array<{ text: string }> } | undefined)?.contents?.[0]
-				?.text ?? ''
+			(bigGlossResp.json?.result as { contents?: Array<{ text: string }> } | undefined)
+				?.contents?.[0]?.text ?? ''
 		assert.ok(Buffer.byteLength(bigGlossText, 'utf8') <= MAX_MCP_RESOURCE_BYTES)
 		assert.equal(bigGlossText.includes('\ufffd'), false)
 		assert.match(bigGlossText, /truncated at 256 KiB/)

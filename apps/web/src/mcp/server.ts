@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import webPkg from '../../package.json' with { type: 'json' }
 import {
 	MAX_CONTEXT_WRITE_BYTES,
 	MAX_GLOSSARY_ADD_BATCH,
@@ -8,6 +9,8 @@ import {
 import { MEETING_SCENES, type MeetingScene } from '../shared/types.ts'
 import { serializeGlossaryMarkdown } from '../shared/workspaceMarkdown.ts'
 import type { McpDaemonClient } from './daemonClient.ts'
+
+export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'] as const
 
 export class McpProtocolError extends Error {
 	readonly rpcCode: number
@@ -388,10 +391,19 @@ export class RosoMcpServer {
 
 	private async dispatch(method: string, params: unknown): Promise<unknown> {
 		if (method === 'initialize') {
+			const requestedVersion =
+				params && typeof params === 'object' && 'protocolVersion' in params
+					? (params as { protocolVersion?: unknown }).protocolVersion
+					: undefined
+			const protocolVersion =
+				typeof requestedVersion === 'string' &&
+				(SUPPORTED_MCP_PROTOCOL_VERSIONS as readonly string[]).includes(requestedVersion)
+					? requestedVersion
+					: '2025-03-26'
 			return {
-				protocolVersion: '2024-11-05',
+				protocolVersion,
 				capabilities: { tools: {}, resources: {} },
-				serverInfo: { name: 'roso-mcp', version: '0.3.0' },
+				serverInfo: { name: 'roso-mcp', version: webPkg.version },
 			}
 		}
 		if (method === 'ping') return {}

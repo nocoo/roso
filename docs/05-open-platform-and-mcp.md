@@ -29,14 +29,12 @@ flowchart LR
         PrepAgent["会前研究 Agent<br/>(注入项目近况/历史资料)"]
     end
 
-    subgraph MCPBridge["独立 MCP 进程"]
-        MCP["MCP Server<br/>(apps/web/src/mcp, roso mcp serve, stdio JSON-RPC 2.0)"]
-    end
-
     subgraph Roso["Rosō Local Daemon (:37068)"]
+        MCP["Embedded MCP Endpoint<br/>(POST /mcp · Streamable HTTP JSON-RPC 2.0)"]
         HTTP["Daemon HTTP API<br/>(/api/meetings/upsert, /api/actions, /api/glossary/terms ...)"]
         Core["单写者生命周期内核<br/>Pre (Up Next) → Live → Post"]
         Vault["本地存储双核<br/>roso.sqlite (Schema v8) + .md / audio/"]
+        MCP -->|"Allowlisted Loopback HTTP Only"| HTTP
         HTTP <--> Core <--> Vault
     end
 
@@ -47,7 +45,6 @@ flowchart LR
 
     CalSync -->|"upsert_meeting"| MCP
     PrepAgent -->|"append_meeting_context"| MCP
-    MCP -->|"Loopback HTTP Only (无直接 SQLite 访问)"| HTTP
     MCP <--|"list_meetings / get_meeting / list_actions"| DigestAgent
     MCP <-->|"list_actions / set_action_status"| TaskAgent
     MCP -.->|"patch_meeting_metadata"| PostAgents
@@ -181,13 +178,13 @@ CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
 
 ---
 
-## 5. MCP Server 协议设计（`roso mcp serve`）
+## 5. MCP Server 协议设计（Daemon 内置 `/mcp`）
 
 ### 5.1 运行时架构与安全边界
 
-- **实现形态**：位于 `apps/web/src/mcp/`，作为独立 `stdio` JSON-RPC 2.0 进程运行（零重型外部依赖），通过 `pnpm run roso -- mcp serve`（或 `roso mcp serve [--url <daemonUrl>]`）启动，并通过受控 HTTP 客户端调用本地 Daemon。
+- **实现形态**：位于 `apps/web/src/mcp/`，以无状态 **Streamable HTTP JSON-RPC 2.0** 端点直接挂载在本地 Rosō Daemon 的 `POST /mcp`（默认 `http://127.0.0.1:37068/mcp`），**随 Daemon 自动启停，无需单独运行 CLI 启动命令或维护子进程**；内部继续通过受控 Loopback HTTP 客户端复用 Daemon 路由白名单与单写者队列。
 - **Loopback 隔离、路由白名单与凭据边界**：
-  - 虽允许通用 CLI（`apps/web/src/cli/index.ts`）通过 `--url` 连接指定地址，但 `roso mcp serve` **强制校验 `--url` 主机仅限 Loopback（`127.0.0.1`、`::1`、`localhost`，默认 `http://127.0.0.1:37068`），并禁用 HTTP 重定向（`redirect: 'manual'` / 拒绝 `3xx` 跳转）**；开发期 Vite `/api` 代理仅服务浏览器 UI，不作为 MCP 通道。
+  - `POST /mcp` 严格校验 `Host` 与 `Origin` 请求头仅限 Loopback（`127.0.0.1`、`::1`、`localhost`），防止 DNS Rebinding 与跨站浏览器调用；单次请求体上限 `1 MiB`，内部客户端禁用 HTTP 重定向（`redirect: 'manual'` / 拒绝 `3xx` 跳转）；开发期 Vite `/api` 代理仅服务浏览器 UI，不暴露 `/mcp`。
   - **MCP 允许路由白名单**：MCP 进程仅调用 `/api/meetings*`、`/api/actions*`、`/api/search` 与 `/api/glossary*`，严禁代理访问 `/api/settings*`、`/api/sync*`、`/api/providers*` 或实时录制控制接口；作用域严格限定于当前激活工作区；
   - **永不读取或暴露 `~/.roso/app.sqlite` 中的模型 API Key、云同步认证信息或第三方网关凭据**；
   - 所有写操作经 `zod` 严格校验结构、字节上限与标记语法，拒绝路径越界与超限载荷。
@@ -223,9 +220,8 @@ CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
 
 ### 5.4 CLI 高频自动化子集（[apps/web/src/cli/index.ts](../apps/web/src/cli/index.ts)）
 
-为便于 Shell 脚本与定时任务调用，CLI 优先提供 `mcp serve` 与高频自动化子集（不强求对全部 10 个 MCP Tool 做 1:1 命令行镜像）：
+为便于 Shell 脚本与定时任务调用，CLI 提供高频自动化子集（MCP 已随 Daemon 自动挂载在 `http://127.0.0.1:37068/mcp`，无需 CLI 启动命令）：
 
-- `roso mcp serve [--url <daemonUrl>]`（严格校验 Loopback URL）
 - `roso meetings upsert --external-key <key> --title <title> [--start <iso>] [--end <iso>] [--series <name>] [--attendees-json <json>] [--agenda-file <path>]`
 - `roso meetings attach <meetingId> (--text <str> | --file <path>) [--section <id>]`
 - `roso actions list [--status open|done|all] [--series <id>]`
@@ -237,7 +233,7 @@ CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
 ```mermaid
 sequenceDiagram
     participant Cron as 会前日程/研究 Bot
-    participant MCP as roso mcp serve
+    participant MCP as Daemon /mcp (Streamable HTTP)
     participant Daemon as Rosō Daemon + Vault
     participant User as 用户 (Web UI)
     participant PostBot as 会后整理 Agent
@@ -271,7 +267,7 @@ sequenceDiagram
 
 - **数据层**：`vaultSchema.ts` 顺序迁移升级至 Schema v8（仅 `meetings` 表 5 字段 + 2 部分索引，0 新表）、`SyncedMeetingBundle` 显式扩展与冲突消解，以及 `context.md` 受控尾区持久化与 FTS5 同步。
 - **服务层**：Daemon 补齐 `PUT /api/meetings/upsert`（幂等结构化建会/更新）、`PATCH /api/meetings/:id`（扩展排期/参会人/`metadata`/受控段落写入）、`POST /api/glossary/terms`（原子去重追加）、`GET /api/meetings`（`lifecycle` 就绪态与稳定游标）、`GET /api/meetings/:id`（按需裁剪）、`GET /api/actions` 与队列化的幂等 `PATCH /api/meetings/:id/actions/:actionId`。
-- **开放层**：实现独立进程 `apps/web/src/mcp/`（`roso mcp serve` 10 个核心 Tool + 5 个受限 Markdown Resource，强制 Loopback 与路由白名单）及高频自动化 CLI 子命令。
+- **开放层**：实现 Daemon 内置 `apps/web/src/mcp/`（随 Daemon 自动启停的 Streamable HTTP `/mcp` 端点，10 个核心 Tool + 5 个受限 Markdown Resource，强制 Loopback Host/Origin 与路由白名单）及高频自动化 CLI 子命令。
 - **界面与热词联动**：`MeetingsView` 顶部新增紧凑的「待开会议 / Up Next」分区展示外部写入的 `pre` 会议；开录时自动将 `attendees` 姓名并入本场 STT/翻译热词。
 
 ### Phase 2：会前 / 会中 / 会后 AI 原生体验深化（纯音频 + 文本）
