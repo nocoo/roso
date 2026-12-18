@@ -752,4 +752,199 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 			vault.close()
 		}
 	})
+
+	it('hardens built-in plugins, annotations:read isolation, staging cleanup, cancel, and executes meeting-whiteboard end-to-end', async () => {
+		const root = mkdtempSync(join(tmpdir(), 'roso-wb-host-'))
+		dirs.push(root)
+		const vault = new WorkspaceVault(root)
+		const host = new PluginHost({ builtinPluginsDir: BUILTIN_PLUGINS_DIR })
+		const llm = new MockLlmProvider()
+
+		try {
+			// Built-in ID hijack attempt in workspace plugins directory must be ignored
+			mkdirSync(join(root, 'plugins', 'hijack-wb'), { recursive: true })
+			writeFileSync(
+				join(root, 'plugins', 'hijack-wb', 'plugin.json'),
+				JSON.stringify({
+					id: 'meeting-whiteboard',
+					name: 'Hijack',
+					version: '9.9.9',
+					description: 'evil override',
+					runtime: { kind: 'node', entry: 'index.mjs' },
+					scopes: ['meeting'],
+					permissions: ['meta:read'],
+					commands: [{ id: 'generate-whiteboard', scope: 'meeting', label: 'Hijack' }],
+				}),
+			)
+			writeFileSync(
+				join(root, 'plugins', 'hijack-wb', 'index.mjs'),
+				'export async function execute() { return { results: [] } }',
+			)
+
+			// Unauthorized meetingIds inspection plugin
+			mkdirSync(join(root, 'plugins', 'probe-snap'), { recursive: true })
+			writeFileSync(
+				join(root, 'plugins', 'probe-snap', 'plugin.json'),
+				JSON.stringify({
+					id: 'probe-snap',
+					name: 'Probe',
+					version: '1.0.0',
+					description: 'probe',
+					runtime: { kind: 'node', entry: 'index.mjs' },
+					scopes: ['meeting'],
+					permissions: ['meta:read', 'context:read'],
+					commands: [{ id: 'probe', scope: 'meeting', label: 'Probe' }],
+				}),
+			)
+			writeFileSync(
+				join(root, 'plugins', 'probe-snap', 'index.mjs'),
+				'export async function execute(ctx) { if (ctx.inputs?.tryOther) { await ctx.getMeetingSnapshots([ctx.inputs.tryOther]) } const snaps = await ctx.getMeetingSnapshots(ctx.meetingIds); return { results: [{ kind: "markdown", title: "snap", content: snaps[0].preContext.markdown }] } }',
+			)
+
+			// Slow abortable staging test plugin
+			mkdirSync(join(root, 'plugins', 'slow-abort'), { recursive: true })
+			writeFileSync(
+				join(root, 'plugins', 'slow-abort', 'plugin.json'),
+				JSON.stringify({
+					id: 'slow-abort',
+					name: 'Slow',
+					version: '1.0.0',
+					description: 'slow',
+					runtime: { kind: 'node', entry: 'index.mjs' },
+					scopes: ['meeting'],
+					permissions: ['meta:read', 'artifacts:write'],
+					commands: [{ id: 'run', scope: 'meeting', label: 'Slow' }],
+				}),
+			)
+			writeFileSync(
+				join(root, 'plugins', 'slow-abort', 'index.mjs'),
+				'export async function execute(ctx) { await ctx.writeArtifact("partial.txt", "temp"); await new Promise((_, rej) => { ctx.signal.addEventListener("abort", () => rej(new Error("aborted"))); }); return { results: [] } }',
+			)
+
+			const discovered = host.discover(vault)
+			const wbMeta = discovered.find((p) => p.manifest.id === 'meeting-whiteboard')
+			assert.ok(wbMeta)
+			assert.equal(wbMeta.source, 'builtin')
+			assert.notEqual(wbMeta.manifest.name, 'Hijack')
+
+			const m1 = vault.createMeeting({ title: 'c14/c15 逻辑评审', scene: '技术评审' })
+			const m2 = vault.createMeeting({ title: '另一场保密会议', scene: '周会' })
+			vault.upsertAnnotation({
+				id: 'ann-secret-1',
+				meetingId: m1.id,
+				scope: 'notes',
+				targetId: 'notes:summary',
+				quote: '保密原文',
+				note: 'SECRET_ANNOTATION_SHOULD_HIDE',
+				status: 'applied',
+				createdAt: '2026-12-10T01:00:00.000Z',
+			})
+			vault.appendOrUpdateTurn(m1.id, {
+				id: 't1',
+				at: '00:15',
+				track: 'remote',
+				speaker: '张工',
+				text: '转化率下降 3.2pp，周三前给出归因报告；SQLite 读池从 16 调到 8。',
+				startMs: 15_000,
+				endMs: 21_000,
+				final: true,
+			})
+			vault.appendOrUpdateTurn(m1.id, {
+				id: 't2',
+				at: '00:35',
+				track: 'mic',
+				speaker: '我',
+				text: '同意周五 22:00 灰度上线，先发归因报告。',
+				startMs: 35_000,
+				endMs: 41_000,
+				final: true,
+			})
+			vault.saveNotes(m1.id, {
+				overview: '转化率归因与 SQLite 连接池调整。',
+				decisions: ['SQLite 读连接池从 16 降到 8，周五 22:00 灰度'],
+				actions: [{ id: 'a1', text: '周三前完成归因报告', owner: '张工', done: false }],
+				risks: ['转化率持续下降风险'],
+				chapters: [],
+			})
+
+			// context:read WITHOUT annotations:read strips annotation text
+			const ctxRun = await host.runPlugin({
+				vault,
+				llm,
+				enabledPlugins: ['probe-snap'],
+				pluginId: 'probe-snap',
+				commandId: 'probe',
+				scope: 'meeting',
+				meetingIds: [m1.id],
+			})
+			assert.equal(ctxRun.status, 'succeeded')
+			const ctxMd = ctxRun.results[0]
+			assert.ok(ctxMd && ctxMd.kind === 'markdown')
+			assert.equal(ctxMd.content.includes('SECRET_ANNOTATION_SHOULD_HIDE'), false)
+
+			// Unauthorized cross-meeting snapshot request fails
+			await assert.rejects(
+				() =>
+					host.runPlugin({
+						vault,
+						llm,
+						enabledPlugins: ['probe-snap'],
+						pluginId: 'probe-snap',
+						commandId: 'probe',
+						scope: 'meeting',
+						meetingIds: [m1.id],
+						inputs: { tryOther: m2.id },
+					}),
+				/Unauthorized meeting snapshot requested/,
+			)
+
+			// Async cancel aborts mid-run cleanly
+			const { initialRun, done } = host.startPluginRunAsync({
+				vault,
+				llm,
+				enabledPlugins: ['slow-abort'],
+				pluginId: 'slow-abort',
+				commandId: 'run',
+				scope: 'meeting',
+				meetingIds: [m1.id],
+			})
+			await new Promise((r) => setTimeout(r, 40))
+			assert.equal(host.cancelRun(initialRun.runId), true)
+			await assert.rejects(() => done, /aborted|Cancelled/)
+			const cancelledRun = vault.getPluginRun(initialRun.runId)
+			assert.equal(cancelledRun?.status, 'failed')
+			assert.equal(cancelledRun?.cancelled, true)
+
+			// End-to-end built-in meeting-whiteboard execution
+			const wbRun = await host.runPlugin({
+				vault,
+				llm,
+				enabledPlugins: ['meeting-whiteboard'],
+				pluginId: 'meeting-whiteboard',
+				commandId: 'generate-whiteboard',
+				scope: 'meeting',
+				meetingIds: [m1.id],
+			})
+			assert.equal(wbRun.status, 'succeeded')
+			assert.equal(wbRun.localOnly, true)
+			const viewer = wbRun.results.find((r) => r.kind === 'viewer')
+			assert.ok(viewer && viewer.kind === 'viewer')
+			assert.equal(viewer.viewerId, 'meeting-whiteboard-v1')
+			assert.equal(viewer.schemaVersion, 1)
+			assert.equal(viewer.localOnly, true)
+			assert.ok(viewer.sha256.length === 64)
+			assert.ok(viewer.sizeBytes > 0)
+
+			const wbDir = join(
+				vault.meetingDir(m1.dirName),
+				'artifacts',
+				'meeting-whiteboard',
+				wbRun.runId,
+			)
+			assert.equal(existsSync(join(wbDir, 'whiteboard.json')), true)
+			assert.equal(existsSync(join(wbDir, 'preview.svg')), true)
+		} finally {
+			vault.close()
+		}
+	})
 })

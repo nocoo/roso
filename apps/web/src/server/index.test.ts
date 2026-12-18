@@ -1662,5 +1662,178 @@ describe('Daemon HTTP & WS contract', () => {
 		}
 		assert.equal(taxPatchJson.meeting.seriesName, "Ronnie's One One")
 		assert.equal(taxPatchJson.meeting.tagIds.length, 1)
+
+		// Meeting whiteboard HTTP contract: default OFF (403), 409 MEETING_NOT_READY, 202 async + poll, scoped JSON/SVG read, checksum/corrupt/mismatch
+		const listPluginsRes = await fetch(`${baseUrl}/api/plugins`)
+		assert.equal(listPluginsRes.status, 200)
+		const listPluginsJson = (await listPluginsRes.json()) as {
+			plugins: Array<{ id: string; source?: string; enabled: boolean }>
+		}
+		const wbListed = listPluginsJson.plugins.find((p) => p.id === 'meeting-whiteboard')
+		assert.ok(wbListed)
+		assert.equal(wbListed.source, 'builtin')
+		assert.equal(wbListed.enabled, false)
+
+		// Disabled by default -> 403
+		const wbDisabledRunRes = await fetch(`${baseUrl}/api/plugins/meeting-whiteboard/run`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				commandId: 'generate-whiteboard',
+				scope: 'meeting',
+				meetingIds: [taxUpsertJson.meeting.id],
+				async: true,
+			}),
+		})
+		assert.equal(wbDisabledRunRes.status, 403)
+
+		// Enable meeting-whiteboard via settings
+		const enableWbRes = await fetch(`${baseUrl}/api/settings`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				enabledPlugins: [
+					'pptx-deck',
+					'pdf-report',
+					'transcript-export',
+					'weekly-report',
+					'meeting-whiteboard',
+				],
+			}),
+		})
+		assert.equal(enableWbRes.status, 200)
+
+		// Meeting not ready (pre/live) -> 409 MEETING_NOT_READY
+		const activePreRes = await fetch(`${baseUrl}/api/meetings`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ title: 'Not Ready Meeting', scene: '周会', mode: 'mic' }),
+		})
+		assert.equal(activePreRes.status, 201)
+		const { meeting: preMtg } = (await activePreRes.json()) as { meeting: { id: string } }
+		const notReadyRes = await fetch(`${baseUrl}/api/plugins/meeting-whiteboard/run`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				commandId: 'generate-whiteboard',
+				scope: 'meeting',
+				meetingIds: [preMtg.id],
+				async: true,
+			}),
+		})
+		assert.equal(notReadyRes.status, 409)
+
+		// Seed completed meeting -> async 202 run -> poll to succeeded
+		const wbCompleteCreate = await fetch(`${baseUrl}/api/meetings`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ title: 'HTTP Whiteboard Ready', scene: '技术评审', mode: 'mic' }),
+		})
+		assert.equal(wbCompleteCreate.status, 201)
+		const { meeting: wbMtg } = (await wbCompleteCreate.json()) as {
+			meeting: { id: string; dirName: string }
+		}
+		assert.equal(
+			(await fetch(`${baseUrl}/api/meetings/${wbMtg.id}/start`, { method: 'POST' })).status,
+			200,
+		)
+		await fetch(`${baseUrl}/api/meetings/${wbMtg.id}/ingest-pcm`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ track: 'mic', pcmBase64: buildToneBase64(1600) }),
+		})
+		assert.equal(
+			(await fetch(`${baseUrl}/api/meetings/${wbMtg.id}/end`, { method: 'POST' })).status,
+			200,
+		)
+
+		const wbAsyncRes = await fetch(`${baseUrl}/api/plugins/meeting-whiteboard/run`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				commandId: 'generate-whiteboard',
+				scope: 'meeting',
+				meetingIds: [wbMtg.id],
+				async: true,
+			}),
+		})
+		assert.equal(wbAsyncRes.status, 202)
+		const { run: wbInitialRun } = (await wbAsyncRes.json()) as { run: PluginRunRecord }
+		assert.equal(wbInitialRun.pluginId, 'meeting-whiteboard')
+
+		let polledWb: PluginRunRecord = wbInitialRun
+		for (let i = 0; i < 40; i++) {
+			const r = await fetch(`${baseUrl}/api/plugins/runs/${wbInitialRun.runId}`)
+			assert.equal(r.status, 200)
+			polledWb = ((await r.json()) as { run: PluginRunRecord }).run
+			if (polledWb.status !== 'running') break
+			await new Promise((resolveDelay) => setTimeout(resolveDelay, 50))
+		}
+		assert.equal(polledWb.status, 'succeeded')
+		assert.equal(polledWb.results[0]?.kind, 'viewer')
+
+		// Read preview.svg and whiteboard.json
+		const svgRes = await fetch(
+			`${baseUrl}/api/meetings/${wbMtg.id}/whiteboard/${polledWb.runId}/preview.svg`,
+		)
+		assert.equal(svgRes.status, 200)
+		assert.match(svgRes.headers.get('content-type') ?? '', /image\/svg\+xml/)
+		assert.equal(svgRes.headers.get('x-content-type-options'), 'nosniff')
+		assert.ok((await svgRes.text()).includes('<svg '))
+
+		const wbJsonRes = await fetch(
+			`${baseUrl}/api/meetings/${wbMtg.id}/whiteboard/${polledWb.runId}`,
+		)
+		assert.equal(wbJsonRes.status, 200)
+		assert.equal(wbJsonRes.headers.get('cache-control'), 'no-store')
+		const wbPayload = (await wbJsonRes.json()) as {
+			meetingId: string
+			runId: string
+			schemaVersion: number
+		}
+		assert.equal(wbPayload.meetingId, wbMtg.id)
+		assert.equal(wbPayload.runId, polledWb.runId)
+		assert.equal(wbPayload.schemaVersion, 1)
+
+		// Wrong meetingId ownership -> 404
+		const wrongMtgRes = await fetch(
+			`${baseUrl}/api/meetings/${preMtg.id}/whiteboard/${polledWb.runId}`,
+		)
+		assert.equal(wrongMtgRes.status, 404)
+
+		// Cancel route works on finished/unknown runId cleanly
+		const cancelRes = await fetch(`${baseUrl}/api/plugins/runs/${polledWb.runId}/cancel`, {
+			method: 'POST',
+		})
+		assert.equal(cancelRes.status, 200)
+
+		// Tampered whiteboard.json triggers SHA256 mismatch 500
+		writeFileSync(
+			join(
+				workspaceDir,
+				'meetings',
+				wbMtg.dirName,
+				'artifacts',
+				'meeting-whiteboard',
+				polledWb.runId,
+				'whiteboard.json',
+			),
+			'{"tampered":true}',
+		)
+		const tamperedRes = await fetch(
+			`${baseUrl}/api/meetings/${wbMtg.id}/whiteboard/${polledWb.runId}`,
+		)
+		assert.equal(tamperedRes.status, 500)
+
+		// Disable plugin -> read endpoints return 403
+		await fetch(`${baseUrl}/api/settings`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ enabledPlugins: ['pptx-deck'] }),
+		})
+		const disabledReadRes = await fetch(
+			`${baseUrl}/api/meetings/${wbMtg.id}/whiteboard/${polledWb.runId}`,
+		)
+		assert.equal(disabledReadRes.status, 403)
 	})
 })

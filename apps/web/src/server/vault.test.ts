@@ -2042,4 +2042,121 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			vault.close()
 		}
 	})
+
+	it('isolates localOnly whiteboard runs from cloud export, preserves them on remote pull, and marks stale running runs failed on boot', () => {
+		const root = mkdtempSync(join(tmpdir(), 'roso-vault-wb-local-'))
+		tempDirs.push(root)
+		const vault = new WorkspaceVault(root)
+		try {
+			const mtg = vault.createMeeting({ title: 'Whiteboard Vault Isolation' })
+			vault.savePluginRun({
+				runId: 'run-file-1',
+				pluginId: 'pptx-deck',
+				commandId: 'export-pptx',
+				scope: 'meeting',
+				meetingIds: [mtg.id],
+				status: 'succeeded',
+				steps: ['done'],
+				currentStep: 1,
+				results: [
+					{
+						kind: 'file',
+						title: 'PPTX Deck',
+						fileName: 'deck.pptx',
+						mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+						sizeBytes: 120,
+						artifactRelPath: `meetings/${mtg.dirName}/artifacts/pptx-deck/deck.pptx`,
+					},
+				],
+				createdAt: '2026-12-10T01:00:00.000Z',
+			})
+			vault.savePluginRun({
+				runId: 'wb-local-1',
+				pluginId: 'meeting-whiteboard',
+				commandId: 'generate-whiteboard',
+				scope: 'meeting',
+				meetingIds: [mtg.id],
+				status: 'succeeded',
+				localOnly: true,
+				steps: ['done'],
+				currentStep: 1,
+				results: [
+					{
+						kind: 'viewer',
+						viewerId: 'meeting-whiteboard-v1',
+						schemaVersion: 1,
+						title: 'AI 逻辑白板',
+						dataArtifactRelPath: `meetings/${mtg.dirName}/artifacts/meeting-whiteboard/wb-local-1/whiteboard.json`,
+						previewSvgRelPath: `meetings/${mtg.dirName}/artifacts/meeting-whiteboard/wb-local-1/preview.svg`,
+						sha256: 'a'.repeat(64),
+						sizeBytes: 512,
+						localOnly: true,
+					},
+				],
+				createdAt: '2026-12-10T02:00:00.000Z',
+			})
+			vault.savePluginRun({
+				runId: 'wb-stale-running',
+				pluginId: 'meeting-whiteboard',
+				commandId: 'generate-whiteboard',
+				scope: 'meeting',
+				meetingIds: [mtg.id],
+				status: 'running',
+				localOnly: true,
+				steps: ['running'],
+				currentStep: 0,
+				results: [],
+				createdAt: '2026-12-10T03:00:00.000Z',
+			})
+
+			// Mixed deliverables count = 2 (1 file + 1 viewer)
+			assert.equal(vault.getMeetingSummary(mtg.id)?.artifactCount, 2)
+
+			// Export bundle excludes localOnly runs
+			const bundle = vault.exportMeetingBundle(mtg.id)
+			assert.ok(bundle)
+			assert.equal(
+				bundle.pluginRuns.some((r) => r.runId === 'wb-local-1'),
+				false,
+			)
+			assert.equal(
+				bundle.pluginRuns.some((r) => r.runId === 'run-file-1'),
+				true,
+			)
+
+			// Applying remote bundle preserves localOnly whiteboard and recomputes artifact_count
+			vault.applyRemoteMeetingBundle(
+				{
+					...bundle,
+					meeting: {
+						...bundle.meeting,
+						title: 'Remote Updated Title',
+					},
+					pluginRuns: bundle.pluginRuns,
+				},
+				2,
+				'c'.repeat(64),
+			)
+			const afterPull = vault.getMeeting(mtg.id)
+			assert.ok(afterPull)
+			assert.equal(afterPull.title, 'Remote Updated Title')
+			assert.equal(
+				afterPull.pluginRuns.some((r) => r.runId === 'wb-local-1'),
+				true,
+			)
+			assert.equal(vault.getMeetingSummary(mtg.id)?.artifactCount, 2)
+		} finally {
+			vault.close()
+		}
+
+		// Reopening marks leftover 'running' plugin runs as failed + cancelled
+		const reopened = new WorkspaceVault(root)
+		try {
+			const stale = reopened.getPluginRun('wb-stale-running')
+			assert.equal(stale?.status, 'failed')
+			assert.equal(stale?.cancelled, true)
+		} finally {
+			reopened.close()
+		}
+	})
 })

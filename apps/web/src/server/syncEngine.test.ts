@@ -1290,6 +1290,112 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 					}),
 				/must be an array/,
 			)
+
+			// localOnly whiteboard runs never upload to cloud, never get exported to sync bundle, and mergeMeetingConflict excludes localOnly
+			const wbLocalMtg = vaultA.createMeeting({ title: 'Whiteboard Local Sync Isolation' })
+			const wbArtDir = join(
+				vaultA.meetingDir(wbLocalMtg.dirName),
+				'artifacts',
+				'meeting-whiteboard',
+				'wb-sync-skip',
+			)
+			mkdirSync(wbArtDir, { recursive: true })
+			writeFileSync(join(wbArtDir, 'whiteboard.json'), '{"stub":true}')
+			vaultA.savePluginRun({
+				runId: 'wb-sync-skip',
+				pluginId: 'meeting-whiteboard',
+				commandId: 'generate-whiteboard',
+				scope: 'meeting',
+				meetingIds: [wbLocalMtg.id],
+				status: 'succeeded',
+				localOnly: true,
+				steps: ['done'],
+				currentStep: 1,
+				results: [
+					{
+						kind: 'viewer',
+						viewerId: 'meeting-whiteboard-v1',
+						schemaVersion: 1,
+						title: 'AI 逻辑白板',
+						dataArtifactRelPath: `meetings/${wbLocalMtg.dirName}/artifacts/meeting-whiteboard/wb-sync-skip/whiteboard.json`,
+						previewSvgRelPath: `meetings/${wbLocalMtg.dirName}/artifacts/meeting-whiteboard/wb-sync-skip/preview.svg`,
+						sha256: 'd'.repeat(64),
+						sizeBytes: 13,
+						localOnly: true,
+					},
+				],
+				createdAt: '2026-12-10T04:00:00.000Z',
+			})
+			await engineA.syncNow()
+			await engineB.syncNow()
+			const pulledMtgB = vaultB.getMeeting(wbLocalMtg.id)
+			assert.ok(pulledMtgB)
+			assert.equal(pulledMtgB.pluginRuns.length, 0)
+
+			// mergeMeetingConflict unions non-localOnly pluginRuns by runId and excludes localOnly runs
+			const baseBundle = vaultA.exportMeetingBundle(wbLocalMtg.id)
+			assert.ok(baseBundle)
+			const mergedRunsBundle = (
+				mergeErrEngine as unknown as {
+					mergeMeetingConflict: (
+						local: typeof baseBundle,
+						remote: typeof baseBundle,
+					) => typeof baseBundle
+				}
+			).mergeMeetingConflict(
+				{
+					...baseBundle,
+					pluginRuns: [
+						{
+							runId: 'r-local',
+							pluginId: 'pptx-deck',
+							commandId: 'export-pptx',
+							scope: 'meeting',
+							meetingIds: [wbLocalMtg.id],
+							status: 'succeeded',
+							steps: ['done'],
+							currentStep: 1,
+							results: [],
+							createdAt: '2026-12-10T04:01:00.000Z',
+						},
+						{
+							runId: 'wb-should-drop',
+							pluginId: 'meeting-whiteboard',
+							commandId: 'generate-whiteboard',
+							scope: 'meeting',
+							meetingIds: [wbLocalMtg.id],
+							status: 'succeeded',
+							localOnly: true,
+							steps: ['done'],
+							currentStep: 1,
+							results: [],
+							createdAt: '2026-12-10T04:02:00.000Z',
+						},
+					],
+				},
+				{
+					...baseBundle,
+					pluginRuns: [
+						{
+							runId: 'r-remote',
+							pluginId: 'pdf-report',
+							commandId: 'export-pdf',
+							scope: 'meeting',
+							meetingIds: [wbLocalMtg.id],
+							status: 'succeeded',
+							steps: ['done'],
+							currentStep: 1,
+							results: [],
+							createdAt: '2026-12-10T04:03:00.000Z',
+						},
+					],
+				},
+			)
+			assert.ok(mergedRunsBundle)
+			assert.deepEqual(mergedRunsBundle.pluginRuns.map((r) => r.runId).sort(), [
+				'r-local',
+				'r-remote',
+			])
 			mergeErrEngine.close()
 		} finally {
 			engineA.close()

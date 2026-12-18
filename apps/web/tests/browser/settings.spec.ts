@@ -228,8 +228,16 @@ test.describe('Split Settings pages: General, Models & Translation, Speech & Aud
 		)
 		await expect(page.locator('#set-open-platform')).toContainText('"type": "http"')
 
-		// Toggle plugin switch off and back on
-		const pluginSwitch = page.locator('#set-plugins [role="switch"]').first()
+		// Verify meeting-whiteboard is disabled by default, then toggle a default-enabled built-in switch
+		const whiteboardSwitch = page
+			.locator('#set-plugins')
+			.getByRole('switch', { name: /AI 逻辑白板|Meeting Logic Whiteboard/ })
+		await expect(whiteboardSwitch).toBeVisible()
+		await expect(whiteboardSwitch).not.toBeChecked()
+
+		const pluginSwitch = page
+			.locator('#set-plugins')
+			.getByRole('switch', { name: /演示文稿|PPTX|Slide Deck/ })
 		await expect(pluginSwitch).toBeChecked()
 		await pluginSwitch.click()
 		await expect(pluginSwitch).not.toBeChecked()
