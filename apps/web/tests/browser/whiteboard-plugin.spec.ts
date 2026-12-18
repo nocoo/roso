@@ -63,10 +63,74 @@ test.describe('Meeting Logic Whiteboard plugin (default OFF, lazy chunk, speaker
 		await expect(resultCard.locator('img')).toBeVisible()
 		expect(requestedUrls.some((u) => /WhiteboardViewerModal/i.test(u))).toBe(false)
 
-		// 3. Open lazy whiteboard modal -> chunk loads on demand and SVG canvas renders
+		// 3. Open lazy full-screen whiteboard modal -> chunk loads on demand and Mico canvas renders
 		await page.getByTestId('open-whiteboard-viewer-btn').click()
-		await expect(page.getByTestId('whiteboard-canvas-root')).toBeVisible({ timeout: 10_000 })
+		const dialog = page.getByTestId('whiteboard-fullscreen-dialog')
+		await expect(dialog).toBeVisible({ timeout: 10_000 })
+		await expect(page.getByTestId('whiteboard-canvas-root')).toBeVisible()
 		await expect.poll(() => requestedUrls.some((u) => /WhiteboardViewerModal/i.test(u))).toBe(true)
+
+		// 3a. Verify true full-screen viewport coverage and Mico visual primitives
+		const vpSize = page.viewportSize()
+		const dialogBox = await dialog.boundingBox()
+		expect(vpSize && dialogBox).toBeTruthy()
+		if (vpSize && dialogBox) {
+			expect(dialogBox.width).toBeGreaterThanOrEqual(vpSize.width - 2)
+			expect(dialogBox.height).toBeGreaterThanOrEqual(vpSize.height - 2)
+		}
+		await expect(dialog.locator('.roso-wb-aurora')).toBeVisible()
+		await expect(dialog.locator('.roso-wb-frame-surface').first()).toBeVisible()
+		await expect(dialog.locator('.roso-wb-sticky.roso-wb-jelly').first()).toBeVisible()
+
+		// 3b. Verify smooth wheel zoom (gentle delta changes zoom smoothly without jumping 12%+)
+		const zoomPctEl = page.getByTestId('whiteboard-zoom-pct')
+		const parseZoomPct = async () =>
+			Number.parseInt(((await zoomPctEl.textContent()) ?? '').replace('%', ''), 10)
+		const initialZoom = await parseZoomPct()
+		const canvasBox = await page.getByTestId('whiteboard-canvas-root').boundingBox()
+		expect(canvasBox).toBeTruthy()
+		if (canvasBox) {
+			await page.mouse.move(canvasBox.x + canvasBox.width / 2, canvasBox.y + canvasBox.height / 2)
+			await page.mouse.wheel(0, -25)
+			await expect.poll(parseZoomPct).toBeGreaterThan(initialZoom)
+			const afterGentleWheel = await parseZoomPct()
+			expect(afterGentleWheel - initialZoom).toBeLessThanOrEqual(8)
+
+			// 3c. Verify canvas drag-to-pan updates viewport transform smoothly
+			const vpGroup = page.getByTestId('whiteboard-viewport-group')
+			const transformBeforePan = await vpGroup.getAttribute('transform')
+			await page.mouse.move(
+				canvasBox.x + canvasBox.width * 0.5,
+				canvasBox.y + canvasBox.height * 0.5,
+			)
+			await page.mouse.down()
+			await page.mouse.move(
+				canvasBox.x + canvasBox.width * 0.5 + 120,
+				canvasBox.y + canvasBox.height * 0.5 + 60,
+				{ steps: 5 },
+			)
+			await page.mouse.up()
+			const transformAfterPan = await vpGroup.getAttribute('transform')
+			expect(transformAfterPan).not.toBe(transformBeforePan)
+
+			// 3d. Verify minimap is visible and click-to-pan updates viewport transform
+			const minimap = page.getByTestId('whiteboard-minimap')
+			await expect(minimap).toBeVisible()
+			const mmBox = await minimap.boundingBox()
+			expect(mmBox).toBeTruthy()
+			if (mmBox) {
+				await page.mouse.click(mmBox.x + mmBox.width * 0.85, mmBox.y + mmBox.height * 0.8)
+				const transformAfterMinimap = await vpGroup.getAttribute('transform')
+				expect(transformAfterMinimap).not.toBe(transformAfterPan)
+			}
+		}
+
+		// 3e. Verify zoom +/- controls work, then Fit (F) centers board cleanly for interaction tests
+		const beforeBtnZoom = await parseZoomPct()
+		await page.getByTestId('whiteboard-zoom-in').click()
+		await expect.poll(parseZoomPct).toBeGreaterThan(beforeBtnZoom)
+		await page.getByTestId('whiteboard-zoom-out').click()
+		await page.keyboard.press('f')
 
 		// 4. Speaker filter toggles highlight/dim state cleanly
 		const filterBar = page.getByTestId('whiteboard-speaker-filter')

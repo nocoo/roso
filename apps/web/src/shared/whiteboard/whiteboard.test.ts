@@ -237,6 +237,12 @@ describe('whiteboard deterministic layout, geometry validator, and preview SVG',
 		assert.equal(backConn?.dashed, true)
 		assert.equal(backConn?.orderBadge, 1)
 
+		// Generous horizontal spacing between logic columns so connectors have breathing room
+		const node1 = board.shapes.find((s) => s.id === 'top-1--node-n1')
+		const node2 = board.shapes.find((s) => s.id === 'top-1--node-n2')
+		assert.ok(node1 && node2)
+		assert.ok(node2.x - (node1.x + node1.w) >= 100)
+
 		assert.ok(shapeToSemanticMap['top-1--summary-card'])
 		assert.equal(validateWhiteboardGeometry(board).length, 0)
 	})
