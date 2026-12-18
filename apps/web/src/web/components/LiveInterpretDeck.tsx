@@ -497,7 +497,7 @@ export function LiveInterpretControls({
 						<Field label={t('同传输出音量', 'Output Volume')}>
 							<div className="flex items-center gap-basalt-space-sm">
 								<Button
-									size="sm"
+									size="icon-sm"
 									variant={state.muted ? 'secondary' : 'ghost'}
 									icon={state.muted ? <VolumeX /> : <Volume2 />}
 									aria-label={state.muted ? t('取消静音', 'Unmute') : t('静音', 'Mute')}

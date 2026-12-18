@@ -182,7 +182,7 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 
 	return (
 		<div className="space-y-basalt-layout-sm">
-			<LayerCard outlined padding={compact ? 'md' : 'lg'} className="space-y-basalt-layout-sm">
+			<LayerCard outlined padding={compact ? 'sm' : 'md'} className="space-y-basalt-layout-sm">
 				<div className="flex items-center justify-between gap-basalt-space-md">
 					<Badge
 						variant="outline"

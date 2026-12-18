@@ -96,7 +96,7 @@ export function MeetingUsageCard({
 				<Button
 					size="sm"
 					variant="ghost"
-					className="shrink-0 whitespace-nowrap"
+					className="-my-basalt-space-sm -mr-basalt-space-sm shrink-0 whitespace-nowrap"
 					onClick={onOpenStats}
 				>
 					{t('全部统计', 'All Stats')}

@@ -185,7 +185,7 @@ export function PeopleView({
 
 			<div className="roso-split-scroll -mx-3 px-3 pb-basalt-layout">
 				{people.length === 0 ? (
-					<LayerCard className="flex min-h-72 items-center justify-center p-basalt-card">
+					<LayerCard className="flex min-h-72 items-center justify-center">
 						<Empty
 							icon={<Users />}
 							title={t('人物目录暂无记录', 'No people yet')}
@@ -201,7 +201,7 @@ export function PeopleView({
 						/>
 					</LayerCard>
 				) : filtered.length === 0 ? (
-					<LayerCard className="flex min-h-56 items-center justify-center p-basalt-card">
+					<LayerCard className="flex min-h-56 items-center justify-center">
 						<Empty
 							size="sm"
 							icon={<Search />}
@@ -230,7 +230,7 @@ export function PeopleView({
 									key={person.id}
 									data-testid="person-directory-card"
 									data-person-id={person.id}
-									className={`flex flex-col justify-between gap-basalt-space-sm p-basalt-card transition-shadow ${
+									className={`flex flex-col justify-between gap-basalt-space-sm transition-shadow ${
 										isHighlighted ? 'ring-2 ring-basalt-link' : ''
 									}`}
 								>
@@ -248,7 +248,7 @@ export function PeopleView({
 														personId={person.id}
 														email={person.email}
 														color={person.color}
-														size="xl"
+														size="lg"
 													/>
 												</button>
 											</PersonHoverCard>
@@ -298,9 +298,9 @@ export function PeopleView({
 											) : null}
 										</div>
 
-										<div className="flex shrink-0 items-center gap-0.5">
+										<div className="-my-basalt-space-sm -mr-basalt-space-md flex shrink-0 items-center">
 											<Button
-												size="sm"
+												size="icon-sm"
 												variant="ghost"
 												icon={<Pencil />}
 												aria-label={t(`编辑 ${person.name}`, `Edit ${person.name}`)}
@@ -309,7 +309,7 @@ export function PeopleView({
 											/>
 											{people.length > 1 ? (
 												<Button
-													size="sm"
+													size="icon-sm"
 													variant="ghost"
 													icon={<GitMerge />}
 													aria-label={t(`合并 ${person.name}`, `Merge ${person.name}`)}
@@ -322,7 +322,7 @@ export function PeopleView({
 												/>
 											) : null}
 											<Button
-												size="sm"
+												size="icon-sm"
 												variant="ghost"
 												icon={<Trash2 />}
 												aria-label={t(`删除 ${person.name}`, `Delete ${person.name}`)}

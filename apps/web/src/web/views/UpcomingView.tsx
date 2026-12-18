@@ -257,7 +257,7 @@ function StructuredAttendeesEditor({
 						</div>
 						<Button
 							type="button"
-							size="sm"
+							size="icon-sm"
 							variant="ghost"
 							icon={<X />}
 							aria-label={t(`移除参会人 ${idx + 1}`, `Remove attendee ${idx + 1}`)}
@@ -836,7 +836,7 @@ export function UpcomingView({
 							</Button>
 						) : null}
 						<Button
-							size="sm"
+							size="icon-sm"
 							variant="ghost"
 							icon={<Trash2 />}
 							aria-label={t('删除日程', 'Delete meeting')}
@@ -1471,7 +1471,7 @@ export function UpcomingView({
 			{viewMode === 'day' ? (
 				<div className="roso-split-grid" data-split="calendar">
 					{calendarCard}
-					<LayerCard className="roso-split-pane flex min-h-0 flex-col p-basalt-card">
+					<LayerCard className="roso-split-pane flex min-h-0 flex-col">
 						{renderInspectorBody(active, false)}
 					</LayerCard>
 				</div>

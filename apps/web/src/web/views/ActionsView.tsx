@@ -298,7 +298,7 @@ export function ActionsView({
 					<div className="w-full max-w-4xl space-y-basalt-layout pb-basalt-layout">
 						{groups.map((group) => (
 							<LayerCard key={group.meetingId}>
-								<LayerCard.Header divided>
+								<LayerCard.Header divided className="py-basalt-space-lg">
 									<div className="flex min-w-0 flex-1 flex-wrap items-center gap-basalt-space-sm">
 										<LayerCard.Title className="truncate">{group.meetingTitle}</LayerCard.Title>
 										{group.seriesName ? <Badge tone="neutral">{group.seriesName}</Badge> : null}
@@ -308,7 +308,7 @@ export function ActionsView({
 										size="sm"
 										variant="ghost"
 										icon={<ArrowRight />}
-										className="shrink-0 whitespace-nowrap"
+										className="-my-basalt-space-sm -mr-basalt-space-sm shrink-0 whitespace-nowrap"
 										onClick={() => void onSelectMeeting(group.meetingId, 'review')}
 									>
 										{t('查看复盘', 'Open Review')}

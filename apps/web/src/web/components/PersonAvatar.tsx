@@ -111,7 +111,7 @@ export function PersonHoverCard({
 							personId={resolved.personId}
 							email={resolved.email}
 							color={resolved.color}
-							size="xl"
+							size="lg"
 						/>
 						<div className="min-w-0 flex-1 space-y-1">
 							<div className="flex flex-wrap items-center gap-1.5">
@@ -175,7 +175,7 @@ export function PersonHoverCard({
 								size="sm"
 								variant="ghost"
 								icon={<ArrowUpRight />}
-								className="shrink-0 whitespace-nowrap"
+								className="-my-basalt-space-sm -mr-basalt-space-sm shrink-0 whitespace-nowrap"
 								onClick={() => onOpenPerson(resolved.personId as string)}
 							>
 								{t('查看档案', 'Profile')}

@@ -41,6 +41,9 @@
 	--roso-candy-12: oklch(0.54 0.2 318);
 	--basalt-radius-island: 1.25rem;
 	--basalt-radius-card: 1rem;
+	--basalt-space-card-sm: 0.5rem;
+	--basalt-space-card: 0.75rem;
+	--basalt-space-card-lg: 1.25rem;
 }
 
 .dark,
@@ -2614,7 +2617,7 @@ body::before {
 	display: flex;
 	align-items: center;
 	gap: 0.75rem;
-	padding: 0.75rem 0.875rem;
+	padding: var(--basalt-space-lg) var(--basalt-space-card);
 	border-radius: var(--basalt-radius-lg);
 	background: hsl(var(--basalt-card));
 	box-shadow: inset 0 0 0 1px hsl(var(--basalt-border) / 0.78);
@@ -2756,7 +2759,7 @@ body::before {
 	align-items: center;
 	gap: 0.75rem;
 	width: 100%;
-	padding: 0.875rem 1rem;
+	padding: 0.625rem var(--basalt-space-card);
 	border: 1px solid hsl(var(--basalt-border) / 0.8);
 	border-radius: var(--basalt-radius-lg);
 	background: hsl(var(--basalt-card));
