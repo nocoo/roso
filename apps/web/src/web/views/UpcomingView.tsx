@@ -1017,6 +1017,7 @@ export function UpcomingView({
 					<SegmentControl
 						aria-label={t('日历视图模式', 'Calendar view mode')}
 						data-testid="calendar-mode-switcher"
+						className="roso-segment-compact"
 						value={viewMode}
 						onValueChange={(v) => setViewMode(v as CalendarViewMode)}
 						options={[
@@ -1031,13 +1032,14 @@ export function UpcomingView({
 							icon={<ChevronLeft />}
 							aria-label={t('上一周期', 'Previous')}
 							data-testid="calendar-prev-btn"
+							className="h-8 w-8 shrink-0 px-0"
 							onClick={() => setAnchorDate((d) => shiftCalendarAnchor(d, viewMode, -1))}
 						/>
 						<Button
 							size="sm"
 							variant="outline"
 							data-testid="calendar-today-btn"
-							className="shrink-0 whitespace-nowrap"
+							className="h-8 shrink-0 whitespace-nowrap px-2.5 text-basalt-xs"
 							onClick={() => setAnchorDate(startOfLocalDay(new Date()))}
 						>
 							{t('今天', 'Today')}
@@ -1048,6 +1050,7 @@ export function UpcomingView({
 							icon={<ChevronRight />}
 							aria-label={t('下一周期', 'Next')}
 							data-testid="calendar-next-btn"
+							className="h-8 w-8 shrink-0 px-0"
 							onClick={() => setAnchorDate((d) => shiftCalendarAnchor(d, viewMode, 1))}
 						/>
 					</div>

@@ -307,6 +307,19 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		await expect(page.getByTestId('upcoming-view')).toBeVisible()
 		await expect(page.getByTestId('calendar-day-col')).toHaveCount(1)
 
+		// Toolbar controls (Day/Week switch, prev, today, next) align to identical 32px height
+		const toolbarHeights = await Promise.all([
+			page.getByTestId('calendar-mode-switcher').getByRole('radiogroup').boundingBox(),
+			page.getByTestId('calendar-prev-btn').boundingBox(),
+			page.getByTestId('calendar-today-btn').boundingBox(),
+			page.getByTestId('calendar-next-btn').boundingBox(),
+		])
+		for (const box of toolbarHeights) {
+			expect(box).not.toBeNull()
+		}
+		const heights = toolbarHeights.map((b) => Math.round(b?.height ?? 0))
+		expect(Math.max(...heights) - Math.min(...heights)).toBeLessThanOrEqual(1)
+
 		// Both overlapping meetings render side-by-side with distinct series colors & ZERO horizontal overlap
 		const cards = page.getByTestId('calendar-event-card')
 		await expect(cards).toHaveCount(2)
