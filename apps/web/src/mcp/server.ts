@@ -9,6 +9,8 @@ import {
 	truncateUtf8WithNotice,
 } from '../shared/contextSections.ts'
 import {
+	CANDY_AVATAR_TONES,
+	type CandyAvatarTone,
 	MEETING_ATTENDANCES,
 	MEETING_SCENES,
 	type MeetingAttendance,
@@ -23,8 +25,9 @@ export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '202
 
 export const MCP_SERVER_INSTRUCTIONS = [
 	'Rosō local meeting substrate (Daemon-embedded Streamable HTTP MCP, loopback-only, zero secrets exposed).',
+	'People directory & avatars: call list_people / upsert_person / update_person / delete_person to maintain a unified attendee directory; inject avatars via avatar (https/http/data:image/*) or avatarBase64 + avatarMimeType (stored locally and reused automatically across meetings). Missing avatars get deterministic candy-colored fallbacks.',
 	'Series CRUD: call list_series first to reuse existing series; use create_series, update_series, and delete_series to manage color-coded series (colors: violet, blue, teal, rose, amber, success, info, warning, danger, slate).',
-	'Pre-meeting sync & updates: call upsert_meeting (by externalKey) or update_meeting (by meetingId or externalKey) with UTC ISO timestamps (multi-day supported), scene ("技术评审"|"1v1"|"周会"|"客户交流"|"医疗问诊"|"家庭讨论"|"讲座"|"学习课程"), attendance ("attending"|"tentative"|"declined"), and structured attendees ({ name, avatar?, title?, background?, email? } — never legacy role); use append_meeting_context with mode="upsert_section" and a stable sectionId; use update_glossary(action="add") to seed acronyms.',
+	'Pre-meeting sync & updates: call upsert_meeting (by externalKey) or update_meeting (by meetingId or externalKey) with UTC ISO timestamps (multi-day supported), scene ("技术评审"|"1v1"|"周会"|"客户交流"|"医疗问诊"|"家庭讨论"|"讲座"|"学习课程"), attendance ("attending"|"tentative"|"declined"), and structured attendees ({ personId?, name, avatar?, avatarBase64?, avatarMimeType?, title?, background?, email? } — never legacy role; attendees auto-deduplicate against the people directory); use append_meeting_context with mode="upsert_section" and a stable sectionId; use update_glossary(action="add") to seed acronyms.',
 	'Post-meeting archive & tasks: poll list_meetings(status="completed", updatedSince, cursor) and gate exports strictly on status==="completed" && !lifecycle.finalizing && lifecycle.notesReady; skip meetings already stamped in metadata; call get_meeting (omits full transcript by default), set_action_status, and patch_meeting_metadata (never store tokens/secrets in metadata).',
 	'Read resource roso://guide.md for the complete tool table, RSVP mapping, resource URIs, and troubleshooting guide.',
 ].join('\n')
@@ -83,11 +86,52 @@ export interface JsonRpcResponse {
 }
 
 const AttendeeSchema = z.object({
+	personId: z.string().max(120).optional(),
 	name: z.string().trim().min(1).max(120),
-	avatar: z.string().max(2048).optional(),
+	avatar: z.string().max(3_000_000).optional(),
+	avatarBase64: z.string().max(3_000_000).optional(),
+	avatarMimeType: z.string().max(64).optional(),
 	title: z.string().max(256).optional(),
 	background: z.string().max(1000).optional(),
 	email: z.string().max(256).optional(),
+})
+
+const CandyToneSchema = z.enum(
+	CANDY_AVATAR_TONES as unknown as [CandyAvatarTone, ...CandyAvatarTone[]],
+)
+
+const ListPeopleArgs = z.object({
+	query: z.string().max(200).optional(),
+})
+
+const UpsertPersonArgs = z.object({
+	personId: z.string().max(120).optional(),
+	name: z.string().trim().min(1).max(120),
+	aliases: z.array(z.string().max(120)).max(20).optional(),
+	avatar: z.string().max(3_000_000).nullable().optional(),
+	avatarBase64: z.string().max(3_000_000).optional(),
+	avatarMimeType: z.string().max(64).optional(),
+	title: z.string().max(256).optional(),
+	background: z.string().max(1000).optional(),
+	email: z.string().max(256).optional(),
+	color: CandyToneSchema.nullable().optional(),
+})
+
+const UpdatePersonArgs = z.object({
+	personId: z.string().trim().min(1).max(120),
+	name: z.string().trim().min(1).max(120).optional(),
+	aliases: z.array(z.string().max(120)).max(20).optional(),
+	avatar: z.string().max(3_000_000).nullable().optional(),
+	avatarBase64: z.string().max(3_000_000).optional(),
+	avatarMimeType: z.string().max(64).optional(),
+	title: z.string().max(256).optional(),
+	background: z.string().max(1000).optional(),
+	email: z.string().max(256).optional(),
+	color: CandyToneSchema.nullable().optional(),
+})
+
+const DeletePersonArgs = z.object({
+	personId: z.string().trim().min(1).max(120),
 })
 
 const AttendanceSchema = z.enum(
@@ -259,8 +303,11 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
 						type: 'object',
 						required: ['name'],
 						properties: {
+							personId: { type: 'string' },
 							name: { type: 'string' },
 							avatar: { type: 'string' },
+							avatarBase64: { type: 'string' },
+							avatarMimeType: { type: 'string' },
 							title: { type: 'string' },
 							background: { type: 'string' },
 							email: { type: 'string' },
@@ -296,8 +343,11 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
 						type: 'object',
 						required: ['name'],
 						properties: {
+							personId: { type: 'string' },
 							name: { type: 'string' },
 							avatar: { type: 'string' },
+							avatarBase64: { type: 'string' },
+							avatarMimeType: { type: 'string' },
 							title: { type: 'string' },
 							background: { type: 'string' },
 							email: { type: 'string' },
@@ -305,6 +355,83 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
 					},
 				},
 				metadata: { type: 'object' },
+			},
+		},
+	},
+	{
+		name: 'list_people',
+		description:
+			'List or search the unified people/attendee directory (returns id, name, aliases, avatar, title, background, email, color, meetingCount).',
+		inputSchema: {
+			type: 'object',
+			properties: {
+				query: { type: 'string' },
+			},
+		},
+	},
+	{
+		name: 'upsert_person',
+		description:
+			'Idempotently create or update a person in the unified directory (matched by personId, email, or name/alias). Supports injecting avatars via avatar URL, data:image/* base64, or avatarBase64 + avatarMimeType.',
+		inputSchema: {
+			type: 'object',
+			required: ['name'],
+			properties: {
+				personId: { type: 'string' },
+				name: { type: 'string' },
+				aliases: { type: 'array', items: { type: 'string' } },
+				avatar: { type: ['string', 'null'] },
+				avatarBase64: { type: 'string' },
+				avatarMimeType: {
+					type: 'string',
+					enum: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
+				},
+				title: { type: 'string' },
+				background: { type: 'string' },
+				email: { type: 'string' },
+				color: {
+					type: ['string', 'null'],
+					enum: [...CANDY_AVATAR_TONES, null],
+				},
+			},
+		},
+	},
+	{
+		name: 'update_person',
+		description:
+			'Update an existing person in the unified directory by personId (propagates updated avatar, name, title, background, email to linked meetings).',
+		inputSchema: {
+			type: 'object',
+			required: ['personId'],
+			properties: {
+				personId: { type: 'string' },
+				name: { type: 'string' },
+				aliases: { type: 'array', items: { type: 'string' } },
+				avatar: { type: ['string', 'null'] },
+				avatarBase64: { type: 'string' },
+				avatarMimeType: {
+					type: 'string',
+					enum: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
+				},
+				title: { type: 'string' },
+				background: { type: 'string' },
+				email: { type: 'string' },
+				color: {
+					type: ['string', 'null'],
+					enum: [...CANDY_AVATAR_TONES, null],
+				},
+			},
+		},
+	},
+	{
+		name: 'delete_person',
+		description:
+			'Delete a person from the unified directory (linked meetings keep attendee names intact with personId cleared).',
+		inputSchema: {
+			type: 'object',
+			required: ['personId'],
+			properties: {
+				personId: { type: 'string' },
 			},
 		},
 	},
@@ -707,6 +834,24 @@ export class RosoMcpServer {
 			case 'delete_series': {
 				const args = parseOrThrow(DeleteSeriesArgs)
 				return this.client.request('DELETE', `/api/series/${encodeURIComponent(args.seriesId)}`)
+			}
+			case 'list_people': {
+				const args = parseOrThrow(ListPeopleArgs)
+				const qs = buildQuery({ q: args.query })
+				return this.client.request('GET', `/api/people${qs}`)
+			}
+			case 'upsert_person': {
+				const args = parseOrThrow(UpsertPersonArgs)
+				return this.client.request('POST', '/api/people', args)
+			}
+			case 'update_person': {
+				const args = parseOrThrow(UpdatePersonArgs)
+				const { personId, ...patch } = args
+				return this.client.request('PATCH', `/api/people/${encodeURIComponent(personId)}`, patch)
+			}
+			case 'delete_person': {
+				const args = parseOrThrow(DeletePersonArgs)
+				return this.client.request('DELETE', `/api/people/${encodeURIComponent(args.personId)}`)
 			}
 			case 'append_meeting_context': {
 				const args = parseOrThrow(AppendMeetingContextArgs)

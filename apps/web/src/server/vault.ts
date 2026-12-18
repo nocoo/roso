@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
@@ -8,19 +8,24 @@ import {
 	canonicalJsonEqual,
 	extractExternalSectionsPlainText,
 	hasUnclosedCodeFence,
+	isDataImageUrl,
 	MAX_GLOSSARY_ADD_BATCH,
 	MAX_MCP_RESOURCE_BYTES,
 	MAX_METADATA_BYTES,
 	mergeExternalContextSections,
 	normalizeAttendance,
 	normalizeAttendees,
+	normalizeAvatarField,
+	normalizeCandyTone,
 	normalizeExternalKey,
+	normalizePersonAliases,
 	normalizeSeriesColor,
 	normalizeUtcIso,
 	OpenPlatformConflictError,
 	OpenPlatformNotFoundError,
 	OpenPlatformPayloadTooLargeError,
 	OpenPlatformValidationError,
+	parseAvatarImagePayload,
 	parseExternalContextSections,
 	pickNextSeriesColor,
 	serializeExternalContextTail,
@@ -33,6 +38,7 @@ import type {
 	ActionItem,
 	AggregatedActionItem,
 	AudioTrack,
+	CandyAvatarTone,
 	ExternalContextSection,
 	LocalSyncBlobItem,
 	LocalSyncInventory,
@@ -46,6 +52,7 @@ import type {
 	MeetingSummary,
 	MeetingSyncStatus,
 	MeetingUsageSummary,
+	PersonProfile,
 	PluginRunRecord,
 	PostMeetingNotes,
 	ReasoningEffort,
@@ -118,6 +125,45 @@ export interface UpdateSeriesInput {
 	description?: string
 }
 
+function parseJson<T>(raw: unknown, fallback: T): T {
+	if (typeof raw !== 'string' || !raw.trim()) return fallback
+	try {
+		return JSON.parse(raw) as T
+	} catch {
+		return fallback
+	}
+}
+
+export interface MeetingAttendeeInput extends MeetingAttendee {
+	avatarBase64?: string
+	avatarMimeType?: string
+}
+
+export interface UpsertPersonInput {
+	personId?: string
+	name: string
+	aliases?: string[]
+	avatar?: string | null
+	avatarBase64?: string
+	avatarMimeType?: string
+	title?: string
+	background?: string
+	email?: string
+	color?: CandyAvatarTone | null
+}
+
+export interface UpdatePersonInput {
+	name?: string
+	aliases?: string[]
+	avatar?: string | null
+	avatarBase64?: string
+	avatarMimeType?: string
+	title?: string
+	background?: string
+	email?: string
+	color?: CandyAvatarTone | null
+}
+
 export interface CreateMeetingInput {
 	title?: string
 	scene?: MeetingScene
@@ -132,7 +178,7 @@ export interface CreateMeetingInput {
 	scheduledEndAt?: string
 	attendance?: MeetingAttendance
 	externalKey?: string
-	attendees?: MeetingAttendee[]
+	attendees?: MeetingAttendeeInput[]
 	metadata?: Record<string, unknown>
 }
 
@@ -149,7 +195,7 @@ export interface UpsertMeetingInput {
 	scheduledStartAt?: string
 	scheduledEndAt?: string
 	attendance?: MeetingAttendance
-	attendees?: MeetingAttendee[]
+	attendees?: MeetingAttendeeInput[]
 	metadata?: Record<string, unknown>
 }
 
@@ -171,7 +217,7 @@ export interface OpenMeetingPatchInput {
 	scheduledStartAt?: string | null
 	scheduledEndAt?: string | null
 	attendance?: MeetingAttendance
-	attendees?: MeetingAttendee[]
+	attendees?: MeetingAttendeeInput[]
 	metadata?: Record<string, unknown>
 	context?: ContextUpdateInput
 }
@@ -481,6 +527,7 @@ export class WorkspaceVault {
 			name: options?.localDevice?.name ?? '',
 		}
 		mkdirSync(join(rootDir, '.roso'), { recursive: true })
+		mkdirSync(join(rootDir, '.roso', 'avatars'), { recursive: true })
 		mkdirSync(join(rootDir, 'meetings'), { recursive: true })
 		mkdirSync(join(rootDir, 'profiles'), { recursive: true })
 		mkdirSync(join(rootDir, 'plugins'), { recursive: true })
@@ -493,6 +540,55 @@ export class WorkspaceVault {
 
 		this.db = new DatabaseSync(join(rootDir, '.roso', 'roso.sqlite'))
 		initializeVaultDatabase(this.db)
+	}
+
+	private avatarsDir(): string {
+		const dir = join(this.rootDir, '.roso', 'avatars')
+		mkdirSync(dir, { recursive: true })
+		return dir
+	}
+
+	private removePersonAvatarFiles(personId: string): void {
+		if (!/^[a-zA-Z0-9_-]+$/.test(personId)) return
+		const dir = this.avatarsDir()
+		for (const ext of ['png', 'jpg', 'webp', 'gif']) {
+			const filePath = join(dir, `${personId}.${ext}`)
+			if (existsSync(filePath)) {
+				rmSync(filePath, { force: true })
+			}
+		}
+	}
+
+	private savePersonAvatarFile(
+		personId: string,
+		payload: { buffer: Buffer; mimeType: string; ext: string },
+	): string {
+		if (!/^[a-zA-Z0-9_-]+$/.test(personId)) {
+			throw new OpenPlatformValidationError('INVALID_PERSON_ID', 'Invalid personId')
+		}
+		this.removePersonAvatarFiles(personId)
+		const filePath = join(this.avatarsDir(), `${personId}.${payload.ext}`)
+		writeFileSync(filePath, payload.buffer)
+		const hash = createHash('sha256').update(payload.buffer).digest('hex').slice(0, 10)
+		return `/api/people/${personId}/avatar?v=${hash}`
+	}
+
+	getPersonAvatarFile(personId: string): { buffer: Buffer; mimeType: string } | null {
+		if (!/^[a-zA-Z0-9_-]+$/.test(personId)) return null
+		const dir = this.avatarsDir()
+		const candidates: Array<{ ext: string; mimeType: string }> = [
+			{ ext: 'png', mimeType: 'image/png' },
+			{ ext: 'jpg', mimeType: 'image/jpeg' },
+			{ ext: 'webp', mimeType: 'image/webp' },
+			{ ext: 'gif', mimeType: 'image/gif' },
+		]
+		for (const item of candidates) {
+			const filePath = join(dir, `${personId}.${item.ext}`)
+			if (existsSync(filePath)) {
+				return { buffer: readFileSync(filePath), mimeType: item.mimeType }
+			}
+		}
+		return null
 	}
 
 	setLocalDevice(device: { id: string; name: string }): void {
@@ -1015,6 +1111,741 @@ export class WorkspaceVault {
 		return deleted
 	}
 
+	private mapPersonRow(
+		row: Record<string, unknown>,
+		meetingCounts?: ReadonlyMap<string, number>,
+	): PersonProfile {
+		const id = String(row.id)
+		const aliases = parseJson<string[]>(row.aliases_json, [])
+		const avatar = String(row.avatar ?? '').trim()
+		const title = String(row.title ?? '').trim()
+		const background = String(row.background ?? '').trim()
+		const email = String(row.email ?? '').trim()
+		const rawColor = String(row.color ?? '').trim()
+		return {
+			id,
+			name: String(row.name),
+			aliases: Array.isArray(aliases) ? aliases : [],
+			...(avatar ? { avatar } : {}),
+			...(title ? { title } : {}),
+			...(background ? { background } : {}),
+			...(email ? { email } : {}),
+			...(rawColor ? { color: rawColor as CandyAvatarTone } : {}),
+			...(meetingCounts ? { meetingCount: meetingCounts.get(id) ?? 0 } : {}),
+			createdAt: String(row.created_at),
+			updatedAt: String(row.updated_at),
+		}
+	}
+
+	private computePersonMeetingCounts(): Map<string, number> {
+		const counts = new Map<string, number>()
+		const rows = this.db
+			.prepare("SELECT attendees_json FROM meetings WHERE attendees_json != '[]'")
+			.all() as Array<{ attendees_json: string }>
+		for (const row of rows) {
+			const attendees = parseJson<MeetingAttendee[]>(row.attendees_json, [])
+			const seen = new Set<string>()
+			for (const att of attendees) {
+				if (att?.personId && !seen.has(att.personId)) {
+					seen.add(att.personId)
+					counts.set(att.personId, (counts.get(att.personId) ?? 0) + 1)
+				}
+			}
+		}
+		return counts
+	}
+
+	listPeople(query?: string): PersonProfile[] {
+		const counts = this.computePersonMeetingCounts()
+		const rows = this.db
+			.prepare(
+				`SELECT id, name, aliases_json, avatar, title, background, email, color, created_at, updated_at
+				 FROM people
+				 ORDER BY updated_at DESC, name COLLATE NOCASE ASC`,
+			)
+			.all() as Array<Record<string, unknown>>
+		const all = rows.map((row) => this.mapPersonRow(row, counts))
+		const q = query?.trim().toLowerCase()
+		if (!q) return all
+		return all.filter((p) => {
+			const haystack = [p.name, ...p.aliases, p.title ?? '', p.background ?? '', p.email ?? '']
+				.join('\n')
+				.toLowerCase()
+			return haystack.includes(q)
+		})
+	}
+
+	getPerson(personId: string): PersonProfile | null {
+		const row = this.db
+			.prepare(
+				`SELECT id, name, aliases_json, avatar, title, background, email, color, created_at, updated_at
+				 FROM people
+				 WHERE id = ?`,
+			)
+			.get(personId) as Record<string, unknown> | undefined
+		if (!row) return null
+		return this.mapPersonRow(row, this.computePersonMeetingCounts())
+	}
+
+	private findMatchingPersonRow(criteria: {
+		personId?: string
+		email?: string
+		name?: string
+	}): PersonProfile | null {
+		if (criteria.personId?.trim()) {
+			const byId = this.getPerson(criteria.personId.trim())
+			if (byId) return byId
+		}
+		const cleanEmail = criteria.email?.trim()
+		if (cleanEmail) {
+			const row = this.db
+				.prepare(
+					`SELECT id, name, aliases_json, avatar, title, background, email, color, created_at, updated_at
+					 FROM people
+					 WHERE email = ? COLLATE NOCASE
+					 LIMIT 1`,
+				)
+				.get(cleanEmail) as Record<string, unknown> | undefined
+			if (row) return this.mapPersonRow(row)
+		}
+		const cleanName = criteria.name?.trim()
+		if (cleanName) {
+			const byExactName = this.db
+				.prepare(
+					`SELECT id, name, aliases_json, avatar, title, background, email, color, created_at, updated_at
+					 FROM people
+					 WHERE name = ? COLLATE NOCASE
+					 LIMIT 1`,
+				)
+				.get(cleanName) as Record<string, unknown> | undefined
+			if (byExactName) return this.mapPersonRow(byExactName)
+
+			const lower = cleanName.toLowerCase()
+			const aliasCandidates = this.db
+				.prepare(
+					`SELECT id, name, aliases_json, avatar, title, background, email, color, created_at, updated_at
+					 FROM people
+					 WHERE aliases_json != '[]'`,
+				)
+				.all() as Array<Record<string, unknown>>
+			for (const row of aliasCandidates) {
+				const profile = this.mapPersonRow(row)
+				if (profile.aliases.some((a) => a.toLowerCase() === lower)) {
+					return profile
+				}
+			}
+		}
+		return null
+	}
+
+	private resolvePersonAvatarValue(
+		personId: string,
+		input: {
+			avatar?: string | null
+			avatarBase64?: string
+			avatarMimeType?: string
+		},
+		currentAvatar: string | undefined,
+	): string | undefined {
+		if (input.avatarBase64?.trim()) {
+			const payload = parseAvatarImagePayload({
+				base64: input.avatarBase64,
+				mimeType: input.avatarMimeType,
+			})
+			return this.savePersonAvatarFile(personId, payload)
+		}
+		if (input.avatar === null) {
+			this.removePersonAvatarFiles(personId)
+			return undefined
+		}
+		if (input.avatar === undefined) {
+			return currentAvatar
+		}
+		const normalized = normalizeAvatarField(input.avatar, 'avatar')
+		if (!normalized) {
+			this.removePersonAvatarFiles(personId)
+			return undefined
+		}
+		if (isDataImageUrl(normalized)) {
+			const payload = parseAvatarImagePayload({ dataUrl: normalized })
+			return this.savePersonAvatarFile(personId, payload)
+		}
+		if (currentAvatar?.startsWith('/api/people/') && !normalized.startsWith('/api/people/')) {
+			this.removePersonAvatarFiles(personId)
+		}
+		return normalized
+	}
+
+	private propagatePersonToMeetings(person: PersonProfile): void {
+		const rows = this.db
+			.prepare('SELECT id, attendees_json FROM meetings WHERE attendees_json LIKE ?')
+			.all(`%${person.id}%`) as Array<{ id: string; attendees_json: string }>
+		for (const row of rows) {
+			const attendees = parseJson<MeetingAttendee[]>(row.attendees_json, [])
+			let changed = false
+			const next = attendees.map((att) => {
+				if (att.personId !== person.id) return att
+				const updated: MeetingAttendee = {
+					personId: person.id,
+					name: person.name,
+					...(person.avatar ? { avatar: person.avatar } : {}),
+					...(person.title ? { title: person.title } : {}),
+					...(person.background
+						? { background: person.background }
+						: att.background
+							? { background: att.background }
+							: {}),
+					...(person.email ? { email: person.email } : {}),
+				}
+				if (!canonicalJsonEqual(att, updated)) {
+					changed = true
+				}
+				return updated
+			})
+			if (changed) {
+				const nowIso = new Date().toISOString()
+				this.db
+					.prepare('UPDATE meetings SET attendees_json = ?, updated_at = ? WHERE id = ?')
+					.run(JSON.stringify(next), nowIso, row.id)
+				this.refreshFtsForMeeting(row.id)
+				const summary = this.getMeetingSummary(row.id)
+				if (summary) {
+					writeFileSync(
+						join(this.meetingDir(summary.dirName), 'meta.json'),
+						`${JSON.stringify(summary, null, 2)}\n`,
+						'utf8',
+					)
+				}
+				this.markSyncDirty('meeting', row.id, 'upsert')
+			}
+		}
+	}
+
+	upsertPerson(input: UpsertPersonInput): {
+		created: boolean
+		changed: boolean
+		person: PersonProfile
+	} {
+		const cleanName = input.name.trim()
+		if (!cleanName || cleanName.length > 120) {
+			throw new OpenPlatformValidationError('INVALID_PERSON_NAME', 'name must be 1..120 characters')
+		}
+		const cleanTitle = input.title !== undefined ? input.title.trim().slice(0, 256) : undefined
+		const cleanBackground =
+			input.background !== undefined ? input.background.trim().slice(0, 1000) : undefined
+		const cleanEmail = input.email !== undefined ? input.email.trim().slice(0, 256) : undefined
+		const cleanColor =
+			input.color === null
+				? null
+				: input.color !== undefined
+					? normalizeCandyTone(input.color)
+					: undefined
+
+		const existing = this.findMatchingPersonRow({
+			personId: input.personId,
+			email: cleanEmail,
+			name: cleanName,
+		})
+
+		const nowIso = new Date().toISOString()
+		if (!existing) {
+			const id = `per-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`
+			const aliases =
+				input.aliases !== undefined ? normalizePersonAliases(input.aliases, cleanName) : []
+			const avatar = this.resolvePersonAvatarValue(
+				id,
+				{
+					avatar: input.avatar,
+					avatarBase64: input.avatarBase64,
+					avatarMimeType: input.avatarMimeType,
+				},
+				undefined,
+			)
+			this.db
+				.prepare(
+					`INSERT INTO people (id, name, aliases_json, avatar, title, background, email, color, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				)
+				.run(
+					id,
+					cleanName,
+					JSON.stringify(aliases),
+					avatar ?? '',
+					cleanTitle ?? '',
+					cleanBackground ?? '',
+					cleanEmail ?? '',
+					cleanColor ?? '',
+					nowIso,
+					nowIso,
+				)
+			const created = this.getPerson(id) as PersonProfile
+			return { created: true, changed: true, person: created }
+		}
+
+		const mergedAliases =
+			input.aliases !== undefined
+				? normalizePersonAliases([...existing.aliases, ...input.aliases], cleanName)
+				: cleanName.toLowerCase() !== existing.name.toLowerCase()
+					? normalizePersonAliases([...existing.aliases, existing.name], cleanName)
+					: existing.aliases
+		const nextAvatar = this.resolvePersonAvatarValue(
+			existing.id,
+			{
+				avatar: input.avatar,
+				avatarBase64: input.avatarBase64,
+				avatarMimeType: input.avatarMimeType,
+			},
+			existing.avatar,
+		)
+		const nextTitle = cleanTitle !== undefined ? cleanTitle : (existing.title ?? '')
+		const nextBackground =
+			cleanBackground !== undefined ? cleanBackground : (existing.background ?? '')
+		const nextEmail =
+			cleanEmail !== undefined
+				? existing.email && cleanEmail.toLowerCase() === existing.email.toLowerCase()
+					? existing.email
+					: cleanEmail
+				: (existing.email ?? '')
+		const nextColor =
+			cleanColor === null ? '' : cleanColor !== undefined ? cleanColor : (existing.color ?? '')
+
+		const changed =
+			cleanName !== existing.name ||
+			!canonicalJsonEqual(existing.aliases, mergedAliases) ||
+			(nextAvatar ?? '') !== (existing.avatar ?? '') ||
+			nextTitle !== (existing.title ?? '') ||
+			nextBackground !== (existing.background ?? '') ||
+			nextEmail !== (existing.email ?? '') ||
+			nextColor !== (existing.color ?? '')
+
+		if (!changed) {
+			return {
+				created: false,
+				changed: false,
+				person: this.getPerson(existing.id) as PersonProfile,
+			}
+		}
+
+		this.transaction(() => {
+			this.db
+				.prepare(
+					`UPDATE people
+					 SET name = ?, aliases_json = ?, avatar = ?, title = ?, background = ?, email = ?, color = ?, updated_at = ?
+					 WHERE id = ?`,
+				)
+				.run(
+					cleanName,
+					JSON.stringify(mergedAliases),
+					nextAvatar ?? '',
+					nextTitle,
+					nextBackground,
+					nextEmail,
+					nextColor,
+					nowIso,
+					existing.id,
+				)
+			const updated = this.getPerson(existing.id) as PersonProfile
+			this.propagatePersonToMeetings(updated)
+		})
+		return { created: false, changed: true, person: this.getPerson(existing.id) as PersonProfile }
+	}
+
+	updatePerson(personId: string, patch: UpdatePersonInput): PersonProfile | null {
+		const existing = this.getPerson(personId)
+		if (!existing) return null
+
+		const nextName = patch.name !== undefined ? patch.name.trim() : existing.name
+		if (!nextName || nextName.length > 120) {
+			throw new OpenPlatformValidationError('INVALID_PERSON_NAME', 'name must be 1..120 characters')
+		}
+		const nextAliases =
+			patch.aliases !== undefined
+				? normalizePersonAliases(patch.aliases, nextName)
+				: normalizePersonAliases(existing.aliases, nextName)
+		const nextTitle =
+			patch.title !== undefined ? patch.title.trim().slice(0, 256) : (existing.title ?? '')
+		const nextBackground =
+			patch.background !== undefined
+				? patch.background.trim().slice(0, 1000)
+				: (existing.background ?? '')
+		const nextEmail =
+			patch.email !== undefined ? patch.email.trim().slice(0, 256) : (existing.email ?? '')
+		const nextColor =
+			patch.color === null
+				? ''
+				: patch.color !== undefined
+					? normalizeCandyTone(patch.color)
+					: (existing.color ?? '')
+		const nextAvatar = this.resolvePersonAvatarValue(
+			existing.id,
+			{
+				avatar: patch.avatar,
+				avatarBase64: patch.avatarBase64,
+				avatarMimeType: patch.avatarMimeType,
+			},
+			existing.avatar,
+		)
+
+		const changed =
+			nextName !== existing.name ||
+			!canonicalJsonEqual(existing.aliases, nextAliases) ||
+			(nextAvatar ?? '') !== (existing.avatar ?? '') ||
+			nextTitle !== (existing.title ?? '') ||
+			nextBackground !== (existing.background ?? '') ||
+			nextEmail !== (existing.email ?? '') ||
+			nextColor !== (existing.color ?? '')
+
+		if (!changed) return existing
+
+		const nowIso = new Date().toISOString()
+		this.transaction(() => {
+			this.db
+				.prepare(
+					`UPDATE people
+					 SET name = ?, aliases_json = ?, avatar = ?, title = ?, background = ?, email = ?, color = ?, updated_at = ?
+					 WHERE id = ?`,
+				)
+				.run(
+					nextName,
+					JSON.stringify(nextAliases),
+					nextAvatar ?? '',
+					nextTitle,
+					nextBackground,
+					nextEmail,
+					nextColor,
+					nowIso,
+					existing.id,
+				)
+			const updated = this.getPerson(existing.id) as PersonProfile
+			this.propagatePersonToMeetings(updated)
+		})
+		return this.getPerson(existing.id)
+	}
+
+	deletePerson(personId: string): boolean {
+		const existing = this.getPerson(personId)
+		if (!existing) return false
+		this.transaction(() => {
+			this.db.prepare('DELETE FROM people WHERE id = ?').run(personId)
+			const rows = this.db
+				.prepare('SELECT id, attendees_json FROM meetings WHERE attendees_json LIKE ?')
+				.all(`%${personId}%`) as Array<{ id: string; attendees_json: string }>
+			for (const row of rows) {
+				const attendees = parseJson<MeetingAttendee[]>(row.attendees_json, [])
+				let changed = false
+				const next = attendees.map((att) => {
+					if (att.personId !== personId) return att
+					changed = true
+					const rest: MeetingAttendee = {
+						name: att.name,
+						...(att.title ? { title: att.title } : {}),
+						...(att.background ? { background: att.background } : {}),
+						...(att.email ? { email: att.email } : {}),
+						...(att.avatar && !att.avatar.startsWith(`/api/people/${personId}/`)
+							? { avatar: att.avatar }
+							: {}),
+					}
+					return rest
+				})
+				if (changed) {
+					this.db
+						.prepare('UPDATE meetings SET attendees_json = ?, updated_at = ? WHERE id = ?')
+						.run(JSON.stringify(next), new Date().toISOString(), row.id)
+					const summary = this.getMeetingSummary(row.id)
+					if (summary) {
+						writeFileSync(
+							join(this.meetingDir(summary.dirName), 'meta.json'),
+							`${JSON.stringify(summary, null, 2)}\n`,
+							'utf8',
+						)
+					}
+				}
+			}
+		})
+		this.removePersonAvatarFiles(personId)
+		return true
+	}
+
+	mergePeople(sourceId: string, targetId: string): PersonProfile {
+		if (sourceId === targetId) {
+			throw new OpenPlatformValidationError(
+				'INVALID_MERGE',
+				'Cannot merge a person into themselves',
+			)
+		}
+		const source = this.getPerson(sourceId)
+		const target = this.getPerson(targetId)
+		if (!source || !target) {
+			throw new OpenPlatformNotFoundError('PERSON_NOT_FOUND', 'Source or target person not found')
+		}
+
+		const mergedAliases = normalizePersonAliases(
+			[...target.aliases, source.name, ...source.aliases],
+			target.name,
+		)
+		let mergedAvatar = target.avatar
+		if (!mergedAvatar && source.avatar) {
+			if (source.avatar.startsWith(`/api/people/${sourceId}/`)) {
+				const srcFile = this.getPersonAvatarFile(sourceId)
+				if (srcFile) {
+					const ext =
+						srcFile.mimeType.split('/')[1] === 'jpeg'
+							? 'jpg'
+							: (srcFile.mimeType.split('/')[1] ?? 'png')
+					mergedAvatar = this.savePersonAvatarFile(targetId, {
+						buffer: srcFile.buffer,
+						mimeType: srcFile.mimeType,
+						ext,
+					})
+				}
+			} else {
+				mergedAvatar = source.avatar
+			}
+		}
+		const mergedTitle = target.title || source.title || ''
+		const mergedBackground = target.background || source.background || ''
+		const mergedEmail = target.email || source.email || ''
+		const mergedColor = target.color || source.color || ''
+		const nowIso = new Date().toISOString()
+
+		this.transaction(() => {
+			this.db
+				.prepare(
+					`UPDATE people
+					 SET aliases_json = ?, avatar = ?, title = ?, background = ?, email = ?, color = ?, updated_at = ?
+					 WHERE id = ?`,
+				)
+				.run(
+					JSON.stringify(mergedAliases),
+					mergedAvatar ?? '',
+					mergedTitle,
+					mergedBackground,
+					mergedEmail,
+					mergedColor,
+					nowIso,
+					targetId,
+				)
+
+			const rows = this.db
+				.prepare('SELECT id, attendees_json FROM meetings WHERE attendees_json LIKE ?')
+				.all(`%${sourceId}%`) as Array<{ id: string; attendees_json: string }>
+			const updatedTarget = this.getPerson(targetId) as PersonProfile
+			for (const row of rows) {
+				const attendees = parseJson<MeetingAttendee[]>(row.attendees_json, [])
+				const deduped: MeetingAttendee[] = []
+				const seenTarget = new Set<string>()
+				for (const att of attendees) {
+					const pid = att.personId === sourceId ? targetId : att.personId
+					if (pid === targetId) {
+						if (seenTarget.has(targetId)) continue
+						seenTarget.add(targetId)
+						deduped.push({
+							personId: targetId,
+							name: updatedTarget.name,
+							...(updatedTarget.avatar ? { avatar: updatedTarget.avatar } : {}),
+							...(updatedTarget.title ? { title: updatedTarget.title } : {}),
+							...(att.background || updatedTarget.background
+								? { background: att.background || updatedTarget.background }
+								: {}),
+							...(updatedTarget.email ? { email: updatedTarget.email } : {}),
+						})
+					} else {
+						deduped.push(att)
+					}
+				}
+				this.db
+					.prepare('UPDATE meetings SET attendees_json = ?, updated_at = ? WHERE id = ?')
+					.run(JSON.stringify(deduped), nowIso, row.id)
+				this.refreshFtsForMeeting(row.id)
+				const summary = this.getMeetingSummary(row.id)
+				if (summary) {
+					writeFileSync(
+						join(this.meetingDir(summary.dirName), 'meta.json'),
+						`${JSON.stringify(summary, null, 2)}\n`,
+						'utf8',
+					)
+				}
+				this.markSyncDirty('meeting', row.id, 'upsert')
+			}
+
+			this.db.prepare('DELETE FROM people WHERE id = ?').run(sourceId)
+		})
+		this.removePersonAvatarFiles(sourceId)
+		return this.getPerson(targetId) as PersonProfile
+	}
+
+	resolveAndSyncMeetingAttendees(rawAttendees: readonly MeetingAttendeeInput[]): MeetingAttendee[] {
+		const normalized = normalizeAttendees(rawAttendees)
+		const out: MeetingAttendee[] = []
+		const nowIso = new Date().toISOString()
+
+		for (let i = 0; i < normalized.length; i += 1) {
+			const att = normalized[i] as MeetingAttendee
+			const raw = rawAttendees[i]
+			const avatarBase64 =
+				raw && typeof raw === 'object' && typeof raw.avatarBase64 === 'string'
+					? raw.avatarBase64
+					: undefined
+			const avatarMimeType =
+				raw && typeof raw === 'object' && typeof raw.avatarMimeType === 'string'
+					? raw.avatarMimeType
+					: undefined
+
+			const existing = this.findMatchingPersonRow({
+				personId: att.personId,
+				email: att.email,
+				name: att.name,
+			})
+
+			if (!existing) {
+				const id = `per-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`
+				const avatar = this.resolvePersonAvatarValue(
+					id,
+					{
+						avatar: att.avatar,
+						avatarBase64,
+						avatarMimeType,
+					},
+					undefined,
+				)
+				this.db
+					.prepare(
+						`INSERT INTO people (id, name, aliases_json, avatar, title, background, email, color, created_at, updated_at)
+						 VALUES (?, ?, '[]', ?, ?, ?, ?, '', ?, ?)`,
+					)
+					.run(
+						id,
+						att.name,
+						avatar ?? '',
+						att.title ?? '',
+						att.background ?? '',
+						att.email ?? '',
+						nowIso,
+						nowIso,
+					)
+				out.push({
+					personId: id,
+					name: att.name,
+					...(avatar ? { avatar } : {}),
+					...(att.title ? { title: att.title } : {}),
+					...(att.background ? { background: att.background } : {}),
+					...(att.email ? { email: att.email } : {}),
+				})
+				continue
+			}
+
+			const incomingAvatar =
+				avatarBase64 || att.avatar
+					? this.resolvePersonAvatarValue(
+							existing.id,
+							{ avatar: att.avatar, avatarBase64, avatarMimeType },
+							existing.avatar,
+						)
+					: existing.avatar
+			const nextDirAvatar = incomingAvatar ?? existing.avatar ?? ''
+			const nextDirTitle = existing.title || att.title || ''
+			const nextDirBg = existing.background || att.background || ''
+			const nextDirEmail = existing.email || att.email || ''
+			const nextAliases =
+				att.name.toLowerCase() !== existing.name.toLowerCase() &&
+				!existing.aliases.some((a) => a.toLowerCase() === att.name.toLowerCase())
+					? normalizePersonAliases([...existing.aliases, att.name], existing.name)
+					: existing.aliases
+
+			if (
+				nextDirAvatar !== (existing.avatar ?? '') ||
+				nextDirTitle !== (existing.title ?? '') ||
+				nextDirBg !== (existing.background ?? '') ||
+				nextDirEmail !== (existing.email ?? '') ||
+				!canonicalJsonEqual(existing.aliases, nextAliases)
+			) {
+				this.db
+					.prepare(
+						`UPDATE people
+						 SET aliases_json = ?, avatar = ?, title = ?, background = ?, email = ?, updated_at = ?
+						 WHERE id = ?`,
+					)
+					.run(
+						JSON.stringify(nextAliases),
+						nextDirAvatar,
+						nextDirTitle,
+						nextDirBg,
+						nextDirEmail,
+						nowIso,
+						existing.id,
+					)
+			}
+
+			const finalAvatar = incomingAvatar || existing.avatar
+			const finalTitle = att.title || existing.title
+			const finalBg = att.background || existing.background
+			const finalEmail = att.email || existing.email
+
+			out.push({
+				personId: existing.id,
+				name: existing.name,
+				...(finalAvatar ? { avatar: finalAvatar } : {}),
+				...(finalTitle ? { title: finalTitle } : {}),
+				...(finalBg ? { background: finalBg } : {}),
+				...(finalEmail ? { email: finalEmail } : {}),
+			})
+		}
+
+		return out
+	}
+
+	linkPersonToMeeting(meetingId: string, personId: string): MeetingDetail | null {
+		const existing = this.getMeetingSummary(meetingId)
+		if (!existing) return null
+		const person = this.getPerson(personId)
+		if (!person) {
+			throw new OpenPlatformNotFoundError('PERSON_NOT_FOUND', `Person not found: ${personId}`)
+		}
+		const current = existing.attendees ?? []
+		const idx = current.findIndex(
+			(a) =>
+				a.personId === person.id ||
+				a.name.trim().toLowerCase() === person.name.trim().toLowerCase() ||
+				(person.email && a.email?.trim().toLowerCase() === person.email.trim().toLowerCase()),
+		)
+		const linkedEntry: MeetingAttendee = {
+			personId: person.id,
+			name: person.name,
+			...(person.avatar ? { avatar: person.avatar } : {}),
+			...(person.title ? { title: person.title } : {}),
+			...(idx >= 0 && current[idx]?.background
+				? { background: current[idx]?.background }
+				: person.background
+					? { background: person.background }
+					: {}),
+			...(person.email ? { email: person.email } : {}),
+		}
+		const next = [...current]
+		if (idx >= 0) {
+			next[idx] = linkedEntry
+		} else {
+			next.push(linkedEntry)
+		}
+		if (canonicalJsonEqual(current, next)) {
+			return this.getMeeting(meetingId)
+		}
+		const nowIso = new Date().toISOString()
+		this.transaction(() => {
+			this.db
+				.prepare('UPDATE meetings SET attendees_json = ?, updated_at = ? WHERE id = ?')
+				.run(JSON.stringify(next), nowIso, meetingId)
+			this.refreshFtsForMeeting(meetingId)
+			const updated = this.getMeetingSummary(meetingId) as MeetingSummary
+			writeFileSync(
+				join(this.meetingDir(updated.dirName), 'meta.json'),
+				`${JSON.stringify(updated, null, 2)}\n`,
+				'utf8',
+			)
+			this.markSyncDirty('meeting', meetingId, 'upsert')
+		})
+		return this.getMeeting(meetingId)
+	}
+
 	private queryMeetingsFtsIds(trigramQuery: string): string[] {
 		const rows = this.db
 			.prepare('SELECT meeting_id FROM meetings_fts WHERE meetings_fts MATCH ?')
@@ -1085,7 +1916,8 @@ export class WorkspaceVault {
 				`Meeting with externalKey '${externalKey}' already exists`,
 			)
 		}
-		const attendees = input.attendees !== undefined ? normalizeAttendees(input.attendees) : []
+		const attendees =
+			input.attendees !== undefined ? this.resolveAndSyncMeetingAttendees(input.attendees) : []
 		const attendance: MeetingAttendance =
 			input.attendance !== undefined ? normalizeAttendance(input.attendance) : 'attending'
 		const metadata =
@@ -2522,7 +3354,7 @@ export class WorkspaceVault {
 			input.tagIds !== undefined ? this.normalizeTagIds(input.tagIds) : existing.tagIds
 		const nextAttendees =
 			input.attendees !== undefined
-				? normalizeAttendees(input.attendees)
+				? this.resolveAndSyncMeetingAttendees(input.attendees)
 				: (existing.attendees ?? [])
 		const nextAttendance: MeetingAttendance =
 			input.attendance !== undefined
@@ -2734,7 +3566,7 @@ export class WorkspaceVault {
 			nextScheduledStart = range.scheduledStartAt
 			nextScheduledEnd = range.scheduledEndAt
 			if (patch.attendees !== undefined) {
-				nextAttendees = normalizeAttendees(patch.attendees)
+				nextAttendees = this.resolveAndSyncMeetingAttendees(patch.attendees)
 				attendeesChanged = !canonicalJsonEqual(existing.attendees ?? [], nextAttendees)
 			}
 		} else {
@@ -4205,7 +5037,8 @@ export class WorkspaceVault {
 		const range = validateScheduledRange(m.scheduledStartAt, m.scheduledEndAt)
 		let effectiveExternalKey =
 			m.externalKey !== undefined ? normalizeExternalKey(m.externalKey) : undefined
-		const normalizedAttendees = m.attendees !== undefined ? normalizeAttendees(m.attendees) : []
+		const normalizedAttendees =
+			m.attendees !== undefined ? this.resolveAndSyncMeetingAttendees(m.attendees) : []
 		const normalizedAttendance: MeetingAttendance =
 			m.attendance !== undefined ? normalizeAttendance(m.attendance) : 'attending'
 		let effectiveMetadata =

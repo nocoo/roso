@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { pickNextSeriesColor } from '../shared/contextSections.ts'
 import {
@@ -10,7 +11,7 @@ import {
 	type WorkspaceDocument,
 } from '../shared/types.ts'
 
-export const VAULT_SCHEMA_VERSION = 9
+export const VAULT_SCHEMA_VERSION = 10
 
 export function extractWorkspaceTextLines(ws: Partial<WorkspaceDocument> | undefined): string[] {
 	if (!ws) return []
@@ -224,6 +225,28 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 	createVaultSyncTables(db)
 	createVaultUsageTables(db)
 	createVaultAiTables(db)
+	createVaultPeopleTable(db)
+}
+
+export function createVaultPeopleTable(db: DatabaseSync): void {
+	db.exec(`
+		CREATE TABLE IF NOT EXISTS people (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			aliases_json TEXT NOT NULL DEFAULT '[]',
+			avatar TEXT NOT NULL DEFAULT '',
+			title TEXT NOT NULL DEFAULT '',
+			background TEXT NOT NULL DEFAULT '',
+			email TEXT NOT NULL DEFAULT '',
+			color TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_people_email
+			ON people (email COLLATE NOCASE);
+		CREATE INDEX IF NOT EXISTS idx_people_name
+			ON people (name COLLATE NOCASE);
+	`)
 }
 
 export function createVaultAiTables(db: DatabaseSync): void {
@@ -485,6 +508,163 @@ function migrateToV9SeriesAndCalendar(db: DatabaseSync, setVersion: boolean): vo
 	db.exec('BEGIN IMMEDIATE')
 	try {
 		ensureV9SeriesAndCalendarColumns(db)
+		if (setVersion) {
+			db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
+		}
+		db.exec('COMMIT')
+	} catch (err) {
+		db.exec('ROLLBACK')
+		throw err
+	}
+}
+
+export function ensureV10PeopleDirectory(db: DatabaseSync): void {
+	createVaultPeopleTable(db)
+
+	const meetingCols = new Set(
+		(db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>).map((c) => c.name),
+	)
+	if (!meetingCols.has('attendees_json')) return
+
+	const existingPeople = db
+		.prepare(
+			'SELECT id, name, aliases_json, avatar, title, background, email, color, created_at, updated_at FROM people',
+		)
+		.all() as Array<{
+		id: string
+		name: string
+		aliases_json: string
+		avatar: string
+		title: string
+		background: string
+		email: string
+		color: string
+		created_at: string
+		updated_at: string
+	}>
+
+	const byId = new Map<string, (typeof existingPeople)[number]>()
+	const byEmail = new Map<string, (typeof existingPeople)[number]>()
+	const byName = new Map<string, (typeof existingPeople)[number]>()
+	const indexPerson = (p: (typeof existingPeople)[number]) => {
+		byId.set(p.id, p)
+		if (p.email.trim()) byEmail.set(p.email.trim().toLowerCase(), p)
+		if (p.name.trim()) byName.set(p.name.trim().toLowerCase(), p)
+		for (const alias of safeParseJson<string[]>(p.aliases_json, [])) {
+			if (alias.trim()) byName.set(alias.trim().toLowerCase(), p)
+		}
+	}
+	for (const p of existingPeople) indexPerson(p)
+
+	const meetingRows = db
+		.prepare("SELECT id, attendees_json FROM meetings WHERE attendees_json != '[]'")
+		.all() as Array<{ id: string; attendees_json: string }>
+
+	const insertPersonStmt = db.prepare(
+		`INSERT INTO people (id, name, aliases_json, avatar, title, background, email, color, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	)
+	const updatePersonStmt = db.prepare(
+		`UPDATE people SET avatar = ?, title = ?, background = ?, email = ?, updated_at = ? WHERE id = ?`,
+	)
+	const updateMeetingStmt = db.prepare('UPDATE meetings SET attendees_json = ? WHERE id = ?')
+	const nowIso = new Date().toISOString()
+
+	for (const row of meetingRows) {
+		const attendees = safeParseJson<MeetingAttendee[]>(row.attendees_json, [])
+		if (!Array.isArray(attendees) || attendees.length === 0) continue
+		let changed = false
+		const nextAttendees = attendees.map((att) => {
+			if (!att || typeof att !== 'object' || typeof att.name !== 'string' || !att.name.trim()) {
+				return att
+			}
+			const cleanName = att.name.trim()
+			const cleanEmail = att.email?.trim() ?? ''
+			const cleanAvatar = att.avatar?.trim() ?? ''
+			const cleanTitle = att.title?.trim() ?? ''
+			const cleanBg = att.background?.trim() ?? ''
+
+			let person =
+				(att.personId ? byId.get(att.personId) : undefined) ??
+				(cleanEmail ? byEmail.get(cleanEmail.toLowerCase()) : undefined) ??
+				byName.get(cleanName.toLowerCase())
+
+			if (!person) {
+				person = {
+					id: `per-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`,
+					name: cleanName,
+					aliases_json: '[]',
+					avatar: cleanAvatar,
+					title: cleanTitle,
+					background: cleanBg,
+					email: cleanEmail,
+					color: '',
+					created_at: nowIso,
+					updated_at: nowIso,
+				}
+				insertPersonStmt.run(
+					person.id,
+					person.name,
+					person.aliases_json,
+					person.avatar,
+					person.title,
+					person.background,
+					person.email,
+					person.color,
+					person.created_at,
+					person.updated_at,
+				)
+				indexPerson(person)
+			} else {
+				const nextAvatar = person.avatar || cleanAvatar
+				const nextTitle = person.title || cleanTitle
+				const nextBg = person.background || cleanBg
+				const nextEmail = person.email || cleanEmail
+				if (
+					nextAvatar !== person.avatar ||
+					nextTitle !== person.title ||
+					nextBg !== person.background ||
+					nextEmail !== person.email
+				) {
+					person.avatar = nextAvatar
+					person.title = nextTitle
+					person.background = nextBg
+					person.email = nextEmail
+					person.updated_at = nowIso
+					updatePersonStmt.run(nextAvatar, nextTitle, nextBg, nextEmail, nowIso, person.id)
+					indexPerson(person)
+				}
+			}
+
+			const merged: MeetingAttendee = {
+				personId: person.id,
+				name: cleanName,
+				...(cleanAvatar || person.avatar ? { avatar: cleanAvatar || person.avatar } : {}),
+				...(cleanTitle || person.title ? { title: cleanTitle || person.title } : {}),
+				...(cleanBg || person.background ? { background: cleanBg || person.background } : {}),
+				...(cleanEmail || person.email ? { email: cleanEmail || person.email } : {}),
+			}
+			if (
+				merged.personId !== att.personId ||
+				merged.avatar !== att.avatar ||
+				merged.title !== att.title ||
+				merged.background !== att.background ||
+				merged.email !== att.email
+			) {
+				changed = true
+			}
+			return merged
+		})
+		if (changed) {
+			updateMeetingStmt.run(JSON.stringify(nextAttendees), row.id)
+		}
+	}
+}
+
+function migrateToV10PeopleDirectory(db: DatabaseSync, setVersion: boolean): void {
+	db.exec('BEGIN IMMEDIATE')
+	try {
+		ensureV10PeopleDirectory(db)
 		if (setVersion) {
 			db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
 		}
@@ -931,6 +1111,7 @@ export function initializeVaultDatabase(db: DatabaseSync): void {
 		ensureMeetingsSourceDeviceColumns(db)
 		ensureV8OpenPlatformColumnsAndIndexes(db)
 		ensureV9SeriesAndCalendarColumns(db)
+		ensureV10PeopleDirectory(db)
 		return
 	}
 	if (version >= 2 && version < VAULT_SCHEMA_VERSION) {
@@ -939,7 +1120,8 @@ export function initializeVaultDatabase(db: DatabaseSync): void {
 		createVaultAiTables(db)
 		ensureMeetingsSourceDeviceColumns(db)
 		migrateToV8OpenPlatform(db, false)
-		migrateToV9SeriesAndCalendar(db, version >= 7)
+		migrateToV9SeriesAndCalendar(db, false)
+		migrateToV10PeopleDirectory(db, version >= 7)
 		if (version < 7) {
 			migrateToV7Indexes(db)
 		}

@@ -56,6 +56,7 @@ import type {
 	MeetingSeries,
 	MeetingSummary,
 	MeetingUsageSummary,
+	PersonProfile,
 	PluginRunRecord,
 	PluginScope,
 	UserAnnotation,
@@ -63,6 +64,7 @@ import type {
 } from '../../shared/types.ts'
 import { MarkdownContent } from '../components/MarkdownContent.tsx'
 import { MeetingUsageCard } from '../components/MeetingUsageCard.tsx'
+import { PersonAvatar, PersonHoverCard } from '../components/PersonAvatar.tsx'
 import {
 	type BuiltinPluginId,
 	PluginResultsList,
@@ -79,6 +81,7 @@ import {
 } from '../components/ui.tsx'
 import { EntitiesSection } from '../components/WorkspaceDoc.tsx'
 import { useI18n } from '../i18n.tsx'
+import { resolvePersonForSpeaker } from '../viewmodels/peopleState.ts'
 import {
 	type AppViewTab,
 	formatDurationClock,
@@ -110,6 +113,8 @@ export function ReviewView({
 	meetings,
 	tags,
 	series,
+	people = [],
+	onOpenPerson,
 	liveRuns,
 	helperReachable,
 	sttConfigured = true,
@@ -138,6 +143,8 @@ export function ReviewView({
 	meetings: MeetingSummary[]
 	tags: WorkspaceTag[]
 	series: MeetingSeries[]
+	people?: readonly PersonProfile[]
+	onOpenPerson?: (personId: string) => void
 	liveRuns: PluginRunRecord[]
 	helperReachable: boolean
 	sttConfigured?: boolean
@@ -940,11 +947,34 @@ export function ReviewView({
 							) : (
 								filteredTurns.map((turn) => {
 									const tone = speakerTone(turn.track, turn.speaker, speakerOrderMap)
+									const resolvedPerson = resolvePersonForSpeaker(
+										turn.speaker,
+										meeting.attendees ?? [],
+										people,
+									)
 									const posMs = position * 1000
 									const isPlayingTurn =
 										playing &&
 										posMs >= turn.startMs &&
 										posMs <= Math.max(turn.endMs, turn.startMs + 2000)
+									const speakerBadge = (
+										<span
+											className={`roso-speaker ${resolvedPerson ? 'roso-speaker-with-avatar' : ''}`}
+											title={turn.speaker}
+										>
+											{resolvedPerson ? (
+												<PersonAvatar
+													name={resolvedPerson.name}
+													avatar={resolvedPerson.avatar}
+													personId={resolvedPerson.personId}
+													email={resolvedPerson.email}
+													color={resolvedPerson.color}
+													size="xs"
+												/>
+											) : null}
+											<span className="roso-speaker-name">{turn.speaker}</span>
+										</span>
+									)
 									return (
 										<article
 											key={turn.id}
@@ -952,9 +982,17 @@ export function ReviewView({
 											data-target={`transcript:${turn.id}`}
 										>
 											<header className="roso-turn-head">
-												<span className="roso-speaker" title={turn.speaker}>
-													<span className="roso-speaker-name">{turn.speaker}</span>
-												</span>
+												{resolvedPerson ? (
+													<PersonHoverCard
+														person={resolvedPerson}
+														onOpenPerson={onOpenPerson}
+														side="top"
+													>
+														{speakerBadge}
+													</PersonHoverCard>
+												) : (
+													speakerBadge
+												)}
 												<ParalinguisticBadge paralinguistics={turn.paralinguistics} />
 												{turn.overlap ? (
 													<Badge

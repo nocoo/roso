@@ -37,6 +37,7 @@ const VALID_VIEWS = new Set<AppViewTab>([
 	'review',
 	'actions',
 	'vault-ai',
+	'people',
 	'tags',
 	'stats',
 	'sync',
@@ -86,6 +87,7 @@ export function parseAppRoute(pathname: string, search = ''): AppRoute {
 	}
 	if (root === 'live') return { view: 'live', meetingId, tagId: null }
 	if (root === 'review') return { view: 'review', meetingId, tagId: null }
+	if (root === 'people') return { view: 'people', meetingId: null, tagId: null }
 	if (root === 'tags') return { view: 'tags', meetingId: null, tagId: null }
 	if (root === 'stats') return { view: 'stats', meetingId: null, tagId: null }
 	if (root === 'sync') return { view: 'sync', meetingId: null, tagId: null }
@@ -115,6 +117,8 @@ export function formatAppRoute(route: AppRoute): string {
 			return route.meetingId ? `/live/${encodeURIComponent(route.meetingId)}` : '/live'
 		case 'review':
 			return route.meetingId ? `/review/${encodeURIComponent(route.meetingId)}` : '/review'
+		case 'people':
+			return '/people'
 		case 'tags':
 			return '/tags'
 		case 'stats':
@@ -178,6 +182,7 @@ export function deriveRouteFromState(
 		}
 		case 'upcoming':
 		case 'actions':
+		case 'people':
 		case 'tags':
 		case 'stats':
 		case 'sync':
@@ -207,6 +212,7 @@ export function buildAppBreadcrumbs(input: {
 	const review = en ? 'Meeting Review' : '会议复盘'
 	const actions = en ? 'Actions' : '行动待办'
 	const vaultAi = en ? 'Vault AI' : '知识库 AI'
+	const peopleLabel = en ? 'People' : '人物目录'
 	const tags = en ? 'Tags & Series' : '标签与系列'
 	const stats = en ? 'Usage Stats' : '用量统计'
 	const sync = en ? 'Cloud Sync' : '云端同步'
@@ -266,6 +272,8 @@ export function buildAppBreadcrumbs(input: {
 				]
 			}
 			return [{ label: vault }, { label: vaultAi }]
+		case 'people':
+			return [{ label: vault }, { label: peopleLabel }]
 		case 'tags':
 			return [{ label: vault }, { label: tags }]
 		case 'stats':

@@ -58,6 +58,7 @@ import {
 	Sparkles,
 	Sun,
 	Tags,
+	Users,
 } from '@nocoo/basalt/icons'
 import { useTheme } from '@nocoo/basalt/providers/theme'
 import {
@@ -99,6 +100,7 @@ import { ActionsView } from './ActionsView.tsx'
 import { CloudSyncView } from './CloudSyncView.tsx'
 import { LiveView } from './LiveView.tsx'
 import { MeetingsView } from './MeetingsView.tsx'
+import { PeopleView } from './PeopleView.tsx'
 import { ReviewView } from './ReviewView.tsx'
 import { SettingsView } from './SettingsView.tsx'
 import { StatsView } from './StatsView.tsx'
@@ -230,6 +232,7 @@ export function App() {
 	const [meetingsMatchIds, setMeetingsMatchIds] = useState<string[] | null>(null)
 	const [meetingsSeriesId, setMeetingsSeriesId] = useState<string | null>(null)
 	const [settingsSectionId, setSettingsSectionId] = useState<string | null>(null)
+	const [focusPersonId, setFocusPersonId] = useState<string | null>(null)
 	const [reviewFocus, setReviewFocus] = useState<{
 		meetingId: string
 		tab?: 'notes' | 'transcript'
@@ -299,6 +302,12 @@ export function App() {
 						value: 'vault-ai' as const,
 						label: t('知识库 AI', 'Vault AI'),
 						icon: Sparkles,
+					},
+					{
+						key: 'people',
+						value: 'people' as const,
+						label: t('人物目录', 'People'),
+						icon: Users,
 					},
 					{
 						key: 'tags',
@@ -668,6 +677,14 @@ export function App() {
 		setDrawerOpen(false)
 	}
 
+	const openPersonProfile = useCallback(
+		(personId: string) => {
+			setFocusPersonId(personId)
+			vm.setView('people')
+		},
+		[vm],
+	)
+
 	const openSettingsSection = useCallback(
 		(sectionId: string) => {
 			const targetTab: SettingsTab =
@@ -731,6 +748,9 @@ export function App() {
 					) : null}
 					{item.value === 'vault-ai' && vm.state.vaultAiThreads.length > 0 ? (
 						<Badge tone="neutral">{vm.state.vaultAiThreads.length}</Badge>
+					) : null}
+					{item.value === 'people' && vm.state.people.length > 0 ? (
+						<Badge tone="neutral">{vm.state.people.length}</Badge>
 					) : null}
 					{item.value === 'tags' && vm.state.tags.length > 0 ? (
 						<Badge tone="neutral">{vm.state.tags.length}</Badge>
@@ -960,6 +980,7 @@ export function App() {
 											meetings={vm.state.meetings}
 											tags={vm.state.tags}
 											series={vm.state.series}
+											people={vm.state.people}
 											sttConfigured={sttConfigured}
 											busyAction={vm.busyAction}
 											onCreateScheduled={vm.createScheduledMeeting}
@@ -968,6 +989,7 @@ export function App() {
 											onCreateSeries={vm.createSeries}
 											onResumeMeeting={vm.resumeMeeting}
 											onOpenMeeting={(meetingId) => void vm.selectMeeting(meetingId)}
+											onOpenPerson={openPersonProfile}
 											onDeleteMeeting={vm.deleteMeeting}
 											onOpenSettingsSection={openSettingsSection}
 											notify={notify}
@@ -1080,6 +1102,7 @@ export function App() {
 										<LiveView
 											meeting={vm.state.activeDetail}
 											upcomingMeetings={upcomingMeetings}
+											people={vm.state.people}
 											sttConfigured={sttConfigured}
 											interimByTrack={vm.state.interimByTrack}
 											recentCommittedTurnIds={vm.state.recentCommittedTurnIds}
@@ -1099,6 +1122,8 @@ export function App() {
 											onDiscard={vm.discardLiveMeeting}
 											onKeepAlive={vm.keepAliveMeeting}
 											onOverrideSpeaker={vm.overrideLiveSpeaker}
+											onLinkPerson={vm.linkPersonToMeeting}
+											onOpenPerson={openPersonProfile}
 											onUpdateTranslation={vm.updateMeetingTranslation}
 											liveTranslateState={
 												vm.state.activeDetail
@@ -1131,6 +1156,8 @@ export function App() {
 											meetings={vm.state.meetings}
 											tags={vm.state.tags}
 											series={vm.state.series}
+											people={vm.state.people}
+											onOpenPerson={openPersonProfile}
 											liveRuns={vm.state.pluginRuns}
 											helperReachable={vm.state.helperReachable}
 											sttConfigured={sttConfigured}
@@ -1153,6 +1180,19 @@ export function App() {
 											onResumeMeeting={vm.resumeMeeting}
 											onOpenView={vm.setView}
 											onBack={vm.goBack}
+											notify={notify}
+										/>
+									) : null}
+
+									{vm.state.activeView === 'people' ? (
+										<PeopleView
+											people={vm.state.people}
+											focusPersonId={focusPersonId}
+											onConsumeFocusPerson={() => setFocusPersonId(null)}
+											onUpsertPerson={vm.upsertPerson}
+											onUpdatePerson={vm.updatePerson}
+											onDeletePerson={vm.deletePerson}
+											onMergePeople={vm.mergePeople}
 											notify={notify}
 										/>
 									) : null}

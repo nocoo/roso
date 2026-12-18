@@ -39,6 +39,14 @@ export function isAllowedMcpPath(method: string, rawPathAndQuery: string): boole
 	if ((upper === 'PATCH' || upper === 'DELETE') && /^\/api\/series\/[^/]+$/.test(pathname)) {
 		return true
 	}
+	if ((upper === 'GET' || upper === 'POST') && pathname === '/api/people') return true
+	if (
+		(upper === 'GET' || upper === 'PATCH' || upper === 'DELETE') &&
+		/^\/api\/people\/[^/]+$/.test(pathname)
+	) {
+		return true
+	}
+	if (upper === 'POST' && /^\/api\/people\/[^/]+\/merge$/.test(pathname)) return true
 
 	const singleMeetingMatch = pathname.match(/^\/api\/meetings\/([^/]+)$/)
 	if (singleMeetingMatch?.[1] && singleMeetingMatch[1] !== 'upsert') {

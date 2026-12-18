@@ -423,7 +423,7 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		const byId = new Map(responses.map((r) => [r.id, r]))
 
 		assert.equal((byId.get(3)?.result as { tools: unknown[] })?.tools.length, MCP_TOOLS.length)
-		assert.equal(MCP_TOOLS.length, 15)
+		assert.equal(MCP_TOOLS.length, 19)
 		assert.equal((byId.get(4)?.result as { resources: unknown[] })?.resources.length, 2)
 		assert.equal(
 			(byId.get(5)?.result as { resourceTemplates: unknown[] })?.resourceTemplates.length,
@@ -624,6 +624,107 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 				?.content?.[0]?.text ?? '{}',
 		) as { ok: boolean }
 		assert.equal(deletedSeriesJson.ok, true)
+
+		// People directory MCP CRUD + base64 avatar injection + cross-meeting reuse
+		const tinyPngB64 =
+			'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ioAAAAASUVORK5CYII='
+		const upsertPersonResp = await rpc({
+			jsonrpc: '2.0',
+			id: 50,
+			method: 'tools/call',
+			params: {
+				name: 'upsert_person',
+				arguments: {
+					name: 'Shuo Wang',
+					aliases: ['Shuo'],
+					title: 'Principal Applied Scientist',
+					background: 'Office AI China',
+					email: 'shuo@example.com',
+					avatarBase64: tinyPngB64,
+					avatarMimeType: 'image/png',
+					color: 'sky',
+				},
+			},
+		})
+		const upsertPersonJson = JSON.parse(
+			(upsertPersonResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as {
+			created: boolean
+			person: { id: string; name: string; avatar?: string; color?: string }
+		}
+		assert.equal(upsertPersonJson.created, true)
+		assert.equal(upsertPersonJson.person.color, 'sky')
+		assert.ok(upsertPersonJson.person.avatar?.startsWith('/api/people/'))
+
+		// Fetch binary avatar directly from Daemon HTTP
+		const avatarHttpRes = await fetch(`http://127.0.0.1:${port}${upsertPersonJson.person.avatar}`)
+		assert.equal(avatarHttpRes.status, 200)
+		assert.equal(avatarHttpRes.headers.get('content-type'), 'image/png')
+		assert.ok((await avatarHttpRes.arrayBuffer()).byteLength > 10)
+
+		const listPeopleResp = await rpc({
+			jsonrpc: '2.0',
+			id: 51,
+			method: 'tools/call',
+			params: { name: 'list_people', arguments: { query: 'shuo' } },
+		})
+		const listPeopleJson = JSON.parse(
+			(listPeopleResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as { people: Array<{ id: string; name: string }> }
+		assert.ok(listPeopleJson.people.some((p) => p.id === upsertPersonJson.person.id))
+
+		// Meeting referencing Shuo by alias auto-inherits directory avatar & title
+		const reuseMeetingResp = await rpc({
+			jsonrpc: '2.0',
+			id: 52,
+			method: 'tools/call',
+			params: {
+				name: 'upsert_meeting',
+				arguments: {
+					externalKey: 'cal:mcp-people-reuse',
+					title: 'Reuse Test Meeting',
+					attendees: [{ name: 'Shuo' }],
+				},
+			},
+		})
+		const reuseMeetingJson = JSON.parse(
+			(reuseMeetingResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as {
+			meeting: { attendees?: Array<{ personId?: string; avatar?: string; title?: string }> }
+		}
+		assert.equal(reuseMeetingJson.meeting.attendees?.[0]?.personId, upsertPersonJson.person.id)
+		assert.equal(reuseMeetingJson.meeting.attendees?.[0]?.avatar, upsertPersonJson.person.avatar)
+		assert.equal(reuseMeetingJson.meeting.attendees?.[0]?.title, 'Principal Applied Scientist')
+
+		const updatePersonResp = await rpc({
+			jsonrpc: '2.0',
+			id: 53,
+			method: 'tools/call',
+			params: {
+				name: 'update_person',
+				arguments: { personId: upsertPersonJson.person.id, title: 'Partner Applied Scientist' },
+			},
+		})
+		const updatePersonJson = JSON.parse(
+			(updatePersonResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as { person: { title?: string } }
+		assert.equal(updatePersonJson.person.title, 'Partner Applied Scientist')
+
+		const deletePersonResp = await rpc({
+			jsonrpc: '2.0',
+			id: 54,
+			method: 'tools/call',
+			params: { name: 'delete_person', arguments: { personId: upsertPersonJson.person.id } },
+		})
+		const deletePersonJson = JSON.parse(
+			(deletePersonResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as { ok: boolean }
+		assert.equal(deletePersonJson.ok, true)
 
 		// Oversized multi-byte glossary resource strictly respects MAX_MCP_RESOURCE_BYTES
 		const hugeTerms = Array.from({ length: 8500 }, (_, i) => `术语词条_${i}_🚀_GlossaryEntry`)

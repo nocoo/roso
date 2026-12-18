@@ -321,7 +321,47 @@ export interface RosoProgressState {
 	lastConsolidatedAt?: string
 }
 
+export type CandyAvatarTone =
+	| 'berry'
+	| 'peach'
+	| 'honey'
+	| 'mint'
+	| 'sky'
+	| 'cobalt'
+	| 'lavender'
+	| 'orchid'
+	| 'lime'
+	| 'coral'
+
+export const CANDY_AVATAR_TONES: readonly CandyAvatarTone[] = [
+	'berry',
+	'peach',
+	'honey',
+	'mint',
+	'sky',
+	'cobalt',
+	'lavender',
+	'orchid',
+	'lime',
+	'coral',
+]
+
+export interface PersonProfile {
+	id: string
+	name: string
+	aliases: string[]
+	avatar?: string
+	title?: string
+	background?: string
+	email?: string
+	color?: CandyAvatarTone
+	meetingCount?: number
+	createdAt: string
+	updatedAt: string
+}
+
 export interface MeetingAttendee {
+	personId?: string
 	name: string
 	avatar?: string
 	title?: string
@@ -929,6 +969,10 @@ export type LiveWsEvent =
 	| {
 			type: 'vault_ai_thread_deleted'
 			threadId: string
+	  }
+	| {
+			type: 'people_updated'
+			people: PersonProfile[]
 	  }
 
 export type VaultAiMode = 'qa' | 'compare' | 'actions' | 'timeline'

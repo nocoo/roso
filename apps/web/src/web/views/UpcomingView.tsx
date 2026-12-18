@@ -1,7 +1,4 @@
 import {
-	Avatar,
-	AvatarFallback,
-	AvatarImage,
 	Badge,
 	Button,
 	Dialog,
@@ -67,12 +64,14 @@ import {
 	type MeetingScene,
 	type MeetingSeries,
 	type MeetingSummary,
+	type PersonProfile,
 	type RecordingMode,
 	type TagColor,
 	type UiLocale,
 	type WorkspaceTag,
 } from '../../shared/types.ts'
 import { MarkdownContent } from '../components/MarkdownContent.tsx'
+import { PersonAvatar, PersonHoverCard } from '../components/PersonAvatar.tsx'
 import { recordingModeShortLabel, SeriesPicker, TagPicker } from '../components/ui.tsx'
 import { useI18n } from '../i18n.tsx'
 import {
@@ -83,7 +82,6 @@ import {
 	formatSlotDateTimeLocal,
 	fromDateTimeLocalValue,
 	getAttendanceLabel,
-	getAttendeeInitials,
 	layoutCalendarMeetings,
 	shiftCalendarAnchor,
 	startOfLocalDay,
@@ -102,6 +100,7 @@ const HOUR_HEIGHT_PX = 64
 
 interface AttendeeDraftRow {
 	key: string
+	personId?: string
 	name: string
 	title: string
 	avatar: string
@@ -111,7 +110,8 @@ interface AttendeeDraftRow {
 
 function toAttendeeDrafts(attendees?: readonly MeetingAttendee[]): AttendeeDraftRow[] {
 	return (attendees ?? []).map((a, idx) => ({
-		key: `att-${idx}-${a.name}`,
+		key: `att-${idx}-${a.personId ?? a.name}`,
+		personId: a.personId,
 		name: a.name,
 		title: a.title ?? '',
 		avatar: a.avatar ?? '',
@@ -126,6 +126,7 @@ function serializeAttendeeDrafts(rows: readonly AttendeeDraftRow[]): MeetingAtte
 		const name = row.name.trim()
 		if (!name) continue
 		const entry: MeetingAttendee = { name }
+		if (row.personId?.trim()) entry.personId = row.personId.trim()
 		if (row.avatar.trim()) entry.avatar = row.avatar.trim()
 		if (row.title.trim()) entry.title = row.title.trim()
 		if (row.background.trim()) entry.background = row.background.trim()
@@ -152,9 +153,11 @@ function stripHtmlComments(markdown: string): string {
 
 function StructuredAttendeesEditor({
 	rows,
+	people = [],
 	onChange,
 }: {
 	rows: readonly AttendeeDraftRow[]
+	people?: readonly PersonProfile[]
 	onChange: (next: AttendeeDraftRow[]) => void
 }) {
 	const { t } = useI18n()
@@ -181,8 +184,58 @@ function StructuredAttendeesEditor({
 		])
 	}
 
+	const addFromDirectory = (person: PersonProfile) => {
+		onChange([
+			...rows,
+			{
+				key: `att-${person.id}-${Date.now()}`,
+				personId: person.id,
+				name: person.name,
+				title: person.title ?? '',
+				avatar: person.avatar ?? '',
+				background: person.background ?? '',
+				email: person.email ?? '',
+			},
+		])
+	}
+
+	const existingIds = new Set(rows.map((r) => r.personId).filter(Boolean))
+	const existingNames = new Set(rows.map((r) => r.name.trim().toLowerCase()).filter(Boolean))
+	const directorySuggestions = people
+		.filter((p) => !existingIds.has(p.id) && !existingNames.has(p.name.trim().toLowerCase()))
+		.slice(0, 8)
+
 	return (
 		<div className="space-y-basalt-space-sm" data-testid="attendees-structured-editor">
+			{directorySuggestions.length > 0 ? (
+				<div className="space-y-1.5 rounded-basalt-md border border-basalt-border/65 bg-basalt-muted/15 px-basalt-space-md py-basalt-space-sm">
+					<Text size="xs" tone="muted">
+						{t('从人物目录快选', 'Quick add from People Directory')}
+					</Text>
+					<div className="flex flex-wrap items-center gap-1.5">
+						{directorySuggestions.map((person) => (
+							<button
+								key={person.id}
+								type="button"
+								onClick={() => addFromDirectory(person)}
+								className="inline-flex items-center gap-1.5 rounded-full border border-basalt-border/80 bg-basalt-card py-0.5 pr-2.5 pl-1 text-basalt-xs font-medium text-basalt-foreground transition-colors hover:border-basalt-link hover:bg-basalt-muted/40"
+							>
+								<PersonAvatar
+									name={person.name}
+									avatar={person.avatar}
+									personId={person.id}
+									email={person.email}
+									color={person.color}
+									size="xs"
+								/>
+								<span className="max-w-32 truncate">{person.name}</span>
+								<Plus className="size-3 text-basalt-muted-foreground" />
+							</button>
+						))}
+					</div>
+				</div>
+			) : null}
+
 			{rows.map((row, idx) => (
 				<div
 					key={row.key}
@@ -191,12 +244,13 @@ function StructuredAttendeesEditor({
 				>
 					<div className="flex items-center justify-between gap-basalt-space-sm">
 						<div className="flex items-center gap-basalt-space-sm">
-							<Avatar className="size-7">
-								{row.avatar.trim() ? (
-									<AvatarImage src={row.avatar.trim()} alt={row.name || `Attendee ${idx + 1}`} />
-								) : null}
-								<AvatarFallback>{getAttendeeInitials(row.name || String(idx + 1))}</AvatarFallback>
-							</Avatar>
+							<PersonAvatar
+								name={row.name || String(idx + 1)}
+								avatar={row.avatar || undefined}
+								personId={row.personId}
+								email={row.email || undefined}
+								size="sm"
+							/>
 							<Text size="xs" bold tone="muted">
 								{t(`参会人 #${idx + 1}`, `Attendee #${idx + 1}`)}
 							</Text>
@@ -280,43 +334,66 @@ function StructuredAttendeesEditor({
 	)
 }
 
-function AttendeeCardList({ attendees }: { attendees: readonly MeetingAttendee[] }) {
+function AttendeeCardList({
+	attendees,
+	directoryById,
+	onOpenPerson,
+}: {
+	attendees: readonly MeetingAttendee[]
+	directoryById: ReadonlyMap<string, PersonProfile>
+	onOpenPerson?: (personId: string) => void
+}) {
 	return (
 		<div className="grid grid-cols-1 gap-basalt-space-sm">
-			{attendees.map((person, idx) => (
-				<div
-					key={`${person.name}-${idx}`}
-					data-testid="attendee-card"
-					className="flex items-start gap-basalt-space-md rounded-basalt-md border border-basalt-border/75 bg-basalt-card/65 p-basalt-space-md"
-				>
-					<Avatar className="mt-0.5 size-9 shrink-0">
-						{person.avatar ? <AvatarImage src={person.avatar} alt={person.name} /> : null}
-						<AvatarFallback>{getAttendeeInitials(person.name)}</AvatarFallback>
-					</Avatar>
-					<div className="min-w-0 flex-1 space-y-1">
-						<div className="flex flex-wrap items-center gap-x-basalt-space-sm gap-y-1">
-							<Text size="sm" bold className="truncate">
-								{person.name}
-							</Text>
-							{person.title ? (
-								<Badge tone="neutral" className="max-w-full truncate">
-									{person.title}
-								</Badge>
-							) : null}
-							{person.email ? (
-								<Text size="xs" tone="muted" className="truncate font-basalt-mono">
-									{person.email}
-								</Text>
-							) : null}
+			{attendees.map((person, idx) => {
+				const linked = person.personId ? directoryById.get(person.personId) : undefined
+				return (
+					<PersonHoverCard
+						key={`${person.personId ?? person.name}-${idx}`}
+						person={person}
+						directoryById={directoryById}
+						onOpenPerson={onOpenPerson}
+						side="left"
+					>
+						<div
+							data-testid="attendee-card"
+							className="flex items-start gap-basalt-space-md rounded-basalt-md border border-basalt-border/75 bg-basalt-card/65 p-basalt-space-md transition-colors hover:border-basalt-border"
+						>
+							<PersonAvatar
+								name={person.name}
+								avatar={person.avatar || linked?.avatar}
+								personId={person.personId}
+								email={person.email || linked?.email}
+								color={linked?.color}
+								size="md"
+								className="mt-0.5"
+							/>
+							<div className="min-w-0 flex-1 space-y-1">
+								<div className="flex flex-wrap items-center gap-x-basalt-space-sm gap-y-1">
+									<Text size="sm" bold className="truncate">
+										{person.name}
+									</Text>
+									{person.title || linked?.title ? (
+										<Badge tone="neutral" className="max-w-full truncate">
+											{person.title || linked?.title}
+										</Badge>
+									) : null}
+									{person.email || linked?.email ? (
+										<Text size="xs" tone="muted" className="truncate font-basalt-mono">
+											{person.email || linked?.email}
+										</Text>
+									) : null}
+								</div>
+								{person.background || linked?.background ? (
+									<Text size="xs" tone="muted" className="leading-relaxed">
+										{person.background || linked?.background}
+									</Text>
+								) : null}
+							</div>
 						</div>
-						{person.background ? (
-							<Text size="xs" tone="muted" className="leading-relaxed">
-								{person.background}
-							</Text>
-						) : null}
-					</div>
-				</div>
-			))}
+					</PersonHoverCard>
+				)
+			})}
 		</div>
 	)
 }
@@ -325,6 +402,7 @@ export function UpcomingView({
 	meetings,
 	tags,
 	series,
+	people = [],
 	sttConfigured = true,
 	busyAction,
 	onCreateScheduled,
@@ -333,6 +411,7 @@ export function UpcomingView({
 	onCreateSeries,
 	onResumeMeeting,
 	onOpenMeeting,
+	onOpenPerson,
 	onDeleteMeeting,
 	onOpenSettingsSection,
 	notify,
@@ -340,6 +419,7 @@ export function UpcomingView({
 	meetings: readonly MeetingSummary[]
 	tags: readonly WorkspaceTag[]
 	series: readonly MeetingSeries[]
+	people?: readonly PersonProfile[]
 	sttConfigured?: boolean
 	busyAction: boolean
 	onCreateScheduled: (input: CreateScheduledMeetingInput) => Promise<MeetingDetail>
@@ -353,6 +433,7 @@ export function UpcomingView({
 	) => Promise<MeetingSeries>
 	onResumeMeeting: (meetingId: string) => Promise<MeetingDetail>
 	onOpenMeeting?: (meetingId: string) => void
+	onOpenPerson?: (personId: string) => void
 	onDeleteMeeting: (meetingId: string) => Promise<void>
 	onOpenSettingsSection: (sectionId: string) => void
 	notify: (text: string) => void
@@ -360,6 +441,7 @@ export function UpcomingView({
 	const { locale, t } = useI18n()
 	const tagById = useMemo(() => new Map(tags.map((tag) => [tag.id, tag])), [tags])
 	const seriesById = useMemo(() => new Map(series.map((s) => [s.id, s])), [series])
+	const peopleById = useMemo(() => new Map(people.map((p) => [p.id, p])), [people])
 	const seriesColorById = useMemo(
 		() => new Map<string, TagColor>(series.map((s) => [s.id, s.color])),
 		[series],
@@ -845,7 +927,11 @@ export function UpcomingView({
 
 						{editingAttendees ? (
 							<div className="space-y-basalt-space-sm">
-								<StructuredAttendeesEditor rows={attendeesDraft} onChange={setAttendeesDraft} />
+								<StructuredAttendeesEditor
+									rows={attendeesDraft}
+									people={people}
+									onChange={setAttendeesDraft}
+								/>
 								<div className="flex items-center justify-end gap-basalt-space-sm pt-1">
 									<Button
 										size="sm"
@@ -869,7 +955,11 @@ export function UpcomingView({
 								</div>
 							</div>
 						) : (meeting.attendees?.length ?? 0) > 0 ? (
-							<AttendeeCardList attendees={meeting.attendees ?? []} />
+							<AttendeeCardList
+								attendees={meeting.attendees ?? []}
+								directoryById={peopleById}
+								onOpenPerson={onOpenPerson}
+							/>
 						) : (
 							<Text size="xs" tone="muted">
 								{t(
@@ -1424,6 +1514,7 @@ export function UpcomingView({
 				}}
 				tags={tags}
 				series={series}
+				people={people}
 				onCreateSeries={onCreateSeries}
 				onCreate={async (input) => {
 					const created = await onCreateScheduled(input)
@@ -1475,6 +1566,7 @@ function ScheduleMeetingDialog({
 	onOpenChange,
 	tags,
 	series,
+	people = [],
 	onCreateSeries,
 	onCreate,
 	onUpdate,
@@ -1487,6 +1579,7 @@ function ScheduleMeetingDialog({
 	onOpenChange: (open: boolean) => void
 	tags: readonly WorkspaceTag[]
 	series: readonly MeetingSeries[]
+	people?: readonly PersonProfile[]
 	onCreateSeries: (
 		input: string | { name: string; color?: TagColor; description?: string },
 	) => Promise<MeetingSeries>
@@ -1734,7 +1827,11 @@ function ScheduleMeetingDialog({
 								'Separate avatar, name, title, and background fields; names auto-seed STT hotwords',
 							)}
 						>
-							<StructuredAttendeesEditor rows={attendeesDraft} onChange={setAttendeesDraft} />
+							<StructuredAttendeesEditor
+								rows={attendeesDraft}
+								people={people}
+								onChange={setAttendeesDraft}
+							/>
 						</SectionRule>
 
 						{mode === 'create' ? (

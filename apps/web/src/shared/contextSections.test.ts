@@ -4,6 +4,7 @@ import {
 	applyExternalContextUpdate,
 	canonicalJsonEqual,
 	extractExternalSectionsPlainText,
+	isSafeAvatarUrl,
 	MAX_ATTENDEES,
 	MAX_CONTEXT_TOTAL_BYTES,
 	MAX_CONTEXT_WRITE_BYTES,
@@ -11,12 +12,16 @@ import {
 	mergeExternalContextSections,
 	normalizeAttendance,
 	normalizeAttendees,
+	normalizeAvatarField,
+	normalizeCandyTone,
 	normalizeExternalKey,
+	normalizePersonAliases,
 	normalizeSeriesColor,
 	normalizeUtcIso,
 	OpenPlatformConflictError,
 	OpenPlatformPayloadTooLargeError,
 	OpenPlatformValidationError,
+	parseAvatarImagePayload,
 	parseExternalContextSections,
 	pickNextSeriesColor,
 	serializeExternalContextTail,
@@ -445,5 +450,38 @@ describe('contextSections & open-platform pure validators', () => {
 			}),
 			true,
 		)
+	})
+
+	it('validates avatar URLs, base64 payloads, candy tones, and person aliases', () => {
+		const tinyPngB64 =
+			'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ioAAAAASUVORK5CYII='
+		const parsedFromB64 = parseAvatarImagePayload({
+			base64: tinyPngB64,
+			mimeType: 'image/png',
+		})
+		assert.equal(parsedFromB64.ext, 'png')
+		assert.equal(parsedFromB64.mimeType, 'image/png')
+		assert.ok(parsedFromB64.buffer.byteLength > 10)
+
+		const dataUrl = `data:image/png;base64,${tinyPngB64}`
+		assert.equal(isSafeAvatarUrl(dataUrl), true)
+		assert.equal(isSafeAvatarUrl('/api/people/per-123/avatar?v=abc123'), true)
+		assert.equal(isSafeAvatarUrl('javascript:alert(1)'), false)
+		assert.equal(normalizeAvatarField(dataUrl), dataUrl)
+		assert.equal(normalizeAvatarField('  '), undefined)
+		assert.throws(
+			() => parseAvatarImagePayload({ base64: tinyPngB64, mimeType: 'image/svg+xml' }),
+			OpenPlatformValidationError,
+		)
+		assert.throws(
+			() => parseAvatarImagePayload({ dataUrl: 'data:text/plain;base64,abc' }),
+			OpenPlatformValidationError,
+		)
+
+		assert.equal(normalizeCandyTone('mint'), 'mint')
+		assert.throws(() => normalizeCandyTone('neon-pink'), OpenPlatformValidationError)
+
+		assert.deepEqual(normalizePersonAliases(['Pag', 'pag', 'Alice', '  '], 'Alice'), ['Pag'])
+		assert.throws(() => normalizePersonAliases('bad'), OpenPlatformValidationError)
 	})
 })

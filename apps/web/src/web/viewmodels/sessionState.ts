@@ -10,6 +10,7 @@ import type {
 	MeetingScene,
 	MeetingSeries,
 	MeetingSummary,
+	PersonProfile,
 	PluginManifest,
 	PluginRunRecord,
 	PublicAppSettings,
@@ -33,6 +34,7 @@ export type AppViewTab =
 	| 'review'
 	| 'actions'
 	| 'vault-ai'
+	| 'people'
 	| 'tags'
 	| 'stats'
 	| 'sync'
@@ -78,6 +80,7 @@ export interface MeetingSessionState {
 	glossary: string[]
 	tags: WorkspaceTag[]
 	series: MeetingSeries[]
+	people: PersonProfile[]
 	selectedTagId: string | null
 	helperReachable: boolean
 	helperPlaybackSupported: boolean
@@ -117,6 +120,7 @@ export function createInitialSessionState(): MeetingSessionState {
 		glossary: [],
 		tags: [],
 		series: [],
+		people: [],
 		selectedTagId: null,
 		helperReachable: false,
 		helperPlaybackSupported: false,
@@ -549,6 +553,51 @@ export function reduceLiveWsEvent(
 				series: event.series,
 				meetings: state.meetings.map(syncSeries),
 				activeDetail: state.activeDetail ? syncSeries(state.activeDetail) : null,
+			}
+		}
+		case 'people_updated': {
+			const personById = new Map(event.people.map((p) => [p.id, p]))
+			const syncAttendees = <T extends MeetingSummary>(m: T): T => {
+				if (!m.attendees?.length) return m
+				let changed = false
+				const next = m.attendees.map((att) => {
+					if (!att.personId) return att
+					const matched = personById.get(att.personId)
+					if (!matched) {
+						changed = true
+						const { personId: _pid, ...rest } = att
+						return rest
+					}
+					const updated = {
+						personId: matched.id,
+						name: matched.name,
+						...(matched.avatar ? { avatar: matched.avatar } : {}),
+						...(matched.title ? { title: matched.title } : {}),
+						...(matched.background
+							? { background: matched.background }
+							: att.background
+								? { background: att.background }
+								: {}),
+						...(matched.email ? { email: matched.email } : {}),
+					}
+					if (
+						updated.name !== att.name ||
+						updated.avatar !== att.avatar ||
+						updated.title !== att.title ||
+						updated.background !== att.background ||
+						updated.email !== att.email
+					) {
+						changed = true
+					}
+					return updated
+				})
+				return changed ? { ...m, attendees: next } : m
+			}
+			return {
+				...state,
+				people: event.people,
+				meetings: state.meetings.map(syncAttendees),
+				activeDetail: state.activeDetail ? syncAttendees(state.activeDetail) : null,
 			}
 		}
 		case 'notes_updated': {
@@ -1905,6 +1954,8 @@ export function formatDocumentTitle(options: {
 			}
 			return en ? 'Vault AI — Rosō' : '知识库 AI — Rosō'
 		}
+		case 'people':
+			return en ? 'People Directory — Rosō' : '人物目录 — Rosō'
 		case 'tags':
 			return en ? 'Tags & Series — Rosō' : '标签与系列 — Rosō'
 		case 'stats':

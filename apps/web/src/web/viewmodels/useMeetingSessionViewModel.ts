@@ -6,6 +6,7 @@ import type {
 	AppSettings,
 	AudioIntelHealth,
 	AudioTrack,
+	CandyAvatarTone,
 	CloudSyncDevice,
 	CloudSyncOverviewPayload,
 	CloudSyncStatus,
@@ -18,6 +19,7 @@ import type {
 	MeetingSeries,
 	MeetingSummary,
 	MeetingUsageSummary,
+	PersonProfile,
 	PluginManifest,
 	PluginRunRecord,
 	PluginScope,
@@ -56,6 +58,31 @@ import {
 	reduceLiveWsEvent,
 	type SettingsTab,
 } from './sessionState.ts'
+
+export interface UpsertPersonPayload {
+	personId?: string
+	name: string
+	aliases?: string[]
+	avatar?: string | null
+	avatarBase64?: string
+	avatarMimeType?: string
+	title?: string
+	background?: string
+	email?: string
+	color?: CandyAvatarTone | null
+}
+
+export interface UpdatePersonPayload {
+	name?: string
+	aliases?: string[]
+	avatar?: string | null
+	avatarBase64?: string
+	avatarMimeType?: string
+	title?: string
+	background?: string
+	email?: string
+	color?: CandyAvatarTone | null
+}
 
 export interface CreateMeetingFormInput {
 	title: string
@@ -389,6 +416,7 @@ export function useMeetingSessionViewModel() {
 					meetingsRes,
 					tagsRes,
 					seriesRes,
+					peopleRes,
 					vaultAiRes,
 					actionsRes,
 				] = await Promise.all([
@@ -399,6 +427,7 @@ export function useMeetingSessionViewModel() {
 					fetch('/api/meetings'),
 					fetch('/api/tags'),
 					fetch('/api/series'),
+					fetch('/api/people'),
 					fetch('/api/vault-ai/threads'),
 					fetch('/api/actions?status=open'),
 				])
@@ -433,6 +462,9 @@ export function useMeetingSessionViewModel() {
 				const seriesData = seriesRes.ok
 					? ((await seriesRes.json()) as { series: MeetingSeries[] })
 					: { series: [] }
+				const peopleData = peopleRes.ok
+					? ((await peopleRes.json()) as { people: PersonProfile[] })
+					: { people: [] }
 				const vaultAiData = vaultAiRes.ok
 					? ((await vaultAiRes.json()) as { threads: VaultAiThreadSummary[] })
 					: { threads: [] }
@@ -461,6 +493,7 @@ export function useMeetingSessionViewModel() {
 					glossary: glossaryData.terms,
 					tags: tagsData.tags,
 					series: seriesData.series,
+					people: peopleData.people,
 					vaultAiThreads: vaultAiData.threads,
 					openActionsCount: actionsData.total,
 					plugins: pluginsData.plugins,
@@ -1150,6 +1183,87 @@ export function useMeetingSessionViewModel() {
 		setState((prev) => reduceLiveWsEvent(prev, { type: 'series_updated', series: data.series }))
 	}, [])
 
+	const upsertPerson = useCallback(async (input: UpsertPersonPayload) => {
+		const res = await fetch('/api/people', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(input),
+		})
+		if (!res.ok) {
+			const errBody = (await res.json().catch(() => ({}))) as {
+				message?: string
+				error?: string
+			}
+			throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+		}
+		const data = (await res.json()) as { person: PersonProfile; people: PersonProfile[] }
+		setState((prev) => reduceLiveWsEvent(prev, { type: 'people_updated', people: data.people }))
+		return data.person
+	}, [])
+
+	const updatePerson = useCallback(async (personId: string, patch: UpdatePersonPayload) => {
+		const res = await fetch(`/api/people/${encodeURIComponent(personId)}`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(patch),
+		})
+		if (!res.ok) {
+			const errBody = (await res.json().catch(() => ({}))) as {
+				message?: string
+				error?: string
+			}
+			throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+		}
+		const data = (await res.json()) as { person: PersonProfile; people: PersonProfile[] }
+		setState((prev) => reduceLiveWsEvent(prev, { type: 'people_updated', people: data.people }))
+		return data.person
+	}, [])
+
+	const deletePerson = useCallback(async (personId: string) => {
+		const res = await fetch(`/api/people/${encodeURIComponent(personId)}`, {
+			method: 'DELETE',
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+		const data = (await res.json()) as { people: PersonProfile[] }
+		setState((prev) => reduceLiveWsEvent(prev, { type: 'people_updated', people: data.people }))
+	}, [])
+
+	const mergePeople = useCallback(async (sourceId: string, targetId: string) => {
+		const res = await fetch(`/api/people/${encodeURIComponent(sourceId)}/merge`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ targetId }),
+		})
+		if (!res.ok) {
+			const errBody = (await res.json().catch(() => ({}))) as {
+				message?: string
+				error?: string
+			}
+			throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+		}
+		const data = (await res.json()) as { person: PersonProfile; people: PersonProfile[] }
+		setState((prev) => reduceLiveWsEvent(prev, { type: 'people_updated', people: data.people }))
+		return data.person
+	}, [])
+
+	const linkPersonToMeeting = useCallback(async (meetingId: string, personId: string) => {
+		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/attendees/link`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ personId }),
+		})
+		if (!res.ok) {
+			const errBody = (await res.json().catch(() => ({}))) as {
+				message?: string
+				error?: string
+			}
+			throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+		}
+		const data = (await res.json()) as { meeting: MeetingDetail }
+		setState((prev) => hydrateMeetingDetail(prev, data.meeting))
+		return data.meeting
+	}, [])
+
 	const updateMeetingTranslation = useCallback(
 		async (meetingId: string, patch: Partial<TranslationSettings>) => {
 			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/translation`, {
@@ -1237,6 +1351,7 @@ export function useMeetingSessionViewModel() {
 				currentSpeaker?: string
 				targetSpeaker: string
 				applyToRecentRun?: boolean
+				personId?: string
 			},
 		) => {
 			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/speaker-override`, {
@@ -1934,6 +2049,11 @@ export function useMeetingSessionViewModel() {
 		createSeries,
 		updateSeries,
 		deleteSeries,
+		upsertPerson,
+		updatePerson,
+		deletePerson,
+		mergePeople,
+		linkPersonToMeeting,
 		updateMeetingTranslation,
 		updateMeetingLiveTranslate,
 		flushMeetingLiveTranslate,

@@ -3208,3 +3208,129 @@ body::before {
 		grid-template-columns: minmax(0, 1.15fr) minmax(360px, 0.85fr);
 	}
 }
+
+/* Candy Avatar Palette — deterministic matte pastel colors (Light & Dark) */
+[data-candy-tone="berry"] {
+	--candy-bg: oklch(0.92 0.08 350);
+	--candy-ink: oklch(0.4 0.17 350);
+	--candy-ring: oklch(0.84 0.1 350);
+}
+[data-candy-tone="peach"] {
+	--candy-bg: oklch(0.92 0.085 52);
+	--candy-ink: oklch(0.43 0.15 44);
+	--candy-ring: oklch(0.84 0.1 48);
+}
+[data-candy-tone="honey"] {
+	--candy-bg: oklch(0.94 0.095 92);
+	--candy-ink: oklch(0.42 0.13 78);
+	--candy-ring: oklch(0.86 0.1 88);
+}
+[data-candy-tone="mint"] {
+	--candy-bg: oklch(0.92 0.075 166);
+	--candy-ink: oklch(0.38 0.12 168);
+	--candy-ring: oklch(0.83 0.09 166);
+}
+[data-candy-tone="sky"] {
+	--candy-bg: oklch(0.92 0.075 215);
+	--candy-ink: oklch(0.39 0.13 222);
+	--candy-ring: oklch(0.83 0.09 218);
+}
+[data-candy-tone="cobalt"] {
+	--candy-bg: oklch(0.91 0.078 252);
+	--candy-ink: oklch(0.41 0.16 258);
+	--candy-ring: oklch(0.82 0.095 255);
+}
+[data-candy-tone="lavender"] {
+	--candy-bg: oklch(0.91 0.082 290);
+	--candy-ink: oklch(0.41 0.16 290);
+	--candy-ring: oklch(0.83 0.1 290);
+}
+[data-candy-tone="orchid"] {
+	--candy-bg: oklch(0.91 0.085 322);
+	--candy-ink: oklch(0.42 0.17 322);
+	--candy-ring: oklch(0.83 0.1 322);
+}
+[data-candy-tone="lime"] {
+	--candy-bg: oklch(0.93 0.09 132);
+	--candy-ink: oklch(0.39 0.13 136);
+	--candy-ring: oklch(0.84 0.1 134);
+}
+[data-candy-tone="coral"] {
+	--candy-bg: oklch(0.92 0.085 22);
+	--candy-ink: oklch(0.44 0.17 20);
+	--candy-ring: oklch(0.84 0.1 22);
+}
+
+.dark [data-candy-tone="berry"] {
+	--candy-bg: oklch(0.36 0.11 350);
+	--candy-ink: oklch(0.93 0.075 350);
+	--candy-ring: oklch(0.5 0.13 350);
+}
+.dark [data-candy-tone="peach"] {
+	--candy-bg: oklch(0.37 0.1 48);
+	--candy-ink: oklch(0.93 0.075 55);
+	--candy-ring: oklch(0.51 0.12 48);
+}
+.dark [data-candy-tone="honey"] {
+	--candy-bg: oklch(0.38 0.095 86);
+	--candy-ink: oklch(0.94 0.08 92);
+	--candy-ring: oklch(0.52 0.11 86);
+}
+.dark [data-candy-tone="mint"] {
+	--candy-bg: oklch(0.35 0.09 168);
+	--candy-ink: oklch(0.92 0.07 166);
+	--candy-ring: oklch(0.49 0.11 168);
+}
+.dark [data-candy-tone="sky"] {
+	--candy-bg: oklch(0.35 0.095 220);
+	--candy-ink: oklch(0.92 0.07 215);
+	--candy-ring: oklch(0.49 0.11 220);
+}
+.dark [data-candy-tone="cobalt"] {
+	--candy-bg: oklch(0.35 0.105 256);
+	--candy-ink: oklch(0.92 0.07 252);
+	--candy-ring: oklch(0.5 0.12 256);
+}
+.dark [data-candy-tone="lavender"] {
+	--candy-bg: oklch(0.36 0.11 290);
+	--candy-ink: oklch(0.93 0.075 290);
+	--candy-ring: oklch(0.51 0.13 290);
+}
+.dark [data-candy-tone="orchid"] {
+	--candy-bg: oklch(0.36 0.11 322);
+	--candy-ink: oklch(0.93 0.075 322);
+	--candy-ring: oklch(0.51 0.13 322);
+}
+.dark [data-candy-tone="lime"] {
+	--candy-bg: oklch(0.35 0.095 136);
+	--candy-ink: oklch(0.93 0.075 132);
+	--candy-ring: oklch(0.49 0.11 136);
+}
+.dark [data-candy-tone="coral"] {
+	--candy-bg: oklch(0.36 0.11 22);
+	--candy-ink: oklch(0.93 0.075 24);
+	--candy-ring: oklch(0.51 0.13 22);
+}
+
+.roso-candy-fallback {
+	background-color: var(--candy-bg);
+	color: var(--candy-ink);
+	box-shadow: inset 0 0 0 1px var(--candy-ring);
+	font-weight: 600;
+	letter-spacing: -0.01em;
+}
+
+.roso-candy-swatch {
+	background-color: var(--candy-bg);
+	color: var(--candy-ink);
+	border: 1.5px solid var(--candy-ring);
+}
+
+.roso-speaker-with-avatar {
+	padding-left: 0.1875rem;
+	gap: 0.375rem;
+}
+
+.roso-speaker-with-avatar::before {
+	display: none;
+}

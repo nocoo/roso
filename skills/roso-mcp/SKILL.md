@@ -29,19 +29,29 @@ On `initialize`, Rosō returns concise protocol `instructions` directly in the h
 
 Implemented in [apps/web/src/mcp/httpTransport.ts](../../apps/web/src/mcp/httpTransport.ts), [apps/web/src/mcp/daemonClient.ts](../../apps/web/src/mcp/daemonClient.ts), and [apps/web/src/mcp/server.ts](../../apps/web/src/mcp/server.ts):
 
-- **Strict loopback transport**: `POST /mcp` validates both `Host` and `Origin` headers to loopback hosts only (`127.0.0.1`, `localhost`, `[::1]`) to block DNS rebinding and cross-site browser requests; payloads are capped at `1 MiB`; internal loopback calls disable HTTP `3xx` redirects (`redirect: 'manual'`).
-- **Strict route allowlist**: Proxies only `/api/meetings*`, `/api/series*`, `/api/actions*`, `/api/search`, and `/api/glossary*`. Never exposes `/api/settings*`, `/api/sync*`, `/api/providers*`, live recording controls, or `~/.roso/app.sqlite` secrets.
+- **Strict loopback transport**: `POST /mcp` validates both `Host` and `Origin` headers to loopback hosts only (`127.0.0.1`, `localhost`, `[::1]`) to block DNS rebinding and cross-site browser requests; payloads are capped at `4 MiB` (to accommodate base64 avatar injection); internal loopback calls disable HTTP `3xx` redirects (`redirect: 'manual'`).
+- **Strict route allowlist**: Proxies only `/api/meetings*`, `/api/series*`, `/api/people*`, `/api/actions*`, `/api/search`, and `/api/glossary*`. Never exposes `/api/settings*`, `/api/sync*`, `/api/providers*`, live recording controls, or `~/.roso/app.sqlite` secrets.
 - **No direct SQLite access**: External scripts must always go through `/mcp` or Daemon HTTP so single-writer queues, Markdown dual-writes, Trigram FTS5 indexes, and Cloud Sync dirty flags stay consistent.
 - **No secrets in `metadata`**: `metadata` is persisted in plain text in `meta.json` and Cloud Sync R2 bundles—never store tokens, signed URLs, or passwords there.
 
 ## Canonical Data Contracts
 
-### Structured Attendee Object (`attendees[]`)
+### Unified People Directory & Avatar Injection (`people` + `attendees[]`)
+
+Rosō maintains a unified **People Directory** (`people` table + `<Workspace>/.roso/avatars/`) so recurring colleagues share one profile, one avatar, and one hover identity card across Upcoming, Live, Review, and the `/people` directory page:
+
+- **Auto-deduplication & reuse**: Every attendee passed to `upsert_meeting` or `update_meeting` is automatically matched against the People Directory by `personId` → `email` (case-insensitive) → `name` / `aliases` (case-insensitive). Matching attendees automatically inherit existing directory `avatar`, `title`, `background`, and `email`, while newly supplied fields enrich the directory for future meetings.
+- **Avatar injection**: Inject avatars via `upsert_person`, `update_person`, or directly inside `attendees[]` using any of:
+  1. `avatar`: an `https://` / `http://` URL (`<= 2048` chars), OR a `data:image/(png|jpeg|webp|gif);base64,...` data URL (`<= 2 MiB` decoded), OR
+  2. `avatarBase64` + `avatarMimeType` (`image/png` | `image/jpeg` | `image/webp` | `image/gif`).
+  Base64/data-URL images are saved locally under `<Workspace>/.roso/avatars/<personId>.<ext>` and rewritten to a deterministic, content-hashed `/api/people/<personId>/avatar?v=<sha256_10>` path (keeping SQLite, `meta.json`, and repeated upserts 100% idempotent).
+- **Deterministic candy-colored fallback**: People without a photo avatar automatically receive a consistent candy-colored initials avatar hashed from their identity (`berry`, `peach`, `honey`, `mint`, `sky`, `cobalt`, `lavender`, `orchid`, `lime`, `coral`; optionally overridable via `color`).
 
 Always pass structured fields instead of cramming metadata into a single string. **Do not pass the removed legacy `role` field**—it is ignored; split job title into `title` and org/bio/meeting context into `background`:
 
 ```json
 {
+	"personId": "per-optional-existing-id",
 	"name": "Scott Wei",
 	"avatar": "https://example.com/avatars/scott.png",
 	"title": "Principal Group Engineering Manager",
@@ -50,11 +60,13 @@ Always pass structured fields instead of cramming metadata into a single string.
 }
 ```
 
+- `personId` (optional) — existing directory ID from `list_people` / `upsert_person` (auto-resolved by email or name/alias when omitted).
 - `name` (required, `1..120` chars) — display name; auto-seeded into live STT hotwords on recording start.
-- `avatar` (optional, `<= 2048` chars) — `https://`, `http://`, or compact `data:image/` URL; omit when unavailable (UI renders an initials badge).
+- `avatar` (optional) — `https://` / `http://` URL, `data:image/*` base64 (auto-stored locally), or existing `/api/people/<id>/avatar?...` path; omit when unavailable (UI renders a candy-colored initials avatar).
+- `avatarBase64` + `avatarMimeType` (optional) — raw base64 image bytes (`<= 2 MiB`) stored locally on disk and reused across all meetings.
 - `title` (optional, `<= 256` chars) — concise job title or meeting role shown next to `name` (e.g. `"Speaker · Product Manager"`, `"VP, Teams & ODSP"`).
 - `background` (optional, `<= 1000` chars) — team, reporting line, bio, or meeting-specific context shown on its own line.
-- `email` (optional, `<= 256` chars) — work or personal email address.
+- `email` (optional, `<= 256` chars) — work or personal email address (primary deduplication key across meetings).
 
 ### Attendance Intent (`attendance`)
 
@@ -80,10 +92,14 @@ Valid series colors (rendered per-series on the Day/Week Calendar view): `violet
 - **`scene` enum** (pick the closest fit instead of defaulting every event to `技术评审`): `技术评审`, `1v1`, `周会`, `客户交流`, `医疗问诊`, `家庭讨论`, `讲座`, `学习课程`.
 - **`mode` enum**: `dual` (default, mic + speaker), `mic`, `remote` (recommended for listen-only talks/webinars).
 
-## 15 MCP Tools
+## 19 MCP Tools
 
 | Phase | Tool | Key Arguments | Idempotency & Guardrails |
 | --- | --- | --- | --- |
+| People | `list_people` | `query?` | Lists or searches the unified People Directory (`id`, `name`, `aliases`, `avatar`, `title`, `background`, `email`, `color`, `meetingCount`). |
+| People | `upsert_person` | `name`, `personId?`, `aliases?`, `avatar?`, `avatarBase64?`, `avatarMimeType?`, `title?`, `background?`, `email?`, `color?` | Idempotent on `personId` → `email` → `name`/`alias`; stores base64/data-URL avatars locally under `<Workspace>/.roso/avatars/` and propagates updates to linked meetings. |
+| People | `update_person` | `personId`, `name?`, `aliases?`, `avatar?` (`null` clears), `avatarBase64?`, `avatarMimeType?`, `title?`, `background?`, `email?`, `color?` (`null` resets auto hash) | Updates an existing directory person (`404` if missing) and propagates changes across linked meetings. |
+| People | `delete_person` | `personId` | Removes a person from the directory and deletes any local avatar file; linked meetings retain attendee names with `personId` cleared. |
 | Series | `list_series` | *(none)* | Lists all meeting series with `id`, `name`, `color`, `description`, `createdAt`, `updatedAt`. |
 | Series | `create_series` | `name`, `color?`, `description?` | Idempotent on case-insensitive `name`; auto-picks a distinct color when `color` is omitted. |
 | Series | `update_series` | `seriesId`, `name?`, `color?`, `description?` | Updates an existing series (`404` if missing, `409` on case-insensitive name collision). |
@@ -115,18 +131,19 @@ All resources return `text/markdown` capped at `256 KiB` UTF-8:
 
 ### Pre-Meeting Sync (Calendar & Prep Bots)
 
-1. Call `list_series` first to inspect existing series (`id`, `name`, `color`, `description`). Reuse matching series; call `create_series` / `update_series` to create or enrich recurring/topic series with distinct colors and descriptions.
-2. Call `upsert_meeting` per calendar occurrence with:
+1. Call `list_people` (and optionally `upsert_person`) to check existing people and upload any newly fetched avatars (`avatar` URL or `avatarBase64` + `avatarMimeType`) once into the unified directory.
+2. Call `list_series` first to inspect existing series (`id`, `name`, `color`, `description`). Reuse matching series; call `create_series` / `update_series` to create or enrich recurring/topic series with distinct colors and descriptions.
+3. Call `upsert_meeting` per calendar occurrence with:
    - a deterministic `externalKey` (e.g. `teams-cal:v1:<hash>` or `cal:<seriesUid>:<occurrenceIso>`),
    - UTC ISO-8601 `scheduledStartAt` / `scheduledEndAt` (single-day or multi-day supported),
    - `scene` (one of the 8 enum values) and optional `mode`,
    - `attendance` mapped from the calendar RSVP (`attending` | `tentative` | `declined`),
    - `seriesId` (preferred after `list_series` / `create_series`) or `seriesName`,
-   - structured `attendees[]` (`name`, `avatar?`, `title?`, `background?`, `email?` — never legacy `role`),
+   - structured `attendees[]` (`personId?`, `name`, `avatar?`, `avatarBase64?`, `avatarMimeType?`, `title?`, `background?`, `email?` — never legacy `role`; auto-matched to the People Directory),
    - concise `description`, `agenda`, and non-secret `metadata`.
-3. Call `append_meeting_context` with a stable `sectionId` (e.g. `prep-brief`) and `mode: "upsert_section"` so re-runs overwrite cleanly without duplicating blocks.
-4. Call `update_meeting` whenever an existing meeting needs targeted edits (reschedule times, change `attendance`, assign/clear `seriesId`, fix `scene`, or refresh `attendees`).
-5. Optionally call `update_glossary` (`action: "add"`) to seed domain acronyms before recording.
+4. Call `append_meeting_context` with a stable `sectionId` (e.g. `prep-brief`) and `mode: "upsert_section"` so re-runs overwrite cleanly without duplicating blocks.
+5. Call `update_meeting` whenever an existing meeting needs targeted edits (reschedule times, change `attendance`, assign/clear `seriesId`, fix `scene`, or refresh `attendees`).
+6. Optionally call `update_glossary` (`action: "add"`) to seed domain acronyms before recording.
 
 Example `upsert_meeting` tool arguments:
 

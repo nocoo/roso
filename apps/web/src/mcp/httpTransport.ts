@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { JsonRpcRequest, JsonRpcResponse, RosoMcpServer } from './server.ts'
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
-export const MAX_MCP_HTTP_BODY_BYTES = 1_048_576
+export const MAX_MCP_HTTP_BODY_BYTES = 4 * 1024 * 1024
 
 export function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
 	if (!hostHeader) return false

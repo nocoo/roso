@@ -1761,7 +1761,7 @@ export function SettingsView({
 												</Badge>
 												<Badge tone="info">
 													<Plug className="size-basalt-icon-sm shrink-0" />
-													{t('15 个工具', '15 Tools')}
+													{t('19 个工具', '19 Tools')}
 												</Badge>
 												<Badge tone="neutral">{t('6 个只读资源', '6 Read-Only Resources')}</Badge>
 												<Badge tone="neutral">Streamable HTTP</Badge>

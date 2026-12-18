@@ -18,6 +18,8 @@ import {
 	type AudioIntelHealth,
 	type AudioIntelSettings,
 	type AudioTrack,
+	CANDY_AVATAR_TONES,
+	type CandyAvatarTone,
 	type LiveWsEvent,
 	MEETING_ATTENDANCES,
 	MEETING_SCENES,
@@ -63,11 +65,64 @@ import { WorkspaceVault } from './vault.ts'
 const BUILTIN_PLUGINS_DIR = fileURLToPath(new URL('../../plugins', import.meta.url))
 
 const AttendeeSchema = z.object({
+	personId: z.string().max(120).optional(),
 	name: z.string().trim().min(1).max(120),
-	avatar: z.string().max(2048).optional(),
+	avatar: z.string().max(3_000_000).optional(),
+	avatarBase64: z.string().max(3_000_000).optional(),
+	avatarMimeType: z.string().max(64).optional(),
 	title: z.string().max(256).optional(),
 	background: z.string().max(1000).optional(),
 	email: z.string().max(256).optional(),
+})
+
+const CandyToneSchema = z.enum(
+	CANDY_AVATAR_TONES as unknown as [CandyAvatarTone, ...CandyAvatarTone[]],
+)
+
+const UpsertPersonSchema = z.object({
+	personId: z.string().max(120).optional(),
+	name: z.string().trim().min(1).max(120),
+	aliases: z.array(z.string().max(120)).max(20).optional(),
+	avatar: z.string().max(3_000_000).nullable().optional(),
+	avatarBase64: z.string().max(3_000_000).optional(),
+	avatarMimeType: z.string().max(64).optional(),
+	title: z.string().max(256).optional(),
+	background: z.string().max(1000).optional(),
+	email: z.string().max(256).optional(),
+	color: CandyToneSchema.nullable().optional(),
+})
+
+const UpdatePersonSchema = z
+	.object({
+		name: z.string().trim().min(1).max(120).optional(),
+		aliases: z.array(z.string().max(120)).max(20).optional(),
+		avatar: z.string().max(3_000_000).nullable().optional(),
+		avatarBase64: z.string().max(3_000_000).optional(),
+		avatarMimeType: z.string().max(64).optional(),
+		title: z.string().max(256).optional(),
+		background: z.string().max(1000).optional(),
+		email: z.string().max(256).optional(),
+		color: CandyToneSchema.nullable().optional(),
+	})
+	.refine(
+		(v) =>
+			v.name !== undefined ||
+			v.aliases !== undefined ||
+			v.avatar !== undefined ||
+			v.avatarBase64 !== undefined ||
+			v.title !== undefined ||
+			v.background !== undefined ||
+			v.email !== undefined ||
+			v.color !== undefined,
+		{ message: 'At least one field is required to update a person' },
+	)
+
+const MergePersonSchema = z.object({
+	targetId: z.string().trim().min(1).max(120),
+})
+
+const LinkMeetingPersonSchema = z.object({
+	personId: z.string().trim().min(1).max(120),
 })
 
 const AttendanceSchema = z.enum(
@@ -220,6 +275,7 @@ const SpeakerOverrideSchema = z.object({
 	currentSpeaker: z.string().trim().max(120).optional(),
 	targetSpeaker: z.string().trim().min(1).max(120),
 	applyToRecentRun: z.boolean().optional(),
+	personId: z.string().trim().max(120).optional(),
 })
 
 const PluginRunInputSchema = z.object({
@@ -1190,6 +1246,105 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				return
 			}
 
+			if (method === 'GET' && path === '/api/people') {
+				const q = url.searchParams.get('q') ?? undefined
+				const people = vault.listPeople(q)
+				sendJson(res, 200, { people, total: people.length })
+				return
+			}
+
+			if (method === 'POST' && path === '/api/people') {
+				const parsed = UpsertPersonSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_PERSON', issues: parsed.error.issues })
+					return
+				}
+				const result = vault.upsertPerson(parsed.data)
+				const people = vault.listPeople()
+				broadcast({ type: 'people_updated', people })
+				sendJson(res, result.created ? 201 : 200, {
+					...result,
+					people,
+				})
+				return
+			}
+
+			const personAvatarMatch = path.match(/^\/api\/people\/([^/]+)\/avatar$/)
+			if (method === 'GET' && personAvatarMatch?.[1]) {
+				const personId = decodeURIComponent(personAvatarMatch[1])
+				const file = vault.getPersonAvatarFile(personId)
+				if (!file) {
+					sendJson(res, 404, { error: 'AVATAR_NOT_FOUND' })
+					return
+				}
+				res.writeHead(200, {
+					'Content-Type': file.mimeType,
+					'Content-Length': file.buffer.byteLength,
+					'Cache-Control': 'public, max-age=31536000, immutable',
+					'X-Content-Type-Options': 'nosniff',
+				})
+				res.end(file.buffer)
+				return
+			}
+
+			const personMergeMatch = path.match(/^\/api\/people\/([^/]+)\/merge$/)
+			if (method === 'POST' && personMergeMatch?.[1]) {
+				const sourceId = decodeURIComponent(personMergeMatch[1])
+				const parsed = MergePersonSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_MERGE', issues: parsed.error.issues })
+					return
+				}
+				const person = vault.mergePeople(sourceId, parsed.data.targetId)
+				const people = vault.listPeople()
+				broadcast({ type: 'people_updated', people })
+				sendJson(res, 200, { person, people })
+				return
+			}
+
+			const personItemMatch = path.match(/^\/api\/people\/([^/]+)$/)
+			if (method === 'GET' && personItemMatch?.[1]) {
+				const personId = decodeURIComponent(personItemMatch[1])
+				const person = vault.getPerson(personId)
+				if (!person) {
+					sendJson(res, 404, { error: 'PERSON_NOT_FOUND' })
+					return
+				}
+				sendJson(res, 200, { person })
+				return
+			}
+
+			if (method === 'PATCH' && personItemMatch?.[1]) {
+				const personId = decodeURIComponent(personItemMatch[1])
+				const parsed = UpdatePersonSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_PERSON_UPDATE', issues: parsed.error.issues })
+					return
+				}
+				const person = vault.updatePerson(personId, parsed.data)
+				if (!person) {
+					sendJson(res, 404, { error: 'PERSON_NOT_FOUND' })
+					return
+				}
+				const people = vault.listPeople()
+				broadcast({ type: 'people_updated', people })
+				sendJson(res, 200, { person, people })
+				return
+			}
+
+			if (method === 'DELETE' && personItemMatch?.[1]) {
+				const personId = decodeURIComponent(personItemMatch[1])
+				const deleted = vault.deletePerson(personId)
+				if (!deleted) {
+					sendJson(res, 404, { error: 'PERSON_NOT_FOUND' })
+					return
+				}
+				const people = vault.listPeople()
+				broadcast({ type: 'people_updated', people })
+				sendJson(res, 200, { ok: true, people })
+				return
+			}
+
 			if (method === 'GET' && path === '/api/vault/metrics') {
 				sendJson(res, 200, { metrics: vault.vaultMetrics() })
 				return
@@ -1299,6 +1454,9 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				if (result.created || result.changed) {
 					broadcast({ type: 'meeting_status', meeting: enriched })
 				}
+				if (parsed.data.attendees !== undefined) {
+					broadcast({ type: 'people_updated', people: vault.listPeople() })
+				}
 				sendJson(res, result.created ? 201 : 200, {
 					...result,
 					meeting: enriched,
@@ -1351,6 +1509,9 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					...summary
 				} = meeting
 				broadcast({ type: 'meeting_status', meeting: summary })
+				if (parsed.data.attendees !== undefined && parsed.data.attendees.length > 0) {
+					broadcast({ type: 'people_updated', people: vault.listPeople() })
+				}
 				sendJson(res, 201, { meeting })
 				return
 			}
@@ -1460,6 +1621,9 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 						type: 'meeting_status',
 						meeting: lifecycle ? { ...summary, lifecycle } : summary,
 					})
+				}
+				if (parsed.data.attendees !== undefined) {
+					broadcast({ type: 'people_updated', people: vault.listPeople() })
 				}
 				sendJson(res, 200, {
 					changed: result.changed,
@@ -1595,6 +1759,36 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				return
 			}
 
+			const linkAttendeeMatch = path.match(/^\/api\/meetings\/([^/]+)\/attendees\/link$/)
+			if (method === 'POST' && linkAttendeeMatch?.[1]) {
+				const id = decodeURIComponent(linkAttendeeMatch[1])
+				const parsed = LinkMeetingPersonSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, { error: 'INVALID_LINK_PERSON', issues: parsed.error.issues })
+					return
+				}
+				const detail = vault.linkPersonToMeeting(id, parsed.data.personId)
+				if (!detail) {
+					sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
+					return
+				}
+				const summary = vault.getMeetingSummary(detail.id)
+				if (summary) {
+					const lifecycle = orchestrator.getMeetingLifecycle(detail.id, {
+						summary,
+						notes: detail.notes,
+						rosoProgress: detail.rosoProgress,
+					})
+					broadcast({
+						type: 'meeting_status',
+						meeting: lifecycle ? { ...summary, lifecycle } : summary,
+					})
+				}
+				broadcast({ type: 'people_updated', people: vault.listPeople() })
+				sendJson(res, 200, { meeting: detail })
+				return
+			}
+
 			const speakerOverrideMatch = path.match(/^\/api\/meetings\/([^/]+)\/speaker-override$/)
 			if (method === 'POST' && speakerOverrideMatch?.[1]) {
 				const id = decodeURIComponent(speakerOverrideMatch[1])
@@ -1607,6 +1801,24 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					return
 				}
 				const result = orchestrator.overrideLiveSpeaker(id, parsed.data)
+				if (parsed.data.personId) {
+					const linked = vault.linkPersonToMeeting(id, parsed.data.personId)
+					if (linked) {
+						const summary = vault.getMeetingSummary(linked.id)
+						if (summary) {
+							const lifecycle = orchestrator.getMeetingLifecycle(linked.id, {
+								summary,
+								notes: linked.notes,
+								rosoProgress: linked.rosoProgress,
+							})
+							broadcast({
+								type: 'meeting_status',
+								meeting: lifecycle ? { ...summary, lifecycle } : summary,
+							})
+						}
+						broadcast({ type: 'people_updated', people: vault.listPeople() })
+					}
+				}
 				sendJson(res, 200, result)
 				return
 			}

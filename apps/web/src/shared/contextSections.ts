@@ -1,4 +1,6 @@
 import {
+	CANDY_AVATAR_TONES,
+	type CandyAvatarTone,
 	type ExternalContextSection,
 	MEETING_ATTENDANCES,
 	type MeetingAttendance,
@@ -13,6 +15,8 @@ export const MAX_CONTEXT_TOTAL_BYTES = 131_072
 export const MAX_ATTENDEES = 200
 export const MAX_GLOSSARY_ADD_BATCH = 100
 export const MAX_MCP_RESOURCE_BYTES = 262_144
+export const MAX_AVATAR_IMAGE_BYTES = 2 * 1024 * 1024
+export const MAX_PERSON_ALIASES = 20
 export const SECTION_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
 
 const RESERVED_MARKER_RE = /(?:<!--\s*\/?\s*roso:(?:section|external-sections)\b|-->)/
@@ -148,14 +152,146 @@ export function pickNextSeriesColor(existingColors: readonly string[]): TagColor
 	return best
 }
 
-function isSafeAvatarUrl(raw: string): boolean {
-	if (raw.startsWith('data:image/')) return true
+const LOCAL_PERSON_AVATAR_RE = /^\/api\/people\/[a-zA-Z0-9_-]+\/avatar(?:\?[a-zA-Z0-9_=&.-]+)?$/
+const DATA_IMAGE_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i
+
+export const ALLOWED_AVATAR_MIMES = new Map<string, string>([
+	['image/png', 'png'],
+	['image/jpeg', 'jpg'],
+	['image/jpg', 'jpg'],
+	['image/webp', 'webp'],
+	['image/gif', 'gif'],
+])
+
+export function parseAvatarImagePayload(input: {
+	dataUrl?: string
+	base64?: string
+	mimeType?: string
+}): { buffer: Buffer; mimeType: string; ext: string } {
+	let rawMime = ''
+	let rawB64 = ''
+	if (input.dataUrl !== undefined) {
+		const m = input.dataUrl.trim().match(DATA_IMAGE_RE)
+		if (!m?.[1] || !m[2]) {
+			throw new OpenPlatformValidationError(
+				'INVALID_AVATAR',
+				'avatar data URL must be a valid base64 png, jpeg, webp, or gif image',
+			)
+		}
+		rawMime = m[1].toLowerCase()
+		rawB64 = m[2].replace(/\s+/g, '')
+	} else {
+		rawMime = (input.mimeType ?? 'image/png').trim().toLowerCase()
+		rawB64 = (input.base64 ?? '').trim().replace(/\s+/g, '')
+	}
+
+	const ext = ALLOWED_AVATAR_MIMES.get(rawMime)
+	if (!ext) {
+		throw new OpenPlatformValidationError(
+			'INVALID_AVATAR',
+			`Unsupported avatar mimeType '${rawMime}'; allowed: image/png, image/jpeg, image/webp, image/gif`,
+		)
+	}
+	const canonicalMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime
+	if (!rawB64 || !/^[A-Za-z0-9+/]*={0,2}$/.test(rawB64) || rawB64.length % 4 === 1) {
+		throw new OpenPlatformValidationError('INVALID_AVATAR', 'avatarBase64 is not valid base64')
+	}
+	const buffer = Buffer.from(rawB64, 'base64')
+	if (buffer.byteLength === 0) {
+		throw new OpenPlatformValidationError('INVALID_AVATAR', 'avatar image payload cannot be empty')
+	}
+	if (buffer.byteLength > MAX_AVATAR_IMAGE_BYTES) {
+		throw new OpenPlatformPayloadTooLargeError(
+			'AVATAR_TOO_LARGE',
+			`avatar image cannot exceed ${MAX_AVATAR_IMAGE_BYTES} bytes`,
+		)
+	}
+	return { buffer, mimeType: canonicalMime, ext }
+}
+
+export function isDataImageUrl(raw: string): boolean {
+	return raw.trim().toLowerCase().startsWith('data:image/')
+}
+
+export function isSafeAvatarUrl(raw: string): boolean {
+	const trimmed = raw.trim()
+	if (!trimmed) return false
+	if (LOCAL_PERSON_AVATAR_RE.test(trimmed)) return true
+	if (isDataImageUrl(trimmed)) {
+		return DATA_IMAGE_RE.test(trimmed)
+	}
+	if (trimmed.length > 2048) return false
 	try {
-		const parsed = new URL(raw)
+		const parsed = new URL(trimmed)
 		return parsed.protocol === 'https:' || parsed.protocol === 'http:'
 	} catch {
 		return false
 	}
+}
+
+export function normalizeAvatarField(raw: unknown, fieldName = 'avatar'): string | undefined {
+	if (raw === undefined || raw === null) return undefined
+	if (typeof raw !== 'string') {
+		throw new OpenPlatformValidationError('INVALID_AVATAR', `${fieldName} must be a string`)
+	}
+	const clean = raw.trim()
+	if (!clean) return undefined
+	if (isDataImageUrl(clean)) {
+		// Validate base64 and size budget (<= 2 MiB decoded)
+		parseAvatarImagePayload({ dataUrl: clean })
+		return clean
+	}
+	if (clean.length > 2048 || !isSafeAvatarUrl(clean)) {
+		throw new OpenPlatformValidationError(
+			'INVALID_AVATAR',
+			`${fieldName} must be an http(s) URL (<= 2048 chars), data:image/* base64, or /api/people/<id>/avatar`,
+		)
+	}
+	return clean
+}
+
+export function normalizeCandyTone(raw: unknown): CandyAvatarTone {
+	if (typeof raw !== 'string') {
+		throw new OpenPlatformValidationError('INVALID_PERSON_COLOR', 'person color must be a string')
+	}
+	const clean = raw.trim() as CandyAvatarTone
+	if (!(CANDY_AVATAR_TONES as readonly string[]).includes(clean)) {
+		throw new OpenPlatformValidationError(
+			'INVALID_PERSON_COLOR',
+			`Invalid person color '${raw}'; expected one of ${CANDY_AVATAR_TONES.join(', ')}`,
+		)
+	}
+	return clean
+}
+
+export function normalizePersonAliases(raw: unknown, excludeName?: string): string[] {
+	if (!Array.isArray(raw)) {
+		throw new OpenPlatformValidationError('INVALID_ALIASES', 'aliases must be an array of strings')
+	}
+	if (raw.length > MAX_PERSON_ALIASES) {
+		throw new OpenPlatformValidationError(
+			'INVALID_ALIASES',
+			`aliases cannot exceed ${MAX_PERSON_ALIASES} entries`,
+		)
+	}
+	const seen = new Set<string>()
+	const primaryLower = excludeName?.trim().toLowerCase() ?? ''
+	const out: string[] = []
+	for (const entry of raw) {
+		if (typeof entry !== 'string') {
+			throw new OpenPlatformValidationError('INVALID_ALIASES', 'each alias must be a string')
+		}
+		const clean = entry.trim()
+		if (!clean) continue
+		if (clean.length > 120) {
+			throw new OpenPlatformValidationError('INVALID_ALIASES', 'each alias must be <= 120 chars')
+		}
+		const lower = clean.toLowerCase()
+		if (lower === primaryLower || seen.has(lower)) continue
+		seen.add(lower)
+		out.push(clean)
+	}
+	return out
 }
 
 export function normalizeAttendees(raw: unknown): MeetingAttendee[] {
@@ -182,22 +318,26 @@ export function normalizeAttendees(raw: unknown): MeetingAttendee[] {
 			)
 		}
 		const attendee: MeetingAttendee = { name }
-		if (rec.avatar !== undefined) {
-			if (typeof rec.avatar !== 'string' || rec.avatar.trim().length > 2048) {
+		if (rec.personId !== undefined && rec.personId !== null) {
+			if (typeof rec.personId !== 'string' || rec.personId.trim().length > 120) {
 				throw new OpenPlatformValidationError(
 					'INVALID_ATTENDEES',
-					'attendee.avatar must be a string <= 2048 characters',
+					'attendee.personId must be a string <= 120 characters',
 				)
 			}
-			const cleanAvatar = rec.avatar.trim()
-			if (cleanAvatar) {
-				if (!isSafeAvatarUrl(cleanAvatar)) {
-					throw new OpenPlatformValidationError(
-						'INVALID_ATTENDEES',
-						'attendee.avatar must be an http(s) or data:image URL',
-					)
-				}
-				attendee.avatar = cleanAvatar
+			const cleanPersonId = rec.personId.trim()
+			if (cleanPersonId) attendee.personId = cleanPersonId
+		}
+		if (rec.avatar !== undefined) {
+			try {
+				const cleanAvatar = normalizeAvatarField(rec.avatar, 'attendee.avatar')
+				if (cleanAvatar) attendee.avatar = cleanAvatar
+			} catch (err) {
+				if (err instanceof OpenPlatformPayloadTooLargeError) throw err
+				throw new OpenPlatformValidationError(
+					'INVALID_ATTENDEES',
+					err instanceof Error ? err.message : 'invalid attendee.avatar',
+				)
 			}
 		}
 		if (rec.title !== undefined) {

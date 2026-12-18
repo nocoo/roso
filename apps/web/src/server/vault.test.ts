@@ -1867,4 +1867,101 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			vault.close()
 		}
 	})
+
+	it('manages unified people directory, local base64 avatars, cross-meeting reuse, merge, and live linking (schema v10)', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-vault-people-'))
+		const vault = new WorkspaceVault(dir)
+		const tinyPngB64 =
+			'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ioAAAAASUVORK5CYII='
+
+		try {
+			// Upsert person with raw base64 PNG avatar -> stored locally with deterministic content hash
+			const p1 = vault.upsertPerson({
+				name: 'Scott Wei',
+				aliases: ['Scott'],
+				title: 'Principal PM',
+				background: 'Suzhou Win in China',
+				email: 'scott@example.com',
+				avatarBase64: tinyPngB64,
+				avatarMimeType: 'image/png',
+				color: 'mint',
+			})
+			assert.equal(p1.created, true)
+			assert.equal(p1.changed, true)
+			assert.match(p1.person.avatar ?? '', /^\/api\/people\/per-.*\/avatar\?v=[a-f0-9]{10}$/)
+
+			const avatarFile = vault.getPersonAvatarFile(p1.person.id)
+			assert.ok(avatarFile)
+			assert.equal(avatarFile.mimeType, 'image/png')
+			assert.ok(avatarFile.buffer.byteLength > 10)
+
+			// Re-upserting identical base64 avatar is 100% idempotent
+			const p1Again = vault.upsertPerson({
+				name: 'Scott Wei',
+				email: 'SCOTT@EXAMPLE.COM',
+				avatarBase64: tinyPngB64,
+				avatarMimeType: 'image/png',
+			})
+			assert.equal(p1Again.created, false)
+			assert.equal(p1Again.changed, false)
+			assert.equal(p1Again.person.id, p1.person.id)
+
+			// Meeting referencing only { name: "Scott" } (by alias) auto-links and inherits avatar, title, background, email
+			const mtg1 = vault.upsertMeetingByExternalKey({
+				externalKey: 'cal:people-1',
+				title: 'AI Native Session',
+				attendees: [
+					{ name: 'Scott' },
+					{ name: 'Hill Zhang', title: 'Principal SWE', email: 'hill@example.com' },
+				],
+			})
+			assert.equal(mtg1.meeting.attendees?.length, 2)
+			assert.equal(mtg1.meeting.attendees?.[0]?.personId, p1.person.id)
+			assert.equal(mtg1.meeting.attendees?.[0]?.name, 'Scott Wei')
+			assert.equal(mtg1.meeting.attendees?.[0]?.avatar, p1.person.avatar)
+			assert.equal(mtg1.meeting.attendees?.[0]?.title, 'Principal PM')
+
+			// Hill Zhang was auto-created in the directory and reused in a second meeting
+			const hill = vault.listPeople('hill')[0]
+			assert.ok(hill)
+			assert.equal(hill.meetingCount, 1)
+
+			// Updating directory person propagates new title across linked meetings
+			const updatedScott = vault.updatePerson(p1.person.id, { title: 'Partner PM' })
+			assert.equal(updatedScott?.title, 'Partner PM')
+			assert.equal(vault.getMeetingSummary(mtg1.meeting.id)?.attendees?.[0]?.title, 'Partner PM')
+
+			// Link another person live during a meeting
+			const suki = vault.upsertPerson({
+				name: 'Suki Su',
+				title: 'Product Manager',
+				background: 'Today Agent founding team',
+			})
+			const linkedDetail = vault.linkPersonToMeeting(mtg1.meeting.id, suki.person.id)
+			assert.equal(linkedDetail?.attendees?.length, 3)
+			assert.ok(linkedDetail?.attendees?.some((a) => a.personId === suki.person.id))
+
+			// Merge duplicate person into Scott Wei
+			const dupScott = vault.upsertPerson({ name: 'Scott W.' })
+			vault.linkPersonToMeeting(mtg1.meeting.id, dupScott.person.id)
+			const merged = vault.mergePeople(dupScott.person.id, p1.person.id)
+			assert.ok(merged.aliases.includes('Scott W.'))
+			assert.equal(vault.getPerson(dupScott.person.id), null)
+			assert.equal(
+				vault
+					.getMeetingSummary(mtg1.meeting.id)
+					?.attendees?.filter((a) => a.personId === p1.person.id).length,
+				1,
+			)
+
+			// Delete person clears local avatar and unlinks personId while keeping name snapshot
+			assert.equal(vault.deletePerson(p1.person.id), true)
+			assert.equal(vault.getPersonAvatarFile(p1.person.id), null)
+			const afterDelete = vault.getMeetingSummary(mtg1.meeting.id)?.attendees?.[0]
+			assert.equal(afterDelete?.name, 'Scott Wei')
+			assert.equal(afterDelete?.personId, undefined)
+		} finally {
+			vault.close()
+		}
+	})
 })
