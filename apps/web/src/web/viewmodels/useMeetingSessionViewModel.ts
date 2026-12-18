@@ -1351,6 +1351,8 @@ export function useMeetingSessionViewModel() {
 				currentSpeaker?: string
 				targetSpeaker: string
 				applyToRecentRun?: boolean
+				scope?: 'recent_run' | 'all_matching' | 'single_turn' | 'future_only'
+				turnId?: string
 				personId?: string
 			},
 		) => {
@@ -1367,6 +1369,7 @@ export function useMeetingSessionViewModel() {
 				meeting: MeetingDetail
 				updatedCount: number
 				targetSpeaker: string
+				matchedPerson?: PersonProfile
 			}
 			setState((prev) => {
 				const hydrated = hydrateMeetingDetail(prev, data.meeting)

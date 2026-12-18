@@ -275,6 +275,8 @@ const SpeakerOverrideSchema = z.object({
 	currentSpeaker: z.string().trim().max(120).optional(),
 	targetSpeaker: z.string().trim().min(1).max(120),
 	applyToRecentRun: z.boolean().optional(),
+	scope: z.enum(['recent_run', 'all_matching', 'single_turn', 'future_only']).optional(),
+	turnId: z.string().trim().max(120).optional(),
 	personId: z.string().trim().max(120).optional(),
 })
 
@@ -1801,23 +1803,20 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					return
 				}
 				const result = orchestrator.overrideLiveSpeaker(id, parsed.data)
-				if (parsed.data.personId) {
-					const linked = vault.linkPersonToMeeting(id, parsed.data.personId)
-					if (linked) {
-						const summary = vault.getMeetingSummary(linked.id)
-						if (summary) {
-							const lifecycle = orchestrator.getMeetingLifecycle(linked.id, {
-								summary,
-								notes: linked.notes,
-								rosoProgress: linked.rosoProgress,
-							})
-							broadcast({
-								type: 'meeting_status',
-								meeting: lifecycle ? { ...summary, lifecycle } : summary,
-							})
-						}
-						broadcast({ type: 'people_updated', people: vault.listPeople() })
-					}
+				const summary = vault.getMeetingSummary(result.meeting.id)
+				if (summary) {
+					const lifecycle = orchestrator.getMeetingLifecycle(result.meeting.id, {
+						summary,
+						notes: result.meeting.notes,
+						rosoProgress: result.meeting.rosoProgress,
+					})
+					broadcast({
+						type: 'meeting_status',
+						meeting: lifecycle ? { ...summary, lifecycle } : summary,
+					})
+				}
+				if (result.matchedPerson) {
+					broadcast({ type: 'people_updated', people: vault.listPeople() })
 				}
 				sendJson(res, 200, result)
 				return

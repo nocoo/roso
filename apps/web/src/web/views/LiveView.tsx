@@ -1,7 +1,6 @@
 import {
 	Badge,
 	Button,
-	Checkbox,
 	Dialog,
 	DialogContent,
 	DialogDescription,
@@ -76,7 +75,6 @@ import {
 	type AiTelemetryEntry,
 	type AiTelemetryStatus,
 	type AudioIntelHealth,
-	type AudioTrack,
 	MEETING_SCENES,
 	type MeetingAttendee,
 	type MeetingDetail,
@@ -104,6 +102,10 @@ import {
 import { MarkdownContent } from '../components/MarkdownContent.tsx'
 import { PersonAvatar, PersonHoverCard } from '../components/PersonAvatar.tsx'
 import {
+	SpeakerAssignPopover,
+	type SpeakerAssignSubmitInput,
+} from '../components/SpeakerAssignPopover.tsx'
+import {
 	buildSpeakerOrderMap,
 	NoteComposer,
 	ParalinguisticBadge,
@@ -113,11 +115,7 @@ import {
 } from '../components/ui.tsx'
 import { WorkspaceDoc } from '../components/WorkspaceDoc.tsx'
 import { useI18n } from '../i18n.tsx'
-import {
-	buildSpeakerDisplayForPerson,
-	filterPeopleDirectory,
-	resolvePersonForSpeaker,
-} from '../viewmodels/peopleState.ts'
+import { filterPeopleDirectory, resolvePersonForSpeaker } from '../viewmodels/peopleState.ts'
 import {
 	type AppViewTab,
 	type AutoEndPromptState,
@@ -241,14 +239,8 @@ export function LiveView({
 	onKeepAlive?: (id: string) => Promise<void>
 	onOverrideSpeaker?: (
 		meetingId: string,
-		input: {
-			track: AudioTrack
-			currentSpeaker?: string
-			targetSpeaker: string
-			applyToRecentRun?: boolean
-			personId?: string
-		},
-	) => Promise<{ updatedCount: number; targetSpeaker: string }>
+		input: SpeakerAssignSubmitInput,
+	) => Promise<{ updatedCount: number; targetSpeaker: string; matchedPerson?: PersonProfile }>
 	onLinkPerson?: (meetingId: string, personId: string) => Promise<MeetingDetail>
 	onOpenPerson?: (personId: string) => void
 	onUpdateTranslation: (id: string, patch: Partial<TranslationSettings>) => Promise<void>
@@ -594,26 +586,30 @@ export function LiveView({
 		locale,
 	})
 
-	const handleOverrideSpeaker = async (input: {
-		track: AudioTrack
-		currentSpeaker?: string
-		targetSpeaker: string
-		applyToRecentRun?: boolean
-		personId?: string
-	}) => {
+	const handleOverrideSpeaker = async (input: SpeakerAssignSubmitInput) => {
 		if (!onOverrideSpeaker) return
 		try {
 			const res = await onOverrideSpeaker(meeting.id, input)
 			notify(
-				res.updatedCount > 0
-					? t(
-							`说话人已修正为 ${res.targetSpeaker}（同步更新最近 ${res.updatedCount} 条发言）`,
-							`Speaker updated to ${res.targetSpeaker} (${res.updatedCount} recent turns synced)`,
-						)
-					: t(
-							`后续说话人已切换为 ${res.targetSpeaker}`,
-							`Active speaker switched to ${res.targetSpeaker}`,
-						),
+				res.matchedPerson
+					? res.updatedCount > 0
+						? t(
+								`已关联到 ${res.matchedPerson.name}（更新 ${res.updatedCount} 条发言）`,
+								`Linked to ${res.matchedPerson.name} (${res.updatedCount} turns updated)`,
+							)
+						: t(
+								`已关联当前说话人为 ${res.matchedPerson.name}`,
+								`Active speaker linked to ${res.matchedPerson.name}`,
+							)
+					: res.updatedCount > 0
+						? t(
+								`说话人已修正为 ${res.targetSpeaker}（更新 ${res.updatedCount} 条发言）`,
+								`Speaker updated to ${res.targetSpeaker} (${res.updatedCount} turns updated)`,
+							)
+						: t(
+								`后续说话人已切换为 ${res.targetSpeaker}`,
+								`Active speaker switched to ${res.targetSpeaker}`,
+							),
 			)
 		} catch (err) {
 			toast.danger(
@@ -845,6 +841,7 @@ export function LiveView({
 								scrollRef={transcriptScrollRef}
 								onScroll={handleTranscriptScroll}
 								turns={meeting.turns}
+								entities={meeting.workspace.entities ?? []}
 								attendees={meeting.attendees ?? []}
 								people={people}
 								speakerOrderMap={speakerOrderMap}
@@ -1624,21 +1621,10 @@ function SpeakerOverridePill({
 	people: readonly PersonProfile[]
 	speakerOrderMap: ReadonlyMap<string, number>
 	lingering?: boolean
-	onOverrideSpeaker?: (input: {
-		track: AudioTrack
-		currentSpeaker?: string
-		targetSpeaker: string
-		applyToRecentRun?: boolean
-		personId?: string
-	}) => Promise<void>
+	onOverrideSpeaker?: (input: SpeakerAssignSubmitInput) => Promise<void>
 	onOpenPerson?: (personId: string) => void
 }) {
 	const { t } = useI18n()
-	const [open, setOpen] = useState(false)
-	const [customName, setCustomName] = useState('')
-	const [personQuery, setPersonQuery] = useState('')
-	const [applyToRecentRun, setApplyToRecentRun] = useState(true)
-	const [submitting, setSubmitting] = useState(false)
 	const tone = speakerTone(turn.track, turn.speaker, speakerOrderMap)
 
 	const candidates = useMemo(
@@ -1649,36 +1635,6 @@ function SpeakerOverridePill({
 		() => resolvePersonForSpeaker(turn.speaker, attendees, people),
 		[turn.speaker, attendees, people],
 	)
-	const directoryOptions = useMemo(() => {
-		const attendeeIds = new Set(attendees.map((a) => a.personId).filter(Boolean))
-		const list = filterPeopleDirectory(people, personQuery)
-		return list.sort((a, b) => {
-			const aIn = attendeeIds.has(a.id) ? 1 : 0
-			const bIn = attendeeIds.has(b.id) ? 1 : 0
-			if (aIn !== bIn) return bIn - aIn
-			return 0
-		})
-	}, [attendees, people, personQuery])
-
-	const applySpeaker = async (targetSpeaker: string, personId?: string) => {
-		const clean = targetSpeaker.trim()
-		if (!clean || !onOverrideSpeaker || submitting) return
-		setSubmitting(true)
-		try {
-			await onOverrideSpeaker({
-				track: turn.track,
-				currentSpeaker: turn.speaker,
-				targetSpeaker: clean,
-				applyToRecentRun,
-				...(personId ? { personId } : {}),
-			})
-			setCustomName('')
-			setPersonQuery('')
-			setOpen(false)
-		} finally {
-			setSubmitting(false)
-		}
-	}
 
 	if (!onOverrideSpeaker) {
 		const pill = (
@@ -1737,169 +1693,21 @@ function SpeakerOverridePill({
 	)
 
 	return (
-		<Popover open={open} onOpenChange={setOpen}>
-			{resolvedSpeaker && !open ? (
-				<PersonHoverCard person={resolvedSpeaker} onOpenPerson={onOpenPerson} side="bottom">
-					<PopoverTrigger asChild>{triggerButton}</PopoverTrigger>
-				</PersonHoverCard>
-			) : (
-				<PopoverTrigger asChild>{triggerButton}</PopoverTrigger>
-			)}
-			<PopoverContent side="bottom" align="start" sideOffset={8} className="w-[320px] p-0">
-				<div className="space-y-basalt-space-md p-basalt-space-lg">
-					<div className="flex items-center justify-between gap-basalt-space-sm">
-						<Text size="sm" className="font-semibold">
-							{t('纠正当前说话人', 'Correct Current Speaker')}
-						</Text>
-						<Badge tone="neutral">
-							{turn.track === 'mic' ? t('麦克风', 'Mic') : t('远端音轨', 'Remote')}
-						</Badge>
-					</div>
-
-					<div className="-mx-1 max-h-36 space-y-1 overflow-y-auto px-1 py-0.5">
-						{candidates.map((item) => {
-							const itemTone = speakerTone(item.track, item.label, speakerOrderMap)
-							const itemPerson = resolvePersonForSpeaker(item.label, attendees, people)
-							const isCurrent = item.label === turn.speaker
-							return (
-								<button
-									key={item.label}
-									type="button"
-									disabled={submitting}
-									className={`roso-speaker-option ${isCurrent ? 'is-current' : ''}`}
-									onClick={() => void applySpeaker(item.label, itemPerson?.personId)}
-								>
-									{itemPerson ? (
-										<PersonAvatar
-											name={itemPerson.name}
-											avatar={itemPerson.avatar}
-											personId={itemPerson.personId}
-											email={itemPerson.email}
-											color={itemPerson.color}
-											size="xs"
-										/>
-									) : (
-										<span className={`roso-speaker-swatch ${itemTone}`} aria-hidden="true" />
-									)}
-									<span className="min-w-0 flex-1 truncate text-left text-basalt-xs font-medium text-basalt-foreground">
-										{item.label}
-									</span>
-									{item.count > 0 ? (
-										<span className="shrink-0 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-											{item.count}
-										</span>
-									) : null}
-									{isCurrent ? (
-										<Check className="size-basalt-icon shrink-0 text-basalt-link" />
-									) : null}
-								</button>
-							)
-						})}
-					</div>
-
-					{people.length > 0 ? (
-						<>
-							<Separator />
-							<div className="space-y-1.5">
-								<div className="flex items-center justify-between gap-2">
-									<Text size="xs" bold tone="muted">
-										{t('关联参会人 / 人物目录', 'Link from People Directory')}
-									</Text>
-								</div>
-								{people.length > 5 ? (
-									<Input
-										size="sm"
-										aria-label={t('搜索人物', 'Search people')}
-										placeholder={t('搜索姓名或职位…', 'Filter by name or title…')}
-										value={personQuery}
-										onChange={(e) => setPersonQuery(e.target.value)}
-									/>
-								) : null}
-								<div className="-mx-1 max-h-40 space-y-1 overflow-y-auto px-1 py-0.5">
-									{directoryOptions.map((person) => {
-										const targetDisplay = buildSpeakerDisplayForPerson(turn.speaker, person.name)
-										const isBound = resolvedSpeaker?.personId === person.id
-										return (
-											<button
-												key={person.id}
-												type="button"
-												disabled={submitting}
-												data-testid="speaker-bind-person-option"
-												className={`roso-speaker-option ${isBound ? 'is-current' : ''}`}
-												onClick={() => void applySpeaker(targetDisplay, person.id)}
-											>
-												<PersonAvatar
-													name={person.name}
-													avatar={person.avatar}
-													personId={person.id}
-													email={person.email}
-													color={person.color}
-													size="xs"
-												/>
-												<div className="min-w-0 flex-1 text-left">
-													<div className="truncate text-basalt-xs font-medium text-basalt-foreground">
-														{person.name}
-													</div>
-													{person.title ? (
-														<div className="truncate text-[11px] text-basalt-muted-foreground">
-															{person.title}
-														</div>
-													) : null}
-												</div>
-												{isBound ? (
-													<Check className="size-basalt-icon-sm shrink-0 text-basalt-link" />
-												) : null}
-											</button>
-										)
-									})}
-								</div>
-							</div>
-						</>
-					) : null}
-
-					<Separator />
-
-					<div className="flex items-center gap-basalt-space-md">
-						<Input
-							size="sm"
-							aria-label={t('自定义说话人', 'Custom speaker')}
-							placeholder={t('输入正确姓名，回车应用…', 'Enter speaker name, press Enter…')}
-							value={customName}
-							disabled={submitting}
-							className="min-w-0 flex-1"
-							onChange={(e) => setCustomName(e.target.value)}
-							onKeyDown={(e) => {
-								if (e.key === 'Enter') {
-									e.preventDefault()
-									void applySpeaker(customName)
-								}
-							}}
-						/>
-						<Button
-							size="sm"
-							loading={submitting}
-							disabled={!customName.trim()}
-							className="shrink-0 whitespace-nowrap"
-							onClick={() => void applySpeaker(customName)}
-						>
-							{t('应用', 'Apply')}
-						</Button>
-					</div>
-
-					<div className="flex items-center gap-basalt-space-sm text-basalt-xs text-basalt-muted-foreground">
-						<Checkbox
-							id={`roso-recent-run-${turn.track}`}
-							aria-label={t('同时修正最近连续同标签发言', 'Also update recent consecutive turns')}
-							checked={applyToRecentRun}
-							onCheckedChange={(v) => setApplyToRecentRun(Boolean(v))}
-						/>
-						<label htmlFor={`roso-recent-run-${turn.track}`} className="cursor-pointer">
-							{t('同时修正最近连续同标签发言', 'Also update recent consecutive turns')}
-						</label>
-					</div>
-				</div>
-			</PopoverContent>
-		</Popover>
+		<SpeakerAssignPopover
+			mode="live-banner"
+			track={turn.track}
+			currentSpeaker={turn.speaker}
+			candidates={candidates}
+			attendees={attendees}
+			people={people}
+			speakerOrderMap={speakerOrderMap}
+			resolvedPerson={resolvedSpeaker}
+			side="bottom"
+			hoverSide="bottom"
+			onSubmit={onOverrideSpeaker}
+			onOpenPerson={onOpenPerson}
+			trigger={triggerButton}
+		/>
 	)
 }
 
@@ -1961,13 +1769,7 @@ function LiveCaptionStage({
 	) => Promise<unknown>
 	onFlushLiveTranslate?: (meetingId: string) => Promise<unknown>
 	onOpenSettings: () => void
-	onOverrideSpeaker?: (input: {
-		track: AudioTrack
-		currentSpeaker?: string
-		targetSpeaker: string
-		applyToRecentRun?: boolean
-		personId?: string
-	}) => Promise<void>
+	onOverrideSpeaker?: (input: SpeakerAssignSubmitInput) => Promise<void>
 	onOpenPerson?: (personId: string) => void
 }) {
 	const { isEn, t } = useI18n()
@@ -2489,29 +2291,31 @@ function MeetingTimelineRail({
 
 function TurnSpeakerChip({
 	turn,
+	turns,
+	entities,
 	attendees,
 	people,
+	speakerOrderMap,
 	onOverrideSpeaker,
 	onOpenPerson,
 }: {
 	turn: TranscriptTurn
+	turns: readonly TranscriptTurn[]
+	entities: readonly WorkspaceEntity[]
 	attendees: readonly MeetingAttendee[]
 	people: readonly PersonProfile[]
-	onOverrideSpeaker?: (input: {
-		track: AudioTrack
-		currentSpeaker?: string
-		targetSpeaker: string
-		applyToRecentRun?: boolean
-		personId?: string
-	}) => Promise<void>
+	speakerOrderMap: ReadonlyMap<string, number>
+	onOverrideSpeaker?: (input: SpeakerAssignSubmitInput) => Promise<void>
 	onOpenPerson?: (personId: string) => void
 }) {
 	const { t } = useI18n()
-	const [open, setOpen] = useState(false)
-	const [submitting, setSubmitting] = useState(false)
 	const resolved = useMemo(
 		() => resolvePersonForSpeaker(turn.speaker, attendees, people),
 		[turn.speaker, attendees, people],
+	)
+	const candidates = useMemo(
+		() => collectSpeakerCandidates(turns, entities, turn.track),
+		[turns, entities, turn.track],
 	)
 
 	const chipInner = (
@@ -2530,7 +2334,7 @@ function TurnSpeakerChip({
 		</>
 	)
 
-	if (!onOverrideSpeaker || people.length === 0) {
+	if (!onOverrideSpeaker) {
 		const staticChip = (
 			<span
 				className={`roso-speaker ${resolved ? 'roso-speaker-with-avatar' : ''}`}
@@ -2553,7 +2357,10 @@ function TurnSpeakerChip({
 		<button
 			type="button"
 			data-testid="transcript-speaker-chip"
-			title={t(`${turn.speaker} · 点击关联参会人`, `${turn.speaker} · Click to link attendee`)}
+			title={t(
+				`${turn.speaker} · 点击搜索人物目录或修正说话人`,
+				`${turn.speaker} · Click to search directory or rename speaker`,
+			)}
 			className={`roso-speaker cursor-pointer transition-opacity hover:opacity-90 ${
 				resolved ? 'roso-speaker-with-avatar' : ''
 			}`}
@@ -2563,72 +2370,22 @@ function TurnSpeakerChip({
 	)
 
 	return (
-		<Popover open={open} onOpenChange={setOpen}>
-			{resolved && !open ? (
-				<PersonHoverCard person={resolved} onOpenPerson={onOpenPerson} side="top">
-					<PopoverTrigger asChild>{interactiveChip}</PopoverTrigger>
-				</PersonHoverCard>
-			) : (
-				<PopoverTrigger asChild>{interactiveChip}</PopoverTrigger>
-			)}
-			<PopoverContent side="bottom" align="start" sideOffset={6} className="w-64 p-0">
-				<div className="space-y-1.5 p-basalt-space-md">
-					<Text size="xs" bold tone="muted">
-						{t('关联此发言人到人物目录', 'Link speaker to directory')}
-					</Text>
-					<div className="-mx-1 max-h-48 space-y-1 overflow-y-auto px-1 py-0.5">
-						{people.map((person) => {
-							const isBound = resolved?.personId === person.id
-							return (
-								<button
-									key={person.id}
-									type="button"
-									disabled={submitting}
-									className={`roso-speaker-option ${isBound ? 'is-current' : ''}`}
-									onClick={async () => {
-										setSubmitting(true)
-										try {
-											await onOverrideSpeaker({
-												track: turn.track,
-												currentSpeaker: turn.speaker,
-												targetSpeaker: buildSpeakerDisplayForPerson(turn.speaker, person.name),
-												applyToRecentRun: true,
-												personId: person.id,
-											})
-											setOpen(false)
-										} finally {
-											setSubmitting(false)
-										}
-									}}
-								>
-									<PersonAvatar
-										name={person.name}
-										avatar={person.avatar}
-										personId={person.id}
-										email={person.email}
-										color={person.color}
-										size="xs"
-									/>
-									<div className="min-w-0 flex-1 text-left">
-										<div className="truncate text-basalt-xs font-medium text-basalt-foreground">
-											{person.name}
-										</div>
-										{person.title ? (
-											<div className="truncate text-[11px] text-basalt-muted-foreground">
-												{person.title}
-											</div>
-										) : null}
-									</div>
-									{isBound ? (
-										<Check className="size-basalt-icon-sm shrink-0 text-basalt-link" />
-									) : null}
-								</button>
-							)
-						})}
-					</div>
-				</div>
-			</PopoverContent>
-		</Popover>
+		<SpeakerAssignPopover
+			mode="live-turn"
+			track={turn.track}
+			currentSpeaker={turn.speaker}
+			turnId={turn.id}
+			candidates={candidates}
+			attendees={attendees}
+			people={people}
+			speakerOrderMap={speakerOrderMap}
+			resolvedPerson={resolved}
+			side="bottom"
+			hoverSide="top"
+			onSubmit={onOverrideSpeaker}
+			onOpenPerson={onOpenPerson}
+			trigger={interactiveChip}
+		/>
 	)
 }
 
@@ -2636,6 +2393,7 @@ function TranscriptList({
 	scrollRef,
 	onScroll,
 	turns,
+	entities,
 	attendees,
 	people,
 	speakerOrderMap,
@@ -2651,6 +2409,7 @@ function TranscriptList({
 	scrollRef: React.RefObject<HTMLDivElement | null>
 	onScroll: () => void
 	turns: TranscriptTurn[]
+	entities: readonly WorkspaceEntity[]
 	attendees: readonly MeetingAttendee[]
 	people: readonly PersonProfile[]
 	speakerOrderMap: ReadonlyMap<string, number>
@@ -2659,13 +2418,7 @@ function TranscriptList({
 	focus: string | null
 	glossary: string[]
 	onMouseUp: () => void
-	onOverrideSpeaker?: (input: {
-		track: AudioTrack
-		currentSpeaker?: string
-		targetSpeaker: string
-		applyToRecentRun?: boolean
-		personId?: string
-	}) => Promise<void>
+	onOverrideSpeaker?: (input: SpeakerAssignSubmitInput) => Promise<void>
 	onOpenPerson?: (personId: string) => void
 	onQuickNote: (turnId: string, quote: string, el: HTMLElement) => void
 }) {
@@ -2736,8 +2489,11 @@ function TranscriptList({
 							<header className="roso-turn-head">
 								<TurnSpeakerChip
 									turn={turn}
+									turns={turns}
+									entities={entities}
 									attendees={attendees}
 									people={people}
+									speakerOrderMap={speakerOrderMap}
 									onOverrideSpeaker={onOverrideSpeaker}
 									onOpenPerson={onOpenPerson}
 								/>

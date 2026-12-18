@@ -1,10 +1,24 @@
 import {
+	buildSpeakerDisplayForPerson,
+	extractNamesFromSpeakerLabel,
+	matchPersonInDirectory,
+	normalizePersonLookupKey,
+	searchPeopleDirectory,
+} from '../../shared/peopleMatch.ts'
+import {
 	CANDY_AVATAR_TONES,
 	type CandyAvatarTone,
 	type MeetingAttendee,
 	type PersonProfile,
 	type UiLocale,
 } from '../../shared/types.ts'
+
+export {
+	buildSpeakerDisplayForPerson,
+	extractNamesFromSpeakerLabel,
+	matchPersonInDirectory,
+	searchPeopleDirectory,
+}
 
 export interface ResolvedPersonCardData {
 	personId?: string
@@ -93,38 +107,6 @@ export function getPersonInitials(name: string): string {
 	return clean.slice(0, 2).toUpperCase()
 }
 
-/**
- * Extracts candidate person names from a live/review speaker label such as:
- * - "远端-1 (Shuo Wang)" -> ["Shuo Wang", "远端-1 (Shuo Wang)"]
- * - "Shuo Wang" -> ["Shuo Wang"]
- * - "远端-1" -> [] (generic unlabeled slot)
- */
-export function extractNamesFromSpeakerLabel(speakerLabel: string): string[] {
-	const clean = speakerLabel.trim()
-	if (!clean) return []
-	const out: string[] = []
-	const parenMatch = clean.match(/\(([^()]+)\)\s*$/)
-	if (parenMatch?.[1]) {
-		const inner = parenMatch[1].trim()
-		if (inner) out.push(inner)
-	}
-	if (!/^(?:远端-\d+|Remote-\d+|Speaker\s*\d+|说话人\s*\d+)$/i.test(clean)) {
-		out.push(clean)
-	}
-	return out
-}
-
-export function buildSpeakerDisplayForPerson(currentSpeaker: string, personName: string): string {
-	const cleanName = personName.trim()
-	if (!cleanName) return currentSpeaker
-	const cleanCurrent = currentSpeaker.trim()
-	const slotMatch = cleanCurrent.match(/^((?:远端-\d+|Remote-\d+|我|Me))(?:\s|\(|$)/i)
-	if (slotMatch?.[1]) {
-		return `${slotMatch[1]} (${cleanName})`
-	}
-	return cleanName
-}
-
 export function toResolvedPersonCard(
 	source: PersonProfile | MeetingAttendee,
 	directoryById?: ReadonlyMap<string, PersonProfile>,
@@ -166,7 +148,7 @@ export function toResolvedPersonCard(
 }
 
 /**
- * Resolves a speaker label (e.g. "远端-1 (Shuo Wang)" or "Shuo Wang") to a unified
+ * Resolves a speaker label (e.g. "远端-1 (Shuo Wang)", "远端-3 (Qiongfang)", or "我") to a unified
  * person card from the meeting's attendees first, then the global people directory.
  */
 export function resolvePersonForSpeaker(
@@ -176,7 +158,7 @@ export function resolvePersonForSpeaker(
 ): ResolvedPersonCardData | null {
 	const probes = extractNamesFromSpeakerLabel(speakerLabel)
 	if (probes.length === 0) return null
-	const probeSet = new Set(probes.map((p) => p.toLowerCase()))
+	const probeSet = new Set(probes.map(normalizePersonLookupKey))
 
 	const dirById = new Map<string, PersonProfile>()
 	for (const person of people) dirById.set(person.id, person)
@@ -185,19 +167,16 @@ export function resolvePersonForSpeaker(
 		const linked = att.personId ? dirById.get(att.personId) : undefined
 		const namesToCheck = [att.name, linked?.name, ...(linked?.aliases ?? [])]
 			.filter((v): v is string => Boolean(v?.trim()))
-			.map((v) => v.trim().toLowerCase())
+			.map(normalizePersonLookupKey)
 		if (namesToCheck.some((n) => probeSet.has(n))) {
 			return toResolvedPersonCard(att, dirById)
 		}
 	}
 
-	for (const person of people) {
-		const namesToCheck = [person.name, ...person.aliases]
-			.filter((v) => Boolean(v.trim()))
-			.map((v) => v.trim().toLowerCase())
-		if (namesToCheck.some((n) => probeSet.has(n))) {
-			return toResolvedPersonCard(person, dirById)
-		}
+	const dirMatched = matchPersonInDirectory(speakerLabel, people, attendees)
+	if (dirMatched) {
+		const attOverlay = attendees.find((a) => a.personId === dirMatched.id)
+		return toResolvedPersonCard(attOverlay ?? dirMatched, dirById)
 	}
 
 	return null
@@ -206,22 +185,9 @@ export function resolvePersonForSpeaker(
 export function filterPeopleDirectory(
 	people: readonly PersonProfile[],
 	query: string,
+	preferredAttendeeIds?: ReadonlySet<string>,
 ): PersonProfile[] {
-	const q = query.trim().toLowerCase()
-	const filtered = q
-		? people.filter((p) => {
-				const haystack = [p.name, ...p.aliases, p.title ?? '', p.background ?? '', p.email ?? '']
-					.join('\n')
-					.toLowerCase()
-				return haystack.includes(q)
-			})
-		: [...people]
-
-	return filtered.sort((a, b) => {
-		const countDiff = (b.meetingCount ?? 0) - (a.meetingCount ?? 0)
-		if (countDiff !== 0) return countDiff
-		return a.name.localeCompare(b.name)
-	})
+	return searchPeopleDirectory(people, query, preferredAttendeeIds)
 }
 
 export function parseAliasesInput(raw: string): string[] {

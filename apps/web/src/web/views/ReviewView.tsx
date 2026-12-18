@@ -71,6 +71,10 @@ import {
 	PluginRunModal,
 } from '../components/PluginWidgets.tsx'
 import {
+	SpeakerAssignPopover,
+	type SpeakerAssignSubmitInput,
+} from '../components/SpeakerAssignPopover.tsx'
+import {
 	buildSpeakerOrderMap,
 	NoteComposer,
 	ParalinguisticBadge,
@@ -84,6 +88,7 @@ import { useI18n } from '../i18n.tsx'
 import { resolvePersonForSpeaker } from '../viewmodels/peopleState.ts'
 import {
 	type AppViewTab,
+	collectSpeakerCandidates,
 	formatDurationClock,
 	formatNotesAsMarkdown,
 	sceneAccentColor,
@@ -114,6 +119,7 @@ export function ReviewView({
 	tags,
 	series,
 	people = [],
+	onOverrideSpeaker,
 	onOpenPerson,
 	liveRuns,
 	helperReachable,
@@ -144,6 +150,10 @@ export function ReviewView({
 	tags: WorkspaceTag[]
 	series: MeetingSeries[]
 	people?: readonly PersonProfile[]
+	onOverrideSpeaker?: (
+		meetingId: string,
+		input: SpeakerAssignSubmitInput,
+	) => Promise<{ updatedCount: number; targetSpeaker: string; matchedPerson?: PersonProfile }>
 	onOpenPerson?: (personId: string) => void
 	liveRuns: PluginRunRecord[]
 	helperReachable: boolean
@@ -285,6 +295,34 @@ export function ReviewView({
 	)
 	const succeededRuns = meeting.pluginRuns.filter((r) => r.status === 'succeeded')
 	const speakerOrderMap = buildSpeakerOrderMap(meeting.turns)
+	const handleOverrideSpeaker = async (input: SpeakerAssignSubmitInput) => {
+		if (!onOverrideSpeaker) return
+		try {
+			const res = await onOverrideSpeaker(meeting.id, input)
+			if (speakerFilter && input.currentSpeaker && speakerFilter === input.currentSpeaker) {
+				setSpeakerFilter(res.targetSpeaker)
+			}
+			notify(
+				res.matchedPerson
+					? res.updatedCount > 0
+						? t(
+								`已关联到 ${res.matchedPerson.name}（更新 ${res.updatedCount} 条发言）`,
+								`Linked to ${res.matchedPerson.name} (${res.updatedCount} turns updated)`,
+							)
+						: t(`已关联到 ${res.matchedPerson.name}`, `Linked to ${res.matchedPerson.name}`)
+					: res.updatedCount > 0
+						? t(
+								`说话人已更新为 ${res.targetSpeaker}（更新 ${res.updatedCount} 条发言）`,
+								`Speaker updated to ${res.targetSpeaker} (${res.updatedCount} turns updated)`,
+							)
+						: t(`说话人已设为 ${res.targetSpeaker}`, `Speaker set to ${res.targetSpeaker}`),
+			)
+		} catch (err) {
+			toast.danger(
+				err instanceof Error ? err.message : t('关联说话人失败', 'Failed to update speaker'),
+			)
+		}
+	}
 	const noteSuggestions = succeededRuns
 		.flatMap((r) => r.results)
 		.filter((res) => res.kind === 'note-suggestion')
@@ -637,22 +675,94 @@ export function ReviewView({
 										{analytics.speakers.slice(0, 6).map((s) => {
 											const tone = speakerTone(s.track, s.speaker, speakerOrderMap)
 											const isActive = speakerFilter === s.speaker
-											return (
+											const resolvedChipPerson = resolvePersonForSpeaker(
+												s.speaker,
+												meeting.attendees ?? [],
+												people,
+											)
+											const filterBtn = (
 												<button
-													key={s.speaker}
 													type="button"
-													className={`roso-speaker-chip ${tone} ${isActive ? 'is-active' : ''}`}
+													className="inline-flex min-w-0 items-center gap-1.5"
 													onClick={() => {
 														setSpeakerFilter((prev) => (prev === s.speaker ? null : s.speaker))
 														setTab('transcript')
 													}}
 												>
-													<span className="roso-speaker-chip-dot" aria-hidden="true" />
-													<span className="max-w-24 truncate font-medium">{s.speaker}</span>
+													{resolvedChipPerson ? (
+														<PersonAvatar
+															name={resolvedChipPerson.name}
+															avatar={resolvedChipPerson.avatar}
+															personId={resolvedChipPerson.personId}
+															email={resolvedChipPerson.email}
+															color={resolvedChipPerson.color}
+															size="xs"
+														/>
+													) : (
+														<span className="roso-speaker-chip-dot" aria-hidden="true" />
+													)}
+													<span className="max-w-36 truncate font-medium">{s.speaker}</span>
 													<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 														{s.sharePct}%
 													</span>
 												</button>
+											)
+											return (
+												<div
+													key={s.speaker}
+													className={`roso-speaker-chip ${tone} ${isActive ? 'is-active' : ''} ${
+														resolvedChipPerson ? 'pl-1' : ''
+													}`}
+												>
+													{resolvedChipPerson ? (
+														<PersonHoverCard
+															person={resolvedChipPerson}
+															onOpenPerson={onOpenPerson}
+															side="bottom"
+														>
+															{filterBtn}
+														</PersonHoverCard>
+													) : (
+														filterBtn
+													)}
+													{onOverrideSpeaker ? (
+														<SpeakerAssignPopover
+															mode="review-speaker"
+															track={s.track}
+															currentSpeaker={s.speaker}
+															candidates={collectSpeakerCandidates(
+																meeting.turns,
+																meeting.workspace.entities ?? [],
+																s.track,
+															)}
+															attendees={meeting.attendees ?? []}
+															people={people}
+															speakerOrderMap={speakerOrderMap}
+															resolvedPerson={resolvedChipPerson}
+															showHoverCard={false}
+															side="bottom"
+															onSubmit={handleOverrideSpeaker}
+															onOpenPerson={onOpenPerson}
+															trigger={
+																<button
+																	type="button"
+																	data-testid="review-speaker-link-btn"
+																	aria-label={t(
+																		`关联说话人 ${s.speaker}`,
+																		`Link speaker ${s.speaker}`,
+																	)}
+																	title={t(
+																		'关联到人物目录或改名',
+																		'Link to people directory or rename',
+																	)}
+																	className="-mr-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full text-basalt-muted-foreground transition-colors hover:bg-basalt-hover hover:text-basalt-foreground"
+																>
+																	<Pencil className="size-2.5" />
+																</button>
+															}
+														/>
+													) : null}
+												</div>
 											)
 										})}
 									</div>
@@ -957,11 +1067,8 @@ export function ReviewView({
 										playing &&
 										posMs >= turn.startMs &&
 										posMs <= Math.max(turn.endMs, turn.startMs + 2000)
-									const speakerBadge = (
-										<span
-											className={`roso-speaker ${resolvedPerson ? 'roso-speaker-with-avatar' : ''}`}
-											title={turn.speaker}
-										>
+									const chipInner = (
+										<>
 											{resolvedPerson ? (
 												<PersonAvatar
 													name={resolvedPerson.name}
@@ -973,6 +1080,60 @@ export function ReviewView({
 												/>
 											) : null}
 											<span className="roso-speaker-name">{turn.speaker}</span>
+										</>
+									)
+									const speakerBadge = onOverrideSpeaker ? (
+										<SpeakerAssignPopover
+											mode="review-turn"
+											track={turn.track}
+											currentSpeaker={turn.speaker}
+											turnId={turn.id}
+											candidates={collectSpeakerCandidates(
+												meeting.turns,
+												meeting.workspace.entities ?? [],
+												turn.track,
+											)}
+											attendees={meeting.attendees ?? []}
+											people={people}
+											speakerOrderMap={speakerOrderMap}
+											resolvedPerson={resolvedPerson}
+											side="bottom"
+											hoverSide="top"
+											onSubmit={handleOverrideSpeaker}
+											onOpenPerson={onOpenPerson}
+											trigger={
+												<button
+													type="button"
+													data-testid="transcript-speaker-chip"
+													title={t(
+														`${turn.speaker} · 点击搜索人物目录或修正说话人`,
+														`${turn.speaker} · Click to search directory or rename speaker`,
+													)}
+													className={`roso-speaker cursor-pointer transition-opacity hover:opacity-90 ${
+														resolvedPerson ? 'roso-speaker-with-avatar' : ''
+													}`}
+												>
+													{chipInner}
+												</button>
+											}
+										/>
+									) : resolvedPerson ? (
+										<PersonHoverCard person={resolvedPerson} onOpenPerson={onOpenPerson} side="top">
+											<span
+												className="roso-speaker roso-speaker-with-avatar"
+												title={turn.speaker}
+												data-testid="transcript-speaker-chip"
+											>
+												{chipInner}
+											</span>
+										</PersonHoverCard>
+									) : (
+										<span
+											className="roso-speaker"
+											title={turn.speaker}
+											data-testid="transcript-speaker-chip"
+										>
+											{chipInner}
 										</span>
 									)
 									return (
@@ -982,17 +1143,7 @@ export function ReviewView({
 											data-target={`transcript:${turn.id}`}
 										>
 											<header className="roso-turn-head">
-												{resolvedPerson ? (
-													<PersonHoverCard
-														person={resolvedPerson}
-														onOpenPerson={onOpenPerson}
-														side="top"
-													>
-														{speakerBadge}
-													</PersonHoverCard>
-												) : (
-													speakerBadge
-												)}
+												{speakerBadge}
 												<ParalinguisticBadge paralinguistics={turn.paralinguistics} />
 												{turn.overlap ? (
 													<Badge

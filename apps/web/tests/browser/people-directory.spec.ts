@@ -141,15 +141,43 @@ test.describe('People Directory, Candy Avatars, MCP Avatar Injection & Live Link
 		await expect(page.getByTestId('person-hover-card')).toBeVisible()
 		await expect(page.getByTestId('person-hover-card')).toContainText('Design Lead')
 
-		// Wait for mock STT speaker pill, bind active speaker to Alice Chen from directory, verify avatar on speaker pill & transcript
+		// Wait for mock STT speaker pill, search by keyword in unified input, auto-match Alice Chen & bind via Enter
 		const speakerTrigger = page.getByTestId('stage-speaker-trigger').first()
 		await expect(speakerTrigger).toBeVisible({ timeout: 15_000 })
 		await speakerTrigger.click()
-		await page.getByTestId('speaker-bind-person-option').filter({ hasText: 'Alice Chen' }).click()
+		const assignInput = page.getByTestId('speaker-assign-input')
+		await expect(assignInput).toBeVisible()
+		await assignInput.fill('Alice')
+		await expect(page.getByTestId('speaker-auto-match-hint')).toContainText('Alice Chen')
+		await assignInput.press('Enter')
 		await expect(speakerTrigger).toContainText('Alice Chen')
 		await expect(speakerTrigger.getByTestId('person-avatar')).toHaveAttribute(
 			'data-has-photo',
 			'true',
 		)
+
+		// 6. End meeting -> enter Review -> link speaker post-meeting via keyword search & verify persistence
+		await page.getByRole('button', { name: '结束', exact: true }).click()
+		await page.getByRole('button', { name: '结束并成稿' }).click()
+		await expect(page).toHaveURL(/\/review\//, { timeout: 20_000 })
+
+		const reviewLinkBtn = page.getByTestId('review-speaker-link-btn').first()
+		await expect(reviewLinkBtn).toBeVisible({ timeout: 10_000 })
+		await reviewLinkBtn.click()
+		const reviewInput = page.getByTestId('speaker-assign-input')
+		await reviewInput.fill('Bob')
+		await expect(page.getByTestId('speaker-auto-match-hint')).toContainText('Bob Lin')
+		await reviewInput.press('Enter')
+		await expect(page.getByTestId('review-insights-bar')).toContainText('Bob Lin')
+
+		// Switch to transcript tab -> click transcript speaker chip -> search by title keyword "Design" -> bind Clara Wu
+		await page.getByRole('radio', { name: '逐字稿' }).click()
+		const turnSpeakerChip = page.getByTestId('transcript-speaker-chip').first()
+		await expect(turnSpeakerChip).toBeVisible()
+		await turnSpeakerChip.click()
+		const turnInput = page.getByTestId('speaker-assign-input')
+		await turnInput.fill('Design Lead')
+		await page.getByTestId('speaker-bind-person-option').filter({ hasText: 'Clara Wu' }).click()
+		await expect(page.getByTestId('transcript-speaker-chip').first()).toContainText('Clara Wu')
 	})
 })

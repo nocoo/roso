@@ -11,6 +11,7 @@ import {
 	normalizeLiveTranslateSourceTrack,
 	normalizeLiveTranslateVoice,
 } from '../shared/liveTranslate.ts'
+import { buildSpeakerDisplayForPerson, matchPersonInDirectory } from '../shared/peopleMatch.ts'
 import { getSceneTemplate } from '../shared/sceneTemplates.ts'
 import type {
 	ActionItem,
@@ -30,6 +31,7 @@ import type {
 	MeetingLiveTranslateState,
 	MeetingStatus,
 	MeetingSummary,
+	PersonProfile,
 	PostMeetingNotes,
 	ReasoningEffort,
 	RecordingMode,
@@ -380,7 +382,9 @@ export function resolveTargetSpeakerDisplay(
 		(e) => e.kind === 'person' && e.speakerLabel?.trim().toLowerCase() === lower,
 	)
 	if (byLabel) {
-		return `${byLabel.speakerLabel?.trim()} (${byLabel.name})`
+		const label = byLabel.speakerLabel?.trim() ?? ''
+		const name = byLabel.name.trim()
+		return name && name.toLowerCase() !== label.toLowerCase() ? `${label} (${name})` : label || name
 	}
 	const byName = entities.find(
 		(e) =>
@@ -389,9 +393,9 @@ export function resolveTargetSpeakerDisplay(
 				e.aliases.some((a) => a.trim().toLowerCase() === lower)),
 	)
 	if (byName) {
-		return byName.speakerLabel?.trim()
-			? `${byName.speakerLabel.trim()} (${byName.name})`
-			: byName.name
+		const label = byName.speakerLabel?.trim() ?? ''
+		const name = byName.name.trim()
+		return label && name.toLowerCase() !== label.toLowerCase() ? `${label} (${name})` : name
 	}
 	return clean
 }
@@ -2002,63 +2006,145 @@ export class MeetingOrchestrator {
 			currentSpeaker?: string
 			targetSpeaker: string
 			applyToRecentRun?: boolean
+			scope?: 'recent_run' | 'all_matching' | 'single_turn' | 'future_only'
+			turnId?: string
+			personId?: string
 		},
-	): { meeting: MeetingDetail; updatedCount: number; targetSpeaker: string } {
+	): {
+		meeting: MeetingDetail
+		updatedCount: number
+		targetSpeaker: string
+		matchedPerson?: PersonProfile
+	} {
 		const detail = this.vault.getMeeting(meetingId)
 		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
-		const targetDisplay = resolveTargetSpeakerDisplay(
-			input.targetSpeaker,
-			detail.workspace.entities,
-		)
+		const cleanTarget = input.targetSpeaker.trim()
+		if (!cleanTarget) {
+			throw new Error('Target speaker is required')
+		}
+
+		const people = this.vault.listPeople()
+		const explicitPerson = input.personId?.trim()
+			? (this.vault.getPerson(input.personId.trim()) ?? null)
+			: null
+		const matchedPerson =
+			explicitPerson ?? matchPersonInDirectory(cleanTarget, people, detail.attendees)
+
+		let targetDisplay: string
+		if (matchedPerson) {
+			if (/^(?:我|Me)$/i.test(cleanTarget)) {
+				targetDisplay = cleanTarget
+			} else if (/^(?:远端(?:-\d+)?|Remote(?:-\d+)?|我|Me)(?:\s|\()/i.test(cleanTarget)) {
+				targetDisplay = buildSpeakerDisplayForPerson(cleanTarget, matchedPerson.name)
+			} else if (
+				input.currentSpeaker?.trim() &&
+				/^(?:远端(?:-\d+)?|Remote(?:-\d+)?|我|Me)(?:\s|\(|$)/i.test(input.currentSpeaker.trim())
+			) {
+				targetDisplay = buildSpeakerDisplayForPerson(input.currentSpeaker, matchedPerson.name)
+			} else {
+				targetDisplay = matchedPerson.name
+			}
+		} else {
+			targetDisplay = resolveTargetSpeakerDisplay(cleanTarget, detail.workspace.entities)
+		}
 		if (!targetDisplay) {
 			throw new Error('Target speaker is required')
 		}
 
 		const session = this.sessions.get(meetingId)
+		const effectiveScope =
+			input.scope ??
+			(input.turnId
+				? 'single_turn'
+				: input.applyToRecentRun === false
+					? 'future_only'
+					: session
+						? 'recent_run'
+						: 'all_matching')
+
 		const fallbackRaw =
 			input.currentSpeaker?.replace(/\s*\([^)]*\)\s*$/, '').trim() ||
 			(input.track === 'mic' ? '我' : '远端')
 		const rawKey = session?.lastRawSpeakerByTrack[input.track] || fallbackRaw
 		const rawBase = rawKey.replace(/\s*\([^)]*\)\s*$/, '').trim()
 
-		if (session) {
-			if (rawKey) session.speakerOverrides.set(rawKey, targetDisplay)
-			if (rawBase) session.speakerOverrides.set(rawBase, targetDisplay)
-			const sttStream = input.track === 'mic' ? session.micStt : session.remoteStt
-			sttStream?.setSpeakerLabel?.(targetDisplay)
-		}
-
 		let updatedCount = 0
-		if (input.applyToRecentRun !== false && detail.turns.length > 0) {
-			const matchSpeaker = input.currentSpeaker?.trim()
+		let touchedTail = effectiveScope === 'future_only' || effectiveScope === 'recent_run'
+
+		if (effectiveScope !== 'future_only' && detail.turns.length > 0) {
 			const nextTurns = [...detail.turns]
-			let targetOldSpeaker = matchSpeaker || ''
-			for (let i = nextTurns.length - 1; i >= 0; i--) {
-				const turn = nextTurns[i]
-				if (!turn || turn.track !== input.track) continue
-				if (!targetOldSpeaker) {
-					targetOldSpeaker = turn.speaker
+			const lastTrackIdx = (() => {
+				for (let i = nextTurns.length - 1; i >= 0; i--) {
+					if (nextTurns[i]?.track === input.track) return i
 				}
-				const turnBase = turn.speaker.replace(/\s*\([^)]*\)\s*$/, '').trim()
-				const oldBase = targetOldSpeaker.replace(/\s*\([^)]*\)\s*$/, '').trim()
-				const sameRun =
-					turn.speaker === targetOldSpeaker || (Boolean(oldBase) && turnBase === oldBase)
-				if (!sameRun) break
-				if (turn.speaker !== targetDisplay) {
-					nextTurns[i] = { ...turn, speaker: targetDisplay }
-					updatedCount += 1
+				return -1
+			})()
+
+			if (effectiveScope === 'single_turn' && input.turnId) {
+				const idx = nextTurns.findIndex((t) => t.id === input.turnId)
+				const turn = idx >= 0 ? nextTurns[idx] : undefined
+				if (turn) {
+					if (idx === lastTrackIdx) touchedTail = true
+					if (turn.speaker !== targetDisplay) {
+						nextTurns[idx] = { ...turn, speaker: targetDisplay }
+						updatedCount = 1
+					}
+				}
+			} else if (effectiveScope === 'all_matching') {
+				const matchSpeaker = input.currentSpeaker?.trim()
+				for (let i = 0; i < nextTurns.length; i++) {
+					const turn = nextTurns[i]
+					if (!turn || turn.track !== input.track) continue
+					if (matchSpeaker && turn.speaker !== matchSpeaker) continue
+					if (i === lastTrackIdx) touchedTail = true
+					if (turn.speaker !== targetDisplay) {
+						nextTurns[i] = { ...turn, speaker: targetDisplay }
+						updatedCount += 1
+					}
+				}
+			} else {
+				const matchSpeaker = input.currentSpeaker?.trim()
+				let targetOldSpeaker = matchSpeaker || ''
+				for (let i = nextTurns.length - 1; i >= 0; i--) {
+					const turn = nextTurns[i]
+					if (!turn || turn.track !== input.track) continue
+					if (!targetOldSpeaker) {
+						targetOldSpeaker = turn.speaker
+					}
+					const turnBase = turn.speaker.replace(/\s*\([^)]*\)\s*$/, '').trim()
+					const oldBase = targetOldSpeaker.replace(/\s*\([^)]*\)\s*$/, '').trim()
+					const sameRun =
+						turn.speaker === targetOldSpeaker || (Boolean(oldBase) && turnBase === oldBase)
+					if (!sameRun) break
+					if (turn.speaker !== targetDisplay) {
+						nextTurns[i] = { ...turn, speaker: targetDisplay }
+						updatedCount += 1
+					}
 				}
 			}
+
 			if (updatedCount > 0) {
 				this.vault.replaceAllTurns(meetingId, nextTurns)
 				this.emit({ type: 'transcript_updated', meetingId, turns: nextTurns })
 			}
 		}
 
+		if (session && touchedTail) {
+			if (rawKey) session.speakerOverrides.set(rawKey, targetDisplay)
+			if (rawBase) session.speakerOverrides.set(rawBase, targetDisplay)
+			const sttStream = input.track === 'mic' ? session.micStt : session.remoteStt
+			sttStream?.setSpeakerLabel?.(targetDisplay)
+		}
+
+		if (matchedPerson) {
+			this.vault.linkPersonToMeeting(meetingId, matchedPerson.id)
+		}
+
 		return {
 			meeting: this.vault.getMeeting(meetingId) as MeetingDetail,
 			updatedCount,
 			targetSpeaker: targetDisplay,
+			...(matchedPerson ? { matchedPerson } : {}),
 		}
 	}
 
@@ -5046,9 +5132,21 @@ export class MeetingOrchestrator {
 			if (call.name === 'reassign_turn_speakers') {
 				const rawToSpeaker = typeof args.toSpeaker === 'string' ? args.toSpeaker.trim() : ''
 				if (!rawToSpeaker) return { ok: false, error: 'missing_target_speaker' }
-				const targetDisplay = resolveTargetSpeakerDisplay(rawToSpeaker, workspace.entities)
 				const fresh = this.vault.getMeeting(meetingId)
+				const dirMatched = matchPersonInDirectory(
+					rawToSpeaker,
+					this.vault.listPeople(),
+					fresh?.attendees,
+				)
+				const resolvedRaw =
+					dirMatched && !/^(?:我|Me)$/i.test(rawToSpeaker)
+						? /^(?:远端(?:-\d+)?|Remote(?:-\d+)?|我|Me)(?:\s|\()/i.test(rawToSpeaker)
+							? buildSpeakerDisplayForPerson(rawToSpeaker, dirMatched.name)
+							: dirMatched.name
+						: rawToSpeaker
+				const targetDisplay = resolveTargetSpeakerDisplay(resolvedRaw, workspace.entities)
 				if (!fresh || fresh.turns.length === 0) {
+					if (dirMatched) this.vault.linkPersonToMeeting(meetingId, dirMatched.id)
 					return { ok: true, updatedCount: 0, targetSpeaker: targetDisplay }
 				}
 
@@ -5114,6 +5212,10 @@ export class MeetingOrchestrator {
 				if (updatedCount > 0) {
 					this.vault.replaceAllTurns(meetingId, nextTurns)
 					this.emit({ type: 'transcript_updated', meetingId, turns: nextTurns })
+				}
+				if (dirMatched) {
+					this.vault.linkPersonToMeeting(meetingId, dirMatched.id)
+					this.emit({ type: 'people_updated', people: this.vault.listPeople() })
 				}
 				const activeSess = this.sessions.get(meetingId)
 				if (activeSess && touchedTail && lastMatchedTurn) {
@@ -5346,6 +5448,17 @@ export class MeetingOrchestrator {
 								turns: nextTurns,
 								glossaryAdds,
 							})
+						}
+						if (entity.kind === 'person' && entity.speakerLabel) {
+							const dirMatched = matchPersonInDirectory(
+								entity.name,
+								this.vault.listPeople(),
+								fresh.attendees,
+							)
+							if (dirMatched) {
+								this.vault.linkPersonToMeeting(meetingId, dirMatched.id)
+								this.emit({ type: 'people_updated', people: this.vault.listPeople() })
+							}
 						}
 					}
 

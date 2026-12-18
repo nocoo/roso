@@ -2473,6 +2473,53 @@ describe('MeetingOrchestrator', () => {
 						e.reason === 'idle_timeout',
 				),
 			)
+
+			// 5. Post-meeting speaker override auto-matches People Directory, supports all_matching & single_turn
+			const qf = vault.upsertPerson({
+				name: 'Qiongfang Zhang',
+				aliases: ['Qiongfang'],
+				title: 'PGEM',
+			}).person
+			const zheng = vault.upsertPerson({
+				name: 'Zheng Li',
+				aliases: ['我'],
+				title: 'EM',
+			}).person
+
+			// Auto-match by first name without explicit personId on completed meeting (default scope: all_matching)
+			const autoLinked = orch.overrideLiveSpeaker(mtg.id, {
+				track: 'remote',
+				currentSpeaker: 'Alex',
+				targetSpeaker: 'Qiongfang',
+			})
+			assert.equal(autoLinked.matchedPerson?.id, qf.id)
+			assert.equal(autoLinked.targetSpeaker, 'Qiongfang Zhang')
+			assert.ok(autoLinked.updatedCount >= 1)
+			assert.ok(autoLinked.meeting.attendees?.some((a) => a.personId === qf.id))
+
+			// Preserves slot prefix when currentSpeaker has a remote slot
+			const firstTurn = vault.getMeeting(mtg.id)?.turns[0]
+			assert.ok(firstTurn)
+			const singleUpdated = orch.overrideLiveSpeaker(mtg.id, {
+				track: firstTurn.track,
+				currentSpeaker: firstTurn.speaker,
+				targetSpeaker: 'Qiongfang',
+				scope: 'single_turn',
+				turnId: firstTurn.id,
+			})
+			assert.equal(singleUpdated.updatedCount, 1)
+			assert.equal(singleUpdated.targetSpeaker, '远端-1 (Qiongfang Zhang)')
+
+			// Self slot "我" keeps display "我" while auto-linking Zheng Li into attendees
+			const micSelf = orch.overrideLiveSpeaker(mtg.id, {
+				track: 'mic',
+				currentSpeaker: '我 (Host)',
+				targetSpeaker: '我',
+				scope: 'all_matching',
+			})
+			assert.equal(micSelf.targetSpeaker, '我')
+			assert.equal(micSelf.matchedPerson?.id, zheng.id)
+			assert.ok(micSelf.meeting.attendees?.some((a) => a.personId === zheng.id))
 			assert.equal(vault.getMeeting(mtg.id)?.status, 'completed')
 			assert.equal(orch.keepAliveMeeting(mtg.id), false)
 

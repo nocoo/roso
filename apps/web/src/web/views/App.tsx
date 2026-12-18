@@ -1157,6 +1157,7 @@ export function App() {
 											tags={vm.state.tags}
 											series={vm.state.series}
 											people={vm.state.people}
+											onOverrideSpeaker={vm.overrideLiveSpeaker}
 											onOpenPerson={openPersonProfile}
 											liveRuns={vm.state.pluginRuns}
 											helperReachable={vm.state.helperReachable}
