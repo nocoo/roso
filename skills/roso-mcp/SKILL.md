@@ -38,7 +38,7 @@ Implemented in [apps/web/src/mcp/httpTransport.ts](../../apps/web/src/mcp/httpTr
 
 ### Structured Attendee Object (`attendees[]`)
 
-Always pass structured fields instead of cramming metadata into a single string:
+Always pass structured fields instead of cramming metadata into a single string. **Do not pass the removed legacy `role` field**—it is ignored; split job title into `title` and org/bio/meeting context into `background`:
 
 ```json
 {
@@ -50,25 +50,35 @@ Always pass structured fields instead of cramming metadata into a single string:
 }
 ```
 
-- `name` (required, `1..120` chars) — auto-seeded into live STT hotwords on recording start.
-- `avatar` (optional, `<= 2048` chars, `https://` / `http://` / `data:image/` URL).
-- `title` (optional, `<= 256` chars) — role or job title.
-- `background` (optional, `<= 1000` chars) — team, org, bio, or meeting-specific context.
-- `email` (optional, `<= 256` chars).
+- `name` (required, `1..120` chars) — display name; auto-seeded into live STT hotwords on recording start.
+- `avatar` (optional, `<= 2048` chars) — `https://`, `http://`, or compact `data:image/` URL; omit when unavailable (UI renders an initials badge).
+- `title` (optional, `<= 256` chars) — concise job title or meeting role shown next to `name` (e.g. `"Speaker · Product Manager"`, `"VP, Teams & ODSP"`).
+- `background` (optional, `<= 1000` chars) — team, reporting line, bio, or meeting-specific context shown on its own line.
+- `email` (optional, `<= 256` chars) — work or personal email address.
 
 ### Attendance Intent (`attendance`)
 
-Whether the user plans to attend a meeting:
+Whether the user plans to attend a meeting (rendered on the Day/Week Calendar view and freely editable in the Rosō UI):
 
-- `"attending"` (default) — user plans to attend (solid series bar in Calendar view).
-- `"tentative"` — uncertain / optional (diagonal-striped series bar in Calendar view).
-- `"declined"` — user plans to skip (hollow dashed bar & dimmed card in Calendar view).
+- `"attending"` (default) — user plans to attend (solid series color bar). Map calendar RSVP `accepted` / `organizer` here.
+- `"tentative"` — uncertain or optional (diagonal-striped series color bar). Map calendar RSVP `tentativelyAccepted` / `tentative` / `none` / `notResponded` here.
+- `"declined"` — user plans to skip (hollow dashed bar & dimmed card). Map calendar RSVP `declined` or canceled invites here.
 
-Writable via `upsert_meeting` or `update_meeting` (works even after a meeting is locked/completed) and freely editable in the Rosō UI.
+Writable via `upsert_meeting` or `update_meeting` (works even after a meeting is live or completed). Omitting `attendance` on updates preserves the existing value (respecting any manual change the user made in Rosō).
 
-### Series Palette (`color`)
+### Series Palette (`color`) & Reuse Strategy
 
-Valid series colors (rendered per-series on the Day/Week Calendar view): `violet`, `blue`, `teal`, `rose`, `amber`, `success`, `info`, `warning`, `danger`, `slate`. Omitting `color` on `create_series` automatically assigns the least-used distinct color.
+Valid series colors (rendered per-series on the Day/Week Calendar view): `violet`, `blue`, `teal`, `rose`, `amber`, `success`, `info`, `warning`, `danger`, `slate`.
+
+- **Call `list_series` first** and reuse matching existing series whenever possible instead of creating a new series per one-off meeting.
+- For genuine recurring meetings or multi-episode topics, use `create_series` / `update_series` to maintain a clean `name`, concise `description`, and distinct `color` (omitting `color` on `create_series` automatically assigns the least-used color).
+- Leave `seriesId` / `seriesName` unset (or pass `seriesId: null` to `update_meeting`) for true one-off meetings.
+
+### Schedule, `scene`, and `mode`
+
+- **Multi-day Day/Week Calendar**: Rosō renders `pre` meetings on a Day/Week calendar grid with automatic side-by-side non-overlapping columns and multi-day support. Sync today or a multi-day window (e.g. the whole week) using UTC ISO-8601 `scheduledStartAt` and `scheduledEndAt`.
+- **`scene` enum** (pick the closest fit instead of defaulting every event to `技术评审`): `技术评审`, `1v1`, `周会`, `客户交流`, `医疗问诊`, `家庭讨论`, `讲座`, `学习课程`.
+- **`mode` enum**: `dual` (default, mic + speaker), `mic`, `remote` (recommended for listen-only talks/webinars).
 
 ## 15 MCP Tools
 
@@ -105,10 +115,48 @@ All resources return `text/markdown` capped at `256 KiB` UTF-8:
 
 ### Pre-Meeting Sync (Calendar & Prep Bots)
 
-1. Call `list_series` / `create_series` / `update_series` to keep recurring series cleanly named, described, and color-coded.
-2. Call `upsert_meeting` with a deterministic `externalKey` (e.g. `cal:<uid>` or `cal:<seriesUid>:<occurrenceIso>`), UTC ISO timestamps (multi-day supported), `attendance` (`attending` / `tentative` / `declined`), `seriesId` or `seriesName`, and structured `attendees` (`name`, `avatar?`, `title?`, `background?`, `email?`).
+1. Call `list_series` first to inspect existing series (`id`, `name`, `color`, `description`). Reuse matching series; call `create_series` / `update_series` to create or enrich recurring/topic series with distinct colors and descriptions.
+2. Call `upsert_meeting` per calendar occurrence with:
+   - a deterministic `externalKey` (e.g. `teams-cal:v1:<hash>` or `cal:<seriesUid>:<occurrenceIso>`),
+   - UTC ISO-8601 `scheduledStartAt` / `scheduledEndAt` (single-day or multi-day supported),
+   - `scene` (one of the 8 enum values) and optional `mode`,
+   - `attendance` mapped from the calendar RSVP (`attending` | `tentative` | `declined`),
+   - `seriesId` (preferred after `list_series` / `create_series`) or `seriesName`,
+   - structured `attendees[]` (`name`, `avatar?`, `title?`, `background?`, `email?` — never legacy `role`),
+   - concise `description`, `agenda`, and non-secret `metadata`.
 3. Call `append_meeting_context` with a stable `sectionId` (e.g. `prep-brief`) and `mode: "upsert_section"` so re-runs overwrite cleanly without duplicating blocks.
-4. Optionally call `update_glossary` (`action: "add"`) to seed domain acronyms before recording.
+4. Call `update_meeting` whenever an existing meeting needs targeted edits (reschedule times, change `attendance`, assign/clear `seriesId`, fix `scene`, or refresh `attendees`).
+5. Optionally call `update_glossary` (`action: "add"`) to seed domain acronyms before recording.
+
+Example `upsert_meeting` tool arguments:
+
+```json
+{
+	"externalKey": "teams-cal:v1:example-2026-12-18-workshop",
+	"title": "Agent Workshop Sharing (Suki)",
+	"scene": "讲座",
+	"mode": "remote",
+	"scheduledStartAt": "2026-12-18T07:00:00.000Z",
+	"scheduledEndAt": "2026-12-18T08:00:00.000Z",
+	"attendance": "tentative",
+	"seriesId": "ser-mxgwy41m-t3b3",
+	"description": "Product sharing on building a personal agent from 0 to 1.",
+	"agenda": "1. Architecture choices\n2. Live demo & Q&A",
+	"attendees": [
+		{
+			"name": "Suki Su",
+			"title": "Speaker · Product Manager",
+			"background": "Founding team of Today personal agent",
+			"email": "suki@example.com"
+		},
+		{
+			"name": "Theo Wang",
+			"title": "Organizer · Senior Applied Scientist",
+			"background": "Suzhou Edge Mobile"
+		}
+	]
+}
+```
 
 ### Post-Meeting Archive & Task Sync
 

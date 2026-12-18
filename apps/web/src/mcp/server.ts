@@ -23,10 +23,10 @@ export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '202
 
 export const MCP_SERVER_INSTRUCTIONS = [
 	'Rosō local meeting substrate (Daemon-embedded Streamable HTTP MCP, loopback-only, zero secrets exposed).',
-	'Series CRUD: use list_series, create_series, update_series, and delete_series to manage color-coded meeting series (colors: violet, blue, teal, rose, amber, success, info, warning, danger, slate).',
-	'Pre-meeting sync & updates: call upsert_meeting (by externalKey) or update_meeting (by meetingId or externalKey) with UTC ISO timestamps, attendance ("attending" | "tentative" | "declined"), and structured attendees ({ name, avatar?, title?, background?, email? }); use append_meeting_context with mode="upsert_section" and a stable sectionId; use update_glossary(action="add") to seed acronyms.',
+	'Series CRUD: call list_series first to reuse existing series; use create_series, update_series, and delete_series to manage color-coded series (colors: violet, blue, teal, rose, amber, success, info, warning, danger, slate).',
+	'Pre-meeting sync & updates: call upsert_meeting (by externalKey) or update_meeting (by meetingId or externalKey) with UTC ISO timestamps (multi-day supported), scene ("技术评审"|"1v1"|"周会"|"客户交流"|"医疗问诊"|"家庭讨论"|"讲座"|"学习课程"), attendance ("attending"|"tentative"|"declined"), and structured attendees ({ name, avatar?, title?, background?, email? } — never legacy role); use append_meeting_context with mode="upsert_section" and a stable sectionId; use update_glossary(action="add") to seed acronyms.',
 	'Post-meeting archive & tasks: poll list_meetings(status="completed", updatedSince, cursor) and gate exports strictly on status==="completed" && !lifecycle.finalizing && lifecycle.notesReady; skip meetings already stamped in metadata; call get_meeting (omits full transcript by default), set_action_status, and patch_meeting_metadata (never store tokens/secrets in metadata).',
-	'Read resource roso://guide.md for the complete tool table, resource URIs, and troubleshooting guide.',
+	'Read resource roso://guide.md for the complete tool table, RSVP mapping, resource URIs, and troubleshooting guide.',
 ].join('\n')
 
 const SKILL_GUIDE_PATH = fileURLToPath(
