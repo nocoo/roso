@@ -1,27 +1,134 @@
-.roso-wb-root {
-	position: relative;
+/* Full-screen Mico-inspired Candy Jelly + Aurora canvas styling for Rosō Whiteboard */
+
+.roso-wb-fullscreen {
+	--wb-glass: light-dark(oklch(1 0 0 / 0.72), oklch(0.215 0.026 282 / 0.76));
+	--wb-glass-strong: light-dark(oklch(1 0 0 / 0.9), oklch(0.245 0.028 282 / 0.9));
+	--wb-glass-edge: light-dark(oklch(1 0 0 / 0.88), oklch(1 0 0 / 0.14));
+	--wb-gloss: light-dark(oklch(1 0 0 / 0.75), oklch(1 0 0 / 0.13));
+	--wb-hair: light-dark(oklch(0.4 0.06 285 / 0.11), oklch(1 0 0 / 0.11));
+	--wb-shadow: light-dark(oklch(0.45 0.13 285 / 0.2), oklch(0 0 0 / 0.62));
+	--wb-ink: light-dark(oklch(0.26 0.04 285), oklch(0.955 0.012 285));
+	--wb-ink-2: light-dark(oklch(0.46 0.035 285), oklch(0.76 0.02 285));
+	--wb-ink-3: light-dark(oklch(0.6 0.03 285), oklch(0.6 0.022 285));
+	--wb-accent: light-dark(oklch(0.6 0.17 280), oklch(0.7 0.165 280));
+	--wb-accent-hi: light-dark(oklch(0.74 0.14 290), oklch(0.74 0.145 290));
+	--wb-accent-lo: light-dark(oklch(0.54 0.2 280), oklch(0.55 0.195 280));
+	--wb-accent-soft: light-dark(oklch(0.6 0.17 280 / 0.14), oklch(0.7 0.165 280 / 0.24));
+	--wb-dot: light-dark(oklch(0.54 0.08 285 / 0.22), oklch(0.78 0.04 285 / 0.15));
+	color-scheme: light;
+	position: fixed;
+	inset: 0;
+	z-index: 60;
 	display: flex;
 	flex-direction: column;
+	width: 100vw;
+	height: 100dvh;
+	overflow: hidden;
+	isolation: isolate;
+	color: var(--wb-ink);
+	font-family:
+		"Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "PingFang SC",
+		"Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+	-webkit-font-smoothing: antialiased;
+}
+
+.dark .roso-wb-fullscreen,
+[data-mode="dark"] .roso-wb-fullscreen,
+[data-theme="dark"] .roso-wb-fullscreen {
+	color-scheme: dark;
+}
+
+/* Mico Aurora Backdrop + Grain */
+.roso-wb-backdrop {
+	position: absolute;
+	inset: 0;
+	z-index: 0;
+	overflow: hidden;
+	pointer-events: none;
+	background: light-dark(oklch(0.975 0.012 290), oklch(0.155 0.022 282));
+}
+
+.roso-wb-aurora {
+	position: absolute;
+	inset: 0;
+	overflow: hidden;
+	opacity: 0.88;
+}
+
+.roso-wb-aurora i {
+	position: absolute;
+	inline-size: 62vmax;
+	block-size: 62vmax;
+	border-radius: 50%;
+	background: radial-gradient(closest-side, var(--wb-aurora-color), transparent);
+	animation: roso-wb-drift 28s ease-in-out infinite alternate;
+}
+
+.roso-wb-aurora i:nth-child(1) {
+	--wb-aurora-color: light-dark(oklch(0.88 0.09 296 / 0.72), oklch(0.3 0.12 292 / 0.44));
+	inset-inline-start: -18vmax;
+	inset-block-start: -22vmax;
+}
+
+.roso-wb-aurora i:nth-child(2) {
+	--wb-aurora-color: light-dark(oklch(0.9 0.08 200 / 0.62), oklch(0.28 0.095 222 / 0.38));
+	inset-inline-end: -16vmax;
+	inset-block-start: -10vmax;
+	animation-duration: 34s;
+	animation-delay: -8s;
+}
+
+.roso-wb-aurora i:nth-child(3) {
+	--wb-aurora-color: light-dark(oklch(0.91 0.08 20 / 0.56), oklch(0.27 0.1 345 / 0.3));
+	inset-inline-start: 18vmax;
+	inset-block-end: -34vmax;
+	animation-duration: 40s;
+	animation-delay: -14s;
+}
+
+.roso-wb-aurora i:nth-child(4) {
+	--wb-aurora-color: light-dark(oklch(0.93 0.09 105 / 0.46), oklch(0.26 0.08 175 / 0.25));
+	inset-inline-end: 8vmax;
+	inset-block-end: -30vmax;
+	animation-duration: 30s;
+	animation-delay: -4s;
+}
+
+@keyframes roso-wb-drift {
+	to {
+		translate: 6vmax 4vmax;
+		scale: 1.1;
+	}
+}
+
+.roso-wb-grain {
+	position: absolute;
+	inset: 0;
+	z-index: 30;
+	inline-size: 100%;
+	block-size: 100%;
+	pointer-events: none;
+	opacity: 0.045;
+	mix-blend-mode: multiply;
+}
+
+.dark .roso-wb-grain,
+[data-mode="dark"] .roso-wb-grain,
+[data-theme="dark"] .roso-wb-grain {
+	mix-blend-mode: screen;
+	opacity: 0.025;
+}
+
+/* Interactive full-bleed SVG canvas with dynamic Mico dot grid */
+.roso-wb-canvas-area {
+	position: relative;
+	z-index: 1;
+	flex: 1 1 0%;
+	min-height: 0;
 	width: 100%;
 	height: 100%;
 	overflow: hidden;
-	background: var(--basalt-bg, #f6f8fa);
-	color: var(--basalt-fg, #1e293b);
-}
-
-.roso-wb-canvas-area {
-	position: relative;
-	flex: 1 1 0%;
-	min-height: 0;
-	overflow: hidden;
-	background-image: radial-gradient(circle, rgba(148, 163, 184, 0.32) 1px, transparent 1px);
-	background-size: 24px 24px;
 	user-select: none;
-}
-
-.dark .roso-wb-canvas-area,
-[data-theme="dark"] .roso-wb-canvas-area {
-	background-image: radial-gradient(circle, rgba(148, 163, 184, 0.16) 1px, transparent 1px);
 }
 
 .roso-wb-svg {
@@ -29,120 +136,417 @@
 	width: 100%;
 	height: 100%;
 	touch-action: none;
+	user-select: none;
+	background-image: radial-gradient(circle, var(--wb-dot) 1.2px, transparent 1.75px);
+	background-position: var(--wb-grid-x, 0px) var(--wb-grid-y, 0px);
+	background-size: var(--wb-grid-size, 24px) var(--wb-grid-size, 24px);
 }
 
-.roso-wb-frame-box {
-	fill: rgba(148, 163, 184, 0.06);
-	stroke: rgba(100, 116, 139, 0.38);
-	stroke-width: 1.5;
-	rx: 14px;
+/* Floating Mico Frosted Glass HUD */
+.roso-wb-hud-top {
+	position: absolute;
+	inset: 14px 16px auto 16px;
+	z-index: 20;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 10px;
+	pointer-events: none;
 }
 
-.roso-wb-note {
+.roso-wb-glass-pill {
+	pointer-events: auto;
+	position: relative;
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 6px 12px;
+	border-radius: 18px;
+	background: var(--wb-glass);
+	-webkit-backdrop-filter: blur(22px) saturate(1.7);
+	backdrop-filter: blur(22px) saturate(1.7);
+	box-shadow:
+		inset 0 0 0 1px var(--wb-glass-edge),
+		inset 0 1.5px 0 0 var(--wb-gloss),
+		0 20px 40px -24px var(--wb-shadow),
+		0 3px 8px -3px var(--wb-shadow);
+}
+
+.roso-wb-hud-bottom-right {
+	position: absolute;
+	inset-inline-end: 16px;
+	inset-block-end: 16px;
+	z-index: 20;
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	pointer-events: none;
+}
+
+/* Mico Candy Jelly Base Surface */
+.roso-wb-jelly {
+	--gloss: light-dark(oklch(1 0 0 / 0.78), oklch(1 0 0 / 0.14));
+	position: relative;
+	color: var(--j-ink);
+	background: linear-gradient(158deg, var(--j-a), var(--j-b));
+	border-radius: var(--r, 22px);
+	box-shadow:
+		inset 0 1.5px 0 0 var(--gloss),
+		inset 0 0 0 1px light-dark(oklch(1 0 0 / 0.48), oklch(1 0 0 / 0.08)),
+		inset 0 -12px 20px -12px var(--j-glow),
+		0 16px 30px -16px var(--j-glow),
+		0 2px 5px -2px light-dark(oklch(0.3 0.05 285 / 0.12), oklch(0 0 0 / 0.4));
+}
+
+.roso-wb-jelly::before {
+	position: absolute;
+	inset: 2px;
+	border-radius: inherit;
+	background: linear-gradient(
+		180deg,
+		light-dark(oklch(1 0 0 / 0.5), oklch(1 0 0 / 0.1)),
+		oklch(1 0 0 / 0) 44%
+	);
+	content: "";
+	pointer-events: none;
+}
+
+/* Mico Sticky Note */
+.roso-wb-sticky {
+	--r: 22px;
+	display: flex;
+	width: 100%;
+	height: 100%;
+	min-height: 0;
+	flex-direction: column;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 14px 16px 12px;
+	font-size: 13px;
+	line-height: 1.55;
+	box-sizing: border-box;
+	overflow: hidden;
+}
+
+.roso-wb-sticky-head {
+	position: relative;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.roso-wb-sticky-chip {
+	flex: 0 1 auto;
+	max-width: 100%;
+	padding: 2px 9px;
+	overflow: hidden;
+	border-radius: 99px;
+	background: light-dark(oklch(1 0 0 / 0.72), oklch(1 0 0 / 0.14));
+	box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--j-edge) 50%, transparent);
+	font-size: 11px;
+	font-weight: 700;
+	line-height: 1.55;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.roso-wb-sticky-body {
+	position: relative;
+	flex: 1 1 0%;
+	min-height: 0;
+	overflow: hidden;
+	font-size: 13px;
+	line-height: 1.55;
+	display: -webkit-box;
+	-webkit-line-clamp: 3;
+	-webkit-box-orient: vertical;
+}
+
+.roso-wb-sticky-foot {
+	position: relative;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	font-size: 11px;
+}
+
+.roso-wb-evidence-btn {
+	pointer-events: auto;
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 2px 8px;
+	border: 0;
+	border-radius: 99px;
+	background: light-dark(oklch(1 0 0 / 0.62), oklch(1 0 0 / 0.14));
+	color: var(--j-ink);
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+	font-size: 11px;
+	font-weight: 600;
+	cursor: pointer;
+	box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--j-edge) 45%, transparent);
+	transition:
+		background 120ms ease,
+		transform 120ms ease;
+}
+
+.roso-wb-evidence-btn:hover {
+	background: light-dark(oklch(1 0 0 / 0.9), oklch(1 0 0 / 0.24));
+	transform: translateY(-0.5px);
+}
+
+/* Mico Jelly Logic Node */
+.roso-wb-node {
+	--r: 20px;
 	width: 100%;
 	height: 100%;
 	display: flex;
 	flex-direction: column;
-	justify-content: space-between;
-	padding: 10px 12px;
-	border-radius: 12px;
-	border: 1px solid rgba(15, 23, 42, 0.12);
-	box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
-	font-size: 12.5px;
-	line-height: 1.45;
+	align-items: center;
+	justify-content: center;
+	gap: 4px;
+	padding: 10px 16px;
+	box-sizing: border-box;
+	border-radius: 20px;
+	color: var(--j-ink);
+	background: linear-gradient(
+		165deg,
+		light-dark(oklch(1 0 0 / 0.96), oklch(0.3 0.03 285 / 0.92)),
+		var(--j-a)
+	);
+	box-shadow:
+		inset 0 0 0 1.8px var(--j-edge),
+		inset 0 3px 0 0 light-dark(oklch(1 0 0 / 0.8), oklch(1 0 0 / 0.14)),
+		inset 0 -10px 14px -9px var(--j-glow),
+		0 14px 24px -14px var(--j-glow),
+		0 2px 6px -2px light-dark(oklch(0.3 0.05 285 / 0.1), oklch(0 0 0 / 0.36));
+	font-size: 13px;
+	line-height: 1.38;
+	text-align: center;
+}
+
+.roso-wb-node[data-shape="ellipse"] {
+	border-radius: 999px;
+	padding: 10px 24px;
+}
+
+.roso-wb-node-title {
+	font-weight: 700;
+	display: -webkit-box;
+	-webkit-line-clamp: 2;
+	-webkit-box-orient: vertical;
 	overflow: hidden;
 }
 
-.roso-wb-note[data-tone="green"] {
-	background: #f1fadc;
-	color: #1f330d;
-	border-color: rgba(92, 140, 30, 0.32);
+/* Mico Tinted Glass Frame */
+.roso-wb-frame-surface {
+	fill: var(--j-a);
+	fill-opacity: 0.16;
+	stroke: var(--j-edge);
+	stroke-opacity: 0.52;
+	stroke-width: 1.5;
+	filter: drop-shadow(0 12px 18px var(--j-glow));
+	pointer-events: none;
 }
 
-.roso-wb-note[data-tone="pink"] {
-	background: #ffe9f0;
-	color: #4a1525;
-	border-color: rgba(178, 63, 99, 0.32);
+.roso-wb-frame-label {
+	display: inline-flex;
+	align-items: center;
+	gap: 9px;
+	max-width: 100%;
+	color: var(--wb-ink-2);
+	font-size: 16px;
+	font-weight: 700;
+	white-space: nowrap;
+	pointer-events: none;
 }
 
-.roso-wb-note[data-tone="yellow"] {
-	background: #fff8d4;
-	color: #453800;
-	border-color: rgba(140, 115, 0, 0.32);
+.roso-wb-frame-label::before {
+	width: 12px;
+	height: 12px;
+	flex: 0 0 12px;
+	rotate: 45deg;
+	border-radius: 4px;
+	background: linear-gradient(160deg, var(--wb-accent-hi), var(--wb-accent-lo));
+	box-shadow:
+		inset 0 1px 0 oklch(1 0 0 / 0.6),
+		0 4px 8px -3px var(--wb-accent);
+	content: "";
 }
 
-.roso-wb-note[data-tone="blue"] {
-	background: #e2f5fc;
-	color: #09354a;
-	border-color: rgba(11, 123, 168, 0.32);
+/* Mico Floating Glass Summary Card (html-card-reference-surface aesthetic) */
+.roso-wb-summary-card {
+	position: relative;
+	width: 100%;
+	height: 100%;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 18px 20px;
+	box-sizing: border-box;
+	border-radius: 26px;
+	color: var(--wb-ink);
+	background: light-dark(oklch(1 0 0 / 0.92), oklch(0.24 0.028 285 / 0.94));
+	box-shadow:
+		inset 0 0 0 1px var(--wb-glass-edge),
+		inset 0 2px 0 var(--wb-gloss),
+		0 0 0 1px var(--wb-hair),
+		0 34px 60px -32px var(--wb-shadow),
+		0 6px 14px -8px var(--wb-shadow);
+	font-size: 12.5px;
+	line-height: 1.5;
+	overflow: hidden;
 }
 
-.roso-wb-note[data-tone="ink"] {
-	background: #f3f5f4;
-	color: #1e293b;
-	border-color: rgba(71, 85, 105, 0.28);
+.roso-wb-summary-headline {
+	padding: 9px 12px;
+	border-radius: 14px;
+	background: light-dark(oklch(0.96 0.015 285 / 0.72), oklch(0.18 0.025 285 / 0.7));
+	box-shadow: inset 0 0 0 1px var(--wb-hair);
+	font-size: 13px;
+	font-weight: 700;
+	line-height: 1.45;
 }
 
-.dark .roso-wb-note[data-tone="green"],
-[data-theme="dark"] .roso-wb-note[data-tone="green"] {
-	background: #1d2e14;
-	color: #d9f99d;
-	border-color: rgba(166, 217, 79, 0.35);
+.roso-wb-metric-tile {
+	padding: 7px 10px;
+	border-radius: 12px;
+	background: light-dark(oklch(0.97 0.012 240 / 0.85), oklch(0.2 0.025 260 / 0.72));
+	box-shadow: inset 0 0 0 1px var(--wb-hair);
 }
 
-.dark .roso-wb-note[data-tone="pink"],
-[data-theme="dark"] .roso-wb-note[data-tone="pink"] {
-	background: #351621;
-	color: #fecdd3;
-	border-color: rgba(255, 127, 163, 0.35);
-}
-
-.dark .roso-wb-note[data-tone="yellow"],
-[data-theme="dark"] .roso-wb-note[data-tone="yellow"] {
-	background: #332b0d;
-	color: #fef08a;
-	border-color: rgba(247, 222, 75, 0.35);
-}
-
-.dark .roso-wb-note[data-tone="blue"],
-[data-theme="dark"] .roso-wb-note[data-tone="blue"] {
-	background: #102a38;
-	color: #bae6fd;
-	border-color: rgba(0, 162, 225, 0.35);
-}
-
-.dark .roso-wb-note[data-tone="ink"],
-[data-theme="dark"] .roso-wb-note[data-tone="ink"] {
-	background: #1e293b;
-	color: #e2e8f0;
-	border-color: rgba(148, 163, 184, 0.32);
-}
-
-.roso-wb-card {
+/* Mico Actions Jelly Card */
+.roso-wb-actions {
+	--r: 26px;
+	box-sizing: border-box;
 	width: 100%;
 	height: 100%;
 	display: flex;
 	flex-direction: column;
 	gap: 8px;
-	padding: 14px 16px;
-	border-radius: 16px;
-	border: 1px solid var(--basalt-border, rgba(148, 163, 184, 0.28));
-	background: var(--basalt-surface, #ffffff);
-	color: var(--basalt-fg, #0f172a);
-	box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
-	font-size: 12.5px;
-	line-height: 1.45;
+	padding: 18px;
+	font-size: 13px;
+	line-height: 1.5;
 	overflow: hidden;
 }
 
-.dark .roso-wb-card,
-[data-theme="dark"] .roso-wb-card {
-	background: #181c22;
-	color: #f1f5f9;
-	border-color: rgba(148, 163, 184, 0.24);
+.roso-wb-action-row {
+	position: relative;
+	display: flex;
+	align-items: flex-start;
+	gap: 9px;
+	padding: 8px 10px;
+	border-radius: 14px;
+	color: var(--j-ink);
+	background: light-dark(oklch(1 0 0 / 0.58), oklch(1 0 0 / 0.09));
+	font-size: 12.5px;
+	line-height: 1.45;
+}
+
+.roso-wb-action-box {
+	display: grid;
+	place-items: center;
+	width: 18px;
+	height: 18px;
+	flex: none;
+	margin-top: 1px;
+	border-radius: 6px;
+	box-shadow: inset 0 0 0 1.6px var(--j-edge);
+}
+
+.roso-wb-action-box.is-done {
+	background: var(--j-edge);
+	color: #fff;
+}
+
+/* Mico Frosted Glass Minimap */
+.roso-wb-minimap {
+	position: absolute;
+	z-index: 20;
+	inset-inline-start: 16px;
+	inset-block-end: 16px;
+	box-sizing: border-box;
+	inline-size: 204px;
+	block-size: 136px;
+	padding: 5px;
+	border: 0;
+	border-radius: 20px;
+	background: var(--wb-glass);
+	-webkit-backdrop-filter: blur(22px) saturate(1.7);
+	backdrop-filter: blur(22px) saturate(1.7);
+	box-shadow:
+		inset 0 0 0 1px var(--wb-glass-edge),
+		inset 0 1.5px 0 0 var(--wb-gloss),
+		0 26px 50px -26px var(--wb-shadow),
+		0 3px 8px -3px var(--wb-shadow);
+	isolation: isolate;
+	outline: 0;
+}
+
+.roso-wb-minimap::before {
+	position: absolute;
+	z-index: -1;
+	inset: 1px;
+	border-radius: 19px;
+	background: linear-gradient(180deg, var(--wb-gloss), transparent 42%);
+	content: "";
+	pointer-events: none;
+}
+
+.roso-wb-minimap-svg {
+	display: block;
+	inline-size: 194px;
+	block-size: 126px;
+	overflow: hidden;
+	border-radius: 15px;
+	background: light-dark(oklch(0.985 0.008 285 / 0.56), oklch(0.19 0.025 285 / 0.6));
+	cursor: grab;
+	touch-action: none;
+	user-select: none;
+}
+
+.roso-wb-minimap.is-dragging .roso-wb-minimap-svg {
+	cursor: grabbing;
+}
+
+.roso-wb-minimap-block {
+	fill: var(--j-edge);
+	fill-opacity: 0.78;
+	stroke: var(--j-edge);
+	stroke-opacity: 0.8;
+	stroke-width: 0.8;
+	vector-effect: non-scaling-stroke;
+}
+
+.roso-wb-minimap-block.is-frame {
+	fill-opacity: 0.16;
+	stroke-opacity: 0.45;
+}
+
+.roso-wb-minimap-viewport {
+	fill: var(--wb-accent-soft);
+	stroke: var(--wb-accent);
+	stroke-width: 1.6;
+	pointer-events: none;
+}
+
+/* Connector label pill */
+.roso-wb-edge-pill {
+	fill: var(--wb-glass-strong);
+	stroke: var(--wb-hair);
+	stroke-width: 1;
 }
 
 .roso-wb-dimmed {
-	opacity: 0.2;
-	transition: opacity 140ms ease;
+	opacity: 0.18;
+	transition: opacity 150ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.roso-wb-aurora i {
+		animation: none;
+	}
 }
