@@ -751,8 +751,9 @@ export class CloudSyncEngine {
 			}
 		}
 
-		// Sync single-meeting plugin artifacts
+		// Sync single-meeting plugin artifacts (exclude local-only runs such as whiteboard)
 		for (const run of detail.pluginRuns) {
+			if (run.scope !== 'meeting' || run.status !== 'succeeded' || run.localOnly) continue
 			for (const result of run.results) {
 				if (result.kind !== 'file' || !result.artifactRelPath) continue
 				const fullPath = join(vault.rootDir, result.artifactRelPath)
@@ -881,8 +882,16 @@ export class CloudSyncEngine {
 			workspace: base.workspace,
 			annotations: [...mergedAnnsMap.values()],
 			notes: base.notes,
-			pluginRuns:
-				remote.pluginRuns.length >= local.pluginRuns.length ? remote.pluginRuns : local.pluginRuns,
+			pluginRuns: (() => {
+				const mergedRuns = new Map<string, (typeof remote.pluginRuns)[number]>()
+				for (const r of remote.pluginRuns) {
+					if (!r.localOnly) mergedRuns.set(r.runId, r)
+				}
+				for (const r of local.pluginRuns) {
+					if (!r.localOnly && !mergedRuns.has(r.runId)) mergedRuns.set(r.runId, r)
+				}
+				return [...mergedRuns.values()]
+			})(),
 			rosoProgress: base.rosoProgress,
 			...(mergedSections.length > 0 ? { externalContextSections: mergedSections } : {}),
 			blobs: [...mergedBlobsMap.values()],

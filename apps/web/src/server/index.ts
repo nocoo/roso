@@ -1,4 +1,5 @@
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { createReadStream, existsSync, lstatSync, readFileSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { basename, extname, join, normalize, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -32,6 +33,12 @@ import {
 	TAG_COLORS,
 	type TagColor,
 } from '../shared/types.ts'
+import { renderWhiteboardPreviewSvg } from '../shared/whiteboard/previewSvg.ts'
+import {
+	WHITEBOARD_SCHEMA_VERSION,
+	WHITEBOARD_VIEWER_ID,
+	WhiteboardArtifactSchema,
+} from '../shared/whiteboard/types.ts'
 import { AppSettingsStore, type UpdateAppSettingsInput } from './appSettings.ts'
 import {
 	analyzeTurnAudio,
@@ -288,6 +295,7 @@ const PluginRunInputSchema = z.object({
 	scope: z.enum(['meeting', 'workspace']),
 	meetingIds: z.array(z.string().min(1)).min(1),
 	inputs: z.record(z.string(), z.unknown()).optional(),
+	async: z.boolean().optional(),
 })
 
 const VaultAiScopePatchSchema = z.object({
@@ -880,8 +888,20 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			if (method === 'PUT' && path === '/api/settings') {
 				const patch = (await readJsonBody(req)) as UpdateAppSettingsInput
 				const prevDir = settings.get().workspaceRootDir
+				const prevEnabled = new Set(settings.get().enabledPlugins)
 				const updated = settings.update(patch)
+				if (patch.enabledPlugins) {
+					const nextEnabled = new Set(updated.enabledPlugins)
+					for (const pid of prevEnabled) {
+						if (!nextEnabled.has(pid)) {
+							await pluginHost.abortMatching({ pluginId: pid })
+						}
+					}
+				}
 				if (updated.workspaceRootDir !== prevDir) {
+					const oldVaultGen = pluginHost.getVaultGeneration()
+					pluginHost.bumpVaultGeneration()
+					await pluginHost.abortMatching({ vaultGen: oldVaultGen })
 					await orchestrator.closeAll()
 					vault.close()
 					vault = new WorkspaceVault(updated.workspaceRootDir, {
@@ -1690,6 +1710,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
 					return
 				}
+				await pluginHost.abortMatching({ meetingId: id })
 				await orchestrator.deleteMeeting(id)
 				sendJson(res, 200, { ok: true, meetingId: id })
 				return
@@ -2056,12 +2077,34 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				const enabledSet = new Set(settings.get().enabledPlugins)
 				const plugins = pluginHost.discover(vault).map((p) => ({
 					...p.manifest,
+					source: p.source,
 					enabled: enabledSet.has(p.manifest.id),
 				}))
 				sendJson(res, 200, {
 					plugins,
 					runs: vault.listPluginRuns(),
 				})
+				return
+			}
+
+			const pluginRunCancelMatch = path.match(/^\/api\/plugins\/runs\/([^/]+)\/cancel$/)
+			if (method === 'POST' && pluginRunCancelMatch?.[1]) {
+				const runId = decodeURIComponent(pluginRunCancelMatch[1])
+				const cancelled = pluginHost.cancelRun(runId)
+				const existing = vault.getPluginRun(runId)
+				sendJson(res, 200, { ok: true, cancelled, run: existing })
+				return
+			}
+
+			const pluginRunStatusMatch = path.match(/^\/api\/plugins\/runs\/([^/]+)$/)
+			if (method === 'GET' && pluginRunStatusMatch?.[1]) {
+				const runId = decodeURIComponent(pluginRunStatusMatch[1])
+				const run = vault.getPluginRun(runId)
+				if (!run) {
+					sendJson(res, 404, { error: 'PLUGIN_RUN_NOT_FOUND' })
+					return
+				}
+				sendJson(res, 200, { run })
 				return
 			}
 
@@ -2073,15 +2116,223 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					sendJson(res, 400, { error: 'INVALID_PLUGIN_RUN', issues: parsed.error.issues })
 					return
 				}
+				if (pluginId === 'meeting-whiteboard') {
+					const discovered = pluginHost
+						.discover(vault)
+						.find((p) => p.manifest.id === 'meeting-whiteboard')
+					if (discovered?.source !== 'builtin') {
+						sendJson(res, 403, { error: 'UNTRUSTED_PLUGIN' })
+						return
+					}
+					if (!settings.get().enabledPlugins.includes('meeting-whiteboard')) {
+						sendJson(res, 403, { error: 'PLUGIN_DISABLED' })
+						return
+					}
+					if (
+						parsed.data.commandId !== 'generate-whiteboard' ||
+						parsed.data.scope !== 'meeting' ||
+						parsed.data.meetingIds.length !== 1
+					) {
+						sendJson(res, 400, { error: 'INVALID_WHITEBOARD_COMMAND' })
+						return
+					}
+					const targetId = parsed.data.meetingIds[0]
+					const lifecycle = targetId ? orchestrator.getMeetingLifecycle(targetId) : null
+					if (!lifecycle) {
+						sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
+						return
+					}
+					if (!lifecycle.notesReady) {
+						sendJson(res, 409, {
+							error: 'MEETING_NOT_READY',
+							message: '请等待会议录制结束且终版纪要生成完成后再生成逻辑白板。',
+						})
+						return
+					}
+				}
+				if (parsed.data.async) {
+					const { initialRun, done } = pluginHost.startPluginRunAsync({
+						vault,
+						llm: getLlmProvider(),
+						fastLlm: getTranslationLlmProvider(),
+						enabledPlugins: settings.get().enabledPlugins,
+						pluginId,
+						commandId: parsed.data.commandId,
+						scope: parsed.data.scope,
+						meetingIds: parsed.data.meetingIds,
+						inputs: parsed.data.inputs,
+					})
+					void done.catch(() => {})
+					sendJson(res, 202, { run: initialRun })
+					return
+				}
 				const run = await pluginHost.runPlugin({
 					vault,
 					llm: getLlmProvider(),
 					fastLlm: getTranslationLlmProvider(),
 					enabledPlugins: settings.get().enabledPlugins,
 					pluginId,
-					...parsed.data,
+					commandId: parsed.data.commandId,
+					scope: parsed.data.scope,
+					meetingIds: parsed.data.meetingIds,
+					inputs: parsed.data.inputs,
 				})
 				sendJson(res, 200, { run })
+				return
+			}
+
+			const whiteboardPreviewMatch = path.match(
+				/^\/api\/meetings\/([^/]+)\/whiteboard\/([^/]+)\/preview\.svg$/,
+			)
+			if (method === 'GET' && whiteboardPreviewMatch?.[1] && whiteboardPreviewMatch[2]) {
+				const meetingId = decodeURIComponent(whiteboardPreviewMatch[1])
+				const runId = decodeURIComponent(whiteboardPreviewMatch[2])
+				if (!settings.get().enabledPlugins.includes('meeting-whiteboard')) {
+					sendJson(res, 403, { error: 'PLUGIN_DISABLED' })
+					return
+				}
+				const run = vault.getPluginRun(runId)
+				const detail = vault.getMeetingSummary(meetingId)
+				if (
+					!run ||
+					!detail ||
+					run.pluginId !== 'meeting-whiteboard' ||
+					run.scope !== 'meeting' ||
+					run.status !== 'succeeded' ||
+					run.meetingIds.length !== 1 ||
+					run.meetingIds[0] !== meetingId
+				) {
+					sendJson(res, 404, { error: 'WHITEBOARD_NOT_FOUND' })
+					return
+				}
+				const viewerRes = run.results.find((r) => r.kind === 'viewer')
+				if (
+					viewerRes?.kind !== 'viewer' ||
+					viewerRes.viewerId !== WHITEBOARD_VIEWER_ID ||
+					viewerRes.schemaVersion !== WHITEBOARD_SCHEMA_VERSION
+				) {
+					sendJson(res, 404, { error: 'WHITEBOARD_NOT_FOUND' })
+					return
+				}
+				const runDir = join(
+					vault.meetingDir(detail.dirName),
+					'artifacts',
+					'meeting-whiteboard',
+					run.runId,
+				)
+				const previewPath = resolveSafeArtifactPath(runDir, 'preview.svg')
+				let svgText = ''
+				if (existsSync(previewPath) && !lstatSync(previewPath).isSymbolicLink()) {
+					const st = statSync(previewPath)
+					if (st.isFile() && st.size <= 512 * 1024) {
+						svgText = readFileSync(previewPath, 'utf8')
+					}
+				}
+				if (!svgText) {
+					const dataPath = resolveSafeArtifactPath(runDir, 'whiteboard.json')
+					if (!existsSync(dataPath) || lstatSync(dataPath).isSymbolicLink()) {
+						sendJson(res, 404, { error: 'WHITEBOARD_ARTIFACT_MISSING' })
+						return
+					}
+					let rawObj: unknown
+					try {
+						rawObj = JSON.parse(readFileSync(dataPath, 'utf8'))
+					} catch {
+						sendJson(res, 500, { error: 'WHITEBOARD_ARTIFACT_CORRUPTED' })
+						return
+					}
+					const parsedArt = WhiteboardArtifactSchema.safeParse(rawObj)
+					if (!parsedArt.success) {
+						sendJson(res, 500, { error: 'WHITEBOARD_ARTIFACT_CORRUPTED' })
+						return
+					}
+					svgText = renderWhiteboardPreviewSvg(parsedArt.data.board)
+				}
+				res.writeHead(200, {
+					'Content-Type': 'image/svg+xml; charset=utf-8',
+					'X-Content-Type-Options': 'nosniff',
+					'Cache-Control': 'no-store',
+					'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+				})
+				res.end(svgText)
+				return
+			}
+
+			const whiteboardDataMatch = path.match(/^\/api\/meetings\/([^/]+)\/whiteboard\/([^/]+)$/)
+			if (method === 'GET' && whiteboardDataMatch?.[1] && whiteboardDataMatch[2]) {
+				const meetingId = decodeURIComponent(whiteboardDataMatch[1])
+				const runId = decodeURIComponent(whiteboardDataMatch[2])
+				if (!settings.get().enabledPlugins.includes('meeting-whiteboard')) {
+					sendJson(res, 403, { error: 'PLUGIN_DISABLED' })
+					return
+				}
+				const run = vault.getPluginRun(runId)
+				const detail = vault.getMeetingSummary(meetingId)
+				if (
+					!run ||
+					!detail ||
+					run.pluginId !== 'meeting-whiteboard' ||
+					run.scope !== 'meeting' ||
+					run.status !== 'succeeded' ||
+					run.meetingIds.length !== 1 ||
+					run.meetingIds[0] !== meetingId
+				) {
+					sendJson(res, 404, { error: 'WHITEBOARD_NOT_FOUND' })
+					return
+				}
+				const viewerRes = run.results.find((r) => r.kind === 'viewer')
+				if (
+					viewerRes?.kind !== 'viewer' ||
+					viewerRes.viewerId !== WHITEBOARD_VIEWER_ID ||
+					viewerRes.schemaVersion !== WHITEBOARD_SCHEMA_VERSION
+				) {
+					sendJson(res, 404, { error: 'WHITEBOARD_NOT_FOUND' })
+					return
+				}
+				const runDir = join(
+					vault.meetingDir(detail.dirName),
+					'artifacts',
+					'meeting-whiteboard',
+					run.runId,
+				)
+				const dataPath = resolveSafeArtifactPath(runDir, 'whiteboard.json')
+				if (!existsSync(dataPath) || lstatSync(dataPath).isSymbolicLink()) {
+					sendJson(res, 404, { error: 'WHITEBOARD_ARTIFACT_MISSING' })
+					return
+				}
+				const st = statSync(dataPath)
+				if (!st.isFile() || st.size > 4 * 1024 * 1024) {
+					sendJson(res, 404, { error: 'WHITEBOARD_ARTIFACT_INVALID' })
+					return
+				}
+				const rawBytes = readFileSync(dataPath)
+				const actualSha = createHash('sha256').update(rawBytes).digest('hex')
+				if (actualSha !== viewerRes.sha256) {
+					sendJson(res, 500, { error: 'WHITEBOARD_CHECKSUM_MISMATCH' })
+					return
+				}
+				let rawObj: unknown
+				try {
+					rawObj = JSON.parse(rawBytes.toString('utf8'))
+				} catch {
+					sendJson(res, 500, { error: 'WHITEBOARD_ARTIFACT_CORRUPTED' })
+					return
+				}
+				const parsedArt = WhiteboardArtifactSchema.safeParse(rawObj)
+				if (
+					!parsedArt.success ||
+					parsedArt.data.meetingId !== meetingId ||
+					parsedArt.data.runId !== runId
+				) {
+					sendJson(res, 500, { error: 'WHITEBOARD_ARTIFACT_CORRUPTED' })
+					return
+				}
+				res.writeHead(200, {
+					'Content-Type': 'application/json; charset=utf-8',
+					'X-Content-Type-Options': 'nosniff',
+					'Cache-Control': 'no-store',
+				})
+				res.end(rawBytes)
 				return
 			}
 
@@ -2232,6 +2483,8 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		broadcast,
 		async close() {
 			syncEngine.close()
+			pluginHost.bumpVaultGeneration()
+			await pluginHost.drainActiveRuns()
 			clearInterval(wsKeepaliveTimer)
 			for (const client of wsClients) {
 				client.terminate()

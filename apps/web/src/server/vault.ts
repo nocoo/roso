@@ -511,6 +511,17 @@ function computeMeetingSyncStatus(
 	return 'local'
 }
 
+export function isLocalOnlyPluginRun(run: PluginRunRecord): boolean {
+	if (run.localOnly) return true
+	return run.results.some((r) => r.kind === 'viewer' && r.localOnly !== false)
+}
+
+export function countPluginRunDeliverables(run: PluginRunRecord): number {
+	const count = run.results.filter((r) => r.kind === 'file' || r.kind === 'viewer').length
+	if (count > 0) return count
+	return run.status === 'succeeded' ? 1 : 0
+}
+
 export class WorkspaceVault {
 	readonly rootDir: string
 	private readonly db: DatabaseSync
@@ -539,6 +550,7 @@ export class WorkspaceVault {
 
 		this.db = new DatabaseSync(join(rootDir, '.roso', 'roso.sqlite'))
 		initializeVaultDatabase(this.db)
+		this.failStaleRunningPluginRuns()
 	}
 
 	private avatarsDir(): string {
@@ -4595,8 +4607,8 @@ export class WorkspaceVault {
 	}
 
 	savePluginRun(run: PluginRunRecord): void {
-		const fileCount =
-			run.results.filter((r) => r.kind === 'file').length || (run.status === 'succeeded' ? 1 : 0)
+		const fileCount = countPluginRunDeliverables(run)
+		const localOnly = isLocalOnlyPluginRun(run)
 		this.transaction(() => {
 			this.db
 				.prepare(
@@ -4647,10 +4659,57 @@ export class WorkspaceVault {
 				`)
 				for (const meetingId of linkedIds) {
 					recalcStmt.run(meetingId, meetingId)
-					this.markSyncDirty('meeting', meetingId, 'upsert')
+					if (!localOnly) {
+						this.markSyncDirty('meeting', meetingId, 'upsert')
+					}
 				}
 			}
 		})
+	}
+
+	getPluginRun(runId: string): PluginRunRecord | null {
+		const row = this.db.prepare('SELECT run_json FROM plugin_runs WHERE run_id = ?').get(runId) as
+			| { run_json: string }
+			| undefined
+		if (!row) return null
+		try {
+			return JSON.parse(row.run_json) as PluginRunRecord
+		} catch {
+			return null
+		}
+	}
+
+	failStaleRunningPluginRuns(): number {
+		const rows = this.db
+			.prepare("SELECT run_id, run_json FROM plugin_runs WHERE status IN ('running', 'queued')")
+			.all() as Array<{ run_id: string; run_json: string }>
+		if (rows.length === 0) return 0
+		let updated = 0
+		this.transaction(() => {
+			for (const row of rows) {
+				try {
+					const parsed = JSON.parse(row.run_json) as PluginRunRecord
+					const failed: PluginRunRecord = {
+						...parsed,
+						status: 'failed',
+						cancelled: true,
+						results: [],
+						error: parsed.error || 'Interrupted by daemon restart',
+					}
+					this.db
+						.prepare(
+							`UPDATE plugin_runs
+							 SET status = 'failed', file_count = 0, run_json = ?
+							 WHERE run_id = ?`,
+						)
+						.run(JSON.stringify(failed), row.run_id)
+					updated += 1
+				} catch {
+					// Skip unparseable rows
+				}
+			}
+		})
+		return updated
 	}
 
 	listPluginRuns(limit = 200): PluginRunRecord[] {
@@ -5148,6 +5207,13 @@ export class WorkspaceVault {
 			lifecycle: _lc,
 			...summary
 		} = detail
+		const syncableRuns = pluginRuns.filter(
+			(run) => run.scope === 'meeting' && run.status === 'succeeded' && !isLocalOnlyPluginRun(run),
+		)
+		const syncableArtifactCount = syncableRuns.reduce(
+			(sum, run) => sum + countPluginRunDeliverables(run),
+			0,
+		)
 		const blobs = this.listMeetingSyncBlobs(meetingId).map((b) => ({
 			kind: b.kind,
 			slot: b.slot,
@@ -5159,12 +5225,15 @@ export class WorkspaceVault {
 		}))
 		return {
 			schemaVersion: 1,
-			meeting: summary,
+			meeting: {
+				...summary,
+				artifactCount: syncableArtifactCount,
+			},
 			turns,
 			workspace,
 			annotations,
 			notes,
-			pluginRuns,
+			pluginRuns: syncableRuns,
 			...(rosoProgress ? { rosoProgress } : {}),
 			...(contextState.sections.length > 0
 				? { externalContextSections: contextState.sections }
@@ -5463,9 +5532,8 @@ export class WorkspaceVault {
 			})
 
 			for (const run of bundle.pluginRuns ?? []) {
-				const fileCount =
-					run.results.filter((r) => r.kind === 'file').length ||
-					(run.status === 'succeeded' ? 1 : 0)
+				if (isLocalOnlyPluginRun(run)) continue
+				const fileCount = countPluginRunDeliverables(run)
 				this.db
 					.prepare(
 						`INSERT INTO plugin_runs (
@@ -5490,6 +5558,22 @@ export class WorkspaceVault {
 					.prepare('INSERT OR IGNORE INTO plugin_run_meetings (run_id, meeting_id) VALUES (?, ?)')
 					.run(run.runId, m.id)
 			}
+
+			// Recompute artifact_count from merged SQLite runs so local-only whiteboards remain preserved
+			this.db
+				.prepare(
+					`UPDATE meetings
+					 SET artifact_count = COALESCE((
+						SELECT SUM(pr.file_count)
+						FROM plugin_run_meetings prm
+						JOIN plugin_runs pr ON pr.run_id = prm.run_id
+						WHERE prm.meeting_id = ?
+						  AND pr.status = 'succeeded'
+						  AND pr.scope = 'meeting'
+					 ), 0)
+					 WHERE id = ?`,
+				)
+				.run(m.id, m.id)
 
 			for (const b of bundle.blobs ?? []) {
 				this.upsertSyncBlob({

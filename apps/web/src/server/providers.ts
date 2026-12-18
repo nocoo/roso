@@ -276,6 +276,7 @@ export interface LlmProvider {
 		systemPrompt: string
 		userPrompt: string
 		reasoningEffort?: ReasoningEffort
+		signal?: AbortSignal
 		onUsage?: (usage: LlmTokenUsage) => void
 	}): Promise<string>
 	generateWithTools(options: {
@@ -2710,11 +2711,13 @@ export class MagpieLlmProvider implements LlmProvider {
 		systemPrompt: string
 		userPrompt: string
 		reasoningEffort?: ReasoningEffort
+		signal?: AbortSignal
 		onUsage?: (usage: LlmTokenUsage) => void
 	}): Promise<string> {
 		const res = await this.fetchFn(`${this.baseUrl}/chat/completions`, {
 			method: 'POST',
 			headers: this.headers(),
+			signal: options.signal,
 			body: JSON.stringify({
 				model: this.model,
 				messages: [
@@ -2952,8 +2955,12 @@ export class MockLlmProvider implements LlmProvider {
 	async generateText(options: {
 		systemPrompt: string
 		userPrompt: string
+		signal?: AbortSignal
 		onUsage?: (usage: LlmTokenUsage) => void
 	}): Promise<string> {
+		if (options.signal?.aborted) {
+			throw new DOMException('Aborted', 'AbortError')
+		}
 		const out = this.computeMockText(options)
 		options.onUsage?.({
 			inputTokens: estimateTokenCount(`${options.systemPrompt}\n${options.userPrompt}`),
@@ -2966,6 +2973,160 @@ export class MockLlmProvider implements LlmProvider {
 	}
 
 	private computeMockText(options: { systemPrompt: string; userPrompt: string }): string {
+		if (options.systemPrompt.includes('MEETING_WHITEBOARD_EXTRACTOR_V1')) {
+			const dataMatch = options.userPrompt.match(/<MEETING_DATA>\s*([\s\S]*?)\s*<\/MEETING_DATA>/)
+			let parsedInput: {
+				meetingId?: string
+				title?: string
+				scene?: string
+				createdAt?: string
+				candidateSpeakers?: Array<{
+					speakerKey: string
+					displayName: string
+					track: string
+					identityKind: string
+				}>
+				notes?: {
+					overview?: string
+					decisions?: string[]
+					actions?: Array<{ id: string; text: string; owner?: string; done: boolean }>
+					risks?: string[]
+				}
+				turns?: Array<{
+					turnId: string
+					at: string
+					startMs: number
+					track: 'mic' | 'remote'
+					speakerKey: string
+					speaker: string
+					text: string
+				}>
+			} = {}
+			if (dataMatch?.[1]) {
+				try {
+					parsedInput = JSON.parse(dataMatch[1]) as typeof parsedInput
+				} catch {
+					parsedInput = {}
+				}
+			}
+			const meetingId = parsedInput.meetingId ?? 'meeting-1'
+			const activeSpeakers = (parsedInput.candidateSpeakers ?? []).filter(
+				(s) => s.identityKind !== 'mentioned_only',
+			)
+			const turns = parsedInput.turns ?? []
+			const firstTurn = turns[0]
+			const secondTurn = turns[1] ?? firstTurn
+			const primaryKey =
+				firstTurn?.speakerKey ?? activeSpeakers[0]?.speakerKey ?? `${meetingId}::mic::我`
+			const secondaryKey =
+				secondTurn?.speakerKey ??
+				activeSpeakers[1]?.speakerKey ??
+				activeSpeakers[0]?.speakerKey ??
+				primaryKey
+			const decisions = parsedInput.notes?.decisions ?? []
+			const risks = parsedInput.notes?.risks ?? []
+			const overview =
+				parsedInput.notes?.overview?.trim() || '围绕双库隔离与插件化输出方案完成关键架构对齐。'
+
+			return JSON.stringify({
+				meetingId,
+				title: parsedInput.title ?? '会议白板',
+				scene: parsedInput.scene ?? '技术评审',
+				createdAt: parsedInput.createdAt ?? new Date().toISOString(),
+				participants: [],
+				topics: [
+					{
+						id: 'topic-architecture',
+						slug: 'architecture',
+						title: '存储隔离与插件架构方案',
+						status: decisions.length > 0 ? 'decided' : 'open',
+						pattern: 'option_tradeoff',
+						viewpoints: [
+							{
+								id: 'vp-1',
+								speakerKey: primaryKey,
+								stance: 'proposal',
+								claim: firstTurn?.text.slice(0, 72) || overview.slice(0, 72),
+								evidenceRefs: firstTurn
+									? [
+											{
+												sourceKind: 'turn',
+												meetingId,
+												turnId: firstTurn.turnId,
+												quoteExcerpt: firstTurn.text.slice(0, 80),
+											},
+										]
+									: [
+											{
+												sourceKind: 'note',
+												meetingId,
+												quoteExcerpt: overview.slice(0, 80),
+											},
+										],
+							},
+							{
+								id: 'vp-2',
+								speakerKey: secondaryKey,
+								stance: risks.length > 0 ? 'question' : 'support',
+								claim:
+									secondTurn?.text.slice(0, 72) ||
+									decisions[0]?.slice(0, 72) ||
+									'确认按只读不可变包与懒加载查看器分步推进',
+								evidenceRefs: secondTurn
+									? [
+											{
+												sourceKind: 'turn',
+												meetingId,
+												turnId: secondTurn.turnId,
+												quoteExcerpt: secondTurn.text.slice(0, 80),
+											},
+										]
+									: [
+											{
+												sourceKind: 'note',
+												meetingId,
+												quoteExcerpt: (decisions[0] ?? overview).slice(0, 80),
+											},
+										],
+							},
+						],
+						logicNodes: [
+							{
+								id: 'n-context',
+								label: '本地数据隔离基线',
+								kind: 'concept',
+								speakerKeys: [primaryKey],
+							},
+							{
+								id: 'n-decision',
+								label: (decisions[0] ?? '确定按单机只读 MVP 落地').slice(0, 32),
+								kind: 'decision',
+								speakerKeys: [secondaryKey],
+							},
+						],
+						logicEdges: [
+							{
+								id: 'e-1',
+								from: 'n-context',
+								to: 'n-decision',
+								relation: 'leads_to',
+								label: '收敛结论',
+							},
+						],
+						summaryCard: {
+							headline: '核心方案与边界收敛',
+							conclusion: overview,
+							metrics: [],
+							comparisons: [],
+							risks: risks.slice(0, 3),
+							openQuestions: [],
+						},
+					},
+				],
+				crossLinks: [],
+				actionsSnapshot: parsedInput.notes?.actions ?? [],
+			})
+		}
 		if (options.systemPrompt.includes('TRANSCRIPT_REFINER')) {
 			const jsonMatch = options.userPrompt.match(/TURNS_JSON:\s*(\[[\s\S]*\])/)
 			if (jsonMatch?.[1]) {

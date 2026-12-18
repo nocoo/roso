@@ -1,0 +1,29 @@
+{
+	"id": "meeting-whiteboard",
+	"name": "AI 逻辑白板",
+	"version": "0.1.0",
+	"description": "基于完整会后纪要与逐字稿，梳理议题逻辑、人物立场矩阵与可溯源证据白板（本机只读懒加载）",
+	"runtime": {
+		"kind": "node",
+		"entry": "index.mjs"
+	},
+	"scopes": ["meeting"],
+	"stages": ["post"],
+	"permissions": [
+		"meta:read",
+		"workspace:read",
+		"notes:read",
+		"transcript:read",
+		"annotations:read",
+		"llm:invoke",
+		"artifacts:write"
+	],
+	"commands": [
+		{
+			"id": "generate-whiteboard",
+			"scope": "meeting",
+			"stage": "post",
+			"label": "生成逻辑白板"
+		}
+	]
+}

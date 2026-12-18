@@ -709,6 +709,7 @@ export interface PluginManifest {
 	name: string
 	version: string
 	description: string
+	source?: 'builtin' | 'workspace'
 	runtime: { kind: 'node'; entry: string } | { kind: 'stdio'; command: string; args: string[] }
 	scopes: PluginScope[]
 	stages?: PluginStage[]
@@ -720,6 +721,14 @@ export interface PluginSlide {
 	title: string
 	bullets: string[]
 	notes: string
+}
+
+export interface WhiteboardViewerStats {
+	topics: number
+	speakers: number
+	viewpoints: number
+	nodes: number
+	truncated?: boolean
 }
 
 export type PluginResult =
@@ -752,6 +761,18 @@ export type PluginResult =
 			targetId: string
 			suggestedNote: string
 	  }
+	| {
+			kind: 'viewer'
+			viewerId: 'meeting-whiteboard-v1'
+			schemaVersion: 1
+			title: string
+			dataArtifactRelPath: string
+			previewSvgRelPath?: string
+			sha256: string
+			sizeBytes: number
+			localOnly?: boolean
+			stats?: WhiteboardViewerStats
+	  }
 
 export interface PluginRunRecord {
 	runId: string
@@ -764,6 +785,8 @@ export interface PluginRunRecord {
 	currentStep: number
 	results: PluginResult[]
 	error?: string
+	cancelled?: boolean
+	localOnly?: boolean
 	createdAt: string
 }
 
