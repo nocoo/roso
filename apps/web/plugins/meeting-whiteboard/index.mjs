@@ -44,6 +44,8 @@ export async function execute(ctx) {
 			ctx.invokeLlm({
 				systemPrompt: req.systemPrompt,
 				userPrompt: req.userPrompt,
+				reasoningEffort: req.reasoningEffort,
+				fast: req.fast,
 				signal: req.signal,
 			}),
 		reportProgress: (step, msg) => ctx.reportProgress(step, msg),

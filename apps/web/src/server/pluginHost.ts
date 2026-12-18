@@ -529,7 +529,7 @@ export class PluginHost {
 	): Promise<PluginRunRecord> {
 		const runVaultGen = this.vaultGeneration
 		const controller = new AbortController()
-		const timeoutMs = options.timeoutMs ?? (prepared.immutablePackage ? 180_000 : undefined)
+		const timeoutMs = options.timeoutMs ?? (prepared.immutablePackage ? 135_000 : undefined)
 		const timeoutTimer =
 			timeoutMs && timeoutMs > 0
 				? setTimeout(() => {

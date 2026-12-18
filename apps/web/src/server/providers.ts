@@ -2975,147 +2975,120 @@ export class MockLlmProvider implements LlmProvider {
 	private computeMockText(options: { systemPrompt: string; userPrompt: string }): string {
 		if (options.systemPrompt.includes('MEETING_WHITEBOARD_EXTRACTOR_V1')) {
 			const dataMatch = options.userPrompt.match(/<MEETING_DATA>\s*([\s\S]*?)\s*<\/MEETING_DATA>/)
-			let parsedInput: {
-				meetingId?: string
-				title?: string
-				scene?: string
-				createdAt?: string
-				candidateSpeakers?: Array<{
-					speakerKey: string
-					displayName: string
-					track: string
-					identityKind: string
-				}>
-				notes?: {
-					overview?: string
-					decisions?: string[]
-					actions?: Array<{ id: string; text: string; owner?: string; done: boolean }>
-					risks?: string[]
-				}
-				turns?: Array<{
-					turnId: string
-					at: string
-					startMs: number
-					track: 'mic' | 'remote'
-					speakerKey: string
-					speaker: string
-					text: string
-				}>
-			} = {}
-			if (dataMatch?.[1]) {
+			const body = dataMatch?.[1]?.trim() ?? ''
+			const speakerAliases: string[] = []
+			const compactTurns: Array<{ alias: string; speaker: string; text: string }> = []
+			const decisions: string[] = []
+			const risks: string[] = []
+			let overview = ''
+
+			if (body.startsWith('{')) {
 				try {
-					parsedInput = JSON.parse(dataMatch[1]) as typeof parsedInput
+					const parsed = JSON.parse(body) as {
+						candidateSpeakers?: Array<{ speakerKey: string; identityKind: string }>
+						notes?: { overview?: string; decisions?: string[]; risks?: string[] }
+						turns?: Array<{ turnId: string; speakerKey: string; text: string }>
+					}
+					for (const sp of parsed.candidateSpeakers ?? []) {
+						if (sp.identityKind !== 'mentioned_only') speakerAliases.push(sp.speakerKey)
+					}
+					for (const t of parsed.turns ?? []) {
+						compactTurns.push({ alias: t.turnId, speaker: t.speakerKey, text: t.text })
+					}
+					overview = parsed.notes?.overview?.trim() ?? ''
+					decisions.push(...(parsed.notes?.decisions ?? []))
+					risks.push(...(parsed.notes?.risks ?? []))
 				} catch {
-					parsedInput = {}
+					// Fallback below
+				}
+			} else {
+				let section = ''
+				for (const line of body.split('\n')) {
+					const trimmed = line.trim()
+					if (!trimmed) continue
+					if (
+						trimmed === 'SPEAKERS:' ||
+						trimmed === 'NOTES:' ||
+						trimmed === 'ANNOTATIONS:' ||
+						trimmed === 'TRANSCRIPT:'
+					) {
+						section = trimmed
+						continue
+					}
+					if (section === 'SPEAKERS:') {
+						const eq = trimmed.indexOf('=')
+						if (eq > 0) speakerAliases.push(trimmed.slice(0, eq).trim())
+					} else if (section === 'NOTES:') {
+						if (trimmed.startsWith('overview:')) overview = trimmed.slice('overview:'.length).trim()
+						else if (trimmed.startsWith('decision:')) {
+							decisions.push(trimmed.slice('decision:'.length).trim())
+						} else if (trimmed.startsWith('risk:')) {
+							risks.push(trimmed.slice('risk:'.length).trim())
+						}
+					} else if (section === 'TRANSCRIPT:') {
+						const parts = trimmed.split('|')
+						if (parts.length >= 4) {
+							compactTurns.push({
+								alias: parts[0] ?? 'T1',
+								speaker: parts[2] ?? 'S1',
+								text: parts
+									.slice(3)
+									.join('|')
+									.replace(/\s*\[!\]$/, '')
+									.trim(),
+							})
+						}
+					}
 				}
 			}
-			const meetingId = parsedInput.meetingId ?? 'meeting-1'
-			const activeSpeakers = (parsedInput.candidateSpeakers ?? []).filter(
-				(s) => s.identityKind !== 'mentioned_only',
-			)
-			const turns = parsedInput.turns ?? []
-			const firstTurn = turns[0]
-			const secondTurn = turns[1] ?? firstTurn
-			const primaryKey =
-				firstTurn?.speakerKey ?? activeSpeakers[0]?.speakerKey ?? `${meetingId}::mic::我`
-			const secondaryKey =
-				secondTurn?.speakerKey ??
-				activeSpeakers[1]?.speakerKey ??
-				activeSpeakers[0]?.speakerKey ??
-				primaryKey
-			const decisions = parsedInput.notes?.decisions ?? []
-			const risks = parsedInput.notes?.risks ?? []
-			const overview =
-				parsedInput.notes?.overview?.trim() || '围绕双库隔离与插件化输出方案完成关键架构对齐。'
+
+			const firstTurn = compactTurns[0]
+			const secondTurn = compactTurns[1] ?? firstTurn
+			const primarySpeaker = firstTurn?.speaker ?? speakerAliases[0] ?? 'S1'
+			const secondarySpeaker =
+				secondTurn?.speaker ?? speakerAliases[1] ?? speakerAliases[0] ?? primarySpeaker
+			const effectiveOverview = overview || '围绕双库隔离与插件化输出方案完成关键架构对齐。'
 
 			return JSON.stringify({
-				meetingId,
-				title: parsedInput.title ?? '会议白板',
-				scene: parsedInput.scene ?? '技术评审',
-				createdAt: parsedInput.createdAt ?? new Date().toISOString(),
-				participants: [],
 				topics: [
 					{
-						id: 'topic-architecture',
-						slug: 'architecture',
 						title: '存储隔离与插件架构方案',
 						status: decisions.length > 0 ? 'decided' : 'open',
 						pattern: 'option_tradeoff',
 						viewpoints: [
 							{
-								id: 'vp-1',
-								speakerKey: primaryKey,
+								s: primarySpeaker,
 								stance: 'proposal',
-								claim: firstTurn?.text.slice(0, 72) || overview.slice(0, 72),
-								evidenceRefs: firstTurn
-									? [
-											{
-												sourceKind: 'turn',
-												meetingId,
-												turnId: firstTurn.turnId,
-												quoteExcerpt: firstTurn.text.slice(0, 80),
-											},
-										]
-									: [
-											{
-												sourceKind: 'note',
-												meetingId,
-												quoteExcerpt: overview.slice(0, 80),
-											},
-										],
+								claim: firstTurn?.text.slice(0, 72) || effectiveOverview.slice(0, 72),
+								...(firstTurn
+									? { t: [firstTurn.alias], q: firstTurn.text.slice(0, 40) }
+									: { q: effectiveOverview.slice(0, 40) }),
 							},
 							{
-								id: 'vp-2',
-								speakerKey: secondaryKey,
+								s: secondarySpeaker,
 								stance: risks.length > 0 ? 'question' : 'support',
 								claim:
 									secondTurn?.text.slice(0, 72) ||
 									decisions[0]?.slice(0, 72) ||
 									'确认按只读不可变包与懒加载查看器分步推进',
-								evidenceRefs: secondTurn
-									? [
-											{
-												sourceKind: 'turn',
-												meetingId,
-												turnId: secondTurn.turnId,
-												quoteExcerpt: secondTurn.text.slice(0, 80),
-											},
-										]
-									: [
-											{
-												sourceKind: 'note',
-												meetingId,
-												quoteExcerpt: (decisions[0] ?? overview).slice(0, 80),
-											},
-										],
+								...(secondTurn
+									? { t: [secondTurn.alias], q: secondTurn.text.slice(0, 40) }
+									: { q: (decisions[0] ?? effectiveOverview).slice(0, 40) }),
 							},
 						],
-						logicNodes: [
+						nodes: [
+							{ id: 'n1', kind: 'concept', label: '本地数据隔离基线', s: [primarySpeaker] },
 							{
-								id: 'n-context',
-								label: '本地数据隔离基线',
-								kind: 'concept',
-								speakerKeys: [primaryKey],
-							},
-							{
-								id: 'n-decision',
-								label: (decisions[0] ?? '确定按单机只读 MVP 落地').slice(0, 32),
+								id: 'n2',
 								kind: 'decision',
-								speakerKeys: [secondaryKey],
+								label: (decisions[0] ?? '确定按单机只读 MVP 落地').slice(0, 32),
+								s: [secondarySpeaker],
 							},
 						],
-						logicEdges: [
-							{
-								id: 'e-1',
-								from: 'n-context',
-								to: 'n-decision',
-								relation: 'leads_to',
-								label: '收敛结论',
-							},
-						],
-						summaryCard: {
+						edges: [{ from: 'n1', to: 'n2', rel: 'leads_to', label: '收敛结论' }],
+						summary: {
 							headline: '核心方案与边界收敛',
-							conclusion: overview,
+							conclusion: effectiveOverview,
 							metrics: [],
 							comparisons: [],
 							risks: risks.slice(0, 3),
@@ -3124,7 +3097,6 @@ export class MockLlmProvider implements LlmProvider {
 					},
 				],
 				crossLinks: [],
-				actionsSnapshot: parsedInput.notes?.actions ?? [],
 			})
 		}
 		if (options.systemPrompt.includes('TRANSCRIPT_REFINER')) {
