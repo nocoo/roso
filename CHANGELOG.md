@@ -2,6 +2,12 @@
 
 All notable changes to Rosō are documented in this file.
 
+## [0.3.3] - 2026-12-19
+
+### Fixed
+
+- Raise `bun test` timeout to 60s in `apps/web/scripts/run-tests.ts` to match `node:test` and avoid headless Chromium render timeouts in `transcript-export` tests (`ad5d006`).
+
 ## [0.3.2] - 2026-12-19
 
 ### Changed
