@@ -27,7 +27,7 @@ Docs: [README](README.md) · [Architecture](docs/01-architecture.md) · [Audio &
 
 ## Quality Exceptions
 
-Follows `system1-quality` ([quality-slots.yml](.github/workflows/quality-slots.yml), `base-ci v2026.28`); `quality / Z1: Gate` required on `main`.
+Follows `system1-quality` ([quality-slots.yml](.github/workflows/quality-slots.yml), `base-ci v2026.29`); `quality / Z1: Gate` required on `main`.
 
 - `L2 Runtime`: `N/A` (Node.js; `node:sqlite` in `L1`/`L3`, real Node daemon/CLI verified in `P1: Package`). Live replay (`bun run verify:replay`): `manual`.
 - `L1 Unit`: aggregate `>= 90%` lines / `>= 90%` funcs via Bun LCOV (`lcov_gate.ts` + `source-globs`) in `apps/web/src/` (excl. `.tsx`, `use*`, `types.ts`, `src/cli/`, `src/server/index.ts`). Bun LCOV emits no `BRF/BRH` branch records; branch thresholds are not gated in CI.
