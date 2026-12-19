@@ -40,17 +40,19 @@ if (files.length === 0) {
 
 const repoRoot = resolve(import.meta.dirname, '../../..')
 const rootedFiles = files.map((file) => `apps/web/${file}`)
+// Match node:test's generous limit; transcript-export invokes headless Chrome with a 20s render timeout.
 const args =
 	selection === 'unit'
 		? [
 				'test',
+				'--timeout=60000',
 				'--coverage',
 				'--coverage-reporter=text',
 				'--coverage-reporter=lcov',
 				'--coverage-dir=apps/web/coverage',
 				...rootedFiles,
 			]
-		: ['test', ...rootedFiles]
+		: ['test', '--timeout=60000', ...rootedFiles]
 
 const result = spawnSync('bun', args, { cwd: repoRoot, stdio: 'inherit' })
 process.exit(result.status ?? 1)
