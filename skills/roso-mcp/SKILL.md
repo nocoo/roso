@@ -9,7 +9,7 @@ Rosō embeds a zero-dependency **stateless Streamable HTTP JSON-RPC 2.0 MCP Serv
 
 ## Prerequisites & Host Configuration
 
-1. Ensure the local Rosō daemon is running (`pnpm run daemon`, default `http://127.0.0.1:37068`; MCP is automatically live at `http://127.0.0.1:37068/mcp`).
+1. Ensure the local Rosō daemon is running (`bun run daemon`, default `http://127.0.0.1:37068`; MCP is automatically live at `http://127.0.0.1:37068/mcp`).
 2. Point any external MCP host (Antigravity / Claude Code / Cursor / Codex) at the loopback HTTP URL:
 
 ```json
@@ -196,9 +196,9 @@ Example `upsert_meeting` tool arguments:
 For shell scripts and cron jobs without an MCP client ([apps/web/src/cli/index.ts](../../apps/web/src/cli/index.ts)):
 
 ```sh
-pnpm run roso -- meetings upsert --external-key cal:101 --title "Weekly Sync" --start 2026-12-19T02:00:00Z --end 2026-12-19T03:00:00Z --series "Engineering" --attendees-json '[{"name":"Alice","title":"Staff Engineer","background":"Leads platform"}]' --agenda-file ./agenda.md
-pnpm run roso -- meetings attach <meetingId> --section prep-brief --title "Prep" --file ./brief.md
-pnpm run roso -- actions list --status open
+bun run roso -- meetings upsert --external-key cal:101 --title "Weekly Sync" --start 2026-12-19T02:00:00Z --end 2026-12-19T03:00:00Z --series "Engineering" --attendees-json '[{"name":"Alice","title":"Staff Engineer","background":"Leads platform"}]' --agenda-file ./agenda.md
+bun run roso -- meetings attach <meetingId> --section prep-brief --title "Prep" --file ./brief.md
+bun run roso -- actions list --status open
 ```
 
 ## Verification & Troubleshooting

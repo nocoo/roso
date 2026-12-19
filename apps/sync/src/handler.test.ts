@@ -1047,7 +1047,8 @@ describe('roso-sync Worker HTTP end-to-end', () => {
 			)
 			assert.match(
 				planText('SELECT COUNT(*) FROM tags WHERE user_id = ? AND deleted_at IS NULL', 'usr_1'),
-				/COVERING INDEX idx_tags_user_active_name/,
+				// SQLite 3.55 reports COVERING INDEX for partial indexes; 3.54 reports INDEX.
+				/(?:COVERING )?INDEX idx_tags_user_active_name/,
 			)
 			assert.match(
 				planText(
@@ -1062,7 +1063,7 @@ describe('roso-sync Worker HTTP end-to-end', () => {
 					'SELECT COUNT(*) FROM vault_ai_threads WHERE user_id = ? AND deleted_at IS NULL',
 					'usr_1',
 				),
-				/COVERING INDEX idx_vault_ai_threads_user_active/,
+				/(?:COVERING )?INDEX idx_vault_ai_threads_user_active/,
 			)
 			assert.match(
 				planText('SELECT r2_key FROM blobs WHERE user_id = ? AND meeting_id = ?', 'usr_1', 'mtg-1'),

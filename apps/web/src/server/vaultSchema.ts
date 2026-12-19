@@ -1027,8 +1027,7 @@ export function rebuildMeetingFtsRow(
 
 export function deleteMeetingFtsRow(db: DatabaseSync, meetingId: string): void {
 	const row = db.prepare('SELECT rowid AS row_id FROM meetings WHERE id = ?').get(meetingId) as
-		| { row_id: number }
-		| undefined
+		{ row_id: number } | undefined
 	if (row) {
 		db.prepare('DELETE FROM meetings_fts WHERE rowid = ?').run(Number(row.row_id))
 	} else {

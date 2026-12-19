@@ -1,0 +1,48 @@
+[fmt]
+useTabs = true
+printWidth = 100
+singleQuote = true
+semi = false
+ignorePatterns = [
+	"**/*.md",
+	"**/*.toml",
+	"**/*.yml",
+	"**/*.yaml",
+	"bun.lock",
+	".github/workflows/**",
+	"evals/**/runs/**",
+	".agents/skills/**",
+	"skills/**",
+	"apps/web/index.html",
+]
+
+[lint]
+maxWarnings = 0
+
+[lint.rules]
+"bun:test/no-focused-tests" = "error"
+"bun:test/no-disabled-tests" = "error"
+
+[[lint.overrides]]
+files = ["**/*.test.ts"]
+rules = { "no-restricted-properties" = ["error", { object = "it", property = "only" }, { object = "it", property = "skip" }, { object = "test", property = "only" }, { object = "test", property = "skip" }, { object = "describe", property = "only" }, { object = "describe", property = "skip" }] }
+
+[test]
+coverageSkipTestFiles = true
+coverageReporter = ["text", "lcov"]
+coveragePathIgnorePatterns = [
+	"**/node_modules/**",
+	"**/*.d.ts",
+	"**/*.test.ts",
+	"**/*.tsx",
+	"**/use*.ts",
+	"**/src/cli/**",
+	"**/src/server/index.ts",
+	"**/src/shared/types.ts",
+	"**/plugins/**",
+	"**/scripts/**",
+	"apps/sync/**",
+	"../sync/**",
+	"/private/var/**",
+	"/tmp/**",
+]

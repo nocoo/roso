@@ -915,13 +915,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			if (method === 'POST' && path === '/api/settings/test') {
 				const body = (await readJsonBody(req)) as {
 					target?:
-						| 'llm'
-						| 'translationLlm'
-						| 'stt'
-						| 'kiwy'
-						| 'audioIntel'
-						| 'liveTranslate'
-						| 'cloudSync'
+						'llm' | 'translationLlm' | 'stt' | 'kiwy' | 'audioIntel' | 'liveTranslate' | 'cloudSync'
 				}
 				if (body.target === 'cloudSync') {
 					sendJson(res, 200, await syncEngine.probeConnection())
@@ -1447,12 +1441,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					status: rawStatus as MeetingStatus | undefined,
 					scene: rawScene as MeetingScene | undefined,
 					syncStatus: rawSyncStatus as
-						| 'synced'
-						| 'unsynced'
-						| 'pending'
-						| 'local'
-						| 'live'
-						| undefined,
+						'synced' | 'unsynced' | 'pending' | 'local' | 'live' | undefined,
 					updatedSince,
 					cursor,
 					scheduledFrom,
@@ -1565,10 +1554,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			if (method === 'GET' && meetingMarkdownMatch?.[1] && meetingMarkdownMatch[2]) {
 				const idOrKey = decodeURIComponent(meetingMarkdownMatch[1])
 				const doc = meetingMarkdownMatch[2] as
-					| 'context.md'
-					| 'notes.md'
-					| 'workspace.md'
-					| 'transcript.md'
+					'context.md' | 'notes.md' | 'workspace.md' | 'transcript.md'
 				const result = vault.readMeetingMarkdown(idOrKey, doc)
 				if (!result) {
 					sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
@@ -2156,10 +2142,10 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					: message.includes('traversal') || message.includes('disabled')
 						? 403
 						: message.includes('sealed') ||
-								message.includes('SyntaxError') ||
-								message.includes('after completion') ||
-								message.includes('cannot be empty') ||
-								message.includes('not configured')
+							  message.includes('SyntaxError') ||
+							  message.includes('after completion') ||
+							  message.includes('cannot be empty') ||
+							  message.includes('not configured')
 							? 400
 							: 500
 			sendJson(res, status, { error: message })

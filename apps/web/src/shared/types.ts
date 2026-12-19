@@ -5,14 +5,7 @@ export type UiLocale = 'zh' | 'en'
 export type RecordingMode = 'dual' | 'mic' | 'remote'
 
 export type MeetingScene =
-	| '技术评审'
-	| '1v1'
-	| '周会'
-	| '客户交流'
-	| '医疗问诊'
-	| '家庭讨论'
-	| '讲座'
-	| '学习课程'
+	'技术评审' | '1v1' | '周会' | '客户交流' | '医疗问诊' | '家庭讨论' | '讲座' | '学习课程'
 
 export const MEETING_SCENES: readonly MeetingScene[] = [
 	'技术评审',
@@ -103,9 +96,7 @@ export interface TranslationSettings {
 export type LiveTranslateLanguageCode = 'zh-CN' | 'en' | 'ja' | 'ko' | 'es' | 'fr' | 'de' | 'ru'
 
 export type LiveTranslateProfile =
-	| 'gemini-4-live-translate'
-	| 'gemini-4-live-translate-native'
-	| 'gemini-4-live'
+	'gemini-4-live-translate' | 'gemini-4-live-translate-native' | 'gemini-4-live'
 
 export type LiveTranslateVoiceName = 'Charon' | 'Puck' | 'Kore' | 'Fenrir' | 'Aoede'
 
@@ -322,16 +313,7 @@ export interface RosoProgressState {
 }
 
 export type CandyAvatarTone =
-	| 'berry'
-	| 'peach'
-	| 'honey'
-	| 'mint'
-	| 'sky'
-	| 'cobalt'
-	| 'lavender'
-	| 'orchid'
-	| 'lime'
-	| 'coral'
+	'berry' | 'peach' | 'honey' | 'mint' | 'sky' | 'cobalt' | 'lavender' | 'orchid' | 'lime' | 'coral'
 
 export const CANDY_AVATAR_TONES: readonly CandyAvatarTone[] = [
 	'berry',
@@ -813,14 +795,7 @@ export interface AiTelemetryEntry {
 }
 
 export type SearchMatchSource =
-	| 'title'
-	| 'meta'
-	| 'tag'
-	| 'series'
-	| 'transcript'
-	| 'notes'
-	| 'workspace'
-	| 'annotation'
+	'title' | 'meta' | 'tag' | 'series' | 'transcript' | 'notes' | 'workspace' | 'annotation'
 
 export type SearchScope = 'all' | 'meta' | 'content'
 

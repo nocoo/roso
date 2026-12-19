@@ -135,7 +135,7 @@ async function main() {
 
 	const staticDir = resolve(WEB_ROOT, 'dist')
 	if (!existsSync(join(staticDir, 'index.html'))) {
-		console.error('apps/web/dist/index.html missing; run `pnpm run build` first.')
+		console.error('apps/web/dist/index.html missing; run `bun run build` first.')
 		process.exit(1)
 	}
 

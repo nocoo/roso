@@ -554,8 +554,12 @@ export function UpcomingView({
 	const [contextBody, setContextBody] = useState('')
 	const [savingContext, setSavingContext] = useState(false)
 
+	const activeId = active?.id
+	const activeAgenda = active?.agenda
+	const activeAttendees = active?.attendees
+
 	useEffect(() => {
-		if (!active) {
+		if (!activeId) {
 			setAgendaDraft('')
 			setAttendeesDraft([])
 			setContextMd('')
@@ -563,11 +567,11 @@ export function UpcomingView({
 			setContextFormOpen(false)
 			return
 		}
-		setAgendaDraft(active.agenda || '')
-		setAttendeesDraft(toAttendeeDrafts(active.attendees))
+		setAgendaDraft(activeAgenda || '')
+		setAttendeesDraft(toAttendeeDrafts(activeAttendees ?? []))
 		setEditingAttendees(false)
 		setContextFormOpen(false)
-	}, [active?.id, active?.agenda, active?.attendees])
+	}, [activeId, activeAgenda, activeAttendees])
 
 	const loadContext = useCallback(
 		async (meetingId: string) => {

@@ -18,7 +18,7 @@ export async function startBrowserServer(port = E2E_BASE_PORT): Promise<BrowserS
 	const staticDir = resolve(process.cwd(), 'dist')
 	if (!existsSync(join(staticDir, 'index.html'))) {
 		throw new Error(
-			'dist/index.html is missing; run pnpm run build before running browser E2E tests',
+			'dist/index.html is missing; run bun run build before running browser E2E tests',
 		)
 	}
 

@@ -724,8 +724,8 @@ export function MeetingsView({
 													meeting.seriesColor ?? firstTagColor ?? sceneAccentColor(meeting.scene)
 												const showRemoteDevice = Boolean(
 													meeting.sourceDeviceName &&
-														localDeviceName &&
-														meeting.sourceDeviceName !== localDeviceName,
+													localDeviceName &&
+													meeting.sourceDeviceName !== localDeviceName,
 												)
 												const resolvedTags = meeting.tagIds
 													.map((tid) => tagById.get(tid))

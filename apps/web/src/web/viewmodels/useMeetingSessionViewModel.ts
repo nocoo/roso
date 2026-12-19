@@ -1648,13 +1648,7 @@ export function useMeetingSessionViewModel() {
 	const testConnection = useCallback(
 		async (
 			target:
-				| 'llm'
-				| 'translationLlm'
-				| 'stt'
-				| 'kiwy'
-				| 'audioIntel'
-				| 'liveTranslate'
-				| 'cloudSync',
+				'llm' | 'translationLlm' | 'stt' | 'kiwy' | 'audioIntel' | 'liveTranslate' | 'cloudSync',
 		) => {
 			const res = await fetch('/api/settings/test', {
 				method: 'POST',

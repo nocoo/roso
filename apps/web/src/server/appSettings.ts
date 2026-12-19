@@ -422,8 +422,7 @@ export class AppSettingsStore {
 		if (row) {
 			const saved = JSON.parse(row.value_json) as Partial<AppSettings>
 			const savedStt = saved.stt as
-				| (Partial<AppSettings['stt']> & { provider?: string })
-				| undefined
+				(Partial<AppSettings['stt']> & { provider?: string }) | undefined
 			const normalizedProvider = normalizeSttProvider(savedStt?.provider, defaults.stt.provider)
 			const rawStreamingModel = savedStt?.streamingModel?.trim()
 			const rawBatchModel = savedStt?.batchModel?.trim()

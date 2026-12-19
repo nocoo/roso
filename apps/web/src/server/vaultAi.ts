@@ -1544,7 +1544,7 @@ export async function runVaultAiTurn(options: {
 		if (u.estimated) usageTotals.estimated = true
 	}
 
-	let answer = ''
+	let answer: string
 	let toolCallCount = 0
 
 	try {

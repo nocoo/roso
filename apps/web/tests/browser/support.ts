@@ -12,7 +12,7 @@ export const test = base.extend<{
 	isolatedServer: BrowserServer
 }>({
 	isolatedServer: [
-		// biome-ignore lint/correctness/noEmptyPattern: Playwright fixture signature requires destructuring
+		// Playwright fixture signature requires destructuring first arg.
 		async ({}, use, testInfo) => {
 			const server = await startBrowserServer(E2E_BASE_PORT + testInfo.workerIndex)
 			try {

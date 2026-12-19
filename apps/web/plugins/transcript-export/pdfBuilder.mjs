@@ -24,7 +24,7 @@ export function discoverChromiumBinary() {
 	]
 	for (const pwDir of pwDirs) {
 		if (!existsSync(pwDir)) continue
-		let entries = []
+		let entries
 		try {
 			entries = readdirSync(pwDir)
 				.filter((name) => name.startsWith('chromium_headless_shell-'))

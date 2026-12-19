@@ -1,12 +1,12 @@
 #!/bin/sh
-# Pre-commit gate: S2 lint, S1 types, L1 unit (web + macOS) inside an index snapshot,
+# Pre-commit gate: S2 lint & fmt, S1 types, L1 unit (web + sync + macOS) inside an index snapshot,
 # then G1 secrets on staged changes.
 set -eu
 
 repo=$(git rev-parse --show-toplevel)
 cd "$repo"
 
-for tool in node go gofmt gitleaks; do
+for tool in bun go gofmt gitleaks; do
 	command -v "$tool" >/dev/null 2>&1 || {
 		echo "pre-commit: $tool is missing; install it instead of bypassing the gate" >&2
 		exit 1
@@ -25,10 +25,14 @@ ln -s "$repo/node_modules" "$snapshot/node_modules"
 if [ -d "$repo/apps/web/node_modules" ]; then
 	ln -s "$repo/apps/web/node_modules" "$snapshot/apps/web/node_modules"
 fi
+if [ -d "$repo/apps/sync/node_modules" ]; then
+	ln -s "$repo/apps/sync/node_modules" "$snapshot/apps/sync/node_modules"
+fi
 cd "$snapshot"
 
-echo "pre-commit: lint (web & docs)"
-node_modules/.bin/biome check --error-on-warnings .
+echo "pre-commit: format & lint (web & sync)"
+bun fmt --check --no-script
+bun lint --no-script --max-warnings=0
 
 echo "pre-commit: lint (macOS Go)"
 unformatted=$(gofmt -l apps/macos)
@@ -38,11 +42,15 @@ if [ -n "$unformatted" ]; then
 fi
 (cd apps/macos && go vet ./...)
 
-echo "pre-commit: types (web)"
-node_modules/.bin/tsc -p apps/web/tsconfig.json --noEmit
+echo "pre-commit: types (web & sync)"
+bun check --no-script -p apps/web/tsconfig.json
+bun check --no-script -p apps/sync/tsconfig.json
 
 echo "pre-commit: unit tests (web)"
-(cd apps/web && node scripts/run-tests.ts unit)
+(cd apps/web && bun scripts/run-tests.ts unit)
+
+echo "pre-commit: unit tests (sync)"
+(cd apps/sync && bun test src/*.test.ts)
 
 echo "pre-commit: unit tests (macOS)"
 (cd apps/macos && go test ./...)

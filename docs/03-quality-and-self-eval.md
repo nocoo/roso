@@ -22,22 +22,22 @@
 
 | 槽位                | 状态       | 执行内容与约束                                                                                                                                            |
 | ------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **S1 Types**        | `enforced` | `pnpm run typecheck`（`tsc --noEmit`），仅做类型检查，不夹带构建                                                                                          |
-| **S2 Lint**         | `enforced` | `pnpm run lint`（`biome check --error-on-warnings`，0 error / 0 warning）+ `S2: Lint (macOS)`（`gofmt` 校验 `apps/macos`）                                |
+| **S1 Types**        | `enforced` | `bun run typecheck`（`bun check --no-script -p apps/web/tsconfig.json && bun check --no-script -p apps/sync/tsconfig.json`），仅做类型检查，不夹带构建                                    |
+| **S2 Lint**         | `enforced` | `bun fmt --check --no-script && bun lint --no-script --max-warnings=0`（0 error / 0 warning）+ `gofmt` / `go vet`（`apps/macos`）                                                       |
 | **S3 Workflow**     | `enforced` | `nocoo/base-ci/.github/actions/lint-workflows`（`actionlint` + 外部 `uses:` 40 位 SHA 钉死校验）                                                          |
 | **G1 Secrets**      | `enforced` | `nocoo/base-ci/.github/actions/scan-secrets`（`gitleaks` 脱敏扫描）                                                                                       |
-| **G2 Dependencies** | `enforced` | `nocoo/base-ci/.github/actions/scan-dependencies` + 根目录 `osv-scanner.toml`（扫描 `pnpm-lock.yaml`；`apps/macos` 引入外部依赖生成 `go.sum` 后一并纳入） |
-| **B1 Build**        | `enforced` | `pnpm run build`（单次构建 `apps/web/dist/` 生产包，并通过 `actions/upload-artifact` 向下游 `L4` / `P1` 传递）                                            |
-| **L1 Unit**         | `enforced` | `L1: Unit (Web)` 运行 `pnpm run test:unit`（Node 原生测试 + `90/85` `v8` 覆盖率）；`L1: Unit (macOS)` 运行 `pnpm run macos:test`                          |
+| **G2 Dependencies** | `enforced` | `nocoo/base-ci/.github/actions/scan-dependencies` + 根目录 `osv-scanner.toml`（扫描 `bun.lock`；`apps/macos` 引入外部依赖生成 `go.sum` 后一并纳入）                                    |
+| **B1 Build**        | `enforced` | `bun run build`（单次构建 `apps/web/dist/` 生产包，并通过 `actions/upload-artifact` 向下游 `L4` / `P1` 传递）                                                                           |
+| **L1 Unit**         | `enforced` | `L1: Unit (Web)` 运行 `bun run test:unit` + `lcov_gate.ts`（`>= 90%` 行/函数 + `source-globs` 未导入拦截；Bun LCOV 无 `BRF/BRH`）；`L1: Unit (macOS)` 运行 `bun run macos:test`          |
 | **L2 Runtime**      | `na`       | 纯 Node.js 本地运行时，无 `workerd`/`miniflare` 等特殊绑定需求                                                                                            |
-| **L3 Integration**  | `enforced` | 执行 `pnpm run test:integration`（真实 Daemon HTTP/WS + SQLite 双库 + 临时 Vault + 插件宿主 + CLI）                                                       |
+| **L3 Integration**  | `enforced` | 执行 `bun run test:integration`（真实 Daemon HTTP/WS + SQLite 双库 + 临时 Vault + 插件宿主 + CLI）                                                                                      |
 | **L4 E2E**          | `enforced` | `needs: [b1-build]` 复用 `apps/web/dist/` 构建产物，Desktop Chromium 运行核心冒烟 spec（`ROSO_AI_MOCK=1`）                                                |
 | **P1 Package**      | `enforced` | `needs: [b1-build]` 复用构建产物，验证 Daemon 静态托管、CLI 探活与 `apps/macos` Go 编译冒烟（严禁启动浏览器）                                             |
 | **Z1 Gate**         | `enforced` | 汇总全部必需槽位及其子作业在同一 `tested-sha` 的结果，任一必需检查失败或意外跳过即阻断                                                                    |
 
 ### 本地 Git Hooks（`.githooks/`）
 
-克隆仓库后执行 `pnpm run hooks:install` 启用，不修改工作区或暂存区：
+克隆仓库后执行 `bun run hooks:install` 启用，不修改工作区或暂存区：
 
 - **`pre-commit`**（目标 ≤ 30s）：导出 Git 暂存区 index 快照（`git checkout-index` 到临时目录并软链 `node_modules`），运行 **S2（Biome + `gofmt`）+ S1 + L1（Web + macOS）**，随后对 staged 变更执行 **G1**（`gitleaks git --staged`）。
 - **`pre-push`**（目标 ≤ 2.5m）：按 `stdin` 逐个推送 OID 创建 detached worktree，校验锁文件匹配后执行 **B1 + L3 + macOS 编译测试 + G2**（删除分支跳过源码检查）。

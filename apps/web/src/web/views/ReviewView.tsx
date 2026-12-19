@@ -1547,7 +1547,6 @@ export function ReviewView({
 								</LayerCard.Header>
 								<LayerCard.Body className="space-y-basalt-space-md">
 									{(meeting.hasAudio.mic || meeting.hasAudio.remote) && (
-										// biome-ignore lint/a11y/useMediaCaption: transcripts are displayed directly alongside the player
 										<audio
 											ref={audioRef}
 											preload="metadata"

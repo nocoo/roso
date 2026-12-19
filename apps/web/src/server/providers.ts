@@ -2578,6 +2578,7 @@ export class KiwyBatchSttProvider {
 			if (isConnectionRefusedError(err)) {
 				throw new Error(
 					`Kiwy gateway unreachable at ${this.baseUrl} (connection refused; ensure Kiwy daemon is running)`,
+					{ cause: err },
 				)
 			}
 			throw err instanceof Error ? err : new Error(`Kiwy STT request failed: ${String(err)}`)
@@ -2586,7 +2587,7 @@ export class KiwyBatchSttProvider {
 		if (!res.ok) {
 			const detail = await res.text()
 			if (res.status === 503) {
-				let parsed: KiwyErrorPayload | null = null
+				let parsed: KiwyErrorPayload | null
 				try {
 					parsed = JSON.parse(detail) as KiwyErrorPayload
 				} catch {

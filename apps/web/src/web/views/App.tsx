@@ -218,6 +218,7 @@ function AppRouterLink({ href, onClick, target, children, ...rest }: AppRouterLi
 
 export function App() {
 	const vm = useMeetingSessionViewModel()
+	const { replaceRoute, searchVault, searchMeetings, saveSettings, setSettingsTab } = vm
 	const { theme, setTheme } = useTheme()
 	const { locale, setLocale, t } = useI18n()
 	const mobile = useSyncExternalStore(subscribeMobile, isMobileViewport, serverMobileViewport)
@@ -409,8 +410,8 @@ export function App() {
 			const msg = params.get('message') || t('云端同步登录失败', 'Cloud sync login failed')
 			toast.danger(msg)
 		}
-		vm.replaceRoute(parseAppRoute(window.location.pathname, window.location.search))
-	}, [t, vm.replaceRoute])
+		replaceRoute(parseAppRoute(window.location.pathname, window.location.search))
+	}, [t, replaceRoute])
 
 	useEffect(() => {
 		if (!searchOpen) {
@@ -429,7 +430,7 @@ export function App() {
 		let cancelled = false
 		setSearching(true)
 		const timer = window.setTimeout(() => {
-			void vm.searchVault(clean, searchScope).then(
+			void searchVault(clean, searchScope).then(
 				(hits) => {
 					if (!cancelled) {
 						setSearchHits(hits)
@@ -448,7 +449,7 @@ export function App() {
 			cancelled = true
 			window.clearTimeout(timer)
 		}
-	}, [searchOpen, searchDraft, searchScope, vm.searchVault])
+	}, [searchOpen, searchDraft, searchScope, searchVault])
 
 	useEffect(() => {
 		const clean = meetingsQuery.trim()
@@ -457,7 +458,7 @@ export function App() {
 			return
 		}
 		let cancelled = false
-		void vm.searchMeetings(clean).then(
+		void searchMeetings(clean).then(
 			(hits) => {
 				if (!cancelled) setMeetingsMatchIds(hits.map((m) => m.id))
 			},
@@ -468,7 +469,7 @@ export function App() {
 		return () => {
 			cancelled = true
 		}
-	}, [meetingsQuery, vm.searchMeetings])
+	}, [meetingsQuery, searchMeetings])
 
 	const paletteHits: VaultSearchHit[] = useMemo(() => {
 		const clean = searchDraft.trim()
@@ -513,7 +514,7 @@ export function App() {
 				const stored = window.localStorage.getItem('roso-locale')
 				if (stored === 'zh' || stored === 'en') {
 					if (stored !== vm.state.settings.locale) {
-						void vm.saveSettings({ locale: stored }).catch(() => {})
+						void saveSettings({ locale: stored }).catch(() => {})
 					}
 					return
 				}
@@ -522,13 +523,13 @@ export function App() {
 			}
 			setLocale(vm.state.settings.locale)
 		}
-	}, [vm.state.settings?.locale, vm.saveSettings, setLocale])
+	}, [vm.state.settings?.locale, saveSettings, setLocale])
 
 	const toggleLocale = useCallback(() => {
 		const next = locale === 'zh' ? 'en' : 'zh'
 		setLocale(next)
-		void vm.saveSettings({ locale: next }).catch(() => {})
-	}, [locale, setLocale, vm.saveSettings])
+		void saveSettings({ locale: next }).catch(() => {})
+	}, [locale, setLocale, saveSettings])
 
 	const resolvedTheme: 'light' | 'dark' =
 		theme === 'dark' ||
@@ -696,9 +697,9 @@ export function App() {
 							? 'integrations'
 							: 'general'
 			setSettingsSectionId(sectionId)
-			vm.setSettingsTab(targetTab)
+			setSettingsTab(targetTab)
 		},
-		[vm.setSettingsTab],
+		[setSettingsTab],
 	)
 
 	const renderNavBody = (inDrawer: boolean) => {

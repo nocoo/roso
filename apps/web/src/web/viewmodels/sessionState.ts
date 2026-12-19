@@ -924,8 +924,8 @@ export function summarizeSystemMonitor(input: {
 	)
 	const atdProfileActive = Boolean(
 		audioIntelEnabled &&
-			(input.settings?.audioIntel.profile === 'lite' ||
-				input.settings?.audioIntel.profile === 'full'),
+		(input.settings?.audioIntel.profile === 'lite' ||
+			input.settings?.audioIntel.profile === 'full'),
 	)
 	const atdReady = Boolean(
 		input.audioIntelHealth?.reachable && input.audioIntelHealth.turnDetection.ready,
@@ -1067,12 +1067,7 @@ export function summarizeSystemMonitor(input: {
 export type LiveStageModelState = 'busy' | 'ok' | 'wait' | 'error' | 'idle'
 
 export type LiveAgentCapsuleKey =
-	| 'stt'
-	| 'diarization'
-	| 'audio_jev'
-	| 'atd'
-	| 'workspace'
-	| 'translation'
+	'stt' | 'diarization' | 'audio_jev' | 'atd' | 'workspace' | 'translation'
 
 export interface LiveStageModelChip {
 	key: LiveAgentCapsuleKey
@@ -1259,8 +1254,8 @@ export function deriveLiveStageModels(input: {
 
 	const atdWanted = Boolean(
 		audioIntelOn &&
-			(input.settings?.audioIntel.profile === 'lite' ||
-				input.settings?.audioIntel.profile === 'full'),
+		(input.settings?.audioIntel.profile === 'lite' ||
+			input.settings?.audioIntel.profile === 'full'),
 	)
 	const atdReady = Boolean(
 		input.audioIntelHealth?.reachable && input.audioIntelHealth.turnDetection.ready,
@@ -1336,8 +1331,8 @@ export function deriveLiveStageModels(input: {
 
 	const translationModel =
 		latestTranslation?.model || input.settings?.translationLlm.model || 'group/coding'
-	let translationState: LiveStageModelState = 'idle'
-	let translationStatusText = t('已关闭', 'Off')
+	let translationState: LiveStageModelState
+	let translationStatusText: string
 	if (!input.translateEnabled || input.paused) {
 		translationState = 'idle'
 		translationStatusText = input.paused ? t('已暂停', 'Paused') : t('已关闭', 'Off')

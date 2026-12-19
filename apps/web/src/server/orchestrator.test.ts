@@ -1402,8 +1402,7 @@ describe('MeetingOrchestrator', () => {
 			assert.ok(afterCons?.turns[1]?.text.includes('\n\n'))
 			assert.equal(afterCons?.turns[1]?.refined, true)
 			const readTranscriptResult = toolResults.find((r) => r.name === 'read_transcript')?.result as
-				| { returned?: number }
-				| undefined
+				{ returned?: number } | undefined
 			assert.equal(readTranscriptResult?.returned, 2)
 
 			// 4. Periodic timer skips when no dirty turns exist after cursor, and wakes up once a new turn arrives

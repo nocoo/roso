@@ -34,27 +34,27 @@
 
 ```sh
 # 1. 安装依赖并启用本地 Git 门禁
-pnpm install --frozen-lockfile
-pnpm run hooks:install
+bun install --frozen-lockfile --ignore-scripts
+bun run hooks:install
 
 # 2. 分别启动本地 Daemon、开发网页与 macOS 音频桥（独立终端）
-pnpm run daemon
-pnpm run dev
-pnpm run macos:dev
+bun run daemon
+bun run dev
+bun run macos:dev
 
 # 3. 使用 CLI 查询运行状态与会议列表
-pnpm run roso -- live
-pnpm run roso -- meetings list
+bun run roso -- live
+bun run roso -- meetings list
 ```
 
 ## 开发
 
-需要 **Node.js >= 26**、**pnpm 12+** 与 **Go 1.27+**（macOS 原生音频采集另需 Swift 6 / macOS 15+）。初始环境变量种子见 `.env.example`（日常配置通过 Web 设置页完成，Larky MAI 凭证默认自动读取 `~/.config/larky/keys/roso.env`，不提交真实凭证或网关域名）：
+需要 **Node.js >= 26**、**Bun 1.5+** 与 **Go 1.27+**（macOS 原生音频采集另需 Swift 6 / macOS 15+）。初始环境变量种子见 `.env.example`（日常配置通过 Web 设置页完成，Larky MAI 凭证默认自动读取 `~/.config/larky/keys/roso.env`，不提交真实凭证或网关域名）：
 
 ```sh
-pnpm run check        # Biome 代码规范（0 warning）与 TypeScript 7 类型检查
-pnpm run build        # 构建 apps/web Vite 前端生产产物到 apps/web/dist/
-pnpm run macos:build  # 编译独立的 apps/macos Go 音频桥
+bun run check        # Bun 格式校验、Lint（0 warning）与类型检查
+bun run build        # 构建 apps/web Vite 前端生产产物到 apps/web/dist/
+bun run macos:build  # 编译独立的 apps/macos Go 音频桥
 ```
 
 ## 测试
@@ -62,12 +62,12 @@ pnpm run macos:build  # 编译独立的 apps/macos Go 音频桥
 测试分层、自举评测与质量门禁规则见 [AGENTS.md](AGENTS.md) 与 [03-quality-and-self-eval.md](docs/03-quality-and-self-eval.md)：
 
 ```sh
-pnpm run test:unit                     # L1 Web 单元测试（>= 90% 行/函数、>= 85% 分支覆盖率）
-pnpm run macos:test                    # L1 macOS Go 单元测试
-pnpm run test:integration              # L3 集成测试（真实 Daemon + 双 SQLite + Python/Node 插件 + CLI）
-pnpm run test:e2e                      # L4 Desktop Chromium 全链路测试（需先运行 pnpm run build）
-pnpm run eval:pipeline                 # 离线确定性流水线自评（Eval L1-L5）
-pnpm run verify:replay -- --mock       # 端到端双轨音频回放自测（传入 --confirm-provider-usage 跑真实网关）
+bun run test:unit                     # L1 Web 单元测试（>= 90% 行/函数覆盖率）
+bun run macos:test                    # L1 macOS Go 单元测试
+bun run test:integration              # L3 集成测试（真实 Daemon + 双 SQLite + Python/Node 插件 + CLI）
+bun run test:e2e                      # L4 Desktop Chromium 全链路测试（需先运行 bun run build）
+bun run eval:pipeline                 # 离线确定性流水线自评（Eval L1-L5）
+bun run verify:replay -- --mock       # 端到端双轨音频回放自测（传入 --confirm-provider-usage 跑真实网关）
 ```
 
 ## 技术栈

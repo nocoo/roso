@@ -6,11 +6,12 @@ Docs: [README](README.md) · [Architecture](docs/01-architecture.md) · [Audio &
 
 ## Commands & Pitfalls
 
-- Local dev: `pnpm run dev` (`https://roso.dev.hexly.ai`, `:7068`), `pnpm run daemon` (`:37068`), `pnpm run macos:dev` (`:47068`); seed env in `.env.example`.
-- First setup: `pnpm install --frozen-lockfile`, `pnpm run hooks:install`, and `pnpm run macos:build:capture` (macOS 15+); see `roso-setup` skill.
+- Local dev: `bun run dev` (`https://roso.dev.hexly.ai`, `:7068`), `bun run daemon` (`:37068`, Node >= 26 runtime), `bun run macos:dev` (`:47068`); seed env in `.env.example`.
+- First setup: `bun install --frozen-lockfile --ignore-scripts`, `bun run hooks:install`, and `bun run macos:build:capture` (macOS 15+); see `roso-setup` skill.
+- Toolchain: Bun 1.5 (`bun check --no-script`, `bun lint --no-script --max-warnings=0`, `bun fmt --check --no-script`, `bun test`), configured in `bunfig.toml`. Never introduce `Bun.*` globals into `apps/web/src/` or `apps/sync/src/` (daemon/CLI target Node >= 26; sync targets `workerd`).
 - Local ML audio: zero Python ML/weights in repo; run Kiwy (`~/workspace/personal/kiwy`, `:37070/v1`) for batch STT, diarization, ATD, Audio-Jev.
-- E2E order: `pnpm run build` before `pnpm run test:e2e`; never build inside `test:e2e` or run dev (`browser-server.ts` serves `apps/web/dist/`).
-- Evals & replay: `pnpm run eval:pipeline` (offline L1–L5); `pnpm run verify:replay` needs `--confirm-provider-usage` for live audio.
+- E2E order: `bun run build` before `bun run test:e2e`; never build inside `test:e2e` or run dev (`browser-server.ts` serves `apps/web/dist/`).
+- Evals & replay: `bun run eval:pipeline` (offline L1–L5); `bun run verify:replay` needs `--confirm-provider-usage` for live audio.
 
 ## Invariants
 
@@ -20,16 +21,17 @@ Docs: [README](README.md) · [Architecture](docs/01-architecture.md) · [Audio &
 - Keep workspace UI read-first (AI single-writer): users submit notes for AI tool-call revisions instead of editing Markdown directly.
 - Keep STT/LLM in `apps/web/src/server/providers.ts` (Gemini, Larky MAI, Kiwy batch STT, Magpie `group/workflow`); default translation off.
 - Never touch `~/.roso/app.sqlite`, daily vaults, or live ports in tests (Node: `mkdtempSync` + port `0`; E2E: `:27068+`, `ROSO_AI_MOCK=1`).
-- Keep `pnpm-lock.yaml` free of mirror `tarball:` URLs (`rg -c 'tarball:' pnpm-lock.yaml` = `0`) and CI `PNPM_VERSION` on pure-JS `11.x` (`--ignore-scripts`).
+- Keep `bun.lock` free of mirror URLs (`rg -c '", "https://' bun.lock` = `0`); CI runs `bun install --frozen-lockfile --ignore-scripts`.
 - Follow `system1-design-basalt` (`>= 3.5.1`) for web UI chrome, matte surfaces, and `@nocoo/basalt/icons`; avoid raw controls/hand-written colors.
 - Keep API keys (`lky_...`, Gemini, Magpie), Larky hostnames, and personal audio out of Git; Larky keys live in `~/.config/larky/keys/roso.env` (`0600`).
 
 ## Quality Exceptions
 
-Follows `system1-quality` ([quality-slots.yml](.github/workflows/quality-slots.yml)); `quality / Z1: Gate` required on `main`.
+Follows `system1-quality` ([quality-slots.yml](.github/workflows/quality-slots.yml), `base-ci v2026.28`); `quality / Z1: Gate` required on `main`.
 
-- `L2 Runtime`: `N/A` (Node.js; `node:sqlite` in `L1`/`L3`). Live replay (`pnpm run verify:replay`): `manual`.
-- `L1 Unit`: 90% lines / 85% branches / 90% funcs in `apps/web/src/` (excl. `.tsx`, `use*`, `types.ts`, `src/cli/`, `src/server/index.ts`).
+- `L2 Runtime`: `N/A` (Node.js; `node:sqlite` in `L1`/`L3`, real Node daemon/CLI verified in `P1: Package`). Live replay (`bun run verify:replay`): `manual`.
+- `L1 Unit`: aggregate `>= 90%` lines / `>= 90%` funcs via Bun LCOV (`lcov_gate.ts` + `source-globs`) in `apps/web/src/` (excl. `.tsx`, `use*`, `types.ts`, `src/cli/`, `src/server/index.ts`). Bun LCOV emits no `BRF/BRH` branch records; branch thresholds are not gated in CI.
+- `S2 Lint` gap: `bun lint` omits CSS rules (`noDescendingSpecificity`), and `bun:test/no-focused-tests` ignores `node:test` — `.only`/`.skip` are blocked via `no-restricted-properties` in `bunfig.toml` `[[lint.overrides]]`.
 - `L4 E2E`: Desktop Chromium (`apps/web/tests/browser/*.spec.ts`) on pre-built `apps/web/dist/`; `apps/macos` runs `go test` in `L1`.
 
 ## Skills

@@ -11,8 +11,8 @@
 		"build": "cf build",
 		"deploy": "cf deploy --prebuilt",
 		"deploy:check": "cf deploy --prebuilt --dry-run",
-		"typecheck": "tsc --noEmit",
-		"test": "node --test src/*.test.ts"
+		"typecheck": "bun check --no-script",
+		"test": "bun test src/*.test.ts"
 	},
 	"devDependencies": {
 		"@cloudflare/vite-plugin": "2.0.0",

@@ -34,27 +34,27 @@ Many people dread meetings: scrambling to prepare beforehand, staying tense for 
 
 ```sh
 # 1. Install dependencies and enable local Git hooks
-pnpm install --frozen-lockfile
-pnpm run hooks:install
+bun install --frozen-lockfile --ignore-scripts
+bun run hooks:install
 
 # 2. Start the daemon, Vite web UI, and macOS audio bridge (separate terminals)
-pnpm run daemon
-pnpm run dev
-pnpm run macos:dev
+bun run daemon
+bun run dev
+bun run macos:dev
 
 # 3. Query daemon health and meetings via CLI
-pnpm run roso -- live
-pnpm run roso -- meetings list
+bun run roso -- live
+bun run roso -- meetings list
 ```
 
 ## Development
 
-Requires **Node.js >= 26**, **pnpm 12+**, and **Go 1.27+** (plus Swift 6 / macOS 15+ for native `ScreenCaptureKit` capture). Initial seed defaults live in `.env.example` (runtime configuration is managed in the Web Settings UI; Larky MAI credentials auto-load from `~/.config/larky/keys/roso.env`; never commit real credentials or gateway hostnames):
+Requires **Node.js >= 26**, **Bun 1.5+**, and **Go 1.27+** (plus Swift 6 / macOS 15+ for native `ScreenCaptureKit` capture). Initial seed defaults live in `.env.example` (runtime configuration is managed in the Web Settings UI; Larky MAI credentials auto-load from `~/.config/larky/keys/roso.env`; never commit real credentials or gateway hostnames):
 
 ```sh
-pnpm run check        # Biome lint/format (0 warnings) + TypeScript 7 check
-pnpm run build        # Build apps/web Vite production bundle into apps/web/dist/
-pnpm run macos:build  # Compile the independent apps/macos Go audio bridge
+bun run check        # Bun format, lint (0 warnings), and type check
+bun run build        # Build apps/web Vite production bundle into apps/web/dist/
+bun run macos:build  # Compile the independent apps/macos Go audio bridge
 ```
 
 ## Tests
@@ -62,12 +62,12 @@ pnpm run macos:build  # Compile the independent apps/macos Go audio bridge
 Testing boundaries, self-eval checks, and quality gates are defined in [AGENTS.md](../AGENTS.md) and [03-quality-and-self-eval.md](03-quality-and-self-eval.md):
 
 ```sh
-pnpm run test:unit                     # L1 Web unit tests (>= 90% lines/functions, >= 85% branches)
-pnpm run macos:test                    # L1 macOS Go unit tests
-pnpm run test:integration              # L3 integration tests (real daemon + dual SQLite + plugins + CLI)
-pnpm run test:e2e                      # L4 Desktop Chromium full-lifecycle suite (run pnpm run build first)
-pnpm run eval:pipeline                 # Offline deterministic pipeline self-evaluation (Eval L1-L5)
-pnpm run verify:replay -- --mock       # End-to-end dual-track audio replay (--confirm-provider-usage for live)
+bun run test:unit                     # L1 Web unit tests (>= 90% lines/functions)
+bun run macos:test                    # L1 macOS Go unit tests
+bun run test:integration              # L3 integration tests (real daemon + dual SQLite + plugins + CLI)
+bun run test:e2e                      # L4 Desktop Chromium full-lifecycle suite (run bun run build first)
+bun run eval:pipeline                 # Offline deterministic pipeline self-evaluation (Eval L1-L5)
+bun run verify:replay -- --mock       # End-to-end dual-track audio replay (--confirm-provider-usage for live)
 ```
 
 ## Stack

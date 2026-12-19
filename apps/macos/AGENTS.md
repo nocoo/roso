@@ -8,8 +8,8 @@ Native macOS audio helper subproject (Go `1.27` loopback HTTP/WS bridge + Swift 
 go test -v ./...                   # L1: Unit (macOS) bridge, resampler, framed stream
 go build ./...                     # verify Go compilation
 gofmt -l .                         # S2: Lint (macOS) check-only
-pnpm run macos:aec:test            # test Rust WebRTC AEC3 staticlib (apps/macos/aec)
-pnpm run macos:build:capture       # compile Rust AEC3 + Swift ScreenCaptureKit/CoreAudio helper on macOS 15+
+bun run macos:aec:test            # test Rust WebRTC AEC3 staticlib (apps/macos/aec)
+bun run macos:build:capture       # compile Rust AEC3 + Swift ScreenCaptureKit/CoreAudio helper on macOS 15+
 ```
 
 ## Invariants

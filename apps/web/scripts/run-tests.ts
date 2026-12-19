@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
 const INTEGRATION = ['src/cli/index.test.ts', 'src/server/index.test.ts']
 
@@ -38,23 +38,19 @@ if (files.length === 0) {
 	process.exit(1)
 }
 
-const UNIT_COVERAGE_ARGS = [
-	'--experimental-test-coverage',
-	'--test-coverage-include-all',
-	'--test-coverage-include=src/**',
-	'--test-coverage-exclude=**/*.test.ts',
-	'--test-coverage-exclude=**/*.d.ts',
-	'--test-coverage-exclude=**/*.tsx',
-	'--test-coverage-exclude=**/use*.ts',
-	'--test-coverage-exclude=src/cli/**',
-	'--test-coverage-exclude=src/server/index.ts',
-	'--test-coverage-exclude=src/shared/types.ts',
-	'--test-coverage-lines=90',
-	'--test-coverage-branches=85',
-	'--test-coverage-functions=90',
-]
-
+const repoRoot = resolve(import.meta.dirname, '../../..')
+const rootedFiles = files.map((file) => `apps/web/${file}`)
 const args =
-	selection === 'unit' ? [...UNIT_COVERAGE_ARGS, '--test', ...files] : ['--test', ...files]
-const result = spawnSync(process.execPath, args, { stdio: 'inherit' })
+	selection === 'unit'
+		? [
+				'test',
+				'--coverage',
+				'--coverage-reporter=text',
+				'--coverage-reporter=lcov',
+				'--coverage-dir=apps/web/coverage',
+				...rootedFiles,
+			]
+		: ['test', ...rootedFiles]
+
+const result = spawnSync('bun', args, { cwd: repoRoot, stdio: 'inherit' })
 process.exit(result.status ?? 1)

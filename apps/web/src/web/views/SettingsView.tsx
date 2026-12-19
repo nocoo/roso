@@ -72,13 +72,7 @@ const MCP_SNIPPET_JSON = JSON.stringify(
 )
 
 type ConnectionTestTarget =
-	| 'llm'
-	| 'translationLlm'
-	| 'stt'
-	| 'kiwy'
-	| 'audioIntel'
-	| 'liveTranslate'
-	| 'cloudSync'
+	'llm' | 'translationLlm' | 'stt' | 'kiwy' | 'audioIntel' | 'liveTranslate' | 'cloudSync'
 
 function TestButton({
 	target,
@@ -403,48 +397,48 @@ export function SettingsView({
 
 	const hasChanges = Boolean(
 		settings &&
-			(workspaceRootDir !== settings.workspaceRootDir ||
-				baseUrl !== settings.llm.baseUrl ||
-				model !== settings.llm.model ||
-				reasoningEffort !== settings.llm.reasoningEffort ||
-				(editingKey && apiKeyDraft.trim().length > 0) ||
-				sttProvider !== settings.stt.provider ||
-				sttBaseUrl !== settings.stt.baseUrl ||
-				(editingSttKey && sttApiKeyDraft.trim().length > 0) ||
-				streamingModel !== settings.stt.streamingModel ||
-				batchModel !== settings.stt.batchModel ||
-				maiBaseUrl !== settings.stt.maiBaseUrl ||
-				(editingMaiKey && maiApiKeyDraft.trim().length > 0) ||
-				maiStreamingDeployment !== settings.stt.maiStreamingDeployment ||
-				maiFastModel !== settings.stt.maiFastModel ||
-				batchProvider !== settings.stt.batchProvider ||
-				kiwyBaseUrl !== settings.stt.kiwyBaseUrl ||
-				kiwyModel !== settings.stt.kiwyModel ||
-				audioIntelEnabled !== settings.audioIntel.enabled ||
-				audioIntelProfile !==
-					(settings.audioIntel.profile && settings.audioIntel.profile !== 'off'
-						? settings.audioIntel.profile
-						: 'full') ||
-				audioIntelDiarModel !== settings.audioIntel.diarizationModel ||
-				audioIntelAtdModel !== settings.audioIntel.turnDetectionModel ||
-				audioIntelJevModel !== settings.audioIntel.audioJevModel ||
-				transEnabled !== settings.translation.enabled ||
-				transLang !== settings.translation.targetLang ||
-				transScope !== settings.translation.scope ||
-				transBaseUrl !== settings.translationLlm.baseUrl ||
-				transModel !== settings.translationLlm.model ||
-				transReasoningEffort !== settings.translationLlm.reasoningEffort ||
-				(editingTransKey && transApiKeyDraft.trim().length > 0) ||
-				ltEnabledByDefault !== settings.liveTranslate.enabledByDefault ||
-				ltBaseUrl !== settings.liveTranslate.baseUrl ||
-				(editingLtKey && ltApiKeyDraft.trim().length > 0) ||
-				ltProfile !== settings.liveTranslate.profile ||
-				ltVoiceName !== settings.liveTranslate.voiceName ||
-				ltTargetLanguage !== settings.liveTranslate.targetLanguage ||
-				ltSourceTrack !== settings.liveTranslate.sourceTrack ||
-				ltOutputRoute !== settings.liveTranslate.outputRoute ||
-				ltVolumePct !== Math.round(settings.liveTranslate.volume * 100) ||
-				ltUseGlossary !== settings.liveTranslate.useGlossary),
+		(workspaceRootDir !== settings.workspaceRootDir ||
+			baseUrl !== settings.llm.baseUrl ||
+			model !== settings.llm.model ||
+			reasoningEffort !== settings.llm.reasoningEffort ||
+			(editingKey && apiKeyDraft.trim().length > 0) ||
+			sttProvider !== settings.stt.provider ||
+			sttBaseUrl !== settings.stt.baseUrl ||
+			(editingSttKey && sttApiKeyDraft.trim().length > 0) ||
+			streamingModel !== settings.stt.streamingModel ||
+			batchModel !== settings.stt.batchModel ||
+			maiBaseUrl !== settings.stt.maiBaseUrl ||
+			(editingMaiKey && maiApiKeyDraft.trim().length > 0) ||
+			maiStreamingDeployment !== settings.stt.maiStreamingDeployment ||
+			maiFastModel !== settings.stt.maiFastModel ||
+			batchProvider !== settings.stt.batchProvider ||
+			kiwyBaseUrl !== settings.stt.kiwyBaseUrl ||
+			kiwyModel !== settings.stt.kiwyModel ||
+			audioIntelEnabled !== settings.audioIntel.enabled ||
+			audioIntelProfile !==
+				(settings.audioIntel.profile && settings.audioIntel.profile !== 'off'
+					? settings.audioIntel.profile
+					: 'full') ||
+			audioIntelDiarModel !== settings.audioIntel.diarizationModel ||
+			audioIntelAtdModel !== settings.audioIntel.turnDetectionModel ||
+			audioIntelJevModel !== settings.audioIntel.audioJevModel ||
+			transEnabled !== settings.translation.enabled ||
+			transLang !== settings.translation.targetLang ||
+			transScope !== settings.translation.scope ||
+			transBaseUrl !== settings.translationLlm.baseUrl ||
+			transModel !== settings.translationLlm.model ||
+			transReasoningEffort !== settings.translationLlm.reasoningEffort ||
+			(editingTransKey && transApiKeyDraft.trim().length > 0) ||
+			ltEnabledByDefault !== settings.liveTranslate.enabledByDefault ||
+			ltBaseUrl !== settings.liveTranslate.baseUrl ||
+			(editingLtKey && ltApiKeyDraft.trim().length > 0) ||
+			ltProfile !== settings.liveTranslate.profile ||
+			ltVoiceName !== settings.liveTranslate.voiceName ||
+			ltTargetLanguage !== settings.liveTranslate.targetLanguage ||
+			ltSourceTrack !== settings.liveTranslate.sourceTrack ||
+			ltOutputRoute !== settings.liveTranslate.outputRoute ||
+			ltVolumePct !== Math.round(settings.liveTranslate.volume * 100) ||
+			ltUseGlossary !== settings.liveTranslate.useGlossary),
 	)
 
 	const pageMeta =

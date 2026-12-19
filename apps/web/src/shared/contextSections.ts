@@ -168,8 +168,8 @@ export function parseAvatarImagePayload(input: {
 	base64?: string
 	mimeType?: string
 }): { buffer: Buffer; mimeType: string; ext: string } {
-	let rawMime = ''
-	let rawB64 = ''
+	let rawMime: string
+	let rawB64: string
 	if (input.dataUrl !== undefined) {
 		const m = input.dataUrl.trim().match(DATA_IMAGE_RE)
 		if (!m?.[1] || !m[2]) {

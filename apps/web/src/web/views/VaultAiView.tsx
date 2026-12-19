@@ -200,15 +200,20 @@ export function VaultAiView({
 	const [deletingThread, setDeletingThread] = useState<VaultAiThreadSummary | null>(null)
 	const scrollBottomRef = useRef<HTMLDivElement>(null)
 
+	const activeThreadId = activeThread?.id
+	const activeThreadMode = activeThread?.mode
+	const activeThreadEffort = activeThread?.reasoningEffort
+	const activeThreadScope = activeThread?.scope
+
 	useEffect(() => {
-		if (!activeThread) return
-		setDraftMode(activeThread.mode)
-		setDraftEffort(activeThread.reasoningEffort)
-		setDraftScope(activeThread.scope)
-		if (isVaultAiScopeFiltered(activeThread.scope)) {
+		if (!activeThreadId || !activeThreadMode || !activeThreadEffort || !activeThreadScope) return
+		setDraftMode(activeThreadMode)
+		setDraftEffort(activeThreadEffort)
+		setDraftScope(activeThreadScope)
+		if (isVaultAiScopeFiltered(activeThreadScope)) {
 			setScopeExpanded(true)
 		}
-	}, [activeThread?.id, activeThread?.mode, activeThread?.reasoningEffort, activeThread?.scope])
+	}, [activeThreadId, activeThreadMode, activeThreadEffort, activeThreadScope])
 
 	const messages = activeThread?.messages ?? []
 

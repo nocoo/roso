@@ -11,10 +11,10 @@
 		"daemon": "node --watch src/server/index.ts",
 		"roso": "node src/cli/index.ts",
 		"build": "vite build",
-		"typecheck": "tsc --noEmit",
-		"test": "node scripts/run-tests.ts all",
-		"test:unit": "node scripts/run-tests.ts unit",
-		"test:integration": "node scripts/run-tests.ts integration",
+		"typecheck": "bun check --no-script",
+		"test": "bun scripts/run-tests.ts all",
+		"test:unit": "bun scripts/run-tests.ts unit",
+		"test:integration": "bun scripts/run-tests.ts integration",
 		"test:e2e": "playwright test",
 		"eval:pipeline": "node scripts/eval-pipeline.ts",
 		"verify:replay": "node scripts/verify-meeting-replay.ts"
@@ -35,7 +35,6 @@
 		"@types/ws": "8.18.2",
 		"@vitejs/plugin-react": "6.3.0",
 		"tailwindcss": "4.3.5",
-		"typescript": "7.0.2",
 		"vite": "8.4.0"
 	}
 }

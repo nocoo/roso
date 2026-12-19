@@ -315,10 +315,10 @@ export function isPostMeetingNotesPopulated(
 	if (!notes) return false
 	return Boolean(
 		(notes.overview && notes.overview.trim().length > 0) ||
-			(notes.decisions && notes.decisions.length > 0) ||
-			(notes.actions && notes.actions.length > 0) ||
-			(notes.risks && notes.risks.length > 0) ||
-			(notes.chapters && notes.chapters.length > 0),
+		(notes.decisions && notes.decisions.length > 0) ||
+		(notes.actions && notes.actions.length > 0) ||
+		(notes.risks && notes.risks.length > 0) ||
+		(notes.chapters && notes.chapters.length > 0),
 	)
 }
 

@@ -319,8 +319,11 @@ export function LiveView({
 		[interimByTrack],
 	)
 
-	const turns = meeting?.turns ?? []
-	const workspaceNodes = meeting?.workspace.timelineNodes ?? []
+	const turns = useMemo(() => meeting?.turns ?? [], [meeting?.turns])
+	const workspaceNodes = useMemo(
+		() => meeting?.workspace.timelineNodes ?? [],
+		[meeting?.workspace.timelineNodes],
+	)
 	const workspaceEntities = meeting?.workspace.entities ?? []
 
 	const timelineModel = useMemo(
@@ -1796,7 +1799,10 @@ function LiveCaptionStage({
 	const [held, setHeld] = useState<StageHoldSnapshot | null>(null)
 	const hasLiveInterim = !paused && interimTurns.length > 0
 	const activeHeld = !paused && held && held.meetingId === meetingId ? held : null
-	const displayTurns = hasLiveInterim ? interimTurns : (activeHeld?.turns ?? [])
+	const displayTurns = useMemo(
+		() => (hasLiveInterim ? interimTurns : (activeHeld?.turns ?? [])),
+		[hasLiveInterim, interimTurns, activeHeld?.turns],
+	)
 	const lingering = !hasLiveInterim && displayTurns.length > 0
 	const streaming = hasLiveInterim
 	const primaryInterim = hasLiveInterim ? (interimTurns[interimTurns.length - 1] ?? null) : null

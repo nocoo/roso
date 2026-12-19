@@ -264,8 +264,7 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		})
 		assert.equal(initLatest.status, 200)
 		const initLatestResult = initLatest.json?.result as
-			| { protocolVersion: string; serverInfo: { name: string }; instructions?: string }
-			| undefined
+			{ protocolVersion: string; serverInfo: { name: string }; instructions?: string } | undefined
 		assert.equal(initLatestResult?.protocolVersion, '2025-06-18')
 		assert.equal(initLatestResult?.serverInfo.name, 'roso-mcp')
 		assert.match(initLatestResult?.instructions ?? '', /roso:\/\/guide\.md/)

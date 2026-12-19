@@ -3582,9 +3582,9 @@ export class MeetingOrchestrator {
 		const currentEntities = existingMeeting?.workspace.entities ?? []
 		const isSpecificDiarSpeaker = Boolean(
 			ev.speakerLabel &&
-				ev.speakerLabel !== '远端' &&
-				ev.speakerLabel !== '我' &&
-				ev.speakerLabel !== '参会者',
+			ev.speakerLabel !== '远端' &&
+			ev.speakerLabel !== '我' &&
+			ev.speakerLabel !== '参会者',
 		)
 		const diarFallbackSpeaker = isSpecificDiarSpeaker
 			? ev.speakerLabel
@@ -5417,11 +5417,11 @@ export class MeetingOrchestrator {
 
 				const hasRangeCriteria = Boolean(
 					(idSet && idSet.size > 0) ||
-						fromIdx >= 0 ||
-						toIdx >= 0 ||
-						fromMs !== null ||
-						toMs !== null ||
-						fromSpeakerFilter,
+					fromIdx >= 0 ||
+					toIdx >= 0 ||
+					fromMs !== null ||
+					toMs !== null ||
+					fromSpeakerFilter,
 				)
 				if (!hasRangeCriteria) {
 					return { ok: false, error: 'missing_turn_selector' }

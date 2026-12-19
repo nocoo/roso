@@ -6,7 +6,7 @@ set -eu
 repo=$(git rev-parse --show-toplevel)
 cd "$repo"
 
-for tool in node go osv-scanner; do
+for tool in bun node go osv-scanner; do
 	command -v "$tool" >/dev/null 2>&1 || {
 		echo "pre-push: $tool is missing; install it instead of bypassing the gate" >&2
 		exit 1
@@ -25,16 +25,21 @@ check() {
 	if [ -d "$repo/apps/web/node_modules" ]; then
 		ln -s "$repo/apps/web/node_modules" "$directory/tree/apps/web/node_modules"
 	fi
-	git show "$local_oid:pnpm-lock.yaml" >"$directory/pnpm-lock.yaml"
+	if [ -d "$repo/apps/sync/node_modules" ]; then
+		ln -s "$repo/apps/sync/node_modules" "$directory/tree/apps/sync/node_modules"
+	fi
+	git show "$local_oid:bun.lock" >"$directory/bun.lock"
 
-	if ! cmp -s "$directory/pnpm-lock.yaml" "$repo/node_modules/.pnpm/lock.yaml"; then
+	if ! cmp -s "$directory/bun.lock" "$repo/bun.lock"; then
 		echo "pre-push: installed dependencies do not match $local_oid; install its lockfile first" >&2
 		failed=1
 	elif ! (
 		cd "$directory/tree/apps/web" &&
-			node_modules/.bin/vite build &&
-			node scripts/run-tests.ts integration &&
-			node_modules/.bin/playwright test &&
+			bun run build &&
+			bun scripts/run-tests.ts integration &&
+			bun run test:e2e &&
+			cd "$directory/tree/apps/sync" &&
+			bun test src/*.test.ts &&
 			cd "$directory/tree/apps/macos" &&
 			go build ./... &&
 			go test ./...
@@ -42,7 +47,7 @@ check() {
 		echo "pre-push: build or integration failed for $local_oid" >&2
 		failed=1
 	fi
-	if ! osv-scanner scan --lockfile="$directory/tree/pnpm-lock.yaml" >/dev/null; then
+	if ! osv-scanner scan --lockfile="$directory/tree/bun.lock" >/dev/null; then
 		echo "pre-push: dependency scan failed for $local_oid" >&2
 		failed=1
 	fi

@@ -234,12 +234,7 @@ export interface OpenMeetingPatchResult {
 }
 
 export type MeetingIncludeSection =
-	| 'meta'
-	| 'context'
-	| 'notes'
-	| 'actions'
-	| 'entities'
-	| 'transcript'
+	'meta' | 'context' | 'notes' | 'actions' | 'entities' | 'transcript'
 
 export interface ProjectedMeetingResult {
 	meeting: Partial<MeetingDetail> & MeetingSummary
@@ -766,7 +761,8 @@ export class WorkspaceVault {
 
 	vaultMetrics(): VaultSqlMetrics {
 		const agg = this.db
-			.prepare(`
+			.prepare(
+				`
 				SELECT
 					COUNT(*) AS total_meetings,
 					SUM(CASE WHEN status IN ('live', 'paused') THEN 1 ELSE 0 END) AS live_count,
@@ -776,7 +772,8 @@ export class WorkspaceVault {
 					COALESCE(SUM(json_array_length(decisions_json)), 0) AS total_decisions,
 					COALESCE(SUM(artifact_count), 0) AS total_artifacts
 				FROM meetings
-			`)
+			`,
+			)
 			.get() as Record<string, unknown>
 
 		const seriesRow = this.db.prepare('SELECT COUNT(*) AS c FROM meeting_series').get() as {
@@ -2945,11 +2942,11 @@ export class WorkspaceVault {
 			hasAudio: {
 				mic: Boolean(
 					this.resolveLocalAudioFile(summary.dirName, 'mic') ||
-						this.getSyncBlob(id, 'audio', 'mic'),
+					this.getSyncBlob(id, 'audio', 'mic'),
 				),
 				remote: Boolean(
 					this.resolveLocalAudioFile(summary.dirName, 'remote') ||
-						this.getSyncBlob(id, 'audio', 'remote'),
+					this.getSyncBlob(id, 'audio', 'remote'),
 				),
 			},
 			...(rosoProgress ? { rosoProgress } : {}),
@@ -3061,8 +3058,7 @@ export class WorkspaceVault {
 
 	private refreshFtsForMeeting(id: string): void {
 		const row = this.db.prepare('SELECT dir_name FROM meetings WHERE id = ?').get(id) as
-			| { dir_name: string }
-			| undefined
+			{ dir_name: string } | undefined
 		let extraLines: string[] = []
 		if (row?.dir_name) {
 			const parsed = this.readExternalContextState(row.dir_name)
@@ -3289,8 +3285,7 @@ export class WorkspaceVault {
 					? null
 					: ((
 							this.db.prepare('SELECT id FROM meeting_series WHERE id = ?').get(patch.seriesId) as
-								| { id: string }
-								| undefined
+								{ id: string } | undefined
 						)?.id ?? null)
 		const nextTagIds = patch.tagIds === undefined ? null : this.normalizeTagIds(patch.tagIds)
 		const nextSnippet = nextDescription ? nextDescription.slice(0, 90) : existing.snippet
@@ -3684,8 +3679,7 @@ export class WorkspaceVault {
 			nextSeriesId =
 				(
 					this.db.prepare('SELECT id FROM meeting_series WHERE id = ?').get(patch.seriesId) as
-						| { id: string }
-						| undefined
+						{ id: string } | undefined
 				)?.id ?? null
 		} else if (patch.seriesName?.trim()) {
 			nextSeriesId = this.createSeries(patch.seriesName).id
@@ -3752,7 +3746,7 @@ export class WorkspaceVault {
 
 		let contextUpdate: { rawTail: string; changed: boolean; count: number } | null = null
 		if (patch.context !== undefined) {
-			let currentContextMd = ''
+			let currentContextMd: string
 			try {
 				currentContextMd = readFileSync(
 					join(this.meetingDir(existing.dirName), 'context.md'),
@@ -3974,7 +3968,7 @@ export class WorkspaceVault {
 		const maxBytes = options?.maxBytes ?? MAX_MCP_RESOURCE_BYTES
 		const maxTurns = options?.maxTurns ?? 500
 
-		let raw = ''
+		let raw: string
 		let turnTruncated = false
 		if (doc === 'transcript.md') {
 			const countRow = this.db
@@ -4070,7 +4064,7 @@ export class WorkspaceVault {
 				risks: [],
 				chapters: [],
 			}
-			let notesActions: ActionItem[] = []
+			let notesActions: ActionItem[]
 			let wsActions: ActionItem[] = []
 			let rosoProgress: RosoProgressState | undefined
 			try {
@@ -4291,8 +4285,7 @@ export class WorkspaceVault {
 
 	deleteMeeting(id: string): boolean {
 		const row = this.db.prepare('SELECT dir_name FROM meetings WHERE id = ?').get(id) as
-			| { dir_name: string }
-			| undefined
+			{ dir_name: string } | undefined
 		if (!row) return false
 
 		this.transaction(() => {
@@ -4459,8 +4452,7 @@ export class WorkspaceVault {
 		const meta = this.db
 			.prepare('SELECT dir_name, description, overview, snippet FROM meetings WHERE id = ?')
 			.get(meetingId) as
-			| { dir_name: string; description: string; overview: string; snippet: string }
-			| undefined
+			{ dir_name: string; description: string; overview: string; snippet: string } | undefined
 		if (!meta) return
 
 		const overview = workspace.executiveSummary.overview || meta.overview
@@ -4502,8 +4494,7 @@ export class WorkspaceVault {
 		const meta = this.db
 			.prepare('SELECT title, dir_name, overview, decisions_json FROM meetings WHERE id = ?')
 			.get(meetingId) as
-			| { title: string; dir_name: string; overview: string; decisions_json: string }
-			| undefined
+			{ title: string; dir_name: string; overview: string; decisions_json: string } | undefined
 		if (!meta) return
 
 		const existingDecisions = JSON.parse(meta.decisions_json || '[]') as string[]
@@ -4719,8 +4710,7 @@ export class WorkspaceVault {
 
 	getSyncMeta(key: string): string | null {
 		const row = this.db.prepare('SELECT value FROM sync_meta WHERE key = ?').get(key) as
-			| { value: string }
-			| undefined
+			{ value: string } | undefined
 		return row ? String(row.value) : null
 	}
 
@@ -5254,13 +5244,11 @@ export class WorkspaceVault {
 
 		const parentRow = m.parentMeetingId
 			? (this.db.prepare('SELECT id, title FROM meetings WHERE id = ?').get(m.parentMeetingId) as
-					| { id: string; title: string }
-					| undefined)
+					{ id: string; title: string } | undefined)
 			: undefined
 		const seriesRow = m.seriesId
 			? (this.db.prepare('SELECT id, name FROM meeting_series WHERE id = ?').get(m.seriesId) as
-					| { id: string; name: string }
-					| undefined)
+					{ id: string; name: string } | undefined)
 			: undefined
 		const parentExists = Boolean(parentRow)
 		const seriesExists = Boolean(seriesRow)
@@ -5573,8 +5561,7 @@ export class WorkspaceVault {
 
 	applyRemoteDeleteMeeting(meetingId: string, cloudVersion: number, deletedAt: string): boolean {
 		const row = this.db.prepare('SELECT dir_name FROM meetings WHERE id = ?').get(meetingId) as
-			| { dir_name: string }
-			| undefined
+			{ dir_name: string } | undefined
 		this.transaction(() => {
 			if (row) {
 				this.db
@@ -5772,7 +5759,7 @@ export class WorkspaceVault {
 	}
 
 	private hydrateVaultAiThreadSummary(row: Record<string, unknown>): VaultAiThreadSummary {
-		let parsedScope: Partial<VaultAiScope> | null = null
+		let parsedScope: Partial<VaultAiScope> | null
 		try {
 			parsedScope = JSON.parse(String(row.scope_json || '{}')) as Partial<VaultAiScope>
 		} catch {

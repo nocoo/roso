@@ -24,7 +24,7 @@ export async function execute(ctx) {
 			.join('\n\n')
 	})
 
-	let synthesized = ''
+	let synthesized
 	try {
 		synthesized = await ctx.invokeLlm({
 			systemPrompt:
