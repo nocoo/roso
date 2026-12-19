@@ -59,7 +59,7 @@ describe('Daemon HTTP & WS contract', () => {
 			version: string
 		}
 		assert.equal(liveJson.status, 'ok')
-		assert.equal(liveJson.version, '0.3.1')
+		assert.equal(liveJson.version, '0.3.2')
 
 		const evilRes = await fetch(`${baseUrl}/api/meetings`, {
 			headers: { Origin: 'https://evil.example' },

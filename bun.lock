@@ -7,7 +7,7 @@
     },
     "apps/sync": {
       "name": "@roso/sync",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "devDependencies": {
         "@cloudflare/vite-plugin": "2.0.0",
         "cf": "1.0.0",
@@ -16,7 +16,7 @@
     },
     "apps/web": {
       "name": "@roso/web",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "dependencies": {
         "@nocoo/basalt": "3.6.3",
         "react": "19.3.1",

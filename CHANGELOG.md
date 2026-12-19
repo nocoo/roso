@@ -2,6 +2,17 @@
 
 All notable changes to Rosō are documented in this file.
 
+## [0.3.2] - 2026-12-19
+
+### Changed
+
+- Migrate monorepo toolchain, Git hooks, and CI from pnpm/Biome to Bun 1.5 (`bun.lock`, `bunfig.toml`, `bun check`/`lint`/`fmt`/`test`).
+- Bump `nocoo/base-ci` to `v2026.29` (`38ddab065c72`).
+
+### Fixed
+
+- Sync updated meeting `mode` on `meeting_status` WebSocket events and move the pointer before hovering the expanded speaker chip in the people-directory E2E test.
+
 ## [0.3.1] - 2026-12-18
 
 ### Changed
