@@ -2151,22 +2151,37 @@ describe('sessionState ViewModel reducer', () => {
 			['m-pre-3', 'm-bad'],
 		)
 
-		// meeting_status syncs updated metadata (aiHotwords), attendees, agenda, and description to activeDetail
+		// meeting_status syncs updated mode, metadata (aiHotwords), attendees, agenda, and description to activeDetail
 		let s = createInitialSessionState()
-		s = { ...s, activeDetail: base, meetings: [base] }
+		s = {
+			...s,
+			activeDetail: { ...base, mode: 'remote', updatedAt: '2026-12-10T12:00:00.000Z' },
+			meetings: [{ ...base, mode: 'remote', updatedAt: '2026-12-10T12:00:00.000Z' }],
+		}
 		s = reduceLiveWsEvent(s, {
 			type: 'meeting_status',
 			meeting: {
 				...base,
+				mode: 'dual',
+				updatedAt: '2026-12-10T12:00:05.000Z',
 				description: 'Updated subtitle',
 				agenda: 'Review Silvermoon',
 				attendees: [{ name: 'Alice Chen' }],
 				metadata: { aiHotwords: ['Silvermoon', 'SOX'] },
 			},
 		})
+		assert.equal(s.activeDetail?.mode, 'dual')
 		assert.equal(s.activeDetail?.description, 'Updated subtitle')
 		assert.equal(s.activeDetail?.agenda, 'Review Silvermoon')
 		assert.deepEqual(s.activeDetail?.metadata?.aiHotwords, ['Silvermoon', 'SOX'])
 		assert.equal(s.activeDetail?.attendees?.[0]?.name, 'Alice Chen')
+
+		// A stale-updatedAt HTTP hydrate response must keep the synced mode from meeting_status
+		const afterStaleModeHttp = hydrateMeetingDetail(s, {
+			...base,
+			mode: 'remote',
+			updatedAt: '2026-12-10T12:00:02.000Z',
+		})
+		assert.equal(afterStaleModeHttp.activeDetail?.mode, 'dual')
 	})
 })

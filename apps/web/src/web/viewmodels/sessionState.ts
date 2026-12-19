@@ -454,6 +454,7 @@ export function reduceLiveWsEvent(
 							metadata: event.meeting.metadata ?? state.activeDetail.metadata,
 							lifecycle: event.meeting.lifecycle ?? state.activeDetail.lifecycle,
 							status: event.meeting.status,
+							mode: event.meeting.mode,
 							durationSec: event.meeting.durationSec,
 							translation: event.meeting.translation,
 							languages: event.meeting.languages,

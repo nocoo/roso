@@ -192,6 +192,8 @@ test.describe('People Directory, Candy Avatars, MCP Avatar Injection & Live Link
 		await expect(bobSpeakerChip).toBeVisible()
 		await expect(bobSpeakerChip).not.toContainText('远端')
 		await expect(bobSpeakerChip.getByTestId('person-avatar')).toBeVisible()
+		// Move pointer off the previous reviewLinkBtn position so the newly expanded chip receives pointerenter
+		await page.mouse.move(0, 0)
 		await bobSpeakerChip.hover()
 		await expect(page.getByTestId('person-hover-card')).toBeVisible()
 		await expect(page.getByTestId('person-hover-card')).toContainText('Staff Product Manager')
