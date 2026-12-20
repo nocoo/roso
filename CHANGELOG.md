@@ -2,6 +2,12 @@
 
 All notable changes to Rosō are documented in this file.
 
+## [0.3.4] - 2026-12-20
+
+### Changed
+
+- Upgrade `@nocoo/basalt` from `3.6.3` to `3.7.0`, add `<SidebarToggle mode="dismiss" />` inside `SidebarDrawer`, and adopt structured `SidebarItem` with `badge`.
+
 ## [0.3.3] - 2026-12-19
 
 ### Fixed
