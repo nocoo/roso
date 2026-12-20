@@ -17,7 +17,6 @@ import {
 	SidebarDrawer,
 	SidebarFooter,
 	SidebarHeader,
-	SidebarIconItem,
 	SidebarItem,
 	SidebarNav,
 	SidebarPartition,
@@ -26,9 +25,6 @@ import {
 	SidebarToggle,
 	Spinner,
 	ThemeToggle,
-	Tooltip,
-	TooltipContent,
-	TooltipTrigger,
 	toast,
 } from '@nocoo/basalt'
 import {
@@ -716,56 +712,39 @@ export function App() {
 				: item.value === 'meetings'
 					? vm.state.activeView === 'meetings' || vm.state.activeView === 'review'
 					: vm.state.activeView === item.value
-			if (isCollapsedRail) {
-				return (
-					<Tooltip key={item.key} delayDuration={0}>
-						<TooltipTrigger asChild>
-							<SidebarIconItem
-								active={active}
-								aria-label={item.label}
-								onClick={() => selectNavItem(item)}
-							>
-								<item.icon />
-							</SidebarIconItem>
-						</TooltipTrigger>
-						<TooltipContent side="right">{item.label}</TooltipContent>
-					</Tooltip>
-				)
-			}
-			return (
-				<SidebarItem key={item.key} active={active} onClick={() => selectNavItem(item)}>
-					<item.icon />
-					<span className="flex-1 truncate text-left">{item.label}</span>
-					{item.value === 'upcoming' && upcomingMeetings.length > 0 ? (
-						<Badge tone="info">{upcomingMeetings.length}</Badge>
-					) : null}
-					{item.value === 'live' && isLive ? (
-						<Badge tone="danger" dot>
-							{t('录制中', 'Live')}
+			const badge =
+				item.value === 'upcoming' && upcomingMeetings.length > 0 ? (
+					<Badge tone="info">{upcomingMeetings.length}</Badge>
+				) : item.value === 'live' && isLive ? (
+					<Badge tone="danger" dot>
+						{t('录制中', 'Live')}
+					</Badge>
+				) : item.value === 'actions' && vm.state.openActionsCount > 0 ? (
+					<Badge tone="warning">{vm.state.openActionsCount}</Badge>
+				) : item.value === 'vault-ai' && vm.state.vaultAiThreads.length > 0 ? (
+					<Badge tone="neutral">{vm.state.vaultAiThreads.length}</Badge>
+				) : item.value === 'people' && vm.state.people.length > 0 ? (
+					<Badge tone="neutral">{vm.state.people.length}</Badge>
+				) : item.value === 'tags' && vm.state.tags.length > 0 ? (
+					<Badge tone="neutral">{vm.state.tags.length}</Badge>
+				) : item.value === 'sync' && vm.state.cloudSync?.connected ? (
+					vm.state.cloudSync.pendingCount > 0 ? (
+						<Badge tone="warning">{vm.state.cloudSync.pendingCount}</Badge>
+					) : (
+						<Badge tone="success" dot>
+							{t('已连接', 'On')}
 						</Badge>
-					) : null}
-					{item.value === 'actions' && vm.state.openActionsCount > 0 ? (
-						<Badge tone="warning">{vm.state.openActionsCount}</Badge>
-					) : null}
-					{item.value === 'vault-ai' && vm.state.vaultAiThreads.length > 0 ? (
-						<Badge tone="neutral">{vm.state.vaultAiThreads.length}</Badge>
-					) : null}
-					{item.value === 'people' && vm.state.people.length > 0 ? (
-						<Badge tone="neutral">{vm.state.people.length}</Badge>
-					) : null}
-					{item.value === 'tags' && vm.state.tags.length > 0 ? (
-						<Badge tone="neutral">{vm.state.tags.length}</Badge>
-					) : null}
-					{item.value === 'sync' && vm.state.cloudSync?.connected ? (
-						vm.state.cloudSync.pendingCount > 0 ? (
-							<Badge tone="warning">{vm.state.cloudSync.pendingCount}</Badge>
-						) : (
-							<Badge tone="success" dot>
-								{t('已连接', 'On')}
-							</Badge>
-						)
-					) : null}
-				</SidebarItem>
+					)
+				) : undefined
+			return (
+				<SidebarItem
+					key={item.key}
+					icon={<item.icon />}
+					label={item.label}
+					active={active}
+					onClick={() => selectNavItem(item)}
+					{...(badge ? { badge } : {})}
+				/>
 			)
 		}
 
@@ -888,7 +867,18 @@ export function App() {
 						>
 							<Sidebar aria-label={t('移动导航', 'Mobile navigation')} resizable={false}>
 								<SidebarHeader>
-									<SidebarBrand logo={<RosoMark />} name="Rosō" version={`v${webPkg.version}`} />
+									<SidebarBrand
+										logo={<RosoMark />}
+										name="Rosō"
+										version={`v${webPkg.version}`}
+										action={
+											<SidebarToggle
+												mode="dismiss"
+												dismissLabel={t('关闭导航', 'Close navigation')}
+												onDismiss={() => setDrawerOpen(false)}
+											/>
+										}
+									/>
 								</SidebarHeader>
 								{renderNavBody(true)}
 							</Sidebar>
