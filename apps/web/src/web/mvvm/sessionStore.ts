@@ -388,6 +388,7 @@ export interface MeetingSessionStoreOptions {
 }
 
 const MAX_STRUCTURAL_QUEUE = 1024
+const MAX_DRAIN_PER_FRAME = 256
 
 /**
  * Pure TypeScript observable ViewModel store with a frame-budgeted admission queue.
@@ -441,6 +442,12 @@ export class MeetingSessionStore {
 	private pendingAiStatus: Extract<LiveWsEvent, { type: 'ai_status' }> | null = null
 	private pendingTelemetry = new Map<string, AiTelemetryEntry>()
 	private pendingStructural: LiveWsEvent[] = []
+	private overflowReconcileNeeded = false
+	private reconcileInFlight = false
+	private cachedTurnIndex: {
+		turnsRef: readonly TranscriptTurn[]
+		map: Map<string, number>
+	} | null = null
 	private actionsRefreshInFlight = false
 	private actionsRefreshDirty = false
 
@@ -552,7 +559,16 @@ export class MeetingSessionStore {
 			this.cancelScheduledFlush()
 			this.cancelScheduledFlush = null
 		}
-		this.drainAdmissionQueue()
+		while (
+			this.pendingStructural.length > 0 ||
+			this.pendingAudioLevel !== null ||
+			this.pendingAiStatus !== null ||
+			this.pendingTelemetry.size > 0 ||
+			this.pendingInterims.mic !== undefined ||
+			this.pendingInterims.remote !== undefined
+		) {
+			this.drainAdmissionQueue(Number.POSITIVE_INFINITY)
+		}
 	}
 
 	private publish(nextState: MeetingSessionState, nextMeta?: Partial<SessionStoreMeta>): void {
@@ -618,7 +634,28 @@ export class MeetingSessionStore {
 		id: string,
 		switchView?: AppViewTab,
 		expectedNavSeq?: number,
+		options?: { background?: boolean },
 	): Promise<MeetingDetail> {
+		const isBackground = Boolean(options?.background)
+		if (isBackground) {
+			if (
+				(expectedNavSeq !== undefined && this.navSeq !== expectedNavSeq) ||
+				this.snapshot.state.activeMeetingId !== id
+			) {
+				throw new Error('STALE_BACKGROUND_LOAD')
+			}
+			const detail = await this.transport.getMeetingDetail(id)
+			if (
+				!this.active ||
+				(expectedNavSeq !== undefined && this.navSeq !== expectedNavSeq) ||
+				this.snapshot.state.activeMeetingId !== id
+			) {
+				return detail
+			}
+			this.updateState((prev) => hydrateMeetingDetail(prev, detail))
+			return detail
+		}
+
 		this.detailAbort?.abort()
 		const controller = new AbortController()
 		this.detailAbort = controller
@@ -929,6 +966,7 @@ export class MeetingSessionStore {
 
 	async syncLiveSnapshot(includeActiveMeeting = false): Promise<void> {
 		const expectedGen = this.lifecycleGen
+		const navBefore = this.navSeq
 		try {
 			const activeId = this.snapshot.state.activeMeetingId
 			const [liveData, meetings] = await Promise.all([
@@ -955,8 +993,15 @@ export class MeetingSessionStore {
 					...liveTranslatePatch,
 				},
 			}))
-			if (includeActiveMeeting && activeId) {
-				await this.loadMeetingDetail(activeId).catch(() => {})
+			if (
+				includeActiveMeeting &&
+				activeId &&
+				this.navSeq === navBefore &&
+				this.snapshot.state.activeMeetingId === activeId
+			) {
+				await this.loadMeetingDetail(activeId, undefined, navBefore, {
+					background: true,
+				}).catch(() => {})
 			}
 			if (this.snapshot.meta.error !== null) {
 				this.setMeta({ error: null })
@@ -1043,41 +1088,90 @@ export class MeetingSessionStore {
 		}
 
 		if (this.pendingStructural.length >= MAX_STRUCTURAL_QUEUE) {
-			// Drop oldest redundant committed/status updates under extreme overflow while preserving latest state
-			this.pendingStructural.shift()
+			this.compactSupersededStructuralEvents()
+			if (this.pendingStructural.length >= MAX_STRUCTURAL_QUEUE) {
+				this.pendingStructural.shift()
+				this.overflowReconcileNeeded = true
+			}
 		}
 		this.pendingStructural.push(parsed)
 		this.scheduleAdmissionFlush()
 	}
 
-	private drainAdmissionQueue(): void {
+	private compactSupersededStructuralEvents(): void {
+		const seenKeys = new Set<string>()
+		const compacted: LiveWsEvent[] = []
+		for (let i = this.pendingStructural.length - 1; i >= 0; i--) {
+			const ev = this.pendingStructural[i] as LiveWsEvent
+			let dedupKey: string | null = null
+			switch (ev.type) {
+				case 'workspace_updated':
+				case 'notes_updated':
+				case 'transcript_updated':
+				case 'documents_updated':
+				case 'live_translate_status':
+					dedupKey = `${ev.type}:${ev.meetingId}`
+					break
+				case 'tags_updated':
+				case 'series_updated':
+				case 'people_updated':
+				case 'glossary_updated':
+				case 'sync_status':
+					dedupKey = ev.type
+					break
+				case 'transcript_committed':
+					dedupKey = `turn:${ev.meetingId}:${ev.turn.id}`
+					break
+				default:
+					break
+			}
+			if (dedupKey !== null) {
+				if (seenKeys.has(dedupKey)) continue
+				seenKeys.add(dedupKey)
+			}
+			compacted.push(ev)
+		}
+		compacted.reverse()
+		this.pendingStructural = compacted
+	}
+
+	private getOrBuildTurnIndexMap(sourceTurns: readonly TranscriptTurn[]): Map<string, number> {
+		if (this.cachedTurnIndex && this.cachedTurnIndex.turnsRef === sourceTurns) {
+			return this.cachedTurnIndex.map
+		}
+		const map = new Map<string, number>()
+		for (let i = 0; i < sourceTurns.length; i++) {
+			const t = sourceTurns[i]
+			if (t) map.set(t.id, i)
+		}
+		this.cachedTurnIndex = { turnsRef: sourceTurns, map }
+		return map
+	}
+
+	private drainAdmissionQueue(maxEvents = MAX_DRAIN_PER_FRAME): void {
 		const prevSnap = this.snapshot.state
 		let next = prevSnap
 
-		const structural = this.pendingStructural
-		this.pendingStructural = []
+		const structural =
+			this.pendingStructural.length > maxEvents
+				? this.pendingStructural.splice(0, maxEvents)
+				: this.pendingStructural.splice(0)
 
-		// Batch consecutive transcript_committed events on the active meeting in a single array copy
+		// Batch consecutive transcript_committed events on the active meeting in O(1) per turn via cached ID index
 		let pendingBatchMeetingId: string | null = null
 		let pendingBatchTurns: TranscriptTurn[] = []
 		const flushTurnBatch = () => {
 			if (!pendingBatchMeetingId || pendingBatchTurns.length === 0) return
 			if (next.activeDetail?.id === pendingBatchMeetingId) {
-				const workingTurns = next.activeDetail.turns.slice()
-				const indexById = new Map<string, number>()
-				for (let i = Math.max(0, workingTurns.length - 64); i < workingTurns.length; i++) {
-					const t = workingTurns[i]
-					if (t) indexById.set(t.id, i)
-				}
+				const baseTurns = next.activeDetail.turns
+				const indexById = this.getOrBuildTurnIndexMap(baseTurns)
+				const workingTurns = baseTurns.slice()
 				const nextInterim = { ...next.interimByTrack }
 				const addedIds: string[] = []
 				let lastSnippet = next.activeDetail.snippet
 				for (const turn of pendingBatchTurns) {
 					delete nextInterim[turn.track]
-					let existingIdx = indexById.get(turn.id) ?? -1
-					if (existingIdx < 0 && workingTurns.length > 64) {
-						existingIdx = workingTurns.findIndex((t) => t.id === turn.id)
-					}
+					const existingIdx = indexById.get(turn.id) ?? -1
 					if (existingIdx >= 0) {
 						workingTurns[existingIdx] = turn
 					} else {
@@ -1089,6 +1183,7 @@ export class MeetingSessionStore {
 						lastSnippet = turn.text.slice(0, 90) || lastSnippet
 					}
 				}
+				this.cachedTurnIndex = { turnsRef: workingTurns, map: indexById }
 				const nextRecent =
 					addedIds.length > 0
 						? [...next.recentCommittedTurnIds, ...addedIds].slice(-4)
@@ -1220,6 +1315,15 @@ export class MeetingSessionStore {
 					)
 				})
 				.catch(() => {})
+		}
+		if (this.pendingStructural.length > 0) {
+			this.scheduleAdmissionFlush()
+		} else if (this.overflowReconcileNeeded && !this.reconcileInFlight) {
+			this.overflowReconcileNeeded = false
+			this.reconcileInFlight = true
+			void this.syncLiveSnapshot(true).finally(() => {
+				this.reconcileInFlight = false
+			})
 		}
 	}
 
@@ -2121,8 +2225,14 @@ export class MeetingSessionStore {
 			runPlugin: async (input) => {
 				const run = await this.transport.runPlugin(input)
 				this.updateState((prev) => reduceLiveWsEvent(prev, { type: 'plugin_run', run }))
-				if (input.scope === 'meeting' && input.meetingIds[0]) {
-					await this.loadMeetingDetail(input.meetingIds[0]).catch(() => {})
+				if (
+					input.scope === 'meeting' &&
+					input.meetingIds[0] &&
+					this.snapshot.state.activeMeetingId === input.meetingIds[0]
+				) {
+					await this.loadMeetingDetail(input.meetingIds[0], undefined, this.navSeq, {
+						background: true,
+					}).catch(() => {})
 				}
 				return run
 			},
@@ -2148,7 +2258,11 @@ export class MeetingSessionStore {
 								reduceLiveWsEvent(prev, { type: 'plugin_run', run: latest }),
 							)
 							if (latest.status !== 'running') {
-								void this.loadMeetingDetail(meetingId).catch(() => {})
+								if (this.snapshot.state.activeMeetingId === meetingId) {
+									void this.loadMeetingDetail(meetingId, undefined, this.navSeq, {
+										background: true,
+									}).catch(() => {})
+								}
 								break
 							}
 						}

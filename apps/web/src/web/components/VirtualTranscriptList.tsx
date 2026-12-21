@@ -430,10 +430,24 @@ export const VirtualTranscriptList = memo(
 			[heightIndex],
 		)
 
+		const hasActiveOverlay = assignOverlay !== null || hoverOverlay !== null
+		useEffect(() => {
+			if (!hasActiveOverlay) return
+			const dismissOverlays = () => {
+				clearHoverTimers()
+				setHoverOverlay(null)
+				setAssignOverlay(null)
+			}
+			window.addEventListener('resize', dismissOverlays)
+			return () => window.removeEventListener('resize', dismissOverlays)
+		}, [hasActiveOverlay, clearHoverTimers])
+
 		const handleScroll = useCallback(() => {
 			const el = scrollElRef.current
 			if (el) {
+				clearHoverTimers()
 				setHoverOverlay(null)
+				setAssignOverlay(null)
 				if (scrollRafRef.current === null) {
 					scrollRafRef.current = window.requestAnimationFrame(() => {
 						scrollRafRef.current = null
@@ -449,7 +463,7 @@ export const VirtualTranscriptList = memo(
 				}
 			}
 			onScroll?.()
-		}, [onScroll])
+		}, [onScroll, clearHoverTimers])
 
 		useImperativeHandle(
 			ref,

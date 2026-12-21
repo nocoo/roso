@@ -2526,6 +2526,43 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			assert.equal(vault.getLiveTurnContext(mtg.id)?.hasZh, true)
 			assert.equal(vault.getMeetingSummary(mtg.id)?.languages, '中英')
 
+			// Appending 26 more final turns evicts t-001 from the 8-final & 24-recent tail windows;
+			// a late translation update on evicted t-001 must NOT re-append t-001 as newest in cache
+			for (let idx = 2; idx <= 27; idx++) {
+				vault.upsertLiveTurn(
+					mtg.id,
+					{
+						id: `t-${String(idx).padStart(3, '0')}`,
+						at: '00:10',
+						track: 'remote',
+						speaker: 'Alice Chen',
+						text: `Follow-up live turn #${idx}`,
+						startMs: idx * 2000,
+						endMs: idx * 2000 + 1500,
+						final: true,
+					},
+					{ deferDerived: true },
+				)
+			}
+			const evictedTurn = vault.getTurnById(mtg.id, 't-001')
+			assert.ok(evictedTurn)
+			vault.upsertLiveTurn(
+				mtg.id,
+				{ ...evictedTurn, translation: 'Late translation for evicted turn 1' },
+				{ deferDerived: true },
+			)
+			const liveCtx = vault.getLiveTurnContext(mtg.id)
+			assert.equal(liveCtx?.turnCount, 27)
+			assert.equal(liveCtx?.recentTurns[liveCtx.recentTurns.length - 1]?.id, 't-027')
+			assert.equal(
+				liveCtx?.recentFinalByTrack.remote[liveCtx.recentFinalByTrack.remote.length - 1]?.turn.id,
+				't-027',
+			)
+			assert.equal(
+				liveCtx?.recentFinalByTrack.remote.some((item) => item.turn.id === 't-001'),
+				false,
+			)
+
 			// Transitioning out of live flushes deferred transcript.md to disk immediately
 			vault.updateMeetingStatus(mtg.id, { status: 'completed', durationSec: 12 })
 			const mdOnDisk = readFileSync(join(vault.meetingDir(mtg.dirName), 'transcript.md'), 'utf8')

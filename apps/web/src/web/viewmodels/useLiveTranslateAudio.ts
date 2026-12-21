@@ -289,8 +289,10 @@ export function useLiveTranslateAudio(options: {
 	}, [])
 
 	const getMetrics = useCallback(() => metricsRef.current, [])
+	const graphGenRef = useRef(0)
 
 	const teardownAudioGraph = useCallback(() => {
+		graphGenRef.current += 1
 		initPromiseRef.current = null
 		const worklet = workletRef.current
 		workletRef.current = null
@@ -337,8 +339,11 @@ export function useLiveTranslateAudio(options: {
 	const ensureAudioGraph = useCallback(async () => {
 		if (typeof window === 'undefined' || typeof AudioContext === 'undefined') return
 		if (!initPromiseRef.current) {
-			initPromiseRef.current = (async () => {
+			const myGen = ++graphGenRef.current
+			let createdCtx: AudioContextWithSinkId | null = null
+			const pending = (async () => {
 				const ctx = new AudioContext() as AudioContextWithSinkId
+				createdCtx = ctx
 				ctxRef.current = ctx
 				setSupportsSinkId(typeof ctx.setSinkId === 'function')
 				const gain = ctx.createGain()
@@ -351,6 +356,16 @@ export function useLiveTranslateAudio(options: {
 					await ctx.audioWorklet.addModule(url)
 				} finally {
 					URL.revokeObjectURL(url)
+				}
+
+				if (graphGenRef.current !== myGen || ctxRef.current !== ctx) {
+					try {
+						gain.disconnect()
+					} catch {
+						// Ignore already disconnected node
+					}
+					void ctx.close().catch(() => {})
+					return
 				}
 
 				const player = new AudioWorkletNode(ctx, 'roso-pcm-stream-player', {
@@ -383,14 +398,24 @@ export function useLiveTranslateAudio(options: {
 
 				if (sinkIdRef.current && typeof ctx.setSinkId === 'function') {
 					await ctx.setSinkId(sinkIdRef.current).catch(() => {})
+					if (graphGenRef.current !== myGen || ctxRef.current !== ctx) {
+						return
+					}
 				}
 				ctx.onstatechange = () => {
-					setAudioSuspended(ctx.state === 'suspended')
+					if (ctxRef.current === ctx) {
+						setAudioSuspended(ctx.state === 'suspended')
+					}
 				}
 				setAudioSuspended(ctx.state === 'suspended')
 			})().catch(() => {
-				teardownAudioGraph()
+				if (graphGenRef.current === myGen && ctxRef.current === createdCtx) {
+					teardownAudioGraph()
+				} else if (createdCtx) {
+					void createdCtx.close().catch(() => {})
+				}
 			})
+			initPromiseRef.current = pending
 		}
 		await initPromiseRef.current
 		const ctx = ctxRef.current

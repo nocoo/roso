@@ -585,9 +585,13 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		url: string
 	}> | null = null
 
+	let healthCacheGen = 0
 	const invalidateHealthCaches = (): void => {
+		healthCacheGen += 1
 		cachedAudioIntelHealth = null
+		inFlightAudioIntelHealth = null
 		cachedHelperHealth = null
+		inFlightHelperHealth = null
 	}
 
 	const probeAudioIntelUncached = async (): Promise<AudioIntelHealth> => {
@@ -614,8 +618,9 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		if (!bypassCache && inFlightAudioIntelHealth) {
 			return inFlightAudioIntelHealth
 		}
+		const probeGen = healthCacheGen
 		const pending = probeAudioIntelUncached().then((value) => {
-			if (!bypassCache) {
+			if (!bypassCache && probeGen === healthCacheGen) {
 				cachedAudioIntelHealth = { value, expiresAtMs: Date.now() + healthCacheTtlMs }
 			}
 			return value
@@ -962,8 +967,9 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		if (!bypassCache && inFlightHelperHealth) {
 			return inFlightHelperHealth
 		}
+		const probeGen = healthCacheGen
 		const pending = probeHelperHealthUncached().then((value) => {
-			if (!bypassCache) {
+			if (!bypassCache && probeGen === healthCacheGen) {
 				cachedHelperHealth = { value, expiresAtMs: Date.now() + healthCacheTtlMs }
 			}
 			return value

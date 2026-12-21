@@ -10,8 +10,12 @@ test.describe('Standalone offline MVVM mode & extreme-workload virtualized trans
 			pageErrors.push(err.message)
 		})
 
-		// Hard-block every backend HTTP and WebSocket endpoint to prove 100% standalone MVVM execution
-		await page.route('**/api/**', (route) => route.abort())
+		// Hard-block and count every backend HTTP and WebSocket attempt to prove zero daemon traffic
+		let apiRequestAttempts = 0
+		await page.route('**/api/**', (route) => {
+			apiRequestAttempts += 1
+			return route.abort()
+		})
 
 		await page.goto('/?offline=1&stress=2000')
 
@@ -59,6 +63,7 @@ test.describe('Standalone offline MVVM mode & extreme-workload virtualized trans
 		await page.getByRole('button', { name: '人物目录' }).click()
 		await expect(page.getByText('Participant 1').first()).toBeVisible()
 
+		expect(apiRequestAttempts).toBe(0)
 		expect(pageErrors).toEqual([])
 	})
 })

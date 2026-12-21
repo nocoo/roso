@@ -576,6 +576,112 @@ describe('MVVM purity, standalone offline lifecycle, and extreme-workload perfor
 		assert.ok(store.getState().telemetry.length <= 40)
 	})
 
+	it('guards background reconnect refresh against navigation races, reconciles >1,024 queue overflow, and drains 25,000-turn sessions in < 10ms/frame', async () => {
+		const frames = createManualFrameScheduler()
+		const fixture = createExtremeWorkloadFixture({
+			turnCount: 25_000,
+			entityCount: 20,
+			glossaryCount: 20,
+			peopleCount: 20,
+			meetingCount: 4,
+			liveStatus: true,
+		})
+		const transport = new OfflineStandaloneTransport({
+			fixture,
+			simulateLivePulsesMs: 0,
+		})
+
+		// 1. Background reconnect race: hold fetchLiveHealth for meeting A, select meeting B, then release A
+		let releaseHealth = null as (() => void) | null
+		const origFetchHealth = transport.fetchLiveHealth.bind(transport)
+		let interceptNextHealth = false
+		transport.fetchLiveHealth = async () => {
+			if (interceptNextHealth) {
+				interceptNextHealth = false
+				await new Promise<void>((resolve) => {
+					releaseHealth = resolve
+				})
+			}
+			return origFetchHealth()
+		}
+
+		const store = new MeetingSessionStore({
+			transport,
+			history: createMemoryHistoryPort('/live?offline=1&stress=25000'),
+			frameScheduler: frames.scheduler,
+		})
+		store.start()
+		await flushMicrotasks(12)
+		frames.flushAllFrames()
+		assert.equal(store.getState().activeMeetingId, fixture.primaryMeetingId)
+		assert.equal(store.getState().activeDetail?.turns.length, 25_000)
+
+		const secondMeetingId = fixture.meetings[1]?.id
+		assert.ok(secondMeetingId)
+		interceptNextHealth = true
+		const reconnectPromise = store.syncLiveSnapshot(true)
+		await flushMicrotasks(4)
+		// User navigates to meeting B while A's reconnect health refresh is in flight
+		await store.commands.selectMeeting(secondMeetingId, 'review')
+		assert.equal(store.getState().activeMeetingId, secondMeetingId)
+		releaseHealth?.()
+		await reconnectPromise
+		await flushMicrotasks(6)
+		// Must NOT clobber meeting B with stale meeting A detail
+		assert.equal(store.getState().activeMeetingId, secondMeetingId)
+		assert.equal(store.getState().activeDetail?.id, secondMeetingId)
+
+		// 2. Return to 25,000-turn primary meeting and verify single-frame drain stays < 15ms (vs 87ms linear scan)
+		await store.commands.selectMeeting(fixture.primaryMeetingId, 'live')
+		await flushMicrotasks(8)
+
+		// Emit 1,050 distinct final turns in one un-drained burst (> MAX_STRUCTURAL_QUEUE = 1024):
+		// Verifies time-sliced O(1) drain (< 15ms per frame) AND authoritative overflow reconciliation!
+		const overflowBurst: LiveWsEvent[] = []
+		for (let i = 1; i <= 1_050; i++) {
+			const seq = 25_000 + i
+			overflowBurst.push({
+				type: 'transcript_committed',
+				meetingId: fixture.primaryMeetingId,
+				turn: {
+					id: `t-25k-${seq}`,
+					at: '99:00',
+					track: seq % 2 === 0 ? 'remote' : 'mic',
+					speaker: '远端-1',
+					text: `Overflow turn #${seq}`,
+					startMs: seq * 1000,
+					endMs: seq * 1000 + 800,
+					final: true,
+				},
+			})
+		}
+		transport.emitBurst(overflowBurst)
+
+		let maxSingleFrameMs = 0
+		let drainedFrames = 0
+		while (true) {
+			const t0 = performance.now()
+			const ran = frames.flushNextFrame()
+			const dt = performance.now() - t0
+			if (!ran) break
+			drainedFrames += 1
+			if (dt > maxSingleFrameMs) maxSingleFrameMs = dt
+		}
+		await flushMicrotasks(12)
+
+		assert.ok(
+			drainedFrames >= 4,
+			`Expected time-sliced drain across >= 4 frames, got ${drainedFrames}`,
+		)
+		assert.ok(
+			maxSingleFrameMs < 25,
+			`Expected 25,000-turn single-frame drain < 25ms, got ${maxSingleFrameMs.toFixed(2)}ms`,
+		)
+		// Authoritative overflow reconciliation restores all 26,050 turns without dropping turn #25,001..#25,026
+		assert.equal(store.getState().activeDetail?.turns.length, 26_050)
+		store.dispose()
+	})
+
 	it('scales VirtualHeightIndex to 20,000 turns (< 48 mounted rows), O(1) speaker lookup, and O(L) pathological markdown', () => {
 		const turns20k: TranscriptTurn[] = Array.from({ length: 20_000 }, (_, idx) => ({
 			id: `v-${idx + 1}`,

@@ -518,7 +518,7 @@ export function PluginResultsList({
 				if (res.kind === 'viewer') {
 					const targetMeetingId = meetingId ?? run?.meetingIds[0]
 					const previewSrc =
-						whiteboardEnabled && run && targetMeetingId
+						whiteboardEnabled && run && targetMeetingId && res.previewSvgRelPath
 							? `/api/meetings/${encodeURIComponent(targetMeetingId)}/whiteboard/${encodeURIComponent(run.runId)}/preview.svg`
 							: null
 					return (

@@ -519,8 +519,17 @@ function atomicWriteFileSync(targetPath: string, content: string): void {
 		dirname(targetPath),
 		`.${basename(targetPath)}.${randomUUID().slice(0, 8)}.tmp`,
 	)
-	writeFileSync(tmpPath, content, 'utf8')
-	renameSync(tmpPath, targetPath)
+	try {
+		writeFileSync(tmpPath, content, 'utf8')
+		renameSync(tmpPath, targetPath)
+	} catch (err) {
+		try {
+			rmSync(tmpPath, { force: true })
+		} catch {
+			// Best-effort temp cleanup
+		}
+		throw err
+	}
 }
 
 function isSafeRelativeDirName(dirName: string): boolean {
@@ -860,7 +869,13 @@ export class WorkspaceVault {
 		if (this.derivedFlushTimer !== null) return
 		this.derivedFlushTimer = setTimeout(() => {
 			this.derivedFlushTimer = null
-			this.flushDerivedMeetingState()
+			try {
+				this.flushDerivedMeetingState()
+			} catch {
+				if (this.ftsDirtyMeetings.size > 0 || this.transcriptMdDirtyMeetings.size > 0) {
+					this.scheduleDerivedFlush()
+				}
+			}
 		}, DERIVED_FLUSH_INTERVAL_MS)
 		this.derivedFlushTimer.unref?.()
 	}
@@ -868,19 +883,22 @@ export class WorkspaceVault {
 	private flushPendingFts(meetingId?: string): void {
 		if (this.ftsDirtyMeetings.size === 0) return
 		if (meetingId !== undefined) {
-			if (!this.ftsDirtyMeetings.delete(meetingId)) return
+			if (!this.ftsDirtyMeetings.has(meetingId)) return
 			this.transaction(() => {
 				this.refreshFtsForMeeting(meetingId)
 			})
+			this.ftsDirtyMeetings.delete(meetingId)
 			return
 		}
 		const targets = [...this.ftsDirtyMeetings]
-		this.ftsDirtyMeetings.clear()
 		this.transaction(() => {
 			for (const id of targets) {
 				this.refreshFtsForMeeting(id)
 			}
 		})
+		for (const id of targets) {
+			this.ftsDirtyMeetings.delete(id)
+		}
 	}
 
 	flushDerivedMeetingState(meetingId?: string): void {
@@ -893,16 +911,22 @@ export class WorkspaceVault {
 						: []
 					: [...this.transcriptMdDirtyMeetings]
 			for (const id of targets) {
-				this.transcriptMdDirtyMeetings.delete(id)
 				const meta = this.stmt('SELECT title, dir_name FROM meetings WHERE id = ?').get(id) as
 					{ title: string; dir_name: string } | undefined
-				if (!meta) continue
+				if (!meta) {
+					this.transcriptMdDirtyMeetings.delete(id)
+					continue
+				}
 				const dir = this.meetingDir(meta.dir_name)
-				if (!existsSync(dir)) continue
+				if (!existsSync(dir)) {
+					this.transcriptMdDirtyMeetings.delete(id)
+					continue
+				}
 				atomicWriteFileSync(
 					join(dir, 'transcript.md'),
 					serializeTranscriptToMarkdown(meta.title, this.loadAllTurns(id)),
 				)
+				this.transcriptMdDirtyMeetings.delete(id)
 			}
 		}
 		if (
@@ -5856,7 +5880,7 @@ export class WorkspaceVault {
 			const existingIdx = ctx.recentTurns.findIndex((t) => t.id === turn.id)
 			if (existingIdx >= 0) {
 				ctx.recentTurns[existingIdx] = turn
-			} else {
+			} else if (!existing) {
 				ctx.recentTurns.push(turn)
 				if (ctx.recentTurns.length > 24) {
 					ctx.recentTurns.shift()
@@ -5868,7 +5892,7 @@ export class WorkspaceVault {
 				const trackIdx = trackList.findIndex((item) => item.turn.id === turn.id)
 				if (trackIdx >= 0) {
 					trackList[trackIdx] = { seq: rowSeq, turn }
-				} else {
+				} else if (!existing) {
 					trackList.push({ seq: rowSeq, turn })
 					if (trackList.length > 8) {
 						trackList.shift()
