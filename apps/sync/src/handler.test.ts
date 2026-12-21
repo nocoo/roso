@@ -63,6 +63,22 @@ function createMockD1(): { d1: D1DatabaseLike; db: DatabaseSync } {
 			}
 			return stmt
 		},
+		async batch<T = unknown>(
+			statements: D1PreparedStatementLike[],
+		): Promise<Array<{ results: T[] }>> {
+			db.exec('BEGIN IMMEDIATE')
+			try {
+				const out: Array<{ results: T[] }> = []
+				for (const stmt of statements) {
+					out.push(await stmt.all<T>())
+				}
+				db.exec('COMMIT')
+				return out
+			} catch (err) {
+				db.exec('ROLLBACK')
+				throw err
+			}
+		},
 	}
 	return { d1, db }
 }
@@ -1069,6 +1085,136 @@ describe('roso-sync Worker HTTP end-to-end', () => {
 				planText('SELECT r2_key FROM blobs WHERE user_id = ? AND meeting_id = ?', 'usr_1', 'mtg-1'),
 				/COVERING INDEX idx_blobs_user_meeting_r2/,
 			)
+		} finally {
+			db.close()
+		}
+	})
+
+	it('publishes sync_events atomically via D1 batch so sequence allocation rolls back on insert failure', async () => {
+		const { d1, db } = createMockD1()
+		const batchCalls: number[] = []
+		const origBatch = d1.batch.bind(d1)
+		let failNextInsert = false
+		d1.batch = async <T = unknown>(statements: D1PreparedStatementLike[]) => {
+			batchCalls.push(statements.length)
+			if (failNextInsert) {
+				failNextInsert = false
+				const wrapped = statements.map((stmt, idx) =>
+					idx === 1
+						? {
+								...stmt,
+								async all() {
+									throw new Error('SIMULATED_INSERT_FAILURE')
+								},
+							}
+						: stmt,
+				)
+				return origBatch<T>(wrapped)
+			}
+			return origBatch<T>(statements)
+		}
+		const env: SyncWorkerEnv = {
+			DB: d1,
+			BUCKET: createMockR2(),
+			JWT_SIGNING_SECRET: 'super-secret-signing-key-for-unit-tests-only',
+			CF_ACCESS_TEAM_DOMAIN: 'example.cloudflareaccess.com',
+			CF_ACCESS_AUD: 'aud-test',
+		}
+		try {
+			const now = new Date().toISOString()
+			db.prepare(
+				'INSERT INTO users (id, email, next_sync_seq, created_at, updated_at) VALUES (?, ?, 0, ?, ?)',
+			).run('usr_atomic', 'atomic@example.com', now, now)
+			db.prepare(
+				'INSERT INTO devices (id, user_id, name, refresh_token_hash, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)',
+			).run('dev_1', 'usr_atomic', 'Mac', 'hash_1', now, now)
+
+			// Exercise push path directly with a valid signed session token
+			const payload = {
+				sub: 'usr_atomic',
+				email: 'atomic@example.com',
+				did: 'dev_1',
+				iat: Math.floor(Date.now() / 1000),
+				exp: Math.floor(Date.now() / 1000) + 300,
+			}
+			const enc = (obj: unknown) => base64UrlEncode(new TextEncoder().encode(JSON.stringify(obj)))
+			const unsigned = `${enc({ alg: 'HS256', typ: 'JWT' })}.${enc(payload)}`
+			const key = await crypto.subtle.importKey(
+				'raw',
+				new TextEncoder().encode(env.JWT_SIGNING_SECRET),
+				{ name: 'HMAC', hash: 'SHA-256' },
+				false,
+				['sign'],
+			)
+			const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(unsigned))
+			const token = `${unsigned}.${base64UrlEncode(new Uint8Array(sig))}`
+
+			failNextInsert = true
+			await assert.rejects(
+				() =>
+					handleSyncRequest(
+						new Request('https://sync.test/v1/sync/push', {
+							method: 'POST',
+							headers: {
+								authorization: `Bearer ${token}`,
+								'content-type': 'application/json',
+							},
+							body: JSON.stringify({
+								mutations: [
+									{
+										entityType: 'tag',
+										entityId: 'tag-1',
+										op: 'upsert',
+										record: { name: 'Arch', color: 'blue', sortOrder: 0, createdAt: now },
+									},
+								],
+							}),
+						}),
+						env,
+					),
+				/SIMULATED_INSERT_FAILURE/,
+			)
+			const seqAfterRollback = db
+				.prepare('SELECT next_sync_seq FROM users WHERE id = ?')
+				.get('usr_atomic') as { next_sync_seq: number }
+			assert.equal(seqAfterRollback.next_sync_seq, 0)
+			assert.deepEqual(batchCalls, [2])
+
+			const okPush = await handleSyncRequest(
+				new Request('https://sync.test/v1/sync/push', {
+					method: 'POST',
+					headers: {
+						authorization: `Bearer ${token}`,
+						'content-type': 'application/json',
+					},
+					body: JSON.stringify({
+						mutations: [
+							{
+								entityType: 'tag',
+								entityId: 'tag-2',
+								op: 'upsert',
+								record: { name: 'Design', color: 'pink', sortOrder: 1, createdAt: now },
+							},
+						],
+					}),
+				}),
+				env,
+			)
+			assert.equal(okPush.status, 200)
+			const changes = (await (
+				await handleSyncRequest(
+					new Request('https://sync.test/v1/sync/changes?cursor=0', {
+						headers: { authorization: `Bearer ${token}` },
+					}),
+					env,
+				)
+			).json()) as { nextCursor: number; events: Array<{ seq: number; entityId: string }> }
+			assert.equal(changes.nextCursor, 1)
+			assert.deepEqual(
+				changes.events.map((e) => [e.seq, e.entityId]),
+				[[1, 'tag-2']],
+			)
+			assert.deepEqual(batchCalls, [2, 2])
 		} finally {
 			db.close()
 		}

@@ -7,7 +7,7 @@ export interface D1PreparedStatementLike {
 
 export interface D1DatabaseLike {
 	prepare(query: string): D1PreparedStatementLike
-	batch?<T = unknown>(statements: D1PreparedStatementLike[]): Promise<T[]>
+	batch<T = unknown>(statements: D1PreparedStatementLike[]): Promise<Array<{ results: T[] }>>
 }
 
 export interface R2HttpMetadataLike {
@@ -96,26 +96,6 @@ export interface AccessTokenPayload {
 	did: string
 	iat: number
 	exp: number
-}
-
-export interface SyncTagRecord {
-	id: string
-	name: string
-	color: string
-	sortOrder: number
-	createdAt: string
-	updatedAt: string
-	deletedAt: string | null
-	version: number
-}
-
-export interface SyncSeriesRecord {
-	id: string
-	name: string
-	createdAt: string
-	updatedAt: string
-	deletedAt: string | null
-	version: number
 }
 
 export interface SyncMeetingBlobRef {

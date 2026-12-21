@@ -71,20 +71,6 @@ function parseRangeHeader(raw: string | null): R2RangeLike | undefined {
 	return { offset: start, length: end - start + 1 }
 }
 
-async function allocateSyncSeq(
-	env: SyncWorkerEnv,
-	userId: string,
-	nowIso: string,
-): Promise<number> {
-	const row = await env.DB.prepare(
-		'UPDATE users SET next_sync_seq = next_sync_seq + 1, updated_at = ? WHERE id = ? RETURNING next_sync_seq',
-	)
-		.bind(nowIso, userId)
-		.first<{ next_sync_seq: number }>()
-	if (!row) throw new Error('USER_NOT_FOUND')
-	return Number(row.next_sync_seq)
-}
-
 async function appendSyncEvent(
 	env: SyncWorkerEnv,
 	params: {
@@ -97,23 +83,65 @@ async function appendSyncEvent(
 		nowIso: string
 	},
 ): Promise<number> {
-	const seq = await allocateSyncSeq(env, params.userId, params.nowIso)
-	await env.DB.prepare(
-		`INSERT INTO sync_events (user_id, seq, entity_type, entity_id, op, version, payload_json, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-	)
-		.bind(
+	const [seqRes] = await env.DB.batch<{ next_sync_seq: number }>([
+		env.DB.prepare(
+			'UPDATE users SET next_sync_seq = next_sync_seq + 1, updated_at = ? WHERE id = ? RETURNING next_sync_seq',
+		).bind(params.nowIso, params.userId),
+		env.DB.prepare(
+			`INSERT INTO sync_events (user_id, seq, entity_type, entity_id, op, version, payload_json, created_at)
+			 SELECT ?, next_sync_seq, ?, ?, ?, ?, ?, ?
+			 FROM users WHERE id = ?`,
+		).bind(
 			params.userId,
-			seq,
 			params.entityType,
 			params.entityId,
 			params.op,
 			params.version,
 			JSON.stringify(params.payload),
 			params.nowIso,
+			params.userId,
+		),
+	])
+	const row = seqRes?.results?.[0]
+	if (!row) throw new Error('USER_NOT_FOUND')
+	return Number(row.next_sync_seq)
+}
+
+async function upsertBlobRecord(
+	env: SyncWorkerEnv,
+	params: {
+		userId: string
+		sha256: string
+		r2Key: string
+		kind: 'audio' | 'artifact'
+		mimeType: string
+		sizeBytes: number
+		meetingId: string | null
+		sourceDeviceId: string
+		sourceDeviceName: string
+		nowIso: string
+	},
+): Promise<void> {
+	await env.DB.prepare(
+		`INSERT INTO blobs (user_id, sha256, r2_key, kind, mime_type, size_bytes, meeting_id, source_device_id, source_device_name, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(user_id, sha256) DO UPDATE SET
+			size_bytes = excluded.size_bytes,
+			mime_type = excluded.mime_type`,
+	)
+		.bind(
+			params.userId,
+			params.sha256,
+			params.r2Key,
+			params.kind,
+			params.mimeType,
+			params.sizeBytes,
+			params.meetingId,
+			params.sourceDeviceId,
+			params.sourceDeviceName,
+			params.nowIso,
 		)
 		.run()
-	return seq
 }
 
 async function authenticateBearer(
@@ -1473,26 +1501,18 @@ export async function handleSyncRequest(
 		const mimeType = body.mimeType || 'application/octet-stream'
 		const sourceDeviceId = (body.sourceDeviceId || session.did).slice(0, 120)
 		const sourceDeviceName = (body.sourceDeviceName || session.deviceName).slice(0, 100)
-		await env.DB.prepare(
-			`INSERT INTO blobs (user_id, sha256, r2_key, kind, mime_type, size_bytes, meeting_id, source_device_id, source_device_name, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(user_id, sha256) DO UPDATE SET
-				size_bytes = excluded.size_bytes,
-				mime_type = excluded.mime_type`,
-		)
-			.bind(
-				userId,
-				sha256,
-				r2Key,
-				kind,
-				mimeType,
-				completed.size,
-				body.meetingId ?? null,
-				sourceDeviceId,
-				sourceDeviceName,
-				nowIso,
-			)
-			.run()
+		await upsertBlobRecord(env, {
+			userId,
+			sha256,
+			r2Key,
+			kind,
+			mimeType,
+			sizeBytes: completed.size,
+			meetingId: body.meetingId ?? null,
+			sourceDeviceId,
+			sourceDeviceName,
+			nowIso,
+		})
 		return jsonResponse({ ok: true, key: r2Key, sizeBytes: completed.size })
 	}
 
@@ -1542,26 +1562,18 @@ export async function handleSyncRequest(
 				sizeBytes = putObj?.size ?? Number(request.headers.get('content-length') ?? 0)
 			}
 
-			await env.DB.prepare(
-				`INSERT INTO blobs (user_id, sha256, r2_key, kind, mime_type, size_bytes, meeting_id, source_device_id, source_device_name, created_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				 ON CONFLICT(user_id, sha256) DO UPDATE SET
-					size_bytes = excluded.size_bytes,
-					mime_type = excluded.mime_type`,
-			)
-				.bind(
-					userId,
-					sha256,
-					r2Key,
-					kind,
-					mimeType,
-					sizeBytes,
-					meetingId,
-					sourceDeviceId,
-					sourceDeviceName,
-					nowIso,
-				)
-				.run()
+			await upsertBlobRecord(env, {
+				userId,
+				sha256,
+				r2Key,
+				kind,
+				mimeType,
+				sizeBytes,
+				meetingId,
+				sourceDeviceId,
+				sourceDeviceName,
+				nowIso,
+			})
 
 			return jsonResponse(
 				{ ok: true, key: r2Key, sizeBytes, deduplicated: Boolean(existing) },

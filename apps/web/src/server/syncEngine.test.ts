@@ -86,6 +86,22 @@ function createInMemoryCloudServer() {
 			}
 			return stmt
 		},
+		async batch<T = unknown>(
+			statements: D1PreparedStatementLike[],
+		): Promise<Array<{ results: T[] }>> {
+			db.exec('BEGIN IMMEDIATE')
+			try {
+				const out: Array<{ results: T[] }> = []
+				for (const stmt of statements) {
+					out.push(await stmt.all<T>())
+				}
+				db.exec('COMMIT')
+				return out
+			} catch (err) {
+				db.exec('ROLLBACK')
+				throw err
+			}
+		},
 	}
 
 	const objects = new Map<
