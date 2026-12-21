@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import type { MeetingSummary, TagColor } from '../../shared/types.ts'
 import {
 	addLocalDays,
+	computeCalendarHours,
 	DEFAULT_VISIBLE_END_HOUR,
 	DEFAULT_VISIBLE_START_HOUR,
 	formatCalendarRangeLabel,
@@ -12,7 +13,14 @@ import {
 	getAttendanceLabel,
 	getAttendeeInitials,
 	getCalendarDays,
+	getCalendarEventBox,
+	getNowIndicatorState,
+	getNowMinutes,
+	getVisibleCalendarEvents,
 	layoutCalendarMeetings,
+	msUntilNextLocalMidnight,
+	msUntilNextMinute,
+	resolveSeriesColor,
 	shiftCalendarAnchor,
 	startOfLocalWeek,
 	toDateTimeLocalValue,
@@ -188,12 +196,13 @@ describe('calendarState pure ViewModel helpers', () => {
 			}),
 		]
 
+		const todayKey = toLocalDateKey(anchor)
 		const weekLayout = layoutCalendarMeetings({
 			meetings,
 			anchorDate: anchor,
 			mode: 'week',
 			locale: 'zh',
-			now: anchor,
+			todayKey,
 			seriesColorById: seriesColors,
 		})
 
@@ -221,6 +230,9 @@ describe('calendarState pure ViewModel helpers', () => {
 		assert.equal(lateOv.col, aprd.col) // Reuses freed col 0!
 		assert.equal(aprd.seriesColor, 'violet')
 		assert.equal(aprd.attendance, 'tentative')
+		assert.equal(aprd.startLabel, '13:35')
+		assert.equal(aprd.timeRange, '13:35–14:30')
+		assert.equal(aprd.attendeeCount, 0)
 		assert.equal(fireside.seriesColor, 'teal')
 		assert.equal(lateOv.attendance, 'declined')
 
@@ -243,7 +255,7 @@ describe('calendarState pure ViewModel helpers', () => {
 			anchorDate: addLocalDays(anchor, 3),
 			mode: 'day',
 			locale: 'en',
-			now: anchor,
+			todayKey,
 		})
 		assert.equal(emptyDayLayout.startHour, DEFAULT_VISIBLE_START_HOUR)
 		assert.equal(emptyDayLayout.endHour, DEFAULT_VISIBLE_END_HOUR)
@@ -278,11 +290,97 @@ describe('calendarState pure ViewModel helpers', () => {
 			anchorDate: anchor,
 			mode: 'day',
 			locale: 'zh',
-			now: anchor,
+			todayKey,
 		})
 		const s4 = (spanLayout.eventsByDay['2026-12-18'] ?? []).find((e) => e.meeting.id === 's4')
 		assert.equal(s4?.totalCols, 3)
 		assert.equal(s4?.col, 1)
 		assert.equal(s4?.colSpan, 2)
+	})
+
+	it('computes decoupled clock metrics, event boxes, series lookup, hours, and flattened events', () => {
+		const sample = new Date(2026, 11, 18, 9, 15, 20, 250)
+		assert.equal(getNowMinutes(sample), 9 * 60 + 15)
+		assert.equal(msUntilNextMinute(sample), 39_750)
+		assert.equal(msUntilNextMinute(new Date(2026, 11, 18, 9, 15, 59, 990)), 50)
+		assert.equal(msUntilNextLocalMidnight(new Date(2026, 11, 18, 23, 59, 59, 800)), 1000)
+		assert.equal(msUntilNextLocalMidnight(new Date(2026, 11, 18, 23, 0, 0, 0)), 60 * 60 * 1000)
+
+		assert.deepEqual(getNowIndicatorState(9 * 60 + 30, 8, 20, 64), {
+			topPx: 96,
+			visible: true,
+		})
+		assert.equal(getNowIndicatorState(7 * 60 + 59, 8, 20, 64).visible, false)
+		assert.equal(getNowIndicatorState(20 * 60 + 1, 8, 20, 64).visible, false)
+
+		const seriesColors = new Map<string, TagColor>([['ser-a', 'amber']])
+		assert.equal(
+			resolveSeriesColor({ seriesColor: 'teal', seriesId: 'ser-a' }, seriesColors),
+			'teal',
+		)
+		assert.equal(resolveSeriesColor({ seriesId: 'ser-a' }, seriesColors), 'amber')
+		assert.equal(resolveSeriesColor({ seriesId: 'missing' }, seriesColors), 'neutral')
+		assert.equal(resolveSeriesColor({}, undefined), 'neutral')
+
+		assert.deepEqual(computeCalendarHours(8, 11), [8, 9, 10])
+		assert.deepEqual(computeCalendarHours(10, 10), [10])
+
+		assert.deepEqual(
+			getCalendarEventBox(
+				{ startMin: 9 * 60, visualEndMin: 10 * 60 + 30, col: 1, colSpan: 2, totalCols: 4 },
+				8,
+				64,
+			),
+			{
+				topPx: 65,
+				heightPx: 94,
+				leftPct: 25,
+				widthPct: 50,
+				isCompact: false,
+				isTall: true,
+			},
+		)
+		assert.deepEqual(
+			getCalendarEventBox(
+				{ startMin: 9 * 60, visualEndMin: 9 * 60 + 25, col: 0, colSpan: 1, totalCols: 1 },
+				8,
+				64,
+			),
+			{
+				topPx: 65,
+				heightPx: 26,
+				leftPct: 0,
+				widthPct: 100,
+				isCompact: true,
+				isTall: false,
+			},
+		)
+
+		const layout = layoutCalendarMeetings({
+			meetings: [
+				makeMeeting({
+					id: 'm1',
+					scheduledStartAt: localIso(2026, 12, 18, 10, 0),
+					scheduledEndAt: localIso(2026, 12, 18, 11, 0),
+					attendees: [{ name: 'Alice' }, { name: 'Bob' }],
+				}),
+				makeMeeting({
+					id: 'm2',
+					scheduledStartAt: localIso(2026, 12, 19, 11, 0),
+					scheduledEndAt: localIso(2026, 12, 19, 11, 30),
+				}),
+			],
+			anchorDate: sample,
+			mode: 'week',
+			locale: 'en',
+		})
+		const flat = getVisibleCalendarEvents(layout)
+		assert.deepEqual(
+			flat.map((e) => e.meeting.id),
+			['m1', 'm2'],
+		)
+		assert.equal(flat[0]?.attendeeCount, 2)
+		assert.equal(flat[0]?.timeRange, '10:00–11:00')
+		assert.equal(flat[1]?.startLabel, '11:00')
 	})
 })

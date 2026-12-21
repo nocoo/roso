@@ -32,6 +32,23 @@ export interface CalendarPlacedEvent {
 	continuesAfter: boolean
 	seriesColor: TagColor | 'neutral'
 	attendance: MeetingAttendance
+	startLabel: string
+	timeRange: string
+	attendeeCount: number
+}
+
+export interface CalendarEventBox {
+	topPx: number
+	heightPx: number
+	leftPct: number
+	widthPct: number
+	isCompact: boolean
+	isTall: boolean
+}
+
+export interface CalendarNowIndicatorState {
+	topPx: number
+	visible: boolean
 }
 
 export interface CalendarLayoutResult {
@@ -86,6 +103,76 @@ export function formatClockTime(minutesFromMidnight: number): string {
 	const h = Math.floor(clamped / 60)
 	const m = clamped % 60
 	return `${pad2(h)}:${pad2(m)}`
+}
+
+export function getNowMinutes(now: Date): number {
+	return now.getHours() * 60 + now.getMinutes()
+}
+
+export function getNowIndicatorState(
+	nowMinutes: number,
+	startHour: number,
+	endHour: number,
+	hourHeightPx: number,
+): CalendarNowIndicatorState {
+	const rangeStartMin = startHour * 60
+	const rangeEndMin = endHour * 60
+	return {
+		topPx: ((nowMinutes - rangeStartMin) / 60) * hourHeightPx,
+		visible: nowMinutes >= rangeStartMin && nowMinutes <= rangeEndMin,
+	}
+}
+
+export function msUntilNextMinute(now: Date): number {
+	const elapsedMs = now.getSeconds() * 1000 + now.getMilliseconds()
+	return Math.max(50, 60_000 - elapsedMs)
+}
+
+export function msUntilNextLocalMidnight(now: Date): number {
+	const nextMidnight = addLocalDays(startOfLocalDay(now), 1)
+	return Math.max(1000, nextMidnight.getTime() - now.getTime())
+}
+
+export function resolveSeriesColor(
+	meeting: Pick<MeetingSummary, 'seriesColor' | 'seriesId'>,
+	seriesColorById?: ReadonlyMap<string, TagColor>,
+): TagColor | 'neutral' {
+	return (
+		meeting.seriesColor ??
+		(meeting.seriesId ? seriesColorById?.get(meeting.seriesId) : undefined) ??
+		'neutral'
+	)
+}
+
+export function computeCalendarHours(startHour: number, endHour: number): number[] {
+	return Array.from({ length: Math.max(1, endHour - startHour) }, (_, idx) => startHour + idx)
+}
+
+export function getVisibleCalendarEvents(layout: CalendarLayoutResult): CalendarPlacedEvent[] {
+	const out: CalendarPlacedEvent[] = []
+	for (const d of layout.days) {
+		const dayEvents = layout.eventsByDay[d.dateKey]
+		if (dayEvents) out.push(...dayEvents)
+	}
+	return out
+}
+
+export function getCalendarEventBox(
+	ev: Pick<CalendarPlacedEvent, 'startMin' | 'visualEndMin' | 'col' | 'colSpan' | 'totalCols'>,
+	startHour: number,
+	hourHeightPx: number,
+): CalendarEventBox {
+	const topPx = ((ev.startMin - startHour * 60) / 60) * hourHeightPx + 1
+	const rawHeightPx = ((ev.visualEndMin - ev.startMin) / 60) * hourHeightPx - 2
+	const heightPx = Math.max(26, rawHeightPx)
+	return {
+		topPx,
+		heightPx,
+		leftPct: (ev.col / ev.totalCols) * 100,
+		widthPct: (ev.colSpan / ev.totalCols) * 100,
+		isCompact: heightPx < 44,
+		isTall: heightPx >= 64,
+	}
 }
 
 export function formatCalendarDayHeader(
@@ -206,6 +293,9 @@ interface RawDaySlice {
 	continuesAfter: boolean
 	seriesColor: TagColor | 'neutral'
 	attendance: MeetingAttendance
+	startLabel: string
+	timeRange: string
+	attendeeCount: number
 }
 
 function packDaySlices(slices: readonly RawDaySlice[]): CalendarPlacedEvent[] {
@@ -286,13 +376,17 @@ export function layoutCalendarMeetings(options: {
 	anchorDate: Date
 	mode: CalendarViewMode
 	locale: UiLocale
-	now?: Date
+	todayKey?: string
 	seriesColorById?: ReadonlyMap<string, TagColor>
 }): CalendarLayoutResult {
-	const now = options.now ?? new Date()
-	const todayKey = toLocalDateKey(now)
+	const todayKey = options.todayKey ?? toLocalDateKey(new Date())
 	const rawDays = getCalendarDays(options.anchorDate, options.mode)
 	const days = rawDays.map((d) => formatCalendarDayHeader(d, todayKey, options.locale))
+	const dayBounds = days.map((dayHeader) => ({
+		dayHeader,
+		dayStartMs: dayHeader.date.getTime(),
+		dayEndMs: addLocalDays(dayHeader.date, 1).getTime(),
+	}))
 
 	const slicesByDay = new Map<string, RawDaySlice[]>()
 	for (const d of days) slicesByDay.set(d.dateKey, [])
@@ -316,20 +410,18 @@ export function layoutCalendarMeetings(options: {
 			endDate = new Date(startDate.getTime() + DEFAULT_EVENT_DURATION_MIN * 60_000)
 		}
 
-		const resolvedSeriesColor: TagColor | 'neutral' =
-			meeting.seriesColor ??
-			(meeting.seriesId ? options.seriesColorById?.get(meeting.seriesId) : undefined) ??
-			'neutral'
+		const resolvedSeriesColor = resolveSeriesColor(meeting, options.seriesColorById)
 		const attendance: MeetingAttendance = meeting.attendance ?? 'attending'
+		const attendeeCount = meeting.attendees?.length ?? 0
+		const startMs = startDate.getTime()
+		const endMs = endDate.getTime()
 
-		for (const dayHeader of days) {
-			const dayStartMs = dayHeader.date.getTime()
-			const dayEndMs = addLocalDays(dayHeader.date, 1).getTime()
-			if (startDate.getTime() >= dayEndMs || endDate.getTime() <= dayStartMs) {
+		for (const { dayHeader, dayStartMs, dayEndMs } of dayBounds) {
+			if (startMs >= dayEndMs || endMs <= dayStartMs) {
 				continue
 			}
-			const clampedStartMs = Math.max(startDate.getTime(), dayStartMs)
-			const clampedEndMs = Math.min(endDate.getTime(), dayEndMs)
+			const clampedStartMs = Math.max(startMs, dayStartMs)
+			const clampedEndMs = Math.min(endMs, dayEndMs)
 			const startMin = (clampedStartMs - dayStartMs) / 60_000
 			const endMin = Math.max(startMin + 1, (clampedEndMs - dayStartMs) / 60_000)
 			const visualEndMin = Math.min(1440, Math.max(endMin, startMin + MIN_EVENT_BLOCK_MIN))
@@ -337,16 +429,20 @@ export function layoutCalendarMeetings(options: {
 			if (startMin < minStartMin) minStartMin = startMin
 			if (visualEndMin > maxEndMin) maxEndMin = visualEndMin
 
+			const startLabel = formatClockTime(startMin)
 			slicesByDay.get(dayHeader.dateKey)?.push({
 				meeting,
 				dayKey: dayHeader.dateKey,
 				startMin,
 				endMin,
 				visualEndMin,
-				continuesBefore: startDate.getTime() < dayStartMs,
-				continuesAfter: endDate.getTime() > dayEndMs,
+				continuesBefore: startMs < dayStartMs,
+				continuesAfter: endMs > dayEndMs,
 				seriesColor: resolvedSeriesColor,
 				attendance,
+				startLabel,
+				timeRange: `${startLabel}–${formatClockTime(endMin)}`,
+				attendeeCount,
 			})
 		}
 	}
