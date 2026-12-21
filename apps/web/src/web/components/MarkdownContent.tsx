@@ -1,6 +1,6 @@
 import { Code, CodeBlock } from '@nocoo/basalt/components/code'
 import { Link } from '@nocoo/basalt/components/link'
-import { Fragment, type ReactNode, useMemo } from 'react'
+import { Fragment, memo, type ReactNode, useMemo } from 'react'
 import {
 	type MarkdownBlock,
 	type MarkdownInlineToken,
@@ -143,7 +143,13 @@ function renderBlock(block: MarkdownBlock, idx: number): ReactNode {
 	}
 }
 
-export function MarkdownContent({ content, className }: { content: string; className?: string }) {
+export const MarkdownContent = memo(function MarkdownContent({
+	content,
+	className,
+}: {
+	content: string
+	className?: string
+}) {
 	const blocks = useMemo(() => parseMarkdownBlocks(content), [content])
 	if (blocks.length === 0) return null
 	return (
@@ -151,4 +157,4 @@ export function MarkdownContent({ content, className }: { content: string; class
 			{blocks.map((block, idx) => renderBlock(block, idx))}
 		</div>
 	)
-}
+})

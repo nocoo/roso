@@ -8,6 +8,7 @@ import {
 	Tag,
 	User,
 } from '@nocoo/basalt/icons'
+import { memo } from 'react'
 import { getSceneTemplate } from '../../shared/sceneTemplates.ts'
 import type {
 	ExecutiveSummary,
@@ -66,7 +67,10 @@ function blockQuote(block: WorkspaceBlock): string {
 	return `线框图：${block.title}`
 }
 
-function BlockView({ block }: { block: WorkspaceBlock }) {
+const EMPTY_ATTENDEES: readonly MeetingAttendee[] = []
+const EMPTY_PEOPLE: readonly PersonProfile[] = []
+
+const BlockView = memo(function BlockView({ block }: { block: WorkspaceBlock }) {
 	if (block.type === 'markdown') {
 		return <MarkdownContent content={block.content} />
 	}
@@ -136,7 +140,7 @@ function BlockView({ block }: { block: WorkspaceBlock }) {
 			</figcaption>
 		</figure>
 	)
-}
+})
 
 function EntityKindIcon({ kind }: { kind: WorkspaceEntityKind }) {
 	if (kind === 'person') return <User />
@@ -152,10 +156,10 @@ function entityQuote(entity: WorkspaceEntity): string {
 	return parts.join(' ')
 }
 
-export function EntitiesSection({
+export const EntitiesSection = memo(function EntitiesSection({
 	entities,
-	attendees = [],
-	people = [],
+	attendees = EMPTY_ATTENDEES,
+	people = EMPTY_PEOPLE,
 	focus,
 	title,
 	onNote,
@@ -302,14 +306,14 @@ export function EntitiesSection({
 			</LayerCard.Body>
 		</LayerCard>
 	)
-}
+})
 
-export function WorkspaceDoc({
+export const WorkspaceDoc = memo(function WorkspaceDoc({
 	nodes,
 	summary,
 	entities,
-	attendees = [],
-	people = [],
+	attendees = EMPTY_ATTENDEES,
+	people = EMPTY_PEOPLE,
 	focus,
 	activeNodeId = null,
 	scene = '技术评审',
@@ -482,4 +486,4 @@ export function WorkspaceDoc({
 			</ol>
 		</div>
 	)
-}
+})

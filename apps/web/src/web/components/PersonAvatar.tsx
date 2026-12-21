@@ -1,7 +1,7 @@
 import { Avatar, AvatarFallback, AvatarImage, Badge, Button, Text } from '@nocoo/basalt'
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@nocoo/basalt/components/hover-card'
 import { ArrowUpRight, CalendarDays, Mail, Users } from '@nocoo/basalt/icons'
-import { type ReactNode, useEffect, useState } from 'react'
+import { memo, type ReactNode, useEffect, useState } from 'react'
 import type { CandyAvatarTone, MeetingAttendee, PersonProfile } from '../../shared/types.ts'
 import { useI18n } from '../i18n.tsx'
 import {
@@ -22,7 +22,7 @@ const SIZE_CLASSES: Record<PersonAvatarSize, { root: string; text: string }> = {
 	xl: { root: 'size-12', text: 'text-basalt-base' },
 }
 
-export function PersonAvatar({
+export const PersonAvatar = memo(function PersonAvatar({
 	name,
 	avatar,
 	personId,
@@ -72,9 +72,106 @@ export function PersonAvatar({
 			</AvatarFallback>
 		</Avatar>
 	)
+})
+
+function PersonHoverCardBody({
+	person,
+	directoryById,
+	onOpenPerson,
+}: {
+	person: ResolvedPersonCardData | PersonProfile | MeetingAttendee
+	directoryById?: ReadonlyMap<string, PersonProfile>
+	onOpenPerson?: (personId: string) => void
+}) {
+	const { t } = useI18n()
+	const resolved: ResolvedPersonCardData =
+		'fromDirectory' in person ? person : toResolvedPersonCard(person, directoryById)
+
+	return (
+		<div className="space-y-basalt-space-sm">
+			<div className="flex items-start gap-basalt-space-md">
+				<PersonAvatar
+					name={resolved.name}
+					avatar={resolved.avatar}
+					personId={resolved.personId}
+					email={resolved.email}
+					color={resolved.color}
+					size="lg"
+				/>
+				<div className="min-w-0 flex-1 space-y-1">
+					<div className="flex flex-wrap items-center gap-1.5">
+						<Text size="sm" bold className="truncate">
+							{resolved.name}
+						</Text>
+						{resolved.fromDirectory ? (
+							<Badge tone="info" className="roso-inspector-badge">
+								{t('人物目录', 'Directory')}
+							</Badge>
+						) : null}
+					</div>
+					{resolved.title ? (
+						<Text size="xs" tone="muted" className="block break-words font-medium">
+							{resolved.title}
+						</Text>
+					) : null}
+					{resolved.aliases.length > 0 ? (
+						<Text size="xs" tone="muted" className="block truncate">
+							{t('别名', 'Also')}: {resolved.aliases.join(' · ')}
+						</Text>
+					) : null}
+				</div>
+			</div>
+
+			{resolved.background ? (
+				<Text
+					size="xs"
+					className="block whitespace-pre-wrap break-words rounded-basalt-sm bg-basalt-muted/35 px-basalt-space-sm py-basalt-space-xs leading-relaxed text-basalt-foreground/90"
+				>
+					{resolved.background}
+				</Text>
+			) : null}
+
+			<div className="flex flex-wrap items-center justify-between gap-basalt-space-sm border-t border-basalt-border/70 pt-basalt-space-sm text-basalt-xs text-basalt-muted-foreground">
+				<div className="flex min-w-0 flex-col gap-0.5">
+					{resolved.email ? (
+						<span className="inline-flex min-w-0 items-center gap-1 font-basalt-mono">
+							<Mail className="size-3 shrink-0" />
+							<span className="truncate">{resolved.email}</span>
+						</span>
+					) : null}
+					{resolved.meetingCount !== undefined ? (
+						<span className="inline-flex items-center gap-1">
+							<CalendarDays className="size-3 shrink-0" />
+							{t(
+								`已关联 ${resolved.meetingCount} 场会议`,
+								`Linked to ${resolved.meetingCount} meeting${resolved.meetingCount === 1 ? '' : 's'}`,
+							)}
+						</span>
+					) : !resolved.email ? (
+						<span className="inline-flex items-center gap-1">
+							<Users className="size-3 shrink-0" />
+							{t('本场人物', 'In this meeting')}
+						</span>
+					) : null}
+				</div>
+
+				{resolved.personId && onOpenPerson ? (
+					<Button
+						size="sm"
+						variant="ghost"
+						icon={<ArrowUpRight />}
+						className="-my-basalt-space-sm -mr-basalt-space-sm shrink-0 whitespace-nowrap"
+						onClick={() => onOpenPerson(resolved.personId as string)}
+					>
+						{t('查看档案', 'Profile')}
+					</Button>
+				) : null}
+			</div>
+		</div>
+	)
 }
 
-export function PersonHoverCard({
+export const PersonHoverCard = memo(function PersonHoverCard({
 	person,
 	directoryById,
 	onOpenPerson,
@@ -89,106 +186,31 @@ export function PersonHoverCard({
 	align?: 'start' | 'center' | 'end'
 	children: ReactNode
 }) {
-	const { t } = useI18n()
-	const resolved: ResolvedPersonCardData =
-		'fromDirectory' in person ? person : toResolvedPersonCard(person, directoryById)
+	const [open, setOpen] = useState(false)
 
 	return (
-		<HoverCard openDelay={180} closeDelay={120}>
+		<HoverCard open={open} onOpenChange={setOpen} openDelay={180} closeDelay={120}>
 			<HoverCardTrigger asChild>{children}</HoverCardTrigger>
-			<HoverCardContent
-				side={side}
-				align={align}
-				sideOffset={8}
-				data-testid="person-hover-card"
-				className="w-80 p-basalt-card"
-			>
-				<div className="space-y-basalt-space-sm">
-					<div className="flex items-start gap-basalt-space-md">
-						<PersonAvatar
-							name={resolved.name}
-							avatar={resolved.avatar}
-							personId={resolved.personId}
-							email={resolved.email}
-							color={resolved.color}
-							size="lg"
-						/>
-						<div className="min-w-0 flex-1 space-y-1">
-							<div className="flex flex-wrap items-center gap-1.5">
-								<Text size="sm" bold className="truncate">
-									{resolved.name}
-								</Text>
-								{resolved.fromDirectory ? (
-									<Badge tone="info" className="roso-inspector-badge">
-										{t('人物目录', 'Directory')}
-									</Badge>
-								) : null}
-							</div>
-							{resolved.title ? (
-								<Text size="xs" tone="muted" className="block break-words font-medium">
-									{resolved.title}
-								</Text>
-							) : null}
-							{resolved.aliases.length > 0 ? (
-								<Text size="xs" tone="muted" className="block truncate">
-									{t('别名', 'Also')}: {resolved.aliases.join(' · ')}
-								</Text>
-							) : null}
-						</div>
-					</div>
-
-					{resolved.background ? (
-						<Text
-							size="xs"
-							className="block whitespace-pre-wrap break-words rounded-basalt-sm bg-basalt-muted/35 px-basalt-space-sm py-basalt-space-xs leading-relaxed text-basalt-foreground/90"
-						>
-							{resolved.background}
-						</Text>
-					) : null}
-
-					<div className="flex flex-wrap items-center justify-between gap-basalt-space-sm border-t border-basalt-border/70 pt-basalt-space-sm text-basalt-xs text-basalt-muted-foreground">
-						<div className="flex min-w-0 flex-col gap-0.5">
-							{resolved.email ? (
-								<span className="inline-flex min-w-0 items-center gap-1 font-basalt-mono">
-									<Mail className="size-3 shrink-0" />
-									<span className="truncate">{resolved.email}</span>
-								</span>
-							) : null}
-							{resolved.meetingCount !== undefined ? (
-								<span className="inline-flex items-center gap-1">
-									<CalendarDays className="size-3 shrink-0" />
-									{t(
-										`已关联 ${resolved.meetingCount} 场会议`,
-										`Linked to ${resolved.meetingCount} meeting${resolved.meetingCount === 1 ? '' : 's'}`,
-									)}
-								</span>
-							) : !resolved.email ? (
-								<span className="inline-flex items-center gap-1">
-									<Users className="size-3 shrink-0" />
-									{t('本场人物', 'In this meeting')}
-								</span>
-							) : null}
-						</div>
-
-						{resolved.personId && onOpenPerson ? (
-							<Button
-								size="sm"
-								variant="ghost"
-								icon={<ArrowUpRight />}
-								className="-my-basalt-space-sm -mr-basalt-space-sm shrink-0 whitespace-nowrap"
-								onClick={() => onOpenPerson(resolved.personId as string)}
-							>
-								{t('查看档案', 'Profile')}
-							</Button>
-						) : null}
-					</div>
-				</div>
-			</HoverCardContent>
+			{open ? (
+				<HoverCardContent
+					side={side}
+					align={align}
+					sideOffset={8}
+					data-testid="person-hover-card"
+					className="w-80 p-basalt-card"
+				>
+					<PersonHoverCardBody
+						person={person}
+						directoryById={directoryById}
+						onOpenPerson={onOpenPerson}
+					/>
+				</HoverCardContent>
+			) : null}
 		</HoverCard>
 	)
-}
+})
 
-export function InlinePersonTag({
+export const InlinePersonTag = memo(function InlinePersonTag({
 	person,
 	fallbackLabel,
 	onOpenPerson,
@@ -229,4 +251,4 @@ export function InlinePersonTag({
 			{chip}
 		</PersonHoverCard>
 	)
-}
+})

@@ -696,6 +696,10 @@ export function useMeetingSessionViewModel() {
 	useEffect(() => {
 		let disposed = false
 		let retryTimer: number | undefined
+		let interimFlushTimer: number | undefined
+		let pendingInterims: Partial<
+			Record<AudioTrack, Extract<LiveWsEvent, { type: 'transcript_interim' }>>
+		> = {}
 		let hasOpenedOnce = false
 		let lastHiddenAtMs = 0
 
@@ -704,6 +708,37 @@ export function useMeetingSessionViewModel() {
 				window.clearTimeout(retryTimer)
 				retryTimer = undefined
 			}
+		}
+
+		const flushPendingInterims = () => {
+			if (interimFlushTimer !== undefined) {
+				window.clearTimeout(interimFlushTimer)
+				interimFlushTimer = undefined
+			}
+			const events = Object.values(pendingInterims).filter(
+				(e): e is Extract<LiveWsEvent, { type: 'transcript_interim' }> => Boolean(e),
+			)
+			if (events.length === 0) return
+			pendingInterims = {}
+			setState((prev) => {
+				let next = prev
+				for (const item of events) {
+					next = reduceLiveWsEvent(next, item)
+				}
+				return next
+			})
+		}
+
+		const clearPendingInterimTrack = (track?: AudioTrack) => {
+			if (!track) {
+				pendingInterims = {}
+				if (interimFlushTimer !== undefined) {
+					window.clearTimeout(interimFlushTimer)
+					interimFlushTimer = undefined
+				}
+				return
+			}
+			delete pendingInterims[track]
 		}
 
 		const connect = () => {
@@ -733,17 +768,15 @@ export function useMeetingSessionViewModel() {
 				try {
 					const parsed = JSON.parse(String(ev.data)) as LiveWsEvent
 					const prevSnap = stateRef.current
-					// Avoid 20Hz root re-renders on audio_level unless speech-activity threshold (>0.03) actually changes
+					// Hysteresis on audio_level (>0.04 enter, <0.015 exit) prevents chatter on room noise
 					if (parsed.type === 'audio_level') {
 						if (prevSnap.activeMeetingId !== parsed.meetingId) return
-						const micActive = parsed.mic > 0.03
-						const remoteActive = parsed.remote > 0.03
 						const last = audioActivityRef.current
-						if (
-							last.meetingId === parsed.meetingId &&
-							last.micActive === micActive &&
-							last.remoteActive === remoteActive
-						) {
+						const sameMtg = last.meetingId === parsed.meetingId
+						const micActive = sameMtg && last.micActive ? parsed.mic >= 0.015 : parsed.mic > 0.04
+						const remoteActive =
+							sameMtg && last.remoteActive ? parsed.remote >= 0.015 : parsed.remote > 0.04
+						if (sameMtg && last.micActive === micActive && last.remoteActive === remoteActive) {
 							return
 						}
 						audioActivityRef.current = {
@@ -751,6 +784,20 @@ export function useMeetingSessionViewModel() {
 							micActive,
 							remoteActive,
 						}
+					}
+					// Coalesce rapid partial STT frames (~12fps max) so bursts don't hammer React reconciliation
+					if (parsed.type === 'transcript_interim') {
+						if (prevSnap.activeDetail?.id !== parsed.meetingId) return
+						pendingInterims[parsed.turn.track] = parsed
+						if (interimFlushTimer === undefined) {
+							interimFlushTimer = window.setTimeout(flushPendingInterims, 80)
+						}
+						return
+					}
+					if (parsed.type === 'transcript_committed') {
+						clearPendingInterimTrack(parsed.turn.track)
+					} else if (parsed.type === 'meeting_status' || parsed.type === 'meeting_deleted') {
+						clearPendingInterimTrack()
 					}
 					setState((prev) => {
 						let next = reduceLiveWsEvent(prev, parsed)
@@ -850,6 +897,7 @@ export function useMeetingSessionViewModel() {
 		return () => {
 			disposed = true
 			clearRetry()
+			clearPendingInterimTrack()
 			document.removeEventListener('visibilitychange', onVisibilityOrWake)
 			window.removeEventListener('focus', onVisibilityOrWake)
 			window.removeEventListener('online', onOnline)

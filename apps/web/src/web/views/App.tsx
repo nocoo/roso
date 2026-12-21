@@ -697,6 +697,57 @@ export function App() {
 		[setSettingsTab],
 	)
 
+	const liveMeetingId = liveMeeting?.id ?? null
+	const { updateMeetingMode } = vm
+	const handleChangeCaptureMode = useCallback(
+		(nextMode: 'mic' | 'remote' | 'dual') => {
+			if (!liveMeetingId) return
+			void updateMeetingMode(liveMeetingId, nextMode).then(
+				() => {
+					notify(
+						t(
+							`已切换收音模式 · ${recordingModeShortLabel(nextMode)}`,
+							`Audio mode switched · ${recordingModeShortLabel(nextMode)}`,
+						),
+					)
+				},
+				(err) => {
+					toast.danger(
+						err instanceof Error
+							? err.message
+							: t('切换收音模式失败', 'Failed to switch audio mode'),
+					)
+				},
+			)
+		},
+		[liveMeetingId, updateMeetingMode, notify, t],
+	)
+
+	const handleOpenAudioSettings = useCallback(() => {
+		setSettingsTab('audio')
+	}, [setSettingsTab])
+
+	const activeDetailId = vm.state.activeDetail?.id ?? null
+	const activeDetailMode = vm.state.activeDetail?.mode ?? null
+	const activeDetailLiveTranslateState = useMemo(() => {
+		if (!activeDetailId || !activeDetailMode) return null
+		return (
+			vm.state.liveTranslateByMeeting[activeDetailId] ??
+			buildFallbackLiveTranslateState(
+				activeDetailId,
+				activeDetailMode,
+				vm.state.settings,
+				vm.state.helperPlaybackSupported,
+			)
+		)
+	}, [
+		activeDetailId,
+		activeDetailMode,
+		vm.state.liveTranslateByMeeting,
+		vm.state.settings,
+		vm.state.helperPlaybackSupported,
+	])
+
 	const renderNavBody = (inDrawer: boolean) => {
 		const isCollapsedRail = !inDrawer && collapsed
 		const renderItem = (item: {
@@ -784,25 +835,7 @@ export function App() {
 							mode={liveMeeting.mode}
 							paused={liveMeeting.status === 'paused'}
 							audioLevels={vm.state.audioLevels}
-							onChangeMode={(nextMode) => {
-								void vm.updateMeetingMode(liveMeeting.id, nextMode).then(
-									() => {
-										notify(
-											t(
-												`已切换收音模式 · ${recordingModeShortLabel(nextMode)}`,
-												`Audio mode switched · ${recordingModeShortLabel(nextMode)}`,
-											),
-										)
-									},
-									(err) => {
-										toast.danger(
-											err instanceof Error
-												? err.message
-												: t('切换收音模式失败', 'Failed to switch audio mode'),
-										)
-									},
-								)
-							}}
+							onChangeMode={handleChangeCaptureMode}
 						/>
 					) : null}
 					<SystemMonitorPanel
@@ -874,7 +907,7 @@ export function App() {
 										}
 									/>
 								</SidebarHeader>
-								{renderNavBody(true)}
+								{mobile || drawerOpen ? renderNavBody(true) : null}
 							</Sidebar>
 						</SidebarDrawer>
 
@@ -1127,17 +1160,7 @@ export function App() {
 											onLinkPerson={vm.linkPersonToMeeting}
 											onOpenPerson={openPersonProfile}
 											onUpdateTranslation={vm.updateMeetingTranslation}
-											liveTranslateState={
-												vm.state.activeDetail
-													? (vm.state.liveTranslateByMeeting[vm.state.activeDetail.id] ??
-														buildFallbackLiveTranslateState(
-															vm.state.activeDetail.id,
-															vm.state.activeDetail.mode,
-															vm.state.settings,
-															vm.state.helperPlaybackSupported,
-														))
-													: null
-											}
+											liveTranslateState={activeDetailLiveTranslateState}
 											liveTranslateAudio={liveTranslateAudio}
 											helperPlaybackSupported={vm.state.helperPlaybackSupported}
 											onUpdateLiveTranslate={vm.updateMeetingLiveTranslate}
@@ -1146,7 +1169,7 @@ export function App() {
 											onSubmitAnnotation={vm.submitAnnotation}
 											onAskCopilot={vm.askCopilot}
 											onOpenView={vm.setView}
-											onOpenAudioSettings={() => vm.setSettingsTab('audio')}
+											onOpenAudioSettings={handleOpenAudioSettings}
 											onBack={vm.goBack}
 											notify={notify}
 										/>

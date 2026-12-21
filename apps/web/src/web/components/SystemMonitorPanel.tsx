@@ -272,8 +272,13 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 	)
 
 	const filteredEntries = useMemo(
-		() => (filter === 'all' ? telemetry : telemetry.filter((entry) => entry.kind === filter)),
-		[telemetry, filter],
+		() =>
+			!open
+				? []
+				: filter === 'all'
+					? telemetry
+					: telemetry.filter((entry) => entry.kind === filter),
+		[open, telemetry, filter],
 	)
 
 	const topLedState: SubsystemHealth =
@@ -424,166 +429,169 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 				</PopoverTrigger>
 			)}
 
-			<PopoverContent side="right" align="end" sideOffset={10} className="w-[360px] p-0">
-				<div className="space-y-basalt-space-md p-basalt-space-lg">
-					<div className="flex items-start justify-between gap-basalt-space-sm">
-						<div className="min-w-0">
-							<Text size="sm" className="font-semibold">
-								{t('系统与 AI 实时监控', 'System & AI Telemetry')}
-							</Text>
-							<Text size="xs" tone="muted" variant="mono" className="truncate">
-								Daemon SQLite · Helper {summary.subsystems.helper.meta}
-							</Text>
-						</div>
-						<Badge
-							tone={summary.hasError ? 'danger' : summary.activeSessions > 0 ? 'info' : 'success'}
-							dot
-						>
-							{summary.hasError
-								? t('存在异常', 'Degraded')
-								: summary.activeSessions > 0
-									? t(`${summary.activeSessions} 场录制中`, `${summary.activeSessions} live`)
-									: t('全链路正常', 'All Healthy')}
-						</Badge>
-					</div>
-
-					<div className="grid grid-cols-2 gap-basalt-space-sm">
-						{(
-							[
-								{
-									key: 'helper',
-									title: t('Helper 音频', 'Audio Helper'),
-									node: summary.subsystems.helper,
-								},
-								{ key: 'stt', title: t('STT 引擎', 'STT Engine'), node: summary.subsystems.stt },
-								{ key: 'llm', title: t('LLM 编排', 'LLM Engine'), node: summary.subsystems.llm },
-								{
-									key: 'translation',
-									title: t('翻译引擎', 'Translation'),
-									node: summary.subsystems.translation,
-								},
-								{
-									key: 'atd',
-									title: t('ATD 声学分段', 'ATD Splitter'),
-									node: summary.subsystems.atd,
-								},
-								{
-									key: 'audioIntel',
-									title: t('本地音频智能', 'Audio-Intel'),
-									node: summary.subsystems.audioIntel,
-								},
-							] as const
-						).map((item) => (
-							<div key={item.key} className="roso-monitor-subcard">
-								<div className="flex items-center justify-between gap-1">
-									<span className="inline-flex items-center gap-1.5 text-basalt-xs text-basalt-muted-foreground">
-										<span
-											aria-hidden="true"
-											className={`roso-monitor-dot ${healthDotClass(item.node.status)}`}
-										/>
-										{item.title}
-									</span>
-									<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
-										{item.node.meta}
-									</span>
-								</div>
-								<div className="truncate pt-0.5 text-basalt-xs font-medium text-basalt-foreground">
-									{item.node.label}
-								</div>
+			{open ? (
+				<PopoverContent side="right" align="end" sideOffset={10} className="w-[360px] p-0">
+					<div className="space-y-basalt-space-md p-basalt-space-lg">
+						<div className="flex items-start justify-between gap-basalt-space-sm">
+							<div className="min-w-0">
+								<Text size="sm" className="font-semibold">
+									{t('系统与 AI 实时监控', 'System & AI Telemetry')}
+								</Text>
+								<Text size="xs" tone="muted" variant="mono" className="truncate">
+									Daemon SQLite · Helper {summary.subsystems.helper.meta}
+								</Text>
 							</div>
-						))}
-					</div>
-
-					<Separator />
-
-					<div className="space-y-basalt-space-sm">
-						<div className="flex flex-wrap gap-1">
-							{FILTER_ORDER.map((kind) => {
-								const count = kind === 'all' ? telemetry.length : summary.categoryStats[kind].total
-								const label =
-									kind === 'all'
-										? t('全部', 'All')
-										: locale === 'en'
-											? CATEGORY_META[kind].shortLabelEn
-											: CATEGORY_META[kind].shortLabel
-								const active = filter === kind
-								return (
-									<Button
-										key={kind}
-										size="sm"
-										variant={active ? 'secondary' : 'ghost'}
-										className="h-6 px-2 text-basalt-xs"
-										onClick={() => setFilter(kind)}
-									>
-										{count > 0 ? `${label} ${count}` : label}
-									</Button>
-								)
-							})}
+							<Badge
+								tone={summary.hasError ? 'danger' : summary.activeSessions > 0 ? 'info' : 'success'}
+								dot
+							>
+								{summary.hasError
+									? t('存在异常', 'Degraded')
+									: summary.activeSessions > 0
+										? t(`${summary.activeSessions} 场录制中`, `${summary.activeSessions} live`)
+										: t('全链路正常', 'All Healthy')}
+							</Badge>
 						</div>
 
-						{(filter === 'all' || filter === 'atd') && atdStats.total > 0 ? (
-							<div className="flex flex-wrap items-center gap-1.5 rounded-basalt-md bg-basalt-muted/40 px-2.5 py-1.5 text-basalt-xs">
-								<Scissors className="size-basalt-icon-sm shrink-0 text-basalt-link" />
-								<span className="font-medium text-basalt-foreground">
-									{t('ATD 分段决策', 'ATD Turn Detection')}
-								</span>
-								<Badge tone="success">
-									{t('完句分段', 'Split')} {atdStats.split}
-								</Badge>
-								<Badge tone="warning">
-									{t('续说暂缓', 'Resumed')} {atdStats.wait}
-								</Badge>
-								{atdStats.error > 0 || atdStats.fallback > 0 ? (
-									<Badge tone="danger">
-										{t('兜底', 'Fallback')} {atdStats.error + atdStats.fallback}
-									</Badge>
-								) : null}
-							</div>
-						) : null}
-
-						<div className="-mx-1 max-h-60 space-y-1.5 overflow-y-auto px-1 py-0.5">
-							{filteredEntries.length === 0 ? (
-								<div className="rounded-basalt-md border border-dashed border-basalt-border/80 px-3 py-5 text-center text-basalt-xs text-basalt-muted-foreground">
-									{t(
-										'暂无该分类的 AI 请求记录，开始录制或对话后实时刷新。',
-										'No AI events in this category yet. Start recording to stream telemetry.',
-									)}
+						<div className="grid grid-cols-2 gap-basalt-space-sm">
+							{(
+								[
+									{
+										key: 'helper',
+										title: t('Helper 音频', 'Audio Helper'),
+										node: summary.subsystems.helper,
+									},
+									{ key: 'stt', title: t('STT 引擎', 'STT Engine'), node: summary.subsystems.stt },
+									{ key: 'llm', title: t('LLM 编排', 'LLM Engine'), node: summary.subsystems.llm },
+									{
+										key: 'translation',
+										title: t('翻译引擎', 'Translation'),
+										node: summary.subsystems.translation,
+									},
+									{
+										key: 'atd',
+										title: t('ATD 声学分段', 'ATD Splitter'),
+										node: summary.subsystems.atd,
+									},
+									{
+										key: 'audioIntel',
+										title: t('本地音频智能', 'Audio-Intel'),
+										node: summary.subsystems.audioIntel,
+									},
+								] as const
+							).map((item) => (
+								<div key={item.key} className="roso-monitor-subcard">
+									<div className="flex items-center justify-between gap-1">
+										<span className="inline-flex items-center gap-1.5 text-basalt-xs text-basalt-muted-foreground">
+											<span
+												aria-hidden="true"
+												className={`roso-monitor-dot ${healthDotClass(item.node.status)}`}
+											/>
+											{item.title}
+										</span>
+										<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
+											{item.node.meta}
+										</span>
+									</div>
+									<div className="truncate pt-0.5 text-basalt-xs font-medium text-basalt-foreground">
+										{item.node.label}
+									</div>
 								</div>
-							) : (
-								filteredEntries.map((entry) => {
-									const CategoryIcon = CATEGORY_META[entry.kind].icon
-									const badge = statusBadgeMeta(entry.status, entry.kind, locale)
+							))}
+						</div>
+
+						<Separator />
+
+						<div className="space-y-basalt-space-sm">
+							<div className="flex flex-wrap gap-1">
+								{FILTER_ORDER.map((kind) => {
+									const count =
+										kind === 'all' ? telemetry.length : summary.categoryStats[kind].total
+									const label =
+										kind === 'all'
+											? t('全部', 'All')
+											: locale === 'en'
+												? CATEGORY_META[kind].shortLabelEn
+												: CATEGORY_META[kind].shortLabel
+									const active = filter === kind
 									return (
-										<div key={entry.id} className="roso-monitor-row">
-											<div className="flex items-center justify-between gap-2">
-												<span className="inline-flex min-w-0 items-center gap-basalt-space-md">
-													<CategoryIcon className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
-													<span className="truncate text-basalt-xs font-medium text-basalt-foreground">
-														{entry.label}
-													</span>
-												</span>
-												<Badge tone={badge.tone} className="shrink-0">
-													{entry.status === 'running' ? <Spinner size="sm" /> : null}
-													{badge.text}
-												</Badge>
-											</div>
-											<div className="mt-0.5 flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
-												<span className="min-w-0 truncate">
-													{entry.detail || entry.model || CATEGORY_META[entry.kind].label}
-												</span>
-												<span className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
-													{typeof entry.latencyMs === 'number' ? `${entry.latencyMs}ms · ` : ''}
-													{formatTelemetryClock(entry.at)}
-												</span>
-											</div>
-										</div>
+										<Button
+											key={kind}
+											size="sm"
+											variant={active ? 'secondary' : 'ghost'}
+											className="h-6 px-2 text-basalt-xs"
+											onClick={() => setFilter(kind)}
+										>
+											{count > 0 ? `${label} ${count}` : label}
+										</Button>
 									)
-								})
-							)}
+								})}
+							</div>
+
+							{(filter === 'all' || filter === 'atd') && atdStats.total > 0 ? (
+								<div className="flex flex-wrap items-center gap-1.5 rounded-basalt-md bg-basalt-muted/40 px-2.5 py-1.5 text-basalt-xs">
+									<Scissors className="size-basalt-icon-sm shrink-0 text-basalt-link" />
+									<span className="font-medium text-basalt-foreground">
+										{t('ATD 分段决策', 'ATD Turn Detection')}
+									</span>
+									<Badge tone="success">
+										{t('完句分段', 'Split')} {atdStats.split}
+									</Badge>
+									<Badge tone="warning">
+										{t('续说暂缓', 'Resumed')} {atdStats.wait}
+									</Badge>
+									{atdStats.error > 0 || atdStats.fallback > 0 ? (
+										<Badge tone="danger">
+											{t('兜底', 'Fallback')} {atdStats.error + atdStats.fallback}
+										</Badge>
+									) : null}
+								</div>
+							) : null}
+
+							<div className="-mx-1 max-h-60 space-y-1.5 overflow-y-auto px-1 py-0.5">
+								{filteredEntries.length === 0 ? (
+									<div className="rounded-basalt-md border border-dashed border-basalt-border/80 px-3 py-5 text-center text-basalt-xs text-basalt-muted-foreground">
+										{t(
+											'暂无该分类的 AI 请求记录，开始录制或对话后实时刷新。',
+											'No AI events in this category yet. Start recording to stream telemetry.',
+										)}
+									</div>
+								) : (
+									filteredEntries.map((entry) => {
+										const CategoryIcon = CATEGORY_META[entry.kind].icon
+										const badge = statusBadgeMeta(entry.status, entry.kind, locale)
+										return (
+											<div key={entry.id} className="roso-monitor-row">
+												<div className="flex items-center justify-between gap-2">
+													<span className="inline-flex min-w-0 items-center gap-basalt-space-md">
+														<CategoryIcon className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
+														<span className="truncate text-basalt-xs font-medium text-basalt-foreground">
+															{entry.label}
+														</span>
+													</span>
+													<Badge tone={badge.tone} className="shrink-0">
+														{entry.status === 'running' ? <Spinner size="sm" /> : null}
+														{badge.text}
+													</Badge>
+												</div>
+												<div className="mt-0.5 flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
+													<span className="min-w-0 truncate">
+														{entry.detail || entry.model || CATEGORY_META[entry.kind].label}
+													</span>
+													<span className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
+														{typeof entry.latencyMs === 'number' ? `${entry.latencyMs}ms · ` : ''}
+														{formatTelemetryClock(entry.at)}
+													</span>
+												</div>
+											</div>
+										)
+									})
+								)}
+							</div>
 						</div>
 					</div>
-				</div>
-			</PopoverContent>
+				</PopoverContent>
+			) : null}
 		</Popover>
 	)
 })
@@ -695,7 +703,7 @@ export const AudioCaptureDock = memo(function AudioCaptureDock({
 					<span className="font-basalt-mono text-basalt-xs font-medium">Mic</span>
 					<span className="ml-auto">
 						<AudioLevelMeter
-							active={!paused && micOn && audioLevels.mic >= 0}
+							active={!paused && micOn && audioLevels.mic > 0.03}
 							bars={4}
 							label={t('麦克风电平', 'Mic level')}
 						/>
@@ -723,7 +731,7 @@ export const AudioCaptureDock = memo(function AudioCaptureDock({
 					<span className="font-basalt-mono text-basalt-xs font-medium">Spk</span>
 					<span className="ml-auto">
 						<AudioLevelMeter
-							active={!paused && speakerOn && audioLevels.remote >= 0}
+							active={!paused && speakerOn && audioLevels.remote > 0.03}
 							bars={4}
 							label={t('系统音频电平', 'System audio level')}
 						/>

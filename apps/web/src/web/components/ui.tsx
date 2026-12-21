@@ -18,7 +18,7 @@ import {
 import { TAG_COLORS as BASALT_TAG_COLORS } from '@nocoo/basalt/components/tag-badge'
 import { Toggle } from '@nocoo/basalt/components/toggle'
 import { ArrowUp, Check, Plus, X } from '@nocoo/basalt/icons'
-import { useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import type {
 	AudioTrack,
 	MeetingSeries,
@@ -262,7 +262,7 @@ export function recordingModeLabel(mode: RecordingMode, locale: UiLocale = 'zh')
 	return 'Speaker 扬声器'
 }
 
-export function ParalinguisticBadge({
+export const ParalinguisticBadge = memo(function ParalinguisticBadge({
 	paralinguistics,
 }: {
 	paralinguistics?: TurnParalinguistics
@@ -303,12 +303,12 @@ export function ParalinguisticBadge({
 			<TooltipContent>{tip}</TooltipContent>
 		</Tooltip>
 	)
-}
+})
 
 /**
  * Real-time animated voice-activity bars for mic / remote PCM streams (distinct from capacity Meter).
  */
-export function AudioLevelMeter({
+export const AudioLevelMeter = memo(function AudioLevelMeter({
 	active,
 	bars = 5,
 	label,
@@ -327,7 +327,7 @@ export function AudioLevelMeter({
 			))}
 		</span>
 	)
-}
+})
 
 export interface ComposerTarget {
 	scope: 'transcript' | 'workspace' | 'notes'
@@ -457,7 +457,7 @@ export function NoteComposer({
 
 export function useSelectionComposer(defaultScope: ComposerTarget['scope']) {
 	const [target, setTarget] = useState<ComposerTarget | null>(null)
-	const onMouseUp = () => {
+	const onMouseUp = useCallback(() => {
 		const selection = window.getSelection()
 		const quote = selection?.toString().trim()
 		if (!selection || !quote || selection.rangeCount === 0) return
@@ -478,14 +478,14 @@ export function useSelectionComposer(defaultScope: ComposerTarget['scope']) {
 			x: rect.left + rect.width / 2,
 			y: rect.bottom,
 		})
-	}
-	const openFor = (next: Omit<ComposerTarget, 'x' | 'y'>, element: HTMLElement) => {
+	}, [defaultScope])
+	const openFor = useCallback((next: Omit<ComposerTarget, 'x' | 'y'>, element: HTMLElement) => {
 		const rect = element.getBoundingClientRect()
 		setTarget({ ...next, x: rect.right - 160, y: rect.top + 28 })
-	}
-	const close = () => {
+	}, [])
+	const close = useCallback(() => {
 		setTarget(null)
 		window.getSelection()?.removeAllRanges()
-	}
+	}, [])
 	return { target, onMouseUp, openFor, close }
 }

@@ -110,6 +110,7 @@ import {
 import {
 	buildSpeakerOrderMap,
 	NoteComposer,
+	normalizeSpeakerKey,
 	ParalinguisticBadge,
 	recordingModeLabel,
 	speakerTone,
@@ -173,10 +174,18 @@ const QUICK_PROMPTS_EN = [
 	'What open risks or action items remain?',
 ]
 
+const EMPTY_UPCOMING: readonly MeetingSummary[] = []
+const EMPTY_PEOPLE: readonly PersonProfile[] = []
+const EMPTY_TELEMETRY: readonly AiTelemetryEntry[] = []
+const EMPTY_TURNS: TranscriptTurn[] = []
+const EMPTY_NODES: TimelineNode[] = []
+const EMPTY_ENTITIES: WorkspaceEntity[] = []
+const EMPTY_ATTENDEES: MeetingAttendee[] = []
+
 export function LiveView({
 	meeting,
-	upcomingMeetings = [],
-	people = [],
+	upcomingMeetings = EMPTY_UPCOMING,
+	people = EMPTY_PEOPLE,
 	sttConfigured = true,
 	interimByTrack,
 	recentCommittedTurnIds,
@@ -186,7 +195,7 @@ export function LiveView({
 	autoEndPrompt = null,
 	settings = null,
 	audioIntelHealth = null,
-	telemetry = [],
+	telemetry = EMPTY_TELEMETRY,
 	glossary,
 	busyAction,
 	onCreateAndStart,
@@ -272,7 +281,6 @@ export function LiveView({
 	const [rail, setRail] = useState<'notes' | 'copilot'>('notes')
 	const [railCollapsed, setRailCollapsed] = useState(false)
 	const [confirmEnd, setConfirmEnd] = useState(false)
-	const [liveSec, setLiveSec] = useState(0)
 	const [followLive, setFollowLive] = useState(true)
 	const [syncedTimeMs, setSyncedTimeMs] = useState(0)
 	const [viewportSpan, setViewportSpan] = useState<{ start: number; end: number }>({
@@ -281,38 +289,28 @@ export function LiveView({
 	})
 	const transcriptScrollRef = useRef<HTMLDivElement>(null)
 	const workspaceScrollRef = useRef<HTMLDivElement>(null)
+	const transcriptScrollRafRef = useRef<number | null>(null)
+	const workspaceScrollRafRef = useRef<number | null>(null)
 	const scrollLockRef = useRef<{
 		source: 'transcript' | 'workspace' | 'rail' | null
 		until: number
 	}>({ source: null, until: 0 })
 	const composer = useSelectionComposer('transcript')
+	const { openFor: openComposerFor, onMouseUp: handleComposerMouseUp } = composer
 
 	const isLiveOrPaused =
 		meeting !== null && (meeting.status === 'live' || meeting.status === 'paused')
 
 	useEffect(() => {
-		if (!meeting) return
-		const baseSec = meeting.durationSec
-		const startedAt = new Date(meeting.updatedAt).getTime()
-		if (meeting.status !== 'live') {
-			setLiveSec(baseSec)
-			return
-		}
-		const updateClock = () => {
-			const delta = Math.max(0, Math.floor((Date.now() - startedAt) / 1000))
-			setLiveSec(baseSec + delta)
-		}
-		updateClock()
-		const timer = window.setInterval(updateClock, 1000)
-		const onVisible = () => {
-			if (document.visibilityState === 'visible') updateClock()
-		}
-		document.addEventListener('visibilitychange', onVisible)
 		return () => {
-			window.clearInterval(timer)
-			document.removeEventListener('visibilitychange', onVisible)
+			if (transcriptScrollRafRef.current !== null) {
+				window.cancelAnimationFrame(transcriptScrollRafRef.current)
+			}
+			if (workspaceScrollRafRef.current !== null) {
+				window.cancelAnimationFrame(workspaceScrollRafRef.current)
+			}
 		}
-	}, [meeting])
+	}, [])
 
 	const interimTurns = useMemo(
 		() =>
@@ -320,17 +318,27 @@ export function LiveView({
 		[interimByTrack],
 	)
 
-	const turns = useMemo(() => meeting?.turns ?? [], [meeting?.turns])
-	const workspaceNodes = useMemo(
-		() => meeting?.workspace.timelineNodes ?? [],
-		[meeting?.workspace.timelineNodes],
-	)
-	const workspaceEntities = meeting?.workspace.entities ?? []
+	const turns = meeting?.turns ?? EMPTY_TURNS
+	const workspaceNodes = meeting?.workspace.timelineNodes ?? EMPTY_NODES
+	const workspaceEntities = meeting?.workspace.entities ?? EMPTY_ENTITIES
+	const meetingAttendees = meeting?.attendees ?? EMPTY_ATTENDEES
+	const meetingDurationSec = meeting?.durationSec ?? 0
 
 	const timelineModel = useMemo(
-		() => buildMeetingTimeline(turns, workspaceNodes, liveSec, 56),
-		[turns, workspaceNodes, liveSec],
+		() => buildMeetingTimeline(turns, workspaceNodes, meetingDurationSec, 56),
+		[turns, workspaceNodes, meetingDurationSec],
 	)
+
+	const timelineTotalMsRef = useRef(timelineModel.totalMs)
+	timelineTotalMsRef.current = timelineModel.totalMs
+	const turnsRef = useRef(turns)
+	turnsRef.current = turns
+	const workspaceNodesRef = useRef(workspaceNodes)
+	workspaceNodesRef.current = workspaceNodes
+	const meetingRef = useRef(meeting)
+	meetingRef.current = meeting
+	const peopleRef = useRef(people)
+	peopleRef.current = people
 
 	const activeNodeId = useMemo(
 		() => (workspaceNodes.length > 0 ? findMatchingNodeIdByMs(workspaceNodes, syncedTimeMs) : null),
@@ -341,13 +349,22 @@ export function LiveView({
 		scrollLockRef.current = { source, until: performance.now() + ms }
 	}, [])
 
+	const commitViewportSpan = useCallback((start: number, end: number) => {
+		setViewportSpan((prev) =>
+			Math.abs(prev.start - start) < 0.004 && Math.abs(prev.end - end) < 0.004
+				? prev
+				: { start, end },
+		)
+	}, [])
+
 	const scrollTranscriptToMs = useCallback(
 		(targetMs: number, behavior: ScrollBehavior = 'smooth') => {
 			const container = transcriptScrollRef.current
-			if (!container || turns.length === 0) return
-			const idx = findNearestTurnIndexByMs(turns, targetMs)
+			const currentTurns = turnsRef.current
+			if (!container || currentTurns.length === 0) return
+			const idx = findNearestTurnIndexByMs(currentTurns, targetMs)
 			if (idx < 0) return
-			const targetTurn = turns[idx]
+			const targetTurn = currentTurns[idx]
 			if (!targetTurn) return
 			const el = container.querySelector<HTMLElement>(
 				`[data-turn-id="${CSS.escape(targetTurn.id)}"]`,
@@ -356,14 +373,15 @@ export function LiveView({
 			const nextTop = Math.max(0, el.offsetTop - Math.round(container.clientHeight * 0.16))
 			container.scrollTo({ top: nextTop, behavior })
 		},
-		[turns],
+		[],
 	)
 
 	const scrollWorkspaceToMs = useCallback(
 		(targetMs: number, behavior: ScrollBehavior = 'smooth') => {
 			const container = workspaceScrollRef.current
-			if (!container || workspaceNodes.length === 0) return
-			const nodeId = findMatchingNodeIdByMs(workspaceNodes, targetMs)
+			const currentNodes = workspaceNodesRef.current
+			if (!container || currentNodes.length === 0) return
+			const nodeId = findMatchingNodeIdByMs(currentNodes, targetMs)
 			if (!nodeId) return
 			const el = container.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(nodeId)}"]`)
 			if (!el) return
@@ -373,16 +391,16 @@ export function LiveView({
 			const nextTop = Math.max(0, relTop - Math.round(container.clientHeight * 0.16))
 			container.scrollTo({ top: nextTop, behavior })
 		},
-		[workspaceNodes],
+		[],
 	)
 
 	const updateViewportFromTranscript = useCallback(
 		(container: HTMLDivElement): { anchorMs: number; nearBottom: boolean } => {
 			const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 48
-			const totalMs = Math.max(1000, timelineModel.totalMs)
+			const totalMs = Math.max(1000, timelineTotalMsRef.current)
 			const items = container.querySelectorAll<HTMLElement>('[data-turn-start-ms]')
 			if (items.length === 0) {
-				setViewportSpan({ start: 0, end: 1 })
+				commitViewportSpan(0, 1)
 				return { anchorMs: totalMs, nearBottom }
 			}
 			const viewTop = container.scrollTop
@@ -405,18 +423,15 @@ export function LiveView({
 						? container.scrollTop / (container.scrollHeight - container.clientHeight)
 						: 1
 				const anchor = Math.round(fallbackRatio * totalMs)
-				setViewportSpan({
-					start: Math.max(0, fallbackRatio - 0.12),
-					end: Math.min(1, fallbackRatio + 0.12),
-				})
+				commitViewportSpan(Math.max(0, fallbackRatio - 0.12), Math.min(1, fallbackRatio + 0.12))
 				return { anchorMs: nearBottom ? totalMs : anchor, nearBottom }
 			}
 			const startRatio = Math.max(0, Math.min(0.96, firstMs / totalMs))
 			const endRatio = Math.max(Math.min(1, startRatio + 0.08), Math.min(1, lastMs / totalMs))
-			setViewportSpan({ start: startRatio, end: nearBottom ? 1 : endRatio })
+			commitViewportSpan(startRatio, nearBottom ? 1 : endRatio)
 			return { anchorMs: nearBottom ? totalMs : firstMs, nearBottom }
 		},
-		[timelineModel.totalMs],
+		[commitViewportSpan],
 	)
 
 	// Reset auto-follow when switching meeting
@@ -448,79 +463,85 @@ export function LiveView({
 	}, [followLive, workspaceNodes.length, workspaceRevision, lockScroll])
 
 	const handleTranscriptScroll = useCallback(() => {
-		const el = transcriptScrollRef.current
-		if (!el) return
-		const lock = scrollLockRef.current
-		if (lock.source && lock.source !== 'transcript' && performance.now() < lock.until) {
-			return
-		}
-		const { anchorMs, nearBottom } = updateViewportFromTranscript(el)
-		setFollowLive(nearBottom)
-		setSyncedTimeMs(anchorMs)
-		lockScroll('transcript', 260)
-		if (nearBottom) {
-			const ws = workspaceScrollRef.current
-			if (ws) ws.scrollTo({ top: ws.scrollHeight, behavior: 'auto' })
-		} else {
-			scrollWorkspaceToMs(anchorMs, 'auto')
-		}
+		if (transcriptScrollRafRef.current !== null) return
+		transcriptScrollRafRef.current = window.requestAnimationFrame(() => {
+			transcriptScrollRafRef.current = null
+			const el = transcriptScrollRef.current
+			if (!el) return
+			const lock = scrollLockRef.current
+			if (lock.source && lock.source !== 'transcript' && performance.now() < lock.until) {
+				return
+			}
+			const { anchorMs, nearBottom } = updateViewportFromTranscript(el)
+			setFollowLive(nearBottom)
+			setSyncedTimeMs(anchorMs)
+			lockScroll('transcript', 260)
+			if (nearBottom) {
+				const ws = workspaceScrollRef.current
+				if (ws) ws.scrollTo({ top: ws.scrollHeight, behavior: 'auto' })
+			} else {
+				scrollWorkspaceToMs(anchorMs, 'auto')
+			}
+		})
 	}, [lockScroll, scrollWorkspaceToMs, updateViewportFromTranscript])
 
 	const handleWorkspaceScroll = useCallback(() => {
-		const el = workspaceScrollRef.current
-		if (!el) return
-		const lock = scrollLockRef.current
-		if (lock.source && lock.source !== 'workspace' && performance.now() < lock.until) {
-			return
-		}
-		const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
-		setFollowLive(nearBottom)
-		const nodeEls = el.querySelectorAll<HTMLElement>('[data-node-id][data-start-ms]')
-		if (nodeEls.length === 0) return
-		const containerRect = el.getBoundingClientRect()
-		const probeY = containerRect.top + containerRect.height * 0.25
-		let bestMs: number | null = null
-		let bestDist = Number.POSITIVE_INFINITY
-		for (const nodeEl of nodeEls) {
-			const rawMs = nodeEl.dataset.startMs
-			if (!rawMs) continue
-			const ms = Number(rawMs)
-			if (!Number.isFinite(ms)) continue
-			const rect = nodeEl.getBoundingClientRect()
-			const dist = Math.abs(rect.top - probeY)
-			if (dist < bestDist) {
-				bestDist = dist
-				bestMs = ms
+		if (workspaceScrollRafRef.current !== null) return
+		workspaceScrollRafRef.current = window.requestAnimationFrame(() => {
+			workspaceScrollRafRef.current = null
+			const el = workspaceScrollRef.current
+			if (!el) return
+			const lock = scrollLockRef.current
+			if (lock.source && lock.source !== 'workspace' && performance.now() < lock.until) {
+				return
 			}
-		}
-		if (bestMs === null) return
-		const targetMs = nearBottom ? timelineModel.totalMs : bestMs
-		setSyncedTimeMs(targetMs)
-		lockScroll('workspace', 260)
-		if (nearBottom) {
-			const tr = transcriptScrollRef.current
-			if (tr) {
-				tr.scrollTo({ top: tr.scrollHeight, behavior: 'auto' })
-				updateViewportFromTranscript(tr)
+			const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+			setFollowLive(nearBottom)
+			const nodeEls = el.querySelectorAll<HTMLElement>('[data-node-id][data-start-ms]')
+			if (nodeEls.length === 0) return
+			const containerRect = el.getBoundingClientRect()
+			const probeY = containerRect.top + containerRect.height * 0.25
+			let bestMs: number | null = null
+			let bestDist = Number.POSITIVE_INFINITY
+			for (const nodeEl of nodeEls) {
+				const rawMs = nodeEl.dataset.startMs
+				if (!rawMs) continue
+				const ms = Number(rawMs)
+				if (!Number.isFinite(ms)) continue
+				const rect = nodeEl.getBoundingClientRect()
+				const dist = Math.abs(rect.top - probeY)
+				if (dist < bestDist) {
+					bestDist = dist
+					bestMs = ms
+				}
 			}
-		} else {
-			scrollTranscriptToMs(targetMs, 'auto')
-			const tr = transcriptScrollRef.current
-			if (tr) updateViewportFromTranscript(tr)
-		}
-	}, [lockScroll, scrollTranscriptToMs, timelineModel.totalMs, updateViewportFromTranscript])
+			if (bestMs === null) return
+			const targetMs = nearBottom ? timelineTotalMsRef.current : bestMs
+			setSyncedTimeMs(targetMs)
+			lockScroll('workspace', 260)
+			if (nearBottom) {
+				const tr = transcriptScrollRef.current
+				if (tr) {
+					tr.scrollTo({ top: tr.scrollHeight, behavior: 'auto' })
+					updateViewportFromTranscript(tr)
+				}
+			} else {
+				scrollTranscriptToMs(targetMs, 'auto')
+				const tr = transcriptScrollRef.current
+				if (tr) updateViewportFromTranscript(tr)
+			}
+		})
+	}, [lockScroll, scrollTranscriptToMs, updateViewportFromTranscript])
 
 	const handleTimelineScrub = useCallback(
 		(targetMs: number, dragging: boolean) => {
-			const clampedMs = Math.max(0, Math.min(timelineModel.totalMs, targetMs))
-			const atLiveEdge = clampedMs >= timelineModel.totalMs - 500
+			const totalMs = timelineTotalMsRef.current
+			const clampedMs = Math.max(0, Math.min(totalMs, targetMs))
+			const atLiveEdge = clampedMs >= totalMs - 500
 			setFollowLive(atLiveEdge)
 			setSyncedTimeMs(clampedMs)
-			const ratio = clampedMs / Math.max(1000, timelineModel.totalMs)
-			setViewportSpan({
-				start: Math.max(0, ratio - 0.08),
-				end: Math.min(1, ratio + 0.08),
-			})
+			const ratio = clampedMs / Math.max(1000, totalMs)
+			commitViewportSpan(Math.max(0, ratio - 0.08), Math.min(1, ratio + 0.08))
 			lockScroll('rail', 300)
 			const behavior: ScrollBehavior = dragging ? 'auto' : 'smooth'
 			if (atLiveEdge) {
@@ -537,12 +558,12 @@ export function LiveView({
 				scrollWorkspaceToMs(clampedMs, behavior)
 			}
 		},
-		[lockScroll, scrollTranscriptToMs, scrollWorkspaceToMs, timelineModel.totalMs],
+		[commitViewportSpan, lockScroll, scrollTranscriptToMs, scrollWorkspaceToMs],
 	)
 
 	const resetToLive = useCallback(() => {
 		setFollowLive(true)
-		setSyncedTimeMs(timelineModel.totalMs)
+		setSyncedTimeMs(timelineTotalMsRef.current)
 		lockScroll('rail', 320)
 		const tr = transcriptScrollRef.current
 		if (tr) {
@@ -553,14 +574,205 @@ export function LiveView({
 		if (ws) {
 			ws.scrollTo({ top: ws.scrollHeight, behavior: 'smooth' })
 		}
-	}, [lockScroll, timelineModel.totalMs, updateViewportFromTranscript])
+	}, [lockScroll, updateViewportFromTranscript])
 
-	const speakerOrderMap = useMemo(
-		() => buildSpeakerOrderMap([...(meeting?.turns ?? []), ...interimTurns]),
-		[meeting?.turns, interimTurns],
+	const committedSpeakerOrderMap = useMemo(() => buildSpeakerOrderMap(turns), [turns])
+	const stageSpeakerOrderMap = useMemo(() => {
+		if (interimTurns.length === 0) return committedSpeakerOrderMap
+		const hasNewSpeaker = interimTurns.some((turn) => {
+			if (turn.track !== 'remote') return false
+			const key = normalizeSpeakerKey(turn.speaker)
+			return Boolean(key) && !committedSpeakerOrderMap.has(key)
+		})
+		return hasNewSpeaker
+			? buildSpeakerOrderMap([...turns, ...interimTurns])
+			: committedSpeakerOrderMap
+	}, [committedSpeakerOrderMap, turns, interimTurns])
+
+	const aiHotwords = useMemo(
+		() => extractAiHotwordsFromMetadata(meeting?.metadata),
+		[meeting?.metadata],
 	)
 
-	if (!meeting || !isLiveOrPaused) {
+	const handleOverrideSpeaker = useCallback(
+		async (input: SpeakerAssignSubmitInput) => {
+			const currentMeeting = meetingRef.current
+			if (!onOverrideSpeaker || !currentMeeting) return
+			try {
+				const res = await onOverrideSpeaker(currentMeeting.id, input)
+				const cleanSpeaker =
+					res.matchedPerson?.name ??
+					resolveSpeakerDisplay(
+						res.targetSpeaker,
+						currentMeeting.attendees ?? EMPTY_ATTENDEES,
+						peopleRef.current,
+						currentMeeting.workspace.entities ?? EMPTY_ENTITIES,
+					).displayName
+				notify(
+					res.matchedPerson
+						? res.updatedCount > 0
+							? t(
+									`已关联到 ${res.matchedPerson.name}（更新 ${res.updatedCount} 条发言）`,
+									`Linked to ${res.matchedPerson.name} (${res.updatedCount} turns updated)`,
+								)
+							: t(
+									`已关联当前说话人为 ${res.matchedPerson.name}`,
+									`Active speaker linked to ${res.matchedPerson.name}`,
+								)
+						: res.updatedCount > 0
+							? t(
+									`说话人已修正为 ${cleanSpeaker}（更新 ${res.updatedCount} 条发言）`,
+									`Speaker updated to ${cleanSpeaker} (${res.updatedCount} turns updated)`,
+								)
+							: t(
+									`后续说话人已切换为 ${cleanSpeaker}`,
+									`Active speaker switched to ${cleanSpeaker}`,
+								),
+				)
+			} catch (err) {
+				toast.danger(
+					err instanceof Error ? err.message : t('修正说话人失败', 'Failed to update speaker'),
+				)
+			}
+		},
+		[onOverrideSpeaker, notify, t],
+	)
+
+	const handleLinkPerson = useCallback(
+		async (person: PersonProfile) => {
+			const currentMeeting = meetingRef.current
+			if (!onLinkPerson || !currentMeeting) return
+			try {
+				await onLinkPerson(currentMeeting.id, person.id)
+				notify(t(`已将「${person.name}」关联到本场会议`, `Linked "${person.name}" to this meeting`))
+			} catch (err) {
+				toast.danger(
+					err instanceof Error ? err.message : t('关联参会人失败', 'Failed to link attendee'),
+				)
+			}
+		},
+		[onLinkPerson, notify, t],
+	)
+
+	const handleQuickTranscriptNote = useCallback(
+		(turnId: string, quote: string, el: HTMLElement) => {
+			openComposerFor({ scope: 'transcript', targetId: turnId, quote }, el)
+		},
+		[openComposerFor],
+	)
+
+	const handleWorkspaceNote = useCallback(
+		(targetId: string, quote: string, element: HTMLElement) => {
+			openComposerFor({ scope: 'workspace', targetId, quote }, element)
+		},
+		[openComposerFor],
+	)
+
+	const handleToggleWorkspaceAction = useCallback(
+		(actionId: string) => {
+			const currentMeeting = meetingRef.current
+			if (!currentMeeting) return
+			void onToggleAction(currentMeeting.id, actionId)
+		},
+		[onToggleAction],
+	)
+
+	const handleSelectWorkspaceNode = useCallback(
+		(_node: TimelineNode, startMs: number | null) => {
+			if (startMs === null) return
+			handleTimelineScrub(startMs, false)
+		},
+		[handleTimelineScrub],
+	)
+
+	const handleUpdateMeetingTranslation = useCallback(
+		(patch: Partial<TranslationSettings>) => {
+			const currentMeeting = meetingRef.current
+			if (!currentMeeting) return
+			void onUpdateTranslation(currentMeeting.id, patch)
+		},
+		[onUpdateTranslation],
+	)
+
+	const handleOpenSettings = useCallback(() => {
+		onOpenView('settings')
+	}, [onOpenView])
+
+	const handleNotesTry = useCallback(() => {
+		const firstTurn = turnsRef.current[0]
+		const targetEl =
+			document.querySelector<HTMLElement>('[data-target^="workspace:"]') ?? document.body
+		openComposerFor(
+			{
+				scope: firstTurn ? 'transcript' : 'workspace',
+				targetId: firstTurn ? firstTurn.id : 'summary',
+				quote: firstTurn ? firstTurn.text.slice(0, 40) : t('全局总览', 'Overview'),
+			},
+			targetEl,
+		)
+	}, [openComposerFor, t])
+
+	const handleCopilotAdd = useCallback(
+		async (text: string) => {
+			const currentMeeting = meetingRef.current
+			if (!currentMeeting) return
+			const lastNode =
+				currentMeeting.workspace.timelineNodes[currentMeeting.workspace.timelineNodes.length - 1]
+			await onSubmitAnnotation({
+				meetingId: currentMeeting.id,
+				scope: 'workspace',
+				targetId: lastNode?.id ?? 'summary',
+				quote: t('Rosō AI 问答摘录', 'Rosō AI excerpt'),
+				note: text,
+			})
+			setRail('notes')
+			notify(t('已交给 AI 写入时间线', 'Sent to AI for timeline'))
+		},
+		[onSubmitAnnotation, notify, t],
+	)
+
+	const meetingMode = meeting?.mode ?? null
+	const effectiveLiveTranslateState = useMemo(() => {
+		if (liveTranslateState) return liveTranslateState
+		if (!activeMeetingId || !meetingMode) return null
+		return buildFallbackLiveTranslateState(
+			activeMeetingId,
+			meetingMode,
+			settings,
+			helperPlaybackSupported,
+		)
+	}, [liveTranslateState, activeMeetingId, meetingMode, settings, helperPlaybackSupported])
+
+	const stageModels = useMemo(
+		() =>
+			deriveLiveStageModels({
+				settings,
+				audioIntelHealth,
+				telemetry,
+				aiStatus,
+				paused: meeting?.status === 'paused',
+				interimActive: interimTurns.length > 0,
+				audioActive:
+					meeting?.status !== 'paused' && (audioLevels.mic > 0.03 || audioLevels.remote > 0.03),
+				remoteAudioActive: meeting?.status !== 'paused' && audioLevels.remote > 0.03,
+				translateEnabled: Boolean(meeting?.translation.enabled),
+				locale,
+			}),
+		[
+			settings,
+			audioIntelHealth,
+			telemetry,
+			aiStatus,
+			meeting?.status,
+			meeting?.translation.enabled,
+			interimTurns.length,
+			audioLevels.mic,
+			audioLevels.remote,
+			locale,
+		],
+	)
+
+	if (!meeting || !isLiveOrPaused || !effectiveLiveTranslateState) {
 		return (
 			<LiveStartLobby
 				upcomingMeetings={upcomingMeetings}
@@ -582,67 +794,6 @@ export function LiveView({
 	const activeAutoEndPrompt =
 		!paused && autoEndPrompt && autoEndPrompt.meetingId === meeting.id ? autoEndPrompt : null
 	const latestCommittedTurn = meeting.turns[meeting.turns.length - 1] ?? null
-	const stageModels = deriveLiveStageModels({
-		settings,
-		audioIntelHealth,
-		telemetry,
-		aiStatus,
-		paused,
-		interimActive: interimTurns.length > 0,
-		audioActive: !paused && (audioLevels.mic > 0.03 || audioLevels.remote > 0.03),
-		remoteAudioActive: !paused && audioLevels.remote > 0.03,
-		translateEnabled: translate,
-		locale,
-	})
-
-	const handleOverrideSpeaker = async (input: SpeakerAssignSubmitInput) => {
-		if (!onOverrideSpeaker) return
-		try {
-			const res = await onOverrideSpeaker(meeting.id, input)
-			const cleanSpeaker =
-				res.matchedPerson?.name ??
-				resolveSpeakerDisplay(
-					res.targetSpeaker,
-					meeting.attendees ?? [],
-					people,
-					meeting.workspace.entities ?? [],
-				).displayName
-			notify(
-				res.matchedPerson
-					? res.updatedCount > 0
-						? t(
-								`已关联到 ${res.matchedPerson.name}（更新 ${res.updatedCount} 条发言）`,
-								`Linked to ${res.matchedPerson.name} (${res.updatedCount} turns updated)`,
-							)
-						: t(
-								`已关联当前说话人为 ${res.matchedPerson.name}`,
-								`Active speaker linked to ${res.matchedPerson.name}`,
-							)
-					: res.updatedCount > 0
-						? t(
-								`说话人已修正为 ${cleanSpeaker}（更新 ${res.updatedCount} 条发言）`,
-								`Speaker updated to ${cleanSpeaker} (${res.updatedCount} turns updated)`,
-							)
-						: t(`后续说话人已切换为 ${cleanSpeaker}`, `Active speaker switched to ${cleanSpeaker}`),
-			)
-		} catch (err) {
-			toast.danger(
-				err instanceof Error ? err.message : t('修正说话人失败', 'Failed to update speaker'),
-			)
-		}
-	}
-
-	const handleLinkPerson = async (person: PersonProfile) => {
-		if (!onLinkPerson) return
-		try {
-			await onLinkPerson(meeting.id, person.id)
-			notify(t(`已将「${person.name}」关联到本场会议`, `Linked "${person.name}" to this meeting`))
-		} catch (err) {
-			toast.danger(
-				err instanceof Error ? err.message : t('关联参会人失败', 'Failed to link attendee'),
-			)
-		}
-	}
 
 	const submitNote = async (note: string) => {
 		if (!composer.target) return
@@ -707,7 +858,7 @@ export function LiveView({
 				actions={
 					<>
 						<LiveAttendeesBar
-							attendees={meeting.attendees ?? []}
+							attendees={meetingAttendees}
 							people={people}
 							onLinkPerson={onLinkPerson ? handleLinkPerson : undefined}
 							onOpenPerson={onOpenPerson}
@@ -747,35 +898,29 @@ export function LiveView({
 
 			<LiveCaptionStage
 				meetingId={meeting.id}
+				meetingStatus={meeting.status}
+				durationSec={meeting.durationSec}
+				updatedAt={meeting.updatedAt}
 				interimTurns={interimTurns}
 				latestCommittedTurn={latestCommittedTurn}
-				turns={meeting.turns}
+				turns={turns}
 				entities={workspaceEntities}
-				attendees={meeting.attendees ?? []}
+				attendees={meetingAttendees}
 				people={people}
-				speakerOrderMap={speakerOrderMap}
+				speakerOrderMap={stageSpeakerOrderMap}
 				mode={meeting.mode}
-				liveSec={liveSec}
 				paused={paused}
 				translation={meeting.translation}
 				settings={settings}
-				liveTranslateState={
-					liveTranslateState ??
-					buildFallbackLiveTranslateState(
-						meeting.id,
-						meeting.mode,
-						settings,
-						helperPlaybackSupported,
-					)
-				}
+				liveTranslateState={effectiveLiveTranslateState}
 				liveTranslateAudio={liveTranslateAudio}
 				helperPlaybackSupported={helperPlaybackSupported}
 				stageModels={stageModels}
 				telemetry={telemetry}
-				onUpdateTranslation={(patch) => void onUpdateTranslation(meeting.id, patch)}
+				onUpdateTranslation={handleUpdateMeetingTranslation}
 				onUpdateLiveTranslate={onUpdateLiveTranslate}
 				onFlushLiveTranslate={onFlushLiveTranslate}
-				onOpenSettings={() => onOpenView('settings')}
+				onOpenSettings={handleOpenSettings}
 				onOverrideSpeaker={onOverrideSpeaker ? handleOverrideSpeaker : undefined}
 				onOpenPerson={onOpenPerson}
 			/>
@@ -844,10 +989,10 @@ export function LiveView({
 						<div className="roso-transcript-shell flex min-h-0 flex-1">
 							<MeetingTimelineRail
 								model={timelineModel}
-								speakerOrderMap={speakerOrderMap}
-								attendees={meeting.attendees ?? []}
+								speakerOrderMap={committedSpeakerOrderMap}
+								attendees={meetingAttendees}
 								people={people}
-								entities={meeting.workspace.entities ?? []}
+								entities={workspaceEntities}
 								viewportSpan={viewportSpan}
 								syncedTimeMs={syncedTimeMs}
 								followLive={followLive}
@@ -857,21 +1002,19 @@ export function LiveView({
 							<TranscriptList
 								scrollRef={transcriptScrollRef}
 								onScroll={handleTranscriptScroll}
-								turns={meeting.turns}
-								entities={meeting.workspace.entities ?? []}
-								attendees={meeting.attendees ?? []}
+								turns={turns}
+								entities={workspaceEntities}
+								attendees={meetingAttendees}
 								people={people}
-								speakerOrderMap={speakerOrderMap}
+								speakerOrderMap={committedSpeakerOrderMap}
 								recentCommittedTurnIds={recentCommittedTurnIds}
 								translate={translate}
 								focus={aiStatus.focusId ?? null}
 								glossary={glossary}
-								onMouseUp={composer.onMouseUp}
+								onMouseUp={handleComposerMouseUp}
 								onOverrideSpeaker={onOverrideSpeaker ? handleOverrideSpeaker : undefined}
 								onOpenPerson={onOpenPerson}
-								onQuickNote={(turnId, quote, el) =>
-									composer.openFor({ scope: 'transcript', targetId: turnId, quote }, el)
-								}
+								onQuickNote={handleQuickTranscriptNote}
 							/>
 						</div>
 					</LayerCard.Body>
@@ -897,25 +1040,20 @@ export function LiveView({
 							onScroll={handleWorkspaceScroll}
 							className="relative min-h-0 flex-1 overflow-y-auto p-basalt-card"
 							role="document"
-							onMouseUp={composer.onMouseUp}
+							onMouseUp={handleComposerMouseUp}
 						>
 							<WorkspaceDoc
-								nodes={meeting.workspace.timelineNodes}
+								nodes={workspaceNodes}
 								summary={meeting.workspace.executiveSummary}
-								entities={meeting.workspace.entities ?? []}
-								attendees={meeting.attendees ?? []}
+								entities={workspaceEntities}
+								attendees={meetingAttendees}
 								people={people}
 								focus={aiStatus.focusId ?? null}
 								activeNodeId={activeNodeId}
 								scene={meeting.scene}
-								onToggle={(actionId) => void onToggleAction(meeting.id, actionId)}
-								onNote={(targetId, quote, element) =>
-									composer.openFor({ scope: 'workspace', targetId, quote }, element)
-								}
-								onSelectNode={(_node: TimelineNode, startMs: number | null) => {
-									if (startMs === null) return
-									handleTimelineScrub(startMs, false)
-								}}
+								onToggle={handleToggleWorkspaceAction}
+								onNote={handleWorkspaceNote}
+								onSelectNode={handleSelectWorkspaceNode}
 								onOpenPerson={onOpenPerson}
 							/>
 						</div>
@@ -956,41 +1094,12 @@ export function LiveView({
 						{rail === 'notes' ? (
 							<NotesRail
 								annotations={meeting.annotations}
-								aiHotwords={extractAiHotwordsFromMetadata(meeting.metadata)}
+								aiHotwords={aiHotwords}
 								glossary={glossary}
-								onTry={() => {
-									const firstTurn = meeting.turns[0]
-									const targetEl =
-										document.querySelector<HTMLElement>('[data-target^="workspace:"]') ??
-										document.body
-									composer.openFor(
-										{
-											scope: firstTurn ? 'transcript' : 'workspace',
-											targetId: firstTurn ? firstTurn.id : 'summary',
-											quote: firstTurn ? firstTurn.text.slice(0, 40) : t('全局总览', 'Overview'),
-										},
-										targetEl,
-									)
-								}}
+								onTry={handleNotesTry}
 							/>
 						) : (
-							<CopilotRail
-								meetingId={meeting.id}
-								onAsk={onAskCopilot}
-								onAdd={async (text) => {
-									const lastNode =
-										meeting.workspace.timelineNodes[meeting.workspace.timelineNodes.length - 1]
-									await onSubmitAnnotation({
-										meetingId: meeting.id,
-										scope: 'workspace',
-										targetId: lastNode?.id ?? 'summary',
-										quote: t('Rosō AI 问答摘录', 'Rosō AI excerpt'),
-										note: text,
-									})
-									setRail('notes')
-									notify(t('已交给 AI 写入时间线', 'Sent to AI for timeline'))
-								}}
-							/>
+							<CopilotRail meetingId={meeting.id} onAsk={onAskCopilot} onAdd={handleCopilotAdd} />
 						)}
 					</LayerCard>
 				)}
@@ -1171,7 +1280,7 @@ function formatEntryClock(iso: string): string {
 	return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
 }
 
-function AgentStatusCapsule({
+const AgentStatusCapsule = memo(function AgentStatusCapsule({
 	chip,
 	telemetry,
 }: {
@@ -1179,14 +1288,16 @@ function AgentStatusCapsule({
 	telemetry: readonly AiTelemetryEntry[]
 }) {
 	const { locale, t } = useI18n()
+	const [open, setOpen] = useState(false)
 	const Icon = agentCapsuleIcon(chip.key)
 	const recentEntries = useMemo(
-		() => telemetry.filter((e) => e.kind === chip.telemetryKind).slice(0, 6),
-		[telemetry, chip.telemetryKind],
+		() =>
+			open ? telemetry.filter((e) => e.kind === chip.telemetryKind).slice(0, 6) : EMPTY_TELEMETRY,
+		[open, telemetry, chip.telemetryKind],
 	)
 
 	return (
-		<Popover>
+		<Popover open={open} onOpenChange={setOpen}>
 			<PopoverTrigger asChild>
 				<button
 					type="button"
@@ -1199,96 +1310,98 @@ function AgentStatusCapsule({
 					<span className="roso-agent-label">{chip.label}</span>
 				</button>
 			</PopoverTrigger>
-			<PopoverContent side="bottom" align="center" sideOffset={8} className="w-[320px] p-0">
-				<div className="space-y-basalt-space-md p-basalt-space-lg">
-					<div className="flex items-start justify-between gap-basalt-space-sm">
-						<div className="min-w-0">
-							<div className="flex items-center gap-basalt-space-md">
-								<Icon className="size-basalt-icon shrink-0 text-basalt-link" />
-								<Text size="sm" className="truncate font-semibold">
-									{chip.title}
-								</Text>
+			{open ? (
+				<PopoverContent side="bottom" align="center" sideOffset={8} className="w-[320px] p-0">
+					<div className="space-y-basalt-space-md p-basalt-space-lg">
+						<div className="flex items-start justify-between gap-basalt-space-sm">
+							<div className="min-w-0">
+								<div className="flex items-center gap-basalt-space-md">
+									<Icon className="size-basalt-icon shrink-0 text-basalt-link" />
+									<Text size="sm" className="truncate font-semibold">
+										{chip.title}
+									</Text>
+								</div>
+								{chip.detail ? (
+									<Text size="xs" tone="muted" className="mt-0.5 truncate">
+										{chip.detail}
+									</Text>
+								) : null}
 							</div>
-							{chip.detail ? (
-								<Text size="xs" tone="muted" className="mt-0.5 truncate">
-									{chip.detail}
-								</Text>
-							) : null}
+							<Badge tone={agentBadgeTone(chip.state)} dot className="shrink-0">
+								{chip.state === 'busy' ? <Spinner size="sm" /> : null}
+								{chip.statusText}
+							</Badge>
 						</div>
-						<Badge tone={agentBadgeTone(chip.state)} dot className="shrink-0">
-							{chip.state === 'busy' ? <Spinner size="sm" /> : null}
-							{chip.statusText}
-						</Badge>
-					</div>
 
-					<div className="grid grid-cols-2 gap-basalt-space-sm">
-						<div className="roso-monitor-subcard">
-							<div className="text-basalt-xs text-basalt-muted-foreground">
-								{t('底层模型', 'Model')}
+						<div className="grid grid-cols-2 gap-basalt-space-sm">
+							<div className="roso-monitor-subcard">
+								<div className="text-basalt-xs text-basalt-muted-foreground">
+									{t('底层模型', 'Model')}
+								</div>
+								<div
+									className="mt-0.5 truncate font-basalt-mono text-basalt-xs font-medium text-basalt-foreground"
+									title={chip.model}
+								>
+									{chip.model}
+								</div>
 							</div>
-							<div
-								className="mt-0.5 truncate font-basalt-mono text-basalt-xs font-medium text-basalt-foreground"
-								title={chip.model}
-							>
-								{chip.model}
+							<div className="roso-monitor-subcard">
+								<div className="text-basalt-xs text-basalt-muted-foreground">
+									{t('运行参数', 'Parameters')}
+								</div>
+								<div className="mt-0.5 truncate font-basalt-mono text-basalt-xs font-medium text-basalt-foreground">
+									{chip.meta || chip.statusText}
+								</div>
 							</div>
 						</div>
-						<div className="roso-monitor-subcard">
-							<div className="text-basalt-xs text-basalt-muted-foreground">
-								{t('运行参数', 'Parameters')}
-							</div>
-							<div className="mt-0.5 truncate font-basalt-mono text-basalt-xs font-medium text-basalt-foreground">
-								{chip.meta || chip.statusText}
-							</div>
-						</div>
-					</div>
 
-					<Separator />
+						<Separator />
 
-					<div className="space-y-1.5">
-						<Text size="xs" tone="muted" className="font-medium">
-							{t('近期执行记录', 'Recent Activity')}
-						</Text>
-						{recentEntries.length === 0 ? (
-							<div className="rounded-basalt-md border border-dashed border-basalt-border/80 px-3 py-4 text-center text-basalt-xs text-basalt-muted-foreground">
-								{t(
-									'暂无调用记录，检测到语音或周期触发后实时更新。',
-									'No activity yet. Updates live when speech or periodic sync runs.',
-								)}
-							</div>
-						) : (
-							<div className="-mx-1 max-h-48 space-y-1.5 overflow-y-auto px-1 py-0.5">
-								{recentEntries.map((entry) => {
-									const badge = telemetryStatusMeta(entry.status, chip.telemetryKind, locale)
-									return (
-										<div key={entry.id} className="roso-monitor-row">
-											<div className="flex items-center justify-between gap-2">
-												<span className="truncate text-basalt-xs font-medium text-basalt-foreground">
-													{entry.label}
-												</span>
-												<Badge tone={badge.tone} className="shrink-0">
-													{entry.status === 'running' ? <Spinner size="sm" /> : null}
-													{badge.label}
-												</Badge>
+						<div className="space-y-1.5">
+							<Text size="xs" tone="muted" className="font-medium">
+								{t('近期执行记录', 'Recent Activity')}
+							</Text>
+							{recentEntries.length === 0 ? (
+								<div className="rounded-basalt-md border border-dashed border-basalt-border/80 px-3 py-4 text-center text-basalt-xs text-basalt-muted-foreground">
+									{t(
+										'暂无调用记录，检测到语音或周期触发后实时更新。',
+										'No activity yet. Updates live when speech or periodic sync runs.',
+									)}
+								</div>
+							) : (
+								<div className="-mx-1 max-h-48 space-y-1.5 overflow-y-auto px-1 py-0.5">
+									{recentEntries.map((entry) => {
+										const badge = telemetryStatusMeta(entry.status, chip.telemetryKind, locale)
+										return (
+											<div key={entry.id} className="roso-monitor-row">
+												<div className="flex items-center justify-between gap-2">
+													<span className="truncate text-basalt-xs font-medium text-basalt-foreground">
+														{entry.label}
+													</span>
+													<Badge tone={badge.tone} className="shrink-0">
+														{entry.status === 'running' ? <Spinner size="sm" /> : null}
+														{badge.label}
+													</Badge>
+												</div>
+												<div className="mt-0.5 flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
+													<span className="min-w-0 truncate">{entry.detail || entry.model}</span>
+													<span className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
+														{typeof entry.latencyMs === 'number' ? `${entry.latencyMs}ms · ` : ''}
+														{formatEntryClock(entry.at)}
+													</span>
+												</div>
 											</div>
-											<div className="mt-0.5 flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
-												<span className="min-w-0 truncate">{entry.detail || entry.model}</span>
-												<span className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
-													{typeof entry.latencyMs === 'number' ? `${entry.latencyMs}ms · ` : ''}
-													{formatEntryClock(entry.at)}
-												</span>
-											</div>
-										</div>
-									)
-								})}
-							</div>
-						)}
+										)
+									})}
+								</div>
+							)}
+						</div>
 					</div>
-				</div>
-			</PopoverContent>
+				</PopoverContent>
+			) : null}
 		</Popover>
 	)
-}
+})
 
 function IdleWarningBanner({
 	warning,
@@ -1455,7 +1568,7 @@ function AutoEndPromptDialog({
 	)
 }
 
-function LiveAttendeesBar({
+const LiveAttendeesBar = memo(function LiveAttendeesBar({
 	attendees,
 	people,
 	onLinkPerson,
@@ -1622,7 +1735,7 @@ function LiveAttendeesBar({
 			) : null}
 		</div>
 	)
-}
+})
 
 function SpeakerOverridePill({
 	turn,
@@ -1744,8 +1857,51 @@ interface StageHoldSnapshot {
 	turns: TranscriptTurn[]
 }
 
-function LiveCaptionStage({
+const LiveElapsedClock = memo(function LiveElapsedClock({
+	status,
+	durationSec,
+	updatedAt,
+}: {
+	status: MeetingDetail['status']
+	durationSec: number
+	updatedAt: string
+}) {
+	const [liveSec, setLiveSec] = useState(durationSec)
+
+	useEffect(() => {
+		if (status !== 'live') {
+			setLiveSec(durationSec)
+			return
+		}
+		const startedAt = new Date(updatedAt).getTime()
+		const updateClock = () => {
+			const delta = Math.max(0, Math.floor((Date.now() - startedAt) / 1000))
+			setLiveSec(durationSec + delta)
+		}
+		updateClock()
+		const timer = window.setInterval(updateClock, 1000)
+		const onVisible = () => {
+			if (document.visibilityState === 'visible') updateClock()
+		}
+		document.addEventListener('visibilitychange', onVisible)
+		return () => {
+			window.clearInterval(timer)
+			document.removeEventListener('visibilitychange', onVisible)
+		}
+	}, [status, durationSec, updatedAt])
+
+	return (
+		<span className="whitespace-nowrap font-basalt-mono tabular-nums text-basalt-foreground">
+			{formatDurationClock(liveSec)}
+		</span>
+	)
+})
+
+const LiveCaptionStage = memo(function LiveCaptionStage({
 	meetingId,
+	meetingStatus,
+	durationSec,
+	updatedAt,
 	interimTurns,
 	latestCommittedTurn,
 	turns,
@@ -1754,7 +1910,6 @@ function LiveCaptionStage({
 	people,
 	speakerOrderMap,
 	mode,
-	liveSec,
 	paused,
 	translation,
 	settings,
@@ -1771,6 +1926,9 @@ function LiveCaptionStage({
 	onOpenPerson,
 }: {
 	meetingId: string
+	meetingStatus: MeetingDetail['status']
+	durationSec: number
+	updatedAt: string
 	interimTurns: TranscriptTurn[]
 	latestCommittedTurn: TranscriptTurn | null
 	turns: readonly TranscriptTurn[]
@@ -1779,7 +1937,6 @@ function LiveCaptionStage({
 	people: readonly PersonProfile[]
 	speakerOrderMap: ReadonlyMap<string, number>
 	mode: RecordingMode
-	liveSec: number
 	paused: boolean
 	translation: TranslationSettings
 	settings: PublicAppSettings | null
@@ -1886,9 +2043,11 @@ function LiveCaptionStage({
 							<span className="roso-rec-dot" aria-hidden="true" />
 							<span>{paused ? t('已暂停', 'Paused') : t('录制中', 'Recording')}</span>
 							<span className="roso-stage-rec-sep" aria-hidden="true" />
-							<span className="whitespace-nowrap font-basalt-mono tabular-nums text-basalt-foreground">
-								{formatDurationClock(liveSec)}
-							</span>
+							<LiveElapsedClock
+								status={meetingStatus}
+								durationSec={durationSec}
+								updatedAt={updatedAt}
+							/>
 						</span>
 
 						<div className="roso-agent-strip">
@@ -2093,9 +2252,9 @@ function LiveCaptionStage({
 			</Dialog>
 		</>
 	)
-}
+})
 
-function MeetingTimelineRail({
+const MeetingTimelineRail = memo(function MeetingTimelineRail({
 	model,
 	speakerOrderMap,
 	attendees,
@@ -2344,7 +2503,7 @@ function MeetingTimelineRail({
 			</button>
 		</aside>
 	)
-}
+})
 
 const TurnSpeakerChip = memo(function TurnSpeakerChip({
 	turn,
@@ -2444,6 +2603,112 @@ const TurnSpeakerChip = memo(function TurnSpeakerChip({
 	)
 })
 
+const TranscriptTurnRow = memo(function TranscriptTurnRow({
+	turn,
+	tone,
+	isFocused,
+	isJustCommitted,
+	candidates,
+	entities,
+	attendees,
+	people,
+	speakerOrderMap,
+	translate,
+	glossaryRegex,
+	glossarySet,
+	onOverrideSpeaker,
+	onOpenPerson,
+	onQuickNote,
+}: {
+	turn: TranscriptTurn
+	tone: string
+	isFocused: boolean
+	isJustCommitted: boolean
+	candidates: ReturnType<typeof collectSpeakerCandidates>
+	entities: readonly WorkspaceEntity[]
+	attendees: readonly MeetingAttendee[]
+	people: readonly PersonProfile[]
+	speakerOrderMap: ReadonlyMap<string, number>
+	translate: boolean
+	glossaryRegex: RegExp | null
+	glossarySet: ReadonlySet<string>
+	onOverrideSpeaker?: (input: SpeakerAssignSubmitInput) => Promise<void>
+	onOpenPerson?: (personId: string) => void
+	onQuickNote: (turnId: string, quote: string, el: HTMLElement) => void
+}) {
+	const { t } = useI18n()
+	const paragraphs = useMemo(() => turn.text.split(/\n{2,}/), [turn.text])
+
+	const renderHighlightedText = (text: string, keyPrefix: string) =>
+		glossaryRegex
+			? text.split(glossaryRegex).map((part, idx) =>
+					glossarySet.has(part) ? (
+						<mark key={`${keyPrefix}-${part}-${String(idx)}`} className="roso-term">
+							{part}
+						</mark>
+					) : (
+						part
+					),
+				)
+			: text
+
+	return (
+		<article
+			data-turn-id={turn.id}
+			data-turn-start-ms={String(turn.startMs)}
+			data-turn-end-ms={String(turn.endMs)}
+			className={`roso-turn ${tone} ${isFocused ? 'roso-flash' : ''} ${
+				isJustCommitted ? 'roso-just-committed' : ''
+			}`}
+			data-target={`transcript:${turn.id}`}
+		>
+			<header className="roso-turn-head">
+				<TurnSpeakerChip
+					turn={turn}
+					candidates={candidates}
+					entities={entities}
+					attendees={attendees}
+					people={people}
+					speakerOrderMap={speakerOrderMap}
+					onOverrideSpeaker={onOverrideSpeaker}
+					onOpenPerson={onOpenPerson}
+				/>
+				<ParalinguisticBadge paralinguistics={turn.paralinguistics} />
+				{turn.overlap ? (
+					<Badge tone="warning" variant="soft" className="shrink-0 whitespace-nowrap">
+						{t('重叠插话', 'Overlap')}
+					</Badge>
+				) : null}
+				<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+					{turn.at}
+				</span>
+			</header>
+			<div className="roso-reveal roso-turn-action">
+				<Button
+					variant="ghost"
+					size="icon-sm"
+					icon={<MessageSquarePlus />}
+					aria-label={t(`批注 ${turn.id}`, `Annotate ${turn.id}`)}
+					title={t('写 Note', 'Add Note')}
+					onClick={(e) => onQuickNote(turn.id, turn.text.slice(0, 60), e.currentTarget)}
+				/>
+			</div>
+			<div className="roso-turn-paragraphs">
+				{paragraphs.map((para, pIdx) => (
+					<p key={`${turn.id}-p-${String(pIdx)}`}>
+						{renderHighlightedText(para, `${turn.id}-p-${String(pIdx)}`)}
+					</p>
+				))}
+			</div>
+			{translate && turn.translation ? (
+				<Text size="sm" tone="muted" className="roso-translation whitespace-pre-wrap break-words">
+					{turn.translation}
+				</Text>
+			) : null}
+		</article>
+	)
+})
+
 const TranscriptList = memo(function TranscriptList({
 	scrollRef,
 	onScroll,
@@ -2499,19 +2764,6 @@ const TranscriptList = memo(function TranscriptList({
 		[turns, entities],
 	)
 
-	const renderHighlightedText = (text: string, keyPrefix: string) =>
-		glossaryRegex
-			? text.split(glossaryRegex).map((part, idx) =>
-					glossarySet.has(part) ? (
-						<mark key={`${keyPrefix}-${part}-${String(idx)}`} className="roso-term">
-							{part}
-						</mark>
-					) : (
-						part
-					),
-				)
-			: text
-
 	return (
 		<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
 			<div
@@ -2535,70 +2787,26 @@ const TranscriptList = memo(function TranscriptList({
 					/>
 				) : null}
 
-				{turns.map((turn) => {
-					const tone = speakerTone(turn.track, turn.speaker, speakerOrderMap)
-					const paragraphs = turn.text.split(/\n{2,}/)
-					return (
-						<article
-							key={turn.id}
-							data-turn-id={turn.id}
-							data-turn-start-ms={String(turn.startMs)}
-							data-turn-end-ms={String(turn.endMs)}
-							className={`roso-turn ${tone} ${focus === turn.id ? 'roso-flash' : ''} ${
-								recentCommittedSet.has(turn.id) ? 'roso-just-committed' : ''
-							}`}
-							data-target={`transcript:${turn.id}`}
-						>
-							<header className="roso-turn-head">
-								<TurnSpeakerChip
-									turn={turn}
-									candidates={turn.track === 'mic' ? micCandidates : remoteCandidates}
-									entities={entities}
-									attendees={attendees}
-									people={people}
-									speakerOrderMap={speakerOrderMap}
-									onOverrideSpeaker={onOverrideSpeaker}
-									onOpenPerson={onOpenPerson}
-								/>
-								<ParalinguisticBadge paralinguistics={turn.paralinguistics} />
-								{turn.overlap ? (
-									<Badge tone="warning" variant="soft" className="shrink-0 whitespace-nowrap">
-										{t('重叠插话', 'Overlap')}
-									</Badge>
-								) : null}
-								<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-									{turn.at}
-								</span>
-							</header>
-							<div className="roso-reveal roso-turn-action">
-								<Button
-									variant="ghost"
-									size="icon-sm"
-									icon={<MessageSquarePlus />}
-									aria-label={t(`批注 ${turn.id}`, `Annotate ${turn.id}`)}
-									title={t('写 Note', 'Add Note')}
-									onClick={(e) => onQuickNote(turn.id, turn.text.slice(0, 60), e.currentTarget)}
-								/>
-							</div>
-							<div className="roso-turn-paragraphs">
-								{paragraphs.map((para, pIdx) => (
-									<p key={`${turn.id}-p-${String(pIdx)}`}>
-										{renderHighlightedText(para, `${turn.id}-p-${String(pIdx)}`)}
-									</p>
-								))}
-							</div>
-							{translate && turn.translation ? (
-								<Text
-									size="sm"
-									tone="muted"
-									className="roso-translation whitespace-pre-wrap break-words"
-								>
-									{turn.translation}
-								</Text>
-							) : null}
-						</article>
-					)
-				})}
+				{turns.map((turn) => (
+					<TranscriptTurnRow
+						key={turn.id}
+						turn={turn}
+						tone={speakerTone(turn.track, turn.speaker, speakerOrderMap)}
+						isFocused={focus === turn.id}
+						isJustCommitted={recentCommittedSet.has(turn.id)}
+						candidates={turn.track === 'mic' ? micCandidates : remoteCandidates}
+						entities={entities}
+						attendees={attendees}
+						people={people}
+						speakerOrderMap={speakerOrderMap}
+						translate={translate}
+						glossaryRegex={glossaryRegex}
+						glossarySet={glossarySet}
+						onOverrideSpeaker={onOverrideSpeaker}
+						onOpenPerson={onOpenPerson}
+						onQuickNote={onQuickNote}
+					/>
+				))}
 			</div>
 		</div>
 	)
@@ -2625,7 +2833,7 @@ function annotationStatusLabel(status: UserAnnotation['status'], locale: UiLocal
 	}
 }
 
-function NotesRail({
+const NotesRail = memo(function NotesRail({
 	annotations,
 	aiHotwords,
 	glossary,
@@ -2766,9 +2974,9 @@ function NotesRail({
 			) : null}
 		</>
 	)
-}
+})
 
-function CopilotRail({
+const CopilotRail = memo(function CopilotRail({
 	meetingId,
 	onAsk,
 	onAdd,
@@ -2785,8 +2993,9 @@ function CopilotRail({
 	const quickPrompts = isEn ? QUICK_PROMPTS_EN : QUICK_PROMPTS_ZH
 
 	useEffect(() => {
+		if (messages.length === 0) return
 		ref.current?.scrollTo({ top: ref.current.scrollHeight })
-	})
+	}, [messages.length])
 
 	const ask = async (question: string) => {
 		const clean = question.trim()
@@ -2927,7 +3136,7 @@ function CopilotRail({
 			</LayerCard.Well>
 		</>
 	)
-}
+})
 
 function LiveStartLobby({
 	upcomingMeetings,
