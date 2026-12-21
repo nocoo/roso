@@ -51,7 +51,7 @@ import {
 	Users,
 	X,
 } from '@nocoo/basalt/icons'
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getSceneLabel, getSceneTemplate } from '../../shared/sceneTemplates.ts'
 import type {
 	AudioTrack,
@@ -91,18 +91,23 @@ import {
 import {
 	buildSpeakerOrderMap,
 	NoteComposer,
-	ParalinguisticBadge,
 	SeriesPicker,
 	speakerTone,
 	TagPicker,
 	useSelectionComposer,
 } from '../components/ui.tsx'
+import {
+	VirtualTranscriptList,
+	type VirtualTranscriptListHandle,
+} from '../components/VirtualTranscriptList.tsx'
 import { EntitiesSection } from '../components/WorkspaceDoc.tsx'
 import { useI18n } from '../i18n.tsx'
+import { createSpeakerDisplayLookup } from '../mvvm/speakerIndex.ts'
 import { resolveSpeakerDisplay } from '../viewmodels/peopleState.ts'
 import {
 	type AppViewTab,
 	collectSpeakerCandidates,
+	findNearestTurnIndexByMs,
 	formatDurationClock,
 	formatNotesAsMarkdown,
 	sceneAccentColor,
@@ -308,7 +313,15 @@ export function ReviewView({
 	const highlightTimerRef = useRef<number | null>(null)
 	const pendingSeekRef = useRef<{ track: AudioTrack; sec: number } | null>(null)
 	const audioRef = useRef<HTMLAudioElement>(null)
+	const reviewTranscriptRef = useRef<VirtualTranscriptListHandle>(null)
 	const composer = useSelectionComposer('notes')
+	const { openFor: openReviewComposerFor } = composer
+	const handleQuickReviewTranscriptNote = useCallback(
+		(turnId: string, quote: string, el: HTMLElement) => {
+			openReviewComposerFor({ scope: 'notes', targetId: turnId, quote }, el)
+		},
+		[openReviewComposerFor],
+	)
 
 	const runningWbRun = meeting
 		? (liveRuns.find(
@@ -364,9 +377,16 @@ export function ReviewView({
 		if (initialFocus.tab) setTab(initialFocus.tab)
 		if (initialFocus.query) setTranscriptQuery(initialFocus.query)
 		if (typeof initialFocus.seekSec === 'number' && initialFocus.seekSec >= 0) {
-			setPosition(Math.floor(initialFocus.seekSec))
+			const seekSec = initialFocus.seekSec
+			setPosition(Math.floor(seekSec))
 			if (audioRef.current) {
-				audioRef.current.currentTime = initialFocus.seekSec
+				audioRef.current.currentTime = seekSec
+			}
+			const turnIdx = findNearestTurnIndexByMs(meeting.turns, seekSec * 1000)
+			if (turnIdx >= 0) {
+				requestAnimationFrame(() => {
+					reviewTranscriptRef.current?.scrollToTurnIndex(turnIdx, 'auto')
+				})
 			}
 		}
 		onConsumeFocus?.()
@@ -386,20 +406,31 @@ export function ReviewView({
 		() => buildSpeakerOrderMap(meeting?.turns ?? []),
 		[meeting?.turns],
 	)
-	const micCandidates = useMemo(
+	const speakerLookup = useMemo(
 		() =>
-			meeting
-				? collectSpeakerCandidates(meeting.turns, meeting.workspace.entities ?? [], 'mic')
-				: [],
-		[meeting],
+			createSpeakerDisplayLookup(
+				meeting?.attendees ?? [],
+				people,
+				meeting?.workspace.entities ?? [],
+			),
+		[meeting?.attendees, people, meeting?.workspace.entities],
 	)
-	const remoteCandidates = useMemo(
-		() =>
-			meeting
-				? collectSpeakerCandidates(meeting.turns, meeting.workspace.entities ?? [], 'remote')
-				: [],
-		[meeting],
-	)
+	const filteredTurns = useMemo(() => {
+		const turns = meeting?.turns ?? []
+		const q = transcriptQuery.trim().toLowerCase()
+		if (!speakerFilter && !q) return turns
+		return turns.filter((turn) => {
+			if (speakerFilter && turn.speaker !== speakerFilter) return false
+			if (!q) return true
+			const displayName = speakerLookup.resolve(turn.speaker).displayName.toLowerCase()
+			return (
+				turn.text.toLowerCase().includes(q) ||
+				turn.speaker.toLowerCase().includes(q) ||
+				displayName.includes(q) ||
+				(turn.translation?.toLowerCase().includes(q) ?? false)
+			)
+		})
+	}, [meeting?.turns, speakerFilter, transcriptQuery, speakerLookup])
 
 	if (!meeting) {
 		return (
@@ -574,7 +605,8 @@ export function ReviewView({
 		setTab('transcript')
 		setRightRailTab('playback')
 
-		const turn = meeting.turns.find((item) => item.id === turnId)
+		const turnIdx = meeting.turns.findIndex((item) => item.id === turnId)
+		const turn = turnIdx >= 0 ? meeting.turns[turnIdx] : undefined
 		if (!turn) {
 			notify(
 				t(
@@ -594,8 +626,7 @@ export function ReviewView({
 		}, 3500)
 
 		requestAnimationFrame(() => {
-			const node = document.querySelector(`[data-target="transcript:${CSS.escape(turn.id)}"]`)
-			node?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+			reviewTranscriptRef.current?.scrollToTurnIndex(turnIdx, 'smooth')
 		})
 
 		const sec = Math.max(0, turn.startMs / 1000)
@@ -624,32 +655,7 @@ export function ReviewView({
 
 	const template = getSceneTemplate(meeting.scene, locale)
 	const showActionsSection = template.showActions || meeting.notes.actions.length > 0
-
-	const filteredTurns = meeting.turns.filter((turn) => {
-		if (speakerFilter && turn.speaker !== speakerFilter) return false
-		const q = transcriptQuery.trim().toLowerCase()
-		if (!q) return true
-		const displayName = resolveSpeakerDisplay(
-			turn.speaker,
-			meeting.attendees ?? [],
-			people,
-			meeting.workspace.entities ?? [],
-		).displayName.toLowerCase()
-		return (
-			turn.text.toLowerCase().includes(q) ||
-			turn.speaker.toLowerCase().includes(q) ||
-			displayName.includes(q) ||
-			(turn.translation?.toLowerCase().includes(q) ?? false)
-		)
-	})
-	const speakerFilterDisplay = speakerFilter
-		? resolveSpeakerDisplay(
-				speakerFilter,
-				meeting.attendees ?? [],
-				people,
-				meeting.workspace.entities ?? [],
-			)
-		: null
+	const speakerFilterDisplay = speakerFilter ? speakerLookup.resolve(speakerFilter) : null
 
 	const handleCopyMarkdown = () => {
 		const md = formatNotesAsMarkdown(meeting, locale)
@@ -1316,225 +1322,101 @@ export function ReviewView({
 					) : null}
 
 					{tab === 'transcript' ? (
-						<LayerCard.Body
-							className={`roso-split-scroll flex flex-col gap-basalt-space-sm ${meeting.turns.length === 0 ? 'items-center justify-center' : 'px-0'}`}
-							role="document"
-							onMouseUp={composer.onMouseUp}
-						>
-							{meeting.turns.length > 0 ? (
-								<div className="flex flex-wrap items-center gap-basalt-space-md px-basalt-card pb-basalt-space-sm">
-									<div className="relative min-w-44 flex-1">
-										<Input
-											size="sm"
-											aria-label={t('搜索逐字稿', 'Search transcript')}
-											placeholder={t(
-												'在逐字稿中检索关键词或说话人…',
-												'Search transcript or speaker…',
-											)}
-											value={transcriptQuery}
-											onChange={(e) => setTranscriptQuery(e.target.value)}
-										/>
-									</div>
-									{onInspectAudio && onComputeTranscribe && onPutTranscript ? (
-										<Button
-											size="sm"
-											variant="outline"
-											icon={<AudioLines />}
-											data-testid="review-open-multi-asr"
-											className="shrink-0 whitespace-nowrap"
-											onClick={() => setMultiAsrOpen(true)}
-										>
-											{t('多模型二次转录', 'Multi-ASR')}
-										</Button>
-									) : null}
-									{speakerFilter && speakerFilterDisplay ? (
-										<Badge
-											tone="info"
-											dismissLabel={t('清除说话人筛选', 'Clear speaker filter')}
-											onDismiss={() => setSpeakerFilter(null)}
-										>
-											{t('仅看：', 'Speaker: ')}
-											{speakerFilterDisplay.displayName}
-										</Badge>
-									) : null}
-									{transcriptQuery || speakerFilter ? (
-										<Text
-											size="xs"
-											tone="muted"
-											className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
-										>
-											{filteredTurns.length}/{meeting.turns.length}
-										</Text>
-									) : null}
-								</div>
-							) : null}
-
-							{meeting.turns.length === 0 ? (
-								<Empty
-									title={t('本场会议没有转录片段', 'No transcript turns recorded')}
-									size="sm"
-								/>
-							) : filteredTurns.length === 0 ? (
-								<Empty
-									icon={<Search />}
-									title={t('没有匹配的转录片段', 'No matching transcript turns')}
-									size="sm"
-									action={
-										<Button
-											size="sm"
-											variant="outline"
-											onClick={() => {
-												setTranscriptQuery('')
-												setSpeakerFilter(null)
-											}}
-										>
-											{t('清除筛选', 'Clear Filters')}
-										</Button>
-									}
-								/>
-							) : (
-								filteredTurns.map((turn) => {
-									const tone = speakerTone(turn.track, turn.speaker, speakerOrderMap)
-									const turnDisplay = resolveSpeakerDisplay(
-										turn.speaker,
-										meeting.attendees ?? [],
-										people,
-										meeting.workspace.entities ?? [],
-									)
-									const resolvedPerson = turnDisplay.person
-									const posMs = position * 1000
-									const isPlayingTurn =
-										playing &&
-										posMs >= turn.startMs &&
-										posMs <= Math.max(turn.endMs, turn.startMs + 2000)
-									const chipInner = (
-										<>
-											{resolvedPerson ? (
-												<PersonAvatar
-													name={resolvedPerson.name}
-													avatar={resolvedPerson.avatar}
-													personId={resolvedPerson.personId}
-													email={resolvedPerson.email}
-													color={resolvedPerson.color}
-													size="xs"
-												/>
-											) : null}
-											<span className="roso-speaker-name">{turnDisplay.displayName}</span>
-										</>
-									)
-									const speakerBadge = onOverrideSpeaker ? (
-										<SpeakerAssignPopover
-											mode="review-turn"
-											track={turn.track}
-											currentSpeaker={turn.speaker}
-											turnId={turn.id}
-											candidates={turn.track === 'mic' ? micCandidates : remoteCandidates}
-											attendees={meeting.attendees ?? []}
-											people={people}
-											entities={meeting.workspace.entities ?? []}
-											speakerOrderMap={speakerOrderMap}
-											resolvedPerson={resolvedPerson}
-											side="bottom"
-											hoverSide="top"
-											onSubmit={handleOverrideSpeaker}
-											onOpenPerson={onOpenPerson}
-											trigger={
-												<button
-													type="button"
-													data-testid="transcript-speaker-chip"
-													title={t(
-														`${turnDisplay.displayName} · 点击搜索人物目录或修正说话人`,
-														`${turnDisplay.displayName} · Click to search directory or rename speaker`,
+						<LayerCard.Body className="flex min-h-0 flex-1 flex-col p-0">
+							<VirtualTranscriptList
+								ref={reviewTranscriptRef}
+								variant="review"
+								turns={filteredTurns}
+								allTurnsForCandidates={meeting.turns}
+								entities={meeting.workspace.entities ?? []}
+								attendees={meeting.attendees ?? []}
+								people={people}
+								speakerOrderMap={speakerOrderMap}
+								showTranslation={true}
+								highlightedTurnId={highlightedTurnId}
+								playingPositionMs={playing ? position * 1000 : null}
+								scrollClassName="roso-split-scroll pt-basalt-card"
+								headerSlot={
+									meeting.turns.length > 0 ? (
+										<div className="flex flex-wrap items-center gap-basalt-space-md px-basalt-card pb-basalt-space-sm">
+											<div className="relative min-w-44 flex-1">
+												<Input
+													size="sm"
+													aria-label={t('搜索逐字稿', 'Search transcript')}
+													placeholder={t(
+														'在逐字稿中检索关键词或说话人…',
+														'Search transcript or speaker…',
 													)}
-													className={`roso-speaker cursor-pointer transition-opacity hover:opacity-90 ${
-														resolvedPerson ? 'roso-speaker-with-avatar' : ''
-													}`}
-												>
-													{chipInner}
-												</button>
-											}
-										/>
-									) : resolvedPerson ? (
-										<PersonHoverCard person={resolvedPerson} onOpenPerson={onOpenPerson} side="top">
-											<span
-												className="roso-speaker roso-speaker-with-avatar"
-												title={turnDisplay.displayName}
-												data-testid="transcript-speaker-chip"
-											>
-												{chipInner}
-											</span>
-										</PersonHoverCard>
-									) : (
-										<span
-											className="roso-speaker"
-											title={turnDisplay.displayName}
-											data-testid="transcript-speaker-chip"
-										>
-											{chipInner}
-										</span>
-									)
-									return (
-										<article
-											key={turn.id}
-											className={`roso-turn ${tone} ${isPlayingTurn ? 'is-playing' : ''} ${highlightedTurnId === turn.id ? 'ring-2 ring-basalt-link bg-basalt-link/5' : ''}`}
-											data-target={`transcript:${turn.id}`}
-											data-highlighted={highlightedTurnId === turn.id ? 'true' : undefined}
-										>
-											<header className="roso-turn-head">
-												{speakerBadge}
-												<ParalinguisticBadge paralinguistics={turn.paralinguistics} />
-												{turn.overlap ? (
-													<Badge
-														tone="warning"
-														variant="soft"
-														className="shrink-0 whitespace-nowrap"
-													>
-														{t('重叠插话', 'Overlap')}
-													</Badge>
-												) : null}
-												<div className="ml-auto flex shrink-0 items-center gap-0.5">
-													<Button
-														size="sm"
-														variant="ghost"
-														className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
-														onClick={() => seekTo(turn.startMs / 1000)}
-													>
-														{turn.at}
-													</Button>
-													<Button
-														size="icon-sm"
-														variant="ghost"
-														className="roso-reveal shrink-0"
-														icon={<MessageSquarePlus />}
-														aria-label={t(`批注 ${turn.id}`, `Annotate ${turn.id}`)}
-														title={t('写 Note', 'Add Note')}
-														onClick={(e) =>
-															composer.openFor(
-																{
-																	scope: 'notes',
-																	targetId: turn.id,
-																	quote: turn.text.slice(0, 60),
-																},
-																e.currentTarget,
-															)
-														}
-													/>
-												</div>
-											</header>
-											<div className="roso-turn-paragraphs">
-												{turn.text.split(/\n{2,}/).map((para, pIdx) => (
-													<p key={`${turn.id}-p-${String(pIdx)}`}>{para}</p>
-												))}
+													value={transcriptQuery}
+													onChange={(e) => setTranscriptQuery(e.target.value)}
+												/>
 											</div>
-											{turn.translation ? (
-												<Text size="sm" tone="muted" className="roso-translation">
-													{turn.translation}
+											{onInspectAudio && onComputeTranscribe && onPutTranscript ? (
+												<Button
+													size="sm"
+													variant="outline"
+													icon={<AudioLines />}
+													data-testid="review-open-multi-asr"
+													className="shrink-0 whitespace-nowrap"
+													onClick={() => setMultiAsrOpen(true)}
+												>
+													{t('多模型二次转录', 'Multi-ASR')}
+												</Button>
+											) : null}
+											{speakerFilter && speakerFilterDisplay ? (
+												<Badge
+													tone="info"
+													dismissLabel={t('清除说话人筛选', 'Clear speaker filter')}
+													onDismiss={() => setSpeakerFilter(null)}
+												>
+													{t('仅看：', 'Speaker: ')}
+													{speakerFilterDisplay.displayName}
+												</Badge>
+											) : null}
+											{transcriptQuery || speakerFilter ? (
+												<Text
+													size="xs"
+													tone="muted"
+													className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
+												>
+													{filteredTurns.length}/{meeting.turns.length}
 												</Text>
 											) : null}
-										</article>
+										</div>
+									) : null
+								}
+								emptySlot={
+									meeting.turns.length === 0 ? (
+										<Empty
+											title={t('本场会议没有转录片段', 'No transcript turns recorded')}
+											size="sm"
+										/>
+									) : (
+										<Empty
+											icon={<Search />}
+											title={t('没有匹配的转录片段', 'No matching transcript turns')}
+											size="sm"
+											action={
+												<Button
+													size="sm"
+													variant="outline"
+													onClick={() => {
+														setTranscriptQuery('')
+														setSpeakerFilter(null)
+													}}
+												>
+													{t('清除筛选', 'Clear Filters')}
+												</Button>
+											}
+										/>
 									)
-								})
-							)}
+								}
+								onMouseUp={composer.onMouseUp}
+								onOverrideSpeaker={onOverrideSpeaker ? handleOverrideSpeaker : undefined}
+								onOpenPerson={onOpenPerson}
+								onQuickNote={handleQuickReviewTranscriptNote}
+								onSeekSec={seekTo}
+							/>
 						</LayerCard.Body>
 					) : null}
 

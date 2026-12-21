@@ -74,7 +74,7 @@ export const PersonAvatar = memo(function PersonAvatar({
 	)
 })
 
-function PersonHoverCardBody({
+export function PersonHoverCardBody({
 	person,
 	directoryById,
 	onOpenPerson,

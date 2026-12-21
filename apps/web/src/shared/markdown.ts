@@ -69,6 +69,14 @@ export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineTok
 		}
 	}
 
+	let noBacktick = false
+	let noRightBracket = false
+	let noTripleStar = false
+	let noDoubleStar = false
+	let noDoubleUnder = false
+	let noTilde = false
+	let noSingleStar = false
+
 	let i = 0
 	while (i < input.length) {
 		const ch = input[i] ?? ''
@@ -81,9 +89,11 @@ export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineTok
 		}
 
 		// Inline code: `code`
-		if (ch === '`') {
+		if (ch === '`' && !noBacktick) {
 			const closeIdx = input.indexOf('`', i + 1)
-			if (closeIdx > i + 1) {
+			if (closeIdx < 0) {
+				noBacktick = true
+			} else if (closeIdx > i + 1) {
 				flushText()
 				tokens.push({ type: 'code', code: input.slice(i + 1, closeIdx) })
 				i = closeIdx + 1
@@ -92,9 +102,11 @@ export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineTok
 		}
 
 		// Link: [label](href)
-		if (ch === '[') {
+		if (ch === '[' && !noRightBracket) {
 			const closeBracket = input.indexOf(']', i + 1)
-			if (closeBracket > i + 1 && input[closeBracket + 1] === '(') {
+			if (closeBracket < 0) {
+				noRightBracket = true
+			} else if (closeBracket > i + 1 && input[closeBracket + 1] === '(') {
 				const closeParen = input.indexOf(')', closeBracket + 2)
 				if (closeParen > closeBracket + 2) {
 					const label = input.slice(i + 1, closeBracket)
@@ -114,9 +126,11 @@ export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineTok
 		}
 
 		// Bold + italic: ***text***
-		if (input.startsWith('***', i)) {
+		if (!noTripleStar && input.startsWith('***', i)) {
 			const closeIdx = input.indexOf('***', i + 3)
-			if (closeIdx > i + 3) {
+			if (closeIdx < 0) {
+				noTripleStar = true
+			} else if (closeIdx > i + 3) {
 				flushText()
 				tokens.push({
 					type: 'strong',
@@ -130,10 +144,16 @@ export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineTok
 		}
 
 		// Bold: **text** or __text__
-		if (input.startsWith('**', i) || input.startsWith('__', i)) {
+		if (
+			(!noDoubleStar && input.startsWith('**', i)) ||
+			(!noDoubleUnder && input.startsWith('__', i))
+		) {
 			const marker = input.slice(i, i + 2)
 			const closeIdx = input.indexOf(marker, i + 2)
-			if (closeIdx > i + 2) {
+			if (closeIdx < 0) {
+				if (marker === '**') noDoubleStar = true
+				else noDoubleUnder = true
+			} else if (closeIdx > i + 2) {
 				flushText()
 				tokens.push({
 					type: 'strong',
@@ -145,9 +165,11 @@ export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineTok
 		}
 
 		// Strikethrough: ~~text~~
-		if (input.startsWith('~~', i)) {
+		if (!noTilde && input.startsWith('~~', i)) {
 			const closeIdx = input.indexOf('~~', i + 2)
-			if (closeIdx > i + 2) {
+			if (closeIdx < 0) {
+				noTilde = true
+			} else if (closeIdx > i + 2) {
 				flushText()
 				tokens.push({
 					type: 'del',
@@ -159,9 +181,11 @@ export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineTok
 		}
 
 		// Italic: *text* (avoid matching mid-word underscores)
-		if (ch === '*' && input[i + 1] !== ' ' && input[i + 1] !== '*') {
+		if (!noSingleStar && ch === '*' && input[i + 1] !== ' ' && input[i + 1] !== '*') {
 			const closeIdx = input.indexOf('*', i + 1)
-			if (closeIdx > i + 1 && input[closeIdx - 1] !== ' ') {
+			if (closeIdx < 0) {
+				noSingleStar = true
+			} else if (closeIdx > i + 1 && input[closeIdx - 1] !== ' ') {
 				flushText()
 				tokens.push({
 					type: 'em',

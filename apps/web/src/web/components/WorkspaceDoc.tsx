@@ -8,7 +8,7 @@ import {
 	Tag,
 	User,
 } from '@nocoo/basalt/icons'
-import { memo } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { getSceneTemplate } from '../../shared/sceneTemplates.ts'
 import type {
 	ExecutiveSummary,
@@ -156,6 +156,8 @@ function entityQuote(entity: WorkspaceEntity): string {
 	return parts.join(' ')
 }
 
+const DEFAULT_VISIBLE_ENTITIES = 16
+
 export const EntitiesSection = memo(function EntitiesSection({
 	entities,
 	attendees = EMPTY_ATTENDEES,
@@ -174,7 +176,20 @@ export const EntitiesSection = memo(function EntitiesSection({
 	onOpenPerson?: (personId: string) => void
 }) {
 	const { t } = useI18n()
+	const [expanded, setExpanded] = useState(false)
 	const resolvedTitle = title ?? t('人物与名称', 'People & Terms')
+	const visibleEntities = useMemo(() => {
+		if (expanded || entities.length <= DEFAULT_VISIBLE_ENTITIES) return entities
+		const head = entities.slice(0, DEFAULT_VISIBLE_ENTITIES)
+		if (focus && !head.some((e) => e.id === focus)) {
+			const focusedEntity = entities.find((e) => e.id === focus)
+			if (focusedEntity) {
+				return [...head.slice(0, DEFAULT_VISIBLE_ENTITIES - 1), focusedEntity]
+			}
+		}
+		return head
+	}, [entities, expanded, focus])
+	const hiddenCount = Math.max(0, entities.length - visibleEntities.length)
 	return (
 		<LayerCard
 			className={focus === 'entities' ? 'roso-flash' : undefined}
@@ -205,102 +220,116 @@ export const EntitiesSection = memo(function EntitiesSection({
 						)}
 					</Text>
 				) : (
-					<div className="roso-entity-grid">
-						{entities.map((entity) => {
-							const resolvedPerson = resolvePersonForEntity(entity, attendees, people)
-							const displayName = resolvedPerson?.name ?? entity.name
-							const visibleAliases = resolvedPerson
-								? entity.aliases.filter(
-										(a) =>
-											!isGenericSpeakerSlot(a) &&
-											a.trim().toLowerCase() !== displayName.trim().toLowerCase(),
-									)
-								: entity.aliases
-							const aliasText =
-								visibleAliases.length > 0
-									? `≈ ${visibleAliases[0]}${visibleAliases.length > 1 ? ` +${visibleAliases.length - 1}` : ''}`
-									: ''
-							const secondary = [entity.relation, aliasText].filter(Boolean).join(' · ')
-							const showSpeakerBadge =
-								Boolean(entity.speakerLabel) &&
-								!resolvedPerson &&
-								entity.speakerLabel?.trim().toLowerCase() !== entity.name.trim().toLowerCase()
-							const buttonEl = (
-								<button
-									key={entity.id}
-									type="button"
-									className={`entity-chip roso-entity-item basalt-focus ${
-										focus === entity.id ? 'roso-flash' : ''
-									}`}
-									data-target={`workspace:${entity.id}`}
-									data-entity-kind={entity.kind}
-									title={
-										visibleAliases.length > 0
-											? t(
-													`点击批注改名或关联 · 别名：${visibleAliases.join('、')}`,
-													`Click to annotate or link · Also: ${visibleAliases.join(', ')}`,
-												)
-											: t('点击批注改名或关联', 'Click to annotate or link')
-									}
-									onClick={(event) => onNote(entity.id, entityQuote(entity), event.currentTarget)}
-								>
-									<div
-										className={`flex min-w-0 gap-basalt-space-md ${
-											secondary ? 'items-start' : 'items-center'
+					<div className="space-y-basalt-space-sm">
+						<div className="roso-entity-grid">
+							{visibleEntities.map((entity) => {
+								const resolvedPerson = resolvePersonForEntity(entity, attendees, people)
+								const displayName = resolvedPerson?.name ?? entity.name
+								const visibleAliases = resolvedPerson
+									? entity.aliases.filter(
+											(a) =>
+												!isGenericSpeakerSlot(a) &&
+												a.trim().toLowerCase() !== displayName.trim().toLowerCase(),
+										)
+									: entity.aliases
+								const aliasText =
+									visibleAliases.length > 0
+										? `≈ ${visibleAliases[0]}${visibleAliases.length > 1 ? ` +${visibleAliases.length - 1}` : ''}`
+										: ''
+								const secondary = [entity.relation, aliasText].filter(Boolean).join(' · ')
+								const showSpeakerBadge =
+									Boolean(entity.speakerLabel) &&
+									!resolvedPerson &&
+									entity.speakerLabel?.trim().toLowerCase() !== entity.name.trim().toLowerCase()
+								const buttonEl = (
+									<button
+										key={entity.id}
+										type="button"
+										className={`entity-chip roso-entity-item basalt-focus ${
+											focus === entity.id ? 'roso-flash' : ''
 										}`}
+										data-target={`workspace:${entity.id}`}
+										data-entity-kind={entity.kind}
+										title={
+											visibleAliases.length > 0
+												? t(
+														`点击批注改名或关联 · 别名：${visibleAliases.join('、')}`,
+														`Click to annotate or link · Also: ${visibleAliases.join(', ')}`,
+													)
+												: t('点击批注改名或关联', 'Click to annotate or link')
+										}
+										onClick={(event) => onNote(entity.id, entityQuote(entity), event.currentTarget)}
 									>
-										{resolvedPerson ? (
-											<PersonAvatar
-												name={resolvedPerson.name}
-												avatar={resolvedPerson.avatar}
-												personId={resolvedPerson.personId}
-												email={resolvedPerson.email}
-												color={resolvedPerson.color}
-												size="sm"
-												className={secondary ? 'mt-0.5' : ''}
-											/>
-										) : (
-											<span
-												className={`shrink-0 text-basalt-muted-foreground [&>svg]:size-basalt-icon ${
-													secondary ? 'mt-0.5' : ''
-												}`}
-											>
-												<EntityKindIcon kind={entity.kind} />
-											</span>
-										)}
-										<div className="min-w-0 flex-1">
-											<div className="flex min-w-0 items-center gap-basalt-space-sm">
-												<span className="min-w-0 flex-1 truncate text-basalt-sm font-medium text-basalt-foreground">
-													{displayName}
+										<div
+											className={`flex min-w-0 gap-basalt-space-md ${
+												secondary ? 'items-start' : 'items-center'
+											}`}
+										>
+											{resolvedPerson ? (
+												<PersonAvatar
+													name={resolvedPerson.name}
+													avatar={resolvedPerson.avatar}
+													personId={resolvedPerson.personId}
+													email={resolvedPerson.email}
+													color={resolvedPerson.color}
+													size="sm"
+													className={secondary ? 'mt-0.5' : ''}
+												/>
+											) : (
+												<span
+													className={`shrink-0 text-basalt-muted-foreground [&>svg]:size-basalt-icon ${
+														secondary ? 'mt-0.5' : ''
+													}`}
+												>
+													<EntityKindIcon kind={entity.kind} />
 												</span>
-												{showSpeakerBadge ? (
-													<Badge tone="info" className="shrink-0 whitespace-nowrap">
-														{entity.speakerLabel}
-													</Badge>
+											)}
+											<div className="min-w-0 flex-1">
+												<div className="flex min-w-0 items-center gap-basalt-space-sm">
+													<span className="min-w-0 flex-1 truncate text-basalt-sm font-medium text-basalt-foreground">
+														{displayName}
+													</span>
+													{showSpeakerBadge ? (
+														<Badge tone="info" className="shrink-0 whitespace-nowrap">
+															{entity.speakerLabel}
+														</Badge>
+													) : null}
+												</div>
+												{secondary ? (
+													<div className="mt-0.5 truncate text-basalt-xs text-basalt-muted-foreground">
+														{secondary}
+													</div>
 												) : null}
 											</div>
-											{secondary ? (
-												<div className="mt-0.5 truncate text-basalt-xs text-basalt-muted-foreground">
-													{secondary}
-												</div>
-											) : null}
 										</div>
-									</div>
-								</button>
-							)
-							return resolvedPerson ? (
-								<PersonHoverCard
-									key={entity.id}
-									person={resolvedPerson}
-									onOpenPerson={onOpenPerson}
-									side="top"
-								>
-									{buttonEl}
-								</PersonHoverCard>
-							) : (
-								buttonEl
-							)
-						})}
+									</button>
+								)
+								return resolvedPerson ? (
+									<PersonHoverCard
+										key={entity.id}
+										person={resolvedPerson}
+										onOpenPerson={onOpenPerson}
+										side="top"
+									>
+										{buttonEl}
+									</PersonHoverCard>
+								) : (
+									buttonEl
+								)
+							})}
+						</div>
+						{entities.length > DEFAULT_VISIBLE_ENTITIES ? (
+							<Button
+								variant="ghost"
+								size="sm"
+								data-testid="entities-expand-toggle"
+								onClick={() => setExpanded((prev) => !prev)}
+							>
+								{expanded
+									? t('收起名称列表', 'Collapse list')
+									: t(`展开其余 ${hiddenCount} 项`, `Show ${hiddenCount} more`)}
+							</Button>
+						) : null}
 					</div>
 				)}
 			</LayerCard.Body>

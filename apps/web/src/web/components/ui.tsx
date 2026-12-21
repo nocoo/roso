@@ -268,6 +268,7 @@ export const ParalinguisticBadge = memo(function ParalinguisticBadge({
 	paralinguistics?: TurnParalinguistics
 }) {
 	const { locale, t } = useI18n()
+	const [tooltipActive, setTooltipActive] = useState(false)
 	if (!paralinguistics) return null
 	const { baseLabel, label, tone } = formatParalinguisticBadge(paralinguistics, locale)
 	const confPct = Math.round(paralinguistics.emotionConfidence * 100)
@@ -286,20 +287,31 @@ export const ParalinguisticBadge = memo(function ParalinguisticBadge({
 		.filter(Boolean)
 		.join(' · ')
 
+	const badgeEl = (
+		<span
+			className="inline-flex shrink-0"
+			title={tooltipActive ? undefined : tip}
+			onPointerEnter={() => setTooltipActive(true)}
+			onFocus={() => setTooltipActive(true)}
+		>
+			<Badge
+				tone={tone}
+				variant="soft"
+				className="shrink-0 whitespace-nowrap"
+				data-testid="turn-emotion-badge"
+			>
+				{label}
+			</Badge>
+		</span>
+	)
+
+	if (!tooltipActive) {
+		return badgeEl
+	}
+
 	return (
-		<Tooltip>
-			<TooltipTrigger asChild>
-				<span className="inline-flex shrink-0">
-					<Badge
-						tone={tone}
-						variant="soft"
-						className="shrink-0 whitespace-nowrap"
-						data-testid="turn-emotion-badge"
-					>
-						{label}
-					</Badge>
-				</span>
-			</TooltipTrigger>
+		<Tooltip defaultOpen onOpenChange={(open) => !open && setTooltipActive(false)}>
+			<TooltipTrigger asChild>{badgeEl}</TooltipTrigger>
 			<TooltipContent>{tip}</TooltipContent>
 		</Tooltip>
 	)

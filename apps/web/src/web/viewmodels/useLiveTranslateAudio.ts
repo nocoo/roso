@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 const PLAYER_WORKLET_CODE = `
 const MIN_TARGET_MS = 380;
@@ -40,6 +40,7 @@ class RosoPcmStreamPlayerProcessor extends AudioWorkletProcessor {
     this.underruns = 0;
 
     this.reportTick = 0;
+    this.wasPlaying = false;
     this.sumSq = 0;
     this.sumN = 0;
 
@@ -184,20 +185,23 @@ class RosoPcmStreamPlayerProcessor extends AudioWorkletProcessor {
 
     for (let ch = 1; ch < channels.length; ch++) channels[ch].set(out);
 
-    if (++this.reportTick >= 16) {
+    if (++this.reportTick >= 96) {
       this.reportTick = 0;
       const rms = Math.sqrt(this.sumSq / Math.max(1, this.sumN));
       this.sumSq = 0;
       this.sumN = 0;
-      this.port.postMessage({
-        type: 'status',
-        bufferedMs: Math.round((this.available / this.streamRate) * 1000),
-        targetMs: Math.round(this.targetMs),
-        speed: this.speed,
-        playing: this.playing,
-        rmsDb: rms > 1e-5 ? Math.max(-90, 20 * Math.log10(rms)) : -90,
-        underruns: this.underruns,
-      });
+      if (this.playing || this.available > 0 || this.wasPlaying) {
+        this.wasPlaying = this.playing;
+        this.port.postMessage({
+          type: 'status',
+          bufferedMs: Math.round((this.available / this.streamRate) * 1000),
+          targetMs: Math.round(this.targetMs),
+          speed: this.speed,
+          playing: this.playing,
+          rmsDb: rms > 1e-5 ? Math.max(-90, 20 * Math.log10(rms)) : -90,
+          underruns: this.underruns,
+        });
+      }
     }
     return true;
   }
@@ -222,6 +226,14 @@ type AudioContextWithSinkId = AudioContext & {
 	setSinkId?: (sinkId: string) => Promise<void>
 }
 
+const INITIAL_METRICS: LiveTranslateAudioMetrics = {
+	bufferedMs: 0,
+	targetMs: 480,
+	playing: false,
+	rmsDb: -90,
+	underruns: 0,
+}
+
 export function useLiveTranslateAudio(options: {
 	meetingId: string | null
 	enabled: boolean
@@ -229,9 +241,12 @@ export function useLiveTranslateAudio(options: {
 	volume: number
 	muted: boolean
 	flushSeq: number
+	offline?: boolean
 }) {
-	const { meetingId, enabled, activeOutputRoute, volume, muted, flushSeq } = options
-	const shouldPlayInBrowser = Boolean(meetingId && enabled && activeOutputRoute === 'browser')
+	const { meetingId, enabled, activeOutputRoute, volume, muted, flushSeq, offline } = options
+	const shouldPlayInBrowser = Boolean(
+		!offline && meetingId && enabled && activeOutputRoute === 'browser',
+	)
 
 	const ctxRef = useRef<AudioContextWithSinkId | null>(null)
 	const gainRef = useRef<GainNode | null>(null)
@@ -241,18 +256,69 @@ export function useLiveTranslateAudio(options: {
 	const sinkIdRef = useRef<string>('')
 	const volumeRef = useRef(volume)
 	const mutedRef = useRef(muted)
+	const metricsRef = useRef<LiveTranslateAudioMetrics>(INITIAL_METRICS)
+	const metricsListenersRef = useRef<Set<() => void>>(new Set())
 
 	const [audioSuspended, setAudioSuspended] = useState(false)
 	const [supportsSinkId, setSupportsSinkId] = useState(false)
 	const [outputDevices, setOutputDevices] = useState<BrowserAudioOutputDevice[]>([])
 	const [selectedDeviceId, setSelectedDeviceId] = useState('')
-	const [metrics, setMetrics] = useState<LiveTranslateAudioMetrics>({
-		bufferedMs: 0,
-		targetMs: 480,
-		playing: false,
-		rmsDb: -90,
-		underruns: 0,
-	})
+
+	const publishMetrics = useCallback((next: LiveTranslateAudioMetrics) => {
+		const prev = metricsRef.current
+		if (
+			prev.playing === next.playing &&
+			prev.bufferedMs === next.bufferedMs &&
+			prev.targetMs === next.targetMs &&
+			prev.underruns === next.underruns &&
+			Math.abs(prev.rmsDb - next.rmsDb) < 0.5
+		) {
+			return
+		}
+		metricsRef.current = next
+		for (const listener of metricsListenersRef.current) {
+			listener()
+		}
+	}, [])
+
+	const subscribeMetrics = useCallback((listener: () => void) => {
+		metricsListenersRef.current.add(listener)
+		return () => {
+			metricsListenersRef.current.delete(listener)
+		}
+	}, [])
+
+	const getMetrics = useCallback(() => metricsRef.current, [])
+
+	const teardownAudioGraph = useCallback(() => {
+		initPromiseRef.current = null
+		const worklet = workletRef.current
+		workletRef.current = null
+		if (worklet) {
+			worklet.port.onmessage = null
+			try {
+				worklet.disconnect()
+			} catch {
+				// Ignore already disconnected node
+			}
+		}
+		const gain = gainRef.current
+		gainRef.current = null
+		if (gain) {
+			try {
+				gain.disconnect()
+			} catch {
+				// Ignore already disconnected node
+			}
+		}
+		const ctx = ctxRef.current
+		ctxRef.current = null
+		if (ctx) {
+			ctx.onstatechange = null
+			void ctx.close().catch(() => {})
+		}
+		publishMetrics(INITIAL_METRICS)
+	}, [publishMetrics])
 
 	volumeRef.current = volume
 	mutedRef.current = muted
@@ -302,7 +368,7 @@ export function useLiveTranslateAudio(options: {
 						underruns?: number
 					}
 					if (msg?.type === 'status') {
-						setMetrics({
+						publishMetrics({
 							bufferedMs: msg.bufferedMs ?? 0,
 							targetMs: msg.targetMs ?? 480,
 							playing: Boolean(msg.playing),
@@ -323,7 +389,7 @@ export function useLiveTranslateAudio(options: {
 				}
 				setAudioSuspended(ctx.state === 'suspended')
 			})().catch(() => {
-				initPromiseRef.current = null
+				teardownAudioGraph()
 			})
 		}
 		await initPromiseRef.current
@@ -332,7 +398,7 @@ export function useLiveTranslateAudio(options: {
 			await ctx.resume().catch(() => {})
 			setAudioSuspended(ctx.state === 'suspended')
 		}
-	}, [])
+	}, [publishMetrics, teardownAudioGraph])
 
 	const unlockAudio = useCallback(async () => {
 		await ensureAudioGraph()
@@ -345,8 +411,13 @@ export function useLiveTranslateAudio(options: {
 
 	const flush = useCallback(() => {
 		workletRef.current?.port.postMessage({ type: 'flush' })
-		setMetrics((prev) => ({ ...prev, bufferedMs: 0, playing: false, rmsDb: -90 }))
-	}, [])
+		publishMetrics({
+			...metricsRef.current,
+			bufferedMs: 0,
+			playing: false,
+			rmsDb: -90,
+		})
+	}, [publishMetrics])
 
 	const refreshOutputDevices = useCallback(async () => {
 		if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return
@@ -387,7 +458,7 @@ export function useLiveTranslateAudio(options: {
 		if (!shouldPlayInBrowser || !meetingId) {
 			wsRef.current?.close()
 			wsRef.current = null
-			flush()
+			teardownAudioGraph()
 			setAudioSuspended(false)
 			return
 		}
@@ -466,31 +537,45 @@ export function useLiveTranslateAudio(options: {
 			if (retryTimer) window.clearTimeout(retryTimer)
 			wsRef.current?.close()
 			wsRef.current = null
-			flush()
+			teardownAudioGraph()
 		}
-	}, [shouldPlayInBrowser, meetingId, ensureAudioGraph, refreshOutputDevices, flush])
+	}, [shouldPlayInBrowser, meetingId, ensureAudioGraph, refreshOutputDevices, teardownAudioGraph])
 
 	useEffect(() => {
 		return () => {
 			wsRef.current?.close()
 			wsRef.current = null
-			void ctxRef.current?.close().catch(() => {})
-			ctxRef.current = null
-			workletRef.current = null
-			gainRef.current = null
-			initPromiseRef.current = null
+			teardownAudioGraph()
 		}
-	}, [])
+	}, [teardownAudioGraph])
 
-	return {
-		audioSuspended,
-		supportsSinkId,
-		outputDevices,
-		selectedDeviceId,
-		metrics,
-		unlockAudio,
-		flush,
-		refreshOutputDevices,
-		setOutputDevice,
-	}
+	return useMemo(
+		() => ({
+			audioSuspended,
+			supportsSinkId,
+			outputDevices,
+			selectedDeviceId,
+			get metrics() {
+				return metricsRef.current
+			},
+			getMetrics,
+			subscribeMetrics,
+			unlockAudio,
+			flush,
+			refreshOutputDevices,
+			setOutputDevice,
+		}),
+		[
+			audioSuspended,
+			supportsSinkId,
+			outputDevices,
+			selectedDeviceId,
+			getMetrics,
+			subscribeMetrics,
+			unlockAudio,
+			flush,
+			refreshOutputDevices,
+			setOutputDevice,
+		],
+	)
 }

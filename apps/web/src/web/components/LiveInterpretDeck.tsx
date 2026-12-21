@@ -28,7 +28,7 @@ import {
 	Volume2,
 	VolumeX,
 } from '@nocoo/basalt/icons'
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import {
 	getLiveTranslateLanguage,
 	LIVE_TRANSLATE_LANGUAGES,
@@ -56,11 +56,35 @@ export interface LiveInterpretAudioHandle {
 	supportsSinkId: boolean
 	outputDevices: BrowserAudioOutputDevice[]
 	selectedDeviceId: string
-	metrics: LiveTranslateAudioMetrics
+	readonly metrics: LiveTranslateAudioMetrics
+	getMetrics: () => LiveTranslateAudioMetrics
+	subscribeMetrics: (listener: () => void) => () => void
 	unlockAudio: () => Promise<void>
 	flush: () => void
 	refreshOutputDevices: () => Promise<void>
 	setOutputDevice: (deviceId: string) => Promise<void>
+}
+
+const IDLE_AUDIO_METRICS: LiveTranslateAudioMetrics = {
+	bufferedMs: 0,
+	targetMs: 480,
+	playing: false,
+	rmsDb: -90,
+	underruns: 0,
+}
+
+const NOOP_SUBSCRIBE = () => () => {}
+const GET_IDLE_METRICS = () => IDLE_AUDIO_METRICS
+
+function useScopedAudioMetrics(
+	audio: LiveInterpretAudioHandle,
+	active: boolean,
+): LiveTranslateAudioMetrics {
+	return useSyncExternalStore(
+		active ? audio.subscribeMetrics : NOOP_SUBSCRIBE,
+		active ? audio.getMetrics : GET_IDLE_METRICS,
+		GET_IDLE_METRICS,
+	)
 }
 
 export function buildFallbackLiveTranslateState(
@@ -138,6 +162,10 @@ export function LiveInterpretControls({
 		setVolumeDraft(Math.round(state.volume * 100))
 	}, [state.volume])
 
+	const liveMetrics = useScopedAudioMetrics(
+		audio,
+		state.enabled && state.activeOutputRoute === 'browser',
+	)
 	const lang = getLiveTranslateLanguage(state.targetLanguage)
 	const isMockStt = settings?.stt.provider === 'mock'
 	const hasGeminiKey = Boolean(isMockStt || settings?.liveTranslate.hasApiKey)
@@ -147,7 +175,7 @@ export function LiveInterpretControls({
 		state.enabled &&
 		!paused &&
 		!state.muted &&
-		(state.speaking || (state.activeOutputRoute === 'browser' && audio.metrics.playing))
+		(state.speaking || (state.activeOutputRoute === 'browser' && liveMetrics.playing))
 
 	const applyPatch = async (patch: UpdateMeetingLiveTranslateInput) => {
 		setBusy(true)
@@ -553,8 +581,8 @@ export function LiveInterpretControls({
 									{state.activeOutputRoute === 'browser' ? (
 										<span>
 											{t(
-												`缓冲 ${audio.metrics.bufferedMs}/${audio.metrics.targetMs}ms`,
-												`Buf ${audio.metrics.bufferedMs}/${audio.metrics.targetMs}ms`,
+												`缓冲 ${liveMetrics.bufferedMs}/${liveMetrics.targetMs}ms`,
+												`Buf ${liveMetrics.bufferedMs}/${liveMetrics.targetMs}ms`,
 											)}
 										</span>
 									) : (
@@ -601,6 +629,10 @@ export function LiveInterpretRibbon({
 		return () => window.clearTimeout(timer)
 	}, [state.enabled, paused, state.translatedText, heldText])
 
+	const liveMetrics = useScopedAudioMetrics(
+		audio,
+		state.enabled && !paused && state.activeOutputRoute === 'browser',
+	)
 	if (!state.enabled) return null
 
 	const lang = getLiveTranslateLanguage(state.targetLanguage)
@@ -610,7 +642,7 @@ export function LiveInterpretRibbon({
 	const isSpeaking =
 		!paused &&
 		!state.muted &&
-		(state.speaking || (state.activeOutputRoute === 'browser' && audio.metrics.playing))
+		(state.speaking || (state.activeOutputRoute === 'browser' && liveMetrics.playing))
 
 	return (
 		<div

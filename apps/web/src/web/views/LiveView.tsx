@@ -64,6 +64,7 @@ import {
 } from '@nocoo/basalt/icons'
 import {
 	memo,
+	type ReactNode,
 	type PointerEvent as ReactPointerEvent,
 	useCallback,
 	useEffect,
@@ -111,13 +112,17 @@ import {
 	buildSpeakerOrderMap,
 	NoteComposer,
 	normalizeSpeakerKey,
-	ParalinguisticBadge,
 	recordingModeLabel,
 	speakerTone,
 	useSelectionComposer,
 } from '../components/ui.tsx'
+import {
+	VirtualTranscriptList,
+	type VirtualTranscriptListHandle,
+} from '../components/VirtualTranscriptList.tsx'
 import { WorkspaceDoc } from '../components/WorkspaceDoc.tsx'
 import { useI18n } from '../i18n.tsx'
+import { createSpeakerDisplayLookup } from '../mvvm/speakerIndex.ts'
 import { filterPeopleDirectory, resolveSpeakerDisplay } from '../viewmodels/peopleState.ts'
 import {
 	type AppViewTab,
@@ -181,16 +186,21 @@ const EMPTY_TURNS: TranscriptTurn[] = []
 const EMPTY_NODES: TimelineNode[] = []
 const EMPTY_ENTITIES: WorkspaceEntity[] = []
 const EMPTY_ATTENDEES: MeetingAttendee[] = []
+const EMPTY_INTERIM: Partial<Record<'mic' | 'remote', TranscriptTurn>> = {}
+const ZERO_AUDIO_LEVELS = { mic: 0, remote: 0 }
+const IDLE_AI_STATUS = { busy: false, label: '', countdown: 0 }
 
 export function LiveView({
 	meeting,
 	upcomingMeetings = EMPTY_UPCOMING,
 	people = EMPTY_PEOPLE,
 	sttConfigured = true,
-	interimByTrack,
+	interimByTrack = EMPTY_INTERIM,
 	recentCommittedTurnIds,
-	audioLevels,
-	aiStatus,
+	audioLevels = ZERO_AUDIO_LEVELS,
+	aiStatus = IDLE_AI_STATUS,
+	aiFocusId,
+	captionStageSlot,
 	idleWarning = null,
 	autoEndPrompt = null,
 	settings = null,
@@ -225,16 +235,18 @@ export function LiveView({
 	upcomingMeetings?: readonly MeetingSummary[]
 	people?: readonly PersonProfile[]
 	sttConfigured?: boolean
-	interimByTrack: Partial<Record<'mic' | 'remote', TranscriptTurn>>
+	interimByTrack?: Partial<Record<'mic' | 'remote', TranscriptTurn>>
 	recentCommittedTurnIds: string[]
-	audioLevels: { mic: number; remote: number }
-	aiStatus: {
+	audioLevels?: { mic: number; remote: number }
+	aiStatus?: {
 		busy: boolean
 		label: string
 		countdown: number
 		focusId?: string
 		toolLabel?: string
 	}
+	aiFocusId?: string | null
+	captionStageSlot?: ReactNode
 	idleWarning?: IdleWarningState | null
 	autoEndPrompt?: AutoEndPromptState | null
 	settings?: PublicAppSettings | null
@@ -287,7 +299,7 @@ export function LiveView({
 		start: 0.72,
 		end: 1,
 	})
-	const transcriptScrollRef = useRef<HTMLDivElement>(null)
+	const virtualTranscriptRef = useRef<VirtualTranscriptListHandle>(null)
 	const workspaceScrollRef = useRef<HTMLDivElement>(null)
 	const transcriptScrollRafRef = useRef<number | null>(null)
 	const workspaceScrollRafRef = useRef<number | null>(null)
@@ -359,19 +371,11 @@ export function LiveView({
 
 	const scrollTranscriptToMs = useCallback(
 		(targetMs: number, behavior: ScrollBehavior = 'smooth') => {
-			const container = transcriptScrollRef.current
 			const currentTurns = turnsRef.current
-			if (!container || currentTurns.length === 0) return
+			if (currentTurns.length === 0) return
 			const idx = findNearestTurnIndexByMs(currentTurns, targetMs)
 			if (idx < 0) return
-			const targetTurn = currentTurns[idx]
-			if (!targetTurn) return
-			const el = container.querySelector<HTMLElement>(
-				`[data-turn-id="${CSS.escape(targetTurn.id)}"]`,
-			)
-			if (!el) return
-			const nextTop = Math.max(0, el.offsetTop - Math.round(container.clientHeight * 0.16))
-			container.scrollTo({ top: nextTop, behavior })
+			virtualTranscriptRef.current?.scrollToTurnIndex(idx, behavior)
 		},
 		[],
 	)
@@ -394,45 +398,20 @@ export function LiveView({
 		[],
 	)
 
-	const updateViewportFromTranscript = useCallback(
-		(container: HTMLDivElement): { anchorMs: number; nearBottom: boolean } => {
-			const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 48
-			const totalMs = Math.max(1000, timelineTotalMsRef.current)
-			const items = container.querySelectorAll<HTMLElement>('[data-turn-start-ms]')
-			if (items.length === 0) {
-				commitViewportSpan(0, 1)
-				return { anchorMs: totalMs, nearBottom }
-			}
-			const viewTop = container.scrollTop
-			const viewBottom = viewTop + container.clientHeight
-			let firstMs: number | null = null
-			let lastMs: number | null = null
-			for (const item of items) {
-				const top = item.offsetTop
-				const bottom = top + item.offsetHeight
-				if (bottom >= viewTop && top <= viewBottom) {
-					const sMs = Number(item.dataset.turnStartMs ?? 0)
-					const eMs = Number(item.dataset.turnEndMs ?? sMs)
-					if (firstMs === null) firstMs = sMs
-					lastMs = Math.max(sMs, eMs)
-				}
-			}
-			if (firstMs === null || lastMs === null) {
-				const fallbackRatio =
-					container.scrollHeight > container.clientHeight
-						? container.scrollTop / (container.scrollHeight - container.clientHeight)
-						: 1
-				const anchor = Math.round(fallbackRatio * totalMs)
-				commitViewportSpan(Math.max(0, fallbackRatio - 0.12), Math.min(1, fallbackRatio + 0.12))
-				return { anchorMs: nearBottom ? totalMs : anchor, nearBottom }
-			}
-			const startRatio = Math.max(0, Math.min(0.96, firstMs / totalMs))
-			const endRatio = Math.max(Math.min(1, startRatio + 0.08), Math.min(1, lastMs / totalMs))
-			commitViewportSpan(startRatio, nearBottom ? 1 : endRatio)
-			return { anchorMs: nearBottom ? totalMs : firstMs, nearBottom }
-		},
-		[commitViewportSpan],
-	)
+	const updateViewportFromTranscript = useCallback((): {
+		anchorMs: number
+		nearBottom: boolean
+	} => {
+		const totalMs = Math.max(1000, timelineTotalMsRef.current)
+		const handle = virtualTranscriptRef.current
+		if (!handle) {
+			commitViewportSpan(0, 1)
+			return { anchorMs: totalMs, nearBottom: true }
+		}
+		const { anchorMs, startRatio, endRatio, nearBottom } = handle.getViewportTimeRange(totalMs)
+		commitViewportSpan(startRatio, endRatio)
+		return { anchorMs, nearBottom }
+	}, [commitViewportSpan])
 
 	// Reset auto-follow when switching meeting
 	const activeMeetingId = meeting?.id ?? null
@@ -444,12 +423,12 @@ export function LiveView({
 	// Auto-follow bottom of transcript when live
 	useEffect(() => {
 		if (!followLive) return
-		const el = transcriptScrollRef.current
-		if (!el) return
+		const handle = virtualTranscriptRef.current
+		if (!handle) return
 		lockScroll('rail', 180)
-		el.scrollTop = el.scrollHeight
+		handle.scrollToBottom('auto')
 		setSyncedTimeMs(timelineModel.totalMs)
-		updateViewportFromTranscript(el)
+		updateViewportFromTranscript()
 	}, [followLive, turns.length, timelineModel.totalMs, lockScroll, updateViewportFromTranscript])
 
 	// Auto-follow bottom of Live Workspace when live
@@ -466,13 +445,12 @@ export function LiveView({
 		if (transcriptScrollRafRef.current !== null) return
 		transcriptScrollRafRef.current = window.requestAnimationFrame(() => {
 			transcriptScrollRafRef.current = null
-			const el = transcriptScrollRef.current
-			if (!el) return
+			if (!virtualTranscriptRef.current) return
 			const lock = scrollLockRef.current
 			if (lock.source && lock.source !== 'transcript' && performance.now() < lock.until) {
 				return
 			}
-			const { anchorMs, nearBottom } = updateViewportFromTranscript(el)
+			const { anchorMs, nearBottom } = updateViewportFromTranscript()
 			setFollowLive(nearBottom)
 			setSyncedTimeMs(anchorMs)
 			lockScroll('transcript', 260)
@@ -520,15 +498,11 @@ export function LiveView({
 			setSyncedTimeMs(targetMs)
 			lockScroll('workspace', 260)
 			if (nearBottom) {
-				const tr = transcriptScrollRef.current
-				if (tr) {
-					tr.scrollTo({ top: tr.scrollHeight, behavior: 'auto' })
-					updateViewportFromTranscript(tr)
-				}
+				virtualTranscriptRef.current?.scrollToBottom('auto')
+				updateViewportFromTranscript()
 			} else {
 				scrollTranscriptToMs(targetMs, 'auto')
-				const tr = transcriptScrollRef.current
-				if (tr) updateViewportFromTranscript(tr)
+				updateViewportFromTranscript()
 			}
 		})
 	}, [lockScroll, scrollTranscriptToMs, updateViewportFromTranscript])
@@ -545,10 +519,7 @@ export function LiveView({
 			lockScroll('rail', 300)
 			const behavior: ScrollBehavior = dragging ? 'auto' : 'smooth'
 			if (atLiveEdge) {
-				transcriptScrollRef.current?.scrollTo({
-					top: transcriptScrollRef.current.scrollHeight,
-					behavior,
-				})
+				virtualTranscriptRef.current?.scrollToBottom(behavior)
 				workspaceScrollRef.current?.scrollTo({
 					top: workspaceScrollRef.current.scrollHeight,
 					behavior,
@@ -565,11 +536,8 @@ export function LiveView({
 		setFollowLive(true)
 		setSyncedTimeMs(timelineTotalMsRef.current)
 		lockScroll('rail', 320)
-		const tr = transcriptScrollRef.current
-		if (tr) {
-			tr.scrollTo({ top: tr.scrollHeight, behavior: 'smooth' })
-			updateViewportFromTranscript(tr)
-		}
+		virtualTranscriptRef.current?.scrollToBottom('smooth')
+		updateViewportFromTranscript()
 		const ws = workspaceScrollRef.current
 		if (ws) {
 			ws.scrollTo({ top: ws.scrollHeight, behavior: 'smooth' })
@@ -788,6 +756,7 @@ export function LiveView({
 
 	const paused = meeting.status === 'paused'
 	const translate = meeting.translation.enabled
+	const effectiveFocusId = aiFocusId !== undefined ? aiFocusId : (aiStatus.focusId ?? null)
 	const pendingCount = meeting.annotations.filter((item) => item.status !== 'applied').length
 	const activeIdleWarning =
 		!paused && idleWarning && idleWarning.meetingId === meeting.id ? idleWarning : null
@@ -896,34 +865,36 @@ export function LiveView({
 				}
 			/>
 
-			<LiveCaptionStage
-				meetingId={meeting.id}
-				meetingStatus={meeting.status}
-				durationSec={meeting.durationSec}
-				updatedAt={meeting.updatedAt}
-				interimTurns={interimTurns}
-				latestCommittedTurn={latestCommittedTurn}
-				turns={turns}
-				entities={workspaceEntities}
-				attendees={meetingAttendees}
-				people={people}
-				speakerOrderMap={stageSpeakerOrderMap}
-				mode={meeting.mode}
-				paused={paused}
-				translation={meeting.translation}
-				settings={settings}
-				liveTranslateState={effectiveLiveTranslateState}
-				liveTranslateAudio={liveTranslateAudio}
-				helperPlaybackSupported={helperPlaybackSupported}
-				stageModels={stageModels}
-				telemetry={telemetry}
-				onUpdateTranslation={handleUpdateMeetingTranslation}
-				onUpdateLiveTranslate={onUpdateLiveTranslate}
-				onFlushLiveTranslate={onFlushLiveTranslate}
-				onOpenSettings={handleOpenSettings}
-				onOverrideSpeaker={onOverrideSpeaker ? handleOverrideSpeaker : undefined}
-				onOpenPerson={onOpenPerson}
-			/>
+			{captionStageSlot ?? (
+				<LiveCaptionStage
+					meetingId={meeting.id}
+					meetingStatus={meeting.status}
+					durationSec={meeting.durationSec}
+					updatedAt={meeting.updatedAt}
+					interimTurns={interimTurns}
+					latestCommittedTurn={latestCommittedTurn}
+					turns={turns}
+					entities={workspaceEntities}
+					attendees={meetingAttendees}
+					people={people}
+					speakerOrderMap={stageSpeakerOrderMap}
+					mode={meeting.mode}
+					paused={paused}
+					translation={meeting.translation}
+					settings={settings}
+					liveTranslateState={effectiveLiveTranslateState}
+					liveTranslateAudio={liveTranslateAudio}
+					helperPlaybackSupported={helperPlaybackSupported}
+					stageModels={stageModels}
+					telemetry={telemetry}
+					onUpdateTranslation={handleUpdateMeetingTranslation}
+					onUpdateLiveTranslate={onUpdateLiveTranslate}
+					onFlushLiveTranslate={onFlushLiveTranslate}
+					onOpenSettings={handleOpenSettings}
+					onOverrideSpeaker={onOverrideSpeaker ? handleOverrideSpeaker : undefined}
+					onOpenPerson={onOpenPerson}
+				/>
+			)}
 
 			{activeIdleWarning ? (
 				<IdleWarningBanner
@@ -999,18 +970,30 @@ export function LiveView({
 								onScrub={handleTimelineScrub}
 								onResetLive={resetToLive}
 							/>
-							<TranscriptList
-								scrollRef={transcriptScrollRef}
-								onScroll={handleTranscriptScroll}
+							<VirtualTranscriptList
+								ref={virtualTranscriptRef}
+								variant="live"
 								turns={turns}
 								entities={workspaceEntities}
 								attendees={meetingAttendees}
 								people={people}
 								speakerOrderMap={committedSpeakerOrderMap}
 								recentCommittedTurnIds={recentCommittedTurnIds}
-								translate={translate}
-								focus={aiStatus.focusId ?? null}
+								showTranslation={translate}
+								focusedTurnId={effectiveFocusId}
 								glossary={glossary}
+								emptySlot={
+									<Empty
+										icon={<Mic />}
+										title={t('等待音频输入', 'Waiting for Audio')}
+										description={t(
+											'放心专注现场，也可以随时走神 —— 说话后将实时呈现双轨逐字稿与结构化要点…',
+											'Stay present or drift freely — live dual-track transcript and structured notes start as soon as speech begins…',
+										)}
+										size="sm"
+									/>
+								}
+								onScroll={handleTranscriptScroll}
 								onMouseUp={handleComposerMouseUp}
 								onOverrideSpeaker={onOverrideSpeaker ? handleOverrideSpeaker : undefined}
 								onOpenPerson={onOpenPerson}
@@ -1048,7 +1031,7 @@ export function LiveView({
 								entities={workspaceEntities}
 								attendees={meetingAttendees}
 								people={people}
-								focus={aiStatus.focusId ?? null}
+								focus={effectiveFocusId}
 								activeNodeId={activeNodeId}
 								scene={meeting.scene}
 								onToggle={handleToggleWorkspaceAction}
@@ -1897,7 +1880,7 @@ const LiveElapsedClock = memo(function LiveElapsedClock({
 	)
 })
 
-const LiveCaptionStage = memo(function LiveCaptionStage({
+export const LiveCaptionStage = memo(function LiveCaptionStage({
 	meetingId,
 	meetingStatus,
 	durationSec,
@@ -2281,6 +2264,10 @@ const MeetingTimelineRail = memo(function MeetingTimelineRail({
 	const trackRef = useRef<HTMLDivElement>(null)
 	const [dragging, setDragging] = useState(false)
 	const [hoverRatio, setHoverRatio] = useState<number | null>(null)
+	const speakerLookup = useMemo(
+		() => createSpeakerDisplayLookup(attendees, people, entities),
+		[attendees, people, entities],
+	)
 
 	const ratioFromClientY = (clientY: number): number => {
 		const el = trackRef.current
@@ -2431,12 +2418,7 @@ const MeetingTimelineRail = memo(function MeetingTimelineRail({
 								</span>
 								{activeBin?.dominantSpeaker && activeBin.dominantTrack ? (
 									(() => {
-										const binDisplay = resolveSpeakerDisplay(
-											activeBin.dominantSpeaker,
-											attendees,
-											people,
-											entities,
-										)
+										const binDisplay = speakerLookup.resolve(activeBin.dominantSpeaker)
 										return (
 											<span
 												className={`roso-speaker ${speakerTone(activeBin.dominantTrack, activeBin.dominantSpeaker, speakerOrderMap)} ${
@@ -2502,313 +2484,6 @@ const MeetingTimelineRail = memo(function MeetingTimelineRail({
 				)}
 			</button>
 		</aside>
-	)
-})
-
-const TurnSpeakerChip = memo(function TurnSpeakerChip({
-	turn,
-	candidates,
-	entities,
-	attendees,
-	people,
-	speakerOrderMap,
-	onOverrideSpeaker,
-	onOpenPerson,
-}: {
-	turn: TranscriptTurn
-	candidates: ReturnType<typeof collectSpeakerCandidates>
-	entities: readonly WorkspaceEntity[]
-	attendees: readonly MeetingAttendee[]
-	people: readonly PersonProfile[]
-	speakerOrderMap: ReadonlyMap<string, number>
-	onOverrideSpeaker?: (input: SpeakerAssignSubmitInput) => Promise<void>
-	onOpenPerson?: (personId: string) => void
-}) {
-	const { t } = useI18n()
-	const speakerDisplay = useMemo(
-		() => resolveSpeakerDisplay(turn.speaker, attendees, people, entities),
-		[turn.speaker, attendees, people, entities],
-	)
-	const resolved = speakerDisplay.person
-
-	const chipInner = (
-		<>
-			{resolved ? (
-				<PersonAvatar
-					name={resolved.name}
-					avatar={resolved.avatar}
-					personId={resolved.personId}
-					email={resolved.email}
-					color={resolved.color}
-					size="xs"
-				/>
-			) : null}
-			<span className="roso-speaker-name">{speakerDisplay.displayName}</span>
-		</>
-	)
-
-	if (!onOverrideSpeaker) {
-		const staticChip = (
-			<span
-				className={`roso-speaker ${resolved ? 'roso-speaker-with-avatar' : ''}`}
-				title={speakerDisplay.displayName}
-				data-testid="transcript-speaker-chip"
-			>
-				{chipInner}
-			</span>
-		)
-		return resolved ? (
-			<PersonHoverCard person={resolved} onOpenPerson={onOpenPerson} side="top">
-				{staticChip}
-			</PersonHoverCard>
-		) : (
-			staticChip
-		)
-	}
-
-	const interactiveChip = (
-		<button
-			type="button"
-			data-testid="transcript-speaker-chip"
-			title={t(
-				`${speakerDisplay.displayName} · 点击搜索人物目录或修正说话人`,
-				`${speakerDisplay.displayName} · Click to search directory or rename speaker`,
-			)}
-			className={`roso-speaker cursor-pointer transition-opacity hover:opacity-90 ${
-				resolved ? 'roso-speaker-with-avatar' : ''
-			}`}
-		>
-			{chipInner}
-		</button>
-	)
-
-	return (
-		<SpeakerAssignPopover
-			mode="live-turn"
-			track={turn.track}
-			currentSpeaker={turn.speaker}
-			turnId={turn.id}
-			candidates={candidates}
-			attendees={attendees}
-			people={people}
-			entities={entities}
-			speakerOrderMap={speakerOrderMap}
-			resolvedPerson={resolved}
-			side="bottom"
-			hoverSide="top"
-			onSubmit={onOverrideSpeaker}
-			onOpenPerson={onOpenPerson}
-			trigger={interactiveChip}
-		/>
-	)
-})
-
-const TranscriptTurnRow = memo(function TranscriptTurnRow({
-	turn,
-	tone,
-	isFocused,
-	isJustCommitted,
-	candidates,
-	entities,
-	attendees,
-	people,
-	speakerOrderMap,
-	translate,
-	glossaryRegex,
-	glossarySet,
-	onOverrideSpeaker,
-	onOpenPerson,
-	onQuickNote,
-}: {
-	turn: TranscriptTurn
-	tone: string
-	isFocused: boolean
-	isJustCommitted: boolean
-	candidates: ReturnType<typeof collectSpeakerCandidates>
-	entities: readonly WorkspaceEntity[]
-	attendees: readonly MeetingAttendee[]
-	people: readonly PersonProfile[]
-	speakerOrderMap: ReadonlyMap<string, number>
-	translate: boolean
-	glossaryRegex: RegExp | null
-	glossarySet: ReadonlySet<string>
-	onOverrideSpeaker?: (input: SpeakerAssignSubmitInput) => Promise<void>
-	onOpenPerson?: (personId: string) => void
-	onQuickNote: (turnId: string, quote: string, el: HTMLElement) => void
-}) {
-	const { t } = useI18n()
-	const paragraphs = useMemo(() => turn.text.split(/\n{2,}/), [turn.text])
-
-	const renderHighlightedText = (text: string, keyPrefix: string) =>
-		glossaryRegex
-			? text.split(glossaryRegex).map((part, idx) =>
-					glossarySet.has(part) ? (
-						<mark key={`${keyPrefix}-${part}-${String(idx)}`} className="roso-term">
-							{part}
-						</mark>
-					) : (
-						part
-					),
-				)
-			: text
-
-	return (
-		<article
-			data-turn-id={turn.id}
-			data-turn-start-ms={String(turn.startMs)}
-			data-turn-end-ms={String(turn.endMs)}
-			className={`roso-turn ${tone} ${isFocused ? 'roso-flash' : ''} ${
-				isJustCommitted ? 'roso-just-committed' : ''
-			}`}
-			data-target={`transcript:${turn.id}`}
-		>
-			<header className="roso-turn-head">
-				<TurnSpeakerChip
-					turn={turn}
-					candidates={candidates}
-					entities={entities}
-					attendees={attendees}
-					people={people}
-					speakerOrderMap={speakerOrderMap}
-					onOverrideSpeaker={onOverrideSpeaker}
-					onOpenPerson={onOpenPerson}
-				/>
-				<ParalinguisticBadge paralinguistics={turn.paralinguistics} />
-				{turn.overlap ? (
-					<Badge tone="warning" variant="soft" className="shrink-0 whitespace-nowrap">
-						{t('重叠插话', 'Overlap')}
-					</Badge>
-				) : null}
-				<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-					{turn.at}
-				</span>
-			</header>
-			<div className="roso-reveal roso-turn-action">
-				<Button
-					variant="ghost"
-					size="icon-sm"
-					icon={<MessageSquarePlus />}
-					aria-label={t(`批注 ${turn.id}`, `Annotate ${turn.id}`)}
-					title={t('写 Note', 'Add Note')}
-					onClick={(e) => onQuickNote(turn.id, turn.text.slice(0, 60), e.currentTarget)}
-				/>
-			</div>
-			<div className="roso-turn-paragraphs">
-				{paragraphs.map((para, pIdx) => (
-					<p key={`${turn.id}-p-${String(pIdx)}`}>
-						{renderHighlightedText(para, `${turn.id}-p-${String(pIdx)}`)}
-					</p>
-				))}
-			</div>
-			{translate && turn.translation ? (
-				<Text size="sm" tone="muted" className="roso-translation whitespace-pre-wrap break-words">
-					{turn.translation}
-				</Text>
-			) : null}
-		</article>
-	)
-})
-
-const TranscriptList = memo(function TranscriptList({
-	scrollRef,
-	onScroll,
-	turns,
-	entities,
-	attendees,
-	people,
-	speakerOrderMap,
-	recentCommittedTurnIds,
-	translate,
-	focus,
-	glossary,
-	onMouseUp,
-	onOverrideSpeaker,
-	onOpenPerson,
-	onQuickNote,
-}: {
-	scrollRef: React.RefObject<HTMLDivElement | null>
-	onScroll: () => void
-	turns: TranscriptTurn[]
-	entities: readonly WorkspaceEntity[]
-	attendees: readonly MeetingAttendee[]
-	people: readonly PersonProfile[]
-	speakerOrderMap: ReadonlyMap<string, number>
-	recentCommittedTurnIds: string[]
-	translate: boolean
-	focus: string | null
-	glossary: string[]
-	onMouseUp: () => void
-	onOverrideSpeaker?: (input: SpeakerAssignSubmitInput) => Promise<void>
-	onOpenPerson?: (personId: string) => void
-	onQuickNote: (turnId: string, quote: string, el: HTMLElement) => void
-}) {
-	const { t } = useI18n()
-	const glossaryRegex = useMemo(() => {
-		const valid = glossary.map((w) => w.trim()).filter((w) => w.length >= 2)
-		if (valid.length === 0) return null
-		const escaped = valid.map((w) => w.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&'))
-		return new RegExp(`(${escaped.join('|')})`, 'g')
-	}, [glossary])
-
-	const glossarySet = useMemo(() => new Set(glossary), [glossary])
-	const recentCommittedSet = useMemo(
-		() => new Set(recentCommittedTurnIds),
-		[recentCommittedTurnIds],
-	)
-	const micCandidates = useMemo(
-		() => collectSpeakerCandidates(turns, entities, 'mic'),
-		[turns, entities],
-	)
-	const remoteCandidates = useMemo(
-		() => collectSpeakerCandidates(turns, entities, 'remote'),
-		[turns, entities],
-	)
-
-	return (
-		<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-			<div
-				ref={scrollRef}
-				onScroll={onScroll}
-				className={`min-h-0 flex-1 overflow-y-auto pb-basalt-space-md ${
-					turns.length === 0 ? 'flex flex-col justify-center px-basalt-card' : ''
-				}`}
-				role="document"
-				onMouseUp={onMouseUp}
-			>
-				{turns.length === 0 ? (
-					<Empty
-						icon={<Mic />}
-						title={t('等待音频输入', 'Waiting for Audio')}
-						description={t(
-							'放心专注现场，也可以随时走神 —— 说话后将实时呈现双轨逐字稿与结构化要点…',
-							'Stay present or drift freely — live dual-track transcript and structured notes start as soon as speech begins…',
-						)}
-						size="sm"
-					/>
-				) : null}
-
-				{turns.map((turn) => (
-					<TranscriptTurnRow
-						key={turn.id}
-						turn={turn}
-						tone={speakerTone(turn.track, turn.speaker, speakerOrderMap)}
-						isFocused={focus === turn.id}
-						isJustCommitted={recentCommittedSet.has(turn.id)}
-						candidates={turn.track === 'mic' ? micCandidates : remoteCandidates}
-						entities={entities}
-						attendees={attendees}
-						people={people}
-						speakerOrderMap={speakerOrderMap}
-						translate={translate}
-						glossaryRegex={glossaryRegex}
-						glossarySet={glossarySet}
-						onOverrideSpeaker={onOverrideSpeaker}
-						onOpenPerson={onOpenPerson}
-						onQuickNote={onQuickNote}
-					/>
-				))}
-			</div>
-		</div>
 	)
 })
 

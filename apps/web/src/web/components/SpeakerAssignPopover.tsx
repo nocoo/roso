@@ -56,7 +56,7 @@ const EMPTY_ATTENDEES: readonly MeetingAttendee[] = []
 const EMPTY_PEOPLE: readonly PersonProfile[] = []
 const EMPTY_ENTITIES: readonly WorkspaceEntity[] = []
 
-function SpeakerAssignPopoverBody({
+export function SpeakerAssignPopoverBody({
 	mode,
 	track,
 	currentSpeaker,

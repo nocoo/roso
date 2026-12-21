@@ -17,10 +17,10 @@ import { compileWhiteboardBoard } from '../../../shared/whiteboard/layout.ts'
 import {
 	WHITEBOARD_ENGINE_VERSION,
 	type WhiteboardArtifact,
-	WhiteboardArtifactSchema,
 	type WhiteboardShape,
 } from '../../../shared/whiteboard/types.ts'
 import { useI18n } from '../../i18n.tsx'
+import { useSessionCommands } from '../../viewmodels/useMeetingSessionViewModel.ts'
 import { buildRoundedConnectorSvg, computeCanvasGrid, whiteboardJellyStyle } from './micoPalette.ts'
 import { TopicSummaryCard } from './TopicSummaryCard.tsx'
 import { WhiteboardMinimap } from './WhiteboardMinimap.tsx'
@@ -80,6 +80,7 @@ export default function WhiteboardViewerModal({
 	onJumpToEvidence: (turnId: string, quoteExcerpt?: string) => void
 }) {
 	const { t } = useI18n()
+	const { fetchWhiteboardArtifact } = useSessionCommands()
 	const [loading, setLoading] = useState(true)
 	const [error, setError] = useState<string | null>(null)
 	const [artifact, setArtifact] = useState<WhiteboardArtifact | null>(null)
@@ -119,29 +120,18 @@ export default function WhiteboardViewerModal({
 		setSelectedSpeakerKey(null)
 		setDetailShape(null)
 
-		void fetch(
-			`/api/meetings/${encodeURIComponent(meetingId)}/whiteboard/${encodeURIComponent(runId)}`,
-			{ signal: controller.signal },
-		)
-			.then(async (res) => {
-				if (!res.ok) {
-					const body = (await res.json().catch(() => ({}))) as { error?: string }
-					throw new Error(body.error ?? `HTTP ${res.status}`)
-				}
-				const json = (await res.json()) as unknown
-				const parsed = WhiteboardArtifactSchema.safeParse(json)
-				if (!parsed.success) {
-					throw new Error('WHITEBOARD_SCHEMA_MISMATCH')
-				}
-				setArtifact(parsed.data)
+		void fetchWhiteboardArtifact(meetingId, runId, controller.signal)
+			.then((parsedData) => {
+				if (controller.signal.aborted) return
+				setArtifact(parsedData)
 				const nextBoard =
-					parsed.data.engineVersion === WHITEBOARD_ENGINE_VERSION
-						? parsed.data.board
+					parsedData.engineVersion === WHITEBOARD_ENGINE_VERSION
+						? parsedData.board
 						: (() => {
 								try {
-									return compileWhiteboardBoard(parsed.data.semanticGraph).board
+									return compileWhiteboardBoard(parsedData.semanticGraph).board
 								} catch {
-									return parsed.data.board
+									return parsedData.board
 								}
 							})()
 				const rect = containerRef.current?.getBoundingClientRect()
@@ -163,7 +153,7 @@ export default function WhiteboardViewerModal({
 		return () => {
 			controller.abort()
 		}
-	}, [open, meetingId, runId, t])
+	}, [open, meetingId, runId, fetchWhiteboardArtifact, t])
 
 	useEffect(() => {
 		const el = containerRef.current

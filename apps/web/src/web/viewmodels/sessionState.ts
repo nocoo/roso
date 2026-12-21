@@ -258,6 +258,7 @@ export function hydrateMeetingDetail(
 		workspace: _w,
 		annotations: _a,
 		notes: _n,
+		docs: _docs,
 		pluginRuns: _p,
 		hasAudio: _h,
 		rosoProgress: _rp,
@@ -339,9 +340,23 @@ export function applyTranscriptTurn(
 	delete nextInterim[turn.track]
 
 	const turns = state.activeDetail.turns
-	const existingIdx = turns.findIndex((t) => t.id === turn.id)
-	const nextTurns =
-		existingIdx >= 0 ? turns.map((t, idx) => (idx === existingIdx ? turn : t)) : [...turns, turn]
+	let existingIdx = -1
+	for (let i = turns.length - 1, floor = Math.max(0, turns.length - 6); i >= floor; i--) {
+		if (turns[i]?.id === turn.id) {
+			existingIdx = i
+			break
+		}
+	}
+	if (existingIdx < 0 && turns.length > 6) {
+		existingIdx = turns.findIndex((t) => t.id === turn.id)
+	}
+	let nextTurns: TranscriptTurn[]
+	if (existingIdx >= 0) {
+		nextTurns = turns.slice()
+		nextTurns[existingIdx] = turn
+	} else {
+		nextTurns = [...turns, turn]
+	}
 	const nextRecent =
 		existingIdx >= 0
 			? state.recentCommittedTurnIds

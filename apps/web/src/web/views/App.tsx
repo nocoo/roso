@@ -61,6 +61,7 @@ import {
 	type AnchorHTMLAttributes,
 	createContext,
 	Fragment,
+	memo,
 	type MouseEvent,
 	useCallback,
 	useContext,
@@ -72,29 +73,63 @@ import {
 } from 'react'
 import webPkg from '../../../package.json' with { type: 'json' }
 import type {
+	AudioIntelHealth,
+	MeetingDetail,
+	MeetingLiveTranslateState,
+	PersonProfile,
+	PublicAppSettings,
 	SearchMatchSource,
 	SearchScope,
+	TranscriptTurn,
+	TranslationSettings,
 	UiLocale,
 	VaultSearchHit,
 } from '../../shared/types.ts'
 import { buildFallbackLiveTranslateState } from '../components/LiveInterpretDeck.tsx'
+import type { SpeakerAssignSubmitInput } from '../components/SpeakerAssignPopover.tsx'
 import { AudioCaptureDock, SystemMonitorPanel } from '../components/SystemMonitorPanel.tsx'
-import { recordingModeShortLabel } from '../components/ui.tsx'
+import {
+	buildSpeakerOrderMap,
+	normalizeSpeakerKey,
+	recordingModeShortLabel,
+} from '../components/ui.tsx'
 import { useI18n } from '../i18n.tsx'
+import type { MeetingSessionStore } from '../mvvm/sessionStore.ts'
 import { buildAppBreadcrumbs, parseAppRoute } from '../viewmodels/appRoute.ts'
+import { resolveSpeakerDisplay } from '../viewmodels/peopleState.ts'
 import {
 	type AppViewTab,
+	deriveLiveStageModels,
 	filterMeetingsForView,
 	formatDocumentTitle,
 	formatDurationClock,
-	partitionUpcomingMeetings,
 	type SettingsTab,
 } from '../viewmodels/sessionState.ts'
 import { useLiveTranslateAudio } from '../viewmodels/useLiveTranslateAudio.ts'
-import { useMeetingSessionViewModel } from '../viewmodels/useMeetingSessionViewModel.ts'
+import {
+	MeetingSessionProvider,
+	useActionsViewSlice,
+	useAudioDockSlice,
+	useCloudSyncViewSlice,
+	useLiveCaptionSlice,
+	useLiveTranslateDriverSlice,
+	useLiveViewSlice,
+	useMeetingsViewSlice,
+	usePaletteMeetingsSlice,
+	usePeopleViewSlice,
+	useReviewViewSlice,
+	useSessionCommands,
+	useSettingsViewSlice,
+	useShellSlice,
+	useStatsViewSlice,
+	useSystemMonitorSlice,
+	useTagsViewSlice,
+	useUpcomingViewSlice,
+	useVaultAiViewSlice,
+} from '../viewmodels/useMeetingSessionViewModel.ts'
 import { ActionsView } from './ActionsView.tsx'
 import { CloudSyncView } from './CloudSyncView.tsx'
-import { LiveView } from './LiveView.tsx'
+import { LiveCaptionStage, LiveView } from './LiveView.tsx'
 import { MeetingsView } from './MeetingsView.tsx'
 import { PeopleView } from './PeopleView.tsx'
 import { ReviewView } from './ReviewView.tsx'
@@ -212,9 +247,766 @@ function AppRouterLink({ href, onClick, target, children, ...rest }: AppRouterLi
 	)
 }
 
-export function App() {
-	const vm = useMeetingSessionViewModel()
-	const { replaceRoute, searchVault, searchMeetings, saveSettings, setSettingsTab } = vm
+const SidebarAudioDockLeaf = memo(function SidebarAudioDockLeaf({
+	collapsed,
+	notify,
+}: {
+	collapsed: boolean
+	notify: (text: string) => void
+}) {
+	const { t } = useI18n()
+	const commands = useSessionCommands()
+	const slice = useAudioDockSlice()
+	const handleChangeCaptureMode = useCallback(
+		(nextMode: 'mic' | 'remote' | 'dual') => {
+			if (!slice.liveMeetingId) return
+			void commands.updateMeetingMode(slice.liveMeetingId, nextMode).then(
+				() => {
+					notify(
+						t(
+							`已切换收音模式 · ${recordingModeShortLabel(nextMode)}`,
+							`Audio mode switched · ${recordingModeShortLabel(nextMode)}`,
+						),
+					)
+				},
+				(err) => {
+					toast.danger(
+						err instanceof Error
+							? err.message
+							: t('切换收音模式失败', 'Failed to switch audio mode'),
+					)
+				},
+			)
+		},
+		[slice.liveMeetingId, commands, notify, t],
+	)
+
+	if (!slice.liveMeetingId) return null
+	return (
+		<AudioCaptureDock
+			collapsed={collapsed}
+			mode={slice.mode}
+			paused={slice.paused}
+			audioLevels={slice.audioLevels}
+			onChangeMode={handleChangeCaptureMode}
+		/>
+	)
+})
+
+const SidebarSystemMonitorLeaf = memo(function SidebarSystemMonitorLeaf({
+	collapsed,
+}: {
+	collapsed: boolean
+}) {
+	const slice = useSystemMonitorSlice()
+	return (
+		<SystemMonitorPanel
+			collapsed={collapsed}
+			meetings={slice.meetings}
+			settings={slice.settings}
+			helperReachable={slice.helperReachable}
+			audioIntelHealth={slice.audioIntelHealth}
+			daemonError={slice.daemonError}
+			telemetry={slice.telemetry}
+			aiStatus={slice.aiStatus}
+		/>
+	)
+})
+
+const LiveTranslateAudioDaemonLeaf = memo(function LiveTranslateAudioDaemonLeaf({
+	activeView,
+}: {
+	activeView: AppViewTab
+}) {
+	const driver = useLiveTranslateDriverSlice()
+	useLiveTranslateAudio({
+		...driver,
+		enabled: activeView !== 'live' && driver.enabled,
+	})
+	return null
+})
+
+const LiveCaptionStageConnected = memo(function LiveCaptionStageConnected({
+	meeting,
+	people,
+	settings,
+	audioIntelHealth,
+	liveTranslateState,
+	helperPlaybackSupported,
+	onOpenPerson,
+	notify,
+}: {
+	meeting: MeetingDetail
+	people: PersonProfile[]
+	settings: PublicAppSettings | null
+	audioIntelHealth: AudioIntelHealth | null
+	liveTranslateState: MeetingLiveTranslateState
+	helperPlaybackSupported: boolean
+	onOpenPerson: (personId: string) => void
+	notify: (text: string) => void
+}) {
+	const { locale, t } = useI18n()
+	const commands = useSessionCommands()
+	const caption = useLiveCaptionSlice()
+	const ltDriver = useLiveTranslateDriverSlice()
+	const liveTranslateAudio = useLiveTranslateAudio(ltDriver)
+
+	const interimTurns = useMemo(
+		() =>
+			[caption.interimByTrack.mic, caption.interimByTrack.remote].filter(
+				(item): item is TranscriptTurn => Boolean(item),
+			),
+		[caption.interimByTrack],
+	)
+
+	const committedSpeakerOrderMap = useMemo(
+		() => buildSpeakerOrderMap(meeting.turns),
+		[meeting.turns],
+	)
+	const stageSpeakerOrderMap = useMemo(() => {
+		if (interimTurns.length === 0) return committedSpeakerOrderMap
+		const hasNewSpeaker = interimTurns.some((turn) => {
+			if (turn.track !== 'remote') return false
+			const key = normalizeSpeakerKey(turn.speaker)
+			return Boolean(key) && !committedSpeakerOrderMap.has(key)
+		})
+		return hasNewSpeaker
+			? buildSpeakerOrderMap([...meeting.turns, ...interimTurns])
+			: committedSpeakerOrderMap
+	}, [committedSpeakerOrderMap, meeting.turns, interimTurns])
+
+	const paused = meeting.status === 'paused'
+	const stageModels = useMemo(
+		() =>
+			deriveLiveStageModels({
+				settings,
+				audioIntelHealth,
+				telemetry: caption.telemetry,
+				aiStatus: caption.aiStatus,
+				paused,
+				interimActive: interimTurns.length > 0,
+				audioActive: caption.audioActive,
+				remoteAudioActive: caption.remoteAudioActive,
+				translateEnabled: Boolean(meeting.translation.enabled),
+				locale,
+			}),
+		[
+			settings,
+			audioIntelHealth,
+			caption.telemetry,
+			caption.aiStatus,
+			paused,
+			interimTurns.length,
+			caption.audioActive,
+			caption.remoteAudioActive,
+			meeting.translation.enabled,
+			locale,
+		],
+	)
+
+	const handleUpdateTranslation = useCallback(
+		(patch: Partial<TranslationSettings>) => {
+			void commands.updateMeetingTranslation(meeting.id, patch)
+		},
+		[commands, meeting.id],
+	)
+
+	const handleOpenSettings = useCallback(() => {
+		commands.setView('settings')
+	}, [commands])
+
+	const handleOverrideSpeaker = useCallback(
+		async (input: SpeakerAssignSubmitInput) => {
+			try {
+				const res = await commands.overrideLiveSpeaker(meeting.id, input)
+				const cleanSpeaker =
+					res.matchedPerson?.name ??
+					resolveSpeakerDisplay(
+						res.targetSpeaker,
+						meeting.attendees ?? [],
+						people,
+						meeting.workspace.entities ?? [],
+					).displayName
+				notify(
+					res.matchedPerson
+						? res.updatedCount > 0
+							? t(
+									`已关联到 ${res.matchedPerson.name}（更新 ${res.updatedCount} 条发言）`,
+									`Linked to ${res.matchedPerson.name} (${res.updatedCount} turns updated)`,
+								)
+							: t(
+									`已关联当前说话人为 ${res.matchedPerson.name}`,
+									`Active speaker linked to ${res.matchedPerson.name}`,
+								)
+						: res.updatedCount > 0
+							? t(
+									`说话人已修正为 ${cleanSpeaker}（更新 ${res.updatedCount} 条发言）`,
+									`Speaker updated to ${cleanSpeaker} (${res.updatedCount} turns updated)`,
+								)
+							: t(
+									`后续说话人已切换为 ${cleanSpeaker}`,
+									`Active speaker switched to ${cleanSpeaker}`,
+								),
+				)
+			} catch (err) {
+				toast.danger(
+					err instanceof Error ? err.message : t('修正说话人失败', 'Failed to update speaker'),
+				)
+			}
+		},
+		[commands, meeting.id, meeting.attendees, meeting.workspace.entities, people, notify, t],
+	)
+
+	const latestCommittedTurn = meeting.turns[meeting.turns.length - 1] ?? null
+
+	return (
+		<LiveCaptionStage
+			meetingId={meeting.id}
+			meetingStatus={meeting.status}
+			durationSec={meeting.durationSec}
+			updatedAt={meeting.updatedAt}
+			interimTurns={interimTurns}
+			latestCommittedTurn={latestCommittedTurn}
+			turns={meeting.turns}
+			entities={meeting.workspace.entities}
+			attendees={meeting.attendees ?? []}
+			people={people}
+			speakerOrderMap={stageSpeakerOrderMap}
+			mode={meeting.mode}
+			paused={paused}
+			translation={meeting.translation}
+			settings={settings}
+			liveTranslateState={liveTranslateState}
+			liveTranslateAudio={liveTranslateAudio}
+			helperPlaybackSupported={helperPlaybackSupported}
+			stageModels={stageModels}
+			telemetry={caption.telemetry}
+			onUpdateTranslation={handleUpdateTranslation}
+			onUpdateLiveTranslate={commands.updateMeetingLiveTranslate}
+			onFlushLiveTranslate={commands.flushMeetingLiveTranslate}
+			onOpenSettings={handleOpenSettings}
+			onOverrideSpeaker={handleOverrideSpeaker}
+			onOpenPerson={onOpenPerson}
+		/>
+	)
+})
+
+const LiveViewConnected = memo(function LiveViewConnected({
+	onOpenPerson,
+	onOpenAudioSettings,
+	notify,
+}: {
+	onOpenPerson: (personId: string) => void
+	onOpenAudioSettings: () => void
+	notify: (text: string) => void
+}) {
+	const commands = useSessionCommands()
+	const slice = useLiveViewSlice()
+
+	const activeId = slice.meeting?.id ?? null
+	const activeMode = slice.meeting?.mode ?? null
+	const effectiveLiveTranslateState = useMemo(() => {
+		if (slice.liveTranslateState) return slice.liveTranslateState
+		if (!activeId || !activeMode) return null
+		return buildFallbackLiveTranslateState(
+			activeId,
+			activeMode,
+			slice.settings,
+			slice.helperPlaybackSupported,
+		)
+	}, [
+		slice.liveTranslateState,
+		activeId,
+		activeMode,
+		slice.settings,
+		slice.helperPlaybackSupported,
+	])
+
+	const captionSlot =
+		slice.meeting &&
+		(slice.meeting.status === 'live' || slice.meeting.status === 'paused') &&
+		effectiveLiveTranslateState ? (
+			<LiveCaptionStageConnected
+				meeting={slice.meeting}
+				people={slice.people}
+				settings={slice.settings}
+				audioIntelHealth={slice.audioIntelHealth}
+				liveTranslateState={effectiveLiveTranslateState}
+				helperPlaybackSupported={slice.helperPlaybackSupported}
+				onOpenPerson={onOpenPerson}
+				notify={notify}
+			/>
+		) : undefined
+
+	return (
+		<LiveView
+			meeting={slice.meeting}
+			upcomingMeetings={slice.upcomingMeetings}
+			people={slice.people}
+			sttConfigured={slice.sttConfigured}
+			recentCommittedTurnIds={slice.recentCommittedTurnIds}
+			aiFocusId={slice.aiFocusId ?? null}
+			captionStageSlot={captionSlot}
+			idleWarning={slice.idleWarning}
+			autoEndPrompt={slice.autoEndPrompt}
+			settings={slice.settings}
+			audioIntelHealth={slice.audioIntelHealth}
+			glossary={slice.glossary}
+			busyAction={slice.busyAction}
+			onCreateAndStart={commands.createAndStartMeeting}
+			onResumeMeeting={commands.resumeMeeting}
+			onPauseOrResume={commands.pauseOrResumeLive}
+			onEnd={commands.endLiveMeeting}
+			onDiscard={commands.discardLiveMeeting}
+			onKeepAlive={commands.keepAliveMeeting}
+			onOverrideSpeaker={commands.overrideLiveSpeaker}
+			onLinkPerson={commands.linkPersonToMeeting}
+			onOpenPerson={onOpenPerson}
+			onUpdateTranslation={commands.updateMeetingTranslation}
+			liveTranslateState={effectiveLiveTranslateState}
+			helperPlaybackSupported={slice.helperPlaybackSupported}
+			onUpdateLiveTranslate={commands.updateMeetingLiveTranslate}
+			onFlushLiveTranslate={commands.flushMeetingLiveTranslate}
+			onToggleAction={commands.toggleAction}
+			onSubmitAnnotation={commands.submitAnnotation}
+			onAskCopilot={commands.askCopilot}
+			onOpenView={commands.setView}
+			onOpenAudioSettings={onOpenAudioSettings}
+			onBack={commands.goBack}
+			notify={notify}
+		/>
+	)
+})
+
+const UpcomingViewConnected = memo(function UpcomingViewConnected({
+	onOpenPerson,
+	onOpenSettingsSection,
+	notify,
+}: {
+	onOpenPerson: (personId: string) => void
+	onOpenSettingsSection: (sectionId: string) => void
+	notify: (text: string) => void
+}) {
+	const commands = useSessionCommands()
+	const slice = useUpcomingViewSlice()
+	const handleOpenMeeting = useCallback(
+		(meetingId: string) => {
+			void commands.selectMeeting(meetingId)
+		},
+		[commands],
+	)
+	return (
+		<UpcomingView
+			meetings={slice.meetings}
+			tags={slice.tags}
+			series={slice.series}
+			people={slice.people}
+			initialMeetingId={slice.initialMeetingId}
+			sttConfigured={slice.sttConfigured}
+			busyAction={slice.busyAction}
+			onCreateScheduled={commands.createScheduledMeeting}
+			onUpdateMeetingDetails={commands.updateMeetingDetails}
+			onPutMeetingDoc={commands.putMeetingDocument}
+			onFetchContextMarkdown={commands.fetchMeetingContextMarkdown}
+			onCreateSeries={commands.createSeries}
+			onResumeMeeting={commands.resumeMeeting}
+			onOpenMeeting={handleOpenMeeting}
+			onOpenPerson={onOpenPerson}
+			onDeleteMeeting={commands.deleteMeeting}
+			onOpenSettingsSection={onOpenSettingsSection}
+			notify={notify}
+		/>
+	)
+})
+
+const MeetingsViewConnected = memo(function MeetingsViewConnected({
+	meetingsQuery,
+	meetingsMatchIds,
+	meetingsSeriesId,
+	onSelectSeries,
+	onSearchQueryChange,
+	onOpenSearch,
+	onOpenPerson,
+	notify,
+}: {
+	meetingsQuery: string
+	meetingsMatchIds: string[] | null
+	meetingsSeriesId: string | null
+	onSelectSeries: (id: string | null) => void
+	onSearchQueryChange: (query: string) => void
+	onOpenSearch: () => void
+	onOpenPerson: (personId: string) => void
+	notify: (text: string) => void
+}) {
+	const { t } = useI18n()
+	const commands = useSessionCommands()
+	const slice = useMeetingsViewSlice()
+
+	const handleOpenVaultAi = useCallback(
+		(meetingIds?: string[]) => {
+			if (meetingIds && meetingIds.length > 0) {
+				void commands
+					.createVaultAiThread({
+						title: t(
+							`分析已选 ${meetingIds.length} 场会议`,
+							`Analyze ${meetingIds.length} selected meetings`,
+						),
+						mode: meetingIds.length > 1 ? 'compare' : 'qa',
+						scope: {
+							range: 'all',
+							scene: null,
+							seriesId: null,
+							tagIds: [],
+							meetingIds,
+						},
+					})
+					.catch((err) => {
+						toast.danger(
+							err instanceof Error
+								? err.message
+								: t('打开知识库 AI 失败', 'Failed to open Vault AI'),
+						)
+					})
+			} else {
+				commands.setView('vault-ai')
+			}
+		},
+		[commands, t],
+	)
+
+	return (
+		<MeetingsView
+			meetings={slice.meetings}
+			tags={slice.tags}
+			series={slice.series}
+			people={slice.people}
+			selectedTagId={slice.selectedTagId}
+			onSelectTag={commands.setSelectedTagId}
+			selectedSeriesId={meetingsSeriesId}
+			onSelectSeries={onSelectSeries}
+			searchQuery={meetingsQuery}
+			matchedMeetingIds={meetingsMatchIds}
+			onSearchQueryChange={onSearchQueryChange}
+			onOpenSearch={onOpenSearch}
+			activeMeetingId={slice.activeMeetingId}
+			cloudSyncConnected={slice.cloudSyncConnected}
+			localDeviceName={slice.localDeviceName}
+			helperReachable={slice.helperReachable}
+			sttConfigured={slice.sttConfigured}
+			liveRuns={slice.liveRuns}
+			busyAction={slice.busyAction}
+			onSelectMeeting={commands.selectMeeting}
+			onOpenView={commands.setView}
+			onCreateAndStart={commands.createAndStartMeeting}
+			onResumeMeeting={commands.resumeMeeting}
+			onDeleteMeeting={commands.deleteMeeting}
+			onRenameMeeting={commands.renameMeeting}
+			onUpdateMeetingMeta={commands.updateMeetingMeta}
+			onCreateSeries={commands.createSeries}
+			onRunPlugin={commands.runPlugin}
+			onOpenVaultAi={handleOpenVaultAi}
+			onOpenPerson={onOpenPerson}
+			onReveal={commands.revealArtifact}
+			notify={notify}
+		/>
+	)
+})
+
+const VaultAiViewConnected = memo(function VaultAiViewConnected({
+	onSetReviewFocus,
+	notify,
+}: {
+	onSetReviewFocus: (
+		focus: {
+			meetingId: string
+			tab?: 'notes' | 'transcript'
+			query?: string
+			seekSec?: number
+		} | null,
+	) => void
+	notify: (text: string) => void
+}) {
+	const commands = useSessionCommands()
+	const slice = useVaultAiViewSlice()
+	return (
+		<VaultAiView
+			threads={slice.threads}
+			activeThread={slice.activeThread}
+			meetings={slice.meetings}
+			tags={slice.tags}
+			series={slice.series}
+			cloudSyncConnected={slice.cloudSyncConnected}
+			onSelectThread={commands.selectVaultAiThread}
+			onCreateThread={commands.createVaultAiThread}
+			onUpdateThread={commands.updateVaultAiThread}
+			onDeleteThread={commands.deleteVaultAiThread}
+			onSendMessage={commands.sendVaultAiMessage}
+			onRegenerateMessage={commands.regenerateVaultAiMessage}
+			onOpenCitation={(citation) => {
+				const cited = slice.meetings.find((m) => m.id === citation.meetingId)
+				if (cited?.status === 'pre') {
+					onSetReviewFocus(null)
+					void commands.selectMeeting(citation.meetingId, 'upcoming')
+					return
+				}
+				if (cited?.status === 'live' || cited?.status === 'paused') {
+					onSetReviewFocus(null)
+					void commands.selectMeeting(citation.meetingId, 'live')
+					return
+				}
+				if (typeof citation.turnStartSec === 'number') {
+					onSetReviewFocus({
+						meetingId: citation.meetingId,
+						tab: 'transcript',
+						seekSec: citation.turnStartSec,
+					})
+				} else {
+					onSetReviewFocus(null)
+				}
+				void commands.selectMeeting(citation.meetingId, 'review')
+			}}
+			notify={notify}
+		/>
+	)
+})
+
+const ActionsViewConnected = memo(function ActionsViewConnected({
+	onOpenPerson,
+	notify,
+}: {
+	onOpenPerson: (personId: string) => void
+	notify: (text: string) => void
+}) {
+	const commands = useSessionCommands()
+	const slice = useActionsViewSlice()
+	return (
+		<ActionsView
+			series={slice.series}
+			people={slice.people}
+			onFetchActions={commands.fetchActions}
+			onSetActionStatus={commands.setActionStatus}
+			onSelectMeeting={commands.selectMeeting}
+			onOpenPerson={onOpenPerson}
+			notify={notify}
+		/>
+	)
+})
+
+const ReviewViewConnected = memo(function ReviewViewConnected({
+	reviewFocus,
+	onConsumeFocus,
+	onOpenPerson,
+	notify,
+}: {
+	reviewFocus: {
+		meetingId: string
+		tab?: 'notes' | 'transcript'
+		query?: string
+		seekSec?: number
+	} | null
+	onConsumeFocus: () => void
+	onOpenPerson: (personId: string) => void
+	notify: (text: string) => void
+}) {
+	const commands = useSessionCommands()
+	const slice = useReviewViewSlice()
+	return (
+		<ReviewView
+			meeting={slice.meeting}
+			meetings={slice.meetings}
+			tags={slice.tags}
+			series={slice.series}
+			people={slice.people}
+			onOverrideSpeaker={commands.overrideLiveSpeaker}
+			onOpenPerson={onOpenPerson}
+			plugins={slice.plugins}
+			liveRuns={slice.liveRuns}
+			onStartWhiteboard={commands.startWhiteboardRun}
+			onCancelPluginRun={commands.cancelPluginRun}
+			helperReachable={slice.helperReachable}
+			sttConfigured={slice.sttConfigured}
+			busyAction={slice.busyAction}
+			onToggleAction={commands.toggleAction}
+			onSubmitAnnotation={commands.submitAnnotation}
+			onRenameMeeting={commands.renameMeeting}
+			onUpdateMeetingMeta={commands.updateMeetingMeta}
+			onCreateSeries={commands.createSeries}
+			onRunPlugin={commands.runPlugin}
+			onAskCopilot={commands.askCopilot}
+			onRegenerateNotes={commands.regenerateNotes}
+			onFetchMeetingUsage={commands.fetchMeetingUsage}
+			usageRevision={slice.usageRevision}
+			lastUsageMeetingId={slice.lastUsageMeetingId}
+			docsRevision={slice.docsRevision}
+			onListDocuments={commands.listMeetingDocuments}
+			onGetDocument={commands.getMeetingDocument}
+			onPutDocument={commands.putMeetingDocument}
+			onDeleteDocument={commands.deleteMeetingDocument}
+			onInspectAudio={commands.inspectMeetingAudio}
+			onComputeTranscribe={commands.computeMeetingTranscribe}
+			onComputeFuse={commands.computeFuseTranscript}
+			onGetTranscriptRevision={commands.getMeetingTranscriptRevision}
+			onPutTranscript={commands.putMeetingTranscript}
+			onReveal={commands.revealArtifact}
+			initialFocus={reviewFocus}
+			onConsumeFocus={onConsumeFocus}
+			onCreateFollowUp={commands.createAndStartMeeting}
+			onResumeMeeting={commands.resumeMeeting}
+			onOpenView={commands.setView}
+			onBack={commands.goBack}
+			notify={notify}
+		/>
+	)
+})
+
+const PeopleViewConnected = memo(function PeopleViewConnected({
+	focusPersonId,
+	onConsumeFocusPerson,
+	notify,
+}: {
+	focusPersonId: string | null
+	onConsumeFocusPerson: () => void
+	notify: (text: string) => void
+}) {
+	const commands = useSessionCommands()
+	const slice = usePeopleViewSlice()
+	return (
+		<PeopleView
+			people={slice.people}
+			focusPersonId={focusPersonId}
+			onConsumeFocusPerson={onConsumeFocusPerson}
+			onUpsertPerson={commands.upsertPerson}
+			onUpdatePerson={commands.updatePerson}
+			onDeletePerson={commands.deletePerson}
+			onMergePeople={commands.mergePeople}
+			notify={notify}
+		/>
+	)
+})
+
+const TagsViewConnected = memo(function TagsViewConnected({
+	onFilterBySeries,
+	notify,
+}: {
+	onFilterBySeries: (seriesId: string) => void
+	notify: (text: string) => void
+}) {
+	const commands = useSessionCommands()
+	const slice = useTagsViewSlice()
+	const handleFilterByTag = useCallback(
+		(tagId: string) => {
+			commands.setSelectedTagId(tagId, true)
+		},
+		[commands],
+	)
+	return (
+		<TagsView
+			tags={slice.tags}
+			series={slice.series}
+			meetings={slice.meetings}
+			cloudSyncConnected={slice.cloudSyncConnected}
+			onCreateTag={commands.createTag}
+			onUpdateTag={commands.updateTag}
+			onReorderTags={commands.reorderTags}
+			onDeleteTag={commands.deleteTag}
+			onCreateSeries={commands.createSeries}
+			onUpdateSeries={commands.updateSeries}
+			onDeleteSeries={commands.deleteSeries}
+			onFilterByTag={handleFilterByTag}
+			onFilterBySeries={onFilterBySeries}
+			notify={notify}
+		/>
+	)
+})
+
+const StatsViewConnected = memo(function StatsViewConnected() {
+	const commands = useSessionCommands()
+	const slice = useStatsViewSlice()
+	return (
+		<StatsView
+			usageRevision={slice.usageRevision}
+			onFetchStats={commands.fetchWorkspaceStats}
+			onSelectMeeting={commands.selectMeeting}
+		/>
+	)
+})
+
+const CloudSyncViewConnected = memo(function CloudSyncViewConnected({
+	notify,
+}: {
+	notify: (text: string) => void
+}) {
+	const commands = useSessionCommands()
+	const slice = useCloudSyncViewSlice()
+	return (
+		<CloudSyncView
+			settings={slice.settings}
+			cloudSyncStatus={slice.cloudSyncStatus}
+			onFetchOverview={commands.fetchCloudSyncOverview}
+			onStartLogin={commands.startCloudSyncLogin}
+			onTriggerSyncNow={commands.triggerCloudSyncNow}
+			onLogout={commands.logoutCloudSync}
+			onRevokeDevice={commands.revokeCloudSyncDevice}
+			onSaveSettings={commands.saveSettings}
+			onTestConnection={commands.testConnection}
+			onSelectMeeting={commands.selectMeeting}
+			notify={notify}
+		/>
+	)
+})
+
+const SettingsViewConnected = memo(function SettingsViewConnected({
+	resolvedTheme,
+	onThemeChange,
+	settingsSectionId,
+	onConsumeSection,
+	notify,
+}: {
+	resolvedTheme: 'light' | 'dark'
+	onThemeChange: (next: 'light' | 'dark') => void
+	settingsSectionId: string | null
+	onConsumeSection: () => void
+	notify: (text: string) => void
+}) {
+	const commands = useSessionCommands()
+	const slice = useSettingsViewSlice()
+	const handleOpenCloudSync = useCallback(() => {
+		commands.setView('sync')
+	}, [commands])
+	return (
+		<SettingsView
+			activeTab={slice.activeTab}
+			settings={slice.settings}
+			audioIntelHealth={slice.audioIntelHealth}
+			cloudSyncStatus={slice.cloudSyncStatus}
+			glossary={slice.glossary}
+			plugins={slice.plugins}
+			theme={resolvedTheme}
+			onThemeChange={onThemeChange}
+			onSaveSettings={commands.saveSettings}
+			onTestConnection={commands.testConnection}
+			onSaveGlossary={commands.saveGlossary}
+			onRebuildIndex={commands.rebuildIndex}
+			onOpenCloudSyncView={handleOpenCloudSync}
+			initialSectionId={settingsSectionId}
+			onConsumeSection={onConsumeSection}
+			notify={notify}
+		/>
+	)
+})
+
+export function App({ store }: { store?: MeetingSessionStore } = {}) {
+	return (
+		<MeetingSessionProvider store={store}>
+			<AppShellContent />
+		</MeetingSessionProvider>
+	)
+}
+
+function AppShellContent() {
+	const commands = useSessionCommands()
+	const shell = useShellSlice()
+	const { replaceRoute, searchVault, searchMeetings, saveSettings, setSettingsTab } = commands
 	const { theme, setTheme } = useTheme()
 	const { locale, setLocale, t } = useI18n()
 	const mobile = useSyncExternalStore(subscribeMobile, isMobileViewport, serverMobileViewport)
@@ -239,6 +1031,8 @@ export function App() {
 	const menuButtonRef = useRef<HTMLButtonElement>(null)
 	const hydratedThemeRef = useRef(false)
 	const hydratedLocaleRef = useRef(false)
+
+	const paletteMeetings = usePaletteMeetingsSlice(searchOpen)
 
 	const navPartitions = useMemo<
 		Array<{
@@ -468,9 +1262,10 @@ export function App() {
 	}, [meetingsQuery, searchMeetings])
 
 	const paletteHits: VaultSearchHit[] = useMemo(() => {
+		if (!searchOpen) return []
 		const clean = searchDraft.trim()
 		if (!clean) {
-			return vm.state.meetings.slice(0, 6).map((meeting) => ({
+			return paletteMeetings.slice(0, 6).map((meeting) => ({
 				meeting,
 				score: 0,
 				matchedSources: [],
@@ -478,38 +1273,38 @@ export function App() {
 			}))
 		}
 		if (searchHits !== null) return searchHits
-		return filterMeetingsForView(vm.state.meetings, { query: clean }).map((meeting) => ({
+		return filterMeetingsForView(paletteMeetings, { query: clean }).map((meeting) => ({
 			meeting,
 			score: 50,
 			matchedSources: ['meta'],
 			excerpt: meeting.snippet || meeting.overview,
 		}))
-	}, [vm.state.meetings, searchDraft, searchHits])
+	}, [searchOpen, paletteMeetings, searchDraft, searchHits])
 
 	useEffect(() => {
 		if (!mobile) setDrawerOpen(false)
 	}, [mobile])
 
 	useEffect(() => {
-		if (!hydratedThemeRef.current && vm.state.settings?.theme) {
+		if (!hydratedThemeRef.current && shell.settingsTheme) {
 			hydratedThemeRef.current = true
 			try {
 				if (!window.localStorage.getItem('theme')) {
-					setTheme(vm.state.settings.theme)
+					setTheme(shell.settingsTheme)
 				}
 			} catch {
-				setTheme(vm.state.settings.theme)
+				setTheme(shell.settingsTheme)
 			}
 		}
-	}, [vm.state.settings?.theme, setTheme])
+	}, [shell.settingsTheme, setTheme])
 
 	useEffect(() => {
-		if (!hydratedLocaleRef.current && vm.state.settings?.locale) {
+		if (!hydratedLocaleRef.current && shell.settingsLocale) {
 			hydratedLocaleRef.current = true
 			try {
 				const stored = window.localStorage.getItem('roso-locale')
 				if (stored === 'zh' || stored === 'en') {
-					if (stored !== vm.state.settings.locale) {
+					if (stored !== shell.settingsLocale) {
 						void saveSettings({ locale: stored }).catch(() => {})
 					}
 					return
@@ -517,9 +1312,9 @@ export function App() {
 			} catch {
 				// Ignore storage access errors
 			}
-			setLocale(vm.state.settings.locale)
+			setLocale(shell.settingsLocale)
 		}
-	}, [vm.state.settings?.locale, saveSettings, setLocale])
+	}, [shell.settingsLocale, saveSettings, setLocale])
 
 	const toggleLocale = useCallback(() => {
 		const next = locale === 'zh' ? 'en' : 'zh'
@@ -539,51 +1334,16 @@ export function App() {
 		toast.success(text)
 	}, [])
 
-	const liveMeeting =
-		vm.state.activeDetail &&
-		(vm.state.activeDetail.status === 'live' || vm.state.activeDetail.status === 'paused')
-			? vm.state.activeDetail
-			: (vm.state.meetings.find((m) => m.status === 'live' || m.status === 'paused') ?? null)
-	const isLive = liveMeeting !== null
-
-	const activeTitle = vm.state.activeDetail?.title
-	const liveMeetingTitle = liveMeeting?.title
-	const liveMeetingStatus =
-		liveMeeting?.status === 'live' || liveMeeting?.status === 'paused' ? liveMeeting.status : null
-
-	const selectedTag = useMemo(
-		() =>
-			vm.state.selectedTagId
-				? (vm.state.tags.find((tag) => tag.id === vm.state.selectedTagId) ?? null)
-				: null,
-		[vm.state.selectedTagId, vm.state.tags],
-	)
-
-	const activeBreadcrumbTitle =
-		vm.state.activeView === 'live'
-			? liveMeetingTitle
-			: (activeTitle ??
-				(vm.state.activeMeetingId
-					? (vm.state.meetings.find((m) => m.id === vm.state.activeMeetingId)?.title ?? null)
-					: null))
-
-	const activeVaultAiThreadTitle =
-		vm.state.activeVaultAiThread?.title ??
-		(vm.state.activeVaultAiThreadId
-			? (vm.state.vaultAiThreads.find((th) => th.id === vm.state.activeVaultAiThreadId)?.title ??
-				null)
-			: null)
-
 	const headerBreadcrumbs = useMemo(
 		() =>
 			buildAppBreadcrumbs({
-				activeView: vm.state.activeView,
-				settingsTab: vm.state.settingsTab,
+				activeView: shell.activeView,
+				settingsTab: shell.settingsTab,
 				locale,
-				activeMeetingTitle: activeBreadcrumbTitle,
-				activeMeetingIsLive: isLive,
-				selectedTag,
-				activeVaultAiThreadTitle,
+				activeMeetingTitle: shell.activeBreadcrumbTitle,
+				activeMeetingIsLive: shell.isLive,
+				selectedTag: shell.selectedTag,
+				activeVaultAiThreadTitle: shell.activeVaultAiThreadTitle,
 			}).map((seg) => ({
 				...(seg.href ? { href: seg.href } : {}),
 				label: seg.truncate ? (
@@ -595,90 +1355,56 @@ export function App() {
 				),
 			})),
 		[
-			vm.state.activeView,
-			vm.state.settingsTab,
+			shell.activeView,
+			shell.settingsTab,
 			locale,
-			activeBreadcrumbTitle,
-			isLive,
-			selectedTag,
-			activeVaultAiThreadTitle,
+			shell.activeBreadcrumbTitle,
+			shell.isLive,
+			shell.selectedTag,
+			shell.activeVaultAiThreadTitle,
 		],
 	)
 
 	useEffect(() => {
 		document.title = formatDocumentTitle({
-			activeView: vm.state.activeView,
-			settingsTab: vm.state.settingsTab,
+			activeView: shell.activeView,
+			settingsTab: shell.settingsTab,
 			locale,
-			activeTitle: vm.state.activeView === 'vault-ai' ? activeVaultAiThreadTitle : activeTitle,
+			activeTitle:
+				shell.activeView === 'vault-ai' ? shell.activeVaultAiThreadTitle : shell.activeTitle,
 			liveMeeting:
-				liveMeetingTitle && liveMeetingStatus
-					? { title: liveMeetingTitle, status: liveMeetingStatus }
+				shell.liveMeetingTitle && shell.liveMeetingStatus
+					? { title: shell.liveMeetingTitle, status: shell.liveMeetingStatus }
 					: null,
 		})
 	}, [
-		vm.state.activeView,
-		vm.state.settingsTab,
+		shell.activeView,
+		shell.settingsTab,
 		locale,
-		activeTitle,
-		activeVaultAiThreadTitle,
-		liveMeetingTitle,
-		liveMeetingStatus,
+		shell.activeTitle,
+		shell.activeVaultAiThreadTitle,
+		shell.liveMeetingTitle,
+		shell.liveMeetingStatus,
 	])
-	const activeLiveTranslateState = useMemo(() => {
-		if (!liveMeeting) return null
-		return (
-			vm.state.liveTranslateByMeeting[liveMeeting.id] ??
-			buildFallbackLiveTranslateState(
-				liveMeeting.id,
-				liveMeeting.mode,
-				vm.state.settings,
-				vm.state.helperPlaybackSupported,
-			)
-		)
-	}, [
-		liveMeeting,
-		vm.state.liveTranslateByMeeting,
-		vm.state.settings,
-		vm.state.helperPlaybackSupported,
-	])
-	const liveTranslateAudio = useLiveTranslateAudio({
-		meetingId: liveMeeting?.id ?? null,
-		enabled: Boolean(
-			liveMeeting && liveMeeting.status === 'live' && activeLiveTranslateState?.enabled,
-		),
-		activeOutputRoute: activeLiveTranslateState?.activeOutputRoute ?? 'browser',
-		volume: activeLiveTranslateState?.volume ?? 1,
-		muted: activeLiveTranslateState?.muted ?? false,
-		flushSeq: vm.state.liveTranslateFlushSeq,
-	})
-	const upcomingMeetings = useMemo(
-		() => partitionUpcomingMeetings(vm.state.meetings).upcoming,
-		[vm.state.meetings],
-	)
-	const sttConfigured =
-		!vm.state.settings ||
-		vm.state.settings.stt.provider === 'mock' ||
-		(vm.state.settings.stt.provider === 'mai'
-			? Boolean(vm.state.settings.stt.maiBaseUrl.trim()) &&
-				Boolean(vm.state.settings.stt.hasMaiApiKey)
-			: Boolean(vm.state.settings.stt.hasApiKey))
 
-	const selectNavItem = (item: { value: AppViewTab; settingsTab?: SettingsTab }) => {
-		if (item.settingsTab) {
-			vm.setSettingsTab(item.settingsTab)
-		} else {
-			vm.setView(item.value)
-		}
-		setDrawerOpen(false)
-	}
+	const selectNavItem = useCallback(
+		(item: { value: AppViewTab; settingsTab?: SettingsTab }) => {
+			if (item.settingsTab) {
+				commands.setSettingsTab(item.settingsTab)
+			} else {
+				commands.setView(item.value)
+			}
+			setDrawerOpen(false)
+		},
+		[commands],
+	)
 
 	const openPersonProfile = useCallback(
 		(personId: string) => {
 			setFocusPersonId(personId)
-			vm.setView('people')
+			commands.setView('people')
 		},
-		[vm],
+		[commands],
 	)
 
 	const openSettingsSection = useCallback(
@@ -697,56 +1423,40 @@ export function App() {
 		[setSettingsTab],
 	)
 
-	const liveMeetingId = liveMeeting?.id ?? null
-	const { updateMeetingMode } = vm
-	const handleChangeCaptureMode = useCallback(
-		(nextMode: 'mic' | 'remote' | 'dual') => {
-			if (!liveMeetingId) return
-			void updateMeetingMode(liveMeetingId, nextMode).then(
-				() => {
-					notify(
-						t(
-							`已切换收音模式 · ${recordingModeShortLabel(nextMode)}`,
-							`Audio mode switched · ${recordingModeShortLabel(nextMode)}`,
-						),
-					)
-				},
-				(err) => {
-					toast.danger(
-						err instanceof Error
-							? err.message
-							: t('切换收音模式失败', 'Failed to switch audio mode'),
-					)
-				},
-			)
-		},
-		[liveMeetingId, updateMeetingMode, notify, t],
-	)
-
 	const handleOpenAudioSettings = useCallback(() => {
 		setSettingsTab('audio')
 	}, [setSettingsTab])
 
-	const activeDetailId = vm.state.activeDetail?.id ?? null
-	const activeDetailMode = vm.state.activeDetail?.mode ?? null
-	const activeDetailLiveTranslateState = useMemo(() => {
-		if (!activeDetailId || !activeDetailMode) return null
-		return (
-			vm.state.liveTranslateByMeeting[activeDetailId] ??
-			buildFallbackLiveTranslateState(
-				activeDetailId,
-				activeDetailMode,
-				vm.state.settings,
-				vm.state.helperPlaybackSupported,
-			)
-		)
-	}, [
-		activeDetailId,
-		activeDetailMode,
-		vm.state.liveTranslateByMeeting,
-		vm.state.settings,
-		vm.state.helperPlaybackSupported,
-	])
+	const handleOpenSearch = useCallback(() => {
+		setSearchOpen(true)
+	}, [])
+
+	const handleConsumeReviewFocus = useCallback(() => {
+		setReviewFocus(null)
+	}, [])
+
+	const handleConsumeFocusPerson = useCallback(() => {
+		setFocusPersonId(null)
+	}, [])
+
+	const handleConsumeSettingsSection = useCallback(() => {
+		setSettingsSectionId(null)
+	}, [])
+
+	const handleFilterBySeries = useCallback(
+		(seriesId: string) => {
+			setMeetingsSeriesId(seriesId)
+			commands.setView('meetings')
+		},
+		[commands],
+	)
+
+	const handleThemeChange = useCallback(
+		(next: 'light' | 'dark') => {
+			setTheme(next)
+		},
+		[setTheme],
+	)
 
 	const renderNavBody = (inDrawer: boolean) => {
 		const isCollapsedRail = !inDrawer && collapsed
@@ -758,28 +1468,28 @@ export function App() {
 			icon: typeof Library
 		}) => {
 			const active = item.settingsTab
-				? vm.state.activeView === 'settings' && vm.state.settingsTab === item.settingsTab
+				? shell.activeView === 'settings' && shell.settingsTab === item.settingsTab
 				: item.value === 'meetings'
-					? vm.state.activeView === 'meetings' || vm.state.activeView === 'review'
-					: vm.state.activeView === item.value
+					? shell.activeView === 'meetings' || shell.activeView === 'review'
+					: shell.activeView === item.value
 			const badge =
-				item.value === 'upcoming' && upcomingMeetings.length > 0 ? (
-					<Badge tone="info">{upcomingMeetings.length}</Badge>
-				) : item.value === 'live' && isLive ? (
+				item.value === 'upcoming' && shell.upcomingCount > 0 ? (
+					<Badge tone="info">{shell.upcomingCount}</Badge>
+				) : item.value === 'live' && shell.isLive ? (
 					<Badge tone="danger" dot>
 						{t('录制中', 'Live')}
 					</Badge>
-				) : item.value === 'actions' && vm.state.openActionsCount > 0 ? (
-					<Badge tone="warning">{vm.state.openActionsCount}</Badge>
-				) : item.value === 'vault-ai' && vm.state.vaultAiThreads.length > 0 ? (
-					<Badge tone="neutral">{vm.state.vaultAiThreads.length}</Badge>
-				) : item.value === 'people' && vm.state.people.length > 0 ? (
-					<Badge tone="neutral">{vm.state.people.length}</Badge>
-				) : item.value === 'tags' && vm.state.tags.length > 0 ? (
-					<Badge tone="neutral">{vm.state.tags.length}</Badge>
-				) : item.value === 'sync' && vm.state.cloudSync?.connected ? (
-					vm.state.cloudSync.pendingCount > 0 ? (
-						<Badge tone="warning">{vm.state.cloudSync.pendingCount}</Badge>
+				) : item.value === 'actions' && shell.openActionsCount > 0 ? (
+					<Badge tone="warning">{shell.openActionsCount}</Badge>
+				) : item.value === 'vault-ai' && shell.vaultAiThreadCount > 0 ? (
+					<Badge tone="neutral">{shell.vaultAiThreadCount}</Badge>
+				) : item.value === 'people' && shell.peopleCount > 0 ? (
+					<Badge tone="neutral">{shell.peopleCount}</Badge>
+				) : item.value === 'tags' && shell.tagsCount > 0 ? (
+					<Badge tone="neutral">{shell.tagsCount}</Badge>
+				) : item.value === 'sync' && shell.cloudSyncConnected ? (
+					shell.cloudSyncPendingCount > 0 ? (
+						<Badge tone="warning">{shell.cloudSyncPendingCount}</Badge>
 					) : (
 						<Badge tone="success" dot>
 							{t('已连接', 'On')}
@@ -816,7 +1526,7 @@ export function App() {
 								className="truncate"
 								title={
 									partition.key === 'vault'
-										? (vm.state.settings?.workspaceRootDir ?? partition.label)
+										? (shell.workspaceRootDir ?? partition.label)
 										: partition.label
 								}
 							>
@@ -829,33 +1539,17 @@ export function App() {
 
 				<SidebarFooter>
 					<Separator />
-					{liveMeeting ? (
-						<AudioCaptureDock
-							collapsed={isCollapsedRail}
-							mode={liveMeeting.mode}
-							paused={liveMeeting.status === 'paused'}
-							audioLevels={vm.state.audioLevels}
-							onChangeMode={handleChangeCaptureMode}
-						/>
-					) : null}
-					<SystemMonitorPanel
-						collapsed={isCollapsedRail}
-						meetings={vm.state.meetings}
-						settings={vm.state.settings}
-						helperReachable={vm.state.helperReachable}
-						audioIntelHealth={vm.state.audioIntelHealth}
-						daemonError={vm.error}
-						telemetry={vm.state.telemetry}
-						aiStatus={vm.state.aiStatus}
-					/>
+					<SidebarAudioDockLeaf collapsed={isCollapsedRail} notify={notify} />
+					<SidebarSystemMonitorLeaf collapsed={isCollapsedRail} />
 				</SidebarFooter>
 			</>
 		)
 	}
 
 	return (
-		<AppLinkNavigationContext.Provider value={vm.navigateToUrl}>
+		<AppLinkNavigationContext.Provider value={commands.navigateToUrl}>
 			<LinkProvider render={AppRouterLink}>
+				<LiveTranslateAudioDaemonLeaf activeView={shell.activeView} />
 				<SidebarProvider collapsed={collapsed} onCollapsedChange={setCollapsed}>
 					<AppShell layout="responsive">
 						<AppSkipLink href="#main-content">
@@ -928,6 +1622,11 @@ export function App() {
 								breadcrumbsLabel={t('面包屑导航', 'Breadcrumb')}
 								actions={
 									<>
+										{shell.transportMode === 'offline' ? (
+											<Badge tone="info" data-testid="standalone-offline-badge">
+												{t('离线独立模式', 'Offline Standalone')}
+											</Badge>
+										) : null}
 										<ProjectLinks
 											github="nocoo/roso"
 											hexly="roso"
@@ -939,21 +1638,21 @@ export function App() {
 										<HeaderAction
 											data-testid="cloud-sync-header-action"
 											label={
-												vm.state.cloudSync?.connected
-													? vm.state.cloudSync.phase === 'syncing'
+												shell.cloudSyncConnected
+													? shell.cloudSyncPhase === 'syncing'
 														? t('云端同步中… 点击查看详情', 'Cloud sync running… View details')
 														: t(
-																`云端同步已连接 (${vm.state.cloudSync.userEmail}) · 点击查看状态`,
-																`Cloud sync connected (${vm.state.cloudSync.userEmail}) · View status`,
+																`云端同步已连接 (${shell.cloudSyncEmail}) · 点击查看状态`,
+																`Cloud sync connected (${shell.cloudSyncEmail}) · View status`,
 															)
 													: t('云端同步（未登录）· 点击查看', 'Cloud Sync (signed out) · Open')
 											}
 											onClick={() => {
-												vm.setView('sync')
+												commands.setView('sync')
 											}}
 										>
-											{vm.state.cloudSync?.connected ? (
-												vm.state.cloudSync.phase === 'syncing' ? (
+											{shell.cloudSyncConnected ? (
+												shell.cloudSyncPhase === 'syncing' ? (
 													<RefreshCw className="animate-spin" />
 												) : (
 													<Cloud className="text-basalt-success" />
@@ -993,312 +1692,74 @@ export function App() {
 
 							<div className="flex min-h-0 min-w-0 flex-1 flex-col md:px-basalt-layout-sm md:pb-basalt-layout-sm">
 								<ContentIsland className="flex flex-col">
-									{vm.state.activeView === 'upcoming' ? (
-										<UpcomingView
-											meetings={vm.state.meetings}
-											tags={vm.state.tags}
-											series={vm.state.series}
-											people={vm.state.people}
-											initialMeetingId={vm.state.activeMeetingId}
-											sttConfigured={sttConfigured}
-											busyAction={vm.busyAction}
-											onCreateScheduled={vm.createScheduledMeeting}
-											onUpdateMeetingDetails={vm.updateMeetingDetails}
-											onPutMeetingDoc={vm.putMeetingDocument}
-											onFetchContextMarkdown={vm.fetchMeetingContextMarkdown}
-											onCreateSeries={vm.createSeries}
-											onResumeMeeting={vm.resumeMeeting}
-											onOpenMeeting={(meetingId) => void vm.selectMeeting(meetingId)}
+									{shell.activeView === 'upcoming' ? (
+										<UpcomingViewConnected
 											onOpenPerson={openPersonProfile}
-											onDeleteMeeting={vm.deleteMeeting}
 											onOpenSettingsSection={openSettingsSection}
 											notify={notify}
 										/>
 									) : null}
 
-									{vm.state.activeView === 'meetings' ? (
-										<MeetingsView
-											meetings={vm.state.meetings}
-											tags={vm.state.tags}
-											series={vm.state.series}
-											people={vm.state.people}
-											selectedTagId={vm.state.selectedTagId}
-											onSelectTag={vm.setSelectedTagId}
-											selectedSeriesId={meetingsSeriesId}
+									{shell.activeView === 'meetings' ? (
+										<MeetingsViewConnected
+											meetingsQuery={meetingsQuery}
+											meetingsMatchIds={meetingsMatchIds}
+											meetingsSeriesId={meetingsSeriesId}
 											onSelectSeries={setMeetingsSeriesId}
-											searchQuery={meetingsQuery}
-											matchedMeetingIds={meetingsMatchIds}
 											onSearchQueryChange={setMeetingsQuery}
-											onOpenSearch={() => setSearchOpen(true)}
-											activeMeetingId={vm.state.activeMeetingId}
-											cloudSyncConnected={Boolean(vm.state.cloudSync?.connected)}
-											localDeviceName={vm.state.settings?.cloudSync.deviceName ?? ''}
-											helperReachable={vm.state.helperReachable}
-											sttConfigured={sttConfigured}
-											liveRuns={vm.state.pluginRuns}
-											busyAction={vm.busyAction}
-											onSelectMeeting={vm.selectMeeting}
-											onOpenView={vm.setView}
-											onCreateAndStart={vm.createAndStartMeeting}
-											onResumeMeeting={vm.resumeMeeting}
-											onDeleteMeeting={vm.deleteMeeting}
-											onRenameMeeting={vm.renameMeeting}
-											onUpdateMeetingMeta={vm.updateMeetingMeta}
-											onCreateSeries={vm.createSeries}
-											onRunPlugin={vm.runPlugin}
-											onOpenVaultAi={(meetingIds) => {
-												if (meetingIds && meetingIds.length > 0) {
-													void vm
-														.createVaultAiThread({
-															title: t(
-																`分析已选 ${meetingIds.length} 场会议`,
-																`Analyze ${meetingIds.length} selected meetings`,
-															),
-															mode: meetingIds.length > 1 ? 'compare' : 'qa',
-															scope: {
-																range: 'all',
-																scene: null,
-																seriesId: null,
-																tagIds: [],
-																meetingIds,
-															},
-														})
-														.catch((err) => {
-															toast.danger(
-																err instanceof Error
-																	? err.message
-																	: t('打开知识库 AI 失败', 'Failed to open Vault AI'),
-															)
-														})
-												} else {
-													vm.setView('vault-ai')
-												}
-											}}
-											onOpenPerson={openPersonProfile}
-											onReveal={vm.revealArtifact}
-											notify={notify}
-										/>
-									) : null}
-
-									{vm.state.activeView === 'vault-ai' ? (
-										<VaultAiView
-											threads={vm.state.vaultAiThreads}
-											activeThread={vm.state.activeVaultAiThread}
-											meetings={vm.state.meetings}
-											tags={vm.state.tags}
-											series={vm.state.series}
-											cloudSyncConnected={Boolean(vm.state.cloudSync?.connected)}
-											onSelectThread={vm.selectVaultAiThread}
-											onCreateThread={vm.createVaultAiThread}
-											onUpdateThread={vm.updateVaultAiThread}
-											onDeleteThread={vm.deleteVaultAiThread}
-											onSendMessage={vm.sendVaultAiMessage}
-											onRegenerateMessage={vm.regenerateVaultAiMessage}
-											onOpenCitation={(citation) => {
-												const cited = vm.state.meetings.find((m) => m.id === citation.meetingId)
-												if (cited?.status === 'pre') {
-													setReviewFocus(null)
-													void vm.selectMeeting(citation.meetingId, 'upcoming')
-													return
-												}
-												if (cited?.status === 'live' || cited?.status === 'paused') {
-													setReviewFocus(null)
-													void vm.selectMeeting(citation.meetingId, 'live')
-													return
-												}
-												if (typeof citation.turnStartSec === 'number') {
-													setReviewFocus({
-														meetingId: citation.meetingId,
-														tab: 'transcript',
-														seekSec: citation.turnStartSec,
-													})
-												} else {
-													setReviewFocus(null)
-												}
-												void vm.selectMeeting(citation.meetingId, 'review')
-											}}
-											notify={notify}
-										/>
-									) : null}
-
-									{vm.state.activeView === 'actions' ? (
-										<ActionsView
-											series={vm.state.series}
-											people={vm.state.people}
-											onFetchActions={vm.fetchActions}
-											onSetActionStatus={vm.setActionStatus}
-											onSelectMeeting={vm.selectMeeting}
+											onOpenSearch={handleOpenSearch}
 											onOpenPerson={openPersonProfile}
 											notify={notify}
 										/>
 									) : null}
 
-									{vm.state.activeView === 'live' ? (
-										<LiveView
-											meeting={vm.state.activeDetail}
-											upcomingMeetings={upcomingMeetings}
-											people={vm.state.people}
-											sttConfigured={sttConfigured}
-											interimByTrack={vm.state.interimByTrack}
-											recentCommittedTurnIds={vm.state.recentCommittedTurnIds}
-											audioLevels={vm.state.audioLevels}
-											aiStatus={vm.state.aiStatus}
-											idleWarning={vm.state.idleWarning}
-											autoEndPrompt={vm.state.autoEndPrompt}
-											settings={vm.state.settings}
-											audioIntelHealth={vm.state.audioIntelHealth}
-											telemetry={vm.state.telemetry}
-											glossary={vm.state.glossary}
-											busyAction={vm.busyAction}
-											onCreateAndStart={vm.createAndStartMeeting}
-											onResumeMeeting={vm.resumeMeeting}
-											onPauseOrResume={vm.pauseOrResumeLive}
-											onEnd={vm.endLiveMeeting}
-											onDiscard={vm.discardLiveMeeting}
-											onKeepAlive={vm.keepAliveMeeting}
-											onOverrideSpeaker={vm.overrideLiveSpeaker}
-											onLinkPerson={vm.linkPersonToMeeting}
+									{shell.activeView === 'vault-ai' ? (
+										<VaultAiViewConnected onSetReviewFocus={setReviewFocus} notify={notify} />
+									) : null}
+
+									{shell.activeView === 'actions' ? (
+										<ActionsViewConnected onOpenPerson={openPersonProfile} notify={notify} />
+									) : null}
+
+									{shell.activeView === 'live' ? (
+										<LiveViewConnected
 											onOpenPerson={openPersonProfile}
-											onUpdateTranslation={vm.updateMeetingTranslation}
-											liveTranslateState={activeDetailLiveTranslateState}
-											liveTranslateAudio={liveTranslateAudio}
-											helperPlaybackSupported={vm.state.helperPlaybackSupported}
-											onUpdateLiveTranslate={vm.updateMeetingLiveTranslate}
-											onFlushLiveTranslate={vm.flushMeetingLiveTranslate}
-											onToggleAction={vm.toggleAction}
-											onSubmitAnnotation={vm.submitAnnotation}
-											onAskCopilot={vm.askCopilot}
-											onOpenView={vm.setView}
 											onOpenAudioSettings={handleOpenAudioSettings}
-											onBack={vm.goBack}
 											notify={notify}
 										/>
 									) : null}
 
-									{vm.state.activeView === 'review' ? (
-										<ReviewView
-											meeting={vm.state.activeDetail}
-											meetings={vm.state.meetings}
-											tags={vm.state.tags}
-											series={vm.state.series}
-											people={vm.state.people}
-											onOverrideSpeaker={vm.overrideLiveSpeaker}
+									{shell.activeView === 'review' ? (
+										<ReviewViewConnected
+											reviewFocus={reviewFocus}
+											onConsumeFocus={handleConsumeReviewFocus}
 											onOpenPerson={openPersonProfile}
-											plugins={vm.state.plugins}
-											liveRuns={vm.state.pluginRuns}
-											onStartWhiteboard={vm.startWhiteboardRun}
-											onCancelPluginRun={vm.cancelPluginRun}
-											helperReachable={vm.state.helperReachable}
-											sttConfigured={sttConfigured}
-											busyAction={vm.busyAction}
-											onToggleAction={vm.toggleAction}
-											onSubmitAnnotation={vm.submitAnnotation}
-											onRenameMeeting={vm.renameMeeting}
-											onUpdateMeetingMeta={vm.updateMeetingMeta}
-											onCreateSeries={vm.createSeries}
-											onRunPlugin={vm.runPlugin}
-											onAskCopilot={vm.askCopilot}
-											onRegenerateNotes={vm.regenerateNotes}
-											onFetchMeetingUsage={vm.fetchMeetingUsage}
-											usageRevision={vm.state.usageRevision}
-											lastUsageMeetingId={vm.state.lastUsageMeetingId}
-											docsRevision={vm.state.docsRevision}
-											onListDocuments={vm.listMeetingDocuments}
-											onGetDocument={vm.getMeetingDocument}
-											onPutDocument={vm.putMeetingDocument}
-											onDeleteDocument={vm.deleteMeetingDocument}
-											onInspectAudio={vm.inspectMeetingAudio}
-											onComputeTranscribe={vm.computeMeetingTranscribe}
-											onComputeFuse={vm.computeFuseTranscript}
-											onGetTranscriptRevision={vm.getMeetingTranscriptRevision}
-											onPutTranscript={vm.putMeetingTranscript}
-											onReveal={vm.revealArtifact}
-											initialFocus={reviewFocus}
-											onConsumeFocus={() => setReviewFocus(null)}
-											onCreateFollowUp={vm.createAndStartMeeting}
-											onResumeMeeting={vm.resumeMeeting}
-											onOpenView={vm.setView}
-											onBack={vm.goBack}
 											notify={notify}
 										/>
 									) : null}
 
-									{vm.state.activeView === 'people' ? (
-										<PeopleView
-											people={vm.state.people}
+									{shell.activeView === 'people' ? (
+										<PeopleViewConnected
 											focusPersonId={focusPersonId}
-											onConsumeFocusPerson={() => setFocusPersonId(null)}
-											onUpsertPerson={vm.upsertPerson}
-											onUpdatePerson={vm.updatePerson}
-											onDeletePerson={vm.deletePerson}
-											onMergePeople={vm.mergePeople}
+											onConsumeFocusPerson={handleConsumeFocusPerson}
 											notify={notify}
 										/>
 									) : null}
 
-									{vm.state.activeView === 'tags' ? (
-										<TagsView
-											tags={vm.state.tags}
-											series={vm.state.series}
-											meetings={vm.state.meetings}
-											cloudSyncConnected={Boolean(vm.state.cloudSync?.connected)}
-											onCreateTag={vm.createTag}
-											onUpdateTag={vm.updateTag}
-											onReorderTags={vm.reorderTags}
-											onDeleteTag={vm.deleteTag}
-											onCreateSeries={vm.createSeries}
-											onUpdateSeries={vm.updateSeries}
-											onDeleteSeries={vm.deleteSeries}
-											onFilterByTag={(tagId) => vm.setSelectedTagId(tagId, true)}
-											onFilterBySeries={(seriesId) => {
-												setMeetingsSeriesId(seriesId)
-												vm.setView('meetings')
-											}}
-											notify={notify}
-										/>
+									{shell.activeView === 'tags' ? (
+										<TagsViewConnected onFilterBySeries={handleFilterBySeries} notify={notify} />
 									) : null}
 
-									{vm.state.activeView === 'stats' ? (
-										<StatsView
-											usageRevision={vm.state.usageRevision}
-											onFetchStats={vm.fetchWorkspaceStats}
-											onSelectMeeting={vm.selectMeeting}
-										/>
-									) : null}
+									{shell.activeView === 'stats' ? <StatsViewConnected /> : null}
 
-									{vm.state.activeView === 'sync' ? (
-										<CloudSyncView
-											settings={vm.state.settings}
-											cloudSyncStatus={vm.state.cloudSync}
-											onFetchOverview={vm.fetchCloudSyncOverview}
-											onStartLogin={vm.startCloudSyncLogin}
-											onTriggerSyncNow={vm.triggerCloudSyncNow}
-											onLogout={vm.logoutCloudSync}
-											onRevokeDevice={vm.revokeCloudSyncDevice}
-											onSaveSettings={vm.saveSettings}
-											onTestConnection={vm.testConnection}
-											onSelectMeeting={vm.selectMeeting}
-											notify={notify}
-										/>
-									) : null}
+									{shell.activeView === 'sync' ? <CloudSyncViewConnected notify={notify} /> : null}
 
-									{vm.state.activeView === 'settings' ? (
-										<SettingsView
-											activeTab={vm.state.settingsTab}
-											settings={vm.state.settings}
-											audioIntelHealth={vm.state.audioIntelHealth}
-											cloudSyncStatus={vm.state.cloudSync}
-											glossary={vm.state.glossary}
-											plugins={vm.state.plugins}
-											theme={resolvedTheme}
-											onThemeChange={(next) => setTheme(next)}
-											onSaveSettings={vm.saveSettings}
-											onTestConnection={vm.testConnection}
-											onSaveGlossary={vm.saveGlossary}
-											onRebuildIndex={vm.rebuildIndex}
-											onOpenCloudSyncView={() => vm.setView('sync')}
-											initialSectionId={settingsSectionId}
-											onConsumeSection={() => setSettingsSectionId(null)}
+									{shell.activeView === 'settings' ? (
+										<SettingsViewConnected
+											resolvedTheme={resolvedTheme}
+											onThemeChange={handleThemeChange}
+											settingsSectionId={settingsSectionId}
+											onConsumeSection={handleConsumeSettingsSection}
 											notify={notify}
 										/>
 									) : null}
@@ -1342,7 +1803,7 @@ export function App() {
 										value={`filter-${searchDraft}`}
 										onSelect={() => {
 											setMeetingsQuery(searchDraft.trim())
-											vm.setView('meetings')
+											commands.setView('meetings')
 											setSearchOpen(false)
 										}}
 									>
@@ -1359,14 +1820,16 @@ export function App() {
 										onSelect={() => {
 											const q = searchDraft.trim()
 											setSearchOpen(false)
-											vm.setView('vault-ai')
-											void vm.sendVaultAiMessage({ threadId: null, question: q }).catch((err) => {
-												toast.danger(
-													err instanceof Error
-														? err.message
-														: t('知识库 AI 提问失败', 'Vault AI request failed'),
-												)
-											})
+											commands.setView('vault-ai')
+											void commands
+												.sendVaultAiMessage({ threadId: null, question: q })
+												.catch((err) => {
+													toast.danger(
+														err instanceof Error
+															? err.message
+															: t('知识库 AI 提问失败', 'Vault AI request failed'),
+													)
+												})
 										}}
 									>
 										<Sparkles className="size-basalt-icon-lg shrink-0 text-basalt-link" />
@@ -1414,7 +1877,7 @@ export function App() {
 													const cleanQ = searchDraft.trim()
 													setSearchOpen(false)
 													if (targetView === 'upcoming') {
-														vm.setView('upcoming')
+														commands.setView('upcoming')
 														return
 													}
 													if (jumpToTranscript && hit.matchedTurn) {
@@ -1427,7 +1890,7 @@ export function App() {
 													} else {
 														setReviewFocus(null)
 													}
-													void vm.selectMeeting(meeting.id, targetView)
+													void commands.selectMeeting(meeting.id, targetView)
 												}}
 											>
 												{targetView === 'live' ? (

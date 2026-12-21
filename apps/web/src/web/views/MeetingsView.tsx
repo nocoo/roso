@@ -265,14 +265,25 @@ export function MeetingsView({
 
 	const { upcoming, history } = useMemo(() => partitionUpcomingMeetings(visible), [visible])
 
-	const days = useMemo(
-		() => [...new Set(history.map((m) => formatDayGroup(m.createdAt, locale)))],
-		[history, locale],
-	)
+	const dayGroups = useMemo(() => {
+		const grouped = new Map<string, MeetingSummary[]>()
+		for (const m of history) {
+			const day = formatDayGroup(m.createdAt, locale)
+			const bucket = grouped.get(day)
+			if (bucket) {
+				bucket.push(m)
+			} else {
+				grouped.set(day, [m])
+			}
+		}
+		return [...grouped.entries()]
+	}, [history, locale])
+
+	const selectedSet = useMemo(() => new Set(selected), [selected])
 
 	const active = visible.find((m) => m.id === activeMeetingId) ?? visible[0]
 	const allVisibleSelected =
-		visible.length > 0 && visible.every((meeting) => selected.includes(meeting.id))
+		visible.length > 0 && visible.every((meeting) => selectedSet.has(meeting.id))
 
 	const toggleSelect = (id: string) => {
 		setSelected((list) => (list.includes(id) ? list.filter((item) => item !== id) : [...list, id]))
@@ -609,7 +620,7 @@ export function MeetingsView({
 									<div className="flex flex-col gap-0.5" data-testid="up-next-list">
 										{upcoming.map((meeting) => {
 											const isCurrent = meeting.id === active?.id
-											const isChecked = selected.includes(meeting.id)
+											const isChecked = selectedSet.has(meeting.id)
 											const firstTagColor = meeting.tagIds
 												.map((tid) => tagById.get(tid)?.color)
 												.find(Boolean)
@@ -709,173 +720,171 @@ export function MeetingsView({
 								</SectionRule>
 							) : null}
 
-							{days.map((day) => (
+							{dayGroups.map(([day, dayMeetings]) => (
 								<SectionRule key={day} title={day}>
 									<div className="flex flex-col gap-0.5">
-										{history
-											.filter((m) => formatDayGroup(m.createdAt, locale) === day)
-											.map((meeting) => {
-												const isCurrent = meeting.id === active?.id
-												const isChecked = selected.includes(meeting.id)
-												const firstTagColor = meeting.tagIds
-													.map((tid) => tagById.get(tid)?.color)
-													.find(Boolean)
-												const rowAccent =
-													meeting.seriesColor ?? firstTagColor ?? sceneAccentColor(meeting.scene)
-												const showRemoteDevice = Boolean(
-													meeting.sourceDeviceName &&
-													localDeviceName &&
-													meeting.sourceDeviceName !== localDeviceName,
-												)
-												const resolvedTags = meeting.tagIds
-													.map((tid) => tagById.get(tid))
-													.filter((tag): tag is WorkspaceTag => Boolean(tag))
-												const visibleTags = resolvedTags.slice(0, 3)
-												const extraTagCount = Math.max(0, resolvedTags.length - visibleTags.length)
-												const hasMetaBadges = Boolean(
-													meeting.seriesName || showRemoteDevice || visibleTags.length > 0,
-												)
-												const hasSubrow = Boolean(meeting.snippet || hasMetaBadges)
-												return (
-													<div
-														key={meeting.id}
-														data-accent={rowAccent}
-														className={`roso-meeting-row ${isCurrent && !selectMode ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
+										{dayMeetings.map((meeting) => {
+											const isCurrent = meeting.id === active?.id
+											const isChecked = selectedSet.has(meeting.id)
+											const firstTagColor = meeting.tagIds
+												.map((tid) => tagById.get(tid)?.color)
+												.find(Boolean)
+											const rowAccent =
+												meeting.seriesColor ?? firstTagColor ?? sceneAccentColor(meeting.scene)
+											const showRemoteDevice = Boolean(
+												meeting.sourceDeviceName &&
+												localDeviceName &&
+												meeting.sourceDeviceName !== localDeviceName,
+											)
+											const resolvedTags = meeting.tagIds
+												.map((tid) => tagById.get(tid))
+												.filter((tag): tag is WorkspaceTag => Boolean(tag))
+											const visibleTags = resolvedTags.slice(0, 3)
+											const extraTagCount = Math.max(0, resolvedTags.length - visibleTags.length)
+											const hasMetaBadges = Boolean(
+												meeting.seriesName || showRemoteDevice || visibleTags.length > 0,
+											)
+											const hasSubrow = Boolean(meeting.snippet || hasMetaBadges)
+											return (
+												<div
+													key={meeting.id}
+													data-accent={rowAccent}
+													className={`roso-meeting-row ${isCurrent && !selectMode ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
+												>
+													{selectMode ? (
+														<div className="flex shrink-0 items-center pt-0.5">
+															<Checkbox
+																aria-label={t(`选择 ${meeting.title}`, `Select ${meeting.title}`)}
+																checked={isChecked}
+																onCheckedChange={() => toggleSelect(meeting.id)}
+															/>
+														</div>
+													) : null}
+													<button
+														type="button"
+														className="roso-meeting-trigger basalt-focus"
+														aria-current={isCurrent && !selectMode ? 'true' : undefined}
+														onClick={() => {
+															if (selectMode) {
+																toggleSelect(meeting.id)
+															} else {
+																void onSelectMeeting(meeting.id)
+															}
+														}}
 													>
-														{selectMode ? (
-															<div className="flex shrink-0 items-center pt-0.5">
-																<Checkbox
-																	aria-label={t(`选择 ${meeting.title}`, `Select ${meeting.title}`)}
-																	checked={isChecked}
-																	onCheckedChange={() => toggleSelect(meeting.id)}
-																/>
-															</div>
-														) : null}
-														<button
-															type="button"
-															className="roso-meeting-trigger basalt-focus"
-															aria-current={isCurrent && !selectMode ? 'true' : undefined}
-															onClick={() => {
-																if (selectMode) {
-																	toggleSelect(meeting.id)
-																} else {
-																	void onSelectMeeting(meeting.id)
-																}
-															}}
-														>
-															<span className="roso-meeting-time shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
-																{formatClockHm(meeting.createdAt)}
-															</span>
-															<span className="roso-meeting-body">
-																<span className="roso-meeting-top">
-																	<span className="roso-meeting-title" title={meeting.title}>
-																		{highlight(meeting.title, searchQuery)}
-																	</span>
-																	<span className="roso-meeting-aside">
-																		{meeting.status === 'live' || meeting.status === 'paused' ? (
+														<span className="roso-meeting-time shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
+															{formatClockHm(meeting.createdAt)}
+														</span>
+														<span className="roso-meeting-body">
+															<span className="roso-meeting-top">
+																<span className="roso-meeting-title" title={meeting.title}>
+																	{highlight(meeting.title, searchQuery)}
+																</span>
+																<span className="roso-meeting-aside">
+																	{meeting.status === 'live' || meeting.status === 'paused' ? (
+																		<Badge
+																			tone={meeting.status === 'paused' ? 'warning' : 'danger'}
+																			dot
+																			className="shrink-0 whitespace-nowrap"
+																		>
+																			{meeting.status === 'paused'
+																				? t('已暂停', 'Paused')
+																				: t('录制中', 'Live')}
+																		</Badge>
+																	) : (
+																		<span className="roso-meeting-duration shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
+																			{formatDurationClock(meeting.durationSec)}
+																		</span>
+																	)}
+																	{meeting.status !== 'live' && meeting.status !== 'paused' ? (
+																		meeting.syncStatus === 'synced' ? (
 																			<Badge
-																				tone={meeting.status === 'paused' ? 'warning' : 'danger'}
-																				dot
+																				tone="success"
 																				className="shrink-0 whitespace-nowrap"
+																				data-testid="meeting-sync-badge"
+																				data-sync-status="synced"
 																			>
-																				{meeting.status === 'paused'
-																					? t('已暂停', 'Paused')
-																					: t('录制中', 'Live')}
+																				<Cloud className="size-basalt-icon-sm shrink-0" />
+																				{t('已同步', 'Synced')}
+																			</Badge>
+																		) : meeting.syncStatus === 'pending' ? (
+																			<Badge
+																				tone="warning"
+																				className="shrink-0 whitespace-nowrap"
+																				data-testid="meeting-sync-badge"
+																				data-sync-status="pending"
+																			>
+																				<CloudUpload className="size-basalt-icon-sm shrink-0" />
+																				{t('待同步', 'Pending')}
 																			</Badge>
 																		) : (
-																			<span className="roso-meeting-duration shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
-																				{formatDurationClock(meeting.durationSec)}
-																			</span>
-																		)}
-																		{meeting.status !== 'live' && meeting.status !== 'paused' ? (
-																			meeting.syncStatus === 'synced' ? (
-																				<Badge
-																					tone="success"
-																					className="shrink-0 whitespace-nowrap"
-																					data-testid="meeting-sync-badge"
-																					data-sync-status="synced"
+																			<Badge
+																				tone="neutral"
+																				className="shrink-0 whitespace-nowrap"
+																				data-testid="meeting-sync-badge"
+																				data-sync-status="local"
+																			>
+																				<CloudOff className="size-basalt-icon-sm shrink-0" />
+																				{t('未同步', 'Local')}
+																			</Badge>
+																		)
+																	) : null}
+																	<TagBadge
+																		name={getSceneLabel(meeting.scene, locale)}
+																		color={sceneAccentColor(meeting.scene)}
+																		size="sm"
+																	/>
+																</span>
+															</span>
+															{hasSubrow ? (
+																<span className="roso-meeting-subrow">
+																	{meeting.snippet ? (
+																		<span className="roso-meeting-snippet">
+																			{highlight(meeting.snippet, searchQuery)}
+																		</span>
+																	) : null}
+																	{hasMetaBadges ? (
+																		<span className="roso-meeting-meta">
+																			{meeting.seriesName ? (
+																				<span
+																					className="roso-series-pill shrink-0 whitespace-nowrap"
+																					data-series-color={meeting.seriesColor ?? 'neutral'}
 																				>
-																					<Cloud className="size-basalt-icon-sm shrink-0" />
-																					{t('已同步', 'Synced')}
+																					<span className="roso-series-dot" />
+																					<span>{meeting.seriesName}</span>
+																				</span>
+																			) : null}
+																			{showRemoteDevice ? (
+																				<Badge tone="info" className="shrink-0 whitespace-nowrap">
+																					<Laptop className="size-basalt-icon-sm shrink-0" />
+																					{meeting.sourceDeviceName}
 																				</Badge>
-																			) : meeting.syncStatus === 'pending' ? (
-																				<Badge
-																					tone="warning"
-																					className="shrink-0 whitespace-nowrap"
-																					data-testid="meeting-sync-badge"
-																					data-sync-status="pending"
-																				>
-																					<CloudUpload className="size-basalt-icon-sm shrink-0" />
-																					{t('待同步', 'Pending')}
-																				</Badge>
-																			) : (
+																			) : null}
+																			{visibleTags.map((tag) => (
+																				<TagBadge
+																					key={tag.id}
+																					name={tag.name}
+																					color={tag.color}
+																					size="sm"
+																				/>
+																			))}
+																			{extraTagCount > 0 ? (
 																				<Badge
 																					tone="neutral"
 																					className="shrink-0 whitespace-nowrap"
-																					data-testid="meeting-sync-badge"
-																					data-sync-status="local"
 																				>
-																					<CloudOff className="size-basalt-icon-sm shrink-0" />
-																					{t('未同步', 'Local')}
+																					+{extraTagCount}
 																				</Badge>
-																			)
-																		) : null}
-																		<TagBadge
-																			name={getSceneLabel(meeting.scene, locale)}
-																			color={sceneAccentColor(meeting.scene)}
-																			size="sm"
-																		/>
-																	</span>
+																			) : null}
+																		</span>
+																	) : null}
 																</span>
-																{hasSubrow ? (
-																	<span className="roso-meeting-subrow">
-																		{meeting.snippet ? (
-																			<span className="roso-meeting-snippet">
-																				{highlight(meeting.snippet, searchQuery)}
-																			</span>
-																		) : null}
-																		{hasMetaBadges ? (
-																			<span className="roso-meeting-meta">
-																				{meeting.seriesName ? (
-																					<span
-																						className="roso-series-pill shrink-0 whitespace-nowrap"
-																						data-series-color={meeting.seriesColor ?? 'neutral'}
-																					>
-																						<span className="roso-series-dot" />
-																						<span>{meeting.seriesName}</span>
-																					</span>
-																				) : null}
-																				{showRemoteDevice ? (
-																					<Badge tone="info" className="shrink-0 whitespace-nowrap">
-																						<Laptop className="size-basalt-icon-sm shrink-0" />
-																						{meeting.sourceDeviceName}
-																					</Badge>
-																				) : null}
-																				{visibleTags.map((tag) => (
-																					<TagBadge
-																						key={tag.id}
-																						name={tag.name}
-																						color={tag.color}
-																						size="sm"
-																					/>
-																				))}
-																				{extraTagCount > 0 ? (
-																					<Badge
-																						tone="neutral"
-																						className="shrink-0 whitespace-nowrap"
-																					>
-																						+{extraTagCount}
-																					</Badge>
-																				) : null}
-																			</span>
-																		) : null}
-																	</span>
-																) : null}
-															</span>
-														</button>
-													</div>
-												)
-											})}
+															) : null}
+														</span>
+													</button>
+												</div>
+											)
+										})}
 									</div>
 								</SectionRule>
 							))}
