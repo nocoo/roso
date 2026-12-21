@@ -27,6 +27,7 @@ import { TagBadge } from '@nocoo/basalt/components/tag-badge'
 import {
 	ArrowLeft,
 	ArrowUp,
+	AudioLines,
 	BookPlus,
 	Check,
 	ChevronDown,
@@ -54,7 +55,14 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { getSceneLabel, getSceneTemplate } from '../../shared/sceneTemplates.ts'
 import type {
 	AudioTrack,
+	ComputeTranscribeEngine,
+	ComputeTranscribePhrase,
+	ComputeTranscribeResult,
+	MeetingAudioInfo,
 	MeetingDetail,
+	MeetingDocKind,
+	MeetingDocRecord,
+	MeetingDocSummary,
 	MeetingSeries,
 	MeetingSummary,
 	MeetingUsageSummary,
@@ -62,11 +70,14 @@ import type {
 	PluginManifest,
 	PluginRunRecord,
 	PluginScope,
+	TranscriptTurn,
 	UserAnnotation,
 	WorkspaceTag,
 } from '../../shared/types.ts'
+import { ExternalReportsSection } from '../components/ExternalReportsSection.tsx'
 import { MarkdownContent } from '../components/MarkdownContent.tsx'
 import { MeetingUsageCard } from '../components/MeetingUsageCard.tsx'
+import { MultiAsrModal } from '../components/MultiAsrModal.tsx'
 import { InlinePersonTag, PersonAvatar, PersonHoverCard } from '../components/PersonAvatar.tsx'
 import {
 	type BuiltinPluginId,
@@ -146,6 +157,16 @@ export function ReviewView({
 	onFetchMeetingUsage,
 	usageRevision = 0,
 	lastUsageMeetingId = null,
+	docsRevision = 0,
+	onListDocuments,
+	onGetDocument,
+	onPutDocument,
+	onDeleteDocument,
+	onInspectAudio,
+	onComputeTranscribe,
+	onComputeFuse,
+	onGetTranscriptRevision,
+	onPutTranscript,
 	onReveal,
 	initialFocus,
 	onConsumeFocus,
@@ -198,6 +219,50 @@ export function ReviewView({
 	onFetchMeetingUsage?: (meetingId: string) => Promise<MeetingUsageSummary>
 	usageRevision?: number
 	lastUsageMeetingId?: string | null
+	docsRevision?: number
+	onListDocuments?: (meetingId: string, kind?: MeetingDocKind) => Promise<MeetingDocSummary[]>
+	onGetDocument?: (meetingId: string, slug: string) => Promise<MeetingDocRecord>
+	onPutDocument?: (
+		meetingId: string,
+		slug: string,
+		payload: {
+			kind: MeetingDocKind
+			title?: string
+			content: string
+			source?: string
+			sortOrder?: number
+			sourceTranscriptRevision?: number
+			ifMatchRevision?: number
+		},
+	) => Promise<unknown>
+	onDeleteDocument?: (meetingId: string, slug: string, ifMatchRevision: number) => Promise<void>
+	onInspectAudio?: (meetingId: string) => Promise<MeetingAudioInfo>
+	onComputeTranscribe?: (
+		meetingId: string,
+		input: { track: AudioTrack; engine: ComputeTranscribeEngine },
+		signal?: AbortSignal,
+	) => Promise<ComputeTranscribeResult>
+	onComputeFuse?: (
+		meetingId: string,
+		input: {
+			track: AudioTrack
+			candidates: Array<{ engine: ComputeTranscribeEngine; phrases: ComputeTranscribePhrase[] }>
+			baseTurns: TranscriptTurn[]
+			locale: 'zh' | 'en'
+		},
+		signal?: AbortSignal,
+	) => Promise<{ turns: TranscriptTurn[]; fallbackUsed: boolean }>
+	onGetTranscriptRevision?: (
+		meetingId: string,
+	) => Promise<{ revision: number; turns: TranscriptTurn[] }>
+	onPutTranscript?: (
+		meetingId: string,
+		payload: {
+			ifMatchRevision: number
+			completeSnapshot: true
+			turns: TranscriptTurn[]
+		},
+	) => Promise<{ revision: number; turns: TranscriptTurn[] }>
 	onReveal?: (relPath: string) => Promise<{ fullPath: string }>
 	initialFocus?: {
 		meetingId: string
@@ -229,6 +294,7 @@ export function ReviewView({
 	const [copilotDraft, setCopilotDraft] = useState('')
 	const [copilotAsking, setCopilotAsking] = useState(false)
 	const [runningPlugin, setRunningPlugin] = useState<BuiltinPluginId | null>(null)
+	const [multiAsrOpen, setMultiAsrOpen] = useState(false)
 	const [creatingFollowUp, setCreatingFollowUp] = useState(false)
 	const [editingTitleForId, setEditingTitleForId] = useState<string | null>(null)
 	const [titleDraft, setTitleDraft] = useState('')
@@ -794,6 +860,15 @@ export function ReviewView({
 										{t('AI 逻辑白板', 'AI Logic Whiteboard')}
 									</DropdownMenuItem>
 								) : null}
+								{onInspectAudio && onComputeTranscribe && onPutTranscript ? (
+									<DropdownMenuItem
+										data-testid="review-menu-multi-asr"
+										onSelect={() => setMultiAsrOpen(true)}
+									>
+										<AudioLines className="size-basalt-icon-lg shrink-0 text-basalt-accent" />
+										{t('多模型二次转录', 'Multi-ASR Re-transcribe')}
+									</DropdownMenuItem>
+								) : null}
 								<DropdownMenuSeparator />
 								<DropdownMenuLabel>{t('导出与延续', 'Export & Follow-up')}</DropdownMenuLabel>
 								<DropdownMenuItem onSelect={handleCopyMarkdown}>
@@ -1209,6 +1284,17 @@ export function ReviewView({
 									</SectionRule>
 								</section>
 							) : null}
+
+							{onListDocuments && onGetDocument && onDeleteDocument ? (
+								<ExternalReportsSection
+									meetingId={meeting.id}
+									docsRevision={docsRevision}
+									onListDocuments={(mid, kind) => onListDocuments(mid, kind)}
+									onGetDocument={onGetDocument}
+									onDeleteDocument={onDeleteDocument}
+									notify={notify}
+								/>
+							) : null}
 						</LayerCard.Body>
 					) : null}
 
@@ -1232,6 +1318,18 @@ export function ReviewView({
 											onChange={(e) => setTranscriptQuery(e.target.value)}
 										/>
 									</div>
+									{onInspectAudio && onComputeTranscribe && onPutTranscript ? (
+										<Button
+											size="sm"
+											variant="outline"
+											icon={<AudioLines />}
+											data-testid="review-open-multi-asr"
+											className="shrink-0 whitespace-nowrap"
+											onClick={() => setMultiAsrOpen(true)}
+										>
+											{t('多模型二次转录', 'Multi-ASR')}
+										</Button>
+									) : null}
 									{speakerFilter && speakerFilterDisplay ? (
 										<Badge
 											tone="info"
@@ -2063,6 +2161,26 @@ export function ReviewView({
 				notify={notify}
 				onDone={() => setTab('artifacts')}
 			/>
+
+			{onInspectAudio &&
+			onComputeTranscribe &&
+			onComputeFuse &&
+			onGetTranscriptRevision &&
+			onPutTranscript &&
+			onPutDocument ? (
+				<MultiAsrModal
+					open={multiAsrOpen}
+					onOpenChange={setMultiAsrOpen}
+					meeting={meeting}
+					onInspectAudio={onInspectAudio}
+					onComputeTranscribe={onComputeTranscribe}
+					onComputeFuse={onComputeFuse}
+					onGetTranscriptRevision={onGetTranscriptRevision}
+					onPutTranscript={onPutTranscript}
+					onPutDocument={(mid, slug, payload) => onPutDocument(mid, slug, payload)}
+					notify={notify}
+				/>
+			) : null}
 
 			<NewMeetingModal
 				open={creatingFollowUp}

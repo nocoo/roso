@@ -173,6 +173,33 @@ export const PutNotesRequestSchema = z
 	})
 	.strict()
 
+export const ComputeFusePhraseInputSchema = z.object({
+	speaker: z.number().int().min(0).default(1),
+	locale: z.string().max(32).default(''),
+	startMs: z.number().finite().min(0),
+	endMs: z.number().finite().min(0),
+	durationMs: z.number().finite().min(0),
+	text: z.string().trim().min(1),
+	timed: z.boolean().default(true),
+})
+
+export const ComputeFuseTranscriptRequestSchema = z
+	.object({
+		track: z.enum(['mic', 'remote']),
+		candidates: z
+			.array(
+				z.object({
+					engine: ComputeEngineSchema,
+					phrases: z.array(ComputeFusePhraseInputSchema).max(2000),
+				}),
+			)
+			.min(1)
+			.max(4),
+		baseTurns: z.array(TranscriptTurnInputSchema).max(2000).optional(),
+		locale: z.enum(['zh', 'en']).optional(),
+	})
+	.strict()
+
 export const PutDocumentRequestSchema = z
 	.object({
 		kind: MeetingDocKindSchema,

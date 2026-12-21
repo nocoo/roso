@@ -551,5 +551,36 @@ describe('Stateless Meeting Substrate REST & SubstrateClient', () => {
 			{ commandId: 'follow-up-email', scope: 'meeting', meetingIds: [mtg.id] },
 		)
 		assert.equal(runRes.run.status, 'succeeded')
+
+		// Stateless LLM transcript fusion compute (zero DB mutation, supports fallback)
+		const fused = await client.request<{
+			meetingId: string
+			track: string
+			turns: TranscriptTurn[]
+			fallbackUsed: boolean
+		}>('POST', `/api/meetings/${mtg.id}/compute/fuse-transcript`, {
+			track: 'remote',
+			candidates: [
+				{
+					engine: 'kiwy',
+					phrases: [
+						{
+							speaker: 1,
+							locale: 'en-US',
+							startMs: 0,
+							endMs: 1200,
+							durationMs: 1200,
+							text: 'Fused secondary ASR sentence from Kiwy.',
+							timed: true,
+						},
+					],
+				},
+			],
+		})
+		assert.equal(fused.meetingId, mtg.id)
+		assert.equal(fused.track, 'remote')
+		assert.equal(fused.turns.length, 1)
+		assert.equal(fused.turns[0]?.text, 'Fused secondary ASR sentence from Kiwy.')
+		assert.equal(daemon.vault.getMeetingTranscriptPage(mtg.id)?.totalTurns, 0)
 	})
 })

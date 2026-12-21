@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { OpenPlatformConflictError } from '../../shared/contextSections.ts'
 import {
+	ComputeFuseTranscriptRequestSchema,
 	ComputeTranscribeRequestSchema,
 	PatchTranscriptRequestSchema,
 	PutDocumentRequestSchema,
@@ -14,15 +15,18 @@ import type {
 	MeetingDocKind,
 	TranscriptTurn,
 } from '../../shared/types.ts'
+import { fuseTranscriptCandidates } from '../compute/fuseTranscript.ts'
 import type { ComputeTranscribeRunner } from '../compute/transcribeCompute.ts'
 import { inspectMeetingAudio } from '../compute/wavSlice.ts'
 import type { MeetingOrchestrator } from '../orchestrator.ts'
+import type { LlmProvider } from '../providers.ts'
 import type { TranscriptPatchOp, WorkspaceVault } from '../vault.ts'
 import { formatTurnClock, SubstrateValidationError, validateDocKind } from './validators.ts'
 
 export interface SubstrateRouteContext {
 	getVault: () => WorkspaceVault
 	getOrchestrator: () => MeetingOrchestrator
+	getLlmProvider?: () => LlmProvider
 	getConfiguredComputeEngines: () => ComputeTranscribeEngine[]
 	computeRunner: ComputeTranscribeRunner
 	broadcast: (event: LiveWsEvent) => void
@@ -160,6 +164,81 @@ export async function handleSubstrateRoute(
 				signal: ac.signal,
 			})
 			ctx.sendJson(res, 200, result)
+		} finally {
+			res.off('close', onResClose)
+		}
+		return true
+	}
+
+	// 3b. Stateless LLM transcript fusion compute (zero meeting/transcript/sync mutations)
+	const computeFuseMatch = path.match(/^\/api\/meetings\/([^/]+)\/compute\/fuse-transcript$/)
+	if (method === 'POST' && computeFuseMatch?.[1]) {
+		const idOrKey = decodeURIComponent(computeFuseMatch[1])
+		const summary = vault.resolveMeetingIdOrExternalKey(idOrKey)
+		if (!summary) {
+			ctx.sendJson(res, 404, {
+				error: 'MEETING_NOT_FOUND',
+				message: `Meeting not found: ${idOrKey}`,
+			})
+			return true
+		}
+		if (orchestrator.isRecordingActive(summary.id)) {
+			throw new OpenPlatformConflictError(
+				'RECORDING_ACTIVE',
+				'Cannot fuse transcript while recording capture is active',
+			)
+		}
+		const parsed = ComputeFuseTranscriptRequestSchema.safeParse(
+			await ctx.readJsonBody(req, 4 * 1024 * 1024),
+		)
+		if (!parsed.success) {
+			ctx.sendJson(res, 400, {
+				error: 'INVALID_FUSE_REQUEST',
+				message: parsed.error.issues.map((i) => i.message).join('; '),
+				details: parsed.error.issues,
+			})
+			return true
+		}
+		const llmProvider = ctx.getLlmProvider?.()
+		if (!llmProvider) {
+			throw new SubstrateValidationError('LLM_NOT_CONFIGURED', 'LLM provider is not configured', {
+				status: 400,
+			})
+		}
+		const ac = new AbortController()
+		const onResClose = () => {
+			if (!res.writableEnded) ac.abort()
+		}
+		res.on('close', onResClose)
+		const startedAt = Date.now()
+		try {
+			const detail = vault.getMeeting(summary.id)
+			const baseTurns = parsed.data.baseTurns
+				? normalizeTurnInputs(parsed.data.baseTurns)
+				: (detail?.turns ?? [])
+			const result = await fuseTranscriptCandidates({
+				llmProvider,
+				meetingTitle: summary.title,
+				track: parsed.data.track,
+				candidates: parsed.data.candidates,
+				baseTurns,
+				hotwords: orchestrator.buildMeetingHotwords(detail),
+				locale: parsed.data.locale,
+				signal: ac.signal,
+			})
+			vault.recordUsage({
+				meetingId: summary.id,
+				category: 'llm_notes',
+				operation: 'compute_fuse_transcript',
+				provider: result.provider,
+				model: result.model,
+				latencyMs: Math.max(0, Date.now() - startedAt),
+				inputTokens: result.inputTokens,
+				outputTokens: result.outputTokens,
+				status: 'ok',
+			})
+			ctx.broadcast({ type: 'usage_updated', meetingId: summary.id })
+			ctx.sendJson(res, 200, { meetingId: summary.id, ...result })
 		} finally {
 			res.off('close', onResClose)
 		}

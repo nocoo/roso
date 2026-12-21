@@ -1555,6 +1555,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					{
 						getVault: () => vault,
 						getOrchestrator: () => orchestrator,
+						getLlmProvider,
 						getConfiguredComputeEngines,
 						computeRunner,
 						broadcast,

@@ -91,6 +91,7 @@ export interface MeetingSessionState {
 	liveTranslateFlushSeq: number
 	usageRevision: number
 	lastUsageMeetingId: string | null
+	docsRevision: number
 	openActionsCount: number
 	vaultAiThreads: VaultAiThreadSummary[]
 	activeVaultAiThreadId: string | null
@@ -131,6 +132,7 @@ export function createInitialSessionState(): MeetingSessionState {
 		liveTranslateFlushSeq: 0,
 		usageRevision: 0,
 		lastUsageMeetingId: null,
+		docsRevision: 0,
 		openActionsCount: 0,
 		vaultAiThreads: [],
 		activeVaultAiThreadId: null,
@@ -632,6 +634,7 @@ export function reduceLiveWsEvent(
 				...state,
 				meetings: nextMeetings,
 				activeDetail: nextDetail,
+				docsRevision: state.docsRevision + 1,
 			}
 		}
 		case 'plugin_run': {

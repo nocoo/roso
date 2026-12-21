@@ -20,8 +20,10 @@ async function mcpCall(
 	})
 	expect(res.ok).toBe(true)
 	const json = (await res.json()) as {
+		error?: { code: number; message: string }
 		result?: { content?: Array<{ text: string }>; isError?: boolean }
 	}
+	expect(json.error).toBeUndefined()
 	expect(json.result?.isError).not.toBe(true)
 	return JSON.parse(json.result?.content?.[0]?.text ?? '{}') as Record<string, unknown>
 }
@@ -64,9 +66,10 @@ test.describe('People Directory, Candy Avatars, MCP Avatar Injection & Live Link
 			scheduledEndAt: end.toISOString(),
 			attendees: [{ name: 'Alice' }, { name: 'Bob Lin' }],
 		})
-		await mcpCall(isolatedServer.origin, 'append_meeting_context', {
+		await mcpCall(isolatedServer.origin, 'put_meeting_doc', {
 			externalKey: 'cal:e2e-people-1',
-			sectionId: 'brief',
+			slug: 'brief',
+			kind: 'context',
 			title: '会前背景',
 			content: '#### 术语\nSOX、Silvermoon、MAI-Transcribe-2',
 		})

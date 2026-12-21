@@ -1185,6 +1185,16 @@ export function App() {
 											onFetchMeetingUsage={vm.fetchMeetingUsage}
 											usageRevision={vm.state.usageRevision}
 											lastUsageMeetingId={vm.state.lastUsageMeetingId}
+											docsRevision={vm.state.docsRevision}
+											onListDocuments={vm.listMeetingDocuments}
+											onGetDocument={vm.getMeetingDocument}
+											onPutDocument={vm.putMeetingDocument}
+											onDeleteDocument={vm.deleteMeetingDocument}
+											onInspectAudio={vm.inspectMeetingAudio}
+											onComputeTranscribe={vm.computeMeetingTranscribe}
+											onComputeFuse={vm.computeFuseTranscript}
+											onGetTranscriptRevision={vm.getMeetingTranscriptRevision}
+											onPutTranscript={vm.putMeetingTranscript}
 											onReveal={vm.revealArtifact}
 											initialFocus={reviewFocus}
 											onConsumeFocus={() => setReviewFocus(null)}

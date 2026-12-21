@@ -1,5 +1,6 @@
 import { toast } from '@nocoo/basalt'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { SubstrateHttpError } from '../../shared/substrateContract.ts'
 import type {
 	AggregatedActionItem,
 	AiTelemetryEntry,
@@ -10,9 +11,13 @@ import type {
 	CloudSyncDevice,
 	CloudSyncOverviewPayload,
 	CloudSyncStatus,
+	ComputeTranscribeEngine,
+	ComputeTranscribePhrase,
+	ComputeTranscribeResult,
 	LiveWsEvent,
 	MeetingAttendance,
 	MeetingAttendee,
+	MeetingAudioInfo,
 	MeetingDetail,
 	MeetingDocKind,
 	MeetingDocRecord,
@@ -32,6 +37,7 @@ import type {
 	SearchScope,
 	StatsRange,
 	TagColor,
+	TranscriptTurn,
 	TranslationSettings,
 	UiLocale,
 	UpdateMeetingLiveTranslateInput,
@@ -1528,6 +1534,142 @@ export function useMeetingSessionViewModel() {
 		[],
 	)
 
+	const inspectMeetingAudio = useCallback(async (meetingId: string): Promise<MeetingAudioInfo> => {
+		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/audio`)
+		if (!res.ok) {
+			const errBody = (await res.json().catch(() => ({}))) as { message?: string; error?: string }
+			throw new SubstrateHttpError(
+				res.status,
+				errBody.error || `HTTP_${res.status}`,
+				errBody.message || errBody.error || `HTTP ${res.status}`,
+			)
+		}
+		return (await res.json()) as MeetingAudioInfo
+	}, [])
+
+	const computeMeetingTranscribe = useCallback(
+		async (
+			meetingId: string,
+			input: { track: AudioTrack; engine: ComputeTranscribeEngine },
+			signal?: AbortSignal,
+		): Promise<ComputeTranscribeResult> => {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/compute/transcribe`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(input),
+				...(signal ? { signal } : {}),
+			})
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as {
+					message?: string
+					error?: string
+					details?: unknown
+				}
+				throw new SubstrateHttpError(
+					res.status,
+					errBody.error || `HTTP_${res.status}`,
+					errBody.message || errBody.error || `HTTP ${res.status}`,
+					{ details: errBody.details },
+				)
+			}
+			return (await res.json()) as ComputeTranscribeResult
+		},
+		[],
+	)
+
+	const computeFuseTranscript = useCallback(
+		async (
+			meetingId: string,
+			input: {
+				track: AudioTrack
+				candidates: Array<{ engine: ComputeTranscribeEngine; phrases: ComputeTranscribePhrase[] }>
+				baseTurns: TranscriptTurn[]
+				locale: 'zh' | 'en'
+			},
+			signal?: AbortSignal,
+		): Promise<{ turns: TranscriptTurn[]; fallbackUsed: boolean }> => {
+			const res = await fetch(
+				`/api/meetings/${encodeURIComponent(meetingId)}/compute/fuse-transcript`,
+				{
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify(input),
+					...(signal ? { signal } : {}),
+				},
+			)
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as { message?: string; error?: string }
+				throw new SubstrateHttpError(
+					res.status,
+					errBody.error || `HTTP_${res.status}`,
+					errBody.message || errBody.error || `HTTP ${res.status}`,
+				)
+			}
+			return (await res.json()) as { turns: TranscriptTurn[]; fallbackUsed: boolean }
+		},
+		[],
+	)
+
+	const getMeetingTranscriptRevision = useCallback(
+		async (meetingId: string): Promise<{ revision: number; turns: TranscriptTurn[] }> => {
+			const res = await fetch(
+				`/api/meetings/${encodeURIComponent(meetingId)}/transcript?limit=5000`,
+			)
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			return (await res.json()) as { revision: number; turns: TranscriptTurn[] }
+		},
+		[],
+	)
+
+	const putMeetingTranscript = useCallback(
+		async (
+			meetingId: string,
+			payload: {
+				ifMatchRevision: number
+				completeSnapshot: true
+				turns: TranscriptTurn[]
+			},
+		): Promise<{ revision: number; turns: TranscriptTurn[] }> => {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/transcript`, {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(payload),
+			})
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as {
+					message?: string
+					error?: string
+					currentRevision?: number
+				}
+				throw new SubstrateHttpError(
+					res.status,
+					errBody.error || `HTTP_${res.status}`,
+					errBody.message || errBody.error || `HTTP ${res.status}`,
+					{
+						...(typeof errBody.currentRevision === 'number'
+							? { currentRevision: errBody.currentRevision }
+							: {}),
+					},
+				)
+			}
+			const data = (await res.json()) as { revision: number; turns: TranscriptTurn[] }
+			setState((prev) =>
+				prev.activeDetail?.id === meetingId
+					? {
+							...prev,
+							activeDetail: {
+								...prev.activeDetail,
+								turns: data.turns,
+								transcriptRevision: data.revision,
+							},
+						}
+					: prev,
+			)
+			return data
+		},
+		[],
+	)
+
 	const fetchActions = useCallback(
 		async (options?: {
 			status?: 'open' | 'done' | 'all'
@@ -2172,6 +2314,11 @@ export function useMeetingSessionViewModel() {
 		getMeetingDocument,
 		putMeetingDocument,
 		deleteMeetingDocument,
+		inspectMeetingAudio,
+		computeMeetingTranscribe,
+		computeFuseTranscript,
+		getMeetingTranscriptRevision,
+		putMeetingTranscript,
 		fetchActions,
 		setActionStatus,
 		refreshOpenActionsCount,
