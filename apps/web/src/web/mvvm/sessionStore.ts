@@ -449,6 +449,7 @@ export class MeetingSessionStore {
 		{ seq: number; event: LiveWsEvent; dedupKey: string | null }
 	>()
 	private pendingStructuralKeyToSeq = new Map<string, number>()
+	private lastTurnBarrierSeqByMeeting = new Map<string, number>()
 	private pendingEvictedDeletedIds = new Set<string>()
 	private overflowReconcileNeeded = false
 	private reconcileInFlight = false
@@ -1111,30 +1112,49 @@ export class MeetingSessionStore {
 		}
 
 		const seq = ++this.admissionSeq
-		if (parsed.type === 'transcript_committed') {
-			this.lastQueuedFinalSeqByTrack[parsed.turn.track] = seq
-			delete this.pendingInterims[parsed.turn.track]
-		} else if (parsed.type === 'meeting_status' || parsed.type === 'meeting_deleted') {
-			this.pendingInterims = {}
-		}
-
-		const { dedupKey, preserveFirstPosition } = this.classifyStructuralDedup(parsed)
+		const { dedupKey, preserveFirstPosition, turnBarrierMeetingId } =
+			this.classifyStructuralDedup(parsed)
 		if (dedupKey !== null) {
 			const existingSeq = this.pendingStructuralKeyToSeq.get(dedupKey)
 			if (existingSeq !== undefined && this.pendingStructuralBySeq.has(existingSeq)) {
-				if (preserveFirstPosition) {
-					// Keep original turn slot order while replacing payload in O(1)
+				const barrierSeq = turnBarrierMeetingId
+					? (this.lastTurnBarrierSeqByMeeting.get(turnBarrierMeetingId) ?? 0)
+					: 0
+				if (preserveFirstPosition && existingSeq > barrierSeq) {
+					// Keep original post-barrier slot order while replacing payload in O(1)
 					this.pendingStructuralBySeq.set(existingSeq, {
 						seq: existingSeq,
 						event: parsed,
 						dedupKey,
 					})
+					if (parsed.type === 'transcript_committed') {
+						this.lastQueuedFinalSeqByTrack[parsed.turn.track] = Math.max(
+							this.lastQueuedFinalSeqByTrack[parsed.turn.track],
+							existingSeq,
+						)
+						delete this.pendingInterims[parsed.turn.track]
+					}
 					this.scheduleAdmissionFlush()
 					return
 				}
-				this.pendingStructuralBySeq.delete(existingSeq)
+				if (!preserveFirstPosition) {
+					this.pendingStructuralBySeq.delete(existingSeq)
+				}
 			}
 			this.pendingStructuralKeyToSeq.set(dedupKey, seq)
+		}
+
+		if (parsed.type === 'transcript_committed') {
+			this.lastQueuedFinalSeqByTrack[parsed.turn.track] = Math.max(
+				this.lastQueuedFinalSeqByTrack[parsed.turn.track],
+				seq,
+			)
+			delete this.pendingInterims[parsed.turn.track]
+		} else if (parsed.type === 'meeting_status' || parsed.type === 'meeting_deleted') {
+			this.pendingInterims = {}
+		}
+		if (parsed.type === 'transcript_updated' || parsed.type === 'meeting_deleted') {
+			this.lastTurnBarrierSeqByMeeting.set(parsed.meetingId, seq)
 		}
 
 		if (this.pendingStructuralBySeq.size >= MAX_STRUCTURAL_QUEUE) {
@@ -1162,12 +1182,14 @@ export class MeetingSessionStore {
 	private classifyStructuralDedup(ev: LiveWsEvent): {
 		dedupKey: string | null
 		preserveFirstPosition: boolean
+		turnBarrierMeetingId: string | null
 	} {
 		switch (ev.type) {
 			case 'transcript_committed':
 				return {
 					dedupKey: `turn:${ev.meetingId}:${ev.turn.id}`,
 					preserveFirstPosition: true,
+					turnBarrierMeetingId: ev.meetingId,
 				}
 			case 'workspace_updated':
 			case 'notes_updated':
@@ -1177,6 +1199,7 @@ export class MeetingSessionStore {
 				return {
 					dedupKey: `${ev.type}:${ev.meetingId}`,
 					preserveFirstPosition: false,
+					turnBarrierMeetingId: null,
 				}
 			case 'tags_updated':
 			case 'series_updated':
@@ -1186,9 +1209,10 @@ export class MeetingSessionStore {
 				return {
 					dedupKey: ev.type,
 					preserveFirstPosition: false,
+					turnBarrierMeetingId: null,
 				}
 			default:
-				return { dedupKey: null, preserveFirstPosition: false }
+				return { dedupKey: null, preserveFirstPosition: false, turnBarrierMeetingId: null }
 		}
 	}
 
@@ -1229,6 +1253,7 @@ export class MeetingSessionStore {
 		}
 		if (this.pendingStructuralBySeq.size === 0) {
 			this.lastDrainedStructuralSeq = this.admissionSeq
+			this.lastTurnBarrierSeqByMeeting.clear()
 		}
 
 		// Batch consecutive transcript_committed events on the active meeting in O(1) per turn via cached ID index

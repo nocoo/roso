@@ -794,6 +794,51 @@ describe('MVVM purity, standalone offline lifecycle, and extreme-workload perfor
 			'Live interim spoken AFTER all 260 finals',
 		)
 
+		// 3b. Full transcript_updated snapshot acts as a barrier so post-snapshot committed edits are never pulled before the snapshot
+		const preSnapshotTurns = (store.getState().activeDetail?.turns ?? []).map((t) =>
+			t.id === 't-order-A' ? { ...t, text: 'Snapshot original A' } : t,
+		)
+		transport.emitBurst([
+			{
+				type: 'transcript_committed',
+				meetingId: fixture.primaryMeetingId,
+				turn: {
+					id: 't-order-A',
+					at: '99:10',
+					track: 'mic',
+					speaker: '我',
+					text: 'Pre-snapshot original A',
+					startMs: 99_001_000,
+					endMs: 99_002_000,
+					final: true,
+				},
+			},
+			{
+				type: 'transcript_updated',
+				meetingId: fixture.primaryMeetingId,
+				turns: preSnapshotTurns,
+			},
+			{
+				type: 'transcript_committed',
+				meetingId: fixture.primaryMeetingId,
+				turn: {
+					id: 't-order-A',
+					at: '99:10',
+					track: 'mic',
+					speaker: '我',
+					text: 'Post-snapshot latest A',
+					startMs: 99_001_000,
+					endMs: 99_002_000,
+					final: true,
+				},
+			},
+		])
+		while (frames.flushNextFrame()) {
+			// drain snapshot + post-snapshot commit
+		}
+		const barrierTurns = store.getState().activeDetail?.turns ?? []
+		assert.equal(barrierTurns.find((t) => t.id === 't-order-A')?.text, 'Post-snapshot latest A')
+
 		// 4. Evicted meeting_deleted + >1,024 finals for another meeting still closes deleted active meeting cleanly
 		await transport.deleteMeeting(fixture.primaryMeetingId)
 		store.enqueueLiveEvent({ type: 'meeting_deleted', meetingId: fixture.primaryMeetingId })
