@@ -116,6 +116,21 @@ func NewHandlerWithSource(src capture.Source) http.Handler {
 			}
 		}()
 
+		if rawSrc, ok := src.(capture.RawPacketSource); ok {
+			packets := make(chan []byte, 64)
+			go func() {
+				_ = rawSrc.StreamRawPackets(ctx, mode, aecMode, packets, playbackIn)
+				close(packets)
+			}()
+			for pkt := range packets {
+				if err := ws.WriteBinary(pkt); err != nil {
+					cancel()
+					return
+				}
+			}
+			return
+		}
+
 		frames := make(chan capture.Frame, 64)
 		go func() {
 			if aecSrc, ok := src.(capture.AecStreamSource); ok {

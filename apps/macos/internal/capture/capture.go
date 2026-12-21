@@ -68,6 +68,17 @@ type AecStreamSource interface {
 	) error
 }
 
+// RawPacketSource streams wire-ready [trackByte][Int16LE...] packets directly without []int16 re-encoding.
+type RawPacketSource interface {
+	StreamRawPackets(
+		ctx context.Context,
+		mode string,
+		aecMode string,
+		out chan<- []byte,
+		playbackIn <-chan []byte,
+	) error
+}
+
 // EncodeBinaryPacket serializes a frame into [trackByte][Int16LE...] wire format.
 func EncodeBinaryPacket(track byte, samples []int16) []byte {
 	buf := make([]byte, 1+len(samples)*2)
@@ -222,6 +233,40 @@ func ReadFramedStream(ctx context.Context, r io.Reader, out chan<- Frame) error 
 	}
 }
 
+// ReadFramedRawStream parses [track:1B][payloadBytes:uint32LE][Int16LE...] packets directly into
+// wire-ready [track:1B][Int16LE...] WebSocket binary frames without intermediate []int16 allocation.
+func ReadFramedRawStream(ctx context.Context, r io.Reader, out chan<- []byte) error {
+	br := bufio.NewReaderSize(r, 32*1024)
+	var header [5]byte
+
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if _, err := io.ReadFull(br, header[:]); err != nil {
+			if errors.Is(err, io.EOF) || ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		track := header[0]
+		byteLen := binary.LittleEndian.Uint32(header[1:5])
+		if byteLen == 0 || byteLen > 1024*1024 || byteLen%2 != 0 {
+			return errors.New("invalid capture frame length")
+		}
+		pkt := make([]byte, 1+int(byteLen))
+		pkt[0] = track
+		if _, err := io.ReadFull(br, pkt[1:]); err != nil {
+			return err
+		}
+		select {
+		case out <- pkt:
+		case <-ctx.Done():
+			return nil
+		}
+	}
+}
+
 // SubprocessSource runs the native Swift ScreenCaptureKit/CoreAudio helper binary.
 type SubprocessSource struct {
 	BinaryPath string
@@ -305,6 +350,59 @@ func (s *SubprocessSource) StreamWithAecPlayback(
 		}()
 	}
 	readErr := ReadFramedStream(ctx, stdout, out)
+	_ = cmd.Wait()
+	if ctx.Err() != nil {
+		return nil
+	}
+	return readErr
+}
+
+func (s *SubprocessSource) StreamRawPackets(
+	ctx context.Context,
+	mode string,
+	aecMode string,
+	out chan<- []byte,
+	playbackIn <-chan []byte,
+) error {
+	mode = NormalizeMode(mode)
+	resolvedAec := s.ResolveAecMode(aecMode)
+	cmd := exec.CommandContext(ctx, s.BinaryPath, "--mode", mode, "--aec", resolvedAec)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var stdin io.WriteCloser
+	if playbackIn != nil {
+		stdin, err = cmd.StdinPipe()
+		if err != nil {
+			return err
+		}
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if stdin != nil && playbackIn != nil {
+		go func() {
+			defer stdin.Close()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case pkt, ok := <-playbackIn:
+					if !ok {
+						return
+					}
+					if len(pkt) == 0 {
+						continue
+					}
+					if _, wErr := stdin.Write(pkt); wErr != nil {
+						return
+					}
+				}
+			}
+		}()
+	}
+	readErr := ReadFramedRawStream(ctx, stdout, out)
 	_ = cmd.Wait()
 	if ctx.Err() != nil {
 		return nil

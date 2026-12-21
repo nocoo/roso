@@ -174,7 +174,7 @@ export class CloudSyncEngine {
 	attachVault(vault: WorkspaceVault): void {
 		this.unsubscribeVault?.()
 		this.unsubscribeVault = vault.onSyncMutation((ev) => {
-			const cfg = this.settings.get().cloudSync
+			const cfg = this.settings.peek().cloudSync
 			const connected = Boolean(cfg.refreshToken.trim() && cfg.userEmail.trim())
 			if (!connected) return
 			if (!cfg.enabled) {
@@ -186,6 +186,13 @@ export class CloudSyncEngine {
 			if (ev.immediate) {
 				this.clearDebounce()
 				void this.syncNow().catch(() => {})
+				return
+			}
+			if (
+				ev.entityType === 'meeting' &&
+				ev.op === 'upsert' &&
+				this.isRecordingActive(ev.entityId)
+			) {
 				return
 			}
 			this.schedulePush()
@@ -1615,6 +1622,9 @@ export class CloudSyncEngine {
 						op: 'delete',
 						baseVersion: row.cloudVersion,
 					})
+					continue
+				}
+				if (this.isRecordingActive(row.entityId)) {
 					continue
 				}
 				const detail = vault.getMeeting(row.entityId)

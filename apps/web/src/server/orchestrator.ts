@@ -1371,6 +1371,7 @@ interface ActiveSession {
 	lastLevelEmitMs: number
 	turnSeq: number
 	sessionStartTurnSeq: number
+	streamStartRowSeq: number
 	dirtyTurnsSinceTick: number
 	periodicTimer: ReturnType<typeof setTimeout> | null
 	hasRunFirstTick: boolean
@@ -2330,6 +2331,7 @@ export class MeetingOrchestrator {
 
 		if (effectiveScope !== 'future_only' && detail.turns.length > 0) {
 			const nextTurns = [...detail.turns]
+			const speakerUpdates: Array<{ id: string; speaker: string }> = []
 			const lastTrackIdx = (() => {
 				for (let i = nextTurns.length - 1; i >= 0; i--) {
 					if (nextTurns[i]?.track === input.track) return i
@@ -2344,6 +2346,7 @@ export class MeetingOrchestrator {
 					if (idx === lastTrackIdx) touchedTail = true
 					if (turn.speaker !== targetDisplay) {
 						nextTurns[idx] = { ...turn, speaker: targetDisplay }
+						speakerUpdates.push({ id: turn.id, speaker: targetDisplay })
 						updatedCount = 1
 					}
 				}
@@ -2356,6 +2359,7 @@ export class MeetingOrchestrator {
 					if (i === lastTrackIdx) touchedTail = true
 					if (turn.speaker !== targetDisplay) {
 						nextTurns[i] = { ...turn, speaker: targetDisplay }
+						speakerUpdates.push({ id: turn.id, speaker: targetDisplay })
 						updatedCount += 1
 					}
 				}
@@ -2375,14 +2379,17 @@ export class MeetingOrchestrator {
 					if (!sameRun) break
 					if (turn.speaker !== targetDisplay) {
 						nextTurns[i] = { ...turn, speaker: targetDisplay }
+						speakerUpdates.push({ id: turn.id, speaker: targetDisplay })
 						updatedCount += 1
 					}
 				}
 			}
 
 			if (updatedCount > 0) {
-				this.vault.replaceAllTurns(meetingId, nextTurns)
-				this.emit({ type: 'transcript_updated', meetingId, turns: nextTurns })
+				const persisted = this.vault.updateTurnSpeakersBatch(meetingId, speakerUpdates, {
+					deferDerived: Boolean(session && !session.paused),
+				})
+				this.emit({ type: 'transcript_updated', meetingId, turns: persisted })
 			}
 		}
 
@@ -2432,19 +2439,7 @@ export class MeetingOrchestrator {
 
 		this.armPeriodicTimer(session, this.periodicIntervalMs)
 
-		const detail = this.vault.getMeeting(meetingId)
-		if (!detail) return
-		const progress = normalizeRosoProgress(detail.rosoProgress)
-		const lastTurn = detail.turns[detail.turns.length - 1]
-		const hasCursorGap =
-			detail.turns.length > progress.lastProcessedTurnSeq ||
-			(progress.lastProcessedTurnId !== undefined && lastTurn?.id !== progress.lastProcessedTurnId)
-		const hasUnrefined = detail.turns.some(
-			(t) => t.final && !t.refined && t.text.trim().length >= 36,
-		)
-		const hasPendingAnn = detail.annotations.some((a) => a.status === 'pending')
-
-		if (!hasCursorGap && !hasUnrefined && !hasPendingAnn && session.dirtyTurnsSinceTick === 0) {
+		if (session.dirtyTurnsSinceTick === 0 && !this.vault.hasPendingWorkspaceWork(meetingId)) {
 			this.emit({
 				type: 'ai_status',
 				meetingId,
@@ -2726,6 +2721,7 @@ export class MeetingOrchestrator {
 			lastLevelEmitMs: 0,
 			turnSeq: maxTurnSeq,
 			sessionStartTurnSeq: maxTurnSeq,
+			streamStartRowSeq: detail.turns.length,
 			dirtyTurnsSinceTick: 0,
 			periodicTimer: null,
 			hasRunFirstTick: detail.turns.length > 0 || detail.workspace.timelineNodes.length > 0,
@@ -2889,7 +2885,7 @@ export class MeetingOrchestrator {
 			session.lastRawSpeakerByTrack[track] ||
 			(track === session.diarTrack ? session.activeDiarizedSpeaker : null)
 		if (knownRaw) {
-			const entities = this.vault.getMeeting(session.meetingId)?.workspace.entities ?? []
+			const entities = this.vault.getLiveTurnContext(session.meetingId)?.entities ?? []
 			stream.setSpeakerLabel?.(this.resolveEffectiveSpeaker(session, knownRaw, entities))
 		}
 		return stream
@@ -3377,18 +3373,17 @@ export class MeetingOrchestrator {
 			}
 			const fresh = this.vault.getMeeting(session.meetingId)
 			if (fresh) {
-				let changed = false
-				const nextTurns = fresh.turns.map((turn) => {
+				const speakerUpdates: Array<{ id: string; speaker: string }> = []
+				const targetSpeaker = formatSpeakerWithEntities(ev.intoSpeaker, fresh.workspace.entities)
+				for (const turn of fresh.turns) {
 					const base = turn.speaker.replace(/\s*\([^)]*\)\s*$/, '').trim()
-					if (base !== ev.fromSpeaker) return turn
-					changed = true
-					return {
-						...turn,
-						speaker: formatSpeakerWithEntities(ev.intoSpeaker, fresh.workspace.entities),
-					}
-				})
-				if (changed) {
-					this.vault.replaceAllTurns(session.meetingId, nextTurns)
+					if (base !== ev.fromSpeaker || turn.speaker === targetSpeaker) continue
+					speakerUpdates.push({ id: turn.id, speaker: targetSpeaker })
+				}
+				if (speakerUpdates.length > 0) {
+					const nextTurns = this.vault.updateTurnSpeakersBatch(session.meetingId, speakerUpdates, {
+						deferDerived: !session.paused,
+					})
 					this.emit({ type: 'transcript_updated', meetingId: session.meetingId, turns: nextTurns })
 				}
 			}
@@ -3636,8 +3631,8 @@ export class MeetingOrchestrator {
 		this.markTranscriptActivity(session)
 		const startMs = Math.max(0, ev.startMs)
 		const endMs = Math.max(startMs + 200, ev.endMs)
-		const existingMeeting = this.vault.getMeeting(session.meetingId)
-		const currentEntities = existingMeeting?.workspace.entities ?? []
+		const liveCtx = this.vault.getLiveTurnContext(session.meetingId)
+		const currentEntities = liveCtx?.entities ?? []
 		const isSpecificDiarSpeaker = Boolean(
 			ev.speakerLabel &&
 			ev.speakerLabel !== '远端' &&
@@ -3648,8 +3643,8 @@ export class MeetingOrchestrator {
 			? ev.speakerLabel
 			: session.activeDiarizedSpeaker || ev.speakerLabel
 		const recentRemoteTurns =
-			session.mode === 'dual' && ev.track === 'mic' && existingMeeting
-				? existingMeeting.turns.filter((t) => t.track === 'remote' && t.final).slice(-6)
+			session.mode === 'dual' && ev.track === 'mic' && liveCtx
+				? liveCtx.recentFinalByTrack.remote.slice(-6).map((entry) => entry.turn)
 				: []
 
 		if (ev.type === 'interim') {
@@ -3734,11 +3729,13 @@ export class MeetingOrchestrator {
 			return
 		}
 		let latestSameTrackTurn: TranscriptTurn | undefined
-		if (existingMeeting && session.turnSeq > session.sessionStartTurnSeq) {
-			const currentStreamTurns = existingMeeting.turns
-				.slice(-(session.turnSeq - session.sessionStartTurnSeq))
-				.filter((t) => t.track === ev.track && t.final && startMs - t.endMs <= 15_000)
+		if (liveCtx && session.turnSeq > session.sessionStartTurnSeq) {
+			const currentStreamTurns = liveCtx.recentFinalByTrack[ev.track]
+				.filter(
+					(entry) => entry.seq > session.streamStartRowSeq && startMs - entry.turn.endMs <= 15_000,
+				)
 				.slice(-2)
+				.map((entry) => entry.turn)
 			latestSameTrackTurn = currentStreamTurns[currentStreamTurns.length - 1]
 			for (const prev of currentStreamTurns) {
 				if (!finalText) break
@@ -3790,13 +3787,13 @@ export class MeetingOrchestrator {
 			}
 		}
 
-		this.vault.appendOrUpdateTurn(session.meetingId, turn)
+		this.vault.upsertLiveTurn(session.meetingId, turn, { deferDerived: true })
 		session.sttUsage[ev.track].outputChars += finalText.length
 		this.emit({ type: 'transcript_committed', meetingId: session.meetingId, turn })
 
-		const detail = this.vault.getMeeting(session.meetingId)
-		if (detail && shouldTranslateText(turn.text, turn.track, detail.translation)) {
-			this.enqueueTranslation(session.meetingId, turn, detail.translation)
+		const postCtx = this.vault.getLiveTurnContext(session.meetingId)
+		if (postCtx && shouldTranslateText(turn.text, turn.track, postCtx.translation)) {
+			this.enqueueTranslation(session.meetingId, turn, postCtx.translation)
 		}
 		const atdStats = session.atdTrackStats[ev.track]
 		const lowValueAcoustic =
@@ -3806,7 +3803,7 @@ export class MeetingOrchestrator {
 		atdStats.backchannelTicks = 0
 		atdStats.thirdPartyTicks = 0
 		if (
-			detail &&
+			postCtx &&
 			this.analyzeTurnParalinguistics &&
 			shouldAnalyzeTurnAudio({
 				startMs: turn.startMs,
@@ -3815,13 +3812,14 @@ export class MeetingOrchestrator {
 				lowValueAcoustic,
 			})
 		) {
-			const wavPath = this.vault.audioPath(detail.dirName, turn.track)
+			const wavPath = this.vault.audioPath(postCtx.dirName, turn.track)
 			this.enqueueParalinguistics(session.meetingId, turn, wavPath)
 		}
 
 		session.dirtyTurnsSinceTick += 1
 		if (this.aiEndSilenceMs > 0) {
-			const recentTurns = detail?.turns.slice(-2) ?? [turn]
+			const recentTurns =
+				postCtx && postCtx.recentTurns.length > 0 ? postCtx.recentTurns.slice(-2) : [turn]
 			const nowMs = Date.now()
 			if (
 				hasFarewellSignal(recentTurns) &&
@@ -3959,10 +3957,12 @@ export class MeetingOrchestrator {
 				latencyMs,
 			})
 			if (!clean || this.discarded.has(meetingId) || lane.generation !== job.generation) return
-			const latestTurn = this.vault.getMeeting(meetingId)?.turns.find((t) => t.id === job.turnId)
+			const latestTurn = this.vault.getTurnById(meetingId, job.turnId)
 			if (!latestTurn) return
 			const updated: TranscriptTurn = { ...latestTurn, translation: clean }
-			this.vault.appendOrUpdateTurn(meetingId, updated)
+			this.vault.upsertLiveTurn(meetingId, updated, {
+				deferDerived: this.isRecordingActive(meetingId),
+			})
 			this.emit({ type: 'transcript_committed', meetingId, turn: updated })
 		} catch (err) {
 			const latencyMs = Math.round(performance.now() - t0)
@@ -4106,10 +4106,12 @@ export class MeetingOrchestrator {
 				latencyMs,
 			})
 			if (this.discarded.has(meetingId) || lane.generation !== job.generation) return
-			const latestTurn = this.vault.getMeeting(meetingId)?.turns.find((t) => t.id === job.turnId)
+			const latestTurn = this.vault.getTurnById(meetingId, job.turnId)
 			if (!latestTurn) return
 			const updated: TranscriptTurn = { ...latestTurn, paralinguistics: para }
-			this.vault.appendOrUpdateTurn(meetingId, updated)
+			this.vault.upsertLiveTurn(meetingId, updated, {
+				deferDerived: this.isRecordingActive(meetingId),
+			})
 			this.emit({ type: 'transcript_committed', meetingId, turn: updated })
 		} catch (err) {
 			const latencyMs = Math.round(performance.now() - t0)
@@ -4200,6 +4202,7 @@ export class MeetingOrchestrator {
 			const capture = this.activeCaptures.get(meetingId)
 			if (capture) capture.phase = 'starting'
 			session.sessionStartTurnSeq = session.turnSeq
+			session.streamStartRowSeq = detail.turns.length
 			session.mode = detail.mode
 			session.diarTrack = detail.mode === 'mic' ? 'mic' : 'remote'
 			session.startedAtMs = Date.now()
@@ -5480,22 +5483,24 @@ export class MeetingOrchestrator {
 			if (call.name === 'refine_transcript_turn') {
 				const turnId = typeof args.turnId === 'string' ? args.turnId.trim() : ''
 				const nextText = typeof args.text === 'string' ? args.text.trim() : ''
-				const fresh = turnId && nextText ? this.vault.getMeeting(meetingId) : null
-				const targetTurn = fresh?.turns.find((t) => t.id === turnId)
-				if (!fresh || !targetTurn) return { ok: false, error: 'turn_not_found' }
+				const targetTurn = turnId && nextText ? this.vault.getTurnById(meetingId, turnId) : null
+				const liveCtx = targetTurn ? this.vault.getLiveTurnContext(meetingId) : null
+				if (!liveCtx || !targetTurn) return { ok: false, error: 'turn_not_found' }
 				if (!isSafeTranscriptRefinement(targetTurn.text, nextText)) {
 					return { ok: false, error: 'unsafe_refinement_rejected' }
 				}
 				const changed = nextText !== targetTurn.text
 				const updatedTurn: TranscriptTurn = { ...targetTurn, text: nextText, refined: true }
-				this.vault.appendOrUpdateTurn(meetingId, updatedTurn)
+				this.vault.upsertLiveTurn(meetingId, updatedTurn, {
+					deferDerived: this.isRecordingActive(meetingId),
+				})
 				this.emit({ type: 'transcript_committed', meetingId, turn: updatedTurn })
 				if (
 					changed &&
-					fresh.translation.enabled &&
-					shouldTranslateText(updatedTurn.text, updatedTurn.track, fresh.translation)
+					liveCtx.translation.enabled &&
+					shouldTranslateText(updatedTurn.text, updatedTurn.track, liveCtx.translation)
 				) {
-					this.enqueueTranslation(meetingId, updatedTurn, fresh.translation)
+					this.enqueueTranslation(meetingId, updatedTurn, liveCtx.translation)
 				}
 				return { ok: true, turnId, updated: changed }
 			}

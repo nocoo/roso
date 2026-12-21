@@ -2464,4 +2464,76 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			rmSync(root, { recursive: true, force: true })
 		}
 	})
+
+	it('supports O(1) live turn upserts, deferred FTS/markdown flushes, and batch speaker updates', () => {
+		const root = mkdtempSync(join(tmpdir(), 'roso-vault-live-upsert-'))
+		const vault = new WorkspaceVault(root)
+		try {
+			const mtg = vault.createMeeting({ title: 'Live Upsert Bench', mode: 'dual' })
+			vault.updateMeetingStatus(mtg.id, { status: 'live' })
+			assert.equal(vault.hasPendingWorkspaceWork(mtg.id), false)
+			assert.equal(
+				vault.upsertLiveTurn('missing-id', {
+					id: 't-x',
+					at: '00:01',
+					track: 'mic',
+					speaker: '我',
+					text: 'noop',
+					startMs: 0,
+					endMs: 500,
+					final: true,
+				}),
+				false,
+			)
+
+			assert.equal(
+				vault.upsertLiveTurn(
+					mtg.id,
+					{
+						id: 't-001',
+						at: '00:01',
+						track: 'remote',
+						speaker: '远端-1',
+						text: '这是一条延迟刷新 FTS 的关键语句 HyperCacheToken',
+						startMs: 1000,
+						endMs: 3200,
+						final: true,
+					},
+					{ deferDerived: true },
+				),
+				true,
+			)
+			assert.equal(vault.getTurnById(mtg.id, 't-001')?.speaker, '远端-1')
+			assert.equal(vault.getTurnById(mtg.id, 'missing'), null)
+			assert.equal(vault.hasPendingWorkspaceWork(mtg.id), true)
+
+			// FTS search flushes pending deferred FTS transparently (read-your-writes)
+			const hits = vault.searchVault('HyperCacheToken')
+			assert.equal(
+				hits.some((h) => h.meeting.id === mtg.id),
+				true,
+			)
+
+			// Batch speaker update mutates only targeted turns and keeps live context coherent
+			const afterSpeakers = vault.updateTurnSpeakersBatch(
+				mtg.id,
+				[{ id: 't-001', speaker: 'Alice Chen' }],
+				{ deferDerived: true },
+			)
+			assert.equal(afterSpeakers[0]?.speaker, 'Alice Chen')
+			assert.equal(vault.getLiveTurnContext(mtg.id)?.recentTurns[0]?.speaker, 'Alice Chen')
+			assert.equal(vault.getLiveTurnContext(mtg.id)?.hasEn, true)
+			assert.equal(vault.getLiveTurnContext(mtg.id)?.hasZh, true)
+			assert.equal(vault.getMeetingSummary(mtg.id)?.languages, '中英')
+
+			// Transitioning out of live flushes deferred transcript.md to disk immediately
+			vault.updateMeetingStatus(mtg.id, { status: 'completed', durationSec: 12 })
+			const mdOnDisk = readFileSync(join(vault.meetingDir(mtg.dirName), 'transcript.md'), 'utf8')
+			assert.match(mdOnDisk, /Alice Chen/)
+			assert.match(mdOnDisk, /HyperCacheToken/)
+		} finally {
+			vault.close()
+			rmSync(root, { recursive: true, force: true })
+		}
+	})
 })

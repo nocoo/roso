@@ -92,6 +92,7 @@ import type {
 	VaultAiToolTrace,
 	VaultSearchHit,
 	WorkspaceDocument,
+	WorkspaceEntity,
 	WorkspaceTag,
 	WorkspaceUsageStats,
 } from '../shared/types.ts'
@@ -721,6 +722,22 @@ export function countPluginRunDeliverables(run: PluginRunRecord): number {
 	return run.status === 'succeeded' ? 1 : 0
 }
 
+export interface LiveMeetingTurnContext {
+	meetingId: string
+	title: string
+	dirName: string
+	snippet: string
+	translation: TranslationSettings
+	entities: WorkspaceEntity[]
+	turnCount: number
+	hasEn: boolean
+	hasZh: boolean
+	recentTurns: TranscriptTurn[]
+	recentFinalByTrack: Record<AudioTrack, Array<{ seq: number; turn: TranscriptTurn }>>
+}
+
+const DERIVED_FLUSH_INTERVAL_MS = 15_000
+
 export class WorkspaceVault {
 	readonly rootDir: string
 	private readonly db: DatabaseSync
@@ -728,6 +745,11 @@ export class WorkspaceVault {
 	private localDevice: { id: string; name: string }
 	private readonly mutationListeners = new Set<(event: VaultSyncMutationEvent) => void>()
 	private readonly syncMutationGen = new Map<string, number>()
+	private readonly stmtCache = new Map<string, ReturnType<DatabaseSync['prepare']>>()
+	private readonly liveContexts = new Map<string, LiveMeetingTurnContext>()
+	private readonly ftsDirtyMeetings = new Set<string>()
+	private readonly transcriptMdDirtyMeetings = new Set<string>()
+	private derivedFlushTimer: ReturnType<typeof setTimeout> | null = null
 
 	constructor(rootDir: string, options?: { localDevice?: { id: string; name: string } }) {
 		this.rootDir = rootDir
@@ -817,6 +839,82 @@ export class WorkspaceVault {
 			.run(deviceId, deviceName, meetingId)
 	}
 
+	private stmt(sql: string): ReturnType<DatabaseSync['prepare']> {
+		let prepared = this.stmtCache.get(sql)
+		if (!prepared) {
+			prepared = this.db.prepare(sql)
+			this.stmtCache.set(sql, prepared)
+		}
+		return prepared
+	}
+
+	invalidateLiveContext(meetingId?: string): void {
+		if (meetingId) {
+			this.liveContexts.delete(meetingId)
+		} else {
+			this.liveContexts.clear()
+		}
+	}
+
+	private scheduleDerivedFlush(): void {
+		if (this.derivedFlushTimer !== null) return
+		this.derivedFlushTimer = setTimeout(() => {
+			this.derivedFlushTimer = null
+			this.flushDerivedMeetingState()
+		}, DERIVED_FLUSH_INTERVAL_MS)
+		this.derivedFlushTimer.unref?.()
+	}
+
+	private flushPendingFts(meetingId?: string): void {
+		if (this.ftsDirtyMeetings.size === 0) return
+		if (meetingId !== undefined) {
+			if (!this.ftsDirtyMeetings.delete(meetingId)) return
+			this.transaction(() => {
+				this.refreshFtsForMeeting(meetingId)
+			})
+			return
+		}
+		const targets = [...this.ftsDirtyMeetings]
+		this.ftsDirtyMeetings.clear()
+		this.transaction(() => {
+			for (const id of targets) {
+				this.refreshFtsForMeeting(id)
+			}
+		})
+	}
+
+	flushDerivedMeetingState(meetingId?: string): void {
+		this.flushPendingFts(meetingId)
+		if (this.transcriptMdDirtyMeetings.size > 0) {
+			const targets =
+				meetingId !== undefined
+					? this.transcriptMdDirtyMeetings.has(meetingId)
+						? [meetingId]
+						: []
+					: [...this.transcriptMdDirtyMeetings]
+			for (const id of targets) {
+				this.transcriptMdDirtyMeetings.delete(id)
+				const meta = this.stmt('SELECT title, dir_name FROM meetings WHERE id = ?').get(id) as
+					{ title: string; dir_name: string } | undefined
+				if (!meta) continue
+				const dir = this.meetingDir(meta.dir_name)
+				if (!existsSync(dir)) continue
+				atomicWriteFileSync(
+					join(dir, 'transcript.md'),
+					serializeTranscriptToMarkdown(meta.title, this.loadAllTurns(id)),
+				)
+			}
+		}
+		if (
+			this.ftsDirtyMeetings.size === 0 &&
+			this.transcriptMdDirtyMeetings.size === 0 &&
+			this.derivedFlushTimer !== null
+		) {
+			clearTimeout(this.derivedFlushTimer)
+			this.derivedFlushTimer = null
+		}
+	}
+
 	private transaction<T>(fn: () => T): T {
 		if (this.txDepth > 0) return fn()
 		this.txDepth += 1
@@ -827,6 +925,7 @@ export class WorkspaceVault {
 			return result
 		} catch (err) {
 			this.db.exec('ROLLBACK')
+			this.liveContexts.clear()
 			throw err
 		} finally {
 			this.txDepth -= 1
@@ -880,21 +979,23 @@ export class WorkspaceVault {
 		entityId: string,
 		op: 'upsert' | 'delete',
 		immediate = false,
+		preserveLiveContext = false,
 	): void {
+		if (entityType === 'meeting' && !preserveLiveContext) {
+			this.liveContexts.delete(entityId)
+		}
 		const key = this.syncKey(entityType, entityId)
 		this.syncMutationGen.set(key, (this.syncMutationGen.get(key) ?? 0) + 1)
 		const nowIso = new Date().toISOString()
 		const deletedAt = op === 'delete' ? nowIso : null
-		this.db
-			.prepare(
-				`INSERT INTO sync_entities (entity_type, entity_id, cloud_version, dirty, deleted_at, content_sha256, updated_at)
-				 VALUES (?, ?, 0, 1, ?, '', ?)
-				 ON CONFLICT(entity_type, entity_id) DO UPDATE SET
-					dirty = 1,
-					deleted_at = excluded.deleted_at,
-					updated_at = excluded.updated_at`,
-			)
-			.run(entityType, entityId, deletedAt, nowIso)
+		this.stmt(
+			`INSERT INTO sync_entities (entity_type, entity_id, cloud_version, dirty, deleted_at, content_sha256, updated_at)
+			 VALUES (?, ?, 0, 1, ?, '', ?)
+			 ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+				dirty = 1,
+				deleted_at = excluded.deleted_at,
+				updated_at = excluded.updated_at`,
+		).run(entityType, entityId, deletedAt, nowIso)
 		for (const listener of this.mutationListeners) {
 			listener({ entityType, entityId, op, immediate })
 		}
@@ -2234,9 +2335,12 @@ export class WorkspaceVault {
 	}
 
 	private queryMeetingsFtsIds(trigramQuery: string): string[] {
-		const rows = this.db
-			.prepare('SELECT meeting_id FROM meetings_fts WHERE meetings_fts MATCH ?')
-			.all(trigramQuery) as Array<{ meeting_id: string }>
+		if (this.ftsDirtyMeetings.size > 0) {
+			this.flushPendingFts()
+		}
+		const rows = this.stmt('SELECT meeting_id FROM meetings_fts WHERE meetings_fts MATCH ?').all(
+			trigramQuery,
+		) as Array<{ meeting_id: string }>
 		return rows.map((r) => r.meeting_id)
 	}
 
@@ -3731,6 +3835,10 @@ export class WorkspaceVault {
 			this.markSyncDirty('meeting', id, 'upsert', status === 'completed')
 		})
 
+		if (status !== 'live') {
+			this.flushDerivedMeetingState(id)
+		}
+
 		const summary = this.getMeetingSummary(id)
 		if (summary) {
 			writeFileSync(
@@ -4677,6 +4785,9 @@ export class WorkspaceVault {
 		const nowIso = new Date().toISOString()
 		const nextRevision = Number(meta.transcript_revision ?? 0) + 1
 		let progressRewound = false
+		this.ftsDirtyMeetings.delete(meetingId)
+		this.transcriptMdDirtyMeetings.delete(meetingId)
+		this.liveContexts.delete(meetingId)
 
 		this.db.prepare('DELETE FROM transcript_turns WHERE meeting_id = ?').run(meetingId)
 		const stmt = this.db.prepare(
@@ -5518,6 +5629,9 @@ export class WorkspaceVault {
 		const row = this.db.prepare('SELECT dir_name FROM meetings WHERE id = ?').get(id) as
 			{ dir_name: string } | undefined
 		if (!row) return false
+		this.ftsDirtyMeetings.delete(id)
+		this.transcriptMdDirtyMeetings.delete(id)
+		this.liveContexts.delete(id)
 
 		this.transaction(() => {
 			this.db
@@ -5537,100 +5651,328 @@ export class WorkspaceVault {
 		return true
 	}
 
-	appendOrUpdateTurn(meetingId: string, turn: TranscriptTurn): TranscriptTurn[] {
-		const meta = this.db
-			.prepare('SELECT title, dir_name, snippet FROM meetings WHERE id = ?')
-			.get(meetingId) as { title: string; dir_name: string; snippet: string } | undefined
-		if (!meta) return []
+	getTurnById(meetingId: string, turnId: string): TranscriptTurn | null {
+		const row = this.stmt(
+			`SELECT id, track, speaker, at_clock, start_ms, end_ms, text, translation,
+				is_final, refined, overlap, paralinguistics_json
+			 FROM transcript_turns
+			 WHERE meeting_id = ? AND id = ?`,
+		).get(meetingId, turnId) as Record<string, unknown> | undefined
+		return row ? mapTurnRow(row) : null
+	}
 
-		const nextTurns = this.transaction(() => {
-			const existing = this.db
-				.prepare('SELECT seq FROM transcript_turns WHERE meeting_id = ? AND id = ?')
-				.get(meetingId, turn.id) as { seq: number } | undefined
+	hasPendingWorkspaceWork(meetingId: string): boolean {
+		const row = this.stmt(
+			`SELECT
+				m.turn_count,
+				d.roso_progress_json,
+				(SELECT id FROM transcript_turns WHERE meeting_id = m.id ORDER BY seq DESC LIMIT 1) AS last_turn_id,
+				EXISTS(SELECT 1 FROM annotations WHERE meeting_id = m.id AND status = 'pending') AS has_pending_ann,
+				EXISTS(
+					SELECT 1 FROM transcript_turns
+					WHERE meeting_id = m.id AND is_final = 1 AND refined = 0 AND LENGTH(TRIM(text)) >= 36
+				) AS has_unrefined
+			 FROM meetings m
+			 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
+			 WHERE m.id = ?`,
+		).get(meetingId) as
+			| {
+					turn_count: number
+					roso_progress_json?: string
+					last_turn_id?: string | null
+					has_pending_ann: number
+					has_unrefined: number
+			  }
+			| undefined
+		if (!row) return false
+		if (Number(row.has_pending_ann) !== 0 || Number(row.has_unrefined) !== 0) {
+			return true
+		}
+		const progress = parseRosoProgress(row.roso_progress_json)
+		const lastProcessedSeq = progress?.lastProcessedTurnSeq ?? 0
+		if (Number(row.turn_count) > lastProcessedSeq) {
+			return true
+		}
+		if (
+			progress?.lastProcessedTurnId !== undefined &&
+			(row.last_turn_id ?? undefined) !== progress.lastProcessedTurnId
+		) {
+			return true
+		}
+		return false
+	}
 
+	getLiveTurnContext(meetingId: string): LiveMeetingTurnContext | null {
+		const cached = this.liveContexts.get(meetingId)
+		if (cached) return cached
+
+		const row = this.stmt(
+			`SELECT m.title, m.dir_name, m.snippet, m.languages, m.turn_count, m.translation_json, d.workspace_json
+			 FROM meetings m
+			 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
+			 WHERE m.id = ?`,
+		).get(meetingId) as
+			| {
+					title: string
+					dir_name: string
+					snippet: string
+					languages: string
+					turn_count: number
+					translation_json: string
+					workspace_json?: string
+			  }
+			| undefined
+		if (!row) return null
+
+		const translation = parseJson<TranslationSettings>(row.translation_json, {
+			enabled: false,
+			targetLang: 'zh',
+			scope: 'remote',
+		})
+		const workspace = parseJson<Partial<WorkspaceDocument>>(row.workspace_json ?? '{}', {})
+		const entities = Array.isArray(workspace.entities) ? [...workspace.entities] : []
+
+		const recentRows = this.stmt(
+			`SELECT seq, id, track, speaker, at_clock, start_ms, end_ms, text, translation,
+				is_final, refined, overlap, paralinguistics_json
+			 FROM transcript_turns
+			 WHERE meeting_id = ?
+			 ORDER BY seq DESC
+			 LIMIT 24`,
+		).all(meetingId) as Array<Record<string, unknown>>
+		const recentTurns = recentRows.reverse().map(mapTurnRow)
+
+		const trackStmt = this.stmt(
+			`SELECT seq, id, track, speaker, at_clock, start_ms, end_ms, text, translation,
+				is_final, refined, overlap, paralinguistics_json
+			 FROM transcript_turns
+			 WHERE meeting_id = ? AND track = ? AND is_final = 1
+			 ORDER BY seq DESC
+			 LIMIT 8`,
+		)
+		const micRows = (trackStmt.all(meetingId, 'mic') as Array<Record<string, unknown>>).reverse()
+		const remoteRows = (
+			trackStmt.all(meetingId, 'remote') as Array<Record<string, unknown>>
+		).reverse()
+
+		const turnCount = Number(row.turn_count)
+		const hasEn =
+			turnCount > 0 &&
+			(row.languages === '中英' ||
+				row.languages === 'English' ||
+				recentTurns.some((t) => /[a-zA-Z]{4,}/.test(t.text)))
+		const hasZh =
+			turnCount > 0 &&
+			(row.languages === '中英' ||
+				(row.languages === '中文' && !hasEn) ||
+				recentTurns.some((t) => /[\u4e00-\u9fff]/.test(t.text)))
+
+		const ctx: LiveMeetingTurnContext = {
+			meetingId,
+			title: row.title,
+			dirName: row.dir_name,
+			snippet: row.snippet,
+			translation,
+			entities,
+			turnCount,
+			hasEn,
+			hasZh,
+			recentTurns,
+			recentFinalByTrack: {
+				mic: micRows.map((r) => ({ seq: Number(r.seq), turn: mapTurnRow(r) })),
+				remote: remoteRows.map((r) => ({ seq: Number(r.seq), turn: mapTurnRow(r) })),
+			},
+		}
+		this.liveContexts.set(meetingId, ctx)
+		return ctx
+	}
+
+	upsertLiveTurn(
+		meetingId: string,
+		turn: TranscriptTurn,
+		options?: { deferDerived?: boolean },
+	): boolean {
+		const ctx = this.getLiveTurnContext(meetingId)
+		if (!ctx) return false
+		const deferDerived = Boolean(options?.deferDerived)
+
+		this.transaction(() => {
+			const existing = this.stmt(
+				'SELECT seq, text FROM transcript_turns WHERE meeting_id = ? AND id = ?',
+			).get(meetingId, turn.id) as { seq: number; text: string } | undefined
+
+			let rowSeq: number
 			if (existing) {
-				this.db
-					.prepare(
-						`UPDATE transcript_turns
-						 SET track = ?, speaker = ?, at_clock = ?, start_ms = ?, end_ms = ?,
-							 text = ?, translation = ?, is_final = ?, refined = ?, overlap = ?, paralinguistics_json = ?
-						 WHERE meeting_id = ? AND id = ?`,
-					)
-					.run(
-						turn.track,
-						turn.speaker,
-						turn.at,
-						turn.startMs,
-						turn.endMs,
-						turn.text,
-						turn.translation ?? null,
-						turn.final ? 1 : 0,
-						turn.refined ? 1 : 0,
-						turn.overlap ? 1 : 0,
-						turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
-						meetingId,
-						turn.id,
-					)
+				rowSeq = Number(existing.seq)
+				this.stmt(
+					`UPDATE transcript_turns
+					 SET track = ?, speaker = ?, at_clock = ?, start_ms = ?, end_ms = ?,
+						 text = ?, translation = ?, is_final = ?, refined = ?, overlap = ?, paralinguistics_json = ?
+					 WHERE meeting_id = ? AND id = ?`,
+				).run(
+					turn.track,
+					turn.speaker,
+					turn.at,
+					turn.startMs,
+					turn.endMs,
+					turn.text,
+					turn.translation ?? null,
+					turn.final ? 1 : 0,
+					turn.refined ? 1 : 0,
+					turn.overlap ? 1 : 0,
+					turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
+					meetingId,
+					turn.id,
+				)
 			} else {
-				const maxRow = this.db
-					.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM transcript_turns WHERE meeting_id = ?')
-					.get(meetingId) as { m: number }
-				this.db
-					.prepare(
-						`INSERT INTO transcript_turns (
-							meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms,
-							text, translation, is_final, refined, overlap, paralinguistics_json
-						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					)
-					.run(
-						meetingId,
-						turn.id,
-						Number(maxRow.m) + 1,
-						turn.track,
-						turn.speaker,
-						turn.at,
-						turn.startMs,
-						turn.endMs,
-						turn.text,
-						turn.translation ?? null,
-						turn.final ? 1 : 0,
-						turn.refined ? 1 : 0,
-						turn.overlap ? 1 : 0,
-						turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
-					)
+				const maxRow = this.stmt(
+					'SELECT COALESCE(MAX(seq), 0) AS m FROM transcript_turns WHERE meeting_id = ?',
+				).get(meetingId) as { m: number }
+				rowSeq = Number(maxRow.m) + 1
+				this.stmt(
+					`INSERT INTO transcript_turns (
+						meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms,
+						text, translation, is_final, refined, overlap, paralinguistics_json
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				).run(
+					meetingId,
+					turn.id,
+					rowSeq,
+					turn.track,
+					turn.speaker,
+					turn.at,
+					turn.startMs,
+					turn.endMs,
+					turn.text,
+					turn.translation ?? null,
+					turn.final ? 1 : 0,
+					turn.refined ? 1 : 0,
+					turn.overlap ? 1 : 0,
+					turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
+				)
+				ctx.turnCount += 1
 			}
 
-			const turnRows = this.db
-				.prepare(
-					`SELECT id, track, speaker, at_clock, start_ms, end_ms, text, translation,
-						is_final, refined, overlap, paralinguistics_json
-					 FROM transcript_turns WHERE meeting_id = ? ORDER BY seq ASC`,
-				)
-				.all(meetingId) as Array<Record<string, unknown>>
-			const turns = turnRows.map(mapTurnRow)
+			const existingIdx = ctx.recentTurns.findIndex((t) => t.id === turn.id)
+			if (existingIdx >= 0) {
+				ctx.recentTurns[existingIdx] = turn
+			} else {
+				ctx.recentTurns.push(turn)
+				if (ctx.recentTurns.length > 24) {
+					ctx.recentTurns.shift()
+				}
+			}
 
-			const snippet = turn.text.slice(0, 90) || meta.snippet
-			const hasEn = turns.some((t) => /[a-zA-Z]{4,}/.test(t.text))
-			const hasZh = turns.some((t) => /[\u4e00-\u9fff]/.test(t.text))
-			const languages = hasEn && hasZh ? '中英' : hasEn ? 'English' : '中文'
+			if (turn.final) {
+				const trackList = ctx.recentFinalByTrack[turn.track]
+				const trackIdx = trackList.findIndex((item) => item.turn.id === turn.id)
+				if (trackIdx >= 0) {
+					trackList[trackIdx] = { seq: rowSeq, turn }
+				} else {
+					trackList.push({ seq: rowSeq, turn })
+					if (trackList.length > 8) {
+						trackList.shift()
+					}
+				}
+			}
 
-			this.db
-				.prepare(
-					'UPDATE meetings SET snippet = ?, languages = ?, turn_count = ?, transcript_revision = transcript_revision + 1, updated_at = ? WHERE id = ?',
-				)
-				.run(snippet, languages, turns.length, new Date().toISOString(), meetingId)
+			const turnHasEn = /[a-zA-Z]{4,}/.test(turn.text)
+			const turnHasZh = /[\u4e00-\u9fff]/.test(turn.text)
+			if (turnHasEn) ctx.hasEn = true
+			if (turnHasZh) ctx.hasZh = true
+			if (existing && existing.text !== turn.text && (!turnHasEn || !turnHasZh)) {
+				if (!turnHasEn && ctx.hasEn && /[a-zA-Z]{4,}/.test(existing.text)) {
+					ctx.hasEn =
+						ctx.recentTurns.some((t) => /[a-zA-Z]{4,}/.test(t.text)) ||
+						(ctx.turnCount > ctx.recentTurns.length &&
+							this.loadAllTurns(meetingId).some((t) => /[a-zA-Z]{4,}/.test(t.text)))
+				}
+				if (!turnHasZh && ctx.hasZh && /[\u4e00-\u9fff]/.test(existing.text)) {
+					ctx.hasZh =
+						ctx.recentTurns.some((t) => /[\u4e00-\u9fff]/.test(t.text)) ||
+						(ctx.turnCount > ctx.recentTurns.length &&
+							this.loadAllTurns(meetingId).some((t) => /[\u4e00-\u9fff]/.test(t.text)))
+				}
+			}
 
-			this.refreshFtsForMeeting(meetingId)
-			this.markSyncDirty('meeting', meetingId, 'upsert')
-			return turns
+			const snippet = turn.text.slice(0, 90) || ctx.snippet
+			ctx.snippet = snippet
+			const languages = ctx.hasEn && ctx.hasZh ? '中英' : ctx.hasEn ? 'English' : '中文'
+
+			this.stmt(
+				'UPDATE meetings SET snippet = ?, languages = ?, turn_count = ?, transcript_revision = transcript_revision + 1, updated_at = ? WHERE id = ?',
+			).run(snippet, languages, ctx.turnCount, new Date().toISOString(), meetingId)
+
+			if (deferDerived) {
+				this.ftsDirtyMeetings.add(meetingId)
+				this.transcriptMdDirtyMeetings.add(meetingId)
+				this.scheduleDerivedFlush()
+			} else {
+				this.ftsDirtyMeetings.delete(meetingId)
+				this.refreshFtsForMeeting(meetingId)
+			}
+			this.markSyncDirty('meeting', meetingId, 'upsert', false, true)
 		})
 
-		writeFileSync(
-			join(this.meetingDir(meta.dir_name), 'transcript.md'),
-			serializeTranscriptToMarkdown(meta.title, nextTurns),
-			'utf8',
-		)
+		if (!deferDerived) {
+			this.transcriptMdDirtyMeetings.delete(meetingId)
+			writeFileSync(
+				join(this.meetingDir(ctx.dirName), 'transcript.md'),
+				serializeTranscriptToMarkdown(ctx.title, this.loadAllTurns(meetingId)),
+				'utf8',
+			)
+		}
+		return true
+	}
+
+	updateTurnSpeakersBatch(
+		meetingId: string,
+		updates: ReadonlyArray<{ id: string; speaker: string }>,
+		options?: { deferDerived?: boolean },
+	): TranscriptTurn[] {
+		const meta = this.stmt('SELECT title, dir_name FROM meetings WHERE id = ?').get(meetingId) as
+			{ title: string; dir_name: string } | undefined
+		if (!meta) return []
+		if (updates.length === 0) return this.loadAllTurns(meetingId)
+		const deferDerived = Boolean(options?.deferDerived)
+
+		this.transaction(() => {
+			const updateStmt = this.stmt(
+				'UPDATE transcript_turns SET speaker = ? WHERE meeting_id = ? AND id = ?',
+			)
+			for (const item of updates) {
+				updateStmt.run(item.speaker, meetingId, item.id)
+			}
+			this.stmt(
+				'UPDATE meetings SET transcript_revision = transcript_revision + 1, updated_at = ? WHERE id = ?',
+			).run(new Date().toISOString(), meetingId)
+			if (deferDerived) {
+				this.ftsDirtyMeetings.add(meetingId)
+				this.transcriptMdDirtyMeetings.add(meetingId)
+				this.scheduleDerivedFlush()
+			} else {
+				this.ftsDirtyMeetings.delete(meetingId)
+				this.refreshFtsForMeeting(meetingId)
+			}
+			this.markSyncDirty('meeting', meetingId, 'upsert')
+		})
+
+		const nextTurns = this.loadAllTurns(meetingId)
+		if (!deferDerived) {
+			this.transcriptMdDirtyMeetings.delete(meetingId)
+			atomicWriteFileSync(
+				join(this.meetingDir(meta.dir_name), 'transcript.md'),
+				serializeTranscriptToMarkdown(meta.title, nextTurns),
+			)
+		}
 		return nextTurns
+	}
+
+	appendOrUpdateTurn(meetingId: string, turn: TranscriptTurn): TranscriptTurn[] {
+		if (!this.upsertLiveTurn(meetingId, turn, { deferDerived: false })) {
+			return []
+		}
+		return this.loadAllTurns(meetingId)
 	}
 
 	replaceAllTurns(
@@ -6098,6 +6440,9 @@ export class WorkspaceVault {
 		expectedMutationGen?: number,
 		baseHashes?: MeetingResourceHashes,
 	): void {
+		if (entityType === 'meeting') {
+			this.liveContexts.delete(entityId)
+		}
 		const mutatedSinceRead =
 			expectedMutationGen !== undefined &&
 			this.getSyncMutationGen(entityType, entityId) !== expectedMutationGen
@@ -6469,6 +6814,7 @@ export class WorkspaceVault {
 	}
 
 	exportMeetingBundle(meetingId: string): SyncedMeetingBundle | null {
+		this.flushDerivedMeetingState(meetingId)
 		const detail = this.getMeeting(meetingId)
 		if (!detail) return null
 		const {
@@ -7904,6 +8250,13 @@ export class WorkspaceVault {
 	}
 
 	close(): void {
+		this.flushDerivedMeetingState()
+		if (this.derivedFlushTimer !== null) {
+			clearTimeout(this.derivedFlushTimer)
+			this.derivedFlushTimer = null
+		}
+		this.stmtCache.clear()
+		this.liveContexts.clear()
 		this.db.close()
 	}
 }

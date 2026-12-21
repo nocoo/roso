@@ -77,6 +77,25 @@ func TestSyntheticSourceAndFramedReader(t *testing.T) {
 	if got.Track != TrackMic || len(got.Samples) != 2 || got.Samples[0] != 321 || got.Samples[1] != -321 {
 		t.Fatalf("unexpected framed output: %+v", got)
 	}
+
+	// Test ReadFramedRawStream zero-reencode wire packet path
+	var rawBuf bytes.Buffer
+	rawBuf.WriteByte(TrackRemote)
+	_ = binary.Write(&rawBuf, binary.LittleEndian, uint32(4))
+	_ = binary.Write(&rawBuf, binary.LittleEndian, int16(777))
+	_ = binary.Write(&rawBuf, binary.LittleEndian, int16(-777))
+
+	rawOut := make(chan []byte, 4)
+	if err := ReadFramedRawStream(context.Background(), &rawBuf, rawOut); err != nil {
+		t.Fatalf("ReadFramedRawStream failed: %v", err)
+	}
+	rawPkt := <-rawOut
+	if len(rawPkt) != 5 || rawPkt[0] != TrackRemote {
+		t.Fatalf("unexpected raw wire packet header: %v", rawPkt)
+	}
+	if int16(binary.LittleEndian.Uint16(rawPkt[1:3])) != 777 || int16(binary.LittleEndian.Uint16(rawPkt[3:5])) != -777 {
+		t.Fatalf("unexpected raw wire packet samples: %v", rawPkt)
+	}
 }
 
 func TestNormalizeAecModeAndResolution(t *testing.T) {

@@ -176,10 +176,18 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 			const wavPath = join(dir, 'meeting.wav')
 			writeFileSync(wavPath, makeTestWav(15_000, { junkChunk: true, streamingDataSize: true }))
 
-			// Long slice >12s is capped cleanly to 12s
+			// Long slice >12s is capped cleanly to 12s (takes the trailing 12s window [3_000..15_000])
 			const capped = extractWavClipBuffer(wavPath, 0, 15_000, 12)
 			assert.equal(capped.toString('ascii', 0, 4), 'RIFF')
 			assert.equal(capped.readUInt32LE(40), 12 * 16000 * 2)
+			const expectedFirstFrameIdx = 3 * 16000
+			assert.equal(capped.readInt16LE(44), (expectedFirstFrameIdx % 200) * 50 - 5000)
+
+			// Positioned window slice verifies exact sample offset without reading whole WAV
+			const midSlice = extractWavClipBuffer(wavPath, 2_500, 3_500, 12)
+			assert.equal(midSlice.readUInt32LE(40), 16000 * 2)
+			const midStartIdx = Math.floor(2.5 * 16000)
+			assert.equal(midSlice.readInt16LE(44), (midStartIdx % 200) * 50 - 5000)
 
 			const badWavPath = join(dir, 'bad.wav')
 			writeFileSync(badWavPath, Buffer.from('not-a-wav'))

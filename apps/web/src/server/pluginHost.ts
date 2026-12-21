@@ -194,6 +194,7 @@ export function buildScopedSnapshot(
 		}
 	}
 	if (permissions.has('transcript:read')) {
+		vault.flushDerivedMeetingState(detail.id)
 		const p = join(dir, 'transcript.md')
 		snap.transcript = {
 			turns: detail.turns,

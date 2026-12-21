@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
+import { extractWavClipBuffer } from './audioIntel.ts'
 import { computePcmRmsLevel, IncrementalWavWriter, readWavDurationMs } from './wavWriter.ts'
 
 describe('IncrementalWavWriter and RMS level', () => {
@@ -18,6 +19,10 @@ describe('IncrementalWavWriter and RMS level', () => {
 			writer.appendPcm16(new Int16Array(0))
 			writer.appendPcm16(tone)
 			assert.equal(writer.durationMs, 100)
+			// Live mid-stream extraction works before close() via streaming 0xffffffff header placeholder
+			const liveClip = extractWavClipBuffer(filePath, 0, 100)
+			assert.equal(liveClip.readUInt32LE(40), 3200)
+			assert.equal(liveClip.readInt16LE(44), 8000)
 			writer.close()
 			writer.close()
 

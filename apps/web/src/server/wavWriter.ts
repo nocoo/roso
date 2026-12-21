@@ -1,15 +1,24 @@
 import { closeSync, existsSync, openSync, statSync, writeSync } from 'node:fs'
 
 const WAV_HEADER_BYTES = 44
+const STREAMING_SIZE_PLACEHOLDER = 0xffffffff
 
-function buildWavHeader(dataBytes: number, sampleRate: number, channels: number): Buffer {
-	const header = Buffer.alloc(WAV_HEADER_BYTES)
+function writeWavHeaderInto(
+	header: Buffer,
+	dataBytes: number,
+	sampleRate: number,
+	channels: number,
+): Buffer {
 	const byteRate = sampleRate * channels * 2
 	const blockAlign = channels * 2
-	header.write('RIFF', 0)
-	header.writeUInt32LE(36 + dataBytes, 4)
-	header.write('WAVE', 8)
-	header.write('fmt ', 12)
+	const clampedData =
+		dataBytes >= STREAMING_SIZE_PLACEHOLDER ? STREAMING_SIZE_PLACEHOLDER : Math.max(0, dataBytes)
+	const riffSize =
+		clampedData >= STREAMING_SIZE_PLACEHOLDER - 36 ? STREAMING_SIZE_PLACEHOLDER : 36 + clampedData
+	header.write('RIFF', 0, 'ascii')
+	header.writeUInt32LE(riffSize, 4)
+	header.write('WAVE', 8, 'ascii')
+	header.write('fmt ', 12, 'ascii')
 	header.writeUInt32LE(16, 16)
 	header.writeUInt16LE(1, 20)
 	header.writeUInt16LE(channels, 22)
@@ -17,8 +26,8 @@ function buildWavHeader(dataBytes: number, sampleRate: number, channels: number)
 	header.writeUInt32LE(byteRate, 28)
 	header.writeUInt16LE(blockAlign, 32)
 	header.writeUInt16LE(16, 34)
-	header.write('data', 36)
-	header.writeUInt32LE(dataBytes, 40)
+	header.write('data', 36, 'ascii')
+	header.writeUInt32LE(clampedData, 40)
 	return header
 }
 
@@ -49,6 +58,7 @@ export class IncrementalWavWriter {
 	private dataBytes = 0
 	private readonly sampleRate: number
 	private readonly channels: number
+	private readonly headerBuf = Buffer.alloc(WAV_HEADER_BYTES)
 
 	constructor(filePath: string, sampleRate = 16000, channels = 1, options?: { append?: boolean }) {
 		this.sampleRate = sampleRate
@@ -60,18 +70,24 @@ export class IncrementalWavWriter {
 				const rawDataBytes = size - WAV_HEADER_BYTES
 				this.dataBytes = rawDataBytes - (rawDataBytes % blockAlign)
 				this.fd = openSync(filePath, 'r+')
-				writeSync(
-					this.fd,
-					buildWavHeader(this.dataBytes, this.sampleRate, this.channels),
-					0,
-					WAV_HEADER_BYTES,
-					0,
-				)
+				this.writeStreamingHeader()
 				return
 			}
 		}
 		this.fd = openSync(filePath, 'w')
-		writeSync(this.fd, buildWavHeader(0, sampleRate, channels), 0, WAV_HEADER_BYTES, 0)
+		this.writeStreamingHeader()
+	}
+
+	private writeStreamingHeader(): void {
+		if (this.fd === null) return
+		writeWavHeaderInto(this.headerBuf, STREAMING_SIZE_PLACEHOLDER, this.sampleRate, this.channels)
+		writeSync(this.fd, this.headerBuf, 0, WAV_HEADER_BYTES, 0)
+	}
+
+	flushHeader(): void {
+		if (this.fd === null) return
+		writeWavHeaderInto(this.headerBuf, this.dataBytes, this.sampleRate, this.channels)
+		writeSync(this.fd, this.headerBuf, 0, WAV_HEADER_BYTES, 0)
 	}
 
 	appendPcm16(pcm: Int16Array): void {
@@ -79,13 +95,6 @@ export class IncrementalWavWriter {
 		const buf = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength)
 		writeSync(this.fd, buf, 0, buf.length, WAV_HEADER_BYTES + this.dataBytes)
 		this.dataBytes += buf.length
-		writeSync(
-			this.fd,
-			buildWavHeader(this.dataBytes, this.sampleRate, this.channels),
-			0,
-			WAV_HEADER_BYTES,
-			0,
-		)
 	}
 
 	get durationMs(): number {
@@ -95,13 +104,7 @@ export class IncrementalWavWriter {
 
 	close(): void {
 		if (this.fd === null) return
-		writeSync(
-			this.fd,
-			buildWavHeader(this.dataBytes, this.sampleRate, this.channels),
-			0,
-			WAV_HEADER_BYTES,
-			0,
-		)
+		this.flushHeader()
 		closeSync(this.fd)
 		this.fd = null
 	}

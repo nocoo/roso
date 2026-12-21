@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import WebSocket from 'ws'
 import type {
 	AudioIntelHealth,
@@ -262,9 +262,31 @@ export function parseDiarizationEvent(raw: string): DiarizationEvent | null {
 	return null
 }
 
+function readExactSync(
+	fd: number,
+	target: Buffer,
+	targetOffset: number,
+	length: number,
+	position: number,
+): number {
+	let readTotal = 0
+	while (readTotal < length) {
+		const n = readSync(
+			fd,
+			target,
+			targetOffset + readTotal,
+			length - readTotal,
+			position + readTotal,
+		)
+		if (n <= 0) break
+		readTotal += n
+	}
+	return readTotal
+}
+
 /**
- * Pure-TS RIFF WAV parser and slice extractor.
- * Scans chunks properly (never assumes a fixed 44-byte header) and caps clips to maxClipSec.
+ * Positioned RIFF WAV parser and slice extractor.
+ * Reads only chunk headers and the requested PCM window (never loads the full WAV file into RAM).
  */
 export function extractWavClipBuffer(
 	wavPath: string,
@@ -272,88 +294,104 @@ export function extractWavClipBuffer(
 	endMs: number,
 	maxClipSec = 12,
 ): Buffer {
-	const raw = readFileSync(wavPath)
-	if (
-		raw.byteLength < 12 ||
-		raw.toString('ascii', 0, 4) !== 'RIFF' ||
-		raw.toString('ascii', 8, 12) !== 'WAVE'
-	) {
-		throw new Error('Invalid RIFF WAVE file')
-	}
-
-	let audioFormat = 1
-	let channels = 1
-	let sampleRate = 16000
-	let bitsPerSample = 16
-	let blockAlign = 2
-	let fmtFound = false
-	let dataOffset = -1
-	let dataSize = 0
-
-	let offset = 12
-	while (offset + 8 <= raw.byteLength) {
-		const chunkId = raw.toString('ascii', offset, offset + 4)
-		const chunkSize = raw.readUInt32LE(offset + 4)
-		const bodyStart = offset + 8
-		if (chunkId === 'fmt ' && bodyStart + 16 <= raw.byteLength) {
-			audioFormat = raw.readUInt16LE(bodyStart)
-			channels = raw.readUInt16LE(bodyStart + 2)
-			sampleRate = raw.readUInt32LE(bodyStart + 4)
-			blockAlign = raw.readUInt16LE(bodyStart + 12)
-			bitsPerSample = raw.readUInt16LE(bodyStart + 14)
-			fmtFound = true
-		} else if (chunkId === 'data') {
-			dataOffset = bodyStart
-			const remaining = raw.byteLength - bodyStart
-			// Streaming WAV writers may leave placeholder 0xffffffff / >=0x7fffff00 until finalized.
-			dataSize = chunkSize >= 0x7fffff00 || chunkSize > remaining ? remaining : chunkSize
-			break
+	const fd = openSync(wavPath, 'r')
+	try {
+		const fileSize = fstatSync(fd).size
+		const riffBuf = Buffer.allocUnsafe(12)
+		const riffRead = readExactSync(fd, riffBuf, 0, 12, 0)
+		if (
+			fileSize < 12 ||
+			riffRead < 12 ||
+			riffBuf.toString('ascii', 0, 4) !== 'RIFF' ||
+			riffBuf.toString('ascii', 8, 12) !== 'WAVE'
+		) {
+			throw new Error('Invalid RIFF WAVE file')
 		}
-		offset = bodyStart + chunkSize + (chunkSize % 2)
+
+		let audioFormat = 1
+		let channels = 1
+		let sampleRate = 16000
+		let bitsPerSample = 16
+		let blockAlign = 2
+		let fmtFound = false
+		let dataOffset = -1
+		let dataSize = 0
+
+		const chunkHeader = Buffer.allocUnsafe(8)
+		const fmtBuf = Buffer.allocUnsafe(16)
+		let offset = 12
+		while (offset + 8 <= fileSize) {
+			if (readExactSync(fd, chunkHeader, 0, 8, offset) < 8) break
+			const chunkId = chunkHeader.toString('ascii', 0, 4)
+			const chunkSize = chunkHeader.readUInt32LE(4)
+			const bodyStart = offset + 8
+			if (chunkId === 'fmt ' && bodyStart + 16 <= fileSize) {
+				if (readExactSync(fd, fmtBuf, 0, 16, bodyStart) < 16) break
+				audioFormat = fmtBuf.readUInt16LE(0)
+				channels = fmtBuf.readUInt16LE(2)
+				sampleRate = fmtBuf.readUInt32LE(4)
+				blockAlign = fmtBuf.readUInt16LE(12)
+				bitsPerSample = fmtBuf.readUInt16LE(14)
+				fmtFound = true
+			} else if (chunkId === 'data') {
+				dataOffset = bodyStart
+				const remaining = Math.max(0, fileSize - bodyStart)
+				// Streaming WAV writers leave placeholder 0xffffffff / >=0x7fffff00 until finalized.
+				dataSize = chunkSize >= 0x7fffff00 || chunkSize > remaining ? remaining : chunkSize
+				break
+			}
+			const nextOffset = bodyStart + chunkSize + (chunkSize % 2)
+			if (nextOffset <= offset) break
+			offset = nextOffset
+		}
+
+		if (!fmtFound || dataOffset < 0 || blockAlign <= 0 || sampleRate <= 0) {
+			throw new Error('WAV missing required fmt or data chunks')
+		}
+
+		const totalFrames = Math.floor(dataSize / blockAlign)
+		if (totalFrames <= 0) {
+			throw new Error('WAV contains no audio frames')
+		}
+
+		let safeStartMs = Math.max(0, Math.round(startMs))
+		const safeEndMs = Math.max(safeStartMs, Math.round(endMs))
+		const maxMs = Math.round(maxClipSec * 1000)
+		if (safeEndMs - safeStartMs > maxMs) {
+			safeStartMs = safeEndMs - maxMs
+		}
+
+		const startFrame = Math.min(totalFrames - 1, Math.floor((safeStartMs / 1000) * sampleRate))
+		const requestedEndFrame =
+			safeEndMs > safeStartMs
+				? Math.min(totalFrames, Math.ceil((safeEndMs / 1000) * sampleRate))
+				: totalFrames
+		const endFrame = Math.max(startFrame + 1, requestedEndFrame)
+		const sliceBytes = (endFrame - startFrame) * blockAlign
+		const out = Buffer.allocUnsafe(44 + sliceBytes)
+		const bytesRead = readExactSync(fd, out, 44, sliceBytes, dataOffset + startFrame * blockAlign)
+		const alignedRead = bytesRead - (bytesRead % blockAlign)
+		if (alignedRead <= 0) {
+			throw new Error('WAV contains no audio frames')
+		}
+
+		out.write('RIFF', 0, 'ascii')
+		out.writeUInt32LE(36 + alignedRead, 4)
+		out.write('WAVE', 8, 'ascii')
+		out.write('fmt ', 12, 'ascii')
+		out.writeUInt32LE(16, 16)
+		out.writeUInt16LE(audioFormat, 20)
+		out.writeUInt16LE(channels, 22)
+		out.writeUInt32LE(sampleRate, 24)
+		out.writeUInt32LE(sampleRate * blockAlign, 28)
+		out.writeUInt16LE(blockAlign, 32)
+		out.writeUInt16LE(bitsPerSample, 34)
+		out.write('data', 36, 'ascii')
+		out.writeUInt32LE(alignedRead, 40)
+		return alignedRead === sliceBytes ? out : out.subarray(0, 44 + alignedRead)
+	} finally {
+		closeSync(fd)
 	}
-
-	if (!fmtFound || dataOffset < 0 || blockAlign <= 0 || sampleRate <= 0) {
-		throw new Error('WAV missing required fmt or data chunks')
-	}
-
-	const totalFrames = Math.floor(dataSize / blockAlign)
-	if (totalFrames <= 0) {
-		throw new Error('WAV contains no audio frames')
-	}
-
-	let safeStartMs = Math.max(0, Math.round(startMs))
-	const safeEndMs = Math.max(safeStartMs, Math.round(endMs))
-	const maxMs = Math.round(maxClipSec * 1000)
-	if (safeEndMs - safeStartMs > maxMs) {
-		safeStartMs = safeEndMs - maxMs
-	}
-
-	const startFrame = Math.min(totalFrames - 1, Math.floor((safeStartMs / 1000) * sampleRate))
-	const requestedEndFrame =
-		safeEndMs > safeStartMs
-			? Math.min(totalFrames, Math.ceil((safeEndMs / 1000) * sampleRate))
-			: totalFrames
-	const endFrame = Math.max(startFrame + 1, requestedEndFrame)
-	const pcmSlice = raw.subarray(
-		dataOffset + startFrame * blockAlign,
-		dataOffset + endFrame * blockAlign,
-	)
-
-	const header = Buffer.alloc(44)
-	header.write('RIFF', 0, 'ascii')
-	header.writeUInt32LE(36 + pcmSlice.byteLength, 4)
-	header.write('WAVE', 8, 'ascii')
-	header.write('fmt ', 12, 'ascii')
-	header.writeUInt32LE(16, 16)
-	header.writeUInt16LE(audioFormat, 20)
-	header.writeUInt16LE(channels, 22)
-	header.writeUInt32LE(sampleRate, 24)
-	header.writeUInt32LE(sampleRate * blockAlign, 28)
-	header.writeUInt16LE(blockAlign, 32)
-	header.writeUInt16LE(bitsPerSample, 34)
-	header.write('data', 36, 'ascii')
-	header.writeUInt32LE(pcmSlice.byteLength, 40)
-	return Buffer.concat([header, pcmSlice])
 }
 
 export function shouldAnalyzeTurnAudio(turn: {
@@ -406,7 +444,14 @@ export async function analyzeTurnAudio(options: {
 	]
 
 	const form = new FormData()
-	form.append('file', new Blob([new Uint8Array(clipBytes)], { type: 'audio/wav' }), 'turn.wav')
+	form.append(
+		'file',
+		new Blob(
+			[new Uint8Array(clipBytes.buffer as ArrayBuffer, clipBytes.byteOffset, clipBytes.byteLength)],
+			{ type: 'audio/wav' },
+		),
+		'turn.wav',
+	)
 	form.append('model', modelRef)
 	form.append('queries', JSON.stringify(queries))
 

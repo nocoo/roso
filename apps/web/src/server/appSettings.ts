@@ -594,6 +594,10 @@ export class AppSettingsStore {
 			.run(JSON.stringify(this.current), new Date().toISOString())
 	}
 
+	peek(): Readonly<AppSettings> {
+		return this.current
+	}
+
 	get(): AppSettings {
 		return structuredClone(this.current)
 	}

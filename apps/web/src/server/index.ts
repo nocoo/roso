@@ -403,6 +403,7 @@ export interface DaemonOptions {
 	syncFetchImpl?: typeof fetch
 	syncTranscodeAudio?: AudioTranscoder
 	syncAutoStart?: boolean
+	healthCacheTtlMs?: number
 }
 
 export interface DaemonInstance {
@@ -559,8 +560,8 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		settings.update({ workspaceRootDir: options.workspaceDir })
 	}
 
-	const currentCloudSync = settings.get().cloudSync
-	let vault = new WorkspaceVault(settings.get().workspaceRootDir, {
+	const currentCloudSync = settings.peek().cloudSync
+	let vault = new WorkspaceVault(settings.peek().workspaceRootDir, {
 		localDevice: {
 			id: currentCloudSync.deviceId,
 			name: currentCloudSync.deviceName,
@@ -571,8 +572,26 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 	const helperHttpUrl = options.helperHttpUrl ?? `http://127.0.0.1:${helperPort}`
 	const helperWsUrl = options.helperWsUrl ?? `ws://127.0.0.1:${helperPort}`
 	const useMockEnv = process.env.ROSO_AI_MOCK === '1'
-	const checkAudioIntelHealth = async (): Promise<AudioIntelHealth> => {
-		const snap = settings.get()
+	const healthCacheTtlMs = options.healthCacheTtlMs ?? 5_000
+	let cachedAudioIntelHealth: { value: AudioIntelHealth; expiresAtMs: number } | null = null
+	let inFlightAudioIntelHealth: Promise<AudioIntelHealth> | null = null
+	let cachedHelperHealth: {
+		value: { reachable: boolean; playback: boolean; url: string }
+		expiresAtMs: number
+	} | null = null
+	let inFlightHelperHealth: Promise<{
+		reachable: boolean
+		playback: boolean
+		url: string
+	}> | null = null
+
+	const invalidateHealthCaches = (): void => {
+		cachedAudioIntelHealth = null
+		cachedHelperHealth = null
+	}
+
+	const probeAudioIntelUncached = async (): Promise<AudioIntelHealth> => {
+		const snap = settings.peek()
 		const cfg = snap.audioIntel
 		const kiwyBaseUrl = snap.stt.kiwyBaseUrl
 		if (options.probeAudioIntel) {
@@ -582,6 +601,34 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			return offlineAudioIntelHealth(cfg, kiwyBaseUrl, 'Mock 模式下未连接本机 Kiwy')
 		}
 		return probeKiwyAudioIntel({ kiwyBaseUrl, audioIntel: cfg })
+	}
+
+	const checkAudioIntelHealth = async (probeOpts?: {
+		force?: boolean
+	}): Promise<AudioIntelHealth> => {
+		const bypassCache =
+			Boolean(probeOpts?.force) || Boolean(options.probeAudioIntel) || healthCacheTtlMs <= 0
+		if (!bypassCache && cachedAudioIntelHealth && Date.now() < cachedAudioIntelHealth.expiresAtMs) {
+			return cachedAudioIntelHealth.value
+		}
+		if (!bypassCache && inFlightAudioIntelHealth) {
+			return inFlightAudioIntelHealth
+		}
+		const pending = probeAudioIntelUncached().then((value) => {
+			if (!bypassCache) {
+				cachedAudioIntelHealth = { value, expiresAtMs: Date.now() + healthCacheTtlMs }
+			}
+			return value
+		})
+		if (!bypassCache) {
+			inFlightAudioIntelHealth = pending
+			void pending.finally(() => {
+				if (inFlightAudioIntelHealth === pending) {
+					inFlightAudioIntelHealth = null
+				}
+			})
+		}
+		return pending
 	}
 
 	const getPublicSettings = (): PublicAppSettings => {
@@ -624,7 +671,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		const clients = liveTranslateAudioClients.get(meetingId)
 		if (!clients || clients.size === 0) return
 		const packet = encodeBrowserAudioPacket(pcm16, sampleRate)
-		for (const client of [...clients]) {
+		for (const client of clients) {
 			if (client.readyState !== WebSocket.OPEN) continue
 			if (client.bufferedAmount > WS_TERMINATE_BACKPRESSURE_BYTES) {
 				clients.delete(client)
@@ -642,9 +689,10 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		if (event.type === 'telemetry_event') {
 			recordTelemetry(event.entry)
 		}
+		if (wsClients.size === 0) return
 		const isEphemeral = event.type === 'audio_level' || event.type === 'transcript_interim'
-		const payload = JSON.stringify(event)
-		for (const client of [...wsClients]) {
+		let payload: string | null = null
+		for (const client of wsClients) {
 			if (client.readyState !== WebSocket.OPEN) continue
 			if (client.bufferedAmount > WS_TERMINATE_BACKPRESSURE_BYTES) {
 				wsClients.delete(client)
@@ -654,13 +702,14 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			if (isEphemeral && client.bufferedAmount > WS_EPHEMERAL_BACKPRESSURE_BYTES) {
 				continue
 			}
+			payload ??= JSON.stringify(event)
 			client.send(payload)
 		}
 	}
 
 	const getSttProvider = (): SttProvider => {
 		if (options.sttProvider) return options.sttProvider
-		const cfg = settings.get().stt
+		const cfg = settings.peek().stt
 		if (useMockEnv || cfg.provider === 'mock') {
 			return new MockSttProvider()
 		}
@@ -684,7 +733,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 
 	const getBatchSttProvider = () => {
 		if (options.batchSttProvider) return options.batchSttProvider
-		const cfg = settings.get().stt
+		const cfg = settings.peek().stt
 		if (!useMockEnv && cfg.batchProvider === 'kiwy') {
 			return new KiwyBatchSttProvider({
 				baseUrl: cfg.kiwyBaseUrl,
@@ -699,7 +748,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 	): ComputeBatchSttProvider | null => {
 		const injected = options.computeSttProviders?.[engine]
 		if (injected) return injected
-		const cfg = settings.get().stt
+		const cfg = settings.peek().stt
 		if (useMockEnv || options.sttProvider?.id === 'mock-stt' || cfg.provider === 'mock') {
 			return options.sttProvider ?? new MockSttProvider()
 		}
@@ -749,7 +798,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 	const getLlmProvider = (): LlmProvider => {
 		if (options.llmProvider) return options.llmProvider
 		if (useMockEnv) return new MockLlmProvider()
-		const cfg = settings.get().llm
+		const cfg = settings.peek().llm
 		return new MagpieLlmProvider({
 			baseUrl: cfg.baseUrl,
 			model: cfg.model,
@@ -760,7 +809,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 	const getTranslationLlmProvider = (): LlmProvider => {
 		if (options.translationLlmProvider) return options.translationLlmProvider
 		if (useMockEnv) return new MockLlmProvider()
-		const cfg = settings.get().translationLlm
+		const cfg = settings.peek().translationLlm
 		return new MagpieLlmProvider({
 			baseUrl: cfg.baseUrl,
 			model: cfg.model,
@@ -776,7 +825,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			getLlmProvider,
 			getTranslationLlmProvider,
 			getDiarizationClient: async ({ meetingId, track, prefix, onEvent, onClose }) => {
-				const snap = settings.get()
+				const snap = settings.peek()
 				const cfg = snap.audioIntel
 				if (!cfg.enabled || cfg.profile === 'off') return null
 				const health = await checkAudioIntelHealth()
@@ -792,7 +841,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				})
 			},
 			getTurnDetectionClient: async ({ meetingId, track, onTick, onClose }) => {
-				const snap = settings.get()
+				const snap = settings.peek()
 				const cfg = snap.audioIntel
 				if (!cfg.enabled || (cfg.profile !== 'lite' && cfg.profile !== 'full')) return null
 				const health = await checkAudioIntelHealth()
@@ -807,7 +856,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				})
 			},
 			analyzeTurnParalinguistics: async ({ wavPath, startMs, endMs }) => {
-				const snap = settings.get()
+				const snap = settings.peek()
 				const cfg = snap.audioIntel
 				if (!cfg.enabled || cfg.profile !== 'full') return null
 				const health = await checkAudioIntelHealth()
@@ -820,9 +869,9 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					endMs,
 				})
 			},
-			getReasoningEffort: () => settings.get().llm.reasoningEffort,
-			getTranslationReasoningEffort: () => settings.get().translationLlm.reasoningEffort,
-			getUiLocale: () => settings.get().locale,
+			getReasoningEffort: () => settings.peek().llm.reasoningEffort,
+			getTranslationReasoningEffort: () => settings.peek().translationLlm.reasoningEffort,
+			getUiLocale: () => settings.peek().locale,
 			getLiveTranslateDefaults: () => settings.get().liveTranslate,
 			isHelperPlaybackAvailable: () => lastHelperPlaybackSupported,
 			onLiveTranslateAudio: broadcastLiveTranslateAudio,
@@ -830,7 +879,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				if (useMockEnv || options.sttProvider?.id === 'mock-stt') {
 					return new MockLiveTranslateSession({ targetLanguage, callbacks })
 				}
-				const cfg = settings.get().liveTranslate
+				const cfg = settings.peek().liveTranslate
 				const auth = settings.resolveLiveTranslateAuth()
 				if (!auth.apiKey) {
 					throw new Error(
@@ -878,7 +927,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		autoStart: options.syncAutoStart ?? !useMockEnv,
 	})
 
-	async function checkHelperHealth(): Promise<{
+	async function probeHelperHealthUncached(): Promise<{
 		reachable: boolean
 		playback: boolean
 		url: string
@@ -899,6 +948,35 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			lastHelperPlaybackSupported = false
 			return { reachable: false, playback: false, url: helperHttpUrl }
 		}
+	}
+
+	async function checkHelperHealth(probeOpts?: { force?: boolean }): Promise<{
+		reachable: boolean
+		playback: boolean
+		url: string
+	}> {
+		const bypassCache = Boolean(probeOpts?.force) || healthCacheTtlMs <= 0
+		if (!bypassCache && cachedHelperHealth && Date.now() < cachedHelperHealth.expiresAtMs) {
+			return cachedHelperHealth.value
+		}
+		if (!bypassCache && inFlightHelperHealth) {
+			return inFlightHelperHealth
+		}
+		const pending = probeHelperHealthUncached().then((value) => {
+			if (!bypassCache) {
+				cachedHelperHealth = { value, expiresAtMs: Date.now() + healthCacheTtlMs }
+			}
+			return value
+		})
+		if (!bypassCache) {
+			inFlightHelperHealth = pending
+			void pending.finally(() => {
+				if (inFlightHelperHealth === pending) {
+					inFlightHelperHealth = null
+				}
+			})
+		}
+		return pending
 	}
 
 	let mcpServer: RosoMcpServer | null = null
@@ -955,9 +1033,10 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 
 			if (method === 'PUT' && path === '/api/settings') {
 				const patch = (await readJsonBody(req)) as UpdateAppSettingsInput
-				const prevDir = settings.get().workspaceRootDir
-				const prevEnabled = new Set(settings.get().enabledPlugins)
+				const prevDir = settings.peek().workspaceRootDir
+				const prevEnabled = new Set(settings.peek().enabledPlugins)
 				const updated = settings.update(patch)
+				invalidateHealthCaches()
 				if (patch.enabledPlugins) {
 					const nextEnabled = new Set(updated.enabledPlugins)
 					for (const pid of prevEnabled) {
@@ -1053,7 +1132,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				}
 				if (body.target === 'audioIntel') {
 					const t0 = performance.now()
-					const health = await checkAudioIntelHealth()
+					const health = await checkAudioIntelHealth({ force: true })
 					const latencyMs = Math.round(performance.now() - t0)
 					sendJson(res, 200, {
 						ok: health.reachable,
