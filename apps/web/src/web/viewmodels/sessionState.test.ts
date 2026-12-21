@@ -2310,7 +2310,7 @@ describe('sessionState ViewModel reducer', () => {
 			['t-b', 't-a'],
 		)
 
-		// Speaker override (all_matching & single_turn)
+		// Speaker override (all_matching, single_turn & recent_run)
 		s = applyOptimisticSpeakerOverride(s, 'mtg-opt', {
 			track: 'remote',
 			currentSpeaker: '远端-1',
@@ -2319,6 +2319,13 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(s.activeDetail?.turns[0]?.speaker, 'Alice')
 		assert.equal(s.interimByTrack.remote?.speaker, 'Alice')
+		s = applyOptimisticSpeakerOverride(s, 'mtg-opt', {
+			track: 'remote',
+			currentSpeaker: 'Alice',
+			targetSpeaker: '远端-1 (Alice Chen)',
+			scope: 'recent_run',
+		})
+		assert.equal(s.activeDetail?.turns[0]?.speaker, '远端-1 (Alice Chen)')
 		s = applyOptimisticSpeakerOverride(s, 'mtg-opt', {
 			track: 'remote',
 			targetSpeaker: 'Bob',

@@ -278,7 +278,7 @@ export function LiveView({
 	const transcriptScrollRafRef = useRef<number | null>(null)
 	const workspaceScrollRafRef = useRef<number | null>(null)
 	const scrollLockRef = useRef<{
-		source: 'transcript' | 'workspace' | 'rail' | null
+		source: 'transcript' | 'workspace' | 'rail' | 'auto-follow' | null
 		until: number
 	}>({ source: null, until: 0 })
 	const composer = useSelectionComposer('transcript')
@@ -331,9 +331,12 @@ export function LiveView({
 		[workspaceNodes, syncedTimeMs],
 	)
 
-	const lockScroll = useCallback((source: 'transcript' | 'workspace' | 'rail', ms = 260) => {
-		scrollLockRef.current = { source, until: performance.now() + ms }
-	}, [])
+	const lockScroll = useCallback(
+		(source: 'transcript' | 'workspace' | 'rail' | 'auto-follow', ms = 260) => {
+			scrollLockRef.current = { source, until: performance.now() + ms }
+		},
+		[],
+	)
 
 	const commitViewportSpan = useCallback((start: number, end: number) => {
 		setViewportSpan((prev) =>
@@ -446,7 +449,7 @@ export function LiveView({
 		if (!followLive) return
 		const handle = virtualTranscriptRef.current
 		if (!handle) return
-		lockScroll('rail', 180)
+		lockScroll('auto-follow', 180)
 		handle.scrollToBottom('auto')
 		setSyncedTimeMs(timelineModel.totalMs)
 		updateViewportFromTranscript()
@@ -489,7 +492,7 @@ export function LiveView({
 		if (!followLive) return
 		const el = workspaceScrollRef.current
 		if (!el) return
-		lockScroll('rail', 180)
+		lockScroll('auto-follow', 180)
 		el.scrollTop = el.scrollHeight
 	}, [followLive, workspaceNodes.length, workspaceRevision, lockScroll])
 
@@ -499,7 +502,12 @@ export function LiveView({
 			transcriptScrollRafRef.current = null
 			if (!virtualTranscriptRef.current) return
 			const lock = scrollLockRef.current
-			if (lock.source && lock.source !== 'transcript' && performance.now() < lock.until) {
+			const locked = lock.source && lock.source !== 'transcript' && performance.now() < lock.until
+			const scroller = virtualTranscriptRef.current.scrollElement
+			const distFromBottom = scroller
+				? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
+				: 0
+			if (locked && (lock.source !== 'auto-follow' || distFromBottom < 320)) {
 				return
 			}
 			const { anchorMs, nearBottom } = updateViewportFromTranscript()
@@ -522,7 +530,9 @@ export function LiveView({
 			const el = workspaceScrollRef.current
 			if (!el) return
 			const lock = scrollLockRef.current
-			if (lock.source && lock.source !== 'workspace' && performance.now() < lock.until) {
+			const locked = lock.source && lock.source !== 'workspace' && performance.now() < lock.until
+			const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+			if (locked && (lock.source !== 'auto-follow' || distFromBottom < 320)) {
 				return
 			}
 			const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48

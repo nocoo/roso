@@ -172,6 +172,79 @@ function collectModelChips(summary: LiveStageModelsSummary): LiveStageModelChip[
 const EMPTY_ROWS: readonly LiveStageRow[] = []
 const EMPTY_TELEMETRY: readonly AiTelemetryEntry[] = []
 
+function findTurnByIdTail(
+	turns: readonly TranscriptTurn[],
+	id: string,
+): TranscriptTurn | undefined {
+	for (let i = turns.length - 1; i >= 0; i--) {
+		const turn = turns[i]
+		if (turn?.id === id) return turn
+	}
+	return undefined
+}
+
+function findLastTurnOnTrack(
+	turns: readonly TranscriptTurn[],
+	track: AudioTrack,
+): TranscriptTurn | undefined {
+	for (let i = turns.length - 1; i >= 0; i--) {
+		const turn = turns[i]
+		if (turn?.track === track) return turn
+	}
+	return undefined
+}
+
+function syncHeldTurnsSpeaker(
+	heldTurns: readonly TranscriptTurn[],
+	prevTurns: readonly TranscriptTurn[],
+	nextTurns: readonly TranscriptTurn[],
+): readonly TranscriptTurn[] {
+	let changed = false
+	const next = heldTurns.map((held) => {
+		const byId = findTurnByIdTail(nextTurns, held.id)
+		if (byId && byId.speaker !== held.speaker) {
+			changed = true
+			return { ...held, speaker: byId.speaker }
+		}
+		const prevTail = findLastTurnOnTrack(prevTurns, held.track)
+		const nextTail = findLastTurnOnTrack(nextTurns, held.track)
+		if (!nextTail || nextTail.speaker === held.speaker) return held
+		const heldKey = normalizeStageSpeakerKey(held.speaker)
+		const tailSpeakerChanged =
+			prevTail !== undefined &&
+			prevTail.speaker !== nextTail.speaker &&
+			heldKey === normalizeStageSpeakerKey(prevTail.speaker)
+		const sameBaseSpeaker = heldKey === normalizeStageSpeakerKey(nextTail.speaker)
+		if (tailSpeakerChanged || sameBaseSpeaker) {
+			changed = true
+			return { ...held, speaker: nextTail.speaker }
+		}
+		return held
+	})
+	return changed ? next : heldTurns
+}
+
+function findUpdatedTurn(
+	pinnedTurn: TranscriptTurn,
+	input: LiveStageInput,
+): TranscriptTurn | undefined {
+	const interim = input.interimTurns.find(
+		(t) => t.id === pinnedTurn.id || t.track === pinnedTurn.track,
+	)
+	if (interim && interim.id === pinnedTurn.id) return interim
+	const byId = findTurnByIdTail(input.turns, pinnedTurn.id)
+	if (byId) return byId
+	const trackTail = findLastTurnOnTrack(input.turns, pinnedTurn.track)
+	if (
+		trackTail &&
+		trackTail.speaker !== pinnedTurn.speaker &&
+		normalizeStageSpeakerKey(trackTail.speaker) === normalizeStageSpeakerKey(pinnedTurn.speaker)
+	) {
+		return { ...pinnedTurn, speaker: trackTail.speaker }
+	}
+	return undefined
+}
+
 /**
  * Pure MVVM ViewModel store for LiveCaptionStage.
  * - Preserves per-capsule chip references so unaffected status pills never re-render.
@@ -185,6 +258,8 @@ export class LiveStageStore {
 	private holdTimerId: ReturnType<typeof setTimeout> | null = null
 	private heldMeetingId: string | null = null
 	private heldTurns: readonly TranscriptTurn[] = []
+	private prevTurns: readonly TranscriptTurn[] = []
+	private assignPopoverOpenCount = 0
 	private lastInput: LiveStageInput | null = null
 	private telemetryRef: readonly AiTelemetryEntry[] = EMPTY_TELEMETRY
 
@@ -214,6 +289,7 @@ export class LiveStageStore {
 			translationDialogOpen: false,
 		})
 		this.lastInput = initialInput
+		this.prevTurns = initialInput.turns
 		this.telemetryRef = initialInput.telemetry
 		if (!initialInput.paused && initialInput.interimTurns.length > 0) {
 			this.heldMeetingId = initialInput.meetingId
@@ -234,7 +310,10 @@ export class LiveStageStore {
 		this.lastInput = input
 		this.telemetryRef = input.telemetry
 
-		const meetingChanged = input.meetingId !== this.heldMeetingId
+		const meetingChanged = input.meetingId !== this.heldMeetingId && this.heldMeetingId !== null
+		if (input.paused || (this.snapshot.meetingId && input.meetingId !== this.snapshot.meetingId)) {
+			this.assignPopoverOpenCount = 0
+		}
 		if (input.paused) {
 			this.clearHoldTimer()
 			this.heldMeetingId = null
@@ -250,6 +329,15 @@ export class LiveStageStore {
 		} else if (this.heldTurns.length > 0 && this.holdTimerId === null) {
 			this.scheduleHoldExpiry(input.meetingId)
 		}
+
+		if (
+			this.heldTurns.length > 0 &&
+			input.interimTurns.length === 0 &&
+			input.turns !== this.prevTurns
+		) {
+			this.heldTurns = syncHeldTurnsSpeaker(this.heldTurns, this.prevTurns, input.turns)
+		}
+		this.prevTurns = input.turns
 
 		const next = this.computeSnapshot(input, this.snapshot)
 		if (next !== this.snapshot) {
@@ -268,6 +356,19 @@ export class LiveStageStore {
 		if (this.snapshot.translationDialogOpen === open) return
 		this.snapshot = { ...this.snapshot, translationDialogOpen: open }
 		this.emit()
+	}
+
+	setAssignPopoverOpen = (open: boolean): void => {
+		const nextCount = Math.max(0, this.assignPopoverOpenCount + (open ? 1 : -1))
+		if (nextCount === this.assignPopoverOpenCount) return
+		this.assignPopoverOpenCount = nextCount
+		if (nextCount === 0 && this.lastInput) {
+			const next = this.computeSnapshot(this.lastInput, this.snapshot)
+			if (next !== this.snapshot) {
+				this.snapshot = next
+				this.emit()
+			}
+		}
 	}
 
 	getRecentTelemetry = (kind: AiTelemetryKind, limit = 6): readonly AiTelemetryEntry[] => {
@@ -387,14 +488,23 @@ export class LiveStageStore {
 		const hasLiveInterim = !input.paused && input.interimTurns.length > 0
 		const hasHeld =
 			!input.paused && this.heldMeetingId === input.meetingId && this.heldTurns.length > 0
-		const activeTurns = hasLiveInterim
-			? input.interimTurns
-			: hasHeld
-				? this.heldTurns
-				: !input.paused && input.latestCommittedTurn
-					? [input.latestCommittedTurn]
-					: []
-		const lingering = !hasLiveInterim && activeTurns.length > 0
+		const shouldPinForPopover =
+			!input.paused &&
+			this.assignPopoverOpenCount > 0 &&
+			prev.meetingId === input.meetingId &&
+			prev.rows.length > 0
+		const activeTurns = shouldPinForPopover
+			? prev.rows.map((row) => findUpdatedTurn(row.turn, input) ?? row.turn)
+			: hasLiveInterim
+				? input.interimTurns
+				: hasHeld
+					? this.heldTurns
+					: !input.paused && input.latestCommittedTurn
+						? [input.latestCommittedTurn]
+						: []
+		const lingering = shouldPinForPopover
+			? (prev.lingering ?? (!hasLiveInterim && activeTurns.length > 0))
+			: !hasLiveInterim && activeTurns.length > 0
 		const primaryTurnId = hasLiveInterim
 			? (input.interimTurns[input.interimTurns.length - 1]?.id ?? null)
 			: null

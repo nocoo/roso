@@ -48,6 +48,7 @@ interface SpeakerAssignPopoverProps {
 	showHoverCard?: boolean
 	onSubmit: (input: SpeakerAssignSubmitInput) => Promise<void>
 	onOpenPerson?: (personId: string) => void
+	onOpenChange?: (open: boolean) => void
 	trigger: ReactElement
 }
 
@@ -433,12 +434,18 @@ export const SpeakerAssignPopover = memo(function SpeakerAssignPopover({
 	showHoverCard = true,
 	onSubmit,
 	onOpenPerson,
+	onOpenChange,
 	trigger,
 }: SpeakerAssignPopoverProps) {
 	const [open, setOpen] = useState(false)
 
+	const handleOpenChange = (nextOpen: boolean) => {
+		setOpen(nextOpen)
+		onOpenChange?.(nextOpen)
+	}
+
 	return (
-		<Popover open={open} onOpenChange={setOpen}>
+		<Popover open={open} onOpenChange={handleOpenChange}>
 			{showHoverCard && resolvedPerson && !open ? (
 				<PersonHoverCard person={resolvedPerson} onOpenPerson={onOpenPerson} side={hoverSide}>
 					<PopoverTrigger asChild>{trigger}</PopoverTrigger>

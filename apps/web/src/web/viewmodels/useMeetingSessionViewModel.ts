@@ -37,7 +37,7 @@ import {
 	MeetingSessionStore,
 	type SessionStoreSnapshot,
 } from '../mvvm/sessionStore.ts'
-import type { MeetingTransportPort, NotificationPort } from '../mvvm/types.ts'
+import type { MeetingTransportPort, NotificationPort } from '../mvvm/types.d.ts'
 import {
 	type AppViewTab,
 	type AutoEndPromptState,
@@ -57,7 +57,7 @@ export type {
 	UpdateMeetingDetailsPatch,
 	UpdatePersonPayload,
 	UpsertPersonPayload,
-} from '../mvvm/types.ts'
+} from '../mvvm/types.d.ts'
 
 function shallowEqualRecord<T>(a: T, b: T): boolean {
 	if (Object.is(a, b)) return true

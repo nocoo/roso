@@ -157,22 +157,29 @@ test.describe('People Directory, Candy Avatars, MCP Avatar Injection & Live Link
 		await expect(page.getByTestId('person-hover-card')).toBeVisible()
 		await expect(page.getByTestId('person-hover-card')).toContainText('Design Lead')
 
-		// Wait for mock STT speaker pill, search by keyword in unified input, auto-match Alice Chen & bind via Enter
-		const speakerTrigger = page.getByTestId('stage-speaker-trigger').first()
-		await expect(speakerTrigger).toBeVisible({ timeout: 15_000 })
-		await speakerTrigger.click()
+		// Wait for mock STT remote speaker pill ("远端-1"), search by keyword in unified input, auto-match Alice Chen & bind via Enter
+		const remoteTrigger = page
+			.getByTestId('stage-speaker-trigger')
+			.filter({ hasText: '远端-1' })
+			.first()
+		await expect(remoteTrigger).toBeVisible({ timeout: 15_000 })
+		await remoteTrigger.click()
 		const assignInput = page.getByTestId('speaker-assign-input')
 		await expect(assignInput).toBeVisible()
 		await assignInput.fill('Alice')
 		await expect(page.getByTestId('speaker-auto-match-hint')).toContainText('Alice Chen')
 		await assignInput.press('Enter')
-		await expect(speakerTrigger).toContainText('Alice Chen')
-		await expect(speakerTrigger).not.toContainText('远端')
-		await expect(speakerTrigger.getByTestId('person-avatar')).toHaveAttribute(
+		const aliceTrigger = page
+			.getByTestId('stage-speaker-trigger')
+			.filter({ hasText: 'Alice Chen' })
+			.first()
+		await expect(aliceTrigger).toBeVisible({ timeout: 15_000 })
+		await expect(aliceTrigger).not.toContainText('远端')
+		await expect(aliceTrigger.getByTestId('person-avatar')).toHaveAttribute(
 			'data-has-photo',
 			'true',
 		)
-		await speakerTrigger.hover()
+		await aliceTrigger.hover()
 		await expect(page.getByTestId('person-hover-card')).toBeVisible()
 		await expect(page.getByTestId('person-hover-card')).toContainText('Principal Architect')
 

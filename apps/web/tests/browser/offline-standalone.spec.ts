@@ -40,7 +40,7 @@ test.describe('Standalone offline MVVM mode & extreme-workload virtualized trans
 			el.scrollTop = 0
 		})
 		await expect(page.locator('article.roso-turn[data-turn-id="t-0001"]')).toBeVisible()
-		await expect(page.getByRole('button', { name: '回到最新' })).toBeVisible()
+		await expect(page.getByRole('button', { name: '回到最新', exact: true })).toBeVisible()
 
 		// Delegated single-portal speaker assign popover works on virtualized row without per-row Radix roots
 		await page
@@ -51,7 +51,7 @@ test.describe('Standalone offline MVVM mode & extreme-workload virtualized trans
 		await page.keyboard.press('Escape')
 
 		// Jump back to live tail
-		await page.getByRole('button', { name: '回到最新' }).click()
+		await page.getByRole('button', { name: '回到最新', exact: true }).click()
 		await expect(page.locator('article.roso-turn[data-turn-id="t-2000"]')).toBeVisible()
 
 		// Switch across views offline and verify sticky ?offline=1&stress=2000 query preservation
