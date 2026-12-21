@@ -63,7 +63,11 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		const stage = page.locator('.roso-live-stage')
 		await expect(stage).toBeVisible()
 		await expect(stage.locator('.roso-stage-ring')).toBeAttached()
-		await expect(stage.locator('.roso-stage-glow')).toBeAttached()
+		await expect(stage.locator('.roso-stage-glow-q')).toBeAttached()
+		const ringMaskComposite = await stage
+			.locator('.roso-stage-ring')
+			.evaluate((el) => getComputedStyle(el).maskComposite)
+		expect(ringMaskComposite).not.toBe('exclude')
 		await expect(stage.getByTestId('stage-speaker-rail')).toBeVisible()
 		const railOverflowY = await stage
 			.getByTestId('stage-speaker-rail')
@@ -214,11 +218,11 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		})
 		expect(clippedCardCount).toBe(0)
 
-		// Verify full-width fixed-height live caption broadcast bar sits above the 3-column grid
+		// Verify full-width fixed-height (132px) live caption broadcast bar sits above the 3-column grid
 		const stageBox = await page.locator('.roso-live-stage').boundingBox()
 		const gridBox = await page.getByTestId('live-columns-grid').boundingBox()
-		expect(Math.round(stageBox?.height ?? 0)).toBeGreaterThanOrEqual(100)
-		expect(Math.round(stageBox?.height ?? 0)).toBeLessThanOrEqual(124)
+		expect(Math.round(stageBox?.height ?? 0)).toBeGreaterThanOrEqual(128)
+		expect(Math.round(stageBox?.height ?? 0)).toBeLessThanOrEqual(136)
 		expect(stageBox?.y ?? 0).toBeLessThan(gridBox?.y ?? 0)
 		expect(Math.abs((stageBox?.width ?? 0) - (gridBox?.width ?? 0))).toBeLessThanOrEqual(4)
 

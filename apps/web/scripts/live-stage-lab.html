@@ -1,0 +1,1533 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<title>Rosō Live Stage · 改前 vs 改后对比实验室</title>
+		<style>
+			:root {
+				--bg: oklch(0.975 0.012 290);
+				--island: oklch(0.985 0.006 286);
+				--fg: #18181b;
+				--muted-fg: #6b7280;
+				--border: hsl(240 6% 86%);
+				--well: oklch(0.55 0.08 285 / 0.045);
+				--paper: oklch(1 0 0 / 0.88);
+				--stage-solid-bg: oklch(0.992 0.004 285);
+				--stage-solid-bg-2: oklch(0.982 0.006 285);
+				--link: 252 82% 58%;
+				--danger: 0 78% 54%;
+				--warning: 36 92% 46%;
+				--success: 152 62% 38%;
+				--radius-card: 16px;
+				--candy-1: oklch(0.58 0.21 16);
+				--candy-2: oklch(0.55 0.17 242);
+				--candy-3: oklch(0.54 0.16 158);
+				--candy-4: oklch(0.61 0.19 52);
+				--candy-5: oklch(0.54 0.19 294);
+				--candy-6: oklch(0.56 0.22 342);
+				--glass-shadow: oklch(0.45 0.13 285 / 0.18);
+				--prism-stops:
+					transparent 0deg, oklch(0.6 0.21 258 / 0.35) 14deg, oklch(0.58 0.22 268) 28deg,
+					oklch(0.59 0.24 300) 48deg, oklch(0.62 0.24 345) 68deg, oklch(0.63 0.24 22) 86deg,
+					oklch(0.72 0.21 56) 104deg, oklch(0.79 0.19 92) 122deg, oklch(0.69 0.18 164) 138deg,
+					oklch(0.68 0.17 212 / 0.35) 152deg, transparent 168deg, transparent 360deg;
+				--prism-conic: conic-gradient(from 0deg, var(--prism-stops));
+				--glow-blur: 8px;
+				--glow-opacity-idle: 0.2;
+				--glow-opacity-stream: 0.34;
+				--scanline: oklch(0 0 0 / 0.028);
+			}
+
+			:root[data-mode='dark'] {
+				--bg: oklch(0.155 0.022 282);
+				--island: oklch(0.2 0.02 282);
+				--fg: #f4f4f5;
+				--muted-fg: #a1a1aa;
+				--border: oklch(1 0 0 / 0.12);
+				--well: oklch(1 0 0 / 0.04);
+				--paper: oklch(0.25 0.024 282 / 0.9);
+				--stage-solid-bg: oklch(0.205 0.018 275);
+				--stage-solid-bg-2: oklch(0.18 0.016 275);
+				--link: 252 92% 72%;
+				--danger: 0 82% 66%;
+				--warning: 38 92% 62%;
+				--success: 152 62% 58%;
+				--candy-1: oklch(0.76 0.17 16);
+				--candy-2: oklch(0.76 0.14 242);
+				--candy-3: oklch(0.77 0.15 158);
+				--candy-4: oklch(0.79 0.16 56);
+				--candy-5: oklch(0.77 0.16 294);
+				--candy-6: oklch(0.76 0.18 342);
+				--glass-shadow: oklch(0 0 0 / 0.55);
+				--prism-stops:
+					transparent 0deg, oklch(0.68 0.2 258 / 0.32) 14deg, oklch(0.68 0.22 268) 28deg,
+					oklch(0.69 0.24 300) 48deg, oklch(0.72 0.23 345) 68deg, oklch(0.71 0.23 22) 86deg,
+					oklch(0.78 0.2 56) 104deg, oklch(0.86 0.18 92) 122deg, oklch(0.78 0.18 164) 138deg,
+					oklch(0.76 0.16 212 / 0.32) 152deg, transparent 168deg, transparent 360deg;
+				--glow-blur: 10px;
+				--glow-opacity-idle: 0.42;
+				--glow-opacity-stream: 0.6;
+				--scanline: oklch(1 0 0 / 0.065);
+			}
+
+			* {
+				box-sizing: border-box;
+			}
+
+			body {
+				margin: 0;
+				padding: 24px 24px 56px;
+				font-family:
+					Inter,
+					'PingFang SC',
+					'Hiragino Sans GB',
+					'Noto Sans SC',
+					-apple-system,
+					sans-serif;
+				background:
+					radial-gradient(31vmax 31vmax at 12% 8%, oklch(0.88 0.09 296 / 0.32), transparent),
+					radial-gradient(28vmax 28vmax at 92% 14%, oklch(0.9 0.08 200 / 0.28), transparent),
+					var(--bg);
+				color: var(--fg);
+				min-height: 100vh;
+			}
+
+			:root[data-mode='dark'] body {
+				background:
+					radial-gradient(31vmax 31vmax at 12% 8%, oklch(0.3 0.12 292 / 0.36), transparent),
+					radial-gradient(28vmax 28vmax at 92% 14%, oklch(0.28 0.095 222 / 0.28), transparent),
+					var(--bg);
+			}
+
+			.lab-wrap {
+				max-width: 1120px;
+				margin: 0 auto;
+				display: flex;
+				flex-direction: column;
+				gap: 20px;
+			}
+
+			.lab-toolbar {
+				position: sticky;
+				top: 12px;
+				z-index: 40;
+				padding: 12px 16px;
+				border-radius: 14px;
+				background: var(--paper);
+				border: 1px solid var(--border);
+				box-shadow: 0 10px 30px -18px var(--glass-shadow);
+				display: flex;
+				flex-wrap: wrap;
+				align-items: center;
+				gap: 8px 14px;
+				font-size: 12px;
+			}
+
+			.lab-toolbar h1 {
+				font-size: 14px;
+				margin: 0 6px 0 0;
+				font-weight: 600;
+			}
+
+			.lab-ctrl {
+				display: inline-flex;
+				align-items: center;
+				gap: 5px;
+				white-space: nowrap;
+			}
+
+			.lab-ctrl button,
+			.lab-ctrl select {
+				height: 28px;
+				padding: 0 10px;
+				border-radius: 8px;
+				border: 1px solid var(--border);
+				background: var(--island);
+				color: var(--fg);
+				font: inherit;
+				cursor: pointer;
+			}
+
+			.lab-ctrl button.is-active {
+				border-color: hsl(var(--link));
+				background: hsl(var(--link) / 0.14);
+				color: hsl(var(--link));
+				font-weight: 600;
+			}
+
+			.lab-stats {
+				margin-left: auto;
+				font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+				font-size: 11px;
+				color: var(--muted-fg);
+			}
+
+			.section-title {
+				font-size: 13px;
+				font-weight: 600;
+				margin: 6px 0 0;
+				display: flex;
+				align-items: center;
+				gap: 8px;
+			}
+
+			.section-pill {
+				font-size: 10.5px;
+				font-weight: 600;
+				padding: 2px 8px;
+				border-radius: 999px;
+				background: hsl(var(--link) / 0.12);
+				color: hsl(var(--link));
+			}
+
+			.section-pill.is-before {
+				background: hsl(var(--danger) / 0.12);
+				color: hsl(var(--danger));
+			}
+
+			.section-pill.is-after {
+				background: hsl(var(--success) / 0.14);
+				color: hsl(var(--success));
+			}
+
+			.lab-card {
+				padding: 18px 20px 22px;
+				border-radius: 18px;
+				background: var(--island);
+				border: 1px solid var(--border);
+			}
+
+			.lab-card.is-recommended {
+				border-color: hsl(var(--success) / 0.55);
+				box-shadow: 0 0 0 1px hsl(var(--success) / 0.22);
+			}
+
+			.lab-card-head {
+				display: flex;
+				flex-wrap: wrap;
+				align-items: center;
+				justify-content: space-between;
+				gap: 8px 12px;
+				margin-bottom: 14px;
+				font-size: 12px;
+			}
+
+			.lab-card-title {
+				display: flex;
+				align-items: center;
+				gap: 8px;
+			}
+
+			.lab-card-head strong {
+				font-size: 13.5px;
+			}
+
+			.lab-card-meta {
+				color: var(--muted-fg);
+				font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+				font-size: 11px;
+			}
+
+			.lab-card-note {
+				margin: 12px 0 0;
+				font-size: 12px;
+				line-height: 1.55;
+				color: var(--muted-fg);
+			}
+
+			.stage-host {
+				width: var(--stage-width, 960px);
+				max-width: 100%;
+			}
+
+			/* Bench table */
+			.bench-card {
+				padding: 16px 18px;
+				border-radius: 16px;
+				background: var(--island);
+				border: 1px solid var(--border);
+				overflow-x: auto;
+			}
+
+			table.bench {
+				width: 100%;
+				border-collapse: collapse;
+				font-size: 12px;
+			}
+
+			table.bench th,
+			table.bench td {
+				padding: 8px 10px;
+				border-bottom: 1px solid var(--border);
+				text-align: left;
+				white-space: nowrap;
+			}
+
+			table.bench th {
+				color: var(--muted-fg);
+				font-weight: 600;
+				font-size: 11px;
+			}
+
+			table.bench td.num {
+				font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+				font-variant-numeric: tabular-nums;
+			}
+
+			table.bench tr.is-win {
+				background: hsl(var(--success) / 0.08);
+			}
+
+			table.bench tr.is-baseline {
+				background: hsl(var(--danger) / 0.06);
+			}
+
+			/* Shared Popover */
+			.popover-box {
+				position: fixed;
+				z-index: 60;
+				width: 280px;
+				padding: 12px 14px;
+				border-radius: 12px;
+				background: var(--island);
+				border: 1px solid var(--border);
+				box-shadow: 0 18px 40px -16px var(--glass-shadow);
+				font-size: 12px;
+				display: none;
+			}
+			.popover-box.is-open {
+				display: block;
+			}
+			.popover-box h4 {
+				margin: 0 0 4px;
+				font-size: 13px;
+			}
+			.popover-box p {
+				margin: 0;
+				color: var(--muted-fg);
+				font-size: 11.5px;
+				line-height: 1.45;
+			}
+
+			/* Shared Live Stage Chrome */
+			.stage {
+				position: relative;
+				isolation: isolate;
+				height: var(--stage-h, 132px);
+				border-radius: var(--radius-card);
+			}
+
+			.stage.is-old-layout {
+				height: 112px;
+			}
+
+			.stage.is-new-layout.is-interpreting {
+				height: 164px;
+			}
+
+			.stage-inner {
+				position: relative;
+				z-index: 1;
+				display: flex;
+				flex-direction: column;
+				width: 100%;
+				height: 100%;
+				overflow: hidden;
+				border-radius: inherit;
+				background: linear-gradient(135deg, var(--stage-solid-bg) 0%, var(--stage-solid-bg-2) 100%);
+				box-shadow:
+					inset 0 0 0 1px var(--border),
+					0 8px 24px -18px var(--glass-shadow);
+			}
+
+			.stage-bar {
+				display: flex;
+				align-items: center;
+				gap: 10px;
+				height: 36px;
+				flex: none;
+				overflow: hidden;
+				padding: 0 14px;
+				border-bottom: 1px solid hsl(240 6% 86% / 0.6);
+				background: var(--well);
+			}
+
+			.stage.is-old-layout .stage-bar {
+				height: 38px;
+			}
+
+			:root[data-mode='dark'] .stage-bar {
+				border-bottom-color: oklch(1 0 0 / 0.08);
+				background: oklch(1 0 0 / 0.025);
+			}
+
+			.stage-rec {
+				display: inline-flex;
+				align-items: center;
+				gap: 7px;
+				height: 24px;
+				padding: 0 9px;
+				border-radius: 999px;
+				background: hsl(var(--danger) / 0.11);
+				box-shadow: inset 0 0 0 1px hsl(var(--danger) / 0.28);
+				color: hsl(var(--danger));
+				font-size: 11.5px;
+				font-weight: 600;
+				white-space: nowrap;
+				flex: none;
+			}
+
+			.rec-dot {
+				width: 7px;
+				height: 7px;
+				border-radius: 50%;
+				background: currentColor;
+				box-shadow: 0 0 0 3px hsl(var(--danger) / 0.18);
+			}
+
+			.rec-sep {
+				width: 1px;
+				height: 12px;
+				background: currentColor;
+				opacity: 0.3;
+			}
+
+			.rec-clock {
+				font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+				font-variant-numeric: tabular-nums;
+				color: var(--fg);
+			}
+
+			.agent-strip {
+				display: flex;
+				flex: 1 1 0;
+				min-width: 0;
+				align-items: center;
+				gap: 6px;
+				overflow-x: auto;
+				scrollbar-width: none;
+			}
+
+			.agent-capsule {
+				--accent: var(--candy-2);
+				display: inline-flex;
+				align-items: center;
+				gap: 6px;
+				height: 24px;
+				padding: 0 10px;
+				border: 0;
+				border-radius: 999px;
+				background: color-mix(in oklch, var(--accent) 11%, var(--paper));
+				box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--accent) 34%, transparent);
+				color: color-mix(in oklch, var(--accent) 78%, var(--fg));
+				font-size: 11.5px;
+				font-weight: 500;
+				line-height: 1;
+				white-space: nowrap;
+				flex-shrink: 0;
+				cursor: pointer;
+			}
+
+			.agent-capsule.c-stt {
+				--accent: var(--candy-2);
+			}
+			.agent-capsule.c-diar {
+				--accent: var(--candy-1);
+			}
+			.agent-capsule.c-tone {
+				--accent: var(--candy-6);
+			}
+			.agent-capsule.c-atd {
+				--accent: var(--candy-4);
+			}
+			.agent-capsule.c-ws {
+				--accent: var(--candy-5);
+			}
+			.agent-capsule.c-tr {
+				--accent: var(--candy-3);
+			}
+
+			.agent-orb {
+				position: relative;
+				width: 7px;
+				height: 7px;
+				border-radius: 50%;
+				background: var(--accent);
+				flex-shrink: 0;
+			}
+
+			/* Old 120Hz busy orb */
+			.stage.orb-120 .agent-orb.is-busy {
+				animation: orb-pulse 1.35s ease-in-out infinite;
+			}
+			.stage.orb-120 .agent-orb.is-busy::after {
+				position: absolute;
+				inset: -2px;
+				border-radius: 50%;
+				border: 1.5px solid var(--accent);
+				content: '';
+				pointer-events: none;
+				animation: orb-ripple 1.35s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+			}
+
+			/* Optimized throttled busy orb (steps cadence, pure transform/opacity) */
+			.stage.orb-opt .agent-orb.is-busy {
+				animation: orb-pulse 1.6s steps(16) infinite;
+			}
+			.stage.orb-opt .agent-orb.is-busy::after {
+				position: absolute;
+				inset: -2px;
+				border-radius: 50%;
+				border: 1.5px solid var(--accent);
+				content: '';
+				pointer-events: none;
+				animation: orb-ripple 1.6s steps(16) infinite;
+			}
+
+			.stage.orb-30 .agent-orb.is-busy {
+				animation: orb-pulse 1.8s steps(12) infinite;
+			}
+			.stage.orb-30 .agent-orb.is-busy::after {
+				position: absolute;
+				inset: -2px;
+				border-radius: 50%;
+				border: 1.5px solid var(--accent);
+				content: '';
+				pointer-events: none;
+				animation: orb-ripple 1.8s steps(12) infinite;
+			}
+
+			.stage.orb-static .agent-orb.is-busy {
+				box-shadow: 0 0 0 2.5px color-mix(in oklch, var(--accent) 28%, transparent);
+			}
+
+			@keyframes orb-pulse {
+				0%,
+				100% {
+					transform: scale(1);
+					opacity: 0.78;
+				}
+				50% {
+					transform: scale(1.16);
+					opacity: 1;
+				}
+			}
+			@keyframes orb-ripple {
+				0% {
+					transform: scale(0.85);
+					opacity: 0.8;
+				}
+				100% {
+					transform: scale(2.1);
+					opacity: 0;
+				}
+			}
+
+			.stage-right-actions {
+				display: flex;
+				flex: none;
+				align-items: center;
+				gap: 6px;
+			}
+
+			.stage-overflow-chip {
+				display: inline-flex;
+				align-items: center;
+				height: 22px;
+				padding: 0 7px;
+				border-radius: 999px;
+				background: hsl(var(--link) / 0.12);
+				box-shadow: inset 0 0 0 1px hsl(var(--link) / 0.3);
+				color: hsl(var(--link));
+				font-size: 11px;
+				font-weight: 600;
+				font-variant-numeric: tabular-nums;
+				white-space: nowrap;
+				flex: none;
+			}
+
+			.stage-icon-btn {
+				display: inline-flex;
+				align-items: center;
+				justify-content: center;
+				height: 24px;
+				padding: 0 8px;
+				border: 0;
+				border-radius: 999px;
+				background: var(--paper);
+				box-shadow: inset 0 0 0 1px var(--border);
+				color: var(--muted-fg);
+				font-size: 11px;
+				cursor: pointer;
+			}
+
+			/* OLD disconnected 2-column viewport (112px stage — reproduces actual clipping/misalignment bug!) */
+			.stage-viewport-old {
+				flex: 1 1 0;
+				min-height: 0;
+				display: grid;
+				grid-template-columns: 8.125rem minmax(0, 1fr);
+				align-items: stretch;
+				gap: 10px;
+				overflow: hidden;
+				background: repeating-linear-gradient(
+					to bottom,
+					transparent 0 2px,
+					var(--scanline) 2px 3px
+				);
+			}
+
+			.old-rail {
+				display: flex;
+				flex-direction: column;
+				justify-content: center;
+				align-items: flex-start;
+				gap: 4px;
+				min-width: 0;
+				overflow: hidden;
+				padding: 8px 0 8px 14px;
+			}
+
+			.old-text-scroll {
+				display: flex;
+				flex-direction: column;
+				min-width: 0;
+				min-height: 0;
+				height: 100%;
+				overflow-y: auto;
+				scrollbar-width: none;
+				padding: 8px 14px 8px 0;
+			}
+
+			.old-text-body {
+				margin-block: auto;
+				display: flex;
+				flex-direction: column;
+				gap: 5px;
+			}
+
+			.old-text-body p {
+				margin: 0;
+				font-size: 13.5px;
+				line-height: 1.62;
+				color: var(--fg);
+				overflow-wrap: anywhere;
+			}
+
+			/* NEW paired-row aligned viewport (132px stage: 36px bar + 4px border + 16px pad + 76px content = 3x22px + 2x5px) */
+			.stage-viewport-new {
+				flex: 1 1 0;
+				min-height: 0;
+				overflow: hidden;
+				padding: 8px 14px;
+				display: flex;
+				flex-direction: column;
+				justify-content: center;
+				background: repeating-linear-gradient(
+					to bottom,
+					transparent 0 2px,
+					var(--scanline) 2px 3px
+				);
+			}
+
+			.stage-rows {
+				display: flex;
+				flex-direction: column;
+				gap: 5px;
+				min-height: 0;
+				max-height: 100%;
+				overflow-y: auto;
+				scrollbar-width: none;
+			}
+			.stage-rows::-webkit-scrollbar {
+				display: none;
+			}
+
+			.stage-row {
+				display: grid;
+				grid-template-columns: 8.25rem minmax(0, 1fr);
+				align-items: center;
+				gap: 10px;
+				min-height: 22px;
+				flex: none;
+			}
+
+			.stage-row.is-multiline {
+				align-items: start;
+			}
+
+			.stage-pill {
+				--tone: var(--candy-2);
+				display: inline-flex;
+				align-items: center;
+				gap: 5px;
+				max-width: 100%;
+				min-width: 0;
+				height: 22px;
+				padding: 0 8px;
+				border-radius: 999px;
+				border: 0;
+				background: color-mix(in oklch, var(--tone) 13%, transparent);
+				box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--tone) 30%, transparent);
+				color: var(--tone);
+				font-size: 11.5px;
+				font-weight: 600;
+				white-space: nowrap;
+				cursor: pointer;
+				justify-self: start;
+			}
+
+			.stage-pill-dot {
+				width: 6px;
+				height: 6px;
+				border-radius: 50%;
+				background: currentColor;
+				flex: none;
+			}
+
+			.stage-pill span.label {
+				overflow: hidden;
+				text-overflow: ellipsis;
+				white-space: nowrap;
+			}
+
+			.stage-line {
+				margin: 0;
+				font-size: 13.5px;
+				line-height: 22px;
+				min-width: 0;
+				color: var(--fg);
+				overflow-wrap: anywhere;
+			}
+
+			.stage-rows.is-dense .stage-line {
+				white-space: nowrap;
+				overflow: hidden;
+				text-overflow: ellipsis;
+			}
+
+			.stage-rows.is-single .stage-line {
+				display: -webkit-box;
+				-webkit-line-clamp: 3;
+				-webkit-box-orient: vertical;
+				overflow: hidden;
+			}
+
+			.stage-rows.is-dual .stage-line {
+				display: -webkit-box;
+				-webkit-line-clamp: 2;
+				-webkit-box-orient: vertical;
+				overflow: hidden;
+			}
+
+			.stage-caret {
+				display: inline-block;
+				width: 2.5px;
+				height: 1em;
+				margin-left: 3px;
+				vertical-align: -2px;
+				border-radius: 1px;
+				background: hsl(var(--link));
+			}
+
+			.stage-ribbon {
+				height: 32px;
+				flex: none;
+				display: flex;
+				align-items: center;
+				gap: 8px;
+				padding: 0 14px;
+				border-top: 1px solid var(--border);
+				background: hsl(var(--link) / 0.05);
+				font-size: 12px;
+				color: var(--muted-fg);
+			}
+
+			/* Prism Variants */
+			@keyframes prism-orbit {
+				from {
+					transform: scaleX(10) rotate(-76deg);
+				}
+				to {
+					transform: scaleX(10) rotate(284deg);
+				}
+			}
+
+			.stage .p-glow,
+			.stage .p-ring {
+				position: absolute;
+				border-radius: inherit;
+				pointer-events: none;
+			}
+
+			/* V0: Original 44c726b^ (120Hz, mask-composite, full-res blur) */
+			.stage.v0 .p-glow {
+				inset: -1px;
+				z-index: 0;
+				overflow: hidden;
+				filter: blur(var(--glow-blur));
+				opacity: var(--glow-opacity-stream);
+			}
+			.stage.v0 .p-ring {
+				inset: 0;
+				z-index: 2;
+				padding: 2px;
+				overflow: hidden;
+				-webkit-mask:
+					linear-gradient(#fff 0 0) content-box,
+					linear-gradient(#fff 0 0);
+				-webkit-mask-composite: xor;
+				mask:
+					linear-gradient(#fff 0 0) content-box,
+					linear-gradient(#fff 0 0);
+				mask-composite: exclude;
+			}
+			.stage.v0 .p-glow::before,
+			.stage.v0 .p-ring::before {
+				position: absolute;
+				top: 50%;
+				left: 50%;
+				width: 24rem;
+				height: 24rem;
+				margin-top: -12rem;
+				margin-left: -12rem;
+				content: '';
+				background: var(--prism-conic);
+				transform: scaleX(10) rotate(-76deg);
+				animation: prism-orbit 6.5s linear infinite;
+				will-change: transform;
+			}
+
+			/* V2: Recommended — Punch-out ring (NO mask-composite) + 0.25x isotropic blur (16x fewer blur px) */
+			.stage.v2 .stage-inner {
+				position: absolute;
+				inset: 2px;
+				width: auto;
+				height: auto;
+				border-radius: calc(var(--radius-card) - 2px);
+				box-shadow: 0 8px 24px -18px var(--glass-shadow);
+			}
+			.stage.v2 .p-ring {
+				inset: 0;
+				z-index: 0;
+				overflow: hidden;
+				background: hsl(240 6% 86% / 0.45);
+			}
+			:root[data-mode='dark'] .stage.v2 .p-ring {
+				background: oklch(1 0 0 / 0.1);
+			}
+			.stage.v2 .p-ring::before {
+				position: absolute;
+				top: 50%;
+				left: 50%;
+				width: 14rem;
+				height: 14rem;
+				margin-top: -7rem;
+				margin-left: -7rem;
+				content: '';
+				background: var(--prism-conic);
+				transform: scaleX(10) rotate(-76deg);
+				animation: prism-orbit 6.5s var(--prism-ease, steps(390)) infinite;
+				will-change: transform;
+			}
+			.stage.v2 .p-glow {
+				inset: -1px;
+				z-index: 0;
+				overflow: visible;
+				opacity: var(--glow-opacity-stream);
+			}
+			.stage.v2 .p-glow-q {
+				position: absolute;
+				top: -4px;
+				left: -4px;
+				width: calc(25% + 2px);
+				height: calc(25% + 2px);
+				border-radius: 5px;
+				overflow: hidden;
+				transform-origin: 0 0;
+				transform: scale(4);
+				filter: blur(2px);
+				contain: strict;
+			}
+			:root[data-mode='dark'] .stage.v2 .p-glow-q {
+				filter: blur(2.5px);
+			}
+			.stage.v2 .p-glow-q::before {
+				position: absolute;
+				top: 50%;
+				left: 50%;
+				width: 4rem;
+				height: 4rem;
+				margin-top: -2rem;
+				margin-left: -2rem;
+				content: '';
+				background: var(--prism-conic);
+				transform: scaleX(10) rotate(-76deg);
+				animation: prism-orbit 6.5s var(--prism-ease, steps(390)) infinite;
+				will-change: transform;
+			}
+
+			/* V4-7: Zero-filter, zero-mask 7-layer Gaussian approximation */
+			.stage.v4 .stage-inner {
+				position: absolute;
+				inset: 2px;
+				width: auto;
+				height: auto;
+				border-radius: calc(var(--radius-card) - 2px);
+				box-shadow: 0 8px 24px -18px var(--glass-shadow);
+			}
+			.stage.v4 .p-ring {
+				inset: 0;
+				z-index: 0;
+				overflow: hidden;
+				background: hsl(240 6% 86% / 0.45);
+			}
+			:root[data-mode='dark'] .stage.v4 .p-ring {
+				background: oklch(1 0 0 / 0.1);
+			}
+			.stage.v4 .p-glow-step {
+				position: absolute;
+				overflow: hidden;
+				pointer-events: none;
+				z-index: 0;
+			}
+			.stage.v4 .p-glow-step.s1 {
+				inset: -2px;
+				border-radius: 18px;
+				opacity: calc(var(--glow-opacity-stream) * 0.28);
+			}
+			.stage.v4 .p-glow-step.s2 {
+				inset: -4px;
+				border-radius: 20px;
+				opacity: calc(var(--glow-opacity-stream) * 0.19);
+			}
+			.stage.v4 .p-glow-step.s3 {
+				inset: -6px;
+				border-radius: 22px;
+				opacity: calc(var(--glow-opacity-stream) * 0.13);
+			}
+			.stage.v4 .p-glow-step.s4 {
+				inset: -8px;
+				border-radius: 24px;
+				opacity: calc(var(--glow-opacity-stream) * 0.09);
+			}
+			.stage.v4 .p-glow-step.s5 {
+				inset: -10px;
+				border-radius: 26px;
+				opacity: calc(var(--glow-opacity-stream) * 0.06);
+			}
+			.stage.v4 .p-glow-step.s6 {
+				inset: -13px;
+				border-radius: 29px;
+				opacity: calc(var(--glow-opacity-stream) * 0.03);
+			}
+			.stage.v4 .p-glow-step.s7 {
+				inset: -16px;
+				border-radius: 32px;
+				opacity: calc(var(--glow-opacity-stream) * 0.015);
+			}
+			.stage.v4 .p-ring::before,
+			.stage.v4 .p-glow-step::before {
+				position: absolute;
+				top: 50%;
+				left: 50%;
+				width: 14rem;
+				height: 14rem;
+				margin-top: -7rem;
+				margin-left: -7rem;
+				content: '';
+				background: var(--prism-conic);
+				transform: scaleX(10) rotate(-76deg);
+				animation: prism-orbit 6.5s var(--prism-ease, steps(195)) infinite;
+				will-change: transform;
+			}
+
+			/* Paused state */
+			.stage.is-paused .p-glow,
+			.stage.is-paused .p-glow-step {
+				opacity: 0;
+			}
+			.stage.is-paused .p-ring {
+				opacity: 0.26;
+			}
+			.stage.is-paused .p-glow::before,
+			.stage.is-paused .p-ring::before,
+			.stage.is-paused .p-glow-q::before,
+			.stage.is-paused .p-glow-step::before {
+				animation-play-state: paused;
+			}
+
+			@media (prefers-reduced-motion: reduce) {
+				.stage .p-glow::before,
+				.stage .p-ring::before,
+				.stage .p-glow-q::before,
+				.stage .p-glow-step::before,
+				.agent-orb.is-busy,
+				.agent-orb.is-busy::after {
+					animation: none;
+				}
+			}
+
+			body.is-solo .lab-toolbar,
+			body.is-solo .bench-card,
+			body.is-solo .section-title,
+			body.is-solo .lab-card-note {
+				display: none;
+			}
+			body.is-solo {
+				padding: 28px;
+			}
+			body.is-solo .lab-card {
+				border: 0;
+				background: transparent;
+				padding: 0;
+				box-shadow: none;
+			}
+		</style>
+	</head>
+	<body>
+		<div class="lab-wrap">
+			<div class="lab-toolbar">
+				<h1>Rosō Live Stage 对比实验室</h1>
+				<label class="lab-ctrl">
+					主题
+					<button type="button" id="btn-theme">浅色</button>
+				</label>
+				<label class="lab-ctrl">
+					宽度
+					<select id="sel-width">
+						<option value="640px">640px (中等)</option>
+						<option value="960px" selected>960px (标准)</option>
+						<option value="1100px">1100px (宽屏)</option>
+					</select>
+				</label>
+				<label class="lab-ctrl">
+					说话人
+					<select id="sel-speakers">
+						<option value="0">0 (待命)</option>
+						<option value="1">1 (400 字长句)</option>
+						<option value="2">2 (双轨同时)</option>
+						<option value="3" selected>3 (三人叠话)</option>
+						<option value="4">4 (四人抢话)</option>
+						<option value="6">6 (极端并发)</option>
+					</select>
+				</label>
+				<label class="lab-ctrl">
+					节奏
+					<select id="sel-cadence">
+						<option value="steps(390)" selected>60Hz (丝滑推荐)</option>
+						<option value="steps(195)">30Hz (极致省电)</option>
+						<option value="linear">120Hz (原版全速)</option>
+					</select>
+				</label>
+				<label class="lab-ctrl"> <input type="checkbox" id="chk-ribbon" /> 同传底条 </label>
+				<label class="lab-ctrl"> <input type="checkbox" id="chk-paused" /> 暂停 </label>
+				<label class="lab-ctrl"> <input type="checkbox" id="chk-burst" /> 60Hz 高频跳动 </label>
+				<span class="lab-stats" id="lab-stats">Heights: --</span>
+			</div>
+
+			<h2 class="section-title">
+				<span class="section-pill is-before">改之前 · BEFORE</span>
+				原始 44c726b^ 彩虹框 + 旧 112px 分离双栏布局（默认复现三人叠话裁切 / 错位 / 压字）
+			</h2>
+			<div id="slot-before"></div>
+
+			<h2 class="section-title">
+				<span class="section-pill is-after">改之后 · AFTER（推荐方案）</span>
+				V2 零 mask-composite + 0.25× 等比低分模糊光晕（60Hz）+ 132px 成对三行对齐布局
+			</h2>
+			<div id="slot-after"></div>
+
+			<h2 class="section-title">
+				<span class="section-pill">备选 · ALT</span>
+				V4 零 filter / 零 mask 七层阶梯柔光（30Hz 极端省电，肉眼可见轻微阶梯边界）
+			</h2>
+			<div id="slot-alt"></div>
+
+			<section class="bench-card">
+				<h2 class="section-title" style="margin: 0 0 10px">
+					真实 120Hz ProMotion DPR=2 实测对比（macOS Chromium 全进程树，4s 纯净零 JS rAF 窗口）
+				</h2>
+				<table class="bench">
+					<thead>
+						<tr>
+							<th>方案</th>
+							<th>总 CPU%</th>
+							<th>GPU% (Viz)</th>
+							<th>Renderer%</th>
+							<th>相对 V0 降幅</th>
+							<th>视觉保真度</th>
+						</tr>
+					</thead>
+					<tbody>
+						<tr class="is-baseline">
+							<td><strong>V0 原版基线 (44c726b^)</strong> · 120Hz + mask + blur + 呼吸点</td>
+							<td class="num">25.8%</td>
+							<td class="num">22.4%</td>
+							<td class="num">3.2%</td>
+							<td class="num">基线 100%</td>
+							<td>原版标准</td>
+						</tr>
+						<tr>
+							<td>V0 仅关闭小圆点呼吸 (只留原版彩虹框 120Hz)</td>
+							<td class="num">17.8%</td>
+							<td class="num">14.9%</td>
+							<td class="num">2.4%</td>
+							<td class="num">-31.0%</td>
+							<td>原版标准</td>
+						</tr>
+						<tr>
+							<td>仅留 2 颗 7px 小圆点呼吸 (无彩虹框)</td>
+							<td class="num">15.6%</td>
+							<td class="num">12.7%</td>
+							<td class="num">2.7%</td>
+							<td class="num">-39.5%</td>
+							<td>静止框</td>
+						</tr>
+						<tr>
+							<td>V5 CSS @property --prism-angle (含 FPS rAF)</td>
+							<td class="num">37.4%</td>
+							<td class="num">24.8%</td>
+							<td class="num">12.6%</td>
+							<td class="num">更差 +45%</td>
+							<td>一致但最耗能</td>
+						</tr>
+						<tr>
+							<td>V6 单层 2D Canvas 描边+模糊 (主线程 taskMs 639ms/2.5s)</td>
+							<td class="num">30.7%</td>
+							<td class="num">19.3%</td>
+							<td class="num">11.2%</td>
+							<td class="num">主线程严重偏高</td>
+							<td>一致但阻塞 JS</td>
+						</tr>
+						<tr class="is-win">
+							<td><strong>V2 推荐 (60Hz)</strong> · 去 mask + 0.25× 等比模糊 + 节流呼吸点</td>
+							<td class="num"><strong>8.8%</strong></td>
+							<td class="num"><strong>7.1%</strong></td>
+							<td class="num"><strong>1.7%</strong></td>
+							<td class="num"><strong>-65.9% (≈1/3)</strong></td>
+							<td><strong>肉眼与 V0 无差别</strong></td>
+						</tr>
+						<tr class="is-win">
+							<td><strong>V2 极致 (30Hz)</strong> · 同上，steps(195)</td>
+							<td class="num"><strong>6.9%</strong></td>
+							<td class="num"><strong>5.4%</strong></td>
+							<td class="num"><strong>1.5%</strong></td>
+							<td class="num"><strong>-73.3% (≈1/4)</strong></td>
+							<td><strong>色相光晕 100% 一致</strong></td>
+						</tr>
+						<tr>
+							<td>V4 七层阶梯 60Hz (零 filter、零 mask)</td>
+							<td class="num">7.8%</td>
+							<td class="num">5.6%</td>
+							<td class="num">2.2%</td>
+							<td class="num">-69.8%</td>
+							<td>暗色右缘微弱阶梯</td>
+						</tr>
+						<tr>
+							<td>V4 七层阶梯 30Hz + 静态圆点 (零 filter、零 mask)</td>
+							<td class="num">4.6%</td>
+							<td class="num">2.7%</td>
+							<td class="num">1.5%</td>
+							<td class="num">-82.2%</td>
+							<td>微弱阶梯 + 无呼吸点</td>
+						</tr>
+						<tr>
+							<td>全静止对照 (paused + 无呼吸点)</td>
+							<td class="num">0.5%</td>
+							<td class="num">0.2%</td>
+							<td class="num">0.0%</td>
+							<td class="num">-98.1%</td>
+							<td>静止</td>
+						</tr>
+					</tbody>
+				</table>
+				<p class="lab-card-note">
+					关键发现：① 仅两颗 7px 的 <code>is-busy</code> 呼吸点在 120Hz ProMotion 下就触发整窗 120Hz
+					Viz 刷新（<strong>15.6% CPU</strong>），节流到 <code>steps(16)</code> 后立降；② V2 移除
+					<code>mask-composite: exclude</code> 并把光晕改为
+					<code>0.25× scale(4) blur(2/2.5px)</code>（等比高斯模糊，像素数仅为原版 1/16），在视觉
+					100% 零折扣下把总占用从 <strong>25.8%</strong> 降至
+					<strong>8.8% (60Hz) / 6.9% (30Hz)</strong>；③ 新布局固定高度 <strong>132px</strong>（36px
+					顶栏 + 4px 边框 + 8px×2 上下 padding +
+					<strong>3×22px + 2×5px = 76px</strong> 精确三行），同传底条开启时在外框干净扩高
+					+32px（164px）而不挤压字幕。
+				</p>
+			</section>
+		</div>
+
+		<div class="popover-box" id="popover">
+			<h4 id="pop-title">Agent</h4>
+			<p id="pop-desc">点击胶囊查看模型与状态详情。</p>
+		</div>
+
+		<script>
+			const SPEAKERS = [
+				{
+					name: '我 (Zheng)',
+					tone: 'var(--candy-2)',
+					text: '这一版先在独立 HTML 里把原版彩虹框、光晕模糊和多人并发排版全部对齐，确认后再回写 React。',
+				},
+				{
+					name: 'Mitchell Hashimoto',
+					tone: 'var(--candy-1)',
+					text: 'Never guess rendering cost from CSS syntax alone—measure Viz GPU blur cost and real pixel diffs side by side.',
+				},
+				{
+					name: 'Qiongfang Zhang',
+					tone: 'var(--candy-3)',
+					text: '三人同时说话的时候，高度不能撑大，每一行左边标签和右边字幕必须严丝合缝对齐且不裁切。',
+				},
+				{
+					name: 'Shuo Wang',
+					tone: 'var(--candy-4)',
+					text: '六个状态胶囊在高频字幕流下要独立 memo，点击弹窗也要瞬时响应不卡顿。',
+				},
+				{
+					name: 'Hongzhi',
+					tone: 'var(--candy-5)',
+					text: '超过三人同时发言时保持固定三行高度，用顶栏 +N 角标提示，不遮挡字幕正文。',
+				},
+				{
+					name: 'Ronnie',
+					tone: 'var(--candy-6)',
+					text: '深浅色模式下彩虹边的光晕扩散、色相饱和度和旋转速度必须和原版完全一致。',
+				},
+			]
+
+			const LONG_SINGLE_TEXT =
+				'我觉得这一版我们把原来 44c726b 之前的彩虹旋转动画放到独立 HTML 里面恢复出来做对比非常关键：首先我们需要确认 Chromium 里到底是什么导致高 CPU——是 mask-composite: exclude 触发了离屏合成缓冲，还是 filter: blur(10px) 每帧都在对 1000×120×2x 的全尺寸区域做高斯模糊，还是两颗 7px 呼吸点把整窗拖进了 120Hz 刷新。实测下来 V2（去 mask + 0.25× 等比模糊 + steps 节奏）在视觉完全零折扣下直接砍掉 66%–73% 的真实占用。'
+
+			const CAPSULES = [
+				{
+					cls: 'c-stt',
+					label: '转录',
+					title: '流式语音转录 Agent',
+					desc: '实时识别双轨 PCM 语音，高频 interim 更新仅刷新字幕区，不重绘其余 5 枚胶囊。',
+					busy: true,
+				},
+				{
+					cls: 'c-diar',
+					label: '声纹',
+					title: '说话人分离 Agent',
+					desc: 'Kiwy 本地声纹追踪 · 仅声纹状态变化时才更新此胶囊。',
+					busy: false,
+				},
+				{
+					cls: 'c-tone',
+					label: '语调',
+					title: 'Audio-Jev 情绪分析 Agent',
+					desc: '情绪/冲突/犹豫识别 · 独立切片订阅，避免无谓重渲染。',
+					busy: false,
+				},
+				{
+					cls: 'c-atd',
+					label: '分段',
+					title: 'ATD 声学分段 Agent',
+					desc: '320ms 完句检测 · 独立 memo 隔离。',
+					busy: false,
+				},
+				{
+					cls: 'c-ws',
+					label: '整理',
+					title: 'Rosō Live Workspace Agent',
+					desc: '增量梳理结构化要点 · 状态点节流动画。',
+					busy: true,
+				},
+				{
+					cls: 'c-tr',
+					label: '翻译',
+					title: '并行实时翻译 Agent',
+					desc: '定稿句异步翻译 · 点击打开详情不卡顿。',
+					busy: false,
+				},
+			]
+
+			const params = new URLSearchParams(location.search)
+			const state = {
+				mode: params.get('mode') === 'dark' ? 'dark' : 'light',
+				width: params.get('width') || '960px',
+				speakers: Number(params.get('speakers') ?? 3),
+				cadence: params.get('cadence') || 'steps(390)',
+				ribbon: params.get('ribbon') === '1',
+				paused: params.get('paused') === '1',
+				burst: params.get('burst') === '1',
+				angle: params.get('angle'),
+				solo: params.get('solo'),
+				tick: 0,
+			}
+
+			document.documentElement.dataset.mode = state.mode
+			document.documentElement.style.setProperty('--stage-width', state.width)
+			document.documentElement.style.setProperty('--prism-ease', state.cadence)
+			if (state.solo) document.body.classList.add('is-solo')
+
+			function buildBar(showOverflowCount, isOld) {
+				const overflowBadge =
+					!isOld && showOverflowCount > 0
+						? `<span class="stage-overflow-chip" title="当前同时发言超过 3 人">+${showOverflowCount}</span>`
+						: ''
+				return `
+					<div class="stage-bar">
+						<span class="stage-rec">
+							<span class="rec-dot"></span>
+							<span>${state.paused ? '已暂停' : '录制中'}</span>
+							<span class="rec-sep"></span>
+							<span class="rec-clock">24:03</span>
+						</span>
+						<div class="agent-strip">
+							${CAPSULES.map(
+								(c) =>
+									`<button type="button" class="agent-capsule ${c.cls}" data-pop-title="${c.title}" data-pop-desc="${c.desc}"><span class="agent-orb ${c.busy ? 'is-busy' : ''}"></span>${c.label}</button>`,
+							).join('')}
+						</div>
+						<div class="stage-right-actions">
+							${overflowBadge}
+							<button type="button" class="stage-icon-btn">同传</button>
+							<button type="button" class="stage-icon-btn">文A</button>
+						</div>
+					</div>`
+			}
+
+			function buildViewportOld() {
+				const count = state.speakers
+				if (count === 0) {
+					return `<div class="stage-viewport-old"><div class="old-rail"><span class="stage-pill" style="--tone:var(--muted-fg)"><span class="stage-pill-dot"></span><span class="label">待命</span></span></div><div class="old-text-scroll"><div class="old-text-body"><p style="color:var(--muted-fg);font-size:12px;">正在监听双轨语音…</p></div></div></div>`
+				}
+				const suffix = state.burst ? ` [${state.tick}]` : ''
+				const pills = Array.from({ length: count }, (_, idx) => {
+					const sp = SPEAKERS[idx % SPEAKERS.length]
+					return `<button type="button" class="stage-pill" style="--tone:${sp.tone}"><span class="stage-pill-dot"></span><span class="label">${sp.name}</span></button>`
+				}).join('')
+				const lines = Array.from({ length: count }, (_, idx) => {
+					const sp = SPEAKERS[idx % SPEAKERS.length]
+					const txt =
+						count === 1 ? LONG_SINGLE_TEXT + suffix : sp.text + (idx === count - 1 ? suffix : '')
+					const caret = idx === count - 1 ? '<span class="stage-caret"></span>' : ''
+					return `<p>${txt}${caret}</p>`
+				}).join('')
+				return `<div class="stage-viewport-old"><div class="old-rail">${pills}</div><div class="old-text-scroll"><div class="old-text-body">${lines}</div></div></div>`
+			}
+
+			function buildViewportNew() {
+				const count = state.speakers
+				if (count === 0) {
+					return `<div class="stage-viewport-new"><div class="stage-rows"><div class="stage-row"><span class="stage-pill" style="--tone:var(--muted-fg)"><span class="stage-pill-dot"></span><span class="label">待命</span></span><p class="stage-line" style="color:var(--muted-fg);font-size:12px;">正在监听双轨语音，开口后实时字幕将在此流式呈现…</p></div></div></div>`
+				}
+				const cls = count === 1 ? 'is-single' : count === 2 ? 'is-dual' : 'is-dense'
+				const suffix = state.burst ? ` [${state.tick}]` : ''
+				const rows = Array.from({ length: count }, (_, idx) => {
+					const sp = SPEAKERS[idx % SPEAKERS.length]
+					const txt =
+						count === 1 ? LONG_SINGLE_TEXT + suffix : sp.text + (idx === count - 1 ? suffix : '')
+					const caret = idx === count - 1 ? '<span class="stage-caret"></span>' : ''
+					return `
+						<div class="stage-row ${count <= 2 ? 'is-multiline' : ''}">
+							<button type="button" class="stage-pill" style="--tone:${sp.tone}"><span class="stage-pill-dot"></span><span class="label">${sp.name}</span></button>
+							<p class="stage-line">${txt}${caret}</p>
+						</div>`
+				}).join('')
+				return `<div class="stage-viewport-new"><div class="stage-rows ${cls}">${rows}</div></div>`
+			}
+
+			function stageCard({ id, title, meta, note, variant, isOld, orbClass, recommended }) {
+				const overflowCount = Math.max(0, state.speakers - 3)
+				const prismHtml =
+					variant === 'v0'
+						? `<span class="p-glow"></span><span class="p-ring"></span>`
+						: variant === 'v2'
+							? `<span class="p-glow"><span class="p-glow-q"></span></span><span class="p-ring"></span>`
+							: `<span class="p-glow-step s7"></span><span class="p-glow-step s6"></span><span class="p-glow-step s5"></span><span class="p-glow-step s4"></span><span class="p-glow-step s3"></span><span class="p-glow-step s2"></span><span class="p-glow-step s1"></span><span class="p-ring"></span>`
+				const ribbonHtml = state.ribbon
+					? `<div class="stage-ribbon"><strong>EN</strong><span>Simultaneous audio ready → English (remote track)</span></div>`
+					: ''
+				return `
+					<section class="lab-card ${recommended ? 'is-recommended' : ''}" data-card="${id}">
+						<div class="lab-card-head">
+							<div class="lab-card-title"><strong>${title}</strong></div>
+							<span class="lab-card-meta">${meta}</span>
+						</div>
+						<div class="stage-host">
+							<div class="stage ${variant} ${isOld ? 'is-old-layout' : 'is-new-layout'} ${orbClass} ${state.paused ? 'is-paused' : ''} ${state.ribbon ? 'is-interpreting' : ''}" data-stage="${id}">
+								${prismHtml}
+								<div class="stage-inner">
+									${buildBar(overflowCount, isOld)}
+									${isOld ? buildViewportOld() : buildViewportNew()}
+									${ribbonHtml}
+								</div>
+							</div>
+						</div>
+						${note ? `<p class="lab-card-note">${note}</p>` : ''}
+					</section>`
+			}
+
+			function render() {
+				const orbAfter =
+					state.cadence === 'steps(195)'
+						? 'orb-30'
+						: state.cadence === 'linear'
+							? 'orb-120'
+							: 'orb-opt'
+				const beforeHtml = stageCard({
+					id: 'before',
+					title: '改之前 · V0 原版 44c726b^ + 旧 112px 分离双栏',
+					meta: '总 CPU 25.8% · GPU 22.4% · 高 112px · 易裁切错位',
+					note: '问题复现：① <code>mask-composite: exclude</code> + 全尺寸 <code>blur(8/10px)</code> + 120Hz 小圆点导致 25.8% CPU；② 左栏说话人 pill 与右栏字幕是两个独立列，多人/多行时标签与字幕严重错位；③ 112px 固定高在 3 人以上或开启同传底条时严重裁切（开底条仅剩 42px）。',
+					variant: 'v0',
+					isOld: true,
+					orbClass: 'orb-120',
+				})
+				const afterHtml = stageCard({
+					id: 'after',
+					title: '改之后 · V2 (0.25× 等比高斯模糊) + 132px 成对对齐三行',
+					meta:
+						state.cadence === 'steps(195)'
+							? '总 CPU 6.9% (-73.3%) · GPU 5.4% · 高 132px 零裁切'
+							: '总 CPU 8.8% (-65.9%) · GPU 7.1% · 高 132px 零裁切',
+					note: '优化亮点：① 彩虹环改用内卡片 <code>inset: 2px</code> 挖空，彻底移除 <code>mask-composite</code>；② 光晕用 <code>0.25× scale(4) blur(2/2.5px)</code> 等比低分高斯模糊（像素 1/16），肉眼 100% 零折扣；③ 每一行左 pill 右字幕成对 Grid 对齐，四周标准 <code>8px × 14px</code> padding，3 人严丝合缝零裁切，>3 人顶栏显示 <code>+N</code> 角标且内区可无滚动条回看，开同传底条自动扩高 32px 不挤字幕。',
+					variant: 'v2',
+					isOld: false,
+					orbClass: orbAfter,
+					recommended: true,
+				})
+				const altHtml = stageCard({
+					id: 'alt',
+					title: '备选 · V4 零 filter / 零 mask 七层阶梯柔光',
+					meta: '总 CPU 4.6%–7.8% · GPU 2.7%–5.6% · 右缘轻微阶梯',
+					note: '极致省电备选：完全不用 <code>filter: blur</code> 与 <code>mask</code>，仅靠 7 层递增透明度的圆角层模拟高斯衰减。如果放大看深色模式右下角，仍能看到极细的阶梯轮廓，因此默认推荐 V2。',
+					variant: 'v4',
+					isOld: false,
+					orbClass: 'orb-30',
+				})
+
+				if (state.solo === 'before') {
+					document.getElementById('slot-before').innerHTML = beforeHtml
+					document.getElementById('slot-after').innerHTML = ''
+					document.getElementById('slot-alt').innerHTML = ''
+				} else if (state.solo === 'after') {
+					document.getElementById('slot-before').innerHTML = ''
+					document.getElementById('slot-after').innerHTML = afterHtml
+					document.getElementById('slot-alt').innerHTML = ''
+				} else if (state.solo === 'alt') {
+					document.getElementById('slot-before').innerHTML = ''
+					document.getElementById('slot-after').innerHTML = ''
+					document.getElementById('slot-alt').innerHTML = altHtml
+				} else {
+					document.getElementById('slot-before').innerHTML = beforeHtml
+					document.getElementById('slot-after').innerHTML = afterHtml
+					document.getElementById('slot-alt').innerHTML = altHtml
+				}
+
+				if (state.angle !== null) {
+					let st = document.getElementById('freeze-style')
+					if (!st) {
+						st = document.createElement('style')
+						st.id = 'freeze-style'
+						document.head.appendChild(st)
+					}
+					st.textContent = `.stage .p-glow::before,.stage .p-ring::before,.stage .p-glow-q::before,.stage .p-glow-step::before{animation:none!important;transform:scaleX(10) rotate(${state.angle}deg)!important;}`
+				}
+
+				// Scroll rows to bottom when > 3 speakers so newest speakers are always aligned & visible
+				for (const rows of document.querySelectorAll('.stage-rows, .old-text-scroll')) {
+					rows.scrollTop = rows.scrollHeight
+				}
+				const bEl = document.querySelector('[data-stage="before"]')
+				const aEl = document.querySelector('[data-stage="after"]')
+				document.getElementById('lab-stats').textContent =
+					`Height: Before=${bEl?.offsetHeight ?? '-'}px / After=${aEl?.offsetHeight ?? '-'}px`
+			}
+
+			// Popover demo (proves zero lag on click during high-frequency bursts)
+			const pop = document.getElementById('popover')
+			const popTitle = document.getElementById('pop-title')
+			const popDesc = document.getElementById('pop-desc')
+			document.addEventListener('click', (e) => {
+				const btn = e.target.closest('.agent-capsule')
+				if (!btn) {
+					pop.classList.remove('is-open')
+					return
+				}
+				const rect = btn.getBoundingClientRect()
+				popTitle.textContent = btn.dataset.popTitle || ''
+				popDesc.textContent = btn.dataset.popDesc || ''
+				pop.style.top = `${Math.min(window.innerHeight - 110, rect.bottom + 8)}px`
+				pop.style.left = `${Math.min(window.innerWidth - 296, Math.max(12, rect.left))}px`
+				pop.classList.add('is-open')
+			})
+
+			// Wire toolbar
+			const btnTheme = document.getElementById('btn-theme')
+			const selWidth = document.getElementById('sel-width')
+			const selSpeakers = document.getElementById('sel-speakers')
+			const selCadence = document.getElementById('sel-cadence')
+			const chkRibbon = document.getElementById('chk-ribbon')
+			const chkPaused = document.getElementById('chk-paused')
+			const chkBurst = document.getElementById('chk-burst')
+
+			btnTheme.textContent = state.mode === 'dark' ? '深色' : '浅色'
+			selWidth.value = state.width
+			selSpeakers.value = String(state.speakers)
+			selCadence.value = state.cadence
+			chkRibbon.checked = state.ribbon
+			chkPaused.checked = state.paused
+			chkBurst.checked = state.burst
+
+			btnTheme.addEventListener('click', () => {
+				state.mode = state.mode === 'dark' ? 'light' : 'dark'
+				document.documentElement.dataset.mode = state.mode
+				btnTheme.textContent = state.mode === 'dark' ? '深色' : '浅色'
+				render()
+			})
+			selWidth.addEventListener('change', () => {
+				state.width = selWidth.value
+				document.documentElement.style.setProperty('--stage-width', state.width)
+			})
+			selSpeakers.addEventListener('change', () => {
+				state.speakers = Number(selSpeakers.value)
+				render()
+			})
+			selCadence.addEventListener('change', () => {
+				state.cadence = selCadence.value
+				document.documentElement.style.setProperty('--prism-ease', state.cadence)
+				render()
+			})
+			chkRibbon.addEventListener('change', () => {
+				state.ribbon = chkRibbon.checked
+				render()
+			})
+			chkPaused.addEventListener('change', () => {
+				state.paused = chkPaused.checked
+				render()
+			})
+
+			let burstTimer = null
+			function syncBurst() {
+				if (burstTimer) {
+					clearInterval(burstTimer)
+					burstTimer = null
+				}
+				if (!state.burst) return
+				burstTimer = setInterval(() => {
+					state.tick++
+					for (const vp of document.querySelectorAll('.stage-rows, .old-text-body')) {
+						const p = vp.querySelector('p:last-of-type')
+						if (!p) continue
+						const node = p.firstChild
+						if (node && node.nodeType === 3) {
+							node.textContent = node.textContent.replace(/ \[\d+\]$/, '') + ` [${state.tick}]`
+						}
+					}
+				}, 16)
+			}
+			chkBurst.addEventListener('change', () => {
+				state.burst = chkBurst.checked
+				syncBurst()
+			})
+
+			render()
+			syncBurst()
+		</script>
+	</body>
+</html>

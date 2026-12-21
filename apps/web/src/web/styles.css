@@ -147,7 +147,7 @@ body::before {
 	border-radius: 50%;
 	background: currentColor;
 	box-shadow: 0 0 0 3px hsl(var(--basalt-danger) / 0.18);
-	animation: roso-rec-pulse 1.8s ease-in-out infinite;
+	animation: roso-rec-pulse 1.8s steps(12) infinite;
 }
 
 .roso-translate-dot {
@@ -156,7 +156,7 @@ body::before {
 	border-radius: 50%;
 	background: hsl(var(--basalt-link));
 	box-shadow: 0 0 0 2px hsl(var(--basalt-link) / 0.2);
-	animation: roso-translate-pulse 1.8s ease-in-out infinite;
+	animation: roso-translate-pulse 1.8s steps(12) infinite;
 }
 
 .roso-turn {
@@ -788,30 +788,56 @@ body::before {
 	position: relative;
 	isolation: isolate;
 	flex: none;
-	height: 7rem;
+	height: 8.25rem;
 	border-radius: var(--basalt-radius-card);
-	--roso-prism-gradient: linear-gradient(
-		112deg,
-		oklch(0.6 0.21 258 / 0.65) 0%,
-		oklch(0.59 0.24 300 / 0.85) 22%,
-		oklch(0.62 0.24 345 / 0.85) 42%,
-		oklch(0.72 0.21 56 / 0.8) 62%,
-		oklch(0.69 0.18 164 / 0.8) 82%,
-		oklch(0.64 0.18 228 / 0.65) 100%
+	--roso-stage-solid-1: oklch(0.992 0.004 285);
+	--roso-stage-solid-2: oklch(0.982 0.006 285);
+	--roso-prism-gradient: conic-gradient(
+		from 0deg,
+		transparent 0deg,
+		oklch(0.6 0.21 258 / 0.35) 14deg,
+		oklch(0.58 0.22 268) 28deg,
+		oklch(0.59 0.24 300) 48deg,
+		oklch(0.62 0.24 345) 68deg,
+		oklch(0.63 0.24 22) 86deg,
+		oklch(0.72 0.21 56) 104deg,
+		oklch(0.79 0.19 92) 122deg,
+		oklch(0.69 0.18 164) 138deg,
+		oklch(0.68 0.17 212 / 0.35) 152deg,
+		transparent 168deg,
+		transparent 360deg
 	);
+	--roso-glow-blur: 2px;
+	--roso-glow-opacity-idle: 0.2;
+	--roso-glow-opacity-stream: 0.34;
+}
+
+.roso-live-stage.is-interpreting {
+	height: calc(8.25rem + 2rem);
 }
 
 .dark .roso-live-stage,
 [data-mode='dark'] .roso-live-stage {
-	--roso-prism-gradient: linear-gradient(
-		112deg,
-		oklch(0.68 0.2 258 / 0.68) 0%,
-		oklch(0.69 0.24 300 / 0.9) 22%,
-		oklch(0.72 0.23 345 / 0.88) 42%,
-		oklch(0.78 0.2 56 / 0.82) 62%,
-		oklch(0.78 0.18 164 / 0.85) 82%,
-		oklch(0.72 0.17 228 / 0.68) 100%
+	--roso-stage-solid-1: oklch(0.205 0.018 275);
+	--roso-stage-solid-2: oklch(0.18 0.016 275);
+	--roso-prism-gradient: conic-gradient(
+		from 0deg,
+		transparent 0deg,
+		oklch(0.68 0.2 258 / 0.32) 14deg,
+		oklch(0.68 0.22 268) 28deg,
+		oklch(0.69 0.24 300) 48deg,
+		oklch(0.72 0.23 345) 68deg,
+		oklch(0.71 0.23 22) 86deg,
+		oklch(0.78 0.2 56) 104deg,
+		oklch(0.86 0.18 92) 122deg,
+		oklch(0.78 0.18 164) 138deg,
+		oklch(0.76 0.16 212 / 0.32) 152deg,
+		transparent 168deg,
+		transparent 360deg
 	);
+	--roso-glow-blur: 2.5px;
+	--roso-glow-opacity-idle: 0.42;
+	--roso-glow-opacity-stream: 0.6;
 }
 
 .roso-stage-glow,
@@ -822,46 +848,75 @@ body::before {
 	transition: opacity var(--basalt-motion-base) var(--basalt-motion-ease);
 }
 
+/* Quarter-resolution (0.25x) glow scaled 4x yields isotropic 8px/10px Gaussian blur with 1/16 blur pixels */
 .roso-stage-glow {
-	inset: 0;
+	inset: -1px;
 	z-index: 0;
-	box-shadow:
-		0 0 18px -6px oklch(0.62 0.22 300 / 0.28),
-		0 0 14px -6px oklch(0.68 0.18 190 / 0.24);
-	opacity: 0.45;
+	overflow: visible;
+	opacity: var(--roso-glow-opacity-idle);
 }
 
-.dark .roso-stage-glow,
-[data-mode='dark'] .roso-stage-glow {
-	box-shadow:
-		0 0 22px -4px oklch(0.69 0.24 300 / 0.42),
-		0 0 18px -6px oklch(0.76 0.18 185 / 0.34);
-	opacity: 0.62;
+.roso-stage-glow-q {
+	position: absolute;
+	top: -4px;
+	left: -4px;
+	width: calc(25% + 2px);
+	height: calc(25% + 2px);
+	border-radius: 5px;
+	overflow: hidden;
+	transform-origin: 0 0;
+	transform: scale(4);
+	filter: blur(var(--roso-glow-blur));
+	contain: strict;
 }
 
+.roso-stage-glow-q::before {
+	position: absolute;
+	top: 50%;
+	left: 50%;
+	width: 4rem;
+	height: 4rem;
+	margin-top: -2rem;
+	margin-left: -2rem;
+	content: '';
+	background: var(--roso-prism-gradient);
+	transform: scaleX(10) rotate(-76deg);
+	/* 60Hz steps avoid dragging 120Hz ProMotion displays into full-window Viz swaps */
+	animation: roso-prism-orbit 6.5s steps(390) infinite;
+	will-change: transform;
+}
+
+/* Solid inner card at inset: 2px punches out the center — eliminates mask-composite: exclude offscreen passes */
 .roso-stage-ring {
 	inset: 0;
-	z-index: 2;
-	padding: 1.5px;
-	opacity: 0.72;
+	z-index: 0;
+	overflow: hidden;
+	background: hsl(var(--basalt-border) / 0.52);
+	opacity: 0.9;
+}
+
+.dark .roso-stage-ring,
+[data-mode='dark'] .roso-stage-ring {
+	background: oklch(1 0 0 / 0.1);
+}
+
+.roso-stage-ring::before {
+	position: absolute;
+	top: 50%;
+	left: 50%;
+	width: 14rem;
+	height: 14rem;
+	margin-top: -7rem;
+	margin-left: -7rem;
+	content: '';
 	background: var(--roso-prism-gradient);
-	-webkit-mask:
-		linear-gradient(#fff 0 0) content-box,
-		linear-gradient(#fff 0 0);
-	-webkit-mask-composite: xor;
-	mask:
-		linear-gradient(#fff 0 0) content-box,
-		linear-gradient(#fff 0 0);
-	mask-composite: exclude;
+	transform: scaleX(10) rotate(-76deg);
+	animation: roso-prism-orbit 6.5s steps(390) infinite;
+	will-change: transform;
 }
 
 .roso-live-stage.is-streaming .roso-stage-glow {
-	opacity: 0.85;
-}
-
-.dark .roso-live-stage.is-streaming .roso-stage-glow,
-[data-mode='dark'] .roso-live-stage.is-streaming .roso-stage-glow {
-	opacity: 1;
+	opacity: var(--roso-glow-opacity-stream);
 }
 
 .roso-live-stage.is-streaming .roso-stage-ring {
@@ -876,31 +931,26 @@ body::before {
 	opacity: 0.26;
 }
 
+.roso-live-stage.is-paused .roso-stage-glow-q::before,
+.roso-live-stage.is-paused .roso-stage-ring::before {
+	animation-play-state: paused;
+}
+
 .roso-stage-inner {
-	position: relative;
+	position: absolute;
+	inset: 2px;
 	z-index: 1;
 	display: flex;
 	flex-direction: column;
-	width: 100%;
-	height: 100%;
 	overflow: hidden;
-	border-radius: inherit;
-	background: linear-gradient(135deg, oklch(1 0 0 / 0.94) 0%, oklch(0.99 0.006 285 / 0.9) 100%);
-	box-shadow:
-		inset 0 0 0 1px hsl(var(--basalt-border) / 0.72),
-		0 8px 24px -18px var(--roso-glass-shadow);
+	border-radius: calc(var(--basalt-radius-card) - 2px);
+	background: linear-gradient(135deg, var(--roso-stage-solid-1) 0%, var(--roso-stage-solid-2) 100%);
+	box-shadow: 0 8px 24px -18px var(--roso-glass-shadow);
 }
 
 .dark .roso-stage-inner,
 [data-mode='dark'] .roso-stage-inner {
-	background: linear-gradient(
-		135deg,
-		oklch(0.2 0.018 275 / 0.95) 0%,
-		oklch(0.175 0.016 275 / 0.96) 100%
-	);
-	box-shadow:
-		inset 0 0 0 1px oklch(1 0 0 / 0.1),
-		0 10px 28px -18px oklch(0 0 0 / 0.65);
+	box-shadow: 0 10px 28px -18px oklch(0 0 0 / 0.65);
 }
 
 .roso-stage-bar {
@@ -910,7 +960,7 @@ body::before {
 	align-items: center;
 	gap: 0.625rem;
 	min-width: 0;
-	height: 2.375rem;
+	height: 2.25rem;
 	flex: none;
 	overflow: hidden;
 	padding: 0 0.875rem;
@@ -1076,29 +1126,26 @@ body::before {
 
 .roso-agent-orb.is-busy {
 	background: var(--roso-agent-accent);
-	box-shadow: 0 0 7px color-mix(in oklch, var(--roso-agent-accent) 85%, transparent);
-	animation: roso-orb-glow 1.35s ease-in-out infinite;
+	animation: roso-orb-glow 1.6s steps(16) infinite;
 }
 
 .roso-agent-orb.is-busy::after {
 	position: absolute;
-	inset: -1px;
+	inset: -2px;
 	border-radius: 50%;
 	border: 1.5px solid var(--roso-agent-accent);
 	pointer-events: none;
 	content: '';
-	animation: roso-orb-ripple 1.35s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+	animation: roso-orb-ripple 1.6s steps(16) infinite;
 }
 
 .roso-agent-orb.is-ok {
 	background: var(--roso-agent-accent);
-	box-shadow: 0 0 5px color-mix(in oklch, var(--roso-agent-accent) 55%, transparent);
 }
 
 .roso-agent-orb.is-wait {
 	background: var(--roso-agent-accent);
-	box-shadow: 0 0 6px color-mix(in oklch, var(--roso-agent-accent) 72%, transparent);
-	animation: roso-orb-glow 1.85s ease-in-out infinite;
+	animation: roso-orb-glow 1.85s steps(12) infinite;
 }
 
 .roso-agent-orb.is-error {
@@ -1210,6 +1257,22 @@ body::before {
 	margin-left: 0.0625rem;
 }
 
+.roso-stage-overflow-chip {
+	display: inline-flex;
+	align-items: center;
+	height: 1.375rem;
+	padding: 0 0.4375rem;
+	border-radius: 999px;
+	background: hsl(var(--basalt-link) / 0.12);
+	box-shadow: inset 0 0 0 1px hsl(var(--basalt-link) / 0.3);
+	color: hsl(var(--basalt-link));
+	font-size: 0.6875rem;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+	flex: none;
+}
+
 .roso-interpret-eq i {
 	display: block;
 	width: 2px;
@@ -1218,7 +1281,7 @@ body::before {
 	background: currentColor;
 	transform-origin: bottom;
 	transform: scaleY(0.3);
-	animation: roso-eq-bounce 0.85s ease-in-out infinite;
+	animation: roso-eq-bounce 0.85s steps(10) infinite;
 }
 
 .roso-interpret-eq i:nth-child(2) {
@@ -1312,16 +1375,17 @@ body::before {
 	color: hsl(var(--basalt-success));
 }
 
+/* 132px fixed stage: 36px bar + 4px inset + 16px pad + 76px content (3×22px + 2×5px exact) */
 .roso-stage-viewport {
 	position: relative;
 	z-index: 1;
-	flex: 1;
+	flex: 1 1 0;
 	min-height: 0;
-	display: grid;
-	grid-template-columns: 8.125rem minmax(0, 1fr);
-	align-items: stretch;
-	gap: 0.625rem;
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
 	overflow: hidden;
+	padding: 0.5rem 0.875rem;
 	background: repeating-linear-gradient(
 		to bottom,
 		transparent 0 2px,
@@ -1338,55 +1402,44 @@ body::before {
 	);
 }
 
-.roso-stage-speaker-rail {
-	display: flex;
-	flex-direction: column;
-	justify-content: center;
-	align-items: flex-start;
-	gap: 0.25rem;
-	min-width: 0;
-	overflow: hidden;
-	padding: 0.5rem 0 0.5rem 0.875rem;
-	transition: opacity 260ms var(--basalt-motion-ease);
-}
-
-.roso-stage-speaker-rail.is-lingering {
-	opacity: 0.78;
-}
-
-.roso-stage-text-scroll {
-	display: flex;
-	flex-direction: column;
-	min-width: 0;
-	min-height: 0;
-	height: 100%;
-	overflow-y: auto;
-	scrollbar-width: none;
-	padding: 0.5rem 0.875rem 0.5rem 0;
-}
-
-.roso-stage-text-scroll::-webkit-scrollbar {
-	display: none;
-}
-
-.roso-stage-text-body {
-	margin-block: auto;
-	transition: opacity 260ms var(--basalt-motion-ease);
-}
-
-.roso-stage-text-body.is-lingering {
-	opacity: 0.68;
-}
-
-.roso-stage-dual {
+.roso-stage-rows {
 	display: flex;
 	flex-direction: column;
 	gap: 0.3125rem;
+	min-height: 0;
+	max-height: 100%;
+	overflow-y: auto;
+	scrollbar-width: none;
+}
+
+.roso-stage-rows::-webkit-scrollbar {
+	display: none;
+}
+
+.roso-stage-row {
+	display: grid;
+	grid-template-columns: 8.25rem minmax(0, 1fr);
+	align-items: center;
+	gap: 0.625rem;
+	min-height: 1.375rem;
+	flex: none;
+}
+
+.roso-stage-row.is-multiline {
+	align-items: start;
 }
 
 .roso-stage-speaker-pill {
 	max-width: 100%;
 	min-width: 0;
+	height: 1.375rem;
+	padding-block: 0;
+	justify-self: start;
+	transition: opacity 260ms var(--basalt-motion-ease);
+}
+
+.roso-stage-speaker-pill.is-lingering {
+	opacity: 0.78;
 }
 
 .roso-stage-speaker-btn {
@@ -1662,6 +1715,7 @@ body::before {
 
 .roso-stage-line {
 	margin: 0;
+	min-width: 0;
 	color: hsl(var(--basalt-foreground));
 	font-family:
 		'Inter',
@@ -1672,7 +1726,7 @@ body::before {
 		sans-serif;
 	font-size: 0.84375rem;
 	font-weight: 400;
-	line-height: 1.62;
+	line-height: 1.375rem;
 	letter-spacing: -0.01em;
 	font-kerning: normal;
 	font-feature-settings:
@@ -1681,6 +1735,17 @@ body::before {
 	font-variant-east-asian: proportional-width;
 	text-wrap: pretty;
 	overflow-wrap: anywhere;
+	transition: opacity 260ms var(--basalt-motion-ease);
+}
+
+.roso-stage-line.is-lingering {
+	opacity: 0.68;
+}
+
+.roso-stage-rows.is-dense .roso-stage-line {
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
 }
 
 .roso-summary-grid {
@@ -1761,7 +1826,16 @@ body::before {
 
 .roso-audio-bars.on > i {
 	opacity: 1;
-	animation: roso-bar-bounce 840ms ease-in-out infinite alternate;
+	animation: roso-bar-bounce 840ms steps(12) infinite alternate;
+}
+
+@keyframes roso-prism-orbit {
+	from {
+		transform: scaleX(10) rotate(-76deg);
+	}
+	to {
+		transform: scaleX(10) rotate(284deg);
+	}
 }
 
 @keyframes roso-orb-glow {
@@ -1838,6 +1912,8 @@ body::before {
 }
 
 @media (prefers-reduced-motion: reduce) {
+	.roso-stage-glow-q::before,
+	.roso-stage-ring::before,
 	.roso-rec-dot,
 	.roso-translate-dot,
 	.roso-interpret-eq i,
@@ -2057,8 +2133,7 @@ body::before {
 
 .roso-hud-wave.is-active > i {
 	background: hsl(var(--basalt-link));
-	box-shadow: 0 0 4px hsl(var(--basalt-link) / 0.55);
-	animation: roso-bar-bounce 760ms ease-in-out infinite alternate;
+	animation: roso-bar-bounce 760ms steps(12) infinite alternate;
 }
 
 .roso-hud-wave.is-active > i:nth-child(2) {
@@ -2107,8 +2182,7 @@ body::before {
 
 .roso-hud-node.is-busy::before {
 	background: hsl(var(--basalt-link));
-	box-shadow: 0 1px 8px hsl(var(--basalt-link) / 0.7);
-	animation: roso-led-blink 1.1s ease-in-out infinite;
+	animation: roso-led-blink 1.2s steps(10) infinite;
 }
 
 .roso-hud-node.is-error::before {
@@ -2225,7 +2299,7 @@ body::before {
 }
 
 .roso-monitor-led.busy {
-	animation: roso-translate-pulse 1.6s ease-in-out infinite;
+	animation: roso-translate-pulse 1.6s steps(12) infinite;
 }
 
 .roso-monitor-dot.error,
@@ -2381,16 +2455,12 @@ body::before {
 	}
 
 	.roso-stage-viewport {
+		padding: 0.5rem 0.625rem;
+	}
+
+	.roso-stage-row {
 		grid-template-columns: 6.75rem minmax(0, 1fr);
 		gap: 0.5rem;
-	}
-
-	.roso-stage-speaker-rail {
-		padding: 0.5rem 0 0.5rem 0.625rem;
-	}
-
-	.roso-stage-text-scroll {
-		padding: 0.5rem 0.625rem 0.5rem 0;
 	}
 }
 

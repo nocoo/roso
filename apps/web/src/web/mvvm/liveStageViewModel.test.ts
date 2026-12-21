@@ -1,0 +1,319 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import type { AiTelemetryEntry, TranscriptTurn } from '../../shared/types.ts'
+import type { LiveStageModelsSummary } from '../viewmodels/sessionState.ts'
+import {
+	deriveStageRowDensity,
+	type LiveStageInput,
+	LiveStageStore,
+	resolveStageSpeakerTone,
+	type StageTimerPort,
+} from './liveStageViewModel.ts'
+
+function createFakeTimers() {
+	let nextId = 1
+	const pending = new Map<number, { cb: () => void; ms: number }>()
+	const timer: StageTimerPort = {
+		setTimeout(cb, ms) {
+			const id = nextId++
+			pending.set(id, { cb, ms })
+			return id as unknown as ReturnType<typeof setTimeout>
+		},
+		clearTimeout(id) {
+			pending.delete(id as unknown as number)
+		},
+	}
+	return {
+		timer,
+		count: () => pending.size,
+		flushNext() {
+			const first = pending.entries().next().value
+			if (!first) return false
+			pending.delete(first[0])
+			first[1].cb()
+			return true
+		},
+	}
+}
+
+function makeTurn(overrides: Partial<TranscriptTurn> & { id: string }): TranscriptTurn {
+	return {
+		at: '00:10',
+		track: 'remote',
+		speaker: '远端-1',
+		text: `Line for ${overrides.id}`,
+		startMs: 1000,
+		endMs: 2000,
+		final: false,
+		...overrides,
+	}
+}
+
+function makeModels(overrides?: Partial<LiveStageModelsSummary>): LiveStageModelsSummary {
+	return {
+		stt: {
+			key: 'stt',
+			telemetryKind: 'stt',
+			label: '转录',
+			title: 'STT Agent',
+			model: 'gemini-transcribe-live-1',
+			state: 'busy',
+			statusText: '实时识别中',
+		},
+		atd: {
+			key: 'atd',
+			telemetryKind: 'atd',
+			label: '分段',
+			title: 'ATD Agent',
+			model: 'turn-detection/default',
+			state: 'ok',
+			statusText: '就绪',
+		},
+		workspace: {
+			key: 'workspace',
+			telemetryKind: 'workspace',
+			label: '整理',
+			title: 'Workspace Agent',
+			model: 'group/workflow',
+			state: 'ok',
+			statusText: '监听中',
+		},
+		translation: {
+			key: 'translation',
+			telemetryKind: 'translation',
+			label: '翻译',
+			title: 'Translation Agent',
+			model: 'group/coding',
+			state: 'idle',
+			statusText: '已关闭',
+		},
+		...overrides,
+	}
+}
+
+function makeInput(overrides?: Partial<LiveStageInput>): LiveStageInput {
+	return {
+		meetingId: 'mtg-1',
+		meetingStatus: 'live',
+		paused: false,
+		interimTurns: [],
+		latestCommittedTurn: null,
+		turns: [],
+		entities: [],
+		attendees: [],
+		people: [],
+		speakerOrderMap: new Map(),
+		stageModels: makeModels(),
+		telemetry: [],
+		...overrides,
+	}
+}
+
+describe('LiveStageStore pure MVVM view model', () => {
+	it('derives row density and speaker tones deterministically', () => {
+		assert.equal(deriveStageRowDensity(0), 'idle')
+		assert.equal(deriveStageRowDensity(1), 'single')
+		assert.equal(deriveStageRowDensity(2), 'dual')
+		assert.equal(deriveStageRowDensity(3), 'dense')
+		assert.equal(deriveStageRowDensity(6), 'dense')
+
+		const order = new Map([['远端-A', 2]])
+		assert.equal(resolveStageSpeakerTone('mic', '我', order), 'me')
+		assert.equal(resolveStageSpeakerTone('remote', '远端-A (Alice)', order), 'remote-3')
+		assert.equal(resolveStageSpeakerTone('remote', '远端-4'), 'remote-4')
+		assert.equal(resolveStageSpeakerTone('remote', 'Guest'), 'remote-1')
+	})
+
+	it('preserves unaffected capsule chip references under rapid status/telemetry churn', () => {
+		const fake = createFakeTimers()
+		const store = new LiveStageStore(makeInput(), { timer: fake.timer })
+		let notifications = 0
+		store.subscribe(() => {
+			notifications += 1
+		})
+
+		const s0 = store.getSnapshot()
+		const atd0 = s0.capsulesByKey.atd
+		const ws0 = s0.capsulesByKey.workspace
+		const tr0 = s0.capsulesByKey.translation
+		const keys0 = s0.capsuleKeys
+
+		const telemetry: AiTelemetryEntry[] = [
+			{
+				id: 'tel-1',
+				at: new Date().toISOString(),
+				kind: 'stt',
+				model: 'gemini',
+				label: 'Interim',
+				status: 'running',
+			},
+			{
+				id: 'tel-2',
+				at: new Date().toISOString(),
+				kind: 'atd',
+				model: 'atd',
+				label: 'Hold',
+				status: 'wait',
+			},
+		]
+
+		// Only STT changes statusText; ATD/Workspace/Translation MUST keep identical object references
+		store.update(
+			makeInput({
+				telemetry,
+				stageModels: makeModels({
+					stt: {
+						key: 'stt',
+						telemetryKind: 'stt',
+						label: '转录',
+						title: 'STT Agent',
+						model: 'gemini-transcribe-live-1',
+						state: 'ok',
+						statusText: '监听中',
+					},
+				}),
+			}),
+		)
+
+		const s1 = store.getSnapshot()
+		assert.equal(notifications, 1)
+		assert.equal(s1.capsuleKeys, keys0)
+		assert.notEqual(s1.capsulesByKey.stt, s0.capsulesByKey.stt)
+		assert.equal(s1.capsulesByKey.atd, atd0)
+		assert.equal(s1.capsulesByKey.workspace, ws0)
+		assert.equal(s1.capsulesByKey.translation, tr0)
+
+		// Identical logical update emits zero subscriber notifications
+		store.update(
+			makeInput({
+				telemetry,
+				stageModels: makeModels({
+					stt: {
+						key: 'stt',
+						telemetryKind: 'stt',
+						label: '转录',
+						title: 'STT Agent',
+						model: 'gemini-transcribe-live-1',
+						state: 'ok',
+						statusText: '监听中',
+					},
+				}),
+			}),
+		)
+		assert.equal(notifications, 1)
+
+		assert.deepEqual(
+			store.getRecentTelemetry('stt', 5).map((e) => e.id),
+			['tel-1'],
+		)
+		assert.deepEqual(
+			store.getRecentTelemetry('atd', 5).map((e) => e.id),
+			['tel-2'],
+		)
+		store.dispose()
+	})
+
+	it('manages hold/linger transitions, pause clearing, meeting switch, and dispose cleanly', () => {
+		const fake = createFakeTimers()
+		const liveTurn = makeTurn({ id: 't-live', text: 'Streaming hello' })
+		const committedTurn = makeTurn({ id: 't-done', final: true, text: 'Committed fallback' })
+		const store = new LiveStageStore(makeInput({ interimTurns: [liveTurn] }), {
+			holdMs: 6000,
+			timer: fake.timer,
+		})
+
+		assert.equal(store.getSnapshot().streaming, true)
+		assert.equal(store.getSnapshot().lingering, false)
+		assert.equal(store.getSnapshot().rows[0]?.showCaret, true)
+
+		// Interim stops -> holds last turn with lingering flag & starts timer
+		store.update(makeInput({ interimTurns: [], latestCommittedTurn: committedTurn }))
+		assert.equal(store.getSnapshot().streaming, false)
+		assert.equal(store.getSnapshot().lingering, true)
+		assert.equal(store.getSnapshot().rows[0]?.turn.id, 't-live')
+		assert.equal(store.getSnapshot().rows[0]?.showCaret, false)
+		assert.equal(fake.count(), 1)
+
+		// Timer expires -> falls back cleanly to latestCommittedTurn
+		assert.equal(fake.flushNext(), true)
+		assert.equal(store.getSnapshot().rows[0]?.turn.id, 't-done')
+		assert.equal(store.getSnapshot().lingering, true)
+
+		// Switch meeting while holding -> clears previous meeting text immediately
+		store.update(makeInput({ meetingId: 'mtg-1', interimTurns: [liveTurn] }))
+		store.update(makeInput({ meetingId: 'mtg-2', interimTurns: [] }))
+		assert.equal(store.getSnapshot().rows.length, 0)
+		assert.equal(fake.count(), 0)
+
+		// Pause cancels active hold timer immediately
+		store.update(makeInput({ meetingId: 'mtg-2', interimTurns: [liveTurn] }))
+		store.update(makeInput({ meetingId: 'mtg-2', interimTurns: [] }))
+		assert.equal(fake.count(), 1)
+		store.update(makeInput({ meetingId: 'mtg-2', paused: true, interimTurns: [] }))
+		assert.equal(fake.count(), 0)
+		assert.equal(store.getSnapshot().rows.length, 0)
+
+		// Dispose clears pending hold timer
+		store.update(makeInput({ meetingId: 'mtg-2', interimTurns: [liveTurn] }))
+		store.update(makeInput({ meetingId: 'mtg-2', interimTurns: [] }))
+		assert.equal(fake.count(), 1)
+		store.dispose()
+		assert.equal(fake.count(), 0)
+	})
+
+	it('caps overflow count cleanly at 3 visible rows and caches speaker candidates across interim updates', () => {
+		const fake = createFakeTimers()
+		const largeTurns: TranscriptTurn[] = Array.from({ length: 500 }, (_, i) =>
+			makeTurn({
+				id: `hist-${i}`,
+				final: true,
+				speaker: i % 2 === 0 ? '远端-1' : '远端-2',
+				text: `History turn ${i}`,
+			}),
+		)
+		const sixSimultaneous: TranscriptTurn[] = Array.from({ length: 6 }, (_, i) =>
+			makeTurn({
+				id: `sim-${i}`,
+				track: i === 0 ? 'mic' : 'remote',
+				speaker: i === 0 ? '我' : `远端-${i}`,
+				text: `Speaker ${i} talking`,
+			}),
+		)
+
+		const sharedEntities: LiveStageInput['entities'] = []
+		const store = new LiveStageStore(
+			makeInput({ turns: largeTurns, entities: sharedEntities, interimTurns: sixSimultaneous }),
+			{
+				timer: fake.timer,
+			},
+		)
+		const snap = store.getSnapshot()
+		assert.equal(snap.density, 'dense')
+		assert.equal(snap.totalSpeakerCount, 6)
+		assert.equal(snap.overflowSpeakerCount, 3)
+
+		const candA = store.getSpeakerCandidates('remote')
+		// Updating interim text while turns/entities references stay unchanged MUST reuse cached candidates
+		store.update(
+			makeInput({
+				turns: largeTurns,
+				entities: sharedEntities,
+				interimTurns: sixSimultaneous.map((t, i) => (i === 5 ? { ...t, text: 'Updated word' } : t)),
+			}),
+		)
+		const candB = store.getSpeakerCandidates('remote')
+		assert.equal(candB, candA)
+
+		// UI overlay state toggles cleanly and resets invalid capsule key
+		store.setOpenCapsuleKey('stt')
+		assert.equal(store.getSnapshot().openCapsuleKey, 'stt')
+		store.setOpenCapsuleKey('diarization')
+		assert.equal(store.getSnapshot().openCapsuleKey, 'diarization')
+		store.update(makeInput({ turns: largeTurns, stageModels: makeModels() }))
+		assert.equal(store.getSnapshot().openCapsuleKey, null)
+
+		store.setTranslationDialogOpen(true)
+		assert.equal(store.getSnapshot().translationDialogOpen, true)
+		store.dispose()
+	})
+})

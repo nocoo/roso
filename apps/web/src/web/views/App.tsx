@@ -127,9 +127,10 @@ import {
 	useUpcomingViewSlice,
 	useVaultAiViewSlice,
 } from '../viewmodels/useMeetingSessionViewModel.ts'
+import { LiveCaptionStage } from '../components/LiveCaptionStage.tsx'
 import { ActionsView } from './ActionsView.tsx'
 import { CloudSyncView } from './CloudSyncView.tsx'
-import { LiveCaptionStage, LiveView } from './LiveView.tsx'
+import { LiveView } from './LiveView.tsx'
 import { MeetingsView } from './MeetingsView.tsx'
 import { PeopleView } from './PeopleView.tsx'
 import { ReviewView } from './ReviewView.tsx'
@@ -326,6 +327,8 @@ const LiveTranslateAudioDaemonLeaf = memo(function LiveTranslateAudioDaemonLeaf(
 	return null
 })
 
+const EMPTY_ATTENDEES: NonNullable<MeetingDetail['attendees']> = []
+
 const LiveCaptionStageConnected = memo(function LiveCaptionStageConnected({
 	meeting,
 	people,
@@ -469,7 +472,7 @@ const LiveCaptionStageConnected = memo(function LiveCaptionStageConnected({
 			latestCommittedTurn={latestCommittedTurn}
 			turns={meeting.turns}
 			entities={meeting.workspace.entities}
-			attendees={meeting.attendees ?? []}
+			attendees={meeting.attendees ?? EMPTY_ATTENDEES}
 			people={people}
 			speakerOrderMap={stageSpeakerOrderMap}
 			mode={meeting.mode}
