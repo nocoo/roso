@@ -253,6 +253,8 @@ export interface SttProvider {
 	transcribeFile?(options: {
 		wavPath: string
 		hotwords?: string[]
+		language?: string
+		signal?: AbortSignal
 	}): Promise<FastTranscribedPhrase[]>
 	probeConnection?(): Promise<{ ok: boolean; latencyMs: number; message: string }>
 }
@@ -1861,9 +1863,14 @@ export class GeminiSttProvider implements SttProvider {
 	async transcribeFile(options: {
 		wavPath: string
 		hotwords?: string[]
+		language?: string
+		signal?: AbortSignal
 	}): Promise<FastTranscribedPhrase[]> {
 		if (!this.apiKey) {
 			throw new Error('Gemini API key is not configured')
+		}
+		if (options.signal?.aborted) {
+			throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
 		}
 		const wavBytes = readFileSync(options.wavPath)
 		const wavDurationMs = readWavDurationMs(options.wavPath)
@@ -1879,13 +1886,17 @@ export class GeminiSttProvider implements SttProvider {
 			transcriptionConfig.custom_vocabulary = options.hotwords.slice(0, 1000)
 		}
 
+		const timeoutSignal = AbortSignal.timeout(60_000)
+		const requestSignal = options.signal
+			? AbortSignal.any([options.signal, timeoutSignal])
+			: timeoutSignal
 		const res = await this.fetchFn(`${this.baseUrl}/interactions`, {
 			method: 'POST',
 			headers: {
 				'x-goog-api-key': this.apiKey,
 				'Content-Type': 'application/json',
 			},
-			signal: AbortSignal.timeout(60_000),
+			signal: requestSignal,
 			body: JSON.stringify({
 				model: this.batchModel.replace(/^models\//, ''),
 				input: [
@@ -2351,12 +2362,17 @@ export class LarkyMaiSttProvider implements SttProvider {
 	async transcribeFile(options: {
 		wavPath: string
 		hotwords?: string[]
+		language?: string
+		signal?: AbortSignal
 	}): Promise<FastTranscribedPhrase[]> {
 		if (!isValidLarkyGatewayUrl(this.baseUrl)) {
 			throw new Error(`Invalid Larky gateway URL: ${this.baseUrl}`)
 		}
 		if (!this.apiKey) {
 			throw new Error('Missing Larky API key')
+		}
+		if (options.signal?.aborted) {
+			throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
 		}
 		const wavBytes = readFileSync(options.wavPath)
 		const form = new FormData()
@@ -2375,11 +2391,15 @@ export class LarkyMaiSttProvider implements SttProvider {
 		}
 		form.append('definition', JSON.stringify(definition))
 
+		const timeoutSignal = AbortSignal.timeout(30_000)
+		const requestSignal = options.signal
+			? AbortSignal.any([options.signal, timeoutSignal])
+			: timeoutSignal
 		const res = await this.fetchFn(buildLarkyMaiBatchUrl(this.baseUrl), {
 			method: 'POST',
 			headers: { 'api-key': this.apiKey },
 			redirect: 'manual',
-			signal: AbortSignal.timeout(30_000),
+			signal: requestSignal,
 			body: form,
 		})
 
@@ -2550,9 +2570,13 @@ export class KiwyBatchSttProvider {
 		wavPath: string
 		hotwords?: string[]
 		language?: string
+		signal?: AbortSignal
 	}): Promise<FastTranscribedPhrase[]> {
 		if (!isValidLarkyGatewayUrl(this.baseUrl)) {
 			throw new Error(`Invalid Kiwy gateway URL: ${this.baseUrl}`)
+		}
+		if (options.signal?.aborted) {
+			throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
 		}
 		const wavBytes = readFileSync(options.wavPath)
 		const form = new FormData()
@@ -2567,12 +2591,16 @@ export class KiwyBatchSttProvider {
 			form.append('prompt', options.hotwords.slice(0, 64).join(', '))
 		}
 
+		const timeoutSignal = AbortSignal.timeout(this.timeoutMs)
+		const requestSignal = options.signal
+			? AbortSignal.any([options.signal, timeoutSignal])
+			: timeoutSignal
 		let res: Response
 		try {
 			res = await this.fetchFn(`${this.baseUrl}/audio/transcriptions`, {
 				method: 'POST',
 				headers: { 'X-Kiwy-Caller': this.caller },
-				signal: AbortSignal.timeout(this.timeoutMs),
+				signal: requestSignal,
 				body: form,
 			})
 		} catch (err) {
@@ -2924,7 +2952,15 @@ export class MockSttProvider implements SttProvider {
 		}
 	}
 
-	async transcribeFile(): Promise<FastTranscribedPhrase[]> {
+	async transcribeFile(options?: {
+		wavPath?: string
+		hotwords?: string[]
+		language?: string
+		signal?: AbortSignal
+	}): Promise<FastTranscribedPhrase[]> {
+		if (options?.signal?.aborted) {
+			throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
+		}
 		return [
 			{
 				speaker: 0,
