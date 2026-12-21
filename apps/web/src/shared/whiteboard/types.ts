@@ -29,10 +29,8 @@ export const LOGIC_PATTERNS = [
 	'timeline',
 	'debate_clash',
 ] as const
-export type WhiteboardLogicPattern = (typeof LOGIC_PATTERNS)[number]
 
 export const LOGIC_NODE_KINDS = ['concept', 'option', 'decision', 'risk', 'milestone'] as const
-export type WhiteboardLogicNodeKind = (typeof LOGIC_NODE_KINDS)[number]
 
 export const LOGIC_EDGE_RELATIONS = [
 	'causes',
@@ -41,13 +39,10 @@ export const LOGIC_EDGE_RELATIONS = [
 	'contrasts',
 	'leads_to',
 ] as const
-export type WhiteboardLogicEdgeRelation = (typeof LOGIC_EDGE_RELATIONS)[number]
 
 export const TOPIC_STATUSES = ['decided', 'disputed', 'open', 'info'] as const
-export type WhiteboardTopicStatus = (typeof TOPIC_STATUSES)[number]
 
 export const EVIDENCE_SOURCE_KINDS = ['turn', 'note', 'action', 'annotation', 'inference'] as const
-export type WhiteboardEvidenceSourceKind = (typeof EVIDENCE_SOURCE_KINDS)[number]
 
 export const WhiteboardColorTokenSchema = z.enum(['blue', 'green', 'yellow', 'pink', 'ink'])
 export type WhiteboardColorToken = z.infer<typeof WhiteboardColorTokenSchema>
@@ -130,7 +125,6 @@ export const WhiteboardTopicSummaryCardSchema = z.object({
 	risks: z.array(z.string().min(1).max(200)).max(6).default([]),
 	openQuestions: z.array(z.string().min(1).max(200)).max(6).default([]),
 })
-export type WhiteboardTopicSummaryCard = z.infer<typeof WhiteboardTopicSummaryCardSchema>
 
 export const WhiteboardTopicSchema = z.object({
 	id: z.string().min(1).max(80),

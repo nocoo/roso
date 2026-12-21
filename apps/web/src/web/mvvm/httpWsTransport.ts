@@ -67,6 +67,79 @@ async function readErrorMessage(res: Response): Promise<string> {
 	return errBody.message || errBody.error || `HTTP ${res.status}`
 }
 
+interface HttpRequestOptions {
+	method?: string
+	body?: unknown
+	signal?: AbortSignal
+	errorMode?: 'status' | 'message'
+}
+
+function buildFetchInit(opts?: HttpRequestOptions): RequestInit | undefined {
+	const init: RequestInit = {}
+	if (opts?.method) init.method = opts.method
+	if (opts?.body !== undefined) {
+		init.headers = { 'Content-Type': 'application/json' }
+		init.body = JSON.stringify(opts.body)
+	}
+	if (opts?.signal) init.signal = opts.signal
+	return Object.keys(init).length > 0 ? init : undefined
+}
+
+async function reqJson<T>(url: string, opts?: HttpRequestOptions): Promise<T> {
+	const res = await fetch(url, buildFetchInit(opts))
+	if (!res.ok) {
+		throw new Error(
+			opts?.errorMode === 'message' ? await readErrorMessage(res) : `HTTP ${res.status}`,
+		)
+	}
+	return (await res.json()) as T
+}
+
+async function reqVoid(url: string, opts?: HttpRequestOptions): Promise<void> {
+	const res = await fetch(url, buildFetchInit(opts))
+	if (!res.ok) {
+		throw new Error(
+			opts?.errorMode === 'message' ? await readErrorMessage(res) : `HTTP ${res.status}`,
+		)
+	}
+}
+
+async function reqSubstrateJson<T>(
+	url: string,
+	opts?: HttpRequestOptions & { includeDetails?: boolean; includeCurrentRevision?: boolean },
+): Promise<T> {
+	const res = await fetch(url, buildFetchInit(opts))
+	if (!res.ok) {
+		const errBody = (await res.json().catch(() => ({}))) as {
+			message?: string
+			error?: string
+			details?: unknown
+			currentRevision?: number
+		}
+		const extra =
+			opts?.includeDetails || opts?.includeCurrentRevision
+				? {
+						...(opts.includeDetails ? { details: errBody.details } : {}),
+						...(opts.includeCurrentRevision && typeof errBody.currentRevision === 'number'
+							? { currentRevision: errBody.currentRevision }
+							: {}),
+					}
+				: undefined
+		throw new SubstrateHttpError(
+			res.status,
+			errBody.error || `HTTP_${res.status}`,
+			errBody.message || errBody.error || `HTTP ${res.status}`,
+			extra,
+		)
+	}
+	return (await res.json()) as T
+}
+
+async function reqMeeting(url: string, opts?: HttpRequestOptions): Promise<MeetingDetail> {
+	const data = await reqJson<{ meeting: MeetingDetail }>(url, opts)
+	return data.meeting
+}
+
 export class HttpWsTransport implements MeetingTransportPort {
 	readonly mode = 'daemon' as const
 
@@ -143,32 +216,22 @@ export class HttpWsTransport implements MeetingTransportPort {
 		}
 	}
 
-	async fetchLiveHealth(signal?: AbortSignal): Promise<LiveHealthPayload> {
-		const res = await fetch('/api/live', signal ? { signal } : undefined)
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		return (await res.json()) as LiveHealthPayload
+	fetchLiveHealth(signal?: AbortSignal): Promise<LiveHealthPayload> {
+		return reqJson<LiveHealthPayload>('/api/live', { signal })
 	}
 
 	async listMeetings(query?: string, signal?: AbortSignal): Promise<MeetingSummary[]> {
 		const clean = query?.trim() ?? ''
 		const qs = clean ? `?q=${encodeURIComponent(clean)}` : ''
-		const res = await fetch(`/api/meetings${qs}`, signal ? { signal } : undefined)
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { meetings: MeetingSummary[] }
-		return data.meetings
+		return (await reqJson<{ meetings: MeetingSummary[] }>(`/api/meetings${qs}`, { signal }))
+			.meetings
 	}
 
-	async getMeetingDetail(id: string, signal?: AbortSignal): Promise<MeetingDetail> {
-		const res = await fetch(
-			`/api/meetings/${encodeURIComponent(id)}`,
-			signal ? { signal } : undefined,
-		)
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { meeting: MeetingDetail }
-		return data.meeting
+	getMeetingDetail(id: string, signal?: AbortSignal): Promise<MeetingDetail> {
+		return reqMeeting(`/api/meetings/${encodeURIComponent(id)}`, { signal })
 	}
 
-	async createMeeting(input: {
+	createMeeting(input: {
 		title?: string
 		scene: MeetingScene
 		mode: RecordingMode
@@ -183,162 +246,120 @@ export class HttpWsTransport implements MeetingTransportPort {
 		attendees?: MeetingAttendee[]
 		translation?: { enabled?: boolean }
 	}): Promise<MeetingDetail> {
-		const res = await fetch('/api/meetings', {
+		return reqMeeting('/api/meetings', { method: 'POST', body: input, errorMode: 'message' })
+	}
+
+	startMeeting(id: string): Promise<MeetingDetail> {
+		return reqMeeting(`/api/meetings/${encodeURIComponent(id)}/start`, {
 			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(input),
+			errorMode: 'message',
 		})
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		const data = (await res.json()) as { meeting: MeetingDetail }
-		return data.meeting
 	}
 
-	async startMeeting(id: string): Promise<MeetingDetail> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}/start`, { method: 'POST' })
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		const data = (await res.json()) as { meeting: MeetingDetail }
-		return data.meeting
+	pauseMeeting(id: string): Promise<MeetingDetail> {
+		return reqMeeting(`/api/meetings/${encodeURIComponent(id)}/pause`, { method: 'POST' })
 	}
 
-	async pauseMeeting(id: string): Promise<MeetingDetail> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}/pause`, { method: 'POST' })
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { meeting: MeetingDetail }
-		return data.meeting
-	}
-
-	async resumeMeeting(id: string): Promise<MeetingDetail> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}/resume`, { method: 'POST' })
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		const data = (await res.json()) as { meeting: MeetingDetail }
-		return data.meeting
-	}
-
-	async endMeeting(id: string): Promise<MeetingDetail> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}/end?async=1`, {
+	resumeMeeting(id: string): Promise<MeetingDetail> {
+		return reqMeeting(`/api/meetings/${encodeURIComponent(id)}/resume`, {
 			method: 'POST',
+			errorMode: 'message',
 		})
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		const data = (await res.json()) as { meeting: MeetingDetail }
-		return data.meeting
 	}
 
-	async discardMeeting(id: string): Promise<void> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}/discard`, { method: 'POST' })
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+	endMeeting(id: string): Promise<MeetingDetail> {
+		return reqMeeting(`/api/meetings/${encodeURIComponent(id)}/end?async=1`, {
+			method: 'POST',
+			errorMode: 'message',
+		})
 	}
 
-	async deleteMeeting(id: string): Promise<void> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}`, { method: 'DELETE' })
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+	discardMeeting(id: string): Promise<void> {
+		return reqVoid(`/api/meetings/${encodeURIComponent(id)}/discard`, { method: 'POST' })
 	}
 
-	async patchMeeting(id: string, patch: Record<string, unknown>): Promise<MeetingDetail> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}`, {
+	deleteMeeting(id: string): Promise<void> {
+		return reqVoid(`/api/meetings/${encodeURIComponent(id)}`, { method: 'DELETE' })
+	}
+
+	patchMeeting(id: string, patch: Record<string, unknown>): Promise<MeetingDetail> {
+		return reqMeeting(`/api/meetings/${encodeURIComponent(id)}`, {
 			method: 'PATCH',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(patch),
+			body: patch,
+			errorMode: 'message',
 		})
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		const data = (await res.json()) as { meeting: MeetingDetail }
-		return data.meeting
 	}
 
-	async keepAliveMeeting(id: string): Promise<void> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}/keep-alive`, {
-			method: 'POST',
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+	keepAliveMeeting(id: string): Promise<void> {
+		return reqVoid(`/api/meetings/${encodeURIComponent(id)}/keep-alive`, { method: 'POST' })
 	}
 
-	async updateMeetingMode(id: string, mode: RecordingMode): Promise<MeetingDetail> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}/mode`, {
+	updateMeetingMode(id: string, mode: RecordingMode): Promise<MeetingDetail> {
+		return reqMeeting(`/api/meetings/${encodeURIComponent(id)}/mode`, {
 			method: 'PUT',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ mode }),
+			body: { mode },
 		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { meeting: MeetingDetail }
-		return data.meeting
 	}
 
-	async updateMeetingTranslation(
+	updateMeetingTranslation(
 		id: string,
 		patch: Partial<TranslationSettings>,
 	): Promise<MeetingDetail> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}/translation`, {
+		return reqMeeting(`/api/meetings/${encodeURIComponent(id)}/translation`, {
 			method: 'PUT',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(patch),
+			body: patch,
 		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { meeting: MeetingDetail }
-		return data.meeting
 	}
 
 	async updateMeetingLiveTranslate(
 		id: string,
 		patch: UpdateMeetingLiveTranslateInput,
 	): Promise<MeetingLiveTranslateState> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}/live-translate`, {
-			method: 'PUT',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(patch),
-		})
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		const data = (await res.json()) as { state: MeetingLiveTranslateState }
-		return data.state
+		return (
+			await reqJson<{ state: MeetingLiveTranslateState }>(
+				`/api/meetings/${encodeURIComponent(id)}/live-translate`,
+				{ method: 'PUT', body: patch, errorMode: 'message' },
+			)
+		).state
 	}
 
 	async flushMeetingLiveTranslate(id: string): Promise<MeetingLiveTranslateState> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}/live-translate/flush`, {
-			method: 'POST',
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { state: MeetingLiveTranslateState }
-		return data.state
+		return (
+			await reqJson<{ state: MeetingLiveTranslateState }>(
+				`/api/meetings/${encodeURIComponent(id)}/live-translate/flush`,
+				{ method: 'POST' },
+			)
+		).state
 	}
 
-	async overrideLiveSpeaker(
-		id: string,
-		input: SpeakerOverrideInput,
-	): Promise<SpeakerOverrideResult> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(id)}/speaker-override`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(input),
-		})
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		return (await res.json()) as SpeakerOverrideResult
+	overrideLiveSpeaker(id: string, input: SpeakerOverrideInput): Promise<SpeakerOverrideResult> {
+		return reqJson<SpeakerOverrideResult>(
+			`/api/meetings/${encodeURIComponent(id)}/speaker-override`,
+			{ method: 'POST', body: input, errorMode: 'message' },
+		)
 	}
 
-	async linkPersonToMeeting(meetingId: string, personId: string): Promise<MeetingDetail> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/attendees/link`, {
+	linkPersonToMeeting(meetingId: string, personId: string): Promise<MeetingDetail> {
+		return reqMeeting(`/api/meetings/${encodeURIComponent(meetingId)}/attendees/link`, {
 			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ personId }),
+			body: { personId },
+			errorMode: 'message',
 		})
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		const data = (await res.json()) as { meeting: MeetingDetail }
-		return data.meeting
 	}
 
-	async regenerateNotes(meetingId: string, focus?: string): Promise<MeetingDetail> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/regenerate-notes`, {
+	regenerateNotes(meetingId: string, focus?: string): Promise<MeetingDetail> {
+		return reqMeeting(`/api/meetings/${encodeURIComponent(meetingId)}/regenerate-notes`, {
 			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(focus ? { focus } : {}),
+			body: focus ? { focus } : {},
 		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { meeting: MeetingDetail }
-		return data.meeting
 	}
 
 	async fetchMeetingContextMarkdown(meetingId: string): Promise<string> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/markdown/context.md`)
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { content: string }
-		return data.content
+		return (
+			await reqJson<{ content: string }>(
+				`/api/meetings/${encodeURIComponent(meetingId)}/markdown/context.md`,
+			)
+		).content
 	}
 
 	async listMeetingDocuments(
@@ -346,22 +367,22 @@ export class HttpWsTransport implements MeetingTransportPort {
 		kind?: MeetingDocKind,
 	): Promise<MeetingDocSummary[]> {
 		const qs = kind ? `?kind=${encodeURIComponent(kind)}` : ''
-		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/documents${qs}`)
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { docs: MeetingDocSummary[] }
-		return data.docs
+		return (
+			await reqJson<{ docs: MeetingDocSummary[] }>(
+				`/api/meetings/${encodeURIComponent(meetingId)}/documents${qs}`,
+			)
+		).docs
 	}
 
 	async getMeetingDocument(meetingId: string, slug: string): Promise<MeetingDocRecord> {
-		const res = await fetch(
-			`/api/meetings/${encodeURIComponent(meetingId)}/documents/${encodeURIComponent(slug)}`,
-		)
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { doc: MeetingDocRecord }
-		return data.doc
+		return (
+			await reqJson<{ doc: MeetingDocRecord }>(
+				`/api/meetings/${encodeURIComponent(meetingId)}/documents/${encodeURIComponent(slug)}`,
+			)
+		).doc
 	}
 
-	async putMeetingDocument(
+	putMeetingDocument(
 		meetingId: string,
 		slug: string,
 		payload: {
@@ -374,71 +395,37 @@ export class HttpWsTransport implements MeetingTransportPort {
 			ifMatchRevision?: number
 		},
 	): Promise<{ created: boolean; changed: boolean; doc: MeetingDocRecord }> {
-		const res = await fetch(
+		return reqJson(
 			`/api/meetings/${encodeURIComponent(meetingId)}/documents/${encodeURIComponent(slug)}`,
-			{
-				method: 'PUT',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(payload),
-			},
+			{ method: 'PUT', body: payload, errorMode: 'message' },
 		)
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		return (await res.json()) as { created: boolean; changed: boolean; doc: MeetingDocRecord }
 	}
 
-	async deleteMeetingDocument(
-		meetingId: string,
-		slug: string,
-		ifMatchRevision: number,
-	): Promise<void> {
-		const res = await fetch(
+	deleteMeetingDocument(meetingId: string, slug: string, ifMatchRevision: number): Promise<void> {
+		return reqVoid(
 			`/api/meetings/${encodeURIComponent(meetingId)}/documents/${encodeURIComponent(slug)}?ifMatchRevision=${ifMatchRevision}`,
-			{ method: 'DELETE' },
+			{ method: 'DELETE', errorMode: 'message' },
 		)
-		if (!res.ok) throw new Error(await readErrorMessage(res))
 	}
 
-	async inspectMeetingAudio(meetingId: string): Promise<MeetingAudioInfo> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/audio`)
-		if (!res.ok) {
-			const errBody = (await res.json().catch(() => ({}))) as { message?: string; error?: string }
-			throw new SubstrateHttpError(
-				res.status,
-				errBody.error || `HTTP_${res.status}`,
-				errBody.message || errBody.error || `HTTP ${res.status}`,
-			)
-		}
-		return (await res.json()) as MeetingAudioInfo
+	inspectMeetingAudio(meetingId: string): Promise<MeetingAudioInfo> {
+		return reqSubstrateJson<MeetingAudioInfo>(
+			`/api/meetings/${encodeURIComponent(meetingId)}/audio`,
+		)
 	}
 
-	async computeMeetingTranscribe(
+	computeMeetingTranscribe(
 		meetingId: string,
 		input: { track: AudioTrack; engine: ComputeTranscribeEngine },
 		signal?: AbortSignal,
 	): Promise<ComputeTranscribeResult> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/compute/transcribe`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(input),
-			...(signal ? { signal } : {}),
-		})
-		if (!res.ok) {
-			const errBody = (await res.json().catch(() => ({}))) as {
-				message?: string
-				error?: string
-				details?: unknown
-			}
-			throw new SubstrateHttpError(
-				res.status,
-				errBody.error || `HTTP_${res.status}`,
-				errBody.message || errBody.error || `HTTP ${res.status}`,
-				{ details: errBody.details },
-			)
-		}
-		return (await res.json()) as ComputeTranscribeResult
+		return reqSubstrateJson<ComputeTranscribeResult>(
+			`/api/meetings/${encodeURIComponent(meetingId)}/compute/transcribe`,
+			{ method: 'POST', body: input, signal, includeDetails: true },
+		)
 	}
 
-	async computeFuseTranscript(
+	computeFuseTranscript(
 		meetingId: string,
 		input: {
 			track: AudioTrack
@@ -448,35 +435,19 @@ export class HttpWsTransport implements MeetingTransportPort {
 		},
 		signal?: AbortSignal,
 	): Promise<{ turns: TranscriptTurn[]; fallbackUsed: boolean }> {
-		const res = await fetch(
+		return reqSubstrateJson(
 			`/api/meetings/${encodeURIComponent(meetingId)}/compute/fuse-transcript`,
-			{
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(input),
-				...(signal ? { signal } : {}),
-			},
+			{ method: 'POST', body: input, signal },
 		)
-		if (!res.ok) {
-			const errBody = (await res.json().catch(() => ({}))) as { message?: string; error?: string }
-			throw new SubstrateHttpError(
-				res.status,
-				errBody.error || `HTTP_${res.status}`,
-				errBody.message || errBody.error || `HTTP ${res.status}`,
-			)
-		}
-		return (await res.json()) as { turns: TranscriptTurn[]; fallbackUsed: boolean }
 	}
 
-	async getMeetingTranscriptRevision(
+	getMeetingTranscriptRevision(
 		meetingId: string,
 	): Promise<{ revision: number; turns: TranscriptTurn[] }> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/transcript?limit=5000`)
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		return (await res.json()) as { revision: number; turns: TranscriptTurn[] }
+		return reqJson(`/api/meetings/${encodeURIComponent(meetingId)}/transcript?limit=5000`)
 	}
 
-	async putMeetingTranscript(
+	putMeetingTranscript(
 		meetingId: string,
 		payload: {
 			ifMatchRevision: number
@@ -484,32 +455,14 @@ export class HttpWsTransport implements MeetingTransportPort {
 			turns: TranscriptTurn[]
 		},
 	): Promise<{ revision: number; turns: TranscriptTurn[] }> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/transcript`, {
+		return reqSubstrateJson(`/api/meetings/${encodeURIComponent(meetingId)}/transcript`, {
 			method: 'PUT',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(payload),
+			body: payload,
+			includeCurrentRevision: true,
 		})
-		if (!res.ok) {
-			const errBody = (await res.json().catch(() => ({}))) as {
-				message?: string
-				error?: string
-				currentRevision?: number
-			}
-			throw new SubstrateHttpError(
-				res.status,
-				errBody.error || `HTTP_${res.status}`,
-				errBody.message || errBody.error || `HTTP ${res.status}`,
-				{
-					...(typeof errBody.currentRevision === 'number'
-						? { currentRevision: errBody.currentRevision }
-						: {}),
-				},
-			)
-		}
-		return (await res.json()) as { revision: number; turns: TranscriptTurn[] }
 	}
 
-	async fetchActions(options?: {
+	fetchActions(options?: {
 		status?: 'open' | 'done' | 'all'
 		seriesId?: string
 		owner?: string
@@ -521,36 +474,25 @@ export class HttpWsTransport implements MeetingTransportPort {
 		if (options?.owner?.trim()) params.set('owner', options.owner.trim())
 		if (options?.limit) params.set('limit', String(options.limit))
 		const qs = params.toString()
-		const res = await fetch(`/api/actions${qs ? `?${qs}` : ''}`)
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		return (await res.json()) as { actions: AggregatedActionItem[]; total: number }
+		return reqJson(`/api/actions${qs ? `?${qs}` : ''}`)
 	}
 
-	async setActionStatus(
+	setActionStatus(
 		meetingId: string,
 		actionId: string,
 		done: boolean,
 	): Promise<{ meeting?: MeetingDetail }> {
-		const res = await fetch(
+		return reqJson(
 			`/api/meetings/${encodeURIComponent(meetingId)}/actions/${encodeURIComponent(actionId)}`,
-			{
-				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ done }),
-			},
+			{ method: 'PATCH', body: { done }, errorMode: 'message' },
 		)
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		return (await res.json()) as { meeting?: MeetingDetail }
 	}
 
-	async toggleAction(meetingId: string, actionId: string): Promise<MeetingDetail> {
-		const res = await fetch(
+	toggleAction(meetingId: string, actionId: string): Promise<MeetingDetail> {
+		return reqMeeting(
 			`/api/meetings/${encodeURIComponent(meetingId)}/actions/${encodeURIComponent(actionId)}/toggle`,
 			{ method: 'POST' },
 		)
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { meeting: MeetingDetail }
-		return data.meeting
 	}
 
 	async submitAnnotation(input: {
@@ -560,153 +502,127 @@ export class HttpWsTransport implements MeetingTransportPort {
 		quote: string
 		note: string
 	}): Promise<UserAnnotation> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(input.meetingId)}/annotations`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				scope: input.scope,
-				targetId: input.targetId,
-				quote: input.quote,
-				note: input.note,
-			}),
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { annotation: UserAnnotation }
-		return data.annotation
+		return (
+			await reqJson<{ annotation: UserAnnotation }>(
+				`/api/meetings/${encodeURIComponent(input.meetingId)}/annotations`,
+				{
+					method: 'POST',
+					body: {
+						scope: input.scope,
+						targetId: input.targetId,
+						quote: input.quote,
+						note: input.note,
+					},
+				},
+			)
+		).annotation
 	}
 
 	async askCopilot(meetingId: string, question: string): Promise<string> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/copilot`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ question }),
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { answer: string }
-		return data.answer
+		return (
+			await reqJson<{ answer: string }>(`/api/meetings/${encodeURIComponent(meetingId)}/copilot`, {
+				method: 'POST',
+				body: { question },
+			})
+		).answer
 	}
 
-	async createTag(input: {
+	createTag(input: {
 		name: string
 		color?: TagColor
 	}): Promise<{ tag: WorkspaceTag; tags: WorkspaceTag[] }> {
-		const res = await fetch('/api/tags', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(input),
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		return (await res.json()) as { tag: WorkspaceTag; tags: WorkspaceTag[] }
+		return reqJson('/api/tags', { method: 'POST', body: input })
 	}
 
-	async updateTag(
+	updateTag(
 		tagId: string,
 		patch: { name?: string; color?: TagColor },
 	): Promise<{ tag: WorkspaceTag; tags: WorkspaceTag[] }> {
-		const res = await fetch(`/api/tags/${encodeURIComponent(tagId)}`, {
+		return reqJson(`/api/tags/${encodeURIComponent(tagId)}`, {
 			method: 'PATCH',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(patch),
+			body: patch,
+			errorMode: 'message',
 		})
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		return (await res.json()) as { tag: WorkspaceTag; tags: WorkspaceTag[] }
 	}
 
 	async reorderTags(ids: string[]): Promise<WorkspaceTag[]> {
-		const res = await fetch('/api/tags/reorder', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ ids }),
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { tags: WorkspaceTag[] }
-		return data.tags
+		return (
+			await reqJson<{ tags: WorkspaceTag[] }>('/api/tags/reorder', {
+				method: 'POST',
+				body: { ids },
+			})
+		).tags
 	}
 
 	async deleteTag(tagId: string): Promise<WorkspaceTag[]> {
-		const res = await fetch(`/api/tags/${encodeURIComponent(tagId)}`, { method: 'DELETE' })
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { tags: WorkspaceTag[] }
-		return data.tags
+		return (
+			await reqJson<{ tags: WorkspaceTag[] }>(`/api/tags/${encodeURIComponent(tagId)}`, {
+				method: 'DELETE',
+			})
+		).tags
 	}
 
-	async createSeries(input: {
+	createSeries(input: {
 		name: string
 		color?: TagColor
 		description?: string
 	}): Promise<{ seriesItem: MeetingSeries; series: MeetingSeries[] }> {
-		const res = await fetch('/api/series', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(input),
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		return (await res.json()) as { seriesItem: MeetingSeries; series: MeetingSeries[] }
+		return reqJson('/api/series', { method: 'POST', body: input })
 	}
 
-	async updateSeries(
+	updateSeries(
 		seriesId: string,
 		patch: { name?: string; color?: TagColor; description?: string },
 	): Promise<{ seriesItem: MeetingSeries; series: MeetingSeries[] }> {
-		const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}`, {
+		return reqJson(`/api/series/${encodeURIComponent(seriesId)}`, {
 			method: 'PATCH',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(patch),
+			body: patch,
+			errorMode: 'message',
 		})
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		return (await res.json()) as { seriesItem: MeetingSeries; series: MeetingSeries[] }
 	}
 
 	async deleteSeries(seriesId: string): Promise<MeetingSeries[]> {
-		const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}`, { method: 'DELETE' })
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { series: MeetingSeries[] }
-		return data.series
+		return (
+			await reqJson<{ series: MeetingSeries[] }>(`/api/series/${encodeURIComponent(seriesId)}`, {
+				method: 'DELETE',
+			})
+		).series
 	}
 
-	async upsertPerson(
+	upsertPerson(
 		input: UpsertPersonPayload,
 	): Promise<{ person: PersonProfile; people: PersonProfile[] }> {
-		const res = await fetch('/api/people', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(input),
-		})
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		return (await res.json()) as { person: PersonProfile; people: PersonProfile[] }
+		return reqJson('/api/people', { method: 'POST', body: input, errorMode: 'message' })
 	}
 
-	async updatePerson(
+	updatePerson(
 		personId: string,
 		patch: UpdatePersonPayload,
 	): Promise<{ person: PersonProfile; people: PersonProfile[] }> {
-		const res = await fetch(`/api/people/${encodeURIComponent(personId)}`, {
+		return reqJson(`/api/people/${encodeURIComponent(personId)}`, {
 			method: 'PATCH',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(patch),
+			body: patch,
+			errorMode: 'message',
 		})
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		return (await res.json()) as { person: PersonProfile; people: PersonProfile[] }
 	}
 
 	async deletePerson(personId: string): Promise<PersonProfile[]> {
-		const res = await fetch(`/api/people/${encodeURIComponent(personId)}`, { method: 'DELETE' })
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { people: PersonProfile[] }
-		return data.people
+		return (
+			await reqJson<{ people: PersonProfile[] }>(`/api/people/${encodeURIComponent(personId)}`, {
+				method: 'DELETE',
+			})
+		).people
 	}
 
-	async mergePeople(
+	mergePeople(
 		sourceId: string,
 		targetId: string,
 	): Promise<{ person: PersonProfile; people: PersonProfile[] }> {
-		const res = await fetch(`/api/people/${encodeURIComponent(sourceId)}/merge`, {
+		return reqJson(`/api/people/${encodeURIComponent(sourceId)}/merge`, {
 			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ targetId }),
+			body: { targetId },
+			errorMode: 'message',
 		})
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		return (await res.json()) as { person: PersonProfile; people: PersonProfile[] }
 	}
 
 	async runPlugin(input: {
@@ -717,20 +633,22 @@ export class HttpWsTransport implements MeetingTransportPort {
 		inputs?: Record<string, unknown>
 		async?: boolean
 	}): Promise<PluginRunRecord> {
-		const res = await fetch(`/api/plugins/${encodeURIComponent(input.pluginId)}/run`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				commandId: input.commandId,
-				scope: input.scope,
-				meetingIds: input.meetingIds,
-				...(input.inputs ? { inputs: input.inputs } : {}),
-				...(input.async !== undefined ? { async: input.async } : {}),
-			}),
-		})
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		const data = (await res.json()) as { run: PluginRunRecord }
-		return data.run
+		return (
+			await reqJson<{ run: PluginRunRecord }>(
+				`/api/plugins/${encodeURIComponent(input.pluginId)}/run`,
+				{
+					method: 'POST',
+					body: {
+						commandId: input.commandId,
+						scope: input.scope,
+						meetingIds: input.meetingIds,
+						...(input.inputs ? { inputs: input.inputs } : {}),
+						...(input.async !== undefined ? { async: input.async } : {}),
+					},
+					errorMode: 'message',
+				},
+			)
+		).run
 	}
 
 	async getPluginRun(runId: string): Promise<PluginRunRecord | null> {
@@ -741,12 +659,14 @@ export class HttpWsTransport implements MeetingTransportPort {
 	}
 
 	async cancelPluginRun(runId: string): Promise<PluginRunRecord | null> {
-		const res = await fetch(`/api/plugins/runs/${encodeURIComponent(runId)}/cancel`, {
-			method: 'POST',
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { run?: PluginRunRecord | null }
-		return data.run ?? null
+		return (
+			(
+				await reqJson<{ run?: PluginRunRecord | null }>(
+					`/api/plugins/runs/${encodeURIComponent(runId)}/cancel`,
+					{ method: 'POST' },
+				)
+			).run ?? null
+		)
 	}
 
 	async fetchWhiteboardArtifact(
@@ -754,12 +674,10 @@ export class HttpWsTransport implements MeetingTransportPort {
 		runId: string,
 		signal?: AbortSignal,
 	): Promise<WhiteboardArtifact> {
-		const res = await fetch(
+		const json = await reqJson<unknown>(
 			`/api/meetings/${encodeURIComponent(meetingId)}/whiteboard/${encodeURIComponent(runId)}`,
-			signal ? { signal } : undefined,
+			{ signal, errorMode: 'message' },
 		)
-		if (!res.ok) throw new Error(await readErrorMessage(res))
-		const json = (await res.json()) as unknown
 		const parsed = WhiteboardArtifactSchema.safeParse(json)
 		if (!parsed.success) {
 			throw new Error('WHITEBOARD_SCHEMA_MISMATCH')
@@ -767,14 +685,8 @@ export class HttpWsTransport implements MeetingTransportPort {
 		return parsed.data
 	}
 
-	async revealArtifact(relPath: string): Promise<{ ok: boolean; fullPath: string }> {
-		const res = await fetch('/api/artifacts/reveal', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ path: relPath }),
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		return (await res.json()) as { ok: boolean; fullPath: string }
+	revealArtifact(relPath: string): Promise<{ ok: boolean; fullPath: string }> {
+		return reqJson('/api/artifacts/reveal', { method: 'POST', body: { path: relPath } })
 	}
 
 	async saveSettings(patch: SaveSettingsPatch): Promise<{
@@ -783,17 +695,11 @@ export class HttpWsTransport implements MeetingTransportPort {
 		cloudSync?: CloudSyncStatus
 		plugins?: Array<PluginManifest & { enabled: boolean }>
 	}> {
-		const res = await fetch('/api/settings', {
-			method: 'PUT',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(patch),
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as {
+		const data = await reqJson<{
 			settings: PublicAppSettings
 			audioIntel?: AudioIntelHealth
 			cloudSync?: CloudSyncStatus
-		}
+		}>('/api/settings', { method: 'PUT', body: patch })
 		const pluginsRes = await fetch('/api/plugins')
 		const pluginsData = pluginsRes.ok
 			? ((await pluginsRes.json()) as {
@@ -829,20 +735,12 @@ export class HttpWsTransport implements MeetingTransportPort {
 	}
 
 	async saveGlossary(terms: string[]): Promise<string[]> {
-		const res = await fetch('/api/glossary', {
-			method: 'PUT',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ terms }),
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { terms: string[] }
-		return data.terms
+		return (await reqJson<{ terms: string[] }>('/api/glossary', { method: 'PUT', body: { terms } }))
+			.terms
 	}
 
-	async rebuildIndex(): Promise<{ rebuiltMeetings: number }> {
-		const res = await fetch('/api/workspace/rebuild', { method: 'POST' })
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		return (await res.json()) as { rebuiltMeetings: number }
+	rebuildIndex(): Promise<{ rebuiltMeetings: number }> {
+		return reqJson('/api/workspace/rebuild', { method: 'POST' })
 	}
 
 	async searchVault(
@@ -853,20 +751,16 @@ export class HttpWsTransport implements MeetingTransportPort {
 		const clean = query.trim()
 		if (!clean) return []
 		const qs = `?q=${encodeURIComponent(clean)}&scope=${encodeURIComponent(scope)}&limit=20`
-		const res = await fetch(`/api/search${qs}`, signal ? { signal } : undefined)
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { hits: VaultSearchHit[] }
-		return data.hits
+		return (await reqJson<{ hits: VaultSearchHit[] }>(`/api/search${qs}`, { signal })).hits
 	}
 
 	async getVaultAiThread(threadId: string, signal?: AbortSignal): Promise<VaultAiThreadDetail> {
-		const res = await fetch(
-			`/api/vault-ai/threads/${encodeURIComponent(threadId)}`,
-			signal ? { signal } : undefined,
-		)
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { thread: VaultAiThreadDetail }
-		return data.thread
+		return (
+			await reqJson<{ thread: VaultAiThreadDetail }>(
+				`/api/vault-ai/threads/${encodeURIComponent(threadId)}`,
+				{ signal },
+			)
+		).thread
 	}
 
 	async createVaultAiThread(input?: {
@@ -876,14 +770,12 @@ export class HttpWsTransport implements MeetingTransportPort {
 		reasoningEffort?: ReasoningEffort
 		scope?: Partial<VaultAiScope>
 	}): Promise<VaultAiThreadDetail> {
-		const res = await fetch('/api/vault-ai/threads', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(input ?? {}),
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { thread: VaultAiThreadDetail }
-		return data.thread
+		return (
+			await reqJson<{ thread: VaultAiThreadDetail }>('/api/vault-ai/threads', {
+				method: 'POST',
+				body: input ?? {},
+			})
+		).thread
 	}
 
 	async updateVaultAiThread(
@@ -896,24 +788,19 @@ export class HttpWsTransport implements MeetingTransportPort {
 			scope?: Partial<VaultAiScope>
 		},
 	): Promise<VaultAiThreadDetail> {
-		const res = await fetch(`/api/vault-ai/threads/${encodeURIComponent(threadId)}`, {
-			method: 'PATCH',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(patch),
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { thread: VaultAiThreadDetail }
-		return data.thread
+		return (
+			await reqJson<{ thread: VaultAiThreadDetail }>(
+				`/api/vault-ai/threads/${encodeURIComponent(threadId)}`,
+				{ method: 'PATCH', body: patch },
+			)
+		).thread
 	}
 
-	async deleteVaultAiThread(threadId: string): Promise<void> {
-		const res = await fetch(`/api/vault-ai/threads/${encodeURIComponent(threadId)}`, {
-			method: 'DELETE',
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
+	deleteVaultAiThread(threadId: string): Promise<void> {
+		return reqVoid(`/api/vault-ai/threads/${encodeURIComponent(threadId)}`, { method: 'DELETE' })
 	}
 
-	async sendVaultAiMessage(input: {
+	sendVaultAiMessage(input: {
 		threadId?: string | null
 		question: string
 		mode?: VaultAiMode
@@ -925,25 +812,18 @@ export class HttpWsTransport implements MeetingTransportPort {
 		assistantMessage: VaultAiMessage
 	}> {
 		const targetId = input.threadId || 'new'
-		const res = await fetch(`/api/vault-ai/threads/${encodeURIComponent(targetId)}/messages`, {
+		return reqJson(`/api/vault-ai/threads/${encodeURIComponent(targetId)}/messages`, {
 			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
+			body: {
 				question: input.question,
 				...(input.mode ? { mode: input.mode } : {}),
 				...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
 				...(input.scope ? { scope: input.scope } : {}),
-			}),
+			},
 		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		return (await res.json()) as {
-			thread: VaultAiThreadDetail
-			userMessage: VaultAiMessage
-			assistantMessage: VaultAiMessage
-		}
 	}
 
-	async regenerateVaultAiMessage(
+	regenerateVaultAiMessage(
 		threadId: string,
 		options?: {
 			messageId?: string
@@ -955,16 +835,10 @@ export class HttpWsTransport implements MeetingTransportPort {
 		thread: VaultAiThreadDetail
 		assistantMessage: VaultAiMessage
 	}> {
-		const res = await fetch(`/api/vault-ai/threads/${encodeURIComponent(threadId)}/regenerate`, {
+		return reqJson(`/api/vault-ai/threads/${encodeURIComponent(threadId)}/regenerate`, {
 			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(options ?? {}),
+			body: options ?? {},
 		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		return (await res.json()) as {
-			thread: VaultAiThreadDetail
-			assistantMessage: VaultAiMessage
-		}
 	}
 
 	startCloudSyncLogin(endpoint?: string, returnTo = '/?view=sync&sync=connected'): void {
@@ -979,52 +853,32 @@ export class HttpWsTransport implements MeetingTransportPort {
 		window.location.assign(`/api/sync/auth/start?${params.toString()}`)
 	}
 
-	async fetchCloudSyncOverview(): Promise<CloudSyncOverviewPayload> {
-		const res = await fetch('/api/sync/overview')
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		return (await res.json()) as CloudSyncOverviewPayload
+	fetchCloudSyncOverview(): Promise<CloudSyncOverviewPayload> {
+		return reqJson('/api/sync/overview')
 	}
 
 	async triggerCloudSyncNow(): Promise<CloudSyncStatus> {
-		const res = await fetch('/api/sync/now', { method: 'POST' })
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { status: CloudSyncStatus }
-		return data.status
+		return (await reqJson<{ status: CloudSyncStatus }>('/api/sync/now', { method: 'POST' })).status
 	}
 
-	async logoutCloudSync(
+	logoutCloudSync(
 		revokeRemote = true,
 	): Promise<{ status: CloudSyncStatus; settings: PublicAppSettings }> {
-		const res = await fetch('/api/sync/logout', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ revokeRemote }),
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		return (await res.json()) as { status: CloudSyncStatus; settings: PublicAppSettings }
+		return reqJson('/api/sync/logout', { method: 'POST', body: { revokeRemote } })
 	}
 
 	async listCloudSyncDevices(): Promise<CloudSyncDevice[]> {
-		const res = await fetch('/api/sync/devices')
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { devices: CloudSyncDevice[] }
-		return data.devices
+		return (await reqJson<{ devices: CloudSyncDevice[] }>('/api/sync/devices')).devices
 	}
 
-	async revokeCloudSyncDevice(deviceId: string): Promise<{
+	revokeCloudSyncDevice(deviceId: string): Promise<{
 		status: CloudSyncStatus
 		settings: PublicAppSettings
 		devices: CloudSyncDevice[]
 	}> {
-		const res = await fetch(`/api/sync/devices/${encodeURIComponent(deviceId)}/revoke`, {
+		return reqJson(`/api/sync/devices/${encodeURIComponent(deviceId)}/revoke`, {
 			method: 'POST',
 		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		return (await res.json()) as {
-			status: CloudSyncStatus
-			settings: PublicAppSettings
-			devices: CloudSyncDevice[]
-		}
 	}
 
 	async fetchWorkspaceStats(
@@ -1033,17 +887,15 @@ export class HttpWsTransport implements MeetingTransportPort {
 	): Promise<WorkspaceUsageStats> {
 		const params = new URLSearchParams({ range })
 		if (scene) params.set('scene', scene)
-		const res = await fetch(`/api/stats?${params.toString()}`)
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { stats: WorkspaceUsageStats }
-		return data.stats
+		return (await reqJson<{ stats: WorkspaceUsageStats }>(`/api/stats?${params.toString()}`)).stats
 	}
 
 	async fetchMeetingUsage(meetingId: string): Promise<MeetingUsageSummary> {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/usage`)
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { usage: MeetingUsageSummary }
-		return data.usage
+		return (
+			await reqJson<{ usage: MeetingUsageSummary }>(
+				`/api/meetings/${encodeURIComponent(meetingId)}/usage`,
+			)
+		).usage
 	}
 
 	subscribeLiveEvents(handlers: LiveEventStreamHandlers): () => void {

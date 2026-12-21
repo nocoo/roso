@@ -1340,7 +1340,7 @@ export interface StatsMeetingRow {
 	createdAt: string
 }
 
-export interface WorkspaceUsageOverview {
+export interface WorkspaceUsageOverview extends UsageTotals {
 	meetingsCount: number
 	liveCount: number
 	completedCount: number
@@ -1352,23 +1352,6 @@ export interface WorkspaceUsageOverview {
 	totalArtifacts: number
 	totalAudioBytes: number
 	totalArtifactBytes: number
-	requests: number
-	errors: number
-	toolCalls: number
-	inputTokens: number
-	outputTokens: number
-	cachedTokens: number
-	totalTokens: number
-	hasEstimatedTokens: boolean
-	inputChars: number
-	outputChars: number
-	audioMs: number
-	outputAudioMs: number
-	inputBytes: number
-	outputBytes: number
-	totalLatencyMs: number
-	avgLatencyMs: number
-	p95LatencyMs: number
 }
 
 export interface WorkspaceUsageStats {

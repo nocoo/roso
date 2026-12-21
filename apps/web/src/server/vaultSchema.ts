@@ -458,18 +458,27 @@ export function ensureV8OpenPlatformColumnsAndIndexes(db: DatabaseSync): void {
 	}
 }
 
-function migrateToV8OpenPlatform(db: DatabaseSync, setVersion: boolean): void {
+function runSchemaMigrationTx(
+	db: DatabaseSync,
+	ensure: (targetDb: DatabaseSync) => void,
+	setVersion: boolean,
+	version: number,
+): void {
 	db.exec('BEGIN IMMEDIATE')
 	try {
-		ensureV8OpenPlatformColumnsAndIndexes(db)
+		ensure(db)
 		if (setVersion) {
-			db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
+			db.exec(`PRAGMA user_version = ${version}`)
 		}
 		db.exec('COMMIT')
 	} catch (err) {
 		db.exec('ROLLBACK')
 		throw err
 	}
+}
+
+function migrateToV8OpenPlatform(db: DatabaseSync, setVersion: boolean): void {
+	runSchemaMigrationTx(db, ensureV8OpenPlatformColumnsAndIndexes, setVersion, VAULT_SCHEMA_VERSION)
 }
 
 export function ensureV9SeriesAndCalendarColumns(db: DatabaseSync): void {
@@ -549,17 +558,7 @@ export function ensureV9SeriesAndCalendarColumns(db: DatabaseSync): void {
 }
 
 function migrateToV9SeriesAndCalendar(db: DatabaseSync, setVersion: boolean): void {
-	db.exec('BEGIN IMMEDIATE')
-	try {
-		ensureV9SeriesAndCalendarColumns(db)
-		if (setVersion) {
-			db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
-		}
-		db.exec('COMMIT')
-	} catch (err) {
-		db.exec('ROLLBACK')
-		throw err
-	}
+	runSchemaMigrationTx(db, ensureV9SeriesAndCalendarColumns, setVersion, VAULT_SCHEMA_VERSION)
 }
 
 export function ensureV10PeopleDirectory(db: DatabaseSync): void {
@@ -706,17 +705,7 @@ export function ensureV10PeopleDirectory(db: DatabaseSync): void {
 }
 
 function migrateToV10PeopleDirectory(db: DatabaseSync, setVersion: boolean): void {
-	db.exec('BEGIN IMMEDIATE')
-	try {
-		ensureV10PeopleDirectory(db)
-		if (setVersion) {
-			db.exec('PRAGMA user_version = 10')
-		}
-		db.exec('COMMIT')
-	} catch (err) {
-		db.exec('ROLLBACK')
-		throw err
-	}
+	runSchemaMigrationTx(db, ensureV10PeopleDirectory, setVersion, 10)
 }
 
 function isNotesPopulated(notes: Partial<PostMeetingNotes> | undefined): boolean {

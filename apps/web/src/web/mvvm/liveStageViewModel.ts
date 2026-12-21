@@ -84,13 +84,12 @@ function normalizeStageSpeakerKey(speaker: string): string {
 	return speaker.replace(/\s*\([^)]*\)\s*$/, '').trim() || speaker.trim()
 }
 
-export function resolveStageSpeakerTone(
+export function resolveSpeakerToneByKey(
 	track: AudioTrack,
-	speaker: string,
+	key: string,
 	orderMap?: ReadonlyMap<string, number>,
 ): string {
 	if (track === 'mic') return 'me'
-	const key = normalizeStageSpeakerKey(speaker)
 	if (orderMap?.has(key)) {
 		const idx = orderMap.get(key) ?? 0
 		return `remote-${(idx % CANDY_SPEAKER_COUNT) + 1}`
@@ -103,6 +102,14 @@ export function resolveStageSpeakerTone(
 		}
 	}
 	return 'remote-1'
+}
+
+export function resolveStageSpeakerTone(
+	track: AudioTrack,
+	speaker: string,
+	orderMap?: ReadonlyMap<string, number>,
+): string {
+	return resolveSpeakerToneByKey(track, normalizeStageSpeakerKey(speaker), orderMap)
 }
 
 function chipEqual(a: LiveStageModelChip | undefined, b: LiveStageModelChip | undefined): boolean {

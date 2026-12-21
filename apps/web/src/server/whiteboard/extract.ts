@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto'
 import type {
-	MeetingDetail,
 	PostMeetingNotes,
 	ReasoningEffort,
 	TranscriptTurn,
@@ -1225,21 +1224,4 @@ export async function generateMeetingWhiteboardArtifact(args: {
 	}
 
 	return { artifact, previewSvg }
-}
-
-export function buildMeetingDetailSnapshotInput(
-	detail: MeetingDetail,
-): WhiteboardExtractorSnapshot {
-	return {
-		meetingId: detail.id,
-		title: detail.title,
-		scene: detail.scene,
-		createdAt: detail.createdAt,
-		attendees: detail.attendees,
-		turns: detail.turns,
-		notes: detail.notes,
-		workspace: detail.workspace,
-		annotations: detail.annotations,
-		notesStale: detail.rosoProgress?.notesStale,
-	}
 }

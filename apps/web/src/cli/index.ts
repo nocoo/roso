@@ -59,6 +59,70 @@ function parseCsvFlag(raw: string | undefined): string[] | undefined {
 		.filter(Boolean)
 }
 
+function parseMeetingWriteFlags(
+	argv: readonly string[],
+	allowNullReset: boolean,
+): { ok: true; payload: Record<string, unknown> } | { ok: false; stdout: string } {
+	const parseOptionalJsonFlag = (flag: string) => {
+		const raw = readFlag(argv, flag)
+		if (!raw) return { ok: true as const, value: undefined }
+		try {
+			return { ok: true as const, value: JSON.parse(raw) as unknown }
+		} catch {
+			return { ok: false as const, stdout: `Invalid JSON in ${flag}` }
+		}
+	}
+	const attendees = parseOptionalJsonFlag('--attendees-json')
+	if (!attendees.ok) return attendees
+	const metadata = parseOptionalJsonFlag('--metadata-json')
+	if (!metadata.ok) return metadata
+
+	const agendaFile = readFlag(argv, '--agenda-file')
+	const agenda = agendaFile ? readFileSync(agendaFile, 'utf8') : readFlag(argv, '--agenda')
+	const tagNames = parseCsvFlag(readFlag(argv, '--tags'))
+	const ifMatchRevision = parseOptionalInt(readFlag(argv, '--if-rev'), '--if-rev')
+	const title = readFlag(argv, '--title')
+	const scene = readFlag(argv, '--scene')
+	const status = readFlag(argv, '--status')
+	const mode = readFlag(argv, '--mode')
+	const rawStart = readFlag(argv, '--start')
+	const rawEnd = readFlag(argv, '--end')
+	const attendance = readFlag(argv, '--attendance')
+	const seriesName = readFlag(argv, '--series')
+	const rawSeriesId = readFlag(argv, '--series-id')
+	const description = readFlag(argv, '--description')
+
+	const nullable = (val: string | undefined) => (allowNullReset && val === 'null' ? null : val)
+	return {
+		ok: true,
+		payload: {
+			...(title ? { title } : {}),
+			...(scene ? { scene } : {}),
+			...(status ? { status } : {}),
+			...(mode ? { mode } : {}),
+			...(allowNullReset
+				? {
+						...(rawStart !== undefined ? { scheduledStartAt: nullable(rawStart) } : {}),
+						...(rawEnd !== undefined ? { scheduledEndAt: nullable(rawEnd) } : {}),
+						...(rawSeriesId !== undefined ? { seriesId: nullable(rawSeriesId) } : {}),
+					}
+				: {
+						...(rawStart ? { scheduledStartAt: rawStart } : {}),
+						...(rawEnd ? { scheduledEndAt: rawEnd } : {}),
+						...(rawSeriesId ? { seriesId: rawSeriesId } : {}),
+					}),
+			...(attendance ? { attendance } : {}),
+			...(seriesName ? { seriesName } : {}),
+			...(tagNames ? { tagNames } : {}),
+			...(attendees.value !== undefined ? { attendees: attendees.value } : {}),
+			...(agenda !== undefined ? { agenda } : {}),
+			...(description !== undefined ? { description } : {}),
+			...(metadata.value !== undefined ? { metadata: metadata.value } : {}),
+			...(ifMatchRevision !== undefined ? { ifMatchRevision } : {}),
+		},
+	}
+}
+
 function readTextPayload(argv: readonly string[], options?: RunCliOptions): string {
 	const inlineText = readFlag(argv, '--text')
 	if (inlineText !== undefined) return inlineText
@@ -234,119 +298,16 @@ export async function runCli(
 				if (!externalKey) {
 					return { code: 1, stdout: 'Missing required --external-key' }
 				}
-				const attendeesRaw = readFlag(argv, '--attendees-json')
-				let attendees: unknown
-				if (attendeesRaw) {
-					try {
-						attendees = JSON.parse(attendeesRaw)
-					} catch {
-						return { code: 1, stdout: 'Invalid JSON in --attendees-json' }
-					}
-				}
-				const metadataRaw = readFlag(argv, '--metadata-json')
-				let metadata: unknown
-				if (metadataRaw) {
-					try {
-						metadata = JSON.parse(metadataRaw)
-					} catch {
-						return { code: 1, stdout: 'Invalid JSON in --metadata-json' }
-					}
-				}
-				const agendaFile = readFlag(argv, '--agenda-file')
-				const agenda = agendaFile ? readFileSync(agendaFile, 'utf8') : readFlag(argv, '--agenda')
-				const tagNames = parseCsvFlag(readFlag(argv, '--tags'))
-				const ifMatchRevision = parseOptionalInt(readFlag(argv, '--if-rev'), '--if-rev')
-				const title = readFlag(argv, '--title')
-				const scene = readFlag(argv, '--scene')
-				const status = readFlag(argv, '--status')
-				const mode = readFlag(argv, '--mode')
-				const scheduledStartAt = readFlag(argv, '--start')
-				const scheduledEndAt = readFlag(argv, '--end')
-				const attendance = readFlag(argv, '--attendance')
-				const seriesName = readFlag(argv, '--series')
-				const seriesId = readFlag(argv, '--series-id')
-				const description = readFlag(argv, '--description')
-
-				return ok(
-					await client.upsertMeeting({
-						externalKey,
-						...(title ? { title } : {}),
-						...(scene ? { scene } : {}),
-						...(status ? { status } : {}),
-						...(mode ? { mode } : {}),
-						...(scheduledStartAt ? { scheduledStartAt } : {}),
-						...(scheduledEndAt ? { scheduledEndAt } : {}),
-						...(attendance ? { attendance } : {}),
-						...(seriesName ? { seriesName } : {}),
-						...(seriesId ? { seriesId } : {}),
-						...(tagNames ? { tagNames } : {}),
-						...(attendees !== undefined ? { attendees } : {}),
-						...(agenda !== undefined ? { agenda } : {}),
-						...(description !== undefined ? { description } : {}),
-						...(metadata !== undefined ? { metadata } : {}),
-						...(ifMatchRevision !== undefined ? { ifMatchRevision } : {}),
-					}),
-				)
+				const parsed = parseMeetingWriteFlags(argv, false)
+				if (!parsed.ok) return { code: 1, stdout: parsed.stdout }
+				return ok(await client.upsertMeeting({ externalKey, ...parsed.payload }))
 			}
 
 			if (sub === 'update' && arg1) {
 				const meetingId = await client.resolveIdOrExternalKey(arg1)
-				const attendeesRaw = readFlag(argv, '--attendees-json')
-				let attendees: unknown
-				if (attendeesRaw) {
-					try {
-						attendees = JSON.parse(attendeesRaw)
-					} catch {
-						return { code: 1, stdout: 'Invalid JSON in --attendees-json' }
-					}
-				}
-				const metadataRaw = readFlag(argv, '--metadata-json')
-				let metadata: unknown
-				if (metadataRaw) {
-					try {
-						metadata = JSON.parse(metadataRaw)
-					} catch {
-						return { code: 1, stdout: 'Invalid JSON in --metadata-json' }
-					}
-				}
-				const agendaFile = readFlag(argv, '--agenda-file')
-				const agenda = agendaFile ? readFileSync(agendaFile, 'utf8') : readFlag(argv, '--agenda')
-				const tagNames = parseCsvFlag(readFlag(argv, '--tags'))
-				const ifMatchRevision = parseOptionalInt(readFlag(argv, '--if-rev'), '--if-rev')
-				const title = readFlag(argv, '--title')
-				const scene = readFlag(argv, '--scene')
-				const status = readFlag(argv, '--status')
-				const mode = readFlag(argv, '--mode')
-				const rawStart = readFlag(argv, '--start')
-				const rawEnd = readFlag(argv, '--end')
-				const attendance = readFlag(argv, '--attendance')
-				const seriesName = readFlag(argv, '--series')
-				const rawSeriesId = readFlag(argv, '--series-id')
-				const description = readFlag(argv, '--description')
-
-				return ok(
-					await client.updateMeeting(meetingId, {
-						...(title ? { title } : {}),
-						...(scene ? { scene } : {}),
-						...(status ? { status } : {}),
-						...(mode ? { mode } : {}),
-						...(rawStart !== undefined
-							? { scheduledStartAt: rawStart === 'null' ? null : rawStart }
-							: {}),
-						...(rawEnd !== undefined ? { scheduledEndAt: rawEnd === 'null' ? null : rawEnd } : {}),
-						...(attendance ? { attendance } : {}),
-						...(seriesName ? { seriesName } : {}),
-						...(rawSeriesId !== undefined
-							? { seriesId: rawSeriesId === 'null' ? null : rawSeriesId }
-							: {}),
-						...(tagNames ? { tagNames } : {}),
-						...(attendees !== undefined ? { attendees } : {}),
-						...(agenda !== undefined ? { agenda } : {}),
-						...(description !== undefined ? { description } : {}),
-						...(metadata !== undefined ? { metadata } : {}),
-						...(ifMatchRevision !== undefined ? { ifMatchRevision } : {}),
-					}),
-				)
+				const parsed = parseMeetingWriteFlags(argv, true)
+				if (!parsed.ok) return { code: 1, stdout: parsed.stdout }
+				return ok(await client.updateMeeting(meetingId, parsed.payload))
 			}
 
 			if (sub === 'show' && arg1) {

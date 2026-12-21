@@ -1,47 +1,25 @@
 import type {
 	AggregatedActionItem,
 	AiTelemetryEntry,
-	AudioIntelHealth,
 	AudioTrack,
 	CloudSyncDevice,
-	CloudSyncOverviewPayload,
 	CloudSyncStatus,
-	ComputeTranscribeEngine,
-	ComputeTranscribePhrase,
-	ComputeTranscribeResult,
 	LiveWsEvent,
-	MeetingAudioInfo,
 	MeetingDetail,
-	MeetingDocKind,
-	MeetingDocRecord,
-	MeetingDocSummary,
 	MeetingLiveTranslateState,
-	MeetingScene,
 	MeetingSeries,
 	MeetingSummary,
-	MeetingUsageSummary,
 	PersonProfile,
 	PluginRunRecord,
 	PluginScope,
 	PublicAppSettings,
-	ReasoningEffort,
 	RecordingMode,
-	SearchScope,
-	StatsRange,
 	TagColor,
 	TranscriptTurn,
 	TranslationSettings,
-	UpdateMeetingLiveTranslateInput,
-	UserAnnotation,
-	VaultAiMessage,
-	VaultAiMode,
-	VaultAiScope,
 	VaultAiThreadDetail,
-	VaultSearchHit,
 	WorkspaceTag,
-	WorkspaceUsageStats,
 } from '../../shared/types.ts'
-import type { WhiteboardArtifact } from '../../shared/whiteboard/types.ts'
 import {
 	type AppRoute,
 	deriveRouteFromState,
@@ -65,7 +43,6 @@ import {
 	type SettingsTab,
 } from '../viewmodels/sessionState.ts'
 import type {
-	ConnectionTestTarget,
 	CreateMeetingFormInput,
 	CreateScheduledMeetingInput,
 	FrameSchedulerPort,
@@ -74,8 +51,6 @@ import type {
 	NavigationLocationSnapshot,
 	NotificationPort,
 	SaveSettingsPatch,
-	SpeakerOverrideInput,
-	SpeakerOverrideResult,
 	UpdateMeetingDetailsPatch,
 	UpdatePersonPayload,
 	UpsertPersonPayload,
@@ -93,7 +68,47 @@ export interface SessionStoreSnapshot {
 	meta: SessionStoreMeta
 }
 
-export interface MeetingSessionCommands {
+export interface MeetingSessionCommands extends Pick<
+	MeetingTransportPort,
+	| 'resumeMeeting'
+	| 'deleteMeeting'
+	| 'fetchMeetingContextMarkdown'
+	| 'listMeetingDocuments'
+	| 'getMeetingDocument'
+	| 'putMeetingDocument'
+	| 'deleteMeetingDocument'
+	| 'inspectMeetingAudio'
+	| 'computeMeetingTranscribe'
+	| 'computeFuseTranscript'
+	| 'getMeetingTranscriptRevision'
+	| 'putMeetingTranscript'
+	| 'updateMeetingLiveTranslate'
+	| 'flushMeetingLiveTranslate'
+	| 'updateMeetingMode'
+	| 'keepAliveMeeting'
+	| 'overrideLiveSpeaker'
+	| 'linkPersonToMeeting'
+	| 'submitAnnotation'
+	| 'askCopilot'
+	| 'createVaultAiThread'
+	| 'updateVaultAiThread'
+	| 'deleteVaultAiThread'
+	| 'sendVaultAiMessage'
+	| 'regenerateVaultAiMessage'
+	| 'regenerateNotes'
+	| 'fetchWhiteboardArtifact'
+	| 'testConnection'
+	| 'saveGlossary'
+	| 'rebuildIndex'
+	| 'searchVault'
+	| 'revealArtifact'
+	| 'startCloudSyncLogin'
+	| 'fetchCloudSyncOverview'
+	| 'triggerCloudSyncNow'
+	| 'listCloudSyncDevices'
+	| 'fetchWorkspaceStats'
+	| 'fetchMeetingUsage'
+> {
 	setView(view: AppViewTab): void
 	setSettingsTab(tab: SettingsTab): void
 	setSelectedTagId(tagId: string | null, switchToMeetings?: boolean): void
@@ -104,60 +119,14 @@ export interface MeetingSessionCommands {
 	createAndStartMeeting(input: CreateMeetingFormInput): Promise<MeetingDetail>
 	createScheduledMeeting(input: CreateScheduledMeetingInput): Promise<MeetingDetail>
 	pauseOrResumeLive(meetingId: string, currentStatus: string): Promise<MeetingDetail>
-	resumeMeeting(meetingId: string): Promise<MeetingDetail>
 	endLiveMeeting(meetingId: string): Promise<MeetingDetail>
 	discardLiveMeeting(meetingId: string): Promise<void>
-	deleteMeeting(meetingId: string): Promise<void>
 	renameMeeting(meetingId: string, title: string): Promise<MeetingDetail>
 	updateMeetingMeta(
 		meetingId: string,
 		patch: { seriesId?: string | null; tagIds?: string[] },
 	): Promise<MeetingDetail>
 	updateMeetingDetails(meetingId: string, patch: UpdateMeetingDetailsPatch): Promise<MeetingDetail>
-	fetchMeetingContextMarkdown(meetingId: string): Promise<string>
-	listMeetingDocuments(meetingId: string, kind?: MeetingDocKind): Promise<MeetingDocSummary[]>
-	getMeetingDocument(meetingId: string, slug: string): Promise<MeetingDocRecord>
-	putMeetingDocument(
-		meetingId: string,
-		slug: string,
-		payload: {
-			kind: MeetingDocKind
-			title?: string
-			content: string
-			source?: string
-			sortOrder?: number
-			sourceTranscriptRevision?: number
-			ifMatchRevision?: number
-		},
-	): Promise<{ created: boolean; changed: boolean; doc: MeetingDocRecord }>
-	deleteMeetingDocument(meetingId: string, slug: string, ifMatchRevision: number): Promise<void>
-	inspectMeetingAudio(meetingId: string): Promise<MeetingAudioInfo>
-	computeMeetingTranscribe(
-		meetingId: string,
-		input: { track: AudioTrack; engine: ComputeTranscribeEngine },
-		signal?: AbortSignal,
-	): Promise<ComputeTranscribeResult>
-	computeFuseTranscript(
-		meetingId: string,
-		input: {
-			track: AudioTrack
-			candidates: Array<{ engine: ComputeTranscribeEngine; phrases: ComputeTranscribePhrase[] }>
-			baseTurns: TranscriptTurn[]
-			locale: 'zh' | 'en'
-		},
-		signal?: AbortSignal,
-	): Promise<{ turns: TranscriptTurn[]; fallbackUsed: boolean }>
-	getMeetingTranscriptRevision(
-		meetingId: string,
-	): Promise<{ revision: number; turns: TranscriptTurn[] }>
-	putMeetingTranscript(
-		meetingId: string,
-		payload: {
-			ifMatchRevision: number
-			completeSnapshot: true
-			turns: TranscriptTurn[]
-		},
-	): Promise<{ revision: number; turns: TranscriptTurn[] }>
 	fetchActions(options?: {
 		status?: 'open' | 'done' | 'all'
 		seriesId?: string
@@ -182,71 +151,9 @@ export interface MeetingSessionCommands {
 	updatePerson(personId: string, patch: UpdatePersonPayload): Promise<PersonProfile>
 	deletePerson(personId: string): Promise<void>
 	mergePeople(sourceId: string, targetId: string): Promise<PersonProfile>
-	linkPersonToMeeting(meetingId: string, personId: string): Promise<MeetingDetail>
 	updateMeetingTranslation(meetingId: string, patch: Partial<TranslationSettings>): Promise<void>
-	updateMeetingLiveTranslate(
-		meetingId: string,
-		patch: UpdateMeetingLiveTranslateInput,
-	): Promise<MeetingLiveTranslateState>
-	flushMeetingLiveTranslate(meetingId: string): Promise<MeetingLiveTranslateState>
-	updateMeetingMode(meetingId: string, mode: RecordingMode): Promise<MeetingDetail>
-	keepAliveMeeting(meetingId: string): Promise<void>
-	overrideLiveSpeaker(
-		meetingId: string,
-		input: SpeakerOverrideInput,
-	): Promise<SpeakerOverrideResult>
 	toggleAction(meetingId: string, actionId: string): Promise<void>
-	submitAnnotation(input: {
-		meetingId: string
-		scope: UserAnnotation['scope']
-		targetId: string
-		quote: string
-		note: string
-	}): Promise<UserAnnotation>
-	askCopilot(meetingId: string, question: string): Promise<string>
 	selectVaultAiThread(threadId: string | null): Promise<VaultAiThreadDetail | null>
-	createVaultAiThread(input?: {
-		title?: string
-		pinned?: boolean
-		mode?: VaultAiMode
-		reasoningEffort?: ReasoningEffort
-		scope?: Partial<VaultAiScope>
-	}): Promise<VaultAiThreadDetail>
-	updateVaultAiThread(
-		threadId: string,
-		patch: {
-			title?: string
-			pinned?: boolean
-			mode?: VaultAiMode
-			reasoningEffort?: ReasoningEffort
-			scope?: Partial<VaultAiScope>
-		},
-	): Promise<VaultAiThreadDetail>
-	deleteVaultAiThread(threadId: string): Promise<void>
-	sendVaultAiMessage(input: {
-		threadId?: string | null
-		question: string
-		mode?: VaultAiMode
-		reasoningEffort?: ReasoningEffort
-		scope?: Partial<VaultAiScope>
-	}): Promise<{
-		thread: VaultAiThreadDetail
-		userMessage: VaultAiMessage
-		assistantMessage: VaultAiMessage
-	}>
-	regenerateVaultAiMessage(
-		threadId: string,
-		options?: {
-			messageId?: string
-			mode?: VaultAiMode
-			reasoningEffort?: ReasoningEffort
-			scope?: Partial<VaultAiScope>
-		},
-	): Promise<{
-		thread: VaultAiThreadDetail
-		assistantMessage: VaultAiMessage
-	}>
-	regenerateNotes(meetingId: string, focus?: string): Promise<MeetingDetail>
 	runPlugin(input: {
 		pluginId: string
 		commandId: string
@@ -256,31 +163,10 @@ export interface MeetingSessionCommands {
 	}): Promise<PluginRunRecord>
 	startWhiteboardRun(meetingId: string): Promise<PluginRunRecord>
 	cancelPluginRun(runId: string): Promise<void>
-	fetchWhiteboardArtifact(
-		meetingId: string,
-		runId: string,
-		signal?: AbortSignal,
-	): Promise<WhiteboardArtifact>
 	saveSettings(patch: SaveSettingsPatch): Promise<PublicAppSettings>
-	testConnection(target: ConnectionTestTarget): Promise<{
-		ok: boolean
-		latencyMs: number
-		message: string
-		health?: AudioIntelHealth
-	}>
-	saveGlossary(terms: string[]): Promise<string[]>
-	rebuildIndex(): Promise<{ rebuiltMeetings: number }>
 	searchMeetings(query: string, signal?: AbortSignal): Promise<MeetingSummary[]>
-	searchVault(query: string, scope?: SearchScope, signal?: AbortSignal): Promise<VaultSearchHit[]>
-	revealArtifact(relPath: string): Promise<{ ok: boolean; fullPath: string }>
-	startCloudSyncLogin(endpoint?: string, returnTo?: string): void
-	fetchCloudSyncOverview(): Promise<CloudSyncOverviewPayload>
-	triggerCloudSyncNow(): Promise<CloudSyncStatus>
 	logoutCloudSync(revokeRemote?: boolean): Promise<CloudSyncStatus>
-	listCloudSyncDevices(): Promise<CloudSyncDevice[]>
 	revokeCloudSyncDevice(deviceId: string): Promise<CloudSyncDevice[]>
-	fetchWorkspaceStats(range: StatsRange, scene: MeetingScene | null): Promise<WorkspaceUsageStats>
-	fetchMeetingUsage(meetingId: string): Promise<MeetingUsageSummary>
 }
 
 export function createBrowserHistoryPort(): NavigationHistoryPort {

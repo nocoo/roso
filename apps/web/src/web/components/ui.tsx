@@ -19,6 +19,7 @@ import { TAG_COLORS as BASALT_TAG_COLORS } from '@nocoo/basalt/components/tag-ba
 import { Toggle } from '@nocoo/basalt/components/toggle'
 import { ArrowUp, Check, Plus, X } from '@nocoo/basalt/icons'
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import { resolveSpeakerToneByKey } from '../mvvm/liveStageViewModel.ts'
 import type {
 	AudioTrack,
 	MeetingSeries,
@@ -229,20 +230,7 @@ export function speakerTone(
 	speaker: string,
 	orderMap?: ReadonlyMap<string, number>,
 ): string {
-	if (track === 'mic') return 'me'
-	const key = normalizeSpeakerKey(speaker)
-	if (orderMap?.has(key)) {
-		const idx = orderMap.get(key) ?? 0
-		return `remote-${(idx % CANDY_SPEAKER_COUNT) + 1}`
-	}
-	const match = key.match(/-(\d+)$/)
-	if (match?.[1]) {
-		const num = Number.parseInt(match[1], 10)
-		if (num >= 1) {
-			return `remote-${((num - 1) % CANDY_SPEAKER_COUNT) + 1}`
-		}
-	}
-	return 'remote-1'
+	return resolveSpeakerToneByKey(track, normalizeSpeakerKey(speaker), orderMap)
 }
 
 export function recordingModeShortLabel(mode: RecordingMode): string {

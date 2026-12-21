@@ -4600,13 +4600,7 @@ export class MeetingOrchestrator {
 		return this.vault.getMeeting(meetingId) as MeetingDetail
 	}
 
-	async discardMeeting(meetingId: string): Promise<void> {
-		const detail = this.vault.getMeeting(meetingId)
-		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
-		if (detail.status === 'completed') {
-			throw new Error('Completed meeting is sealed and cannot be discarded')
-		}
-
+	private invalidateMeetingLanes(meetingId: string): void {
 		this.discarded.add(meetingId)
 		const queue = this.queues.get(meetingId)
 		if (queue) {
@@ -4623,6 +4617,16 @@ export class MeetingOrchestrator {
 			pLane.generation += 1
 			pLane.pending.length = 0
 		}
+	}
+
+	async discardMeeting(meetingId: string): Promise<void> {
+		const detail = this.vault.getMeeting(meetingId)
+		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
+		if (detail.status === 'completed') {
+			throw new Error('Completed meeting is sealed and cannot be discarded')
+		}
+
+		this.invalidateMeetingLanes(meetingId)
 
 		const session = this.sessions.get(meetingId)
 		if (session) {
@@ -4658,22 +4662,7 @@ export class MeetingOrchestrator {
 			return
 		}
 
-		this.discarded.add(meetingId)
-		const queue = this.queues.get(meetingId)
-		if (queue) {
-			queue.annotations.length = 0
-			queue.periodicScheduled = false
-		}
-		const lane = this.translationLanes.get(meetingId)
-		if (lane) {
-			lane.generation += 1
-			lane.pending.length = 0
-		}
-		const pLane = this.paralinguisticLanes.get(meetingId)
-		if (pLane) {
-			pLane.generation += 1
-			pLane.pending.length = 0
-		}
+		this.invalidateMeetingLanes(meetingId)
 
 		this.vault.deleteMeeting(meetingId)
 		this.activeCaptures.delete(meetingId)

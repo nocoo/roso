@@ -150,15 +150,6 @@ body::before {
 	animation: roso-rec-pulse 1.8s steps(12) infinite;
 }
 
-.roso-translate-dot {
-	width: 0.4375rem;
-	height: 0.4375rem;
-	border-radius: 50%;
-	background: hsl(var(--basalt-link));
-	box-shadow: 0 0 0 2px hsl(var(--basalt-link) / 0.2);
-	animation: roso-translate-pulse 1.8s steps(12) infinite;
-}
-
 .roso-turn {
 	--roso-tone: var(--roso-tone-me);
 	position: relative;
@@ -180,76 +171,40 @@ body::before {
 	--roso-tone: var(--roso-tone-me);
 }
 
-.roso-turn.remote-1,
-.roso-speaker.remote-1,
-.roso-rail-bar.remote-1,
-.roso-speaker-swatch.remote-1 {
+:is(.roso-turn, .roso-speaker, .roso-rail-bar, .roso-speaker-swatch).remote-1 {
 	--roso-tone: var(--roso-candy-1);
 }
-.roso-turn.remote-2,
-.roso-speaker.remote-2,
-.roso-rail-bar.remote-2,
-.roso-speaker-swatch.remote-2 {
+:is(.roso-turn, .roso-speaker, .roso-rail-bar, .roso-speaker-swatch).remote-2 {
 	--roso-tone: var(--roso-candy-2);
 }
-.roso-turn.remote-3,
-.roso-speaker.remote-3,
-.roso-rail-bar.remote-3,
-.roso-speaker-swatch.remote-3 {
+:is(.roso-turn, .roso-speaker, .roso-rail-bar, .roso-speaker-swatch).remote-3 {
 	--roso-tone: var(--roso-candy-3);
 }
-.roso-turn.remote-4,
-.roso-speaker.remote-4,
-.roso-rail-bar.remote-4,
-.roso-speaker-swatch.remote-4 {
+:is(.roso-turn, .roso-speaker, .roso-rail-bar, .roso-speaker-swatch).remote-4 {
 	--roso-tone: var(--roso-candy-4);
 }
-.roso-turn.remote-5,
-.roso-speaker.remote-5,
-.roso-rail-bar.remote-5,
-.roso-speaker-swatch.remote-5 {
+:is(.roso-turn, .roso-speaker, .roso-rail-bar, .roso-speaker-swatch).remote-5 {
 	--roso-tone: var(--roso-candy-5);
 }
-.roso-turn.remote-6,
-.roso-speaker.remote-6,
-.roso-rail-bar.remote-6,
-.roso-speaker-swatch.remote-6 {
+:is(.roso-turn, .roso-speaker, .roso-rail-bar, .roso-speaker-swatch).remote-6 {
 	--roso-tone: var(--roso-candy-6);
 }
-.roso-turn.remote-7,
-.roso-speaker.remote-7,
-.roso-rail-bar.remote-7,
-.roso-speaker-swatch.remote-7 {
+:is(.roso-turn, .roso-speaker, .roso-rail-bar, .roso-speaker-swatch).remote-7 {
 	--roso-tone: var(--roso-candy-7);
 }
-.roso-turn.remote-8,
-.roso-speaker.remote-8,
-.roso-rail-bar.remote-8,
-.roso-speaker-swatch.remote-8 {
+:is(.roso-turn, .roso-speaker, .roso-rail-bar, .roso-speaker-swatch).remote-8 {
 	--roso-tone: var(--roso-candy-8);
 }
-.roso-turn.remote-9,
-.roso-speaker.remote-9,
-.roso-rail-bar.remote-9,
-.roso-speaker-swatch.remote-9 {
+:is(.roso-turn, .roso-speaker, .roso-rail-bar, .roso-speaker-swatch).remote-9 {
 	--roso-tone: var(--roso-candy-9);
 }
-.roso-turn.remote-10,
-.roso-speaker.remote-10,
-.roso-rail-bar.remote-10,
-.roso-speaker-swatch.remote-10 {
+:is(.roso-turn, .roso-speaker, .roso-rail-bar, .roso-speaker-swatch).remote-10 {
 	--roso-tone: var(--roso-candy-10);
 }
-.roso-turn.remote-11,
-.roso-speaker.remote-11,
-.roso-rail-bar.remote-11,
-.roso-speaker-swatch.remote-11 {
+:is(.roso-turn, .roso-speaker, .roso-rail-bar, .roso-speaker-swatch).remote-11 {
 	--roso-tone: var(--roso-candy-11);
 }
-.roso-turn.remote-12,
-.roso-speaker.remote-12,
-.roso-rail-bar.remote-12,
-.roso-speaker-swatch.remote-12 {
+:is(.roso-turn, .roso-speaker, .roso-rail-bar, .roso-speaker-swatch).remote-12 {
 	--roso-tone: var(--roso-candy-12);
 }
 
@@ -548,12 +503,6 @@ body::before {
 	color: hsl(var(--basalt-muted-foreground));
 	font-size: var(--basalt-text-xs);
 	line-height: 1.25rem;
-}
-
-.roso-meeting-scene {
-	color: hsl(var(--basalt-muted-foreground));
-	font-size: var(--basalt-text-xs);
-	line-height: 1rem;
 }
 
 .roso-decisions {
@@ -1915,7 +1864,6 @@ body::before {
 	.roso-stage-glow-q::before,
 	.roso-stage-ring::before,
 	.roso-rec-dot,
-	.roso-translate-dot,
 	.roso-interpret-eq i,
 	.roso-agent-orb.is-busy,
 	.roso-agent-orb.is-busy::after,

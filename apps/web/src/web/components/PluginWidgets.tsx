@@ -72,14 +72,7 @@ const ALL_EXPORT_SECTIONS: Record<ExportDocumentSectionKey, boolean> = {
 }
 
 const REVIEW_ONLY_SECTIONS: Record<ExportDocumentSectionKey, boolean> = {
-	overview: true,
-	analytics: true,
-	entities: true,
-	decisions: true,
-	actions: true,
-	risks: true,
-	chapters: true,
-	emotionHighlights: true,
+	...ALL_EXPORT_SECTIONS,
 	transcript: false,
 }
 
