@@ -22,6 +22,10 @@ import type {
 } from '../../shared/types.ts'
 import { useI18n } from '../i18n.tsx'
 import {
+	DEFAULT_VISIBLE_TIMELINE_NODES,
+	selectVisibleTimelineNodes,
+} from '../mvvm/timelineRailViewModel.ts'
+import {
 	isGenericSpeakerSlot,
 	resolvePersonForEntity,
 	resolveSpeakerDisplay,
@@ -337,6 +341,69 @@ export const EntitiesSection = memo(function EntitiesSection({
 	)
 })
 
+const TimelineNodeCard = memo(function TimelineNodeCard({
+	node,
+	startMs,
+	focusedId,
+	isSynced,
+	onNote,
+	onSelectNode,
+}: {
+	node: TimelineNode
+	startMs: number | null
+	focusedId: string | null
+	isSynced: boolean
+	onNote: NoteHandler
+	onSelectNode?: (node: TimelineNode, startMs: number | null) => void
+}) {
+	const { t } = useI18n()
+	return (
+		<li
+			data-node-id={node.id}
+			data-start-ms={startMs !== null ? String(startMs) : undefined}
+			className={`roso-node ${focusedId === node.id ? 'roso-flash' : ''} ${isSynced ? 'is-synced' : ''}`}
+		>
+			<div className="roso-node-head" data-target={`workspace:${node.id}`}>
+				<h3 className="min-w-0 break-words text-basalt-base font-semibold leading-snug text-basalt-foreground">
+					{node.title}
+				</h3>
+				{onSelectNode ? (
+					<button
+						type="button"
+						title={t('点击跳转到对应时间点的实时转录', 'Jump to this timestamp in transcript')}
+						className="shrink-0 whitespace-nowrap rounded-basalt-sm px-1.5 py-0.5 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums transition-colors hover:bg-basalt-muted hover:text-basalt-foreground"
+						onClick={() => onSelectNode(node, startMs)}
+					>
+						{node.time}
+					</button>
+				) : (
+					<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+						{node.time}
+					</span>
+				)}
+				<span className="roso-reveal ml-auto">
+					<NoteButton targetId={node.id} quote={node.title} onNote={onNote} />
+				</span>
+			</div>
+			{node.blocks.map((block) => (
+				<div
+					key={block.id}
+					className={`roso-block ${focusedId === block.id ? 'roso-flash' : ''}`}
+					data-target={`workspace:${block.id}`}
+				>
+					<div className="min-w-0">
+						<BlockView block={block} />
+					</div>
+					<div className="roso-reveal roso-block-actions">
+						<Code className="shrink-0 whitespace-nowrap">rev {block.revision}</Code>
+						<NoteButton targetId={block.id} quote={blockQuote(block)} onNote={onNote} />
+					</div>
+				</div>
+			))}
+		</li>
+	)
+})
+
 export const WorkspaceDoc = memo(function WorkspaceDoc({
 	nodes,
 	summary,
@@ -365,8 +432,21 @@ export const WorkspaceDoc = memo(function WorkspaceDoc({
 	onOpenPerson?: (personId: string) => void
 }) {
 	const { locale, t } = useI18n()
+	const [nodesExpanded, setNodesExpanded] = useState(false)
 	const template = getSceneTemplate(scene, locale)
 	const renderActionsSection = template.showActions || summary.actions.length > 0
+	const { visible: visibleNodes, hiddenCount: hiddenNodeCount } = useMemo(
+		() =>
+			selectVisibleTimelineNodes(nodes, {
+				expanded: nodesExpanded,
+				limit: DEFAULT_VISIBLE_TIMELINE_NODES,
+				focusId: focus,
+				activeNodeId,
+			}),
+		[nodes, nodesExpanded, focus, activeNodeId],
+	)
+	const showNodeToggle =
+		nodes.length > DEFAULT_VISIBLE_TIMELINE_NODES && (nodesExpanded || hiddenNodeCount > 0)
 	return (
 		<div className="roso-workspace-doc space-y-basalt-layout">
 			<LayerCard
@@ -458,58 +538,36 @@ export const WorkspaceDoc = memo(function WorkspaceDoc({
 				onOpenPerson={onOpenPerson}
 			/>
 
+			{showNodeToggle ? (
+				<Button
+					variant="ghost"
+					size="sm"
+					data-testid="timeline-nodes-expand-toggle"
+					onClick={() => setNodesExpanded((prev) => !prev)}
+				>
+					{nodesExpanded
+						? t('收起较早议题', 'Collapse earlier topics')
+						: t(`展开更早的 ${hiddenNodeCount} 个议题`, `Show ${hiddenNodeCount} earlier topics`)}
+				</Button>
+			) : null}
+
 			<ol className="roso-timeline">
-				{nodes.map((node) => {
+				{visibleNodes.map((node) => {
 					const startMs = parseTimelineNodeStartMs(node.time)
-					const isSynced = activeNodeId === node.id
+					const nodeFocusedId =
+						focus !== null && (focus === node.id || node.blocks.some((b) => b.id === focus))
+							? focus
+							: null
 					return (
-						<li
+						<TimelineNodeCard
 							key={node.id}
-							data-node-id={node.id}
-							data-start-ms={startMs !== null ? String(startMs) : undefined}
-							className={`roso-node ${focus === node.id ? 'roso-flash' : ''} ${isSynced ? 'is-synced' : ''}`}
-						>
-							<div className="roso-node-head" data-target={`workspace:${node.id}`}>
-								<h3 className="min-w-0 break-words text-basalt-base font-semibold leading-snug text-basalt-foreground">
-									{node.title}
-								</h3>
-								{onSelectNode ? (
-									<button
-										type="button"
-										title={t(
-											'点击跳转到对应时间点的实时转录',
-											'Jump to this timestamp in transcript',
-										)}
-										className="shrink-0 whitespace-nowrap rounded-basalt-sm px-1.5 py-0.5 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums transition-colors hover:bg-basalt-muted hover:text-basalt-foreground"
-										onClick={() => onSelectNode(node, startMs)}
-									>
-										{node.time}
-									</button>
-								) : (
-									<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-										{node.time}
-									</span>
-								)}
-								<span className="roso-reveal ml-auto">
-									<NoteButton targetId={node.id} quote={node.title} onNote={onNote} />
-								</span>
-							</div>
-							{node.blocks.map((block) => (
-								<div
-									key={block.id}
-									className={`roso-block ${focus === block.id ? 'roso-flash' : ''}`}
-									data-target={`workspace:${block.id}`}
-								>
-									<div className="min-w-0">
-										<BlockView block={block} />
-									</div>
-									<div className="roso-reveal roso-block-actions">
-										<Code className="shrink-0 whitespace-nowrap">rev {block.revision}</Code>
-										<NoteButton targetId={block.id} quote={blockQuote(block)} onNote={onNote} />
-									</div>
-								</div>
-							))}
-						</li>
+							node={node}
+							startMs={startMs}
+							focusedId={nodeFocusedId}
+							isSynced={activeNodeId === node.id}
+							onNote={onNote}
+							onSelectNode={onSelectNode}
+						/>
 					)
 				})}
 			</ol>

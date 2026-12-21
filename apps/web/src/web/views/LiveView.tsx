@@ -106,6 +106,14 @@ import {
 import { WorkspaceDoc } from '../components/WorkspaceDoc.tsx'
 import { useI18n } from '../i18n.tsx'
 import { createSpeakerDisplayLookup } from '../mvvm/speakerIndex.ts'
+import {
+	type CachedNodeOffset,
+	computeTimelineLens,
+	computeTrackRatio,
+	findActiveNodeMarker,
+	findActiveTimelineBin,
+	findClosestNodeMsByOffset,
+} from '../mvvm/timelineRailViewModel.ts'
 import { filterPeopleDirectory, resolveSpeakerDisplay } from '../viewmodels/peopleState.ts'
 import {
 	type AppViewTab,
@@ -261,6 +269,12 @@ export function LiveView({
 	})
 	const virtualTranscriptRef = useRef<VirtualTranscriptListHandle>(null)
 	const workspaceScrollRef = useRef<HTMLDivElement>(null)
+	const workspaceNodeOffsetsRef = useRef<CachedNodeOffset[]>([])
+	const workspaceOffsetsDirtyRef = useRef(true)
+	const pendingWorkspaceScrollNodeIdRef = useRef<{
+		nodeId: string
+		behavior: ScrollBehavior
+	} | null>(null)
 	const transcriptScrollRafRef = useRef<number | null>(null)
 	const workspaceScrollRafRef = useRef<number | null>(null)
 	const scrollLockRef = useRef<{
@@ -340,6 +354,39 @@ export function LiveView({
 		[],
 	)
 
+	const rebuildWorkspaceNodeOffsets = useCallback((): CachedNodeOffset[] => {
+		const el = workspaceScrollRef.current
+		if (!el) {
+			workspaceNodeOffsetsRef.current = []
+			workspaceOffsetsDirtyRef.current = false
+			return []
+		}
+		const nodeEls = el.querySelectorAll<HTMLElement>('[data-node-id][data-start-ms]')
+		if (nodeEls.length === 0) {
+			workspaceNodeOffsetsRef.current = []
+			workspaceOffsetsDirtyRef.current = false
+			return []
+		}
+		const containerRect = el.getBoundingClientRect()
+		const scrollTop = el.scrollTop
+		const offsets: CachedNodeOffset[] = []
+		for (const nodeEl of nodeEls) {
+			const nodeId = nodeEl.dataset.nodeId
+			const rawMs = nodeEl.dataset.startMs
+			if (!nodeId || !rawMs) continue
+			const startMs = Number(rawMs)
+			if (!Number.isFinite(startMs)) continue
+			offsets.push({
+				nodeId,
+				startMs,
+				offsetTop: nodeEl.getBoundingClientRect().top - containerRect.top + scrollTop,
+			})
+		}
+		workspaceNodeOffsetsRef.current = offsets
+		workspaceOffsetsDirtyRef.current = false
+		return offsets
+	}, [])
+
 	const scrollWorkspaceToMs = useCallback(
 		(targetMs: number, behavior: ScrollBehavior = 'smooth') => {
 			const container = workspaceScrollRef.current
@@ -347,15 +394,29 @@ export function LiveView({
 			if (!container || currentNodes.length === 0) return
 			const nodeId = findMatchingNodeIdByMs(currentNodes, targetMs)
 			if (!nodeId) return
+			const offsets = workspaceOffsetsDirtyRef.current
+				? rebuildWorkspaceNodeOffsets()
+				: workspaceNodeOffsetsRef.current
+			const cached = offsets.find((entry) => entry.nodeId === nodeId)
+			if (cached) {
+				pendingWorkspaceScrollNodeIdRef.current = null
+				const nextTop = Math.max(0, cached.offsetTop - Math.round(container.clientHeight * 0.16))
+				container.scrollTo({ top: nextTop, behavior })
+				return
+			}
 			const el = container.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(nodeId)}"]`)
-			if (!el) return
+			if (!el) {
+				pendingWorkspaceScrollNodeIdRef.current = { nodeId, behavior }
+				return
+			}
+			pendingWorkspaceScrollNodeIdRef.current = null
 			const containerRect = container.getBoundingClientRect()
 			const elRect = el.getBoundingClientRect()
 			const relTop = elRect.top - containerRect.top + container.scrollTop
 			const nextTop = Math.max(0, relTop - Math.round(container.clientHeight * 0.16))
 			container.scrollTo({ top: nextTop, behavior })
 		},
-		[],
+		[rebuildWorkspaceNodeOffsets],
 	)
 
 	const updateViewportFromTranscript = useCallback((): {
@@ -393,6 +454,37 @@ export function LiveView({
 
 	// Auto-follow bottom of Live Workspace when live
 	const workspaceRevision = meeting?.workspace.revision ?? 0
+	useEffect(() => {
+		workspaceOffsetsDirtyRef.current = true
+	}, [activeMeetingId, workspaceNodes, workspaceRevision, railCollapsed])
+
+	useEffect(() => {
+		const el = workspaceScrollRef.current
+		if (!el || typeof ResizeObserver === 'undefined') return
+		const markDirty = () => {
+			workspaceOffsetsDirtyRef.current = true
+		}
+		const observer = new ResizeObserver(markDirty)
+		observer.observe(el)
+		if (el.firstElementChild) {
+			observer.observe(el.firstElementChild)
+		}
+		return () => observer.disconnect()
+	}, [activeMeetingId, isLiveOrPaused])
+
+	useEffect(() => {
+		const pending = pendingWorkspaceScrollNodeIdRef.current
+		if (!pending || pending.nodeId !== activeNodeId) return
+		const container = workspaceScrollRef.current
+		if (!container) return
+		pendingWorkspaceScrollNodeIdRef.current = null
+		const offsets = rebuildWorkspaceNodeOffsets()
+		const cached = offsets.find((entry) => entry.nodeId === pending.nodeId)
+		if (!cached) return
+		const nextTop = Math.max(0, cached.offsetTop - Math.round(container.clientHeight * 0.16))
+		container.scrollTo({ top: nextTop, behavior: pending.behavior })
+	}, [activeNodeId, rebuildWorkspaceNodeOffsets])
+
 	useEffect(() => {
 		if (!followLive) return
 		const el = workspaceScrollRef.current
@@ -435,24 +527,12 @@ export function LiveView({
 			}
 			const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
 			setFollowLive(nearBottom)
-			const nodeEls = el.querySelectorAll<HTMLElement>('[data-node-id][data-start-ms]')
-			if (nodeEls.length === 0) return
-			const containerRect = el.getBoundingClientRect()
-			const probeY = containerRect.top + containerRect.height * 0.25
-			let bestMs: number | null = null
-			let bestDist = Number.POSITIVE_INFINITY
-			for (const nodeEl of nodeEls) {
-				const rawMs = nodeEl.dataset.startMs
-				if (!rawMs) continue
-				const ms = Number(rawMs)
-				if (!Number.isFinite(ms)) continue
-				const rect = nodeEl.getBoundingClientRect()
-				const dist = Math.abs(rect.top - probeY)
-				if (dist < bestDist) {
-					bestDist = dist
-					bestMs = ms
-				}
-			}
+			const offsets = workspaceOffsetsDirtyRef.current
+				? rebuildWorkspaceNodeOffsets()
+				: workspaceNodeOffsetsRef.current
+			if (offsets.length === 0) return
+			const probeY = el.scrollTop + el.clientHeight * 0.25
+			const bestMs = findClosestNodeMsByOffset(offsets, probeY)
 			if (bestMs === null) return
 			const targetMs = nearBottom ? timelineTotalMsRef.current : bestMs
 			setSyncedTimeMs(targetMs)
@@ -465,7 +545,7 @@ export function LiveView({
 				updateViewportFromTranscript()
 			}
 		})
-	}, [lockScroll, scrollTranscriptToMs, updateViewportFromTranscript])
+	}, [lockScroll, rebuildWorkspaceNodeOffsets, scrollTranscriptToMs, updateViewportFromTranscript])
 
 	const handleTimelineScrub = useCallback(
 		(targetMs: number, dragging: boolean) => {
@@ -493,6 +573,7 @@ export function LiveView({
 	)
 
 	const resetToLive = useCallback(() => {
+		pendingWorkspaceScrollNodeIdRef.current = null
 		setFollowLive(true)
 		setSyncedTimeMs(timelineTotalMsRef.current)
 		lockScroll('rail', 320)
@@ -621,6 +702,44 @@ export function LiveView({
 		},
 		[onUpdateTranslation],
 	)
+
+	const handleIdleKeepAlive = useCallback(() => {
+		const currentMeeting = meetingRef.current
+		if (!onKeepAlive || !currentMeeting) return
+		void onKeepAlive(currentMeeting.id).then(
+			() => notify(t('已重置静音检测计时，继续录制', 'Idle timer reset, continuing recording')),
+			(err) =>
+				toast.danger(
+					err instanceof Error ? err.message : t('重置计时失败', 'Failed to reset timer'),
+				),
+		)
+	}, [onKeepAlive, notify, t])
+
+	const handleAutoEndKeepRecording = useCallback(() => {
+		const currentMeeting = meetingRef.current
+		if (!currentMeeting) return
+		void onKeepAlive?.(currentMeeting.id)
+			.then(() => {
+				notify(t('已取消自动结束，继续录制', 'Auto-end cancelled; continuing recording'))
+			})
+			.catch(() => {})
+	}, [onKeepAlive, notify, t])
+
+	const handleEndMeetingNow = useCallback(() => {
+		const currentMeeting = meetingRef.current
+		if (!currentMeeting) return
+		void onEnd(currentMeeting.id).then(
+			() =>
+				notify(
+					t(
+						'录制已结束 · 音频已封存，终版纪要与标题正在后台生成',
+						'Recording ended · audio sealed, generating final notes',
+					),
+				),
+			(err) =>
+				toast.danger(err instanceof Error ? err.message : t('结束录制失败', 'Failed to end')),
+		)
+	}, [onEnd, notify, t])
 
 	const handleOpenSettings = useCallback(() => {
 		onOpenView('settings')
@@ -860,32 +979,8 @@ export function LiveView({
 				<IdleWarningBanner
 					warning={activeIdleWarning}
 					busyAction={busyAction}
-					onKeepAlive={() => {
-						if (!onKeepAlive) return
-						void onKeepAlive(meeting.id).then(
-							() =>
-								notify(t('已重置静音检测计时，继续录制', 'Idle timer reset, continuing recording')),
-							(err) =>
-								toast.danger(
-									err instanceof Error ? err.message : t('重置计时失败', 'Failed to reset timer'),
-								),
-						)
-					}}
-					onEndNow={() => {
-						void onEnd(meeting.id).then(
-							() =>
-								notify(
-									t(
-										'录制已结束 · 音频已封存，终版纪要与标题正在后台生成',
-										'Recording ended · audio sealed, generating final notes',
-									),
-								),
-							(err) =>
-								toast.danger(
-									err instanceof Error ? err.message : t('结束录制失败', 'Failed to end recording'),
-								),
-						)
-					}}
+					onKeepAlive={handleIdleKeepAlive}
+					onEndNow={handleEndMeetingNow}
 				/>
 			) : null}
 
@@ -1129,37 +1224,53 @@ export function LiveView({
 				<AutoEndPromptDialog
 					prompt={activeAutoEndPrompt}
 					busyAction={busyAction}
-					onKeepRecording={() => {
-						void onKeepAlive?.(meeting.id)
-							.then(() => {
-								notify(t('已取消自动结束，继续录制', 'Auto-end cancelled; continuing recording'))
-							})
-							.catch(() => {})
-					}}
-					onEndNow={() => {
-						void onEnd(meeting.id).then(
-							() => {
-								notify(
-									t(
-										'录制已结束 · 音频已封存，终版纪要与标题正在后台生成',
-										'Recording ended · audio sealed, generating final notes',
-									),
-								)
-							},
-							(err) => {
-								toast.danger(
-									err instanceof Error ? err.message : t('结束录制失败', 'Failed to end'),
-								)
-							},
-						)
-					}}
+					onKeepRecording={handleAutoEndKeepRecording}
+					onEndNow={handleEndMeetingNow}
 				/>
 			) : null}
 		</div>
 	)
 }
 
-function IdleWarningBanner({
+function useRemainingSeconds(autoEndAtMs: number): number {
+	const [remainingSec, setRemainingSec] = useState(() =>
+		Math.max(0, Math.ceil((autoEndAtMs - Date.now()) / 1000)),
+	)
+
+	useEffect(() => {
+		let timerId: number | null = null
+		const tick = () => {
+			const remainingMs = autoEndAtMs - Date.now()
+			const next = Math.max(0, Math.ceil(remainingMs / 1000))
+			setRemainingSec((prev) => (prev === next ? prev : next))
+			if (remainingMs <= 0) return
+			// Align wakeup to the next integer-second drop so the leaf renders at most once per second.
+			const nextDropMs = remainingMs - (next - 1) * 1000
+			timerId = window.setTimeout(tick, Math.max(20, Math.min(1000, nextDropMs)))
+		}
+		tick()
+		return () => {
+			if (timerId !== null) window.clearTimeout(timerId)
+		}
+	}, [autoEndAtMs])
+
+	return remainingSec
+}
+
+const IdleCountdownClock = memo(function IdleCountdownClock({
+	autoEndAtMs,
+}: {
+	autoEndAtMs: number
+}) {
+	const remainingSec = useRemainingSeconds(autoEndAtMs)
+	return (
+		<strong className="font-basalt-mono tabular-nums text-basalt-foreground">
+			{formatDurationClock(remainingSec)}
+		</strong>
+	)
+})
+
+const IdleWarningBanner = memo(function IdleWarningBanner({
 	warning,
 	busyAction,
 	onKeepAlive,
@@ -1171,15 +1282,6 @@ function IdleWarningBanner({
 	onEndNow: () => void
 }) {
 	const { isEn, t } = useI18n()
-	const [nowMs, setNowMs] = useState(() => Date.now())
-
-	useEffect(() => {
-		setNowMs(Date.now())
-		const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
-		return () => window.clearInterval(timer)
-	}, [warning.autoEndAtMs])
-
-	const remainingSec = Math.max(0, Math.ceil((warning.autoEndAtMs - nowMs) / 1000))
 	const idleMins = Math.max(1, Math.floor(warning.idleSec / 60))
 
 	return (
@@ -1190,17 +1292,12 @@ function IdleWarningBanner({
 					{isEn ? (
 						<>
 							No new transcript for {idleMins} min. Auto-ending in{' '}
-							<strong className="font-basalt-mono tabular-nums text-basalt-foreground">
-								{formatDurationClock(remainingSec)}
-							</strong>
+							<IdleCountdownClock autoEndAtMs={warning.autoEndAtMs} />
 						</>
 					) : (
 						<>
 							已连续 {idleMins} 分钟未检测到新转录，将于{' '}
-							<strong className="font-basalt-mono tabular-nums text-basalt-foreground">
-								{formatDurationClock(remainingSec)}
-							</strong>{' '}
-							后自动结束并成稿
+							<IdleCountdownClock autoEndAtMs={warning.autoEndAtMs} /> 后自动结束并成稿
 						</>
 					)}
 				</Text>
@@ -1226,9 +1323,53 @@ function IdleWarningBanner({
 			</div>
 		</div>
 	)
-}
+})
 
-function AutoEndPromptDialog({
+const AutoEndCountdownText = memo(function AutoEndCountdownText({
+	autoEndAtMs,
+}: {
+	autoEndAtMs: number
+}) {
+	const remainingSec = useRemainingSeconds(autoEndAtMs)
+	return (
+		<strong className="font-basalt-mono tabular-nums text-basalt-foreground">
+			{remainingSec}s
+		</strong>
+	)
+})
+
+const AutoEndCountdownProgress = memo(function AutoEndCountdownProgress({
+	autoEndAtMs,
+	countdownSec,
+}: {
+	autoEndAtMs: number
+	countdownSec: number
+}) {
+	const { t } = useI18n()
+	const remainingSec = useRemainingSeconds(autoEndAtMs)
+	const totalSec = Math.max(1, countdownSec)
+	const progressPct = Math.max(0, Math.min(100, Math.round((remainingSec / totalSec) * 100)))
+	return (
+		<Progress
+			size="sm"
+			value={progressPct}
+			aria-label={t('自动结束倒计时', 'Auto-end countdown')}
+		/>
+	)
+})
+
+const AutoEndConfirmLabel = memo(function AutoEndConfirmLabel({
+	autoEndAtMs,
+	isEn,
+}: {
+	autoEndAtMs: number
+	isEn: boolean
+}) {
+	const remainingSec = useRemainingSeconds(autoEndAtMs)
+	return <>{isEn ? `End & Summarize (${remainingSec}s)` : `结束并总结 (${remainingSec}s)`}</>
+})
+
+const AutoEndPromptDialog = memo(function AutoEndPromptDialog({
 	prompt,
 	busyAction,
 	onKeepRecording,
@@ -1240,18 +1381,6 @@ function AutoEndPromptDialog({
 	onEndNow: () => void
 }) {
 	const { isEn, t } = useI18n()
-	const [nowMs, setNowMs] = useState(() => Date.now())
-
-	useEffect(() => {
-		setNowMs(Date.now())
-		const timer = window.setInterval(() => setNowMs(Date.now()), 250)
-		return () => window.clearInterval(timer)
-	}, [prompt.autoEndAtMs])
-
-	const totalMs = Math.max(1000, prompt.countdownSec * 1000)
-	const remainingMs = Math.max(0, prompt.autoEndAtMs - nowMs)
-	const remainingSec = Math.max(0, Math.ceil(remainingMs / 1000))
-	const progressPct = Math.max(0, Math.min(100, Math.round((remainingMs / totalMs) * 100)))
 
 	return (
 		<Dialog
@@ -1270,18 +1399,13 @@ function AutoEndPromptDialog({
 						{isEn ? (
 							<>
 								Audio has stopped after closing remarks. Ending and summarizing automatically in{' '}
-								<strong className="font-basalt-mono tabular-nums text-basalt-foreground">
-									{remainingSec}s
-								</strong>{' '}
-								unless you choose to keep recording.
+								<AutoEndCountdownText autoEndAtMs={prompt.autoEndAtMs} /> unless you choose to keep
+								recording.
 							</>
 						) : (
 							<>
 								已检测到告别结束语义且声音停止，若无操作将于{' '}
-								<strong className="font-basalt-mono tabular-nums text-basalt-foreground">
-									{remainingSec}s
-								</strong>{' '}
-								后自动结束并总结会议。
+								<AutoEndCountdownText autoEndAtMs={prompt.autoEndAtMs} /> 后自动结束并总结会议。
 							</>
 						)}
 					</DialogDescription>
@@ -1295,10 +1419,9 @@ function AutoEndPromptDialog({
 							{prompt.reason}
 						</Text>
 					</div>
-					<Progress
-						size="sm"
-						value={progressPct}
-						aria-label={t('自动结束倒计时', 'Auto-end countdown')}
+					<AutoEndCountdownProgress
+						autoEndAtMs={prompt.autoEndAtMs}
+						countdownSec={prompt.countdownSec}
 					/>
 				</div>
 				<DialogFooter className="sm:flex-nowrap">
@@ -1316,13 +1439,13 @@ function AutoEndPromptDialog({
 						data-testid="auto-end-confirm-btn"
 						onClick={onEndNow}
 					>
-						{isEn ? `End & Summarize (${remainingSec}s)` : `结束并总结 (${remainingSec}s)`}
+						<AutoEndConfirmLabel autoEndAtMs={prompt.autoEndAtMs} isEn={isEn} />
 					</Button>
 				</DialogFooter>
 			</DialogContent>
 		</Dialog>
 	)
-}
+})
 
 const LiveAttendeesBar = memo(function LiveAttendeesBar({
 	attendees,
@@ -1518,6 +1641,14 @@ const MeetingTimelineRail = memo(function MeetingTimelineRail({
 }) {
 	const { t } = useI18n()
 	const trackRef = useRef<HTMLDivElement>(null)
+	const trackRectRef = useRef<{ top: number; height: number } | null>(null)
+	const draggingRef = useRef(false)
+	const pendingPointerRef = useRef<{ clientY: number; dragging: boolean } | null>(null)
+	const pointerRafRef = useRef<number | null>(null)
+	const totalMsRef = useRef(model.totalMs)
+	totalMsRef.current = model.totalMs
+	const onScrubRef = useRef(onScrub)
+	onScrubRef.current = onScrub
 	const [dragging, setDragging] = useState(false)
 	const [hoverRatio, setHoverRatio] = useState<number | null>(null)
 	const speakerLookup = useMemo(
@@ -1525,57 +1656,117 @@ const MeetingTimelineRail = memo(function MeetingTimelineRail({
 		[attendees, people, entities],
 	)
 
-	const ratioFromClientY = (clientY: number): number => {
+	const measureTrackRect = useCallback(() => {
 		const el = trackRef.current
-		if (!el) return 0
+		if (!el) return null
 		const rect = el.getBoundingClientRect()
-		if (rect.height <= 0) return 0
-		return Math.max(0, Math.min(1, (clientY - rect.top) / rect.height))
+		const cached = { top: rect.top, height: rect.height }
+		trackRectRef.current = cached
+		return cached
+	}, [])
+
+	useEffect(() => {
+		const el = trackRef.current
+		const invalidate = () => {
+			trackRectRef.current = null
+		}
+		let observer: ResizeObserver | null = null
+		if (el && typeof ResizeObserver !== 'undefined') {
+			observer = new ResizeObserver(invalidate)
+			observer.observe(el)
+		}
+		window.addEventListener('resize', invalidate)
+		return () => {
+			observer?.disconnect()
+			window.removeEventListener('resize', invalidate)
+			if (pointerRafRef.current !== null) {
+				window.cancelAnimationFrame(pointerRafRef.current)
+				pointerRafRef.current = null
+			}
+		}
+	}, [])
+
+	const handlePointerEnter = () => {
+		measureTrackRect()
 	}
 
 	const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
 		e.currentTarget.setPointerCapture(e.pointerId)
-		const ratio = ratioFromClientY(e.clientY)
+		const rect = measureTrackRect()
+		const ratio = rect ? computeTrackRatio(e.clientY, rect.top, rect.height) : 0
+		draggingRef.current = true
 		setDragging(true)
 		setHoverRatio(ratio)
-		onScrub(Math.round(ratio * model.totalMs), false)
+		onScrubRef.current(Math.round(ratio * totalMsRef.current), false)
 	}
 
 	const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-		const ratio = ratioFromClientY(e.clientY)
-		setHoverRatio(ratio)
-		if (dragging) {
-			onScrub(Math.round(ratio * model.totalMs), true)
-		}
+		pendingPointerRef.current = { clientY: e.clientY, dragging: draggingRef.current }
+		if (pointerRafRef.current !== null) return
+		pointerRafRef.current = window.requestAnimationFrame(() => {
+			pointerRafRef.current = null
+			const pending = pendingPointerRef.current
+			pendingPointerRef.current = null
+			if (!pending) return
+			const rect = trackRectRef.current ?? measureTrackRect()
+			const ratio = rect ? computeTrackRatio(pending.clientY, rect.top, rect.height) : 0
+			setHoverRatio(ratio)
+			if (pending.dragging && draggingRef.current) {
+				onScrubRef.current(Math.round(ratio * totalMsRef.current), true)
+			}
+		})
 	}
 
 	const handlePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
-		if (dragging) {
+		if (draggingRef.current) {
 			if (e.currentTarget.hasPointerCapture(e.pointerId)) {
 				e.currentTarget.releasePointerCapture(e.pointerId)
 			}
+			draggingRef.current = false
 			setDragging(false)
 		}
 	}
 
 	const activeRatio = hoverRatio
-	const activeBin =
-		activeRatio !== null && model.bins.length > 0
-			? model.bins[
-					Math.min(model.bins.length - 1, Math.max(0, Math.floor(activeRatio * model.bins.length)))
-				]
-			: null
+	const activeBin = findActiveTimelineBin(model.bins, activeRatio)
 	const activeMs =
 		activeRatio !== null ? Math.round(activeRatio * model.totalMs) : Math.round(syncedTimeMs)
 	const activeMarker =
-		activeRatio !== null
-			? ([...model.nodeMarkers].reverse().find((m) => m.startMs <= activeMs + 15_000) ??
-				model.nodeMarkers[0])
-			: null
-	const lensTop = Math.max(0, Math.min(92, viewportSpan.start * 100))
-	const lensHeight = Math.max(
-		8,
-		Math.min(100 - lensTop, (viewportSpan.end - viewportSpan.start) * 100),
+		activeRatio !== null ? findActiveNodeMarker(model.nodeMarkers, activeMs) : null
+	const { topPct: lensTop, heightPct: lensHeight } = computeTimelineLens(viewportSpan)
+
+	const railBars = useMemo(
+		() =>
+			model.bins.map((bin) => {
+				const track = bin.dominantTrack
+				const speaker = bin.dominantSpeaker
+				const hasSpeech = bin.density > 0 && speaker !== null && track !== null
+				const tone = hasSpeech ? speakerTone(track, speaker, speakerOrderMap) : ''
+				const widthPct = hasSpeech ? Math.round(18 + bin.density * 82) : 14
+				return (
+					<div key={bin.index} className="roso-rail-bin">
+						<span
+							className={`roso-rail-bar ${hasSpeech ? `is-voiced ${tone}` : 'is-silent'}`}
+							style={{ width: `${widthPct}%` }}
+						/>
+					</div>
+				)
+			}),
+		[model.bins, speakerOrderMap],
+	)
+
+	const railMarkers = useMemo(
+		() =>
+			model.nodeMarkers.map((marker) => (
+				<span
+					key={marker.nodeId}
+					className="roso-rail-node-mark"
+					style={{ top: `${Math.min(98, Math.max(2, marker.ratio * 100))}%` }}
+					title={`${marker.time} · ${marker.title}`}
+					aria-hidden="true"
+				/>
+			)),
+		[model.nodeMarkers],
 	)
 
 	return (
@@ -1599,12 +1790,21 @@ const MeetingTimelineRail = memo(function MeetingTimelineRail({
 				aria-valuenow={Math.round(syncedTimeMs / 1000)}
 				data-testid="meeting-timeline-track"
 				className="roso-rail-track"
+				onPointerEnter={handlePointerEnter}
 				onPointerDown={handlePointerDown}
 				onPointerMove={handlePointerMove}
 				onPointerUp={handlePointerUp}
 				onPointerCancel={handlePointerUp}
 				onPointerLeave={() => {
-					if (!dragging) setHoverRatio(null)
+					if (!draggingRef.current) {
+						if (pointerRafRef.current !== null) {
+							window.cancelAnimationFrame(pointerRafRef.current)
+							pointerRafRef.current = null
+						}
+						pendingPointerRef.current = null
+						trackRectRef.current = null
+						setHoverRatio(null)
+					}
 				}}
 				onKeyDown={(e) => {
 					const step = Math.max(5000, Math.round(model.totalMs * 0.05))
@@ -1630,32 +1830,10 @@ const MeetingTimelineRail = memo(function MeetingTimelineRail({
 				/>
 
 				<div className="roso-rail-bars" aria-hidden="true">
-					{model.bins.map((bin) => {
-						const track = bin.dominantTrack
-						const speaker = bin.dominantSpeaker
-						const hasSpeech = bin.density > 0 && speaker !== null && track !== null
-						const tone = hasSpeech ? speakerTone(track, speaker, speakerOrderMap) : ''
-						const widthPct = hasSpeech ? Math.round(18 + bin.density * 82) : 14
-						return (
-							<div key={bin.index} className="roso-rail-bin">
-								<span
-									className={`roso-rail-bar ${hasSpeech ? `is-voiced ${tone}` : 'is-silent'}`}
-									style={{ width: `${widthPct}%` }}
-								/>
-							</div>
-						)
-					})}
+					{railBars}
 				</div>
 
-				{model.nodeMarkers.map((marker) => (
-					<span
-						key={marker.nodeId}
-						className="roso-rail-node-mark"
-						style={{ top: `${Math.min(98, Math.max(2, marker.ratio * 100))}%` }}
-						title={`${marker.time} · ${marker.title}`}
-						aria-hidden="true"
-					/>
-				))}
+				{railMarkers}
 
 				{activeRatio !== null ? (
 					<>
