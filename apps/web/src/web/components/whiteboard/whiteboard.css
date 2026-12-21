@@ -1,8 +1,8 @@
 /* Full-screen Mico-inspired Candy Jelly + Aurora canvas styling for Rosō Whiteboard */
 
 .roso-wb-fullscreen {
-	--wb-glass: light-dark(oklch(1 0 0 / 0.72), oklch(0.215 0.026 282 / 0.76));
-	--wb-glass-strong: light-dark(oklch(1 0 0 / 0.9), oklch(0.245 0.028 282 / 0.9));
+	--wb-glass: light-dark(oklch(1 0 0 / 0.8), oklch(0.215 0.026 282 / 0.82));
+	--wb-glass-strong: light-dark(oklch(1 0 0 / 0.92), oklch(0.245 0.028 282 / 0.92));
 	--wb-glass-edge: light-dark(oklch(1 0 0 / 0.88), oklch(1 0 0 / 0.14));
 	--wb-gloss: light-dark(oklch(1 0 0 / 0.75), oklch(1 0 0 / 0.13));
 	--wb-hair: light-dark(oklch(0.4 0.06 285 / 0.11), oklch(1 0 0 / 0.11));
@@ -52,6 +52,7 @@
 	z-index: 0;
 	overflow: hidden;
 	pointer-events: none;
+	contain: strict;
 	background: light-dark(oklch(0.975 0.012 290), oklch(0.155 0.022 282));
 }
 
@@ -94,25 +95,28 @@
 	inset-block-end: -30vmax;
 }
 
+/* Static tiled grain inside backdrop avoids per-frame feTurbulence + mix-blend-mode readback */
 .roso-wb-grain {
 	position: absolute;
 	inset: 0;
-	z-index: 30;
+	z-index: 1;
 	inline-size: 100%;
 	block-size: 100%;
 	pointer-events: none;
 	opacity: 0.045;
-	mix-blend-mode: multiply;
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0.35 0 0 0 0 0.3 0 0 0 0 0.45 0 0 0 0.9 0'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E");
+	background-repeat: repeat;
+	background-size: 160px 160px;
 }
 
 .dark .roso-wb-grain,
 [data-mode='dark'] .roso-wb-grain,
 [data-theme='dark'] .roso-wb-grain {
-	mix-blend-mode: screen;
-	opacity: 0.025;
+	opacity: 0.028;
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0.92 0 0 0 0 0.9 0 0 0 0 1 0 0 0 0.85 0'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 
-/* Interactive full-bleed SVG canvas with dynamic Mico dot grid */
+/* Interactive full-bleed SVG canvas with decoupled dot grid and GPU-composited stage */
 .roso-wb-canvas-area {
 	position: relative;
 	z-index: 1;
@@ -122,6 +126,26 @@
 	height: 100%;
 	overflow: hidden;
 	user-select: none;
+	contain: layout style;
+}
+
+.roso-wb-grid {
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+	contain: strict;
+	background-image: radial-gradient(circle, var(--wb-dot) 1.2px, transparent 1.75px);
+	background-position: var(--wb-grid-x, 0px) var(--wb-grid-y, 0px);
+	background-size: var(--wb-grid-size, 24px) var(--wb-grid-size, 24px);
+}
+
+.roso-wb-stage {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	transform-origin: 0 0;
+	will-change: transform;
 }
 
 .roso-wb-svg {
@@ -130,9 +154,6 @@
 	height: 100%;
 	touch-action: none;
 	user-select: none;
-	background-image: radial-gradient(circle, var(--wb-dot) 1.2px, transparent 1.75px);
-	background-position: var(--wb-grid-x, 0px) var(--wb-grid-y, 0px);
-	background-size: var(--wb-grid-size, 24px) var(--wb-grid-size, 24px);
 }
 
 /* Floating Mico Frosted Glass HUD */
@@ -157,13 +178,14 @@
 	padding: 6px 12px;
 	border-radius: 18px;
 	background: var(--wb-glass);
-	-webkit-backdrop-filter: blur(22px) saturate(1.7);
-	backdrop-filter: blur(22px) saturate(1.7);
+	-webkit-backdrop-filter: blur(10px) saturate(1.35);
+	backdrop-filter: blur(10px) saturate(1.35);
 	box-shadow:
 		inset 0 0 0 1px var(--wb-glass-edge),
 		inset 0 1.5px 0 0 var(--wb-gloss),
 		0 20px 40px -24px var(--wb-shadow),
 		0 3px 8px -3px var(--wb-shadow);
+	contain: layout style;
 }
 
 .roso-wb-hud-bottom-right {
@@ -220,6 +242,7 @@
 	line-height: 1.55;
 	box-sizing: border-box;
 	overflow: hidden;
+	contain: layout style;
 }
 
 .roso-wb-sticky-head {
@@ -319,6 +342,7 @@
 	font-size: 13px;
 	line-height: 1.38;
 	text-align: center;
+	contain: layout style;
 }
 
 .roso-wb-node[data-shape='ellipse'] {
@@ -334,14 +358,21 @@
 	overflow: hidden;
 }
 
-/* Mico Tinted Glass Frame */
+/* Mico Tinted Glass Frame — layered SVG halo avoids per-frame drop-shadow re-blur */
+.roso-wb-frame-halo {
+	fill: none;
+	stroke: var(--j-glow);
+	stroke-opacity: 0.24;
+	stroke-width: 10;
+	pointer-events: none;
+}
+
 .roso-wb-frame-surface {
 	fill: var(--j-a);
 	fill-opacity: 0.16;
 	stroke: var(--j-edge);
 	stroke-opacity: 0.52;
 	stroke-width: 1.5;
-	filter: drop-shadow(0 12px 18px var(--j-glow));
 	pointer-events: none;
 }
 
@@ -392,6 +423,7 @@
 	font-size: 12.5px;
 	line-height: 1.5;
 	overflow: hidden;
+	contain: layout style;
 }
 
 .roso-wb-summary-headline {
@@ -424,6 +456,7 @@
 	font-size: 13px;
 	line-height: 1.5;
 	overflow: hidden;
+	contain: layout style;
 }
 
 .roso-wb-action-row {
@@ -468,8 +501,8 @@
 	border: 0;
 	border-radius: 20px;
 	background: var(--wb-glass);
-	-webkit-backdrop-filter: blur(22px) saturate(1.7);
-	backdrop-filter: blur(22px) saturate(1.7);
+	-webkit-backdrop-filter: blur(10px) saturate(1.35);
+	backdrop-filter: blur(10px) saturate(1.35);
 	box-shadow:
 		inset 0 0 0 1px var(--wb-glass-edge),
 		inset 0 1.5px 0 0 var(--wb-gloss),
@@ -477,6 +510,7 @@
 		0 3px 8px -3px var(--wb-shadow);
 	isolation: isolate;
 	outline: 0;
+	contain: layout style;
 }
 
 .roso-wb-minimap::before {

@@ -1,4 +1,5 @@
 import { Badge, Button, Text } from '@nocoo/basalt'
+import { memo } from 'react'
 import type { WhiteboardShape } from '../../../shared/whiteboard/types.ts'
 import { useI18n } from '../../i18n.tsx'
 
@@ -12,7 +13,7 @@ const STATUS_BADGE: Record<
 	info: { zh: '信息同步', en: 'Info', tone: 'info' },
 }
 
-export function TopicSummaryCard({
+export const TopicSummaryCard = memo(function TopicSummaryCard({
 	shape,
 	onInspectDetail,
 }: {
@@ -145,4 +146,4 @@ export function TopicSummaryCard({
 			) : null}
 		</div>
 	)
-}
+})

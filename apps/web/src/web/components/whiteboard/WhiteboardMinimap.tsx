@@ -1,5 +1,5 @@
 import type { KeyboardEvent, PointerEvent } from 'react'
-import { useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import type { WhiteboardShape } from '../../../shared/whiteboard/types.ts'
 import { whiteboardJellyStyle } from './micoPalette.ts'
 
@@ -15,6 +15,17 @@ interface Projection {
 	offsetY: number
 }
 
+interface WorldBounds {
+	minX: number
+	minY: number
+	maxX: number
+	maxY: number
+}
+
+export interface WhiteboardMinimapHandle {
+	updateViewportRect: (viewport: { x: number; y: number; zoom: number }) => void
+}
+
 function visibleWorldRect(
 	viewport: { x: number; y: number; zoom: number },
 	container: { width: number; height: number },
@@ -26,21 +37,14 @@ function visibleWorldRect(
 	return { left, top, right: left + width, bottom: top + height, width, height }
 }
 
-function computeProjection(
-	blocks: readonly WhiteboardShape[],
+function computeProjectionFromBounds(
+	bounds: WorldBounds,
 	visible: { left: number; top: number; right: number; bottom: number },
 ): Projection {
-	let minX = visible.left
-	let minY = visible.top
-	let maxX = visible.right
-	let maxY = visible.bottom
-
-	for (const s of blocks) {
-		minX = Math.min(minX, s.x)
-		minY = Math.min(minY, s.y - (s.type === 'frame' ? 40 : 0))
-		maxX = Math.max(maxX, s.x + s.w)
-		maxY = Math.max(maxY, s.y + s.h)
-	}
+	const minX = Math.min(bounds.minX, visible.left)
+	const minY = Math.min(bounds.minY, visible.top)
+	const maxX = Math.max(bounds.maxX, visible.right)
+	const maxY = Math.max(bounds.maxY, visible.bottom)
 
 	const spanX = Math.max(100, maxX - minX)
 	const spanY = Math.max(100, maxY - minY)
@@ -59,12 +63,14 @@ function overviewToWorld(proj: Projection, ox: number, oy: number): { x: number;
 	}
 }
 
-export function WhiteboardMinimap({
+export const WhiteboardMinimap = memo(function WhiteboardMinimap({
+	ref,
 	shapes,
 	viewport,
 	containerSize,
 	onViewportChange,
 }: {
+	ref?: React.Ref<WhiteboardMinimapHandle>
 	shapes: readonly WhiteboardShape[]
 	viewport: { x: number; y: number; zoom: number }
 	containerSize: { width: number; height: number }
@@ -72,7 +78,12 @@ export function WhiteboardMinimap({
 }) {
 	const [dragging, setDragging] = useState(false)
 	const frozenProjRef = useRef<Projection | null>(null)
+	const liveProjRef = useRef<Projection | null>(null)
 	const pointerIdRef = useRef<number | null>(null)
+	const svgRectRef = useRef<DOMRect | null>(null)
+	const vpRectRef = useRef<SVGRectElement>(null)
+	const pendingViewportRef = useRef<{ x: number; y: number; zoom: number } | null>(null)
+	const rafRef = useRef<number | null>(null)
 	const dragStartRef = useRef<{
 		ox: number
 		oy: number
@@ -82,19 +93,102 @@ export function WhiteboardMinimap({
 		moved: boolean
 	} | null>(null)
 
-	const blocks = useMemo(() => {
+	const { blocks, worldBounds } = useMemo(() => {
 		const nonText = shapes.filter((s) => s.type !== 'text')
-		return [
+		const ordered = [
 			...nonText.filter((s) => s.type === 'frame'),
 			...nonText.filter((s) => s.type !== 'frame'),
 		]
+		let minX = Number.POSITIVE_INFINITY
+		let minY = Number.POSITIVE_INFINITY
+		let maxX = Number.NEGATIVE_INFINITY
+		let maxY = Number.NEGATIVE_INFINITY
+		for (const s of ordered) {
+			minX = Math.min(minX, s.x)
+			minY = Math.min(minY, s.y - (s.type === 'frame' ? 40 : 0))
+			maxX = Math.max(maxX, s.x + s.w)
+			maxY = Math.max(maxY, s.y + s.h)
+		}
+		return {
+			blocks: ordered,
+			worldBounds: { minX, minY, maxX, maxY },
+		}
 	}, [shapes])
 
-	if (blocks.length === 0) return null
+	useEffect(() => {
+		return () => {
+			if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
+		}
+	}, [])
+
+	const applyViewportRect = useCallback(
+		(nextViewport: { x: number; y: number; zoom: number }, proj: Projection) => {
+			const rectEl = vpRectRef.current
+			if (!rectEl) return
+			const vis = visibleWorldRect(nextViewport, containerSize)
+			rectEl.setAttribute('x', String(proj.offsetX + (vis.left - proj.minX) * proj.scale))
+			rectEl.setAttribute('y', String(proj.offsetY + (vis.top - proj.minY) * proj.scale))
+			rectEl.setAttribute('width', String(Math.max(12, vis.width * proj.scale)))
+			rectEl.setAttribute('height', String(Math.max(10, vis.height * proj.scale)))
+		},
+		[containerSize],
+	)
+
+	useImperativeHandle(
+		ref,
+		() => ({
+			updateViewportRect(nextViewport) {
+				const proj = dragging ? frozenProjRef.current : liveProjRef.current
+				if (proj) applyViewportRect(nextViewport, proj)
+			},
+		}),
+		[applyViewportRect, dragging],
+	)
 
 	const visible = visibleWorldRect(viewport, containerSize)
-	const liveProjection = computeProjection(blocks, visible)
+	const liveProjection =
+		blocks.length > 0 ? computeProjectionFromBounds(worldBounds, visible) : null
 	const proj = dragging && frozenProjRef.current ? frozenProjRef.current : liveProjection
+	liveProjRef.current = proj
+
+	const blockElements = useMemo(() => {
+		if (!proj) return null
+		return blocks.map((s) => {
+			const bx = proj.offsetX + (s.x - proj.minX) * proj.scale
+			const by = proj.offsetY + (s.y - proj.minY) * proj.scale
+			const bw = Math.max(3, s.w * proj.scale)
+			const bh = Math.max(2.5, s.h * proj.scale)
+			const cls = `roso-wb-minimap-block${s.type === 'frame' ? ' is-frame' : ''}`
+			const style = whiteboardJellyStyle(s.color)
+			if (s.type === 'ellipse') {
+				return (
+					<ellipse
+						key={s.id}
+						cx={bx + bw / 2}
+						cy={by + bh / 2}
+						rx={bw / 2}
+						ry={bh / 2}
+						className={cls}
+						style={style}
+					/>
+				)
+			}
+			return (
+				<rect
+					key={s.id}
+					x={bx}
+					y={by}
+					width={bw}
+					height={bh}
+					rx={s.type === 'frame' ? 2.5 : 1.5}
+					className={cls}
+					style={style}
+				/>
+			)
+		})
+	}, [blocks, proj])
+
+	if (blocks.length === 0 || !proj) return null
 
 	const centerAtWorld = (
 		world: { x: number; y: number },
@@ -106,18 +200,35 @@ export function WhiteboardMinimap({
 	})
 
 	const pointInSvg = (e: PointerEvent<SVGSVGElement>): { ox: number; oy: number } => {
-		const rect = e.currentTarget.getBoundingClientRect()
+		const rect = svgRectRef.current ?? e.currentTarget.getBoundingClientRect()
 		return {
 			ox: ((e.clientX - rect.left) / Math.max(1, rect.width)) * OVERVIEW_W,
 			oy: ((e.clientY - rect.top) / Math.max(1, rect.height)) * OVERVIEW_H,
 		}
 	}
 
+	const flushPendingViewport = () => {
+		rafRef.current = null
+		const next = pendingViewportRef.current
+		pendingViewportRef.current = null
+		if (next) onViewportChange(next)
+	}
+
 	const finishDrag = (el: SVGSVGElement | null) => {
+		if (rafRef.current !== null) {
+			cancelAnimationFrame(rafRef.current)
+			rafRef.current = null
+		}
+		if (pendingViewportRef.current) {
+			const next = pendingViewportRef.current
+			pendingViewportRef.current = null
+			onViewportChange(next)
+		}
 		const pid = pointerIdRef.current
 		pointerIdRef.current = null
 		frozenProjRef.current = null
 		dragStartRef.current = null
+		svgRectRef.current = null
 		setDragging(false)
 		if (el && pid !== null && el.hasPointerCapture(pid)) {
 			el.releasePointerCapture(pid)
@@ -128,6 +239,7 @@ export function WhiteboardMinimap({
 		if (e.button !== 0 || pointerIdRef.current !== null) return
 		e.preventDefault()
 		e.stopPropagation()
+		svgRectRef.current = e.currentTarget.getBoundingClientRect()
 		const pt = pointInSvg(e)
 		frozenProjRef.current = liveProjection
 		pointerIdRef.current = e.pointerId
@@ -160,7 +272,12 @@ export function WhiteboardMinimap({
 			x: (startVis.left + startVis.right) / 2 + (curWorld.x - startWorld.x),
 			y: (startVis.top + startVis.bottom) / 2 + (curWorld.y - startWorld.y),
 		}
-		onViewportChange(centerAtWorld(nextCenter, start.startViewport.zoom))
+		const nextVp = centerAtWorld(nextCenter, start.startViewport.zoom)
+		pendingViewportRef.current = nextVp
+		applyViewportRect(nextVp, activeProj)
+		if (rafRef.current === null) {
+			rafRef.current = requestAnimationFrame(flushPendingViewport)
+		}
 	}
 
 	const handlePointerUp = (e: PointerEvent<SVGSVGElement>) => {
@@ -219,41 +336,17 @@ export function WhiteboardMinimap({
 					if (e.pointerId === pointerIdRef.current) finishDrag(e.currentTarget)
 				}}
 			>
-				{blocks.map((s) => {
-					const bx = proj.offsetX + (s.x - proj.minX) * proj.scale
-					const by = proj.offsetY + (s.y - proj.minY) * proj.scale
-					const bw = Math.max(3, s.w * proj.scale)
-					const bh = Math.max(2.5, s.h * proj.scale)
-					const cls = `roso-wb-minimap-block${s.type === 'frame' ? ' is-frame' : ''}`
-					const style = whiteboardJellyStyle(s.color)
-					if (s.type === 'ellipse') {
-						return (
-							<ellipse
-								key={s.id}
-								cx={bx + bw / 2}
-								cy={by + bh / 2}
-								rx={bw / 2}
-								ry={bh / 2}
-								className={cls}
-								style={style}
-							/>
-						)
-					}
-					return (
-						<rect
-							key={s.id}
-							x={bx}
-							y={by}
-							width={bw}
-							height={bh}
-							rx={s.type === 'frame' ? 2.5 : 1.5}
-							className={cls}
-							style={style}
-						/>
-					)
-				})}
-				<rect x={vx} y={vy} width={vw} height={vh} rx={3} className="roso-wb-minimap-viewport" />
+				{blockElements}
+				<rect
+					ref={vpRectRef}
+					x={vx}
+					y={vy}
+					width={vw}
+					height={vh}
+					rx={3}
+					className="roso-wb-minimap-viewport"
+				/>
 			</svg>
 		</button>
 	)
-}
+})

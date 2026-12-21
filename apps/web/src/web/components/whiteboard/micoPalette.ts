@@ -5,13 +5,13 @@ type JellyFamily = readonly [hue: number, chroma: string]
 export type JellyStyleVars = React.CSSProperties & Record<`--j-${string}`, string>
 
 function familyStyle([hue, chroma]: JellyFamily): JellyStyleVars {
-	return {
+	return Object.freeze({
 		'--j-a': `light-dark(oklch(0.968 calc(${chroma} * 0.5) ${hue} / 0.94), oklch(0.41 calc(${chroma} * 0.95) ${hue} / 0.84))`,
 		'--j-b': `light-dark(oklch(0.902 ${chroma} ${hue} / 0.94), oklch(0.305 ${chroma} ${hue} / 0.88))`,
 		'--j-edge': `light-dark(oklch(0.72 calc(${chroma} * 1.48) ${hue}), oklch(0.74 calc(${chroma} * 1.38) ${hue}))`,
 		'--j-ink': `light-dark(oklch(0.32 calc(${chroma} * 0.95) ${hue}), oklch(0.95 calc(${chroma} * 0.42) ${hue}))`,
 		'--j-glow': `light-dark(oklch(0.68 calc(${chroma} * 1.5) ${hue} / 0.42), oklch(0.62 calc(${chroma} * 1.5) ${hue} / 0.34))`,
-	}
+	})
 }
 
 // Ported directly from Mico's Candy Jelly oklch families
@@ -24,7 +24,7 @@ const JELLY_FAMILIES: Record<WhiteboardColorToken, JellyStyleVars> = {
 }
 
 export function whiteboardJellyStyle(color: WhiteboardColorToken): JellyStyleVars {
-	return { ...(JELLY_FAMILIES[color] ?? JELLY_FAMILIES.blue) }
+	return JELLY_FAMILIES[color] ?? JELLY_FAMILIES.blue
 }
 
 export const GRID_WORLD = 24

@@ -11,23 +11,31 @@ import {
 	X,
 } from '@nocoo/basalt/icons'
 import type React from 'react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { compileWhiteboardBoard } from '../../../shared/whiteboard/layout.ts'
 import {
 	WHITEBOARD_ENGINE_VERSION,
 	type WhiteboardArtifact,
+	type WhiteboardBoard,
 	type WhiteboardShape,
 } from '../../../shared/whiteboard/types.ts'
 import { useI18n } from '../../i18n.tsx'
 import { useSessionCommands } from '../../viewmodels/useMeetingSessionViewModel.ts'
 import { buildRoundedConnectorSvg, computeCanvasGrid, whiteboardJellyStyle } from './micoPalette.ts'
 import { TopicSummaryCard } from './TopicSummaryCard.tsx'
-import { WhiteboardMinimap } from './WhiteboardMinimap.tsx'
+import { WhiteboardMinimap, type WhiteboardMinimapHandle } from './WhiteboardMinimap.tsx'
 import './whiteboard.css'
 
 const MIN_ZOOM = 0.16
 const MAX_ZOOM = 2.4
+const WHEEL_COMMIT_DELAY_MS = 120
+
+interface Viewport {
+	x: number
+	y: number
+	zoom: number
+}
 
 function clampZoom(z: number): number {
 	return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z))
@@ -64,6 +72,325 @@ function fitViewport(
 	return { x, y, zoom }
 }
 
+function isShapeDimmed(shape: WhiteboardShape, selectedSpeakerKey: string | null): boolean {
+	if (!selectedSpeakerKey) return false
+	if (shape.id === 'board-header') return false
+	if (shape.type === 'frame') {
+		return !(shape.speakerKeys?.includes(selectedSpeakerKey) ?? false)
+	}
+	if (!shape.speakerKeys || shape.speakerKeys.length === 0) return true
+	return !shape.speakerKeys.includes(selectedSpeakerKey)
+}
+
+const WhiteboardWorld = memo(function WhiteboardWorld({
+	board,
+	selectedSpeakerKey,
+	onJumpToEvidence,
+	onInspectDetail,
+	t,
+}: {
+	board: WhiteboardBoard
+	selectedSpeakerKey: string | null
+	onJumpToEvidence: (turnId: string, quoteExcerpt?: string) => void
+	onInspectDetail: (shape: WhiteboardShape) => void
+	t: (zh: string, en: string) => string
+}) {
+	const compiled = useMemo(() => {
+		const frames = board.shapes.filter((s) => s.type === 'frame')
+		const nonFrames = board.shapes.filter((s) => s.type !== 'frame')
+		const connectors = board.connectors
+			.map((conn) => {
+				const geom = buildRoundedConnectorSvg(conn.points, 16)
+				if (!geom.d) return null
+				const badgeText = conn.label
+					? `${conn.orderBadge ? `[${conn.orderBadge}] ` : ''}${conn.label}`
+					: conn.orderBadge
+						? `[${conn.orderBadge}]`
+						: ''
+				return {
+					conn,
+					geom,
+					badgeText,
+					pillW: Math.max(38, badgeText.length * 10 + 18),
+					jStyle: { ...whiteboardJellyStyle(conn.color), color: 'var(--j-edge)' },
+				}
+			})
+			.filter((item): item is NonNullable<typeof item> => item !== null)
+		return { frames, nonFrames, connectors }
+	}, [board])
+
+	return (
+		<>
+			{compiled.frames.map((frame) => {
+				const jStyle = whiteboardJellyStyle(frame.color)
+				return (
+					<g
+						key={frame.id}
+						className={isShapeDimmed(frame, selectedSpeakerKey) ? 'roso-wb-dimmed' : undefined}
+					>
+						<foreignObject
+							x={frame.x + 6}
+							y={frame.y - 36}
+							width={Math.max(200, frame.w - 12)}
+							height={32}
+							pointerEvents="none"
+						>
+							<div className="roso-wb-frame-label">
+								<span className="truncate">{frame.title}</span>
+							</div>
+						</foreignObject>
+						<rect
+							x={frame.x}
+							y={frame.y + 3}
+							width={frame.w}
+							height={frame.h}
+							rx={18}
+							ry={18}
+							className="roso-wb-frame-halo"
+							style={jStyle}
+						/>
+						<rect
+							x={frame.x}
+							y={frame.y}
+							width={frame.w}
+							height={frame.h}
+							rx={18}
+							ry={18}
+							className="roso-wb-frame-surface"
+							style={jStyle}
+							vectorEffect="non-scaling-stroke"
+						/>
+					</g>
+				)
+			})}
+
+			{compiled.connectors.map(({ conn, geom, badgeText, pillW, jStyle }) => {
+				const dimmed =
+					selectedSpeakerKey !== null && !(conn.speakerKeys?.includes(selectedSpeakerKey) ?? false)
+				return (
+					<g key={conn.id} className={dimmed ? 'roso-wb-dimmed' : undefined} style={jStyle}>
+						<path
+							d={geom.d}
+							fill="none"
+							stroke="currentColor"
+							strokeWidth={2.75}
+							strokeLinecap="round"
+							strokeLinejoin="round"
+							strokeDasharray={conn.dashed ? '7 5' : undefined}
+						/>
+						{geom.arrowTip ? (
+							<path
+								d="M0 0L-10 -5.5L-10 5.5Z"
+								transform={`translate(${geom.arrowTip.x} ${geom.arrowTip.y}) rotate(${geom.arrowAngleDeg})`}
+								fill="currentColor"
+								stroke="currentColor"
+								strokeWidth={2}
+								strokeLinejoin="round"
+							/>
+						) : null}
+						{badgeText && geom.labelPos ? (
+							<g transform={`translate(${geom.labelPos.x} ${geom.labelPos.y})`}>
+								<rect
+									x={-pillW / 2}
+									y={-12}
+									width={pillW}
+									height={22}
+									rx={11}
+									className="roso-wb-edge-pill"
+								/>
+								<text
+									x={0}
+									y={3}
+									fontSize={11.5}
+									fontWeight={600}
+									textAnchor="middle"
+									fill="var(--wb-ink-2)"
+								>
+									{badgeText}
+								</text>
+							</g>
+						) : null}
+					</g>
+				)
+			})}
+
+			{compiled.nonFrames.map((shape) => {
+				const dimmed = isShapeDimmed(shape, selectedSpeakerKey)
+				const jStyle = whiteboardJellyStyle(shape.color)
+
+				if (shape.type === 'text') {
+					return (
+						<g key={shape.id} className={dimmed ? 'roso-wb-dimmed' : undefined}>
+							<text
+								x={shape.x}
+								y={shape.y + 34}
+								fontSize={shape.fontSize ?? 30}
+								fontWeight={shape.fontWeight ?? 700}
+								fill="var(--wb-ink)"
+							>
+								{shape.title}
+							</text>
+							<text x={shape.x} y={shape.y + 66} fontSize={14.5} fill="var(--wb-ink-2)">
+								{shape.text}
+							</text>
+						</g>
+					)
+				}
+
+				if (shape.type === 'rectangle' || shape.type === 'ellipse') {
+					const primaryEvidence = shape.evidenceRefs?.find((r) => Boolean(r.turnId))
+					const evTurnId = primaryEvidence?.turnId
+					return (
+						<foreignObject
+							key={shape.id}
+							x={shape.x}
+							y={shape.y}
+							width={shape.w}
+							height={shape.h}
+							overflow="visible"
+							pointerEvents="none"
+							className={dimmed ? 'roso-wb-dimmed' : undefined}
+						>
+							<div className="roso-wb-node" data-shape={shape.type} style={jStyle}>
+								<div className="roso-wb-node-title">{shape.text}</div>
+								{evTurnId ? (
+									<button
+										type="button"
+										data-interactive="true"
+										className="roso-wb-evidence-btn"
+										onClick={() => onJumpToEvidence(evTurnId, primaryEvidence?.quoteExcerpt)}
+									>
+										▶ {primaryEvidence?.at ?? t('溯源', 'Source')}
+									</button>
+								) : null}
+							</div>
+						</foreignObject>
+					)
+				}
+
+				if (shape.type === 'note') {
+					const primaryEvidence = shape.evidenceRefs?.find((r) => Boolean(r.turnId))
+					const evTurnId = primaryEvidence?.turnId
+					return (
+						<foreignObject
+							key={shape.id}
+							x={shape.x}
+							y={shape.y}
+							width={shape.w}
+							height={shape.h}
+							overflow="visible"
+							pointerEvents="none"
+							className={dimmed ? 'roso-wb-dimmed' : undefined}
+						>
+							<div className="roso-wb-sticky roso-wb-jelly" style={jStyle}>
+								<div className="roso-wb-sticky-head">
+									<span className="roso-wb-sticky-chip">{shape.label}</span>
+									{shape.hasOverflow ? (
+										<button
+											type="button"
+											data-interactive="true"
+											className="roso-wb-evidence-btn"
+											onClick={() => onInspectDetail(shape)}
+										>
+											{t('全文', 'Full')}
+										</button>
+									) : null}
+								</div>
+								<div className="roso-wb-sticky-body">{shape.text}</div>
+								<div className="roso-wb-sticky-foot">
+									{evTurnId ? (
+										<button
+											type="button"
+											data-interactive="true"
+											data-testid={`wb-jump-${shape.id}`}
+											className="roso-wb-evidence-btn"
+											onClick={() => onJumpToEvidence(evTurnId, primaryEvidence?.quoteExcerpt)}
+										>
+											▶ {primaryEvidence?.at ?? t('听原声', 'Play')}
+										</button>
+									) : (
+										<span className="opacity-70">{t('纪要依据', 'From notes')}</span>
+									)}
+								</div>
+							</div>
+						</foreignObject>
+					)
+				}
+
+				if (shape.type === 'summary-card') {
+					return (
+						<foreignObject
+							key={shape.id}
+							x={shape.x}
+							y={shape.y}
+							width={shape.w}
+							height={shape.h}
+							overflow="visible"
+							pointerEvents="none"
+							className={dimmed ? 'roso-wb-dimmed' : undefined}
+						>
+							<TopicSummaryCard shape={shape} onInspectDetail={onInspectDetail} />
+						</foreignObject>
+					)
+				}
+
+				if (shape.type === 'actions') {
+					return (
+						<foreignObject
+							key={shape.id}
+							x={shape.x}
+							y={shape.y}
+							width={shape.w}
+							height={shape.h}
+							overflow="visible"
+							pointerEvents="none"
+						>
+							<div className="roso-wb-actions roso-wb-jelly" style={whiteboardJellyStyle('green')}>
+								<div className="flex items-center justify-between gap-2">
+									<span className="text-[14px] font-bold">{shape.title}</span>
+									<Badge tone="neutral">{t('快照', 'Snapshot')}</Badge>
+								</div>
+								{(shape.items ?? []).length === 0 ? (
+									<div className="text-[12.5px] opacity-75">
+										{t('暂无行动项', 'No action items')}
+									</div>
+								) : (
+									<div className="space-y-1.5">
+										{(shape.items ?? []).map((item) => (
+											<div key={item.id} className="roso-wb-action-row">
+												<span
+													className={`roso-wb-action-box${item.done ? ' is-done' : ''}`}
+													aria-hidden="true"
+												>
+													{item.done ? <Check className="size-3" /> : null}
+												</span>
+												<span className={item.done ? 'line-through opacity-60' : ''}>
+													{item.text}
+													{item.owner ? ` (@${item.owner})` : ''}
+												</span>
+											</div>
+										))}
+									</div>
+								)}
+								{(shape.itemsOverflowCount ?? 0) > 0 ? (
+									<div className="mt-auto text-[11.5px] opacity-75">
+										{t(
+											`还有 ${shape.itemsOverflowCount} 条未展开，请回复盘页查看`,
+											`${shape.itemsOverflowCount} more in Review Notes`,
+										)}
+									</div>
+								) : null}
+							</div>
+						</foreignObject>
+					)
+				}
+
+				return null
+			})}
+		</>
+	)
+})
+
 export default function WhiteboardViewerModal({
 	open,
 	onOpenChange,
@@ -88,7 +415,7 @@ export default function WhiteboardViewerModal({
 	const [detailShape, setDetailShape] = useState<WhiteboardShape | null>(null)
 	const [showMinimap, setShowMinimap] = useState(true)
 	const [spacePressed, setSpacePressed] = useState(false)
-	const [viewport, setViewport] = useState({ x: 40, y: 90, zoom: 0.65 })
+	const [viewport, setViewport] = useState<Viewport>({ x: 40, y: 90, zoom: 0.65 })
 	const [containerSize, setContainerSize] = useState(() => ({
 		width: typeof window !== 'undefined' ? window.innerWidth : 1280,
 		height: typeof window !== 'undefined' ? window.innerHeight : 800,
@@ -99,6 +426,107 @@ export default function WhiteboardViewerModal({
 		null,
 	)
 	const containerRef = useRef<HTMLDivElement>(null)
+	const containerRectRef = useRef<{ left: number; top: number; width: number; height: number }>({
+		left: 0,
+		top: 0,
+		width: typeof window !== 'undefined' ? window.innerWidth : 1280,
+		height: typeof window !== 'undefined' ? window.innerHeight : 800,
+	})
+	const gridRef = useRef<HTMLDivElement>(null)
+	const stageRef = useRef<HTMLDivElement>(null)
+	const vpGroupRef = useRef<SVGGElement>(null)
+	const zoomPctRef = useRef<HTMLButtonElement>(null)
+	const minimapRef = useRef<WhiteboardMinimapHandle>(null)
+	const liveViewportRef = useRef<Viewport>({ x: 40, y: 90, zoom: 0.65 })
+	const committedViewportRef = useRef<Viewport>({ x: 40, y: 90, zoom: 0.65 })
+	const rafRef = useRef<number | null>(null)
+	const wheelCommitTimerRef = useRef<number | null>(null)
+
+	const cancelPendingWheelCommit = useCallback(() => {
+		if (wheelCommitTimerRef.current !== null) {
+			window.clearTimeout(wheelCommitTimerRef.current)
+			wheelCommitTimerRef.current = null
+		}
+	}, [])
+
+	const applyGridVars = useCallback((vp: Viewport) => {
+		const gridEl = gridRef.current
+		if (!gridEl) return
+		const grid = computeCanvasGrid(vp)
+		gridEl.style.setProperty('--wb-grid-size', `${grid.spacing}px`)
+		gridEl.style.setProperty('--wb-grid-x', `${grid.offsetX}px`)
+		gridEl.style.setProperty('--wb-grid-y', `${grid.offsetY}px`)
+	}, [])
+
+	const flushLiveTransform = useCallback(() => {
+		rafRef.current = null
+		const live = liveViewportRef.current
+		const committed = committedViewportRef.current
+		applyGridVars(live)
+		if (zoomPctRef.current) {
+			zoomPctRef.current.textContent = `${Math.round(live.zoom * 100)}%`
+		}
+		if (stageRef.current) {
+			// GPU delta transform avoids SVG layout/paint and React re-render during 120Hz pan/zoom
+			const s = live.zoom / committed.zoom
+			const tx = live.x - committed.x * s
+			const ty = live.y - committed.y * s
+			stageRef.current.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${s})`
+		}
+		minimapRef.current?.updateViewportRect(live)
+	}, [applyGridVars])
+
+	const scheduleLiveViewport = useCallback(
+		(next: Viewport) => {
+			liveViewportRef.current = next
+			if (rafRef.current === null) {
+				rafRef.current = requestAnimationFrame(flushLiveTransform)
+			}
+		},
+		[flushLiveTransform],
+	)
+
+	const commitViewport = useCallback(
+		(next: Viewport) => {
+			cancelPendingWheelCommit()
+			if (rafRef.current !== null) {
+				cancelAnimationFrame(rafRef.current)
+				rafRef.current = null
+			}
+			liveViewportRef.current = next
+			committedViewportRef.current = next
+			if (stageRef.current) {
+				stageRef.current.style.transform = ''
+			}
+			if (vpGroupRef.current) {
+				vpGroupRef.current.setAttribute(
+					'transform',
+					`translate(${next.x} ${next.y}) scale(${next.zoom})`,
+				)
+			}
+			applyGridVars(next)
+			if (zoomPctRef.current) {
+				zoomPctRef.current.textContent = `${Math.round(next.zoom * 100)}%`
+			}
+			setViewport(next)
+		},
+		[applyGridVars, cancelPendingWheelCommit],
+	)
+
+	const scheduleWheelCommit = useCallback(() => {
+		cancelPendingWheelCommit()
+		wheelCommitTimerRef.current = window.setTimeout(() => {
+			wheelCommitTimerRef.current = null
+			commitViewport(liveViewportRef.current)
+		}, WHEEL_COMMIT_DELAY_MS)
+	}, [cancelPendingWheelCommit, commitViewport])
+
+	useEffect(() => {
+		return () => {
+			cancelPendingWheelCommit()
+			if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
+		}
+	}, [cancelPendingWheelCommit])
 
 	// Automatically upgrade layout spacing for whiteboards generated with earlier engineVersion
 	const displayBoard = useMemo(() => {
@@ -137,8 +565,15 @@ export default function WhiteboardViewerModal({
 				const rect = containerRef.current?.getBoundingClientRect()
 				const w = rect?.width || window.innerWidth || 1280
 				const h = rect?.height || window.innerHeight || 800
+				containerRectRef.current = {
+					left: rect?.left ?? 0,
+					top: rect?.top ?? 0,
+					width: w,
+					height: h,
+				}
 				setContainerSize({ width: w, height: h })
-				setViewport(fitViewport(nextBoard.shapes, w, h))
+				const fitted = fitViewport(nextBoard.shapes, w, h)
+				commitViewport(fitted)
 			})
 			.catch((err) => {
 				if (controller.signal.aborted) return
@@ -153,7 +588,7 @@ export default function WhiteboardViewerModal({
 		return () => {
 			controller.abort()
 		}
-	}, [open, meetingId, runId, fetchWhiteboardArtifact, t])
+	}, [open, meetingId, runId, fetchWhiteboardArtifact, commitViewport, t])
 
 	useEffect(() => {
 		const el = containerRef.current
@@ -161,6 +596,12 @@ export default function WhiteboardViewerModal({
 		const updateSize = () => {
 			const rect = el.getBoundingClientRect()
 			if (rect.width > 0 && rect.height > 0) {
+				containerRectRef.current = {
+					left: rect.left,
+					top: rect.top,
+					width: rect.width,
+					height: rect.height,
+				}
 				setContainerSize({ width: rect.width, height: rect.height })
 			}
 		}
@@ -186,56 +627,60 @@ export default function WhiteboardViewerModal({
 
 	const zoomAtClientPoint = useCallback(
 		(factor: number, clientX: number, clientY: number) => {
-			const rect = containerRef.current?.getBoundingClientRect()
-			const anchorX = rect ? clientX - rect.left : containerSize.width / 2
-			const anchorY = rect ? clientY - rect.top : containerSize.height / 2
-			setViewport((prev) => {
-				const nextZoom = clampZoom(prev.zoom * factor)
-				const scale = nextZoom / prev.zoom
-				return {
-					x: anchorX - (anchorX - prev.x) * scale,
-					y: anchorY - (anchorY - prev.y) * scale,
-					zoom: nextZoom,
-				}
+			const rect = containerRectRef.current
+			const anchorX = clientX - rect.left
+			const anchorY = clientY - rect.top
+			const prev = liveViewportRef.current
+			const nextZoom = clampZoom(prev.zoom * factor)
+			const scale = nextZoom / prev.zoom
+			scheduleLiveViewport({
+				x: anchorX - (anchorX - prev.x) * scale,
+				y: anchorY - (anchorY - prev.y) * scale,
+				zoom: nextZoom,
 			})
+			scheduleWheelCommit()
 		},
-		[containerSize.height, containerSize.width],
+		[scheduleLiveViewport, scheduleWheelCommit],
 	)
 
 	const zoomAroundCenter = useCallback(
 		(factor: number) => {
-			const cx = containerSize.width / 2
-			const cy = containerSize.height / 2
-			setViewport((prev) => {
-				const nextZoom = clampZoom(prev.zoom * factor)
-				const scale = nextZoom / prev.zoom
-				return {
-					x: cx - (cx - prev.x) * scale,
-					y: cy - (cy - prev.y) * scale,
-					zoom: nextZoom,
-				}
+			const cx = containerRectRef.current.width / 2
+			const cy = containerRectRef.current.height / 2
+			const prev = liveViewportRef.current
+			const nextZoom = clampZoom(prev.zoom * factor)
+			const scale = nextZoom / prev.zoom
+			commitViewport({
+				x: cx - (cx - prev.x) * scale,
+				y: cy - (cy - prev.y) * scale,
+				zoom: nextZoom,
 			})
 		},
-		[containerSize.height, containerSize.width],
+		[commitViewport],
 	)
 
 	const resetTo100 = useCallback(() => {
-		const cx = containerSize.width / 2
-		const cy = containerSize.height / 2
-		setViewport((prev) => {
-			const scale = 1 / prev.zoom
-			return {
-				x: cx - (cx - prev.x) * scale,
-				y: cy - (cy - prev.y) * scale,
-				zoom: 1,
-			}
+		const cx = containerRectRef.current.width / 2
+		const cy = containerRectRef.current.height / 2
+		const prev = liveViewportRef.current
+		const scale = 1 / prev.zoom
+		commitViewport({
+			x: cx - (cx - prev.x) * scale,
+			y: cy - (cy - prev.y) * scale,
+			zoom: 1,
 		})
-	}, [containerSize.height, containerSize.width])
+	}, [commitViewport])
 
 	const handleFit = useCallback(() => {
 		if (!displayBoard) return
-		setViewport(fitViewport(displayBoard.shapes, containerSize.width, containerSize.height))
-	}, [displayBoard, containerSize])
+		commitViewport(
+			fitViewport(
+				displayBoard.shapes,
+				containerRectRef.current.width,
+				containerRectRef.current.height,
+			),
+		)
+	}, [displayBoard, commitViewport])
 
 	// Non-passive native wheel listener: smooth Mico exponential zoom + natural trackpad 2-finger pan
 	useEffect(() => {
@@ -257,13 +702,17 @@ export default function WhiteboardViewerModal({
 
 			if (e.shiftKey) {
 				const panDelta = Math.abs(dx) > Math.abs(dy) ? dx : dy
-				setViewport((prev) => ({ ...prev, x: prev.x - panDelta }))
+				const prev = liveViewportRef.current
+				scheduleLiveViewport({ ...prev, x: prev.x - panDelta })
+				scheduleWheelCommit()
 				return
 			}
 
 			// Trackpad horizontal/diagonal swipe pans smoothly; plain vertical wheel zooms gently like Mico
 			if (Math.abs(dx) > 0.5 && Math.abs(dx) > Math.abs(dy) * 0.35) {
-				setViewport((prev) => ({ ...prev, x: prev.x - dx, y: prev.y - dy }))
+				const prev = liveViewportRef.current
+				scheduleLiveViewport({ ...prev, x: prev.x - dx, y: prev.y - dy })
+				scheduleWheelCommit()
 				return
 			}
 
@@ -273,7 +722,7 @@ export default function WhiteboardViewerModal({
 
 		container.addEventListener('wheel', onWheel, { passive: false })
 		return () => container.removeEventListener('wheel', onWheel)
-	}, [open, zoomAtClientPoint])
+	}, [open, zoomAtClientPoint, scheduleLiveViewport, scheduleWheelCommit])
 
 	// Keyboard shortcuts: Escape, Fit (F), 100% (0), Zoom (+/-), Space pan, Arrow pan
 	useEffect(() => {
@@ -302,13 +751,17 @@ export default function WhiteboardViewerModal({
 				e.preventDefault()
 				zoomAroundCenter(0.87)
 			} else if (e.key === 'ArrowLeft') {
-				setViewport((p) => ({ ...p, x: p.x + 80 }))
+				const prev = liveViewportRef.current
+				commitViewport({ ...prev, x: prev.x + 80 })
 			} else if (e.key === 'ArrowRight') {
-				setViewport((p) => ({ ...p, x: p.x - 80 }))
+				const prev = liveViewportRef.current
+				commitViewport({ ...prev, x: prev.x - 80 })
 			} else if (e.key === 'ArrowUp') {
-				setViewport((p) => ({ ...p, y: p.y + 80 }))
+				const prev = liveViewportRef.current
+				commitViewport({ ...prev, y: prev.y + 80 })
 			} else if (e.key === 'ArrowDown') {
-				setViewport((p) => ({ ...p, y: p.y - 80 }))
+				const prev = liveViewportRef.current
+				commitViewport({ ...prev, y: prev.y - 80 })
 			}
 		}
 		const onKeyUp = (e: KeyboardEvent) => {
@@ -320,77 +773,93 @@ export default function WhiteboardViewerModal({
 			window.removeEventListener('keydown', onKeyDown)
 			window.removeEventListener('keyup', onKeyUp)
 		}
-	}, [open, detailShape, handleFit, onOpenChange, resetTo100, zoomAroundCenter])
+	}, [open, detailShape, handleFit, onOpenChange, resetTo100, zoomAroundCenter, commitViewport])
 
 	const activeSpeakers = useMemo(() => {
 		if (!artifact) return []
 		return artifact.semanticGraph.participants.filter((p) => p.identityKind !== 'mentioned_only')
 	}, [artifact])
 
-	const isShapeDimmed = (shape: WhiteboardShape): boolean => {
-		if (!selectedSpeakerKey) return false
-		if (shape.id === 'board-header') return false
-		if (shape.type === 'frame') {
-			return !(shape.speakerKeys?.includes(selectedSpeakerKey) ?? false)
-		}
-		if (!shape.speakerKeys || shape.speakerKeys.length === 0) return true
-		return !shape.speakerKeys.includes(selectedSpeakerKey)
-	}
+	const handleInspectDetail = useCallback((shape: WhiteboardShape) => {
+		setDetailShape(shape)
+	}, [])
 
-	const finishPan = (el: SVGSVGElement | null) => {
-		const pid = pointerIdRef.current
-		pointerIdRef.current = null
-		dragStartRef.current = null
-		setPanning(false)
-		if (el && pid !== null && el.hasPointerCapture(pid)) {
-			el.releasePointerCapture(pid)
-		}
-	}
+	const finishPan = useCallback(
+		(el: SVGSVGElement | null) => {
+			const pid = pointerIdRef.current
+			pointerIdRef.current = null
+			dragStartRef.current = null
+			setPanning(false)
+			commitViewport(liveViewportRef.current)
+			if (el && pid !== null && el.hasPointerCapture(pid)) {
+				el.releasePointerCapture(pid)
+			}
+		},
+		[commitViewport],
+	)
 
-	const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
-		const isMiddleButton = e.button === 1
-		if (e.button !== 0 && !isMiddleButton) return
-		const target = e.target as HTMLElement | null
-		if (
-			!isMiddleButton &&
-			!spacePressed &&
-			target?.closest('button, a, input, [data-interactive="true"]')
-		) {
-			return
-		}
-		e.preventDefault()
-		pointerIdRef.current = e.pointerId
-		e.currentTarget.setPointerCapture(e.pointerId)
-		setPanning(true)
-		dragStartRef.current = {
-			clientX: e.clientX,
-			clientY: e.clientY,
-			vx: viewport.x,
-			vy: viewport.y,
-		}
-	}
+	const handlePointerDown = useCallback(
+		(e: React.PointerEvent<SVGSVGElement>) => {
+			const isMiddleButton = e.button === 1
+			if (e.button !== 0 && !isMiddleButton) return
+			const target = e.target as HTMLElement | null
+			if (
+				!isMiddleButton &&
+				!spacePressed &&
+				target?.closest('button, a, input, [data-interactive="true"]')
+			) {
+				return
+			}
+			e.preventDefault()
+			cancelPendingWheelCommit()
+			if (containerRef.current) {
+				const rect = containerRef.current.getBoundingClientRect()
+				containerRectRef.current = {
+					left: rect.left,
+					top: rect.top,
+					width: rect.width,
+					height: rect.height,
+				}
+			}
+			pointerIdRef.current = e.pointerId
+			e.currentTarget.setPointerCapture(e.pointerId)
+			setPanning(true)
+			const cur = liveViewportRef.current
+			dragStartRef.current = {
+				clientX: e.clientX,
+				clientY: e.clientY,
+				vx: cur.x,
+				vy: cur.y,
+			}
+		},
+		[cancelPendingWheelCommit, spacePressed],
+	)
 
-	const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-		if (e.pointerId !== pointerIdRef.current || !dragStartRef.current) return
-		const dx = e.clientX - dragStartRef.current.clientX
-		const dy = e.clientY - dragStartRef.current.clientY
-		const vx = dragStartRef.current.vx
-		const vy = dragStartRef.current.vy
-		setViewport((prev) => ({
-			...prev,
-			x: vx + dx,
-			y: vy + dy,
-		}))
-	}
+	const handlePointerMove = useCallback(
+		(e: React.PointerEvent<SVGSVGElement>) => {
+			const start = dragStartRef.current
+			if (e.pointerId !== pointerIdRef.current || !start) return
+			const dx = e.clientX - start.clientX
+			const dy = e.clientY - start.clientY
+			scheduleLiveViewport({
+				x: start.vx + dx,
+				y: start.vy + dy,
+				zoom: liveViewportRef.current.zoom,
+			})
+		},
+		[scheduleLiveViewport],
+	)
 
 	if (!open || typeof document === 'undefined') return null
 
 	const grid = computeCanvasGrid(viewport)
-	const svgGridStyle = {
-		cursor: panning ? 'grabbing' : 'grab',
+	const gridStyle = {
 		'--wb-grid-size': `${grid.spacing}px`,
 		'--wb-grid-x': `${grid.offsetX}px`,
 		'--wb-grid-y': `${grid.offsetY}px`,
+	} as React.CSSProperties
+	const svgCursorStyle = {
+		cursor: panning ? 'grabbing' : 'grab',
 	} as React.CSSProperties
 
 	const content = (
@@ -401,7 +870,7 @@ export default function WhiteboardViewerModal({
 			className="roso-wb-fullscreen"
 			data-testid="whiteboard-fullscreen-dialog"
 		>
-			{/* Mico Aurora + Grain Backdrop */}
+			{/* Mico Aurora + Static Tiled Grain Backdrop */}
 			<div className="roso-wb-backdrop" aria-hidden="true">
 				<div className="roso-wb-aurora">
 					<i />
@@ -409,19 +878,8 @@ export default function WhiteboardViewerModal({
 					<i />
 					<i />
 				</div>
+				<div className="roso-wb-grain" />
 			</div>
-			<svg className="roso-wb-grain" aria-hidden="true">
-				<filter id="roso-wb-grain-filter">
-					<feTurbulence
-						type="fractalNoise"
-						baseFrequency="0.85"
-						numOctaves="2"
-						stitchTiles="stitch"
-					/>
-					<feColorMatrix values="0 0 0 0 0.35  0 0 0 0 0.3  0 0 0 0 0.45  0 0 0 0.9 0" />
-				</filter>
-				<rect width="100%" height="100%" filter="url(#roso-wb-grain-filter)" />
-			</svg>
 
 			{/* Floating Glass Top HUD */}
 			<div className="roso-wb-hud-top">
@@ -529,322 +987,47 @@ export default function WhiteboardViewerModal({
 					</div>
 				) : artifact && displayBoard ? (
 					<>
-						<svg
-							className="roso-wb-svg"
-							style={svgGridStyle}
-							aria-label={t('会议逻辑白板画布', 'Meeting logic whiteboard canvas')}
-							onPointerDown={handlePointerDown}
-							onPointerMove={handlePointerMove}
-							onPointerUp={(e) => {
-								if (e.pointerId === pointerIdRef.current) finishPan(e.currentTarget)
-							}}
-							onPointerCancel={(e) => {
-								if (e.pointerId === pointerIdRef.current) finishPan(e.currentTarget)
-							}}
-							onLostPointerCapture={(e) => {
-								if (e.pointerId === pointerIdRef.current) finishPan(e.currentTarget)
-							}}
-						>
-							<g
-								data-testid="whiteboard-viewport-group"
-								transform={`translate(${viewport.x} ${viewport.y}) scale(${viewport.zoom})`}
+						<div ref={gridRef} className="roso-wb-grid" style={gridStyle} aria-hidden="true" />
+						<div ref={stageRef} className="roso-wb-stage">
+							<svg
+								className="roso-wb-svg"
+								style={svgCursorStyle}
+								aria-label={t('会议逻辑白板画布', 'Meeting logic whiteboard canvas')}
+								onPointerDown={handlePointerDown}
+								onPointerMove={handlePointerMove}
+								onPointerUp={(e) => {
+									if (e.pointerId === pointerIdRef.current) finishPan(e.currentTarget)
+								}}
+								onPointerCancel={(e) => {
+									if (e.pointerId === pointerIdRef.current) finishPan(e.currentTarget)
+								}}
+								onLostPointerCapture={(e) => {
+									if (e.pointerId === pointerIdRef.current) finishPan(e.currentTarget)
+								}}
 							>
-								{/* Mico Tinted Glass Frames */}
-								{displayBoard.shapes
-									.filter((s) => s.type === 'frame')
-									.map((frame) => {
-										const jStyle = whiteboardJellyStyle(frame.color)
-										return (
-											<g
-												key={frame.id}
-												className={isShapeDimmed(frame) ? 'roso-wb-dimmed' : undefined}
-											>
-												<foreignObject
-													x={frame.x + 6}
-													y={frame.y - 36}
-													width={Math.max(200, frame.w - 12)}
-													height={32}
-													pointerEvents="none"
-												>
-													<div className="roso-wb-frame-label">
-														<span className="truncate">{frame.title}</span>
-													</div>
-												</foreignObject>
-												<rect
-													x={frame.x}
-													y={frame.y}
-													width={frame.w}
-													height={frame.h}
-													rx={18}
-													ry={18}
-													className="roso-wb-frame-surface"
-													style={jStyle}
-													vectorEffect="non-scaling-stroke"
-												/>
-											</g>
-										)
-									})}
-
-								{/* Mico Rounded Connectors + Matching Colored Arrowheads */}
-								{displayBoard.connectors.map((conn) => {
-									const dimmed =
-										selectedSpeakerKey !== null &&
-										!(conn.speakerKeys?.includes(selectedSpeakerKey) ?? false)
-									const geom = buildRoundedConnectorSvg(conn.points, 16)
-									if (!geom.d) return null
-									const jStyle = whiteboardJellyStyle(conn.color)
-									const badgeText = conn.label
-										? `${conn.orderBadge ? `[${conn.orderBadge}] ` : ''}${conn.label}`
-										: conn.orderBadge
-											? `[${conn.orderBadge}]`
-											: ''
-									const pillW = Math.max(38, badgeText.length * 10 + 18)
-									return (
-										<g
-											key={conn.id}
-											className={dimmed ? 'roso-wb-dimmed' : undefined}
-											style={{ ...jStyle, color: 'var(--j-edge)' }}
-										>
-											<path
-												d={geom.d}
-												fill="none"
-												stroke="currentColor"
-												strokeWidth={2.75}
-												strokeLinecap="round"
-												strokeLinejoin="round"
-												strokeDasharray={conn.dashed ? '7 5' : undefined}
-											/>
-											{geom.arrowTip ? (
-												<path
-													d="M0 0L-10 -5.5L-10 5.5Z"
-													transform={`translate(${geom.arrowTip.x} ${geom.arrowTip.y}) rotate(${geom.arrowAngleDeg})`}
-													fill="currentColor"
-													stroke="currentColor"
-													strokeWidth={2}
-													strokeLinejoin="round"
-												/>
-											) : null}
-											{badgeText && geom.labelPos ? (
-												<g transform={`translate(${geom.labelPos.x} ${geom.labelPos.y})`}>
-													<rect
-														x={-pillW / 2}
-														y={-12}
-														width={pillW}
-														height={22}
-														rx={11}
-														className="roso-wb-edge-pill"
-													/>
-													<text
-														x={0}
-														y={3}
-														fontSize={11.5}
-														fontWeight={600}
-														textAnchor="middle"
-														fill="var(--wb-ink-2)"
-													>
-														{badgeText}
-													</text>
-												</g>
-											) : null}
-										</g>
-									)
-								})}
-
-								{/* Shapes */}
-								{displayBoard.shapes
-									.filter((s) => s.type !== 'frame')
-									.map((shape) => {
-										const dimmed = isShapeDimmed(shape)
-										const jStyle = whiteboardJellyStyle(shape.color)
-
-										if (shape.type === 'text') {
-											return (
-												<g key={shape.id} className={dimmed ? 'roso-wb-dimmed' : undefined}>
-													<text
-														x={shape.x}
-														y={shape.y + 34}
-														fontSize={shape.fontSize ?? 30}
-														fontWeight={shape.fontWeight ?? 700}
-														fill="var(--wb-ink)"
-													>
-														{shape.title}
-													</text>
-													<text x={shape.x} y={shape.y + 66} fontSize={14.5} fill="var(--wb-ink-2)">
-														{shape.text}
-													</text>
-												</g>
-											)
-										}
-
-										if (shape.type === 'rectangle' || shape.type === 'ellipse') {
-											const primaryEvidence = shape.evidenceRefs?.find((r) => Boolean(r.turnId))
-											const evTurnId = primaryEvidence?.turnId
-											return (
-												<foreignObject
-													key={shape.id}
-													x={shape.x}
-													y={shape.y}
-													width={shape.w}
-													height={shape.h}
-													overflow="visible"
-													pointerEvents="none"
-													className={dimmed ? 'roso-wb-dimmed' : undefined}
-												>
-													<div className="roso-wb-node" data-shape={shape.type} style={jStyle}>
-														<div className="roso-wb-node-title">{shape.text}</div>
-														{evTurnId ? (
-															<button
-																type="button"
-																data-interactive="true"
-																className="roso-wb-evidence-btn"
-																onClick={() =>
-																	onJumpToEvidence(evTurnId, primaryEvidence?.quoteExcerpt)
-																}
-															>
-																▶ {primaryEvidence?.at ?? t('溯源', 'Source')}
-															</button>
-														) : null}
-													</div>
-												</foreignObject>
-											)
-										}
-
-										if (shape.type === 'note') {
-											const primaryEvidence = shape.evidenceRefs?.find((r) => Boolean(r.turnId))
-											const evTurnId = primaryEvidence?.turnId
-											return (
-												<foreignObject
-													key={shape.id}
-													x={shape.x}
-													y={shape.y}
-													width={shape.w}
-													height={shape.h}
-													overflow="visible"
-													pointerEvents="none"
-													className={dimmed ? 'roso-wb-dimmed' : undefined}
-												>
-													<div className="roso-wb-sticky roso-wb-jelly" style={jStyle}>
-														<div className="roso-wb-sticky-head">
-															<span className="roso-wb-sticky-chip">{shape.label}</span>
-															{shape.hasOverflow ? (
-																<button
-																	type="button"
-																	data-interactive="true"
-																	className="roso-wb-evidence-btn"
-																	onClick={() => setDetailShape(shape)}
-																>
-																	{t('全文', 'Full')}
-																</button>
-															) : null}
-														</div>
-														<div className="roso-wb-sticky-body">{shape.text}</div>
-														<div className="roso-wb-sticky-foot">
-															{evTurnId ? (
-																<button
-																	type="button"
-																	data-interactive="true"
-																	data-testid={`wb-jump-${shape.id}`}
-																	className="roso-wb-evidence-btn"
-																	onClick={() =>
-																		onJumpToEvidence(evTurnId, primaryEvidence?.quoteExcerpt)
-																	}
-																>
-																	▶ {primaryEvidence?.at ?? t('听原声', 'Play')}
-																</button>
-															) : (
-																<span className="opacity-70">{t('纪要依据', 'From notes')}</span>
-															)}
-														</div>
-													</div>
-												</foreignObject>
-											)
-										}
-
-										if (shape.type === 'summary-card') {
-											return (
-												<foreignObject
-													key={shape.id}
-													x={shape.x}
-													y={shape.y}
-													width={shape.w}
-													height={shape.h}
-													overflow="visible"
-													pointerEvents="none"
-													className={dimmed ? 'roso-wb-dimmed' : undefined}
-												>
-													<TopicSummaryCard
-														shape={shape}
-														onInspectDetail={(s) => setDetailShape(s)}
-													/>
-												</foreignObject>
-											)
-										}
-
-										if (shape.type === 'actions') {
-											return (
-												<foreignObject
-													key={shape.id}
-													x={shape.x}
-													y={shape.y}
-													width={shape.w}
-													height={shape.h}
-													overflow="visible"
-													pointerEvents="none"
-												>
-													<div
-														className="roso-wb-actions roso-wb-jelly"
-														style={whiteboardJellyStyle('green')}
-													>
-														<div className="flex items-center justify-between gap-2">
-															<span className="text-[14px] font-bold">{shape.title}</span>
-															<Badge tone="neutral">{t('快照', 'Snapshot')}</Badge>
-														</div>
-														{(shape.items ?? []).length === 0 ? (
-															<div className="text-[12.5px] opacity-75">
-																{t('暂无行动项', 'No action items')}
-															</div>
-														) : (
-															<div className="space-y-1.5">
-																{(shape.items ?? []).map((item) => (
-																	<div key={item.id} className="roso-wb-action-row">
-																		<span
-																			className={`roso-wb-action-box${item.done ? ' is-done' : ''}`}
-																			aria-hidden="true"
-																		>
-																			{item.done ? <Check className="size-3" /> : null}
-																		</span>
-																		<span className={item.done ? 'line-through opacity-60' : ''}>
-																			{item.text}
-																			{item.owner ? ` (@${item.owner})` : ''}
-																		</span>
-																	</div>
-																))}
-															</div>
-														)}
-														{(shape.itemsOverflowCount ?? 0) > 0 ? (
-															<div className="mt-auto text-[11.5px] opacity-75">
-																{t(
-																	`还有 ${shape.itemsOverflowCount} 条未展开，请回复盘页查看`,
-																	`${shape.itemsOverflowCount} more in Review Notes`,
-																)}
-															</div>
-														) : null}
-													</div>
-												</foreignObject>
-											)
-										}
-
-										return null
-									})}
-							</g>
-						</svg>
+								<g
+									ref={vpGroupRef}
+									data-testid="whiteboard-viewport-group"
+									transform={`translate(${viewport.x} ${viewport.y}) scale(${viewport.zoom})`}
+								>
+									<WhiteboardWorld
+										board={displayBoard}
+										selectedSpeakerKey={selectedSpeakerKey}
+										onJumpToEvidence={onJumpToEvidence}
+										onInspectDetail={handleInspectDetail}
+										t={t}
+									/>
+								</g>
+							</svg>
+						</div>
 
 						{showMinimap ? (
 							<WhiteboardMinimap
+								ref={minimapRef}
 								shapes={displayBoard.shapes}
 								viewport={viewport}
 								containerSize={containerSize}
-								onViewportChange={setViewport}
+								onViewportChange={commitViewport}
 							/>
 						) : null}
 
@@ -860,6 +1043,7 @@ export default function WhiteboardViewerModal({
 									onClick={() => zoomAroundCenter(0.87)}
 								/>
 								<button
+									ref={zoomPctRef}
 									type="button"
 									data-testid="whiteboard-zoom-pct"
 									className="min-w-12 cursor-pointer rounded-md border-0 bg-transparent px-1 py-1 text-center font-basalt-mono text-xs font-semibold tabular-nums hover:bg-black/5 dark:hover:bg-white/10"

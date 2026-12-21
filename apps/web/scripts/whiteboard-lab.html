@@ -1,0 +1,732 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<title>Rosō Whiteboard Perf Lab</title>
+		<link rel="stylesheet" href="/whiteboard.css" />
+		<style>
+			html,
+			body {
+				margin: 0;
+				padding: 0;
+				width: 100%;
+				height: 100%;
+				overflow: hidden;
+				font-size: 14px;
+			}
+			.lab-pill-btn {
+				display: inline-flex;
+				align-items: center;
+				gap: 4px;
+				border: 0;
+				border-radius: 10px;
+				padding: 4px 10px;
+				background: transparent;
+				color: var(--wb-ink);
+				font: inherit;
+				font-size: 12px;
+				font-weight: 600;
+				cursor: pointer;
+			}
+			.lab-pill-btn.is-active {
+				background: var(--wb-accent);
+				color: #fff;
+			}
+			.lab-dot {
+				width: 8px;
+				height: 8px;
+				border-radius: 999px;
+				display: inline-block;
+				background: var(--j-edge);
+			}
+			.lab-title {
+				font-size: 14px;
+				font-weight: 700;
+				white-space: nowrap;
+				overflow: hidden;
+				text-overflow: ellipsis;
+			}
+			.lab-sub {
+				font-size: 11px;
+				opacity: 0.65;
+				white-space: nowrap;
+				overflow: hidden;
+				text-overflow: ellipsis;
+			}
+			.lab-badge {
+				display: inline-flex;
+				align-items: center;
+				padding: 1px 7px;
+				border-radius: 999px;
+				font-size: 11px;
+				font-weight: 600;
+				background: var(--wb-accent-soft);
+				color: var(--wb-accent);
+			}
+			.lab-summary-head {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				gap: 8px;
+			}
+			.lab-list {
+				margin: 0;
+				padding-left: 16px;
+				font-size: 12px;
+				line-height: 1.45;
+			}
+			.lab-metrics {
+				display: grid;
+				grid-template-columns: repeat(3, minmax(0, 1fr));
+				gap: 8px;
+			}
+			.lab-zoom-pct {
+				min-width: 48px;
+				border: 0;
+				background: transparent;
+				color: var(--wb-ink);
+				font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+				font-size: 12px;
+				font-weight: 600;
+				font-variant-numeric: tabular-nums;
+				text-align: center;
+				cursor: pointer;
+			}
+		</style>
+	</head>
+	<body>
+		<div id="app" role="dialog" aria-modal="true" class="roso-wb-fullscreen">
+			<div class="roso-wb-backdrop" aria-hidden="true">
+				<div class="roso-wb-aurora"><i></i><i></i><i></i><i></i></div>
+				<div id="grain-slot-back"></div>
+			</div>
+			<div id="grain-slot-front"></div>
+
+			<div class="roso-wb-hud-top">
+				<div class="roso-wb-glass-pill" style="max-width: min(42vw, 520px)">
+					<div style="min-width: 0">
+						<div class="lab-title" id="lab-board-title">Q4 架构评审 · 性能实验室</div>
+						<div class="lab-sub">拖动画布平移 · 滚轮/捏合缩放 · 点击便签时间听原声</div>
+					</div>
+				</div>
+				<div class="roso-wb-glass-pill" id="speaker-filter"></div>
+				<div class="roso-wb-glass-pill">
+					<button class="lab-pill-btn" id="btn-fit" type="button">适配</button>
+					<button class="lab-pill-btn" id="btn-mode" type="button">主题</button>
+				</div>
+			</div>
+
+			<div class="roso-wb-canvas-area" id="canvas-root">
+				<div id="grid-layer"></div>
+				<div id="stage-wrap" style="width: 100%; height: 100%">
+					<svg class="roso-wb-svg" id="wb-svg">
+						<g id="vp-group" data-testid="whiteboard-viewport-group"></g>
+					</svg>
+				</div>
+
+				<button
+					type="button"
+					class="roso-wb-minimap"
+					id="minimap-btn"
+					data-testid="whiteboard-minimap"
+					aria-label="Whiteboard minimap"
+				>
+					<svg class="roso-wb-minimap-svg" id="minimap-svg" viewBox="0 0 194 126"></svg>
+				</button>
+
+				<div class="roso-wb-hud-bottom-right">
+					<div class="roso-wb-glass-pill">
+						<button class="lab-pill-btn" id="btn-zoom-out" type="button">−</button>
+						<button
+							class="lab-zoom-pct"
+							id="zoom-pct"
+							data-testid="whiteboard-zoom-pct"
+							type="button"
+						>
+							65%
+						</button>
+						<button class="lab-pill-btn" id="btn-zoom-in" type="button">+</button>
+					</div>
+				</div>
+			</div>
+		</div>
+
+		<script>
+			const SVG_NS = 'http://www.w3.org/2000/svg'
+			const params = new URLSearchParams(location.search)
+			const mode = params.get('mode') === 'dark' ? 'dark' : 'light'
+			const nodeCount = Math.max(20, Math.min(240, Number(params.get('nodes') || '100')))
+			const driver = params.get('driver') === 'gpu' ? 'gpu' : 'attr'
+			const grainMode = params.get('grain') || (driver === 'gpu' ? 'tile' : 'svg')
+
+			if (mode === 'dark') {
+				document.documentElement.classList.add('dark')
+				document.documentElement.setAttribute('data-mode', 'dark')
+			}
+
+			const JELLY = {
+				blue: [236, '0.088'],
+				green: [162, '0.095'],
+				yellow: [96, '0.12'],
+				pink: [8, '0.105'],
+				ink: [286, '0.075'],
+			}
+			const COLORS = ['blue', 'green', 'yellow', 'pink', 'ink']
+			const SPEAKERS = [
+				{ key: 'lin', name: '林川', color: 'blue' },
+				{ key: 'zhou', name: '周悦', color: 'green' },
+				{ key: 'chen', name: '陈默', color: 'yellow' },
+				{ key: 'song', name: '宋知夏', color: 'pink' },
+			]
+
+			function applyJelly(el, color) {
+				const [h, c] = JELLY[color] || JELLY.blue
+				el.style.setProperty(
+					'--j-a',
+					`light-dark(oklch(0.968 calc(${c} * 0.5) ${h} / 0.94), oklch(0.41 calc(${c} * 0.95) ${h} / 0.84))`,
+				)
+				el.style.setProperty(
+					'--j-b',
+					`light-dark(oklch(0.902 ${c} ${h} / 0.94), oklch(0.305 ${c} ${h} / 0.88))`,
+				)
+				el.style.setProperty(
+					'--j-edge',
+					`light-dark(oklch(0.72 calc(${c} * 1.48) ${h}), oklch(0.74 calc(${c} * 1.38) ${h}))`,
+				)
+				el.style.setProperty(
+					'--j-ink',
+					`light-dark(oklch(0.32 calc(${c} * 0.95) ${h}), oklch(0.95 calc(${c} * 0.42) ${h}))`,
+				)
+				el.style.setProperty(
+					'--j-glow',
+					`light-dark(oklch(0.68 calc(${c} * 1.5) ${h} / 0.42), oklch(0.62 calc(${c} * 1.5) ${h} / 0.34))`,
+				)
+			}
+
+			function svgEl(tag, attrs = {}) {
+				const el = document.createElementNS(SVG_NS, tag)
+				for (const [k, v] of Object.entries(attrs)) {
+					el.setAttribute(k, String(v))
+				}
+				return el
+			}
+
+			function mountGrain() {
+				const front = document.getElementById('grain-slot-front')
+				const back = document.getElementById('grain-slot-back')
+				front.innerHTML = ''
+				back.innerHTML = ''
+				if (grainMode === 'svg') {
+					const g = svgEl('svg', { class: 'roso-wb-grain', 'aria-hidden': 'true' })
+					const f = svgEl('filter', { id: 'roso-wb-grain-filter' })
+					f.appendChild(
+						svgEl('feTurbulence', {
+							type: 'fractalNoise',
+							baseFrequency: '0.85',
+							numOctaves: '2',
+							stitchTiles: 'stitch',
+						}),
+					)
+					f.appendChild(
+						svgEl('feColorMatrix', {
+							values: '0 0 0 0 0.35  0 0 0 0 0.3  0 0 0 0 0.45  0 0 0 0.9 0',
+						}),
+					)
+					g.appendChild(f)
+					g.appendChild(
+						svgEl('rect', { width: '100%', height: '100%', filter: 'url(#roso-wb-grain-filter)' }),
+					)
+					front.appendChild(g)
+				} else {
+					const div = document.createElement('div')
+					div.className = 'roso-wb-grain'
+					div.setAttribute('aria-hidden', 'true')
+					back.appendChild(div)
+				}
+			}
+
+			const filterEl = document.getElementById('speaker-filter')
+			const allBtn = document.createElement('button')
+			allBtn.className = 'lab-pill-btn is-active'
+			allBtn.textContent = '全部人物'
+			filterEl.appendChild(allBtn)
+			for (const sp of SPEAKERS) {
+				const btn = document.createElement('button')
+				btn.className = 'lab-pill-btn'
+				const dot = document.createElement('span')
+				dot.className = 'lab-dot'
+				applyJelly(dot, sp.color)
+				btn.appendChild(dot)
+				btn.appendChild(document.createTextNode(sp.name))
+				filterEl.appendChild(btn)
+			}
+
+			const shapes = []
+			const connectors = []
+			const framesCount = Math.max(4, Math.ceil(nodeCount / 16))
+			const cols = Math.ceil(Math.sqrt(framesCount * 1.4))
+			const frameW = 920
+			const frameH = 620
+			const gapX = 110
+			const gapY = 120
+			const topicTitles = [
+				'渲染管线与合成层',
+				'音频双轨与延迟预算',
+				'白板布局与自动避障',
+				'会议记忆与证据溯源',
+				'增量同步与冲突解决',
+				'多语言转写质量评测',
+				'离线存储与索引策略',
+				'权限模型与插件沙箱',
+			]
+			const claims = [
+				'将缩放与平移迁移到 GPU 合成层后，高分屏连续拖拽无明显掉帧。',
+				'需要保持毛玻璃 HUD 的通透质感，同时控制采样半径降低 GPU 负载。',
+				'保留每个议题的颜色语义和证据时间戳跳转能力，不能为了性能砍视觉。',
+				'大白板超过 80 个节点时，小地图投影缓存可以显著减少每帧 DOM 计算。',
+			]
+
+			shapes.push({
+				id: 'exec-card',
+				type: 'summary-card',
+				x: 60,
+				y: 120,
+				w: 360,
+				h: 340,
+				color: 'ink',
+				title: '全局结论',
+				exec: true,
+			})
+
+			let remaining = nodeCount - 1
+			for (let f = 0; f < framesCount && remaining > 0; f++) {
+				const col = f % cols
+				const row = Math.floor(f / cols)
+				const fx = 480 + col * (frameW + gapX)
+				const fy = 120 + row * (frameH + gapY)
+				const fColor = COLORS[f % COLORS.length]
+				shapes.push({
+					id: `frame-${f}`,
+					type: 'frame',
+					x: fx,
+					y: fy,
+					w: frameW,
+					h: frameH,
+					color: fColor,
+					title: `${f + 1}. ${topicTitles[f % topicTitles.length]}`,
+				})
+				remaining--
+				const sumId = `sum-${f}`
+				if (remaining > 0) {
+					shapes.push({
+						id: sumId,
+						type: 'summary-card',
+						x: fx + 570,
+						y: fy + 36,
+						w: 320,
+						h: 290,
+						color: fColor,
+						title: `${topicTitles[f % topicTitles.length]} · 小结`,
+					})
+					remaining--
+				}
+				const itemsInFrame = Math.min(
+					remaining,
+					Math.ceil((nodeCount - framesCount - 1) / framesCount),
+				)
+				for (let i = 0; i < itemsInFrame; i++) {
+					const ic = i % 3
+					const ir = Math.floor(i / 3)
+					const id = `n-${f}-${i}`
+					const isLogic = i % 3 === 1
+					const isEllipse = i % 6 === 4
+					const nx = fx + 28 + ic * 176
+					const ny = fy + 36 + ir * 140
+					const nw = isLogic ? 156 : 162
+					const nh = isLogic ? 84 : 122
+					const sp = SPEAKERS[(f + i) % SPEAKERS.length]
+					shapes.push({
+						id,
+						type: isLogic ? (isEllipse ? 'ellipse' : 'rectangle') : 'note',
+						x: nx,
+						y: ny,
+						w: nw,
+						h: nh,
+						color: sp.color,
+						label: sp.name,
+						text: isLogic ? `关键节点 ${f + 1}.${i + 1}` : claims[(f + i) % claims.length],
+						at: `0${(f + i) % 9}:1${i % 6}`,
+					})
+					remaining--
+					if (i > 0) {
+						connectors.push({
+							id: `c-${f}-${i}`,
+							color: sp.color,
+							x1: fx + 28 + ((i - 1) % 3) * 176 + 156,
+							y1: fy + 36 + Math.floor((i - 1) / 3) * 140 + 42,
+							x2: nx,
+							y2: ny + 42,
+							label: i % 2 === 0 ? '推导' : '',
+						})
+					}
+				}
+			}
+
+			shapes.push({
+				id: 'actions-card',
+				type: 'actions',
+				x: 60,
+				y: 500,
+				w: 360,
+				h: 240,
+				color: 'green',
+				title: '行动项快照',
+			})
+
+			document.getElementById('lab-board-title').textContent =
+				`Q4 架构评审 · ${shapes.length} 节点 (${mode}, ${driver})`
+
+			const vpGroup = document.getElementById('vp-group')
+			const wbSvg = document.getElementById('wb-svg')
+			const stageWrap = document.getElementById('stage-wrap')
+			const gridLayer = document.getElementById('grid-layer')
+			const minimapSvg = document.getElementById('minimap-svg')
+			const zoomPctEl = document.getElementById('zoom-pct')
+
+			if (driver === 'gpu') {
+				gridLayer.className = 'roso-wb-grid'
+				stageWrap.className = 'roso-wb-stage'
+				wbSvg.classList.add('is-stage-svg')
+			}
+
+			function buildBoard() {
+				vpGroup.innerHTML = ''
+				for (const s of shapes.filter((x) => x.type === 'frame')) {
+					const g = svgEl('g')
+					const fo = svgEl('foreignObject', {
+						x: s.x + 6,
+						y: s.y - 36,
+						width: Math.max(200, s.w - 12),
+						height: 32,
+						'pointer-events': 'none',
+					})
+					const lbl = document.createElement('div')
+					lbl.className = 'roso-wb-frame-label'
+					const sp = document.createElement('span')
+					sp.textContent = s.title
+					lbl.appendChild(sp)
+					fo.appendChild(lbl)
+					const rect = svgEl('rect', {
+						x: s.x,
+						y: s.y,
+						width: s.w,
+						height: s.h,
+						rx: 18,
+						ry: 18,
+						class: 'roso-wb-frame-surface',
+						'vector-effect': 'non-scaling-stroke',
+					})
+					applyJelly(rect, s.color)
+					g.appendChild(fo)
+					if (driver === 'gpu') {
+						const halo = svgEl('rect', {
+							x: s.x,
+							y: s.y + 3,
+							width: s.w,
+							height: s.h,
+							rx: 18,
+							ry: 18,
+							class: 'roso-wb-frame-halo',
+						})
+						applyJelly(halo, s.color)
+						g.appendChild(halo)
+					}
+					g.appendChild(rect)
+					vpGroup.appendChild(g)
+				}
+
+				for (const c of connectors) {
+					const g = svgEl('g')
+					applyJelly(g, c.color)
+					g.style.color = 'var(--j-edge)'
+					const mx = (c.x1 + c.x2) / 2
+					const d = `M ${c.x1} ${c.y1} L ${mx - 8} ${c.y1} Q ${mx} ${c.y1} ${mx} ${(c.y1 + c.y2) / 2} Q ${mx} ${c.y2} ${mx + 8} ${c.y2} L ${c.x2 - 4} ${c.y2}`
+					g.appendChild(
+						svgEl('path', {
+							d,
+							fill: 'none',
+							stroke: 'currentColor',
+							'stroke-width': 2.75,
+							'stroke-linecap': 'round',
+							'stroke-linejoin': 'round',
+						}),
+					)
+					g.appendChild(
+						svgEl('path', {
+							d: 'M0 0L-10 -5.5L-10 5.5Z',
+							transform: `translate(${c.x2} ${c.y2})`,
+							fill: 'currentColor',
+						}),
+					)
+					if (c.label) {
+						const lg = svgEl('g', { transform: `translate(${mx} ${(c.y1 + c.y2) / 2})` })
+						lg.appendChild(
+							svgEl('rect', {
+								x: -24,
+								y: -11,
+								width: 48,
+								height: 22,
+								rx: 11,
+								class: 'roso-wb-edge-pill',
+							}),
+						)
+						const txt = svgEl('text', {
+							x: 0,
+							y: 3,
+							'font-size': 11.5,
+							'font-weight': 600,
+							'text-anchor': 'middle',
+							fill: 'var(--wb-ink-2)',
+						})
+						txt.textContent = c.label
+						lg.appendChild(txt)
+						g.appendChild(lg)
+					}
+					vpGroup.appendChild(g)
+				}
+
+				for (const s of shapes.filter((x) => x.type !== 'frame')) {
+					const fo = svgEl('foreignObject', {
+						x: s.x,
+						y: s.y,
+						width: s.w,
+						height: s.h,
+						overflow: 'visible',
+						'pointer-events': 'none',
+					})
+					if (s.type === 'note') {
+						const card = document.createElement('div')
+						card.className = 'roso-wb-sticky roso-wb-jelly'
+						applyJelly(card, s.color)
+						card.innerHTML = `<div class="roso-wb-sticky-head"><span class="roso-wb-sticky-chip">${s.label}</span></div><div class="roso-wb-sticky-body">${s.text}</div><div class="roso-wb-sticky-foot"><button type="button" class="roso-wb-evidence-btn">▶ ${s.at}</button></div>`
+						fo.appendChild(card)
+					} else if (s.type === 'rectangle' || s.type === 'ellipse') {
+						const node = document.createElement('div')
+						node.className = 'roso-wb-node'
+						node.setAttribute('data-shape', s.type)
+						applyJelly(node, s.color)
+						node.innerHTML = `<div class="roso-wb-node-title">${s.text}</div>`
+						fo.appendChild(node)
+					} else if (s.type === 'summary-card') {
+						const card = document.createElement('div')
+						card.className = 'roso-wb-summary-card'
+						card.innerHTML = `<div class="lab-summary-head"><strong>${s.title}</strong><span class="lab-badge">${s.exec ? '全局结论' : '已拍板'}</span></div><div class="roso-wb-summary-headline">合成层平移可将高分屏掉帧压至接近零。</div><div class="lab-metrics"><div class="roso-wb-metric-tile"><div style="font-size:10.5px;opacity:.7">目标帧率</div><div style="font-weight:700">120 Hz</div></div><div class="roso-wb-metric-tile"><div style="font-size:10.5px;opacity:.7">预算</div><div style="font-weight:700">8.3 ms</div></div><div class="roso-wb-metric-tile"><div style="font-size:10.5px;opacity:.7">DPR</div><div style="font-weight:700">2.0×</div></div></div><ul class="lab-list"><li>移除全屏 mix-blend-mode 噪声叠加</li><li>替换 frame SVG drop-shadow 滤镜</li><li>拖拽期间零 React 重渲染</li></ul>`
+						fo.appendChild(card)
+					} else if (s.type === 'actions') {
+						const card = document.createElement('div')
+						card.className = 'roso-wb-actions roso-wb-jelly'
+						applyJelly(card, 'green')
+						card.innerHTML = `<div class="lab-summary-head"><strong>${s.title}</strong><span class="lab-badge">快照</span></div><div class="roso-wb-action-row"><span class="roso-wb-action-box is-done">✓</span><span>采集 light/dark DPR=2 基线帧率</span></div><div class="roso-wb-action-row"><span class="roso-wb-action-box"></span><span>完成 GPU delta 合成层提交优化</span></div><div class="roso-wb-action-row"><span class="roso-wb-action-box"></span><span>回归测试与截图对比</span></div>`
+						fo.appendChild(card)
+					}
+					vpGroup.appendChild(fo)
+				}
+			}
+
+			let minX = Infinity
+			let minY = Infinity
+			let maxX = -Infinity
+			let maxY = -Infinity
+			for (const s of shapes) {
+				minX = Math.min(minX, s.x)
+				minY = Math.min(minY, s.y - (s.type === 'frame' ? 40 : 0))
+				maxX = Math.max(maxX, s.x + s.w)
+				maxY = Math.max(maxY, s.y + s.h)
+			}
+
+			function fitViewport() {
+				const w = window.innerWidth
+				const h = window.innerHeight
+				const spanX = Math.max(120, maxX - minX)
+				const spanY = Math.max(120, maxY - minY)
+				const zoom = Math.max(0.16, Math.min(1, (w - 128) / spanX, (h - 140) / spanY))
+				return {
+					x: (w - spanX * zoom) / 2 - minX * zoom,
+					y: 84 + (h - 140 - spanY * zoom) / 2 - minY * zoom,
+					zoom,
+				}
+			}
+
+			let vp = fitViewport()
+			let committedVp = { ...vp }
+			let mmVpRect = null
+			let mmProj = null
+
+			function updateMinimap(fullRebuild) {
+				const w = window.innerWidth
+				const h = window.innerHeight
+				const left = -vp.x / vp.zoom
+				const top = -vp.y / vp.zoom
+				const visW = w / vp.zoom
+				const visH = h / vp.zoom
+				if (fullRebuild || !mmProj) {
+					const mx0 = Math.min(minX, left)
+					const my0 = Math.min(minY, top)
+					const mx1 = Math.max(maxX, left + visW)
+					const my1 = Math.max(maxY, top + visH)
+					const sx = 170 / Math.max(100, mx1 - mx0)
+					const sy = 102 / Math.max(100, my1 - my0)
+					const scale = Math.min(sx, sy)
+					mmProj = {
+						minX: mx0,
+						minY: my0,
+						scale,
+						ox: 12 + (170 - (mx1 - mx0) * scale) / 2,
+						oy: 12 + (102 - (my1 - my0) * scale) / 2,
+					}
+					minimapSvg.innerHTML = ''
+					for (const s of shapes) {
+						const el = svgEl('rect', {
+							x: mmProj.ox + (s.x - mmProj.minX) * mmProj.scale,
+							y: mmProj.oy + (s.y - mmProj.minY) * mmProj.scale,
+							width: Math.max(3, s.w * mmProj.scale),
+							height: Math.max(2.5, s.h * mmProj.scale),
+							rx: s.type === 'frame' ? 2.5 : 1.5,
+							class: `roso-wb-minimap-block${s.type === 'frame' ? ' is-frame' : ''}`,
+						})
+						applyJelly(el, s.color)
+						minimapSvg.appendChild(el)
+					}
+					mmVpRect = svgEl('rect', { rx: 3, class: 'roso-wb-minimap-viewport' })
+					minimapSvg.appendChild(mmVpRect)
+				}
+				if (mmVpRect && mmProj) {
+					mmVpRect.setAttribute('x', String(mmProj.ox + (left - mmProj.minX) * mmProj.scale))
+					mmVpRect.setAttribute('y', String(mmProj.oy + (top - mmProj.minY) * mmProj.scale))
+					mmVpRect.setAttribute('width', String(Math.max(12, visW * mmProj.scale)))
+					mmVpRect.setAttribute('height', String(Math.max(10, visH * mmProj.scale)))
+				}
+			}
+
+			function applyViewport(activeInteraction) {
+				const spacingBase = 24 * vp.zoom
+				let spacing = spacingBase
+				while (spacing < 14) spacing *= 2
+				while (spacing > 56) spacing /= 2
+				const gridTarget = driver === 'gpu' ? gridLayer : wbSvg
+				gridTarget.style.setProperty('--wb-grid-size', `${spacing}px`)
+				gridTarget.style.setProperty('--wb-grid-x', `${vp.x}px`)
+				gridTarget.style.setProperty('--wb-grid-y', `${vp.y}px`)
+				zoomPctEl.textContent = `${Math.round(vp.zoom * 100)}%`
+
+				if (driver === 'gpu' && activeInteraction) {
+					const s = vp.zoom / committedVp.zoom
+					const tx = vp.x - committedVp.x * s
+					const ty = vp.y - committedVp.y * s
+					stageWrap.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${s})`
+					updateMinimap(false)
+					return
+				}
+
+				stageWrap.style.transform = ''
+				committedVp = { ...vp }
+				vpGroup.setAttribute('transform', `translate(${vp.x} ${vp.y}) scale(${vp.zoom})`)
+				updateMinimap(driver === 'attr')
+			}
+
+			mountGrain()
+			buildBoard()
+			applyViewport(false)
+
+			document.getElementById('btn-fit').addEventListener('click', () => {
+				vp = fitViewport()
+				applyViewport(false)
+			})
+			document.getElementById('btn-mode').addEventListener('click', () => {
+				document.documentElement.classList.toggle('dark')
+			})
+			document.getElementById('btn-zoom-in').addEventListener('click', () => {
+				const cx = window.innerWidth / 2
+				const cy = window.innerHeight / 2
+				const next = Math.min(2.4, vp.zoom * 1.15)
+				const sc = next / vp.zoom
+				vp = { x: cx - (cx - vp.x) * sc, y: cy - (cy - vp.y) * sc, zoom: next }
+				applyViewport(false)
+			})
+			document.getElementById('btn-zoom-out').addEventListener('click', () => {
+				const cx = window.innerWidth / 2
+				const cy = window.innerHeight / 2
+				const next = Math.max(0.16, vp.zoom * 0.87)
+				const sc = next / vp.zoom
+				vp = { x: cx - (cx - vp.x) * sc, y: cy - (cy - vp.y) * sc, zoom: next }
+				applyViewport(false)
+			})
+
+			function percentile(sorted, p) {
+				if (sorted.length === 0) return 0
+				const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * p))
+				return sorted[idx]
+			}
+
+			window.__wbBench = {
+				shapeCount: shapes.length,
+				connectorCount: connectors.length,
+				mode,
+				driver,
+				grainMode,
+				async runPanZoom({ frames = 120 } = {}) {
+					const base = fitViewport()
+					vp = { ...base }
+					applyViewport(false)
+					await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+
+					const deltas = []
+					const jsCosts = []
+					let prev = performance.now()
+					for (let i = 1; i <= frames; i++) {
+						await new Promise((resolve) => {
+							requestAnimationFrame((now) => {
+								deltas.push(now - prev)
+								prev = now
+								const t0 = performance.now()
+								const t = i / frames
+								const phase = t < 0.5 ? t * 2 : (t - 0.5) * 2
+								const dx = Math.sin(phase * Math.PI * 2) * 180
+								const dy = Math.cos(phase * Math.PI * 2) * 90
+								const zoomFactor = t < 0.5 ? 1 : 0.72 + 0.58 * Math.sin(phase * Math.PI)
+								const nextZoom = Math.max(0.16, Math.min(2.4, base.zoom * zoomFactor))
+								const cx = window.innerWidth / 2
+								const cy = window.innerHeight / 2
+								const sc = nextZoom / base.zoom
+								vp = {
+									x: cx - (cx - (base.x + dx)) * sc,
+									y: cy - (cy - (base.y + dy)) * sc,
+									zoom: nextZoom,
+								}
+								applyViewport(true)
+								jsCosts.push(performance.now() - t0)
+								resolve()
+							})
+						})
+					}
+					applyViewport(false)
+					const sorted = deltas.slice(1).sort((a, b) => a - b)
+					const sum = sorted.reduce((a, b) => a + b, 0)
+					const jsSorted = [...jsCosts].sort((a, b) => a - b)
+					return {
+						frames: sorted.length,
+						avgFrameMs: Number((sum / sorted.length).toFixed(2)),
+						p50FrameMs: Number(percentile(sorted, 0.5).toFixed(2)),
+						p95FrameMs: Number(percentile(sorted, 0.95).toFixed(2)),
+						maxFrameMs: Number((sorted[sorted.length - 1] || 0).toFixed(2)),
+						over8ms: sorted.filter((x) => x > 8.33).length,
+						over16ms: sorted.filter((x) => x > 16.67).length,
+						avgJsMs: Number((jsCosts.reduce((a, b) => a + b, 0) / jsCosts.length).toFixed(2)),
+						p95JsMs: Number(percentile(jsSorted, 0.95).toFixed(2)),
+					}
+				},
+			}
+		</script>
+	</body>
+</html>
