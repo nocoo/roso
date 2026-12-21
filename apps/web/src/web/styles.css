@@ -1921,8 +1921,7 @@ body::before {
 	.roso-agent-orb.is-busy::after,
 	.roso-agent-orb.is-wait,
 	.roso-monitor-led.busy,
-	.roso-hud-wave.is-active > i,
-	.roso-hud-node.is-busy::before,
+	.roso-console-tile.is-busy::before,
 	.roso-just-committed,
 	.roso-flash,
 	.roso-caret,
@@ -1931,71 +1930,167 @@ body::before {
 	}
 }
 
-/* Bottom-left audio capture dock (Mic / Mix / Speaker live toggle) */
+/* Unified flat Basalt frosted-glass sidebar console (capture + health + performance) */
 
-.roso-capture-dock {
+.roso-console {
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+	border-radius: var(--basalt-radius-lg);
+	background: var(--roso-paper);
+	border: 1px solid hsl(var(--basalt-border) / 0.78);
+	box-shadow: 0 6px 20px -14px var(--roso-glass-shadow);
+}
+
+.roso-console.is-alert {
+	border-color: hsl(var(--basalt-danger) / 0.48);
+}
+
+.roso-console-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.375rem;
+	padding: 0.5rem 0.625rem 0.4375rem;
+	border-bottom: 1px solid hsl(var(--basalt-border) / 0.72);
+	background: var(--roso-paper-2);
+}
+
+.roso-console-brand {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.375rem;
+	min-width: 0;
+}
+
+.roso-console-title {
+	font-size: 0.71875rem;
+	font-weight: 600;
+	color: hsl(var(--basalt-foreground));
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.roso-console-head-right {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.25rem;
+	flex: none;
+}
+
+.roso-console-chip {
+	font-size: 0.59375rem;
+	font-weight: 600;
+	letter-spacing: 0.02em;
+	line-height: 1.15;
+	padding: 0.125rem 0.375rem;
+	border-radius: 999px;
+	background: hsl(var(--basalt-muted) / 0.7);
+	color: hsl(var(--basalt-muted-foreground));
+}
+
+.roso-console-chip.is-live,
+.roso-console-chip.is-alert {
+	background: hsl(var(--basalt-danger) / 0.12);
+	color: hsl(var(--basalt-danger));
+}
+
+.roso-console-chip.is-paused {
+	background: hsl(var(--basalt-warning) / 0.14);
+	color: hsl(var(--basalt-warning));
+}
+
+.roso-console-chip.is-ok {
+	background: hsl(var(--basalt-success) / 0.12);
+	color: hsl(var(--basalt-success));
+}
+
+.roso-console-expand {
+	display: inline-flex;
+	align-items: center;
+	gap: 1px;
+	height: 1.25rem;
+	padding: 0 0.25rem;
+	border: 0;
+	border-radius: var(--basalt-radius-sm);
+	background: transparent;
+	color: hsl(var(--basalt-muted-foreground));
+	font-size: 0.65625rem;
+	font-weight: 500;
+	cursor: pointer;
+	font-variant-numeric: tabular-nums;
+	transition:
+		background-color var(--basalt-motion-fast) var(--basalt-motion-ease),
+		color var(--basalt-motion-fast) var(--basalt-motion-ease);
+}
+
+.roso-console-expand:hover {
+	background: hsl(var(--basalt-muted) / 0.72);
+	color: hsl(var(--basalt-foreground));
+}
+
+.roso-console-audio {
 	display: flex;
 	flex-direction: column;
 	gap: 0.375rem;
-	padding: 0.5rem;
-	border-radius: var(--basalt-radius-lg);
-	background: var(--roso-paper);
-	box-shadow: inset 0 0 0 1px hsl(var(--basalt-border) / 0.75);
+	padding: 0.5rem 0.625rem;
+	border-bottom: 1px solid hsl(var(--basalt-border) / 0.72);
 }
 
-.roso-capture-dock.is-paused {
-	opacity: 0.78;
+.roso-console-audio.is-paused {
+	opacity: 0.74;
 }
 
-.roso-capture-channels {
+.roso-console-ch-row {
 	display: grid;
 	grid-template-columns: repeat(2, minmax(0, 1fr));
-	gap: 0.3125rem;
+	gap: 0.375rem;
 }
 
-.roso-capture-ch {
+.roso-console-ch {
 	display: flex;
 	align-items: center;
-	gap: 0.3125rem;
+	justify-content: space-between;
+	gap: 0.25rem;
 	height: 1.75rem;
 	padding: 0 0.4375rem;
-	border: 0;
 	border-radius: var(--basalt-radius-sm);
+	border: 1px solid hsl(var(--basalt-border) / 0.72);
 	background: var(--roso-well);
-	box-shadow: inset 0 0 0 1px hsl(var(--basalt-border) / 0.65);
-	color: hsl(var(--basalt-foreground));
+	color: hsl(var(--basalt-muted-foreground));
+	font-size: 0.6875rem;
+	font-weight: 500;
 	cursor: pointer;
 	transition:
 		background-color var(--basalt-motion-fast) var(--basalt-motion-ease),
-		box-shadow var(--basalt-motion-fast) var(--basalt-motion-ease),
-		opacity var(--basalt-motion-fast) var(--basalt-motion-ease);
+		border-color var(--basalt-motion-fast) var(--basalt-motion-ease),
+		color var(--basalt-motion-fast) var(--basalt-motion-ease);
 }
 
-.roso-capture-ch.is-on {
-	background: hsl(var(--basalt-link) / 0.12);
-	box-shadow: inset 0 0 0 1px hsl(var(--basalt-link) / 0.45);
+.roso-console-ch:hover {
+	border-color: hsl(var(--basalt-link) / 0.42);
+	color: hsl(var(--basalt-foreground));
+}
+
+.roso-console-ch.is-on {
+	background: hsl(var(--basalt-link) / 0.11);
+	border-color: hsl(var(--basalt-link) / 0.36);
 	color: hsl(var(--basalt-link));
+	font-weight: 600;
 }
 
-.roso-capture-ch.is-off {
-	color: hsl(var(--basalt-muted-foreground));
-	opacity: 0.68;
-}
-
-.roso-capture-ch:hover:not(:disabled) {
-	box-shadow: inset 0 0 0 1px hsl(var(--basalt-link) / 0.55);
-}
-
-.roso-capture-modes {
+.roso-console-seg {
 	display: grid;
 	grid-template-columns: repeat(3, minmax(0, 1fr));
-	gap: 0.25rem;
-	padding: 0.1875rem;
+	gap: 0.125rem;
+	padding: 0.125rem;
 	border-radius: var(--basalt-radius-sm);
-	background: hsl(var(--basalt-muted) / 0.48);
+	border: 1px solid hsl(var(--basalt-border) / 0.72);
+	background: var(--roso-well);
 }
 
-.roso-capture-mode-btn {
+.roso-console-seg-btn {
 	height: 1.375rem;
 	padding: 0 0.25rem;
 	border: 0;
@@ -2007,252 +2102,578 @@ body::before {
 	cursor: pointer;
 	transition:
 		background-color var(--basalt-motion-fast) var(--basalt-motion-ease),
-		color var(--basalt-motion-fast) var(--basalt-motion-ease),
-		box-shadow var(--basalt-motion-fast) var(--basalt-motion-ease);
+		color var(--basalt-motion-fast) var(--basalt-motion-ease);
 }
 
-.roso-capture-mode-btn:hover:not(:disabled) {
+.roso-console-seg-btn:hover:not(.is-active) {
 	color: hsl(var(--basalt-foreground));
 }
 
-.roso-capture-mode-btn.is-active {
-	background: var(--roso-paper);
+.roso-console-seg-btn.is-active {
+	background: hsl(var(--basalt-card));
 	color: hsl(var(--basalt-foreground));
 	font-weight: 600;
 	box-shadow:
-		inset 0 0 0 1px hsl(var(--basalt-border) / 0.8),
+		0 0 0 1px hsl(var(--basalt-border) / 0.8),
 		0 1px 2px hsl(var(--basalt-foreground) / 0.06);
 }
 
-/* Unified sidebar sci-fi telemetry HUD deck */
-
-.roso-monitor-dock {
-	position: relative;
-	overflow: hidden;
+.roso-console-body {
 	display: flex;
 	flex-direction: column;
 	gap: 0.4375rem;
-	padding: 0.5625rem 0.625rem;
-	border-radius: var(--basalt-radius-lg);
-	background: linear-gradient(165deg, var(--roso-paper) 0%, hsl(var(--basalt-muted) / 0.48) 100%);
-	box-shadow:
-		inset 0 0 0 1px hsl(var(--basalt-border) / 0.78),
-		inset 0 1px 0 hsl(var(--basalt-card) / 0.85),
-		0 8px 20px -16px var(--roso-glass-shadow);
-	transition:
-		background-color var(--basalt-motion-fast) var(--basalt-motion-ease),
-		box-shadow var(--basalt-motion-fast) var(--basalt-motion-ease),
-		transform var(--basalt-motion-fast) var(--basalt-motion-ease);
+	padding: 0.5rem 0.625rem 0.5625rem;
+	border: 0;
+	background: transparent;
+	color: inherit;
 	cursor: pointer;
+	transition: background-color var(--basalt-motion-fast) var(--basalt-motion-ease);
 }
 
-.dark .roso-monitor-dock,
-[data-mode='dark'] .roso-monitor-dock {
-	background: linear-gradient(
-		165deg,
-		hsl(var(--basalt-card) / 0.82) 0%,
-		hsl(var(--basalt-background) / 0.88) 100%
-	);
-	box-shadow:
-		inset 0 0 0 1px hsl(var(--basalt-border) / 0.85),
-		inset 0 1px 0 hsl(var(--basalt-foreground) / 0.06),
-		0 10px 24px -14px rgba(0, 0, 0, 0.55);
+.roso-console-body:hover {
+	background: var(--roso-well);
 }
 
-.roso-monitor-dock::before {
-	position: absolute;
-	inset: 0;
-	z-index: 0;
-	pointer-events: none;
-	content: '';
-	background-image:
-		radial-gradient(hsl(var(--basalt-foreground) / 0.06) 1px, transparent 1px),
-		linear-gradient(90deg, transparent 0%, hsl(var(--basalt-link) / 0.45) 50%, transparent 100%);
-	background-size:
-		8px 8px,
-		100% 1px;
-	background-position:
-		0 0,
-		0 0;
-	background-repeat: repeat, no-repeat;
-	opacity: 0.65;
-}
-
-.roso-monitor-dock.is-active {
-	box-shadow:
-		inset 0 0 0 1px hsl(var(--basalt-link) / 0.42),
-		0 10px 24px -16px hsl(var(--basalt-link) / 0.35);
-}
-
-.roso-monitor-dock:hover {
-	box-shadow:
-		inset 0 0 0 1px hsl(var(--basalt-link) / 0.5),
-		0 10px 22px -14px var(--roso-glass-shadow);
-}
-
-.roso-monitor-dock > * {
-	position: relative;
-	z-index: 1;
-}
-
-.roso-hud-head {
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
-	gap: 0.375rem;
-}
-
-.roso-hud-wave {
-	display: inline-flex;
-	align-items: flex-end;
-	gap: 1.5px;
-	height: 11px;
-}
-
-.roso-hud-wave > i {
-	display: block;
-	width: 2px;
-	height: 100%;
-	border-radius: 999px;
-	background: hsl(var(--basalt-muted-foreground) / 0.45);
-	transform-origin: bottom;
-}
-
-.roso-hud-wave > i:nth-child(1) {
-	transform: scaleY(0.36);
-}
-.roso-hud-wave > i:nth-child(2) {
-	transform: scaleY(0.68);
-}
-.roso-hud-wave > i:nth-child(3) {
-	transform: scaleY(0.48);
-}
-.roso-hud-wave > i:nth-child(4) {
-	transform: scaleY(0.82);
-}
-
-.roso-hud-wave.is-active > i {
-	background: hsl(var(--basalt-link));
-	animation: roso-bar-bounce 760ms steps(12) infinite alternate;
-}
-
-.roso-hud-wave.is-active > i:nth-child(2) {
-	animation-delay: 140ms;
-}
-.roso-hud-wave.is-active > i:nth-child(3) {
-	animation-delay: 280ms;
-}
-.roso-hud-wave.is-active > i:nth-child(4) {
-	animation-delay: 420ms;
-}
-
-.roso-hud-nodes {
+.roso-console-tiles {
 	display: grid;
 	grid-template-columns: repeat(4, minmax(0, 1fr));
 	gap: 0.25rem;
 }
 
-.roso-hud-node {
+.roso-console-tile {
 	position: relative;
 	overflow: hidden;
-	display: flex;
-	flex-direction: column;
-	align-items: center;
-	justify-content: center;
-	gap: 0.125rem;
-	padding: 0.3125rem 0.125rem 0.25rem;
+	padding: 0.375rem 0.125rem 0.25rem;
 	border-radius: var(--basalt-radius-sm);
+	border: 1px solid hsl(var(--basalt-border) / 0.7);
 	background: var(--roso-well);
-	box-shadow: inset 0 0 0 1px hsl(var(--basalt-border) / 0.6);
+	text-align: center;
 }
 
-.roso-hud-node::before {
-	position: absolute;
-	inset-inline: 0;
-	top: 0;
-	height: 2px;
+.roso-console-tile::before {
 	content: '';
-	background: hsl(var(--basalt-muted-foreground) / 0.35);
+	position: absolute;
+	top: 0;
+	left: 0.4375rem;
+	right: 0.4375rem;
+	height: 2px;
+	border-radius: 0 0 999px 999px;
+	background: hsl(var(--basalt-muted-foreground) / 0.4);
 }
 
-.roso-hud-node.is-ok::before {
+.roso-console-tile.is-ok::before {
 	background: hsl(var(--basalt-success));
-	box-shadow: 0 1px 6px hsl(var(--basalt-success) / 0.55);
 }
 
-.roso-hud-node.is-busy::before {
+.roso-console-tile.is-busy::before {
 	background: hsl(var(--basalt-link));
 	animation: roso-led-blink 1.2s steps(10) infinite;
 }
 
-.roso-hud-node.is-error::before {
+.roso-console-tile.is-error::before {
 	background: hsl(var(--basalt-danger));
-	box-shadow: 0 1px 6px hsl(var(--basalt-danger) / 0.55);
 }
 
-.roso-hud-node-code {
-	font-size: 0.6875rem;
+.roso-console-tile-code {
+	display: block;
+	font-size: 0.5625rem;
 	font-weight: 600;
 	line-height: 1.1;
-	letter-spacing: 0.03em;
+	letter-spacing: 0.04em;
 	color: hsl(var(--basalt-muted-foreground));
 }
 
-.roso-hud-node-state {
-	font-size: 0.6875rem;
-	font-weight: 500;
-	line-height: 1.15;
+.roso-console-tile.is-busy .roso-console-tile-code {
+	color: hsl(var(--basalt-link));
+}
+
+.roso-console-tile-val {
+	display: block;
+	margin-top: 2px;
+	font-size: 0.625rem;
+	font-weight: 600;
+	line-height: 1.25;
 	color: hsl(var(--basalt-foreground));
 	white-space: nowrap;
 }
 
-.roso-hud-node.is-error .roso-hud-node-state {
+.roso-console-tile.is-error .roso-console-tile-val {
 	color: hsl(var(--basalt-danger));
 }
 
-.roso-hud-node.is-busy .roso-hud-node-code {
-	color: hsl(var(--basalt-link));
+.roso-console-kiwy {
+	display: flex;
+	flex-direction: column;
+	gap: 0.25rem;
+	padding: 0.3125rem 0.4375rem 0.375rem;
+	border-radius: var(--basalt-radius-sm);
+	border: 1px solid hsl(var(--basalt-border) / 0.7);
+	background: var(--roso-well);
 }
 
-.roso-hud-kiwy {
-	position: relative;
-	overflow: hidden;
+.roso-console-kiwy-top {
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
 	gap: 0.375rem;
-	padding: 0.25rem 0.4375rem;
+	font-size: 0.625rem;
+}
+
+.roso-console-kiwy-name {
+	font-weight: 600;
+	color: hsl(var(--basalt-muted-foreground));
+}
+
+.roso-console-kiwy-val {
+	font-weight: 600;
+	color: hsl(var(--basalt-foreground));
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.roso-console-meter {
+	height: 3.5px;
+	border-radius: 999px;
+	background: hsl(var(--basalt-muted) / 0.72);
+	overflow: hidden;
+}
+
+.roso-console-meter-tight {
+	margin-top: 0.25rem;
+}
+
+.roso-console-meter-fill {
+	height: 100%;
+	border-radius: 999px;
+	background: hsl(var(--basalt-link));
+}
+
+.roso-console-meter-fill.is-ok {
+	background: hsl(var(--basalt-success));
+}
+
+.roso-console-meter-fill.is-warn {
+	background: hsl(var(--basalt-warning));
+}
+
+.roso-console-meter-fill.is-danger {
+	background: hsl(var(--basalt-danger));
+}
+
+.roso-console-perf-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 0.3125rem;
+}
+
+.roso-console-perf-tile {
+	display: flex;
+	flex-direction: column;
+	gap: 0.1875rem;
+	min-width: 0;
+	padding: 0.3125rem 0.4375rem 0.375rem;
 	border-radius: var(--basalt-radius-sm);
+	border: 1px solid hsl(var(--basalt-border) / 0.7);
 	background: var(--roso-well);
-	box-shadow: inset 0 0 0 1px hsl(var(--basalt-border) / 0.6);
 }
 
-.roso-hud-kiwy.is-busy {
-	box-shadow: inset 0 0 0 1px hsl(var(--basalt-link) / 0.4);
-}
-
-.roso-hud-kiwy.is-ok {
-	box-shadow: inset 0 0 0 1px hsl(var(--basalt-success) / 0.35);
-}
-
-.roso-hud-kiwy.is-error {
-	box-shadow: inset 0 0 0 1px hsl(var(--basalt-danger) / 0.42);
-}
-
-.roso-monitor-ticker {
+.roso-console-perf-head {
 	display: flex;
 	align-items: center;
-	gap: 0.375rem;
-	padding: 0.25rem 0.4375rem;
-	border-radius: var(--basalt-radius-sm);
-	background: hsl(var(--basalt-foreground) / 0.045);
-	box-shadow: inset 0 0 0 1px hsl(var(--basalt-border) / 0.45);
+	justify-content: space-between;
+	font-size: 0.5625rem;
+	font-weight: 600;
+	letter-spacing: 0.04em;
+	color: hsl(var(--basalt-muted-foreground));
 }
 
-.dark .roso-monitor-ticker,
-[data-mode='dark'] .roso-monitor-ticker {
-	background: hsl(var(--basalt-background) / 0.6);
+.roso-console-pip {
+	width: 5px;
+	height: 5px;
+	border-radius: 50%;
+	background: hsl(var(--basalt-success));
 }
+
+.roso-console-pip.is-warn {
+	background: hsl(var(--basalt-warning));
+}
+
+.roso-console-pip.is-danger {
+	background: hsl(var(--basalt-danger));
+}
+
+.roso-console-perf-val-row {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 0.1875rem;
+	font-variant-numeric: tabular-nums;
+}
+
+.roso-console-perf-num {
+	font-size: 0.78125rem;
+	font-weight: 700;
+	line-height: 1.1;
+	color: hsl(var(--basalt-foreground));
+	white-space: nowrap;
+}
+
+.roso-console-perf-aux {
+	font-size: 0.5625rem;
+	color: hsl(var(--basalt-muted-foreground));
+	white-space: nowrap;
+}
+
+.roso-console-spark {
+	display: block;
+	width: 100%;
+	height: 11px;
+	color: hsl(var(--basalt-success));
+}
+
+.roso-console-spark.is-warn {
+	color: hsl(var(--basalt-warning));
+}
+
+.roso-console-spark.is-danger {
+	color: hsl(var(--basalt-danger));
+}
+
+.roso-console-ticker {
+	display: flex;
+	align-items: center;
+	gap: 0.3125rem;
+	padding: 0.25rem 0.4375rem;
+	border-radius: var(--basalt-radius-sm);
+	border: 1px solid hsl(var(--basalt-link) / 0.28);
+	background: hsl(var(--basalt-link) / 0.08);
+	font-size: 0.625rem;
+}
+
+.roso-console-ticker.is-alert {
+	border-color: hsl(var(--basalt-danger) / 0.35);
+	background: hsl(var(--basalt-danger) / 0.1);
+}
+
+.roso-console-ticker-tag {
+	flex: none;
+	font-weight: 700;
+	color: hsl(var(--basalt-link));
+}
+
+.roso-console-ticker.is-alert .roso-console-ticker-tag {
+	color: hsl(var(--basalt-danger));
+}
+
+.roso-console-ticker-msg {
+	flex: 1 1 0;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: hsl(var(--basalt-foreground));
+}
+
+.roso-console-ticker-ms {
+	flex: none;
+	font-variant-numeric: tabular-nums;
+	color: hsl(var(--basalt-muted-foreground));
+}
+
+/* Collapsed sidebar unified rail card */
+
+.roso-console-rail {
+	width: 2.75rem;
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+	border-radius: var(--basalt-radius-md);
+	border: 1px solid hsl(var(--basalt-border) / 0.78);
+	background: var(--roso-paper);
+	box-shadow: 0 6px 18px -12px var(--roso-glass-shadow);
+}
+
+.roso-console-rail.is-alert {
+	border-color: hsl(var(--basalt-danger) / 0.48);
+}
+
+.roso-console-rail-mode {
+	position: relative;
+	height: 2.125rem;
+	border: 0;
+	border-bottom: 1px solid hsl(var(--basalt-border) / 0.72);
+	background: hsl(var(--basalt-link) / 0.1);
+	color: hsl(var(--basalt-link));
+	font-size: 0.625rem;
+	font-weight: 700;
+	cursor: pointer;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+}
+
+.roso-console-rail-fps {
+	position: relative;
+	padding: 0.375rem 0.125rem;
+	border: 0;
+	background: transparent;
+	color: hsl(var(--basalt-foreground));
+	font-size: 0.65625rem;
+	font-weight: 700;
+	line-height: 1.15;
+	text-align: center;
+	cursor: pointer;
+	font-variant-numeric: tabular-nums;
+}
+
+.roso-console-rail-fps:hover {
+	background: var(--roso-well);
+}
+
+.roso-console-rail-fps > span:not(.roso-monitor-led) {
+	display: block;
+	font-size: 0.5rem;
+	font-weight: 600;
+	color: hsl(var(--basalt-muted-foreground));
+}
+
+.roso-console-rail-dot {
+	position: absolute;
+	top: 0.25rem;
+	right: 0.25rem;
+	width: 5px;
+	height: 5px;
+}
+
+/* Expanded 2-tab popover (matches Basalt light & dark surfaces, zero stark black cutout) */
+
+.roso-console-pop-inner {
+	display: flex;
+	flex-direction: column;
+	gap: 0.75rem;
+	padding: 0.875rem 1rem 1rem;
+}
+
+.roso-console-pop-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.75rem;
+}
+
+.roso-console-tabs {
+	display: inline-flex;
+	flex: none;
+	gap: 0.125rem;
+	padding: 0.125rem;
+	border-radius: var(--basalt-radius-md);
+	border: 1px solid hsl(var(--basalt-border) / 0.72);
+	background: var(--roso-well);
+}
+
+.roso-console-tab {
+	flex: none;
+	height: 1.5rem;
+	padding: 0 0.625rem;
+	border: 0;
+	border-radius: calc(var(--basalt-radius-md) - 2px);
+	background: transparent;
+	color: hsl(var(--basalt-muted-foreground));
+	font-size: 0.71875rem;
+	font-weight: 500;
+	white-space: nowrap;
+	cursor: pointer;
+}
+
+.roso-console-tab.is-active {
+	background: hsl(var(--basalt-card));
+	color: hsl(var(--basalt-foreground));
+	font-weight: 600;
+	box-shadow:
+		0 0 0 1px hsl(var(--basalt-border) / 0.8),
+		0 1px 2px hsl(var(--basalt-foreground) / 0.06);
+}
+
+.roso-console-chart {
+	padding: 0.625rem 0.75rem;
+	border-radius: var(--basalt-radius-md);
+	border: 1px solid hsl(var(--basalt-border) / 0.72);
+	background: hsl(var(--basalt-link) / 0.045);
+}
+
+.roso-console-chart-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+	margin-bottom: 0.375rem;
+	font-size: 0.6875rem;
+	font-variant-numeric: tabular-nums;
+}
+
+.roso-console-chart-head strong {
+	color: hsl(var(--basalt-muted-foreground));
+	font-weight: 600;
+	letter-spacing: 0.03em;
+	white-space: nowrap;
+}
+
+.roso-console-chart-head span {
+	font-weight: 600;
+	white-space: nowrap;
+	color: hsl(var(--basalt-success));
+}
+
+.roso-console-chart-head span.is-warn {
+	color: hsl(var(--basalt-warning));
+}
+
+.roso-console-chart-head span.is-danger {
+	color: hsl(var(--basalt-danger));
+}
+
+.roso-console-chart-svg {
+	display: block;
+	width: 100%;
+	height: 62px;
+}
+
+.roso-console-chart-grid {
+	stroke: hsl(var(--basalt-border) / 0.65);
+	stroke-dasharray: 3 3;
+}
+
+.roso-console-chart-area {
+	fill: hsl(var(--basalt-success) / 0.14);
+}
+
+.roso-console-chart-line {
+	fill: none;
+	stroke: hsl(var(--basalt-success));
+	stroke-width: 1.8;
+}
+
+.roso-console-chart-svg.is-warn .roso-console-chart-area {
+	fill: hsl(var(--basalt-warning) / 0.14);
+}
+
+.roso-console-chart-svg.is-warn .roso-console-chart-line {
+	stroke: hsl(var(--basalt-warning));
+}
+
+.roso-console-chart-svg.is-danger .roso-console-chart-area {
+	fill: hsl(var(--basalt-danger) / 0.15);
+}
+
+.roso-console-chart-svg.is-danger .roso-console-chart-line {
+	stroke: hsl(var(--basalt-danger));
+}
+
+.roso-console-kpi-grid {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 0.5rem;
+}
+
+.roso-console-kpi {
+	display: flex;
+	flex-direction: column;
+	padding: 0.5rem 0.625rem;
+	border-radius: var(--basalt-radius-md);
+	border: 1px solid hsl(var(--basalt-border) / 0.72);
+	background: var(--roso-well);
+}
+
+.roso-console-kpi-label {
+	font-size: 0.65625rem;
+	color: hsl(var(--basalt-muted-foreground));
+}
+
+.roso-console-kpi-val {
+	margin-top: 2px;
+	font-size: 0.9375rem;
+	font-weight: 700;
+	font-variant-numeric: tabular-nums;
+	color: hsl(var(--basalt-foreground));
+}
+
+.roso-console-kpi-sub {
+	margin-top: 2px;
+	font-size: 0.625rem;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	color: hsl(var(--basalt-muted-foreground));
+}
+
+.roso-console-kpi-bar {
+	margin-top: 0.375rem;
+}
+
+.roso-console-subsys-grid {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 0.375rem;
+}
+
+.roso-console-subsys-item {
+	min-width: 0;
+	padding: 0.4375rem 0.5625rem;
+	border-radius: var(--basalt-radius-md);
+	border: 1px solid hsl(var(--basalt-border) / 0.72);
+	background: var(--roso-well);
+	font-size: 0.6875rem;
+}
+
+.roso-console-subsys-top {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.25rem;
+	font-size: 0.625rem;
+	color: hsl(var(--basalt-muted-foreground));
+}
+
+.roso-console-subsys-dot {
+	flex: none;
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: hsl(var(--basalt-muted-foreground) / 0.5);
+}
+
+.roso-console-subsys-dot.is-ok {
+	background: hsl(var(--basalt-success));
+}
+
+.roso-console-subsys-dot.is-busy {
+	background: hsl(var(--basalt-link));
+}
+
+.roso-console-subsys-dot.is-warn {
+	background: hsl(var(--basalt-warning));
+}
+
+.roso-console-subsys-dot.is-danger {
+	background: hsl(var(--basalt-danger));
+}
+
+.roso-console-subsys-val {
+	margin-top: 0.1875rem;
+	font-weight: 600;
+	color: hsl(var(--basalt-foreground));
+}
+
+.roso-console-subsys-val.is-warn {
+	color: hsl(var(--basalt-warning));
+}
+
+.roso-console-subsys-val.is-danger {
+	color: hsl(var(--basalt-danger));
+}
+
+/* Shared telemetry primitives retained by LiveCaptionStage & telemetry list */
 
 .roso-monitor-subcard {
 	padding: 0.4375rem 0.5625rem;
@@ -2279,12 +2700,6 @@ body::before {
 .roso-monitor-led {
 	width: 0.4375rem;
 	height: 0.4375rem;
-}
-
-.roso-monitor-led-float {
-	position: absolute;
-	top: 0.375rem;
-	right: 0.375rem;
 }
 
 .roso-monitor-dot.ok,

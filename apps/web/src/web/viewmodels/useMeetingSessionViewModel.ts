@@ -334,6 +334,7 @@ export function useSystemMonitorSlice(): {
 	settings: PublicAppSettings | null
 	helperReachable: boolean
 	audioIntelHealth: AudioIntelHealth | null
+	daemonMemory: { rssBytes: number; heapUsedBytes: number } | null
 	daemonError: string | null
 	telemetry: AiTelemetryEntry[]
 	aiStatus: MeetingSessionState['aiStatus']
@@ -343,6 +344,7 @@ export function useSystemMonitorSlice(): {
 		settings: state.settings,
 		helperReachable: state.helperReachable,
 		audioIntelHealth: state.audioIntelHealth,
+		daemonMemory: state.daemonMemory,
 		daemonError: meta.error,
 		telemetry: state.telemetry,
 		aiStatus: state.aiStatus,

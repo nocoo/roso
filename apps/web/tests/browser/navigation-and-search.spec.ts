@@ -41,11 +41,17 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await page.getByRole('button', { name: 'AI 接入' }).click()
 		await expect(page.locator('#set-open-platform')).toBeVisible()
 
-		// Sidebar collapse & expand + unified monitor dock & inspector popover
+		// Sidebar collapse & expand + unified monitor console & 2-tab inspector popover
 		const dockTrigger = page.getByRole('button', { name: '系统与 AI 监控面板' })
 		await expect(dockTrigger).toBeVisible()
 		await dockTrigger.click()
 		await expect(page.getByText('系统与 AI 实时监控')).toBeVisible()
+		await expect(page.getByRole('tab', { name: '性能监控' })).toHaveAttribute(
+			'aria-selected',
+			'true',
+		)
+		await expect(page.getByText('Daemon RSS')).toBeVisible()
+		await page.getByRole('tab', { name: 'AI 遥测' }).click()
 		await expect(page.getByRole('button', { name: 'ATD' })).toBeVisible()
 		await page.getByRole('button', { name: 'ATD' }).click()
 		await expect(page.getByText(/暂无该分类的 AI 请求记录/)).toBeVisible()

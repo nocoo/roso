@@ -91,6 +91,7 @@ export interface MeetingSessionState {
 	helperReachable: boolean
 	helperPlaybackSupported: boolean
 	audioIntelHealth: AudioIntelHealth | null
+	daemonMemory: { rssBytes: number; heapUsedBytes: number } | null
 	cloudSync: CloudSyncStatus | null
 	telemetry: AiTelemetryEntry[]
 	liveTranslateByMeeting: Record<string, MeetingLiveTranslateState>
@@ -132,6 +133,7 @@ export function createInitialSessionState(): MeetingSessionState {
 		helperReachable: false,
 		helperPlaybackSupported: false,
 		audioIntelHealth: null,
+		daemonMemory: null,
 		cloudSync: null,
 		telemetry: [],
 		liveTranslateByMeeting: {},

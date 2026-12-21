@@ -1018,6 +1018,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					checkHelperHealth(),
 					checkAudioIntelHealth(),
 				])
+				const mem = process.memoryUsage()
 				sendJson(res, 200, {
 					status: 'ok',
 					service: 'roso-daemon',
@@ -1028,6 +1029,10 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					cloudSync: syncEngine.getStatus(),
 					recentTelemetry,
 					liveTranslateStates: orchestrator.listLiveTranslateStates(),
+					memory: {
+						rssBytes: mem.rss,
+						heapUsedBytes: mem.heapUsed,
+					},
 				})
 				return
 			}

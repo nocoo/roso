@@ -138,6 +138,7 @@ export interface LiveHealthPayload {
 	cloudSync?: CloudSyncStatus
 	recentTelemetry?: AiTelemetryEntry[]
 	liveTranslateStates?: MeetingLiveTranslateState[]
+	memory?: { rssBytes: number; heapUsedBytes: number }
 }
 
 export interface BootstrapWorkspacePayload {

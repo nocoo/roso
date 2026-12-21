@@ -87,7 +87,7 @@ import type {
 } from '../../shared/types.ts'
 import { buildFallbackLiveTranslateState } from '../components/LiveInterpretDeck.tsx'
 import type { SpeakerAssignSubmitInput } from '../components/SpeakerAssignPopover.tsx'
-import { AudioCaptureDock, SystemMonitorPanel } from '../components/SystemMonitorPanel.tsx'
+import { ConsoleAudioSection, SystemMonitorPanel } from '../components/SystemMonitorPanel.tsx'
 import {
 	buildSpeakerOrderMap,
 	normalizeSpeakerKey,
@@ -119,6 +119,7 @@ import {
 	usePeopleViewSlice,
 	useReviewViewSlice,
 	useSessionCommands,
+	useSessionStore,
 	useSettingsViewSlice,
 	useShellSlice,
 	useStatsViewSlice,
@@ -284,7 +285,7 @@ const SidebarAudioDockLeaf = memo(function SidebarAudioDockLeaf({
 
 	if (!slice.liveMeetingId) return null
 	return (
-		<AudioCaptureDock
+		<ConsoleAudioSection
 			collapsed={collapsed}
 			mode={slice.mode}
 			paused={slice.paused}
@@ -296,10 +297,23 @@ const SidebarAudioDockLeaf = memo(function SidebarAudioDockLeaf({
 
 const SidebarSystemMonitorLeaf = memo(function SidebarSystemMonitorLeaf({
 	collapsed,
+	notify,
 }: {
 	collapsed: boolean
+	notify: (text: string) => void
 }) {
+	const store = useSessionStore()
 	const slice = useSystemMonitorSlice()
+	const getQueueMetrics = useCallback(() => store.getQueueMetrics(), [store])
+	const liveMeeting = useMemo(
+		() => slice.meetings.find((m) => m.status === 'live' || m.status === 'paused') ?? null,
+		[slice.meetings],
+	)
+	const audioSection = useMemo(
+		() => (liveMeeting ? <SidebarAudioDockLeaf collapsed={collapsed} notify={notify} /> : null),
+		[liveMeeting, collapsed, notify],
+	)
+
 	return (
 		<SystemMonitorPanel
 			collapsed={collapsed}
@@ -307,9 +321,15 @@ const SidebarSystemMonitorLeaf = memo(function SidebarSystemMonitorLeaf({
 			settings={slice.settings}
 			helperReachable={slice.helperReachable}
 			audioIntelHealth={slice.audioIntelHealth}
+			daemonMemory={slice.daemonMemory}
 			daemonError={slice.daemonError}
 			telemetry={slice.telemetry}
 			aiStatus={slice.aiStatus}
+			isLive={liveMeeting !== null}
+			paused={liveMeeting?.status === 'paused'}
+			mode={liveMeeting?.mode ?? 'dual'}
+			audioSection={audioSection}
+			getQueueMetrics={getQueueMetrics}
 		/>
 	)
 })
@@ -1542,8 +1562,7 @@ function AppShellContent() {
 
 				<SidebarFooter>
 					<Separator />
-					<SidebarAudioDockLeaf collapsed={isCollapsedRail} notify={notify} />
-					<SidebarSystemMonitorLeaf collapsed={isCollapsedRail} />
+					<SidebarSystemMonitorLeaf collapsed={isCollapsedRail} notify={notify} />
 				</SidebarFooter>
 			</>
 		)

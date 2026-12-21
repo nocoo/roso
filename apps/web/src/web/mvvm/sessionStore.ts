@@ -437,6 +437,7 @@ export class MeetingSessionStore {
 	private cancelScheduledFlush: (() => void) | null = null
 	private admissionSeq = 0
 	private lastDrainedStructuralSeq = 0
+	private lastDrainMs = 0
 	private lastQueuedFinalSeqByTrack: Record<AudioTrack, number> = { mic: 0, remote: 0 }
 	private pendingAudioLevel: Extract<LiveWsEvent, { type: 'audio_level' }> | null = null
 	private pendingInterims: Partial<
@@ -871,6 +872,7 @@ export class MeetingSessionStore {
 				helperReachable: Boolean(data.live.helper?.reachable),
 				helperPlaybackSupported: Boolean(data.live.helper?.playback),
 				audioIntelHealth: data.live.audioIntel ?? prev.audioIntelHealth,
+				daemonMemory: data.live.memory ?? prev.daemonMemory,
 				cloudSync: data.live.cloudSync ?? prev.cloudSync,
 				telemetry: mergeTelemetryEntries(prev.telemetry, data.live.recentTelemetry ?? []),
 				liveTranslateByMeeting: {
@@ -994,6 +996,7 @@ export class MeetingSessionStore {
 				helperReachable: Boolean(liveData.helper?.reachable),
 				helperPlaybackSupported: Boolean(liveData.helper?.playback),
 				audioIntelHealth: liveData.audioIntel ?? prev.audioIntelHealth,
+				daemonMemory: liveData.memory ?? prev.daemonMemory,
 				cloudSync: liveData.cloudSync ?? prev.cloudSync,
 				telemetry: liveData.recentTelemetry
 					? mergeTelemetryEntries(prev.telemetry, liveData.recentTelemetry)
@@ -1229,7 +1232,29 @@ export class MeetingSessionStore {
 		return map
 	}
 
+	getQueueMetrics(): {
+		depth: number
+		capacity: number
+		lastDrainMs: number
+		totalTurns: number
+	} {
+		const interimCount = (this.pendingInterims.mic ? 1 : 0) + (this.pendingInterims.remote ? 1 : 0)
+		const depth =
+			this.pendingStructuralBySeq.size +
+			this.pendingTelemetry.size +
+			interimCount +
+			(this.pendingAudioLevel ? 1 : 0) +
+			(this.pendingAiStatus ? 1 : 0)
+		return {
+			depth,
+			capacity: MAX_STRUCTURAL_QUEUE,
+			lastDrainMs: this.lastDrainMs,
+			totalTurns: this.snapshot.state.activeDetail?.turns.length ?? 0,
+		}
+	}
+
 	private drainAdmissionQueue(maxEvents = MAX_DRAIN_PER_FRAME): void {
+		const drainStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now()
 		const prevSnap = this.snapshot.state
 		let next = prevSnap
 
@@ -1376,6 +1401,8 @@ export class MeetingSessionStore {
 		}
 
 		this.publish(next)
+		const drainEndMs = typeof performance !== 'undefined' ? performance.now() : Date.now()
+		this.lastDrainMs = Math.max(0, drainEndMs - drainStartMs)
 
 		for (const deletedId of deletedIds) {
 			if (

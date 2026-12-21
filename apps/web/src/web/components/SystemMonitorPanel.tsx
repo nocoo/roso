@@ -4,7 +4,6 @@ import {
 	Popover,
 	PopoverContent,
 	PopoverTrigger,
-	Separator,
 	Spinner,
 	Text,
 	Tooltip,
@@ -16,7 +15,6 @@ import {
 	AudioLines,
 	Bot,
 	ChevronRight,
-	Cpu,
 	FileText,
 	Headphones,
 	Languages,
@@ -28,7 +26,7 @@ import {
 	Volume2,
 	VolumeX,
 } from '@nocoo/basalt/icons'
-import { memo, useMemo, useState } from 'react'
+import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
 	AiTelemetryEntry,
 	AiTelemetryKind,
@@ -41,10 +39,30 @@ import type {
 	UiLocale,
 } from '../../shared/types.ts'
 import { useI18n } from '../i18n.tsx'
+import {
+	bytesToMb,
+	computeNextCaptureMode,
+	type ConsoleFilterKind,
+	type DaemonMemoryStats,
+	deriveConsolePerfView,
+	FRAME_SAMPLE_CAPACITY,
+	type PerfSampleSnapshot,
+	pushFrameTimeSample,
+	type SidebarConsoleTab,
+	type StoreQueueMetrics,
+	summarizeFrameSamples,
+} from '../mvvm/sidebarConsoleViewModel.ts'
 import { type MeetingSessionState, summarizeSystemMonitor } from '../viewmodels/sessionState.ts'
 import { AudioLevelMeter, recordingModeShortLabel } from './ui.tsx'
 
-type FilterKind = 'all' | AiTelemetryKind
+interface ChromiumMemoryInfo {
+	usedJSHeapSize: number
+	jsHeapSizeLimit: number
+}
+
+interface PerformanceWithMemory extends Performance {
+	memory?: ChromiumMemoryInfo
+}
 
 const CATEGORY_META: Record<
 	AiTelemetryKind,
@@ -115,7 +133,7 @@ const CATEGORY_META: Record<
 	},
 }
 
-const FILTER_ORDER: readonly FilterKind[] = [
+const FILTER_ORDER: readonly ConsoleFilterKind[] = [
 	'all',
 	'atd',
 	'diarization',
@@ -126,6 +144,12 @@ const FILTER_ORDER: readonly FilterKind[] = [
 	'stt',
 	'notes',
 	'copilot',
+]
+
+const CAPTURE_MODES: ReadonlyArray<{ value: RecordingMode; label: string; title: string }> = [
+	{ value: 'mic', label: 'Mic', title: '仅采集麦克风' },
+	{ value: 'dual', label: 'Mix', title: '同时采集麦克风与扬声器' },
+	{ value: 'remote', label: 'Speaker', title: '仅采集系统扬声器' },
 ]
 
 function healthDotClass(status: SubsystemHealth): string {
@@ -224,28 +248,397 @@ function formatTelemetryClock(iso: string): string {
 	return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
 }
 
+function readBrowserPerfSnapshot(
+	daemonMemory: DaemonMemoryStats | null,
+	queue: StoreQueueMetrics,
+	frameSamples: readonly number[],
+): PerfSampleSnapshot {
+	const frameSummary = summarizeFrameSamples(frameSamples)
+	const domNodes =
+		typeof document !== 'undefined' ? document.getElementsByTagName('*').length : null
+	const renderedRows =
+		typeof document !== 'undefined' && queue.totalTurns > 0
+			? document.querySelectorAll('[data-turn-id]').length
+			: 0
+	const mem =
+		typeof performance !== 'undefined' ? (performance as PerformanceWithMemory).memory : undefined
+	return {
+		fps: frameSummary.fps,
+		frameMs: frameSummary.avgMs,
+		p95FrameMs: frameSummary.p95Ms,
+		heapMb: mem ? bytesToMb(mem.usedJSHeapSize) : null,
+		heapLimitMb: mem ? bytesToMb(mem.jsHeapSizeLimit) : null,
+		domNodes,
+		renderedRows,
+		totalTurns: queue.totalTurns,
+		queueDepth: queue.depth,
+		queueCapacity: queue.capacity,
+		lastDrainMs: queue.lastDrainMs,
+		daemonRssMb: bytesToMb(daemonMemory?.rssBytes),
+		daemonHeapMb: bytesToMb(daemonMemory?.heapUsedBytes),
+	}
+}
+
+/**
+ * Samples DOM, memory, queue depth, and frame times without forcing a continuous background rAF loop.
+ * Continuous rAF accumulation runs only while the expanded Performance tab is actively open and visible;
+ * closed sidebar mode uses short 6-frame bursts on a relaxed interval and pauses completely when hidden.
+ */
+function useConsolePerfMetrics(options: {
+	active: boolean
+	continuousRaf: boolean
+	isLive: boolean
+	daemonMemory: DaemonMemoryStats | null
+	getQueueMetrics: () => StoreQueueMetrics
+}): { metrics: PerfSampleSnapshot; frameSamples: number[] } {
+	const { active, continuousRaf, isLive, daemonMemory, getQueueMetrics } = options
+	const daemonMemRef = useRef(daemonMemory)
+	daemonMemRef.current = daemonMemory
+	const queueReaderRef = useRef(getQueueMetrics)
+	queueReaderRef.current = getQueueMetrics
+	const samplesRef = useRef<number[]>([])
+
+	const [snapshot, setSnapshot] = useState<{
+		metrics: PerfSampleSnapshot
+		frameSamples: number[]
+	}>(() => ({
+		metrics: readBrowserPerfSnapshot(daemonMemory, getQueueMetrics(), []),
+		frameSamples: [],
+	}))
+
+	useEffect(() => {
+		setSnapshot((prev) => ({
+			...prev,
+			metrics: {
+				...prev.metrics,
+				daemonRssMb: bytesToMb(daemonMemory?.rssBytes),
+				daemonHeapMb: bytesToMb(daemonMemory?.heapUsedBytes),
+			},
+		}))
+	}, [daemonMemory])
+
+	useEffect(() => {
+		if (!active || typeof window === 'undefined' || typeof document === 'undefined') return
+
+		let disposed = false
+		let rafId: number | null = null
+		let timerId: ReturnType<typeof setInterval> | null = null
+
+		const stopRaf = () => {
+			if (rafId !== null) {
+				window.cancelAnimationFrame(rafId)
+				rafId = null
+			}
+		}
+
+		const commit = () => {
+			if (disposed || document.hidden) return
+			const nextSamples = samplesRef.current
+			const queue = queueReaderRef.current()
+			setSnapshot({
+				metrics: readBrowserPerfSnapshot(daemonMemRef.current, queue, nextSamples),
+				frameSamples: nextSamples,
+			})
+		}
+
+		const runBurst = () => {
+			if (disposed || document.hidden || rafId !== null) return
+			let lastTs = 0
+			let frames = 0
+			const step = (ts: number) => {
+				if (disposed || document.hidden) {
+					rafId = null
+					return
+				}
+				if (lastTs > 0) {
+					samplesRef.current = pushFrameTimeSample(
+						samplesRef.current,
+						ts - lastTs,
+						FRAME_SAMPLE_CAPACITY,
+					)
+				}
+				lastTs = ts
+				frames += 1
+				if (frames < 6) {
+					rafId = window.requestAnimationFrame(step)
+				} else {
+					rafId = null
+					commit()
+				}
+			}
+			rafId = window.requestAnimationFrame(step)
+		}
+
+		const startContinuous = () => {
+			stopRaf()
+			let lastTs = 0
+			const loop = (ts: number) => {
+				if (disposed || document.hidden) {
+					rafId = null
+					return
+				}
+				if (lastTs > 0) {
+					samplesRef.current = pushFrameTimeSample(
+						samplesRef.current,
+						ts - lastTs,
+						FRAME_SAMPLE_CAPACITY,
+					)
+				}
+				lastTs = ts
+				rafId = window.requestAnimationFrame(loop)
+			}
+			rafId = window.requestAnimationFrame(loop)
+		}
+
+		const start = () => {
+			stopRaf()
+			if (timerId !== null) {
+				clearInterval(timerId)
+				timerId = null
+			}
+			if (document.hidden) return
+			if (continuousRaf) {
+				commit()
+				startContinuous()
+				timerId = setInterval(commit, 1000)
+			} else {
+				commit()
+				runBurst()
+				timerId = setInterval(runBurst, isLive ? 2500 : 5000)
+			}
+		}
+
+		const onVisibility = () => {
+			if (document.hidden) {
+				stopRaf()
+				if (timerId !== null) {
+					clearInterval(timerId)
+					timerId = null
+				}
+			} else {
+				start()
+			}
+		}
+
+		start()
+		document.addEventListener('visibilitychange', onVisibility)
+		return () => {
+			disposed = true
+			document.removeEventListener('visibilitychange', onVisibility)
+			stopRaf()
+			if (timerId !== null) clearInterval(timerId)
+		}
+	}, [active, continuousRaf, isLive])
+
+	return snapshot
+}
+
+/**
+ * Isolated audio capture section inside the unified console card.
+ * Subscribes only to audio slice in parent leaf so 15Hz level updates never re-render telemetry or perf tiles.
+ */
+export const ConsoleAudioSection = memo(function ConsoleAudioSection({
+	collapsed,
+	mode,
+	paused,
+	audioLevels,
+	hasError = false,
+	onChangeMode,
+}: {
+	collapsed: boolean
+	mode: RecordingMode
+	paused: boolean
+	audioLevels: { mic: number; remote: number }
+	hasError?: boolean
+	onChangeMode: (next: RecordingMode) => void
+}) {
+	const { t } = useI18n()
+	const micOn = mode === 'dual' || mode === 'mic'
+	const speakerOn = mode === 'dual' || mode === 'remote'
+
+	const handleToggleMic = useCallback(() => {
+		onChangeMode(computeNextCaptureMode(mode, 'toggle_mic'))
+	}, [mode, onChangeMode])
+
+	const handleToggleSpeaker = useCallback(() => {
+		onChangeMode(computeNextCaptureMode(mode, 'toggle_speaker'))
+	}, [mode, onChangeMode])
+
+	const handleCycle = useCallback(() => {
+		onChangeMode(computeNextCaptureMode(mode, 'cycle'))
+	}, [mode, onChangeMode])
+
+	if (collapsed) {
+		const shortMode = mode === 'dual' ? 'MIX' : mode === 'mic' ? 'MIC' : 'SPK'
+		return (
+			<Tooltip delayDuration={0}>
+				<TooltipTrigger asChild>
+					<button
+						type="button"
+						aria-label={t(
+							`收音模式 ${recordingModeShortLabel(mode)}，点击切换`,
+							`Audio mode ${recordingModeShortLabel(mode)}, click to switch`,
+						)}
+						data-testid="audio-capture-dock-collapsed"
+						onClick={handleCycle}
+						className="roso-console-rail-mode font-basalt-mono"
+					>
+						<span>{shortMode}</span>
+						<span
+							aria-hidden="true"
+							className={`roso-monitor-led roso-console-rail-dot ${
+								hasError ? 'error' : paused ? 'idle' : 'busy'
+							}`}
+						/>
+					</button>
+				</TooltipTrigger>
+				<TooltipContent side="right">
+					{t(
+						`收音：${recordingModeShortLabel(mode)}（点击切换 Mic / Mix / Speaker）`,
+						`Capture: ${recordingModeShortLabel(mode)} (click to cycle Mic / Mix / Speaker)`,
+					)}
+				</TooltipContent>
+			</Tooltip>
+		)
+	}
+
+	return (
+		<div
+			className={`roso-console-audio ${paused ? 'is-paused' : ''}`}
+			data-testid="audio-capture-dock"
+			aria-label={t('收音通道控制', 'Audio capture channels')}
+		>
+			<div className="roso-console-ch-row">
+				<button
+					type="button"
+					aria-pressed={micOn}
+					aria-label={t('切换麦克风通道', 'Toggle microphone channel')}
+					title={
+						micOn
+							? t('点击关闭麦克风，切至仅 Speaker', 'Mute mic and switch to Speaker only')
+							: t('点击开启麦克风，切至 Mix', 'Enable mic and switch to Mix')
+					}
+					className={`roso-console-ch ${micOn ? 'is-on' : ''}`}
+					onClick={handleToggleMic}
+				>
+					<span className="inline-flex items-center gap-1">
+						{micOn ? (
+							<Mic className="size-basalt-icon-sm shrink-0" />
+						) : (
+							<MicOff className="size-basalt-icon-sm shrink-0" />
+						)}
+						<span className="font-basalt-mono">Mic</span>
+					</span>
+					<AudioLevelMeter
+						active={!paused && micOn && audioLevels.mic > 0.03}
+						bars={4}
+						label={t('麦克风电平', 'Mic level')}
+					/>
+				</button>
+
+				<button
+					type="button"
+					aria-pressed={speakerOn}
+					aria-label={t('切换扬声器通道', 'Toggle speaker channel')}
+					title={
+						speakerOn
+							? t('点击关闭扬声器，切至仅 Mic', 'Mute speaker and switch to Mic only')
+							: t('点击开启扬声器，切至 Mix', 'Enable speaker and switch to Mix')
+					}
+					className={`roso-console-ch ${speakerOn ? 'is-on' : ''}`}
+					onClick={handleToggleSpeaker}
+				>
+					<span className="inline-flex items-center gap-1">
+						{speakerOn ? (
+							<Volume2 className="size-basalt-icon-sm shrink-0" />
+						) : (
+							<VolumeX className="size-basalt-icon-sm shrink-0" />
+						)}
+						<span className="font-basalt-mono">Spk</span>
+					</span>
+					<AudioLevelMeter
+						active={!paused && speakerOn && audioLevels.remote > 0.03}
+						bars={4}
+						label={t('系统音频电平', 'System audio level')}
+					/>
+				</button>
+			</div>
+
+			<div className="roso-console-seg" role="group" aria-label={t('收音模式', 'Capture mode')}>
+				{CAPTURE_MODES.map((item) => {
+					const active = mode === item.value
+					return (
+						<button
+							key={item.value}
+							type="button"
+							aria-pressed={active}
+							title={item.title}
+							data-testid={`capture-mode-${item.value}`}
+							className={`roso-console-seg-btn font-basalt-mono ${active ? 'is-active' : ''}`}
+							onClick={() => {
+								if (!active) onChangeMode(item.value)
+							}}
+						>
+							{item.label}
+						</button>
+					)
+				})}
+			</div>
+		</div>
+	)
+})
+
+/**
+ * Unified Basalt frosted-glass sidebar console card combining live audio controls,
+ * subsystem health, real-time performance metrics, and expandable 2-tab inspector popover.
+ */
 export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 	collapsed,
 	meetings,
 	settings,
 	helperReachable,
 	audioIntelHealth = null,
+	daemonMemory = null,
 	daemonError,
 	telemetry,
 	aiStatus,
+	isLive = false,
+	paused = false,
+	mode = 'dual',
+	audioSection = null,
+	getQueueMetrics,
 }: {
 	collapsed: boolean
 	meetings: readonly MeetingSummary[]
 	settings: PublicAppSettings | null
 	helperReachable: boolean
 	audioIntelHealth?: AudioIntelHealth | null
+	daemonMemory?: DaemonMemoryStats | null
 	daemonError: string | null
 	telemetry: readonly AiTelemetryEntry[]
 	aiStatus: MeetingSessionState['aiStatus']
+	isLive?: boolean
+	paused?: boolean
+	mode?: RecordingMode
+	audioSection?: ReactNode
+	getQueueMetrics?: () => StoreQueueMetrics
 }) {
 	const { locale, t } = useI18n()
 	const [open, setOpen] = useState(false)
-	const [filter, setFilter] = useState<FilterKind>('all')
+	const [tab, setTab] = useState<SidebarConsoleTab>('perf')
+	const [filter, setFilter] = useState<ConsoleFilterKind>('all')
+
+	const defaultQueueReader = useCallback<() => StoreQueueMetrics>(
+		() => ({ depth: 0, capacity: 1024, lastDrainMs: 0, totalTurns: 0 }),
+		[],
+	)
+	const perf = useConsolePerfMetrics({
+		active: true,
+		continuousRaf: open && tab === 'perf',
+		isLive,
+		daemonMemory,
+		getQueueMetrics: getQueueMetrics ?? defaultQueueReader,
+	})
 
 	const summary = useMemo(
 		() =>
@@ -271,495 +664,550 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 		],
 	)
 
+	const perfView = useMemo(
+		() =>
+			deriveConsolePerfView({
+				metrics: perf.metrics,
+				frameSamples: perf.frameSamples,
+				telemetry,
+				summary,
+				audioIntelHealth,
+				mode,
+				isLive,
+				paused,
+				locale,
+			}),
+		[
+			perf.metrics,
+			perf.frameSamples,
+			telemetry,
+			summary,
+			audioIntelHealth,
+			mode,
+			isLive,
+			paused,
+			locale,
+		],
+	)
+
 	const filteredEntries = useMemo(
 		() =>
-			!open
+			!open || tab !== 'telemetry'
 				? []
 				: filter === 'all'
 					? telemetry
 					: telemetry.filter((entry) => entry.kind === filter),
-		[open, telemetry, filter],
+		[open, tab, telemetry, filter],
 	)
 
-	const topLedState: SubsystemHealth =
-		summary.subsystems.daemon.status === 'error' ? 'error' : summary.anyBusy ? 'busy' : 'ok'
-
 	const atdStats = summary.categoryStats.atd
+	const latestIconMeta = summary.latestEntry ? CATEGORY_META[summary.latestEntry.kind] : null
+	const sparkTone =
+		perfView.fpsSeverity === 'danger' ? 'danger' : perfView.fpsSeverity === 'warn' ? 'warn' : 'ok'
 
 	return (
 		<Popover open={open} onOpenChange={setOpen}>
 			{collapsed ? (
 				<div className="flex flex-col items-center pt-basalt-space-sm">
-					<Tooltip delayDuration={0}>
-						<TooltipTrigger asChild>
-							<PopoverTrigger asChild>
-								<Button
-									variant="ghost"
-									size="icon"
-									aria-label={
-										daemonError
-											? t('系统监控 · Daemon 异常', 'System Monitor · Daemon Error')
-											: `${t('系统监控', 'System Monitor')} · ${summary.subsystems.daemon.label}`
-									}
-									className="relative"
-								>
-									<Activity className="size-basalt-icon" />
-									<span
-										aria-hidden="true"
-										className={`roso-monitor-led roso-monitor-led-float ${healthDotClass(
-											summary.hasError ? 'error' : summary.anyBusy ? 'busy' : 'ok',
-										)}`}
-									/>
-								</Button>
-							</PopoverTrigger>
-						</TooltipTrigger>
-						<TooltipContent side="right">
-							{`${summary.subsystems.daemon.label} · Helper ${summary.subsystems.helper.label} · Kiwy ${summary.subsystems.audioIntel.label} · ATD ${summary.subsystems.atd.label}`}
-						</TooltipContent>
-					</Tooltip>
+					<div className={`roso-console-rail ${perfView.hasAlert ? 'is-alert' : ''}`}>
+						{audioSection}
+						<Tooltip delayDuration={0}>
+							<TooltipTrigger asChild>
+								<PopoverTrigger asChild>
+									<button
+										type="button"
+										aria-label={
+											daemonError
+												? t('系统监控 · Daemon 异常', 'System Monitor · Daemon Error')
+												: `${t('系统监控', 'System Monitor')} · ${summary.subsystems.daemon.label}`
+										}
+										className="roso-console-rail-fps font-basalt-mono"
+									>
+										{!audioSection ? (
+											<span
+												aria-hidden="true"
+												className={`roso-monitor-led roso-console-rail-dot ${healthDotClass(
+													perfView.topLed,
+												)}`}
+											/>
+										) : null}
+										<b>{perfView.railFpsText}</b>
+										<span>FPS</span>
+									</button>
+								</PopoverTrigger>
+							</TooltipTrigger>
+							<TooltipContent side="right">
+								{`${summary.subsystems.daemon.label} · ${perfView.fpsSummary} · Helper ${summary.subsystems.helper.label} · Kiwy ${summary.subsystems.audioIntel.label}`}
+							</TooltipContent>
+						</Tooltip>
+					</div>
 				</div>
 			) : (
-				<PopoverTrigger asChild>
-					<button
-						type="button"
-						aria-label={t('系统与 AI 监控面板', 'System & AI Monitor')}
-						className={`roso-monitor-dock basalt-focus mt-basalt-space-sm w-full text-left ${
-							summary.anyBusy ? 'is-active' : ''
-						} ${summary.hasError ? 'is-alert' : ''}`}
-					>
-						<div className="roso-hud-head">
-							<span className="inline-flex min-w-0 items-center gap-2">
-								<span
-									aria-hidden="true"
-									className={`roso-monitor-led shrink-0 ${healthDotClass(topLedState)}`}
-								/>
-								<span className="truncate text-basalt-xs font-semibold tracking-tight text-basalt-foreground">
-									{summary.subsystems.daemon.label}
-								</span>
-							</span>
-							<span className="inline-flex shrink-0 items-center gap-1.5">
-								<span
-									aria-hidden="true"
-									className={`roso-hud-wave ${summary.anyBusy ? 'is-active' : ''}`}
-								>
-									<i />
-									<i />
-									<i />
-									<i />
-								</span>
-								<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-									{telemetry.length > 0 ? telemetry.length : 'SQL'}
-								</span>
-								<ChevronRight className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
-							</span>
+				<section
+					className={`roso-console mt-basalt-space-sm w-full ${
+						perfView.hasAlert ? 'is-alert' : ''
+					}`}
+					aria-label={t('Rosō 统一收音与性能控制台', 'Rosō Unified Capture & Performance Console')}
+				>
+					<div className="roso-console-head">
+						<div className="roso-console-brand">
+							<span
+								aria-hidden="true"
+								className={`roso-monitor-led shrink-0 ${healthDotClass(perfView.topLed)}`}
+							/>
+							<span className="roso-console-title">{summary.subsystems.daemon.label}</span>
 						</div>
-
-						<div className="roso-hud-nodes">
-							{(
-								[
-									{ key: 'helper', code: 'HLP', name: 'Helper', node: summary.subsystems.helper },
-									{ key: 'stt', code: 'STT', name: 'STT', node: summary.subsystems.stt },
-									{ key: 'llm', code: 'LLM', name: 'LLM', node: summary.subsystems.llm },
-									{ key: 'atd', code: 'ATD', name: 'ATD', node: summary.subsystems.atd },
-								] as const
-							).map((item) => (
-								<div
-									key={item.key}
-									className={`roso-hud-node is-${healthDotClass(item.node.status)}`}
-									title={`${item.name}: ${item.node.label} (${item.node.meta})`}
-								>
-									<span className="roso-hud-node-code font-basalt-mono">{item.code}</span>
-									<span className="roso-hud-node-state">{compactNodeLabel(item.node.label)}</span>
-								</div>
-							))}
+						<div className="roso-console-head-right">
+							<span className={`roso-console-chip is-${perfView.chip.tone} font-basalt-mono`}>
+								{perfView.chip.label}
+							</span>
+							<button
+								type="button"
+								className="roso-console-expand font-basalt-mono"
+								onClick={() => setOpen((prev) => !prev)}
+								title={t('展开监控详情', 'Open monitor details')}
+								aria-label={t('展开监控详情', 'Open monitor details')}
+							>
+								<span>{telemetry.length > 0 ? telemetry.length : 'SQL'}</span>
+								<ChevronRight className="size-basalt-icon-sm shrink-0" />
+							</button>
 						</div>
+					</div>
 
-						<div
-							className={`roso-hud-kiwy is-${healthDotClass(summary.subsystems.audioIntel.status)}`}
-							title={`Kiwy: ${summary.subsystems.audioIntel.label} (${summary.subsystems.audioIntel.meta})`}
+					{audioSection}
+
+					<PopoverTrigger asChild>
+						<button
+							type="button"
+							aria-label={t('系统与 AI 监控面板', 'System & AI Monitor')}
+							className="roso-console-body basalt-focus w-full text-left"
 						>
-							<span className="inline-flex min-w-0 items-center gap-1.5">
-								<Cpu className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
-								<span className="font-basalt-mono text-basalt-xs font-medium text-basalt-muted-foreground">
-									Kiwy
-								</span>
-							</span>
-							<span className="inline-flex min-w-0 items-center gap-1.5">
-								<span className="truncate font-basalt-mono text-basalt-xs font-medium tabular-nums text-basalt-foreground">
-									{summary.subsystems.audioIntel.status === 'ok' ||
-									summary.subsystems.audioIntel.status === 'busy'
-										? `${summary.subsystems.audioIntel.label} · ${summary.subsystems.audioIntel.meta}`
-										: summary.subsystems.audioIntel.label}
-								</span>
-								<span
-									aria-hidden="true"
-									className={`roso-monitor-dot ${healthDotClass(summary.subsystems.audioIntel.status)}`}
-								/>
-							</span>
-						</div>
-
-						<div className="roso-monitor-ticker">
-							{summary.latestEntry ? (
-								<>
-									{(() => {
-										const CategoryIcon = CATEGORY_META[summary.latestEntry.kind].icon
-										return (
-											<CategoryIcon className="size-basalt-icon-sm shrink-0 text-basalt-link" />
-										)
-									})()}
-									<span className="min-w-0 flex-1 truncate text-basalt-xs text-basalt-foreground">
-										{summary.latestEntry.label}
-									</span>
-									{typeof summary.latestEntry.latencyMs === 'number' ? (
-										<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-											{summary.latestEntry.latencyMs}ms
+							<div className="roso-console-tiles">
+								{(
+									[
+										{ key: 'helper', code: 'HLP', name: 'Helper', node: summary.subsystems.helper },
+										{ key: 'stt', code: 'STT', name: 'STT', node: summary.subsystems.stt },
+										{ key: 'llm', code: 'LLM', name: 'LLM', node: summary.subsystems.llm },
+										{ key: 'atd', code: 'ATD', name: 'ATD', node: summary.subsystems.atd },
+									] as const
+								).map((item) => (
+									<div
+										key={item.key}
+										className={`roso-console-tile is-${healthDotClass(item.node.status)}`}
+										title={`${item.name}: ${item.node.label} (${item.node.meta})`}
+									>
+										<span className="roso-console-tile-code font-basalt-mono">{item.code}</span>
+										<span className="roso-console-tile-val">
+											{compactNodeLabel(item.node.label)}
 										</span>
-									) : null}
-								</>
-							) : (
-								<>
-									<Activity className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
-									<span className="min-w-0 flex-1 truncate text-basalt-xs text-basalt-muted-foreground">
-										{t('等待信号 · 点击展开遥测', 'Waiting for signal · click for telemetry')}
-									</span>
-								</>
-							)}
-						</div>
-					</button>
-				</PopoverTrigger>
+									</div>
+								))}
+							</div>
+
+							<div
+								className="roso-console-kiwy"
+								title={`Kiwy: ${summary.subsystems.audioIntel.label} (${summary.subsystems.audioIntel.meta})`}
+							>
+								<div className="roso-console-kiwy-top font-basalt-mono">
+									<span className="roso-console-kiwy-name">Kiwy</span>
+									<span className="roso-console-kiwy-val">{perfView.kiwyLabel}</span>
+								</div>
+								<div className="roso-console-meter">
+									<div
+										className={`roso-console-meter-fill is-${perfView.kiwySeverity}`}
+										style={{ width: `${perfView.kiwyPct}%` }}
+									/>
+								</div>
+							</div>
+
+							<div className="roso-console-perf-grid">
+								<div className="roso-console-perf-tile">
+									<div className="roso-console-perf-head font-basalt-mono">
+										<span>FPS</span>
+										<span className={`roso-console-pip is-${perfView.fpsTile.severity}`} />
+									</div>
+									<div className="roso-console-perf-val-row font-basalt-mono">
+										<span className="roso-console-perf-num">{perfView.fpsTile.value}</span>
+										<span className="roso-console-perf-aux">{perfView.fpsTile.aux}</span>
+									</div>
+									<svg
+										className={`roso-console-spark is-${sparkTone}`}
+										viewBox="0 0 80 12"
+										preserveAspectRatio="none"
+										aria-hidden="true"
+									>
+										<polyline
+											fill="none"
+											stroke="currentColor"
+											strokeWidth="1.5"
+											points={perfView.miniSpark.linePoints}
+										/>
+									</svg>
+								</div>
+
+								<div className="roso-console-perf-tile">
+									<div className="roso-console-perf-head font-basalt-mono">
+										<span>DOM</span>
+										<span className={`roso-console-pip is-${perfView.domTile.severity}`} />
+									</div>
+									<div className="roso-console-perf-val-row font-basalt-mono">
+										<span className="roso-console-perf-num">{perfView.domTile.value}</span>
+										<span className="roso-console-perf-aux">{perfView.domTile.aux}</span>
+									</div>
+									<div className="roso-console-meter roso-console-meter-tight">
+										<div
+											className={`roso-console-meter-fill is-${perfView.domTile.severity}`}
+											style={{ width: `${perfView.domTile.fillPct}%` }}
+										/>
+									</div>
+								</div>
+
+								<div className="roso-console-perf-tile">
+									<div className="roso-console-perf-head font-basalt-mono">
+										<span>MEM</span>
+										<span className={`roso-console-pip is-${perfView.memTile.severity}`} />
+									</div>
+									<div className="roso-console-perf-val-row font-basalt-mono">
+										<span className="roso-console-perf-num">{perfView.memTile.value}</span>
+										<span className="roso-console-perf-aux">{perfView.memTile.aux}</span>
+									</div>
+									<div className="roso-console-meter roso-console-meter-tight">
+										<div
+											className={`roso-console-meter-fill is-${perfView.memTile.severity}`}
+											style={{ width: `${perfView.memTile.fillPct}%` }}
+										/>
+									</div>
+								</div>
+
+								<div className="roso-console-perf-tile">
+									<div className="roso-console-perf-head font-basalt-mono">
+										<span>LAT</span>
+										<span className={`roso-console-pip is-${perfView.latTile.severity}`} />
+									</div>
+									<div className="roso-console-perf-val-row font-basalt-mono">
+										<span className="roso-console-perf-num">{perfView.latTile.value}</span>
+										<span className="roso-console-perf-aux">{perfView.latTile.aux}</span>
+									</div>
+									<div className="roso-console-meter roso-console-meter-tight">
+										<div
+											className={`roso-console-meter-fill is-${perfView.latTile.severity}`}
+											style={{ width: `${perfView.latTile.fillPct}%` }}
+										/>
+									</div>
+								</div>
+							</div>
+
+							<div className={`roso-console-ticker ${perfView.hasAlert ? 'is-alert' : ''}`}>
+								{summary.latestEntry && latestIconMeta ? (
+									<>
+										<span className="roso-console-ticker-tag font-basalt-mono">
+											{locale === 'en' ? latestIconMeta.shortLabelEn : latestIconMeta.shortLabel}
+										</span>
+										<span className="roso-console-ticker-msg">{summary.latestEntry.label}</span>
+										{typeof summary.latestEntry.latencyMs === 'number' ? (
+											<span className="roso-console-ticker-ms font-basalt-mono">
+												{summary.latestEntry.latencyMs}ms
+											</span>
+										) : null}
+									</>
+								) : (
+									<>
+										<Activity className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
+										<span className="roso-console-ticker-msg text-basalt-muted-foreground">
+											{t('等待信号 · 点击查看性能与遥测', 'Waiting · click for perf & telemetry')}
+										</span>
+									</>
+								)}
+							</div>
+						</button>
+					</PopoverTrigger>
+				</section>
 			)}
 
 			{open ? (
-				<PopoverContent side="right" align="end" sideOffset={10} className="w-[360px] p-0">
-					<div className="space-y-basalt-space-md p-basalt-space-lg">
-						<div className="flex items-start justify-between gap-basalt-space-sm">
+				<PopoverContent
+					side="right"
+					align="end"
+					sideOffset={10}
+					className="roso-console-pop w-[436px] max-w-[calc(100vw-2rem)] p-0"
+				>
+					<div className="roso-console-pop-inner">
+						<div className="roso-console-pop-head">
 							<div className="min-w-0">
 								<Text size="sm" className="font-semibold">
 									{t('系统与 AI 实时监控', 'System & AI Telemetry')}
 								</Text>
 								<Text size="xs" tone="muted" variant="mono" className="truncate">
-									Daemon SQLite · Helper {summary.subsystems.helper.meta}
+									{perfView.headerSubtitle}
 								</Text>
 							</div>
-							<Badge
-								tone={summary.hasError ? 'danger' : summary.activeSessions > 0 ? 'info' : 'success'}
-								dot
+							<div
+								className="roso-console-tabs"
+								role="tablist"
+								aria-label={t('监控视图', 'Monitor tabs')}
 							>
-								{summary.hasError
-									? t('存在异常', 'Degraded')
-									: summary.activeSessions > 0
-										? t(`${summary.activeSessions} 场录制中`, `${summary.activeSessions} live`)
-										: t('全链路正常', 'All Healthy')}
-							</Badge>
+								<button
+									type="button"
+									role="tab"
+									aria-selected={tab === 'perf'}
+									className={`roso-console-tab ${tab === 'perf' ? 'is-active' : ''}`}
+									onClick={() => setTab('perf')}
+								>
+									{t('性能监控', 'Performance')}
+								</button>
+								<button
+									type="button"
+									role="tab"
+									aria-selected={tab === 'telemetry'}
+									className={`roso-console-tab ${tab === 'telemetry' ? 'is-active' : ''}`}
+									onClick={() => setTab('telemetry')}
+								>
+									{t('AI 遥测', 'AI Telemetry')}
+								</button>
+							</div>
 						</div>
 
-						<div className="grid grid-cols-2 gap-basalt-space-sm">
-							{(
-								[
-									{
-										key: 'helper',
-										title: t('Helper 音频', 'Audio Helper'),
-										node: summary.subsystems.helper,
-									},
-									{ key: 'stt', title: t('STT 引擎', 'STT Engine'), node: summary.subsystems.stt },
-									{ key: 'llm', title: t('LLM 编排', 'LLM Engine'), node: summary.subsystems.llm },
-									{
-										key: 'translation',
-										title: t('翻译引擎', 'Translation'),
-										node: summary.subsystems.translation,
-									},
-									{
-										key: 'atd',
-										title: t('ATD 声学分段', 'ATD Splitter'),
-										node: summary.subsystems.atd,
-									},
-									{
-										key: 'audioIntel',
-										title: t('本地音频智能', 'Audio-Intel'),
-										node: summary.subsystems.audioIntel,
-									},
-								] as const
-							).map((item) => (
-								<div key={item.key} className="roso-monitor-subcard">
-									<div className="flex items-center justify-between gap-1">
-										<span className="inline-flex items-center gap-1.5 text-basalt-xs text-basalt-muted-foreground">
-											<span
-												aria-hidden="true"
-												className={`roso-monitor-dot ${healthDotClass(item.node.status)}`}
+						{tab === 'perf' ? (
+							<div className="space-y-basalt-space-sm">
+								<div className="roso-console-chart">
+									<div className="roso-console-chart-head font-basalt-mono">
+										<strong>{t('FRAME TIME · 近 30 采样', 'FRAME TIME · LAST 30')}</strong>
+										<span className={`is-${sparkTone}`}>{perfView.fpsSummary}</span>
+									</div>
+									<svg
+										viewBox="0 0 420 62"
+										className={`roso-console-chart-svg is-${sparkTone}`}
+										aria-hidden="true"
+									>
+										<line x1="0" y1="15" x2="420" y2="15" className="roso-console-chart-grid" />
+										<line x1="0" y1="31" x2="420" y2="31" className="roso-console-chart-grid" />
+										<line x1="0" y1="47" x2="420" y2="47" className="roso-console-chart-grid" />
+										<polygon
+											points={perfView.popSpark.areaPoints}
+											className="roso-console-chart-area"
+										/>
+										<polyline
+											points={perfView.popSpark.linePoints}
+											className="roso-console-chart-line"
+										/>
+									</svg>
+								</div>
+
+								<div className="roso-console-kpi-grid">
+									<div className="roso-console-kpi">
+										<div className="roso-console-kpi-label">
+											{t('前端 JS Heap', 'Frontend JS Heap')}
+										</div>
+										<div className="roso-console-kpi-val font-basalt-mono">
+											{perfView.heapKpiValue}
+										</div>
+										<div className="roso-console-kpi-sub font-basalt-mono">
+											{perfView.heapKpiSub}
+										</div>
+										<div className="roso-console-meter roso-console-kpi-bar">
+											<div
+												className={`roso-console-meter-fill is-${perfView.heapSeverity}`}
+												style={{ width: `${perfView.heapKpiPct}%` }}
 											/>
-											{item.title}
-										</span>
-										<span className="font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
-											{item.node.meta}
-										</span>
+										</div>
 									</div>
-									<div className="truncate pt-0.5 text-basalt-xs font-medium text-basalt-foreground">
-										{item.node.label}
+
+									<div className="roso-console-kpi">
+										<div className="roso-console-kpi-label">Daemon RSS</div>
+										<div className="roso-console-kpi-val font-basalt-mono">
+											{perfView.rssKpiValue}
+										</div>
+										<div className="roso-console-kpi-sub font-basalt-mono">
+											{perfView.rssKpiSub}
+										</div>
+										<div className="roso-console-meter roso-console-kpi-bar">
+											<div
+												className={`roso-console-meter-fill is-${perfView.rssSeverity}`}
+												style={{ width: `${perfView.rssKpiPct}%` }}
+											/>
+										</div>
+									</div>
+
+									<div className="roso-console-kpi">
+										<div className="roso-console-kpi-label">{t('Kiwy 显存', 'Kiwy VRAM')}</div>
+										<div className="roso-console-kpi-val font-basalt-mono">
+											{perfView.vramKpiValue}
+										</div>
+										<div className="roso-console-kpi-sub font-basalt-mono">
+											{perfView.vramKpiSub}
+										</div>
+										<div className="roso-console-meter roso-console-kpi-bar">
+											<div
+												className={`roso-console-meter-fill is-${perfView.kiwySeverity}`}
+												style={{ width: `${perfView.kiwyPct}%` }}
+											/>
+										</div>
+									</div>
+
+									<div className="roso-console-kpi">
+										<div className="roso-console-kpi-label">
+											{t('DOM 节点 / 行数', 'DOM Nodes / Rows')}
+										</div>
+										<div className="roso-console-kpi-val font-basalt-mono">
+											{perfView.domKpiValue}
+										</div>
+										<div className="roso-console-kpi-sub font-basalt-mono">
+											{perfView.domKpiSub}
+										</div>
+										<div className="roso-console-meter roso-console-kpi-bar">
+											<div
+												className={`roso-console-meter-fill is-${perfView.domTile.severity}`}
+												style={{ width: `${perfView.domTile.fillPct}%` }}
+											/>
+										</div>
+									</div>
+
+									<div className="roso-console-kpi">
+										<div className="roso-console-kpi-label">{t('WS 准入队列', 'WS Queue')}</div>
+										<div className="roso-console-kpi-val font-basalt-mono">
+											{perfView.queueKpiValue}
+										</div>
+										<div className="roso-console-kpi-sub font-basalt-mono">
+											{perfView.queueKpiSub}
+										</div>
+										<div className="roso-console-meter roso-console-kpi-bar">
+											<div
+												className={`roso-console-meter-fill is-${perfView.queueSeverity}`}
+												style={{ width: `${perfView.queueKpiPct}%` }}
+											/>
+										</div>
+									</div>
+
+									<div className="roso-console-kpi">
+										<div className="roso-console-kpi-label">
+											{t('Interim SQL 查询', 'Interim SQL')}
+										</div>
+										<div className="roso-console-kpi-val font-basalt-mono">0 / hr</div>
+										<div className="roso-console-kpi-sub font-basalt-mono">
+											{t('延迟写入 15s 批刷', 'Deferred 15s flush')}
+										</div>
+										<div className="roso-console-meter roso-console-kpi-bar">
+											<div className="roso-console-meter-fill is-ok" style={{ width: '2%' }} />
+										</div>
 									</div>
 								</div>
-							))}
-						</div>
 
-						<Separator />
-
-						<div className="space-y-basalt-space-sm">
-							<div className="flex flex-wrap gap-1">
-								{FILTER_ORDER.map((kind) => {
-									const count =
-										kind === 'all' ? telemetry.length : summary.categoryStats[kind].total
-									const label =
-										kind === 'all'
-											? t('全部', 'All')
-											: locale === 'en'
-												? CATEGORY_META[kind].shortLabelEn
-												: CATEGORY_META[kind].shortLabel
-									const active = filter === kind
-									return (
-										<Button
-											key={kind}
-											size="sm"
-											variant={active ? 'secondary' : 'ghost'}
-											className="h-6 px-2 text-basalt-xs"
-											onClick={() => setFilter(kind)}
-										>
-											{count > 0 ? `${label} ${count}` : label}
-										</Button>
-									)
-								})}
-							</div>
-
-							{(filter === 'all' || filter === 'atd') && atdStats.total > 0 ? (
-								<div className="flex flex-wrap items-center gap-1.5 rounded-basalt-md bg-basalt-muted/40 px-2.5 py-1.5 text-basalt-xs">
-									<Scissors className="size-basalt-icon-sm shrink-0 text-basalt-link" />
-									<span className="font-medium text-basalt-foreground">
-										{t('ATD 分段决策', 'ATD Turn Detection')}
-									</span>
-									<Badge tone="success">
-										{t('完句分段', 'Split')} {atdStats.split}
-									</Badge>
-									<Badge tone="warning">
-										{t('续说暂缓', 'Resumed')} {atdStats.wait}
-									</Badge>
-									{atdStats.error > 0 || atdStats.fallback > 0 ? (
-										<Badge tone="danger">
-											{t('兜底', 'Fallback')} {atdStats.error + atdStats.fallback}
-										</Badge>
-									) : null}
-								</div>
-							) : null}
-
-							<div className="-mx-1 max-h-60 space-y-1.5 overflow-y-auto px-1 py-0.5">
-								{filteredEntries.length === 0 ? (
-									<div className="rounded-basalt-md border border-dashed border-basalt-border/80 px-3 py-5 text-center text-basalt-xs text-basalt-muted-foreground">
-										{t(
-											'暂无该分类的 AI 请求记录，开始录制或对话后实时刷新。',
-											'No AI events in this category yet. Start recording to stream telemetry.',
-										)}
-									</div>
-								) : (
-									filteredEntries.map((entry) => {
-										const CategoryIcon = CATEGORY_META[entry.kind].icon
-										const badge = statusBadgeMeta(entry.status, entry.kind, locale)
-										return (
-											<div key={entry.id} className="roso-monitor-row">
-												<div className="flex items-center justify-between gap-2">
-													<span className="inline-flex min-w-0 items-center gap-basalt-space-md">
-														<CategoryIcon className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
-														<span className="truncate text-basalt-xs font-medium text-basalt-foreground">
-															{entry.label}
-														</span>
-													</span>
-													<Badge tone={badge.tone} className="shrink-0">
-														{entry.status === 'running' ? <Spinner size="sm" /> : null}
-														{badge.text}
-													</Badge>
-												</div>
-												<div className="mt-0.5 flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
-													<span className="min-w-0 truncate">
-														{entry.detail || entry.model || CATEGORY_META[entry.kind].label}
-													</span>
-													<span className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
-														{typeof entry.latencyMs === 'number' ? `${entry.latencyMs}ms · ` : ''}
-														{formatTelemetryClock(entry.at)}
-													</span>
-												</div>
+								<div className="roso-console-subsys-grid">
+									{perfView.subsystems.map((item) => (
+										<div key={item.key} className="roso-console-subsys-item">
+											<div className="roso-console-subsys-top">
+												<span className="inline-flex shrink-0 items-center gap-1.5">
+													<span
+														aria-hidden="true"
+														className={`roso-console-subsys-dot is-${item.dot}`}
+													/>
+													<span className="whitespace-nowrap">{item.title}</span>
+												</span>
+												<span className="min-w-0 truncate font-basalt-mono">{item.meta}</span>
 											</div>
-										)
-									})
-								)}
+											<div
+												className={`roso-console-subsys-val truncate ${
+													item.textTone !== 'default' ? `is-${item.textTone}` : ''
+												}`}
+											>
+												{item.label}
+											</div>
+										</div>
+									))}
+								</div>
 							</div>
-						</div>
+						) : (
+							<div className="space-y-basalt-space-sm">
+								<div className="flex flex-wrap gap-1">
+									{FILTER_ORDER.map((kind) => {
+										const count =
+											kind === 'all' ? telemetry.length : summary.categoryStats[kind].total
+										const label =
+											kind === 'all'
+												? t('全部', 'All')
+												: locale === 'en'
+													? CATEGORY_META[kind].shortLabelEn
+													: CATEGORY_META[kind].shortLabel
+										const active = filter === kind
+										return (
+											<Button
+												key={kind}
+												size="sm"
+												variant={active ? 'secondary' : 'ghost'}
+												className="h-6 px-2 text-basalt-xs"
+												onClick={() => setFilter(kind)}
+											>
+												{count > 0 ? `${label} ${count}` : label}
+											</Button>
+										)
+									})}
+								</div>
+
+								{(filter === 'all' || filter === 'atd') && atdStats.total > 0 ? (
+									<div className="flex flex-wrap items-center gap-1.5 rounded-basalt-md bg-basalt-muted/40 px-2.5 py-1.5 text-basalt-xs">
+										<Scissors className="size-basalt-icon-sm shrink-0 text-basalt-link" />
+										<span className="font-medium text-basalt-foreground">
+											{t('ATD 分段决策', 'ATD Turn Detection')}
+										</span>
+										<Badge tone="success">
+											{t('完句分段', 'Split')} {atdStats.split}
+										</Badge>
+										<Badge tone="warning">
+											{t('续说暂缓', 'Resumed')} {atdStats.wait}
+										</Badge>
+										{atdStats.error > 0 || atdStats.fallback > 0 ? (
+											<Badge tone="danger">
+												{t('兜底', 'Fallback')} {atdStats.error + atdStats.fallback}
+											</Badge>
+										) : null}
+									</div>
+								) : null}
+
+								<div className="-mx-1 max-h-[282px] space-y-1.5 overflow-y-auto px-1 py-0.5">
+									{filteredEntries.length === 0 ? (
+										<div className="rounded-basalt-md border border-dashed border-basalt-border/80 px-3 py-5 text-center text-basalt-xs text-basalt-muted-foreground">
+											{t(
+												'暂无该分类的 AI 请求记录，开始录制或对话后实时刷新。',
+												'No AI events in this category yet. Start recording to stream telemetry.',
+											)}
+										</div>
+									) : (
+										filteredEntries.map((entry) => {
+											const CategoryIcon = CATEGORY_META[entry.kind].icon
+											const badge = statusBadgeMeta(entry.status, entry.kind, locale)
+											return (
+												<div key={entry.id} className="roso-monitor-row">
+													<div className="flex items-center justify-between gap-2">
+														<span className="inline-flex min-w-0 items-center gap-basalt-space-md">
+															<CategoryIcon className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
+															<span className="truncate text-basalt-xs font-medium text-basalt-foreground">
+																{entry.label}
+															</span>
+														</span>
+														<Badge tone={badge.tone} className="shrink-0">
+															{entry.status === 'running' ? <Spinner size="sm" /> : null}
+															{badge.text}
+														</Badge>
+													</div>
+													<div className="mt-0.5 flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
+														<span className="min-w-0 truncate">
+															{entry.detail || entry.model || CATEGORY_META[entry.kind].label}
+														</span>
+														<span className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
+															{typeof entry.latencyMs === 'number' ? `${entry.latencyMs}ms · ` : ''}
+															{formatTelemetryClock(entry.at)}
+														</span>
+													</div>
+												</div>
+											)
+										})
+									)}
+								</div>
+							</div>
+						)}
 					</div>
 				</PopoverContent>
 			) : null}
 		</Popover>
-	)
-})
-
-const CAPTURE_MODES: ReadonlyArray<{ value: RecordingMode; label: string; title: string }> = [
-	{ value: 'mic', label: 'Mic', title: '仅采集麦克风' },
-	{ value: 'dual', label: 'Mix', title: '同时采集麦克风与扬声器' },
-	{ value: 'remote', label: 'Speaker', title: '仅采集系统扬声器' },
-]
-
-export const AudioCaptureDock = memo(function AudioCaptureDock({
-	collapsed,
-	mode,
-	paused,
-	audioLevels,
-	switching = false,
-	onChangeMode,
-}: {
-	collapsed: boolean
-	mode: RecordingMode
-	paused: boolean
-	audioLevels: { mic: number; remote: number }
-	switching?: boolean
-	onChangeMode: (next: RecordingMode) => void
-}) {
-	const { t } = useI18n()
-	const micOn = mode === 'dual' || mode === 'mic'
-	const speakerOn = mode === 'dual' || mode === 'remote'
-
-	const toggleMic = () => {
-		if (switching) return
-		if (mode === 'dual') onChangeMode('remote')
-		else onChangeMode('dual')
-	}
-
-	const toggleSpeaker = () => {
-		if (switching) return
-		if (mode === 'dual') onChangeMode('mic')
-		else onChangeMode('dual')
-	}
-
-	const cycleMode = () => {
-		if (switching) return
-		const next: RecordingMode = mode === 'dual' ? 'mic' : mode === 'mic' ? 'remote' : 'dual'
-		onChangeMode(next)
-	}
-
-	if (collapsed) {
-		return (
-			<Tooltip delayDuration={0}>
-				<TooltipTrigger asChild>
-					<button
-						type="button"
-						disabled={switching}
-						aria-label={t(
-							`收音模式 ${recordingModeShortLabel(mode)}，点击切换`,
-							`Audio mode ${recordingModeShortLabel(mode)}, click to switch`,
-						)}
-						data-testid="audio-capture-dock-collapsed"
-						onClick={cycleMode}
-						className="relative flex size-10 items-center justify-center rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/45 text-basalt-foreground transition-colors hover:bg-basalt-accent"
-					>
-						{mode === 'remote' ? (
-							<Volume2 className="size-basalt-icon-lg shrink-0 text-basalt-link" />
-						) : (
-							<Mic className="size-basalt-icon-lg shrink-0 text-basalt-link" />
-						)}
-						<span
-							aria-hidden="true"
-							className={`roso-monitor-led roso-monitor-led-float ${paused ? 'idle' : 'busy'}`}
-						/>
-					</button>
-				</TooltipTrigger>
-				<TooltipContent side="right">
-					{t(
-						`收音：${recordingModeShortLabel(mode)}（点击切换 Mic / Mix / Speaker）`,
-						`Capture: ${recordingModeShortLabel(mode)} (click to cycle Mic / Mix / Speaker)`,
-					)}
-				</TooltipContent>
-			</Tooltip>
-		)
-	}
-
-	return (
-		<section
-			className={`roso-capture-dock ${paused ? 'is-paused' : ''}`}
-			data-testid="audio-capture-dock"
-			aria-label={t('收音通道控制', 'Audio capture channels')}
-		>
-			<div className="roso-capture-channels">
-				<button
-					type="button"
-					disabled={switching}
-					aria-pressed={micOn}
-					aria-label={t('切换麦克风通道', 'Toggle microphone channel')}
-					title={
-						micOn
-							? t('点击关闭麦克风，切至仅 Speaker', 'Mute mic and switch to Speaker only')
-							: t('点击开启麦克风，切至 Mix', 'Enable mic and switch to Mix')
-					}
-					className={`roso-capture-ch ${micOn ? 'is-on' : 'is-off'}`}
-					onClick={toggleMic}
-				>
-					{micOn ? (
-						<Mic className="size-basalt-icon shrink-0 text-basalt-link" />
-					) : (
-						<MicOff className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
-					)}
-					<span className="font-basalt-mono text-basalt-xs font-medium">Mic</span>
-					<span className="ml-auto">
-						<AudioLevelMeter
-							active={!paused && micOn && audioLevels.mic > 0.03}
-							bars={4}
-							label={t('麦克风电平', 'Mic level')}
-						/>
-					</span>
-				</button>
-
-				<button
-					type="button"
-					disabled={switching}
-					aria-pressed={speakerOn}
-					aria-label={t('切换扬声器通道', 'Toggle speaker channel')}
-					title={
-						speakerOn
-							? t('点击关闭扬声器，切至仅 Mic', 'Mute speaker and switch to Mic only')
-							: t('点击开启扬声器，切至 Mix', 'Enable speaker and switch to Mix')
-					}
-					className={`roso-capture-ch ${speakerOn ? 'is-on' : 'is-off'}`}
-					onClick={toggleSpeaker}
-				>
-					{speakerOn ? (
-						<Volume2 className="size-basalt-icon shrink-0 text-basalt-link" />
-					) : (
-						<VolumeX className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
-					)}
-					<span className="font-basalt-mono text-basalt-xs font-medium">Spk</span>
-					<span className="ml-auto">
-						<AudioLevelMeter
-							active={!paused && speakerOn && audioLevels.remote > 0.03}
-							bars={4}
-							label={t('系统音频电平', 'System audio level')}
-						/>
-					</span>
-				</button>
-			</div>
-
-			<div className="roso-capture-modes">
-				{CAPTURE_MODES.map((item) => {
-					const active = mode === item.value
-					return (
-						<button
-							key={item.value}
-							type="button"
-							disabled={switching}
-							aria-pressed={active}
-							title={item.title}
-							data-testid={`capture-mode-${item.value}`}
-							className={`roso-capture-mode-btn font-basalt-mono ${active ? 'is-active' : ''}`}
-							onClick={() => {
-								if (!active) onChangeMode(item.value)
-							}}
-						>
-							{item.label}
-						</button>
-					)
-				})}
-			</div>
-		</section>
 	)
 })

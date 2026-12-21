@@ -1,0 +1,2099 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<title>Rosō Sidebar Console · 统一扁平玻璃风格设计稿</title>
+		<style>
+			/* Exact Rosō / @nocoo/basalt tokens — cohesive light & dark surfaces, zero black-on-white cutouts */
+			:root {
+				--canvas: oklch(0.975 0.012 290);
+				--blob-1: oklch(0.88 0.09 296 / 0.65);
+				--blob-2: oklch(0.9 0.08 200 / 0.55);
+				--blob-3: oklch(0.91 0.08 20 / 0.45);
+				--glass: oklch(1 0 0 / 0.78);
+				--glass-edge: oklch(1 0 0 / 0.9);
+				--paper: oklch(1 0 0 / 0.88);
+				--paper-solid: oklch(0.996 0.002 285);
+				--paper-2: oklch(0.976 0.006 285);
+				--well: oklch(0.55 0.08 285 / 0.05);
+				--well-2: oklch(0.55 0.08 285 / 0.085);
+				--border: oklch(0.45 0.04 285 / 0.13);
+				--border-strong: oklch(0.45 0.05 285 / 0.2);
+				--shadow: oklch(0.45 0.13 285 / 0.12);
+				--shadow-pop: oklch(0.35 0.1 285 / 0.18);
+
+				--fg: oklch(0.21 0.02 282);
+				--fg-2: oklch(0.42 0.02 282);
+				--muted: oklch(0.53 0.02 282);
+
+				--link: oklch(0.53 0.2 276);
+				--link-soft: oklch(0.53 0.2 276 / 0.11);
+				--link-ring: oklch(0.53 0.2 276 / 0.32);
+
+				--success: oklch(0.52 0.15 158);
+				--success-soft: oklch(0.52 0.15 158 / 0.11);
+				--success-ring: oklch(0.52 0.15 158 / 0.28);
+
+				--warning: oklch(0.58 0.16 68);
+				--warning-soft: oklch(0.65 0.17 72 / 0.13);
+				--warning-ring: oklch(0.6 0.16 68 / 0.32);
+
+				--danger: oklch(0.56 0.2 22);
+				--danger-soft: oklch(0.56 0.2 22 / 0.1);
+				--danger-ring: oklch(0.56 0.2 22 / 0.3);
+
+				/* Rosō candy accents matching LiveCaptionStage capsules */
+				--candy-1: oklch(0.58 0.21 16);
+				--candy-2: oklch(0.55 0.17 242);
+				--candy-3: oklch(0.54 0.16 158);
+				--candy-4: oklch(0.61 0.19 52);
+				--candy-5: oklch(0.54 0.19 294);
+				--chart-grid: oklch(0.45 0.04 285 / 0.12);
+				--chart-bg: oklch(0.53 0.2 276 / 0.045);
+			}
+
+			:root[data-mode='dark'] {
+				--canvas: oklch(0.155 0.022 282);
+				--blob-1: oklch(0.3 0.12 292 / 0.38);
+				--blob-2: oklch(0.28 0.095 222 / 0.32);
+				--blob-3: oklch(0.27 0.1 345 / 0.24);
+				--glass: oklch(0.215 0.026 282 / 0.84);
+				--glass-edge: oklch(1 0 0 / 0.1);
+				--paper: oklch(0.255 0.026 282 / 0.86);
+				--paper-solid: oklch(0.26 0.026 282);
+				--paper-2: oklch(0.295 0.026 282 / 0.72);
+				--well: oklch(1 0 0 / 0.045);
+				--well-2: oklch(1 0 0 / 0.08);
+				--border: oklch(1 0 0 / 0.095);
+				--border-strong: oklch(1 0 0 / 0.16);
+				--shadow: oklch(0 0 0 / 0.42);
+				--shadow-pop: oklch(0 0 0 / 0.56);
+
+				--fg: oklch(0.95 0.01 285);
+				--fg-2: oklch(0.78 0.016 285);
+				--muted: oklch(0.64 0.018 285);
+
+				--link: oklch(0.74 0.16 276);
+				--link-soft: oklch(0.74 0.16 276 / 0.15);
+				--link-ring: oklch(0.74 0.16 276 / 0.38);
+
+				--success: oklch(0.75 0.15 158);
+				--success-soft: oklch(0.75 0.15 158 / 0.14);
+				--success-ring: oklch(0.75 0.15 158 / 0.32);
+
+				--warning: oklch(0.8 0.15 74);
+				--warning-soft: oklch(0.8 0.15 74 / 0.14);
+				--warning-ring: oklch(0.8 0.15 74 / 0.34);
+
+				--danger: oklch(0.73 0.18 22);
+				--danger-soft: oklch(0.73 0.18 22 / 0.15);
+				--danger-ring: oklch(0.73 0.18 22 / 0.36);
+
+				--candy-1: oklch(0.76 0.17 16);
+				--candy-2: oklch(0.76 0.14 242);
+				--candy-3: oklch(0.77 0.15 158);
+				--candy-4: oklch(0.79 0.16 56);
+				--candy-5: oklch(0.77 0.16 294);
+				--chart-grid: oklch(1 0 0 / 0.08);
+				--chart-bg: oklch(0.74 0.16 276 / 0.07);
+			}
+
+			* {
+				box-sizing: border-box;
+			}
+
+			body {
+				margin: 0;
+				padding: 24px 24px 64px;
+				font-family:
+					Inter,
+					'PingFang SC',
+					'Hiragino Sans GB',
+					'Noto Sans SC',
+					-apple-system,
+					sans-serif;
+				background:
+					radial-gradient(32vmax 32vmax at 12% 8%, var(--blob-1), transparent),
+					radial-gradient(28vmax 28vmax at 92% 14%, var(--blob-2), transparent),
+					radial-gradient(30vmax 30vmax at 48% 102%, var(--blob-3), transparent), var(--canvas);
+				color: var(--fg);
+				min-height: 100vh;
+				-webkit-font-smoothing: antialiased;
+			}
+
+			.mono {
+				font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+				font-variant-numeric: tabular-nums;
+			}
+
+			.wrap {
+				max-width: 1180px;
+				margin: 0 auto;
+				display: flex;
+				flex-direction: column;
+				gap: 20px;
+			}
+
+			/* Toolbar */
+			.toolbar {
+				display: flex;
+				flex-wrap: wrap;
+				align-items: center;
+				gap: 8px 14px;
+				padding: 12px 16px;
+				border-radius: 16px;
+				background: var(--glass);
+				box-shadow:
+					inset 0 0 0 1px var(--glass-edge),
+					0 8px 24px -18px var(--shadow);
+				font-size: 12px;
+			}
+
+			.toolbar h1 {
+				margin: 0 8px 0 0;
+				font-size: 14px;
+				font-weight: 600;
+				letter-spacing: -0.01em;
+			}
+
+			.ctrl {
+				display: inline-flex;
+				align-items: center;
+				gap: 6px;
+				color: var(--fg-2);
+			}
+
+			.ctrl button,
+			.ctrl select {
+				height: 28px;
+				padding: 0 10px;
+				border-radius: 8px;
+				border: 1px solid var(--border);
+				background: var(--paper);
+				color: var(--fg);
+				font: inherit;
+				cursor: pointer;
+			}
+
+			.toolbar-hint {
+				margin-left: auto;
+				color: var(--muted);
+				font-size: 11px;
+			}
+
+			/* Main Comparison Grid */
+			.compare-grid {
+				display: grid;
+				grid-template-columns: 274px 282px 74px minmax(0, 1fr);
+				gap: 22px;
+				align-items: start;
+			}
+
+			@media (max-width: 1100px) {
+				.compare-grid {
+					grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+				}
+			}
+
+			.col-head {
+				margin-bottom: 10px;
+				display: flex;
+				align-items: center;
+				gap: 7px;
+				font-size: 12px;
+				font-weight: 600;
+				color: var(--fg-2);
+			}
+
+			.pill-tag {
+				font-size: 10px;
+				font-weight: 600;
+				padding: 2px 8px;
+				border-radius: 999px;
+			}
+			.pill-tag.before {
+				background: var(--danger-soft);
+				color: var(--danger);
+			}
+			.pill-tag.after {
+				background: var(--success-soft);
+				color: var(--success);
+			}
+			.pill-tag.rail {
+				background: var(--link-soft);
+				color: var(--link);
+			}
+
+			/* Simulated Sidebar Container */
+			.sidebar-frame {
+				width: 256px;
+				padding: 14px 12px 12px;
+				border-radius: 20px;
+				background: var(--glass);
+				box-shadow:
+					inset 0 0 0 1px var(--glass-edge),
+					0 20px 44px -26px var(--shadow);
+				display: flex;
+				flex-direction: column;
+				gap: 12px;
+			}
+
+			.sidebar-frame.is-collapsed {
+				width: 68px;
+				padding: 12px 10px;
+				align-items: center;
+			}
+
+			.sidebar-ghost-nav {
+				display: flex;
+				flex-direction: column;
+				gap: 4px;
+				padding-bottom: 10px;
+				border-bottom: 1px solid var(--border);
+			}
+
+			.sidebar-ghost-item {
+				height: 26px;
+				border-radius: 8px;
+				padding: 0 9px;
+				display: flex;
+				align-items: center;
+				gap: 8px;
+				font-size: 12px;
+				color: var(--muted);
+			}
+
+			.sidebar-ghost-item.active {
+				background: var(--link-soft);
+				color: var(--fg);
+				font-weight: 500;
+			}
+
+			.ghost-dot {
+				width: 6px;
+				height: 6px;
+				border-radius: 50%;
+				background: var(--link);
+			}
+
+			/* ================= BEFORE (Old 2 Separate Cards) ================= */
+			.old-wrap {
+				display: flex;
+				flex-direction: column;
+				gap: 8px;
+			}
+			.old-card {
+				padding: 8px;
+				border-radius: 12px;
+				background: var(--paper);
+				border: 1px solid var(--border);
+				display: flex;
+				flex-direction: column;
+				gap: 6px;
+			}
+			.old-ch-row {
+				display: grid;
+				grid-template-columns: 1fr 1fr;
+				gap: 5px;
+			}
+			.old-ch {
+				height: 28px;
+				border-radius: 7px;
+				border: 1px solid var(--link-ring);
+				background: var(--link-soft);
+				color: var(--link);
+				font-size: 11px;
+				font-weight: 500;
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				padding: 0 7px;
+			}
+			.old-ch.off {
+				border-color: var(--border);
+				background: var(--well);
+				color: var(--muted);
+				opacity: 0.72;
+			}
+			.old-modes {
+				display: grid;
+				grid-template-columns: repeat(3, 1fr);
+				gap: 3px;
+				padding: 3px;
+				border-radius: 7px;
+				background: var(--well);
+				font-size: 11px;
+				text-align: center;
+				color: var(--muted);
+			}
+			.old-modes span {
+				padding: 2px 0;
+				border-radius: 5px;
+			}
+			.old-modes .act {
+				background: var(--paper);
+				color: var(--fg);
+				font-weight: 600;
+				border: 1px solid var(--border);
+			}
+			.old-head {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				font-size: 11.5px;
+				font-weight: 600;
+			}
+			.old-nodes {
+				display: grid;
+				grid-template-columns: repeat(4, 1fr);
+				gap: 4px;
+			}
+			.old-node {
+				padding: 4px 2px;
+				border-radius: 6px;
+				background: var(--well);
+				border: 1px solid var(--border);
+				text-align: center;
+				font-size: 10px;
+				line-height: 1.25;
+			}
+			.old-node b {
+				display: block;
+				color: var(--muted);
+				font-size: 9.5px;
+			}
+			.old-bar {
+				display: flex;
+				justify-content: space-between;
+				padding: 4px 7px;
+				border-radius: 6px;
+				background: var(--well);
+				border: 1px solid var(--border);
+				font-size: 10.5px;
+			}
+			.caption-note {
+				margin-top: 8px;
+				font-size: 11.5px;
+				line-height: 1.55;
+				color: var(--muted);
+			}
+
+			/* ================= AFTER: UNIFIED BASALT GLASS CONSOLE (Zero Skeuomorphism, Zero Black/White Clash) ================= */
+			.console {
+				width: 232px;
+				border-radius: 14px;
+				background: var(--paper);
+				border: 1px solid var(--border);
+				box-shadow: 0 6px 20px -14px var(--shadow);
+				overflow: hidden;
+				display: flex;
+				flex-direction: column;
+			}
+
+			/* Subtle top hairline accent reflecting live health */
+			.console.is-alert {
+				border-color: var(--danger-ring);
+			}
+
+			/* Section 1: Unified Header */
+			.console-head {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				gap: 6px;
+				padding: 9px 10px 8px;
+				border-bottom: 1px solid var(--border);
+				background: var(--paper-2);
+			}
+
+			.console-brand {
+				display: inline-flex;
+				align-items: center;
+				gap: 6px;
+				min-width: 0;
+			}
+
+			.status-dot {
+				width: 7px;
+				height: 7px;
+				border-radius: 50%;
+				flex: none;
+				background: var(--success);
+			}
+			.status-dot.is-busy {
+				background: var(--link);
+				animation: dot-step 1.6s steps(12) infinite;
+			}
+			.status-dot.is-error {
+				background: var(--danger);
+				animation: dot-step 1.2s steps(8) infinite;
+			}
+			.status-dot.is-idle {
+				background: var(--muted);
+			}
+
+			@keyframes dot-step {
+				0%,
+				100% {
+					opacity: 1;
+				}
+				50% {
+					opacity: 0.42;
+				}
+			}
+
+			.console-title {
+				font-size: 11.5px;
+				font-weight: 600;
+				color: var(--fg);
+				white-space: nowrap;
+				overflow: hidden;
+				text-overflow: ellipsis;
+			}
+
+			.console-head-right {
+				display: inline-flex;
+				align-items: center;
+				gap: 5px;
+				flex: none;
+			}
+
+			.state-chip {
+				font-size: 9.5px;
+				font-weight: 600;
+				letter-spacing: 0.02em;
+				padding: 2px 6px;
+				border-radius: 999px;
+				background: var(--well-2);
+				color: var(--fg-2);
+				line-height: 1.15;
+			}
+			.state-chip.is-live {
+				background: var(--danger-soft);
+				color: var(--danger);
+			}
+			.state-chip.is-paused {
+				background: var(--warning-soft);
+				color: var(--warning);
+			}
+			.state-chip.is-ok {
+				background: var(--success-soft);
+				color: var(--success);
+			}
+
+			.expand-cue {
+				display: inline-flex;
+				align-items: center;
+				gap: 1px;
+				height: 20px;
+				padding: 0 5px;
+				border: 0;
+				border-radius: 6px;
+				background: transparent;
+				color: var(--muted);
+				font-size: 10.5px;
+				font-weight: 500;
+				cursor: pointer;
+			}
+			.expand-cue:hover {
+				background: var(--well-2);
+				color: var(--fg);
+			}
+
+			/* Section 2: Integrated Audio Capture Control (clean flat Basalt controls) */
+			.console-audio {
+				padding: 8px 10px;
+				display: flex;
+				flex-direction: column;
+				gap: 6px;
+				border-bottom: 1px solid var(--border);
+			}
+			.console-audio.is-hidden {
+				display: none;
+			}
+			.console-audio.is-paused {
+				opacity: 0.72;
+			}
+
+			.ch-row {
+				display: grid;
+				grid-template-columns: repeat(2, minmax(0, 1fr));
+				gap: 6px;
+			}
+
+			.ch-toggle {
+				height: 28px;
+				padding: 0 8px;
+				border-radius: 8px;
+				border: 1px solid var(--border);
+				background: var(--well);
+				color: var(--muted);
+				font-size: 11px;
+				font-weight: 500;
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				gap: 4px;
+				cursor: pointer;
+				transition:
+					background-color 140ms ease,
+					border-color 140ms ease,
+					color 140ms ease;
+			}
+			.ch-toggle:hover {
+				border-color: var(--border-strong);
+				color: var(--fg);
+			}
+			.ch-toggle.is-on {
+				background: var(--link-soft);
+				border-color: var(--link-ring);
+				color: var(--link);
+				font-weight: 600;
+			}
+
+			.ch-left {
+				display: inline-flex;
+				align-items: center;
+				gap: 5px;
+			}
+
+			.eq-bars {
+				display: inline-flex;
+				align-items: flex-end;
+				gap: 2px;
+				height: 10px;
+			}
+			.eq-bars i {
+				display: block;
+				width: 2px;
+				height: 100%;
+				border-radius: 99px;
+				background: currentColor;
+				opacity: 0.25;
+				transform-origin: bottom;
+				transform: scaleY(0.32);
+			}
+			.eq-bars i.lvl-1 {
+				opacity: 0.9;
+				transform: scaleY(0.45);
+			}
+			.eq-bars i.lvl-2 {
+				opacity: 0.95;
+				transform: scaleY(0.75);
+			}
+			.eq-bars i.lvl-3 {
+				opacity: 1;
+				transform: scaleY(1);
+			}
+			.eq-bars i.lvl-warn {
+				opacity: 1;
+				background: var(--warning);
+				transform: scaleY(0.95);
+			}
+
+			/* Flat Basalt SegmentControl */
+			.seg-ctrl {
+				display: grid;
+				grid-template-columns: repeat(3, 1fr);
+				gap: 2px;
+				padding: 2px;
+				border-radius: 8px;
+				background: var(--well);
+				border: 1px solid var(--border);
+			}
+			.seg-btn {
+				height: 22px;
+				border: 0;
+				border-radius: 6px;
+				background: transparent;
+				color: var(--muted);
+				font-size: 11px;
+				font-weight: 500;
+				cursor: pointer;
+				transition:
+					background-color 120ms ease,
+					color 120ms ease;
+			}
+			.seg-btn:hover:not(.is-active) {
+				color: var(--fg);
+			}
+			.seg-btn.is-active {
+				background: var(--paper-solid);
+				color: var(--fg);
+				font-weight: 600;
+				box-shadow:
+					0 0 0 1px var(--border),
+					0 1px 2px var(--shadow);
+			}
+
+			/* Section 3: Unified Telemetry & Performance Area (same light/dark surface tone!) */
+			.console-body {
+				padding: 8px 10px 9px;
+				display: flex;
+				flex-direction: column;
+				gap: 7px;
+				background: transparent;
+				border: 0;
+				width: 100%;
+				text-align: left;
+				cursor: pointer;
+				color: inherit;
+			}
+			.console-body:hover {
+				background: var(--well);
+			}
+
+			/* 4 Clean Subsystem Tiles */
+			.sub-tiles {
+				display: grid;
+				grid-template-columns: repeat(4, minmax(0, 1fr));
+				gap: 4px;
+			}
+			.sub-tile {
+				position: relative;
+				overflow: hidden;
+				border-radius: 7px;
+				padding: 6px 2px 4px;
+				background: var(--well);
+				border: 1px solid var(--border);
+				text-align: center;
+			}
+			.sub-tile::before {
+				content: '';
+				position: absolute;
+				top: 0;
+				left: 8px;
+				right: 8px;
+				height: 2px;
+				border-radius: 0 0 99px 99px;
+				background: var(--muted);
+				opacity: 0.45;
+			}
+			.sub-tile.is-ok::before {
+				background: var(--success);
+				opacity: 1;
+			}
+			.sub-tile.is-busy::before {
+				background: var(--link);
+				opacity: 1;
+				animation: dot-step 1.2s steps(10) infinite;
+			}
+			.sub-tile.is-error::before {
+				background: var(--danger);
+				opacity: 1;
+			}
+			.sub-tile-code {
+				display: block;
+				font-size: 9px;
+				font-weight: 600;
+				letter-spacing: 0.04em;
+				color: var(--muted);
+				line-height: 1.1;
+			}
+			.sub-tile.is-busy .sub-tile-code {
+				color: var(--link);
+			}
+			.sub-tile-val {
+				display: block;
+				font-size: 10px;
+				font-weight: 600;
+				color: var(--fg);
+				line-height: 1.25;
+				margin-top: 2px;
+				white-space: nowrap;
+			}
+			.sub-tile.is-error .sub-tile-val {
+				color: var(--danger);
+			}
+
+			/* Kiwy row with slim tinted bar */
+			.kiwy-row {
+				padding: 5px 7px 6px;
+				border-radius: 8px;
+				background: var(--well);
+				border: 1px solid var(--border);
+				display: flex;
+				flex-direction: column;
+				gap: 4px;
+			}
+			.kiwy-top {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				gap: 6px;
+				font-size: 10px;
+			}
+			.kiwy-name {
+				color: var(--muted);
+				font-weight: 600;
+			}
+			.kiwy-val {
+				color: var(--fg);
+				font-weight: 600;
+				white-space: nowrap;
+				overflow: hidden;
+				text-overflow: ellipsis;
+			}
+
+			.meter-track {
+				height: 3.5px;
+				border-radius: 99px;
+				background: var(--well-2);
+				overflow: hidden;
+			}
+			.meter-fill {
+				height: 100%;
+				border-radius: 99px;
+				background: var(--link);
+			}
+			.meter-fill.is-ok {
+				background: var(--success);
+			}
+			.meter-fill.is-warn {
+				background: var(--warning);
+			}
+			.meter-fill.is-danger {
+				background: var(--danger);
+			}
+
+			/* 2×2 Performance Readout Cells (harmonized tonal well) */
+			.perf-grid {
+				display: grid;
+				grid-template-columns: repeat(2, minmax(0, 1fr));
+				gap: 5px;
+			}
+			.perf-tile {
+				padding: 5px 7px 6px;
+				border-radius: 8px;
+				background: var(--well);
+				border: 1px solid var(--border);
+				display: flex;
+				flex-direction: column;
+				gap: 3px;
+				min-width: 0;
+			}
+			.perf-tile-head {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				font-size: 9px;
+				font-weight: 600;
+				letter-spacing: 0.04em;
+				color: var(--muted);
+			}
+			.perf-pip {
+				width: 5px;
+				height: 5px;
+				border-radius: 50%;
+				background: var(--success);
+			}
+			.perf-pip.is-warn {
+				background: var(--warning);
+			}
+			.perf-pip.is-danger {
+				background: var(--danger);
+			}
+			.perf-tile-val-row {
+				display: flex;
+				align-items: baseline;
+				justify-content: space-between;
+				gap: 3px;
+			}
+			.perf-num {
+				font-size: 12.5px;
+				font-weight: 700;
+				color: var(--fg);
+				line-height: 1.1;
+				white-space: nowrap;
+			}
+			.perf-aux {
+				font-size: 9px;
+				color: var(--muted);
+				white-space: nowrap;
+			}
+			.perf-spark {
+				width: 100%;
+				height: 11px;
+				display: block;
+			}
+
+			/* Bottom Live Event Ticker */
+			.ticker {
+				display: flex;
+				align-items: center;
+				gap: 5px;
+				padding: 4px 7px;
+				border-radius: 7px;
+				background: var(--link-soft);
+				border: 1px solid var(--link-ring);
+				font-size: 10px;
+			}
+			.ticker.is-alert {
+				background: var(--danger-soft);
+				border-color: var(--danger-ring);
+			}
+			.ticker-tag {
+				color: var(--link);
+				font-weight: 700;
+				flex: none;
+			}
+			.ticker.is-alert .ticker-tag {
+				color: var(--danger);
+			}
+			.ticker-msg {
+				color: var(--fg);
+				white-space: nowrap;
+				overflow: hidden;
+				text-overflow: ellipsis;
+				flex: 1 1 0;
+				min-width: 0;
+			}
+			.ticker-ms {
+				color: var(--muted);
+				flex: none;
+			}
+
+			/* ================= COLLAPSED RAIL (48px) ================= */
+			.rail-card {
+				width: 46px;
+				border-radius: 12px;
+				background: var(--paper);
+				border: 1px solid var(--border);
+				box-shadow: 0 6px 18px -12px var(--shadow);
+				overflow: hidden;
+				display: flex;
+				flex-direction: column;
+			}
+			.rail-top-btn {
+				height: 36px;
+				border: 0;
+				border-bottom: 1px solid var(--border);
+				background: var(--link-soft);
+				color: var(--link);
+				font-size: 10px;
+				font-weight: 700;
+				cursor: pointer;
+				position: relative;
+				display: flex;
+				align-items: center;
+				justify-content: center;
+			}
+			.rail-top-btn .status-dot {
+				position: absolute;
+				top: 4px;
+				right: 4px;
+				width: 5px;
+				height: 5px;
+			}
+			.rail-fps-btn {
+				padding: 6px 2px;
+				border: 0;
+				background: transparent;
+				color: var(--fg);
+				font-size: 10.5px;
+				font-weight: 700;
+				cursor: pointer;
+				text-align: center;
+				line-height: 1.15;
+			}
+			.rail-fps-btn:hover {
+				background: var(--well);
+			}
+			.rail-fps-btn span {
+				display: block;
+				font-size: 8px;
+				font-weight: 600;
+				color: var(--muted);
+			}
+
+			/* ================= EXPANDED POPOVER (Matches Rosō Basalt Popover — NO black box!) ================= */
+			.popover {
+				border-radius: 16px;
+				background: var(--paper-solid);
+				border: 1px solid var(--border);
+				box-shadow: 0 22px 54px -20px var(--shadow-pop);
+				padding: 14px 16px 16px;
+				display: flex;
+				flex-direction: column;
+				gap: 12px;
+				min-width: 0;
+			}
+
+			.pop-head {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				gap: 12px;
+			}
+			.pop-head h2 {
+				margin: 0;
+				font-size: 13.5px;
+				font-weight: 600;
+				color: var(--fg);
+			}
+			.pop-sub {
+				font-size: 11px;
+				color: var(--muted);
+				margin-top: 2px;
+			}
+
+			.pop-tabs {
+				display: inline-flex;
+				padding: 2px;
+				border-radius: 9px;
+				background: var(--well);
+				border: 1px solid var(--border);
+				gap: 2px;
+				flex: none;
+			}
+			.pop-tab {
+				height: 24px;
+				padding: 0 11px;
+				border: 0;
+				border-radius: 7px;
+				background: transparent;
+				color: var(--muted);
+				font-size: 11.5px;
+				font-weight: 500;
+				cursor: pointer;
+				white-space: nowrap;
+				flex: none;
+			}
+			.pop-tab.is-active {
+				background: var(--paper-solid);
+				color: var(--fg);
+				font-weight: 600;
+				box-shadow:
+					0 0 0 1px var(--border),
+					0 1px 2px var(--shadow);
+			}
+
+			.chart-box {
+				border-radius: 11px;
+				padding: 10px 12px;
+				background: var(--chart-bg);
+				border: 1px solid var(--border);
+			}
+			.chart-head {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				gap: 8px;
+				margin-bottom: 6px;
+				font-size: 11px;
+			}
+			.chart-head strong {
+				color: var(--muted);
+				font-weight: 600;
+				letter-spacing: 0.03em;
+				white-space: nowrap;
+			}
+			.chart-head span {
+				color: var(--success);
+				font-weight: 600;
+				white-space: nowrap;
+			}
+			.chart-head span.is-danger {
+				color: var(--danger);
+			}
+
+			.kpi-grid {
+				display: grid;
+				grid-template-columns: repeat(3, minmax(0, 1fr));
+				gap: 8px;
+			}
+			.kpi-card {
+				padding: 8px 10px;
+				border-radius: 10px;
+				background: var(--well);
+				border: 1px solid var(--border);
+			}
+			.kpi-label {
+				font-size: 10.5px;
+				color: var(--muted);
+			}
+			.kpi-val {
+				font-size: 15px;
+				font-weight: 700;
+				margin-top: 2px;
+				color: var(--fg);
+			}
+			.kpi-sub {
+				font-size: 10px;
+				color: var(--muted);
+				margin-top: 2px;
+			}
+			.kpi-bar {
+				margin-top: 6px;
+			}
+
+			.subsys-grid {
+				display: grid;
+				grid-template-columns: repeat(3, minmax(0, 1fr));
+				gap: 6px;
+			}
+			.subsys-item {
+				padding: 7px 9px;
+				border-radius: 9px;
+				background: var(--well);
+				border: 1px solid var(--border);
+				font-size: 11px;
+			}
+			.subsys-top {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				color: var(--muted);
+				font-size: 10px;
+			}
+			.subsys-val {
+				margin-top: 3px;
+				font-weight: 600;
+				color: var(--fg);
+			}
+
+			.filter-strip {
+				display: flex;
+				flex-wrap: wrap;
+				gap: 4px;
+			}
+			.filter-pill {
+				height: 24px;
+				padding: 0 8px;
+				border-radius: 7px;
+				border: 1px solid var(--border);
+				background: var(--well);
+				color: var(--muted);
+				font-size: 11px;
+				font-weight: 500;
+				cursor: pointer;
+			}
+			.filter-pill.is-active {
+				background: var(--link-soft);
+				border-color: var(--link-ring);
+				color: var(--link);
+				font-weight: 600;
+			}
+
+			.atd-strip {
+				display: flex;
+				flex-wrap: wrap;
+				align-items: center;
+				gap: 6px;
+				padding: 7px 10px;
+				border-radius: 9px;
+				background: var(--well);
+				border: 1px solid var(--border);
+				font-size: 11px;
+			}
+
+			.badge {
+				padding: 2px 7px;
+				border-radius: 999px;
+				font-size: 10.5px;
+				font-weight: 600;
+			}
+			.badge.ok {
+				background: var(--success-soft);
+				color: var(--success);
+			}
+			.badge.warn {
+				background: var(--warning-soft);
+				color: var(--warning);
+			}
+			.badge.danger {
+				background: var(--danger-soft);
+				color: var(--danger);
+			}
+			.badge.info {
+				background: var(--link-soft);
+				color: var(--link);
+			}
+
+			.subsys-dot {
+				display: inline-block;
+				width: 6px;
+				height: 6px;
+				border-radius: 50%;
+				margin-right: 5px;
+				vertical-align: 0.5px;
+				background: var(--muted);
+			}
+			.subsys-dot.is-ok {
+				background: var(--success);
+			}
+			.subsys-dot.is-busy {
+				background: var(--link);
+			}
+			.subsys-dot.is-warn {
+				background: var(--warning);
+			}
+			.subsys-dot.is-danger {
+				background: var(--danger);
+			}
+			.subsys-val.is-danger {
+				color: var(--danger);
+			}
+			.subsys-val.is-warn {
+				color: var(--warning);
+			}
+			.log-list {
+				display: flex;
+				flex-direction: column;
+				gap: 5px;
+				max-height: 282px;
+				overflow-y: auto;
+				padding-right: 2px;
+			}
+			.log-row {
+				padding: 7px 10px;
+				border-radius: 9px;
+				border: 1px solid var(--border);
+				background: var(--well);
+				font-size: 11px;
+			}
+			.log-top {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				gap: 8px;
+				font-weight: 600;
+			}
+			.log-bot {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				gap: 8px;
+				margin-top: 2px;
+				color: var(--muted);
+				font-size: 10.5px;
+			}
+
+			.tab-pane {
+				display: flex;
+				flex-direction: column;
+				gap: 10px;
+			}
+			.tab-pane.is-hidden {
+				display: none;
+			}
+		</style>
+	</head>
+	<body>
+		<div class="wrap">
+			<div class="toolbar">
+				<h1>Rosō Sidebar 左下角 · 统一扁平玻璃控制台（无黑白配）</h1>
+				<label class="ctrl">
+					主题
+					<button type="button" id="btn-theme">浅色</button>
+				</label>
+				<label class="ctrl">
+					工况
+					<select id="sel-scene">
+						<option value="live" selected>录制中 (Live)</option>
+						<option value="paused">已暂停 (Paused)</option>
+						<option value="idle">待命 (无录制)</option>
+						<option value="alert">高负载 / 异常预警</option>
+					</select>
+				</label>
+				<label class="ctrl">
+					<input type="checkbox" id="chk-real-dom" checked /> 实时采样本页 DOM / Heap
+				</label>
+				<span class="toolbar-hint">浅色全浅雾白紫 · 深色全深靛灰，统一 Basalt 表面层级</span>
+			</div>
+
+			<div class="compare-grid">
+				<!-- 1. BEFORE -->
+				<div>
+					<div class="col-head"><span class="pill-tag before">改之前</span> 两张割裂卡片</div>
+					<div class="sidebar-frame">
+						<div class="sidebar-ghost-nav">
+							<div class="sidebar-ghost-item active"><span class="ghost-dot"></span>正在录制</div>
+							<div class="sidebar-ghost-item">日程筹备</div>
+							<div class="sidebar-ghost-item">会议库</div>
+						</div>
+						<div class="old-wrap">
+							<div class="old-card">
+								<div class="old-ch-row">
+									<div class="old-ch off">Mic <span>····</span></div>
+									<div class="old-ch">Spk <span class="mono">▮▮▮▮</span></div>
+								</div>
+								<div class="old-modes">
+									<span>Mic</span>
+									<span>Mix</span>
+									<span class="act">Speaker</span>
+								</div>
+							</div>
+							<div class="old-card">
+								<div class="old-head">
+									<span>● Daemon 运行中</span>
+									<span class="mono" style="color: var(--muted)">40 ›</span>
+								</div>
+								<div class="old-nodes">
+									<div class="old-node"><b>HLP</b>在线</div>
+									<div class="old-node"><b>STT</b>流式</div>
+									<div class="old-node"><b>LLM</b>就绪</div>
+									<div class="old-node"><b>ATD</b>续说</div>
+								</div>
+								<div class="old-bar">
+									<span class="mono">Kiwy</span><span class="mono">分离中 · 25.0GB</span>
+								</div>
+								<div class="old-bar">
+									<span>ATD 检测到续说，暂…</span><span class="mono">82ms</span>
+								</div>
+							</div>
+						</div>
+					</div>
+					<p class="caption-note">
+						收音区与监控区拆成两张卡片，视觉分散，且缺少 FPS、内存、DOM、Daemon RSS、WS
+						队列等核心性能指标。
+					</p>
+				</div>
+
+				<!-- 2. AFTER -->
+				<div>
+					<div class="col-head"><span class="pill-tag after">改之后</span> 统一 Basalt 控制台</div>
+					<div class="sidebar-frame">
+						<div class="sidebar-ghost-nav">
+							<div class="sidebar-ghost-item active"><span class="ghost-dot"></span>正在录制</div>
+							<div class="sidebar-ghost-item">日程筹备</div>
+							<div class="sidebar-ghost-item">会议库</div>
+						</div>
+
+						<section class="console" id="console" aria-label="Rosō 统一收音与性能控制台">
+							<!-- Header -->
+							<div class="console-head">
+								<div class="console-brand">
+									<span class="status-dot is-busy" id="c-dot"></span>
+									<span class="console-title" id="c-title">Daemon 运行中</span>
+								</div>
+								<div class="console-head-right">
+									<span class="state-chip is-live mono" id="c-chip">LIVE</span>
+									<button type="button" class="expand-cue mono" id="c-expand" title="展开监控详情">
+										40 ›
+									</button>
+								</div>
+							</div>
+
+							<!-- Audio Capture Section -->
+							<div class="console-audio" id="c-audio">
+								<div class="ch-row">
+									<button type="button" class="ch-toggle" id="btn-mic" aria-pressed="false">
+										<span class="ch-left"><span>Mic</span></span>
+										<span class="eq-bars" id="eq-mic"><i></i><i></i><i></i><i></i></span>
+									</button>
+									<button type="button" class="ch-toggle is-on" id="btn-spk" aria-pressed="true">
+										<span class="ch-left"><span>Spk</span></span>
+										<span class="eq-bars" id="eq-spk"><i></i><i></i><i></i><i></i></span>
+									</button>
+								</div>
+								<div class="seg-ctrl" role="group" aria-label="收音模式">
+									<button type="button" class="seg-btn mono" data-mode="mic">Mic</button>
+									<button type="button" class="seg-btn mono" data-mode="dual">Mix</button>
+									<button type="button" class="seg-btn mono is-active" data-mode="remote">
+										Speaker
+									</button>
+								</div>
+							</div>
+
+							<!-- Telemetry & Performance Section (same harmonious surface!) -->
+							<button type="button" class="console-body" id="c-body">
+								<div class="sub-tiles" id="c-tiles"></div>
+
+								<div class="kiwy-row">
+									<div class="kiwy-top">
+										<span class="kiwy-name mono">Kiwy 显存</span>
+										<span class="kiwy-val mono" id="c-kiwy-val">分离中 · 25.0G</span>
+									</div>
+									<div class="meter-track">
+										<div class="meter-fill" id="c-kiwy-fill" style="width: 39%"></div>
+									</div>
+								</div>
+
+								<div class="perf-grid">
+									<div class="perf-tile">
+										<div class="perf-tile-head mono">
+											<span>FPS</span><span class="perf-pip" id="pip-fps"></span>
+										</div>
+										<div class="perf-tile-val-row">
+											<span class="perf-num mono" id="val-fps">120</span>
+											<span class="perf-aux mono" id="aux-ft">0.5ms</span>
+										</div>
+										<svg
+											class="perf-spark"
+											viewBox="0 0 80 12"
+											preserveAspectRatio="none"
+											id="mini-spark"
+										>
+											<polyline
+												fill="none"
+												stroke="currentColor"
+												stroke-width="1.5"
+												points="0,4 80,4"
+											/>
+										</svg>
+									</div>
+									<div class="perf-tile">
+										<div class="perf-tile-head mono">
+											<span>DOM</span><span class="perf-pip" id="pip-dom"></span>
+										</div>
+										<div class="perf-tile-val-row">
+											<span class="perf-num mono" id="val-dom">1.4k</span>
+											<span class="perf-aux mono" id="aux-rows">32/2k</span>
+										</div>
+										<div class="meter-track" style="margin-top: 4px">
+											<div class="meter-fill is-ok" id="fill-dom" style="width: 28%"></div>
+										</div>
+									</div>
+									<div class="perf-tile">
+										<div class="perf-tile-head mono">
+											<span>MEM</span><span class="perf-pip" id="pip-mem"></span>
+										</div>
+										<div class="perf-tile-val-row">
+											<span class="perf-num mono" id="val-mem">14M</span>
+											<span class="perf-aux mono" id="aux-rss">D:114M</span>
+										</div>
+										<div class="meter-track" style="margin-top: 4px">
+											<div class="meter-fill" id="fill-mem" style="width: 22%"></div>
+										</div>
+									</div>
+									<div class="perf-tile">
+										<div class="perf-tile-head mono">
+											<span>LAT</span><span class="perf-pip" id="pip-lat"></span>
+										</div>
+										<div class="perf-tile-val-row">
+											<span class="perf-num mono" id="val-lat">82ms</span>
+											<span class="perf-aux mono" id="aux-q">Q:0</span>
+										</div>
+										<div class="meter-track" style="margin-top: 4px">
+											<div class="meter-fill is-ok" id="fill-lat" style="width: 26%"></div>
+										</div>
+									</div>
+								</div>
+
+								<div class="ticker" id="c-ticker">
+									<span class="ticker-tag mono" id="t-tag">ATD</span>
+									<span class="ticker-msg" id="t-msg">检测到续说，暂缓分段</span>
+									<span class="ticker-ms mono" id="t-ms">82ms</span>
+								</div>
+							</button>
+						</section>
+					</div>
+					<p class="caption-note">
+						单一卡片 + 细分隔线 + 柔和雾面层级（<code class="mono" style="font-size: 10.5px"
+							>--roso-paper</code
+						>
+						/
+						<code class="mono" style="font-size: 10.5px">--roso-well</code
+						>），浅色不塞黑块、深色不泛白光，完全融入整站语言。
+					</p>
+				</div>
+
+				<!-- 3. COLLAPSED RAIL -->
+				<div>
+					<div class="col-head"><span class="pill-tag rail">收起态</span></div>
+					<div class="sidebar-frame is-collapsed">
+						<div class="rail-card">
+							<button
+								type="button"
+								class="rail-top-btn mono"
+								id="rail-mode"
+								title="点击切换收音模式"
+							>
+								<span id="rail-mode-txt">SPK</span>
+								<span class="status-dot is-busy" id="rail-dot"></span>
+							</button>
+							<button
+								type="button"
+								class="rail-fps-btn mono"
+								id="rail-fps-btn"
+								title="点击展开监控"
+							>
+								<b id="rail-fps">120</b>
+								<span>FPS</span>
+							</button>
+						</div>
+					</div>
+				</div>
+
+				<!-- 4. EXPANDED POPOVER -->
+				<div>
+					<div class="col-head">
+						<span class="pill-tag after">展开面板</span> 性能监控 + AI 遥测
+					</div>
+					<section class="popover" aria-label="系统性能与 AI 实时监控">
+						<div class="pop-head">
+							<div>
+								<h2>系统性能与 AI 实时监控</h2>
+								<div class="pop-sub mono" id="pop-sub">
+									Daemon SQLite · RSS 114.4 MB · Helper :47068
+								</div>
+							</div>
+							<div class="pop-tabs" role="tablist">
+								<button type="button" class="pop-tab is-active" data-tab="perf">性能监控</button>
+								<button type="button" class="pop-tab" data-tab="telemetry">AI 遥测</button>
+							</div>
+						</div>
+
+						<!-- Perf Tab -->
+						<div class="tab-pane" id="pane-perf">
+							<div class="chart-box">
+								<div class="chart-head">
+									<strong class="mono">FRAME TIME · 近 30 采样</strong>
+									<span class="mono" id="pop-fps-sum">120 FPS · p95 0.5ms</span>
+								</div>
+								<svg viewBox="0 0 420 62" style="width: 100%; height: 62px; display: block">
+									<line
+										x1="0"
+										y1="15"
+										x2="420"
+										y2="15"
+										stroke="var(--chart-grid)"
+										stroke-dasharray="3 3"
+									/>
+									<line
+										x1="0"
+										y1="31"
+										x2="420"
+										y2="31"
+										stroke="var(--chart-grid)"
+										stroke-dasharray="3 3"
+									/>
+									<line
+										x1="0"
+										y1="47"
+										x2="420"
+										y2="47"
+										stroke="var(--chart-grid)"
+										stroke-dasharray="3 3"
+									/>
+									<polygon id="pop-area" fill="var(--success-soft)" points="0,62 420,62" />
+									<polyline
+										id="pop-line"
+										fill="none"
+										stroke="var(--success)"
+										stroke-width="1.8"
+										points="0,42 420,42"
+									/>
+								</svg>
+							</div>
+
+							<div class="kpi-grid">
+								<div class="kpi-card">
+									<div class="kpi-label">前端 JS Heap</div>
+									<div class="kpi-val mono" id="kpi-heap">14.4 MB</div>
+									<div class="kpi-sub mono">上限 2.0 GB</div>
+									<div class="meter-track kpi-bar">
+										<div class="meter-fill is-ok" id="bar-heap" style="width: 18%"></div>
+									</div>
+								</div>
+								<div class="kpi-card">
+									<div class="kpi-label">Daemon RSS</div>
+									<div class="kpi-val mono" id="kpi-rss">114.4 MB</div>
+									<div class="kpi-sub mono">目标 &lt; 138 MB (1/3)</div>
+									<div class="meter-track kpi-bar">
+										<div class="meter-fill" id="bar-rss" style="width: 36%"></div>
+									</div>
+								</div>
+								<div class="kpi-card">
+									<div class="kpi-label">Kiwy 显存</div>
+									<div class="kpi-val mono" id="kpi-vram">25.0 GB</div>
+									<div class="kpi-sub mono">64 GB 统一内存</div>
+									<div class="meter-track kpi-bar">
+										<div class="meter-fill" id="bar-vram" style="width: 39%"></div>
+									</div>
+								</div>
+								<div class="kpi-card">
+									<div class="kpi-label">DOM 节点 / 行数</div>
+									<div class="kpi-val mono" id="kpi-dom">1,397</div>
+									<div class="kpi-sub mono" id="kpi-rows">虚拟挂载 32 / 2,000</div>
+									<div class="meter-track kpi-bar">
+										<div class="meter-fill is-ok" id="bar-dom" style="width: 28%"></div>
+									</div>
+								</div>
+								<div class="kpi-card">
+									<div class="kpi-label">WS 准入队列</div>
+									<div class="kpi-val mono" id="kpi-queue">0 / 1024</div>
+									<div class="kpi-sub mono" id="kpi-queue-sub">排空 0.02 ms/帧</div>
+									<div class="meter-track kpi-bar">
+										<div class="meter-fill is-ok" id="bar-queue" style="width: 3%"></div>
+									</div>
+								</div>
+								<div class="kpi-card">
+									<div class="kpi-label">Interim SQL 查询</div>
+									<div class="kpi-val mono">0 / hr</div>
+									<div class="kpi-sub mono">延迟写入 15s 批刷</div>
+									<div class="meter-track kpi-bar">
+										<div class="meter-fill is-ok" style="width: 2%"></div>
+									</div>
+								</div>
+							</div>
+
+							<div class="subsys-grid" id="subsys-grid"></div>
+						</div>
+
+						<!-- Telemetry Tab -->
+						<div class="tab-pane is-hidden" id="pane-telemetry">
+							<div class="filter-strip" id="filter-strip">
+								<button class="filter-pill is-active" data-f="all">全部 40</button>
+								<button class="filter-pill" data-f="atd">ATD 18</button>
+								<button class="filter-pill" data-f="diarization">分离 9</button>
+								<button class="filter-pill" data-f="audio_jev">声学 5</button>
+								<button class="filter-pill" data-f="workspace">梳理 4</button>
+								<button class="filter-pill" data-f="translation">翻译</button>
+								<button class="filter-pill" data-f="live_translate">同传</button>
+								<button class="filter-pill" data-f="stt">STT 4</button>
+								<button class="filter-pill" data-f="notes">纪要</button>
+								<button class="filter-pill" data-f="copilot">问答</button>
+							</div>
+							<div class="atd-strip">
+								<strong>ATD 分段决策</strong>
+								<span class="badge ok">完句分段 11</span>
+								<span class="badge warn">续说暂缓 6</span>
+								<span class="badge danger">兜底 1</span>
+							</div>
+							<div class="log-list" id="log-list"></div>
+						</div>
+					</section>
+				</div>
+			</div>
+		</div>
+
+		<script>
+			const SCENES = {
+				live: {
+					dot: 'is-busy',
+					title: 'Daemon 运行中',
+					chip: 'LIVE',
+					chipCls: 'is-live',
+					alert: false,
+					showAudio: true,
+					paused: false,
+					tiles: [
+						{ code: 'HLP', val: '在线', cls: 'is-ok' },
+						{ code: 'STT', val: '流式', cls: 'is-busy' },
+						{ code: 'LLM', val: '就绪', cls: 'is-ok' },
+						{ code: 'ATD', val: '续说', cls: 'is-busy' },
+					],
+					kiwy: '分离中 · 25.0G',
+					kiwyPct: 39,
+					kiwyCls: '',
+					fps: 120,
+					ft: '0.5ms',
+					dom: '1.4k',
+					rows: '32/2k',
+					domPct: 28,
+					mem: '14M',
+					rss: 'D:114M',
+					memPct: 22,
+					lat: '82ms',
+					q: 'Q:0',
+					latPct: 26,
+					pipFps: '',
+					pipDom: '',
+					pipMem: '',
+					pipLat: '',
+					tag: 'ATD',
+					msg: '检测到续说，暂缓分段',
+					ms: '82ms',
+					eqMic: [0, 0, 0, 0],
+					eqSpk: [1, 2, 3, 2],
+					heapText: '14.4 MB',
+					rssText: '114.4 MB',
+					vramText: '25.0 GB',
+					queueText: '0 / 1024',
+					queueSub: '排空 0.02 ms/帧',
+					subsys: [
+						{ name: 'Helper 音频', meta: ':47068', val: '在线 · AEC3 零拷贝', dot: 'is-ok' },
+						{ name: 'STT 引擎', meta: '210ms', val: '流式 · MAI 16kHz', dot: 'is-busy' },
+						{ name: 'LLM 编排', meta: 'group', val: '就绪 · 单写者', dot: 'is-ok' },
+						{ name: '翻译引擎', meta: 'OFF', val: '默认关闭', dot: '' },
+						{ name: 'ATD 分段', meta: '82ms', val: '续说暂缓', dot: 'is-busy' },
+						{ name: 'Kiwy 声纹', meta: '25.0GB', val: '分离中 · Ultra-RT', dot: 'is-busy' },
+					],
+				},
+				paused: {
+					dot: 'is-idle',
+					title: 'Daemon 已暂停',
+					chip: '暂停',
+					chipCls: 'is-paused',
+					alert: false,
+					showAudio: true,
+					paused: true,
+					tiles: [
+						{ code: 'HLP', val: '在线', cls: 'is-ok' },
+						{ code: 'STT', val: '挂起', cls: 'is-idle' },
+						{ code: 'LLM', val: '就绪', cls: 'is-ok' },
+						{ code: 'ATD', val: '挂起', cls: 'is-idle' },
+					],
+					kiwy: '待命 · 25.0G',
+					kiwyPct: 39,
+					kiwyCls: '',
+					fps: 120,
+					ft: '0.2ms',
+					dom: '1.4k',
+					rows: '32/2k',
+					domPct: 28,
+					mem: '14M',
+					rss: 'D:112M',
+					memPct: 20,
+					lat: '—',
+					q: 'Q:0',
+					latPct: 4,
+					pipFps: '',
+					pipDom: '',
+					pipMem: '',
+					pipLat: '',
+					tag: 'SYS',
+					msg: '音频推流已挂起，恢复后追加 WAV',
+					ms: '',
+					eqMic: [0, 0, 0, 0],
+					eqSpk: [0, 0, 0, 0],
+					heapText: '14.1 MB',
+					rssText: '112.0 MB',
+					vramText: '25.0 GB',
+					queueText: '0 / 1024',
+					queueSub: '推流已挂起',
+					subsys: [
+						{ name: 'Helper 音频', meta: ':47068', val: '在线 · 待恢复', dot: 'is-ok' },
+						{ name: 'STT 引擎', meta: 'HOLD', val: '已挂起', dot: '' },
+						{ name: 'LLM 编排', meta: 'group', val: '就绪 · 单写者', dot: 'is-ok' },
+						{ name: '翻译引擎', meta: 'OFF', val: '默认关闭', dot: '' },
+						{ name: 'ATD 分段', meta: 'HOLD', val: '已挂起', dot: '' },
+						{ name: 'Kiwy 声纹', meta: '25.0GB', val: '热态待命', dot: 'is-ok' },
+					],
+				},
+				idle: {
+					dot: 'is-ok',
+					title: 'Daemon 就绪',
+					chip: '就绪',
+					chipCls: 'is-ok',
+					alert: false,
+					showAudio: false,
+					paused: false,
+					tiles: [
+						{ code: 'HLP', val: '在线', cls: 'is-ok' },
+						{ code: 'STT', val: '就绪', cls: 'is-ok' },
+						{ code: 'LLM', val: '就绪', cls: 'is-ok' },
+						{ code: 'ATD', val: '就绪', cls: 'is-ok' },
+					],
+					kiwy: '热态 · 12.4G',
+					kiwyPct: 19,
+					kiwyCls: 'is-ok',
+					fps: 120,
+					ft: '0.1ms',
+					dom: '412',
+					rows: '0/0',
+					domPct: 8,
+					mem: '9M',
+					rss: 'D:98M',
+					memPct: 14,
+					lat: '12ms',
+					q: 'Q:0',
+					latPct: 5,
+					pipFps: '',
+					pipDom: '',
+					pipMem: '',
+					pipLat: '',
+					tag: 'SQL',
+					msg: '等待会议开始 · 点击查看性能与遥测',
+					ms: '',
+					eqMic: [0, 0, 0, 0],
+					eqSpk: [0, 0, 0, 0],
+					heapText: '9.2 MB',
+					rssText: '98.4 MB',
+					vramText: '12.4 GB',
+					queueText: '0 / 1024',
+					queueSub: '空闲 · 无排队',
+					subsys: [
+						{ name: 'Helper 音频', meta: ':47068', val: '在线 · AEC3 就绪', dot: 'is-ok' },
+						{ name: 'STT 引擎', meta: 'IDLE', val: '就绪 · 按需拉起', dot: 'is-ok' },
+						{ name: 'LLM 编排', meta: 'group', val: '就绪 · 单写者', dot: 'is-ok' },
+						{ name: '翻译引擎', meta: 'OFF', val: '默认关闭', dot: '' },
+						{ name: 'ATD 分段', meta: 'IDLE', val: '就绪', dot: 'is-ok' },
+						{ name: 'Kiwy 声纹', meta: '12.4GB', val: '热态待命', dot: 'is-ok' },
+					],
+				},
+				alert: {
+					dot: 'is-error',
+					title: 'ATD 降级预警',
+					chip: '预警',
+					chipCls: 'is-live',
+					alert: true,
+					showAudio: true,
+					paused: false,
+					tiles: [
+						{ code: 'HLP', val: '在线', cls: 'is-ok' },
+						{ code: 'STT', val: '流式', cls: 'is-busy' },
+						{ code: 'LLM', val: '繁忙', cls: 'is-busy' },
+						{ code: 'ATD', val: '兜底', cls: 'is-error' },
+					],
+					kiwy: '高载 · 54.8G',
+					kiwyPct: 86,
+					kiwyCls: 'is-warn',
+					fps: 42,
+					ft: '23.8ms',
+					dom: '5.8k',
+					rows: '48/8k',
+					domPct: 90,
+					mem: '88M',
+					rss: 'D:218M',
+					memPct: 78,
+					lat: '640ms',
+					q: 'Q:96',
+					latPct: 84,
+					pipFps: 'is-danger',
+					pipDom: 'is-warn',
+					pipMem: 'is-warn',
+					pipLat: 'is-danger',
+					tag: 'ATD',
+					msg: '超时回退规则分段 · 建议检查 Kiwy',
+					ms: '640ms',
+					eqMic: [1, 2, 3, 4],
+					eqSpk: [2, 3, 4, 4],
+					heapText: '88.6 MB',
+					rssText: '218.2 MB',
+					vramText: '54.8 GB',
+					queueText: '96 / 1024',
+					queueSub: '排空 3.8 ms/帧 · 积压',
+					subsys: [
+						{
+							name: 'Helper 音频',
+							meta: ':47068',
+							val: '在线 · 电平偏高',
+							dot: 'is-warn',
+							valCls: 'is-warn',
+						},
+						{
+							name: 'STT 引擎',
+							meta: '480ms',
+							val: '流式 · 延迟偏高',
+							dot: 'is-warn',
+							valCls: 'is-warn',
+						},
+						{
+							name: 'LLM 编排',
+							meta: 'group',
+							val: '繁忙 · 排队中',
+							dot: 'is-warn',
+							valCls: 'is-warn',
+						},
+						{ name: '翻译引擎', meta: 'OFF', val: '默认关闭', dot: '' },
+						{
+							name: 'ATD 分段',
+							meta: '640ms',
+							val: '兜底 · 规则分段',
+							dot: 'is-danger',
+							valCls: 'is-danger',
+						},
+						{
+							name: 'Kiwy 声纹',
+							meta: '54.8GB',
+							val: '高载 · 逼近上限',
+							dot: 'is-warn',
+							valCls: 'is-warn',
+						},
+					],
+				},
+			}
+
+			const LOGS = [
+				{
+					kind: 'atd',
+					label: 'ATD 检测到续说，暂缓分段',
+					detail: 'Fish ATD · remote track',
+					badge: 'warn',
+					badgeText: '暂不分段',
+					ms: '82ms',
+					at: '17:21:08',
+				},
+				{
+					kind: 'diarization',
+					label: '声纹簇更新 · 远端-1 → Mitchell',
+					detail: 'Nemotron-3-Diarization-8bit',
+					badge: 'ok',
+					badgeText: '完成',
+					ms: '140ms',
+					at: '17:21:04',
+				},
+				{
+					kind: 'stt',
+					label: 'MAI 流式识别句段提交',
+					detail: 'mai-transcribe-2-streaming',
+					badge: 'ok',
+					badgeText: '完成',
+					ms: '210ms',
+					at: '17:21:02',
+				},
+				{
+					kind: 'audio_jev',
+					label: '检测到语气犹豫 / 轻微重叠',
+					detail: 'Qwen-Audio-3.1-Jev',
+					badge: 'danger',
+					badgeText: '冲突预警',
+					ms: '310ms',
+					at: '17:20:55',
+				},
+				{
+					kind: 'workspace',
+					label: 'Live Workspace 增量整理 rev 8',
+					detail: 'group/workflow · single-writer',
+					badge: 'info',
+					badgeText: '进行中',
+					ms: '1.2s',
+					at: '17:20:48',
+				},
+				{
+					kind: 'atd',
+					label: '声学完句确认，提交轮次',
+					detail: 'Fish ATD · 320ms RT',
+					badge: 'ok',
+					badgeText: '确认分段',
+					ms: '64ms',
+					at: '17:20:40',
+				},
+			]
+
+			const state = {
+				mode: new URLSearchParams(location.search).get('mode') === 'dark' ? 'dark' : 'light',
+				scene: new URLSearchParams(location.search).get('scene') || 'live',
+				audioMode: 'remote',
+				filter: 'all',
+				realDom: true,
+				samples: [],
+			}
+
+			document.documentElement.dataset.mode = state.mode
+			const btnTheme = document.getElementById('btn-theme')
+			btnTheme.textContent = state.mode === 'dark' ? '深色' : '浅色'
+			document.getElementById('sel-scene').value = state.scene
+
+			function setEq(el, levels) {
+				el.querySelectorAll('i').forEach((bar, i) => {
+					const v = levels[i] || 0
+					bar.className = v === 4 ? 'lvl-warn' : v > 0 ? `lvl-${v}` : ''
+				})
+			}
+
+			function applyAudioMode() {
+				const micOn = state.audioMode === 'dual' || state.audioMode === 'mic'
+				const spkOn = state.audioMode === 'dual' || state.audioMode === 'remote'
+				document.getElementById('btn-mic').classList.toggle('is-on', micOn)
+				document.getElementById('btn-mic').setAttribute('aria-pressed', String(micOn))
+				document.getElementById('btn-spk').classList.toggle('is-on', spkOn)
+				document.getElementById('btn-spk').setAttribute('aria-pressed', String(spkOn))
+				document.querySelectorAll('.seg-btn').forEach((b) => {
+					b.classList.toggle('is-active', b.dataset.mode === state.audioMode)
+				})
+				document.getElementById('rail-mode-txt').textContent =
+					state.audioMode === 'dual' ? 'MIX' : state.audioMode === 'mic' ? 'MIC' : 'SPK'
+			}
+
+			function renderSpark(alert) {
+				const maxMs = alert ? 35 : 16
+				const pts = state.samples
+					.map((ms, i) => {
+						const x = (i / (state.samples.length - 1)) * 420
+						const y = 58 - Math.min(1, ms / maxMs) * 52
+						return `${x.toFixed(1)},${y.toFixed(1)}`
+					})
+					.join(' ')
+				const stroke = alert ? 'var(--danger)' : 'var(--success)'
+				const fill = alert ? 'var(--danger-soft)' : 'var(--success-soft)'
+				const popLine = document.getElementById('pop-line')
+				popLine.setAttribute('points', pts)
+				popLine.setAttribute('stroke', stroke)
+				const popArea = document.getElementById('pop-area')
+				popArea.setAttribute('points', `0,62 ${pts} 420,62`)
+				popArea.setAttribute('fill', fill)
+
+				const miniPts = state.samples
+					.slice(-16)
+					.map((ms, i) => {
+						const x = (i / 15) * 80
+						const y = 11 - Math.min(1, ms / maxMs) * 9
+						return `${x.toFixed(1)},${y.toFixed(1)}`
+					})
+					.join(' ')
+				const mini = document.querySelector('#mini-spark polyline')
+				mini.setAttribute('points', miniPts)
+				mini.setAttribute('stroke', stroke)
+			}
+
+			function renderScene() {
+				const s = SCENES[state.scene]
+				document.getElementById('console').classList.toggle('is-alert', s.alert)
+				document.getElementById('c-dot').className = `status-dot ${s.dot}`
+				document.getElementById('rail-dot').className = `status-dot ${s.dot}`
+				document.getElementById('c-title').textContent = s.title
+				const chip = document.getElementById('c-chip')
+				chip.textContent = s.chip
+				chip.className = `state-chip mono ${s.chipCls}`
+
+				const audioEl = document.getElementById('c-audio')
+				audioEl.classList.toggle('is-hidden', !s.showAudio)
+				audioEl.classList.toggle('is-paused', s.paused)
+
+				document.getElementById('c-tiles').innerHTML = s.tiles
+					.map(
+						(t) =>
+							`<div class="sub-tile ${t.cls}"><span class="sub-tile-code mono">${t.code}</span><span class="sub-tile-val">${t.val}</span></div>`,
+					)
+					.join('')
+
+				document.getElementById('c-kiwy-val').textContent = s.kiwy
+				const kf = document.getElementById('c-kiwy-fill')
+				kf.style.width = `${s.kiwyPct}%`
+				kf.className = `meter-fill ${s.kiwyCls}`
+
+				document.getElementById('val-fps').textContent = String(s.fps)
+				document.getElementById('rail-fps').textContent = String(s.fps)
+				document.getElementById('aux-ft').textContent = s.ft
+				document.getElementById('val-dom').textContent = s.dom
+				document.getElementById('aux-rows').textContent = s.rows
+				const setFill = (id, pct, cls) => {
+					const el = document.getElementById(id)
+					el.style.width = `${pct}%`
+					el.className = `meter-fill ${cls}`
+				}
+				setFill('fill-dom', s.domPct, s.pipDom === 'is-warn' ? 'is-warn' : 'is-ok')
+				document.getElementById('val-mem').textContent = s.mem
+				document.getElementById('aux-rss').textContent = s.rss
+				setFill('fill-mem', s.memPct, s.pipMem === 'is-warn' ? 'is-warn' : '')
+				document.getElementById('val-lat').textContent = s.lat
+				document.getElementById('aux-q').textContent = s.q
+				setFill('fill-lat', s.latPct, s.pipLat === 'is-danger' ? 'is-danger' : 'is-ok')
+
+				document.getElementById('pip-fps').className = `perf-pip ${s.pipFps}`
+				document.getElementById('pip-dom').className = `perf-pip ${s.pipDom}`
+				document.getElementById('pip-mem').className = `perf-pip ${s.pipMem}`
+				document.getElementById('pip-lat').className = `perf-pip ${s.pipLat}`
+
+				const ticker = document.getElementById('c-ticker')
+				ticker.classList.toggle('is-alert', s.alert)
+				document.getElementById('t-tag').textContent = s.tag
+				document.getElementById('t-msg').textContent = s.msg
+				document.getElementById('t-ms').textContent = s.ms
+
+				setEq(document.getElementById('eq-mic'), s.eqMic)
+				setEq(document.getElementById('eq-spk'), s.eqSpk)
+
+				document.getElementById('kpi-heap').textContent = s.heapText
+				document.getElementById('kpi-rss').textContent = s.rssText
+				document.getElementById('kpi-vram').textContent = s.vramText
+				document.getElementById('kpi-dom').textContent = s.dom
+				document.getElementById('kpi-queue').textContent = s.queueText
+				document.getElementById('kpi-queue-sub').textContent = s.queueSub
+				document.getElementById('subsys-grid').innerHTML = s.subsys
+					.map(
+						(x) =>
+							`<div class="subsys-item"><div class="subsys-top"><span><span class="subsys-dot ${x.dot}"></span>${x.name}</span><span class="mono">${x.meta}</span></div><div class="subsys-val ${x.valCls || ''}">${x.val}</div></div>`,
+					)
+					.join('')
+				setFill('bar-heap', s.memPct, s.alert ? 'is-warn' : 'is-ok')
+				setFill('bar-rss', s.alert ? 78 : 36, s.alert ? 'is-warn' : '')
+				setFill('bar-vram', s.kiwyPct, s.alert ? 'is-warn' : '')
+				setFill('bar-dom', s.domPct, s.alert ? 'is-warn' : 'is-ok')
+				setFill('bar-queue', s.alert ? 35 : 3, s.alert ? 'is-warn' : 'is-ok')
+
+				const fpsSum = document.getElementById('pop-fps-sum')
+				fpsSum.textContent = s.alert ? '42 FPS · p95 29.4ms' : `${s.fps} FPS · p95 ${s.ft}`
+				fpsSum.className = s.alert ? 'mono is-danger' : 'mono'
+				document.getElementById('pop-sub').textContent =
+					`Daemon SQLite · RSS ${s.rssText} · Helper :47068`
+
+				state.samples = s.alert
+					? Array.from({ length: 30 }, (_, i) => 12 + Math.abs(Math.sin(i * 0.7)) * 20)
+					: Array.from({ length: 30 }, (_, i) => 0.4 + Math.abs(Math.sin(i * 0.45)) * 0.6)
+				renderSpark(s.alert)
+				applyAudioMode()
+			}
+
+			function renderLogs() {
+				const list = document.getElementById('log-list')
+				const items = state.filter === 'all' ? LOGS : LOGS.filter((x) => x.kind === state.filter)
+				list.innerHTML =
+					items.length === 0
+						? `<div class="log-row" style="text-align:center;color:var(--muted)">暂无该分类遥测记录</div>`
+						: items
+								.map(
+									(e) =>
+										`<div class="log-row"><div class="log-top"><span>${e.label}</span><span class="badge ${e.badge}">${e.badgeText}</span></div><div class="log-bot"><span class="mono">${e.detail}</span><span class="mono">${e.ms} · ${e.at}</span></div></div>`,
+								)
+								.join('')
+			}
+
+			btnTheme.addEventListener('click', () => {
+				state.mode = state.mode === 'dark' ? 'light' : 'dark'
+				document.documentElement.dataset.mode = state.mode
+				btnTheme.textContent = state.mode === 'dark' ? '深色' : '浅色'
+			})
+			document.getElementById('sel-scene').addEventListener('change', (e) => {
+				state.scene = e.target.value
+				renderScene()
+			})
+			document.getElementById('btn-mic').addEventListener('click', () => {
+				state.audioMode = state.audioMode === 'dual' ? 'remote' : 'dual'
+				applyAudioMode()
+			})
+			document.getElementById('btn-spk').addEventListener('click', () => {
+				state.audioMode = state.audioMode === 'dual' ? 'mic' : 'dual'
+				applyAudioMode()
+			})
+			document.querySelectorAll('.seg-btn').forEach((b) => {
+				b.addEventListener('click', () => {
+					state.audioMode = b.dataset.mode
+					applyAudioMode()
+				})
+			})
+			document.getElementById('rail-mode').addEventListener('click', () => {
+				state.audioMode =
+					state.audioMode === 'dual' ? 'mic' : state.audioMode === 'mic' ? 'remote' : 'dual'
+				applyAudioMode()
+			})
+			document.querySelectorAll('.pop-tab').forEach((b) => {
+				b.addEventListener('click', () => {
+					document
+						.querySelectorAll('.pop-tab')
+						.forEach((x) => x.classList.toggle('is-active', x === b))
+					const tab = b.dataset.tab
+					document.getElementById('pane-perf').classList.toggle('is-hidden', tab !== 'perf')
+					document
+						.getElementById('pane-telemetry')
+						.classList.toggle('is-hidden', tab !== 'telemetry')
+				})
+			})
+			document.querySelectorAll('.filter-pill').forEach((p) => {
+				p.addEventListener('click', () => {
+					document
+						.querySelectorAll('.filter-pill')
+						.forEach((x) => x.classList.toggle('is-active', x === p))
+					state.filter = p.dataset.f
+					renderLogs()
+				})
+			})
+			document.getElementById('chk-real-dom').addEventListener('change', (e) => {
+				state.realDom = e.target.checked
+			})
+
+			if (location.search.includes('tab=telemetry')) {
+				document.querySelector('.pop-tab[data-tab="telemetry"]').click()
+			}
+			renderScene()
+			renderLogs()
+
+			setInterval(() => {
+				if (!state.realDom || state.scene === 'alert') return
+				const domCount = document.querySelectorAll('*').length
+				document.getElementById('val-dom').textContent = String(domCount)
+				document.getElementById('kpi-dom').textContent = String(domCount)
+				if (performance && performance.memory) {
+					const mb = (performance.memory.usedJSHeapSize / (1024 * 1024)).toFixed(1)
+					document.getElementById('val-mem').textContent = `${Math.round(Number(mb))}M`
+					document.getElementById('kpi-heap').textContent = `${mb} MB`
+				}
+			}, 1000)
+		</script>
+	</body>
+</html>
