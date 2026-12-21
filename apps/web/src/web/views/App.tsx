@@ -977,6 +977,7 @@ export function App() {
 											busyAction={vm.busyAction}
 											onCreateScheduled={vm.createScheduledMeeting}
 											onUpdateMeetingDetails={vm.updateMeetingDetails}
+											onPutMeetingDoc={vm.putMeetingDocument}
 											onFetchContextMarkdown={vm.fetchMeetingContextMarkdown}
 											onCreateSeries={vm.createSeries}
 											onResumeMeeting={vm.resumeMeeting}

@@ -22,6 +22,8 @@ import {
 	type AudioTrack,
 	CANDY_AVATAR_TONES,
 	type CandyAvatarTone,
+	COMPUTE_TRANSCRIBE_ENGINES,
+	type ComputeTranscribeEngine,
 	type LiveWsEvent,
 	MEETING_ATTENDANCES,
 	MEETING_SCENES,
@@ -41,6 +43,11 @@ import {
 	WhiteboardArtifactSchema,
 } from '../shared/whiteboard/types.ts'
 import { AppSettingsStore, type UpdateAppSettingsInput } from './appSettings.ts'
+import {
+	type ComputeBatchSttProvider,
+	ComputeTranscribeRunner,
+} from './compute/transcribeCompute.ts'
+import { handleSubstrateRoute } from './substrate/routes.ts'
 import { SubstrateValidationError } from './substrate/validators.ts'
 import {
 	analyzeTurnAudio,
@@ -154,6 +161,7 @@ const UpsertMeetingSchema = z.object({
 	externalKey: z.string().trim().min(1).max(256),
 	title: z.string().max(200).optional(),
 	scene: z.enum(MEETING_SCENES as unknown as [MeetingScene, ...MeetingScene[]]).optional(),
+	status: z.enum(['pre', 'completed']).optional(),
 	mode: z.enum(['dual', 'mic', 'remote']).optional(),
 	seriesId: z.string().max(120).nullable().optional(),
 	seriesName: z.string().trim().min(1).max(80).optional(),
@@ -166,6 +174,7 @@ const UpsertMeetingSchema = z.object({
 	attendance: AttendanceSchema.optional(),
 	attendees: z.array(AttendeeSchema).optional(),
 	metadata: z.record(z.string(), z.unknown()).optional(),
+	ifMatchRevision: z.number().int().min(0).optional(),
 })
 
 const CreateMeetingSchema = z.object({
@@ -195,6 +204,7 @@ const CreateMeetingSchema = z.object({
 const UpdateMeetingSchema = z.object({
 	title: z.string().trim().min(1).max(200).optional(),
 	scene: z.enum(MEETING_SCENES as unknown as [MeetingScene, ...MeetingScene[]]).optional(),
+	status: z.enum(['pre', 'completed']).optional(),
 	mode: z.enum(['dual', 'mic', 'remote']).optional(),
 	seriesId: z.string().max(120).nullable().optional(),
 	seriesName: z.string().trim().min(1).max(80).optional(),
@@ -208,6 +218,7 @@ const UpdateMeetingSchema = z.object({
 	attendees: z.array(AttendeeSchema).optional(),
 	metadata: z.record(z.string(), z.unknown()).optional(),
 	context: ContextSectionPatchSchema.optional(),
+	ifMatchRevision: z.number().int().min(0).optional(),
 })
 
 const GlossaryTermsAddSchema = z.object({
@@ -377,6 +388,7 @@ export interface DaemonOptions {
 	builtinPluginsDir?: string
 	sttProvider?: SttProvider
 	batchSttProvider?: Pick<SttProvider, 'id' | 'modelName' | 'transcribeFile' | 'probeConnection'>
+	computeSttProviders?: Partial<Record<ComputeTranscribeEngine, ComputeBatchSttProvider>>
 	llmProvider?: LlmProvider
 	translationLlmProvider?: LlmProvider
 	probeAudioIntel?: (cfg: AudioIntelSettings, kiwyBaseUrl: string) => Promise<AudioIntelHealth>
@@ -681,6 +693,58 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		}
 		return null
 	}
+
+	const resolveComputeSttProvider = (
+		engine: ComputeTranscribeEngine,
+	): ComputeBatchSttProvider | null => {
+		const injected = options.computeSttProviders?.[engine]
+		if (injected) return injected
+		const cfg = settings.get().stt
+		if (useMockEnv || options.sttProvider?.id === 'mock-stt' || cfg.provider === 'mock') {
+			return options.sttProvider ?? new MockSttProvider()
+		}
+		if (engine === 'mai') {
+			const maiAuth = settings.resolveMaiAuth()
+			if (!maiAuth.apiKey || !isValidLarkyGatewayUrl(maiAuth.baseUrl)) return null
+			return new LarkyMaiSttProvider({
+				baseUrl: maiAuth.baseUrl,
+				apiKey: maiAuth.apiKey,
+				streamingDeployment: cfg.maiStreamingDeployment,
+				fastModel: cfg.maiFastModel,
+			})
+		}
+		if (engine === 'kiwy') {
+			if (!cfg.kiwyBaseUrl || !isValidLarkyGatewayUrl(cfg.kiwyBaseUrl)) return null
+			return new KiwyBatchSttProvider({
+				baseUrl: cfg.kiwyBaseUrl,
+				model: cfg.kiwyModel,
+			})
+		}
+		if (engine === 'gemini') {
+			const { apiKey } = settings.resolveSttAuth()
+			if (!apiKey) return null
+			return new GeminiSttProvider({
+				baseUrl: cfg.baseUrl,
+				apiKey,
+				streamingModel: cfg.streamingModel,
+				batchModel: cfg.batchModel,
+			})
+		}
+		return null
+	}
+
+	const getConfiguredComputeEngines = (): ComputeTranscribeEngine[] =>
+		COMPUTE_TRANSCRIBE_ENGINES.filter((engine) => resolveComputeSttProvider(engine) !== null)
+
+	const computeRunner = new ComputeTranscribeRunner({
+		resolveProvider: resolveComputeSttProvider,
+		recordUsage: (usage) => {
+			vault.recordUsage(usage)
+			if (usage.meetingId) {
+				broadcast({ type: 'usage_updated', meetingId: usage.meetingId })
+			}
+		},
+	})
 
 	const getLlmProvider = (): LlmProvider => {
 		if (options.llmProvider) return options.llmProvider
@@ -1446,6 +1510,8 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				const cursor = url.searchParams.get('cursor') ?? undefined
 				const scheduledFrom = url.searchParams.get('scheduledFrom') ?? undefined
 				const scheduledTo = url.searchParams.get('scheduledTo') ?? undefined
+				const createdFrom = url.searchParams.get('createdFrom') ?? undefined
+				const createdTo = url.searchParams.get('createdTo') ?? undefined
 				const externalKey = url.searchParams.get('externalKey') ?? undefined
 				const rawSort = url.searchParams.get('sort')
 				const sort =
@@ -1470,6 +1536,8 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					cursor,
 					scheduledFrom,
 					scheduledTo,
+					createdFrom,
+					createdTo,
 					externalKey,
 					sort,
 					limit: Number.isFinite(limit) ? limit : undefined,
@@ -1479,6 +1547,26 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					...page,
 					meetings: orchestrator.enrichMeetingSummariesWithLifecycle(page.meetings),
 				})
+				return
+			}
+
+			if (
+				await handleSubstrateRoute(
+					{
+						getVault: () => vault,
+						getOrchestrator: () => orchestrator,
+						getConfiguredComputeEngines,
+						computeRunner,
+						broadcast,
+						readJsonBody,
+						sendJson,
+					},
+					req,
+					res,
+					method,
+					url,
+				)
+			) {
 				return
 			}
 
@@ -2137,15 +2225,24 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 						return
 					}
 					const targetId = parsed.data.meetingIds[0]
-					const lifecycle = targetId ? orchestrator.getMeetingLifecycle(targetId) : null
-					if (!lifecycle) {
+					const targetDetail = targetId ? vault.getMeeting(targetId) : null
+					if (!targetDetail) {
 						sendJson(res, 404, { error: 'MEETING_NOT_FOUND' })
 						return
 					}
-					if (!lifecycle.notesReady) {
+					const recordingActive = orchestrator.isRecordingActive(targetDetail.id)
+					const hasUsableContent =
+						targetDetail.turns.length > 0 ||
+						Boolean(targetDetail.notes.overview.trim()) ||
+						targetDetail.notes.decisions.length > 0 ||
+						targetDetail.notes.actions.length > 0 ||
+						targetDetail.workspace.timelineNodes.length > 0
+					if (recordingActive || !hasUsableContent) {
 						sendJson(res, 409, {
 							error: 'MEETING_NOT_READY',
-							message: '请等待会议录制结束且终版纪要生成完成后再生成逻辑白板。',
+							message: recordingActive
+								? '请等待会议录制与收尾完成后再生成逻辑白板。'
+								: '会议暂无可用的转录或纪要内容，无法生成逻辑白板。',
 						})
 						return
 					}

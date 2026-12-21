@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, it } from 'node:test'
+import type { ComputeBatchSttProvider } from '../server/compute/transcribeCompute.ts'
 import { createDaemon } from '../server/index.ts'
 import { MockLlmProvider, MockSttProvider } from '../server/providers.ts'
 import { MAX_MCP_RESOURCE_BYTES } from '../shared/contextSections.ts'
@@ -96,9 +97,24 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		assert.equal(isLoopbackOriginHeader('not-a-url'), false)
 
 		assert.equal(isAllowedMcpPath('GET', '/api/meetings?limit=10'), true)
+		assert.equal(isAllowedMcpPath('GET', '/api/meetings/by-external-key?key=org/team:1'), true)
 		assert.equal(isAllowedMcpPath('PUT', '/api/meetings/upsert'), true)
 		assert.equal(isAllowedMcpPath('GET', '/api/meetings/mtg-1'), true)
 		assert.equal(isAllowedMcpPath('PATCH', '/api/meetings/mtg-1'), true)
+		assert.equal(isAllowedMcpPath('GET', '/api/meetings/mtg-1/audio'), true)
+		assert.equal(isAllowedMcpPath('POST', '/api/meetings/mtg-1/compute/transcribe'), true)
+		assert.equal(isAllowedMcpPath('GET', '/api/meetings/mtg-1/transcript'), true)
+		assert.equal(isAllowedMcpPath('PUT', '/api/meetings/mtg-1/transcript'), true)
+		assert.equal(isAllowedMcpPath('PATCH', '/api/meetings/mtg-1/transcript'), true)
+		assert.equal(isAllowedMcpPath('GET', '/api/meetings/mtg-1/notes'), true)
+		assert.equal(isAllowedMcpPath('PUT', '/api/meetings/mtg-1/notes'), true)
+		assert.equal(isAllowedMcpPath('GET', '/api/meetings/mtg-1/documents'), true)
+		assert.equal(isAllowedMcpPath('GET', '/api/meetings/mtg-1/documents/prep-brief'), true)
+		assert.equal(isAllowedMcpPath('PUT', '/api/meetings/mtg-1/documents/prep-brief'), true)
+		assert.equal(
+			isAllowedMcpPath('DELETE', '/api/meetings/mtg-1/documents/prep-brief?ifMatchRevision=1'),
+			true,
+		)
 		assert.equal(isAllowedMcpPath('GET', '/api/meetings/mtg-1/markdown/context.md'), true)
 		assert.equal(isAllowedMcpPath('PATCH', '/api/meetings/mtg-1/actions/act-1'), true)
 		assert.equal(isAllowedMcpPath('GET', '/api/actions'), true)
@@ -115,7 +131,9 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		assert.equal(isAllowedMcpPath('PATCH', '/api/tags/tag-1'), true)
 		assert.equal(isAllowedMcpPath('DELETE', '/api/tags/tag-1'), true)
 
-		// Blocked routes & traversal
+		// Blocked routes & traversal (including raw binary audio download!)
+		assert.equal(isAllowedMcpPath('GET', '/api/meetings/mtg-1/audio/mic'), false)
+		assert.equal(isAllowedMcpPath('GET', '/api/meetings/mtg-1/audio/remote'), false)
 		assert.equal(isAllowedMcpPath('GET', '/api/settings'), false)
 		assert.equal(isAllowedMcpPath('POST', '/api/sync/login'), false)
 		assert.equal(isAllowedMcpPath('GET', '/api/providers'), false)
@@ -139,13 +157,28 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		await assert.rejects(() => client.request('GET', '/api/glossary'), /redirect/i)
 	})
 
-	it('auto-mounts /mcp on Daemon and serves all 24 tools and 6 resources via Streamable HTTP', async () => {
+	it('auto-mounts /mcp on Daemon and serves all 34 tools and 7 resources via Streamable HTTP', async () => {
 		const workspaceDir = mkdtempSync(join(tmpdir(), 'roso-mcp-e2e-'))
+		const kiwyComputeStub: ComputeBatchSttProvider = {
+			id: 'kiwy-mcp-test',
+			async transcribeFile() {
+				return [
+					{
+						speaker: 1,
+						locale: 'en-US',
+						text: 'MCP Kiwy secondary phrase',
+						offsetMs: 50,
+						durationMs: 600,
+					},
+				]
+			},
+		}
 		const daemon = createDaemon({
 			workspaceDir,
 			sttProvider: new MockSttProvider(),
 			llmProvider: new MockLlmProvider(),
 			translationLlmProvider: new MockLlmProvider(),
+			computeSttProviders: { kiwy: kiwyComputeStub },
 			helperHttpUrl: 'http://127.0.0.1:1',
 			helperWsUrl: 'ws://127.0.0.1:1',
 		})
@@ -318,10 +351,11 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 				id: 11,
 				method: 'tools/call',
 				params: {
-					name: 'append_meeting_context',
+					name: 'put_meeting_doc',
 					arguments: {
 						externalKey: 'cal:mcp-1',
-						sectionId: 'prep',
+						slug: 'prep',
+						kind: 'context',
 						title: 'Preparation',
 						content: 'Key context for QuartzSearchKey',
 					},
@@ -427,11 +461,11 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		const byId = new Map(responses.map((r) => [r.id, r]))
 
 		assert.equal((byId.get(3)?.result as { tools: unknown[] })?.tools.length, MCP_TOOLS.length)
-		assert.equal(MCP_TOOLS.length, 24)
+		assert.equal(MCP_TOOLS.length, 34)
 		assert.equal((byId.get(4)?.result as { resources: unknown[] })?.resources.length, 2)
 		assert.equal(
 			(byId.get(5)?.result as { resourceTemplates: unknown[] })?.resourceTemplates.length,
-			4,
+			5,
 		)
 		assert.equal(byId.get(6)?.error?.code, -32601)
 
@@ -443,10 +477,7 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		const upserted = parseToolText(10)
 		const meetingId = (upserted.json as { meeting: { id: string } }).meeting.id
 		assert.equal((upserted.json as { created: boolean }).created, true)
-		assert.equal(
-			(parseToolText(11).json as { contextSectionsCount: number }).contextSectionsCount,
-			1,
-		)
+		assert.equal((parseToolText(11).json as { doc: { slug: string } }).doc.slug, 'prep')
 		assert.equal((parseToolText(12).json as { meetings: unknown[] }).meetings.length, 1)
 		assert.ok((parseToolText(14).json as { terms: string[] }).terms.includes('QuartzTerm'))
 		assert.equal((parseToolText(16).json as { hits: unknown[] }).hits.length, 1)
@@ -862,6 +893,278 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 				?.content?.[0]?.text ?? '{}',
 		) as { ok: boolean }
 		assert.equal(deletePersonJson.ok, true)
+
+		// Retired append_meeting_context must return -32601
+		const retiredResp = await rpc({
+			jsonrpc: '2.0',
+			id: 59,
+			method: 'tools/call',
+			params: {
+				name: 'append_meeting_context',
+				arguments: { meetingId, content: 'retired' },
+			},
+		})
+		assert.equal(retiredResp.json?.error?.code, -32601)
+
+		// Stateless substrate tools: slash externalKey, audio, compute_transcribe, transcript, notes, docs + CAS 409
+		const slashKey = 'org/team:2026/12/21'
+		const slashUpsert = await rpc({
+			jsonrpc: '2.0',
+			id: 60,
+			method: 'tools/call',
+			params: {
+				name: 'upsert_meeting',
+				arguments: { externalKey: slashKey, title: 'Slash Key Sync', status: 'completed' },
+			},
+		})
+		const slashId = (
+			JSON.parse(
+				(slashUpsert.json?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ??
+					'{}',
+			) as { meeting: { id: string } }
+		).meeting.id
+		const slashDetail = daemon.vault.getMeeting(slashId)
+		assert.ok(slashDetail)
+
+		// Write small 16kHz PCM16 mono WAV on remote track
+		const wavPath = daemon.vault.audioPath(slashDetail.dirName, 'remote')
+		const numSamples = 16_000
+		const wavBuf = Buffer.alloc(44 + numSamples * 2)
+		wavBuf.write('RIFF', 0)
+		wavBuf.writeUInt32LE(36 + numSamples * 2, 4)
+		wavBuf.write('WAVEfmt ', 8)
+		wavBuf.writeUInt32LE(16, 16)
+		wavBuf.writeUInt16LE(1, 20)
+		wavBuf.writeUInt16LE(1, 22)
+		wavBuf.writeUInt32LE(16_000, 24)
+		wavBuf.writeUInt32LE(32_000, 28)
+		wavBuf.writeUInt16LE(2, 32)
+		wavBuf.writeUInt16LE(16, 34)
+		wavBuf.write('data', 36)
+		wavBuf.writeUInt32LE(numSamples * 2, 40)
+		mkdirSync(dirname(wavPath), { recursive: true })
+		writeFileSync(wavPath, wavBuf)
+
+		const audioResp = await rpc({
+			jsonrpc: '2.0',
+			id: 61,
+			method: 'tools/call',
+			params: { name: 'get_meeting_audio', arguments: { externalKey: slashKey } },
+		})
+		const audioJson = JSON.parse(
+			(audioResp.json?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ?? '{}',
+		) as { tracks: Array<{ track: string; transcribable: boolean }>; configuredEngines: string[] }
+		assert.equal(audioJson.tracks.find((t) => t.track === 'remote')?.transcribable, true)
+		assert.ok(audioJson.configuredEngines.includes('kiwy'))
+
+		const computeResp = await rpc({
+			jsonrpc: '2.0',
+			id: 62,
+			method: 'tools/call',
+			params: {
+				name: 'compute_transcribe',
+				arguments: { externalKey: slashKey, track: 'remote', engine: 'kiwy' },
+			},
+		})
+		const computeJson = JSON.parse(
+			(computeResp.json?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ??
+				'{}',
+		) as { phrases: Array<{ text: string }> }
+		assert.equal(computeJson.phrases[0]?.text, 'MCP Kiwy secondary phrase')
+
+		// Transcript get -> put -> stale CAS 409 structured isError -> patch
+		const getTxResp = await rpc({
+			jsonrpc: '2.0',
+			id: 63,
+			method: 'tools/call',
+			params: { name: 'get_transcript', arguments: { externalKey: slashKey } },
+		})
+		const txBefore = JSON.parse(
+			(getTxResp.json?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ?? '{}',
+		) as { revision: number }
+		assert.equal(txBefore.revision, 0)
+
+		const putTxResp = await rpc({
+			jsonrpc: '2.0',
+			id: 64,
+			method: 'tools/call',
+			params: {
+				name: 'put_transcript',
+				arguments: {
+					externalKey: slashKey,
+					ifMatchRevision: 0,
+					completeSnapshot: true,
+					turns: [
+						{
+							id: 'mcp-t1',
+							track: 'remote',
+							speaker: 'Alice',
+							text: 'Hello MCP transcript',
+							startMs: 0,
+							endMs: 1000,
+						},
+					],
+				},
+			},
+		})
+		const txAfterPut = JSON.parse(
+			(putTxResp.json?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ?? '{}',
+		) as { revision: number }
+		assert.equal(txAfterPut.revision, 1)
+
+		const staleTxResp = await rpc({
+			jsonrpc: '2.0',
+			id: 65,
+			method: 'tools/call',
+			params: {
+				name: 'put_transcript',
+				arguments: {
+					externalKey: slashKey,
+					ifMatchRevision: 0,
+					completeSnapshot: true,
+					turns: [],
+				},
+			},
+		})
+		const staleResult = staleTxResp.json?.result as {
+			isError?: boolean
+			content: Array<{ text: string }>
+		}
+		assert.equal(staleResult.isError, true)
+		const staleErrJson = JSON.parse(staleResult.content[0]?.text ?? '{}') as {
+			status: number
+			currentRevision: number
+		}
+		assert.equal(staleErrJson.status, 409)
+		assert.equal(staleErrJson.currentRevision, 1)
+
+		const patchTxResp = await rpc({
+			jsonrpc: '2.0',
+			id: 66,
+			method: 'tools/call',
+			params: {
+				name: 'patch_transcript',
+				arguments: {
+					externalKey: slashKey,
+					ifMatchRevision: 1,
+					ops: [{ op: 'update_turn', turnId: 'mcp-t1', patch: { text: 'Patched via MCP' } }],
+				},
+			},
+		})
+		const patchedTxJson = JSON.parse(
+			(patchTxResp.json?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ??
+				'{}',
+		) as { revision: number }
+		assert.equal(patchedTxJson.revision, 2)
+
+		// Notes get & put
+		const getNotesResp = await rpc({
+			jsonrpc: '2.0',
+			id: 67,
+			method: 'tools/call',
+			params: { name: 'get_notes', arguments: { externalKey: slashKey } },
+		})
+		const notesRev = (
+			JSON.parse(
+				(getNotesResp.json?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ??
+					'{}',
+			) as { notesRevision: number }
+		).notesRevision
+		const putNotesResp = await rpc({
+			jsonrpc: '2.0',
+			id: 68,
+			method: 'tools/call',
+			params: {
+				name: 'put_notes',
+				arguments: {
+					externalKey: slashKey,
+					ifMatchRevision: notesRev,
+					overview: 'MCP notes overview',
+					decisions: ['Ship substrate'],
+					actions: [{ text: 'Verify report', owner: 'Alice' }],
+				},
+			},
+		})
+		const putNotesJson = JSON.parse(
+			(putNotesResp.json?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ??
+				'{}',
+		) as { notesRevision: number }
+		assert.equal(putNotesJson.notesRevision, notesRev + 1)
+
+		// Docs put, list, get, resource template read, and delete with CAS
+		const putDocResp = await rpc({
+			jsonrpc: '2.0',
+			id: 69,
+			method: 'tools/call',
+			params: {
+				name: 'put_meeting_doc',
+				arguments: {
+					externalKey: slashKey,
+					slug: 'workiq-report',
+					kind: 'report',
+					title: 'WorkIQ Verified Report',
+					content: '# Verified\n\nAll facts checked.',
+					source: 'workiq-agent',
+				},
+			},
+		})
+		const putDocJson = JSON.parse(
+			(putDocResp.json?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ??
+				'{}',
+		) as { doc: { revision: number } }
+		assert.equal(putDocJson.doc.revision, 1)
+
+		const listDocsResp = await rpc({
+			jsonrpc: '2.0',
+			id: 70,
+			method: 'tools/call',
+			params: { name: 'list_meeting_docs', arguments: { externalKey: slashKey, kind: 'report' } },
+		})
+		const listDocsJson = JSON.parse(
+			(listDocsResp.json?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ??
+				'{}',
+		) as { docs: Array<{ slug: string }> }
+		assert.equal(listDocsJson.docs[0]?.slug, 'workiq-report')
+
+		const getDocResp = await rpc({
+			jsonrpc: '2.0',
+			id: 71,
+			method: 'tools/call',
+			params: {
+				name: 'get_meeting_doc',
+				arguments: { externalKey: slashKey, slug: 'workiq-report' },
+			},
+		})
+		const getDocJson = JSON.parse(
+			(getDocResp.json?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ??
+				'{}',
+		) as { doc: { content: string } }
+		assert.match(getDocJson.doc.content, /All facts checked/)
+
+		const docResResp = await rpc({
+			jsonrpc: '2.0',
+			id: 72,
+			method: 'resources/read',
+			params: { uri: `roso://meetings/${encodeURIComponent(slashKey)}/docs/workiq-report.md` },
+		})
+		const docResText =
+			(docResResp.json?.result as { contents?: Array<{ text: string }> })?.contents?.[0]?.text ?? ''
+		assert.match(docResText, /All facts checked/)
+
+		const delDocResp = await rpc({
+			jsonrpc: '2.0',
+			id: 73,
+			method: 'tools/call',
+			params: {
+				name: 'delete_meeting_doc',
+				arguments: { externalKey: slashKey, slug: 'workiq-report', ifMatchRevision: 1 },
+			},
+		})
+		const delDocJson = JSON.parse(
+			(delDocResp.json?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ??
+				'{}',
+		) as { deleted: boolean }
+		assert.equal(delDocJson.deleted, true)
 
 		// Oversized multi-byte glossary resource strictly respects MAX_MCP_RESOURCE_BYTES
 		const hugeTerms = Array.from({ length: 8500 }, (_, i) => `术语词条_${i}_🚀_GlossaryEntry`)

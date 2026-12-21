@@ -105,8 +105,10 @@ export class ComputeSemaphore {
 	}
 }
 
+export type ComputeBatchSttProvider = Pick<SttProvider, 'id' | 'modelName' | 'transcribeFile'>
+
 export interface ComputeTranscribeRunnerOptions {
-	resolveProvider: (engine: ComputeTranscribeEngine) => SttProvider | null
+	resolveProvider: (engine: ComputeTranscribeEngine) => ComputeBatchSttProvider | null
 	recordUsage?: (input: UsageEventInput) => void
 	semaphore?: ComputeSemaphore
 }
@@ -143,7 +145,9 @@ function classifyUpstreamStatus(err: unknown): number {
 }
 
 export class ComputeTranscribeRunner {
-	private readonly resolveProvider: (engine: ComputeTranscribeEngine) => SttProvider | null
+	private readonly resolveProvider: (
+		engine: ComputeTranscribeEngine,
+	) => ComputeBatchSttProvider | null
 	private readonly recordUsage?: (input: UsageEventInput) => void
 	readonly semaphore: ComputeSemaphore
 

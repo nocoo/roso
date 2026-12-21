@@ -408,6 +408,7 @@ export function UpcomingView({
 	busyAction,
 	onCreateScheduled,
 	onUpdateMeetingDetails,
+	onPutMeetingDoc,
 	onFetchContextMarkdown,
 	onCreateSeries,
 	onResumeMeeting,
@@ -429,6 +430,16 @@ export function UpcomingView({
 		meetingId: string,
 		patch: UpdateMeetingDetailsPatch,
 	) => Promise<MeetingDetail>
+	onPutMeetingDoc: (
+		meetingId: string,
+		slug: string,
+		payload: {
+			kind: 'context'
+			title?: string
+			content: string
+			source?: string
+		},
+	) => Promise<unknown>
 	onFetchContextMarkdown: (meetingId: string) => Promise<string>
 	onCreateSeries: (
 		input: string | { name: string; color?: TagColor; description?: string },
@@ -657,21 +668,28 @@ export function UpcomingView({
 		if (!active || !contextBody.trim() || savingContext) return
 		setSavingContext(true)
 		try {
-			await onUpdateMeetingDetails(active.id, {
-				context: {
-					mode: 'append',
-					title: contextTitle.trim() || undefined,
-					content: contextBody.trim(),
-				},
+			const asciiStem = contextTitle
+				.trim()
+				.toLowerCase()
+				.replace(/[^a-z0-9_-]+/g, '-')
+				.replace(/^-+|-+$/g, '')
+				.slice(0, 40)
+			const suffix = Date.now().toString(36)
+			const slug = asciiStem ? `${asciiStem}-${suffix}` : `context-${suffix}`
+			await onPutMeetingDoc(active.id, slug, {
+				kind: 'context',
+				title: contextTitle.trim() || undefined,
+				content: contextBody.trim(),
+				source: 'ui-upcoming',
 			})
 			setContextTitle('')
 			setContextBody('')
 			setContextFormOpen(false)
 			await loadContext(active.id)
-			notify(t('背景资料已追加到 context.md', 'Context appended to context.md'))
+			notify(t('背景资料已写入文档', 'Context document saved'))
 		} catch (err) {
 			toast.danger(
-				err instanceof Error ? err.message : t('写入背景资料失败', 'Failed to append context'),
+				err instanceof Error ? err.message : t('写入背景资料失败', 'Failed to save context'),
 			)
 		} finally {
 			setSavingContext(false)
@@ -1122,8 +1140,8 @@ export function UpcomingView({
 						) : (
 							<Text size="xs" tone="muted">
 								{t(
-									'暂无外部或手动注入的背景资料，可通过上方按钮或 MCP append_meeting_context 写入。',
-									'No pre-meeting context yet. Add notes above or inject via MCP append_meeting_context.',
+									'暂无外部或手动注入的背景资料，可通过上方按钮或 MCP put_meeting_doc 写入。',
+									'No pre-meeting context yet. Add notes above or inject via MCP put_meeting_doc.',
 								)}
 							</Text>
 						)}

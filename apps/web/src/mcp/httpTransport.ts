@@ -131,7 +131,7 @@ export async function handleMcpHttpRequest(
 		writeJson(res, 413, {
 			jsonrpc: '2.0',
 			id: null,
-			error: { code: -32600, message: 'Request payload exceeds 1 MiB limit' },
+			error: { code: -32600, message: 'Request payload exceeds 4 MiB limit' },
 		})
 		return
 	}

@@ -1628,6 +1628,7 @@ export class MeetingOrchestrator {
 		const contextDoc = this.vault.readMeetingMarkdown(detail.id, 'context.md', {
 			maxBytes: 24_000,
 		})
+		const contextDocs = this.vault.listMeetingDocs(detail.id, { kind: 'context' })
 		const people = detail.attendees?.length ? this.vault.listPeople() : []
 		return formatPreMeetingBriefForAi({
 			title: detail.title,
@@ -1636,6 +1637,7 @@ export class MeetingOrchestrator {
 			attendees: detail.attendees,
 			people,
 			contextMarkdown: contextDoc?.content ?? '',
+			contextDocs,
 			maxContextChars,
 		})
 	}
@@ -1655,6 +1657,7 @@ export class MeetingOrchestrator {
 		const contextDoc = detail.id
 			? this.vault.readMeetingMarkdown(detail.id, 'context.md', { maxBytes: 24_000 })
 			: null
+		const contextDocs = detail.id ? this.vault.listMeetingDocs(detail.id, { kind: 'context' }) : []
 		const people = detail.attendees?.length ? this.vault.listPeople() : []
 		const deterministic = extractDeterministicHotwordsFromBrief({
 			title: detail.title,
@@ -1664,6 +1667,7 @@ export class MeetingOrchestrator {
 			people,
 			entities: detail.workspace?.entities,
 			contextMarkdown: contextDoc?.content ?? '',
+			contextDocs,
 		})
 		return mergeMeetingHotwords(
 			[
@@ -1723,6 +1727,7 @@ export class MeetingOrchestrator {
 		const contextDoc = this.vault.readMeetingMarkdown(detail.id, 'context.md', {
 			maxBytes: 24_000,
 		})
+		const contextDocs = this.vault.listMeetingDocs(detail.id, { kind: 'context' })
 		const people = detail.attendees?.length ? this.vault.listPeople() : []
 		const deterministic = extractDeterministicHotwordsFromBrief({
 			title: detail.title,
@@ -1732,6 +1737,7 @@ export class MeetingOrchestrator {
 			people,
 			entities: detail.workspace.entities,
 			contextMarkdown: contextDoc?.content ?? '',
+			contextDocs,
 		})
 
 		const systemPrompt =

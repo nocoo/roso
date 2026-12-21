@@ -1,5 +1,5 @@
 import { stripTrailingRoleTag } from './peopleMatch.ts'
-import type { MeetingAttendee, PersonProfile, WorkspaceEntity } from './types.ts'
+import type { MeetingAttendee, MeetingDocRecord, PersonProfile, WorkspaceEntity } from './types.ts'
 
 const SELF_ALIAS_LOWER = new Set(['我', 'me'])
 
@@ -85,6 +85,20 @@ export interface FormattedPreMeetingBrief {
 	fingerprint: string
 }
 
+function renderContextDocsMarkdown(
+	docs?: readonly Pick<MeetingDocRecord, 'slug' | 'kind' | 'title' | 'content'>[],
+): string {
+	if (!docs || docs.length === 0) return ''
+	const contextOnly = docs.filter((d) => d.kind === 'context' && d.content.trim().length > 0)
+	if (contextOnly.length === 0) return ''
+	return contextOnly
+		.map((d) => {
+			const heading = d.title?.trim() ? `### ${d.title.trim()}\n\n` : ''
+			return `${heading}${d.content.trim()}`
+		})
+		.join('\n\n')
+}
+
 export function formatPreMeetingBriefForAi(input: {
 	title?: string
 	agenda?: string
@@ -92,6 +106,7 @@ export function formatPreMeetingBriefForAi(input: {
 	attendees?: readonly MeetingAttendee[]
 	people?: readonly PersonProfile[]
 	contextMarkdown?: string
+	contextDocs?: readonly Pick<MeetingDocRecord, 'slug' | 'kind' | 'title' | 'content'>[]
 	maxContextChars?: number
 }): FormattedPreMeetingBrief {
 	const dirById = new Map<string, PersonProfile>()
@@ -114,16 +129,27 @@ export function formatPreMeetingBriefForAi(input: {
 	}
 
 	const cleanedContext = stripContextAnnotationsAndMarkers(input.contextMarkdown ?? '')
+	const docsMarkdown = renderContextDocsMarkdown(input.contextDocs)
+	const mergedContext =
+		cleanedContext && docsMarkdown
+			? cleanedContext.includes(docsMarkdown.slice(0, Math.min(80, docsMarkdown.length)))
+				? cleanedContext
+				: `${cleanedContext}\n\n${docsMarkdown}`
+			: cleanedContext || docsMarkdown
 	const maxChars = input.maxContextChars ?? 3200
 	const contextBlock =
-		cleanedContext.length > maxChars
-			? `${cleanedContext.slice(0, maxChars).trimEnd()}\n…`
-			: cleanedContext
+		mergedContext.length > maxChars
+			? `${mergedContext.slice(0, maxChars).trimEnd()}\n…`
+			: mergedContext
 
 	const attendeesBlock = attendeeLines.join('\n')
+	const hasContextDocs = Boolean(
+		input.contextDocs?.some((d) => d.kind === 'context' && d.content.trim().length > 0),
+	)
 	const hasMeaningfulContext =
 		Boolean(input.agenda?.trim()) ||
 		Boolean(input.description?.trim()) ||
+		hasContextDocs ||
 		/<!--\s*roso:section\b/.test(input.contextMarkdown ?? '') ||
 		cleanedContext.split('\n').filter((line) => line.trim() && !line.startsWith('# ')).length > 4
 	const hasMaterials = attendeeLines.length > 0 || hasMeaningfulContext
@@ -161,6 +187,7 @@ export function extractDeterministicHotwordsFromBrief(input: {
 	people?: readonly PersonProfile[]
 	entities?: readonly WorkspaceEntity[]
 	contextMarkdown?: string
+	contextDocs?: readonly Pick<MeetingDocRecord, 'slug' | 'kind' | 'title' | 'content'>[]
 }): {
 	attendeeTerms: string[]
 	entityTerms: string[]
@@ -195,7 +222,10 @@ export function extractDeterministicHotwordsFromBrief(input: {
 	}
 
 	const briefTerms: string[] = []
-	const cleanedContext = stripContextAnnotationsAndMarkers(input.contextMarkdown ?? '')
+	const docsMarkdown = renderContextDocsMarkdown(input.contextDocs)
+	const rawCleaned = stripContextAnnotationsAndMarkers(input.contextMarkdown ?? '')
+	const cleanedContext =
+		rawCleaned && docsMarkdown ? `${rawCleaned}\n\n${docsMarkdown}` : rawCleaned || docsMarkdown
 	const lines = cleanedContext.split('\n')
 
 	// 1. Parse explicit terminology / glossary / distribution-list lines from context.md

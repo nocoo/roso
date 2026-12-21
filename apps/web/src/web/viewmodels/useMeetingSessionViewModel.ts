@@ -14,6 +14,9 @@ import type {
 	MeetingAttendance,
 	MeetingAttendee,
 	MeetingDetail,
+	MeetingDocKind,
+	MeetingDocRecord,
+	MeetingDocSummary,
 	MeetingLiveTranslateState,
 	MeetingScene,
 	MeetingSeries,
@@ -122,12 +125,6 @@ export interface UpdateMeetingDetailsPatch {
 	scheduledEndAt?: string | null
 	attendance?: MeetingAttendance
 	attendees?: MeetingAttendee[]
-	context?: {
-		content: string
-		mode?: 'upsert_section' | 'append' | 'replace'
-		sectionId?: string
-		title?: string
-	}
 }
 
 function readWindowLocation(): { pathname: string; search: string; rosoIdx: number } {
@@ -1457,6 +1454,80 @@ export function useMeetingSessionViewModel() {
 		return data.content
 	}, [])
 
+	const listMeetingDocuments = useCallback(
+		async (meetingId: string, kind?: MeetingDocKind): Promise<MeetingDocSummary[]> => {
+			const qs = kind ? `?kind=${encodeURIComponent(kind)}` : ''
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/documents${qs}`)
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const data = (await res.json()) as { docs: MeetingDocSummary[] }
+			return data.docs
+		},
+		[],
+	)
+
+	const getMeetingDocument = useCallback(
+		async (meetingId: string, slug: string): Promise<MeetingDocRecord> => {
+			const res = await fetch(
+				`/api/meetings/${encodeURIComponent(meetingId)}/documents/${encodeURIComponent(slug)}`,
+			)
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const data = (await res.json()) as { doc: MeetingDocRecord }
+			return data.doc
+		},
+		[],
+	)
+
+	const putMeetingDocument = useCallback(
+		async (
+			meetingId: string,
+			slug: string,
+			payload: {
+				kind: MeetingDocKind
+				title?: string
+				content: string
+				source?: string
+				sortOrder?: number
+				sourceTranscriptRevision?: number
+				ifMatchRevision?: number
+			},
+		): Promise<{ created: boolean; changed: boolean; doc: MeetingDocRecord }> => {
+			const res = await fetch(
+				`/api/meetings/${encodeURIComponent(meetingId)}/documents/${encodeURIComponent(slug)}`,
+				{
+					method: 'PUT',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify(payload),
+				},
+			)
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as {
+					message?: string
+					error?: string
+				}
+				throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+			}
+			return (await res.json()) as { created: boolean; changed: boolean; doc: MeetingDocRecord }
+		},
+		[],
+	)
+
+	const deleteMeetingDocument = useCallback(
+		async (meetingId: string, slug: string, ifMatchRevision: number): Promise<void> => {
+			const res = await fetch(
+				`/api/meetings/${encodeURIComponent(meetingId)}/documents/${encodeURIComponent(slug)}?ifMatchRevision=${ifMatchRevision}`,
+				{ method: 'DELETE' },
+			)
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as {
+					message?: string
+					error?: string
+				}
+				throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+			}
+		},
+		[],
+	)
+
 	const fetchActions = useCallback(
 		async (options?: {
 			status?: 'open' | 'done' | 'all'
@@ -2097,6 +2168,10 @@ export function useMeetingSessionViewModel() {
 		updateMeetingMeta,
 		updateMeetingDetails,
 		fetchMeetingContextMarkdown,
+		listMeetingDocuments,
+		getMeetingDocument,
+		putMeetingDocument,
+		deleteMeetingDocument,
 		fetchActions,
 		setActionStatus,
 		refreshOpenActionsCount,

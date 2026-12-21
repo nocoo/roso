@@ -16,6 +16,7 @@ import { dirname, join, normalize, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 import { z } from 'zod'
+import { serializeExternalContextTail } from '../shared/contextSections.ts'
 import type {
 	MeetingDetail,
 	PluginManifest,
@@ -162,30 +163,34 @@ export function buildScopedSnapshot(
 		}
 	}
 	if (permissions.has('context:read')) {
-		if (permissions.has('annotations:read')) {
-			const p = join(dir, 'context.md')
-			snap.preContext = {
-				agenda: detail.agenda,
-				markdown: existsSync(p) ? readFileSync(p, 'utf8') : '',
-			}
-		} else {
-			// Rebuild context without annotations when annotations:read is not granted
-			const tagNames = new Map(vault.listTags().map((tag) => [tag.id, tag.name]))
-			snap.preContext = {
-				agenda: detail.agenda,
-				markdown: serializeContextToMarkdown({
-					title: detail.title,
-					scene: detail.scene,
-					agenda: detail.agenda,
-					description: detail.description,
-					parentTitle: detail.parentTitle,
-					seriesName: detail.seriesName,
-					tagNames: detail.tagIds
-						.map((id) => tagNames.get(id))
-						.filter((name): name is string => Boolean(name)),
-					annotations: [],
-				}),
-			}
+		const tagNames = new Map(vault.listTags().map((tag) => [tag.id, tag.name]))
+		const contextDocs = vault.listMeetingDocs(detail.id, { kind: 'context' })
+		const baseMarkdown = serializeContextToMarkdown({
+			title: detail.title,
+			scene: detail.scene,
+			agenda: detail.agenda,
+			description: detail.description,
+			parentTitle: detail.parentTitle,
+			seriesName: detail.seriesName,
+			tagNames: detail.tagIds
+				.map((id) => tagNames.get(id))
+				.filter((name): name is string => Boolean(name)),
+			annotations: permissions.has('annotations:read') ? detail.annotations : [],
+		})
+		const tail =
+			contextDocs.length > 0
+				? serializeExternalContextTail(
+						contextDocs.map((doc) => ({
+							id: doc.slug,
+							title: doc.title,
+							updatedAt: doc.updatedAt,
+							content: doc.content,
+						})),
+					)
+				: ''
+		snap.preContext = {
+			agenda: detail.agenda,
+			markdown: tail ? `${baseMarkdown.trimEnd()}\n\n${tail}\n` : baseMarkdown,
 		}
 	}
 	if (permissions.has('transcript:read')) {

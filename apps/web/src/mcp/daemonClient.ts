@@ -1,3 +1,5 @@
+import { SubstrateHttpError } from '../shared/substrateContract.ts'
+
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 
 export function assertLoopbackDaemonUrl(rawUrl: string): string {
@@ -20,7 +22,11 @@ export function assertLoopbackDaemonUrl(rawUrl: string): string {
 }
 
 export function isAllowedMcpPath(method: string, rawPathAndQuery: string): boolean {
-	if (/\\|%2e|%2f|\.\./i.test(rawPathAndQuery)) return false
+	// Parse path vs query first so legitimate external keys with slashes/colons in `?key=...` work,
+	// while still rejecting path traversal or encoded separators in the raw pathname!
+	const qIdx = rawPathAndQuery.indexOf('?')
+	const rawPathOnly = qIdx >= 0 ? rawPathAndQuery.slice(0, qIdx) : rawPathAndQuery
+	if (/\\|%2e|%2f|\.\./i.test(rawPathOnly)) return false
 	let pathname: string
 	try {
 		pathname = new URL(rawPathAndQuery, 'http://127.0.0.1').pathname
@@ -30,6 +36,7 @@ export function isAllowedMcpPath(method: string, rawPathAndQuery: string): boole
 
 	const upper = method.toUpperCase()
 	if (upper === 'GET' && pathname === '/api/meetings') return true
+	if (upper === 'GET' && pathname === '/api/meetings/by-external-key') return true
 	if (upper === 'PUT' && pathname === '/api/meetings/upsert') return true
 	if (upper === 'GET' && pathname === '/api/actions') return true
 	if (upper === 'GET' && pathname === '/api/search') return true
@@ -54,8 +61,42 @@ export function isAllowedMcpPath(method: string, rawPathAndQuery: string): boole
 	if (upper === 'POST' && /^\/api\/people\/[^/]+\/merge$/.test(pathname)) return true
 
 	const singleMeetingMatch = pathname.match(/^\/api\/meetings\/([^/]+)$/)
-	if (singleMeetingMatch?.[1] && singleMeetingMatch[1] !== 'upsert') {
+	if (
+		singleMeetingMatch?.[1] &&
+		singleMeetingMatch[1] !== 'upsert' &&
+		singleMeetingMatch[1] !== 'by-external-key'
+	) {
 		return upper === 'GET' || upper === 'PATCH'
+	}
+
+	// Audio descriptor ONLY (never raw /audio/:track bytes!)
+	if (upper === 'GET' && /^\/api\/meetings\/[^/]+\/audio$/.test(pathname)) {
+		return true
+	}
+
+	// Stateless bounded compute transcription
+	if (upper === 'POST' && /^\/api\/meetings\/[^/]+\/compute\/transcribe$/.test(pathname)) {
+		return true
+	}
+
+	// Versioned sub-resources: transcript, notes, documents
+	if (
+		(upper === 'GET' || upper === 'PUT' || upper === 'PATCH') &&
+		/^\/api\/meetings\/[^/]+\/transcript$/.test(pathname)
+	) {
+		return true
+	}
+	if ((upper === 'GET' || upper === 'PUT') && /^\/api\/meetings\/[^/]+\/notes$/.test(pathname)) {
+		return true
+	}
+	if (upper === 'GET' && /^\/api\/meetings\/[^/]+\/documents$/.test(pathname)) {
+		return true
+	}
+	if (
+		(upper === 'GET' || upper === 'PUT' || upper === 'DELETE') &&
+		/^\/api\/meetings\/[^/]+\/documents\/[^/]+$/.test(pathname)
+	) {
+		return true
 	}
 
 	if (
@@ -121,13 +162,28 @@ export function createMcpDaemonClient(
 			if (!res.ok) {
 				const errObj =
 					parsed && typeof parsed === 'object'
-						? (parsed as { error?: string; message?: string })
+						? (parsed as {
+								error?: string
+								message?: string
+								currentRevision?: number
+								details?: unknown
+								issues?: unknown
+							})
 						: {}
-				throw new Error(
-					errObj.message ||
-						errObj.error ||
-						`Daemon HTTP ${res.status} on ${method} ${pathAndQuery}`,
-				)
+				const code =
+					typeof errObj.error === 'string' && errObj.error ? errObj.error : `HTTP_${res.status}`
+				const message =
+					errObj.message || errObj.error || `Daemon HTTP ${res.status} on ${method} ${pathAndQuery}`
+				throw new SubstrateHttpError(res.status, code, message, {
+					...(typeof errObj.currentRevision === 'number'
+						? { currentRevision: errObj.currentRevision }
+						: {}),
+					...(errObj.details !== undefined
+						? { details: errObj.details }
+						: errObj.issues !== undefined
+							? { details: errObj.issues }
+							: {}),
+				})
 			}
 			return parsed as T
 		},
