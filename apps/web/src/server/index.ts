@@ -12,6 +12,7 @@ import { RosoMcpServer } from '../mcp/server.ts'
 import {
 	MAX_CONTEXT_WRITE_BYTES,
 	MAX_GLOSSARY_ADD_BATCH,
+	OpenPlatformConflictError,
 	OpenPlatformError,
 } from '../shared/contextSections.ts'
 import {
@@ -40,6 +41,7 @@ import {
 	WhiteboardArtifactSchema,
 } from '../shared/whiteboard/types.ts'
 import { AppSettingsStore, type UpdateAppSettingsInput } from './appSettings.ts'
+import { SubstrateValidationError } from './substrate/validators.ts'
 import {
 	analyzeTurnAudio,
 	connectDiarizationStream,
@@ -805,6 +807,8 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		settings,
 		getVault: () => vault,
 		broadcast,
+		isRecordingActive: (id) => orchestrator.isRecordingActive(id),
+		withMeetingMutationBoundary: (id, fn) => orchestrator.runWithMeetingWriteLock(id, fn),
 		fetchImpl: options.syncFetchImpl,
 		transcodeAudio: options.syncTranscodeAudio,
 		autoStart: options.syncAutoStart ?? !useMockEnv,
@@ -1487,9 +1491,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				const prevSeriesCount = vault.listSeries().length
 				const prevTagCount = vault.listTags().length
 				const result = vault.upsertMeetingByExternalKey(parsed.data, {
-					isEditable: (s) =>
-						orchestrator.getMeetingLifecycle(s.id, { summary: s })?.editableForPreSync ??
-						s.status === 'pre',
+					isRecordingActive: (s) => orchestrator.isRecordingActive(s.id),
 				})
 				const nextSeriesList = vault.listSeries()
 				if (nextSeriesList.length !== prevSeriesCount) {
@@ -1656,9 +1658,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				const prevSeriesCount = vault.listSeries().length
 				const prevTagCount = vault.listTags().length
 				const result = vault.updateMeetingOpenMeta(idOrKey, parsed.data, {
-					isEditable: (s) =>
-						orchestrator.getMeetingLifecycle(s.id, { summary: s })?.editableForPreSync ??
-						s.status === 'pre',
+					isRecordingActive: (s) => orchestrator.isRecordingActive(s.id),
 				})
 				const nextSeriesList = vault.listSeries()
 				if (nextSeriesList.length !== prevSeriesCount) {
@@ -1895,7 +1895,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			if (method === 'POST' && actionToggleMatch?.[1] && actionToggleMatch[2]) {
 				const id = decodeURIComponent(actionToggleMatch[1])
 				const actionId = decodeURIComponent(actionToggleMatch[2])
-				const meeting = orchestrator.toggleActionItem(id, actionId)
+				const meeting = await orchestrator.toggleActionItem(id, actionId)
 				sendJson(res, 200, { meeting })
 				return
 			}
@@ -2383,7 +2383,22 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			sendJson(res, 404, { error: 'NOT_FOUND' })
 		} catch (err) {
 			if (err instanceof OpenPlatformError) {
-				sendJson(res, err.statusCode, { error: err.code, message: err.message })
+				sendJson(res, err.statusCode, {
+					error: err.code,
+					message: err.message,
+					...(err instanceof OpenPlatformConflictError && err.currentRevision !== undefined
+						? { currentRevision: err.currentRevision }
+						: {}),
+				})
+				return
+			}
+			if (err instanceof SubstrateValidationError) {
+				sendJson(res, err.status, {
+					error: err.code,
+					message: err.message,
+					...(err.currentRevision !== undefined ? { currentRevision: err.currentRevision } : {}),
+					...(err.details !== undefined ? { details: err.details } : {}),
+				})
 				return
 			}
 			const message = err instanceof Error ? err.message : 'INTERNAL_ERROR'

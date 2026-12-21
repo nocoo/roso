@@ -1578,6 +1578,15 @@ export class MeetingOrchestrator {
 	private readonly sttReconnectBaseMs: number
 	private readonly maxSttReconnectAttempts: number
 	private readonly sessions = new Map<string, ActiveSession>()
+	private readonly activeCaptures = new Map<
+		string,
+		{
+			generation: number
+			phase: 'starting' | 'recording' | 'paused' | 'draining' | 'finalizing'
+			endPromise?: Promise<MeetingDetail>
+		}
+	>()
+	private captureGenerationSeq = 0
 	private readonly queues = new Map<string, AiQueueState>()
 	private readonly translationLanes = new Map<string, TranslationLane>()
 	private readonly paralinguisticLanes = new Map<string, ParalinguisticLane>()
@@ -1589,6 +1598,14 @@ export class MeetingOrchestrator {
 	private readonly activeHotwordExtractions = new Map<string, Promise<string[]>>()
 	private closed = false
 	private telemetrySeq = 0
+
+	isRecordingActive(meetingId: string): boolean {
+		return this.activeCaptures.has(meetingId)
+	}
+
+	runWithMeetingWriteLock<T>(meetingId: string, fn: () => Promise<T> | T): Promise<T> {
+		return this.runWithWriteLock(meetingId, fn)
+	}
 
 	private runWithWriteLock<T>(meetingId: string, fn: () => Promise<T> | T): Promise<T> {
 		const prev = this.writeLocks.get(meetingId) ?? Promise.resolve()
@@ -1825,6 +1842,7 @@ export class MeetingOrchestrator {
 	): boolean {
 		return (
 			status === 'completed' &&
+			!this.activeCaptures.has(meetingId) &&
 			!this.sessions.has(meetingId) &&
 			!this.finalizing.has(meetingId) &&
 			!this.regenerating.has(meetingId) &&
@@ -1851,11 +1869,16 @@ export class MeetingOrchestrator {
 			notes = doc?.notes
 			rosoProgress = rosoProgress ?? doc?.rosoProgress
 		}
-		const hasSession = this.sessions.has(meetingId)
-		const starting = hasSession && summary.status === 'pre'
-		const finalizing = this.finalizing.has(meetingId) || this.regenerating.has(meetingId)
+		const capture = this.activeCaptures.get(meetingId)
+		const hasSession = this.sessions.has(meetingId) || capture?.phase === 'starting'
+		const starting = capture?.phase === 'starting' || (hasSession && summary.status === 'pre')
+		const finalizing =
+			capture?.phase === 'draining' ||
+			capture?.phase === 'finalizing' ||
+			this.finalizing.has(meetingId) ||
+			this.regenerating.has(meetingId)
 		const notesReady = this.isMeetingNotesReady(meetingId, summary.status, notes, rosoProgress)
-		const editableForPreSync = summary.status === 'pre' && !hasSession && !finalizing
+		const editableForPreSync = !this.activeCaptures.has(meetingId) && !finalizing
 		return {
 			starting,
 			finalizing,
@@ -1874,7 +1897,10 @@ export class MeetingOrchestrator {
 				notes: doc?.notes,
 				rosoProgress: doc?.rosoProgress,
 			})
-			return lifecycle ? { ...summary, lifecycle } : summary
+			const recordingActive = this.isRecordingActive(summary.id)
+			return lifecycle
+				? { ...summary, recordingActive, lifecycle }
+				: { ...summary, recordingActive }
 		})
 	}
 
@@ -2582,12 +2608,28 @@ export class MeetingOrchestrator {
 				'Cannot start recording while post-meeting notes are regenerating',
 			)
 		}
+		const existingCapture = this.activeCaptures.get(meetingId)
+		if (existingCapture?.phase === 'draining' || existingCapture?.phase === 'finalizing') {
+			throw new OpenPlatformConflictError(
+				'CAPTURE_FINALIZING',
+				'Cannot start recording while previous capture is finalizing',
+			)
+		}
 		this.discarded.delete(meetingId)
 		const existing = this.sessions.get(meetingId)
 		if (existing) {
 			if (existing.paused) return this.resumeMeeting(meetingId)
 			return detail
 		}
+		if (existingCapture?.phase === 'starting') {
+			return detail
+		}
+
+		const captureToken = {
+			generation: ++this.captureGenerationSeq,
+			phase: 'starting' as 'starting' | 'recording' | 'paused' | 'draining' | 'finalizing',
+		}
+		this.activeCaptures.set(meetingId, captureToken)
 
 		const stt = this.getStt()
 		const hotwords = this.buildMeetingHotwords(detail)
@@ -2774,6 +2816,9 @@ export class MeetingOrchestrator {
 			await this.attachSttStreams(session, stt, detail.mode, hotwords)
 		} catch (err) {
 			this.sessions.delete(meetingId)
+			if (this.activeCaptures.get(meetingId) === captureToken) {
+				this.activeCaptures.delete(meetingId)
+			}
 			this.clearSttReconnectTimers(session)
 			await session.micStt?.close().catch(() => {})
 			await session.remoteStt?.close().catch(() => {})
@@ -2785,6 +2830,9 @@ export class MeetingOrchestrator {
 		await this.attachAtdIfAvailable(session, detail.mode)
 		session.startedAtMs = Date.now()
 		session.lastTranscriptActivityAtMs = Date.now()
+		if (this.activeCaptures.get(meetingId) === captureToken) {
+			captureToken.phase = 'recording'
+		}
 		this.connectHelperOrMockPulse(session, stt, detail.mode)
 		if (session.liveTranslate.enabled) {
 			this.openLiveTranslateStream(session)
@@ -2797,6 +2845,10 @@ export class MeetingOrchestrator {
 			{ status: 'live' },
 			{ setNotesStale: true },
 		)
+		const resumedCapture = this.activeCaptures.get(meetingId)
+		if (resumedCapture && resumedCapture.phase === 'starting') {
+			resumedCapture.phase = 'recording'
+		}
 		this.finalizeFailed.delete(meetingId)
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
 		void this.extractMeetingHotwords(meetingId).catch(() => {})
@@ -4086,6 +4138,8 @@ export class MeetingOrchestrator {
 		const session = this.sessions.get(meetingId)
 		if (session && !session.paused) {
 			session.paused = true
+			const capture = this.activeCaptures.get(meetingId)
+			if (capture) capture.phase = 'paused'
 			session.accumulatedMs += Date.now() - session.startedAtMs
 			this.clearPeriodicTimer(session)
 			this.clearIdleTimer(session)
@@ -4137,6 +4191,8 @@ export class MeetingOrchestrator {
 		}
 		if (session.paused) {
 			session.paused = false
+			const capture = this.activeCaptures.get(meetingId)
+			if (capture) capture.phase = 'starting'
 			session.sessionStartTurnSeq = session.turnSeq
 			session.mode = detail.mode
 			session.diarTrack = detail.mode === 'mic' ? 'mic' : 'remote'
@@ -4174,6 +4230,10 @@ export class MeetingOrchestrator {
 			{ status: 'live' },
 			{ setNotesStale: true },
 		)
+		const resumedCapture = this.activeCaptures.get(meetingId)
+		if (resumedCapture && resumedCapture.phase === 'starting') {
+			resumedCapture.phase = 'recording'
+		}
 		this.finalizeFailed.delete(meetingId)
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
 		if (session) this.emitLiveTranslateState(session)
@@ -4301,12 +4361,44 @@ export class MeetingOrchestrator {
 		const detail = this.vault.getMeeting(meetingId)
 		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
 
+		const existingCapture = this.activeCaptures.get(meetingId)
+		if (existingCapture?.endPromise) {
+			if (!options?.asyncFinalize) {
+				await existingCapture.endPromise
+			}
+			return this.vault.getMeeting(meetingId) as MeetingDetail
+		}
+
 		const inflight = this.finalizing.get(meetingId)
 		if (inflight) {
 			if (!options?.asyncFinalize) {
 				await inflight
 			}
 			return this.vault.getMeeting(meetingId) as MeetingDetail
+		}
+
+		// Acquire or transition capture ownership synchronously BEFORE the first await
+		const captureToken = existingCapture ?? {
+			generation: ++this.captureGenerationSeq,
+			phase: 'draining' as 'starting' | 'recording' | 'paused' | 'draining' | 'finalizing',
+		}
+		captureToken.phase = 'draining'
+		this.activeCaptures.set(meetingId, captureToken)
+
+		let resolveEnd!: (value: MeetingDetail) => void
+		let rejectEnd!: (err: unknown) => void
+		const endPromise = new Promise<MeetingDetail>((resolve, reject) => {
+			resolveEnd = resolve
+			rejectEnd = reject
+		})
+		// Prevent unhandled rejection when caller passes asyncFinalize: true
+		void endPromise.catch(() => {})
+		captureToken.endPromise = endPromise
+
+		const releaseCaptureIfOwned = () => {
+			if (this.activeCaptures.get(meetingId) === captureToken) {
+				this.activeCaptures.delete(meetingId)
+			}
 		}
 
 		const session = this.sessions.get(meetingId)
@@ -4316,71 +4408,87 @@ export class MeetingOrchestrator {
 			detail.turns.some((t) => t.track === 'remote' && /-\d+/.test(t.speaker))
 		let durationSec = detail.durationSec
 
-		if (session) {
-			this.sessions.delete(meetingId)
-			this.clearPeriodicTimer(session)
-			this.clearIdleTimer(session)
-			this.clearAutoEndState(session, true)
-			this.clearSttReconnectTimers(session)
-			this.teardownLiveTranslate(session, { nextPhase: 'off', disable: true })
-			if (session.idleWarningEmitted) {
-				session.idleWarningEmitted = false
-				this.emit({ type: 'idle_cleared', meetingId })
-			}
-			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
-			this.clearHelperReconnectTimer(session)
-			const endingHelper = session.helperWs
-			session.helperWs = null
-			endingHelper?.close()
-			await session.diarizer?.flush().catch(() => {})
-			await session.diarizer?.close().catch(() => {})
-			await this.closeAtdStreams(session)
-			await session.micStt?.close().catch(() => {})
-			await session.remoteStt?.close().catch(() => {})
-			this.flushSttUsage(session)
-			this.flushDiarUsage(session)
+		try {
+			if (session) {
+				this.sessions.delete(meetingId)
+				this.clearPeriodicTimer(session)
+				this.clearIdleTimer(session)
+				this.clearAutoEndState(session, true)
+				this.clearSttReconnectTimers(session)
+				this.teardownLiveTranslate(session, { nextPhase: 'off', disable: true })
+				if (session.idleWarningEmitted) {
+					session.idleWarningEmitted = false
+					this.emit({ type: 'idle_cleared', meetingId })
+				}
+				if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
+				this.clearHelperReconnectTimer(session)
+				const endingHelper = session.helperWs
+				session.helperWs = null
+				endingHelper?.close()
+				await session.diarizer?.flush().catch(() => {})
+				await session.diarizer?.close().catch(() => {})
+				await this.closeAtdStreams(session)
+				await session.micStt?.close().catch(() => {})
+				await session.remoteStt?.close().catch(() => {})
+				this.flushSttUsage(session)
+				this.flushDiarUsage(session)
 
-			const wallMs = session.paused
-				? session.accumulatedMs
-				: session.accumulatedMs + (Date.now() - session.startedAtMs)
-			const audioMs = Math.max(
-				session.micWriter?.durationMs ?? 0,
-				session.remoteWriter?.durationMs ?? 0,
-			)
-			session.micWriter?.close()
-			session.remoteWriter?.close()
-			durationSec =
-				audioMs > 0
-					? Math.max(1, Math.round(audioMs / 1000))
-					: Math.max(detail.durationSec, 1, Math.round(wallMs / 1000))
-		} else {
-			const diskAudioMs = Math.max(
-				readWavDurationMs(this.vault.audioPath(detail.dirName, 'mic')),
-				detail.mode === 'dual' || detail.mode === 'remote'
-					? readWavDurationMs(this.vault.audioPath(detail.dirName, 'remote'))
-					: 0,
-			)
-			if (diskAudioMs > 0) {
-				durationSec = Math.max(detail.durationSec, Math.round(diskAudioMs / 1000))
+				const wallMs = session.paused
+					? session.accumulatedMs
+					: session.accumulatedMs + (Date.now() - session.startedAtMs)
+				const audioMs = Math.max(
+					session.micWriter?.durationMs ?? 0,
+					session.remoteWriter?.durationMs ?? 0,
+				)
+				session.micWriter?.close()
+				session.remoteWriter?.close()
+				durationSec =
+					audioMs > 0
+						? Math.max(1, Math.round(audioMs / 1000))
+						: Math.max(detail.durationSec, 1, Math.round(wallMs / 1000))
+			} else {
+				const diskAudioMs = Math.max(
+					readWavDurationMs(this.vault.audioPath(detail.dirName, 'mic')),
+					detail.mode === 'dual' || detail.mode === 'remote'
+						? readWavDurationMs(this.vault.audioPath(detail.dirName, 'remote'))
+						: 0,
+				)
+				if (diskAudioMs > 0) {
+					durationSec = Math.max(detail.durationSec, Math.round(diskAudioMs / 1000))
+				}
 			}
+		} catch (err) {
+			releaseCaptureIfOwned()
+			rejectEnd(err)
+			throw err
 		}
 
+		captureToken.phase = 'finalizing'
 		// Seal recording status immediately so stopping never blocks on long post-meeting LLM jobs
 		const sealedSummary = this.vault.updateMeetingStatus(meetingId, {
 			status: 'completed',
 			durationSec,
 		})
-		if (sealedSummary) this.emit({ type: 'meeting_status', meeting: sealedSummary })
+		if (sealedSummary) {
+			this.emit({
+				type: 'meeting_status',
+				meeting: { ...sealedSummary, recordingActive: true },
+			})
+		}
 
 		const finalizeTask = (async () => {
 			if (options?.asyncFinalize) {
 				await new Promise<void>((resolve) => setImmediate(resolve))
 			}
-			const isAborted = () => this.discarded.has(meetingId) || this.sessions.has(meetingId)
+			const isAborted = () =>
+				this.discarded.has(meetingId) ||
+				this.sessions.has(meetingId) ||
+				this.activeCaptures.get(meetingId) !== captureToken
+			let finalSummaryToEmit: MeetingSummary | null = null
 			try {
 				if (isAborted()) return
 				if (!hadLiveDiarization) {
-					await this.calibrateSpeakersIfAvailable(meetingId)
+					await this.calibrateSpeakersIfAvailable(meetingId, captureToken.generation)
 				}
 				if (isAborted()) return
 
@@ -4400,12 +4508,20 @@ export class MeetingOrchestrator {
 				}
 				if (isAborted()) return
 
-				await this.runWithWriteLock(meetingId, async () => {
-					const afterWs = this.vault.getMeeting(meetingId)
-					if (!afterWs || isAborted()) return
-					const { notes, suggestedTitle, suggestedTagIds, synthesized } =
-						await this.synthesizePostMeetingNotes(afterWs)
-					if (isAborted()) return
+				// Short-critical-section notes synthesis: snapshot outside lock, commit inside lock
+				const afterWs = this.vault.getMeeting(meetingId)
+				if (!afterWs || isAborted()) return
+				const beforeNotesRev = afterWs.notesRevision ?? 0
+				const { notes, suggestedTitle, suggestedTagIds, synthesized } =
+					await this.synthesizePostMeetingNotes(afterWs)
+				if (isAborted()) return
+
+				await this.runWithWriteLock(meetingId, () => {
+					const latest = this.vault.getMeeting(meetingId)
+					if (!latest || isAborted()) return
+					if ((latest.notesRevision ?? 0) !== beforeNotesRev) {
+						return
+					}
 					if (synthesized) {
 						this.vault.saveNotes(meetingId, notes, { clearNotesStale: true })
 						this.finalizeFailed.delete(meetingId)
@@ -4413,28 +4529,55 @@ export class MeetingOrchestrator {
 						this.vault.saveNotes(meetingId, notes, { setNotesStale: true })
 						this.finalizeFailed.add(meetingId)
 					}
-					this.emit({ type: 'notes_updated', meetingId, notes })
+					const afterSave = this.vault.getMeeting(meetingId)
+					this.emit({
+						type: 'notes_updated',
+						meetingId,
+						notes: afterSave?.notes ?? notes,
+						...(afterSave?.notesRevision !== undefined
+							? { notesRevision: afterSave.notesRevision }
+							: {}),
+					})
+					if (afterSave) {
+						this.emit({
+							type: 'workspace_updated',
+							meetingId,
+							workspace: afterSave.workspace,
+						})
+					}
 
 					if (suggestedTitle) {
 						this.vault.updateMeetingTitle(meetingId, suggestedTitle)
 					}
 					if (suggestedTagIds.length > 0) {
-						const mergedTags = [...new Set([...afterWs.tagIds, ...suggestedTagIds])]
+						const mergedTags = [...new Set([...latest.tagIds, ...suggestedTagIds])]
 						this.vault.updateMeetingMeta(meetingId, { tagIds: mergedTags })
 					}
 				})
 				if (isAborted()) return
 
-				const summary = this.vault.updateMeetingStatus(meetingId, {
+				finalSummaryToEmit = this.vault.updateMeetingStatus(meetingId, {
 					status: 'completed',
 					durationSec,
 				})
-				if (summary) this.emit({ type: 'meeting_status', meeting: summary })
 			} catch (err) {
 				this.finalizeFailed.add(meetingId)
+				rejectEnd(err)
 				throw err
 			} finally {
 				this.finalizing.delete(meetingId)
+				releaseCaptureIfOwned()
+				const emittedSummary = finalSummaryToEmit ?? this.vault.getMeetingSummary(meetingId)
+				if (emittedSummary && !this.discarded.has(meetingId)) {
+					this.emit({
+						type: 'meeting_status',
+						meeting: { ...emittedSummary, recordingActive: this.isRecordingActive(meetingId) },
+					})
+				}
+			}
+			const finished = this.vault.getMeeting(meetingId)
+			if (finished) {
+				resolveEnd(finished)
 			}
 		})()
 
@@ -4494,6 +4637,7 @@ export class MeetingOrchestrator {
 		}
 
 		this.vault.deleteMeeting(meetingId)
+		this.activeCaptures.delete(meetingId)
 		this.emit({ type: 'meeting_deleted', meetingId })
 	}
 
@@ -4523,6 +4667,7 @@ export class MeetingOrchestrator {
 		}
 
 		this.vault.deleteMeeting(meetingId)
+		this.activeCaptures.delete(meetingId)
 		this.emit({ type: 'meeting_deleted', meetingId })
 	}
 
@@ -4539,11 +4684,15 @@ export class MeetingOrchestrator {
 		return this.vault.getMeeting(meetingId) as MeetingDetail
 	}
 
-	private async calibrateSpeakersIfAvailable(meetingId: string): Promise<void> {
+	private async calibrateSpeakersIfAvailable(
+		meetingId: string,
+		captureGen?: number,
+	): Promise<void> {
 		const stt = this.getBatchStt?.() ?? this.getStt()
 		if (!stt.transcribeFile) return
 		const detail = this.vault.getMeeting(meetingId)
 		if (detail?.mode !== 'dual') return
+		const beforeTranscriptRev = detail.transcriptRevision ?? 0
 
 		const remoteWav = this.vault.audioPath(detail.dirName, 'remote')
 		if (!existsSync(remoteWav)) return
@@ -4602,42 +4751,57 @@ export class MeetingOrchestrator {
 			})
 			if (phrases.length === 0) return
 
-			const remoteTurns = detail.turns.filter((t) => t.track === 'remote')
-			if (remoteTurns.length === 0) {
-				const calibrated: TranscriptTurn[] = [
-					...detail.turns,
-					...phrases.map((p, idx) => ({
-						id: `t-cal-${idx + 1}`,
-						at: formatMsClock(p.offsetMs),
-						track: 'remote' as const,
-						speaker: formatSpeakerWithEntities(`远端-${p.speaker + 1}`, detail.workspace.entities),
-						text: p.text,
-						startMs: p.offsetMs,
-						endMs: p.offsetMs + Math.max(400, p.durationMs),
-						final: true,
-					})),
-				].sort((a, b) => a.startMs - b.startMs)
-				this.vault.replaceAllTurns(meetingId, calibrated)
-				this.emit({ type: 'transcript_updated', meetingId, turns: calibrated })
-				return
-			}
+			await this.runWithWriteLock(meetingId, () => {
+				if (this.discarded.has(meetingId)) return
+				if (
+					captureGen !== undefined &&
+					this.activeCaptures.get(meetingId)?.generation !== captureGen
+				) {
+					return
+				}
+				const latest = this.vault.getMeeting(meetingId)
+				if (!latest || (latest.transcriptRevision ?? 0) !== beforeTranscriptRev) return
 
-			let changed = false
-			const updated = detail.turns.map((turn) => {
-				if (turn.track !== 'remote') return turn
-				const match = matchPhraseForTurn(turn, phrases)
-				if (!match) return turn
-				const nextSpeaker = formatSpeakerWithEntities(
-					`远端-${match.speaker + 1}`,
-					detail.workspace.entities,
-				)
-				if (nextSpeaker !== turn.speaker) changed = true
-				return { ...turn, speaker: nextSpeaker }
+				const remoteTurns = latest.turns.filter((t) => t.track === 'remote')
+				if (remoteTurns.length === 0) {
+					const calibrated: TranscriptTurn[] = [
+						...latest.turns,
+						...phrases.map((p, idx) => ({
+							id: `t-cal-${idx + 1}`,
+							at: formatMsClock(p.offsetMs),
+							track: 'remote' as const,
+							speaker: formatSpeakerWithEntities(
+								`远端-${p.speaker + 1}`,
+								latest.workspace.entities,
+							),
+							text: p.text,
+							startMs: p.offsetMs,
+							endMs: p.offsetMs + Math.max(400, p.durationMs),
+							final: true,
+						})),
+					].sort((a, b) => a.startMs - b.startMs)
+					this.vault.replaceAllTurns(meetingId, calibrated)
+					this.emit({ type: 'transcript_updated', meetingId, turns: calibrated })
+					return
+				}
+
+				let changed = false
+				const updated = latest.turns.map((turn) => {
+					if (turn.track !== 'remote') return turn
+					const match = matchPhraseForTurn(turn, phrases)
+					if (!match) return turn
+					const nextSpeaker = formatSpeakerWithEntities(
+						`远端-${match.speaker + 1}`,
+						latest.workspace.entities,
+					)
+					if (nextSpeaker !== turn.speaker) changed = true
+					return { ...turn, speaker: nextSpeaker }
+				})
+				if (changed) {
+					this.vault.replaceAllTurns(meetingId, updated)
+					this.emit({ type: 'transcript_updated', meetingId, turns: updated })
+				}
 			})
-			if (changed) {
-				this.vault.replaceAllTurns(meetingId, updated)
-				this.emit({ type: 'transcript_updated', meetingId, turns: updated })
-			}
 		} catch (err) {
 			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
@@ -5006,34 +5170,39 @@ export class MeetingOrchestrator {
 		return this.vault.getMeeting(meetingId) ?? detail
 	}
 
-	toggleActionItem(meetingId: string, actionId: string): MeetingDetail {
-		const detail = this.vault.getMeeting(meetingId)
-		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
-
-		const toggleList = (items: ActionItem[]) =>
-			items.map((item) => (item.id === actionId ? { ...item, done: !item.done } : item))
-
-		const nextWorkspace: WorkspaceDocument = {
-			...detail.workspace,
-			revision: detail.workspace.revision + 1,
-			executiveSummary: {
-				...detail.workspace.executiveSummary,
-				actions: toggleList(detail.workspace.executiveSummary.actions),
-			},
-		}
-		this.vault.saveWorkspace(meetingId, nextWorkspace)
-		this.emit({ type: 'workspace_updated', meetingId, workspace: nextWorkspace })
-
-		if (detail.notes.actions.some((a) => a.id === actionId)) {
-			const nextNotes: PostMeetingNotes = {
-				...detail.notes,
-				actions: toggleList(detail.notes.actions),
+	async toggleActionItem(meetingId: string, actionId: string): Promise<MeetingDetail> {
+		const res = await this.runWithWriteLock(meetingId, () => {
+			const detail = this.vault.getMeeting(meetingId)
+			if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
+			const existing =
+				detail.notes.actions.find((a) => a.id === actionId) ??
+				detail.workspace.executiveSummary.actions.find((a) => a.id === actionId)
+			if (!existing) {
+				return {
+					changed: false,
+					workspaceUpdated: false,
+					notesUpdated: false,
+					meeting: detail,
+				}
 			}
-			this.vault.saveNotes(meetingId, nextNotes)
-			this.emit({ type: 'notes_updated', meetingId, notes: nextNotes })
+			return this.vault.setActionItemStatus(meetingId, actionId, !existing.done)
+		})
+		if (res.changed) {
+			if (res.workspaceUpdated) {
+				this.emit({ type: 'workspace_updated', meetingId, workspace: res.meeting.workspace })
+			}
+			if (res.notesUpdated) {
+				this.emit({
+					type: 'notes_updated',
+					meetingId,
+					notes: res.meeting.notes,
+					...(res.meeting.notesRevision !== undefined
+						? { notesRevision: res.meeting.notesRevision }
+						: {}),
+				})
+			}
 		}
-
-		return this.vault.getMeeting(meetingId) ?? detail
+		return res.meeting
 	}
 
 	async setActionItemStatus(
@@ -5054,7 +5223,14 @@ export class MeetingOrchestrator {
 				this.emit({ type: 'workspace_updated', meetingId, workspace: res.meeting.workspace })
 			}
 			if (res.notesUpdated) {
-				this.emit({ type: 'notes_updated', meetingId, notes: res.meeting.notes })
+				this.emit({
+					type: 'notes_updated',
+					meetingId,
+					notes: res.meeting.notes,
+					...(res.meeting.notesRevision !== undefined
+						? { notesRevision: res.meeting.notesRevision }
+						: {}),
+				})
 			}
 		}
 		return res
@@ -6096,13 +6272,14 @@ export class MeetingOrchestrator {
 	}
 
 	async regeneratePostMeetingNotes(meetingId: string, focus?: string): Promise<MeetingDetail> {
-		return this.runWithWriteLock(meetingId, async () => {
+		const snapshot = await this.runWithWriteLock(meetingId, () => {
 			const detail = this.vault.getMeeting(meetingId)
 			if (!detail) {
 				throw new OpenPlatformNotFoundError('MEETING_NOT_FOUND', `Meeting not found: ${meetingId}`)
 			}
 			if (
 				detail.status !== 'completed' ||
+				this.isRecordingActive(meetingId) ||
 				this.sessions.has(meetingId) ||
 				this.finalizing.has(meetingId)
 			) {
@@ -6111,15 +6288,30 @@ export class MeetingOrchestrator {
 					'Post-meeting notes can only be regenerated for settled completed meetings',
 				)
 			}
+			if (this.regenerating.has(meetingId)) {
+				throw new OpenPlatformConflictError(
+					'NOTES_REGENERATION_IN_PROGRESS',
+					'Post-meeting notes regeneration is already in progress',
+				)
+			}
 			this.regenerating.add(meetingId)
-			try {
-				const { notes, synthesized } = await this.synthesizePostMeetingNotes(detail, focus)
+			return {
+				detail,
+				beforeNotesRev: detail.notesRevision ?? 0,
+			}
+		})
+
+		try {
+			const { notes, synthesized } = await this.synthesizePostMeetingNotes(snapshot.detail, focus)
+			return await this.runWithWriteLock(meetingId, () => {
 				const latest = this.vault.getMeeting(meetingId)
 				if (
 					latest?.status !== 'completed' ||
 					this.discarded.has(meetingId) ||
+					this.isRecordingActive(meetingId) ||
 					this.sessions.has(meetingId) ||
-					this.finalizing.has(meetingId)
+					this.finalizing.has(meetingId) ||
+					(latest.notesRevision ?? 0) !== snapshot.beforeNotesRev
 				) {
 					throw new OpenPlatformConflictError(
 						'MEETING_STATE_CHANGED',
@@ -6135,12 +6327,22 @@ export class MeetingOrchestrator {
 				}
 				const updated = this.vault.getMeeting(meetingId)
 				if (!updated) throw new Error(`Meeting not found after regenerate: ${meetingId}`)
-				this.emit({ type: 'notes_updated', meetingId, notes: updated.notes })
+				this.emit({
+					type: 'notes_updated',
+					meetingId,
+					notes: updated.notes,
+					...(updated.notesRevision !== undefined ? { notesRevision: updated.notesRevision } : {}),
+				})
+				this.emit({
+					type: 'workspace_updated',
+					meetingId,
+					workspace: updated.workspace,
+				})
 				return updated
-			} finally {
-				this.regenerating.delete(meetingId)
-			}
-		})
+			})
+		} finally {
+			this.regenerating.delete(meetingId)
+		}
 	}
 
 	listVaultAiThreads(query?: string): VaultAiThreadSummary[] {
@@ -6974,5 +7176,6 @@ export class MeetingOrchestrator {
 			session.remoteWriter?.close()
 		}
 		this.sessions.clear()
+		this.activeCaptures.clear()
 	}
 }

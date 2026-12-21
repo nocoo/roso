@@ -338,19 +338,6 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 			const mTx = vault.createMeeting({ title: '逐字稿排版 <test>', scene: '技术评审' })
 			const tagTx = vault.createTag({ name: '架构复盘', color: 'blue' })
 			vault.updateMeetingMeta(mTx.id, { tagIds: [tagTx.id] })
-			vault.saveNotes(mTx.id, {
-				overview: '本次技术评审聚焦低延迟双轨架构与导出文档体系升级。',
-				decisions: ['首阶段将端到端延迟目标锁定在 50ms 以内', '导出文档统一对齐 Rosō Basalt 视觉'],
-				actions: [
-					{ id: 'act-1', text: '完成 p99 延迟压测报告', owner: '我', done: false },
-					{ id: 'act-2', text: '同步统一视觉色板给插件体系', owner: '张总', done: true },
-				],
-				risks: ['高并发场景下音频缓冲区可能出现抖动'],
-				chapters: [
-					{ at: 2, label: '架构目标对齐' },
-					{ at: 12, label: '压测排期与风险确认' },
-				],
-			})
 			vault.saveWorkspace(mTx.id, {
 				meetingId: mTx.id,
 				revision: 2,
@@ -391,6 +378,19 @@ describe('PluginHost (Node ESM + Python stdio JSON-RPC 2.0)', () => {
 							},
 						],
 					},
+				],
+			})
+			vault.saveNotes(mTx.id, {
+				overview: '本次技术评审聚焦低延迟双轨架构与导出文档体系升级。',
+				decisions: ['首阶段将端到端延迟目标锁定在 50ms 以内', '导出文档统一对齐 Rosō Basalt 视觉'],
+				actions: [
+					{ id: 'act-1', text: '完成 p99 延迟压测报告', owner: '我', done: false },
+					{ id: 'act-2', text: '同步统一视觉色板给插件体系', owner: '张总', done: true },
+				],
+				risks: ['高并发场景下音频缓冲区可能出现抖动'],
+				chapters: [
+					{ at: 2, label: '架构目标对齐' },
+					{ at: 12, label: '压测排期与风险确认' },
 				],
 			})
 			vault.appendOrUpdateTurn(mTx.id, {

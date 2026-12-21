@@ -237,7 +237,7 @@ describe('MeetingOrchestrator', () => {
 
 			const firstAction = completed.notes.actions[0]
 			if (firstAction) {
-				const toggled = orch.toggleActionItem(created.id, firstAction.id)
+				const toggled = await orch.toggleActionItem(created.id, firstAction.id)
 				assert.equal(toggled.notes.actions[0]?.done, true)
 			}
 
@@ -686,7 +686,7 @@ describe('MeetingOrchestrator', () => {
 			await assert.rejects(() => orch.resumeMeeting('missing'))
 			await assert.rejects(() => orch.endMeeting('missing'))
 			assert.throws(() => orch.setTranslation('missing', { enabled: true }))
-			assert.throws(() => orch.toggleActionItem('missing', 'a1'))
+			await assert.rejects(() => orch.toggleActionItem('missing', 'a1'))
 			await assert.rejects(() => orch.askCopilot('missing', 'q'))
 
 			// Empty meeting end fallback
@@ -4304,6 +4304,137 @@ describe('MeetingOrchestrator', () => {
 			assert.ok(events.some((e) => e.type === 'series_updated'))
 		} finally {
 			workspacePrompts = []
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('maintains synchronous activeCaptures ownership across endMeeting drain/finalizing and rejects stale regeneratePostMeetingNotes', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-capture-'))
+		const vault = new WorkspaceVault(dir)
+		let releaseSynth!: () => void
+		let synthEntered!: () => void
+		const synthEnteredPromise = new Promise<void>((resolve) => {
+			synthEntered = resolve
+		})
+		const synthGate = new Promise<void>((resolve) => {
+			releaseSynth = resolve
+		})
+		const events: LiveWsEvent[] = []
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => new MockSttProvider(),
+			getLlmProvider: () => ({
+				id: 'gated-llm',
+				modelName: 'gated-llm',
+				async generateText() {
+					synthEntered()
+					await synthGate
+					return JSON.stringify({
+						overview: 'Synthesized overview',
+						decisions: ['D1'],
+						actions: [{ id: 'act-1', text: 'Do thing', done: false }],
+						risks: [],
+						chapters: [],
+					})
+				},
+				async generateWithTools() {
+					return { text: '', toolCalls: [] }
+				},
+			}),
+			onEvent: (ev) => events.push(ev),
+			helperWsUrl: 'ws://127.0.0.1:1',
+			mockAutoPulseMs: 0,
+		})
+		try {
+			const mtg = vault.createMeeting({ title: 'Capture Drain Ownership', mode: 'mic' })
+			assert.equal(orch.isRecordingActive(mtg.id), false)
+
+			await orch.startMeeting(mtg.id)
+			assert.equal(orch.isRecordingActive(mtg.id), true)
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-cap-1',
+				at: '00:01',
+				track: 'mic',
+				speaker: '我',
+				text: 'We agreed to deploy the new stateless substrate.',
+				startMs: 1000,
+				endMs: 3000,
+				final: true,
+			})
+
+			// Start endMeeting and verify activeCaptures stays held continuously during drain/finalize
+			const endP1 = orch.endMeeting(mtg.id)
+			const endP2 = orch.endMeeting(mtg.id)
+			await synthEnteredPromise
+			assert.equal(orch.isRecordingActive(mtg.id), true)
+			await assert.rejects(() => orch.startMeeting(mtg.id), /finalizing/)
+
+			releaseSynth()
+			const [res1, res2] = await Promise.all([endP1, endP2])
+			assert.equal(res1.status, 'completed')
+			assert.equal(res2.status, 'completed')
+			assert.equal(orch.isRecordingActive(mtg.id), false)
+			const lastStatus = [...events]
+				.reverse()
+				.find((e) => e.type === 'meeting_status' && e.meeting.id === mtg.id)
+			assert.equal(
+				lastStatus?.type === 'meeting_status' ? lastStatus.meeting.recordingActive : true,
+				false,
+			)
+
+			// Stale revision guard on regeneratePostMeetingNotes: external PUT /notes mid-flight causes 409
+			let releaseRegen!: () => void
+			let regenEntered!: () => void
+			const regenEnteredP = new Promise<void>((r) => {
+				regenEntered = r
+			})
+			const regenGate = new Promise<void>((r) => {
+				releaseRegen = r
+			})
+			const orch2 = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => new MockSttProvider(),
+				getLlmProvider: () => ({
+					id: 'gated-regen-llm',
+					modelName: 'gated-regen-llm',
+					async generateText() {
+						regenEntered()
+						await regenGate
+						return JSON.stringify({
+							overview: 'Stale Regen Result',
+							decisions: [],
+							actions: [],
+							risks: [],
+							chapters: [],
+						})
+					},
+					async generateWithTools() {
+						return { text: '', toolCalls: [] }
+					},
+				}),
+				helperWsUrl: 'ws://127.0.0.1:1',
+				mockAutoPulseMs: 0,
+			})
+			try {
+				const regenP = orch2.regeneratePostMeetingNotes(mtg.id)
+				await regenEnteredP
+				// External write commits cleanly while LLM call is in flight (lock is NOT held across await)
+				const revBefore = vault.getMeeting(mtg.id)?.notesRevision ?? 0
+				vault.putMeetingNotes(mtg.id, {
+					ifMatchRevision: revBefore,
+					overview: 'External Human Notes',
+					decisions: ['Human Decision'],
+					actions: [],
+				})
+				releaseRegen()
+				await assert.rejects(() => regenP, /Meeting state changed/)
+				assert.equal(vault.getMeeting(mtg.id)?.notes.overview, 'External Human Notes')
+			} finally {
+				await orch2.closeAll()
+			}
+		} finally {
 			await orch.closeAll()
 			vault.close()
 			rmSync(dir, { recursive: true, force: true })

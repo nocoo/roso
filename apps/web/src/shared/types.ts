@@ -358,6 +358,106 @@ export interface ExternalContextSection {
 	updatedAt: string
 }
 
+export type MeetingDocKind = 'context' | 'report' | 'asr-diff' | 'note'
+
+export const MEETING_DOC_KINDS: readonly MeetingDocKind[] = [
+	'context',
+	'report',
+	'asr-diff',
+	'note',
+]
+
+export interface MeetingDocSummary {
+	meetingId: string
+	slug: string
+	kind: MeetingDocKind
+	title: string
+	source: string
+	revision: number
+	sortOrder: number
+	byteLength: number
+	sourceTranscriptRevision?: number
+	createdAt: string
+	updatedAt: string
+}
+
+export interface MeetingDocRecord extends MeetingDocSummary {
+	content: string
+}
+
+export interface MeetingDocTombstone {
+	slug: string
+	lastRevision: number
+	deletedAt: string
+}
+
+export interface MeetingRevisions {
+	metaRevision: number
+	transcriptRevision: number
+	notesRevision: number
+	workspaceRevision: number
+	docGeneration?: number
+}
+
+export type ComputeTranscribeEngine = 'mai' | 'kiwy' | 'gemini'
+
+export const COMPUTE_TRANSCRIBE_ENGINES: readonly ComputeTranscribeEngine[] = [
+	'mai',
+	'kiwy',
+	'gemini',
+]
+
+export interface AudioTrackDescriptor {
+	track: AudioTrack
+	available: boolean
+	storage: 'local_wav' | 'local_m4a' | 'remote_blob' | 'missing'
+	codec: string
+	sampleRate?: number
+	channels?: number
+	durationMs: number
+	dataBytes: number
+	audioEtag?: string
+	transcribable: boolean
+	unavailableReason?: string
+}
+
+export interface MeetingAudioInfo {
+	meetingId: string
+	recordingActive: boolean
+	configuredEngines: ComputeTranscribeEngine[]
+	tracks: AudioTrackDescriptor[]
+}
+
+export interface ComputeTranscribePhrase {
+	speaker: number
+	locale: string
+	startMs: number
+	endMs: number
+	durationMs: number
+	text: string
+	timed: boolean
+}
+
+export interface ComputeTranscribeResult {
+	meetingId: string
+	track: AudioTrack
+	engine: ComputeTranscribeEngine
+	audioEtag: string
+	fromMs: number
+	toMs: number
+	durationMs: number
+	chunkCount: number
+	phrases: ComputeTranscribePhrase[]
+}
+
+export interface MeetingResourceHashes {
+	metaScalarHash: string
+	metaKeyHashes: Record<string, string>
+	transcriptHash: string
+	notesHash: string
+	docHashes: Record<string, string>
+}
+
 export interface MeetingLifecycleFlags {
 	starting: boolean
 	finalizing: boolean
@@ -406,6 +506,13 @@ export interface MeetingSummary {
 	attendees?: MeetingAttendee[]
 	metadata?: Record<string, unknown>
 	lifecycle?: MeetingLifecycleFlags
+	recordingActive?: boolean
+	turnCount?: number
+	metaRevision?: number
+	transcriptRevision?: number
+	notesRevision?: number
+	workspaceRevision?: number
+	docSlugs?: string[]
 	syncStatus?: MeetingSyncStatus
 	syncVersion?: number
 	syncedAt?: string
@@ -418,6 +525,7 @@ export interface MeetingDetail extends MeetingSummary {
 	workspace: WorkspaceDocument
 	annotations: UserAnnotation[]
 	notes: PostMeetingNotes
+	docs?: MeetingDocRecord[]
 	pluginRuns: PluginRunRecord[]
 	hasAudio: { mic: boolean; remote: boolean }
 	rosoProgress?: RosoProgressState
@@ -897,6 +1005,12 @@ export type LiveWsEvent =
 			type: 'notes_updated'
 			meetingId: string
 			notes: PostMeetingNotes
+			notesRevision?: number
+	  }
+	| {
+			type: 'documents_updated'
+			meetingId: string
+			docs: MeetingDocSummary[]
 	  }
 	| {
 			type: 'idle_warning'

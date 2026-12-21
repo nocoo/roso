@@ -1407,4 +1407,193 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			cloud.close()
 		}
 	})
+
+	it('protects active recordings from remote delete/upsert and resolves Sync v2 3-way hash merges without losing shortened transcripts or divergent edits', async () => {
+		const root = makeTempDir('roso-sync-v2-')
+		const cloud = createInMemoryCloudServer()
+		const settingsA = new AppSettingsStore(join(root, 'appA.sqlite'))
+		const settingsB = new AppSettingsStore(join(root, 'appB.sqlite'))
+		const vaultA = new WorkspaceVault(join(root, 'vaultA'))
+		const vaultB = new WorkspaceVault(join(root, 'vaultB'))
+		const activeIdsA = new Set<string>()
+		const eventsA: LiveWsEvent[] = []
+
+		for (const [s, devId, devName] of [
+			[settingsA, 'dev-a', 'Mac-A'],
+			[settingsB, 'dev-b', 'Mac-B'],
+		] as const) {
+			s.update({
+				cloudSync: {
+					endpoint: 'https://roso-sync.worker.hexly.ai',
+					deviceId: devId,
+					deviceName: devName,
+					audioPolicy: 'off',
+				},
+			})
+		}
+
+		const engineA = new CloudSyncEngine({
+			settings: settingsA,
+			getVault: () => vaultA,
+			broadcast: (ev) => eventsA.push(ev),
+			isRecordingActive: (id) => activeIdsA.has(id),
+			fetchImpl: cloud.fetchImpl,
+			autoStart: false,
+		})
+		const engineB = new CloudSyncEngine({
+			settings: settingsB,
+			getVault: () => vaultB,
+			broadcast: () => {},
+			fetchImpl: cloud.fetchImpl,
+			autoStart: false,
+		})
+
+		try {
+			await loginMachine(engineA, cloud)
+			await loginMachine(engineB, cloud)
+			// 1. Seed a shared meeting on Mac A & sync to Mac B so both hold Sync v2 baseHashes
+			const mtg = vaultA.createMeeting({
+				title: '3-Way Merge Session',
+				status: 'completed',
+				metadata: { keepKey: 'base', dropKey: 'to-delete' },
+			})
+			vaultA.putMeetingTranscript(mtg.id, {
+				ifMatchRevision: 0,
+				completeSnapshot: true,
+				turns: [
+					{
+						id: 't1',
+						at: '00:01',
+						track: 'mic',
+						speaker: 'Me',
+						text: 'Part 1',
+						startMs: 1000,
+						endMs: 2000,
+						final: true,
+					},
+					{
+						id: 't2',
+						at: '00:03',
+						track: 'mic',
+						speaker: 'Me',
+						text: 'Part 2',
+						startMs: 3000,
+						endMs: 4000,
+						final: true,
+					},
+					{
+						id: 't3',
+						at: '00:05',
+						track: 'mic',
+						speaker: 'Me',
+						text: 'Part 3',
+						startMs: 5000,
+						endMs: 6000,
+						final: true,
+					},
+				],
+			})
+			vaultA.putMeetingDoc(mtg.id, {
+				slug: 'prep',
+				kind: 'context',
+				title: 'Prep',
+				content: 'Base prep doc',
+			})
+			await engineA.syncNow()
+			await engineB.syncNow()
+			assert.equal(vaultB.getMeeting(mtg.id)?.turns.length, 3)
+
+			// 2. Mac B shortens transcript (3 turns -> 1 fused turn) & deletes metadata.dropKey;
+			//    Mac A edits only metadata.localOnly (transcript unchanged from base!)
+			const revB = vaultB.getMeeting(mtg.id)?.transcriptRevision ?? 0
+			vaultB.putMeetingTranscript(mtg.id, {
+				ifMatchRevision: revB,
+				completeSnapshot: true,
+				turns: [
+					{
+						id: 't-fused',
+						at: '00:01',
+						track: 'mic',
+						speaker: 'Me',
+						text: 'Fused single turn',
+						startMs: 1000,
+						endMs: 6000,
+						final: true,
+					},
+				],
+			})
+			vaultB.updateMeetingOpenMeta(mtg.id, {
+				metadata: { dropKey: null as unknown as string },
+			})
+			vaultA.updateMeetingOpenMeta(mtg.id, {
+				metadata: { localOnly: 'preserved' },
+			})
+			await engineB.syncNow()
+			await engineA.syncNow()
+
+			const mergedA = vaultA.getMeeting(mtg.id)
+			assert.equal(mergedA?.turns.length, 1)
+			assert.equal(mergedA?.turns[0]?.id, 't-fused')
+			assert.equal(mergedA?.metadata?.dropKey, undefined)
+			assert.equal(mergedA?.metadata?.localOnly, 'preserved')
+			assert.equal(mergedA?.metadata?.keepKey, 'base')
+			assert.ok(eventsA.some((e) => e.type === 'transcript_updated' && e.meetingId === mtg.id))
+			assert.ok(eventsA.some((e) => e.type === 'documents_updated' && e.meetingId === mtg.id))
+
+			// 3. Divergent transcript edits on BOTH Mac A and Mac B preserve losing snapshot in sync-conflict doc
+			await engineB.syncNow()
+			vaultA.patchMeetingTranscript(mtg.id, {
+				ops: [{ op: 'update_turn', turnId: 't-fused', patch: { text: 'Mac A divergent edit' } }],
+			})
+			vaultB.patchMeetingTranscript(mtg.id, {
+				ops: [{ op: 'update_turn', turnId: 't-fused', patch: { text: 'Mac B divergent edit' } }],
+			})
+			await engineB.syncNow()
+			await engineA.syncNow()
+			const afterDivA = vaultA.getMeeting(mtg.id)
+			assert.ok(afterDivA?.docs?.some((d) => d.slug.startsWith('sync-conflict-')))
+
+			// 4. Remote delete while Mac A has active capture preserves local meeting & WAV and re-uploads after capture ends
+			const liveMtg = vaultA.createMeeting({
+				title: 'Active Capture Protection',
+				status: 'completed',
+			})
+			await engineA.syncNow()
+			await engineB.syncNow()
+			assert.ok(vaultB.getMeeting(liveMtg.id))
+
+			activeIdsA.add(liveMtg.id)
+			vaultB.deleteMeeting(liveMtg.id)
+			await engineB.syncNow()
+			await engineA.syncNow()
+			// Mac A MUST NOT delete liveMtg while recording is active!
+			assert.ok(vaultA.getMeeting(liveMtg.id))
+			assert.equal(vaultA.getSyncEntity('meeting', liveMtg.id)?.dirty, true)
+
+			// 5. Remote upsert while Mac A has active capture defers pull without overwriting until capture releases
+			const deferMtg = vaultA.createMeeting({ title: 'Defer Upsert Test', status: 'completed' })
+			await engineA.syncNow()
+			await engineB.syncNow()
+			vaultB.updateMeetingMeta(deferMtg.id, { title: 'Remote Updated During Recording' })
+			await engineB.syncNow()
+
+			activeIdsA.add(deferMtg.id)
+			await engineA.syncNow()
+			// Title must remain local while recordingActive is true
+			assert.equal(vaultA.getMeetingSummary(deferMtg.id)?.title, 'Defer Upsert Test')
+
+			activeIdsA.delete(deferMtg.id)
+			activeIdsA.delete(liveMtg.id)
+			await engineA.syncNow()
+			assert.equal(vaultA.getMeetingSummary(deferMtg.id)?.title, 'Remote Updated During Recording')
+		} finally {
+			engineA.close()
+			engineB.close()
+			vaultA.close()
+			vaultB.close()
+			settingsA.close()
+			settingsB.close()
+			cloud.close()
+		}
+	})
 })

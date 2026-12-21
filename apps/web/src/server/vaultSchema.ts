@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { pickNextSeriesColor } from '../shared/contextSections.ts'
+import { parseExternalContextSections, pickNextSeriesColor } from '../shared/contextSections.ts'
 import {
 	type MeetingAttendee,
+	type MeetingDocRecord,
 	type PluginRunRecord,
 	type PostMeetingNotes,
 	SERIES_COLORS,
@@ -10,8 +13,13 @@ import {
 	type UserAnnotation,
 	type WorkspaceDocument,
 } from '../shared/types.ts'
+import {
+	DOC_SLUG_PATTERN,
+	reconcileHistoricalActions,
+	serializeMeetingDocToMarkdown,
+} from './substrate/validators.ts'
 
-export const VAULT_SCHEMA_VERSION = 10
+export const VAULT_SCHEMA_VERSION = 11
 
 export function extractWorkspaceTextLines(ws: Partial<WorkspaceDocument> | undefined): string[] {
 	if (!ws) return []
@@ -117,6 +125,9 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 			external_key TEXT,
 			attendees_json TEXT NOT NULL DEFAULT '[]',
 			metadata_json TEXT NOT NULL DEFAULT '{}',
+			meta_revision INTEGER NOT NULL DEFAULT 1,
+			transcript_revision INTEGER NOT NULL DEFAULT 0,
+			doc_generation INTEGER NOT NULL DEFAULT 0,
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		);
@@ -135,13 +146,15 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 			WHERE external_key IS NOT NULL;
 		CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
 			ON meetings (scheduled_start_at ASC)
-			WHERE status = 'pre' AND scheduled_start_at IS NOT NULL;
+			WHERE scheduled_start_at IS NOT NULL;
 
 		CREATE TABLE IF NOT EXISTS meeting_documents (
 			meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
 			workspace_json TEXT NOT NULL,
 			notes_json TEXT NOT NULL,
 			roso_progress_json TEXT NOT NULL DEFAULT '{}',
+			notes_revision INTEGER NOT NULL DEFAULT 0,
+			workspace_revision INTEGER NOT NULL DEFAULT 1,
 			updated_at TEXT NOT NULL
 		);
 
@@ -226,6 +239,36 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 	createVaultUsageTables(db)
 	createVaultAiTables(db)
 	createVaultPeopleTable(db)
+	createVaultMeetingDocsTables(db)
+}
+
+export function createVaultMeetingDocsTables(db: DatabaseSync): void {
+	db.exec(`
+		CREATE TABLE IF NOT EXISTS meeting_docs (
+			meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+			slug TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			title TEXT NOT NULL DEFAULT '',
+			content TEXT NOT NULL DEFAULT '',
+			source TEXT NOT NULL DEFAULT '',
+			revision INTEGER NOT NULL DEFAULT 1,
+			sort_order INTEGER NOT NULL DEFAULT 0,
+			source_transcript_revision INTEGER,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (meeting_id, slug)
+		);
+		CREATE INDEX IF NOT EXISTS idx_meeting_docs_meeting_kind
+			ON meeting_docs (meeting_id, kind, sort_order ASC, updated_at DESC);
+
+		CREATE TABLE IF NOT EXISTS meeting_doc_tombstones (
+			meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+			slug TEXT NOT NULL,
+			last_revision INTEGER NOT NULL,
+			deleted_at TEXT NOT NULL,
+			PRIMARY KEY (meeting_id, slug)
+		);
+	`)
 }
 
 export function createVaultPeopleTable(db: DatabaseSync): void {
@@ -344,6 +387,7 @@ export function createVaultSyncTables(db: DatabaseSync): void {
 			dirty INTEGER NOT NULL DEFAULT 1,
 			deleted_at TEXT,
 			content_sha256 TEXT NOT NULL DEFAULT '',
+			base_hashes_json TEXT NOT NULL DEFAULT '',
 			updated_at TEXT NOT NULL,
 			PRIMARY KEY (entity_type, entity_id)
 		);
@@ -409,7 +453,7 @@ export function ensureV8OpenPlatformColumnsAndIndexes(db: DatabaseSync): void {
 		db.exec(`
 			CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
 				ON meetings (scheduled_start_at ASC)
-				WHERE status = 'pre' AND scheduled_start_at IS NOT NULL;
+				WHERE scheduled_start_at IS NOT NULL;
 		`)
 	}
 }
@@ -666,12 +710,359 @@ function migrateToV10PeopleDirectory(db: DatabaseSync, setVersion: boolean): voi
 	try {
 		ensureV10PeopleDirectory(db)
 		if (setVersion) {
+			db.exec('PRAGMA user_version = 10')
+		}
+		db.exec('COMMIT')
+	} catch (err) {
+		db.exec('ROLLBACK')
+		throw err
+	}
+}
+
+function isNotesPopulated(notes: Partial<PostMeetingNotes> | undefined): boolean {
+	if (!notes) return false
+	return (
+		Boolean(notes.overview?.trim()) ||
+		(Array.isArray(notes.decisions) && notes.decisions.length > 0) ||
+		(Array.isArray(notes.actions) && notes.actions.length > 0) ||
+		(Array.isArray(notes.risks) && notes.risks.length > 0) ||
+		(Array.isArray(notes.chapters) && notes.chapters.length > 0)
+	)
+}
+
+interface PendingLegacyDocImport {
+	meetingId: string
+	dirName: string
+	contextPath: string
+	backupPath: string
+	docs: MeetingDocRecord[]
+}
+
+export function ensureV11StatelessSubstrateColumns(db: DatabaseSync): void {
+	createVaultMeetingDocsTables(db)
+
+	const meetingCols = new Set(
+		(db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>).map((c) => c.name),
+	)
+	if (meetingCols.size > 0) {
+		if (!meetingCols.has('meta_revision')) {
+			db.exec('ALTER TABLE meetings ADD COLUMN meta_revision INTEGER NOT NULL DEFAULT 1')
+		}
+		if (!meetingCols.has('transcript_revision')) {
+			db.exec('ALTER TABLE meetings ADD COLUMN transcript_revision INTEGER NOT NULL DEFAULT 0')
+		}
+		if (!meetingCols.has('doc_generation')) {
+			db.exec('ALTER TABLE meetings ADD COLUMN doc_generation INTEGER NOT NULL DEFAULT 0')
+		}
+		if (meetingCols.has('scheduled_start_at')) {
+			db.exec(`
+				DROP INDEX IF EXISTS idx_meetings_scheduled;
+				CREATE INDEX IF NOT EXISTS idx_meetings_scheduled
+					ON meetings (scheduled_start_at ASC)
+					WHERE scheduled_start_at IS NOT NULL;
+			`)
+		}
+	}
+
+	const docCols = new Set(
+		(db.prepare('PRAGMA table_info(meeting_documents)').all() as Array<{ name: string }>).map(
+			(c) => c.name,
+		),
+	)
+	if (docCols.size > 0) {
+		if (!docCols.has('notes_revision')) {
+			db.exec('ALTER TABLE meeting_documents ADD COLUMN notes_revision INTEGER NOT NULL DEFAULT 0')
+		}
+		if (!docCols.has('workspace_revision')) {
+			db.exec(
+				'ALTER TABLE meeting_documents ADD COLUMN workspace_revision INTEGER NOT NULL DEFAULT 1',
+			)
+		}
+	}
+
+	const syncCols = new Set(
+		(db.prepare('PRAGMA table_info(sync_entities)').all() as Array<{ name: string }>).map(
+			(c) => c.name,
+		),
+	)
+	if (syncCols.size > 0 && !syncCols.has('base_hashes_json')) {
+		db.exec("ALTER TABLE sync_entities ADD COLUMN base_hashes_json TEXT NOT NULL DEFAULT ''")
+	}
+}
+
+function preflightLegacyContextImports(
+	db: DatabaseSync,
+	vaultRootDir: string,
+): PendingLegacyDocImport[] {
+	const meetingCols = new Set(
+		(db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>).map((c) => c.name),
+	)
+	if (!meetingCols.has('dir_name')) return []
+
+	const meetings = db
+		.prepare('SELECT id, dir_name, created_at, updated_at FROM meetings')
+		.all() as Array<{ id: string; dir_name: string; created_at: string; updated_at: string }>
+
+	const pending: PendingLegacyDocImport[] = []
+	for (const mtg of meetings) {
+		const meetingDir = join(vaultRootDir, 'meetings', mtg.dir_name)
+		const contextPath = join(meetingDir, 'context.md')
+		let raw: string
+		try {
+			raw = readFileSync(contextPath, 'utf8')
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue
+			throw new Error(
+				`v11 migration aborted: failed reading ${contextPath}: ${err instanceof Error ? err.message : String(err)}`,
+				{ cause: err },
+			)
+		}
+
+		// Parse unconditionally and branch explicitly on empty / ok / corrupted
+		const parsed = parseExternalContextSections(raw)
+		if (parsed.status === 'empty') continue
+
+		const backupPath = join(meetingDir, 'context.v10.bak')
+		writeFileSync(backupPath, raw, 'utf8')
+		const verifiedBackup = readFileSync(backupPath, 'utf8')
+		if (verifiedBackup !== raw) {
+			throw new Error(`v11 migration aborted: backup verification mismatch for ${backupPath}`)
+		}
+
+		const fallbackTs = mtg.updated_at || mtg.created_at || new Date().toISOString()
+		const docs: MeetingDocRecord[] = []
+		if (parsed.status === 'ok') {
+			const seen = new Set<string>()
+			for (let idx = 0; idx < parsed.sections.length; idx++) {
+				const sec = parsed.sections[idx]
+				if (!sec) continue
+				const rawSlug = sec.id.trim().toLowerCase()
+				const slug =
+					DOC_SLUG_PATTERN.test(rawSlug) && !seen.has(rawSlug)
+						? rawSlug
+						: `legacy-context-${idx + 1}`
+				seen.add(slug)
+				const content = sec.content.replace(/\r\n/g, '\n')
+				const updatedAt = sec.updatedAt?.trim() || fallbackTs
+				docs.push({
+					meetingId: mtg.id,
+					slug,
+					kind: 'context',
+					title: sec.title?.trim() || slug,
+					content,
+					source: 'legacy-context',
+					revision: 1,
+					sortOrder: idx + 1,
+					byteLength: Buffer.byteLength(content, 'utf8'),
+					createdAt: updatedAt,
+					updatedAt,
+				})
+			}
+		} else {
+			const losslessContent = (parsed.rawTail || raw).replace(/\r\n/g, '\n')
+			docs.push({
+				meetingId: mtg.id,
+				slug: 'legacy-context-raw',
+				kind: 'context',
+				title: 'Imported Legacy Context',
+				content: losslessContent,
+				source: 'legacy-context-corrupted',
+				revision: 1,
+				sortOrder: 1,
+				byteLength: Buffer.byteLength(losslessContent, 'utf8'),
+				createdAt: fallbackTs,
+				updatedAt: fallbackTs,
+			})
+		}
+
+		if (docs.length > 0) {
+			pending.push({
+				meetingId: mtg.id,
+				dirName: mtg.dir_name,
+				contextPath,
+				backupPath,
+				docs,
+			})
+		}
+	}
+	return pending
+}
+
+function migrateToV11StatelessSubstrate(
+	db: DatabaseSync,
+	setVersion: boolean,
+	vaultRootDir?: string,
+): void {
+	const pendingImports = vaultRootDir ? preflightLegacyContextImports(db, vaultRootDir) : []
+	const affectedMeetingIds = new Set<string>()
+
+	db.exec('BEGIN IMMEDIATE')
+	try {
+		ensureV11StatelessSubstrateColumns(db)
+
+		const meetingColsAfter = new Set(
+			(db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>).map(
+				(c) => c.name,
+			),
+		)
+		const hasTurnsTable = Boolean(
+			db
+				.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transcript_turns'")
+				.get(),
+		)
+		if (meetingColsAfter.has('turn_count') && hasTurnsTable) {
+			// Reconcile meetings.turn_count and backfill transcript_revision from actual transcript_turns
+			db.exec(`
+				UPDATE meetings
+				SET
+					turn_count = (SELECT COUNT(*) FROM transcript_turns t WHERE t.meeting_id = meetings.id),
+					transcript_revision = CASE
+						WHEN transcript_revision > 0 THEN transcript_revision
+						WHEN EXISTS (SELECT 1 FROM transcript_turns t WHERE t.meeting_id = meetings.id) THEN 1
+						ELSE 0
+					END
+			`)
+		}
+
+		// Backfill notes_revision & reconcile historical divergent actions across notes_json and workspace_json
+		const hasMeetingDocsTable = Boolean(
+			db
+				.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meeting_documents'")
+				.get(),
+		)
+		const docRows = hasMeetingDocsTable
+			? (db
+					.prepare(
+						'SELECT meeting_id, workspace_json, notes_json, notes_revision, workspace_revision FROM meeting_documents',
+					)
+					.all() as Array<{
+					meeting_id: string
+					workspace_json: string
+					notes_json: string
+					notes_revision: number
+					workspace_revision: number
+				}>)
+			: []
+		const updateDocRow = hasMeetingDocsTable
+			? db.prepare(
+					`UPDATE meeting_documents
+					 SET workspace_json = ?, notes_json = ?, notes_revision = ?, workspace_revision = ?
+					 WHERE meeting_id = ?`,
+				)
+			: null
+		for (const row of docRows) {
+			const ws = safeParseJson<WorkspaceDocument | undefined>(row.workspace_json, undefined)
+			const notes = safeParseJson<PostMeetingNotes | undefined>(row.notes_json, undefined)
+			const populated = isNotesPopulated(notes)
+			const nextNotesRev = row.notes_revision > 0 ? row.notes_revision : populated ? 1 : 0
+			const nextWsRev = Math.max(1, row.workspace_revision, ws?.revision ?? 1)
+
+			let nextWsJson = row.workspace_json
+			let nextNotesJson = row.notes_json
+			if (ws && notes) {
+				const wsActions = Array.isArray(ws.executiveSummary?.actions)
+					? ws.executiveSummary.actions
+					: []
+				const noteActions = Array.isArray(notes.actions) ? notes.actions : []
+				const reconciled = reconcileHistoricalActions(noteActions, wsActions, populated)
+				const wsStr = JSON.stringify(wsActions)
+				const notesStr = JSON.stringify(noteActions)
+				const recStr = JSON.stringify(reconciled)
+				if (wsStr !== recStr || (populated && notesStr !== recStr)) {
+					const updatedWs: WorkspaceDocument = {
+						...ws,
+						executiveSummary: {
+							...(ws.executiveSummary ?? { overview: '', decisions: [], actions: [] }),
+							actions: reconciled,
+						},
+					}
+					nextWsJson = JSON.stringify(updatedWs)
+					if (populated) {
+						nextNotesJson = JSON.stringify({ ...notes, actions: reconciled })
+					}
+					affectedMeetingIds.add(row.meeting_id)
+				}
+			}
+
+			if (
+				updateDocRow &&
+				(nextWsJson !== row.workspace_json ||
+					nextNotesJson !== row.notes_json ||
+					nextNotesRev !== row.notes_revision ||
+					nextWsRev !== row.workspace_revision)
+			) {
+				updateDocRow.run(nextWsJson, nextNotesJson, nextNotesRev, nextWsRev, row.meeting_id)
+			}
+		}
+
+		// Insert preflighted legacy external context sections losslessly into meeting_docs
+		const insertDoc = db.prepare(
+			`INSERT OR IGNORE INTO meeting_docs (
+				meeting_id, slug, kind, title, content, source, revision, sort_order,
+				source_transcript_revision, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+		)
+		for (const item of pendingImports) {
+			for (const doc of item.docs) {
+				insertDoc.run(
+					doc.meetingId,
+					doc.slug,
+					doc.kind,
+					doc.title,
+					doc.content,
+					doc.source,
+					doc.revision,
+					doc.sortOrder,
+					doc.createdAt,
+					doc.updatedAt,
+				)
+			}
+			affectedMeetingIds.add(item.meetingId)
+		}
+
+		for (const mid of affectedMeetingIds) {
+			rebuildMeetingFtsRow(db, mid)
+		}
+
+		if (setVersion) {
 			db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
 		}
 		db.exec('COMMIT')
 	} catch (err) {
 		db.exec('ROLLBACK')
 		throw err
+	}
+
+	// Post-commit: stage docs/<slug>.md atomically and verify before removing backups
+	for (const item of pendingImports) {
+		if (!vaultRootDir) continue
+		const docsDir = join(vaultRootDir, 'meetings', item.dirName, 'docs')
+		mkdirSync(docsDir, { recursive: true })
+		let allVerified = true
+		for (const doc of item.docs) {
+			const rowCheck = db
+				.prepare('SELECT content FROM meeting_docs WHERE meeting_id = ? AND slug = ?')
+				.get(doc.meetingId, doc.slug) as { content: string } | undefined
+			if (!rowCheck || rowCheck.content !== doc.content) {
+				allVerified = false
+				continue
+			}
+			const targetPath = join(docsDir, `${doc.slug}.md`)
+			const tmpPath = join(docsDir, `.${doc.slug}.${randomUUID().slice(0, 8)}.tmp`)
+			const serialized = serializeMeetingDocToMarkdown(doc)
+			writeFileSync(tmpPath, serialized, 'utf8')
+			renameSync(tmpPath, targetPath)
+			if (readFileSync(targetPath, 'utf8') !== serialized) {
+				allVerified = false
+			}
+		}
+		if (allVerified && existsSync(item.backupPath)) {
+			try {
+				unlinkSync(item.backupPath)
+			} catch {
+				// Leave backup if unlink fails
+			}
+		}
 	}
 }
 
@@ -953,7 +1344,7 @@ function migrateV1ToV2(db: DatabaseSync): void {
 			rebuildMeetingFtsRow(db, mid)
 		}
 
-		db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
+		db.exec('PRAGMA user_version = 10')
 		db.exec('COMMIT')
 	} catch (err) {
 		db.exec('ROLLBACK')
@@ -990,6 +1381,17 @@ export function rebuildMeetingFtsRow(
 		.prepare('SELECT quote, note FROM annotations WHERE meeting_id = ? ORDER BY seq DESC')
 		.all(meetingId) as Array<{ quote: string; note: string }>
 
+	const hasDocsTable = Boolean(
+		db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meeting_docs'").get(),
+	)
+	const docRows = hasDocsTable
+		? (db
+				.prepare(
+					'SELECT title, content FROM meeting_docs WHERE meeting_id = ? ORDER BY sort_order ASC, updated_at DESC',
+				)
+				.all(meetingId) as Array<{ title: string; content: string }>)
+		: []
+
 	const decisions = safeParseJson<string[]>(row.decisions_json, [])
 	const attendees = safeParseJson<MeetingAttendee[]>(row.attendees_json, [])
 	const workspace = safeParseJson<Partial<WorkspaceDocument> | undefined>(
@@ -1008,6 +1410,7 @@ export function rebuildMeetingFtsRow(
 		...attendees.map((a) =>
 			[a.name, a.title ?? '', a.background ?? '', a.email ?? ''].filter(Boolean).join(' '),
 		),
+		...docRows.map((d) => (d.title ? `${d.title}\n${d.content}` : d.content)),
 		...extraBodyLines,
 		...extractWorkspaceTextLines(workspace),
 		...extractNotesTextLines(notes),
@@ -1094,7 +1497,7 @@ function migrateToV7Indexes(db: DatabaseSync): void {
 			rebuildVaultAiFtsRow(db, row.id)
 		}
 
-		db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
+		db.exec('PRAGMA user_version = 10')
 		db.exec('COMMIT')
 	} catch (err) {
 		db.exec('ROLLBACK')
@@ -1102,15 +1505,21 @@ function migrateToV7Indexes(db: DatabaseSync): void {
 	}
 }
 
-export function initializeVaultDatabase(db: DatabaseSync): void {
+export function initializeVaultDatabase(db: DatabaseSync, vaultRootDir?: string): void {
 	configureSqlitePragmas(db)
 	const version = getUserVersion(db)
-	if (version >= VAULT_SCHEMA_VERSION) {
+	if (version > VAULT_SCHEMA_VERSION) {
+		throw new Error(
+			`Unsupported vault database schema version ${version} (max supported: ${VAULT_SCHEMA_VERSION}); upgrade Rosō before opening this workspace`,
+		)
+	}
+	if (version === VAULT_SCHEMA_VERSION) {
 		createVaultSchemaV2(db)
 		ensureMeetingsSourceDeviceColumns(db)
 		ensureV8OpenPlatformColumnsAndIndexes(db)
 		ensureV9SeriesAndCalendarColumns(db)
 		ensureV10PeopleDirectory(db)
+		ensureV11StatelessSubstrateColumns(db)
 		return
 	}
 	if (version >= 2 && version < VAULT_SCHEMA_VERSION) {
@@ -1120,14 +1529,16 @@ export function initializeVaultDatabase(db: DatabaseSync): void {
 		ensureMeetingsSourceDeviceColumns(db)
 		migrateToV8OpenPlatform(db, false)
 		migrateToV9SeriesAndCalendar(db, false)
-		migrateToV10PeopleDirectory(db, version >= 7)
+		migrateToV10PeopleDirectory(db, false)
 		if (version < 7) {
 			migrateToV7Indexes(db)
 		}
+		migrateToV11StatelessSubstrate(db, true, vaultRootDir)
 		return
 	}
 	if (hasLegacyMeetingsTable(db)) {
 		migrateV1ToV2(db)
+		migrateToV11StatelessSubstrate(db, true, vaultRootDir)
 		return
 	}
 	createVaultSchemaV2(db)

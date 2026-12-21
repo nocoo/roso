@@ -14,8 +14,9 @@ import { promisify } from 'node:util'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import {
 	MAX_METADATA_BYTES,
-	mergeExternalContextSections,
 	OpenPlatformPayloadTooLargeError,
+	OpenPlatformValidationError,
+	validateExternalContextSections,
 } from '../shared/contextSections.ts'
 import type {
 	CloudSyncDevice,
@@ -23,12 +24,21 @@ import type {
 	CloudSyncPhase,
 	CloudSyncStatus,
 	LiveWsEvent,
+	MeetingDocRecord,
+	MeetingDocTombstone,
+	MeetingResourceHashes,
 	RemoteCloudSyncOverview,
 	TagColor,
 	WorkspaceTag,
 } from '../shared/types.ts'
 import type { AppSettingsStore } from './appSettings.ts'
-import type { SyncedMeetingBundle, SyncedVaultAiThreadBundle, WorkspaceVault } from './vault.ts'
+import { MAX_MEETING_DOC_BYTES, MAX_MEETING_DOCS_TOTAL_BYTES } from './substrate/validators.ts'
+import {
+	computeBundleResourceHashes,
+	type SyncedMeetingBundle,
+	type SyncedVaultAiThreadBundle,
+	type WorkspaceVault,
+} from './vault.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -103,6 +113,8 @@ export interface SyncEngineOptions {
 	settings: AppSettingsStore
 	getVault: () => WorkspaceVault
 	broadcast: (event: LiveWsEvent) => void
+	isRecordingActive?: (meetingId: string) => boolean
+	withMeetingMutationBoundary?: <T>(meetingId: string, fn: () => Promise<T> | T) => Promise<T>
 	fetchImpl?: typeof fetch
 	transcodeAudio?: AudioTranscoder
 	pollIntervalMs?: number
@@ -116,6 +128,11 @@ export class CloudSyncEngine {
 	private readonly settings: AppSettingsStore
 	private readonly getVault: () => WorkspaceVault
 	private readonly broadcast: (event: LiveWsEvent) => void
+	private readonly isRecordingActive: (meetingId: string) => boolean
+	private readonly withMeetingMutationBoundary: <T>(
+		meetingId: string,
+		fn: () => Promise<T> | T,
+	) => Promise<T>
 	private readonly fetchImpl: typeof fetch
 	private readonly transcodeAudio: AudioTranscoder
 	private readonly pollIntervalMs: number
@@ -139,6 +156,9 @@ export class CloudSyncEngine {
 		this.settings = options.settings
 		this.getVault = options.getVault
 		this.broadcast = options.broadcast
+		this.isRecordingActive = options.isRecordingActive ?? (() => false)
+		this.withMeetingMutationBoundary =
+			options.withMeetingMutationBoundary ?? ((_id, fn) => Promise.resolve(fn()))
 		this.fetchImpl = options.fetchImpl ?? fetch
 		this.transcodeAudio = options.transcodeAudio ?? defaultAfconvertTranscoder
 		this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
@@ -829,14 +849,49 @@ export class CloudSyncEngine {
 		}
 	}
 
+	private extractBundleDocs(bundle: SyncedMeetingBundle): MeetingDocRecord[] {
+		if (bundle.docs !== undefined) {
+			if (!Array.isArray(bundle.docs)) {
+				throw new OpenPlatformValidationError('INVALID_BUNDLE_DOCS', 'docs must be an array')
+			}
+			if (bundle.externalContextSections !== undefined) {
+				validateExternalContextSections(bundle.externalContextSections)
+			}
+			return bundle.docs
+		}
+		const sections =
+			bundle.externalContextSections === undefined
+				? []
+				: validateExternalContextSections(bundle.externalContextSections)
+		const fallbackTs = bundle.meeting.updatedAt || new Date().toISOString()
+		return sections.map((sec, idx) => ({
+			meetingId: bundle.meeting.id,
+			slug: sec.id.trim().toLowerCase(),
+			kind: 'context' as const,
+			title: sec.title?.trim() || sec.id,
+			content: sec.content.replace(/\r\n/g, '\n'),
+			source: 'legacy-context',
+			revision: 1,
+			sortOrder: idx + 1,
+			byteLength: Buffer.byteLength(sec.content, 'utf8'),
+			createdAt: sec.updatedAt || fallbackTs,
+			updatedAt: sec.updatedAt || fallbackTs,
+		}))
+	}
+
 	private mergeMeetingConflict(
 		local: SyncedMeetingBundle,
 		remote: SyncedMeetingBundle,
+		baseHashes?: MeetingResourceHashes,
+		meetingDirPath?: string,
 	): SyncedMeetingBundle {
-		const preferRemoteWorkspace =
-			remote.workspace.revision > local.workspace.revision ||
-			(remote.workspace.revision === local.workspace.revision &&
-				remote.meeting.updatedAt >= local.meeting.updatedAt)
+		const localHashes = computeBundleResourceHashes(local)
+		const remoteHashes = computeBundleResourceHashes(remote)
+		const preferRemote =
+			remote.meeting.updatedAt !== local.meeting.updatedAt
+				? remote.meeting.updatedAt > local.meeting.updatedAt
+				: remote.workspace.revision >= local.workspace.revision
+
 		const mergedAnnsMap = new Map(remote.annotations.map((a) => [a.id, a]))
 		for (const ann of local.annotations) {
 			if (!mergedAnnsMap.has(ann.id)) {
@@ -848,40 +903,307 @@ export class CloudSyncEngine {
 		for (const b of local.blobs) {
 			mergedBlobsMap.set(`${b.kind}:${b.slot}`, b)
 		}
-		const base = preferRemoteWorkspace ? remote : local
-		const loser = preferRemoteWorkspace ? local : remote
-		let mergedMetadata: Record<string, unknown> | undefined
-		if (base.meeting.metadata || loser.meeting.metadata) {
-			const candidate = { ...(loser.meeting.metadata ?? {}), ...(base.meeting.metadata ?? {}) }
-			if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') > MAX_METADATA_BYTES) {
-				throw new OpenPlatformPayloadTooLargeError(
-					'METADATA_TOO_LARGE',
-					`Merged metadata for meeting '${base.meeting.id}' exceeds ${MAX_METADATA_BYTES} bytes`,
-				)
+
+		const conflictLosingSnapshots: Record<string, unknown> = {}
+
+		// 1. 3-way metadata key merge using per-key base hashes
+		const localMeta = local.meeting.metadata ?? {}
+		const remoteMeta = remote.meeting.metadata ?? {}
+		const allMetaKeys = new Set([
+			...Object.keys(baseHashes?.metaKeyHashes ?? {}),
+			...Object.keys(localMeta),
+			...Object.keys(remoteMeta),
+		])
+		const mergedMetaRecord: Record<string, unknown> = {}
+		for (const key of allMetaKeys) {
+			const baseHash = baseHashes?.metaKeyHashes[key]
+			const lHash = localHashes.metaKeyHashes[key]
+			const rHash = remoteHashes.metaKeyHashes[key]
+			if (baseHashes) {
+				const lChanged = lHash !== baseHash
+				const rChanged = rHash !== baseHash
+				if (!lChanged && rChanged) {
+					if (rHash !== undefined) mergedMetaRecord[key] = remoteMeta[key]
+				} else if (lChanged && !rChanged) {
+					if (lHash !== undefined) mergedMetaRecord[key] = localMeta[key]
+				} else if (lHash === rHash) {
+					if (lHash !== undefined) mergedMetaRecord[key] = localMeta[key]
+				} else {
+					const winnerVal = preferRemote ? remoteMeta[key] : localMeta[key]
+					if (winnerVal !== undefined) mergedMetaRecord[key] = winnerVal
+				}
+			} else {
+				const val = preferRemote
+					? remoteMeta[key] !== undefined
+						? remoteMeta[key]
+						: localMeta[key]
+					: localMeta[key] !== undefined
+						? localMeta[key]
+						: remoteMeta[key]
+				if (val !== undefined) mergedMetaRecord[key] = val
 			}
-			mergedMetadata = candidate
 		}
-		const mergedSections = mergeExternalContextSections(
-			base.externalContextSections === undefined ? [] : base.externalContextSections,
-			loser.externalContextSections === undefined ? [] : loser.externalContextSections,
-		)
-		const { metadata: _dropMeta, ...baseMeetingWithoutMeta } = base.meeting
+		if (
+			Object.keys(mergedMetaRecord).length > 0 &&
+			Buffer.byteLength(JSON.stringify(mergedMetaRecord), 'utf8') > MAX_METADATA_BYTES
+		) {
+			throw new OpenPlatformPayloadTooLargeError(
+				'METADATA_TOO_LARGE',
+				`Merged metadata for meeting '${local.meeting.id}' exceeds ${MAX_METADATA_BYTES} bytes`,
+			)
+		}
+
+		// 2. 3-way scalar meta merge
+		let scalarWinner: SyncedMeetingBundle
+		if (baseHashes) {
+			const lScalarChanged = localHashes.metaScalarHash !== baseHashes.metaScalarHash
+			const rScalarChanged = remoteHashes.metaScalarHash !== baseHashes.metaScalarHash
+			if (!lScalarChanged && rScalarChanged) {
+				scalarWinner = remote
+			} else if (lScalarChanged && !rScalarChanged) {
+				scalarWinner = local
+			} else {
+				scalarWinner = preferRemote ? remote : local
+			}
+		} else {
+			scalarWinner = preferRemote ? remote : local
+		}
+
+		// 3. 3-way transcript merge (supports shortened fused transcripts cleanly!)
+		let mergedTurns: SyncedMeetingBundle['turns']
+		if (localHashes.transcriptHash === remoteHashes.transcriptHash) {
+			mergedTurns = local.turns
+		} else if (baseHashes) {
+			const lTurnsChanged = localHashes.transcriptHash !== baseHashes.transcriptHash
+			const rTurnsChanged = remoteHashes.transcriptHash !== baseHashes.transcriptHash
+			if (!lTurnsChanged && rTurnsChanged) {
+				mergedTurns = remote.turns
+			} else if (lTurnsChanged && !rTurnsChanged) {
+				mergedTurns = local.turns
+			} else {
+				mergedTurns = preferRemote ? remote.turns : local.turns
+				conflictLosingSnapshots.transcript = preferRemote ? local.turns : remote.turns
+			}
+		} else {
+			mergedTurns = preferRemote ? remote.turns : local.turns
+			conflictLosingSnapshots.transcript = preferRemote ? local.turns : remote.turns
+		}
+
+		// 4. 3-way notes & workspace merge
+		let notesWinner: SyncedMeetingBundle
+		if (localHashes.notesHash === remoteHashes.notesHash) {
+			notesWinner = preferRemote ? remote : local
+		} else if (baseHashes) {
+			const lNotesChanged = localHashes.notesHash !== baseHashes.notesHash
+			const rNotesChanged = remoteHashes.notesHash !== baseHashes.notesHash
+			if (!lNotesChanged && rNotesChanged) {
+				notesWinner = remote
+			} else if (lNotesChanged && !rNotesChanged) {
+				notesWinner = local
+			} else {
+				notesWinner = preferRemote ? remote : local
+				conflictLosingSnapshots.notes = preferRemote ? local.notes : remote.notes
+			}
+		} else {
+			notesWinner = preferRemote ? remote : local
+			conflictLosingSnapshots.notes = preferRemote ? local.notes : remote.notes
+		}
+
+		// 5. 3-way docs & docTombstones merge per slug
+		const localDocs = this.extractBundleDocs(local)
+		const remoteDocs = this.extractBundleDocs(remote)
+		const remoteV1Fallback = remote.schemaVersion === 1 && !Array.isArray(remote.docs)
+		const localDocMap = new Map(localDocs.map((d) => [d.slug, d]))
+		const remoteDocMap = new Map(remoteDocs.map((d) => [d.slug, d]))
+		const localTombMap = new Map((local.docTombstones ?? []).map((t) => [t.slug, t]))
+		const remoteTombMap = new Map((remote.docTombstones ?? []).map((t) => [t.slug, t]))
+		const allDocSlugs = new Set([
+			...localDocMap.keys(),
+			...remoteDocMap.keys(),
+			...localTombMap.keys(),
+			...remoteTombMap.keys(),
+			...Object.keys(baseHashes?.docHashes ?? {}),
+		])
+
+		const mergedDocs: MeetingDocRecord[] = []
+		const mergedTombstones: MeetingDocTombstone[] = []
+		const losingDocs: MeetingDocRecord[] = []
+
+		for (const slug of allDocSlugs) {
+			const lDoc = localDocMap.get(slug)
+			const rDoc = remoteDocMap.get(slug)
+			const lTomb = localTombMap.get(slug)
+			const rTomb = remoteTombMap.get(slug)
+			const bHash = baseHashes?.docHashes[slug]
+			const lHash = localHashes.docHashes[slug]
+			const rHash = remoteHashes.docHashes[slug]
+
+			// Legacy v1 remote bundle only knows about 'context' docs; preserve local non-context docs
+			if (remoteV1Fallback && lDoc && lDoc.kind !== 'context' && !rDoc) {
+				mergedDocs.push(lDoc)
+				continue
+			}
+
+			if (lDoc && rDoc) {
+				if (lHash === rHash) {
+					mergedDocs.push(lDoc.revision >= rDoc.revision ? lDoc : rDoc)
+				} else if (baseHashes && lHash === bHash) {
+					mergedDocs.push(rDoc)
+				} else if (baseHashes && rHash === bHash) {
+					mergedDocs.push(lDoc)
+				} else {
+					const remoteWinsDoc =
+						rDoc.updatedAt !== lDoc.updatedAt ? rDoc.updatedAt > lDoc.updatedAt : preferRemote
+					mergedDocs.push(remoteWinsDoc ? rDoc : lDoc)
+					losingDocs.push(remoteWinsDoc ? lDoc : rDoc)
+				}
+			} else if (lDoc && !rDoc) {
+				if (baseHashes && bHash !== undefined) {
+					// Remote deleted slug
+					if (lHash === bHash) {
+						mergedTombstones.push(
+							rTomb ?? {
+								slug,
+								lastRevision: lDoc.revision,
+								deletedAt: remote.meeting.updatedAt,
+							},
+						)
+					} else {
+						// Local modified while remote deleted: keep local doc to avoid silent edit loss
+						mergedDocs.push(lDoc)
+					}
+				} else if (rTomb && rTomb.deletedAt > lDoc.updatedAt) {
+					mergedTombstones.push(rTomb)
+				} else {
+					mergedDocs.push(lDoc)
+				}
+			} else if (!lDoc && rDoc) {
+				if (baseHashes && bHash !== undefined) {
+					// Local deleted slug
+					if (rHash === bHash) {
+						mergedTombstones.push(
+							lTomb ?? {
+								slug,
+								lastRevision: rDoc.revision,
+								deletedAt: local.meeting.updatedAt,
+							},
+						)
+					} else {
+						// Remote modified while local deleted: keep remote doc
+						mergedDocs.push(rDoc)
+					}
+				} else if (lTomb && lTomb.deletedAt > rDoc.updatedAt) {
+					mergedTombstones.push(lTomb)
+				} else {
+					mergedDocs.push(rDoc)
+				}
+			} else if (lTomb || rTomb) {
+				const maxRev = Math.max(lTomb?.lastRevision ?? 0, rTomb?.lastRevision ?? 0)
+				const latestDel =
+					(lTomb?.deletedAt ?? '') >= (rTomb?.deletedAt ?? '')
+						? (lTomb?.deletedAt ?? new Date().toISOString())
+						: (rTomb?.deletedAt ?? new Date().toISOString())
+				mergedTombstones.push({ slug, lastRevision: Math.max(1, maxRev), deletedAt: latestDel })
+			}
+		}
+
+		if (losingDocs.length > 0) {
+			conflictLosingSnapshots.docs = losingDocs
+		}
+
+		// Preserve losing edits losslessly without exceeding meeting_docs quotas
+		if (Object.keys(conflictLosingSnapshots).length > 0) {
+			const nowIso = new Date().toISOString()
+			const conflictSlug = `sync-conflict-${Date.now().toString(36)}`
+			const rawJson = JSON.stringify(
+				{
+					capturedAt: nowIso,
+					meetingId: local.meeting.id,
+					winnerSide: preferRemote ? 'remote' : 'local',
+					losing: conflictLosingSnapshots,
+				},
+				null,
+				2,
+			)
+			const inlineContent = `# Sync Conflict Backup (${nowIso})\n\n\`\`\`json\n${rawJson}\n\`\`\`\n`
+			const inlineBytes = Buffer.byteLength(inlineContent, 'utf8')
+			const currentDocsBytes = mergedDocs.reduce((sum, d) => sum + d.byteLength, 0)
+
+			if (
+				inlineBytes <= MAX_MEETING_DOC_BYTES &&
+				currentDocsBytes + inlineBytes <= MAX_MEETING_DOCS_TOTAL_BYTES
+			) {
+				mergedDocs.push({
+					meetingId: local.meeting.id,
+					slug: conflictSlug,
+					kind: 'note',
+					title: `Sync Conflict Backup (${nowIso.slice(0, 19)}Z)`,
+					content: inlineContent,
+					source: 'sync-conflict',
+					revision: 1,
+					sortOrder: mergedDocs.length + 1,
+					byteLength: inlineBytes,
+					createdAt: nowIso,
+					updatedAt: nowIso,
+				})
+			} else {
+				const overflowFileName = `${conflictSlug}.full.json`
+				if (meetingDirPath) {
+					const docsDir = join(meetingDirPath, 'docs')
+					mkdirSync(docsDir, { recursive: true })
+					writeFileSync(join(docsDir, overflowFileName), `${rawJson}\n`, 'utf8')
+				}
+				const pointerContent = [
+					`# Sync Conflict Backup (${nowIso})`,
+					'',
+					`Losing snapshot exceeded inline quota (${inlineBytes} UTF-8 bytes) and was written losslessly to \`docs/${overflowFileName}\`.`,
+					`Conflicting sections: ${Object.keys(conflictLosingSnapshots).join(', ')}.`,
+				].join('\n')
+				const pointerBytes = Buffer.byteLength(pointerContent, 'utf8')
+				if (currentDocsBytes + pointerBytes <= MAX_MEETING_DOCS_TOTAL_BYTES) {
+					mergedDocs.push({
+						meetingId: local.meeting.id,
+						slug: conflictSlug,
+						kind: 'note',
+						title: `Sync Conflict Pointer (${nowIso.slice(0, 19)}Z)`,
+						content: pointerContent,
+						source: 'sync-conflict',
+						revision: 1,
+						sortOrder: mergedDocs.length + 1,
+						byteLength: pointerBytes,
+						createdAt: nowIso,
+						updatedAt: nowIso,
+					})
+				}
+			}
+		}
+
+		const { metadata: _dropMeta, ...scalarMeetingWithoutMeta } = scalarWinner.meeting
+		const mergedWorkspace = {
+			...notesWinner.workspace,
+			executiveSummary: {
+				overview: notesWinner.notes.overview || notesWinner.workspace.executiveSummary.overview,
+				decisions: notesWinner.notes.decisions,
+				actions: notesWinner.notes.actions,
+			},
+		}
+
 		return {
-			schemaVersion: 1,
+			schemaVersion: 2,
 			meeting: {
-				...baseMeetingWithoutMeta,
-				...(mergedMetadata && Object.keys(mergedMetadata).length > 0
-					? { metadata: mergedMetadata }
-					: {}),
+				...scalarMeetingWithoutMeta,
+				...(Object.keys(mergedMetaRecord).length > 0 ? { metadata: mergedMetaRecord } : {}),
+				overview: notesWinner.notes.overview,
+				decisions: notesWinner.notes.decisions,
 				sourceDeviceId: remote.meeting.sourceDeviceId || local.meeting.sourceDeviceId,
 				sourceDeviceName: remote.meeting.sourceDeviceName || local.meeting.sourceDeviceName,
 				tagIds: mergedTags,
 				updatedAt: new Date().toISOString(),
 			},
-			turns: remote.turns.length >= local.turns.length ? remote.turns : local.turns,
-			workspace: base.workspace,
+			turns: mergedTurns,
+			workspace: mergedWorkspace,
 			annotations: [...mergedAnnsMap.values()],
-			notes: base.notes,
+			notes: notesWinner.notes,
 			pluginRuns: (() => {
 				const mergedRuns = new Map<string, (typeof remote.pluginRuns)[number]>()
 				for (const r of remote.pluginRuns) {
@@ -892,8 +1214,14 @@ export class CloudSyncEngine {
 				}
 				return [...mergedRuns.values()]
 			})(),
-			rosoProgress: base.rosoProgress,
-			...(mergedSections.length > 0 ? { externalContextSections: mergedSections } : {}),
+			rosoProgress: notesWinner.rosoProgress,
+			revisions: {
+				meta: Math.max(local.revisions?.meta ?? 1, remote.revisions?.meta ?? 1),
+				transcript: Math.max(local.revisions?.transcript ?? 0, remote.revisions?.transcript ?? 0),
+				notes: Math.max(local.revisions?.notes ?? 0, remote.revisions?.notes ?? 0),
+			},
+			docs: mergedDocs,
+			docTombstones: mergedTombstones,
 			blobs: [...mergedBlobsMap.values()],
 		}
 	}
@@ -944,9 +1272,13 @@ export class CloudSyncEngine {
 				events: RemoteSyncEvent[]
 			}
 
+			let blockedByActiveCapture = false
+			let lastCommittedSeq = cursor
+
 			for (const ev of page.events) {
 				const localSync = vault.getSyncEntity(ev.entityType, ev.entityId)
 				if (localSync && ev.version <= localSync.cloudVersion) {
+					lastCommittedSeq = Math.max(lastCommittedSeq, Number(ev.seq ?? lastCommittedSeq))
 					continue
 				}
 				if (ev.entityType === 'tag') {
@@ -1007,11 +1339,23 @@ export class CloudSyncEngine {
 					appliedCount += 1
 				} else if (ev.entityType === 'meeting') {
 					if (ev.op === 'delete') {
-						const removed = vault.applyRemoteDeleteMeeting(
-							ev.entityId,
-							ev.version,
-							String(ev.payload.deletedAt ?? ev.createdAt),
-						)
+						const removed = await this.withMeetingMutationBoundary(ev.entityId, () => {
+							const latestSync = vault.getSyncEntity('meeting', ev.entityId)
+							const localSummary = vault.getMeetingSummary(ev.entityId)
+							const active =
+								this.isRecordingActive(ev.entityId) ||
+								localSummary?.status === 'live' ||
+								localSummary?.status === 'paused'
+							if (active || (latestSync?.dirty && !latestSync.deletedAt)) {
+								vault.preserveActiveRecordingOnRemoteDelete(ev.entityId, ev.version)
+								return false
+							}
+							return vault.applyRemoteDeleteMeeting(
+								ev.entityId,
+								ev.version,
+								String(ev.payload.deletedAt ?? ev.createdAt),
+							)
+						})
 						if (removed) {
 							this.broadcast({ type: 'meeting_deleted', meetingId: ev.entityId })
 						}
@@ -1019,43 +1363,72 @@ export class CloudSyncEngine {
 					} else {
 						const sha = String(ev.payload.contentSha256 ?? '')
 						const remoteBundle = await this.downloadBundle(ev.entityId, sha)
-						const latestSync = vault.getSyncEntity('meeting', ev.entityId)
-						if (latestSync && ev.version <= latestSync.cloudVersion) {
-							continue
-						}
-						if (latestSync?.dirty && latestSync.deletedAt) {
-							continue
-						}
-						let hydrated: ReturnType<typeof vault.applyRemoteMeetingBundle>
-						if (latestSync?.dirty && !latestSync.deletedAt) {
-							const localBundle = vault.exportMeetingBundle(ev.entityId)
-							if (localBundle) {
-								const merged = this.mergeMeetingConflict(localBundle, remoteBundle)
-								hydrated = vault.applyRemoteMeetingBundle(merged, ev.version, sha, {
-									isConflictMerge: true,
-								})
-								vault.markEntitySyncDirty('meeting', ev.entityId)
+						const outcome = await this.withMeetingMutationBoundary(ev.entityId, () => {
+							if (this.isRecordingActive(ev.entityId)) {
+								return { status: 'deferred' as const }
+							}
+							const latestSync = vault.getSyncEntity('meeting', ev.entityId)
+							if (latestSync && ev.version <= latestSync.cloudVersion) {
+								return { status: 'skipped' as const }
+							}
+							if (latestSync?.dirty && latestSync.deletedAt) {
+								return { status: 'skipped' as const }
+							}
+							let hydrated: ReturnType<typeof vault.applyRemoteMeetingBundle>
+							if (latestSync?.dirty && !latestSync.deletedAt) {
+								const localBundle = vault.exportMeetingBundle(ev.entityId)
+								if (localBundle) {
+									const merged = this.mergeMeetingConflict(
+										localBundle,
+										remoteBundle,
+										latestSync.baseHashes,
+										vault.meetingDir(localBundle.meeting.dirName),
+									)
+									const remoteHashes = computeBundleResourceHashes(remoteBundle)
+									hydrated = vault.applyRemoteMeetingBundle(merged, ev.version, sha, {
+										isConflictMerge: true,
+										baseHashes: remoteHashes,
+									})
+									vault.markEntitySyncDirty('meeting', ev.entityId)
+								} else {
+									hydrated = vault.applyRemoteMeetingBundle(remoteBundle, ev.version, sha, {
+										isConflictMerge: false,
+									})
+								}
 							} else {
 								hydrated = vault.applyRemoteMeetingBundle(remoteBundle, ev.version, sha, {
 									isConflictMerge: false,
 								})
 							}
-						} else {
-							hydrated = vault.applyRemoteMeetingBundle(remoteBundle, ev.version, sha, {
-								isConflictMerge: false,
-							})
+							return { status: 'applied' as const, hydrated }
+						})
+
+						if (outcome.status === 'deferred') {
+							blockedByActiveCapture = true
+							break
 						}
+						if (outcome.status === 'skipped') {
+							lastCommittedSeq = Math.max(lastCommittedSeq, Number(ev.seq ?? lastCommittedSeq))
+							continue
+						}
+						const hydrated = outcome.hydrated
 						const {
 							turns: _t,
 							workspace: _w,
 							annotations: _a,
 							notes: _n,
+							docs: _d,
 							pluginRuns: _p,
 							hasAudio: _h,
 							rosoProgress: _rp,
 							...summary
 						} = hydrated
 						this.broadcast({ type: 'meeting_status', meeting: summary })
+						this.broadcast({
+							type: 'transcript_updated',
+							meetingId: hydrated.id,
+							turns: hydrated.turns,
+						})
 						this.broadcast({
 							type: 'workspace_updated',
 							meetingId: hydrated.id,
@@ -1065,6 +1438,14 @@ export class CloudSyncEngine {
 							type: 'notes_updated',
 							meetingId: hydrated.id,
 							notes: hydrated.notes,
+							...(hydrated.notesRevision !== undefined
+								? { notesRevision: hydrated.notesRevision }
+								: {}),
+						})
+						this.broadcast({
+							type: 'documents_updated',
+							meetingId: hydrated.id,
+							docs: (hydrated.docs ?? []).map(({ content: _c, ...meta }) => meta),
 						})
 						appliedCount += 1
 					}
@@ -1097,6 +1478,7 @@ export class CloudSyncEngine {
 								}
 								vaultAiThreadsChanged = true
 								appliedCount += 1
+								lastCommittedSeq = Math.max(lastCommittedSeq, Number(ev.seq ?? lastCommittedSeq))
 								continue
 							}
 						}
@@ -1106,8 +1488,14 @@ export class CloudSyncEngine {
 						appliedCount += 1
 					}
 				}
+				lastCommittedSeq = Math.max(lastCommittedSeq, Number(ev.seq ?? lastCommittedSeq))
 			}
 
+			if (blockedByActiveCapture) {
+				cursor = Math.max(cursor, lastCommittedSeq)
+				vault.setSyncMeta('cursor', String(cursor))
+				break
+			}
 			cursor = Math.max(cursor, Number(page.nextCursor ?? cursor))
 			vault.setSyncMeta('cursor', String(cursor))
 			if (!page.hasMore || page.events.length === 0) break
@@ -1141,6 +1529,7 @@ export class CloudSyncEngine {
 
 		const mutations: Array<Record<string, unknown>> = []
 		const meetingShaById = new Map<string, string>()
+		const meetingHashesById = new Map<string, MeetingResourceHashes>()
 		const vaultAiShaById = new Map<string, string>()
 		const genByEntity = new Map<string, number>()
 
@@ -1230,21 +1619,43 @@ export class CloudSyncEngine {
 				}
 				const detail = vault.getMeeting(row.entityId)
 				if (!detail) continue
-				// Never push actively recording or paused meetings until they settle
-				if (detail.status === 'live' || detail.status === 'paused') continue
-
-				genByEntity.set(entityKey, vault.getSyncMutationGen('meeting', row.entityId))
-				await this.prepareAndUploadMeetingBlobs(detail.id)
-				const cfg = this.settings.get().cloudSync
-				const sourceDeviceId = detail.sourceDeviceId || cfg.deviceId
-				const sourceDeviceName = detail.sourceDeviceName || cfg.deviceName
-				if (!detail.sourceDeviceId || !detail.sourceDeviceName) {
-					vault.ensureMeetingSourceDevice(detail.id, sourceDeviceId, sourceDeviceName)
+				// Never push actively recording, paused, draining, or finalizing meetings until they settle
+				if (
+					this.isRecordingActive(detail.id) ||
+					detail.status === 'live' ||
+					detail.status === 'paused'
+				) {
+					continue
 				}
-				const bundle = vault.exportMeetingBundle(detail.id)
-				if (!bundle) continue
-				const sha256 = await this.uploadBundle(detail.id, bundle)
+
+				await this.prepareAndUploadMeetingBlobs(detail.id)
+				const snapshot = await this.withMeetingMutationBoundary(detail.id, () => {
+					if (this.isRecordingActive(detail.id)) return null
+					const latest = vault.getMeeting(detail.id)
+					if (!latest || latest.status === 'live' || latest.status === 'paused') return null
+					const cfg = this.settings.get().cloudSync
+					const sourceDeviceId = latest.sourceDeviceId || cfg.deviceId
+					const sourceDeviceName = latest.sourceDeviceName || cfg.deviceName
+					if (!latest.sourceDeviceId || !latest.sourceDeviceName) {
+						vault.ensureMeetingSourceDevice(latest.id, sourceDeviceId, sourceDeviceName)
+					}
+					const snapGen = vault.getSyncMutationGen('meeting', latest.id)
+					const bundle = vault.exportMeetingBundle(latest.id)
+					if (!bundle) return null
+					return {
+						gen: snapGen,
+						bundle,
+						hashes: computeBundleResourceHashes(bundle),
+						sourceDeviceId,
+						sourceDeviceName,
+					}
+				})
+				if (!snapshot) continue
+				genByEntity.set(entityKey, snapshot.gen)
+				const sha256 = await this.uploadBundle(detail.id, snapshot.bundle)
 				meetingShaById.set(detail.id, sha256)
+				meetingHashesById.set(detail.id, snapshot.hashes)
+				const bm = snapshot.bundle.meeting
 				mutations.push({
 					entityType: 'meeting',
 					entityId: detail.id,
@@ -1252,16 +1663,16 @@ export class CloudSyncEngine {
 					baseVersion: row.cloudVersion,
 					contentSha256: sha256,
 					meta: {
-						id: detail.id,
-						title: detail.title,
-						scene: detail.scene,
-						status: detail.status,
-						dirName: detail.dirName,
-						createdAt: detail.createdAt,
-						updatedAt: detail.updatedAt,
-						durationSec: detail.durationSec,
-						sourceDeviceId,
-						sourceDeviceName,
+						id: bm.id,
+						title: bm.title,
+						scene: bm.scene,
+						status: bm.status,
+						dirName: bm.dirName,
+						createdAt: bm.createdAt,
+						updatedAt: bm.updatedAt,
+						durationSec: bm.durationSec,
+						sourceDeviceId: snapshot.sourceDeviceId,
+						sourceDeviceName: snapshot.sourceDeviceName,
 					},
 				})
 			} else if (row.entityType === 'vault_ai_thread') {
@@ -1392,6 +1803,9 @@ export class CloudSyncEngine {
 					sha,
 					item.op === 'delete' ? new Date().toISOString() : null,
 					genByEntity.get(`${item.entityType}:${item.entityId}`),
+					item.entityType === 'meeting' && item.op !== 'delete'
+						? meetingHashesById.get(item.entityId)
+						: undefined,
 				)
 				if (item.entityType === 'vault_ai_thread') {
 					vaultAiThreadsChanged = true

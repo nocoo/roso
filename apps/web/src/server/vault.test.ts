@@ -262,7 +262,7 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			assert.equal(rebuilt.rebuiltMeetings, 2)
 
 			const wsMd = readFileSync(join(vault.meetingDir(parent.dirName), 'workspace.md'), 'utf8')
-			assert.match(wsMd, /前缀缓存验证完成/)
+			assert.match(wsMd, /终版总览/)
 
 			// Edge cases: missing meeting IDs, duplicate glossary term, English-only turns
 			assert.equal(vault.getMeeting('missing-id'), null)
@@ -1458,42 +1458,31 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			assert.match(ctxAfterRename, /Architecture Review v2/)
 			assert.match(ctxAfterRename, /QuarkTokenMigration/)
 
-			// Corrupted tail is preserved on meta rewrite, rejected 409 on append & export
+			// SQLite meeting_docs is authoritative for context projection; direct disk edits are overwritten cleanly
 			const ctxPath = join(root, 'vault', 'meetings', u1.meeting.dirName, 'context.md')
 			writeFileSync(
 				ctxPath,
 				`${ctxAfterRename}\n<!-- roso:external-sections -->\n<!-- roso:section id="broken" -->\nunclosed`,
 				'utf8',
 			)
-			assert.throws(
-				() =>
-					vault.updateMeetingOpenMeta(u1.meeting.id, {
-						context: { mode: 'upsert_section', sectionId: 'a', content: 'hi' },
-					}),
-				OpenPlatformConflictError,
-			)
-			assert.throws(() => vault.exportMeetingBundle(u1.meeting.id), OpenPlatformConflictError)
-			vault.updateMeetingMeta(u1.meeting.id, { description: 'Keep tail safely' })
-			assert.match(readFileSync(ctxPath, 'utf8'), /id="broken"/)
+			vault.updateMeetingMeta(u1.meeting.id, { description: 'Projected from SQLite docs' })
+			assert.match(readFileSync(ctxPath, 'utf8'), /QuarkTokenMigration/)
 
-			// Clean up corrupted tail for remainder of flow
-			writeFileSync(ctxPath, ctxAfterRename, 'utf8')
-
-			// Locked meeting guard (`isEditable: () => false`) skips core fields & merges metadata
-			const lockedUpsert = vault.upsertMeetingByExternalKey(
+			// Active capture skips only `mode`, allowing stage-free metadata/title/agenda updates
+			const liveUpsert = vault.upsertMeetingByExternalKey(
 				{
 					externalKey: 'cal:sync-101',
-					title: 'Should Skip',
-					agenda: 'Should Skip',
+					title: 'Architecture Review v2',
+					mode: 'mic',
 					metadata: { archivedAt: '2026-12-18T12:00:00Z', source: null as unknown as string },
 				},
-				{ isEditable: () => false },
+				{ isRecordingActive: true },
 			)
-			assert.equal(lockedUpsert.changed, true)
-			assert.deepEqual(lockedUpsert.skippedFields, ['title', 'agenda'])
-			assert.equal(lockedUpsert.meeting.title, 'Architecture Review v2')
-			assert.equal(lockedUpsert.meeting.metadata?.archivedAt, '2026-12-18T12:00:00Z')
-			assert.equal(lockedUpsert.meeting.metadata?.source, undefined)
+			assert.equal(liveUpsert.changed, true)
+			assert.deepEqual(liveUpsert.skippedFields, ['mode'])
+			assert.equal(liveUpsert.meeting.title, 'Architecture Review v2')
+			assert.equal(liveUpsert.meeting.metadata?.archivedAt, '2026-12-18T12:00:00Z')
+			assert.equal(liveUpsert.meeting.metadata?.source, undefined)
 
 			// Atomic glossary append
 			const gRes1 = vault.addGlossaryTerms(['Rosō', 'OAuth2', 'WebSocket'])
@@ -1645,9 +1634,13 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			const rewrittenRes = vault.setActionItemStatus(rewrittenMtg.id, 'act-1', true)
 			assert.equal(rewrittenRes.changed, true)
 			assert.equal(rewrittenRes.notesUpdated, true)
-			assert.equal(rewrittenRes.workspaceUpdated, false)
+			assert.equal(rewrittenRes.workspaceUpdated, true)
 			assert.equal(rewrittenRes.meeting.notes.actions[0]?.done, true)
-			assert.equal(rewrittenRes.meeting.workspace.executiveSummary.actions[0]?.done, false)
+			assert.equal(rewrittenRes.meeting.workspace.executiveSummary.actions[0]?.done, true)
+			assert.equal(
+				rewrittenRes.meeting.workspace.executiveSummary.actions[0]?.text,
+				'Polished final action',
+			)
 
 			// notesStale persistence across saveRosoProgress & saveNotes
 			vault.updateMeetingStatus(u1.meeting.id, { status: 'live' }, { setNotesStale: true })
@@ -1665,7 +1658,8 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 
 			// Bundle export/import & externalKey collision handling across Macs
 			const exported = vault.exportMeetingBundle(u1.meeting.id)
-			assert.ok(exported?.externalContextSections?.length)
+			assert.equal(exported?.schemaVersion, 2)
+			assert.ok(exported?.docs?.length)
 			if (!exported) throw new Error('expected exported bundle')
 
 			// Importing another remote meeting with different ID colliding on cal:sync-101 where local is active -> remote loses externalKey
@@ -1729,36 +1723,54 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			assert.equal(vault.listSeries().length, seriesBefore)
 			assert.equal(readdirSync(join(vault.rootDir, 'meetings')).length, dirsBefore)
 
-			// Fast-forward remote bundle propagates external section deletions; corrupted local blocks both fast-forward & conflict merge
-			const ffClean = vault.applyRemoteMeetingBundle(
-				{ ...exported, externalContextSections: [] },
-				4,
-				'sha-ff-empty',
-			)
+			// Fast-forward remote v2 bundle propagates doc deletions; v1 historical bundle preserves local non-context docs
+			const ffClean = vault.applyRemoteMeetingBundle({ ...exported, docs: [] }, 4, 'sha-ff-empty')
 			assert.equal(
 				vault
 					.readMeetingMarkdown(ffClean.id, 'context.md')
 					?.content.includes('<!-- roso:external-sections -->'),
 				false,
 			)
-
-			writeFileSync(
-				join(vault.meetingDir(ffClean.dirName), 'context.md'),
-				'# Corrupted\n<!-- roso:external-sections -->\nbroken tail\n',
-				'utf8',
+			vault.putMeetingDoc(ffClean.id, {
+				slug: 'verified-report',
+				kind: 'report',
+				title: 'WorkIQ Verified Report',
+				content: '# Verified Findings',
+				source: 'workiq-agent',
+			})
+			const afterV1 = vault.applyRemoteMeetingBundle(
+				{
+					...exported,
+					schemaVersion: 1,
+					docs: undefined,
+					externalContextSections: [
+						{
+							id: 'prep-v1',
+							title: 'Prep v1',
+							content: 'Legacy v1 context',
+							updatedAt: '2026-12-20T00:00:00.000Z',
+						},
+					],
+				},
+				5,
+				'sha-v1-compat',
 			)
-			assert.throws(
-				() => vault.applyRemoteMeetingBundle(exported, 5, 'sha-ff-corrupt'),
-				OpenPlatformConflictError,
-			)
-			assert.throws(
-				() =>
-					vault.applyRemoteMeetingBundle(exported, 5, 'sha-conflict', { isConflictMerge: true }),
-				OpenPlatformConflictError,
-			)
+			assert.ok(afterV1.docs?.some((d) => d.slug === 'verified-report' && d.kind === 'report'))
+			assert.ok(afterV1.docs?.some((d) => d.slug === 'prep-v1' && d.kind === 'context'))
 
 			// Stale notes in listAggregatedActions prioritize fresh workspace actions
 			const staleMtg = vault.createMeeting({ title: 'Stale Notes Actions' })
+			vault.saveNotes(
+				staleMtg.id,
+				{
+					overview: 'Old notes',
+					decisions: [],
+					actions: [{ id: 'act-stale-check', text: 'Old Notes Text', done: false }],
+					risks: [],
+					chapters: [],
+				},
+				{ setNotesStale: true },
+			)
 			vault.updateMeetingStatus(staleMtg.id, { status: 'completed' }, { setNotesStale: true })
 			vault.saveWorkspace(staleMtg.id, {
 				meetingId: staleMtg.id,
@@ -1771,17 +1783,6 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 				entities: [],
 				timelineNodes: [],
 			})
-			vault.saveNotes(
-				staleMtg.id,
-				{
-					overview: 'Old notes',
-					decisions: [],
-					actions: [{ id: 'act-stale-check', text: 'Old Notes Text', done: false }],
-					risks: [],
-					chapters: [],
-				},
-				{ clearNotesStale: false },
-			)
 			const openStale = vault.listAggregatedActions({ status: 'open' })
 			assert.equal(
 				openStale.some((a) => a.meetingId === staleMtg.id && a.action.id === 'act-stale-check'),
@@ -2157,6 +2158,310 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			assert.equal(stale?.cancelled, true)
 		} finally {
 			reopened.close()
+		}
+	})
+
+	it('migrates Schema v10 to v11 losslessly (ok, corrupted, rollback on non-ENOENT, future version guard) and runs stateless substrate CRUD', () => {
+		const root = mkdtempSync(join(tmpdir(), 'roso-v11-substrate-'))
+		try {
+			// 1. Seed a realistic v10 vault with valid context.md, corrupted context.md, turns, and divergent actions
+			const vaultDir = join(root, 'v10-vault')
+			mkdirSync(join(vaultDir, '.roso'), { recursive: true })
+			mkdirSync(join(vaultDir, 'meetings', 'dir-ok'), { recursive: true })
+			mkdirSync(join(vaultDir, 'meetings', 'dir-corrupt'), { recursive: true })
+
+			const dbPath = join(vaultDir, '.roso', 'roso.sqlite')
+			const v10Db = new DatabaseSync(dbPath)
+			initializeVaultDatabase(v10Db)
+			v10Db.exec(`
+				DROP TABLE IF EXISTS meeting_docs;
+				DROP TABLE IF EXISTS meeting_doc_tombstones;
+				INSERT INTO meetings (
+					id, title, scene, status, mode, languages, dir_name, agenda, description,
+					duration_sec, turn_count, artifact_count, snippet, overview, decisions_json,
+					translation_json, created_at, updated_at
+				) VALUES
+					('mtg-ok', 'OK Legacy', '技术评审', 'completed', 'dual', '中文', 'dir-ok', '', '', 60, 99, 0, '', 'Final', '[]', '{}', '2026-12-20T00:00:00.000Z', '2026-12-20T01:00:00.000Z'),
+					('mtg-corrupt', 'Corrupt Legacy', '技术评审', 'pre', 'dual', '中文', 'dir-corrupt', '', '', 0, 0, 0, '', '', '[]', '{}', '2026-12-20T00:00:00.000Z', '2026-12-20T01:00:00.000Z');
+				INSERT INTO transcript_turns (meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms, text, is_final)
+				VALUES ('mtg-ok', 't-1', 1, 'mic', '我', '00:01', 1000, 2000, 'Reconcile turn count', 1);
+				INSERT INTO meeting_documents (meeting_id, workspace_json, notes_json, roso_progress_json, updated_at)
+				VALUES
+					('mtg-ok', '{"meetingId":"mtg-ok","revision":2,"executiveSummary":{"overview":"Live","decisions":[],"actions":[{"id":"a1","text":"Rough live","done":false},{"id":"a2","text":"WS only","done":false}]},"entities":[],"timelineNodes":[]}', '{"overview":"Final","decisions":["D1"],"actions":[{"id":"a1","text":"Polished final","done":true}],"risks":[],"chapters":[]}', '{}', '2026-12-20T01:00:00.000Z'),
+					('mtg-corrupt', '{"meetingId":"mtg-corrupt","revision":1,"executiveSummary":{"overview":"","decisions":[],"actions":[]},"entities":[],"timelineNodes":[]}', '{"overview":"","decisions":[],"actions":[],"risks":[],"chapters":[]}', '{}', '2026-12-20T01:00:00.000Z');
+				UPDATE meetings SET transcript_revision = 0;
+				UPDATE meeting_documents SET notes_revision = 0;
+				PRAGMA user_version = 10;
+			`)
+			v10Db.close()
+
+			writeFileSync(
+				join(vaultDir, 'meetings', 'dir-ok', 'context.md'),
+				[
+					'# OK Legacy',
+					'',
+					'<!-- roso:external-sections -->',
+					'<!-- roso:section id="prep-1" title="Prep Brief" updatedAt="2026-12-20T00:30:00.000Z" -->',
+					'### Prep Brief',
+					'',
+					'Important pre-meeting material',
+					'<!-- /roso:section -->',
+					'<!-- /roso:external-sections -->',
+					'',
+				].join('\n'),
+				'utf8',
+			)
+			writeFileSync(
+				join(vaultDir, 'meetings', 'dir-corrupt', 'context.md'),
+				'# Corrupt Legacy\n\n<!-- roso:external-sections -->\n<!-- roso:section id="broken" -->\nUnclosed payload preserved losslessly\n',
+				'utf8',
+			)
+
+			const v11Vault = new WorkspaceVault(vaultDir)
+			try {
+				const okDetail = v11Vault.getMeeting('mtg-ok')
+				assert.ok(okDetail)
+				assert.equal(okDetail.turnCount, 1)
+				assert.equal(okDetail.transcriptRevision, 1)
+				assert.equal(okDetail.notesRevision, 1)
+				// Reconciled historical actions: notes wins on a1 + unions a2 from workspace
+				assert.equal(okDetail.notes.actions.length, 2)
+				assert.equal(okDetail.notes.actions[0]?.text, 'Polished final')
+				assert.equal(okDetail.workspace.executiveSummary.actions.length, 2)
+				// Valid external section imported into meeting_docs + projected to docs/prep-1.md + backup cleaned
+				const prepDoc = v11Vault.getMeetingDoc('mtg-ok', 'prep-1')
+				assert.equal(prepDoc?.kind, 'context')
+				assert.match(prepDoc?.content ?? '', /Important pre-meeting material/)
+				assert.equal(existsSync(join(vaultDir, 'meetings', 'dir-ok', 'docs', 'prep-1.md')), true)
+				assert.equal(existsSync(join(vaultDir, 'meetings', 'dir-ok', 'context.v10.bak')), false)
+
+				// Corrupted context.md imported losslessly into legacy-context-raw
+				const corruptDoc = v11Vault.getMeetingDoc('mtg-corrupt', 'legacy-context-raw')
+				assert.equal(corruptDoc?.kind, 'context')
+				assert.equal(corruptDoc?.source, 'legacy-context-corrupted')
+				assert.match(corruptDoc?.content ?? '', /Unclosed payload preserved losslessly/)
+				assert.equal(
+					existsSync(join(vaultDir, 'meetings', 'dir-corrupt', 'docs', 'legacy-context-raw.md')),
+					true,
+				)
+
+				// 2. meeting_docs CRUD + tombstone monotonic revision floor + CAS 409 + FTS
+				const put1 = v11Vault.putMeetingDoc('mtg-ok', {
+					slug: 'workiq-report',
+					kind: 'report',
+					title: 'WorkIQ Verified Deep Report',
+					content: 'UniqueTokenQuantumFusion validated via WorkIQ.',
+					source: 'workiq-agent',
+					sourceTranscriptRevision: 1,
+					ifMatchRevision: 0,
+				})
+				assert.equal(put1.created, true)
+				assert.equal(put1.doc.revision, 1)
+				assert.equal(v11Vault.searchVault('UniqueTokenQuantumFusion').length, 1)
+
+				// Stale ifMatchRevision throws 409 with currentRevision
+				assert.throws(
+					() =>
+						v11Vault.putMeetingDoc('mtg-ok', {
+							slug: 'workiq-report',
+							kind: 'report',
+							content: 'Stale write',
+							ifMatchRevision: 0,
+						}),
+					(err: unknown) => err instanceof OpenPlatformConflictError && err.currentRevision === 1,
+				)
+
+				const put2 = v11Vault.putMeetingDoc('mtg-ok', {
+					slug: 'workiq-report',
+					kind: 'report',
+					content: 'Updated Deep Report v2',
+					source: 'workiq-agent',
+					ifMatchRevision: 1,
+				})
+				assert.equal(put2.doc.revision, 2)
+
+				// Delete writes tombstone and removes disk file; recreate starts at rev = lastRevision + 1 = 3
+				const del = v11Vault.deleteMeetingDoc('mtg-ok', 'workiq-report', { ifMatchRevision: 2 })
+				assert.equal(del.lastRevision, 2)
+				assert.equal(v11Vault.listMeetingDocTombstones('mtg-ok')[0]?.lastRevision, 2)
+				assert.equal(
+					existsSync(join(vaultDir, 'meetings', 'dir-ok', 'docs', 'workiq-report.md')),
+					false,
+				)
+				const recreated = v11Vault.putMeetingDoc('mtg-ok', {
+					slug: 'workiq-report',
+					kind: 'report',
+					content: 'Recreated after delete',
+					ifMatchRevision: 0,
+				})
+				assert.equal(recreated.doc.revision, 3)
+
+				// 3. Stage-free metadata mutations on completed meeting + non-capture status toggle
+				const stageFree = v11Vault.updateMeetingOpenMeta('mtg-ok', {
+					title: 'Updated Completed Title',
+					agenda: 'Added post-hoc agenda',
+					mode: 'mic',
+					status: 'pre',
+					ifMatchRevision: okDetail.metaRevision,
+				})
+				assert.equal(stageFree.changed, true)
+				assert.equal(stageFree.skippedFields.length, 0)
+				assert.equal(stageFree.meeting.status, 'pre')
+				assert.equal(stageFree.meeting.mode, 'mic')
+				assert.throws(
+					() =>
+						v11Vault.updateMeetingOpenMeta('mtg-ok', {
+							status: 'live' as unknown as 'pre',
+						}),
+					OpenPlatformValidationError,
+				)
+				assert.throws(
+					() =>
+						v11Vault.updateMeetingOpenMeta(
+							'mtg-ok',
+							{ status: 'completed' },
+							{ isRecordingActive: true },
+						),
+					OpenPlatformConflictError,
+				)
+
+				// 4. Transcript PUT (completeSnapshot, CAS, track-drop guard, cursor rewind) & PATCH (replace_window)
+				v11Vault.saveRosoProgress('mtg-ok', {
+					lastProcessedTurnId: 't-1',
+					lastProcessedTurnSeq: 1,
+					incrementalRunsSinceConsolidation: 0,
+					turnsSinceConsolidation: 0,
+					charsSinceConsolidation: 0,
+					annotationsSinceConsolidation: 0,
+				})
+				const putTx = v11Vault.putMeetingTranscript('mtg-ok', {
+					ifMatchRevision: 1,
+					completeSnapshot: true,
+					turns: [
+						{
+							id: 't-1',
+							at: '00:01',
+							track: 'mic',
+							speaker: '我',
+							text: 'Reconcile turn count',
+							startMs: 1000,
+							endMs: 2000,
+							final: true,
+						},
+						{
+							id: 't-2',
+							at: '00:05',
+							track: 'remote',
+							speaker: 'Alice',
+							text: 'Remote utterance',
+							startMs: 5000,
+							endMs: 7000,
+							final: true,
+						},
+					],
+				})
+				assert.equal(putTx.revision, 2)
+				assert.equal(putTx.turnCount, 2)
+
+				// Track-drop guard rejects dropping remote track without allowTrackDrop
+				assert.throws(
+					() =>
+						v11Vault.putMeetingTranscript('mtg-ok', {
+							ifMatchRevision: 2,
+							completeSnapshot: true,
+							turns: [putTx.turns[0] as (typeof putTx.turns)[number]],
+						}),
+					/TRACK_OMITTED|omits existing/,
+				)
+
+				// PATCH replace_window replaces remote window while preserving mic track + rewinds cursor
+				const patchTx = v11Vault.patchMeetingTranscript('mtg-ok', {
+					ifMatchRevision: 2,
+					ops: [
+						{
+							op: 'update_turn',
+							turnId: 't-1',
+							patch: { text: 'Edited first turn' },
+						},
+						{
+							op: 'replace_window',
+							track: 'remote',
+							fromMs: 4000,
+							toMs: 8000,
+							turns: [
+								{
+									id: 't-2-fused',
+									at: '00:05',
+									track: 'remote',
+									speaker: 'Alice',
+									text: 'Fused high-accuracy remote turn',
+									startMs: 5000,
+									endMs: 7000,
+									final: true,
+								},
+							],
+						},
+					],
+				})
+				assert.equal(patchTx.revision, 3)
+				assert.equal(patchTx.progressRewound, true)
+				assert.equal(v11Vault.getRosoProgress('mtg-ok')?.lastProcessedTurnSeq, 0)
+				assert.equal(
+					v11Vault.getMeetingTranscriptPage('mtg-ok', { track: 'remote' })?.turns[0]?.id,
+					't-2-fused',
+				)
+
+				// 5. PUT /notes explicit clear actually clears meetings.overview, decisions, notes, and workspace summary
+				const cleared = v11Vault.putMeetingNotes('mtg-ok', {
+					ifMatchRevision: 1,
+					overview: '',
+					decisions: [],
+					actions: [],
+					risks: [],
+					chapters: [],
+				})
+				assert.equal(cleared.notesRevision, 2)
+				const afterClear = v11Vault.getMeeting('mtg-ok')
+				assert.equal(afterClear?.overview, '')
+				assert.deepEqual(afterClear?.decisions, [])
+				assert.deepEqual(afterClear?.notes.actions, [])
+				assert.deepEqual(afterClear?.workspace.executiveSummary.actions, [])
+				assert.equal(afterClear?.workspace.executiveSummary.overview, '')
+			} finally {
+				v11Vault.close()
+			}
+
+			// 6. Future schema version guard rejects opening a DB newer than VAULT_SCHEMA_VERSION
+			const futureDb = new DatabaseSync(join(root, 'future.sqlite'))
+			futureDb.exec('PRAGMA user_version = 99;')
+			assert.throws(
+				() => initializeVaultDatabase(futureDb),
+				/Unsupported vault database schema version 99/,
+			)
+			futureDb.close()
+
+			// 7. Non-ENOENT read error on context.md aborts v11 migration before stamping user_version = 11
+			const badDir = join(root, 'v10-bad-io')
+			mkdirSync(join(badDir, '.roso'), { recursive: true })
+			// Make context.md a directory so readFileSync throws EISDIR (non-ENOENT)
+			mkdirSync(join(badDir, 'meetings', 'dir-eisdir', 'context.md'), { recursive: true })
+			const badDbPath = join(badDir, '.roso', 'roso.sqlite')
+			const badDb = new DatabaseSync(badDbPath)
+			initializeVaultDatabase(badDb)
+			badDb.exec(`
+				INSERT INTO meetings (
+					id, title, scene, status, mode, languages, dir_name, agenda, description,
+					duration_sec, turn_count, artifact_count, snippet, overview, decisions_json,
+					translation_json, created_at, updated_at
+				) VALUES ('mtg-io', 'IO Fail', '技术评审', 'pre', 'dual', '中文', 'dir-eisdir', '', '', 0, 0, 0, '', '', '[]', '{}', '2026-12-20T00:00:00.000Z', '2026-12-20T00:00:00.000Z');
+				PRAGMA user_version = 10;
+			`)
+			assert.throws(() => initializeVaultDatabase(badDb, badDir), /v11 migration aborted/)
+			const uvRow = badDb.prepare('PRAGMA user_version').get() as { user_version: number }
+			assert.equal(uvRow.user_version, 10)
+			badDb.close()
+		} finally {
+			rmSync(root, { recursive: true, force: true })
 		}
 	})
 })

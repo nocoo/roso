@@ -46,8 +46,11 @@ export class OpenPlatformNotFoundError extends OpenPlatformError {
 }
 
 export class OpenPlatformConflictError extends OpenPlatformError {
-	constructor(code: string, message: string) {
+	readonly currentRevision?: number
+
+	constructor(code: string, message: string, currentRevision?: number) {
 		super(409, code, message)
+		this.currentRevision = currentRevision
 	}
 }
 

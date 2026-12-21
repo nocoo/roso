@@ -613,8 +613,25 @@ export function reduceLiveWsEvent(
 				activeDetail: {
 					...state.activeDetail,
 					notes: event.notes,
-					overview: event.notes.overview || state.activeDetail.overview,
+					overview: event.notes.overview,
+					decisions: event.notes.decisions,
+					...(event.notesRevision !== undefined ? { notesRevision: event.notesRevision } : {}),
 				},
+			}
+		}
+		case 'documents_updated': {
+			const slugs = event.docs.map((d) => d.slug)
+			const nextMeetings = state.meetings.map((m) =>
+				m.id === event.meetingId ? { ...m, docSlugs: slugs } : m,
+			)
+			const nextDetail =
+				state.activeDetail?.id === event.meetingId
+					? { ...state.activeDetail, docSlugs: slugs }
+					: state.activeDetail
+			return {
+				...state,
+				meetings: nextMeetings,
+				activeDetail: nextDetail,
 			}
 		}
 		case 'plugin_run': {

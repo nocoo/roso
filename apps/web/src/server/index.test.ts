@@ -291,11 +291,7 @@ describe('Daemon HTTP & WS contract', () => {
 			meeting: { title: string }
 		}
 		assert.equal(livePatchBody.meeting.title, '记录中更新标题')
-		assert.deepEqual([...livePatchBody.skippedFields].sort(), [
-			'attendees',
-			'mode',
-			'scheduledStartAt',
-		])
+		assert.deepEqual([...livePatchBody.skippedFields].sort(), ['mode'])
 		const discardRes = await fetch(`${baseUrl}/api/meetings/${tempMeeting.id}/discard`, {
 			method: 'POST',
 		})

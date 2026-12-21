@@ -1,12 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import {
 	applyExternalContextUpdate,
 	type ContextUpdateInput,
 	canonicalJsonEqual,
-	extractExternalSectionsPlainText,
 	hasUnclosedCodeFence,
 	isDataImageUrl,
 	MAX_GLOSSARY_ADD_BATCH,
@@ -47,6 +54,12 @@ import type {
 	MeetingAttendance,
 	MeetingAttendee,
 	MeetingDetail,
+	MeetingDocKind,
+	MeetingDocRecord,
+	MeetingDocSummary,
+	MeetingDocTombstone,
+	MeetingResourceHashes,
+	MeetingRevisions,
 	MeetingScene,
 	MeetingSeries,
 	MeetingStatus,
@@ -93,6 +106,20 @@ import {
 	serializeTranscriptToMarkdown,
 	serializeWorkspaceToMarkdown,
 } from '../shared/workspaceMarkdown.ts'
+import {
+	computeMeetingResourceHashes,
+	DOC_SLUG_PATTERN,
+	MAX_MEETING_DOC_BYTES,
+	MAX_MEETING_DOCS_TOTAL_BYTES,
+	normalizeAndValidateNotes,
+	rewindProgressForTranscriptEdit,
+	serializeMeetingDocToMarkdown,
+	SubstrateValidationError,
+	validateDocKind,
+	validateDocSlug,
+	validateDocWriteInput,
+	validateTranscriptTurns,
+} from './substrate/validators.ts'
 import { getMeetingUsageSummary, getWorkspaceUsageStats, recordUsageEvent } from './usageStats.ts'
 import {
 	deleteMeetingFtsRow,
@@ -168,6 +195,7 @@ export interface UpdatePersonInput {
 export interface CreateMeetingInput {
 	title?: string
 	scene?: MeetingScene
+	status?: 'pre' | 'completed'
 	mode?: RecordingMode
 	parentMeetingId?: string
 	seriesId?: string
@@ -187,6 +215,7 @@ export interface UpsertMeetingInput {
 	externalKey: string
 	title?: string
 	scene?: MeetingScene
+	status?: 'pre' | 'completed'
 	mode?: RecordingMode
 	seriesId?: string | null
 	seriesName?: string
@@ -199,6 +228,7 @@ export interface UpsertMeetingInput {
 	attendance?: MeetingAttendance
 	attendees?: MeetingAttendeeInput[]
 	metadata?: Record<string, unknown>
+	ifMatchRevision?: number
 }
 
 export interface UpsertMeetingResult {
@@ -211,6 +241,7 @@ export interface UpsertMeetingResult {
 export interface OpenMeetingPatchInput {
 	title?: string
 	scene?: MeetingScene
+	status?: 'pre' | 'completed'
 	description?: string
 	agenda?: string
 	mode?: RecordingMode
@@ -224,6 +255,7 @@ export interface OpenMeetingPatchInput {
 	attendees?: MeetingAttendeeInput[]
 	metadata?: Record<string, unknown>
 	context?: ContextUpdateInput
+	ifMatchRevision?: number
 }
 
 export interface OpenMeetingPatchResult {
@@ -231,6 +263,90 @@ export interface OpenMeetingPatchResult {
 	skippedFields: string[]
 	meeting: MeetingDetail
 	contextSectionsCount?: number
+}
+
+export interface PutMeetingDocInput {
+	slug: string
+	kind: MeetingDocKind
+	title?: string
+	content: string
+	source?: string
+	sortOrder?: number
+	sourceTranscriptRevision?: number
+	ifMatchRevision?: number
+}
+
+export interface PutMeetingDocResult {
+	created: boolean
+	changed: boolean
+	doc: MeetingDocRecord
+}
+
+export interface DeleteMeetingDocResult {
+	deleted: boolean
+	slug: string
+	lastRevision: number
+}
+
+export interface TranscriptPageResult {
+	revision: number
+	totalTurns: number
+	offset: number
+	limit: number
+	complete: boolean
+	turns: TranscriptTurn[]
+}
+
+export type TranscriptPatchOp =
+	| {
+			op: 'update_turn'
+			turnId: string
+			patch: {
+				text?: string
+				speaker?: string
+				translation?: string | null
+				startMs?: number
+				endMs?: number
+				overlap?: boolean
+				paralinguistics?: TurnParalinguistics | null
+			}
+	  }
+	| {
+			op: 'delete_turn'
+			turnId: string
+	  }
+	| {
+			op: 'insert_turn'
+			turn: TranscriptTurn
+	  }
+	| {
+			op: 'replace_window'
+			track: AudioTrack
+			fromMs: number
+			toMs: number
+			turns: TranscriptTurn[]
+	  }
+
+export interface PutMeetingTranscriptInput {
+	ifMatchRevision: number
+	completeSnapshot: true
+	allowTrackDrop?: boolean
+	turns: readonly TranscriptTurn[]
+}
+
+export interface PatchMeetingTranscriptInput {
+	ifMatchRevision?: number
+	ops: readonly TranscriptPatchOp[]
+}
+
+export interface PutMeetingNotesInput {
+	ifMatchRevision?: number
+	overview: string
+	decisions: readonly string[]
+	actions: readonly Partial<ActionItem>[]
+	risks?: readonly string[]
+	chapters?: ReadonlyArray<{ at: number; label: string }>
+	sourceTranscriptRevision?: number
 }
 
 export type MeetingIncludeSection =
@@ -270,6 +386,8 @@ export interface ListMeetingsOptions {
 	cursor?: string | null
 	scheduledFrom?: string | null
 	scheduledTo?: string | null
+	createdFrom?: string | null
+	createdTo?: string | null
 	externalKey?: string | null
 	sort?: 'scheduled_asc' | 'updated_asc'
 	limit?: number
@@ -304,6 +422,7 @@ export interface SyncEntityRow {
 	dirty: boolean
 	deletedAt: string | null
 	contentSha256: string
+	baseHashes?: MeetingResourceHashes
 	updatedAt: string
 }
 
@@ -331,7 +450,7 @@ export interface SyncedMeetingBlobRef {
 }
 
 export interface SyncedMeetingBundle {
-	schemaVersion: 1
+	schemaVersion: 1 | 2
 	meeting: MeetingSummary
 	turns: TranscriptTurn[]
 	workspace: WorkspaceDocument
@@ -340,7 +459,84 @@ export interface SyncedMeetingBundle {
 	pluginRuns: PluginRunRecord[]
 	rosoProgress?: RosoProgressState
 	externalContextSections?: ExternalContextSection[]
+	revisions?: { meta: number; transcript: number; notes: number }
+	docs?: MeetingDocRecord[]
+	docTombstones?: MeetingDocTombstone[]
 	blobs: SyncedMeetingBlobRef[]
+}
+
+export function extractMeetingMetaScalarsForHash(meeting: MeetingSummary): Record<string, unknown> {
+	return {
+		title: meeting.title,
+		scene: meeting.scene,
+		status: meeting.status,
+		mode: meeting.mode,
+		languages: meeting.languages,
+		parentMeetingId: meeting.parentMeetingId ?? null,
+		seriesId: meeting.seriesId ?? null,
+		tagIds: [...meeting.tagIds].sort(),
+		agenda: meeting.agenda,
+		description: meeting.description,
+		durationSec: meeting.durationSec,
+		scheduledStartAt: meeting.scheduledStartAt ?? null,
+		scheduledEndAt: meeting.scheduledEndAt ?? null,
+		attendance: meeting.attendance ?? 'attending',
+		externalKey: meeting.externalKey ?? null,
+		attendees: meeting.attendees ?? [],
+		translation: meeting.translation,
+	}
+}
+
+export function computeBundleResourceHashes(bundle: SyncedMeetingBundle): MeetingResourceHashes {
+	const docs: MeetingDocRecord[] = Array.isArray(bundle.docs)
+		? bundle.docs
+		: (bundle.externalContextSections ?? []).map((sec, idx) => ({
+				meetingId: bundle.meeting.id,
+				slug: sec.id,
+				kind: 'context',
+				title: sec.title ?? sec.id,
+				content: sec.content,
+				source: 'legacy-context',
+				revision: 1,
+				sortOrder: idx + 1,
+				byteLength: Buffer.byteLength(sec.content, 'utf8'),
+				createdAt: sec.updatedAt ?? bundle.meeting.updatedAt,
+				updatedAt: sec.updatedAt ?? bundle.meeting.updatedAt,
+			}))
+	return computeMeetingResourceHashes({
+		metaScalars: extractMeetingMetaScalarsForHash(bundle.meeting),
+		metadata: bundle.meeting.metadata,
+		turns: bundle.turns,
+		notes: bundle.notes,
+		docs,
+	})
+}
+
+function atomicWriteFileSync(targetPath: string, content: string): void {
+	mkdirSync(dirname(targetPath), { recursive: true })
+	const tmpPath = join(
+		dirname(targetPath),
+		`.${basename(targetPath)}.${randomUUID().slice(0, 8)}.tmp`,
+	)
+	writeFileSync(tmpPath, content, 'utf8')
+	renameSync(tmpPath, targetPath)
+}
+
+function isSafeRelativeDirName(dirName: string): boolean {
+	if (!dirName || dirName.length > 200) return false
+	if (dirName.includes('..') || dirName.includes('/') || dirName.includes('\\')) return false
+	return true
+}
+
+function isNotesPopulated(notes: Partial<PostMeetingNotes> | undefined): boolean {
+	if (!notes) return false
+	return (
+		Boolean(notes.overview?.trim()) ||
+		(Array.isArray(notes.decisions) && notes.decisions.length > 0) ||
+		(Array.isArray(notes.actions) && notes.actions.length > 0) ||
+		(Array.isArray(notes.risks) && notes.risks.length > 0) ||
+		(Array.isArray(notes.chapters) && notes.chapters.length > 0)
+	)
 }
 
 export interface SyncedVaultAiThreadBundle {
@@ -428,7 +624,10 @@ const MEETING_SUMMARY_SELECT_COLS = `
 	m.id, m.title, m.scene, m.status, m.mode, m.languages, m.dir_name,
 	m.parent_meeting_id, p.title AS parent_title,
 	m.series_id, s.name AS series_name, s.color AS series_color,
-	m.agenda, m.description, m.duration_sec, m.artifact_count,
+	m.agenda, m.description, m.duration_sec, m.turn_count, m.artifact_count,
+	m.meta_revision, m.transcript_revision,
+	COALESCE(d.notes_revision, 0) AS notes_revision,
+	COALESCE(d.workspace_revision, 1) AS workspace_revision,
 	m.snippet, m.overview, m.decisions_json, m.translation_json,
 	m.source_device_id, m.source_device_name,
 	m.scheduled_start_at, m.scheduled_end_at, m.attendance, m.external_key,
@@ -549,7 +748,7 @@ export class WorkspaceVault {
 		}
 
 		this.db = new DatabaseSync(join(rootDir, '.roso', 'roso.sqlite'))
-		initializeVaultDatabase(this.db)
+		initializeVaultDatabase(this.db, rootDir)
 		this.failStaleRunningPluginRuns()
 	}
 
@@ -998,6 +1197,33 @@ export class WorkspaceVault {
 					list.push(row.tag_id)
 				} else {
 					map.set(row.meeting_id, [row.tag_id])
+				}
+			}
+		}
+		return map
+	}
+
+	private loadDocSlugsByMeetings(meetingIds: readonly string[]): Map<string, string[]> {
+		const map = new Map<string, string[]>()
+		if (meetingIds.length === 0) return map
+		const chunkSize = 400
+		for (let i = 0; i < meetingIds.length; i += chunkSize) {
+			const slice = meetingIds.slice(i, i + chunkSize)
+			const placeholders = slice.map(() => '?').join(', ')
+			const rows = this.db
+				.prepare(
+					`SELECT meeting_id, slug
+					 FROM meeting_docs
+					 WHERE meeting_id IN (${placeholders})
+					 ORDER BY kind ASC, sort_order ASC, updated_at DESC, slug ASC`,
+				)
+				.all(...slice) as Array<{ meeting_id: string; slug: string }>
+			for (const row of rows) {
+				const list = map.get(row.meeting_id)
+				if (list) {
+					list.push(row.slug)
+				} else {
+					map.set(row.meeting_id, [row.slug])
 				}
 			}
 		}
@@ -2139,11 +2365,12 @@ export class WorkspaceVault {
 			chapters: [],
 		}
 
+		const initialStatus: MeetingStatus = input.status === 'completed' ? 'completed' : 'pre'
 		const summary: MeetingSummary = {
 			id,
 			title,
 			scene,
-			status: 'pre',
+			status: initialStatus,
 			mode,
 			languages: '中文',
 			dirName,
@@ -2158,7 +2385,12 @@ export class WorkspaceVault {
 			agenda,
 			description,
 			durationSec: 0,
+			turnCount: 0,
 			artifactCount: 0,
+			metaRevision: 1,
+			transcriptRevision: 0,
+			notesRevision: 0,
+			workspaceRevision: 1,
 			snippet: (description || agenda).split('\n')[0]?.slice(0, 90) || '等待录制与实时转录...',
 			overview: '',
 			decisions: [],
@@ -2242,12 +2474,17 @@ export class WorkspaceVault {
 			workspace,
 			annotations: [],
 			notes,
+			docs: [],
 			pluginRuns: [],
 			hasAudio: { mic: false, remote: false },
 		}
 	}
 
-	private mapSummaryRow(row: Record<string, unknown>, tagIds: string[]): MeetingSummary {
+	private mapSummaryRow(
+		row: Record<string, unknown>,
+		tagIds: string[],
+		docSlugs: string[] = [],
+	): MeetingSummary {
 		const parentId = typeof row.parent_meeting_id === 'string' ? row.parent_meeting_id : undefined
 		const parentTitle = typeof row.parent_title === 'string' ? row.parent_title : undefined
 		const seriesId = typeof row.series_id === 'string' ? row.series_id : undefined
@@ -2330,7 +2567,13 @@ export class WorkspaceVault {
 			agenda: String(row.agenda),
 			description: typeof row.description === 'string' ? row.description : '',
 			durationSec: Number(row.duration_sec),
+			turnCount: Number(row.turn_count ?? 0),
 			artifactCount: Number(row.artifact_count),
+			metaRevision: Number(row.meta_revision ?? 1),
+			transcriptRevision: Number(row.transcript_revision ?? 0),
+			notesRevision: Number(row.notes_revision ?? 0),
+			workspaceRevision: Number(row.workspace_revision ?? 1),
+			...(docSlugs.length > 0 ? { docSlugs } : {}),
 			snippet: String(row.snippet),
 			overview: String(row.overview),
 			decisions: JSON.parse(String(row.decisions_json)) as string[],
@@ -2402,6 +2645,14 @@ export class WorkspaceVault {
 			where.push('m.scheduled_start_at IS NOT NULL AND m.scheduled_start_at <= ?')
 			params.push(normalizeUtcIso(options.scheduledTo, 'scheduledTo'))
 		}
+		if (options?.createdFrom) {
+			where.push('m.created_at >= ?')
+			params.push(normalizeUtcIso(options.createdFrom, 'createdFrom'))
+		}
+		if (options?.createdTo) {
+			where.push('m.created_at <= ?')
+			params.push(normalizeUtcIso(options.createdTo, 'createdTo'))
+		}
 		let cursorUpdate: { updatedAt: string; id: string } | null = null
 		if (options?.cursor) {
 			const sep = options.cursor.lastIndexOf('|')
@@ -2467,10 +2718,11 @@ export class WorkspaceVault {
 					"EXISTS (SELECT 1 FROM meeting_tags mt JOIN tags t ON t.id = mt.tag_id WHERE mt.meeting_id = m.id AND t.name LIKE ? ESCAPE '\\')",
 					"EXISTS (SELECT 1 FROM transcript_turns tt WHERE tt.meeting_id = m.id AND (tt.text LIKE ? ESCAPE '\\' OR tt.translation LIKE ? ESCAPE '\\' OR tt.speaker LIKE ? ESCAPE '\\'))",
 					"EXISTS (SELECT 1 FROM meeting_documents md WHERE md.meeting_id = m.id AND (md.notes_json LIKE ? ESCAPE '\\' OR md.workspace_json LIKE ? ESCAPE '\\'))",
+					"EXISTS (SELECT 1 FROM meeting_docs mdoc WHERE mdoc.meeting_id = m.id AND (mdoc.title LIKE ? ESCAPE '\\' OR mdoc.content LIKE ? ESCAPE '\\'))",
 					"EXISTS (SELECT 1 FROM annotations an WHERE an.meeting_id = m.id AND (an.note LIKE ? ESCAPE '\\' OR an.quote LIKE ? ESCAPE '\\'))",
 				].join(' OR ')
 				where.push(`(${metaAndContentClause})`)
-				params.push(...Array.from({ length: 17 }, () => likePattern))
+				params.push(...Array.from({ length: 19 }, () => likePattern))
 			}
 		}
 
@@ -2515,6 +2767,7 @@ export class WorkspaceVault {
 				 FROM meetings m
 				 LEFT JOIN meetings p ON p.id = m.parent_meeting_id
 				 LEFT JOIN meeting_series s ON s.id = m.series_id
+				 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
 				 ${syncJoin}
 				 ${whereSql}
 				 ${orderBySql}
@@ -2524,7 +2777,11 @@ export class WorkspaceVault {
 
 		const ids = rows.map((r) => String(r.id))
 		const tagMap = this.loadTagIdsByMeetings(ids)
-		const meetings = rows.map((row) => this.mapSummaryRow(row, tagMap.get(String(row.id)) ?? []))
+		const docSlugsMap = this.loadDocSlugsByMeetings(ids)
+		const meetings = rows.map((row) => {
+			const rid = String(row.id)
+			return this.mapSummaryRow(row, tagMap.get(rid) ?? [], docSlugsMap.get(rid) ?? [])
+		})
 		const hasMore = limit !== null ? effectiveOffset + meetings.length < total : false
 		const lastItem = meetings[meetings.length - 1]
 		const nextCursor =
@@ -2810,27 +3067,22 @@ export class WorkspaceVault {
 				record(r.meeting_id, 'annotation', 38, extractSearchExcerpt(raw, q), 70)
 			}
 
-			const contextCandidates =
-				ftsIds !== null
-					? (this.db
-							.prepare(
-								`SELECT id, dir_name FROM meetings WHERE ${buildScopedIdFilter('id', ftsIds).clause}`,
-							)
-							.all(...buildScopedIdFilter('id', ftsIds).args) as Array<{
-							id: string
-							dir_name: string
-						}>)
-					: (this.db
-							.prepare('SELECT id, dir_name FROM meetings ORDER BY updated_at DESC LIMIT 80')
-							.all() as Array<{ id: string; dir_name: string }>)
-			for (const cand of contextCandidates) {
-				const parsedCtx = this.readExternalContextState(cand.dir_name)
-				if (parsedCtx.status !== 'ok') continue
-				const plainLines = extractExternalSectionsPlainText(parsedCtx.sections)
-				const matchedLine = plainLines.find((line) => line.toLowerCase().includes(lower))
-				if (matchedLine) {
-					record(cand.id, 'meta', 52, extractSearchExcerpt(matchedLine, q), 57)
-				}
+			const meetingDocRows = this.db
+				.prepare(
+					`SELECT meeting_id, title, content
+					 FROM meeting_docs
+					 WHERE ${prefixWhere}(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')
+					 ORDER BY updated_at DESC
+					 LIMIT 80`,
+				)
+				.all(...filterArgs, like, like) as Array<{
+				meeting_id: string
+				title: string
+				content: string
+			}>
+			for (const r of meetingDocRows) {
+				const raw = r.content.toLowerCase().includes(lower) ? r.content : r.title
+				record(r.meeting_id, 'meta', 52, extractSearchExcerpt(raw, q), 57)
 			}
 		}
 
@@ -2845,18 +3097,20 @@ export class WorkspaceVault {
 				 FROM meetings m
 				 LEFT JOIN meetings p ON p.id = m.parent_meeting_id
 				 LEFT JOIN meeting_series s ON s.id = m.series_id
+				 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
 				 LEFT JOIN sync_entities se ON se.entity_type = 'meeting' AND se.entity_id = m.id AND se.deleted_at IS NULL
 				 WHERE m.id IN (${placeholders})`,
 			)
 			.all(...candidateIds) as Array<Record<string, unknown>>
 
 		const tagMap = this.loadTagIdsByMeetings(candidateIds)
+		const docSlugsMap = this.loadDocSlugsByMeetings(candidateIds)
 		const hits: VaultSearchHit[] = []
 		for (const row of rows) {
 			const id = String(row.id)
 			const acc = accMap.get(id)
 			if (!acc) continue
-			const meeting = this.mapSummaryRow(row, tagMap.get(id) ?? [])
+			const meeting = this.mapSummaryRow(row, tagMap.get(id) ?? [], docSlugsMap.get(id) ?? [])
 			hits.push({
 				meeting,
 				score: acc.score,
@@ -2890,7 +3144,12 @@ export class WorkspaceVault {
 		if (!row) return null
 
 		const tagMap = this.loadTagIdsByMeetings([id])
-		const summary = this.mapSummaryRow(row, tagMap.get(id) ?? [])
+		const docs = this.listMeetingDocs(id)
+		const summary = this.mapSummaryRow(
+			row,
+			tagMap.get(id) ?? [],
+			docs.map((d) => d.slug),
+		)
 
 		const turnRows = this.db
 			.prepare(
@@ -2950,6 +3209,7 @@ export class WorkspaceVault {
 			workspace,
 			annotations,
 			notes,
+			docs,
 			pluginRuns,
 			hasAudio: {
 				mic: Boolean(
@@ -3059,26 +3319,347 @@ export class WorkspaceVault {
 		return matched.slice(0, limit).map(({ meetingId, turn }) => ({ meetingId, turn }))
 	}
 
-	private readExternalContextState(dirName: string) {
-		try {
-			const md = readFileSync(join(this.meetingDir(dirName), 'context.md'), 'utf8')
-			return parseExternalContextSections(md)
-		} catch {
-			return { status: 'empty' as const, sections: [] as ExternalContextSection[], rawTail: '' }
+	private mapMeetingDocRow(row: Record<string, unknown>): MeetingDocRecord {
+		const content = String(row.content ?? '')
+		const sourceRev =
+			typeof row.source_transcript_revision === 'number'
+				? Number(row.source_transcript_revision)
+				: undefined
+		return {
+			meetingId: String(row.meeting_id),
+			slug: String(row.slug),
+			kind: String(row.kind) as MeetingDocKind,
+			title: String(row.title ?? ''),
+			content,
+			source: String(row.source ?? ''),
+			revision: Number(row.revision ?? 1),
+			sortOrder: Number(row.sort_order ?? 0),
+			byteLength: Buffer.byteLength(content, 'utf8'),
+			...(sourceRev !== undefined ? { sourceTranscriptRevision: sourceRev } : {}),
+			createdAt: String(row.created_at),
+			updatedAt: String(row.updated_at),
 		}
 	}
 
-	private refreshFtsForMeeting(id: string): void {
-		const row = this.db.prepare('SELECT dir_name FROM meetings WHERE id = ?').get(id) as
-			{ dir_name: string } | undefined
-		let extraLines: string[] = []
-		if (row?.dir_name) {
-			const parsed = this.readExternalContextState(row.dir_name)
-			if (parsed.status === 'ok') {
-				extraLines = extractExternalSectionsPlainText(parsed.sections)
+	listMeetingDocs(meetingId: string, options?: { kind?: MeetingDocKind }): MeetingDocRecord[] {
+		const rows = options?.kind
+			? (this.db
+					.prepare(
+						`SELECT meeting_id, slug, kind, title, content, source, revision, sort_order,
+							source_transcript_revision, created_at, updated_at
+						 FROM meeting_docs
+						 WHERE meeting_id = ? AND kind = ?
+						 ORDER BY sort_order ASC, created_at ASC, slug ASC`,
+					)
+					.all(meetingId, options.kind) as Array<Record<string, unknown>>)
+			: (this.db
+					.prepare(
+						`SELECT meeting_id, slug, kind, title, content, source, revision, sort_order,
+							source_transcript_revision, created_at, updated_at
+						 FROM meeting_docs
+						 WHERE meeting_id = ?
+						 ORDER BY kind ASC, sort_order ASC, created_at ASC, slug ASC`,
+					)
+					.all(meetingId) as Array<Record<string, unknown>>)
+		return rows.map((r) => this.mapMeetingDocRow(r))
+	}
+
+	listMeetingDocSummaries(
+		meetingId: string,
+		options?: { kind?: MeetingDocKind },
+	): MeetingDocSummary[] {
+		return this.listMeetingDocs(meetingId, options).map(({ content: _c, ...meta }) => meta)
+	}
+
+	getMeetingDoc(meetingId: string, slug: string): MeetingDocRecord | null {
+		const cleanSlug = validateDocSlug(slug)
+		const row = this.db
+			.prepare(
+				`SELECT meeting_id, slug, kind, title, content, source, revision, sort_order,
+					source_transcript_revision, created_at, updated_at
+				 FROM meeting_docs
+				 WHERE meeting_id = ? AND slug = ?`,
+			)
+			.get(meetingId, cleanSlug) as Record<string, unknown> | undefined
+		return row ? this.mapMeetingDocRow(row) : null
+	}
+
+	listMeetingDocTombstones(meetingId: string): MeetingDocTombstone[] {
+		const rows = this.db
+			.prepare(
+				`SELECT slug, last_revision, deleted_at
+				 FROM meeting_doc_tombstones
+				 WHERE meeting_id = ?
+				 ORDER BY slug ASC`,
+			)
+			.all(meetingId) as Array<{ slug: string; last_revision: number; deleted_at: string }>
+		return rows.map((r) => ({
+			slug: r.slug,
+			lastRevision: Number(r.last_revision),
+			deletedAt: r.deleted_at,
+		}))
+	}
+
+	private buildContextSectionsFromDocs(meetingId: string): {
+		sections: ExternalContextSection[]
+		hasRawLegacy: boolean
+		rawLegacyTail: string
+	} {
+		const contextDocs = this.listMeetingDocs(meetingId, { kind: 'context' })
+		const rawLegacy = contextDocs.find((d) => d.source === 'legacy-context-corrupted')
+		if (rawLegacy) {
+			return {
+				sections: [],
+				hasRawLegacy: true,
+				rawLegacyTail: rawLegacy.content,
 			}
 		}
-		rebuildMeetingFtsRow(this.db, id, extraLines)
+		const sections: ExternalContextSection[] = contextDocs.map((d) => ({
+			id: d.slug,
+			title: d.title,
+			updatedAt: d.updatedAt,
+			content: d.content,
+		}))
+		return { sections, hasRawLegacy: false, rawLegacyTail: '' }
+	}
+
+	private writeMeetingDocFile(dirName: string, doc: MeetingDocRecord): void {
+		const targetPath = join(this.meetingDir(dirName), 'docs', `${doc.slug}.md`)
+		atomicWriteFileSync(targetPath, serializeMeetingDocToMarkdown(doc))
+	}
+
+	putMeetingDoc(meetingId: string, input: PutMeetingDocInput): PutMeetingDocResult {
+		const meetingRow = this.db
+			.prepare('SELECT id, dir_name FROM meetings WHERE id = ?')
+			.get(meetingId) as { id: string; dir_name: string } | undefined
+		if (!meetingRow) {
+			throw new OpenPlatformNotFoundError('MEETING_NOT_FOUND', `Meeting not found: ${meetingId}`)
+		}
+
+		const currentDocs = this.listMeetingDocs(meetingId)
+		const existing = currentDocs.find((d) => d.slug === input.slug.trim()) ?? null
+		const existingOtherBytes = currentDocs
+			.filter((d) => d.slug !== (existing?.slug ?? ''))
+			.reduce((sum, d) => sum + d.byteLength, 0)
+
+		const validated = validateDocWriteInput({
+			slug: input.slug,
+			kind: input.kind,
+			title: input.title,
+			content: input.content,
+			source: input.source,
+			sourceTranscriptRevision: input.sourceTranscriptRevision,
+			existingOtherBytes,
+		})
+
+		const nowIso = new Date().toISOString()
+		let created = false
+		let changed = false
+		let savedDoc: MeetingDocRecord | null = null
+		const wasContext = existing?.kind === 'context'
+
+		this.transaction(() => {
+			const row = this.db
+				.prepare(
+					`SELECT meeting_id, slug, kind, title, content, source, revision, sort_order,
+						source_transcript_revision, created_at, updated_at
+					 FROM meeting_docs WHERE meeting_id = ? AND slug = ?`,
+				)
+				.get(meetingId, validated.slug) as Record<string, unknown> | undefined
+			const cur = row ? this.mapMeetingDocRow(row) : null
+			const currentRev = cur?.revision ?? 0
+
+			if (input.ifMatchRevision !== undefined) {
+				if (input.ifMatchRevision !== currentRev) {
+					throw new OpenPlatformConflictError(
+						'CAS_MISMATCH',
+						`Document '${validated.slug}' revision mismatch: expected ${input.ifMatchRevision}, current is ${currentRev}`,
+						currentRev,
+					)
+				}
+			}
+
+			const nextSortOrder =
+				typeof input.sortOrder === 'number' && Number.isFinite(input.sortOrder)
+					? Math.round(input.sortOrder)
+					: (cur?.sortOrder ?? currentDocs.length + 1)
+
+			if (
+				cur &&
+				cur.kind === validated.kind &&
+				cur.title === validated.title &&
+				cur.content === validated.content &&
+				cur.source === validated.source &&
+				cur.sortOrder === nextSortOrder &&
+				cur.sourceTranscriptRevision === validated.sourceTranscriptRevision
+			) {
+				savedDoc = cur
+				return
+			}
+
+			const tombstone = this.db
+				.prepare(
+					'SELECT last_revision FROM meeting_doc_tombstones WHERE meeting_id = ? AND slug = ?',
+				)
+				.get(meetingId, validated.slug) as { last_revision: number } | undefined
+
+			const nextRevision = cur
+				? cur.revision + 1
+				: Math.max(Number(tombstone?.last_revision ?? 0), 0) + 1
+			const createdAt = cur?.createdAt ?? nowIso
+			created = !cur
+			changed = true
+
+			this.db
+				.prepare(
+					`INSERT INTO meeting_docs (
+						meeting_id, slug, kind, title, content, source, revision, sort_order,
+						source_transcript_revision, created_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(meeting_id, slug) DO UPDATE SET
+						kind = excluded.kind,
+						title = excluded.title,
+						content = excluded.content,
+						source = excluded.source,
+						revision = excluded.revision,
+						sort_order = excluded.sort_order,
+						source_transcript_revision = excluded.source_transcript_revision,
+						updated_at = excluded.updated_at`,
+				)
+				.run(
+					meetingId,
+					validated.slug,
+					validated.kind,
+					validated.title,
+					validated.content,
+					validated.source,
+					nextRevision,
+					nextSortOrder,
+					validated.sourceTranscriptRevision ?? null,
+					createdAt,
+					nowIso,
+				)
+
+			if (tombstone) {
+				this.db
+					.prepare('DELETE FROM meeting_doc_tombstones WHERE meeting_id = ? AND slug = ?')
+					.run(meetingId, validated.slug)
+			}
+
+			this.db
+				.prepare(
+					'UPDATE meetings SET doc_generation = doc_generation + 1, updated_at = ? WHERE id = ?',
+				)
+				.run(nowIso, meetingId)
+
+			this.refreshFtsForMeeting(meetingId)
+			this.markSyncDirty('meeting', meetingId, 'upsert')
+
+			savedDoc = {
+				meetingId,
+				slug: validated.slug,
+				kind: validated.kind,
+				title: validated.title,
+				content: validated.content,
+				source: validated.source,
+				revision: nextRevision,
+				sortOrder: nextSortOrder,
+				byteLength: validated.byteLength,
+				...(validated.sourceTranscriptRevision !== undefined
+					? { sourceTranscriptRevision: validated.sourceTranscriptRevision }
+					: {}),
+				createdAt,
+				updatedAt: nowIso,
+			}
+		})
+
+		const finalDoc = savedDoc as unknown as MeetingDocRecord
+		if (changed) {
+			this.writeMeetingDocFile(meetingRow.dir_name, finalDoc)
+			if (finalDoc.kind === 'context' || wasContext) {
+				const summary = this.getMeetingSummary(meetingId)
+				if (summary) {
+					this.writeMeetingMetaAndContext(summary, this.loadAnnotationsForMeeting(meetingId))
+				}
+			}
+		}
+
+		return { created, changed, doc: finalDoc }
+	}
+
+	deleteMeetingDoc(
+		meetingId: string,
+		slug: string,
+		options?: { ifMatchRevision?: number },
+	): DeleteMeetingDocResult {
+		const cleanSlug = validateDocSlug(slug)
+		const meetingRow = this.db
+			.prepare('SELECT id, dir_name FROM meetings WHERE id = ?')
+			.get(meetingId) as { id: string; dir_name: string } | undefined
+		if (!meetingRow) {
+			throw new OpenPlatformNotFoundError('MEETING_NOT_FOUND', `Meeting not found: ${meetingId}`)
+		}
+
+		const nowIso = new Date().toISOString()
+		let lastRevision = 0
+		let wasContext = false
+
+		this.transaction(() => {
+			const existing = this.db
+				.prepare('SELECT kind, revision FROM meeting_docs WHERE meeting_id = ? AND slug = ?')
+				.get(meetingId, cleanSlug) as { kind: string; revision: number } | undefined
+			if (!existing) {
+				throw new OpenPlatformNotFoundError(
+					'DOC_NOT_FOUND',
+					`Document '${cleanSlug}' not found in meeting '${meetingId}'`,
+				)
+			}
+			const currentRev = Number(existing.revision)
+			if (options?.ifMatchRevision !== undefined && options.ifMatchRevision !== currentRev) {
+				throw new OpenPlatformConflictError(
+					'CAS_MISMATCH',
+					`Document '${cleanSlug}' revision mismatch: expected ${options.ifMatchRevision}, current is ${currentRev}`,
+					currentRev,
+				)
+			}
+			lastRevision = currentRev
+			wasContext = existing.kind === 'context'
+
+			this.db
+				.prepare('DELETE FROM meeting_docs WHERE meeting_id = ? AND slug = ?')
+				.run(meetingId, cleanSlug)
+			this.db
+				.prepare(
+					`INSERT INTO meeting_doc_tombstones (meeting_id, slug, last_revision, deleted_at)
+					 VALUES (?, ?, ?, ?)
+					 ON CONFLICT(meeting_id, slug) DO UPDATE SET
+						last_revision = MAX(meeting_doc_tombstones.last_revision, excluded.last_revision),
+						deleted_at = excluded.deleted_at`,
+				)
+				.run(meetingId, cleanSlug, lastRevision, nowIso)
+			this.db
+				.prepare(
+					'UPDATE meetings SET doc_generation = doc_generation + 1, updated_at = ? WHERE id = ?',
+				)
+				.run(nowIso, meetingId)
+
+			this.refreshFtsForMeeting(meetingId)
+			this.markSyncDirty('meeting', meetingId, 'upsert')
+		})
+
+		rmSync(join(this.meetingDir(meetingRow.dir_name), 'docs', `${cleanSlug}.md`), { force: true })
+		if (wasContext) {
+			const summary = this.getMeetingSummary(meetingId)
+			if (summary) {
+				this.writeMeetingMetaAndContext(summary, this.loadAnnotationsForMeeting(meetingId))
+			}
+		}
+
+		return { deleted: true, slug: cleanSlug, lastRevision }
+	}
+
+	private refreshFtsForMeeting(id: string): void {
+		rebuildMeetingFtsRow(this.db, id)
 	}
 
 	private deleteFtsForMeeting(id: string): void {
@@ -3139,7 +3720,8 @@ export class WorkspaceVault {
 			this.db
 				.prepare(
 					`UPDATE meetings
-					 SET status = ?, mode = ?, duration_sec = ?, translation_json = ?, languages = ?, updated_at = ?
+					 SET status = ?, mode = ?, duration_sec = ?, translation_json = ?, languages = ?,
+					     meta_revision = meta_revision + 1, updated_at = ?
 					 WHERE id = ?`,
 				)
 				.run(status, mode, durationSec, JSON.stringify(translation), languages, updatedAt, id)
@@ -3169,13 +3751,15 @@ export class WorkspaceVault {
 				 FROM meetings m
 				 LEFT JOIN meetings p ON p.id = m.parent_meeting_id
 				 LEFT JOIN meeting_series s ON s.id = m.series_id
+				 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
 				 LEFT JOIN sync_entities se ON se.entity_type = 'meeting' AND se.entity_id = m.id AND se.deleted_at IS NULL
 				 WHERE m.id = ?`,
 			)
 			.get(id) as Record<string, unknown> | undefined
 		if (!row) return null
 		const tagMap = this.loadTagIdsByMeetings([id])
-		return this.mapSummaryRow(row, tagMap.get(id) ?? [])
+		const docSlugsMap = this.loadDocSlugsByMeetings([id])
+		return this.mapSummaryRow(row, tagMap.get(id) ?? [], docSlugsMap.get(id) ?? [])
 	}
 
 	private renderSafeContextMarkdown(
@@ -3227,16 +3811,34 @@ export class WorkspaceVault {
 	): MeetingSummary {
 		const dir = this.meetingDir(summary.dirName)
 		const tagNameMap = new Map(this.listTags().map((t) => [t.id, t.name]))
-		const contextState =
-			externalTailOverride === undefined ? this.readExternalContextState(summary.dirName) : null
-		const externalTail =
-			externalTailOverride !== undefined ? externalTailOverride : (contextState?.rawTail ?? '')
-		const externalTailVerbatim = contextState?.status === 'corrupted'
-		const expectedSections = externalTailVerbatim
-			? undefined
-			: externalTailOverride !== undefined
-				? parseExternalContextSections(externalTailOverride).sections
-				: contextState?.sections
+		let externalTail = ''
+		let externalTailVerbatim = false
+		let expectedSections: ExternalContextSection[] | undefined
+		if (externalTailOverride !== undefined) {
+			externalTail = externalTailOverride
+			expectedSections = parseExternalContextSections(externalTailOverride).sections
+		} else {
+			const ctxFromDocs = this.buildContextSectionsFromDocs(summary.id)
+			if (ctxFromDocs.hasRawLegacy) {
+				externalTail = ctxFromDocs.rawLegacyTail
+				externalTailVerbatim = true
+			} else if (ctxFromDocs.sections.length > 0) {
+				const hasUnsafeSection = ctxFromDocs.sections.some(
+					(sec) =>
+						hasUnclosedCodeFence(sec.content) ||
+						parseExternalContextSections(sec.content).status !== 'empty',
+				)
+				if (hasUnsafeSection) {
+					externalTail = ctxFromDocs.sections
+						.map((sec) => `## ${sec.title ?? sec.id}\n\n${sec.content.trim()}`)
+						.join('\n\n')
+					externalTailVerbatim = true
+				} else {
+					externalTail = serializeExternalContextTail(ctxFromDocs.sections)
+					expectedSections = ctxFromDocs.sections
+				}
+			}
+		}
 		const renderedContext = this.renderSafeContextMarkdown(
 			{
 				title: summary.title,
@@ -3259,8 +3861,8 @@ export class WorkspaceVault {
 			expectedSections,
 			externalTailVerbatim,
 		)
-		writeFileSync(join(dir, 'meta.json'), `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
-		writeFileSync(join(dir, 'context.md'), renderedContext, 'utf8')
+		atomicWriteFileSync(join(dir, 'meta.json'), `${JSON.stringify(summary, null, 2)}\n`)
+		atomicWriteFileSync(join(dir, 'context.md'), renderedContext)
 		return summary
 	}
 
@@ -3306,7 +3908,7 @@ export class WorkspaceVault {
 		this.transaction(() => {
 			this.db
 				.prepare(
-					'UPDATE meetings SET title = ?, description = ?, series_id = ?, snippet = ?, updated_at = ? WHERE id = ?',
+					'UPDATE meetings SET title = ?, description = ?, series_id = ?, snippet = ?, meta_revision = meta_revision + 1, updated_at = ? WHERE id = ?',
 				)
 				.run(nextTitle, nextDescription, nextSeriesId, nextSnippet, updatedAt, id)
 
@@ -3380,6 +3982,7 @@ export class WorkspaceVault {
 				 FROM meetings m
 				 LEFT JOIN meetings p ON p.id = m.parent_meeting_id
 				 LEFT JOIN meeting_series s ON s.id = m.series_id
+				 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
 				 LEFT JOIN sync_entities se ON se.entity_type = 'meeting' AND se.entity_id = m.id AND se.deleted_at IS NULL
 				 WHERE m.external_key = ?`,
 			)
@@ -3387,7 +3990,8 @@ export class WorkspaceVault {
 		if (!row) return null
 		const id = String(row.id)
 		const tagMap = this.loadTagIdsByMeetings([id])
-		return this.mapSummaryRow(row, tagMap.get(id) ?? [])
+		const docSlugsMap = this.loadDocSlugsByMeetings([id])
+		return this.mapSummaryRow(row, tagMap.get(id) ?? [], docSlugsMap.get(id) ?? [])
 	}
 
 	resolveMeetingIdOrExternalKey(idOrKey: string): MeetingSummary | null {
@@ -3406,14 +4010,125 @@ export class WorkspaceVault {
 		return annRows.map(mapAnnotationRow)
 	}
 
+	private syncContextDocsFromLegacySections(
+		meetingId: string,
+		sections: readonly ExternalContextSection[],
+		nowIso: string,
+	): void {
+		const existingContextDocs = this.listMeetingDocs(meetingId, { kind: 'context' })
+		const existingBySlug = new Map(existingContextDocs.map((d) => [d.slug, d]))
+		const seenSlugs = new Set<string>()
+		const upsertStmt = this.db.prepare(
+			`INSERT INTO meeting_docs (
+				meeting_id, slug, kind, title, content, source, revision, sort_order,
+				source_transcript_revision, created_at, updated_at
+			) VALUES (?, ?, 'context', ?, ?, ?, ?, ?, NULL, ?, ?)
+			ON CONFLICT(meeting_id, slug) DO UPDATE SET
+				kind = 'context',
+				title = excluded.title,
+				content = excluded.content,
+				source = excluded.source,
+				revision = excluded.revision,
+				sort_order = excluded.sort_order,
+				updated_at = excluded.updated_at`,
+		)
+
+		for (let idx = 0; idx < sections.length; idx++) {
+			const sec = sections[idx]
+			if (!sec) continue
+			const slug = validateDocSlug(sec.id.trim().toLowerCase())
+			seenSlugs.add(slug)
+			const prev = existingBySlug.get(slug)
+			const tombstone = this.db
+				.prepare(
+					'SELECT last_revision FROM meeting_doc_tombstones WHERE meeting_id = ? AND slug = ?',
+				)
+				.get(meetingId, slug) as { last_revision: number } | undefined
+			const title = (sec.title ?? '').trim() || slug
+			const content = sec.content.replace(/\r\n/g, '\n')
+			const sortOrder = idx + 1
+			const changed =
+				!prev || prev.title !== title || prev.content !== content || prev.sortOrder !== sortOrder
+			const nextRev = prev
+				? changed
+					? prev.revision + 1
+					: prev.revision
+				: Math.max(Number(tombstone?.last_revision ?? 0), 0) + 1
+			const updatedAt = changed ? (sec.updatedAt ?? nowIso) : prev.updatedAt
+			upsertStmt.run(
+				meetingId,
+				slug,
+				title,
+				content,
+				prev?.source || 'external-context',
+				nextRev,
+				sortOrder,
+				prev?.createdAt ?? updatedAt,
+				updatedAt,
+			)
+			if (tombstone) {
+				this.db
+					.prepare('DELETE FROM meeting_doc_tombstones WHERE meeting_id = ? AND slug = ?')
+					.run(meetingId, slug)
+			}
+		}
+
+		for (const prev of existingContextDocs) {
+			if (!seenSlugs.has(prev.slug)) {
+				this.db
+					.prepare('DELETE FROM meeting_docs WHERE meeting_id = ? AND slug = ?')
+					.run(meetingId, prev.slug)
+				this.db
+					.prepare(
+						`INSERT INTO meeting_doc_tombstones (meeting_id, slug, last_revision, deleted_at)
+						 VALUES (?, ?, ?, ?)
+						 ON CONFLICT(meeting_id, slug) DO UPDATE SET
+							last_revision = MAX(meeting_doc_tombstones.last_revision, excluded.last_revision),
+							deleted_at = excluded.deleted_at`,
+					)
+					.run(meetingId, prev.slug, prev.revision, nowIso)
+			}
+		}
+		this.db
+			.prepare('UPDATE meetings SET doc_generation = doc_generation + 1 WHERE id = ?')
+			.run(meetingId)
+	}
+
+	private validateNonCaptureStatus(
+		requested: MeetingStatus | undefined,
+		current: MeetingStatus,
+		isRecordingActive: boolean,
+	): MeetingStatus {
+		if (requested === undefined) return current
+		if (requested !== 'pre' && requested !== 'completed') {
+			throw new OpenPlatformValidationError(
+				'INVALID_STATUS',
+				`Status '${requested}' can only be set by capture lifecycle commands`,
+			)
+		}
+		if (isRecordingActive || current === 'live' || current === 'paused') {
+			throw new OpenPlatformConflictError(
+				'RECORDING_ACTIVE',
+				'Cannot mutate status while recording capture is active',
+			)
+		}
+		return requested
+	}
+
 	upsertMeetingByExternalKey(
 		input: UpsertMeetingInput,
-		options?: { isEditable?: (summary: MeetingSummary) => boolean },
+		options?: { isRecordingActive?: boolean | ((summary: MeetingSummary) => boolean) },
 	): UpsertMeetingResult {
 		const externalKey = normalizeExternalKey(input.externalKey)
 		const existing = this.findMeetingByExternalKey(externalKey)
 
 		if (!existing) {
+			if (input.status !== undefined && input.status !== 'pre' && input.status !== 'completed') {
+				throw new OpenPlatformValidationError(
+					'INVALID_STATUS',
+					`Status '${String(input.status)}' is not valid on upsert`,
+				)
+			}
 			validateScheduledRange(input.scheduledStartAt, input.scheduledEndAt)
 			if (input.attendees !== undefined) {
 				normalizeAttendees(input.attendees)
@@ -3435,6 +4150,7 @@ export class WorkspaceVault {
 			const created = this.createMeeting({
 				title: input.title,
 				scene: input.scene,
+				status: input.status,
 				mode: input.mode,
 				seriesId,
 				tagIds: resolvedTagIds,
@@ -3451,61 +4167,36 @@ export class WorkspaceVault {
 			return { created: true, changed: true, skippedFields: [], meeting: summary }
 		}
 
-		const editable = options?.isEditable ? options.isEditable(existing) : existing.status === 'pre'
-		const skippedFields: string[] = []
-		const recordSkipped = (cond: boolean, field: string) => {
-			if (cond) skippedFields.push(field)
-		}
-
-		if (!editable) {
-			recordSkipped(input.title !== undefined, 'title')
-			recordSkipped(input.scene !== undefined, 'scene')
-			recordSkipped(input.mode !== undefined, 'mode')
-			recordSkipped(input.scheduledStartAt !== undefined, 'scheduledStartAt')
-			recordSkipped(input.scheduledEndAt !== undefined, 'scheduledEndAt')
-			recordSkipped(input.agenda !== undefined, 'agenda')
-			recordSkipped(input.description !== undefined, 'description')
-			recordSkipped(input.seriesId !== undefined || input.seriesName !== undefined, 'seriesId')
-			recordSkipped(input.tagIds !== undefined || input.tagNames !== undefined, 'tagIds')
-			recordSkipped(input.attendees !== undefined, 'attendees')
-
-			const nextAttendance =
-				input.attendance !== undefined
-					? normalizeAttendance(input.attendance)
-					: (existing.attendance ?? 'attending')
-			const attendanceChanged = nextAttendance !== (existing.attendance ?? 'attending')
-			const metaMerge =
-				input.metadata !== undefined
-					? shallowMergeMetadata(existing.metadata, input.metadata, MAX_METADATA_BYTES)
-					: { merged: existing.metadata ?? {}, changed: false }
-
-			if (!metaMerge.changed && !attendanceChanged) {
-				return { created: false, changed: false, skippedFields, meeting: existing }
-			}
-			const updatedAt = new Date().toISOString()
-			this.transaction(() => {
-				this.db
-					.prepare(
-						'UPDATE meetings SET attendance = ?, metadata_json = ?, updated_at = ? WHERE id = ?',
-					)
-					.run(nextAttendance, JSON.stringify(metaMerge.merged), updatedAt, existing.id)
-				this.markSyncDirty('meeting', existing.id, 'upsert')
-			})
-			const updated = this.getMeetingSummary(existing.id) as MeetingSummary
-			writeFileSync(
-				join(this.meetingDir(updated.dirName), 'meta.json'),
-				`${JSON.stringify(updated, null, 2)}\n`,
-				'utf8',
+		const currentMetaRev = existing.metaRevision ?? 1
+		if (input.ifMatchRevision !== undefined && input.ifMatchRevision !== currentMetaRev) {
+			throw new OpenPlatformConflictError(
+				'CAS_MISMATCH',
+				`Meeting metadata revision mismatch: expected ${input.ifMatchRevision}, current is ${currentMetaRev}`,
+				currentMetaRev,
 			)
-			return { created: false, changed: true, skippedFields, meeting: updated }
 		}
+
+		const recordingActive =
+			typeof options?.isRecordingActive === 'function'
+				? options.isRecordingActive(existing)
+				: (options?.isRecordingActive ??
+					(existing.status === 'live' || existing.status === 'paused'))
+		const skippedFields: string[] = []
+		const nextStatus = this.validateNonCaptureStatus(input.status, existing.status, recordingActive)
 
 		const nextTitle =
 			typeof input.title === 'string' && input.title.trim()
 				? input.title.trim().slice(0, 120)
 				: existing.title
 		const nextScene = input.scene ?? existing.scene
-		const nextMode = input.mode ?? existing.mode
+		let nextMode = existing.mode
+		if (input.mode !== undefined) {
+			if (recordingActive) {
+				skippedFields.push('mode')
+			} else {
+				nextMode = input.mode
+			}
+		}
 		const nextAgenda = input.agenda !== undefined ? input.agenda.trim() : existing.agenda
 		const nextDescription =
 			input.description !== undefined
@@ -3559,7 +4250,12 @@ export class WorkspaceVault {
 		}
 
 		const tagNameMapPre = new Map(this.listTags().map((t) => [t.id, t.name]))
-		const currentCtxState = this.readExternalContextState(existing.dirName)
+		const ctxFromDocs = this.buildContextSectionsFromDocs(existing.id)
+		const preTail = ctxFromDocs.hasRawLegacy
+			? ctxFromDocs.rawLegacyTail
+			: ctxFromDocs.sections.length > 0
+				? serializeExternalContextTail(ctxFromDocs.sections)
+				: ''
 		this.renderSafeContextMarkdown(
 			{
 				title: nextTitle,
@@ -3572,15 +4268,15 @@ export class WorkspaceVault {
 					.map((tid) => tagNameMapPre.get(tid))
 					.filter((v): v is string => Boolean(v)),
 				annotations: this.loadAnnotationsForMeeting(existing.id),
-				...(currentCtxState.rawTail
+				...(preTail
 					? {
-							externalTail: currentCtxState.rawTail,
-							...(currentCtxState.status === 'corrupted' ? { externalTailVerbatim: true } : {}),
+							externalTail: preTail,
+							...(ctxFromDocs.hasRawLegacy ? { externalTailVerbatim: true } : {}),
 						}
 					: {}),
 			},
-			currentCtxState.status === 'corrupted' ? undefined : currentCtxState.sections,
-			currentCtxState.status === 'corrupted',
+			ctxFromDocs.hasRawLegacy ? undefined : ctxFromDocs.sections,
+			ctxFromDocs.hasRawLegacy,
 		)
 		if (pendingSeriesCreateName) {
 			nextSeriesId = this.createSeries(pendingSeriesCreateName).id
@@ -3592,6 +4288,7 @@ export class WorkspaceVault {
 		const fieldsChanged =
 			nextTitle !== existing.title ||
 			nextScene !== existing.scene ||
+			nextStatus !== existing.status ||
 			nextMode !== existing.mode ||
 			nextAgenda !== existing.agenda ||
 			nextDescription !== existing.description ||
@@ -3604,7 +4301,7 @@ export class WorkspaceVault {
 			metaMerge.changed
 
 		if (!fieldsChanged) {
-			return { created: false, changed: false, skippedFields: [], meeting: existing }
+			return { created: false, changed: false, skippedFields, meeting: existing }
 		}
 
 		const nextSnippet = nextDescription
@@ -3618,14 +4315,15 @@ export class WorkspaceVault {
 			this.db
 				.prepare(
 					`UPDATE meetings
-					 SET title = ?, scene = ?, mode = ?, series_id = ?, agenda = ?, description = ?,
+					 SET title = ?, scene = ?, status = ?, mode = ?, series_id = ?, agenda = ?, description = ?,
 					     snippet = ?, scheduled_start_at = ?, scheduled_end_at = ?, attendance = ?,
-					     attendees_json = ?, metadata_json = ?, updated_at = ?
+					     attendees_json = ?, metadata_json = ?, meta_revision = meta_revision + 1, updated_at = ?
 					 WHERE id = ?`,
 				)
 				.run(
 					nextTitle,
 					nextScene,
+					nextStatus,
 					nextMode,
 					nextSeriesId,
 					nextAgenda,
@@ -3653,32 +4351,44 @@ export class WorkspaceVault {
 			const detail = this.getMeeting(existing.id)
 			if (detail) {
 				const dir = this.meetingDir(detail.dirName)
-				writeFileSync(
+				atomicWriteFileSync(
 					join(dir, 'transcript.md'),
 					serializeTranscriptToMarkdown(detail.title, detail.turns),
-					'utf8',
 				)
-				writeFileSync(
+				atomicWriteFileSync(
 					join(dir, 'notes.md'),
 					serializeNotesToMarkdown(detail.title, detail.notes),
-					'utf8',
 				)
 			}
 		}
-		return { created: false, changed: true, skippedFields: [], meeting: updated }
+		return { created: false, changed: true, skippedFields, meeting: updated }
 	}
 
 	updateMeetingOpenMeta(
 		idOrKey: string,
 		patch: OpenMeetingPatchInput,
-		options?: { isEditable?: (summary: MeetingSummary) => boolean },
+		options?: { isRecordingActive?: boolean | ((summary: MeetingSummary) => boolean) },
 	): OpenMeetingPatchResult {
 		const existing = this.resolveMeetingIdOrExternalKey(idOrKey)
 		if (!existing) {
 			throw new OpenPlatformNotFoundError('MEETING_NOT_FOUND', `Meeting not found: ${idOrKey}`)
 		}
-		const editable = options?.isEditable ? options.isEditable(existing) : existing.status === 'pre'
+		const currentMetaRev = existing.metaRevision ?? 1
+		if (patch.ifMatchRevision !== undefined && patch.ifMatchRevision !== currentMetaRev) {
+			throw new OpenPlatformConflictError(
+				'CAS_MISMATCH',
+				`Meeting metadata revision mismatch: expected ${patch.ifMatchRevision}, current is ${currentMetaRev}`,
+				currentMetaRev,
+			)
+		}
+
+		const recordingActive =
+			typeof options?.isRecordingActive === 'function'
+				? options.isRecordingActive(existing)
+				: (options?.isRecordingActive ??
+					(existing.status === 'live' || existing.status === 'paused'))
 		const skippedFields: string[] = []
+		const nextStatus = this.validateNonCaptureStatus(patch.status, existing.status, recordingActive)
 
 		const nextTitle =
 			typeof patch.title === 'string' && patch.title.trim()
@@ -3705,70 +4415,61 @@ export class WorkspaceVault {
 			: existing.tagIds
 		const metaMerge = shallowMergeMetadata(existing.metadata, patch.metadata, MAX_METADATA_BYTES)
 
-		let nextScene = existing.scene
-		let nextAgenda = existing.agenda
-		let nextDescription = existing.description
+		const nextScene = patch.scene !== undefined ? patch.scene : existing.scene
+		const nextAgenda = patch.agenda !== undefined ? patch.agenda.trim() : existing.agenda
+		const nextDescription =
+			patch.description !== undefined
+				? normalizeMeetingDescription(patch.description)
+				: existing.description
 		let nextMode = existing.mode
-		let nextScheduledStart = existing.scheduledStartAt
-		let nextScheduledEnd = existing.scheduledEndAt
-		let nextAttendees = existing.attendees ?? []
-		let attendeesChanged = false
+		if (patch.mode !== undefined) {
+			if (recordingActive) {
+				skippedFields.push('mode')
+			} else {
+				nextMode = patch.mode
+			}
+		}
+
+		const candidateStart =
+			patch.scheduledStartAt === null
+				? undefined
+				: patch.scheduledStartAt !== undefined
+					? patch.scheduledStartAt
+					: existing.scheduledStartAt
+		const candidateEnd =
+			patch.scheduledEndAt === null
+				? undefined
+				: patch.scheduledEndAt !== undefined
+					? patch.scheduledEndAt
+					: existing.scheduledEndAt
+		const range = validateScheduledRange(candidateStart, candidateEnd)
+		const nextScheduledStart = range.scheduledStartAt
+		const nextScheduledEnd = range.scheduledEndAt
+		const nextAttendees =
+			patch.attendees !== undefined
+				? this.resolveAndSyncMeetingAttendees(patch.attendees)
+				: (existing.attendees ?? [])
+		const attendeesChanged =
+			patch.attendees !== undefined && !canonicalJsonEqual(existing.attendees ?? [], nextAttendees)
 		const nextAttendance: MeetingAttendance =
 			patch.attendance !== undefined
 				? normalizeAttendance(patch.attendance)
 				: (existing.attendance ?? 'attending')
 
-		if (editable) {
-			if (patch.scene !== undefined) nextScene = patch.scene
-			if (patch.agenda !== undefined) nextAgenda = patch.agenda.trim()
-			if (patch.description !== undefined) {
-				nextDescription = normalizeMeetingDescription(patch.description)
-			}
-			if (patch.mode !== undefined) {
-				nextMode = patch.mode
-			}
-			const candidateStart =
-				patch.scheduledStartAt === null
-					? undefined
-					: patch.scheduledStartAt !== undefined
-						? patch.scheduledStartAt
-						: existing.scheduledStartAt
-			const candidateEnd =
-				patch.scheduledEndAt === null
-					? undefined
-					: patch.scheduledEndAt !== undefined
-						? patch.scheduledEndAt
-						: existing.scheduledEndAt
-			const range = validateScheduledRange(candidateStart, candidateEnd)
-			nextScheduledStart = range.scheduledStartAt
-			nextScheduledEnd = range.scheduledEndAt
-			if (patch.attendees !== undefined) {
-				nextAttendees = this.resolveAndSyncMeetingAttendees(patch.attendees)
-				attendeesChanged = !canonicalJsonEqual(existing.attendees ?? [], nextAttendees)
-			}
-		} else {
-			if (patch.scene !== undefined) skippedFields.push('scene')
-			if (patch.agenda !== undefined) skippedFields.push('agenda')
-			if (patch.description !== undefined) skippedFields.push('description')
-			if (patch.mode !== undefined) skippedFields.push('mode')
-			if (patch.scheduledStartAt !== undefined) skippedFields.push('scheduledStartAt')
-			if (patch.scheduledEndAt !== undefined) skippedFields.push('scheduledEndAt')
-			if (patch.attendees !== undefined) skippedFields.push('attendees')
-		}
-
-		let contextUpdate: { rawTail: string; changed: boolean; count: number } | null = null
+		let contextUpdate: {
+			sections: ExternalContextSection[]
+			rawTail: string
+			changed: boolean
+			count: number
+		} | null = null
 		if (patch.context !== undefined) {
-			let currentContextMd: string
-			try {
-				currentContextMd = readFileSync(
-					join(this.meetingDir(existing.dirName), 'context.md'),
-					'utf8',
-				)
-			} catch {
-				currentContextMd = ''
-			}
-			const applied = applyExternalContextUpdate(currentContextMd, patch.context)
+			const ctxFromDocs = this.buildContextSectionsFromDocs(existing.id)
+			const currentTail = ctxFromDocs.hasRawLegacy
+				? ctxFromDocs.rawLegacyTail
+				: serializeExternalContextTail(ctxFromDocs.sections)
+			const applied = applyExternalContextUpdate(currentTail, patch.context)
 			contextUpdate = {
+				sections: applied.sections,
 				rawTail: applied.rawTail,
 				changed: applied.changed,
 				count: applied.sections.length,
@@ -3779,6 +4480,7 @@ export class WorkspaceVault {
 		const dbChanged =
 			nextTitle !== existing.title ||
 			nextScene !== existing.scene ||
+			nextStatus !== existing.status ||
 			nextSeriesId !== (existing.seriesId ?? null) ||
 			tagsChanged ||
 			nextMode !== existing.mode ||
@@ -3812,14 +4514,15 @@ export class WorkspaceVault {
 			this.db
 				.prepare(
 					`UPDATE meetings
-					 SET title = ?, scene = ?, mode = ?, description = ?, agenda = ?, series_id = ?, snippet = ?,
+					 SET title = ?, scene = ?, status = ?, mode = ?, description = ?, agenda = ?, series_id = ?, snippet = ?,
 					     scheduled_start_at = ?, scheduled_end_at = ?, attendance = ?, attendees_json = ?,
-					     metadata_json = ?, updated_at = ?
+					     metadata_json = ?, meta_revision = meta_revision + CASE WHEN ? THEN 1 ELSE 0 END, updated_at = ?
 					 WHERE id = ?`,
 				)
 				.run(
 					nextTitle,
 					nextScene,
+					nextStatus,
 					nextMode,
 					nextDescription,
 					nextAgenda,
@@ -3830,35 +4533,40 @@ export class WorkspaceVault {
 					nextAttendance,
 					JSON.stringify(nextAttendees),
 					JSON.stringify(metaMerge.merged),
+					dbChanged ? 1 : 0,
 					updatedAt,
 					existing.id,
 				)
 			if (hasTagPatch) {
 				this.replaceMeetingTags(existing.id, nextTagIds)
 			}
+			if (contextUpdate?.changed) {
+				this.syncContextDocsFromLegacySections(existing.id, contextUpdate.sections, updatedAt)
+			}
 			const updatedSummary = this.getMeetingSummary(existing.id) as MeetingSummary
 			const annotations = this.loadAnnotationsForMeeting(existing.id)
-			this.writeMeetingMetaAndContext(
-				updatedSummary,
-				annotations,
-				contextUpdate ? contextUpdate.rawTail : undefined,
-			)
+			this.writeMeetingMetaAndContext(updatedSummary, annotations)
 			this.refreshFtsForMeeting(existing.id)
 			this.markSyncDirty('meeting', existing.id, 'upsert')
 		})
 
 		const detail = this.getMeeting(existing.id) as MeetingDetail
+		if (contextUpdate?.changed) {
+			for (const doc of detail.docs ?? []) {
+				if (doc.kind === 'context') {
+					this.writeMeetingDocFile(detail.dirName, doc)
+				}
+			}
+		}
 		if (nextTitle !== existing.title) {
 			const dir = this.meetingDir(detail.dirName)
-			writeFileSync(
+			atomicWriteFileSync(
 				join(dir, 'transcript.md'),
 				serializeTranscriptToMarkdown(detail.title, detail.turns),
-				'utf8',
 			)
-			writeFileSync(
+			atomicWriteFileSync(
 				join(dir, 'notes.md'),
 				serializeNotesToMarkdown(detail.title, detail.notes),
-				'utf8',
 			)
 		}
 		return {
@@ -3866,6 +4574,505 @@ export class WorkspaceVault {
 			skippedFields,
 			meeting: detail,
 			...(contextUpdate ? { contextSectionsCount: contextUpdate.count } : {}),
+		}
+	}
+
+	getMeetingRevisions(meetingId: string): MeetingRevisions | null {
+		const row = this.db
+			.prepare(
+				`SELECT m.meta_revision, m.transcript_revision, m.doc_generation,
+					COALESCE(d.notes_revision, 0) AS notes_revision,
+					COALESCE(d.workspace_revision, 1) AS workspace_revision
+				 FROM meetings m
+				 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
+				 WHERE m.id = ?`,
+			)
+			.get(meetingId) as Record<string, unknown> | undefined
+		if (!row) return null
+		return {
+			metaRevision: Number(row.meta_revision ?? 1),
+			transcriptRevision: Number(row.transcript_revision ?? 0),
+			notesRevision: Number(row.notes_revision ?? 0),
+			workspaceRevision: Number(row.workspace_revision ?? 1),
+			docGeneration: Number(row.doc_generation ?? 0),
+		}
+	}
+
+	getMeetingTranscriptPage(
+		meetingId: string,
+		options?: { offset?: number; limit?: number; track?: AudioTrack },
+	): TranscriptPageResult | null {
+		const mtg = this.db
+			.prepare('SELECT id, transcript_revision FROM meetings WHERE id = ?')
+			.get(meetingId) as { id: string; transcript_revision: number } | undefined
+		if (!mtg) return null
+
+		const offset = Math.max(0, Math.floor(options?.offset ?? 0))
+		const limit = Math.min(1000, Math.max(1, Math.floor(options?.limit ?? 200)))
+		const trackFilter = options?.track
+
+		const countRow = trackFilter
+			? (this.db
+					.prepare('SELECT COUNT(*) AS c FROM transcript_turns WHERE meeting_id = ? AND track = ?')
+					.get(meetingId, trackFilter) as { c: number })
+			: (this.db
+					.prepare('SELECT COUNT(*) AS c FROM transcript_turns WHERE meeting_id = ?')
+					.get(meetingId) as { c: number })
+		const totalTurns = Number(countRow.c)
+
+		const rows = trackFilter
+			? (this.db
+					.prepare(
+						`SELECT id, track, speaker, at_clock, start_ms, end_ms, text, translation,
+							is_final, refined, overlap, paralinguistics_json
+						 FROM transcript_turns
+						 WHERE meeting_id = ? AND track = ?
+						 ORDER BY seq ASC
+						 LIMIT ? OFFSET ?`,
+					)
+					.all(meetingId, trackFilter, limit, offset) as Array<Record<string, unknown>>)
+			: (this.db
+					.prepare(
+						`SELECT id, track, speaker, at_clock, start_ms, end_ms, text, translation,
+							is_final, refined, overlap, paralinguistics_json
+						 FROM transcript_turns
+						 WHERE meeting_id = ?
+						 ORDER BY seq ASC
+						 LIMIT ? OFFSET ?`,
+					)
+					.all(meetingId, limit, offset) as Array<Record<string, unknown>>)
+
+		const turns = rows.map(mapTurnRow)
+		const complete = !trackFilter && offset === 0 && turns.length >= totalTurns
+		return {
+			revision: Number(mtg.transcript_revision ?? 0),
+			totalTurns,
+			offset,
+			limit,
+			complete,
+			turns,
+		}
+	}
+
+	private loadAllTurns(meetingId: string): TranscriptTurn[] {
+		const rows = this.db
+			.prepare(
+				`SELECT id, track, speaker, at_clock, start_ms, end_ms, text, translation,
+					is_final, refined, overlap, paralinguistics_json
+				 FROM transcript_turns
+				 WHERE meeting_id = ?
+				 ORDER BY seq ASC`,
+			)
+			.all(meetingId) as Array<Record<string, unknown>>
+		return rows.map(mapTurnRow)
+	}
+
+	private commitTranscriptReplacement(
+		meetingId: string,
+		meta: { title: string; dir_name: string; snippet: string; transcript_revision: number },
+		existingTurns: readonly TranscriptTurn[],
+		validatedTurns: readonly TranscriptTurn[],
+		options?: { rewindProgress?: boolean },
+	): { revision: number; turnCount: number; turns: TranscriptTurn[]; progressRewound: boolean } {
+		const nowIso = new Date().toISOString()
+		const nextRevision = Number(meta.transcript_revision ?? 0) + 1
+		let progressRewound = false
+
+		this.db.prepare('DELETE FROM transcript_turns WHERE meeting_id = ?').run(meetingId)
+		const stmt = this.db.prepare(
+			`INSERT INTO transcript_turns (
+				meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms,
+				text, translation, is_final, refined, overlap, paralinguistics_json
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		)
+		validatedTurns.forEach((turn, idx) => {
+			stmt.run(
+				meetingId,
+				turn.id,
+				idx + 1,
+				turn.track,
+				turn.speaker,
+				turn.at,
+				turn.startMs,
+				turn.endMs,
+				turn.text,
+				turn.translation ?? null,
+				turn.final ? 1 : 0,
+				turn.refined ? 1 : 0,
+				turn.overlap ? 1 : 0,
+				turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
+			)
+		})
+
+		const hasEn = validatedTurns.some((t) => /[a-zA-Z]{4,}/.test(t.text))
+		const hasZh = validatedTurns.some((t) => /[\u4e00-\u9fff]/.test(t.text))
+		const languages = hasEn && hasZh ? '中英' : hasEn ? 'English' : '中文'
+		const snippet = validatedTurns[validatedTurns.length - 1]?.text.slice(0, 90) || meta.snippet
+
+		this.db
+			.prepare(
+				`UPDATE meetings
+				 SET turn_count = ?, languages = ?, snippet = ?, transcript_revision = ?, updated_at = ?
+				 WHERE id = ?`,
+			)
+			.run(validatedTurns.length, languages, snippet, nextRevision, nowIso, meetingId)
+
+		if (options?.rewindProgress) {
+			const docRow = this.db
+				.prepare(
+					'SELECT roso_progress_json, notes_revision FROM meeting_documents WHERE meeting_id = ?',
+				)
+				.get(meetingId) as { roso_progress_json?: string; notes_revision?: number } | undefined
+			const curProgress = parseRosoProgress(docRow?.roso_progress_json)
+			const rewound = rewindProgressForTranscriptEdit(existingTurns, validatedTurns, curProgress)
+			const progressChanged =
+				Boolean(rewound && curProgress) &&
+				(rewound?.lastProcessedTurnSeq !== curProgress?.lastProcessedTurnSeq ||
+					rewound?.lastProcessedTurnId !== curProgress?.lastProcessedTurnId)
+			if (progressChanged && rewound) {
+				progressRewound = true
+				const nextProgress: RosoProgressState =
+					Number(docRow?.notes_revision ?? 0) > 0 ? { ...rewound, notesStale: true } : rewound
+				this.db
+					.prepare(
+						'UPDATE meeting_documents SET roso_progress_json = ?, updated_at = ? WHERE meeting_id = ?',
+					)
+					.run(JSON.stringify(nextProgress), nowIso, meetingId)
+			} else if (Number(docRow?.notes_revision ?? 0) > 0) {
+				this.writeRosoNotesStaleFlag(meetingId, true, nowIso)
+			}
+		}
+
+		this.refreshFtsForMeeting(meetingId)
+		this.markSyncDirty('meeting', meetingId, 'upsert')
+
+		return {
+			revision: nextRevision,
+			turnCount: validatedTurns.length,
+			turns: [...validatedTurns],
+			progressRewound,
+		}
+	}
+
+	putMeetingTranscript(
+		meetingId: string,
+		input: PutMeetingTranscriptInput,
+	): { revision: number; turnCount: number; turns: TranscriptTurn[]; progressRewound: boolean } {
+		if (input.completeSnapshot !== true) {
+			throw new SubstrateValidationError(
+				'INCOMPLETE_SNAPSHOT',
+				'PUT /transcript requires completeSnapshot: true to confirm full replacement',
+			)
+		}
+		const meta = this.db
+			.prepare('SELECT title, dir_name, snippet, transcript_revision FROM meetings WHERE id = ?')
+			.get(meetingId) as
+			{ title: string; dir_name: string; snippet: string; transcript_revision: number } | undefined
+		if (!meta) {
+			throw new OpenPlatformNotFoundError('MEETING_NOT_FOUND', `Meeting not found: ${meetingId}`)
+		}
+
+		let result:
+			| { revision: number; turnCount: number; turns: TranscriptTurn[]; progressRewound: boolean }
+			| undefined
+		this.transaction(() => {
+			const freshMeta = this.db
+				.prepare('SELECT title, dir_name, snippet, transcript_revision FROM meetings WHERE id = ?')
+				.get(meetingId) as {
+				title: string
+				dir_name: string
+				snippet: string
+				transcript_revision: number
+			}
+			const currentRev = Number(freshMeta.transcript_revision ?? 0)
+			if (input.ifMatchRevision !== currentRev) {
+				throw new OpenPlatformConflictError(
+					'CAS_MISMATCH',
+					`Transcript revision mismatch: expected ${input.ifMatchRevision}, current is ${currentRev}`,
+					currentRev,
+				)
+			}
+			const existingTurns = this.loadAllTurns(meetingId)
+			const validatedTurns = validateTranscriptTurns(input.turns, {
+				existingTurns,
+				allowTrackDrop: input.allowTrackDrop,
+			})
+			result = this.commitTranscriptReplacement(
+				meetingId,
+				freshMeta,
+				existingTurns,
+				validatedTurns,
+				{ rewindProgress: true },
+			)
+		})
+
+		const finalResult = result as NonNullable<typeof result>
+		atomicWriteFileSync(
+			join(this.meetingDir(meta.dir_name), 'transcript.md'),
+			serializeTranscriptToMarkdown(meta.title, finalResult.turns),
+		)
+		return finalResult
+	}
+
+	patchMeetingTranscript(
+		meetingId: string,
+		input: PatchMeetingTranscriptInput,
+	): { revision: number; turnCount: number; turns: TranscriptTurn[]; progressRewound: boolean } {
+		if (!Array.isArray(input.ops) || input.ops.length === 0) {
+			throw new SubstrateValidationError(
+				'EMPTY_PATCH_OPS',
+				'PATCH /transcript requires at least one op',
+			)
+		}
+		const meta = this.db
+			.prepare('SELECT title, dir_name, snippet, transcript_revision FROM meetings WHERE id = ?')
+			.get(meetingId) as
+			{ title: string; dir_name: string; snippet: string; transcript_revision: number } | undefined
+		if (!meta) {
+			throw new OpenPlatformNotFoundError('MEETING_NOT_FOUND', `Meeting not found: ${meetingId}`)
+		}
+
+		let result:
+			| { revision: number; turnCount: number; turns: TranscriptTurn[]; progressRewound: boolean }
+			| undefined
+		this.transaction(() => {
+			const freshMeta = this.db
+				.prepare('SELECT title, dir_name, snippet, transcript_revision FROM meetings WHERE id = ?')
+				.get(meetingId) as {
+				title: string
+				dir_name: string
+				snippet: string
+				transcript_revision: number
+			}
+			const currentRev = Number(freshMeta.transcript_revision ?? 0)
+			if (input.ifMatchRevision !== undefined && input.ifMatchRevision !== currentRev) {
+				throw new OpenPlatformConflictError(
+					'CAS_MISMATCH',
+					`Transcript revision mismatch: expected ${input.ifMatchRevision}, current is ${currentRev}`,
+					currentRev,
+				)
+			}
+
+			const existingTurns = this.loadAllTurns(meetingId)
+			let working = [...existingTurns]
+
+			for (const op of input.ops) {
+				if (op.op === 'update_turn') {
+					const idx = working.findIndex((t) => t.id === op.turnId)
+					if (idx < 0) {
+						throw new OpenPlatformNotFoundError(
+							'TURN_NOT_FOUND',
+							`Turn '${op.turnId}' not found in meeting '${meetingId}'`,
+						)
+					}
+					const prev = working[idx] as TranscriptTurn
+					const next: TranscriptTurn = {
+						...prev,
+						...(op.patch.text !== undefined ? { text: op.patch.text } : {}),
+						...(op.patch.speaker !== undefined ? { speaker: op.patch.speaker } : {}),
+						...(op.patch.startMs !== undefined ? { startMs: op.patch.startMs } : {}),
+						...(op.patch.endMs !== undefined ? { endMs: op.patch.endMs } : {}),
+						...(op.patch.overlap !== undefined ? { overlap: op.patch.overlap } : {}),
+					}
+					if (op.patch.translation === null) {
+						delete next.translation
+					} else if (op.patch.translation !== undefined) {
+						next.translation = op.patch.translation
+					}
+					if (op.patch.paralinguistics === null) {
+						delete next.paralinguistics
+					} else if (op.patch.paralinguistics !== undefined) {
+						next.paralinguistics = op.patch.paralinguistics
+					}
+					working[idx] = next
+				} else if (op.op === 'delete_turn') {
+					const idx = working.findIndex((t) => t.id === op.turnId)
+					if (idx < 0) {
+						throw new OpenPlatformNotFoundError(
+							'TURN_NOT_FOUND',
+							`Turn '${op.turnId}' not found in meeting '${meetingId}'`,
+						)
+					}
+					working.splice(idx, 1)
+				} else if (op.op === 'insert_turn') {
+					working.push(op.turn)
+				} else if (op.op === 'replace_window') {
+					if (
+						!Number.isFinite(op.fromMs) ||
+						!Number.isFinite(op.toMs) ||
+						op.fromMs < 0 ||
+						op.toMs < op.fromMs
+					) {
+						throw new SubstrateValidationError(
+							'INVALID_WINDOW',
+							`Invalid replace_window range (${op.fromMs}..${op.toMs})`,
+						)
+					}
+					for (const repTurn of op.turns) {
+						if (repTurn.track !== op.track) {
+							throw new SubstrateValidationError(
+								'WINDOW_TRACK_MISMATCH',
+								`Replacement turn '${repTurn.id}' track '${repTurn.track}' does not match window track '${op.track}'`,
+							)
+						}
+					}
+					working = working.filter(
+						(t) => !(t.track === op.track && t.startMs >= op.fromMs && t.startMs < op.toMs),
+					)
+					working.push(...op.turns)
+				}
+			}
+
+			const validatedTurns = validateTranscriptTurns(working, { allowTrackDrop: true })
+			result = this.commitTranscriptReplacement(
+				meetingId,
+				freshMeta,
+				existingTurns,
+				validatedTurns,
+				{ rewindProgress: true },
+			)
+		})
+
+		const finalResult = result as NonNullable<typeof result>
+		atomicWriteFileSync(
+			join(this.meetingDir(meta.dir_name), 'transcript.md'),
+			serializeTranscriptToMarkdown(meta.title, finalResult.turns),
+		)
+		return finalResult
+	}
+
+	putMeetingNotes(
+		meetingId: string,
+		input: PutMeetingNotesInput,
+		options?: { clearNotesStale?: boolean; setNotesStale?: boolean },
+	): {
+		notesRevision: number
+		workspaceRevision: number
+		notes: PostMeetingNotes
+		workspace: WorkspaceDocument
+	} {
+		const row = this.db
+			.prepare(
+				`SELECT m.title, m.dir_name, m.description, m.agenda,
+					d.workspace_json, d.notes_revision, d.workspace_revision
+				 FROM meetings m
+				 JOIN meeting_documents d ON d.meeting_id = m.id
+				 WHERE m.id = ?`,
+			)
+			.get(meetingId) as
+			| {
+					title: string
+					dir_name: string
+					description: string
+					agenda: string
+					workspace_json: string
+					notes_revision: number
+					workspace_revision: number
+			  }
+			| undefined
+		if (!row) {
+			throw new OpenPlatformNotFoundError('MEETING_NOT_FOUND', `Meeting not found: ${meetingId}`)
+		}
+
+		const normalizedNotes = normalizeAndValidateNotes(input)
+		const updatedAt = new Date().toISOString()
+		let nextNotesRev = 0
+		let nextWsRev = 0
+		let nextWorkspace: WorkspaceDocument | null = null
+
+		this.transaction(() => {
+			const fresh = this.db
+				.prepare(
+					'SELECT workspace_json, notes_revision, workspace_revision FROM meeting_documents WHERE meeting_id = ?',
+				)
+				.get(meetingId) as {
+				workspace_json: string
+				notes_revision: number
+				workspace_revision: number
+			}
+			const currentNotesRev = Number(fresh.notes_revision ?? 0)
+			if (input.ifMatchRevision !== undefined && input.ifMatchRevision !== currentNotesRev) {
+				throw new OpenPlatformConflictError(
+					'CAS_MISMATCH',
+					`Notes revision mismatch: expected ${input.ifMatchRevision}, current is ${currentNotesRev}`,
+					currentNotesRev,
+				)
+			}
+
+			const ws = parseJson<WorkspaceDocument>(fresh.workspace_json, {
+				meetingId,
+				revision: 1,
+				executiveSummary: { overview: '', decisions: [], actions: [] },
+				entities: [],
+				timelineNodes: [],
+			})
+			nextNotesRev = currentNotesRev + 1
+			nextWsRev = Math.max(Number(fresh.workspace_revision ?? 1), ws.revision) + 1
+			nextWorkspace = {
+				...ws,
+				revision: nextWsRev,
+				executiveSummary: {
+					overview: normalizedNotes.overview,
+					decisions: normalizedNotes.decisions,
+					actions: normalizedNotes.actions,
+				},
+			}
+
+			const snippet =
+				row.description ||
+				normalizedNotes.overview.slice(0, 90) ||
+				row.agenda.split('\n')[0]?.slice(0, 90) ||
+				''
+
+			this.db
+				.prepare(
+					`UPDATE meetings
+					 SET overview = ?, decisions_json = ?, snippet = ?, updated_at = ?
+					 WHERE id = ?`,
+				)
+				.run(
+					normalizedNotes.overview,
+					JSON.stringify(normalizedNotes.decisions),
+					snippet,
+					updatedAt,
+					meetingId,
+				)
+
+			this.db
+				.prepare(
+					`UPDATE meeting_documents
+					 SET notes_json = ?, workspace_json = ?, notes_revision = ?, workspace_revision = ?, updated_at = ?
+					 WHERE meeting_id = ?`,
+				)
+				.run(
+					JSON.stringify(normalizedNotes),
+					JSON.stringify(nextWorkspace),
+					nextNotesRev,
+					nextWsRev,
+					updatedAt,
+					meetingId,
+				)
+
+			if (options?.setNotesStale) {
+				this.writeRosoNotesStaleFlag(meetingId, true, updatedAt)
+			} else if (options?.clearNotesStale !== false) {
+				this.writeRosoNotesStaleFlag(meetingId, false, updatedAt)
+			}
+
+			this.refreshFtsForMeeting(meetingId)
+			this.markSyncDirty('meeting', meetingId, 'upsert')
+		})
+
+		const finalWs = nextWorkspace as unknown as WorkspaceDocument
+		const dir = this.meetingDir(row.dir_name)
+		atomicWriteFileSync(join(dir, 'notes.md'), serializeNotesToMarkdown(row.title, normalizedNotes))
+		atomicWriteFileSync(join(dir, 'workspace.md'), serializeWorkspaceToMarkdown(finalWs))
+
+		return {
+			notesRevision: nextNotesRev,
+			workspaceRevision: nextWsRev,
+			notes: normalizedNotes,
+			workspace: finalWs,
 		}
 	}
 
@@ -4272,9 +5479,21 @@ export class WorkspaceVault {
 			this.db.prepare('UPDATE meetings SET updated_at = ? WHERE id = ?').run(updatedAt, meetingId)
 			this.db
 				.prepare(
-					'UPDATE meeting_documents SET workspace_json = ?, notes_json = ?, updated_at = ? WHERE meeting_id = ?',
+					`UPDATE meeting_documents
+					 SET workspace_json = ?, notes_json = ?,
+					     workspace_revision = workspace_revision + CASE WHEN ? THEN 1 ELSE 0 END,
+					     notes_revision = notes_revision + CASE WHEN ? THEN 1 ELSE 0 END,
+					     updated_at = ?
+					 WHERE meeting_id = ?`,
 				)
-				.run(JSON.stringify(nextWorkspace), JSON.stringify(nextNotes), updatedAt, meetingId)
+				.run(
+					JSON.stringify(nextWorkspace),
+					JSON.stringify(nextNotes),
+					wsNeedsUpdate ? 1 : 0,
+					notesNeedsUpdate ? 1 : 0,
+					updatedAt,
+					meetingId,
+				)
 			this.refreshFtsForMeeting(meetingId)
 			this.markSyncDirty('meeting', meetingId, 'upsert')
 		})
@@ -4397,7 +5616,7 @@ export class WorkspaceVault {
 
 			this.db
 				.prepare(
-					'UPDATE meetings SET snippet = ?, languages = ?, turn_count = ?, updated_at = ? WHERE id = ?',
+					'UPDATE meetings SET snippet = ?, languages = ?, turn_count = ?, transcript_revision = transcript_revision + 1, updated_at = ? WHERE id = ?',
 				)
 				.run(snippet, languages, turns.length, new Date().toISOString(), meetingId)
 
@@ -4414,64 +5633,77 @@ export class WorkspaceVault {
 		return nextTurns
 	}
 
-	replaceAllTurns(meetingId: string, turns: readonly TranscriptTurn[]): void {
+	replaceAllTurns(
+		meetingId: string,
+		turns: readonly TranscriptTurn[],
+		options?: { rewindProgress?: boolean },
+	): void {
 		const meta = this.db
-			.prepare('SELECT title, dir_name FROM meetings WHERE id = ?')
-			.get(meetingId) as { title: string; dir_name: string } | undefined
+			.prepare('SELECT title, dir_name, snippet, transcript_revision FROM meetings WHERE id = ?')
+			.get(meetingId) as
+			{ title: string; dir_name: string; snippet: string; transcript_revision: number } | undefined
 		if (!meta) return
 
 		this.transaction(() => {
-			this.db.prepare('DELETE FROM transcript_turns WHERE meeting_id = ?').run(meetingId)
-			const stmt = this.db.prepare(
-				`INSERT INTO transcript_turns (
-					meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms,
-					text, translation, is_final, refined, overlap, paralinguistics_json
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			)
-			turns.forEach((turn, idx) => {
-				stmt.run(
-					meetingId,
-					turn.id,
-					idx + 1,
-					turn.track,
-					turn.speaker,
-					turn.at,
-					turn.startMs,
-					turn.endMs,
-					turn.text,
-					turn.translation ?? null,
-					turn.final ? 1 : 0,
-					turn.refined ? 1 : 0,
-					turn.overlap ? 1 : 0,
-					turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
-				)
+			const existingTurns = options?.rewindProgress ? this.loadAllTurns(meetingId) : []
+			this.commitTranscriptReplacement(meetingId, meta, existingTurns, turns, {
+				rewindProgress: options?.rewindProgress,
 			})
-			this.db
-				.prepare('UPDATE meetings SET turn_count = ?, updated_at = ? WHERE id = ?')
-				.run(turns.length, new Date().toISOString(), meetingId)
-			this.refreshFtsForMeeting(meetingId)
-			this.markSyncDirty('meeting', meetingId, 'upsert')
 		})
 
-		writeFileSync(
+		atomicWriteFileSync(
 			join(this.meetingDir(meta.dir_name), 'transcript.md'),
 			serializeTranscriptToMarkdown(meta.title, turns),
-			'utf8',
 		)
 	}
 
 	saveWorkspace(meetingId: string, workspace: WorkspaceDocument): void {
-		const meta = this.db
-			.prepare('SELECT dir_name, description, overview, snippet FROM meetings WHERE id = ?')
+		const row = this.db
+			.prepare(
+				`SELECT m.title, m.dir_name, m.description, m.agenda, m.snippet,
+					d.notes_json, d.notes_revision, d.workspace_revision
+				 FROM meetings m
+				 JOIN meeting_documents d ON d.meeting_id = m.id
+				 WHERE m.id = ?`,
+			)
 			.get(meetingId) as
-			{ dir_name: string; description: string; overview: string; snippet: string } | undefined
-		if (!meta) return
+			| {
+					title: string
+					dir_name: string
+					description: string
+					agenda: string
+					snippet: string
+					notes_json: string
+					notes_revision: number
+					workspace_revision: number
+			  }
+			| undefined
+		if (!row) return
 
-		const overview = workspace.executiveSummary.overview || meta.overview
-		const decisions = workspace.executiveSummary.decisions
-		const snippet = meta.description || overview.slice(0, 90) || meta.snippet
+		const normalizedSummary = normalizeAndValidateNotes({
+			overview: workspace.executiveSummary.overview,
+			decisions: workspace.executiveSummary.decisions,
+			actions: workspace.executiveSummary.actions.filter(
+				(a) => typeof a?.text === 'string' && a.text.trim().length > 0,
+			),
+		})
+		const nextWsRev = Math.max(Number(row.workspace_revision ?? 1) + 1, workspace.revision)
+		const nextWorkspace: WorkspaceDocument = {
+			...workspace,
+			revision: nextWsRev,
+			executiveSummary: {
+				overview: normalizedSummary.overview,
+				decisions: normalizedSummary.decisions,
+				actions: normalizedSummary.actions,
+			},
+		}
+		const overview = normalizedSummary.overview
+		const decisions = normalizedSummary.decisions
+		const snippet =
+			row.description || overview.slice(0, 90) || row.agenda.split('\n')[0]?.slice(0, 90) || ''
 		const updatedAt = new Date().toISOString()
 
+		let syncedNotes: PostMeetingNotes | null = null
 		this.transaction(() => {
 			this.db
 				.prepare(
@@ -4481,21 +5713,67 @@ export class WorkspaceVault {
 				)
 				.run(overview, JSON.stringify(decisions), snippet, updatedAt, meetingId)
 
-			this.db
-				.prepare(
-					'UPDATE meeting_documents SET workspace_json = ?, updated_at = ? WHERE meeting_id = ?',
-				)
-				.run(JSON.stringify(workspace), updatedAt, meetingId)
+			const notesPopulatedBefore = Number(row.notes_revision ?? 0) > 0
+			if (notesPopulatedBefore) {
+				const existingNotes = parseJson<PostMeetingNotes>(row.notes_json, {
+					overview: '',
+					decisions: [],
+					actions: [],
+					risks: [],
+					chapters: [],
+				})
+				if (JSON.stringify(existingNotes.actions) !== JSON.stringify(normalizedSummary.actions)) {
+					syncedNotes = {
+						...existingNotes,
+						actions: normalizedSummary.actions,
+					}
+					this.db
+						.prepare(
+							`UPDATE meeting_documents
+							 SET workspace_json = ?, notes_json = ?, workspace_revision = ?,
+							     notes_revision = notes_revision + 1, updated_at = ?
+							 WHERE meeting_id = ?`,
+						)
+						.run(
+							JSON.stringify(nextWorkspace),
+							JSON.stringify(syncedNotes),
+							nextWsRev,
+							updatedAt,
+							meetingId,
+						)
+				} else {
+					this.db
+						.prepare(
+							`UPDATE meeting_documents
+							 SET workspace_json = ?, workspace_revision = ?, updated_at = ?
+							 WHERE meeting_id = ?`,
+						)
+						.run(JSON.stringify(nextWorkspace), nextWsRev, updatedAt, meetingId)
+				}
+			} else {
+				this.db
+					.prepare(
+						`UPDATE meeting_documents
+						 SET workspace_json = ?, workspace_revision = ?, updated_at = ?
+						 WHERE meeting_id = ?`,
+					)
+					.run(JSON.stringify(nextWorkspace), nextWsRev, updatedAt, meetingId)
+			}
 
 			this.refreshFtsForMeeting(meetingId)
 			this.markSyncDirty('meeting', meetingId, 'upsert')
 		})
 
-		writeFileSync(
-			join(this.meetingDir(meta.dir_name), 'workspace.md'),
-			serializeWorkspaceToMarkdown(workspace),
-			'utf8',
+		atomicWriteFileSync(
+			join(this.meetingDir(row.dir_name), 'workspace.md'),
+			serializeWorkspaceToMarkdown(nextWorkspace),
 		)
+		if (syncedNotes) {
+			atomicWriteFileSync(
+				join(this.meetingDir(row.dir_name), 'notes.md'),
+				serializeNotesToMarkdown(row.title, syncedNotes),
+			)
+		}
 	}
 
 	saveNotes(
@@ -4503,45 +5781,12 @@ export class WorkspaceVault {
 		notes: PostMeetingNotes,
 		options?: { clearNotesStale?: boolean; setNotesStale?: boolean },
 	): void {
-		const meta = this.db
-			.prepare('SELECT title, dir_name, overview, decisions_json FROM meetings WHERE id = ?')
-			.get(meetingId) as
-			{ title: string; dir_name: string; overview: string; decisions_json: string } | undefined
-		if (!meta) return
-
-		const existingDecisions = JSON.parse(meta.decisions_json || '[]') as string[]
-		const overview = notes.overview || meta.overview
-		const decisions = notes.decisions.length > 0 ? notes.decisions : existingDecisions
-		const updatedAt = new Date().toISOString()
-
-		this.transaction(() => {
-			this.db
-				.prepare(
-					`UPDATE meetings
-					 SET overview = ?, decisions_json = ?, updated_at = ?
-					 WHERE id = ?`,
-				)
-				.run(overview, JSON.stringify(decisions), updatedAt, meetingId)
-
-			this.db
-				.prepare('UPDATE meeting_documents SET notes_json = ?, updated_at = ? WHERE meeting_id = ?')
-				.run(JSON.stringify(notes), updatedAt, meetingId)
-
-			if (options?.clearNotesStale) {
-				this.writeRosoNotesStaleFlag(meetingId, false, updatedAt)
-			} else if (options?.setNotesStale) {
-				this.writeRosoNotesStaleFlag(meetingId, true, updatedAt)
-			}
-
-			this.refreshFtsForMeeting(meetingId)
-			this.markSyncDirty('meeting', meetingId, 'upsert')
+		const exists = this.db.prepare('SELECT 1 FROM meetings WHERE id = ?').get(meetingId)
+		if (!exists) return
+		this.putMeetingNotes(meetingId, notes, {
+			clearNotesStale: options?.clearNotesStale ?? false,
+			setNotesStale: options?.setNotesStale,
 		})
-
-		writeFileSync(
-			join(this.meetingDir(meta.dir_name), 'notes.md'),
-			serializeNotesToMarkdown(meta.title, notes),
-			'utf8',
-		)
 	}
 
 	upsertAnnotation(annotation: UserAnnotation): UserAnnotation {
@@ -4669,8 +5914,7 @@ export class WorkspaceVault {
 
 	getPluginRun(runId: string): PluginRunRecord | null {
 		const row = this.db.prepare('SELECT run_json FROM plugin_runs WHERE run_id = ?').get(runId) as
-			| { run_json: string }
-			| undefined
+			{ run_json: string } | undefined
 		if (!row) return null
 		try {
 			return JSON.parse(row.run_json) as PluginRunRecord
@@ -4785,11 +6029,12 @@ export class WorkspaceVault {
 	getSyncEntity(entityType: SyncEntityType, entityId: string): SyncEntityRow | null {
 		const row = this.db
 			.prepare(
-				`SELECT entity_type, entity_id, cloud_version, dirty, deleted_at, content_sha256, updated_at
+				`SELECT entity_type, entity_id, cloud_version, dirty, deleted_at, content_sha256, base_hashes_json, updated_at
 				 FROM sync_entities WHERE entity_type = ? AND entity_id = ?`,
 			)
 			.get(entityType, entityId) as Record<string, unknown> | undefined
 		if (!row) return null
+		const baseHashes = parseJson<MeetingResourceHashes | undefined>(row.base_hashes_json, undefined)
 		return {
 			entityType: String(row.entity_type) as SyncEntityType,
 			entityId: String(row.entity_id),
@@ -4797,6 +6042,7 @@ export class WorkspaceVault {
 			dirty: Number(row.dirty) !== 0,
 			deletedAt: typeof row.deleted_at === 'string' ? row.deleted_at : null,
 			contentSha256: String(row.content_sha256 ?? ''),
+			...(baseHashes ? { baseHashes } : {}),
 			updatedAt: String(row.updated_at),
 		}
 	}
@@ -4804,7 +6050,7 @@ export class WorkspaceVault {
 	listDirtySyncEntities(): SyncEntityRow[] {
 		const rows = this.db
 			.prepare(
-				`SELECT entity_type, entity_id, cloud_version, dirty, deleted_at, content_sha256, updated_at
+				`SELECT entity_type, entity_id, cloud_version, dirty, deleted_at, content_sha256, base_hashes_json, updated_at
 				 FROM sync_entities
 				 WHERE dirty = 1
 				 ORDER BY
@@ -4818,15 +6064,22 @@ export class WorkspaceVault {
 					updated_at ASC`,
 			)
 			.all() as Array<Record<string, unknown>>
-		return rows.map((row) => ({
-			entityType: String(row.entity_type) as SyncEntityType,
-			entityId: String(row.entity_id),
-			cloudVersion: Number(row.cloud_version),
-			dirty: true,
-			deletedAt: typeof row.deleted_at === 'string' ? row.deleted_at : null,
-			contentSha256: String(row.content_sha256 ?? ''),
-			updatedAt: String(row.updated_at),
-		}))
+		return rows.map((row) => {
+			const baseHashes = parseJson<MeetingResourceHashes | undefined>(
+				row.base_hashes_json,
+				undefined,
+			)
+			return {
+				entityType: String(row.entity_type) as SyncEntityType,
+				entityId: String(row.entity_id),
+				cloudVersion: Number(row.cloud_version),
+				dirty: true,
+				deletedAt: typeof row.deleted_at === 'string' ? row.deleted_at : null,
+				contentSha256: String(row.content_sha256 ?? ''),
+				...(baseHashes ? { baseHashes } : {}),
+				updatedAt: String(row.updated_at),
+			}
+		})
 	}
 
 	countDirtySyncEntities(): number {
@@ -4843,6 +6096,7 @@ export class WorkspaceVault {
 		contentSha256 = '',
 		deletedAt: string | null = null,
 		expectedMutationGen?: number,
+		baseHashes?: MeetingResourceHashes,
 	): void {
 		const mutatedSinceRead =
 			expectedMutationGen !== undefined &&
@@ -4850,18 +6104,46 @@ export class WorkspaceVault {
 				? 1
 				: 0
 		const nowIso = new Date().toISOString()
+		const baseHashesJson = baseHashes ? JSON.stringify(baseHashes) : ''
 		this.db
 			.prepare(
-				`INSERT INTO sync_entities (entity_type, entity_id, cloud_version, dirty, deleted_at, content_sha256, updated_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)
+				`INSERT INTO sync_entities (
+					entity_type, entity_id, cloud_version, dirty, deleted_at, content_sha256, base_hashes_json, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 				 ON CONFLICT(entity_type, entity_id) DO UPDATE SET
 					cloud_version = excluded.cloud_version,
 					dirty = excluded.dirty,
 					deleted_at = CASE WHEN excluded.dirty = 1 THEN sync_entities.deleted_at ELSE excluded.deleted_at END,
 					content_sha256 = CASE WHEN excluded.content_sha256 != '' THEN excluded.content_sha256 ELSE sync_entities.content_sha256 END,
+					base_hashes_json = CASE WHEN excluded.base_hashes_json != '' THEN excluded.base_hashes_json ELSE sync_entities.base_hashes_json END,
 					updated_at = CASE WHEN excluded.dirty = 1 THEN sync_entities.updated_at ELSE excluded.updated_at END`,
 			)
-			.run(entityType, entityId, cloudVersion, mutatedSinceRead, deletedAt, contentSha256, nowIso)
+			.run(
+				entityType,
+				entityId,
+				cloudVersion,
+				mutatedSinceRead,
+				deletedAt,
+				contentSha256,
+				baseHashesJson,
+				nowIso,
+			)
+	}
+
+	preserveActiveRecordingOnRemoteDelete(meetingId: string, cloudVersion: number): void {
+		const nowIso = new Date().toISOString()
+		this.db
+			.prepare(
+				`INSERT INTO sync_entities (
+					entity_type, entity_id, cloud_version, dirty, deleted_at, content_sha256, base_hashes_json, updated_at
+				) VALUES ('meeting', ?, ?, 1, NULL, '', '', ?)
+				 ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+					cloud_version = MAX(sync_entities.cloud_version, excluded.cloud_version),
+					dirty = 1,
+					deleted_at = NULL,
+					updated_at = excluded.updated_at`,
+			)
+			.run(meetingId, cloudVersion, nowIso)
 	}
 
 	seedUntrackedEntitiesForSync(): number {
@@ -5189,24 +6471,25 @@ export class WorkspaceVault {
 	exportMeetingBundle(meetingId: string): SyncedMeetingBundle | null {
 		const detail = this.getMeeting(meetingId)
 		if (!detail) return null
-		const contextState = this.readExternalContextState(detail.dirName)
-		if (contextState.status === 'corrupted') {
-			throw new OpenPlatformConflictError(
-				'CORRUPTED_EXTERNAL_SECTIONS',
-				`Cannot export meeting '${meetingId}' with corrupted context.md tail: ${contextState.reason}`,
-			)
-		}
 		const {
 			turns,
 			workspace,
 			annotations,
 			notes,
+			docs = [],
 			pluginRuns,
 			hasAudio: _ha,
 			rosoProgress,
 			lifecycle: _lc,
+			recordingActive: _ra,
+			docSlugs: _ds,
+			syncStatus: _ss,
+			syncVersion: _sv,
+			syncedAt: _sa,
 			...summary
 		} = detail
+		const revisions = this.getMeetingRevisions(meetingId)
+		const docTombstones = this.listMeetingDocTombstones(meetingId)
 		const syncableRuns = pluginRuns.filter(
 			(run) => run.scope === 'meeting' && run.status === 'succeeded' && !isLocalOnlyPluginRun(run),
 		)
@@ -5224,7 +6507,7 @@ export class WorkspaceVault {
 			...(b.localRelPath ? { relPath: b.localRelPath } : {}),
 		}))
 		return {
-			schemaVersion: 1,
+			schemaVersion: 2,
 			meeting: {
 				...summary,
 				artifactCount: syncableArtifactCount,
@@ -5235,10 +6518,149 @@ export class WorkspaceVault {
 			notes,
 			pluginRuns: syncableRuns,
 			...(rosoProgress ? { rosoProgress } : {}),
-			...(contextState.sections.length > 0
-				? { externalContextSections: contextState.sections }
-				: {}),
+			revisions: {
+				meta: revisions?.metaRevision ?? 1,
+				transcript: revisions?.transcriptRevision ?? 0,
+				notes: revisions?.notesRevision ?? 0,
+			},
+			docs,
+			docTombstones,
 			blobs,
+		}
+	}
+
+	private normalizeIncomingBundleDocs(
+		bundle: SyncedMeetingBundle,
+		existingMeetingId: string,
+		isConflictMerge: boolean,
+	): {
+		docs: MeetingDocRecord[]
+		tombstones: MeetingDocTombstone[]
+		docsAuthoritative: boolean
+	} {
+		const isV2 = bundle.schemaVersion === 2 || Array.isArray(bundle.docs)
+		const fallbackTs = bundle.meeting.updatedAt || new Date().toISOString()
+
+		if (bundle.externalContextSections !== undefined) {
+			validateExternalContextSections(bundle.externalContextSections)
+		}
+		if (isV2) {
+			const seen = new Set<string>()
+			let totalBytes = 0
+			const docs: MeetingDocRecord[] = []
+			for (let idx = 0; idx < (bundle.docs ?? []).length; idx++) {
+				const raw = bundle.docs?.[idx]
+				if (!raw || typeof raw !== 'object') {
+					throw new OpenPlatformValidationError('INVALID_BUNDLE_DOC', `Invalid doc at index ${idx}`)
+				}
+				const slug = validateDocSlug(String(raw.slug ?? ''))
+				if (seen.has(slug)) {
+					throw new OpenPlatformValidationError(
+						'DUPLICATE_DOC_SLUG',
+						`Duplicate doc slug '${slug}' in synced bundle`,
+					)
+				}
+				seen.add(slug)
+				const kind = validateDocKind(String(raw.kind ?? ''))
+				const content = typeof raw.content === 'string' ? raw.content.replace(/\r\n/g, '\n') : ''
+				const byteLength = Buffer.byteLength(content, 'utf8')
+				if (byteLength > MAX_MEETING_DOC_BYTES) {
+					throw new OpenPlatformPayloadTooLargeError(
+						'DOC_TOO_LARGE',
+						`Synced doc '${slug}' exceeds ${MAX_MEETING_DOC_BYTES} bytes`,
+					)
+				}
+				totalBytes += byteLength
+				if (totalBytes > MAX_MEETING_DOCS_TOTAL_BYTES) {
+					throw new OpenPlatformPayloadTooLargeError(
+						'DOCS_QUOTA_EXCEEDED',
+						`Synced docs for meeting '${existingMeetingId}' exceed ${MAX_MEETING_DOCS_TOTAL_BYTES} bytes`,
+					)
+				}
+				docs.push({
+					meetingId: existingMeetingId,
+					slug,
+					kind,
+					title: (typeof raw.title === 'string' ? raw.title.trim() : '') || slug,
+					content,
+					source: typeof raw.source === 'string' ? raw.source.trim().slice(0, 120) : '',
+					revision: Math.max(1, Number(raw.revision ?? 1) || 1),
+					sortOrder: Number.isFinite(raw.sortOrder) ? Number(raw.sortOrder) : idx + 1,
+					byteLength,
+					...(typeof raw.sourceTranscriptRevision === 'number' &&
+					Number.isInteger(raw.sourceTranscriptRevision) &&
+					raw.sourceTranscriptRevision >= 0
+						? { sourceTranscriptRevision: raw.sourceTranscriptRevision }
+						: {}),
+					createdAt:
+						typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : fallbackTs,
+					updatedAt:
+						typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : fallbackTs,
+				})
+			}
+
+			const tombstones: MeetingDocTombstone[] = []
+			for (const rawT of bundle.docTombstones ?? []) {
+				if (!rawT || typeof rawT !== 'object') continue
+				const slug = validateDocSlug(String(rawT.slug ?? ''))
+				if (seen.has(slug)) continue
+				tombstones.push({
+					slug,
+					lastRevision: Math.max(1, Number(rawT.lastRevision ?? 1) || 1),
+					deletedAt:
+						typeof rawT.deletedAt === 'string' && rawT.deletedAt ? rawT.deletedAt : fallbackTs,
+				})
+			}
+			return { docs, tombstones, docsAuthoritative: true }
+		}
+
+		// Backward-compatible v1 historical bundle reader: preserve local non-context docs!
+		const localDocs = this.listMeetingDocs(existingMeetingId)
+		const localNonContext = localDocs.filter((d) => d.kind !== 'context')
+		const localContextSections: ExternalContextSection[] = localDocs
+			.filter((d) => d.kind === 'context')
+			.map((d) => ({
+				id: d.slug,
+				title: d.title,
+				updatedAt: d.updatedAt,
+				content: d.content,
+			}))
+		const validatedRemoteSections =
+			bundle.externalContextSections === undefined
+				? []
+				: validateExternalContextSections(bundle.externalContextSections)
+		const effectiveSections = isConflictMerge
+			? mergeExternalContextSections(validatedRemoteSections, localContextSections)
+			: validatedRemoteSections
+		const seen = new Set(localNonContext.map((d) => d.slug))
+		const convertedContextDocs: MeetingDocRecord[] = []
+		for (let idx = 0; idx < effectiveSections.length; idx++) {
+			const sec = effectiveSections[idx]
+			if (!sec) continue
+			const rawSlug = sec.id.trim().toLowerCase()
+			const slug =
+				DOC_SLUG_PATTERN.test(rawSlug) && !seen.has(rawSlug) ? rawSlug : `legacy-context-${idx + 1}`
+			seen.add(slug)
+			const content = sec.content.replace(/\r\n/g, '\n')
+			const ts = sec.updatedAt || fallbackTs
+			convertedContextDocs.push({
+				meetingId: existingMeetingId,
+				slug,
+				kind: 'context',
+				title: sec.title?.trim() || slug,
+				content,
+				source: 'legacy-context',
+				revision: 1,
+				sortOrder: idx + 1,
+				byteLength: Buffer.byteLength(content, 'utf8'),
+				createdAt: ts,
+				updatedAt: ts,
+			})
+		}
+		return {
+			docs: [...convertedContextDocs, ...localNonContext],
+			tombstones: this.listMeetingDocTombstones(existingMeetingId),
+			docsAuthoritative: false,
 		}
 	}
 
@@ -5260,9 +6682,18 @@ export class WorkspaceVault {
 		bundle: SyncedMeetingBundle,
 		cloudVersion: number,
 		contentSha256: string,
-		options?: { isConflictMerge?: boolean },
+		options?: { isConflictMerge?: boolean; baseHashes?: MeetingResourceHashes },
 	): MeetingDetail {
 		const m = bundle.meeting
+		if (!m || typeof m.id !== 'string' || !m.id.trim()) {
+			throw new OpenPlatformValidationError('INVALID_BUNDLE', 'Synced bundle missing meeting.id')
+		}
+		if (!isSafeRelativeDirName(m.dirName)) {
+			throw new OpenPlatformValidationError(
+				'INVALID_BUNDLE_DIRNAME',
+				`Unsafe meeting dirName in synced bundle: '${String(m.dirName)}'`,
+			)
+		}
 		const range = validateScheduledRange(m.scheduledStartAt, m.scheduledEndAt)
 		let effectiveExternalKey =
 			m.externalKey !== undefined ? normalizeExternalKey(m.externalKey) : undefined
@@ -5275,10 +6706,19 @@ export class WorkspaceVault {
 				? shallowMergeMetadata(undefined, m.metadata, MAX_METADATA_BYTES).merged
 				: {}
 
-		const existingDirRow = this.db
-			.prepare('SELECT dir_name FROM meetings WHERE id = ?')
-			.get(m.id) as { dir_name: string } | undefined
-		let dirName = existingDirRow?.dir_name || m.dirName
+		const existingRow = this.db
+			.prepare(
+				'SELECT dir_name, meta_revision, transcript_revision, doc_generation FROM meetings WHERE id = ?',
+			)
+			.get(m.id) as
+			| {
+					dir_name: string
+					meta_revision: number
+					transcript_revision: number
+					doc_generation: number
+			  }
+			| undefined
+		let dirName = existingRow?.dir_name || m.dirName
 		const dirCollision = this.db
 			.prepare('SELECT id FROM meetings WHERE dir_name = ? AND id != ?')
 			.get(dirName, m.id) as { id: string } | undefined
@@ -5286,30 +6726,8 @@ export class WorkspaceVault {
 			dirName = `${dirName}_${m.id.slice(-4)}`
 		}
 
-		const localContextState = existingDirRow
-			? this.readExternalContextState(existingDirRow.dir_name)
-			: ({ status: 'empty', sections: [], rawTail: '' } as const)
-		const validatedRemoteSections =
-			bundle.externalContextSections === undefined
-				? []
-				: validateExternalContextSections(bundle.externalContextSections)
-		let expectedSections: ExternalContextSection[]
-		let externalTailOverride: string | undefined
-		if (localContextState.status === 'corrupted') {
-			throw new OpenPlatformConflictError(
-				'CORRUPTED_EXTERNAL_SECTIONS',
-				`Cannot apply remote meeting '${m.id}' with corrupted local context.md tail: ${localContextState.reason}`,
-			)
-		} else if (options?.isConflictMerge) {
-			expectedSections = mergeExternalContextSections(
-				validatedRemoteSections,
-				localContextState.sections,
-			)
-			externalTailOverride = serializeExternalContextTail(expectedSections)
-		} else {
-			expectedSections = validatedRemoteSections
-			externalTailOverride = serializeExternalContextTail(validatedRemoteSections)
-		}
+		const { docs: normalizedDocs, tombstones: normalizedTombstones } =
+			this.normalizeIncomingBundleDocs(bundle, m.id, Boolean(options?.isConflictMerge))
 
 		const parentRow = m.parentMeetingId
 			? (this.db.prepare('SELECT id, title FROM meetings WHERE id = ?').get(m.parentMeetingId) as
@@ -5323,6 +6741,30 @@ export class WorkspaceVault {
 		const seriesExists = Boolean(seriesRow)
 		const validTagIds = this.normalizeTagIds(m.tagIds)
 		const tagNameMapPre = new Map(this.listTags().map((t) => [t.id, t.name]))
+		const contextDocsPreview = normalizedDocs.filter((d) => d.kind === 'context')
+		const hasRawLegacy = contextDocsPreview.some((d) => d.source === 'legacy-context-corrupted')
+		const previewSections: ExternalContextSection[] = hasRawLegacy
+			? []
+			: contextDocsPreview.map((d) => ({
+					id: d.slug,
+					title: d.title,
+					updatedAt: d.updatedAt,
+					content: d.content,
+				}))
+		const unsafeSection =
+			hasRawLegacy ||
+			previewSections.some(
+				(s) =>
+					hasUnclosedCodeFence(s.content) ||
+					parseExternalContextSections(s.content).status !== 'empty',
+			)
+		const previewTail = hasRawLegacy
+			? (contextDocsPreview.find((d) => d.source === 'legacy-context-corrupted')?.content ?? '')
+			: unsafeSection
+				? previewSections.map((s) => `## ${s.title ?? s.id}\n\n${s.content.trim()}`).join('\n\n')
+				: previewSections.length > 0
+					? serializeExternalContextTail(previewSections)
+					: ''
 		this.renderSafeContextMarkdown(
 			{
 				title: m.title,
@@ -5335,11 +6777,36 @@ export class WorkspaceVault {
 					.map((tid) => tagNameMapPre.get(tid))
 					.filter((v): v is string => Boolean(v)),
 				annotations: bundle.annotations ?? [],
-				...(externalTailOverride ? { externalTail: externalTailOverride } : {}),
+				...(previewTail
+					? { externalTail: previewTail, ...(unsafeSection ? { externalTailVerbatim: true } : {}) }
+					: {}),
 			},
-			expectedSections,
+			unsafeSection ? undefined : previewSections,
+			unsafeSection,
 		)
 		let demotedLocalMeetingId: string | null = null
+
+		const existingDocRevs = this.db
+			.prepare(
+				'SELECT notes_revision, workspace_revision FROM meeting_documents WHERE meeting_id = ?',
+			)
+			.get(m.id) as { notes_revision: number; workspace_revision: number } | undefined
+		const nextMetaRev =
+			Math.max(Number(existingRow?.meta_revision ?? 0), bundle.revisions?.meta ?? 0) + 1
+		const nextTranscriptRev =
+			bundle.turns.length > 0 || Number(existingRow?.transcript_revision ?? 0) > 0
+				? Math.max(
+						Number(existingRow?.transcript_revision ?? 0),
+						bundle.revisions?.transcript ?? 0,
+					) + 1
+				: 0
+		const nextNotesRev =
+			isNotesPopulated(bundle.notes) || Number(existingDocRevs?.notes_revision ?? 0) > 0
+				? Math.max(Number(existingDocRevs?.notes_revision ?? 0), bundle.revisions?.notes ?? 0) + 1
+				: 0
+		const nextWsRev =
+			Math.max(Number(existingDocRevs?.workspace_revision ?? 0), bundle.workspace.revision ?? 1) + 1
+		const nextDocGen = Number(existingRow?.doc_generation ?? 0) + 1
 
 		this.transaction(() => {
 			if (effectiveExternalKey) {
@@ -5387,7 +6854,7 @@ export class WorkspaceVault {
 						const demotedUpdatedAt = new Date().toISOString()
 						this.db
 							.prepare(
-								'UPDATE meetings SET external_key = NULL, metadata_json = ?, updated_at = ? WHERE id = ?',
+								'UPDATE meetings SET external_key = NULL, metadata_json = ?, meta_revision = meta_revision + 1, updated_at = ? WHERE id = ?',
 							)
 							.run(JSON.stringify(nextLocalMeta), demotedUpdatedAt, keyCollision.id)
 						this.markSyncDirty('meeting', keyCollision.id, 'upsert')
@@ -5403,8 +6870,9 @@ export class WorkspaceVault {
 						series_id, agenda, description, duration_sec, turn_count, artifact_count,
 						snippet, overview, decisions_json, translation_json, source_device_id, source_device_name,
 						scheduled_start_at, scheduled_end_at, attendance, external_key, attendees_json, metadata_json,
+						meta_revision, transcript_revision, doc_generation,
 						created_at, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 					ON CONFLICT(id) DO UPDATE SET
 						title = excluded.title,
 						scene = excluded.scene,
@@ -5430,6 +6898,9 @@ export class WorkspaceVault {
 						external_key = excluded.external_key,
 						attendees_json = excluded.attendees_json,
 						metadata_json = excluded.metadata_json,
+						meta_revision = excluded.meta_revision,
+						transcript_revision = excluded.transcript_revision,
+						doc_generation = excluded.doc_generation,
 						updated_at = excluded.updated_at`,
 				)
 				.run(
@@ -5459,18 +6930,25 @@ export class WorkspaceVault {
 					effectiveExternalKey ?? null,
 					JSON.stringify(normalizedAttendees),
 					JSON.stringify(effectiveMetadata),
+					nextMetaRev,
+					nextTranscriptRev,
+					nextDocGen,
 					m.createdAt,
 					m.updatedAt,
 				)
 
 			this.db
 				.prepare(
-					`INSERT INTO meeting_documents (meeting_id, workspace_json, notes_json, roso_progress_json, updated_at)
-					 VALUES (?, ?, ?, ?, ?)
+					`INSERT INTO meeting_documents (
+						meeting_id, workspace_json, notes_json, roso_progress_json,
+						notes_revision, workspace_revision, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?)
 					 ON CONFLICT(meeting_id) DO UPDATE SET
 						workspace_json = excluded.workspace_json,
 						notes_json = excluded.notes_json,
 						roso_progress_json = excluded.roso_progress_json,
+						notes_revision = excluded.notes_revision,
+						workspace_revision = excluded.workspace_revision,
 						updated_at = excluded.updated_at`,
 				)
 				.run(
@@ -5478,10 +6956,44 @@ export class WorkspaceVault {
 					JSON.stringify(bundle.workspace),
 					JSON.stringify(bundle.notes),
 					JSON.stringify(bundle.rosoProgress ?? {}),
+					nextNotesRev,
+					nextWsRev,
 					m.updatedAt,
 				)
 
 			this.replaceMeetingTags(m.id, validTagIds)
+
+			this.db.prepare('DELETE FROM meeting_docs WHERE meeting_id = ?').run(m.id)
+			const insertDoc = this.db.prepare(
+				`INSERT INTO meeting_docs (
+					meeting_id, slug, kind, title, content, source, revision, sort_order,
+					source_transcript_revision, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			for (const doc of normalizedDocs) {
+				insertDoc.run(
+					m.id,
+					doc.slug,
+					doc.kind,
+					doc.title,
+					doc.content,
+					doc.source,
+					doc.revision,
+					doc.sortOrder,
+					doc.sourceTranscriptRevision ?? null,
+					doc.createdAt,
+					doc.updatedAt,
+				)
+			}
+
+			this.db.prepare('DELETE FROM meeting_doc_tombstones WHERE meeting_id = ?').run(m.id)
+			const insertTomb = this.db.prepare(
+				`INSERT INTO meeting_doc_tombstones (meeting_id, slug, last_revision, deleted_at)
+				 VALUES (?, ?, ?, ?)`,
+			)
+			for (const tomb of normalizedTombstones) {
+				insertTomb.run(m.id, tomb.slug, tomb.lastRevision, tomb.deletedAt)
+			}
 
 			this.db.prepare('DELETE FROM transcript_turns WHERE meeting_id = ?').run(m.id)
 			const insertTurn = this.db.prepare(
@@ -5589,18 +7101,42 @@ export class WorkspaceVault {
 				})
 			}
 
+			const baseHashes =
+				options?.baseHashes ??
+				computeBundleResourceHashes({
+					...bundle,
+					schemaVersion: 2,
+					meeting: {
+						...m,
+						tagIds: validTagIds,
+						externalKey: effectiveExternalKey,
+						attendees: normalizedAttendees,
+						attendance: normalizedAttendance,
+						metadata: effectiveMetadata,
+						scheduledStartAt: range.scheduledStartAt,
+						scheduledEndAt: range.scheduledEndAt,
+					},
+					docs: normalizedDocs,
+				})
 			this.refreshFtsForMeeting(m.id)
-			this.markSyncEntitySynced('meeting', m.id, cloudVersion, contentSha256)
+			this.markSyncEntitySynced(
+				'meeting',
+				m.id,
+				cloudVersion,
+				contentSha256,
+				null,
+				undefined,
+				baseHashes,
+			)
 		})
 
 		// Materialize local readable directory + derived Markdown files
 		if (demotedLocalMeetingId) {
 			const demotedSummary = this.getMeetingSummary(demotedLocalMeetingId)
 			if (demotedSummary) {
-				writeFileSync(
+				atomicWriteFileSync(
 					join(this.meetingDir(demotedSummary.dirName), 'meta.json'),
 					`${JSON.stringify(demotedSummary, null, 2)}\n`,
-					'utf8',
 				)
 			}
 		}
@@ -5616,29 +7152,35 @@ export class WorkspaceVault {
 			workspace: _w,
 			annotations: _a,
 			notes: _n,
+			docs: hydratedDocs = [],
 			pluginRuns: _p,
 			hasAudio: _h,
 			rosoProgress: _rp,
 			lifecycle: _lc,
 			...summary
 		} = hydrated
-		this.writeMeetingMetaAndContext(summary, hydrated.annotations, externalTailOverride)
-		// Refresh FTS after context.md (including merged external sections) hits disk
-		this.refreshFtsForMeeting(m.id)
-		writeFileSync(
+		const docsDir = join(dir, 'docs')
+		const activeDocFiles = new Set<string>()
+		for (const doc of hydratedDocs) {
+			this.writeMeetingDocFile(dirName, doc)
+			activeDocFiles.add(`${doc.slug}.md`)
+		}
+		if (existsSync(docsDir)) {
+			for (const file of readdirSync(docsDir)) {
+				if (file.endsWith('.md') && !activeDocFiles.has(file)) {
+					rmSync(join(docsDir, file), { force: true })
+				}
+			}
+		}
+		this.writeMeetingMetaAndContext(summary, hydrated.annotations)
+		atomicWriteFileSync(
 			join(dir, 'transcript.md'),
 			serializeTranscriptToMarkdown(hydrated.title, hydrated.turns),
-			'utf8',
 		)
-		writeFileSync(
-			join(dir, 'workspace.md'),
-			serializeWorkspaceToMarkdown(hydrated.workspace),
-			'utf8',
-		)
-		writeFileSync(
+		atomicWriteFileSync(join(dir, 'workspace.md'), serializeWorkspaceToMarkdown(hydrated.workspace))
+		atomicWriteFileSync(
 			join(dir, 'notes.md'),
 			serializeNotesToMarkdown(hydrated.title, hydrated.notes),
-			'utf8',
 		)
 		return hydrated
 	}

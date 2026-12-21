@@ -1164,7 +1164,7 @@ export async function generateMeetingWhiteboardArtifact(args: {
 			lastError = 'Primary extraction returned empty topics for substantive meeting'
 		}
 	} catch (err) {
-		if (args.signal?.aborted) throw new Error('Whiteboard generation cancelled')
+		if (args.signal?.aborted) throw new Error('Whiteboard generation cancelled', { cause: err })
 		lastError = err instanceof Error ? err.message : 'Primary extraction failed'
 	}
 
@@ -1185,7 +1185,7 @@ export async function generateMeetingWhiteboardArtifact(args: {
 			})
 			activeCoverage = rescuePrompt.coverage
 		} catch (err) {
-			if (args.signal?.aborted) throw new Error('Whiteboard generation cancelled')
+			if (args.signal?.aborted) throw new Error('Whiteboard generation cancelled', { cause: err })
 			const rescueErr = err instanceof Error ? err.message : 'Rescue extraction failed'
 			lastError = lastError ? `${lastError} | rescue: ${rescueErr}` : rescueErr
 		}

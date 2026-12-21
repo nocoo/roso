@@ -27,14 +27,21 @@
 	isolation: isolate;
 	color: var(--wb-ink);
 	font-family:
-		"Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "PingFang SC",
-		"Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+		'Segoe UI Variable Text',
+		'Segoe UI',
+		system-ui,
+		-apple-system,
+		'PingFang SC',
+		'Microsoft YaHei UI',
+		'Microsoft YaHei',
+		'Noto Sans SC',
+		sans-serif;
 	-webkit-font-smoothing: antialiased;
 }
 
 .dark .roso-wb-fullscreen,
-[data-mode="dark"] .roso-wb-fullscreen,
-[data-theme="dark"] .roso-wb-fullscreen {
+[data-mode='dark'] .roso-wb-fullscreen,
+[data-theme='dark'] .roso-wb-fullscreen {
 	color-scheme: dark;
 }
 
@@ -113,8 +120,8 @@
 }
 
 .dark .roso-wb-grain,
-[data-mode="dark"] .roso-wb-grain,
-[data-theme="dark"] .roso-wb-grain {
+[data-mode='dark'] .roso-wb-grain,
+[data-theme='dark'] .roso-wb-grain {
 	mix-blend-mode: screen;
 	opacity: 0.025;
 }
@@ -208,7 +215,7 @@
 		light-dark(oklch(1 0 0 / 0.5), oklch(1 0 0 / 0.1)),
 		oklch(1 0 0 / 0) 44%
 	);
-	content: "";
+	content: '';
 	pointer-events: none;
 }
 
@@ -328,7 +335,7 @@
 	text-align: center;
 }
 
-.roso-wb-node[data-shape="ellipse"] {
+.roso-wb-node[data-shape='ellipse'] {
 	border-radius: 999px;
 	padding: 10px 24px;
 }
@@ -374,7 +381,7 @@
 	box-shadow:
 		inset 0 1px 0 oklch(1 0 0 / 0.6),
 		0 4px 8px -3px var(--wb-accent);
-	content: "";
+	content: '';
 }
 
 /* Mico Floating Glass Summary Card (html-card-reference-surface aesthetic) */
@@ -492,7 +499,7 @@
 	inset: 1px;
 	border-radius: 19px;
 	background: linear-gradient(180deg, var(--wb-gloss), transparent 42%);
-	content: "";
+	content: '';
 	pointer-events: none;
 }
 
