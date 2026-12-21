@@ -61,7 +61,7 @@ import {
 	Wrench,
 	X,
 } from '@nocoo/basalt/icons'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getSceneLabel } from '../../shared/sceneTemplates.ts'
 import {
 	MEETING_SCENES,
@@ -113,11 +113,298 @@ function formatThreadTime(iso: string, locale: 'zh' | 'en'): string {
 	})
 }
 
+const EMPTY_MESSAGES: VaultAiMessage[] = []
+const SMOOTH_SCROLL_MAX_DISTANCE_PX = 600
+
 function formatLatency(ms: number): string {
 	if (!Number.isFinite(ms) || ms <= 0) return ''
 	if (ms < 1000) return `${ms}ms`
 	return `${(ms / 1000).toFixed(1)}s`
 }
+
+const VaultAiThreadRow = memo(function VaultAiThreadRow({
+	thread: th,
+	isActive,
+	cloudSyncConnected,
+	locale,
+	onSelect,
+	onTogglePin,
+	onRename,
+	onDelete,
+}: {
+	thread: VaultAiThreadSummary
+	isActive: boolean
+	cloudSyncConnected: boolean
+	locale: 'zh' | 'en'
+	onSelect: (threadId: string) => void
+	onTogglePin: (thread: VaultAiThreadSummary) => void
+	onRename: (thread: VaultAiThreadSummary) => void
+	onDelete: (thread: VaultAiThreadSummary) => void
+}) {
+	const { t } = useI18n()
+	const cleanPreview = th.lastMessagePreview ? stripMarkdownPreview(th.lastMessagePreview) : ''
+	return (
+		<div
+			data-testid="vault-ai-thread-item"
+			data-active={isActive ? 'true' : 'false'}
+			className={`group flex items-start gap-basalt-space-sm rounded-basalt-md px-basalt-space-lg py-basalt-space-lg transition-colors ${
+				isActive ? 'bg-basalt-selected ring-1 ring-basalt-link/35' : 'hover:bg-basalt-hover'
+			}`}
+		>
+			<button
+				type="button"
+				className="min-w-0 flex-1 text-left focus-visible:outline-none"
+				onClick={() => onSelect(th.id)}
+			>
+				<div className="flex items-center gap-basalt-space-md">
+					{th.pinned ? (
+						<Pin className="size-basalt-icon-sm shrink-0 text-basalt-link" aria-hidden="true" />
+					) : (
+						<MessageSquare
+							className={`size-basalt-icon-sm shrink-0 ${
+								isActive ? 'text-basalt-link' : 'text-basalt-muted-foreground'
+							}`}
+							aria-hidden="true"
+						/>
+					)}
+					<span
+						className={`truncate text-basalt-sm font-medium ${
+							isActive ? 'text-basalt-foreground' : 'text-basalt-foreground/90'
+						}`}
+						title={th.title}
+					>
+						{th.title}
+					</span>
+				</div>
+				{cleanPreview ? (
+					<p className="mt-1.5 line-clamp-1 text-basalt-xs text-basalt-muted-foreground">
+						{cleanPreview}
+					</p>
+				) : null}
+				<div className="mt-1.5 flex items-center gap-1.5 text-basalt-xs text-basalt-muted-foreground">
+					<span>{getVaultAiModeLabel(th.mode, locale)}</span>
+					<span aria-hidden="true">·</span>
+					<span className="tabular-nums">
+						{t(`${th.messageCount} 条`, `${th.messageCount} msgs`)}
+					</span>
+					<span aria-hidden="true">·</span>
+					<span className="tabular-nums">{formatThreadTime(th.updatedAt, locale)}</span>
+					{cloudSyncConnected ? (
+						<span
+							className={`ml-auto inline-block size-1.5 shrink-0 rounded-full ${
+								th.syncStatus === 'synced' ? 'bg-basalt-success' : 'bg-basalt-warning'
+							}`}
+							title={
+								th.syncStatus === 'synced'
+									? t('已同步到云端', 'Synced')
+									: t('待同步', 'Pending sync')
+							}
+						/>
+					) : null}
+				</div>
+			</button>
+
+			<DropdownMenu>
+				<DropdownMenuTrigger asChild>
+					<Button
+						size="icon-sm"
+						variant="ghost"
+						icon={<MoreHorizontal />}
+						aria-label={t('对话操作', 'Thread actions')}
+						className="shrink-0 opacity-60 transition-opacity group-hover:opacity-100"
+					/>
+				</DropdownMenuTrigger>
+				<DropdownMenuContent align="end">
+					<DropdownMenuItem onSelect={() => onTogglePin(th)}>
+						{th.pinned ? <PinOff className="size-4" /> : <Pin className="size-4" />}
+						{th.pinned ? t('取消置顶', 'Unpin') : t('置顶对话', 'Pin')}
+					</DropdownMenuItem>
+					<DropdownMenuItem onSelect={() => onRename(th)}>
+						<Pencil className="size-4" />
+						{t('重命名', 'Rename')}
+					</DropdownMenuItem>
+					<DropdownMenuSeparator />
+					<DropdownMenuItem
+						onSelect={() => onDelete(th)}
+						className="text-basalt-danger focus:text-basalt-danger"
+					>
+						<Trash2 className="size-4" />
+						{t('删除对话', 'Delete')}
+					</DropdownMenuItem>
+				</DropdownMenuContent>
+			</DropdownMenu>
+		</div>
+	)
+})
+
+const VaultAiMessageBubble = memo(function VaultAiMessageBubble({
+	msg,
+	isFirst,
+	traceOpen,
+	isCopied,
+	sending,
+	locale,
+	onToggleTrace,
+	onCopy,
+	onRegenerate,
+	onOpenCitation,
+}: {
+	msg: VaultAiMessage
+	isFirst: boolean
+	traceOpen: boolean
+	isCopied: boolean
+	sending: boolean
+	locale: 'zh' | 'en'
+	onToggleTrace: (msgId: string) => void
+	onCopy: (msgId: string, content: string) => void
+	onRegenerate: (msgId: string) => void
+	onOpenCitation: (citation: VaultAiCitation) => void
+}) {
+	const { t } = useI18n()
+
+	if (msg.role === 'user') {
+		return (
+			<div
+				className={`flex justify-end ${
+					!isFirst ? 'border-t border-basalt-border/50 pt-basalt-layout-lg' : ''
+				}`}
+				data-testid="vault-ai-user-message"
+			>
+				<div className="max-w-[82%] rounded-basalt-lg bg-basalt-well px-basalt-card py-basalt-card-sm ring-1 ring-basalt-border/75">
+					<div className="mb-basalt-space-xs flex items-center justify-end gap-basalt-space-sm text-basalt-xs text-basalt-muted-foreground">
+						<span>{getVaultAiModeLabel(msg.mode, locale)}</span>
+						<span aria-hidden="true">·</span>
+						<span className="tabular-nums">{formatThreadTime(msg.createdAt, locale)}</span>
+					</div>
+					<div className="whitespace-pre-wrap text-basalt-base text-basalt-foreground">
+						{msg.content}
+					</div>
+				</div>
+			</div>
+		)
+	}
+
+	return (
+		<article data-testid="vault-ai-assistant-message" className="space-y-basalt-space-md">
+			<div className="flex flex-wrap items-center justify-between gap-basalt-space-sm">
+				<div className="flex flex-wrap items-center gap-basalt-space-sm">
+					<span className="inline-flex items-center gap-1.5 text-basalt-xs font-semibold text-basalt-link">
+						<Sparkles className="size-basalt-icon-sm" aria-hidden="true" />
+						{t('Rosō 知识库 AI', 'Rosō Vault AI')}
+					</span>
+					<Badge tone="neutral">{getVaultAiModeLabel(msg.mode, locale)}</Badge>
+					{msg.scopeMeetingCount > 0 ? (
+						<span className="text-basalt-xs text-basalt-muted-foreground">
+							{t(`覆盖 ${msg.scopeMeetingCount} 场会议`, `${msg.scopeMeetingCount} meetings`)}
+						</span>
+					) : null}
+				</div>
+				<div className="flex items-center gap-basalt-space-sm text-basalt-xs text-basalt-muted-foreground tabular-nums">
+					{msg.model ? <span className="hidden sm:inline">{msg.model}</span> : null}
+					{msg.latencyMs > 0 ? <span>{formatLatency(msg.latencyMs)}</span> : null}
+					{msg.inputTokens + msg.outputTokens > 0 ? (
+						<span>{`${msg.inputTokens + msg.outputTokens} tok`}</span>
+					) : null}
+				</div>
+			</div>
+
+			{msg.toolTrace.length > 0 ? (
+				<div className="rounded-basalt-md bg-basalt-well px-basalt-space-md py-basalt-space-xs">
+					<button
+						type="button"
+						data-testid="vault-ai-trace-toggle"
+						className="flex w-full items-center gap-1.5 py-0.5 text-left text-basalt-xs text-basalt-muted-foreground hover:text-basalt-foreground"
+						onClick={() => onToggleTrace(msg.id)}
+					>
+						{traceOpen ? (
+							<ChevronDown className="size-basalt-icon-sm shrink-0" />
+						) : (
+							<ChevronRight className="size-basalt-icon-sm shrink-0" />
+						)}
+						<Wrench className="size-basalt-icon-sm shrink-0 text-basalt-link" />
+						<span>
+							{t(
+								`已执行 ${msg.toolTrace.length} 步知识库查证`,
+								`${msg.toolTrace.length} retrieval step(s)`,
+							)}
+						</span>
+					</button>
+					{traceOpen ? (
+						<ul className="mt-basalt-space-xs space-y-basalt-space-xs border-t border-basalt-border/60 pt-basalt-space-xs text-basalt-xs text-basalt-muted-foreground">
+							{msg.toolTrace.map((step, idx) => (
+								<li key={`${msg.id}-step-${idx}`} className="flex items-center gap-1.5">
+									<span className="font-basalt-mono text-basalt-xs text-basalt-link">
+										{idx + 1}.
+									</span>
+									<span>{step.summary}</span>
+								</li>
+							))}
+						</ul>
+					) : null}
+				</div>
+			) : null}
+
+			<div data-testid="vault-ai-answer">
+				<MarkdownContent content={msg.content} />
+			</div>
+
+			{msg.citations.length > 0 ? (
+				<div className="space-y-basalt-space-xs pt-basalt-space-xs">
+					<div className="text-basalt-xs font-medium text-basalt-muted-foreground">
+						{t(
+							`引用来源（${msg.citations.length} 场会议 · 点击直达复盘）`,
+							`Cited Sources (${msg.citations.length} meetings · click to open Review)`,
+						)}
+					</div>
+					<div className="flex flex-wrap gap-basalt-space-sm">
+						{msg.citations.map((c) => (
+							<button
+								key={`${msg.id}-${c.meetingId}`}
+								type="button"
+								data-testid="vault-ai-citation-btn"
+								onClick={() => onOpenCitation(c)}
+								className="inline-flex max-w-full items-center gap-1.5 rounded-basalt-md border border-basalt-border/80 bg-basalt-well px-2.5 py-1 text-left text-basalt-xs text-basalt-foreground transition-colors hover:border-basalt-link/60 hover:bg-basalt-hover hover:text-basalt-link"
+								title={c.excerpt || c.title}
+							>
+								<span className="max-w-[16rem] truncate font-medium">{c.title}</span>
+								<span className="shrink-0 font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
+									{c.createdAt.slice(5, 10)}
+								</span>
+								{c.turnAt ? (
+									<span className="inline-flex shrink-0 items-center gap-0.5 rounded-basalt-sm bg-basalt-selected px-1.5 py-0.5 font-basalt-mono text-[10px] text-basalt-link">
+										<Clock className="size-2.5" />
+										{c.turnAt}
+									</span>
+								) : null}
+							</button>
+						))}
+					</div>
+				</div>
+			) : null}
+
+			<div className="flex flex-wrap items-center gap-basalt-space-xs pt-basalt-space-xs">
+				<Button
+					size="sm"
+					variant="ghost"
+					icon={isCopied ? <Check /> : <Copy />}
+					onClick={() => onCopy(msg.id, msg.content)}
+				>
+					{isCopied ? t('已复制', 'Copied') : t('复制', 'Copy')}
+				</Button>
+				<Button
+					size="sm"
+					variant="ghost"
+					icon={<RotateCcw />}
+					disabled={sending}
+					data-testid="vault-ai-regenerate-btn"
+					onClick={() => onRegenerate(msg.id)}
+				>
+					{t('重新生成', 'Regenerate')}
+				</Button>
+			</div>
+		</article>
+	)
+})
 
 export function VaultAiView({
 	threads,
@@ -199,6 +486,11 @@ export function VaultAiView({
 	const [renameDraft, setRenameDraft] = useState('')
 	const [deletingThread, setDeletingThread] = useState<VaultAiThreadSummary | null>(null)
 	const scrollBottomRef = useRef<HTMLDivElement>(null)
+	const prevScrollRef = useRef<{
+		threadId: string | undefined
+		count: number
+		pending: string | null
+	}>({ threadId: undefined, count: 0, pending: null })
 
 	const activeThreadId = activeThread?.id
 	const activeThreadMode = activeThread?.mode
@@ -215,11 +507,33 @@ export function VaultAiView({
 		}
 	}, [activeThreadId, activeThreadMode, activeThreadEffort, activeThreadScope])
 
-	const messages = activeThread?.messages ?? []
+	const messages = activeThread?.messages ?? EMPTY_MESSAGES
 
 	useEffect(() => {
-		scrollBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-	}, [messages.length, pendingQuestion])
+		const el = scrollBottomRef.current
+		const prev = prevScrollRef.current
+		const count = messages.length
+		const threadChanged = prev.threadId !== activeThreadId
+		const delta = count - prev.count
+		const pendingAdded = pendingQuestion !== null && prev.pending !== pendingQuestion
+		prevScrollRef.current = { threadId: activeThreadId, count, pending: pendingQuestion }
+		if (!el) return
+		// Avoid jarring scroll jumps when a pending request clears without appending a message
+		if (!threadChanged && delta === 0 && !pendingAdded) return
+		const appendedSingle = !threadChanged && ((delta > 0 && delta <= 2) || pendingAdded)
+		if (!appendedSingle) {
+			el.scrollIntoView({ behavior: 'auto', block: 'end' })
+			return
+		}
+		const container = el.closest<HTMLElement>('.roso-split-scroll')
+		const distanceFromBottom = container
+			? container.scrollHeight - container.scrollTop - container.clientHeight
+			: 0
+		el.scrollIntoView({
+			behavior: distanceFromBottom > SMOOTH_SCROLL_MAX_DISTANCE_PX ? 'auto' : 'smooth',
+			block: 'end',
+		})
+	}, [activeThreadId, messages.length, pendingQuestion])
 
 	const filteredThreads = useMemo(
 		() => sortAndFilterVaultAiThreads(threads, threadQuery),
@@ -240,6 +554,11 @@ export function VaultAiView({
 	const starterPrompts = useMemo(
 		() => buildVaultAiStarterPrompts(draftMode, locale),
 		[draftMode, locale],
+	)
+
+	const draftScopeMeetingIdSet = useMemo(
+		() => new Set(draftScope.meetingIds),
+		[draftScope.meetingIds],
 	)
 
 	const pickerMeetings = useMemo(() => {
@@ -331,38 +650,94 @@ export function VaultAiView({
 		}
 	}
 
-	const handleRegenerate = async (messageId?: string) => {
-		if (!activeThread || sending) return
-		setSending(true)
-		try {
-			await onRegenerateMessage(activeThread.id, {
-				messageId,
-				mode: draftMode,
-				reasoningEffort: draftEffort,
-				scope: draftScope,
-			})
-			notify(t('已重新生成回答', 'Response regenerated'))
-		} catch (err) {
-			toast.danger(
-				err instanceof Error ? err.message : t('重新生成失败', 'Failed to regenerate response'),
-			)
-		} finally {
-			setSending(false)
-		}
-	}
+	const handleRegenerate = useCallback(
+		async (messageId?: string) => {
+			if (!activeThread || sending) return
+			setSending(true)
+			try {
+				await onRegenerateMessage(activeThread.id, {
+					messageId,
+					mode: draftMode,
+					reasoningEffort: draftEffort,
+					scope: draftScope,
+				})
+				notify(t('已重新生成回答', 'Response regenerated'))
+			} catch (err) {
+				toast.danger(
+					err instanceof Error ? err.message : t('重新生成失败', 'Failed to regenerate response'),
+				)
+			} finally {
+				setSending(false)
+			}
+		},
+		[activeThread, sending, onRegenerateMessage, draftMode, draftEffort, draftScope, notify, t],
+	)
 
-	const handleCopyMarkdown = async (id: string, content: string) => {
-		try {
-			await navigator.clipboard.writeText(content)
-			setCopiedId(id)
-			notify(t('已复制到剪贴板', 'Copied to clipboard'))
-			window.setTimeout(() => {
-				setCopiedId((cur) => (cur === id ? null : cur))
-			}, 1600)
-		} catch {
-			toast.danger(t('复制失败', 'Failed to copy'))
-		}
-	}
+	const handleRegenerateClick = useCallback(
+		(messageId: string) => {
+			void handleRegenerate(messageId)
+		},
+		[handleRegenerate],
+	)
+
+	const handleCopyMarkdown = useCallback(
+		async (id: string, content: string) => {
+			try {
+				await navigator.clipboard.writeText(content)
+				setCopiedId(id)
+				notify(t('已复制到剪贴板', 'Copied to clipboard'))
+				window.setTimeout(() => {
+					setCopiedId((cur) => (cur === id ? null : cur))
+				}, 1600)
+			} catch {
+				toast.danger(t('复制失败', 'Failed to copy'))
+			}
+		},
+		[notify, t],
+	)
+
+	const handleCopyClick = useCallback(
+		(id: string, content: string) => {
+			void handleCopyMarkdown(id, content)
+		},
+		[handleCopyMarkdown],
+	)
+
+	const handleToggleTrace = useCallback((msgId: string) => {
+		setExpandedTraceIds((prev) => ({
+			...prev,
+			[msgId]: !prev[msgId],
+		}))
+	}, [])
+
+	const handleSelectThreadRow = useCallback(
+		(threadId: string) => {
+			void onSelectThread(threadId)
+		},
+		[onSelectThread],
+	)
+
+	const handleTogglePinThread = useCallback(
+		(th: VaultAiThreadSummary) => {
+			void onUpdateThread(th.id, { pinned: !th.pinned }).then(() => {
+				notify(
+					th.pinned
+						? t('已取消置顶', 'Unpinned conversation')
+						: t('已置顶对话', 'Pinned conversation'),
+				)
+			})
+		},
+		[onUpdateThread, notify, t],
+	)
+
+	const handleStartRenameThread = useCallback((th: VaultAiThreadSummary) => {
+		setRenamingThread(th)
+		setRenameDraft(th.title)
+	}, [])
+
+	const handleRequestDeleteThread = useCallback((th: VaultAiThreadSummary) => {
+		setDeletingThread(th)
+	}, [])
 
 	const handleExportThread = () => {
 		if (!activeThread || activeThread.messages.length === 0) return
@@ -430,119 +805,6 @@ export function VaultAiView({
 				<CloudUpload className="size-basalt-icon-sm shrink-0" />
 				{t('待同步', 'Pending')}
 			</Badge>
-		)
-	}
-
-	const renderThreadRow = (th: VaultAiThreadSummary) => {
-		const isActive = activeThread?.id === th.id
-		const cleanPreview = th.lastMessagePreview ? stripMarkdownPreview(th.lastMessagePreview) : ''
-		return (
-			<div
-				key={th.id}
-				data-testid="vault-ai-thread-item"
-				data-active={isActive ? 'true' : 'false'}
-				className={`group flex items-start gap-basalt-space-sm rounded-basalt-md px-basalt-space-lg py-basalt-space-lg transition-colors ${
-					isActive ? 'bg-basalt-selected ring-1 ring-basalt-link/35' : 'hover:bg-basalt-hover'
-				}`}
-			>
-				<button
-					type="button"
-					className="min-w-0 flex-1 text-left focus-visible:outline-none"
-					onClick={() => void onSelectThread(th.id)}
-				>
-					<div className="flex items-center gap-basalt-space-md">
-						{th.pinned ? (
-							<Pin className="size-basalt-icon-sm shrink-0 text-basalt-link" aria-hidden="true" />
-						) : (
-							<MessageSquare
-								className={`size-basalt-icon-sm shrink-0 ${
-									isActive ? 'text-basalt-link' : 'text-basalt-muted-foreground'
-								}`}
-								aria-hidden="true"
-							/>
-						)}
-						<span
-							className={`truncate text-basalt-sm font-medium ${
-								isActive ? 'text-basalt-foreground' : 'text-basalt-foreground/90'
-							}`}
-							title={th.title}
-						>
-							{th.title}
-						</span>
-					</div>
-					{cleanPreview ? (
-						<p className="mt-1.5 line-clamp-1 text-basalt-xs text-basalt-muted-foreground">
-							{cleanPreview}
-						</p>
-					) : null}
-					<div className="mt-1.5 flex items-center gap-1.5 text-basalt-xs text-basalt-muted-foreground">
-						<span>{getVaultAiModeLabel(th.mode, locale)}</span>
-						<span aria-hidden="true">·</span>
-						<span className="tabular-nums">
-							{t(`${th.messageCount} 条`, `${th.messageCount} msgs`)}
-						</span>
-						<span aria-hidden="true">·</span>
-						<span className="tabular-nums">{formatThreadTime(th.updatedAt, locale)}</span>
-						{cloudSyncConnected ? (
-							<span
-								className={`ml-auto inline-block size-1.5 shrink-0 rounded-full ${
-									th.syncStatus === 'synced' ? 'bg-basalt-success' : 'bg-basalt-warning'
-								}`}
-								title={
-									th.syncStatus === 'synced'
-										? t('已同步到云端', 'Synced')
-										: t('待同步', 'Pending sync')
-								}
-							/>
-						) : null}
-					</div>
-				</button>
-
-				<DropdownMenu>
-					<DropdownMenuTrigger asChild>
-						<Button
-							size="icon-sm"
-							variant="ghost"
-							icon={<MoreHorizontal />}
-							aria-label={t('对话操作', 'Thread actions')}
-							className="shrink-0 opacity-60 transition-opacity group-hover:opacity-100"
-						/>
-					</DropdownMenuTrigger>
-					<DropdownMenuContent align="end">
-						<DropdownMenuItem
-							onSelect={() => {
-								void onUpdateThread(th.id, { pinned: !th.pinned }).then(() => {
-									notify(
-										th.pinned
-											? t('已取消置顶', 'Unpinned conversation')
-											: t('已置顶对话', 'Pinned conversation'),
-									)
-								})
-							}}
-						>
-							{th.pinned ? <PinOff className="size-4" /> : <Pin className="size-4" />}
-							{th.pinned ? t('取消置顶', 'Unpin') : t('置顶对话', 'Pin')}
-						</DropdownMenuItem>
-						<DropdownMenuItem
-							onSelect={() => {
-								setRenamingThread(th)
-								setRenameDraft(th.title)
-							}}
-						>
-							<Pencil className="size-4" />
-							{t('重命名', 'Rename')}
-						</DropdownMenuItem>
-						<DropdownMenuSeparator />
-						<DropdownMenuItem
-							onSelect={() => setDeletingThread(th)}
-							className="text-basalt-danger focus:text-basalt-danger"
-						>
-							<Trash2 className="size-4" />
-							{t('删除对话', 'Delete')}
-						</DropdownMenuItem>
-					</DropdownMenuContent>
-				</DropdownMenu>
-			</div>
 		)
 	}
 
@@ -639,7 +901,19 @@ export function VaultAiView({
 										<div className="px-basalt-space-md text-basalt-xs font-medium text-basalt-muted-foreground">
 											{t('置顶对话', 'Pinned')}
 										</div>
-										{pinnedThreads.map(renderThreadRow)}
+										{pinnedThreads.map((th) => (
+											<VaultAiThreadRow
+												key={th.id}
+												thread={th}
+												isActive={activeThreadId === th.id}
+												cloudSyncConnected={cloudSyncConnected}
+												locale={locale}
+												onSelect={handleSelectThreadRow}
+												onTogglePin={handleTogglePinThread}
+												onRename={handleStartRenameThread}
+												onDelete={handleRequestDeleteThread}
+											/>
+										))}
 									</div>
 								) : null}
 								{recentThreads.length > 0 ? (
@@ -649,7 +923,19 @@ export function VaultAiView({
 												{t('最近对话', 'Recent')}
 											</div>
 										) : null}
-										{recentThreads.map(renderThreadRow)}
+										{recentThreads.map((th) => (
+											<VaultAiThreadRow
+												key={th.id}
+												thread={th}
+												isActive={activeThreadId === th.id}
+												cloudSyncConnected={cloudSyncConnected}
+												locale={locale}
+												onSelect={handleSelectThreadRow}
+												onTogglePin={handleTogglePinThread}
+												onRename={handleStartRenameThread}
+												onDelete={handleRequestDeleteThread}
+											/>
+										))}
 									</div>
 								) : null}
 							</div>
@@ -933,171 +1219,21 @@ export function VaultAiView({
 							</div>
 						) : (
 							<div className="mx-auto max-w-3xl space-y-basalt-layout-lg">
-								{messages.map((msg, msgIdx) => {
-									if (msg.role === 'user') {
-										return (
-											<div
-												key={msg.id}
-												className={`flex justify-end ${
-													msgIdx > 0 ? 'border-t border-basalt-border/50 pt-basalt-layout-lg' : ''
-												}`}
-												data-testid="vault-ai-user-message"
-											>
-												<div className="max-w-[82%] rounded-basalt-lg bg-basalt-well px-basalt-card py-basalt-card-sm ring-1 ring-basalt-border/75">
-													<div className="mb-basalt-space-xs flex items-center justify-end gap-basalt-space-sm text-basalt-xs text-basalt-muted-foreground">
-														<span>{getVaultAiModeLabel(msg.mode, locale)}</span>
-														<span aria-hidden="true">·</span>
-														<span className="tabular-nums">
-															{formatThreadTime(msg.createdAt, locale)}
-														</span>
-													</div>
-													<div className="whitespace-pre-wrap text-basalt-base text-basalt-foreground">
-														{msg.content}
-													</div>
-												</div>
-											</div>
-										)
-									}
-
-									const traceOpen = Boolean(expandedTraceIds[msg.id])
-									return (
-										<article
-											key={msg.id}
-											data-testid="vault-ai-assistant-message"
-											className="space-y-basalt-space-md"
-										>
-											<div className="flex flex-wrap items-center justify-between gap-basalt-space-sm">
-												<div className="flex flex-wrap items-center gap-basalt-space-sm">
-													<span className="inline-flex items-center gap-1.5 text-basalt-xs font-semibold text-basalt-link">
-														<Sparkles className="size-basalt-icon-sm" aria-hidden="true" />
-														{t('Rosō 知识库 AI', 'Rosō Vault AI')}
-													</span>
-													<Badge tone="neutral">{getVaultAiModeLabel(msg.mode, locale)}</Badge>
-													{msg.scopeMeetingCount > 0 ? (
-														<span className="text-basalt-xs text-basalt-muted-foreground">
-															{t(
-																`覆盖 ${msg.scopeMeetingCount} 场会议`,
-																`${msg.scopeMeetingCount} meetings`,
-															)}
-														</span>
-													) : null}
-												</div>
-												<div className="flex items-center gap-basalt-space-sm text-basalt-xs text-basalt-muted-foreground tabular-nums">
-													{msg.model ? <span className="hidden sm:inline">{msg.model}</span> : null}
-													{msg.latencyMs > 0 ? <span>{formatLatency(msg.latencyMs)}</span> : null}
-													{msg.inputTokens + msg.outputTokens > 0 ? (
-														<span>{`${msg.inputTokens + msg.outputTokens} tok`}</span>
-													) : null}
-												</div>
-											</div>
-
-											{msg.toolTrace.length > 0 ? (
-												<div className="rounded-basalt-md bg-basalt-well px-basalt-space-md py-basalt-space-xs">
-													<button
-														type="button"
-														data-testid="vault-ai-trace-toggle"
-														className="flex w-full items-center gap-1.5 py-0.5 text-left text-basalt-xs text-basalt-muted-foreground hover:text-basalt-foreground"
-														onClick={() =>
-															setExpandedTraceIds((prev) => ({
-																...prev,
-																[msg.id]: !prev[msg.id],
-															}))
-														}
-													>
-														{traceOpen ? (
-															<ChevronDown className="size-basalt-icon-sm shrink-0" />
-														) : (
-															<ChevronRight className="size-basalt-icon-sm shrink-0" />
-														)}
-														<Wrench className="size-basalt-icon-sm shrink-0 text-basalt-link" />
-														<span>
-															{t(
-																`已执行 ${msg.toolTrace.length} 步知识库查证`,
-																`${msg.toolTrace.length} retrieval step(s)`,
-															)}
-														</span>
-													</button>
-													{traceOpen ? (
-														<ul className="mt-basalt-space-xs space-y-basalt-space-xs border-t border-basalt-border/60 pt-basalt-space-xs text-basalt-xs text-basalt-muted-foreground">
-															{msg.toolTrace.map((step, idx) => (
-																<li
-																	key={`${msg.id}-step-${idx}`}
-																	className="flex items-center gap-1.5"
-																>
-																	<span className="font-basalt-mono text-basalt-xs text-basalt-link">
-																		{idx + 1}.
-																	</span>
-																	<span>{step.summary}</span>
-																</li>
-															))}
-														</ul>
-													) : null}
-												</div>
-											) : null}
-
-											<div data-testid="vault-ai-answer">
-												<MarkdownContent content={msg.content} />
-											</div>
-
-											{msg.citations.length > 0 ? (
-												<div className="space-y-basalt-space-xs pt-basalt-space-xs">
-													<div className="text-basalt-xs font-medium text-basalt-muted-foreground">
-														{t(
-															`引用来源（${msg.citations.length} 场会议 · 点击直达复盘）`,
-															`Cited Sources (${msg.citations.length} meetings · click to open Review)`,
-														)}
-													</div>
-													<div className="flex flex-wrap gap-basalt-space-sm">
-														{msg.citations.map((c) => (
-															<button
-																key={`${msg.id}-${c.meetingId}`}
-																type="button"
-																data-testid="vault-ai-citation-btn"
-																onClick={() => onOpenCitation(c)}
-																className="inline-flex max-w-full items-center gap-1.5 rounded-basalt-md border border-basalt-border/80 bg-basalt-well px-2.5 py-1 text-left text-basalt-xs text-basalt-foreground transition-colors hover:border-basalt-link/60 hover:bg-basalt-hover hover:text-basalt-link"
-																title={c.excerpt || c.title}
-															>
-																<span className="max-w-[16rem] truncate font-medium">
-																	{c.title}
-																</span>
-																<span className="shrink-0 font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
-																	{c.createdAt.slice(5, 10)}
-																</span>
-																{c.turnAt ? (
-																	<span className="inline-flex shrink-0 items-center gap-0.5 rounded-basalt-sm bg-basalt-selected px-1.5 py-0.5 font-basalt-mono text-[10px] text-basalt-link">
-																		<Clock className="size-2.5" />
-																		{c.turnAt}
-																	</span>
-																) : null}
-															</button>
-														))}
-													</div>
-												</div>
-											) : null}
-
-											<div className="flex flex-wrap items-center gap-basalt-space-xs pt-basalt-space-xs">
-												<Button
-													size="sm"
-													variant="ghost"
-													icon={copiedId === msg.id ? <Check /> : <Copy />}
-													onClick={() => void handleCopyMarkdown(msg.id, msg.content)}
-												>
-													{copiedId === msg.id ? t('已复制', 'Copied') : t('复制', 'Copy')}
-												</Button>
-												<Button
-													size="sm"
-													variant="ghost"
-													icon={<RotateCcw />}
-													disabled={sending}
-													data-testid="vault-ai-regenerate-btn"
-													onClick={() => void handleRegenerate(msg.id)}
-												>
-													{t('重新生成', 'Regenerate')}
-												</Button>
-											</div>
-										</article>
-									)
-								})}
+								{messages.map((msg, msgIdx) => (
+									<VaultAiMessageBubble
+										key={msg.id}
+										msg={msg}
+										isFirst={msgIdx === 0}
+										traceOpen={Boolean(expandedTraceIds[msg.id])}
+										isCopied={copiedId === msg.id}
+										sending={sending}
+										locale={locale}
+										onToggleTrace={handleToggleTrace}
+										onCopy={handleCopyClick}
+										onRegenerate={handleRegenerateClick}
+										onOpenCitation={onOpenCitation}
+									/>
+								))}
 
 								{sending ? (
 									<div className="space-y-basalt-space-lg">
@@ -1216,7 +1352,7 @@ export function VaultAiView({
 						) : (
 							<div className="space-y-basalt-space-xs">
 								{pickerMeetings.map((m) => {
-									const checked = draftScope.meetingIds.includes(m.id)
+									const checked = draftScopeMeetingIdSet.has(m.id)
 									const toggleMeeting = () => {
 										const nextIds = checked
 											? draftScope.meetingIds.filter((id) => id !== m.id)

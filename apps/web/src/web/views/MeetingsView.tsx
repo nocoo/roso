@@ -66,7 +66,7 @@ import {
 	Trash2,
 	X,
 } from '@nocoo/basalt/icons'
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import { getSceneLabel } from '../../shared/sceneTemplates.ts'
 import {
 	MEETING_SCENES,
@@ -126,6 +126,9 @@ function formatClockHm(iso: string): string {
 	return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
+const HISTORY_INITIAL_LIMIT = 60
+const HISTORY_PAGE_SIZE = 60
+
 function highlight(text: string, query: string) {
 	if (!query) return text
 	const index = text.toLowerCase().indexOf(query.toLowerCase())
@@ -140,6 +143,282 @@ function highlight(text: string, query: string) {
 		</>
 	)
 }
+
+const UpcomingMeetingRow = memo(function UpcomingMeetingRow({
+	meeting,
+	isCurrent,
+	isChecked,
+	selectMode,
+	searchQuery,
+	tagById,
+	busyAction,
+	sttConfigured,
+	onToggleSelect,
+	onSelectMeeting,
+	onResumeMeeting,
+}: {
+	meeting: MeetingSummary
+	isCurrent: boolean
+	isChecked: boolean
+	selectMode: boolean
+	searchQuery: string
+	tagById: ReadonlyMap<string, WorkspaceTag>
+	busyAction: boolean
+	sttConfigured: boolean
+	onToggleSelect: (id: string) => void
+	onSelectMeeting: (id: string) => void
+	onResumeMeeting: (id: string) => void
+}) {
+	const { t } = useI18n()
+	const firstTagColor = meeting.tagIds.map((tid) => tagById.get(tid)?.color).find(Boolean)
+	const rowAccent = meeting.seriesColor ?? firstTagColor ?? sceneAccentColor(meeting.scene)
+	const schedLabel =
+		formatScheduledWindow(meeting.scheduledStartAt, meeting.scheduledEndAt) ||
+		formatClockHm(meeting.createdAt)
+	const attendeeCount = meeting.attendees?.length ?? 0
+	return (
+		<div
+			data-accent={rowAccent}
+			className={`roso-meeting-row ${isCurrent && !selectMode ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
+		>
+			{selectMode ? (
+				<div className="flex shrink-0 items-center pt-0.5">
+					<Checkbox
+						aria-label={t(`选择 ${meeting.title}`, `Select ${meeting.title}`)}
+						checked={isChecked}
+						onCheckedChange={() => onToggleSelect(meeting.id)}
+					/>
+				</div>
+			) : null}
+			<button
+				type="button"
+				className="roso-meeting-trigger basalt-focus"
+				aria-current={isCurrent && !selectMode ? 'true' : undefined}
+				onClick={() => {
+					if (selectMode) {
+						onToggleSelect(meeting.id)
+					} else {
+						onSelectMeeting(meeting.id)
+					}
+				}}
+			>
+				<span className="roso-meeting-time shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
+					{schedLabel}
+				</span>
+				<span className="roso-meeting-body">
+					<span className="roso-meeting-top">
+						<span className="roso-meeting-title" title={meeting.title}>
+							{highlight(meeting.title, searchQuery)}
+						</span>
+						<span className="roso-meeting-aside">
+							{attendeeCount > 0 ? (
+								<Badge tone="info" className="shrink-0 whitespace-nowrap">
+									{t(`${attendeeCount} 人`, `${attendeeCount}`)}
+								</Badge>
+							) : null}
+						</span>
+					</span>
+					{meeting.seriesName || meeting.agenda ? (
+						<span className="roso-meeting-subrow">
+							{meeting.seriesName ? (
+								<span
+									className="roso-series-pill shrink-0"
+									data-series-color={meeting.seriesColor ?? 'neutral'}
+								>
+									<span className="roso-series-dot" />
+									<span>{meeting.seriesName}</span>
+								</span>
+							) : null}
+							{meeting.agenda ? (
+								<span className="roso-meeting-snippet">{meeting.agenda}</span>
+							) : null}
+						</span>
+					) : null}
+				</span>
+			</button>
+			{!selectMode ? (
+				<div className="flex shrink-0 items-center pl-basalt-space-sm">
+					<Button
+						size="sm"
+						variant="outline"
+						icon={<Radio />}
+						className="shrink-0 whitespace-nowrap"
+						disabled={busyAction || !sttConfigured}
+						onClick={() => onResumeMeeting(meeting.id)}
+					>
+						{t('开始录制', 'Start')}
+					</Button>
+				</div>
+			) : null}
+		</div>
+	)
+})
+
+const MeetingLibraryRow = memo(function MeetingLibraryRow({
+	meeting,
+	isCurrent,
+	isChecked,
+	selectMode,
+	searchQuery,
+	tagById,
+	localDeviceName,
+	locale,
+	onToggleSelect,
+	onSelectMeeting,
+}: {
+	meeting: MeetingSummary
+	isCurrent: boolean
+	isChecked: boolean
+	selectMode: boolean
+	searchQuery: string
+	tagById: ReadonlyMap<string, WorkspaceTag>
+	localDeviceName: string
+	locale: UiLocale
+	onToggleSelect: (id: string) => void
+	onSelectMeeting: (id: string) => void
+}) {
+	const { t } = useI18n()
+	const firstTagColor = meeting.tagIds.map((tid) => tagById.get(tid)?.color).find(Boolean)
+	const rowAccent = meeting.seriesColor ?? firstTagColor ?? sceneAccentColor(meeting.scene)
+	const showRemoteDevice = Boolean(
+		meeting.sourceDeviceName && localDeviceName && meeting.sourceDeviceName !== localDeviceName,
+	)
+	const resolvedTags = meeting.tagIds
+		.map((tid) => tagById.get(tid))
+		.filter((tag): tag is WorkspaceTag => Boolean(tag))
+	const visibleTags = resolvedTags.slice(0, 3)
+	const extraTagCount = Math.max(0, resolvedTags.length - visibleTags.length)
+	const hasMetaBadges = Boolean(meeting.seriesName || showRemoteDevice || visibleTags.length > 0)
+	const hasSubrow = Boolean(meeting.snippet || hasMetaBadges)
+	return (
+		<div
+			data-accent={rowAccent}
+			className={`roso-meeting-row ${isCurrent && !selectMode ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
+		>
+			{selectMode ? (
+				<div className="flex shrink-0 items-center pt-0.5">
+					<Checkbox
+						aria-label={t(`选择 ${meeting.title}`, `Select ${meeting.title}`)}
+						checked={isChecked}
+						onCheckedChange={() => onToggleSelect(meeting.id)}
+					/>
+				</div>
+			) : null}
+			<button
+				type="button"
+				className="roso-meeting-trigger basalt-focus"
+				aria-current={isCurrent && !selectMode ? 'true' : undefined}
+				onClick={() => {
+					if (selectMode) {
+						onToggleSelect(meeting.id)
+					} else {
+						onSelectMeeting(meeting.id)
+					}
+				}}
+			>
+				<span className="roso-meeting-time shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
+					{formatClockHm(meeting.createdAt)}
+				</span>
+				<span className="roso-meeting-body">
+					<span className="roso-meeting-top">
+						<span className="roso-meeting-title" title={meeting.title}>
+							{highlight(meeting.title, searchQuery)}
+						</span>
+						<span className="roso-meeting-aside">
+							{meeting.status === 'live' || meeting.status === 'paused' ? (
+								<Badge
+									tone={meeting.status === 'paused' ? 'warning' : 'danger'}
+									dot
+									className="shrink-0 whitespace-nowrap"
+								>
+									{meeting.status === 'paused' ? t('已暂停', 'Paused') : t('录制中', 'Live')}
+								</Badge>
+							) : (
+								<span className="roso-meeting-duration shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
+									{formatDurationClock(meeting.durationSec)}
+								</span>
+							)}
+							{meeting.status !== 'live' && meeting.status !== 'paused' ? (
+								meeting.syncStatus === 'synced' ? (
+									<Badge
+										tone="success"
+										className="shrink-0 whitespace-nowrap"
+										data-testid="meeting-sync-badge"
+										data-sync-status="synced"
+									>
+										<Cloud className="size-basalt-icon-sm shrink-0" />
+										{t('已同步', 'Synced')}
+									</Badge>
+								) : meeting.syncStatus === 'pending' ? (
+									<Badge
+										tone="warning"
+										className="shrink-0 whitespace-nowrap"
+										data-testid="meeting-sync-badge"
+										data-sync-status="pending"
+									>
+										<CloudUpload className="size-basalt-icon-sm shrink-0" />
+										{t('待同步', 'Pending')}
+									</Badge>
+								) : (
+									<Badge
+										tone="neutral"
+										className="shrink-0 whitespace-nowrap"
+										data-testid="meeting-sync-badge"
+										data-sync-status="local"
+									>
+										<CloudOff className="size-basalt-icon-sm shrink-0" />
+										{t('未同步', 'Local')}
+									</Badge>
+								)
+							) : null}
+							<TagBadge
+								name={getSceneLabel(meeting.scene, locale)}
+								color={sceneAccentColor(meeting.scene)}
+								size="sm"
+							/>
+						</span>
+					</span>
+					{hasSubrow ? (
+						<span className="roso-meeting-subrow">
+							{meeting.snippet ? (
+								<span className="roso-meeting-snippet">
+									{highlight(meeting.snippet, searchQuery)}
+								</span>
+							) : null}
+							{hasMetaBadges ? (
+								<span className="roso-meeting-meta">
+									{meeting.seriesName ? (
+										<span
+											className="roso-series-pill shrink-0 whitespace-nowrap"
+											data-series-color={meeting.seriesColor ?? 'neutral'}
+										>
+											<span className="roso-series-dot" />
+											<span>{meeting.seriesName}</span>
+										</span>
+									) : null}
+									{showRemoteDevice ? (
+										<Badge tone="info" className="shrink-0 whitespace-nowrap">
+											<Laptop className="size-basalt-icon-sm shrink-0" />
+											{meeting.sourceDeviceName}
+										</Badge>
+									) : null}
+									{visibleTags.map((tag) => (
+										<TagBadge key={tag.id} name={tag.name} color={tag.color} size="sm" />
+									))}
+									{extraTagCount > 0 ? (
+										<Badge tone="neutral" className="shrink-0 whitespace-nowrap">
+											+{extraTagCount}
+										</Badge>
+									) : null}
+								</span>
+							) : null}
+						</span>
+					) : null}
+				</span>
+			</button>
+		</div>
+	)
+})
 
 export function MeetingsView({
 	meetings,
@@ -231,12 +510,19 @@ export function MeetingsView({
 	const [titleDraft, setTitleDraft] = useState('')
 	const [deleteTargets, setDeleteTargets] = useState<MeetingSummary[]>([])
 	const [deleting, setDeleting] = useState(false)
+	const [historyLimit, setHistoryLimit] = useState(HISTORY_INITIAL_LIMIT)
+
+	const trimmedSearchQuery = searchQuery.trim()
+
+	useEffect(() => {
+		setHistoryLimit(HISTORY_INITIAL_LIMIT)
+	}, [selectedTagId, selectedSeriesId, syncFilter, trimmedSearchQuery])
 
 	const tagById = useMemo(() => new Map(tags.map((t) => [t.id, t])), [tags])
+	const peopleById = useMemo(() => new Map(people.map((p) => [p.id, p])), [people])
 
 	const visible = useMemo(() => {
-		const cleanQuery = searchQuery.trim()
-		if (cleanQuery && matchedMeetingIds !== null && matchedMeetingIds !== undefined) {
+		if (trimmedSearchQuery && matchedMeetingIds !== null && matchedMeetingIds !== undefined) {
 			const matchSet = new Set(matchedMeetingIds)
 			return filterMeetingsForView(meetings, {
 				tagId: selectedTagId,
@@ -250,7 +536,15 @@ export function MeetingsView({
 			seriesId: selectedSeriesId,
 			syncFilter,
 		})
-	}, [meetings, selectedTagId, selectedSeriesId, syncFilter, searchQuery, matchedMeetingIds])
+	}, [
+		meetings,
+		selectedTagId,
+		selectedSeriesId,
+		syncFilter,
+		searchQuery,
+		trimmedSearchQuery,
+		matchedMeetingIds,
+	])
 
 	const syncedCount = useMemo(
 		() => meetings.filter((m) => m.syncStatus === 'synced').length,
@@ -265,9 +559,24 @@ export function MeetingsView({
 
 	const { upcoming, history } = useMemo(() => partitionUpcomingMeetings(visible), [visible])
 
+	const selectedSet = useMemo(() => new Set(selected), [selected])
+
+	const active = useMemo(
+		() => visible.find((m) => m.id === activeMeetingId) ?? visible[0],
+		[visible, activeMeetingId],
+	)
+
+	const displayedHistory = useMemo(() => history.slice(0, historyLimit), [history, historyLimit])
+	const remainingHistoryCount = Math.max(0, history.length - displayedHistory.length)
+	const pinnedActiveHistory = useMemo(() => {
+		if (!active || remainingHistoryCount === 0) return null
+		const idx = history.findIndex((m) => m.id === active.id)
+		return idx >= historyLimit ? (history[idx] ?? null) : null
+	}, [active, history, historyLimit, remainingHistoryCount])
+
 	const dayGroups = useMemo(() => {
 		const grouped = new Map<string, MeetingSummary[]>()
-		for (const m of history) {
+		for (const m of displayedHistory) {
 			const day = formatDayGroup(m.createdAt, locale)
 			const bucket = grouped.get(day)
 			if (bucket) {
@@ -277,17 +586,42 @@ export function MeetingsView({
 			}
 		}
 		return [...grouped.entries()]
-	}, [history, locale])
+	}, [displayedHistory, locale])
 
-	const selectedSet = useMemo(() => new Set(selected), [selected])
+	const allVisibleSelected = useMemo(
+		() => visible.length > 0 && visible.every((meeting) => selectedSet.has(meeting.id)),
+		[visible, selectedSet],
+	)
 
-	const active = visible.find((m) => m.id === activeMeetingId) ?? visible[0]
-	const allVisibleSelected =
-		visible.length > 0 && visible.every((meeting) => selectedSet.has(meeting.id))
+	const selectedMeetingTitles = useMemo(
+		() =>
+			runningPlugin === null
+				? []
+				: meetings.filter((m) => selectedSet.has(m.id)).map((m) => m.title),
+		[runningPlugin, meetings, selectedSet],
+	)
 
-	const toggleSelect = (id: string) => {
+	const toggleSelect = useCallback((id: string) => {
 		setSelected((list) => (list.includes(id) ? list.filter((item) => item !== id) : [...list, id]))
-	}
+	}, [])
+
+	const handleSelectMeetingRow = useCallback(
+		(id: string) => {
+			void onSelectMeeting(id)
+		},
+		[onSelectMeeting],
+	)
+
+	const handleResumeMeetingRow = useCallback(
+		(id: string) => {
+			void onResumeMeeting(id).catch((err) =>
+				toast.danger(
+					err instanceof Error ? err.message : t('开始录制失败', 'Failed to start recording'),
+				),
+			)
+		},
+		[onResumeMeeting, t],
+	)
 
 	const toggleSelectMode = () => {
 		setSelectMode((prev) => {
@@ -618,104 +952,41 @@ export function MeetingsView({
 									}
 								>
 									<div className="flex flex-col gap-0.5" data-testid="up-next-list">
-										{upcoming.map((meeting) => {
-											const isCurrent = meeting.id === active?.id
-											const isChecked = selectedSet.has(meeting.id)
-											const firstTagColor = meeting.tagIds
-												.map((tid) => tagById.get(tid)?.color)
-												.find(Boolean)
-											const rowAccent =
-												meeting.seriesColor ?? firstTagColor ?? sceneAccentColor(meeting.scene)
-											const schedLabel =
-												formatScheduledWindow(meeting.scheduledStartAt, meeting.scheduledEndAt) ||
-												formatClockHm(meeting.createdAt)
-											const attendeeCount = meeting.attendees?.length ?? 0
-											return (
-												<div
-													key={meeting.id}
-													data-accent={rowAccent}
-													className={`roso-meeting-row ${isCurrent && !selectMode ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
-												>
-													{selectMode ? (
-														<div className="flex shrink-0 items-center pt-0.5">
-															<Checkbox
-																aria-label={t(`选择 ${meeting.title}`, `Select ${meeting.title}`)}
-																checked={isChecked}
-																onCheckedChange={() => toggleSelect(meeting.id)}
-															/>
-														</div>
-													) : null}
-													<button
-														type="button"
-														className="roso-meeting-trigger basalt-focus"
-														aria-current={isCurrent && !selectMode ? 'true' : undefined}
-														onClick={() => {
-															if (selectMode) {
-																toggleSelect(meeting.id)
-															} else {
-																void onSelectMeeting(meeting.id)
-															}
-														}}
-													>
-														<span className="roso-meeting-time shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
-															{schedLabel}
-														</span>
-														<span className="roso-meeting-body">
-															<span className="roso-meeting-top">
-																<span className="roso-meeting-title" title={meeting.title}>
-																	{highlight(meeting.title, searchQuery)}
-																</span>
-																<span className="roso-meeting-aside">
-																	{attendeeCount > 0 ? (
-																		<Badge tone="info" className="shrink-0 whitespace-nowrap">
-																			{t(`${attendeeCount} 人`, `${attendeeCount}`)}
-																		</Badge>
-																	) : null}
-																</span>
-															</span>
-															{meeting.seriesName || meeting.agenda ? (
-																<span className="roso-meeting-subrow">
-																	{meeting.seriesName ? (
-																		<span
-																			className="roso-series-pill shrink-0"
-																			data-series-color={meeting.seriesColor ?? 'neutral'}
-																		>
-																			<span className="roso-series-dot" />
-																			<span>{meeting.seriesName}</span>
-																		</span>
-																	) : null}
-																	{meeting.agenda ? (
-																		<span className="roso-meeting-snippet">{meeting.agenda}</span>
-																	) : null}
-																</span>
-															) : null}
-														</span>
-													</button>
-													{!selectMode ? (
-														<div className="flex shrink-0 items-center pl-basalt-space-sm">
-															<Button
-																size="sm"
-																variant="outline"
-																icon={<Radio />}
-																className="shrink-0 whitespace-nowrap"
-																disabled={busyAction || !sttConfigured}
-																onClick={() =>
-																	void onResumeMeeting(meeting.id).catch((err) =>
-																		toast.danger(
-																			err instanceof Error
-																				? err.message
-																				: t('开始录制失败', 'Failed to start recording'),
-																		),
-																	)
-																}
-															>
-																{t('开始录制', 'Start')}
-															</Button>
-														</div>
-													) : null}
-												</div>
-											)
-										})}
+										{upcoming.map((meeting) => (
+											<UpcomingMeetingRow
+												key={meeting.id}
+												meeting={meeting}
+												isCurrent={meeting.id === active?.id}
+												isChecked={selectedSet.has(meeting.id)}
+												selectMode={selectMode}
+												searchQuery={trimmedSearchQuery}
+												tagById={tagById}
+												busyAction={busyAction}
+												sttConfigured={sttConfigured}
+												onToggleSelect={toggleSelect}
+												onSelectMeeting={handleSelectMeetingRow}
+												onResumeMeeting={handleResumeMeetingRow}
+											/>
+										))}
+									</div>
+								</SectionRule>
+							) : null}
+
+							{pinnedActiveHistory ? (
+								<SectionRule title={t('当前选中会议', 'Selected Meeting')}>
+									<div className="flex flex-col gap-0.5">
+										<MeetingLibraryRow
+											meeting={pinnedActiveHistory}
+											isCurrent
+											isChecked={selectedSet.has(pinnedActiveHistory.id)}
+											selectMode={selectMode}
+											searchQuery={trimmedSearchQuery}
+											tagById={tagById}
+											localDeviceName={localDeviceName}
+											locale={locale}
+											onToggleSelect={toggleSelect}
+											onSelectMeeting={handleSelectMeetingRow}
+										/>
 									</div>
 								</SectionRule>
 							) : null}
@@ -723,171 +994,41 @@ export function MeetingsView({
 							{dayGroups.map(([day, dayMeetings]) => (
 								<SectionRule key={day} title={day}>
 									<div className="flex flex-col gap-0.5">
-										{dayMeetings.map((meeting) => {
-											const isCurrent = meeting.id === active?.id
-											const isChecked = selectedSet.has(meeting.id)
-											const firstTagColor = meeting.tagIds
-												.map((tid) => tagById.get(tid)?.color)
-												.find(Boolean)
-											const rowAccent =
-												meeting.seriesColor ?? firstTagColor ?? sceneAccentColor(meeting.scene)
-											const showRemoteDevice = Boolean(
-												meeting.sourceDeviceName &&
-												localDeviceName &&
-												meeting.sourceDeviceName !== localDeviceName,
-											)
-											const resolvedTags = meeting.tagIds
-												.map((tid) => tagById.get(tid))
-												.filter((tag): tag is WorkspaceTag => Boolean(tag))
-											const visibleTags = resolvedTags.slice(0, 3)
-											const extraTagCount = Math.max(0, resolvedTags.length - visibleTags.length)
-											const hasMetaBadges = Boolean(
-												meeting.seriesName || showRemoteDevice || visibleTags.length > 0,
-											)
-											const hasSubrow = Boolean(meeting.snippet || hasMetaBadges)
-											return (
-												<div
-													key={meeting.id}
-													data-accent={rowAccent}
-													className={`roso-meeting-row ${isCurrent && !selectMode ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
-												>
-													{selectMode ? (
-														<div className="flex shrink-0 items-center pt-0.5">
-															<Checkbox
-																aria-label={t(`选择 ${meeting.title}`, `Select ${meeting.title}`)}
-																checked={isChecked}
-																onCheckedChange={() => toggleSelect(meeting.id)}
-															/>
-														</div>
-													) : null}
-													<button
-														type="button"
-														className="roso-meeting-trigger basalt-focus"
-														aria-current={isCurrent && !selectMode ? 'true' : undefined}
-														onClick={() => {
-															if (selectMode) {
-																toggleSelect(meeting.id)
-															} else {
-																void onSelectMeeting(meeting.id)
-															}
-														}}
-													>
-														<span className="roso-meeting-time shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
-															{formatClockHm(meeting.createdAt)}
-														</span>
-														<span className="roso-meeting-body">
-															<span className="roso-meeting-top">
-																<span className="roso-meeting-title" title={meeting.title}>
-																	{highlight(meeting.title, searchQuery)}
-																</span>
-																<span className="roso-meeting-aside">
-																	{meeting.status === 'live' || meeting.status === 'paused' ? (
-																		<Badge
-																			tone={meeting.status === 'paused' ? 'warning' : 'danger'}
-																			dot
-																			className="shrink-0 whitespace-nowrap"
-																		>
-																			{meeting.status === 'paused'
-																				? t('已暂停', 'Paused')
-																				: t('录制中', 'Live')}
-																		</Badge>
-																	) : (
-																		<span className="roso-meeting-duration shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
-																			{formatDurationClock(meeting.durationSec)}
-																		</span>
-																	)}
-																	{meeting.status !== 'live' && meeting.status !== 'paused' ? (
-																		meeting.syncStatus === 'synced' ? (
-																			<Badge
-																				tone="success"
-																				className="shrink-0 whitespace-nowrap"
-																				data-testid="meeting-sync-badge"
-																				data-sync-status="synced"
-																			>
-																				<Cloud className="size-basalt-icon-sm shrink-0" />
-																				{t('已同步', 'Synced')}
-																			</Badge>
-																		) : meeting.syncStatus === 'pending' ? (
-																			<Badge
-																				tone="warning"
-																				className="shrink-0 whitespace-nowrap"
-																				data-testid="meeting-sync-badge"
-																				data-sync-status="pending"
-																			>
-																				<CloudUpload className="size-basalt-icon-sm shrink-0" />
-																				{t('待同步', 'Pending')}
-																			</Badge>
-																		) : (
-																			<Badge
-																				tone="neutral"
-																				className="shrink-0 whitespace-nowrap"
-																				data-testid="meeting-sync-badge"
-																				data-sync-status="local"
-																			>
-																				<CloudOff className="size-basalt-icon-sm shrink-0" />
-																				{t('未同步', 'Local')}
-																			</Badge>
-																		)
-																	) : null}
-																	<TagBadge
-																		name={getSceneLabel(meeting.scene, locale)}
-																		color={sceneAccentColor(meeting.scene)}
-																		size="sm"
-																	/>
-																</span>
-															</span>
-															{hasSubrow ? (
-																<span className="roso-meeting-subrow">
-																	{meeting.snippet ? (
-																		<span className="roso-meeting-snippet">
-																			{highlight(meeting.snippet, searchQuery)}
-																		</span>
-																	) : null}
-																	{hasMetaBadges ? (
-																		<span className="roso-meeting-meta">
-																			{meeting.seriesName ? (
-																				<span
-																					className="roso-series-pill shrink-0 whitespace-nowrap"
-																					data-series-color={meeting.seriesColor ?? 'neutral'}
-																				>
-																					<span className="roso-series-dot" />
-																					<span>{meeting.seriesName}</span>
-																				</span>
-																			) : null}
-																			{showRemoteDevice ? (
-																				<Badge tone="info" className="shrink-0 whitespace-nowrap">
-																					<Laptop className="size-basalt-icon-sm shrink-0" />
-																					{meeting.sourceDeviceName}
-																				</Badge>
-																			) : null}
-																			{visibleTags.map((tag) => (
-																				<TagBadge
-																					key={tag.id}
-																					name={tag.name}
-																					color={tag.color}
-																					size="sm"
-																				/>
-																			))}
-																			{extraTagCount > 0 ? (
-																				<Badge
-																					tone="neutral"
-																					className="shrink-0 whitespace-nowrap"
-																				>
-																					+{extraTagCount}
-																				</Badge>
-																			) : null}
-																		</span>
-																	) : null}
-																</span>
-															) : null}
-														</span>
-													</button>
-												</div>
-											)
-										})}
+										{dayMeetings.map((meeting) => (
+											<MeetingLibraryRow
+												key={meeting.id}
+												meeting={meeting}
+												isCurrent={meeting.id === active?.id}
+												isChecked={selectedSet.has(meeting.id)}
+												selectMode={selectMode}
+												searchQuery={trimmedSearchQuery}
+												tagById={tagById}
+												localDeviceName={localDeviceName}
+												locale={locale}
+												onToggleSelect={toggleSelect}
+												onSelectMeeting={handleSelectMeetingRow}
+											/>
+										))}
 									</div>
 								</SectionRule>
 							))}
+
+							{remainingHistoryCount > 0 ? (
+								<div className="pt-basalt-space-xs">
+									<Button
+										variant="outline"
+										size="sm"
+										data-testid="meetings-show-more-btn"
+										className="w-full"
+										onClick={() => setHistoryLimit((n) => n + HISTORY_PAGE_SIZE)}
+									>
+										{t(
+											`显示更多（剩余 ${remainingHistoryCount} 场）`,
+											`Show more (${remainingHistoryCount} remaining)`,
+										)}
+									</Button>
+								</div>
+							) : null}
 						</LayerCard.Body>
 					</LayerCard>
 
@@ -1041,36 +1182,31 @@ export function MeetingsView({
 									) : null}
 									{active.attendees && active.attendees.length > 0 ? (
 										<DescriptionList.Item term={t('参会人', 'Attendees')}>
-											{(() => {
-												const dirById = new Map(people.map((p) => [p.id, p]))
-												return (
-													<div className="flex flex-wrap gap-1.5">
-														{active.attendees.map((a, idx) => {
-															const resolved = toResolvedPersonCard(a, dirById)
-															return (
-																<PersonHoverCard
-																	key={`${resolved.personId ?? resolved.name}-${idx}`}
-																	person={resolved}
-																	onOpenPerson={onOpenPerson}
-																	side="top"
-																>
-																	<span className="inline-flex max-w-full cursor-default items-center gap-1.5 rounded-full border border-basalt-border/75 bg-basalt-muted/40 py-0.5 pr-2 pl-0.5 text-basalt-xs font-medium text-basalt-foreground">
-																		<PersonAvatar
-																			name={resolved.name}
-																			avatar={resolved.avatar}
-																			personId={resolved.personId}
-																			email={resolved.email}
-																			color={resolved.color}
-																			size="xs"
-																		/>
-																		<span className="truncate">{resolved.name}</span>
-																	</span>
-																</PersonHoverCard>
-															)
-														})}
-													</div>
-												)
-											})()}
+											<div className="flex flex-wrap gap-1.5">
+												{active.attendees.map((a, idx) => {
+													const resolved = toResolvedPersonCard(a, peopleById)
+													return (
+														<PersonHoverCard
+															key={`${resolved.personId ?? resolved.name}-${idx}`}
+															person={resolved}
+															onOpenPerson={onOpenPerson}
+															side="top"
+														>
+															<span className="inline-flex max-w-full cursor-default items-center gap-1.5 rounded-full border border-basalt-border/75 bg-basalt-muted/40 py-0.5 pr-2 pl-0.5 text-basalt-xs font-medium text-basalt-foreground">
+																<PersonAvatar
+																	name={resolved.name}
+																	avatar={resolved.avatar}
+																	personId={resolved.personId}
+																	email={resolved.email}
+																	color={resolved.color}
+																	size="xs"
+																/>
+																<span className="truncate">{resolved.name}</span>
+															</span>
+														</PersonHoverCard>
+													)
+												})}
+											</div>
 										</DescriptionList.Item>
 									) : null}
 								</DescriptionList>
@@ -1316,7 +1452,7 @@ export function MeetingsView({
 										className="shrink-0 whitespace-nowrap"
 										disabled={busyAction || deleting}
 										onClick={() =>
-											setDeleteTargets(meetings.filter((meeting) => selected.includes(meeting.id)))
+											setDeleteTargets(meetings.filter((meeting) => selectedSet.has(meeting.id)))
 										}
 									>
 										{t('删除所选', 'Delete Selected')}
@@ -1370,7 +1506,7 @@ export function MeetingsView({
 				scope="workspace"
 				defaultPluginId={runningPlugin ?? 'pptx-deck'}
 				meetingIds={selected}
-				meetingTitles={meetings.filter((m) => selected.includes(m.id)).map((m) => m.title)}
+				meetingTitles={selectedMeetingTitles}
 				liveRuns={liveRuns}
 				onRunPlugin={onRunPlugin}
 				onReveal={onReveal}
@@ -1497,6 +1633,11 @@ export function NewMeetingModal({
 	const [agenda, setAgenda] = useState('')
 	const [startError, setStartError] = useState<string | null>(null)
 
+	const followUpOptions = useMemo(
+		() => (open ? meetings.map((m) => ({ value: m.id, label: m.title })) : []),
+		[open, meetings],
+	)
+
 	useEffect(() => {
 		if (open) {
 			setTitle('')
@@ -1591,7 +1732,7 @@ export function NewMeetingModal({
 							clearable
 							value={parentMeetingId}
 							onValueChange={(v) => setParentMeetingId(typeof v === 'string' ? v : '')}
-							options={meetings.map((m) => ({ value: m.id, label: m.title }))}
+							options={followUpOptions}
 						/>
 					</Field>
 

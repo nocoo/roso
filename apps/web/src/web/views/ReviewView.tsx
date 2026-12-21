@@ -51,7 +51,7 @@ import {
 	Users,
 	X,
 } from '@nocoo/basalt/icons'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getSceneLabel, getSceneTemplate } from '../../shared/sceneTemplates.ts'
 import type {
 	AudioTrack,
@@ -103,7 +103,6 @@ import {
 import { EntitiesSection } from '../components/WorkspaceDoc.tsx'
 import { useI18n } from '../i18n.tsx'
 import { createSpeakerDisplayLookup } from '../mvvm/speakerIndex.ts'
-import { resolveSpeakerDisplay } from '../viewmodels/peopleState.ts'
 import {
 	type AppViewTab,
 	collectSpeakerCandidates,
@@ -135,6 +134,32 @@ const PLAYBACK_RATES = [1, 1.25, 1.5, 2] as const
 const WhiteboardViewerModal = lazy(
 	() => import('../components/whiteboard/WhiteboardViewerModal.tsx'),
 )
+
+const WhiteboardElapsedClock = memo(function WhiteboardElapsedClock({
+	createdAt,
+}: {
+	createdAt: string
+}) {
+	const { t } = useI18n()
+	const [elapsedSec, setElapsedSec] = useState(() => {
+		const startedAtMs = Date.parse(createdAt) || Date.now()
+		return Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000))
+	})
+
+	useEffect(() => {
+		const startedAtMs = Date.parse(createdAt) || Date.now()
+		const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)))
+		tick()
+		const id = window.setInterval(tick, 1000)
+		return () => window.clearInterval(id)
+	}, [createdAt])
+
+	return (
+		<Badge tone="info" className="font-basalt-mono tabular-nums">
+			{t(`已用时 ${elapsedSec}s`, `${elapsedSec}s`)}
+		</Badge>
+	)
+})
 
 export function ReviewView({
 	meeting,
@@ -309,7 +334,6 @@ export function ReviewView({
 		title: string
 	} | null>(null)
 	const [highlightedTurnId, setHighlightedTurnId] = useState<string | null>(null)
-	const [wbElapsedSec, setWbElapsedSec] = useState(0)
 	const highlightTimerRef = useRef<number | null>(null)
 	const pendingSeekRef = useRef<{ track: AudioTrack; sec: number } | null>(null)
 	const audioRef = useRef<HTMLAudioElement>(null)
@@ -323,26 +347,19 @@ export function ReviewView({
 		[openReviewComposerFor],
 	)
 
-	const runningWbRun = meeting
-		? (liveRuns.find(
-				(r) =>
-					r.pluginId === 'meeting-whiteboard' &&
-					r.status === 'running' &&
-					r.meetingIds[0] === meeting.id,
-			) ?? null)
-		: null
-
-	useEffect(() => {
-		if (!runningWbRun) {
-			setWbElapsedSec(0)
-			return
-		}
-		const startedAtMs = Date.parse(runningWbRun.createdAt) || Date.now()
-		const tick = () => setWbElapsedSec(Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)))
-		tick()
-		const id = window.setInterval(tick, 1000)
-		return () => window.clearInterval(id)
-	}, [runningWbRun])
+	const meetingId = meeting?.id
+	const runningWbRun = useMemo(
+		() =>
+			meetingId
+				? (liveRuns.find(
+						(r) =>
+							r.pluginId === 'meeting-whiteboard' &&
+							r.status === 'running' &&
+							r.meetingIds[0] === meetingId,
+					) ?? null)
+				: null,
+		[meetingId, liveRuns],
+	)
 
 	useEffect(() => {
 		pendingSeekRef.current = null
@@ -431,6 +448,58 @@ export function ReviewView({
 			)
 		})
 	}, [meeting?.turns, speakerFilter, transcriptQuery, speakerLookup])
+	const meetingAnnotations = meeting?.annotations
+	const meetingPluginRuns = meeting?.pluginRuns
+	const meetingChapters = meeting?.notes.chapters
+	const revisingNotes = useMemo(
+		() =>
+			meetingAnnotations
+				? meetingAnnotations.filter((a) => a.scope === 'notes' && a.status !== 'applied')
+				: [],
+		[meetingAnnotations],
+	)
+	const succeededRuns = useMemo(
+		() => (meetingPluginRuns ? meetingPluginRuns.filter((r) => r.status === 'succeeded') : []),
+		[meetingPluginRuns],
+	)
+	const noteSuggestions = useMemo(
+		() => succeededRuns.flatMap((r) => r.results).filter((res) => res.kind === 'note-suggestion'),
+		[succeededRuns],
+	)
+	const whiteboardEnabled = useMemo(
+		() => Boolean(plugins?.some((p) => p.id === 'meeting-whiteboard' && p.enabled)),
+		[plugins],
+	)
+	const whiteboardRunsForMeeting = useMemo(() => {
+		if (!meetingId) return []
+		const map = new Map<string, PluginRunRecord>()
+		for (const r of meetingPluginRuns ?? []) {
+			if (r.pluginId === 'meeting-whiteboard' && r.meetingIds[0] === meetingId) {
+				map.set(r.runId, r)
+			}
+		}
+		for (const r of liveRuns) {
+			if (r.pluginId === 'meeting-whiteboard' && r.meetingIds[0] === meetingId) {
+				map.set(r.runId, r)
+			}
+		}
+		return [...map.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+	}, [meetingId, meetingPluginRuns, liveRuns])
+	const chapters = useMemo(
+		() =>
+			meetingChapters && meetingChapters.length > 0
+				? meetingChapters
+				: [{ at: 0, label: t('会议纪要总览', 'Meeting Overview') }],
+		[meetingChapters, t],
+	)
+	const speakerCandidatesByTrack = useMemo(() => {
+		const turns = meeting?.turns ?? []
+		const entities = meeting?.workspace.entities ?? []
+		return {
+			mic: collectSpeakerCandidates(turns, entities, 'mic'),
+			remote: collectSpeakerCandidates(turns, entities, 'remote'),
+		}
+	}, [meeting?.turns, meeting?.workspace.entities])
 
 	if (!meeting) {
 		return (
@@ -462,15 +531,14 @@ export function ReviewView({
 	}
 
 	const durationMax = Math.max(1, audioDurationSec ?? meeting.durationSec)
-	const chapters =
-		meeting.notes.chapters.length > 0
-			? meeting.notes.chapters
-			: [{ at: 0, label: t('会议纪要总览', 'Meeting Overview') }]
-	const activeChapter = [...chapters].reverse().find((c) => c.at <= position) ?? chapters[0]
-	const revisingNotes = meeting.annotations.filter(
-		(a) => a.scope === 'notes' && a.status !== 'applied',
-	)
-	const succeededRuns = meeting.pluginRuns.filter((r) => r.status === 'succeeded')
+	let activeChapter = chapters[0]
+	for (let i = chapters.length - 1; i >= 0; i -= 1) {
+		const chapter = chapters[i]
+		if (chapter && chapter.at <= position) {
+			activeChapter = chapter
+			break
+		}
+	}
 	const handleOverrideSpeaker = async (input: SpeakerAssignSubmitInput) => {
 		if (!onOverrideSpeaker) return
 		try {
@@ -479,13 +547,7 @@ export function ReviewView({
 				setSpeakerFilter(res.targetSpeaker)
 			}
 			const cleanSpeaker =
-				res.matchedPerson?.name ??
-				resolveSpeakerDisplay(
-					res.targetSpeaker,
-					meeting.attendees ?? [],
-					people,
-					meeting.workspace.entities ?? [],
-				).displayName
+				res.matchedPerson?.name ?? speakerLookup.resolve(res.targetSpeaker).displayName
 			notify(
 				res.matchedPerson
 					? res.updatedCount > 0
@@ -507,10 +569,6 @@ export function ReviewView({
 			)
 		}
 	}
-	const noteSuggestions = succeededRuns
-		.flatMap((r) => r.results)
-		.filter((res) => res.kind === 'note-suggestion')
-
 	const seekTo = (sec: number) => {
 		const clamped = Math.max(0, Math.min(durationMax, sec))
 		setPosition(Math.floor(clamped))
@@ -555,19 +613,7 @@ export function ReviewView({
 				: meeting.hasAudio.remote
 					? 'remote'
 					: 'mic'
-	const whiteboardEnabled = Boolean(
-		plugins?.some((p) => p.id === 'meeting-whiteboard' && p.enabled),
-	)
 	const runningWhiteboard = runningWbRun
-	const whiteboardRunsMap = new Map<string, PluginRunRecord>()
-	for (const r of [...meeting.pluginRuns, ...liveRuns]) {
-		if (r.pluginId === 'meeting-whiteboard' && r.meetingIds[0] === meeting.id) {
-			whiteboardRunsMap.set(r.runId, r)
-		}
-	}
-	const whiteboardRunsForMeeting = [...whiteboardRunsMap.values()].sort((a, b) =>
-		b.createdAt.localeCompare(a.createdAt),
-	)
 	const latestFailedWhiteboard =
 		!runningWhiteboard &&
 		whiteboardRunsForMeeting[0]?.status === 'failed' &&
@@ -953,12 +999,7 @@ export function ReviewView({
 										{analytics.speakers.map((s) => {
 											const tone = speakerTone(s.track, s.speaker, speakerOrderMap)
 											const isActive = speakerFilter === s.speaker
-											const segDisplay = resolveSpeakerDisplay(
-												s.speaker,
-												meeting.attendees ?? [],
-												people,
-												meeting.workspace.entities ?? [],
-											)
+											const segDisplay = speakerLookup.resolve(s.speaker)
 											return (
 												<button
 													key={s.speaker}
@@ -978,12 +1019,7 @@ export function ReviewView({
 										{analytics.speakers.slice(0, 6).map((s) => {
 											const tone = speakerTone(s.track, s.speaker, speakerOrderMap)
 											const isActive = speakerFilter === s.speaker
-											const chipDisplay = resolveSpeakerDisplay(
-												s.speaker,
-												meeting.attendees ?? [],
-												people,
-												meeting.workspace.entities ?? [],
-											)
+											const chipDisplay = speakerLookup.resolve(s.speaker)
 											const resolvedChipPerson = chipDisplay.person
 											const filterBtn = (
 												<button
@@ -1038,11 +1074,7 @@ export function ReviewView({
 															mode="review-speaker"
 															track={s.track}
 															currentSpeaker={s.speaker}
-															candidates={collectSpeakerCandidates(
-																meeting.turns,
-																meeting.workspace.entities ?? [],
-																s.track,
-															)}
+															candidates={speakerCandidatesByTrack[s.track]}
 															attendees={meeting.attendees ?? []}
 															people={people}
 															entities={meeting.workspace.entities ?? []}
@@ -1276,14 +1308,7 @@ export function ReviewView({
 														</div>
 														{item.owner ? (
 															<InlinePersonTag
-																person={
-																	resolveSpeakerDisplay(
-																		item.owner,
-																		meeting.attendees ?? [],
-																		people,
-																		meeting.workspace.entities ?? [],
-																	).person
-																}
+																person={speakerLookup.resolve(item.owner).person}
 																fallbackLabel={`@${item.owner}`}
 																onOpenPerson={onOpenPerson}
 															/>
@@ -1548,9 +1573,7 @@ export function ReviewView({
 												<Text bold>
 													{t('正在生成 AI 逻辑白板…', 'Generating AI Logic Whiteboard…')}
 												</Text>
-												<Badge tone="info" className="font-basalt-mono tabular-nums">
-													{t(`已用时 ${wbElapsedSec}s`, `${wbElapsedSec}s`)}
-												</Badge>
+												<WhiteboardElapsedClock createdAt={runningWhiteboard.createdAt} />
 											</div>
 											<Text size="xs" tone="muted">
 												{runningWhiteboard.steps[runningWhiteboard.currentStep] ??
@@ -1946,12 +1969,7 @@ export function ReviewView({
 									</LayerCard.Header>
 									<LayerCard.Body className="flex flex-wrap gap-basalt-space-md">
 										{analytics.emotionHighlights.map((h) => {
-											const hDisplay = resolveSpeakerDisplay(
-												h.speaker,
-												meeting.attendees ?? [],
-												people,
-												meeting.workspace.entities ?? [],
-											)
+											const hDisplay = speakerLookup.resolve(h.speaker)
 											const btn = (
 												<Button
 													key={h.turnId}
