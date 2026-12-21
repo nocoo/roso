@@ -2,6 +2,12 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { MeetingDetail } from '../../shared/types.ts'
 import {
+	applyOptimisticActionStatus,
+	applyOptimisticLiveTranslatePatch,
+	applyOptimisticMeetingPatch,
+	applyOptimisticSpeakerOverride,
+	applyOptimisticTagReorder,
+	applyOptimisticTranslationPatch,
 	buildMeetingTimeline,
 	collectSpeakerCandidates,
 	createInitialSessionState,
@@ -2183,5 +2189,152 @@ describe('sessionState ViewModel reducer', () => {
 			updatedAt: '2026-12-10T12:00:02.000Z',
 		})
 		assert.equal(afterStaleModeHttp.activeDetail?.mode, 'dual')
+	})
+
+	it('applies optimistic meeting, action, translation, live-translate, tag-reorder, and speaker-override patches cleanly', () => {
+		const base = makeSampleDetail('mtg-opt')
+		let s = hydrateMeetingDetail(createInitialSessionState(), {
+			...base,
+			turns: [
+				{
+					id: 't1',
+					at: '00:01',
+					track: 'remote',
+					speaker: '远端-1',
+					text: 'Hello',
+					startMs: 1000,
+					endMs: 2000,
+					final: true,
+				},
+			],
+			workspace: {
+				...base.workspace,
+				executiveSummary: {
+					...base.workspace.executiveSummary,
+					actions: [{ id: 'a1', text: 'Ship', owner: '我', done: false }],
+				},
+			},
+			notes: {
+				...base.notes,
+				actions: [{ id: 'a1', text: 'Ship', owner: '我', done: false }],
+			},
+		})
+		s = {
+			...s,
+			openActionsCount: 1,
+			series: [
+				{
+					id: 'ser-1',
+					name: 'EM Weekly',
+					color: 'teal',
+					description: '',
+					createdAt: '2026-12-10T00:00:00Z',
+					updatedAt: '2026-12-10T00:00:00Z',
+				},
+			],
+			tags: [
+				{
+					id: 't-a',
+					name: 'A',
+					color: 'blue',
+					sortOrder: 0,
+					createdAt: '2026-12-10T00:00:00Z',
+				},
+				{
+					id: 't-b',
+					name: 'B',
+					color: 'rose',
+					sortOrder: 1,
+					createdAt: '2026-12-10T00:00:00Z',
+				},
+			],
+			interimByTrack: {
+				remote: {
+					id: 'int-1',
+					at: '00:03',
+					track: 'remote',
+					speaker: '远端-1',
+					text: 'Live',
+					startMs: 3000,
+					endMs: 3500,
+					final: false,
+				},
+			},
+		}
+
+		// Mode, status, title, series, tags, attendance, schedule, agenda, description, attendees
+		s = applyOptimisticMeetingPatch(s, 'mtg-opt', {
+			mode: 'remote',
+			status: 'paused',
+			title: 'Optimistic Title',
+			scene: '周会',
+			seriesId: 'ser-1',
+			tagIds: ['t-a'],
+			attendance: 'tentative',
+			agenda: 'New agenda',
+			description: 'Desc',
+			scheduledStartAt: '2026-12-22T01:00:00Z',
+			scheduledEndAt: '2026-12-22T02:00:00Z',
+			attendees: [{ name: 'Alice' }],
+		})
+		assert.equal(s.activeDetail?.mode, 'remote')
+		assert.equal(s.activeDetail?.status, 'paused')
+		assert.equal(s.activeDetail?.seriesName, 'EM Weekly')
+		assert.equal(s.meetings[0]?.mode, 'remote')
+		assert.equal(applyOptimisticMeetingPatch(s, 'unknown', { mode: 'mic' }), s)
+
+		// Action toggle + explicit set + no-op
+		s = applyOptimisticActionStatus(s, 'mtg-opt', 'a1')
+		assert.equal(s.activeDetail?.notes.actions[0]?.done, true)
+		assert.equal(s.openActionsCount, 0)
+		assert.equal(applyOptimisticActionStatus(s, 'mtg-opt', 'a1', true), s)
+		s = applyOptimisticActionStatus(s, 'mtg-opt', 'a1', false)
+		assert.equal(s.activeDetail?.workspace.executiveSummary.actions[0]?.done, false)
+		assert.equal(s.openActionsCount, 1)
+
+		// Translation & live-translate optimistic patches
+		s = applyOptimisticTranslationPatch(s, 'mtg-opt', { enabled: true, targetLang: 'en' })
+		assert.equal(s.activeDetail?.translation.enabled, true)
+		assert.equal(s.activeDetail?.translation.targetLang, 'en')
+		s = applyOptimisticLiveTranslatePatch(s, 'mtg-opt', { enabled: true, muted: true, volume: 0.6 })
+		assert.equal(s.liveTranslateByMeeting['mtg-opt']?.enabled, true)
+		assert.equal(s.liveTranslateByMeeting['mtg-opt']?.phase, 'connecting')
+		assert.equal(s.liveTranslateByMeeting['mtg-opt']?.muted, true)
+		s = applyOptimisticLiveTranslatePatch(s, 'mtg-opt', { enabled: false })
+		assert.equal(s.liveTranslateByMeeting['mtg-opt']?.phase, 'off')
+
+		// Tag reorder
+		s = applyOptimisticTagReorder(s, ['t-b'])
+		assert.deepEqual(
+			s.tags.map((t) => t.id),
+			['t-b', 't-a'],
+		)
+
+		// Speaker override (all_matching & single_turn)
+		s = applyOptimisticSpeakerOverride(s, 'mtg-opt', {
+			track: 'remote',
+			currentSpeaker: '远端-1',
+			targetSpeaker: 'Alice',
+			scope: 'all_matching',
+		})
+		assert.equal(s.activeDetail?.turns[0]?.speaker, 'Alice')
+		assert.equal(s.interimByTrack.remote?.speaker, 'Alice')
+		s = applyOptimisticSpeakerOverride(s, 'mtg-opt', {
+			track: 'remote',
+			targetSpeaker: 'Bob',
+			scope: 'single_turn',
+			turnId: 't1',
+		})
+		assert.equal(s.activeDetail?.turns[0]?.speaker, 'Bob')
+
+		// Identical ai_status returns same reference
+		const sameAi = reduceLiveWsEvent(s, {
+			type: 'ai_status',
+			meetingId: 'mtg-opt',
+			busy: s.aiStatus.busy,
+			label: s.aiStatus.label,
+			countdown: s.aiStatus.countdown,
+		})
+		assert.equal(sameAi, s)
 	})
 })

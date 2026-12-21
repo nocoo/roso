@@ -28,7 +28,7 @@ import {
 	Volume2,
 	VolumeX,
 } from '@nocoo/basalt/icons'
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import type {
 	AiTelemetryEntry,
 	AiTelemetryKind,
@@ -224,7 +224,7 @@ function formatTelemetryClock(iso: string): string {
 	return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
 }
 
-export function SystemMonitorPanel({
+export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 	collapsed,
 	meetings,
 	settings,
@@ -586,7 +586,7 @@ export function SystemMonitorPanel({
 			</PopoverContent>
 		</Popover>
 	)
-}
+})
 
 const CAPTURE_MODES: ReadonlyArray<{ value: RecordingMode; label: string; title: string }> = [
 	{ value: 'mic', label: 'Mic', title: '仅采集麦克风' },
@@ -594,7 +594,7 @@ const CAPTURE_MODES: ReadonlyArray<{ value: RecordingMode; label: string; title:
 	{ value: 'remote', label: 'Speaker', title: '仅采集系统扬声器' },
 ]
 
-export function AudioCaptureDock({
+export const AudioCaptureDock = memo(function AudioCaptureDock({
 	collapsed,
 	mode,
 	paused,
@@ -754,4 +754,4 @@ export function AudioCaptureDock({
 			</div>
 		</section>
 	)
-}
+})

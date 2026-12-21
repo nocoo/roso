@@ -63,6 +63,7 @@ import {
 	Users,
 } from '@nocoo/basalt/icons'
 import {
+	memo,
 	type PointerEvent as ReactPointerEvent,
 	useCallback,
 	useEffect,
@@ -554,6 +555,11 @@ export function LiveView({
 		}
 	}, [lockScroll, timelineModel.totalMs, updateViewportFromTranscript])
 
+	const speakerOrderMap = useMemo(
+		() => buildSpeakerOrderMap([...(meeting?.turns ?? []), ...interimTurns]),
+		[meeting?.turns, interimTurns],
+	)
+
 	if (!meeting || !isLiveOrPaused) {
 		return (
 			<LiveStartLobby
@@ -571,7 +577,6 @@ export function LiveView({
 	const paused = meeting.status === 'paused'
 	const translate = meeting.translation.enabled
 	const pendingCount = meeting.annotations.filter((item) => item.status !== 'applied').length
-	const speakerOrderMap = buildSpeakerOrderMap([...meeting.turns, ...interimTurns])
 	const activeIdleWarning =
 		!paused && idleWarning && idleWarning.meetingId === meeting.id ? idleWarning : null
 	const activeAutoEndPrompt =
@@ -2341,9 +2346,9 @@ function MeetingTimelineRail({
 	)
 }
 
-function TurnSpeakerChip({
+const TurnSpeakerChip = memo(function TurnSpeakerChip({
 	turn,
-	turns,
+	candidates,
 	entities,
 	attendees,
 	people,
@@ -2352,7 +2357,7 @@ function TurnSpeakerChip({
 	onOpenPerson,
 }: {
 	turn: TranscriptTurn
-	turns: readonly TranscriptTurn[]
+	candidates: ReturnType<typeof collectSpeakerCandidates>
 	entities: readonly WorkspaceEntity[]
 	attendees: readonly MeetingAttendee[]
 	people: readonly PersonProfile[]
@@ -2366,10 +2371,6 @@ function TurnSpeakerChip({
 		[turn.speaker, attendees, people, entities],
 	)
 	const resolved = speakerDisplay.person
-	const candidates = useMemo(
-		() => collectSpeakerCandidates(turns, entities, turn.track),
-		[turns, entities, turn.track],
-	)
 
 	const chipInner = (
 		<>
@@ -2441,9 +2442,9 @@ function TurnSpeakerChip({
 			trigger={interactiveChip}
 		/>
 	)
-}
+})
 
-function TranscriptList({
+const TranscriptList = memo(function TranscriptList({
 	scrollRef,
 	onScroll,
 	turns,
@@ -2488,6 +2489,14 @@ function TranscriptList({
 	const recentCommittedSet = useMemo(
 		() => new Set(recentCommittedTurnIds),
 		[recentCommittedTurnIds],
+	)
+	const micCandidates = useMemo(
+		() => collectSpeakerCandidates(turns, entities, 'mic'),
+		[turns, entities],
+	)
+	const remoteCandidates = useMemo(
+		() => collectSpeakerCandidates(turns, entities, 'remote'),
+		[turns, entities],
 	)
 
 	const renderHighlightedText = (text: string, keyPrefix: string) =>
@@ -2543,7 +2552,7 @@ function TranscriptList({
 							<header className="roso-turn-head">
 								<TurnSpeakerChip
 									turn={turn}
-									turns={turns}
+									candidates={turn.track === 'mic' ? micCandidates : remoteCandidates}
 									entities={entities}
 									attendees={attendees}
 									people={people}
@@ -2593,7 +2602,7 @@ function TranscriptList({
 			</div>
 		</div>
 	)
-}
+})
 
 function annotationStatusLabel(status: UserAnnotation['status'], locale: UiLocale): string {
 	if (locale === 'en') {

@@ -60,6 +60,12 @@ import {
 } from './appRoute.ts'
 import {
 	type AppViewTab,
+	applyOptimisticActionStatus,
+	applyOptimisticLiveTranslatePatch,
+	applyOptimisticMeetingPatch,
+	applyOptimisticSpeakerOverride,
+	applyOptimisticTagReorder,
+	applyOptimisticTranslationPatch,
 	createInitialSessionState,
 	hydrateMeetingDetail,
 	type MeetingSessionState,
@@ -185,6 +191,21 @@ export function useMeetingSessionViewModel() {
 	const initialRouteRef = useRef(initialWindowRef.current.route)
 	const historyIdxRef = useRef(initialWindowRef.current.rosoIdx)
 	const navSeqRef = useRef(0)
+	const optimisticSeqRef = useRef(0)
+	const pendingMeetingOverridesRef = useRef<
+		Map<
+			string,
+			{
+				mode?: { value: RecordingMode; seq: number }
+				status?: { value: MeetingDetail['status']; seq: number }
+			}
+		>
+	>(new Map())
+	const audioActivityRef = useRef<{
+		meetingId: string | null
+		micActive: boolean
+		remoteActive: boolean
+	}>({ meetingId: null, micActive: false, remoteActive: false })
 
 	const commitHistory = useCallback((route: AppRoute, mode: 'push' | 'replace') => {
 		if (typeof window === 'undefined') return
@@ -712,7 +733,38 @@ export function useMeetingSessionViewModel() {
 				try {
 					const parsed = JSON.parse(String(ev.data)) as LiveWsEvent
 					const prevSnap = stateRef.current
-					setState((prev) => reduceLiveWsEvent(prev, parsed))
+					// Avoid 20Hz root re-renders on audio_level unless speech-activity threshold (>0.03) actually changes
+					if (parsed.type === 'audio_level') {
+						if (prevSnap.activeMeetingId !== parsed.meetingId) return
+						const micActive = parsed.mic > 0.03
+						const remoteActive = parsed.remote > 0.03
+						const last = audioActivityRef.current
+						if (
+							last.meetingId === parsed.meetingId &&
+							last.micActive === micActive &&
+							last.remoteActive === remoteActive
+						) {
+							return
+						}
+						audioActivityRef.current = {
+							meetingId: parsed.meetingId,
+							micActive,
+							remoteActive,
+						}
+					}
+					setState((prev) => {
+						let next = reduceLiveWsEvent(prev, parsed)
+						if (parsed.type === 'meeting_status') {
+							const pending = pendingMeetingOverridesRef.current.get(parsed.meeting.id)
+							if (pending && (pending.mode || pending.status)) {
+								next = applyOptimisticMeetingPatch(next, parsed.meeting.id, {
+									...(pending.mode ? { mode: pending.mode.value } : {}),
+									...(pending.status ? { status: pending.status.value } : {}),
+								})
+							}
+						}
+						return next
+					})
 					if (
 						parsed.type === 'meeting_deleted' &&
 						prevSnap.activeMeetingId === parsed.meetingId &&
@@ -958,13 +1010,37 @@ export function useMeetingSessionViewModel() {
 
 	const pauseOrResumeLive = useCallback(async (meetingId: string, currentStatus: string) => {
 		const action = currentStatus === 'paused' ? 'resume' : 'pause'
-		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/${action}`, {
-			method: 'POST',
+		const nextStatus: MeetingDetail['status'] = action === 'pause' ? 'paused' : 'live'
+		const prevStatus: MeetingDetail['status'] = currentStatus === 'paused' ? 'paused' : 'live'
+		const seq = ++optimisticSeqRef.current
+		const existing = pendingMeetingOverridesRef.current.get(meetingId) ?? {}
+		pendingMeetingOverridesRef.current.set(meetingId, {
+			...existing,
+			status: { value: nextStatus, seq },
 		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const { meeting } = (await res.json()) as { meeting: MeetingDetail }
-		setState((prev) => hydrateMeetingDetail(prev, meeting))
-		return meeting
+		setState((prev) => applyOptimisticMeetingPatch(prev, meetingId, { status: nextStatus }))
+		try {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/${action}`, {
+				method: 'POST',
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+			const cur = pendingMeetingOverridesRef.current.get(meetingId)
+			if (cur?.status?.seq === seq) {
+				delete cur.status
+				if (!cur.mode) pendingMeetingOverridesRef.current.delete(meetingId)
+				setState((prev) => hydrateMeetingDetail(prev, meeting))
+			}
+			return meeting
+		} catch (err) {
+			const cur = pendingMeetingOverridesRef.current.get(meetingId)
+			if (cur?.status?.seq === seq) {
+				delete cur.status
+				if (!cur.mode) pendingMeetingOverridesRef.current.delete(meetingId)
+				setState((prev) => applyOptimisticMeetingPatch(prev, meetingId, { status: prevStatus }))
+			}
+			throw err
+		}
 	}, [])
 
 	const resumeMeeting = useCallback(
@@ -1066,28 +1142,60 @@ export function useMeetingSessionViewModel() {
 	const renameMeeting = useCallback(async (meetingId: string, title: string) => {
 		const clean = title.trim()
 		if (!clean) throw new Error('标题不能为空')
-		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
-			method: 'PATCH',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ title: clean }),
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const { meeting } = (await res.json()) as { meeting: MeetingDetail }
-		setState((prev) => hydrateMeetingDetail(prev, meeting))
-		return meeting
-	}, [])
-
-	const updateMeetingMeta = useCallback(
-		async (meetingId: string, patch: { seriesId?: string | null; tagIds?: string[] }) => {
+		const prevSnap = stateRef.current
+		const prevTitle =
+			(prevSnap.activeDetail?.id === meetingId
+				? prevSnap.activeDetail.title
+				: prevSnap.meetings.find((m) => m.id === meetingId)?.title) ?? ''
+		setState((prev) => applyOptimisticMeetingPatch(prev, meetingId, { title: clean }))
+		try {
 			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(patch),
+				body: JSON.stringify({ title: clean }),
 			})
 			if (!res.ok) throw new Error(`HTTP ${res.status}`)
 			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
 			setState((prev) => hydrateMeetingDetail(prev, meeting))
 			return meeting
+		} catch (err) {
+			if (prevTitle) {
+				setState((prev) => applyOptimisticMeetingPatch(prev, meetingId, { title: prevTitle }))
+			}
+			throw err
+		}
+	}, [])
+
+	const updateMeetingMeta = useCallback(
+		async (meetingId: string, patch: { seriesId?: string | null; tagIds?: string[] }) => {
+			const prevSnap = stateRef.current
+			const prevMeeting =
+				prevSnap.activeDetail?.id === meetingId
+					? prevSnap.activeDetail
+					: prevSnap.meetings.find((m) => m.id === meetingId)
+			const rollback = prevMeeting
+				? {
+						...(patch.seriesId !== undefined ? { seriesId: prevMeeting.seriesId ?? null } : {}),
+						...(patch.tagIds !== undefined ? { tagIds: [...prevMeeting.tagIds] } : {}),
+					}
+				: null
+			setState((prev) => applyOptimisticMeetingPatch(prev, meetingId, patch))
+			try {
+				const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
+					method: 'PATCH',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify(patch),
+				})
+				if (!res.ok) throw new Error(`HTTP ${res.status}`)
+				const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+				setState((prev) => hydrateMeetingDetail(prev, meeting))
+				return meeting
+			} catch (err) {
+				if (rollback) {
+					setState((prev) => applyOptimisticMeetingPatch(prev, meetingId, rollback))
+				}
+				throw err
+			}
 		},
 		[],
 	)
@@ -1105,10 +1213,22 @@ export function useMeetingSessionViewModel() {
 	}, [])
 
 	const deleteTag = useCallback(async (tagId: string) => {
-		const res = await fetch(`/api/tags/${encodeURIComponent(tagId)}`, { method: 'DELETE' })
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { tags: WorkspaceTag[] }
-		setState((prev) => reduceLiveWsEvent(prev, { type: 'tags_updated', tags: data.tags }))
+		const prevTags = stateRef.current.tags
+		setState((prev) =>
+			reduceLiveWsEvent(prev, {
+				type: 'tags_updated',
+				tags: prev.tags.filter((t) => t.id !== tagId),
+			}),
+		)
+		try {
+			const res = await fetch(`/api/tags/${encodeURIComponent(tagId)}`, { method: 'DELETE' })
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const data = (await res.json()) as { tags: WorkspaceTag[] }
+			setState((prev) => reduceLiveWsEvent(prev, { type: 'tags_updated', tags: data.tags }))
+		} catch (err) {
+			setState((prev) => reduceLiveWsEvent(prev, { type: 'tags_updated', tags: prevTags }))
+			throw err
+		}
 	}, [])
 
 	const updateTag = useCallback(
@@ -1130,14 +1250,21 @@ export function useMeetingSessionViewModel() {
 	)
 
 	const reorderTags = useCallback(async (ids: string[]) => {
-		const res = await fetch('/api/tags/reorder', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ ids }),
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { tags: WorkspaceTag[] }
-		setState((prev) => reduceLiveWsEvent(prev, { type: 'tags_updated', tags: data.tags }))
+		const prevTags = stateRef.current.tags
+		setState((prev) => applyOptimisticTagReorder(prev, ids))
+		try {
+			const res = await fetch('/api/tags/reorder', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ ids }),
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const data = (await res.json()) as { tags: WorkspaceTag[] }
+			setState((prev) => reduceLiveWsEvent(prev, { type: 'tags_updated', tags: data.tags }))
+		} catch (err) {
+			setState((prev) => reduceLiveWsEvent(prev, { type: 'tags_updated', tags: prevTags }))
+			throw err
+		}
 	}, [])
 
 	const createSeries = useCallback(
@@ -1178,12 +1305,24 @@ export function useMeetingSessionViewModel() {
 	)
 
 	const deleteSeries = useCallback(async (seriesId: string) => {
-		const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}`, {
-			method: 'DELETE',
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { series: MeetingSeries[] }
-		setState((prev) => reduceLiveWsEvent(prev, { type: 'series_updated', series: data.series }))
+		const prevSeries = stateRef.current.series
+		setState((prev) =>
+			reduceLiveWsEvent(prev, {
+				type: 'series_updated',
+				series: prev.series.filter((s) => s.id !== seriesId),
+			}),
+		)
+		try {
+			const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}`, {
+				method: 'DELETE',
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const data = (await res.json()) as { series: MeetingSeries[] }
+			setState((prev) => reduceLiveWsEvent(prev, { type: 'series_updated', series: data.series }))
+		} catch (err) {
+			setState((prev) => reduceLiveWsEvent(prev, { type: 'series_updated', series: prevSeries }))
+			throw err
+		}
 	}, [])
 
 	const upsertPerson = useCallback(async (input: UpsertPersonPayload) => {
@@ -1223,12 +1362,24 @@ export function useMeetingSessionViewModel() {
 	}, [])
 
 	const deletePerson = useCallback(async (personId: string) => {
-		const res = await fetch(`/api/people/${encodeURIComponent(personId)}`, {
-			method: 'DELETE',
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = (await res.json()) as { people: PersonProfile[] }
-		setState((prev) => reduceLiveWsEvent(prev, { type: 'people_updated', people: data.people }))
+		const prevPeople = stateRef.current.people
+		setState((prev) =>
+			reduceLiveWsEvent(prev, {
+				type: 'people_updated',
+				people: prev.people.filter((p) => p.id !== personId),
+			}),
+		)
+		try {
+			const res = await fetch(`/api/people/${encodeURIComponent(personId)}`, {
+				method: 'DELETE',
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const data = (await res.json()) as { people: PersonProfile[] }
+			setState((prev) => reduceLiveWsEvent(prev, { type: 'people_updated', people: data.people }))
+		} catch (err) {
+			setState((prev) => reduceLiveWsEvent(prev, { type: 'people_updated', people: prevPeople }))
+			throw err
+		}
 	}, [])
 
 	const mergePeople = useCallback(async (sourceId: string, targetId: string) => {
@@ -1250,57 +1401,122 @@ export function useMeetingSessionViewModel() {
 	}, [])
 
 	const linkPersonToMeeting = useCallback(async (meetingId: string, personId: string) => {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/attendees/link`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ personId }),
-		})
-		if (!res.ok) {
-			const errBody = (await res.json().catch(() => ({}))) as {
-				message?: string
-				error?: string
-			}
-			throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+		const prevSnap = stateRef.current
+		const person = prevSnap.people.find((p) => p.id === personId)
+		const prevMeeting =
+			prevSnap.activeDetail?.id === meetingId
+				? prevSnap.activeDetail
+				: prevSnap.meetings.find((m) => m.id === meetingId)
+		const prevAttendees = prevMeeting?.attendees ? [...prevMeeting.attendees] : undefined
+		if (person && prevMeeting && !prevMeeting.attendees?.some((a) => a.personId === personId)) {
+			setState((prev) =>
+				applyOptimisticMeetingPatch(prev, meetingId, {
+					attendees: [
+						...(prevAttendees ?? []),
+						{
+							personId: person.id,
+							name: person.name,
+							avatar: person.avatar,
+							title: person.title,
+							background: person.background,
+							email: person.email,
+						},
+					],
+				}),
+			)
 		}
-		const data = (await res.json()) as { meeting: MeetingDetail }
-		setState((prev) => hydrateMeetingDetail(prev, data.meeting))
-		return data.meeting
+		try {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/attendees/link`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ personId }),
+			})
+			if (!res.ok) {
+				const errBody = (await res.json().catch(() => ({}))) as {
+					message?: string
+					error?: string
+				}
+				throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+			}
+			const data = (await res.json()) as { meeting: MeetingDetail }
+			setState((prev) => hydrateMeetingDetail(prev, data.meeting))
+			return data.meeting
+		} catch (err) {
+			if (prevAttendees) {
+				setState((prev) =>
+					applyOptimisticMeetingPatch(prev, meetingId, { attendees: prevAttendees }),
+				)
+			}
+			throw err
+		}
 	}, [])
 
 	const updateMeetingTranslation = useCallback(
 		async (meetingId: string, patch: Partial<TranslationSettings>) => {
-			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/translation`, {
-				method: 'PUT',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(patch),
-			})
-			if (!res.ok) throw new Error(`HTTP ${res.status}`)
-			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
-			setState((prev) => hydrateMeetingDetail(prev, meeting))
+			const prevSnap = stateRef.current
+			const prevMeeting =
+				prevSnap.activeDetail?.id === meetingId
+					? prevSnap.activeDetail
+					: prevSnap.meetings.find((m) => m.id === meetingId)
+			const prevTranslation = prevMeeting ? { ...prevMeeting.translation } : null
+			setState((prev) => applyOptimisticTranslationPatch(prev, meetingId, patch))
+			try {
+				const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/translation`, {
+					method: 'PUT',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify(patch),
+				})
+				if (!res.ok) throw new Error(`HTTP ${res.status}`)
+				const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+				setState((prev) => hydrateMeetingDetail(prev, meeting))
+			} catch (err) {
+				if (prevTranslation) {
+					setState((prev) => applyOptimisticTranslationPatch(prev, meetingId, prevTranslation))
+				}
+				throw err
+			}
 		},
 		[],
 	)
 
 	const updateMeetingLiveTranslate = useCallback(
 		async (meetingId: string, patch: UpdateMeetingLiveTranslateInput) => {
-			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/live-translate`, {
-				method: 'PUT',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(patch),
-			})
-			if (!res.ok) {
-				const errBody = (await res.json().catch(() => ({}))) as { error?: string; message?: string }
-				throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+			const prevLt = stateRef.current.liveTranslateByMeeting[meetingId]
+			setState((prev) => applyOptimisticLiveTranslatePatch(prev, meetingId, patch))
+			try {
+				const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/live-translate`, {
+					method: 'PUT',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify(patch),
+				})
+				if (!res.ok) {
+					const errBody = (await res.json().catch(() => ({}))) as {
+						error?: string
+						message?: string
+					}
+					throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+				}
+				const { state: ltState } = (await res.json()) as { state: MeetingLiveTranslateState }
+				setState((prev) =>
+					reduceLiveWsEvent(prev, {
+						type: 'live_translate_status',
+						meetingId,
+						state: ltState,
+					}),
+				)
+				return ltState
+			} catch (err) {
+				if (prevLt) {
+					setState((prev) =>
+						reduceLiveWsEvent(prev, {
+							type: 'live_translate_status',
+							meetingId,
+							state: prevLt,
+						}),
+					)
+				}
+				throw err
 			}
-			const { state: ltState } = (await res.json()) as { state: MeetingLiveTranslateState }
-			setState((prev) =>
-				reduceLiveWsEvent(prev, {
-					type: 'live_translate_status',
-					meetingId,
-					state: ltState,
-				}),
-			)
-			return ltState
 		},
 		[],
 	)
@@ -1322,28 +1538,55 @@ export function useMeetingSessionViewModel() {
 	}, [])
 
 	const updateMeetingMode = useCallback(async (meetingId: string, mode: RecordingMode) => {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/mode`, {
-			method: 'PUT',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ mode }),
+		const prevSnap = stateRef.current
+		const prevMode =
+			(prevSnap.activeDetail?.id === meetingId
+				? prevSnap.activeDetail.mode
+				: prevSnap.meetings.find((m) => m.id === meetingId)?.mode) ?? 'dual'
+		const seq = ++optimisticSeqRef.current
+		const existing = pendingMeetingOverridesRef.current.get(meetingId) ?? {}
+		pendingMeetingOverridesRef.current.set(meetingId, {
+			...existing,
+			mode: { value: mode, seq },
 		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const { meeting } = (await res.json()) as { meeting: MeetingDetail }
-		setState((prev) => hydrateMeetingDetail(prev, meeting))
-		return meeting
+		setState((prev) => applyOptimisticMeetingPatch(prev, meetingId, { mode }))
+		try {
+			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/mode`, {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ mode }),
+			})
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+			const cur = pendingMeetingOverridesRef.current.get(meetingId)
+			if (cur?.mode?.seq === seq) {
+				delete cur.mode
+				if (!cur.status) pendingMeetingOverridesRef.current.delete(meetingId)
+				setState((prev) => hydrateMeetingDetail(prev, meeting))
+			}
+			return meeting
+		} catch (err) {
+			const cur = pendingMeetingOverridesRef.current.get(meetingId)
+			if (cur?.mode?.seq === seq) {
+				delete cur.mode
+				if (!cur.status) pendingMeetingOverridesRef.current.delete(meetingId)
+				setState((prev) => applyOptimisticMeetingPatch(prev, meetingId, { mode: prevMode }))
+			}
+			throw err
+		}
 	}, [])
 
 	const keepAliveMeeting = useCallback(async (meetingId: string) => {
-		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/keep-alive`, {
-			method: 'POST',
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
 		setState((prev) =>
 			reduceLiveWsEvent(reduceLiveWsEvent(prev, { type: 'idle_cleared', meetingId }), {
 				type: 'auto_end_cleared',
 				meetingId,
 			}),
 		)
+		const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/keep-alive`, {
+			method: 'POST',
+		})
+		if (!res.ok) throw new Error(`HTTP ${res.status}`)
 	}, [])
 
 	const overrideLiveSpeaker = useCallback(
@@ -1359,37 +1602,58 @@ export function useMeetingSessionViewModel() {
 				personId?: string
 			},
 		) => {
-			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/speaker-override`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(input),
-			})
-			if (!res.ok) {
-				const errBody = (await res.json().catch(() => ({}))) as { error?: string }
-				throw new Error(errBody.error || `HTTP ${res.status}`)
-			}
-			const data = (await res.json()) as {
-				meeting: MeetingDetail
-				updatedCount: number
-				targetSpeaker: string
-				matchedPerson?: PersonProfile
-			}
-			setState((prev) => {
-				const hydrated = hydrateMeetingDetail(prev, data.meeting)
-				const currentInterim = hydrated.interimByTrack[input.track]
-				if (!currentInterim) return hydrated
-				return {
-					...hydrated,
-					interimByTrack: {
-						...hydrated.interimByTrack,
-						[input.track]: {
-							...currentInterim,
-							speaker: data.targetSpeaker,
-						},
-					},
+			const prevDetail =
+				stateRef.current.activeDetail?.id === meetingId ? stateRef.current.activeDetail : null
+			const prevInterim = stateRef.current.interimByTrack[input.track]
+			setState((prev) => applyOptimisticSpeakerOverride(prev, meetingId, input))
+			try {
+				const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/speaker-override`, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify(input),
+				})
+				if (!res.ok) {
+					const errBody = (await res.json().catch(() => ({}))) as { error?: string }
+					throw new Error(errBody.error || `HTTP ${res.status}`)
 				}
-			})
-			return data
+				const data = (await res.json()) as {
+					meeting: MeetingDetail
+					updatedCount: number
+					targetSpeaker: string
+					matchedPerson?: PersonProfile
+				}
+				setState((prev) => {
+					const hydrated = hydrateMeetingDetail(prev, data.meeting)
+					const currentInterim = hydrated.interimByTrack[input.track]
+					if (!currentInterim) return hydrated
+					return {
+						...hydrated,
+						interimByTrack: {
+							...hydrated.interimByTrack,
+							[input.track]: {
+								...currentInterim,
+								speaker: data.targetSpeaker,
+							},
+						},
+					}
+				})
+				return data
+			} catch (err) {
+				setState((prev) => {
+					let next = prevDetail ? hydrateMeetingDetail(prev, prevDetail) : prev
+					if (prevInterim) {
+						next = {
+							...next,
+							interimByTrack: {
+								...next.interimByTrack,
+								[input.track]: prevInterim,
+							},
+						}
+					}
+					return next
+				})
+				throw err
+			}
 		},
 		[],
 	)
@@ -1434,21 +1698,55 @@ export function useMeetingSessionViewModel() {
 
 	const updateMeetingDetails = useCallback(
 		async (meetingId: string, patch: UpdateMeetingDetailsPatch) => {
-			const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
-				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(patch),
-			})
-			if (!res.ok) {
-				const errBody = (await res.json().catch(() => ({}))) as {
-					message?: string
-					error?: string
+			const prevSnap = stateRef.current
+			const prevMeeting =
+				prevSnap.activeDetail?.id === meetingId
+					? prevSnap.activeDetail
+					: prevSnap.meetings.find((m) => m.id === meetingId)
+			const rollback = prevMeeting
+				? {
+						...(patch.title !== undefined ? { title: prevMeeting.title } : {}),
+						...(patch.scene !== undefined ? { scene: prevMeeting.scene } : {}),
+						...(patch.mode !== undefined ? { mode: prevMeeting.mode } : {}),
+						...(patch.seriesId !== undefined ? { seriesId: prevMeeting.seriesId ?? null } : {}),
+						...(patch.tagIds !== undefined ? { tagIds: [...prevMeeting.tagIds] } : {}),
+						...(patch.agenda !== undefined ? { agenda: prevMeeting.agenda } : {}),
+						...(patch.description !== undefined ? { description: prevMeeting.description } : {}),
+						...(patch.scheduledStartAt !== undefined
+							? { scheduledStartAt: prevMeeting.scheduledStartAt ?? null }
+							: {}),
+						...(patch.scheduledEndAt !== undefined
+							? { scheduledEndAt: prevMeeting.scheduledEndAt ?? null }
+							: {}),
+						...(patch.attendance !== undefined ? { attendance: prevMeeting.attendance } : {}),
+						...(patch.attendees !== undefined
+							? { attendees: [...(prevMeeting.attendees ?? [])] }
+							: {}),
+					}
+				: null
+			setState((prev) => applyOptimisticMeetingPatch(prev, meetingId, patch))
+			try {
+				const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
+					method: 'PATCH',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify(patch),
+				})
+				if (!res.ok) {
+					const errBody = (await res.json().catch(() => ({}))) as {
+						message?: string
+						error?: string
+					}
+					throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
 				}
-				throw new Error(errBody.message || errBody.error || `HTTP ${res.status}`)
+				const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+				setState((prev) => hydrateMeetingDetail(prev, meeting))
+				return meeting
+			} catch (err) {
+				if (rollback) {
+					setState((prev) => applyOptimisticMeetingPatch(prev, meetingId, rollback))
+				}
+				throw err
 			}
-			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
-			setState((prev) => hydrateMeetingDetail(prev, meeting))
-			return meeting
 		},
 		[],
 	)
@@ -1701,40 +1999,64 @@ export function useMeetingSessionViewModel() {
 
 	const setActionStatus = useCallback(
 		async (meetingId: string, actionId: string, done: boolean) => {
-			const res = await fetch(
-				`/api/meetings/${encodeURIComponent(meetingId)}/actions/${encodeURIComponent(actionId)}`,
-				{
-					method: 'PATCH',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ done }),
-				},
-			)
-			if (!res.ok) {
-				const errBody = (await res.json().catch(() => ({}))) as { error?: string }
-				throw new Error(errBody.error || `HTTP ${res.status}`)
-			}
-			const data = (await res.json()) as { meeting?: MeetingDetail }
-			if (data.meeting) {
-				const updated = data.meeting
-				setState((prev) =>
-					prev.activeDetail?.id === updated.id ? hydrateMeetingDetail(prev, updated) : prev,
+			const prevDetail =
+				stateRef.current.activeDetail?.id === meetingId ? stateRef.current.activeDetail : null
+			const prevOpenCount = stateRef.current.openActionsCount
+			setState((prev) => applyOptimisticActionStatus(prev, meetingId, actionId, done))
+			try {
+				const res = await fetch(
+					`/api/meetings/${encodeURIComponent(meetingId)}/actions/${encodeURIComponent(actionId)}`,
+					{
+						method: 'PATCH',
+						headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify({ done }),
+					},
 				)
+				if (!res.ok) {
+					const errBody = (await res.json().catch(() => ({}))) as { error?: string }
+					throw new Error(errBody.error || `HTTP ${res.status}`)
+				}
+				const data = (await res.json()) as { meeting?: MeetingDetail }
+				if (data.meeting) {
+					const updated = data.meeting
+					setState((prev) =>
+						prev.activeDetail?.id === updated.id ? hydrateMeetingDetail(prev, updated) : prev,
+					)
+				}
+				void refreshOpenActionsCount()
+			} catch (err) {
+				setState((prev) => ({
+					...(prevDetail ? hydrateMeetingDetail(prev, prevDetail) : prev),
+					openActionsCount: prevOpenCount,
+				}))
+				throw err
 			}
-			void refreshOpenActionsCount()
 		},
 		[refreshOpenActionsCount],
 	)
 
 	const toggleAction = useCallback(
 		async (meetingId: string, actionId: string) => {
-			const res = await fetch(
-				`/api/meetings/${encodeURIComponent(meetingId)}/actions/${encodeURIComponent(actionId)}/toggle`,
-				{ method: 'POST' },
-			)
-			if (!res.ok) throw new Error(`HTTP ${res.status}`)
-			const { meeting } = (await res.json()) as { meeting: MeetingDetail }
-			setState((prev) => hydrateMeetingDetail(prev, meeting))
-			void refreshOpenActionsCount()
+			const prevDetail =
+				stateRef.current.activeDetail?.id === meetingId ? stateRef.current.activeDetail : null
+			const prevOpenCount = stateRef.current.openActionsCount
+			setState((prev) => applyOptimisticActionStatus(prev, meetingId, actionId))
+			try {
+				const res = await fetch(
+					`/api/meetings/${encodeURIComponent(meetingId)}/actions/${encodeURIComponent(actionId)}/toggle`,
+					{ method: 'POST' },
+				)
+				if (!res.ok) throw new Error(`HTTP ${res.status}`)
+				const { meeting } = (await res.json()) as { meeting: MeetingDetail }
+				setState((prev) => hydrateMeetingDetail(prev, meeting))
+				void refreshOpenActionsCount()
+			} catch (err) {
+				setState((prev) => ({
+					...(prevDetail ? hydrateMeetingDetail(prev, prevDetail) : prev),
+					openActionsCount: prevOpenCount,
+				}))
+				throw err
+			}
 		},
 		[refreshOpenActionsCount],
 	)

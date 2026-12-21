@@ -382,6 +382,24 @@ export function ReviewView({
 		() => (meeting ? summarizeMeetingReview(meeting, locale) : null),
 		[meeting, locale],
 	)
+	const speakerOrderMap = useMemo(
+		() => buildSpeakerOrderMap(meeting?.turns ?? []),
+		[meeting?.turns],
+	)
+	const micCandidates = useMemo(
+		() =>
+			meeting
+				? collectSpeakerCandidates(meeting.turns, meeting.workspace.entities ?? [], 'mic')
+				: [],
+		[meeting],
+	)
+	const remoteCandidates = useMemo(
+		() =>
+			meeting
+				? collectSpeakerCandidates(meeting.turns, meeting.workspace.entities ?? [], 'remote')
+				: [],
+		[meeting],
+	)
 
 	if (!meeting) {
 		return (
@@ -422,7 +440,6 @@ export function ReviewView({
 		(a) => a.scope === 'notes' && a.status !== 'applied',
 	)
 	const succeededRuns = meeting.pluginRuns.filter((r) => r.status === 'succeeded')
-	const speakerOrderMap = buildSpeakerOrderMap(meeting.turns)
 	const handleOverrideSpeaker = async (input: SpeakerAssignSubmitInput) => {
 		if (!onOverrideSpeaker) return
 		try {
@@ -1411,11 +1428,7 @@ export function ReviewView({
 											track={turn.track}
 											currentSpeaker={turn.speaker}
 											turnId={turn.id}
-											candidates={collectSpeakerCandidates(
-												meeting.turns,
-												meeting.workspace.entities ?? [],
-												turn.track,
-											)}
+											candidates={turn.track === 'mic' ? micCandidates : remoteCandidates}
 											attendees={meeting.attendees ?? []}
 											people={people}
 											entities={meeting.workspace.entities ?? []}

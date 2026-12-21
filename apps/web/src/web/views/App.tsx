@@ -652,7 +652,6 @@ export function App() {
 		muted: activeLiveTranslateState?.muted ?? false,
 		flushSeq: vm.state.liveTranslateFlushSeq,
 	})
-	const [switchingMode, setSwitchingMode] = useState(false)
 	const upcomingMeetings = useMemo(
 		() => partitionUpcomingMeetings(vm.state.meetings).upcoming,
 		[vm.state.meetings],
@@ -785,29 +784,24 @@ export function App() {
 							mode={liveMeeting.mode}
 							paused={liveMeeting.status === 'paused'}
 							audioLevels={vm.state.audioLevels}
-							switching={switchingMode}
 							onChangeMode={(nextMode) => {
-								setSwitchingMode(true)
-								void vm
-									.updateMeetingMode(liveMeeting.id, nextMode)
-									.then(
-										() => {
-											notify(
-												t(
-													`已切换收音模式 · ${recordingModeShortLabel(nextMode)}`,
-													`Audio mode switched · ${recordingModeShortLabel(nextMode)}`,
-												),
-											)
-										},
-										(err) => {
-											toast.danger(
-												err instanceof Error
-													? err.message
-													: t('切换收音模式失败', 'Failed to switch audio mode'),
-											)
-										},
-									)
-									.finally(() => setSwitchingMode(false))
+								void vm.updateMeetingMode(liveMeeting.id, nextMode).then(
+									() => {
+										notify(
+											t(
+												`已切换收音模式 · ${recordingModeShortLabel(nextMode)}`,
+												`Audio mode switched · ${recordingModeShortLabel(nextMode)}`,
+											),
+										)
+									},
+									(err) => {
+										toast.danger(
+											err instanceof Error
+												? err.message
+												: t('切换收音模式失败', 'Failed to switch audio mode'),
+										)
+									},
+								)
 							}}
 						/>
 					) : null}

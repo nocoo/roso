@@ -5,22 +5,28 @@ import type {
 	AudioTrack,
 	CloudSyncStatus,
 	LiveWsEvent,
+	MeetingAttendance,
+	MeetingAttendee,
 	MeetingDetail,
 	MeetingLiveTranslateState,
 	MeetingScene,
 	MeetingSeries,
+	MeetingStatus,
 	MeetingSummary,
 	PersonProfile,
 	PluginManifest,
 	PluginRunRecord,
 	PublicAppSettings,
+	RecordingMode,
 	SubsystemHealth,
 	TagColor,
 	TimelineNode,
 	TranscriptTurn,
+	TranslationSettings,
 	TurnEmotion,
 	TurnParalinguistics,
 	UiLocale,
+	UpdateMeetingLiveTranslateInput,
 	VaultAiThreadDetail,
 	VaultAiThreadSummary,
 	WorkspaceEntity,
@@ -406,6 +412,13 @@ export function reduceLiveWsEvent(
 		}
 		case 'ai_status': {
 			if (state.activeMeetingId !== event.meetingId) return state
+			if (
+				state.aiStatus.busy === event.busy &&
+				state.aiStatus.label === event.label &&
+				state.aiStatus.countdown === event.countdown
+			) {
+				return state
+			}
 			return {
 				...state,
 				aiStatus: {
@@ -1930,6 +1943,277 @@ export function formatNotesAsMarkdown(meeting: MeetingDetail, locale: UiLocale =
 		lines.push('')
 	}
 	return lines.join('\n').trim()
+}
+
+export interface OptimisticMeetingPatch {
+	mode?: RecordingMode
+	status?: MeetingStatus
+	title?: string
+	scene?: MeetingScene
+	seriesId?: string | null
+	tagIds?: string[]
+	agenda?: string
+	description?: string
+	scheduledStartAt?: string | null
+	scheduledEndAt?: string | null
+	attendance?: MeetingAttendance
+	attendees?: MeetingAttendee[]
+}
+
+export function applyOptimisticMeetingPatch(
+	state: MeetingSessionState,
+	meetingId: string,
+	patch: OptimisticMeetingPatch,
+): MeetingSessionState {
+	const seriesLookup =
+		patch.seriesId !== undefined
+			? patch.seriesId
+				? state.series.find((s) => s.id === patch.seriesId)
+				: null
+			: undefined
+
+	const patchSummary = <T extends MeetingSummary>(m: T): T => {
+		const next: T = { ...m }
+		if (patch.mode !== undefined) next.mode = patch.mode
+		if (patch.status !== undefined) next.status = patch.status
+		if (patch.title !== undefined) next.title = patch.title
+		if (patch.scene !== undefined) next.scene = patch.scene
+		if (patch.tagIds !== undefined) next.tagIds = [...patch.tagIds]
+		if (patch.agenda !== undefined) next.agenda = patch.agenda
+		if (patch.description !== undefined) next.description = patch.description
+		if (patch.scheduledStartAt !== undefined) {
+			next.scheduledStartAt = patch.scheduledStartAt ?? undefined
+		}
+		if (patch.scheduledEndAt !== undefined) {
+			next.scheduledEndAt = patch.scheduledEndAt ?? undefined
+		}
+		if (patch.attendance !== undefined) next.attendance = patch.attendance
+		if (patch.attendees !== undefined) next.attendees = [...patch.attendees]
+		if (patch.seriesId !== undefined) {
+			next.seriesId = patch.seriesId ?? undefined
+			next.seriesName = seriesLookup ? seriesLookup.name : undefined
+			next.seriesColor = seriesLookup ? seriesLookup.color : undefined
+		}
+		return next
+	}
+
+	let meetingsChanged = false
+	const nextMeetings = state.meetings.map((m) => {
+		if (m.id !== meetingId) return m
+		meetingsChanged = true
+		return patchSummary(m)
+	})
+	const nextActive =
+		state.activeDetail?.id === meetingId ? patchSummary(state.activeDetail) : state.activeDetail
+	if (!meetingsChanged && nextActive === state.activeDetail) return state
+	return {
+		...state,
+		meetings: meetingsChanged ? nextMeetings : state.meetings,
+		activeDetail: nextActive,
+	}
+}
+
+export function applyOptimisticActionStatus(
+	state: MeetingSessionState,
+	meetingId: string,
+	actionId: string,
+	explicitDone?: boolean,
+): MeetingSessionState {
+	const detail = state.activeDetail
+	if (!detail || detail.id !== meetingId) return state
+	const existingWs = detail.workspace.executiveSummary.actions.find((a) => a.id === actionId)
+	const existingNote = detail.notes.actions.find((a) => a.id === actionId)
+	if (!existingWs && !existingNote) return state
+	const prevDone = existingNote?.done ?? existingWs?.done ?? false
+	const targetDone = explicitDone !== undefined ? explicitDone : !prevDone
+	if (prevDone === targetDone) return state
+
+	const nextWsActions = detail.workspace.executiveSummary.actions.map((a) =>
+		a.id === actionId ? { ...a, done: targetDone } : a,
+	)
+	const nextNoteActions = detail.notes.actions.map((a) =>
+		a.id === actionId ? { ...a, done: targetDone } : a,
+	)
+	const delta = targetDone ? -1 : 1
+	return {
+		...state,
+		openActionsCount: Math.max(0, state.openActionsCount + delta),
+		activeDetail: {
+			...detail,
+			workspace: {
+				...detail.workspace,
+				executiveSummary: {
+					...detail.workspace.executiveSummary,
+					actions: nextWsActions,
+				},
+			},
+			notes: {
+				...detail.notes,
+				actions: nextNoteActions,
+			},
+		},
+	}
+}
+
+export function applyOptimisticTranslationPatch(
+	state: MeetingSessionState,
+	meetingId: string,
+	patch: Partial<TranslationSettings>,
+): MeetingSessionState {
+	const merge = <T extends MeetingSummary>(m: T): T => ({
+		...m,
+		translation: { ...m.translation, ...patch },
+	})
+	let changed = false
+	const nextMeetings = state.meetings.map((m) => {
+		if (m.id !== meetingId) return m
+		changed = true
+		return merge(m)
+	})
+	const nextActive =
+		state.activeDetail?.id === meetingId ? merge(state.activeDetail) : state.activeDetail
+	if (!changed && nextActive === state.activeDetail) return state
+	return {
+		...state,
+		meetings: changed ? nextMeetings : state.meetings,
+		activeDetail: nextActive,
+	}
+}
+
+export function applyOptimisticLiveTranslatePatch(
+	state: MeetingSessionState,
+	meetingId: string,
+	patch: UpdateMeetingLiveTranslateInput,
+): MeetingSessionState {
+	const meeting =
+		state.activeDetail?.id === meetingId
+			? state.activeDetail
+			: state.meetings.find((m) => m.id === meetingId)
+	const cfg = state.settings?.liveTranslate
+	const fallbackSource = cfg?.sourceTrack ?? (meeting?.mode === 'mic' ? 'mic' : 'remote')
+	const fallbackOutput = cfg?.outputRoute ?? 'auto'
+	const current: MeetingLiveTranslateState = state.liveTranslateByMeeting[meetingId] ?? {
+		meetingId,
+		enabled: Boolean(cfg?.enabledByDefault),
+		phase: 'off',
+		profile: cfg?.profile ?? 'gemini-4-live-translate',
+		voiceName: cfg?.voiceName ?? 'Kore',
+		targetLanguage: cfg?.targetLanguage ?? 'zh-CN',
+		sourceTrack: fallbackSource,
+		effectiveSourceTrack: fallbackSource,
+		outputRoute: fallbackOutput,
+		activeOutputRoute:
+			fallbackOutput === 'helper' || (fallbackOutput === 'auto' && state.helperPlaybackSupported)
+				? 'helper'
+				: 'browser',
+		volume: cfg?.volume ?? 1,
+		muted: false,
+		latencyMs: null,
+		speaking: false,
+		level: 0,
+		sourceText: '',
+		translatedText: '',
+		translatedAudioSec: 0,
+	}
+	const next: MeetingLiveTranslateState = {
+		...current,
+		...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+		...(patch.profile !== undefined ? { profile: patch.profile } : {}),
+		...(patch.voiceName !== undefined ? { voiceName: patch.voiceName } : {}),
+		...(patch.targetLanguage !== undefined ? { targetLanguage: patch.targetLanguage } : {}),
+		...(patch.sourceTrack !== undefined ? { sourceTrack: patch.sourceTrack } : {}),
+		...(patch.outputRoute !== undefined ? { outputRoute: patch.outputRoute } : {}),
+		...(patch.volume !== undefined ? { volume: patch.volume } : {}),
+		...(patch.muted !== undefined ? { muted: patch.muted } : {}),
+		phase:
+			patch.enabled === false
+				? 'off'
+				: patch.enabled === true && current.phase === 'off'
+					? 'connecting'
+					: current.phase,
+	}
+	return {
+		...state,
+		liveTranslateByMeeting: {
+			...state.liveTranslateByMeeting,
+			[meetingId]: next,
+		},
+	}
+}
+
+export function applyOptimisticTagReorder(
+	state: MeetingSessionState,
+	ids: readonly string[],
+): MeetingSessionState {
+	const byId = new Map(state.tags.map((tag) => [tag.id, tag]))
+	const ordered: WorkspaceTag[] = []
+	for (const id of ids) {
+		const found = byId.get(id)
+		if (found) {
+			ordered.push({ ...found, sortOrder: ordered.length })
+			byId.delete(id)
+		}
+	}
+	for (const rest of byId.values()) {
+		ordered.push({ ...rest, sortOrder: ordered.length })
+	}
+	return { ...state, tags: ordered }
+}
+
+export function applyOptimisticSpeakerOverride(
+	state: MeetingSessionState,
+	meetingId: string,
+	input: {
+		track: AudioTrack
+		currentSpeaker?: string
+		targetSpeaker: string
+		scope?: 'recent_run' | 'all_matching' | 'single_turn' | 'future_only'
+		turnId?: string
+	},
+): MeetingSessionState {
+	const cleanTarget = input.targetSpeaker.trim()
+	if (!cleanTarget) return state
+	let nextState = state
+	const interim = state.interimByTrack[input.track]
+	if (interim && (!input.currentSpeaker || interim.speaker === input.currentSpeaker)) {
+		nextState = {
+			...nextState,
+			interimByTrack: {
+				...nextState.interimByTrack,
+				[input.track]: { ...interim, speaker: cleanTarget },
+			},
+		}
+	}
+	const detail = nextState.activeDetail
+	if (!detail || detail.id !== meetingId || input.scope === 'future_only') {
+		return nextState
+	}
+	let turnsChanged = false
+	const nextTurns = detail.turns.map((turn) => {
+		if (input.scope === 'single_turn' && input.turnId) {
+			if (turn.id !== input.turnId) return turn
+			turnsChanged = true
+			return { ...turn, speaker: cleanTarget }
+		}
+		if (
+			input.scope === 'all_matching' &&
+			turn.track === input.track &&
+			input.currentSpeaker &&
+			turn.speaker === input.currentSpeaker
+		) {
+			turnsChanged = true
+			return { ...turn, speaker: cleanTarget }
+		}
+		return turn
+	})
+	if (!turnsChanged) return nextState
+	return {
+		...nextState,
+		activeDetail: {
+			...detail,
+			turns: nextTurns,
+		},
+	}
 }
 
 export function formatDocumentTitle(options: {
