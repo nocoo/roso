@@ -433,15 +433,23 @@ export class MeetingSessionStore {
 		lastRemoteQuant: 0,
 	}
 
-	// Frame-budgeted admission queue buffers
+	// Frame-budgeted O(1) indexed admission queue buffers
 	private cancelScheduledFlush: (() => void) | null = null
+	private admissionSeq = 0
+	private lastDrainedStructuralSeq = 0
+	private lastQueuedFinalSeqByTrack: Record<AudioTrack, number> = { mic: 0, remote: 0 }
 	private pendingAudioLevel: Extract<LiveWsEvent, { type: 'audio_level' }> | null = null
 	private pendingInterims: Partial<
-		Record<AudioTrack, Extract<LiveWsEvent, { type: 'transcript_interim' }>>
+		Record<AudioTrack, { seq: number; event: Extract<LiveWsEvent, { type: 'transcript_interim' }> }>
 	> = {}
 	private pendingAiStatus: Extract<LiveWsEvent, { type: 'ai_status' }> | null = null
 	private pendingTelemetry = new Map<string, AiTelemetryEntry>()
-	private pendingStructural: LiveWsEvent[] = []
+	private pendingStructuralBySeq = new Map<
+		number,
+		{ seq: number; event: LiveWsEvent; dedupKey: string | null }
+	>()
+	private pendingStructuralKeyToSeq = new Map<string, number>()
+	private pendingEvictedDeletedIds = new Set<string>()
 	private overflowReconcileNeeded = false
 	private reconcileInFlight = false
 	private cachedTurnIndex: {
@@ -560,7 +568,8 @@ export class MeetingSessionStore {
 			this.cancelScheduledFlush = null
 		}
 		while (
-			this.pendingStructural.length > 0 ||
+			this.pendingStructuralBySeq.size > 0 ||
+			this.pendingEvictedDeletedIds.size > 0 ||
 			this.pendingAudioLevel !== null ||
 			this.pendingAiStatus !== null ||
 			this.pendingTelemetry.size > 0 ||
@@ -999,9 +1008,26 @@ export class MeetingSessionStore {
 				this.navSeq === navBefore &&
 				this.snapshot.state.activeMeetingId === activeId
 			) {
-				await this.loadMeetingDetail(activeId, undefined, navBefore, {
-					background: true,
-				}).catch(() => {})
+				if (meetings && !meetings.some((m) => m.id === activeId)) {
+					const prevView = this.snapshot.state.activeView
+					const prevTagId = this.snapshot.state.selectedTagId
+					this.updateState((prev) =>
+						reduceLiveWsEvent(prev, { type: 'meeting_deleted', meetingId: activeId }),
+					)
+					if (prevView === 'live' || prevView === 'review') {
+						this.commitHistory({ view: 'meetings', meetingId: null, tagId: prevTagId }, 'replace')
+					}
+					const fallbackId = this.snapshot.state.activeMeetingId
+					if (fallbackId) {
+						await this.loadMeetingDetail(fallbackId, undefined, navBefore, {
+							background: true,
+						}).catch(() => {})
+					}
+				} else {
+					await this.loadMeetingDetail(activeId, undefined, navBefore, {
+						background: true,
+					}).catch(() => {})
+				}
 			}
 			if (this.snapshot.meta.error !== null) {
 				this.setMeta({ error: null })
@@ -1057,7 +1083,10 @@ export class MeetingSessionStore {
 
 		if (parsed.type === 'transcript_interim') {
 			if (snap.activeDetail?.id !== parsed.meetingId) return
-			this.pendingInterims[parsed.turn.track] = parsed
+			this.pendingInterims[parsed.turn.track] = {
+				seq: ++this.admissionSeq,
+				event: parsed,
+			}
 			this.scheduleAdmissionFlush()
 			return
 		}
@@ -1081,58 +1110,86 @@ export class MeetingSessionStore {
 			return
 		}
 
+		const seq = ++this.admissionSeq
 		if (parsed.type === 'transcript_committed') {
+			this.lastQueuedFinalSeqByTrack[parsed.turn.track] = seq
 			delete this.pendingInterims[parsed.turn.track]
 		} else if (parsed.type === 'meeting_status' || parsed.type === 'meeting_deleted') {
 			this.pendingInterims = {}
 		}
 
-		if (this.pendingStructural.length >= MAX_STRUCTURAL_QUEUE) {
-			this.compactSupersededStructuralEvents()
-			if (this.pendingStructural.length >= MAX_STRUCTURAL_QUEUE) {
-				this.pendingStructural.shift()
+		const { dedupKey, preserveFirstPosition } = this.classifyStructuralDedup(parsed)
+		if (dedupKey !== null) {
+			const existingSeq = this.pendingStructuralKeyToSeq.get(dedupKey)
+			if (existingSeq !== undefined && this.pendingStructuralBySeq.has(existingSeq)) {
+				if (preserveFirstPosition) {
+					// Keep original turn slot order while replacing payload in O(1)
+					this.pendingStructuralBySeq.set(existingSeq, {
+						seq: existingSeq,
+						event: parsed,
+						dedupKey,
+					})
+					this.scheduleAdmissionFlush()
+					return
+				}
+				this.pendingStructuralBySeq.delete(existingSeq)
+			}
+			this.pendingStructuralKeyToSeq.set(dedupKey, seq)
+		}
+
+		if (this.pendingStructuralBySeq.size >= MAX_STRUCTURAL_QUEUE) {
+			const oldestSeq = this.pendingStructuralBySeq.keys().next().value
+			if (oldestSeq !== undefined) {
+				const evicted = this.pendingStructuralBySeq.get(oldestSeq)
+				this.pendingStructuralBySeq.delete(oldestSeq)
+				if (
+					evicted?.dedupKey &&
+					this.pendingStructuralKeyToSeq.get(evicted.dedupKey) === oldestSeq
+				) {
+					this.pendingStructuralKeyToSeq.delete(evicted.dedupKey)
+				}
+				if (evicted?.event.type === 'meeting_deleted') {
+					this.pendingEvictedDeletedIds.add(evicted.event.meetingId)
+				}
 				this.overflowReconcileNeeded = true
 			}
 		}
-		this.pendingStructural.push(parsed)
+
+		this.pendingStructuralBySeq.set(seq, { seq, event: parsed, dedupKey })
 		this.scheduleAdmissionFlush()
 	}
 
-	private compactSupersededStructuralEvents(): void {
-		const seenKeys = new Set<string>()
-		const compacted: LiveWsEvent[] = []
-		for (let i = this.pendingStructural.length - 1; i >= 0; i--) {
-			const ev = this.pendingStructural[i] as LiveWsEvent
-			let dedupKey: string | null = null
-			switch (ev.type) {
-				case 'workspace_updated':
-				case 'notes_updated':
-				case 'transcript_updated':
-				case 'documents_updated':
-				case 'live_translate_status':
-					dedupKey = `${ev.type}:${ev.meetingId}`
-					break
-				case 'tags_updated':
-				case 'series_updated':
-				case 'people_updated':
-				case 'glossary_updated':
-				case 'sync_status':
-					dedupKey = ev.type
-					break
-				case 'transcript_committed':
-					dedupKey = `turn:${ev.meetingId}:${ev.turn.id}`
-					break
-				default:
-					break
-			}
-			if (dedupKey !== null) {
-				if (seenKeys.has(dedupKey)) continue
-				seenKeys.add(dedupKey)
-			}
-			compacted.push(ev)
+	private classifyStructuralDedup(ev: LiveWsEvent): {
+		dedupKey: string | null
+		preserveFirstPosition: boolean
+	} {
+		switch (ev.type) {
+			case 'transcript_committed':
+				return {
+					dedupKey: `turn:${ev.meetingId}:${ev.turn.id}`,
+					preserveFirstPosition: true,
+				}
+			case 'workspace_updated':
+			case 'notes_updated':
+			case 'transcript_updated':
+			case 'documents_updated':
+			case 'live_translate_status':
+				return {
+					dedupKey: `${ev.type}:${ev.meetingId}`,
+					preserveFirstPosition: false,
+				}
+			case 'tags_updated':
+			case 'series_updated':
+			case 'people_updated':
+			case 'glossary_updated':
+			case 'sync_status':
+				return {
+					dedupKey: ev.type,
+					preserveFirstPosition: false,
+				}
+			default:
+				return { dedupKey: null, preserveFirstPosition: false }
 		}
-		compacted.reverse()
-		this.pendingStructural = compacted
 	}
 
 	private getOrBuildTurnIndexMap(sourceTurns: readonly TranscriptTurn[]): Map<string, number> {
@@ -1152,10 +1209,27 @@ export class MeetingSessionStore {
 		const prevSnap = this.snapshot.state
 		let next = prevSnap
 
-		const structural =
-			this.pendingStructural.length > maxEvents
-				? this.pendingStructural.splice(0, maxEvents)
-				: this.pendingStructural.splice(0)
+		const structural: LiveWsEvent[] = []
+		if (this.pendingEvictedDeletedIds.size > 0) {
+			for (const deletedId of this.pendingEvictedDeletedIds) {
+				structural.push({ type: 'meeting_deleted', meetingId: deletedId })
+			}
+			this.pendingEvictedDeletedIds.clear()
+		}
+		for (const [seq, item] of this.pendingStructuralBySeq) {
+			if (structural.length >= maxEvents) break
+			this.pendingStructuralBySeq.delete(seq)
+			if (item.dedupKey && this.pendingStructuralKeyToSeq.get(item.dedupKey) === seq) {
+				this.pendingStructuralKeyToSeq.delete(item.dedupKey)
+			}
+			if (seq > this.lastDrainedStructuralSeq) {
+				this.lastDrainedStructuralSeq = seq
+			}
+			structural.push(item.event)
+		}
+		if (this.pendingStructuralBySeq.size === 0) {
+			this.lastDrainedStructuralSeq = this.admissionSeq
+		}
 
 		// Batch consecutive transcript_committed events on the active meeting in O(1) per turn via cached ID index
 		let pendingBatchMeetingId: string | null = null
@@ -1246,13 +1320,16 @@ export class MeetingSessionStore {
 		}
 		flushTurnBatch()
 
-		if (this.pendingInterims.mic) {
-			next = reduceLiveWsEvent(next, this.pendingInterims.mic)
+		for (const track of ['mic', 'remote'] as const) {
+			const pendingInterim = this.pendingInterims[track]
+			if (
+				pendingInterim &&
+				this.lastDrainedStructuralSeq >= this.lastQueuedFinalSeqByTrack[track]
+			) {
+				next = reduceLiveWsEvent(next, pendingInterim.event)
+				delete this.pendingInterims[track]
+			}
 		}
-		if (this.pendingInterims.remote) {
-			next = reduceLiveWsEvent(next, this.pendingInterims.remote)
-		}
-		this.pendingInterims = {}
 
 		if (this.pendingAudioLevel) {
 			next = reduceLiveWsEvent(next, this.pendingAudioLevel)
@@ -1316,7 +1393,12 @@ export class MeetingSessionStore {
 				})
 				.catch(() => {})
 		}
-		if (this.pendingStructural.length > 0) {
+		if (
+			this.pendingStructuralBySeq.size > 0 ||
+			this.pendingEvictedDeletedIds.size > 0 ||
+			this.pendingInterims.mic !== undefined ||
+			this.pendingInterims.remote !== undefined
+		) {
 			this.scheduleAdmissionFlush()
 		} else if (this.overflowReconcileNeeded && !this.reconcileInFlight) {
 			this.overflowReconcileNeeded = false

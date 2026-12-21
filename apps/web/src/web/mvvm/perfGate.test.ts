@@ -635,10 +635,10 @@ describe('MVVM purity, standalone offline lifecycle, and extreme-workload perfor
 		await store.commands.selectMeeting(fixture.primaryMeetingId, 'live')
 		await flushMicrotasks(8)
 
-		// Emit 1,050 distinct final turns in one un-drained burst (> MAX_STRUCTURAL_QUEUE = 1024):
-		// Verifies time-sliced O(1) drain (< 15ms per frame) AND authoritative overflow reconciliation!
+		// Emit 2,048 distinct final turns in one un-drained burst (> 2x MAX_STRUCTURAL_QUEUE = 1024):
+		// Verifies O(1) admission (< 15ms for 2,048 events), time-sliced O(1) drain (< 15ms/frame), AND authoritative overflow reconciliation!
 		const overflowBurst: LiveWsEvent[] = []
-		for (let i = 1; i <= 1_050; i++) {
+		for (let i = 1; i <= 2_048; i++) {
 			const seq = 25_000 + i
 			overflowBurst.push({
 				type: 'transcript_committed',
@@ -655,7 +655,30 @@ describe('MVVM purity, standalone offline lifecycle, and extreme-workload perfor
 				},
 			})
 		}
-		transport.emitBurst(overflowBurst)
+
+		// Benchmark pure store.enqueueLiveEvent admission speed on a dedicated 2,048-event probe
+		const admitProbeStore = new MeetingSessionStore({
+			transport,
+			history: createMemoryHistoryPort('/live?offline=1'),
+			frameScheduler: frames.scheduler,
+		})
+		admitProbeStore.start()
+		await flushMicrotasks(8)
+		frames.flushAllFrames()
+		const tAdmit0 = performance.now()
+		for (const ev of overflowBurst) {
+			admitProbeStore.enqueueLiveEvent(ev)
+		}
+		const admitMs = performance.now() - tAdmit0
+		admitProbeStore.dispose()
+		frames.flushAllFrames()
+		assert.ok(
+			admitMs < 15,
+			`Expected O(1) store admission of 2,048 finals < 15ms, got ${admitMs.toFixed(2)}ms`,
+		)
+
+		// Now emit 1,050 distinct finals through transport to verify time-sliced drain + overflow reconciliation
+		transport.emitBurst(overflowBurst.slice(0, 1_050))
 
 		let maxSingleFrameMs = 0
 		let drainedFrames = 0
@@ -674,11 +697,128 @@ describe('MVVM purity, standalone offline lifecycle, and extreme-workload perfor
 			`Expected time-sliced drain across >= 4 frames, got ${drainedFrames}`,
 		)
 		assert.ok(
-			maxSingleFrameMs < 25,
-			`Expected 25,000-turn single-frame drain < 25ms, got ${maxSingleFrameMs.toFixed(2)}ms`,
+			maxSingleFrameMs < 20,
+			`Expected 25,000-turn single-frame drain < 20ms, got ${maxSingleFrameMs.toFixed(2)}ms`,
 		)
-		// Authoritative overflow reconciliation restores all 26,050 turns without dropping turn #25,001..#25,026
 		assert.equal(store.getState().activeDetail?.turns.length, 26_050)
+
+		// 3. Verify turn order preservation on in-place turn updates (A, B, A_updated stays [A_updated, B])
+		// AND newer interim speech is NOT erased by older time-sliced finals across multi-frame drains
+		const orderBurst: LiveWsEvent[] = [
+			{
+				type: 'transcript_committed',
+				meetingId: fixture.primaryMeetingId,
+				turn: {
+					id: 't-order-A',
+					at: '99:10',
+					track: 'mic',
+					speaker: '我',
+					text: 'Original A',
+					startMs: 99_001_000,
+					endMs: 99_002_000,
+					final: true,
+				},
+			},
+			{
+				type: 'transcript_committed',
+				meetingId: fixture.primaryMeetingId,
+				turn: {
+					id: 't-order-B',
+					at: '99:12',
+					track: 'mic',
+					speaker: '我',
+					text: 'Original B',
+					startMs: 99_003_000,
+					endMs: 99_004_000,
+					final: true,
+				},
+			},
+			{
+				type: 'transcript_committed',
+				meetingId: fixture.primaryMeetingId,
+				turn: {
+					id: 't-order-A',
+					at: '99:10',
+					track: 'mic',
+					speaker: '我',
+					text: 'Updated A in original slot',
+					startMs: 99_001_000,
+					endMs: 99_002_000,
+					final: true,
+				},
+			},
+		]
+		for (let k = 1; k <= 260; k++) {
+			orderBurst.push({
+				type: 'transcript_committed',
+				meetingId: fixture.primaryMeetingId,
+				turn: {
+					id: `t-slice-${k}`,
+					at: '99:20',
+					track: 'mic',
+					speaker: '我',
+					text: `Sliced final #${k}`,
+					startMs: 99_010_000 + k * 100,
+					endMs: 99_010_050 + k * 100,
+					final: true,
+				},
+			})
+		}
+		orderBurst.push({
+			type: 'transcript_interim',
+			meetingId: fixture.primaryMeetingId,
+			turn: {
+				id: 'interim-after-260',
+				at: '99:59',
+				track: 'mic',
+				speaker: '我',
+				text: 'Live interim spoken AFTER all 260 finals',
+				startMs: 99_900_000,
+				endMs: 99_901_000,
+				final: false,
+			},
+		})
+		transport.emitBurst(orderBurst)
+		while (frames.flushNextFrame()) {
+			// drain time-sliced frames
+		}
+		await flushMicrotasks(8)
+
+		const afterTurns = store.getState().activeDetail?.turns ?? []
+		const idxA = afterTurns.findIndex((t) => t.id === 't-order-A')
+		const idxB = afterTurns.findIndex((t) => t.id === 't-order-B')
+		assert.ok(idxA >= 0 && idxB === idxA + 1, `Expected A before B, got idxA=${idxA}, idxB=${idxB}`)
+		assert.equal(afterTurns[idxA]?.text, 'Updated A in original slot')
+		assert.equal(
+			store.getState().interimByTrack.mic?.text,
+			'Live interim spoken AFTER all 260 finals',
+		)
+
+		// 4. Evicted meeting_deleted + >1,024 finals for another meeting still closes deleted active meeting cleanly
+		await transport.deleteMeeting(fixture.primaryMeetingId)
+		store.enqueueLiveEvent({ type: 'meeting_deleted', meetingId: fixture.primaryMeetingId })
+		for (let i = 1; i <= 1_030; i++) {
+			transport.emitLiveEvent({
+				type: 'transcript_committed',
+				meetingId: secondMeetingId,
+				turn: {
+					id: `t-b-${i}`,
+					at: '01:00',
+					track: 'remote',
+					speaker: '远端-1',
+					text: `Other meeting turn #${i}`,
+					startMs: i * 1000,
+					endMs: i * 1000 + 500,
+					final: true,
+				},
+			})
+		}
+		while (frames.flushNextFrame()) {
+			// drain all frames
+		}
+		await flushMicrotasks(12)
+		assert.notEqual(store.getState().activeMeetingId, fixture.primaryMeetingId)
+		assert.notEqual(store.getState().activeDetail?.id, fixture.primaryMeetingId)
 		store.dispose()
 	})
 
