@@ -342,6 +342,7 @@ const StageSpeakerPill = memo(function StageSpeakerPill({
 	getCandidates,
 	onOverrideSpeaker,
 	onOpenPerson,
+	onAssignOpenChange,
 }: {
 	row: LiveStageRow
 	attendees: readonly MeetingAttendee[]
@@ -351,6 +352,7 @@ const StageSpeakerPill = memo(function StageSpeakerPill({
 	getCandidates: (track: AudioTrack) => readonly SpeakerCandidate[]
 	onOverrideSpeaker?: (input: SpeakerAssignSubmitInput) => Promise<void>
 	onOpenPerson?: (personId: string) => void
+	onAssignOpenChange?: (open: boolean) => void
 }) {
 	const { t } = useI18n()
 	const { speakerDisplay, tone, turn, isLingering } = row
@@ -432,6 +434,7 @@ const StageSpeakerPill = memo(function StageSpeakerPill({
 			hoverSide="bottom"
 			onSubmit={onOverrideSpeaker}
 			onOpenPerson={onOpenPerson}
+			onOpenChange={onAssignOpenChange}
 			trigger={triggerButton}
 		/>
 	)
@@ -534,6 +537,7 @@ const StageViewport = memo(function StageViewport({
 								getCandidates={store.getSpeakerCandidates}
 								onOverrideSpeaker={onOverrideSpeaker}
 								onOpenPerson={onOpenPerson}
+								onAssignOpenChange={store.setAssignPopoverOpen}
 							/>
 							<p
 								className={`roso-stage-line ${row.isLingering ? 'is-lingering' : ''}`}

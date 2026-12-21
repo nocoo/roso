@@ -65,7 +65,7 @@ import type {
 	SpeakerOverrideResult,
 	UpdatePersonPayload,
 	UpsertPersonPayload,
-} from './types.ts'
+} from './types.d.ts'
 
 const CANDY_TONES: ReadonlyArray<(typeof CANDY_AVATAR_TONES)[number]> = [
 	'berry',

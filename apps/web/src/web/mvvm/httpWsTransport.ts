@@ -57,7 +57,7 @@ import type {
 	SpeakerOverrideResult,
 	UpdatePersonPayload,
 	UpsertPersonPayload,
-} from './types.ts'
+} from './types.d.ts'
 
 async function readErrorMessage(res: Response): Promise<string> {
 	const errBody = (await res.json().catch(() => ({}))) as {

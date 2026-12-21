@@ -316,4 +316,65 @@ describe('LiveStageStore pure MVVM view model', () => {
 		assert.equal(store.getSnapshot().translationDialogOpen, true)
 		store.dispose()
 	})
+
+	it('syncs held turn speaker on override and pins active row while assign popover is open', () => {
+		const fake = createFakeTimers()
+		const interim = makeTurn({ id: 'interim-1', track: 'remote', speaker: '远端-1', text: 'Hi' })
+		const committedRemote = makeTurn({
+			id: 't-1',
+			track: 'remote',
+			speaker: '远端-1',
+			text: 'Hi',
+			final: true,
+		})
+		const committedMic = makeTurn({
+			id: 't-2',
+			track: 'mic',
+			speaker: '我',
+			text: 'Hello',
+			final: true,
+		})
+
+		const store = new LiveStageStore(makeInput({ interimTurns: [interim] }), {
+			holdMs: 6000,
+			timer: fake.timer,
+		})
+		// Interim commits -> lingering heldTurn
+		store.update(
+			makeInput({
+				interimTurns: [],
+				turns: [committedRemote],
+				latestCommittedTurn: committedRemote,
+			}),
+		)
+		assert.equal(store.getSnapshot().rows[0]?.turn.speaker, '远端-1')
+
+		// Override updates committed turn -> lingering heldTurn speaker MUST sync immediately
+		const overriddenRemote = { ...committedRemote, speaker: '远端-1 (Alice Chen)' }
+		store.update(
+			makeInput({
+				interimTurns: [],
+				turns: [overriddenRemote],
+				latestCommittedTurn: overriddenRemote,
+			}),
+		)
+		assert.equal(store.getSnapshot().rows[0]?.turn.speaker, '远端-1 (Alice Chen)')
+
+		// Open assign popover on lingering committed turn -> incoming mic turn must not swap row while open
+		assert.equal(fake.flushNext(), true)
+		store.setAssignPopoverOpen(true)
+		store.update(
+			makeInput({
+				interimTurns: [],
+				turns: [overriddenRemote, committedMic],
+				latestCommittedTurn: committedMic,
+			}),
+		)
+		assert.equal(store.getSnapshot().rows[0]?.turn.id, 't-1')
+
+		// Closing popover resumes normal latestCommittedTurn view
+		store.setAssignPopoverOpen(false)
+		assert.equal(store.getSnapshot().rows[0]?.turn.id, 't-2')
+		store.dispose()
+	})
 })

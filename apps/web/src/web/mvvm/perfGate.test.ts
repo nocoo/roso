@@ -10,7 +10,7 @@ import { HttpWsTransport } from './httpWsTransport.ts'
 import { createExtremeWorkloadFixture, OfflineStandaloneTransport } from './offlineTransport.ts'
 import { createMemoryHistoryPort, MeetingSessionStore } from './sessionStore.ts'
 import { compileGlossaryHighlighter, createSpeakerDisplayLookup } from './speakerIndex.ts'
-import type { FrameSchedulerPort } from './types.ts'
+import type { FrameSchedulerPort } from './types.d.ts'
 import {
 	DEFAULT_MAX_VIRTUAL_ROWS,
 	estimateTranscriptTurnHeight,

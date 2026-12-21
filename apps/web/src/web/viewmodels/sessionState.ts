@@ -2206,6 +2206,34 @@ export function applyOptimisticSpeakerOverride(
 		return nextState
 	}
 	let turnsChanged = false
+	if (input.scope === 'recent_run' || (!input.scope && !input.turnId)) {
+		const nextTurns = [...detail.turns]
+		let targetOldSpeaker = input.currentSpeaker?.trim() || ''
+		for (let i = nextTurns.length - 1; i >= 0; i--) {
+			const turn = nextTurns[i]
+			if (!turn || turn.track !== input.track) continue
+			if (!targetOldSpeaker) {
+				targetOldSpeaker = turn.speaker
+			}
+			const turnBase = turn.speaker.replace(/\s*\([^)]*\)\s*$/, '').trim()
+			const oldBase = targetOldSpeaker.replace(/\s*\([^)]*\)\s*$/, '').trim()
+			const sameRun =
+				turn.speaker === targetOldSpeaker || (Boolean(oldBase) && turnBase === oldBase)
+			if (!sameRun) break
+			if (turn.speaker !== cleanTarget) {
+				nextTurns[i] = { ...turn, speaker: cleanTarget }
+				turnsChanged = true
+			}
+		}
+		if (!turnsChanged) return nextState
+		return {
+			...nextState,
+			activeDetail: {
+				...detail,
+				turns: nextTurns,
+			},
+		}
+	}
 	const nextTurns = detail.turns.map((turn) => {
 		if (input.scope === 'single_turn' && input.turnId) {
 			if (turn.id !== input.turnId) return turn

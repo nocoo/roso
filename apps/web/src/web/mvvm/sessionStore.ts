@@ -79,7 +79,7 @@ import type {
 	UpdateMeetingDetailsPatch,
 	UpdatePersonPayload,
 	UpsertPersonPayload,
-} from './types.ts'
+} from './types.d.ts'
 
 export interface SessionStoreMeta {
 	loading: boolean
