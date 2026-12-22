@@ -7106,20 +7106,27 @@ export class WorkspaceVault {
 			const existingTurns = this.loadAllTurns(meetingId)
 			const prevById = new Map(existingTurns.map((t) => [t.id, t]))
 			const fencedIds = input.source === 'ai' ? this.getFencedTurnIds(meetingId) : null
+			const beforeTimeline =
+				fencedIds && fencedIds.size > 0 ? this.loadMeetingTimeline(meetingId) : null
 			const beforeFencedDiags =
-				fencedIds && fencedIds.size > 0
+				beforeTimeline && fencedIds && fencedIds.size > 0
 					? new Map(
-							composeTimelineWithDiagnostics(
-								...(() => {
-									const cur = this.loadMeetingTimeline(meetingId)
-									return [cur.blocks, cur.clips] as const
-								})(),
-								{ resolveSpeaker: input.resolveSpeaker },
-							)
+							composeTimelineWithDiagnostics(beforeTimeline.blocks, beforeTimeline.clips, {
+								resolveSpeaker: input.resolveSpeaker,
+							})
 								.filter((d) => fencedIds.has(d.turn.id))
 								.map((d) => [d.turn.id, d]),
 						)
 					: null
+			const overlapsFencedRange = (track: AudioTrack, base: SampleSpan): boolean => {
+				if (!beforeFencedDiags || beforeFencedDiags.size === 0) return false
+				for (const d of beforeFencedDiags.values()) {
+					if (d.track === track && base[0] < d.afterPiece && d.firstPiece < base[1]) {
+						return true
+					}
+				}
+				return false
+			}
 
 			if (input.deletes && input.deletes.length > 0) {
 				const delStmt = this.db.prepare(
@@ -7131,6 +7138,22 @@ export class WorkspaceVault {
 							'PROTECTED_TIMELINE_LANE',
 							`Cannot delete immutable timeline lane '${d.kind}'`,
 						)
+					}
+					if (beforeTimeline && beforeFencedDiags && beforeFencedDiags.size > 0) {
+						const existingClip = beforeTimeline.clips.find(
+							(c) => c.track === d.track && c.kind === d.kind && c.key === d.key,
+						)
+						if (
+							existingClip &&
+							'base' in existingClip.value &&
+							Array.isArray(existingClip.value.base) &&
+							overlapsFencedRange(d.track, existingClip.value.base)
+						) {
+							throw new OpenPlatformConflictError(
+								'FENCED_TURN_PROTECTED',
+								`Automated AI timeline edit cannot delete clip intersecting cited turns (${d.track}:${d.kind}:${d.key})`,
+							)
+						}
 					}
 					delStmt.run(meetingId, d.track, d.kind, d.key)
 				}
@@ -7152,6 +7175,18 @@ export class WorkspaceVault {
 						throw new OpenPlatformValidationError(
 							'PROTECTED_TIMELINE_LANE',
 							`Cannot modify immutable timeline lane '${clip.kind}'`,
+						)
+					}
+					if (
+						beforeFencedDiags &&
+						beforeFencedDiags.size > 0 &&
+						'base' in clip.value &&
+						Array.isArray(clip.value.base) &&
+						overlapsFencedRange(clip.track, clip.value.base)
+					) {
+						throw new OpenPlatformConflictError(
+							'FENCED_TURN_PROTECTED',
+							`Automated AI timeline edit cannot touch clip intersecting cited turns (${clip.track}:${clip.kind}:${clip.key})`,
 						)
 					}
 					upsertStmt.run(
