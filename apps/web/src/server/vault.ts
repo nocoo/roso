@@ -7152,6 +7152,24 @@ export class WorkspaceVault {
 				'take.asr',
 				'take.external',
 			])
+			const extractBase = (c: TimelineClip): SampleSpan | null =>
+				'base' in c.value && Array.isArray(c.value.base) ? c.value.base : null
+			const findOverlappingProtected = (
+				track: AudioTrack,
+				base: SampleSpan,
+				ignoreId?: string,
+			): TimelineClip | null => {
+				for (const [otherId, other] of clipMap) {
+					if (otherId === ignoreId || other.track !== track || !protectedKinds.has(other.kind)) {
+						continue
+					}
+					const otherBase = extractBase(other)
+					if (otherBase && otherBase[0] < base[1] && base[0] < otherBase[1]) {
+						return other
+					}
+				}
+				return null
+			}
 
 			if (input.deletes && input.deletes.length > 0) {
 				const delStmt = this.db.prepare(
@@ -7170,21 +7188,30 @@ export class WorkspaceVault {
 							`Automated AI timeline edit cannot delete protected '${d.kind}' clip (${d.track}:${d.key})`,
 						)
 					}
-					if (beforeFencedDiags && beforeFencedDiags.size > 0) {
-						const existingClip = clipMap.get(`${d.track}:${d.kind}:${d.key}`)
-						if (
-							existingClip &&
-							'base' in existingClip.value &&
-							Array.isArray(existingClip.value.base) &&
-							overlapsFencedRange(d.track, existingClip.value.base)
-						) {
+					const targetId = `${d.track}:${d.kind}:${d.key}`
+					const existingClip = clipMap.get(targetId)
+					const existingBase = existingClip ? extractBase(existingClip) : null
+					if (existingBase && beforeFencedDiags && beforeFencedDiags.size > 0) {
+						if (overlapsFencedRange(d.track, existingBase)) {
 							throw new OpenPlatformConflictError(
 								'FENCED_TURN_PROTECTED',
 								`Protected timeline edit cannot delete clip intersecting cited turns (${d.track}:${d.kind}:${d.key})`,
 							)
 						}
 					}
-					clipMap.delete(`${d.track}:${d.kind}:${d.key}`)
+					if (
+						existingBase &&
+						(d.kind === 'cut.ai' || d.kind === 'timing.align' || input.source === 'ai')
+					) {
+						const hit = findOverlappingProtected(d.track, existingBase, targetId)
+						if (hit) {
+							throw new OpenPlatformConflictError(
+								'PROTECTED_ROW_OVERLAP',
+								`Cannot delete ${d.kind} clip supporting protected ${hit.kind} clip on track '${d.track}'`,
+							)
+						}
+					}
+					clipMap.delete(targetId)
 					delStmt.run(meetingId, d.track, d.kind, d.key)
 				}
 			}
@@ -7194,8 +7221,6 @@ export class WorkspaceVault {
 						meeting_id, track, lane, clip_key, basis, payload_json
 					) VALUES (?, ?, ?, ?, ?, ?)`,
 				)
-				const extractBase = (c: TimelineClip): SampleSpan | null =>
-					'base' in c.value && Array.isArray(c.value.base) ? c.value.base : null
 				const batchUpsertIds = new Set<string>()
 				for (const clip of input.upserts) {
 					if (!ALLOWED_TIMELINE_LANES.has(clip.kind)) {
@@ -7210,6 +7235,35 @@ export class WorkspaceVault {
 							`Cannot modify immutable timeline lane '${clip.kind}'`,
 						)
 					}
+					if (input.source === 'ai' && protectedKinds.has(clip.kind)) {
+						throw new OpenPlatformConflictError(
+							'PROTECTED_ROW_OVERLAP',
+							`Automated AI timeline edit cannot write protected '${clip.kind}' clip (${clip.track}:${clip.key})`,
+						)
+					}
+					const selfId = `${clip.track}:${clip.kind}:${clip.key}`
+					const prevSameKey = clipMap.get(selfId)
+					const prevBase = prevSameKey ? extractBase(prevSameKey) : null
+					if (prevBase && beforeFencedDiags && beforeFencedDiags.size > 0) {
+						if (overlapsFencedRange(clip.track, prevBase)) {
+							throw new OpenPlatformConflictError(
+								'FENCED_TURN_PROTECTED',
+								`Protected timeline edit cannot replace clip intersecting cited turns (${clip.track}:${clip.kind}:${clip.key})`,
+							)
+						}
+					}
+					if (
+						prevBase &&
+						(clip.kind === 'cut.ai' || clip.kind === 'timing.align' || input.source === 'ai')
+					) {
+						const hit = findOverlappingProtected(clip.track, prevBase, selfId)
+						if (hit) {
+							throw new OpenPlatformConflictError(
+								'PROTECTED_ROW_OVERLAP',
+								`Cannot replace ${clip.kind} clip supporting protected ${hit.kind} clip on track '${clip.track}'`,
+							)
+						}
+					}
 					const clipBase = extractBase(clip)
 					if (clipBase && beforeFencedDiags && beforeFencedDiags.size > 0) {
 						if (overlapsFencedRange(clip.track, clipBase)) {
@@ -7220,7 +7274,6 @@ export class WorkspaceVault {
 						}
 					}
 					if (clipBase) {
-						const selfId = `${clip.track}:${clip.kind}:${clip.key}`
 						for (const [otherId, other] of clipMap) {
 							if (otherId === selfId || other.track !== clip.track) continue
 							const otherBase = extractBase(other)

@@ -5038,7 +5038,7 @@ describe('MeetingOrchestrator', () => {
 					assert.ok(tlAfter.clips.some((c) => c.kind === 'take.asr'))
 					assert.equal(tlAfter.blocks[0]!.pieces.join(''), '可以吗？可以。')
 
-					// Incoming AI cut (even replacing existing cut.ai key!) or timing.align overlapping active take.asr MUST throw PROTECTED_ROW_OVERLAP!
+					// Replacing existing cut.ai key whose stored base covers fenced t-1 MUST throw FENCED_TURN_PROTECTED!
 					assert.throws(
 						() =>
 							vault.applyTimelineClipEdits(mtg.id, {
@@ -5057,7 +5057,7 @@ describe('MeetingOrchestrator', () => {
 								source: 'ai',
 							}),
 						(err: unknown) =>
-							err instanceof OpenPlatformConflictError && err.code === 'PROTECTED_ROW_OVERLAP',
+							err instanceof OpenPlatformConflictError && err.code === 'FENCED_TURN_PROTECTED',
 					)
 					assert.throws(
 						() =>
@@ -5167,6 +5167,163 @@ describe('MeetingOrchestrator', () => {
 			} finally {
 				await orchLock.closeAll()
 			}
+
+			// 4. Unfenced cut.ai supporting active take.asr: AI deletion, disjoint-base replacement,
+			//    and direct same-key AI overwrite of take.asr MUST all reject with PROTECTED_ROW_OVERLAP
+			//    while preserving revision and displayed take!
+			const mtgTakeGuard = vault.createMeeting({
+				title: '受保护take支撑轨道隔离测试',
+				mode: 'remote',
+			})
+			const guardPieces = tokenizeLosslessPieces('可以吗？可以。')
+			vault.admitLiveBlock(mtgTakeGuard.id, {
+				block: {
+					track: 'remote',
+					seq: 1,
+					region: 0,
+					first: 0,
+					pcm: [0, 32_000],
+					pieces: guardPieces,
+					est: guardPieces.map((_, i) => [
+						Math.round((i * 32_000) / guardPieces.length),
+						Math.round(((i + 1) * 32_000) / guardPieces.length),
+					]),
+				},
+				autoPlan: {
+					base: [0, guardPieces.length],
+					starts: [
+						{ id: 't-g1', at: 0, voice: '远端-1', confidence: 0.9, flags: [] },
+						{ id: 't-g2', at: 2, voice: '远端-2', confidence: 0.55, flags: ['ambiguous'] },
+					],
+				},
+				projectedTurns: [
+					{
+						id: 't-g1',
+						at: '00:00',
+						track: 'remote',
+						speaker: '远端-1',
+						text: '可以',
+						startMs: 0,
+						endMs: 800,
+						final: true,
+					},
+					{
+						id: 't-g2',
+						at: '00:00',
+						track: 'remote',
+						speaker: '远端-2',
+						text: '吗？可以。',
+						startMs: 800,
+						endMs: 2000,
+						final: true,
+					},
+				],
+			})
+			// Move second start from 2 -> 3 via cut.ai on [0, 5), then attach take.asr to [3, 5)
+			vault.applyTimelineClipEdits(mtgTakeGuard.id, {
+				upserts: [
+					{
+						track: 'remote',
+						kind: 'cut.ai',
+						key: 'ai-0-5',
+						basis: 'ai-shift',
+						value: {
+							base: [0, guardPieces.length],
+							starts: [
+								{ id: 't-g1', at: 0, voice: '远端-1', confidence: 0.9, flags: [] },
+								{ id: 't-g2', at: 3, voice: '远端-2', confidence: 0.9, flags: [] },
+							],
+						},
+					},
+				],
+				source: 'ai',
+			})
+			const takeEdit = vault.applyTimelineClipEdits(mtgTakeGuard.id, {
+				upserts: [
+					{
+						track: 'remote',
+						kind: 'take.asr',
+						key: 'take-3-5',
+						basis: 'take-b',
+						value: {
+							base: [3, guardPieces.length],
+							pcm: [19_200, 32_000],
+							pieces: tokenizeLosslessPieces('没问题。'),
+							times: [
+								[19_200, 23_000],
+								[23_000, 27_000],
+								[27_000, 32_000],
+							],
+						},
+					},
+				],
+				source: 'user',
+			})
+			const expectedGuardRev = takeEdit!.revision
+			assert.equal(vault.getMeeting(mtgTakeGuard.id)!.turns[1]!.text, '没问题。')
+
+			// (a) AI deletion of cut.ai supporting take.asr -> PROTECTED_ROW_OVERLAP
+			assert.throws(
+				() =>
+					vault.applyTimelineClipEdits(mtgTakeGuard.id, {
+						deletes: [{ track: 'remote', kind: 'cut.ai', key: 'ai-0-5' }],
+						source: 'ai',
+					}),
+				(err: unknown) =>
+					err instanceof OpenPlatformConflictError && err.code === 'PROTECTED_ROW_OVERLAP',
+			)
+			// (b) AI replacement of cut.ai with a disjoint base [0, 2) -> PROTECTED_ROW_OVERLAP
+			assert.throws(
+				() =>
+					vault.applyTimelineClipEdits(mtgTakeGuard.id, {
+						upserts: [
+							{
+								track: 'remote',
+								kind: 'cut.ai',
+								key: 'ai-0-5',
+								basis: 'ai-disjoint',
+								value: {
+									base: [0, 2],
+									starts: [{ id: 't-g1', at: 0, voice: '远端-1', confidence: 0.95, flags: [] }],
+								},
+							},
+						],
+						source: 'ai',
+					}),
+				(err: unknown) =>
+					err instanceof OpenPlatformConflictError && err.code === 'PROTECTED_ROW_OVERLAP',
+			)
+			// (c) Direct same-key AI overwrite of take.asr -> PROTECTED_ROW_OVERLAP
+			assert.throws(
+				() =>
+					vault.applyTimelineClipEdits(mtgTakeGuard.id, {
+						upserts: [
+							{
+								track: 'remote',
+								kind: 'take.asr',
+								key: 'take-3-5',
+								basis: 'ai-hijack',
+								value: {
+									base: [3, guardPieces.length],
+									pcm: [19_200, 32_000],
+									pieces: tokenizeLosslessPieces('被篡改。'),
+									times: [
+										[19_200, 23_000],
+										[23_000, 27_000],
+										[27_000, 32_000],
+									],
+								},
+							},
+						],
+						source: 'ai',
+					}),
+				(err: unknown) =>
+					err instanceof OpenPlatformConflictError && err.code === 'PROTECTED_ROW_OVERLAP',
+			)
+			// Revision and displayed take remain untouched
+			const afterGuard = vault.getMeeting(mtgTakeGuard.id)!
+			assert.equal(afterGuard.transcriptRevision, expectedGuardRev)
+			assert.equal(afterGuard.turns[1]!.text, '没问题。')
 		} finally {
 			await orch.closeAll()
 			vault.close()
