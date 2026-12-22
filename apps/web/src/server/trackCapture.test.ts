@@ -591,5 +591,88 @@ describe('TrackCaptureController', () => {
 		}
 		assert.equal(runThreeInterval(true), '远端-1')
 		assert.equal(runThreeInterval(false), '远端-1')
+
+		// Four-interval case (R6 #1): A,B,C=V and D=W; A+D, B+D (unrelated overlaps) -> C solo -> A+B (real conflict)
+		// Unrelated A+D / B+D overlaps must NOT prematurely consume A/B's revocation before A+B conflicts
+		const runFourInterval = (combined: boolean) => {
+			let s = 0
+			const c = new TrackCaptureController({
+				track: 'remote',
+				diarizationEnabled: true,
+				nextBlockSeq: () => ++s,
+			})
+			c.advanceDiarObserverEpoch()
+			c.pushPcm(makeTonePcm(4_000))
+			c.setHypothesis('四段同行冲突测试')
+			c.pushDiarBatch({
+				seq: 1,
+				lo: 0,
+				hi: 1600,
+				activity: [[0, 1600, 'e0:s2']],
+				assignments: [
+					['e0:s0', '远端-1'],
+					['e0:s1', '远端-1'],
+					['e0:s2', '远端-1'],
+					['e0:s3', '远端-2'],
+				],
+			})
+			if (combined) {
+				c.pushDiarBatch({
+					seq: 2,
+					lo: 1600,
+					hi: 8000,
+					activity: [
+						[1600, 3200, 'e0:s0'],
+						[1600, 3200, 'e0:s3'],
+						[3200, 4800, 'e0:s1'],
+						[3200, 4800, 'e0:s3'],
+						[4800, 6400, 'e0:s2'],
+						[6400, 8000, 'e0:s0'],
+						[6400, 8000, 'e0:s1'],
+					],
+					assignments: [
+						['e0:s0', null],
+						['e0:s1', null],
+						['e0:s2', '远端-1'],
+						['e0:s3', '远端-2'],
+					],
+				})
+			} else {
+				c.pushDiarBatch({
+					seq: 2,
+					lo: 1600,
+					hi: 6400,
+					activity: [
+						[1600, 3200, 'e0:s0'],
+						[1600, 3200, 'e0:s3'],
+						[3200, 4800, 'e0:s1'],
+						[3200, 4800, 'e0:s3'],
+						[4800, 6400, 'e0:s2'],
+					],
+					assignments: [
+						['e0:s0', '远端-1'],
+						['e0:s1', '远端-1'],
+						['e0:s2', '远端-1'],
+						['e0:s3', '远端-2'],
+					],
+				})
+				c.pushDiarBatch({
+					seq: 3,
+					lo: 6400,
+					hi: 8000,
+					activity: [
+						[6400, 8000, 'e0:s0'],
+						[6400, 8000, 'e0:s1'],
+					],
+					assignments: [
+						['e0:s0', null],
+						['e0:s1', null],
+					],
+				})
+			}
+			return c.getResidualCaption()?.speakerHint ?? null
+		}
+		assert.equal(runFourInterval(true), null)
+		assert.equal(runFourInterval(false), null)
 	})
 })

@@ -489,11 +489,15 @@ export class TrackCaptureController {
 		}
 
 		const ns = (run: string) => `o${this.diarObserverEpoch}:${run}`
+		const priorVoiceByRun = new Map<string, string | null>()
 		const revokedVoiceByRun = new Map<string, string>()
 		for (const [run, voice] of batch.assignments) {
 			if (!run) continue
 			const namespaced = ns(run)
 			const prevVoice = this.diarAssignments.get(namespaced) ?? null
+			if (!priorVoiceByRun.has(namespaced)) {
+				priorVoiceByRun.set(namespaced, prevVoice)
+			}
 			const scopedVoice = this.scopeVoiceToEpoch(voice)
 			this.diarAssignments.set(namespaced, scopedVoice)
 			if (scopedVoice === null && prevVoice !== null) {
@@ -532,15 +536,29 @@ export class TrackCaptureController {
 			if (nextPos <= curPos || activeRuns.size === 0) continue
 
 			if (activeRuns.size >= 2) {
+				// Consume a pending revocation ONLY when >=2 active peers actually conflict on the same prior voice
+				const peersByPriorVoice = new Map<string, string[]>()
 				for (const activeRun of activeRuns) {
-					const revokedVoice = pendingRevoked.get(activeRun)
-					if (!revokedVoice) continue
-					pendingRevoked.delete(activeRun)
-					if (
-						this.latestCleanSpeakerHint?.run === activeRun ||
-						this.latestCleanSpeakerHint?.voice === revokedVoice
-					) {
-						this.latestCleanSpeakerHint = null
+					const pv = priorVoiceByRun.has(activeRun)
+						? (priorVoiceByRun.get(activeRun) ?? null)
+						: (this.diarAssignments.get(activeRun) ?? null)
+					if (!pv) continue
+					const list = peersByPriorVoice.get(pv)
+					if (list) list.push(activeRun)
+					else peersByPriorVoice.set(pv, [activeRun])
+				}
+				for (const [conflictVoice, peers] of peersByPriorVoice) {
+					if (peers.length < 2) continue
+					for (const activeRun of peers) {
+						const revokedVoice = pendingRevoked.get(activeRun)
+						if (!revokedVoice || revokedVoice !== conflictVoice) continue
+						pendingRevoked.delete(activeRun)
+						if (
+							this.latestCleanSpeakerHint?.run === activeRun ||
+							this.latestCleanSpeakerHint?.voice === revokedVoice
+						) {
+							this.latestCleanSpeakerHint = null
+						}
 					}
 				}
 			} else {
