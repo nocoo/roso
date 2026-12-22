@@ -194,7 +194,7 @@ export function normalizeDocumentMeta(snapshot, entries = [], options = {}) {
 	const sceneKey = String(rawMeta.scene ?? 'general').trim() || 'general'
 	const sceneLabel = SCENE_LABELS[sceneKey] ?? sceneKey
 	const sectionTitles = SCENE_SECTION_TITLES[sceneKey] ?? DEFAULT_SECTION_TITLES
-	const brand = options.brand ?? { name: 'Rosō', version: '0.4.0', logoDataUri: '' }
+	const brand = options.brand ?? { name: 'Rosō', version: '0.4.1', logoDataUri: '' }
 	const translationLang = options.translationLang ?? 'none'
 	const translationLabel =
 		translationLang !== 'none' ? (TRANSLATION_LANGUAGES[translationLang]?.label ?? '') : ''
@@ -449,7 +449,7 @@ export function formatDocumentHtml({
 	const footerLogoHtml = meta.brand?.logoDataUri
 		? `<img class="footer-logo" src="${meta.brand.logoDataUri}" alt="" width="13" height="13" />`
 		: ''
-	const brandText = `${meta.brand?.name || 'Rosō'} v${meta.brand?.version || '0.4.0'}`
+	const brandText = `${meta.brand?.name || 'Rosō'} v${meta.brand?.version || '0.4.1'}`
 
 	const speakerMetaChips =
 		meta.speakers.length > 0

@@ -2,6 +2,13 @@
 
 All notable changes to Rosō are documented in this file.
 
+## [0.4.1] - 2026-12-22
+
+### Fixed
+
+- Hoist `budgetExpired` across the `runFirstCloseTimelineRepair` window loop so early timer expiry or remaining-budget cutoffs always discard staged repair upserts (`de7616e`).
+- Wait for initial 2,000-row virtual viewport settlement before measuring mid-list scroll drift in `nle-timeline.spec.ts` (`7ee2e74`).
+
 ## [0.4.0] - 2026-12-22
 
 ### Added
