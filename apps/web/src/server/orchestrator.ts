@@ -1373,7 +1373,7 @@ interface ActiveSession {
 		{ speechTicks: number; backchannelTicks: number; thirdPartyTicks: number }
 	>
 	diarReconnectAttempts: number
-	speakerOverrides: Map<string, string>
+	speakerOverrides: Record<AudioTrack, Map<string, string>>
 	lastRawSpeakerByTrack: Partial<Record<AudioTrack, string>>
 	lastRemoteInterim: { text: string; updatedAtMs: number } | null
 	lastTranscriptActivityAtMs: number
@@ -2230,14 +2230,15 @@ export class MeetingOrchestrator {
 
 	private resolveEffectiveSpeaker(
 		session: ActiveSession | undefined,
+		track: AudioTrack,
 		rawSpeaker: string,
 		entities: readonly WorkspaceEntity[],
 	): string {
 		const cleanRaw = rawSpeaker.trim()
 		const cleanBase = cleanRaw.replace(/\s*\([^)]*\)\s*$/, '').trim()
 		if (session) {
-			const direct =
-				session.speakerOverrides.get(cleanRaw) ?? session.speakerOverrides.get(cleanBase)
+			const trackOverrides = session.speakerOverrides[track]
+			const direct = trackOverrides.get(cleanRaw) ?? trackOverrides.get(cleanBase)
 			if (direct) {
 				return resolveTargetSpeakerDisplay(direct, entities)
 			}
@@ -2312,38 +2313,53 @@ export class MeetingOrchestrator {
 		const explicitBase = explicitDisplay.replace(/\s*\([^)]*\)\s*$/, '').trim()
 		const overrideKeysToUpdate = new Set<string>()
 		if (session) {
+			const trackOverrides = session.speakerOverrides[input.track]
 			if (explicitDisplay) {
-				for (const [k, mapped] of session.speakerOverrides.entries()) {
-					const mappedResolved = resolveTargetSpeakerDisplay(mapped, detail.workspace.entities)
-					if (
-						mapped === explicitDisplay ||
-						mapped === explicitBase ||
-						mappedResolved === explicitDisplay ||
-						mappedResolved === explicitBase
-					) {
-						overrideKeysToUpdate.add(k)
-					}
-				}
+				// Prefer the active raw voice on THIS track when its rendered display matches explicitDisplay
 				const lastRaw = session.lastRawSpeakerByTrack[input.track]?.trim() || ''
-				if (lastRaw) {
-					const lastResolved = this.resolveEffectiveSpeaker(
-						session,
-						lastRaw,
-						detail.workspace.entities,
-					)
-					const lastBase = lastRaw.replace(/\s*\([^)]*\)\s*$/, '').trim()
-					if (
-						lastRaw === explicitDisplay ||
+				const lastBase = lastRaw.replace(/\s*\([^)]*\)\s*$/, '').trim()
+				const lastResolved = lastRaw
+					? this.resolveEffectiveSpeaker(session, input.track, lastRaw, detail.workspace.entities)
+					: ''
+				const lastMatches =
+					Boolean(lastRaw) &&
+					(lastRaw === explicitDisplay ||
 						lastBase === explicitBase ||
 						lastResolved === explicitDisplay ||
-						lastResolved === explicitBase
-					) {
+						lastResolved === explicitBase)
+
+				if (explicitBase && trackOverrides.has(explicitBase)) {
+					overrideKeysToUpdate.add(explicitBase)
+				} else if (lastMatches && effectiveScope !== 'all_matching') {
+					overrideKeysToUpdate.add(lastRaw)
+					if (lastBase) overrideKeysToUpdate.add(lastBase)
+				} else {
+					const matchedTrackKeys: string[] = []
+					for (const [k, mapped] of trackOverrides.entries()) {
+						const mappedResolved = resolveTargetSpeakerDisplay(mapped, detail.workspace.entities)
+						if (
+							mapped === explicitDisplay ||
+							mapped === explicitBase ||
+							mappedResolved === explicitDisplay ||
+							mappedResolved === explicitBase
+						) {
+							matchedTrackKeys.push(k)
+						}
+					}
+					if (matchedTrackKeys.length > 0) {
+						if (effectiveScope === 'all_matching') {
+							for (const k of matchedTrackKeys) overrideKeysToUpdate.add(k)
+						} else {
+							overrideKeysToUpdate.add(matchedTrackKeys[matchedTrackKeys.length - 1]!)
+						}
+					}
+					if (lastMatches) {
 						overrideKeysToUpdate.add(lastRaw)
 						if (lastBase) overrideKeysToUpdate.add(lastBase)
 					}
-				}
-				if (overrideKeysToUpdate.size === 0 && explicitBase) {
-					overrideKeysToUpdate.add(explicitBase)
+					if (overrideKeysToUpdate.size === 0 && explicitBase) {
+						overrideKeysToUpdate.add(explicitBase)
+					}
 				}
 			} else {
 				const activeRaw =
@@ -2423,8 +2439,9 @@ export class MeetingOrchestrator {
 		}
 
 		if (session && touchedTail) {
+			const trackOverrides = session.speakerOverrides[input.track]
 			for (const key of overrideKeysToUpdate) {
-				session.speakerOverrides.set(key, targetDisplay)
+				trackOverrides.set(key, targetDisplay)
 			}
 		}
 
@@ -2789,7 +2806,7 @@ export class MeetingOrchestrator {
 				remote: { speechTicks: 0, backchannelTicks: 0, thirdPartyTicks: 0 },
 			},
 			diarReconnectAttempts: 0,
-			speakerOverrides: new Map(),
+			speakerOverrides: { mic: new Map(), remote: new Map() },
 			lastRawSpeakerByTrack: {},
 			lastRemoteInterim: null,
 			lastTranscriptActivityAtMs: Date.now(),
@@ -3686,7 +3703,7 @@ export class MeetingOrchestrator {
 		const baseSpeaker =
 			caption.speakerHint || fallback?.speaker?.trim() || (track === 'mic' ? '我' : '远端')
 		session.lastRawSpeakerByTrack[track] = baseSpeaker
-		const speaker = this.resolveEffectiveSpeaker(session, baseSpeaker, entities)
+		const speaker = this.resolveEffectiveSpeaker(session, track, baseSpeaker, entities)
 		return {
 			id: `interim-${track}`,
 			at: formatMsClock(startMs),
@@ -3831,7 +3848,7 @@ export class MeetingOrchestrator {
 						st.voice?.trim() ||
 						options?.syntheticFallbackSpeaker?.trim() ||
 						(track === 'mic' ? '我' : '远端')
-					const resolved = this.resolveEffectiveSpeaker(session, rawSpeaker, currentEntities)
+					const resolved = this.resolveEffectiveSpeaker(session, track, rawSpeaker, currentEntities)
 					const defaultRendered = st.voice?.trim() || (track === 'mic' ? '我' : '远端')
 					return resolved !== defaultRendered ? { ...st, speakerOverride: resolved } : st
 				}),
@@ -5975,8 +5992,8 @@ export class MeetingOrchestrator {
 						activeSess.lastRawSpeakerByTrack[matchedTrack] ||
 						(lastMatchedTurn as TranscriptTurn).speaker.replace(/\s*\([^)]*\)\s*$/, '').trim()
 					if (rawKey) {
-						activeSess.speakerOverrides.set(rawKey, targetDisplay)
-						activeSess.speakerOverrides.set(
+						activeSess.speakerOverrides[matchedTrack].set(rawKey, targetDisplay)
+						activeSess.speakerOverrides[matchedTrack].set(
 							rawKey.replace(/\s*\([^)]*\)\s*$/, '').trim(),
 							targetDisplay,
 						)

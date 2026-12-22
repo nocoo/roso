@@ -412,9 +412,10 @@ describe('TrackCaptureController', () => {
 		assert.equal(cap.getCurrentSpeakerHint(), null)
 		assert.equal(cap.getResidualCaption()?.speakerHint, null)
 
-		// Combined batch vs split batch packetization: earlier solo activity by C cannot reinstate
-		// a voice V that was revoked on peers A & B later in the same batch (R3 #1)
-		const runPeerRevoke = (combined: boolean) => {
+		// Combined vs split packetization in BOTH temporal orders (R3 #1 & R4 #1):
+		// Order A: C solo [16k..24k) THEN A+B revoke [24k..32k) -> null
+		// Order B: A+B revoke [16k..24k) THEN C solo [24k..32k) -> '远端-1'
+		const runPeerRevoke = (order: 'c_then_ab' | 'ab_then_c', combined: boolean) => {
 			let s = 0
 			const c = new TrackCaptureController({
 				track: 'remote',
@@ -436,47 +437,90 @@ describe('TrackCaptureController', () => {
 				],
 			})
 			assert.equal(c.getCurrentSpeakerHint(), '远端-1')
-			if (combined) {
-				c.pushDiarBatch({
-					seq: 2,
-					lo: 16_000,
-					hi: 32_000,
-					activity: [
-						[16_000, 24_000, 'e0:s2'],
-						[24_000, 32_000, 'e0:s0'],
-						[24_000, 32_000, 'e0:s1'],
-					],
-					assignments: [
-						['e0:s0', null],
-						['e0:s1', null],
-						['e0:s2', '远端-1'],
-					],
-				})
+			if (order === 'c_then_ab') {
+				if (combined) {
+					c.pushDiarBatch({
+						seq: 2,
+						lo: 16_000,
+						hi: 32_000,
+						activity: [
+							[16_000, 24_000, 'e0:s2'],
+							[24_000, 32_000, 'e0:s0'],
+							[24_000, 32_000, 'e0:s1'],
+						],
+						assignments: [
+							['e0:s0', null],
+							['e0:s1', null],
+							['e0:s2', '远端-1'],
+						],
+					})
+				} else {
+					c.pushDiarBatch({
+						seq: 2,
+						lo: 16_000,
+						hi: 24_000,
+						activity: [[16_000, 24_000, 'e0:s2']],
+						assignments: [['e0:s2', '远端-1']],
+					})
+					c.pushDiarBatch({
+						seq: 3,
+						lo: 24_000,
+						hi: 32_000,
+						activity: [
+							[24_000, 32_000, 'e0:s0'],
+							[24_000, 32_000, 'e0:s1'],
+						],
+						assignments: [
+							['e0:s0', null],
+							['e0:s1', null],
+						],
+					})
+				}
 			} else {
-				c.pushDiarBatch({
-					seq: 2,
-					lo: 16_000,
-					hi: 24_000,
-					activity: [[16_000, 24_000, 'e0:s2']],
-					assignments: [['e0:s2', '远端-1']],
-				})
-				c.pushDiarBatch({
-					seq: 3,
-					lo: 24_000,
-					hi: 32_000,
-					activity: [
-						[24_000, 32_000, 'e0:s0'],
-						[24_000, 32_000, 'e0:s1'],
-					],
-					assignments: [
-						['e0:s0', null],
-						['e0:s1', null],
-					],
-				})
+				if (combined) {
+					c.pushDiarBatch({
+						seq: 2,
+						lo: 16_000,
+						hi: 32_000,
+						activity: [
+							[16_000, 24_000, 'e0:s0'],
+							[16_000, 24_000, 'e0:s1'],
+							[24_000, 32_000, 'e0:s2'],
+						],
+						assignments: [
+							['e0:s0', null],
+							['e0:s1', null],
+							['e0:s2', '远端-1'],
+						],
+					})
+				} else {
+					c.pushDiarBatch({
+						seq: 2,
+						lo: 16_000,
+						hi: 24_000,
+						activity: [
+							[16_000, 24_000, 'e0:s0'],
+							[16_000, 24_000, 'e0:s1'],
+						],
+						assignments: [
+							['e0:s0', null],
+							['e0:s1', null],
+						],
+					})
+					c.pushDiarBatch({
+						seq: 3,
+						lo: 24_000,
+						hi: 32_000,
+						activity: [[24_000, 32_000, 'e0:s2']],
+						assignments: [['e0:s2', '远端-1']],
+					})
+				}
 			}
 			return c.getResidualCaption()?.speakerHint ?? null
 		}
-		assert.equal(runPeerRevoke(true), null)
-		assert.equal(runPeerRevoke(false), null)
+		assert.equal(runPeerRevoke('c_then_ab', true), null)
+		assert.equal(runPeerRevoke('c_then_ab', false), null)
+		assert.equal(runPeerRevoke('ab_then_c', true), '远端-1')
+		assert.equal(runPeerRevoke('ab_then_c', false), '远端-1')
 	})
 })

@@ -489,7 +489,7 @@ export class TrackCaptureController {
 		}
 
 		const ns = (run: string) => `o${this.diarObserverEpoch}:${run}`
-		const revokedVoices = new Set<string>()
+		const revokedVoiceByRun = new Map<string, string>()
 		for (const [run, voice] of batch.assignments) {
 			if (!run) continue
 			const namespaced = ns(run)
@@ -497,29 +497,69 @@ export class TrackCaptureController {
 			const scopedVoice = this.scopeVoiceToEpoch(voice)
 			this.diarAssignments.set(namespaced, scopedVoice)
 			if (scopedVoice === null && prevVoice !== null) {
-				revokedVoices.add(prevVoice)
+				revokedVoiceByRun.set(namespaced, prevVoice)
 			}
 			if (this.latestCleanSpeakerHint?.run === namespaced) {
 				this.latestCleanSpeakerHint = scopedVoice ? { run: namespaced, voice: scopedVoice } : null
 			}
 		}
 
-		for (const [aLo, aHi, run] of batch.activity) {
-			const s0 = Math.round(aLo)
-			const s1 = Math.round(aHi)
-			const namespaced = ns(run)
-			this.diarActivity.push([s0, s1, namespaced])
-			const assigned = this.diarAssignments.get(namespaced) ?? null
-			if (assigned) {
-				this.latestCleanSpeakerHint = { run: namespaced, voice: assigned }
-			} else if (this.latestCleanSpeakerHint?.run === namespaced) {
-				this.latestCleanSpeakerHint = null
+		// Replay activity in chronological order, applying revocations at their exact conflict interval
+		// so both [C solo -> A+B revoke] and [A+B revoke -> C solo] are packet-size invariant.
+		const orderedActivity = [...batch.activity].sort(
+			(a, b) => a[0] - b[0] || a[1] - b[1] || a[2].localeCompare(b[2]),
+		)
+		const seenRevokedRuns = new Set<string>()
+		let actIdx = 0
+		while (actIdx < orderedActivity.length) {
+			const curStart = Math.round(orderedActivity[actIdx]![0])
+			const simultaneousGroup: Array<{ s0: number; s1: number; namespaced: string }> = []
+			while (
+				actIdx < orderedActivity.length &&
+				Math.round(orderedActivity[actIdx]![0]) === curStart
+			) {
+				const [aLo, aHi, run] = orderedActivity[actIdx]!
+				const s0 = Math.round(aLo)
+				const s1 = Math.round(aHi)
+				const namespaced = ns(run)
+				this.diarActivity.push([s0, s1, namespaced])
+				simultaneousGroup.push({ s0, s1, namespaced })
+				actIdx += 1
+			}
+			let groupRevoked = false
+			for (const item of simultaneousGroup) {
+				const revokedVoice = revokedVoiceByRun.get(item.namespaced)
+				if (revokedVoice) {
+					seenRevokedRuns.add(item.namespaced)
+					groupRevoked = true
+					if (
+						this.latestCleanSpeakerHint?.run === item.namespaced ||
+						this.latestCleanSpeakerHint?.voice === revokedVoice
+					) {
+						this.latestCleanSpeakerHint = null
+					}
+				}
+			}
+			if (!groupRevoked && simultaneousGroup.length === 1) {
+				const only = simultaneousGroup[0]!
+				const assigned = this.diarAssignments.get(only.namespaced) ?? null
+				if (assigned) {
+					this.latestCleanSpeakerHint = { run: only.namespaced, voice: assigned }
+				} else if (this.latestCleanSpeakerHint?.run === only.namespaced) {
+					this.latestCleanSpeakerHint = null
+				}
 			}
 		}
-		// Apply peer-voice revocation AFTER replaying activity so earlier solo speech in the same batch
-		// cannot reinstate a voice that was revoked later in the batch (packet-size invariant).
-		if (this.latestCleanSpeakerHint && revokedVoices.has(this.latestCleanSpeakerHint.voice)) {
-			this.latestCleanSpeakerHint = null
+
+		// Any revoked run with no activity interval in this batch (e.g. assignment-only lo==hi) clears matching hint
+		for (const [revokedRun, revokedVoice] of revokedVoiceByRun) {
+			if (seenRevokedRuns.has(revokedRun)) continue
+			if (
+				this.latestCleanSpeakerHint?.run === revokedRun ||
+				this.latestCleanSpeakerHint?.voice === revokedVoice
+			) {
+				this.latestCleanSpeakerHint = null
+			}
 		}
 		if (this.diarActivity.length > MAX_RETAINED_ACTIVITY) {
 			this.diarActivity.splice(0, this.diarActivity.length - MAX_RETAINED_ACTIVITY)

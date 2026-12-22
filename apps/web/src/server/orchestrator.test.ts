@@ -1901,8 +1901,14 @@ describe('MeetingOrchestrator', () => {
 				'远端',
 			)
 
-			// Consecutive live rename (远端-3 -> Alice -> Bob) resolves underlying voice key cleanly
-			// without leaving stale 远端-3 -> Alice active, while keeping unrelated '远端' untouched (R3 #2)
+			// Consecutive live rename (远端-3 -> Alice -> Bob) resolves underlying voice key on THIS track ONLY,
+			// never mutating an identically named speaker ('Alice') on the other track ('mic') (R3 #2 & R4 #2)
+			orch.overrideLiveSpeaker(mtg.id, {
+				track: 'mic',
+				currentSpeaker: '我',
+				targetSpeaker: 'Alice',
+				scope: 'future_only',
+			})
 			orch.overrideLiveSpeaker(mtg.id, {
 				track: 'remote',
 				currentSpeaker: '远端-3',
@@ -1932,10 +1938,22 @@ describe('MeetingOrchestrator', () => {
 				startMs: 7100,
 				endMs: 8900,
 			})
+			sttEmit?.({
+				type: 'final',
+				track: 'mic',
+				speakerLabel: '我',
+				text: 'Other track Alice must remain untouched.',
+				startMs: 9000,
+				endMs: 10500,
+			})
 			const renamedTurn = vault
 				.getMeeting(mtg.id)
 				?.turns.find((t) => t.text.includes('Consecutive rename verification'))
+			const micTurn = vault
+				.getMeeting(mtg.id)
+				?.turns.find((t) => t.text.includes('Other track Alice must remain untouched'))
 			assert.equal(renamedTurn?.speaker, 'Bob')
+			assert.equal(micTurn?.speaker, 'Alice')
 		} finally {
 			await orch?.closeAll()
 			vault?.close()
