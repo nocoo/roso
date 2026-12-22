@@ -302,9 +302,21 @@ test.describe('NLE Timeline: live tail stability, zero diagnostic leakage, and l
 		await page.route('**/api/**', (route) => route.abort())
 		await page.goto('/?offline=1&stress=2000')
 		await expect(page.getByTestId('standalone-offline-badge')).toBeVisible()
+		await expect(page.getByText('2000 条')).toBeVisible()
+		await expect(page.locator('article.roso-turn').first()).toBeVisible()
 
 		const scroller = page.getByTestId('virtual-transcript-live')
 		await expect(scroller).toBeVisible()
+		// Wait until initial auto-scroll-to-bottom has settled on the 2,000-turn virtual viewport
+		await expect
+			.poll(
+				async () =>
+					scroller.evaluate((el) => el.scrollHeight > el.clientHeight * 4 && el.scrollTop > 0),
+				{
+					timeout: 10_000,
+				},
+			)
+			.toBe(true)
 
 		// Scroll up to mid-transcript and measure drift across 1.2s of live stress ticks
 		const targetScrollTop = await scroller.evaluate((el) => {
