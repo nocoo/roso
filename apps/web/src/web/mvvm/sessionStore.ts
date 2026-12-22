@@ -1016,12 +1016,12 @@ export class MeetingSessionStore {
 						event: parsed,
 						dedupKey,
 					})
-					if (parsed.type === 'transcript_committed') {
-						this.lastQueuedFinalSeqByTrack[parsed.turn.track] = Math.max(
-							this.lastQueuedFinalSeqByTrack[parsed.turn.track],
+					if (parsed.type === 'transcript_committed' && parsed.tail !== undefined) {
+						this.lastQueuedFinalSeqByTrack[parsed.tail.track] = Math.max(
+							this.lastQueuedFinalSeqByTrack[parsed.tail.track],
 							existingSeq,
 						)
-						delete this.pendingInterims[parsed.turn.track]
+						delete this.pendingInterims[parsed.tail.track]
 					}
 					this.scheduleAdmissionFlush()
 					return
@@ -1033,14 +1033,22 @@ export class MeetingSessionStore {
 			this.pendingStructuralKeyToSeq.set(dedupKey, seq)
 		}
 
-		if (parsed.type === 'transcript_committed') {
-			this.lastQueuedFinalSeqByTrack[parsed.turn.track] = Math.max(
-				this.lastQueuedFinalSeqByTrack[parsed.turn.track],
+		if (parsed.type === 'transcript_committed' && parsed.tail !== undefined) {
+			this.lastQueuedFinalSeqByTrack[parsed.tail.track] = Math.max(
+				this.lastQueuedFinalSeqByTrack[parsed.tail.track],
 				seq,
 			)
-			delete this.pendingInterims[parsed.turn.track]
+			delete this.pendingInterims[parsed.tail.track]
 		} else if (parsed.type === 'meeting_status' || parsed.type === 'meeting_deleted') {
 			this.pendingInterims = {}
+		} else if (parsed.type === 'transcript_updated' && parsed.tails) {
+			for (const tail of parsed.tails) {
+				this.lastQueuedFinalSeqByTrack[tail.track] = Math.max(
+					this.lastQueuedFinalSeqByTrack[tail.track],
+					seq,
+				)
+				delete this.pendingInterims[tail.track]
+			}
 		}
 		if (parsed.type === 'transcript_updated' || parsed.type === 'meeting_deleted') {
 			this.lastTurnBarrierSeqByMeeting.set(parsed.meetingId, seq)
@@ -1169,18 +1177,30 @@ export class MeetingSessionStore {
 
 		// Batch consecutive transcript_committed events on the active meeting in O(1) per turn via cached ID index
 		let pendingBatchMeetingId: string | null = null
-		let pendingBatchTurns: TranscriptTurn[] = []
+		let pendingBatchEvents: Array<Extract<LiveWsEvent, { type: 'transcript_committed' }>> = []
 		const flushTurnBatch = () => {
-			if (!pendingBatchMeetingId || pendingBatchTurns.length === 0) return
+			if (!pendingBatchMeetingId || pendingBatchEvents.length === 0) return
 			if (next.activeDetail?.id === pendingBatchMeetingId) {
 				const baseTurns = next.activeDetail.turns
 				const indexById = this.getOrBuildTurnIndexMap(baseTurns)
 				const workingTurns = baseTurns.slice()
-				const nextInterim = { ...next.interimByTrack }
+				let nextInterim = next.interimByTrack
+				let interimCloned = false
 				const addedIds: string[] = []
 				let lastSnippet = next.activeDetail.snippet
-				for (const turn of pendingBatchTurns) {
-					delete nextInterim[turn.track]
+				for (const ev of pendingBatchEvents) {
+					const turn = ev.turn
+					if (ev.tail !== undefined) {
+						if (!interimCloned) {
+							nextInterim = { ...nextInterim }
+							interimCloned = true
+						}
+						if (ev.tail.turn) {
+							nextInterim[ev.tail.track] = ev.tail.turn
+						} else {
+							delete nextInterim[ev.tail.track]
+						}
+					}
 					const existingIdx = indexById.get(turn.id) ?? -1
 					if (existingIdx >= 0) {
 						workingTurns[existingIdx] = turn
@@ -1214,7 +1234,7 @@ export class MeetingSessionStore {
 				}
 			}
 			pendingBatchMeetingId = null
-			pendingBatchTurns = []
+			pendingBatchEvents = []
 		}
 
 		let shouldRefreshActions = false
@@ -1225,12 +1245,12 @@ export class MeetingSessionStore {
 			if (ev.type === 'transcript_committed' && ev.turn.final) {
 				if (pendingBatchMeetingId === null || pendingBatchMeetingId === ev.meetingId) {
 					pendingBatchMeetingId = ev.meetingId
-					pendingBatchTurns.push(ev.turn)
+					pendingBatchEvents.push(ev)
 					continue
 				}
 				flushTurnBatch()
 				pendingBatchMeetingId = ev.meetingId
-				pendingBatchTurns.push(ev.turn)
+				pendingBatchEvents.push(ev)
 				continue
 			}
 

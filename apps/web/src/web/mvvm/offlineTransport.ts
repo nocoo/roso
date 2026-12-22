@@ -924,7 +924,12 @@ export class OfflineStandaloneTransport implements MeetingTransportPort {
 				endMs: startMs + 1700,
 				final: true,
 			}
-			this.emitLiveEvent({ type: 'transcript_committed', meetingId: liveMeetingId, turn })
+			this.emitLiveEvent({
+				type: 'transcript_committed',
+				meetingId: liveMeetingId,
+				turn,
+				tail: { track: turn.track, turn: null },
+			})
 		}, this.pulseIntervalMs)
 	}
 

@@ -4,6 +4,7 @@ import type {
 	AudioIntelHealth,
 	AudioTrack,
 	CloudSyncStatus,
+	LiveTranscriptTail,
 	LiveWsEvent,
 	MeetingAttendance,
 	MeetingAttendee,
@@ -307,6 +308,7 @@ export function applyTranscriptTurn(
 	state: MeetingSessionState,
 	meetingId: string,
 	turn: TranscriptTurn,
+	tail?: LiveTranscriptTail,
 ): MeetingSessionState {
 	if (state.activeDetail?.id !== meetingId) return state
 
@@ -338,8 +340,15 @@ export function applyTranscriptTurn(
 		}
 	}
 
-	const nextInterim = { ...state.interimByTrack }
-	delete nextInterim[turn.track]
+	let nextInterim = state.interimByTrack
+	if (tail !== undefined) {
+		nextInterim = { ...state.interimByTrack }
+		if (tail.turn) {
+			nextInterim[tail.track] = tail.turn
+		} else {
+			delete nextInterim[tail.track]
+		}
+	}
 
 	const turns = state.activeDetail.turns
 	let existingIdx = -1
@@ -390,9 +399,11 @@ export function reduceLiveWsEvent(
 				audioLevels: { mic: event.mic, remote: event.remote },
 			}
 		}
-		case 'transcript_interim':
-		case 'transcript_committed': {
+		case 'transcript_interim': {
 			return applyTranscriptTurn(state, event.meetingId, event.turn)
+		}
+		case 'transcript_committed': {
+			return applyTranscriptTurn(state, event.meetingId, event.turn, event.tail)
 		}
 		case 'transcript_updated': {
 			const nextGlossary = event.glossaryAdds?.length
@@ -401,9 +412,21 @@ export function reduceLiveWsEvent(
 			if (state.activeDetail?.id !== event.meetingId) {
 				return { ...state, glossary: nextGlossary }
 			}
+			let nextInterim = state.interimByTrack
+			if (event.tails && event.tails.length > 0) {
+				nextInterim = { ...state.interimByTrack }
+				for (const tail of event.tails) {
+					if (tail.turn) {
+						nextInterim[tail.track] = tail.turn
+					} else {
+						delete nextInterim[tail.track]
+					}
+				}
+			}
 			return {
 				...state,
 				glossary: nextGlossary,
+				interimByTrack: nextInterim,
 				activeDetail: {
 					...state.activeDetail,
 					turns: event.turns,

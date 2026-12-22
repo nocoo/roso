@@ -943,6 +943,11 @@ export interface VaultSearchHit {
 	}
 }
 
+export interface LiveTranscriptTail {
+	track: AudioTrack
+	turn: TranscriptTurn | null
+}
+
 export type LiveWsEvent =
 	| {
 			type: 'audio_level'
@@ -959,11 +964,14 @@ export type LiveWsEvent =
 			type: 'transcript_committed'
 			meetingId: string
 			turn: TranscriptTurn
+			/** Explicit residual caption update; omitted on metadata/enrichment writebacks so live speech is never erased. */
+			tail?: LiveTranscriptTail
 	  }
 	| {
 			type: 'transcript_updated'
 			meetingId: string
 			turns: TranscriptTurn[]
+			tails?: LiveTranscriptTail[]
 			glossaryAdds?: string[]
 	  }
 	| {

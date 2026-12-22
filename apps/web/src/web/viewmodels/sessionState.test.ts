@@ -213,6 +213,7 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(state.interimByTrack.mic?.confirmedText, '草稿变长')
 		assert.equal(state.interimByTrack.mic?.hypothesisText, '了')
 
+		// Metadata/enrichment commit without explicit tail must NOT erase active live speech caption
 		state = reduceLiveWsEvent(state, {
 			type: 'transcript_committed',
 			meetingId: 'mtg-1',
@@ -227,11 +228,11 @@ describe('sessionState ViewModel reducer', () => {
 				final: true,
 			},
 		})
-		assert.equal(state.interimByTrack.mic, undefined)
+		assert.equal(state.interimByTrack.mic?.text, '草稿变长了')
 		assert.deepEqual(state.recentCommittedTurnIds, ['t-001'])
 		assert.equal(state.activeDetail?.turns.length, 1)
 
-		// Update existing turn (e.g. translation arrived)
+		// Live publication commit with explicit residual tail updates caption atomically
 		state = reduceLiveWsEvent(state, {
 			type: 'transcript_committed',
 			meetingId: 'mtg-1',
@@ -246,16 +247,32 @@ describe('sessionState ViewModel reducer', () => {
 				endMs: 900,
 				final: true,
 			},
+			tail: {
+				track: 'mic',
+				turn: {
+					id: 'interim-mic',
+					at: '00:02',
+					track: 'mic',
+					speaker: '我',
+					text: '下一句残余',
+					startMs: 900,
+					endMs: 1200,
+					final: false,
+				},
+			},
 		})
 		assert.equal(state.activeDetail?.turns[0]?.translation, 'Formal sentence')
+		assert.equal(state.interimByTrack.mic?.text, '下一句残余')
 
-		// Bulk transcript update + glossary addition
+		// Bulk transcript update with explicit null tail clears caption cleanly
 		state = reduceLiveWsEvent(state, {
 			type: 'transcript_updated',
 			meetingId: 'mtg-1',
 			turns: state.activeDetail?.turns ?? [],
+			tails: [{ track: 'mic', turn: null }],
 			glossaryAdds: ['Rosō'],
 		})
+		assert.equal(state.interimByTrack.mic, undefined)
 		assert.deepEqual(state.glossary, ['Rosō'])
 
 		// Workspace & AI status
