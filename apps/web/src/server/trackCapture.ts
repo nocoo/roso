@@ -60,6 +60,7 @@ export interface TrackCaptureOptions {
 	maxBlockPieces?: number
 	rmsSpeechThreshold?: number
 	nextBlockSeq: () => number
+	getMinNextPiece?: () => number
 }
 
 interface PendingPieceEntry {
@@ -108,6 +109,7 @@ export class TrackCaptureController {
 	private readonly maxBlockPieces: number
 	private readonly rmsSpeechThreshold: number
 	private readonly nextBlockSeq: () => number
+	private readonly getMinNextPiece?: () => number
 
 	// Fixed 320-sample RMS bin accumulator across arbitrary packet boundaries
 	private binSumSq = 0
@@ -148,6 +150,7 @@ export class TrackCaptureController {
 		this.maxBlockPieces = options.maxBlockPieces ?? DEFAULT_MAX_BLOCK_PIECES
 		this.rmsSpeechThreshold = options.rmsSpeechThreshold ?? DEFAULT_RMS_SPEECH_THRESHOLD
 		this.nextBlockSeq = options.nextBlockSeq
+		this.getMinNextPiece = options.getMinNextPiece
 
 		this.binStartSample = this.samplesWritten
 		this.regionStartSample = this.samplesWritten
@@ -171,10 +174,29 @@ export class TrackCaptureController {
 		return this.diarCoveredThroughSample
 	}
 
-	setDiarizationEnabled(enabled: boolean): void {
+	setDiarizationEnabled(enabled: boolean): AdmittedMediaBatch[] {
 		this.diarEnabled = enabled
 		if (!enabled) {
 			this.latestCleanSpeakerHint = null
+			return this.drainEligibleCandidates()
+		}
+		return []
+	}
+
+	/**
+	 * Align cursor & region floor when attaching a newly opened WAV writer on resume or mode switch.
+	 */
+	syncSampleCursor(samples: number): void {
+		const target = Math.max(this.samplesWritten, Math.round(samples))
+		if (target === this.samplesWritten) return
+		this.samplesWritten = target
+		if (this.pendingPieces.length === 0) {
+			this.regionStartSample = Math.max(this.regionStartSample, target)
+			this.lastConsumedEndSample = Math.max(this.lastConsumedEndSample, target)
+			this.lastVoicedSample = Math.max(this.lastVoicedSample, target)
+			if (this.binCount === 0) {
+				this.binStartSample = target
+			}
 		}
 	}
 
@@ -334,8 +356,13 @@ export class TrackCaptureController {
 		const run = `legacy:${this.region}:${seg.globalSpeaker}`
 		const activity: DiarActivity[] = [[lo, hi, run]]
 		if (seg.overlap) {
-			// Represent simultaneous speech cleanly with a second concurrent run on the same span
-			activity.push([lo, hi, `legacy:${this.region}:overlap:${lo}`])
+			// Represent simultaneous speech cleanly with a bounded concurrent run so overlap is marked
+			// without blanking out the dominant speaker across 100% of a legacy diar_segment.
+			const overlapLen = Math.max(160, Math.min(2560, Math.floor((hi - lo) * 0.15)))
+			const overlapHi = Math.min(hi, lo + overlapLen)
+			if (overlapHi > lo) {
+				activity.push([lo, overlapHi, `legacy:${this.region}:overlap:${lo}`])
+			}
 		}
 		return this.pushDiarBatch({
 			lo,
@@ -356,6 +383,71 @@ export class TrackCaptureController {
 		}
 		if (this.latestCleanSpeakerHint === fromVoice) {
 			this.latestCleanSpeakerHint = intoVoice
+		}
+	}
+
+	/**
+	 * Admit a pre-segmented synthetic STT turn (MockSttProvider / unit fixtures)
+	 * directly through the same immutable MediaBlock pipeline without waiting 2s.
+	 */
+	admitSyntheticBlock(input: {
+		text: string
+		startMs: number
+		endMs: number
+	}): AdmittedMediaBatch | null {
+		const raw = input.text.replace(/\r\n/g, '\n')
+		if (!raw.trim()) return null
+		const pieces = tokenizeLosslessPieces(raw)
+		if (pieces.length === 0) return null
+		this.hypothesisText = ''
+		const startSample = Math.max(0, msToSamples(input.startMs))
+		const endSample = Math.max(startSample, msToSamples(input.endMs))
+		const pcm: SampleSpan = [startSample, endSample]
+		const voicedSpans =
+			endSample <= this.samplesWritten
+				? normalizeSpans(
+						this.bins
+							.filter((b) => b.voiced && b.hi > startSample && b.lo < endSample)
+							.map((b): SampleSpan => [Math.max(startSample, b.lo), Math.min(endSample, b.hi)]),
+					)
+				: []
+		const est = estimatePieceSpans(pieces, voicedSpans, pcm)
+		const seq = this.nextBlockSeq()
+		if (this.getMinNextPiece) {
+			this.nextPieceIndex = Math.max(this.nextPieceIndex, this.getMinNextPiece())
+		}
+		const first = this.nextPieceIndex
+		this.nextPieceIndex += pieces.length
+		const block: MediaBlock = {
+			track: this.track,
+			seq,
+			region: this.region,
+			first,
+			pcm,
+			pieces,
+			est,
+		}
+		const diarSnapshot = this.diarEnabled ? this.snapshotDiarForWindow(pcm) : null
+		const prevTail = this.prevTail
+		if (endSample <= this.samplesWritten) {
+			this.lastConsumedEndSample = Math.max(this.lastConsumedEndSample, endSample)
+		}
+		const tailLo = Math.max(startSample, endSample - PREV_TAIL_SAMPLES)
+		this.prevTail = {
+			span: [tailLo, endSample],
+			lastPiece: pieces[pieces.length - 1] ?? '',
+			diar: this.diarEnabled ? this.snapshotDiarForWindow([tailLo, endSample]) : null,
+			voicedSpans: voicedSpans
+				.filter(([, hi]) => hi > tailLo)
+				.map(([lo, hi]): SampleSpan => [Math.max(tailLo, lo), hi]),
+			aligned: false,
+		}
+		return {
+			block,
+			diar: diarSnapshot,
+			voicedSpans,
+			prevTail,
+			residualCaption: this.getResidualCaption(),
 		}
 	}
 
@@ -516,6 +608,9 @@ export class TrackCaptureController {
 
 		const est = estimatePieceSpans(pieces, voicedSpans, [pcmLo, Math.max(pcmLo, pcmHi)])
 		const seq = this.nextBlockSeq()
+		if (this.getMinNextPiece) {
+			this.nextPieceIndex = Math.max(this.nextPieceIndex, this.getMinNextPiece())
+		}
 		const first = this.nextPieceIndex
 		this.nextPieceIndex += pieces.length
 

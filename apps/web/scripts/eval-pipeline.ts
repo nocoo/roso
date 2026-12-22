@@ -15,9 +15,9 @@ import {
 	type LlmProvider,
 	MockLlmProvider,
 	MockSttProvider,
-	SilenceSegmenter,
 	type SttTranscriptEvent,
 } from '../src/server/providers.ts'
+import { TrackCaptureController } from '../src/server/trackCapture.ts'
 import { WorkspaceVault } from '../src/server/vault.ts'
 import type { TranscriptTurn, WorkspaceDocument } from '../src/shared/types.ts'
 import { serializeWorkspaceToMarkdown } from '../src/shared/workspaceMarkdown.ts'
@@ -221,13 +221,19 @@ export async function runPipelineEvaluation(): Promise<PipelineEvalReport> {
 		}
 	}
 
-	// Eval-L4: SilenceSegmenter & MAI Empty-Buffer Commit Tolerance
+	// Eval-L4: NLE TrackCapture Admission & Gemini Empty-Commit Tolerance
 	{
-		const seg = new SilenceSegmenter(16000, 300, 350)
-		let commits = 0
+		let seq = 0
+		const capture = new TrackCaptureController({
+			track: 'mic',
+			diarizationEnabled: false,
+			nextBlockSeq: () => ++seq,
+		})
+		let admittedCount = 0
 		for (let burst = 0; burst < 3; burst++) {
-			if (seg.push(new Int16Array(1600).fill(1800))) commits++
-			if (seg.push(new Int16Array(5000).fill(0))) commits++
+			admittedCount += capture.pushPcm(new Int16Array(16_000).fill(1800)).length
+			admittedCount += capture.pushStableText(`第 ${burst + 1} 轮发言结束。`).length
+			admittedCount += capture.pushPcm(new Int16Array(32_000).fill(0)).length
 		}
 
 		class EvalWs extends EventEmitter {
@@ -282,10 +288,10 @@ export async function runPipelineEvaluation(): Promise<PipelineEvalReport> {
 
 		checks.push({
 			id: 'Eval-L4',
-			name: 'VAD silence segmentation & Gemini empty-commit tolerance',
-			passed: commits === 3 && events.length === 0,
+			name: 'NLE TrackCapture admission & Gemini empty-commit tolerance',
+			passed: admittedCount === 3 && events.length === 0,
 			metrics: {
-				detectedUtteranceBoundaries: commits,
+				admittedBlocks: admittedCount,
 				spuriousEmptyCommitErrors: events.length,
 			},
 		})

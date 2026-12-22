@@ -97,6 +97,10 @@ export class IncrementalWavWriter {
 		this.dataBytes += buf.length
 	}
 
+	get samplesWritten(): number {
+		return Math.floor(this.dataBytes / (this.channels * 2))
+	}
+
 	get durationMs(): number {
 		const bytesPerSecond = this.sampleRate * this.channels * 2
 		return Math.round((this.dataBytes / bytesPerSecond) * 1000)

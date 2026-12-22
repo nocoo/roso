@@ -21,7 +21,6 @@ import {
 	isCrossTrackEcho,
 	isSafeTranscriptRefinement,
 	MeetingOrchestrator,
-	matchPhraseForTurn,
 	normalizeRosoProgress,
 	parseClockToMs,
 	propagateEntityInNotes,
@@ -40,7 +39,6 @@ import {
 	MockSttProvider,
 	type SttProvider,
 	type SttTranscriptEvent,
-	type SttTurnSignal,
 } from './providers.ts'
 import { WorkspaceVault } from './vault.ts'
 import { IncrementalWavWriter } from './wavWriter.ts'
@@ -712,7 +710,7 @@ describe('MeetingOrchestrator', () => {
 			await new Promise((r) => setTimeout(r, 40))
 
 			const endedDual = await orch.endMeeting(dualMtg.id)
-			assert.ok(endedDual.turns.some((t) => t.speaker === '远端-1'))
+			assert.ok(endedDual.turns.some((t) => t.track === 'remote' && t.speaker === '远端'))
 			const failedAnn = endedDual.annotations.find((a) => a.id === ann.id)
 			assert.match(failedAnn?.result ?? '', /修订失败/)
 
@@ -959,16 +957,7 @@ describe('MeetingOrchestrator', () => {
 		}
 	})
 
-	it('synchronizes STT timestamps to WAV sample clock, recovers on-disk WAV duration, and matches calibration phrases by overlap', async () => {
-		const phrases = [
-			{ speaker: 0, locale: 'zh', offsetMs: 1000, durationMs: 2000, text: 'first' },
-			{ speaker: 1, locale: 'zh', offsetMs: 5000, durationMs: 2000, text: 'second' },
-		]
-		assert.equal(matchPhraseForTurn({ startMs: 1200, endMs: 5200 }, phrases)?.speaker, 0)
-		assert.equal(matchPhraseForTurn({ startMs: 4800, endMs: 6500 }, phrases)?.speaker, 1)
-		assert.equal(matchPhraseForTurn({ startMs: 7500, endMs: 8200 }, phrases)?.speaker, 1)
-		assert.equal(matchPhraseForTurn({ startMs: 20_000, endMs: 21_000 }, phrases), null)
-
+	it('synchronizes STT timestamps to WAV sample clock and recovers on-disk WAV duration', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-clock-'))
 		try {
 			const vault = new WorkspaceVault(dir)
@@ -1433,23 +1422,17 @@ describe('MeetingOrchestrator', () => {
 		}
 	})
 
-	it('integrates Nemotron diarization events for forced speaker splits, overlap tagging, and retroactive merges', async () => {
+	it('integrates Nemotron diarization evidence into NLE tracks for speaker assignment, overlap tagging, and retroactive merges', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-diar-'))
 		let vault: WorkspaceVault | null = null
 		let orch: MeetingOrchestrator | null = null
 		try {
 			vault = new WorkspaceVault(dir)
 			const events: LiveWsEvent[] = []
-			const forceSplits: Array<{
-				reason: string
-				atMs?: number
-				fromSpeakerLabel?: string
-				nextSpeakerLabel?: string
-			}> = []
 			const diarPcmOffsets: number[] = []
 			let emitDiar!: (ev: DiarizationEvent) => void
 			let emitRemoteStt!: (ev: {
-				type: 'interim' | 'final'
+				type: 'delta' | 'hypothesis' | 'interim' | 'final'
 				track: 'remote'
 				speakerLabel: string
 				text: string
@@ -1472,9 +1455,6 @@ describe('MeetingOrchestrator', () => {
 					return {
 						pushPcm() {},
 						commit() {},
-						forceSplit(splitOpts) {
-							forceSplits.push(splitOpts)
-						},
 						async close() {},
 					}
 				},
@@ -1512,14 +1492,7 @@ describe('MeetingOrchestrator', () => {
 			orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
 			assert.deepEqual(diarPcmOffsets, [0])
 
-			// 1. Nemotron reports active speaker 远端-1 and segments (with overlap)
-			emitDiar({
-				type: 'speaker_active',
-				atMs: 500,
-				localSpeaker: 0,
-				globalSpeaker: '远端-1',
-				overlap: false,
-			})
+			// 1. Nemotron reports diarization segments (with overlap on 远端-3)
 			emitDiar({
 				type: 'diar_segment',
 				startMs: 0,
@@ -1528,18 +1501,10 @@ describe('MeetingOrchestrator', () => {
 				globalSpeaker: '远端-1',
 				overlap: false,
 			})
-			emitDiar({
-				type: 'diar_segment',
-				startMs: 1200,
-				endMs: 2400,
-				localSpeaker: 1,
-				globalSpeaker: '远端-3',
-				overlap: true,
-			})
 
-			// Interim turn reflects active Nemotron speaker with entity alias
+			// Live hypothesis caption reflects clean diarization speaker hint with entity alias
 			emitRemoteStt({
-				type: 'interim',
+				type: 'hypothesis',
 				track: 'remote',
 				speakerLabel: '远端',
 				text: '先看下分离效果',
@@ -1552,23 +1517,29 @@ describe('MeetingOrchestrator', () => {
 				'远端-1 (刘伟)',
 			)
 
-			// 2. Speaker change forwards timestamp & speaker labels to remote STT
+			emitDiar({
+				type: 'diar_segment',
+				startMs: 1200,
+				endMs: 2400,
+				localSpeaker: 1,
+				globalSpeaker: '远端-3',
+				overlap: true,
+			})
+
+			// 2. Speaker change emits telemetry without issuing legacy forceSplit commands into STT
 			emitDiar({
 				type: 'speaker_change',
 				atMs: 1200,
 				fromSpeaker: '远端-1',
 				toSpeaker: '远端-3',
 			})
-			assert.equal(forceSplits.length, 1)
-			assert.equal(forceSplits[0]?.atMs, 1200)
-			assert.equal(forceSplits[0]?.fromSpeakerLabel, '远端-1')
-			assert.equal(forceSplits[0]?.nextSpeakerLabel, '远端-3')
+			assert.ok(events.some((e) => e.type === 'telemetry_event' && e.entry.kind === 'diarization'))
 
-			// 3. Drained final turn explicitly stamped with 远端-1 & overlap aligns cleanly even after active speaker moved
+			// 3. Admitted turns align cleanly to sample-indexed diarization evidence + overlap flag
 			emitRemoteStt({
 				type: 'final',
 				track: 'remote',
-				speakerLabel: '远端-1',
+				speakerLabel: '远端',
 				text: '第一段发言',
 				startMs: 100,
 				endMs: 1100,
@@ -1860,7 +1831,7 @@ describe('MeetingOrchestrator', () => {
 		}
 	})
 
-	it('wires Fish ATD turn signals, emits atd telemetry, reconnects on drop, and skips Audio-Jev on backchannels', async () => {
+	it('wires Fish ATD telemetry, reconnects on drop, and skips Audio-Jev on backchannels without issuing STT cut commands', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-atd-'))
 		let vault: WorkspaceVault | undefined
 		let orch: MeetingOrchestrator | undefined
@@ -1868,7 +1839,6 @@ describe('MeetingOrchestrator', () => {
 			vault = new WorkspaceVault(dir)
 			const mtg = vault.createMeeting({ title: 'ATD 联动测试', mode: 'remote' })
 			const events: LiveWsEvent[] = []
-			const forwardedSignals: SttTurnSignal[] = []
 			let sttEmit: ((ev: SttTranscriptEvent) => void) | undefined
 			let atdTick: ((tick: AtdTickEvent) => void) | undefined
 			let atdClose: ((info: { code: number; intentional: boolean }) => void) | undefined
@@ -1889,9 +1859,6 @@ describe('MeetingOrchestrator', () => {
 					return {
 						pushPcm() {},
 						commit() {},
-						notifyTurnSignal(sig) {
-							forwardedSignals.push(sig)
-						},
 						async close() {},
 					}
 				},
@@ -1954,10 +1921,6 @@ describe('MeetingOrchestrator', () => {
 				stepMs: 30,
 				events: [{ type: 'turn_end', trigger: 'model' }],
 			})
-			assert.deepEqual(
-				forwardedSignals.map((s) => s.type),
-				['resumed', 'turn_end'],
-			)
 			assert.ok(
 				events.some(
 					(e) =>
@@ -2213,7 +2176,6 @@ describe('MeetingOrchestrator', () => {
 			> = {}
 			const onEventByTrack: Partial<Record<'mic' | 'remote', (ev: SttTranscriptEvent) => void>> = {}
 			const replayedFramesBySession: number[] = []
-			const speakerLabelsSet: string[] = []
 
 			const flakyStt: SttProvider = {
 				id: 'flaky-stt',
@@ -2237,9 +2199,6 @@ describe('MeetingOrchestrator', () => {
 							replayedFramesBySession[idx] = (replayedFramesBySession[idx] ?? 0) + 1
 						},
 						commit() {},
-						setSpeakerLabel(label) {
-							speakerLabelsSet.push(label)
-						},
 						async close() {},
 					}
 				},
@@ -2407,7 +2366,6 @@ describe('MeetingOrchestrator', () => {
 				applyToRecentRun: true,
 			})
 			assert.equal(overrideRes.targetSpeaker, '远端-2 (Xiaolin)')
-			assert.ok(speakerLabelsSet.includes('远端-2 (Xiaolin)'))
 
 			// Override to a brand-new speaker updates trailing contiguous run (2 turns)
 			const renameRes = orch.overrideLiveSpeaker(mtg.id, {
@@ -3083,11 +3041,10 @@ describe('MeetingOrchestrator', () => {
 		}
 	})
 
-	it('filters noisy ATD turn_end ticks, keeps remote third_party Audio-Jev, and coalesces short-gap mid-sentence shards', async () => {
+	it('filters noisy ATD telemetry, keeps remote third_party Audio-Jev, and admits live delta streams through NLE TrackCapture', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-seg-regress-'))
 		try {
 			const vault = new WorkspaceVault(dir)
-			const forwardedSignals: Record<'mic' | 'remote', SttTurnSignal[]> = { mic: [], remote: [] }
 			let emitMic: ((ev: SttTranscriptEvent) => void) | undefined
 			let emitRemote: ((ev: SttTranscriptEvent) => void) | undefined
 			const fakeStt: SttProvider = {
@@ -3104,9 +3061,6 @@ describe('MeetingOrchestrator', () => {
 					return {
 						pushPcm() {},
 						commit() {},
-						notifyTurnSignal(sig) {
-							forwardedSignals[opts.track].push(sig)
-						},
 						async close() {},
 					}
 				},
@@ -3146,7 +3100,7 @@ describe('MeetingOrchestrator', () => {
 			const m = vault.createMeeting({ title: '分段与ATD回归', scene: '周会', mode: 'dual' })
 			await orch.startMeeting(m.id)
 
-			// 1. Low-pEot turn_end and same-tick turn_start+turn_end are filtered out; resumed emits updated Chinese label
+			// 1. Low-pEot turn_end and same-tick turn_start+turn_end are ignored; resumed emits telemetry
 			atdCallbacks.remote?.({
 				type: 'tick',
 				chunk: 1,
@@ -3177,14 +3131,12 @@ describe('MeetingOrchestrator', () => {
 				endMs: 1640,
 				stepMs: 10,
 			})
-			assert.deepEqual(
-				forwardedSignals.remote.map((s) => s.type),
-				['turn_start', 'resumed'],
+			assert.equal(
+				events.some((e) => e.type === 'telemetry_event' && e.entry.status === 'split'),
+				false,
 			)
 			assert.ok(
-				events.some(
-					(e) => e.type === 'telemetry_event' && e.entry.label === 'ATD 检测到续说，暂缓分段',
-				),
+				events.some((e) => e.type === 'telemetry_event' && e.entry.label === 'ATD 检测到续说'),
 			)
 
 			// 2. Remote third_party ticks do NOT suppress Audio-Jev, while mic third_party ticks DO
@@ -3209,55 +3161,23 @@ describe('MeetingOrchestrator', () => {
 				stepMs: 9,
 			})
 
-			// Feed enough PCM frames so WAV covers [0..6500ms] for Audio-Jev turn slicing
-			for (let i = 0; i < 65; i++) {
+			// 3. Stream live remote deltas with real voiced PCM + 2s admission age -> committed as NLE block
+			for (let i = 0; i < 30; i++) {
 				orch.ingestPcmFrame(m.id, 'remote', createTone(1600))
 				orch.ingestPcmFrame(m.id, 'mic', createTone(1600))
 			}
-
-			// 3. Coalescing: zero-gap mid-sentence + comma continuation + tiny trailing shard merge into t-001
 			emitRemote?.({
-				type: 'final',
+				type: 'delta',
 				track: 'remote',
-				speakerLabel: '远端-1',
-				text: 'We migrated the Messages API because',
-				startMs: 500,
-				endMs: 3200,
+				speakerLabel: '远端',
+				text: 'We migrated the Messages API so latency dropped across every tier.',
+				startMs: 0,
+				endMs: 3000,
 			})
-			emitRemote?.({
-				type: 'final',
-				track: 'remote',
-				speakerLabel: '远端-1',
-				text: 'The legacy endpoint lacked streaming,',
-				startMs: 3300,
-				endMs: 4200,
-			})
-			emitRemote?.({
-				type: 'final',
-				track: 'remote',
-				speakerLabel: '远端-1',
-				text: 'So latency dropped across every tier.',
-				startMs: 5000,
-				endMs: 5800,
-			})
-			emitRemote?.({
-				type: 'final',
-				track: 'remote',
-				speakerLabel: '远端-1',
-				text: 'Right.',
-				startMs: 6000,
-				endMs: 6200,
-			})
-
-			// Distinct complete sentence after real pause (>= 800ms) creates t-002
-			emitRemote?.({
-				type: 'final',
-				track: 'remote',
-				speakerLabel: '远端-1',
-				text: 'Next let us review the rollout timeline.',
-				startMs: 7100,
-				endMs: 8400,
-			})
+			// Advance 2.2s so block becomes ready (Kiwy diarizer offline -> no stall!)
+			for (let i = 0; i < 22; i++) {
+				orch.ingestPcmFrame(m.id, 'remote', new Int16Array(1600).fill(0))
+			}
 
 			// Mic turn with only third_party ticks -> Audio-Jev skipped even when >= 2.5s
 			emitMic?.({
@@ -3265,8 +3185,8 @@ describe('MeetingOrchestrator', () => {
 				track: 'mic',
 				speakerLabel: '我',
 				text: 'Background noise from hallway.',
-				startMs: 500,
-				endMs: 3500,
+				startMs: 0,
+				endMs: 3000,
 			})
 
 			await new Promise((r) => setTimeout(r, 40))
@@ -3274,12 +3194,16 @@ describe('MeetingOrchestrator', () => {
 			const saved = vault.getMeeting(m.id)
 			assert.ok(saved)
 			const remoteTurns = saved.turns.filter((t) => t.track === 'remote')
-			assert.equal(remoteTurns.length, 2)
+			assert.equal(remoteTurns.length, 1)
 			assert.equal(
 				remoteTurns[0]?.text,
-				'We migrated the Messages API because The legacy endpoint lacked streaming, So latency dropped across every tier. Right.',
+				'We migrated the Messages API so latency dropped across every tier.',
 			)
-			assert.equal(remoteTurns[1]?.text, 'Next let us review the rollout timeline.')
+			assert.equal(remoteTurns[0]?.speaker, '远端')
+			// Verify NLE storage was populated directly on Take 0
+			const timeline = vault.loadMeetingTimeline(m.id)
+			assert.ok(timeline.blocks.some((b) => b.track === 'remote'))
+			assert.ok(timeline.clips.some((c) => c.track === 'remote' && c.kind === 'cut.auto'))
 
 			// Remote third_party turn WAS analyzed by Audio-Jev; mic third_party turn was skipped
 			assert.ok(audioJevTracks.includes('remote'))
@@ -4434,6 +4358,132 @@ describe('MeetingOrchestrator', () => {
 			} finally {
 				await orch2.closeAll()
 			}
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('runs end-to-end NLE live pipeline: delayed diar admission, explicit tail on commits, tail-free enrichments, and pause/resume without 200ms collapse', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-nle-live-'))
+		const vault = new WorkspaceVault(dir)
+		const events: LiveWsEvent[] = []
+		let emitRemote!: (ev: SttTranscriptEvent) => void
+		let emitDiar!: (ev: DiarizationEvent) => void
+
+		const streamStt: SttProvider = {
+			id: 'nle-live-stt',
+			capabilities: {
+				supportsStreaming: true,
+				supportsDiarization: false,
+				supportsHotwords: false,
+				supportedLanguages: ['zh', 'en'],
+			},
+			async createStreamSession(opts) {
+				if (opts.track === 'remote') emitRemote = opts.onEvent
+				return { pushPcm() {}, commit() {}, async close() {} }
+			},
+		}
+
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => streamStt,
+			getLlmProvider: () => new MockLlmProvider(),
+			getDiarizationClient: async ({ onEvent }) => {
+				emitDiar = onEvent
+				return { pushPcm() {}, async flush() {}, async close() {}, isOpen: () => true }
+			},
+			onEvent: (ev) => events.push(ev),
+			periodicIntervalMs: 60_000,
+		})
+
+		try {
+			const mtg = vault.createMeeting({
+				title: 'NLE 实时全链路验证',
+				mode: 'remote',
+				translation: { enabled: true, targetLang: 'zh', scope: 'remote' },
+			})
+			await orch.startMeeting(mtg.id)
+
+			// 1. 2s voiced speech + delta ending with period + 2.2s quiet -> still waiting for diar coverage!
+			for (let i = 0; i < 20; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
+			}
+			emitRemote({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'First speaker opens the sync.',
+				startMs: 0,
+				endMs: 2000,
+			})
+			for (let i = 0; i < 22; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(1600).fill(0))
+			}
+			assert.equal(vault.getMeeting(mtg.id)?.turns.length, 0)
+
+			// 2. Diarization catches up -> immediately admits block with explicit tail and no internal fields exposed
+			emitDiar({
+				type: 'diar_segment',
+				startMs: 0,
+				endMs: 2200,
+				localSpeaker: 0,
+				globalSpeaker: '远端-2',
+				overlap: false,
+			})
+			await new Promise((r) => setTimeout(r, 30))
+
+			const afterFirst = vault.getMeeting(mtg.id)
+			assert.equal(afterFirst?.turns.length, 1)
+			assert.equal(afterFirst?.turns[0]?.speaker, '远端-2')
+			assert.ok((afterFirst?.turns[0]?.endMs ?? 0) - (afterFirst?.turns[0]?.startMs ?? 0) >= 1500)
+			assert.equal('confidence' in (afterFirst?.turns[0] ?? {}), false)
+			assert.equal('flags' in (afterFirst?.turns[0] ?? {}), false)
+
+			const commitEvents = events.filter((e) => e.type === 'transcript_committed')
+			assert.ok(commitEvents.length >= 2)
+			// Initial commit carries explicit tail; async translation writeback omits tail so live caption is never wiped
+			assert.ok(
+				commitEvents[0]?.type === 'transcript_committed' && commitEvents[0].tail !== undefined,
+			)
+			const transWriteback = commitEvents.find(
+				(e) => e.type === 'transcript_committed' && Boolean(e.turn.translation),
+			)
+			assert.ok(
+				transWriteback?.type === 'transcript_committed' && transWriteback.tail === undefined,
+			)
+
+			// 3. Pause + resume + new speech preserves real non-200ms timestamps on Take 0
+			await orch.pauseMeeting(mtg.id)
+			await orch.resumeMeeting(mtg.id)
+			for (let i = 0; i < 20; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
+			}
+			emitRemote({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'Resumed after pause without collapsed windows.',
+				startMs: 0,
+				endMs: 0,
+			})
+			for (let i = 0; i < 22; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(1600).fill(0))
+			}
+			emitDiar({
+				type: 'diar_segment',
+				startMs: 4200,
+				endMs: 6500,
+				localSpeaker: 1,
+				globalSpeaker: '远端-1',
+				overlap: false,
+			})
+			const afterResume = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.equal(afterResume.length, 2)
+			assert.equal(afterResume[1]?.speaker, '远端-1')
+			assert.ok(afterResume[1]!.startMs >= 4000)
+			assert.ok(afterResume[1]!.endMs - afterResume[1]!.startMs >= 1500)
 		} finally {
 			await orch.closeAll()
 			vault.close()

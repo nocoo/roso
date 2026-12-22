@@ -116,58 +116,6 @@ export function encodeDiarizePcmFrame(offsetMs: number, pcm16: Int16Array): Buff
 	return buf
 }
 
-export function resolveDiarizedSpeaker(
-	turn: { startMs: number; endMs: number },
-	segments: readonly DiarizationSegment[],
-	fallbackSpeaker: string,
-): { speaker: string; overlap: boolean } {
-	if (segments.length === 0) {
-		return { speaker: fallbackSpeaker, overlap: false }
-	}
-
-	const totals = new Map<string, number>()
-	let anyOverlap = false
-	let nearestSpeaker: string | null = null
-	let nearestGap = Number.POSITIVE_INFINITY
-
-	for (const seg of segments) {
-		const ov = Math.min(turn.endMs, seg.endMs) - Math.max(turn.startMs, seg.startMs)
-		if (ov > 0) {
-			totals.set(seg.globalSpeaker, (totals.get(seg.globalSpeaker) ?? 0) + ov)
-			if (seg.overlap) anyOverlap = true
-		} else {
-			const gap =
-				turn.endMs < seg.startMs ? seg.startMs - turn.endMs : Math.max(0, turn.startMs - seg.endMs)
-			if (gap < nearestGap) {
-				nearestGap = gap
-				nearestSpeaker = seg.globalSpeaker
-			}
-		}
-	}
-
-	if (totals.size > 0) {
-		let bestSpeaker = fallbackSpeaker
-		let bestMs = -1
-		let substantialSpeakers = 0
-		for (const [spk, dur] of totals) {
-			if (dur >= 250) substantialSpeakers += 1
-			if (dur > bestMs) {
-				bestMs = dur
-				bestSpeaker = spk
-			}
-		}
-		return {
-			speaker: bestSpeaker,
-			overlap: anyOverlap || substantialSpeakers >= 2,
-		}
-	}
-
-	if (nearestSpeaker && nearestGap <= 1500) {
-		return { speaker: nearestSpeaker, overlap: false }
-	}
-	return { speaker: fallbackSpeaker, overlap: false }
-}
-
 export function buildDiarizeWsUrl(
 	kiwyBaseUrl: string,
 	options: {

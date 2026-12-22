@@ -22,7 +22,6 @@ import {
 	parseAtdTickEvent,
 	parseDiarizationEvent,
 	probeKiwyAudioIntel,
-	resolveDiarizedSpeaker,
 	shouldAnalyzeTurnAudio,
 } from './audioIntel.ts'
 
@@ -147,27 +146,6 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 			parseDiarizationEvent(JSON.stringify({ type: 'error', message: 'Metal crash' })),
 			{ type: 'error', message: 'Metal crash' },
 		)
-
-		assert.deepEqual(resolveDiarizedSpeaker({ startMs: 0, endMs: 1000 }, [], '远端'), {
-			speaker: '远端',
-			overlap: false,
-		})
-		const segs = [
-			{ startMs: 0, endMs: 1000, localSpeaker: 0, globalSpeaker: '远端-1', overlap: false },
-			{ startMs: 600, endMs: 2000, localSpeaker: 1, globalSpeaker: '远端-2', overlap: true },
-		]
-		assert.deepEqual(resolveDiarizedSpeaker({ startMs: 100, endMs: 1800 }, segs, '远端'), {
-			speaker: '远端-2',
-			overlap: true,
-		})
-		assert.deepEqual(resolveDiarizedSpeaker({ startMs: 2800, endMs: 3200 }, segs, '远端'), {
-			speaker: '远端-2',
-			overlap: false,
-		})
-		assert.deepEqual(resolveDiarizedSpeaker({ startMs: 8000, endMs: 9000 }, segs, '远端'), {
-			speaker: '远端',
-			overlap: false,
-		})
 	})
 
 	it('slices RIFF WAV files cleanly and calls Kiwy /v1/audio/decisions', async () => {
