@@ -1009,19 +1009,17 @@ export class CloudSyncEngine {
 			if (fromNonWinningTranscript && ann.scope === 'transcript') {
 				const target = winningTurnById.get(ann.targetId)
 				const sourceTurn = secondaryTurnById.get(ann.targetId)
-				if (!target) {
+				if (!target || !sourceTurn) {
 					droppedLosingAnnotations.push(ann)
 					return
 				}
-				if (sourceTurn) {
-					const sameAnchor =
-						target.track === sourceTurn.track &&
-						target.startMs === sourceTurn.startMs &&
-						target.endMs === sourceTurn.endMs
-					if (!sameAnchor) {
-						droppedLosingAnnotations.push(ann)
-						return
-					}
+				const sameAnchor =
+					target.track === sourceTurn.track &&
+					target.startMs === sourceTurn.startMs &&
+					target.endMs === sourceTurn.endMs
+				if (!sameAnchor) {
+					droppedLosingAnnotations.push(ann)
+					return
 				}
 				const trimmedQuote = ann.quote.trim()
 				if (trimmedQuote) {
@@ -1029,7 +1027,7 @@ export class CloudSyncEngine {
 						droppedLosingAnnotations.push(ann)
 						return
 					}
-				} else if (sourceTurn && target.text !== sourceTurn.text) {
+				} else if (target.text !== sourceTurn.text) {
 					droppedLosingAnnotations.push(ann)
 					return
 				}

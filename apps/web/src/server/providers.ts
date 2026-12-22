@@ -910,10 +910,6 @@ export class LarkyMaiSttProvider implements SttProvider {
 							if (oldestKey === undefined) break
 							itemDeltaAccumById.delete(oldestKey)
 							evictedItemIds.add(oldestKey)
-							if (evictedItemIds.size > 64) {
-								const drop = evictedItemIds.values().next().value
-								if (drop !== undefined) evictedItemIds.delete(drop)
-							}
 						}
 						options.onEvent({
 							type: 'delta',

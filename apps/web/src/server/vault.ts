@@ -7106,6 +7106,20 @@ export class WorkspaceVault {
 			const existingTurns = this.loadAllTurns(meetingId)
 			const prevById = new Map(existingTurns.map((t) => [t.id, t]))
 			const fencedIds = input.source === 'ai' ? this.getFencedTurnIds(meetingId) : null
+			const beforeFencedDiags =
+				fencedIds && fencedIds.size > 0
+					? new Map(
+							composeTimelineWithDiagnostics(
+								...(() => {
+									const cur = this.loadMeetingTimeline(meetingId)
+									return [cur.blocks, cur.clips] as const
+								})(),
+								{ resolveSpeaker: input.resolveSpeaker },
+							)
+								.filter((d) => fencedIds.has(d.turn.id))
+								.map((d) => [d.turn.id, d]),
+						)
+					: null
 
 			if (input.deletes && input.deletes.length > 0) {
 				const delStmt = this.db.prepare(
@@ -7153,23 +7167,27 @@ export class WorkspaceVault {
 
 			const { blocks, clips } = this.loadMeetingTimeline(meetingId)
 
-			const rawProjected = composeTimeline(blocks, clips, {
+			const rawDiags = composeTimelineWithDiagnostics(blocks, clips, {
 				resolveSpeaker: input.resolveSpeaker,
 			})
-			// Enforce post-transaction citation fence for automated AI edits (covers deletes AND upserts atomically)
-			if (fencedIds && fencedIds.size > 0) {
-				const nextById = new Map(rawProjected.map((t) => [t.id, t]))
-				for (const fid of fencedIds) {
-					const before = prevById.get(fid)
-					if (!before) continue
-					const after = nextById.get(fid)
+			const rawProjected = rawDiags.map((d) => d.turn)
+			// Enforce post-transaction citation fence for automated AI edits (covers display, take, lexical bounds & exact samples)
+			if (beforeFencedDiags && beforeFencedDiags.size > 0) {
+				const afterById = new Map(rawDiags.map((d) => [d.turn.id, d]))
+				for (const [fid, before] of beforeFencedDiags) {
+					const after = afterById.get(fid)
 					if (
 						!after ||
 						after.track !== before.track ||
-						after.speaker !== before.speaker ||
-						after.text !== before.text.trim() ||
-						after.startMs !== before.startMs ||
-						after.endMs !== before.endMs
+						after.sourceLane !== before.sourceLane ||
+						after.firstPiece !== before.firstPiece ||
+						after.afterPiece !== before.afterPiece ||
+						after.samples[0] !== before.samples[0] ||
+						after.samples[1] !== before.samples[1] ||
+						after.turn.speaker !== before.turn.speaker ||
+						after.turn.text !== before.turn.text ||
+						after.turn.startMs !== before.turn.startMs ||
+						after.turn.endMs !== before.turn.endMs
 					) {
 						throw new OpenPlatformConflictError(
 							'FENCED_TURN_PROTECTED',
