@@ -19,7 +19,6 @@ import {
 	MAX_GLOSSARY_ADD_BATCH,
 	MAX_MCP_RESOURCE_BYTES,
 	MAX_METADATA_BYTES,
-	mergeExternalContextSections,
 	normalizeAttendance,
 	normalizeAttendees,
 	normalizeAvatarField,
@@ -38,7 +37,6 @@ import {
 	serializeExternalContextTail,
 	shallowMergeMetadata,
 	truncateUtf8WithNotice,
-	validateExternalContextSections,
 	validateScheduledRange,
 } from '../shared/contextSections.ts'
 import { mergeMeetingHotwords } from '../shared/meetingBrief.ts'
@@ -109,7 +107,6 @@ import {
 } from '../shared/workspaceMarkdown.ts'
 import {
 	computeMeetingResourceHashes,
-	DOC_SLUG_PATTERN,
 	MAX_MEETING_DOC_BYTES,
 	MAX_MEETING_DOCS_TOTAL_BYTES,
 	normalizeAndValidateNotes,
@@ -121,6 +118,24 @@ import {
 	validateDocWriteInput,
 	validateTranscriptTurns,
 } from './substrate/validators.ts'
+import {
+	ALLOWED_TIMELINE_LANES,
+	type AlternateTakeClip,
+	type AlternateTakeTurn,
+	type ComposeTimelineOptions,
+	computeClipBasis,
+	composeTimeline,
+	type CutPlan,
+	type DiarSnapshot,
+	type MediaBlock,
+	msToSamples,
+	type SampleSpan,
+	synthesizeTimelineFromLegacyTurns,
+	type TimelineClip,
+	type TimelineLaneKind,
+	type TurnEnrichment,
+	tokenizeLosslessPieces,
+} from './timeline.ts'
 import { getMeetingUsageSummary, getWorkspaceUsageStats, recordUsageEvent } from './usageStats.ts'
 import {
 	deleteMeetingFtsRow,
@@ -451,19 +466,74 @@ export interface SyncedMeetingBlobRef {
 }
 
 export interface SyncedMeetingBundle {
-	schemaVersion: 1 | 2
+	schemaVersion: 3
 	meeting: MeetingSummary
 	turns: TranscriptTurn[]
+	timelineBlocks: MediaBlock[]
+	timelineLanes: TimelineClip[]
 	workspace: WorkspaceDocument
 	annotations: UserAnnotation[]
 	notes: PostMeetingNotes
 	pluginRuns: PluginRunRecord[]
 	rosoProgress?: RosoProgressState
-	externalContextSections?: ExternalContextSection[]
 	revisions?: { meta: number; transcript: number; notes: number }
-	docs?: MeetingDocRecord[]
-	docTombstones?: MeetingDocTombstone[]
+	docs: MeetingDocRecord[]
+	docTombstones: MeetingDocTombstone[]
 	blobs: SyncedMeetingBlobRef[]
+}
+
+/**
+ * Isolated ingress adapter converting transition-era v2 R2 bundles into native v3 NLE bundles.
+ * Everything inside SyncEngine and WorkspaceVault operates strictly on schemaVersion: 3.
+ */
+export function normalizeIncomingBundleToV3(raw: unknown): SyncedMeetingBundle {
+	if (!raw || typeof raw !== 'object') {
+		throw new OpenPlatformValidationError('INVALID_BUNDLE', 'Synced bundle must be an object')
+	}
+	const obj = raw as Record<string, unknown>
+	const ver = obj.schemaVersion
+	if (ver !== 3 && ver !== 2) {
+		throw new OpenPlatformValidationError(
+			'UNSUPPORTED_BUNDLE_VERSION',
+			`Unsupported synced bundle schemaVersion: ${String(ver)}`,
+		)
+	}
+	const turns = Array.isArray(obj.turns) ? (obj.turns as TranscriptTurn[]) : []
+	const docs = Array.isArray(obj.docs) ? (obj.docs as MeetingDocRecord[]) : []
+	const docTombstones = Array.isArray(obj.docTombstones)
+		? (obj.docTombstones as MeetingDocTombstone[])
+		: []
+	if (ver === 3 && Array.isArray(obj.timelineBlocks) && Array.isArray(obj.timelineLanes)) {
+		const timelineLanes = obj.timelineLanes as TimelineClip[]
+		for (const clip of timelineLanes) {
+			if (!clip || typeof clip !== 'object' || !ALLOWED_TIMELINE_LANES.has(clip.kind)) {
+				throw new OpenPlatformValidationError(
+					'INVALID_TIMELINE_LANE',
+					`Unsupported timeline lane in synced bundle: ${String(clip?.kind)}`,
+				)
+			}
+		}
+		return {
+			...(obj as unknown as SyncedMeetingBundle),
+			schemaVersion: 3,
+			turns,
+			timelineBlocks: obj.timelineBlocks as MediaBlock[],
+			timelineLanes,
+			docs,
+			docTombstones,
+		}
+	}
+
+	const synthesized = synthesizeTimelineFromLegacyTurns(turns)
+	return {
+		...(obj as unknown as SyncedMeetingBundle),
+		schemaVersion: 3,
+		turns,
+		timelineBlocks: synthesized.blocks,
+		timelineLanes: synthesized.clips,
+		docs,
+		docTombstones,
+	}
 }
 
 export function extractMeetingMetaScalarsForHash(meeting: MeetingSummary): Record<string, unknown> {
@@ -489,27 +559,14 @@ export function extractMeetingMetaScalarsForHash(meeting: MeetingSummary): Recor
 }
 
 export function computeBundleResourceHashes(bundle: SyncedMeetingBundle): MeetingResourceHashes {
-	const docs: MeetingDocRecord[] = Array.isArray(bundle.docs)
-		? bundle.docs
-		: (bundle.externalContextSections ?? []).map((sec, idx) => ({
-				meetingId: bundle.meeting.id,
-				slug: sec.id,
-				kind: 'context',
-				title: sec.title ?? sec.id,
-				content: sec.content,
-				source: 'legacy-context',
-				revision: 1,
-				sortOrder: idx + 1,
-				byteLength: Buffer.byteLength(sec.content, 'utf8'),
-				createdAt: sec.updatedAt ?? bundle.meeting.updatedAt,
-				updatedAt: sec.updatedAt ?? bundle.meeting.updatedAt,
-			}))
 	return computeMeetingResourceHashes({
 		metaScalars: extractMeetingMetaScalarsForHash(bundle.meeting),
 		metadata: bundle.meeting.metadata,
 		turns: bundle.turns,
+		timelineBlocks: bundle.timelineBlocks,
+		timelineLanes: bundle.timelineLanes,
 		notes: bundle.notes,
-		docs,
+		docs: Array.isArray(bundle.docs) ? bundle.docs : [],
 	})
 }
 
@@ -4932,6 +4989,7 @@ export class WorkspaceVault {
 				existingTurns,
 				allowTrackDrop: input.allowTrackDrop,
 			})
+			this.syncExternalTurnsToNleLanes(meetingId, validatedTurns)
 			result = this.commitTranscriptReplacement(
 				meetingId,
 				freshMeta,
@@ -5059,6 +5117,7 @@ export class WorkspaceVault {
 			}
 
 			const validatedTurns = validateTranscriptTurns(working, { allowTrackDrop: true })
+			this.syncExternalTurnsToNleLanes(meetingId, validatedTurns)
 			result = this.commitTranscriptReplacement(
 				meetingId,
 				freshMeta,
@@ -5811,6 +5870,603 @@ export class WorkspaceVault {
 		return ctx
 	}
 
+	loadMeetingTimeline(meetingId: string): { blocks: MediaBlock[]; clips: TimelineClip[] } {
+		const blockRows = this.db
+			.prepare(
+				`SELECT seq, track, region, first_piece, lo_sample, hi_sample, pieces_json, est_json
+				 FROM meeting_media_blocks
+				 WHERE meeting_id = ?
+				 ORDER BY seq ASC`,
+			)
+			.all(meetingId) as Array<Record<string, unknown>>
+		const blocks: MediaBlock[] = blockRows.map((r) => ({
+			seq: Number(r.seq),
+			track: (r.track === 'mic' ? 'mic' : 'remote') as AudioTrack,
+			region: Number(r.region),
+			first: Number(r.first_piece),
+			pcm: [Number(r.lo_sample), Number(r.hi_sample)] as SampleSpan,
+			pieces: JSON.parse(String(r.pieces_json)) as string[],
+			est: JSON.parse(String(r.est_json)) as SampleSpan[],
+		}))
+
+		const laneRows = this.db
+			.prepare(
+				`SELECT track, lane, clip_key, basis, payload_json
+				 FROM meeting_timeline_lanes
+				 WHERE meeting_id = ?
+				 ORDER BY track ASC, lane ASC, clip_key ASC`,
+			)
+			.all(meetingId) as Array<Record<string, unknown>>
+		const clips: TimelineClip[] = []
+		for (const r of laneRows) {
+			const kind = String(r.lane) as TimelineLaneKind
+			if (!ALLOWED_TIMELINE_LANES.has(kind)) continue
+			clips.push({
+				track: (r.track === 'mic' ? 'mic' : 'remote') as AudioTrack,
+				kind,
+				key: String(r.clip_key),
+				basis: String(r.basis),
+				value: JSON.parse(String(r.payload_json)),
+			} as TimelineClip)
+		}
+		return { blocks, clips }
+	}
+
+	getMaxMediaBlockSeq(meetingId: string): number {
+		const row = this.stmt(
+			'SELECT COALESCE(MAX(seq), 0) AS m FROM meeting_media_blocks WHERE meeting_id = ?',
+		).get(meetingId) as { m: number } | undefined
+		return Number(row?.m ?? 0)
+	}
+
+	getTrackNextPieceIndex(meetingId: string, track: AudioTrack): number {
+		const row = this.stmt(
+			`SELECT first_piece, pieces_json
+			 FROM meeting_media_blocks
+			 WHERE meeting_id = ? AND track = ?
+			 ORDER BY first_piece DESC
+			 LIMIT 1`,
+		).get(meetingId, track) as { first_piece: number; pieces_json: string } | undefined
+		if (!row) return 0
+		try {
+			const pieces = JSON.parse(row.pieces_json) as unknown[]
+			return Number(row.first_piece) + (Array.isArray(pieces) ? pieces.length : 0)
+		} catch {
+			return Number(row.first_piece)
+		}
+	}
+
+	private writeMeetingTimelineInTx(
+		meetingId: string,
+		blocks: readonly MediaBlock[],
+		clips: readonly TimelineClip[],
+	): void {
+		this.db.prepare('DELETE FROM meeting_media_blocks WHERE meeting_id = ?').run(meetingId)
+		this.db.prepare('DELETE FROM meeting_timeline_lanes WHERE meeting_id = ?').run(meetingId)
+		const insertBlock = this.db.prepare(
+			`INSERT INTO meeting_media_blocks (
+				meeting_id, seq, track, region, first_piece, lo_sample, hi_sample, pieces_json, est_json
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		)
+		for (const blk of blocks) {
+			insertBlock.run(
+				meetingId,
+				blk.seq,
+				blk.track,
+				blk.region,
+				blk.first,
+				blk.pcm[0],
+				blk.pcm[1],
+				JSON.stringify(blk.pieces),
+				JSON.stringify(blk.est),
+			)
+		}
+		const insertLane = this.db.prepare(
+			`INSERT INTO meeting_timeline_lanes (
+				meeting_id, track, lane, clip_key, basis, payload_json
+			) VALUES (?, ?, ?, ?, ?, ?)`,
+		)
+		for (const clip of clips) {
+			if (!ALLOWED_TIMELINE_LANES.has(clip.kind)) continue
+			insertLane.run(
+				meetingId,
+				clip.track,
+				clip.kind,
+				clip.key,
+				clip.basis,
+				JSON.stringify(clip.value),
+			)
+		}
+	}
+
+	/**
+	 * Non-destructively map external MCP PUT/PATCH turns onto NLE lanes while keeping
+	 * existing Take 0 meeting_media_blocks 100% intact underneath.
+	 */
+	private syncExternalTurnsToNleLanes(meetingId: string, turns: readonly TranscriptTurn[]): void {
+		const { blocks } = this.loadMeetingTimeline(meetingId)
+		if (blocks.length === 0) {
+			const { blocks: initBlocks, clips: initClips } = synthesizeTimelineFromLegacyTurns(turns)
+			this.writeMeetingTimelineInTx(meetingId, initBlocks, initClips)
+			return
+		}
+
+		// Preserve Take 0 blocks untouched; compile external turns into full-track take.external clips
+		const totalByTrack: Record<AudioTrack, number> = { mic: 0, remote: 0 }
+		const maxPcmByTrack: Record<AudioTrack, number> = { mic: 0, remote: 0 }
+		for (const blk of blocks) {
+			totalByTrack[blk.track] = Math.max(totalByTrack[blk.track], blk.first + blk.pieces.length)
+			maxPcmByTrack[blk.track] = Math.max(maxPcmByTrack[blk.track], blk.pcm[1])
+		}
+
+		const delLane = this.db.prepare(
+			`DELETE FROM meeting_timeline_lanes
+			 WHERE meeting_id = ? AND track = ? AND lane IN ('take.external', 'cut.user', 'cut.ai', 'text.user')`,
+		)
+		const upsertLane = this.db.prepare(
+			`INSERT OR REPLACE INTO meeting_timeline_lanes (
+				meeting_id, track, lane, clip_key, basis, payload_json
+			) VALUES (?, ?, ?, ?, ?, ?)`,
+		)
+
+		for (const track of ['mic', 'remote'] as const) {
+			const trackTurns = turns.filter((t) => t.track === track)
+			const baseEnd = totalByTrack[track]
+			if (baseEnd === 0) {
+				if (trackTurns.length === 0) continue
+				// Track had no Take 0 blocks yet: append sealed Take 0 blocks for this new track
+				let seq = this.getMaxMediaBlockSeq(meetingId)
+				let first = 0
+				const insertBlock = this.db.prepare(
+					`INSERT INTO meeting_media_blocks (
+						meeting_id, seq, track, region, first_piece, lo_sample, hi_sample, pieces_json, est_json
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				)
+				for (const t of trackTurns) {
+					const pieces = tokenizeLosslessPieces(t.text.trim())
+					if (pieces.length === 0) continue
+					seq += 1
+					const lo = msToSamples(t.startMs)
+					const hi = Math.max(lo, msToSamples(t.endMs))
+					const est: SampleSpan[] = pieces.map(() => [lo, hi])
+					insertBlock.run(
+						meetingId,
+						seq,
+						track,
+						0,
+						first,
+						lo,
+						hi,
+						JSON.stringify(pieces),
+						JSON.stringify(est),
+					)
+					const plan: CutPlan = {
+						base: [first, first + pieces.length],
+						starts: [
+							{
+								id: t.id,
+								at: first,
+								voice: null,
+								speakerOverride: t.speaker,
+								confidence: 1,
+								flags: t.overlap ? ['overlap'] : [],
+								...(t.overlap ? { overlap: true } : {}),
+								...(t.refined ? { refined: true } : {}),
+							},
+						],
+					}
+					upsertLane.run(
+						meetingId,
+						track,
+						'cut.auto',
+						`b-${seq}`,
+						computeClipBasis(plan),
+						JSON.stringify(plan),
+					)
+					first += pieces.length
+				}
+				continue
+			}
+
+			delLane.run(meetingId, track)
+			if (trackTurns.length === 0) {
+				const deletedTake: AlternateTakeClip = {
+					base: [0, baseEnd],
+					pcm: [0, maxPcmByTrack[track]],
+					pieces: [],
+					times: [],
+					deleted: true,
+				}
+				upsertLane.run(
+					meetingId,
+					track,
+					'take.external',
+					'mcp-full',
+					computeClipBasis(deletedTake),
+					JSON.stringify(deletedTake),
+				)
+				continue
+			}
+
+			const pieces: string[] = []
+			const times: SampleSpan[] = []
+			const takeTurns: AlternateTakeTurn[] = []
+			let loAll = Number.POSITIVE_INFINITY
+			let hiAll = 0
+			for (const t of trackTurns) {
+				const tok = tokenizeLosslessPieces(t.text.trim())
+				if (tok.length === 0) continue
+				const firstIdx = pieces.length
+				const lo = msToSamples(t.startMs)
+				const hi = Math.max(lo, msToSamples(t.endMs))
+				loAll = Math.min(loAll, lo)
+				hiAll = Math.max(hiAll, hi)
+				for (const p of tok) {
+					pieces.push(p)
+					times.push([lo, hi])
+				}
+				takeTurns.push({
+					id: t.id,
+					first: firstIdx,
+					after: pieces.length,
+					speaker: t.speaker,
+					startMs: t.startMs,
+					endMs: t.endMs,
+					...(t.overlap ? { overlap: true } : {}),
+					...(t.refined ? { refined: true } : {}),
+				})
+			}
+			const fullTake: AlternateTakeClip = {
+				base: [0, baseEnd],
+				pcm: [Number.isFinite(loAll) ? loAll : 0, hiAll],
+				pieces,
+				times,
+				turns: takeTurns,
+			}
+			upsertLane.run(
+				meetingId,
+				track,
+				'take.external',
+				'mcp-full',
+				computeClipBasis(fullTake),
+				JSON.stringify(fullTake),
+			)
+		}
+	}
+
+	/**
+	 * O(1) live admission transaction: appends 1 immutable Take 0 block, 1 cut.auto clip,
+	 * <=1 acoustic.diar snapshot, and k projected transcript_turns rows in one BEGIN IMMEDIATE.
+	 */
+	admitLiveBlock(
+		meetingId: string,
+		input: {
+			block: MediaBlock
+			autoPlan: CutPlan
+			diarSnapshot?: DiarSnapshot | null
+			projectedTurns: readonly TranscriptTurn[]
+			deferDerived?: boolean
+		},
+	): { revision: number; turns: TranscriptTurn[] } {
+		const ctx = this.getLiveTurnContext(meetingId)
+		if (!ctx) return { revision: 0, turns: [] }
+		const deferDerived = input.deferDerived !== false
+		let nextRevision = 0
+
+		this.transaction(() => {
+			const existingBlock = this.stmt(
+				'SELECT 1 FROM meeting_media_blocks WHERE meeting_id = ? AND seq = ?',
+			).get(meetingId, input.block.seq)
+			if (existingBlock) {
+				const revRow = this.stmt('SELECT transcript_revision FROM meetings WHERE id = ?').get(
+					meetingId,
+				) as { transcript_revision: number } | undefined
+				nextRevision = Number(revRow?.transcript_revision ?? 0)
+				return
+			}
+
+			this.stmt(
+				`INSERT INTO meeting_media_blocks (
+					meeting_id, seq, track, region, first_piece, lo_sample, hi_sample, pieces_json, est_json
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			).run(
+				meetingId,
+				input.block.seq,
+				input.block.track,
+				input.block.region,
+				input.block.first,
+				input.block.pcm[0],
+				input.block.pcm[1],
+				JSON.stringify(input.block.pieces),
+				JSON.stringify(input.block.est),
+			)
+
+			const clipKey = `b-${input.block.seq}`
+			this.stmt(
+				`INSERT OR REPLACE INTO meeting_timeline_lanes (
+					meeting_id, track, lane, clip_key, basis, payload_json
+				) VALUES (?, ?, ?, ?, ?, ?)`,
+			).run(
+				meetingId,
+				input.block.track,
+				'cut.auto',
+				clipKey,
+				computeClipBasis({ seq: input.block.seq, base: input.autoPlan.base }),
+				JSON.stringify(input.autoPlan),
+			)
+
+			if (input.diarSnapshot) {
+				this.stmt(
+					`INSERT OR REPLACE INTO meeting_timeline_lanes (
+						meeting_id, track, lane, clip_key, basis, payload_json
+					) VALUES (?, ?, ?, ?, ?, ?)`,
+				).run(
+					meetingId,
+					input.block.track,
+					'acoustic.diar',
+					clipKey,
+					computeClipBasis({ seq: input.block.seq, pcm: input.block.pcm }),
+					JSON.stringify(input.diarSnapshot),
+				)
+			}
+
+			const maxRow = this.stmt(
+				'SELECT COALESCE(MAX(seq), 0) AS m FROM transcript_turns WHERE meeting_id = ?',
+			).get(meetingId) as { m: number }
+			let rowSeq = Number(maxRow.m)
+
+			const insertTurn = this.stmt(
+				`INSERT INTO transcript_turns (
+					meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms,
+					text, translation, is_final, refined, overlap, paralinguistics_json
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			for (const turn of input.projectedTurns) {
+				rowSeq += 1
+				insertTurn.run(
+					meetingId,
+					turn.id,
+					rowSeq,
+					turn.track,
+					turn.speaker,
+					turn.at,
+					turn.startMs,
+					turn.endMs,
+					turn.text,
+					turn.translation ?? null,
+					turn.final ? 1 : 0,
+					turn.refined ? 1 : 0,
+					turn.overlap ? 1 : 0,
+					turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
+				)
+				ctx.turnCount += 1
+				ctx.recentTurns.push(turn)
+				if (ctx.recentTurns.length > 24) ctx.recentTurns.shift()
+				const trackList = ctx.recentFinalByTrack[turn.track]
+				trackList.push({ seq: rowSeq, turn })
+				if (trackList.length > 8) trackList.shift()
+				if (/[a-zA-Z]{4,}/.test(turn.text)) ctx.hasEn = true
+				if (/[\u4e00-\u9fff]/.test(turn.text)) ctx.hasZh = true
+				if (turn.text) ctx.snippet = turn.text.slice(0, 90)
+			}
+
+			const languages = ctx.hasEn && ctx.hasZh ? '中英' : ctx.hasEn ? 'English' : '中文'
+			this.stmt(
+				`UPDATE meetings
+				 SET snippet = ?, languages = ?, turn_count = ?, transcript_revision = transcript_revision + 1, updated_at = ?
+				 WHERE id = ?`,
+			).run(ctx.snippet, languages, ctx.turnCount, new Date().toISOString(), meetingId)
+
+			const revRow = this.stmt('SELECT transcript_revision FROM meetings WHERE id = ?').get(
+				meetingId,
+			) as { transcript_revision: number } | undefined
+			nextRevision = Number(revRow?.transcript_revision ?? 0)
+
+			if (deferDerived) {
+				this.ftsDirtyMeetings.add(meetingId)
+				this.transcriptMdDirtyMeetings.add(meetingId)
+				this.scheduleDerivedFlush()
+			} else {
+				this.ftsDirtyMeetings.delete(meetingId)
+				this.refreshFtsForMeeting(meetingId)
+			}
+			this.markSyncDirty('meeting', meetingId, 'upsert', false, true)
+		})
+
+		if (!deferDerived) {
+			this.transcriptMdDirtyMeetings.delete(meetingId)
+			atomicWriteFileSync(
+				join(this.meetingDir(ctx.dirName), 'transcript.md'),
+				serializeTranscriptToMarkdown(ctx.title, this.loadAllTurns(meetingId)),
+			)
+		}
+
+		return { revision: nextRevision, turns: [...input.projectedTurns] }
+	}
+
+	/**
+	 * Atomically upsert/delete NLE lane clips and re-project transcript_turns via composeTimeline.
+	 */
+	applyTimelineClipEdits(
+		meetingId: string,
+		input: {
+			upserts?: readonly TimelineClip[]
+			deletes?: ReadonlyArray<{ track: AudioTrack; kind: TimelineLaneKind; key: string }>
+			resolveSpeaker?: ComposeTimelineOptions['resolveSpeaker']
+			rewindProgress?: boolean
+			deferDerived?: boolean
+		},
+	): {
+		revision: number
+		turnCount: number
+		turns: TranscriptTurn[]
+		progressRewound: boolean
+	} | null {
+		const meta = this.db
+			.prepare('SELECT title, dir_name, snippet, transcript_revision FROM meetings WHERE id = ?')
+			.get(meetingId) as
+			{ title: string; dir_name: string; snippet: string; transcript_revision: number } | undefined
+		if (!meta) return null
+
+		let result:
+			| { revision: number; turnCount: number; turns: TranscriptTurn[]; progressRewound: boolean }
+			| undefined
+		this.transaction(() => {
+			if (input.deletes && input.deletes.length > 0) {
+				const delStmt = this.db.prepare(
+					'DELETE FROM meeting_timeline_lanes WHERE meeting_id = ? AND track = ? AND lane = ? AND clip_key = ?',
+				)
+				for (const d of input.deletes) {
+					delStmt.run(meetingId, d.track, d.kind, d.key)
+				}
+			}
+			if (input.upserts && input.upserts.length > 0) {
+				const upsertStmt = this.db.prepare(
+					`INSERT OR REPLACE INTO meeting_timeline_lanes (
+						meeting_id, track, lane, clip_key, basis, payload_json
+					) VALUES (?, ?, ?, ?, ?, ?)`,
+				)
+				for (const clip of input.upserts) {
+					if (!ALLOWED_TIMELINE_LANES.has(clip.kind)) {
+						throw new OpenPlatformValidationError(
+							'INVALID_TIMELINE_LANE',
+							`Unsupported timeline lane: ${clip.kind}`,
+						)
+					}
+					upsertStmt.run(
+						meetingId,
+						clip.track,
+						clip.kind,
+						clip.key,
+						clip.basis,
+						JSON.stringify(clip.value),
+					)
+				}
+			}
+
+			const existingTurns = this.loadAllTurns(meetingId)
+			const prevById = new Map(existingTurns.map((t) => [t.id, t]))
+			const { blocks, clips } = this.loadMeetingTimeline(meetingId)
+
+			const rawProjected = composeTimeline(blocks, clips, {
+				resolveSpeaker: input.resolveSpeaker,
+			})
+			// Carry forward translation/paralinguistics ONLY when the underlying text/audio window is unchanged
+			const enrichments = new Map<string, TurnEnrichment>()
+			for (const nextTurn of rawProjected) {
+				const prev = prevById.get(nextTurn.id)
+				if (!prev) continue
+				const enr: TurnEnrichment = {}
+				if (prev.translation && prev.text === nextTurn.text) {
+					enr.translation = prev.translation
+				}
+				if (
+					prev.paralinguistics &&
+					prev.track === nextTurn.track &&
+					prev.startMs === nextTurn.startMs &&
+					prev.endMs === nextTurn.endMs
+				) {
+					enr.paralinguistics = prev.paralinguistics
+				}
+				if (enr.translation || enr.paralinguistics) {
+					enrichments.set(nextTurn.id, enr)
+				}
+			}
+			const projected = composeTimeline(blocks, clips, {
+				resolveSpeaker: input.resolveSpeaker,
+				enrichments,
+			})
+
+			result = this.commitTranscriptReplacement(meetingId, meta, existingTurns, projected, {
+				rewindProgress: input.rewindProgress,
+			})
+		})
+
+		if (!result) return null
+		if (!input.deferDerived) {
+			this.transcriptMdDirtyMeetings.delete(meetingId)
+			atomicWriteFileSync(
+				join(this.meetingDir(meta.dir_name), 'transcript.md'),
+				serializeTranscriptToMarkdown(meta.title, result.turns),
+			)
+		}
+		return result
+	}
+
+	/**
+	 * Safely attach asynchronous Translation or Audio-Jev enrichment to a projected row
+	 * ONLY if its underlying text / audio bounds still match (never mutates NLE lanes).
+	 */
+	updateTurnEnrichment(
+		meetingId: string,
+		turnId: string,
+		patch: { translation?: string | null; paralinguistics?: TurnParalinguistics | null },
+		guard?: {
+			expectedText?: string
+			expectedStartMs?: number
+			expectedEndMs?: number
+			deferDerived?: boolean
+		},
+	): TranscriptTurn | null {
+		let updated: TranscriptTurn | null = null
+		const deferDerived = Boolean(guard?.deferDerived)
+
+		this.transaction(() => {
+			const current = this.getTurnById(meetingId, turnId)
+			if (!current) return
+			if (guard?.expectedText !== undefined && current.text !== guard.expectedText) return
+			if (guard?.expectedStartMs !== undefined && current.startMs !== guard.expectedStartMs) return
+			if (guard?.expectedEndMs !== undefined && current.endMs !== guard.expectedEndMs) return
+
+			const nextTranslation =
+				patch.translation === undefined
+					? (current.translation ?? null)
+					: patch.translation === null
+						? null
+						: patch.translation
+			const nextPara =
+				patch.paralinguistics === undefined
+					? (current.paralinguistics ?? null)
+					: patch.paralinguistics
+
+			this.stmt(
+				`UPDATE transcript_turns
+				 SET translation = ?, paralinguistics_json = ?
+				 WHERE meeting_id = ? AND id = ?`,
+			).run(nextTranslation, nextPara ? JSON.stringify(nextPara) : null, meetingId, turnId)
+
+			const nextTurn: TranscriptTurn = {
+				...current,
+				...(nextTranslation ? { translation: nextTranslation } : {}),
+				...(nextPara ? { paralinguistics: nextPara } : {}),
+			}
+			if (!nextTranslation) delete nextTurn.translation
+			if (!nextPara) delete nextTurn.paralinguistics
+			updated = nextTurn
+
+			const ctx = this.liveContexts.get(meetingId)
+			if (ctx) {
+				const idx = ctx.recentTurns.findIndex((t) => t.id === turnId)
+				if (idx >= 0) ctx.recentTurns[idx] = nextTurn
+				const tl = ctx.recentFinalByTrack[nextTurn.track]
+				const tidx = tl.findIndex((item) => item.turn.id === turnId)
+				if (tidx >= 0) tl[tidx] = { ...tl[tidx]!, turn: nextTurn }
+			}
+
+			if (deferDerived) {
+				this.ftsDirtyMeetings.add(meetingId)
+				this.transcriptMdDirtyMeetings.add(meetingId)
+				this.scheduleDerivedFlush()
+			} else {
+				this.ftsDirtyMeetings.delete(meetingId)
+				this.refreshFtsForMeeting(meetingId)
+			}
+			this.markSyncDirty('meeting', meetingId, 'upsert', false, true)
+		})
+
+		return updated
+	}
+
 	upsertLiveTurn(
 		meetingId: string,
 		turn: TranscriptTurn,
@@ -5964,9 +6620,61 @@ export class WorkspaceVault {
 			const updateStmt = this.stmt(
 				'UPDATE transcript_turns SET speaker = ? WHERE meeting_id = ? AND id = ?',
 			)
+			const byId = new Map<string, string>()
 			for (const item of updates) {
 				updateStmt.run(item.speaker, meetingId, item.id)
+				byId.set(item.id, item.speaker)
 			}
+
+			// Keep NLE lanes in sync with speaker overrides in the same transaction
+			const { clips } = this.loadMeetingTimeline(meetingId)
+			const upsertLane = this.stmt(
+				`INSERT OR REPLACE INTO meeting_timeline_lanes (
+					meeting_id, track, lane, clip_key, basis, payload_json
+				) VALUES (?, ?, ?, ?, ?, ?)`,
+			)
+			for (const clip of clips) {
+				if (clip.kind === 'cut.auto' || clip.kind === 'cut.ai' || clip.kind === 'cut.user') {
+					let touched = false
+					const nextStarts = clip.value.starts.map((st) => {
+						const nextSpeaker = byId.get(st.id)
+						if (!nextSpeaker || st.speakerOverride === nextSpeaker) return st
+						touched = true
+						return { ...st, speakerOverride: nextSpeaker }
+					})
+					if (touched) {
+						const nextPlan: CutPlan = { ...clip.value, starts: nextStarts }
+						upsertLane.run(
+							meetingId,
+							clip.track,
+							clip.kind,
+							clip.key,
+							computeClipBasis(nextPlan),
+							JSON.stringify(nextPlan),
+						)
+					}
+				} else if (clip.kind === 'take.external' && clip.value.turns) {
+					let touched = false
+					const nextTakeTurns = clip.value.turns.map((tt) => {
+						const nextSpeaker = byId.get(tt.id)
+						if (!nextSpeaker || tt.speaker === nextSpeaker) return tt
+						touched = true
+						return { ...tt, speaker: nextSpeaker }
+					})
+					if (touched) {
+						const nextTake: AlternateTakeClip = { ...clip.value, turns: nextTakeTurns }
+						upsertLane.run(
+							meetingId,
+							clip.track,
+							clip.kind,
+							clip.key,
+							computeClipBasis(nextTake),
+							JSON.stringify(nextTake),
+						)
+					}
+				}
+			}
+
 			this.stmt(
 				'UPDATE meetings SET transcript_revision = transcript_revision + 1, updated_at = ? WHERE id = ?',
 			).run(new Date().toISOString(), meetingId)
@@ -6012,6 +6720,7 @@ export class WorkspaceVault {
 
 		this.transaction(() => {
 			const existingTurns = options?.rewindProgress ? this.loadAllTurns(meetingId) : []
+			this.syncExternalTurnsToNleLanes(meetingId, turns)
 			this.commitTranscriptReplacement(meetingId, meta, existingTurns, turns, {
 				rewindProgress: options?.rewindProgress,
 			})
@@ -6876,13 +7585,20 @@ export class WorkspaceVault {
 			codec: b.codec,
 			...(b.localRelPath ? { relPath: b.localRelPath } : {}),
 		}))
+		const timeline = this.loadMeetingTimeline(meetingId)
+		const timelineData =
+			timeline.blocks.length > 0 || turns.length === 0
+				? timeline
+				: synthesizeTimelineFromLegacyTurns(turns)
 		return {
-			schemaVersion: 2,
+			schemaVersion: 3,
 			meeting: {
 				...summary,
 				artifactCount: syncableArtifactCount,
 			},
 			turns,
+			timelineBlocks: timelineData.blocks,
+			timelineLanes: timelineData.clips,
 			workspace,
 			annotations,
 			notes,
@@ -6902,136 +7618,77 @@ export class WorkspaceVault {
 	private normalizeIncomingBundleDocs(
 		bundle: SyncedMeetingBundle,
 		existingMeetingId: string,
-		isConflictMerge: boolean,
 	): {
 		docs: MeetingDocRecord[]
 		tombstones: MeetingDocTombstone[]
 		docsAuthoritative: boolean
 	} {
-		const isV2 = bundle.schemaVersion === 2 || Array.isArray(bundle.docs)
 		const fallbackTs = bundle.meeting.updatedAt || new Date().toISOString()
-
-		if (bundle.externalContextSections !== undefined) {
-			validateExternalContextSections(bundle.externalContextSections)
-		}
-		if (isV2) {
-			const seen = new Set<string>()
-			let totalBytes = 0
-			const docs: MeetingDocRecord[] = []
-			for (let idx = 0; idx < (bundle.docs ?? []).length; idx++) {
-				const raw = bundle.docs?.[idx]
-				if (!raw || typeof raw !== 'object') {
-					throw new OpenPlatformValidationError('INVALID_BUNDLE_DOC', `Invalid doc at index ${idx}`)
-				}
-				const slug = validateDocSlug(String(raw.slug ?? ''))
-				if (seen.has(slug)) {
-					throw new OpenPlatformValidationError(
-						'DUPLICATE_DOC_SLUG',
-						`Duplicate doc slug '${slug}' in synced bundle`,
-					)
-				}
-				seen.add(slug)
-				const kind = validateDocKind(String(raw.kind ?? ''))
-				const content = typeof raw.content === 'string' ? raw.content.replace(/\r\n/g, '\n') : ''
-				const byteLength = Buffer.byteLength(content, 'utf8')
-				if (byteLength > MAX_MEETING_DOC_BYTES) {
-					throw new OpenPlatformPayloadTooLargeError(
-						'DOC_TOO_LARGE',
-						`Synced doc '${slug}' exceeds ${MAX_MEETING_DOC_BYTES} bytes`,
-					)
-				}
-				totalBytes += byteLength
-				if (totalBytes > MAX_MEETING_DOCS_TOTAL_BYTES) {
-					throw new OpenPlatformPayloadTooLargeError(
-						'DOCS_QUOTA_EXCEEDED',
-						`Synced docs for meeting '${existingMeetingId}' exceed ${MAX_MEETING_DOCS_TOTAL_BYTES} bytes`,
-					)
-				}
-				docs.push({
-					meetingId: existingMeetingId,
-					slug,
-					kind,
-					title: (typeof raw.title === 'string' ? raw.title.trim() : '') || slug,
-					content,
-					source: typeof raw.source === 'string' ? raw.source.trim().slice(0, 120) : '',
-					revision: Math.max(1, Number(raw.revision ?? 1) || 1),
-					sortOrder: Number.isFinite(raw.sortOrder) ? Number(raw.sortOrder) : idx + 1,
-					byteLength,
-					...(typeof raw.sourceTranscriptRevision === 'number' &&
-					Number.isInteger(raw.sourceTranscriptRevision) &&
-					raw.sourceTranscriptRevision >= 0
-						? { sourceTranscriptRevision: raw.sourceTranscriptRevision }
-						: {}),
-					createdAt:
-						typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : fallbackTs,
-					updatedAt:
-						typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : fallbackTs,
-				})
+		const seen = new Set<string>()
+		let totalBytes = 0
+		const docs: MeetingDocRecord[] = []
+		for (let idx = 0; idx < (bundle.docs ?? []).length; idx++) {
+			const raw = bundle.docs?.[idx]
+			if (!raw || typeof raw !== 'object') {
+				throw new OpenPlatformValidationError('INVALID_BUNDLE_DOC', `Invalid doc at index ${idx}`)
 			}
-
-			const tombstones: MeetingDocTombstone[] = []
-			for (const rawT of bundle.docTombstones ?? []) {
-				if (!rawT || typeof rawT !== 'object') continue
-				const slug = validateDocSlug(String(rawT.slug ?? ''))
-				if (seen.has(slug)) continue
-				tombstones.push({
-					slug,
-					lastRevision: Math.max(1, Number(rawT.lastRevision ?? 1) || 1),
-					deletedAt:
-						typeof rawT.deletedAt === 'string' && rawT.deletedAt ? rawT.deletedAt : fallbackTs,
-				})
+			const slug = validateDocSlug(String(raw.slug ?? ''))
+			if (seen.has(slug)) {
+				throw new OpenPlatformValidationError(
+					'DUPLICATE_DOC_SLUG',
+					`Duplicate doc slug '${slug}' in synced bundle`,
+				)
 			}
-			return { docs, tombstones, docsAuthoritative: true }
-		}
-
-		// Backward-compatible v1 historical bundle reader: preserve local non-context docs!
-		const localDocs = this.listMeetingDocs(existingMeetingId)
-		const localNonContext = localDocs.filter((d) => d.kind !== 'context')
-		const localContextSections: ExternalContextSection[] = localDocs
-			.filter((d) => d.kind === 'context')
-			.map((d) => ({
-				id: d.slug,
-				title: d.title,
-				updatedAt: d.updatedAt,
-				content: d.content,
-			}))
-		const validatedRemoteSections =
-			bundle.externalContextSections === undefined
-				? []
-				: validateExternalContextSections(bundle.externalContextSections)
-		const effectiveSections = isConflictMerge
-			? mergeExternalContextSections(validatedRemoteSections, localContextSections)
-			: validatedRemoteSections
-		const seen = new Set(localNonContext.map((d) => d.slug))
-		const convertedContextDocs: MeetingDocRecord[] = []
-		for (let idx = 0; idx < effectiveSections.length; idx++) {
-			const sec = effectiveSections[idx]
-			if (!sec) continue
-			const rawSlug = sec.id.trim().toLowerCase()
-			const slug =
-				DOC_SLUG_PATTERN.test(rawSlug) && !seen.has(rawSlug) ? rawSlug : `legacy-context-${idx + 1}`
 			seen.add(slug)
-			const content = sec.content.replace(/\r\n/g, '\n')
-			const ts = sec.updatedAt || fallbackTs
-			convertedContextDocs.push({
+			const kind = validateDocKind(String(raw.kind ?? ''))
+			const content = typeof raw.content === 'string' ? raw.content.replace(/\r\n/g, '\n') : ''
+			const byteLength = Buffer.byteLength(content, 'utf8')
+			if (byteLength > MAX_MEETING_DOC_BYTES) {
+				throw new OpenPlatformPayloadTooLargeError(
+					'DOC_TOO_LARGE',
+					`Synced doc '${slug}' exceeds ${MAX_MEETING_DOC_BYTES} bytes`,
+				)
+			}
+			totalBytes += byteLength
+			if (totalBytes > MAX_MEETING_DOCS_TOTAL_BYTES) {
+				throw new OpenPlatformPayloadTooLargeError(
+					'DOCS_QUOTA_EXCEEDED',
+					`Synced docs for meeting '${existingMeetingId}' exceed ${MAX_MEETING_DOCS_TOTAL_BYTES} bytes`,
+				)
+			}
+			docs.push({
 				meetingId: existingMeetingId,
 				slug,
-				kind: 'context',
-				title: sec.title?.trim() || slug,
+				kind,
+				title: (typeof raw.title === 'string' ? raw.title.trim() : '') || slug,
 				content,
-				source: 'legacy-context',
-				revision: 1,
-				sortOrder: idx + 1,
-				byteLength: Buffer.byteLength(content, 'utf8'),
-				createdAt: ts,
-				updatedAt: ts,
+				source: typeof raw.source === 'string' ? raw.source.trim().slice(0, 120) : '',
+				revision: Math.max(1, Number(raw.revision ?? 1) || 1),
+				sortOrder: Number.isFinite(raw.sortOrder) ? Number(raw.sortOrder) : idx + 1,
+				byteLength,
+				...(typeof raw.sourceTranscriptRevision === 'number' &&
+				Number.isInteger(raw.sourceTranscriptRevision) &&
+				raw.sourceTranscriptRevision >= 0
+					? { sourceTranscriptRevision: raw.sourceTranscriptRevision }
+					: {}),
+				createdAt: typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : fallbackTs,
+				updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : fallbackTs,
 			})
 		}
-		return {
-			docs: [...convertedContextDocs, ...localNonContext],
-			tombstones: this.listMeetingDocTombstones(existingMeetingId),
-			docsAuthoritative: false,
+
+		const tombstones: MeetingDocTombstone[] = []
+		for (const rawT of bundle.docTombstones ?? []) {
+			if (!rawT || typeof rawT !== 'object') continue
+			const slug = validateDocSlug(String(rawT.slug ?? ''))
+			if (seen.has(slug)) continue
+			tombstones.push({
+				slug,
+				lastRevision: Math.max(1, Number(rawT.lastRevision ?? 1) || 1),
+				deletedAt:
+					typeof rawT.deletedAt === 'string' && rawT.deletedAt ? rawT.deletedAt : fallbackTs,
+			})
 		}
+		return { docs, tombstones, docsAuthoritative: true }
 	}
 
 	private tryAttachConflictKey(
@@ -7049,11 +7706,12 @@ export class WorkspaceVault {
 	}
 
 	applyRemoteMeetingBundle(
-		bundle: SyncedMeetingBundle,
+		rawBundle: SyncedMeetingBundle,
 		cloudVersion: number,
 		contentSha256: string,
 		options?: { isConflictMerge?: boolean; baseHashes?: MeetingResourceHashes },
 	): MeetingDetail {
+		const bundle = normalizeIncomingBundleToV3(rawBundle)
 		const m = bundle.meeting
 		if (!m || typeof m.id !== 'string' || !m.id.trim()) {
 			throw new OpenPlatformValidationError('INVALID_BUNDLE', 'Synced bundle missing meeting.id')
@@ -7097,7 +7755,7 @@ export class WorkspaceVault {
 		}
 
 		const { docs: normalizedDocs, tombstones: normalizedTombstones } =
-			this.normalizeIncomingBundleDocs(bundle, m.id, Boolean(options?.isConflictMerge))
+			this.normalizeIncomingBundleDocs(bundle, m.id)
 
 		const parentRow = m.parentMeetingId
 			? (this.db.prepare('SELECT id, title FROM meetings WHERE id = ?').get(m.parentMeetingId) as
@@ -7365,6 +8023,7 @@ export class WorkspaceVault {
 				insertTomb.run(m.id, tomb.slug, tomb.lastRevision, tomb.deletedAt)
 			}
 
+			this.writeMeetingTimelineInTx(m.id, bundle.timelineBlocks, bundle.timelineLanes)
 			this.db.prepare('DELETE FROM transcript_turns WHERE meeting_id = ?').run(m.id)
 			const insertTurn = this.db.prepare(
 				`INSERT INTO transcript_turns (
@@ -7475,7 +8134,7 @@ export class WorkspaceVault {
 				options?.baseHashes ??
 				computeBundleResourceHashes({
 					...bundle,
-					schemaVersion: 2,
+					schemaVersion: 3,
 					meeting: {
 						...m,
 						tagIds: validTagIds,

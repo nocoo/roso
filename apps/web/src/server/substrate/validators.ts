@@ -427,6 +427,8 @@ export function computeMeetingResourceHashes(input: {
 	metaScalars: Record<string, unknown>
 	metadata?: Record<string, unknown>
 	turns: readonly TranscriptTurn[]
+	timelineBlocks?: readonly unknown[]
+	timelineLanes?: readonly unknown[]
 	notes: PostMeetingNotes
 	docs: readonly MeetingDocRecord[]
 }): MeetingResourceHashes {
@@ -445,22 +447,29 @@ export function computeMeetingResourceHashes(input: {
 			source: doc.source,
 		})
 	}
+	const normalizedTurns = input.turns.map((t) => ({
+		id: t.id,
+		track: t.track,
+		speaker: t.speaker,
+		startMs: t.startMs,
+		endMs: t.endMs,
+		text: t.text,
+		translation: t.translation ?? '',
+		overlap: Boolean(t.overlap),
+		paralinguistics: t.paralinguistics ?? null,
+	}))
+	const transcriptHash =
+		input.timelineBlocks !== undefined || input.timelineLanes !== undefined
+			? sha256Hex({
+					turns: normalizedTurns,
+					blocks: input.timelineBlocks ?? [],
+					lanes: input.timelineLanes ?? [],
+				})
+			: sha256Hex(normalizedTurns)
 	return {
 		metaScalarHash: sha256Hex(input.metaScalars),
 		metaKeyHashes,
-		transcriptHash: sha256Hex(
-			input.turns.map((t) => ({
-				id: t.id,
-				track: t.track,
-				speaker: t.speaker,
-				startMs: t.startMs,
-				endMs: t.endMs,
-				text: t.text,
-				translation: t.translation ?? '',
-				overlap: Boolean(t.overlap),
-				paralinguistics: t.paralinguistics ?? null,
-			})),
-		),
+		transcriptHash,
 		notesHash: sha256Hex(input.notes),
 		docHashes,
 	}

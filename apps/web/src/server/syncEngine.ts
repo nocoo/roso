@@ -16,7 +16,6 @@ import {
 	MAX_METADATA_BYTES,
 	OpenPlatformPayloadTooLargeError,
 	OpenPlatformValidationError,
-	validateExternalContextSections,
 } from '../shared/contextSections.ts'
 import type {
 	CloudSyncDevice,
@@ -35,6 +34,7 @@ import type { AppSettingsStore } from './appSettings.ts'
 import { MAX_MEETING_DOC_BYTES, MAX_MEETING_DOCS_TOTAL_BYTES } from './substrate/validators.ts'
 import {
 	computeBundleResourceHashes,
+	normalizeIncomingBundleToV3,
 	type SyncedMeetingBundle,
 	type SyncedVaultAiThreadBundle,
 	type WorkspaceVault,
@@ -585,7 +585,7 @@ export class CloudSyncEngine {
 		}
 		const buf = Buffer.from(await res.arrayBuffer())
 		const raw = buf[0] === 0x1f && buf[1] === 0x8b ? gunzipSync(buf) : buf
-		return JSON.parse(raw.toString('utf8')) as SyncedMeetingBundle
+		return normalizeIncomingBundleToV3(JSON.parse(raw.toString('utf8')))
 	}
 
 	private async uploadBundle(meetingId: string, bundle: SyncedMeetingBundle): Promise<string> {
@@ -857,33 +857,10 @@ export class CloudSyncEngine {
 	}
 
 	private extractBundleDocs(bundle: SyncedMeetingBundle): MeetingDocRecord[] {
-		if (bundle.docs !== undefined) {
-			if (!Array.isArray(bundle.docs)) {
-				throw new OpenPlatformValidationError('INVALID_BUNDLE_DOCS', 'docs must be an array')
-			}
-			if (bundle.externalContextSections !== undefined) {
-				validateExternalContextSections(bundle.externalContextSections)
-			}
-			return bundle.docs
+		if (!Array.isArray(bundle.docs)) {
+			throw new OpenPlatformValidationError('INVALID_BUNDLE_DOCS', 'docs must be an array')
 		}
-		const sections =
-			bundle.externalContextSections === undefined
-				? []
-				: validateExternalContextSections(bundle.externalContextSections)
-		const fallbackTs = bundle.meeting.updatedAt || new Date().toISOString()
-		return sections.map((sec, idx) => ({
-			meetingId: bundle.meeting.id,
-			slug: sec.id.trim().toLowerCase(),
-			kind: 'context' as const,
-			title: sec.title?.trim() || sec.id,
-			content: sec.content.replace(/\r\n/g, '\n'),
-			source: 'legacy-context',
-			revision: 1,
-			sortOrder: idx + 1,
-			byteLength: Buffer.byteLength(sec.content, 'utf8'),
-			createdAt: sec.updatedAt || fallbackTs,
-			updatedAt: sec.updatedAt || fallbackTs,
-		}))
+		return bundle.docs
 	}
 
 	private mergeMeetingConflict(
@@ -976,24 +953,34 @@ export class CloudSyncEngine {
 			scalarWinner = preferRemote ? remote : local
 		}
 
-		// 3. 3-way transcript merge (supports shortened fused transcripts cleanly!)
-		let mergedTurns: SyncedMeetingBundle['turns']
+		// 3. 3-way coherent NLE transcript merge (blocks + lanes + turns move as ONE atomic resource)
+		let transcriptWinner: SyncedMeetingBundle
 		if (localHashes.transcriptHash === remoteHashes.transcriptHash) {
-			mergedTurns = local.turns
+			transcriptWinner = local
 		} else if (baseHashes) {
 			const lTurnsChanged = localHashes.transcriptHash !== baseHashes.transcriptHash
 			const rTurnsChanged = remoteHashes.transcriptHash !== baseHashes.transcriptHash
 			if (!lTurnsChanged && rTurnsChanged) {
-				mergedTurns = remote.turns
+				transcriptWinner = remote
 			} else if (lTurnsChanged && !rTurnsChanged) {
-				mergedTurns = local.turns
+				transcriptWinner = local
 			} else {
-				mergedTurns = preferRemote ? remote.turns : local.turns
-				conflictLosingSnapshots.transcript = preferRemote ? local.turns : remote.turns
+				transcriptWinner = preferRemote ? remote : local
+				const loser = preferRemote ? local : remote
+				conflictLosingSnapshots.transcript = {
+					turns: loser.turns,
+					timelineBlocks: loser.timelineBlocks,
+					timelineLanes: loser.timelineLanes,
+				}
 			}
 		} else {
-			mergedTurns = preferRemote ? remote.turns : local.turns
-			conflictLosingSnapshots.transcript = preferRemote ? local.turns : remote.turns
+			transcriptWinner = preferRemote ? remote : local
+			const loser = preferRemote ? local : remote
+			conflictLosingSnapshots.transcript = {
+				turns: loser.turns,
+				timelineBlocks: loser.timelineBlocks,
+				timelineLanes: loser.timelineLanes,
+			}
 		}
 
 		// 4. 3-way notes & workspace merge
@@ -1019,7 +1006,6 @@ export class CloudSyncEngine {
 		// 5. 3-way docs & docTombstones merge per slug
 		const localDocs = this.extractBundleDocs(local)
 		const remoteDocs = this.extractBundleDocs(remote)
-		const remoteV1Fallback = remote.schemaVersion === 1 && !Array.isArray(remote.docs)
 		const localDocMap = new Map(localDocs.map((d) => [d.slug, d]))
 		const remoteDocMap = new Map(remoteDocs.map((d) => [d.slug, d]))
 		const localTombMap = new Map((local.docTombstones ?? []).map((t) => [t.slug, t]))
@@ -1044,12 +1030,6 @@ export class CloudSyncEngine {
 			const bHash = baseHashes?.docHashes[slug]
 			const lHash = localHashes.docHashes[slug]
 			const rHash = remoteHashes.docHashes[slug]
-
-			// Legacy v1 remote bundle only knows about 'context' docs; preserve local non-context docs
-			if (remoteV1Fallback && lDoc && lDoc.kind !== 'context' && !rDoc) {
-				mergedDocs.push(lDoc)
-				continue
-			}
 
 			if (lDoc && rDoc) {
 				if (lHash === rHash) {
@@ -1196,7 +1176,7 @@ export class CloudSyncEngine {
 		}
 
 		return {
-			schemaVersion: 2,
+			schemaVersion: 3,
 			meeting: {
 				...scalarMeetingWithoutMeta,
 				...(Object.keys(mergedMetaRecord).length > 0 ? { metadata: mergedMetaRecord } : {}),
@@ -1207,7 +1187,9 @@ export class CloudSyncEngine {
 				tagIds: mergedTags,
 				updatedAt: new Date().toISOString(),
 			},
-			turns: mergedTurns,
+			turns: transcriptWinner.turns,
+			timelineBlocks: transcriptWinner.timelineBlocks,
+			timelineLanes: transcriptWinner.timelineLanes,
 			workspace: mergedWorkspace,
 			annotations: [...mergedAnnsMap.values()],
 			notes: notesWinner.notes,

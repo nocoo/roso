@@ -1656,9 +1656,9 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			vault.saveNotes(u1.meeting.id, actNoop.meeting.notes, { clearNotesStale: true })
 			assert.equal(vault.getRosoProgress(u1.meeting.id)?.notesStale, undefined)
 
-			// Bundle export/import & externalKey collision handling across Macs
+			// Bundle export/import (v3 NLE) & externalKey collision handling across Macs
 			const exported = vault.exportMeetingBundle(u1.meeting.id)
-			assert.equal(exported?.schemaVersion, 2)
+			assert.equal(exported?.schemaVersion, 3)
 			assert.ok(exported?.docs?.length)
 			if (!exported) throw new Error('expected exported bundle')
 
@@ -1723,7 +1723,7 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			assert.equal(vault.listSeries().length, seriesBefore)
 			assert.equal(readdirSync(join(vault.rootDir, 'meetings')).length, dirsBefore)
 
-			// Fast-forward remote v2 bundle propagates doc deletions; v1 historical bundle preserves local non-context docs
+			// Fast-forward remote v3 bundle propagates doc deletions; v2 bundle upgrades cleanly at ingress; v1 is retired
 			const ffClean = vault.applyRemoteMeetingBundle({ ...exported, docs: [] }, 4, 'sha-ff-empty')
 			assert.equal(
 				vault
@@ -1731,32 +1731,40 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 					?.content.includes('<!-- roso:external-sections -->'),
 				false,
 			)
-			vault.putMeetingDoc(ffClean.id, {
-				slug: 'verified-report',
-				kind: 'report',
-				title: 'WorkIQ Verified Report',
-				content: '# Verified Findings',
-				source: 'workiq-agent',
-			})
-			const afterV1 = vault.applyRemoteMeetingBundle(
+			const afterV2Upgrade = vault.applyRemoteMeetingBundle(
 				{
 					...exported,
-					schemaVersion: 1,
-					docs: undefined,
-					externalContextSections: [
+					schemaVersion: 2 as unknown as 3,
+					timelineBlocks: undefined as unknown as [],
+					timelineLanes: undefined as unknown as [],
+					turns: [
 						{
-							id: 'prep-v1',
-							title: 'Prep v1',
-							content: 'Legacy v1 context',
-							updatedAt: '2026-12-20T00:00:00.000Z',
+							id: 't-v2-1',
+							at: '00:01',
+							track: 'remote',
+							speaker: '远端-1',
+							text: 'Transition v2 bundle turn.',
+							startMs: 1_000,
+							endMs: 3_000,
+							final: true,
 						},
 					],
 				},
 				5,
-				'sha-v1-compat',
+				'sha-v2-upgrade',
 			)
-			assert.ok(afterV1.docs?.some((d) => d.slug === 'verified-report' && d.kind === 'report'))
-			assert.ok(afterV1.docs?.some((d) => d.slug === 'prep-v1' && d.kind === 'context'))
+			assert.equal(afterV2Upgrade.turns.length, 1)
+			assert.equal(afterV2Upgrade.turns[0]?.text, 'Transition v2 bundle turn.')
+			assert.equal(vault.loadMeetingTimeline(ffClean.id).blocks.length, 1)
+			assert.throws(
+				() =>
+					vault.applyRemoteMeetingBundle(
+						{ ...exported, schemaVersion: 1 as unknown as 3 },
+						6,
+						'sha-v1-retired',
+					),
+				OpenPlatformValidationError,
+			)
 
 			// Stale notes in listAggregatedActions prioritize fresh workspace actions
 			const staleMtg = vault.createMeeting({ title: 'Stale Notes Actions' })
@@ -1834,10 +1842,18 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 					vault.applyRemoteMeetingBundle(
 						{
 							...exported,
-							externalContextSections: null as unknown as [],
+							timelineLanes: [
+								{
+									track: 'remote',
+									kind: 'bogus.lane' as never,
+									key: 'x',
+									basis: 'x',
+									value: {} as never,
+								},
+							],
 						},
 						6,
-						'sha-null-sections',
+						'sha-bad-lane',
 					),
 				OpenPlatformValidationError,
 			)
@@ -2570,6 +2586,152 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			assert.match(mdOnDisk, /HyperCacheToken/)
 		} finally {
 			vault.close()
+			rmSync(root, { recursive: true, force: true })
+		}
+	})
+
+	it('migrates v11 meetings to v12 NLE tables, supports O(1) admitLiveBlock, guarded enrichments, and preserves Take 0 under MCP edits', () => {
+		const root = mkdtempSync(join(tmpdir(), 'roso-v12-nle-'))
+		try {
+			const vaultDir = join(root, 'vault')
+			const vault = new WorkspaceVault(vaultDir)
+			const mtg = vault.createMeeting({ title: 'NLE Migration & MCP Preservation' })
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-hist-1',
+				at: '00:01',
+				track: 'remote',
+				speaker: '远端-1',
+				text: '历史会议原话内容。',
+				startMs: 1_000,
+				endMs: 4_000,
+				final: true,
+			})
+			// Create a real 44-byte WAV header + 3200 bytes PCM (100ms @ 16kHz)
+			const audioDir = join(vault.meetingDir(mtg.dirName), 'audio')
+			mkdirSync(audioDir, { recursive: true })
+			const wavBuf = Buffer.alloc(44 + 3200)
+			wavBuf.write('RIFF', 0, 'ascii')
+			wavBuf.write('WAVE', 8, 'ascii')
+			wavBuf.fill(0x2a, 44)
+			writeFileSync(join(audioDir, 'remote.wav'), wavBuf)
+			vault.close()
+
+			// Downgrade DB schema marker to v11 and drop NLE tables to simulate upgrading an existing user vault
+			const rawDb = new DatabaseSync(join(vaultDir, '.roso', 'roso.sqlite'))
+			rawDb.exec(
+				'DROP TABLE IF EXISTS meeting_timeline_lanes; DROP TABLE IF EXISTS meeting_media_blocks; PRAGMA user_version = 11;',
+			)
+			rawDb.close()
+
+			const upgraded = new WorkspaceVault(vaultDir)
+			try {
+				const tl = upgraded.loadMeetingTimeline(mtg.id)
+				assert.equal(tl.blocks.length, 1)
+				assert.equal(tl.blocks[0]?.pieces.join(''), '历史会议原话内容。')
+				const asset = tl.clips.find((c) => c.kind === 'asset' && c.track === 'remote')
+				assert.ok(asset && asset.kind === 'asset')
+				assert.equal(asset.value.samples, 1600)
+				assert.equal(typeof asset.value.pcmSha256, 'string')
+				assert.equal(asset.value.pcmSha256?.length, 64)
+				assert.equal(upgraded.getSyncEntity('meeting', mtg.id)?.dirty, true)
+
+				// O(1) admitLiveBlock + guarded updateTurnEnrichment
+				const liveMtg = upgraded.createMeeting({ title: 'Live NLE Admission' })
+				const admitted = upgraded.admitLiveBlock(liveMtg.id, {
+					block: {
+						track: 'remote',
+						seq: 1,
+						region: 0,
+						first: 0,
+						pcm: [0, 32_000],
+						pieces: ['测', '试', '内', '容。'],
+						est: [
+							[0, 8_000],
+							[8_000, 16_000],
+							[16_000, 24_000],
+							[24_000, 32_000],
+						],
+					},
+					autoPlan: {
+						base: [0, 4],
+						starts: [{ id: 'cut-1', at: 0, voice: '远端-1', confidence: 0.95, flags: [] }],
+					},
+					projectedTurns: [
+						{
+							id: 'cut-1',
+							at: '00:00',
+							track: 'remote',
+							speaker: '远端-1',
+							text: '测试内容。',
+							startMs: 0,
+							endMs: 2_000,
+							final: true,
+						},
+					],
+					deferDerived: true,
+				})
+				assert.equal(admitted.revision, 1)
+
+				// Guarded enrichment drops mismatched text and applies matching text
+				const dropped = upgraded.updateTurnEnrichment(
+					liveMtg.id,
+					'cut-1',
+					{ translation: 'Stale' },
+					{ expectedText: '不匹配文本' },
+				)
+				assert.equal(dropped, null)
+				const appliedEnr = upgraded.updateTurnEnrichment(
+					liveMtg.id,
+					'cut-1',
+					{ translation: 'Test content.' },
+					{ expectedText: '测试内容。', expectedStartMs: 0, expectedEndMs: 2_000 },
+				)
+				assert.equal(appliedEnr?.translation, 'Test content.')
+
+				// Apply non-destructive text.user clip via applyTimelineClipEdits
+				const edited = upgraded.applyTimelineClipEdits(liveMtg.id, {
+					upserts: [
+						{
+							track: 'remote',
+							kind: 'text.user',
+							key: 'fix-0-2',
+							basis: 'fix',
+							value: { base: [0, 2], display: '校验' },
+						},
+					],
+				})
+				assert.equal(edited?.turns[0]?.text, '校验内容。')
+				assert.equal(edited?.turns[0]?.refined, true)
+				// Translation dropped cleanly because text changed
+				assert.equal(edited?.turns[0]?.translation, undefined)
+
+				// MCP PUT replaces projection via take.external while preserving immutable Take 0 blocks underneath
+				const rev = upgraded.getMeetingRevisions(liveMtg.id)?.transcriptRevision ?? 0
+				const mcpPut = upgraded.putMeetingTranscript(liveMtg.id, {
+					ifMatchRevision: rev,
+					completeSnapshot: true,
+					turns: [
+						{
+							id: 'mcp-1',
+							at: '00:00',
+							track: 'remote',
+							speaker: 'Alice',
+							text: 'External fused transcript.',
+							startMs: 0,
+							endMs: 2_000,
+							final: true,
+						},
+					],
+				})
+				assert.equal(mcpPut.turns[0]?.text, 'External fused transcript.')
+				const tlAfterMcp = upgraded.loadMeetingTimeline(liveMtg.id)
+				assert.equal(tlAfterMcp.blocks.length, 1)
+				assert.equal(tlAfterMcp.blocks[0]?.pieces.join(''), '测试内容。')
+				assert.ok(tlAfterMcp.clips.some((c) => c.kind === 'take.external'))
+			} finally {
+				upgraded.close()
+			}
+		} finally {
 			rmSync(root, { recursive: true, force: true })
 		}
 	})

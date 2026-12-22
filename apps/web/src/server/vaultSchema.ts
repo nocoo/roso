@@ -1,15 +1,17 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { parseExternalContextSections, pickNextSeriesColor } from '../shared/contextSections.ts'
 import {
+	type AudioTrack,
 	type MeetingAttendee,
 	type MeetingDocRecord,
 	type PluginRunRecord,
 	type PostMeetingNotes,
 	SERIES_COLORS,
 	type TranscriptTurn,
+	type TurnParalinguistics,
 	type UserAnnotation,
 	type WorkspaceDocument,
 } from '../shared/types.ts'
@@ -18,8 +20,13 @@ import {
 	reconcileHistoricalActions,
 	serializeMeetingDocToMarkdown,
 } from './substrate/validators.ts'
+import {
+	synthesizeTimelineFromLegacyTurns,
+	TIMELINE_SAMPLE_RATE,
+	type TimelineAsset,
+} from './timeline.ts'
 
-export const VAULT_SCHEMA_VERSION = 11
+export const VAULT_SCHEMA_VERSION = 12
 
 export function extractWorkspaceTextLines(ws: Partial<WorkspaceDocument> | undefined): string[] {
 	if (!ws) return []
@@ -189,6 +196,30 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 			ON transcript_turns (meeting_id, start_ms ASC);
 		CREATE INDEX IF NOT EXISTS idx_turns_meeting_speaker
 			ON transcript_turns (meeting_id, speaker);
+
+		CREATE TABLE IF NOT EXISTS meeting_media_blocks (
+			meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+			seq INTEGER NOT NULL,
+			track TEXT NOT NULL CHECK(track IN ('mic', 'remote')),
+			region INTEGER NOT NULL,
+			first_piece INTEGER NOT NULL,
+			lo_sample INTEGER NOT NULL,
+			hi_sample INTEGER NOT NULL,
+			pieces_json TEXT NOT NULL,
+			est_json TEXT NOT NULL,
+			PRIMARY KEY (meeting_id, seq),
+			UNIQUE (meeting_id, track, first_piece)
+		);
+
+		CREATE TABLE IF NOT EXISTS meeting_timeline_lanes (
+			meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+			track TEXT NOT NULL CHECK(track IN ('mic', 'remote')),
+			lane TEXT NOT NULL,
+			clip_key TEXT NOT NULL,
+			basis TEXT NOT NULL,
+			payload_json TEXT NOT NULL,
+			PRIMARY KEY (meeting_id, track, lane, clip_key)
+		) WITHOUT ROWID;
 
 		CREATE TABLE IF NOT EXISTS annotations (
 			id TEXT PRIMARY KEY,
@@ -1494,6 +1525,183 @@ function migrateToV7Indexes(db: DatabaseSync): void {
 	}
 }
 
+function ensureV12NleTimelineTables(db: DatabaseSync): void {
+	db.exec(`
+		CREATE TABLE IF NOT EXISTS meeting_media_blocks (
+			meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+			seq INTEGER NOT NULL,
+			track TEXT NOT NULL CHECK(track IN ('mic', 'remote')),
+			region INTEGER NOT NULL,
+			first_piece INTEGER NOT NULL,
+			lo_sample INTEGER NOT NULL,
+			hi_sample INTEGER NOT NULL,
+			pieces_json TEXT NOT NULL,
+			est_json TEXT NOT NULL,
+			PRIMARY KEY (meeting_id, seq),
+			UNIQUE (meeting_id, track, first_piece)
+		);
+
+		CREATE TABLE IF NOT EXISTS meeting_timeline_lanes (
+			meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+			track TEXT NOT NULL CHECK(track IN ('mic', 'remote')),
+			lane TEXT NOT NULL,
+			clip_key TEXT NOT NULL,
+			basis TEXT NOT NULL,
+			payload_json TEXT NOT NULL,
+			PRIMARY KEY (meeting_id, track, lane, clip_key)
+		) WITHOUT ROWID;
+	`)
+}
+
+function readWavPcmAssetForMigration(wavPath: string): TimelineAsset | undefined {
+	if (!existsSync(wavPath)) return undefined
+	try {
+		const raw = readFileSync(wavPath)
+		if (raw.byteLength < 44) return undefined
+		const pcm = raw.subarray(44)
+		const samples = Math.floor(pcm.byteLength / 2)
+		const pcmSha256 = createHash('sha256').update(pcm).digest('hex')
+		return { samples, sampleRate: TIMELINE_SAMPLE_RATE, pcmSha256 }
+	} catch {
+		return undefined
+	}
+}
+
+function migrateToV12NleTimeline(
+	db: DatabaseSync,
+	stampVersion: boolean,
+	vaultRootDir?: string,
+): void {
+	db.exec('BEGIN IMMEDIATE')
+	try {
+		ensureV12NleTimelineTables(db)
+
+		const hasTurnsTable = Boolean(
+			db
+				.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transcript_turns'")
+				.get(),
+		)
+		const meetingCols = new Set(
+			(db.prepare('PRAGMA table_info(meetings)').all() as Array<{ name: string }>).map(
+				(c) => c.name,
+			),
+		)
+		const meetingRows =
+			hasTurnsTable && meetingCols.has('id')
+				? (db
+						.prepare(
+							meetingCols.has('dir_name')
+								? 'SELECT id, dir_name FROM meetings'
+								: "SELECT id, '' AS dir_name FROM meetings",
+						)
+						.all() as Array<{ id: string; dir_name: string }>)
+				: []
+		const hasBlocksStmt = db.prepare(
+			'SELECT 1 FROM meeting_media_blocks WHERE meeting_id = ? LIMIT 1',
+		)
+		const loadTurnsStmt = hasTurnsTable
+			? db.prepare(
+					`SELECT id, track, speaker, at_clock, start_ms, end_ms, text, translation,
+						is_final, refined, overlap, paralinguistics_json
+					 FROM transcript_turns
+					 WHERE meeting_id = ?
+					 ORDER BY seq ASC`,
+				)
+			: null
+		const insertBlockStmt = db.prepare(
+			`INSERT OR IGNORE INTO meeting_media_blocks (
+				meeting_id, seq, track, region, first_piece, lo_sample, hi_sample, pieces_json, est_json
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		)
+		const insertLaneStmt = db.prepare(
+			`INSERT OR REPLACE INTO meeting_timeline_lanes (
+				meeting_id, track, lane, clip_key, basis, payload_json
+			) VALUES (?, ?, ?, ?, ?, ?)`,
+		)
+		const markDirtyStmt = db.prepare(
+			`INSERT INTO sync_entities (entity_type, entity_id, cloud_version, dirty, updated_at)
+			 VALUES ('meeting', ?, 0, 1, ?)
+			 ON CONFLICT(entity_type, entity_id) DO UPDATE SET dirty = 1, updated_at = excluded.updated_at`,
+		)
+		const nowIso = new Date().toISOString()
+
+		for (const mtg of meetingRows) {
+			if (!loadTurnsStmt || hasBlocksStmt.get(mtg.id)) continue
+			const turnRows = loadTurnsStmt.all(mtg.id) as Array<Record<string, unknown>>
+			if (turnRows.length === 0) continue
+
+			const turns: TranscriptTurn[] = turnRows.map((row) => {
+				const turn: TranscriptTurn = {
+					id: String(row.id),
+					at: String(row.at_clock),
+					track: (row.track === 'mic' ? 'mic' : 'remote') as AudioTrack,
+					speaker: String(row.speaker),
+					text: String(row.text),
+					startMs: Number(row.start_ms),
+					endMs: Number(row.end_ms),
+					final: Number(row.is_final) !== 0,
+				}
+				if (typeof row.translation === 'string' && row.translation.length > 0) {
+					turn.translation = row.translation
+				}
+				if (Number(row.refined) !== 0) turn.refined = true
+				if (Number(row.overlap) !== 0) turn.overlap = true
+				if (typeof row.paralinguistics_json === 'string' && row.paralinguistics_json) {
+					try {
+						turn.paralinguistics = JSON.parse(row.paralinguistics_json) as TurnParalinguistics
+					} catch {
+						// Ignore malformed historical paralinguistics JSON
+					}
+				}
+				return turn
+			})
+
+			const assets: Partial<Record<AudioTrack, TimelineAsset>> = {}
+			if (vaultRootDir && mtg.dir_name) {
+				const audioDir = join(vaultRootDir, 'meetings', mtg.dir_name, 'audio')
+				const micAsset = readWavPcmAssetForMigration(join(audioDir, 'mic.wav'))
+				if (micAsset) assets.mic = micAsset
+				const remoteAsset = readWavPcmAssetForMigration(join(audioDir, 'remote.wav'))
+				if (remoteAsset) assets.remote = remoteAsset
+			}
+
+			const { blocks, clips } = synthesizeTimelineFromLegacyTurns(turns, assets)
+			for (const blk of blocks) {
+				insertBlockStmt.run(
+					mtg.id,
+					blk.seq,
+					blk.track,
+					blk.region,
+					blk.first,
+					blk.pcm[0],
+					blk.pcm[1],
+					JSON.stringify(blk.pieces),
+					JSON.stringify(blk.est),
+				)
+			}
+			for (const clip of clips) {
+				insertLaneStmt.run(
+					mtg.id,
+					clip.track,
+					clip.kind,
+					clip.key,
+					clip.basis,
+					JSON.stringify(clip.value),
+				)
+			}
+			markDirtyStmt.run(mtg.id, nowIso)
+		}
+
+		if (stampVersion) {
+			db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
+		}
+		db.exec('COMMIT')
+	} catch (err) {
+		db.exec('ROLLBACK')
+		throw err
+	}
+}
+
 export function initializeVaultDatabase(db: DatabaseSync, vaultRootDir?: string): void {
 	configureSqlitePragmas(db)
 	const version = getUserVersion(db)
@@ -1509,6 +1717,7 @@ export function initializeVaultDatabase(db: DatabaseSync, vaultRootDir?: string)
 		ensureV9SeriesAndCalendarColumns(db)
 		ensureV10PeopleDirectory(db)
 		ensureV11StatelessSubstrateColumns(db)
+		ensureV12NleTimelineTables(db)
 		return
 	}
 	if (version >= 2 && version < VAULT_SCHEMA_VERSION) {
@@ -1522,12 +1731,18 @@ export function initializeVaultDatabase(db: DatabaseSync, vaultRootDir?: string)
 		if (version < 7) {
 			migrateToV7Indexes(db)
 		}
-		migrateToV11StatelessSubstrate(db, true, vaultRootDir)
+		if (version < 11) {
+			migrateToV11StatelessSubstrate(db, false, vaultRootDir)
+		} else {
+			ensureV11StatelessSubstrateColumns(db)
+		}
+		migrateToV12NleTimeline(db, true, vaultRootDir)
 		return
 	}
 	if (hasLegacyMeetingsTable(db)) {
 		migrateV1ToV2(db)
-		migrateToV11StatelessSubstrate(db, true, vaultRootDir)
+		migrateToV11StatelessSubstrate(db, false, vaultRootDir)
+		migrateToV12NleTimeline(db, true, vaultRootDir)
 		return
 	}
 	createVaultSchemaV2(db)
