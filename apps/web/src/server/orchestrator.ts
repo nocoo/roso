@@ -71,6 +71,8 @@ import {
 	type AtdTickEvent,
 	type DiarizationEvent,
 	type DiarizationStreamClient,
+	type KiwyAlignmentClipResult,
+	type KiwyBatchDiarizationClipResult,
 	shouldAnalyzeTurnAudio,
 	type TurnDetectionStreamClient,
 } from './audioIntel.ts'
@@ -103,6 +105,7 @@ import {
 	type SampleSpan,
 	tokenizeLosslessPieces,
 } from './timeline.ts'
+import { REPAIR_FIRST_CLOSE_BUDGET_MS, runFirstCloseTimelineRepair } from './timelineRepair.ts'
 import {
 	type AdmittedMediaBatch,
 	TrackCaptureController,
@@ -1499,6 +1502,16 @@ export interface OrchestratorOptions {
 		track: AudioTrack
 		speaker: string
 	}) => Promise<TurnParalinguistics | null>
+	diarizeRepairClip?: (input: {
+		wavBuffer: Buffer
+		prefix: string
+		timeoutMs: number
+	}) => Promise<KiwyBatchDiarizationClipResult | null>
+	alignRepairClip?: (input: {
+		wavBuffer: Buffer
+		units: readonly string[]
+		timeoutMs: number
+	}) => Promise<KiwyAlignmentClipResult | null>
 	getReasoningEffort?: () => ReasoningEffort
 	getTranslationReasoningEffort?: () => ReasoningEffort
 	getUiLocale?: () => UiLocale
@@ -1541,6 +1554,8 @@ export class MeetingOrchestrator {
 	private readonly getDiarizationClient?: OrchestratorOptions['getDiarizationClient']
 	private readonly getTurnDetectionClient?: OrchestratorOptions['getTurnDetectionClient']
 	private readonly analyzeTurnParalinguistics?: OrchestratorOptions['analyzeTurnParalinguistics']
+	private readonly diarizeRepairClip?: OrchestratorOptions['diarizeRepairClip']
+	private readonly alignRepairClip?: OrchestratorOptions['alignRepairClip']
 	private readonly getEffort: () => ReasoningEffort
 	private readonly getTranslationEffort: () => ReasoningEffort
 	private readonly getLocale: () => UiLocale
@@ -1908,6 +1923,8 @@ export class MeetingOrchestrator {
 		this.getDiarizationClient = options.getDiarizationClient
 		this.getTurnDetectionClient = options.getTurnDetectionClient
 		this.analyzeTurnParalinguistics = options.analyzeTurnParalinguistics
+		this.diarizeRepairClip = options.diarizeRepairClip
+		this.alignRepairClip = options.alignRepairClip
 		this.getEffort = options.getReasoningEffort ?? (() => 'medium')
 		this.getTranslationEffort = options.getTranslationReasoningEffort ?? (() => 'low')
 		this.getLocale = options.getUiLocale ?? (() => 'zh')
@@ -4798,6 +4815,8 @@ export class MeetingOrchestrator {
 				if (isAborted()) return
 				await this.recoverEmptyRemoteTranscriptIfAvailable(meetingId, captureToken.generation)
 				if (isAborted()) return
+				await this.runFirstCloseRepairIfAvailable(meetingId, captureToken.generation)
+				if (isAborted()) return
 
 				const current = this.vault.getMeeting(meetingId)
 				if (!current) return
@@ -4978,6 +4997,85 @@ export class MeetingOrchestrator {
 		const summary = this.vault.updateMeetingTitle(meetingId, clean)
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
 		return this.vault.getMeeting(meetingId) as MeetingDetail
+	}
+
+	private async runFirstCloseRepairIfAvailable(
+		meetingId: string,
+		captureGen?: number,
+	): Promise<void> {
+		if (!this.diarizeRepairClip && !this.alignRepairClip) return
+		const detail = this.vault.getMeeting(meetingId)
+		if (!detail || detail.turns.length === 0) return
+
+		const beforeRev = detail.transcriptRevision ?? 0
+		const timeline = this.vault.loadMeetingTimeline(meetingId)
+		if (timeline.blocks.length === 0) return
+		const fencedIds = this.vault.getFencedTurnIds(meetingId)
+		let turnSeq = this.vault.getMaxTurnSeq(meetingId)
+
+		const plan = await runFirstCloseTimelineRepair({
+			meetingId,
+			meetingMode: detail.mode,
+			blocks: timeline.blocks,
+			clips: timeline.clips,
+			fencedTurnIds: fencedIds,
+			audioPathForTrack: (track) => this.vault.audioPath(detail.dirName, track),
+			diarizeClip: this.diarizeRepairClip
+				? async (req) => {
+						const res = await this.diarizeRepairClip?.(req)
+						if (!res) throw new Error('diarizeRepairClip unavailable')
+						return res
+					}
+				: undefined,
+			alignClip: this.alignRepairClip
+				? async (req) => {
+						const res = await this.alignRepairClip?.(req)
+						if (!res) throw new Error('alignRepairClip unavailable')
+						return res
+					}
+				: undefined,
+			allocateTurnId: () => `t-${String(++turnSeq).padStart(3, '0')}`,
+			budgetMs: REPAIR_FIRST_CLOSE_BUDGET_MS,
+		})
+		if (plan.upserts.length === 0) return
+
+		await this.runWithWriteLock(meetingId, () => {
+			if (this.discarded.has(meetingId)) return
+			if (
+				captureGen !== undefined &&
+				this.activeCaptures.get(meetingId)?.generation !== captureGen
+			) {
+				return
+			}
+			const latest = this.vault.getMeeting(meetingId)
+			if (!latest || (latest.transcriptRevision ?? 0) !== beforeRev) return
+			const entities = latest.workspace.entities
+			try {
+				const edited = this.vault.applyTimelineClipEdits(meetingId, {
+					upserts: plan.upserts,
+					source: 'ai',
+					rewindProgress: true,
+					resolveSpeaker: ({ track, voice, speakerOverride }) => {
+						if (speakerOverride?.trim()) return speakerOverride.trim()
+						const base = voice?.trim() || (track === 'mic' ? '我' : '远端')
+						return formatSpeakerWithEntities(base, entities)
+					},
+				})
+				if (edited) {
+					this.emit({ type: 'transcript_updated', meetingId, turns: edited.turns })
+					this.emitTelemetry({
+						kind: 'diarization',
+						status: 'ok',
+						label: '会后声纹局部校对完成',
+						detail: `${plan.repairedWindows} 段`,
+						latencyMs: plan.elapsedMs,
+						meetingId,
+					})
+				}
+			} catch {
+				// Non-fatal: fence conflict or validation guard retains live output cleanly
+			}
+		})
 	}
 
 	private async recoverEmptyRemoteTranscriptIfAvailable(

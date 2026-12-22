@@ -50,9 +50,11 @@ import {
 import { handleSubstrateRoute } from './substrate/routes.ts'
 import { SubstrateValidationError } from './substrate/validators.ts'
 import {
+	alignAudioClip,
 	analyzeTurnAudio,
 	connectDiarizationStream,
 	connectTurnDetectionStream,
+	diarizeAudioClip,
 	offlineAudioIntelHealth,
 	probeKiwyAudioIntel,
 } from './audioIntel.ts'
@@ -872,6 +874,34 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					wavPath,
 					startMs,
 					endMs,
+				})
+			},
+			diarizeRepairClip: async ({ wavBuffer, prefix, timeoutMs }) => {
+				const snap = settings.peek()
+				const cfg = snap.audioIntel
+				if (!cfg.enabled || cfg.profile === 'off') return null
+				const health = await checkAudioIntelHealth()
+				if (!health.reachable || !health.diarization.ready) return null
+				return diarizeAudioClip({
+					kiwyBaseUrl: snap.stt.kiwyBaseUrl,
+					model: cfg.diarizationModel,
+					wavBuffer,
+					prefix,
+					timeoutMs,
+				})
+			},
+			alignRepairClip: async ({ wavBuffer, units, timeoutMs }) => {
+				const snap = settings.peek()
+				const cfg = snap.audioIntel
+				if (!cfg.enabled || cfg.profile === 'off') return null
+				const health = await checkAudioIntelHealth()
+				if (!health.reachable) return null
+				return alignAudioClip({
+					kiwyBaseUrl: snap.stt.kiwyBaseUrl,
+					model: 'alignment/default',
+					wavBuffer,
+					units,
+					timeoutMs,
 				})
 			},
 			getReasoningEffort: () => settings.peek().llm.reasoningEffort,

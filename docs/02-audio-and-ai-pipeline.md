@@ -69,12 +69,14 @@ stateDiagram-v2
      - **不传多语种 `locales` 数组**：`enhancedMode` 指定模型时传超过 1 个 locale 会返回 HTTP 400 `"Enhanced mode with model requires at most one locale."`；**直接省略 `locales` 字段**即可原生激活 65 语种自动识别（LID）与中英混说（Code-Switching），自动为每句标注 `"locale": "zh"` / `"en"` 与毫秒级 `offsetMilliseconds`。
      - **热词注入字段为 `phraseList.phrases`**：将工作区 `glossary.md` 热词表直接映射进 `phraseList.phrases`（最高支持 10,000 词），实测对专有名词拼写与连字符格式纠偏立竿见影。
 
-### 2.3 说话人区分、Kiwy 本地音频智能与双写持久化（SQLite + `transcript.md`）
+### 2.3 非破坏式多轨时间线（NLE）、Kiwy 样本级分离与会后定向精修
 
-1. **两级说话人区分与 Kiwy 本地音频智能**：
-   - 第一级物理隔离：`track = mic` 恒为 **「我（Me）」**，`track = remote` 为 **「远端（Remote）」**。
-   - 第二级多说话人区分：开启本地音频智能后，Daemon 直接经 `WS ws://127.0.0.1:37070/v1/audio/diarization/realtime`（别名 `diarization/default`）向 **Kiwy** 推流获取实时说话人分离，并在 `lite`/`full` 档位下通过纯 TS RIFF WAV 切片器向 `POST /v1/audio/decisions`（别名 `audio-decision/default`）发送片段字节完成情绪、冲突与语种判断；未启用时则回退由 `MAI-Transcribe-2.5`（或 Kiwy 批量 `stt/default`）在会后校准区分 `远端-1`、`远端-2`……。Rosō 仓内不保留任何 Python ML sidecar 或模型权重。
-2. **双写持久化**：定稿与校准结果写入 `.roso/roso.sqlite` 的 `transcript_turns` 表与 FTS5 索引，并同步刷新 `transcript.md`：
+1. **四层职责与非破坏式多轨模型（Schema v12）**：
+   - **采集与原声层**：`mic`（我）与 `remote`（远端）独立落盘 `16kHz / Mono / Int16LE` WAV，各自维护单调样本轴与不可变 **Take 0 词片块（`meeting_media_blocks`）**；实时 STT 仅提供稳定词片与临时草稿（`hypothesis`），绝不承载切分状态机或强制 200ms 截断。
+   - **Kiwy 本地声学层（`diarization/default`）**：Daemon 通过 `[uint64 LE startSample][Int16LE PCM]` 二进制帧流式推送至 `WS ws://127.0.0.1:37070/v1/audio/diarization/realtime`，接收不可变样本级 `Batch(seq, lo, hi, activity, assignments)`（Nemotron 活动区间 + 本地 ECAPA-TDNN 验证器，缺权重时诚实输出 `voice = null`，绝不伪造顺序 ID）；并支持通过 `POST /v1/audio/decisions`（`audio-decision/default`）异步补充语气/冲突标签。Rosō 仓内零 Python ML 代码与权重。
+   - **纯函数合成器与轨道优先级（`meeting_timeline_lanes`）**：所有编辑与推演以独立轨道落库（`asset` / `acoustic.diar` / `cut.auto` / `cut.ai` / `cut.user` / `timing.align` / `take.asr` / `take.external` / `text.user`），按 `cut.user > cut.ai > cut.auto` 局部覆盖并由纯函数 `composeTimeline()` 投影到只读物化表 `transcript_turns` 与 `transcript.md`。内部诊断分（`confidence` / `flags`）严格留在后端，永不暴露给前端界面。
+   - **会后低置信度定向精修（10s 首关预算）**：录制封口并校验 WAV `pcmSha256` 后，仅针对未受批注/Workspace 引用锁保护（Fence）且低置信度或 `mixed` 的局部窗口（上限 12 窗、单窗 ≤ 15s、总计 ≤ 180s）按需调用 Kiwy `diarization/default` 与 `alignment/default` 写入 `cut.ai` / `timing.align`，未命中或超时则无损保留实时稿；支持基于候选菜单的 `choose_transcript_edit({ candidateId })` 与按需单段 `take.asr` 无损替换。
+2. **物化持久化与派生刷新**：实时阶段优先单事务写入 `meeting_media_blocks` + `meeting_timeline_lanes` + `transcript_turns`，将全量 `transcript.md` 与 FTS 派生刷新延后至封口或显式导出：
 
 ```markdown
 ### [00:03:12] 远端-1 (张三) {#turn-014}

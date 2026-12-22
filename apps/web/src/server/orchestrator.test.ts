@@ -4669,4 +4669,109 @@ describe('MeetingOrchestrator', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('runs targeted low-confidence first-close repair during endMeeting while honoring citation fences and revision CAS', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-repair-'))
+		const vault = new WorkspaceVault(dir)
+		let emitRemote!: (ev: SttTranscriptEvent) => void
+		let diarCalls = 0
+		const manualStt: SttProvider = {
+			id: 'manual-stt',
+			capabilities: {
+				supportsStreaming: true,
+				supportsDiarization: false,
+				supportsHotwords: false,
+				supportedLanguages: ['zh', 'en'],
+			},
+			async createStreamSession(opts) {
+				if (opts.track === 'remote') emitRemote = opts.onEvent
+				return { pushPcm() {}, commit() {}, async close() {} }
+			},
+		}
+		const events: LiveWsEvent[] = []
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => manualStt,
+			getLlmProvider: () => new MockLlmProvider(),
+			diarizeRepairClip: async ({ wavBuffer }) => {
+				diarCalls += 1
+				const samples = Math.floor((wavBuffer.byteLength - 44) / 2)
+				return {
+					model: 'nemotron-3-diarization-8bit',
+					durationSec: samples / 16_000,
+					sampleRate: 16_000,
+					samples,
+					activity: [[0, samples, 'e0:s0']],
+					assignments: [['e0:s0', '远端-1']],
+				}
+			},
+			onEvent: (ev) => events.push(ev),
+			periodicIntervalMs: 60_000,
+		})
+
+		try {
+			const mtg = vault.createMeeting({ title: '会后低置信度修复验证', mode: 'remote' })
+			await orch.startMeeting(mtg.id)
+			// Feed 2s speech + 2.2s silence without live diarization -> admitted as uncovered voice=null
+			for (let i = 0; i < 20; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
+			}
+			emitRemote({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: '第一句缺少实时声纹覆盖。',
+				startMs: 0,
+				endMs: 0,
+			})
+			for (let i = 0; i < 22; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(1600).fill(0))
+			}
+			// Feed second uncovered turn and fence it with a user annotation so repair MUST skip it
+			for (let i = 0; i < 20; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
+			}
+			emitRemote({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: '第二句已被批注引用锁定。',
+				startMs: 0,
+				endMs: 0,
+			})
+			for (let i = 0; i < 22; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(1600).fill(0))
+			}
+			const beforeEnd = vault.getMeeting(mtg.id)!
+			assert.equal(beforeEnd.turns.length, 2)
+			assert.equal(beforeEnd.turns[0]!.speaker, '远端')
+			assert.equal(beforeEnd.turns[1]!.speaker, '远端')
+
+			vault.upsertAnnotation({
+				id: 'ann-fence-1',
+				meetingId: mtg.id,
+				scope: 'transcript',
+				targetId: beforeEnd.turns[1]!.id,
+				quote: '第二句',
+				note: '保留此句',
+				status: 'pending',
+				createdAt: new Date().toISOString(),
+			})
+
+			const ended = await orch.endMeeting(mtg.id)
+			assert.equal(diarCalls, 1)
+			// Turn 1 repaired non-destructively via cut.ai -> '远端-1'; Turn 2 protected by fence -> stays '远端'
+			assert.equal(ended.turns[0]!.speaker, '远端-1')
+			assert.equal(ended.turns[1]!.speaker, '远端')
+			assert.equal('confidence' in ended.turns[0]!, false)
+			assert.equal('flags' in ended.turns[0]!, false)
+			const tl = vault.loadMeetingTimeline(mtg.id)
+			assert.ok(tl.clips.some((c) => c.kind === 'cut.ai'))
+			assert.ok(tl.clips.some((c) => c.kind === 'acoustic.diar' && c.key.startsWith('rev-')))
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })

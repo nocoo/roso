@@ -33,7 +33,7 @@ flowchart LR
         MCP["Embedded MCP Endpoint<br/>(POST /mcp · Streamable HTTP JSON-RPC 2.0)"]
         HTTP["Stateless Substrate REST API<br/>(/api/meetings/*, /audio, /compute/transcribe, /transcript, /notes, /documents/*)"]
         Core["单写者状态与无状态计算内核<br/>Stage-Free CRUD + Capture Lock + Bounded Compute"]
-        Vault["本地存储双核<br/>roso.sqlite (Schema v11) + .md / audio/"]
+        Vault["本地存储双核<br/>roso.sqlite (Schema v12 NLE) + .md / audio/"]
         MCP -->|"Allowlisted Loopback HTTP Only"| HTTP
         HTTP <--> Core <--> Vault
     end

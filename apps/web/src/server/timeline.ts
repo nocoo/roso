@@ -156,11 +156,11 @@ export interface ComposeTimelineOptions {
 }
 
 export function samplesToStartMs(samples: number): number {
-	return Math.max(0, Math.floor((samples * 1000) / TIMELINE_SAMPLE_RATE))
+	return Math.max(0, Math.round((samples * 1000) / TIMELINE_SAMPLE_RATE))
 }
 
 export function samplesToEndMs(samples: number): number {
-	return Math.max(0, Math.ceil((samples * 1000) / TIMELINE_SAMPLE_RATE))
+	return Math.max(0, Math.round((samples * 1000) / TIMELINE_SAMPLE_RATE))
 }
 
 export function msToSamples(ms: number): number {
