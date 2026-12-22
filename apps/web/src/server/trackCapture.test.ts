@@ -395,5 +395,21 @@ describe('TrackCaptureController', () => {
 		})
 		// Must allocate a fresh speaker ID ('远端-2') so prior '远端-1' overrides never transfer to a stranger!
 		assert.equal(plan2.starts[0]!.voice, '远端-2')
+
+		// Revoking an active run's voice (including via assignment-only lo==hi batch) clears cached speakerHint immediately
+		cap.setHypothesis('正在进行的发言草稿')
+		assert.equal(cap.getResidualCaption()?.speakerHint, '远端-2')
+		assert.equal(
+			cap.pushDiarBatch({
+				seq: 2,
+				lo: speechEnd,
+				hi: speechEnd,
+				activity: [],
+				assignments: [['e0:s0', null]],
+			}).length,
+			0,
+		)
+		assert.equal(cap.getCurrentSpeakerHint(), null)
+		assert.equal(cap.getResidualCaption()?.speakerHint, null)
 	})
 })

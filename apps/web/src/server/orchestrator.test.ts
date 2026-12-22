@@ -1872,6 +1872,34 @@ describe('MeetingOrchestrator', () => {
 				.getMeeting(mtg.id)
 				?.turns.find((t) => t.text.includes('Post reset stranger'))
 			assert.equal(postResetTurn?.speaker, '远端-3')
+
+			// Verify assignment revocation clears live interim caption & prevents override from targeting revoked voice
+			sttEmit?.({
+				type: 'hypothesis',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'Live draft before revocation',
+				startMs: 7000,
+				endMs: 7500,
+			})
+			const interimBeforeRevoke = [...events].reverse().find((e) => e.type === 'transcript_interim')
+			assert.equal(
+				interimBeforeRevoke?.type === 'transcript_interim' ? interimBeforeRevoke.turn.speaker : '',
+				'远端-3',
+			)
+			diarEmit?.({
+				type: 'batch',
+				seq: 2,
+				lo: 112000,
+				hi: 112000,
+				activity: [],
+				assignments: [['e0:s0', null]],
+			})
+			const interimAfterRevoke = [...events].reverse().find((e) => e.type === 'transcript_interim')
+			assert.equal(
+				interimAfterRevoke?.type === 'transcript_interim' ? interimAfterRevoke.turn.speaker : '',
+				'远端',
+			)
 		} finally {
 			await orch?.closeAll()
 			vault?.close()

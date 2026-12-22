@@ -2308,10 +2308,11 @@ export class MeetingOrchestrator {
 						? 'recent_run'
 						: 'all_matching')
 
-		const fallbackRaw =
-			input.currentSpeaker?.replace(/\s*\([^)]*\)\s*$/, '').trim() ||
+		const explicitRaw = input.currentSpeaker?.replace(/\s*\([^)]*\)\s*$/, '').trim()
+		const rawKey =
+			explicitRaw ||
+			session?.lastRawSpeakerByTrack[input.track] ||
 			(input.track === 'mic' ? '我' : '远端')
-		const rawKey = session?.lastRawSpeakerByTrack[input.track] || fallbackRaw
 		const rawBase = rawKey.replace(/\s*\([^)]*\)\s*$/, '').trim()
 
 		let updatedCount = 0
@@ -3380,9 +3381,22 @@ export class MeetingOrchestrator {
 		}
 
 		if (ev.type === 'batch') {
-			const admitted = session.captures[session.diarTrack].pushDiarBatch(ev)
+			const diarTrack = session.diarTrack
+			const cap = session.captures[diarTrack]
+			const prevHint = cap.getCurrentSpeakerHint()
+			const admitted = cap.pushDiarBatch(ev)
+			const nextHint = cap.getCurrentSpeakerHint()
+			if (prevHint && nextHint !== prevHint) {
+				if (session.lastRawSpeakerByTrack[diarTrack] === prevHint) {
+					session.lastRawSpeakerByTrack[diarTrack] =
+						nextHint ?? (diarTrack === 'mic' ? '我' : '远端')
+				}
+				if (admitted.length === 0 && cap.getResidualCaption()) {
+					this.emitResidualCaption(session, diarTrack)
+				}
+			}
 			if (admitted.length > 0) {
-				this.commitAdmittedBatches(session, session.diarTrack, admitted)
+				this.commitAdmittedBatches(session, diarTrack, admitted)
 			}
 		}
 	}

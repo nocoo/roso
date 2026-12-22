@@ -142,7 +142,7 @@ export class TrackCaptureController {
 	private readonly diarEpochVoiceMap = new Map<string, string>()
 	private readonly diarUsedVoices = new Set<string>()
 	private readonly diarPrefixNextSeq = new Map<string, number>()
-	private latestCleanSpeakerHint: string | null = null
+	private latestCleanSpeakerHint: { run: string; voice: string } | null = null
 
 	// Bounded trailing context of previous admitted block for seam confidence
 	private prevTail: AdmittedMediaBatch['prevTail'] = null
@@ -230,6 +230,10 @@ export class TrackCaptureController {
 
 	get diarFrontierSamples(): number {
 		return this.diarCoveredThroughSample
+	}
+
+	getCurrentSpeakerHint(): string | null {
+		return this.latestCleanSpeakerHint?.voice ?? null
 	}
 
 	setDiarizationEnabled(enabled: boolean): AdmittedMediaBatch[] {
@@ -485,9 +489,22 @@ export class TrackCaptureController {
 		}
 
 		const ns = (run: string) => `o${this.diarObserverEpoch}:${run}`
+		const revokedVoices = new Set<string>()
 		for (const [run, voice] of batch.assignments) {
 			if (!run) continue
-			this.diarAssignments.set(ns(run), this.scopeVoiceToEpoch(voice))
+			const namespaced = ns(run)
+			const prevVoice = this.diarAssignments.get(namespaced) ?? null
+			const scopedVoice = this.scopeVoiceToEpoch(voice)
+			this.diarAssignments.set(namespaced, scopedVoice)
+			if (scopedVoice === null && prevVoice !== null) {
+				revokedVoices.add(prevVoice)
+			}
+			if (this.latestCleanSpeakerHint?.run === namespaced) {
+				this.latestCleanSpeakerHint = scopedVoice ? { run: namespaced, voice: scopedVoice } : null
+			}
+		}
+		if (this.latestCleanSpeakerHint && revokedVoices.has(this.latestCleanSpeakerHint.voice)) {
+			this.latestCleanSpeakerHint = null
 		}
 
 		for (const [aLo, aHi, run] of batch.activity) {
@@ -497,7 +514,9 @@ export class TrackCaptureController {
 			this.diarActivity.push([s0, s1, namespaced])
 			const assigned = this.diarAssignments.get(namespaced) ?? null
 			if (assigned) {
-				this.latestCleanSpeakerHint = assigned
+				this.latestCleanSpeakerHint = { run: namespaced, voice: assigned }
+			} else if (this.latestCleanSpeakerHint?.run === namespaced) {
+				this.latestCleanSpeakerHint = null
 			}
 		}
 		if (this.diarActivity.length > MAX_RETAINED_ACTIVITY) {
@@ -639,7 +658,7 @@ export class TrackCaptureController {
 			confirmedText: confirmed,
 			hypothesisText: hypothesis,
 			text,
-			speakerHint: this.latestCleanSpeakerHint,
+			speakerHint: this.latestCleanSpeakerHint?.voice ?? null,
 			startMs: samplesToStartMs(startSample),
 			endMs: samplesToEndMs(endSample),
 		}
