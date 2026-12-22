@@ -219,7 +219,7 @@ function buildFallbackDocumentPdf({
 	const pages = []
 	let ops = []
 	let cursorY = PAGE_HEIGHT - MARGIN_TOP
-	const brandTag = `${meta.brand?.name || 'Rosō'} v${meta.brand?.version || '0.3.4'}`
+	const brandTag = `${meta.brand?.name || 'Rosō'} v${meta.brand?.version || '0.4.0'}`
 
 	const drawText = (x, y, text, fontSize, rgb = '0.10 0.10 0.10') => {
 		if (!text) return

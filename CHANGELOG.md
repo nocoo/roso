@@ -2,6 +2,26 @@
 
 All notable changes to Rosō are documented in this file.
 
+## [0.4.0] - 2026-12-22
+
+### Added
+
+- **Non-Destructive NLE Timeline Engine & Schema v12 (`Sync v3`)**: Refactored live recording, post-meeting review, and multi-Mac sync onto an immutable RAW capture block + multi-lane edit model (`meeting_media_blocks`, `meeting_timeline_lanes`: `asset`, `align`, `diar`, `cut.auto`, `cut.ai`, `cut.user`, `text.user`, `take.asr`, `take.external`) with deterministic `composeTimeline()` projection, strict internal-diagnostic isolation from the UI, and automatic Schema v11 -> v12 / Sync v2 -> v3 migration (`28aada7`, `16f52e4`, `661c0eb`, `9d83dfe`, `00b96ed`, `5e54576`, `e55b3b2`, `35bca2f`).
+- **Sample-Indexed Kiwy ECAPA-TDNN Diarization & Overlap Revocation**: Consumed Kiwy's sample-indexed activity/assignment batches (`WS /v1/audio/diarization/realtime`) with epoch-qualified runs, overlap revocation on same-voice conflict, track-scoped speaker overrides, and explicit `Tail` live caption WebSocket events for zero-flicker streaming (`c23a2df`, `f5eb868`, `7855d50`, `94f806c`, `d5fda46`, `478c293`, `01fd5d8`, `0e761d6`).
+- **Targeted Low-Confidence Timeline Repair & Localized Re-ASR (`take.asr`)**: Added post-meeting targeted repair for low-confidence windows (audio-verified Kiwy diarization + forced alignment + strict `choose_transcript_edit` candidate menu) and previewable/confirmable localized re-ASR takes (`POST /api/meetings/:id/turns/:turnId/retranscribe/{preview,apply}`) with optimistic revision locking (`409 STALE_REVISION`), citation fences (`409 FENCED_TURN_PROTECTED`), and Take 0 preservation (`dda678a`, `43e7f08`, `df4be3c`, `b92a486`, `7113920`).
+- **Stateless Substrate, Multi-ASR Review, & Deep Reports**: Added Schema v11 document CAS + Sync v2, stateless WAV transcription compute endpoints, REST/MCP/CLI parity, and Review Multi-ASR & Deep Reports UI (`a35ef4c`, `fd14d8c`, `3d41ee7`, `21b566f`).
+- **Interactive Meeting Whiteboard Plugin**: Added semantic whiteboard graph generation, lazy Mico-style 120Hz pan/zoom/minimap canvas viewer, transcript jump-back, elapsed timer, and retry flow (`4e70a6f`, `b8b8b63`, `d386306`, `0fd4bf0`, `71dea9d`, `fa42d2b`, `d02d4c4`, `df09b37`, `5b3b337`, `5fe9a16`, `dfe7f42`).
+- **Standalone Offline MVVM Mode & Unified Sidebar Performance Console**: Added offline stress-testable MVVM session architecture (`/?offline=1&stress=2000`), virtualized transcript windowing, optimistic UI controls, and a Basalt-styled live performance & telemetry console in the sidebar (`a3bbe46`, `16111ce`, `07f1136`, `1a1cbd7`).
+
+### Performance
+
+- Cut live Chrome CPU usage, SQLite/WAV capture I/O, timer churn, and speaker-rail repaints across Live, Calendar, and Whiteboard views (`44c726b`, `88434f3`, `36dcb5e`, `69a0aba`, `0f433eb`, `dfe7f42`).
+
+### Fixed
+
+- Hardened Cloudflare Sync D1 sequence allocation atomicity and blob deduplication (`368c78d`), MVVM queue/cache ordering (`1523200`, `cbbd06c`, `330a3ab`), L1 coverage and L4 E2E races (`2736880`), and speaker badge padding (`e7b475a`).
+- Pruned dead code and deduplicated shared server helpers (`87ea6c7`), and updated `cf` (`1.2.0`), `vite` (`8.4.4`), `@cloudflare/vite-plugin` (`2.2.0`), `@playwright/test` (`1.66.1`), and `@types/node` (`26.6.12`).
+
 ## [0.3.4] - 2026-12-20
 
 ### Changed
