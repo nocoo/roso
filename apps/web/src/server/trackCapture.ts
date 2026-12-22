@@ -504,56 +504,59 @@ export class TrackCaptureController {
 			}
 		}
 
-		// Replay activity in chronological order, applying revocations at their exact conflict interval
-		// so both [C solo -> A+B revoke] and [A+B revoke -> C solo] are packet-size invariant.
-		const orderedActivity = [...batch.activity].sort(
-			(a, b) => a[0] - b[0] || a[1] - b[1] || a[2].localeCompare(b[2]),
-		)
-		const seenRevokedRuns = new Set<string>()
-		let actIdx = 0
-		while (actIdx < orderedActivity.length) {
-			const curStart = Math.round(orderedActivity[actIdx]![0])
-			const simultaneousGroup: Array<{ s0: number; s1: number; namespaced: string }> = []
-			while (
-				actIdx < orderedActivity.length &&
-				Math.round(orderedActivity[actIdx]![0]) === curStart
-			) {
-				const [aLo, aHi, run] = orderedActivity[actIdx]!
-				const s0 = Math.round(aLo)
-				const s1 = Math.round(aHi)
-				const namespaced = ns(run)
-				this.diarActivity.push([s0, s1, namespaced])
-				simultaneousGroup.push({ s0, s1, namespaced })
-				actIdx += 1
+		// Sweep activity start/end endpoints chronologically to separate true overlap conflicts
+		// from solo intervals, applying each revocation at most once at its conflict boundary.
+		const pendingRevoked = new Map(revokedVoiceByRun)
+		const events: Array<{ pos: number; delta: 1 | -1; run: string }> = []
+		for (const [aLo, aHi, run] of batch.activity) {
+			const s0 = Math.round(aLo)
+			const s1 = Math.round(aHi)
+			const namespaced = ns(run)
+			this.diarActivity.push([s0, s1, namespaced])
+			events.push({ pos: s0, delta: 1, run: namespaced })
+			events.push({ pos: s1, delta: -1, run: namespaced })
+		}
+		events.sort((a, b) => a.pos - b.pos || a.delta - b.delta || a.run.localeCompare(b.run))
+
+		const activeRuns = new Set<string>()
+		let evIdx = 0
+		while (evIdx < events.length) {
+			const curPos = events[evIdx]!.pos
+			while (evIdx < events.length && events[evIdx]!.pos === curPos) {
+				const ev = events[evIdx]!
+				if (ev.delta === 1) activeRuns.add(ev.run)
+				else activeRuns.delete(ev.run)
+				evIdx += 1
 			}
-			let groupRevoked = false
-			for (const item of simultaneousGroup) {
-				const revokedVoice = revokedVoiceByRun.get(item.namespaced)
-				if (revokedVoice) {
-					seenRevokedRuns.add(item.namespaced)
-					groupRevoked = true
+			const nextPos = evIdx < events.length ? events[evIdx]!.pos : curPos
+			if (nextPos <= curPos || activeRuns.size === 0) continue
+
+			if (activeRuns.size >= 2) {
+				for (const activeRun of activeRuns) {
+					const revokedVoice = pendingRevoked.get(activeRun)
+					if (!revokedVoice) continue
+					pendingRevoked.delete(activeRun)
 					if (
-						this.latestCleanSpeakerHint?.run === item.namespaced ||
+						this.latestCleanSpeakerHint?.run === activeRun ||
 						this.latestCleanSpeakerHint?.voice === revokedVoice
 					) {
 						this.latestCleanSpeakerHint = null
 					}
 				}
-			}
-			if (!groupRevoked && simultaneousGroup.length === 1) {
-				const only = simultaneousGroup[0]!
-				const assigned = this.diarAssignments.get(only.namespaced) ?? null
+			} else {
+				const [onlyRun] = activeRuns
+				if (!onlyRun) continue
+				const assigned = this.diarAssignments.get(onlyRun) ?? null
 				if (assigned) {
-					this.latestCleanSpeakerHint = { run: only.namespaced, voice: assigned }
-				} else if (this.latestCleanSpeakerHint?.run === only.namespaced) {
+					this.latestCleanSpeakerHint = { run: onlyRun, voice: assigned }
+				} else if (this.latestCleanSpeakerHint?.run === onlyRun) {
 					this.latestCleanSpeakerHint = null
 				}
 			}
 		}
 
-		// Any revoked run with no activity interval in this batch (e.g. assignment-only lo==hi) clears matching hint
-		for (const [revokedRun, revokedVoice] of revokedVoiceByRun) {
-			if (seenRevokedRuns.has(revokedRun)) continue
+		// Any revocation without an overlap interval in this batch (e.g. assignment-only lo==hi) applies once
+		for (const [revokedRun, revokedVoice] of pendingRevoked) {
 			if (
 				this.latestCleanSpeakerHint?.run === revokedRun ||
 				this.latestCleanSpeakerHint?.voice === revokedVoice

@@ -522,5 +522,74 @@ describe('TrackCaptureController', () => {
 		assert.equal(runPeerRevoke('c_then_ab', false), null)
 		assert.equal(runPeerRevoke('ab_then_c', true), '远端-1')
 		assert.equal(runPeerRevoke('ab_then_c', false), '远端-1')
+
+		// Three-interval case (R5 #1): A+B overlap [16k..24k) -> C solo [24k..32k) -> A solo [32k..40k)
+		// Revocation applies ONCE at overlap; A's later solo interval must NOT replay peer revocation against C
+		const runThreeInterval = (combined: boolean) => {
+			let s = 0
+			const c = new TrackCaptureController({
+				track: 'remote',
+				diarizationEnabled: true,
+				nextBlockSeq: () => ++s,
+			})
+			c.advanceDiarObserverEpoch()
+			c.pushPcm(makeTonePcm(4_000))
+			c.setHypothesis('三段回放测试')
+			c.pushDiarBatch({
+				seq: 1,
+				lo: 0,
+				hi: 16_000,
+				activity: [[0, 16_000, 'e0:s2']],
+				assignments: [
+					['e0:s0', '远端-1'],
+					['e0:s1', '远端-1'],
+					['e0:s2', '远端-1'],
+				],
+			})
+			if (combined) {
+				c.pushDiarBatch({
+					seq: 2,
+					lo: 16_000,
+					hi: 40_000,
+					activity: [
+						[16_000, 24_000, 'e0:s0'],
+						[16_000, 24_000, 'e0:s1'],
+						[24_000, 32_000, 'e0:s2'],
+						[32_000, 40_000, 'e0:s0'],
+					],
+					assignments: [
+						['e0:s0', null],
+						['e0:s1', null],
+						['e0:s2', '远端-1'],
+					],
+				})
+			} else {
+				c.pushDiarBatch({
+					seq: 2,
+					lo: 16_000,
+					hi: 32_000,
+					activity: [
+						[16_000, 24_000, 'e0:s0'],
+						[16_000, 24_000, 'e0:s1'],
+						[24_000, 32_000, 'e0:s2'],
+					],
+					assignments: [
+						['e0:s0', null],
+						['e0:s1', null],
+						['e0:s2', '远端-1'],
+					],
+				})
+				c.pushDiarBatch({
+					seq: 3,
+					lo: 32_000,
+					hi: 40_000,
+					activity: [[32_000, 40_000, 'e0:s0']],
+					assignments: [['e0:s0', null]],
+				})
+			}
+			return c.getResidualCaption()?.speakerHint ?? null
+		}
+		assert.equal(runThreeInterval(true), '远端-1')
+		assert.equal(runThreeInterval(false), '远端-1')
 	})
 })
