@@ -1266,11 +1266,13 @@ export async function runFirstCloseTimelineRepair(input: {
 		const upserts: TimelineClip[] = []
 		let repairedWindows = 0
 		let skippedWindows = 0
+		let budgetExpired = false
 
 		for (let wIdx = 0; wIdx < selection.windows.length; wIdx++) {
 			const win = selection.windows[wIdx]!
 			const remainingMs = deadline - now()
 			if (remainingMs < 50 || budgetController.signal.aborted) {
+				budgetExpired = true
 				skippedWindows += selection.windows.length - wIdx
 				break
 			}
@@ -1278,6 +1280,7 @@ export async function runFirstCloseTimelineRepair(input: {
 			const wavCheck = await getVerifiedWav(win.track)
 			if (!wavCheck.ok) {
 				if (wavCheck.reason === 'budget_exceeded' || now() >= deadline) {
+					budgetExpired = true
 					skippedWindows += selection.windows.length - wIdx
 					break
 				}
@@ -1305,6 +1308,7 @@ export async function runFirstCloseTimelineRepair(input: {
 			}
 
 			if (now() >= deadline || budgetController.signal.aborted) {
+				budgetExpired = true
 				skippedWindows += selection.windows.length - wIdx
 				break
 			}
@@ -1327,7 +1331,6 @@ export async function runFirstCloseTimelineRepair(input: {
 			let diarClipToStage: TimelineClip | null = null
 			let alignClipToStage: TimelineClip | null = null
 			let alignedTimes: SampleSpan[] | null = null
-			let budgetExpired = false
 
 			// 1. Request diarization/default ONLY for deficient voice evidence not yet re-diarized
 			const alreadyReviewedDiar = spansOverlap(
@@ -1419,6 +1422,7 @@ export async function runFirstCloseTimelineRepair(input: {
 			}
 
 			if (budgetExpired || now() >= deadline || budgetController.signal.aborted) {
+				budgetExpired = true
 				skippedWindows += selection.windows.length - wIdx
 				break
 			}
@@ -1498,6 +1502,7 @@ export async function runFirstCloseTimelineRepair(input: {
 
 			// Discard late results if deadline expired during or right after inference
 			if (budgetExpired || now() >= deadline || budgetController.signal.aborted) {
+				budgetExpired = true
 				skippedWindows += selection.windows.length - wIdx
 				break
 			}
@@ -1629,6 +1634,7 @@ export async function runFirstCloseTimelineRepair(input: {
 				finalStarts !== null && evaluateCutImprovement(origRows, finalStarts, win.base[1])
 
 			if (now() >= deadline || budgetController.signal.aborted) {
+				budgetExpired = true
 				skippedWindows += selection.windows.length - wIdx
 				break
 			}
@@ -1662,7 +1668,7 @@ export async function runFirstCloseTimelineRepair(input: {
 			repairedWindows += 1
 		}
 
-		if (now() >= deadline || budgetController.signal.aborted) {
+		if (budgetExpired || now() >= deadline || budgetController.signal.aborted) {
 			return {
 				upserts: [],
 				repairedWindows: 0,
