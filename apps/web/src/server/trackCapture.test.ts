@@ -236,4 +236,164 @@ describe('TrackCaptureController', () => {
 		assert.equal(resumedBatches.length, 1)
 		assert.equal(resumedBatches[0]!.block.first, expectedNextFirst)
 	})
+
+	it('rejects replayed/future batches, preserves forward gaps, accepts frontier assignments, and isolates reconnect voices', () => {
+		let seq = 0
+		const cap = new TrackCaptureController({
+			track: 'remote',
+			diarizationEnabled: true,
+			nextBlockSeq: () => ++seq,
+		})
+		cap.advanceDiarObserverEpoch()
+		cap.pushPcm(makeTonePcm(2_000)) // samplesWritten = 32_000
+		cap.pushStableText('第一句正常测试。')
+
+		// Future batch beyond samplesWritten MUST be rejected without pre-covering unsent audio
+		assert.equal(
+			cap.pushDiarBatch({
+				seq: 1,
+				lo: 0,
+				hi: 48_000,
+				activity: [[0, 48_000, 'e0:s0']],
+				assignments: [['e0:s0', '远端-1']],
+			}).length,
+			0,
+		)
+		assert.equal(cap.diarFrontierSamples, 0)
+
+		// Valid seq=1 covers 0..24000 with voice=null initially, then in-order assignment-only update (lo==hi) assigns 远端-1
+		assert.equal(
+			cap.pushDiarBatch({
+				seq: 1,
+				lo: 0,
+				hi: 24_000,
+				activity: [[0, 24_000, 'e0:s0']],
+				assignments: [['e0:s0', null]],
+			}).length,
+			0,
+		)
+		// Replay of seq=1 MUST be rejected before state mutation (must NOT fabricate simultaneous overlap!)
+		assert.equal(
+			cap.pushDiarBatch({
+				seq: 1,
+				lo: 0,
+				hi: 24_000,
+				activity: [[0, 24_000, 'e0:s0']],
+				assignments: [['e0:s0', '远端-1']],
+			}).length,
+			0,
+		)
+		// Valid seq=2 assignment-only update at frontier lo==hi==24_000
+		assert.equal(
+			cap.pushDiarBatch({
+				seq: 2,
+				lo: 24_000,
+				hi: 24_000,
+				activity: [],
+				assignments: [['e0:s0', '远端-1']],
+			}).length,
+			0,
+		)
+		// Valid seq=3 with a forward gap (28_000..32_000) leaves 24_000..28_000 honestly uncovered (28k/32k = 87.5% < 90%)
+		cap.pushPcm(makeSilentPcm(2_200))
+		assert.equal(
+			cap.pushDiarBatch({
+				seq: 3,
+				lo: 28_000,
+				hi: 32_000,
+				activity: [[28_000, 32_000, 'e0:s0']],
+				assignments: [['e0:s0', '远端-1']],
+			}).length,
+			0,
+		)
+		// Expires cleanly at 5s with the forward gap flagged 'uncovered' and ZERO false overlap from the dropped replay
+		const admitted1 = cap.pushPcm(makeSilentPcm(3_000))
+		assert.equal(admitted1.length, 1)
+		let cid = 0
+		const plan1 = proposeBlockCuts({
+			block: admitted1[0]!.block,
+			diar: admitted1[0]!.diar,
+			voicedSpans: admitted1[0]!.voicedSpans,
+			allocateId: () => `c-${++cid}`,
+		})
+		assert.equal(plan1.starts[0]!.overlap, undefined)
+		assert.deepEqual(admitted1[0]!.diar?.covered, [
+			[0, 24_000],
+			[28_000, 32_000],
+		])
+		assert.equal(plan1.starts[0]!.voice, null)
+
+		// Now verify contiguous in-order assignment-only update (lo==hi) resolves '远端-1' cleanly at 2s
+		const contStart = cap.totalSamples
+		cap.pushPcm(makeTonePcm(1_000))
+		const contEnd = cap.totalSamples
+		cap.pushStableText('连续覆盖验证。')
+		cap.pushPcm(makeSilentPcm(2_200))
+		assert.equal(
+			cap.pushDiarBatch({
+				seq: 4,
+				lo: contStart,
+				hi: contEnd,
+				activity: [[contStart, contEnd, 'e0:s0']],
+				assignments: [['e0:s0', null]],
+			}).length,
+			1,
+		)
+		// In-order assignment-only update at exact frontier lo==hi==contEnd
+		assert.equal(
+			cap.pushDiarBatch({
+				seq: 5,
+				lo: contEnd,
+				hi: contEnd,
+				activity: [],
+				assignments: [['e0:s0', '远端-1']],
+			}).length,
+			0,
+		)
+		const c2Start = cap.totalSamples
+		cap.pushPcm(makeTonePcm(1_000))
+		const c2End = cap.totalSamples
+		cap.pushStableText('已分配声纹。')
+		cap.pushPcm(makeSilentPcm(2_200))
+		const admitted1b = cap.pushDiarBatch({
+			seq: 6,
+			lo: c2Start,
+			hi: c2End,
+			activity: [[c2Start, c2End, 'e0:s0']],
+			assignments: [],
+		})
+		assert.equal(admitted1b.length, 1)
+		const plan1b = proposeBlockCuts({
+			block: admitted1b[0]!.block,
+			diar: admitted1b[0]!.diar,
+			voicedSpans: admitted1b[0]!.voicedSpans,
+			allocateId: () => `c-${++cid}`,
+		})
+		assert.equal(plan1b.starts[0]!.voice, '远端-1')
+		assert.equal(plan1b.starts[0]!.overlap, undefined)
+
+		// Simulate WS reconnect / reset_ok: new verifier restarts at seq=1 and mints '远端-1' for a stranger
+		cap.advanceDiarObserverEpoch()
+		const reconnectStart = cap.totalSamples
+		cap.pushPcm(makeTonePcm(1_500))
+		const speechEnd = cap.totalSamples
+		cap.pushStableText('重连后的新说话人发言。')
+		cap.pushPcm(makeSilentPcm(2_200))
+		const admitted2 = cap.pushDiarBatch({
+			seq: 1,
+			lo: reconnectStart,
+			hi: speechEnd,
+			activity: [[reconnectStart, speechEnd, 'e0:s0']],
+			assignments: [['e0:s0', '远端-1']],
+		})
+		assert.equal(admitted2.length, 1)
+		const plan2 = proposeBlockCuts({
+			block: admitted2[0]!.block,
+			diar: admitted2[0]!.diar,
+			voicedSpans: admitted2[0]!.voicedSpans,
+			allocateId: () => `c-${++cid}`,
+		})
+		// Must allocate a fresh speaker ID ('远端-2') so prior '远端-1' overrides never transfer to a stranger!
+		assert.equal(plan2.starts[0]!.voice, '远端-2')
+	})
 })

@@ -581,6 +581,10 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 			/Worker busy/,
 		)
 
+		assert.deepEqual(parseDiarizationEvent(JSON.stringify({ type: 'reset_ok' })), {
+			type: 'reset_ok',
+		})
+
 		const alignRes = await alignAudioClip({
 			kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
 			wavBuffer: wav,
@@ -589,20 +593,66 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 			fetchFn: (async () =>
 				new Response(
 					JSON.stringify({
+						task: 'align',
 						model: 'qwen3-forced-aligner-0.6b-bf16',
 						duration: 2.0,
-						repaired: false,
-						units: [
-							{ text: 'Hello', start: 0.1, end: 0.8 },
-							{ text: 'world', start: 0.9, end: 1.7 },
+						resolutionMs: 80,
+						speechOnsetMs: 100,
+						speechOffsetMs: 1700,
+						words: [
+							{ unit: 'Hello', startMs: 100, endMs: 800 },
+							{ unit: 'world', startMs: 900, endMs: 1700 },
 						],
+						diagnostics: {
+							unitCount: 2,
+							zeroDurationCount: 0,
+							clampedCount: 0,
+							monotonicRepaired: false,
+							healthScore: 1,
+						},
 					}),
 					{ status: 200 },
 				)) as typeof fetch,
 		})
 		assert.equal(alignRes.repaired, false)
+		assert.equal(alignRes.resolutionMs, 80)
+		assert.equal(alignRes.speechOnsetMs, 100)
+		assert.equal(alignRes.speechOffsetMs, 1700)
 		assert.equal(alignRes.units.length, 2)
+		assert.equal(alignRes.units[0]?.startMs, 100)
+		assert.equal(alignRes.units[0]?.startSec, 0.1)
+		assert.equal(alignRes.units[1]?.endMs, 1700)
 		assert.equal(alignRes.units[1]?.endSec, 1.7)
+
+		const repairedRes = await alignAudioClip({
+			kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
+			wavBuffer: wav,
+			units: ['Hello', 'world'],
+			fetchFn: (async () =>
+				new Response(
+					JSON.stringify({
+						task: 'align',
+						model: 'qwen3-forced-aligner-0.6b-bf16',
+						duration: 2.0,
+						resolutionMs: 80,
+						words: [
+							{ unit: 'Hello', startMs: 100, endMs: 900 },
+							{ unit: 'world', startMs: 900, endMs: 900 },
+						],
+						diagnostics: {
+							unitCount: 2,
+							zeroDurationCount: 1,
+							clampedCount: 1,
+							monotonicRepaired: true,
+							healthScore: 0.5,
+						},
+					}),
+					{ status: 200 },
+				)) as typeof fetch,
+		})
+		assert.equal(repairedRes.repaired, true)
+		assert.equal(repairedRes.diagnostics.monotonicRepaired, true)
+		assert.equal(repairedRes.diagnostics.clampedCount, 1)
 
 		await assert.rejects(
 			() =>

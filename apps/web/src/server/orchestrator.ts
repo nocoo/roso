@@ -3125,6 +3125,9 @@ export class MeetingOrchestrator {
 			session.diarizer = client
 			session.captures[diarTrack].advanceDiarObserverEpoch()
 			session.captures[diarTrack].setDiarizationEnabled(true)
+			if (reconnect) {
+				session.lastRawSpeakerByTrack[diarTrack] = ''
+			}
 			session.diarUsage.sessionsOpened += 1
 			this.emitTelemetry({
 				kind: 'diarization',
@@ -3367,6 +3370,12 @@ export class MeetingOrchestrator {
 				model: 'nemotron-3-8bit',
 				meetingId: session.meetingId,
 			})
+			return
+		}
+
+		if (ev.type === 'reset_ok') {
+			session.captures[session.diarTrack].advanceDiarObserverEpoch()
+			session.lastRawSpeakerByTrack[session.diarTrack] = ''
 			return
 		}
 

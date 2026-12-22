@@ -1498,7 +1498,7 @@ describe('MeetingOrchestrator', () => {
 			})
 
 			await orch.startMeeting(mtg.id)
-			orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
+			orch.ingestPcmFrame(mtg.id, 'remote', createTone(38400))
 			assert.deepEqual(diarPcmOffsets, [0])
 
 			// 1. Nemotron reports sample-indexed Batch with clean speech (0..1.2s) and partial simultaneous overlap (1.2..2.4s)
@@ -1566,9 +1566,9 @@ describe('MeetingOrchestrator', () => {
 			assert.equal(turns[1]?.speaker, '远端-3')
 			assert.equal(turns[1]?.overlap, true)
 
-			// 3. Subsequent frame feeds exact sample offset (1600) rather than ms
+			// 3. Subsequent frame feeds exact sample offset (38400) rather than ms
 			orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
-			assert.deepEqual(diarPcmOffsets, [0, 1600])
+			assert.deepEqual(diarPcmOffsets, [0, 38400])
 
 			const ended = await orch.endMeeting(mtg.id)
 			assert.equal(ended.status, 'completed')
@@ -1818,6 +1818,60 @@ describe('MeetingOrchestrator', () => {
 						e.entry.status === 'error',
 				),
 			)
+
+			// Verify speaker override on pre-reconnect '远端-1' never transfers to a post-reconnect stranger
+			orch.overrideLiveSpeaker(mtg.id, {
+				track: 'remote',
+				currentSpeaker: '远端-1',
+				targetSpeaker: 'Alice',
+				scope: 'future_only',
+			})
+			// Feed post-reconnect audio (48_000..80_000) and emit fresh verifier seq=1 voice='远端-1'
+			orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(32000).fill(1200))
+			diarEmit?.({
+				type: 'batch',
+				seq: 1,
+				lo: 48000,
+				hi: 80000,
+				activity: [[48000, 80000, 'e0:s0']],
+				assignments: [['e0:s0', '远端-1']],
+			})
+			// Emit synthetic turn inside 48_000..80_000 (3000..5000ms) -> must be scoped as '远端-2', NOT 'Alice'
+			sttEmit?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'Post reconnect stranger utterance.',
+				startMs: 3100,
+				endMs: 4900,
+			})
+			const postReconnectTurn = vault
+				.getMeeting(mtg.id)
+				?.turns.find((t) => t.text.includes('Post reconnect stranger'))
+			assert.equal(postReconnectTurn?.speaker, '远端-2')
+			// Also verify reset_ok advances verifier epoch cleanly without reusing '远端-1' or '远端-2'
+			diarEmit?.({ type: 'reset_ok' })
+			orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(32000).fill(1200))
+			diarEmit?.({
+				type: 'batch',
+				seq: 1,
+				lo: 80000,
+				hi: 112000,
+				activity: [[80000, 112000, 'e0:s0']],
+				assignments: [['e0:s0', '远端-1']],
+			})
+			sttEmit?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'Post reset stranger utterance.',
+				startMs: 5100,
+				endMs: 6900,
+			})
+			const postResetTurn = vault
+				.getMeeting(mtg.id)
+				?.turns.find((t) => t.text.includes('Post reset stranger'))
+			assert.equal(postResetTurn?.speaker, '远端-3')
 		} finally {
 			await orch?.closeAll()
 			vault?.close()

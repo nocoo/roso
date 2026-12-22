@@ -139,6 +139,9 @@ export class TrackCaptureController {
 	private diarCoveredSpans: SampleSpan[] = []
 	private diarActivity: DiarActivity[] = []
 	private diarAssignments = new Map<string, string | null>()
+	private readonly diarEpochVoiceMap = new Map<string, string>()
+	private readonly diarUsedVoices = new Set<string>()
+	private readonly diarPrefixNextSeq = new Map<string, number>()
 	private latestCleanSpeakerHint: string | null = null
 
 	// Bounded trailing context of previous admitted block for seam confidence
@@ -164,6 +167,7 @@ export class TrackCaptureController {
 		this.regionStartSample = this.samplesWritten
 		this.lastConsumedEndSample = this.samplesWritten
 		this.lastVoicedSample = this.samplesWritten
+		this.diarLastHi = this.samplesWritten
 	}
 
 	get totalSamples(): number {
@@ -179,12 +183,49 @@ export class TrackCaptureController {
 	}
 
 	/**
-	 * Advance the diarizer observer epoch on every new connection so reused local speaker slots never alias prior runs.
+	 * Advance the diarizer observer epoch on every new connection or reset_ok so reused local
+	 * speaker slots and fresh verifier voice numbers never alias prior runs or speaker overrides.
 	 */
 	advanceDiarObserverEpoch(): void {
 		this.diarObserverEpoch += 1
 		this.diarExpectedSeq = 1
 		this.diarLastHi = this.samplesWritten
+		this.latestCleanSpeakerHint = null
+	}
+
+	private scopeVoiceToEpoch(rawVoice: string | null): string | null {
+		const clean = rawVoice?.trim()
+		if (!clean) return null
+		const epochKey = `${this.diarObserverEpoch}:${clean}`
+		const existing = this.diarEpochVoiceMap.get(epochKey)
+		if (existing) return existing
+
+		let allocated = clean
+		const numbered = clean.match(/^(.*)-(\d+)$/)
+		const prefix = numbered ? numbered[1]! : clean
+		const parsedNum = numbered ? Number(numbered[2]) : null
+
+		if (!this.diarUsedVoices.has(clean)) {
+			if (parsedNum !== null && Number.isInteger(parsedNum)) {
+				this.diarPrefixNextSeq.set(
+					prefix,
+					Math.max(this.diarPrefixNextSeq.get(prefix) ?? 0, parsedNum),
+				)
+			} else {
+				this.diarPrefixNextSeq.set(prefix, Math.max(this.diarPrefixNextSeq.get(prefix) ?? 0, 1))
+			}
+		} else {
+			let nextNum = Math.max(2, (this.diarPrefixNextSeq.get(prefix) ?? 1) + 1)
+			while (this.diarUsedVoices.has(`${prefix}-${nextNum}`)) {
+				nextNum += 1
+			}
+			allocated = `${prefix}-${nextNum}`
+			this.diarPrefixNextSeq.set(prefix, nextNum)
+		}
+
+		this.diarUsedVoices.add(allocated)
+		this.diarEpochVoiceMap.set(epochKey, allocated)
+		return allocated
 	}
 
 	get diarFrontierSamples(): number {
@@ -192,9 +233,6 @@ export class TrackCaptureController {
 	}
 
 	setDiarizationEnabled(enabled: boolean): AdmittedMediaBatch[] {
-		if (enabled && !this.diarEnabled) {
-			this.diarObserverEpoch += 1
-		}
 		this.diarEnabled = enabled
 		if (!enabled) {
 			this.latestCleanSpeakerHint = null
@@ -210,6 +248,7 @@ export class TrackCaptureController {
 		const target = Math.max(this.samplesWritten, Math.round(samples))
 		if (target === this.samplesWritten) return
 		this.samplesWritten = target
+		this.diarLastHi = Math.max(this.diarLastHi, target)
 		if (this.pendingPieces.length === 0) {
 			this.regionStartSample = Math.max(this.regionStartSample, target)
 			this.lastConsumedEndSample = Math.max(this.lastConsumedEndSample, target)
@@ -375,8 +414,9 @@ export class TrackCaptureController {
 
 	/**
 	 * Ingest a sample-indexed Kiwy Batch observation (`lo..hi` half-open samples, epoch-namespaced runs).
-	 * Enforces strictly increasing seq within an observer epoch; gaps or out-of-order batches restart
-	 * the local run namespace and leave missing intervals uncovered.
+	 * Strictly rejects stale/replayed seq, overlapping/regressing ranges, and beyond-sent batches
+	 * BEFORE mutating state. Preserves forward gaps honestly and accepts in-order assignment-only
+	 * updates (`lo === hi === diarLastHi`).
 	 */
 	pushDiarBatch(batch: {
 		seq?: number
@@ -385,34 +425,74 @@ export class TrackCaptureController {
 		activity: readonly DiarActivity[]
 		assignments: readonly DiarAssignment[]
 	}): AdmittedMediaBatch[] {
-		const lo = Math.max(0, Math.round(batch.lo))
-		const hi = Math.max(lo, Math.round(batch.hi))
+		if (
+			!Number.isFinite(batch.lo) ||
+			!Number.isFinite(batch.hi) ||
+			batch.lo < 0 ||
+			batch.hi < batch.lo
+		) {
+			return []
+		}
+		const lo = Math.round(batch.lo)
+		const hi = Math.round(batch.hi)
+
+		// Reject out-of-order or replayed sequence numbers before any state mutation
 		if (batch.seq !== undefined) {
-			if (batch.seq !== this.diarExpectedSeq || (hi > lo && lo < this.diarLastHi)) {
-				this.diarObserverEpoch += 1
+			if (!Number.isInteger(batch.seq) || batch.seq !== this.diarExpectedSeq) {
+				return []
 			}
+		}
+		// Never pre-cover unsent audio beyond actually written PCM samples
+		if (hi > this.samplesWritten) {
+			return []
+		}
+		if (hi === lo) {
+			// Assignment-only updates are accepted only at the current frontier with empty activity
+			if (lo !== this.diarLastHi || batch.activity.length > 0) {
+				return []
+			}
+		} else {
+			// Reject replayed or overlapping sample intervals so stale frames never fabricate simultaneous overlap
+			if (lo < this.diarLastHi) {
+				return []
+			}
+			for (const [aLo, aHi, run] of batch.activity) {
+				if (
+					!run ||
+					!Number.isFinite(aLo) ||
+					!Number.isFinite(aHi) ||
+					Math.round(aHi) <= Math.round(aLo) ||
+					Math.round(aLo) < lo ||
+					Math.round(aHi) > hi
+				) {
+					return []
+				}
+			}
+		}
+
+		if (batch.seq !== undefined) {
 			this.diarExpectedSeq = batch.seq + 1
 		}
 		if (hi > lo) {
-			const clampedHi = Math.min(hi, Math.max(this.samplesWritten, hi))
-			this.diarCoveredSpans.push([lo, clampedHi])
+			// Forward gaps (lo > diarLastHi) remain honestly uncovered
+			this.diarCoveredSpans.push([lo, hi])
 			this.diarCoveredSpans = normalizeSpans(this.diarCoveredSpans)
 			if (this.diarCoveredSpans.length > MAX_RETAINED_COVERAGE) {
 				this.diarCoveredSpans.splice(0, this.diarCoveredSpans.length - MAX_RETAINED_COVERAGE)
 			}
-			this.diarCoveredThroughSample = Math.max(this.diarCoveredThroughSample, clampedHi)
-			this.diarLastHi = Math.max(this.diarLastHi, clampedHi)
+			this.diarCoveredThroughSample = Math.max(this.diarCoveredThroughSample, hi)
+			this.diarLastHi = hi
 		}
 
 		const ns = (run: string) => `o${this.diarObserverEpoch}:${run}`
 		for (const [run, voice] of batch.assignments) {
-			this.diarAssignments.set(ns(run), voice)
+			if (!run) continue
+			this.diarAssignments.set(ns(run), this.scopeVoiceToEpoch(voice))
 		}
 
 		for (const [aLo, aHi, run] of batch.activity) {
-			const s0 = Math.max(lo, Math.round(aLo))
-			const s1 = Math.min(hi, Math.round(aHi))
-			if (s1 <= s0) continue
+			const s0 = Math.round(aLo)
+			const s1 = Math.round(aHi)
 			const namespaced = ns(run)
 			this.diarActivity.push([s0, s1, namespaced])
 			const assigned = this.diarAssignments.get(namespaced) ?? null

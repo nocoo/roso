@@ -62,6 +62,9 @@ export type DiarizationEvent =
 			assignments: DiarizationAssignmentTuple[]
 	  }
 	| {
+			type: 'reset_ok'
+	  }
+	| {
 			type: 'error'
 			message: string
 	  }
@@ -173,6 +176,9 @@ export function parseDiarizationEvent(raw: string): DiarizationEvent | null {
 			activity,
 			assignments,
 		}
+	}
+	if (type === 'reset_ok') {
+		return { type: 'reset_ok' }
 	}
 	if (type === 'error' && typeof parsed.message === 'string') {
 		return {
@@ -765,19 +771,34 @@ export async function diarizeAudioClip(options: {
 
 export interface KiwyAlignmentUnitResult {
 	text: string
+	startMs: number
+	endMs: number
 	startSec: number
 	endSec: number
+}
+
+export interface KiwyAlignmentDiagnostics {
+	unitCount: number
+	zeroDurationCount: number
+	clampedCount: number
+	monotonicRepaired: boolean
+	healthScore: number
 }
 
 export interface KiwyAlignmentClipResult {
 	model: string
 	durationSec: number
+	resolutionMs: number
+	speechOnsetMs: number | null
+	speechOffsetMs: number | null
 	units: KiwyAlignmentUnitResult[]
 	repaired: boolean
+	diagnostics: KiwyAlignmentDiagnostics
 }
 
 /**
  * Call Kiwy POST /v1/audio/alignments on a <= 300s WAV clip with exact lexical units.
+ * Matches Kiwy's real AlignmentResponse wire schema (`words[{unit, startMs, endMs}]` and `diagnostics.monotonicRepaired`).
  */
 export async function alignAudioClip(options: {
 	kiwyBaseUrl: string
@@ -816,27 +837,65 @@ export async function alignAudioClip(options: {
 	const body = (await res.json()) as {
 		model?: string
 		duration?: number
-		repaired?: boolean
-		diagnostics?: { repaired?: boolean }
-		units?: Array<{ text?: string; start?: number; end?: number }>
+		resolutionMs?: number
+		speechOnsetMs?: number | null
+		speechOffsetMs?: number | null
+		words?: Array<{ unit?: string; startMs?: number; endMs?: number }>
+		diagnostics?: {
+			unitCount?: number
+			zeroDurationCount?: number
+			clampedCount?: number
+			monotonicRepaired?: boolean
+			healthScore?: number
+		}
 	}
 	const units: KiwyAlignmentUnitResult[] = []
-	for (const u of Array.isArray(body.units) ? body.units : []) {
+	for (const w of Array.isArray(body.words) ? body.words : []) {
 		if (
-			typeof u.text === 'string' &&
-			typeof u.start === 'number' &&
-			typeof u.end === 'number' &&
-			Number.isFinite(u.start) &&
-			Number.isFinite(u.end)
+			typeof w.unit === 'string' &&
+			typeof w.startMs === 'number' &&
+			typeof w.endMs === 'number' &&
+			Number.isFinite(w.startMs) &&
+			Number.isFinite(w.endMs)
 		) {
-			units.push({ text: u.text, startSec: u.start, endSec: u.end })
+			units.push({
+				text: w.unit,
+				startMs: w.startMs,
+				endMs: w.endMs,
+				startSec: w.startMs / 1000,
+				endSec: w.endMs / 1000,
+			})
 		}
+	}
+	const rawDiag = body.diagnostics
+	const diagnostics: KiwyAlignmentDiagnostics = {
+		unitCount:
+			typeof rawDiag?.unitCount === 'number' && Number.isFinite(rawDiag.unitCount)
+				? rawDiag.unitCount
+				: units.length,
+		zeroDurationCount:
+			typeof rawDiag?.zeroDurationCount === 'number' && Number.isFinite(rawDiag.zeroDurationCount)
+				? rawDiag.zeroDurationCount
+				: 0,
+		clampedCount:
+			typeof rawDiag?.clampedCount === 'number' && Number.isFinite(rawDiag.clampedCount)
+				? rawDiag.clampedCount
+				: 0,
+		monotonicRepaired: Boolean(rawDiag?.monotonicRepaired),
+		healthScore:
+			typeof rawDiag?.healthScore === 'number' && Number.isFinite(rawDiag.healthScore)
+				? rawDiag.healthScore
+				: 1,
 	}
 	return {
 		model: body.model || options.model || 'alignment/default',
 		durationSec: Number(body.duration ?? 0),
+		resolutionMs: Number(body.resolutionMs ?? 80),
+		speechOnsetMs: typeof body.speechOnsetMs === 'number' ? body.speechOnsetMs : null,
+		speechOffsetMs: typeof body.speechOffsetMs === 'number' ? body.speechOffsetMs : null,
 		units,
-		repaired: Boolean(body.repaired || body.diagnostics?.repaired),
+		repaired: Boolean(diagnostics.monotonicRepaired || diagnostics.clampedCount > 0),
+		diagnostics,
 	}
 }
 
