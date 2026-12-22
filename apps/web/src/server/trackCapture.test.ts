@@ -182,4 +182,37 @@ describe('TrackCaptureController', () => {
 		assert.equal(cap.currentRegion, 1)
 		assert.equal(cap.totalSamples, 11 * TIMELINE_SAMPLE_RATE)
 	})
+
+	it('preserves exact RAW words across split chunks, partitions shared receipt brackets, and enforces piece bounds', () => {
+		let seq = 0
+		const cap = new TrackCaptureController({
+			track: 'remote',
+			diarizationEnabled: false,
+			maxBlockPieces: 4,
+			nextBlockSeq: () => ++seq,
+		})
+		cap.pushPcm(makeTonePcm(1_000))
+		cap.pushStableText('hel')
+		cap.pushStableText('lo. next')
+		const closed = cap.closeRegion()
+		assert.equal(closed.length, 2)
+		assert.equal(closed[0]!.block.pieces.join(''), 'hello. ')
+		assert.equal(closed[1]!.block.pieces.join(''), 'next')
+		// Shared bracket partitioned strictly inside [0, 16000]: residual has positive non-collapsed span
+		assert.ok(closed[0]!.block.pcm[1] < 16_000)
+		assert.ok(closed[1]!.block.pcm[0] >= closed[0]!.block.pcm[1])
+		assert.ok(closed[1]!.block.pcm[1] > closed[1]!.block.pcm[0])
+		for (const b of closed) {
+			for (const [eLo, eHi] of b.block.est) {
+				assert.ok(eLo >= b.block.pcm[0] && eHi <= b.block.pcm[1] && eHi >= eLo)
+			}
+		}
+
+		// Punctuation after > maxBlockPieces still caps each emitted block at maxBlockPieces
+		cap.pushPcm(makeTonePcm(2_000))
+		cap.pushStableText('one two three four five six.')
+		cap.pushPcm(makeSilentPcm(2_200))
+		const bounded = cap.closeRegion()
+		assert.ok(bounded.every((b) => b.block.pieces.length <= 4))
+	})
 })

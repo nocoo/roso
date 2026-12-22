@@ -92,7 +92,16 @@ import type {
 	SttStreamSession,
 	SttTranscriptEvent,
 } from './providers.ts'
-import { composeTimeline, computeClipBasis, proposeBlockCuts } from './timeline.ts'
+import {
+	composeTimeline,
+	computeClipBasis,
+	type CutPlan,
+	type MediaBlock,
+	msToSamples,
+	proposeBlockCuts,
+	type SampleSpan,
+	tokenizeLosslessPieces,
+} from './timeline.ts'
 import {
 	type AdmittedMediaBatch,
 	TrackCaptureController,
@@ -1217,7 +1226,9 @@ export function isCrossTrackEcho(
 	remoteInterim?: { text: string; updatedAtMs: number; nowMs: number } | null,
 ): boolean {
 	const micNorm = normalizeEchoText(micText)
-	if (micNorm.length < 2) return false
+	const isPureAscii = /^[\x20-\x7f]+$/.test(micNorm)
+	const minEchoLen = isPureAscii ? 8 : 4
+	if (micNorm.length < minEchoLen) return false
 
 	const windowStart = micStartMs - 2500
 	const windowEnd = micEndMs + 1500
@@ -1343,6 +1354,9 @@ interface ActiveSession {
 	turnSeq: number
 	blockSeq: number
 	captures: Record<AudioTrack, TrackCaptureController>
+	streamEpoch: Record<AudioTrack, number>
+	diarEpoch: number
+	atdEpoch: Record<AudioTrack, number>
 	atdOriginSamples: Record<AudioTrack, number>
 	dirtyTurnsSinceTick: number
 	periodicTimer: ReturnType<typeof setTimeout> | null
@@ -2621,14 +2635,7 @@ export class MeetingOrchestrator {
 					})
 				: null
 
-		let maxTurnSeq = detail.turns.length
-		for (const turn of detail.turns) {
-			const match = turn.id.match(/^t-(\d+)$/)
-			if (match?.[1]) {
-				const parsed = Number.parseInt(match[1], 10)
-				if (parsed > maxTurnSeq) maxTurnSeq = parsed
-			}
-		}
+		const maxTurnSeq = Math.max(detail.turns.length, this.vault.getMaxTurnSeq(meetingId))
 		const lastTurnEndMs = detail.turns.reduce((max, t) => Math.max(max, t.endMs), 0)
 		const existingAudioMs = Math.max(micWriter?.durationMs ?? 0, remoteWriter?.durationMs ?? 0)
 		const accumulatedMs = Math.max(detail.durationSec * 1000, existingAudioMs, lastTurnEndMs)
@@ -2701,6 +2708,7 @@ export class MeetingOrchestrator {
 					track: 'mic',
 					initialSamples: micWriter?.samplesWritten ?? 0,
 					initialNextPiece: this.vault.getTrackNextPieceIndex(meetingId, 'mic'),
+					initialRegion: this.vault.getTrackNextRegion(meetingId, 'mic'),
 					diarizationEnabled: false,
 					nextBlockSeq: allocateBlockSeq,
 					getMinNextPiece: () => this.vault.getTrackNextPieceIndex(meetingId, 'mic'),
@@ -2709,11 +2717,15 @@ export class MeetingOrchestrator {
 					track: 'remote',
 					initialSamples: remoteWriter?.samplesWritten ?? 0,
 					initialNextPiece: this.vault.getTrackNextPieceIndex(meetingId, 'remote'),
+					initialRegion: this.vault.getTrackNextRegion(meetingId, 'remote'),
 					diarizationEnabled: false,
 					nextBlockSeq: allocateBlockSeq,
 					getMinNextPiece: () => this.vault.getTrackNextPieceIndex(meetingId, 'remote'),
 				}),
 			},
+			streamEpoch: { mic: 0, remote: 0 },
+			diarEpoch: 0,
+			atdEpoch: { mic: 0, remote: 0 },
 			atdOriginSamples: {
 				mic: micWriter?.samplesWritten ?? 0,
 				remote: remoteWriter?.samplesWritten ?? 0,
@@ -2864,17 +2876,33 @@ export class MeetingOrchestrator {
 		stt: SttProvider,
 		track: AudioTrack,
 		hotwords: string[],
-	): Promise<SttStreamSession> {
+	): Promise<{ stream: SttStreamSession; epoch: number }> {
+		const epoch = ++session.streamEpoch[track]
 		const stream = await stt.createStreamSession({
 			track,
 			hotwords,
-			onEvent: (ev) => this.handleSttEvent(session, ev),
-			onClose: (info) => this.handleSttClose(session, track, info),
+			onEvent: (ev) => {
+				if (session.streamEpoch[track] !== epoch) return
+				this.handleSttEvent(session, ev)
+			},
+			onClose: (info) => {
+				if (session.streamEpoch[track] !== epoch) return
+				this.handleSttClose(session, track, info)
+			},
 		})
+		if (
+			session.streamEpoch[track] !== epoch ||
+			this.sessions.get(session.meetingId) !== session ||
+			session.paused ||
+			this.discarded.has(session.meetingId)
+		) {
+			await stream.close().catch(() => {})
+			throw new Error(`Stale STT stream open for ${track}`)
+		}
 		session.sttUsage[track].provider = stt.id
 		session.sttUsage[track].model = stt.modelName ?? stt.id
 		session.sttUsage[track].sessionsOpened += 1
-		return stream
+		return { stream, epoch }
 	}
 
 	private async attachSttStreams(
@@ -2884,10 +2912,10 @@ export class MeetingOrchestrator {
 		hotwords: string[],
 	): Promise<void> {
 		if (mode === 'dual' || mode === 'mic') {
-			session.micStt = await this.openTrackSttStream(session, stt, 'mic', hotwords)
+			session.micStt = (await this.openTrackSttStream(session, stt, 'mic', hotwords)).stream
 		}
 		if (mode === 'dual' || mode === 'remote') {
-			session.remoteStt = await this.openTrackSttStream(session, stt, 'remote', hotwords)
+			session.remoteStt = (await this.openTrackSttStream(session, stt, 'remote', hotwords)).stream
 		}
 		const modeLabel =
 			mode === 'dual' ? 'Mix · mic + speaker' : mode === 'mic' ? 'Mic · 麦克风' : 'Speaker · 扬声器'
@@ -2988,12 +3016,19 @@ export class MeetingOrchestrator {
 
 		const stt = this.getStt()
 		const hotwords = this.buildMeetingHotwords(this.vault.getMeetingSummary(session.meetingId))
+		const reconnectBeforeEpoch = session.streamEpoch[track]
 		try {
-			const stream = await this.openTrackSttStream(session, stt, track, hotwords)
+			const { stream, epoch } = await this.openTrackSttStream(session, stt, track, hotwords)
+			const stillWantsTrack =
+				track === 'mic'
+					? session.mode === 'dual' || session.mode === 'mic'
+					: session.mode === 'dual' || session.mode === 'remote'
 			if (
+				session.streamEpoch[track] !== epoch ||
 				session.paused ||
 				this.discarded.has(session.meetingId) ||
-				this.sessions.get(session.meetingId) !== session
+				this.sessions.get(session.meetingId) !== session ||
+				!stillWantsTrack
 			) {
 				await stream.close().catch(() => {})
 				return
@@ -3022,10 +3057,16 @@ export class MeetingOrchestrator {
 				meetingId: session.meetingId,
 			})
 		} catch (err) {
+			const stillWantsTrack =
+				track === 'mic'
+					? session.mode === 'dual' || session.mode === 'mic'
+					: session.mode === 'dual' || session.mode === 'remote'
 			if (
+				session.streamEpoch[track] > reconnectBeforeEpoch + 1 ||
 				session.paused ||
 				this.discarded.has(session.meetingId) ||
-				this.sessions.get(session.meetingId) !== session
+				this.sessions.get(session.meetingId) !== session ||
+				!stillWantsTrack
 			) {
 				return
 			}
@@ -3044,27 +3085,35 @@ export class MeetingOrchestrator {
 	): Promise<void> {
 		if (!this.getDiarizationClient) return
 		const diarTrack = session.diarTrack
+		const epoch = ++session.diarEpoch
 		const prefix = mode === 'mic' ? '参会者' : '远端'
 		try {
 			const client = await this.getDiarizationClient({
 				meetingId: session.meetingId,
 				track: diarTrack,
 				prefix,
-				onEvent: (ev) => this.handleDiarizationEvent(session, ev),
-				onClose: (info) => this.handleDiarizerClose(session, mode, info),
+				onEvent: (ev) => {
+					if (session.diarEpoch !== epoch || session.diarTrack !== diarTrack) return
+					this.handleDiarizationEvent(session, ev)
+				},
+				onClose: (info) => {
+					if (session.diarEpoch !== epoch) return
+					this.handleDiarizerClose(session, mode, info)
+				},
 			})
-			if (!client) {
-				const unblocked = session.captures[diarTrack].setDiarizationEnabled(false)
-				if (unblocked.length > 0) this.commitAdmittedBatches(session, diarTrack, unblocked)
-				return
-			}
 			if (
+				session.diarEpoch !== epoch ||
 				this.sessions.get(session.meetingId) !== session ||
 				session.paused ||
 				this.discarded.has(session.meetingId) ||
 				session.diarTrack !== diarTrack
 			) {
-				await client.close().catch(() => {})
+				await client?.close().catch(() => {})
+				return
+			}
+			if (!client) {
+				const unblocked = session.captures[diarTrack].setDiarizationEnabled(false)
+				if (unblocked.length > 0) this.commitAdmittedBatches(session, diarTrack, unblocked)
 				return
 			}
 			session.diarizer = client
@@ -3079,6 +3128,7 @@ export class MeetingOrchestrator {
 				meetingId: session.meetingId,
 			})
 		} catch (err) {
+			if (session.diarEpoch !== epoch) return
 			session.diarizer = null
 			const unblocked = session.captures[diarTrack].setDiarizationEnabled(false)
 			if (unblocked.length > 0) this.commitAdmittedBatches(session, diarTrack, unblocked)
@@ -3137,25 +3187,33 @@ export class MeetingOrchestrator {
 		reconnect = false,
 	): Promise<void> {
 		if (!this.getTurnDetectionClient) return
+		const epoch = ++session.atdEpoch[track]
 		try {
 			const client = await this.getTurnDetectionClient({
 				meetingId: session.meetingId,
 				track,
-				onTick: (tick) => this.handleAtdTick(session, track, tick),
-				onClose: (info) => this.handleAtdClose(session, track, info),
+				onTick: (tick) => {
+					if (session.atdEpoch[track] !== epoch) return
+					this.handleAtdTick(session, track, tick)
+				},
+				onClose: (info) => {
+					if (session.atdEpoch[track] !== epoch) return
+					this.handleAtdClose(session, track, info)
+				},
 			})
-			if (!client) return
 			const wantsTrack =
 				session.mode === 'dual' ||
 				(session.mode === 'mic' && track === 'mic') ||
 				(session.mode === 'remote' && track === 'remote')
 			if (
+				!client ||
+				session.atdEpoch[track] !== epoch ||
 				this.sessions.get(session.meetingId) !== session ||
 				session.paused ||
 				this.discarded.has(session.meetingId) ||
 				!wantsTrack
 			) {
-				await client.close().catch(() => {})
+				await client?.close().catch(() => {})
 				return
 			}
 			session.atdOriginSamples[track] =
@@ -3349,6 +3407,7 @@ export class MeetingOrchestrator {
 				if (speakerUpdates.length > 0) {
 					const nextTurns = this.vault.updateTurnSpeakersBatch(session.meetingId, speakerUpdates, {
 						deferDerived: !session.paused,
+						source: 'ai',
 					})
 					this.emit({ type: 'transcript_updated', meetingId: session.meetingId, turns: nextTurns })
 				}
@@ -3702,6 +3761,15 @@ export class MeetingOrchestrator {
 			const rawText = batch.block.pieces.join('').trim()
 			if (!rawText) continue
 
+			const autoPlan = proposeBlockCuts({
+				block: batch.block,
+				diar: batch.diar,
+				voicedSpans: batch.voicedSpans,
+				prevTail: batch.prevTail,
+				isDedicatedSingleSourceMic: session.mode === 'dual' && track === 'mic',
+				allocateId: () => `t-${String(++session.turnSeq).padStart(3, '0')}`,
+			})
+
 			const blockStartMs = Math.floor((batch.block.pcm[0] * 1000) / 16000)
 			const blockEndMs = Math.ceil((batch.block.pcm[1] * 1000) / 16000)
 			if (
@@ -3715,6 +3783,15 @@ export class MeetingOrchestrator {
 					session.lastRemoteInterim ? { ...session.lastRemoteInterim, nowMs: Date.now() } : null,
 				)
 			) {
+				// Persist immutable RAW block masked non-destructively so Take 0 piece indexing stays dense
+				this.vault.admitLiveBlock(session.meetingId, {
+					block: batch.block,
+					autoPlan,
+					diarSnapshot: batch.diar,
+					projectedTurns: [],
+					suppressedEcho: true,
+					deferDerived: true,
+				})
 				this.emitTelemetry({
 					kind: 'stt',
 					status: 'ok',
@@ -3724,15 +3801,6 @@ export class MeetingOrchestrator {
 				})
 				continue
 			}
-
-			const autoPlan = proposeBlockCuts({
-				block: batch.block,
-				diar: batch.diar,
-				voicedSpans: batch.voicedSpans,
-				prevTail: batch.prevTail,
-				isDedicatedSingleSourceMic: session.mode === 'dual' && track === 'mic',
-				allocateId: () => `t-${String(++session.turnSeq).padStart(3, '0')}`,
-			})
 
 			const projectedTurns = composeTimeline(
 				[batch.block],
@@ -3758,13 +3826,14 @@ export class MeetingOrchestrator {
 			)
 			if (projectedTurns.length === 0) continue
 
-			this.vault.admitLiveBlock(session.meetingId, {
+			const persisted = this.vault.admitLiveBlock(session.meetingId, {
 				block: batch.block,
 				autoPlan,
 				diarSnapshot: batch.diar,
 				projectedTurns,
 				deferDerived: true,
 			})
+			if (!persisted.inserted) continue
 
 			const lastStart = autoPlan.starts[autoPlan.starts.length - 1]
 			const rawLastSpeaker =
@@ -3875,32 +3944,51 @@ export class MeetingOrchestrator {
 		}
 
 		if (ev.type === 'hypothesis' || ev.type === 'interim') {
+			const hadCaption = session.captures[ev.track].getResidualCaption() !== null
 			session.captures[ev.track].setHypothesis(ev.text)
 			if (ev.text.trim()) {
 				this.markTranscriptActivity(session)
+				this.emitResidualCaption(
+					session,
+					ev.track,
+					ev.type === 'interim'
+						? { speaker: ev.speakerLabel, startMs: ev.startMs, endMs: ev.endMs }
+						: undefined,
+				)
+			} else if (hadCaption) {
+				const remaining = session.captures[ev.track].getResidualCaption()
+				if (remaining) {
+					this.emitResidualCaption(session, ev.track)
+				} else {
+					if (ev.track === 'remote') session.lastRemoteInterim = null
+					const detail = this.vault.getMeeting(session.meetingId)
+					if (detail) {
+						this.emit({
+							type: 'transcript_updated',
+							meetingId: session.meetingId,
+							turns: detail.turns,
+							tails: [{ track: ev.track, turn: null }],
+						})
+					}
+				}
 			}
-			this.emitResidualCaption(
-				session,
-				ev.track,
-				ev.type === 'interim'
-					? { speaker: ev.speakerLabel, startMs: ev.startMs, endMs: ev.endMs }
-					: undefined,
-			)
+			return
+		}
+
+		if (ev.type === 'delta') {
+			if (ev.text.length === 0) return
+			if (ev.text.trim()) this.markTranscriptActivity(session)
+			const admitted = session.captures[ev.track].pushStableText(ev.text)
+			if (admitted.length > 0) {
+				this.commitAdmittedBatches(session, ev.track, admitted)
+			} else if (ev.text.trim()) {
+				this.emitResidualCaption(session, ev.track)
+			}
 			return
 		}
 
 		if (!ev.text.trim()) return
 		this.markTranscriptActivity(session)
-
-		if (ev.type === 'delta') {
-			const admitted = session.captures[ev.track].pushStableText(ev.text)
-			if (admitted.length > 0) {
-				this.commitAdmittedBatches(session, ev.track, admitted)
-			} else {
-				this.emitResidualCaption(session, ev.track)
-			}
-			return
-		}
 
 		// Synthetic pre-segmented final turn (MockSttProvider / offline fixtures)
 		const startMs = Math.max(0, ev.startMs)
@@ -4030,6 +4118,7 @@ export class MeetingOrchestrator {
 				job.turnId,
 				{ translation: clean },
 				{
+					expectedText: job.sourceText,
 					expectedStartMs: job.startMs,
 					expectedEndMs: job.endMs,
 					deferDerived: this.isRecordingActive(meetingId),
@@ -4246,6 +4335,13 @@ export class MeetingOrchestrator {
 			const pausingHelper = session.helperWs
 			session.helperWs = null
 			pausingHelper?.close()
+			session.streamEpoch.mic += 1
+			session.streamEpoch.remote += 1
+			session.diarEpoch += 1
+			session.atdEpoch.mic += 1
+			session.atdEpoch.remote += 1
+			session.micPendingPcm.length = 0
+			session.remotePendingPcm.length = 0
 			await session.micStt?.close()
 			await session.remoteStt?.close()
 			await session.diarizer?.flush().catch(() => {})
@@ -4254,10 +4350,11 @@ export class MeetingOrchestrator {
 			session.micStt = null
 			session.remoteStt = null
 			session.diarizer = null
-			session.captures.mic.setDiarizationEnabled(false)
-			session.captures.remote.setDiarizationEnabled(false)
+			// Close and publish residual regions BEFORE disabling diarization so evidence is used and nothing is dropped
 			this.closeCaptureRegionAndCommit(session, 'mic')
 			this.closeCaptureRegionAndCommit(session, 'remote')
+			session.captures.mic.setDiarizationEnabled(false)
+			session.captures.remote.setDiarizationEnabled(false)
 			this.flushSttUsage(session)
 			this.flushDiarUsage(session)
 		}
@@ -4383,21 +4480,31 @@ export class MeetingOrchestrator {
 		}
 
 		if (wantMic && !session.micStt) {
-			session.micStt = await this.openTrackSttStream(session, stt, 'mic', hotwords)
-		} else if (!wantMic && session.micStt) {
-			const closing = session.micStt
-			session.micStt = null
-			await closing.close().catch(() => {})
+			session.micStt = (await this.openTrackSttStream(session, stt, 'mic', hotwords)).stream
+		} else if (!wantMic) {
+			session.streamEpoch.mic += 1
+			session.micReconnecting = false
+			session.micPendingPcm.length = 0
+			if (session.micStt) {
+				const closing = session.micStt
+				session.micStt = null
+				await closing.close().catch(() => {})
+			}
 			this.closeCaptureRegionAndCommit(session, 'mic')
 			this.flushSttUsage(session, 'mic')
 		}
 
 		if (wantRemote && !session.remoteStt) {
-			session.remoteStt = await this.openTrackSttStream(session, stt, 'remote', hotwords)
-		} else if (!wantRemote && session.remoteStt) {
-			const closing = session.remoteStt
-			session.remoteStt = null
-			await closing.close().catch(() => {})
+			session.remoteStt = (await this.openTrackSttStream(session, stt, 'remote', hotwords)).stream
+		} else if (!wantRemote) {
+			session.streamEpoch.remote += 1
+			session.remoteReconnecting = false
+			session.remotePendingPcm.length = 0
+			if (session.remoteStt) {
+				const closing = session.remoteStt
+				session.remoteStt = null
+				await closing.close().catch(() => {})
+			}
 			this.closeCaptureRegionAndCommit(session, 'remote')
 			this.flushSttUsage(session, 'remote')
 		}
@@ -4405,11 +4512,13 @@ export class MeetingOrchestrator {
 		if (wantMic && !session.micAtd) {
 			await this.attachAtdTrack(session, 'mic')
 		} else if (!wantMic && session.micAtd) {
+			session.atdEpoch.mic += 1
 			await this.closeAtdTrack(session, 'mic')
 		}
 		if (wantRemote && !session.remoteAtd) {
 			await this.attachAtdTrack(session, 'remote')
 		} else if (!wantRemote && session.remoteAtd) {
+			session.atdEpoch.remote += 1
 			await this.closeAtdTrack(session, 'remote')
 		}
 
@@ -4424,10 +4533,12 @@ export class MeetingOrchestrator {
 		const nextDiarTrack: AudioTrack = mode === 'mic' ? 'mic' : 'remote'
 		if (session.diarTrack !== nextDiarTrack) {
 			const prevDiarTrack = session.diarTrack
+			session.diarEpoch += 1
 			const oldDiar = session.diarizer
 			session.diarizer = null
 			await oldDiar?.flush().catch(() => {})
 			await oldDiar?.close().catch(() => {})
+			this.closeCaptureRegionAndCommit(session, prevDiarTrack)
 			const unblocked = session.captures[prevDiarTrack].setDiarizationEnabled(false)
 			if (unblocked.length > 0) this.commitAdmittedBatches(session, prevDiarTrack, unblocked)
 			this.flushDiarUsage(session)
@@ -4519,15 +4630,21 @@ export class MeetingOrchestrator {
 				const endingHelper = session.helperWs
 				session.helperWs = null
 				endingHelper?.close()
+				session.streamEpoch.mic += 1
+				session.streamEpoch.remote += 1
+				session.diarEpoch += 1
+				session.atdEpoch.mic += 1
+				session.atdEpoch.remote += 1
 				await session.micStt?.close().catch(() => {})
 				await session.remoteStt?.close().catch(() => {})
 				await session.diarizer?.flush().catch(() => {})
 				await session.diarizer?.close().catch(() => {})
 				await this.closeAtdStreams(session)
-				session.captures.mic.setDiarizationEnabled(false)
-				session.captures.remote.setDiarizationEnabled(false)
+				// Close and commit residual regions BEFORE disabling diarization so nothing is dropped
 				this.closeCaptureRegionAndCommit(session, 'mic')
 				this.closeCaptureRegionAndCommit(session, 'remote')
+				session.captures.mic.setDiarizationEnabled(false)
+				session.captures.remote.setDiarizationEnabled(false)
 				this.flushSttUsage(session)
 				this.flushDiarUsage(session)
 
@@ -4540,6 +4657,12 @@ export class MeetingOrchestrator {
 				)
 				session.micWriter?.close()
 				session.remoteWriter?.close()
+				this.vault.sealTrackAsset(meetingId, 'mic', this.vault.audioPath(detail.dirName, 'mic'))
+				this.vault.sealTrackAsset(
+					meetingId,
+					'remote',
+					this.vault.audioPath(detail.dirName, 'remote'),
+				)
 				durationSec =
 					audioMs > 0
 						? Math.max(1, Math.round(audioMs / 1000))
@@ -4850,21 +4973,66 @@ export class MeetingOrchestrator {
 				if (latest.turns.some((t) => t.track === 'remote')) return
 
 				const defaultRemoteSpeaker = formatSpeakerWithEntities('远端', latest.workspace.entities)
-				const recovered: TranscriptTurn[] = [
-					...latest.turns,
-					...phrases.map((p, idx) => ({
-						id: `t-rec-${idx + 1}`,
-						at: formatMsClock(p.offsetMs),
-						track: 'remote' as const,
+				let nextBlockSeq = this.vault.getMaxMediaBlockSeq(meetingId)
+				let nextPiece = this.vault.getTrackNextPieceIndex(meetingId, 'remote')
+				const nextRegion = this.vault.getTrackNextRegion(meetingId, 'remote')
+
+				for (let idx = 0; idx < phrases.length; idx++) {
+					const p = phrases[idx]!
+					if (!p.text.trim()) continue
+					const pieces = tokenizeLosslessPieces(p.text)
+					if (pieces.length === 0) continue
+					nextBlockSeq += 1
+					const startMs = Math.max(0, p.offsetMs)
+					const endMs = startMs + Math.max(1, p.durationMs)
+					const lo = msToSamples(startMs)
+					const hi = Math.max(lo, msToSamples(endMs))
+					const est: SampleSpan[] = pieces.map(() => [lo, hi])
+					const block: MediaBlock = {
+						track: 'remote',
+						seq: nextBlockSeq,
+						region: nextRegion,
+						first: nextPiece,
+						pcm: [lo, hi],
+						pieces,
+						est,
+					}
+					const turnId = `t-rec-${idx + 1}`
+					const autoPlan: CutPlan = {
+						base: [nextPiece, nextPiece + pieces.length],
+						starts: [
+							{
+								id: turnId,
+								at: nextPiece,
+								voice: null,
+								confidence: 0,
+								flags: ['uncovered'],
+							},
+						],
+					}
+					nextPiece += pieces.length
+					const turn: TranscriptTurn = {
+						id: turnId,
+						at: formatMsClock(startMs),
+						track: 'remote',
 						speaker: defaultRemoteSpeaker,
-						text: p.text,
-						startMs: p.offsetMs,
-						endMs: p.offsetMs + Math.max(1, p.durationMs),
+						text: p.text.trim(),
+						startMs,
+						endMs,
 						final: true,
-					})),
-				].sort((a, b) => a.startMs - b.startMs)
-				this.vault.replaceAllTurns(meetingId, recovered)
-				this.emit({ type: 'transcript_updated', meetingId, turns: recovered })
+					}
+					this.vault.admitLiveBlock(meetingId, {
+						block,
+						autoPlan,
+						diarSnapshot: null,
+						projectedTurns: [turn],
+						deferDerived: false,
+					})
+				}
+				const refreshed = this.vault.getMeeting(meetingId)
+				if (refreshed) {
+					this.emit({ type: 'transcript_updated', meetingId, turns: refreshed.turns })
+				}
 			})
 		} catch (err) {
 			const latencyMs = Math.round(performance.now() - t0)
@@ -5544,10 +5712,14 @@ export class MeetingOrchestrator {
 					return { ok: false, error: 'unsafe_refinement_rejected' }
 				}
 				const changed = nextText !== targetTurn.text
-				const updatedTurn: TranscriptTurn = { ...targetTurn, text: nextText, refined: true }
-				this.vault.upsertLiveTurn(meetingId, updatedTurn, {
-					deferDerived: this.isRecordingActive(meetingId),
-				})
+				const nextTurns = this.vault.updateTurnsTextBatch(
+					meetingId,
+					[{ id: turnId, text: nextText, refined: true }],
+					{ deferDerived: this.isRecordingActive(meetingId) },
+				)
+				const updatedTurn =
+					nextTurns.find((t) => t.id === turnId) ??
+					({ ...targetTurn, text: nextText, refined: true } as TranscriptTurn)
 				this.emit({ type: 'transcript_committed', meetingId, turn: updatedTurn })
 				if (
 					changed &&
@@ -5668,15 +5840,15 @@ export class MeetingOrchestrator {
 					return { ok: false, error: 'missing_turn_selector' }
 				}
 
-				let updatedCount = 0
+				const speakerUpdates: Array<{ id: string; speaker: string }> = []
 				let touchedTail = false
 				let lastMatchedTurn: TranscriptTurn | null = null
-				const nextTurns = fresh.turns.map((turn, idx) => {
-					if (idSet && idSet.size > 0 && !idSet.has(turn.id)) return turn
-					if (fromIdx >= 0 && idx < fromIdx) return turn
-					if (toIdx >= 0 && idx > toIdx) return turn
-					if (fromMs !== null && turn.endMs < fromMs) return turn
-					if (toMs !== null && turn.startMs > toMs) return turn
+				fresh.turns.forEach((turn, idx) => {
+					if (idSet && idSet.size > 0 && !idSet.has(turn.id)) return
+					if (fromIdx >= 0 && idx < fromIdx) return
+					if (toIdx >= 0 && idx > toIdx) return
+					if (fromMs !== null && turn.endMs < fromMs) return
+					if (toMs !== null && turn.startMs > toMs) return
 					if (fromSpeakerFilter) {
 						const fullLower = turn.speaker.toLowerCase()
 						const baseLower = turn.speaker
@@ -5688,19 +5860,22 @@ export class MeetingOrchestrator {
 							baseLower !== fromSpeakerFilter &&
 							!fullLower.includes(`(${fromSpeakerFilter})`)
 						) {
-							return turn
+							return
 						}
 					}
 					lastMatchedTurn = turn
 					if (idx === fresh.turns.length - 1) touchedTail = true
-					if (turn.speaker === targetDisplay) return turn
-					updatedCount += 1
-					return { ...turn, speaker: targetDisplay }
+					if (turn.speaker === targetDisplay) return
+					speakerUpdates.push({ id: turn.id, speaker: targetDisplay })
 				})
+				const updatedCount = speakerUpdates.length
 
 				if (updatedCount > 0) {
-					this.vault.replaceAllTurns(meetingId, nextTurns)
-					this.emit({ type: 'transcript_updated', meetingId, turns: nextTurns })
+					const persistedTurns = this.vault.updateTurnSpeakersBatch(meetingId, speakerUpdates, {
+						deferDerived: this.isRecordingActive(meetingId),
+						source: 'user',
+					})
+					this.emit({ type: 'transcript_updated', meetingId, turns: persistedTurns })
 				}
 				if (dirMatched) {
 					this.vault.linkPersonToMeeting(meetingId, dirMatched.id)
@@ -5733,34 +5908,37 @@ export class MeetingOrchestrator {
 				let turnsUpdated = 0
 				const fresh = this.vault.getMeeting(meetingId)
 				if (fresh) {
-					const nextTurns = fresh.turns.map((t) => {
+					const textUpdates: Array<{ id: string; text: string; translation?: string }> = []
+					for (const t of fresh.turns) {
 						const nextText = replaceTermsInText(t.text, [wrong], right)
 						const nextTranslation = t.translation
 							? replaceTermsInText(t.translation, [wrong], right)
 							: undefined
 						if (nextText !== t.text || nextTranslation !== t.translation) {
-							turnsUpdated += 1
-							return {
-								...t,
+							textUpdates.push({
+								id: t.id,
 								text: nextText,
 								...(nextTranslation !== undefined ? { translation: nextTranslation } : {}),
-							}
+							})
 						}
-						return t
-					})
+					}
+					turnsUpdated = textUpdates.length
 					const glossaryAdds: string[] = []
 					if (args.addToGlossary !== false) {
 						this.vault.addGlossaryTerm(right)
 						glossaryAdds.push(right)
 					}
-					if (turnsUpdated > 0) {
-						this.vault.replaceAllTurns(meetingId, nextTurns)
-					}
+					const persistedTurns =
+						turnsUpdated > 0
+							? this.vault.updateTurnsTextBatch(meetingId, textUpdates, {
+									deferDerived: this.isRecordingActive(meetingId),
+								})
+							: fresh.turns
 					if (turnsUpdated > 0 || glossaryAdds.length > 0) {
 						this.emit({
 							type: 'transcript_updated',
 							meetingId,
-							turns: nextTurns,
+							turns: persistedTurns,
 							glossaryAdds,
 						})
 					}
@@ -5913,8 +6091,10 @@ export class MeetingOrchestrator {
 
 					const fresh = this.vault.getMeeting(meetingId)
 					if (fresh) {
-						let anyTurnChanged = false
-						const nextTurns = fresh.turns.map((turn) => {
+						const textUpdates: Array<{ id: string; text: string; translation?: string }> = []
+						const speakerUpdates: Array<{ id: string; speaker: string }> = []
+						const changedIds = new Set<string>()
+						for (const turn of fresh.turns) {
 							const nextText = replaceTermsInText(turn.text, replacedNames, entity.name)
 							const nextTranslation = turn.translation
 								? replaceTermsInText(turn.translation, replacedNames, entity.name)
@@ -5923,35 +6103,42 @@ export class MeetingOrchestrator {
 								entity.kind === 'person' && entity.speakerLabel
 									? formatSpeakerWithEntities(turn.speaker, workspace.entities)
 									: turn.speaker
-							if (
-								nextText !== turn.text ||
-								nextTranslation !== turn.translation ||
-								nextSpeaker !== turn.speaker
-							) {
-								anyTurnChanged = true
-								turnsUpdated += 1
-								return {
-									...turn,
-									speaker: nextSpeaker,
+							if (nextText !== turn.text || nextTranslation !== turn.translation) {
+								textUpdates.push({
+									id: turn.id,
 									text: nextText,
 									...(nextTranslation !== undefined ? { translation: nextTranslation } : {}),
-								}
+								})
+								changedIds.add(turn.id)
 							}
-							return turn
-						})
+							if (nextSpeaker !== turn.speaker) {
+								speakerUpdates.push({ id: turn.id, speaker: nextSpeaker })
+								changedIds.add(turn.id)
+							}
+						}
+						turnsUpdated = changedIds.size
 						const glossaryAdds: string[] = []
 						if (args.addToGlossary !== false) {
 							this.vault.addGlossaryTerm(entity.name)
 							glossaryAdds.push(entity.name)
 						}
-						if (anyTurnChanged) {
-							this.vault.replaceAllTurns(meetingId, nextTurns)
+						let persistedTurns = fresh.turns
+						if (speakerUpdates.length > 0) {
+							persistedTurns = this.vault.updateTurnSpeakersBatch(meetingId, speakerUpdates, {
+								deferDerived: this.isRecordingActive(meetingId),
+								source: 'user',
+							})
 						}
-						if (anyTurnChanged || glossaryAdds.length > 0) {
+						if (textUpdates.length > 0) {
+							persistedTurns = this.vault.updateTurnsTextBatch(meetingId, textUpdates, {
+								deferDerived: this.isRecordingActive(meetingId),
+							})
+						}
+						if (turnsUpdated > 0 || glossaryAdds.length > 0) {
 							this.emit({
 								type: 'transcript_updated',
 								meetingId,
-								turns: nextTurns,
+								turns: persistedTurns,
 								glossaryAdds,
 							})
 						}

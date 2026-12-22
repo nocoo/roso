@@ -28,6 +28,8 @@ import type {
 	MeetingResourceHashes,
 	RemoteCloudSyncOverview,
 	TagColor,
+	TranscriptTurn,
+	UserAnnotation,
 	WorkspaceTag,
 } from '../shared/types.ts'
 import type { AppSettingsStore } from './appSettings.ts'
@@ -876,12 +878,6 @@ export class CloudSyncEngine {
 				? remote.meeting.updatedAt > local.meeting.updatedAt
 				: remote.workspace.revision >= local.workspace.revision
 
-		const mergedAnnsMap = new Map(remote.annotations.map((a) => [a.id, a]))
-		for (const ann of local.annotations) {
-			if (!mergedAnnsMap.has(ann.id)) {
-				mergedAnnsMap.set(ann.id, ann)
-			}
-		}
 		const mergedTags = [...new Set([...remote.meeting.tagIds, ...local.meeting.tagIds])]
 		const mergedBlobsMap = new Map(remote.blobs.map((b) => [`${b.kind}:${b.slot}`, b]))
 		for (const b of local.blobs) {
@@ -954,6 +950,17 @@ export class CloudSyncEngine {
 		}
 
 		// 3. 3-way coherent NLE transcript merge (blocks + lanes + turns move as ONE atomic resource)
+		// Never embed internal timelineLanes/diagnostics into user-visible conflict docs.
+		const summarizeLosingTurnsForConflictNote = (turns: readonly TranscriptTurn[]) =>
+			turns.map((t) => ({
+				id: t.id,
+				at: t.at,
+				track: t.track,
+				speaker: t.speaker,
+				text: t.text,
+				startMs: t.startMs,
+				endMs: t.endMs,
+			}))
 		let transcriptWinner: SyncedMeetingBundle
 		if (localHashes.transcriptHash === remoteHashes.transcriptHash) {
 			transcriptWinner = local
@@ -967,20 +974,39 @@ export class CloudSyncEngine {
 			} else {
 				transcriptWinner = preferRemote ? remote : local
 				const loser = preferRemote ? local : remote
-				conflictLosingSnapshots.transcript = {
-					turns: loser.turns,
-					timelineBlocks: loser.timelineBlocks,
-					timelineLanes: loser.timelineLanes,
-				}
+				conflictLosingSnapshots.transcript = summarizeLosingTurnsForConflictNote(loser.turns)
 			}
 		} else {
 			transcriptWinner = preferRemote ? remote : local
 			const loser = preferRemote ? local : remote
-			conflictLosingSnapshots.transcript = {
-				turns: loser.turns,
-				timelineBlocks: loser.timelineBlocks,
-				timelineLanes: loser.timelineLanes,
+			conflictLosingSnapshots.transcript = summarizeLosingTurnsForConflictNote(loser.turns)
+		}
+
+		// Merge annotations without silently retargeting transcript citations to deleted or repurposed IDs
+		const winningTurnById = new Map(transcriptWinner.turns.map((t) => [t.id, t]))
+		const mergedAnnsMap = new Map<string, UserAnnotation>()
+		const droppedLosingAnnotations: UserAnnotation[] = []
+		const addAnnotationIfCoherent = (ann: UserAnnotation, fromLoser: boolean) => {
+			if (mergedAnnsMap.has(ann.id)) return
+			if (fromLoser && ann.scope === 'transcript') {
+				const target = winningTurnById.get(ann.targetId)
+				if (!target || (ann.quote.trim() && !target.text.includes(ann.quote.trim()))) {
+					droppedLosingAnnotations.push(ann)
+					return
+				}
 			}
+			mergedAnnsMap.set(ann.id, ann)
+		}
+		for (const ann of transcriptWinner.annotations) {
+			addAnnotationIfCoherent(ann, false)
+		}
+		const transcriptChangedAcrossSides = localHashes.transcriptHash !== remoteHashes.transcriptHash
+		const secondaryAnns = transcriptWinner === remote ? local.annotations : remote.annotations
+		for (const ann of secondaryAnns) {
+			addAnnotationIfCoherent(ann, transcriptChangedAcrossSides)
+		}
+		if (droppedLosingAnnotations.length > 0) {
+			conflictLosingSnapshots.detachedAnnotations = droppedLosingAnnotations
 		}
 
 		// 4. 3-way notes & workspace merge

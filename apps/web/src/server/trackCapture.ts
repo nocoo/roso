@@ -4,15 +4,18 @@ import {
 	type DiarAssignment,
 	type DiarSnapshot,
 	estimatePieceSpans,
+	intersectSpans,
 	type MediaBlock,
 	msToSamples,
 	normalizeSpans,
+	pieceLexicalWeight,
 	type SampleSpan,
 	samplesToEndMs,
 	samplesToStartMs,
 	TIMELINE_SAMPLE_RATE,
 	textEndsWithSentencePunct,
 	tokenizeLosslessPieces,
+	totalSpanDuration,
 } from './timeline.ts'
 
 export const RMS_BIN_SAMPLES = 320 // 20ms @ 16kHz
@@ -21,6 +24,7 @@ export const DEFAULT_EXPIRE_AGE_SAMPLES = 5 * TIMELINE_SAMPLE_RATE // 5s
 export const DEFAULT_MAX_UNPUNCT_SPEECH_SAMPLES = 5 * TIMELINE_SAMPLE_RATE // 5s
 export const DEFAULT_PAUSE_CLOSE_SAMPLES = Math.round(0.75 * TIMELINE_SAMPLE_RATE) // 750ms
 export const DEFAULT_MAX_BLOCK_PIECES = 80
+export const DEFAULT_MAX_BLOCK_BYTES = 4096
 export const DEFAULT_RMS_SPEECH_THRESHOLD = 360
 
 export interface TrackCaptionSnapshot {
@@ -36,12 +40,12 @@ export interface TrackCaptionSnapshot {
 export interface AdmittedMediaBatch {
 	block: MediaBlock
 	diar: DiarSnapshot | null
-	voicedSpans: SampleSpan[]
+	voicedSpans: SampleSpan[] | null
 	prevTail: {
 		span: SampleSpan
 		lastPiece: string
 		diar: DiarSnapshot | null
-		voicedSpans: SampleSpan[]
+		voicedSpans: SampleSpan[] | null
 		aligned: boolean
 	} | null
 	residualCaption: TrackCaptionSnapshot | null
@@ -127,9 +131,11 @@ export class TrackCaptureController {
 	private candidate: ClosedCandidate | null = null
 
 	// Acoustic evidence for the unresolved tail (supports both legacy diar_segment and Slice 2 Batch)
+	private diarObserverEpoch = 0
 	private diarCoveredThroughSample = 0
 	private diarCoveredSpans: SampleSpan[] = []
 	private diarActivity: DiarActivity[] = []
+	private diarLegacyOverlapSpans: SampleSpan[] = []
 	private diarAssignments = new Map<string, string | null>()
 	private latestCleanSpeakerHint: string | null = null
 
@@ -175,6 +181,9 @@ export class TrackCaptureController {
 	}
 
 	setDiarizationEnabled(enabled: boolean): AdmittedMediaBatch[] {
+		if (enabled && !this.diarEnabled) {
+			this.diarObserverEpoch += 1
+		}
 		this.diarEnabled = enabled
 		if (!enabled) {
 			this.latestCleanSpeakerHint = null
@@ -251,39 +260,46 @@ export class TrackCaptureController {
 
 	/**
 	 * Append stable committed STT text delta (append-only on Take 0).
+	 * Preserves exact RAW whitespace and fuses split mid-word chunks losslessly without inserting spaces.
 	 */
 	pushStableText(text: string): AdmittedMediaBatch[] {
 		const raw = text.replace(/\r\n/g, '\n')
-		if (!raw.trim()) return []
-		const pieces = tokenizeLosslessPieces(raw)
-		if (pieces.length === 0) return []
-
-		// Preserve a space between two adjacent Latin tokens if provider omitted it across delta chunks
-		if (this.pendingPieces.length > 0) {
-			const prev = this.pendingPieces[this.pendingPieces.length - 1]!.piece
-			const first = pieces[0]!
-			if (/[A-Za-z0-9]$/.test(prev) && /^[A-Za-z0-9]/.test(first)) {
-				this.pendingPieces[this.pendingPieces.length - 1] = {
-					...this.pendingPieces[this.pendingPieces.length - 1]!,
-					piece: `${prev} `,
-				}
-			}
-		}
+		if (raw.length === 0) return []
+		// Ignore leading whitespace when nothing is pending yet so we don't allocate empty blocks
+		if (this.pendingPieces.length === 0 && !raw.trim()) return []
 
 		const nowSample = this.samplesWritten
 		if (this.bufferedSpeechStartSample === null) {
 			this.bufferedSpeechStartSample = Math.max(this.lastConsumedEndSample, this.regionStartSample)
 		}
-		for (const piece of pieces) {
-			this.pendingPieces.push({ piece, receivedAtSample: nowSample })
+
+		// Fuse seamlessly with the last unfrozen pending piece so arbitrary provider chunk boundaries
+		// (e.g. "hel" + "lo. next" or "word" + " ") never insert or drop spaces.
+		const frozenCount = this.candidate?.pieceCount ?? 0
+		if (this.pendingPieces.length > frozenCount) {
+			const tail = this.pendingPieces.pop()!
+			const fused = tokenizeLosslessPieces(`${tail.piece}${raw}`)
+			if (fused.length > 0) {
+				this.pendingPieces.push({ piece: fused[0]!, receivedAtSample: nowSample })
+				for (let i = 1; i < fused.length; i++) {
+					this.pendingPieces.push({ piece: fused[i]!, receivedAtSample: nowSample })
+				}
+			} else {
+				this.pendingPieces.push(tail)
+			}
+		} else {
+			const pieces = tokenizeLosslessPieces(raw)
+			for (const piece of pieces) {
+				this.pendingPieces.push({ piece, receivedAtSample: nowSample })
+			}
 		}
 
 		// Trim consumed prefix from live hypothesis when stable text catches up
 		if (this.hypothesisText) {
 			const cleanDelta = raw.trim()
-			if (this.hypothesisText.startsWith(cleanDelta)) {
+			if (cleanDelta && this.hypothesisText.startsWith(cleanDelta)) {
 				this.hypothesisText = this.hypothesisText.slice(cleanDelta.length).trimStart()
-			} else if (cleanDelta.length >= this.hypothesisText.length) {
+			} else if (cleanDelta && cleanDelta.length >= this.hypothesisText.length) {
 				this.hypothesisText = ''
 			}
 		}
@@ -353,21 +369,21 @@ export class TrackCaptureController {
 		const lo = msToSamples(seg.startMs)
 		const hi = Math.max(lo, msToSamples(seg.endMs))
 		if (hi <= lo) return []
-		const run = `legacy:${this.region}:${seg.globalSpeaker}`
-		const activity: DiarActivity[] = [[lo, hi, run]]
+		const run = `legacy:${this.diarObserverEpoch}:${this.region}:${seg.globalSpeaker}`
 		if (seg.overlap) {
-			// Represent simultaneous speech cleanly with a bounded concurrent run so overlap is marked
-			// without blanking out the dominant speaker across 100% of a legacy diar_segment.
-			const overlapLen = Math.max(160, Math.min(2560, Math.floor((hi - lo) * 0.15)))
-			const overlapHi = Math.min(hi, lo + overlapLen)
-			if (overlapHi > lo) {
-				activity.push([lo, overlapHi, `legacy:${this.region}:overlap:${lo}`])
+			this.diarLegacyOverlapSpans.push([lo, hi])
+			this.diarLegacyOverlapSpans = normalizeSpans(this.diarLegacyOverlapSpans)
+			if (this.diarLegacyOverlapSpans.length > MAX_RETAINED_COVERAGE) {
+				this.diarLegacyOverlapSpans.splice(
+					0,
+					this.diarLegacyOverlapSpans.length - MAX_RETAINED_COVERAGE,
+				)
 			}
 		}
 		return this.pushDiarBatch({
 			lo,
 			hi,
-			activity,
+			activity: [[lo, hi, run]],
 			assignments: [[run, seg.globalSpeaker]],
 		})
 	}
@@ -403,7 +419,7 @@ export class TrackCaptureController {
 		const startSample = Math.max(0, msToSamples(input.startMs))
 		const endSample = Math.max(startSample, msToSamples(input.endMs))
 		const pcm: SampleSpan = [startSample, endSample]
-		const voicedSpans =
+		const realVoiced =
 			endSample <= this.samplesWritten
 				? normalizeSpans(
 						this.bins
@@ -411,7 +427,8 @@ export class TrackCaptureController {
 							.map((b): SampleSpan => [Math.max(startSample, b.lo), Math.min(endSample, b.hi)]),
 					)
 				: []
-		const est = estimatePieceSpans(pieces, voicedSpans, pcm)
+		const voicedSpans: SampleSpan[] | null = realVoiced.length > 0 ? realVoiced : null
+		const est = estimatePieceSpans(pieces, voicedSpans ?? [], pcm)
 		const seq = this.nextBlockSeq()
 		if (this.getMinNextPiece) {
 			this.nextPieceIndex = Math.max(this.nextPieceIndex, this.getMinNextPiece())
@@ -437,9 +454,12 @@ export class TrackCaptureController {
 			span: [tailLo, endSample],
 			lastPiece: pieces[pieces.length - 1] ?? '',
 			diar: this.diarEnabled ? this.snapshotDiarForWindow([tailLo, endSample]) : null,
-			voicedSpans: voicedSpans
-				.filter(([, hi]) => hi > tailLo)
-				.map(([lo, hi]): SampleSpan => [Math.max(tailLo, lo), hi]),
+			voicedSpans:
+				voicedSpans === null
+					? null
+					: voicedSpans
+							.filter(([, hi]) => hi > tailLo)
+							.map(([lo, hi]): SampleSpan => [Math.max(tailLo, lo), hi]),
 			aligned: false,
 		}
 		return {
@@ -474,6 +494,10 @@ export class TrackCaptureController {
 		this.regionStartSample = this.samplesWritten
 		this.lastConsumedEndSample = this.samplesWritten
 		this.bufferedSpeechStartSample = null
+		this.binSumSq = 0
+		this.binCount = 0
+		this.binStartSample = this.samplesWritten
+		this.latestCleanSpeakerHint = null
 		this.prevTail = null
 		return out
 	}
@@ -512,12 +536,34 @@ export class TrackCaptureController {
 		}
 	}
 
+	private capCloseCount(requestedCount: number): number {
+		const maxByPieces = Math.min(requestedCount, this.pendingPieces.length, this.maxBlockPieces)
+		let bytes = 0
+		let count = 0
+		for (let i = 0; i < maxByPieces; i++) {
+			const pieceBytes = Buffer.byteLength(this.pendingPieces[i]!.piece, 'utf8')
+			if (count > 0 && bytes + pieceBytes > DEFAULT_MAX_BLOCK_BYTES) break
+			bytes += pieceBytes
+			count += 1
+		}
+		return Math.max(1, count)
+	}
+
+	private isWindowCoveredByDiar(lo: number, hi: number): boolean {
+		if (hi <= lo) return true
+		const needed = hi - lo
+		const covered = totalSpanDuration(intersectSpans(this.diarCoveredSpans, [[lo, hi]]))
+		return covered >= needed
+	}
+
 	private maybeCloseCandidate(): void {
 		if (this.candidate !== null || this.pendingPieces.length === 0) return
 
-		// 1. Sentence-end punctuation closure (find last piece ending in sentence punctuation)
+		const maxBounded = this.capCloseCount(this.pendingPieces.length)
+
+		// 1. Sentence-end punctuation closure within bounded size limit
 		let lastSentenceIdx = -1
-		for (let i = this.pendingPieces.length - 1; i >= 0; i--) {
+		for (let i = maxBounded - 1; i >= 0; i--) {
 			if (textEndsWithSentencePunct(this.pendingPieces[i]!.piece)) {
 				lastSentenceIdx = i
 				break
@@ -529,7 +575,7 @@ export class TrackCaptureController {
 			this.candidate = {
 				pieceCount: closeCount,
 				bracketEndSample: Math.max(this.lastConsumedEndSample, lastEntry.receivedAtSample),
-				armedAtSample: this.samplesWritten,
+				armedAtSample: lastEntry.receivedAtSample,
 			}
 			return
 		}
@@ -537,31 +583,40 @@ export class TrackCaptureController {
 		// 2. Supported silence pause closure (>= 750ms quiet after voiced speech)
 		const quietSamples = Math.max(0, this.samplesWritten - this.lastVoicedSample)
 		if (quietSamples >= this.pauseCloseSamples) {
+			const closeCount = maxBounded
 			const endSample = Math.max(
 				this.lastConsumedEndSample,
 				Math.min(this.samplesWritten, this.lastVoicedSample),
 			)
 			this.candidate = {
-				pieceCount: this.pendingPieces.length,
+				pieceCount: closeCount,
 				bracketEndSample: endSample > this.lastConsumedEndSample ? endSample : this.samplesWritten,
-				armedAtSample: this.samplesWritten,
+				armedAtSample: Math.max(
+					this.pendingPieces[closeCount - 1]!.receivedAtSample,
+					this.lastVoicedSample + this.pauseCloseSamples,
+				),
 			}
 			return
 		}
 
-		// 3. Bounded size or 5s unpunctuated stable speech closure
+		// 3. Bounded size (pieces or UTF-8 bytes) or 5s unpunctuated stable speech closure
 		const speechOrigin = this.bufferedSpeechStartSample ?? this.lastConsumedEndSample
 		const bufferedSpan = Math.max(0, this.samplesWritten - speechOrigin)
+		const totalPendingBytes = this.pendingPieces.reduce(
+			(sum, entry) => sum + Buffer.byteLength(entry.piece, 'utf8'),
+			0,
+		)
 		if (
 			this.pendingPieces.length >= this.maxBlockPieces ||
+			totalPendingBytes >= DEFAULT_MAX_BLOCK_BYTES ||
 			bufferedSpan >= this.maxUnpunctSpeechSamples
 		) {
-			const closeCount = Math.min(this.pendingPieces.length, this.maxBlockPieces)
+			const closeCount = maxBounded
 			const lastEntry = this.pendingPieces[closeCount - 1]!
 			this.candidate = {
 				pieceCount: closeCount,
 				bracketEndSample: Math.max(this.lastConsumedEndSample, lastEntry.receivedAtSample),
-				armedAtSample: this.samplesWritten,
+				armedAtSample: lastEntry.receivedAtSample,
 			}
 		}
 	}
@@ -570,8 +625,10 @@ export class TrackCaptureController {
 		const emitted: AdmittedMediaBatch[] = []
 		while (this.candidate !== null) {
 			const ageSamples = Math.max(0, this.samplesWritten - this.candidate.armedAtSample)
+			const bracketLo = Math.max(this.regionStartSample, this.lastConsumedEndSample)
+			const coverLo = Math.max(bracketLo, this.bufferedSpeechStartSample ?? bracketLo)
 			const diarReady =
-				!this.diarEnabled || this.diarCoveredThroughSample >= this.candidate.bracketEndSample
+				!this.diarEnabled || this.isWindowCoveredByDiar(coverLo, this.candidate.bracketEndSample)
 			const ready = ageSamples >= this.readyAgeSamples && diarReady
 			const expired = ageSamples >= this.expireAgeSamples
 			if (!ready && !expired) break
@@ -592,7 +649,32 @@ export class TrackCaptureController {
 		const pieces = consumed.map((e) => e.piece)
 
 		const bracketLo = Math.max(this.regionStartSample, this.lastConsumedEndSample)
-		const rawBracketHi = Math.max(bracketLo, Math.min(this.samplesWritten, bracketEndSample))
+		let rawBracketHi = Math.max(bracketLo, Math.min(this.samplesWritten, bracketEndSample))
+
+		// If residual pieces remain from the exact same receipt sample, proportionally share [bracketLo, rawBracketHi]
+		// so the remaining pieces are never starved down to a zero-width [S, S) bracket.
+		const sameReceiptResidual = this.pendingPieces.filter(
+			(entry) => entry.receivedAtSample <= rawBracketHi,
+		)
+		if (sameReceiptResidual.length > 0 && rawBracketHi > bracketLo) {
+			const consumedWeight = pieces.reduce((acc, p) => acc + pieceLexicalWeight(p), 0)
+			const residualWeight = sameReceiptResidual.reduce(
+				(acc, e) => acc + pieceLexicalWeight(e.piece),
+				0,
+			)
+			const totalWeight = consumedWeight + residualWeight
+			if (totalWeight > 0) {
+				const share = Math.max(
+					1,
+					Math.min(
+						rawBracketHi - bracketLo - 1,
+						Math.round((rawBracketHi - bracketLo) * (consumedWeight / totalWeight)),
+					),
+				)
+				rawBracketHi = bracketLo + share
+			}
+		}
+
 		// Collect voiced bins overlapping [bracketLo, rawBracketHi]
 		const voicedSpans = normalizeSpans(
 			this.bins
@@ -658,6 +740,9 @@ export class TrackCaptureController {
 		if (this.diarCoveredSpans.length > 32) {
 			this.diarCoveredSpans = this.diarCoveredSpans.filter(([, hi]) => hi > evictBefore)
 		}
+		if (this.diarLegacyOverlapSpans.length > 32) {
+			this.diarLegacyOverlapSpans = this.diarLegacyOverlapSpans.filter(([, hi]) => hi > evictBefore)
+		}
 
 		return {
 			block,
@@ -690,6 +775,17 @@ export class TrackCaptureController {
 		for (const run of referencedRuns) {
 			assignments.push([run, this.diarAssignments.get(run) ?? null])
 		}
-		return { covered, activity, assignments }
+		const legacyOverlapSpans: SampleSpan[] = []
+		for (const [lo, hi] of this.diarLegacyOverlapSpans) {
+			const oLo = Math.max(wLo, lo)
+			const oHi = Math.min(wHi, hi)
+			if (oHi > oLo) legacyOverlapSpans.push([oLo, oHi])
+		}
+		return {
+			covered,
+			activity,
+			assignments,
+			...(legacyOverlapSpans.length > 0 ? { legacyOverlapSpans } : {}),
+		}
 	}
 }

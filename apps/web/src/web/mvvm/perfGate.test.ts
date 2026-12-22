@@ -1334,4 +1334,64 @@ describe('MVVM purity, standalone offline lifecycle, and extreme-workload perfor
 			;(globalThis as unknown as { document?: unknown }).document = origDocument
 		}
 	})
+
+	it('preserves explicit commit tail clear when same-frame enrichment deduplicates onto pending transcript_committed', async () => {
+		const frames = createManualFrameScheduler()
+		const fixture = createExtremeWorkloadFixture({
+			turnCount: 4,
+			entityCount: 2,
+			glossaryCount: 2,
+			peopleCount: 2,
+			meetingCount: 2,
+			liveStatus: true,
+		})
+		const transport = new OfflineStandaloneTransport({ fixture, simulateLivePulsesMs: 0 })
+		const store = new MeetingSessionStore({
+			transport,
+			history: createMemoryHistoryPort('/live?offline=1'),
+			frameScheduler: frames.scheduler,
+		})
+		store.start()
+		await flushMicrotasks(12)
+		frames.flushAllFrames()
+
+		const mtgId = fixture.primaryMeetingId
+		const baseTurn = {
+			id: 't-tail-race',
+			at: '00:10',
+			track: 'remote' as const,
+			speaker: '远端-1',
+			text: 'Hello tail race.',
+			startMs: 10_000,
+			endMs: 12_000,
+			final: true,
+		}
+		// Seed active interim first
+		transport.emitLiveEvent({
+			type: 'transcript_interim',
+			meetingId: mtgId,
+			turn: { ...baseTurn, id: 'interim-remote', final: false },
+		})
+		frames.flushAllFrames()
+		assert.ok(store.getState().interimByTrack.remote)
+
+		// In the SAME animation frame: initial commit with explicit tail:null, then enrichment WITHOUT tail
+		transport.emitLiveEvent({
+			type: 'transcript_committed',
+			meetingId: mtgId,
+			turn: baseTurn,
+			tail: { track: 'remote', turn: null },
+		})
+		transport.emitLiveEvent({
+			type: 'transcript_committed',
+			meetingId: mtgId,
+			turn: { ...baseTurn, translation: '你好尾帧竞态。' },
+		})
+		frames.flushAllFrames()
+
+		const active = store.getState().activeDetail
+		assert.equal(active?.turns.find((t) => t.id === 't-tail-race')?.translation, '你好尾帧竞态。')
+		assert.equal(store.getState().interimByTrack.remote, undefined)
+		store.dispose()
+	})
 })

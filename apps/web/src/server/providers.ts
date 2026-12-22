@@ -469,7 +469,7 @@ export class GeminiSttProvider implements SttProvider {
 				if (!serverContent) return
 
 				const rawFinal = serverContent.inputTranscription?.text
-				if (rawFinal?.trim()) {
+				if (rawFinal && rawFinal.length > 0) {
 					options.onEvent({
 						type: 'delta',
 						track: options.track,
@@ -480,13 +480,13 @@ export class GeminiSttProvider implements SttProvider {
 					})
 				}
 
-				const rawInterim = serverContent.interimInputTranscription?.text?.trim()
-				if (rawInterim) {
+				const rawInterim = serverContent.interimInputTranscription?.text
+				if (rawInterim !== undefined) {
 					options.onEvent({
 						type: 'hypothesis',
 						track: options.track,
 						speakerLabel: defaultSpeaker,
-						text: rawInterim,
+						text: rawInterim.trim(),
 						startMs: latestTimestampMs,
 						endMs: latestTimestampMs,
 					})
@@ -751,7 +751,7 @@ export class LarkyMaiSttProvider implements SttProvider {
 		let configSeq = 0
 		let lastSentPrompt: string | undefined
 		let latestTimestampMs = 0
-		let itemDeltaAccum = ''
+		const itemDeltaAccumById = new Map<string, string>()
 		const pendingChunks: string[] = []
 
 		const sendSessionUpdate = (hotwords?: readonly string[], force = false) => {
@@ -898,8 +898,10 @@ export class LarkyMaiSttProvider implements SttProvider {
 							: typeof msg.transcript === 'string'
 								? msg.transcript
 								: ''
-					if (chunk.trim()) {
-						itemDeltaAccum += chunk
+					if (chunk.length > 0) {
+						const itemId =
+							typeof msg.item_id === 'string' && msg.item_id ? msg.item_id : '__default__'
+						itemDeltaAccumById.set(itemId, `${itemDeltaAccumById.get(itemId) ?? ''}${chunk}`)
 						options.onEvent({
 							type: 'delta',
 							track: options.track,
@@ -916,24 +918,23 @@ export class LarkyMaiSttProvider implements SttProvider {
 							: typeof msg.transcript === 'string'
 								? msg.transcript
 								: ''
-					if (nextIntermediate.trim()) {
-						options.onEvent({
-							type: 'hypothesis',
-							track: options.track,
-							speakerLabel: defaultSpeaker,
-							text: nextIntermediate.trim(),
-							startMs: latestTimestampMs,
-							endMs: latestTimestampMs,
-						})
-					}
+					options.onEvent({
+						type: 'hypothesis',
+						track: options.track,
+						speakerLabel: defaultSpeaker,
+						text: nextIntermediate.trim(),
+						startMs: latestTimestampMs,
+						endMs: latestTimestampMs,
+					})
 				} else if (type.endsWith('input_audio_transcription.completed')) {
 					const rawTranscript = typeof msg.transcript === 'string' ? msg.transcript : ''
-					const accumTrim = itemDeltaAccum.trim()
-					const completedTrim = rawTranscript.trim()
-					itemDeltaAccum = ''
+					const itemId =
+						typeof msg.item_id === 'string' && msg.item_id ? msg.item_id : '__default__'
+					const accum = itemDeltaAccumById.get(itemId) ?? ''
+					itemDeltaAccumById.delete(itemId)
 
-					if (completedTrim) {
-						if (!accumTrim) {
+					if (rawTranscript.length > 0) {
+						if (!accum) {
 							options.onEvent({
 								type: 'delta',
 								track: options.track,
@@ -942,9 +943,21 @@ export class LarkyMaiSttProvider implements SttProvider {
 								startMs: latestTimestampMs,
 								endMs: latestTimestampMs,
 							})
-						} else if (completedTrim.startsWith(accumTrim)) {
-							const suffix = completedTrim.slice(accumTrim.length)
-							if (suffix.trim()) {
+						} else if (rawTranscript.startsWith(accum)) {
+							const suffix = rawTranscript.slice(accum.length)
+							if (suffix.length > 0) {
+								options.onEvent({
+									type: 'delta',
+									track: options.track,
+									speakerLabel: defaultSpeaker,
+									text: suffix,
+									startMs: latestTimestampMs,
+									endMs: latestTimestampMs,
+								})
+							}
+						} else if (rawTranscript.trim().startsWith(accum.trim()) && accum.trim().length > 0) {
+							const suffix = rawTranscript.trim().slice(accum.trim().length)
+							if (suffix.length > 0) {
 								options.onEvent({
 									type: 'delta',
 									track: options.track,

@@ -533,4 +533,123 @@ describe('NLE pure timeline engine', () => {
 		assert.equal(typeof computeClipBasis({ a: 1 }), 'string')
 		assert.equal(TIMELINE_SAMPLE_RATE, 16_000)
 	})
+
+	it('scores silent windows honestly, abstains on multi-candidate seams even with punctuation, and preserves dual-track pubSeq', () => {
+		// 1. Silent window (voicedSpans = []) -> denominatorSamples = 0, C=M=O=0
+		const silentSweep = sweepAcousticWindow(
+			[0, 16_000],
+			{ covered: [[0, 16_000]], activity: [[0, 16_000, 'r1']], assignments: [['r1', '远端-1']] },
+			[],
+		)
+		assert.equal(silentSweep.denominatorSamples, 0)
+		const conf = computeCutConfidence({
+			left: silentSweep,
+			right: silentSweep,
+			aligned: false,
+			hasPunct: true,
+			hasPauseGap: false,
+			isKnownSingleSource: false,
+			ambiguous: false,
+			mixed: false,
+		})
+		assert.ok(conf.flags.includes('uncovered'))
+		assert.ok(conf.confidence <= 0.69)
+
+		// 2. Touching transition at 8000 with two candidate edges (7500 & 8500), punctuation only on edge 1 -> must abstain!
+		const block: MediaBlock = {
+			track: 'remote',
+			seq: 1,
+			region: 0,
+			first: 0,
+			pcm: [0, 16_000],
+			pieces: ['First.', ' Second ', 'Third.'],
+			est: [
+				[0, 7_500],
+				[7_500, 8_500],
+				[8_500, 16_000],
+			],
+		}
+		const plan = proposeBlockCuts({
+			block,
+			diar: {
+				covered: [[0, 16_000]],
+				activity: [
+					[0, 8_000, 'r1'],
+					[8_000, 16_000, 'r2'],
+				],
+				assignments: [
+					['r1', '远端-1'],
+					['r2', '远端-2'],
+				],
+			},
+			voicedSpans: [[0, 16_000]],
+			allocateId: () => 't-amb',
+		})
+		assert.equal(plan.starts.length, 1)
+		assert.ok(plan.starts[0]!.flags.includes('ambiguous'))
+
+		// 3. Interleaved dual-track external takes preserve exact publication order 0, 1, 2 via pubSeq
+		const bMic: MediaBlock = {
+			track: 'mic',
+			seq: 1,
+			region: 0,
+			first: 0,
+			pcm: [0, 32_000],
+			pieces: ['a ', 'b'],
+			est: [
+				[0, 16_000],
+				[16_000, 32_000],
+			],
+		}
+		const bRem: MediaBlock = {
+			track: 'remote',
+			seq: 2,
+			region: 0,
+			first: 0,
+			pcm: [0, 16_000],
+			pieces: ['r'],
+			est: [[0, 16_000]],
+		}
+		const extClips: TimelineClip[] = [
+			{
+				track: 'mic',
+				kind: 'take.external',
+				key: 'mcp-full',
+				basis: 'e1',
+				value: {
+					base: [0, 2],
+					pcm: [0, 32_000],
+					pieces: ['m0', 'm2'],
+					times: [
+						[0, 16_000],
+						[16_000, 32_000],
+					],
+					turns: [
+						{ id: 't0', first: 0, after: 1, speaker: '我', startMs: 0, endMs: 1000, pubSeq: 1 },
+						{ id: 't2', first: 1, after: 2, speaker: '我', startMs: 1000, endMs: 2000, pubSeq: 3 },
+					],
+				},
+			},
+			{
+				track: 'remote',
+				kind: 'take.external',
+				key: 'mcp-full',
+				basis: 'e2',
+				value: {
+					base: [0, 1],
+					pcm: [0, 16_000],
+					pieces: ['r1'],
+					times: [[0, 16_000]],
+					turns: [
+						{ id: 't1', first: 0, after: 1, speaker: '远端', startMs: 500, endMs: 1000, pubSeq: 2 },
+					],
+				},
+			},
+		]
+		const ordered = composeTimeline([bMic, bRem], extClips)
+		assert.deepEqual(
+			ordered.map((t) => t.id),
+			['t0', 't1', 't2'],
+		)
+	})
 })

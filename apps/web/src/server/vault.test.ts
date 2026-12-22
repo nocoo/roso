@@ -1673,6 +1673,8 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 					metadata: { remoteTag: 'kept', oversize: 'm'.repeat(MAX_METADATA_BYTES - 60) },
 				},
 				turns: [],
+				timelineBlocks: [],
+				timelineLanes: [],
 			}
 			const appliedRemoteLoser = vault.applyRemoteMeetingBundle(remoteBundle, 2, 'sha-remote')
 			assert.equal(appliedRemoteLoser.externalKey, undefined)
@@ -2728,6 +2730,104 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 				assert.equal(tlAfterMcp.blocks.length, 1)
 				assert.equal(tlAfterMcp.blocks[0]?.pieces.join(''), '测试内容。')
 				assert.ok(tlAfterMcp.clips.some((c) => c.kind === 'take.external'))
+
+				// Hardening checks: admitLiveBlock replay/conflict, protected cut.auto delete, scoped PATCH, malformed v3 rejection
+				const m2 = upgraded.createMeeting({ title: 'Hardening NLE' })
+				const blk1 = {
+					track: 'remote' as const,
+					seq: 1,
+					region: 0,
+					first: 0,
+					pcm: [0, 16_000] as const,
+					pieces: ['第一句。'],
+					est: [[0, 16_000] as const],
+				}
+				const plan1 = {
+					base: [0, 1] as const,
+					starts: [{ id: 't-h1', at: 0, voice: '远端-1', confidence: 0.9, flags: [] }],
+				}
+				const turn1 = {
+					id: 't-h1',
+					at: '00:00',
+					track: 'remote' as const,
+					speaker: '远端-1',
+					text: '第一句。',
+					startMs: 0,
+					endMs: 1000,
+					final: true,
+				}
+				const firstAdmit = upgraded.admitLiveBlock(m2.id, {
+					block: blk1,
+					autoPlan: plan1,
+					projectedTurns: [turn1],
+					deferDerived: false,
+				})
+				assert.equal(firstAdmit.inserted, true)
+				// Identical retry -> idempotent inserted: false
+				const replayAdmit = upgraded.admitLiveBlock(m2.id, {
+					block: blk1,
+					autoPlan: plan1,
+					projectedTurns: [turn1],
+					deferDerived: false,
+				})
+				assert.equal(replayAdmit.inserted, false)
+				assert.equal(replayAdmit.turns.length, 0)
+				// Divergent payload on same seq -> throws conflict
+				assert.throws(
+					() =>
+						upgraded.admitLiveBlock(m2.id, {
+							block: { ...blk1, pieces: ['篡改。'] },
+							autoPlan: plan1,
+							projectedTurns: [turn1],
+						}),
+					/already exists with different payload/,
+				)
+				// Deleting cut.auto is rejected
+				assert.throws(
+					() =>
+						upgraded.applyTimelineClipEdits(m2.id, {
+							deletes: [{ track: 'remote', kind: 'cut.auto', key: 'b-1' }],
+						}),
+					/Cannot delete immutable timeline lane/,
+				)
+				// Scoped user speaker edit writes cut.user without mutating cut.auto; AI speaker merge respects cut.user!
+				upgraded.updateTurnSpeakersBatch(m2.id, [{ id: 't-h1', speaker: 'Alice' }], {
+					source: 'user',
+				})
+				upgraded.updateTurnSpeakersBatch(m2.id, [{ id: 't-h1', speaker: '远端-2' }], {
+					source: 'ai',
+				})
+				assert.equal(upgraded.getMeeting(m2.id)?.turns[0]?.speaker, 'Alice')
+				// Scoped MCP PATCH update_turn preserves cut.user without wiping it!
+				const hRev = upgraded.getMeetingRevisions(m2.id)?.transcriptRevision ?? 0
+				upgraded.patchMeetingTranscript(m2.id, {
+					ifMatchRevision: hRev,
+					ops: [{ op: 'update_turn', turnId: 't-h1', patch: { text: '第一句修订。' } }],
+				})
+				const tlAfterPatch = upgraded.loadMeetingTimeline(m2.id)
+				assert.ok(tlAfterPatch.clips.some((c) => c.kind === 'cut.user'))
+				assert.ok(tlAfterPatch.clips.some((c) => c.kind === 'text.user'))
+				assert.equal(tlAfterPatch.blocks[0]?.pieces.join(''), '第一句。')
+				// Malformed v3 bundle is rejected (never silently wiped)
+				const exp2 = upgraded.exportMeetingBundle(m2.id)!
+				assert.throws(
+					() =>
+						upgraded.applyRemoteMeetingBundle(
+							{ ...exp2, timelineLanes: null as unknown as typeof exp2.timelineLanes },
+							1,
+							'bad-sha',
+						),
+					/requires both timelineBlocks and timelineLanes/,
+				)
+				assert.throws(
+					() =>
+						upgraded.applyRemoteMeetingBundle(
+							{ ...exp2, docs: null as unknown as typeof exp2.docs },
+							1,
+							'bad-sha-2',
+						),
+					/docs must be an array/,
+				)
 			} finally {
 				upgraded.close()
 			}

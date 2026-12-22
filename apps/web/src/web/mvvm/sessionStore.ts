@@ -1010,10 +1010,21 @@ export class MeetingSessionStore {
 					? (this.lastTurnBarrierSeqByMeeting.get(turnBarrierMeetingId) ?? 0)
 					: 0
 				if (preserveFirstPosition && existingSeq > barrierSeq) {
-					// Keep original post-barrier slot order while replacing payload in O(1)
+					// Keep original post-barrier slot order while replacing payload in O(1);
+					// preserve queued explicit tail if a same-frame enrichment arrives without tail.
+					const existing = this.pendingStructuralBySeq.get(existingSeq)!
+					let mergedEvent = parsed
+					if (
+						existing.event.type === 'transcript_committed' &&
+						parsed.type === 'transcript_committed' &&
+						parsed.tail === undefined &&
+						existing.event.tail !== undefined
+					) {
+						mergedEvent = { ...parsed, tail: existing.event.tail }
+					}
 					this.pendingStructuralBySeq.set(existingSeq, {
 						seq: existingSeq,
-						event: parsed,
+						event: mergedEvent,
 						dedupKey,
 					})
 					if (parsed.type === 'transcript_committed' && parsed.tail !== undefined) {
@@ -1027,6 +1038,15 @@ export class MeetingSessionStore {
 					return
 				}
 				if (!preserveFirstPosition) {
+					const existing = this.pendingStructuralBySeq.get(existingSeq)
+					if (
+						existing?.event.type === 'transcript_updated' &&
+						parsed.type === 'transcript_updated' &&
+						parsed.tails === undefined &&
+						existing.event.tails !== undefined
+					) {
+						parsed = { ...parsed, tails: existing.event.tails }
+					}
 					this.pendingStructuralBySeq.delete(existingSeq)
 				}
 			}

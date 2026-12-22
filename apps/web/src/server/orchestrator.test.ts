@@ -854,24 +854,33 @@ describe('MeetingOrchestrator', () => {
 				),
 			)
 
-			// 2. While translation for t-002 is in flight, mutate t-002 speaker/text (simulating
-			// concurrent main-LLM entity rename) and verify resolving translation preserves those edits.
+			// 2. While translation for t-002 is in flight, mutate t-002 speaker (simulating
+			// concurrent main-LLM entity rename) and verify resolving translation preserves speaker edit.
 			emitRemoteEvent('HOLD_ME concurrent speaker update')
 			await new Promise((r) => setTimeout(r, 20))
 			const turn2 = vault.getMeeting(mtg.id)?.turns.find((t) => t.id === 't-002')
 			assert.ok(turn2)
-			vault.appendOrUpdateTurn(mtg.id, {
-				...turn2,
-				speaker: '远端-1 (刘伟)',
-				text: 'HOLD_ME concurrent speaker update corrected',
-			})
+			vault.updateTurnSpeakersBatch(mtg.id, [{ id: turn2.id, speaker: '远端-1 (刘伟)' }])
 			pendingResolvers.shift()?.('译:并发说话人更新')
 			await new Promise((r) => setTimeout(r, 20))
 
 			const mergedTurn2 = vault.getMeeting(mtg.id)?.turns.find((t) => t.id === 't-002')
 			assert.equal(mergedTurn2?.speaker, '远端-1 (刘伟)')
-			assert.equal(mergedTurn2?.text, 'HOLD_ME concurrent speaker update corrected')
+			assert.equal(mergedTurn2?.text, 'HOLD_ME concurrent speaker update')
 			assert.equal(mergedTurn2?.translation, '译:并发说话人更新')
+
+			// Guard check: if text itself changes while translation is in flight, stale translation is dropped
+			const staleGuard = vault.updateTurnEnrichment(
+				mtg.id,
+				turn2.id,
+				{ translation: 'STALE_TEXT_MISMATCH' },
+				{ expectedText: 'DIFFERENT_SOURCE_TEXT' },
+			)
+			assert.equal(staleGuard, null)
+			assert.equal(
+				vault.getMeeting(mtg.id)?.turns.find((t) => t.id === 't-002')?.translation,
+				'译:并发说话人更新',
+			)
 
 			// 3. Dedup pending turn when concurrency=1, handle non-fatal error, and verify generation invalidation
 			emitRemoteEvent('HOLD_ME stale generation check')
@@ -4484,6 +4493,55 @@ describe('MeetingOrchestrator', () => {
 			assert.equal(afterResume[1]?.speaker, '远端-1')
 			assert.ok(afterResume[1]!.startMs >= 4000)
 			assert.ok(afterResume[1]!.endMs - afterResume[1]!.startMs >= 1500)
+
+			// 4. Regression P0-1: pause & end with diarEnabled=true and uncovered 2s-aged sentence MUST NOT drop speech
+			for (let i = 0; i < 10; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
+			}
+			emitRemote({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'One.',
+				startMs: 0,
+				endMs: 0,
+			})
+			for (let i = 0; i < 22; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(1600).fill(0))
+			}
+			// Still held because diarization has not covered [6500..7500ms] yet
+			assert.equal(vault.getMeeting(mtg.id)?.turns.length, 2)
+			await orch.pauseMeeting(mtg.id)
+			const afterPause = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.equal(afterPause.length, 3)
+			assert.equal(afterPause[2]?.text, 'One.')
+
+			// Same guard on endMeeting + WAV asset digest sealed
+			await orch.resumeMeeting(mtg.id)
+			for (let i = 0; i < 10; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
+			}
+			emitRemote({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'Two.',
+				startMs: 0,
+				endMs: 0,
+			})
+			for (let i = 0; i < 22; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(1600).fill(0))
+			}
+			const ended = await orch.endMeeting(mtg.id)
+			assert.equal(ended.turns.length, 4)
+			assert.equal(ended.turns[3]?.text, 'Two.')
+			const finalTl = vault.loadMeetingTimeline(mtg.id)
+			assert.ok(
+				finalTl.clips.some(
+					(c) =>
+						c.kind === 'asset' && c.track === 'remote' && typeof c.value.pcmSha256 === 'string',
+				),
+			)
 		} finally {
 			await orch.closeAll()
 			vault.close()

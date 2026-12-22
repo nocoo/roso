@@ -1557,9 +1557,20 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			assert.ok(eventsA.some((e) => e.type === 'documents_updated' && e.meetingId === mtg.id))
 
 			// 3. Divergent transcript edits on BOTH Mac A and Mac B preserve losing snapshot in sync-conflict doc
+			// without leaking internal NLE diagnostics, and detach incoherent losing transcript annotations.
 			await engineB.syncNow()
 			vaultA.patchMeetingTranscript(mtg.id, {
 				ops: [{ op: 'update_turn', turnId: 't-fused', patch: { text: 'Mac A divergent edit' } }],
+			})
+			vaultA.upsertAnnotation({
+				id: 'ann-stale-loser',
+				meetingId: mtg.id,
+				scope: 'transcript',
+				targetId: 't-fused',
+				quote: 'Mac A divergent',
+				note: 'Points only at Mac A wording',
+				status: 'pending',
+				createdAt: '2026-12-14T00:12:00Z',
 			})
 			vaultB.patchMeetingTranscript(mtg.id, {
 				ops: [{ op: 'update_turn', turnId: 't-fused', patch: { text: 'Mac B divergent edit' } }],
@@ -1567,7 +1578,17 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			await engineB.syncNow()
 			await engineA.syncNow()
 			const afterDivA = vaultA.getMeeting(mtg.id)
-			assert.ok(afterDivA?.docs?.some((d) => d.slug.startsWith('sync-conflict-')))
+			const conflictDoc = afterDivA?.docs?.find((d) => d.slug.startsWith('sync-conflict-'))
+			assert.ok(conflictDoc)
+			assert.equal(conflictDoc.content.includes('timelineLanes'), false)
+			assert.equal(conflictDoc.content.includes('timelineBlocks'), false)
+			assert.equal(conflictDoc.content.includes('confidence'), false)
+			assert.equal(conflictDoc.content.includes('pcmSha256'), false)
+			assert.equal(conflictDoc.content.includes('detachedAnnotations'), true)
+			assert.equal(
+				afterDivA?.annotations.some((a) => a.id === 'ann-stale-loser'),
+				false,
+			)
 
 			// 4. Remote delete while Mac A has active capture preserves local meeting & WAV and re-uploads after capture ends
 			const liveMtg = vaultA.createMeeting({

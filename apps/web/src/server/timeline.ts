@@ -30,6 +30,8 @@ export interface DiarSnapshot {
 	covered: SampleSpan[]
 	activity: DiarActivity[]
 	assignments: DiarAssignment[]
+	/** Slice 1 transition only (deleted when Kiwy switches to Batch in Slice 2). */
+	legacyOverlapSpans?: SampleSpan[]
 }
 
 export type CutFlag = 'mixed' | 'overlap' | 'low_margin' | 'no_punct' | 'uncovered' | 'ambiguous'
@@ -69,6 +71,8 @@ export interface AlternateTakeTurn {
 	refined?: boolean
 	startMs?: number
 	endMs?: number
+	/** Immutable publication anchor ordering across dual tracks. */
+	pubSeq?: number
 }
 
 export interface AlternateTakeClip {
@@ -297,7 +301,7 @@ export function textEndsWithSentencePunct(text: string): boolean {
 	return SENTENCE_END_PUNCT_RE.test(text.trimEnd())
 }
 
-function pieceLexicalWeight(piece: string): number {
+export function pieceLexicalWeight(piece: string): number {
 	const trimmed = piece.trim()
 	if (!trimmed) return 0.25
 	if (CJK_CHAR_RE.test(trimmed)) return 1
@@ -364,7 +368,10 @@ export function estimatePieceSpans(
 ): SampleSpan[] {
 	if (pieces.length === 0) return []
 	const lo = Math.max(0, Math.round(bracket[0]))
-	const hi = Math.max(lo + pieces.length, Math.round(bracket[1]))
+	const hi = Math.max(lo, Math.round(bracket[1]))
+	if (hi === lo) {
+		return pieces.map((): SampleSpan => [lo, lo])
+	}
 	const clippedVoiced = clipSpansToWindow(voicedSpans, [lo, hi])
 	const active: SampleSpan[] = clippedVoiced.length > 0 ? clippedVoiced : [[lo, hi]]
 	const totalActive = totalSpanDuration(active)
@@ -392,13 +399,16 @@ export function estimatePieceSpans(
 		const startSample =
 			i === 0
 				? active[0]![0]
-				: Math.max(prevEnd, sampleAtCumulative((accWeight / totalWeight) * totalActive, true))
+				: Math.min(
+						hi,
+						Math.max(prevEnd, sampleAtCumulative((accWeight / totalWeight) * totalActive, true)),
+					)
 		accWeight += weights[i]!
 		const rawEnd =
 			i === pieces.length - 1
 				? active[active.length - 1]![1]
 				: sampleAtCumulative((accWeight / totalWeight) * totalActive, false)
-		const endSample = Math.max(startSample, rawEnd)
+		const endSample = Math.min(hi, Math.max(startSample, rawEnd))
 		result.push([startSample, endSample])
 		prevEnd = endSample
 	}
@@ -426,7 +436,7 @@ const MIN_MIXED_VOICE_SAMPLES = Math.round(0.16 * TIMELINE_SAMPLE_RATE) // 160ms
 export function sweepAcousticWindow(
 	window: SampleSpan,
 	diar: DiarSnapshot | null,
-	voicedSpans: readonly SampleSpan[],
+	voicedSpans: readonly SampleSpan[] | null,
 ): AcousticWindowSweep {
 	const [wLo, wHi] = window
 	if (wHi <= wLo) {
@@ -439,9 +449,19 @@ export function sweepAcousticWindow(
 			cleanVoiceSpans: [],
 		}
 	}
-	const domain = clipSpansToWindow(voicedSpans, window)
-	const denomSpans: SampleSpan[] = domain.length > 0 ? domain : [window]
+	const denomSpans: SampleSpan[] =
+		voicedSpans === null ? [window] : clipSpansToWindow(voicedSpans, window)
 	const denominatorSamples = totalSpanDuration(denomSpans)
+	if (denominatorSamples <= 0) {
+		return {
+			denominatorSamples: 0,
+			coveredSamples: 0,
+			simultaneousSamples: 0,
+			soleVoiceSamples: new Map(),
+			distinctCleanVoices: [],
+			cleanVoiceSpans: [],
+		}
+	}
 
 	if (!diar) {
 		return {
@@ -518,11 +538,27 @@ export function sweepAcousticWindow(
 	)
 
 	const soleVoiceSamples = new Map<string, number>()
+	const voicedCleanSpans: Array<{ lo: number; hi: number; voice: string }> = []
 	for (const seg of cleanVoiceRaw) {
-		const dur = totalSpanDuration(intersectSpans([[seg.lo, seg.hi]], denomSpans))
+		const clipped = intersectSpans([[seg.lo, seg.hi]], denomSpans)
+		let dur = 0
+		for (const [cLo, cHi] of clipped) {
+			if (cHi > cLo) {
+				dur += cHi - cLo
+				voicedCleanSpans.push({ lo: cLo, hi: cHi, voice: seg.voice })
+			}
+		}
 		if (dur > 0) {
 			soleVoiceSamples.set(seg.voice, (soleVoiceSamples.get(seg.voice) ?? 0) + dur)
 		}
+	}
+
+	let effectiveSimultaneous = simultaneousSamples
+	if (diar.legacyOverlapSpans && diar.legacyOverlapSpans.length > 0) {
+		const legacyOverlapDur = totalSpanDuration(
+			intersectSpans(normalizeSpans(diar.legacyOverlapSpans), denomSpans),
+		)
+		effectiveSimultaneous = Math.max(effectiveSimultaneous, legacyOverlapDur)
 	}
 
 	const distinctCleanVoices: string[] = []
@@ -535,10 +571,10 @@ export function sweepAcousticWindow(
 	return {
 		denominatorSamples,
 		coveredSamples,
-		simultaneousSamples,
+		simultaneousSamples: effectiveSimultaneous,
 		soleVoiceSamples,
 		distinctCleanVoices,
-		cleanVoiceSpans: cleanVoiceRaw,
+		cleanVoiceSpans: voicedCleanSpans,
 	}
 }
 
@@ -601,7 +637,7 @@ export function computeCutConfidence(input: CutConfidenceInput): {
 		O = 0
 	} else {
 		const rightStats = pickWinnerAndMargin(input.right)
-		if (input.left && input.left.denominatorSamples > 0) {
+		if (input.left !== null) {
 			const leftStats = pickWinnerAndMargin(input.left)
 			C = Math.min(leftStats.coverage, rightStats.coverage)
 			M = Math.min(leftStats.margin, rightStats.margin)
@@ -639,12 +675,12 @@ const PAUSE_SUPPORT_SAMPLES = Math.round(0.24 * TIMELINE_SAMPLE_RATE) // 240ms
 export interface ProposeBlockCutsInput {
 	block: MediaBlock
 	diar: DiarSnapshot | null
-	voicedSpans: readonly SampleSpan[]
+	voicedSpans: readonly SampleSpan[] | null
 	prevTail?: {
 		span: SampleSpan
 		lastPiece: string
 		diar: DiarSnapshot | null
-		voicedSpans: readonly SampleSpan[]
+		voicedSpans: readonly SampleSpan[] | null
 		aligned: boolean
 	} | null
 	aligned?: boolean
@@ -669,7 +705,7 @@ export function proposeBlockCuts(input: ProposeBlockCutsInput): CutPlan {
 
 	// Find clean transitions between successive distinct verified voices
 	const splitLocalIndices: number[] = []
-	let hadAmbiguousTransition = false
+	const ambiguousRanges: SampleSpan[] = []
 	if (blockSweep && blockSweep.cleanVoiceSpans.length >= 2) {
 		// Collapse adjacent same-voice clean spans
 		const runs: Array<{ lo: number; hi: number; voice: string }> = []
@@ -693,8 +729,14 @@ export function proposeBlockCuts(input: ProposeBlockCutsInput): CutPlan {
 				continue
 			}
 
-			const gapLo = Math.min(leftRun.hi, rightRun.lo) - TRANSITION_TOLERANCE_SAMPLES
-			const gapHi = Math.max(leftRun.hi, rightRun.lo) + TRANSITION_TOLERANCE_SAMPLES
+			// Apply ±80ms tolerance ONLY to touching runs; real wider gaps must match strictly inside [leftRun.hi, rightRun.lo]
+			const touching = rightRun.lo - leftRun.hi <= TRANSITION_TOLERANCE_SAMPLES
+			const gapLo = touching
+				? Math.min(leftRun.hi, rightRun.lo) - TRANSITION_TOLERANCE_SAMPLES
+				: leftRun.hi
+			const gapHi = touching
+				? Math.max(leftRun.hi, rightRun.lo) + TRANSITION_TOLERANCE_SAMPLES
+				: rightRun.lo
 			const candidateEdges: number[] = []
 			const lastSplit = splitLocalIndices[splitLocalIndices.length - 1] ?? 0
 
@@ -709,17 +751,7 @@ export function proposeBlockCuts(input: ProposeBlockCutsInput): CutPlan {
 			if (candidateEdges.length === 1) {
 				splitLocalIndices.push(candidateEdges[0]!)
 			} else {
-				// Multiple matches: if exactly one has punctuation or >=240ms pause, prefer that unique seam
-				const strongEdges = candidateEdges.filter((edge) => {
-					const hasPunct = pieceHasClauseOrSentencePunct(block.pieces[edge - 1] ?? '')
-					const gap = block.est[edge]![0] - block.est[edge - 1]![1]
-					return hasPunct || gap >= PAUSE_SUPPORT_SAMPLES
-				})
-				if (strongEdges.length === 1) {
-					splitLocalIndices.push(strongEdges[0]!)
-				} else {
-					hadAmbiguousTransition = true
-				}
+				ambiguousRanges.push([Math.min(leftRun.hi, rightRun.lo), Math.max(leftRun.hi, rightRun.lo)])
 			}
 		}
 	}
@@ -789,6 +821,9 @@ export function proposeBlockCuts(input: ProposeBlockCutsInput): CutPlan {
 			aligned = Boolean(input.aligned && input.prevTail.aligned)
 		}
 
+		const rowAmbiguous = ambiguousRanges.some(
+			([aLo, aHi]) => aLo <= segHiSample && aHi >= segLoSample,
+		)
 		const { confidence, flags } = computeCutConfidence({
 			left: leftSweep,
 			right: rightSweep,
@@ -796,7 +831,7 @@ export function proposeBlockCuts(input: ProposeBlockCutsInput): CutPlan {
 			hasPunct,
 			hasPauseGap,
 			isKnownSingleSource: isSingleSource,
-			ambiguous: hadAmbiguousTransition && mixed,
+			ambiguous: rowAmbiguous,
 			mixed,
 		})
 
@@ -1067,7 +1102,7 @@ export function composeTimelineWithDiagnostics(
 				allRows.push({
 					turn,
 					track,
-					blockSeq: bSeq,
+					blockSeq: tt.pubSeq ?? bSeq,
 					firstPiece: take.base[0],
 					afterPiece: take.base[1],
 					samples: [loS, hiS],
@@ -1093,22 +1128,34 @@ export function composeTimelineWithDiagnostics(
 			}
 		}
 
+		let extCursor = 0
+		let asrCursor = 0
+		let fixCursor = 0
+		const singleExtTakes = activeExternalTakes.filter(
+			(t) => !t.deleted && (!t.turns || t.turns.length === 0),
+		)
+		const singleAsrTakes = activeAsrTakes.filter((t) => !t.deleted)
+
 		for (let idx = 0; idx < resolvedStarts.length; idx++) {
 			if (consumedByMultiTurnTake.has(idx)) continue
 			const { start, after, lane } = resolvedStarts[idx]!
-			const rowSpan: SampleSpan = [start.at, after]
 
-			// Check for a single-row atomic take (take.external or take.asr)
-			const matchingExt = activeExternalTakes.find(
-				(t) =>
-					!t.deleted &&
-					(!t.turns || t.turns.length === 0) &&
-					t.base[0] === start.at &&
-					t.base[1] === after,
-			)
-			const matchingAsr = matchingExt
-				? undefined
-				: activeAsrTakes.find((t) => !t.deleted && t.base[0] === start.at && t.base[1] === after)
+			while (extCursor < singleExtTakes.length && singleExtTakes[extCursor]!.base[1] <= start.at) {
+				extCursor += 1
+			}
+			const candExt = singleExtTakes[extCursor]
+			const matchingExt =
+				candExt && candExt.base[0] === start.at && candExt.base[1] === after ? candExt : undefined
+
+			while (asrCursor < singleAsrTakes.length && singleAsrTakes[asrCursor]!.base[1] <= start.at) {
+				asrCursor += 1
+			}
+			const candAsr = singleAsrTakes[asrCursor]
+			const matchingAsr =
+				!matchingExt && candAsr && candAsr.base[0] === start.at && candAsr.base[1] === after
+					? candAsr
+					: undefined
+
 			const singleTake = matchingExt ?? matchingAsr
 			const sourceLane = matchingExt ? 'take.external' : matchingAsr ? 'take.asr' : lane
 
@@ -1123,9 +1170,17 @@ export function composeTimelineWithDiagnostics(
 				hiSample = singleTake.times[singleTake.times.length - 1]?.[1] ?? singleTake.pcm[1]
 				hasTextFix = true
 			} else {
-				const rowFixes = textFixes.filter(
-					(f) => f.base[0] >= start.at && f.base[1] <= after && f.base[1] > f.base[0],
-				)
+				while (fixCursor < textFixes.length && textFixes[fixCursor]!.base[1] <= start.at) {
+					fixCursor += 1
+				}
+				const rowFixes: TextFixClip[] = []
+				for (let fi = fixCursor; fi < textFixes.length; fi++) {
+					const f = textFixes[fi]!
+					if (f.base[0] >= after) break
+					if (f.base[0] >= start.at && f.base[1] <= after && f.base[1] > f.base[0]) {
+						rowFixes.push(f)
+					}
+				}
 				if (rowFixes.length === 0) {
 					rawDisplayText = pieces.slice(start.at - pieceBase, after - pieceBase).join('')
 				} else {
@@ -1180,8 +1235,8 @@ export function composeTimelineWithDiagnostics(
 				turn,
 				track,
 				blockSeq: blockSeqForPiece(start.at),
-				firstPiece: rowSpan[0],
-				afterPiece: rowSpan[1],
+				firstPiece: start.at,
+				afterPiece: after,
 				samples: [loSample, hiSample],
 				voice: start.voice,
 				...(start.personId ? { personId: start.personId } : {}),
@@ -1232,11 +1287,10 @@ export function synthesizeTimelineFromLegacyTurns(
 	let seq = 0
 
 	for (const turn of turns) {
-		const trimmed = turn.text.trim()
-		if (!trimmed) continue
+		if (!turn.text.trim()) continue
 		seq += 1
 		const track = turn.track
-		const pieces = tokenizeLosslessPieces(trimmed)
+		const pieces = tokenizeLosslessPieces(turn.text)
 		if (pieces.length === 0) continue
 
 		const first = nextPieceByTrack[track]
@@ -1268,7 +1322,7 @@ export function synthesizeTimelineFromLegacyTurns(
 		blocks.push(block)
 
 		const durMs = Math.max(0, turn.endMs - turn.startMs)
-		const suspiciousStub = durMs === 200 && trimmed.length >= 12
+		const suspiciousStub = durMs <= 200
 		const flags: CutFlag[] = []
 		if (turn.overlap) flags.push('overlap')
 		if (suspiciousStub) flags.push('ambiguous')
