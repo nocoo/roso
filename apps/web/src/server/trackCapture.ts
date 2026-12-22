@@ -123,6 +123,7 @@ export class TrackCaptureController {
 
 	// Unresolved text state
 	private pendingPieces: PendingPieceEntry[] = []
+	private pendingLeadingWhitespace = ''
 	private hypothesisText = ''
 	private regionStartSample: number
 	private lastConsumedEndSample: number
@@ -174,6 +175,13 @@ export class TrackCaptureController {
 
 	get currentPieceIndex(): number {
 		return this.nextPieceIndex
+	}
+
+	/**
+	 * Advance the diarizer observer epoch on every new connection so reused local speaker slots never alias prior runs.
+	 */
+	advanceDiarObserverEpoch(): void {
+		this.diarObserverEpoch += 1
 	}
 
 	get diarFrontierSamples(): number {
@@ -258,6 +266,31 @@ export class TrackCaptureController {
 		return this.drainEligibleCandidates()
 	}
 
+	private splitOversizedPieces(pieces: readonly string[]): string[] {
+		const out: string[] = []
+		for (const piece of pieces) {
+			if (Buffer.byteLength(piece, 'utf8') <= DEFAULT_MAX_BLOCK_BYTES) {
+				out.push(piece)
+				continue
+			}
+			let acc = ''
+			let accBytes = 0
+			for (const ch of piece) {
+				const b = Buffer.byteLength(ch, 'utf8')
+				if (accBytes > 0 && accBytes + b > DEFAULT_MAX_BLOCK_BYTES) {
+					out.push(acc)
+					acc = ch
+					accBytes = b
+				} else {
+					acc += ch
+					accBytes += b
+				}
+			}
+			if (acc.length > 0) out.push(acc)
+		}
+		return out
+	}
+
 	/**
 	 * Append stable committed STT text delta (append-only on Take 0).
 	 * Preserves exact RAW whitespace and fuses split mid-word chunks losslessly without inserting spaces.
@@ -265,8 +298,31 @@ export class TrackCaptureController {
 	pushStableText(text: string): AdmittedMediaBatch[] {
 		const raw = text.replace(/\r\n/g, '\n')
 		if (raw.length === 0) return []
-		// Ignore leading whitespace when nothing is pending yet so we don't allocate empty blocks
-		if (this.pendingPieces.length === 0 && !raw.trim()) return []
+
+		const frozenCount = this.candidate?.pieceCount ?? 0
+
+		// If a pure-whitespace delta arrives when no unfrozen piece can absorb it, hold it to prefix
+		// the next non-whitespace delta so we NEVER allocate a standalone whitespace-only block.
+		if (!raw.trim()) {
+			if (this.pendingPieces.length > frozenCount) {
+				const tail = this.pendingPieces[this.pendingPieces.length - 1]!
+				const combined = `${tail.piece}${raw}`
+				if (Buffer.byteLength(combined, 'utf8') <= DEFAULT_MAX_BLOCK_BYTES) {
+					tail.piece = combined
+					tail.receivedAtSample = this.samplesWritten
+				} else {
+					this.pendingLeadingWhitespace = `${this.pendingLeadingWhitespace}${raw}`
+				}
+			} else {
+				this.pendingLeadingWhitespace = `${this.pendingLeadingWhitespace}${raw}`
+			}
+			return []
+		}
+
+		const combinedRaw = this.pendingLeadingWhitespace
+			? `${this.pendingLeadingWhitespace}${raw}`
+			: raw
+		this.pendingLeadingWhitespace = ''
 
 		const nowSample = this.samplesWritten
 		if (this.bufferedSpeechStartSample === null) {
@@ -275,20 +331,18 @@ export class TrackCaptureController {
 
 		// Fuse seamlessly with the last unfrozen pending piece so arbitrary provider chunk boundaries
 		// (e.g. "hel" + "lo. next" or "word" + " ") never insert or drop spaces.
-		const frozenCount = this.candidate?.pieceCount ?? 0
 		if (this.pendingPieces.length > frozenCount) {
 			const tail = this.pendingPieces.pop()!
-			const fused = tokenizeLosslessPieces(`${tail.piece}${raw}`)
+			const fused = this.splitOversizedPieces(tokenizeLosslessPieces(`${tail.piece}${combinedRaw}`))
 			if (fused.length > 0) {
-				this.pendingPieces.push({ piece: fused[0]!, receivedAtSample: nowSample })
-				for (let i = 1; i < fused.length; i++) {
-					this.pendingPieces.push({ piece: fused[i]!, receivedAtSample: nowSample })
+				for (const piece of fused) {
+					this.pendingPieces.push({ piece, receivedAtSample: nowSample })
 				}
 			} else {
 				this.pendingPieces.push(tail)
 			}
 		} else {
-			const pieces = tokenizeLosslessPieces(raw)
+			const pieces = this.splitOversizedPieces(tokenizeLosslessPieces(combinedRaw))
 			for (const piece of pieces) {
 				this.pendingPieces.push({ piece, receivedAtSample: nowSample })
 			}
@@ -478,15 +532,19 @@ export class TrackCaptureController {
 	closeRegion(): AdmittedMediaBatch[] {
 		const out: AdmittedMediaBatch[] = []
 		this.hypothesisText = ''
+		this.pendingLeadingWhitespace = ''
 
-		// Admit any already-closed candidate first, then any residual stable pieces
+		// Admit any already-closed candidate first, then drain residual stable pieces in bounded chunks
 		if (this.candidate && this.candidate.pieceCount > 0) {
-			const batch = this.emitPrefix(this.candidate.pieceCount, this.candidate.bracketEndSample)
+			const batch = this.emitPrefix(this.candidate.pieceCount, this.candidate.bracketEndSample, {
+				allowUnbracketed: true,
+			})
 			if (batch) out.push(batch)
 			this.candidate = null
 		}
-		if (this.pendingPieces.length > 0) {
-			const batch = this.emitPrefix(this.pendingPieces.length, this.samplesWritten)
+		while (this.pendingPieces.length > 0) {
+			const take = this.capCloseCount(this.pendingPieces.length)
+			const batch = this.emitPrefix(take, this.samplesWritten, { allowUnbracketed: true })
 			if (batch) out.push(batch)
 		}
 
@@ -632,6 +690,7 @@ export class TrackCaptureController {
 			const ready = ageSamples >= this.readyAgeSamples && diarReady
 			const expired = ageSamples >= this.expireAgeSamples
 			if (!ready && !expired) break
+			if (this.samplesWritten <= bracketLo) break
 
 			const batch = this.emitPrefix(this.candidate.pieceCount, this.candidate.bracketEndSample)
 			this.candidate = null
@@ -641,15 +700,41 @@ export class TrackCaptureController {
 		return emitted
 	}
 
-	private emitPrefix(count: number, bracketEndSample: number): AdmittedMediaBatch | null {
+	private emitPrefix(
+		count: number,
+		bracketEndSample: number,
+		options?: { allowUnbracketed?: boolean },
+	): AdmittedMediaBatch | null {
 		const take = Math.min(count, this.pendingPieces.length)
 		if (take <= 0) return null
+
+		const previewPieces = this.pendingPieces.slice(0, take).map((e) => e.piece)
+		// Never allocate seq/firstPiece for whitespace-only slices
+		if (!previewPieces.some((p) => p.trim().length > 0)) {
+			this.pendingPieces.splice(0, take)
+			if (this.pendingPieces.length === 0) {
+				this.bufferedSpeechStartSample = null
+			}
+			return null
+		}
+
+		const bracketLo = Math.max(this.regionStartSample, this.lastConsumedEndSample)
+		let rawBracketHi = Math.max(bracketLo, Math.min(this.samplesWritten, bracketEndSample))
+		// During live streaming (outside region close), wait for at least 1 audio sample instead of emitting [S, S)
+		if (
+			!options?.allowUnbracketed &&
+			rawBracketHi <= bracketLo &&
+			this.samplesWritten <= bracketLo
+		) {
+			return null
+		}
 
 		const consumed = this.pendingPieces.splice(0, take)
 		const pieces = consumed.map((e) => e.piece)
 
-		const bracketLo = Math.max(this.regionStartSample, this.lastConsumedEndSample)
-		let rawBracketHi = Math.max(bracketLo, Math.min(this.samplesWritten, bracketEndSample))
+		if (rawBracketHi <= bracketLo && this.samplesWritten > bracketLo) {
+			rawBracketHi = this.samplesWritten
+		}
 
 		// If residual pieces remain from the exact same receipt sample, proportionally share [bracketLo, rawBracketHi]
 		// so the remaining pieces are never starved down to a zero-width [S, S) bracket.

@@ -901,7 +901,13 @@ export class LarkyMaiSttProvider implements SttProvider {
 					if (chunk.length > 0) {
 						const itemId =
 							typeof msg.item_id === 'string' && msg.item_id ? msg.item_id : '__default__'
+						itemDeltaAccumById.delete(itemId)
 						itemDeltaAccumById.set(itemId, `${itemDeltaAccumById.get(itemId) ?? ''}${chunk}`)
+						while (itemDeltaAccumById.size > 32) {
+							const oldestKey = itemDeltaAccumById.keys().next().value
+							if (oldestKey === undefined) break
+							itemDeltaAccumById.delete(oldestKey)
+						}
 						options.onEvent({
 							type: 'delta',
 							track: options.track,
@@ -967,6 +973,11 @@ export class LarkyMaiSttProvider implements SttProvider {
 									endMs: latestTimestampMs,
 								})
 							}
+						} else if (rawTranscript.trim() !== accum.trim()) {
+							// Take 0 is append-only; never rewrite emitted deltas, but surface divergence for auditability
+							process.stderr.write(
+								`[mai-stt] item ${itemId} completed text diverged from streamed deltas (${accum.length} vs ${rawTranscript.length} chars)\n`,
+							)
 						}
 					}
 					options.onEvent({
@@ -1008,12 +1019,20 @@ export class LarkyMaiSttProvider implements SttProvider {
 			close: async () => {
 				intentionalClose = true
 				if (ws.readyState === WebSocket.OPEN) {
+					if (ready && pendingChunks.length > 0) {
+						for (const b64 of pendingChunks.splice(0, 64)) {
+							hasUncommittedAudio = true
+							ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: b64 }))
+						}
+					}
 					if (hasUncommittedAudio) {
 						hasUncommittedAudio = false
 						ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }))
 					}
 					await new Promise((r) => setTimeout(r, this.flushGraceMs))
 				}
+				pendingChunks.length = 0
+				itemDeltaAccumById.clear()
 				if (ws.readyState === WebSocket.OPEN) {
 					ws.close(1000, 'done')
 				}

@@ -1041,11 +1041,21 @@ export class MeetingSessionStore {
 					const existing = this.pendingStructuralBySeq.get(existingSeq)
 					if (
 						existing?.event.type === 'transcript_updated' &&
-						parsed.type === 'transcript_updated' &&
-						parsed.tails === undefined &&
-						existing.event.tails !== undefined
+						parsed.type === 'transcript_updated'
 					) {
-						parsed = { ...parsed, tails: existing.event.tails }
+						if (existing.event.tails !== undefined && parsed.tails === undefined) {
+							parsed = { ...parsed, tails: existing.event.tails }
+						} else if (existing.event.tails !== undefined && parsed.tails !== undefined) {
+							type TailEntry = NonNullable<typeof parsed.tails>[number]
+							const mergedTails = new Map<'mic' | 'remote', TailEntry>()
+							for (const tail of existing.event.tails) {
+								mergedTails.set(tail.track, tail)
+							}
+							for (const tail of parsed.tails) {
+								mergedTails.set(tail.track, tail)
+							}
+							parsed = { ...parsed, tails: [...mergedTails.values()] }
+						}
 					}
 					this.pendingStructuralBySeq.delete(existingSeq)
 				}

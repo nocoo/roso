@@ -345,6 +345,32 @@ export function intersectSpans(a: readonly SampleSpan[], b: readonly SampleSpan[
 	return out
 }
 
+export function subtractSpans(
+	base: readonly SampleSpan[],
+	cut: readonly SampleSpan[],
+): SampleSpan[] {
+	if (base.length === 0) return []
+	if (cut.length === 0) return normalizeSpans(base)
+	const normBase = normalizeSpans(base)
+	const normCut = normalizeSpans(cut)
+	const out: SampleSpan[] = []
+	let j = 0
+	for (const [bLo, bHi] of normBase) {
+		let cur = bLo
+		while (j < normCut.length && normCut[j]![1] <= cur) j += 1
+		let k = j
+		while (k < normCut.length && normCut[k]![0] < bHi) {
+			const [cLo, cHi] = normCut[k]!
+			if (cLo > cur) out.push([cur, Math.min(cLo, bHi)])
+			cur = Math.max(cur, cHi)
+			if (cur >= bHi) break
+			k += 1
+		}
+		if (cur < bHi) out.push([cur, bHi])
+	}
+	return out
+}
+
 export function totalSpanDuration(spans: readonly SampleSpan[]): number {
 	let sum = 0
 	for (const [lo, hi] of spans) {
@@ -425,6 +451,8 @@ export interface AcousticWindowSweep {
 	distinctCleanVoices: string[]
 	/** Ordered clean sole-active spans for verified voices. */
 	cleanVoiceSpans: Array<{ lo: number; hi: number; voice: string }>
+	/** Slice 1 transition hint for legacy diar_segment(overlap:true); deleted in Slice 2. */
+	legacyOverlapVoiceHint?: string | null
 }
 
 const MIN_MIXED_VOICE_SAMPLES = Math.round(0.16 * TIMELINE_SAMPLE_RATE) // 160ms
@@ -537,10 +565,17 @@ export function sweepAcousticWindow(
 		intersectSpans(normalizeSpans(simultaneousRaw), denomSpans),
 	)
 
+	const legacyOverlapNorm =
+		diar.legacyOverlapSpans && diar.legacyOverlapSpans.length > 0
+			? normalizeSpans(diar.legacyOverlapSpans)
+			: []
+	const cleanDenomSpans =
+		legacyOverlapNorm.length > 0 ? subtractSpans(denomSpans, legacyOverlapNorm) : denomSpans
+
 	const soleVoiceSamples = new Map<string, number>()
 	const voicedCleanSpans: Array<{ lo: number; hi: number; voice: string }> = []
 	for (const seg of cleanVoiceRaw) {
-		const clipped = intersectSpans([[seg.lo, seg.hi]], denomSpans)
+		const clipped = intersectSpans([[seg.lo, seg.hi]], cleanDenomSpans)
 		let dur = 0
 		for (const [cLo, cHi] of clipped) {
 			if (cHi > cLo) {
@@ -554,11 +589,24 @@ export function sweepAcousticWindow(
 	}
 
 	let effectiveSimultaneous = simultaneousSamples
-	if (diar.legacyOverlapSpans && diar.legacyOverlapSpans.length > 0) {
-		const legacyOverlapDur = totalSpanDuration(
-			intersectSpans(normalizeSpans(diar.legacyOverlapSpans), denomSpans),
-		)
+	let legacyOverlapVoiceHint: string | null = null
+	if (legacyOverlapNorm.length > 0) {
+		const legacyOverlapDur = totalSpanDuration(intersectSpans(legacyOverlapNorm, denomSpans))
 		effectiveSimultaneous = Math.max(effectiveSimultaneous, legacyOverlapDur)
+		if (soleVoiceSamples.size === 0 && cleanVoiceRaw.length > 0) {
+			const hintTotals = new Map<string, number>()
+			for (const seg of cleanVoiceRaw) {
+				const d = totalSpanDuration(intersectSpans([[seg.lo, seg.hi]], denomSpans))
+				if (d > 0) hintTotals.set(seg.voice, (hintTotals.get(seg.voice) ?? 0) + d)
+			}
+			let bestDur = 0
+			for (const [v, d] of hintTotals) {
+				if (d > bestDur) {
+					bestDur = d
+					legacyOverlapVoiceHint = v
+				}
+			}
+		}
 	}
 
 	const distinctCleanVoices: string[] = []
@@ -575,6 +623,7 @@ export function sweepAcousticWindow(
 		soleVoiceSamples,
 		distinctCleanVoices,
 		cleanVoiceSpans: voicedCleanSpans,
+		...(legacyOverlapVoiceHint ? { legacyOverlapVoiceHint } : {}),
 	}
 }
 
@@ -652,19 +701,28 @@ export function computeCutConfidence(input: CutConfidenceInput): {
 	const T = input.aligned ? 1 : 0
 	const P = input.hasPunct || input.hasPauseGap ? 1 : 0
 
+	const cMilli = Math.max(0, Math.min(1000, Math.round(C * 1000)))
+	const mMilli = Math.max(0, Math.min(1000, Math.round(M * 1000)))
+	const oMilli = Math.max(0, Math.min(1000, Math.round(O * 1000)))
+	const pMilli = P * 1000
+	const tMilli = T * 1000
+
 	const flags: CutFlag[] = []
-	if (C < 0.9) flags.push('uncovered')
-	if (M < 0.35) flags.push('low_margin')
-	if (O > 0) flags.push('overlap')
+	if (cMilli < 900) flags.push('uncovered')
+	if (mMilli < 350) flags.push('low_margin')
+	if (oMilli > 0) flags.push('overlap')
 	if (!input.hasPunct) flags.push('no_punct')
 	if (input.ambiguous) flags.push('ambiguous')
 	if (input.mixed) flags.push('mixed')
 
-	let q = 0.35 * C + 0.35 * M + 0.15 * (1 - O) + 0.1 * P + 0.05 * T
-	if (C < 0.9 || M < 0.35 || O >= 0.1 || input.ambiguous || input.mixed) {
-		q = Math.min(q, 0.69)
+	// Fixed-point milli-score prevents IEEE-754 floor boundary jitter
+	let qMilli = Math.floor(
+		(350 * cMilli + 350 * mMilli + 150 * (1000 - oMilli) + 100 * pMilli + 50 * tMilli) / 1000,
+	)
+	if (cMilli < 900 || mMilli < 350 || oMilli >= 100 || input.ambiguous || input.mixed) {
+		qMilli = Math.min(qMilli, 690)
 	}
-	const confidence = Math.floor(1000 * Math.max(0, Math.min(1, q))) / 1000
+	const confidence = Math.max(0, Math.min(1000, qMilli)) / 1000
 	return { confidence, flags }
 }
 
@@ -729,8 +787,8 @@ export function proposeBlockCuts(input: ProposeBlockCutsInput): CutPlan {
 				continue
 			}
 
-			// Apply ±80ms tolerance ONLY to touching runs; real wider gaps must match strictly inside [leftRun.hi, rightRun.lo]
-			const touching = rightRun.lo - leftRun.hi <= TRANSITION_TOLERANCE_SAMPLES
+			// Apply ±80ms tolerance ONLY on exact contact (rightRun.lo <= leftRun.hi); positive gaps never expand
+			const touching = rightRun.lo <= leftRun.hi
 			const gapLo = touching
 				? Math.min(leftRun.hi, rightRun.lo) - TRANSITION_TOLERANCE_SAMPLES
 				: leftRun.hi
@@ -782,6 +840,8 @@ export function proposeBlockCuts(input: ProposeBlockCutsInput): CutPlan {
 				stats.margin >= 0.35
 			) {
 				voice = stats.winner
+			} else if (stats.coverage >= 0.9 && segSweep.legacyOverlapVoiceHint) {
+				voice = segSweep.legacyOverlapVoiceHint
 			}
 			overlap = segSweep.simultaneousSamples > 0
 			mixed = segSweep.distinctCleanVoices.length >= 2
@@ -848,14 +908,6 @@ export function proposeBlockCuts(input: ProposeBlockCutsInput): CutPlan {
 	return { base, starts }
 }
 
-function spansOverlap(a: SampleSpan, b: SampleSpan): boolean {
-	return a[0] < b[1] && b[0] < a[1]
-}
-
-function spanContains(outer: SampleSpan, inner: SampleSpan): boolean {
-	return outer[0] <= inner[0] && inner[1] <= outer[1]
-}
-
 /**
  * Resolve stacked cut plans for a single track: cut.user > cut.ai > cut.auto.
  * Higher-priority local partitions over [a, b) mask all lower starts inside [a, b).
@@ -880,19 +932,30 @@ function resolveTrackStarts(
 		)
 		.sort((a, b) => a.base[0] - b.base[0])
 
-	// Discard any AI plan that partially or wholly intersects a user plan
-	const validAi = aiPlans
+	// Discard any AI plan that partially or wholly intersects a user plan via O(N+M) sweep
+	const userMask = normalizeSpans(validUser.map((u) => u.base))
+	const sortedAiCandidates = aiPlans
 		.filter(
 			(p) =>
 				p.base[0] >= pieceBase &&
 				p.base[1] <= pieceEnd &&
 				p.base[1] > p.base[0] &&
-				p.starts.length > 0 &&
-				!validUser.some((u) => spansOverlap(u.base, p.base)),
+				p.starts.length > 0,
 		)
 		.sort((a, b) => a.base[0] - b.base[0])
+	const validAi: CutPlan[] = []
+	let userCursor = 0
+	for (const p of sortedAiCandidates) {
+		while (userCursor < userMask.length && userMask[userCursor]![1] <= p.base[0]) {
+			userCursor += 1
+		}
+		if (userCursor < userMask.length && userMask[userCursor]![0] < p.base[1]) {
+			continue
+		}
+		validAi.push(p)
+	}
 
-	const higherMask: SampleSpan[] = [...validUser.map((p) => p.base), ...validAi.map((p) => p.base)]
+	const higherMask = normalizeSpans([...userMask, ...validAi.map((p) => p.base)])
 
 	const collected: Array<{ start: CutStart; lane: 'cut.auto' | 'cut.ai' | 'cut.user' }> = []
 	for (const plan of validUser) {
@@ -909,12 +972,24 @@ function resolveTrackStarts(
 			}
 		}
 	}
+	const autoStarts: CutStart[] = []
 	for (const plan of autoPlans) {
 		for (const st of plan.starts) {
-			if (st.at < pieceBase || st.at >= pieceEnd) continue
-			if (higherMask.some(([lo, hi]) => st.at >= lo && st.at < hi)) continue
-			collected.push({ start: st, lane: 'cut.auto' })
+			if (st.at >= pieceBase && st.at < pieceEnd) {
+				autoStarts.push(st)
+			}
 		}
+	}
+	autoStarts.sort((a, b) => a.at - b.at)
+	let maskCursor = 0
+	for (const st of autoStarts) {
+		while (maskCursor < higherMask.length && higherMask[maskCursor]![1] <= st.at) {
+			maskCursor += 1
+		}
+		if (maskCursor < higherMask.length && higherMask[maskCursor]![0] <= st.at) {
+			continue
+		}
+		collected.push({ start: st, lane: 'cut.auto' })
 	}
 
 	collected.sort((a, b) => a.start.at - b.start.at)
@@ -1058,15 +1133,21 @@ export function composeTimelineWithDiagnostics(
 			.filter((t) => t.base[0] >= pieceBase && t.base[1] <= pieceEnd && t.base[1] > t.base[0])
 			.sort((a, b) => a.base[0] - b.base[0])
 
-		const activeAsrTakes = asrTakes
-			.filter(
-				(t) =>
-					t.base[0] >= pieceBase &&
-					t.base[1] <= pieceEnd &&
-					t.base[1] > t.base[0] &&
-					!activeExternalTakes.some((e) => spansOverlap(e.base, t.base)),
-			)
+		const extMask = normalizeSpans(activeExternalTakes.map((e) => e.base))
+		const sortedAsrCandidates = asrTakes
+			.filter((t) => t.base[0] >= pieceBase && t.base[1] <= pieceEnd && t.base[1] > t.base[0])
 			.sort((a, b) => a.base[0] - b.base[0])
+		const activeAsrTakes: AlternateTakeClip[] = []
+		let extMaskIdx = 0
+		for (const t of sortedAsrCandidates) {
+			while (extMaskIdx < extMask.length && extMask[extMaskIdx]![1] <= t.base[0]) {
+				extMaskIdx += 1
+			}
+			if (extMaskIdx < extMask.length && extMask[extMaskIdx]![0] < t.base[1]) {
+				continue
+			}
+			activeAsrTakes.push(t)
+		}
 
 		const resolvedStarts = resolveTrackStarts(pieceBase, pieceEnd, autoPlans, aiPlans, userPlans)
 
@@ -1116,14 +1197,24 @@ export function composeTimelineWithDiagnostics(
 			})
 		}
 
+		const multiOrDeletedExtSpans: SampleSpan[] = []
 		for (const take of activeExternalTakes) {
 			if (take.deleted || (take.turns && take.turns.length > 0)) {
 				emitTakeTurns(take, 'take.external')
-				for (let idx = 0; idx < resolvedStarts.length; idx++) {
-					const row = resolvedStarts[idx]!
-					if (spanContains(take.base, [row.start.at, row.after])) {
-						consumedByMultiTurnTake.add(idx)
-					}
+				multiOrDeletedExtSpans.push(take.base)
+			}
+		}
+		if (multiOrDeletedExtSpans.length > 0) {
+			const normMulti = normalizeSpans(multiOrDeletedExtSpans)
+			let mIdx = 0
+			for (let idx = 0; idx < resolvedStarts.length; idx++) {
+				const row = resolvedStarts[idx]!
+				while (mIdx < normMulti.length && normMulti[mIdx]![1] <= row.start.at) {
+					mIdx += 1
+				}
+				const span = normMulti[mIdx]
+				if (span && span[0] <= row.start.at && span[1] >= row.after) {
+					consumedByMultiTurnTake.add(idx)
 				}
 			}
 		}

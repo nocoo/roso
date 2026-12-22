@@ -588,6 +588,21 @@ export function normalizeIncomingBundleToV3(raw: unknown): SyncedMeetingBundle {
 			}
 		}
 
+		const isValidSpan = (v: unknown): v is SampleSpan =>
+			Array.isArray(v) &&
+			v.length === 2 &&
+			typeof v[0] === 'number' &&
+			typeof v[1] === 'number' &&
+			Number.isInteger(v[0]) &&
+			Number.isInteger(v[1]) &&
+			v[0] >= 0 &&
+			v[1] >= v[0]
+
+		const trackPieceCount: Record<AudioTrack, number> = {
+			mic: byTrack.mic.reduce((acc, b) => acc + b.pieces.length, 0),
+			remote: byTrack.remote.reduce((acc, b) => acc + b.pieces.length, 0),
+		}
+
 		for (const clip of timelineLanes) {
 			if (
 				!clip ||
@@ -606,6 +621,69 @@ export function normalizeIncomingBundleToV3(raw: unknown): SyncedMeetingBundle {
 					`Malformed timeline lane in synced bundle: ${String(clip?.kind)}`,
 				)
 			}
+			const maxPieces = trackPieceCount[clip.track]
+			const val = clip.value as unknown as Record<string, unknown>
+			let payloadOk = true
+			if (clip.kind === 'cut.auto' || clip.kind === 'cut.ai' || clip.kind === 'cut.user') {
+				const base = isValidSpan(val.base) ? val.base : null
+				payloadOk =
+					base !== null &&
+					base[1] > base[0] &&
+					base[1] <= maxPieces &&
+					Array.isArray(val.starts) &&
+					val.starts.every(
+						(st) =>
+							Boolean(st) &&
+							typeof st === 'object' &&
+							typeof (st as Record<string, unknown>).id === 'string' &&
+							Number.isInteger((st as Record<string, unknown>).at) &&
+							Number((st as Record<string, unknown>).at) >= base[0] &&
+							Number((st as Record<string, unknown>).at) < base[1],
+					)
+			} else if (clip.kind === 'text.user') {
+				payloadOk =
+					isValidSpan(val.base) &&
+					val.base[1] > val.base[0] &&
+					val.base[1] <= maxPieces &&
+					typeof val.display === 'string'
+			} else if (clip.kind === 'timing.align') {
+				payloadOk =
+					isValidSpan(val.base) &&
+					val.base[1] > val.base[0] &&
+					val.base[1] <= maxPieces &&
+					Array.isArray(val.times) &&
+					val.times.length === val.base[1] - val.base[0] &&
+					val.times.every(isValidSpan)
+			} else if (clip.kind === 'take.external' || clip.kind === 'take.asr') {
+				payloadOk =
+					isValidSpan(val.base) &&
+					val.base[1] > val.base[0] &&
+					val.base[1] <= maxPieces &&
+					isValidSpan(val.pcm) &&
+					Array.isArray(val.pieces) &&
+					Array.isArray(val.times) &&
+					val.pieces.length === val.times.length &&
+					val.times.every(isValidSpan)
+			} else if (clip.kind === 'acoustic.diar') {
+				payloadOk =
+					Array.isArray(val.covered) &&
+					val.covered.every(isValidSpan) &&
+					Array.isArray(val.activity) &&
+					Array.isArray(val.assignments)
+			} else if (clip.kind === 'asset') {
+				payloadOk =
+					typeof val.sampleRate === 'number' &&
+					val.sampleRate > 0 &&
+					typeof val.samples === 'number' &&
+					val.samples >= 0 &&
+					(val.pcmSha256 === null || typeof val.pcmSha256 === 'string')
+			}
+			if (!payloadOk) {
+				throw new OpenPlatformValidationError(
+					'INVALID_TIMELINE_LANE_PAYLOAD',
+					`Invalid ${clip.kind} payload on ${clip.track}:${clip.key}`,
+				)
+			}
 		}
 
 		if (timelineBlocks.length > 0) {
@@ -617,10 +695,21 @@ export function normalizeIncomingBundleToV3(raw: unknown): SyncedMeetingBundle {
 				)
 			}
 			for (let i = 0; i < composed.length; i++) {
-				if (composed[i]!.id !== turns[i]!.id || composed[i]!.track !== turns[i]!.track) {
+				const exp = composed[i]!
+				const got = turns[i]!
+				if (
+					exp.id !== got.id ||
+					exp.track !== got.track ||
+					exp.speaker !== got.speaker ||
+					exp.text !== got.text.trim() ||
+					exp.startMs !== got.startMs ||
+					exp.endMs !== got.endMs ||
+					Boolean(exp.overlap) !== Boolean(got.overlap) ||
+					Boolean(exp.refined) !== Boolean(got.refined)
+				) {
 					throw new OpenPlatformValidationError(
 						'INCONSISTENT_TIMELINE_PROJECTION',
-						`Sync v3 turn mismatch at index ${i}: expected ${composed[i]!.id}, got ${turns[i]!.id}`,
+						`Sync v3 turn mismatch at index ${i} (${got.id}): projection diverges from stored turns`,
 					)
 				}
 			}
@@ -916,8 +1005,6 @@ export interface LiveMeetingTurnContext {
 	recentFinalByTrack: Record<AudioTrack, Array<{ seq: number; turn: TranscriptTurn }>>
 }
 
-const DERIVED_FLUSH_INTERVAL_MS = 15_000
-
 export class WorkspaceVault {
 	readonly rootDir: string
 	private readonly db: DatabaseSync
@@ -929,7 +1016,6 @@ export class WorkspaceVault {
 	private readonly liveContexts = new Map<string, LiveMeetingTurnContext>()
 	private readonly ftsDirtyMeetings = new Set<string>()
 	private readonly transcriptMdDirtyMeetings = new Set<string>()
-	private derivedFlushTimer: ReturnType<typeof setTimeout> | null = null
 
 	constructor(rootDir: string, options?: { localDevice?: { id: string; name: string } }) {
 		this.rootDir = rootDir
@@ -1036,21 +1122,6 @@ export class WorkspaceVault {
 		}
 	}
 
-	private scheduleDerivedFlush(): void {
-		if (this.derivedFlushTimer !== null) return
-		this.derivedFlushTimer = setTimeout(() => {
-			this.derivedFlushTimer = null
-			try {
-				this.flushDerivedMeetingState()
-			} catch {
-				if (this.ftsDirtyMeetings.size > 0 || this.transcriptMdDirtyMeetings.size > 0) {
-					this.scheduleDerivedFlush()
-				}
-			}
-		}, DERIVED_FLUSH_INTERVAL_MS)
-		this.derivedFlushTimer.unref?.()
-	}
-
 	private flushPendingFts(meetingId?: string): void {
 		if (this.ftsDirtyMeetings.size === 0) return
 		if (meetingId !== undefined) {
@@ -1099,14 +1170,6 @@ export class WorkspaceVault {
 				)
 				this.transcriptMdDirtyMeetings.delete(id)
 			}
-		}
-		if (
-			this.ftsDirtyMeetings.size === 0 &&
-			this.transcriptMdDirtyMeetings.size === 0 &&
-			this.derivedFlushTimer !== null
-		) {
-			clearTimeout(this.derivedFlushTimer)
-			this.derivedFlushTimer = null
 		}
 	}
 
@@ -5104,11 +5167,12 @@ export class WorkspaceVault {
 				allowTrackDrop: input.allowTrackDrop,
 			})
 			this.syncExternalTurnsToNleLanes(meetingId, validatedTurns)
+			const projectedTurns = this.composeProjectedTurnsInTx(meetingId, validatedTurns)
 			result = this.commitTranscriptReplacement(
 				meetingId,
 				freshMeta,
 				existingTurns,
-				validatedTurns,
+				projectedTurns,
 				{ rewindProgress: true },
 			)
 		})
@@ -5245,11 +5309,12 @@ export class WorkspaceVault {
 			if (!appliedLocally) {
 				this.syncExternalTurnsToNleLanes(meetingId, validatedTurns, touchedTracks)
 			}
+			const projectedTurns = this.composeProjectedTurnsInTx(meetingId, validatedTurns)
 			result = this.commitTranscriptReplacement(
 				meetingId,
 				freshMeta,
 				existingTurns,
-				validatedTurns,
+				projectedTurns,
 				{ rewindProgress: true },
 			)
 		})
@@ -6162,6 +6227,58 @@ export class WorkspaceVault {
 		}
 	}
 
+	private composeProjectedTurnsInTx(
+		meetingId: string,
+		referenceTurns: readonly TranscriptTurn[],
+	): TranscriptTurn[] {
+		const { blocks, clips } = this.loadMeetingTimeline(meetingId)
+		if (blocks.length === 0) return [...referenceTurns]
+		const enrichments = new Map<string, TurnEnrichment>()
+		for (const t of referenceTurns) {
+			if (t.translation || t.paralinguistics) {
+				enrichments.set(t.id, {
+					...(t.translation ? { translation: t.translation } : {}),
+					...(t.paralinguistics ? { paralinguistics: t.paralinguistics } : {}),
+				})
+			}
+		}
+		return composeTimeline(blocks, clips, { enrichments })
+	}
+
+	/**
+	 * Collect turn IDs cited by user annotations or workspace timeline anchors.
+	 * Automatic AI edits (diarization speaker merges, post-meeting timeline repairs) must NEVER alter fenced rows.
+	 */
+	getFencedTurnIds(meetingId: string): Set<string> {
+		const fenced = new Set<string>()
+		const annRows = this.db
+			.prepare(
+				"SELECT DISTINCT target_id FROM annotations WHERE meeting_id = ? AND scope = 'transcript'",
+			)
+			.all(meetingId) as Array<{ target_id: string }>
+		for (const row of annRows) {
+			if (row.target_id) fenced.add(row.target_id)
+		}
+		const wsRow = this.db
+			.prepare('SELECT workspace_json FROM meeting_documents WHERE meeting_id = ?')
+			.get(meetingId) as { workspace_json: string } | undefined
+		if (wsRow?.workspace_json) {
+			try {
+				const ws = JSON.parse(wsRow.workspace_json) as WorkspaceDocument
+				for (const node of ws.timelineNodes ?? []) {
+					for (const blk of node.blocks ?? []) {
+						for (const anchor of blk.anchors ?? []) {
+							if (typeof anchor === 'string' && anchor) fenced.add(anchor)
+						}
+					}
+				}
+			} catch {
+				// Ignore malformed workspace JSON
+			}
+		}
+		return fenced
+	}
+
 	/**
 	 * Compile scoped PATCH update_turn / delete_turn operations directly into local NLE clips
 	 * (text.user / cut.user / scoped take.external) without deleting unrelated lanes on either track.
@@ -6180,11 +6297,20 @@ export class WorkspaceVault {
 		const validatedById = new Map(validatedTurns.map((t) => [t.id, t]))
 		const pubSeqById = new Map(validatedTurns.map((t, idx) => [t.id, idx + 1]))
 
-		// Verify every targeted turn maps cleanly to an atomic Take 0 row range (not inside a multi-turn take.external)
+		const extClipByTurnId = new Map<string, TimelineClip & { kind: 'take.external' }>()
+		for (const clip of clips) {
+			if (clip.kind === 'take.external' && clip.value.turns) {
+				for (const tt of clip.value.turns) {
+					extClipByTurnId.set(tt.id, clip)
+				}
+			}
+		}
+
 		for (const op of ops) {
 			if (op.op !== 'update_turn' && op.op !== 'delete_turn') return false
 			const diag = diagById.get(op.turnId)
-			if (!diag || diag.sourceLane === 'take.external' || diag.afterPiece <= diag.firstPiece) {
+			if (!diag || diag.afterPiece <= diag.firstPiece) return false
+			if (diag.sourceLane === 'take.external' && !extClipByTurnId.has(op.turnId)) {
 				return false
 			}
 		}
@@ -6194,7 +6320,65 @@ export class WorkspaceVault {
 				meeting_id, track, lane, clip_key, basis, payload_json
 			) VALUES (?, ?, ?, ?, ?, ?)`,
 		)
+		const mutatedExternalClips = new Map<string, TimelineClip & { kind: 'take.external' }>()
+
 		for (const op of ops) {
+			if (op.op !== 'update_turn' && op.op !== 'delete_turn') continue
+			const extClip = extClipByTurnId.get(op.turnId)
+			if (extClip && extClip.value.turns) {
+				const clipMapKey = `${extClip.track}:${extClip.key}`
+				const curClip = mutatedExternalClips.get(clipMapKey) ?? {
+					...extClip,
+					value: structuredClone(extClip.value),
+				}
+				if (op.op === 'delete_turn') {
+					curClip.value.turns = (curClip.value.turns ?? []).filter((tt) => tt.id !== op.turnId)
+					if (curClip.value.turns.length === 0) {
+						curClip.value.deleted = true
+						curClip.value.pieces = []
+						curClip.value.times = []
+					}
+				} else if (op.op === 'update_turn') {
+					const next = validatedById.get(op.turnId)
+					if (next) {
+						const nextPieces: string[] = []
+						const nextTimes: SampleSpan[] = []
+						const nextTurns: AlternateTakeTurn[] = []
+						for (const tt of curClip.value.turns ?? []) {
+							const isTarget = tt.id === op.turnId
+							const text = isTarget
+								? next.text
+								: curClip.value.pieces.slice(tt.first, tt.after).join('')
+							const tok = tokenizeLosslessPieces(text)
+							if (tok.length === 0) continue
+							const startMs = isTarget ? next.startMs : tt.startMs
+							const endMs = isTarget ? next.endMs : tt.endMs
+							const lo = msToSamples(startMs ?? 0)
+							const hi = Math.max(lo, msToSamples(endMs ?? startMs ?? 0))
+							const firstIdx = nextPieces.length
+							for (const p of tok) {
+								nextPieces.push(p)
+								nextTimes.push([lo, hi])
+							}
+							nextTurns.push({
+								...tt,
+								first: firstIdx,
+								after: nextPieces.length,
+								speaker: isTarget ? next.speaker : tt.speaker,
+								...(startMs !== undefined ? { startMs } : {}),
+								...(endMs !== undefined ? { endMs } : {}),
+								...(isTarget ? { overlap: next.overlap } : {}),
+							})
+						}
+						curClip.value.pieces = nextPieces
+						curClip.value.times = nextTimes
+						curClip.value.turns = nextTurns
+					}
+				}
+				mutatedExternalClips.set(clipMapKey, curClip)
+				continue
+			}
+
 			if (op.op === 'delete_turn') {
 				const diag = diagById.get(op.turnId)!
 				const deletedClip: AlternateTakeClip = {
@@ -6301,6 +6485,17 @@ export class WorkspaceVault {
 				}
 			}
 		}
+
+		for (const clip of mutatedExternalClips.values()) {
+			upsertLane.run(
+				meetingId,
+				clip.track,
+				'take.external',
+				clip.key,
+				computeClipBasis(clip.value),
+				JSON.stringify(clip.value),
+			)
+		}
 		return true
 	}
 
@@ -6328,9 +6523,10 @@ export class WorkspaceVault {
 			maxPcmByTrack[blk.track] = Math.max(maxPcmByTrack[blk.track], blk.pcm[1])
 		}
 
+		// Replace only prior take.external clips on touched tracks — preserve cut.user/cut.ai/text.user non-destructively underneath!
 		const delLane = this.db.prepare(
 			`DELETE FROM meeting_timeline_lanes
-			 WHERE meeting_id = ? AND track = ? AND lane IN ('take.external', 'cut.user', 'cut.ai', 'text.user')`,
+			 WHERE meeting_id = ? AND track = ? AND lane = 'take.external'`,
 		)
 		const upsertLane = this.db.prepare(
 			`INSERT OR REPLACE INTO meeting_timeline_lanes (
@@ -6497,7 +6693,7 @@ export class WorkspaceVault {
 
 		this.transaction(() => {
 			const existingBlock = this.stmt(
-				`SELECT track, region, first_piece, lo_sample, hi_sample, pieces_json
+				`SELECT track, region, first_piece, lo_sample, hi_sample, pieces_json, est_json
 				 FROM meeting_media_blocks
 				 WHERE meeting_id = ? AND seq = ?`,
 			).get(meetingId, input.block.seq) as
@@ -6508,16 +6704,36 @@ export class WorkspaceVault {
 						lo_sample: number
 						hi_sample: number
 						pieces_json: string
+						est_json: string
 				  }
 				| undefined
 			if (existingBlock) {
+				const clipKey = `b-${input.block.seq}`
+				const existingAuto = this.stmt(
+					`SELECT payload_json FROM meeting_timeline_lanes
+					 WHERE meeting_id = ? AND track = ? AND lane = 'cut.auto' AND clip_key = ?`,
+				).get(meetingId, existingBlock.track, clipKey) as { payload_json: string } | undefined
+				const existingDiar = this.stmt(
+					`SELECT payload_json FROM meeting_timeline_lanes
+					 WHERE meeting_id = ? AND track = ? AND lane = 'acoustic.diar' AND clip_key = ?`,
+				).get(meetingId, existingBlock.track, clipKey) as { payload_json: string } | undefined
+				const existingEcho = this.stmt(
+					`SELECT 1 AS present FROM meeting_timeline_lanes
+					 WHERE meeting_id = ? AND track = ? AND lane = 'take.external' AND clip_key = ?`,
+				).get(meetingId, existingBlock.track, `echo-${clipKey}`) as { present: number } | undefined
+
 				const samePayload =
 					existingBlock.track === input.block.track &&
 					Number(existingBlock.region) === input.block.region &&
 					Number(existingBlock.first_piece) === input.block.first &&
 					Number(existingBlock.lo_sample) === input.block.pcm[0] &&
 					Number(existingBlock.hi_sample) === input.block.pcm[1] &&
-					existingBlock.pieces_json === JSON.stringify(input.block.pieces)
+					existingBlock.pieces_json === JSON.stringify(input.block.pieces) &&
+					existingBlock.est_json === JSON.stringify(input.block.est) &&
+					existingAuto?.payload_json === JSON.stringify(input.autoPlan) &&
+					(existingDiar?.payload_json ?? null) ===
+						(input.diarSnapshot ? JSON.stringify(input.diarSnapshot) : null) &&
+					Boolean(existingEcho) === Boolean(input.suppressedEcho)
 				if (!samePayload) {
 					throw new OpenPlatformConflictError(
 						'BLOCK_SEQ_CONFLICT',
@@ -6650,7 +6866,6 @@ export class WorkspaceVault {
 			if (deferDerived) {
 				this.ftsDirtyMeetings.add(meetingId)
 				this.transcriptMdDirtyMeetings.add(meetingId)
-				this.scheduleDerivedFlush()
 			} else {
 				this.ftsDirtyMeetings.delete(meetingId)
 				this.refreshFtsForMeeting(meetingId)
@@ -6688,6 +6903,148 @@ export class WorkspaceVault {
 	}
 
 	/**
+	 * Atomically admit a batch of immutable Take 0 blocks (e.g. post-meeting empty-remote recovery)
+	 * in ONE SQLite transaction so partial failure rolls back cleanly without blocking retries.
+	 */
+	admitLiveBlocksBatch(
+		meetingId: string,
+		entries: ReadonlyArray<{
+			block: MediaBlock
+			autoPlan: CutPlan
+			diarSnapshot?: DiarSnapshot | null
+			projectedTurns: readonly TranscriptTurn[]
+		}>,
+	): { revision: number; insertedCount: number } {
+		if (entries.length === 0) return { revision: 0, insertedCount: 0 }
+		const ctx = this.getLiveTurnContext(meetingId)
+		if (!ctx) return { revision: 0, insertedCount: 0 }
+
+		let nextRevision = 0
+		let insertedCount = 0
+		let nextTurnCount = ctx.turnCount
+		let nextHasEn = ctx.hasEn
+		let nextHasZh = ctx.hasZh
+		let nextSnippet = ctx.snippet
+		const committedEntries: Array<{ seq: number; turn: TranscriptTurn }> = []
+
+		this.transaction(() => {
+			const maxRow = this.stmt(
+				'SELECT COALESCE(MAX(seq), 0) AS m FROM transcript_turns WHERE meeting_id = ?',
+			).get(meetingId) as { m: number }
+			let rowSeq = Number(maxRow.m)
+
+			const insertBlock = this.stmt(
+				`INSERT INTO meeting_media_blocks (
+					meeting_id, seq, track, region, first_piece, lo_sample, hi_sample, pieces_json, est_json
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			const upsertLane = this.stmt(
+				`INSERT OR REPLACE INTO meeting_timeline_lanes (
+					meeting_id, track, lane, clip_key, basis, payload_json
+				) VALUES (?, ?, ?, ?, ?, ?)`,
+			)
+			const insertTurn = this.stmt(
+				`INSERT INTO transcript_turns (
+					meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms,
+					text, translation, is_final, refined, overlap, paralinguistics_json
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+
+			for (const entry of entries) {
+				insertBlock.run(
+					meetingId,
+					entry.block.seq,
+					entry.block.track,
+					entry.block.region,
+					entry.block.first,
+					entry.block.pcm[0],
+					entry.block.pcm[1],
+					JSON.stringify(entry.block.pieces),
+					JSON.stringify(entry.block.est),
+				)
+				const clipKey = `b-${entry.block.seq}`
+				upsertLane.run(
+					meetingId,
+					entry.block.track,
+					'cut.auto',
+					clipKey,
+					computeClipBasis({ seq: entry.block.seq, base: entry.autoPlan.base }),
+					JSON.stringify(entry.autoPlan),
+				)
+				if (entry.diarSnapshot) {
+					upsertLane.run(
+						meetingId,
+						entry.block.track,
+						'acoustic.diar',
+						clipKey,
+						computeClipBasis({ seq: entry.block.seq, pcm: entry.block.pcm }),
+						JSON.stringify(entry.diarSnapshot),
+					)
+				}
+				for (const turn of entry.projectedTurns) {
+					rowSeq += 1
+					insertTurn.run(
+						meetingId,
+						turn.id,
+						rowSeq,
+						turn.track,
+						turn.speaker,
+						turn.at,
+						turn.startMs,
+						turn.endMs,
+						turn.text,
+						turn.translation ?? null,
+						turn.final ? 1 : 0,
+						turn.refined ? 1 : 0,
+						turn.overlap ? 1 : 0,
+						turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
+					)
+					nextTurnCount += 1
+					committedEntries.push({ seq: rowSeq, turn })
+					if (/[a-zA-Z]{4,}/.test(turn.text)) nextHasEn = true
+					if (/[\u4e00-\u9fff]/.test(turn.text)) nextHasZh = true
+					if (turn.text) nextSnippet = turn.text.slice(0, 90)
+				}
+				insertedCount += 1
+			}
+
+			const languages = nextHasEn && nextHasZh ? '中英' : nextHasEn ? 'English' : '中文'
+			this.stmt(
+				`UPDATE meetings
+				 SET snippet = ?, languages = ?, turn_count = ?, transcript_revision = transcript_revision + 1, updated_at = ?
+				 WHERE id = ?`,
+			).run(nextSnippet, languages, nextTurnCount, new Date().toISOString(), meetingId)
+
+			const revRow = this.stmt('SELECT transcript_revision FROM meetings WHERE id = ?').get(
+				meetingId,
+			) as { transcript_revision: number } | undefined
+			nextRevision = Number(revRow?.transcript_revision ?? 0)
+			this.ftsDirtyMeetings.delete(meetingId)
+			this.refreshFtsForMeeting(meetingId)
+			this.markSyncDirty('meeting', meetingId, 'upsert', false, true)
+		})
+
+		ctx.turnCount = nextTurnCount
+		ctx.hasEn = nextHasEn
+		ctx.hasZh = nextHasZh
+		ctx.snippet = nextSnippet
+		for (const entry of committedEntries) {
+			ctx.recentTurns.push(entry.turn)
+			if (ctx.recentTurns.length > 24) ctx.recentTurns.shift()
+			const trackList = ctx.recentFinalByTrack[entry.turn.track]
+			trackList.push(entry)
+			if (trackList.length > 8) trackList.shift()
+		}
+
+		this.transcriptMdDirtyMeetings.delete(meetingId)
+		atomicWriteFileSync(
+			join(this.meetingDir(ctx.dirName), 'transcript.md'),
+			serializeTranscriptToMarkdown(ctx.title, this.loadAllTurns(meetingId)),
+		)
+		return { revision: nextRevision, insertedCount }
+	}
+
+	/**
 	 * Atomically upsert/delete NLE lane clips and re-project transcript_turns via composeTimeline.
 	 */
 	applyTimelineClipEdits(
@@ -6696,6 +7053,7 @@ export class WorkspaceVault {
 			upserts?: readonly TimelineClip[]
 			deletes?: ReadonlyArray<{ track: AudioTrack; kind: TimelineLaneKind; key: string }>
 			resolveSpeaker?: ComposeTimelineOptions['resolveSpeaker']
+			source?: 'user' | 'ai'
 			rewindProgress?: boolean
 			deferDerived?: boolean
 		},
@@ -6730,6 +7088,16 @@ export class WorkspaceVault {
 				}
 			}
 			if (input.upserts && input.upserts.length > 0) {
+				const fencedIds = input.source === 'ai' ? this.getFencedTurnIds(meetingId) : null
+				const fencedSpansByTrack: Record<AudioTrack, SampleSpan[]> = { mic: [], remote: [] }
+				if (fencedIds && fencedIds.size > 0) {
+					const cur = this.loadMeetingTimeline(meetingId)
+					for (const diag of composeTimelineWithDiagnostics(cur.blocks, cur.clips)) {
+						if (fencedIds.has(diag.turn.id) && diag.afterPiece > diag.firstPiece) {
+							fencedSpansByTrack[diag.track].push([diag.firstPiece, diag.afterPiece])
+						}
+					}
+				}
 				const upsertStmt = this.db.prepare(
 					`INSERT OR REPLACE INTO meeting_timeline_lanes (
 						meeting_id, track, lane, clip_key, basis, payload_json
@@ -6741,6 +7109,23 @@ export class WorkspaceVault {
 							'INVALID_TIMELINE_LANE',
 							`Unsupported timeline lane: ${clip.kind}`,
 						)
+					}
+					if (clip.kind === 'cut.auto' || clip.kind === 'asset') {
+						throw new OpenPlatformValidationError(
+							'PROTECTED_TIMELINE_LANE',
+							`Cannot modify immutable timeline lane '${clip.kind}'`,
+						)
+					}
+					if (
+						input.source === 'ai' &&
+						fencedSpansByTrack[clip.track].length > 0 &&
+						'base' in clip.value &&
+						Array.isArray(clip.value.base)
+					) {
+						const [bLo, bHi] = clip.value.base
+						if (fencedSpansByTrack[clip.track].some(([fLo, fHi]) => bLo < fHi && fLo < bHi)) {
+							continue
+						}
 					}
 					upsertStmt.run(
 						meetingId,
@@ -6811,6 +7196,7 @@ export class WorkspaceVault {
 		turnId: string,
 		patch: { translation?: string | null; paralinguistics?: TurnParalinguistics | null },
 		guard?: {
+			expectedTrack?: AudioTrack
 			expectedText?: string
 			expectedStartMs?: number
 			expectedEndMs?: number
@@ -6823,6 +7209,7 @@ export class WorkspaceVault {
 		this.transaction(() => {
 			const current = this.getTurnById(meetingId, turnId)
 			if (!current) return
+			if (guard?.expectedTrack !== undefined && current.track !== guard.expectedTrack) return
 			if (guard?.expectedText !== undefined && current.text !== guard.expectedText) return
 			if (guard?.expectedStartMs !== undefined && current.startMs !== guard.expectedStartMs) return
 			if (guard?.expectedEndMs !== undefined && current.endMs !== guard.expectedEndMs) return
@@ -6865,7 +7252,6 @@ export class WorkspaceVault {
 			if (deferDerived) {
 				this.ftsDirtyMeetings.add(meetingId)
 				this.transcriptMdDirtyMeetings.add(meetingId)
-				this.scheduleDerivedFlush()
 			} else {
 				this.ftsDirtyMeetings.delete(meetingId)
 				this.refreshFtsForMeeting(meetingId)
@@ -6995,7 +7381,6 @@ export class WorkspaceVault {
 			if (deferDerived) {
 				this.ftsDirtyMeetings.add(meetingId)
 				this.transcriptMdDirtyMeetings.add(meetingId)
-				this.scheduleDerivedFlush()
 			} else {
 				this.ftsDirtyMeetings.delete(meetingId)
 				this.refreshFtsForMeeting(meetingId)
@@ -7071,13 +7456,16 @@ export class WorkspaceVault {
 				}
 			}
 
+			const fencedIds = source === 'ai' ? this.getFencedTurnIds(meetingId) : null
 			let appliedCount = 0
 			for (const item of updates) {
 				const diag = diagById.get(item.id)
-				// Automatic AI speaker merges NEVER override explicit user or external takes
+				// Automatic AI speaker merges NEVER override explicit user/external takes or cited/annotated rows
 				if (
 					source === 'ai' &&
-					(diag?.sourceLane === 'cut.user' || diag?.sourceLane === 'take.external')
+					(fencedIds?.has(item.id) ||
+						diag?.sourceLane === 'cut.user' ||
+						diag?.sourceLane === 'take.external')
 				) {
 					continue
 				}
@@ -7122,7 +7510,6 @@ export class WorkspaceVault {
 			if (deferDerived) {
 				this.ftsDirtyMeetings.add(meetingId)
 				this.transcriptMdDirtyMeetings.add(meetingId)
-				this.scheduleDerivedFlush()
 			} else {
 				this.ftsDirtyMeetings.delete(meetingId)
 				this.refreshFtsForMeeting(meetingId)
@@ -7258,7 +7645,6 @@ export class WorkspaceVault {
 			if (deferDerived) {
 				this.ftsDirtyMeetings.add(meetingId)
 				this.transcriptMdDirtyMeetings.add(meetingId)
-				this.scheduleDerivedFlush()
 			} else {
 				this.ftsDirtyMeetings.delete(meetingId)
 				this.refreshFtsForMeeting(meetingId)
@@ -9522,10 +9908,6 @@ export class WorkspaceVault {
 
 	close(): void {
 		this.flushDerivedMeetingState()
-		if (this.derivedFlushTimer !== null) {
-			clearTimeout(this.derivedFlushTimer)
-			this.derivedFlushTimer = null
-		}
 		this.stmtCache.clear()
 		this.liveContexts.clear()
 		this.db.close()

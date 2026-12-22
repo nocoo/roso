@@ -1392,6 +1392,37 @@ describe('MVVM purity, standalone offline lifecycle, and extreme-workload perfor
 		const active = store.getState().activeDetail
 		assert.equal(active?.turns.find((t) => t.id === 't-tail-race')?.translation, '你好尾帧竞态。')
 		assert.equal(store.getState().interimByTrack.remote, undefined)
+
+		// Same-frame dual-track transcript_updated clears must coalesce independently by track
+		transport.emitLiveEvent({
+			type: 'transcript_interim',
+			meetingId: mtgId,
+			turn: { ...baseTurn, id: 'interim-mic', track: 'mic', speaker: '我', final: false },
+		})
+		transport.emitLiveEvent({
+			type: 'transcript_interim',
+			meetingId: mtgId,
+			turn: { ...baseTurn, id: 'interim-remote', track: 'remote', final: false },
+		})
+		frames.flushAllFrames()
+		assert.ok(store.getState().interimByTrack.mic)
+		assert.ok(store.getState().interimByTrack.remote)
+		const curTurns = store.getState().activeDetail?.turns ?? []
+		transport.emitLiveEvent({
+			type: 'transcript_updated',
+			meetingId: mtgId,
+			turns: curTurns,
+			tails: [{ track: 'mic', turn: null }],
+		})
+		transport.emitLiveEvent({
+			type: 'transcript_updated',
+			meetingId: mtgId,
+			turns: curTurns,
+			tails: [{ track: 'remote', turn: null }],
+		})
+		frames.flushAllFrames()
+		assert.equal(store.getState().interimByTrack.mic, undefined)
+		assert.equal(store.getState().interimByTrack.remote, undefined)
 		store.dispose()
 	})
 })

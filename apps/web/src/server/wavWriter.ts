@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, statSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readSync, statSync, writeSync } from 'node:fs'
 
 const WAV_HEADER_BYTES = 44
 const STREAMING_SIZE_PLACEHOLDER = 0xffffffff
@@ -66,12 +66,35 @@ export class IncrementalWavWriter {
 		if (options?.append && existsSync(filePath)) {
 			const size = statSync(filePath).size
 			if (size >= WAV_HEADER_BYTES) {
-				const blockAlign = this.channels * 2
-				const rawDataBytes = size - WAV_HEADER_BYTES
-				this.dataBytes = rawDataBytes - (rawDataBytes % blockAlign)
-				this.fd = openSync(filePath, 'r+')
-				this.writeStreamingHeader()
-				return
+				const fd = openSync(filePath, 'r+')
+				const existingHdr = Buffer.allocUnsafe(WAV_HEADER_BYTES)
+				const readBytes = readSync(fd, existingHdr, 0, WAV_HEADER_BYTES, 0)
+				const validPrefix =
+					readBytes === WAV_HEADER_BYTES &&
+					existingHdr.toString('ascii', 0, 4) === 'RIFF' &&
+					existingHdr.toString('ascii', 8, 12) === 'WAVE' &&
+					existingHdr.toString('ascii', 12, 16) === 'fmt ' &&
+					existingHdr.readUInt16LE(20) === 1 &&
+					existingHdr.readUInt16LE(22) === this.channels &&
+					existingHdr.readUInt32LE(24) === this.sampleRate &&
+					existingHdr.toString('ascii', 36, 40) === 'data'
+				if (validPrefix) {
+					const blockAlign = this.channels * 2
+					const rawDataBytes = size - WAV_HEADER_BYTES
+					const declaredDataBytes = existingHdr.readUInt32LE(40)
+					const usableDataBytes =
+						declaredDataBytes < 0x7fffff00 && declaredDataBytes <= rawDataBytes
+							? declaredDataBytes
+							: rawDataBytes
+					this.dataBytes = usableDataBytes - (usableDataBytes % blockAlign)
+					this.fd = fd
+					this.writeStreamingHeader()
+					return
+				}
+				closeSync(fd)
+				throw new Error(
+					`Cannot append to WAV with invalid or mismatched header: ${filePath} (expected ${this.sampleRate}Hz ${this.channels}ch PCM16)`,
+				)
 			}
 		}
 		this.fd = openSync(filePath, 'w')

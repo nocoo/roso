@@ -2782,7 +2782,7 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 						}),
 					/already exists with different payload/,
 				)
-				// Deleting cut.auto is rejected
+				// Deleting or upserting cut.auto is rejected
 				assert.throws(
 					() =>
 						upgraded.applyTimelineClipEdits(m2.id, {
@@ -2790,7 +2790,22 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 						}),
 					/Cannot delete immutable timeline lane/,
 				)
-				// Scoped user speaker edit writes cut.user without mutating cut.auto; AI speaker merge respects cut.user!
+				assert.throws(
+					() =>
+						upgraded.applyTimelineClipEdits(m2.id, {
+							upserts: [
+								{
+									track: 'remote',
+									kind: 'cut.auto',
+									key: 'b-1',
+									basis: 'forged',
+									value: plan1,
+								},
+							],
+						}),
+					/Cannot modify immutable timeline lane/,
+				)
+				// Scoped user speaker edit writes cut.user without mutating cut.auto; AI speaker merge respects cut.user & fenced annotations!
 				upgraded.updateTurnSpeakersBatch(m2.id, [{ id: 't-h1', speaker: 'Alice' }], {
 					source: 'user',
 				})
@@ -2808,7 +2823,7 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 				assert.ok(tlAfterPatch.clips.some((c) => c.kind === 'cut.user'))
 				assert.ok(tlAfterPatch.clips.some((c) => c.kind === 'text.user'))
 				assert.equal(tlAfterPatch.blocks[0]?.pieces.join(''), '第一句。')
-				// Malformed v3 bundle is rejected (never silently wiped)
+				// Malformed v3 bundle or tampered turn text is rejected (never silently wiped or installed with contradictory SQL)
 				const exp2 = upgraded.exportMeetingBundle(m2.id)!
 				assert.throws(
 					() =>
@@ -2827,6 +2842,18 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 							'bad-sha-2',
 						),
 					/docs must be an array/,
+				)
+				assert.throws(
+					() =>
+						upgraded.applyRemoteMeetingBundle(
+							{
+								...exp2,
+								turns: exp2.turns.map((t, i) => (i === 0 ? { ...t, text: '被篡改的文本' } : t)),
+							},
+							1,
+							'bad-sha-3',
+						),
+					/projection diverges from stored turns/,
 				)
 			} finally {
 				upgraded.close()

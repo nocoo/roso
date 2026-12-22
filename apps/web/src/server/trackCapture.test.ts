@@ -214,5 +214,26 @@ describe('TrackCaptureController', () => {
 		cap.pushPcm(makeSilentPcm(2_200))
 		const bounded = cap.closeRegion()
 		assert.ok(bounded.every((b) => b.block.pieces.length <= 4))
+
+		// "One." followed by standalone space delta then pause must NEVER emit a whitespace-only block or piece hole
+		let seq2 = 0
+		const cap2 = new TrackCaptureController({
+			track: 'remote',
+			diarizationEnabled: false,
+			nextBlockSeq: () => ++seq2,
+		})
+		cap2.pushPcm(makeTonePcm(1_000))
+		cap2.pushStableText('One.')
+		cap2.pushStableText(' ')
+		const pausedBatches = cap2.closeRegion()
+		assert.equal(pausedBatches.length, 1)
+		assert.equal(pausedBatches[0]!.block.first, 0)
+		assert.equal(pausedBatches[0]!.block.pieces.join(''), 'One.')
+		const expectedNextFirst = pausedBatches[0]!.block.pieces.length
+		cap2.pushPcm(makeTonePcm(1_000))
+		cap2.pushStableText('Two.')
+		const resumedBatches = cap2.closeRegion()
+		assert.equal(resumedBatches.length, 1)
+		assert.equal(resumedBatches[0]!.block.first, expectedNextFirst)
 	})
 })

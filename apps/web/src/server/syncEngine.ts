@@ -950,7 +950,8 @@ export class CloudSyncEngine {
 		}
 
 		// 3. 3-way coherent NLE transcript merge (blocks + lanes + turns move as ONE atomic resource)
-		// Never embed internal timelineLanes/diagnostics into user-visible conflict docs.
+		// Never embed internal timelineLanes/diagnostics into user-visible conflict docs;
+		// archive the complete raw losing bundle privately in sync_meta when both sides diverged.
 		const summarizeLosingTurnsForConflictNote = (turns: readonly TranscriptTurn[]) =>
 			turns.map((t) => ({
 				id: t.id,
@@ -962,6 +963,11 @@ export class CloudSyncEngine {
 				endMs: t.endMs,
 			}))
 		let transcriptWinner: SyncedMeetingBundle
+		let privateLosingTranscriptBundle: {
+			turns: TranscriptTurn[]
+			timelineBlocks?: SyncedMeetingBundle['timelineBlocks']
+			timelineLanes?: SyncedMeetingBundle['timelineLanes']
+		} | null = null
 		if (localHashes.transcriptHash === remoteHashes.transcriptHash) {
 			transcriptWinner = local
 		} else if (baseHashes) {
@@ -975,22 +981,55 @@ export class CloudSyncEngine {
 				transcriptWinner = preferRemote ? remote : local
 				const loser = preferRemote ? local : remote
 				conflictLosingSnapshots.transcript = summarizeLosingTurnsForConflictNote(loser.turns)
+				privateLosingTranscriptBundle = {
+					turns: loser.turns,
+					timelineBlocks: loser.timelineBlocks,
+					timelineLanes: loser.timelineLanes,
+				}
 			}
 		} else {
 			transcriptWinner = preferRemote ? remote : local
 			const loser = preferRemote ? local : remote
 			conflictLosingSnapshots.transcript = summarizeLosingTurnsForConflictNote(loser.turns)
+			privateLosingTranscriptBundle = {
+				turns: loser.turns,
+				timelineBlocks: loser.timelineBlocks,
+				timelineLanes: loser.timelineLanes,
+			}
 		}
 
 		// Merge annotations without silently retargeting transcript citations to deleted or repurposed IDs
 		const winningTurnById = new Map(transcriptWinner.turns.map((t) => [t.id, t]))
+		const secondaryBundle = transcriptWinner === remote ? local : remote
+		const secondaryTurnById = new Map(secondaryBundle.turns.map((t) => [t.id, t]))
 		const mergedAnnsMap = new Map<string, UserAnnotation>()
 		const droppedLosingAnnotations: UserAnnotation[] = []
-		const addAnnotationIfCoherent = (ann: UserAnnotation, fromLoser: boolean) => {
+		const addAnnotationIfCoherent = (ann: UserAnnotation, fromNonWinningTranscript: boolean) => {
 			if (mergedAnnsMap.has(ann.id)) return
-			if (fromLoser && ann.scope === 'transcript') {
+			if (fromNonWinningTranscript && ann.scope === 'transcript') {
 				const target = winningTurnById.get(ann.targetId)
-				if (!target || (ann.quote.trim() && !target.text.includes(ann.quote.trim()))) {
+				const sourceTurn = secondaryTurnById.get(ann.targetId)
+				if (!target) {
+					droppedLosingAnnotations.push(ann)
+					return
+				}
+				if (sourceTurn) {
+					const sameTrack = target.track === sourceTurn.track
+					const closeTiming =
+						Math.abs(target.startMs - sourceTurn.startMs) <= 2000 &&
+						Math.abs(target.endMs - sourceTurn.endMs) <= 2000
+					if (!sameTrack || !closeTiming) {
+						droppedLosingAnnotations.push(ann)
+						return
+					}
+				}
+				const trimmedQuote = ann.quote.trim()
+				if (trimmedQuote) {
+					if (!target.text.includes(trimmedQuote)) {
+						droppedLosingAnnotations.push(ann)
+						return
+					}
+				} else if (sourceTurn && target.text !== sourceTurn.text) {
 					droppedLosingAnnotations.push(ann)
 					return
 				}
@@ -1001,8 +1040,7 @@ export class CloudSyncEngine {
 			addAnnotationIfCoherent(ann, false)
 		}
 		const transcriptChangedAcrossSides = localHashes.transcriptHash !== remoteHashes.transcriptHash
-		const secondaryAnns = transcriptWinner === remote ? local.annotations : remote.annotations
-		for (const ann of secondaryAnns) {
+		for (const ann of secondaryBundle.annotations) {
 			addAnnotationIfCoherent(ann, transcriptChangedAcrossSides)
 		}
 		if (droppedLosingAnnotations.length > 0) {
@@ -1125,6 +1163,20 @@ export class CloudSyncEngine {
 		}
 
 		// Preserve losing edits losslessly without exceeding meeting_docs quotas
+		if (privateLosingTranscriptBundle) {
+			try {
+				this.getVault().setSyncMeta(
+					`conflict_nle_archive:${local.meeting.id}`,
+					JSON.stringify({
+						capturedAt: new Date().toISOString(),
+						winnerSide: preferRemote ? 'remote' : 'local',
+						losing: privateLosingTranscriptBundle,
+					}),
+				)
+			} catch {
+				// Best-effort private archive in sync_meta
+			}
+		}
 		if (Object.keys(conflictLosingSnapshots).length > 0) {
 			const nowIso = new Date().toISOString()
 			const conflictSlug = `sync-conflict-${Date.now().toString(36)}`

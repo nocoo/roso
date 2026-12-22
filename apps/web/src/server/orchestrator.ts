@@ -96,6 +96,7 @@ import {
 	composeTimeline,
 	computeClipBasis,
 	type CutPlan,
+	estimatePieceSpans,
 	type MediaBlock,
 	msToSamples,
 	proposeBlockCuts,
@@ -1435,6 +1436,7 @@ interface ActiveSession {
 interface ParalinguisticJob {
 	turnId: string
 	wavPath: string
+	text: string
 	startMs: number
 	endMs: number
 	track: AudioTrack
@@ -1457,6 +1459,7 @@ interface AiQueueState {
 
 interface TranslationJob {
 	turnId: string
+	track: AudioTrack
 	sourceText: string
 	startMs: number
 	endMs: number
@@ -2942,10 +2945,12 @@ export class MeetingOrchestrator {
 			session.micStt = null
 			if (session.micReconnecting) return
 			session.micReconnecting = true
+			session.micPendingPcm.length = 0
 		} else {
 			session.remoteStt = null
 			if (session.remoteReconnecting) return
 			session.remoteReconnecting = true
+			session.remotePendingPcm.length = 0
 		}
 
 		this.closeCaptureRegionAndCommit(session, track)
@@ -3037,6 +3042,7 @@ export class MeetingOrchestrator {
 				session.micStt = stream
 				session.micReconnecting = false
 				session.micReconnectAttempts = 0
+				// Replay only audio captured AFTER the broken region closed during this reconnect window
 				for (const frame of session.micPendingPcm.splice(0)) {
 					stream.pushPcm('mic', frame.pcm16, frame.endMs)
 				}
@@ -3117,6 +3123,7 @@ export class MeetingOrchestrator {
 				return
 			}
 			session.diarizer = client
+			session.captures[diarTrack].advanceDiarObserverEpoch()
 			session.captures[diarTrack].setDiarizationEnabled(true)
 			session.diarUsage.sessionsOpened += 1
 			this.emitTelemetry({
@@ -3802,6 +3809,20 @@ export class MeetingOrchestrator {
 				continue
 			}
 
+			const resolvedAutoPlan: CutPlan = {
+				base: autoPlan.base,
+				starts: autoPlan.starts.map((st) => {
+					const rawSpeaker =
+						st.speakerOverride?.trim() ||
+						st.voice?.trim() ||
+						options?.syntheticFallbackSpeaker?.trim() ||
+						(track === 'mic' ? '我' : '远端')
+					const resolved = this.resolveEffectiveSpeaker(session, rawSpeaker, currentEntities)
+					const defaultRendered = st.voice?.trim() || (track === 'mic' ? '我' : '远端')
+					return resolved !== defaultRendered ? { ...st, speakerOverride: resolved } : st
+				}),
+			}
+
 			const projectedTurns = composeTimeline(
 				[batch.block],
 				[
@@ -3809,26 +3830,16 @@ export class MeetingOrchestrator {
 						track,
 						kind: 'cut.auto',
 						key: `b-${batch.block.seq}`,
-						basis: computeClipBasis({ seq: batch.block.seq, base: autoPlan.base }),
-						value: autoPlan,
+						basis: computeClipBasis({ seq: batch.block.seq, base: resolvedAutoPlan.base }),
+						value: resolvedAutoPlan,
 					},
 				],
-				{
-					resolveSpeaker: ({ track: t, voice, speakerOverride }) => {
-						const rawSpeaker =
-							speakerOverride?.trim() ||
-							voice?.trim() ||
-							options?.syntheticFallbackSpeaker?.trim() ||
-							(t === 'mic' ? '我' : '远端')
-						return this.resolveEffectiveSpeaker(session, rawSpeaker, currentEntities)
-					},
-				},
 			)
 			if (projectedTurns.length === 0) continue
 
 			const persisted = this.vault.admitLiveBlock(session.meetingId, {
 				block: batch.block,
-				autoPlan,
+				autoPlan: resolvedAutoPlan,
 				diarSnapshot: batch.diar,
 				projectedTurns,
 				deferDerived: true,
@@ -4022,6 +4033,7 @@ export class MeetingOrchestrator {
 		const lane = this.getOrCreateTranslationLane(meetingId)
 		const job: TranslationJob = {
 			turnId: turn.id,
+			track: turn.track,
 			sourceText: turn.text,
 			startMs: turn.startMs,
 			endMs: turn.endMs,
@@ -4113,11 +4125,21 @@ export class MeetingOrchestrator {
 				latencyMs,
 			})
 			if (!clean || this.discarded.has(meetingId) || lane.generation !== job.generation) return
+			const currentSummary = this.vault.getMeetingSummary(meetingId)
+			if (
+				!currentSummary ||
+				!currentSummary.translation.enabled ||
+				currentSummary.translation.targetLang !== job.settings.targetLang ||
+				!shouldTranslateText(job.sourceText, job.track, currentSummary.translation)
+			) {
+				return
+			}
 			const updated = this.vault.updateTurnEnrichment(
 				meetingId,
 				job.turnId,
 				{ translation: clean },
 				{
+					expectedTrack: job.track,
 					expectedText: job.sourceText,
 					expectedStartMs: job.startMs,
 					expectedEndMs: job.endMs,
@@ -4167,6 +4189,7 @@ export class MeetingOrchestrator {
 		const job: ParalinguisticJob = {
 			turnId: turn.id,
 			wavPath,
+			text: turn.text,
 			startMs: turn.startMs,
 			endMs: turn.endMs,
 			track: turn.track,
@@ -4274,6 +4297,8 @@ export class MeetingOrchestrator {
 				job.turnId,
 				{ paralinguistics: para },
 				{
+					expectedTrack: job.track,
+					expectedText: job.text,
 					expectedStartMs: job.startMs,
 					expectedEndMs: job.endMs,
 					deferDerived: this.isRecordingActive(meetingId),
@@ -4335,26 +4360,31 @@ export class MeetingOrchestrator {
 			const pausingHelper = session.helperWs
 			session.helperWs = null
 			pausingHelper?.close()
+			session.micPendingPcm.length = 0
+			session.remotePendingPcm.length = 0
+			const pausingMicStt = session.micStt
+			const pausingRemoteStt = session.remoteStt
+			const pausingDiar = session.diarizer
+			session.micStt = null
+			session.remoteStt = null
+			session.diarizer = null
+			// Drain final STT/diar commits while the closing epoch is still active, THEN invalidate epochs
+			await pausingMicStt?.close().catch(() => {})
+			await pausingRemoteStt?.close().catch(() => {})
+			await pausingDiar?.flush().catch(() => {})
+			await pausingDiar?.close().catch(() => {})
+			await this.closeAtdStreams(session)
 			session.streamEpoch.mic += 1
 			session.streamEpoch.remote += 1
 			session.diarEpoch += 1
 			session.atdEpoch.mic += 1
 			session.atdEpoch.remote += 1
-			session.micPendingPcm.length = 0
-			session.remotePendingPcm.length = 0
-			await session.micStt?.close()
-			await session.remoteStt?.close()
-			await session.diarizer?.flush().catch(() => {})
-			await session.diarizer?.close().catch(() => {})
-			await this.closeAtdStreams(session)
-			session.micStt = null
-			session.remoteStt = null
-			session.diarizer = null
 			// Close and publish residual regions BEFORE disabling diarization so evidence is used and nothing is dropped
 			this.closeCaptureRegionAndCommit(session, 'mic')
 			this.closeCaptureRegionAndCommit(session, 'remote')
 			session.captures.mic.setDiarizationEnabled(false)
 			session.captures.remote.setDiarizationEnabled(false)
+			this.vault.flushDerivedMeetingState(meetingId)
 			this.flushSttUsage(session)
 			this.flushDiarUsage(session)
 		}
@@ -4482,7 +4512,6 @@ export class MeetingOrchestrator {
 		if (wantMic && !session.micStt) {
 			session.micStt = (await this.openTrackSttStream(session, stt, 'mic', hotwords)).stream
 		} else if (!wantMic) {
-			session.streamEpoch.mic += 1
 			session.micReconnecting = false
 			session.micPendingPcm.length = 0
 			if (session.micStt) {
@@ -4490,6 +4519,7 @@ export class MeetingOrchestrator {
 				session.micStt = null
 				await closing.close().catch(() => {})
 			}
+			session.streamEpoch.mic += 1
 			this.closeCaptureRegionAndCommit(session, 'mic')
 			this.flushSttUsage(session, 'mic')
 		}
@@ -4497,7 +4527,6 @@ export class MeetingOrchestrator {
 		if (wantRemote && !session.remoteStt) {
 			session.remoteStt = (await this.openTrackSttStream(session, stt, 'remote', hotwords)).stream
 		} else if (!wantRemote) {
-			session.streamEpoch.remote += 1
 			session.remoteReconnecting = false
 			session.remotePendingPcm.length = 0
 			if (session.remoteStt) {
@@ -4505,6 +4534,7 @@ export class MeetingOrchestrator {
 				session.remoteStt = null
 				await closing.close().catch(() => {})
 			}
+			session.streamEpoch.remote += 1
 			this.closeCaptureRegionAndCommit(session, 'remote')
 			this.flushSttUsage(session, 'remote')
 		}
@@ -4533,11 +4563,11 @@ export class MeetingOrchestrator {
 		const nextDiarTrack: AudioTrack = mode === 'mic' ? 'mic' : 'remote'
 		if (session.diarTrack !== nextDiarTrack) {
 			const prevDiarTrack = session.diarTrack
-			session.diarEpoch += 1
 			const oldDiar = session.diarizer
 			session.diarizer = null
 			await oldDiar?.flush().catch(() => {})
 			await oldDiar?.close().catch(() => {})
+			session.diarEpoch += 1
 			this.closeCaptureRegionAndCommit(session, prevDiarTrack)
 			const unblocked = session.captures[prevDiarTrack].setDiarizationEnabled(false)
 			if (unblocked.length > 0) this.commitAdmittedBatches(session, prevDiarTrack, unblocked)
@@ -4630,21 +4660,31 @@ export class MeetingOrchestrator {
 				const endingHelper = session.helperWs
 				session.helperWs = null
 				endingHelper?.close()
+				session.micPendingPcm.length = 0
+				session.remotePendingPcm.length = 0
+				const endingMicStt = session.micStt
+				const endingRemoteStt = session.remoteStt
+				const endingDiar = session.diarizer
+				session.micStt = null
+				session.remoteStt = null
+				session.diarizer = null
+				// Drain final STT/diar commits while the closing epoch is still active, THEN invalidate epochs
+				await endingMicStt?.close().catch(() => {})
+				await endingRemoteStt?.close().catch(() => {})
+				await endingDiar?.flush().catch(() => {})
+				await endingDiar?.close().catch(() => {})
+				await this.closeAtdStreams(session)
 				session.streamEpoch.mic += 1
 				session.streamEpoch.remote += 1
 				session.diarEpoch += 1
 				session.atdEpoch.mic += 1
 				session.atdEpoch.remote += 1
-				await session.micStt?.close().catch(() => {})
-				await session.remoteStt?.close().catch(() => {})
-				await session.diarizer?.flush().catch(() => {})
-				await session.diarizer?.close().catch(() => {})
-				await this.closeAtdStreams(session)
 				// Close and commit residual regions BEFORE disabling diarization so nothing is dropped
 				this.closeCaptureRegionAndCommit(session, 'mic')
 				this.closeCaptureRegionAndCommit(session, 'remote')
 				session.captures.mic.setDiarizationEnabled(false)
 				session.captures.remote.setDiarizationEnabled(false)
+				this.vault.flushDerivedMeetingState(meetingId)
 				this.flushSttUsage(session)
 				this.flushDiarUsage(session)
 
@@ -4976,6 +5016,13 @@ export class MeetingOrchestrator {
 				let nextBlockSeq = this.vault.getMaxMediaBlockSeq(meetingId)
 				let nextPiece = this.vault.getTrackNextPieceIndex(meetingId, 'remote')
 				const nextRegion = this.vault.getTrackNextRegion(meetingId, 'remote')
+				const batchRunId = Date.now().toString(36)
+				const batchEntries: Array<{
+					block: MediaBlock
+					autoPlan: CutPlan
+					diarSnapshot: null
+					projectedTurns: TranscriptTurn[]
+				}> = []
 
 				for (let idx = 0; idx < phrases.length; idx++) {
 					const p = phrases[idx]!
@@ -4986,8 +5033,8 @@ export class MeetingOrchestrator {
 					const startMs = Math.max(0, p.offsetMs)
 					const endMs = startMs + Math.max(1, p.durationMs)
 					const lo = msToSamples(startMs)
-					const hi = Math.max(lo, msToSamples(endMs))
-					const est: SampleSpan[] = pieces.map(() => [lo, hi])
+					const hi = Math.max(lo + 1, msToSamples(endMs))
+					const est: SampleSpan[] = estimatePieceSpans(pieces, [], [lo, hi])
 					const block: MediaBlock = {
 						track: 'remote',
 						seq: nextBlockSeq,
@@ -4997,7 +5044,7 @@ export class MeetingOrchestrator {
 						pieces,
 						est,
 					}
-					const turnId = `t-rec-${idx + 1}`
+					const turnId = `t-rec-${batchRunId}-${idx + 1}`
 					const autoPlan: CutPlan = {
 						base: [nextPiece, nextPiece + pieces.length],
 						starts: [
@@ -5005,6 +5052,9 @@ export class MeetingOrchestrator {
 								id: turnId,
 								at: nextPiece,
 								voice: null,
+								...(defaultRemoteSpeaker !== '远端'
+									? { speakerOverride: defaultRemoteSpeaker }
+									: {}),
 								confidence: 0,
 								flags: ['uncovered'],
 							},
@@ -5021,13 +5071,15 @@ export class MeetingOrchestrator {
 						endMs,
 						final: true,
 					}
-					this.vault.admitLiveBlock(meetingId, {
+					batchEntries.push({
 						block,
 						autoPlan,
 						diarSnapshot: null,
 						projectedTurns: [turn],
-						deferDerived: false,
 					})
+				}
+				if (batchEntries.length > 0) {
+					this.vault.admitLiveBlocksBatch(meetingId, batchEntries)
 				}
 				const refreshed = this.vault.getMeeting(meetingId)
 				if (refreshed) {
@@ -5383,7 +5435,8 @@ export class MeetingOrchestrator {
 
 		const lane = this.getOrCreateTranslationLane(meetingId)
 		const langChanged = next.targetLang !== detail.translation.targetLang
-		if (!next.enabled || langChanged) {
+		const scopeChanged = next.scope !== detail.translation.scope
+		if (!next.enabled || langChanged || scopeChanged) {
 			lane.generation += 1
 			lane.pending.length = 0
 		}
