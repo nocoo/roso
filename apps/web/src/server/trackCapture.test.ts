@@ -411,5 +411,72 @@ describe('TrackCaptureController', () => {
 		)
 		assert.equal(cap.getCurrentSpeakerHint(), null)
 		assert.equal(cap.getResidualCaption()?.speakerHint, null)
+
+		// Combined batch vs split batch packetization: earlier solo activity by C cannot reinstate
+		// a voice V that was revoked on peers A & B later in the same batch (R3 #1)
+		const runPeerRevoke = (combined: boolean) => {
+			let s = 0
+			const c = new TrackCaptureController({
+				track: 'remote',
+				diarizationEnabled: true,
+				nextBlockSeq: () => ++s,
+			})
+			c.advanceDiarObserverEpoch()
+			c.pushPcm(makeTonePcm(4_000))
+			c.setHypothesis('同行撤销测试')
+			c.pushDiarBatch({
+				seq: 1,
+				lo: 0,
+				hi: 16_000,
+				activity: [[0, 16_000, 'e0:s2']],
+				assignments: [
+					['e0:s0', '远端-1'],
+					['e0:s1', '远端-1'],
+					['e0:s2', '远端-1'],
+				],
+			})
+			assert.equal(c.getCurrentSpeakerHint(), '远端-1')
+			if (combined) {
+				c.pushDiarBatch({
+					seq: 2,
+					lo: 16_000,
+					hi: 32_000,
+					activity: [
+						[16_000, 24_000, 'e0:s2'],
+						[24_000, 32_000, 'e0:s0'],
+						[24_000, 32_000, 'e0:s1'],
+					],
+					assignments: [
+						['e0:s0', null],
+						['e0:s1', null],
+						['e0:s2', '远端-1'],
+					],
+				})
+			} else {
+				c.pushDiarBatch({
+					seq: 2,
+					lo: 16_000,
+					hi: 24_000,
+					activity: [[16_000, 24_000, 'e0:s2']],
+					assignments: [['e0:s2', '远端-1']],
+				})
+				c.pushDiarBatch({
+					seq: 3,
+					lo: 24_000,
+					hi: 32_000,
+					activity: [
+						[24_000, 32_000, 'e0:s0'],
+						[24_000, 32_000, 'e0:s1'],
+					],
+					assignments: [
+						['e0:s0', null],
+						['e0:s1', null],
+					],
+				})
+			}
+			return c.getResidualCaption()?.speakerHint ?? null
+		}
+		assert.equal(runPeerRevoke(true), null)
+		assert.equal(runPeerRevoke(false), null)
 	})
 })

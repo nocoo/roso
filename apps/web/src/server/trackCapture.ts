@@ -503,9 +503,6 @@ export class TrackCaptureController {
 				this.latestCleanSpeakerHint = scopedVoice ? { run: namespaced, voice: scopedVoice } : null
 			}
 		}
-		if (this.latestCleanSpeakerHint && revokedVoices.has(this.latestCleanSpeakerHint.voice)) {
-			this.latestCleanSpeakerHint = null
-		}
 
 		for (const [aLo, aHi, run] of batch.activity) {
 			const s0 = Math.round(aLo)
@@ -518,6 +515,11 @@ export class TrackCaptureController {
 			} else if (this.latestCleanSpeakerHint?.run === namespaced) {
 				this.latestCleanSpeakerHint = null
 			}
+		}
+		// Apply peer-voice revocation AFTER replaying activity so earlier solo speech in the same batch
+		// cannot reinstate a voice that was revoked later in the batch (packet-size invariant).
+		if (this.latestCleanSpeakerHint && revokedVoices.has(this.latestCleanSpeakerHint.voice)) {
+			this.latestCleanSpeakerHint = null
 		}
 		if (this.diarActivity.length > MAX_RETAINED_ACTIVITY) {
 			this.diarActivity.splice(0, this.diarActivity.length - MAX_RETAINED_ACTIVITY)

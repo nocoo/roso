@@ -2308,12 +2308,52 @@ export class MeetingOrchestrator {
 						? 'recent_run'
 						: 'all_matching')
 
-		const explicitRaw = input.currentSpeaker?.replace(/\s*\([^)]*\)\s*$/, '').trim()
-		const rawKey =
-			explicitRaw ||
-			session?.lastRawSpeakerByTrack[input.track] ||
-			(input.track === 'mic' ? '我' : '远端')
-		const rawBase = rawKey.replace(/\s*\([^)]*\)\s*$/, '').trim()
+		const explicitDisplay = input.currentSpeaker?.trim() || ''
+		const explicitBase = explicitDisplay.replace(/\s*\([^)]*\)\s*$/, '').trim()
+		const overrideKeysToUpdate = new Set<string>()
+		if (session) {
+			if (explicitDisplay) {
+				for (const [k, mapped] of session.speakerOverrides.entries()) {
+					const mappedResolved = resolveTargetSpeakerDisplay(mapped, detail.workspace.entities)
+					if (
+						mapped === explicitDisplay ||
+						mapped === explicitBase ||
+						mappedResolved === explicitDisplay ||
+						mappedResolved === explicitBase
+					) {
+						overrideKeysToUpdate.add(k)
+					}
+				}
+				const lastRaw = session.lastRawSpeakerByTrack[input.track]?.trim() || ''
+				if (lastRaw) {
+					const lastResolved = this.resolveEffectiveSpeaker(
+						session,
+						lastRaw,
+						detail.workspace.entities,
+					)
+					const lastBase = lastRaw.replace(/\s*\([^)]*\)\s*$/, '').trim()
+					if (
+						lastRaw === explicitDisplay ||
+						lastBase === explicitBase ||
+						lastResolved === explicitDisplay ||
+						lastResolved === explicitBase
+					) {
+						overrideKeysToUpdate.add(lastRaw)
+						if (lastBase) overrideKeysToUpdate.add(lastBase)
+					}
+				}
+				if (overrideKeysToUpdate.size === 0 && explicitBase) {
+					overrideKeysToUpdate.add(explicitBase)
+				}
+			} else {
+				const activeRaw =
+					session.lastRawSpeakerByTrack[input.track]?.trim() ||
+					(input.track === 'mic' ? '我' : '远端')
+				const activeBase = activeRaw.replace(/\s*\([^)]*\)\s*$/, '').trim()
+				if (activeRaw) overrideKeysToUpdate.add(activeRaw)
+				if (activeBase) overrideKeysToUpdate.add(activeBase)
+			}
+		}
 
 		let updatedCount = 0
 		let touchedTail = effectiveScope === 'future_only' || effectiveScope === 'recent_run'
@@ -2383,8 +2423,9 @@ export class MeetingOrchestrator {
 		}
 
 		if (session && touchedTail) {
-			if (rawKey) session.speakerOverrides.set(rawKey, targetDisplay)
-			if (rawBase) session.speakerOverrides.set(rawBase, targetDisplay)
+			for (const key of overrideKeysToUpdate) {
+				session.speakerOverrides.set(key, targetDisplay)
+			}
 		}
 
 		if (matchedPerson) {

@@ -1900,6 +1900,42 @@ describe('MeetingOrchestrator', () => {
 				interimAfterRevoke?.type === 'transcript_interim' ? interimAfterRevoke.turn.speaker : '',
 				'远端',
 			)
+
+			// Consecutive live rename (远端-3 -> Alice -> Bob) resolves underlying voice key cleanly
+			// without leaving stale 远端-3 -> Alice active, while keeping unrelated '远端' untouched (R3 #2)
+			orch.overrideLiveSpeaker(mtg.id, {
+				track: 'remote',
+				currentSpeaker: '远端-3',
+				targetSpeaker: 'Alice',
+				scope: 'future_only',
+			})
+			orch.overrideLiveSpeaker(mtg.id, {
+				track: 'remote',
+				currentSpeaker: 'Alice',
+				targetSpeaker: 'Bob',
+				scope: 'future_only',
+			})
+			orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(32000).fill(1200))
+			diarEmit?.({
+				type: 'batch',
+				seq: 3,
+				lo: 112000,
+				hi: 144000,
+				activity: [[112000, 144000, 'e0:s0']],
+				assignments: [['e0:s0', '远端-1']],
+			})
+			sttEmit?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'Consecutive rename verification turn.',
+				startMs: 7100,
+				endMs: 8900,
+			})
+			const renamedTurn = vault
+				.getMeeting(mtg.id)
+				?.turns.find((t) => t.text.includes('Consecutive rename verification'))
+			assert.equal(renamedTurn?.speaker, 'Bob')
 		} finally {
 			await orch?.closeAll()
 			vault?.close()
