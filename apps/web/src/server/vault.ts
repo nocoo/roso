@@ -7141,11 +7141,17 @@ export class WorkspaceVault {
 				return false
 			}
 
-			// Track active clips across deletes + upserts to reject same-track overlaps atomically
+			// Track active clips across deletes + upserts to reject same-track and protected-lane overlaps atomically
 			const clipMap = new Map<string, TimelineClip>()
 			for (const c of beforeTimeline.clips) {
 				clipMap.set(`${c.track}:${c.kind}:${c.key}`, c)
 			}
+			const protectedKinds = new Set<TimelineLaneKind>([
+				'cut.user',
+				'text.user',
+				'take.asr',
+				'take.external',
+			])
 
 			if (input.deletes && input.deletes.length > 0) {
 				const delStmt = this.db.prepare(
@@ -7156,6 +7162,12 @@ export class WorkspaceVault {
 						throw new OpenPlatformValidationError(
 							'PROTECTED_TIMELINE_LANE',
 							`Cannot delete immutable timeline lane '${d.kind}'`,
+						)
+					}
+					if (input.source === 'ai' && protectedKinds.has(d.kind)) {
+						throw new OpenPlatformConflictError(
+							'PROTECTED_ROW_OVERLAP',
+							`Automated AI timeline edit cannot delete protected '${d.kind}' clip (${d.track}:${d.key})`,
 						)
 					}
 					if (beforeFencedDiags && beforeFencedDiags.size > 0) {
@@ -7184,6 +7196,7 @@ export class WorkspaceVault {
 				)
 				const extractBase = (c: TimelineClip): SampleSpan | null =>
 					'base' in c.value && Array.isArray(c.value.base) ? c.value.base : null
+				const batchUpsertIds = new Set<string>()
 				for (const clip of input.upserts) {
 					if (!ALLOWED_TIMELINE_LANES.has(clip.kind)) {
 						throw new OpenPlatformValidationError(
@@ -7221,18 +7234,40 @@ export class WorkspaceVault {
 								)
 							}
 							if (
-								clip.kind === 'take.asr' &&
-								(other.kind === 'cut.user' ||
-									other.kind === 'text.user' ||
-									other.kind === 'take.external')
+								(clip.kind === 'take.asr' ||
+									clip.kind === 'cut.ai' ||
+									clip.kind === 'timing.align' ||
+									input.source === 'ai') &&
+								protectedKinds.has(other.kind)
 							) {
 								throw new OpenPlatformConflictError(
 									'PROTECTED_ROW_OVERLAP',
-									`Localized ASR take cannot overlap protected ${other.kind} clip on track '${clip.track}'`,
+									`Timeline ${clip.kind} clip cannot overlap protected ${other.kind} clip on track '${clip.track}'`,
+								)
+							}
+							if (
+								protectedKinds.has(clip.kind) &&
+								clip.kind !== 'take.asr' &&
+								other.kind === 'take.asr'
+							) {
+								throw new OpenPlatformConflictError(
+									'PROTECTED_ROW_OVERLAP',
+									`Protected ${clip.kind} clip cannot overlap active take.asr on track '${clip.track}'`,
+								)
+							}
+							if (
+								protectedKinds.has(clip.kind) &&
+								batchUpsertIds.has(otherId) &&
+								(other.kind === 'cut.ai' || other.kind === 'timing.align')
+							) {
+								throw new OpenPlatformConflictError(
+									'PROTECTED_ROW_OVERLAP',
+									`Batch cannot combine protected ${clip.kind} with overlapping ${other.kind} on track '${clip.track}'`,
 								)
 							}
 						}
 						clipMap.set(selfId, clip)
+						batchUpsertIds.add(selfId)
 					}
 					upsertStmt.run(
 						meetingId,

@@ -5042,11 +5042,14 @@ export class MeetingOrchestrator {
 	private async runFirstCloseRepairIfAvailable(
 		meetingId: string,
 		captureGen?: number,
+		budgetMs = REPAIR_FIRST_CLOSE_BUDGET_MS,
 	): Promise<void> {
 		if (!this.diarizeRepairClip && !this.alignRepairClip) return
+		const repairDeadline = performance.now() + Math.max(50, budgetMs)
 		try {
 			const detail = this.vault.getMeeting(meetingId)
 			if (!detail || detail.turns.length === 0) return
+			if (performance.now() >= repairDeadline) return
 
 			const beforeRev = detail.transcriptRevision ?? 0
 			const timeline = this.vault.loadMeetingTimeline(meetingId)
@@ -5076,11 +5079,15 @@ export class MeetingOrchestrator {
 						}
 					: undefined,
 				allocateTurnId: () => `t-${String(++turnSeq).padStart(3, '0')}`,
-				budgetMs: REPAIR_FIRST_CLOSE_BUDGET_MS,
+				budgetMs,
+				deadlineMs: repairDeadline,
 			})
-			if (plan.upserts.length === 0) return
+			if (plan.upserts.length === 0 || performance.now() >= repairDeadline) return
 
-			await this.runWithWriteLock(meetingId, () => {
+			// Bound lock acquisition wait to the same absolute deadline; timed-out queued callbacks never write
+			let lockCancelled = false
+			const lockPromise = this.runWithWriteLock(meetingId, () => {
+				if (lockCancelled || performance.now() >= repairDeadline) return
 				if (this.discarded.has(meetingId)) return
 				if (
 					captureGen !== undefined &&
@@ -5090,6 +5097,7 @@ export class MeetingOrchestrator {
 				}
 				const latest = this.vault.getMeeting(meetingId)
 				if (!latest || (latest.transcriptRevision ?? 0) !== beforeRev) return
+				if (performance.now() >= repairDeadline) return
 				const entities = latest.workspace.entities
 				try {
 					const edited = this.vault.applyTimelineClipEdits(meetingId, {
@@ -5117,6 +5125,39 @@ export class MeetingOrchestrator {
 				} catch {
 					// Non-fatal: fence conflict, stale revision, or overlap guard retains live output cleanly
 				}
+			})
+			const remainingForLock = repairDeadline - performance.now()
+			if (remainingForLock <= 0) {
+				lockCancelled = true
+				void lockPromise.catch(() => {})
+				return
+			}
+			await new Promise<void>((resolve) => {
+				let settled = false
+				const timer = setTimeout(
+					() => {
+						if (settled) return
+						settled = true
+						lockCancelled = true
+						void lockPromise.catch(() => {})
+						resolve()
+					},
+					Math.max(1, Math.ceil(remainingForLock)),
+				)
+				lockPromise.then(
+					() => {
+						if (settled) return
+						settled = true
+						clearTimeout(timer)
+						resolve()
+					},
+					() => {
+						if (settled) return
+						settled = true
+						clearTimeout(timer)
+						resolve()
+					},
+				)
 			})
 		} catch {
 			// Non-fatal: WAV I/O or repair failure must never prevent consolidation or notes synthesis
@@ -6084,6 +6125,7 @@ export class MeetingOrchestrator {
 		}
 
 		let expectedMenuRev = detail.transcriptRevision ?? 0
+		let menuEditApplied = false
 		const chosenRepairBases: Array<{ track: AudioTrack; base: SampleSpan }> = []
 		const repairMenu =
 			runMode === 'consolidation' && !this.sessions.has(meetingId) && detail.status === 'completed'
@@ -6159,6 +6201,7 @@ export class MeetingOrchestrator {
 					})
 					if (!edited) return { ok: false, error: 'MEETING_NOT_FOUND' }
 					expectedMenuRev = edited.revision
+					menuEditApplied = true
 					chosenRepairBases.push({ track: res.candidate.track, base: res.candidate.base })
 					this.emit({ type: 'transcript_updated', meetingId, turns: edited.turns })
 					return {
@@ -6814,12 +6857,23 @@ export class MeetingOrchestrator {
 
 			if (!this.discarded.has(meetingId)) {
 				const nowIso = new Date().toISOString()
+				const latestPersistedProgress = normalizeRosoProgress(
+					this.vault.getMeeting(meetingId)?.rosoProgress,
+				)
 				let nextProgress: RosoProgressState
-				if (runMode === 'annotation') {
+				if (menuEditApplied) {
+					// Preserve transcript rewind cursor and notesStale written by choose_transcript_edit
+					// until a subsequent pass actually processes the edited transcript revision
+					nextProgress = {
+						...latestPersistedProgress,
+						lastRunAt: nowIso,
+					}
+				} else if (runMode === 'annotation') {
 					nextProgress = {
 						...progress,
 						annotationsSinceConsolidation: progress.annotationsSinceConsolidation + 1,
 						lastRunAt: nowIso,
+						...(latestPersistedProgress.notesStale ? { notesStale: true } : {}),
 					}
 				} else if (runMode === 'consolidation') {
 					nextProgress = {
@@ -6834,6 +6888,7 @@ export class MeetingOrchestrator {
 						annotationsSinceConsolidation: 0,
 						lastRunAt: nowIso,
 						lastConsolidatedAt: nowIso,
+						...(latestPersistedProgress.notesStale ? { notesStale: true } : {}),
 					}
 				} else {
 					nextProgress = {
@@ -6847,6 +6902,7 @@ export class MeetingOrchestrator {
 						turnsSinceConsolidation: progress.turnsSinceConsolidation + delta.deltaCount,
 						charsSinceConsolidation: progress.charsSinceConsolidation + delta.deltaChars,
 						lastRunAt: nowIso,
+						...(latestPersistedProgress.notesStale ? { notesStale: true } : {}),
 					}
 				}
 				this.vault.saveRosoProgress(meetingId, nextProgress)

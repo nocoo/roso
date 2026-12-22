@@ -289,12 +289,13 @@ export function verifyTrackWavIdentity(
 }
 
 /**
- * Interruptible async WAV verifier checking an absolute wall-clock deadline between 64 KiB reads.
+ * Interruptible async WAV verifier racing open, stat, header parse, and every 64 KiB read against
+ * one absolute wall-clock deadline so stalled I/O can never block meeting finalization past budget.
  */
 export async function verifyTrackWavIdentityAsync(
 	wavPath: string,
 	asset: TimelineAsset | null | undefined,
-	options?: { deadlineMs?: number; nowMs?: () => number },
+	options?: { deadlineMs?: number; nowMs?: () => number; signal?: AbortSignal },
 ): Promise<WavVerificationResult> {
 	if (!asset || !asset.pcmSha256 || asset.samples <= 0) {
 		return { ok: false, reason: 'missing_asset' }
@@ -304,16 +305,49 @@ export async function verifyTrackWavIdentityAsync(
 	}
 	const now = options?.nowMs ?? (() => performance.now())
 	const deadlineMs = options?.deadlineMs
-	if (deadlineMs !== undefined && now() >= deadlineMs) {
+	const signal = options?.signal
+	const runBounded = async <T>(
+		p: Promise<T>,
+	): Promise<{ timedOut: false; value: T } | { timedOut: true }> => {
+		if (deadlineMs === undefined && !signal) {
+			return { timedOut: false, value: await p }
+		}
+		const rem = deadlineMs !== undefined ? deadlineMs - now() : 60_000
+		if (rem <= 0 || signal?.aborted) {
+			void p.catch(() => {})
+			return { timedOut: true }
+		}
+		const awaited = await awaitWithDeadline(p, rem, signal)
+		if (awaited.timedOut || (deadlineMs !== undefined && now() >= deadlineMs) || signal?.aborted) {
+			return { timedOut: true }
+		}
+		return awaited
+	}
+
+	if ((deadlineMs !== undefined && now() >= deadlineMs) || signal?.aborted) {
 		return { ok: false, reason: 'budget_exceeded' }
 	}
 	let fh: FileHandle | null = null
+	let timedOutPendingIo: Promise<unknown> | null = null
 	try {
-		fh = await openAsync(wavPath, 'r')
-		if (deadlineMs !== undefined && now() >= deadlineMs) {
+		const openPromise = openAsync(wavPath, 'r')
+		const opened = await runBounded(openPromise)
+		if (opened.timedOut) {
+			void openPromise.then(
+				(h) => h.close().catch(() => {}),
+				() => {},
+			)
 			return { ok: false, reason: 'budget_exceeded' }
 		}
-		const layout = await parsePcm16MonoWavLayoutAsync(fh)
+		fh = opened.value
+
+		const layoutPromise = parsePcm16MonoWavLayoutAsync(fh)
+		const layoutRes = await runBounded(layoutPromise)
+		if (layoutRes.timedOut) {
+			timedOutPendingIo = layoutPromise
+			return { ok: false, reason: 'budget_exceeded' }
+		}
+		const layout = layoutRes.value
 		if (!layout) return { ok: false, reason: 'invalid_wav' }
 		if (layout.totalSamples !== asset.samples) {
 			return { ok: false, reason: 'length_mismatch' }
@@ -323,17 +357,23 @@ export async function verifyTrackWavIdentityAsync(
 		let remaining = layout.dataSize
 		let pos = layout.dataOffset
 		while (remaining > 0) {
-			if (deadlineMs !== undefined && now() >= deadlineMs) {
+			if ((deadlineMs !== undefined && now() >= deadlineMs) || signal?.aborted) {
 				return { ok: false, reason: 'budget_exceeded' }
 			}
 			const toRead = Math.min(chunk.length, remaining)
-			const n = await readExactAsync(fh, chunk, 0, toRead, pos)
+			const readPromise = readExactAsync(fh, chunk, 0, toRead, pos)
+			const readRes = await runBounded(readPromise)
+			if (readRes.timedOut) {
+				timedOutPendingIo = readPromise
+				return { ok: false, reason: 'budget_exceeded' }
+			}
+			const n = readRes.value
 			if (n <= 0) break
 			hash.update(n === chunk.length ? chunk : chunk.subarray(0, n))
 			pos += n
 			remaining -= n
 		}
-		if (deadlineMs !== undefined && now() >= deadlineMs) {
+		if ((deadlineMs !== undefined && now() >= deadlineMs) || signal?.aborted) {
 			return { ok: false, reason: 'budget_exceeded' }
 		}
 		if (remaining > 0) return { ok: false, reason: 'length_mismatch' }
@@ -351,7 +391,12 @@ export async function verifyTrackWavIdentityAsync(
 		return { ok: false, reason: classifyFsError(err) }
 	} finally {
 		if (fh) {
-			await fh.close().catch(() => {})
+			const handle = fh
+			if (timedOutPendingIo) {
+				void timedOutPendingIo.catch(() => {}).finally(() => handle.close().catch(() => {}))
+			} else {
+				await handle.close().catch(() => {})
+			}
 		}
 	}
 }
@@ -894,6 +939,8 @@ function maxAcousticGapAcrossSeam(
 	return maxGap
 }
 
+const MERGE_JOIN_STRICT_SIDE_SAMPLES = Math.round(0.25 * TIMELINE_SAMPLE_RATE) // ±250ms join zone
+
 function hasContinuousVerifiedVoiceAcrossSeam(
 	diar: DiarSnapshot | null,
 	voicedSpans: readonly SampleSpan[],
@@ -923,12 +970,28 @@ function hasContinuousVerifiedVoiceAcrossSeam(
 		sweep.denominatorSamples > 0 &&
 		stats.coverage >= 0.9 &&
 		stats.winner === expectedVoice &&
-		stats.winnerShare >= 0.6 &&
+		stats.winnerShare >= 0.9 &&
 		stats.margin >= 0.35 &&
 		sweep.simultaneousSamples === 0 &&
 		sweep.distinctCleanVoices.every((v) => v === expectedVoice)
 
 	if (!sideValid(leftSweep, leftStats) || !sideValid(rightSweep, rightStats)) {
+		return false
+	}
+
+	// Strict join check: every voiced sample across ±250ms touching the removed seam must be
+	// sole-active verified expectedVoice (prevents unassigned speech from hiding across a join)
+	const joinWin: SampleSpan = [
+		Math.max(leftRowSpan[0], leftRowSpan[1] - MERGE_JOIN_STRICT_SIDE_SAMPLES),
+		Math.min(rightRowSpan[1], rightRowSpan[0] + MERGE_JOIN_STRICT_SIDE_SAMPLES),
+	]
+	const joinSweep = sweepAcousticWindow(joinWin, diar, voicedSpans)
+	const joinExpectedSamples = joinSweep.soleVoiceSamples.get(expectedVoice) ?? 0
+	if (
+		joinSweep.denominatorSamples <= 0 ||
+		joinSweep.simultaneousSamples > 0 ||
+		joinExpectedSamples < joinSweep.denominatorSamples
+	) {
 		return false
 	}
 
@@ -939,6 +1002,7 @@ function hasContinuousVerifiedVoiceAcrossSeam(
 		bridgeSweep.denominatorSamples > 0 &&
 		bridgeStats.coverage >= 0.9 &&
 		bridgeStats.winner === expectedVoice &&
+		bridgeStats.winnerShare >= 0.9 &&
 		bridgeSweep.simultaneousSamples === 0 &&
 		bridgeSweep.distinctCleanVoices.every((v) => v === expectedVoice)
 	)
@@ -947,13 +1011,23 @@ function hasContinuousVerifiedVoiceAcrossSeam(
 function assignSurvivingStartIds(
 	origRows: readonly ComposedTurnDiagnostic[],
 	proposedStarts: readonly CutStart[],
+	windowBaseEnd: number,
 	allocateTurnId: () => string,
 ): CutStart[] {
+	// Only map index-for-index when count is unchanged AND every proposed row corresponds 1-to-1
+	// to its original row (a pure seam shift / same-boundary update, never a combined split+merge)
 	if (proposedStarts.length === origRows.length) {
-		return proposedStarts.map((st, idx) => ({
-			...st,
-			id: origRows[idx]!.turn.id,
-		}))
+		const oneToOne = proposedStarts.every((st, idx) => {
+			const orig = origRows[idx]!
+			const stEnd = idx + 1 < proposedStarts.length ? proposedStarts[idx + 1]!.at : windowBaseEnd
+			return st.at < orig.afterPiece && stEnd > orig.firstPiece
+		})
+		if (oneToOne) {
+			return proposedStarts.map((st, idx) => ({
+				...st,
+				id: origRows[idx]!.turn.id,
+			}))
+		}
 	}
 	const origIdByAt = new Map<number, string>()
 	for (const row of origRows) {
@@ -1011,11 +1085,37 @@ function evaluateCutImprovement(
 					}
 					if (clearedMargin || strictlyStronger) clearedRowDeficiency = true
 				}
-			} else if (!orig.flags.includes('mixed')) {
-				if (covering.some((c) => c.start.confidence < orig.confidence - 1e-6)) return false
+			} else {
+				// Multi-child split (including mixed originals): EVERY child must meet the verified
+				// evidence floor rather than weakening attribution below orig.confidence or 0.70
+				const floor = Math.max(orig.confidence, REPAIR_CONFIDENCE_THRESHOLD) - 1e-6
+				for (const c of covering) {
+					if (
+						c.start.confidence < floor ||
+						c.start.flags.includes('mixed') ||
+						c.start.flags.includes('uncovered') ||
+						c.start.flags.includes('low_margin')
+					) {
+						return false
+					}
+				}
 			}
-		} else if (covering.some((c) => c.start.voice !== null)) {
-			filledUnknownVoice = true
+		} else {
+			if (covering.length > 1) {
+				for (const c of covering) {
+					if (
+						c.start.voice === null ||
+						c.start.confidence < REPAIR_CONFIDENCE_THRESHOLD - 1e-6 ||
+						c.start.flags.includes('uncovered') ||
+						c.start.flags.includes('low_margin')
+					) {
+						return false
+					}
+				}
+			}
+			if (covering.some((c) => c.start.voice !== null)) {
+				filledUnknownVoice = true
+			}
 		}
 
 		if (
@@ -1085,14 +1185,25 @@ export async function runFirstCloseTimelineRepair(input: {
 	}) => Promise<KiwyAlignmentClipResult>
 	allocateTurnId: () => string
 	budgetMs?: number
+	deadlineMs?: number
 	nowMs?: () => number
 	runId?: string
 }): Promise<TimelineRepairPlanResult> {
 	const now = input.nowMs ?? (() => performance.now())
 	const startedAt = now()
 	const budgetMs = Math.max(50, input.budgetMs ?? REPAIR_FIRST_CLOSE_BUDGET_MS)
-	const deadline = startedAt + budgetMs
+	const deadline = input.deadlineMs ?? startedAt + budgetMs
 	const runId = input.runId ?? Date.now().toString(36)
+
+	if (now() >= deadline) {
+		return {
+			upserts: [],
+			repairedWindows: 0,
+			skippedWindows: 0,
+			unresolvedCount: 0,
+			elapsedMs: 0,
+		}
+	}
 
 	const selection = selectRepairWindows({
 		blocks: input.blocks,
@@ -1129,7 +1240,7 @@ export async function runFirstCloseTimelineRepair(input: {
 			const res = await verifyTrackWavIdentityAsync(
 				input.audioPathForTrack(track),
 				assetByTrack[track],
-				{ deadlineMs: deadline, nowMs: now },
+				{ deadlineMs: deadline, nowMs: now, signal: budgetController.signal },
 			)
 			if (res.ok || res.reason !== 'budget_exceeded') {
 				verifiedWavByTrack.set(track, res)
@@ -1417,91 +1528,100 @@ export async function runFirstCloseTimelineRepair(input: {
 				allocateId: () => '',
 			})
 
-			// Enforce deterministic split / merge / move safety and preserve surviving row IDs
+			// Validate EVERY actual split/new boundary AND EVERY removed/joined seam independently of net count
 			const origRows = win.rows
 			let finalStarts: CutStart[] | null = null
-
-			if (proposed.starts.length === origRows.length) {
-				finalStarts = assignSurvivingStartIds(origRows, proposed.starts, input.allocateTurnId)
-			} else if (proposed.starts.length > origRows.length) {
-				// Split: require every adjacent pair to be distinct verified voices (never split on unknown!)
-				let validSplit = true
-				for (let k = 1; k < proposed.starts.length; k++) {
-					const prev = proposed.starts[k - 1]!
-					const cur = proposed.starts[k]!
-					if (!prev.voice || !cur.voice || prev.voice === cur.voice) {
-						validSplit = false
-						break
-					}
-				}
-				if (validSplit) {
-					finalStarts = assignSurvivingStartIds(origRows, proposed.starts, input.allocateTurnId)
-				}
-			} else if (proposed.starts.length < origRows.length && proposed.starts.length >= 1) {
-				// Merge: verify effective timings, voiced spans (< 240ms pause) AND continuous verified same-voice at EVERY removed seam
+			if (proposed.starts.length >= 1) {
+				const origStartSet = new Set(origRows.map((r) => r.firstPiece))
 				const proposedStartSet = new Set(proposed.starts.map((s) => s.at))
-				let validMerge = true
-				for (let k = 1; k < origRows.length; k++) {
-					const cutPiece = origRows[k]!.firstPiece
-					if (proposedStartSet.has(cutPiece)) continue
-					let ownerStart: CutStart | null = null
-					for (let sIdx = 0; sIdx < proposed.starts.length; sIdx++) {
-						const st = proposed.starts[sIdx]!
-						const stEnd =
-							sIdx + 1 < proposed.starts.length ? proposed.starts[sIdx + 1]!.at : win.base[1]
-						if (st.at <= cutPiece - 1 && cutPiece < stEnd) {
-							ownerStart = st
+				let validPartition = true
+
+				// 1. Every new/moved internal cut boundary must separate distinct verified voices
+				for (let sIdx = 1; sIdx < proposed.starts.length; sIdx++) {
+					const prev = proposed.starts[sIdx - 1]!
+					const cur = proposed.starts[sIdx]!
+					if (!origStartSet.has(cur.at)) {
+						if (!prev.voice || !cur.voice || prev.voice === cur.voice) {
+							validPartition = false
 							break
 						}
 					}
-					if (
-						!ownerStart ||
-						ownerStart.voice === null ||
-						ownerStart.confidence < REPAIR_CONFIDENCE_THRESHOLD
-					) {
-						validMerge = false
-						break
-					}
-					const leftRowFirstIdx = origRows[k - 1]!.firstPiece - win.base[0]
-					const leftPieceIdx = origRows[k - 1]!.afterPiece - 1 - win.base[0]
-					const rightPieceIdx = origRows[k]!.firstPiece - win.base[0]
-					const rightRowLastIdx = origRows[k]!.afterPiece - 1 - win.base[0]
-					const leftPieceSpan = effectiveTimes[leftPieceIdx]
-					const rightPieceSpan = effectiveTimes[rightPieceIdx]
-					const leftRowFirst = effectiveTimes[leftRowFirstIdx]
-					const rightRowLast = effectiveTimes[rightRowLastIdx]
-					if (!leftPieceSpan || !rightPieceSpan || !leftRowFirst || !rightRowLast) {
-						validMerge = false
-						break
-					}
-					const leftRowSpan: SampleSpan = [leftRowFirst[0], leftPieceSpan[1]]
-					const rightRowSpan: SampleSpan = [rightPieceSpan[0], rightRowLast[1]]
-					const seamGap = maxAcousticGapAcrossSeam(
-						voicedSpans,
-						leftPieceSpan,
-						rightPieceSpan,
-						leftRowSpan,
-						rightRowSpan,
-					)
-					if (seamGap >= REPAIR_PAUSE_MERGE_BLOCK_SAMPLES) {
-						validMerge = false
-						break
-					}
-					if (
-						!hasContinuousVerifiedVoiceAcrossSeam(
-							effectiveDiar,
+				}
+
+				// 2. Every removed/crossed original seam must pass effective timing, PCM pause (<240ms),
+				//    and continuous verified same-voice checks (catches combined split+merge edits too!)
+				if (validPartition) {
+					for (let k = 1; k < origRows.length; k++) {
+						const cutPiece = origRows[k]!.firstPiece
+						if (proposedStartSet.has(cutPiece)) continue
+						let ownerStart: CutStart | null = null
+						let ownerEnd = win.base[1]
+						for (let sIdx = 0; sIdx < proposed.starts.length; sIdx++) {
+							const st = proposed.starts[sIdx]!
+							const stEnd =
+								sIdx + 1 < proposed.starts.length ? proposed.starts[sIdx + 1]!.at : win.base[1]
+							if (st.at <= cutPiece - 1 && cutPiece < stEnd) {
+								ownerStart = st
+								ownerEnd = stEnd
+								break
+							}
+						}
+						if (
+							!ownerStart ||
+							ownerStart.voice === null ||
+							ownerStart.confidence < REPAIR_CONFIDENCE_THRESHOLD
+						) {
+							validPartition = false
+							break
+						}
+						const leftSideFirstIdx =
+							Math.max(ownerStart.at, origRows[k - 1]!.firstPiece) - win.base[0]
+						const leftPieceIdx = cutPiece - 1 - win.base[0]
+						const rightPieceIdx = cutPiece - win.base[0]
+						const rightSideLastIdx = Math.min(ownerEnd, origRows[k]!.afterPiece) - 1 - win.base[0]
+						const leftPieceSpan = effectiveTimes[leftPieceIdx]
+						const rightPieceSpan = effectiveTimes[rightPieceIdx]
+						const leftSideFirst = effectiveTimes[leftSideFirstIdx]
+						const rightSideLast = effectiveTimes[rightSideLastIdx]
+						if (!leftPieceSpan || !rightPieceSpan || !leftSideFirst || !rightSideLast) {
+							validPartition = false
+							break
+						}
+						const leftSideSpan: SampleSpan = [leftSideFirst[0], leftPieceSpan[1]]
+						const rightSideSpan: SampleSpan = [rightPieceSpan[0], rightSideLast[1]]
+						const seamGap = maxAcousticGapAcrossSeam(
 							voicedSpans,
-							ownerStart.voice,
-							leftRowSpan,
-							rightRowSpan,
+							leftPieceSpan,
+							rightPieceSpan,
+							leftSideSpan,
+							rightSideSpan,
 						)
-					) {
-						validMerge = false
-						break
+						if (seamGap >= REPAIR_PAUSE_MERGE_BLOCK_SAMPLES) {
+							validPartition = false
+							break
+						}
+						if (
+							!hasContinuousVerifiedVoiceAcrossSeam(
+								effectiveDiar,
+								voicedSpans,
+								ownerStart.voice,
+								leftSideSpan,
+								rightSideSpan,
+							)
+						) {
+							validPartition = false
+							break
+						}
 					}
 				}
-				if (validMerge) {
-					finalStarts = assignSurvivingStartIds(origRows, proposed.starts, input.allocateTurnId)
+
+				if (validPartition) {
+					finalStarts = assignSurvivingStartIds(
+						origRows,
+						proposed.starts,
+						win.base[1],
+						input.allocateTurnId,
+					)
 				}
 			}
 
@@ -1540,6 +1660,16 @@ export async function runFirstCloseTimelineRepair(input: {
 				})
 			}
 			repairedWindows += 1
+		}
+
+		if (now() >= deadline || budgetController.signal.aborted) {
+			return {
+				upserts: [],
+				repairedWindows: 0,
+				skippedWindows: selection.windows.length,
+				unresolvedCount: selection.totalCandidates,
+				elapsedMs: Math.max(0, Math.round(now() - startedAt)),
+			}
 		}
 
 		return {

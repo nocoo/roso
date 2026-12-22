@@ -4950,8 +4950,26 @@ describe('MeetingOrchestrator', () => {
 			})
 			vault.sealTrackAsset(mtg.id, 'remote', wavPath)
 			vault.updateMeetingStatus(mtg.id, { status: 'completed', durationSec: 2 })
+			// Seed processed progress + existing notes so choose_transcript_edit rewinds past cursor and sets notesStale
+			vault.saveNotes(mtg.id, {
+				overview: 'Initial summary',
+				decisions: [],
+				actions: [],
+				risks: [],
+				chapters: [],
+			})
+			vault.saveRosoProgress(mtg.id, {
+				lastProcessedTurnId: 't-2',
+				lastProcessedTurnSeq: 2,
+				incrementalRunsSinceConsolidation: 0,
+				turnsSinceConsolidation: 0,
+				charsSinceConsolidation: 0,
+				annotationsSinceConsolidation: 0,
+				lastRunAt: new Date().toISOString(),
+				lastConsolidatedAt: new Date().toISOString(),
+			})
 
-			// 1. Post-meeting consolidation exposes choose_transcript_edit and executes it transactionally
+			// 1. Post-meeting consolidation exposes choose_transcript_edit, executes transactionally, and PRESERVES rewind + notesStale
 			await orch.runWorkspaceJob(mtg.id, undefined, { forceConsolidation: true })
 			assert.ok(seenToolNames.includes('choose_transcript_edit'))
 			assert.match(seenPrompt, /REPAIR_CANDIDATES/)
@@ -4960,6 +4978,16 @@ describe('MeetingOrchestrator', () => {
 			const afterMenu = vault.getMeeting(mtg.id)!
 			assert.equal(afterMenu.turns[0]!.text, '可以吗？')
 			assert.equal(afterMenu.turns[1]!.text, '可以。')
+			assert.equal(
+				afterMenu.rosoProgress?.lastProcessedTurnSeq,
+				0,
+				'consolidation must preserve transcript rewind cursor after menu edit',
+			)
+			assert.equal(
+				afterMenu.rosoProgress?.notesStale,
+				true,
+				'consolidation must preserve notesStale after menu edit',
+			)
 
 			// 2. On-demand localized re-ASR preview -> stale revision rejected -> fence rejected -> valid apply succeeds
 			const preview = await orch.previewLocalizedAsrTake(mtg.id, 't-1')
@@ -5009,7 +5037,135 @@ describe('MeetingOrchestrator', () => {
 					const tlAfter = vault.loadMeetingTimeline(mtg.id)
 					assert.ok(tlAfter.clips.some((c) => c.kind === 'take.asr'))
 					assert.equal(tlAfter.blocks[0]!.pieces.join(''), '可以吗？可以。')
+
+					// Incoming AI cut (even replacing existing cut.ai key!) or timing.align overlapping active take.asr MUST throw PROTECTED_ROW_OVERLAP!
+					assert.throws(
+						() =>
+							vault.applyTimelineClipEdits(mtg.id, {
+								upserts: [
+									{
+										track: 'remote',
+										kind: 'cut.ai',
+										key: 'ai-0-5',
+										basis: 'b',
+										value: {
+											base: [3, pieces.length],
+											starts: [{ id: 't-2', at: 3, voice: '远端-2', confidence: 0.9, flags: [] }],
+										},
+									},
+								],
+								source: 'ai',
+							}),
+						(err: unknown) =>
+							err instanceof OpenPlatformConflictError && err.code === 'PROTECTED_ROW_OVERLAP',
+					)
+					assert.throws(
+						() =>
+							vault.applyTimelineClipEdits(mtg.id, {
+								upserts: [
+									{
+										track: 'remote',
+										kind: 'timing.align',
+										key: 'al-overlap-take',
+										basis: 'b',
+										value: {
+											base: [3, pieces.length],
+											times: pieces
+												.slice(3)
+												.map((_, i) => [16_000 + i * 2_000, 18_000 + i * 2_000]),
+										},
+									},
+								],
+								source: 'ai',
+							}),
+						(err: unknown) =>
+							err instanceof OpenPlatformConflictError && err.code === 'PROTECTED_ROW_OVERLAP',
+					)
 				}
+			}
+
+			// 3. Timed-out write-lock acquisition in first-close repair MUST NOT write when lock releases later
+			const mtgLock = vault.createMeeting({ title: '写锁超时取消修复测试', mode: 'remote' })
+			const lockWav = vault.audioPath(mtgLock.dirName, 'remote')
+			writeFileSync(lockWav, wavBuf)
+			const lockPieces = tokenizeLosslessPieces('未覆盖句。')
+			vault.admitLiveBlock(mtgLock.id, {
+				block: {
+					track: 'remote',
+					seq: 1,
+					region: 0,
+					first: 0,
+					pcm: [0, 32_000],
+					pieces: lockPieces,
+					est: lockPieces.map((_, i) => [
+						Math.round((i * 32_000) / lockPieces.length),
+						Math.round(((i + 1) * 32_000) / lockPieces.length),
+					]),
+				},
+				autoPlan: {
+					base: [0, lockPieces.length],
+					starts: [{ id: 't-l1', at: 0, voice: null, confidence: 0.25, flags: ['uncovered'] }],
+				},
+				projectedTurns: [
+					{
+						id: 't-l1',
+						at: '00:00',
+						track: 'remote',
+						speaker: '远端',
+						text: '未覆盖句。',
+						startMs: 0,
+						endMs: 2000,
+						final: true,
+					},
+				],
+			})
+			vault.sealTrackAsset(mtgLock.id, 'remote', lockWav)
+			const orchLock = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => new MockSttProvider(),
+				getLlmProvider: () => new MockLlmProvider(),
+				diarizeRepairClip: async () => ({
+					model: 'nemotron',
+					durationSec: 2,
+					sampleRate: 16_000,
+					samples: 32_000,
+					activity: [[0, 32_000, 's0']],
+					assignments: [['s0', '远端-1']],
+				}),
+				periodicIntervalMs: 60_000,
+			})
+			try {
+				let releaseLock!: () => void
+				const holdLock = orchLock.runWithMeetingWriteLock(
+					mtgLock.id,
+					() =>
+						new Promise<void>((r) => {
+							releaseLock = r
+						}),
+				)
+				const t0 = performance.now()
+				await (
+					orchLock as unknown as {
+						runFirstCloseRepairIfAvailable: (
+							id: string,
+							gen?: number,
+							budgetMs?: number,
+						) => Promise<void>
+					}
+				).runFirstCloseRepairIfAvailable(mtgLock.id, undefined, 80)
+				assert.ok(performance.now() - t0 < 350, 'repair must stop waiting at lock deadline')
+				releaseLock()
+				await holdLock
+				// Give queued lock callback a tick to run and prove it is cancelled without writing
+				await new Promise((r) => setTimeout(r, 30))
+				const afterLock = vault.getMeeting(mtgLock.id)!
+				assert.equal(afterLock.turns[0]!.speaker, '远端')
+				assert.equal(
+					vault.loadMeetingTimeline(mtgLock.id).clips.some((c) => c.kind === 'cut.ai'),
+					false,
+				)
+			} finally {
+				await orchLock.closeAll()
 			}
 		} finally {
 			await orch.closeAll()
