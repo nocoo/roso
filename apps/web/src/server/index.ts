@@ -359,6 +359,11 @@ const IngestPcmSchema = z.object({
 	pcmBase64: z.string().min(1),
 })
 
+const ApplyLocalizedAsrTakeSchema = z.object({
+	previewId: z.string().trim().min(1).max(160),
+	expectedRevision: z.number().int().nonnegative(),
+})
+
 const MIME_TYPES: Record<string, string> = {
 	'.html': 'text/html; charset=utf-8',
 	'.js': 'text/javascript; charset=utf-8',
@@ -596,7 +601,10 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		inFlightHelperHealth = null
 	}
 
-	const probeAudioIntelUncached = async (): Promise<AudioIntelHealth> => {
+	const probeAudioIntelUncached = async (probeOpts?: {
+		timeoutMs?: number
+		signal?: AbortSignal
+	}): Promise<AudioIntelHealth> => {
 		const snap = settings.peek()
 		const cfg = snap.audioIntel
 		const kiwyBaseUrl = snap.stt.kiwyBaseUrl
@@ -606,28 +614,84 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		if (useMockEnv || options.sttProvider?.id === 'mock-stt') {
 			return offlineAudioIntelHealth(cfg, kiwyBaseUrl, 'Mock 模式下未连接本机 Kiwy')
 		}
-		return probeKiwyAudioIntel({ kiwyBaseUrl, audioIntel: cfg })
+		return probeKiwyAudioIntel({
+			kiwyBaseUrl,
+			audioIntel: cfg,
+			timeoutMs: probeOpts?.timeoutMs,
+			signal: probeOpts?.signal,
+		})
 	}
 
 	const checkAudioIntelHealth = async (probeOpts?: {
 		force?: boolean
+		timeoutMs?: number
+		signal?: AbortSignal
 	}): Promise<AudioIntelHealth> => {
+		const snap = settings.peek()
+		const cfg = snap.audioIntel
+		const kiwyBaseUrl = snap.stt.kiwyBaseUrl
+		const hasCallerDeadline = probeOpts?.timeoutMs !== undefined || probeOpts?.signal !== undefined
 		const bypassCache =
 			Boolean(probeOpts?.force) || Boolean(options.probeAudioIntel) || healthCacheTtlMs <= 0
 		if (!bypassCache && cachedAudioIntelHealth && Date.now() < cachedAudioIntelHealth.expiresAtMs) {
 			return cachedAudioIntelHealth.value
 		}
+		if (
+			probeOpts?.signal?.aborted ||
+			(probeOpts?.timeoutMs !== undefined && probeOpts.timeoutMs <= 0)
+		) {
+			return offlineAudioIntelHealth(cfg, kiwyBaseUrl, 'Kiwy 健康检查超时')
+		}
+
+		const raceWithCallerDeadline = (
+			pending: Promise<AudioIntelHealth>,
+		): Promise<AudioIntelHealth> => {
+			if (!hasCallerDeadline) return pending
+			return new Promise((resolve) => {
+				let settled = false
+				const fallback = () => {
+					if (settled) return
+					settled = true
+					cleanup()
+					resolve(offlineAudioIntelHealth(cfg, kiwyBaseUrl, 'Kiwy 健康检查超时'))
+				}
+				const timer =
+					probeOpts?.timeoutMs !== undefined
+						? setTimeout(fallback, Math.max(1, Math.ceil(probeOpts.timeoutMs)))
+						: null
+				const onAbort = () => fallback()
+				const cleanup = () => {
+					if (timer) clearTimeout(timer)
+					probeOpts?.signal?.removeEventListener('abort', onAbort)
+				}
+				probeOpts?.signal?.addEventListener('abort', onAbort, { once: true })
+				pending.then(
+					(val) => {
+						if (settled) return
+						settled = true
+						cleanup()
+						resolve(val)
+					},
+					() => fallback(),
+				)
+			})
+		}
+
 		if (!bypassCache && inFlightAudioIntelHealth) {
-			return inFlightAudioIntelHealth
+			return raceWithCallerDeadline(inFlightAudioIntelHealth)
 		}
 		const probeGen = healthCacheGen
-		const pending = probeAudioIntelUncached().then((value) => {
-			if (!bypassCache && probeGen === healthCacheGen) {
+		const pending = probeAudioIntelUncached(
+			hasCallerDeadline
+				? { timeoutMs: probeOpts?.timeoutMs, signal: probeOpts?.signal }
+				: undefined,
+		).then((value) => {
+			if (!bypassCache && !hasCallerDeadline && probeGen === healthCacheGen) {
 				cachedAudioIntelHealth = { value, expiresAtMs: Date.now() + healthCacheTtlMs }
 			}
 			return value
 		})
-		if (!bypassCache) {
+		if (!bypassCache && !hasCallerDeadline) {
 			inFlightAudioIntelHealth = pending
 			void pending.finally(() => {
 				if (inFlightAudioIntelHealth === pending) {
@@ -635,7 +699,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				}
 			})
 		}
-		return pending
+		return raceWithCallerDeadline(pending)
 	}
 
 	const getPublicSettings = (): PublicAppSettings => {
@@ -876,32 +940,46 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					endMs,
 				})
 			},
-			diarizeRepairClip: async ({ wavBuffer, prefix, timeoutMs }) => {
+			diarizeRepairClip: async ({ wavBuffer, prefix, timeoutMs, signal }) => {
+				const callDeadline = Date.now() + Math.max(1, timeoutMs)
+				if (signal?.aborted) return null
 				const snap = settings.peek()
 				const cfg = snap.audioIntel
 				if (!cfg.enabled || cfg.profile === 'off') return null
-				const health = await checkAudioIntelHealth()
+				const probeBudget = callDeadline - Date.now()
+				if (probeBudget < 50) return null
+				const health = await checkAudioIntelHealth({ timeoutMs: probeBudget, signal })
 				if (!health.reachable || !health.diarization.ready) return null
+				const inferBudget = callDeadline - Date.now()
+				if (inferBudget < 50 || signal?.aborted) return null
 				return diarizeAudioClip({
 					kiwyBaseUrl: snap.stt.kiwyBaseUrl,
 					model: cfg.diarizationModel,
 					wavBuffer,
 					prefix,
-					timeoutMs,
+					timeoutMs: inferBudget,
+					signal,
 				})
 			},
-			alignRepairClip: async ({ wavBuffer, units, timeoutMs }) => {
+			alignRepairClip: async ({ wavBuffer, units, timeoutMs, signal }) => {
+				const callDeadline = Date.now() + Math.max(1, timeoutMs)
+				if (signal?.aborted) return null
 				const snap = settings.peek()
 				const cfg = snap.audioIntel
 				if (!cfg.enabled || cfg.profile === 'off') return null
-				const health = await checkAudioIntelHealth()
+				const probeBudget = callDeadline - Date.now()
+				if (probeBudget < 50) return null
+				const health = await checkAudioIntelHealth({ timeoutMs: probeBudget, signal })
 				if (!health.reachable) return null
+				const inferBudget = callDeadline - Date.now()
+				if (inferBudget < 50 || signal?.aborted) return null
 				return alignAudioClip({
 					kiwyBaseUrl: snap.stt.kiwyBaseUrl,
 					model: 'alignment/default',
 					wavBuffer,
 					units,
-					timeoutMs,
+					timeoutMs: inferBudget,
+					signal,
 				})
 			},
 			getReasoningEffort: () => settings.peek().llm.reasoningEffort,
@@ -2224,6 +2302,53 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					sendJson(res, 200, { ok: true })
 					return
 				}
+			}
+
+			const retranscribePreviewMatch = path.match(
+				/^\/api\/meetings\/([^/]+)\/turns\/([^/]+)\/retranscribe\/preview$/,
+			)
+			if (method === 'POST' && retranscribePreviewMatch?.[1] && retranscribePreviewMatch[2]) {
+				const id = decodeURIComponent(retranscribePreviewMatch[1])
+				const turnId = decodeURIComponent(retranscribePreviewMatch[2])
+				const result = await orchestrator.previewLocalizedAsrTake(id, turnId)
+				if (!result.ok) {
+					const status =
+						result.error === 'MEETING_NOT_FOUND' || result.error === 'ROW_NOT_FOUND'
+							? 404
+							: result.error === 'RECORDING_ACTIVE' ||
+								  result.error === 'FENCED_TURN_PROTECTED' ||
+								  result.error === 'PROTECTED_ROW'
+								? 409
+								: result.error === 'STT_UNAVAILABLE'
+									? 503
+									: 422
+					sendJson(res, status, result)
+					return
+				}
+				sendJson(res, 200, result)
+				return
+			}
+
+			const retranscribeApplyMatch = path.match(
+				/^\/api\/meetings\/([^/]+)\/turns\/([^/]+)\/retranscribe\/apply$/,
+			)
+			if (method === 'POST' && retranscribeApplyMatch?.[1] && retranscribeApplyMatch[2]) {
+				const id = decodeURIComponent(retranscribeApplyMatch[1])
+				const turnId = decodeURIComponent(retranscribeApplyMatch[2])
+				const parsed = ApplyLocalizedAsrTakeSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, {
+						error: 'INVALID_RETRANSCRIBE_APPLY',
+						issues: parsed.error.issues,
+					})
+					return
+				}
+				const result = await orchestrator.applyLocalizedAsrTake(id, {
+					...parsed.data,
+					turnId,
+				})
+				sendJson(res, 200, result)
+				return
 			}
 
 			const regenMatch = path.match(/^\/api\/meetings\/([^/]+)\/regenerate-notes$/)

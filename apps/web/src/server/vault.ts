@@ -7084,6 +7084,8 @@ export class WorkspaceVault {
 			deletes?: ReadonlyArray<{ track: AudioTrack; kind: TimelineLaneKind; key: string }>
 			resolveSpeaker?: ComposeTimelineOptions['resolveSpeaker']
 			source?: 'user' | 'ai'
+			enforceFences?: boolean
+			expectedRevision?: number
 			rewindProgress?: boolean
 			deferDerived?: boolean
 		},
@@ -7093,23 +7095,34 @@ export class WorkspaceVault {
 		turns: TranscriptTurn[]
 		progressRewound: boolean
 	} | null {
-		const meta = this.db
-			.prepare('SELECT title, dir_name, snippet, transcript_revision FROM meetings WHERE id = ?')
-			.get(meetingId) as
+		let meta:
 			{ title: string; dir_name: string; snippet: string; transcript_revision: number } | undefined
-		if (!meta) return null
-
 		let result:
 			| { revision: number; turnCount: number; turns: TranscriptTurn[]; progressRewound: boolean }
 			| undefined
 		this.transaction(() => {
+			meta = this.db
+				.prepare('SELECT title, dir_name, snippet, transcript_revision FROM meetings WHERE id = ?')
+				.get(meetingId) as
+				| { title: string; dir_name: string; snippet: string; transcript_revision: number }
+				| undefined
+			if (!meta) return
+			if (
+				input.expectedRevision !== undefined &&
+				Number(meta.transcript_revision) !== input.expectedRevision
+			) {
+				throw new OpenPlatformConflictError(
+					'STALE_REVISION',
+					`Transcript revision mismatch: expected ${input.expectedRevision}, actual ${Number(meta.transcript_revision)}`,
+				)
+			}
 			const existingTurns = this.loadAllTurns(meetingId)
 			const prevById = new Map(existingTurns.map((t) => [t.id, t]))
-			const fencedIds = input.source === 'ai' ? this.getFencedTurnIds(meetingId) : null
-			const beforeTimeline =
-				fencedIds && fencedIds.size > 0 ? this.loadMeetingTimeline(meetingId) : null
+			const checkFences = input.source === 'ai' || Boolean(input.enforceFences)
+			const fencedIds = checkFences ? this.getFencedTurnIds(meetingId) : null
+			const beforeTimeline = this.loadMeetingTimeline(meetingId)
 			const beforeFencedDiags =
-				beforeTimeline && fencedIds && fencedIds.size > 0
+				fencedIds && fencedIds.size > 0
 					? new Map(
 							composeTimelineWithDiagnostics(beforeTimeline.blocks, beforeTimeline.clips, {
 								resolveSpeaker: input.resolveSpeaker,
@@ -7128,6 +7141,12 @@ export class WorkspaceVault {
 				return false
 			}
 
+			// Track active clips across deletes + upserts to reject same-track overlaps atomically
+			const clipMap = new Map<string, TimelineClip>()
+			for (const c of beforeTimeline.clips) {
+				clipMap.set(`${c.track}:${c.kind}:${c.key}`, c)
+			}
+
 			if (input.deletes && input.deletes.length > 0) {
 				const delStmt = this.db.prepare(
 					'DELETE FROM meeting_timeline_lanes WHERE meeting_id = ? AND track = ? AND lane = ? AND clip_key = ?',
@@ -7139,10 +7158,8 @@ export class WorkspaceVault {
 							`Cannot delete immutable timeline lane '${d.kind}'`,
 						)
 					}
-					if (beforeTimeline && beforeFencedDiags && beforeFencedDiags.size > 0) {
-						const existingClip = beforeTimeline.clips.find(
-							(c) => c.track === d.track && c.kind === d.kind && c.key === d.key,
-						)
+					if (beforeFencedDiags && beforeFencedDiags.size > 0) {
+						const existingClip = clipMap.get(`${d.track}:${d.kind}:${d.key}`)
 						if (
 							existingClip &&
 							'base' in existingClip.value &&
@@ -7151,10 +7168,11 @@ export class WorkspaceVault {
 						) {
 							throw new OpenPlatformConflictError(
 								'FENCED_TURN_PROTECTED',
-								`Automated AI timeline edit cannot delete clip intersecting cited turns (${d.track}:${d.kind}:${d.key})`,
+								`Protected timeline edit cannot delete clip intersecting cited turns (${d.track}:${d.kind}:${d.key})`,
 							)
 						}
 					}
+					clipMap.delete(`${d.track}:${d.kind}:${d.key}`)
 					delStmt.run(meetingId, d.track, d.kind, d.key)
 				}
 			}
@@ -7164,6 +7182,8 @@ export class WorkspaceVault {
 						meeting_id, track, lane, clip_key, basis, payload_json
 					) VALUES (?, ?, ?, ?, ?, ?)`,
 				)
+				const extractBase = (c: TimelineClip): SampleSpan | null =>
+					'base' in c.value && Array.isArray(c.value.base) ? c.value.base : null
 				for (const clip of input.upserts) {
 					if (!ALLOWED_TIMELINE_LANES.has(clip.kind)) {
 						throw new OpenPlatformValidationError(
@@ -7177,17 +7197,42 @@ export class WorkspaceVault {
 							`Cannot modify immutable timeline lane '${clip.kind}'`,
 						)
 					}
-					if (
-						beforeFencedDiags &&
-						beforeFencedDiags.size > 0 &&
-						'base' in clip.value &&
-						Array.isArray(clip.value.base) &&
-						overlapsFencedRange(clip.track, clip.value.base)
-					) {
-						throw new OpenPlatformConflictError(
-							'FENCED_TURN_PROTECTED',
-							`Automated AI timeline edit cannot touch clip intersecting cited turns (${clip.track}:${clip.kind}:${clip.key})`,
-						)
+					const clipBase = extractBase(clip)
+					if (clipBase && beforeFencedDiags && beforeFencedDiags.size > 0) {
+						if (overlapsFencedRange(clip.track, clipBase)) {
+							throw new OpenPlatformConflictError(
+								'FENCED_TURN_PROTECTED',
+								`Protected timeline edit cannot touch clip intersecting cited turns (${clip.track}:${clip.kind}:${clip.key})`,
+							)
+						}
+					}
+					if (clipBase) {
+						const selfId = `${clip.track}:${clip.kind}:${clip.key}`
+						for (const [otherId, other] of clipMap) {
+							if (otherId === selfId || other.track !== clip.track) continue
+							const otherBase = extractBase(other)
+							if (!otherBase) continue
+							const overlaps = otherBase[0] < clipBase[1] && clipBase[0] < otherBase[1]
+							if (!overlaps) continue
+							if (other.kind === clip.kind) {
+								throw new OpenPlatformConflictError(
+									'OVERLAPPING_TIMELINE_CLIP',
+									`Overlapping ${clip.kind} clip on track '${clip.track}' (${clip.key} vs ${other.key})`,
+								)
+							}
+							if (
+								clip.kind === 'take.asr' &&
+								(other.kind === 'cut.user' ||
+									other.kind === 'text.user' ||
+									other.kind === 'take.external')
+							) {
+								throw new OpenPlatformConflictError(
+									'PROTECTED_ROW_OVERLAP',
+									`Localized ASR take cannot overlap protected ${other.kind} clip on track '${clip.track}'`,
+								)
+							}
+						}
+						clipMap.set(selfId, clip)
 					}
 					upsertStmt.run(
 						meetingId,
@@ -7262,7 +7307,7 @@ export class WorkspaceVault {
 			})
 		})
 
-		if (!result) return null
+		if (!result || !meta) return null
 		if (!input.deferDerived) {
 			this.transcriptMdDirtyMeetings.delete(meetingId)
 			atomicWriteFileSync(

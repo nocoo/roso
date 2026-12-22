@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -40,6 +40,7 @@ import {
 	type SttProvider,
 	type SttTranscriptEvent,
 } from './providers.ts'
+import { tokenizeLosslessPieces } from './timeline.ts'
 import { WorkspaceVault } from './vault.ts'
 import { IncrementalWavWriter } from './wavWriter.ts'
 
@@ -4768,6 +4769,248 @@ describe('MeetingOrchestrator', () => {
 			const tl = vault.loadMeetingTimeline(mtg.id)
 			assert.ok(tl.clips.some((c) => c.kind === 'cut.ai'))
 			assert.ok(tl.clips.some((c) => c.kind === 'acoustic.diar' && c.key.startsWith('rev-')))
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('isolates WAV/repair I/O errors during endMeeting so workspace consolidation and notes still complete', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-repair-io-'))
+		const vault = new WorkspaceVault(dir)
+		let emitRemote!: (ev: SttTranscriptEvent) => void
+		const manualStt: SttProvider = {
+			id: 'manual-stt',
+			capabilities: {
+				supportsStreaming: true,
+				supportsDiarization: false,
+				supportsHotwords: false,
+				supportedLanguages: ['zh'],
+			},
+			async createStreamSession(opts) {
+				if (opts.track === 'remote') emitRemote = opts.onEvent
+				return { pushPcm() {}, commit() {}, async close() {} }
+			},
+		}
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => manualStt,
+			getLlmProvider: () => new MockLlmProvider(),
+			diarizeRepairClip: async () => {
+				throw new Error('simulated repair crash')
+			},
+			periodicIntervalMs: 60_000,
+		})
+		try {
+			const mtg = vault.createMeeting({ title: 'WAV异常隔离测试', mode: 'remote' })
+			await orch.startMeeting(mtg.id)
+			for (let i = 0; i < 20; i++) orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
+			emitRemote({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: '测试异常隔离流程。',
+				startMs: 0,
+				endMs: 0,
+			})
+			for (let i = 0; i < 22; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(1600).fill(0))
+			}
+			// Remove remote.wav right before endMeeting to exercise missing/corrupt WAV path
+			const remoteWav = vault.audioPath(mtg.dirName, 'remote')
+			rmSync(remoteWav, { force: true })
+
+			const ended = await orch.endMeeting(mtg.id)
+			assert.equal(ended.status, 'completed')
+			assert.ok(ended.notes.overview.length > 0, 'notes synthesis must still complete')
+			assert.equal(ended.turns.length, 1)
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('wires choose_transcript_edit in post-meeting review job and exposes preview/apply localized take.asr with commit guards', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-review-tools-'))
+		const vault = new WorkspaceVault(dir)
+		let seenToolNames: string[] = []
+		let seenPrompt = ''
+		const toolResults: Array<{ name: string; res: unknown }> = []
+
+		const reviewLlm: LlmProvider = {
+			id: 'review-test-llm',
+			modelName: 'review-test-llm',
+			async generateText() {
+				return JSON.stringify({ overview: 'OK', decisions: [], actions: [] })
+			},
+			async generateWithTools(opts) {
+				seenToolNames = opts.tools.map((t) => t.name)
+				seenPrompt = opts.userPrompt
+				// 1. Apply valid candidate C1
+				const r1 = await opts.executeTool({
+					id: 'call-1',
+					name: 'choose_transcript_edit',
+					arguments: { candidateId: 'C1' },
+				})
+				toolResults.push({ name: 'C1', res: r1 })
+				// 2. Second overlapping choice on same seam MUST be rejected!
+				const r2 = await opts.executeTool({
+					id: 'call-2',
+					name: 'choose_transcript_edit',
+					arguments: { candidateId: 'C2' },
+				})
+				toolResults.push({ name: 'C2-overlap', res: r2 })
+				return { text: 'Reviewed.', toolCalls: [] }
+			},
+		}
+
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => new MockSttProvider(),
+			getLlmProvider: () => reviewLlm,
+			transcribeRepairClip: async () => ({
+				text: '可以吗？',
+				model: 'stt/default',
+			}),
+			periodicIntervalMs: 60_000,
+		})
+
+		try {
+			const mtg = vault.createMeeting({ title: '复盘菜单与局部重识别测试', mode: 'remote' })
+			const wavPath = vault.audioPath(mtg.dirName, 'remote')
+			const pcm = createTone(32_000)
+			const wavBuf = Buffer.allocUnsafe(44 + pcm.byteLength)
+			wavBuf.write('RIFF', 0, 'ascii')
+			wavBuf.writeUInt32LE(36 + pcm.byteLength, 4)
+			wavBuf.write('WAVE', 8, 'ascii')
+			wavBuf.write('fmt ', 12, 'ascii')
+			wavBuf.writeUInt32LE(16, 16)
+			wavBuf.writeUInt16LE(1, 20)
+			wavBuf.writeUInt16LE(1, 22)
+			wavBuf.writeUInt32LE(16_000, 24)
+			wavBuf.writeUInt32LE(32_000, 28)
+			wavBuf.writeUInt16LE(2, 32)
+			wavBuf.writeUInt16LE(16, 34)
+			wavBuf.write('data', 36, 'ascii')
+			wavBuf.writeUInt32LE(pcm.byteLength, 40)
+			for (let i = 0; i < pcm.length; i++) wavBuf.writeInt16LE(pcm[i] ?? 0, 44 + i * 2)
+			writeFileSync(wavPath, wavBuf)
+
+			const pieces = tokenizeLosslessPieces('可以吗？可以。')
+			vault.admitLiveBlock(mtg.id, {
+				block: {
+					track: 'remote',
+					seq: 1,
+					region: 0,
+					first: 0,
+					pcm: [0, 32_000],
+					pieces,
+					est: pieces.map((_, i) => [
+						Math.round((i * 32_000) / pieces.length),
+						Math.round(((i + 1) * 32_000) / pieces.length),
+					]),
+				},
+				autoPlan: {
+					base: [0, pieces.length],
+					starts: [
+						{ id: 't-1', at: 0, voice: '远端-1', confidence: 0.9, flags: [] },
+						{
+							id: 't-2',
+							at: 2,
+							voice: '远端-2',
+							confidence: 0.52,
+							flags: ['no_punct', 'ambiguous'],
+						},
+					],
+				},
+				projectedTurns: [
+					{
+						id: 't-1',
+						at: '00:00',
+						track: 'remote',
+						speaker: '远端-1',
+						text: '可以',
+						startMs: 0,
+						endMs: 600,
+						final: true,
+					},
+					{
+						id: 't-2',
+						at: '00:00',
+						track: 'remote',
+						speaker: '远端-2',
+						text: '吗？可以。',
+						startMs: 600,
+						endMs: 2000,
+						final: true,
+					},
+				],
+			})
+			vault.sealTrackAsset(mtg.id, 'remote', wavPath)
+			vault.updateMeetingStatus(mtg.id, { status: 'completed', durationSec: 2 })
+
+			// 1. Post-meeting consolidation exposes choose_transcript_edit and executes it transactionally
+			await orch.runWorkspaceJob(mtg.id, undefined, { forceConsolidation: true })
+			assert.ok(seenToolNames.includes('choose_transcript_edit'))
+			assert.match(seenPrompt, /REPAIR_CANDIDATES/)
+			assert.equal((toolResults[0]?.res as { ok?: boolean })?.ok, true)
+			assert.deepEqual(toolResults[1]?.res, { ok: false, error: 'OVERLAPPING_CHOICE' })
+			const afterMenu = vault.getMeeting(mtg.id)!
+			assert.equal(afterMenu.turns[0]!.text, '可以吗？')
+			assert.equal(afterMenu.turns[1]!.text, '可以。')
+
+			// 2. On-demand localized re-ASR preview -> stale revision rejected -> fence rejected -> valid apply succeeds
+			const preview = await orch.previewLocalizedAsrTake(mtg.id, 't-1')
+			assert.equal(preview.ok, true)
+			if (preview.ok) {
+				assert.equal(preview.originalText, '可以吗？')
+				assert.equal(preview.previewText, '可以吗？')
+				// Stale revision rejected
+				await assert.rejects(
+					() =>
+						orch.applyLocalizedAsrTake(mtg.id, {
+							previewId: preview.previewId,
+							expectedRevision: preview.expectedRevision + 99,
+						}),
+					/STALE_REVISION|does not match/,
+				)
+				// Fence added after preview blocks commit at apply time!
+				vault.upsertAnnotation({
+					id: 'ann-late-fence',
+					meetingId: mtg.id,
+					scope: 'transcript',
+					targetId: 't-1',
+					quote: '可以',
+					note: '锁定',
+					status: 'pending',
+					createdAt: new Date().toISOString(),
+				})
+				await assert.rejects(
+					() =>
+						orch.applyLocalizedAsrTake(mtg.id, {
+							previewId: preview.previewId,
+							expectedRevision: preview.expectedRevision,
+						}),
+					/FENCED_TURN_PROTECTED|cited/,
+				)
+				// Preview on unfenced turn t-2 applies cleanly
+				const preview2 = await orch.previewLocalizedAsrTake(mtg.id, 't-2')
+				assert.equal(preview2.ok, true)
+				if (preview2.ok) {
+					const applied = await orch.applyLocalizedAsrTake(mtg.id, {
+						previewId: preview2.previewId,
+						expectedRevision: preview2.expectedRevision,
+					})
+					assert.equal(applied.ok, true)
+					assert.equal(applied.turns[1]!.text, '可以吗？')
+					assert.equal(applied.turns[1]!.refined, true)
+					const tlAfter = vault.loadMeetingTimeline(mtg.id)
+					assert.ok(tlAfter.clips.some((c) => c.kind === 'take.asr'))
+					assert.equal(tlAfter.blocks[0]!.pieces.join(''), '可以吗？可以。')
+				}
+			}
 		} finally {
 			await orch.closeAll()
 			vault.close()

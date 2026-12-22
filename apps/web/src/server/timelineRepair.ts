@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { closeSync, existsSync, fstatSync, openSync, readSync } from 'node:fs'
+import { type FileHandle, open as openAsync } from 'node:fs/promises'
 import type { AudioTrack, RecordingMode } from '../shared/types.ts'
 import type { KiwyAlignmentClipResult, KiwyBatchDiarizationClipResult } from './audioIntel.ts'
 import {
@@ -16,9 +17,11 @@ import {
 	type MediaBlock,
 	msToSamples,
 	normalizeSpans,
+	pickWinnerAndMargin,
 	pieceHasClauseOrSentencePunct,
 	proposeBlockCuts,
 	type SampleSpan,
+	sweepAcousticWindow,
 	TIMELINE_SAMPLE_RATE,
 	type TimelineAsset,
 	type TimelineClip,
@@ -36,7 +39,7 @@ export const REPAIR_CONTEXT_PAD_SAMPLES = Math.round(0.5 * TIMELINE_SAMPLE_RATE)
 export const REPAIR_FIRST_CLOSE_BUDGET_MS = 10_000
 export const REPAIR_MAX_ALIGN_SEC = 300
 export const REPAIR_PAUSE_MERGE_BLOCK_SAMPLES = Math.round(0.24 * TIMELINE_SAMPLE_RATE) // 240ms
-const ALIGN_EDGE_TOLERANCE_SAMPLES = Math.round(0.08 * TIMELINE_SAMPLE_RATE) // 80ms
+const MERGE_SEAM_VERIFY_SIDE_SAMPLES = Math.round(0.5 * TIMELINE_SAMPLE_RATE) // 500ms
 
 export interface VerifiedWavInfo {
 	ok: true
@@ -47,7 +50,14 @@ export interface VerifiedWavInfo {
 
 export interface UnverifiedWavInfo {
 	ok: false
-	reason: 'missing_asset' | 'missing_file' | 'invalid_wav' | 'length_mismatch' | 'digest_mismatch'
+	reason:
+		| 'missing_asset'
+		| 'missing_file'
+		| 'invalid_wav'
+		| 'length_mismatch'
+		| 'digest_mismatch'
+		| 'io_error'
+		| 'budget_exceeded'
 }
 
 export type WavVerificationResult = VerifiedWavInfo | UnverifiedWavInfo
@@ -133,9 +143,96 @@ function parsePcm16MonoWavLayout(fd: number): {
 	return { dataOffset, dataSize: alignedBytes, totalSamples: alignedBytes / 2 }
 }
 
+function classifyFsError(err: unknown): 'missing_file' | 'io_error' {
+	const code =
+		err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : ''
+	return code === 'ENOENT' ? 'missing_file' : 'io_error'
+}
+
+async function readExactAsync(
+	fh: FileHandle,
+	target: Buffer,
+	targetOffset: number,
+	length: number,
+	position: number,
+): Promise<number> {
+	let total = 0
+	while (total < length) {
+		const res = await fh.read(target, targetOffset + total, length - total, position + total)
+		if (res.bytesRead <= 0) break
+		total += res.bytesRead
+	}
+	return total
+}
+
+async function parsePcm16MonoWavLayoutAsync(fh: FileHandle): Promise<{
+	dataOffset: number
+	dataSize: number
+	totalSamples: number
+} | null> {
+	const fileSize = (await fh.stat()).size
+	if (fileSize < 44) return null
+	const riff = Buffer.allocUnsafe(12)
+	if ((await readExactAsync(fh, riff, 0, 12, 0)) < 12) return null
+	if (riff.toString('ascii', 0, 4) !== 'RIFF' || riff.toString('ascii', 8, 12) !== 'WAVE') {
+		return null
+	}
+
+	let fmtFound = false
+	let audioFormat = 0
+	let channels = 0
+	let sampleRate = 0
+	let bitsPerSample = 0
+	let blockAlign = 0
+	let dataOffset = -1
+	let dataSize = 0
+
+	const header = Buffer.allocUnsafe(8)
+	const fmt = Buffer.allocUnsafe(16)
+	let offset = 12
+	while (offset + 8 <= fileSize) {
+		if ((await readExactAsync(fh, header, 0, 8, offset)) < 8) break
+		const id = header.toString('ascii', 0, 4)
+		const size = header.readUInt32LE(4)
+		const bodyStart = offset + 8
+		if (id === 'fmt ' && bodyStart + 16 <= fileSize) {
+			if ((await readExactAsync(fh, fmt, 0, 16, bodyStart)) < 16) break
+			audioFormat = fmt.readUInt16LE(0)
+			channels = fmt.readUInt16LE(2)
+			sampleRate = fmt.readUInt32LE(4)
+			blockAlign = fmt.readUInt16LE(12)
+			bitsPerSample = fmt.readUInt16LE(14)
+			fmtFound = true
+		} else if (id === 'data') {
+			dataOffset = bodyStart
+			const remaining = Math.max(0, fileSize - bodyStart)
+			dataSize = size >= 0x7fffff00 || size > remaining ? remaining : size
+			break
+		}
+		const nextOffset = bodyStart + size + (size % 2)
+		if (nextOffset <= offset) break
+		offset = nextOffset
+	}
+
+	if (
+		!fmtFound ||
+		dataOffset < 0 ||
+		audioFormat !== 1 ||
+		channels !== 1 ||
+		sampleRate !== TIMELINE_SAMPLE_RATE ||
+		bitsPerSample !== 16 ||
+		blockAlign !== 2
+	) {
+		return null
+	}
+	const alignedBytes = dataSize - (dataSize % 2)
+	if (alignedBytes <= 0) return null
+	return { dataOffset, dataSize: alignedBytes, totalSamples: alignedBytes / 2 }
+}
+
 /**
  * Stream-verify on-disk PCM16 16kHz mono WAV against its sealed TimelineAsset digest
- * without loading the full recording into RAM.
+ * without loading the full recording into RAM. Never throws on I/O failures.
  */
 export function verifyTrackWavIdentity(
 	wavPath: string,
@@ -147,8 +244,9 @@ export function verifyTrackWavIdentity(
 	if (!wavPath || !existsSync(wavPath)) {
 		return { ok: false, reason: 'missing_file' }
 	}
-	const fd = openSync(wavPath, 'r')
+	let fd: number | null = null
 	try {
+		fd = openSync(wavPath, 'r')
 		const layout = parsePcm16MonoWavLayout(fd)
 		if (!layout) return { ok: false, reason: 'invalid_wav' }
 		if (layout.totalSamples !== asset.samples) {
@@ -177,8 +275,84 @@ export function verifyTrackWavIdentity(
 			totalSamples: layout.totalSamples,
 			pcmSha256: digest,
 		}
+	} catch (err) {
+		return { ok: false, reason: classifyFsError(err) }
 	} finally {
-		closeSync(fd)
+		if (fd !== null) {
+			try {
+				closeSync(fd)
+			} catch {
+				// Ignore close failure
+			}
+		}
+	}
+}
+
+/**
+ * Interruptible async WAV verifier checking an absolute wall-clock deadline between 64 KiB reads.
+ */
+export async function verifyTrackWavIdentityAsync(
+	wavPath: string,
+	asset: TimelineAsset | null | undefined,
+	options?: { deadlineMs?: number; nowMs?: () => number },
+): Promise<WavVerificationResult> {
+	if (!asset || !asset.pcmSha256 || asset.samples <= 0) {
+		return { ok: false, reason: 'missing_asset' }
+	}
+	if (!wavPath) {
+		return { ok: false, reason: 'missing_file' }
+	}
+	const now = options?.nowMs ?? (() => performance.now())
+	const deadlineMs = options?.deadlineMs
+	if (deadlineMs !== undefined && now() >= deadlineMs) {
+		return { ok: false, reason: 'budget_exceeded' }
+	}
+	let fh: FileHandle | null = null
+	try {
+		fh = await openAsync(wavPath, 'r')
+		if (deadlineMs !== undefined && now() >= deadlineMs) {
+			return { ok: false, reason: 'budget_exceeded' }
+		}
+		const layout = await parsePcm16MonoWavLayoutAsync(fh)
+		if (!layout) return { ok: false, reason: 'invalid_wav' }
+		if (layout.totalSamples !== asset.samples) {
+			return { ok: false, reason: 'length_mismatch' }
+		}
+		const hash = createHash('sha256')
+		const chunk = Buffer.allocUnsafe(64 * 1024)
+		let remaining = layout.dataSize
+		let pos = layout.dataOffset
+		while (remaining > 0) {
+			if (deadlineMs !== undefined && now() >= deadlineMs) {
+				return { ok: false, reason: 'budget_exceeded' }
+			}
+			const toRead = Math.min(chunk.length, remaining)
+			const n = await readExactAsync(fh, chunk, 0, toRead, pos)
+			if (n <= 0) break
+			hash.update(n === chunk.length ? chunk : chunk.subarray(0, n))
+			pos += n
+			remaining -= n
+		}
+		if (deadlineMs !== undefined && now() >= deadlineMs) {
+			return { ok: false, reason: 'budget_exceeded' }
+		}
+		if (remaining > 0) return { ok: false, reason: 'length_mismatch' }
+		const digest = hash.digest('hex')
+		if (digest !== asset.pcmSha256) {
+			return { ok: false, reason: 'digest_mismatch' }
+		}
+		return {
+			ok: true,
+			dataOffset: layout.dataOffset,
+			totalSamples: layout.totalSamples,
+			pcmSha256: digest,
+		}
+	} catch (err) {
+		return { ok: false, reason: classifyFsError(err) }
+	} finally {
+		if (fh) {
+			await fh.close().catch(() => {})
+		}
 	}
 }
 
@@ -545,14 +719,12 @@ export function validateAlignmentClip(input: {
 
 	const out: SampleSpan[] = []
 	let prevEnd = input.prevNeighborEndSample ?? bracket[0]
-	const minAllowed = Math.max(0, bracket[0] - ALIGN_EDGE_TOLERANCE_SAMPLES)
-	const maxAllowed = bracket[1] + ALIGN_EDGE_TOLERANCE_SAMPLES
 
 	for (let i = 0; i < pieces.length; i++) {
 		const unit = alignment.units[i]!
 		const expectedText = (pieces[i] ?? '').trim()
 		const gotText = unit.text.trim()
-		if (expectedText && gotText && expectedText !== gotText) {
+		if (!expectedText || gotText !== expectedText) {
 			return null
 		}
 		if (
@@ -565,19 +737,17 @@ export function validateAlignmentClip(input: {
 		}
 		const rawLo = clipLo + msToSamples(unit.startMs)
 		const rawHi = clipLo + msToSamples(unit.endMs)
-		if (rawLo < minAllowed || rawHi > maxAllowed) {
+		if (rawLo < bracket[0] || rawHi > bracket[1]) {
 			return null
 		}
-		const lo = Math.max(bracket[0], rawLo)
-		const hi = Math.min(bracket[1], rawHi)
-		if (hi <= lo || lo < prevEnd) {
+		if (rawHi <= rawLo || rawLo < prevEnd) {
 			return null
 		}
-		if (input.nextNeighborStartSample != null && hi > input.nextNeighborStartSample) {
+		if (input.nextNeighborStartSample != null && rawHi > input.nextNeighborStartSample) {
 			return null
 		}
-		out.push([lo, hi])
-		prevEnd = hi
+		out.push([rawLo, rawHi])
+		prevEnd = rawHi
 	}
 	return out
 }
@@ -639,6 +809,246 @@ function mergeExistingTrackDiar(
 	}
 }
 
+async function awaitWithDeadline<T>(
+	promise: Promise<T>,
+	remainingMs: number,
+	signal?: AbortSignal,
+): Promise<{ timedOut: false; value: T } | { timedOut: true }> {
+	if (remainingMs <= 0 || signal?.aborted) {
+		void promise.catch(() => {})
+		return { timedOut: true }
+	}
+	return new Promise((resolve, reject) => {
+		let settled = false
+		const finishTimeout = () => {
+			if (settled) return
+			settled = true
+			cleanup()
+			void promise.catch(() => {})
+			resolve({ timedOut: true })
+		}
+		const timer = setTimeout(finishTimeout, Math.max(1, Math.ceil(remainingMs)))
+		const onAbort = () => finishTimeout()
+		const cleanup = () => {
+			clearTimeout(timer)
+			signal?.removeEventListener('abort', onAbort)
+		}
+		signal?.addEventListener('abort', onAbort, { once: true })
+		promise.then(
+			(value) => {
+				if (settled) return
+				settled = true
+				cleanup()
+				resolve({ timedOut: false, value })
+			},
+			(err) => {
+				if (settled) return
+				settled = true
+				cleanup()
+				reject(err)
+			},
+		)
+	})
+}
+
+function maxAcousticGapAcrossSeam(
+	voicedSpans: readonly SampleSpan[],
+	leftPieceSpan: SampleSpan,
+	rightPieceSpan: SampleSpan,
+	leftRowSpan: SampleSpan,
+	rightRowSpan: SampleSpan,
+): number {
+	const timingGap = Math.max(0, rightPieceSpan[0] - leftPieceSpan[1])
+	const domainLo = Math.min(leftRowSpan[0], leftPieceSpan[0])
+	const domainHi = Math.max(rightRowSpan[1], rightPieceSpan[1])
+	if (domainHi <= domainLo) return timingGap
+
+	const clipped: SampleSpan[] = []
+	for (const [vLo, vHi] of voicedSpans) {
+		const lo = Math.max(domainLo, vLo)
+		const hi = Math.min(domainHi, vHi)
+		if (hi > lo) clipped.push([lo, hi])
+	}
+	const merged = normalizeSpans(clipped)
+	if (merged.length === 0) return domainHi - domainLo
+
+	const seamLo = Math.min(leftPieceSpan[0], rightPieceSpan[0])
+	const seamHi = Math.max(leftPieceSpan[1], rightPieceSpan[1])
+	let maxGap = timingGap
+
+	const firstVoiced = merged[0]!
+	if (firstVoiced[0] > leftPieceSpan[1]) {
+		maxGap = Math.max(maxGap, firstVoiced[0] - domainLo)
+	}
+	for (let i = 1; i < merged.length; i++) {
+		const gapLo = merged[i - 1]![1]
+		const gapHi = merged[i]![0]
+		if (gapHi > gapLo && gapLo <= seamHi && gapHi >= seamLo) {
+			maxGap = Math.max(maxGap, gapHi - gapLo)
+		}
+	}
+	const lastVoiced = merged[merged.length - 1]!
+	if (lastVoiced[1] < rightPieceSpan[0]) {
+		maxGap = Math.max(maxGap, domainHi - lastVoiced[1])
+	}
+	return maxGap
+}
+
+function hasContinuousVerifiedVoiceAcrossSeam(
+	diar: DiarSnapshot | null,
+	voicedSpans: readonly SampleSpan[],
+	expectedVoice: string,
+	leftRowSpan: SampleSpan,
+	rightRowSpan: SampleSpan,
+): boolean {
+	if (!diar || !expectedVoice) return false
+	const leftWin: SampleSpan = [
+		Math.max(leftRowSpan[0], leftRowSpan[1] - MERGE_SEAM_VERIFY_SIDE_SAMPLES),
+		leftRowSpan[1],
+	]
+	const rightWin: SampleSpan = [
+		rightRowSpan[0],
+		Math.min(rightRowSpan[1], rightRowSpan[0] + MERGE_SEAM_VERIFY_SIDE_SAMPLES),
+	]
+	if (leftWin[1] <= leftWin[0] || rightWin[1] <= rightWin[0]) return false
+
+	const leftSweep = sweepAcousticWindow(leftWin, diar, voicedSpans)
+	const rightSweep = sweepAcousticWindow(rightWin, diar, voicedSpans)
+	const leftStats = pickWinnerAndMargin(leftSweep)
+	const rightStats = pickWinnerAndMargin(rightSweep)
+	const sideValid = (
+		sweep: ReturnType<typeof sweepAcousticWindow>,
+		stats: ReturnType<typeof pickWinnerAndMargin>,
+	) =>
+		sweep.denominatorSamples > 0 &&
+		stats.coverage >= 0.9 &&
+		stats.winner === expectedVoice &&
+		stats.winnerShare >= 0.6 &&
+		stats.margin >= 0.35 &&
+		sweep.simultaneousSamples === 0 &&
+		sweep.distinctCleanVoices.every((v) => v === expectedVoice)
+
+	if (!sideValid(leftSweep, leftStats) || !sideValid(rightSweep, rightStats)) {
+		return false
+	}
+
+	const bridgeWin: SampleSpan = [leftWin[0], rightWin[1]]
+	const bridgeSweep = sweepAcousticWindow(bridgeWin, diar, voicedSpans)
+	const bridgeStats = pickWinnerAndMargin(bridgeSweep)
+	return (
+		bridgeSweep.denominatorSamples > 0 &&
+		bridgeStats.coverage >= 0.9 &&
+		bridgeStats.winner === expectedVoice &&
+		bridgeSweep.simultaneousSamples === 0 &&
+		bridgeSweep.distinctCleanVoices.every((v) => v === expectedVoice)
+	)
+}
+
+function assignSurvivingStartIds(
+	origRows: readonly ComposedTurnDiagnostic[],
+	proposedStarts: readonly CutStart[],
+	allocateTurnId: () => string,
+): CutStart[] {
+	if (proposedStarts.length === origRows.length) {
+		return proposedStarts.map((st, idx) => ({
+			...st,
+			id: origRows[idx]!.turn.id,
+		}))
+	}
+	const origIdByAt = new Map<number, string>()
+	for (const row of origRows) {
+		origIdByAt.set(row.firstPiece, row.turn.id)
+	}
+	const usedIds = new Set<string>()
+	return proposedStarts.map((st) => {
+		const survivingId = origIdByAt.get(st.at)
+		if (survivingId && !usedIds.has(survivingId)) {
+			usedIds.add(survivingId)
+			return { ...st, id: survivingId }
+		}
+		const freshId = allocateTurnId()
+		usedIds.add(freshId)
+		return { ...st, id: freshId }
+	})
+}
+
+function evaluateCutImprovement(
+	origRows: readonly ComposedTurnDiagnostic[],
+	finalStarts: readonly CutStart[],
+	windowBaseEnd: number,
+): boolean {
+	const startRanges = finalStarts.map((st, idx) => ({
+		start: st,
+		lo: st.at,
+		hi: idx + 1 < finalStarts.length ? finalStarts[idx + 1]!.at : windowBaseEnd,
+	}))
+	const coveringFor = (row: ComposedTurnDiagnostic) =>
+		startRanges.filter((r) => r.lo < row.afterPiece && row.firstPiece < r.hi)
+
+	let filledUnknownVoice = false
+	let clearedRowDeficiency = false
+
+	for (const orig of origRows) {
+		const covering = coveringFor(orig)
+		if (covering.length === 0) return false
+
+		if (orig.voice !== null) {
+			// Never erase a verified speaker to null
+			if (covering.some((c) => c.start.voice === null)) return false
+			if (covering.length === 1) {
+				const single = covering[0]!
+				if (single.start.confidence < orig.confidence - 1e-6) return false
+				const exactSameBounds = single.lo === orig.firstPiece && single.hi === orig.afterPiece
+				const sameVoice = single.start.voice === orig.voice
+				if (exactSameBounds && !sameVoice) {
+					const clearedMixed = orig.flags.includes('mixed') && !single.start.flags.includes('mixed')
+					const clearedMargin =
+						(orig.flags.includes('low_margin') && !single.start.flags.includes('low_margin')) ||
+						(orig.flags.includes('uncovered') && !single.start.flags.includes('uncovered'))
+					const strictlyStronger = single.start.confidence > orig.confidence + 0.01
+					if (!strictlyStronger && !clearedMixed && !clearedMargin) {
+						return false
+					}
+					if (clearedMargin || strictlyStronger) clearedRowDeficiency = true
+				}
+			} else if (!orig.flags.includes('mixed')) {
+				if (covering.some((c) => c.start.confidence < orig.confidence - 1e-6)) return false
+			}
+		} else if (covering.some((c) => c.start.voice !== null)) {
+			filledUnknownVoice = true
+		}
+
+		if (
+			(orig.flags.includes('low_margin') || orig.flags.includes('uncovered')) &&
+			covering.every(
+				(c) =>
+					c.start.voice !== null &&
+					!c.start.flags.includes('low_margin') &&
+					!c.start.flags.includes('uncovered') &&
+					c.start.confidence > orig.confidence + 0.01,
+			)
+		) {
+			clearedRowDeficiency = true
+		}
+	}
+
+	const origBoundaries = origRows.map((r) => r.firstPiece).join(',')
+	const nextBoundaries = finalStarts.map((s) => s.at).join(',')
+	const boundariesChanged = nextBoundaries !== origBoundaries
+	const origMinConf = Math.min(...origRows.map((r) => r.confidence))
+	const nextMinConf = Math.min(...finalStarts.map((s) => s.confidence))
+	const origHadMixed = origRows.some((r) => r.flags.includes('mixed'))
+	const nextHasMixed = finalStarts.some((s) => s.flags.includes('mixed'))
+
+	return (
+		boundariesChanged ||
+		filledUnknownVoice ||
+		clearedRowDeficiency ||
+		(origHadMixed && !nextHasMixed) ||
+		nextMinConf > origMinConf + 0.01
+	)
+}
+
 export interface TimelineRepairPlanResult {
 	upserts: TimelineClip[]
 	repairedWindows: number
@@ -649,9 +1059,10 @@ export interface TimelineRepairPlanResult {
 
 /**
  * Deterministic post-recording first-close repair planner (runs outside SQLite write lock).
- * Bounds wall-clock work to <= 10s, verifies PCM digest, requests diarization/default only for
- * deficient voice evidence and alignment/default only for ambiguous/mixed seams, never aliases
- * fresh run ordinals across runs, and preserves all outer anchors and row IDs.
+ * Enforces one absolute wall-clock deadline across interruptible WAV reads, health probes, and
+ * inference; verifies PCM digest; requests diarization/default only for deficient voice evidence
+ * and alignment/default only for ambiguous/mixed seams; preserves surviving IDs, outer anchors,
+ * verified speakers, and real pauses.
  */
 export async function runFirstCloseTimelineRepair(input: {
 	meetingId: string
@@ -664,11 +1075,13 @@ export async function runFirstCloseTimelineRepair(input: {
 		wavBuffer: Buffer
 		prefix: string
 		timeoutMs: number
+		signal?: AbortSignal
 	}) => Promise<KiwyBatchDiarizationClipResult>
 	alignClip?: (req: {
 		wavBuffer: Buffer
 		units: readonly string[]
 		timeoutMs: number
+		signal?: AbortSignal
 	}) => Promise<KiwyAlignmentClipResult>
 	allocateTurnId: () => string
 	budgetMs?: number
@@ -677,7 +1090,7 @@ export async function runFirstCloseTimelineRepair(input: {
 }): Promise<TimelineRepairPlanResult> {
 	const now = input.nowMs ?? (() => performance.now())
 	const startedAt = now()
-	const budgetMs = Math.max(250, input.budgetMs ?? REPAIR_FIRST_CLOSE_BUDGET_MS)
+	const budgetMs = Math.max(50, input.budgetMs ?? REPAIR_FIRST_CLOSE_BUDGET_MS)
 	const deadline = startedAt + budgetMs
 	const runId = input.runId ?? Date.now().toString(36)
 
@@ -697,344 +1110,448 @@ export async function runFirstCloseTimelineRepair(input: {
 		}
 	}
 
-	const lookups = buildTrackLookups(input.blocks, input.clips)
-	const assetByTrack: Partial<Record<AudioTrack, TimelineAsset>> = {}
-	for (const clip of input.clips) {
-		if (clip.kind === 'asset') assetByTrack[clip.track] = clip.value
-	}
-	const verifiedWavByTrack = new Map<AudioTrack, WavVerificationResult>()
-	const getVerifiedWav = (track: AudioTrack): WavVerificationResult => {
-		const cached = verifiedWavByTrack.get(track)
-		if (cached) return cached
-		const res = verifyTrackWavIdentity(input.audioPathForTrack(track), assetByTrack[track])
-		verifiedWavByTrack.set(track, res)
-		return res
-	}
+	const budgetController = new AbortController()
+	const budgetTimer = setTimeout(
+		() => budgetController.abort(),
+		Math.max(1, Math.ceil(deadline - now())),
+	)
 
-	// Skip window if already aligned on the exact same base (keeps reruns 100% idempotent)
-	const existingAlignBases = new Set<string>()
-	const existingReviewDiarSpansByTrack: Record<AudioTrack, SampleSpan[]> = { mic: [], remote: [] }
-	for (const clip of input.clips) {
-		if (clip.kind === 'timing.align') {
-			existingAlignBases.add(`${clip.track}:${clip.value.base[0]}:${clip.value.base[1]}`)
-		} else if (clip.kind === 'acoustic.diar' && clip.key.startsWith('rev-')) {
-			existingReviewDiarSpansByTrack[clip.track].push(...clip.value.covered)
+	try {
+		const lookups = buildTrackLookups(input.blocks, input.clips)
+		const assetByTrack: Partial<Record<AudioTrack, TimelineAsset>> = {}
+		for (const clip of input.clips) {
+			if (clip.kind === 'asset') assetByTrack[clip.track] = clip.value
 		}
-	}
-	existingReviewDiarSpansByTrack.mic = normalizeSpans(existingReviewDiarSpansByTrack.mic)
-	existingReviewDiarSpansByTrack.remote = normalizeSpans(existingReviewDiarSpansByTrack.remote)
-
-	const maxVoiceSeqByPrefix = collectMaxVoiceSeqByPrefix(input.clips)
-	const allDiags = composeTimelineWithDiagnostics(input.blocks, input.clips)
-	const upserts: TimelineClip[] = []
-	let repairedWindows = 0
-	let skippedWindows = 0
-
-	for (let wIdx = 0; wIdx < selection.windows.length; wIdx++) {
-		const win = selection.windows[wIdx]!
-		const remainingMs = deadline - now()
-		if (remainingMs < 200) {
-			skippedWindows += selection.windows.length - wIdx
-			break
+		const verifiedWavByTrack = new Map<AudioTrack, WavVerificationResult>()
+		const getVerifiedWav = async (track: AudioTrack): Promise<WavVerificationResult> => {
+			const cached = verifiedWavByTrack.get(track)
+			if (cached) return cached
+			const res = await verifyTrackWavIdentityAsync(
+				input.audioPathForTrack(track),
+				assetByTrack[track],
+				{ deadlineMs: deadline, nowMs: now },
+			)
+			if (res.ok || res.reason !== 'budget_exceeded') {
+				verifiedWavByTrack.set(track, res)
+			}
+			return res
 		}
 
-		const wavCheck = getVerifiedWav(win.track)
-		if (!wavCheck.ok) {
-			skippedWindows += 1
-			continue
+		// Skip window if already aligned on the exact same base (keeps reruns 100% idempotent)
+		const existingAlignBases = new Set<string>()
+		const existingReviewDiarSpansByTrack: Record<AudioTrack, SampleSpan[]> = { mic: [], remote: [] }
+		for (const clip of input.clips) {
+			if (clip.kind === 'timing.align') {
+				existingAlignBases.add(`${clip.track}:${clip.value.base[0]}:${clip.value.base[1]}`)
+			} else if (clip.kind === 'acoustic.diar' && clip.key.startsWith('rev-')) {
+				existingReviewDiarSpansByTrack[clip.track].push(...clip.value.covered)
+			}
 		}
+		existingReviewDiarSpansByTrack.mic = normalizeSpans(existingReviewDiarSpansByTrack.mic)
+		existingReviewDiarSpansByTrack.remote = normalizeSpans(existingReviewDiarSpansByTrack.remote)
 
-		const lk = lookups[win.track]
-		const pieces: string[] = []
-		const origTimes: SampleSpan[] = []
-		let missingPiece = false
-		for (let p = win.base[0]; p < win.base[1]; p++) {
-			const piece = lk.pieceByIdx.get(p)
-			const span = lk.timingByPiece.get(p)
-			if (piece === undefined || !span) {
-				missingPiece = true
+		const maxVoiceSeqByPrefix = collectMaxVoiceSeqByPrefix(input.clips)
+		const allDiags = composeTimelineWithDiagnostics(input.blocks, input.clips)
+		const upserts: TimelineClip[] = []
+		let repairedWindows = 0
+		let skippedWindows = 0
+
+		for (let wIdx = 0; wIdx < selection.windows.length; wIdx++) {
+			const win = selection.windows[wIdx]!
+			const remainingMs = deadline - now()
+			if (remainingMs < 50 || budgetController.signal.aborted) {
+				skippedWindows += selection.windows.length - wIdx
 				break
 			}
-			pieces.push(piece)
-			origTimes.push(span)
-		}
-		if (missingPiece || pieces.length === 0) {
-			skippedWindows += 1
-			continue
-		}
 
-		let slice: { wavBuffer: Buffer; clipLo: number; clipHi: number; pcm16: Int16Array }
-		try {
-			slice = extractWavSampleSlice(
-				input.audioPathForTrack(win.track),
-				win.clipSamples[0],
-				win.clipSamples[1],
-				REPAIR_MAX_WINDOW_SEC,
+			const wavCheck = await getVerifiedWav(win.track)
+			if (!wavCheck.ok) {
+				if (wavCheck.reason === 'budget_exceeded' || now() >= deadline) {
+					skippedWindows += selection.windows.length - wIdx
+					break
+				}
+				skippedWindows += 1
+				continue
+			}
+
+			const lk = lookups[win.track]
+			const pieces: string[] = []
+			const origTimes: SampleSpan[] = []
+			let missingPiece = false
+			for (let p = win.base[0]; p < win.base[1]; p++) {
+				const piece = lk.pieceByIdx.get(p)
+				const span = lk.timingByPiece.get(p)
+				if (piece === undefined || !span) {
+					missingPiece = true
+					break
+				}
+				pieces.push(piece)
+				origTimes.push(span)
+			}
+			if (missingPiece || pieces.length === 0) {
+				skippedWindows += 1
+				continue
+			}
+
+			if (now() >= deadline || budgetController.signal.aborted) {
+				skippedWindows += selection.windows.length - wIdx
+				break
+			}
+
+			let slice: { wavBuffer: Buffer; clipLo: number; clipHi: number; pcm16: Int16Array }
+			try {
+				slice = extractWavSampleSlice(
+					input.audioPathForTrack(win.track),
+					win.clipSamples[0],
+					win.clipSamples[1],
+					REPAIR_MAX_WINDOW_SEC,
+				)
+			} catch {
+				skippedWindows += 1
+				continue
+			}
+
+			const voicedSpans = computeVoicedSpansFromPcm(slice.pcm16, slice.clipLo)
+			let effectiveDiar = mergeExistingTrackDiar(input.clips, win.track, win.clipSamples)
+			let diarClipToStage: TimelineClip | null = null
+			let alignClipToStage: TimelineClip | null = null
+			let alignedTimes: SampleSpan[] | null = null
+			let budgetExpired = false
+
+			// 1. Request diarization/default ONLY for deficient voice evidence not yet re-diarized
+			const alreadyReviewedDiar = spansOverlap(
+				existingReviewDiarSpansByTrack[win.track],
+				win.samples[0],
+				win.samples[1],
 			)
-		} catch {
-			skippedWindows += 1
-			continue
-		}
-
-		const voicedSpans = computeVoicedSpansFromPcm(slice.pcm16, slice.clipLo)
-		let effectiveDiar = mergeExistingTrackDiar(input.clips, win.track, win.clipSamples)
-		let diarClipToStage: TimelineClip | null = null
-		let alignClipToStage: TimelineClip | null = null
-		let alignedTimes: SampleSpan[] | null = null
-
-		// 1. Request diarization/default ONLY for deficient voice evidence not yet re-diarized
-		const alreadyReviewedDiar = spansOverlap(
-			existingReviewDiarSpansByTrack[win.track],
-			win.samples[0],
-			win.samples[1],
-		)
-		if (win.needsDiar && !alreadyReviewedDiar && input.diarizeClip) {
-			const callBudget = Math.floor(deadline - now())
-			if (callBudget >= 200) {
-				try {
-					const prefix = win.track === 'mic' ? '参会者' : '远端'
-					const diarRes = await input.diarizeClip({
-						wavBuffer: slice.wavBuffer,
-						prefix,
-						timeoutMs: Math.min(callBudget, 4_000),
-					})
-					// Namespace every run and allocate fresh non-colliding voice IDs (never alias ordinals across runs!)
-					const freshVoiceMap = new Map<string, string>()
-					const mapFreshVoice = (rawVoice: string | null): string | null => {
-						const clean = rawVoice?.trim()
-						if (!clean) return null
-						const existing = freshVoiceMap.get(clean)
-						if (existing) return existing
-						const m = clean.match(/^(.*)-(\d+)$/)
-						const pfx = m ? m[1]! : clean
-						const nextSeq = (maxVoiceSeqByPrefix.get(pfx) ?? 0) + 1
-						maxVoiceSeqByPrefix.set(pfx, nextSeq)
-						const allocated = `${pfx}-${nextSeq}`
-						freshVoiceMap.set(clean, allocated)
-						return allocated
-					}
-					const runNs = `review:${runId}:w${wIdx}`
-					const activity: DiarActivity[] = []
-					for (const [aLo, aHi, run] of diarRes.activity) {
-						const absLo = slice.clipLo + aLo
-						const absHi = Math.min(slice.clipHi, slice.clipLo + aHi)
-						if (absHi > absLo) {
-							activity.push([absLo, absHi, `${runNs}:${run}`])
-						}
-					}
-					const assignments: DiarAssignment[] = diarRes.assignments.map(([run, voice]) => [
-						`${runNs}:${run}`,
-						mapFreshVoice(voice),
-					])
-					const freshSnapshot: DiarSnapshot = {
-						covered: [[slice.clipLo, slice.clipHi]],
-						activity,
-						assignments,
-					}
-					effectiveDiar = freshSnapshot
-					diarClipToStage = {
-						track: win.track,
-						kind: 'acoustic.diar',
-						key: `rev-${runId}-w${wIdx}`,
-						basis: computeClipBasis({
-							pcmSha256: wavCheck.pcmSha256,
-							clip: [slice.clipLo, slice.clipHi],
-							model: diarRes.model,
-						}),
-						value: freshSnapshot,
-					}
-				} catch {
-					// Non-fatal: continue with existing evidence if Kiwy diarization is busy/unavailable
-				}
-			}
-		}
-
-		// 2. Request alignment/default ONLY for ambiguous or mixed seams not yet aligned (<= 300s Kiwy cap)
-		const clipSec = (slice.clipHi - slice.clipLo) / TIMELINE_SAMPLE_RATE
-		const alreadyAligned = existingAlignBases.has(`${win.track}:${win.base[0]}:${win.base[1]}`)
-		const alignableUnits = pieces.map((p) => p.trim())
-		const unitsSafeForAligner = alignableUnits.every(
-			(u) => u.length > 0 && !u.includes('<timestamp>') && !u.includes('<|audio_'),
-		)
-		if (
-			win.needsAlign &&
-			!alreadyAligned &&
-			unitsSafeForAligner &&
-			input.alignClip &&
-			clipSec <= REPAIR_MAX_ALIGN_SEC
-		) {
-			const callBudget = Math.floor(deadline - now())
-			if (callBudget >= 200) {
-				try {
-					const alignRes = await input.alignClip({
-						wavBuffer: slice.wavBuffer,
-						units: alignableUnits,
-						timeoutMs: Math.min(callBudget, 4_000),
-					})
-					const prevRow = allDiags.find(
-						(d) => d.track === win.track && d.afterPiece === win.base[0],
-					)
-					const nextRow = allDiags.find(
-						(d) => d.track === win.track && d.firstPiece === win.base[1],
-					)
-					const validated = validateAlignmentClip({
-						alignment: alignRes,
-						pieces,
-						clipLo: slice.clipLo,
-						bracket: win.pcmBracket,
-						prevNeighborEndSample: prevRow ? prevRow.samples[1] : null,
-						nextNeighborStartSample: nextRow ? nextRow.samples[0] : null,
-					})
-					if (validated) {
-						alignedTimes = validated
-						alignClipToStage = {
-							track: win.track,
-							kind: 'timing.align',
-							key: `al-${win.base[0]}-${win.base[1]}`,
-							basis: computeClipBasis({
-								pcmSha256: wavCheck.pcmSha256,
-								base: win.base,
-								model: alignRes.model,
+			if (win.needsDiar && !alreadyReviewedDiar && input.diarizeClip) {
+				const callBudget = Math.floor(deadline - now())
+				if (callBudget < 50 || budgetController.signal.aborted) {
+					budgetExpired = true
+				} else {
+					try {
+						const prefix = win.track === 'mic' ? '参会者' : '远端'
+						const awaited = await awaitWithDeadline(
+							input.diarizeClip({
+								wavBuffer: slice.wavBuffer,
+								prefix,
+								timeoutMs: Math.min(callBudget, 4_000),
+								signal: budgetController.signal,
 							}),
-							value: {
-								base: win.base,
-								times: validated,
-							},
+							callBudget,
+							budgetController.signal,
+						)
+						if (awaited.timedOut || now() >= deadline || budgetController.signal.aborted) {
+							budgetExpired = true
+						} else {
+							const diarRes = awaited.value
+							// Reject deficient empty/unassigned responses before mutating evidence or ordinals
+							const runNs = `review:${runId}:w${wIdx}`
+							const rawActivity: DiarActivity[] = []
+							for (const [aLo, aHi, run] of diarRes.activity) {
+								const absLo = slice.clipLo + aLo
+								const absHi = Math.min(slice.clipHi, slice.clipLo + aHi)
+								if (absHi > absLo) {
+									rawActivity.push([absLo, absHi, `${runNs}:${run}`])
+								}
+							}
+							const verifiedRuns = new Set(
+								diarRes.assignments
+									.filter(([, voice]) => Boolean(voice?.trim()))
+									.map(([run]) => `${runNs}:${run}`),
+							)
+							const hasVerifiedActivity = rawActivity.some(([, , run]) => verifiedRuns.has(run))
+							if (hasVerifiedActivity) {
+								const freshVoiceMap = new Map<string, string>()
+								const mapFreshVoice = (rawVoice: string | null): string | null => {
+									const clean = rawVoice?.trim()
+									if (!clean) return null
+									const existing = freshVoiceMap.get(clean)
+									if (existing) return existing
+									const m = clean.match(/^(.*)-(\d+)$/)
+									const pfx = m ? m[1]! : clean
+									const nextSeq = (maxVoiceSeqByPrefix.get(pfx) ?? 0) + 1
+									maxVoiceSeqByPrefix.set(pfx, nextSeq)
+									const allocated = `${pfx}-${nextSeq}`
+									freshVoiceMap.set(clean, allocated)
+									return allocated
+								}
+								const assignments: DiarAssignment[] = diarRes.assignments.map(([run, voice]) => [
+									`${runNs}:${run}`,
+									mapFreshVoice(voice),
+								])
+								const freshSnapshot: DiarSnapshot = {
+									covered: [[slice.clipLo, slice.clipHi]],
+									activity: rawActivity,
+									assignments,
+								}
+								effectiveDiar = freshSnapshot
+								diarClipToStage = {
+									track: win.track,
+									kind: 'acoustic.diar',
+									key: `rev-${runId}-w${wIdx}`,
+									basis: computeClipBasis({
+										pcmSha256: wavCheck.pcmSha256,
+										clip: [slice.clipLo, slice.clipHi],
+										model: diarRes.model,
+									}),
+									value: freshSnapshot,
+								}
+							}
+						}
+					} catch {
+						if (now() >= deadline || budgetController.signal.aborted) {
+							budgetExpired = true
 						}
 					}
-				} catch {
-					// Non-fatal: keep estimated timing intact
 				}
 			}
-		}
 
-		// Skip window if neither fresh diarization nor fresh validated alignment arrived
-		if (!diarClipToStage && !alignClipToStage) {
-			skippedWindows += 1
-			continue
-		}
-
-		// 3. Recompute deterministic local partition over [win.base[0], win.base[1])
-		const effectiveTimes = alignedTimes ?? origTimes
-		const syntheticBlock: MediaBlock = {
-			track: win.track,
-			seq: win.firstBlockSeq,
-			region: win.region,
-			first: win.base[0],
-			pcm: [effectiveTimes[0]![0], effectiveTimes[effectiveTimes.length - 1]![1]],
-			pieces,
-			est: effectiveTimes,
-		}
-		const proposed = proposeBlockCuts({
-			block: syntheticBlock,
-			diar: effectiveDiar,
-			voicedSpans,
-			aligned: Boolean(alignedTimes),
-			isDedicatedSingleSourceMic: false,
-			allocateId: input.allocateTurnId,
-		})
-
-		// Enforce deterministic split / merge / move safety and preserve stable row IDs
-		const origRows = win.rows
-		let finalStarts: CutStart[] | null = null
-
-		if (proposed.starts.length === origRows.length) {
-			// Same count: either voice improvement or seam move — preserve exact existing row IDs
-			finalStarts = proposed.starts.map((st, idx) => ({
-				...st,
-				id: origRows[idx]!.turn.id,
-			}))
-		} else if (proposed.starts.length > origRows.length) {
-			// Split: require every adjacent pair to be distinct verified voices (never split on unknown!)
-			let validSplit = true
-			for (let k = 1; k < proposed.starts.length; k++) {
-				const prev = proposed.starts[k - 1]!
-				const cur = proposed.starts[k]!
-				if (!prev.voice || !cur.voice || prev.voice === cur.voice) {
-					validSplit = false
-					break
-				}
+			if (budgetExpired || now() >= deadline || budgetController.signal.aborted) {
+				skippedWindows += selection.windows.length - wIdx
+				break
 			}
-			if (validSplit) {
-				finalStarts = proposed.starts.map((st, idx) => ({
-					...st,
-					id: idx === 0 ? origRows[0]!.turn.id : input.allocateTurnId(),
-				}))
-			}
-		} else if (proposed.starts.length < origRows.length && proposed.starts.length === 1) {
-			// Merge: require verified continuous same-voice evidence AND no meaningful pause >= 240ms
-			const mergedStart = proposed.starts[0]!
-			let hasPause = false
-			for (let k = 1; k < origRows.length; k++) {
-				const gap = origRows[k]!.samples[0] - origRows[k - 1]!.samples[1]
-				if (gap >= REPAIR_PAUSE_MERGE_BLOCK_SAMPLES) {
-					hasPause = true
-					break
-				}
-			}
+
+			// 2. Request alignment/default ONLY for ambiguous or mixed seams not yet aligned (<= 300s Kiwy cap)
+			const clipSec = (slice.clipHi - slice.clipLo) / TIMELINE_SAMPLE_RATE
+			const alreadyAligned = existingAlignBases.has(`${win.track}:${win.base[0]}:${win.base[1]}`)
+			const alignableUnits = pieces.map((p) => p.trim())
+			const unitsSafeForAligner = alignableUnits.every(
+				(u) => u.length > 0 && !u.includes('<timestamp>') && !u.includes('<|audio_'),
+			)
 			if (
-				mergedStart.voice !== null &&
-				!hasPause &&
-				mergedStart.confidence >= REPAIR_CONFIDENCE_THRESHOLD
+				win.needsAlign &&
+				!alreadyAligned &&
+				unitsSafeForAligner &&
+				input.alignClip &&
+				clipSec <= REPAIR_MAX_ALIGN_SEC
 			) {
-				finalStarts = [{ ...mergedStart, id: origRows[0]!.turn.id }]
+				const callBudget = Math.floor(deadline - now())
+				if (callBudget < 50 || budgetController.signal.aborted) {
+					budgetExpired = true
+				} else {
+					try {
+						const awaited = await awaitWithDeadline(
+							input.alignClip({
+								wavBuffer: slice.wavBuffer,
+								units: alignableUnits,
+								timeoutMs: Math.min(callBudget, 4_000),
+								signal: budgetController.signal,
+							}),
+							callBudget,
+							budgetController.signal,
+						)
+						if (awaited.timedOut || now() >= deadline || budgetController.signal.aborted) {
+							budgetExpired = true
+						} else {
+							const alignRes = awaited.value
+							const prevRow = allDiags.find(
+								(d) => d.track === win.track && d.afterPiece === win.base[0],
+							)
+							const nextRow = allDiags.find(
+								(d) => d.track === win.track && d.firstPiece === win.base[1],
+							)
+							const validated = validateAlignmentClip({
+								alignment: alignRes,
+								pieces,
+								clipLo: slice.clipLo,
+								bracket: win.pcmBracket,
+								prevNeighborEndSample: prevRow ? prevRow.samples[1] : null,
+								nextNeighborStartSample: nextRow ? nextRow.samples[0] : null,
+							})
+							if (validated) {
+								alignedTimes = validated
+								alignClipToStage = {
+									track: win.track,
+									kind: 'timing.align',
+									key: `al-${win.base[0]}-${win.base[1]}`,
+									basis: computeClipBasis({
+										pcmSha256: wavCheck.pcmSha256,
+										base: win.base,
+										model: alignRes.model,
+									}),
+									value: {
+										base: win.base,
+										times: validated,
+									},
+								}
+							}
+						}
+					} catch {
+						if (now() >= deadline || budgetController.signal.aborted) {
+							budgetExpired = true
+						}
+					}
+				}
 			}
-		}
 
-		// Verify actual material improvement before staging cut.ai (keeps reruns idempotent)
-		const origSignature = origRows.map((r) => `${r.firstPiece}:${r.voice ?? ''}`).join('|')
-		const nextSignature = finalStarts
-			? finalStarts.map((s) => `${s.at}:${s.voice ?? ''}`).join('|')
-			: origSignature
-		const origMinConf = win.minConfidence
-		const nextMinConf = finalStarts
-			? Math.min(...finalStarts.map((s) => s.confidence))
-			: origMinConf
-		const origHadMixed = origRows.some((r) => r.flags.includes('mixed'))
-		const nextHasMixed = finalStarts
-			? finalStarts.some((s) => s.flags.includes('mixed'))
-			: origHadMixed
-		const improved =
-			finalStarts !== null &&
-			(nextSignature !== origSignature ||
-				nextMinConf > origMinConf + 0.01 ||
-				(origHadMixed && !nextHasMixed))
-
-		if (!improved && !alignClipToStage) {
-			skippedWindows += 1
-			continue
-		}
-
-		if (diarClipToStage) upserts.push(diarClipToStage)
-		if (alignClipToStage) upserts.push(alignClipToStage)
-		if (improved && finalStarts) {
-			const aiPlan: CutPlan = {
-				base: win.base,
-				starts: finalStarts,
+			// Discard late results if deadline expired during or right after inference
+			if (budgetExpired || now() >= deadline || budgetController.signal.aborted) {
+				skippedWindows += selection.windows.length - wIdx
+				break
 			}
-			upserts.push({
+
+			// Skip window if neither fresh verified diarization nor fresh validated alignment arrived
+			if (!diarClipToStage && !alignClipToStage) {
+				skippedWindows += 1
+				continue
+			}
+
+			// 3. Recompute deterministic local partition over [win.base[0], win.base[1])
+			const effectiveTimes = alignedTimes ?? origTimes
+			const syntheticBlock: MediaBlock = {
 				track: win.track,
-				kind: 'cut.ai',
-				key: `ai-${win.base[0]}-${win.base[1]}`,
-				basis: computeClipBasis({
-					pcmSha256: wavCheck.pcmSha256,
-					track: win.track,
-					base: win.base,
-					diarBasis: diarClipToStage?.basis ?? null,
-					alignBasis: alignClipToStage?.basis ?? null,
-				}),
-				value: aiPlan,
+				seq: win.firstBlockSeq,
+				region: win.region,
+				first: win.base[0],
+				pcm: [effectiveTimes[0]![0], effectiveTimes[effectiveTimes.length - 1]![1]],
+				pieces,
+				est: effectiveTimes,
+			}
+			const proposed = proposeBlockCuts({
+				block: syntheticBlock,
+				diar: effectiveDiar,
+				voicedSpans,
+				aligned: Boolean(alignedTimes),
+				isDedicatedSingleSourceMic: false,
+				allocateId: () => '',
 			})
-		}
-		repairedWindows += 1
-	}
 
-	return {
-		upserts,
-		repairedWindows,
-		skippedWindows,
-		unresolvedCount: selection.skippedByBudget + skippedWindows,
-		elapsedMs: Math.max(0, Math.round(now() - startedAt)),
+			// Enforce deterministic split / merge / move safety and preserve surviving row IDs
+			const origRows = win.rows
+			let finalStarts: CutStart[] | null = null
+
+			if (proposed.starts.length === origRows.length) {
+				finalStarts = assignSurvivingStartIds(origRows, proposed.starts, input.allocateTurnId)
+			} else if (proposed.starts.length > origRows.length) {
+				// Split: require every adjacent pair to be distinct verified voices (never split on unknown!)
+				let validSplit = true
+				for (let k = 1; k < proposed.starts.length; k++) {
+					const prev = proposed.starts[k - 1]!
+					const cur = proposed.starts[k]!
+					if (!prev.voice || !cur.voice || prev.voice === cur.voice) {
+						validSplit = false
+						break
+					}
+				}
+				if (validSplit) {
+					finalStarts = assignSurvivingStartIds(origRows, proposed.starts, input.allocateTurnId)
+				}
+			} else if (proposed.starts.length < origRows.length && proposed.starts.length >= 1) {
+				// Merge: verify effective timings, voiced spans (< 240ms pause) AND continuous verified same-voice at EVERY removed seam
+				const proposedStartSet = new Set(proposed.starts.map((s) => s.at))
+				let validMerge = true
+				for (let k = 1; k < origRows.length; k++) {
+					const cutPiece = origRows[k]!.firstPiece
+					if (proposedStartSet.has(cutPiece)) continue
+					let ownerStart: CutStart | null = null
+					for (let sIdx = 0; sIdx < proposed.starts.length; sIdx++) {
+						const st = proposed.starts[sIdx]!
+						const stEnd =
+							sIdx + 1 < proposed.starts.length ? proposed.starts[sIdx + 1]!.at : win.base[1]
+						if (st.at <= cutPiece - 1 && cutPiece < stEnd) {
+							ownerStart = st
+							break
+						}
+					}
+					if (
+						!ownerStart ||
+						ownerStart.voice === null ||
+						ownerStart.confidence < REPAIR_CONFIDENCE_THRESHOLD
+					) {
+						validMerge = false
+						break
+					}
+					const leftRowFirstIdx = origRows[k - 1]!.firstPiece - win.base[0]
+					const leftPieceIdx = origRows[k - 1]!.afterPiece - 1 - win.base[0]
+					const rightPieceIdx = origRows[k]!.firstPiece - win.base[0]
+					const rightRowLastIdx = origRows[k]!.afterPiece - 1 - win.base[0]
+					const leftPieceSpan = effectiveTimes[leftPieceIdx]
+					const rightPieceSpan = effectiveTimes[rightPieceIdx]
+					const leftRowFirst = effectiveTimes[leftRowFirstIdx]
+					const rightRowLast = effectiveTimes[rightRowLastIdx]
+					if (!leftPieceSpan || !rightPieceSpan || !leftRowFirst || !rightRowLast) {
+						validMerge = false
+						break
+					}
+					const leftRowSpan: SampleSpan = [leftRowFirst[0], leftPieceSpan[1]]
+					const rightRowSpan: SampleSpan = [rightPieceSpan[0], rightRowLast[1]]
+					const seamGap = maxAcousticGapAcrossSeam(
+						voicedSpans,
+						leftPieceSpan,
+						rightPieceSpan,
+						leftRowSpan,
+						rightRowSpan,
+					)
+					if (seamGap >= REPAIR_PAUSE_MERGE_BLOCK_SAMPLES) {
+						validMerge = false
+						break
+					}
+					if (
+						!hasContinuousVerifiedVoiceAcrossSeam(
+							effectiveDiar,
+							voicedSpans,
+							ownerStart.voice,
+							leftRowSpan,
+							rightRowSpan,
+						)
+					) {
+						validMerge = false
+						break
+					}
+				}
+				if (validMerge) {
+					finalStarts = assignSurvivingStartIds(origRows, proposed.starts, input.allocateTurnId)
+				}
+			}
+
+			const improved =
+				finalStarts !== null && evaluateCutImprovement(origRows, finalStarts, win.base[1])
+
+			if (now() >= deadline || budgetController.signal.aborted) {
+				skippedWindows += selection.windows.length - wIdx
+				break
+			}
+
+			if (!improved && !alignClipToStage) {
+				skippedWindows += 1
+				continue
+			}
+
+			if (improved && diarClipToStage) upserts.push(diarClipToStage)
+			if (alignClipToStage) upserts.push(alignClipToStage)
+			if (improved && finalStarts) {
+				const aiPlan: CutPlan = {
+					base: win.base,
+					starts: finalStarts,
+				}
+				upserts.push({
+					track: win.track,
+					kind: 'cut.ai',
+					key: `ai-${win.base[0]}-${win.base[1]}`,
+					basis: computeClipBasis({
+						pcmSha256: wavCheck.pcmSha256,
+						track: win.track,
+						base: win.base,
+						diarBasis: diarClipToStage?.basis ?? null,
+						alignBasis: alignClipToStage?.basis ?? null,
+					}),
+					value: aiPlan,
+				})
+			}
+			repairedWindows += 1
+		}
+
+		return {
+			upserts,
+			repairedWindows,
+			skippedWindows,
+			unresolvedCount: selection.skippedByBudget + skippedWindows,
+			elapsedMs: Math.max(0, Math.round(now() - startedAt)),
+		}
+	} finally {
+		clearTimeout(budgetTimer)
+		budgetController.abort()
 	}
 }
 
@@ -1235,7 +1752,8 @@ export function executeChooseTranscriptEdit(input: {
 	meetingId: string
 	currentRevision: number
 	fencedTurnIds: ReadonlySet<string>
-	alreadyChosenBases?: readonly SampleSpan[]
+	alreadyChosenBases?: ReadonlyArray<{ track: AudioTrack; base: SampleSpan }>
+	existingAiClips?: readonly TimelineClip[]
 }): ChooseTranscriptEditResult {
 	if (!input.rawArgs || typeof input.rawArgs !== 'object' || Array.isArray(input.rawArgs)) {
 		return { ok: false, error: 'INVALID_ARGS' }
@@ -1261,11 +1779,22 @@ export function executeChooseTranscriptEdit(input: {
 	) {
 		return { ok: false, error: 'FENCED_TURN_PROTECTED' }
 	}
-	if (
-		input.alreadyChosenBases &&
-		spansOverlap(input.alreadyChosenBases, candidate.base[0], candidate.base[1])
-	) {
+	const sameTrackChosen = input.alreadyChosenBases
+		?.filter((item) => item.track === candidate.track)
+		.map((item) => item.base)
+	if (sameTrackChosen && spansOverlap(sameTrackChosen, candidate.base[0], candidate.base[1])) {
 		return { ok: false, error: 'OVERLAPPING_CHOICE' }
+	}
+	if (input.existingAiClips) {
+		const sameTrackAi: SampleSpan[] = []
+		for (const c of input.existingAiClips) {
+			if (c.track === candidate.track && c.kind === 'cut.ai') {
+				sameTrackAi.push(c.value.base)
+			}
+		}
+		if (spansOverlap(sameTrackAi, candidate.base[0], candidate.base[1])) {
+			return { ok: false, error: 'OVERLAPPING_CHOICE' }
+		}
 	}
 
 	const clip: TimelineClip = {
@@ -1284,7 +1813,7 @@ export function executeChooseTranscriptEdit(input: {
 }
 
 export type LocalizedAsrTakeResult =
-	| { ok: true; clip: TimelineClip; previewText: string }
+	| { ok: true; clip: TimelineClip; originalText: string; previewText: string }
 	| {
 			ok: false
 			error:
@@ -1292,6 +1821,8 @@ export type LocalizedAsrTakeResult =
 				| 'FENCED_TURN_PROTECTED'
 				| 'PROTECTED_ROW'
 				| 'UNVERIFIED_AUDIO'
+				| 'ROW_TOO_LONG'
+				| 'AUDIO_BOUNDS_MISMATCH'
 				| 'EMPTY_TRANSCRIPT'
 				| 'DRIFT_REJECTED'
 	  }
@@ -1299,6 +1830,8 @@ export type LocalizedAsrTakeResult =
 /**
  * On-demand localized re-ASR (`stt/default`) producing a single atomic, previewable `take.asr`
  * substitution anchored to `[first, after)` and `[lo, hi)` while preserving Take 0 RAW underneath.
+ * Requires exact slice bounds matching the row audio before invoking inference and bounds length
+ * drift across both short and long rows.
  */
 export async function buildLocalizedAsrTake(input: {
 	turnId: string
@@ -1330,12 +1863,29 @@ export async function buildLocalizedAsrTake(input: {
 	const wavCheck = verifyTrackWavIdentity(input.wavPath, asset)
 	if (!wavCheck.ok) return { ok: false, error: 'UNVERIFIED_AUDIO' }
 
-	const slice = extractWavSampleSlice(
-		input.wavPath,
-		row.samples[0],
-		row.samples[1],
-		REPAIR_MAX_WINDOW_SEC,
-	)
+	const rowSamples = row.samples[1] - row.samples[0]
+	if (rowSamples > REPAIR_MAX_WINDOW_SAMPLES) {
+		return { ok: false, error: 'ROW_TOO_LONG' }
+	}
+	if (rowSamples <= 0 || row.samples[0] < 0 || row.samples[1] > wavCheck.totalSamples) {
+		return { ok: false, error: 'AUDIO_BOUNDS_MISMATCH' }
+	}
+
+	let slice: { wavBuffer: Buffer; clipLo: number; clipHi: number; pcm16: Int16Array }
+	try {
+		slice = extractWavSampleSlice(
+			input.wavPath,
+			row.samples[0],
+			row.samples[1],
+			REPAIR_MAX_WINDOW_SEC,
+		)
+	} catch {
+		return { ok: false, error: 'UNVERIFIED_AUDIO' }
+	}
+	if (slice.clipLo !== row.samples[0] || slice.clipHi !== row.samples[1]) {
+		return { ok: false, error: 'AUDIO_BOUNDS_MISMATCH' }
+	}
+
 	const rawResult = await input.transcribeClip({
 		wavBuffer: slice.wavBuffer,
 		clipLo: slice.clipLo,
@@ -1344,10 +1894,17 @@ export async function buildLocalizedAsrTake(input: {
 	const cleanText = rawResult.text.trim()
 	if (!cleanText) return { ok: false, error: 'EMPTY_TRANSCRIPT' }
 
-	// Reject severe length/context-leakage drift against Take 0
+	// Reject severe truncation or context-leakage drift for BOTH short and long rows
 	const origLen = row.turn.text.replace(/\s+/g, '').length
 	const nextLen = cleanText.replace(/\s+/g, '').length
-	if (origLen >= 6 && (nextLen > origLen * 3 || nextLen < Math.ceil(origLen * 0.15))) {
+	if (origLen === 0 || nextLen === 0) return { ok: false, error: 'EMPTY_TRANSCRIPT' }
+	if (origLen < 6) {
+		const maxShortLen = Math.max(origLen * 3, origLen + 4)
+		const minShortLen = Math.max(1, Math.ceil(origLen * 0.4))
+		if (nextLen > maxShortLen || nextLen < minShortLen) {
+			return { ok: false, error: 'DRIFT_REJECTED' }
+		}
+	} else if (nextLen > Math.ceil(origLen * 2.5) || nextLen < Math.ceil(origLen * 0.4)) {
 		return { ok: false, error: 'DRIFT_REJECTED' }
 	}
 
@@ -1374,5 +1931,5 @@ export async function buildLocalizedAsrTake(input: {
 		}),
 		value,
 	}
-	return { ok: true, clip, previewText: cleanText }
+	return { ok: true, clip, originalText: row.turn.text, previewText: cleanText }
 }

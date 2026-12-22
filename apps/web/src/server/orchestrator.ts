@@ -1,4 +1,7 @@
-import { existsSync, statSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { existsSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import WebSocket from 'ws'
 import { OpenPlatformConflictError, OpenPlatformNotFoundError } from '../shared/contextSections.ts'
 import {
@@ -103,9 +106,18 @@ import {
 	msToSamples,
 	proposeBlockCuts,
 	type SampleSpan,
+	type TimelineClip,
 	tokenizeLosslessPieces,
 } from './timeline.ts'
-import { REPAIR_FIRST_CLOSE_BUDGET_MS, runFirstCloseTimelineRepair } from './timelineRepair.ts'
+import {
+	buildLocalizedAsrTake,
+	buildRepairCandidateMenu,
+	CHOOSE_TRANSCRIPT_EDIT_TOOL_SCHEMA,
+	executeChooseTranscriptEdit,
+	type LocalizedAsrTakeResult,
+	REPAIR_FIRST_CLOSE_BUDGET_MS,
+	runFirstCloseTimelineRepair,
+} from './timelineRepair.ts'
 import {
 	type AdmittedMediaBatch,
 	TrackCaptureController,
@@ -1506,12 +1518,21 @@ export interface OrchestratorOptions {
 		wavBuffer: Buffer
 		prefix: string
 		timeoutMs: number
+		signal?: AbortSignal
 	}) => Promise<KiwyBatchDiarizationClipResult | null>
 	alignRepairClip?: (input: {
 		wavBuffer: Buffer
 		units: readonly string[]
 		timeoutMs: number
+		signal?: AbortSignal
 	}) => Promise<KiwyAlignmentClipResult | null>
+	transcribeRepairClip?: (input: {
+		wavBuffer: Buffer
+		clipLo: number
+		clipHi: number
+		hotwords?: string[]
+		signal?: AbortSignal
+	}) => Promise<{ text: string; model?: string } | null>
 	getReasoningEffort?: () => ReasoningEffort
 	getTranslationReasoningEffort?: () => ReasoningEffort
 	getUiLocale?: () => UiLocale
@@ -1556,6 +1577,7 @@ export class MeetingOrchestrator {
 	private readonly analyzeTurnParalinguistics?: OrchestratorOptions['analyzeTurnParalinguistics']
 	private readonly diarizeRepairClip?: OrchestratorOptions['diarizeRepairClip']
 	private readonly alignRepairClip?: OrchestratorOptions['alignRepairClip']
+	private readonly transcribeRepairClip?: OrchestratorOptions['transcribeRepairClip']
 	private readonly getEffort: () => ReasoningEffort
 	private readonly getTranslationEffort: () => ReasoningEffort
 	private readonly getLocale: () => UiLocale
@@ -1600,6 +1622,19 @@ export class MeetingOrchestrator {
 	private readonly finalizeFailed = new Set<string>()
 	private readonly regenerating = new Set<string>()
 	private readonly activeHotwordExtractions = new Map<string, Promise<string[]>>()
+	private readonly takePreviews = new Map<
+		string,
+		{
+			previewId: string
+			meetingId: string
+			turnId: string
+			expectedRevision: number
+			originalText: string
+			previewText: string
+			clip: TimelineClip
+			createdAtMs: number
+		}
+	>()
 	private closed = false
 	private telemetrySeq = 0
 
@@ -1925,6 +1960,7 @@ export class MeetingOrchestrator {
 		this.analyzeTurnParalinguistics = options.analyzeTurnParalinguistics
 		this.diarizeRepairClip = options.diarizeRepairClip
 		this.alignRepairClip = options.alignRepairClip
+		this.transcribeRepairClip = options.transcribeRepairClip
 		this.getEffort = options.getReasoningEffort ?? (() => 'medium')
 		this.getTranslationEffort = options.getTranslationReasoningEffort ?? (() => 'low')
 		this.getLocale = options.getUiLocale ?? (() => 'zh')
@@ -4815,7 +4851,11 @@ export class MeetingOrchestrator {
 				if (isAborted()) return
 				await this.recoverEmptyRemoteTranscriptIfAvailable(meetingId, captureToken.generation)
 				if (isAborted()) return
-				await this.runFirstCloseRepairIfAvailable(meetingId, captureToken.generation)
+				try {
+					await this.runFirstCloseRepairIfAvailable(meetingId, captureToken.generation)
+				} catch {
+					// Optional post-recording acoustic repair must never block meeting finalization
+				}
 				if (isAborted()) return
 
 				const current = this.vault.getMeeting(meetingId)
@@ -5004,76 +5044,264 @@ export class MeetingOrchestrator {
 		captureGen?: number,
 	): Promise<void> {
 		if (!this.diarizeRepairClip && !this.alignRepairClip) return
+		try {
+			const detail = this.vault.getMeeting(meetingId)
+			if (!detail || detail.turns.length === 0) return
+
+			const beforeRev = detail.transcriptRevision ?? 0
+			const timeline = this.vault.loadMeetingTimeline(meetingId)
+			if (timeline.blocks.length === 0) return
+			const fencedIds = this.vault.getFencedTurnIds(meetingId)
+			let turnSeq = this.vault.getMaxTurnSeq(meetingId)
+
+			const plan = await runFirstCloseTimelineRepair({
+				meetingId,
+				meetingMode: detail.mode,
+				blocks: timeline.blocks,
+				clips: timeline.clips,
+				fencedTurnIds: fencedIds,
+				audioPathForTrack: (track) => this.vault.audioPath(detail.dirName, track),
+				diarizeClip: this.diarizeRepairClip
+					? async (req) => {
+							const res = await this.diarizeRepairClip?.(req)
+							if (!res) throw new Error('diarizeRepairClip unavailable')
+							return res
+						}
+					: undefined,
+				alignClip: this.alignRepairClip
+					? async (req) => {
+							const res = await this.alignRepairClip?.(req)
+							if (!res) throw new Error('alignRepairClip unavailable')
+							return res
+						}
+					: undefined,
+				allocateTurnId: () => `t-${String(++turnSeq).padStart(3, '0')}`,
+				budgetMs: REPAIR_FIRST_CLOSE_BUDGET_MS,
+			})
+			if (plan.upserts.length === 0) return
+
+			await this.runWithWriteLock(meetingId, () => {
+				if (this.discarded.has(meetingId)) return
+				if (
+					captureGen !== undefined &&
+					this.activeCaptures.get(meetingId)?.generation !== captureGen
+				) {
+					return
+				}
+				const latest = this.vault.getMeeting(meetingId)
+				if (!latest || (latest.transcriptRevision ?? 0) !== beforeRev) return
+				const entities = latest.workspace.entities
+				try {
+					const edited = this.vault.applyTimelineClipEdits(meetingId, {
+						upserts: plan.upserts,
+						source: 'ai',
+						expectedRevision: beforeRev,
+						rewindProgress: true,
+						resolveSpeaker: ({ track, voice, speakerOverride }) => {
+							if (speakerOverride?.trim()) return speakerOverride.trim()
+							const base = voice?.trim() || (track === 'mic' ? '我' : '远端')
+							return formatSpeakerWithEntities(base, entities)
+						},
+					})
+					if (edited) {
+						this.emit({ type: 'transcript_updated', meetingId, turns: edited.turns })
+						this.emitTelemetry({
+							kind: 'diarization',
+							status: 'ok',
+							label: '会后声纹局部校对完成',
+							detail: `${plan.repairedWindows} 段`,
+							latencyMs: plan.elapsedMs,
+							meetingId,
+						})
+					}
+				} catch {
+					// Non-fatal: fence conflict, stale revision, or overlap guard retains live output cleanly
+				}
+			})
+		} catch {
+			// Non-fatal: WAV I/O or repair failure must never prevent consolidation or notes synthesis
+		}
+	}
+
+	async previewLocalizedAsrTake(
+		meetingId: string,
+		turnId: string,
+	): Promise<
+		| {
+				ok: true
+				previewId: string
+				meetingId: string
+				turnId: string
+				expectedRevision: number
+				originalText: string
+				previewText: string
+		  }
+		| {
+				ok: false
+				error:
+					| Extract<LocalizedAsrTakeResult, { ok: false }>['error']
+					| 'MEETING_NOT_FOUND'
+					| 'RECORDING_ACTIVE'
+					| 'STT_UNAVAILABLE'
+		  }
+	> {
 		const detail = this.vault.getMeeting(meetingId)
-		if (!detail || detail.turns.length === 0) return
+		if (!detail) return { ok: false, error: 'MEETING_NOT_FOUND' }
+		if (this.isRecordingActive(meetingId)) return { ok: false, error: 'RECORDING_ACTIVE' }
 
-		const beforeRev = detail.transcriptRevision ?? 0
+		const expectedRevision = detail.transcriptRevision ?? 0
 		const timeline = this.vault.loadMeetingTimeline(meetingId)
-		if (timeline.blocks.length === 0) return
-		const fencedIds = this.vault.getFencedTurnIds(meetingId)
-		let turnSeq = this.vault.getMaxTurnSeq(meetingId)
+		const fencedTurnIds = this.vault.getFencedTurnIds(meetingId)
+		const targetTurn = detail.turns.find((t) => t.id === turnId)
+		if (!targetTurn) return { ok: false, error: 'ROW_NOT_FOUND' }
 
-		const plan = await runFirstCloseTimelineRepair({
+		const hotwords = this.buildMeetingHotwords(detail)
+		const transcribeClip = this.transcribeRepairClip
+			? async (req: { wavBuffer: Buffer; clipLo: number; clipHi: number }) => {
+					const res = await this.transcribeRepairClip?.({ ...req, hotwords })
+					if (!res) throw new Error('transcribeRepairClip unavailable')
+					return res
+				}
+			: (() => {
+					const stt = this.getBatchStt?.() ?? this.getStt()
+					if (!stt?.transcribeFile) return null
+					const transcribeFile = stt.transcribeFile.bind(stt)
+					return async (req: { wavBuffer: Buffer; clipLo: number; clipHi: number }) => {
+						const tmpPath = join(tmpdir(), `roso-take-${randomUUID()}.wav`)
+						writeFileSync(tmpPath, req.wavBuffer)
+						try {
+							const phrases = await transcribeFile({ wavPath: tmpPath, hotwords })
+							return {
+								text: phrases
+									.map((p) => p.text.trim())
+									.filter(Boolean)
+									.join(' '),
+								model: stt.modelName ?? stt.id,
+							}
+						} finally {
+							try {
+								unlinkSync(tmpPath)
+							} catch {
+								// Ignore temp cleanup failure
+							}
+						}
+					}
+				})()
+
+		if (!transcribeClip) return { ok: false, error: 'STT_UNAVAILABLE' }
+
+		let result: LocalizedAsrTakeResult
+		try {
+			result = await buildLocalizedAsrTake({
+				turnId,
+				blocks: timeline.blocks,
+				clips: timeline.clips,
+				fencedTurnIds,
+				wavPath: this.vault.audioPath(detail.dirName, targetTurn.track),
+				transcribeClip,
+			})
+		} catch {
+			return { ok: false, error: 'STT_UNAVAILABLE' }
+		}
+		if (!result.ok) return result
+
+		const nowMs = Date.now()
+		for (const [key, entry] of this.takePreviews) {
+			if (nowMs - entry.createdAtMs > 10 * 60_000) this.takePreviews.delete(key)
+		}
+		while (this.takePreviews.size >= 32) {
+			const oldest = this.takePreviews.keys().next().value
+			if (!oldest) break
+			this.takePreviews.delete(oldest)
+		}
+
+		const previewId = `take-${randomUUID()}`
+		this.takePreviews.set(previewId, {
+			previewId,
 			meetingId,
-			meetingMode: detail.mode,
-			blocks: timeline.blocks,
-			clips: timeline.clips,
-			fencedTurnIds: fencedIds,
-			audioPathForTrack: (track) => this.vault.audioPath(detail.dirName, track),
-			diarizeClip: this.diarizeRepairClip
-				? async (req) => {
-						const res = await this.diarizeRepairClip?.(req)
-						if (!res) throw new Error('diarizeRepairClip unavailable')
-						return res
-					}
-				: undefined,
-			alignClip: this.alignRepairClip
-				? async (req) => {
-						const res = await this.alignRepairClip?.(req)
-						if (!res) throw new Error('alignRepairClip unavailable')
-						return res
-					}
-				: undefined,
-			allocateTurnId: () => `t-${String(++turnSeq).padStart(3, '0')}`,
-			budgetMs: REPAIR_FIRST_CLOSE_BUDGET_MS,
+			turnId,
+			expectedRevision,
+			originalText: result.originalText,
+			previewText: result.previewText,
+			clip: result.clip,
+			createdAtMs: nowMs,
 		})
-		if (plan.upserts.length === 0) return
+		return {
+			ok: true,
+			previewId,
+			meetingId,
+			turnId,
+			expectedRevision,
+			originalText: result.originalText,
+			previewText: result.previewText,
+		}
+	}
 
-		await this.runWithWriteLock(meetingId, () => {
-			if (this.discarded.has(meetingId)) return
-			if (
-				captureGen !== undefined &&
-				this.activeCaptures.get(meetingId)?.generation !== captureGen
-			) {
-				return
+	async applyLocalizedAsrTake(
+		meetingId: string,
+		input: { previewId: string; expectedRevision: number; turnId?: string },
+	): Promise<{
+		ok: true
+		meetingId: string
+		turnId: string
+		revision: number
+		turns: TranscriptTurn[]
+	}> {
+		const preview = this.takePreviews.get(input.previewId)
+		if (
+			!preview ||
+			preview.meetingId !== meetingId ||
+			(input.turnId !== undefined && preview.turnId !== input.turnId) ||
+			Date.now() - preview.createdAtMs > 10 * 60_000
+		) {
+			if (preview) this.takePreviews.delete(input.previewId)
+			throw new OpenPlatformNotFoundError(
+				'TAKE_PREVIEW_NOT_FOUND',
+				`Localized re-ASR preview not found or expired: ${input.previewId}`,
+			)
+		}
+		if (input.expectedRevision !== preview.expectedRevision) {
+			throw new OpenPlatformConflictError(
+				'STALE_REVISION',
+				`Expected revision ${input.expectedRevision} does not match preview revision ${preview.expectedRevision}`,
+			)
+		}
+
+		return this.runWithWriteLock(meetingId, () => {
+			if (this.isRecordingActive(meetingId)) {
+				throw new OpenPlatformConflictError(
+					'RECORDING_ACTIVE',
+					'Cannot apply localized ASR take while recording is active',
+				)
 			}
 			const latest = this.vault.getMeeting(meetingId)
-			if (!latest || (latest.transcriptRevision ?? 0) !== beforeRev) return
+			if (!latest) {
+				throw new OpenPlatformNotFoundError('MEETING_NOT_FOUND', `Meeting not found: ${meetingId}`)
+			}
 			const entities = latest.workspace.entities
-			try {
-				const edited = this.vault.applyTimelineClipEdits(meetingId, {
-					upserts: plan.upserts,
-					source: 'ai',
-					rewindProgress: true,
-					resolveSpeaker: ({ track, voice, speakerOverride }) => {
-						if (speakerOverride?.trim()) return speakerOverride.trim()
-						const base = voice?.trim() || (track === 'mic' ? '我' : '远端')
-						return formatSpeakerWithEntities(base, entities)
-					},
-				})
-				if (edited) {
-					this.emit({ type: 'transcript_updated', meetingId, turns: edited.turns })
-					this.emitTelemetry({
-						kind: 'diarization',
-						status: 'ok',
-						label: '会后声纹局部校对完成',
-						detail: `${plan.repairedWindows} 段`,
-						latencyMs: plan.elapsedMs,
-						meetingId,
-					})
-				}
-			} catch {
-				// Non-fatal: fence conflict or validation guard retains live output cleanly
+			const edited = this.vault.applyTimelineClipEdits(meetingId, {
+				upserts: [preview.clip],
+				source: 'user',
+				enforceFences: true,
+				expectedRevision: input.expectedRevision,
+				rewindProgress: true,
+				resolveSpeaker: ({ track, voice, speakerOverride }) => {
+					if (speakerOverride?.trim()) return speakerOverride.trim()
+					const base = voice?.trim() || (track === 'mic' ? '我' : '远端')
+					return formatSpeakerWithEntities(base, entities)
+				},
+			})
+			if (!edited) {
+				throw new OpenPlatformNotFoundError('MEETING_NOT_FOUND', `Meeting not found: ${meetingId}`)
+			}
+			this.takePreviews.delete(input.previewId)
+			this.emit({ type: 'transcript_updated', meetingId, turns: edited.turns })
+			return {
+				ok: true as const,
+				meetingId,
+				turnId: preview.turnId,
+				revision: edited.revision,
+				turns: edited.turns,
 			}
 		})
 	}
@@ -5855,10 +6083,96 @@ export class MeetingOrchestrator {
 			)
 		}
 
+		let expectedMenuRev = detail.transcriptRevision ?? 0
+		const chosenRepairBases: Array<{ track: AudioTrack; base: SampleSpan }> = []
+		const repairMenu =
+			runMode === 'consolidation' && !this.sessions.has(meetingId) && detail.status === 'completed'
+				? (() => {
+						const tl = this.vault.loadMeetingTimeline(meetingId)
+						return buildRepairCandidateMenu({
+							meetingId,
+							expectedRevision: expectedMenuRev,
+							blocks: tl.blocks,
+							clips: tl.clips,
+							fencedTurnIds: this.vault.getFencedTurnIds(meetingId),
+							meetingMode: detail.mode,
+						})
+					})()
+				: []
+		if (repairMenu.length > 0) {
+			promptSections.push(
+				[
+					'REPAIR_CANDIDATES (optional: call choose_transcript_edit({ candidateId }) ONLY when a candidate clearly fixes a split sentence/clause; abstain otherwise):',
+					...repairMenu.map((c) => c.preview),
+				].join('\n'),
+			)
+		}
+		const jobTools: readonly LlmToolDefinition[] =
+			repairMenu.length > 0
+				? [
+						...WORKSPACE_TOOLS,
+						{
+							name: 'choose_transcript_edit',
+							description:
+								'Pick one pre-validated transcript seam repair candidate from REPAIR_CANDIDATES (or abstain).',
+							parameters: CHOOSE_TRANSCRIPT_EDIT_TOOL_SCHEMA as unknown as Record<string, unknown>,
+						},
+					]
+				: WORKSPACE_TOOLS
+
 		const executeTool = async (call: LlmToolCall): Promise<unknown> => {
 			if (this.discarded.has(meetingId)) return { ok: false, discarded: true }
 			const args = call.arguments
 			let focusId: string | undefined
+
+			if (call.name === 'choose_transcript_edit') {
+				if (repairMenu.length === 0) {
+					return { ok: false, error: 'NO_REPAIR_CANDIDATES' }
+				}
+				const latest = this.vault.getMeeting(meetingId)
+				if (!latest || (latest.transcriptRevision ?? 0) !== expectedMenuRev) {
+					return { ok: false, error: 'STALE_REVISION' }
+				}
+				const latestTimeline = this.vault.loadMeetingTimeline(meetingId)
+				const latestFenced = this.vault.getFencedTurnIds(meetingId)
+				const res = executeChooseTranscriptEdit({
+					rawArgs: args,
+					menu: repairMenu,
+					meetingId,
+					currentRevision: repairMenu[0]!.expectedRevision,
+					fencedTurnIds: latestFenced,
+					alreadyChosenBases: chosenRepairBases,
+					existingAiClips: latestTimeline.clips,
+				})
+				if (!res.ok) return { ok: false, error: res.error }
+				try {
+					const edited = this.vault.applyTimelineClipEdits(meetingId, {
+						upserts: [res.clip],
+						source: 'ai',
+						expectedRevision: expectedMenuRev,
+						rewindProgress: true,
+						resolveSpeaker: ({ track, voice, speakerOverride }) => {
+							if (speakerOverride?.trim()) return speakerOverride.trim()
+							const base = voice?.trim() || (track === 'mic' ? '我' : '远端')
+							return formatSpeakerWithEntities(base, workspace.entities)
+						},
+					})
+					if (!edited) return { ok: false, error: 'MEETING_NOT_FOUND' }
+					expectedMenuRev = edited.revision
+					chosenRepairBases.push({ track: res.candidate.track, base: res.candidate.base })
+					this.emit({ type: 'transcript_updated', meetingId, turns: edited.turns })
+					return {
+						ok: true,
+						candidateId: res.candidate.candidateId,
+						revision: edited.revision,
+					}
+				} catch (err) {
+					if (err instanceof OpenPlatformConflictError) {
+						return { ok: false, error: err.code }
+					}
+					return { ok: false, error: 'TIMELINE_EDIT_REJECTED' }
+				}
+			}
 
 			if (call.name === 'read_workspace_node') {
 				const nodeId = typeof args.nodeId === 'string' ? args.nodeId.trim() : ''
@@ -6447,7 +6761,7 @@ export class MeetingOrchestrator {
 			const res = await llm.generateWithTools({
 				systemPrompt,
 				userPrompt,
-				tools: WORKSPACE_TOOLS,
+				tools: jobTools,
 				reasoningEffort: this.getEffort(),
 				maxSteps: 8,
 				executeTool,

@@ -701,8 +701,12 @@ export async function diarizeAudioClip(options: {
 	wavBuffer: Buffer
 	prefix?: string
 	timeoutMs?: number
+	signal?: AbortSignal
 	fetchFn?: typeof fetch
 }): Promise<KiwyBatchDiarizationClipResult> {
+	if (options.signal?.aborted) {
+		throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
+	}
 	const v1 = normalizeKiwyV1BaseUrl(options.kiwyBaseUrl)
 	const fetchImpl = options.fetchFn ?? fetch
 	const form = new FormData()
@@ -715,11 +719,15 @@ export async function diarizeAudioClip(options: {
 	if (options.prefix?.trim()) {
 		form.append('prefix', options.prefix.trim())
 	}
+	const timeoutSignal = AbortSignal.timeout(Math.max(1, options.timeoutMs ?? 10_000))
+	const requestSignal = options.signal
+		? AbortSignal.any([options.signal, timeoutSignal])
+		: timeoutSignal
 	const res = await fetchImpl(`${v1}/audio/diarization`, {
 		method: 'POST',
 		headers: { 'X-Kiwy-Caller': 'roso' },
 		body: form,
-		signal: AbortSignal.timeout(options.timeoutMs ?? 10_000),
+		signal: requestSignal,
 	})
 	if (!res.ok) {
 		const errBody = (await res.json().catch(() => null)) as {
@@ -807,8 +815,12 @@ export async function alignAudioClip(options: {
 	units: readonly string[]
 	language?: string
 	timeoutMs?: number
+	signal?: AbortSignal
 	fetchFn?: typeof fetch
 }): Promise<KiwyAlignmentClipResult> {
+	if (options.signal?.aborted) {
+		throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
+	}
 	const v1 = normalizeKiwyV1BaseUrl(options.kiwyBaseUrl)
 	const fetchImpl = options.fetchFn ?? fetch
 	const form = new FormData()
@@ -822,11 +834,15 @@ export async function alignAudioClip(options: {
 	if (options.language?.trim()) {
 		form.append('language', options.language.trim())
 	}
+	const timeoutSignal = AbortSignal.timeout(Math.max(1, options.timeoutMs ?? 10_000))
+	const requestSignal = options.signal
+		? AbortSignal.any([options.signal, timeoutSignal])
+		: timeoutSignal
 	const res = await fetchImpl(`${v1}/audio/alignments`, {
 		method: 'POST',
 		headers: { 'X-Kiwy-Caller': 'roso' },
 		body: form,
-		signal: AbortSignal.timeout(options.timeoutMs ?? 10_000),
+		signal: requestSignal,
 	})
 	if (!res.ok) {
 		const errBody = (await res.json().catch(() => null)) as {
@@ -963,23 +979,33 @@ export async function probeKiwyAudioIntel(options: {
 	kiwyBaseUrl: string
 	audioIntel: AudioIntelSettings
 	timeoutMs?: number
+	signal?: AbortSignal
 	fetchFn?: typeof fetch
 }): Promise<AudioIntelHealth> {
 	const v1 = normalizeKiwyV1BaseUrl(options.kiwyBaseUrl)
 	const origin = kiwyOriginFromBaseUrl(v1)
 	const cfg = options.audioIntel
 	const fetchImpl = options.fetchFn ?? fetch
-	const timeoutMs = options.timeoutMs ?? 600
+	const timeoutMs = Math.max(1, options.timeoutMs ?? 600)
+
+	if (options.signal?.aborted) {
+		return offlineAudioIntelHealth(cfg, v1, 'Kiwy 健康检查超时')
+	}
+
+	const makeSignal = () => {
+		const timeoutSignal = AbortSignal.timeout(timeoutMs)
+		return options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal
+	}
 
 	try {
 		const [modelsRes, runtimesRes] = await Promise.all([
 			fetchImpl(`${v1}/models`, {
 				headers: { 'X-Kiwy-Caller': 'roso' },
-				signal: AbortSignal.timeout(timeoutMs),
+				signal: makeSignal(),
 			}),
 			fetchImpl(`${origin}/api/runtimes`, {
 				headers: { 'X-Kiwy-Caller': 'roso' },
-				signal: AbortSignal.timeout(timeoutMs),
+				signal: makeSignal(),
 			}).catch(() => null),
 		])
 

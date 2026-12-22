@@ -594,7 +594,7 @@ export function sweepAcousticWindow(
 	}
 }
 
-function pickWinnerAndMargin(sweep: AcousticWindowSweep): {
+export function pickWinnerAndMargin(sweep: AcousticWindowSweep): {
 	winner: string | null
 	winnerShare: number
 	margin: number

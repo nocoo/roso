@@ -8,6 +8,7 @@ import WebSocket from 'ws'
 import type { LiveWsEvent, PluginRunRecord } from '../shared/types.ts'
 import { createDaemon } from './index.ts'
 import { MockLlmProvider, MockSttProvider } from './providers.ts'
+import { tokenizeLosslessPieces } from './timeline.ts'
 
 const cleanupTasks: Array<() => Promise<void> | void> = []
 
@@ -1831,5 +1832,156 @@ describe('Daemon HTTP & WS contract', () => {
 			`${baseUrl}/api/meetings/${wbMtg.id}/whiteboard/${polledWb.runId}`,
 		)
 		assert.equal(disabledReadRes.status, 403)
+	})
+
+	it('exposes on-demand localized take.asr preview and apply routes with revision and fence guards', async () => {
+		const workspaceDir = mkdtempSync(join(tmpdir(), 'roso-take-http-ws-'))
+		const appDbDir = mkdtempSync(join(tmpdir(), 'roso-take-http-app-'))
+		cleanupTasks.push(() => rmSync(workspaceDir, { recursive: true, force: true }))
+		cleanupTasks.push(() => rmSync(appDbDir, { recursive: true, force: true }))
+
+		const daemon = createDaemon({
+			workspaceDir,
+			appDbPath: join(appDbDir, 'app.sqlite'),
+			sttProvider: new MockSttProvider(),
+			batchSttProvider: {
+				id: 'kiwy-batch-test',
+				modelName: 'stt/default',
+				async transcribeFile() {
+					return [
+						{
+							speaker: 1,
+							locale: 'zh',
+							offsetMs: 0,
+							durationMs: 2000,
+							text: '清晰的局部重识别句子。',
+						},
+					]
+				},
+			},
+			llmProvider: new MockLlmProvider(),
+			helperHttpUrl: 'http://127.0.0.1:1',
+			helperWsUrl: 'ws://127.0.0.1:1',
+			syncAutoStart: false,
+		})
+		daemon.server.listen(0, '127.0.0.1')
+		await once(daemon.server, 'listening')
+		cleanupTasks.push(() => daemon.close())
+		const addr = daemon.server.address()
+		if (!addr || typeof addr === 'string') throw new Error('Expected TCP address')
+		const baseUrl = `http://127.0.0.1:${addr.port}`
+
+		const mtg = daemon.vault.createMeeting({ title: 'HTTP 局部重识别测试', mode: 'remote' })
+		const wavPath = daemon.vault.audioPath(mtg.dirName, 'remote')
+		const samples = 32_000
+		const wav = Buffer.allocUnsafe(44 + samples * 2)
+		wav.write('RIFF', 0, 'ascii')
+		wav.writeUInt32LE(36 + samples * 2, 4)
+		wav.write('WAVE', 8, 'ascii')
+		wav.write('fmt ', 12, 'ascii')
+		wav.writeUInt32LE(16, 16)
+		wav.writeUInt16LE(1, 20)
+		wav.writeUInt16LE(1, 22)
+		wav.writeUInt32LE(16_000, 24)
+		wav.writeUInt32LE(32_000, 28)
+		wav.writeUInt16LE(2, 32)
+		wav.writeUInt16LE(16, 34)
+		wav.write('data', 36, 'ascii')
+		wav.writeUInt32LE(samples * 2, 40)
+		for (let i = 0; i < samples; i++) wav.writeInt16LE(i % 2 === 0 ? 2400 : -2400, 44 + i * 2)
+		writeFileSync(wavPath, wav)
+
+		const pieces = tokenizeLosslessPieces('原始模糊识别句子。')
+		daemon.vault.admitLiveBlock(mtg.id, {
+			block: {
+				track: 'remote',
+				seq: 1,
+				region: 0,
+				first: 0,
+				pcm: [0, samples],
+				pieces,
+				est: pieces.map((_, i) => [
+					Math.round((i * samples) / pieces.length),
+					Math.round(((i + 1) * samples) / pieces.length),
+				]),
+			},
+			autoPlan: {
+				base: [0, pieces.length],
+				starts: [{ id: 't-1', at: 0, voice: '远端-1', confidence: 0.5, flags: ['low_margin'] }],
+			},
+			projectedTurns: [
+				{
+					id: 't-1',
+					at: '00:00',
+					track: 'remote',
+					speaker: '远端-1',
+					text: '原始模糊识别句子。',
+					startMs: 0,
+					endMs: 2000,
+					final: true,
+				},
+			],
+		})
+		daemon.vault.sealTrackAsset(mtg.id, 'remote', wavPath)
+		daemon.vault.updateMeetingStatus(mtg.id, { status: 'completed', durationSec: 2 })
+
+		const previewRes = await fetch(
+			`${baseUrl}/api/meetings/${mtg.id}/turns/t-1/retranscribe/preview`,
+			{ method: 'POST' },
+		)
+		assert.equal(previewRes.status, 200)
+		const preview = (await previewRes.json()) as {
+			ok: boolean
+			previewId: string
+			expectedRevision: number
+			originalText: string
+			previewText: string
+		}
+		assert.equal(preview.ok, true)
+		assert.equal(preview.originalText, '原始模糊识别句子。')
+		assert.equal(preview.previewText, '清晰的局部重识别句子。')
+
+		// Stale revision -> 409 Conflict
+		const staleRes = await fetch(`${baseUrl}/api/meetings/${mtg.id}/turns/t-1/retranscribe/apply`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				previewId: preview.previewId,
+				expectedRevision: preview.expectedRevision + 1,
+			}),
+		})
+		assert.equal(staleRes.status, 409)
+
+		// Valid apply -> 200 OK
+		const applyRes = await fetch(`${baseUrl}/api/meetings/${mtg.id}/turns/t-1/retranscribe/apply`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				previewId: preview.previewId,
+				expectedRevision: preview.expectedRevision,
+			}),
+		})
+		assert.equal(applyRes.status, 200)
+		const applied = (await applyRes.json()) as {
+			ok: boolean
+			revision: number
+			turns: Array<{ text: string }>
+		}
+		assert.equal(applied.ok, true)
+		assert.equal(applied.turns[0]?.text, '清晰的局部重识别句子。')
+
+		// Consumed preview token -> 404
+		const replayRes = await fetch(
+			`${baseUrl}/api/meetings/${mtg.id}/turns/t-1/retranscribe/apply`,
+			{
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					previewId: preview.previewId,
+					expectedRevision: preview.expectedRevision,
+				}),
+			},
+		)
+		assert.equal(replayRes.status, 404)
 	})
 })

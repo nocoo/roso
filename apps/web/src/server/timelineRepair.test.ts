@@ -27,6 +27,7 @@ import {
 	selectRepairWindows,
 	validateAlignmentClip,
 	verifyTrackWavIdentity,
+	verifyTrackWavIdentityAsync,
 } from './timelineRepair.ts'
 
 function writePcm16MonoWav(
@@ -66,7 +67,7 @@ function makeToneSamples(count: number, amplitude = 2400): Int16Array {
 }
 
 describe('timelineRepair (Slice 3 targeted post-meeting repair)', () => {
-	it('verifies PCM16 WAV identity via streaming digest and extracts exact sample slices', () => {
+	it('verifies PCM16 WAV identity via streaming digest and extracts exact sample slices', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'roso-repair-wav-'))
 		try {
 			const wavPath = join(dir, 'remote.wav')
@@ -97,6 +98,24 @@ describe('timelineRepair (Slice 3 targeted post-meeting repair)', () => {
 				ok: false,
 				reason: 'digest_mismatch',
 			})
+
+			// Unreadable / directory path returns io_error cleanly instead of throwing
+			assert.deepEqual(verifyTrackWavIdentity(dir, asset), {
+				ok: false,
+				reason: 'io_error',
+			})
+			assert.deepEqual(await verifyTrackWavIdentityAsync(dir, asset), {
+				ok: false,
+				reason: 'io_error',
+			})
+			// Expired deadline stops async verification before hashing
+			assert.deepEqual(
+				await verifyTrackWavIdentityAsync(wavPath, asset, {
+					deadlineMs: 100,
+					nowMs: () => 150,
+				}),
+				{ ok: false, reason: 'budget_exceeded' },
+			)
 
 			const slice = extractWavSampleSlice(wavPath, 8_000, 24_000, REPAIR_MAX_WINDOW_SEC)
 			assert.equal(slice.clipLo, 8_000)
@@ -321,6 +340,66 @@ describe('timelineRepair (Slice 3 targeted post-meeting repair)', () => {
 						{ text: '错了', startMs: 100, endMs: 600, startSec: 0.1, endSec: 0.6 },
 						{ text: '吗？', startMs: 600, endMs: 950, startSec: 0.6, endSec: 0.95 },
 						{ text: '可以。', startMs: 1100, endMs: 1900, startSec: 1.1, endSec: 1.9 },
+					],
+					repaired: false,
+					diagnostics: {
+						unitCount: 3,
+						zeroDurationCount: 0,
+						clampedCount: 0,
+						monotonicRepaired: false,
+						healthScore: 1,
+					},
+				},
+				pieces,
+				clipLo: 16_000,
+				bracket: [16_000, 48_000],
+			}),
+			null,
+		)
+
+		// Reject blank returned unit against nonempty piece (must not bypass equality check)
+		assert.equal(
+			validateAlignmentClip({
+				alignment: {
+					model: 'qwen3-forced-aligner-0.6b-bf16',
+					durationSec: 2,
+					resolutionMs: 80,
+					speechOnsetMs: 100,
+					speechOffsetMs: 1900,
+					units: [
+						{ text: '   ', startMs: 100, endMs: 600, startSec: 0.1, endSec: 0.6 },
+						{ text: '吗？', startMs: 600, endMs: 950, startSec: 0.6, endSec: 0.95 },
+						{ text: '可以。', startMs: 1100, endMs: 1900, startSec: 1.1, endSec: 1.9 },
+					],
+					repaired: false,
+					diagnostics: {
+						unitCount: 3,
+						zeroDurationCount: 0,
+						clampedCount: 0,
+						monotonicRepaired: false,
+						healthScore: 1,
+					},
+				},
+				pieces,
+				clipLo: 16_000,
+				bracket: [16_000, 48_000],
+			}),
+			null,
+		)
+
+		// Reject raw endpoint 40ms beyond bracket (never silently clip outside bracket)
+		assert.equal(
+			validateAlignmentClip({
+				alignment: {
+					model: 'qwen3-forced-aligner-0.6b-bf16',
+					durationSec: 2.1,
+					resolutionMs: 80,
+					speechOnsetMs: 100,
+					speechOffsetMs: 2040,
+					units: [
+						{ text: '可以', startMs: 100, endMs: 600, startSec: 0.1, endSec: 0.6 },
+						{ text: '吗？', startMs: 600, endMs: 950, startSec: 0.6, endSec: 0.95 },
+						{ text: '可以。', startMs: 1100, endMs: 2040, startSec: 1.1, endSec: 2.04 },
 					],
 					repaired: false,
 					diagnostics: {
@@ -655,9 +734,21 @@ describe('timelineRepair (Slice 3 targeted post-meeting repair)', () => {
 				meetingId: 'mtg-menu',
 				currentRevision: 3,
 				fencedTurnIds: new Set(),
-				alreadyChosenBases: [[0, pieces.length]],
+				alreadyChosenBases: [{ track: 'remote', base: [0, pieces.length] }],
 			}),
 			{ ok: false, error: 'OVERLAPPING_CHOICE' },
+		)
+		// Choice on a different track ('mic') does NOT collide with 'remote'
+		assert.equal(
+			executeChooseTranscriptEdit({
+				rawArgs: { candidateId: 'C1' },
+				menu,
+				meetingId: 'mtg-menu',
+				currentRevision: 3,
+				fencedTurnIds: new Set(),
+				alreadyChosenBases: [{ track: 'mic', base: [0, pieces.length] }],
+			}).ok,
+			true,
 		)
 
 		// Valid choice applies cleanly, preserves both IDs t-1 & t-2, and reveals original when removed
@@ -776,6 +867,463 @@ describe('timelineRepair (Slice 3 targeted post-meeting repair)', () => {
 				const reverted = composeTimeline([block], clips)
 				assert.equal(reverted[0]!.text, '模糊的原始识别文本。')
 			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('hardens first-close repair: deadline cutoff, no verified-speaker erasure, surviving split IDs, and pause-safe merges', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-repair-hardening-'))
+		try {
+			// 1. Real-time deadline cutoff: stops awaiting hanging inference immediately and discards late result
+			const wavPath = join(dir, 'remote.wav')
+			const asset = writePcm16MonoWav(wavPath, makeToneSamples(64_000)) // 4s continuous speech
+			const pieces1 = tokenizeLosslessPieces('第一段未覆盖。')
+			const blk1: MediaBlock = {
+				track: 'remote',
+				seq: 1,
+				region: 0,
+				first: 0,
+				pcm: [0, 32_000],
+				pieces: pieces1,
+				est: pieces1.map((_, idx) => [idx * 4_500, Math.min(32_000, (idx + 1) * 4_500)]),
+			}
+			const baseClips1: TimelineClip[] = [
+				{ track: 'remote', kind: 'asset', key: 'primary', basis: 'asset', value: asset },
+				{
+					track: 'remote',
+					kind: 'cut.auto',
+					key: 'b-1',
+					basis: 'a1',
+					value: {
+						base: [0, pieces1.length],
+						starts: [{ id: 't-1', at: 0, voice: null, confidence: 0.25, flags: ['uncovered'] }],
+					},
+				},
+			]
+			let sawAbortedSignal = false
+			const tStart = performance.now()
+			const hungRes = await runFirstCloseTimelineRepair({
+				meetingId: 'mtg-hang',
+				meetingMode: 'remote',
+				blocks: [blk1],
+				clips: baseClips1,
+				fencedTurnIds: new Set(),
+				audioPathForTrack: () => wavPath,
+				budgetMs: 80,
+				diarizeClip: async ({ signal }) => {
+					await new Promise((r) => setTimeout(r, 600))
+					sawAbortedSignal = Boolean(signal?.aborted)
+					return {
+						model: 'nemotron',
+						durationSec: 2,
+						sampleRate: 16_000,
+						samples: 32_000,
+						activity: [[0, 32_000, 's0']],
+						assignments: [['s0', '远端-1']],
+					}
+				},
+				allocateTurnId: () => 't-99',
+			})
+			assert.ok(performance.now() - tStart < 400, 'must stop awaiting immediately at budget expiry')
+			assert.equal(hungRes.upserts.length, 0)
+			assert.equal(hungRes.repairedWindows, 0)
+			await new Promise((r) => setTimeout(r, 650))
+			assert.equal(sawAbortedSignal, true)
+
+			// 2. Deficient/empty/unassigned diarization MUST NOT erase a verified low-margin speaker
+			const lowMarginClips: TimelineClip[] = [
+				{ track: 'remote', kind: 'asset', key: 'primary', basis: 'asset', value: asset },
+				{
+					track: 'remote',
+					kind: 'cut.auto',
+					key: 'b-1',
+					basis: 'a1',
+					value: {
+						base: [0, pieces1.length],
+						starts: [
+							{ id: 't-1', at: 0, voice: '远端-1', confidence: 0.65, flags: ['low_margin'] },
+						],
+					},
+				},
+			]
+			const emptyDiarRes = await runFirstCloseTimelineRepair({
+				meetingId: 'mtg-no-erase',
+				meetingMode: 'remote',
+				blocks: [blk1],
+				clips: lowMarginClips,
+				fencedTurnIds: new Set(),
+				audioPathForTrack: () => wavPath,
+				diarizeClip: async () => ({
+					model: 'nemotron',
+					durationSec: 2,
+					sampleRate: 16_000,
+					samples: 32_000,
+					activity: [[0, 32_000, 's0']],
+					assignments: [['s0', null]],
+				}),
+				allocateTurnId: () => 't-99',
+			})
+			assert.equal(emptyDiarRes.upserts.length, 0)
+			assert.equal(emptyDiarRes.repairedWindows, 0)
+
+			// 3. Multi-row split (A split into A1/A2 while B survives) MUST preserve B's original ID!
+			const piecesA = tokenizeLosslessPieces('提问？回答。')
+			const piecesB = tokenizeLosslessPieces('继续说。')
+			const blkA: MediaBlock = {
+				track: 'remote',
+				seq: 1,
+				region: 0,
+				first: 0,
+				pcm: [0, 32_000],
+				pieces: piecesA,
+				est: (
+					[
+						[0, 6_000],
+						[6_000, 14_000],
+						[14_000, 16_500],
+						[16_500, 17_800],
+						[18_000, 25_000],
+						[25_000, 32_000],
+					] as const
+				).slice(0, piecesA.length),
+			}
+			const blkB: MediaBlock = {
+				track: 'remote',
+				seq: 2,
+				region: 0,
+				first: piecesA.length,
+				pcm: [32_000, 64_000],
+				pieces: piecesB,
+				est: piecesB.map((_, i) => [
+					32_000 + i * 8_000,
+					Math.min(64_000, 32_000 + (i + 1) * 8_000),
+				]),
+			}
+			const splitClips: TimelineClip[] = [
+				{ track: 'remote', kind: 'asset', key: 'primary', basis: 'asset', value: asset },
+				{
+					track: 'remote',
+					kind: 'acoustic.diar',
+					key: 'b-1',
+					basis: 'd1',
+					value: {
+						covered: [[0, 64_000]],
+						activity: [
+							[0, 15_000, 'e0:s0'],
+							[18_000, 32_000, 'e0:s1'],
+							[32_000, 64_000, 'e0:s2'],
+						],
+						assignments: [
+							['e0:s0', '远端-1'],
+							['e0:s1', '远端-2'],
+							['e0:s2', '远端-3'],
+						],
+					},
+				},
+				{
+					track: 'remote',
+					kind: 'cut.auto',
+					key: 'b-1',
+					basis: 'a1',
+					value: {
+						base: [0, piecesA.length],
+						starts: [
+							{
+								id: 't-A',
+								at: 0,
+								voice: '远端-1',
+								confidence: 0.55,
+								flags: ['mixed', 'ambiguous'],
+							},
+						],
+					},
+				},
+				{
+					track: 'remote',
+					kind: 'cut.auto',
+					key: 'b-2',
+					basis: 'a2',
+					value: {
+						base: [piecesA.length, piecesA.length + piecesB.length],
+						starts: [
+							{
+								id: 't-B',
+								at: piecesA.length,
+								voice: '远端-3',
+								confidence: 0.65,
+								flags: ['low_margin'],
+							},
+						],
+					},
+				},
+			]
+			let seqId = 100
+			const splitRes = await runFirstCloseTimelineRepair({
+				meetingId: 'mtg-split-ids',
+				meetingMode: 'remote',
+				blocks: [blkA, blkB],
+				clips: splitClips,
+				fencedTurnIds: new Set(),
+				audioPathForTrack: () => wavPath,
+				alignClip: async ({ units }) => {
+					const qIdx = units.findIndex((u) => u.includes('？')) + 1
+					return {
+						model: 'qwen3-forced-aligner',
+						durationSec: 4,
+						resolutionMs: 80,
+						speechOnsetMs: 0,
+						speechOffsetMs: 3950,
+						units: units.map((u, idx) => {
+							if (idx < qIdx) {
+								const s = 50 + idx * 250
+								return {
+									text: u,
+									startMs: s,
+									endMs: s + 220,
+									startSec: s / 1000,
+									endSec: (s + 220) / 1000,
+								}
+							}
+							if (idx < piecesA.length) {
+								const s = 1200 + (idx - qIdx) * 250
+								return {
+									text: u,
+									startMs: s,
+									endMs: s + 220,
+									startSec: s / 1000,
+									endSec: (s + 220) / 1000,
+								}
+							}
+							const s = 2100 + (idx - piecesA.length) * 400
+							return {
+								text: u,
+								startMs: s,
+								endMs: s + 350,
+								startSec: s / 1000,
+								endSec: (s + 350) / 1000,
+							}
+						}),
+						repaired: false,
+						diagnostics: {
+							unitCount: units.length,
+							zeroDurationCount: 0,
+							clampedCount: 0,
+							monotonicRepaired: false,
+							healthScore: 1,
+						},
+					}
+				},
+				allocateTurnId: () => `t-${++seqId}`,
+			})
+			assert.equal(splitRes.repairedWindows, 1)
+			const splitTurns = composeTimeline([blkA, blkB], [...splitClips, ...splitRes.upserts])
+			assert.equal(splitTurns.length, 3)
+			assert.equal(splitTurns[0]!.id, 't-A')
+			assert.equal(splitTurns[1]!.id, 't-101')
+			assert.equal(splitTurns[2]!.id, 't-B', 'surviving row B must keep its original ID t-B')
+
+			// 4. Touching estimated rows with a 400ms PCM silence at the seam MUST reject merge
+			const pausedWavPath = join(dir, 'paused.wav')
+			const pausedPcm = new Int16Array(64_000) // 4.0s
+			for (let i = 0; i < 28_800; i++) pausedPcm[i] = i % 2 === 0 ? 2400 : -2400 // 0..1.8s speech
+			// 1.8s..2.2s (28_800..35_200) = 400ms silence!
+			for (let i = 35_200; i < 64_000; i++) pausedPcm[i] = i % 2 === 0 ? 2400 : -2400 // 2.2s..4.0s speech
+			const pausedAsset = writePcm16MonoWav(pausedWavPath, pausedPcm)
+			const mPieces1 = tokenizeLosslessPieces('第一句。')
+			const mPieces2 = tokenizeLosslessPieces('第二句。')
+			const mBlk1: MediaBlock = {
+				track: 'remote',
+				seq: 1,
+				region: 0,
+				first: 0,
+				pcm: [0, 32_000],
+				pieces: mPieces1,
+				est: mPieces1.map((_, i) => [
+					Math.round((i * 32_000) / mPieces1.length),
+					Math.round(((i + 1) * 32_000) / mPieces1.length),
+				]),
+			}
+			const mBlk2: MediaBlock = {
+				track: 'remote',
+				seq: 2,
+				region: 0,
+				first: mPieces1.length,
+				pcm: [32_000, 64_000],
+				pieces: mPieces2,
+				est: mPieces2.map((_, i) => [
+					32_000 + Math.round((i * 32_000) / mPieces2.length),
+					32_000 + Math.round(((i + 1) * 32_000) / mPieces2.length),
+				]),
+			}
+			const mergeClips: TimelineClip[] = [
+				{ track: 'remote', kind: 'asset', key: 'primary', basis: 'asset', value: pausedAsset },
+				{
+					track: 'remote',
+					kind: 'cut.auto',
+					key: 'b-1',
+					basis: 'a1',
+					value: {
+						base: [0, mPieces1.length],
+						starts: [{ id: 't-m1', at: 0, voice: null, confidence: 0.25, flags: ['uncovered'] }],
+					},
+				},
+				{
+					track: 'remote',
+					kind: 'cut.auto',
+					key: 'b-2',
+					basis: 'a2',
+					value: {
+						base: [mPieces1.length, mPieces1.length + mPieces2.length],
+						starts: [
+							{
+								id: 't-m2',
+								at: mPieces1.length,
+								voice: null,
+								confidence: 0.25,
+								flags: ['uncovered'],
+							},
+						],
+					},
+				},
+			]
+			const pausedMergeRes = await runFirstCloseTimelineRepair({
+				meetingId: 'mtg-pause-merge',
+				meetingMode: 'remote',
+				blocks: [mBlk1, mBlk2],
+				clips: mergeClips,
+				fencedTurnIds: new Set(),
+				audioPathForTrack: () => pausedWavPath,
+				diarizeClip: async () => ({
+					model: 'nemotron',
+					durationSec: 4,
+					sampleRate: 16_000,
+					samples: 64_000,
+					activity: [[0, 64_000, 's0']],
+					assignments: [['s0', '远端-1']],
+				}),
+				allocateTurnId: () => 't-999',
+			})
+			assert.equal(pausedMergeRes.upserts.filter((c) => c.kind === 'cut.ai').length, 0)
+
+			// Continuous speech (no pause) with verified same voice -> merge IS allowed and retains left ID t-m1
+			const contMergeClips: TimelineClip[] = [
+				{ track: 'remote', kind: 'asset', key: 'primary', basis: 'asset', value: asset },
+				...mergeClips.slice(1),
+			]
+			const contMergeRes = await runFirstCloseTimelineRepair({
+				meetingId: 'mtg-cont-merge',
+				meetingMode: 'remote',
+				blocks: [mBlk1, mBlk2],
+				clips: contMergeClips,
+				fencedTurnIds: new Set(),
+				audioPathForTrack: () => wavPath,
+				diarizeClip: async () => ({
+					model: 'nemotron',
+					durationSec: 4,
+					sampleRate: 16_000,
+					samples: 64_000,
+					activity: [[0, 64_000, 's0']],
+					assignments: [['s0', '远端-1']],
+				}),
+				allocateTurnId: () => 't-999',
+			})
+			const mergedTurns = composeTimeline(
+				[mBlk1, mBlk2],
+				[...contMergeClips, ...contMergeRes.upserts],
+			)
+			assert.equal(mergedTurns.length, 1)
+			assert.equal(mergedTurns[0]!.id, 't-m1')
+			assert.equal(mergedTurns[0]!.speaker, '远端-1')
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('rejects oversized rows before ASR inference and bounds drift on short rows in buildLocalizedAsrTake', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-repair-take-bounds-'))
+		try {
+			const wavPath = join(dir, 'long.wav')
+			const longAsset = writePcm16MonoWav(wavPath, makeToneSamples(320_000)) // 20s > 15s cap
+			const longPieces = tokenizeLosslessPieces('这是一段超过十五秒的长语音发言记录。')
+			const longBlock: MediaBlock = {
+				track: 'remote',
+				seq: 1,
+				region: 0,
+				first: 0,
+				pcm: [0, 320_000],
+				pieces: longPieces,
+				est: longPieces.map((_, i) => [
+					Math.round((i * 320_000) / longPieces.length),
+					Math.round(((i + 1) * 320_000) / longPieces.length),
+				]),
+			}
+			const longClips: TimelineClip[] = [
+				{ track: 'remote', kind: 'asset', key: 'primary', basis: 'a', value: longAsset },
+				{
+					track: 'remote',
+					kind: 'cut.auto',
+					key: 'b-1',
+					basis: 'c1',
+					value: {
+						base: [0, longPieces.length],
+						starts: [
+							{ id: 't-long', at: 0, voice: '远端-1', confidence: 0.5, flags: ['low_margin'] },
+						],
+					},
+				},
+			]
+			let inferCalls = 0
+			const tooLong = await buildLocalizedAsrTake({
+				turnId: 't-long',
+				blocks: [longBlock],
+				clips: longClips,
+				fencedTurnIds: new Set(),
+				wavPath,
+				transcribeClip: async () => {
+					inferCalls += 1
+					return { text: '截断的前十五秒。' }
+				},
+			})
+			assert.deepEqual(tooLong, { ok: false, error: 'ROW_TOO_LONG' })
+			assert.equal(inferCalls, 0, 'oversized row must be rejected BEFORE calling ASR')
+
+			const shortWavPath = join(dir, 'short.wav')
+			const shortAsset = writePcm16MonoWav(shortWavPath, makeToneSamples(16_000))
+			const shortPieces = tokenizeLosslessPieces('好的')
+			const shortBlock: MediaBlock = {
+				track: 'remote',
+				seq: 1,
+				region: 0,
+				first: 0,
+				pcm: [0, 16_000],
+				pieces: shortPieces,
+				est: shortPieces.map((_, i) => [i * 8_000, (i + 1) * 8_000]),
+			}
+			const shortClips: TimelineClip[] = [
+				{ track: 'remote', kind: 'asset', key: 'primary', basis: 'a', value: shortAsset },
+				{
+					track: 'remote',
+					kind: 'cut.auto',
+					key: 'b-1',
+					basis: 'c1',
+					value: {
+						base: [0, shortPieces.length],
+						starts: [
+							{ id: 't-short', at: 0, voice: '远端-1', confidence: 0.5, flags: ['low_margin'] },
+						],
+					},
+				},
+			]
+			const shortDrift = await buildLocalizedAsrTake({
+				turnId: 't-short',
+				blocks: [shortBlock],
+				clips: shortClips,
+				fencedTurnIds: new Set(),
+				wavPath: shortWavPath,
+				transcribeClip: async () => ({ text: '这是一段凭空幻觉出来的很长很长的上下文泄漏内容' }),
+			})
+			assert.deepEqual(shortDrift, { ok: false, error: 'DRIFT_REJECTED' })
 		} finally {
 			rmSync(dir, { recursive: true, force: true })
 		}
