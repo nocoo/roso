@@ -1501,14 +1501,14 @@ describe('MeetingOrchestrator', () => {
 			orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
 			assert.deepEqual(diarPcmOffsets, [0])
 
-			// 1. Nemotron reports diarization segments (with overlap on 远端-3)
+			// 1. Nemotron reports sample-indexed Batch with clean speech (0..1.2s) and partial simultaneous overlap (1.2..2.4s)
 			emitDiar({
-				type: 'diar_segment',
-				startMs: 0,
-				endMs: 1200,
-				localSpeaker: 0,
-				globalSpeaker: '远端-1',
-				overlap: false,
+				type: 'batch',
+				seq: 1,
+				lo: 0,
+				hi: 19200,
+				activity: [[0, 19200, 'e0:s0']],
+				assignments: [['e0:s0', '远端-1']],
 			})
 
 			// Live hypothesis caption reflects clean diarization speaker hint with entity alias
@@ -1526,25 +1526,24 @@ describe('MeetingOrchestrator', () => {
 				'远端-1 (刘伟)',
 			)
 
+			// Batch 2: 1.2s..2.4s (19200..38400) has 远端-3 sole-active on 22400..38400 (>70% clean) + brief overlap with e0:s0 on 19200..22400
 			emitDiar({
-				type: 'diar_segment',
-				startMs: 1200,
-				endMs: 2400,
-				localSpeaker: 1,
-				globalSpeaker: '远端-3',
-				overlap: true,
-			})
-
-			// 2. Speaker change emits telemetry without issuing legacy forceSplit commands into STT
-			emitDiar({
-				type: 'speaker_change',
-				atMs: 1200,
-				fromSpeaker: '远端-1',
-				toSpeaker: '远端-3',
+				type: 'batch',
+				seq: 2,
+				lo: 19200,
+				hi: 38400,
+				activity: [
+					[19200, 38400, 'e0:s1'],
+					[19200, 22400, 'e0:s0'],
+				],
+				assignments: [
+					['e0:s0', '远端-1'],
+					['e0:s1', '远端-3'],
+				],
 			})
 			assert.ok(events.some((e) => e.type === 'telemetry_event' && e.entry.kind === 'diarization'))
 
-			// 3. Admitted turns align cleanly to sample-indexed diarization evidence + overlap flag
+			// 2. Admitted turns align cleanly to sample-indexed Batch evidence + real simultaneous overlap flag
 			emitRemoteStt({
 				type: 'final',
 				track: 'remote',
@@ -1561,29 +1560,15 @@ describe('MeetingOrchestrator', () => {
 				startMs: 1250,
 				endMs: 2300,
 			})
-			const turnsBeforeMerge = vault.getMeeting(mtg.id)?.turns ?? []
-			assert.equal(turnsBeforeMerge[0]?.speaker, '远端-1 (刘伟)')
-			assert.equal(turnsBeforeMerge[0]?.overlap, undefined)
-			assert.equal(turnsBeforeMerge[1]?.speaker, '远端-3')
-			assert.equal(turnsBeforeMerge[1]?.overlap, true)
+			const turns = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.equal(turns[0]?.speaker, '远端-1 (刘伟)')
+			assert.equal(turns[0]?.overlap, undefined)
+			assert.equal(turns[1]?.speaker, '远端-3')
+			assert.equal(turns[1]?.overlap, true)
 
-			// 4. Retroactive voiceprint merge: 远端-3 -> 远端-1 unifies history turns with entity name
-			emitDiar({
-				type: 'speaker_merged',
-				fromSpeaker: '远端-3',
-				intoSpeaker: '远端-1',
-				similarity: 0.942,
-			})
-			const turnsAfterMerge = vault.getMeeting(mtg.id)?.turns ?? []
-			assert.equal(turnsAfterMerge[1]?.speaker, '远端-1 (刘伟)')
-			assert.ok(
-				events.some(
-					(e) =>
-						e.type === 'telemetry_event' &&
-						e.entry.kind === 'diarization' &&
-						e.entry.label === '声纹槽位归并',
-				),
-			)
+			// 3. Subsequent frame feeds exact sample offset (1600) rather than ms
+			orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
+			assert.deepEqual(diarPcmOffsets, [0, 1600])
 
 			const ended = await orch.endMeeting(mtg.id)
 			assert.equal(ended.status, 'completed')
@@ -1743,22 +1728,22 @@ describe('MeetingOrchestrator', () => {
 			// Feed audio so remote.wav exists on disk
 			orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(16000 * 3).fill(1200))
 
-			// Contiguous diar_segment coalescing + diarizer error event + unexpected disconnect reconnect
+			// Contiguous Batch ingestion + diarizer error event + unexpected disconnect reconnect
 			diarEmit?.({
-				type: 'diar_segment',
-				startMs: 0,
-				endMs: 1200,
-				localSpeaker: 0,
-				globalSpeaker: '远端-1',
-				overlap: false,
+				type: 'batch',
+				seq: 1,
+				lo: 0,
+				hi: 19200,
+				activity: [[0, 19200, 'e0:s0']],
+				assignments: [['e0:s0', '远端-1']],
 			})
 			diarEmit?.({
-				type: 'diar_segment',
-				startMs: 1300,
-				endMs: 3000,
-				localSpeaker: 0,
-				globalSpeaker: '远端-1',
-				overlap: false,
+				type: 'batch',
+				seq: 2,
+				lo: 19200,
+				hi: 48000,
+				activity: [[20800, 48000, 'e0:s0']],
+				assignments: [['e0:s0', '远端-1']],
 			})
 			diarEmit?.({ type: 'error', message: 'Metal command buffer error' })
 			diarClose?.({ code: 1011, intentional: false })
@@ -4432,14 +4417,14 @@ describe('MeetingOrchestrator', () => {
 			}
 			assert.equal(vault.getMeeting(mtg.id)?.turns.length, 0)
 
-			// 2. Diarization catches up -> immediately admits block with explicit tail and no internal fields exposed
+			// 2. Diarization Batch catches up -> immediately admits block with explicit tail and no internal fields exposed
 			emitDiar({
-				type: 'diar_segment',
-				startMs: 0,
-				endMs: 2200,
-				localSpeaker: 0,
-				globalSpeaker: '远端-2',
-				overlap: false,
+				type: 'batch',
+				seq: 1,
+				lo: 0,
+				hi: 35200,
+				activity: [[0, 35200, 'e0:s0']],
+				assignments: [['e0:s0', '远端-2']],
 			})
 			await new Promise((r) => setTimeout(r, 30))
 
@@ -4481,12 +4466,12 @@ describe('MeetingOrchestrator', () => {
 				orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(1600).fill(0))
 			}
 			emitDiar({
-				type: 'diar_segment',
-				startMs: 4200,
-				endMs: 6500,
-				localSpeaker: 1,
-				globalSpeaker: '远端-1',
-				overlap: false,
+				type: 'batch',
+				seq: 1,
+				lo: 67200,
+				hi: 104000,
+				activity: [[67200, 104000, 'e0:s1']],
+				assignments: [['e0:s1', '远端-1']],
 			})
 			const afterResume = vault.getMeeting(mtg.id)?.turns ?? []
 			assert.equal(afterResume.length, 2)

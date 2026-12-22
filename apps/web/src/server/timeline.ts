@@ -30,8 +30,6 @@ export interface DiarSnapshot {
 	covered: SampleSpan[]
 	activity: DiarActivity[]
 	assignments: DiarAssignment[]
-	/** Slice 1 transition only (deleted when Kiwy switches to Batch in Slice 2). */
-	legacyOverlapSpans?: SampleSpan[]
 }
 
 export type CutFlag = 'mixed' | 'overlap' | 'low_margin' | 'no_punct' | 'uncovered' | 'ambiguous'
@@ -451,8 +449,6 @@ export interface AcousticWindowSweep {
 	distinctCleanVoices: string[]
 	/** Ordered clean sole-active spans for verified voices. */
 	cleanVoiceSpans: Array<{ lo: number; hi: number; voice: string }>
-	/** Slice 1 transition hint for legacy diar_segment(overlap:true); deleted in Slice 2. */
-	legacyOverlapVoiceHint?: string | null
 }
 
 const MIN_MIXED_VOICE_SAMPLES = Math.round(0.16 * TIMELINE_SAMPLE_RATE) // 160ms
@@ -565,17 +561,10 @@ export function sweepAcousticWindow(
 		intersectSpans(normalizeSpans(simultaneousRaw), denomSpans),
 	)
 
-	const legacyOverlapNorm =
-		diar.legacyOverlapSpans && diar.legacyOverlapSpans.length > 0
-			? normalizeSpans(diar.legacyOverlapSpans)
-			: []
-	const cleanDenomSpans =
-		legacyOverlapNorm.length > 0 ? subtractSpans(denomSpans, legacyOverlapNorm) : denomSpans
-
 	const soleVoiceSamples = new Map<string, number>()
 	const voicedCleanSpans: Array<{ lo: number; hi: number; voice: string }> = []
 	for (const seg of cleanVoiceRaw) {
-		const clipped = intersectSpans([[seg.lo, seg.hi]], cleanDenomSpans)
+		const clipped = intersectSpans([[seg.lo, seg.hi]], denomSpans)
 		let dur = 0
 		for (const [cLo, cHi] of clipped) {
 			if (cHi > cLo) {
@@ -585,27 +574,6 @@ export function sweepAcousticWindow(
 		}
 		if (dur > 0) {
 			soleVoiceSamples.set(seg.voice, (soleVoiceSamples.get(seg.voice) ?? 0) + dur)
-		}
-	}
-
-	let effectiveSimultaneous = simultaneousSamples
-	let legacyOverlapVoiceHint: string | null = null
-	if (legacyOverlapNorm.length > 0) {
-		const legacyOverlapDur = totalSpanDuration(intersectSpans(legacyOverlapNorm, denomSpans))
-		effectiveSimultaneous = Math.max(effectiveSimultaneous, legacyOverlapDur)
-		if (soleVoiceSamples.size === 0 && cleanVoiceRaw.length > 0) {
-			const hintTotals = new Map<string, number>()
-			for (const seg of cleanVoiceRaw) {
-				const d = totalSpanDuration(intersectSpans([[seg.lo, seg.hi]], denomSpans))
-				if (d > 0) hintTotals.set(seg.voice, (hintTotals.get(seg.voice) ?? 0) + d)
-			}
-			let bestDur = 0
-			for (const [v, d] of hintTotals) {
-				if (d > bestDur) {
-					bestDur = d
-					legacyOverlapVoiceHint = v
-				}
-			}
 		}
 	}
 
@@ -619,11 +587,10 @@ export function sweepAcousticWindow(
 	return {
 		denominatorSamples,
 		coveredSamples,
-		simultaneousSamples: effectiveSimultaneous,
+		simultaneousSamples,
 		soleVoiceSamples,
 		distinctCleanVoices,
 		cleanVoiceSpans: voicedCleanSpans,
-		...(legacyOverlapVoiceHint ? { legacyOverlapVoiceHint } : {}),
 	}
 }
 
@@ -845,8 +812,6 @@ export function proposeBlockCuts(input: ProposeBlockCutsInput): CutPlan {
 				stats.margin >= 0.35
 			) {
 				voice = stats.winner
-			} else if (stats.coverage >= 0.9 && segSweep.legacyOverlapVoiceHint) {
-				voice = segSweep.legacyOverlapVoiceHint
 			}
 			overlap = segSweep.simultaneousSamples > 0
 			mixed = segSweep.distinctCleanVoices.length >= 2

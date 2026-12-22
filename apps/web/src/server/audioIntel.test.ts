@@ -7,6 +7,7 @@ import { describe, it } from 'node:test'
 import { WebSocketServer } from 'ws'
 import type { AudioIntelSettings } from '../shared/types.ts'
 import {
+	alignAudioClip,
 	type AtdTickEvent,
 	analyzeTurnAudio,
 	buildDiarizeWsUrl,
@@ -14,6 +15,7 @@ import {
 	connectDiarizationStream,
 	connectTurnDetectionStream,
 	type DiarizationEvent,
+	diarizeAudioClip,
 	encodeDiarizePcmFrame,
 	extractWavClipBuffer,
 	kiwyOriginFromBaseUrl,
@@ -79,12 +81,11 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 			track: 'remote',
 			prefix: '远端',
 			model: 'diarization/default',
-			minSwitchMs: 500,
 		})
 		assert.match(wsUrl, /^ws:\/\/127\.0\.0\.1:37070\/v1\/audio\/diarization\/realtime\?/)
 		assert.match(wsUrl, /model=diarization%2Fdefault/)
 		assert.match(wsUrl, /session_id=mtg\+1%3Aremote/)
-		assert.match(wsUrl, /minSwitchMs=500/)
+		assert.equal(wsUrl.includes('minSwitchMs'), false)
 
 		const wssUrl = buildDiarizeWsUrl('https://kiwy.dev.hexly.ai', {
 			meetingId: 'mtg2',
@@ -98,49 +99,49 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 		assert.equal(
 			parseDiarizationEvent(
 				JSON.stringify({
-					type: 'speaker_active',
-					atMs: 500,
-					localSpeaker: 1,
-					globalSpeaker: '远端-2',
-					overlap: false,
-				}),
-			)?.type,
-			'speaker_active',
-		)
-		assert.equal(
-			parseDiarizationEvent(
-				JSON.stringify({
 					type: 'diar_segment',
 					startMs: 0,
 					endMs: 900,
-					localSpeaker: 0,
 					globalSpeaker: '远端-1',
-					overlap: true,
 				}),
-			)?.type,
-			'diar_segment',
+			),
+			null,
 		)
+		const parsedBatch = parseDiarizationEvent(
+			JSON.stringify({
+				type: 'batch',
+				seq: 1,
+				lo: 0,
+				hi: 14400,
+				activity: [
+					[0, 14400, 'e0:s0'],
+					[4800, 9600, 'e0:s1'],
+				],
+				assignments: [
+					['e0:s0', '远端-1'],
+					['e0:s1', null],
+				],
+			}),
+		)
+		assert.deepEqual(parsedBatch, {
+			type: 'batch',
+			seq: 1,
+			lo: 0,
+			hi: 14400,
+			activity: [
+				[0, 14400, 'e0:s0'],
+				[4800, 9600, 'e0:s1'],
+			],
+			assignments: [
+				['e0:s0', '远端-1'],
+				['e0:s1', null],
+			],
+		})
 		assert.equal(
 			parseDiarizationEvent(
-				JSON.stringify({
-					type: 'speaker_change',
-					atMs: 900,
-					fromSpeaker: '远端-1',
-					toSpeaker: '远端-2',
-				}),
-			)?.type,
-			'speaker_change',
-		)
-		assert.equal(
-			parseDiarizationEvent(
-				JSON.stringify({
-					type: 'speaker_merged',
-					fromSpeaker: '远端-3',
-					intoSpeaker: '远端-1',
-					similarity: 0.94,
-				}),
-			)?.type,
-			'speaker_merged',
+				JSON.stringify({ type: 'batch', seq: 0, lo: 0, hi: 100, activity: [], assignments: [] }),
+			),
+			null,
 		)
 		assert.deepEqual(
 			parseDiarizationEvent(JSON.stringify({ type: 'error', message: 'Metal crash' })),
@@ -303,20 +304,12 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 					offsetsReceived.push(Number(data.readBigUInt64LE(0)))
 					socket.send(
 						JSON.stringify({
-							type: 'diar_segment',
-							startMs: 0,
-							endMs: 640,
-							localSpeaker: 0,
-							globalSpeaker: '远端-1',
-							overlap: false,
-						}),
-					)
-					socket.send(
-						JSON.stringify({
-							type: 'speaker_change',
-							atMs: 640,
-							fromSpeaker: '远端-1',
-							toSpeaker: '远端-2',
+							type: 'batch',
+							seq: 1,
+							lo: 16000,
+							hi: 16320,
+							activity: [[16000, 16320, 'e0:s0']],
+							assignments: [['e0:s0', '远端-1']],
 						}),
 					)
 				} else if (!isBinary && data.toString().includes('flush')) {
@@ -336,15 +329,19 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 				onEvent: (ev) => events.push(ev),
 			})
 			assert.equal(client.isOpen(), true)
-			client.pushPcm(new Int16Array(320).fill(500), 1000)
+			client.pushPcm(new Int16Array(320).fill(500), 16000)
 			await new Promise((r) => setTimeout(r, 40))
 			await client.flush()
 			await client.close()
 			assert.equal(client.isOpen(), false)
 			assert.equal(seenCaller, 'roso')
-			assert.deepEqual(offsetsReceived, [1000])
-			assert.equal(events.length, 2)
-			assert.equal(events[1]?.type, 'speaker_change')
+			assert.deepEqual(offsetsReceived, [16000])
+			assert.equal(events.length, 1)
+			assert.equal(events[0]?.type, 'batch')
+			if (events[0]?.type === 'batch') {
+				assert.equal(events[0].lo, 16000)
+				assert.equal(events[0].hi, 16320)
+			}
 		} finally {
 			wss.close()
 		}
@@ -540,5 +537,85 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 
 		const off = offlineAudioIntelHealth({ ...baseCfg, enabled: false }, 'http://127.0.0.1:37070/v1')
 		assert.equal(off.profile, 'off')
+	})
+
+	it('calls Kiwy /v1/audio/diarization and /v1/audio/alignments for targeted post-meeting repair clips', async () => {
+		const wav = makeTestWav(2_000)
+		const diarRes = await diarizeAudioClip({
+			kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
+			wavBuffer: wav,
+			prefix: '远端',
+			fetchFn: (async () =>
+				new Response(
+					JSON.stringify({
+						model: 'nemotron-3-diarization-8bit',
+						duration: 2.0,
+						sampleRate: 16000,
+						samples: 32000,
+						activity: [
+							[0, 16000, 'e0:s0'],
+							[16000, 32000, 'e0:s1'],
+						],
+						assignments: [
+							['e0:s0', '远端-1'],
+							['e0:s1', '远端-2'],
+						],
+					}),
+					{ status: 200 },
+				)) as typeof fetch,
+		})
+		assert.equal(diarRes.samples, 32000)
+		assert.equal(diarRes.activity.length, 2)
+		assert.deepEqual(diarRes.assignments[0], ['e0:s0', '远端-1'])
+
+		await assert.rejects(
+			() =>
+				diarizeAudioClip({
+					kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
+					wavBuffer: wav,
+					fetchFn: (async () =>
+						new Response(JSON.stringify({ error: { message: 'Worker busy' } }), {
+							status: 503,
+						})) as typeof fetch,
+				}),
+			/Worker busy/,
+		)
+
+		const alignRes = await alignAudioClip({
+			kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
+			wavBuffer: wav,
+			units: ['Hello', 'world'],
+			language: 'English',
+			fetchFn: (async () =>
+				new Response(
+					JSON.stringify({
+						model: 'qwen3-forced-aligner-0.6b-bf16',
+						duration: 2.0,
+						repaired: false,
+						units: [
+							{ text: 'Hello', start: 0.1, end: 0.8 },
+							{ text: 'world', start: 0.9, end: 1.7 },
+						],
+					}),
+					{ status: 200 },
+				)) as typeof fetch,
+		})
+		assert.equal(alignRes.repaired, false)
+		assert.equal(alignRes.units.length, 2)
+		assert.equal(alignRes.units[1]?.endSec, 1.7)
+
+		await assert.rejects(
+			() =>
+				alignAudioClip({
+					kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
+					wavBuffer: wav,
+					units: ['Hello'],
+					fetchFn: (async () =>
+						new Response(JSON.stringify({ error: { message: 'Audio exceeds 300s' } }), {
+							status: 400,
+						})) as typeof fetch,
+				}),
+			/Audio exceeds 300s/,
+		)
 	})
 })

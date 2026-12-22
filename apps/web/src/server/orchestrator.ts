@@ -3370,63 +3370,11 @@ export class MeetingOrchestrator {
 			return
 		}
 
-		if (ev.type === 'speaker_active') {
-			return
-		}
-
-		if (ev.type === 'diar_segment') {
-			const admitted = session.captures[session.diarTrack].pushLegacyDiarSegment(ev)
+		if (ev.type === 'batch') {
+			const admitted = session.captures[session.diarTrack].pushDiarBatch(ev)
 			if (admitted.length > 0) {
 				this.commitAdmittedBatches(session, session.diarTrack, admitted)
 			}
-			return
-		}
-
-		if (ev.type === 'speaker_change') {
-			this.emitTelemetry({
-				kind: 'diarization',
-				status: 'ok',
-				label: '检测到说话人变化',
-				detail: `${ev.fromSpeaker} → ${ev.toSpeaker}`,
-				model: 'nemotron-3-8bit',
-				meetingId: session.meetingId,
-			})
-			return
-		}
-
-		if (ev.type === 'speaker_merged') {
-			session.captures[session.diarTrack].remapVoice(ev.fromSpeaker, ev.intoSpeaker)
-			const existingOverride = session.speakerOverrides.get(ev.fromSpeaker)
-			if (existingOverride && !session.speakerOverrides.has(ev.intoSpeaker)) {
-				session.speakerOverrides.set(ev.intoSpeaker, existingOverride)
-			}
-			session.speakerOverrides.delete(ev.fromSpeaker)
-
-			const fresh = this.vault.getMeeting(session.meetingId)
-			if (fresh) {
-				const speakerUpdates: Array<{ id: string; speaker: string }> = []
-				const targetSpeaker = formatSpeakerWithEntities(ev.intoSpeaker, fresh.workspace.entities)
-				for (const turn of fresh.turns) {
-					const base = turn.speaker.replace(/\s*\([^)]*\)\s*$/, '').trim()
-					if (base !== ev.fromSpeaker || turn.speaker === targetSpeaker) continue
-					speakerUpdates.push({ id: turn.id, speaker: targetSpeaker })
-				}
-				if (speakerUpdates.length > 0) {
-					const nextTurns = this.vault.updateTurnSpeakersBatch(session.meetingId, speakerUpdates, {
-						deferDerived: !session.paused,
-						source: 'ai',
-					})
-					this.emit({ type: 'transcript_updated', meetingId: session.meetingId, turns: nextTurns })
-				}
-			}
-			this.emitTelemetry({
-				kind: 'diarization',
-				status: 'ok',
-				label: '声纹槽位归并',
-				detail: `${ev.fromSpeaker} → ${ev.intoSpeaker} · ${Math.round(ev.similarity * 100)}%`,
-				model: 'nemotron-3-8bit',
-				meetingId: session.meetingId,
-			})
 		}
 	}
 
@@ -3579,7 +3527,8 @@ export class MeetingOrchestrator {
 				}
 			}
 			if (session.diarTrack === 'mic' && session.diarizer) {
-				session.diarizer.pushPcm(pcm16, Math.max(0, endMs - frameMs))
+				const startSample = Math.max(0, session.micWriter.samplesWritten - pcm16.length)
+				session.diarizer.pushPcm(pcm16, startSample)
 				session.diarUsage.audioMs += frameMs
 				session.diarUsage.inputBytes += pcm16.byteLength
 			}
@@ -3611,7 +3560,8 @@ export class MeetingOrchestrator {
 				}
 			}
 			if (session.diarTrack === 'remote' && session.diarizer) {
-				session.diarizer.pushPcm(pcm16, Math.max(0, endMs - frameMs))
+				const startSample = Math.max(0, session.remoteWriter.samplesWritten - pcm16.length)
+				session.diarizer.pushPcm(pcm16, startSample)
 				session.diarUsage.audioMs += frameMs
 				session.diarUsage.inputBytes += pcm16.byteLength
 			}

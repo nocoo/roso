@@ -131,12 +131,13 @@ export class TrackCaptureController {
 	private lastVoicedSample: number
 	private candidate: ClosedCandidate | null = null
 
-	// Acoustic evidence for the unresolved tail (supports both legacy diar_segment and Slice 2 Batch)
+	// Acoustic evidence for the unresolved tail (sample-indexed Kiwy Batch stream)
 	private diarObserverEpoch = 0
+	private diarExpectedSeq = 1
+	private diarLastHi = 0
 	private diarCoveredThroughSample = 0
 	private diarCoveredSpans: SampleSpan[] = []
 	private diarActivity: DiarActivity[] = []
-	private diarLegacyOverlapSpans: SampleSpan[] = []
 	private diarAssignments = new Map<string, string | null>()
 	private latestCleanSpeakerHint: string | null = null
 
@@ -182,6 +183,8 @@ export class TrackCaptureController {
 	 */
 	advanceDiarObserverEpoch(): void {
 		this.diarObserverEpoch += 1
+		this.diarExpectedSeq = 1
+		this.diarLastHi = this.samplesWritten
 	}
 
 	get diarFrontierSamples(): number {
@@ -371,9 +374,12 @@ export class TrackCaptureController {
 	}
 
 	/**
-	 * Ingest a Kiwy Batch (Slice 2 wire contract) or adapted Slice 1 diar_segment observation.
+	 * Ingest a sample-indexed Kiwy Batch observation (`lo..hi` half-open samples, epoch-namespaced runs).
+	 * Enforces strictly increasing seq within an observer epoch; gaps or out-of-order batches restart
+	 * the local run namespace and leave missing intervals uncovered.
 	 */
 	pushDiarBatch(batch: {
+		seq?: number
 		lo: number
 		hi: number
 		activity: readonly DiarActivity[]
@@ -381,25 +387,35 @@ export class TrackCaptureController {
 	}): AdmittedMediaBatch[] {
 		const lo = Math.max(0, Math.round(batch.lo))
 		const hi = Math.max(lo, Math.round(batch.hi))
+		if (batch.seq !== undefined) {
+			if (batch.seq !== this.diarExpectedSeq || (hi > lo && lo < this.diarLastHi)) {
+				this.diarObserverEpoch += 1
+			}
+			this.diarExpectedSeq = batch.seq + 1
+		}
 		if (hi > lo) {
-			this.diarCoveredSpans.push([lo, hi])
+			const clampedHi = Math.min(hi, Math.max(this.samplesWritten, hi))
+			this.diarCoveredSpans.push([lo, clampedHi])
 			this.diarCoveredSpans = normalizeSpans(this.diarCoveredSpans)
 			if (this.diarCoveredSpans.length > MAX_RETAINED_COVERAGE) {
 				this.diarCoveredSpans.splice(0, this.diarCoveredSpans.length - MAX_RETAINED_COVERAGE)
 			}
-			this.diarCoveredThroughSample = Math.max(this.diarCoveredThroughSample, hi)
+			this.diarCoveredThroughSample = Math.max(this.diarCoveredThroughSample, clampedHi)
+			this.diarLastHi = Math.max(this.diarLastHi, clampedHi)
 		}
 
+		const ns = (run: string) => `o${this.diarObserverEpoch}:${run}`
 		for (const [run, voice] of batch.assignments) {
-			this.diarAssignments.set(run, voice)
+			this.diarAssignments.set(ns(run), voice)
 		}
 
 		for (const [aLo, aHi, run] of batch.activity) {
-			const s0 = Math.max(0, Math.round(aLo))
-			const s1 = Math.max(s0, Math.round(aHi))
+			const s0 = Math.max(lo, Math.round(aLo))
+			const s1 = Math.min(hi, Math.round(aHi))
 			if (s1 <= s0) continue
-			this.diarActivity.push([s0, s1, run])
-			const assigned = this.diarAssignments.get(run) ?? null
+			const namespaced = ns(run)
+			this.diarActivity.push([s0, s1, namespaced])
+			const assigned = this.diarAssignments.get(namespaced) ?? null
 			if (assigned) {
 				this.latestCleanSpeakerHint = assigned
 			}
@@ -409,51 +425,6 @@ export class TrackCaptureController {
 		}
 
 		return this.drainEligibleCandidates()
-	}
-
-	/**
-	 * Slice 1 compatibility shim: convert a legacy Kiwy diar_segment (ms) into sample-indexed evidence.
-	 */
-	pushLegacyDiarSegment(seg: {
-		startMs: number
-		endMs: number
-		globalSpeaker: string
-		overlap: boolean
-	}): AdmittedMediaBatch[] {
-		const lo = msToSamples(seg.startMs)
-		const hi = Math.max(lo, msToSamples(seg.endMs))
-		if (hi <= lo) return []
-		const run = `legacy:${this.diarObserverEpoch}:${this.region}:${seg.globalSpeaker}`
-		if (seg.overlap) {
-			this.diarLegacyOverlapSpans.push([lo, hi])
-			this.diarLegacyOverlapSpans = normalizeSpans(this.diarLegacyOverlapSpans)
-			if (this.diarLegacyOverlapSpans.length > MAX_RETAINED_COVERAGE) {
-				this.diarLegacyOverlapSpans.splice(
-					0,
-					this.diarLegacyOverlapSpans.length - MAX_RETAINED_COVERAGE,
-				)
-			}
-		}
-		return this.pushDiarBatch({
-			lo,
-			hi,
-			activity: [[lo, hi, run]],
-			assignments: [[run, seg.globalSpeaker]],
-		})
-	}
-
-	/**
-	 * Remap a speaker label inside retained assignments when legacy Kiwy emits speaker_merged.
-	 */
-	remapVoice(fromVoice: string, intoVoice: string): void {
-		for (const [run, voice] of this.diarAssignments) {
-			if (voice === fromVoice) {
-				this.diarAssignments.set(run, intoVoice)
-			}
-		}
-		if (this.latestCleanSpeakerHint === fromVoice) {
-			this.latestCleanSpeakerHint = intoVoice
-		}
 	}
 
 	/**
@@ -825,9 +796,6 @@ export class TrackCaptureController {
 		if (this.diarCoveredSpans.length > 32) {
 			this.diarCoveredSpans = this.diarCoveredSpans.filter(([, hi]) => hi > evictBefore)
 		}
-		if (this.diarLegacyOverlapSpans.length > 32) {
-			this.diarLegacyOverlapSpans = this.diarLegacyOverlapSpans.filter(([, hi]) => hi > evictBefore)
-		}
 
 		return {
 			block,
@@ -860,17 +828,10 @@ export class TrackCaptureController {
 		for (const run of referencedRuns) {
 			assignments.push([run, this.diarAssignments.get(run) ?? null])
 		}
-		const legacyOverlapSpans: SampleSpan[] = []
-		for (const [lo, hi] of this.diarLegacyOverlapSpans) {
-			const oLo = Math.max(wLo, lo)
-			const oHi = Math.min(wHi, hi)
-			if (oHi > oLo) legacyOverlapSpans.push([oLo, oHi])
-		}
 		return {
 			covered,
 			activity,
 			assignments,
-			...(legacyOverlapSpans.length > 0 ? { legacyOverlapSpans } : {}),
 		}
 	}
 }

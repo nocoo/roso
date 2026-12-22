@@ -49,41 +49,17 @@ export interface TurnDetectionStreamClient {
 	isOpen(): boolean
 }
 
-export interface DiarizationSegment {
-	startMs: number
-	endMs: number
-	localSpeaker: number
-	globalSpeaker: string
-	overlap: boolean
-}
+export type DiarizationActivityTuple = readonly [lo: number, hi: number, run: string]
+export type DiarizationAssignmentTuple = readonly [run: string, voice: string | null]
 
 export type DiarizationEvent =
 	| {
-			type: 'speaker_active'
-			atMs: number
-			localSpeaker: number
-			globalSpeaker: string
-			overlap: boolean
-	  }
-	| {
-			type: 'diar_segment'
-			startMs: number
-			endMs: number
-			localSpeaker: number
-			globalSpeaker: string
-			overlap: boolean
-	  }
-	| {
-			type: 'speaker_change'
-			atMs: number
-			fromSpeaker: string
-			toSpeaker: string
-	  }
-	| {
-			type: 'speaker_merged'
-			fromSpeaker: string
-			intoSpeaker: string
-			similarity: number
+			type: 'batch'
+			seq: number
+			lo: number
+			hi: number
+			activity: DiarizationActivityTuple[]
+			assignments: DiarizationAssignmentTuple[]
 	  }
 	| {
 			type: 'error'
@@ -91,7 +67,7 @@ export type DiarizationEvent =
 	  }
 
 export interface DiarizationStreamClient {
-	pushPcm(pcm16: Int16Array, offsetMs: number): void
+	pushPcm(pcm16: Int16Array, startSample: number): void
 	flush(): Promise<void>
 	close(): Promise<void>
 	isOpen(): boolean
@@ -108,10 +84,10 @@ export function kiwyOriginFromBaseUrl(baseUrl: string): string {
 	return v1.slice(0, -'/v1'.length)
 }
 
-export function encodeDiarizePcmFrame(offsetMs: number, pcm16: Int16Array): Buffer {
-	const safeOffset = Math.max(0, Math.round(offsetMs))
+export function encodeDiarizePcmFrame(startSample: number, pcm16: Int16Array): Buffer {
+	const safeStart = Math.max(0, Math.round(startSample))
 	const buf = Buffer.allocUnsafe(8 + pcm16.byteLength)
-	buf.writeBigUInt64LE(BigInt(safeOffset), 0)
+	buf.writeBigUInt64LE(BigInt(safeStart), 0)
 	Buffer.from(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength).copy(buf, 8)
 	return buf
 }
@@ -124,7 +100,6 @@ export function buildDiarizeWsUrl(
 		prefix: string
 		model?: string
 		sampleRate?: number
-		minSwitchMs?: number
 	},
 ): string {
 	const v1 = normalizeKiwyV1BaseUrl(kiwyBaseUrl)
@@ -134,9 +109,6 @@ export function buildDiarizeWsUrl(
 	parsed.searchParams.set('session_id', `${options.meetingId}:${options.track}`)
 	parsed.searchParams.set('sampleRate', String(options.sampleRate ?? 16000))
 	parsed.searchParams.set('prefix', options.prefix)
-	if (options.minSwitchMs !== undefined) {
-		parsed.searchParams.set('minSwitchMs', String(options.minSwitchMs))
-	}
 	return parsed.toString()
 }
 
@@ -149,56 +121,57 @@ export function parseDiarizationEvent(raw: string): DiarizationEvent | null {
 	}
 	const type = parsed.type
 	if (
-		type === 'speaker_active' &&
-		typeof parsed.globalSpeaker === 'string' &&
-		typeof parsed.atMs === 'number'
+		type === 'batch' &&
+		typeof parsed.seq === 'number' &&
+		Number.isInteger(parsed.seq) &&
+		parsed.seq >= 1 &&
+		typeof parsed.lo === 'number' &&
+		typeof parsed.hi === 'number' &&
+		Number.isInteger(parsed.lo) &&
+		Number.isInteger(parsed.hi) &&
+		parsed.lo >= 0 &&
+		parsed.hi >= parsed.lo &&
+		Array.isArray(parsed.activity) &&
+		Array.isArray(parsed.assignments)
 	) {
-		return {
-			type,
-			atMs: parsed.atMs,
-			localSpeaker: typeof parsed.localSpeaker === 'number' ? parsed.localSpeaker : 0,
-			globalSpeaker: parsed.globalSpeaker,
-			overlap: Boolean(parsed.overlap),
+		const activity: DiarizationActivityTuple[] = []
+		for (const item of parsed.activity) {
+			if (
+				!Array.isArray(item) ||
+				item.length !== 3 ||
+				typeof item[0] !== 'number' ||
+				typeof item[1] !== 'number' ||
+				!Number.isInteger(item[0]) ||
+				!Number.isInteger(item[1]) ||
+				item[0] < 0 ||
+				item[1] < item[0] ||
+				typeof item[2] !== 'string' ||
+				!item[2]
+			) {
+				return null
+			}
+			activity.push([item[0], item[1], item[2]])
 		}
-	}
-	if (
-		type === 'diar_segment' &&
-		typeof parsed.startMs === 'number' &&
-		typeof parsed.endMs === 'number' &&
-		typeof parsed.globalSpeaker === 'string'
-	) {
-		return {
-			type,
-			startMs: parsed.startMs,
-			endMs: parsed.endMs,
-			localSpeaker: typeof parsed.localSpeaker === 'number' ? parsed.localSpeaker : 0,
-			globalSpeaker: parsed.globalSpeaker,
-			overlap: Boolean(parsed.overlap),
+		const assignments: DiarizationAssignmentTuple[] = []
+		for (const item of parsed.assignments) {
+			if (
+				!Array.isArray(item) ||
+				item.length !== 2 ||
+				typeof item[0] !== 'string' ||
+				!item[0] ||
+				(item[1] !== null && typeof item[1] !== 'string')
+			) {
+				return null
+			}
+			assignments.push([item[0], item[1]])
 		}
-	}
-	if (
-		type === 'speaker_change' &&
-		typeof parsed.atMs === 'number' &&
-		typeof parsed.fromSpeaker === 'string' &&
-		typeof parsed.toSpeaker === 'string'
-	) {
 		return {
-			type,
-			atMs: parsed.atMs,
-			fromSpeaker: parsed.fromSpeaker,
-			toSpeaker: parsed.toSpeaker,
-		}
-	}
-	if (
-		type === 'speaker_merged' &&
-		typeof parsed.fromSpeaker === 'string' &&
-		typeof parsed.intoSpeaker === 'string'
-	) {
-		return {
-			type,
-			fromSpeaker: parsed.fromSpeaker,
-			intoSpeaker: parsed.intoSpeaker,
-			similarity: typeof parsed.similarity === 'number' ? parsed.similarity : 0,
+			type: 'batch',
+			seq: parsed.seq,
+			lo: parsed.lo,
+			hi: parsed.hi,
+			activity,
+			assignments,
 		}
 	}
 	if (type === 'error' && typeof parsed.message === 'string') {
@@ -613,7 +586,6 @@ export async function connectDiarizationStream(options: {
 	track: AudioTrack
 	prefix: string
 	sampleRate?: number
-	minSwitchMs?: number
 	connectTimeoutMs?: number
 	onEvent: (event: DiarizationEvent) => void
 	onClose?: (info: { code: number; intentional: boolean }) => void
@@ -666,9 +638,9 @@ export async function connectDiarizationStream(options: {
 	})
 
 	return {
-		pushPcm(pcm16, offsetMs) {
+		pushPcm(pcm16, startSample) {
 			if (ws.readyState !== WebSocket.OPEN || pcm16.length === 0) return
-			ws.send(encodeDiarizePcmFrame(offsetMs, pcm16))
+			ws.send(encodeDiarizePcmFrame(startSample, pcm16))
 		},
 		async flush() {
 			if (ws.readyState !== WebSocket.OPEN) return
@@ -702,6 +674,169 @@ export async function connectDiarizationStream(options: {
 		isOpen() {
 			return ws.readyState === WebSocket.OPEN
 		},
+	}
+}
+
+export interface KiwyBatchDiarizationClipResult {
+	model: string
+	durationSec: number
+	sampleRate: number
+	samples: number
+	activity: DiarizationActivityTuple[]
+	assignments: DiarizationAssignmentTuple[]
+}
+
+/**
+ * Call Kiwy POST /v1/audio/diarization on a sliced WAV clip (used by targeted post-meeting repair).
+ */
+export async function diarizeAudioClip(options: {
+	kiwyBaseUrl: string
+	model?: string
+	wavBuffer: Buffer
+	prefix?: string
+	timeoutMs?: number
+	fetchFn?: typeof fetch
+}): Promise<KiwyBatchDiarizationClipResult> {
+	const v1 = normalizeKiwyV1BaseUrl(options.kiwyBaseUrl)
+	const fetchImpl = options.fetchFn ?? fetch
+	const form = new FormData()
+	form.append(
+		'file',
+		new Blob([new Uint8Array(options.wavBuffer)], { type: 'audio/wav' }),
+		'clip.wav',
+	)
+	form.append('model', options.model?.trim() || 'diarization/default')
+	if (options.prefix?.trim()) {
+		form.append('prefix', options.prefix.trim())
+	}
+	const res = await fetchImpl(`${v1}/audio/diarization`, {
+		method: 'POST',
+		headers: { 'X-Kiwy-Caller': 'roso' },
+		body: form,
+		signal: AbortSignal.timeout(options.timeoutMs ?? 10_000),
+	})
+	if (!res.ok) {
+		const errBody = (await res.json().catch(() => null)) as {
+			error?: { message?: string }
+		} | null
+		throw new Error(errBody?.error?.message || `Kiwy diarization HTTP ${res.status}`)
+	}
+	const body = (await res.json()) as {
+		model?: string
+		duration?: number
+		sampleRate?: number
+		samples?: number
+		activity?: unknown[]
+		assignments?: unknown[]
+	}
+	const activity: DiarizationActivityTuple[] = []
+	for (const row of Array.isArray(body.activity) ? body.activity : []) {
+		if (
+			Array.isArray(row) &&
+			row.length === 3 &&
+			typeof row[0] === 'number' &&
+			typeof row[1] === 'number' &&
+			typeof row[2] === 'string' &&
+			row[1] > row[0]
+		) {
+			activity.push([Math.round(row[0]), Math.round(row[1]), row[2]])
+		}
+	}
+	const assignments: DiarizationAssignmentTuple[] = []
+	for (const row of Array.isArray(body.assignments) ? body.assignments : []) {
+		if (
+			Array.isArray(row) &&
+			row.length === 2 &&
+			typeof row[0] === 'string' &&
+			(row[1] === null || typeof row[1] === 'string')
+		) {
+			assignments.push([row[0], row[1]])
+		}
+	}
+	return {
+		model: body.model || options.model || 'diarization/default',
+		durationSec: Number(body.duration ?? 0),
+		sampleRate: Number(body.sampleRate ?? 16000),
+		samples: Number(body.samples ?? 0),
+		activity,
+		assignments,
+	}
+}
+
+export interface KiwyAlignmentUnitResult {
+	text: string
+	startSec: number
+	endSec: number
+}
+
+export interface KiwyAlignmentClipResult {
+	model: string
+	durationSec: number
+	units: KiwyAlignmentUnitResult[]
+	repaired: boolean
+}
+
+/**
+ * Call Kiwy POST /v1/audio/alignments on a <= 300s WAV clip with exact lexical units.
+ */
+export async function alignAudioClip(options: {
+	kiwyBaseUrl: string
+	model?: string
+	wavBuffer: Buffer
+	units: readonly string[]
+	language?: string
+	timeoutMs?: number
+	fetchFn?: typeof fetch
+}): Promise<KiwyAlignmentClipResult> {
+	const v1 = normalizeKiwyV1BaseUrl(options.kiwyBaseUrl)
+	const fetchImpl = options.fetchFn ?? fetch
+	const form = new FormData()
+	form.append(
+		'file',
+		new Blob([new Uint8Array(options.wavBuffer)], { type: 'audio/wav' }),
+		'clip.wav',
+	)
+	form.append('model', options.model?.trim() || 'alignment/default')
+	form.append('units', JSON.stringify(options.units))
+	if (options.language?.trim()) {
+		form.append('language', options.language.trim())
+	}
+	const res = await fetchImpl(`${v1}/audio/alignments`, {
+		method: 'POST',
+		headers: { 'X-Kiwy-Caller': 'roso' },
+		body: form,
+		signal: AbortSignal.timeout(options.timeoutMs ?? 10_000),
+	})
+	if (!res.ok) {
+		const errBody = (await res.json().catch(() => null)) as {
+			error?: { message?: string }
+		} | null
+		throw new Error(errBody?.error?.message || `Kiwy alignment HTTP ${res.status}`)
+	}
+	const body = (await res.json()) as {
+		model?: string
+		duration?: number
+		repaired?: boolean
+		diagnostics?: { repaired?: boolean }
+		units?: Array<{ text?: string; start?: number; end?: number }>
+	}
+	const units: KiwyAlignmentUnitResult[] = []
+	for (const u of Array.isArray(body.units) ? body.units : []) {
+		if (
+			typeof u.text === 'string' &&
+			typeof u.start === 'number' &&
+			typeof u.end === 'number' &&
+			Number.isFinite(u.start) &&
+			Number.isFinite(u.end)
+		) {
+			units.push({ text: u.text, startSec: u.start, endSec: u.end })
+		}
+	}
+	return {
+		model: body.model || options.model || 'alignment/default',
+		durationSec: Number(body.duration ?? 0),
+		units,
+		repaired: Boolean(body.repaired || body.diagnostics?.repaired),
 	}
 }
 
