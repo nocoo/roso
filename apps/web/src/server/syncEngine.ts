@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import {
 	existsSync,
 	mkdirSync,
@@ -1014,11 +1014,11 @@ export class CloudSyncEngine {
 					return
 				}
 				if (sourceTurn) {
-					const sameTrack = target.track === sourceTurn.track
-					const closeTiming =
-						Math.abs(target.startMs - sourceTurn.startMs) <= 2000 &&
-						Math.abs(target.endMs - sourceTurn.endMs) <= 2000
-					if (!sameTrack || !closeTiming) {
+					const sameAnchor =
+						target.track === sourceTurn.track &&
+						target.startMs === sourceTurn.startMs &&
+						target.endMs === sourceTurn.endMs
+					if (!sameAnchor) {
 						droppedLosingAnnotations.push(ann)
 						return
 					}
@@ -1164,18 +1164,15 @@ export class CloudSyncEngine {
 
 		// Preserve losing edits losslessly without exceeding meeting_docs quotas
 		if (privateLosingTranscriptBundle) {
-			try {
-				this.getVault().setSyncMeta(
-					`conflict_nle_archive:${local.meeting.id}`,
-					JSON.stringify({
-						capturedAt: new Date().toISOString(),
-						winnerSide: preferRemote ? 'remote' : 'local',
-						losing: privateLosingTranscriptBundle,
-					}),
-				)
-			} catch {
-				// Best-effort private archive in sync_meta
-			}
+			const archiveStamp = `${new Date().toISOString()}-${randomUUID().slice(0, 8)}`
+			this.getVault().setSyncMeta(
+				`conflict_nle_archive:${local.meeting.id}:${archiveStamp}`,
+				JSON.stringify({
+					capturedAt: new Date().toISOString(),
+					winnerSide: preferRemote ? 'remote' : 'local',
+					losing: privateLosingTranscriptBundle,
+				}),
+			)
 		}
 		if (Object.keys(conflictLosingSnapshots).length > 0) {
 			const nowIso = new Date().toISOString()

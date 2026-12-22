@@ -631,6 +631,7 @@ export function normalizeIncomingBundleToV3(raw: unknown): SyncedMeetingBundle {
 					base[1] > base[0] &&
 					base[1] <= maxPieces &&
 					Array.isArray(val.starts) &&
+					val.starts.length > 0 &&
 					val.starts.every(
 						(st) =>
 							Boolean(st) &&
@@ -669,7 +670,26 @@ export function normalizeIncomingBundleToV3(raw: unknown): SyncedMeetingBundle {
 					Array.isArray(val.covered) &&
 					val.covered.every(isValidSpan) &&
 					Array.isArray(val.activity) &&
-					Array.isArray(val.assignments)
+					val.activity.every(
+						(act) =>
+							Array.isArray(act) &&
+							act.length === 3 &&
+							Number.isInteger(act[0]) &&
+							Number.isInteger(act[1]) &&
+							act[0] >= 0 &&
+							act[1] >= act[0] &&
+							typeof act[2] === 'string' &&
+							act[2].length > 0,
+					) &&
+					Array.isArray(val.assignments) &&
+					val.assignments.every(
+						(asgn) =>
+							Array.isArray(asgn) &&
+							asgn.length === 2 &&
+							typeof asgn[0] === 'string' &&
+							asgn[0].length > 0 &&
+							(asgn[1] === null || typeof asgn[1] === 'string'),
+					)
 			} else if (clip.kind === 'asset') {
 				payloadOk =
 					typeof val.sampleRate === 'number' &&
@@ -6718,9 +6738,19 @@ export class WorkspaceVault {
 					 WHERE meeting_id = ? AND track = ? AND lane = 'acoustic.diar' AND clip_key = ?`,
 				).get(meetingId, existingBlock.track, clipKey) as { payload_json: string } | undefined
 				const existingEcho = this.stmt(
-					`SELECT 1 AS present FROM meeting_timeline_lanes
+					`SELECT payload_json FROM meeting_timeline_lanes
 					 WHERE meeting_id = ? AND track = ? AND lane = 'take.external' AND clip_key = ?`,
-				).get(meetingId, existingBlock.track, `echo-${clipKey}`) as { present: number } | undefined
+				).get(meetingId, existingBlock.track, `echo-${clipKey}`) as
+					{ payload_json: string } | undefined
+				const expectedEchoJson = input.suppressedEcho
+					? JSON.stringify({
+							base: input.autoPlan.base,
+							pcm: input.block.pcm,
+							pieces: [],
+							times: [],
+							deleted: true,
+						} satisfies AlternateTakeClip)
+					: null
 
 				const samePayload =
 					existingBlock.track === input.block.track &&
@@ -6733,7 +6763,7 @@ export class WorkspaceVault {
 					existingAuto?.payload_json === JSON.stringify(input.autoPlan) &&
 					(existingDiar?.payload_json ?? null) ===
 						(input.diarSnapshot ? JSON.stringify(input.diarSnapshot) : null) &&
-					Boolean(existingEcho) === Boolean(input.suppressedEcho)
+					(existingEcho?.payload_json ?? null) === expectedEchoJson
 				if (!samePayload) {
 					throw new OpenPlatformConflictError(
 						'BLOCK_SEQ_CONFLICT',
@@ -7073,6 +7103,10 @@ export class WorkspaceVault {
 			| { revision: number; turnCount: number; turns: TranscriptTurn[]; progressRewound: boolean }
 			| undefined
 		this.transaction(() => {
+			const existingTurns = this.loadAllTurns(meetingId)
+			const prevById = new Map(existingTurns.map((t) => [t.id, t]))
+			const fencedIds = input.source === 'ai' ? this.getFencedTurnIds(meetingId) : null
+
 			if (input.deletes && input.deletes.length > 0) {
 				const delStmt = this.db.prepare(
 					'DELETE FROM meeting_timeline_lanes WHERE meeting_id = ? AND track = ? AND lane = ? AND clip_key = ?',
@@ -7088,16 +7122,6 @@ export class WorkspaceVault {
 				}
 			}
 			if (input.upserts && input.upserts.length > 0) {
-				const fencedIds = input.source === 'ai' ? this.getFencedTurnIds(meetingId) : null
-				const fencedSpansByTrack: Record<AudioTrack, SampleSpan[]> = { mic: [], remote: [] }
-				if (fencedIds && fencedIds.size > 0) {
-					const cur = this.loadMeetingTimeline(meetingId)
-					for (const diag of composeTimelineWithDiagnostics(cur.blocks, cur.clips)) {
-						if (fencedIds.has(diag.turn.id) && diag.afterPiece > diag.firstPiece) {
-							fencedSpansByTrack[diag.track].push([diag.firstPiece, diag.afterPiece])
-						}
-					}
-				}
 				const upsertStmt = this.db.prepare(
 					`INSERT OR REPLACE INTO meeting_timeline_lanes (
 						meeting_id, track, lane, clip_key, basis, payload_json
@@ -7116,17 +7140,6 @@ export class WorkspaceVault {
 							`Cannot modify immutable timeline lane '${clip.kind}'`,
 						)
 					}
-					if (
-						input.source === 'ai' &&
-						fencedSpansByTrack[clip.track].length > 0 &&
-						'base' in clip.value &&
-						Array.isArray(clip.value.base)
-					) {
-						const [bLo, bHi] = clip.value.base
-						if (fencedSpansByTrack[clip.track].some(([fLo, fHi]) => bLo < fHi && fLo < bHi)) {
-							continue
-						}
-					}
 					upsertStmt.run(
 						meetingId,
 						clip.track,
@@ -7138,13 +7151,33 @@ export class WorkspaceVault {
 				}
 			}
 
-			const existingTurns = this.loadAllTurns(meetingId)
-			const prevById = new Map(existingTurns.map((t) => [t.id, t]))
 			const { blocks, clips } = this.loadMeetingTimeline(meetingId)
 
 			const rawProjected = composeTimeline(blocks, clips, {
 				resolveSpeaker: input.resolveSpeaker,
 			})
+			// Enforce post-transaction citation fence for automated AI edits (covers deletes AND upserts atomically)
+			if (fencedIds && fencedIds.size > 0) {
+				const nextById = new Map(rawProjected.map((t) => [t.id, t]))
+				for (const fid of fencedIds) {
+					const before = prevById.get(fid)
+					if (!before) continue
+					const after = nextById.get(fid)
+					if (
+						!after ||
+						after.track !== before.track ||
+						after.speaker !== before.speaker ||
+						after.text !== before.text.trim() ||
+						after.startMs !== before.startMs ||
+						after.endMs !== before.endMs
+					) {
+						throw new OpenPlatformConflictError(
+							'FENCED_TURN_PROTECTED',
+							`Automated AI timeline edit cannot alter cited turn '${fid}'`,
+						)
+					}
+				}
+			}
 			// Carry forward translation/paralinguistics ONLY when the underlying text/audio window is unchanged
 			const enrichments = new Map<string, TurnEnrichment>()
 			for (const nextTurn of rawProjected) {
@@ -7535,19 +7568,27 @@ export class WorkspaceVault {
 	updateTurnsTextBatch(
 		meetingId: string,
 		updates: ReadonlyArray<{ id: string; text: string; translation?: string; refined?: boolean }>,
-		options?: { deferDerived?: boolean },
+		options?: { deferDerived?: boolean; source?: 'user' | 'ai' },
 	): TranscriptTurn[] {
 		const meta = this.stmt('SELECT title, dir_name FROM meetings WHERE id = ?').get(meetingId) as
 			{ title: string; dir_name: string } | undefined
 		if (!meta) return []
 		if (updates.length === 0) return this.loadAllTurns(meetingId)
 		const deferDerived = Boolean(options?.deferDerived)
+		const source = options?.source ?? 'user'
 
 		this.transaction(() => {
+			const fencedIds = source === 'ai' ? this.getFencedTurnIds(meetingId) : null
+			const filteredUpdates =
+				source === 'ai' && fencedIds && fencedIds.size > 0
+					? updates.filter((u) => !fencedIds.has(u.id))
+					: updates
+			if (filteredUpdates.length === 0) return
+
 			const { blocks, clips } = this.loadMeetingTimeline(meetingId)
 			const diags = blocks.length > 0 ? composeTimelineWithDiagnostics(blocks, clips) : []
 			const diagById = new Map(diags.map((d) => [d.turn.id, d]))
-			const byId = new Map(updates.map((u) => [u.id, u]))
+			const byId = new Map(filteredUpdates.map((u) => [u.id, u]))
 			const upsertLane = this.stmt(
 				`INSERT OR REPLACE INTO meeting_timeline_lanes (
 					meeting_id, track, lane, clip_key, basis, payload_json
@@ -7558,6 +7599,7 @@ export class WorkspaceVault {
 			const externalUpdatedIds = new Set<string>()
 			for (const clip of clips) {
 				if (clip.kind === 'take.external' && clip.value.turns) {
+					if (source === 'ai') continue
 					let touched = false
 					const nextPieces: string[] = []
 					const nextTimes: SampleSpan[] = []
@@ -7614,16 +7656,31 @@ export class WorkspaceVault {
 				 SET text = ?, translation = COALESCE(?, translation), refined = COALESCE(?, refined)
 				 WHERE meeting_id = ? AND id = ?`,
 			)
-			for (const item of updates) {
+			let appliedCount = 0
+			for (const item of filteredUpdates) {
+				const diag = diagById.get(item.id)
+				if (source === 'ai' && diag?.sourceLane === 'take.external') continue
+				const writesTextUser =
+					Boolean(diag) &&
+					!externalUpdatedIds.has(item.id) &&
+					(diag?.afterPiece ?? 0) > (diag?.firstPiece ?? 0)
+				// Match composeTimeline projection strictly: any text.user clip composes refined = true
+				const effectiveRefined = writesTextUser
+					? 1
+					: item.refined !== undefined
+						? item.refined
+							? 1
+							: 0
+						: null
 				updateTurnStmt.run(
 					item.text,
 					item.translation !== undefined ? item.translation : null,
-					item.refined !== undefined ? (item.refined ? 1 : 0) : null,
+					effectiveRefined,
 					meetingId,
 					item.id,
 				)
-				const diag = diagById.get(item.id)
-				if (diag && !externalUpdatedIds.has(item.id) && diag.afterPiece > diag.firstPiece) {
+				appliedCount += 1
+				if (writesTextUser && diag) {
 					const fix: TextFixClip = {
 						base: [diag.firstPiece, diag.afterPiece],
 						display: item.text,
@@ -7638,6 +7695,8 @@ export class WorkspaceVault {
 					)
 				}
 			}
+
+			if (appliedCount === 0) return
 
 			this.stmt(
 				'UPDATE meetings SET transcript_revision = transcript_revision + 1, updated_at = ? WHERE id = ?',

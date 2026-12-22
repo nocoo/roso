@@ -4509,9 +4509,13 @@ export class MeetingOrchestrator {
 			session.captures.remote.syncSampleCursor(session.remoteWriter.samplesWritten)
 		}
 
-		if (wantMic && !session.micStt) {
-			session.micStt = (await this.openTrackSttStream(session, stt, 'mic', hotwords)).stream
-		} else if (!wantMic) {
+		const nextDiarTrack: AudioTrack = mode === 'mic' ? 'mic' : 'remote'
+		const diarTrackChanging = session.diarTrack !== nextDiarTrack
+		const prevDiarTrack = session.diarTrack
+		const tracksToCloseRegion = new Set<AudioTrack>()
+
+		// Drain closing STT streams and closing diarizer FIRST so final commits + diar flushes land before closing regions ONCE
+		if (!wantMic) {
 			session.micReconnecting = false
 			session.micPendingPcm.length = 0
 			if (session.micStt) {
@@ -4520,13 +4524,11 @@ export class MeetingOrchestrator {
 				await closing.close().catch(() => {})
 			}
 			session.streamEpoch.mic += 1
-			this.closeCaptureRegionAndCommit(session, 'mic')
+			tracksToCloseRegion.add('mic')
 			this.flushSttUsage(session, 'mic')
 		}
 
-		if (wantRemote && !session.remoteStt) {
-			session.remoteStt = (await this.openTrackSttStream(session, stt, 'remote', hotwords)).stream
-		} else if (!wantRemote) {
+		if (!wantRemote) {
 			session.remoteReconnecting = false
 			session.remotePendingPcm.length = 0
 			if (session.remoteStt) {
@@ -4535,8 +4537,35 @@ export class MeetingOrchestrator {
 				await closing.close().catch(() => {})
 			}
 			session.streamEpoch.remote += 1
-			this.closeCaptureRegionAndCommit(session, 'remote')
+			tracksToCloseRegion.add('remote')
 			this.flushSttUsage(session, 'remote')
+		}
+
+		if (diarTrackChanging) {
+			const oldDiar = session.diarizer
+			session.diarizer = null
+			await oldDiar?.flush().catch(() => {})
+			await oldDiar?.close().catch(() => {})
+			session.diarEpoch += 1
+			tracksToCloseRegion.add(prevDiarTrack)
+		}
+
+		for (const tr of tracksToCloseRegion) {
+			this.closeCaptureRegionAndCommit(session, tr)
+		}
+
+		if (diarTrackChanging) {
+			const unblocked = session.captures[prevDiarTrack].setDiarizationEnabled(false)
+			if (unblocked.length > 0) this.commitAdmittedBatches(session, prevDiarTrack, unblocked)
+			this.flushDiarUsage(session)
+			session.diarTrack = nextDiarTrack
+		}
+
+		if (wantMic && !session.micStt) {
+			session.micStt = (await this.openTrackSttStream(session, stt, 'mic', hotwords)).stream
+		}
+		if (wantRemote && !session.remoteStt) {
+			session.remoteStt = (await this.openTrackSttStream(session, stt, 'remote', hotwords)).stream
 		}
 
 		if (wantMic && !session.micAtd) {
@@ -4560,19 +4589,7 @@ export class MeetingOrchestrator {
 			this.connectHelperOrMockPulse(session, stt, mode)
 		}
 
-		const nextDiarTrack: AudioTrack = mode === 'mic' ? 'mic' : 'remote'
-		if (session.diarTrack !== nextDiarTrack) {
-			const prevDiarTrack = session.diarTrack
-			const oldDiar = session.diarizer
-			session.diarizer = null
-			await oldDiar?.flush().catch(() => {})
-			await oldDiar?.close().catch(() => {})
-			session.diarEpoch += 1
-			this.closeCaptureRegionAndCommit(session, prevDiarTrack)
-			const unblocked = session.captures[prevDiarTrack].setDiarizationEnabled(false)
-			if (unblocked.length > 0) this.commitAdmittedBatches(session, prevDiarTrack, unblocked)
-			this.flushDiarUsage(session)
-			session.diarTrack = nextDiarTrack
+		if (diarTrackChanging) {
 			await this.attachDiarizerIfAvailable(session, mode)
 		}
 
@@ -5768,7 +5785,10 @@ export class MeetingOrchestrator {
 				const nextTurns = this.vault.updateTurnsTextBatch(
 					meetingId,
 					[{ id: turnId, text: nextText, refined: true }],
-					{ deferDerived: this.isRecordingActive(meetingId) },
+					{
+						deferDerived: this.isRecordingActive(meetingId),
+						source: runMode === 'annotation' ? 'user' : 'ai',
+					},
 				)
 				const updatedTurn =
 					nextTurns.find((t) => t.id === turnId) ??
@@ -5926,7 +5946,7 @@ export class MeetingOrchestrator {
 				if (updatedCount > 0) {
 					const persistedTurns = this.vault.updateTurnSpeakersBatch(meetingId, speakerUpdates, {
 						deferDerived: this.isRecordingActive(meetingId),
-						source: 'user',
+						source: runMode === 'annotation' ? 'user' : 'ai',
 					})
 					this.emit({ type: 'transcript_updated', meetingId, turns: persistedTurns })
 				}
@@ -5985,6 +6005,7 @@ export class MeetingOrchestrator {
 						turnsUpdated > 0
 							? this.vault.updateTurnsTextBatch(meetingId, textUpdates, {
 									deferDerived: this.isRecordingActive(meetingId),
+									source: runMode === 'annotation' ? 'user' : 'ai',
 								})
 							: fresh.turns
 					if (turnsUpdated > 0 || glossaryAdds.length > 0) {
@@ -6179,12 +6200,13 @@ export class MeetingOrchestrator {
 						if (speakerUpdates.length > 0) {
 							persistedTurns = this.vault.updateTurnSpeakersBatch(meetingId, speakerUpdates, {
 								deferDerived: this.isRecordingActive(meetingId),
-								source: 'user',
+								source: runMode === 'annotation' ? 'user' : 'ai',
 							})
 						}
 						if (textUpdates.length > 0) {
 							persistedTurns = this.vault.updateTurnsTextBatch(meetingId, textUpdates, {
 								deferDerived: this.isRecordingActive(meetingId),
+								source: runMode === 'annotation' ? 'user' : 'ai',
 							})
 						}
 						if (turnsUpdated > 0 || glossaryAdds.length > 0) {

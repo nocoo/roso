@@ -752,6 +752,7 @@ export class LarkyMaiSttProvider implements SttProvider {
 		let lastSentPrompt: string | undefined
 		let latestTimestampMs = 0
 		const itemDeltaAccumById = new Map<string, string>()
+		const evictedItemIds = new Set<string>()
 		const pendingChunks: string[] = []
 
 		const sendSessionUpdate = (hotwords?: readonly string[], force = false) => {
@@ -901,12 +902,18 @@ export class LarkyMaiSttProvider implements SttProvider {
 					if (chunk.length > 0) {
 						const itemId =
 							typeof msg.item_id === 'string' && msg.item_id ? msg.item_id : '__default__'
+						const prevAccum = itemDeltaAccumById.get(itemId) ?? ''
 						itemDeltaAccumById.delete(itemId)
-						itemDeltaAccumById.set(itemId, `${itemDeltaAccumById.get(itemId) ?? ''}${chunk}`)
+						itemDeltaAccumById.set(itemId, `${prevAccum}${chunk}`)
 						while (itemDeltaAccumById.size > 32) {
 							const oldestKey = itemDeltaAccumById.keys().next().value
 							if (oldestKey === undefined) break
 							itemDeltaAccumById.delete(oldestKey)
+							evictedItemIds.add(oldestKey)
+							if (evictedItemIds.size > 64) {
+								const drop = evictedItemIds.values().next().value
+								if (drop !== undefined) evictedItemIds.delete(drop)
+							}
 						}
 						options.onEvent({
 							type: 'delta',
@@ -938,8 +945,9 @@ export class LarkyMaiSttProvider implements SttProvider {
 						typeof msg.item_id === 'string' && msg.item_id ? msg.item_id : '__default__'
 					const accum = itemDeltaAccumById.get(itemId) ?? ''
 					itemDeltaAccumById.delete(itemId)
+					const wasEvicted = evictedItemIds.delete(itemId)
 
-					if (rawTranscript.length > 0) {
+					if (rawTranscript.length > 0 && !wasEvicted) {
 						if (!accum) {
 							options.onEvent({
 								type: 'delta',
@@ -1033,6 +1041,7 @@ export class LarkyMaiSttProvider implements SttProvider {
 				}
 				pendingChunks.length = 0
 				itemDeltaAccumById.clear()
+				evictedItemIds.clear()
 				if (ws.readyState === WebSocket.OPEN) {
 					ws.close(1000, 'done')
 				}

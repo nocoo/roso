@@ -701,25 +701,30 @@ export function computeCutConfidence(input: CutConfidenceInput): {
 	const T = input.aligned ? 1 : 0
 	const P = input.hasPunct || input.hasPauseGap ? 1 : 0
 
-	const cMilli = Math.max(0, Math.min(1000, Math.round(C * 1000)))
-	const mMilli = Math.max(0, Math.min(1000, Math.round(M * 1000)))
-	const oMilli = Math.max(0, Math.min(1000, Math.round(O * 1000)))
+	const uncovered = C < 0.9
+	const lowMargin = M < 0.35
+	const hasOverlap = O > 0
+	const highOverlap = O >= 0.1
+
+	const cMilli = Math.max(0, Math.min(1000, Math.floor(C * 1000)))
+	const mMilli = Math.max(0, Math.min(1000, Math.floor(M * 1000)))
+	const oMilli = Math.max(0, Math.min(1000, Math.ceil(O * 1000)))
 	const pMilli = P * 1000
 	const tMilli = T * 1000
 
 	const flags: CutFlag[] = []
-	if (cMilli < 900) flags.push('uncovered')
-	if (mMilli < 350) flags.push('low_margin')
-	if (oMilli > 0) flags.push('overlap')
+	if (uncovered) flags.push('uncovered')
+	if (lowMargin) flags.push('low_margin')
+	if (hasOverlap) flags.push('overlap')
 	if (!input.hasPunct) flags.push('no_punct')
 	if (input.ambiguous) flags.push('ambiguous')
 	if (input.mixed) flags.push('mixed')
 
-	// Fixed-point milli-score prevents IEEE-754 floor boundary jitter
+	// Fixed-point milli-score with strict pre-rounding threshold gating (89.96% stays capped)
 	let qMilli = Math.floor(
 		(350 * cMilli + 350 * mMilli + 150 * (1000 - oMilli) + 100 * pMilli + 50 * tMilli) / 1000,
 	)
-	if (cMilli < 900 || mMilli < 350 || oMilli >= 100 || input.ambiguous || input.mixed) {
+	if (uncovered || lowMargin || highOverlap || input.ambiguous || input.mixed) {
 		qMilli = Math.min(qMilli, 690)
 	}
 	const confidence = Math.max(0, Math.min(1000, qMilli)) / 1000

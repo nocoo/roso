@@ -1043,17 +1043,23 @@ export class MeetingSessionStore {
 						existing?.event.type === 'transcript_updated' &&
 						parsed.type === 'transcript_updated'
 					) {
-						if (existing.event.tails !== undefined && parsed.tails === undefined) {
-							parsed = { ...parsed, tails: existing.event.tails }
-						} else if (existing.event.tails !== undefined && parsed.tails !== undefined) {
-							type TailEntry = NonNullable<typeof parsed.tails>[number]
-							const mergedTails = new Map<'mic' | 'remote', TailEntry>()
+						type TailEntry = NonNullable<typeof parsed.tails>[number]
+						const mergedTails = new Map<'mic' | 'remote', TailEntry>()
+						if (existing.event.tails !== undefined) {
 							for (const tail of existing.event.tails) {
-								mergedTails.set(tail.track, tail)
+								// Carry an earlier track tail ONLY if no newer interim arrived on that track since existingSeq
+								const pendingInterim = this.pendingInterims[tail.track]
+								if (!pendingInterim || pendingInterim.seq <= existingSeq) {
+									mergedTails.set(tail.track, tail)
+								}
 							}
+						}
+						if (parsed.tails !== undefined) {
 							for (const tail of parsed.tails) {
 								mergedTails.set(tail.track, tail)
 							}
+						}
+						if (mergedTails.size > 0) {
 							parsed = { ...parsed, tails: [...mergedTails.values()] }
 						}
 					}
