@@ -758,7 +758,7 @@ export function ReviewView({
 		meeting.status === 'completed' ? (
 			editingTitleForId === meeting.id ? (
 				<form
-					className="relative flex w-[min(28rem,100%)] min-w-56 items-center"
+					className="relative flex min-w-0 flex-1 items-center"
 					onSubmit={(event) => {
 						event.preventDefault()
 						const clean = titleDraft.trim()
@@ -829,7 +829,11 @@ export function ReviewView({
 			<PageHeader
 				title={
 					onBack ? (
-						<span className="inline-flex max-w-full items-start gap-basalt-space-sm">
+						<span
+							className={`flex w-full min-w-0 gap-basalt-space-sm ${
+								editingTitleForId === meeting.id ? 'items-center' : 'items-start'
+							}`}
+						>
 							<Button
 								variant="ghost"
 								size="icon-sm"
@@ -837,7 +841,11 @@ export function ReviewView({
 								aria-label={t('返回', 'Back')}
 								title={t('返回上一页', 'Go back')}
 								data-testid="page-back-button"
-								className="mt-0.5 shrink-0 text-basalt-muted-foreground hover:text-basalt-foreground"
+								className={
+									editingTitleForId === meeting.id
+										? 'shrink-0 text-basalt-muted-foreground hover:text-basalt-foreground'
+										: 'mt-0.5 shrink-0 text-basalt-muted-foreground hover:text-basalt-foreground'
+								}
 								onClick={onBack}
 							/>
 							{titleContent}
