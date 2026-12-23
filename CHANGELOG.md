@@ -2,6 +2,24 @@
 
 All notable changes to Rosō are documented in this file.
 
+## [0.5.0] - 2026-12-23
+
+### Added
+
+- **Unified Soft-Cut Planner & Lag-Aware Tail Sealing**: Replaced fragmented chunk-end splitting with unsealed active-tail growth, MAI streaming latency compensation, ATD `turn_end` signal ingestion, and a unified `planContinuousTrackCuts` soft-cut engine shared across live streaming and offline replay (continuous diarization attribution, 2.5s silent-tail recovery, mid-sentence micro-island suppression, bounded ±1.5s speaker-transition snapping, multi-signal semantic segmentation, and honest overlap preservation) (`6978e6b`, `13ce402`, `b7296fa`).
+- **Unified Local Launchers (`start` & `dev:all`)**: Added single-command launchers coordinating static/HMR Web UI, Daemon/MCP, and macOS Helper reuse with Magpie/Kiwy gateway probes (`bc5262a`).
+- **Expandable Live Attendees Tray**: Added click-to-expand leftward attendee avatars with auto-collapse and hover identity cards in the live header (`afaddf9`, `e5ba8df`).
+
+### Fixed
+
+- **Sync v3 Projection & Dual-Track Ordering**: Persisted resolved `speakerOverride` values on `cut.ai`/`cut.user` edits, guarded cloud uploads with `normalizeIncomingBundleToV3`, and re-assigned cross-track barrier `block.seq` values in publication order without bypassing diarization readiness (`5628957`, `13ce402`).
+- **LLM Tool Loop, Dirty Progress Tracking, & Translation Invalidation**: Hardened `MagpieLlmProvider.generateWithTools` (strict assistant message allowlist, pre-execution JSON argument validation, 45s timeout, transient retry, `LlmToolLoopError` exhaustion telemetry, and `'failed'` annotation status), tracked localized historical edits via `dirtyTurnIds` with prefix-preserving rewinds instead of full-meeting cursor resets, calibrated consolidation thresholds, and cleared stale translations on user text edits (`eb67753`, `13ce402`, `b7296fa`).
+- **UI Polish & Telemetry Alert Hygiene**: Fixed monitor popover tab overlap, embedded inline title actions at full width, boosted dark-mode input selection contrast, and prevented expired or batch LLM alerts from staining the global sidebar console (`5f76cb5`, `c42d4a0`, `c41d444`, `024b864`, `998fd28`).
+
+### Changed
+
+- Renamed root package manifest to `roso` (`750bcfa`).
+
 ## [0.4.1] - 2026-12-22
 
 ### Fixed
