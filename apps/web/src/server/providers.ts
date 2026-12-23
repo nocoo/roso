@@ -1438,7 +1438,7 @@ export class MagpieLlmProvider implements LlmProvider {
 		this.model = options.model.trim() || 'group/workflow'
 		this.apiKey = options.apiKey
 		this.fetchFn = options.fetchImpl ?? globalThis.fetch
-		this.requestTimeoutMs = options.requestTimeoutMs ?? 45_000
+		this.requestTimeoutMs = options.requestTimeoutMs ?? 90_000
 		this.retryDelayMs = options.retryDelayMs ?? 1_200
 	}
 

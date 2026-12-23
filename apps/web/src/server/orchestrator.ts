@@ -142,7 +142,7 @@ export const WORKSPACE_SYSTEM_PROMPT = [
 	'Rules:',
 	'1. Never fabricate facts, owners, or decisions not grounded in transcripts or user annotations.',
 	'2. Use concise Chinese by default while keeping English technical terms, identifiers, and proper nouns verbatim.',
-	'3. Always act strictly through tool calls; prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
+	'3. Always act strictly through tool calls; batch independent tool calls in parallel in a single turn whenever possible, and prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
 	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—refine spoken stumbles/paragraphs via refine_transcript_turn for [needs-refine] turns without changing meaning, update recent timeline nodes/entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single crisp subtitle (<=28 Chinese chars or <=60 English chars, one clause, no line breaks or disclaimers).',
 	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS (cross-cutting facets like One-One, SOX, Teams) and seriesId from AVAILABLE_SERIES (concise recurring cadences).',
 	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
@@ -156,7 +156,7 @@ export const WORKSPACE_SYSTEM_PROMPT_EN = [
 	'Rules:',
 	'1. Never fabricate facts, owners, or decisions not grounded in transcripts or user annotations.',
 	'2. Output all workspace titles, descriptions, summaries, timeline nodes, decisions, action items, entity relations, and annotation resolutions in concise, natural English while keeping proper nouns and identifiers verbatim. Only refine_transcript_turn should preserve the original spoken language of the transcript.',
-	'3. Always act strictly through tool calls; prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
+	'3. Always act strictly through tool calls; batch independent tool calls in parallel in a single turn whenever possible, and prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
 	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—refine spoken stumbles/paragraphs via refine_transcript_turn for [needs-refine] turns without changing meaning, update recent timeline nodes/entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single concise subtitle (<=60 chars, one phrase, no line breaks or disclaimers).',
 	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS (cross-cutting facets like One-One, SOX, Teams) and seriesId from AVAILABLE_SERIES (concise recurring cadences).',
 	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
@@ -866,29 +866,61 @@ export function applyWorkspaceToolCall(
 				workspace.executiveSummary.decisions.push(dec)
 			}
 		}
+		const removedIds: string[] = []
+		if (typeof args.removeActionId === 'string' && args.removeActionId.trim()) {
+			const removeId = args.removeActionId.trim()
+			removedIds.push(removeId)
+			workspace.executiveSummary.actions = workspace.executiveSummary.actions.filter(
+				(a) => a.id !== removeId,
+			)
+		}
 		if (typeof args.addAction === 'object' && args.addAction !== null) {
 			const actObj = args.addAction as { text?: unknown; owner?: unknown }
 			const text = typeof actObj.text === 'string' ? actObj.text.trim() : ''
 			if (text && !workspace.executiveSummary.actions.some((a) => a.text === text)) {
 				workspace.executiveSummary.actions.push({
-					id: `act-${workspace.executiveSummary.actions.length + 1}`,
+					id: nextActionId(workspace.executiveSummary.actions, removedIds),
 					text,
 					owner: typeof actObj.owner === 'string' ? actObj.owner : undefined,
 					done: false,
 				})
 			}
 		}
-		if (typeof args.removeActionId === 'string' && args.removeActionId.trim()) {
-			const removeId = args.removeActionId.trim()
-			workspace.executiveSummary.actions = workspace.executiveSummary.actions.filter(
-				(a) => a.id !== removeId,
-			)
-		}
+		workspace.executiveSummary.actions = dedupeActionIds(workspace.executiveSummary.actions)
 		workspace.revision += 1
 		return { focusId: 'summary' }
 	}
 
 	return {}
+}
+
+function nextActionId(actions: readonly ActionItem[], excludeIds: readonly string[] = []): string {
+	const used = new Set<string>([...actions.map((a) => a.id), ...excludeIds])
+	let maxNum = 0
+	for (const id of used) {
+		const m = /^act-(\d+)$/.exec(id)
+		if (m) maxNum = Math.max(maxNum, Number(m[1]))
+	}
+	let next = maxNum + 1
+	while (used.has(`act-${next}`)) next += 1
+	return `act-${next}`
+}
+
+function dedupeActionIds(actions: readonly ActionItem[]): ActionItem[] {
+	const seen = new Set<string>()
+	const out: ActionItem[] = []
+	for (const action of actions) {
+		const rawId = typeof action.id === 'string' ? action.id.trim() : ''
+		if (rawId && !seen.has(rawId)) {
+			seen.add(rawId)
+			out.push(action)
+		} else {
+			const freshId = nextActionId(out)
+			seen.add(freshId)
+			out.push({ ...action, id: freshId })
+		}
+	}
+	return out
 }
 
 export const DEFAULT_ROSO_PERIODIC_MS = 60_000
@@ -6844,8 +6876,8 @@ export class MeetingOrchestrator {
 								: notes.decisions,
 						actions:
 							workspace.executiveSummary.actions.length > 0
-								? [...workspace.executiveSummary.actions]
-								: notes.actions,
+								? dedupeActionIds(workspace.executiveSummary.actions)
+								: dedupeActionIds(notes.actions),
 					}
 					this.vault.saveNotes(meetingId, notes)
 					this.emit({ type: 'notes_updated', meetingId, notes })

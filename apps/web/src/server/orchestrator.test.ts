@@ -5504,4 +5504,137 @@ describe('MeetingOrchestrator', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('allocates monotonic action IDs after removeActionId and deduplicates legacy IDs before saveNotes', async () => {
+		// 1. Direct unit test on applyWorkspaceToolCall: deleting act-2 then adding must allocate act-4 (never act-3!)
+		const ws: WorkspaceDocument = {
+			meetingId: 'mtg-unit',
+			revision: 1,
+			entities: [],
+			executiveSummary: {
+				overview: 'Init',
+				decisions: [],
+				actions: [
+					{ id: 'act-1', text: 'A1', done: false },
+					{ id: 'act-2', text: 'A2', done: false },
+					{ id: 'act-3', text: 'A3', done: false },
+				],
+			},
+			timelineNodes: [],
+		}
+		applyWorkspaceToolCall(ws, {
+			id: 'tc-1',
+			name: 'update_executive_summary',
+			arguments: { removeActionId: 'act-2' },
+		})
+		applyWorkspaceToolCall(ws, {
+			id: 'tc-2',
+			name: 'update_executive_summary',
+			arguments: { addAction: { text: 'A4', owner: 'Zheng' } },
+		})
+		const ids1 = ws.executiveSummary.actions.map((a) => a.id)
+		assert.deepEqual(ids1, ['act-1', 'act-3', 'act-4'])
+
+		// Same-call removeActionId + addAction must also never collide
+		applyWorkspaceToolCall(ws, {
+			id: 'tc-3',
+			name: 'update_executive_summary',
+			arguments: { removeActionId: 'act-4', addAction: { text: 'A5' } },
+		})
+		const ids2 = ws.executiveSummary.actions.map((a) => a.id)
+		assert.equal(new Set(ids2).size, ids2.length)
+		assert.deepEqual(ids2, ['act-1', 'act-3', 'act-5'])
+
+		// 2. Full orchestrator consolidation on a completed meeting with removed + added actions must NOT throw DUPLICATE_ACTION_ID!
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-actid-'))
+		const vault = new WorkspaceVault(dir)
+		const telemetryErrors: string[] = []
+		const fakeActLlm: LlmProvider = {
+			id: 'mock-act-llm',
+			modelName: 'mock-act',
+			async generateText() {
+				return ''
+			},
+			async generateWithTools({ executeTool }) {
+				const c1: LlmToolCall = {
+					id: 'tc-run-1',
+					name: 'update_executive_summary',
+					arguments: { removeActionId: 'act-2' },
+				}
+				const c2: LlmToolCall = {
+					id: 'tc-run-2',
+					name: 'update_executive_summary',
+					arguments: { addAction: { text: 'Follow up with team', owner: 'Alice' } },
+				}
+				await executeTool(c1)
+				await executeTool(c2)
+				return { text: 'done', toolCalls: [c1, c2] }
+			},
+			async probeConnection() {
+				return { ok: true, latencyMs: 1, message: 'ok' }
+			},
+		}
+		const orch = new MeetingOrchestrator({
+			vault,
+			onEvent: (ev) => {
+				if (ev.type === 'telemetry_event' && ev.entry.status === 'error') {
+					telemetryErrors.push(`${ev.entry.label}: ${ev.entry.detail ?? ''}`)
+				}
+			},
+			getSttProvider: () => new MockSttProvider(),
+			getLlmProvider: () => fakeActLlm,
+			periodicIntervalMs: 600_000,
+			idleAutoEndMs: 600_000,
+		})
+		try {
+			const mtg = vault.createMeeting({
+				title: 'Action ID Test',
+				scene: '技术评审',
+				mode: 'remote',
+			})
+			vault.putMeetingTranscript(mtg.id, {
+				completeSnapshot: true,
+				ifMatchRevision: 0,
+				turns: [
+					{
+						id: 't-1',
+						at: '00:01',
+						track: 'remote',
+						speaker: '远端-1',
+						text: 'We should follow up with team.',
+						startMs: 1000,
+						endMs: 3000,
+						final: true,
+					},
+				],
+			})
+			vault.saveWorkspace(mtg.id, {
+				meetingId: mtg.id,
+				revision: 2,
+				entities: [],
+				executiveSummary: {
+					overview: 'Init',
+					decisions: [],
+					actions: [
+						{ id: 'act-1', text: 'Keep 1', done: false },
+						{ id: 'act-2', text: 'Drop 2', done: false },
+						{ id: 'act-3', text: 'Keep 3', done: false },
+					],
+				},
+				timelineNodes: [],
+			})
+			vault.updateMeetingStatus(mtg.id, { status: 'completed', durationSec: 10 })
+
+			await orch.runWorkspaceJob(mtg.id, undefined, { forceConsolidation: true })
+			assert.deepEqual(telemetryErrors, [])
+			const after = vault.getMeeting(mtg.id)!
+			const actionIds = after.notes.actions.map((a) => a.id)
+			assert.equal(new Set(actionIds).size, actionIds.length)
+			assert.deepEqual(actionIds, ['act-1', 'act-3', 'act-4'])
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })
