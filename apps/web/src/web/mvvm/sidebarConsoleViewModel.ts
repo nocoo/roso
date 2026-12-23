@@ -6,7 +6,15 @@ import type {
 	SubsystemHealth,
 	UiLocale,
 } from '../../shared/types.ts'
-import type { SystemMonitorSummary } from '../viewmodels/sessionState.ts'
+import { isRecentTelemetry, type SystemMonitorSummary } from '../viewmodels/sessionState.ts'
+
+const REALTIME_LATENCY_KINDS: ReadonlySet<AiTelemetryKind> = new Set([
+	'atd',
+	'stt',
+	'diarization',
+	'audio_jev',
+	'live_translate',
+])
 
 export type SidebarConsoleTab = 'perf' | 'telemetry'
 export type ConsoleFilterKind = 'all' | AiTelemetryKind
@@ -282,6 +290,7 @@ export function deriveConsolePerfView(input: {
 	isLive: boolean
 	paused: boolean
 	locale: UiLocale
+	nowMs?: number
 }): SidebarConsolePerfView {
 	const en = input.locale === 'en'
 	const t = (zh: string, enText: string) => (en ? enText : zh)
@@ -341,16 +350,21 @@ export function deriveConsolePerfView(input: {
 				)
 	const rssPct = metrics.daemonRssMb === null ? 0 : clampPct((metrics.daemonRssMb / 320) * 100)
 
-	const latestLatency =
-		typeof summary.latestEntry?.latencyMs === 'number' ? summary.latestEntry.latencyMs : null
-	const latBaseSeverity: MetricSeverity =
-		latestLatency === null
-			? 'ok'
-			: latestLatency >= LATENCY_DANGER_MS
-				? 'danger'
-				: latestLatency >= LATENCY_WARN_MS
-					? 'warn'
-					: 'ok'
+	const latestEntry = summary.latestEntry
+	const latestLatency = typeof latestEntry?.latencyMs === 'number' ? latestEntry.latencyMs : null
+	const latencyIsRealtimeAlertable = Boolean(
+		latestEntry &&
+		latestLatency !== null &&
+		REALTIME_LATENCY_KINDS.has(latestEntry.kind) &&
+		isRecentTelemetry(latestEntry, input.nowMs),
+	)
+	const latBaseSeverity: MetricSeverity = !latencyIsRealtimeAlertable
+		? 'ok'
+		: (latestLatency ?? 0) >= LATENCY_DANGER_MS
+			? 'danger'
+			: (latestLatency ?? 0) >= LATENCY_WARN_MS
+				? 'warn'
+				: 'ok'
 	const queueSeverity: MetricSeverity =
 		metrics.queueDepth >= QUEUE_DANGER_DEPTH
 			? 'danger'
@@ -359,7 +373,7 @@ export function deriveConsolePerfView(input: {
 				: 'ok'
 	const latSeverity = worstSeverity(latBaseSeverity, queueSeverity)
 	const latPct =
-		latestLatency !== null
+		latencyIsRealtimeAlertable && latestLatency !== null
 			? clampPct((latestLatency / 1000) * 100)
 			: metrics.queueDepth > 0
 				? clampPct((metrics.queueDepth / metrics.queueCapacity) * 100)

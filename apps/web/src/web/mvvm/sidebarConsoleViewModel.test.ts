@@ -331,4 +331,136 @@ describe('sidebarConsoleViewModel', () => {
 		assert.equal(readyView.queueSeverity, 'warn')
 		assert.equal(readyView.heapKpiSub, 'Chromium only')
 	})
+
+	it('does not stain global console alert for batch LLM latency or expired past telemetry errors', () => {
+		const baseNow = Date.parse('2026-12-23T03:00:00.000Z')
+		const healthyMetrics = {
+			fps: 60,
+			frameMs: 16.6,
+			p95FrameMs: 16.8,
+			heapMb: 20,
+			heapLimitMb: 512,
+			domNodes: 1000,
+			renderedRows: 0,
+			totalTurns: 964,
+			queueDepth: 0,
+			queueCapacity: 1024,
+			lastDrainMs: 0,
+			daemonRssMb: 161,
+			daemonHeapMb: 40,
+		}
+
+		// 1. Batch LLM notes completion (13.5s) is healthy, never a global LAT alert
+		const notesEntry: AiTelemetryEntry = {
+			id: 'notes-1',
+			at: '2026-12-23T02:59:55.000Z',
+			kind: 'notes',
+			status: 'ok',
+			label: '终版纪要已生成',
+			latencyMs: 13_478,
+		}
+		const notesSummary = summarizeSystemMonitor({
+			meetings: [],
+			settings: null,
+			helperReachable: true,
+			audioIntelHealth: reachableHealth,
+			daemonError: null,
+			telemetry: [notesEntry],
+			aiStatus: { busy: false, label: '待命', countdown: 15 },
+			locale: 'zh',
+			nowMs: baseNow,
+		})
+		const notesView = deriveConsolePerfView({
+			metrics: healthyMetrics,
+			frameSamples: [16.6, 16.6],
+			telemetry: [notesEntry],
+			summary: notesSummary,
+			audioIntelHealth: reachableHealth,
+			mode: 'dual',
+			isLive: false,
+			paused: false,
+			locale: 'zh',
+			nowMs: baseNow,
+		})
+		assert.equal(notesSummary.hasError, false)
+		assert.equal(notesSummary.latestEntryIsAlert, false)
+		assert.equal(notesView.hasAlert, false)
+		assert.equal(notesView.latTile.severity, 'ok')
+		assert.equal(notesView.latTile.value, '13.5s')
+		assert.deepEqual(notesView.chip, { label: '就绪', tone: 'ok' })
+
+		// 2. Stale past error (> 60s old) expires out of global alert
+		const staleErr: AiTelemetryEntry = {
+			id: 'tr-stale',
+			at: '2026-12-23T02:58:00.000Z',
+			kind: 'translation',
+			status: 'error',
+			label: '翻译超时',
+			latencyMs: 3200,
+		}
+		const staleSummary = summarizeSystemMonitor({
+			meetings: [],
+			settings: null,
+			helperReachable: true,
+			audioIntelHealth: reachableHealth,
+			daemonError: null,
+			telemetry: [staleErr],
+			aiStatus: { busy: false, label: '待命', countdown: 15 },
+			locale: 'zh',
+			nowMs: baseNow,
+		})
+		assert.equal(staleSummary.hasError, false)
+		assert.equal(staleSummary.latestEntryIsAlert, false)
+		assert.equal(staleSummary.subsystems.translation.status, 'idle')
+
+		// 3. Fresh realtime latency spike triggers alert, then clears once > 60s old
+		const rtSpike: AiTelemetryEntry = {
+			id: 'atd-spike',
+			at: '2026-12-23T02:59:50.000Z',
+			kind: 'atd',
+			status: 'ok',
+			label: 'ATD 响应慢',
+			latencyMs: 1800,
+		}
+		const freshRtSummary = summarizeSystemMonitor({
+			meetings: [],
+			settings: null,
+			helperReachable: true,
+			audioIntelHealth: reachableHealth,
+			daemonError: null,
+			telemetry: [rtSpike],
+			aiStatus: { busy: false, label: '待命', countdown: 15 },
+			locale: 'zh',
+			nowMs: baseNow,
+		})
+		const freshRtView = deriveConsolePerfView({
+			metrics: healthyMetrics,
+			frameSamples: [16.6, 16.6],
+			telemetry: [rtSpike],
+			summary: freshRtSummary,
+			audioIntelHealth: reachableHealth,
+			mode: 'dual',
+			isLive: true,
+			paused: false,
+			locale: 'zh',
+			nowMs: baseNow,
+		})
+		assert.equal(freshRtView.latTile.severity, 'danger')
+		assert.equal(freshRtView.hasAlert, true)
+
+		const expiredRtView = deriveConsolePerfView({
+			metrics: healthyMetrics,
+			frameSamples: [16.6, 16.6],
+			telemetry: [rtSpike],
+			summary: freshRtSummary,
+			audioIntelHealth: reachableHealth,
+			mode: 'dual',
+			isLive: true,
+			paused: false,
+			locale: 'zh',
+			nowMs: baseNow + 90_000,
+		})
+		assert.equal(expiredRtView.latTile.severity, 'ok')
+		assert.equal(expiredRtView.hasAlert, false)
+	})
 })

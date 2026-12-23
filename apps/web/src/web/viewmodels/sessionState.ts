@@ -895,9 +895,24 @@ export interface SystemMonitorSummary {
 	}
 	categoryStats: Record<AiTelemetryKind, TelemetryCategoryStats>
 	latestEntry: AiTelemetryEntry | null
+	latestEntryIsAlert: boolean
 	anyBusy: boolean
 	hasError: boolean
 	activeSessions: number
+}
+
+export const RECENT_TELEMETRY_ALERT_WINDOW_MS = 60_000
+
+export function isRecentTelemetry(
+	entry: AiTelemetryEntry | null | undefined,
+	nowMs?: number,
+	windowMs = RECENT_TELEMETRY_ALERT_WINDOW_MS,
+): boolean {
+	if (!entry) return false
+	if (nowMs === undefined) return true
+	const parsed = Date.parse(entry.at)
+	if (!Number.isFinite(parsed)) return false
+	return nowMs - parsed <= windowMs
 }
 
 const TELEMETRY_KINDS: readonly AiTelemetryKind[] = [
@@ -925,6 +940,7 @@ export function summarizeSystemMonitor(input: {
 	telemetry: readonly AiTelemetryEntry[]
 	aiStatus: MeetingSessionState['aiStatus']
 	locale?: UiLocale
+	nowMs?: number
 }): SystemMonitorSummary {
 	const en = input.locale === 'en'
 	const t = (zh: string, enText: string) => (en ? enText : zh)
@@ -953,7 +969,9 @@ export function summarizeSystemMonitor(input: {
 		(isMaiStt
 			? Boolean(input.settings.stt.maiBaseUrl.trim()) && Boolean(input.settings.stt.hasMaiApiKey)
 			: Boolean(input.settings.stt.hasApiKey))
-	const sttError = categoryStats.stt.latest?.status === 'error'
+	const sttError =
+		categoryStats.stt.latest?.status === 'error' &&
+		isRecentTelemetry(categoryStats.stt.latest, input.nowMs)
 	const sttRunning = categoryStats.stt.running > 0
 
 	const llmLatest =
@@ -965,11 +983,13 @@ export function summarizeSystemMonitor(input: {
 		categoryStats.workspace.running > 0 ||
 		categoryStats.notes.running > 0 ||
 		categoryStats.copilot.running > 0
-	const llmError = llmLatest?.status === 'error'
+	const llmError = llmLatest?.status === 'error' && isRecentTelemetry(llmLatest, input.nowMs)
 	const shortModel = (input.settings?.llm.model || 'workflow').split('/').pop() || 'workflow'
 
 	const trRunning = categoryStats.translation.running > 0
-	const trError = categoryStats.translation.latest?.status === 'error'
+	const trError =
+		categoryStats.translation.latest?.status === 'error' &&
+		isRecentTelemetry(categoryStats.translation.latest, input.nowMs)
 	const trActive = Boolean(
 		input.meetings.some(
 			(m) => (m.status === 'live' || m.status === 'paused') && m.translation.enabled,
@@ -1022,7 +1042,10 @@ export function summarizeSystemMonitor(input: {
 		} else if (atdLatest.status === 'ok') {
 			atdStatus = 'ok'
 			atdLabel = t('短应答', 'Backchannel')
-		} else if (atdLatest.status === 'fallback' || atdLatest.status === 'error') {
+		} else if (
+			(atdLatest.status === 'fallback' || atdLatest.status === 'error') &&
+			isRecentTelemetry(atdLatest, input.nowMs)
+		) {
 			atdStatus = 'error'
 			atdLabel = t('规则兜底', 'Fallback')
 		}
@@ -1037,8 +1060,10 @@ export function summarizeSystemMonitor(input: {
 		(input.audioIntelHealth?.diarization.activeSessions ?? 0) > 0 ||
 		(input.audioIntelHealth?.turnDetection.activeSessions ?? 0) > 0
 	const diarError =
-		categoryStats.diarization.latest?.status === 'error' ||
-		categoryStats.audio_jev.latest?.status === 'error'
+		(categoryStats.diarization.latest?.status === 'error' &&
+			isRecentTelemetry(categoryStats.diarization.latest, input.nowMs)) ||
+		(categoryStats.audio_jev.latest?.status === 'error' &&
+			isRecentTelemetry(categoryStats.audio_jev.latest, input.nowMs))
 	let audioIntelNode: SubsystemNodeSummary
 	if (!audioIntelEnabled) {
 		audioIntelNode = { status: 'idle', label: t('未开启', 'Off'), meta: 'off' }
@@ -1131,6 +1156,8 @@ export function summarizeSystemMonitor(input: {
 		},
 		categoryStats,
 		latestEntry: input.telemetry[0] ?? null,
+		latestEntryIsAlert:
+			input.telemetry[0]?.status === 'error' && isRecentTelemetry(input.telemetry[0], input.nowMs),
 		anyBusy,
 		hasError,
 		activeSessions,

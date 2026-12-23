@@ -640,6 +640,11 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 		getQueueMetrics: getQueueMetrics ?? defaultQueueReader,
 	})
 
+	const nowMs = useMemo(() => {
+		void perf.metrics
+		return Date.now()
+	}, [perf.metrics])
+
 	const summary = useMemo(
 		() =>
 			summarizeSystemMonitor({
@@ -651,6 +656,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 				telemetry,
 				aiStatus,
 				locale,
+				nowMs,
 			}),
 		[
 			meetings,
@@ -661,6 +667,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 			telemetry,
 			aiStatus,
 			locale,
+			nowMs,
 		],
 	)
 
@@ -676,6 +683,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 				isLive,
 				paused,
 				locale,
+				nowMs,
 			}),
 		[
 			perf.metrics,
@@ -687,6 +695,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 			isLive,
 			paused,
 			locale,
+			nowMs,
 		],
 	)
 
@@ -897,7 +906,9 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 								</div>
 							</div>
 
-							<div className={`roso-console-ticker ${perfView.hasAlert ? 'is-alert' : ''}`}>
+							<div
+								className={`roso-console-ticker ${summary.latestEntryIsAlert ? 'is-alert' : ''}`}
+							>
 								{summary.latestEntry && latestIconMeta ? (
 									<>
 										<span className="roso-console-ticker-tag font-basalt-mono">
