@@ -932,39 +932,45 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 					className="roso-console-pop w-[436px] max-w-[calc(100vw-2rem)] p-0"
 				>
 					<div className="roso-console-pop-inner">
-						<div className="roso-console-pop-head">
-							<div className="min-w-0">
-								<Text size="sm" className="font-semibold">
+						<div className="space-y-1">
+							<div className="roso-console-pop-head">
+								<Text size="sm" className="min-w-0 truncate font-semibold">
 									{t('系统与 AI 实时监控', 'System & AI Telemetry')}
 								</Text>
-								<Text size="xs" tone="muted" variant="mono" className="truncate">
-									{perfView.headerSubtitle}
-								</Text>
+								<div
+									className="roso-console-tabs"
+									role="tablist"
+									aria-label={t('监控视图', 'Monitor tabs')}
+								>
+									<button
+										type="button"
+										role="tab"
+										aria-selected={tab === 'perf'}
+										className={`roso-console-tab ${tab === 'perf' ? 'is-active' : ''}`}
+										onClick={() => setTab('perf')}
+									>
+										{t('性能监控', 'Performance')}
+									</button>
+									<button
+										type="button"
+										role="tab"
+										aria-selected={tab === 'telemetry'}
+										className={`roso-console-tab ${tab === 'telemetry' ? 'is-active' : ''}`}
+										onClick={() => setTab('telemetry')}
+									>
+										{t('AI 遥测', 'AI Telemetry')}
+									</button>
+								</div>
 							</div>
-							<div
-								className="roso-console-tabs"
-								role="tablist"
-								aria-label={t('监控视图', 'Monitor tabs')}
+							<Text
+								size="xs"
+								tone="muted"
+								variant="mono"
+								className="block truncate"
+								title={perfView.headerSubtitle}
 							>
-								<button
-									type="button"
-									role="tab"
-									aria-selected={tab === 'perf'}
-									className={`roso-console-tab ${tab === 'perf' ? 'is-active' : ''}`}
-									onClick={() => setTab('perf')}
-								>
-									{t('性能监控', 'Performance')}
-								</button>
-								<button
-									type="button"
-									role="tab"
-									aria-selected={tab === 'telemetry'}
-									className={`roso-console-tab ${tab === 'telemetry' ? 'is-active' : ''}`}
-									onClick={() => setTab('telemetry')}
-								>
-									{t('AI 遥测', 'AI Telemetry')}
-								</button>
-							</div>
+								{perfView.headerSubtitle}
+							</Text>
 						</div>
 
 						{tab === 'perf' ? (
