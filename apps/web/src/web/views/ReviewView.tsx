@@ -758,7 +758,7 @@ export function ReviewView({
 		meeting.status === 'completed' ? (
 			editingTitleForId === meeting.id ? (
 				<form
-					className="flex flex-wrap items-center gap-basalt-space-md"
+					className="relative flex w-[min(28rem,100%)] min-w-56 items-center"
 					onSubmit={(event) => {
 						event.preventDefault()
 						const clean = titleDraft.trim()
@@ -772,7 +772,7 @@ export function ReviewView({
 					<Input
 						aria-label={t('编辑会议标题', 'Edit meeting title')}
 						value={titleDraft}
-						className="min-w-56 max-w-md"
+						className="w-full pr-[4.5rem]"
 						onChange={(e) => setTitleDraft(e.target.value)}
 						onKeyDown={(event) => {
 							if (event.key === 'Escape') {
@@ -781,23 +781,27 @@ export function ReviewView({
 							}
 						}}
 					/>
-					<Button
-						size="icon"
-						icon={<Check />}
-						aria-label={t('保存标题', 'Save title')}
-						type="submit"
-						disabled={!titleDraft.trim()}
-					/>
-					<Button
-						size="icon"
-						variant="outline"
-						icon={<X />}
-						aria-label={t('取消编辑标题', 'Cancel edit')}
-						onClick={() => {
-							setEditingTitleForId(null)
-							setTitleDraft(meeting.title)
-						}}
-					/>
+					<div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-1">
+						<Button
+							size="icon-sm"
+							icon={<Check />}
+							aria-label={t('保存标题', 'Save title')}
+							type="submit"
+							disabled={!titleDraft.trim()}
+							className="size-7"
+						/>
+						<Button
+							size="icon-sm"
+							variant="ghost"
+							icon={<X />}
+							aria-label={t('取消编辑标题', 'Cancel edit')}
+							className="size-7 text-basalt-muted-foreground hover:text-basalt-foreground"
+							onClick={() => {
+								setEditingTitleForId(null)
+								setTitleDraft(meeting.title)
+							}}
+						/>
+					</div>
 				</form>
 			) : (
 				<span className="inline-flex max-w-full items-start gap-basalt-space-xs">

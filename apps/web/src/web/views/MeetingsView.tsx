@@ -1037,7 +1037,7 @@ export function MeetingsView({
 							<LayerCard.Header>
 								{editingTitleId === active.id ? (
 									<form
-										className="flex min-w-0 flex-1 items-center gap-basalt-space-md"
+										className="relative flex min-w-0 flex-1 items-center"
 										onSubmit={(event) => {
 											event.preventDefault()
 											const clean = titleDraft.trim()
@@ -1052,26 +1052,30 @@ export function MeetingsView({
 											size="sm"
 											aria-label={t('编辑会议标题', 'Edit meeting title')}
 											value={titleDraft}
-											className="min-w-0 flex-1"
+											className="w-full pr-14"
 											onChange={(e) => setTitleDraft(e.target.value)}
 											onKeyDown={(event) => {
 												if (event.key === 'Escape') setEditingTitleId(null)
 											}}
 										/>
-										<Button
-											size="icon-sm"
-											icon={<Check />}
-											aria-label={t('保存标题', 'Save title')}
-											type="submit"
-											disabled={!titleDraft.trim()}
-										/>
-										<Button
-											size="icon-sm"
-											variant="outline"
-											icon={<X />}
-											aria-label={t('取消编辑标题', 'Cancel edit')}
-											onClick={() => setEditingTitleId(null)}
-										/>
+										<div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5">
+											<Button
+												size="icon-sm"
+												icon={<Check />}
+												aria-label={t('保存标题', 'Save title')}
+												type="submit"
+												disabled={!titleDraft.trim()}
+												className="size-6"
+											/>
+											<Button
+												size="icon-sm"
+												variant="ghost"
+												icon={<X />}
+												aria-label={t('取消编辑标题', 'Cancel edit')}
+												className="size-6 text-basalt-muted-foreground hover:text-basalt-foreground"
+												onClick={() => setEditingTitleId(null)}
+											/>
+										</div>
 									</form>
 								) : (
 									<>
