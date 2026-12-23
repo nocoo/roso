@@ -1017,7 +1017,6 @@ export interface PlanContinuousTrackCutsInput {
 }
 
 const SILENT_TAIL_LOOKBACK_SAMPLES = Math.round(2.5 * TIMELINE_SAMPLE_RATE) // 2.5s
-const MICRO_ISLAND_MAX_PIECES = 4
 const MICRO_ISLAND_MAX_SAMPLES = Math.round(1.8 * TIMELINE_SAMPLE_RATE) // 1.8s
 const TRANSITION_SNAP_MAX_PIECES = 6
 const TRANSITION_SNAP_MAX_SAMPLES = Math.round(1.5 * TIMELINE_SAMPLE_RATE) // 1.5s
@@ -1195,15 +1194,22 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 			}
 		}
 
-		// Stage 2a: Bridge tiny mid-sentence null gaps (including brief backchannel overlaps inside an active speaker's sentence)
-		// while preserving standalone/sentence-bounded overlap rows honestly as unknown ('远端').
+		// Stage 2a: Bridge tiny mid-sentence null gaps (including brief backchannel overlaps inside an active speaker's sentence
+		// and tiny conversational handoff overlap slivers between speakers A -> B) while preserving standalone/sentence-bounded
+		// overlap rows honestly as unknown ('远端').
+		const MICRO_ISLAND_MAX_UNITS = 4.0
+		const MICRO_ISLAND_MAX_RAW_PIECES = 10
+		const HANDOFF_SLIVER_MAX_UNITS = 2.0
+		const HANDOFF_SLIVER_MAX_SAMPLES = Math.round(0.65 * TIMELINE_SAMPLE_RATE)
 		for (let i = 0; i < n;) {
 			if (voiceByPiece[i] !== null) {
 				i += 1
 				continue
 			}
 			let j = i
+			let spanUnits = 0
 			while (j < n && voiceByPiece[j] === null && regions[j] === regions[i]) {
+				spanUnits += pieceSemanticUnits(pieces[j] ?? '')
 				j += 1
 			}
 			const leftV = i > 0 && regions[i - 1] === regions[i] ? voiceByPiece[i - 1] : null
@@ -1212,27 +1218,24 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 			const rightSent = j >= n || textEndsWithSentencePunct(pieces[j - 1] ?? '')
 			const spanDur = est[j - 1]![1] - est[i]![0]
 			const hasOv = overlapByPiece.slice(i, j).some(Boolean)
+			const fitsMicroIsland =
+				spanUnits <= MICRO_ISLAND_MAX_UNITS &&
+				j - i <= MICRO_ISLAND_MAX_RAW_PIECES &&
+				spanDur < MICRO_ISLAND_MAX_SAMPLES
 
 			const briefOverlapBleed =
-				!hasOv || (j - i <= 2 && spanDur < Math.round(0.8 * TIMELINE_SAMPLE_RATE))
+				!hasOv ||
+				(spanUnits <= 2.0 && j - i <= 4 && spanDur < Math.round(0.8 * TIMELINE_SAMPLE_RATE))
 
 			if (
 				leftV &&
 				rightV &&
 				leftV === rightV &&
-				j - i <= MICRO_ISLAND_MAX_PIECES &&
-				spanDur < MICRO_ISLAND_MAX_SAMPLES &&
+				fitsMicroIsland &&
 				(!hasOv || !(leftSent && rightSent))
 			) {
 				for (let k = i; k < j; k++) voiceByPiece[k] = leftV
-			} else if (
-				leftV &&
-				!leftSent &&
-				rightSent &&
-				briefOverlapBleed &&
-				j - i <= MICRO_ISLAND_MAX_PIECES &&
-				spanDur < MICRO_ISLAND_MAX_SAMPLES
-			) {
+			} else if (leftV && !leftSent && rightSent && briefOverlapBleed && fitsMicroIsland) {
 				// Unfinished left sentence completed by this brief segment right before next speaker
 				for (let k = i; k < j; k++) voiceByPiece[k] = leftV
 			} else if (
@@ -1240,17 +1243,47 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 				leftSent &&
 				!rightSent &&
 				briefOverlapBleed &&
-				j - i <= MICRO_ISLAND_MAX_PIECES &&
-				spanDur < MICRO_ISLAND_MAX_SAMPLES &&
+				fitsMicroIsland &&
 				est[j]![0] - est[j - 1]![1] <= SILENT_TAIL_LOOKBACK_SAMPLES
 			) {
 				// Leading mid-sentence onset immediately continuing into right speaker after prior sentence ended
 				for (let k = i; k < j; k++) voiceByPiece[k] = rightV
 			} else if (
 				leftV &&
+				rightV &&
+				leftV !== rightV &&
+				!(leftSent && rightSent) &&
+				spanUnits <= HANDOFF_SLIVER_MAX_UNITS &&
+				j - i <= 4 &&
+				spanDur < HANDOFF_SLIVER_MAX_SAMPLES
+			) {
+				// Tiny conversational turn-taking overlap sliver (e.g. 1-4 CJK chars / <650ms between A and B):
+				// attach to the side with weaker seam boundary so Stage 3 / Stage 4 never spawns a 1-char bare 远端 bubble.
+				const leftGap = est[i]![0] - est[i - 1]![1]
+				const rightGap = est[j]![0] - est[j - 1]![1]
+				const leftBreakScore =
+					(leftSent ? 3 : 0) +
+					scoreCjkSoftBoundary(pieces, i) +
+					(leftGap >= SHORT_PAUSE_SNAP_SAMPLES ? 2 : 0)
+				const rightBreakScore =
+					(rightSent ? 3 : 0) +
+					scoreCjkSoftBoundary(pieces, j) +
+					(rightGap >= SHORT_PAUSE_SNAP_SAMPLES ? 2 : 0)
+				const chosenVoice =
+					leftBreakScore > rightBreakScore
+						? rightV
+						: rightBreakScore > leftBreakScore
+							? leftV
+							: rightGap < leftGap
+								? rightV
+								: leftV
+				for (let k = i; k < j; k++) voiceByPiece[k] = chosenVoice
+			} else if (
+				leftV &&
 				!hasOv &&
 				!leftSent &&
-				j - i <= 3 &&
+				spanUnits <= 2.5 &&
+				j - i <= 5 &&
 				est[j - 1]![1] - est[i - 1]![1] <= SILENT_TAIL_LOOKBACK_SAMPLES
 			) {
 				for (let k = i; k < j; k++) voiceByPiece[k] = leftV
@@ -1258,7 +1291,7 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 			i = j
 		}
 
-		// Stage 2b: Collapse isolated mid-sentence micro-islands (<=4 pieces AND <1.8s, even if briefly mixed with overlap)
+		// Stage 2b: Collapse isolated mid-sentence micro-islands (<=4 semantic units AND <1.8s, even if briefly mixed with overlap)
 		// flanked on BOTH sides by the exact same verified speaker when not cleanly sentence-bounded on both sides.
 		let collapsed = true
 		while (collapsed) {
@@ -1267,15 +1300,23 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 				const leftV = voiceByPiece[i - 1]
 				if (!leftV || regions[i] !== regions[i - 1] || voiceByPiece[i] === leftV) continue
 				let j = i
+				let islandUnits = 0
 				while (
 					j < n &&
 					regions[j] === regions[i] &&
 					voiceByPiece[j] !== leftV &&
-					j - i <= MICRO_ISLAND_MAX_PIECES
+					j - i < MICRO_ISLAND_MAX_RAW_PIECES
 				) {
+					islandUnits += pieceSemanticUnits(pieces[j] ?? '')
 					j += 1
+					if (islandUnits > MICRO_ISLAND_MAX_UNITS) break
 				}
-				if (j < n && regions[j] === regions[i] && voiceByPiece[j] === leftV) {
+				if (
+					j < n &&
+					regions[j] === regions[i] &&
+					voiceByPiece[j] === leftV &&
+					islandUnits <= MICRO_ISLAND_MAX_UNITS
+				) {
 					const durSamples = est[j - 1]![1] - est[i]![0]
 					const leftSent = textEndsWithSentencePunct(pieces[i - 1] ?? '')
 					const rightSent = textEndsWithSentencePunct(pieces[j - 1] ?? '')
@@ -1304,7 +1345,8 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 					const allowedMidPhraseGlitch =
 						namedVoices.size <= 1 && (islandStates.size === 1 || (!leftSent && !rightSent))
 					if (
-						j - i <= MICRO_ISLAND_MAX_PIECES &&
+						islandUnits <= MICRO_ISLAND_MAX_UNITS &&
+						j - i <= MICRO_ISLAND_MAX_RAW_PIECES &&
 						durSamples < MICRO_ISLAND_MAX_SAMPLES &&
 						!(leftSent && rightSent) &&
 						allowedMidPhraseGlitch &&

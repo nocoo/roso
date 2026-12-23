@@ -1026,5 +1026,79 @@ describe('NLE pure timeline engine', () => {
 		assert.equal(monoTurns.length, 2)
 		assert.equal(monoTurns[0]!.text, m1.join(''))
 		assert.equal(monoTurns[1]!.text, m2.join(''))
+
+		// 3. Real 2pm failure modes:
+		// (a) 6-char CJK mid-sentence null/backchannel gap (<1.2s) flanked by SAME speaker MUST bridge (not leak bare 远端)
+		// (b) Tiny 200ms handoff overlap sliver ("文") between 远端-1 and 远端-2 MUST attach cleanly without spawning a 1-char bare 远端 bubble
+		const pA1 = tokenizeLosslessPieces('我们刚才讨论到')
+		const pMid = tokenizeLosslessPieces('这个流程其实') // 6 CJK chars = 2.7 semantic units
+		const pA2 = tokenizeLosslessPieces('非常关键对吧')
+		const pSliver = tokenizeLosslessPieces('然后') // 2 CJK chars during 250ms handoff overlap
+		const pB = tokenizeLosslessPieces('我补充一下具体细节')
+		const allP = [...pA1, ...pMid, ...pA2, ...pSliver, ...pB]
+		const spansA1 = estimatePieceSpans(pA1, [[0, msToSamples(1800)]], [0, msToSamples(1800)])
+		const spansMid = estimatePieceSpans(
+			pMid,
+			[[msToSamples(1800), msToSamples(2800)]],
+			[msToSamples(1800), msToSamples(2800)],
+		)
+		const spansA2 = estimatePieceSpans(
+			pA2,
+			[[msToSamples(2800), msToSamples(4200)]],
+			[msToSamples(2800), msToSamples(4200)],
+		)
+		const spansSliver = estimatePieceSpans(
+			pSliver,
+			[[msToSamples(4200), msToSamples(4450)]],
+			[msToSamples(4200), msToSamples(4450)],
+		)
+		const spansB = estimatePieceSpans(
+			pB,
+			[[msToSamples(4450), msToSamples(6800)]],
+			[msToSamples(4450), msToSamples(6800)],
+		)
+		const blk3: MediaBlock = {
+			track: 'remote',
+			seq: 3,
+			region: 0,
+			first: 0,
+			pcm: [0, msToSamples(6800)],
+			pieces: allP,
+			est: [...spansA1, ...spansMid, ...spansA2, ...spansSliver, ...spansB],
+		}
+		const diar3: DiarSnapshot = {
+			covered: [[0, msToSamples(6800)]],
+			activity: [
+				[0, msToSamples(1800), 'e0:s0'],
+				[msToSamples(1800), msToSamples(2800), 'e0:s0'],
+				[msToSamples(1800), msToSamples(2800), 'e0:s1'], // 1.0s backchannel overlap mid-sentence
+				[msToSamples(2800), msToSamples(4450), 'e0:s0'],
+				[msToSamples(4200), msToSamples(6800), 'e0:s1'], // 250ms handoff overlap on "然后"
+			],
+			assignments: [
+				['e0:s0', '远端-1'],
+				['e0:s1', '远端-2'],
+			],
+		}
+		const plan3 = planContinuousTrackCuts({
+			blocks: [blk3],
+			diar: diar3,
+			voicedSpans: [[0, msToSamples(6800)]],
+			allocateId: () => `zh-ov-${++seq}`,
+		})
+		const turns3 = composeTimeline(
+			[blk3],
+			[{ track: 'remote', kind: 'cut.auto', key: 'zh-ov', basis: 'test', value: plan3 }],
+		)
+		assert.equal(
+			turns3.some((t) => t.speaker === '远端'),
+			false,
+			'mid-sentence CJK backchannel and 250ms handoff sliver must not leak bare 远端 bubbles',
+		)
+		assert.equal(turns3.length, 2)
+		assert.equal(turns3[0]!.speaker, '远端-1')
+		assert.equal(turns3[0]!.text, '我们刚才讨论到这个流程其实非常关键对吧')
+		assert.equal(turns3[1]!.speaker, '远端-2')
+		assert.equal(turns3[1]!.text, '然后我补充一下具体细节')
 	})
 })
