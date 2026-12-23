@@ -76,6 +76,26 @@
 	--roso-candy-12: oklch(0.76 0.17 318);
 }
 
+.dark ::selection,
+[data-mode='dark'] ::selection,
+.dark .basalt-ui ::selection,
+[data-mode='dark'] .basalt-ui ::selection {
+	background-color: hsl(var(--basalt-primary) / 0.42);
+	color: #ffffff;
+}
+
+.dark input::selection,
+.dark textarea::selection,
+[data-mode='dark'] input::selection,
+[data-mode='dark'] textarea::selection,
+.dark .basalt-ui input::selection,
+.dark .basalt-ui textarea::selection,
+[data-mode='dark'] .basalt-ui input::selection,
+[data-mode='dark'] .basalt-ui textarea::selection {
+	background-color: hsl(var(--basalt-primary) / 0.55);
+	color: #ffffff;
+}
+
 body {
 	background: var(--roso-canvas);
 }
