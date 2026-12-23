@@ -236,6 +236,15 @@ describe('substrate validators', () => {
 		assert.equal(afterOverflow?.lastProcessedTurnSeq, 1)
 		assert.equal(afterOverflow?.lastProcessedTurnId, 't-1')
 		assert.equal(afterOverflow?.dirtyTurnIds, undefined)
+
+		// Reproduces Round 2 P1 #2: later rewind near tail MUST preserve earlier pending dirtyTurnIds in unchanged prefix
+		const editedTail = localEdited.map((t, idx) =>
+			idx === 38 ? { ...t, text: 'Turn 39 tail edited.' } : t,
+		)
+		const afterTailRewind = rewindProgressForTranscriptEdit(localEdited, editedTail, afterLocalEdit)
+		assert.equal(afterTailRewind?.lastProcessedTurnSeq, 38)
+		assert.equal(afterTailRewind?.lastProcessedTurnId, 't-38')
+		assert.deepEqual(afterTailRewind?.dirtyTurnIds, ['t-5'])
 	})
 
 	it('normalizes notes, reconciles historical actions, and computes deterministic resource hashes', () => {

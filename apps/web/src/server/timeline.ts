@@ -1186,10 +1186,37 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 					const durSamples = est[j - 1]![1] - est[i]![0]
 					const leftSent = textEndsWithSentencePunct(pieces[i - 1] ?? '')
 					const rightSent = textEndsWithSentencePunct(pieces[j - 1] ?? '')
+					// Never collapse an island that mixes multiple named speakers, spans an internal sentence boundary,
+					// or contains a sentence-bounded overlap (allow single-speaker + brief overlap glitch only when strictly mid-phrase).
+					const islandStates = new Set<string>()
+					const namedVoices = new Set<string>()
+					let hasInternalSentenceBoundary = false
+					let hasSentenceBoundedOverlap = false
+					for (let k = i; k < j; k++) {
+						const v = voiceByPiece[k]
+						if (v) namedVoices.add(v)
+						const st = overlapByPiece[k] ? '__overlap__' : (v ?? '__null__')
+						islandStates.add(st)
+						if (k < j - 1 && textEndsWithSentencePunct(pieces[k] ?? '')) {
+							hasInternalSentenceBoundary = true
+						}
+						if (
+							overlapByPiece[k] &&
+							textEndsWithSentencePunct(pieces[k - 1] ?? '') &&
+							textEndsWithSentencePunct(pieces[k] ?? '')
+						) {
+							hasSentenceBoundedOverlap = true
+						}
+					}
+					const allowedMidPhraseGlitch =
+						namedVoices.size <= 1 && (islandStates.size === 1 || (!leftSent && !rightSent))
 					if (
 						j - i <= MICRO_ISLAND_MAX_PIECES &&
 						durSamples < MICRO_ISLAND_MAX_SAMPLES &&
-						!(leftSent && rightSent)
+						!(leftSent && rightSent) &&
+						allowedMidPhraseGlitch &&
+						!hasInternalSentenceBoundary &&
+						!hasSentenceBoundedOverlap
 					) {
 						for (let k = i; k < j; k++) voiceByPiece[k] = leftV
 						collapsed = true

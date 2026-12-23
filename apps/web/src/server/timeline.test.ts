@@ -837,4 +837,94 @@ describe('NLE pure timeline engine', () => {
 		assert.ok(charlieRow)
 		assert.equal(charlieRow.speaker, '远端-3')
 	})
+
+	it('does not collapse multi-state or sentence-bounded overlap islands in Stage 2b', () => {
+		// Reproduces Round 2 P1 #7: "Alpha Beta. Both. Next." mapped to A, B, A+B, A over 3.2s
+		const pieces = tokenizeLosslessPieces('Alpha Beta. Both. Next.')
+		const block: MediaBlock = {
+			track: 'remote',
+			seq: 1,
+			region: 0,
+			first: 0,
+			pcm: [0, 51_200],
+			pieces,
+			est: estimatePieceSpans(pieces, [[0, 51_200]], [0, 51_200]),
+		}
+		const p0 = block.est[0]!
+		const p1 = block.est[1]!
+		const p2 = block.est[2]!
+		const p3 = block.est[3]!
+		const diar: DiarSnapshot = {
+			covered: [[0, 51_200]],
+			activity: [
+				[p0[0], p0[1], 'e0:s0'],
+				[p1[0], p1[1], 'e0:s1'],
+				[p2[0], p2[1], 'e0:s0'],
+				[p2[0], p2[1], 'e0:s1'],
+				[p3[0], p3[1], 'e0:s0'],
+			],
+			assignments: [
+				['e0:s0', '远端-1'],
+				['e0:s1', '远端-2'],
+			],
+		}
+		let seq = 0
+		const plan = planContinuousTrackCuts({
+			blocks: [block],
+			diar,
+			voicedSpans: [[0, 51_200]],
+			allocateId: () => `s2b-${++seq}`,
+		})
+		const composed = composeTimeline(
+			[block],
+			[{ track: 'remote', kind: 'cut.auto', key: 's2b', basis: 'test', value: plan }],
+		)
+		const bothRow = composed.find((t) => t.text.includes('Both.'))
+		assert.ok(bothRow)
+		assert.equal(bothRow.speaker, '远端')
+		assert.equal(bothRow.overlap, true)
+		assert.ok(composed.some((t) => t.text.includes('Beta.') && t.speaker === '远端-2'))
+
+		// Reproduces Round 3 P1 #7: "Alpha beta gamma delta" (A, B, C, A) with 50ms D overlap on B and C
+		// MUST NOT collapse B and C into A even though both middle pieces carry overlap=true!
+		const p4 = tokenizeLosslessPieces('Alpha beta gamma delta')
+		const blk4: MediaBlock = {
+			track: 'remote',
+			seq: 2,
+			region: 0,
+			first: 0,
+			pcm: [0, 44_800],
+			pieces: p4,
+			est: estimatePieceSpans(p4, [[0, 44_800]], [0, 44_800]),
+		}
+		const diar4: DiarSnapshot = {
+			covered: [[0, 44_800]],
+			activity: [
+				[blk4.est[0]![0], blk4.est[0]![1], 'e0:s0'],
+				[blk4.est[1]![0], blk4.est[1]![1], 'e0:s1'],
+				[blk4.est[2]![0], blk4.est[2]![1], 'e0:s2'],
+				[blk4.est[1]![1] - 800, blk4.est[2]![0] + 800, 'e0:s3'], // 50ms D overlap across B & C
+				[blk4.est[3]![0], blk4.est[3]![1], 'e0:s0'],
+			],
+			assignments: [
+				['e0:s0', '远端-1'],
+				['e0:s1', '远端-2'],
+				['e0:s2', '远端-3'],
+				['e0:s3', '远端-4'],
+			],
+		}
+		const plan4 = planContinuousTrackCuts({
+			blocks: [blk4],
+			diar: diar4,
+			voicedSpans: [[0, 44_800]],
+			allocateId: () => `s2b4-${++seq}`,
+		})
+		const composed4 = composeTimeline(
+			[blk4],
+			[{ track: 'remote', kind: 'cut.auto', key: 's2b4', basis: 'test', value: plan4 }],
+		)
+		assert.ok(composed4.length >= 3)
+		assert.ok(composed4.some((t) => t.speaker === '远端-2' && t.text.includes('beta')))
+		assert.ok(composed4.some((t) => t.speaker === '远端-3' && t.text.includes('gamma')))
+	})
 })

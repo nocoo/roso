@@ -338,9 +338,14 @@ export function rewindProgressForTranscriptEdit(
 		overflowEarliestIdx = earliest
 	}
 
-	// Rewind to the last unchanged prefix turn BEFORE the earliest edited/deleted turn
+	// Rewind to the last unchanged prefix turn BEFORE the earliest edited/deleted turn,
+	// preserving any earlier pending dirtyTurnIds that remain strictly inside the unchanged prefix.
 	const maxUnchangedSeq = overflowEarliestIdx ?? firstDiff
 	const { dirtyTurnIds: _clearedDirty, ...progressWithoutDirty } = progress
+	const prefixIdSet = new Set(nextTurns.slice(0, maxUnchangedSeq).map((t) => t.id))
+	const preservedDirty = (progress.dirtyTurnIds ?? []).filter((id) => prefixIdSet.has(id))
+	const dirtyField = preservedDirty.length > 0 ? { dirtyTurnIds: preservedDirty } : {}
+
 	if (currentSeq <= maxUnchangedSeq) {
 		if (maxUnchangedSeq === 0) {
 			return { ...progressWithoutDirty, lastProcessedTurnId: undefined, lastProcessedTurnSeq: 0 }
@@ -358,6 +363,7 @@ export function rewindProgressForTranscriptEdit(
 	const prefixTurn = nextTurns[maxUnchangedSeq - 1]
 	return {
 		...progressWithoutDirty,
+		...dirtyField,
 		lastProcessedTurnId: prefixTurn?.id,
 		lastProcessedTurnSeq: maxUnchangedSeq,
 	}
