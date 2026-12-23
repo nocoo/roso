@@ -105,7 +105,7 @@ import {
 	estimatePieceSpans,
 	type MediaBlock,
 	msToSamples,
-	proposeBlockCuts,
+	planContinuousTrackCuts,
 	type SampleSpan,
 	type TimelineClip,
 	tokenizeLosslessPieces,
@@ -1009,6 +1009,7 @@ export function selectDeltaTurnsForPrompt(
 	deltaCount: number
 	deltaChars: number
 	unrefinedCount: number
+	sentDirtyTurnIds: string[]
 } {
 	if (turns.length === 0) {
 		return {
@@ -1018,6 +1019,7 @@ export function selectDeltaTurnsForPrompt(
 			deltaCount: 0,
 			deltaChars: 0,
 			unrefinedCount: 0,
+			sentDirtyTurnIds: [],
 		}
 	}
 
@@ -1039,6 +1041,7 @@ export function selectDeltaTurnsForPrompt(
 
 	const lines: string[] = []
 	let unrefinedCount = 0
+	const sentDirtyTurnIds: string[] = []
 
 	if (progress.dirtyTurnIds && progress.dirtyTurnIds.length > 0) {
 		const dirtySet = new Set(progress.dirtyTurnIds)
@@ -1047,7 +1050,11 @@ export function selectDeltaTurnsForPrompt(
 			lines.push('--- revised earlier turns ---')
 			for (const t of dirtyTurns) {
 				lines.push(formatTurnLineForPrompt(t, 'revised | '))
+				sentDirtyTurnIds.push(t.id)
 			}
+		}
+		for (const id of progress.dirtyTurnIds) {
+			if (deltaIds.has(id)) sentDirtyTurnIds.push(id)
 		}
 	}
 
@@ -1093,6 +1100,7 @@ export function selectDeltaTurnsForPrompt(
 		deltaCount: deltaTurns.length,
 		deltaChars,
 		unrefinedCount,
+		sentDirtyTurnIds,
 	}
 }
 
@@ -3865,15 +3873,51 @@ export class MeetingOrchestrator {
 	): void {
 		if (this.discarded.has(session.meetingId) || batches.length === 0) return
 
-		// Before committing on `track` in dual mode, seal any ready open tail on the opposite track
-		// so chronological dual-track publication ordering stays crisp without chopping mid-word bursts.
+		// Before committing on `track` in dual mode, arm & drain any eligible open tail on the opposite track
+		// and re-assign the pooled block seqs strictly in publication order so SQLite row order === composeTimeline(blocks, clips).
 		if (session.mode === 'dual' && !options?.skipCrossTrackBarrier) {
 			const otherTrack: AudioTrack = track === 'mic' ? 'remote' : 'mic'
 			const sealedOther = session.captures[otherTrack].flushTailForCrossTrackBarrier()
 			if (sealedOther.length > 0) {
-				this.commitAdmittedBatches(session, otherTrack, sealedOther, {
-					skipCrossTrackBarrier: true,
-				})
+				const allocatedSeqs = [...batches, ...sealedOther]
+					.map((b) => b.block.seq)
+					.sort((a, b) => a - b)
+				const merged: Array<{ track: AudioTrack; batch: AdmittedMediaBatch }> = []
+				let iCur = 0
+				let iOther = 0
+				while (iCur < batches.length && iOther < sealedOther.length) {
+					const curB = batches[iCur]!
+					const othB = sealedOther[iOther]!
+					if (othB.block.pcm[0] <= curB.block.pcm[0]) {
+						merged.push({ track: otherTrack, batch: othB })
+						iOther += 1
+					} else {
+						merged.push({ track, batch: curB })
+						iCur += 1
+					}
+				}
+				while (iOther < sealedOther.length) {
+					merged.push({ track: otherTrack, batch: sealedOther[iOther]! })
+					iOther += 1
+				}
+				while (iCur < batches.length) {
+					merged.push({ track, batch: batches[iCur]! })
+					iCur += 1
+				}
+				for (let idx = 0; idx < merged.length; idx++) {
+					const item = merged[idx]!
+					const renumbered: AdmittedMediaBatch = {
+						...item.batch,
+						block: { ...item.batch.block, seq: allocatedSeqs[idx]! },
+					}
+					this.commitAdmittedBatches(session, item.track, [renumbered], {
+						...(item.track === track && options?.syntheticFallbackSpeaker
+							? { syntheticFallbackSpeaker: options.syntheticFallbackSpeaker }
+							: {}),
+						skipCrossTrackBarrier: true,
+					})
+				}
+				return
 			}
 		}
 
@@ -3888,8 +3932,8 @@ export class MeetingOrchestrator {
 			const rawText = batch.block.pieces.join('').trim()
 			if (!rawText) continue
 
-			const autoPlan = proposeBlockCuts({
-				block: batch.block,
+			const autoPlan = planContinuousTrackCuts({
+				blocks: [batch.block],
 				diar: batch.diar,
 				voicedSpans: batch.voicedSpans,
 				prevTail: batch.prevTail,
@@ -6896,6 +6940,10 @@ export class MeetingOrchestrator {
 				const latestPersistedProgress = normalizeRosoProgress(
 					this.vault.getMeeting(meetingId)?.rosoProgress,
 				)
+				const ackedDirty = new Set(delta.sentDirtyTurnIds)
+				const remainingDirty = (latestPersistedProgress.dirtyTurnIds ?? []).filter(
+					(id) => !ackedDirty.has(id),
+				)
 				let nextProgress: RosoProgressState
 				if (menuEditApplied) {
 					// Preserve transcript rewind cursor and notesStale written by choose_transcript_edit
@@ -6905,10 +6953,14 @@ export class MeetingOrchestrator {
 						lastRunAt: nowIso,
 					}
 				} else if (runMode === 'annotation') {
+					const { dirtyTurnIds: _prevDirty, ...baseProg } = progress
 					nextProgress = {
-						...progress,
+						...baseProg,
 						annotationsSinceConsolidation: progress.annotationsSinceConsolidation + 1,
 						lastRunAt: nowIso,
+						...(latestPersistedProgress.dirtyTurnIds?.length
+							? { dirtyTurnIds: latestPersistedProgress.dirtyTurnIds }
+							: {}),
 						...(latestPersistedProgress.notesStale ? { notesStale: true } : {}),
 					}
 				} else if (runMode === 'consolidation') {
@@ -6924,11 +6976,13 @@ export class MeetingOrchestrator {
 						annotationsSinceConsolidation: 0,
 						lastRunAt: nowIso,
 						lastConsolidatedAt: nowIso,
+						...(remainingDirty.length > 0 ? { dirtyTurnIds: remainingDirty } : {}),
 						...(latestPersistedProgress.notesStale ? { notesStale: true } : {}),
 					}
 				} else {
+					const { dirtyTurnIds: _prevDirty, ...baseProg } = progress
 					nextProgress = {
-						...progress,
+						...baseProg,
 						lastProcessedTurnId: delta.processedThroughTurn?.id ?? progress.lastProcessedTurnId,
 						lastProcessedTurnSeq: Math.max(
 							progress.lastProcessedTurnSeq,
@@ -6938,6 +6992,7 @@ export class MeetingOrchestrator {
 						turnsSinceConsolidation: progress.turnsSinceConsolidation + delta.deltaCount,
 						charsSinceConsolidation: progress.charsSinceConsolidation + delta.deltaChars,
 						lastRunAt: nowIso,
+						...(remainingDirty.length > 0 ? { dirtyTurnIds: remainingDirty } : {}),
 						...(latestPersistedProgress.notesStale ? { notesStale: true } : {}),
 					}
 				}

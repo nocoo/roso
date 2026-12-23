@@ -928,6 +928,7 @@ export interface PlanContinuousTrackCutsInput {
 	blocks: readonly MediaBlock[]
 	diar: DiarSnapshot | null
 	voicedSpans: readonly SampleSpan[] | null
+	prevTail?: ProposeBlockCutsInput['prevTail']
 	atdTurnEndSamples?: readonly number[]
 	isDedicatedSingleSourceMic?: boolean
 	/** Optional historical lag shift (samples) subtracted from raw piece estimates during offline replay. */
@@ -1025,6 +1026,8 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 		}
 
 		// Two-pointer scan per piece for clean voice voting, overlap check, and silent-tail recovery
+		const normCovered = normalizeSpans(input.diar.covered)
+		let covPtr = 0
 		let cPtr = 0
 		let oPtr = 0
 		let vPtr = 0
@@ -1032,6 +1035,15 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 		for (let i = 0; i < n; i++) {
 			const [pLo, pHi] = est[i]!
 			const spanHi = Math.max(pLo + 1, pHi)
+			const pieceDur = spanHi - pLo
+
+			while (covPtr < normCovered.length && normCovered[covPtr]![1] <= pLo) covPtr += 1
+			let covDur = 0
+			for (let k = covPtr; k < normCovered.length && normCovered[k]![0] < spanHi; k++) {
+				const lo = Math.max(pLo, normCovered[k]![0])
+				const hi = Math.min(spanHi, normCovered[k]![1])
+				if (hi > lo) covDur += hi - lo
+			}
 
 			while (oPtr < simSpans.length && simSpans[oPtr]![1] <= pLo) oPtr += 1
 			let ovDur = 0
@@ -1055,7 +1067,7 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 				}
 			}
 
-			if (totalVote > 0 && ovDur < totalVote) {
+			if (totalVote > 0 && covDur >= Math.max(1, Math.round(0.5 * pieceDur)) && ovDur < totalVote) {
 				let bestV: string | null = null
 				let bestDur = 0
 				for (const [v, dur] of votes) {
@@ -1108,6 +1120,9 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 			const spanDur = est[j - 1]![1] - est[i]![0]
 			const hasOv = overlapByPiece.slice(i, j).some(Boolean)
 
+			const briefOverlapBleed =
+				!hasOv || (j - i <= 2 && spanDur < Math.round(0.8 * TIMELINE_SAMPLE_RATE))
+
 			if (
 				leftV &&
 				rightV &&
@@ -1121,6 +1136,7 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 				leftV &&
 				!leftSent &&
 				rightSent &&
+				briefOverlapBleed &&
 				j - i <= MICRO_ISLAND_MAX_PIECES &&
 				spanDur < MICRO_ISLAND_MAX_SAMPLES
 			) {
@@ -1130,6 +1146,7 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 				rightV &&
 				leftSent &&
 				!rightSent &&
+				briefOverlapBleed &&
 				j - i <= MICRO_ISLAND_MAX_PIECES &&
 				spanDur < MICRO_ISLAND_MAX_SAMPLES &&
 				est[j]![0] - est[j - 1]![1] <= SILENT_TAIL_LOOKBACK_SAMPLES
@@ -1182,7 +1199,8 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 			}
 		}
 
-		// Stage 3: Snap speaker transitions (A -> B) to highest-scoring sentence/pause/clause edge within ±6 pieces / ±1.5s
+		// Stage 3: Snap speaker transitions (A -> B) strictly within the two adjacent clean speaker runs
+		// (never crossing unknown, overlap, or third-speaker pieces, and never erasing either run).
 		let edge = 1
 		let minEditable = 1
 		while (edge < n) {
@@ -1192,13 +1210,34 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 				prevV !== null &&
 				nextV !== null &&
 				prevV !== nextV &&
-				regions[edge] === regions[edge - 1]
+				regions[edge] === regions[edge - 1] &&
+				!overlapByPiece[edge - 1] &&
+				!overlapByPiece[edge]
 			) {
+				let runLeftStart = edge - 1
+				while (
+					runLeftStart > 0 &&
+					regions[runLeftStart - 1] === regions[edge] &&
+					voiceByPiece[runLeftStart - 1] === prevV &&
+					!overlapByPiece[runLeftStart - 1]
+				) {
+					runLeftStart -= 1
+				}
+				let runRightEnd = edge + 1
+				while (
+					runRightEnd < n &&
+					regions[runRightEnd] === regions[edge] &&
+					voiceByPiece[runRightEnd] === nextV &&
+					!overlapByPiece[runRightEnd]
+				) {
+					runRightEnd += 1
+				}
+
 				const rawSample = est[edge]![0]
 				let bestK = edge
 				let bestScore = -Infinity
-				const loK = Math.max(minEditable, edge - TRANSITION_SNAP_MAX_PIECES)
-				const hiK = Math.min(n - 1, edge + TRANSITION_SNAP_MAX_PIECES)
+				const loK = Math.max(minEditable, edge - TRANSITION_SNAP_MAX_PIECES, runLeftStart + 1)
+				const hiK = Math.min(n - 1, edge + TRANSITION_SNAP_MAX_PIECES, runRightEnd - 1)
 				for (let k = loK; k <= hiK; k++) {
 					if (regions[k] !== regions[edge]) continue
 					if (Math.abs(est[k]![0] - rawSample) > TRANSITION_SNAP_MAX_SAMPLES) continue
@@ -1328,6 +1367,15 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 				normVoiced,
 			)
 			hasPunct = pieceHasClauseOrSentencePunct(pieces[loIdx - 1] ?? '')
+			hasPauseGap = segLo - prevEnd >= PAUSE_SUPPORT_SAMPLES
+		} else if (loIdx === 0 && input.prevTail) {
+			const prevEnd = input.prevTail.span[1]
+			leftSweep = sweepAcousticWindow(
+				[Math.max(input.prevTail.span[0], prevEnd - CONFIDENCE_SIDE_SAMPLES), prevEnd],
+				input.prevTail.diar,
+				input.prevTail.voicedSpans,
+			)
+			hasPunct = pieceHasClauseOrSentencePunct(input.prevTail.lastPiece)
 			hasPauseGap = segLo - prevEnd >= PAUSE_SUPPORT_SAMPLES
 		}
 

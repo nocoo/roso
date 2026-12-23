@@ -16,6 +16,7 @@ import {
 	isValidLarkyGatewayUrl,
 	KiwyBatchSttProvider,
 	LarkyMaiSttProvider,
+	LlmToolLoopError,
 	MagpieLlmProvider,
 	MockLlmProvider,
 	MockSttProvider,
@@ -1635,5 +1636,64 @@ describe('STT and LLM Providers', () => {
 		s3.updateHotwords?.(['NewTerm']) // disabled after fallback
 		assert.equal(sentFallback.filter((m) => m.type === 'session.update').length, 2)
 		await s3.close()
+	})
+
+	it('throws LlmToolLoopError when maxSteps exhausts on unresolved malformed tool call arguments', async () => {
+		// Reproduces P1 #5: repeated malformed JSON tool args up to maxSteps must throw instead of succeeding with empty text
+		let calls = 0
+		const llm = new MagpieLlmProvider({
+			baseUrl: 'http://127.0.0.1:3425/v1',
+			apiKey: 'test-key',
+			model: 'group/workflow',
+			retryDelayMs: 0,
+			fetchImpl: async () => {
+				calls += 1
+				return new Response(
+					JSON.stringify({
+						choices: [
+							{
+								message: {
+									role: 'assistant',
+									content: '',
+									tool_calls: [
+										{
+											id: `bad-${calls}`,
+											type: 'function',
+											function: { name: 'update_summary', arguments: '{not-valid-json' },
+										},
+									],
+								},
+							},
+						],
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } },
+				)
+			},
+		})
+
+		let executed = 0
+		await assert.rejects(
+			() =>
+				llm.generateWithTools({
+					systemPrompt: 'sys',
+					userPrompt: 'usr',
+					tools: [
+						{
+							name: 'update_summary',
+							description: 'update',
+							parameters: { type: 'object', properties: {} },
+						},
+					],
+					maxSteps: 3,
+					executeTool: async () => {
+						executed += 1
+						return { ok: true }
+					},
+				}),
+			(err: unknown) =>
+				err instanceof LlmToolLoopError && err.executedToolCalls === 0 && err.stepsCompleted === 3,
+		)
+		assert.equal(executed, 0)
+		assert.equal(calls, 3)
 	})
 })

@@ -222,6 +222,20 @@ describe('substrate validators', () => {
 		const afterLocalEdit = rewindProgressForTranscriptEdit(longTurns, localEdited, longProgress)
 		assert.equal(afterLocalEdit?.lastProcessedTurnSeq, 40)
 		assert.deepEqual(afterLocalEdit?.dirtyTurnIds, ['t-5'])
+
+		// Reproduces P1 #2 overflow: when dirtyTurnIds exceeds queue cap (>24), rewind cursor instead of silently dropping edits
+		const preFilledDirty = Array.from({ length: 24 }, (_, idx) => `t-${idx + 2}`)
+		const overflowProgress: RosoProgressState = {
+			...longProgress,
+			dirtyTurnIds: preFilledDirty,
+		}
+		const edited25th = longTurns.map((t, idx) =>
+			idx === 28 ? { ...t, text: 'Turn 29 also edited.' } : t,
+		)
+		const afterOverflow = rewindProgressForTranscriptEdit(longTurns, edited25th, overflowProgress)
+		assert.equal(afterOverflow?.lastProcessedTurnSeq, 1)
+		assert.equal(afterOverflow?.lastProcessedTurnId, 't-1')
+		assert.equal(afterOverflow?.dirtyTurnIds, undefined)
 	})
 
 	it('normalizes notes, reconciles historical actions, and computes deterministic resource hashes', () => {

@@ -460,8 +460,8 @@ export class TrackCaptureController {
 	}
 
 	/**
-	 * Seal an open unsealed tail cleanly when the opposite track is about to publish a turn
-	 * (preserves strict dual-track publication ordering without chopping tiny 1-2 word fragments).
+	 * Arm an open unsealed tail cleanly when the opposite track is about to publish a turn
+	 * and drain ONLY if normal diarization coverage / readiness / expiry checks pass.
 	 */
 	flushTailForCrossTrackBarrier(): AdmittedMediaBatch[] {
 		if (this.pendingPieces.length === 0) return []
@@ -482,11 +482,7 @@ export class TrackCaptureController {
 				armedAtSample: lastEntry.receivedAtSample,
 			}
 		}
-		const batch = this.emitPrefix(this.candidate.pieceCount, this.candidate.bracketEndSample, {
-			allowUnbracketed: true,
-		})
-		this.candidate = null
-		return batch ? [batch] : []
+		return this.drainEligibleCandidates()
 	}
 
 	/**
@@ -1050,10 +1046,14 @@ export class TrackCaptureController {
 			rawBracketHi = this.samplesWritten
 		}
 
-		// If residual pieces remain from the exact same receipt sample, proportionally share [bracketLo, rawBracketHi]
-		// so the remaining pieces are never starved down to a zero-width [S, S) bracket.
+		// Group same-receipt trailing pieces by original receipt sample (BEFORE lag adjustment)
+		// and proportionally partition the lag-adjusted voiced span so residual pieces stay inside real speech.
+		const maxConsumedReceiptSample = consumed.reduce(
+			(max, entry) => Math.max(max, entry.receivedAtSample),
+			bracketLo,
+		)
 		const sameReceiptResidual = this.pendingPieces.filter(
-			(entry) => entry.receivedAtSample <= rawBracketHi,
+			(entry) => entry.receivedAtSample <= maxConsumedReceiptSample,
 		)
 		if (sameReceiptResidual.length > 0 && rawBracketHi > bracketLo) {
 			const consumedWeight = pieces.reduce((acc, p) => acc + pieceLexicalWeight(p), 0)
@@ -1063,14 +1063,39 @@ export class TrackCaptureController {
 			)
 			const totalWeight = consumedWeight + residualWeight
 			if (totalWeight > 0) {
-				const share = Math.max(
-					1,
-					Math.min(
-						rawBracketHi - bracketLo - 1,
-						Math.round((rawBracketHi - bracketLo) * (consumedWeight / totalWeight)),
-					),
+				const fullVoiced = normalizeSpans(
+					this.bins
+						.filter((b) => b.voiced && b.hi > bracketLo && b.lo < rawBracketHi)
+						.map((b): SampleSpan => [Math.max(bracketLo, b.lo), Math.min(rawBracketHi, b.hi)]),
 				)
-				rawBracketHi = bracketLo + share
+				const totalVoicedDur = totalSpanDuration(fullVoiced)
+				if (totalVoicedDur >= 2) {
+					const targetVoiced = Math.max(
+						1,
+						Math.min(
+							totalVoicedDur - 1,
+							Math.round(totalVoicedDur * (consumedWeight / totalWeight)),
+						),
+					)
+					let acc = 0
+					for (const [vLo, vHi] of fullVoiced) {
+						const len = vHi - vLo
+						if (acc + len >= targetVoiced) {
+							rawBracketHi = vLo + (targetVoiced - acc)
+							break
+						}
+						acc += len
+					}
+				} else {
+					const share = Math.max(
+						1,
+						Math.min(
+							rawBracketHi - bracketLo - 1,
+							Math.round((rawBracketHi - bracketLo) * (consumedWeight / totalWeight)),
+						),
+					)
+					rawBracketHi = bracketLo + share
+				}
 			}
 		}
 

@@ -1595,8 +1595,10 @@ export class MagpieLlmProvider implements LlmProvider {
 			throw lastErr ?? new Error('LLM tool request failed')
 		}
 
+		let unresolvedInvalidToolCalls = false
 		try {
 			for (let step = 0; step < maxSteps; step++) {
+				unresolvedInvalidToolCalls = false
 				let stepResult: { message: OpenAiToolMsg; usage?: unknown }
 				try {
 					stepResult = await fetchStepWithRetry()
@@ -1648,6 +1650,7 @@ export class MagpieLlmProvider implements LlmProvider {
 						parsedArgs = null
 					}
 					if (parsedArgs === null) {
+						unresolvedInvalidToolCalls = true
 						messages.push({
 							role: 'tool',
 							tool_call_id: rc.id,
@@ -1671,6 +1674,15 @@ export class MagpieLlmProvider implements LlmProvider {
 						content: JSON.stringify(result ?? { ok: true }),
 					})
 				}
+			}
+			if (unresolvedInvalidToolCalls) {
+				throw new LlmToolLoopError(
+					`Magpie LLM tool loop exhausted ${maxSteps} steps with unresolved invalid tool arguments`,
+					{
+						executedToolCalls: executedCalls.length,
+						stepsCompleted,
+					},
+				)
 			}
 		} finally {
 			if (usageTotals.httpRequests > 0) {

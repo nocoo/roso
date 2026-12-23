@@ -777,4 +777,64 @@ describe('NLE pure timeline engine', () => {
 		assert.equal(overlapTurn.speaker, '远端')
 		assert.equal(overlapTurn.overlap, true)
 	})
+
+	it('bounds speaker transition snapping strictly inside adjacent clean runs without overwriting overlap or third speaker', () => {
+		// Reproduces P1 #7: A -> B -> simultaneous A+B overlap sentence -> 750ms pause -> C
+		const mkSeg = (seq: number, first: number, pcm: SampleSpan, pieces: string[]): MediaBlock => ({
+			track: 'remote',
+			seq,
+			region: 0,
+			first,
+			pcm,
+			pieces,
+			est: estimatePieceSpans(pieces, [pcm], pcm),
+		})
+		const blocks: MediaBlock[] = [
+			mkSeg(1, 0, [0, 32_000], ['Alpha ', 'starts ', 'the ', 'point']),
+			mkSeg(2, 4, [32_000, 48_000], ['Beta ', 'adds']),
+			mkSeg(3, 6, [48_000, 72_000], ['Overlap ', 'complete ', 'sentence.']),
+			mkSeg(4, 9, [84_000, 108_000], ['Charlie ', 'follows ', 'cleanly.']),
+		]
+		const diar: DiarSnapshot = {
+			covered: [[0, 108_000]],
+			activity: [
+				[0, 32_000, 'e0:s0'],
+				[32_000, 48_000, 'e0:s1'],
+				[48_000, 72_000, 'e0:s0'],
+				[48_000, 72_000, 'e0:s1'],
+				[84_000, 108_000, 'e0:s2'],
+			],
+			assignments: [
+				['e0:s0', '远端-1'],
+				['e0:s1', '远端-2'],
+				['e0:s2', '远端-3'],
+			],
+		}
+		const voicedSpans: SampleSpan[] = [
+			[0, 72_000],
+			[84_000, 108_000],
+		]
+
+		let seq = 0
+		const plan = planContinuousTrackCuts({
+			blocks,
+			diar,
+			voicedSpans,
+			allocateId: () => `ov-${++seq}`,
+		})
+		const composed = composeTimeline(blocks, [
+			{ track: 'remote', kind: 'cut.auto', key: 'ov', basis: 'test', value: plan },
+		])
+
+		const overlapRow = composed.find((t) => t.text.includes('Overlap complete sentence.'))
+		assert.ok(overlapRow)
+		assert.equal(overlapRow.speaker, '远端')
+		assert.equal(overlapRow.overlap, true)
+		const betaRow = composed.find((t) => t.text.includes('Beta adds'))
+		assert.ok(betaRow)
+		assert.equal(betaRow.speaker, '远端-2')
+		const charlieRow = composed.find((t) => t.text.includes('Charlie follows cleanly.'))
+		assert.ok(charlieRow)
+		assert.equal(charlieRow.speaker, '远端-3')
+	})
 })

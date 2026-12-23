@@ -41,7 +41,7 @@ import {
 	type SttTranscriptEvent,
 } from './providers.ts'
 import { tokenizeLosslessPieces } from './timeline.ts'
-import { WorkspaceVault } from './vault.ts'
+import { normalizeIncomingBundleToV3, WorkspaceVault } from './vault.ts'
 import { IncrementalWavWriter } from './wavWriter.ts'
 
 function createTone(samples = 1600): Int16Array {
@@ -5324,6 +5324,180 @@ describe('MeetingOrchestrator', () => {
 			const afterGuard = vault.getMeeting(mtgTakeGuard.id)!
 			assert.equal(afterGuard.transcriptRevision, expectedGuardRev)
 			assert.equal(afterGuard.turns[1]!.text, '没问题。')
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('preserves Sync v3 dual-track block seq ordering when cross-track barrier seals opposite track', async () => {
+		// Reproduces P1 #1: mic batch seals while remote has an unsealed ready tail;
+		// publication seq order MUST match composeTimeline(blocks, clips) so Sync v3 bundle validates cleanly.
+		const dir = mkdtempSync(join(tmpdir(), 'roso-p1-dual-seq-'))
+		const vault = new WorkspaceVault(dir)
+		const onEventByTrack: Partial<Record<'remote' | 'mic', (ev: SttTranscriptEvent) => void>> = {}
+		const fakeStt: SttProvider = {
+			id: 'mock',
+			capabilities: {
+				supportsStreaming: true,
+				supportsDiarization: false,
+				supportsHotwords: false,
+				supportedLanguages: ['en', 'zh'],
+			},
+			async createStreamSession(opts) {
+				onEventByTrack[opts.track] = opts.onEvent
+				return {
+					pushPcm() {},
+					commit() {},
+					async flush() {},
+					async close() {},
+				}
+			},
+			async probeConnection() {
+				return { ok: true, latencyMs: 1, message: 'ok' }
+			},
+		}
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => fakeStt,
+			getLlmProvider: () => new MockLlmProvider(),
+			periodicIntervalMs: 600_000,
+			idleAutoEndMs: 600_000,
+		})
+		try {
+			const mtg = vault.createMeeting({
+				title: 'Dual Barrier Sync v3',
+				scene: '技术评审',
+				mode: 'dual',
+			})
+			await orch.startMeeting(mtg.id)
+			const tone = createTone(16_000) // 1s voiced
+			const silence = new Int16Array(16_000) // 1s silence
+
+			// Remote speaks a short ready sentence (<18 words, <10s, stays unsealed until pause/barrier)
+			orch.ingestPcmFrame(mtg.id, 'remote', tone)
+			orch.ingestPcmFrame(mtg.id, 'mic', silence)
+			onEventByTrack.remote?.({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'Can you confirm the rollout date?',
+				startMs: 0,
+				endMs: 1000,
+			})
+			// Keep remote voiced/active (no 1.8s silence yet) while advancing >2s so remote tail is readyAge-eligible when barrier arms it
+			orch.ingestPcmFrame(mtg.id, 'remote', createTone(16_000))
+			orch.ingestPcmFrame(mtg.id, 'mic', createTone(16_000))
+
+			// Mic delivers a long sentence (>=18 words) that immediately arms mic; advancing 2.1s seals mic and triggers remote cross-track barrier
+			onEventByTrack.mic?.({
+				type: 'delta',
+				track: 'mic',
+				speakerLabel: '我',
+				text: 'Yes we confirmed the rollout date with every single engineering manager across the organization earlier this morning and locked the schedule.',
+				startMs: 1000,
+				endMs: 2000,
+			})
+			// Advance remote PCM first so remote tail's age (>=2s) is eligible the moment mic seals and triggers the cross-track barrier
+			orch.ingestPcmFrame(mtg.id, 'remote', createTone(34_000))
+			orch.ingestPcmFrame(mtg.id, 'mic', createTone(34_000))
+
+			const bundle = vault.exportMeetingBundle(mtg.id)
+			assert.ok(bundle)
+			assert.equal(bundle.turns.length, 2)
+			assert.equal(bundle.turns[0]?.track, 'remote')
+			assert.equal(bundle.turns[1]?.track, 'mic')
+			// Sync v3 ingress validation MUST PASS without turn order / speaker mismatch!
+			assert.doesNotThrow(() => normalizeIncomingBundleToV3(bundle))
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('persists dirtyTurnIds on localized historical edits and acknowledges only sent dirty turns on LLM runs', async () => {
+		// Reproduces P1 #2: vault must persist dirty-only progress updates, and >12 dirty turns must drain cleanly across runs
+		const dir = mkdtempSync(join(tmpdir(), 'roso-p1-dirty-'))
+		const vault = new WorkspaceVault(dir)
+		const seenPrompts: string[] = []
+		const fakeLlm: LlmProvider = {
+			id: 'mock',
+			modelName: 'fake-dirty',
+			async generateText() {
+				return 'ok'
+			},
+			async generateWithTools(opts) {
+				seenPrompts.push(opts.userPrompt)
+				return { text: 'ok', toolCalls: [] }
+			},
+			async probeConnection() {
+				return { ok: true, latencyMs: 1, message: 'ok' }
+			},
+		}
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => new MockSttProvider(),
+			getLlmProvider: () => fakeLlm,
+			periodicIntervalMs: 600_000,
+			idleAutoEndMs: 600_000,
+		})
+		try {
+			const mtg = vault.createMeeting({
+				title: 'Dirty Persistence',
+				scene: '技术评审',
+				mode: 'remote',
+			})
+			const turns: TranscriptTurn[] = Array.from({ length: 40 }, (_, i) => ({
+				id: `t-${i + 1}`,
+				at: `00:${String(i).padStart(2, '0')}`,
+				track: 'remote',
+				speaker: '远端-1',
+				text: `Original line ${i + 1}.`,
+				startMs: i * 1000,
+				endMs: i * 1000 + 800,
+				final: true,
+			}))
+			const r1 = vault.putMeetingTranscript(mtg.id, {
+				completeSnapshot: true,
+				ifMatchRevision: 0,
+				turns,
+			})
+			vault.saveRosoProgress(mtg.id, {
+				lastProcessedTurnId: 't-40',
+				lastProcessedTurnSeq: 40,
+				incrementalRunsSinceConsolidation: 5,
+				turnsSinceConsolidation: 40,
+				charsSinceConsolidation: 5000,
+				annotationsSinceConsolidation: 0,
+			})
+
+			// Edit 13 localized historical turns behind cursor 40 -> vault MUST persist all 13 dirtyTurnIds!
+			const edited = turns.map((t, idx) =>
+				idx >= 1 && idx <= 13 ? { ...t, text: `Fixed historical line ${idx + 1}.` } : t,
+			)
+			vault.putMeetingTranscript(mtg.id, {
+				completeSnapshot: true,
+				ifMatchRevision: r1.revision,
+				turns: edited,
+			})
+			const afterEditProg = vault.getMeeting(mtg.id)?.rosoProgress
+			assert.equal(afterEditProg?.lastProcessedTurnSeq, 40)
+			assert.equal(afterEditProg?.dirtyTurnIds?.length, 13)
+
+			// Trigger consolidation run -> sends first 12 dirty turns, MUST keep the 13th dirty turn (t-14)!
+			await orch.runWorkspaceJob(mtg.id)
+			const afterRun1 = vault.getMeeting(mtg.id)?.rosoProgress
+			assert.deepEqual(afterRun1?.dirtyTurnIds, ['t-14'])
+			assert.ok(seenPrompts[0]?.includes('Fixed historical line 2.'))
+			assert.ok(!seenPrompts[0]?.includes('Fixed historical line 14.'))
+
+			// Second run sends t-14 and clears remaining dirtyTurnIds!
+			await orch.runWorkspaceJob(mtg.id)
+			const afterRun2 = vault.getMeeting(mtg.id)?.rosoProgress
+			assert.equal(afterRun2?.dirtyTurnIds, undefined)
+			assert.ok(seenPrompts[1]?.includes('Fixed historical line 14.'))
 		} finally {
 			await orch.closeAll()
 			vault.close()

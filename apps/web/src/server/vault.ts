@@ -5118,10 +5118,15 @@ export class WorkspaceVault {
 				.get(meetingId) as { roso_progress_json?: string; notes_revision?: number } | undefined
 			const curProgress = parseRosoProgress(docRow?.roso_progress_json)
 			const rewound = rewindProgressForTranscriptEdit(existingTurns, validatedTurns, curProgress)
+			const prevDirty = curProgress?.dirtyTurnIds ?? []
+			const nextDirty = rewound?.dirtyTurnIds ?? []
+			const dirtyChanged =
+				prevDirty.length !== nextDirty.length || prevDirty.some((id, idx) => id !== nextDirty[idx])
 			const progressChanged =
 				Boolean(rewound && curProgress) &&
 				(rewound?.lastProcessedTurnSeq !== curProgress?.lastProcessedTurnSeq ||
-					rewound?.lastProcessedTurnId !== curProgress?.lastProcessedTurnId)
+					rewound?.lastProcessedTurnId !== curProgress?.lastProcessedTurnId ||
+					dirtyChanged)
 			if (progressChanged && rewound) {
 				progressRewound = true
 				const nextProgress: RosoProgressState =

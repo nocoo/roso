@@ -304,9 +304,12 @@ export function rewindProgressForTranscriptEdit(
 
 	const firstDiff = substantiveDiffIndices[0] ?? minLen
 	const currentSeq = progress.lastProcessedTurnSeq
+	const maxDirtyQueue = 24
 
 	// Localized in-place historical edit strictly behind the active tail:
 	// record dirty turn IDs instead of rewinding the entire meeting cursor back to early turns.
+	// On queue overflow (> maxDirtyQueue), rewind cursor back to the earliest dirty/edited turn so nothing is dropped.
+	let overflowEarliestIdx: number | null = null
 	if (
 		sameIds &&
 		substantiveDiffIndices.length > 0 &&
@@ -319,31 +322,42 @@ export function rewindProgressForTranscriptEdit(
 			const id = nextTurns[idx]?.id
 			if (id) mergedDirty.add(id)
 		}
-		return {
-			...progress,
-			dirtyTurnIds: Array.from(mergedDirty).slice(-24),
+		if (mergedDirty.size <= maxDirtyQueue) {
+			return {
+				...progress,
+				dirtyTurnIds: Array.from(mergedDirty),
+			}
 		}
+		const idxById = new Map<string, number>()
+		nextTurns.forEach((t, i) => idxById.set(t.id, i))
+		let earliest = firstDiff
+		for (const dirtyId of mergedDirty) {
+			const idx = idxById.get(dirtyId)
+			if (idx !== undefined && idx < earliest) earliest = idx
+		}
+		overflowEarliestIdx = earliest
 	}
 
 	// Rewind to the last unchanged prefix turn BEFORE the earliest edited/deleted turn
-	const maxUnchangedSeq = firstDiff
+	const maxUnchangedSeq = overflowEarliestIdx ?? firstDiff
+	const { dirtyTurnIds: _clearedDirty, ...progressWithoutDirty } = progress
 	if (currentSeq <= maxUnchangedSeq) {
 		if (maxUnchangedSeq === 0) {
-			return { ...progress, lastProcessedTurnId: undefined, lastProcessedTurnSeq: 0 }
+			return { ...progressWithoutDirty, lastProcessedTurnId: undefined, lastProcessedTurnSeq: 0 }
 		}
 		return progress
 	}
 
 	if (maxUnchangedSeq === 0) {
 		return {
-			...progress,
+			...progressWithoutDirty,
 			lastProcessedTurnId: undefined,
 			lastProcessedTurnSeq: 0,
 		}
 	}
 	const prefixTurn = nextTurns[maxUnchangedSeq - 1]
 	return {
-		...progress,
+		...progressWithoutDirty,
 		lastProcessedTurnId: prefixTurn?.id,
 		lastProcessedTurnSeq: maxUnchangedSeq,
 	}

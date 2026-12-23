@@ -745,4 +745,65 @@ describe('TrackCaptureController', () => {
 		})
 		assert.equal(p2.starts[0]!.voice, '远端-1')
 	})
+
+	it('partitions lag-adjusted voiced span across same-receipt residual pieces without pushing trailing fragment into silence', () => {
+		// Reproduces P1 #4: 4s speech + 1s silence -> one receipt containing long sentence + trailing fragment
+		let nextSeq = 0
+		const cap = new TrackCaptureController({
+			track: 'remote',
+			diarizationEnabled: false,
+			readyAgeSamples: 0,
+			nextBlockSeq: () => ++nextSeq,
+		})
+
+		cap.pushPcm(makeTonePcm(4_000)) // [0, 64_000) voiced
+		const voicedEnd = cap.totalSamples // 64_000
+		cap.pushPcm(makeSilentPcm(1_000)) // [64_000, 80_000) silence before lagged receipt
+
+		// Single MAI receipt delivers a long sentence (>=18 units) PLUS a trailing fragment
+		const b1 = cap.pushStableText(
+			'We should make sure every single automated verification loop runs deterministically before shipping our release to all production users today. Next step',
+		)
+		assert.equal(b1.length, 1)
+		// First block MUST share the [0, 64_000) voiced span instead of monopolizing all of it
+		assert.ok(b1[0]!.block.pcm[1] < voicedEnd)
+
+		// Further silence closes the trailing fragment — it MUST remain inside the [0, 64_000) voiced window!
+		const b2 = cap.pushPcm(makeSilentPcm(4_000))
+		assert.equal(b2.length, 1)
+		assert.equal(b2[0]!.block.pieces.join('').trim(), 'Next step')
+		assert.ok(b2[0]!.block.pcm[0] < voicedEnd)
+		assert.ok(b2[0]!.block.pcm[1] <= voicedEnd)
+	})
+
+	it('cross-track barrier arms tail without bypassing diarization coverage or expiry checks', () => {
+		// Reproduces P1 #3: 6 remote words at age 0 with empty diar coverage must NOT seal immediately on barrier
+		let nextSeq = 0
+		const cap = new TrackCaptureController({
+			track: 'remote',
+			diarizationEnabled: true,
+			nextBlockSeq: () => ++nextSeq,
+		})
+
+		cap.pushPcm(makeTonePcm(2_000))
+		assert.equal(cap.pushStableText('one two three four five six').length, 0)
+
+		// Barrier arms candidate, but diarization has NOT covered [0, 32_000] yet -> MUST return []!
+		const immediate = cap.flushTailForCrossTrackBarrier()
+		assert.equal(immediate.length, 0)
+
+		// Advancing 2.1s without diarization STILL must NOT seal before expireAge (5s) -> MUST return []!
+		assert.equal(cap.pushPcm(makeSilentPcm(2_100)).length, 0)
+
+		// Once diarization covers the window and readyAge (2s) elapsed, normal drain seals it with full speaker evidence!
+		const drained = cap.pushDiarBatch({
+			seq: 1,
+			lo: 0,
+			hi: cap.totalSamples,
+			activity: [[0, 32_000, 'e0:s0']],
+			assignments: [['e0:s0', '远端-1']],
+		})
+		assert.equal(drained.length, 1)
+		assert.equal(drained[0]!.diar?.assignments.length, 1)
+	})
 })
