@@ -3718,13 +3718,7 @@ body::before {
 	border-radius: 9999px;
 	background: transparent;
 	cursor: pointer;
-	transition:
-		opacity 160ms ease,
-		transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.roso-attendees-stack:hover {
-	transform: translateY(-1px);
+	transition: opacity 160ms ease;
 }
 
 .roso-attendees-stack.is-hidden {
