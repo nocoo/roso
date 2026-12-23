@@ -10,6 +10,7 @@ import {
 	estimatePieceSpans,
 	type MediaBlock,
 	msToSamples,
+	planContinuousTrackCuts,
 	proposeBlockCuts,
 	type SampleSpan,
 	sweepAcousticWindow,
@@ -651,5 +652,129 @@ describe('NLE pure timeline engine', () => {
 			ordered.map((t) => t.id),
 			['t0', 't1', 't2'],
 		)
+	})
+
+	it('plans unified continuous cuts: coalesces same-speaker shards, snaps speaker handoffs, suppresses micro-islands, and preserves genuine overlap uncertainty', () => {
+		const mkBlock = (
+			seq: number,
+			first: number,
+			loMs: number,
+			hiMs: number,
+			text: string,
+			region = 0,
+		): MediaBlock => {
+			const pieces = tokenizeLosslessPieces(text)
+			const pcm: SampleSpan = [msToSamples(loMs), msToSamples(hiMs)]
+			return {
+				track: 'remote',
+				seq,
+				region,
+				first,
+				pcm,
+				pieces,
+				est: estimatePieceSpans(pieces, [pcm], pcm),
+			}
+		}
+
+		// 1. Mid-sentence fragmentation + micro-island glitch + lagged speaker transition bleed
+		const b1 = mkBlock(1, 0, 0, 4000, "And it's going to become the big focus next")
+		const b2 = mkBlock(2, b1.first + b1.pieces.length, 4000, 4800, ' year. ')
+		const b3 = mkBlock(
+			3,
+			b2.first + b2.pieces.length,
+			5100,
+			12000,
+			'The MAI team is very eager to kind of have transcription running using their model.',
+		)
+		const b4 = mkBlock(
+			4,
+			b3.first + b3.pieces.length,
+			12400,
+			16500,
+			'That will be the most impactful stuff that we can kind of ',
+		)
+		const b5 = mkBlock(5, b4.first + b4.pieces.length, 16500, 17800, 'push them harder. ')
+		const b6 = mkBlock(
+			6,
+			b5.first + b5.pieces.length,
+			17900,
+			22000,
+			'Yeah, sure. I think Jen and team ran another round.',
+		)
+		// Silent-tail fragment arriving 1.2s after b6 stopped speaking (pure silence in [23200..24000])
+		const b7 = mkBlock(7, b6.first + b6.pieces.length, 23200, 24000, 'Right?')
+		// Genuine simultaneous overlap block [26000..28000]
+		const b8 = mkBlock(8, b7.first + b7.pieces.length, 26000, 28000, 'Both talking together.')
+
+		const blocks = [b1, b2, b3, b4, b5, b6, b7, b8]
+		const voicedSpans: SampleSpan[] = [
+			[0, msToSamples(4800)],
+			[msToSamples(5100), msToSamples(12000)],
+			[msToSamples(12400), msToSamples(17500)],
+			[msToSamples(17600), msToSamples(22000)],
+			[msToSamples(26000), msToSamples(28000)],
+		]
+		// Diarization has:
+		// - micro-island blip of 远端-2 at 6800..7500ms inside b3 ("very eager")
+		// - lagged transition to 远端-2 starting at 16500ms (overlapping b5 "push them harder.")
+		// - silence at 22000..24500ms (b7 "Right?" is silent tail!)
+		// - genuine simultaneous overlap at 26000..28000ms (b8)
+		const diar: DiarSnapshot = {
+			covered: [[0, msToSamples(28000)]],
+			activity: [
+				[0, msToSamples(6800), 'e0:s0'],
+				[msToSamples(6800), msToSamples(7500), 'e0:s1'],
+				[msToSamples(7500), msToSamples(16500), 'e0:s0'],
+				[msToSamples(16500), msToSamples(22000), 'e0:s1'],
+				[msToSamples(26000), msToSamples(28000), 'e0:s0'],
+				[msToSamples(26000), msToSamples(28000), 'e0:s1'],
+			],
+			assignments: [
+				['e0:s0', '远端-1'],
+				['e0:s1', '远端-2'],
+			],
+		}
+
+		let seq = 0
+		const plan = planContinuousTrackCuts({
+			blocks,
+			diar,
+			voicedSpans,
+			allocateId: () => `u-${++seq}`,
+		})
+		const composed = composeTimeline(blocks, [
+			{
+				track: 'remote',
+				kind: 'cut.auto',
+				key: 'unified',
+				basis: 'test',
+				value: plan,
+			},
+		])
+
+		// b1 + b2 MUST coalesce (no 1-word "year." shard!)
+		assert.ok(composed[0]!.text.includes('focus next year.'))
+		assert.equal(composed[0]!.speaker, '远端-1')
+		// b3 must NOT split on micro-island "very eager"
+		const maiTurn = composed.find((t) => t.text.includes('MAI team is very eager'))
+		assert.ok(maiTurn)
+		assert.equal(maiTurn.speaker, '远端-1')
+		// "push them harder." MUST snap back to 远端-1, NOT bleed into 远端-2!
+		const pushTurn = composed.find((t) => t.text.includes('push them harder.'))
+		assert.ok(pushTurn)
+		assert.equal(pushTurn.speaker, '远端-1')
+		// "Yeah, sure." MUST start 远端-2 cleanly
+		const yeahTurn = composed.find((t) => t.text.startsWith('Yeah, sure.'))
+		assert.ok(yeahTurn)
+		assert.equal(yeahTurn.speaker, '远端-2')
+		// Silent-tail b7 ("Right?") inherits 远端-2 instead of bare 远端
+		const rightTurn = composed.find((t) => t.text.includes('Right?'))
+		assert.ok(rightTurn)
+		assert.equal(rightTurn.speaker, '远端-2')
+		// Genuine simultaneous overlap b8 honestly stays bare 远端 with overlap=true
+		const overlapTurn = composed.find((t) => t.text.includes('Both talking together.'))
+		assert.ok(overlapTurn)
+		assert.equal(overlapTurn.speaker, '远端')
+		assert.equal(overlapTurn.overlap, true)
 	})
 })

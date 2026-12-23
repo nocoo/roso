@@ -308,6 +308,30 @@ export function pieceLexicalWeight(piece: string): number {
 	return 0.5
 }
 
+/**
+ * Bilingual semantic length unit used by unified soft-cut rules:
+ * 1 English word = 1 unit, 1 CJK character = 0.45 unit (~40 CJK chars ~= 18 English words).
+ */
+export function pieceSemanticUnits(piece: string): number {
+	const trimmed = piece.trim()
+	if (!trimmed) return 0
+	if (CJK_CHAR_RE.test(trimmed)) {
+		const cjkCount = Array.from(trimmed).filter((ch) => CJK_CHAR_RE.test(ch)).length
+		return Math.max(0.45, cjkCount * 0.45)
+	}
+	if (/[A-Za-z0-9]/.test(trimmed)) return 1
+	return 0
+}
+
+export const SEMANTIC_SENTENCE_UNITS = 18
+export const SEMANTIC_SENTENCE_DURATION_SAMPLES = 10 * TIMELINE_SAMPLE_RATE // 10s
+export const SEMANTIC_SENTENCE_PAUSE_SAMPLES = Math.round(0.7 * TIMELINE_SAMPLE_RATE) // 700ms
+export const LONG_PAUSE_CLOSE_SAMPLES = Math.round(1.8 * TIMELINE_SAMPLE_RATE) // 1.8s
+export const SOFT_LENGTH_CAP_UNITS = 55
+export const SOFT_LENGTH_CAP_SAMPLES = 24 * TIMELINE_SAMPLE_RATE // 24s
+export const HARD_LENGTH_CAP_UNITS = 75
+export const HARD_LENGTH_CAP_SAMPLES = 32 * TIMELINE_SAMPLE_RATE // 32s
+
 export function normalizeSpans(spans: readonly SampleSpan[]): SampleSpan[] {
 	const valid = spans
 		.filter(([lo, hi]) => Number.isFinite(lo) && Number.isFinite(hi) && hi > lo)
@@ -780,6 +804,28 @@ export function proposeBlockCuts(input: ProposeBlockCutsInput): CutPlan {
 
 			if (candidateEdges.length === 1) {
 				splitLocalIndices.push(candidateEdges[0]!)
+			} else if (candidateEdges.length === 0) {
+				// Lagged transition missed the exact ±80ms contact: snap if there is a unique sentence boundary within ±1.5s
+				const snapPad = Math.round(1.5 * TIMELINE_SAMPLE_RATE)
+				const midSample = Math.round((leftRun.hi + rightRun.lo) / 2)
+				const sentenceEdges: number[] = []
+				for (let edge = Math.max(1, lastSplit + 1); edge < n; edge++) {
+					const edgeSample = block.est[edge]![0]
+					if (
+						Math.abs(edgeSample - midSample) <= snapPad &&
+						textEndsWithSentencePunct(block.pieces[edge - 1] ?? '')
+					) {
+						sentenceEdges.push(edge)
+					}
+				}
+				if (sentenceEdges.length === 1) {
+					splitLocalIndices.push(sentenceEdges[0]!)
+				} else {
+					ambiguousRanges.push([
+						Math.min(leftRun.hi, rightRun.lo),
+						Math.max(leftRun.hi, rightRun.lo),
+					])
+				}
 			} else {
 				ambiguousRanges.push([Math.min(leftRun.hi, rightRun.lo), Math.max(leftRun.hi, rightRun.lo)])
 			}
@@ -872,6 +918,442 @@ export function proposeBlockCuts(input: ProposeBlockCutsInput): CutPlan {
 			confidence,
 			flags,
 			...(overlap ? { overlap: true } : {}),
+		})
+	}
+
+	return { base, starts }
+}
+
+export interface PlanContinuousTrackCutsInput {
+	blocks: readonly MediaBlock[]
+	diar: DiarSnapshot | null
+	voicedSpans: readonly SampleSpan[] | null
+	atdTurnEndSamples?: readonly number[]
+	isDedicatedSingleSourceMic?: boolean
+	/** Optional historical lag shift (samples) subtracted from raw piece estimates during offline replay. */
+	lagShiftSamples?: number
+	/** Optional custom speaker resolver per voice (persisted into speakerOverride when different from voice). */
+	resolveSpeakerOverride?: (voice: string | null) => string | undefined
+	allocateId: () => string
+}
+
+const SILENT_TAIL_LOOKBACK_SAMPLES = Math.round(2.5 * TIMELINE_SAMPLE_RATE) // 2.5s
+const MICRO_ISLAND_MAX_PIECES = 4
+const MICRO_ISLAND_MAX_SAMPLES = Math.round(1.8 * TIMELINE_SAMPLE_RATE) // 1.8s
+const TRANSITION_SNAP_MAX_PIECES = 6
+const TRANSITION_SNAP_MAX_SAMPLES = Math.round(1.5 * TIMELINE_SAMPLE_RATE) // 1.5s
+const ATD_NEAR_WINDOW_SAMPLES = Math.round(1.2 * TIMELINE_SAMPLE_RATE) // 1.2s
+
+/**
+ * Pure, unified continuous-track soft-cut planner.
+ * Operates across sequential Take 0 MediaBlocks (respecting region breaks) to:
+ *  1) attribute each piece using continuous acoustic.diar + silent-tail recovery (preserving genuine overlap/unknown),
+ *  2) collapse mid-sentence micro-island diarization blips,
+ *  3) snap speaker transitions to the highest-scoring sentence/pause/clause edge within ±1.5s,
+ *  4) coalesce same-speaker continuations until semantic sentence end, long pause, or readability cap.
+ */
+export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): CutPlan {
+	const sortedBlocks = [...input.blocks].sort((a, b) => a.first - b.first || a.seq - b.seq)
+	if (sortedBlocks.length === 0) {
+		return { base: [0, 0], starts: [] }
+	}
+
+	const pieceBase = sortedBlocks[0]!.first
+	const pieces: string[] = []
+	const est: SampleSpan[] = []
+	const regions: number[] = []
+	const lagShift = Math.max(0, Math.round(input.lagShiftSamples ?? 0))
+
+	for (const blk of sortedBlocks) {
+		for (let i = 0; i < blk.pieces.length; i++) {
+			pieces.push(blk.pieces[i] ?? '')
+			const raw = blk.est[i] ?? blk.pcm
+			const lo = Math.max(0, raw[0] - lagShift)
+			const hi = Math.max(lo, raw[1] - lagShift)
+			est.push([lo, hi])
+			regions.push(blk.region)
+		}
+	}
+
+	const n = pieces.length
+	const base: SampleSpan = [pieceBase, pieceBase + n]
+	if (n === 0) return { base, starts: [] }
+
+	const isSingleSource = Boolean(input.isDedicatedSingleSourceMic)
+	const normVoiced = input.voicedSpans ? normalizeSpans(input.voicedSpans) : null
+	const atdEnds = input.atdTurnEndSamples ? [...input.atdTurnEndSamples].sort((a, b) => a - b) : []
+
+	// Precompute track-wide clean sole-voice spans and simultaneous overlap spans ONCE (O(A log A))
+	const trackMaxSample = Math.max(...sortedBlocks.map((b) => b.pcm[1]), ...est.map((e) => e[1]), 1)
+	const fullSweep = isSingleSource
+		? null
+		: sweepAcousticWindow([0, trackMaxSample], input.diar, normVoiced)
+
+	const voiceByPiece: Array<string | null> = new Array<string | null>(n).fill(null)
+	const overlapByPiece: boolean[] = new Array<boolean>(n).fill(false)
+
+	if (!isSingleSource && input.diar && fullSweep) {
+		const cleanSpans = fullSweep.cleanVoiceSpans
+		// Also build fast lookup for simultaneous overlap spans
+		const voiceByRun = new Map<string, string | null>()
+		for (const [run, v] of input.diar.assignments) voiceByRun.set(run, v)
+		const ovEvents: Array<{ pos: number; delta: 1 | -1; run: string }> = []
+		for (const [aLo, aHi, run] of input.diar.activity) {
+			if (aHi > aLo) {
+				ovEvents.push({ pos: aLo, delta: 1, run })
+				ovEvents.push({ pos: aHi, delta: -1, run })
+			}
+		}
+		ovEvents.sort((a, b) => a.pos - b.pos || a.delta - b.delta)
+		const simSpans: SampleSpan[] = []
+		const actRuns = new Set<string>()
+		let ei = 0
+		while (ei < ovEvents.length) {
+			const pos = ovEvents[ei]!.pos
+			while (ei < ovEvents.length && ovEvents[ei]!.pos === pos) {
+				const ev = ovEvents[ei]!
+				if (ev.delta === 1) actRuns.add(ev.run)
+				else actRuns.delete(ev.run)
+				ei += 1
+			}
+			const nxt = ei < ovEvents.length ? ovEvents[ei]!.pos : pos
+			if (nxt > pos && actRuns.size >= 2) {
+				const prev = simSpans[simSpans.length - 1]
+				if (prev && prev[1] === pos) simSpans[simSpans.length - 1] = [prev[0], nxt]
+				else simSpans.push([pos, nxt])
+			}
+		}
+
+		// Two-pointer scan per piece for clean voice voting, overlap check, and silent-tail recovery
+		let cPtr = 0
+		let oPtr = 0
+		let vPtr = 0
+
+		for (let i = 0; i < n; i++) {
+			const [pLo, pHi] = est[i]!
+			const spanHi = Math.max(pLo + 1, pHi)
+
+			while (oPtr < simSpans.length && simSpans[oPtr]![1] <= pLo) oPtr += 1
+			let ovDur = 0
+			for (let k = oPtr; k < simSpans.length && simSpans[k]![0] < spanHi; k++) {
+				const lo = Math.max(pLo, simSpans[k]![0])
+				const hi = Math.min(spanHi, simSpans[k]![1])
+				if (hi > lo) ovDur += hi - lo
+			}
+			overlapByPiece[i] = ovDur > 0
+
+			while (cPtr < cleanSpans.length && cleanSpans[cPtr]!.hi <= pLo) cPtr += 1
+			const votes = new Map<string, number>()
+			let totalVote = 0
+			for (let k = cPtr; k < cleanSpans.length && cleanSpans[k]!.lo < spanHi; k++) {
+				const seg = cleanSpans[k]!
+				const lo = Math.max(pLo, seg.lo)
+				const hi = Math.min(spanHi, seg.hi)
+				if (hi > lo) {
+					votes.set(seg.voice, (votes.get(seg.voice) ?? 0) + (hi - lo))
+					totalVote += hi - lo
+				}
+			}
+
+			if (totalVote > 0 && ovDur < totalVote) {
+				let bestV: string | null = null
+				let bestDur = 0
+				for (const [v, dur] of votes) {
+					if (dur > bestDur) {
+						bestDur = dur
+						bestV = v
+					}
+				}
+				if (bestV && bestDur / totalVote >= 0.6) {
+					voiceByPiece[i] = bestV
+				}
+			} else if (totalVote === 0 && ovDur === 0 && normVoiced !== null) {
+				// Check if piece lies in pure unvoiced silence -> recover from preceding voiced diar run within 2.5s
+				while (vPtr < normVoiced.length && normVoiced[vPtr]![1] <= pLo) vPtr += 1
+				let voicedDur = 0
+				for (let k = vPtr; k < normVoiced.length && normVoiced[k]![0] < spanHi; k++) {
+					const lo = Math.max(pLo, normVoiced[k]![0])
+					const hi = Math.min(spanHi, normVoiced[k]![1])
+					if (hi > lo) voicedDur += hi - lo
+				}
+				if (voicedDur === 0) {
+					// Find last clean voice span ending within [pLo - 2.5s, pLo]
+					for (let k = Math.min(cPtr, cleanSpans.length - 1); k >= 0; k--) {
+						const seg = cleanSpans[k]!
+						if (seg.lo > pLo) continue
+						if (pLo - seg.hi <= SILENT_TAIL_LOOKBACK_SAMPLES) {
+							voiceByPiece[i] = seg.voice
+						}
+						break
+					}
+				}
+			}
+		}
+
+		// Stage 2a: Bridge tiny mid-sentence null gaps (including brief backchannel overlaps inside an active speaker's sentence)
+		// while preserving standalone/sentence-bounded overlap rows honestly as unknown ('远端').
+		for (let i = 0; i < n;) {
+			if (voiceByPiece[i] !== null) {
+				i += 1
+				continue
+			}
+			let j = i
+			while (j < n && voiceByPiece[j] === null && regions[j] === regions[i]) {
+				j += 1
+			}
+			const leftV = i > 0 && regions[i - 1] === regions[i] ? voiceByPiece[i - 1] : null
+			const rightV = j < n && regions[j] === regions[i] ? voiceByPiece[j] : null
+			const leftSent = i === 0 || textEndsWithSentencePunct(pieces[i - 1] ?? '')
+			const rightSent = j >= n || textEndsWithSentencePunct(pieces[j - 1] ?? '')
+			const spanDur = est[j - 1]![1] - est[i]![0]
+			const hasOv = overlapByPiece.slice(i, j).some(Boolean)
+
+			if (
+				leftV &&
+				rightV &&
+				leftV === rightV &&
+				j - i <= MICRO_ISLAND_MAX_PIECES &&
+				spanDur < MICRO_ISLAND_MAX_SAMPLES &&
+				(!hasOv || !(leftSent && rightSent))
+			) {
+				for (let k = i; k < j; k++) voiceByPiece[k] = leftV
+			} else if (
+				leftV &&
+				!leftSent &&
+				rightSent &&
+				j - i <= MICRO_ISLAND_MAX_PIECES &&
+				spanDur < MICRO_ISLAND_MAX_SAMPLES
+			) {
+				// Unfinished left sentence completed by this brief segment right before next speaker
+				for (let k = i; k < j; k++) voiceByPiece[k] = leftV
+			} else if (
+				rightV &&
+				leftSent &&
+				!rightSent &&
+				j - i <= MICRO_ISLAND_MAX_PIECES &&
+				spanDur < MICRO_ISLAND_MAX_SAMPLES &&
+				est[j]![0] - est[j - 1]![1] <= SILENT_TAIL_LOOKBACK_SAMPLES
+			) {
+				// Leading mid-sentence onset immediately continuing into right speaker after prior sentence ended
+				for (let k = i; k < j; k++) voiceByPiece[k] = rightV
+			} else if (
+				leftV &&
+				!hasOv &&
+				!leftSent &&
+				j - i <= 3 &&
+				est[j - 1]![1] - est[i - 1]![1] <= SILENT_TAIL_LOOKBACK_SAMPLES
+			) {
+				for (let k = i; k < j; k++) voiceByPiece[k] = leftV
+			}
+			i = j
+		}
+
+		// Stage 2b: Collapse isolated mid-sentence micro-islands (<=4 pieces AND <1.8s, even if briefly mixed with overlap)
+		// flanked on BOTH sides by the exact same verified speaker when not cleanly sentence-bounded on both sides.
+		let collapsed = true
+		while (collapsed) {
+			collapsed = false
+			for (let i = 1; i < n - 1; i++) {
+				const leftV = voiceByPiece[i - 1]
+				if (!leftV || regions[i] !== regions[i - 1] || voiceByPiece[i] === leftV) continue
+				let j = i
+				while (
+					j < n &&
+					regions[j] === regions[i] &&
+					voiceByPiece[j] !== leftV &&
+					j - i <= MICRO_ISLAND_MAX_PIECES
+				) {
+					j += 1
+				}
+				if (j < n && regions[j] === regions[i] && voiceByPiece[j] === leftV) {
+					const durSamples = est[j - 1]![1] - est[i]![0]
+					const leftSent = textEndsWithSentencePunct(pieces[i - 1] ?? '')
+					const rightSent = textEndsWithSentencePunct(pieces[j - 1] ?? '')
+					if (
+						j - i <= MICRO_ISLAND_MAX_PIECES &&
+						durSamples < MICRO_ISLAND_MAX_SAMPLES &&
+						!(leftSent && rightSent)
+					) {
+						for (let k = i; k < j; k++) voiceByPiece[k] = leftV
+						collapsed = true
+						break
+					}
+				}
+			}
+		}
+
+		// Stage 3: Snap speaker transitions (A -> B) to highest-scoring sentence/pause/clause edge within ±6 pieces / ±1.5s
+		let edge = 1
+		let minEditable = 1
+		while (edge < n) {
+			const prevV = voiceByPiece[edge - 1]
+			const nextV = voiceByPiece[edge]
+			if (
+				prevV !== null &&
+				nextV !== null &&
+				prevV !== nextV &&
+				regions[edge] === regions[edge - 1]
+			) {
+				const rawSample = est[edge]![0]
+				let bestK = edge
+				let bestScore = -Infinity
+				const loK = Math.max(minEditable, edge - TRANSITION_SNAP_MAX_PIECES)
+				const hiK = Math.min(n - 1, edge + TRANSITION_SNAP_MAX_PIECES)
+				for (let k = loK; k <= hiK; k++) {
+					if (regions[k] !== regions[edge]) continue
+					if (Math.abs(est[k]![0] - rawSample) > TRANSITION_SNAP_MAX_SAMPLES) continue
+					let score = -0.5 * Math.abs(k - edge)
+					const prevPiece = pieces[k - 1] ?? ''
+					if (textEndsWithSentencePunct(prevPiece)) score += 3.0
+					else if (pieceHasClauseOrSentencePunct(prevPiece)) score += 1.5
+					if (est[k]![0] - est[k - 1]![1] >= PAUSE_SUPPORT_SAMPLES) score += 2.0
+					if (score > bestScore) {
+						bestScore = score
+						bestK = k
+					}
+				}
+				if (bestK !== edge) {
+					if (bestK > edge) {
+						for (let k = edge; k < bestK; k++) voiceByPiece[k] = prevV
+					} else {
+						for (let k = bestK; k < edge; k++) voiceByPiece[k] = nextV
+					}
+					minEditable = bestK + 1
+					edge = Math.max(edge + 1, bestK + 1)
+					continue
+				}
+				minEditable = edge + 1
+			}
+			edge += 1
+		}
+	}
+
+	const hasAtdTurnEndNear = (sample: number): boolean => {
+		if (atdEnds.length === 0) return false
+		// Binary search for any ATD turn_end within ±1.2s of sample
+		let lo = 0
+		let hi = atdEnds.length - 1
+		while (lo <= hi) {
+			const mid = (lo + hi) >> 1
+			const val = atdEnds[mid]!
+			if (Math.abs(val - sample) <= ATD_NEAR_WINDOW_SAMPLES) return true
+			if (val < sample) lo = mid + 1
+			else hi = mid - 1
+		}
+		return false
+	}
+
+	// Stage 4: Unified multi-signal cut decision across continuous pieces
+	const cutBoundaries: number[] = [0]
+	let curStart = 0
+	let curUnits = pieceSemanticUnits(pieces[0] ?? '')
+
+	for (let i = 1; i < n; i++) {
+		const prevReg = regions[i - 1]!
+		const curReg = regions[i]!
+		const curVoice = voiceByPiece[curStart]
+		const nextVoice = voiceByPiece[i]
+		const prevPiece = pieces[i - 1] ?? ''
+		const gapSamples = Math.max(0, est[i]![0] - est[i - 1]![1])
+		const turnDurSamples = Math.max(0, est[i - 1]![1] - est[curStart]![0])
+		const hasSent = textEndsWithSentencePunct(prevPiece)
+		const hasClause = !hasSent && pieceHasClauseOrSentencePunct(prevPiece)
+
+		const sentSoon =
+			!hasSent &&
+			[0, 1, 2].some(
+				(off) =>
+					i + off < n &&
+					regions[i + off] === curReg &&
+					voiceByPiece[i + off] === curVoice &&
+					textEndsWithSentencePunct(pieces[i + off] ?? ''),
+			)
+
+		let shouldCut = false
+		if (curReg !== prevReg) {
+			shouldCut = true
+		} else if (nextVoice !== curVoice) {
+			shouldCut = true
+		} else if (
+			hasSent &&
+			(gapSamples >= SEMANTIC_SENTENCE_PAUSE_SAMPLES ||
+				curUnits >= SEMANTIC_SENTENCE_UNITS ||
+				turnDurSamples >= SEMANTIC_SENTENCE_DURATION_SAMPLES ||
+				hasAtdTurnEndNear(est[i - 1]![1]))
+		) {
+			shouldCut = true
+		} else if (gapSamples >= LONG_PAUSE_CLOSE_SAMPLES && curUnits >= 6 && !sentSoon) {
+			shouldCut = true
+		} else if (
+			(curUnits >= SOFT_LENGTH_CAP_UNITS || turnDurSamples >= SOFT_LENGTH_CAP_SAMPLES) &&
+			(hasSent || hasClause || gapSamples >= Math.round(0.35 * TIMELINE_SAMPLE_RATE)) &&
+			!sentSoon
+		) {
+			shouldCut = true
+		} else if (curUnits >= HARD_LENGTH_CAP_UNITS || turnDurSamples >= HARD_LENGTH_CAP_SAMPLES) {
+			shouldCut = true
+		}
+
+		if (shouldCut) {
+			cutBoundaries.push(i)
+			curStart = i
+			curUnits = pieceSemanticUnits(pieces[i] ?? '')
+		} else {
+			curUnits += pieceSemanticUnits(pieces[i] ?? '')
+		}
+	}
+	cutBoundaries.push(n)
+
+	// Stage 5: Emit CutStart[] with honest internal confidence, flags, overlap, and optional persisted speakerOverride
+	const starts: CutStart[] = []
+	for (let s = 0; s < cutBoundaries.length - 1; s++) {
+		const loIdx = cutBoundaries[s]!
+		const hiIdx = cutBoundaries[s + 1]!
+		const segLo = est[loIdx]![0]
+		const segHi = Math.max(segLo + 1, est[hiIdx - 1]![1])
+		const segVoice = isSingleSource ? null : (voiceByPiece[loIdx] ?? null)
+		const hasOverlap = !isSingleSource && overlapByPiece.slice(loIdx, hiIdx).some(Boolean)
+
+		const rightWin: SampleSpan = [segLo, Math.min(segHi, segLo + CONFIDENCE_SIDE_SAMPLES)]
+		const rightSweep = sweepAcousticWindow(rightWin, input.diar, normVoiced)
+		let leftSweep: AcousticWindowSweep | null = null
+		let hasPunct = true
+		let hasPauseGap = false
+		if (loIdx > 0 && regions[loIdx] === regions[loIdx - 1]) {
+			const prevSegLo = est[cutBoundaries[s - 1]!]![0]
+			const prevEnd = est[loIdx - 1]![1]
+			leftSweep = sweepAcousticWindow(
+				[Math.max(prevSegLo, prevEnd - CONFIDENCE_SIDE_SAMPLES), prevEnd],
+				input.diar,
+				normVoiced,
+			)
+			hasPunct = pieceHasClauseOrSentencePunct(pieces[loIdx - 1] ?? '')
+			hasPauseGap = segLo - prevEnd >= PAUSE_SUPPORT_SAMPLES
+		}
+
+		const { confidence, flags } = computeCutConfidence({
+			left: leftSweep,
+			right: rightSweep,
+			aligned: false,
+			hasPunct,
+			hasPauseGap,
+			isKnownSingleSource: isSingleSource,
+			ambiguous: false,
+			mixed: false,
+		})
+
+		const resolvedOverride = input.resolveSpeakerOverride?.(segVoice)
+		const defaultRendered = segVoice?.trim() || (sortedBlocks[0]!.track === 'mic' ? '我' : '远端')
+		starts.push({
+			id: input.allocateId(),
+			at: pieceBase + loIdx,
+			voice: segVoice,
+			...(resolvedOverride && resolvedOverride !== defaultRendered
+				? { speakerOverride: resolvedOverride }
+				: {}),
+			confidence,
+			flags,
+			...(hasOverlap ? { overlap: true } : {}),
 		})
 	}
 

@@ -4,14 +4,25 @@ import {
 	type DiarAssignment,
 	type DiarSnapshot,
 	estimatePieceSpans,
+	HARD_LENGTH_CAP_SAMPLES,
+	HARD_LENGTH_CAP_UNITS,
 	intersectSpans,
+	LONG_PAUSE_CLOSE_SAMPLES,
 	type MediaBlock,
 	msToSamples,
 	normalizeSpans,
+	pieceHasClauseOrSentencePunct,
 	pieceLexicalWeight,
+	pieceSemanticUnits,
 	type SampleSpan,
+	SEMANTIC_SENTENCE_DURATION_SAMPLES,
+	SEMANTIC_SENTENCE_PAUSE_SAMPLES,
+	SEMANTIC_SENTENCE_UNITS,
+	SOFT_LENGTH_CAP_SAMPLES,
+	SOFT_LENGTH_CAP_UNITS,
 	samplesToEndMs,
 	samplesToStartMs,
+	sweepAcousticWindow,
 	TIMELINE_SAMPLE_RATE,
 	textEndsWithSentencePunct,
 	tokenizeLosslessPieces,
@@ -21,10 +32,10 @@ import {
 export const RMS_BIN_SAMPLES = 320 // 20ms @ 16kHz
 export const DEFAULT_READY_AGE_SAMPLES = 2 * TIMELINE_SAMPLE_RATE // 2s
 export const DEFAULT_EXPIRE_AGE_SAMPLES = 5 * TIMELINE_SAMPLE_RATE // 5s
-export const DEFAULT_MAX_UNPUNCT_SPEECH_SAMPLES = 5 * TIMELINE_SAMPLE_RATE // 5s
-export const DEFAULT_PAUSE_CLOSE_SAMPLES = Math.round(0.75 * TIMELINE_SAMPLE_RATE) // 750ms
-export const DEFAULT_MAX_BLOCK_PIECES = 80
-export const DEFAULT_MAX_BLOCK_BYTES = 4096
+export const DEFAULT_MAX_UNPUNCT_SPEECH_SAMPLES = SOFT_LENGTH_CAP_SAMPLES // 24s
+export const DEFAULT_PAUSE_CLOSE_SAMPLES = LONG_PAUSE_CLOSE_SAMPLES // 1.8s
+export const DEFAULT_MAX_BLOCK_PIECES = 120
+export const DEFAULT_MAX_BLOCK_BYTES = 8192
 export const DEFAULT_RMS_SPEECH_THRESHOLD = 360
 
 export interface TrackCaptionSnapshot {
@@ -87,10 +98,15 @@ interface VoiceBin {
 	voiced: boolean
 }
 
-const MAX_RETAINED_BINS = 1500 // 30s of 20ms bins
-const MAX_RETAINED_ACTIVITY = 600
-const MAX_RETAINED_COVERAGE = 400
+const MAX_RETAINED_BINS = 3000 // 60s of 20ms bins
+const MAX_RETAINED_ACTIVITY = 1200
+const MAX_RETAINED_COVERAGE = 800
 const PREV_TAIL_SAMPLES = Math.round(0.5 * TIMELINE_SAMPLE_RATE) // 500ms
+const EVICT_LOOKBACK_SAMPLES = 6 * TIMELINE_SAMPLE_RATE // 6s retention behind lastConsumedEndSample
+const MAX_LAG_ESTIMATE_SAMPLES = Math.round(2.2 * TIMELINE_SAMPLE_RATE) // 2.2s ceiling
+const MIN_LAG_CALIBRATE_SILENCE_SAMPLES = Math.round(0.4 * TIMELINE_SAMPLE_RATE) // 400ms
+const ATD_NEAR_MATCH_SAMPLES = Math.round(1.2 * TIMELINE_SAMPLE_RATE) // 1.2s
+const SPEAKER_CHANGE_MIN_VOICE_SAMPLES = Math.round(0.32 * TIMELINE_SAMPLE_RATE) // 320ms
 
 /**
  * Per-track Capture & Admission controller.
@@ -130,6 +146,9 @@ export class TrackCaptureController {
 	private bufferedSpeechStartSample: number | null = null
 	private lastVoicedSample: number
 	private candidate: ClosedCandidate | null = null
+	private lagEstimateSamples = 0
+	private hasLagEstimate = false
+	private atdTurnEndSamples: number[] = []
 
 	// Acoustic evidence for the unresolved tail (sample-indexed Kiwy Batch stream)
 	private diarObserverEpoch = 0
@@ -394,6 +413,22 @@ export class TrackCaptureController {
 			}
 		}
 
+		// Calibrate per-track/per-region STT streaming lag ONLY from unambiguous sentence-end + post-speech silence
+		if (
+			textEndsWithSentencePunct(combinedRaw) &&
+			this.lastVoicedSample > this.lastConsumedEndSample &&
+			nowSample - this.lastVoicedSample >= MIN_LAG_CALIBRATE_SILENCE_SAMPLES
+		) {
+			const observedLag = Math.min(
+				MAX_LAG_ESTIMATE_SAMPLES,
+				Math.max(0, nowSample - this.lastVoicedSample),
+			)
+			this.lagEstimateSamples = this.hasLagEstimate
+				? Math.round(this.lagEstimateSamples * 0.7 + observedLag * 0.3)
+				: observedLag
+			this.hasLagEstimate = true
+		}
+
 		// Trim consumed prefix from live hypothesis when stable text catches up
 		if (this.hypothesisText) {
 			const cleanDelta = raw.trim()
@@ -406,6 +441,52 @@ export class TrackCaptureController {
 
 		this.maybeCloseCandidate()
 		return this.drainEligibleCandidates()
+	}
+
+	/**
+	 * Record an acoustic turn-end sample marker from ATD to assist unified sentence closure.
+	 */
+	pushAtdTurnEnd(sample?: number): AdmittedMediaBatch[] {
+		const target =
+			sample !== undefined
+				? Math.max(this.regionStartSample, Math.min(this.samplesWritten, Math.round(sample)))
+				: this.samplesWritten
+		this.atdTurnEndSamples.push(target)
+		if (this.atdTurnEndSamples.length > 64) {
+			this.atdTurnEndSamples.splice(0, this.atdTurnEndSamples.length - 64)
+		}
+		this.maybeCloseCandidate()
+		return this.drainEligibleCandidates()
+	}
+
+	/**
+	 * Seal an open unsealed tail cleanly when the opposite track is about to publish a turn
+	 * (preserves strict dual-track publication ordering without chopping tiny 1-2 word fragments).
+	 */
+	flushTailForCrossTrackBarrier(): AdmittedMediaBatch[] {
+		if (this.pendingPieces.length === 0) return []
+		const totalUnits = this.pendingPieces.reduce((s, e) => s + pieceSemanticUnits(e.piece), 0)
+		const lastPiece = this.pendingPieces[this.pendingPieces.length - 1]?.piece ?? ''
+		const quietSamples = Math.max(0, this.samplesWritten - this.lastVoicedSample)
+		const readyToSeal =
+			textEndsWithSentencePunct(lastPiece) ||
+			totalUnits >= 6 ||
+			quietSamples >= Math.round(0.4 * TIMELINE_SAMPLE_RATE)
+		if (!readyToSeal) return []
+		if (this.candidate === null) {
+			const closeCount = this.capCloseCount(this.pendingPieces.length)
+			const lastEntry = this.pendingPieces[closeCount - 1]!
+			this.candidate = {
+				pieceCount: closeCount,
+				bracketEndSample: this.computeLagAdjustedEndSample(lastEntry.receivedAtSample),
+				armedAtSample: lastEntry.receivedAtSample,
+			}
+		}
+		const batch = this.emitPrefix(this.candidate.pieceCount, this.candidate.bracketEndSample, {
+			allowUnbracketed: true,
+		})
+		this.candidate = null
+		return batch ? [batch] : []
 	}
 
 	/**
@@ -690,6 +771,9 @@ export class TrackCaptureController {
 		this.binStartSample = this.samplesWritten
 		this.latestCleanSpeakerHint = null
 		this.prevTail = null
+		this.lagEstimateSamples = 0
+		this.hasLagEstimate = false
+		this.atdTurnEndSamples = []
 		return out
 	}
 
@@ -747,34 +831,120 @@ export class TrackCaptureController {
 		return covered >= needed
 	}
 
+	private computeLagAdjustedEndSample(receivedAtSample: number): number {
+		const floor = Math.max(this.regionStartSample, this.lastConsumedEndSample)
+		let candidate = Math.min(this.samplesWritten, receivedAtSample)
+		if (this.hasLagEstimate && this.lagEstimateSamples > 0) {
+			candidate = Math.max(floor, candidate - this.lagEstimateSamples)
+		}
+		if (this.lastVoicedSample > floor && candidate > this.lastVoicedSample) {
+			candidate = this.lastVoicedSample
+		}
+		return Math.max(floor, candidate)
+	}
+
+	private hasAtdNear(sample: number): boolean {
+		for (let i = this.atdTurnEndSamples.length - 1; i >= 0; i--) {
+			if (Math.abs(this.atdTurnEndSamples[i]! - sample) <= ATD_NEAR_MATCH_SAMPLES) {
+				return true
+			}
+		}
+		return false
+	}
+
+	private hasBufferedSpeakerTransition(): boolean {
+		if (!this.diarEnabled || this.diarActivity.length < 2) return false
+		const winLo = Math.max(
+			this.regionStartSample,
+			this.lastConsumedEndSample,
+			this.bufferedSpeechStartSample ?? this.lastConsumedEndSample,
+		)
+		const winHi = this.samplesWritten
+		if (winHi <= winLo) return false
+		const snap = this.snapshotDiarForWindow([winLo, winHi])
+		const sweep = sweepAcousticWindow([winLo, winHi], snap, null)
+		let strongVoices = 0
+		for (const dur of sweep.soleVoiceSamples.values()) {
+			if (dur >= SPEAKER_CHANGE_MIN_VOICE_SAMPLES) strongVoices += 1
+		}
+		return strongVoices >= 2
+	}
+
 	private maybeCloseCandidate(): void {
 		if (this.candidate !== null || this.pendingPieces.length === 0) return
 
 		const maxBounded = this.capCloseCount(this.pendingPieces.length)
+		const speechOrigin = Math.max(
+			this.regionStartSample,
+			this.lastConsumedEndSample,
+			this.bufferedSpeechStartSample ?? this.lastConsumedEndSample,
+		)
+		const quietSamples = Math.max(0, this.samplesWritten - this.lastVoicedSample)
 
-		// 1. Sentence-end punctuation closure within bounded size limit
+		let totalUnits = 0
 		let lastSentenceIdx = -1
-		for (let i = maxBounded - 1; i >= 0; i--) {
-			if (textEndsWithSentencePunct(this.pendingPieces[i]!.piece)) {
+		let unitsThroughLastSentence = 0
+		let lastClauseIdx = -1
+		for (let i = 0; i < maxBounded; i++) {
+			const piece = this.pendingPieces[i]!.piece
+			totalUnits += pieceSemanticUnits(piece)
+			if (textEndsWithSentencePunct(piece)) {
 				lastSentenceIdx = i
-				break
+				unitsThroughLastSentence = totalUnits
+			} else if (pieceHasClauseOrSentencePunct(piece)) {
+				lastClauseIdx = i
 			}
 		}
+
+		// 1. Unified semantic sentence closure:
+		// Close at sentence end ONLY when supported by pause (>=700ms), semantic length (>=18 units / >=10s),
+		// ATD turn_end signal, speaker transition in buffer, or bounded piece/byte cap.
 		if (lastSentenceIdx >= 0) {
-			const closeCount = lastSentenceIdx + 1
 			const lastEntry = this.pendingPieces[lastSentenceIdx]!
+			const trailingAfterSentence = maxBounded - 1 - lastSentenceIdx
+			const quietAfterSentence =
+				trailingAfterSentence === 0 && quietSamples >= SEMANTIC_SENTENCE_PAUSE_SAMPLES
+			const durThroughSentence = Math.max(0, lastEntry.receivedAtSample - speechOrigin)
+			const atdSupported = this.hasAtdNear(lastEntry.receivedAtSample)
+			const capPressure =
+				this.pendingPieces.length >= this.maxBlockPieces ||
+				this.pendingPieces.reduce((s, e) => s + Buffer.byteLength(e.piece, 'utf8'), 0) >=
+					DEFAULT_MAX_BLOCK_BYTES
+			const speakerChanged = this.hasBufferedSpeakerTransition()
+
+			if (
+				quietAfterSentence ||
+				unitsThroughLastSentence >= SEMANTIC_SENTENCE_UNITS ||
+				durThroughSentence >= SEMANTIC_SENTENCE_DURATION_SAMPLES ||
+				atdSupported ||
+				speakerChanged ||
+				capPressure
+			) {
+				this.candidate = {
+					pieceCount: lastSentenceIdx + 1,
+					bracketEndSample: this.computeLagAdjustedEndSample(lastEntry.receivedAtSample),
+					armedAtSample: lastEntry.receivedAtSample,
+				}
+				return
+			}
+		}
+
+		// 2. Speaker change detected in diarization buffer even before punctuation arrives
+		if (this.hasBufferedSpeakerTransition() && totalUnits >= 4) {
+			const closeCount = lastClauseIdx >= 0 ? lastClauseIdx + 1 : maxBounded
+			const lastEntry = this.pendingPieces[closeCount - 1]!
 			this.candidate = {
 				pieceCount: closeCount,
-				bracketEndSample: Math.max(this.lastConsumedEndSample, lastEntry.receivedAtSample),
+				bracketEndSample: this.computeLagAdjustedEndSample(lastEntry.receivedAtSample),
 				armedAtSample: lastEntry.receivedAtSample,
 			}
 			return
 		}
 
-		// 2. Supported silence pause closure (>= 750ms quiet after voiced speech)
-		const quietSamples = Math.max(0, this.samplesWritten - this.lastVoicedSample)
+		// 3. Supported long acoustic silence pause closure (>= 1.8s quiet after voiced speech)
 		if (quietSamples >= this.pauseCloseSamples) {
 			const closeCount = maxBounded
+			const lastEntry = this.pendingPieces[closeCount - 1]!
 			const endSample = Math.max(
 				this.lastConsumedEndSample,
 				Math.min(this.samplesWritten, this.lastVoicedSample),
@@ -782,31 +952,42 @@ export class TrackCaptureController {
 			this.candidate = {
 				pieceCount: closeCount,
 				bracketEndSample: endSample > this.lastConsumedEndSample ? endSample : this.samplesWritten,
-				armedAtSample: Math.max(
-					this.pendingPieces[closeCount - 1]!.receivedAtSample,
-					this.lastVoicedSample + this.pauseCloseSamples,
-				),
+				armedAtSample: lastEntry.receivedAtSample,
 			}
 			return
 		}
 
-		// 3. Bounded size (pieces or UTF-8 bytes) or 5s unpunctuated stable speech closure
-		const speechOrigin = this.bufferedSpeechStartSample ?? this.lastConsumedEndSample
+		// 4. Soft & hard readability / buffer caps (24s or 55 units at nearest clause/punct; 32s or 75 units or maxBlockPieces hard)
 		const bufferedSpan = Math.max(0, this.samplesWritten - speechOrigin)
 		const totalPendingBytes = this.pendingPieces.reduce(
 			(sum, entry) => sum + Buffer.byteLength(entry.piece, 'utf8'),
 			0,
 		)
-		if (
+		const hitSoftCap =
+			totalUnits >= SOFT_LENGTH_CAP_UNITS || bufferedSpan >= this.maxUnpunctSpeechSamples
+		const hitHardCap =
 			this.pendingPieces.length >= this.maxBlockPieces ||
 			totalPendingBytes >= DEFAULT_MAX_BLOCK_BYTES ||
-			bufferedSpan >= this.maxUnpunctSpeechSamples
-		) {
+			totalUnits >= HARD_LENGTH_CAP_UNITS ||
+			bufferedSpan >= HARD_LENGTH_CAP_SAMPLES
+
+		if (hitSoftCap && lastClauseIdx >= 0) {
+			const closeCount = lastClauseIdx + 1
+			const lastEntry = this.pendingPieces[closeCount - 1]!
+			this.candidate = {
+				pieceCount: closeCount,
+				bracketEndSample: this.computeLagAdjustedEndSample(lastEntry.receivedAtSample),
+				armedAtSample: lastEntry.receivedAtSample,
+			}
+			return
+		}
+
+		if (hitHardCap) {
 			const closeCount = maxBounded
 			const lastEntry = this.pendingPieces[closeCount - 1]!
 			this.candidate = {
 				pieceCount: closeCount,
-				bracketEndSample: Math.max(this.lastConsumedEndSample, lastEntry.receivedAtSample),
+				bracketEndSample: this.computeLagAdjustedEndSample(lastEntry.receivedAtSample),
 				armedAtSample: lastEntry.receivedAtSample,
 			}
 		}
@@ -947,8 +1128,8 @@ export class TrackCaptureController {
 			aligned: false,
 		}
 
-		// Evict bins & diarization records older than lastConsumedEndSample - 2s
-		const evictBefore = Math.max(0, this.lastConsumedEndSample - 2 * TIMELINE_SAMPLE_RATE)
+		// Evict bins & diarization records older than lastConsumedEndSample - 6s (keeps lag/lookback window intact)
+		const evictBefore = Math.max(0, this.lastConsumedEndSample - EVICT_LOOKBACK_SAMPLES)
 		if (this.bins.length > 16) {
 			this.bins = this.bins.filter((b) => b.hi > evictBefore)
 		}
@@ -957,6 +1138,9 @@ export class TrackCaptureController {
 		}
 		if (this.diarCoveredSpans.length > 32) {
 			this.diarCoveredSpans = this.diarCoveredSpans.filter(([, hi]) => hi > evictBefore)
+		}
+		if (this.atdTurnEndSamples.length > 8) {
+			this.atdTurnEndSamples = this.atdTurnEndSamples.filter((s) => s > evictBefore)
 		}
 
 		return {

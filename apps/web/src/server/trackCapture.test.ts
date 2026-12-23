@@ -195,14 +195,21 @@ describe('TrackCaptureController', () => {
 		cap.pushStableText('hel')
 		cap.pushStableText('lo. next')
 		const closed = cap.closeRegion()
-		assert.equal(closed.length, 2)
-		assert.equal(closed[0]!.block.pieces.join(''), 'hello. ')
-		assert.equal(closed[1]!.block.pieces.join(''), 'next')
-		// Shared bracket partitioned strictly inside [0, 16000]: residual has positive non-collapsed span
-		assert.ok(closed[0]!.block.pcm[1] < 16_000)
-		assert.ok(closed[1]!.block.pcm[0] >= closed[0]!.block.pcm[1])
-		assert.ok(closed[1]!.block.pcm[1] > closed[1]!.block.pcm[0])
-		for (const b of closed) {
+		assert.equal(closed.length, 1)
+		assert.equal(closed[0]!.block.pieces.join(''), 'hello. next')
+
+		// Shared receipt bracket exceeding maxBlockPieces partitions strictly inside [lo, hi] without collapse
+		const partStart = cap.totalSamples
+		cap.pushPcm(makeTonePcm(1_000))
+		cap.pushStableText('one two three. four five')
+		const partitioned = cap.closeRegion()
+		assert.equal(partitioned.length, 2)
+		assert.equal(partitioned[0]!.block.pieces.join(''), 'one two three. ')
+		assert.equal(partitioned[1]!.block.pieces.join(''), 'four five')
+		assert.ok(partitioned[0]!.block.pcm[1] < partStart + 16_000)
+		assert.ok(partitioned[1]!.block.pcm[0] >= partitioned[0]!.block.pcm[1])
+		assert.ok(partitioned[1]!.block.pcm[1] > partitioned[1]!.block.pcm[0])
+		for (const b of partitioned) {
 			for (const [eLo, eHi] of b.block.est) {
 				assert.ok(eLo >= b.block.pcm[0] && eHi <= b.block.pcm[1] && eHi >= eLo)
 			}
@@ -228,7 +235,7 @@ describe('TrackCaptureController', () => {
 		const pausedBatches = cap2.closeRegion()
 		assert.equal(pausedBatches.length, 1)
 		assert.equal(pausedBatches[0]!.block.first, 0)
-		assert.equal(pausedBatches[0]!.block.pieces.join(''), 'One.')
+		assert.equal(pausedBatches[0]!.block.pieces.join('').trim(), 'One.')
 		const expectedNextFirst = pausedBatches[0]!.block.pieces.length
 		cap2.pushPcm(makeTonePcm(1_000))
 		cap2.pushStableText('Two.')
@@ -674,5 +681,68 @@ describe('TrackCaptureController', () => {
 		}
 		assert.equal(runFourInterval(true), null)
 		assert.equal(runFourInterval(false), null)
+	})
+
+	it('keeps open tail growing across mid-sentence deltas/short pauses and compensates MAI streaming lag cleanly', () => {
+		let seq = 0
+		const cap = new TrackCaptureController({
+			track: 'remote',
+			diarizationEnabled: true,
+			nextBlockSeq: () => ++seq,
+		})
+		cap.advanceDiarObserverEpoch()
+
+		// Continuous speech across 6s with a 500ms breath pause and mid-sentence deltas (NO 1-word shard!)
+		cap.pushPcm(makeTonePcm(4_000))
+		assert.equal(cap.pushStableText("And it's going to become the big focus next").length, 0)
+		cap.pushPcm(makeSilentPcm(500))
+		cap.pushPcm(makeTonePcm(1_500))
+		assert.equal(cap.pushStableText(' year. ').length, 0)
+		// Still open in live residual caption (<18 words, <10s, speaker keeps going immediately!)
+		assert.ok(cap.getResidualCaption()?.confirmedText.includes('focus next year.'))
+
+		// Speaker adds second sentence reaching >= 18 words -> closes cleanly at sentence end!
+		cap.pushPcm(makeTonePcm(4_500))
+		cap.pushStableText('Now the labs are understanding that and building agent loops every day.')
+		const speechEnd = cap.totalSamples
+		cap.pushPcm(makeSilentPcm(2_200))
+		const emitted = cap.pushDiarBatch({
+			seq: 1,
+			lo: 0,
+			hi: speechEnd,
+			activity: [[0, speechEnd, 'e0:s0']],
+			assignments: [['e0:s0', '远端-1']],
+		})
+		assert.equal(emitted.length, 1)
+		assert.equal(
+			emitted[0]!.block.pieces.join('').trim(),
+			"And it's going to become the big focus next year. Now the labs are understanding that and building agent loops every day.",
+		)
+
+		// Now simulate MAI 1.5s streaming lag: speech ends at speechEnd2, silence runs 1.5s, THEN final words arrive
+		const s2Start = cap.totalSamples
+		cap.pushPcm(makeTonePcm(3_000))
+		const s2VoicedEnd = cap.totalSamples
+		cap.pushPcm(makeSilentPcm(1_500)) // 1.5s silence BEFORE MAI delivers text!
+		cap.pushStableText('What do you guys think?')
+		cap.pushPcm(makeSilentPcm(2_200))
+		const emitted2 = cap.pushDiarBatch({
+			seq: 2,
+			lo: speechEnd,
+			hi: cap.totalSamples,
+			activity: [[s2Start, s2VoicedEnd, 'e0:s0']],
+			assignments: [['e0:s0', '远端-1']],
+		})
+		assert.equal(emitted2.length, 1)
+		// Bracket MUST snap onto the real voiced interval [s2Start, s2VoicedEnd], NOT land in pure silence!
+		assert.ok(emitted2[0]!.block.pcm[0] >= s2Start)
+		assert.ok(emitted2[0]!.block.pcm[1] <= s2VoicedEnd + 320)
+		const p2 = proposeBlockCuts({
+			block: emitted2[0]!.block,
+			diar: emitted2[0]!.diar,
+			voicedSpans: emitted2[0]!.voicedSpans,
+			allocateId: () => 't-lag',
+		})
+		assert.equal(p2.starts[0]!.voice, '远端-1')
 	})
 })

@@ -3466,6 +3466,11 @@ export class MeetingOrchestrator {
 				stats.speechTicks = 0
 				stats.backchannelTicks = 0
 				stats.thirdPartyTicks = 0
+				const atdSample = session.atdOriginSamples[track] + msToSamples(Math.max(0, tick.endMs))
+				const admittedByAtd = session.captures[track].pushAtdTurnEnd(atdSample)
+				if (admittedByAtd.length > 0) {
+					this.commitAdmittedBatches(session, track, admittedByAtd)
+				}
 				this.emitTelemetry({
 					kind: 'atd',
 					status: 'split',
@@ -3856,9 +3861,21 @@ export class MeetingOrchestrator {
 		session: ActiveSession,
 		track: AudioTrack,
 		batches: readonly AdmittedMediaBatch[],
-		options?: { syntheticFallbackSpeaker?: string },
+		options?: { syntheticFallbackSpeaker?: string; skipCrossTrackBarrier?: boolean },
 	): void {
 		if (this.discarded.has(session.meetingId) || batches.length === 0) return
+
+		// Before committing on `track` in dual mode, seal any ready open tail on the opposite track
+		// so chronological dual-track publication ordering stays crisp without chopping mid-word bursts.
+		if (session.mode === 'dual' && !options?.skipCrossTrackBarrier) {
+			const otherTrack: AudioTrack = track === 'mic' ? 'remote' : 'mic'
+			const sealedOther = session.captures[otherTrack].flushTailForCrossTrackBarrier()
+			if (sealedOther.length > 0) {
+				this.commitAdmittedBatches(session, otherTrack, sealedOther, {
+					skipCrossTrackBarrier: true,
+				})
+			}
+		}
 
 		const liveCtx = this.vault.getLiveTurnContext(session.meetingId)
 		const currentEntities = liveCtx?.entities ?? []
