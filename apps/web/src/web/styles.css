@@ -3702,3 +3702,109 @@ body::before {
 .roso-speaker-with-avatar::before {
 	display: none;
 }
+
+/* Live header attendee stack with leftward animated expansion */
+.roso-attendees-anchor {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+}
+
+.roso-attendees-stack {
+	display: inline-flex;
+	align-items: center;
+	padding: 2px;
+	border: 0;
+	border-radius: 9999px;
+	background: transparent;
+	cursor: pointer;
+	transition:
+		opacity 160ms ease,
+		transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.roso-attendees-stack:hover {
+	transform: translateY(-1px);
+}
+
+.roso-attendees-stack.is-hidden {
+	opacity: 0;
+	pointer-events: none;
+}
+
+@keyframes roso-attendees-expand-left {
+	from {
+		opacity: 0;
+		transform: translateY(-50%) translateX(14px) scaleX(0.86);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(-50%) translateX(0) scaleX(1);
+	}
+}
+
+.roso-attendees-tray {
+	position: absolute;
+	right: 0;
+	top: 50%;
+	z-index: 30;
+	display: inline-flex;
+	align-items: center;
+	gap: 0.375rem;
+	max-width: min(62vw, 680px);
+	padding: 0.25rem 0.375rem 0.25rem 0.5rem;
+	border-radius: 9999px;
+	border: 1px solid hsl(var(--basalt-border));
+	background: hsl(var(--basalt-card) / 0.96);
+	backdrop-filter: blur(10px);
+	box-shadow:
+		0 8px 24px -6px rgb(0 0 0 / 0.28),
+		0 2px 6px -2px rgb(0 0 0 / 0.16);
+	transform: translateY(-50%);
+	transform-origin: right center;
+	animation: roso-attendees-expand-left 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.roso-attendees-tray-scroll {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.375rem;
+	overflow-x: auto;
+	scrollbar-width: none;
+	padding: 2px 1px;
+}
+
+.roso-attendees-tray-scroll::-webkit-scrollbar {
+	display: none;
+}
+
+.roso-attendees-collapse-btn {
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	justify-content: center;
+	width: 1.5rem;
+	height: 1.5rem;
+	border: 0;
+	border-radius: 9999px;
+	background: hsl(var(--basalt-muted) / 0.8);
+	color: hsl(var(--basalt-muted-foreground));
+	cursor: pointer;
+	transition:
+		background-color 140ms ease,
+		color 140ms ease;
+}
+
+.roso-attendees-collapse-btn:hover {
+	background: hsl(var(--basalt-muted));
+	color: hsl(var(--basalt-foreground));
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.roso-attendees-tray {
+		animation: none;
+	}
+	.roso-attendees-stack {
+		transition: none;
+	}
+}

@@ -1483,6 +1483,78 @@ const LiveAttendeesBar = memo(function LiveAttendeesBar({
 	)
 	const visiblePeople = useMemo(() => filterPeopleDirectory(people, query), [people, query])
 
+	const [expanded, setExpanded] = useState(false)
+	const anchorRef = useRef<HTMLDivElement | null>(null)
+	const collapseTimerRef = useRef<number | null>(null)
+	const pointerInsideRef = useRef(false)
+	const openCardsCountRef = useRef(0)
+
+	const clearCollapseTimer = useCallback(() => {
+		if (collapseTimerRef.current !== null) {
+			window.clearTimeout(collapseTimerRef.current)
+			collapseTimerRef.current = null
+		}
+	}, [])
+
+	const scheduleCollapse = useCallback(
+		(delayMs: number) => {
+			clearCollapseTimer()
+			collapseTimerRef.current = window.setTimeout(() => {
+				collapseTimerRef.current = null
+				if (!pointerInsideRef.current && openCardsCountRef.current === 0) {
+					setExpanded(false)
+				}
+			}, delayMs)
+		},
+		[clearCollapseTimer],
+	)
+
+	const collapseNow = useCallback(() => {
+		clearCollapseTimer()
+		pointerInsideRef.current = false
+		openCardsCountRef.current = 0
+		setExpanded(false)
+	}, [clearCollapseTimer])
+
+	const handleExpand = useCallback(() => {
+		setExpanded(true)
+		scheduleCollapse(6_000)
+	}, [scheduleCollapse])
+
+	const handleCardOpenChange = useCallback(
+		(cardOpen: boolean) => {
+			openCardsCountRef.current = Math.max(0, openCardsCountRef.current + (cardOpen ? 1 : -1))
+			if (openCardsCountRef.current > 0) {
+				clearCollapseTimer()
+			} else if (!pointerInsideRef.current) {
+				scheduleCollapse(2_500)
+			}
+		},
+		[clearCollapseTimer, scheduleCollapse],
+	)
+
+	useEffect(() => {
+		if (!expanded) return
+		const onKeyDown = (ev: KeyboardEvent) => {
+			if (ev.key === 'Escape') collapseNow()
+		}
+		const onPointerDown = (ev: PointerEvent) => {
+			const target = ev.target as HTMLElement | null
+			if (!target) return
+			if (anchorRef.current?.contains(target)) return
+			if (target.closest('[data-testid="person-hover-card"]')) return
+			collapseNow()
+		}
+		window.addEventListener('keydown', onKeyDown)
+		window.addEventListener('pointerdown', onPointerDown)
+		return () => {
+			window.removeEventListener('keydown', onKeyDown)
+			window.removeEventListener('pointerdown', onPointerDown)
+		}
+	}, [expanded, collapseNow])
+
+	useEffect(() => () => clearCollapseTimer(), [clearCollapseTimer])
+
 	if (attendees.length === 0 && (!onLinkPerson || people.length === 0)) {
 		return null
 	}
@@ -1503,42 +1575,113 @@ const LiveAttendeesBar = memo(function LiveAttendeesBar({
 	return (
 		<div className="flex shrink-0 items-center gap-1.5" data-testid="live-attendees-bar">
 			{preview.length > 0 ? (
-				<div className="flex items-center -space-x-1.5">
-					{preview.map((att, idx) => {
-						const linked = att.personId ? directoryById.get(att.personId) : undefined
-						return (
-							<PersonHoverCard
-								key={`${att.personId ?? att.name}-${idx}`}
-								person={att}
-								directoryById={directoryById}
-								onOpenPerson={onOpenPerson}
-								side="bottom"
-							>
-								<button
-									type="button"
-									aria-label={att.name}
-									data-testid="live-attendee-avatar"
-									className="rounded-full ring-2 ring-basalt-card transition-transform hover:z-10 hover:scale-105 focus:outline-none"
-									onClick={() => {
-										if (att.personId && onOpenPerson) onOpenPerson(att.personId)
-									}}
-								>
-									<PersonAvatar
-										name={att.name}
-										avatar={att.avatar || linked?.avatar}
-										personId={att.personId}
-										email={att.email || linked?.email}
-										color={linked?.color}
-										size="sm"
-									/>
-								</button>
-							</PersonHoverCard>
-						)
-					})}
-					{overflowCount > 0 ? (
-						<span className="inline-flex size-6 items-center justify-center rounded-full bg-basalt-muted text-[10px] font-medium text-basalt-muted-foreground ring-2 ring-basalt-card">
-							+{overflowCount}
+				<div className="roso-attendees-anchor" ref={anchorRef}>
+					<button
+						type="button"
+						data-testid="live-attendees-stack"
+						aria-expanded={expanded}
+						aria-label={t(
+							`展开查看全部 ${attendees.length} 位参会人`,
+							`Expand all ${attendees.length} attendees`,
+						)}
+						title={t(
+							`点击展开全部 ${attendees.length} 位参会人`,
+							`Click to expand all ${attendees.length} attendees`,
+						)}
+						className={`roso-attendees-stack ${expanded ? 'is-hidden' : ''}`}
+						onClick={handleExpand}
+					>
+						<span className="flex items-center -space-x-1.5">
+							{preview.map((att, idx) => {
+								const linked = att.personId ? directoryById.get(att.personId) : undefined
+								return (
+									<span
+										key={`${att.personId ?? att.name}-${idx}`}
+										data-testid={expanded ? undefined : 'live-attendee-avatar'}
+										className="rounded-full ring-2 ring-basalt-card"
+									>
+										<PersonAvatar
+											name={att.name}
+											avatar={att.avatar || linked?.avatar}
+											personId={att.personId}
+											email={att.email || linked?.email}
+											color={linked?.color}
+											size="sm"
+										/>
+									</span>
+								)
+							})}
+							{overflowCount > 0 ? (
+								<span className="inline-flex size-6 items-center justify-center rounded-full bg-basalt-muted text-[10px] font-medium text-basalt-muted-foreground ring-2 ring-basalt-card">
+									+{overflowCount}
+								</span>
+							) : null}
 						</span>
+					</button>
+
+					{expanded ? (
+						<div
+							role="region"
+							aria-label={t('全部参会人', 'All attendees')}
+							data-testid="live-attendees-tray"
+							className="roso-attendees-tray"
+							onMouseEnter={() => {
+								pointerInsideRef.current = true
+								clearCollapseTimer()
+							}}
+							onMouseLeave={() => {
+								pointerInsideRef.current = false
+								if (openCardsCountRef.current === 0) {
+									scheduleCollapse(2_500)
+								}
+							}}
+						>
+							<div className="roso-attendees-tray-scroll">
+								{attendees.map((att, idx) => {
+									const linked = att.personId ? directoryById.get(att.personId) : undefined
+									return (
+										<PersonHoverCard
+											key={`${att.personId ?? att.name}-${idx}`}
+											person={att}
+											directoryById={directoryById}
+											onOpenPerson={onOpenPerson}
+											onOpenChange={handleCardOpenChange}
+											side="bottom"
+											align="center"
+										>
+											<button
+												type="button"
+												aria-label={att.name}
+												data-testid="live-attendee-avatar"
+												className="shrink-0 rounded-full ring-2 ring-basalt-card transition-transform hover:z-10 hover:scale-110 focus:outline-none"
+												onClick={() => {
+													if (att.personId && onOpenPerson) onOpenPerson(att.personId)
+												}}
+											>
+												<PersonAvatar
+													name={att.name}
+													avatar={att.avatar || linked?.avatar}
+													personId={att.personId}
+													email={att.email || linked?.email}
+													color={linked?.color}
+													size="sm"
+												/>
+											</button>
+										</PersonHoverCard>
+									)
+								})}
+							</div>
+							<button
+								type="button"
+								data-testid="live-attendees-collapse"
+								aria-label={t('收起参会人列表', 'Collapse attendees')}
+								title={t('收起', 'Collapse')}
+								className="roso-attendees-collapse-btn"
+								onClick={collapseNow}
+							>
+								<ArrowRight className="size-3.5" />
+							</button>
+						</div>
 					) : null}
 				</div>
 			) : null}

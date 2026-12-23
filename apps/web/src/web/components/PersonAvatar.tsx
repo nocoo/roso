@@ -175,6 +175,7 @@ export const PersonHoverCard = memo(function PersonHoverCard({
 	person,
 	directoryById,
 	onOpenPerson,
+	onOpenChange,
 	side = 'top',
 	align = 'start',
 	children,
@@ -182,14 +183,19 @@ export const PersonHoverCard = memo(function PersonHoverCard({
 	person: ResolvedPersonCardData | PersonProfile | MeetingAttendee
 	directoryById?: ReadonlyMap<string, PersonProfile>
 	onOpenPerson?: (personId: string) => void
+	onOpenChange?: (open: boolean) => void
 	side?: 'top' | 'right' | 'bottom' | 'left'
 	align?: 'start' | 'center' | 'end'
 	children: ReactNode
 }) {
 	const [open, setOpen] = useState(false)
+	const handleOpenChange = (next: boolean) => {
+		setOpen(next)
+		onOpenChange?.(next)
+	}
 
 	return (
-		<HoverCard open={open} onOpenChange={setOpen} openDelay={180} closeDelay={120}>
+		<HoverCard open={open} onOpenChange={handleOpenChange} openDelay={180} closeDelay={120}>
 			<HoverCardTrigger asChild>{children}</HoverCardTrigger>
 			{open ? (
 				<HoverCardContent

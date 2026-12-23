@@ -152,10 +152,22 @@ test.describe('People Directory, Candy Avatars, MCP Avatar Injection & Live Link
 		await page.getByTestId('live-link-person-option').filter({ hasText: 'Clara Wu' }).click()
 		await expect(attendeesBar.getByTestId('live-attendee-avatar')).toHaveCount(3)
 
-		// Hover Clara's live avatar to inspect unified hover identity card
-		await attendeesBar.getByTestId('live-attendee-avatar').last().hover()
+		// Collapsed attendee stack must NOT trigger hover cards; click to expand leftward, then hover Clara
+		await attendeesBar.getByTestId('live-attendees-stack').hover()
+		await page.waitForTimeout(300)
+		await expect(page.getByTestId('person-hover-card')).toHaveCount(0)
+
+		await attendeesBar.getByTestId('live-attendees-stack').click()
+		const expandedTray = page.getByTestId('live-attendees-tray')
+		await expect(expandedTray).toBeVisible()
+		await expect(expandedTray.getByTestId('live-attendee-avatar')).toHaveCount(3)
+
+		await expandedTray.getByTestId('live-attendee-avatar').last().hover()
 		await expect(page.getByTestId('person-hover-card')).toBeVisible()
 		await expect(page.getByTestId('person-hover-card')).toContainText('Design Lead')
+
+		await page.getByTestId('live-attendees-collapse').click()
+		await expect(expandedTray).toHaveCount(0)
 
 		// Wait for mock STT remote speaker pill ("远端-1"), search by keyword in unified input, auto-match Alice Chen & bind via Enter
 		const remoteTrigger = page
