@@ -273,7 +273,7 @@ export interface WorkspaceDocument {
 	timelineNodes: TimelineNode[]
 }
 
-export type AnnotationStatus = 'pending' | 'revising' | 'applied'
+export type AnnotationStatus = 'pending' | 'revising' | 'applied' | 'failed'
 
 export interface UserAnnotation {
 	id: string
@@ -307,6 +307,7 @@ export interface RosoProgressState {
 	turnsSinceConsolidation: number
 	charsSinceConsolidation: number
 	annotationsSinceConsolidation: number
+	dirtyTurnIds?: string[]
 	notesStale?: boolean
 	lastRunAt?: string
 	lastConsolidatedAt?: string

@@ -2083,6 +2083,8 @@ function annotationStatusLabel(status: UserAnnotation['status'], locale: UiLocal
 				return 'Revising'
 			case 'applied':
 				return 'Applied'
+			case 'failed':
+				return 'Failed'
 		}
 	}
 	switch (status) {
@@ -2092,6 +2094,8 @@ function annotationStatusLabel(status: UserAnnotation['status'], locale: UiLocal
 			return 'AI 修订中'
 		case 'applied':
 			return '已应用'
+		case 'failed':
+			return '未完成'
 	}
 }
 

@@ -188,6 +188,40 @@ describe('substrate validators', () => {
 		const unchanged = rewindProgressForTranscriptEdit(existing, existing, progress)
 		assert.deepEqual(unchanged, progress)
 		assert.equal(rewindProgressForTranscriptEdit(existing, editedFirst, undefined), undefined)
+
+		// Cosmetic entity display-name formatting on same base voice must NOT rewind cursor
+		const longTurns: TranscriptTurn[] = Array.from({ length: 40 }, (_, i) => ({
+			id: `t-${i + 1}`,
+			at: `00:${String(i).padStart(2, '0')}`,
+			track: 'remote',
+			speaker: '远端-1',
+			text: `Turn ${i + 1} content.`,
+			startMs: i * 1000,
+			endMs: (i + 1) * 1000,
+			final: true,
+		}))
+		const longProgress: RosoProgressState = {
+			lastProcessedTurnId: 't-40',
+			lastProcessedTurnSeq: 40,
+			incrementalRunsSinceConsolidation: 1,
+			turnsSinceConsolidation: 5,
+			charsSinceConsolidation: 500,
+			annotationsSinceConsolidation: 0,
+		}
+		const cosmeticRenamed = longTurns.map((t, idx) =>
+			idx < 5 ? { ...t, speaker: '远端-1 (Ramesh R)' } : t,
+		)
+		const afterCosmetic = rewindProgressForTranscriptEdit(longTurns, cosmeticRenamed, longProgress)
+		assert.equal(afterCosmetic?.lastProcessedTurnSeq, 40)
+		assert.equal(afterCosmetic?.lastProcessedTurnId, 't-40')
+
+		// Localized historical edit (turn 5 of 40) records dirtyTurnIds instead of rewinding cursor back to 4
+		const localEdited = longTurns.map((t, idx) =>
+			idx === 4 ? { ...t, text: 'Turn 5 refined text.' } : t,
+		)
+		const afterLocalEdit = rewindProgressForTranscriptEdit(longTurns, localEdited, longProgress)
+		assert.equal(afterLocalEdit?.lastProcessedTurnSeq, 40)
+		assert.deepEqual(afterLocalEdit?.dirtyTurnIds, ['t-5'])
 	})
 
 	it('normalizes notes, reconciles historical actions, and computes deterministic resource hashes', () => {

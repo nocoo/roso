@@ -2964,6 +2964,12 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 				const normalized = normalizeIncomingBundleToV3(bundle)
 				assert.equal(normalized.turns[0]?.speaker, '远端-1 (Ramesh R)')
 				assert.equal(normalized.turns[1]?.speaker, '远端-3')
+
+				// Editing turn text via updateTurnsTextBatch without a new translation clears stale translation
+				vault.updateTurnEnrichment(mtg.id, 't-002', { translation: '旧译文' })
+				assert.equal(vault.getTurnById(mtg.id, 't-002')?.translation, '旧译文')
+				vault.updateTurnsTextBatch(mtg.id, [{ id: 't-002', text: 'Second turn revised.' }])
+				assert.equal(vault.getTurnById(mtg.id, 't-002')?.translation, undefined)
 			} finally {
 				vault.close()
 			}

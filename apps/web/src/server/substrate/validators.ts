@@ -256,6 +256,19 @@ export function validateTranscriptTurns(
 	return normalized
 }
 
+function extractBaseVoiceLabel(speaker: string): string | null {
+	const trimmed = speaker.trim()
+	const m = /^(远端-\d+|Remote-\d+)(?:\s*\([^)]+\))?$/i.exec(trimmed)
+	return m ? m[1]!.toLowerCase() : null
+}
+
+function isCosmeticSpeakerLabelUpdate(prevSpeaker: string, nextSpeaker: string): boolean {
+	if (prevSpeaker === nextSpeaker) return true
+	const a = extractBaseVoiceLabel(prevSpeaker)
+	const b = extractBaseVoiceLabel(nextSpeaker)
+	return a !== null && b !== null && a === b
+}
+
 export function rewindProgressForTranscriptEdit(
 	previousTurns: readonly TranscriptTurn[],
 	nextTurns: readonly TranscriptTurn[],
@@ -263,32 +276,56 @@ export function rewindProgressForTranscriptEdit(
 ): RosoProgressState | undefined {
 	if (!progress) return undefined
 
-	let firstDiff = 0
+	const sameLength = previousTurns.length === nextTurns.length
+	let sameIds = sameLength
+	const substantiveDiffIndices: number[] = []
 	const minLen = Math.min(previousTurns.length, nextTurns.length)
-	while (firstDiff < minLen) {
-		const prev = previousTurns[firstDiff]
-		const next = nextTurns[firstDiff]
-		if (
-			!prev ||
-			!next ||
-			prev.id !== next.id ||
-			prev.track !== next.track ||
-			prev.speaker !== next.speaker ||
-			prev.text !== next.text ||
-			prev.startMs !== next.startMs ||
-			prev.endMs !== next.endMs
-		) {
+	for (let i = 0; i < minLen; i++) {
+		const prev = previousTurns[i]
+		const next = nextTurns[i]
+		if (!prev || !next || prev.id !== next.id) {
+			sameIds = false
+			substantiveDiffIndices.push(i)
 			break
 		}
-		firstDiff += 1
+		const sameContent =
+			prev.track === next.track &&
+			prev.text === next.text &&
+			prev.startMs === next.startMs &&
+			prev.endMs === next.endMs
+		if (!sameContent || !isCosmeticSpeakerLabelUpdate(prev.speaker, next.speaker)) {
+			substantiveDiffIndices.push(i)
+		}
 	}
 
-	if (firstDiff === previousTurns.length && firstDiff === nextTurns.length) {
+	if (sameLength && sameIds && substantiveDiffIndices.length === 0) {
 		return progress
 	}
 
-	// Rewind to the last unchanged prefix turn BEFORE the earliest edited/deleted turn
+	const firstDiff = substantiveDiffIndices[0] ?? minLen
 	const currentSeq = progress.lastProcessedTurnSeq
+
+	// Localized in-place historical edit strictly behind the active tail:
+	// record dirty turn IDs instead of rewinding the entire meeting cursor back to early turns.
+	if (
+		sameIds &&
+		substantiveDiffIndices.length > 0 &&
+		substantiveDiffIndices.length <= 20 &&
+		currentSeq > 10 &&
+		substantiveDiffIndices[substantiveDiffIndices.length - 1]! < currentSeq - 5
+	) {
+		const mergedDirty = new Set<string>(progress.dirtyTurnIds ?? [])
+		for (const idx of substantiveDiffIndices) {
+			const id = nextTurns[idx]?.id
+			if (id) mergedDirty.add(id)
+		}
+		return {
+			...progress,
+			dirtyTurnIds: Array.from(mergedDirty).slice(-24),
+		}
+	}
+
+	// Rewind to the last unchanged prefix turn BEFORE the earliest edited/deleted turn
 	const maxUnchangedSeq = firstDiff
 	if (currentSeq <= maxUnchangedSeq) {
 		if (maxUnchangedSeq === 0) {

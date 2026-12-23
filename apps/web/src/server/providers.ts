@@ -1392,12 +1392,35 @@ export class KiwyBatchSttProvider {
 	}
 }
 
+export class LlmToolLoopError extends Error {
+	readonly executedToolCalls: number
+	readonly stepsCompleted: number
+	readonly loopStatus: 'partial' | 'failed'
+
+	constructor(
+		message: string,
+		options: { executedToolCalls: number; stepsCompleted: number; cause?: unknown },
+	) {
+		super(message, options.cause !== undefined ? { cause: options.cause } : undefined)
+		this.name = 'LlmToolLoopError'
+		this.executedToolCalls = options.executedToolCalls
+		this.stepsCompleted = options.stepsCompleted
+		this.loopStatus = options.executedToolCalls > 0 ? 'partial' : 'failed'
+	}
+}
+
+function isRetryableHttpStatus(status: number): boolean {
+	return status === 429 || status === 500 || status === 502 || status === 503 || status === 504
+}
+
 export class MagpieLlmProvider implements LlmProvider {
 	readonly id = 'magpie'
 	private readonly baseUrl: string
 	private readonly model: string
 	private readonly apiKey: string
 	private readonly fetchFn: typeof globalThis.fetch
+	private readonly requestTimeoutMs: number
+	private readonly retryDelayMs: number
 
 	get modelName(): string {
 		return this.model
@@ -1408,11 +1431,15 @@ export class MagpieLlmProvider implements LlmProvider {
 		model: string
 		apiKey: string
 		fetchImpl?: typeof globalThis.fetch
+		requestTimeoutMs?: number
+		retryDelayMs?: number
 	}) {
 		this.baseUrl = options.baseUrl.replace(/\/+$/, '')
 		this.model = options.model.trim() || 'group/workflow'
 		this.apiKey = options.apiKey
 		this.fetchFn = options.fetchImpl ?? globalThis.fetch
+		this.requestTimeoutMs = options.requestTimeoutMs ?? 45_000
+		this.retryDelayMs = options.retryDelayMs ?? 1_200
 	}
 
 	private headers(): Record<string, string> {
@@ -1484,6 +1511,7 @@ export class MagpieLlmProvider implements LlmProvider {
 		const executedCalls: LlmToolCall[] = []
 		const maxSteps = options.maxSteps ?? 4
 		let finalText = ''
+		let stepsCompleted = 0
 		const usageTotals: LlmTokenUsage = {
 			inputTokens: 0,
 			outputTokens: 0,
@@ -1492,65 +1520,143 @@ export class MagpieLlmProvider implements LlmProvider {
 			httpRequests: 0,
 		}
 
+		type OpenAiToolMsg = {
+			content?: string | null
+			tool_calls?: Array<{
+				id: string
+				function: { name: string; arguments: string }
+			}>
+		}
+
+		const fetchStepWithRetry = async (): Promise<{
+			message: OpenAiToolMsg
+			usage?: unknown
+		}> => {
+			let lastErr: Error | null = null
+			for (let attempt = 0; attempt < 2; attempt++) {
+				if (attempt > 0 && this.retryDelayMs > 0) {
+					await new Promise((r) => setTimeout(r, this.retryDelayMs))
+				}
+				try {
+					const res = await this.fetchFn(`${this.baseUrl}/chat/completions`, {
+						method: 'POST',
+						headers: this.headers(),
+						signal: AbortSignal.timeout(this.requestTimeoutMs),
+						body: JSON.stringify({
+							model: this.model,
+							messages,
+							tools: openAiTools,
+							...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
+						}),
+					})
+					if (!res.ok) {
+						const detail = (await res.text()).slice(0, 200)
+						const err = new Error(`LLM tool HTTP ${res.status}: ${detail}`)
+						if (attempt === 0 && isRetryableHttpStatus(res.status)) {
+							lastErr = err
+							continue
+						}
+						throw err
+					}
+					const data = (await res.json()) as {
+						error?: { message?: string }
+						usage?: unknown
+						choices?: Array<{ message?: OpenAiToolMsg }>
+					}
+					if (data.error) {
+						throw new Error(
+							`LLM tool error: ${String(data.error.message ?? 'unknown').slice(0, 200)}`,
+						)
+					}
+					const msg = data.choices?.[0]?.message
+					const hasContent = Boolean((msg?.content ?? '').trim())
+					const hasCalls = Boolean(msg?.tool_calls && msg.tool_calls.length > 0)
+					if (!msg || (!hasContent && !hasCalls)) {
+						const err = new Error('LLM tool error: empty assistant reply')
+						if (attempt === 0) {
+							lastErr = err
+							continue
+						}
+						throw err
+					}
+					return { message: msg, usage: data.usage }
+				} catch (err) {
+					const wrapped = err instanceof Error ? err : new Error(String(err))
+					if (
+						attempt === 0 &&
+						!/^LLM tool (?:HTTP 4(?!29)\d\d|error: (?!empty assistant reply))/.test(wrapped.message)
+					) {
+						lastErr = wrapped
+						continue
+					}
+					throw wrapped
+				}
+			}
+			throw lastErr ?? new Error('LLM tool request failed')
+		}
+
 		try {
 			for (let step = 0; step < maxSteps; step++) {
-				const res = await this.fetchFn(`${this.baseUrl}/chat/completions`, {
-					method: 'POST',
-					headers: this.headers(),
-					body: JSON.stringify({
-						model: this.model,
-						messages,
-						tools: openAiTools,
-						...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
-					}),
-				})
-				if (!res.ok) {
-					throw new Error(`LLM tool HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+				let stepResult: { message: OpenAiToolMsg; usage?: unknown }
+				try {
+					stepResult = await fetchStepWithRetry()
+				} catch (err) {
+					throw new LlmToolLoopError(err instanceof Error ? err.message : String(err), {
+						executedToolCalls: executedCalls.length,
+						stepsCompleted,
+						cause: err,
+					})
 				}
-
-				const data = (await res.json()) as {
-					error?: { message?: string }
-					usage?: unknown
-					choices?: Array<{
-						message?: {
-							content?: string | null
-							tool_calls?: Array<{
-								id: string
-								function: { name: string; arguments: string }
-							}>
-						}
-					}>
-				}
-				if (data.error) {
-					throw new Error(
-						`LLM tool error: ${String(data.error.message ?? 'unknown').slice(0, 200)}`,
-					)
-				}
-				const message = data.choices?.[0]?.message
-				const stepText = (message?.content ?? '').trim()
-				const rawCalls = message?.tool_calls ?? []
+				const message = stepResult.message
+				const stepText = (message.content ?? '').trim()
+				const rawCalls = message.tool_calls ?? []
 				const stepInputFallback = messages.map((m) => JSON.stringify(m)).join('\n')
 				const stepOutputFallback = `${stepText}\n${JSON.stringify(rawCalls)}`
-				const stepUsage = parseOpenAiUsage(data.usage, stepInputFallback, stepOutputFallback)
+				const stepUsage = parseOpenAiUsage(stepResult.usage, stepInputFallback, stepOutputFallback)
 				usageTotals.httpRequests += 1
 				usageTotals.inputTokens += stepUsage.inputTokens
 				usageTotals.outputTokens += stepUsage.outputTokens
 				usageTotals.cachedTokens += stepUsage.cachedTokens
 				if (stepUsage.estimated) usageTotals.estimated = true
-
-				if (!message) break
+				stepsCompleted += 1
 
 				finalText = stepText
 				if (rawCalls.length === 0) break
 
-				messages.push(message as unknown as Record<string, unknown>)
+				// Strictly allowlist assistant message fields so provider-specific/connection-scoped IDs never leak across hops
+				messages.push({
+					role: 'assistant',
+					content: message.content ?? null,
+					tool_calls: rawCalls.map((rc) => ({
+						id: rc.id,
+						type: 'function',
+						function: {
+							name: rc.function.name,
+							arguments: typeof rc.function.arguments === 'string' ? rc.function.arguments : '{}',
+						},
+					})),
+				})
 
 				for (const rc of rawCalls) {
-					let parsedArgs: Record<string, unknown> = {}
+					let parsedArgs: Record<string, unknown> | null = null
 					try {
-						parsedArgs = JSON.parse(rc.function.arguments || '{}') as Record<string, unknown>
+						const parsed = JSON.parse(rc.function.arguments || '{}') as unknown
+						if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+							parsedArgs = parsed as Record<string, unknown>
+						}
 					} catch {
-						parsedArgs = {}
+						parsedArgs = null
+					}
+					if (parsedArgs === null) {
+						messages.push({
+							role: 'tool',
+							tool_call_id: rc.id,
+							content: JSON.stringify({
+								ok: false,
+								error: 'INVALID_TOOL_ARGUMENTS_JSON',
+							}),
+						})
+						continue
 					}
 					const call: LlmToolCall = {
 						id: rc.id,

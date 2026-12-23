@@ -879,6 +879,9 @@ function parseRosoProgress(raw: unknown): RosoProgressState | undefined {
 	try {
 		const parsed = JSON.parse(raw) as Partial<RosoProgressState>
 		if (!parsed || typeof parsed !== 'object') return undefined
+		const dirtyTurnIds = Array.isArray(parsed.dirtyTurnIds)
+			? parsed.dirtyTurnIds.filter((x): x is string => typeof x === 'string' && x.length > 0)
+			: []
 		return {
 			...(typeof parsed.lastProcessedTurnId === 'string' && parsed.lastProcessedTurnId
 				? { lastProcessedTurnId: parsed.lastProcessedTurnId }
@@ -897,6 +900,7 @@ function parseRosoProgress(raw: unknown): RosoProgressState | undefined {
 				typeof parsed.annotationsSinceConsolidation === 'number'
 					? parsed.annotationsSinceConsolidation
 					: 0,
+			...(dirtyTurnIds.length > 0 ? { dirtyTurnIds } : {}),
 			...(parsed.notesStale ? { notesStale: true } : {}),
 			...(typeof parsed.lastRunAt === 'string' && parsed.lastRunAt
 				? { lastRunAt: parsed.lastRunAt }
@@ -7768,7 +7772,12 @@ export class WorkspaceVault {
 	 */
 	updateTurnsTextBatch(
 		meetingId: string,
-		updates: ReadonlyArray<{ id: string; text: string; translation?: string; refined?: boolean }>,
+		updates: ReadonlyArray<{
+			id: string
+			text: string
+			translation?: string | null
+			refined?: boolean
+		}>,
 		options?: { deferDerived?: boolean; source?: 'user' | 'ai' },
 	): TranscriptTurn[] {
 		const meta = this.stmt('SELECT title, dir_name FROM meetings WHERE id = ?').get(meetingId) as
@@ -7854,7 +7863,7 @@ export class WorkspaceVault {
 
 			const updateTurnStmt = this.stmt(
 				`UPDATE transcript_turns
-				 SET text = ?, translation = COALESCE(?, translation), refined = COALESCE(?, refined)
+				 SET text = ?, translation = CASE WHEN ? = 1 THEN ? ELSE translation END, refined = COALESCE(?, refined)
 				 WHERE meeting_id = ? AND id = ?`,
 			)
 			let appliedCount = 0
@@ -7873,8 +7882,12 @@ export class WorkspaceVault {
 							? 1
 							: 0
 						: null
+				const textChanged = diag ? diag.turn.text !== item.text.trim() : true
+				const shouldUpdateTranslation =
+					item.translation !== undefined || (source === 'user' && textChanged)
 				updateTurnStmt.run(
 					item.text,
+					shouldUpdateTranslation ? 1 : 0,
 					item.translation !== undefined ? item.translation : null,
 					effectiveRefined,
 					meetingId,

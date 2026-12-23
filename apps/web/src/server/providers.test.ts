@@ -332,6 +332,7 @@ describe('STT and LLM Providers', () => {
 			baseUrl: 'http://127.0.0.1:3425/v1',
 			model: '',
 			apiKey: '',
+			retryDelayMs: 0,
 			fetchImpl: (async () => new Response('Server Error', { status: 502 })) as typeof fetch,
 		})
 		assert.equal((await errMagpie.probeConnection()).ok, false)
@@ -441,8 +442,91 @@ describe('STT and LLM Providers', () => {
 			tools: [{ name: 'append_timeline_node', description: 'add', parameters: {} }],
 			executeTool: async () => null,
 		})
-		assert.equal(toolRes.toolCalls.length, 1)
+		// Invalid JSON arguments must NOT invoke executeTool; model receives structured error and recovers
+		assert.equal(toolRes.toolCalls.length, 0)
 		assert.equal(toolRes.text, 'done tools')
+
+		// Sanitizes raw assistant message fields, retries transient 502 once before tool side-effects,
+		// and exposes executedToolCalls when a later step fails
+		const seenPayloads: Array<{ messages: Array<Record<string, unknown>> }> = []
+		let hardStep = 0
+		const hardMagpie = new MagpieLlmProvider({
+			baseUrl: 'http://127.0.0.1:3425/v1',
+			model: 'group/workflow',
+			apiKey: 'magpie',
+			retryDelayMs: 0,
+			fetchImpl: (async (_url, init) => {
+				const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+					messages: Array<Record<string, unknown>>
+				}
+				seenPayloads.push(parsed)
+				hardStep += 1
+				if (hardStep === 1) {
+					return new Response('Bad Gateway', { status: 502 })
+				}
+				if (hardStep === 2) {
+					return new Response(
+						JSON.stringify({
+							choices: [
+								{
+									message: {
+										role: 'assistant',
+										content: null,
+										item_id: 'conn-scoped-item-123',
+										reasoning_content: 'hidden',
+										tool_calls: [
+											{
+												id: 'call-clean-1',
+												type: 'function',
+												extra_field: 'strip-me',
+												function: {
+													name: 'append_timeline_node',
+													arguments: '{"title":"OK"}',
+												},
+											},
+										],
+									},
+								},
+							],
+						}),
+						{ status: 200 },
+					)
+				}
+				// Step 2 fails permanently (500 x2 after retry)
+				return new Response('Internal Server Error', { status: 500 })
+			}) as typeof fetch,
+		})
+		const executedNames: string[] = []
+		let capturedUsageRequests = 0
+		await assert.rejects(
+			() =>
+				hardMagpie.generateWithTools({
+					systemPrompt: 'sys',
+					userPrompt: 'u',
+					tools: [{ name: 'append_timeline_node', description: 'add', parameters: {} }],
+					executeTool: async (c) => {
+						executedNames.push(c.name)
+						return { ok: true }
+					},
+					onUsage: (u) => {
+						capturedUsageRequests = u.httpRequests
+					},
+				}),
+			(err: unknown) =>
+				err instanceof Error &&
+				/LLM tool HTTP 500/.test(err.message) &&
+				(err as { executedToolCalls?: number }).executedToolCalls === 1,
+		)
+		assert.deepEqual(executedNames, ['append_timeline_node'])
+		assert.equal(capturedUsageRequests, 1)
+		// Step 2 payload must have stripped provider-specific item_id / reasoning_content / extra_field
+		const step2Assistant = seenPayloads[2]?.messages.find((m) => m.role === 'assistant')
+		assert.ok(step2Assistant)
+		assert.equal('item_id' in step2Assistant, false)
+		assert.equal('reasoning_content' in step2Assistant, false)
+		const tc0 = (step2Assistant.tool_calls as Array<Record<string, unknown>>)?.[0]
+		assert.equal(tc0?.id, 'call-clean-1')
+		assert.equal('extra_field' in (tc0 ?? {}), false)
 
 		const mockStt = new MockSttProvider()
 		assert.equal((await mockStt.probeConnection()).ok, true)

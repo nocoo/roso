@@ -1086,8 +1086,8 @@ describe('MeetingOrchestrator', () => {
 		)
 		assert.equal(shouldConsolidateRoso(defProg), false)
 		assert.equal(shouldConsolidateRoso({ ...defProg, incrementalRunsSinceConsolidation: 5 }), true)
-		assert.equal(shouldConsolidateRoso({ ...defProg, turnsSinceConsolidation: 15 }), true)
-		assert.equal(shouldConsolidateRoso({ ...defProg, charsSinceConsolidation: 3000 }), true)
+		assert.equal(shouldConsolidateRoso({ ...defProg, turnsSinceConsolidation: 25 }), true)
+		assert.equal(shouldConsolidateRoso({ ...defProg, charsSinceConsolidation: 5000 }), true)
 		assert.equal(shouldConsolidateRoso({ ...defProg, annotationsSinceConsolidation: 2 }), true)
 		assert.equal(shouldConsolidateRoso(defProg, { force: true }), true)
 

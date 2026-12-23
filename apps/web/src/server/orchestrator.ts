@@ -88,14 +88,15 @@ import {
 	type LiveTranslateStreamSession,
 	mixPcm16Frames,
 } from './liveTranslate.ts'
-import type {
-	LlmProvider,
-	LlmToolCall,
-	LlmToolDefinition,
-	SttCloseInfo,
-	SttProvider,
-	SttStreamSession,
-	SttTranscriptEvent,
+import {
+	type LlmProvider,
+	type LlmToolCall,
+	type LlmToolDefinition,
+	LlmToolLoopError,
+	type SttCloseInfo,
+	type SttProvider,
+	type SttStreamSession,
+	type SttTranscriptEvent,
 } from './providers.ts'
 import {
 	composeTimeline,
@@ -930,6 +931,13 @@ export function normalizeRosoProgress(raw?: Partial<RosoProgressState>): RosoPro
 			raw.annotationsSinceConsolidation >= 0
 				? raw.annotationsSinceConsolidation
 				: 0,
+		...(Array.isArray(raw?.dirtyTurnIds) && raw.dirtyTurnIds.length > 0
+			? {
+					dirtyTurnIds: raw.dirtyTurnIds.filter(
+						(id): id is string => typeof id === 'string' && id.length > 0,
+					),
+				}
+			: {}),
 		...(typeof raw?.lastRunAt === 'string' && raw.lastRunAt ? { lastRunAt: raw.lastRunAt } : {}),
 		...(typeof raw?.lastConsolidatedAt === 'string' && raw.lastConsolidatedAt
 			? { lastConsolidatedAt: raw.lastConsolidatedAt }
@@ -944,8 +952,8 @@ export function shouldConsolidateRoso(
 	if (options?.force) return true
 	return (
 		progress.incrementalRunsSinceConsolidation >= 5 ||
-		progress.turnsSinceConsolidation >= 15 ||
-		progress.charsSinceConsolidation >= 3000 ||
+		progress.turnsSinceConsolidation >= 25 ||
+		progress.charsSinceConsolidation >= 5000 ||
 		progress.annotationsSinceConsolidation >= 2
 	)
 }
@@ -1031,6 +1039,17 @@ export function selectDeltaTurnsForPrompt(
 
 	const lines: string[] = []
 	let unrefinedCount = 0
+
+	if (progress.dirtyTurnIds && progress.dirtyTurnIds.length > 0) {
+		const dirtySet = new Set(progress.dirtyTurnIds)
+		const dirtyTurns = turns.filter((t) => dirtySet.has(t.id) && !deltaIds.has(t.id)).slice(0, 12)
+		if (dirtyTurns.length > 0) {
+			lines.push('--- revised earlier turns ---')
+			for (const t of dirtyTurns) {
+				lines.push(formatTurnLineForPrompt(t, 'revised | '))
+			}
+		}
+	}
 
 	if (olderUnrefined.length > 0) {
 		lines.push('--- earlier unrefined turns ---')
@@ -6926,6 +6945,7 @@ export class MeetingOrchestrator {
 				model: llm.modelName ?? llm.id,
 				status: 'error',
 				requestCount: llmUsage?.httpRequests ?? 1,
+				toolCalls: err instanceof LlmToolLoopError ? err.executedToolCalls : 0,
 				inputTokens: llmUsage?.inputTokens ?? 0,
 				outputTokens: llmUsage?.outputTokens ?? 0,
 				cachedTokens: llmUsage?.cachedTokens ?? 0,
@@ -6934,13 +6954,13 @@ export class MeetingOrchestrator {
 				latencyMs,
 			})
 			if (activeAnnotation && !annotationResolved && !this.discarded.has(meetingId)) {
-				const applied: UserAnnotation = {
+				const failed: UserAnnotation = {
 					...activeAnnotation,
-					status: 'applied',
+					status: 'failed',
 					result: err instanceof Error ? `修订失败：${err.message}` : '修订未完成',
 				}
-				this.vault.upsertAnnotation(applied)
-				this.emit({ type: 'annotation_updated', meetingId, annotation: applied })
+				this.vault.upsertAnnotation(failed)
+				this.emit({ type: 'annotation_updated', meetingId, annotation: failed })
 			}
 		}
 	}
