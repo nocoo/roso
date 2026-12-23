@@ -591,7 +591,8 @@ export class CloudSyncEngine {
 	}
 
 	private async uploadBundle(meetingId: string, bundle: SyncedMeetingBundle): Promise<string> {
-		const jsonStr = JSON.stringify(bundle)
+		const validated = normalizeIncomingBundleToV3(bundle)
+		const jsonStr = JSON.stringify(validated)
 		const sha256 = sha256HexBuf(jsonStr)
 		const headRes = await this.fetchAuthed(
 			`/v1/bundles/${encodeURIComponent(meetingId)}/${sha256}`,

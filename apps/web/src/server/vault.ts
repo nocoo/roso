@@ -7124,9 +7124,7 @@ export class WorkspaceVault {
 			const beforeFencedDiags =
 				fencedIds && fencedIds.size > 0
 					? new Map(
-							composeTimelineWithDiagnostics(beforeTimeline.blocks, beforeTimeline.clips, {
-								resolveSpeaker: input.resolveSpeaker,
-							})
+							composeTimelineWithDiagnostics(beforeTimeline.blocks, beforeTimeline.clips)
 								.filter((d) => fencedIds.has(d.turn.id))
 								.map((d) => [d.turn.id, d]),
 						)
@@ -7322,22 +7320,40 @@ export class WorkspaceVault {
 						clipMap.set(selfId, clip)
 						batchUpsertIds.add(selfId)
 					}
+					let persistedClip: TimelineClip = clip
+					if (input.resolveSpeaker && (clip.kind === 'cut.ai' || clip.kind === 'cut.user')) {
+						const materializedStarts = clip.value.starts.map((st) => {
+							const resolved = input.resolveSpeaker?.({
+								track: clip.track,
+								voice: st.voice,
+								personId: st.personId,
+								speakerOverride: st.speakerOverride,
+							})
+							const defaultRendered = st.voice?.trim() || (clip.track === 'mic' ? '我' : '远端')
+							if (resolved && resolved !== defaultRendered && resolved !== st.speakerOverride) {
+								return { ...st, speakerOverride: resolved }
+							}
+							return st
+						})
+						persistedClip = {
+							...clip,
+							value: { ...clip.value, starts: materializedStarts },
+						}
+					}
 					upsertStmt.run(
 						meetingId,
-						clip.track,
-						clip.kind,
-						clip.key,
-						clip.basis,
-						JSON.stringify(clip.value),
+						persistedClip.track,
+						persistedClip.kind,
+						persistedClip.key,
+						persistedClip.basis,
+						JSON.stringify(persistedClip.value),
 					)
 				}
 			}
 
 			const { blocks, clips } = this.loadMeetingTimeline(meetingId)
 
-			const rawDiags = composeTimelineWithDiagnostics(blocks, clips, {
-				resolveSpeaker: input.resolveSpeaker,
-			})
+			const rawDiags = composeTimelineWithDiagnostics(blocks, clips)
 			const rawProjected = rawDiags.map((d) => d.turn)
 			// Enforce post-transaction citation fence for automated AI edits (covers display, take, lexical bounds & exact samples)
 			if (beforeFencedDiags && beforeFencedDiags.size > 0) {
@@ -7386,7 +7402,6 @@ export class WorkspaceVault {
 				}
 			}
 			const projected = composeTimeline(blocks, clips, {
-				resolveSpeaker: input.resolveSpeaker,
 				enrichments,
 			})
 

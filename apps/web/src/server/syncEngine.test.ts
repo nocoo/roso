@@ -1623,6 +1623,46 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			activeIdsA.delete(liveMtg.id)
 			await engineA.syncNow()
 			assert.equal(vaultA.getMeetingSummary(deferMtg.id)?.title, 'Remote Updated During Recording')
+
+			// 6. Sync upload validates Sync v3 projection integrity BEFORE uploading corrupted bundles
+			const driftMtg = vaultA.createMeeting({ title: 'Projection Guard', status: 'completed' })
+			vaultA.admitLiveBlock(driftMtg.id, {
+				block: {
+					track: 'remote',
+					seq: 1,
+					region: 0,
+					first: 0,
+					pcm: [0, 16_000],
+					pieces: ['Line one.'],
+					est: [[0, 16_000]],
+				},
+				autoPlan: {
+					base: [0, 1],
+					starts: [{ id: 't-d1', at: 0, voice: '远端-1', confidence: 0.9, flags: [] }],
+				},
+				projectedTurns: [
+					{
+						id: 't-d1',
+						at: '00:00',
+						track: 'remote',
+						speaker: '远端-1',
+						text: 'Line one.',
+						startMs: 0,
+						endMs: 1000,
+						final: true,
+					},
+				],
+			})
+			// Simulate corrupted local materialized speaker diverging from stored cut.auto
+			;(
+				vaultA as unknown as { db: { prepare: (s: string) => { run: (...a: unknown[]) => void } } }
+			).db
+				.prepare('UPDATE transcript_turns SET speaker = ? WHERE meeting_id = ? AND id = ?')
+				.run('远端-1 (Drifted)', driftMtg.id, 't-d1')
+			const statusBefore = await engineA.syncNow()
+			assert.equal(statusBefore.phase, 'error')
+			assert.match(statusBefore.lastError ?? '', /projection diverges from stored turns/)
+			assert.equal(vaultB.getMeeting(driftMtg.id), null)
 		} finally {
 			engineA.close()
 			engineB.close()

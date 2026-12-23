@@ -19,7 +19,7 @@ import {
 	OpenPlatformPayloadTooLargeError,
 	OpenPlatformValidationError,
 } from '../shared/contextSections.ts'
-import { extractSearchExcerpt, WorkspaceVault } from './vault.ts'
+import { extractSearchExcerpt, normalizeIncomingBundleToV3, WorkspaceVault } from './vault.ts'
 import { getUserVersion, initializeVaultDatabase, VAULT_SCHEMA_VERSION } from './vaultSchema.ts'
 
 const tempDirs: string[] = []
@@ -2857,6 +2857,115 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 				)
 			} finally {
 				upgraded.close()
+			}
+		} finally {
+			rmSync(root, { recursive: true, force: true })
+		}
+	})
+
+	it('persists resolved speaker overrides on cut.ai edits without drifting untouched cut.auto rows or breaking Sync v3 validation', () => {
+		const root = mkdtempSync(join(tmpdir(), 'roso-vault-sync-v3-proj-'))
+		try {
+			const vault = new WorkspaceVault(root)
+			try {
+				const mtg = vault.createMeeting({ title: 'Projection Consistency Test' })
+				vault.admitLiveBlock(mtg.id, {
+					block: {
+						track: 'remote',
+						seq: 1,
+						region: 0,
+						first: 0,
+						pcm: [0, 16_000],
+						pieces: ['Hello ', 'world.'],
+						est: [
+							[0, 8_000],
+							[8_000, 16_000],
+						],
+					},
+					autoPlan: {
+						base: [0, 2],
+						starts: [{ id: 't-001', at: 0, voice: '远端-1', confidence: 0.9, flags: [] }],
+					},
+					projectedTurns: [
+						{
+							id: 't-001',
+							at: '00:00',
+							track: 'remote',
+							speaker: '远端-1',
+							text: 'Hello world.',
+							startMs: 0,
+							endMs: 1000,
+							final: true,
+						},
+					],
+				})
+				vault.admitLiveBlock(mtg.id, {
+					block: {
+						track: 'remote',
+						seq: 2,
+						region: 0,
+						first: 2,
+						pcm: [16_000, 32_000],
+						pieces: ['Second ', 'turn.'],
+						est: [
+							[16_000, 24_000],
+							[24_000, 32_000],
+						],
+					},
+					autoPlan: {
+						base: [2, 4],
+						starts: [{ id: 't-002', at: 2, voice: '远端-3', confidence: 0.9, flags: [] }],
+					},
+					projectedTurns: [
+						{
+							id: 't-002',
+							at: '00:01',
+							track: 'remote',
+							speaker: '远端-3',
+							text: 'Second turn.',
+							startMs: 1000,
+							endMs: 2000,
+							final: true,
+						},
+					],
+				})
+
+				const rev = vault.getMeetingRevisions(mtg.id)?.transcriptRevision ?? 0
+				const edited = vault.applyTimelineClipEdits(mtg.id, {
+					source: 'ai',
+					expectedRevision: rev,
+					upserts: [
+						{
+							track: 'remote',
+							kind: 'cut.ai',
+							key: 'ai-0-2',
+							basis: 'repair',
+							value: {
+								base: [0, 2],
+								starts: [{ id: 't-001', at: 0, voice: '远端-1', confidence: 0.95, flags: [] }],
+							},
+						},
+					],
+					resolveSpeaker: ({ voice, speakerOverride }) => {
+						if (speakerOverride?.trim()) return speakerOverride.trim()
+						if (voice === '远端-1') return '远端-1 (Ramesh R)'
+						if (voice === '远端-3') return '远端-3 (Frank Zhang)'
+						return voice ?? '远端'
+					},
+				})
+				assert.ok(edited)
+				assert.equal(edited.turns[0]?.speaker, '远端-1 (Ramesh R)')
+				// Untouched cut.auto row must NOT silently diverge from its stored lane clip
+				assert.equal(edited.turns[1]?.speaker, '远端-3')
+
+				// Exported Sync v3 bundle MUST pass normalizeIncomingBundleToV3 with zero projection drift
+				const bundle = vault.exportMeetingBundle(mtg.id)
+				assert.ok(bundle)
+				const normalized = normalizeIncomingBundleToV3(bundle)
+				assert.equal(normalized.turns[0]?.speaker, '远端-1 (Ramesh R)')
+				assert.equal(normalized.turns[1]?.speaker, '远端-3')
+			} finally {
+				vault.close()
 			}
 		} finally {
 			rmSync(root, { recursive: true, force: true })
