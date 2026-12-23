@@ -37,10 +37,13 @@
 bun install --frozen-lockfile --ignore-scripts
 bun run hooks:install
 
-# 2. 分别启动本地 Daemon、开发网页与 macOS 音频桥（独立终端）
-bun run daemon
-bun run dev
-bun run macos:dev
+# 2. 一键启动（日常低内存：单 Node 托管 Web + Daemon/MCP + macOS 音频桥）
+bun run start
+
+#    或开发热重载一键启动（Vite HMR + node --watch + macOS 音频桥）
+bun run dev:all
+
+#    也可按需分终端单启：bun run daemon / bun run dev / bun run macos:dev
 
 # 3. 使用 CLI 查询运行状态与会议列表
 bun run roso -- live

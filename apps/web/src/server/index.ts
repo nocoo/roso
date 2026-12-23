@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { createReadStream, existsSync, lstatSync, readFileSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import type { Duplex } from 'node:stream'
 import { basename, extname, join, normalize, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { WebSocket, WebSocketServer } from 'ws'
@@ -383,6 +384,7 @@ const MIME_TYPES: Record<string, string> = {
 
 export interface DaemonOptions {
 	port?: number
+	webPort?: number
 	host?: string
 	workspaceDir?: string
 	appDbPath?: string
@@ -415,6 +417,7 @@ export interface DaemonOptions {
 
 export interface DaemonInstance {
 	server: Server
+	webServer: Server | null
 	readonly vault: WorkspaceVault
 	readonly settings: AppSettingsStore
 	readonly orchestrator: MeetingOrchestrator
@@ -1104,7 +1107,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		return mcpServer
 	}
 
-	const server = createServer(async (req, res) => {
+	const requestListener = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
 		const method = req.method ?? 'GET'
 		const url = new URL(req.url ?? '/', 'http://127.0.0.1')
 		const path = url.pathname
@@ -2759,7 +2762,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 							: 500
 			sendJson(res, status, { error: message })
 		}
-	})
+	}
 
 	const wss = new WebSocketServer({ noServer: true })
 	const wsKeepaliveTimer = setInterval(() => {
@@ -2778,7 +2781,13 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 	}, 25_000)
 	wsKeepaliveTimer.unref?.()
 
-	server.on('upgrade', (req, socket, head) => {
+	const server = createServer(requestListener)
+	const webServer =
+		options.webPort && options.webPort !== (options.port ?? 37068)
+			? createServer(requestListener)
+			: null
+
+	const handleUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer): void => {
 		if (!isAllowedOrigin(req.headers.origin)) {
 			socket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
 			socket.destroy()
@@ -2822,10 +2831,14 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			ws.on('error', () => {})
 			ws.on('close', () => wsClients.delete(ws))
 		})
-	})
+	}
+
+	server.on('upgrade', handleUpgrade)
+	webServer?.on('upgrade', handleUpgrade)
 
 	return {
 		server,
+		webServer,
 		get vault() {
 			return vault
 		},
@@ -2857,11 +2870,15 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			await orchestrator.closeAll()
 			await new Promise<void>((resolveClose) => {
 				wss.close(() => {
-					if (server.listening) {
-						server.close(() => resolveClose())
-					} else {
-						resolveClose()
-					}
+					const closeHttp = (s: Server | null) =>
+						new Promise<void>((done) => {
+							if (s?.listening) {
+								s.close(() => done())
+							} else {
+								done()
+							}
+						})
+					void Promise.all([closeHttp(webServer), closeHttp(server)]).then(() => resolveClose())
 				})
 			})
 			vault.close()
@@ -2875,12 +2892,21 @@ const isEntrypoint =
 
 if (isEntrypoint) {
 	const port = Number(process.env.ROSO_DAEMON_PORT ?? 37068)
+	const serveWeb = process.env.ROSO_SERVE_WEB === '1'
+	const webPort = serveWeb ? Number(process.env.ROSO_WEB_PORT ?? 7068) : undefined
 	const host = '127.0.0.1'
 	const staticDir = resolve(process.cwd(), 'dist')
-	const daemon = createDaemon({ port, host, useGlobalAppDb: true, staticDir })
+	const daemon = createDaemon({ port, webPort, host, useGlobalAppDb: true, staticDir })
 	daemon.server.listen(port, host, () => {
+		if (!daemon.webServer) {
+			console.log(
+				`roso daemon listening on http://${host}:${port} (mcp: http://${host}:${port}/mcp, vault: ${daemon.vault.rootDir})`,
+			)
+		}
+	})
+	daemon.webServer?.listen(webPort, host, () => {
 		console.log(
-			`roso daemon listening on http://${host}:${port} (mcp: http://${host}:${port}/mcp, vault: ${daemon.vault.rootDir})`,
+			`roso listening -> UI: https://roso.dev.hexly.ai (:${webPort}) | Daemon/MCP: http://${host}:${port} (vault: ${daemon.vault.rootDir})`,
 		)
 	})
 	let shuttingDown = false

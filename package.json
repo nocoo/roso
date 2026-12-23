@@ -11,6 +11,8 @@
 		"node": ">=26"
 	},
 	"scripts": {
+		"start": "bun run scripts/launch.ts --mode=start",
+		"dev:all": "bun run scripts/launch.ts --mode=dev",
 		"dev": "bun --filter @roso/web dev",
 		"daemon": "bun --filter @roso/web daemon",
 		"roso": "bun --filter @roso/web roso",

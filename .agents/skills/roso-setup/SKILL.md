@@ -9,7 +9,7 @@ Rosō stays lightweight as a pure TypeScript (`apps/web`, `apps/sync`) + Go/Swif
 
 ## Prerequisites
 
-- **Core**: Node.js `>= 26` (built-in `node:sqlite`), `pnpm`, Go `1.27+`
+- **Core**: Node.js `>= 26` (built-in `node:sqlite`), `bun >= 1.5`, Go `1.27+`
 - **macOS Audio Helper (`apps/macos`)**: macOS 15+, Swift 6, Rust toolchain (only when rebuilding `apps/macos/aec` WebRTC AEC3)
 - **External local gateways** (started outside Rosō):
   - **Magpie** (`http://127.0.0.1:3425/v1`): LLM orchestration (`group/workflow`) & translation (`group/coding`)
@@ -20,27 +20,38 @@ Rosō stays lightweight as a pure TypeScript (`apps/web`, `apps/sync`) + Go/Swif
 Run from `/Users/nocoo/workspace/personal/roso`:
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm run hooks:install              # Point core.hooksPath to .githooks/
-pnpm run macos:build:capture        # Build Rust AEC3 + Swift ScreenCaptureKit binary (once, or after aec/swift edits)
+bun install --frozen-lockfile --ignore-scripts
+bun run hooks:install              # Point core.hooksPath to .githooks/
+bun run macos:build:capture        # Build Rust AEC3 + Swift ScreenCaptureKit binary (once, or after aec/swift edits)
 ```
 
 ## Service Topology & Startup
 
-Start the three Rosō processes in separate terminals (plus Kiwy from `~/workspace/personal/kiwy` when using local audio intelligence):
+Prefer the unified single-command launchers (both automatically reuse an already-running macOS Helper on `:47068` and probe external Magpie/Kiwy gateways):
+
+```sh
+bun run start        # Daily low-memory: single Node serves :7068 (apps/web/dist) + :37068 (Daemon/MCP) + Helper (:47068)
+bun run dev:all      # Development hot-reload: Vite HMR (:7068) + node --watch (:37068) + Helper (:47068)
+```
+
+Optional flags: `--no-helper` (skip macOS audio helper), `--rebuild` (force rebuild `apps/web/dist` and cached helper binary in `start` mode).
+
+Or start individual processes in separate terminals (plus Kiwy from `~/workspace/personal/kiwy` when using local audio intelligence):
 
 | Service | Command | Local Endpoint | Purpose |
 | --- | --- | --- | --- |
-| Daemon | `pnpm run daemon` | `http://127.0.0.1:37068` | Resident SQLite daemon (`~/.roso/app.sqlite` + vault), STT/LLM/Kiwy orchestration |
-| Web UI | `pnpm run dev` | `https://roso.dev.hexly.ai` (`:7068`) | React + `@nocoo/basalt` UI (proxied via Caddy) |
-| macOS Helper | `pnpm run macos:dev` | `http://127.0.0.1:47068` | Dual-track `mic` + `remote` 16 kHz PCM capture via `ScreenCaptureKit` / `CoreAudio` |
-| Kiwy (external) | `cd ~/workspace/personal/kiwy && bun run dev` | `http://127.0.0.1:37070/v1` | Unified local STT, diarization, and Audio-Jev inference |
+| Unified (daily) | `bun run start` | `https://roso.dev.hexly.ai` (`:7068`), `:37068`, `:47068` | Single-command daily startup (static Web UI + Daemon/MCP + Helper) |
+| Unified (dev) | `bun run dev:all` | `https://roso.dev.hexly.ai` (`:7068`), `:37068`, `:47068` | Single-command hot-reload development startup |
+| Daemon | `bun run daemon` | `http://127.0.0.1:37068` | Resident SQLite daemon (`~/.roso/app.sqlite` + vault), STT/LLM/Kiwy orchestration |
+| Web UI | `bun run dev` | `https://roso.dev.hexly.ai` (`:7068`) | React + `@nocoo/basalt` UI (proxied via Caddy) |
+| macOS Helper | `bun run macos:dev` | `http://127.0.0.1:47068` | Dual-track `mic` + `remote` 16 kHz PCM capture via `ScreenCaptureKit` / `CoreAudio` |
+| Kiwy (external) | `cd ~/workspace/personal/kiwy && bun run start` | `http://127.0.0.1:37070/v1` | Unified local STT, diarization, and Audio-Jev inference |
 
 CLI inspection:
 
 ```sh
-pnpm run roso -- live               # Daemon health, helper reachability, Kiwy audio-intel status
-pnpm run roso -- meetings list      # Query vault meetings
+bun run roso -- live               # Daemon health, helper reachability, Kiwy audio-intel status
+bun run roso -- meetings list      # Query vault meetings
 ```
 
 ## Configuration & Credential Resolution
