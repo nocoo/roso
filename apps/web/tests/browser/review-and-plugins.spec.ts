@@ -231,4 +231,44 @@ test.describe('Post-meeting Review, audio replay, notes refinement, and single-m
 		await page.getByTestId('vault-ai-send-btn').click()
 		await expect(page.getByTestId('vault-ai-answer')).toBeVisible({ timeout: 10_000 })
 	})
+
+	test('renders Review Overview subway timeline with speaker lane focus, inline detail expansion, and transcript jump', async ({
+		page,
+		isolatedServer,
+	}) => {
+		await seedCompletedMeeting(isolatedServer.origin, {
+			finalTitle: '概览地铁线脉络验收会',
+		})
+
+		await waitForBoot(page)
+		await page.getByRole('button', { name: '打开复盘' }).click()
+		await expect(page.getByRole('radio', { name: '概览' })).toBeVisible()
+
+		// Switch to Overview tab and verify multi-speaker subway rails & timeline rows render
+		await page.getByRole('radio', { name: '概览' }).click()
+		await expect(page.getByTestId('review-overview-pulse')).toBeVisible()
+		await expect(page.getByTestId('pulse-lane-header').first()).toBeVisible()
+		const initialRowCount = await page.getByTestId('pulse-timeline-row').count()
+		expect(initialRowCount).toBeGreaterThan(0)
+
+		// Click first speaker lane header to focus and toggle isolate ("仅看 TA")
+		await page.getByTestId('pulse-lane-header').first().click()
+		await expect(page.getByTestId('pulse-focused-pill')).toBeVisible()
+		await page.getByTestId('pulse-isolate-btn').click()
+		expect(await page.getByTestId('pulse-timeline-row').count()).toBeGreaterThan(0)
+		await page.getByRole('button', { name: '取消聚焦说话人' }).click()
+		await expect(page.getByTestId('pulse-focused-pill')).toHaveCount(0)
+
+		// Expand first row inline detail drawer and jump directly into Transcript tab
+		await page
+			.getByTestId('pulse-timeline-row')
+			.first()
+			.getByTestId('pulse-opinion-pill')
+			.first()
+			.click()
+		const detail = page.getByTestId('pulse-row-detail').first()
+		await expect(detail).toBeVisible()
+		await detail.getByRole('button', { name: '逐字稿' }).first().click()
+		await expect(page.locator('article.roso-turn').first()).toBeVisible()
+	})
 })
