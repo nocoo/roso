@@ -590,12 +590,16 @@ function isRowEligibleForAutoRepair(
 	)
 }
 
+const MIN_REPAIR_DIAR_SAMPLES = TIMELINE_SAMPLE_RATE // 1.0s
+
 function rowNeedsDiar(row: ComposedTurnDiagnostic): boolean {
-	return (
-		row.flags.includes('uncovered') ||
-		row.flags.includes('low_margin') ||
-		(row.track === 'remote' && row.voice === null)
-	)
+	if (row.flags.includes('uncovered')) return true
+	// Stateless batch diarization on short (<1.0s) or simultaneous-overlap slivers already covered
+	// by live acoustic.diar has no cross-meeting voice registry and mints disconnected orphan voices.
+	const durSamples = Math.max(0, row.samples[1] - row.samples[0])
+	if (durSamples < MIN_REPAIR_DIAR_SAMPLES) return false
+	if (row.turn.overlap === true || row.flags.includes('overlap')) return false
+	return row.flags.includes('low_margin') || (row.track === 'remote' && row.voice === null)
 }
 
 function rowNeedsAlign(row: ComposedTurnDiagnostic): boolean {
@@ -696,7 +700,13 @@ export function selectRepairWindows(input: {
 			Math.max(groupHiSample, lastBlkPcm[1]),
 		]
 		const clipSamples = clampClip(pcmBracket[0], pcmBracket[1])
-		if (clipSamples[1] > clipSamples[0] && clipSamples[1] - clipSamples[0] <= maxWindowSamples) {
+		const needsDiar = groupRows.some(rowNeedsDiar)
+		const needsAlign = groupRows.some(rowNeedsAlign)
+		if (
+			(needsDiar || needsAlign) &&
+			clipSamples[1] > clipSamples[0] &&
+			clipSamples[1] - clipSamples[0] <= maxWindowSamples
+		) {
 			rawCandidates.push({
 				track: row.track,
 				region: reg,
@@ -707,8 +717,8 @@ export function selectRepairWindows(input: {
 				rows: groupRows,
 				minConfidence: Math.min(...groupRows.map((r) => r.confidence)),
 				firstBlockSeq: groupRows[0]!.blockSeq,
-				needsDiar: groupRows.some(rowNeedsDiar),
-				needsAlign: groupRows.some(rowNeedsAlign),
+				needsDiar,
+				needsAlign,
 			})
 		}
 		i = j

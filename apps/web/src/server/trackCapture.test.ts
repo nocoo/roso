@@ -806,4 +806,68 @@ describe('TrackCaptureController', () => {
 		assert.equal(drained.length, 1)
 		assert.equal(drained[0]!.diar?.assignments.length, 1)
 	})
+
+	it('closes unpunctuated Chinese speech at acoustic pauses/ATD and avoids blind mid-word cuts at cap', () => {
+		let seq = 0
+		const cap = new TrackCaptureController({
+			track: 'remote',
+			diarizationEnabled: false,
+			readyAgeSamples: 0,
+			nextBlockSeq: () => ++seq,
+		})
+
+		// 1. Unpunctuated Chinese >= 40 chars (>= 18 semantic units) followed by a 500ms acoustic pause closes cleanly
+		// without waiting until the 120-piece hard cap or 1.8s long-pause cap.
+		cap.pushPcm(makeTonePcm(10_500))
+		const part1 =
+			'我觉得我们这个方案现在整体上方向是对的但是具体落地的时候还需要把每个模块的边界都梳理得非常清楚才行'
+		assert.equal(cap.pushStableText(part1).length, 0)
+		const pauseEmitted = cap.pushPcm(makeSilentPcm(520))
+		assert.equal(
+			pauseEmitted.length,
+			1,
+			'unpunctuated Chinese >= 18 units should close on a >=450ms pause',
+		)
+		assert.equal(pauseEmitted[0]!.block.pieces.join(''), part1)
+
+		// 2. Unpunctuated Chinese reaching >= 40 chars with an ATD turn_end signal closes immediately
+		cap.pushPcm(makeTonePcm(8_000))
+		const part2 =
+			'另外就是我们在做自动化验证的时候一定要把真实会议里的双轨音频和说话人切分都覆盖进去不要只看单测对吧'
+		cap.pushAtdTurnEnd(cap.totalSamples)
+		const atdEmitted = cap.pushStableText(part2)
+		assert.equal(
+			atdEmitted.length,
+			1,
+			'unpunctuated Chinese >= 18 units should close when ATD signals turn_end',
+		)
+		assert.equal(atdEmitted[0]!.block.pieces.join(''), part2)
+
+		// 3. Continuous unpunctuated Chinese hitting maxBlockPieces chooses an internal acoustic pause / discourse boundary
+		// instead of slicing blindly mid-word at piece 120.
+		let seq2 = 0
+		const cap2 = new TrackCaptureController({
+			track: 'remote',
+			diarizationEnabled: false,
+			readyAgeSamples: 0,
+			maxBlockPieces: 40,
+			nextBlockSeq: () => ++seq2,
+		})
+		// First chunk: 24 chars ending cleanly at "对吧" followed by a 260ms pause, then 22 more chars starting with "然后"
+		cap2.pushPcm(makeTonePcm(3_000))
+		assert.equal(
+			cap2.pushStableText('我们先把今天早上开会讨论的几个重点问题复盘一下对吧').length,
+			0,
+		)
+		cap2.pushPcm(makeSilentPcm(260))
+		cap2.pushPcm(makeTonePcm(3_000))
+		const capEmitted = cap2.pushStableText('然后再决定下周的自动化验证和模型切换要怎么推进')
+		assert.equal(capEmitted.length, 1)
+		const cutText = capEmitted[0]!.block.pieces.join('')
+		assert.equal(
+			cutText,
+			'我们先把今天早上开会讨论的几个重点问题复盘一下对吧',
+			'cap cut should snap to internal acoustic pause + discourse marker instead of slicing at maxBlockPieces',
+		)
+	})
 })

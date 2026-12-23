@@ -323,9 +323,87 @@ export function pieceSemanticUnits(piece: string): number {
 	return 0
 }
 
+const CJK_MODAL_FINAL_RE = /[吧吗呢呀嘛啦哦哈啊]$/
+const CJK_MODAL_FOLLOW_RE = /^[吧吗呢呀嘛啦哦哈啊的了]/
+const CJK_CLAUSE_END_BIGRAMS = new Set([
+	'对吧',
+	'是吧',
+	'好吧',
+	'行吧',
+	'了吧',
+	'对了',
+	'好了',
+	'行了',
+	'完了',
+	'这样',
+	'的话',
+	'而已',
+])
+const CJK_CLAUSE_END_TRIGRAMS = new Set(['对不对', '是不是', '没问题', '差不多', '可以的'])
+const CJK_CLAUSE_START_BIGRAMS = new Set([
+	'然后',
+	'所以',
+	'但是',
+	'不过',
+	'因为',
+	'其实',
+	'另外',
+	'而且',
+	'如果',
+	'那么',
+	'还有',
+	'同时',
+	'就是',
+])
+const CJK_CLAUSE_START_TRIGRAMS = new Set(['就是说', '换句话', '那我们'])
+
+export function isPureCjkPiece(piece: string): boolean {
+	const trimmed = piece.trim()
+	return trimmed.length > 0 && CJK_CHAR_RE.test(trimmed) && !/[A-Za-z0-9]/.test(trimmed)
+}
+
+/**
+ * Score a candidate cut between `pieces[cutIdx - 1]` and `pieces[cutIdx]` for unpunctuated Chinese speech.
+ * Returns 2 for clear sentence-final particle / discourse-starter boundaries, 1 for whitespace/script boundaries, 0 otherwise.
+ */
+export function scoreCjkSoftBoundary(pieces: readonly string[], cutIdx: number): 0 | 1 | 2 {
+	if (cutIdx <= 0 || cutIdx > pieces.length) return 0
+	const prev1 = (pieces[cutIdx - 1] ?? '').trim()
+	const prev2 = cutIdx >= 2 ? (pieces[cutIdx - 2] ?? '').trim() : ''
+	const prev3 = cutIdx >= 3 ? (pieces[cutIdx - 3] ?? '').trim() : ''
+	const next1 = cutIdx < pieces.length ? (pieces[cutIdx] ?? '').trim() : ''
+	const next2 = cutIdx + 1 < pieces.length ? (pieces[cutIdx + 1] ?? '').trim() : ''
+	const next3 = cutIdx + 2 < pieces.length ? (pieces[cutIdx + 2] ?? '').trim() : ''
+
+	if (prev1 && CJK_MODAL_FINAL_RE.test(prev1) && (!next1 || !CJK_MODAL_FOLLOW_RE.test(next1))) {
+		return 2
+	}
+	if (prev2 && prev1 && CJK_CLAUSE_END_BIGRAMS.has(`${prev2}${prev1}`)) {
+		return 2
+	}
+	if (prev3 && prev2 && prev1 && CJK_CLAUSE_END_TRIGRAMS.has(`${prev3}${prev2}${prev1}`)) {
+		return 2
+	}
+	if (next1 && next2 && CJK_CLAUSE_START_BIGRAMS.has(`${next1}${next2}`)) {
+		return 2
+	}
+	if (next1 && next2 && next3 && CJK_CLAUSE_START_TRIGRAMS.has(`${next1}${next2}${next3}`)) {
+		return 2
+	}
+	if (/\s$/.test(pieces[cutIdx - 1] ?? '')) {
+		return 1
+	}
+	if (prev1 && next1 && isPureCjkPiece(prev1) !== isPureCjkPiece(next1)) {
+		return 1
+	}
+	return 0
+}
+
 export const SEMANTIC_SENTENCE_UNITS = 18
 export const SEMANTIC_SENTENCE_DURATION_SAMPLES = 10 * TIMELINE_SAMPLE_RATE // 10s
 export const SEMANTIC_SENTENCE_PAUSE_SAMPLES = Math.round(0.7 * TIMELINE_SAMPLE_RATE) // 700ms
+export const UNPUNCT_PAUSE_CLOSE_SAMPLES = Math.round(0.45 * TIMELINE_SAMPLE_RATE) // 450ms
+export const SHORT_PAUSE_SNAP_SAMPLES = Math.round(0.16 * TIMELINE_SAMPLE_RATE) // 160ms
 export const LONG_PAUSE_CLOSE_SAMPLES = Math.round(1.8 * TIMELINE_SAMPLE_RATE) // 1.8s
 export const SOFT_LENGTH_CAP_UNITS = 55
 export const SOFT_LENGTH_CAP_SAMPLES = 24 * TIMELINE_SAMPLE_RATE // 24s
@@ -993,6 +1071,21 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 	const voiceByPiece: Array<string | null> = new Array<string | null>(n).fill(null)
 	const overlapByPiece: boolean[] = new Array<boolean>(n).fill(false)
 
+	const hasAtdTurnEndNear = (sample: number): boolean => {
+		if (atdEnds.length === 0) return false
+		// Binary search for any ATD turn_end within ±1.2s of sample
+		let lo = 0
+		let hi = atdEnds.length - 1
+		while (lo <= hi) {
+			const mid = (lo + hi) >> 1
+			const val = atdEnds[mid]!
+			if (Math.abs(val - sample) <= ATD_NEAR_WINDOW_SAMPLES) return true
+			if (val < sample) lo = mid + 1
+			else hi = mid - 1
+		}
+		return false
+	}
+
 	if (!isSingleSource && input.diar && fullSweep) {
 		const cleanSpans = fullSweep.cleanVoiceSpans
 		// Also build fast lookup for simultaneous overlap spans
@@ -1268,11 +1361,25 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 				for (let k = loK; k <= hiK; k++) {
 					if (regions[k] !== regions[edge]) continue
 					if (Math.abs(est[k]![0] - rawSample) > TRANSITION_SNAP_MAX_SAMPLES) continue
-					let score = -0.5 * Math.abs(k - edge)
+					let score = -0.45 * Math.abs(k - edge)
 					const prevPiece = pieces[k - 1] ?? ''
+					const gap = Math.max(0, est[k]![0] - est[k - 1]![1])
 					if (textEndsWithSentencePunct(prevPiece)) score += 3.0
 					else if (pieceHasClauseOrSentencePunct(prevPiece)) score += 1.5
-					if (est[k]![0] - est[k - 1]![1] >= PAUSE_SUPPORT_SAMPLES) score += 2.0
+					if (gap >= PAUSE_SUPPORT_SAMPLES) score += 2.2
+					else if (gap >= SHORT_PAUSE_SNAP_SAMPLES) score += 1.3
+					if (hasAtdTurnEndNear(est[k - 1]![1])) score += 2.2
+					const cjkScore = scoreCjkSoftBoundary(pieces, k)
+					if (cjkScore >= 2) score += 1.4
+					else if (cjkScore === 1) score += 0.5
+					else if (
+						gap === 0 &&
+						!pieceHasClauseOrSentencePunct(prevPiece) &&
+						isPureCjkPiece(prevPiece) &&
+						isPureCjkPiece(pieces[k] ?? '')
+					) {
+						score -= 0.4
+					}
 					if (score > bestScore) {
 						bestScore = score
 						bestK = k
@@ -1294,25 +1401,11 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 		}
 	}
 
-	const hasAtdTurnEndNear = (sample: number): boolean => {
-		if (atdEnds.length === 0) return false
-		// Binary search for any ATD turn_end within ±1.2s of sample
-		let lo = 0
-		let hi = atdEnds.length - 1
-		while (lo <= hi) {
-			const mid = (lo + hi) >> 1
-			const val = atdEnds[mid]!
-			if (Math.abs(val - sample) <= ATD_NEAR_WINDOW_SAMPLES) return true
-			if (val < sample) lo = mid + 1
-			else hi = mid - 1
-		}
-		return false
-	}
-
 	// Stage 4: Unified multi-signal cut decision across continuous pieces
 	const cutBoundaries: number[] = [0]
 	let curStart = 0
 	let curUnits = pieceSemanticUnits(pieces[0] ?? '')
+	let curHasSentencePunct = textEndsWithSentencePunct(pieces[0] ?? '')
 
 	for (let i = 1; i < n; i++) {
 		const prevReg = regions[i - 1]!
@@ -1324,6 +1417,8 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 		const turnDurSamples = Math.max(0, est[i - 1]![1] - est[curStart]![0])
 		const hasSent = textEndsWithSentencePunct(prevPiece)
 		const hasClause = !hasSent && pieceHasClauseOrSentencePunct(prevPiece)
+		const cjkScore = !hasSent && !hasClause ? scoreCjkSoftBoundary(pieces, i) : 0
+		const atdNear = hasAtdTurnEndNear(est[i - 1]![1])
 
 		const sentSoon =
 			!hasSent &&
@@ -1334,6 +1429,7 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 					voiceByPiece[i + off] === curVoice &&
 					textEndsWithSentencePunct(pieces[i + off] ?? ''),
 			)
+		const unpunctContext = !curHasSentencePunct && !hasSent && !sentSoon
 
 		let shouldCut = false
 		if (curReg !== prevReg) {
@@ -1345,27 +1441,51 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 			(gapSamples >= SEMANTIC_SENTENCE_PAUSE_SAMPLES ||
 				curUnits >= SEMANTIC_SENTENCE_UNITS ||
 				turnDurSamples >= SEMANTIC_SENTENCE_DURATION_SAMPLES ||
-				hasAtdTurnEndNear(est[i - 1]![1]))
+				atdNear)
+		) {
+			shouldCut = true
+		} else if (
+			unpunctContext &&
+			(curUnits >= SEMANTIC_SENTENCE_UNITS ||
+				turnDurSamples >= SEMANTIC_SENTENCE_DURATION_SAMPLES) &&
+			(gapSamples >= UNPUNCT_PAUSE_CLOSE_SAMPLES ||
+				(atdNear && (gapSamples >= SHORT_PAUSE_SNAP_SAMPLES || cjkScore >= 1 || curUnits >= 24)))
 		) {
 			shouldCut = true
 		} else if (gapSamples >= LONG_PAUSE_CLOSE_SAMPLES && curUnits >= 6 && !sentSoon) {
 			shouldCut = true
 		} else if (
 			(curUnits >= SOFT_LENGTH_CAP_UNITS || turnDurSamples >= SOFT_LENGTH_CAP_SAMPLES) &&
-			(hasSent || hasClause || gapSamples >= Math.round(0.35 * TIMELINE_SAMPLE_RATE)) &&
+			(hasSent ||
+				hasClause ||
+				gapSamples >= SHORT_PAUSE_SNAP_SAMPLES ||
+				(unpunctContext && cjkScore >= 2)) &&
 			!sentSoon
 		) {
 			shouldCut = true
 		} else if (curUnits >= HARD_LENGTH_CAP_UNITS || turnDurSamples >= HARD_LENGTH_CAP_SAMPLES) {
-			shouldCut = true
+			const atHardGraceLimit =
+				curUnits >= HARD_LENGTH_CAP_UNITS + 6 ||
+				turnDurSamples >= HARD_LENGTH_CAP_SAMPLES + 3 * TIMELINE_SAMPLE_RATE
+			if (
+				atHardGraceLimit ||
+				hasSent ||
+				hasClause ||
+				gapSamples >= SHORT_PAUSE_SNAP_SAMPLES ||
+				cjkScore >= 1
+			) {
+				shouldCut = true
+			}
 		}
 
 		if (shouldCut) {
 			cutBoundaries.push(i)
 			curStart = i
 			curUnits = pieceSemanticUnits(pieces[i] ?? '')
+			curHasSentencePunct = textEndsWithSentencePunct(pieces[i] ?? '')
 		} else {
 			curUnits += pieceSemanticUnits(pieces[i] ?? '')
+			if (textEndsWithSentencePunct(pieces[i] ?? '')) curHasSentencePunct = true
 		}
 	}
 	cutBoundaries.push(n)

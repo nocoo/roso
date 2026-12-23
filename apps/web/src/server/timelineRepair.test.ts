@@ -1799,4 +1799,129 @@ describe('timelineRepair (Slice 3 targeted post-meeting repair)', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('skips stateless diarizeClip on already-covered short (<1s) or simultaneous-overlap slivers so orphan voices are never minted', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-repair-sliver-'))
+		try {
+			const wavPath = join(dir, 'remote.wav')
+			const asset = writePcm16MonoWav(wavPath, makeToneSamples(64_000)) // 4.0s
+			const pieces = tokenizeLosslessPieces('理的')
+			const block: MediaBlock = {
+				track: 'remote',
+				seq: 1,
+				region: 0,
+				first: 0,
+				pcm: [0, 6_400], // 400ms sliver
+				pieces,
+				est: [
+					[0, 3_200],
+					[3_200, 6_400],
+				],
+			}
+			const clips: TimelineClip[] = [
+				{ track: 'remote', kind: 'asset', key: 'primary', basis: 'a', value: asset },
+				{
+					track: 'remote',
+					kind: 'acoustic.diar',
+					key: 'live-1',
+					basis: 'd1',
+					value: {
+						covered: [[0, 64_000]],
+						activity: [
+							[0, 6_400, 'o1:e0:s0'],
+							[0, 6_400, 'o1:e0:s1'],
+						],
+						assignments: [
+							['o1:e0:s0', '远端-1'],
+							['o1:e0:s1', '远端-2'],
+						],
+					},
+				},
+				{
+					track: 'remote',
+					kind: 'cut.auto',
+					key: 'b-1',
+					basis: 'c1',
+					value: {
+						base: [0, 2],
+						starts: [
+							{
+								id: 't-sliver',
+								at: 0,
+								voice: null,
+								confidence: 0.45,
+								flags: ['overlap', 'low_margin', 'no_punct'],
+								overlap: true,
+							},
+						],
+					},
+				},
+			]
+
+			// Also test a covered 1.5s simultaneous-overlap row (longer than 1s, still covered + overlap)
+			const ovPieces = tokenizeLosslessPieces('大家同时说话确认一下')
+			const ovBlock: MediaBlock = {
+				track: 'remote',
+				seq: 2,
+				region: 1,
+				first: 2,
+				pcm: [16_000, 40_000], // 1.5s
+				pieces: ovPieces,
+				est: ovPieces.map((_, idx) => [
+					16_000 + Math.round((idx * 24_000) / ovPieces.length),
+					16_000 + Math.round(((idx + 1) * 24_000) / ovPieces.length),
+				]),
+			}
+			clips.push({
+				track: 'remote',
+				kind: 'cut.auto',
+				key: 'b-2',
+				basis: 'c2',
+				value: {
+					base: [2, 2 + ovPieces.length],
+					starts: [
+						{
+							id: 't-ov-long',
+							at: 2,
+							voice: null,
+							confidence: 0.52,
+							flags: ['overlap', 'low_margin'],
+							overlap: true,
+						},
+					],
+				},
+			})
+
+			let diarCalls = 0
+			const res = await runFirstCloseTimelineRepair({
+				meetingId: 'mtg-sliver',
+				meetingMode: 'remote',
+				blocks: [block, ovBlock],
+				clips,
+				fencedTurnIds: new Set(),
+				audioPathForTrack: () => wavPath,
+				diarizeClip: async () => {
+					diarCalls += 1
+					return {
+						model: 'batch',
+						durationSec: 1.5,
+						sampleRate: TIMELINE_SAMPLE_RATE,
+						samples: 24_000,
+						activity: [[0, 24_000, 's0']],
+						assignments: [['s0', '远端-1']],
+					}
+				},
+				allocateTurnId: () => 't-orphan',
+			})
+
+			assert.equal(
+				diarCalls,
+				0,
+				'covered <1s or simultaneous-overlap rows must NEVER trigger stateless diarizeClip',
+			)
+			assert.equal(res.upserts.length, 0)
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })

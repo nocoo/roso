@@ -18,15 +18,18 @@ import {
 	SEMANTIC_SENTENCE_DURATION_SAMPLES,
 	SEMANTIC_SENTENCE_PAUSE_SAMPLES,
 	SEMANTIC_SENTENCE_UNITS,
+	SHORT_PAUSE_SNAP_SAMPLES,
 	SOFT_LENGTH_CAP_SAMPLES,
 	SOFT_LENGTH_CAP_UNITS,
 	samplesToEndMs,
 	samplesToStartMs,
+	scoreCjkSoftBoundary,
 	sweepAcousticWindow,
 	TIMELINE_SAMPLE_RATE,
 	textEndsWithSentencePunct,
 	tokenizeLosslessPieces,
 	totalSpanDuration,
+	UNPUNCT_PAUSE_CLOSE_SAMPLES,
 } from './timeline.ts'
 
 export const RMS_BIN_SAMPLES = 320 // 20ms @ 16kHz
@@ -400,8 +403,12 @@ export class TrackCaptureController {
 			const tail = this.pendingPieces.pop()!
 			const fused = this.splitOversizedPieces(tokenizeLosslessPieces(`${tail.piece}${combinedRaw}`))
 			if (fused.length > 0) {
-				for (const piece of fused) {
-					this.pendingPieces.push({ piece, receivedAtSample: nowSample })
+				const preservedTail = fused[0] === tail.piece
+				for (let idx = 0; idx < fused.length; idx++) {
+					this.pendingPieces.push({
+						piece: fused[idx]!,
+						receivedAtSample: idx === 0 && preservedTail ? tail.receivedAtSample : nowSample,
+					})
 				}
 			} else {
 				this.pendingPieces.push(tail)
@@ -866,6 +873,67 @@ export class TrackCaptureController {
 		return strongVoices >= 2
 	}
 
+	private hasQuietGapBetween(loSample: number, hiSample: number, minQuietSamples: number): boolean {
+		if (hiSample <= loSample || this.bins.length === 0) return false
+		let quietRun = 0
+		for (const b of this.bins) {
+			if (b.hi <= loSample) continue
+			if (b.lo >= hiSample) break
+			if (!b.voiced) {
+				const lo = Math.max(loSample, b.lo)
+				const hi = Math.min(hiSample, b.hi)
+				if (hi > lo) {
+					quietRun += hi - lo
+					if (quietRun >= minQuietSamples) return true
+				}
+			} else {
+				quietRun = 0
+			}
+		}
+		return false
+	}
+
+	private findNaturalCutCount(maxBounded: number, minScore: number): number | null {
+		if (maxBounded <= 1) return null
+		const pieces = this.pendingPieces.slice(0, maxBounded).map((e) => e.piece)
+		const minCut = Math.max(1, Math.floor(maxBounded * 0.35))
+		const lag = this.hasLagEstimate ? this.lagEstimateSamples : 0
+		let bestCount: number | null = null
+		let bestScore = minScore
+
+		for (let cut = maxBounded; cut >= minCut; cut--) {
+			const prevEntry = this.pendingPieces[cut - 1]!
+			const nextEntry = cut < maxBounded ? this.pendingPieces[cut] : null
+			let lexicalScore = 0
+
+			if (textEndsWithSentencePunct(prevEntry.piece)) lexicalScore += 10
+			else if (pieceHasClauseOrSentencePunct(prevEntry.piece)) lexicalScore += 6
+
+			if (this.hasAtdNear(prevEntry.receivedAtSample)) lexicalScore += 5
+
+			if (nextEntry && nextEntry.receivedAtSample > prevEntry.receivedAtSample) {
+				const winLo = Math.max(0, prevEntry.receivedAtSample - lag - 640)
+				const winHi = Math.min(this.samplesWritten, nextEntry.receivedAtSample - lag + 640)
+				if (this.hasQuietGapBetween(winLo, winHi, SHORT_PAUSE_SNAP_SAMPLES)) {
+					lexicalScore += 6
+				}
+			}
+
+			const cjkScore = scoreCjkSoftBoundary(pieces, cut)
+			if (cjkScore >= 2) lexicalScore += 3
+			else if (cjkScore === 1) lexicalScore += 1
+
+			if (lexicalScore < minScore) continue
+			const totalScore = lexicalScore + (cut / maxBounded) * 0.8
+			if (totalScore > bestScore) {
+				bestScore = totalScore
+				bestCount = cut
+			}
+		}
+
+		return bestCount
+	}
+
 	private maybeCloseCandidate(): void {
 		if (this.candidate !== null || this.pendingPieces.length === 0) return
 
@@ -925,6 +993,39 @@ export class TrackCaptureController {
 			}
 		}
 
+		// 1b. Unpunctuated semantic closure (e.g., streaming Chinese without punctuation):
+		// Once buffered text reaches sentence scale (>= 18 units / >= 10s), close cleanly on a >=450ms pause or ATD turn_end.
+		const bufferedSpan = Math.max(0, this.samplesWritten - speechOrigin)
+		if (
+			lastSentenceIdx < 0 &&
+			(totalUnits >= SEMANTIC_SENTENCE_UNITS || bufferedSpan >= SEMANTIC_SENTENCE_DURATION_SAMPLES)
+		) {
+			const lastEntry = this.pendingPieces[maxBounded - 1]!
+			if (quietSamples >= UNPUNCT_PAUSE_CLOSE_SAMPLES) {
+				const endSample = Math.max(
+					this.lastConsumedEndSample,
+					Math.min(this.samplesWritten, this.lastVoicedSample),
+				)
+				this.candidate = {
+					pieceCount: maxBounded,
+					bracketEndSample:
+						endSample > this.lastConsumedEndSample
+							? endSample
+							: this.computeLagAdjustedEndSample(lastEntry.receivedAtSample),
+					armedAtSample: lastEntry.receivedAtSample,
+				}
+				return
+			}
+			if (this.hasAtdNear(lastEntry.receivedAtSample)) {
+				this.candidate = {
+					pieceCount: maxBounded,
+					bracketEndSample: this.computeLagAdjustedEndSample(lastEntry.receivedAtSample),
+					armedAtSample: lastEntry.receivedAtSample,
+				}
+				return
+			}
+		}
+
 		// 2. Speaker change detected in diarization buffer even before punctuation arrives
 		if (this.hasBufferedSpeakerTransition() && totalUnits >= 4) {
 			const closeCount = lastClauseIdx >= 0 ? lastClauseIdx + 1 : maxBounded
@@ -953,8 +1054,7 @@ export class TrackCaptureController {
 			return
 		}
 
-		// 4. Soft & hard readability / buffer caps (24s or 55 units at nearest clause/punct; 32s or 75 units or maxBlockPieces hard)
-		const bufferedSpan = Math.max(0, this.samplesWritten - speechOrigin)
+		// 4. Soft & hard readability / buffer caps (24s or 55 units at nearest natural boundary; 32s or 75 units or maxBlockPieces hard)
 		const totalPendingBytes = this.pendingPieces.reduce(
 			(sum, entry) => sum + Buffer.byteLength(entry.piece, 'utf8'),
 			0,
@@ -967,19 +1067,22 @@ export class TrackCaptureController {
 			totalUnits >= HARD_LENGTH_CAP_UNITS ||
 			bufferedSpan >= HARD_LENGTH_CAP_SAMPLES
 
-		if (hitSoftCap && lastClauseIdx >= 0) {
-			const closeCount = lastClauseIdx + 1
-			const lastEntry = this.pendingPieces[closeCount - 1]!
-			this.candidate = {
-				pieceCount: closeCount,
-				bracketEndSample: this.computeLagAdjustedEndSample(lastEntry.receivedAtSample),
-				armedAtSample: lastEntry.receivedAtSample,
+		if (hitSoftCap) {
+			const softCut =
+				lastClauseIdx >= 0 ? lastClauseIdx + 1 : this.findNaturalCutCount(maxBounded, 3)
+			if (softCut !== null) {
+				const lastEntry = this.pendingPieces[softCut - 1]!
+				this.candidate = {
+					pieceCount: softCut,
+					bracketEndSample: this.computeLagAdjustedEndSample(lastEntry.receivedAtSample),
+					armedAtSample: lastEntry.receivedAtSample,
+				}
+				return
 			}
-			return
 		}
 
 		if (hitHardCap) {
-			const closeCount = maxBounded
+			const closeCount = this.findNaturalCutCount(maxBounded, 1) ?? maxBounded
 			const lastEntry = this.pendingPieces[closeCount - 1]!
 			this.candidate = {
 				pieceCount: closeCount,

@@ -927,4 +927,104 @@ describe('NLE pure timeline engine', () => {
 		assert.ok(composed4.some((t) => t.speaker === '远端-2' && t.text.includes('beta')))
 		assert.ok(composed4.some((t) => t.speaker === '远端-3' && t.text.includes('gamma')))
 	})
+
+	it('snaps unpunctuated Chinese speaker transitions and cuts unpunctuated monologues at acoustic pauses and discourse markers', () => {
+		// 1. Unpunctuated Chinese speaker handoff with 200ms pause + "对吧 | 然后":
+		// diarization lags 2 chars late (landing mid-word inside "然后"), Stage 3 MUST snap cleanly to "对吧 | 然后"!
+		const seg1 = tokenizeLosslessPieces('我觉得这个方案可以先上线试跑一下对吧')
+		const seg2 = tokenizeLosslessPieces('然后我们下周再看具体指标变化')
+		const est1 = estimatePieceSpans(seg1, [[0, msToSamples(4000)]], [0, msToSamples(4000)])
+		const est2 = estimatePieceSpans(
+			seg2,
+			[[msToSamples(4220), msToSamples(7500)]],
+			[msToSamples(4220), msToSamples(7500)],
+		)
+		const handoffBlock: MediaBlock = {
+			track: 'remote',
+			seq: 1,
+			region: 0,
+			first: 0,
+			pcm: [0, msToSamples(7500)],
+			pieces: [...seg1, ...seg2],
+			est: [...est1, ...est2],
+		}
+		// Diarization transition occurs at est2[2][0] (2 chars late, after "然后")
+		const lateSplit = est2[2]![0]
+		const handoffDiar: DiarSnapshot = {
+			covered: [[0, msToSamples(7500)]],
+			activity: [
+				[0, lateSplit, 'e0:s0'],
+				[lateSplit, msToSamples(7500), 'e0:s1'],
+			],
+			assignments: [
+				['e0:s0', '远端-1'],
+				['e0:s1', '远端-2'],
+			],
+		}
+		let seq = 0
+		const handoffPlan = planContinuousTrackCuts({
+			blocks: [handoffBlock],
+			diar: handoffDiar,
+			voicedSpans: [
+				[0, msToSamples(4000)],
+				[msToSamples(4220), msToSamples(7500)],
+			],
+			atdTurnEndSamples: [msToSamples(4050)],
+			allocateId: () => `zh-h-${++seq}`,
+		})
+		const handoffTurns = composeTimeline(
+			[handoffBlock],
+			[{ track: 'remote', kind: 'cut.auto', key: 'zh-h', basis: 'test', value: handoffPlan }],
+		)
+		assert.equal(handoffTurns.length, 2)
+		assert.equal(handoffTurns[0]!.text, '我觉得这个方案可以先上线试跑一下对吧')
+		assert.equal(handoffTurns[0]!.speaker, '远端-1')
+		assert.equal(handoffTurns[1]!.text, '然后我们下周再看具体指标变化')
+		assert.equal(handoffTurns[1]!.speaker, '远端-2')
+
+		// 2. Long unpunctuated Chinese monologue by one speaker with a 520ms breath pause after 45 chars:
+		// Stage 4 MUST cut cleanly at the 520ms pause instead of cutting mid-word at hard cap!
+		const m1 = tokenizeLosslessPieces(
+			'今天我们主要讨论一下怎么把日常的会议记录和外部工作流彻底解耦开来同时保证线上同步和本地体验都非常丝滑对吧',
+		)
+		const m2 = tokenizeLosslessPieces(
+			'然后第二部分我们再看看最近两周大家在真实会议里反馈的几个核心问题包括切分准确率和工作区整理速度',
+		)
+		const mEst1 = estimatePieceSpans(m1, [[0, msToSamples(11_000)]], [0, msToSamples(11_000)])
+		const mEst2 = estimatePieceSpans(
+			m2,
+			[[msToSamples(11_520), msToSamples(23_000)]],
+			[msToSamples(11_520), msToSamples(23_000)],
+		)
+		const monoBlock: MediaBlock = {
+			track: 'remote',
+			seq: 2,
+			region: 0,
+			first: 0,
+			pcm: [0, msToSamples(23_000)],
+			pieces: [...m1, ...m2],
+			est: [...mEst1, ...mEst2],
+		}
+		const monoDiar: DiarSnapshot = {
+			covered: [[0, msToSamples(23_000)]],
+			activity: [[0, msToSamples(23_000), 'e0:s0']],
+			assignments: [['e0:s0', '远端-1']],
+		}
+		const monoPlan = planContinuousTrackCuts({
+			blocks: [monoBlock],
+			diar: monoDiar,
+			voicedSpans: [
+				[0, msToSamples(11_000)],
+				[msToSamples(11_520), msToSamples(23_000)],
+			],
+			allocateId: () => `zh-m-${++seq}`,
+		})
+		const monoTurns = composeTimeline(
+			[monoBlock],
+			[{ track: 'remote', kind: 'cut.auto', key: 'zh-m', basis: 'test', value: monoPlan }],
+		)
+		assert.equal(monoTurns.length, 2)
+		assert.equal(monoTurns[0]!.text, m1.join(''))
+		assert.equal(monoTurns[1]!.text, m2.join(''))
+	})
 })
