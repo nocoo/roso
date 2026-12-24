@@ -216,6 +216,212 @@ export interface FastTranscribedPhrase {
 	text: string
 }
 
+export interface BatchWordTiming {
+	text: string
+	offsetMs: number
+	durationMs: number
+}
+
+export interface BatchPhraseWindow {
+	speaker?: number
+	locale?: string
+	offsetMs: number
+	durationMs: number
+	text: string
+	words?: BatchWordTiming[]
+}
+
+export type BatchTimingMode = 'exact_word' | 'estimated_phrase' | 'stable_stream' | 'unavailable'
+
+export type BatchErrorKind =
+	'auth' | 'invalid_input' | 'rate_limited' | 'aborted' | 'empty' | 'transient'
+
+export class BatchSttError extends Error {
+	readonly kind: BatchErrorKind
+	readonly status?: number
+	readonly retryAfterMs?: number
+
+	constructor(
+		kind: BatchErrorKind,
+		message: string,
+		options?: { status?: number; retryAfterMs?: number; cause?: unknown },
+	) {
+		super(message, options?.cause ? { cause: options.cause } : undefined)
+		this.name = 'BatchSttError'
+		this.kind = kind
+		this.status = options?.status
+		this.retryAfterMs = options?.retryAfterMs
+	}
+}
+
+export interface BatchWindowResult {
+	timingMode: BatchTimingMode
+	phrases: BatchPhraseWindow[]
+	durationMs?: number
+	provider: string
+	model: string
+}
+
+export interface TranscribeBufferOptions {
+	audioBuffer: Buffer
+	mimeType?: 'audio/wav' | 'audio/mp4'
+	fileName?: string
+	enableDiarization?: boolean
+	hotwords?: string[]
+	language?: string
+	timeoutMs?: number
+	signal?: AbortSignal
+}
+
+export function parseRetryAfterMs(header: string | null): number | undefined {
+	if (!header) return undefined
+	const trimmed = header.trim()
+	if (!trimmed) return undefined
+	const seconds = Number(trimmed)
+	if (Number.isFinite(seconds) && seconds >= 0) {
+		return Math.round(seconds * 1000)
+	}
+	const dateMs = Date.parse(trimmed)
+	if (Number.isFinite(dateMs)) {
+		return Math.max(0, dateMs - Date.now())
+	}
+	return undefined
+}
+
+export function classifyHttpBatchError(
+	status: number,
+	detail: string,
+	retryAfterHeader: string | null,
+	label: string,
+): BatchSttError {
+	const snippet = detail.slice(0, 240)
+	if (status === 401 || status === 403) {
+		return new BatchSttError('auth', `${label} HTTP ${status}: ${snippet}`, { status })
+	}
+	if (status === 429) {
+		return new BatchSttError('rate_limited', `${label} HTTP 429: ${snippet}`, {
+			status,
+			retryAfterMs: parseRetryAfterMs(retryAfterHeader),
+		})
+	}
+	if (status === 400 || status === 413 || status === 415 || status === 422) {
+		return new BatchSttError('invalid_input', `${label} HTTP ${status}: ${snippet}`, { status })
+	}
+	return new BatchSttError('transient', `${label} HTTP ${status}: ${snippet}`, { status })
+}
+
+const GENERIC_HOTWORD_STOPSET = new Set([
+	'team',
+	'teams',
+	'code',
+	'test',
+	'tests',
+	'data',
+	'file',
+	'files',
+	'time',
+	'work',
+	'item',
+	'items',
+	'loop',
+	'chat',
+	'call',
+	'note',
+	'notes',
+	'sync',
+	'user',
+	'users',
+	'list',
+	'plan',
+	'task',
+	'tasks',
+	'issue',
+	'model',
+	'models',
+	'agent',
+	'agents',
+	'china',
+	'meeting',
+	'weekly',
+	'review',
+	'status',
+	'update',
+	'system',
+	'report',
+	'design',
+	'feature',
+	'project',
+	'product',
+	'service',
+	'process',
+	'support',
+	'manager',
+	'engineer',
+	'principal',
+	'software',
+	'engineering',
+])
+
+const LATIN_PERSON_NAME_RE = /^[A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2}$/
+
+export function detectDominantScript(text: string): 'neutral' | 'zh' | 'en' {
+	if (!text) return 'neutral'
+	const cjk = (text.match(/[\u3400-\u4dbf\u4e00-\u9fff]/g) ?? []).length
+	const latinWords = (text.match(/[A-Za-z]{2,}/g) ?? []).length
+	if (cjk + latinWords < 12) return 'neutral'
+	if (cjk >= latinWords * 1.4) return 'zh'
+	if (latinWords >= cjk * 2) return 'en'
+	return 'neutral'
+}
+
+export function buildBilingualSafeHotwords(options: {
+	rawHotwords: readonly string[]
+	attendeeChineseNames?: readonly string[]
+	dominantScript: 'neutral' | 'zh' | 'en'
+	maxCount?: number
+}): string[] {
+	const maxCount = options.maxCount ?? 200
+	const out: string[] = []
+	const seen = new Set<string>()
+	const push = (term: string) => {
+		const clean = term.trim()
+		if (!clean || clean.length < 2) return
+		const key = clean.toLowerCase()
+		if (seen.has(key)) return
+		if (GENERIC_HOTWORD_STOPSET.has(key)) return
+		seen.add(key)
+		out.push(clean)
+	}
+
+	if (options.dominantScript === 'zh') {
+		for (const zhName of options.attendeeChineseNames ?? []) {
+			push(zhName)
+		}
+	}
+
+	for (const raw of options.rawHotwords) {
+		const clean = raw.trim()
+		if (!clean || clean.length < 2) continue
+		const hasCjk = /[\u3400-\u4dbf\u4e00-\u9fff]/.test(clean)
+		const isAllCapsAcronym = /^[A-Z0-9][A-Z0-9._-]{1,10}$/.test(clean)
+		const isCamelOrTechnical = /[A-Z].*[A-Z]|[0-9._/-]/.test(clean)
+		if (options.dominantScript === 'neutral') {
+			if (hasCjk || isAllCapsAcronym || isCamelOrTechnical) {
+				push(clean)
+			}
+			continue
+		}
+		if (options.dominantScript === 'zh') {
+			if (LATIN_PERSON_NAME_RE.test(clean)) continue
+			push(clean)
+			continue
+		}
+		push(clean)
+	}
+
+	return out.slice(0, maxCount)
+}
+
 export interface SttCloseInfo {
 	code: number
 	reason: string
@@ -239,6 +445,7 @@ export interface SttProvider {
 		language?: string
 		signal?: AbortSignal
 	}): Promise<FastTranscribedPhrase[]>
+	transcribeBuffer?(options: TranscribeBufferOptions): Promise<BatchWindowResult>
 	probeConnection?(): Promise<{ ok: boolean; latencyMs: number; message: string }>
 }
 
@@ -524,25 +731,27 @@ export class GeminiSttProvider implements SttProvider {
 		}
 	}
 
-	async transcribeFile(options: {
-		wavPath: string
-		hotwords?: string[]
-		language?: string
-		signal?: AbortSignal
-	}): Promise<FastTranscribedPhrase[]> {
+	async transcribeBuffer(options: TranscribeBufferOptions): Promise<BatchWindowResult> {
 		if (!this.apiKey) {
-			throw new Error('Gemini API key is not configured')
+			throw new BatchSttError('auth', 'Gemini API key is not configured')
 		}
 		if (options.signal?.aborted) {
-			throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
+			throw new BatchSttError('aborted', 'Gemini batch request aborted', {
+				cause: options.signal.reason,
+			})
 		}
-		const wavBytes = readFileSync(options.wavPath)
-		const wavDurationMs = readWavDurationMs(options.wavPath)
-		const enableDiarization = wavDurationMs === 0 || wavDurationMs < this.diarizationMaxMs
+		const mimeType = options.mimeType ?? 'audio/wav'
+		const estDurationMs =
+			mimeType === 'audio/wav' && options.audioBuffer.length > 44
+				? Math.round(((options.audioBuffer.length - 44) / 32_000) * 1000)
+				: 0
+		const wantDiar =
+			options.enableDiarization !== false &&
+			(estDurationMs === 0 || estDurationMs < this.diarizationMaxMs)
 		const transcriptionConfig: Record<string, unknown> = {
 			mode: {
 				type: 'verbatim',
-				...(enableDiarization ? { diarization_mode: 'speaker' } : {}),
+				...(wantDiar ? { diarization_mode: 'speaker' } : {}),
 				timestamp_granularities: ['word'],
 			},
 		}
@@ -550,35 +759,52 @@ export class GeminiSttProvider implements SttProvider {
 			transcriptionConfig.custom_vocabulary = options.hotwords.slice(0, 1000)
 		}
 
-		const timeoutSignal = AbortSignal.timeout(60_000)
+		const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? 60_000)
 		const requestSignal = options.signal
 			? AbortSignal.any([options.signal, timeoutSignal])
 			: timeoutSignal
-		const res = await this.fetchFn(`${this.baseUrl}/interactions`, {
-			method: 'POST',
-			headers: {
-				'x-goog-api-key': this.apiKey,
-				'Content-Type': 'application/json',
-			},
-			signal: requestSignal,
-			body: JSON.stringify({
-				model: this.batchModel.replace(/^models\//, ''),
-				input: [
-					{
-						type: 'audio',
-						data: wavBytes.toString('base64'),
-						mime_type: 'audio/wav',
-					},
-				],
-				generation_config: {
-					transcription_config: transcriptionConfig,
+		let res: Response
+		try {
+			res = await this.fetchFn(`${this.baseUrl}/interactions`, {
+				method: 'POST',
+				headers: {
+					'x-goog-api-key': this.apiKey,
+					'Content-Type': 'application/json',
 				},
-			}),
-		})
+				signal: requestSignal,
+				body: JSON.stringify({
+					model: this.batchModel.replace(/^models\//, ''),
+					input: [
+						{
+							type: 'audio',
+							data: options.audioBuffer.toString('base64'),
+							mime_type: mimeType,
+						},
+					],
+					generation_config: {
+						transcription_config: transcriptionConfig,
+					},
+				}),
+			})
+		} catch (err) {
+			if (options.signal?.aborted) {
+				throw new BatchSttError('aborted', 'Gemini batch request aborted', { cause: err })
+			}
+			throw new BatchSttError(
+				'transient',
+				`Gemini Transcribe request failed: ${err instanceof Error ? err.message : String(err)}`,
+				{ cause: err },
+			)
+		}
 
 		if (!res.ok) {
 			const detail = await res.text()
-			throw new Error(`Gemini Transcribe HTTP ${res.status}: ${detail.slice(0, 240)}`)
+			throw classifyHttpBatchError(
+				res.status,
+				detail,
+				res.headers.get('retry-after'),
+				'Gemini Transcribe',
+			)
 		}
 
 		const payload = (await res.json()) as {
@@ -605,20 +831,71 @@ export class GeminiSttProvider implements SttProvider {
 		}
 
 		if (words.length > 0) {
-			return groupWordAnnotations(words)
+			const grouped = groupWordAnnotations(words)
+			return {
+				timingMode: 'estimated_phrase',
+				phrases: grouped.map((p) => ({
+					speaker: p.speaker,
+					...(p.locale ? { locale: p.locale } : {}),
+					offsetMs: p.offsetMs,
+					durationMs: p.durationMs,
+					text: p.text,
+				})),
+				durationMs: estDurationMs || undefined,
+				provider: this.id,
+				model: this.batchModel,
+			}
 		}
 
 		const plain = (payload.output_text?.trim() || fallbackTexts.join(' ')).trim()
-		if (!plain) return []
-		return [
-			{
-				speaker: 0,
-				locale: CJK_CHAR_RE.test(plain) ? 'zh' : 'en',
-				offsetMs: 0,
-				durationMs: 0,
-				text: plain,
-			},
-		]
+		if (!plain) {
+			return {
+				timingMode: 'estimated_phrase',
+				phrases: [],
+				durationMs: estDurationMs || undefined,
+				provider: this.id,
+				model: this.batchModel,
+			}
+		}
+		return {
+			timingMode: 'estimated_phrase',
+			phrases: [
+				{
+					speaker: 0,
+					offsetMs: 0,
+					durationMs: 0,
+					text: plain,
+				},
+			],
+			durationMs: estDurationMs || undefined,
+			provider: this.id,
+			model: this.batchModel,
+		}
+	}
+
+	async transcribeFile(options: {
+		wavPath: string
+		hotwords?: string[]
+		language?: string
+		signal?: AbortSignal
+	}): Promise<FastTranscribedPhrase[]> {
+		const wavBytes = readFileSync(options.wavPath)
+		const wavDurationMs = readWavDurationMs(options.wavPath)
+		const result = await this.transcribeBuffer({
+			audioBuffer: wavBytes,
+			mimeType: 'audio/wav',
+			hotwords: options.hotwords,
+			language: options.language,
+			enableDiarization: wavDurationMs === 0 || wavDurationMs < this.diarizationMaxMs,
+			signal: options.signal,
+		})
+		return result.phrases.map((p) => ({
+			speaker: p.speaker ?? 0,
+			locale: p.locale ?? (CJK_CHAR_RE.test(p.text) ? 'zh' : 'en'),
+			offsetMs: p.offsetMs,
+			durationMs: p.durationMs,
+			text: p.text,
+		}))
 	}
 
 	async probeConnection(): Promise<{ ok: boolean; latencyMs: number; message: string }> {
@@ -1045,31 +1322,37 @@ export class LarkyMaiSttProvider implements SttProvider {
 		}
 	}
 
-	async transcribeFile(options: {
-		wavPath: string
-		hotwords?: string[]
-		language?: string
-		signal?: AbortSignal
-	}): Promise<FastTranscribedPhrase[]> {
+	async transcribeBuffer(options: TranscribeBufferOptions): Promise<BatchWindowResult> {
 		if (!isValidLarkyGatewayUrl(this.baseUrl)) {
-			throw new Error(`Invalid Larky gateway URL: ${this.baseUrl}`)
+			throw new BatchSttError('invalid_input', `Invalid Larky gateway URL: ${this.baseUrl}`)
 		}
 		if (!this.apiKey) {
-			throw new Error('Missing Larky API key')
+			throw new BatchSttError('auth', 'Missing Larky API key')
 		}
 		if (options.signal?.aborted) {
-			throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
+			throw new BatchSttError('aborted', 'MAI batch request aborted', {
+				cause: options.signal.reason,
+			})
 		}
-		const wavBytes = readFileSync(options.wavPath)
+		const mimeType = options.mimeType ?? 'audio/wav'
+		const fileName = options.fileName ?? (mimeType === 'audio/mp4' ? 'audio.m4a' : 'audio.wav')
 		const form = new FormData()
-		form.append('audio', new Blob([wavBytes], { type: 'audio/wav' }), 'audio.wav')
+		form.append(
+			'audio',
+			new Blob([new Uint8Array(options.audioBuffer)], { type: mimeType }),
+			fileName,
+		)
 
-		// Verified contract: omit locales for native 65-lang code-switching and omit diarization.maxSpeakers
+		const enableDiarization = options.enableDiarization !== false
 		const definition: Record<string, unknown> = {
-			diarization: { enabled: true },
+			diarization: { enabled: enableDiarization },
 			enhancedMode: {
 				enabled: true,
 				...(this.fastModel ? { model: this.fastModel } : {}),
+				modelOptions: {
+					timestamps: 'word',
+					transcribeStyle: 'clean',
+				},
 			},
 		}
 		if (options.hotwords && options.hotwords.length > 0) {
@@ -1077,43 +1360,136 @@ export class LarkyMaiSttProvider implements SttProvider {
 		}
 		form.append('definition', JSON.stringify(definition))
 
-		const timeoutSignal = AbortSignal.timeout(30_000)
+		const defaultTimeout = mimeType === 'audio/mp4' ? 90_000 : 12_000
+		const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? defaultTimeout)
 		const requestSignal = options.signal
 			? AbortSignal.any([options.signal, timeoutSignal])
 			: timeoutSignal
-		const res = await this.fetchFn(buildLarkyMaiBatchUrl(this.baseUrl), {
-			method: 'POST',
-			headers: { 'api-key': this.apiKey },
-			redirect: 'manual',
-			signal: requestSignal,
-			body: form,
-		})
+		let res: Response
+		try {
+			res = await this.fetchFn(buildLarkyMaiBatchUrl(this.baseUrl), {
+				method: 'POST',
+				headers: { 'api-key': this.apiKey },
+				redirect: 'manual',
+				signal: requestSignal,
+				body: form,
+			})
+		} catch (err) {
+			if (options.signal?.aborted) {
+				throw new BatchSttError('aborted', 'MAI batch request aborted', { cause: err })
+			}
+			throw new BatchSttError(
+				'transient',
+				`${this.fastModel || 'MAI batch'} request failed: ${err instanceof Error ? err.message : String(err)}`,
+				{ cause: err },
+			)
+		}
 
 		if (!res.ok) {
 			const detail = await res.text()
-			throw new Error(
-				`${this.fastModel || 'MAI batch'} HTTP ${res.status}: ${detail.slice(0, 240)}`,
+			throw classifyHttpBatchError(
+				res.status,
+				detail,
+				res.headers.get('retry-after'),
+				this.fastModel || 'MAI batch',
 			)
 		}
 
 		const payload = (await res.json()) as {
+			durationMilliseconds?: number
 			phrases?: Array<{
 				speaker?: number
 				locale?: string
 				offsetMilliseconds?: number
 				durationMilliseconds?: number
 				text?: string
+				words?: Array<{
+					text?: string
+					offsetMilliseconds?: number
+					durationMilliseconds?: number
+				}>
 			}>
 		}
-		return (payload.phrases ?? [])
-			.filter((p) => Boolean(p.text?.trim()))
-			.map((p) => ({
-				speaker: p.speaker ?? 0,
-				locale: p.locale ?? 'zh',
-				offsetMs: p.offsetMilliseconds ?? 0,
-				durationMs: p.durationMilliseconds ?? 0,
-				text: (p.text ?? '').trim(),
-			}))
+		let hasWordTimings = false
+		const phrases: BatchPhraseWindow[] = []
+		for (const p of payload.phrases ?? []) {
+			const text = (p.text ?? '').trim()
+			if (!text) continue
+			const words: BatchWordTiming[] = []
+			if (Array.isArray(p.words)) {
+				for (const w of p.words) {
+					if (typeof w.text !== 'string' || w.text.length === 0) continue
+					if (
+						typeof w.offsetMilliseconds === 'number' &&
+						Number.isFinite(w.offsetMilliseconds) &&
+						w.offsetMilliseconds >= 0
+					) {
+						words.push({
+							text: w.text,
+							offsetMs: w.offsetMilliseconds,
+							durationMs:
+								typeof w.durationMilliseconds === 'number' &&
+								Number.isFinite(w.durationMilliseconds) &&
+								w.durationMilliseconds >= 0
+									? w.durationMilliseconds
+									: 0,
+						})
+					}
+				}
+			}
+			if (words.length > 0) hasWordTimings = true
+			phrases.push({
+				...(typeof p.speaker === 'number' ? { speaker: p.speaker } : {}),
+				...(p.locale?.trim() ? { locale: p.locale.trim() } : {}),
+				offsetMs:
+					typeof p.offsetMilliseconds === 'number' && Number.isFinite(p.offsetMilliseconds)
+						? Math.max(0, p.offsetMilliseconds)
+						: 0,
+				durationMs:
+					typeof p.durationMilliseconds === 'number' && Number.isFinite(p.durationMilliseconds)
+						? Math.max(0, p.durationMilliseconds)
+						: 0,
+				text,
+				...(words.length > 0 ? { words } : {}),
+			})
+		}
+
+		return {
+			timingMode: hasWordTimings ? 'exact_word' : 'estimated_phrase',
+			phrases,
+			...(typeof payload.durationMilliseconds === 'number'
+				? { durationMs: payload.durationMilliseconds }
+				: {}),
+			provider: this.id,
+			model: this.fastModel || 'MAI-Transcribe-2.5',
+		}
+	}
+
+	async transcribeFile(options: {
+		wavPath: string
+		hotwords?: string[]
+		language?: string
+		signal?: AbortSignal
+	}): Promise<FastTranscribedPhrase[]> {
+		const isM4a = options.wavPath.toLowerCase().endsWith('.m4a')
+		const audioBytes = readFileSync(options.wavPath)
+		const result = await this.transcribeBuffer({
+			audioBuffer: audioBytes,
+			mimeType: isM4a ? 'audio/mp4' : 'audio/wav',
+			fileName: isM4a ? 'audio.m4a' : 'audio.wav',
+			enableDiarization: true,
+			hotwords: options.hotwords,
+			language: options.language,
+			timeoutMs: isM4a ? 90_000 : 30_000,
+			signal: options.signal,
+		})
+		return result.phrases.map((p) => ({
+			speaker: p.speaker ?? 0,
+			locale: p.locale ?? 'zh',
+			offsetMs: p.offsetMs,
+			durationMs: p.durationMs,
+			text: p.text,
+		}))
 	}
 
 	async probeConnection(): Promise<{ ok: boolean; latencyMs: number; message: string }> {
@@ -1252,21 +1628,23 @@ export class KiwyBatchSttProvider {
 		this.fetchFn = options.fetchImpl ?? globalThis.fetch
 	}
 
-	async transcribeFile(options: {
-		wavPath: string
-		hotwords?: string[]
-		language?: string
-		signal?: AbortSignal
-	}): Promise<FastTranscribedPhrase[]> {
+	async transcribeBuffer(options: TranscribeBufferOptions): Promise<BatchWindowResult> {
 		if (!isValidLarkyGatewayUrl(this.baseUrl)) {
-			throw new Error(`Invalid Kiwy gateway URL: ${this.baseUrl}`)
+			throw new BatchSttError('invalid_input', `Invalid Kiwy gateway URL: ${this.baseUrl}`)
 		}
 		if (options.signal?.aborted) {
-			throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
+			throw new BatchSttError('aborted', 'Kiwy batch request aborted', {
+				cause: options.signal.reason,
+			})
 		}
-		const wavBytes = readFileSync(options.wavPath)
+		const mimeType = options.mimeType ?? 'audio/wav'
+		const fileName = options.fileName ?? (mimeType === 'audio/mp4' ? 'audio.m4a' : 'audio.wav')
 		const form = new FormData()
-		form.append('file', new Blob([wavBytes], { type: 'audio/wav' }), 'audio.wav')
+		form.append(
+			'file',
+			new Blob([new Uint8Array(options.audioBuffer)], { type: mimeType }),
+			fileName,
+		)
 		form.append('model', this.model)
 		form.append('response_format', 'verbose_json')
 		form.append('timestamp_granularities[]', 'word')
@@ -1277,7 +1655,7 @@ export class KiwyBatchSttProvider {
 			form.append('prompt', options.hotwords.slice(0, 64).join(', '))
 		}
 
-		const timeoutSignal = AbortSignal.timeout(this.timeoutMs)
+		const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? this.timeoutMs)
 		const requestSignal = options.signal
 			? AbortSignal.any([options.signal, timeoutSignal])
 			: timeoutSignal
@@ -1290,13 +1668,21 @@ export class KiwyBatchSttProvider {
 				body: form,
 			})
 		} catch (err) {
+			if (options.signal?.aborted) {
+				throw new BatchSttError('aborted', 'Kiwy batch request aborted', { cause: err })
+			}
 			if (isConnectionRefusedError(err)) {
-				throw new Error(
+				throw new BatchSttError(
+					'transient',
 					`Kiwy gateway unreachable at ${this.baseUrl} (connection refused; ensure Kiwy daemon is running)`,
 					{ cause: err },
 				)
 			}
-			throw err instanceof Error ? err : new Error(`Kiwy STT request failed: ${String(err)}`)
+			throw new BatchSttError(
+				'transient',
+				`Kiwy STT request failed: ${err instanceof Error ? err.message : String(err)}`,
+				{ cause: err },
+			)
 		}
 
 		if (!res.ok) {
@@ -1314,12 +1700,14 @@ export class KiwyBatchSttProvider {
 						typeof parsed.error.requiredMb === 'number'
 							? ` (available ${parsed.error.availableMb} MB < required ${parsed.error.requiredMb} MB)`
 							: ''
-					throw new Error(
+					throw new BatchSttError(
+						'transient',
 						`Kiwy memory_budget_exceeded${memHint}: ${parsed.error.message || 'unload idle models in Kiwy or retry later'}`,
+						{ status: 503 },
 					)
 				}
 			}
-			throw new Error(`Kiwy STT HTTP ${res.status}: ${detail.slice(0, 240)}`)
+			throw classifyHttpBatchError(res.status, detail, res.headers.get('retry-after'), 'Kiwy STT')
 		}
 
 		const payload = (await res.json()) as {
@@ -1328,22 +1716,106 @@ export class KiwyBatchSttProvider {
 			duration?: number
 			words?: KiwyWordTiming[]
 		}
+		const durationMs =
+			typeof payload.duration === 'number' && Number.isFinite(payload.duration)
+				? Math.max(0, Math.round(payload.duration * 1000))
+				: undefined
+		const locale = payload.language?.trim() || undefined
 		if (Array.isArray(payload.words) && payload.words.length > 0) {
-			const grouped = groupKiwyWords(payload.words, payload.language)
-			if (grouped.length > 0) return grouped
+			const validWords: BatchWordTiming[] = []
+			for (const w of payload.words) {
+				if (typeof w.word !== 'string' || !w.word) continue
+				if (typeof w.start !== 'number' || !Number.isFinite(w.start) || w.start < 0) continue
+				const offsetMs = Math.round(w.start * 1000)
+				const endMs =
+					typeof w.end === 'number' && Number.isFinite(w.end)
+						? Math.max(offsetMs, Math.round(w.end * 1000))
+						: offsetMs
+				validWords.push({ text: w.word, offsetMs, durationMs: endMs - offsetMs })
+			}
+			const plain = (payload.text ?? '').trim()
+			if (validWords.length > 0) {
+				const firstMs = validWords[0]!.offsetMs
+				const lastW = validWords[validWords.length - 1]!
+				const lastMs = lastW.offsetMs + lastW.durationMs
+				return {
+					timingMode: 'exact_word',
+					phrases: [
+						{
+							speaker: 0,
+							...(locale ? { locale } : {}),
+							offsetMs: firstMs,
+							durationMs: Math.max(0, lastMs - firstMs),
+							text: plain || validWords.map((w) => w.text).join(''),
+							words: validWords,
+						},
+					],
+					durationMs,
+					provider: this.id,
+					model: this.model,
+				}
+			}
 		}
 
 		const plain = (payload.text ?? '').trim()
-		if (!plain) return []
-		return [
-			{
-				speaker: 0,
-				locale: payload.language?.trim() || (CJK_CHAR_RE.test(plain) ? 'zh' : 'en'),
-				offsetMs: 0,
-				durationMs: Math.max(0, Math.round((payload.duration ?? 0) * 1000)),
-				text: plain,
-			},
-		]
+		if (!plain) {
+			return {
+				timingMode: 'estimated_phrase',
+				phrases: [],
+				durationMs,
+				provider: this.id,
+				model: this.model,
+			}
+		}
+		return {
+			timingMode: 'estimated_phrase',
+			phrases: [
+				{
+					speaker: 0,
+					...(locale ? { locale } : {}),
+					offsetMs: 0,
+					durationMs: durationMs ?? 0,
+					text: plain,
+				},
+			],
+			durationMs,
+			provider: this.id,
+			model: this.model,
+		}
+	}
+
+	async transcribeFile(options: {
+		wavPath: string
+		hotwords?: string[]
+		language?: string
+		signal?: AbortSignal
+	}): Promise<FastTranscribedPhrase[]> {
+		const wavBytes = readFileSync(options.wavPath)
+		const result = await this.transcribeBuffer({
+			audioBuffer: wavBytes,
+			mimeType: 'audio/wav',
+			hotwords: options.hotwords,
+			language: options.language,
+			signal: options.signal,
+		})
+		if (result.timingMode === 'exact_word' && result.phrases[0]?.words?.length) {
+			const grouped = groupKiwyWords(
+				result.phrases[0].words.map((w) => ({
+					word: w.text,
+					start: w.offsetMs / 1000,
+					end: (w.offsetMs + w.durationMs) / 1000,
+				})),
+				result.phrases[0].locale,
+			)
+			if (grouped.length > 0) return grouped
+		}
+		return result.phrases.map((p) => ({
+			speaker: p.speaker ?? 0,
+			locale: p.locale ?? (CJK_CHAR_RE.test(p.text) ? 'zh' : 'en'),
+			offsetMs: p.offsetMs,
+			durationMs: p.durationMs,
+			text: p.text,
+		}))
 	}
 
 	async probeConnection(): Promise<{ ok: boolean; latencyMs: number; message: string }> {
@@ -1727,6 +2199,47 @@ export class MockSttProvider implements SttProvider {
 		supportsDiarization: true,
 		supportsHotwords: true,
 		supportedLanguages: ['zh', 'en', 'ja'],
+	}
+
+	private scriptedWindows: Array<BatchWindowResult | Error> = []
+
+	enqueueBatchWindow(result: BatchWindowResult | Error): void {
+		this.scriptedWindows.push(result)
+	}
+
+	async transcribeBuffer(options: TranscribeBufferOptions): Promise<BatchWindowResult> {
+		if (options.signal?.aborted) {
+			throw new BatchSttError('aborted', 'Mock batch request aborted', {
+				cause: options.signal.reason,
+			})
+		}
+		if (this.scriptedWindows.length > 0) {
+			const next = this.scriptedWindows.shift()!
+			if (next instanceof Error) throw next
+			return next
+		}
+		const durationMs =
+			options.audioBuffer.length > 44
+				? Math.max(500, Math.round(((options.audioBuffer.length - 44) / 32_000) * 1000))
+				: 2200
+		const text =
+			options.enableDiarization === false
+				? '我们确认采用 app.sqlite 存配置，roso.sqlite 存会议状态。'
+				: 'Agreed, MAI-Transcribe-2-Streaming handles live turns and 2.5 calibrates speakers.'
+		return {
+			timingMode: 'estimated_phrase',
+			phrases: [
+				{
+					speaker: 0,
+					offsetMs: 0,
+					durationMs,
+					text,
+				},
+			],
+			durationMs,
+			provider: this.id,
+			model: this.modelName,
+		}
 	}
 
 	async createStreamSession(options: {

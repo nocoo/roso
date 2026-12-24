@@ -459,7 +459,7 @@ export async function planWavChunks(
 	}
 }
 
-function buildPcm16WavHeader(pcmDataBytes: number): Buffer {
+export function buildPcm16WavHeader(pcmDataBytes: number): Buffer {
 	const header = Buffer.alloc(44)
 	header.write('RIFF', 0, 'ascii')
 	header.writeUInt32LE(36 + pcmDataBytes, 4)
@@ -475,6 +475,105 @@ function buildPcm16WavHeader(pcmDataBytes: number): Buffer {
 	header.write('data', 36, 'ascii')
 	header.writeUInt32LE(pcmDataBytes, 40)
 	return header
+}
+
+export interface OpenWavSampleSliceResult {
+	wavBuffer: Buffer
+	pcm16: Int16Array
+	loSample: number
+	hiSample: number
+	fileIdentity: string
+	rms: number
+	peak: number
+}
+
+/**
+ * Safely slice [loSample, hiSample) from a live or sealed 16kHz mono PCM16 WAV file
+ * strictly within the writer's published `publishedSamples` bound.
+ * Uses an independent read-only FileHandle, positional readExact loop, placeholder-header
+ * support (0xffffffff), and guaranteed finally-close with zero temp files.
+ */
+export async function readOpenWavSampleSliceAsync(options: {
+	filePath: string
+	publishedSamples: number
+	loSample: number
+	hiSample: number
+}): Promise<OpenWavSampleSliceResult> {
+	const lo = Math.max(0, Math.floor(options.loSample))
+	const hi = Math.floor(options.hiSample)
+	if (hi <= lo) {
+		throw new SubstrateValidationError(
+			'INVALID_AUDIO_SLICE',
+			`Invalid open-WAV slice [${lo}, ${hi})`,
+		)
+	}
+	if (hi > options.publishedSamples) {
+		throw new SubstrateValidationError(
+			'AUDIO_SLICE_BEYOND_PUBLISHED',
+			`Requested slice end ${hi} exceeds published samples ${options.publishedSamples}`,
+		)
+	}
+
+	const fh = await open(options.filePath, 'r')
+	try {
+		const fstat = await fh.stat()
+		const requiredBytes = 44 + hi * COMPUTE_BLOCK_ALIGN
+		if (fstat.size < requiredBytes) {
+			throw new SubstrateValidationError(
+				'AUDIO_FILE_TRUNCATED',
+				`WAV file ${options.filePath} has ${fstat.size} bytes (< required ${requiredBytes} bytes)`,
+			)
+		}
+
+		// Validate RIFF/WAVE PCM16 mono 16kHz layout (accepts 0xffffffff streaming placeholder size)
+		const hdr = Buffer.allocUnsafe(44)
+		const hdrRead = await readExact(fh, hdr, 44, 0)
+		if (
+			hdrRead < 44 ||
+			hdr.toString('ascii', 0, 4) !== 'RIFF' ||
+			hdr.toString('ascii', 8, 12) !== 'WAVE' ||
+			hdr.toString('ascii', 12, 16) !== 'fmt ' ||
+			hdr.readUInt16LE(20) !== 1 ||
+			hdr.readUInt16LE(22) !== COMPUTE_TARGET_CHANNELS ||
+			hdr.readUInt32LE(24) !== COMPUTE_TARGET_SAMPLE_RATE ||
+			hdr.readUInt16LE(32) !== COMPUTE_BLOCK_ALIGN ||
+			hdr.readUInt16LE(34) !== COMPUTE_TARGET_BITS_PER_SAMPLE ||
+			hdr.toString('ascii', 36, 40) !== 'data'
+		) {
+			throw new SubstrateValidationError(
+				'INVALID_WAV_HEADER',
+				`Open WAV header mismatch in ${options.filePath}`,
+			)
+		}
+
+		const sampleCount = hi - lo
+		const byteLen = sampleCount * COMPUTE_BLOCK_ALIGN
+		const pcmBuf = Buffer.allocUnsafe(byteLen)
+		const readBytes = await readExact(fh, pcmBuf, byteLen, 44 + lo * COMPUTE_BLOCK_ALIGN)
+		if (readBytes < byteLen) {
+			throw new SubstrateValidationError(
+				'AUDIO_READ_TRUNCATED',
+				`Short read on open WAV (${readBytes}/${byteLen} bytes at sample ${lo})`,
+			)
+		}
+
+		const pcm16 = new Int16Array(sampleCount)
+		let sumSq = 0
+		let peak = 0
+		for (let i = 0; i < sampleCount; i++) {
+			const sample = pcmBuf.readInt16LE(i * 2)
+			pcm16[i] = sample
+			const norm = Math.abs(sample) / 32768
+			sumSq += norm * norm
+			if (norm > peak) peak = norm
+		}
+		const rms = Math.sqrt(sumSq / Math.max(1, sampleCount))
+		const wavBuffer = Buffer.concat([buildPcm16WavHeader(byteLen), pcmBuf])
+		const fileIdentity = `${fstat.dev}:${fstat.ino}`
+		return { wavBuffer, pcm16, loSample: lo, hiSample: hi, fileIdentity, rms, peak }
+	} finally {
+		await fh.close().catch(() => {})
+	}
 }
 
 export async function materializeWavChunkToTemp(

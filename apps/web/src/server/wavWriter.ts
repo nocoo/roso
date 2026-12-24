@@ -53,14 +53,43 @@ export function computePcmRmsLevel(pcm: Int16Array): number {
 	return Math.min(1, Number((rms * 3.2).toFixed(3)))
 }
 
+/** Raw unscaled [0..1] RMS and peak amplitude for speech/silence gating (never scaled by 3.2x). */
+export function computeRawPcmEnergy(pcm: Int16Array): { rms: number; peak: number } {
+	if (pcm.length === 0) return { rms: 0, peak: 0 }
+	let sumSq = 0
+	let peak = 0
+	for (let i = 0; i < pcm.length; i++) {
+		const norm = Math.abs(pcm[i] ?? 0) / 32768
+		sumSq += norm * norm
+		if (norm > peak) peak = norm
+	}
+	return { rms: Math.sqrt(sumSq / pcm.length), peak }
+}
+
+function writeAllSync(fd: number, buf: Buffer, position: number): void {
+	let written = 0
+	while (written < buf.length) {
+		const n = writeSync(fd, buf, written, buf.length - written, position + written)
+		if (n <= 0) {
+			throw new Error(
+				`Short write to WAV fd at offset ${position + written} (${written}/${buf.length} bytes)`,
+			)
+		}
+		written += n
+	}
+}
+
 export class IncrementalWavWriter {
 	private fd: number | null
 	private dataBytes = 0
+	private broken = false
+	private readonly filePath: string
 	private readonly sampleRate: number
 	private readonly channels: number
 	private readonly headerBuf = Buffer.alloc(WAV_HEADER_BYTES)
 
 	constructor(filePath: string, sampleRate = 16000, channels = 1, options?: { append?: boolean }) {
+		this.filePath = filePath
 		this.sampleRate = sampleRate
 		this.channels = channels
 		if (options?.append && existsSync(filePath)) {
@@ -102,22 +131,49 @@ export class IncrementalWavWriter {
 	}
 
 	private writeStreamingHeader(): void {
-		if (this.fd === null) return
+		if (this.fd === null || this.broken) return
 		writeWavHeaderInto(this.headerBuf, STREAMING_SIZE_PLACEHOLDER, this.sampleRate, this.channels)
-		writeSync(this.fd, this.headerBuf, 0, WAV_HEADER_BYTES, 0)
+		writeAllSync(this.fd, this.headerBuf, 0)
 	}
 
 	flushHeader(): void {
-		if (this.fd === null) return
+		if (this.fd === null || this.broken) return
 		writeWavHeaderInto(this.headerBuf, this.dataBytes, this.sampleRate, this.channels)
-		writeSync(this.fd, this.headerBuf, 0, WAV_HEADER_BYTES, 0)
+		writeAllSync(this.fd, this.headerBuf, 0)
 	}
 
 	appendPcm16(pcm: Int16Array): void {
-		if (this.fd === null || pcm.length === 0) return
+		if (this.fd === null || this.broken || pcm.length === 0) return
 		const buf = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength)
-		writeSync(this.fd, buf, 0, buf.length, WAV_HEADER_BYTES + this.dataBytes)
-		this.dataBytes += buf.length
+		try {
+			writeAllSync(this.fd, buf, WAV_HEADER_BYTES + this.dataBytes)
+			this.dataBytes += buf.length
+		} catch (err) {
+			this.broken = true
+			throw err
+		}
+	}
+
+	/** Explicitly zero muted/disabled audio ranges in stored PCM so muted speech never persists on disk. */
+	appendZeroSilence(sampleCount: number): void {
+		if (this.fd === null || this.broken || sampleCount <= 0) return
+		const byteLength = sampleCount * this.channels * 2
+		const zeros = Buffer.alloc(byteLength)
+		try {
+			writeAllSync(this.fd, zeros, WAV_HEADER_BYTES + this.dataBytes)
+			this.dataBytes += byteLength
+		} catch (err) {
+			this.broken = true
+			throw err
+		}
+	}
+
+	get path(): string {
+		return this.filePath
+	}
+
+	get isBroken(): boolean {
+		return this.broken
 	}
 
 	get samplesWritten(): number {

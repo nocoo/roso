@@ -856,7 +856,10 @@ describe('STT and LLM Providers', () => {
 			await langOnlySession.close()
 
 			await gatewayManagedMai.transcribeFile({ wavPath })
-			assert.deepEqual(capturedBatchDefs[0]?.enhancedMode, { enabled: true })
+			assert.deepEqual(capturedBatchDefs[0]?.enhancedMode, {
+				enabled: true,
+				modelOptions: { timestamps: 'word', transcribeStyle: 'clean' },
+			})
 			await assert.rejects(
 				() => gatewayManagedMai.transcribeFile({ wavPath }),
 				/MAI batch HTTP 502/,
