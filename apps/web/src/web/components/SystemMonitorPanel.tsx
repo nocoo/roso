@@ -74,19 +74,12 @@ const CATEGORY_META: Record<
 		icon: typeof Scissors
 	}
 > = {
-	atd: {
-		label: 'ATD 分段',
-		labelEn: 'ATD Split',
-		shortLabel: 'ATD',
-		shortLabelEn: 'ATD',
-		icon: Scissors,
-	},
 	batch: {
 		label: 'Batch 精校',
 		labelEn: 'Batch Calibrate',
 		shortLabel: '精校',
 		shortLabelEn: 'Batch',
-		icon: Sparkles,
+		icon: Scissors,
 	},
 	diarization: {
 		label: '说话人分离',
@@ -142,7 +135,7 @@ const CATEGORY_META: Record<
 
 const FILTER_ORDER: readonly ConsoleFilterKind[] = [
 	'all',
-	'atd',
+	'batch',
 	'diarization',
 	'audio_jev',
 	'workspace',
@@ -222,18 +215,18 @@ function compactNodeLabel(label: string): string {
 		case '兜底分段':
 		case '规则兜底':
 			return '兜底'
-		case '声学就绪':
-			return '就绪'
-		case '续说暂缓':
-			return '续说'
-		case '短应答':
-			return '应答'
-		case 'ATD Ready':
-			return 'Ready'
-		case 'Resumed':
-			return 'Hold'
-		case 'Rule Fallback':
-			return 'Rule'
+		case '已上屏':
+			return '上屏'
+		case '精校中':
+			return '精校'
+		case '流式降级':
+			return '降级'
+		case '待恢复':
+			return '恢复'
+		case 'Settled':
+			return 'OK'
+		case 'Calibrating':
+			return 'Run'
 		case 'Connected':
 			return 'On'
 		case 'Standby':
@@ -716,7 +709,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 		[open, tab, telemetry, filter],
 	)
 
-	const atdStats = summary.categoryStats.atd
+	const batchStats = summary.categoryStats.batch
 	const latestIconMeta = summary.latestEntry ? CATEGORY_META[summary.latestEntry.kind] : null
 	const sparkTone =
 		perfView.fpsSeverity === 'danger' ? 'danger' : perfView.fpsSeverity === 'warn' ? 'warn' : 'ok'
@@ -804,7 +797,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 										{ key: 'helper', code: 'HLP', name: 'Helper', node: summary.subsystems.helper },
 										{ key: 'stt', code: 'STT', name: 'STT', node: summary.subsystems.stt },
 										{ key: 'llm', code: 'LLM', name: 'LLM', node: summary.subsystems.llm },
-										{ key: 'atd', code: 'ATD', name: 'ATD', node: summary.subsystems.atd },
+										{ key: 'batch', code: 'BCH', name: 'Batch', node: summary.subsystems.batch },
 									] as const
 								).map((item) => (
 									<div
@@ -1167,21 +1160,23 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 									})}
 								</div>
 
-								{(filter === 'all' || filter === 'atd') && atdStats.total > 0 ? (
+								{(filter === 'all' || filter === 'batch') && batchStats.total > 0 ? (
 									<div className="flex flex-wrap items-center gap-1.5 rounded-basalt-md bg-basalt-muted/40 px-2.5 py-1.5 text-basalt-xs">
 										<Scissors className="size-basalt-icon-sm shrink-0 text-basalt-link" />
 										<span className="font-medium text-basalt-foreground">
-											{t('ATD 分段决策', 'ATD Turn Detection')}
+											{t('Batch 精校上屏', 'Batch Timeline Calibration')}
 										</span>
 										<Badge tone="success">
-											{t('完句分段', 'Split')} {atdStats.split}
+											{t('精校上屏', 'Settled')} {batchStats.ok}
 										</Badge>
-										<Badge tone="warning">
-											{t('续说暂缓', 'Resumed')} {atdStats.wait}
-										</Badge>
-										{atdStats.error > 0 || atdStats.fallback > 0 ? (
+										{batchStats.fallback > 0 ? (
+											<Badge tone="warning">
+												{t('流式降级', 'Fallback')} {batchStats.fallback}
+											</Badge>
+										) : null}
+										{batchStats.error > 0 ? (
 											<Badge tone="danger">
-												{t('兜底', 'Fallback')} {atdStats.error + atdStats.fallback}
+												{t('待恢复', 'Unresolved')} {batchStats.error}
 											</Badge>
 										) : null}
 									</div>

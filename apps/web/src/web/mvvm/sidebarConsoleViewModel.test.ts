@@ -25,13 +25,7 @@ const reachableHealth: AudioIntelHealth = {
 		ready: true,
 		model: 'nemotron-3-diarization-8bit',
 		activeSessions: 1,
-		vramMb: 20_480,
-	},
-	turnDetection: {
-		ready: true,
-		model: 'fish-atd',
-		activeSessions: 1,
-		vramMb: 5_120,
+		vramMb: 25_600,
 	},
 	audioJev: {
 		ready: true,
@@ -133,9 +127,9 @@ describe('sidebarConsoleViewModel', () => {
 		const telemetry: AiTelemetryEntry[] = [
 			{
 				id: 't1',
-				kind: 'atd',
-				status: 'wait',
-				label: 'ATD 检测到续说，暂缓分段',
+				kind: 'batch',
+				status: 'ok',
+				label: 'Batch 精校上屏',
 				latencyMs: 82,
 				at: '2026-12-21T10:00:00.000Z',
 			},
@@ -201,9 +195,9 @@ describe('sidebarConsoleViewModel', () => {
 			telemetry: [
 				{
 					id: 't2',
-					kind: 'atd',
+					kind: 'batch',
 					status: 'fallback',
-					label: 'ATD timeout',
+					label: 'Batch fallback',
 					latencyMs: 1800,
 					at: '2026-12-21T10:01:00.000Z',
 				},
@@ -415,11 +409,11 @@ describe('sidebarConsoleViewModel', () => {
 
 		// 3. Fresh realtime latency spike triggers alert, then clears once > 60s old
 		const rtSpike: AiTelemetryEntry = {
-			id: 'atd-spike',
+			id: 'batch-spike',
 			at: '2026-12-23T02:59:50.000Z',
-			kind: 'atd',
+			kind: 'batch',
 			status: 'ok',
-			label: 'ATD 响应慢',
+			label: 'Batch 响应慢',
 			latencyMs: 1800,
 		}
 		const freshRtSummary = summarizeSystemMonitor({

@@ -1,6 +1,6 @@
 # 02 · 音频采集、MAI 实时转录与 AI Workspace 编排
 
-> 本文档定义 `roso` 从 macOS 双轨采集、Daemon 后台常驻保活、经 Larky Gateway 转发的 `MAI-Transcribe-2 / 2.5` 实时转录，到按需翻译、Magpie `group/workflow` 驱动的周期性 Workspace 演进与**「用户划选写 Note → AI 定向修订」**完整技术流水线。
+> 本文档定义 `roso` 从 macOS 双轨采集、Daemon 后台常驻保活、经 Larky Gateway 转发的 `MAI-Transcribe-2 / 2.5` Buffer-to-Batch 双轨转录与上屏，到按需翻译、Magpie `group/workflow` 驱动的周期性 Workspace 演进与**「用户划选写 Note → AI 定向修订」**完整技术流水线。Buffer-to-Batch 实时时间线架构详设见 [06-buffer-to-batch-timeline.md](./06-buffer-to-batch-timeline.md)。
 
 ---
 
@@ -69,13 +69,15 @@ stateDiagram-v2
      - **不传多语种 `locales` 数组**：`enhancedMode` 指定模型时传超过 1 个 locale 会返回 HTTP 400 `"Enhanced mode with model requires at most one locale."`；**直接省略 `locales` 字段**即可原生激活 65 语种自动识别（LID）与中英混说（Code-Switching），自动为每句标注 `"locale": "zh"` / `"en"` 与毫秒级 `offsetMilliseconds`。
      - **热词注入字段为 `phraseList.phrases`**：将工作区 `glossary.md` 热词表直接映射进 `phraseList.phrases`（最高支持 10,000 词），实测对专有名词拼写与连字符格式纠偏立竿见影。
 
-### 2.3 非破坏式多轨时间线（NLE）、Kiwy 样本级分离与会后定向精修
+### 2.3 Buffer-to-Batch 时间线与非破坏式多轨模型（Schema v13）
 
-1. **四层职责与非破坏式多轨模型（Schema v12）**：
-   - **采集与原声层**：`mic`（我）与 `remote`（远端）独立落盘 `16kHz / Mono / Int16LE` WAV，各自维护单调样本轴与不可变 **Take 0 词片块（`meeting_media_blocks`）**；实时 STT 仅提供稳定词片与临时草稿（`hypothesis`），绝不承载切分状态机或强制 200ms 截断。
-   - **Kiwy 本地声学层（`diarization/default`）**：Daemon 通过 `[uint64 LE startSample][Int16LE PCM]` 二进制帧流式推送至 `WS ws://127.0.0.1:37070/v1/audio/diarization/realtime`，接收不可变样本级 `Batch(seq, lo, hi, activity, assignments)`（Nemotron 活动区间 + 本地 ECAPA-TDNN 验证器，缺权重时诚实输出 `voice = null`，绝不伪造顺序 ID）；并支持通过 `POST /v1/audio/decisions`（`audio-decision/default`）异步补充语气/冲突标签。Rosō 仓内零 Python ML 代码与权重。
-   - **纯函数合成器与轨道优先级（`meeting_timeline_lanes`）**：所有编辑与推演以独立轨道落库（`asset` / `acoustic.diar` / `cut.auto` / `cut.ai` / `cut.user` / `timing.align` / `take.asr` / `take.external` / `text.user`），按 `cut.user > cut.ai > cut.auto` 局部覆盖并由纯函数 `composeTimeline()` 投影到只读物化表 `transcript_turns` 与 `transcript.md`。内部诊断分（`confidence` / `flags`）严格留在后端，永不暴露给前端界面。
-   - **会后低置信度定向精修（10s 首关预算）**：录制封口并校验 WAV `pcmSha256` 后，仅针对未受批注/Workspace 引用锁保护（Fence）且低置信度或 `mixed` 的局部窗口（上限 12 窗、单窗 ≤ 15s、总计 ≤ 180s）按需调用 Kiwy `diarization/default` 与 `alignment/default` 写入 `cut.ai` / `timing.align`，未命中或超时则无损保留实时稿；支持基于候选菜单的 `choose_transcript_edit({ candidateId })` 与按需单段 `take.asr` 无损替换。
+完整架构设计、水位规划、隐私边界与退化矩阵见 [06-buffer-to-batch-timeline.md](./06-buffer-to-batch-timeline.md)。核心职责分层如下：
+
+1. **四层职责与非破坏式多轨模型（Schema v13）**：
+   - **采集与原声层**：`mic`（我）与 `remote`（远端）独立落盘 `16kHz / Mono / Int16LE` WAV，打开期支持基于 `pread` 的开放态原声切片与授权区间追踪（`muted` 静音/闭麦区间以零块写回 `meeting_capture_journal`，绝不越过闭麦边界拼接）。
+   - **缓冲与批量上屏层（Buffer-to-Batch）**：实时流式 STT 仅驱动顶部非持久化实时字幕舞台（`LiveStageBuffer`），并为 `TrackWatermarkBuffer` 提供句末标点与静默信号；触发点到达时，`MeetingBatchCoordinator` 从开放 WAV 精确截取带左上下文的授权片段，提交至 `MAI-Transcribe-2.5`（或 `local_only` 隐私下的本机 `Kiwy` Batch STT），经 `TimelinePublisher` 原子写入不可变 **Take 0 块（`meeting_media_blocks`）**、多轨车道与 `meeting_capture_journal`，实现标点、说话人分离与专词一步到位。已彻底移除常驻本地 ATD（`turn-detection/default`）、ForcedAligner（`alignment/default`）与停录 10s 返工引擎。
+   - **Kiwy 本地声学层（`diarization/default`）**：Daemon 通过 `[uint64 LE startSample][Int16LE PCM]` 二进制帧流式推送至 `WS ws://127.0.0.1:37070/v1/audio/diarization/realtime`（Nemotron 约 `142 MB` 常驻显存，较移除 ATD 前下降 ~97%），提供轻量级换人边界线索与声纹匹配；并支持通过 `POST /v1/audio/decisions`（`audio-decision/default`）按需异步补充语气/冲突标签。Rosō 仓内零 Python ML 代码与权重。
+   - **纯函数合成器与按需局部重转录**：所有编辑与推演以独立轨道落库（`asset` / `acoustic.diar` / `cut.auto` / `cut.ai` / `cut.user` / `timing.align` / `take.asr` / `take.external` / `text.user`），由纯函数 `composeTimeline()` 投影到只读物化表 `transcript_turns` 与 `transcript.md`；内部诊断分（`confidence` / `flags`）严格留在后端。用户仍可在复盘时通过 `compute/localizedAsr.ts` 对任意受保护外单段（支持 ≤ 120s 分片）按需发起局部 `take.asr` 重转录。
 2. **物化持久化与派生刷新**：实时阶段优先单事务写入 `meeting_media_blocks` + `meeting_timeline_lanes` + `transcript_turns`，将全量 `transcript.md` 与 FTS 派生刷新延后至封口或显式导出：
 
 ```markdown

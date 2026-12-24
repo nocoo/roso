@@ -1,6 +1,6 @@
 # 05 · 开放会议平台、MCP 协议与全周期演进设计
 
-> 本文档定义 `roso` 作为**开放 AI-Native 会议基座（Open Meeting Substrate）**的产品演进方向与工程契约：围绕**会前（Pre-meeting）→ 会中（In-meeting）→ 会后（Post-meeting）**全生命周期组织能力，通过 **MCP（Model Context Protocol）** 与轻量 HTTP/CLI 接口向外部 Agent 与自动化脚本双向开放，并坚持**克制字段、高可扩展（YAGNI）**的演进原则。配套总览见 [01-architecture.md](./01-architecture.md)、[02-audio-and-ai-pipeline.md](./02-audio-and-ai-pipeline.md) 与 [04-plugin-system.md](./04-plugin-system.md)。
+> 本文档定义 `roso` 作为**开放 AI-Native 会议基座（Open Meeting Substrate）**的产品演进方向与工程契约：围绕**会前（Pre-meeting）→ 会中（In-meeting）→ 会后（Post-meeting）**全生命周期组织能力，通过 **MCP（Model Context Protocol）** 与轻量 HTTP/CLI 接口向外部 Agent 与自动化脚本双向开放，并坚持**克制字段、高可扩展（YAGNI）**的演进原则。配套总览见 [01-architecture.md](./01-architecture.md)、[02-audio-and-ai-pipeline.md](./02-audio-and-ai-pipeline.md)、[04-plugin-system.md](./04-plugin-system.md) 与 [06-buffer-to-batch-timeline.md](./06-buffer-to-batch-timeline.md)。
 
 ---
 
@@ -33,7 +33,7 @@ flowchart LR
         MCP["Embedded MCP Endpoint<br/>(POST /mcp · Streamable HTTP JSON-RPC 2.0)"]
         HTTP["Stateless Substrate REST API<br/>(/api/meetings/*, /audio, /compute/transcribe, /transcript, /notes, /documents/*)"]
         Core["单写者状态与无状态计算内核<br/>Stage-Free CRUD + Capture Lock + Bounded Compute"]
-        Vault["本地存储双核<br/>roso.sqlite (Schema v12 NLE) + .md / audio/"]
+        Vault["本地存储双核<br/>roso.sqlite (Schema v13 NLE + Journal) + .md / audio/"]
         MCP -->|"Allowlisted Loopback HTTP Only"| HTTP
         HTTP <--> Core <--> Vault
     end
@@ -86,7 +86,7 @@ flowchart LR
 2. **音频描述与无状态纯计算二次 ASR**：
    - `GET /api/meetings/:id/audio`：零副作用检查 `mic`/`remote` 轨道是否具备本地可计算的 PCM16 16kHz WAV（区分 `local_wav` / `local_m4a` / `remote_blob` / `missing`，绝不触发云端懒下载），返回 `durationMs`、`audioEtag` 与 `configuredEngines`；
    - `POST /api/meetings/:id/compute/transcribe`：**100% 无状态纯计算**（零会议/逐字稿/同步写操作，仅记录 `usage_events`）。支持 `track`（`mic`\|`remote`）、`engine`（`mai`\|`kiwy`\|`gemini`）、`fromMs`/`toMs`（单次上限 30 分钟）、`hotwords`、`language`。按静音窗口切分 `<= 10 MiB` 临时 WAV 片（`0600`，`finally` 必清理），受有界信号量保护（并发 2、排队 6，超限返回 `429 COMPUTE_BUSY`），客户端断连即刻 `AbortSignal` 取消。
-   - **数据驻留透明**：`kiwy` 仅走本机 Loopback（`:37070/v1`）；`mai` 与 `gemini` 会将切片发送至用户已配置的外部云端网关。
+   - **数据驻留透明与隐私守卫**：`kiwy` 仅走本机 Loopback（`:37070/v1`）；`mai` 与 `gemini` 会将切片发送至用户已配置的外部云端网关。对 `privacyMode === 'local_only'` 的会议，云端引擎请求一律 fail-closed 返回 `403 AUDIO_CLOUD_FORBIDDEN`，且云端同步引擎禁止上传其音频文件（`0` 字节出境，见 [06-buffer-to-batch-timeline.md](./06-buffer-to-batch-timeline.md)）。
 3. **版本化子资源（CAS 乐观锁，冲突返回 `409` 含 `currentRevision`）**：
    - `GET / PUT / PATCH /api/meetings/:id/transcript`：`PUT` 强制 `ifMatchRevision` + `completeSnapshot: true`（默认防误删音轨，需显式 `allowTrackDrop: true`）；`PATCH` 支持 `update_turn` / `delete_turn` / `insert_turn` / `replace_window`（`1..500` ops）；实时录制中一律返回 `409 RECORDING_ACTIVE`；
    - `GET / PUT /api/meetings/:id/notes`：`PUT` 强制 `ifMatchRevision`，原子同步 `notes` 与 `workspace.executiveSummary`、继承历史待办 `done` 状态并清除 `notesStale`；

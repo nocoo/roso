@@ -7,7 +7,7 @@ import { describe, it } from 'node:test'
 import { WebSocketServer } from 'ws'
 import { OpenPlatformConflictError, OpenPlatformNotFoundError } from '../shared/contextSections.ts'
 import type { LiveWsEvent, TranscriptTurn, WorkspaceDocument } from '../shared/types.ts'
-import type { AtdTickEvent, DiarizationEvent } from './audioIntel.ts'
+import type { DiarizationEvent } from './audioIntel.ts'
 import type { LiveTranslateStreamCallbacks, LiveTranslateStreamSession } from './liveTranslate.ts'
 import {
 	applyWorkspaceToolCall,
@@ -19,7 +19,6 @@ import {
 	formatSpeakerWithEntities,
 	hasFarewellSignal,
 	isCrossTrackEcho,
-	isSafeTranscriptRefinement,
 	MeetingOrchestrator,
 	normalizeRosoProgress,
 	parseClockToMs,
@@ -1018,30 +1017,19 @@ describe('MeetingOrchestrator', () => {
 			const endedOrphaned = await orch.endMeeting(orphaned.id)
 			assert.equal(endedOrphaned.durationSec, 4)
 
-			// Safe transcript refinement guardrails and periodic semantic paragraph splitting
-			assert.equal(isSafeTranscriptRefinement('今天讨论新架构', ''), false)
-			assert.equal(isSafeTranscriptRefinement('今天讨论新架构以及落地节奏', '简短'), false)
-			assert.equal(
-				isSafeTranscriptRefinement(
-					'呃今天我们主要讨论一下新版本架构，然后下一步落地灰度。',
-					'今天我们主要讨论一下新版本架构。\n\n然后下一步落地灰度。',
-				),
-				true,
-			)
-
-			const refineMtg = vault.createMeeting({ title: '语义分段测试', mode: 'mic' })
-			vault.appendOrUpdateTurn(refineMtg.id, {
+			const cursorMtg = vault.createMeeting({ title: '增量游标推进测试', mode: 'mic' })
+			vault.appendOrUpdateTurn(cursorMtg.id, {
 				id: 't-long',
 				at: '00:00:05',
 				track: 'mic',
 				speaker: '我',
-				text: '呃、今天我们先把本地双库架构的核心设计讲清楚，然后我们再看下一阶段语音识别的整体方案。',
+				text: '今天我们先把本地双库架构的核心设计讲清楚，然后看下一阶段语音识别方案。',
 				translation: 'First we clarify dual-sqlite design.',
 				startMs: 5000,
 				endMs: 12000,
 				final: true,
 			})
-			vault.appendOrUpdateTurn(refineMtg.id, {
+			vault.appendOrUpdateTurn(cursorMtg.id, {
 				id: 't-short',
 				at: '00:00:14',
 				track: 'mic',
@@ -1052,14 +1040,11 @@ describe('MeetingOrchestrator', () => {
 				final: true,
 			})
 
-			await orch.runWorkspaceJob(refineMtg.id)
-			const afterRefine = vault.getMeeting(refineMtg.id)
-			assert.equal(afterRefine?.turns[0]?.refined, true)
-			assert.equal(afterRefine?.turns[0]?.translation, 'First we clarify dual-sqlite design.')
-			assert.ok(afterRefine?.turns[0]?.text.includes('\n\n'))
-			assert.ok(!afterRefine?.turns[0]?.text.includes('呃、'))
-			assert.equal(afterRefine?.rosoProgress?.lastProcessedTurnId, 't-short')
-			assert.equal(afterRefine?.rosoProgress?.incrementalRunsSinceConsolidation, 1)
+			await orch.runWorkspaceJob(cursorMtg.id)
+			const afterCursor = vault.getMeeting(cursorMtg.id)
+			assert.equal(afterCursor?.turns[0]?.translation, 'First we clarify dual-sqlite design.')
+			assert.equal(afterCursor?.rosoProgress?.lastProcessedTurnId, 't-short')
+			assert.equal(afterCursor?.rosoProgress?.incrementalRunsSinceConsolidation, 1)
 
 			await orch.closeAll()
 			vault.close()
@@ -1158,7 +1143,7 @@ describe('MeetingOrchestrator', () => {
 		assert.equal(delta1.deltaCount, 3)
 		assert.equal(delta1.processedThroughTurn?.id, 't-5')
 		assert.match(delta1.promptText, /\[context \| t-1/)
-		assert.match(delta1.promptText, /\[needs-refine \| t-3/)
+		assert.match(delta1.promptText, /\[t-3 \|/)
 		assert.equal(
 			selectDeltaTurnsForPrompt(sampleTurns, {
 				...defProg,
@@ -1252,24 +1237,6 @@ describe('MeetingOrchestrator', () => {
 							id: 'c-rt1',
 							name: 'read_transcript',
 							arguments: { fromId: 't-1', toId: 't-3', query: 'magpie', limit: 5 },
-						})
-						await runCall({
-							id: 'c-ref1',
-							name: 'refine_transcript_turn',
-							arguments: {
-								turnId: 't-2',
-								text: '已经把这一句长文本完整切分好了。\n\n包含两段语义内容方便阅读。',
-							},
-						})
-						await runCall({
-							id: 'c-ref-bad',
-							name: 'refine_transcript_turn',
-							arguments: { turnId: 't-2', text: '太短' },
-						})
-						await runCall({
-							id: 'c-ref-miss',
-							name: 'refine_transcript_turn',
-							arguments: { turnId: 'missing', text: 'whatever text' },
 						})
 						await runCall({
 							id: 'c-rep',
@@ -1398,8 +1365,6 @@ describe('MeetingOrchestrator', () => {
 			assert.match(afterCons?.turns[0]?.text ?? '', /MagpieGateway/)
 			assert.match(afterCons?.turns[0]?.translation ?? '', /MagpieGateway/)
 			assert.match(afterCons?.notes.overview ?? '', /MagpieGateway/)
-			assert.ok(afterCons?.turns[1]?.text.includes('\n\n'))
-			assert.equal(afterCons?.turns[1]?.refined, true)
 			const readTranscriptResult = toolResults.find((r) => r.name === 'read_transcript')?.result as
 				{ returned?: number } | undefined
 			assert.equal(readTranscriptResult?.returned, 2)
@@ -1955,192 +1920,6 @@ describe('MeetingOrchestrator', () => {
 				?.turns.find((t) => t.text.includes('Other track Alice must remain untouched'))
 			assert.equal(renamedTurn?.speaker, 'Bob')
 			assert.equal(micTurn?.speaker, 'Alice')
-		} finally {
-			await orch?.closeAll()
-			vault?.close()
-			rmSync(dir, { recursive: true, force: true })
-		}
-	})
-
-	it('wires Fish ATD telemetry, reconnects on drop, and skips Audio-Jev on backchannels without issuing STT cut commands', async () => {
-		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-atd-'))
-		let vault: WorkspaceVault | undefined
-		let orch: MeetingOrchestrator | undefined
-		try {
-			vault = new WorkspaceVault(dir)
-			const mtg = vault.createMeeting({ title: 'ATD 联动测试', mode: 'remote' })
-			const events: LiveWsEvent[] = []
-			let sttEmit: ((ev: SttTranscriptEvent) => void) | undefined
-			let atdTick: ((tick: AtdTickEvent) => void) | undefined
-			let atdClose: ((info: { code: number; intentional: boolean }) => void) | undefined
-			let atdConnects = 0
-			let audioJevCalls = 0
-			let pushedSamples = 0
-
-			const fakeStt: SttProvider = {
-				id: 'atd-fake-stt',
-				capabilities: {
-					supportsStreaming: true,
-					supportsDiarization: false,
-					supportsHotwords: false,
-					supportedLanguages: ['zh'],
-				},
-				async createStreamSession(opts) {
-					if (opts.track === 'remote') sttEmit = opts.onEvent
-					return {
-						pushPcm() {},
-						commit() {},
-						async close() {},
-					}
-				},
-			}
-
-			orch = new MeetingOrchestrator({
-				vault,
-				getSttProvider: () => fakeStt,
-				getLlmProvider: () => new MockLlmProvider(),
-				getTurnDetectionClient: async ({ onTick, onClose }) => {
-					atdConnects += 1
-					atdTick = onTick
-					atdClose = onClose
-					return {
-						pushPcm(pcm) {
-							pushedSamples += pcm.length
-						},
-						reset() {},
-						async close() {},
-						isOpen: () => true,
-					}
-				},
-				analyzeTurnParalinguistics: async () => {
-					audioJevCalls += 1
-					return {
-						emotion: 'calm',
-						emotionLabel: 'Calm / Neutral',
-						emotionConfidence: 0.9,
-						conflictScore: 0.1,
-						hesitationScore: 0.1,
-						urgencyScore: 0.1,
-					}
-				},
-				onEvent: (ev) => events.push(ev),
-				periodicIntervalMs: 60_000,
-			})
-
-			await orch.startMeeting(mtg.id)
-			assert.equal(atdConnects, 1)
-			orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(1600).fill(500))
-			assert.equal(pushedSamples, 1600)
-
-			atdTick?.({
-				type: 'tick',
-				chunk: 1,
-				endMs: 320,
-				token: 'resumed',
-				pEot: 0.1,
-				pSpeak: 0.9,
-				stepMs: 28,
-				events: [{ type: 'resumed', how: 'model' }],
-			})
-			atdTick?.({
-				type: 'tick',
-				chunk: 2,
-				endMs: 640,
-				token: 'turn_end',
-				pEot: 0.94,
-				pSpeak: 0.03,
-				stepMs: 30,
-				events: [{ type: 'turn_end', trigger: 'model' }],
-			})
-			assert.ok(
-				events.some(
-					(e) =>
-						e.type === 'telemetry_event' && e.entry.kind === 'atd' && e.entry.status === 'wait',
-				),
-			)
-			assert.ok(
-				events.some(
-					(e) =>
-						e.type === 'telemetry_event' && e.entry.kind === 'atd' && e.entry.status === 'split',
-				),
-			)
-
-			// Backchannel-only acoustic window skips Audio-Jev even if turn >= 2.5s
-			atdTick?.({
-				type: 'tick',
-				chunk: 3,
-				endMs: 960,
-				token: 'backchannel',
-				pEot: 0.1,
-				pSpeak: 0.2,
-				stepMs: 25,
-				events: [],
-			})
-			sttEmit?.({
-				type: 'final',
-				track: 'remote',
-				speakerLabel: '远端',
-				text: '嗯嗯好的我明白了继续吧',
-				startMs: 0,
-				endMs: 3000,
-			})
-			await new Promise((r) => setTimeout(r, 30))
-			assert.equal(audioJevCalls, 0)
-
-			// Substantive speech triggers Audio-Jev
-			atdTick?.({
-				type: 'tick',
-				chunk: 4,
-				endMs: 1280,
-				token: 'speak',
-				pEot: 0.05,
-				pSpeak: 0.95,
-				stepMs: 27,
-				events: [],
-			})
-			sttEmit?.({
-				type: 'final',
-				track: 'remote',
-				speakerLabel: '远端',
-				text: '我们需要立即确认本周的上线发布计划',
-				startMs: 3200,
-				endMs: 6500,
-			})
-			await new Promise((r) => setTimeout(r, 30))
-			assert.equal(audioJevCalls, 1)
-
-			// Unexpected close reconnects
-			atdClose?.({ code: 1011, intentional: false })
-			await new Promise((r) => setTimeout(r, 20))
-			assert.equal(atdConnects, 2)
-
-			// Dual mode attaches ATD tracks sequentially to avoid cold-start worker races
-			const atdOrder: string[] = []
-			const dualOrch = new MeetingOrchestrator({
-				vault,
-				getSttProvider: () => fakeStt,
-				getLlmProvider: () => new MockLlmProvider(),
-				getTurnDetectionClient: async ({ track }) => {
-					atdOrder.push(`start:${track}`)
-					if (track === 'mic') await new Promise((r) => setTimeout(r, 15))
-					atdOrder.push(`end:${track}`)
-					return {
-						pushPcm() {},
-						reset() {},
-						async close() {},
-						isOpen: () => true,
-					}
-				},
-				onEvent: () => {},
-				periodicIntervalMs: 60_000,
-			})
-			try {
-				const mtgDual = vault.createMeeting({ title: 'ATD 双轨顺序测试', mode: 'dual' })
-				await dualOrch.startMeeting(mtgDual.id)
-				assert.deepEqual(atdOrder, ['start:mic', 'end:mic', 'start:remote', 'end:remote'])
-			} finally {
-				await dualOrch.closeAll()
-			}
 		} finally {
 			await orch?.closeAll()
 			vault?.close()
@@ -3172,7 +2951,7 @@ describe('MeetingOrchestrator', () => {
 		}
 	})
 
-	it('filters noisy ATD telemetry, keeps remote third_party Audio-Jev, and admits live delta streams through NLE TrackCapture', async () => {
+	it('admits live delta streams through NLE TrackCapture and gates Audio-Jev by duration and text length', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-seg-regress-'))
 		try {
 			const vault = new WorkspaceVault(dir)
@@ -3197,22 +2976,11 @@ describe('MeetingOrchestrator', () => {
 				},
 			}
 
-			const atdCallbacks: Partial<Record<'mic' | 'remote', (tick: AtdTickEvent) => void>> = {}
 			const audioJevTracks: Array<'mic' | 'remote'> = []
-			const events: LiveWsEvent[] = []
 			const orch = new MeetingOrchestrator({
 				vault,
 				getSttProvider: () => fakeStt,
 				getLlmProvider: () => new MockLlmProvider(),
-				getTurnDetectionClient: async ({ track, onTick }) => {
-					atdCallbacks[track] = onTick
-					return {
-						pushPcm() {},
-						reset() {},
-						async close() {},
-						isOpen: () => true,
-					}
-				},
 				analyzeTurnParalinguistics: async ({ track }) => {
 					audioJevTracks.push(track)
 					return {
@@ -3224,75 +2992,17 @@ describe('MeetingOrchestrator', () => {
 						urgencyScore: 0.1,
 					}
 				},
-				onEvent: (ev) => events.push(ev),
+				onEvent: () => {},
 				periodicIntervalMs: 60_000,
 			})
 
-			const m = vault.createMeeting({ title: '分段与ATD回归', scene: '周会', mode: 'dual' })
+			const m = vault.createMeeting({
+				title: '实时入轨与声学过滤回归',
+				scene: '周会',
+				mode: 'dual',
+			})
 			await orch.startMeeting(m.id)
 
-			// 1. Low-pEot turn_end and same-tick turn_start+turn_end are ignored; resumed emits telemetry
-			atdCallbacks.remote?.({
-				type: 'tick',
-				chunk: 1,
-				token: 'speak',
-				events: [{ type: 'turn_end', trigger: 'model' }],
-				pEot: 0.0028,
-				pSpeak: 0.95,
-				endMs: 1000,
-				stepMs: 12,
-			})
-			atdCallbacks.remote?.({
-				type: 'tick',
-				chunk: 2,
-				token: 'speak',
-				events: [{ type: 'turn_start' }, { type: 'turn_end', trigger: 'model' }],
-				pEot: 0.85,
-				pSpeak: 0.9,
-				endMs: 1320,
-				stepMs: 11,
-			})
-			atdCallbacks.remote?.({
-				type: 'tick',
-				chunk: 3,
-				token: 'resumed',
-				events: [{ type: 'resumed', how: 'model' }],
-				pEot: 0.1,
-				pSpeak: 0.88,
-				endMs: 1640,
-				stepMs: 10,
-			})
-			assert.equal(
-				events.some((e) => e.type === 'telemetry_event' && e.entry.status === 'split'),
-				false,
-			)
-			assert.ok(
-				events.some((e) => e.type === 'telemetry_event' && e.entry.label === 'ATD 检测到续说'),
-			)
-
-			// 2. Remote third_party ticks do NOT suppress Audio-Jev, while mic third_party ticks DO
-			atdCallbacks.remote?.({
-				type: 'tick',
-				chunk: 4,
-				token: 'third_party',
-				events: [],
-				pEot: 0.02,
-				pSpeak: 0.8,
-				endMs: 2000,
-				stepMs: 9,
-			})
-			atdCallbacks.mic?.({
-				type: 'tick',
-				chunk: 1,
-				token: 'third_party',
-				events: [],
-				pEot: 0.02,
-				pSpeak: 0.8,
-				endMs: 2000,
-				stepMs: 9,
-			})
-
-			// 3. Stream live remote deltas with real voiced PCM + 2s admission age -> committed as NLE block
 			for (let i = 0; i < 30; i++) {
 				orch.ingestPcmFrame(m.id, 'remote', createTone(1600))
 				orch.ingestPcmFrame(m.id, 'mic', createTone(1600))
@@ -3305,19 +3015,18 @@ describe('MeetingOrchestrator', () => {
 				startMs: 0,
 				endMs: 3000,
 			})
-			// Advance 2.2s so block becomes ready (Kiwy diarizer offline -> no stall!)
 			for (let i = 0; i < 22; i++) {
 				orch.ingestPcmFrame(m.id, 'remote', new Int16Array(1600).fill(0))
 			}
 
-			// Mic turn with only third_party ticks -> Audio-Jev skipped even when >= 2.5s
+			// Short backchannel (< 2.5s / < 8 chars) skips Audio-Jev cleanly
 			emitMic?.({
 				type: 'final',
 				track: 'mic',
 				speakerLabel: '我',
-				text: 'Background noise from hallway.',
+				text: '嗯嗯好的',
 				startMs: 0,
-				endMs: 3000,
+				endMs: 1200,
 			})
 
 			await new Promise((r) => setTimeout(r, 40))
@@ -3331,12 +3040,10 @@ describe('MeetingOrchestrator', () => {
 				'We migrated the Messages API so latency dropped across every tier.',
 			)
 			assert.equal(remoteTurns[0]?.speaker, '远端')
-			// Verify NLE storage was populated directly on Take 0
 			const timeline = vault.loadMeetingTimeline(m.id)
 			assert.ok(timeline.blocks.some((b) => b.track === 'remote'))
 			assert.ok(timeline.clips.some((c) => c.track === 'remote' && c.kind === 'cut.auto'))
 
-			// Remote third_party turn WAS analyzed by Audio-Jev; mic third_party turn was skipped
 			assert.ok(audioJevTracks.includes('remote'))
 			assert.equal(audioJevTracks.includes('mic'), false)
 
@@ -4671,205 +4378,13 @@ describe('MeetingOrchestrator', () => {
 		}
 	})
 
-	it('runs targeted low-confidence first-close repair during endMeeting while honoring citation fences and revision CAS', async () => {
-		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-repair-'))
-		const vault = new WorkspaceVault(dir)
-		let emitRemote!: (ev: SttTranscriptEvent) => void
-		let diarCalls = 0
-		const manualStt: SttProvider = {
-			id: 'manual-stt',
-			capabilities: {
-				supportsStreaming: true,
-				supportsDiarization: false,
-				supportsHotwords: false,
-				supportedLanguages: ['zh', 'en'],
-			},
-			async createStreamSession(opts) {
-				if (opts.track === 'remote') emitRemote = opts.onEvent
-				return { pushPcm() {}, commit() {}, async close() {} }
-			},
-		}
-		const events: LiveWsEvent[] = []
-		const orch = new MeetingOrchestrator({
-			vault,
-			getSttProvider: () => manualStt,
-			getLlmProvider: () => new MockLlmProvider(),
-			diarizeRepairClip: async ({ wavBuffer }) => {
-				diarCalls += 1
-				const samples = Math.floor((wavBuffer.byteLength - 44) / 2)
-				return {
-					model: 'nemotron-3-diarization-8bit',
-					durationSec: samples / 16_000,
-					sampleRate: 16_000,
-					samples,
-					activity: [[0, samples, 'e0:s0']],
-					assignments: [['e0:s0', '远端-1']],
-				}
-			},
-			onEvent: (ev) => events.push(ev),
-			periodicIntervalMs: 60_000,
-		})
-
-		try {
-			const mtg = vault.createMeeting({ title: '会后低置信度修复验证', mode: 'remote' })
-			await orch.startMeeting(mtg.id)
-			// Feed 2s speech + 2.2s silence without live diarization -> admitted as uncovered voice=null
-			for (let i = 0; i < 20; i++) {
-				orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
-			}
-			emitRemote({
-				type: 'delta',
-				track: 'remote',
-				speakerLabel: '远端',
-				text: '第一句缺少实时声纹覆盖。',
-				startMs: 0,
-				endMs: 0,
-			})
-			for (let i = 0; i < 22; i++) {
-				orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(1600).fill(0))
-			}
-			// Feed second uncovered turn and fence it with a user annotation so repair MUST skip it
-			for (let i = 0; i < 20; i++) {
-				orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
-			}
-			emitRemote({
-				type: 'delta',
-				track: 'remote',
-				speakerLabel: '远端',
-				text: '第二句已被批注引用锁定。',
-				startMs: 0,
-				endMs: 0,
-			})
-			for (let i = 0; i < 22; i++) {
-				orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(1600).fill(0))
-			}
-			const beforeEnd = vault.getMeeting(mtg.id)!
-			assert.equal(beforeEnd.turns.length, 2)
-			assert.equal(beforeEnd.turns[0]!.speaker, '远端')
-			assert.equal(beforeEnd.turns[1]!.speaker, '远端')
-
-			vault.upsertAnnotation({
-				id: 'ann-fence-1',
-				meetingId: mtg.id,
-				scope: 'transcript',
-				targetId: beforeEnd.turns[1]!.id,
-				quote: '第二句',
-				note: '保留此句',
-				status: 'pending',
-				createdAt: new Date().toISOString(),
-			})
-
-			const ended = await orch.endMeeting(mtg.id)
-			assert.equal(diarCalls, 1)
-			// Turn 1 repaired non-destructively via cut.ai -> '远端-1'; Turn 2 protected by fence -> stays '远端'
-			assert.equal(ended.turns[0]!.speaker, '远端-1')
-			assert.equal(ended.turns[1]!.speaker, '远端')
-			assert.equal('confidence' in ended.turns[0]!, false)
-			assert.equal('flags' in ended.turns[0]!, false)
-			const tl = vault.loadMeetingTimeline(mtg.id)
-			assert.ok(tl.clips.some((c) => c.kind === 'cut.ai'))
-			assert.ok(tl.clips.some((c) => c.kind === 'acoustic.diar' && c.key.startsWith('rev-')))
-		} finally {
-			await orch.closeAll()
-			vault.close()
-			rmSync(dir, { recursive: true, force: true })
-		}
-	})
-
-	it('isolates WAV/repair I/O errors during endMeeting so workspace consolidation and notes still complete', async () => {
-		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-repair-io-'))
-		const vault = new WorkspaceVault(dir)
-		let emitRemote!: (ev: SttTranscriptEvent) => void
-		const manualStt: SttProvider = {
-			id: 'manual-stt',
-			capabilities: {
-				supportsStreaming: true,
-				supportsDiarization: false,
-				supportsHotwords: false,
-				supportedLanguages: ['zh'],
-			},
-			async createStreamSession(opts) {
-				if (opts.track === 'remote') emitRemote = opts.onEvent
-				return { pushPcm() {}, commit() {}, async close() {} }
-			},
-		}
-		const orch = new MeetingOrchestrator({
-			vault,
-			getSttProvider: () => manualStt,
-			getLlmProvider: () => new MockLlmProvider(),
-			diarizeRepairClip: async () => {
-				throw new Error('simulated repair crash')
-			},
-			periodicIntervalMs: 60_000,
-		})
-		try {
-			const mtg = vault.createMeeting({ title: 'WAV异常隔离测试', mode: 'remote' })
-			await orch.startMeeting(mtg.id)
-			for (let i = 0; i < 20; i++) orch.ingestPcmFrame(mtg.id, 'remote', createTone(1600))
-			emitRemote({
-				type: 'delta',
-				track: 'remote',
-				speakerLabel: '远端',
-				text: '测试异常隔离流程。',
-				startMs: 0,
-				endMs: 0,
-			})
-			for (let i = 0; i < 22; i++) {
-				orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(1600).fill(0))
-			}
-			// Remove remote.wav right before endMeeting to exercise missing/corrupt WAV path
-			const remoteWav = vault.audioPath(mtg.dirName, 'remote')
-			rmSync(remoteWav, { force: true })
-
-			const ended = await orch.endMeeting(mtg.id)
-			assert.equal(ended.status, 'completed')
-			assert.ok(ended.notes.overview.length > 0, 'notes synthesis must still complete')
-			assert.equal(ended.turns.length, 1)
-		} finally {
-			await orch.closeAll()
-			vault.close()
-			rmSync(dir, { recursive: true, force: true })
-		}
-	})
-
-	it('wires choose_transcript_edit in post-meeting review job and exposes preview/apply localized take.asr with commit guards', async () => {
+	it('exposes preview/apply localized take.asr with commit guards and protects active take/cut.ai lanes', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-review-tools-'))
 		const vault = new WorkspaceVault(dir)
-		let seenToolNames: string[] = []
-		let seenPrompt = ''
-		const toolResults: Array<{ name: string; res: unknown }> = []
-
-		const reviewLlm: LlmProvider = {
-			id: 'review-test-llm',
-			modelName: 'review-test-llm',
-			async generateText() {
-				return JSON.stringify({ overview: 'OK', decisions: [], actions: [] })
-			},
-			async generateWithTools(opts) {
-				seenToolNames = opts.tools.map((t) => t.name)
-				seenPrompt = opts.userPrompt
-				// 1. Apply valid candidate C1
-				const r1 = await opts.executeTool({
-					id: 'call-1',
-					name: 'choose_transcript_edit',
-					arguments: { candidateId: 'C1' },
-				})
-				toolResults.push({ name: 'C1', res: r1 })
-				// 2. Second overlapping choice on same seam MUST be rejected!
-				const r2 = await opts.executeTool({
-					id: 'call-2',
-					name: 'choose_transcript_edit',
-					arguments: { candidateId: 'C2' },
-				})
-				toolResults.push({ name: 'C2-overlap', res: r2 })
-				return { text: 'Reviewed.', toolCalls: [] }
-			},
-		}
-
 		const orch = new MeetingOrchestrator({
 			vault,
 			getSttProvider: () => new MockSttProvider(),
-			getLlmProvider: () => reviewLlm,
+			getLlmProvider: () => new MockLlmProvider(),
 			transcribeRepairClip: async () => ({
 				text: '可以吗？',
 				model: 'stt/default',
@@ -4878,7 +4393,7 @@ describe('MeetingOrchestrator', () => {
 		})
 
 		try {
-			const mtg = vault.createMeeting({ title: '复盘菜单与局部重识别测试', mode: 'remote' })
+			const mtg = vault.createMeeting({ title: '局部重识别与受保护轨测试', mode: 'remote' })
 			const wavPath = vault.audioPath(mtg.dirName, 'remote')
 			const pcm = createTone(32_000)
 			const wavBuf = Buffer.allocUnsafe(44 + pcm.byteLength)
@@ -4918,10 +4433,10 @@ describe('MeetingOrchestrator', () => {
 						{ id: 't-1', at: 0, voice: '远端-1', confidence: 0.9, flags: [] },
 						{
 							id: 't-2',
-							at: 2,
+							at: 3,
 							voice: '远端-2',
-							confidence: 0.52,
-							flags: ['no_punct', 'ambiguous'],
+							confidence: 0.85,
+							flags: [],
 						},
 					],
 				},
@@ -4931,18 +4446,18 @@ describe('MeetingOrchestrator', () => {
 						at: '00:00',
 						track: 'remote',
 						speaker: '远端-1',
-						text: '可以',
+						text: '可以吗？',
 						startMs: 0,
-						endMs: 600,
+						endMs: 1000,
 						final: true,
 					},
 					{
 						id: 't-2',
-						at: '00:00',
+						at: '00:01',
 						track: 'remote',
 						speaker: '远端-2',
-						text: '吗？可以。',
-						startMs: 600,
+						text: '可以。',
+						startMs: 1000,
 						endMs: 2000,
 						final: true,
 					},
@@ -4950,52 +4465,13 @@ describe('MeetingOrchestrator', () => {
 			})
 			vault.sealTrackAsset(mtg.id, 'remote', wavPath)
 			vault.updateMeetingStatus(mtg.id, { status: 'completed', durationSec: 2 })
-			// Seed processed progress + existing notes so choose_transcript_edit rewinds past cursor and sets notesStale
-			vault.saveNotes(mtg.id, {
-				overview: 'Initial summary',
-				decisions: [],
-				actions: [],
-				risks: [],
-				chapters: [],
-			})
-			vault.saveRosoProgress(mtg.id, {
-				lastProcessedTurnId: 't-2',
-				lastProcessedTurnSeq: 2,
-				incrementalRunsSinceConsolidation: 0,
-				turnsSinceConsolidation: 0,
-				charsSinceConsolidation: 0,
-				annotationsSinceConsolidation: 0,
-				lastRunAt: new Date().toISOString(),
-				lastConsolidatedAt: new Date().toISOString(),
-			})
 
-			// 1. Post-meeting consolidation exposes choose_transcript_edit, executes transactionally, and PRESERVES rewind + notesStale
-			await orch.runWorkspaceJob(mtg.id, undefined, { forceConsolidation: true })
-			assert.ok(seenToolNames.includes('choose_transcript_edit'))
-			assert.match(seenPrompt, /REPAIR_CANDIDATES/)
-			assert.equal((toolResults[0]?.res as { ok?: boolean })?.ok, true)
-			assert.deepEqual(toolResults[1]?.res, { ok: false, error: 'OVERLAPPING_CHOICE' })
-			const afterMenu = vault.getMeeting(mtg.id)!
-			assert.equal(afterMenu.turns[0]!.text, '可以吗？')
-			assert.equal(afterMenu.turns[1]!.text, '可以。')
-			assert.equal(
-				afterMenu.rosoProgress?.lastProcessedTurnSeq,
-				0,
-				'consolidation must preserve transcript rewind cursor after menu edit',
-			)
-			assert.equal(
-				afterMenu.rosoProgress?.notesStale,
-				true,
-				'consolidation must preserve notesStale after menu edit',
-			)
-
-			// 2. On-demand localized re-ASR preview -> stale revision rejected -> fence rejected -> valid apply succeeds
+			// On-demand localized re-ASR preview -> stale revision rejected -> fence rejected -> valid apply succeeds
 			const preview = await orch.previewLocalizedAsrTake(mtg.id, 't-1')
 			assert.equal(preview.ok, true)
 			if (preview.ok) {
 				assert.equal(preview.originalText, '可以吗？')
 				assert.equal(preview.previewText, '可以吗？')
-				// Stale revision rejected
 				await assert.rejects(
 					() =>
 						orch.applyLocalizedAsrTake(mtg.id, {
@@ -5004,7 +4480,6 @@ describe('MeetingOrchestrator', () => {
 						}),
 					/STALE_REVISION|does not match/,
 				)
-				// Fence added after preview blocks commit at apply time!
 				vault.upsertAnnotation({
 					id: 'ann-late-fence',
 					meetingId: mtg.id,
@@ -5023,7 +4498,6 @@ describe('MeetingOrchestrator', () => {
 						}),
 					/FENCED_TURN_PROTECTED|cited/,
 				)
-				// Preview on unfenced turn t-2 applies cleanly
 				const preview2 = await orch.previewLocalizedAsrTake(mtg.id, 't-2')
 				assert.equal(preview2.ok, true)
 				if (preview2.ok) {
@@ -5038,27 +4512,6 @@ describe('MeetingOrchestrator', () => {
 					assert.ok(tlAfter.clips.some((c) => c.kind === 'take.asr'))
 					assert.equal(tlAfter.blocks[0]!.pieces.join(''), '可以吗？可以。')
 
-					// Replacing existing cut.ai key whose stored base covers fenced t-1 MUST throw FENCED_TURN_PROTECTED!
-					assert.throws(
-						() =>
-							vault.applyTimelineClipEdits(mtg.id, {
-								upserts: [
-									{
-										track: 'remote',
-										kind: 'cut.ai',
-										key: 'ai-0-5',
-										basis: 'b',
-										value: {
-											base: [3, pieces.length],
-											starts: [{ id: 't-2', at: 3, voice: '远端-2', confidence: 0.9, flags: [] }],
-										},
-									},
-								],
-								source: 'ai',
-							}),
-						(err: unknown) =>
-							err instanceof OpenPlatformConflictError && err.code === 'FENCED_TURN_PROTECTED',
-					)
 					assert.throws(
 						() =>
 							vault.applyTimelineClipEdits(mtg.id, {
@@ -5082,90 +4535,6 @@ describe('MeetingOrchestrator', () => {
 							err instanceof OpenPlatformConflictError && err.code === 'PROTECTED_ROW_OVERLAP',
 					)
 				}
-			}
-
-			// 3. Timed-out write-lock acquisition in first-close repair MUST NOT write when lock releases later
-			const mtgLock = vault.createMeeting({ title: '写锁超时取消修复测试', mode: 'remote' })
-			const lockWav = vault.audioPath(mtgLock.dirName, 'remote')
-			writeFileSync(lockWav, wavBuf)
-			const lockPieces = tokenizeLosslessPieces('未覆盖句。')
-			vault.admitLiveBlock(mtgLock.id, {
-				block: {
-					track: 'remote',
-					seq: 1,
-					region: 0,
-					first: 0,
-					pcm: [0, 32_000],
-					pieces: lockPieces,
-					est: lockPieces.map((_, i) => [
-						Math.round((i * 32_000) / lockPieces.length),
-						Math.round(((i + 1) * 32_000) / lockPieces.length),
-					]),
-				},
-				autoPlan: {
-					base: [0, lockPieces.length],
-					starts: [{ id: 't-l1', at: 0, voice: null, confidence: 0.25, flags: ['uncovered'] }],
-				},
-				projectedTurns: [
-					{
-						id: 't-l1',
-						at: '00:00',
-						track: 'remote',
-						speaker: '远端',
-						text: '未覆盖句。',
-						startMs: 0,
-						endMs: 2000,
-						final: true,
-					},
-				],
-			})
-			vault.sealTrackAsset(mtgLock.id, 'remote', lockWav)
-			const orchLock = new MeetingOrchestrator({
-				vault,
-				getSttProvider: () => new MockSttProvider(),
-				getLlmProvider: () => new MockLlmProvider(),
-				diarizeRepairClip: async () => ({
-					model: 'nemotron',
-					durationSec: 2,
-					sampleRate: 16_000,
-					samples: 32_000,
-					activity: [[0, 32_000, 's0']],
-					assignments: [['s0', '远端-1']],
-				}),
-				periodicIntervalMs: 60_000,
-			})
-			try {
-				let releaseLock!: () => void
-				const holdLock = orchLock.runWithMeetingWriteLock(
-					mtgLock.id,
-					() =>
-						new Promise<void>((r) => {
-							releaseLock = r
-						}),
-				)
-				const t0 = performance.now()
-				await (
-					orchLock as unknown as {
-						runFirstCloseRepairIfAvailable: (
-							id: string,
-							gen?: number,
-							budgetMs?: number,
-						) => Promise<void>
-					}
-				).runFirstCloseRepairIfAvailable(mtgLock.id, undefined, 80)
-				assert.ok(performance.now() - t0 < 350, 'repair must stop waiting at lock deadline')
-				releaseLock()
-				await holdLock
-				// Give queued lock callback a tick to run and prove it is cancelled without writing
-				await new Promise((r) => setTimeout(r, 30))
-				const afterLock = vault.getMeeting(mtgLock.id)!
-				assert.equal(afterLock.turns[0]!.speaker, '远端')
-				assert.equal(
-					vault.loadMeetingTimeline(mtgLock.id).clips.some((c) => c.kind === 'cut.ai'),
-					false,
-				)
-			} finally {
-				await orchLock.closeAll()
 			}
 
 			// 4. Unfenced cut.ai supporting active take.asr: AI deletion, disjoint-base replacement,

@@ -890,7 +890,7 @@ export interface SystemMonitorSummary {
 		stt: SubsystemNodeSummary
 		llm: SubsystemNodeSummary
 		translation: SubsystemNodeSummary
-		atd: SubsystemNodeSummary
+		batch: SubsystemNodeSummary
 		audioIntel: SubsystemNodeSummary
 	}
 	categoryStats: Record<AiTelemetryKind, TelemetryCategoryStats>
@@ -916,7 +916,7 @@ export function isRecentTelemetry(
 }
 
 const TELEMETRY_KINDS: readonly AiTelemetryKind[] = [
-	'atd',
+	'batch',
 	'stt',
 	'diarization',
 	'audio_jev',
@@ -1015,50 +1015,38 @@ export function summarizeSystemMonitor(input: {
 	const audioIntelEnabled = Boolean(
 		input.settings?.audioIntel.enabled && input.settings.audioIntel.profile !== 'off',
 	)
-	const atdProfileActive = Boolean(
-		audioIntelEnabled &&
-		(input.settings?.audioIntel.profile === 'lite' ||
-			input.settings?.audioIntel.profile === 'full'),
-	)
-	const atdReady = Boolean(
-		input.audioIntelHealth?.reachable && input.audioIntelHealth.turnDetection.ready,
-	)
-	const atdLatest = categoryStats.atd.latest
-	const atdRunning =
-		categoryStats.atd.running > 0 || (input.audioIntelHealth?.turnDetection.activeSessions ?? 0) > 0
-	let atdStatus: SubsystemHealth = atdProfileActive ? (atdReady ? 'ok' : 'idle') : 'ok'
-	let atdLabel = isMockStt
-		? t('模拟跳过', 'Mock')
-		: atdProfileActive && atdReady
-			? t('就绪', 'Ready')
-			: t('规则兜底', 'Rule Fallback')
-	if (atdLatest) {
-		if (atdLatest.status === 'wait') {
-			atdStatus = 'busy'
-			atdLabel = t('续说暂缓', 'Resumed')
-		} else if (atdLatest.status === 'split') {
-			atdStatus = 'ok'
-			atdLabel = t('已分段', 'Split')
-		} else if (atdLatest.status === 'ok') {
-			atdStatus = 'ok'
-			atdLabel = t('短应答', 'Backchannel')
-		} else if (
-			(atdLatest.status === 'fallback' || atdLatest.status === 'error') &&
-			isRecentTelemetry(atdLatest, input.nowMs)
-		) {
-			atdStatus = 'error'
-			atdLabel = t('规则兜底', 'Fallback')
+	const batchProviderMode = input.settings?.stt.batchProvider ?? 'auto'
+	const batchLatest = categoryStats.batch.latest
+	const batchRunning = categoryStats.batch.running > 0
+	const batchModelMeta = isMockStt
+		? 'Mock'
+		: batchProviderMode === 'kiwy' || input.settings?.stt.privacyRoute === 'local_only'
+			? 'Kiwy'
+			: isMaiStt
+				? 'MAI-2.5'
+				: 'Gemini'
+	let batchStatus: SubsystemHealth = sttReady ? 'ok' : 'idle'
+	let batchLabel = isMockStt ? t('模拟跳过', 'Mock') : t('就绪', 'Ready')
+	if (batchRunning) {
+		batchStatus = 'busy'
+		batchLabel = t('精校中', 'Calibrating')
+	} else if (batchLatest) {
+		if (batchLatest.status === 'fallback') {
+			batchStatus = 'ok'
+			batchLabel = t('流式降级', 'Fallback')
+		} else if (batchLatest.status === 'error' && isRecentTelemetry(batchLatest, input.nowMs)) {
+			batchStatus = 'error'
+			batchLabel = t('待恢复', 'Retry')
+		} else if (batchLatest.status === 'ok') {
+			batchStatus = 'ok'
+			batchLabel = t('已上屏', 'Settled')
 		}
-	} else if (atdRunning) {
-		atdStatus = 'busy'
-		atdLabel = t('监听中', 'Listening')
 	}
 
 	const diarRunning =
 		categoryStats.diarization.running > 0 ||
 		categoryStats.audio_jev.running > 0 ||
-		(input.audioIntelHealth?.diarization.activeSessions ?? 0) > 0 ||
-		(input.audioIntelHealth?.turnDetection.activeSessions ?? 0) > 0
+		(input.audioIntelHealth?.diarization.activeSessions ?? 0) > 0
 	const diarError =
 		(categoryStats.diarization.latest?.status === 'error' &&
 			isRecentTelemetry(categoryStats.diarization.latest, input.nowMs)) ||
@@ -1070,7 +1058,6 @@ export function summarizeSystemMonitor(input: {
 	} else if (input.audioIntelHealth?.reachable) {
 		const totalVram = Math.round(
 			(input.audioIntelHealth.diarization.vramMb || 0) +
-				(input.audioIntelHealth.turnDetection.vramMb || 0) +
 				(input.audioIntelHealth.audioJev.vramMb || 0),
 		)
 		const vramLabel =
@@ -1101,7 +1088,7 @@ export function summarizeSystemMonitor(input: {
 	const anyBusy =
 		llmRunning ||
 		trRunning ||
-		atdRunning ||
+		batchRunning ||
 		sttRunning ||
 		diarRunning ||
 		input.telemetry.some((t) => t.status === 'running')
@@ -1147,10 +1134,10 @@ export function summarizeSystemMonitor(input: {
 				label: trLabel,
 				meta: shortTrModel,
 			},
-			atd: {
-				status: atdStatus,
-				label: atdLabel,
-				meta: atdProfileActive && atdReady ? 'ATD' : 'Rules',
+			batch: {
+				status: batchStatus,
+				label: batchLabel,
+				meta: batchModelMeta,
 			},
 			audioIntel: audioIntelNode,
 		},
@@ -1167,7 +1154,7 @@ export function summarizeSystemMonitor(input: {
 export type LiveStageModelState = 'busy' | 'ok' | 'wait' | 'error' | 'idle'
 
 export type LiveAgentCapsuleKey =
-	'stt' | 'diarization' | 'audio_jev' | 'atd' | 'workspace' | 'translation'
+	'stt' | 'diarization' | 'audio_jev' | 'batch' | 'workspace' | 'translation'
 
 export interface LiveStageModelChip {
 	key: LiveAgentCapsuleKey
@@ -1185,7 +1172,7 @@ export interface LiveStageModelsSummary {
 	stt: LiveStageModelChip
 	diarization?: LiveStageModelChip
 	audioJev?: LiveStageModelChip
-	atd: LiveStageModelChip
+	batch: LiveStageModelChip
 	workspace: LiveStageModelChip
 	translation: LiveStageModelChip
 }
@@ -1207,21 +1194,21 @@ export function deriveLiveStageModels(input: {
 	let latestStt: AiTelemetryEntry | undefined
 	let latestDiarization: AiTelemetryEntry | undefined
 	let latestAudioJev: AiTelemetryEntry | undefined
-	let latestAtd: AiTelemetryEntry | undefined
+	let latestBatch: AiTelemetryEntry | undefined
 	let latestWorkspace: AiTelemetryEntry | undefined
 	let latestTranslation: AiTelemetryEntry | undefined
 	for (const entry of input.telemetry) {
 		if (entry.kind === 'stt' && !latestStt) latestStt = entry
 		else if (entry.kind === 'diarization' && !latestDiarization) latestDiarization = entry
 		else if (entry.kind === 'audio_jev' && !latestAudioJev) latestAudioJev = entry
-		else if (entry.kind === 'atd' && !latestAtd) latestAtd = entry
+		else if (entry.kind === 'batch' && !latestBatch) latestBatch = entry
 		else if (entry.kind === 'workspace' && !latestWorkspace) latestWorkspace = entry
 		else if (entry.kind === 'translation' && !latestTranslation) latestTranslation = entry
 		if (
 			latestStt &&
 			latestDiarization &&
 			latestAudioJev &&
-			latestAtd &&
+			latestBatch &&
 			latestWorkspace &&
 			latestTranslation
 		) {
@@ -1352,64 +1339,52 @@ export function deriveLiveStageModels(input: {
 		}
 	}
 
-	const atdWanted = Boolean(
-		audioIntelOn &&
-		(input.settings?.audioIntel.profile === 'lite' ||
-			input.settings?.audioIntel.profile === 'full'),
-	)
-	const atdReady = Boolean(
-		input.audioIntelHealth?.reachable && input.audioIntelHealth.turnDetection.ready,
-	)
-	const atdModel =
-		latestAtd?.model ||
-		(atdWanted
-			? input.audioIntelHealth?.turnDetection.model ||
-				input.settings?.audioIntel.turnDetectionModel ||
-				'turn-detection/default'
-			: t('规则兜底分段', 'Rule-Based Splitter'))
-	let atdState: LiveStageModelState = atdWanted && atdReady ? 'ok' : 'idle'
-	let atdStatusText = isMockStt
-		? t('模拟模式', 'Mock')
-		: atdWanted && atdReady
-			? t('声学就绪', 'ATD Ready')
-			: t('规则兜底', 'Rule Fallback')
-	let atdDetail = isMockStt
-		? t('本地模拟分段', 'Local mock segmentation')
-		: atdWanted
-			? t('Fish ATD 320ms 声学完句检测', 'Fish ATD 320ms acoustic turn detection')
-			: t('句号静置 + 静音时长兜底分段', 'Period settle + silence fallback splitter')
+	const isLocalBatch =
+		input.settings?.stt.batchProvider === 'kiwy' ||
+		input.settings?.stt.privacyRoute === 'local_only'
+	const batchModel =
+		latestBatch?.model ||
+		(isMockStt
+			? 'mock-batch'
+			: isLocalBatch
+				? input.settings?.stt.kiwyModel || 'stt/default'
+				: isMaiStt
+					? input.settings?.stt.maiFastModel || 'MAI-Transcribe-2.5'
+					: input.settings?.stt.batchModel || 'gemini-transcribe-1')
+	let batchState: LiveStageModelState = 'ok'
+	let batchStatusText = isMockStt ? t('模拟模式', 'Mock') : t('水位待命', 'Standby')
+	let batchDetail = isMockStt
+		? t('本地模拟上屏', 'Local mock timeline commits')
+		: t('音频水位缓冲 + Batch 词级精校上屏', 'Audio watermark buffer + word-level Batch commits')
 	if (input.paused) {
-		atdState = 'idle'
-		atdStatusText = t('已暂停', 'Paused')
-	} else if (latestAtd) {
-		if (latestAtd.status === 'running') {
-			atdState = 'busy'
-			atdStatusText = t('检测中', 'Active')
-			atdDetail = latestAtd.detail || latestAtd.label
-		} else if (latestAtd.status === 'wait') {
-			atdState = 'wait'
-			atdStatusText = t('续说暂缓', 'Resumed')
-			atdDetail =
-				latestAtd.detail || latestAtd.label || t('检测到续说，暂缓分段', 'Speaker resumed')
-		} else if (latestAtd.status === 'split' || latestAtd.status === 'ok') {
-			atdState = 'ok'
-			atdStatusText = latestAtd.status === 'ok' ? t('短应答', 'Backchannel') : t('已分段', 'Split')
-			atdDetail = latestAtd.detail || latestAtd.label || t('声学完句分段', 'Acoustic turn end')
-		} else if (latestAtd.status === 'fallback' || latestAtd.status === 'error') {
-			atdState = 'error'
-			atdStatusText = t('规则兜底', 'Fallback')
-			atdDetail =
-				latestAtd.detail || latestAtd.label || t('ATD 断连，回退规则分段', 'Rule fallback')
+		batchState = 'idle'
+		batchStatusText = t('已暂停', 'Paused')
+	} else if (latestBatch) {
+		if (latestBatch.status === 'running') {
+			batchState = 'busy'
+			batchStatusText = t('精校中', 'Calibrating')
+			batchDetail = latestBatch.detail || latestBatch.label
+		} else if (latestBatch.status === 'fallback') {
+			batchState = 'wait'
+			batchStatusText = t('流式降级', 'Fallback')
+			batchDetail =
+				latestBatch.detail ||
+				latestBatch.label ||
+				t('Batch 冷却中，已启用流式降级', 'Stream fallback')
+		} else if (latestBatch.status === 'error') {
+			batchState = 'error'
+			batchStatusText = t('区间待恢复', 'Unresolved')
+			batchDetail =
+				latestBatch.detail || latestBatch.label || t('等待恢复录音区间', 'Pending recovery')
+		} else {
+			batchState = 'ok'
+			batchStatusText = t('已精校上屏', 'Settled')
+			batchDetail = latestBatch.detail || latestBatch.label
 		}
-	} else if (
-		atdWanted &&
-		atdReady &&
-		(input.audioActive || (input.audioIntelHealth?.turnDetection.activeSessions ?? 0) > 0)
-	) {
-		atdState = 'busy'
-		atdStatusText = t('声学检测中', 'Streaming')
+	} else if (input.audioActive) {
+		batchState = 'busy'
+		batchStatusText = t('缓冲中', 'Buffering')
 	}
-	const atdVram = input.audioIntelHealth?.turnDetection.vramMb ?? 0
 
 	const llmModel = input.settings?.llm.model || latestWorkspace?.model || 'group/workflow'
 	const wsBusy = Boolean(input.aiStatus?.busy || latestWorkspace?.status === 'running')
@@ -1462,21 +1437,18 @@ export function deriveLiveStageModels(input: {
 		},
 		...(diarizationChip ? { diarization: diarizationChip } : {}),
 		...(audioJevChip ? { audioJev: audioJevChip } : {}),
-		atd: {
-			key: 'atd',
-			telemetryKind: 'atd',
-			label: t('分段', 'Split'),
-			title: t('ATD 声学分段 Agent', 'ATD Turn Detection Agent'),
-			model: atdModel,
-			state: atdState,
-			statusText: atdStatusText,
-			detail: atdDetail,
-			meta:
-				atdVram >= 1024
-					? `${(atdVram / 1024).toFixed(1)} GB VRAM`
-					: atdWanted && atdReady
-						? '320ms RT'
-						: t('句号 + 静音兜底', 'Period + silence fallback'),
+		batch: {
+			key: 'batch',
+			telemetryKind: 'batch',
+			label: t('精校', 'Batch'),
+			title: t('Batch 精校上屏 Agent', 'Batch Calibration Agent'),
+			model: batchModel,
+			state: batchState,
+			statusText: batchStatusText,
+			detail: batchDetail,
+			meta: isLocalBatch
+				? t('本机 Kiwy · 零出境', 'Local Kiwy')
+				: t('水位回退 · 词级时间', 'Watermark · Word timing'),
 		},
 		workspace: {
 			key: 'workspace',

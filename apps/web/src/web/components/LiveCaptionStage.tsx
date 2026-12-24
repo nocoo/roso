@@ -100,7 +100,7 @@ function agentCapsuleIcon(key: LiveStageModelChip['key']) {
 			return Users
 		case 'audio_jev':
 			return AudioLines
-		case 'atd':
+		case 'batch':
 			return Scissors
 		case 'workspace':
 			return Sparkles

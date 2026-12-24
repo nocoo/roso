@@ -512,9 +512,9 @@ describe('MVVM purity, standalone offline lifecycle, and extreme-workload perfor
 					entry: {
 						id: `tel-${frame}-${i % 5}`,
 						at: '2026-12-21T08:00:00.000Z',
-						kind: 'atd',
+						kind: 'batch',
 						status: 'ok',
-						label: `ATD frame ${frame} check ${i}`,
+						label: `Batch frame ${frame} check ${i}`,
 						latencyMs: 12,
 						meetingId: primaryId,
 					},

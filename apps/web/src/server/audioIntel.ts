@@ -22,33 +22,6 @@ export const AUDIO_JEV_EMOTION_CODES: Record<string, TurnEmotion> = {
 	'Anxious / Tense': 'anxious',
 }
 
-export type AtdEventType = 'turn_start' | 'eager' | 'resumed' | 'turn_end' | 'context_reset'
-
-export interface AtdParsedEvent {
-	type: AtdEventType
-	startMs?: number
-	trigger?: string
-	how?: string
-}
-
-export interface AtdTickEvent {
-	type: 'tick'
-	chunk: number
-	endMs: number
-	token: string
-	pEot: number
-	pSpeak: number
-	stepMs: number
-	events: AtdParsedEvent[]
-}
-
-export interface TurnDetectionStreamClient {
-	pushPcm(pcm16: Int16Array): void
-	reset(): void
-	close(): Promise<void>
-	isOpen(): boolean
-}
-
 export type DiarizationActivityTuple = readonly [lo: number, hi: number, run: string]
 export type DiarizationAssignmentTuple = readonly [run: string, voice: string | null]
 
@@ -325,9 +298,9 @@ export function shouldAnalyzeTurnAudio(turn: {
 	startMs: number
 	endMs: number
 	text: string
-	lowValueAcoustic?: boolean
+	overlap?: boolean
 }): boolean {
-	if (turn.lowValueAcoustic) return false
+	if (turn.overlap) return false
 	if (turn.endMs - turn.startMs < 2500) return false
 	const normalized = turn.text.replace(/[^\p{L}\p{N}]+/gu, '')
 	return normalized.length >= 8
@@ -440,151 +413,6 @@ export async function analyzeTurnAudio(options: {
 	}
 }
 
-export function buildTurnDetectionWsUrl(
-	kiwyBaseUrl: string,
-	options: {
-		meetingId: string
-		track: AudioTrack
-		model?: string
-		prerollChunks?: number
-	},
-): string {
-	const v1 = normalizeKiwyV1BaseUrl(kiwyBaseUrl)
-	const parsed = new URL(`${v1}/audio/turn-detection/realtime`)
-	parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:'
-	parsed.searchParams.set('model', options.model?.trim() || 'turn-detection/default')
-	parsed.searchParams.set('sr', '16000')
-	parsed.searchParams.set('preroll_chunks', String(options.prerollChunks ?? 4))
-	parsed.searchParams.set('session_id', `${options.meetingId}:${options.track}`)
-	return parsed.toString()
-}
-
-const VALID_ATD_EVENTS = new Set<AtdEventType>([
-	'turn_start',
-	'eager',
-	'resumed',
-	'turn_end',
-	'context_reset',
-])
-
-export function parseAtdTickEvent(raw: string): AtdTickEvent | null {
-	let parsed: Record<string, unknown>
-	try {
-		parsed = JSON.parse(raw) as Record<string, unknown>
-	} catch {
-		return null
-	}
-	if (parsed.type !== 'tick' || typeof parsed.token !== 'string') return null
-	const rawEvents = Array.isArray(parsed.events) ? parsed.events : []
-	const events: AtdParsedEvent[] = []
-	for (const ev of rawEvents) {
-		if (!ev || typeof ev !== 'object') continue
-		const rec = ev as Record<string, unknown>
-		const type = rec.type
-		if (typeof type !== 'string' || !VALID_ATD_EVENTS.has(type as AtdEventType)) continue
-		events.push({
-			type: type as AtdEventType,
-			...(typeof rec.start_ms === 'number' ? { startMs: rec.start_ms } : {}),
-			...(typeof rec.trigger === 'string' ? { trigger: rec.trigger } : {}),
-			...(typeof rec.how === 'string' ? { how: rec.how } : {}),
-		})
-	}
-	return {
-		type: 'tick',
-		chunk: typeof parsed.k === 'number' ? parsed.k : 0,
-		endMs: typeof parsed.end_ms === 'number' ? parsed.end_ms : 0,
-		token: parsed.token,
-		pEot: typeof parsed.p_eot === 'number' ? parsed.p_eot : 0,
-		pSpeak: typeof parsed.p_speak === 'number' ? parsed.p_speak : 0,
-		stepMs: typeof parsed.ms === 'number' ? parsed.ms : 0,
-		events,
-	}
-}
-
-export async function connectTurnDetectionStream(options: {
-	kiwyBaseUrl: string
-	model?: string
-	meetingId: string
-	track: AudioTrack
-	prerollChunks?: number
-	connectTimeoutMs?: number
-	onTick: (tick: AtdTickEvent) => void
-	onClose?: (info: { code: number; intentional: boolean }) => void
-}): Promise<TurnDetectionStreamClient> {
-	const url = buildTurnDetectionWsUrl(options.kiwyBaseUrl, {
-		meetingId: options.meetingId,
-		track: options.track,
-		model: options.model,
-		prerollChunks: options.prerollChunks,
-	})
-	const timeoutMs = options.connectTimeoutMs ?? 15000
-
-	const ws = await new Promise<WebSocket>((resolveWs, rejectWs) => {
-		const socket = new WebSocket(url, {
-			headers: { 'X-Kiwy-Caller': 'roso' },
-		})
-		const timer = setTimeout(() => {
-			socket.terminate()
-			rejectWs(new Error(`Kiwy ATD WS connect timeout (${timeoutMs}ms)`))
-		}, timeoutMs)
-
-		socket.once('open', () => {
-			clearTimeout(timer)
-			socket.send(JSON.stringify({ type: 'playing', value: false }))
-			resolveWs(socket)
-		})
-		socket.once('error', (err) => {
-			clearTimeout(timer)
-			rejectWs(err)
-		})
-	})
-
-	let closingIntentionally = false
-
-	ws.on('message', (data) => {
-		const tick = parseAtdTickEvent(data.toString())
-		if (tick) options.onTick(tick)
-	})
-
-	ws.on('close', (code) => {
-		options.onClose?.({ code, intentional: closingIntentionally })
-	})
-	ws.on('error', () => {
-		// Non-fatal ATD stream drop: period/silence backstop takes over cleanly
-	})
-
-	return {
-		pushPcm(pcm16) {
-			if (ws.readyState !== WebSocket.OPEN || pcm16.length === 0) return
-			const buf = Buffer.allocUnsafe(pcm16.byteLength)
-			Buffer.from(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength).copy(buf)
-			ws.send(buf)
-		},
-		reset() {
-			if (ws.readyState !== WebSocket.OPEN) return
-			ws.send(JSON.stringify({ type: 'reset' }))
-		},
-		async close() {
-			closingIntentionally = true
-			if (ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) return
-			await new Promise<void>((resolveClose) => {
-				const timer = setTimeout(() => {
-					ws.terminate()
-					resolveClose()
-				}, 800)
-				ws.once('close', () => {
-					clearTimeout(timer)
-					resolveClose()
-				})
-				ws.close()
-			})
-		},
-		isOpen() {
-			return ws.readyState === WebSocket.OPEN
-		},
-	}
-}
-
 export async function connectDiarizationStream(options: {
 	kiwyBaseUrl: string
 	model?: string
@@ -683,238 +511,6 @@ export async function connectDiarizationStream(options: {
 	}
 }
 
-export interface KiwyBatchDiarizationClipResult {
-	model: string
-	durationSec: number
-	sampleRate: number
-	samples: number
-	activity: DiarizationActivityTuple[]
-	assignments: DiarizationAssignmentTuple[]
-}
-
-/**
- * Call Kiwy POST /v1/audio/diarization on a sliced WAV clip (used by targeted post-meeting repair).
- */
-export async function diarizeAudioClip(options: {
-	kiwyBaseUrl: string
-	model?: string
-	wavBuffer: Buffer
-	prefix?: string
-	timeoutMs?: number
-	signal?: AbortSignal
-	fetchFn?: typeof fetch
-}): Promise<KiwyBatchDiarizationClipResult> {
-	if (options.signal?.aborted) {
-		throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
-	}
-	const v1 = normalizeKiwyV1BaseUrl(options.kiwyBaseUrl)
-	const fetchImpl = options.fetchFn ?? fetch
-	const form = new FormData()
-	form.append(
-		'file',
-		new Blob([new Uint8Array(options.wavBuffer)], { type: 'audio/wav' }),
-		'clip.wav',
-	)
-	form.append('model', options.model?.trim() || 'diarization/default')
-	if (options.prefix?.trim()) {
-		form.append('prefix', options.prefix.trim())
-	}
-	const timeoutSignal = AbortSignal.timeout(Math.max(1, options.timeoutMs ?? 10_000))
-	const requestSignal = options.signal
-		? AbortSignal.any([options.signal, timeoutSignal])
-		: timeoutSignal
-	const res = await fetchImpl(`${v1}/audio/diarization`, {
-		method: 'POST',
-		headers: { 'X-Kiwy-Caller': 'roso' },
-		body: form,
-		signal: requestSignal,
-	})
-	if (!res.ok) {
-		const errBody = (await res.json().catch(() => null)) as {
-			error?: { message?: string }
-		} | null
-		throw new Error(errBody?.error?.message || `Kiwy diarization HTTP ${res.status}`)
-	}
-	const body = (await res.json()) as {
-		model?: string
-		duration?: number
-		sampleRate?: number
-		samples?: number
-		activity?: unknown[]
-		assignments?: unknown[]
-	}
-	const activity: DiarizationActivityTuple[] = []
-	for (const row of Array.isArray(body.activity) ? body.activity : []) {
-		if (
-			Array.isArray(row) &&
-			row.length === 3 &&
-			typeof row[0] === 'number' &&
-			typeof row[1] === 'number' &&
-			typeof row[2] === 'string' &&
-			row[1] > row[0]
-		) {
-			activity.push([Math.round(row[0]), Math.round(row[1]), row[2]])
-		}
-	}
-	const assignments: DiarizationAssignmentTuple[] = []
-	for (const row of Array.isArray(body.assignments) ? body.assignments : []) {
-		if (
-			Array.isArray(row) &&
-			row.length === 2 &&
-			typeof row[0] === 'string' &&
-			(row[1] === null || typeof row[1] === 'string')
-		) {
-			assignments.push([row[0], row[1]])
-		}
-	}
-	return {
-		model: body.model || options.model || 'diarization/default',
-		durationSec: Number(body.duration ?? 0),
-		sampleRate: Number(body.sampleRate ?? 16000),
-		samples: Number(body.samples ?? 0),
-		activity,
-		assignments,
-	}
-}
-
-export interface KiwyAlignmentUnitResult {
-	text: string
-	startMs: number
-	endMs: number
-	startSec: number
-	endSec: number
-}
-
-export interface KiwyAlignmentDiagnostics {
-	unitCount: number
-	zeroDurationCount: number
-	clampedCount: number
-	monotonicRepaired: boolean
-	healthScore: number
-}
-
-export interface KiwyAlignmentClipResult {
-	model: string
-	durationSec: number
-	resolutionMs: number
-	speechOnsetMs: number | null
-	speechOffsetMs: number | null
-	units: KiwyAlignmentUnitResult[]
-	repaired: boolean
-	diagnostics: KiwyAlignmentDiagnostics
-}
-
-/**
- * Call Kiwy POST /v1/audio/alignments on a <= 300s WAV clip with exact lexical units.
- * Matches Kiwy's real AlignmentResponse wire schema (`words[{unit, startMs, endMs}]` and `diagnostics.monotonicRepaired`).
- */
-export async function alignAudioClip(options: {
-	kiwyBaseUrl: string
-	model?: string
-	wavBuffer: Buffer
-	units: readonly string[]
-	language?: string
-	timeoutMs?: number
-	signal?: AbortSignal
-	fetchFn?: typeof fetch
-}): Promise<KiwyAlignmentClipResult> {
-	if (options.signal?.aborted) {
-		throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
-	}
-	const v1 = normalizeKiwyV1BaseUrl(options.kiwyBaseUrl)
-	const fetchImpl = options.fetchFn ?? fetch
-	const form = new FormData()
-	form.append(
-		'file',
-		new Blob([new Uint8Array(options.wavBuffer)], { type: 'audio/wav' }),
-		'clip.wav',
-	)
-	form.append('model', options.model?.trim() || 'alignment/default')
-	form.append('units', JSON.stringify(options.units))
-	if (options.language?.trim()) {
-		form.append('language', options.language.trim())
-	}
-	const timeoutSignal = AbortSignal.timeout(Math.max(1, options.timeoutMs ?? 10_000))
-	const requestSignal = options.signal
-		? AbortSignal.any([options.signal, timeoutSignal])
-		: timeoutSignal
-	const res = await fetchImpl(`${v1}/audio/alignments`, {
-		method: 'POST',
-		headers: { 'X-Kiwy-Caller': 'roso' },
-		body: form,
-		signal: requestSignal,
-	})
-	if (!res.ok) {
-		const errBody = (await res.json().catch(() => null)) as {
-			error?: { message?: string }
-		} | null
-		throw new Error(errBody?.error?.message || `Kiwy alignment HTTP ${res.status}`)
-	}
-	const body = (await res.json()) as {
-		model?: string
-		duration?: number
-		resolutionMs?: number
-		speechOnsetMs?: number | null
-		speechOffsetMs?: number | null
-		words?: Array<{ unit?: string; startMs?: number; endMs?: number }>
-		diagnostics?: {
-			unitCount?: number
-			zeroDurationCount?: number
-			clampedCount?: number
-			monotonicRepaired?: boolean
-			healthScore?: number
-		}
-	}
-	const units: KiwyAlignmentUnitResult[] = []
-	for (const w of Array.isArray(body.words) ? body.words : []) {
-		if (
-			typeof w.unit === 'string' &&
-			typeof w.startMs === 'number' &&
-			typeof w.endMs === 'number' &&
-			Number.isFinite(w.startMs) &&
-			Number.isFinite(w.endMs)
-		) {
-			units.push({
-				text: w.unit,
-				startMs: w.startMs,
-				endMs: w.endMs,
-				startSec: w.startMs / 1000,
-				endSec: w.endMs / 1000,
-			})
-		}
-	}
-	const rawDiag = body.diagnostics
-	const diagnostics: KiwyAlignmentDiagnostics = {
-		unitCount:
-			typeof rawDiag?.unitCount === 'number' && Number.isFinite(rawDiag.unitCount)
-				? rawDiag.unitCount
-				: units.length,
-		zeroDurationCount:
-			typeof rawDiag?.zeroDurationCount === 'number' && Number.isFinite(rawDiag.zeroDurationCount)
-				? rawDiag.zeroDurationCount
-				: 0,
-		clampedCount:
-			typeof rawDiag?.clampedCount === 'number' && Number.isFinite(rawDiag.clampedCount)
-				? rawDiag.clampedCount
-				: 0,
-		monotonicRepaired: Boolean(rawDiag?.monotonicRepaired),
-		healthScore:
-			typeof rawDiag?.healthScore === 'number' && Number.isFinite(rawDiag.healthScore)
-				? rawDiag.healthScore
-				: 1,
-	}
-	return {
-		model: body.model || options.model || 'alignment/default',
-		durationSec: Number(body.duration ?? 0),
-		resolutionMs: Number(body.resolutionMs ?? 80),
-		speechOnsetMs: typeof body.speechOnsetMs === 'number' ? body.speechOnsetMs : null,
-		speechOffsetMs: typeof body.speechOffsetMs === 'number' ? body.speechOffsetMs : null,
-		units,
-		repaired: Boolean(diagnostics.monotonicRepaired || diagnostics.clampedCount > 0),
-		diagnostics,
-	}
-}
-
 export function offlineAudioIntelHealth(
 	cfg: AudioIntelSettings,
 	gatewayUrl: string,
@@ -927,12 +523,6 @@ export function offlineAudioIntelHealth(
 		diarization: {
 			ready: false,
 			model: cfg.diarizationModel,
-			activeSessions: 0,
-			vramMb: 0,
-		},
-		turnDetection: {
-			ready: false,
-			model: cfg.turnDetectionModel,
 			activeSessions: 0,
 			vramMb: 0,
 		},
@@ -965,7 +555,7 @@ interface KiwyRuntimeEntry {
 function findKiwyModel(
 	models: readonly KiwyModelEntry[],
 	ref: string,
-	expectedTask: 'diarization' | 'turn_detection' | 'audio_decision',
+	expectedTask: 'diarization' | 'audio_decision',
 ): KiwyModelEntry | undefined {
 	const trimmed = ref.trim()
 	return models.find(
@@ -1027,20 +617,15 @@ export async function probeKiwyAudioIntel(options: {
 		}
 
 		const diarModel = findKiwyModel(models, cfg.diarizationModel, 'diarization')
-		const atdModel = findKiwyModel(models, cfg.turnDetectionModel, 'turn_detection')
 		const jevModel = findKiwyModel(models, cfg.audioJevModel, 'audio_decision')
 		const diarRt = diarModel?.kiwy?.runtimeId
 			? runtimes.find((r) => r.id === diarModel.kiwy?.runtimeId)
-			: undefined
-		const atdRt = atdModel?.kiwy?.runtimeId
-			? runtimes.find((r) => r.id === atdModel.kiwy?.runtimeId)
 			: undefined
 		const jevRt = jevModel?.kiwy?.runtimeId
 			? runtimes.find((r) => r.id === jevModel.kiwy?.runtimeId)
 			: undefined
 
 		const diarReady = Boolean(diarModel)
-		const atdReady = Boolean(atdModel)
 		const jevReady = Boolean(jevModel)
 		const jevLoaded = jevRt?.status === 'ready' || jevRt?.status === 'busy'
 
@@ -1053,12 +638,6 @@ export async function probeKiwyAudioIntel(options: {
 				model: diarModel?.id || cfg.diarizationModel,
 				activeSessions: diarRt?.activeStreams ?? 0,
 				vramMb: diarRt?.vramMb ?? 0,
-			},
-			turnDetection: {
-				ready: atdReady,
-				model: atdModel?.id || cfg.turnDetectionModel,
-				activeSessions: atdRt?.activeStreams ?? 0,
-				vramMb: atdRt?.vramMb ?? 0,
 			},
 			audioJev: {
 				ready: jevReady,

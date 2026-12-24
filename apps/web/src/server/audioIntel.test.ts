@@ -7,21 +7,15 @@ import { describe, it } from 'node:test'
 import { WebSocketServer } from 'ws'
 import type { AudioIntelSettings } from '../shared/types.ts'
 import {
-	alignAudioClip,
-	type AtdTickEvent,
 	analyzeTurnAudio,
 	buildDiarizeWsUrl,
-	buildTurnDetectionWsUrl,
 	connectDiarizationStream,
-	connectTurnDetectionStream,
 	type DiarizationEvent,
-	diarizeAudioClip,
 	encodeDiarizePcmFrame,
 	extractWavClipBuffer,
 	kiwyOriginFromBaseUrl,
 	normalizeKiwyV1BaseUrl,
 	offlineAudioIntelHealth,
-	parseAtdTickEvent,
 	parseDiarizationEvent,
 	probeKiwyAudioIntel,
 	shouldAnalyzeTurnAudio,
@@ -199,7 +193,7 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 					startMs: 0,
 					endMs: 4000,
 					text: '这是一个超过八个字的句子',
-					lowValueAcoustic: true,
+					overlap: true,
 				}),
 				false,
 			)
@@ -363,86 +357,7 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 			enabled: true,
 			profile: 'full',
 			diarizationModel: 'diarization/default',
-			turnDetectionModel: 'turn-detection/default',
 			audioJevModel: 'audio-decision/default',
-		}
-
-		// ATD URL builder, tick parser & raw PCM WS streaming
-		const atdUrl = buildTurnDetectionWsUrl('http://127.0.0.1:37070/v1', {
-			meetingId: 'mtg-atd',
-			track: 'remote',
-		})
-		assert.match(atdUrl, /^ws:\/\/127\.0\.0\.1:37070\/v1\/audio\/turn-detection\/realtime\?/)
-		assert.match(atdUrl, /model=turn-detection%2Fdefault/)
-		assert.match(atdUrl, /sr=16000/)
-		assert.match(atdUrl, /preroll_chunks=4/)
-		assert.equal(parseAtdTickEvent('not-json'), null)
-		assert.equal(parseAtdTickEvent('{"type":"pong"}'), null)
-		const parsedTick = parseAtdTickEvent(
-			JSON.stringify({
-				type: 'tick',
-				k: 12,
-				end_ms: 3840,
-				token: 'turn_end',
-				p_eot: 0.87,
-				p_speak: 0.09,
-				ms: 28.5,
-				events: [{ type: 'turn_end', trigger: 'model', start_ms: 1280 }],
-			}),
-		)
-		assert.equal(parsedTick?.chunk, 12)
-		assert.equal(parsedTick?.endMs, 3840)
-		assert.equal(parsedTick?.events[0]?.type, 'turn_end')
-		assert.equal(parsedTick?.events[0]?.startMs, 1280)
-
-		const atdWss = new WebSocketServer({ port: 0, host: '127.0.0.1' })
-		await once(atdWss, 'listening')
-		const atdAddr = atdWss.address()
-		const atdPort = typeof atdAddr === 'object' && atdAddr ? atdAddr.port : 0
-		const atdControls: string[] = []
-		let atdBinaryBytes = 0
-		atdWss.on('connection', (socket) => {
-			socket.on('message', (data, isBinary) => {
-				if (isBinary && Buffer.isBuffer(data)) {
-					atdBinaryBytes += data.byteLength
-					socket.send(
-						JSON.stringify({
-							type: 'tick',
-							k: 1,
-							end_ms: 320,
-							token: 'turn_end',
-							p_eot: 0.91,
-							p_speak: 0.04,
-							ms: 27.1,
-							events: [{ type: 'turn_end', trigger: 'model' }],
-						}),
-					)
-				} else if (!isBinary) {
-					atdControls.push(data.toString())
-				}
-			})
-		})
-		try {
-			const ticks: AtdTickEvent[] = []
-			const atdClient = await connectTurnDetectionStream({
-				kiwyBaseUrl: `http://127.0.0.1:${atdPort}/v1`,
-				meetingId: 'mtg-atd',
-				track: 'remote',
-				onTick: (t) => ticks.push(t),
-			})
-			assert.equal(atdClient.isOpen(), true)
-			atdClient.pushPcm(new Int16Array(512).fill(300))
-			atdClient.reset()
-			await new Promise((r) => setTimeout(r, 40))
-			await atdClient.close()
-			assert.equal(atdClient.isOpen(), false)
-			assert.equal(atdBinaryBytes, 1024)
-			assert.ok(atdControls.some((c) => c.includes('"playing"') && c.includes('false')))
-			assert.ok(atdControls.some((c) => c.includes('"reset"')))
-			assert.equal(ticks.length, 1)
-			assert.equal(ticks[0]?.pEot, 0.91)
-		} finally {
-			atdWss.close()
 		}
 
 		const healthy = await probeKiwyAudioIntel({
@@ -463,14 +378,6 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 									},
 								},
 								{
-									id: 'realtime1-mini-atd-8bit',
-									kiwy: {
-										task: 'turn_detection',
-										runtimeId: 'mlx-fish-atd',
-										aliases: ['turn-detection/default'],
-									},
-								},
-								{
 									id: 'qwen-audio-3.1-jev-4bit',
 									kiwy: {
 										task: 'audio_decision',
@@ -487,7 +394,6 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 					JSON.stringify({
 						runtimes: [
 							{ id: 'mlx-audio-diarizer', status: 'ready', vramMb: 102.1, activeStreams: 1 },
-							{ id: 'mlx-fish-atd', status: 'ready', vramMb: 4855.6, activeStreams: 1 },
 							{ id: 'mlx-audio-jev', status: 'ready', vramMb: 20358.9, activeStreams: 0 },
 						],
 					}),
@@ -500,10 +406,6 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 		assert.equal(healthy.diarization.model, 'nemotron-3-diarization-8bit')
 		assert.equal(healthy.diarization.activeSessions, 1)
 		assert.equal(healthy.diarization.vramMb, 102.1)
-		assert.equal(healthy.turnDetection.ready, true)
-		assert.equal(healthy.turnDetection.model, 'realtime1-mini-atd-8bit')
-		assert.equal(healthy.turnDetection.activeSessions, 1)
-		assert.equal(healthy.turnDetection.vramMb, 4855.6)
 		assert.equal(healthy.audioJev.ready, true)
 		assert.equal(healthy.audioJev.loaded, true)
 		assert.equal(healthy.audioJev.vramMb, 20358.9)
@@ -537,135 +439,8 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 
 		const off = offlineAudioIntelHealth({ ...baseCfg, enabled: false }, 'http://127.0.0.1:37070/v1')
 		assert.equal(off.profile, 'off')
-	})
-
-	it('calls Kiwy /v1/audio/diarization and /v1/audio/alignments for targeted post-meeting repair clips', async () => {
-		const wav = makeTestWav(2_000)
-		const diarRes = await diarizeAudioClip({
-			kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
-			wavBuffer: wav,
-			prefix: '远端',
-			fetchFn: (async () =>
-				new Response(
-					JSON.stringify({
-						model: 'nemotron-3-diarization-8bit',
-						duration: 2.0,
-						sampleRate: 16000,
-						samples: 32000,
-						activity: [
-							[0, 16000, 'e0:s0'],
-							[16000, 32000, 'e0:s1'],
-						],
-						assignments: [
-							['e0:s0', '远端-1'],
-							['e0:s1', '远端-2'],
-						],
-					}),
-					{ status: 200 },
-				)) as typeof fetch,
-		})
-		assert.equal(diarRes.samples, 32000)
-		assert.equal(diarRes.activity.length, 2)
-		assert.deepEqual(diarRes.assignments[0], ['e0:s0', '远端-1'])
-
-		await assert.rejects(
-			() =>
-				diarizeAudioClip({
-					kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
-					wavBuffer: wav,
-					fetchFn: (async () =>
-						new Response(JSON.stringify({ error: { message: 'Worker busy' } }), {
-							status: 503,
-						})) as typeof fetch,
-				}),
-			/Worker busy/,
-		)
-
 		assert.deepEqual(parseDiarizationEvent(JSON.stringify({ type: 'reset_ok' })), {
 			type: 'reset_ok',
 		})
-
-		const alignRes = await alignAudioClip({
-			kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
-			wavBuffer: wav,
-			units: ['Hello', 'world'],
-			language: 'English',
-			fetchFn: (async () =>
-				new Response(
-					JSON.stringify({
-						task: 'align',
-						model: 'qwen3-forced-aligner-0.6b-bf16',
-						duration: 2.0,
-						resolutionMs: 80,
-						speechOnsetMs: 100,
-						speechOffsetMs: 1700,
-						words: [
-							{ unit: 'Hello', startMs: 100, endMs: 800 },
-							{ unit: 'world', startMs: 900, endMs: 1700 },
-						],
-						diagnostics: {
-							unitCount: 2,
-							zeroDurationCount: 0,
-							clampedCount: 0,
-							monotonicRepaired: false,
-							healthScore: 1,
-						},
-					}),
-					{ status: 200 },
-				)) as typeof fetch,
-		})
-		assert.equal(alignRes.repaired, false)
-		assert.equal(alignRes.resolutionMs, 80)
-		assert.equal(alignRes.speechOnsetMs, 100)
-		assert.equal(alignRes.speechOffsetMs, 1700)
-		assert.equal(alignRes.units.length, 2)
-		assert.equal(alignRes.units[0]?.startMs, 100)
-		assert.equal(alignRes.units[0]?.startSec, 0.1)
-		assert.equal(alignRes.units[1]?.endMs, 1700)
-		assert.equal(alignRes.units[1]?.endSec, 1.7)
-
-		const repairedRes = await alignAudioClip({
-			kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
-			wavBuffer: wav,
-			units: ['Hello', 'world'],
-			fetchFn: (async () =>
-				new Response(
-					JSON.stringify({
-						task: 'align',
-						model: 'qwen3-forced-aligner-0.6b-bf16',
-						duration: 2.0,
-						resolutionMs: 80,
-						words: [
-							{ unit: 'Hello', startMs: 100, endMs: 900 },
-							{ unit: 'world', startMs: 900, endMs: 900 },
-						],
-						diagnostics: {
-							unitCount: 2,
-							zeroDurationCount: 1,
-							clampedCount: 1,
-							monotonicRepaired: true,
-							healthScore: 0.5,
-						},
-					}),
-					{ status: 200 },
-				)) as typeof fetch,
-		})
-		assert.equal(repairedRes.repaired, true)
-		assert.equal(repairedRes.diagnostics.monotonicRepaired, true)
-		assert.equal(repairedRes.diagnostics.clampedCount, 1)
-
-		await assert.rejects(
-			() =>
-				alignAudioClip({
-					kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
-					wavBuffer: wav,
-					units: ['Hello'],
-					fetchFn: (async () =>
-						new Response(JSON.stringify({ error: { message: 'Audio exceeds 300s' } }), {
-							status: 400,
-						})) as typeof fetch,
-				}),
-			/Audio exceeds 300s/,
-		)
 	})
 })

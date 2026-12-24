@@ -597,57 +597,57 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(summaryErr.subsystems.daemon.status, 'error')
 		assert.equal(summaryErr.hasError, true)
 
-		const summaryAtd = summarizeSystemMonitor({
+		const summaryBatchRun = summarizeSystemMonitor({
 			meetings: [],
 			settings: null,
 			helperReachable: false,
 			daemonError: null,
 			telemetry: [
 				{
-					id: 'atd-1',
+					id: 'batch-1',
 					at: '2026-12-09T01:03:00.000Z',
-					kind: 'atd',
-					status: 'wait',
-					label: 'ATD 检测到续说，按住不分段',
+					kind: 'batch',
+					status: 'running',
+					label: 'Batch 精校中',
 				},
 			],
 			aiStatus: telState.aiStatus,
 		})
-		assert.equal(summaryAtd.subsystems.atd.label, '续说暂缓')
-		const summaryAtdSplit = summarizeSystemMonitor({
+		assert.equal(summaryBatchRun.subsystems.batch.label, '精校中')
+		const summaryBatchOk = summarizeSystemMonitor({
 			meetings: [],
 			settings: null,
 			helperReachable: false,
 			daemonError: null,
 			telemetry: [
 				{
-					id: 'atd-2',
+					id: 'batch-2',
 					at: '2026-12-09T01:04:00.000Z',
-					kind: 'atd',
-					status: 'split',
-					label: 'ATD 声学完句分段',
+					kind: 'batch',
+					status: 'ok',
+					label: 'Batch 精校上屏',
 				},
 			],
 			aiStatus: telState.aiStatus,
 		})
-		assert.equal(summaryAtdSplit.subsystems.atd.label, '已分段')
-		const summaryAtdFb = summarizeSystemMonitor({
+		assert.equal(summaryBatchOk.subsystems.batch.label, '已上屏')
+		const summaryBatchFb = summarizeSystemMonitor({
 			meetings: [],
 			settings: null,
 			helperReachable: false,
 			daemonError: null,
 			telemetry: [
 				{
-					id: 'atd-3',
+					id: 'batch-3',
 					at: '2026-12-09T01:05:00.000Z',
-					kind: 'atd',
+					kind: 'batch',
 					status: 'fallback',
-					label: 'ATD 断连，回退规则分段',
+					label: '流式降级落盘',
 				},
 			],
 			aiStatus: telState.aiStatus,
 		})
-		assert.equal(summaryAtdFb.subsystems.atd.label, '规则兜底')
+		assert.equal(summaryBatchFb.subsystems.batch.label, '流式降级')
 	})
 
 	it('derives live stage model chips with request-active blinking states', () => {
@@ -687,7 +687,6 @@ describe('sessionState ViewModel reducer', () => {
 				enabled: false,
 				profile: 'full' as const,
 				diarizationModel: 'diarization/default',
-				turnDetectionModel: 'turn-detection/default',
 				audioJevModel: 'audio-decision/default',
 			},
 			translation: { enabled: false, targetLang: 'zh' as const, scope: 'auto' as const },
@@ -717,17 +716,17 @@ describe('sessionState ViewModel reducer', () => {
 			stats: { meetingCount: 0, turnCount: 0 },
 		}
 
-		// Active interim audio + ATD running + translation running
+		// Active interim audio + Batch running + translation running
 		const busy = deriveLiveStageModels({
 			settings: geminiSettings,
 			telemetry: [
 				{
-					id: 'atd-run',
+					id: 'batch-run',
 					at: '2026-12-09T01:05:00.000Z',
-					kind: 'atd',
+					kind: 'batch',
 					status: 'running',
-					label: 'ATD 声学检测中…',
-					model: 'realtime1-mini-atd-8bit',
+					label: 'Batch 精校中…',
+					model: 'MAI-Transcribe-2.5',
 				},
 				{
 					id: 'tr-run',
@@ -744,21 +743,21 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(busy.stt.model, 'gemini-transcribe-live-1')
 		assert.equal(busy.stt.state, 'busy')
-		assert.equal(busy.atd.model, 'realtime1-mini-atd-8bit')
-		assert.equal(busy.atd.state, 'busy')
+		assert.equal(busy.batch.model, 'MAI-Transcribe-2.5')
+		assert.equal(busy.batch.state, 'busy')
 		assert.equal(busy.translation.model, 'group/coding-fast')
 		assert.equal(busy.translation.state, 'busy')
 
-		// STT error + ATD wait + translation error
+		// STT error + Batch fallback + translation error
 		const errState = deriveLiveStageModels({
 			settings: geminiSettings,
 			telemetry: [
 				{
-					id: 'atd-wait',
+					id: 'batch-fb',
 					at: '2026-12-09T01:06:00.000Z',
-					kind: 'atd',
-					status: 'wait',
-					label: 'ATD 检测到续说，按住不分段',
+					kind: 'batch',
+					status: 'fallback',
+					label: '流式降级落盘',
 				},
 				{
 					id: 'tr-err',
@@ -781,18 +780,18 @@ describe('sessionState ViewModel reducer', () => {
 			translateEnabled: true,
 		})
 		assert.equal(errState.stt.state, 'error')
-		assert.equal(errState.atd.state, 'wait')
+		assert.equal(errState.batch.state, 'wait')
 		assert.equal(errState.translation.state, 'error')
 
 		const mockIdle = deriveLiveStageModels({
 			settings: { ...geminiSettings, stt: { ...geminiSettings.stt, provider: 'mock' } },
 			telemetry: [
 				{
-					id: 'atd-split',
+					id: 'batch-ok',
 					at: '2026-12-09T01:07:00.000Z',
-					kind: 'atd',
-					status: 'split',
-					label: 'ATD 声学完句分段',
+					kind: 'batch',
+					status: 'ok',
+					label: 'Batch 精校上屏',
 				},
 				{
 					id: 'tr-ok',
@@ -809,7 +808,7 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(mockIdle.stt.model, 'mock-stt')
 		assert.equal(mockIdle.stt.state, 'ok')
-		assert.equal(mockIdle.atd.state, 'ok')
+		assert.equal(mockIdle.batch.state, 'ok')
 		assert.equal(mockIdle.translation.state, 'idle')
 
 		const pausedState = deriveLiveStageModels({
@@ -822,18 +821,18 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(pausedState.stt.model, 'gemini-transcribe-live-1')
 		assert.equal(pausedState.stt.state, 'idle')
-		assert.equal(pausedState.atd.state, 'idle')
+		assert.equal(pausedState.batch.state, 'idle')
 		assert.equal(pausedState.translation.state, 'idle')
 
 		const activeDefault = deriveLiveStageModels({
 			settings: null,
 			telemetry: [
 				{
-					id: 'atd-fb',
+					id: 'batch-err',
 					at: '2026-12-09T01:08:00.000Z',
-					kind: 'atd',
-					status: 'fallback',
-					label: 'ATD 断连，回退规则分段',
+					kind: 'batch',
+					status: 'error',
+					label: '区间待恢复',
 				},
 			],
 			paused: false,
@@ -842,11 +841,11 @@ describe('sessionState ViewModel reducer', () => {
 			translateEnabled: true,
 		})
 		assert.equal(activeDefault.stt.state, 'busy')
-		assert.equal(activeDefault.atd.state, 'error')
+		assert.equal(activeDefault.batch.state, 'error')
 		assert.equal(activeDefault.translation.state, 'ok')
 		assert.equal(activeDefault.diarization, undefined)
 
-		// Audio-Intel enabled: diarization + ATD + Audio-Jev chips & monitor subsystem states
+		// Audio-Intel enabled: diarization + Batch + Audio-Jev chips & monitor subsystem states
 		const enabledSettings = {
 			...geminiSettings,
 			audioIntel: { ...geminiSettings.audioIntel, enabled: true, profile: 'full' as const },
@@ -860,12 +859,6 @@ describe('sessionState ViewModel reducer', () => {
 				model: 'nemotron-3-diarization-8bit',
 				activeSessions: 0,
 				vramMb: 102.4,
-			},
-			turnDetection: {
-				ready: true,
-				model: 'realtime1-mini-atd-8bit',
-				activeSessions: 0,
-				vramMb: 0,
 			},
 			audioJev: {
 				ready: false,
@@ -893,9 +886,9 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(diarReady.diarization?.model, 'nemotron-3-diarization-8bit')
 		assert.equal(diarReady.diarization?.state, 'ok')
 		assert.equal(diarReady.diarization?.meta, '102 MB VRAM')
-		assert.equal(diarReady.atd.model, 'realtime1-mini-atd-8bit')
-		assert.equal(diarReady.atd.state, 'ok')
-		assert.equal(diarReady.atd.statusText, '声学就绪')
+		assert.equal(diarReady.batch.model, 'gemini-transcribe-1')
+		assert.equal(diarReady.batch.state, 'ok')
+		assert.equal(diarReady.batch.statusText, '水位待命')
 		assert.equal(diarReady.workspace.label, '整理')
 		assert.equal(diarReady.workspace.state, 'ok')
 
@@ -928,15 +921,14 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(audioJevStates.workspace.state, 'busy')
 		assert.equal(audioJevStates.workspace.statusText, '正在梳理…')
 
-		const liteAtdOnly = deriveLiveStageModels({
+		const diarOnlyProfile = deriveLiveStageModels({
 			settings: {
 				...enabledSettings,
-				audioIntel: { ...enabledSettings.audioIntel, profile: 'lite' },
+				audioIntel: { ...enabledSettings.audioIntel, profile: 'diarization' },
 			},
 			audioIntelHealth: {
 				...reachableHealth,
-				profile: 'lite',
-				turnDetection: { ...reachableHealth.turnDetection, activeSessions: 1, vramMb: 4855 },
+				profile: 'diarization',
 				audioJev: { ...reachableHealth.audioJev, ready: true, loaded: false, vramMb: 0 },
 			},
 			telemetry: [],
@@ -946,9 +938,8 @@ describe('sessionState ViewModel reducer', () => {
 			remoteAudioActive: false,
 			translateEnabled: false,
 		})
-		assert.equal(liteAtdOnly.audioJev, undefined)
-		assert.equal(liteAtdOnly.atd.state, 'busy')
-		assert.equal(liteAtdOnly.atd.meta, '4.7 GB VRAM')
+		assert.equal(diarOnlyProfile.audioJev, undefined)
+		assert.equal(diarOnlyProfile.batch.state, 'busy')
 
 		const audioJevRunningAndCountdown = deriveLiveStageModels({
 			settings: enabledSettings,
@@ -979,11 +970,11 @@ describe('sessionState ViewModel reducer', () => {
 					label: 'Nemotron 分离已连接',
 				},
 				{
-					id: 'atd-ok',
+					id: 'batch-ok',
 					at: '2026-12-09T01:13:03.000Z',
-					kind: 'atd',
-					status: 'split',
-					label: 'ATD 声学完句分段',
+					kind: 'batch',
+					status: 'ok',
+					label: 'Batch 精校上屏',
 				},
 				{
 					id: 'ws-ok',
@@ -1009,7 +1000,7 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(audioJevRunningAndCountdown.audioJev?.state, 'busy')
 		assert.equal(audioJevRunningAndCountdown.audioJev?.meta, '档位 full')
-		assert.equal(audioJevRunningAndCountdown.atd.state, 'ok')
+		assert.equal(audioJevRunningAndCountdown.batch.state, 'ok')
 		assert.equal(audioJevRunningAndCountdown.workspace.statusText, '监听中 · 42s')
 		assert.equal(audioJevRunningAndCountdown.translation.state, 'error')
 
@@ -1118,7 +1109,7 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(monReady.subsystems.audioIntel.status, 'ok')
 		assert.equal(monReady.subsystems.audioIntel.meta, '102MB')
-		assert.equal(monReady.subsystems.atd.label, '就绪')
+		assert.equal(monReady.subsystems.batch.label, '就绪')
 		assert.equal(monReady.hasError, false)
 
 		const monBusy = summarizeSystemMonitor({
@@ -1945,7 +1936,6 @@ describe('sessionState ViewModel reducer', () => {
 					enabled: false,
 					profile: 'off',
 					diarizationModel: '',
-					turnDetectionModel: '',
 					audioJevModel: '',
 				},
 				translation: { enabled: false, targetLang: 'zh', scope: 'auto' },

@@ -170,7 +170,7 @@ function collectModelChips(summary: LiveStageModelsSummary): LiveStageModelChip[
 		summary.stt,
 		...(summary.diarization ? [summary.diarization] : []),
 		...(summary.audioJev ? [summary.audioJev] : []),
-		summary.atd,
+		summary.batch,
 		summary.workspace,
 		summary.translation,
 	]

@@ -8,6 +8,7 @@ import { chromium } from '@playwright/test'
 import { DEFAULT_LARKY_ENV_PATH, DEFAULT_MAGPIE_PROVIDERS_PATH } from '../src/server/appSettings.ts'
 import { createDaemon } from '../src/server/index.ts'
 import { MockLlmProvider, MockSttProvider } from '../src/server/providers.ts'
+import { composeTimeline } from '../src/server/timeline.ts'
 import type { MeetingDetail, PluginRunRecord } from '../src/shared/types.ts'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
@@ -245,7 +246,7 @@ async function main() {
 		page.on('pageerror', (err) => pageErrors.push(err.message))
 
 		await page.goto(baseUrl)
-		await page.getByRole('button', { name: '新建会议' }).click()
+		await page.getByRole('button', { name: '新建会议' }).first().click()
 		const meetingTitle = m4aPath
 			? `真实双轨回放 · ${basename(m4aPath, '.m4a')}`
 			: '合成双轨回放自测'
@@ -339,8 +340,8 @@ async function main() {
 		if (!endRes.ok) throw new Error(`End meeting failed: HTTP ${endRes.status}`)
 		const { meeting: completed } = (await endRes.json()) as { meeting: MeetingDetail }
 
-		await page.getByRole('button', { name: '会后复盘' }).click()
-		await page.waitForTimeout(400)
+		await page.goto(`${baseUrl}/review/${meetingId}`)
+		await page.getByText(/notes\.md · 终版/).waitFor({ timeout: 10_000 })
 		await page.screenshot({ path: join(runOutDir, '03-post-review.png') })
 
 		// Run Python 3 stdio JSON-RPC pptx-deck plugin
@@ -366,6 +367,25 @@ async function main() {
 		const distinctSpeakers = [...new Set(completed.turns.map((t) => t.speaker))]
 		const slidesResult = pptxRun.results.find((r) => r.kind === 'slides')
 		const fileResult = pptxRun.results.find((r) => r.kind === 'file')
+		const journalState = daemon.vault.getCaptureJournalState(meetingId)
+		const tl = daemon.vault.loadMeetingTimeline(meetingId)
+		const oracle = composeTimeline(tl.blocks, tl.clips)
+		const sqlEqualsComposeTimeline =
+			completed.turns.length === oracle.length &&
+			completed.turns.every(
+				(t, i) =>
+					t.id === oracle[i]?.id && t.text === oracle[i]?.text && t.speaker === oracle[i]?.speaker,
+			)
+		const monotonicPerTrackTimestamps = [micTurns, remoteTurns].every((list) =>
+			list.every((t, i) => i === 0 || t.startMs >= (list[i - 1]?.startMs ?? 0)),
+		)
+		const consecutiveDuplicateTurns = completed.turns.filter(
+			(t, i) =>
+				i > 0 &&
+				t.track === completed.turns[i - 1]?.track &&
+				t.text.trim().length > 0 &&
+				t.text.trim() === completed.turns[i - 1]?.text.trim(),
+		).length
 
 		const report = {
 			timestamp: new Date().toISOString(),
@@ -379,6 +399,10 @@ async function main() {
 				micTurnCount: micTurns.length,
 				remoteTurnCount: remoteTurns.length,
 				distinctSpeakers,
+				sqlEqualsComposeTimeline,
+				monotonicPerTrackTimestamps,
+				consecutiveDuplicateTurns,
+				captureJournalHasUnresolved: journalState.hasUnresolved,
 				workspaceRevision: completed.workspace.revision,
 				timelineNodeCount: completed.workspace.timelineNodes.length,
 				executiveDecisionsCount: completed.workspace.executiveSummary.decisions.length,
@@ -397,6 +421,10 @@ async function main() {
 				completed.hasAudio.mic &&
 				completed.hasAudio.remote &&
 				completed.turns.length > 0 &&
+				sqlEqualsComposeTimeline &&
+				monotonicPerTrackTimestamps &&
+				(useMock || consecutiveDuplicateTurns === 0) &&
+				!journalState.hasUnresolved &&
 				detailAfterAnn?.annotations[0]?.status === 'applied' &&
 				completed.notes.overview.length > 0 &&
 				pptxRun.status === 'succeeded' &&

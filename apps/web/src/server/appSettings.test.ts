@@ -257,21 +257,20 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(pubAfter.audioIntel.enabled, false)
 			assert.equal(pubAfter.audioIntel.profile, 'full')
 			assert.equal(pubAfter.audioIntel.diarizationModel, 'diarization/default')
-			assert.equal(pubAfter.audioIntel.turnDetectionModel, 'turn-detection/default')
 			assert.equal(pubAfter.audioIntel.audioJevModel, 'audio-decision/default')
 			const updatedIntel = store.update({
+				stt: { privacyRoute: 'local_only' },
 				audioIntel: {
 					enabled: true,
 					profile: 'diarization',
 					diarizationModel: 'nemotron-3-diarization-8bit',
-					turnDetectionModel: 'realtime1-mini-atd-8bit',
 					audioJevModel: 'qwen-audio-3.1-jev-4bit',
 				},
 			})
+			assert.equal(updatedIntel.stt.privacyRoute, 'local_only')
 			assert.equal(updatedIntel.audioIntel.enabled, true)
 			assert.equal(updatedIntel.audioIntel.profile, 'diarization')
 			assert.equal(updatedIntel.audioIntel.diarizationModel, 'nemotron-3-diarization-8bit')
-			assert.equal(updatedIntel.audioIntel.turnDetectionModel, 'realtime1-mini-atd-8bit')
 			assert.equal(updatedIntel.audioIntel.audioJevModel, 'qwen-audio-3.1-jev-4bit')
 			// Empty patch preserves existing values across all fallback branches
 			const unchanged = store.update({})
@@ -282,8 +281,8 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 
 			const reopened = new AppSettingsStore(dbPath, {}, magpiePath, null)
 			assert.equal(
-				reopened.getPublic({ meetingCount: 0, turnCount: 0 }).audioIntel.turnDetectionModel,
-				'realtime1-mini-atd-8bit',
+				reopened.getPublic({ meetingCount: 0, turnCount: 0 }).stt.privacyRoute,
+				'local_only',
 			)
 			const loaded = reopened.get()
 			assert.equal(loaded.theme, 'dark')

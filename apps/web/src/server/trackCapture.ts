@@ -108,7 +108,6 @@ const PREV_TAIL_SAMPLES = Math.round(0.5 * TIMELINE_SAMPLE_RATE) // 500ms
 const EVICT_LOOKBACK_SAMPLES = 6 * TIMELINE_SAMPLE_RATE // 6s retention behind lastConsumedEndSample
 const MAX_LAG_ESTIMATE_SAMPLES = Math.round(2.2 * TIMELINE_SAMPLE_RATE) // 2.2s ceiling
 const MIN_LAG_CALIBRATE_SILENCE_SAMPLES = Math.round(0.4 * TIMELINE_SAMPLE_RATE) // 400ms
-const ATD_NEAR_MATCH_SAMPLES = Math.round(1.2 * TIMELINE_SAMPLE_RATE) // 1.2s
 const SPEAKER_CHANGE_MIN_VOICE_SAMPLES = Math.round(0.32 * TIMELINE_SAMPLE_RATE) // 320ms
 
 /**
@@ -151,7 +150,6 @@ export class TrackCaptureController {
 	private candidate: ClosedCandidate | null = null
 	private lagEstimateSamples = 0
 	private hasLagEstimate = false
-	private atdTurnEndSamples: number[] = []
 
 	// Acoustic evidence for the unresolved tail (sample-indexed Kiwy Batch stream)
 	private diarObserverEpoch = 0
@@ -446,22 +444,6 @@ export class TrackCaptureController {
 			}
 		}
 
-		this.maybeCloseCandidate()
-		return this.drainEligibleCandidates()
-	}
-
-	/**
-	 * Record an acoustic turn-end sample marker from ATD to assist unified sentence closure.
-	 */
-	pushAtdTurnEnd(sample?: number): AdmittedMediaBatch[] {
-		const target =
-			sample !== undefined
-				? Math.max(this.regionStartSample, Math.min(this.samplesWritten, Math.round(sample)))
-				: this.samplesWritten
-		this.atdTurnEndSamples.push(target)
-		if (this.atdTurnEndSamples.length > 64) {
-			this.atdTurnEndSamples.splice(0, this.atdTurnEndSamples.length - 64)
-		}
 		this.maybeCloseCandidate()
 		return this.drainEligibleCandidates()
 	}
@@ -776,7 +758,6 @@ export class TrackCaptureController {
 		this.prevTail = null
 		this.lagEstimateSamples = 0
 		this.hasLagEstimate = false
-		this.atdTurnEndSamples = []
 		return out
 	}
 
@@ -846,15 +827,6 @@ export class TrackCaptureController {
 		return Math.max(floor, candidate)
 	}
 
-	private hasAtdNear(sample: number): boolean {
-		for (let i = this.atdTurnEndSamples.length - 1; i >= 0; i--) {
-			if (Math.abs(this.atdTurnEndSamples[i]! - sample) <= ATD_NEAR_MATCH_SAMPLES) {
-				return true
-			}
-		}
-		return false
-	}
-
 	private hasBufferedSpeakerTransition(): boolean {
 		if (!this.diarEnabled || this.diarActivity.length < 2) return false
 		const winLo = Math.max(
@@ -909,8 +881,6 @@ export class TrackCaptureController {
 			if (textEndsWithSentencePunct(prevEntry.piece)) lexicalScore += 10
 			else if (pieceHasClauseOrSentencePunct(prevEntry.piece)) lexicalScore += 6
 
-			if (this.hasAtdNear(prevEntry.receivedAtSample)) lexicalScore += 5
-
 			if (nextEntry && nextEntry.receivedAtSample > prevEntry.receivedAtSample) {
 				const winLo = Math.max(0, prevEntry.receivedAtSample - lag - 640)
 				const winHi = Math.min(this.samplesWritten, nextEntry.receivedAtSample - lag + 640)
@@ -962,14 +932,13 @@ export class TrackCaptureController {
 
 		// 1. Unified semantic sentence closure:
 		// Close at sentence end ONLY when supported by pause (>=700ms), semantic length (>=18 units / >=10s),
-		// ATD turn_end signal, speaker transition in buffer, or bounded piece/byte cap.
+		// speaker transition in buffer, or bounded piece/byte cap.
 		if (lastSentenceIdx >= 0) {
 			const lastEntry = this.pendingPieces[lastSentenceIdx]!
 			const trailingAfterSentence = maxBounded - 1 - lastSentenceIdx
 			const quietAfterSentence =
 				trailingAfterSentence === 0 && quietSamples >= SEMANTIC_SENTENCE_PAUSE_SAMPLES
 			const durThroughSentence = Math.max(0, lastEntry.receivedAtSample - speechOrigin)
-			const atdSupported = this.hasAtdNear(lastEntry.receivedAtSample)
 			const capPressure =
 				this.pendingPieces.length >= this.maxBlockPieces ||
 				this.pendingPieces.reduce((s, e) => s + Buffer.byteLength(e.piece, 'utf8'), 0) >=
@@ -980,7 +949,6 @@ export class TrackCaptureController {
 				quietAfterSentence ||
 				unitsThroughLastSentence >= SEMANTIC_SENTENCE_UNITS ||
 				durThroughSentence >= SEMANTIC_SENTENCE_DURATION_SAMPLES ||
-				atdSupported ||
 				speakerChanged ||
 				capPressure
 			) {
@@ -1012,14 +980,6 @@ export class TrackCaptureController {
 						endSample > this.lastConsumedEndSample
 							? endSample
 							: this.computeLagAdjustedEndSample(lastEntry.receivedAtSample),
-					armedAtSample: lastEntry.receivedAtSample,
-				}
-				return
-			}
-			if (this.hasAtdNear(lastEntry.receivedAtSample)) {
-				this.candidate = {
-					pieceCount: maxBounded,
-					bracketEndSample: this.computeLagAdjustedEndSample(lastEntry.receivedAtSample),
 					armedAtSample: lastEntry.receivedAtSample,
 				}
 				return
@@ -1266,9 +1226,6 @@ export class TrackCaptureController {
 		}
 		if (this.diarCoveredSpans.length > 32) {
 			this.diarCoveredSpans = this.diarCoveredSpans.filter(([, hi]) => hi > evictBefore)
-		}
-		if (this.atdTurnEndSamples.length > 8) {
-			this.atdTurnEndSamples = this.atdTurnEndSamples.filter((s) => s > evictBefore)
 		}
 
 		return {

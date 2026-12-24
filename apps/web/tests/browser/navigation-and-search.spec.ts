@@ -52,8 +52,8 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		)
 		await expect(page.getByText('Daemon RSS')).toBeVisible()
 		await page.getByRole('tab', { name: 'AI 遥测' }).click()
-		await expect(page.getByRole('button', { name: 'ATD' })).toBeVisible()
-		await page.getByRole('button', { name: 'ATD' }).click()
+		await expect(page.getByRole('button', { name: '精校' })).toBeVisible()
+		await page.getByRole('button', { name: '精校' }).click()
 		await expect(page.getByText(/暂无该分类的 AI 请求记录/)).toBeVisible()
 		await page.keyboard.press('Escape')
 

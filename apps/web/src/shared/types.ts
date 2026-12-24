@@ -556,7 +556,7 @@ export type SttApiKeySource = 'custom' | 'env' | 'magpie' | 'none'
 
 export type MaiConfigSource = 'custom' | 'env' | 'larky' | 'none'
 
-export type AudioIntelProfile = 'off' | 'diarization' | 'lite' | 'full'
+export type AudioIntelProfile = 'off' | 'diarization' | 'full'
 
 export type CloudSyncAudioPolicy = 'compressed' | 'wav' | 'off'
 
@@ -706,7 +706,6 @@ export interface AudioIntelSettings {
 	enabled: boolean
 	profile: AudioIntelProfile
 	diarizationModel: string
-	turnDetectionModel: string
 	audioJevModel: string
 }
 
@@ -715,12 +714,6 @@ export interface AudioIntelHealth {
 	profile: AudioIntelProfile
 	gatewayUrl: string
 	diarization: {
-		ready: boolean
-		model: string
-		activeSessions: number
-		vramMb: number
-	}
-	turnDetection: {
 		ready: boolean
 		model: string
 		activeSessions: number
@@ -904,7 +897,6 @@ export interface PluginRunRecord {
 }
 
 export type AiTelemetryKind =
-	| 'atd'
 	| 'batch'
 	| 'stt'
 	| 'diarization'

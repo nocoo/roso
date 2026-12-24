@@ -75,10 +75,10 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		expect(railOverflowY).toBe('hidden')
 		await expect(stage).toContainText('录制中')
 		await expect(stage).toContainText('转录')
-		await expect(stage).toContainText('分段')
+		await expect(stage).toContainText('精校')
 		await expect(stage).toContainText('整理')
 		await expect(stage.getByTestId('agent-capsule-stt')).toHaveClass(/is-agent-stt/)
-		await expect(stage.getByTestId('agent-capsule-atd')).toHaveClass(/is-agent-atd/)
+		await expect(stage.getByTestId('agent-capsule-batch')).toHaveClass(/is-agent-batch/)
 		await expect(stage.getByTestId('agent-capsule-workspace')).toHaveClass(/is-agent-workspace/)
 		await expect(stage.getByTestId('agent-capsule-translation')).toHaveClass(/is-agent-translation/)
 		const capsuleBgAnims = await stage.locator('.roso-agent-capsule').evaluateAll((els) =>
@@ -92,12 +92,12 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 			expect(item.after).toBe('none')
 		}
 		await expect(stage).not.toContainText('mock-stt')
-		await expect(stage).not.toContainText('规则兜底分段')
+		await expect(stage).not.toContainText('mock-batch')
 
 		// Clicking an agent capsule opens a detail popover showing concrete model metadata
-		await stage.getByTestId('agent-capsule-atd').click()
-		await expect(page.getByText('ATD 声学分段 Agent')).toBeVisible()
-		await expect(page.getByText('规则兜底分段')).toBeVisible()
+		await stage.getByTestId('agent-capsule-batch').click()
+		await expect(page.getByText('Batch 精校上屏 Agent')).toBeVisible()
+		await expect(page.getByText('mock-batch')).toBeVisible()
 		await page.keyboard.press('Escape')
 
 		// Open compact translation settings dialog from top banner, enable translation & pick English

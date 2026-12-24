@@ -51,11 +51,8 @@ import {
 import { handleSubstrateRoute } from './substrate/routes.ts'
 import { SubstrateValidationError } from './substrate/validators.ts'
 import {
-	alignAudioClip,
 	analyzeTurnAudio,
 	connectDiarizationStream,
-	connectTurnDetectionStream,
-	diarizeAudioClip,
 	offlineAudioIntelHealth,
 	probeKiwyAudioIntel,
 } from './audioIntel.ts'
@@ -918,21 +915,6 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					onClose,
 				})
 			},
-			getTurnDetectionClient: async ({ meetingId, track, onTick, onClose }) => {
-				const snap = settings.peek()
-				const cfg = snap.audioIntel
-				if (!cfg.enabled || (cfg.profile !== 'lite' && cfg.profile !== 'full')) return null
-				const health = await checkAudioIntelHealth()
-				if (!health.reachable || !health.turnDetection.ready) return null
-				return connectTurnDetectionStream({
-					kiwyBaseUrl: snap.stt.kiwyBaseUrl,
-					model: cfg.turnDetectionModel,
-					meetingId,
-					track,
-					onTick,
-					onClose,
-				})
-			},
 			analyzeTurnParalinguistics: async ({ wavPath, startMs, endMs }) => {
 				const snap = settings.peek()
 				const cfg = snap.audioIntel
@@ -945,48 +927,6 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					wavPath,
 					startMs,
 					endMs,
-				})
-			},
-			diarizeRepairClip: async ({ wavBuffer, prefix, timeoutMs, signal }) => {
-				const callDeadline = Date.now() + Math.max(1, timeoutMs)
-				if (signal?.aborted) return null
-				const snap = settings.peek()
-				const cfg = snap.audioIntel
-				if (!cfg.enabled || cfg.profile === 'off') return null
-				const probeBudget = callDeadline - Date.now()
-				if (probeBudget < 50) return null
-				const health = await checkAudioIntelHealth({ timeoutMs: probeBudget, signal })
-				if (!health.reachable || !health.diarization.ready) return null
-				const inferBudget = callDeadline - Date.now()
-				if (inferBudget < 50 || signal?.aborted) return null
-				return diarizeAudioClip({
-					kiwyBaseUrl: snap.stt.kiwyBaseUrl,
-					model: cfg.diarizationModel,
-					wavBuffer,
-					prefix,
-					timeoutMs: inferBudget,
-					signal,
-				})
-			},
-			alignRepairClip: async ({ wavBuffer, units, timeoutMs, signal }) => {
-				const callDeadline = Date.now() + Math.max(1, timeoutMs)
-				if (signal?.aborted) return null
-				const snap = settings.peek()
-				const cfg = snap.audioIntel
-				if (!cfg.enabled || cfg.profile === 'off') return null
-				const probeBudget = callDeadline - Date.now()
-				if (probeBudget < 50) return null
-				const health = await checkAudioIntelHealth({ timeoutMs: probeBudget, signal })
-				if (!health.reachable) return null
-				const inferBudget = callDeadline - Date.now()
-				if (inferBudget < 50 || signal?.aborted) return null
-				return alignAudioClip({
-					kiwyBaseUrl: snap.stt.kiwyBaseUrl,
-					model: 'alignment/default',
-					wavBuffer,
-					units,
-					timeoutMs: inferBudget,
-					signal,
 				})
 			},
 			getReasoningEffort: () => settings.peek().llm.reasoningEffort,
@@ -1264,7 +1204,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 						ok: health.reachable,
 						latencyMs,
 						message: health.reachable
-							? `Kiwy 音频智能就绪 (${health.profile} · ${health.diarization.model} ${health.diarization.vramMb} MB${health.turnDetection.ready ? ` · ${health.turnDetection.model} ${health.turnDetection.vramMb} MB` : ''}${health.audioJev.ready ? ` · ${health.audioJev.model} 就绪` : ''})`
+							? `Kiwy 音频智能就绪 (${health.profile} · ${health.diarization.model} ${health.diarization.vramMb} MB${health.audioJev.ready ? ` · ${health.audioJev.model} 就绪` : ''})`
 							: health.error || 'Kiwy 本地网关未运行',
 						health,
 					})

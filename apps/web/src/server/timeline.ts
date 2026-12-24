@@ -1007,7 +1007,6 @@ export interface PlanContinuousTrackCutsInput {
 	diar: DiarSnapshot | null
 	voicedSpans: readonly SampleSpan[] | null
 	prevTail?: ProposeBlockCutsInput['prevTail']
-	atdTurnEndSamples?: readonly number[]
 	isDedicatedSingleSourceMic?: boolean
 	/** Optional historical lag shift (samples) subtracted from raw piece estimates during offline replay. */
 	lagShiftSamples?: number
@@ -1020,7 +1019,6 @@ const SILENT_TAIL_LOOKBACK_SAMPLES = Math.round(2.5 * TIMELINE_SAMPLE_RATE) // 2
 const MICRO_ISLAND_MAX_SAMPLES = Math.round(1.8 * TIMELINE_SAMPLE_RATE) // 1.8s
 const TRANSITION_SNAP_MAX_PIECES = 6
 const TRANSITION_SNAP_MAX_SAMPLES = Math.round(1.5 * TIMELINE_SAMPLE_RATE) // 1.5s
-const ATD_NEAR_WINDOW_SAMPLES = Math.round(1.2 * TIMELINE_SAMPLE_RATE) // 1.2s
 
 /**
  * Pure, unified continuous-track soft-cut planner.
@@ -1059,7 +1057,6 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 
 	const isSingleSource = Boolean(input.isDedicatedSingleSourceMic)
 	const normVoiced = input.voicedSpans ? normalizeSpans(input.voicedSpans) : null
-	const atdEnds = input.atdTurnEndSamples ? [...input.atdTurnEndSamples].sort((a, b) => a - b) : []
 
 	// Precompute track-wide clean sole-voice spans and simultaneous overlap spans ONCE (O(A log A))
 	const trackMaxSample = Math.max(...sortedBlocks.map((b) => b.pcm[1]), ...est.map((e) => e[1]), 1)
@@ -1069,21 +1066,6 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 
 	const voiceByPiece: Array<string | null> = new Array<string | null>(n).fill(null)
 	const overlapByPiece: boolean[] = new Array<boolean>(n).fill(false)
-
-	const hasAtdTurnEndNear = (sample: number): boolean => {
-		if (atdEnds.length === 0) return false
-		// Binary search for any ATD turn_end within ±1.2s of sample
-		let lo = 0
-		let hi = atdEnds.length - 1
-		while (lo <= hi) {
-			const mid = (lo + hi) >> 1
-			const val = atdEnds[mid]!
-			if (Math.abs(val - sample) <= ATD_NEAR_WINDOW_SAMPLES) return true
-			if (val < sample) lo = mid + 1
-			else hi = mid - 1
-		}
-		return false
-	}
 
 	if (!isSingleSource && input.diar && fullSweep) {
 		const cleanSpans = fullSweep.cleanVoiceSpans
@@ -1410,7 +1392,6 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 					else if (pieceHasClauseOrSentencePunct(prevPiece)) score += 1.5
 					if (gap >= PAUSE_SUPPORT_SAMPLES) score += 2.2
 					else if (gap >= SHORT_PAUSE_SNAP_SAMPLES) score += 1.3
-					if (hasAtdTurnEndNear(est[k - 1]![1])) score += 2.2
 					const cjkScore = scoreCjkSoftBoundary(pieces, k)
 					if (cjkScore >= 2) score += 1.4
 					else if (cjkScore === 1) score += 0.5
@@ -1460,7 +1441,6 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 		const hasSent = textEndsWithSentencePunct(prevPiece)
 		const hasClause = !hasSent && pieceHasClauseOrSentencePunct(prevPiece)
 		const cjkScore = !hasSent && !hasClause ? scoreCjkSoftBoundary(pieces, i) : 0
-		const atdNear = hasAtdTurnEndNear(est[i - 1]![1])
 
 		const sentSoon =
 			!hasSent &&
@@ -1482,16 +1462,14 @@ export function planContinuousTrackCuts(input: PlanContinuousTrackCutsInput): Cu
 			hasSent &&
 			(gapSamples >= SEMANTIC_SENTENCE_PAUSE_SAMPLES ||
 				curUnits >= SEMANTIC_SENTENCE_UNITS ||
-				turnDurSamples >= SEMANTIC_SENTENCE_DURATION_SAMPLES ||
-				atdNear)
+				turnDurSamples >= SEMANTIC_SENTENCE_DURATION_SAMPLES)
 		) {
 			shouldCut = true
 		} else if (
 			unpunctContext &&
 			(curUnits >= SEMANTIC_SENTENCE_UNITS ||
 				turnDurSamples >= SEMANTIC_SENTENCE_DURATION_SAMPLES) &&
-			(gapSamples >= UNPUNCT_PAUSE_CLOSE_SAMPLES ||
-				(atdNear && (gapSamples >= SHORT_PAUSE_SNAP_SAMPLES || cjkScore >= 1 || curUnits >= 24)))
+			gapSamples >= UNPUNCT_PAUSE_CLOSE_SAMPLES
 		) {
 			shouldCut = true
 		} else if (gapSamples >= LONG_PAUSE_CLOSE_SAMPLES && curUnits >= 6 && !sentSoon) {

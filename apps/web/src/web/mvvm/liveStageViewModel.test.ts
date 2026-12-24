@@ -60,12 +60,12 @@ function makeModels(overrides?: Partial<LiveStageModelsSummary>): LiveStageModel
 			state: 'busy',
 			statusText: '实时识别中',
 		},
-		atd: {
-			key: 'atd',
-			telemetryKind: 'atd',
-			label: '分段',
-			title: 'ATD Agent',
-			model: 'turn-detection/default',
+		batch: {
+			key: 'batch',
+			telemetryKind: 'batch',
+			label: '精校',
+			title: 'Batch Agent',
+			model: 'MAI-Transcribe-2.5',
 			state: 'ok',
 			statusText: '就绪',
 		},
@@ -133,7 +133,7 @@ describe('LiveStageStore pure MVVM view model', () => {
 		})
 
 		const s0 = store.getSnapshot()
-		const atd0 = s0.capsulesByKey.atd
+		const batch0 = s0.capsulesByKey.batch
 		const ws0 = s0.capsulesByKey.workspace
 		const tr0 = s0.capsulesByKey.translation
 		const keys0 = s0.capsuleKeys
@@ -150,14 +150,14 @@ describe('LiveStageStore pure MVVM view model', () => {
 			{
 				id: 'tel-2',
 				at: new Date().toISOString(),
-				kind: 'atd',
-				model: 'atd',
-				label: 'Hold',
-				status: 'wait',
+				kind: 'batch',
+				model: 'MAI-Transcribe-2.5',
+				label: 'Settled',
+				status: 'ok',
 			},
 		]
 
-		// Only STT changes statusText; ATD/Workspace/Translation MUST keep identical object references
+		// Only STT changes statusText; Batch/Workspace/Translation MUST keep identical object references
 		store.update(
 			makeInput({
 				telemetry,
@@ -179,7 +179,7 @@ describe('LiveStageStore pure MVVM view model', () => {
 		assert.equal(notifications, 1)
 		assert.equal(s1.capsuleKeys, keys0)
 		assert.notEqual(s1.capsulesByKey.stt, s0.capsulesByKey.stt)
-		assert.equal(s1.capsulesByKey.atd, atd0)
+		assert.equal(s1.capsulesByKey.batch, batch0)
 		assert.equal(s1.capsulesByKey.workspace, ws0)
 		assert.equal(s1.capsulesByKey.translation, tr0)
 
@@ -207,7 +207,7 @@ describe('LiveStageStore pure MVVM view model', () => {
 			['tel-1'],
 		)
 		assert.deepEqual(
-			store.getRecentTelemetry('atd', 5).map((e) => e.id),
+			store.getRecentTelemetry('batch', 5).map((e) => e.id),
 			['tel-2'],
 		)
 		store.dispose()

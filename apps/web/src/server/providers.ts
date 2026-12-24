@@ -2780,22 +2780,6 @@ export class MockLlmProvider implements LlmProvider {
 			await options.executeTool(endCall)
 		}
 
-		const refineMatch = options.userPrompt.match(/\[needs-refine \| ([^\s|]+) \|[^\]]*\] ([^\n]+)/)
-		if (refineMatch?.[1] && refineMatch?.[2]) {
-			const cleanedFillers = refineMatch[2].trim().replace(/^(?:呃|嗯|那个|就是说)[、，,\s]*/g, '')
-			const cleaned =
-				cleanedFillers.length > 36
-					? cleanedFillers.replace(/([，。])\s*/, '$1\n\n')
-					: cleanedFillers
-			const refineCall: LlmToolCall = {
-				id: 'tc-refine',
-				name: 'refine_transcript_turn',
-				arguments: { turnId: refineMatch[1], text: cleaned },
-			}
-			calls.push(refineCall)
-			await options.executeTool(refineCall)
-		}
-
 		const metaCall: LlmToolCall = {
 			id: 'tc-meta',
 			name: 'update_meeting_meta',

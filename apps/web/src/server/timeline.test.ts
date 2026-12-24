@@ -969,7 +969,6 @@ describe('NLE pure timeline engine', () => {
 				[0, msToSamples(4000)],
 				[msToSamples(4220), msToSamples(7500)],
 			],
-			atdTurnEndSamples: [msToSamples(4050)],
 			allocateId: () => `zh-h-${++seq}`,
 		})
 		const handoffTurns = composeTimeline(

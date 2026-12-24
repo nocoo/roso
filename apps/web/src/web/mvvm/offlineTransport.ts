@@ -564,7 +564,6 @@ export class OfflineStandaloneTransport implements MeetingTransportPort {
 				enabled: true,
 				profile: 'full',
 				diarizationModel: 'diarization/default',
-				turnDetectionModel: 'turn-detection/default',
 				audioJevModel: 'audio-decision/default',
 			},
 			translation: {
@@ -728,12 +727,6 @@ export class OfflineStandaloneTransport implements MeetingTransportPort {
 			diarization: {
 				ready: true,
 				model: 'nemotron-3-offline',
-				activeSessions: 0,
-				vramMb: 0,
-			},
-			turnDetection: {
-				ready: true,
-				model: 'atd-offline',
 				activeSessions: 0,
 				vramMb: 0,
 			},

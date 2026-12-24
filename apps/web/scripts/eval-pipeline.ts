@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type WebSocket from 'ws'
+import { planBatchWindowCommit } from '../src/server/compute/batchWindowPlanner.ts'
+import { TrackWatermarkBuffer } from '../src/server/liveBatchCommitter.ts'
 import {
 	compactTurnsForPrompt,
 	MeetingOrchestrator,
@@ -17,7 +19,7 @@ import {
 	MockSttProvider,
 	type SttTranscriptEvent,
 } from '../src/server/providers.ts'
-import { TrackCaptureController } from '../src/server/trackCapture.ts'
+import { composeTimeline, TIMELINE_SAMPLE_RATE } from '../src/server/timeline.ts'
 import { WorkspaceVault } from '../src/server/vault.ts'
 import type { TranscriptTurn, WorkspaceDocument } from '../src/shared/types.ts'
 import { serializeWorkspaceToMarkdown } from '../src/shared/workspaceMarkdown.ts'
@@ -221,19 +223,150 @@ export async function runPipelineEvaluation(): Promise<PipelineEvalReport> {
 		}
 	}
 
-	// Eval-L4: NLE TrackCapture Admission & Gemini Empty-Commit Tolerance
+	// Eval-L4: Buffer-to-Batch Planner, Muted Isolation, Vault Parity & Gemini Empty-Commit Tolerance
 	{
-		let seq = 0
-		const capture = new TrackCaptureController({
-			track: 'mic',
-			diarizationEnabled: false,
-			nextBlockSeq: () => ++seq,
-		})
-		let admittedCount = 0
-		for (let burst = 0; burst < 3; burst++) {
-			admittedCount += capture.pushPcm(new Int16Array(16_000).fill(1800)).length
-			admittedCount += capture.pushStableText(`第 ${burst + 1} 轮发言结束。`).length
-			admittedCount += capture.pushPcm(new Int16Array(32_000).fill(0)).length
+		const dir = mkdtempSync(join(tmpdir(), 'roso-eval-l4-'))
+		let admittedTurns: number
+		let oracleParity: boolean
+		let mutedIsolated: boolean
+		let duplicateSeamWords: number
+		try {
+			const vault = new WorkspaceVault(dir)
+			const mtg = vault.createMeeting({ title: 'Eval L4 Buffer-to-Batch', mode: 'dual' })
+			vault.updateMeetingStatus(mtg.id, { status: 'live' })
+
+			// 1. Muted span isolation: leading muted [0, 16000) never bridges into authorized voice [16000, 48000)
+			const wmBuf = new TrackWatermarkBuffer({ track: 'remote', diarEnabled: false })
+			wmBuf.pushMutedZeroPcm(16_000, 16_000)
+			wmBuf.pushAuthorizedPcm(new Int16Array(32_000).fill(3200), 48_000, 'remote')
+			const seg0 = wmBuf.inspectAuthorizedSegment(0, 48_000, 16_000)
+			const seg1 = wmBuf.inspectAuthorizedSegment(16_000, 48_000, 16_000)
+			mutedIsolated =
+				seg0.kind === 'muted' &&
+				seg0.end === 16_000 &&
+				seg1.kind === 'authorized' &&
+				seg1.sendLo === 16_000 &&
+				seg1.segHi === 48_000
+
+			// 2. Two overlapping Buffer->Batch windows with ±20ms re-decoding jitter & cross-speaker seam
+			const plan1 = planBatchWindowCommit({
+				track: 'remote',
+				mode: 'dual',
+				region: 1,
+				sendLo: 0,
+				watermark: 0,
+				probeEnd: 12 * TIMELINE_SAMPLE_RATE,
+				phrases: [
+					{
+						speaker: 0,
+						text: '我们先确认发布节奏。',
+						offsetMs: 400,
+						durationMs: 4200,
+						words: [
+							{ text: '我们先', offsetMs: 400, durationMs: 1400 },
+							{ text: '确认', offsetMs: 1800, durationMs: 1200 },
+							{ text: '发布节奏。', offsetMs: 3000, durationMs: 1600 },
+						],
+					},
+					{
+						speaker: 1,
+						text: '好的我这边正在',
+						offsetMs: 5600,
+						durationMs: 5400,
+						words: [
+							{ text: '好的', offsetMs: 5600, durationMs: 1600 },
+							{ text: '我这边', offsetMs: 7200, durationMs: 1800 },
+							{ text: '正在', offsetMs: 9000, durationMs: 2000 },
+						],
+					},
+				],
+				timingMode: 'exact_word',
+				diarSnapshot: null,
+				diarEnabledForTrack: false,
+				committedSuffix: [],
+				heldHead: [],
+				forceCut: false,
+				isEndFlush: false,
+			})
+
+			const sendLo2 = Math.max(0, plan1.nextWatermark - 2 * TIMELINE_SAMPLE_RATE)
+			const sendLo2Ms = Math.round(sendLo2 / 16)
+			const plan2 = planBatchWindowCommit({
+				track: 'remote',
+				mode: 'dual',
+				region: 1,
+				sendLo: sendLo2,
+				watermark: plan1.nextWatermark,
+				probeEnd: 18 * TIMELINE_SAMPLE_RATE,
+				phrases: [
+					{
+						speaker: 0,
+						text: '发布节奏。',
+						offsetMs: 2980 - sendLo2Ms,
+						durationMs: 1620,
+						words: [{ text: '发布节奏。', offsetMs: 2980 - sendLo2Ms, durationMs: 1620 }],
+					},
+					{
+						speaker: 1,
+						text: '好的我这边正在补充灰度校验。',
+						offsetMs: 5620 - sendLo2Ms,
+						durationMs: 9200,
+						words: [
+							{ text: '好的', offsetMs: 5620 - sendLo2Ms, durationMs: 1600 },
+							{ text: '我这边', offsetMs: 7220 - sendLo2Ms, durationMs: 1800 },
+							{ text: '正在', offsetMs: 9020 - sendLo2Ms, durationMs: 2000 },
+							{ text: '补充灰度校验。', offsetMs: 11020 - sendLo2Ms, durationMs: 3800 },
+						],
+					},
+				],
+				timingMode: 'exact_word',
+				diarSnapshot: null,
+				diarEnabledForTrack: false,
+				committedSuffix: plan1.committedSuffix,
+				heldHead: plan1.heldHead,
+				forceCut: false,
+				isEndFlush: true,
+			})
+
+			vault.publishLiveBatchWindow(mtg.id, {
+				track: 'remote',
+				region: 1,
+				loSample: 0,
+				hiSample: plan1.nextWatermark,
+				windowHash: 'eval-l4-w1',
+				settledToSample: plan1.nextWatermark,
+				destinationPolicy: 'cloud_allowed',
+				plans: plan1.blocks,
+			})
+			vault.publishLiveBatchWindow(mtg.id, {
+				track: 'remote',
+				region: 1,
+				loSample: plan1.nextWatermark,
+				hiSample: plan2.nextWatermark,
+				windowHash: 'eval-l4-w2',
+				settledToSample: plan2.nextWatermark,
+				destinationPolicy: 'cloud_allowed',
+				plans: plan2.blocks,
+			})
+
+			const persisted = vault.getMeeting(mtg.id)
+			const timeline = vault.loadMeetingTimeline(mtg.id)
+			const oracle = composeTimeline(timeline.blocks, timeline.clips)
+			admittedTurns = persisted?.turns.length ?? 0
+			const combinedText = (persisted?.turns ?? []).map((t) => t.text).join('')
+			duplicateSeamWords = (combinedText.match(/发布节奏/g) ?? []).length - 1
+			oracleParity =
+				persisted !== null &&
+				persisted.turns.length === oracle.length &&
+				persisted.turns.every(
+					(t, i) =>
+						t.id === oracle[i]?.id &&
+						t.text === oracle[i]?.text &&
+						t.speaker === oracle[i]?.speaker,
+				)
+			vault.close()
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
 		}
 
 		class EvalWs extends EventEmitter {
@@ -288,10 +421,18 @@ export async function runPipelineEvaluation(): Promise<PipelineEvalReport> {
 
 		checks.push({
 			id: 'Eval-L4',
-			name: 'NLE TrackCapture admission & Gemini empty-commit tolerance',
-			passed: admittedCount === 3 && events.length === 0,
+			name: 'Buffer-to-Batch planner, muted isolation, vault parity & Gemini empty-commit tolerance',
+			passed:
+				admittedTurns === 2 &&
+				oracleParity &&
+				mutedIsolated &&
+				duplicateSeamWords === 0 &&
+				events.length === 0,
 			metrics: {
-				admittedBlocks: admittedCount,
+				admittedTurns,
+				oracleParity,
+				mutedIsolated,
+				duplicateSeamWords,
 				spuriousEmptyCommitErrors: events.length,
 			},
 		})

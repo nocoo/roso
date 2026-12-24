@@ -5972,11 +5972,7 @@ export class WorkspaceVault {
 				m.turn_count,
 				d.roso_progress_json,
 				(SELECT id FROM transcript_turns WHERE meeting_id = m.id ORDER BY seq DESC LIMIT 1) AS last_turn_id,
-				EXISTS(SELECT 1 FROM annotations WHERE meeting_id = m.id AND status = 'pending') AS has_pending_ann,
-				EXISTS(
-					SELECT 1 FROM transcript_turns
-					WHERE meeting_id = m.id AND is_final = 1 AND refined = 0 AND LENGTH(TRIM(text)) >= 36
-				) AS has_unrefined
+				EXISTS(SELECT 1 FROM annotations WHERE meeting_id = m.id AND status = 'pending') AS has_pending_ann
 			 FROM meetings m
 			 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
 			 WHERE m.id = ?`,
@@ -5986,11 +5982,10 @@ export class WorkspaceVault {
 					roso_progress_json?: string
 					last_turn_id?: string | null
 					has_pending_ann: number
-					has_unrefined: number
 			  }
 			| undefined
 		if (!row) return false
-		if (Number(row.has_pending_ann) !== 0 || Number(row.has_unrefined) !== 0) {
+		if (Number(row.has_pending_ann) !== 0) {
 			return true
 		}
 		const progress = parseRosoProgress(row.roso_progress_json)

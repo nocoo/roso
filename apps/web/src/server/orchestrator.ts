@@ -72,14 +72,11 @@ import {
 	normalizeMeetingDescription,
 } from '../shared/workspaceMarkdown.ts'
 import {
-	type AtdTickEvent,
 	type DiarizationEvent,
 	type DiarizationStreamClient,
-	type KiwyAlignmentClipResult,
-	type KiwyBatchDiarizationClipResult,
 	shouldAnalyzeTurnAudio,
-	type TurnDetectionStreamClient,
 } from './audioIntel.ts'
+import { buildLocalizedAsrTake, type LocalizedAsrTakeResult } from './compute/localizedAsr.ts'
 import {
 	computeCaptureWindowHash,
 	type LiveBatchProvider,
@@ -119,15 +116,6 @@ import {
 	tokenizeLosslessPieces,
 } from './timeline.ts'
 import {
-	buildLocalizedAsrTake,
-	buildRepairCandidateMenu,
-	CHOOSE_TRANSCRIPT_EDIT_TOOL_SCHEMA,
-	executeChooseTranscriptEdit,
-	type LocalizedAsrTakeResult,
-	REPAIR_FIRST_CLOSE_BUDGET_MS,
-	runFirstCloseTimelineRepair,
-} from './timelineRepair.ts'
-import {
 	type AdmittedMediaBatch,
 	TrackCaptureController,
 	type TrackCaptionSnapshot,
@@ -151,11 +139,11 @@ export const WORKSPACE_SYSTEM_PROMPT = [
 	'1. Never fabricate facts, owners, or decisions not grounded in transcripts or user annotations.',
 	'2. Use concise Chinese by default while keeping English technical terms, identifiers, and proper nouns verbatim.',
 	'3. Always act strictly through tool calls; batch independent tool calls in parallel in a single turn whenever possible, and prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
-	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—refine spoken stumbles/paragraphs via refine_transcript_turn for [needs-refine] turns without changing meaning, update recent timeline nodes/entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single crisp subtitle (<=28 Chinese chars or <=60 English chars, one clause, no line breaks or disclaimers).',
+	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—update recent timeline nodes/entities and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single crisp subtitle (<=28 Chinese chars or <=60 English chars, one clause, no line breaks or disclaimers).',
 	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS (cross-cutting facets like One-One, SOX, Teams) and seriesId from AVAILABLE_SERIES (concise recurring cadences).',
 	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
 	'7. Only when the latest turns clearly signal meeting wrap-up or goodbyes (e.g., 拜拜/散会/今天就到这里/thanks everyone, bye) with no new topic following, call suggest_end_meeting(reason, confidence). Never call it during normal pauses or topic transitions.',
-	'8. Treat PRE_MEETING_ATTENDEES, PRE_MEETING_CONTEXT, and MEETING_HOTWORDS as authoritative background for spelling of people, teams, projects, and acronyms (never fabricate that an agenda item was discussed unless transcripts confirm it). When transcripts contain phonetic/STT misspellings of known pre-meeting names or terms, correct them via refine_transcript_turn or replace_term_globally; when new domain acronyms or participant names emerge mid-meeting, call update_meeting_hotwords to guide ongoing transcription.',
+	'8. Treat PRE_MEETING_ATTENDEES, PRE_MEETING_CONTEXT, and MEETING_HOTWORDS as authoritative background for spelling of people, teams, projects, and acronyms (never fabricate that an agenda item was discussed unless transcripts confirm it). When transcripts contain repeated phonetic/STT misspellings of known pre-meeting names or terms, correct them via replace_term_globally; when new domain acronyms or participant names emerge mid-meeting, call update_meeting_hotwords to guide ongoing transcription.',
 ].join('\n')
 
 export const WORKSPACE_SYSTEM_PROMPT_EN = [
@@ -163,13 +151,13 @@ export const WORKSPACE_SYSTEM_PROMPT_EN = [
 	'Organize dual-track transcripts incrementally or consolidate holistically via tool calls with minimal bounded context.',
 	'Rules:',
 	'1. Never fabricate facts, owners, or decisions not grounded in transcripts or user annotations.',
-	'2. Output all workspace titles, descriptions, summaries, timeline nodes, decisions, action items, entity relations, and annotation resolutions in concise, natural English while keeping proper nouns and identifiers verbatim. Only refine_transcript_turn should preserve the original spoken language of the transcript.',
+	'2. Output all workspace titles, descriptions, summaries, timeline nodes, decisions, action items, entity relations, and annotation resolutions in concise, natural English while keeping proper nouns and identifiers verbatim.',
 	'3. Always act strictly through tool calls; batch independent tool calls in parallel in a single turn whenever possible, and prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
-	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—refine spoken stumbles/paragraphs via refine_transcript_turn for [needs-refine] turns without changing meaning, update recent timeline nodes/entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single concise subtitle (<=60 chars, one phrase, no line breaks or disclaimers).',
+	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—update recent timeline nodes/entities and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single concise subtitle (<=60 chars, one phrase, no line breaks or disclaimers).',
 	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS (cross-cutting facets like One-One, SOX, Teams) and seriesId from AVAILABLE_SERIES (concise recurring cadences).',
 	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
 	'7. Only when the latest turns clearly signal meeting wrap-up or goodbyes (e.g., thanks everyone, bye, see you next week, that is a wrap) with no new topic following, call suggest_end_meeting(reason, confidence). Never call it during normal pauses or topic transitions.',
-	'8. Treat PRE_MEETING_ATTENDEES, PRE_MEETING_CONTEXT, and MEETING_HOTWORDS as authoritative background for spelling of people, teams, projects, and acronyms (never claim an agenda item was discussed unless transcripts confirm it). When transcripts contain phonetic/STT misspellings of known pre-meeting names or terms, correct them via refine_transcript_turn or replace_term_globally; when new domain acronyms or participant names emerge mid-meeting, call update_meeting_hotwords to guide ongoing transcription.',
+	'8. Treat PRE_MEETING_ATTENDEES, PRE_MEETING_CONTEXT, and MEETING_HOTWORDS as authoritative background for spelling of people, teams, projects, and acronyms (never claim an agenda item was discussed unless transcripts confirm it). When transcripts contain repeated phonetic/STT misspellings of known pre-meeting names or terms, correct them via replace_term_globally; when new domain acronyms or participant names emerge mid-meeting, call update_meeting_hotwords to guide ongoing transcription.',
 ].join('\n')
 
 export function getWorkspaceSystemPrompt(locale: UiLocale = 'zh'): string {
@@ -305,15 +293,6 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 			type: 'object',
 			properties: { entityId: { type: 'string' } },
 			required: ['entityId'],
-		},
-	},
-	{
-		name: 'refine_transcript_turn',
-		description: 'Refine turn text.',
-		parameters: {
-			type: 'object',
-			properties: { turnId: { type: 'string' }, text: { type: 'string' } },
-			required: ['turnId', 'text'],
 		},
 	},
 	{
@@ -467,17 +446,6 @@ export function formatSpeakerWithEntities(
 		(e) => e.kind === 'person' && e.speakerLabel?.trim() === cleanBase && e.name.trim(),
 	)
 	return matched && matched.name !== cleanBase ? `${cleanBase} (${matched.name})` : baseSpeaker
-}
-
-export function isSafeTranscriptRefinement(original: string, refined: string): boolean {
-	const cleanRefined = refined.trim()
-	if (!cleanRefined) return false
-	const origLen = original.replace(/\s+/g, '').length
-	const refLen = cleanRefined.replace(/\s+/g, '').length
-	if (origLen === 0) return false
-	return (
-		refLen >= Math.max(10, Math.floor(origLen * 0.45)) && refLen <= Math.ceil(origLen * 1.35) + 20
-	)
 }
 
 export function propagateEntityInWorkspace(
@@ -1074,13 +1042,7 @@ export function selectDeltaTurnsForPrompt(
 	const deltaTurns = rawDelta.slice(0, maxDelta)
 	const deltaIds = new Set(deltaTurns.map((t) => t.id))
 
-	const olderUnrefined = turns
-		.slice(0, startIdx)
-		.filter((t) => t.final && !t.refined && t.text.trim().length >= 36 && !deltaIds.has(t.id))
-		.slice(0, 4)
-
 	const lines: string[] = []
-	let unrefinedCount = 0
 	const sentDirtyTurnIds: string[] = []
 
 	if (progress.dirtyTurnIds && progress.dirtyTurnIds.length > 0) {
@@ -1098,14 +1060,6 @@ export function selectDeltaTurnsForPrompt(
 		}
 	}
 
-	if (olderUnrefined.length > 0) {
-		lines.push('--- earlier unrefined turns ---')
-		for (const t of olderUnrefined) {
-			unrefinedCount += 1
-			lines.push(formatTurnLineForPrompt(t, 'needs-refine | '))
-		}
-	}
-
 	if (overlapTurns.length > 0) {
 		lines.push('--- prior context (overlap, already processed) ---')
 		for (const t of overlapTurns) {
@@ -1120,10 +1074,7 @@ export function selectDeltaTurnsForPrompt(
 				: '--- delta turns ---',
 		)
 		for (const t of deltaTurns) {
-			const needsRefine = t.final && !t.refined && t.text.trim().length >= 36
-			if (needsRefine) unrefinedCount += 1
-			const tag = needsRefine ? 'needs-refine | ' : ''
-			lines.push(formatTurnLineForPrompt(t, tag))
+			lines.push(formatTurnLineForPrompt(t, ''))
 		}
 	} else {
 		lines.push('(no new turns since last cursor)')
@@ -1132,6 +1083,7 @@ export function selectDeltaTurnsForPrompt(
 	const lastTurn = deltaTurns[deltaTurns.length - 1] ?? turns[startIdx - 1] ?? null
 	const processedThroughSeq = deltaTurns.length > 0 ? startIdx + deltaTurns.length : startIdx
 	const deltaChars = deltaTurns.reduce((sum, t) => sum + t.text.length, 0)
+	const unrefinedCount = 0
 
 	return {
 		promptText: lines.join('\n'),
@@ -1443,21 +1395,12 @@ interface ActiveSession {
 	captures: Record<AudioTrack, TrackCaptureController>
 	streamEpoch: Record<AudioTrack, number>
 	diarEpoch: number
-	atdEpoch: Record<AudioTrack, number>
-	atdOriginSamples: Record<AudioTrack, number>
 	dirtyTurnsSinceTick: number
 	periodicTimer: ReturnType<typeof setTimeout> | null
 	hasRunFirstTick: boolean
 	nextTickAtMs: number
 	diarTrack: AudioTrack
 	diarizer: DiarizationStreamClient | null
-	micAtd: TurnDetectionStreamClient | null
-	remoteAtd: TurnDetectionStreamClient | null
-	atdReconnectAttempts: Record<AudioTrack, number>
-	atdTrackStats: Record<
-		AudioTrack,
-		{ speechTicks: number; backchannelTicks: number; thirdPartyTicks: number }
-	>
 	diarReconnectAttempts: number
 	speakerOverrides: Record<AudioTrack, Map<string, string>>
 	lastRawSpeakerByTrack: Partial<Record<AudioTrack, string>>
@@ -1494,16 +1437,6 @@ interface ActiveSession {
 		errors: number
 		model: string
 	}
-	atdUsage: Record<
-		AudioTrack,
-		{
-			audioMs: number
-			inputBytes: number
-			sessionsOpened: number
-			errors: number
-			model: string
-		}
-	>
 	liveTranslateUsage: {
 		audioMs: number
 		inputBytes: number
@@ -1580,12 +1513,6 @@ export interface OrchestratorOptions {
 		onEvent: (event: DiarizationEvent) => void
 		onClose?: (info: { code: number; intentional: boolean }) => void
 	}) => Promise<DiarizationStreamClient | null>
-	getTurnDetectionClient?: (input: {
-		meetingId: string
-		track: AudioTrack
-		onTick: (tick: AtdTickEvent) => void
-		onClose?: (info: { code: number; intentional: boolean }) => void
-	}) => Promise<TurnDetectionStreamClient | null>
 	analyzeTurnParalinguistics?: (input: {
 		wavPath: string
 		startMs: number
@@ -1593,18 +1520,6 @@ export interface OrchestratorOptions {
 		track: AudioTrack
 		speaker: string
 	}) => Promise<TurnParalinguistics | null>
-	diarizeRepairClip?: (input: {
-		wavBuffer: Buffer
-		prefix: string
-		timeoutMs: number
-		signal?: AbortSignal
-	}) => Promise<KiwyBatchDiarizationClipResult | null>
-	alignRepairClip?: (input: {
-		wavBuffer: Buffer
-		units: readonly string[]
-		timeoutMs: number
-		signal?: AbortSignal
-	}) => Promise<KiwyAlignmentClipResult | null>
 	transcribeRepairClip?: (input: {
 		wavBuffer: Buffer
 		clipLo: number
@@ -1657,10 +1572,7 @@ export class MeetingOrchestrator {
 	private readonly getLlm: () => LlmProvider
 	private readonly getTranslationLlm: () => LlmProvider
 	private readonly getDiarizationClient?: OrchestratorOptions['getDiarizationClient']
-	private readonly getTurnDetectionClient?: OrchestratorOptions['getTurnDetectionClient']
 	private readonly analyzeTurnParalinguistics?: OrchestratorOptions['analyzeTurnParalinguistics']
-	private readonly diarizeRepairClip?: OrchestratorOptions['diarizeRepairClip']
-	private readonly alignRepairClip?: OrchestratorOptions['alignRepairClip']
 	private readonly transcribeRepairClip?: OrchestratorOptions['transcribeRepairClip']
 	private readonly getEffort: () => ReasoningEffort
 	private readonly getTranslationEffort: () => ReasoningEffort
@@ -2110,10 +2022,7 @@ export class MeetingOrchestrator {
 		this.getLlm = options.getLlmProvider
 		this.getTranslationLlm = options.getTranslationLlmProvider ?? options.getLlmProvider
 		this.getDiarizationClient = options.getDiarizationClient
-		this.getTurnDetectionClient = options.getTurnDetectionClient
 		this.analyzeTurnParalinguistics = options.analyzeTurnParalinguistics
-		this.diarizeRepairClip = options.diarizeRepairClip
-		this.alignRepairClip = options.alignRepairClip
 		this.transcribeRepairClip = options.transcribeRepairClip
 		this.getEffort = options.getReasoningEffort ?? (() => 'medium')
 		this.getTranslationEffort = options.getTranslationReasoningEffort ?? (() => 'low')
@@ -2782,30 +2691,6 @@ export class MeetingOrchestrator {
 		})
 	}
 
-	private flushAtdUsage(session: ActiveSession, targetTrack?: AudioTrack): void {
-		const tracks: AudioTrack[] = targetTrack ? [targetTrack] : ['mic', 'remote']
-		for (const track of tracks) {
-			const acc = session.atdUsage[track]
-			if (acc.sessionsOpened === 0 && acc.audioMs === 0 && acc.errors === 0) continue
-			const snapshot = { ...acc }
-			acc.audioMs = 0
-			acc.inputBytes = 0
-			acc.sessionsOpened = 0
-			acc.errors = 0
-			this.recordUsage({
-				meetingId: session.meetingId,
-				category: 'turn_detection',
-				operation: `atd_${track}`,
-				provider: 'kiwy',
-				model: snapshot.model,
-				status: snapshot.errors > 0 && snapshot.audioMs === 0 ? 'error' : 'ok',
-				requestCount: Math.max(1, snapshot.sessionsOpened),
-				audioMs: snapshot.audioMs,
-				inputBytes: snapshot.inputBytes,
-			})
-		}
-	}
-
 	private flushLiveTranslateUsage(session: ActiveSession): void {
 		const acc = session.liveTranslateUsage
 		if (
@@ -3024,24 +2909,12 @@ export class MeetingOrchestrator {
 			},
 			streamEpoch: { mic: 0, remote: 0 },
 			diarEpoch: 0,
-			atdEpoch: { mic: 0, remote: 0 },
-			atdOriginSamples: {
-				mic: micWriter?.samplesWritten ?? 0,
-				remote: remoteWriter?.samplesWritten ?? 0,
-			},
 			dirtyTurnsSinceTick: 0,
 			periodicTimer: null,
 			hasRunFirstTick: detail.turns.length > 0 || detail.workspace.timelineNodes.length > 0,
 			nextTickAtMs: 0,
 			diarTrack: detail.mode === 'mic' ? 'mic' : 'remote',
 			diarizer: null,
-			micAtd: null,
-			remoteAtd: null,
-			atdReconnectAttempts: { mic: 0, remote: 0 },
-			atdTrackStats: {
-				mic: { speechTicks: 0, backchannelTicks: 0, thirdPartyTicks: 0 },
-				remote: { speechTicks: 0, backchannelTicks: 0, thirdPartyTicks: 0 },
-			},
 			diarReconnectAttempts: 0,
 			speakerOverrides: { mic: new Map(), remote: new Map() },
 			lastRawSpeakerByTrack: {},
@@ -3085,22 +2958,6 @@ export class MeetingOrchestrator {
 				sessionsOpened: 0,
 				errors: 0,
 				model: 'nemotron-3-8bit',
-			},
-			atdUsage: {
-				mic: {
-					audioMs: 0,
-					inputBytes: 0,
-					sessionsOpened: 0,
-					errors: 0,
-					model: 'realtime1-mini-atd-8bit',
-				},
-				remote: {
-					audioMs: 0,
-					inputBytes: 0,
-					sessionsOpened: 0,
-					errors: 0,
-					model: 'realtime1-mini-atd-8bit',
-				},
 			},
 			liveTranslateUsage: {
 				audioMs: 0,
@@ -3211,7 +3068,6 @@ export class MeetingOrchestrator {
 			})
 		}
 		await this.attachDiarizerIfAvailable(session, detail.mode)
-		await this.attachAtdIfAvailable(session, detail.mode)
 		session.startedAtMs = Date.now()
 		session.lastTranscriptActivityAtMs = Date.now()
 		if (this.activeCaptures.get(meetingId) === captureToken) {
@@ -3560,188 +3416,6 @@ export class MeetingOrchestrator {
 		void this.attachDiarizerIfAvailable(session, mode, true)
 	}
 
-	private async attachAtdIfAvailable(session: ActiveSession, mode: RecordingMode): Promise<void> {
-		if (!this.getTurnDetectionClient) return
-		if (mode === 'dual' || mode === 'mic') {
-			await this.attachAtdTrack(session, 'mic')
-		}
-		if (mode === 'dual' || mode === 'remote') {
-			await this.attachAtdTrack(session, 'remote')
-		}
-	}
-
-	private async attachAtdTrack(
-		session: ActiveSession,
-		track: AudioTrack,
-		reconnect = false,
-	): Promise<void> {
-		if (!this.getTurnDetectionClient) return
-		const epoch = ++session.atdEpoch[track]
-		try {
-			const client = await this.getTurnDetectionClient({
-				meetingId: session.meetingId,
-				track,
-				onTick: (tick) => {
-					if (session.atdEpoch[track] !== epoch) return
-					this.handleAtdTick(session, track, tick)
-				},
-				onClose: (info) => {
-					if (session.atdEpoch[track] !== epoch) return
-					this.handleAtdClose(session, track, info)
-				},
-			})
-			const wantsTrack =
-				session.mode === 'dual' ||
-				(session.mode === 'mic' && track === 'mic') ||
-				(session.mode === 'remote' && track === 'remote')
-			if (
-				!client ||
-				session.atdEpoch[track] !== epoch ||
-				this.sessions.get(session.meetingId) !== session ||
-				session.paused ||
-				this.discarded.has(session.meetingId) ||
-				!wantsTrack
-			) {
-				await client?.close().catch(() => {})
-				return
-			}
-			session.atdOriginSamples[track] =
-				track === 'mic'
-					? (session.micWriter?.samplesWritten ?? 0)
-					: (session.remoteWriter?.samplesWritten ?? 0)
-			if (track === 'mic') {
-				session.micAtd = client
-			} else {
-				session.remoteAtd = client
-			}
-			session.atdUsage[track].sessionsOpened += 1
-			this.emitTelemetry({
-				kind: 'atd',
-				status: 'ok',
-				label: reconnect ? 'ATD 声学分段已重连' : 'ATD 声学分段已就绪',
-				detail: `${track === 'mic' ? '我' : '远端'} · 320ms RT`,
-				model: 'realtime1-mini-atd-8bit',
-				meetingId: session.meetingId,
-			})
-		} catch (err) {
-			if (track === 'mic') session.micAtd = null
-			else session.remoteAtd = null
-			session.atdUsage[track].errors += 1
-			this.emitTelemetry({
-				kind: 'atd',
-				status: 'error',
-				label: 'ATD 声学分段未连接 · 规则兜底',
-				detail: err instanceof Error ? err.message : undefined,
-				model: 'realtime1-mini-atd-8bit',
-				meetingId: session.meetingId,
-			})
-		}
-	}
-
-	private async closeAtdTrack(session: ActiveSession, track: AudioTrack): Promise<void> {
-		const client = track === 'mic' ? session.micAtd : session.remoteAtd
-		if (track === 'mic') session.micAtd = null
-		else session.remoteAtd = null
-		await client?.close().catch(() => {})
-		this.flushAtdUsage(session, track)
-	}
-
-	private async closeAtdStreams(session: ActiveSession): Promise<void> {
-		await Promise.all([this.closeAtdTrack(session, 'mic'), this.closeAtdTrack(session, 'remote')])
-	}
-
-	private handleAtdClose(
-		session: ActiveSession,
-		track: AudioTrack,
-		info: { code: number; intentional: boolean },
-	): void {
-		if (info.intentional || session.paused || this.discarded.has(session.meetingId)) return
-		if (this.sessions.get(session.meetingId) !== session) return
-		const wantTrack =
-			session.mode === 'dual' ||
-			(session.mode === 'mic' && track === 'mic') ||
-			(session.mode === 'remote' && track === 'remote')
-		if (!wantTrack) return
-		if (track === 'mic') session.micAtd = null
-		else session.remoteAtd = null
-		session.atdUsage[track].errors += 1
-		const willRetry = session.atdReconnectAttempts[track] < 2
-		this.emitTelemetry({
-			kind: 'atd',
-			status: 'error',
-			label: willRetry ? 'ATD 断连 · 重连中' : 'ATD 断连 · 回退规则分段',
-			detail: `${track === 'mic' ? '我' : '远端'} · WS ${info.code}`,
-			model: 'realtime1-mini-atd-8bit',
-			meetingId: session.meetingId,
-		})
-		if (!willRetry) return
-		session.atdReconnectAttempts[track] += 1
-		void this.attachAtdTrack(session, track, true)
-	}
-
-	private handleAtdTick(session: ActiveSession, track: AudioTrack, tick: AtdTickEvent): void {
-		if (this.discarded.has(session.meetingId)) return
-		const stats = session.atdTrackStats[track]
-		if (tick.token === 'speak' || tick.token === 'taken' || tick.token === 'resumed') {
-			stats.speechTicks += 1
-		} else if (tick.token === 'backchannel') {
-			stats.backchannelTicks += 1
-		} else if (tick.token === 'third_party') {
-			stats.thirdPartyTicks += 1
-		}
-
-		const trackLabel = track === 'mic' ? '我' : '远端'
-		const latencyMs = Math.round(tick.stepMs)
-
-		if (tick.token === 'backchannel' && tick.events.length === 0) {
-			this.emitTelemetry({
-				kind: 'atd',
-				status: 'ok',
-				label: 'ATD 识别短应答',
-				detail: trackLabel,
-				latencyMs,
-				model: 'realtime1-mini-atd-8bit',
-				meetingId: session.meetingId,
-			})
-		}
-
-		const hasSameTickStart = tick.events.some((e) => e.type === 'turn_start')
-		for (const ev of tick.events) {
-			if (ev.type === 'turn_end' && (hasSameTickStart || tick.pEot < 0.55)) {
-				continue
-			}
-			if (ev.type === 'turn_end') {
-				stats.speechTicks = 0
-				stats.backchannelTicks = 0
-				stats.thirdPartyTicks = 0
-				const atdSample = session.atdOriginSamples[track] + msToSamples(Math.max(0, tick.endMs))
-				const admittedByAtd = session.captures[track].pushAtdTurnEnd(atdSample)
-				if (admittedByAtd.length > 0) {
-					this.commitAdmittedBatches(session, track, admittedByAtd)
-				}
-				this.emitTelemetry({
-					kind: 'atd',
-					status: 'split',
-					label: 'ATD 声学完句信号',
-					detail: `${trackLabel} · 完句概率 ${Math.round(tick.pEot * 100)}%`,
-					latencyMs,
-					model: 'realtime1-mini-atd-8bit',
-					meetingId: session.meetingId,
-				})
-			} else if (ev.type === 'resumed') {
-				this.emitTelemetry({
-					kind: 'atd',
-					status: 'wait',
-					label: 'ATD 检测到续说',
-					detail: `${trackLabel} · 继续说话 ${Math.round(tick.pSpeak * 100)}%`,
-					latencyMs,
-					model: 'realtime1-mini-atd-8bit',
-					meetingId: session.meetingId,
-				})
-			}
-		}
-	}
-
 	private handleDiarizationEvent(session: ActiveSession, ev: DiarizationEvent): void {
 		if (this.discarded.has(session.meetingId)) return
 
@@ -3986,11 +3660,6 @@ export class MeetingOrchestrator {
 				session.diarUsage.audioMs += frameMs
 				session.diarUsage.inputBytes += pcm16.byteLength
 			}
-			if (session.micAtd) {
-				session.micAtd.pushPcm(pcm16)
-				session.atdUsage.mic.audioMs += frameMs
-				session.atdUsage.mic.inputBytes += pcm16.byteLength
-			}
 		} else {
 			if (!writer.isBroken) {
 				try {
@@ -4026,11 +3695,6 @@ export class MeetingOrchestrator {
 				session.diarizer.pushPcm(pcm16, startSample)
 				session.diarUsage.audioMs += frameMs
 				session.diarUsage.inputBytes += pcm16.byteLength
-			}
-			if (session.remoteAtd) {
-				session.remoteAtd.pushPcm(pcm16)
-				session.atdUsage.remote.audioMs += frameMs
-				session.atdUsage.remote.inputBytes += pcm16.byteLength
 			}
 		}
 
@@ -4329,13 +3993,6 @@ export class MeetingOrchestrator {
 			}
 
 			const postCtx = this.vault.getLiveTurnContext(session.meetingId)
-			const atdStats = session.atdTrackStats[track]
-			const lowValueAcoustic =
-				atdStats.speechTicks === 0 &&
-				(atdStats.backchannelTicks > 0 || (track === 'mic' && atdStats.thirdPartyTicks > 0))
-			atdStats.speechTicks = 0
-			atdStats.backchannelTicks = 0
-			atdStats.thirdPartyTicks = 0
 
 			for (let idx = 0; idx < projectedTurns.length; idx++) {
 				const turn = projectedTurns[idx]!
@@ -4357,7 +4014,7 @@ export class MeetingOrchestrator {
 						startMs: turn.startMs,
 						endMs: turn.endMs,
 						text: turn.text,
-						lowValueAcoustic,
+						overlap: turn.overlap,
 					})
 				) {
 					const wavPath = this.vault.audioPath(postCtx.dirName, turn.track)
@@ -4523,6 +4180,7 @@ export class MeetingOrchestrator {
 					startMs: turn.startMs,
 					endMs: turn.endMs,
 					text: turn.text,
+					overlap: turn.overlap,
 				})
 			) {
 				const wavPath = this.vault.audioPath(liveCtx.dirName, turn.track)
@@ -5055,12 +4713,9 @@ export class MeetingOrchestrator {
 			await pausingRemoteStt?.close().catch(() => {})
 			await pausingDiar?.flush().catch(() => {})
 			await pausingDiar?.close().catch(() => {})
-			await this.closeAtdStreams(session)
 			session.streamEpoch.mic += 1
 			session.streamEpoch.remote += 1
 			session.diarEpoch += 1
-			session.atdEpoch.mic += 1
-			session.atdEpoch.remote += 1
 			// Close and publish residual regions BEFORE disabling diarization so evidence is used and nothing is dropped
 			if (session.batchCoordinator) {
 				await session.batchCoordinator.drainAll(['paused', 'draining'])
@@ -5151,7 +4806,6 @@ export class MeetingOrchestrator {
 				session.liveTranslate.enabled = false
 			}
 			await this.attachDiarizerIfAvailable(session, detail.mode)
-			await this.attachAtdIfAvailable(session, detail.mode)
 			this.connectHelperOrMockPulse(session, stt, detail.mode)
 			if (session.liveTranslate.enabled && session.destinationPolicy === 'cloud_allowed') {
 				this.openLiveTranslateStream(session)
@@ -5298,19 +4952,6 @@ export class MeetingOrchestrator {
 			}
 		}
 
-		if (wantMic && !session.micAtd) {
-			await this.attachAtdTrack(session, 'mic')
-		} else if (!wantMic && session.micAtd) {
-			session.atdEpoch.mic += 1
-			await this.closeAtdTrack(session, 'mic')
-		}
-		if (wantRemote && !session.remoteAtd) {
-			await this.attachAtdTrack(session, 'remote')
-		} else if (!wantRemote && session.remoteAtd) {
-			session.atdEpoch.remote += 1
-			await this.closeAtdTrack(session, 'remote')
-		}
-
 		if (session.helperStreamMode !== mode && this.helperWsUrl) {
 			this.clearHelperReconnectTimer(session)
 			const prevHelper = session.helperWs
@@ -5441,12 +5082,9 @@ export class MeetingOrchestrator {
 				await endingRemoteStt?.close().catch(() => {})
 				await endingDiar?.flush().catch(() => {})
 				await endingDiar?.close().catch(() => {})
-				await this.closeAtdStreams(session)
 				session.streamEpoch.mic += 1
 				session.streamEpoch.remote += 1
 				session.diarEpoch += 1
-				session.atdEpoch.mic += 1
-				session.atdEpoch.remote += 1
 				// Close and commit residual regions BEFORE disabling diarization so nothing is dropped
 				if (session.batchCoordinator) {
 					await session.batchCoordinator.drainAll(['draining', 'paused', 'recording'])
@@ -5525,12 +5163,6 @@ export class MeetingOrchestrator {
 				if (isAborted()) return
 				await this.recoverEmptyRemoteTranscriptIfAvailable(meetingId, captureToken.generation)
 				if (isAborted()) return
-				try {
-					await this.runFirstCloseRepairIfAvailable(meetingId, captureToken.generation)
-				} catch {
-					// Optional post-recording acoustic repair must never block meeting finalization
-				}
-				if (isAborted()) return
 
 				const current = this.vault.getMeeting(meetingId)
 				if (!current) return
@@ -5539,7 +5171,6 @@ export class MeetingOrchestrator {
 					(current.turns.length > 0 && current.workspace.timelineNodes.length === 0) ||
 					hadDirtyTurns ||
 					current.turns.length > endProgress.lastProcessedTurnSeq ||
-					current.turns.some((t) => t.final && !t.refined && t.text.trim().length >= 36) ||
 					endProgress.incrementalRunsSinceConsolidation > 0
 				if (hasPendingForClose) {
 					await this.runWorkspaceJob(meetingId, undefined, { forceConsolidation: true })
@@ -5692,7 +5323,6 @@ export class MeetingOrchestrator {
 			session.helperWs = null
 			closingHelper?.close()
 			await session.diarizer?.close().catch(() => {})
-			await this.closeAtdStreams(session)
 			await session.micStt?.close().catch(() => {})
 			await session.remoteStt?.close().catch(() => {})
 			session.micWriter?.close()
@@ -5730,131 +5360,6 @@ export class MeetingOrchestrator {
 		const summary = this.vault.updateMeetingTitle(meetingId, clean)
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
 		return this.vault.getMeeting(meetingId) as MeetingDetail
-	}
-
-	private async runFirstCloseRepairIfAvailable(
-		meetingId: string,
-		captureGen?: number,
-		budgetMs = REPAIR_FIRST_CLOSE_BUDGET_MS,
-	): Promise<void> {
-		if (!this.diarizeRepairClip && !this.alignRepairClip) return
-		const repairDeadline = performance.now() + Math.max(50, budgetMs)
-		try {
-			const detail = this.vault.getMeeting(meetingId)
-			if (!detail || detail.turns.length === 0) return
-			if (performance.now() >= repairDeadline) return
-
-			const beforeRev = detail.transcriptRevision ?? 0
-			const timeline = this.vault.loadMeetingTimeline(meetingId)
-			if (timeline.blocks.length === 0) return
-			const fencedIds = this.vault.getFencedTurnIds(meetingId)
-			let turnSeq = this.vault.getMaxTurnSeq(meetingId)
-
-			const plan = await runFirstCloseTimelineRepair({
-				meetingId,
-				meetingMode: detail.mode,
-				blocks: timeline.blocks,
-				clips: timeline.clips,
-				fencedTurnIds: fencedIds,
-				audioPathForTrack: (track) => this.vault.audioPath(detail.dirName, track),
-				diarizeClip: this.diarizeRepairClip
-					? async (req) => {
-							const res = await this.diarizeRepairClip?.(req)
-							if (!res) throw new Error('diarizeRepairClip unavailable')
-							return res
-						}
-					: undefined,
-				alignClip: this.alignRepairClip
-					? async (req) => {
-							const res = await this.alignRepairClip?.(req)
-							if (!res) throw new Error('alignRepairClip unavailable')
-							return res
-						}
-					: undefined,
-				allocateTurnId: () => `t-${String(++turnSeq).padStart(3, '0')}`,
-				budgetMs,
-				deadlineMs: repairDeadline,
-			})
-			if (plan.upserts.length === 0 || performance.now() >= repairDeadline) return
-
-			// Bound lock acquisition wait to the same absolute deadline; timed-out queued callbacks never write
-			let lockCancelled = false
-			const lockPromise = this.runWithWriteLock(meetingId, () => {
-				if (lockCancelled || performance.now() >= repairDeadline) return
-				if (this.discarded.has(meetingId)) return
-				if (
-					captureGen !== undefined &&
-					this.activeCaptures.get(meetingId)?.generation !== captureGen
-				) {
-					return
-				}
-				const latest = this.vault.getMeeting(meetingId)
-				if (!latest || (latest.transcriptRevision ?? 0) !== beforeRev) return
-				if (performance.now() >= repairDeadline) return
-				const entities = latest.workspace.entities
-				try {
-					const edited = this.vault.applyTimelineClipEdits(meetingId, {
-						upserts: plan.upserts,
-						source: 'ai',
-						expectedRevision: beforeRev,
-						rewindProgress: true,
-						resolveSpeaker: ({ track, voice, speakerOverride }) => {
-							if (speakerOverride?.trim()) return speakerOverride.trim()
-							const base = voice?.trim() || (track === 'mic' ? '我' : '远端')
-							return formatSpeakerWithEntities(base, entities)
-						},
-					})
-					if (edited) {
-						this.emit({ type: 'transcript_updated', meetingId, turns: edited.turns })
-						this.emitTelemetry({
-							kind: 'diarization',
-							status: 'ok',
-							label: '会后声纹局部校对完成',
-							detail: `${plan.repairedWindows} 段`,
-							latencyMs: plan.elapsedMs,
-							meetingId,
-						})
-					}
-				} catch {
-					// Non-fatal: fence conflict, stale revision, or overlap guard retains live output cleanly
-				}
-			})
-			const remainingForLock = repairDeadline - performance.now()
-			if (remainingForLock <= 0) {
-				lockCancelled = true
-				void lockPromise.catch(() => {})
-				return
-			}
-			await new Promise<void>((resolve) => {
-				let settled = false
-				const timer = setTimeout(
-					() => {
-						if (settled) return
-						settled = true
-						lockCancelled = true
-						void lockPromise.catch(() => {})
-						resolve()
-					},
-					Math.max(1, Math.ceil(remainingForLock)),
-				)
-				lockPromise.then(
-					() => {
-						if (settled) return
-						settled = true
-						clearTimeout(timer)
-						resolve()
-					},
-					() => {
-						if (settled) return
-						settled = true
-						clearTimeout(timer)
-						resolve()
-					},
-				)
-			})
-		} catch {
-			// Non-fatal: WAV I/O or repair failure must never prevent consolidation or notes synthesis
-		}
 	}
 
 	async previewLocalizedAsrTake(
@@ -6749,24 +6254,6 @@ export class MeetingOrchestrator {
 			const peopleDirectory = this.vault.listPeople()
 			const brief = this.getPreMeetingBrief(detail, 2800)
 			const meetingHotwords = this.buildMeetingHotwords(detail)
-			const startTranscriptRev = detail.transcriptRevision ?? 0
-			const timeline =
-				runMode === 'consolidation' &&
-				!this.sessions.has(meetingId) &&
-				detail.status === 'completed'
-					? this.vault.loadMeetingTimeline(meetingId)
-					: null
-			const fencedTurnIds = timeline ? this.vault.getFencedTurnIds(meetingId) : new Set<string>()
-			const repairMenu = timeline
-				? buildRepairCandidateMenu({
-						meetingId,
-						expectedRevision: startTranscriptRev,
-						blocks: timeline.blocks,
-						clips: timeline.clips,
-						fencedTurnIds,
-						meetingMode: detail.mode,
-					})
-				: []
 			return {
 				detail,
 				activeAnnotation,
@@ -6777,12 +6264,8 @@ export class MeetingOrchestrator {
 				peopleDirectory,
 				brief,
 				meetingHotwords,
-				startTranscriptRev,
 				startWorkspaceRev: detail.workspace.revision,
 				startNotesRev: detail.notesRevision ?? 0,
-				timelineClips: timeline?.clips ?? [],
-				fencedTurnIds,
-				repairMenu,
 			}
 		})
 		if (!snap) return
@@ -6797,12 +6280,8 @@ export class MeetingOrchestrator {
 			peopleDirectory,
 			brief,
 			meetingHotwords,
-			startTranscriptRev,
 			startWorkspaceRev,
 			startNotesRev,
-			timelineClips,
-			fencedTurnIds,
-			repairMenu,
 		} = snap
 
 		this.emit({
@@ -6825,7 +6304,7 @@ export class MeetingOrchestrator {
 		const snapshotTurnsById = new Map(detail.turns.map((t) => [t.id, t] as const))
 		const stagedTextUpdates = new Map<
 			string,
-			{ id: string; text: string; translation?: string; refined?: boolean; retranslate?: boolean }
+			{ id: string; text: string; translation?: string; refined?: boolean }
 		>()
 		const stagedSpeakerUpdates = new Map<string, { id: string; speaker: string }>()
 		const stagedGlossaryAdds = new Set<string>()
@@ -6838,8 +6317,6 @@ export class MeetingOrchestrator {
 			seriesId?: string | null
 			tagIds?: string[]
 		} | null = null
-		const stagedMenuClips: TimelineClip[] = []
-		const chosenRepairBases: Array<{ track: AudioTrack; base: SampleSpan }> = []
 		let stagedAutoEndSuggestion: { reason: string; confidence: number } | null = null
 		let workspaceTouched = false
 		let notesTouched = false
@@ -6898,62 +6375,20 @@ export class MeetingOrchestrator {
 			)
 		} else if (runMode === 'consolidation') {
 			promptSections.push(
-				'TASK: Consolidate workspace holistically using read_workspace_node/read_transcript on demand: merge fragmented nodes/blocks, deduplicate entities, refresh summary, refine any [needs-refine] turns, and calibrate title/description/tagIds.',
+				'TASK: Consolidate workspace holistically using read_workspace_node/read_transcript on demand: merge fragmented nodes/blocks, deduplicate entities, refresh summary, and calibrate title/description/tagIds.',
 			)
 		} else {
 			promptSections.push(
-				'TASK: Incrementally process DELTA_TRANSCRIPT: refine [needs-refine] turns cleanly without changing meaning, update recent timeline nodes and entities, and fill missing/default title, description, or tagIds without rewriting older nodes.',
+				'TASK: Incrementally process DELTA_TRANSCRIPT: update recent timeline nodes and entities, and fill missing/default title, description, or tagIds without rewriting older nodes.',
 			)
 		}
 
-		if (repairMenu.length > 0) {
-			promptSections.push(
-				[
-					'REPAIR_CANDIDATES (optional: call choose_transcript_edit({ candidateId }) ONLY when a candidate clearly fixes a split sentence/clause; abstain otherwise):',
-					...repairMenu.map((c) => c.preview),
-				].join('\n'),
-			)
-		}
-		const jobTools: readonly LlmToolDefinition[] =
-			repairMenu.length > 0
-				? [
-						...WORKSPACE_TOOLS,
-						{
-							name: 'choose_transcript_edit',
-							description:
-								'Pick one pre-validated transcript seam repair candidate from REPAIR_CANDIDATES (or abstain).',
-							parameters: CHOOSE_TRANSCRIPT_EDIT_TOOL_SCHEMA as unknown as Record<string, unknown>,
-						},
-					]
-				: WORKSPACE_TOOLS
+		const jobTools: readonly LlmToolDefinition[] = WORKSPACE_TOOLS
 
 		const executeTool = async (call: LlmToolCall): Promise<unknown> => {
 			if (this.discarded.has(meetingId)) return { ok: false, discarded: true }
 			const args = call.arguments
 			let focusId: string | undefined
-
-			if (call.name === 'choose_transcript_edit') {
-				if (repairMenu.length === 0) {
-					return { ok: false, error: 'NO_REPAIR_CANDIDATES' }
-				}
-				const res = executeChooseTranscriptEdit({
-					rawArgs: args,
-					menu: repairMenu,
-					meetingId,
-					currentRevision: repairMenu[0]!.expectedRevision,
-					fencedTurnIds,
-					alreadyChosenBases: chosenRepairBases,
-					existingAiClips: [...timelineClips, ...stagedMenuClips],
-				})
-				if (!res.ok) return { ok: false, error: res.error }
-				stagedMenuClips.push(res.clip)
-				chosenRepairBases.push({ track: res.candidate.track, base: res.candidate.base })
-				return {
-					ok: true,
-					candidateId: res.candidate.candidateId,
-					revision: startTranscriptRev + stagedMenuClips.length,
-				}
-			}
 
 			if (call.name === 'read_workspace_node') {
 				const nodeId = typeof args.nodeId === 'string' ? args.nodeId.trim() : ''
@@ -6993,27 +6428,6 @@ export class MeetingOrchestrator {
 					returned: sliced.length,
 					turns: sliced.map((t) => ({ id: t.id, at: t.at, speaker: t.speaker, text: t.text })),
 				}
-			}
-
-			if (call.name === 'refine_transcript_turn') {
-				const turnId = typeof args.turnId === 'string' ? args.turnId.trim() : ''
-				const nextText = typeof args.text === 'string' ? args.text.trim() : ''
-				const targetTurn = turnId && nextText ? stagedTurns.find((t) => t.id === turnId) : null
-				if (!targetTurn) return { ok: false, error: 'turn_not_found' }
-				if (!isSafeTranscriptRefinement(targetTurn.text, nextText)) {
-					return { ok: false, error: 'unsafe_refinement_rejected' }
-				}
-				const changed = nextText !== targetTurn.text
-				targetTurn.text = nextText
-				targetTurn.refined = true
-				stagedTextUpdates.set(turnId, {
-					id: turnId,
-					text: nextText,
-					...(targetTurn.translation !== undefined ? { translation: targetTurn.translation } : {}),
-					refined: true,
-					retranslate: changed,
-				})
-				return { ok: true, turnId, updated: changed }
 			}
 
 			if (call.name === 'update_meeting_meta') {
@@ -7464,37 +6878,6 @@ export class MeetingOrchestrator {
 				const latest = this.vault.getMeeting(meetingId)
 				if (!latest) return
 
-				let menuEditApplied = false
-				if (stagedMenuClips.length > 0 && (latest.transcriptRevision ?? 0) === startTranscriptRev) {
-					let curRev = startTranscriptRev
-					let latestTurns = latest.turns
-					for (const clip of stagedMenuClips) {
-						try {
-							const edited = this.vault.applyTimelineClipEdits(meetingId, {
-								upserts: [clip],
-								source: 'ai',
-								expectedRevision: curRev,
-								rewindProgress: true,
-								resolveSpeaker: ({ track, voice, speakerOverride }) => {
-									if (speakerOverride?.trim()) return speakerOverride.trim()
-									const base = voice?.trim() || (track === 'mic' ? '我' : '远端')
-									return formatSpeakerWithEntities(base, workspace.entities)
-								},
-							})
-							if (edited) {
-								curRev = edited.revision
-								latestTurns = edited.turns
-								menuEditApplied = true
-							}
-						} catch {
-							break
-						}
-					}
-					if (menuEditApplied) {
-						this.emit({ type: 'transcript_updated', meetingId, turns: latestTurns })
-					}
-				}
-
 				const currentTurnsById = new Map(latest.turns.map((t) => [t.id, t] as const))
 				const validSpeakerUpdates: Array<{ id: string; speaker: string }> = []
 				for (const upd of stagedSpeakerUpdates.values()) {
@@ -7545,21 +6928,6 @@ export class MeetingOrchestrator {
 						turns: persistedTurns,
 						...(glossaryAdds.length > 0 ? { glossaryAdds } : {}),
 					})
-					// Trigger translation ONLY for refine_transcript_turn edits (not term replacements that already updated translation)
-					const liveCtx = this.vault.getLiveTurnContext(meetingId)
-					if (liveCtx?.translation.enabled && validTextUpdates.length > 0) {
-						for (const upd of validTextUpdates) {
-							const staged = stagedTextUpdates.get(upd.id)
-							if (!staged?.retranslate) continue
-							const updatedTurn = persistedTurns.find((t) => t.id === upd.id)
-							if (
-								updatedTurn &&
-								shouldTranslateText(updatedTurn.text, updatedTurn.track, liveCtx.translation)
-							) {
-								this.enqueueTranslation(meetingId, updatedTurn, liveCtx.translation)
-							}
-						}
-					}
 				}
 
 				if (stagedPersonLinks.size > 0) {
@@ -7664,12 +7032,7 @@ export class MeetingOrchestrator {
 					(id) => !ackedDirty.has(id),
 				)
 				let nextProgress: RosoProgressState
-				if (menuEditApplied) {
-					nextProgress = {
-						...latestPersistedProgress,
-						lastRunAt: nowIso,
-					}
-				} else if (runMode === 'annotation') {
+				if (runMode === 'annotation') {
 					const { dirtyTurnIds: _prevDirty, ...baseProg } = progress
 					nextProgress = {
 						...baseProg,
@@ -8813,7 +8176,6 @@ export class MeetingOrchestrator {
 			session.helperWs = null
 			closingHelper?.close()
 			await session.diarizer?.close().catch(() => {})
-			await this.closeAtdStreams(session)
 			await session.micStt?.close().catch(() => {})
 			await session.remoteStt?.close().catch(() => {})
 			this.flushSttUsage(session)

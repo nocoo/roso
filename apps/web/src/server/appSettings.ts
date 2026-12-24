@@ -39,7 +39,6 @@ const DEFAULT_GEMINI_BASE_URL = DEFAULT_GEMINI_API_BASE_URL
 const LEGACY_GEMINI_STREAMING_MODELS = new Set(['gemini-3.5-transcribe-live'])
 const LEGACY_GEMINI_BATCH_MODELS = new Set(['gemini-3.5-transcribe'])
 const DEFAULT_DIARIZATION_MODEL = 'diarization/default'
-const DEFAULT_TURN_DETECTION_MODEL = 'turn-detection/default'
 const DEFAULT_AUDIO_JEV_MODEL = 'audio-decision/default'
 export const DEFAULT_MAGPIE_PROVIDERS_PATH = join(homedir(), '.config', 'magpie', 'providers.json')
 export const DEFAULT_LARKY_ENV_PATH = join(homedir(), '.config', 'larky', 'keys', 'roso.env')
@@ -87,17 +86,13 @@ function normalizeUiLocale(raw: unknown, fallback: UiLocale = 'zh'): UiLocale {
 	return raw === 'en' ? 'en' : raw === 'zh' ? 'zh' : fallback
 }
 
-const VALID_AUDIO_INTEL_PROFILES = new Set<AudioIntelProfile>([
-	'off',
-	'diarization',
-	'lite',
-	'full',
-])
+const VALID_AUDIO_INTEL_PROFILES = new Set<AudioIntelProfile>(['off', 'diarization', 'full'])
 
 function normalizeAudioIntelProfile(
 	raw: unknown,
 	fallback: AudioIntelProfile = 'full',
 ): AudioIntelProfile {
+	if (raw === 'lite') return 'diarization'
 	return typeof raw === 'string' && VALID_AUDIO_INTEL_PROFILES.has(raw as AudioIntelProfile)
 		? (raw as AudioIntelProfile)
 		: fallback
@@ -313,7 +308,6 @@ export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSet
 			enabled: env.ROSO_AUDIO_INTEL_ENABLED === '1',
 			profile: normalizeAudioIntelProfile(env.ROSO_AUDIO_INTEL_PROFILE, 'full'),
 			diarizationModel: env.ROSO_DIARIZATION_MODEL?.trim() || DEFAULT_DIARIZATION_MODEL,
-			turnDetectionModel: env.ROSO_TURN_DETECTION_MODEL?.trim() || DEFAULT_TURN_DETECTION_MODEL,
 			audioJevModel: env.ROSO_AUDIO_JEV_MODEL?.trim() || DEFAULT_AUDIO_JEV_MODEL,
 		},
 		translation: {
@@ -510,8 +504,6 @@ export class AppSettingsStore {
 					),
 					diarizationModel:
 						saved.audioIntel?.diarizationModel?.trim() || defaults.audioIntel.diarizationModel,
-					turnDetectionModel:
-						saved.audioIntel?.turnDetectionModel?.trim() || defaults.audioIntel.turnDetectionModel,
 					audioJevModel:
 						saved.audioIntel?.audioJevModel?.trim() || defaults.audioIntel.audioJevModel,
 				},
@@ -789,9 +781,6 @@ export class AppSettingsStore {
 				),
 				diarizationModel:
 					patch.audioIntel?.diarizationModel?.trim() || this.current.audioIntel.diarizationModel,
-				turnDetectionModel:
-					patch.audioIntel?.turnDetectionModel?.trim() ||
-					this.current.audioIntel.turnDetectionModel,
 				audioJevModel:
 					patch.audioIntel?.audioJevModel?.trim() || this.current.audioIntel.audioJevModel,
 			},

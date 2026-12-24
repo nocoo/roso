@@ -9,7 +9,7 @@ import type {
 import { isRecentTelemetry, type SystemMonitorSummary } from '../viewmodels/sessionState.ts'
 
 const REALTIME_LATENCY_KINDS: ReadonlySet<AiTelemetryKind> = new Set([
-	'atd',
+	'batch',
 	'stt',
 	'diarization',
 	'audio_jev',
@@ -67,7 +67,7 @@ export interface ConsoleChipView {
 }
 
 export interface ConsoleSubsystemItem {
-	key: 'helper' | 'stt' | 'llm' | 'translation' | 'atd' | 'audioIntel'
+	key: 'helper' | 'stt' | 'llm' | 'translation' | 'batch' | 'audioIntel'
 	title: string
 	meta: string
 	label: string
@@ -261,9 +261,7 @@ function worstSeverity(a: MetricSeverity, b: MetricSeverity): MetricSeverity {
 export function computeTotalKiwyVramMb(audioIntelHealth: AudioIntelHealth | null): number {
 	if (!audioIntelHealth?.reachable) return 0
 	return Math.round(
-		(audioIntelHealth.diarization.vramMb || 0) +
-			(audioIntelHealth.turnDetection.vramMb || 0) +
-			(audioIntelHealth.audioJev.vramMb || 0),
+		(audioIntelHealth.diarization.vramMb || 0) + (audioIntelHealth.audioJev.vramMb || 0),
 	)
 }
 
@@ -447,7 +445,7 @@ export function deriveConsolePerfView(input: {
 				title: t('翻译引擎', 'Translation'),
 				node: summary.subsystems.translation,
 			},
-			{ key: 'atd', title: t('ATD 分段', 'ATD Splitter'), node: summary.subsystems.atd },
+			{ key: 'batch', title: t('Batch 精校', 'Batch Calibrate'), node: summary.subsystems.batch },
 			{
 				key: 'audioIntel',
 				title: t('Kiwy 声纹', 'Kiwy Audio'),
