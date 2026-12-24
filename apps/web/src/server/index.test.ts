@@ -1845,7 +1845,7 @@ describe('Daemon HTTP & WS contract', () => {
 			appDbPath: join(appDbDir, 'app.sqlite'),
 			sttProvider: new MockSttProvider(),
 			batchSttProvider: {
-				id: 'kiwy-batch-test',
+				id: 'kiwy-batch-stt',
 				modelName: 'stt/default',
 				async transcribeFile() {
 					return [
