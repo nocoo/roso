@@ -687,9 +687,8 @@ describe('sessionState ViewModel reducer', () => {
 			},
 			audioIntel: {
 				enabled: false,
-				profile: 'full' as const,
 				diarizationModel: 'diarization/default',
-				audioJevModel: 'audio-decision/default',
+				paralinguisticsEnabled: true,
 			},
 			translation: { enabled: false, targetLang: 'zh' as const, scope: 'auto' as const },
 			liveTranslate: {
@@ -847,26 +846,19 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(activeDefault.translation.state, 'ok')
 		assert.equal(activeDefault.diarization, undefined)
 
-		// Audio-Intel enabled: diarization + Batch + Audio-Jev chips & monitor subsystem states
+		// Audio-Intel enabled: diarization + Batch + Decision 2 tone chips & monitor subsystem states
 		const enabledSettings = {
 			...geminiSettings,
-			audioIntel: { ...geminiSettings.audioIntel, enabled: true, profile: 'full' as const },
+			audioIntel: { ...geminiSettings.audioIntel, enabled: true, paralinguisticsEnabled: true },
 		}
 		const reachableHealth = {
 			reachable: true,
-			profile: 'full' as const,
 			gatewayUrl: 'http://127.0.0.1:37070/v1',
 			diarization: {
 				ready: true,
 				model: 'nemotron-3-diarization-8bit',
 				activeSessions: 0,
 				vramMb: 102.4,
-			},
-			audioJev: {
-				ready: false,
-				model: 'qwen-audio-3.1-jev-4bit',
-				loaded: false,
-				vramMb: 0,
 			},
 		}
 		const unreachableHealth = {
@@ -888,18 +880,19 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(diarReady.diarization?.model, 'nemotron-3-diarization-8bit')
 		assert.equal(diarReady.diarization?.state, 'ok')
 		assert.equal(diarReady.diarization?.meta, '102 MB VRAM')
+		assert.equal(diarReady.audioJev?.model, 'gemini-decision-2')
+		assert.equal(diarReady.audioJev?.state, 'ok')
+		assert.equal(diarReady.audioJev?.statusText, '准实时待命')
+		assert.equal(diarReady.audioJev?.meta, '云端多模态 · 实时')
 		assert.equal(diarReady.batch.model, 'gemini-transcribe-1')
 		assert.equal(diarReady.batch.state, 'ok')
 		assert.equal(diarReady.batch.statusText, '水位待命')
 		assert.equal(diarReady.workspace.label, '整理')
 		assert.equal(diarReady.workspace.state, 'ok')
 
-		const audioJevStates = deriveLiveStageModels({
+		const toneWarnStates = deriveLiveStageModels({
 			settings: enabledSettings,
-			audioIntelHealth: {
-				...reachableHealth,
-				audioJev: { ...reachableHealth.audioJev, ready: true, loaded: true, vramMb: 20_480 },
-			},
+			audioIntelHealth: reachableHealth,
 			telemetry: [
 				{
 					id: 'aj-warn',
@@ -908,6 +901,7 @@ describe('sessionState ViewModel reducer', () => {
 					status: 'fallback',
 					label: '语气冲突预警',
 					detail: '远端-1 · 急躁 88%',
+					model: 'gemini-decision-2',
 				},
 			],
 			aiStatus: { busy: true, label: '正在梳理…', countdown: 0 },
@@ -917,22 +911,18 @@ describe('sessionState ViewModel reducer', () => {
 			remoteAudioActive: false,
 			translateEnabled: false,
 		})
-		assert.equal(audioJevStates.audioJev?.label, '语调')
-		assert.equal(audioJevStates.audioJev?.state, 'wait')
-		assert.equal(audioJevStates.audioJev?.meta, '20.0 GB VRAM')
-		assert.equal(audioJevStates.workspace.state, 'busy')
-		assert.equal(audioJevStates.workspace.statusText, '正在梳理…')
+		assert.equal(toneWarnStates.audioJev?.label, '语调')
+		assert.equal(toneWarnStates.audioJev?.state, 'wait')
+		assert.equal(toneWarnStates.audioJev?.meta, '云端多模态 · 实时')
+		assert.equal(toneWarnStates.workspace.state, 'busy')
+		assert.equal(toneWarnStates.workspace.statusText, '正在梳理…')
 
-		const diarOnlyProfile = deriveLiveStageModels({
+		const localOnlyNoTone = deriveLiveStageModels({
 			settings: {
 				...enabledSettings,
-				audioIntel: { ...enabledSettings.audioIntel, profile: 'diarization' },
+				stt: { ...enabledSettings.stt, privacyRoute: 'local_only' as const },
 			},
-			audioIntelHealth: {
-				...reachableHealth,
-				profile: 'diarization',
-				audioJev: { ...reachableHealth.audioJev, ready: true, loaded: false, vramMb: 0 },
-			},
+			audioIntelHealth: reachableHealth,
 			telemetry: [],
 			paused: false,
 			interimActive: false,
@@ -940,22 +930,20 @@ describe('sessionState ViewModel reducer', () => {
 			remoteAudioActive: false,
 			translateEnabled: false,
 		})
-		assert.equal(diarOnlyProfile.audioJev, undefined)
-		assert.equal(diarOnlyProfile.batch.state, 'busy')
+		assert.equal(localOnlyNoTone.audioJev, undefined)
+		assert.equal(localOnlyNoTone.batch.state, 'busy')
 
-		const audioJevRunningAndCountdown = deriveLiveStageModels({
+		const toneRunningAndCountdown = deriveLiveStageModels({
 			settings: enabledSettings,
-			audioIntelHealth: {
-				...reachableHealth,
-				audioJev: { ...reachableHealth.audioJev, ready: true, loaded: false, vramMb: 0 },
-			},
+			audioIntelHealth: reachableHealth,
 			telemetry: [
 				{
 					id: 'aj-run',
 					at: '2026-12-09T01:13:00.000Z',
 					kind: 'audio_jev',
 					status: 'running',
-					label: 'Audio-Jev 语调分析…',
+					label: 'Decision 2 语调分析…',
+					model: 'gemini-decision-2',
 				},
 				{
 					id: 'stt-ok',
@@ -1000,26 +988,24 @@ describe('sessionState ViewModel reducer', () => {
 			remoteAudioActive: false,
 			translateEnabled: true,
 		})
-		assert.equal(audioJevRunningAndCountdown.audioJev?.state, 'busy')
-		assert.equal(audioJevRunningAndCountdown.audioJev?.meta, '档位 full')
-		assert.equal(audioJevRunningAndCountdown.batch.state, 'ok')
-		assert.equal(audioJevRunningAndCountdown.workspace.statusText, '监听中 · 42s')
-		assert.equal(audioJevRunningAndCountdown.translation.state, 'error')
+		assert.equal(toneRunningAndCountdown.audioJev?.state, 'busy')
+		assert.equal(toneRunningAndCountdown.audioJev?.statusText, '分析中')
+		assert.equal(toneRunningAndCountdown.batch.state, 'ok')
+		assert.equal(toneRunningAndCountdown.workspace.statusText, '监听中 · 42s')
+		assert.equal(toneRunningAndCountdown.translation.state, 'error')
 
-		const audioJevErrorAndWsError = deriveLiveStageModels({
+		const toneErrorAndWsError = deriveLiveStageModels({
 			settings: enabledSettings,
-			audioIntelHealth: {
-				...reachableHealth,
-				audioJev: { ...reachableHealth.audioJev, ready: true, loaded: true, vramMb: 512 },
-			},
+			audioIntelHealth: reachableHealth,
 			telemetry: [
 				{
 					id: 'aj-err',
 					at: '2026-12-09T01:14:00.000Z',
 					kind: 'audio_jev',
 					status: 'error',
-					label: 'Audio-Jev 失败',
-					detail: 'GPU busy',
+					label: 'Decision 2 分析失败',
+					detail: 'HTTP 429',
+					model: 'gemini-decision-2',
 				},
 				{
 					id: 'ws-err',
@@ -1034,19 +1020,17 @@ describe('sessionState ViewModel reducer', () => {
 			audioActive: false,
 			translateEnabled: false,
 		})
-		assert.equal(audioJevErrorAndWsError.audioJev?.state, 'error')
-		assert.equal(audioJevErrorAndWsError.audioJev?.meta, '已加载')
-		assert.equal(audioJevErrorAndWsError.workspace.state, 'error')
+		assert.equal(toneErrorAndWsError.audioJev?.state, 'error')
+		assert.equal(toneErrorAndWsError.workspace.state, 'error')
 
-		// Decision 2 paralinguistics chip shows even when local Kiwy audioIntel is disabled
+		// Decision 2 paralinguistics chip shows even when local Kiwy diarization is disabled
 		const d2LiveTone = deriveLiveStageModels({
 			settings: {
 				...enabledSettings,
 				audioIntel: {
 					...enabledSettings.audioIntel,
 					enabled: false,
-					profile: 'diarization',
-					paralinguisticProvider: 'decision2',
+					paralinguisticsEnabled: true,
 				},
 			},
 			telemetry: [
@@ -1071,11 +1055,11 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(d2LiveTone.audioJev?.statusText, '冲突预警')
 		assert.equal(d2LiveTone.audioJev?.meta, '云端多模态 · 实时')
 
-		// Decision 2 turned off hides tone chip even if Kiwy profile is full
+		// Turning paralinguistics off hides the tone chip
 		const d2Off = deriveLiveStageModels({
 			settings: {
 				...enabledSettings,
-				audioIntel: { ...enabledSettings.audioIntel, paralinguisticProvider: 'off' },
+				audioIntel: { ...enabledSettings.audioIntel, paralinguisticsEnabled: false },
 			},
 			audioIntelHealth: reachableHealth,
 			telemetry: [],
@@ -1176,7 +1160,7 @@ describe('sessionState ViewModel reducer', () => {
 		})
 		assert.equal(monBusy.subsystems.audioIntel.status, 'busy')
 		assert.equal(monBusy.subsystems.audioIntel.label, '分离中')
-		assert.equal(monBusy.subsystems.audioIntel.meta, 'full')
+		assert.equal(monBusy.subsystems.audioIntel.meta, 'diar')
 
 		const monUnreachable = summarizeSystemMonitor({
 			meetings: [],
@@ -1230,29 +1214,21 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(monDiarErr.subsystems.audioIntel.status, 'error')
 		assert.equal(monDiarErr.hasError, true)
 
-		const monAudioJevBusy = summarizeSystemMonitor({
+		const monDiarBusy = summarizeSystemMonitor({
 			meetings: [],
 			settings: enabledSettings,
 			helperReachable: true,
 			audioIntelHealth: {
 				...reachableHealth,
-				audioJev: { ...reachableHealth.audioJev, ready: true, loaded: true, vramMb: 20_358.9 },
+				diarization: { ...reachableHealth.diarization, activeSessions: 1, vramMb: 142 },
 			},
 			daemonError: null,
-			telemetry: [
-				{
-					id: 'aj-1',
-					at: '2026-12-09T01:12:00.000Z',
-					kind: 'audio_jev',
-					status: 'running',
-					label: 'Audio-Jev 语调分析…',
-				},
-			],
+			telemetry: [],
 			aiStatus: createInitialSessionState().aiStatus,
 		})
-		assert.equal(monAudioJevBusy.subsystems.audioIntel.status, 'busy')
-		assert.equal(monAudioJevBusy.subsystems.audioIntel.label, '语调分析')
-		assert.equal(monAudioJevBusy.subsystems.audioIntel.meta, '20.0GB')
+		assert.equal(monDiarBusy.subsystems.audioIntel.status, 'busy')
+		assert.equal(monDiarBusy.subsystems.audioIntel.label, '分离中')
+		assert.equal(monDiarBusy.subsystems.audioIntel.meta, '142MB')
 
 		// Larky MAI provider monitor + live stage model derivation
 		const maiUnconfigured = {
@@ -2035,9 +2011,8 @@ describe('sessionState ViewModel reducer', () => {
 				},
 				audioIntel: {
 					enabled: false,
-					profile: 'off',
 					diarizationModel: '',
-					audioJevModel: '',
+					paralinguisticsEnabled: false,
 				},
 				translation: { enabled: false, targetLang: 'zh', scope: 'auto' },
 				liveTranslate: {

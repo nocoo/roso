@@ -1,6 +1,6 @@
 ---
 name: roso-kiwy-audio
-description: "Configure and troubleshoot Rosō's local speech integration with Kiwy (batch STT, realtime diarization, Audio-Jev)."
+description: "Configure and troubleshoot Rosō's local speech integration with Kiwy (batch STT and realtime diarization)."
 ---
 
 # Rosō Local Speech & Audio Intelligence (via Kiwy)
@@ -9,17 +9,18 @@ Rosō delegates all local MLX speech workloads to **Kiwy** (`~/workspace/persona
 
 ## Endpoint & Model Contract
 
-All three capabilities reuse `settings.stt.kiwyBaseUrl` (default `http://127.0.0.1:37070/v1`):
+All local Kiwy speech capabilities reuse `settings.stt.kiwyBaseUrl` (default `http://127.0.0.1:37070/v1`):
 
 | Rosō Feature | Kiwy Endpoint | Default Logical Alias | Underlying Model (in Kiwy) |
 | --- | --- | --- | --- |
 | Offline Batch STT | `POST /v1/audio/transcriptions` | `stt/default` | `whisper-large-v3-turbo` (or `cohere-transcribe-2.0`) |
 | Realtime Diarization | `WS /v1/audio/diarization/realtime` | `diarization/default` | `nemotron-3-diarization-8bit` (~150 MiB VRAM) |
-| Per-Turn Emotion / Conflict / Hesitation / Urgency | `POST /v1/audio/decisions` | `audio-decision/default` | `qwen-audio-3.1-jev-4bit` (~20 GiB VRAM, on-demand) |
 | Health & VRAM Probe | `GET /v1/models` + `GET /api/runtimes` | — | Reports model readiness, `activeStreams`, and live `vramMb` |
 
+Per-turn paralinguistics (`emotion`, `conflict`, `hesitation`, `urgency`) is powered by cloud Gemini Decision 2 ([decision2Client.ts](../../../apps/web/src/server/compute/decision2Client.ts)), not Kiwy.
+
 Implementation lives in:
-- [apps/web/src/server/audioIntel.ts](../../../apps/web/src/server/audioIntel.ts): Pure-TS RIFF WAV slicer (`extractWavClipBuffer`), `/v1/audio/decisions` client (`analyzeTurnAudio`), WS diarization client (`connectDiarizationStream`), and health probe (`probeKiwyAudioIntel`).
+- [apps/web/src/server/audioIntel.ts](../../../apps/web/src/server/audioIntel.ts): Pure-TS RIFF WAV slicer (`extractWavClipBuffer`), WS diarization client (`connectDiarizationStream`), and health probe (`probeKiwyAudioIntel`).
 - [apps/web/src/server/providers.ts](../../../apps/web/src/server/providers.ts): `KiwyBatchSttProvider` for offline batch calibration.
 
 ## Setting Up Kiwy for Rosō
@@ -27,13 +28,12 @@ Implementation lives in:
 Run inside `~/workspace/personal/kiwy`:
 
 ```sh
-# 1. Provision isolated uv workers (only needed once per machine)
+# 1. Provision isolated uv worker (only needed once per machine)
 bash scripts/setup-runtimes.sh mlx-audio-diarizer
-bash scripts/setup-runtimes.sh mlx-audio-jev
 
 # 2. Confirm required models & aliases are installed and verified
 bun run kiwy -- models
-# Expect: [stt/default], [diarization/default], [audio-decision/default]
+# Expect: [stt/default], [diarization/default]
 
 # 3. Start Kiwy gateway + dashboard
 bun run dev
@@ -46,18 +46,17 @@ curl -sf http://127.0.0.1:37070/v1/models | jq '.data[] | select(.id | test("def
 curl -sf -X POST https://roso.dev.hexly.ai/api/settings/test -H 'Content-Type: application/json' -d '{"target":"audioIntel"}' | jq .
 ```
 
-## Audio-Intel Profiles in Rosō Settings
+## Local Diarization Settings in Rosō
 
-Configured under **Settings -> Local Audio Intel** (`app.sqlite` `audioIntel`):
+Configured under **Settings -> Speech & Audio -> Tone Analysis & Local Diarization** (`app.sqlite` `audioIntel`):
 
-- `off`: Local Kiwy audio intelligence disabled.
-- `diarization`: Realtime speaker diarization only (`nemotron-3-diarization-8bit`, ~150 MiB). Provides live speaker-switch boundaries for Buffer-to-Batch windowing and speaker hints.
-- `full`: `diarization` + per-turn Audio-Jev acoustic intelligence (`emotion`, `conflict`, `hesitation`, `urgency`) gated to substantive turns >= 2.5s (Audio-Jev loads on demand in Kiwy and is auto-unloaded after idle timeout).
+- `enabled: false`: Local Kiwy diarization disabled.
+- `enabled: true`: Realtime speaker diarization (`nemotron-3-diarization-8bit`, ~150 MiB). Provides cross-window global speaker identity and overlap detection.
 
 ## Invariants & Pitfalls
 
-- **Never put host weight paths or HF repo IDs in Rosō**: Address models only by Kiwy logical IDs or aliases (`diarization/default`, `audio-decision/default`, `stt/default`). Rosō sends sliced WAV bytes (`multipart/form-data`) over loopback, never file paths.
+- **Never put host weight paths or HF repo IDs in Rosō**: Address models only by Kiwy logical IDs or aliases (`diarization/default`, `stt/default`). Rosō sends sliced WAV bytes over loopback, never file paths.
 - **No Python sidecar in Rosō**: Do not recreate `apps/audio-intel/` or spawn Python ML processes from Rosō's Node daemon. Model weight lifecycle, `.venv` isolation, and VRAM idle unloading belong exclusively to Kiwy.
 - **Streaming eviction guard**: Active `WS /v1/audio/diarization/realtime` connections hold a stream lease in Kiwy (`activeStreams > 0`) so heavy models cannot evict Nemotron mid-meeting. Always call `client.close()` when ending/pausing a meeting.
-- **Handle `503 memory_budget_exceeded`**: When heavy Kiwy runtimes (e.g. Fish Drama or Audio-Jev) contend for unified memory, unload idle runtimes via `https://kiwy.dev.hexly.ai/models` or `POST http://127.0.0.1:37070/api/runtimes/<id>/unload`.
+- **Handle `503 memory_budget_exceeded`**: When heavy Kiwy runtimes contend for unified memory, unload idle runtimes via `https://kiwy.dev.hexly.ai/models` or `POST http://127.0.0.1:37070/api/runtimes/<id>/unload`.
 - **Test isolation**: In tests (`ROSO_AI_MOCK=1` or `MockSttProvider`), Rosō never probes live `127.0.0.1:37070`; inject `probeAudioIntel` or `fetchFn` mocks instead.

@@ -266,9 +266,7 @@ function worstSeverity(a: MetricSeverity, b: MetricSeverity): MetricSeverity {
 
 export function computeTotalKiwyVramMb(audioIntelHealth: AudioIntelHealth | null): number {
 	if (!audioIntelHealth?.reachable) return 0
-	return Math.round(
-		(audioIntelHealth.diarization.vramMb || 0) + (audioIntelHealth.audioJev.vramMb || 0),
-	)
+	return Math.round(audioIntelHealth.diarization.vramMb || 0)
 }
 
 function mapSubsystemDot(status: SubsystemHealth): ConsoleSubsystemItem['dot'] {

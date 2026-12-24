@@ -14,12 +14,10 @@ import {
 import type {
 	AppSettings,
 	AudioDestinationPolicy,
-	AudioIntelProfile,
 	BatchSttProviderType,
 	CloudSyncAudioPolicy,
 	LiveTranslateApiKeySource,
 	MaiConfigSource,
-	ParalinguisticProvider,
 	PublicAppSettings,
 	SttApiKeySource,
 	SttProviderType,
@@ -40,7 +38,6 @@ const DEFAULT_GEMINI_BASE_URL = DEFAULT_GEMINI_API_BASE_URL
 const LEGACY_GEMINI_STREAMING_MODELS = new Set(['gemini-3.5-transcribe-live'])
 const LEGACY_GEMINI_BATCH_MODELS = new Set(['gemini-3.5-transcribe'])
 const DEFAULT_DIARIZATION_MODEL = 'diarization/default'
-const DEFAULT_AUDIO_JEV_MODEL = 'audio-decision/default'
 export const DEFAULT_MAGPIE_PROVIDERS_PATH = join(homedir(), '.config', 'magpie', 'providers.json')
 export const DEFAULT_LARKY_ENV_PATH = join(homedir(), '.config', 'larky', 'keys', 'roso.env')
 export const DEFAULT_CLOUD_SYNC_ENDPOINT = 'https://roso-sync.worker.hexly.ai'
@@ -85,34 +82,6 @@ function normalizeBatchSttProvider(
 
 function normalizeUiLocale(raw: unknown, fallback: UiLocale = 'zh'): UiLocale {
 	return raw === 'en' ? 'en' : raw === 'zh' ? 'zh' : fallback
-}
-
-const VALID_AUDIO_INTEL_PROFILES = new Set<AudioIntelProfile>(['off', 'diarization', 'full'])
-
-function normalizeAudioIntelProfile(
-	raw: unknown,
-	fallback: AudioIntelProfile = 'full',
-): AudioIntelProfile {
-	if (raw === 'lite') return 'diarization'
-	return typeof raw === 'string' && VALID_AUDIO_INTEL_PROFILES.has(raw as AudioIntelProfile)
-		? (raw as AudioIntelProfile)
-		: fallback
-}
-
-const VALID_PARALINGUISTIC_PROVIDERS = new Set<ParalinguisticProvider>([
-	'decision2',
-	'audio_jev',
-	'off',
-])
-
-function normalizeParalinguisticProvider(
-	raw: unknown,
-	fallback: ParalinguisticProvider = 'decision2',
-): ParalinguisticProvider {
-	return typeof raw === 'string' &&
-		VALID_PARALINGUISTIC_PROVIDERS.has(raw as ParalinguisticProvider)
-		? (raw as ParalinguisticProvider)
-		: fallback
 }
 
 interface MagpieProviderEntry {
@@ -323,13 +292,8 @@ export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSet
 		},
 		audioIntel: {
 			enabled: env.ROSO_AUDIO_INTEL_ENABLED === '1',
-			profile: normalizeAudioIntelProfile(env.ROSO_AUDIO_INTEL_PROFILE, 'full'),
 			diarizationModel: env.ROSO_DIARIZATION_MODEL?.trim() || DEFAULT_DIARIZATION_MODEL,
-			audioJevModel: env.ROSO_AUDIO_JEV_MODEL?.trim() || DEFAULT_AUDIO_JEV_MODEL,
-			paralinguisticProvider: normalizeParalinguisticProvider(
-				env.ROSO_PARALINGUISTIC_PROVIDER?.trim(),
-				'decision2',
-			),
+			paralinguisticsEnabled: env.ROSO_PARALINGUISTICS_ENABLED !== '0',
 		},
 		translation: {
 			enabled: false,
@@ -519,18 +483,12 @@ export class AppSettingsStore {
 						typeof saved.audioIntel?.enabled === 'boolean'
 							? saved.audioIntel.enabled
 							: defaults.audioIntel.enabled,
-					profile: normalizeAudioIntelProfile(
-						saved.audioIntel?.profile,
-						defaults.audioIntel.profile,
-					),
 					diarizationModel:
 						saved.audioIntel?.diarizationModel?.trim() || defaults.audioIntel.diarizationModel,
-					audioJevModel:
-						saved.audioIntel?.audioJevModel?.trim() || defaults.audioIntel.audioJevModel,
-					paralinguisticProvider: normalizeParalinguisticProvider(
-						saved.audioIntel?.paralinguisticProvider,
-						defaults.audioIntel.paralinguisticProvider ?? 'decision2',
-					),
+					paralinguisticsEnabled:
+						typeof saved.audioIntel?.paralinguisticsEnabled === 'boolean'
+							? saved.audioIntel.paralinguisticsEnabled
+							: (defaults.audioIntel.paralinguisticsEnabled ?? true),
 				},
 				translation: { ...defaults.translation, ...saved.translation },
 				liveTranslate: {
@@ -800,18 +758,12 @@ export class AppSettingsStore {
 					typeof patch.audioIntel?.enabled === 'boolean'
 						? patch.audioIntel.enabled
 						: this.current.audioIntel.enabled,
-				profile: normalizeAudioIntelProfile(
-					patch.audioIntel?.profile,
-					this.current.audioIntel.profile,
-				),
 				diarizationModel:
 					patch.audioIntel?.diarizationModel?.trim() || this.current.audioIntel.diarizationModel,
-				audioJevModel:
-					patch.audioIntel?.audioJevModel?.trim() || this.current.audioIntel.audioJevModel,
-				paralinguisticProvider: normalizeParalinguisticProvider(
-					patch.audioIntel?.paralinguisticProvider,
-					this.current.audioIntel.paralinguisticProvider ?? 'decision2',
-				),
+				paralinguisticsEnabled:
+					typeof patch.audioIntel?.paralinguisticsEnabled === 'boolean'
+						? patch.audioIntel.paralinguisticsEnabled
+						: (this.current.audioIntel.paralinguisticsEnabled ?? true),
 			},
 			translation: {
 				...this.current.translation,

@@ -7,18 +7,17 @@ import { describe, it } from 'node:test'
 import { WebSocketServer } from 'ws'
 import type { AudioIntelSettings } from '../shared/types.ts'
 import {
-	analyzeTurnAudio,
 	buildDiarizeWsUrl,
 	connectDiarizationStream,
 	type DiarizationEvent,
 	encodeDiarizePcmFrame,
 	extractWavClipBuffer,
+	isDecision2ParalinguisticsEnabled,
 	kiwyOriginFromBaseUrl,
 	normalizeKiwyV1BaseUrl,
 	offlineAudioIntelHealth,
 	parseDiarizationEvent,
 	probeKiwyAudioIntel,
-	resolveParalinguisticBackend,
 	shouldAnalyzeTurnAudio,
 } from './audioIntel.ts'
 
@@ -181,9 +180,6 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 			writeFileSync(emptyWavPath, emptyWav.subarray(0, 44))
 			assert.throws(() => extractWavClipBuffer(emptyWavPath, 0, 1000), /no audio frames/)
 
-			// Full profile decision call to Kiwy
-			let capturedUrl = ''
-			let capturedCaller = ''
 			assert.equal(
 				shouldAnalyzeTurnAudio({ startMs: 0, endMs: 1200, text: '你好世界今天天气不错啊' }),
 				false,
@@ -201,83 +197,6 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 			assert.equal(
 				shouldAnalyzeTurnAudio({ startMs: 0, endMs: 4000, text: '我们需要重新评估发布窗口与风险' }),
 				true,
-			)
-
-			const okPara = await analyzeTurnAudio({
-				kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
-				model: 'audio-decision/default',
-				wavPath,
-				startMs: 1000,
-				endMs: 4200,
-				fetchFn: (async (url: string | URL | Request, init?: RequestInit) => {
-					capturedUrl = String(url)
-					capturedCaller = (init?.headers as Record<string, string>)?.['X-Kiwy-Caller'] ?? ''
-					return new Response(
-						JSON.stringify({
-							task: 'audio_decision',
-							model: 'qwen-audio-3.1-jev-4bit',
-							duration: 3.2,
-							results: [
-								{
-									id: 'emotion',
-									task: 'choice',
-									choice: 'Angry / Frustrated',
-									probabilities: { 'Angry / Frustrated': 0.89 },
-								},
-								{ id: 'conflict', task: 'noul', noul: 0.92 },
-								{ id: 'hesitation', task: 'noul', noul: 0.34 },
-								{ id: 'urgency', task: 'noul', noul: 0.88 },
-							],
-						}),
-						{ status: 200, headers: { 'X-Decode-Ms': '310.4' } },
-					)
-				}) as typeof fetch,
-			})
-			assert.equal(capturedUrl, 'http://127.0.0.1:37070/v1/audio/decisions')
-			assert.equal(capturedCaller, 'roso')
-			assert.equal(okPara.emotion, 'angry')
-			assert.equal(okPara.emotionConfidence, 0.89)
-			assert.equal(okPara.conflictScore, 0.92)
-			assert.equal(okPara.hesitationScore, 0.34)
-			assert.equal(okPara.urgencyScore, 0.88)
-			assert.equal(okPara.latencyMs, 310)
-			assert.equal(okPara.model, 'qwen-audio-3.1-jev-4bit')
-
-			// Minimal fallback defaults when optional scores omitted
-			const fallbackPara = await analyzeTurnAudio({
-				kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
-				wavPath,
-				startMs: 0,
-				endMs: 1000,
-				fetchFn: (async () =>
-					new Response(
-						JSON.stringify({
-							task: 'audio_decision',
-							results: [
-								{ id: 'emotion', task: 'choice', choice: 'Calm / Neutral', probabilities: {} },
-								{ id: 'conflict', task: 'noul', noul: 0.05 },
-							],
-						}),
-						{ status: 200 },
-					)) as typeof fetch,
-			})
-			assert.equal(fallbackPara.emotion, 'calm')
-			assert.equal(fallbackPara.hesitationScore, 0)
-			assert.equal(fallbackPara.urgencyScore, 0)
-
-			await assert.rejects(
-				() =>
-					analyzeTurnAudio({
-						kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
-						wavPath,
-						startMs: 0,
-						endMs: 2000,
-						fetchFn: (async () =>
-							new Response(JSON.stringify({ error: { message: 'Audio too long' } }), {
-								status: 400,
-							})) as typeof fetch,
-					}),
-				/Audio too long/,
 			)
 		} finally {
 			rmSync(dir, { recursive: true, force: true })
@@ -356,9 +275,8 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 
 		const baseCfg: AudioIntelSettings = {
 			enabled: true,
-			profile: 'full',
 			diarizationModel: 'diarization/default',
-			audioJevModel: 'audio-decision/default',
+			paralinguisticsEnabled: true,
 		}
 
 		const healthy = await probeKiwyAudioIntel({
@@ -378,14 +296,6 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 										aliases: ['diarization/default'],
 									},
 								},
-								{
-									id: 'qwen-audio-3.1-jev-4bit',
-									kiwy: {
-										task: 'audio_decision',
-										runtimeId: 'mlx-audio-jev',
-										aliases: ['audio-decision/default'],
-									},
-								},
 							],
 						}),
 						{ status: 200 },
@@ -395,7 +305,6 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 					JSON.stringify({
 						runtimes: [
 							{ id: 'mlx-audio-diarizer', status: 'ready', vramMb: 102.1, activeStreams: 1 },
-							{ id: 'mlx-audio-jev', status: 'ready', vramMb: 20358.9, activeStreams: 0 },
 						],
 					}),
 					{ status: 200 },
@@ -407,9 +316,6 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 		assert.equal(healthy.diarization.model, 'nemotron-3-diarization-8bit')
 		assert.equal(healthy.diarization.activeSessions, 1)
 		assert.equal(healthy.diarization.vramMb, 102.1)
-		assert.equal(healthy.audioJev.ready, true)
-		assert.equal(healthy.audioJev.loaded, true)
-		assert.equal(healthy.audioJev.vramMb, 20358.9)
 
 		const missingModel = await probeKiwyAudioIntel({
 			kiwyBaseUrl: 'http://127.0.0.1:37070/v1',
@@ -439,90 +345,58 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 		assert.match(netErr.error ?? '', /Kiwy/)
 
 		const off = offlineAudioIntelHealth({ ...baseCfg, enabled: false }, 'http://127.0.0.1:37070/v1')
-		assert.equal(off.profile, 'off')
+		assert.equal(off.reachable, false)
+		assert.equal(off.diarization.ready, false)
 		assert.deepEqual(parseDiarizationEvent(JSON.stringify({ type: 'reset_ok' })), {
 			type: 'reset_ok',
 		})
 	})
 
-	it('resolves paralinguistic backend across decision2 default, local_only fallback, audio_jev, mock, and off', () => {
+	it('gates Decision 2 paralinguistics across default, toggle off, local_only privacy, missing key, and mock mode', () => {
 		const base: AudioIntelSettings = {
 			enabled: false,
-			profile: 'diarization',
 			diarizationModel: 'diarization/default',
-			audioJevModel: 'audio-decision/default',
 		}
 		assert.equal(
-			resolveParalinguisticBackend({
+			isDecision2ParalinguisticsEnabled({
 				audioIntel: base,
 				destinationPolicy: 'cloud_allowed',
 				hasDecision2Key: true,
 			}),
-			'decision2',
+			true,
 		)
 		assert.equal(
-			resolveParalinguisticBackend({
-				audioIntel: { ...base, paralinguisticProvider: 'decision2' },
+			isDecision2ParalinguisticsEnabled({
+				audioIntel: { ...base, paralinguisticsEnabled: false },
+				destinationPolicy: 'cloud_allowed',
+				hasDecision2Key: true,
+			}),
+			false,
+		)
+		assert.equal(
+			isDecision2ParalinguisticsEnabled({
+				audioIntel: { ...base, paralinguisticsEnabled: true },
 				destinationPolicy: 'cloud_allowed',
 				hasDecision2Key: true,
 				isMock: true,
 			}),
-			'off',
+			false,
 		)
 		assert.equal(
-			resolveParalinguisticBackend({
-				audioIntel: { ...base, paralinguisticProvider: 'decision2' },
+			isDecision2ParalinguisticsEnabled({
+				audioIntel: { ...base, paralinguisticsEnabled: true },
 				destinationPolicy: 'local_only',
 				hasDecision2Key: true,
 			}),
-			'off',
+			false,
 		)
 		assert.equal(
-			resolveParalinguisticBackend({
-				audioIntel: {
-					...base,
-					enabled: true,
-					profile: 'full',
-					paralinguisticProvider: 'decision2',
-				},
-				destinationPolicy: 'local_only',
-				hasDecision2Key: true,
-			}),
-			'audio_jev',
-		)
-		assert.equal(
-			resolveParalinguisticBackend({
-				audioIntel: {
-					...base,
-					enabled: true,
-					profile: 'full',
-					paralinguisticProvider: 'audio_jev',
-				},
+			isDecision2ParalinguisticsEnabled({
+				audioIntel: { ...base, paralinguisticsEnabled: true },
 				destinationPolicy: 'cloud_allowed',
-				hasDecision2Key: true,
+				hasDecision2Key: false,
 			}),
-			'audio_jev',
-		)
-		assert.equal(
-			resolveParalinguisticBackend({
-				audioIntel: {
-					...base,
-					enabled: true,
-					profile: 'diarization',
-					paralinguisticProvider: 'audio_jev',
-				},
-				destinationPolicy: 'cloud_allowed',
-				hasDecision2Key: true,
-			}),
-			'off',
-		)
-		assert.equal(
-			resolveParalinguisticBackend({
-				audioIntel: { ...base, enabled: true, profile: 'full', paralinguisticProvider: 'off' },
-				destinationPolicy: 'cloud_allowed',
-				hasDecision2Key: true,
-			}),
-			'off',
+			false,
 		)
 	})
 })

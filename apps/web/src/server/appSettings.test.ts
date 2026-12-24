@@ -255,32 +255,26 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(pubAfter.stt.hasApiKey, true)
 			assert.equal(pubAfter.stt.apiKeySource, 'custom')
 			assert.equal(pubAfter.audioIntel.enabled, false)
-			assert.equal(pubAfter.audioIntel.profile, 'full')
 			assert.equal(pubAfter.audioIntel.diarizationModel, 'diarization/default')
-			assert.equal(pubAfter.audioIntel.audioJevModel, 'audio-decision/default')
-			assert.equal(pubAfter.audioIntel.paralinguisticProvider, 'decision2')
+			assert.equal(pubAfter.audioIntel.paralinguisticsEnabled, true)
 			const updatedIntel = store.update({
 				stt: { privacyRoute: 'local_only' },
 				audioIntel: {
 					enabled: true,
-					profile: 'diarization',
 					diarizationModel: 'nemotron-3-diarization-8bit',
-					audioJevModel: 'qwen-audio-3.1-jev-4bit',
-					paralinguisticProvider: 'audio_jev',
+					paralinguisticsEnabled: false,
 				},
 			})
 			assert.equal(updatedIntel.stt.privacyRoute, 'local_only')
 			assert.equal(updatedIntel.audioIntel.enabled, true)
-			assert.equal(updatedIntel.audioIntel.profile, 'diarization')
 			assert.equal(updatedIntel.audioIntel.diarizationModel, 'nemotron-3-diarization-8bit')
-			assert.equal(updatedIntel.audioIntel.audioJevModel, 'qwen-audio-3.1-jev-4bit')
-			assert.equal(updatedIntel.audioIntel.paralinguisticProvider, 'audio_jev')
+			assert.equal(updatedIntel.audioIntel.paralinguisticsEnabled, false)
 			// Empty patch preserves existing values across all fallback branches
 			const unchanged = store.update({})
 			assert.equal(unchanged.theme, 'dark')
 			assert.equal(unchanged.translationLlm.model, 'group/coding-mini')
 			assert.equal(unchanged.translationLlm.reasoningEffort, 'medium')
-			assert.equal(unchanged.audioIntel.paralinguisticProvider, 'audio_jev')
+			assert.equal(unchanged.audioIntel.paralinguisticsEnabled, false)
 			store.close()
 
 			const reopened = new AppSettingsStore(dbPath, {}, magpiePath, null)
@@ -289,8 +283,8 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 				'local_only',
 			)
 			assert.equal(
-				reopened.getPublic({ meetingCount: 0, turnCount: 0 }).audioIntel.paralinguisticProvider,
-				'audio_jev',
+				reopened.getPublic({ meetingCount: 0, turnCount: 0 }).audioIntel.paralinguisticsEnabled,
+				false,
 			)
 			const loaded = reopened.get()
 			assert.equal(loaded.theme, 'dark')

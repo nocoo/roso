@@ -562,9 +562,8 @@ export class OfflineStandaloneTransport implements MeetingTransportPort {
 			},
 			audioIntel: {
 				enabled: true,
-				profile: 'full',
 				diarizationModel: 'diarization/default',
-				audioJevModel: 'audio-decision/default',
+				paralinguisticsEnabled: true,
 			},
 			translation: {
 				enabled: false,
@@ -722,18 +721,11 @@ export class OfflineStandaloneTransport implements MeetingTransportPort {
 	private buildHealth(): AudioIntelHealth {
 		return {
 			reachable: true,
-			profile: this.settings.audioIntel.profile,
 			gatewayUrl: 'offline://kiwy',
 			diarization: {
 				ready: true,
 				model: 'nemotron-3-offline',
 				activeSessions: 0,
-				vramMb: 0,
-			},
-			audioJev: {
-				ready: true,
-				model: 'jev-offline',
-				loaded: true,
 				vramMb: 0,
 			},
 		}

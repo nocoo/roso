@@ -1032,9 +1032,7 @@ export function summarizeSystemMonitor(input: {
 				? t('就绪', 'Ready')
 				: t('待命', 'Idle')
 
-	const audioIntelEnabled = Boolean(
-		input.settings?.audioIntel.enabled && input.settings.audioIntel.profile !== 'off',
-	)
+	const audioIntelEnabled = Boolean(input.settings?.audioIntel.enabled)
 	const batchProviderMode = input.settings?.stt.batchProvider ?? 'auto'
 	const batchLatest = categoryStats.batch.latest
 	const batchRunning = categoryStats.batch.running > 0
@@ -1065,37 +1063,28 @@ export function summarizeSystemMonitor(input: {
 
 	const diarRunning =
 		categoryStats.diarization.running > 0 ||
-		categoryStats.audio_jev.running > 0 ||
 		(input.audioIntelHealth?.diarization.activeSessions ?? 0) > 0
 	const diarError =
-		(categoryStats.diarization.latest?.status === 'error' &&
-			isRecentTelemetry(categoryStats.diarization.latest, input.nowMs)) ||
-		(categoryStats.audio_jev.latest?.status === 'error' &&
-			isRecentTelemetry(categoryStats.audio_jev.latest, input.nowMs))
+		categoryStats.diarization.latest?.status === 'error' &&
+		isRecentTelemetry(categoryStats.diarization.latest, input.nowMs)
 	let audioIntelNode: SubsystemNodeSummary
 	if (!audioIntelEnabled) {
 		audioIntelNode = { status: 'idle', label: t('未开启', 'Off'), meta: 'off' }
 	} else if (input.audioIntelHealth?.reachable) {
-		const totalVram = Math.round(
-			(input.audioIntelHealth.diarization.vramMb || 0) +
-				(input.audioIntelHealth.audioJev.vramMb || 0),
-		)
+		const totalVram = Math.round(input.audioIntelHealth.diarization.vramMb || 0)
 		const vramLabel =
 			totalVram >= 1024
 				? `${(totalVram / 1024).toFixed(1)}GB`
 				: totalVram > 0
 					? `${totalVram}MB`
-					: input.audioIntelHealth.profile
-		const audioJevBusy = categoryStats.audio_jev.running > 0
+					: 'diar'
 		audioIntelNode = {
 			status: diarError ? 'error' : diarRunning ? 'busy' : 'ok',
 			label: diarError
 				? t('异常', 'Error')
-				: audioJevBusy
-					? t('语调分析', 'Tone')
-					: diarRunning
-						? t('分离中', 'Diarizing')
-						: t('就绪', 'Ready'),
+				: diarRunning
+					? t('分离中', 'Diarizing')
+					: t('就绪', 'Ready'),
 			meta: vramLabel,
 		}
 	} else if (input.audioIntelHealth) {
@@ -1256,9 +1245,7 @@ export function deriveLiveStageModels(input: {
 		sttStatusText = t('实时识别中', 'Transcribing')
 	}
 
-	const audioIntelOn = Boolean(
-		input.settings?.audioIntel.enabled && input.settings.audioIntel.profile !== 'off',
-	)
+	const audioIntelOn = Boolean(input.settings?.audioIntel.enabled)
 	let diarizationChip: LiveStageModelChip | undefined
 	if (audioIntelOn && input.settings) {
 		const rawDiarModel =
@@ -1307,20 +1294,13 @@ export function deriveLiveStageModels(input: {
 	}
 
 	let audioJevChip: LiveStageModelChip | undefined
-	const paraProvider = input.settings?.audioIntel.paralinguisticProvider
 	const isLocalOnlyRoute = input.settings?.stt.privacyRoute === 'local_only'
 	const useDecision2Tone = Boolean(
-		paraProvider === 'decision2' &&
+		input.settings &&
+		input.settings.audioIntel.paralinguisticsEnabled !== false &&
 		!isLocalOnlyRoute &&
 		!isMockStt &&
-		input.settings?.stt.hasApiKey,
-	)
-	const useAudioJevTone = Boolean(
-		!useDecision2Tone &&
-		paraProvider !== 'off' &&
-		audioIntelOn &&
-		input.settings?.audioIntel.profile === 'full' &&
-		(paraProvider !== 'decision2' || isLocalOnlyRoute),
+		input.settings.stt.hasApiKey,
 	)
 	if (useDecision2Tone) {
 		const rawModel = latestAudioJev?.model || 'gemini-decision-2'
@@ -1355,56 +1335,6 @@ export function deriveLiveStageModels(input: {
 			statusText: toneStatus,
 			detail: toneDetail,
 			meta: t('云端多模态 · 实时', 'Cloud Multimodal · Live'),
-		}
-	} else if (useAudioJevTone && input.settings) {
-		const rawJevAudioModel =
-			latestAudioJev?.model ||
-			input.audioIntelHealth?.audioJev.model ||
-			input.settings.audioIntel.audioJevModel ||
-			'Qwen-Audio-3.1-Jev-MLX-4bit'
-		const jevAudioModel = rawJevAudioModel.split('/').pop() || rawJevAudioModel
-		let audioJevState: LiveStageModelState = 'ok'
-		let audioJevStatus = input.audioIntelHealth?.audioJev.loaded
-			? t('热态就绪', 'Warm')
-			: t('会后按需', 'Post-Meeting')
-		let audioJevDetail =
-			latestAudioJev?.detail ||
-			latestAudioJev?.label ||
-			t('会后异步分析情绪、冲突、犹豫与紧迫度', 'Post-meeting async emotion, conflict & urgency')
-		if (input.paused) {
-			audioJevState = 'idle'
-			audioJevStatus = t('已暂停', 'Paused')
-		} else if (
-			(input.audioIntelHealth &&
-				(!input.audioIntelHealth.reachable || !input.audioIntelHealth.audioJev.ready)) ||
-			latestAudioJev?.status === 'error'
-		) {
-			audioJevState = 'error'
-			audioJevStatus = t('未就绪', 'Offline')
-			audioJevDetail = latestAudioJev?.detail || t('Audio-Jev 不可用', 'Audio-Jev unavailable')
-		} else if (latestAudioJev?.status === 'running') {
-			audioJevState = 'busy'
-			audioJevStatus = t('分析中', 'Analyzing')
-		} else if (latestAudioJev?.status === 'fallback') {
-			audioJevState = 'wait'
-			audioJevStatus = t('冲突预警', 'Tension')
-		}
-		const jevVram = input.audioIntelHealth?.audioJev.vramMb ?? 0
-		audioJevChip = {
-			key: 'audio_jev',
-			telemetryKind: 'audio_jev',
-			label: t('语调', 'Tone'),
-			title: t('Audio-Jev 情绪分析 Agent', 'Audio-Jev Tone Agent'),
-			model: jevAudioModel,
-			state: audioJevState,
-			statusText: audioJevStatus,
-			detail: audioJevDetail,
-			meta:
-				jevVram >= 1024
-					? `${(jevVram / 1024).toFixed(1)} GB VRAM`
-					: input.audioIntelHealth?.audioJev.loaded
-						? t('已加载', 'Loaded')
-						: `${t('档位', 'Profile')} ${input.settings.audioIntel.profile}`,
 		}
 	}
 

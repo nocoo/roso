@@ -5,43 +5,17 @@ import type {
 	AudioIntelHealth,
 	AudioIntelSettings,
 	AudioTrack,
-	ParalinguisticProvider,
-	TurnEmotion,
-	TurnParalinguistics,
 } from '../shared/types.ts'
 
-export type ParalinguisticBackend = ParalinguisticProvider
-
-export function resolveParalinguisticBackend(input: {
+export function isDecision2ParalinguisticsEnabled(input: {
 	audioIntel: AudioIntelSettings
 	destinationPolicy: AudioDestinationPolicy
 	hasDecision2Key: boolean
 	isMock?: boolean
-}): ParalinguisticBackend {
-	const provider = input.audioIntel.paralinguisticProvider ?? 'decision2'
-	if (provider === 'off') return 'off'
-	const canUseLocalAudioJev = input.audioIntel.enabled && input.audioIntel.profile === 'full'
-	if (provider === 'decision2') {
-		if (!input.isMock && input.destinationPolicy !== 'local_only' && input.hasDecision2Key) {
-			return 'decision2'
-		}
-		return input.destinationPolicy === 'local_only' && canUseLocalAudioJev ? 'audio_jev' : 'off'
-	}
-	return canUseLocalAudioJev ? 'audio_jev' : 'off'
-}
-
-export const AUDIO_JEV_EMOTIONS = [
-	'Calm / Neutral',
-	'Angry / Frustrated',
-	'Happy / Amused',
-	'Anxious / Tense',
-] as const
-
-export const AUDIO_JEV_EMOTION_CODES: Record<string, TurnEmotion> = {
-	'Calm / Neutral': 'calm',
-	'Angry / Frustrated': 'angry',
-	'Happy / Amused': 'happy',
-	'Anxious / Tense': 'anxious',
+}): boolean {
+	if (input.audioIntel.paralinguisticsEnabled === false) return false
+	if (input.isMock || input.destinationPolicy === 'local_only') return false
+	return input.hasDecision2Key
 }
 
 export type DiarizationActivityTuple = readonly [lo: number, hi: number, run: string]
@@ -328,116 +302,6 @@ export function shouldAnalyzeTurnAudio(turn: {
 	return normalized.length >= 8
 }
 
-export async function analyzeTurnAudio(options: {
-	kiwyBaseUrl: string
-	model?: string
-	wavPath: string
-	startMs: number
-	endMs: number
-	timeoutMs?: number
-	signal?: AbortSignal
-	fetchFn?: typeof fetch
-}): Promise<TurnParalinguistics> {
-	const v1 = normalizeKiwyV1BaseUrl(options.kiwyBaseUrl)
-	const modelRef = options.model?.trim() || 'audio-decision/default'
-	const clipBytes = extractWavClipBuffer(options.wavPath, options.startMs, options.endMs, 12)
-
-	const queries: Array<Record<string, unknown>> = [
-		{
-			id: 'emotion',
-			task: 'choice',
-			question: 'What is the dominant emotional tone of the speech in audio_0?',
-			criteria: [...AUDIO_JEV_EMOTIONS],
-		},
-		{
-			id: 'conflict',
-			task: 'noul',
-			question: 'Is the speaker arguing, confronting someone, or expressing frustration?',
-		},
-		{
-			id: 'hesitation',
-			task: 'noul',
-			question: 'Does the speaker sound hesitant, uncertain, or reluctant to commit?',
-		},
-		{
-			id: 'urgency',
-			task: 'noul',
-			question: 'Does the speaker sound urgent, emphatic, or strongly stressing a critical point?',
-		},
-	]
-
-	const form = new FormData()
-	form.append(
-		'file',
-		new Blob(
-			[new Uint8Array(clipBytes.buffer as ArrayBuffer, clipBytes.byteOffset, clipBytes.byteLength)],
-			{ type: 'audio/wav' },
-		),
-		'turn.wav',
-	)
-	form.append('model', modelRef)
-	form.append('queries', JSON.stringify(queries))
-
-	const fetchImpl = options.fetchFn ?? fetch
-	const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? 25_000)
-	const signal = options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal
-	const t0 = performance.now()
-	const res = await fetchImpl(`${v1}/audio/decisions`, {
-		method: 'POST',
-		headers: { 'X-Kiwy-Caller': 'roso' },
-		body: form,
-		signal,
-	})
-	const data = (await res.json().catch(() => ({}))) as {
-		model?: string
-		results?: Array<{
-			id?: string
-			choice?: string
-			probabilities?: Record<string, number>
-			noul?: number
-		}>
-		error?: { message?: string }
-	}
-	if (!res.ok || !Array.isArray(data.results)) {
-		throw new Error(data.error?.message || `Kiwy Audio-Decision HTTP ${res.status}`)
-	}
-
-	const emoEntry = data.results.find((r) => r.id === 'emotion')
-	const conflictEntry = data.results.find((r) => r.id === 'conflict')
-	const hesitationEntry = data.results.find((r) => r.id === 'hesitation')
-	const urgencyEntry = data.results.find((r) => r.id === 'urgency')
-
-	const emotionLabel =
-		typeof emoEntry?.choice === 'string' && emoEntry.choice.trim()
-			? emoEntry.choice.trim()
-			: 'Calm / Neutral'
-	const emotion: TurnEmotion = AUDIO_JEV_EMOTION_CODES[emotionLabel] ?? 'calm'
-	const emotionConfidence =
-		typeof emoEntry?.probabilities?.[emotionLabel] === 'number'
-			? emoEntry.probabilities[emotionLabel]
-			: 0
-	const conflictScore = typeof conflictEntry?.noul === 'number' ? conflictEntry.noul : 0
-	const hesitationScore = typeof hesitationEntry?.noul === 'number' ? hesitationEntry.noul : 0
-	const urgencyScore = typeof urgencyEntry?.noul === 'number' ? urgencyEntry.noul : 0
-
-	const decodeHeader = Number(res.headers.get('X-Decode-Ms'))
-	const latencyMs =
-		Number.isFinite(decodeHeader) && decodeHeader > 0
-			? Math.round(decodeHeader)
-			: Math.max(1, Math.round(performance.now() - t0))
-
-	return {
-		emotion,
-		emotionLabel,
-		emotionConfidence: Number(emotionConfidence.toFixed(4)),
-		conflictScore: Number(conflictScore.toFixed(4)),
-		hesitationScore: Number(hesitationScore.toFixed(4)),
-		urgencyScore: Number(urgencyScore.toFixed(4)),
-		latencyMs,
-		model: typeof data.model === 'string' && data.model.trim() ? data.model.trim() : modelRef,
-	}
-}
-
 export async function connectDiarizationStream(options: {
 	kiwyBaseUrl: string
 	model?: string
@@ -543,18 +407,11 @@ export function offlineAudioIntelHealth(
 ): AudioIntelHealth {
 	return {
 		reachable: false,
-		profile: cfg.enabled ? cfg.profile : 'off',
 		gatewayUrl,
 		diarization: {
 			ready: false,
 			model: cfg.diarizationModel,
 			activeSessions: 0,
-			vramMb: 0,
-		},
-		audioJev: {
-			ready: false,
-			model: cfg.audioJevModel,
-			loaded: false,
 			vramMb: 0,
 		},
 		...(error ? { error } : {}),
@@ -580,7 +437,7 @@ interface KiwyRuntimeEntry {
 function findKiwyModel(
 	models: readonly KiwyModelEntry[],
 	ref: string,
-	expectedTask: 'diarization' | 'audio_decision',
+	expectedTask: 'diarization',
 ): KiwyModelEntry | undefined {
 	const trimmed = ref.trim()
 	return models.find(
@@ -642,33 +499,20 @@ export async function probeKiwyAudioIntel(options: {
 		}
 
 		const diarModel = findKiwyModel(models, cfg.diarizationModel, 'diarization')
-		const jevModel = findKiwyModel(models, cfg.audioJevModel, 'audio_decision')
 		const diarRt = diarModel?.kiwy?.runtimeId
 			? runtimes.find((r) => r.id === diarModel.kiwy?.runtimeId)
 			: undefined
-		const jevRt = jevModel?.kiwy?.runtimeId
-			? runtimes.find((r) => r.id === jevModel.kiwy?.runtimeId)
-			: undefined
 
 		const diarReady = Boolean(diarModel)
-		const jevReady = Boolean(jevModel)
-		const jevLoaded = jevRt?.status === 'ready' || jevRt?.status === 'busy'
 
 		return {
 			reachable: diarReady,
-			profile: cfg.enabled ? cfg.profile : 'off',
 			gatewayUrl: v1,
 			diarization: {
 				ready: diarReady,
 				model: diarModel?.id || cfg.diarizationModel,
 				activeSessions: diarRt?.activeStreams ?? 0,
 				vramMb: diarRt?.vramMb ?? 0,
-			},
-			audioJev: {
-				ready: jevReady,
-				model: jevModel?.id || cfg.audioJevModel,
-				loaded: jevLoaded,
-				vramMb: jevRt?.vramMb ?? 0,
 			},
 			...(!diarReady ? { error: `Kiwy 缺少分离模型：${cfg.diarizationModel}` } : {}),
 		}

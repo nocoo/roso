@@ -1771,10 +1771,10 @@ describe('MeetingOrchestrator', () => {
 			})
 			await new Promise((r) => setTimeout(r, 60))
 
-			// During active live recording, Audio-Jev (20.4 GB) MUST NOT execute (stays idle for Kiwy Nemotron)
+			// Decision 2 paralinguistics runs asynchronously during live recording (zero local GPU contention)
 			const duringLive = vault.getMeeting(mtg.id)
 			assert.equal(duringLive?.turns[0]?.speaker, '远端-1')
-			assert.equal(duringLive?.turns[0]?.paralinguistics, undefined)
+			assert.equal(duringLive?.turns[0]?.paralinguistics?.emotion, 'angry')
 
 			// Verify speaker override on pre-reconnect '远端-1' never transfers to a post-reconnect stranger
 			orch.overrideLiveSpeaker(mtg.id, {
@@ -3061,33 +3061,12 @@ describe('MeetingOrchestrator', () => {
 			assert.ok(timeline.blocks.some((b) => b.track === 'remote'))
 			assert.ok(timeline.clips.some((c) => c.track === 'remote' && c.kind === 'cut.auto'))
 
-			// Audio-Jev stays strictly off during live recording and runs post-meeting with duration/text gating
-			assert.equal(audioJevTracks.length, 0)
-			await orch.endMeeting(m.id)
+			// Decision 2 paralinguistics runs live with duration/text gating (long remote analyzed, short mic skipped)
 			await new Promise((r) => setTimeout(r, 60))
-
 			assert.ok(audioJevTracks.includes('remote'))
 			assert.equal(audioJevTracks.includes('mic'), false)
 
-			// Starting a new live recording immediately yields/cancels pending post-meeting Audio-Jev work
-			const m2 = vault.createMeeting({ title: 'Yield Guard Live Meeting', mode: 'remote' })
-			await orch.startMeeting(m2.id)
-			const m3 = vault.createMeeting({ title: 'Deferred Post-Meeting Check', mode: 'remote' })
-			vault.appendOrUpdateTurn(m3.id, {
-				id: 't-yield-1',
-				at: '00:01',
-				track: 'remote',
-				speaker: '远端',
-				text: 'Long enough eligible turn that must not trigger Audio-Jev while m2 is live.',
-				startMs: 0,
-				endMs: 4000,
-				final: true,
-			})
-			const countBefore = audioJevTracks.length
-			await orch.endMeeting(m3.id)
-			await new Promise((r) => setTimeout(r, 40))
-			assert.equal(audioJevTracks.length, countBefore)
-
+			await orch.endMeeting(m.id)
 			await orch.closeAll()
 			vault.close()
 		} finally {
@@ -5055,10 +5034,6 @@ describe('MeetingOrchestrator', () => {
 		const firstCallStartedP = new Promise<void>((r) => {
 			firstCallStarted = r
 		})
-		let secondCallDone!: () => void
-		const secondCallDoneP = new Promise<void>((r) => {
-			secondCallDone = r
-		})
 		let callCount = 0
 		let firstAborted = false
 		const orch = new MeetingOrchestrator({
@@ -5080,7 +5055,6 @@ describe('MeetingOrchestrator', () => {
 						)
 					})
 				}
-				setTimeout(() => secondCallDone(), 25)
 				return {
 					emotion: 'happy' as const,
 					emotionLabel: '积极乐观',
@@ -5118,18 +5092,23 @@ describe('MeetingOrchestrator', () => {
 			await orch.endMeeting(mtgA.id)
 			await firstCallStartedP
 
-			// Starting a new live meeting MUST abort in-flight Audio-Jev immediately!
-			const mtgB = vault.createMeeting({ title: 'Interrupting Live', mode: 'mic' })
+			// Cloud Decision 2 does not contend for local GPU, so starting meeting B keeps mtgA running;
+			// deleting mtgA aborts its in-flight request cleanly.
+			const mtgB = vault.createMeeting({ title: 'Concurrent Live', mode: 'mic' })
 			await orch.startMeeting(mtgB.id)
-			assert.equal(firstAborted, true, 'in-flight Audio-Jev HTTP fetch must receive AbortSignal')
-
-			// Discarding meeting B MUST automatically resume deferred Audio-Jev for meeting A!
+			assert.equal(
+				firstAborted,
+				false,
+				'cloud Decision 2 fetch must not abort on concurrent live start',
+			)
+			await orch.deleteMeeting(mtgA.id)
+			assert.equal(
+				firstAborted,
+				true,
+				'deleting meeting must abort its in-flight paralinguistic request',
+			)
 			await orch.discardMeeting(mtgB.id)
-			await secondCallDoneP
-			await new Promise((r) => setTimeout(r, 30))
-			const afterA = vault.getMeeting(mtgA.id)
-			assert.equal(afterA?.turns[0]?.paralinguistics?.emotion, 'happy')
-			assert.equal(callCount, 2)
+			assert.equal(callCount, 1)
 
 			// If startMeeting fails inside MeetingBatchCoordinator init, capture token & writers clean up cleanly so retry succeeds!
 			const mtgC = vault.createMeeting({ title: 'Start Init Rollback', mode: 'remote' })
@@ -5202,7 +5181,7 @@ describe('MeetingOrchestrator', () => {
 			vault,
 			getSttProvider: () => fakeStt,
 			getLlmProvider: () => new MockLlmProvider(),
-			getParalinguisticMode: () => 'live_and_post',
+			isParalinguisticsEnabled: () => true,
 			analyzeTurnParalinguistics: async ({ text, destinationPolicy, onUsage }) => {
 				capturedInputs.push({ text, destinationPolicy })
 				onUsage?.({ provider: 'gemini', inputTokens: 690, inputBytes: 4200 })

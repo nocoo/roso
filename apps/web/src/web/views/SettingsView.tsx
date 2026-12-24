@@ -38,7 +38,6 @@ import { LIVE_TRANSLATE_LANGUAGES, LIVE_TRANSLATE_VOICES } from '../../shared/li
 import type {
 	AppSettings,
 	AudioIntelHealth,
-	AudioIntelProfile,
 	BatchSttProviderType,
 	CloudSyncStatus,
 	LiveTranslateLanguageCode,
@@ -46,7 +45,6 @@ import type {
 	LiveTranslateProfile,
 	LiveTranslateSourceTrack,
 	LiveTranslateVoiceName,
-	ParalinguisticProvider,
 	PluginManifest,
 	PublicAppSettings,
 	ReasoningEffort,
@@ -220,19 +218,11 @@ export function SettingsView({
 	const [kiwyModel, setKiwyModel] = useState(settings?.stt.kiwyModel ?? 'stt/default')
 
 	const [audioIntelEnabled, setAudioIntelEnabled] = useState(settings?.audioIntel.enabled ?? false)
-	const [audioIntelProfile, setAudioIntelProfile] = useState<AudioIntelProfile>(
-		settings?.audioIntel.profile && settings.audioIntel.profile !== 'off'
-			? settings.audioIntel.profile
-			: 'full',
-	)
 	const [audioIntelDiarModel, setAudioIntelDiarModel] = useState(
 		settings?.audioIntel.diarizationModel ?? 'diarization/default',
 	)
-	const [audioIntelJevModel, setAudioIntelJevModel] = useState(
-		settings?.audioIntel.audioJevModel ?? 'audio-decision/default',
-	)
-	const [paralinguisticProvider, setParalinguisticProvider] = useState<ParalinguisticProvider>(
-		settings?.audioIntel.paralinguisticProvider ?? 'decision2',
+	const [paralinguisticsEnabled, setParalinguisticsEnabled] = useState(
+		settings?.audioIntel.paralinguisticsEnabled ?? true,
 	)
 
 	const [transEnabled, setTransEnabled] = useState(settings?.translation.enabled ?? false)
@@ -301,14 +291,8 @@ export function SettingsView({
 		setKiwyBaseUrl(settings.stt.kiwyBaseUrl)
 		setKiwyModel(settings.stt.kiwyModel)
 		setAudioIntelEnabled(settings.audioIntel.enabled)
-		setAudioIntelProfile(
-			settings.audioIntel.profile && settings.audioIntel.profile !== 'off'
-				? settings.audioIntel.profile
-				: 'full',
-		)
 		setAudioIntelDiarModel(settings.audioIntel.diarizationModel)
-		setAudioIntelJevModel(settings.audioIntel.audioJevModel)
-		setParalinguisticProvider(settings.audioIntel.paralinguisticProvider ?? 'decision2')
+		setParalinguisticsEnabled(settings.audioIntel.paralinguisticsEnabled ?? true)
 		setTransEnabled(settings.translation.enabled)
 		setTransLang(settings.translation.targetLang)
 		setTransScope(settings.translation.scope)
@@ -357,10 +341,8 @@ export function SettingsView({
 				},
 				audioIntel: {
 					enabled: audioIntelEnabled,
-					profile: audioIntelProfile,
 					diarizationModel: audioIntelDiarModel,
-					audioJevModel: audioIntelJevModel,
-					paralinguisticProvider,
+					paralinguisticsEnabled,
 				},
 				translation: {
 					enabled: transEnabled,
@@ -416,13 +398,8 @@ export function SettingsView({
 			kiwyBaseUrl !== settings.stt.kiwyBaseUrl ||
 			kiwyModel !== settings.stt.kiwyModel ||
 			audioIntelEnabled !== settings.audioIntel.enabled ||
-			audioIntelProfile !==
-				(settings.audioIntel.profile && settings.audioIntel.profile !== 'off'
-					? settings.audioIntel.profile
-					: 'full') ||
 			audioIntelDiarModel !== settings.audioIntel.diarizationModel ||
-			audioIntelJevModel !== settings.audioIntel.audioJevModel ||
-			paralinguisticProvider !== (settings.audioIntel.paralinguisticProvider ?? 'decision2') ||
+			paralinguisticsEnabled !== (settings.audioIntel.paralinguisticsEnabled ?? true) ||
 			transEnabled !== settings.translation.enabled ||
 			transLang !== settings.translation.targetLang ||
 			transScope !== settings.translation.scope ||
@@ -1182,47 +1159,35 @@ export function SettingsView({
 
 							<section id="set-audio-intel">
 								<SectionRule
-									title={t('音频智能与语调分析', 'Audio Intel & Tone Analysis')}
+									title={t('语调分析与本地声纹', 'Tone Analysis & Local Diarization')}
 									hint={t(
-										'云端 Decision 2 准实时语调分析（默认）与本机 Kiwy 网关声纹分离 / Audio-Jev 兜底',
-										'Cloud Decision 2 live paralinguistics (default) & local Kiwy diarization / Audio-Jev fallback',
+										'云端 Gemini Decision 2 准实时语调分析与本机 Kiwy Nemotron 说话人分离',
+										'Cloud Gemini Decision 2 live paralinguistics & local Kiwy Nemotron diarization',
 									)}
 								>
 									<LayerCard>
 										<LayerCard.Body className="space-y-basalt-layout">
-											<Field
-												label={t('语调与情绪引擎', 'Paralinguistics Engine')}
-												hint={t(
-													'Decision 2 基于音频 + 精校文本输出情绪/冲突/犹豫/紧迫 4 维度，零本地显存且会中实时生效；仅本地隐私模式下自动回退本地 Audio-Jev',
-													'Decision 2 scores emotion, conflict, hesitation & urgency live from audio + transcript with 0 local VRAM; falls back to local Audio-Jev under local-only privacy',
-												)}
-											>
-												<Select
-													value={paralinguisticProvider}
-													onValueChange={(v) =>
-														setParalinguisticProvider(v as ParalinguisticProvider)
-													}
-												>
-													<SelectTrigger aria-label={t('语调与情绪引擎', 'Paralinguistics Engine')}>
-														<SelectValue />
-													</SelectTrigger>
-													<SelectContent>
-														<SelectItem value="decision2">
-															{t(
-																'Gemini Decision 2 · 云端音频+文本准实时（默认推荐，0 VRAM）',
-																'Gemini Decision 2 · Cloud Audio+Text Live (Default, 0 VRAM)',
-															)}
-														</SelectItem>
-														<SelectItem value="audio_jev">
-															{t(
-																'本地 Kiwy Audio-Jev · 会后闲置分析（需开启完整档位，~20 GB VRAM）',
-																'Local Kiwy Audio-Jev · Post-Meeting Idle (Requires Full profile, ~20 GB VRAM)',
-															)}
-														</SelectItem>
-														<SelectItem value="off">{t('关闭语调与情绪标注', 'Off')}</SelectItem>
-													</SelectContent>
-												</Select>
-											</Field>
+											<div className="flex items-center justify-between gap-basalt-space-lg">
+												<div className="space-y-basalt-space-xs">
+													<Text size="md" bold>
+														{t('启用 Decision 2 语调分析', 'Enable Decision 2 Tone Analysis')}
+													</Text>
+													<Text size="sm" tone="muted">
+														{t(
+															'基于音频 + 精校文本实时标注情绪、冲突、犹豫与紧迫度（零本地显存；仅本地隐私模式下自动停用）',
+															'Scores emotion, conflict, hesitation & urgency live from audio + transcript (0 local VRAM; automatically skipped under local-only privacy)',
+														)}
+													</Text>
+												</div>
+												<Switch
+													aria-label={t(
+														'启用 Decision 2 语调分析',
+														'Enable Decision 2 Tone Analysis',
+													)}
+													checked={paralinguisticsEnabled}
+													onCheckedChange={setParalinguisticsEnabled}
+												/>
+											</div>
 
 											<Separator />
 
@@ -1233,8 +1198,8 @@ export function SettingsView({
 													</Text>
 													<Text size="sm" tone="muted">
 														{t(
-															'开启后通过本机 Kiwy 网关执行实时说话人分离与副语言分析，权重与显存由 Kiwy 统一托管',
-															'Runs real-time diarization and paralinguistics via local Kiwy gateway with unified weight & VRAM lifecycle',
+															'开启后通过本机 Kiwy 网关运行 Nemotron 实时说话人分离（~142 MB VRAM），权重与显存由 Kiwy 统一托管',
+															'Runs Nemotron real-time speaker diarization (~142 MB VRAM) via local Kiwy gateway',
 														)}
 													</Text>
 												</div>
@@ -1245,69 +1210,28 @@ export function SettingsView({
 												/>
 											</div>
 
-											<Separator />
-
 											<Field
-												label={t('音频智能档位', 'Audio Intel Profile')}
-												hint={t(
-													'Nemotron 声纹分离仅占 ~142 MB 可全程常驻；Audio-Jev 仅对实质语句按需分析并由 Kiwy 空闲回收显存',
-													'Nemotron diarization takes ~142 MB for live streaming; Audio-Jev runs on demand for substantive turns and is idle-reaped by Kiwy',
-												)}
-											>
-												<Select
-													value={audioIntelProfile}
-													onValueChange={(v) => setAudioIntelProfile(v as AudioIntelProfile)}
-												>
-													<SelectTrigger aria-label={t('音频智能档位', 'Audio Intel Profile')}>
-														<SelectValue />
-													</SelectTrigger>
-													<SelectContent>
-														<SelectItem value="diarization">
-															{t(
-																'仅说话人分离 · Nemotron-3 8-bit (~142 MB，日常推荐)',
-																'Diarization Only · Nemotron-3 8-bit (~142 MB, recommended)',
-															)}
-														</SelectItem>
-														<SelectItem value="full">
-															{t(
-																'完整声学理解 · Nemotron + Audio-Jev 情绪/冲突/犹豫/紧迫 (按需加载)',
-																'Full Audio Intel · Nemotron + Audio-Jev 4-bit (on-demand)',
-															)}
-														</SelectItem>
-													</SelectContent>
-												</Select>
-											</Field>
-
-											<Field
-												label={t('Kiwy 模型别名', 'Kiwy Model Aliases')}
+												label={t('Kiwy 声纹模型别名', 'Kiwy Diarization Alias')}
 												hint={t(
 													'复用上方「语音转录」中的 Kiwy Base URL（默认 http://127.0.0.1:37070/v1），使用逻辑别名解耦权重路径',
-													'Reuses Kiwy Base URL from Speech-to-Text (default http://127.0.0.1:37070/v1) with logical aliases',
+													'Reuses Kiwy Base URL from Speech-to-Text (default http://127.0.0.1:37070/v1) with logical alias',
 												)}
 											>
-												<div className="flex flex-wrap items-center gap-basalt-space-sm">
-													<Input
-														aria-label={t('说话人分离模型', 'Diarization Model')}
-														value={audioIntelDiarModel}
-														onChange={(e) => setAudioIntelDiarModel(e.target.value)}
-														className="min-w-40 flex-1 font-basalt-mono"
-													/>
-													<Input
-														aria-label={t('声学决策模型', 'Audio-Jev Model')}
-														value={audioIntelJevModel}
-														onChange={(e) => setAudioIntelJevModel(e.target.value)}
-														className="min-w-40 flex-1 font-basalt-mono"
-													/>
-												</div>
+												<Input
+													aria-label={t('说话人分离模型', 'Diarization Model')}
+													value={audioIntelDiarModel}
+													onChange={(e) => setAudioIntelDiarModel(e.target.value)}
+													className="font-basalt-mono"
+												/>
 											</Field>
 
 											<Separator />
 
 											<Field
-												label={t('Kiwy 音频智能状态', 'Kiwy Audio-Intel Status')}
+												label={t('Kiwy 声纹分离状态', 'Kiwy Diarization Status')}
 												hint={t(
-													'由本机 Kiwy 网关按需拉起 worker 并在空闲时自动卸载释放显存',
-													'Kiwy spawns isolated MLX workers on demand and unloads them when idle',
+													'由本机 Kiwy 网关按需拉起 Nemotron worker 并在空闲时自动卸载释放显存',
+													'Kiwy spawns the isolated Nemotron worker on demand and unloads it when idle',
 												)}
 											>
 												<div className="flex flex-wrap items-center gap-basalt-space-sm">
@@ -1323,8 +1247,8 @@ export function SettingsView({
 													>
 														{audioIntelHealth?.reachable
 															? t(
-																	`Kiwy 就绪 · ${Math.round(audioIntelHealth.diarization.vramMb + audioIntelHealth.audioJev.vramMb)} MB VRAM`,
-																	`Kiwy Ready · ${Math.round(audioIntelHealth.diarization.vramMb + audioIntelHealth.audioJev.vramMb)} MB VRAM`,
+																	`Kiwy 就绪 · ${Math.round(audioIntelHealth.diarization.vramMb)} MB VRAM`,
+																	`Kiwy Ready · ${Math.round(audioIntelHealth.diarization.vramMb)} MB VRAM`,
 																)
 															: audioIntelEnabled
 																? t('Kiwy 未连接', 'Kiwy Offline')

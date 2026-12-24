@@ -56,12 +56,11 @@ import {
 import { handleSubstrateRoute } from './substrate/routes.ts'
 import { SubstrateValidationError } from './substrate/validators.ts'
 import {
-	analyzeTurnAudio,
 	connectDiarizationStream,
 	extractWavClipBuffer,
+	isDecision2ParalinguisticsEnabled,
 	offlineAudioIntelHealth,
 	probeKiwyAudioIntel,
-	resolveParalinguisticBackend,
 } from './audioIntel.ts'
 import {
 	encodeBrowserAudioPacket,
@@ -930,7 +929,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			getDiarizationClient: async ({ meetingId, track, prefix, onEvent, onClose }) => {
 				const snap = settings.peek()
 				const cfg = snap.audioIntel
-				if (!cfg.enabled || cfg.profile === 'off') return null
+				if (!cfg.enabled) return null
 				const health = await checkAudioIntelHealth()
 				if (!health.reachable) return null
 				return connectDiarizationStream({
@@ -943,17 +942,14 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					onClose,
 				})
 			},
-			getParalinguisticMode: ({ destinationPolicy }) => {
+			isParalinguisticsEnabled: ({ destinationPolicy }) => {
 				const snap = settings.peek()
-				const backend = resolveParalinguisticBackend({
+				return isDecision2ParalinguisticsEnabled({
 					audioIntel: snap.audioIntel,
 					destinationPolicy,
 					hasDecision2Key: Boolean(settings.resolveSttAuth().apiKey),
 					isMock: useMockEnv || options.sttProvider?.id === 'mock-stt',
 				})
-				if (backend === 'decision2') return 'live_and_post'
-				if (backend === 'audio_jev') return 'post_meeting_idle'
-				return 'off'
 			},
 			analyzeTurnParalinguistics: async ({
 				destinationPolicy,
@@ -967,41 +963,30 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				const snap = settings.peek()
 				const policy = destinationPolicy ?? snap.stt.privacyRoute ?? 'cloud_allowed'
 				const auth = settings.resolveSttAuth()
-				const backend = resolveParalinguisticBackend({
-					audioIntel: snap.audioIntel,
-					destinationPolicy: policy,
-					hasDecision2Key: Boolean(auth.apiKey),
-					isMock: useMockEnv || options.sttProvider?.id === 'mock-stt',
-				})
-				if (backend === 'decision2') {
-					const clipBytes = extractWavClipBuffer(wavPath, startMs, endMs, 12)
-					const client = new GeminiDecision2Client({ apiKey: auth.apiKey })
-					const res = await client.analyzeTurnParalinguistics({
-						audioWav: clipBytes,
-						text,
-						durationSec: Math.min(12, Math.max(0.1, (endMs - startMs) / 1000)),
-						signal,
+				if (
+					!isDecision2ParalinguisticsEnabled({
+						audioIntel: snap.audioIntel,
+						destinationPolicy: policy,
+						hasDecision2Key: Boolean(auth.apiKey),
+						isMock: useMockEnv || options.sttProvider?.id === 'mock-stt',
 					})
-					onUsage?.({
-						provider: 'gemini',
-						inputTokens: res.inputTokens,
-						inputBytes: res.inputBytes,
-					})
-					return res.paralinguistics
+				) {
+					return null
 				}
-				if (backend !== 'audio_jev') return null
-				const health = await checkAudioIntelHealth()
-				if (!health.reachable || !health.audioJev.ready) return null
-				const para = await analyzeTurnAudio({
-					kiwyBaseUrl: snap.stt.kiwyBaseUrl,
-					model: snap.audioIntel.audioJevModel,
-					wavPath,
-					startMs,
-					endMs,
+				const clipBytes = extractWavClipBuffer(wavPath, startMs, endMs, 12)
+				const client = new GeminiDecision2Client({ apiKey: auth.apiKey })
+				const res = await client.analyzeTurnParalinguistics({
+					audioWav: clipBytes,
+					text,
+					durationSec: Math.min(12, Math.max(0.1, (endMs - startMs) / 1000)),
 					signal,
 				})
-				onUsage?.({ provider: 'kiwy' })
-				return para
+				onUsage?.({
+					provider: 'gemini',
+					inputTokens: res.inputTokens,
+					inputBytes: res.inputBytes,
+				})
+				return res.paralinguistics
 			},
 			getReasoningEffort: () => settings.peek().llm.reasoningEffort,
 			getTranslationReasoningEffort: () => settings.peek().translationLlm.reasoningEffort,
@@ -1278,7 +1263,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 						ok: health.reachable,
 						latencyMs,
 						message: health.reachable
-							? `Kiwy 音频智能就绪 (${health.profile} · ${health.diarization.model} ${health.diarization.vramMb} MB${health.audioJev.ready ? ` · ${health.audioJev.model} 就绪` : ''})`
+							? `Kiwy 声纹分离就绪 (${health.diarization.model} · ${health.diarization.vramMb} MB)`
 							: health.error || 'Kiwy 本地网关未运行',
 						health,
 					})

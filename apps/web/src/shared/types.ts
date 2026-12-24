@@ -560,10 +560,6 @@ export type SttApiKeySource = 'custom' | 'env' | 'magpie' | 'none'
 
 export type MaiConfigSource = 'custom' | 'env' | 'larky' | 'none'
 
-export type AudioIntelProfile = 'off' | 'diarization' | 'full'
-
-export type ParalinguisticProvider = 'decision2' | 'audio_jev' | 'off'
-
 export type CloudSyncAudioPolicy = 'compressed' | 'wav' | 'off'
 
 export type CloudSyncPhase = 'disabled' | 'idle' | 'syncing' | 'error' | 'offline'
@@ -710,26 +706,17 @@ export interface CloudSyncOverviewPayload {
 
 export interface AudioIntelSettings {
 	enabled: boolean
-	profile: AudioIntelProfile
 	diarizationModel: string
-	audioJevModel: string
-	paralinguisticProvider?: ParalinguisticProvider
+	paralinguisticsEnabled?: boolean
 }
 
 export interface AudioIntelHealth {
 	reachable: boolean
-	profile: AudioIntelProfile
 	gatewayUrl: string
 	diarization: {
 		ready: boolean
 		model: string
 		activeSessions: number
-		vramMb: number
-	}
-	audioJev: {
-		ready: boolean
-		model: string
-		loaded: boolean
 		vramMb: number
 	}
 	error?: string

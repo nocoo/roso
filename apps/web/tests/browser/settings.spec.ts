@@ -124,6 +124,7 @@ test.describe('Split Settings pages: General, Models & Translation, Speech & Aud
 		await ltSection.getByRole('radio', { name: 'Live Translate · 标准音' }).click()
 		await expect(ltSection.getByRole('combobox', { name: '预置播报音色' })).toBeVisible()
 
+		await expect(page.getByRole('switch', { name: '启用 Decision 2 语调分析' })).toBeChecked()
 		await expect(page.getByRole('switch', { name: '启用本地音频智能' })).not.toBeChecked()
 		await page.getByRole('switch', { name: '启用本地音频智能' }).click()
 

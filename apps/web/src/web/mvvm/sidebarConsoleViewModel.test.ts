@@ -19,19 +19,12 @@ import {
 
 const reachableHealth: AudioIntelHealth = {
 	reachable: true,
-	profile: 'full',
 	gatewayUrl: 'http://127.0.0.1:37070/v1',
 	diarization: {
 		ready: true,
 		model: 'nemotron-3-diarization-8bit',
 		activeSessions: 1,
 		vramMb: 25_600,
-	},
-	audioJev: {
-		ready: true,
-		model: 'qwen-audio-3.1-jev',
-		loaded: false,
-		vramMb: 0,
 	},
 }
 
