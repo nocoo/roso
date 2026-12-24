@@ -460,24 +460,36 @@ body::before {
 	max-height: 8.75rem;
 	display: flex;
 	flex-direction: column;
-	padding: 0.625rem var(--basalt-space-lg);
-	border: 1.5px dashed hsl(var(--basalt-border) / 0.88);
+	padding: var(--basalt-space-md) var(--basalt-space-lg);
+	border: 0;
+	border-top: 1px dashed hsl(var(--basalt-border) / 0.85);
 	border-radius: 0;
-	background: var(--roso-well);
+	background: linear-gradient(
+		180deg,
+		hsl(var(--basalt-muted) / 0.34) 0%,
+		hsl(var(--basalt-muted) / 0.08) 100%
+	);
+	box-shadow: inset 2px 0 0 0 transparent;
 	overflow-y: auto;
 	scrollbar-width: thin;
 	transition:
-		border-color var(--basalt-motion-fast) var(--basalt-motion-ease),
-		background-color var(--basalt-motion-fast) var(--basalt-motion-ease);
+		border-top-color var(--basalt-motion-fast) var(--basalt-motion-ease),
+		background var(--basalt-motion-fast) var(--basalt-motion-ease),
+		box-shadow var(--basalt-motion-fast) var(--basalt-motion-ease);
 }
 
 .roso-transcript-cache.is-streaming {
-	border-color: hsl(var(--basalt-link) / 0.6);
-	background: color-mix(in oklch, hsl(var(--basalt-link)) 5%, var(--roso-well));
+	border-top-color: hsl(var(--basalt-link) / 0.45);
+	background: linear-gradient(
+		180deg,
+		hsl(var(--basalt-link) / 0.085) 0%,
+		hsl(var(--basalt-link) / 0.015) 100%
+	);
+	box-shadow: inset 2px 0 0 0 hsl(var(--basalt-link) / 0.72);
 }
 
 .roso-transcript-cache.is-paused {
-	opacity: 0.72;
+	opacity: 0.65;
 }
 
 .roso-transcript-cache-rows {
@@ -509,7 +521,9 @@ body::before {
 		-apple-system,
 		sans-serif;
 	font-size: var(--basalt-text-sm);
-	line-height: 1.58;
+	line-height: 1.62;
+	letter-spacing: -0.005em;
+	font-variant-east-asian: proportional-width;
 	color: hsl(var(--basalt-foreground));
 	overflow-wrap: anywhere;
 }

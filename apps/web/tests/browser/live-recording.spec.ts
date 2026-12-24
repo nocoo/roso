@@ -100,7 +100,7 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await expect(page.getByText('mock-batch')).toBeVisible()
 		await page.keyboard.press('Escape')
 
-		// Verify flush square fixed-4-line dashed live cache (zero side margin, zero title/hint copy) & API timeline
+		// Verify seamless top-dashed staging band (no side/bottom border clipping, fixed 4-line height) & API timeline
 		const liveCache = page.getByTestId('transcript-live-cache')
 		await expect(liveCache).toBeVisible()
 		const cacheGeometry = await liveCache.evaluate((el) => {
@@ -111,6 +111,9 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 			return {
 				borderRadius: style.borderRadius,
 				borderTopStyle: style.borderTopStyle,
+				borderRightStyle: style.borderRightStyle,
+				borderBottomStyle: style.borderBottomStyle,
+				borderLeftStyle: style.borderLeftStyle,
 				height: Math.round(rect.height),
 				leftGap: scrollerRect ? Math.abs(rect.left - scrollerRect.left) : -1,
 				rightGap:
@@ -122,6 +125,9 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		})
 		expect(cacheGeometry.borderRadius).toBe('0px')
 		expect(cacheGeometry.borderTopStyle).toBe('dashed')
+		expect(cacheGeometry.borderRightStyle).toBe('none')
+		expect(cacheGeometry.borderBottomStyle).toBe('none')
+		expect(cacheGeometry.borderLeftStyle).toBe('none')
 		expect(cacheGeometry.height).toBeGreaterThanOrEqual(136)
 		expect(cacheGeometry.height).toBeLessThanOrEqual(144)
 		expect(cacheGeometry.leftGap).toBeLessThanOrEqual(1)
