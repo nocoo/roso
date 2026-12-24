@@ -307,7 +307,9 @@ function buildSpeakerLanes(
 			? `person:${resolved.person.personId}`
 			: turn.track === 'mic' && (turn.speaker === '我' || turn.speaker === 'Me')
 				? 'self'
-				: `raw:${turn.speaker.trim().toLowerCase()}`
+				: resolved.isIdentified && resolved.displayName.trim()
+					? `name:${resolved.displayName.trim().toLowerCase()}`
+					: `raw:${turn.speaker.trim().toLowerCase()}`
 		const durMs = Math.max(400, turn.endMs - turn.startMs)
 		const chars = turn.text.trim().length
 		const existing = buckets.get(canonicalKey)
@@ -448,10 +450,46 @@ export function computeSubwayCapsules(
 	return result
 }
 
+function splitMarkdownEntries(content: string): string[] {
+	const rawLines = content.replace(/\r\n/g, '\n').split('\n')
+	const entries: string[] = []
+	let buf: string[] = []
+	const flush = () => {
+		const joined = stripMarkdownNoise(buf.join(' '))
+		buf = []
+		if (joined) entries.push(joined)
+	}
+	for (const line of rawLines) {
+		const trimmed = line.trim()
+		if (!trimmed) {
+			flush()
+			continue
+		}
+		if (/^[-*•]\s+/.test(trimmed) || /^\d+\.\s+/.test(trimmed) || /^#{1,6}\s+/.test(trimmed)) {
+			flush()
+			buf.push(trimmed)
+			continue
+		}
+		buf.push(trimmed)
+	}
+	flush()
+	if (entries.length <= 1) return entries
+	// Merge tiny standalone lead-in headers (e.g. "访谈围绕以下展开：") onto the following entry
+	const merged: string[] = []
+	for (let i = 0; i < entries.length; i++) {
+		const cur = entries[i]!
+		if (cur.length < 24 && /[：:]$/.test(cur) && i + 1 < entries.length) {
+			entries[i + 1] = `${cur} ${entries[i + 1]!}`
+			continue
+		}
+		merged.push(cur)
+	}
+	return merged
+}
+
 function extractBlockTexts(block: WorkspaceBlock): string[] {
 	if (block.type === 'markdown') {
-		const clean = stripMarkdownNoise(block.content)
-		return clean ? [clean] : []
+		return splitMarkdownEntries(block.content)
 	}
 	if (block.type === 'list') {
 		return block.items.map((it) => stripMarkdownNoise(it.text)).filter(Boolean)
@@ -750,7 +788,19 @@ export function buildMeetingPulseModel(
 	const maxTurnEndMs = turns.reduce((m, t) => Math.max(m, t.endMs), 0)
 	const totalDurationMs = Math.max(meeting.durationSec * 1000, maxTurnEndMs)
 
-	const chapters = [...(meeting.notes.chapters ?? [])].sort((a, b) => a.at - b.at)
+	const sortedChapters = [...(meeting.notes.chapters ?? [])].sort((a, b) => a.at - b.at)
+	// Merge near-simultaneous chapters (< 15s apart, e.g. LLM timestamp jitter) into one station
+	const chapters: Array<{ at: number; label: string }> = []
+	for (const ch of sortedChapters) {
+		const prev = chapters[chapters.length - 1]
+		if (prev && ch.at - prev.at < 15) {
+			if (!prev.label.includes(ch.label)) {
+				prev.label = `${prev.label} · ${ch.label}`
+			}
+		} else {
+			chapters.push({ at: ch.at, label: ch.label })
+		}
+	}
 	const findChapterForMs = (ms: number): string | null => {
 		const sec = ms / 1000
 		let label: string | null = null
@@ -778,24 +828,37 @@ export function buildMeetingPulseModel(
 		(node) => node.blocks.length > 0,
 	)
 
-	if (validNodes.length > 0) {
-		sourceKind = 'workspace'
-		const nodeEntries = validNodes
-			.map((node, origIdx) => {
-				const anchoredTurns = node.blocks
-					.flatMap((b) => b.anchors)
-					.map((id) => turnById.get(id))
-					.filter((t): t is TranscriptTurn => Boolean(t))
-				const parsedClock = parseClockTextToMs(node.time)
-				const earliestAnchorMs =
-					anchoredTurns.length > 0 ? Math.min(...anchoredTurns.map((t) => t.startMs)) : null
-				const latestAnchorMs =
-					anchoredTurns.length > 0 ? Math.max(...anchoredTurns.map((t) => t.endMs)) : null
-				const startMs = parsedClock ?? earliestAnchorMs ?? origIdx * 60_000
-				return { node, anchoredTurns, startMs, latestAnchorMs, origIdx }
-			})
-			.sort((a, b) => a.startMs - b.startMs || a.origIdx - b.origIdx)
+	const nodeEntries = validNodes
+		.map((node, origIdx) => {
+			const anchoredTurns = node.blocks
+				.flatMap((b) => b.anchors)
+				.map((id) => turnById.get(id))
+				.filter((t): t is TranscriptTurn => Boolean(t))
+			const parsedClock = parseClockTextToMs(node.time)
+			const earliestAnchorMs =
+				anchoredTurns.length > 0 ? Math.min(...anchoredTurns.map((t) => t.startMs)) : null
+			const latestAnchorMs =
+				anchoredTurns.length > 0 ? Math.max(...anchoredTurns.map((t) => t.endMs)) : null
+			const startMs = parsedClock ?? earliestAnchorMs ?? origIdx * 60_000
+			return { node, anchoredTurns, startMs, latestAnchorMs, origIdx }
+		})
+		.sort((a, b) => a.startMs - b.startMs || a.origIdx - b.origIdx)
 
+	// Detect under-segmented workspace.timelineNodes (e.g. live LLM appended 18 min into one early 01:55 mega-node)
+	// when notes.chapters provides far broader chronological coverage across the meeting.
+	const lastNodeStartMs = nodeEntries.length > 0 ? nodeEntries[nodeEntries.length - 1]!.startMs : -1
+	const laterChaptersAfterLastNode =
+		lastNodeStartMs >= 0 ? chapters.filter((ch) => ch.at * 1000 > lastNodeStartMs + 45_000) : []
+	const isWorkspaceUnderSegmented =
+		nodeEntries.length > 0 &&
+		turns.length > 0 &&
+		chapters.length > nodeEntries.length &&
+		laterChaptersAfterLastNode.length >= 2 &&
+		totalDurationMs >= 180_000 &&
+		totalDurationMs - lastNodeStartMs > totalDurationMs * 0.45
+
+	if (nodeEntries.length > 0 && !isWorkspaceUnderSegmented) {
+		sourceKind = 'workspace'
 		for (let i = 0; i < nodeEntries.length; i++) {
 			const cur = nodeEntries[i]!
 			const nextStartMs =
@@ -837,29 +900,127 @@ export function buildMeetingPulseModel(
 			})
 		}
 	} else if (chapters.length > 0 && turns.length > 0) {
-		// Source 2: Notes chapters bucketing turns
+		// Source 2: Notes chapters bucketing turns (also promoted when workspace.timelineNodes is under-segmented,
+		// projecting curated workspace bullets onto their matching chapter rows so both timeline & summaries are rich).
 		sourceKind = 'chapters'
+		const chapterSpecs: Array<{
+			rowId: string
+			label: string
+			startMs: number
+			nextStartMs: number
+			endMs: number
+			windowTurns: TranscriptTurn[]
+			tokens: Set<string>
+			matchedWorkspaceBlocks: WorkspaceBlock[]
+		}> = []
 		for (let i = 0; i < chapters.length; i++) {
 			const ch = chapters[i]!
 			const startMs = ch.at * 1000
 			const nextStartMs =
 				i + 1 < chapters.length ? chapters[i + 1]!.at * 1000 : Number.POSITIVE_INFINITY
-			const windowTurns = turns.filter((t) => t.startMs >= startMs && t.startMs < nextStartMs)
+			const windowTurns = turns.filter((t) =>
+				i === 0 ? t.startMs < nextStartMs : t.startMs >= startMs && t.startMs < nextStartMs,
+			)
 			if (windowTurns.length === 0 && chapters.length > 1) continue
 			const endMs = windowTurns.length > 0 ? Math.max(...windowTurns.map((t) => t.endMs)) : startMs
 			const rowId = `ch-${i + 1}`
-			rawRows.push({
-				id: rowId,
-				topicTitle: ch.label,
+			const combined = [ch.label, ...windowTurns.slice(0, 24).map((t) => t.text)].join(' ')
+			chapterSpecs.push({
+				rowId,
+				label: ch.label,
 				startMs,
+				nextStartMs,
 				endMs,
 				windowTurns,
-				opinions: buildOpinionsFromTurns({
-					rowId,
-					windowTurns,
-					rawSpeakerToLaneId,
-					laneById,
-				}),
+				tokens: new Set(extractMatchTokens(combined)),
+				matchedWorkspaceBlocks: [],
+			})
+		}
+
+		if (isWorkspaceUnderSegmented && chapterSpecs.length > 0) {
+			const chapterTokenSets = chapterSpecs.map((c) => c.tokens)
+			let wsEntrySeq = 0
+			for (const entry of nodeEntries) {
+				const isMegaNode =
+					entry === nodeEntries[nodeEntries.length - 1] &&
+					totalDurationMs - entry.startMs > totalDurationMs * 0.45
+				for (const block of entry.node.blocks) {
+					const texts = extractBlockTexts(block)
+					const blockAnchors = block.anchors
+						.map((aid) => turnById.get(aid))
+						.filter((t): t is TranscriptTurn => Boolean(t))
+					for (const text of texts) {
+						let targetIdx = -1
+						if (!isMegaNode) {
+							const refMs = blockAnchors[0]?.startMs ?? entry.startMs
+							targetIdx = chapterSpecs.findIndex(
+								(c) => refMs >= c.startMs - 5_000 && refMs < c.nextStartMs,
+							)
+						}
+						if (targetIdx < 0) {
+							const needle = extractMatchTokens(text)
+							let bestScore = 0
+							for (let ci = 0; ci < chapterTokenSets.length; ci++) {
+								const hay = chapterTokenSets[ci]!
+								let score = 0
+								for (const tok of needle) {
+									if (hay.has(tok)) score += 1
+								}
+								if (score > bestScore) {
+									bestScore = score
+									targetIdx = ci
+								}
+							}
+							if (bestScore < 2) targetIdx = -1
+						}
+						if (targetIdx >= 0) {
+							const target = chapterSpecs[targetIdx]!
+							const matchedAnchors = blockAnchors
+								.filter((t) => t.startMs >= target.startMs && t.startMs < target.nextStartMs)
+								.map((t) => t.id)
+							target.matchedWorkspaceBlocks.push({
+								id: `ws-proj-${++wsEntrySeq}`,
+								type: 'markdown',
+								content: text,
+								anchors: matchedAnchors,
+								revision: 1,
+							})
+						}
+					}
+				}
+			}
+		}
+
+		for (const cs of chapterSpecs) {
+			const opinions =
+				cs.matchedWorkspaceBlocks.length > 0
+					? buildOpinionsFromNode({
+							node: {
+								id: cs.rowId,
+								time: formatDurationClock(Math.floor(cs.startMs / 1000)),
+								title: cs.label,
+								blocks: cs.matchedWorkspaceBlocks,
+							},
+							nodeStartMs: cs.startMs,
+							windowTurns: cs.windowTurns,
+							turnById,
+							rawSpeakerToLaneId,
+							laneById,
+							matchers,
+						})
+					: buildOpinionsFromTurns({
+							rowId: cs.rowId,
+							windowTurns: cs.windowTurns,
+							rawSpeakerToLaneId,
+							laneById,
+						})
+			rawRows.push({
+				id: cs.rowId,
+				topicTitle: cs.label,
+				startMs: cs.startMs,
+				endMs: cs.endMs,
+				windowTurns: cs.windowTurns,
+				opinions,
 			})
 		}
 	} else if (turns.length > 0) {

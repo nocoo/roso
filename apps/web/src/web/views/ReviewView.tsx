@@ -489,7 +489,7 @@ export function ReviewView({
 	const chapters = useMemo(
 		() =>
 			meetingChapters && meetingChapters.length > 0
-				? meetingChapters
+				? [...meetingChapters].sort((a, b) => a.at - b.at)
 				: [{ at: 0, label: t('会议纪要总览', 'Meeting Overview') }],
 		[meetingChapters, t],
 	)

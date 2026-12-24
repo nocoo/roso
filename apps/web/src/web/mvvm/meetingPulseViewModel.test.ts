@@ -349,4 +349,129 @@ describe('meetingPulseViewModel (Crisp Pulse subway overview)', () => {
 		assert.equal(emptyModel.sourceKind, 'empty')
 		assert.equal(emptyModel.rows.length, 0)
 	})
+
+	it('expands under-segmented workspace mega-nodes across full notes.chapters, merges near-simultaneous chapters, and projects curated workspace bullets', () => {
+		const turns: TranscriptTurn[] = [
+			makeTurn({
+				id: 't-1',
+				at: '00:07',
+				speaker: '远端-1 (Jacob Andreou)',
+				text: 'Long-running agents are amazing and scary with OpenClaw security.',
+				startMs: 7_000,
+				endMs: 35_000,
+			}),
+			makeTurn({
+				id: 't-2',
+				at: '02:20',
+				speaker: '远端-1 (Jacob Andreou)',
+				text: 'Copilot quality depends on tenant context and evals for Walmart.',
+				startMs: 140_000,
+				endMs: 220_000,
+			}),
+			makeTurn({
+				id: 't-3',
+				at: '08:00',
+				speaker: '远端-2 (Claire Vo)',
+				text: 'Enterprise AI adoption requires Office suite integration and workflow change.',
+				startMs: 480_000,
+				endMs: 600_000,
+			}),
+			makeTurn({
+				id: 't-4',
+				at: '15:30',
+				speaker: '远端-1 (Jacob Andreou)',
+				text: 'Microsoft Code runs in secure tenant cloud sandboxes with data at rest.',
+				startMs: 930_000,
+				endMs: 1_000_000,
+			}),
+			makeTurn({
+				id: 't-5',
+				at: '17:00',
+				speaker: 'Claire Vo',
+				text: 'Let us talk about agent identity, Miko, Clippy, and anthropomorphism.',
+				startMs: 1_020_000,
+				endMs: 1_200_000,
+			}),
+		]
+		const meeting = makeMeeting({
+			durationSec: 1210,
+			turns,
+			turnCount: turns.length,
+			workspace: {
+				meetingId: 'mtg-mega',
+				revision: 20,
+				entities: [],
+				executiveSummary: { overview: 'ok', decisions: [], actions: [] },
+				timelineNodes: [
+					{
+						id: 'topic-agents',
+						time: '00:07',
+						title: '长程 Agent 风险',
+						blocks: [
+							{
+								id: 'b-1',
+								type: 'markdown',
+								content: 'Jacob Andreou 谈到 OpenClaw 长程 Agent 的权限安全风险。',
+								anchors: ['t-1'],
+								revision: 1,
+							},
+						],
+					},
+					{
+						id: 'topic-mega',
+						time: '01:55',
+						title: '企业 AI 产品与协作设计',
+						blocks: [
+							{
+								id: 'b-mega',
+								type: 'markdown',
+								content: [
+									'- **Copilot 质量治理**：按 tenant context 和 evals 优化 Walmart 等客户体验。',
+									'- **Office suite 渐进式采用**：Claire Vo 指出需要嵌入 Office suite 推动 workflow 变革。',
+									'- **Microsoft Code 企业安全**：在 secure tenant cloud sandbox 中运行，保持 data at rest。',
+									'- **Agent 身份与拟人化**：讨论 Miko 与 Clippy 的表达边界。',
+								].join('\n'),
+								anchors: ['t-5'],
+								revision: 19,
+							},
+						],
+					},
+				],
+			},
+			notes: {
+				overview: 'Full 20-min podcast summary',
+				decisions: [],
+				actions: [],
+				risks: [],
+				chapters: [
+					{ at: 7, label: '长程 Agent 风险' },
+					{ at: 136, label: 'Copilot 上下文与质量评估' },
+					{ at: 471, label: 'Office suite 渐进采用' },
+					{ at: 925, label: 'Microsoft Code 安全沙箱' },
+					{ at: 1020, label: '研究融入工作流' },
+					{ at: 1017, label: 'Agent 身份与拟人化边界' },
+				],
+			},
+		})
+
+		const model = buildMeetingPulseModel(meeting)
+		assert.equal(model.sourceKind, 'chapters')
+		// "远端-2 (Claire Vo)" and bare "Claire Vo" coalesce into a single lane
+		assert.equal(model.lanes.length, 2)
+		assert.deepEqual(model.lanes.map((l) => l.displayName).sort(), ['Claire Vo', 'Jacob Andreou'])
+		// Near-simultaneous 1017s & 1020s merged -> 5 chronological stations spanning 00:07 -> 20:00!
+		assert.equal(model.rows.length, 5)
+		assert.equal(model.rows[0]!.timeLabel, '00:07')
+		assert.equal(model.rows[4]!.timeLabel, '16:57')
+		assert.ok(model.rows[4]!.topicTitle.includes('Agent 身份与拟人化边界'))
+		// Curated Chinese workspace bullets projected into their matching later chapter rows!
+		assert.ok(
+			model.rows[3]!.opinions.some(
+				(op) => op.source === 'workspace' && op.detail.includes('Microsoft Code'),
+			),
+		)
+		assert.ok(
+			model.rows[4]!.opinions.some((op) => op.source === 'workspace' && op.detail.includes('Miko')),
+		)
+	})
 })

@@ -571,13 +571,22 @@ describe('MeetingOrchestrator', () => {
 		applyWorkspaceToolCall(wsDoc, {
 			id: '11',
 			name: 'add_block',
-			arguments: { blockId: 'b-md' },
+			arguments: { blockId: 'b-md', content: 'Initial', anchors: ['t-10'] },
 		})
+		applyWorkspaceToolCall(wsDoc, {
+			id: '11b',
+			name: 'update_block',
+			arguments: { blockId: 'b-md', appendText: 'Follow-up', anchors: ['t-11'] },
+		})
+		const appendedMd = wsDoc.timelineNodes.flatMap((n) => n.blocks).find((b) => b.id === 'b-md')
+		assert.deepEqual(appendedMd?.anchors, ['t-10', 't-11'])
 		applyWorkspaceToolCall(wsDoc, {
 			id: '12',
 			name: 'update_block',
-			arguments: { blockId: 'b-md', content: 'Replaced content' },
+			arguments: { blockId: 'b-md', content: 'Replaced content', anchors: ['t-12'] },
 		})
+		const replacedMd = wsDoc.timelineNodes.flatMap((n) => n.blocks).find((b) => b.id === 'b-md')
+		assert.deepEqual(replacedMd?.anchors, ['t-12'])
 		applyWorkspaceToolCall(wsDoc, {
 			id: '13',
 			name: 'update_executive_summary',

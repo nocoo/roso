@@ -157,7 +157,7 @@ export const WORKSPACE_SYSTEM_PROMPT = [
 	'1. Never fabricate facts, owners, or decisions not grounded in transcripts or user annotations.',
 	'2. Use concise Chinese by default while keeping English technical terms, identifiers, and proper nouns verbatim.',
 	'3. Always act strictly through tool calls; batch independent tool calls in parallel in a single turn whenever possible, and prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
-	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—update recent timeline nodes/entities and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single crisp subtitle (<=28 Chinese chars or <=60 English chars, one clause, no line breaks or disclaimers).',
+	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—open a NEW chronological append_timeline_node(nodeId, time, title) with the topic start timestamp whenever discussion moves to a new sub-topic or the latest node already spans >=3–4 minutes (never pile an entire meeting into one giant block), update entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, split any bloated single node covering multiple distinct topics into chronological topic nodes, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single crisp subtitle (<=28 Chinese chars or <=60 English chars, one clause, no line breaks or disclaimers).',
 	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS (cross-cutting facets like One-One, SOX, Teams) and seriesId from AVAILABLE_SERIES (concise recurring cadences).',
 	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
 	'7. Only when the latest turns clearly signal meeting wrap-up or goodbyes (e.g., 拜拜/散会/今天就到这里/thanks everyone, bye) with no new topic following, call suggest_end_meeting(reason, confidence). Never call it during normal pauses or topic transitions.',
@@ -171,7 +171,7 @@ export const WORKSPACE_SYSTEM_PROMPT_EN = [
 	'1. Never fabricate facts, owners, or decisions not grounded in transcripts or user annotations.',
 	'2. Output all workspace titles, descriptions, summaries, timeline nodes, decisions, action items, entity relations, and annotation resolutions in concise, natural English while keeping proper nouns and identifiers verbatim.',
 	'3. Always act strictly through tool calls; batch independent tool calls in parallel in a single turn whenever possible, and prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
-	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—update recent timeline nodes/entities and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single concise subtitle (<=60 chars, one phrase, no line breaks or disclaimers).',
+	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—open a NEW chronological append_timeline_node(nodeId, time, title) with the topic start timestamp whenever discussion moves to a new sub-topic or the latest node already spans >=3–4 minutes (never pile an entire meeting into one giant block), update entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, split any bloated single node covering multiple distinct topics into chronological topic nodes, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single concise subtitle (<=60 chars, one phrase, no line breaks or disclaimers).',
 	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS (cross-cutting facets like One-One, SOX, Teams) and seriesId from AVAILABLE_SERIES (concise recurring cadences).',
 	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
 	'7. Only when the latest turns clearly signal meeting wrap-up or goodbyes (e.g., thanks everyone, bye, see you next week, that is a wrap) with no new topic following, call suggest_end_meeting(reason, confidence). Never call it during normal pauses or topic transitions.',
@@ -787,7 +787,16 @@ export function applyWorkspaceToolCall(
 				if (block.id !== targetId) return block
 				updatedAny = true
 				const nextRev = block.revision + 1
-				const nextAnchors = Array.isArray(args.anchors) ? args.anchors.map(String) : block.anchors
+				const incomingAnchors = Array.isArray(args.anchors) ? args.anchors.map(String) : null
+				const isAppendOnly =
+					typeof args.content !== 'string' &&
+					!Array.isArray(args.items) &&
+					typeof args.appendText === 'string'
+				const nextAnchors = incomingAnchors
+					? isAppendOnly
+						? [...new Set([...block.anchors, ...incomingAnchors])].slice(-24)
+						: incomingAnchors
+					: block.anchors
 				if (block.type === 'markdown') {
 					const nextContent =
 						typeof args.content === 'string'
@@ -6723,6 +6732,7 @@ export class MeetingOrchestrator {
 								at: typeof c.at === 'number' ? Math.max(0, Math.round(c.at)) : idx * 60,
 								label: String(c.label).trim(),
 							}))
+							.sort((a, b) => a.at - b.at)
 					: []
 			const hasValidModelContent =
 				Boolean(parsed) &&
@@ -7182,11 +7192,11 @@ export class MeetingOrchestrator {
 			)
 		} else if (runMode === 'consolidation') {
 			promptSections.push(
-				'TASK: Consolidate workspace holistically using read_workspace_node/read_transcript on demand: merge fragmented nodes/blocks, deduplicate entities, refresh summary, and calibrate title/description/tagIds.',
+				'TASK: Consolidate workspace holistically using read_workspace_node/read_transcript on demand: merge fragmented duplicates, split any bloated single timeline node covering >4 minutes or multiple distinct topics into chronological topic nodes aligned with actual transcript timestamps, deduplicate entities, refresh summary, and calibrate title/description/tagIds.',
 			)
 		} else {
 			promptSections.push(
-				'TASK: Incrementally process DELTA_TRANSCRIPT: update recent timeline nodes and entities, and fill missing/default title, description, or tagIds without rewriting older nodes.',
+				'TASK: Incrementally process DELTA_TRANSCRIPT: create a NEW chronological append_timeline_node with the new turn timestamp whenever topic shifts or the latest node already spans >=3-4 minutes (never keep appending the whole meeting into one early block), update entities, and fill missing/default title, description, or tagIds without rewriting older nodes.',
 			)
 		}
 
