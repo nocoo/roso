@@ -28,6 +28,7 @@ import {
 	parseTimelineNodeStartMs,
 	partitionUpcomingMeetings,
 	reduceLiveWsEvent,
+	resolveTurnCalibrationState,
 	sceneAccentColor,
 	summarizeMeetingReview,
 	summarizeSystemMonitor,
@@ -1900,6 +1901,18 @@ describe('sessionState ViewModel reducer', () => {
 			),
 			{ baseLabel: '平静', label: '平静', tone: 'neutral' },
 		)
+		assert.equal(resolveTurnCalibrationState({}), null)
+		assert.equal(resolveTurnCalibrationState({ calibrationStatus: 'draft' }), 'draft')
+		assert.equal(
+			resolveTurnCalibrationState({ calibrationStatus: 'draft', refined: true }),
+			'calibrated',
+		)
+		assert.equal(
+			resolveTurnCalibrationState({ calibrationStatus: 'calibrating', refined: true }),
+			'calibrating',
+		)
+		assert.equal(resolveTurnCalibrationState({ calibrationStatus: 'calibrated' }), 'calibrated')
+		assert.equal(resolveTurnCalibrationState({ refined: true }), 'calibrated')
 		assert.equal(analytics.decisionCount, 1)
 		assert.equal(analytics.riskCount, 1)
 

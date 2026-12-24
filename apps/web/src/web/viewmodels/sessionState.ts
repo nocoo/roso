@@ -24,6 +24,7 @@ import type {
 	TimelineNode,
 	TranscriptTurn,
 	TranslationSettings,
+	TurnCalibrationStatus,
 	TurnEmotion,
 	TurnParalinguistics,
 	UiLocale,
@@ -1908,6 +1909,15 @@ const EMOTION_BADGE_META: Record<
 	happy: { label: '愉悦', labelEn: 'Upbeat', tone: 'success' },
 	anxious: { label: '紧张', labelEn: 'Tense', tone: 'warning' },
 	angry: { label: '急躁', labelEn: 'Heated', tone: 'danger' },
+}
+
+export function resolveTurnCalibrationState(
+	turn: Pick<TranscriptTurn, 'calibrationStatus' | 'refined'>,
+): TurnCalibrationStatus | null {
+	if (turn.calibrationStatus === 'calibrating') return 'calibrating'
+	if (turn.calibrationStatus === 'draft' && !turn.refined) return 'draft'
+	if (turn.refined || turn.calibrationStatus === 'calibrated') return 'calibrated'
+	return null
 }
 
 export function paralinguisticThresholds(model?: string): {

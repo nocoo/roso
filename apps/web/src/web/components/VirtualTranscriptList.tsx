@@ -27,13 +27,18 @@ import {
 	VirtualHeightIndex,
 } from '../mvvm/virtualWindow.ts'
 import type { ResolvedPersonCardData, ResolvedSpeakerDisplay } from '../viewmodels/peopleState.ts'
-import { collectSpeakerCandidates, type SpeakerCandidate } from '../viewmodels/sessionState.ts'
+import {
+	collectSpeakerCandidates,
+	resolveTurnCalibrationState,
+	type SpeakerCandidate,
+} from '../viewmodels/sessionState.ts'
 import { PersonAvatar, PersonHoverCardBody } from './PersonAvatar.tsx'
 import {
 	type SpeakerAssignMode,
 	SpeakerAssignPopoverBody,
 	type SpeakerAssignSubmitInput,
 } from './SpeakerAssignPopover.tsx'
+import { TurnCalibrationIndicator } from './TurnCalibrationIndicator.tsx'
 import { ParalinguisticBadge, speakerTone } from './ui.tsx'
 
 export interface VirtualTranscriptListHandle {
@@ -232,37 +237,8 @@ const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
 					</div>
 				) : (
 					<span className="ml-auto inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+						<TurnCalibrationIndicator status={resolveTurnCalibrationState(turn)} />
 						<span>{turn.at}</span>
-						{turn.calibrationStatus === 'calibrating' ? (
-							<span
-								data-testid="turn-calibration-status"
-								data-calibration-status="calibrating"
-								className="inline-flex items-center gap-1 font-basalt-sans text-[11px] text-basalt-link/85"
-							>
-								<span
-									className="h-1.5 w-1.5 rounded-full bg-current opacity-80"
-									aria-hidden="true"
-								/>
-								{t('精校中', 'Refining')}
-							</span>
-						) : turn.calibrationStatus === 'draft' && !turn.refined ? (
-							<span
-								data-testid="turn-calibration-status"
-								data-calibration-status="draft"
-								className="font-basalt-sans text-[11px] text-basalt-muted-foreground/70"
-							>
-								{t('实时', 'Live')}
-							</span>
-						) : turn.refined || turn.calibrationStatus === 'calibrated' ? (
-							<span
-								data-testid="turn-calibration-status"
-								data-calibration-status="calibrated"
-								className="font-basalt-sans text-[11px] text-basalt-success/80"
-								title={t('已精校', 'Refined')}
-							>
-								✓ {t('已精校', 'Refined')}
-							</span>
-						) : null}
 					</span>
 				)}
 			</header>
