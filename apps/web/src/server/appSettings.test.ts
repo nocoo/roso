@@ -258,6 +258,7 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(pubAfter.audioIntel.profile, 'full')
 			assert.equal(pubAfter.audioIntel.diarizationModel, 'diarization/default')
 			assert.equal(pubAfter.audioIntel.audioJevModel, 'audio-decision/default')
+			assert.equal(pubAfter.audioIntel.paralinguisticProvider, 'decision2')
 			const updatedIntel = store.update({
 				stt: { privacyRoute: 'local_only' },
 				audioIntel: {
@@ -265,6 +266,7 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 					profile: 'diarization',
 					diarizationModel: 'nemotron-3-diarization-8bit',
 					audioJevModel: 'qwen-audio-3.1-jev-4bit',
+					paralinguisticProvider: 'audio_jev',
 				},
 			})
 			assert.equal(updatedIntel.stt.privacyRoute, 'local_only')
@@ -272,17 +274,23 @@ describe('AppSettingsStore (~/.roso/app.sqlite)', () => {
 			assert.equal(updatedIntel.audioIntel.profile, 'diarization')
 			assert.equal(updatedIntel.audioIntel.diarizationModel, 'nemotron-3-diarization-8bit')
 			assert.equal(updatedIntel.audioIntel.audioJevModel, 'qwen-audio-3.1-jev-4bit')
+			assert.equal(updatedIntel.audioIntel.paralinguisticProvider, 'audio_jev')
 			// Empty patch preserves existing values across all fallback branches
 			const unchanged = store.update({})
 			assert.equal(unchanged.theme, 'dark')
 			assert.equal(unchanged.translationLlm.model, 'group/coding-mini')
 			assert.equal(unchanged.translationLlm.reasoningEffort, 'medium')
+			assert.equal(unchanged.audioIntel.paralinguisticProvider, 'audio_jev')
 			store.close()
 
 			const reopened = new AppSettingsStore(dbPath, {}, magpiePath, null)
 			assert.equal(
 				reopened.getPublic({ meetingCount: 0, turnCount: 0 }).stt.privacyRoute,
 				'local_only',
+			)
+			assert.equal(
+				reopened.getPublic({ meetingCount: 0, turnCount: 0 }).audioIntel.paralinguisticProvider,
+				'audio_jev',
 			)
 			const loaded = reopened.get()
 			assert.equal(loaded.theme, 'dark')

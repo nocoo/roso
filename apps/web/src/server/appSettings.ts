@@ -19,6 +19,7 @@ import type {
 	CloudSyncAudioPolicy,
 	LiveTranslateApiKeySource,
 	MaiConfigSource,
+	ParalinguisticProvider,
 	PublicAppSettings,
 	SttApiKeySource,
 	SttProviderType,
@@ -95,6 +96,22 @@ function normalizeAudioIntelProfile(
 	if (raw === 'lite') return 'diarization'
 	return typeof raw === 'string' && VALID_AUDIO_INTEL_PROFILES.has(raw as AudioIntelProfile)
 		? (raw as AudioIntelProfile)
+		: fallback
+}
+
+const VALID_PARALINGUISTIC_PROVIDERS = new Set<ParalinguisticProvider>([
+	'decision2',
+	'audio_jev',
+	'off',
+])
+
+function normalizeParalinguisticProvider(
+	raw: unknown,
+	fallback: ParalinguisticProvider = 'decision2',
+): ParalinguisticProvider {
+	return typeof raw === 'string' &&
+		VALID_PARALINGUISTIC_PROVIDERS.has(raw as ParalinguisticProvider)
+		? (raw as ParalinguisticProvider)
 		: fallback
 }
 
@@ -309,6 +326,10 @@ export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSet
 			profile: normalizeAudioIntelProfile(env.ROSO_AUDIO_INTEL_PROFILE, 'full'),
 			diarizationModel: env.ROSO_DIARIZATION_MODEL?.trim() || DEFAULT_DIARIZATION_MODEL,
 			audioJevModel: env.ROSO_AUDIO_JEV_MODEL?.trim() || DEFAULT_AUDIO_JEV_MODEL,
+			paralinguisticProvider: normalizeParalinguisticProvider(
+				env.ROSO_PARALINGUISTIC_PROVIDER?.trim(),
+				'decision2',
+			),
 		},
 		translation: {
 			enabled: false,
@@ -506,6 +527,10 @@ export class AppSettingsStore {
 						saved.audioIntel?.diarizationModel?.trim() || defaults.audioIntel.diarizationModel,
 					audioJevModel:
 						saved.audioIntel?.audioJevModel?.trim() || defaults.audioIntel.audioJevModel,
+					paralinguisticProvider: normalizeParalinguisticProvider(
+						saved.audioIntel?.paralinguisticProvider,
+						defaults.audioIntel.paralinguisticProvider ?? 'decision2',
+					),
 				},
 				translation: { ...defaults.translation, ...saved.translation },
 				liveTranslate: {
@@ -783,6 +808,10 @@ export class AppSettingsStore {
 					patch.audioIntel?.diarizationModel?.trim() || this.current.audioIntel.diarizationModel,
 				audioJevModel:
 					patch.audioIntel?.audioJevModel?.trim() || this.current.audioIntel.audioJevModel,
+				paralinguisticProvider: normalizeParalinguisticProvider(
+					patch.audioIntel?.paralinguisticProvider,
+					this.current.audioIntel.paralinguisticProvider ?? 'decision2',
+				),
 			},
 			translation: {
 				...this.current.translation,

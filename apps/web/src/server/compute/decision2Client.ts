@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import type { AudioTrack } from '../../shared/types.ts'
+import type { AudioTrack, TurnEmotion, TurnParalinguistics } from '../../shared/types.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -59,9 +59,77 @@ export interface Decision2WindowVerdict {
 	model: string
 }
 
+export interface Decision2ParalinguisticsInput {
+	audioWav: Buffer
+	text?: string
+	durationSec?: number
+	signal?: AbortSignal
+}
+
+export interface Decision2ParalinguisticsResult {
+	paralinguistics: TurnParalinguistics
+	inputTokens: number
+	inputBytes: number
+}
+
 export interface Decision2Client {
 	readonly model: string
 	evaluateWindow(input: Decision2WindowInput): Promise<Decision2WindowVerdict>
+	analyzeTurnParalinguistics?(
+		input: Decision2ParalinguisticsInput,
+	): Promise<Decision2ParalinguisticsResult>
+}
+
+const DECISION2_EMOTION_LABELS: Record<TurnEmotion, string> = {
+	calm: 'Calm / Neutral',
+	angry: 'Angry / Frustrated',
+	happy: 'Happy / Amused',
+	anxious: 'Anxious / Tense',
+}
+
+const DECISION2_PARALINGUISTIC_QUESTIONS: Record<string, Record<string, unknown>> = {
+	emotion: {
+		type: 'choice',
+		instructions:
+			"Judge the speaker's dominant emotional tone from both voice prosody (pitch, energy, pace, laughter, sighing) and wording in this meeting utterance.",
+		criteria: {
+			calm: 'Calm, neutral, matter-of-fact explanation, routine check-in, or steady analytical discussion.',
+			happy: 'Warm, amused, enthusiastic, joking, laughing, or positively excited.',
+			anxious: 'Worried, stressed, self-doubting, concerned about risks/bottlenecks, or uneasy.',
+			angry: 'Frustrated, annoyed, sharply challenging, impatient, or confrontational.',
+		},
+	},
+	conflict: {
+		type: 'noul',
+		instructions:
+			'Is the speaker pushing back, correcting someone directly, arguing, confronting, or expressing frustration/disagreement?',
+		criteria: {
+			true_description:
+				'Direct pushback, contradiction, confrontation, irritation, or sharp disagreement.',
+			false_description:
+				'Collaborative, neutral explanation, routine question, or lighthearted banter.',
+		},
+	},
+	hesitation: {
+		type: 'noul',
+		instructions:
+			'Does the speaker sound hesitant, uncertain, hedging, self-questioning, or reluctant to commit?',
+		criteria: {
+			true_description:
+				'Audible pauses/fillers, hedging, uncertainty, self-doubt, or tentative commitment.',
+			false_description: 'Decisive, clear, confident, and direct delivery.',
+		},
+	},
+	urgency: {
+		type: 'noul',
+		instructions:
+			'Listen to vocal energy, stress, and pace alongside the words: is the speaker sounding urgent, emphatic, or strongly stressing a key point?',
+		criteria: {
+			true_description:
+				'Heightened vocal emphasis, firm insistence, accelerated/urgent delivery, or strongly stressing an important conclusion or immediate concern.',
+			false_description: 'Relaxed, casual, flat, routine, or low-stakes conversational delivery.',
+		},
+	},
 }
 
 export type AudioEncoderFn = (
@@ -345,6 +413,129 @@ export class GeminiDecision2Client implements Decision2Client {
 			}
 		})
 
+		const json = await this.postDecisions(inputParts, questions, input.signal)
+		const answers = json.answers ?? {}
+		const readNoul = (key: string, fallback: number): number =>
+			clamp01(answers[key]?.noul, fallback)
+
+		const boundaries: Decision2BoundaryVerdict[] = boundaryIndices.map((sentIdx, bIdx) => {
+			const ans = answers[`B${bIdx}`]
+			const probs = ans?.probabilities ?? {}
+			const stay = clamp01(probs.stay, ans?.choice === 'stay' ? 1 : 0)
+			const para = clamp01(probs.para, ans?.choice === 'para' ? 1 : 0)
+			const spk = clamp01(probs.spk, ans?.choice === 'spk' ? 1 : 0)
+			const choice: 'stay' | 'para' | 'spk' =
+				ans?.choice === 'spk' || ans?.choice === 'para' || ans?.choice === 'stay'
+					? ans.choice
+					: spk >= para && spk >= stay
+						? 'spk'
+						: para >= stay
+							? 'para'
+							: 'stay'
+			return {
+				afterSentenceIdx: sentIdx,
+				choice,
+				probabilities: { stay, para, spk },
+			}
+		})
+
+		return {
+			sameSpeakerAsPrev:
+				encodedPrev || input.prevTailText?.trim() ? readNoul('same_spk', 0.5) : null,
+			mergePrev: encodedPrev || input.prevTailText?.trim() ? readNoul('merge_prev', 0.5) : null,
+			hasSpeakerSwitch: readNoul('has_speaker_switch', 0),
+			tailComplete: readNoul('tail_complete', 0.5),
+			disfluencyScore: clampScore(answers.disfluency?.score, 0, 3),
+			homophoneErr: readNoul('homophone_err', 0),
+			isNoiseOnly: readNoul('is_noise_only', 0),
+			boundaries,
+			latencyMs: Math.round(performance.now() - t0),
+			inputTokens: Number(json.usage?.total_input_tokens ?? json.usage?.total_tokens ?? 0),
+			inputBytes: encodedCur.buffer.byteLength + (encodedPrev?.buffer.byteLength ?? 0),
+			model: this.model,
+		}
+	}
+
+	async analyzeTurnParalinguistics(
+		input: Decision2ParalinguisticsInput,
+	): Promise<Decision2ParalinguisticsResult> {
+		if (!this.apiKey) {
+			throw new Error('Gemini API key is required for Decision 2')
+		}
+		const t0 = performance.now()
+		const encoded = await this.encodeAudio(input.audioWav)
+		const inputParts: Array<Record<string, unknown>> = [
+			{
+				type: 'audio',
+				data: encoded.buffer.toString('base64'),
+				mime_type: encoded.mimeType,
+			},
+		]
+		const transcript = input.text?.trim()
+		if (transcript) {
+			const durLabel =
+				typeof input.durationSec === 'number' && Number.isFinite(input.durationSec)
+					? ` (${input.durationSec.toFixed(1)}s)`
+					: ''
+			inputParts.push({
+				type: 'text',
+				text: `Meeting transcript for this clip${durLabel}: "${transcript.slice(0, 600)}"`,
+			})
+		}
+
+		const json = await this.postDecisions(
+			inputParts,
+			DECISION2_PARALINGUISTIC_QUESTIONS,
+			input.signal,
+		)
+		const answers = json.answers ?? {}
+		const rawChoice = answers.emotion?.choice
+		const emotion: TurnEmotion =
+			rawChoice === 'angry' ||
+			rawChoice === 'happy' ||
+			rawChoice === 'anxious' ||
+			rawChoice === 'calm'
+				? rawChoice
+				: 'calm'
+		const emotionConfidence = clamp01(answers.emotion?.probabilities?.[emotion], 0)
+		const conflictScore = clamp01(answers.conflict?.noul, 0)
+		const hesitationScore = clamp01(answers.hesitation?.noul, 0)
+		const urgencyScore = clamp01(answers.urgency?.noul, 0)
+		const latencyMs = Math.max(1, Math.round(performance.now() - t0))
+
+		return {
+			paralinguistics: {
+				emotion,
+				emotionLabel: DECISION2_EMOTION_LABELS[emotion],
+				emotionConfidence: Number(emotionConfidence.toFixed(4)),
+				conflictScore: Number(conflictScore.toFixed(4)),
+				hesitationScore: Number(hesitationScore.toFixed(4)),
+				urgencyScore: Number(urgencyScore.toFixed(4)),
+				latencyMs,
+				model: this.model,
+			},
+			inputTokens: Number(json.usage?.total_input_tokens ?? json.usage?.total_tokens ?? 0),
+			inputBytes: encoded.buffer.byteLength,
+		}
+	}
+
+	private async postDecisions(
+		inputParts: readonly Record<string, unknown>[],
+		questions: Record<string, Record<string, unknown>>,
+		signal?: AbortSignal,
+	): Promise<{
+		answers?: Record<
+			string,
+			{
+				type?: string
+				noul?: number
+				score?: number
+				choice?: string
+				probabilities?: Record<string, number>
+			}
+		>
+		usage?: { total_input_tokens?: number; total_tokens?: number }
+	}> {
 		const payload = JSON.stringify({
 			model: this.model,
 			input: inputParts,
@@ -353,7 +544,7 @@ export class GeminiDecision2Client implements Decision2Client {
 
 		const controller = new AbortController()
 		const onExternalAbort = () => controller.abort()
-		input.signal?.addEventListener('abort', onExternalAbort, { once: true })
+		signal?.addEventListener('abort', onExternalAbort, { once: true })
 		const timer = setTimeout(() => controller.abort(), this.timeoutMs)
 		timer.unref?.()
 
@@ -373,7 +564,7 @@ export class GeminiDecision2Client implements Decision2Client {
 					`Gemini Decision 2 HTTP ${res.status}${errText ? `: ${errText.slice(0, 180)}` : ''}`,
 				)
 			}
-			const json = (await res.json()) as {
+			return (await res.json()) as {
 				answers?: Record<
 					string,
 					{
@@ -386,49 +577,9 @@ export class GeminiDecision2Client implements Decision2Client {
 				>
 				usage?: { total_input_tokens?: number; total_tokens?: number }
 			}
-			const answers = json.answers ?? {}
-			const readNoul = (key: string, fallback: number): number =>
-				clamp01(answers[key]?.noul, fallback)
-
-			const boundaries: Decision2BoundaryVerdict[] = boundaryIndices.map((sentIdx, bIdx) => {
-				const ans = answers[`B${bIdx}`]
-				const probs = ans?.probabilities ?? {}
-				const stay = clamp01(probs.stay, ans?.choice === 'stay' ? 1 : 0)
-				const para = clamp01(probs.para, ans?.choice === 'para' ? 1 : 0)
-				const spk = clamp01(probs.spk, ans?.choice === 'spk' ? 1 : 0)
-				const choice: 'stay' | 'para' | 'spk' =
-					ans?.choice === 'spk' || ans?.choice === 'para' || ans?.choice === 'stay'
-						? ans.choice
-						: spk >= para && spk >= stay
-							? 'spk'
-							: para >= stay
-								? 'para'
-								: 'stay'
-				return {
-					afterSentenceIdx: sentIdx,
-					choice,
-					probabilities: { stay, para, spk },
-				}
-			})
-
-			return {
-				sameSpeakerAsPrev:
-					encodedPrev || input.prevTailText?.trim() ? readNoul('same_spk', 0.5) : null,
-				mergePrev: encodedPrev || input.prevTailText?.trim() ? readNoul('merge_prev', 0.5) : null,
-				hasSpeakerSwitch: readNoul('has_speaker_switch', 0),
-				tailComplete: readNoul('tail_complete', 0.5),
-				disfluencyScore: clampScore(answers.disfluency?.score, 0, 3),
-				homophoneErr: readNoul('homophone_err', 0),
-				isNoiseOnly: readNoul('is_noise_only', 0),
-				boundaries,
-				latencyMs: Math.round(performance.now() - t0),
-				inputTokens: Number(json.usage?.total_input_tokens ?? json.usage?.total_tokens ?? 0),
-				inputBytes: encodedCur.buffer.byteLength + (encodedPrev?.buffer.byteLength ?? 0),
-				model: this.model,
-			}
 		} finally {
 			clearTimeout(timer)
-			input.signal?.removeEventListener('abort', onExternalAbort)
+			signal?.removeEventListener('abort', onExternalAbort)
 		}
 	}
 }

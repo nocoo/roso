@@ -46,6 +46,7 @@ import type {
 	LiveTranslateProfile,
 	LiveTranslateSourceTrack,
 	LiveTranslateVoiceName,
+	ParalinguisticProvider,
 	PluginManifest,
 	PublicAppSettings,
 	ReasoningEffort,
@@ -230,6 +231,9 @@ export function SettingsView({
 	const [audioIntelJevModel, setAudioIntelJevModel] = useState(
 		settings?.audioIntel.audioJevModel ?? 'audio-decision/default',
 	)
+	const [paralinguisticProvider, setParalinguisticProvider] = useState<ParalinguisticProvider>(
+		settings?.audioIntel.paralinguisticProvider ?? 'decision2',
+	)
 
 	const [transEnabled, setTransEnabled] = useState(settings?.translation.enabled ?? false)
 	const [transLang, setTransLang] = useState<TranslationSettings['targetLang']>(
@@ -304,6 +308,7 @@ export function SettingsView({
 		)
 		setAudioIntelDiarModel(settings.audioIntel.diarizationModel)
 		setAudioIntelJevModel(settings.audioIntel.audioJevModel)
+		setParalinguisticProvider(settings.audioIntel.paralinguisticProvider ?? 'decision2')
 		setTransEnabled(settings.translation.enabled)
 		setTransLang(settings.translation.targetLang)
 		setTransScope(settings.translation.scope)
@@ -355,6 +360,7 @@ export function SettingsView({
 					profile: audioIntelProfile,
 					diarizationModel: audioIntelDiarModel,
 					audioJevModel: audioIntelJevModel,
+					paralinguisticProvider,
 				},
 				translation: {
 					enabled: transEnabled,
@@ -416,6 +422,7 @@ export function SettingsView({
 					: 'full') ||
 			audioIntelDiarModel !== settings.audioIntel.diarizationModel ||
 			audioIntelJevModel !== settings.audioIntel.audioJevModel ||
+			paralinguisticProvider !== (settings.audioIntel.paralinguisticProvider ?? 'decision2') ||
 			transEnabled !== settings.translation.enabled ||
 			transLang !== settings.translation.targetLang ||
 			transScope !== settings.translation.scope ||
@@ -1175,14 +1182,50 @@ export function SettingsView({
 
 							<section id="set-audio-intel">
 								<SectionRule
-									title={t('本地音频智能', 'Local Audio Intel')}
+									title={t('音频智能与语调分析', 'Audio Intel & Tone Analysis')}
 									hint={t(
-										'通过本机 Kiwy 网关运行 · Nemotron 实时说话人分离与 Audio-Jev 声学理解',
-										'Powered by local Kiwy gateway · Nemotron real-time diarization & Audio-Jev paralinguistics',
+										'云端 Decision 2 准实时语调分析（默认）与本机 Kiwy 网关声纹分离 / Audio-Jev 兜底',
+										'Cloud Decision 2 live paralinguistics (default) & local Kiwy diarization / Audio-Jev fallback',
 									)}
 								>
 									<LayerCard>
 										<LayerCard.Body className="space-y-basalt-layout">
+											<Field
+												label={t('语调与情绪引擎', 'Paralinguistics Engine')}
+												hint={t(
+													'Decision 2 基于音频 + 精校文本输出情绪/冲突/犹豫/紧迫 4 维度，零本地显存且会中实时生效；仅本地隐私模式下自动回退本地 Audio-Jev',
+													'Decision 2 scores emotion, conflict, hesitation & urgency live from audio + transcript with 0 local VRAM; falls back to local Audio-Jev under local-only privacy',
+												)}
+											>
+												<Select
+													value={paralinguisticProvider}
+													onValueChange={(v) =>
+														setParalinguisticProvider(v as ParalinguisticProvider)
+													}
+												>
+													<SelectTrigger aria-label={t('语调与情绪引擎', 'Paralinguistics Engine')}>
+														<SelectValue />
+													</SelectTrigger>
+													<SelectContent>
+														<SelectItem value="decision2">
+															{t(
+																'Gemini Decision 2 · 云端音频+文本准实时（默认推荐，0 VRAM）',
+																'Gemini Decision 2 · Cloud Audio+Text Live (Default, 0 VRAM)',
+															)}
+														</SelectItem>
+														<SelectItem value="audio_jev">
+															{t(
+																'本地 Kiwy Audio-Jev · 会后闲置分析（需开启完整档位，~20 GB VRAM）',
+																'Local Kiwy Audio-Jev · Post-Meeting Idle (Requires Full profile, ~20 GB VRAM)',
+															)}
+														</SelectItem>
+														<SelectItem value="off">{t('关闭语调与情绪标注', 'Off')}</SelectItem>
+													</SelectContent>
+												</Select>
+											</Field>
+
+											<Separator />
+
 											<div className="flex items-center justify-between gap-basalt-space-lg">
 												<div className="space-y-basalt-space-xs">
 													<Text size="md" bold>

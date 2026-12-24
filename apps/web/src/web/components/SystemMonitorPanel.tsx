@@ -89,9 +89,9 @@ const CATEGORY_META: Record<
 		icon: Users,
 	},
 	audio_jev: {
-		label: 'Audio-Jev',
-		labelEn: 'Audio-Jev',
-		shortLabel: '声学',
+		label: '语调分析',
+		labelEn: 'Tone Intel',
+		shortLabel: '语调',
 		shortLabelEn: 'Tone',
 		icon: AudioLines,
 	},

@@ -1,12 +1,34 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import WebSocket from 'ws'
 import type {
+	AudioDestinationPolicy,
 	AudioIntelHealth,
 	AudioIntelSettings,
 	AudioTrack,
+	ParalinguisticProvider,
 	TurnEmotion,
 	TurnParalinguistics,
 } from '../shared/types.ts'
+
+export type ParalinguisticBackend = ParalinguisticProvider
+
+export function resolveParalinguisticBackend(input: {
+	audioIntel: AudioIntelSettings
+	destinationPolicy: AudioDestinationPolicy
+	hasDecision2Key: boolean
+	isMock?: boolean
+}): ParalinguisticBackend {
+	const provider = input.audioIntel.paralinguisticProvider ?? 'decision2'
+	if (provider === 'off') return 'off'
+	const canUseLocalAudioJev = input.audioIntel.enabled && input.audioIntel.profile === 'full'
+	if (provider === 'decision2') {
+		if (!input.isMock && input.destinationPolicy !== 'local_only' && input.hasDecision2Key) {
+			return 'decision2'
+		}
+		return input.destinationPolicy === 'local_only' && canUseLocalAudioJev ? 'audio_jev' : 'off'
+	}
+	return canUseLocalAudioJev ? 'audio_jev' : 'off'
+}
 
 export const AUDIO_JEV_EMOTIONS = [
 	'Calm / Neutral',

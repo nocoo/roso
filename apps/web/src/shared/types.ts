@@ -562,6 +562,8 @@ export type MaiConfigSource = 'custom' | 'env' | 'larky' | 'none'
 
 export type AudioIntelProfile = 'off' | 'diarization' | 'full'
 
+export type ParalinguisticProvider = 'decision2' | 'audio_jev' | 'off'
+
 export type CloudSyncAudioPolicy = 'compressed' | 'wav' | 'off'
 
 export type CloudSyncPhase = 'disabled' | 'idle' | 'syncing' | 'error' | 'offline'
@@ -711,6 +713,7 @@ export interface AudioIntelSettings {
 	profile: AudioIntelProfile
 	diarizationModel: string
 	audioJevModel: string
+	paralinguisticProvider?: ParalinguisticProvider
 }
 
 export interface AudioIntelHealth {

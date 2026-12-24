@@ -18,6 +18,7 @@ import {
 	offlineAudioIntelHealth,
 	parseDiarizationEvent,
 	probeKiwyAudioIntel,
+	resolveParalinguisticBackend,
 	shouldAnalyzeTurnAudio,
 } from './audioIntel.ts'
 
@@ -442,5 +443,86 @@ describe('AudioIntel Kiwy Client & Health Probe', () => {
 		assert.deepEqual(parseDiarizationEvent(JSON.stringify({ type: 'reset_ok' })), {
 			type: 'reset_ok',
 		})
+	})
+
+	it('resolves paralinguistic backend across decision2 default, local_only fallback, audio_jev, mock, and off', () => {
+		const base: AudioIntelSettings = {
+			enabled: false,
+			profile: 'diarization',
+			diarizationModel: 'diarization/default',
+			audioJevModel: 'audio-decision/default',
+		}
+		assert.equal(
+			resolveParalinguisticBackend({
+				audioIntel: base,
+				destinationPolicy: 'cloud_allowed',
+				hasDecision2Key: true,
+			}),
+			'decision2',
+		)
+		assert.equal(
+			resolveParalinguisticBackend({
+				audioIntel: { ...base, paralinguisticProvider: 'decision2' },
+				destinationPolicy: 'cloud_allowed',
+				hasDecision2Key: true,
+				isMock: true,
+			}),
+			'off',
+		)
+		assert.equal(
+			resolveParalinguisticBackend({
+				audioIntel: { ...base, paralinguisticProvider: 'decision2' },
+				destinationPolicy: 'local_only',
+				hasDecision2Key: true,
+			}),
+			'off',
+		)
+		assert.equal(
+			resolveParalinguisticBackend({
+				audioIntel: {
+					...base,
+					enabled: true,
+					profile: 'full',
+					paralinguisticProvider: 'decision2',
+				},
+				destinationPolicy: 'local_only',
+				hasDecision2Key: true,
+			}),
+			'audio_jev',
+		)
+		assert.equal(
+			resolveParalinguisticBackend({
+				audioIntel: {
+					...base,
+					enabled: true,
+					profile: 'full',
+					paralinguisticProvider: 'audio_jev',
+				},
+				destinationPolicy: 'cloud_allowed',
+				hasDecision2Key: true,
+			}),
+			'audio_jev',
+		)
+		assert.equal(
+			resolveParalinguisticBackend({
+				audioIntel: {
+					...base,
+					enabled: true,
+					profile: 'diarization',
+					paralinguisticProvider: 'audio_jev',
+				},
+				destinationPolicy: 'cloud_allowed',
+				hasDecision2Key: true,
+			}),
+			'off',
+		)
+		assert.equal(
+			resolveParalinguisticBackend({
+				audioIntel: { ...base, enabled: true, profile: 'full', paralinguisticProvider: 'off' },
+				destinationPolicy: 'cloud_allowed',
+				hasDecision2Key: true,
+			}),
+			'off',
+		)
 	})
 })

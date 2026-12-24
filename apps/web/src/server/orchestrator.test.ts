@@ -5178,4 +5178,88 @@ describe('MeetingOrchestrator', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('runs Decision 2 paralinguistics live during recording without GPU yield and records Gemini token usage', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-d2-para-'))
+		const vault = new WorkspaceVault(dir)
+		let sttEmit: ((ev: SttTranscriptEvent) => void) | undefined
+		const events: LiveWsEvent[] = []
+		const capturedInputs: Array<{ text?: string; destinationPolicy?: string }> = []
+		const fakeStt: SttProvider = {
+			id: 'fake-stt',
+			capabilities: {
+				supportsStreaming: true,
+				supportsDiarization: false,
+				supportsHotwords: false,
+				supportedLanguages: ['zh'],
+			},
+			async createStreamSession(opts) {
+				if (opts.track === 'remote') sttEmit = opts.onEvent
+				return { pushPcm() {}, commit() {}, async close() {} }
+			},
+		}
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => fakeStt,
+			getLlmProvider: () => new MockLlmProvider(),
+			getParalinguisticMode: () => 'live_and_post',
+			analyzeTurnParalinguistics: async ({ text, destinationPolicy, onUsage }) => {
+				capturedInputs.push({ text, destinationPolicy })
+				onUsage?.({ provider: 'gemini', inputTokens: 690, inputBytes: 4200 })
+				return {
+					emotion: 'calm',
+					emotionLabel: 'Calm / Neutral',
+					emotionConfidence: 0.54,
+					conflictScore: 0.56,
+					hesitationScore: 0.22,
+					urgencyScore: 0.18,
+					latencyMs: 520,
+					model: 'gemini-decision-2',
+				}
+			},
+			onEvent: (ev) => events.push(ev),
+			periodicIntervalMs: 600_000,
+			idleAutoEndMs: 600_000,
+		})
+		try {
+			const mtg = vault.createMeeting({ title: 'Decision 2 Live Tone Test', mode: 'remote' })
+			await orch.startMeeting(mtg.id)
+			orch.ingestPcmFrame(mtg.id, 'remote', new Int16Array(16000 * 4).fill(900))
+			sttEmit?.({
+				type: 'final',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: '错了，一样的呀。那就是说，你也没有东西比啊，是吧？',
+				startMs: 0,
+				endMs: 3600,
+			})
+			await new Promise((r) => setTimeout(r, 80))
+
+			const liveDetail = vault.getMeeting(mtg.id)
+			assert.equal(capturedInputs.length, 1)
+			assert.match(capturedInputs[0]?.text ?? '', /错了，一样的呀/)
+			assert.equal(capturedInputs[0]?.destinationPolicy, 'cloud_allowed')
+			assert.equal(liveDetail?.turns[0]?.paralinguistics?.model, 'gemini-decision-2')
+			assert.equal(liveDetail?.turns[0]?.paralinguistics?.conflictScore, 0.56)
+			// Decision 2 calibrated conflict threshold (0.48) fires tension telemetry on 0.56
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'telemetry_event' &&
+						e.entry.kind === 'audio_jev' &&
+						e.entry.status === 'fallback' &&
+						e.entry.label === '语气冲突预警',
+				),
+			)
+			const usage = vault.getMeetingUsage(mtg.id)
+			const d2Row = usage?.byModel.find((m) => m.model === 'gemini-decision-2')
+			assert.ok(d2Row, 'usage stats should record gemini-decision-2')
+			assert.equal(d2Row.provider, 'gemini')
+			assert.equal(d2Row.inputTokens, 690)
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })

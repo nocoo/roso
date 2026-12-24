@@ -58,8 +58,10 @@ import { SubstrateValidationError } from './substrate/validators.ts'
 import {
 	analyzeTurnAudio,
 	connectDiarizationStream,
+	extractWavClipBuffer,
 	offlineAudioIntelHealth,
 	probeKiwyAudioIntel,
+	resolveParalinguisticBackend,
 } from './audioIntel.ts'
 import {
 	encodeBrowserAudioPacket,
@@ -941,20 +943,65 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					onClose,
 				})
 			},
-			analyzeTurnParalinguistics: async ({ wavPath, startMs, endMs, signal }) => {
+			getParalinguisticMode: ({ destinationPolicy }) => {
 				const snap = settings.peek()
-				const cfg = snap.audioIntel
-				if (!cfg.enabled || cfg.profile !== 'full') return null
+				const backend = resolveParalinguisticBackend({
+					audioIntel: snap.audioIntel,
+					destinationPolicy,
+					hasDecision2Key: Boolean(settings.resolveSttAuth().apiKey),
+					isMock: useMockEnv || options.sttProvider?.id === 'mock-stt',
+				})
+				if (backend === 'decision2') return 'live_and_post'
+				if (backend === 'audio_jev') return 'post_meeting_idle'
+				return 'off'
+			},
+			analyzeTurnParalinguistics: async ({
+				destinationPolicy,
+				wavPath,
+				startMs,
+				endMs,
+				text,
+				signal,
+				onUsage,
+			}) => {
+				const snap = settings.peek()
+				const policy = destinationPolicy ?? snap.stt.privacyRoute ?? 'cloud_allowed'
+				const auth = settings.resolveSttAuth()
+				const backend = resolveParalinguisticBackend({
+					audioIntel: snap.audioIntel,
+					destinationPolicy: policy,
+					hasDecision2Key: Boolean(auth.apiKey),
+					isMock: useMockEnv || options.sttProvider?.id === 'mock-stt',
+				})
+				if (backend === 'decision2') {
+					const clipBytes = extractWavClipBuffer(wavPath, startMs, endMs, 12)
+					const client = new GeminiDecision2Client({ apiKey: auth.apiKey })
+					const res = await client.analyzeTurnParalinguistics({
+						audioWav: clipBytes,
+						text,
+						durationSec: Math.min(12, Math.max(0.1, (endMs - startMs) / 1000)),
+						signal,
+					})
+					onUsage?.({
+						provider: 'gemini',
+						inputTokens: res.inputTokens,
+						inputBytes: res.inputBytes,
+					})
+					return res.paralinguistics
+				}
+				if (backend !== 'audio_jev') return null
 				const health = await checkAudioIntelHealth()
 				if (!health.reachable || !health.audioJev.ready) return null
-				return analyzeTurnAudio({
+				const para = await analyzeTurnAudio({
 					kiwyBaseUrl: snap.stt.kiwyBaseUrl,
-					model: cfg.audioJevModel,
+					model: snap.audioIntel.audioJevModel,
 					wavPath,
 					startMs,
 					endMs,
 					signal,
 				})
+				onUsage?.({ provider: 'kiwy' })
+				return para
 			},
 			getReasoningEffort: () => settings.peek().llm.reasoningEffort,
 			getTranslationReasoningEffort: () => settings.peek().translationLlm.reasoningEffort,

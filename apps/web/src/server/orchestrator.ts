@@ -1129,22 +1129,29 @@ export function selectDeltaTurnsForPrompt(
 	}
 }
 
+function isDecision2ParalinguisticsModel(model?: string): boolean {
+	return Boolean(model?.toLowerCase().includes('decision'))
+}
+
 function formatTurnSignalMeta(turn: TranscriptTurn): string {
 	const parts: string[] = []
 	if (turn.overlap) parts.push('overlap')
 	const p = turn.paralinguistics
 	if (p) {
+		const isD2 = isDecision2ParalinguisticsModel(p.model)
+		const conflictTh = isD2 ? 0.48 : 0.55
+		const urgencyTh = isD2 ? 0.48 : 0.6
 		const pct = Math.round(p.emotionConfidence * 100)
-		if (p.emotion !== 'calm' || p.conflictScore >= 0.55) {
+		if (p.emotion !== 'calm' || p.conflictScore >= conflictTh) {
 			parts.push(`tone=${p.emotion}(${pct}%)`)
 		}
-		if (p.conflictScore >= 0.55) {
+		if (p.conflictScore >= conflictTh) {
 			parts.push(`conflict=${p.conflictScore.toFixed(2)}`)
 		}
 		if ((p.hesitationScore ?? 0) >= 0.6) {
 			parts.push(`hesitant=${(p.hesitationScore ?? 0).toFixed(2)}`)
 		}
-		if ((p.urgencyScore ?? 0) >= 0.6) {
+		if ((p.urgencyScore ?? 0) >= urgencyTh) {
 			parts.push(`urgent=${(p.urgencyScore ?? 0).toFixed(2)}`)
 		}
 	}
@@ -1486,6 +1493,8 @@ interface ActiveSession {
 	}
 }
 
+export type ParalinguisticExecutionMode = 'live_and_post' | 'post_meeting_idle' | 'off'
+
 interface ParalinguisticJob {
 	turnId: string
 	wavPath: string
@@ -1494,13 +1503,16 @@ interface ParalinguisticJob {
 	endMs: number
 	track: AudioTrack
 	speaker: string
+	mode: Exclude<ParalinguisticExecutionMode, 'off'>
+	destinationPolicy: AudioDestinationPolicy
 	generation: number
 }
 
 interface ParalinguisticLane {
 	generation: number
 	active: number
-	activeController?: AbortController
+	activeMode?: Exclude<ParalinguisticExecutionMode, 'off'>
+	activeControllers: Set<AbortController>
 	pending: ParalinguisticJob[]
 }
 
@@ -1550,13 +1562,21 @@ export interface OrchestratorOptions {
 		onEvent: (event: DiarizationEvent) => void
 		onClose?: (info: { code: number; intentional: boolean }) => void
 	}) => Promise<DiarizationStreamClient | null>
+	getParalinguisticMode?: (input: {
+		meetingId: string
+		destinationPolicy: AudioDestinationPolicy
+	}) => ParalinguisticExecutionMode
 	analyzeTurnParalinguistics?: (input: {
+		meetingId?: string
+		destinationPolicy?: AudioDestinationPolicy
 		wavPath: string
 		startMs: number
 		endMs: number
 		track: AudioTrack
 		speaker: string
+		text?: string
 		signal?: AbortSignal
+		onUsage?: (info: { provider: string; inputTokens?: number; inputBytes?: number }) => void
 	}) => Promise<TurnParalinguistics | null>
 	transcribeRepairClip?: (input: {
 		wavBuffer: Buffer
@@ -1612,6 +1632,7 @@ export class MeetingOrchestrator {
 	private readonly getLlm: () => LlmProvider
 	private readonly getTranslationLlm: () => LlmProvider
 	private readonly getDiarizationClient?: OrchestratorOptions['getDiarizationClient']
+	private readonly getParalinguisticMode?: OrchestratorOptions['getParalinguisticMode']
 	private readonly analyzeTurnParalinguistics?: OrchestratorOptions['analyzeTurnParalinguistics']
 	private readonly transcribeRepairClip?: OrchestratorOptions['transcribeRepairClip']
 	private readonly getEffort: () => ReasoningEffort
@@ -2065,6 +2086,7 @@ export class MeetingOrchestrator {
 		this.getLlm = options.getLlmProvider
 		this.getTranslationLlm = options.getTranslationLlmProvider ?? options.getLlmProvider
 		this.getDiarizationClient = options.getDiarizationClient
+		this.getParalinguisticMode = options.getParalinguisticMode
 		this.analyzeTurnParalinguistics = options.analyzeTurnParalinguistics
 		this.transcribeRepairClip = options.transcribeRepairClip
 		this.getEffort = options.getReasoningEffort ?? (() => 'medium')
@@ -4148,6 +4170,9 @@ export class MeetingOrchestrator {
 				if (postCtx && shouldTranslateText(turn.text, turn.track, postCtx.translation)) {
 					this.enqueueTranslation(session.meetingId, turn, postCtx.translation)
 				}
+				if (!turn.paralinguistics) {
+					this.maybeEnqueueLiveParalinguistics(session.meetingId, turn, session.destinationPolicy)
+				}
 
 				session.dirtyTurnsSinceTick += 1
 				if (this.aiEndSilenceMs > 0) {
@@ -4308,6 +4333,9 @@ export class MeetingOrchestrator {
 			if (liveCtx && shouldTranslateText(turn.text, turn.track, liveCtx.translation)) {
 				this.enqueueTranslation(session.meetingId, turn, liveCtx.translation)
 			}
+			if (!isPendingDraft && !turn.paralinguistics) {
+				this.maybeEnqueueLiveParalinguistics(session.meetingId, turn, session.destinationPolicy)
+			}
 
 			// Wait for calibrated turns on periodic ticks once cold-start title/tags have run (cuts Workspace LLM calls ~45%)
 			if (!isPendingDraft || !session.hasRunFirstTick) {
@@ -4407,26 +4435,93 @@ export class MeetingOrchestrator {
 				if (shouldTranslateText(turn.text, turn.track, detail.translation)) {
 					this.enqueueTranslation(session.meetingId, turn, detail.translation)
 				}
+				if (!turn.paralinguistics) {
+					this.maybeEnqueueLiveParalinguistics(
+						session.meetingId,
+						turn,
+						session.destinationPolicy,
+						detail.dirName,
+					)
+				}
 			}
+		}
+	}
+
+	private resolveParalinguisticMode(
+		meetingId: string,
+		destinationPolicy?: AudioDestinationPolicy,
+	): { mode: ParalinguisticExecutionMode; destinationPolicy: AudioDestinationPolicy } {
+		const policy = destinationPolicy ?? this.resolveEffectiveDestinationPolicy(meetingId)
+		if (!this.analyzeTurnParalinguistics) {
+			return { mode: 'off', destinationPolicy: policy }
+		}
+		if (!this.getParalinguisticMode) {
+			return { mode: 'post_meeting_idle', destinationPolicy: policy }
+		}
+		return {
+			mode: this.getParalinguisticMode({ meetingId, destinationPolicy: policy }),
+			destinationPolicy: policy,
+		}
+	}
+
+	private maybeEnqueueLiveParalinguistics(
+		meetingId: string,
+		turn: TranscriptTurn,
+		destinationPolicy: AudioDestinationPolicy,
+		dirName?: string,
+	): void {
+		if (this.discarded.has(meetingId)) return
+		const resolved = this.resolveParalinguisticMode(meetingId, destinationPolicy)
+		if (resolved.mode !== 'live_and_post') return
+		if (
+			!shouldAnalyzeTurnAudio({
+				startMs: turn.startMs,
+				endMs: turn.endMs,
+				text: turn.text,
+				overlap: turn.overlap,
+			})
+		) {
+			return
+		}
+		const targetDirName = dirName ?? this.vault.getMeeting(meetingId)?.dirName
+		if (!targetDirName) return
+		const wavPath = this.vault.audioPath(targetDirName, turn.track)
+		if (existsSync(wavPath)) {
+			this.enqueueParalinguistics(
+				meetingId,
+				turn,
+				wavPath,
+				'live_and_post',
+				resolved.destinationPolicy,
+			)
 		}
 	}
 
 	private yieldAllParalinguisticLanes(): void {
 		for (const [mid, lane] of this.paralinguisticLanes.entries()) {
-			if (lane.active > 0 || lane.pending.length > 0) {
+			// Only yield heavy local 20GB Audio-Jev GPU lanes; cloud Decision 2 runs independently
+			const hasLocalIdleWork =
+				lane.activeMode === 'post_meeting_idle' ||
+				lane.pending.some((job) => job.mode === 'post_meeting_idle')
+			if (!hasLocalIdleWork) continue
+			if (lane.activeMode === 'post_meeting_idle' || lane.pending.length > 0) {
 				this.deferredParalinguisticMeetingIds.add(mid)
 			}
-			lane.generation += 1
-			lane.pending.length = 0
-			lane.activeController?.abort()
-			lane.activeController = undefined
+			lane.pending = lane.pending.filter((job) => job.mode !== 'post_meeting_idle')
+			if (lane.activeMode === 'post_meeting_idle') {
+				lane.generation += 1
+				for (const ac of lane.activeControllers) ac.abort()
+				lane.activeControllers.clear()
+			}
 		}
 	}
 
 	private schedulePostMeetingParalinguistics(meetingId: string): void {
 		if (!this.analyzeTurnParalinguistics || this.discarded.has(meetingId)) return
+		const resolved = this.resolveParalinguisticMode(meetingId)
+		if (resolved.mode === 'off') return
 		// Never run heavy 20GB Audio-Jev while another live recording is active; defer until idle
-		if (this.sessions.size > 0) {
+		if (resolved.mode === 'post_meeting_idle' && this.sessions.size > 0) {
 			this.deferredParalinguisticMeetingIds.add(meetingId)
 			return
 		}
@@ -4448,7 +4543,13 @@ export class MeetingOrchestrator {
 		for (const turn of eligible) {
 			const wavPath = this.vault.audioPath(detail.dirName, turn.track)
 			if (existsSync(wavPath)) {
-				this.enqueueParalinguistics(meetingId, turn, wavPath)
+				this.enqueueParalinguistics(
+					meetingId,
+					turn,
+					wavPath,
+					resolved.mode,
+					resolved.destinationPolicy,
+				)
 			}
 		}
 	}
@@ -5592,13 +5693,19 @@ export class MeetingOrchestrator {
 	private getOrCreateParalinguisticLane(meetingId: string): ParalinguisticLane {
 		let lane = this.paralinguisticLanes.get(meetingId)
 		if (!lane) {
-			lane = { generation: 0, active: 0, pending: [] }
+			lane = { generation: 0, active: 0, activeControllers: new Set(), pending: [] }
 			this.paralinguisticLanes.set(meetingId, lane)
 		}
 		return lane
 	}
 
-	private enqueueParalinguistics(meetingId: string, turn: TranscriptTurn, wavPath: string): void {
+	private enqueueParalinguistics(
+		meetingId: string,
+		turn: TranscriptTurn,
+		wavPath: string,
+		mode: Exclude<ParalinguisticExecutionMode, 'off'>,
+		destinationPolicy: AudioDestinationPolicy,
+	): void {
 		const lane = this.getOrCreateParalinguisticLane(meetingId)
 		const job: ParalinguisticJob = {
 			turnId: turn.id,
@@ -5608,25 +5715,39 @@ export class MeetingOrchestrator {
 			endMs: turn.endMs,
 			track: turn.track,
 			speaker: turn.speaker,
+			mode,
+			destinationPolicy,
 			generation: lane.generation,
 		}
-		// Keep queue bounded so bursts never fall far behind live audio
-		if (lane.pending.length >= 16) {
-			lane.pending.shift()
+		const existingIdx = lane.pending.findIndex((p) => p.turnId === turn.id)
+		if (existingIdx >= 0) {
+			lane.pending[existingIdx] = job
+		} else {
+			// Keep queue bounded so bursts never fall far behind live audio while preserving 40-turn post-meeting sweeps
+			if (lane.pending.length >= 48) {
+				lane.pending.shift()
+			}
+			lane.pending.push(job)
 		}
-		lane.pending.push(job)
 		this.pumpParalinguisticLane(meetingId, lane)
 	}
 
 	private pumpParalinguisticLane(meetingId: string, lane: ParalinguisticLane): void {
-		if (lane.active >= 1) return
-		const job = lane.pending.shift()
-		if (!job) return
-		lane.active += 1
-		void this.runParalinguisticJob(meetingId, lane, job).finally(() => {
-			lane.active -= 1
-			this.pumpParalinguisticLane(meetingId, lane)
-		})
+		while (lane.pending.length > 0) {
+			const next = lane.pending[0]!
+			const maxConcurrency = next.mode === 'live_and_post' ? 2 : 1
+			if (lane.active >= maxConcurrency) return
+			const job = lane.pending.shift()!
+			lane.active += 1
+			lane.activeMode = job.mode
+			void this.runParalinguisticJob(meetingId, lane, job).finally(() => {
+				lane.active -= 1
+				if (lane.active <= 0) {
+					lane.activeMode = undefined
+				}
+				this.pumpParalinguisticLane(meetingId, lane)
+			})
+		}
 	}
 
 	private async runParalinguisticJob(
@@ -5636,37 +5757,47 @@ export class MeetingOrchestrator {
 	): Promise<void> {
 		const analyzer = this.analyzeTurnParalinguistics
 		if (!analyzer || !existsSync(job.wavPath)) return
+		const isCloudD2 = job.mode === 'live_and_post'
+		const defaultModel = isCloudD2 ? 'gemini-decision-2' : 'qwen-audio-3.1-jev'
+		const engineTitle = isCloudD2 ? 'Decision 2' : 'Audio-Jev'
 		const telemetryId = this.emitTelemetry({
 			kind: 'audio_jev',
 			status: 'running',
-			label: 'Audio-Jev 语调分析…',
+			label: `${engineTitle} 语调分析…`,
 			detail: job.speaker,
-			model: 'qwen-audio-3.1-jev',
+			model: defaultModel,
 			meetingId,
 		})
 		const t0 = performance.now()
 		const clipMs = Math.min(12_000, Math.max(0, job.endMs - job.startMs))
 		const clipBytes = 44 + Math.round((clipMs / 1000) * 16000) * 2
 		const ac = new AbortController()
-		lane.activeController = ac
+		lane.activeControllers.add(ac)
+		let usageMeta: { provider: string; inputTokens?: number; inputBytes?: number } | null = null
 		try {
 			const para = await analyzer({
+				meetingId,
+				destinationPolicy: job.destinationPolicy,
 				wavPath: job.wavPath,
 				startMs: job.startMs,
 				endMs: job.endMs,
 				track: job.track,
 				speaker: job.speaker,
+				text: job.text,
 				signal: ac.signal,
+				onUsage: (info) => {
+					usageMeta = info
+				},
 			})
 			if (ac.signal.aborted || lane.generation !== job.generation) {
 				this.emitTelemetry({
 					id: telemetryId,
 					kind: 'audio_jev',
 					status: 'ok',
-					label: 'Audio-Jev 已让出 GPU',
+					label: isCloudD2 ? 'Decision 2 已取消' : 'Audio-Jev 已让出 GPU',
 					detail: job.speaker,
 					latencyMs: Math.round(performance.now() - t0),
-					model: 'qwen-audio-3.1-jev',
+					model: defaultModel,
 					meetingId,
 				})
 				return
@@ -5676,26 +5807,29 @@ export class MeetingOrchestrator {
 					id: telemetryId,
 					kind: 'audio_jev',
 					status: 'ok',
-					label: 'Audio-Jev 已跳过',
+					label: `${engineTitle} 已跳过`,
 					detail: job.speaker,
 					latencyMs: Math.round(performance.now() - t0),
-					model: 'qwen-audio-3.1-jev',
+					model: defaultModel,
 					meetingId,
 				})
 				return
 			}
 			const latencyMs = para.latencyMs ?? Math.round(performance.now() - t0)
-			const modelUsed = para.model || 'qwen-audio-3.1-jev'
+			const modelUsed = para.model || defaultModel
+			const isD2Model = isDecision2ParalinguisticsModel(modelUsed)
+			const conflictTh = isD2Model ? 0.48 : 0.65
+			const urgencyTh = isD2Model ? 0.48 : 0.6
 			const emoZh = EMOTION_ZH_LABELS[para.emotion] ?? para.emotionLabel
 			const confPct = Math.round(para.emotionConfidence * 100)
 			const conflictPct = Math.round(para.conflictScore * 100)
-			const isConflict = para.conflictScore >= 0.65
+			const isConflict = para.conflictScore >= conflictTh
 			const cueParts: string[] = []
 			if (isConflict) cueParts.push(`冲突 ${conflictPct}%`)
 			if ((para.hesitationScore ?? 0) >= 0.6) {
 				cueParts.push(`犹豫 ${Math.round((para.hesitationScore ?? 0) * 100)}%`)
 			}
-			if ((para.urgencyScore ?? 0) >= 0.6) {
+			if ((para.urgencyScore ?? 0) >= urgencyTh) {
 				cueParts.push(`紧迫 ${Math.round((para.urgencyScore ?? 0) * 100)}%`)
 			}
 			const cueSuffix = cueParts.length > 0 ? ` · ${cueParts.join(' · ')}` : ''
@@ -5709,19 +5843,28 @@ export class MeetingOrchestrator {
 				model: modelUsed,
 				meetingId,
 			})
+			const resolvedMeta = usageMeta as {
+				provider: string
+				inputTokens?: number
+				inputBytes?: number
+			} | null
 			this.recordUsage({
 				meetingId,
 				category: 'audio_jev',
 				operation: `analyze_${job.track}`,
-				provider: 'kiwy',
+				provider: resolvedMeta?.provider ?? (isD2Model ? 'gemini' : 'kiwy'),
 				model: modelUsed,
 				status: 'ok',
 				requestCount: 1,
+				...(typeof resolvedMeta?.inputTokens === 'number' && resolvedMeta.inputTokens > 0
+					? { inputTokens: resolvedMeta.inputTokens }
+					: {}),
 				audioMs: clipMs,
-				inputBytes: clipBytes,
+				inputBytes: resolvedMeta?.inputBytes ?? clipBytes,
 				latencyMs,
 			})
 			if (this.discarded.has(meetingId) || lane.generation !== job.generation) return
+			const recordingNow = this.isRecordingActive(meetingId)
 			const updated = this.vault.updateTurnEnrichment(
 				meetingId,
 				job.turnId,
@@ -5731,11 +5874,18 @@ export class MeetingOrchestrator {
 					expectedText: job.text,
 					expectedStartMs: job.startMs,
 					expectedEndMs: job.endMs,
-					deferDerived: this.isRecordingActive(meetingId),
+					deferDerived: recordingNow,
 				},
 			)
 			if (updated) {
-				this.emit({ type: 'transcript_committed', meetingId, turn: updated })
+				this.emit({
+					type: 'transcript_committed',
+					meetingId,
+					turn:
+						recordingNow && updated.refined
+							? { ...updated, calibrationStatus: 'calibrated' }
+							: updated,
+				})
 			}
 		} catch (err) {
 			const latencyMs = Math.round(performance.now() - t0)
@@ -5744,10 +5894,10 @@ export class MeetingOrchestrator {
 					id: telemetryId,
 					kind: 'audio_jev',
 					status: 'ok',
-					label: 'Audio-Jev 已让出 GPU',
+					label: isCloudD2 ? 'Decision 2 已取消' : 'Audio-Jev 已让出 GPU',
 					detail: job.speaker,
 					latencyMs,
-					model: 'qwen-audio-3.1-jev',
+					model: defaultModel,
 					meetingId,
 				})
 				return
@@ -5756,18 +5906,18 @@ export class MeetingOrchestrator {
 				id: telemetryId,
 				kind: 'audio_jev',
 				status: 'error',
-				label: 'Audio-Jev 分析失败',
+				label: `${engineTitle} 分析失败`,
 				detail: err instanceof Error ? err.message.slice(0, 120) : undefined,
 				latencyMs,
-				model: 'qwen-audio-3.1-jev',
+				model: defaultModel,
 				meetingId,
 			})
 			this.recordUsage({
 				meetingId,
 				category: 'audio_jev',
 				operation: `analyze_${job.track}`,
-				provider: 'kiwy',
-				model: 'qwen-audio-3.1-jev',
+				provider: isCloudD2 ? 'gemini' : 'kiwy',
+				model: defaultModel,
 				status: 'error',
 				requestCount: 1,
 				audioMs: clipMs,
@@ -5775,9 +5925,7 @@ export class MeetingOrchestrator {
 				latencyMs,
 			})
 		} finally {
-			if (lane.activeController === ac) {
-				lane.activeController = undefined
-			}
+			lane.activeControllers.delete(ac)
 		}
 	}
 
@@ -6431,6 +6579,8 @@ export class MeetingOrchestrator {
 		if (pLane) {
 			pLane.generation += 1
 			pLane.pending.length = 0
+			for (const ac of pLane.activeControllers) ac.abort()
+			pLane.activeControllers.clear()
 		}
 	}
 

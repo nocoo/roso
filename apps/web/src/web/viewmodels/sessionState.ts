@@ -1306,7 +1306,56 @@ export function deriveLiveStageModels(input: {
 	}
 
 	let audioJevChip: LiveStageModelChip | undefined
-	if (audioIntelOn && input.settings?.audioIntel.profile === 'full') {
+	const paraProvider = input.settings?.audioIntel.paralinguisticProvider
+	const isLocalOnlyRoute = input.settings?.stt.privacyRoute === 'local_only'
+	const useDecision2Tone = Boolean(
+		paraProvider === 'decision2' &&
+		!isLocalOnlyRoute &&
+		!isMockStt &&
+		input.settings?.stt.hasApiKey,
+	)
+	const useAudioJevTone = Boolean(
+		!useDecision2Tone &&
+		paraProvider !== 'off' &&
+		audioIntelOn &&
+		input.settings?.audioIntel.profile === 'full' &&
+		(paraProvider !== 'decision2' || isLocalOnlyRoute),
+	)
+	if (useDecision2Tone) {
+		const rawModel = latestAudioJev?.model || 'gemini-decision-2'
+		const toneModel = rawModel.split('/').pop() || rawModel
+		let toneState: LiveStageModelState = 'ok'
+		let toneStatus = t('准实时待命', 'Live Ready')
+		let toneDetail =
+			latestAudioJev?.detail ||
+			latestAudioJev?.label ||
+			t('定稿后异步分析情绪、冲突、犹豫与紧迫度', 'Async emotion, conflict, hesitation & urgency')
+		if (input.paused) {
+			toneState = 'idle'
+			toneStatus = t('已暂停', 'Paused')
+		} else if (latestAudioJev?.status === 'error') {
+			toneState = 'error'
+			toneStatus = t('异常', 'Error')
+			toneDetail = latestAudioJev?.detail || t('Decision 2 语调分析失败', 'Decision 2 tone error')
+		} else if (latestAudioJev?.status === 'running') {
+			toneState = 'busy'
+			toneStatus = t('分析中', 'Analyzing')
+		} else if (latestAudioJev?.status === 'fallback') {
+			toneState = 'wait'
+			toneStatus = t('冲突预警', 'Tension')
+		}
+		audioJevChip = {
+			key: 'audio_jev',
+			telemetryKind: 'audio_jev',
+			label: t('语调', 'Tone'),
+			title: t('Decision 2 语调分析 Agent', 'Decision 2 Tone Agent'),
+			model: toneModel,
+			state: toneState,
+			statusText: toneStatus,
+			detail: toneDetail,
+			meta: t('云端多模态 · 实时', 'Cloud Multimodal · Live'),
+		}
+	} else if (useAudioJevTone && input.settings) {
 		const rawJevAudioModel =
 			latestAudioJev?.model ||
 			input.audioIntelHealth?.audioJev.model ||
@@ -1861,6 +1910,17 @@ const EMOTION_BADGE_META: Record<
 	angry: { label: '急躁', labelEn: 'Heated', tone: 'danger' },
 }
 
+export function paralinguisticThresholds(model?: string): {
+	conflict: number
+	urgency: number
+	hesitation: number
+} {
+	if (model?.toLowerCase().includes('decision')) {
+		return { conflict: 0.48, urgency: 0.48, hesitation: 0.65 }
+	}
+	return { conflict: 0.65, urgency: 0.65, hesitation: 0.65 }
+}
+
 export function formatParalinguisticBadge(
 	paralinguistics: TurnParalinguistics,
 	locale: UiLocale = 'zh',
@@ -1868,9 +1928,10 @@ export function formatParalinguisticBadge(
 	const en = locale === 'en'
 	const base = EMOTION_BADGE_META[paralinguistics.emotion] ?? EMOTION_BADGE_META.calm
 	const baseLabel = en ? base.labelEn : base.label
-	const isConflict = paralinguistics.conflictScore >= 0.65
-	const isUrgent = (paralinguistics.urgencyScore ?? 0) >= 0.65
-	const isHesitant = (paralinguistics.hesitationScore ?? 0) >= 0.65
+	const th = paralinguisticThresholds(paralinguistics.model)
+	const isConflict = paralinguistics.conflictScore >= th.conflict
+	const isUrgent = (paralinguistics.urgencyScore ?? 0) >= th.urgency
+	const isHesitant = (paralinguistics.hesitationScore ?? 0) >= th.hesitation
 	const tone: ParalinguisticBadgeTone = isConflict ? 'danger' : isUrgent ? 'warning' : base.tone
 	const cues: string[] = []
 	if (isConflict) cues.push(en ? 'Conflict' : '冲突')
@@ -1939,7 +2000,10 @@ export function summarizeMeetingReview(
 		if (turn.overlap) overlapCount += 1
 
 		const p = turn.paralinguistics
-		if (p && (p.emotion !== 'calm' || p.conflictScore >= 0.65)) {
+		if (
+			p &&
+			(p.emotion !== 'calm' || p.conflictScore >= paralinguisticThresholds(p.model).conflict)
+		) {
 			const badge = formatParalinguisticBadge(p, locale)
 			emotionHighlights.push({
 				turnId: turn.id,

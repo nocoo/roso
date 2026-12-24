@@ -144,4 +144,79 @@ describe('decision2Client', () => {
 			/HTTP 429/,
 		)
 	})
+
+	it('analyzes 4 paralinguistic dimensions with audio + transcript text via Decisions API', async () => {
+		let capturedBody: Record<string, unknown> = {}
+		const mockFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+			capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+			return new Response(
+				JSON.stringify({
+					answers: {
+						emotion: {
+							type: 'choice',
+							choice: 'anxious',
+							probabilities: { calm: 0.14, happy: 0.04, anxious: 0.72, angry: 0.1 },
+						},
+						conflict: { type: 'noul', noul: 0.56 },
+						hesitation: { type: 'noul', noul: 0.81 },
+						urgency: { type: 'noul', noul: 0.49 },
+					},
+					usage: { total_input_tokens: 710 },
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } },
+			)
+		}) as unknown as typeof fetch
+
+		const client = new GeminiDecision2Client({
+			apiKey: 'test-gemini-key',
+			fetchImpl: mockFetch,
+			encodeAudio: async (buf) => ({ buffer: buf, mimeType: 'audio/mp4' }),
+		})
+		const res = await client.analyzeTurnParalinguistics({
+			audioWav: Buffer.alloc(2048, 2),
+			text: '我最近遇到一个瓶颈，可能来不及按期上线',
+			durationSec: 6.4,
+		})
+
+		const parts = capturedBody.input as Array<Record<string, unknown>>
+		assert.equal(parts.length, 2)
+		assert.equal(parts[0]?.type, 'audio')
+		assert.equal(parts[1]?.type, 'text')
+		assert.match(String(parts[1]?.text ?? ''), /6\.4s/)
+		const qMap = capturedBody.questions as Record<string, Record<string, unknown>>
+		assert.ok(qMap.emotion?.criteria && !qMap.emotion?.options)
+		assert.equal(qMap.conflict?.type, 'noul')
+		assert.equal(qMap.hesitation?.type, 'noul')
+		assert.equal(qMap.urgency?.type, 'noul')
+
+		assert.equal(res.paralinguistics.emotion, 'anxious')
+		assert.equal(res.paralinguistics.emotionLabel, 'Anxious / Tense')
+		assert.equal(res.paralinguistics.emotionConfidence, 0.72)
+		assert.equal(res.paralinguistics.conflictScore, 0.56)
+		assert.equal(res.paralinguistics.hesitationScore, 0.81)
+		assert.equal(res.paralinguistics.urgencyScore, 0.49)
+		assert.equal(res.paralinguistics.model, 'gemini-decision-2')
+		assert.equal(res.inputTokens, 710)
+		assert.equal(res.inputBytes, 2048)
+
+		// Unknown emotion choice safely falls back to calm; missing key throws
+		const fallbackClient = new GeminiDecision2Client({
+			apiKey: 'k',
+			encodeAudio: async (buf) => ({ buffer: buf, mimeType: 'audio/wav' }),
+			fetchImpl: (async () =>
+				new Response(JSON.stringify({ answers: { emotion: { choice: 'unknown' } } }), {
+					status: 200,
+				})) as unknown as typeof fetch,
+		})
+		const fb = await fallbackClient.analyzeTurnParalinguistics({ audioWav: Buffer.alloc(100) })
+		assert.equal(fb.paralinguistics.emotion, 'calm')
+		assert.equal(fb.paralinguistics.emotionLabel, 'Calm / Neutral')
+		assert.equal(fb.paralinguistics.conflictScore, 0)
+
+		const noKeyClient = new GeminiDecision2Client({ apiKey: '' })
+		await assert.rejects(
+			() => noKeyClient.analyzeTurnParalinguistics({ audioWav: Buffer.alloc(64) }),
+			/API key is required/,
+		)
+	})
 })

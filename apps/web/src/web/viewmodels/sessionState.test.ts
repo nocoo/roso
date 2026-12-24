@@ -24,6 +24,7 @@ import {
 	groupUpcomingMeetings,
 	hydrateMeetingDetail,
 	mergeTelemetryEntries,
+	paralinguisticThresholds,
 	parseTimelineNodeStartMs,
 	partitionUpcomingMeetings,
 	reduceLiveWsEvent,
@@ -1036,6 +1037,54 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(audioJevErrorAndWsError.audioJev?.meta, '已加载')
 		assert.equal(audioJevErrorAndWsError.workspace.state, 'error')
 
+		// Decision 2 paralinguistics chip shows even when local Kiwy audioIntel is disabled
+		const d2LiveTone = deriveLiveStageModels({
+			settings: {
+				...enabledSettings,
+				audioIntel: {
+					...enabledSettings.audioIntel,
+					enabled: false,
+					profile: 'diarization',
+					paralinguisticProvider: 'decision2',
+				},
+			},
+			telemetry: [
+				{
+					id: 'd2-tone-warn',
+					at: '2026-12-09T01:14:10.000Z',
+					kind: 'audio_jev',
+					status: 'fallback',
+					label: '语气冲突预警',
+					detail: '远端-1 · 平静 51% · 冲突 57%',
+					model: 'gemini-decision-2',
+				},
+			],
+			paused: false,
+			interimActive: false,
+			audioActive: true,
+			translateEnabled: false,
+		})
+		assert.equal(d2LiveTone.diarization, undefined)
+		assert.equal(d2LiveTone.audioJev?.model, 'gemini-decision-2')
+		assert.equal(d2LiveTone.audioJev?.state, 'wait')
+		assert.equal(d2LiveTone.audioJev?.statusText, '冲突预警')
+		assert.equal(d2LiveTone.audioJev?.meta, '云端多模态 · 实时')
+
+		// Decision 2 turned off hides tone chip even if Kiwy profile is full
+		const d2Off = deriveLiveStageModels({
+			settings: {
+				...enabledSettings,
+				audioIntel: { ...enabledSettings.audioIntel, paralinguisticProvider: 'off' },
+			},
+			audioIntelHealth: reachableHealth,
+			telemetry: [],
+			paused: false,
+			interimActive: false,
+			audioActive: false,
+			translateEnabled: false,
+		})
+		assert.equal(d2Off.audioJev, undefined)
+
 		const allPaused = deriveLiveStageModels({
 			settings: enabledSettings,
 			audioIntelHealth: reachableHealth,
@@ -1811,6 +1860,45 @@ describe('sessionState ViewModel reducer', () => {
 				'en',
 			),
 			{ baseLabel: 'Calm', label: 'Calm', tone: 'neutral' },
+		)
+		// Decision 2 calibrated thresholds (0.48 conflict / 0.48 urgency) vs Audio-Jev (0.65)
+		assert.deepEqual(paralinguisticThresholds('gemini-decision-2'), {
+			conflict: 0.48,
+			urgency: 0.48,
+			hesitation: 0.65,
+		})
+		assert.deepEqual(paralinguisticThresholds('qwen-audio-3.1-jev-4bit'), {
+			conflict: 0.65,
+			urgency: 0.65,
+			hesitation: 0.65,
+		})
+		assert.deepEqual(
+			formatParalinguisticBadge(
+				{
+					emotion: 'calm',
+					emotionLabel: 'Calm / Neutral',
+					emotionConfidence: 0.51,
+					conflictScore: 0.56,
+					urgencyScore: 0.5,
+					model: 'gemini-decision-2',
+				},
+				'zh',
+			),
+			{ baseLabel: '平静', label: '平静 · 冲突 · 紧迫', tone: 'danger' },
+		)
+		assert.deepEqual(
+			formatParalinguisticBadge(
+				{
+					emotion: 'calm',
+					emotionLabel: 'Calm / Neutral',
+					emotionConfidence: 0.51,
+					conflictScore: 0.56,
+					urgencyScore: 0.5,
+					model: 'qwen-audio-3.1-jev-4bit',
+				},
+				'zh',
+			),
+			{ baseLabel: '平静', label: '平静', tone: 'neutral' },
 		)
 		assert.equal(analytics.decisionCount, 1)
 		assert.equal(analytics.riskCount, 1)
