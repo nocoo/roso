@@ -838,6 +838,32 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			await engine.syncNow()
 			assert.equal(vault.getSyncBlob(mtgOff.id, 'audio', 'mic'), null)
 
+			// local_only meeting MUST NEVER upload audio blobs even when audioPolicy = 'compressed' or 'wav'!
+			settings.update({ cloudSync: { audioPolicy: 'compressed' } })
+			const mtgLocalOnly = vault.createMeeting({ title: 'Local Only Never Upload Audio' })
+			vault.recordCaptureJournalOutcome(mtgLocalOnly.id, {
+				track: 'mic',
+				region: 0,
+				loSample: 0,
+				hiSample: 16_000,
+				windowHash: 'local-only-hash',
+				outcome: 'silence',
+				settledToSample: 16_000,
+				destinationPolicy: 'local_only',
+			})
+			writeFileSync(
+				vault.compressedAudioPath(mtgLocalOnly.dirName, 'mic'),
+				Buffer.from('SECRET_M4A'),
+			)
+			writeFileSync(vault.audioPath(mtgLocalOnly.dirName, 'mic'), Buffer.from('SECRET_WAV'))
+			vault.updateMeetingStatus(mtgLocalOnly.id, { status: 'completed', durationSec: 5 })
+			await engine.syncNow()
+			assert.equal(vault.getSyncBlob(mtgLocalOnly.id, 'audio', 'mic'), null)
+			settings.update({ cloudSync: { audioPolicy: 'wav' } })
+			vault.updateMeetingMeta(mtgLocalOnly.id, { description: 'trigger resync' })
+			await engine.syncNow()
+			assert.equal(vault.getSyncBlob(mtgLocalOnly.id, 'audio', 'mic'), null)
+
 			// Self-revoke automatically logs out locally
 			await engine.revokeDevice('mac-mp')
 			assert.equal(engine.getStatus().connected, false)

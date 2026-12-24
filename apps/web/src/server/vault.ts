@@ -105,6 +105,7 @@ import {
 	serializeTranscriptToMarkdown,
 	serializeWorkspaceToMarkdown,
 } from '../shared/workspaceMarkdown.ts'
+import { materializePlannedBlock, type PlannedBlockCommit } from './compute/batchWindowPlanner.ts'
 import {
 	computeMeetingResourceHashes,
 	MAX_MEETING_DOC_BYTES,
@@ -6942,8 +6943,9 @@ export class WorkspaceVault {
 	}
 
 	/**
-	 * Atomically admit a batch of immutable Take 0 blocks (e.g. post-meeting empty-remote recovery)
-	 * in ONE SQLite transaction so partial failure rolls back cleanly without blocking retries.
+	 * Atomically admit a batch of immutable Take 0 blocks (live Buffer-to-Batch commits or
+	 * post-meeting recovery) in ONE SQLite BEGIN IMMEDIATE transaction with optional
+	 * per-block suppressedEcho tombstones and atomic meeting_capture_journal idempotency.
 	 */
 	admitLiveBlocksBatch(
 		meetingId: string,
@@ -6952,14 +6954,31 @@ export class WorkspaceVault {
 			autoPlan: CutPlan
 			diarSnapshot?: DiarSnapshot | null
 			projectedTurns: readonly TranscriptTurn[]
+			suppressedEcho?: boolean
 		}>,
-	): { revision: number; insertedCount: number } {
+		options?: {
+			deferDerived?: boolean
+			journal?: {
+				track: AudioTrack
+				region: number
+				loSample: number
+				hiSample: number
+				windowHash: string
+				settledToSample: number
+				destinationPolicy: 'cloud_allowed' | 'local_only'
+			}
+		},
+	): { revision: number; insertedCount: number; deduplicated?: boolean; turnIds?: string[] } {
 		if (entries.length === 0) return { revision: 0, insertedCount: 0 }
 		const ctx = this.getLiveTurnContext(meetingId)
 		if (!ctx) return { revision: 0, insertedCount: 0 }
 
+		const deferDerived = options?.deferDerived === true
+		const journal = options?.journal
 		let nextRevision = 0
 		let insertedCount = 0
+		let deduplicated = false
+		let existingTurnIds: string[] | undefined
 		let nextTurnCount = ctx.turnCount
 		let nextHasEn = ctx.hasEn
 		let nextHasZh = ctx.hasZh
@@ -6967,6 +6986,36 @@ export class WorkspaceVault {
 		const committedEntries: Array<{ seq: number; turn: TranscriptTurn }> = []
 
 		this.transaction(() => {
+			if (journal) {
+				const prev = this.stmt(
+					`SELECT window_hash, outcome, turn_ids_json
+					 FROM meeting_capture_journal
+					 WHERE meeting_id = ? AND track = ? AND region = ? AND lo_sample = ? AND hi_sample = ?`,
+				).get(meetingId, journal.track, journal.region, journal.loSample, journal.hiSample) as
+					{ window_hash: string; outcome: string; turn_ids_json: string } | undefined
+				if (prev) {
+					if (prev.outcome === 'committed' && prev.window_hash === journal.windowHash) {
+						deduplicated = true
+						try {
+							existingTurnIds = JSON.parse(prev.turn_ids_json) as string[]
+						} catch {
+							existingTurnIds = []
+						}
+						const revRow = this.stmt('SELECT transcript_revision FROM meetings WHERE id = ?').get(
+							meetingId,
+						) as { transcript_revision: number } | undefined
+						nextRevision = Number(revRow?.transcript_revision ?? 0)
+						return
+					}
+					if (prev.outcome !== 'unresolved') {
+						throw new OpenPlatformConflictError(
+							'CAPTURE_WINDOW_CONFLICT',
+							`Capture journal window [${journal.loSample}, ${journal.hiSample}) already settled as ${prev.outcome} with different hash`,
+						)
+					}
+				}
+			}
+
 			const maxRow = this.stmt(
 				'SELECT COALESCE(MAX(seq), 0) AS m FROM transcript_turns WHERE meeting_id = ?',
 			).get(meetingId) as { m: number }
@@ -6989,7 +7038,13 @@ export class WorkspaceVault {
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 
+			let seqStart: number | null = null
+			let seqEnd: number | null = null
+			const insertedTurnIds: string[] = []
+
 			for (const entry of entries) {
+				if (seqStart === null || entry.block.seq < seqStart) seqStart = entry.block.seq
+				if (seqEnd === null || entry.block.seq > seqEnd) seqEnd = entry.block.seq
 				insertBlock.run(
 					meetingId,
 					entry.block.seq,
@@ -7020,31 +7075,85 @@ export class WorkspaceVault {
 						JSON.stringify(entry.diarSnapshot),
 					)
 				}
-				for (const turn of entry.projectedTurns) {
-					rowSeq += 1
-					insertTurn.run(
+				if (entry.suppressedEcho) {
+					const masked: AlternateTakeClip = {
+						base: entry.autoPlan.base,
+						pcm: entry.block.pcm,
+						pieces: [],
+						times: [],
+						deleted: true,
+					}
+					upsertLane.run(
 						meetingId,
-						turn.id,
-						rowSeq,
-						turn.track,
-						turn.speaker,
-						turn.at,
-						turn.startMs,
-						turn.endMs,
-						turn.text,
-						turn.translation ?? null,
-						turn.final ? 1 : 0,
-						turn.refined ? 1 : 0,
-						turn.overlap ? 1 : 0,
-						turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
+						entry.block.track,
+						'take.external',
+						`echo-${clipKey}`,
+						computeClipBasis(masked),
+						JSON.stringify(masked),
 					)
-					nextTurnCount += 1
-					committedEntries.push({ seq: rowSeq, turn })
-					if (/[a-zA-Z]{4,}/.test(turn.text)) nextHasEn = true
-					if (/[\u4e00-\u9fff]/.test(turn.text)) nextHasZh = true
-					if (turn.text) nextSnippet = turn.text.slice(0, 90)
+				}
+				if (!entry.suppressedEcho) {
+					for (const turn of entry.projectedTurns) {
+						rowSeq += 1
+						insertTurn.run(
+							meetingId,
+							turn.id,
+							rowSeq,
+							turn.track,
+							turn.speaker,
+							turn.at,
+							turn.startMs,
+							turn.endMs,
+							turn.text,
+							turn.translation ?? null,
+							turn.final ? 1 : 0,
+							turn.refined ? 1 : 0,
+							turn.overlap ? 1 : 0,
+							turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
+						)
+						nextTurnCount += 1
+						insertedTurnIds.push(turn.id)
+						committedEntries.push({ seq: rowSeq, turn })
+						if (/[a-zA-Z]{4,}/.test(turn.text)) nextHasEn = true
+						if (/[\u4e00-\u9fff]/.test(turn.text)) nextHasZh = true
+						if (turn.text) nextSnippet = turn.text.slice(0, 90)
+					}
 				}
 				insertedCount += 1
+			}
+
+			const nowIso = new Date().toISOString()
+			if (journal) {
+				this.stmt(
+					`INSERT INTO meeting_capture_journal (
+						meeting_id, track, region, lo_sample, hi_sample, window_hash,
+						outcome, settled_to_sample, seq_start, seq_end, turn_ids_json,
+						destination_policy, created_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, 'committed', ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(meeting_id, track, region, lo_sample, hi_sample) DO UPDATE SET
+						window_hash = excluded.window_hash,
+						outcome = 'committed',
+						settled_to_sample = excluded.settled_to_sample,
+						seq_start = excluded.seq_start,
+						seq_end = excluded.seq_end,
+						turn_ids_json = excluded.turn_ids_json,
+						destination_policy = excluded.destination_policy,
+						updated_at = excluded.updated_at`,
+				).run(
+					meetingId,
+					journal.track,
+					journal.region,
+					journal.loSample,
+					journal.hiSample,
+					journal.windowHash,
+					journal.settledToSample,
+					seqStart,
+					seqEnd,
+					JSON.stringify(insertedTurnIds),
+					journal.destinationPolicy,
+					nowIso,
+					nowIso,
+				)
 			}
 
 			const languages = nextHasEn && nextHasZh ? '中英' : nextHasEn ? 'English' : '中文'
@@ -7052,16 +7161,31 @@ export class WorkspaceVault {
 				`UPDATE meetings
 				 SET snippet = ?, languages = ?, turn_count = ?, transcript_revision = transcript_revision + 1, updated_at = ?
 				 WHERE id = ?`,
-			).run(nextSnippet, languages, nextTurnCount, new Date().toISOString(), meetingId)
+			).run(nextSnippet, languages, nextTurnCount, nowIso, meetingId)
 
 			const revRow = this.stmt('SELECT transcript_revision FROM meetings WHERE id = ?').get(
 				meetingId,
 			) as { transcript_revision: number } | undefined
 			nextRevision = Number(revRow?.transcript_revision ?? 0)
-			this.ftsDirtyMeetings.delete(meetingId)
-			this.refreshFtsForMeeting(meetingId)
+			if (deferDerived) {
+				this.ftsDirtyMeetings.add(meetingId)
+				this.transcriptMdDirtyMeetings.add(meetingId)
+			} else {
+				this.ftsDirtyMeetings.delete(meetingId)
+				this.refreshFtsForMeeting(meetingId)
+			}
 			this.markSyncDirty('meeting', meetingId, 'upsert', false, true)
+			existingTurnIds = insertedTurnIds
 		})
+
+		if (deduplicated) {
+			return {
+				revision: nextRevision,
+				insertedCount: 0,
+				deduplicated: true,
+				turnIds: existingTurnIds,
+			}
+		}
 
 		ctx.turnCount = nextTurnCount
 		ctx.hasEn = nextHasEn
@@ -7075,12 +7199,559 @@ export class WorkspaceVault {
 			if (trackList.length > 8) trackList.shift()
 		}
 
-		this.transcriptMdDirtyMeetings.delete(meetingId)
-		atomicWriteFileSync(
-			join(this.meetingDir(ctx.dirName), 'transcript.md'),
-			serializeTranscriptToMarkdown(ctx.title, this.loadAllTurns(meetingId)),
-		)
-		return { revision: nextRevision, insertedCount }
+		if (!deferDerived) {
+			this.transcriptMdDirtyMeetings.delete(meetingId)
+			atomicWriteFileSync(
+				join(this.meetingDir(ctx.dirName), 'transcript.md'),
+				serializeTranscriptToMarkdown(ctx.title, this.loadAllTurns(meetingId)),
+			)
+		}
+		return { revision: nextRevision, insertedCount, turnIds: existingTurnIds }
+	}
+
+	/**
+	 * Single-transaction live publisher for Buffer-to-Batch windows:
+	 * checks stable windowKey idempotency BEFORE allocating seq/first/turnId,
+	 * materializes planned blocks + frozen cut.auto + optional echo mask + composeTimeline turns,
+	 * and records meeting_capture_journal atomically in the same BEGIN IMMEDIATE transaction.
+	 */
+	publishLiveBatchWindow(
+		meetingId: string,
+		input: {
+			track: AudioTrack
+			region: number
+			loSample: number
+			hiSample: number
+			windowHash: string
+			settledToSample: number
+			destinationPolicy: 'cloud_allowed' | 'local_only'
+			plans: readonly PlannedBlockCommit[]
+			diarSnapshot?: DiarSnapshot | null
+			deferDerived?: boolean
+			resolveSpeaker?: (info: {
+				track: AudioTrack
+				voice: string | null
+				speakerOverride?: string
+			}) => string
+			isEchoBlock?: (info: {
+				track: AudioTrack
+				text: string
+				startMs: number
+				endMs: number
+			}) => boolean
+		},
+	): {
+		revision: number
+		insertedCount: number
+		deduplicated: boolean
+		seqStart: number | null
+		seqEnd: number | null
+		turnIds: string[]
+		committedTurns: TranscriptTurn[]
+		suppressedEchoTexts: string[]
+	} {
+		const ctx = this.getLiveTurnContext(meetingId)
+		if (!ctx || input.plans.length === 0) {
+			return {
+				revision: 0,
+				insertedCount: 0,
+				deduplicated: false,
+				seqStart: null,
+				seqEnd: null,
+				turnIds: [],
+				committedTurns: [],
+				suppressedEchoTexts: [],
+			}
+		}
+
+		const deferDerived = input.deferDerived === true
+		let nextRevision = 0
+		let insertedCount = 0
+		let deduplicated = false
+		let seqStart: number | null = null
+		let seqEnd: number | null = null
+		let resultTurnIds: string[] = []
+		const committedEntries: Array<{ seq: number; turn: TranscriptTurn }> = []
+		const suppressedEchoTexts: string[] = []
+		let nextTurnCount = ctx.turnCount
+		let nextHasEn = ctx.hasEn
+		let nextHasZh = ctx.hasZh
+		let nextSnippet = ctx.snippet
+
+		const clipDiarToSpan = (diar: DiarSnapshot, pcm: SampleSpan): DiarSnapshot => {
+			const [wLo, wHi] = pcm
+			const covered: SampleSpan[] = []
+			for (const [lo, hi] of diar.covered) {
+				const cLo = Math.max(wLo, lo)
+				const cHi = Math.min(wHi, hi)
+				if (cHi > cLo) covered.push([cLo, cHi])
+			}
+			const activity: DiarSnapshot['activity'] = []
+			const referenced = new Set<string>()
+			for (const [lo, hi, run] of diar.activity) {
+				const aLo = Math.max(wLo, lo)
+				const aHi = Math.min(wHi, hi)
+				if (aHi > aLo) {
+					activity.push([aLo, aHi, run])
+					referenced.add(run)
+				}
+			}
+			const assignments: DiarSnapshot['assignments'] = []
+			for (const [run, voice] of diar.assignments) {
+				if (referenced.has(run)) assignments.push([run, voice])
+			}
+			return { covered, activity, assignments }
+		}
+
+		this.transaction(() => {
+			const prev = this.stmt(
+				`SELECT window_hash, outcome, seq_start, seq_end, turn_ids_json
+				 FROM meeting_capture_journal
+				 WHERE meeting_id = ? AND track = ? AND region = ? AND lo_sample = ? AND hi_sample = ?`,
+			).get(meetingId, input.track, input.region, input.loSample, input.hiSample) as
+				| {
+						window_hash: string
+						outcome: string
+						seq_start: number | null
+						seq_end: number | null
+						turn_ids_json: string
+				  }
+				| undefined
+			if (prev) {
+				if (prev.outcome === 'committed' && prev.window_hash === input.windowHash) {
+					deduplicated = true
+					seqStart = prev.seq_start !== null ? Number(prev.seq_start) : null
+					seqEnd = prev.seq_end !== null ? Number(prev.seq_end) : null
+					try {
+						resultTurnIds = JSON.parse(prev.turn_ids_json) as string[]
+					} catch {
+						resultTurnIds = []
+					}
+					const revRow = this.stmt('SELECT transcript_revision FROM meetings WHERE id = ?').get(
+						meetingId,
+					) as { transcript_revision: number } | undefined
+					nextRevision = Number(revRow?.transcript_revision ?? 0)
+					return
+				}
+				if (prev.outcome !== 'unresolved') {
+					throw new OpenPlatformConflictError(
+						'CAPTURE_WINDOW_CONFLICT',
+						`Capture journal window [${input.loSample}, ${input.hiSample}) already settled as ${prev.outcome} with different hash`,
+					)
+				}
+			}
+
+			const maxBlockRow = this.stmt(
+				'SELECT COALESCE(MAX(seq), 0) AS m FROM meeting_media_blocks WHERE meeting_id = ?',
+			).get(meetingId) as { m: number }
+			let blockSeq = Number(maxBlockRow.m)
+
+			const nextPieceRow = this.stmt(
+				`SELECT COALESCE(MAX(first_piece + json_array_length(pieces_json)), 0) AS m
+				 FROM meeting_media_blocks
+				 WHERE meeting_id = ? AND track = ?`,
+			).get(meetingId, input.track) as { m: number }
+			let trackNextPiece = Number(nextPieceRow.m)
+
+			const maxRow = this.stmt(
+				'SELECT COALESCE(MAX(seq), 0) AS m FROM transcript_turns WHERE meeting_id = ?',
+			).get(meetingId) as { m: number }
+			let rowSeq = Number(maxRow.m)
+
+			const maxIdRow = this.stmt(
+				`SELECT COALESCE(MAX(CAST(SUBSTR(id, 3) AS INTEGER)), 0) AS m
+				 FROM transcript_turns
+				 WHERE meeting_id = ? AND id GLOB 't-[0-9]*'`,
+			).get(meetingId) as { m: number }
+			let turnIdCounter = Math.max(rowSeq, Number(maxIdRow.m))
+			const allocateTurnId = () => `t-${String(++turnIdCounter).padStart(3, '0')}`
+
+			const insertBlock = this.stmt(
+				`INSERT INTO meeting_media_blocks (
+					meeting_id, seq, track, region, first_piece, lo_sample, hi_sample, pieces_json, est_json
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			const upsertLane = this.stmt(
+				`INSERT OR REPLACE INTO meeting_timeline_lanes (
+					meeting_id, track, lane, clip_key, basis, payload_json
+				) VALUES (?, ?, ?, ?, ?, ?)`,
+			)
+			const insertTurn = this.stmt(
+				`INSERT INTO transcript_turns (
+					meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms,
+					text, translation, is_final, refined, overlap, paralinguistics_json
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+
+			const insertedTurnIds: string[] = []
+			for (const plan of input.plans) {
+				const seq = ++blockSeq
+				const firstPiece = trackNextPiece
+				trackNextPiece += plan.pieces.length
+				if (seqStart === null || seq < seqStart) seqStart = seq
+				if (seqEnd === null || seq > seqEnd) seqEnd = seq
+
+				const { block, autoPlan } = materializePlannedBlock({
+					plan,
+					seq,
+					firstPiece,
+					allocateTurnId,
+				})
+				const resolvedAutoPlan: CutPlan = {
+					base: autoPlan.base,
+					starts: autoPlan.starts.map((st) => {
+						const resolved = input.resolveSpeaker
+							? input.resolveSpeaker({
+									track: plan.track,
+									voice: st.voice,
+									speakerOverride: st.speakerOverride,
+								})
+							: st.speakerOverride?.trim() ||
+								st.voice?.trim() ||
+								(plan.track === 'mic' ? '我' : '远端')
+						const defaultRendered = st.voice?.trim() || (plan.track === 'mic' ? '我' : '远端')
+						return resolved !== defaultRendered ? { ...st, speakerOverride: resolved } : st
+					}),
+				}
+
+				const rawText = block.pieces.join('').trim()
+				const startMs = Math.floor((block.pcm[0] * 1000) / TIMELINE_SAMPLE_RATE)
+				const endMs = Math.ceil((block.pcm[1] * 1000) / TIMELINE_SAMPLE_RATE)
+				const suppressedEcho =
+					input.isEchoBlock?.({ track: plan.track, text: rawText, startMs, endMs }) === true
+
+				insertBlock.run(
+					meetingId,
+					block.seq,
+					block.track,
+					block.region,
+					block.first,
+					block.pcm[0],
+					block.pcm[1],
+					JSON.stringify(block.pieces),
+					JSON.stringify(block.est),
+				)
+				const clipKey = `b-${block.seq}`
+				upsertLane.run(
+					meetingId,
+					block.track,
+					'cut.auto',
+					clipKey,
+					computeClipBasis({ seq: block.seq, base: resolvedAutoPlan.base }),
+					JSON.stringify(resolvedAutoPlan),
+				)
+				if (input.diarSnapshot) {
+					const blockDiar = clipDiarToSpan(input.diarSnapshot, block.pcm)
+					upsertLane.run(
+						meetingId,
+						block.track,
+						'acoustic.diar',
+						clipKey,
+						computeClipBasis({ seq: block.seq, pcm: block.pcm }),
+						JSON.stringify(blockDiar),
+					)
+				}
+				if (suppressedEcho) {
+					suppressedEchoTexts.push(rawText)
+					const masked: AlternateTakeClip = {
+						base: resolvedAutoPlan.base,
+						pcm: block.pcm,
+						pieces: [],
+						times: [],
+						deleted: true,
+					}
+					upsertLane.run(
+						meetingId,
+						block.track,
+						'take.external',
+						`echo-${clipKey}`,
+						computeClipBasis(masked),
+						JSON.stringify(masked),
+					)
+				} else {
+					const projectedTurns = composeTimeline(
+						[block],
+						[
+							{
+								track: block.track,
+								kind: 'cut.auto',
+								key: clipKey,
+								basis: computeClipBasis({ seq: block.seq, base: resolvedAutoPlan.base }),
+								value: resolvedAutoPlan,
+							},
+						],
+					)
+					for (const turn of projectedTurns) {
+						rowSeq += 1
+						insertTurn.run(
+							meetingId,
+							turn.id,
+							rowSeq,
+							turn.track,
+							turn.speaker,
+							turn.at,
+							turn.startMs,
+							turn.endMs,
+							turn.text,
+							turn.translation ?? null,
+							turn.final ? 1 : 0,
+							turn.refined ? 1 : 0,
+							turn.overlap ? 1 : 0,
+							turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
+						)
+						nextTurnCount += 1
+						insertedTurnIds.push(turn.id)
+						committedEntries.push({ seq: rowSeq, turn })
+						if (/[a-zA-Z]{4,}/.test(turn.text)) nextHasEn = true
+						if (/[\u4e00-\u9fff]/.test(turn.text)) nextHasZh = true
+						if (turn.text) nextSnippet = turn.text.slice(0, 90)
+					}
+				}
+				insertedCount += 1
+			}
+
+			const nowIso = new Date().toISOString()
+			this.stmt(
+				`INSERT INTO meeting_capture_journal (
+					meeting_id, track, region, lo_sample, hi_sample, window_hash,
+					outcome, settled_to_sample, seq_start, seq_end, turn_ids_json,
+					destination_policy, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, 'committed', ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(meeting_id, track, region, lo_sample, hi_sample) DO UPDATE SET
+					window_hash = excluded.window_hash,
+					outcome = 'committed',
+					settled_to_sample = excluded.settled_to_sample,
+					seq_start = excluded.seq_start,
+					seq_end = excluded.seq_end,
+					turn_ids_json = excluded.turn_ids_json,
+					destination_policy = excluded.destination_policy,
+					updated_at = excluded.updated_at`,
+			).run(
+				meetingId,
+				input.track,
+				input.region,
+				input.loSample,
+				input.hiSample,
+				input.windowHash,
+				input.settledToSample,
+				seqStart,
+				seqEnd,
+				JSON.stringify(insertedTurnIds),
+				input.destinationPolicy,
+				nowIso,
+				nowIso,
+			)
+
+			const languages = nextHasEn && nextHasZh ? '中英' : nextHasEn ? 'English' : '中文'
+			this.stmt(
+				`UPDATE meetings
+				 SET snippet = ?, languages = ?, turn_count = ?, transcript_revision = transcript_revision + 1, updated_at = ?
+				 WHERE id = ?`,
+			).run(nextSnippet, languages, nextTurnCount, nowIso, meetingId)
+
+			const revRow = this.stmt('SELECT transcript_revision FROM meetings WHERE id = ?').get(
+				meetingId,
+			) as { transcript_revision: number } | undefined
+			nextRevision = Number(revRow?.transcript_revision ?? 0)
+			if (deferDerived) {
+				this.ftsDirtyMeetings.add(meetingId)
+				this.transcriptMdDirtyMeetings.add(meetingId)
+			} else {
+				this.ftsDirtyMeetings.delete(meetingId)
+				this.refreshFtsForMeeting(meetingId)
+			}
+			this.markSyncDirty('meeting', meetingId, 'upsert', false, true)
+			resultTurnIds = insertedTurnIds
+		})
+
+		if (deduplicated) {
+			return {
+				revision: nextRevision,
+				insertedCount: 0,
+				deduplicated: true,
+				seqStart,
+				seqEnd,
+				turnIds: resultTurnIds,
+				committedTurns: [],
+				suppressedEchoTexts: [],
+			}
+		}
+
+		ctx.turnCount = nextTurnCount
+		ctx.hasEn = nextHasEn
+		ctx.hasZh = nextHasZh
+		ctx.snippet = nextSnippet
+		for (const entry of committedEntries) {
+			ctx.recentTurns.push(entry.turn)
+			if (ctx.recentTurns.length > 24) ctx.recentTurns.shift()
+			const trackList = ctx.recentFinalByTrack[entry.turn.track]
+			trackList.push(entry)
+			if (trackList.length > 8) trackList.shift()
+		}
+
+		if (!deferDerived) {
+			this.transcriptMdDirtyMeetings.delete(meetingId)
+			atomicWriteFileSync(
+				join(this.meetingDir(ctx.dirName), 'transcript.md'),
+				serializeTranscriptToMarkdown(ctx.title, this.loadAllTurns(meetingId)),
+			)
+		}
+
+		return {
+			revision: nextRevision,
+			insertedCount,
+			deduplicated: false,
+			seqStart,
+			seqEnd,
+			turnIds: resultTurnIds,
+			committedTurns: committedEntries.map((e) => e.turn),
+			suppressedEchoTexts,
+		}
+	}
+
+	/**
+	 * Record a zero-block capture journal outcome (silence, muted, or unresolved gap)
+	 * atomically inside SQLite with idempotency and Fail-Closed terminal conflict protection.
+	 */
+	recordCaptureJournalOutcome(
+		meetingId: string,
+		entry: {
+			track: AudioTrack
+			region: number
+			loSample: number
+			hiSample: number
+			windowHash: string
+			outcome: 'silence' | 'muted' | 'unresolved'
+			settledToSample: number
+			destinationPolicy: 'cloud_allowed' | 'local_only'
+		},
+	): { deduplicated: boolean } {
+		let deduplicated = false
+		this.transaction(() => {
+			const prev = this.stmt(
+				`SELECT window_hash, outcome
+				 FROM meeting_capture_journal
+				 WHERE meeting_id = ? AND track = ? AND region = ? AND lo_sample = ? AND hi_sample = ?`,
+			).get(meetingId, entry.track, entry.region, entry.loSample, entry.hiSample) as
+				{ window_hash: string; outcome: string } | undefined
+			if (prev) {
+				if (prev.outcome === entry.outcome && prev.window_hash === entry.windowHash) {
+					deduplicated = true
+					return
+				}
+				if (prev.outcome !== 'unresolved') {
+					throw new OpenPlatformConflictError(
+						'CAPTURE_WINDOW_CONFLICT',
+						`Capture journal window [${entry.loSample}, ${entry.hiSample}) already finalized as ${prev.outcome}`,
+					)
+				}
+			}
+			const nowIso = new Date().toISOString()
+			this.stmt(
+				`INSERT INTO meeting_capture_journal (
+					meeting_id, track, region, lo_sample, hi_sample, window_hash,
+					outcome, settled_to_sample, seq_start, seq_end, turn_ids_json,
+					destination_policy, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '[]', ?, ?, ?)
+				ON CONFLICT(meeting_id, track, region, lo_sample, hi_sample) DO UPDATE SET
+					window_hash = excluded.window_hash,
+					outcome = excluded.outcome,
+					settled_to_sample = excluded.settled_to_sample,
+					destination_policy = excluded.destination_policy,
+					updated_at = excluded.updated_at`,
+			).run(
+				meetingId,
+				entry.track,
+				entry.region,
+				entry.loSample,
+				entry.hiSample,
+				entry.windowHash,
+				entry.outcome,
+				entry.settledToSample,
+				entry.destinationPolicy,
+				nowIso,
+				nowIso,
+			)
+		})
+		return { deduplicated }
+	}
+
+	/**
+	 * Load authoritative per-track capture progress, unresolved gaps, and persisted destination policy.
+	 */
+	getCaptureJournalState(meetingId: string): {
+		settledThrough: Record<AudioTrack, number>
+		unresolved: Array<{
+			track: AudioTrack
+			region: number
+			loSample: number
+			hiSample: number
+			destinationPolicy: 'cloud_allowed' | 'local_only'
+		}>
+		hasUnresolved: boolean
+		hasLocalOnlyPolicy: boolean
+		hasAnyRecord: boolean
+	} {
+		const rows = this.stmt(
+			`SELECT track, region, lo_sample, hi_sample, outcome, settled_to_sample, destination_policy
+			 FROM meeting_capture_journal
+			 WHERE meeting_id = ?
+			 ORDER BY track ASC, region ASC, lo_sample ASC`,
+		).all(meetingId) as Array<{
+			track: AudioTrack
+			region: number
+			lo_sample: number
+			hi_sample: number
+			outcome: 'committed' | 'silence' | 'muted' | 'unresolved'
+			settled_to_sample: number
+			destination_policy: 'cloud_allowed' | 'local_only'
+		}>
+		const settledThrough: Record<AudioTrack, number> = { mic: 0, remote: 0 }
+		const unresolved: Array<{
+			track: AudioTrack
+			region: number
+			loSample: number
+			hiSample: number
+			destinationPolicy: 'cloud_allowed' | 'local_only'
+		}> = []
+		let hasLocalOnlyPolicy = false
+		for (const r of rows) {
+			if (r.settled_to_sample > settledThrough[r.track]) {
+				settledThrough[r.track] = Number(r.settled_to_sample)
+			}
+			if (r.outcome === 'unresolved') {
+				unresolved.push({
+					track: r.track,
+					region: Number(r.region),
+					loSample: Number(r.lo_sample),
+					hiSample: Number(r.hi_sample),
+					destinationPolicy: r.destination_policy,
+				})
+			}
+			if (r.destination_policy === 'local_only') {
+				hasLocalOnlyPolicy = true
+			}
+		}
+		return {
+			settledThrough,
+			unresolved,
+			hasUnresolved: unresolved.length > 0,
+			hasLocalOnlyPolicy,
+			hasAnyRecord: rows.length > 0,
+		}
+	}
+
+	/**
+	 * Fail-closed persisted audio destination check: denies cloud audio egress for a meeting
+	 * whenever ANY recorded span/region carries `local_only`, independent of current global settings.
+	 */
+	isCloudAudioAllowedForMeeting(meetingId: string): boolean {
+		const row = this.stmt(
+			`SELECT 1 AS blocked FROM meeting_capture_journal
+			 WHERE meeting_id = ? AND destination_policy = 'local_only'
+			 LIMIT 1`,
+		).get(meetingId) as { blocked?: number } | undefined
+		return !row?.blocked
 	}
 
 	/**

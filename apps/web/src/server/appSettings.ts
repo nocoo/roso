@@ -13,6 +13,7 @@ import {
 } from '../shared/liveTranslate.ts'
 import type {
 	AppSettings,
+	AudioDestinationPolicy,
 	AudioIntelProfile,
 	BatchSttProviderType,
 	CloudSyncAudioPolicy,
@@ -46,7 +47,17 @@ export const DEFAULT_CLOUD_SYNC_ENDPOINT = 'https://roso-sync.worker.hexly.ai'
 
 const VALID_STT_PROVIDERS = new Set<SttProviderType>(['gemini', 'mai', 'mock'])
 const VALID_BATCH_STT_PROVIDERS = new Set<BatchSttProviderType>(['auto', 'kiwy'])
+const VALID_PRIVACY_ROUTES = new Set<AudioDestinationPolicy>(['cloud_allowed', 'local_only'])
 const VALID_CLOUD_SYNC_AUDIO_POLICIES = new Set<CloudSyncAudioPolicy>(['compressed', 'wav', 'off'])
+
+function normalizePrivacyRoute(
+	raw: unknown,
+	fallback: AudioDestinationPolicy = 'cloud_allowed',
+): AudioDestinationPolicy {
+	return typeof raw === 'string' && VALID_PRIVACY_ROUTES.has(raw as AudioDestinationPolicy)
+		? (raw as AudioDestinationPolicy)
+		: fallback
+}
 
 function normalizeCloudSyncAudioPolicy(
 	raw: unknown,
@@ -294,6 +305,7 @@ export function defaultAppSettings(env: NodeJS.ProcessEnv = process.env): AppSet
 				env.LARKY_MAI_STREAMING_DEPLOYMENT?.trim() || DEFAULT_MAI_STREAMING_DEPLOYMENT,
 			maiFastModel: env.LARKY_MAI_FAST_MODEL?.trim() || DEFAULT_MAI_FAST_MODEL,
 			batchProvider: normalizeBatchSttProvider(env.ROSO_BATCH_STT_PROVIDER?.trim(), 'auto'),
+			privacyRoute: normalizePrivacyRoute(env.ROSO_AUDIO_PRIVACY_ROUTE?.trim(), 'cloud_allowed'),
 			kiwyBaseUrl: (env.KIWY_BASE_URL?.trim() || DEFAULT_KIWY_BASE_URL).replace(/\/+$/, ''),
 			kiwyModel: env.KIWY_STT_MODEL?.trim() || DEFAULT_KIWY_STT_MODEL,
 		},
@@ -477,6 +489,10 @@ export class AppSettingsStore {
 						savedStt?.batchProvider,
 						defaults.stt.batchProvider,
 					),
+					privacyRoute: normalizePrivacyRoute(
+						savedStt?.privacyRoute,
+						defaults.stt.privacyRoute ?? 'cloud_allowed',
+					),
 					kiwyBaseUrl: (savedStt?.kiwyBaseUrl?.trim() || defaults.stt.kiwyBaseUrl).replace(
 						/\/+$/,
 						'',
@@ -657,6 +673,7 @@ export class AppSettingsStore {
 				maiStreamingDeployment: this.current.stt.maiStreamingDeployment,
 				maiFastModel: this.current.stt.maiFastModel,
 				batchProvider: this.current.stt.batchProvider,
+				privacyRoute: this.current.stt.privacyRoute ?? 'cloud_allowed',
 				kiwyBaseUrl: this.current.stt.kiwyBaseUrl,
 				kiwyModel: this.current.stt.kiwyModel,
 			},
@@ -750,6 +767,10 @@ export class AppSettingsStore {
 				batchProvider: normalizeBatchSttProvider(
 					patch.stt?.batchProvider,
 					this.current.stt.batchProvider,
+				),
+				privacyRoute: normalizePrivacyRoute(
+					patch.stt?.privacyRoute,
+					this.current.stt.privacyRoute ?? 'cloud_allowed',
 				),
 				kiwyBaseUrl: (patch.stt?.kiwyBaseUrl?.trim() || this.current.stt.kiwyBaseUrl).replace(
 					/\/+$/,

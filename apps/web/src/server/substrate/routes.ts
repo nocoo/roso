@@ -143,6 +143,15 @@ export async function handleSubstrateRoute(
 			})
 			return true
 		}
+		const isCloudEngine = parsed.data.engine === 'mai' || parsed.data.engine === 'gemini'
+		if (isCloudEngine && !vault.isCloudAudioAllowedForMeeting(summary.id)) {
+			ctx.sendJson(res, 403, {
+				error: 'AUDIO_CLOUD_FORBIDDEN',
+				message:
+					'Cloud audio transcription is blocked for this meeting because it was recorded under local_only destination policy',
+			})
+			return true
+		}
 		const ac = new AbortController()
 		const onResClose = () => {
 			if (!res.writableEnded) ac.abort()

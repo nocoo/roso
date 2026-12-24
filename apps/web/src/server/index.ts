@@ -396,7 +396,10 @@ export interface DaemonOptions {
 	helperWsUrl?: string
 	builtinPluginsDir?: string
 	sttProvider?: SttProvider
-	batchSttProvider?: Pick<SttProvider, 'id' | 'modelName' | 'transcribeFile' | 'probeConnection'>
+	batchSttProvider?: Pick<
+		SttProvider,
+		'id' | 'modelName' | 'transcribeFile' | 'transcribeBuffer' | 'probeConnection'
+	>
 	computeSttProviders?: Partial<Record<ComputeTranscribeEngine, ComputeBatchSttProvider>>
 	llmProvider?: LlmProvider
 	translationLlmProvider?: LlmProvider
@@ -808,7 +811,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 	const getBatchSttProvider = () => {
 		if (options.batchSttProvider) return options.batchSttProvider
 		const cfg = settings.peek().stt
-		if (!useMockEnv && cfg.batchProvider === 'kiwy') {
+		if (!useMockEnv && (cfg.batchProvider === 'kiwy' || cfg.privacyRoute === 'local_only')) {
 			return new KiwyBatchSttProvider({
 				baseUrl: cfg.kiwyBaseUrl,
 				model: cfg.kiwyModel,
@@ -896,6 +899,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			vault: targetVault,
 			getSttProvider,
 			getBatchSttProvider,
+			getAudioDestinationPolicy: () => settings.peek().stt.privacyRoute ?? 'cloud_allowed',
 			getLlmProvider,
 			getTranslationLlmProvider,
 			getDiarizationClient: async ({ meetingId, track, prefix, onEvent, onClose }) => {
@@ -2019,7 +2023,9 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				}
 				if ((action === 'start' || action === 'resume') && !options.sttProvider && !useMockEnv) {
 					const sttCfg = settings.get().stt
-					if (sttCfg.provider === 'gemini' && !settings.resolveSttAuth().apiKey) {
+					const isLocalOnly =
+						sttCfg.privacyRoute === 'local_only' || !vault.isCloudAudioAllowedForMeeting(id)
+					if (!isLocalOnly && sttCfg.provider === 'gemini' && !settings.resolveSttAuth().apiKey) {
 						sendJson(res, 400, {
 							error: 'STT_NOT_CONFIGURED',
 							message:
@@ -2027,7 +2033,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 						})
 						return
 					}
-					if (sttCfg.provider === 'mai') {
+					if (!isLocalOnly && sttCfg.provider === 'mai') {
 						const maiAuth = settings.resolveMaiAuth()
 						if (!isValidLarkyGatewayUrl(maiAuth.baseUrl) || !maiAuth.apiKey) {
 							sendJson(res, 400, {
@@ -2048,6 +2054,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 								? await orchestrator.resumeMeeting(id)
 								: await orchestrator.endMeeting(id, {
 										asyncFinalize: url.searchParams.get('async') === '1',
+										acknowledgeUnresolved: url.searchParams.get('acknowledgeUnresolved') === '1',
 									})
 				sendJson(res, 200, { meeting })
 				return

@@ -26,7 +26,7 @@ import {
 	type TimelineAsset,
 } from './timeline.ts'
 
-export const VAULT_SCHEMA_VERSION = 12
+export const VAULT_SCHEMA_VERSION = 13
 
 export function extractWorkspaceTextLines(ws: Partial<WorkspaceDocument> | undefined): string[] {
 	if (!ws) return []
@@ -220,6 +220,26 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 			payload_json TEXT NOT NULL,
 			PRIMARY KEY (meeting_id, track, lane, clip_key)
 		) WITHOUT ROWID;
+
+		CREATE TABLE IF NOT EXISTS meeting_capture_journal (
+			meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+			track TEXT NOT NULL CHECK(track IN ('mic', 'remote')),
+			region INTEGER NOT NULL,
+			lo_sample INTEGER NOT NULL,
+			hi_sample INTEGER NOT NULL,
+			window_hash TEXT NOT NULL,
+			outcome TEXT NOT NULL CHECK(outcome IN ('committed', 'silence', 'muted', 'unresolved')),
+			settled_to_sample INTEGER NOT NULL,
+			seq_start INTEGER,
+			seq_end INTEGER,
+			turn_ids_json TEXT NOT NULL DEFAULT '[]',
+			destination_policy TEXT NOT NULL CHECK(destination_policy IN ('cloud_allowed', 'local_only')),
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (meeting_id, track, region, lo_sample, hi_sample)
+		);
+		CREATE INDEX IF NOT EXISTS idx_capture_journal_meeting_track
+			ON meeting_capture_journal (meeting_id, track, settled_to_sample DESC);
 
 		CREATE TABLE IF NOT EXISTS annotations (
 			id TEXT PRIMARY KEY,
@@ -1550,6 +1570,26 @@ function ensureV12NleTimelineTables(db: DatabaseSync): void {
 			payload_json TEXT NOT NULL,
 			PRIMARY KEY (meeting_id, track, lane, clip_key)
 		) WITHOUT ROWID;
+
+		CREATE TABLE IF NOT EXISTS meeting_capture_journal (
+			meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+			track TEXT NOT NULL CHECK(track IN ('mic', 'remote')),
+			region INTEGER NOT NULL,
+			lo_sample INTEGER NOT NULL,
+			hi_sample INTEGER NOT NULL,
+			window_hash TEXT NOT NULL,
+			outcome TEXT NOT NULL CHECK(outcome IN ('committed', 'silence', 'muted', 'unresolved')),
+			settled_to_sample INTEGER NOT NULL,
+			seq_start INTEGER,
+			seq_end INTEGER,
+			turn_ids_json TEXT NOT NULL DEFAULT '[]',
+			destination_policy TEXT NOT NULL CHECK(destination_policy IN ('cloud_allowed', 'local_only')),
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (meeting_id, track, region, lo_sample, hi_sample)
+		);
+		CREATE INDEX IF NOT EXISTS idx_capture_journal_meeting_track
+			ON meeting_capture_journal (meeting_id, track, settled_to_sample DESC);
 	`)
 }
 
@@ -1702,6 +1742,44 @@ function migrateToV12NleTimeline(
 	}
 }
 
+export function ensureV13CaptureJournalTable(db: DatabaseSync): void {
+	db.exec(`
+		CREATE TABLE IF NOT EXISTS meeting_capture_journal (
+			meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+			track TEXT NOT NULL CHECK(track IN ('mic', 'remote')),
+			region INTEGER NOT NULL,
+			lo_sample INTEGER NOT NULL,
+			hi_sample INTEGER NOT NULL,
+			window_hash TEXT NOT NULL,
+			outcome TEXT NOT NULL CHECK(outcome IN ('committed', 'silence', 'muted', 'unresolved')),
+			settled_to_sample INTEGER NOT NULL,
+			seq_start INTEGER,
+			seq_end INTEGER,
+			turn_ids_json TEXT NOT NULL DEFAULT '[]',
+			destination_policy TEXT NOT NULL CHECK(destination_policy IN ('cloud_allowed', 'local_only')),
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (meeting_id, track, region, lo_sample, hi_sample)
+		);
+		CREATE INDEX IF NOT EXISTS idx_capture_journal_meeting_track
+			ON meeting_capture_journal (meeting_id, track, settled_to_sample DESC);
+	`)
+}
+
+export function migrateToV13CaptureJournal(db: DatabaseSync, stampVersion = true): void {
+	db.exec('BEGIN IMMEDIATE')
+	try {
+		ensureV13CaptureJournalTable(db)
+		if (stampVersion) {
+			db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
+		}
+		db.exec('COMMIT')
+	} catch (err) {
+		db.exec('ROLLBACK')
+		throw err
+	}
+}
+
 export function initializeVaultDatabase(db: DatabaseSync, vaultRootDir?: string): void {
 	configureSqlitePragmas(db)
 	const version = getUserVersion(db)
@@ -1718,6 +1796,7 @@ export function initializeVaultDatabase(db: DatabaseSync, vaultRootDir?: string)
 		ensureV10PeopleDirectory(db)
 		ensureV11StatelessSubstrateColumns(db)
 		ensureV12NleTimelineTables(db)
+		ensureV13CaptureJournalTable(db)
 		return
 	}
 	if (version >= 2 && version < VAULT_SCHEMA_VERSION) {
@@ -1736,13 +1815,19 @@ export function initializeVaultDatabase(db: DatabaseSync, vaultRootDir?: string)
 		} else {
 			ensureV11StatelessSubstrateColumns(db)
 		}
-		migrateToV12NleTimeline(db, true, vaultRootDir)
+		if (version < 12) {
+			migrateToV12NleTimeline(db, false, vaultRootDir)
+		} else {
+			ensureV12NleTimelineTables(db)
+		}
+		migrateToV13CaptureJournal(db, true)
 		return
 	}
 	if (hasLegacyMeetingsTable(db)) {
 		migrateV1ToV2(db)
 		migrateToV11StatelessSubstrate(db, false, vaultRootDir)
-		migrateToV12NleTimeline(db, true, vaultRootDir)
+		migrateToV12NleTimeline(db, false, vaultRootDir)
+		migrateToV13CaptureJournal(db, true)
 		return
 	}
 	createVaultSchemaV2(db)

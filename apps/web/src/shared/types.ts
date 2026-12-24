@@ -550,6 +550,8 @@ export type SttProviderType = 'gemini' | 'mai' | 'mock'
 
 export type BatchSttProviderType = 'auto' | 'kiwy'
 
+export type AudioDestinationPolicy = 'cloud_allowed' | 'local_only'
+
 export type SttApiKeySource = 'custom' | 'env' | 'magpie' | 'none'
 
 export type MaiConfigSource = 'custom' | 'env' | 'larky' | 'none'
@@ -750,6 +752,7 @@ export interface AppSettings {
 		maiStreamingDeployment: string
 		maiFastModel: string
 		batchProvider: BatchSttProviderType
+		privacyRoute?: AudioDestinationPolicy
 		kiwyBaseUrl: string
 		kiwyModel: string
 	}
@@ -779,6 +782,7 @@ export interface PublicAppSettings {
 		maiStreamingDeployment: string
 		maiFastModel: string
 		batchProvider: BatchSttProviderType
+		privacyRoute?: AudioDestinationPolicy
 		kiwyBaseUrl: string
 		kiwyModel: string
 	}
@@ -901,6 +905,7 @@ export interface PluginRunRecord {
 
 export type AiTelemetryKind =
 	| 'atd'
+	| 'batch'
 	| 'stt'
 	| 'diarization'
 	| 'audio_jev'

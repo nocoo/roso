@@ -583,4 +583,45 @@ describe('Stateless Meeting Substrate REST & SubstrateClient', () => {
 		assert.equal(fused.turns[0]?.text, 'Fused secondary ASR sentence from Kiwy.')
 		assert.equal(daemon.vault.getMeetingTranscriptPage(mtg.id)?.totalTurns, 0)
 	})
+
+	it('blocks cloud compute/transcribe engines (mai/gemini) with HTTP 403 AUDIO_CLOUD_FORBIDDEN for local_only meetings', async () => {
+		const { daemon, client } = await startTestDaemon()
+		const mtg = daemon.vault.createMeeting({
+			title: 'Confidential Local Only',
+			status: 'completed',
+		})
+		daemon.vault.recordCaptureJournalOutcome(mtg.id, {
+			track: 'remote',
+			region: 0,
+			loSample: 0,
+			hiSample: 16_000,
+			windowHash: 'local-only-compute',
+			outcome: 'silence',
+			settledToSample: 16_000,
+			destinationPolicy: 'local_only',
+		})
+
+		await assert.rejects(
+			() =>
+				client.request('POST', `/api/meetings/${mtg.id}/compute/transcribe`, {
+					track: 'remote',
+					engine: 'mai',
+				}),
+			(err: unknown) =>
+				err instanceof SubstrateHttpError &&
+				err.status === 403 &&
+				err.code === 'AUDIO_CLOUD_FORBIDDEN',
+		)
+		await assert.rejects(
+			() =>
+				client.request('POST', `/api/meetings/${mtg.id}/compute/transcribe`, {
+					track: 'remote',
+					engine: 'gemini',
+				}),
+			(err: unknown) =>
+				err instanceof SubstrateHttpError &&
+				err.status === 403 &&
+				err.code === 'AUDIO_CLOUD_FORBIDDEN',
+		)
+	})
 })

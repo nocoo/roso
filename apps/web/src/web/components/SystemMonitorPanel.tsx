@@ -81,6 +81,13 @@ const CATEGORY_META: Record<
 		shortLabelEn: 'ATD',
 		icon: Scissors,
 	},
+	batch: {
+		label: 'Batch 精校',
+		labelEn: 'Batch Calibrate',
+		shortLabel: '精校',
+		shortLabelEn: 'Batch',
+		icon: Sparkles,
+	},
 	diarization: {
 		label: '说话人分离',
 		labelEn: 'Diarization',

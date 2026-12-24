@@ -711,7 +711,7 @@ export class CloudSyncEngine {
 		}
 
 		const audioPolicy = cfg.audioPolicy
-		if (audioPolicy !== 'off') {
+		if (audioPolicy !== 'off' && vault.isCloudAudioAllowedForMeeting(meetingId)) {
 			for (const track of ['mic', 'remote'] as const) {
 				const existingBlob = vault.getSyncBlob(meetingId, 'audio', track)
 				const wavPath = vault.audioPath(detail.dirName, track)
