@@ -183,6 +183,8 @@ export interface TurnParalinguistics {
 	model?: string
 }
 
+export type TurnCalibrationStatus = 'draft' | 'calibrating' | 'calibrated'
+
 export interface TranscriptTurn {
 	id: string
 	at: string
@@ -196,6 +198,8 @@ export interface TranscriptTurn {
 	endMs: number
 	final: boolean
 	refined?: boolean
+	/** Runtime-only live calibration indicator (not persisted to Markdown or Cloud Sync). */
+	calibrationStatus?: TurnCalibrationStatus
 	overlap?: boolean
 	paralinguistics?: TurnParalinguistics
 }
@@ -971,6 +975,12 @@ export type LiveWsEvent =
 			turns: TranscriptTurn[]
 			tails?: LiveTranscriptTail[]
 			glossaryAdds?: string[]
+	  }
+	| {
+			type: 'transcript_calibration_state'
+			meetingId: string
+			turnIds: string[]
+			status: TurnCalibrationStatus
 	  }
 	| {
 			type: 'workspace_updated'

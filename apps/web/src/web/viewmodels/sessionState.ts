@@ -433,6 +433,25 @@ export function reduceLiveWsEvent(
 				},
 			}
 		}
+		case 'transcript_calibration_state': {
+			if (state.activeDetail?.id !== event.meetingId || event.turnIds.length === 0) return state
+			const idSet = new Set(event.turnIds)
+			let changed = false
+			const nextTurns = state.activeDetail.turns.map((turn) => {
+				if (!idSet.has(turn.id)) return turn
+				if (turn.calibrationStatus === event.status) return turn
+				changed = true
+				return { ...turn, calibrationStatus: event.status }
+			})
+			if (!changed) return state
+			return {
+				...state,
+				activeDetail: {
+					...state.activeDetail,
+					turns: nextTurns,
+				},
+			}
+		}
 		case 'workspace_updated': {
 			if (state.activeDetail?.id !== event.meetingId) return state
 			return {

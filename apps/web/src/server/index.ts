@@ -44,6 +44,11 @@ import {
 	WhiteboardArtifactSchema,
 } from '../shared/whiteboard/types.ts'
 import { AppSettingsStore, type UpdateAppSettingsInput } from './appSettings.ts'
+import { GeminiDecision2Client } from './compute/decision2Client.ts'
+import {
+	DEFAULT_LITERAL_CLEANUP_MODEL,
+	MagpieLiteralCleanupClient,
+} from './compute/literalCleanup.ts'
 import {
 	type ComputeBatchSttProvider,
 	ComputeTranscribeRunner,
@@ -891,11 +896,32 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		})
 	}
 
+	const getDecision2Client = () => {
+		if (useMockEnv || options.sttProvider?.id === 'mock-stt') return null
+		if ((settings.peek().stt.privacyRoute ?? 'cloud_allowed') === 'local_only') return null
+		const auth = settings.resolveSttAuth()
+		if (!auth.apiKey) return null
+		return new GeminiDecision2Client({ apiKey: auth.apiKey })
+	}
+
+	const getLiteralCleanupClient = () => {
+		if (useMockEnv || options.llmProvider) return null
+		const cfg = settings.peek().llm
+		if (!cfg.baseUrl.trim()) return null
+		return new MagpieLiteralCleanupClient({
+			baseUrl: cfg.baseUrl,
+			model: DEFAULT_LITERAL_CLEANUP_MODEL,
+			apiKey: cfg.apiKey,
+		})
+	}
+
 	const createOrchestratorForVault = (targetVault: WorkspaceVault) =>
 		new MeetingOrchestrator({
 			vault: targetVault,
 			getSttProvider,
 			getBatchSttProvider,
+			getDecision2Client,
+			getLiteralCleanupClient,
 			getAudioDestinationPolicy: () => settings.peek().stt.privacyRoute ?? 'cloud_allowed',
 			getLlmProvider,
 			getTranslationLlmProvider,

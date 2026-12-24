@@ -7,16 +7,22 @@ import type {
 	TranscriptTurn,
 } from '../shared/types.ts'
 import {
+	extractAuthoritativeSentences,
+	type PreviousAuthoritativeTurnState,
+	planAuthoritativeWindow,
+} from './compute/authoritativeWindowPlanner.ts'
+import {
 	type BatchWindowPlanResult,
 	type CalibrationTargetTurn,
 	type FallbackStreamChunk,
 	type PlannedBlockCommit,
-	planBatchCalibrationForTurns,
 	planBatchWindowCommit,
 	planFallbackStreamCommit,
 	ROOM_MIC_UNKNOWN_SPEAKER,
 	type SeamTokenEvidence,
 } from './compute/batchWindowPlanner.ts'
+import type { Decision2Client, Decision2WindowVerdict } from './compute/decision2Client.ts'
+import type { LiteralCleanupClient } from './compute/literalCleanup.ts'
 import { readOpenWavSampleSliceAsync } from './compute/wavSlice.ts'
 import {
 	BatchSttError,
@@ -68,11 +74,14 @@ export const REALTIME_BREATH_PAUSE_MIN_BUF_SAMPLES = 7 * TIMELINE_SAMPLE_RATE //
 export const REALTIME_MAX_CHUNK_SAMPLES = 13 * TIMELINE_SAMPLE_RATE // 13s (~2-3 sentences)
 export const REALTIME_ENERGY_VALLEY_LOOKBACK_SAMPLES = Math.round(2.5 * TIMELINE_SAMPLE_RATE)
 
-// Workflow B1 · Async Batch Calibration cadence
-export const CALIBRATION_BATCH_MIN_SPAN_SAMPLES = 12 * TIMELINE_SAMPLE_RATE // 12s
+// Workflow B1 · Async Batch Calibration cadence (20-28s windows cut MAI-2.5 calls ~65%)
+export const CALIBRATION_BATCH_MIN_SPAN_SAMPLES = 20 * TIMELINE_SAMPLE_RATE // 20s
 export const CALIBRATION_BATCH_MAX_SPAN_SAMPLES = 28 * TIMELINE_SAMPLE_RATE // 28s
-export const CALIBRATION_IDLE_SETTLE_MS = 4_500
+export const CALIBRATION_SPEAKER_SWITCH_MIN_SPAN_SAMPLES = 10 * TIMELINE_SAMPLE_RATE // 10s
+export const CALIBRATION_IDLE_SETTLE_MS = 6_500
 export const CALIBRATION_RETRY_BACKOFF_MS = 2_000
+const CALIBRATION_PREV_TAIL_SAMPLES = Math.round(2.5 * TIMELINE_SAMPLE_RATE) // 2.5s prev-turn audio for Decision 2
+const CALIBRATION_LEFT_CONTEXT_SAMPLES = Math.round(1.5 * TIMELINE_SAMPLE_RATE) // 1.5s MAI-2.5 left context
 
 export const BATCH_DUAL_MIC_ATTACK_RMS = 0.015
 export const BATCH_DUAL_MIC_HOLD_RMS = 0.008
@@ -94,7 +103,12 @@ const STAGE_PAUSE_GAP_SAMPLES = Math.round(0.45 * TIMELINE_SAMPLE_RATE) // 450ms
 const STAGE_PAUSE_GAP_MS = 450
 const SENTENCE_PUNCT_ANY_RE = /[。！？.!?]/
 const NORM_STRIP_RE = /[\s,，、.。?？!！;；:：…·—\-~～'"”’“‘」』》】）)\](（【《「『]+/g
+const GENERIC_SPEAKER_PLACEHOLDER_RE = /^(?:远端|remote|我|me|未识别|未知|unknown|未区分)$/i
 const LOCAL_BATCH_PROVIDER_IDS = new Set(['kiwy-batch-stt', 'kiwy', 'kiwy-batch'])
+
+function isGenericSpeakerPlaceholder(label: string): boolean {
+	return GENERIC_SPEAKER_PLACEHOLDER_RE.test(label.trim())
+}
 
 export interface LiveStageCaption {
 	text: string
@@ -189,6 +203,8 @@ export interface CalibratedTurnsEvent {
 	track: AudioTrack
 	revision: number
 	updatedTurns: TranscriptTurn[]
+	removedTurnIds: string[]
+	allTurns: TranscriptTurn[]
 	skippedTurnIds: string[]
 	providerId: string
 	providerModel: string
@@ -324,7 +340,9 @@ export class LiveStageBuffer {
 		this.hypothesisText = trimToMaxCharsFromRight(text.trim(), this.maxGraphemes)
 		if (meta?.speaker?.trim()) {
 			const cleanSpk = sanitizeSpeakerLabel(meta.speaker)
-			if (cleanSpk) this.speakerHint = cleanSpk
+			if (cleanSpk && (!this.speakerHint || !isGenericSpeakerPlaceholder(cleanSpk))) {
+				this.speakerHint = cleanSpk
+			}
 		}
 		if (meta?.startMs !== undefined && !this.confirmedText) {
 			this.startMs = Math.max(0, meta.startMs)
@@ -352,7 +370,9 @@ export class LiveStageBuffer {
 		}
 		if (meta?.speaker?.trim()) {
 			const cleanSpk = sanitizeSpeakerLabel(meta.speaker)
-			if (cleanSpk) this.speakerHint = cleanSpk
+			if (cleanSpk && (!this.speakerHint || !isGenericSpeakerPlaceholder(cleanSpk))) {
+				this.speakerHint = cleanSpk
+			}
 		}
 		this.chunks.push({
 			text: clean,
@@ -1532,6 +1552,8 @@ export interface MeetingBatchCoordinatorOptions {
 	isDiscarded: () => boolean
 	getDestinationPolicy: () => AudioDestinationPolicy
 	getBatchProvider: () => LiveBatchProvider | null
+	getDecision2Client?: () => Decision2Client | null
+	getLiteralCleanupClient?: () => LiteralCleanupClient | null
 	getWavWriter: (track: AudioTrack) => IncrementalWavWriter | null
 	getHotwordsBase: () => {
 		rawTerms: readonly string[]
@@ -1550,6 +1572,25 @@ export interface MeetingBatchCoordinatorOptions {
 	}) => boolean
 	onPublished: (event: PublishedWindowEvent) => void
 	onCalibrated?: (event: CalibratedTurnsEvent) => void
+	onCalibrationState?: (info: {
+		track: AudioTrack
+		turnIds: string[]
+		status: 'calibrating' | 'calibrated' | 'draft'
+	}) => void
+	onDecision2Usage?: (info: {
+		model: string
+		inputTokens: number
+		inputBytes: number
+		latencyMs: number
+		status: 'ok' | 'error'
+	}) => void
+	onLiteralCleanupUsage?: (info: {
+		model: string
+		inputTokens: number
+		outputTokens: number
+		latencyMs: number
+		status: 'ok' | 'error'
+	}) => void
 	onTelemetry?: (info: {
 		id?: string
 		status: 'running' | 'ok' | 'fallback' | 'error'
@@ -1649,6 +1690,23 @@ export class MeetingBatchCoordinator {
 		mic: [],
 		remote: [],
 	}
+	private readonly calibrationHeldHead: Record<AudioTrack, SeamTokenEvidence[]> = {
+		mic: [],
+		remote: [],
+	}
+	private readonly calibrationAuthWatermark: Record<AudioTrack, number | null> = {
+		mic: null,
+		remote: null,
+	}
+	private readonly calibrationAuthRegion: Record<AudioTrack, number | null> = {
+		mic: null,
+		remote: null,
+	}
+	private readonly calibrationPrevTurn: Record<AudioTrack, PreviousAuthoritativeTurnState | null> =
+		{
+			mic: null,
+			remote: null,
+		}
 	private drainingCalibration = false
 	private cooldownUntilMs = 0
 	private consecutiveErrors = 0
@@ -1923,7 +1981,9 @@ export class MeetingBatchCoordinator {
 		const accepted = buf.pushDiarBatch(batch)
 		const hint = buf.getCurrentSpeakerHint()
 		if (accepted) {
-			this.stages[track].setSpeakerHint(hint)
+			if (hint) {
+				this.stages[track].setSpeakerHint(hint)
+			}
 			for (const notify of this.diarWaiters[track]) notify()
 			if (this.realtimeStreams[track].length > 0) {
 				this.maybeAdmitRealtimeTrack(track)
@@ -2316,12 +2376,7 @@ export class MeetingBatchCoordinator {
 		const first = queue[0]!
 		const last = queue[queue.length - 1]!
 		const totalSpan = Math.max(0, last.pcm[1] - first.pcm[0])
-		const speakerSwitched = queue.some((r) => r.speaker !== first.speaker)
-		const readyNow =
-			force ||
-			queue.length >= 2 ||
-			totalSpan >= CALIBRATION_BATCH_MIN_SPAN_SAMPLES ||
-			speakerSwitched
+		const readyNow = force || totalSpan >= CALIBRATION_BATCH_MIN_SPAN_SAMPLES
 
 		if (!readyNow) {
 			if (!this.calibrationTimers[track]) {
@@ -2379,7 +2434,7 @@ export class MeetingBatchCoordinator {
 		}
 	}
 
-	private async runCalibrationBatch(track: AudioTrack): Promise<boolean> {
+	private async runCalibrationBatch(track: AudioTrack, isEndFlush = false): Promise<boolean> {
 		if (this.disposed || this.opts.isDiscarded()) return false
 		const queue = this.pendingCalibrations[track]
 		if (queue.length === 0) return false
@@ -2388,15 +2443,52 @@ export class MeetingBatchCoordinator {
 		if (!provider || this.isProviderOnCooldown()) return false
 
 		// Pack strictly contiguous same-region rows up to <= 28s (never bridge across an already-calibrated gap!)
-		const batch: AdmittedCalibrationRow[] = []
+		const rawBatch: AdmittedCalibrationRow[] = []
 		const first = queue[0]!
 		for (const row of queue) {
 			if (row.region !== first.region) break
-			const prev = batch[batch.length - 1]
+			const prev = rawBatch[rawBatch.length - 1]
 			if (prev) {
 				if (row.windowKey.loSample > prev.windowKey.hiSample) break
 				if (row.pcm[1] - first.pcm[0] > CALIBRATION_BATCH_MAX_SPAN_SAMPLES) break
 			}
+			rawBatch.push(row)
+		}
+		if (rawBatch.length === 0) return false
+
+		// Partition out fenced (human-edited/cited) draft rows so we NEVER overwrite or span across user edits
+		const preFencedIds = this.opts.vault.getCalibrationFencedTurnIds(this.meetingId, rawBatch)
+		if (preFencedIds.has(rawBatch[0]!.turnId)) {
+			let leadingFencedCount = 0
+			while (
+				leadingFencedCount < rawBatch.length &&
+				preFencedIds.has(rawBatch[leadingFencedCount]!.turnId)
+			) {
+				leadingFencedCount += 1
+			}
+			const fencedSlice = rawBatch.slice(0, leadingFencedCount)
+			this.pendingCalibrations[track].splice(0, leadingFencedCount)
+			this.opts.vault.updateCaptureJournalCalibration(
+				this.meetingId,
+				fencedSlice.map((r) => r.windowKey),
+				{ status: 'skipped_fenced' },
+			)
+			const lastFencedHi = fencedSlice[fencedSlice.length - 1]!.pcm[1]
+			this.calibrationPrevTurn[track] = null
+			this.calibrationHeldHead[track] = []
+			if (
+				this.calibrationAuthWatermark[track] === null ||
+				this.calibrationAuthWatermark[track]! < lastFencedHi
+			) {
+				this.calibrationAuthWatermark[track] = lastFencedHi
+			}
+			this.calibrationAuthRegion[track] = first.region
+			return true
+		}
+
+		const batch: AdmittedCalibrationRow[] = []
+		for (const row of rawBatch) {
+			if (preFencedIds.has(row.turnId)) break
 			batch.push(row)
 		}
 		if (batch.length === 0) return false
@@ -2415,7 +2507,19 @@ export class MeetingBatchCoordinator {
 		const buf = this.buffers[track]
 		const batchLo = batch[0]!.pcm[0]
 		const batchHi = batch[batch.length - 1]!.pcm[1]
-		const seg = buf.inspectAuthorizedSegment(batchLo, batchHi, BATCH_LEFT_CONTEXT_SAMPLES)
+		const regionChanged = this.calibrationAuthRegion[track] !== first.region
+		const authW =
+			regionChanged || this.calibrationAuthWatermark[track] === null
+				? batchLo
+				: Math.max(0, Math.min(batchHi, this.calibrationAuthWatermark[track]!))
+		const prevTurnForRun = regionChanged ? null : this.calibrationPrevTurn[track]
+		const isFinalForTrack = isEndFlush && this.pendingCalibrations[track].length <= batch.length
+
+		const seg = buf.inspectAuthorizedSegment(
+			Math.min(batchLo, authW),
+			batchHi,
+			CALIBRATION_LEFT_CONTEXT_SAMPLES,
+		)
 		if (seg.kind === 'muted') {
 			this.pendingCalibrations[track].splice(0, batch.length)
 			this.opts.vault.updateCaptureJournalCalibration(
@@ -2423,8 +2527,11 @@ export class MeetingBatchCoordinator {
 				batch.map((r) => r.windowKey),
 				{ status: 'done' },
 			)
+			this.calibrationAuthWatermark[track] = Math.max(authW, batchHi)
+			this.calibrationAuthRegion[track] = first.region
 			return true
 		}
+
 		const isLocalProvider = LOCAL_BATCH_PROVIDER_IDS.has(provider.id)
 		const sendLo = seg.sendLo
 		// Clamp cloud read window strictly within committed settledThrough so every byte sent to cloud is positively authorized
@@ -2440,6 +2547,7 @@ export class MeetingBatchCoordinator {
 			return false
 		}
 
+		const destinationPolicy = this.opts.getDestinationPolicy()
 		if (
 			!isLocalProvider &&
 			!this.opts.vault.isCloudAudioAllowedForMeeting(this.meetingId, {
@@ -2458,12 +2566,15 @@ export class MeetingBatchCoordinator {
 			return true
 		}
 
+		const batchTurnIds = batch.map((r) => r.turnId)
+		this.opts.onCalibrationState?.({ track, turnIds: batchTurnIds, status: 'calibrating' })
+
 		const audioMs = Math.round(((sendHi - sendLo) * 1000) / TIMELINE_SAMPLE_RATE)
 		const modelLabel = provider.modelName ?? provider.id
 		const telemetryId = this.opts.onTelemetry?.({
 			status: 'running',
 			label: `Batch 精校 (${track === 'mic' ? '我' : '远端'})`,
-			detail: `${(audioMs / 1000).toFixed(1)}s · ${batch.length} 段`,
+			detail: `${(audioMs / 1000).toFixed(1)}s · ${batch.length} 段草稿`,
 			model: modelLabel,
 		})
 		const t0 = performance.now()
@@ -2564,6 +2675,7 @@ export class MeetingBatchCoordinator {
 				if (exhausted) {
 					this.pendingCalibrations[track].splice(0, batch.length)
 				}
+				this.opts.onCalibrationState?.({ track, turnIds: batchTurnIds, status: 'draft' })
 				closeTelemetry({
 					status: 'error',
 					label: `Batch 精校待重试 (${track === 'mic' ? '我' : '远端'})`,
@@ -2572,119 +2684,393 @@ export class MeetingBatchCoordinator {
 				return exhausted
 			}
 
-			const fencedIds = this.opts.vault.getCalibrationFencedTurnIds(this.meetingId, batch)
-			const diarSnapshot = buf.diarEnabled ? buf.snapshotDiarForWindow([sendLo, sendHi]) : null
-			const planned = planBatchCalibrationForTurns({
-				targets: batch.map((r) => ({ ...r, fenced: fencedIds.has(r.turnId) })),
-				mode,
-				sendLo,
-				sendHi,
+			// Step 1: Extract reconciled authoritative sentences aligned to real physical audio watermark
+			const extracted = extractAuthoritativeSentences({
+				track,
 				phrases: res.phrases,
 				timingMode: res.timingMode,
+				sendLo,
+				sendHi,
+				windowHi: batchHi,
+				authWatermark: authW,
+				committedSuffix: regionChanged ? [] : this.calibrationCommittedSuffix[track],
+				heldHead: regionChanged ? [] : this.calibrationHeldHead[track],
+				isEndFlush: isFinalForTrack,
+			})
+
+			// If MAI-2.5 returned zero new speech for a genuinely non-silent mid-meeting window (rare transient empty response),
+			// retry instead of blindly deleting Take 0 drafts; if silent OR already covered on end-flush, cleanly hide stale duplicate draft!
+			const isSilentOrCoveredTail =
+				buf.isVerifiedSilence(authW, batchHi) ||
+				(isFinalForTrack && authW > batchLo) ||
+				res.phrases.length > 0
+			if (extracted.sentences.length === 0 && !isSilentOrCoveredTail) {
+				for (const r of batch) r.retryCount += 1
+				const exhausted = batch.every((r) => r.retryCount >= 3)
+				this.opts.vault.updateCaptureJournalCalibration(
+					this.meetingId,
+					batch.map((r) => r.windowKey),
+					{ status: exhausted ? 'failed' : 'retrying', incrementRetry: true },
+				)
+				if (exhausted) {
+					this.pendingCalibrations[track].splice(0, batch.length)
+				}
+				this.opts.onCalibrationState?.({ track, turnIds: batchTurnIds, status: 'draft' })
+				closeTelemetry({
+					status: 'error',
+					label: `Batch 覆盖不足待重试 (${track === 'mic' ? '我' : '远端'})`,
+					detail: `${batch.length} 段`,
+				})
+				return exhausted
+			}
+
+			// Step 2: Multimodal Decision 2 verdict (strictly gated by cloud_allowed + configured key)
+			let verdict: Decision2WindowVerdict | null = null
+			const d2Client =
+				destinationPolicy === 'cloud_allowed' && extracted.sentences.length > 0
+					? (this.opts.getDecision2Client?.() ?? null)
+					: null
+			if (d2Client) {
+				const d2Controller = new AbortController()
+				this.calibrationAborts[track] = d2Controller
+				try {
+					const d2Lo = Math.max(sendLo, Math.min(authW, extracted.sentences[0]!.loSample))
+					const d2Hi = Math.min(
+						sendHi,
+						Math.max(batchHi, extracted.sentences[extracted.sentences.length - 1]!.hiSample),
+					)
+					const curAudioSlice =
+						d2Hi > d2Lo
+							? await readOpenWavSampleSliceAsync({
+									filePath: writer.path,
+									loSample: d2Lo,
+									hiSample: d2Hi,
+									publishedSamples: buf.writtenThrough,
+								})
+							: slice
+
+					let prevTailWav: Buffer | null = null
+					if (prevTurnForRun && prevTurnForRun.endMs > 0) {
+						const prevEndSample = Math.min(
+							buf.writtenThrough,
+							Math.round((prevTurnForRun.endMs * TIMELINE_SAMPLE_RATE) / 1000),
+						)
+						const prevLoSample = Math.max(0, prevEndSample - CALIBRATION_PREV_TAIL_SAMPLES)
+						if (prevEndSample - prevLoSample >= Math.round(0.35 * TIMELINE_SAMPLE_RATE)) {
+							try {
+								const prevSlice = await readOpenWavSampleSliceAsync({
+									filePath: writer.path,
+									loSample: prevLoSample,
+									hiSample: prevEndSample,
+									publishedSamples: buf.writtenThrough,
+								})
+								prevTailWav = prevSlice.wavBuffer
+							} catch {
+								prevTailWav = null
+							}
+						}
+					}
+
+					verdict = await d2Client.evaluateWindow({
+						track,
+						currentAudioWav: curAudioSlice.wavBuffer,
+						prevTailAudioWav: prevTailWav,
+						prevTailText: prevTurnForRun?.text,
+						prevTurnChars: prevTurnForRun?.chars,
+						prevTurnDurationSec: prevTurnForRun?.durationSec,
+						prevTurnOpen: prevTurnForRun?.isOpen,
+						prevSpeakerLabel: prevTurnForRun?.speaker,
+						sentences: extracted.d2Candidates,
+						glossary: hotwordBase.rawTerms,
+						signal: d2Controller.signal,
+					})
+					this.opts.onDecision2Usage?.({
+						model: verdict.model,
+						inputTokens: verdict.inputTokens,
+						inputBytes: verdict.inputBytes,
+						latencyMs: verdict.latencyMs,
+						status: 'ok',
+					})
+				} catch (d2Err) {
+					this.opts.onDecision2Usage?.({
+						model: d2Client.model,
+						inputTokens: 0,
+						inputBytes: 0,
+						latencyMs: 0,
+						status: 'error',
+					})
+					this.opts.onTelemetry?.({
+						status: 'fallback',
+						label: `Decision 2 降级本地切分 (${track === 'mic' ? '我' : '远端'})`,
+						detail: d2Err instanceof Error ? d2Err.message.slice(0, 120) : String(d2Err),
+						model: d2Client.model,
+					})
+					verdict = null
+				} finally {
+					if (this.calibrationAborts[track] === d2Controller) {
+						this.calibrationAborts[track] = null
+					}
+				}
+			}
+
+			if (this.disposed || this.opts.isDiscarded()) return false
+
+			// Step 3: Plan M-to-N authoritative segments (include +/-4s diarization context for boundary continuity)
+			const diarSnapshot = buf.diarEnabled
+				? buf.snapshotDiarForWindow([
+						Math.max(0, sendLo - 4 * TIMELINE_SAMPLE_RATE),
+						sendHi + 2 * TIMELINE_SAMPLE_RATE,
+					])
+				: null
+			const plan = planAuthoritativeWindow({
+				track,
+				mode,
+				sentences: extracted.sentences,
+				prevTurn: prevTurnForRun,
+				verdict,
 				diarSnapshot,
 				diarEnabledForTrack: buf.diarEnabled,
-				committedSuffix: this.calibrationCommittedSuffix[track],
-				isAcousticSilence: (lo, hi) => buf.isVerifiedSilence(lo, hi),
+				isEndFlush: isFinalForTrack,
 			})
-			this.calibrationCommittedSuffix[track] = planned.committedSuffix
 
-			const uncoveredSet = new Set(planned.uncoveredTurnIds)
-			const fencedSet = new Set(planned.fencedTurnIds)
-
-			let updatedTurns: TranscriptTurn[] = []
-			let skippedTurnIds: string[] = []
-			let revision = 0
-			if (planned.updates.length > 0) {
-				const committed = this.opts.vault.applyBatchCalibrationEdits(this.meetingId, {
-					updates: planned.updates.map((u) => ({
-						...u,
-						provider: provider.id,
-						model: modelLabel,
-					})),
-					resolveSpeaker: this.opts.resolveSpeaker,
-					deferDerived: true,
-				})
-				updatedTurns = committed.updatedTurns
-				skippedTurnIds = committed.skippedTurnIds
-				revision = committed.revision
-			}
-
-			const updatedIdSet = new Set(updatedTurns.map((t) => t.id))
-			const skippedIdSet = new Set([...fencedSet, ...skippedTurnIds])
-			const retryRows: AdmittedCalibrationRow[] = []
-			const windowStatuses = new Map<
-				string,
-				{
-					window: AdmittedCalibrationRow['windowKey']
-					status: 'done' | 'skipped_fenced' | 'retrying' | 'failed'
-					incrementRetry: boolean
-				}
-			>()
-
-			for (const row of batch) {
-				const wKey = `${row.windowKey.track}:${row.windowKey.region}:${row.windowKey.loSample}:${row.windowKey.hiSample}`
-				const cur = windowStatuses.get(wKey)
-				let rowStatus: 'done' | 'skipped_fenced' | 'retrying' | 'failed' = 'done'
-				let incRetry = false
-				if (uncoveredSet.has(row.turnId)) {
-					row.retryCount += 1
-					incRetry = true
-					if (row.retryCount >= 3) {
-						rowStatus = 'failed'
-					} else {
-						rowStatus = 'retrying'
-						retryRows.push(row)
-					}
-				} else if (!updatedIdSet.has(row.turnId) && skippedIdSet.has(row.turnId)) {
-					rowStatus = 'skipped_fenced'
-				}
-				if (!cur) {
-					windowStatuses.set(wKey, {
-						window: row.windowKey,
-						status: rowStatus,
-						incrementRetry: incRetry,
+			// Step 4: Workflow B1b — Gated batched literal cleanup via Magpie group/fast (closed turns only!)
+			const cleanupMap = new Map<string, string>()
+			const cleanupClient = this.opts.getLiteralCleanupClient?.() ?? null
+			if (cleanupClient && !plan.droppedAsNoise) {
+				const cleanupItems: Array<{ id: string; speaker: string; text: string }> = []
+				if (plan.appendToPrev?.closedPrev && plan.appendToPrev.needsCleanup && prevTurnForRun) {
+					cleanupItems.push({
+						id: '__prev__',
+						speaker: prevTurnForRun.speaker,
+						text: plan.appendToPrev.mergedText,
 					})
-				} else if (
-					rowStatus === 'failed' ||
-					(rowStatus === 'retrying' && cur.status !== 'failed')
-				) {
-					cur.status = rowStatus
-					cur.incrementRetry = cur.incrementRetry || incRetry
-				} else if (rowStatus === 'done' && cur.status === 'skipped_fenced') {
-					cur.status = 'done'
+				}
+				plan.newSegments.forEach((segItem, idx) => {
+					if (!segItem.isOpen && segItem.needsCleanup) {
+						cleanupItems.push({
+							id: `seg-${idx}`,
+							speaker: segItem.voice ?? (track === 'mic' ? '我' : '远端'),
+							text: segItem.text,
+						})
+					}
+				})
+
+				if (cleanupItems.length > 0) {
+					const cleanupController = new AbortController()
+					this.calibrationAborts[track] = cleanupController
+					try {
+						const cleanedRes = await cleanupClient.cleanTurns({
+							items: cleanupItems,
+							glossary: hotwordBase.rawTerms,
+							signal: cleanupController.signal,
+						})
+						for (const item of cleanedRes.items) {
+							if (item.changed && item.text.trim()) {
+								cleanupMap.set(item.id, item.text.trim())
+							}
+						}
+						this.opts.onLiteralCleanupUsage?.({
+							model: cleanedRes.model,
+							inputTokens: cleanedRes.inputTokens,
+							outputTokens: cleanedRes.outputTokens,
+							latencyMs: cleanedRes.latencyMs,
+							status: 'ok',
+						})
+					} catch {
+						this.opts.onLiteralCleanupUsage?.({
+							model: cleanupClient.model,
+							inputTokens: 0,
+							outputTokens: 0,
+							latencyMs: 0,
+							status: 'error',
+						})
+					} finally {
+						if (this.calibrationAborts[track] === cleanupController) {
+							this.calibrationAborts[track] = null
+						}
+					}
 				}
 			}
 
-			this.pendingCalibrations[track].splice(0, batch.length)
-			if (retryRows.length > 0) {
-				this.pendingCalibrations[track].unshift(...retryRows)
+			if (this.disposed || this.opts.isDiscarded()) return false
+
+			// Step 5: Re-check fences right before atomic SQLite commit so mid-flight human edits are NEVER clobbered
+			const postFencedIds = this.opts.vault.getCalibrationFencedTurnIds(this.meetingId, batch)
+			const commitBatch: AdmittedCalibrationRow[] = []
+			for (const row of batch) {
+				if (postFencedIds.has(row.turnId)) break
+				commitBatch.push(row)
+			}
+			const fencedTail = batch.slice(commitBatch.length)
+			if (commitBatch.length === 0) {
+				const fencedWindows = new Map<string, AdmittedCalibrationRow['windowKey']>()
+				for (const r of batch) {
+					const key = `${r.windowKey.track}:${r.windowKey.region}:${r.windowKey.loSample}:${r.windowKey.hiSample}`
+					fencedWindows.set(key, r.windowKey)
+				}
+				this.opts.vault.updateCaptureJournalCalibration(
+					this.meetingId,
+					[...fencedWindows.values()],
+					{ status: 'skipped_fenced' },
+				)
+				this.pendingCalibrations[track].splice(0, batch.length)
+				this.calibrationPrevTurn[track] = null
+				this.calibrationHeldHead[track] = []
+				this.calibrationAuthWatermark[track] = Math.max(authW, batchHi)
+				this.calibrationAuthRegion[track] = first.region
+				closeTelemetry({
+					status: 'ok',
+					label: `Batch 精校跳过 (${track === 'mic' ? '我' : '远端'})`,
+					detail: `${batch.length} 段受人工围栏保护`,
+				})
+				return true
 			}
 
-			for (const ws of windowStatuses.values()) {
-				this.opts.vault.updateCaptureJournalCalibration(this.meetingId, [ws.window], {
-					status: ws.status,
-					incrementRetry: ws.incrementRetry,
-				})
+			const commitHi = commitBatch[commitBatch.length - 1]!.pcm[1]
+			const truncatedByFence = commitBatch.length < batch.length
+			const commitNewSegments = plan.droppedAsNoise
+				? []
+				: plan.newSegments
+						.map((sItem, idx) => ({ sItem, idx }))
+						.filter(({ sItem }) => !truncatedByFence || sItem.loSample < commitHi)
+
+			const uniqueJournalWindows = new Map<string, AdmittedCalibrationRow['windowKey']>()
+			for (const r of commitBatch) {
+				const key = `${r.windowKey.track}:${r.windowKey.region}:${r.windowKey.loSample}:${r.windowKey.hiSample}`
+				uniqueJournalWindows.set(key, r.windowKey)
+			}
+
+			const committed = this.opts.vault.applyAuthoritativeBatchWindow(this.meetingId, {
+				track,
+				draftRows: commitBatch.map((r) => ({
+					turnId: r.turnId,
+					blockSeq: r.blockSeq,
+					base: r.base,
+				})),
+				windowPcm: [Math.min(batchLo, authW), commitHi],
+				appendToPrev:
+					plan.appendToPrev && prevTurnForRun
+						? {
+								turnId: plan.appendToPrev.turnId,
+								clipKey: plan.appendToPrev.clipKey,
+								expectedText: prevTurnForRun.text,
+								pieces: plan.appendToPrev.pieces,
+								times: plan.appendToPrev.times,
+								...(cleanupMap.has('__prev__') ? { cleanedText: cleanupMap.get('__prev__') } : {}),
+								hiSample: plan.appendToPrev.hiSample,
+								endMs: plan.appendToPrev.endMs,
+								voice: prevTurnForRun.voice,
+							}
+						: null,
+				newSegments: commitNewSegments.map(({ sItem, idx }) => ({
+					pieces: sItem.pieces,
+					times: sItem.times,
+					...(cleanupMap.has(`seg-${idx}`) ? { cleanedText: cleanupMap.get(`seg-${idx}`) } : {}),
+					loSample: sItem.loSample,
+					hiSample: sItem.hiSample,
+					voice: sItem.voice,
+					...(sItem.speakerOverride ? { speakerOverride: sItem.speakerOverride } : {}),
+					...(sItem.overlap ? { overlap: true } : {}),
+				})),
+				journalUpdates: [...uniqueJournalWindows.values()].map((w) => ({
+					...w,
+					status: 'done' as const,
+				})),
+				resolveSpeaker: this.opts.resolveSpeaker,
+				deferDerived: true,
+			})
+
+			this.pendingCalibrations[track].splice(0, commitBatch.length)
+			if (fencedTail.length > 0 && postFencedIds.has(fencedTail[0]!.turnId)) {
+				let leadingFenced = 0
+				while (
+					leadingFenced < fencedTail.length &&
+					postFencedIds.has(fencedTail[leadingFenced]!.turnId)
+				) {
+					leadingFenced += 1
+				}
+				const fencedSlice = fencedTail.slice(0, leadingFenced)
+				this.pendingCalibrations[track].splice(0, leadingFenced)
+				const fencedWinMap = new Map<string, AdmittedCalibrationRow['windowKey']>()
+				for (const r of fencedSlice) {
+					const key = `${r.windowKey.track}:${r.windowKey.region}:${r.windowKey.loSample}:${r.windowKey.hiSample}`
+					if (!uniqueJournalWindows.has(key)) fencedWinMap.set(key, r.windowKey)
+				}
+				if (fencedWinMap.size > 0) {
+					this.opts.vault.updateCaptureJournalCalibration(
+						this.meetingId,
+						[...fencedWinMap.values()],
+						{ status: 'skipped_fenced' },
+					)
+				}
+				this.calibrationPrevTurn[track] = null
+				this.calibrationHeldHead[track] = []
+				this.calibrationAuthWatermark[track] = Math.max(
+					extracted.nextAuthWatermark,
+					fencedSlice[fencedSlice.length - 1]!.pcm[1],
+				)
+				this.calibrationAuthRegion[track] = first.region
+			} else {
+				this.calibrationAuthWatermark[track] = extracted.nextAuthWatermark
+				this.calibrationAuthRegion[track] = first.region
+				this.calibrationCommittedSuffix[track] = extracted.committedSuffix
+				this.calibrationHeldHead[track] = extracted.heldHead
+			}
+
+			if (!truncatedByFence && committed.lastTurnInfo) {
+				const lastSegOpen =
+					plan.newSegments.length > 0
+						? plan.newSegments[plan.newSegments.length - 1]!.isOpen
+						: plan.appendToPrev
+							? !plan.appendToPrev.closedPrev
+							: false
+				const lastMaiSpeaker =
+					plan.newSegments.length > 0
+						? plan.newSegments[plan.newSegments.length - 1]!.maiSpeaker
+						: (extracted.sentences[extracted.sentences.length - 1]?.maiSpeaker ??
+							prevTurnForRun?.maiSpeaker ??
+							null)
+				this.calibrationPrevTurn[track] = {
+					...committed.lastTurnInfo,
+					track,
+					region: first.region,
+					chars: committed.lastTurnInfo.text.length,
+					durationSec: Math.max(
+						0,
+						(committed.lastTurnInfo.endMs - committed.lastTurnInfo.startMs) / 1000,
+					),
+					isOpen: lastSegOpen,
+					maiSpeaker: lastMaiSpeaker,
+				}
+			} else if (regionChanged || truncatedByFence) {
+				this.calibrationPrevTurn[track] = null
 			}
 
 			const latencyMs = Math.round(performance.now() - t0)
+			const cleanupCount = cleanupMap.size
 			closeTelemetry({
-				status: uncoveredSet.size > 0 && updatedTurns.length === 0 ? 'error' : 'ok',
+				status: 'ok',
 				label:
-					updatedTurns.length > 0
+					committed.updatedTurns.length > 0
 						? `Batch 精校完成 (${track === 'mic' ? '我' : '远端'})`
-						: uncoveredSet.size > 0
-							? `Batch 覆盖不足待重试 (${track === 'mic' ? '我' : '远端'})`
+						: committed.removedTurnIds.length > 0
+							? `Batch 尾段去重收敛 (${track === 'mic' ? '我' : '远端'})`
 							: `Batch 精校跳过 (${track === 'mic' ? '我' : '远端'})`,
-				detail: `${updatedTurns.length} 段 · ${(audioMs / 1000).toFixed(1)}s`,
+				detail: `${batch.length}→${committed.updatedTurns.length} 段 · ${(audioMs / 1000).toFixed(1)}s${verdict ? ' · D2' : ''}${cleanupCount > 0 ? ` · 清理${cleanupCount}` : ''}`,
 			})
 
-			if (updatedTurns.length > 0 || skippedTurnIds.length > 0) {
+			if (
+				committed.updatedTurns.length > 0 ||
+				committed.removedTurnIds.length > 0 ||
+				committed.skippedTurnIds.length > 0
+			) {
 				this.opts.onCalibrated?.({
 					track,
-					revision,
-					updatedTurns,
-					skippedTurnIds,
+					revision: committed.revision,
+					updatedTurns: committed.updatedTurns,
+					removedTurnIds: committed.removedTurnIds,
+					allTurns: committed.allTurns,
+					skippedTurnIds: committed.skippedTurnIds,
 					providerId: provider.id,
 					providerModel: modelLabel,
 					latencyMs,
@@ -2692,8 +3078,9 @@ export class MeetingBatchCoordinator {
 					inputBytes: wavBytes,
 				})
 			}
-			return retryRows.length < batch.length
+			return true
 		} catch (err) {
+			this.opts.onCalibrationState?.({ track, turnIds: batchTurnIds, status: 'draft' })
 			closeTelemetry({
 				status: 'error',
 				label: `Batch 精校异常 (${track === 'mic' ? '我' : '远端'})`,
@@ -2727,7 +3114,7 @@ export class MeetingBatchCoordinator {
 				) {
 					guard += 1
 					let progressed = false
-					const task = this.runCalibrationBatch(tr)
+					const task = this.runCalibrationBatch(tr, true)
 						.then((ok) => {
 							progressed = ok
 						})

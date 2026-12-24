@@ -1864,15 +1864,21 @@ export function composeTimelineWithDiagnostics(
 			})
 		}
 
-		const multiOrDeletedExtSpans: SampleSpan[] = []
+		const multiOrDeletedTakeSpans: SampleSpan[] = []
 		for (const take of activeExternalTakes) {
 			if (take.deleted || (take.turns && take.turns.length > 0)) {
 				emitTakeTurns(take, 'take.external')
-				multiOrDeletedExtSpans.push(take.base)
+				multiOrDeletedTakeSpans.push(take.base)
 			}
 		}
-		if (multiOrDeletedExtSpans.length > 0) {
-			const normMulti = normalizeSpans(multiOrDeletedExtSpans)
+		for (const take of activeAsrTakes) {
+			if (take.deleted || (take.turns && take.turns.length > 0)) {
+				emitTakeTurns(take, 'take.asr')
+				multiOrDeletedTakeSpans.push(take.base)
+			}
+		}
+		if (multiOrDeletedTakeSpans.length > 0) {
+			const normMulti = normalizeSpans(multiOrDeletedTakeSpans)
 			let mIdx = 0
 			for (let idx = 0; idx < resolvedStarts.length; idx++) {
 				const row = resolvedStarts[idx]!
@@ -1892,7 +1898,9 @@ export function composeTimelineWithDiagnostics(
 		const singleExtTakes = activeExternalTakes.filter(
 			(t) => !t.deleted && (!t.turns || t.turns.length === 0),
 		)
-		const singleAsrTakes = activeAsrTakes.filter((t) => !t.deleted)
+		const singleAsrTakes = activeAsrTakes.filter(
+			(t) => !t.deleted && (!t.turns || t.turns.length === 0),
+		)
 
 		for (let idx = 0; idx < resolvedStarts.length; idx++) {
 			if (consumedByMultiTurnTake.has(idx)) continue

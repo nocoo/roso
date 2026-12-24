@@ -130,6 +130,7 @@ import {
 	computeClipBasis,
 	type CutPlan,
 	type DiarSnapshot,
+	estimatePieceSpans,
 	type MediaBlock,
 	msToSamples,
 	type SampleSpan,
@@ -6325,11 +6326,14 @@ export class WorkspaceVault {
 		const validatedById = new Map(validatedTurns.map((t) => [t.id, t]))
 		const pubSeqById = new Map(validatedTurns.map((t, idx) => [t.id, idx + 1]))
 
-		const extClipByTurnId = new Map<string, TimelineClip & { kind: 'take.external' }>()
+		const multiTakeClipByTurnId = new Map<
+			string,
+			TimelineClip & { kind: 'take.external' | 'take.asr' }
+		>()
 		for (const clip of clips) {
-			if (clip.kind === 'take.external' && clip.value.turns) {
+			if ((clip.kind === 'take.external' || clip.kind === 'take.asr') && clip.value.turns) {
 				for (const tt of clip.value.turns) {
-					extClipByTurnId.set(tt.id, clip)
+					multiTakeClipByTurnId.set(tt.id, clip)
 				}
 			}
 		}
@@ -6338,7 +6342,10 @@ export class WorkspaceVault {
 			if (op.op !== 'update_turn' && op.op !== 'delete_turn') return false
 			const diag = diagById.get(op.turnId)
 			if (!diag || diag.afterPiece <= diag.firstPiece) return false
-			if (diag.sourceLane === 'take.external' && !extClipByTurnId.has(op.turnId)) {
+			if (
+				(diag.sourceLane === 'take.external' || diag.sourceLane === 'take.asr') &&
+				!multiTakeClipByTurnId.has(op.turnId)
+			) {
 				return false
 			}
 		}
@@ -6348,16 +6355,19 @@ export class WorkspaceVault {
 				meeting_id, track, lane, clip_key, basis, payload_json
 			) VALUES (?, ?, ?, ?, ?, ?)`,
 		)
-		const mutatedExternalClips = new Map<string, TimelineClip & { kind: 'take.external' }>()
+		const mutatedMultiTakeClips = new Map<
+			string,
+			TimelineClip & { kind: 'take.external' | 'take.asr' }
+		>()
 
 		for (const op of ops) {
 			if (op.op !== 'update_turn' && op.op !== 'delete_turn') continue
-			const extClip = extClipByTurnId.get(op.turnId)
-			if (extClip && extClip.value.turns) {
-				const clipMapKey = `${extClip.track}:${extClip.key}`
-				const curClip = mutatedExternalClips.get(clipMapKey) ?? {
-					...extClip,
-					value: structuredClone(extClip.value),
+			const takeClip = multiTakeClipByTurnId.get(op.turnId)
+			if (takeClip && takeClip.value.turns) {
+				const clipMapKey = `${takeClip.track}:${takeClip.kind}:${takeClip.key}`
+				const curClip = mutatedMultiTakeClips.get(clipMapKey) ?? {
+					...takeClip,
+					value: structuredClone(takeClip.value),
 				}
 				if (op.op === 'delete_turn') {
 					curClip.value.turns = (curClip.value.turns ?? []).filter((tt) => tt.id !== op.turnId)
@@ -6403,7 +6413,7 @@ export class WorkspaceVault {
 						curClip.value.turns = nextTurns
 					}
 				}
-				mutatedExternalClips.set(clipMapKey, curClip)
+				mutatedMultiTakeClips.set(clipMapKey, curClip)
 				continue
 			}
 
@@ -6514,11 +6524,11 @@ export class WorkspaceVault {
 			}
 		}
 
-		for (const clip of mutatedExternalClips.values()) {
+		for (const clip of mutatedMultiTakeClips.values()) {
 			upsertLane.run(
 				meetingId,
 				clip.track,
-				'take.external',
+				clip.kind,
 				clip.key,
 				computeClipBasis(clip.value),
 				JSON.stringify(clip.value),
@@ -7415,7 +7425,12 @@ export class WorkspaceVault {
 				 FROM transcript_turns
 				 WHERE meeting_id = ? AND id GLOB 't-[0-9]*'`,
 			).get(meetingId) as { m: number }
-			let turnIdCounter = Math.max(rowSeq, Number(maxIdRow.m))
+			const maxJournalIdRow = this.stmt(
+				`SELECT COALESCE(MAX(CAST(SUBSTR(j.value, 3) AS INTEGER)), 0) AS m
+				 FROM meeting_capture_journal cj, json_each(cj.turn_ids_json) j
+				 WHERE cj.meeting_id = ? AND j.value GLOB 't-[0-9]*'`,
+			).get(meetingId) as { m: number }
+			let turnIdCounter = Math.max(rowSeq, blockSeq, Number(maxIdRow.m), Number(maxJournalIdRow.m))
 			const allocateTurnId = () => `t-${String(++turnIdCounter).padStart(3, '0')}`
 
 			const insertBlock = this.stmt(
@@ -8789,6 +8804,640 @@ export class WorkspaceVault {
 	}
 
 	/**
+	 * Authoritative window-level M-to-N Workflow-B1 commit:
+	 * Replaces a contiguous unfenced span of Take 0 draft rows `[baseLo, baseHi)` with M authoritative
+	 * MAI-2.5 + Decision 2 turns inside a single non-destructive `take.asr` clip (or `deleted: true`
+	 * when noise-only / fully merged into the previous authoritative turn), optionally stitching an
+	 * open mid-sentence tail onto the preceding unfenced `take.asr` clip with optimistic text locking.
+	 */
+	applyAuthoritativeBatchWindow(
+		meetingId: string,
+		input: {
+			track: AudioTrack
+			draftRows: ReadonlyArray<{
+				turnId: string
+				blockSeq: number
+				base: [number, number]
+			}>
+			windowPcm: SampleSpan
+			appendToPrev?: {
+				turnId: string
+				clipKey: string
+				expectedText: string
+				pieces: string[]
+				times: SampleSpan[]
+				cleanedText?: string
+				hiSample: number
+				endMs: number
+				voice?: string | null
+				speakerOverride?: string
+			} | null
+			newSegments: ReadonlyArray<{
+				pieces: string[]
+				times: SampleSpan[]
+				cleanedText?: string
+				loSample: number
+				hiSample: number
+				voice: string | null
+				speakerOverride?: string
+				overlap?: boolean
+			}>
+			journalUpdates?: ReadonlyArray<{
+				track: AudioTrack
+				region: number
+				loSample: number
+				hiSample: number
+				status: 'pending' | 'retrying' | 'done' | 'skipped_fenced' | 'failed'
+				incrementRetry?: boolean
+			}>
+			resolveSpeaker?: (info: {
+				track: AudioTrack
+				voice: string | null
+				speakerOverride?: string
+			}) => string
+			deferDerived?: boolean
+		},
+	): {
+		revision: number
+		updatedTurns: TranscriptTurn[]
+		removedTurnIds: string[]
+		skippedTurnIds: string[]
+		allTurns: TranscriptTurn[]
+		lastTurnInfo: {
+			turnId: string
+			clipKey: string
+			text: string
+			speaker: string
+			voice: string | null
+			startMs: number
+			endMs: number
+		} | null
+	} {
+		const ctx = this.getLiveTurnContext(meetingId)
+		if (!ctx || input.draftRows.length === 0) {
+			return {
+				revision: 0,
+				updatedTurns: [],
+				removedTurnIds: [],
+				skippedTurnIds: [],
+				allTurns: [],
+				lastTurnInfo: null,
+			}
+		}
+
+		const deferDerived = input.deferDerived !== false
+		const sortedDrafts = [...input.draftRows].sort((a, b) => a.base[0] - b.base[0])
+		const baseLo = sortedDrafts[0]!.base[0]
+		const baseHi = sortedDrafts[sortedDrafts.length - 1]!.base[1]
+		const draftIds = sortedDrafts.map((d) => d.turnId)
+
+		const updatedTurns: TranscriptTurn[] = []
+		const removedTurnIds: string[] = []
+		const skippedTurnIds: string[] = []
+		let allTurns: TranscriptTurn[] = []
+		let nextRevision = 0
+		let lastTurnInfo: {
+			turnId: string
+			clipKey: string
+			text: string
+			speaker: string
+			voice: string | null
+			startMs: number
+			endMs: number
+		} | null = null
+
+		this.transaction(() => {
+			const nowIso = new Date().toISOString()
+			const checkIds = [...draftIds]
+			if (input.appendToPrev?.turnId) checkIds.push(input.appendToPrev.turnId)
+			const citedTurns = new Set<string>()
+			if (checkIds.length > 0) {
+				const ph = checkIds.map(() => '?').join(', ')
+				const annRows = this.db
+					.prepare(
+						`SELECT target_id FROM annotations
+						 WHERE meeting_id = ? AND scope = 'transcript' AND target_id IN (${ph})`,
+					)
+					.all(meetingId, ...checkIds) as Array<{ target_id: string }>
+				for (const r of annRows) citedTurns.add(String(r.target_id))
+
+				const wsRow = this.stmt(
+					'SELECT workspace_json FROM meeting_documents WHERE meeting_id = ?',
+				).get(meetingId) as { workspace_json?: string | null } | undefined
+				if (wsRow?.workspace_json) {
+					try {
+						const ws = JSON.parse(wsRow.workspace_json) as WorkspaceDocument
+						const checkSet = new Set(checkIds)
+						for (const node of ws.timelineNodes ?? []) {
+							for (const blk of node.blocks ?? []) {
+								for (const anchor of blk.anchors ?? []) {
+									if (checkSet.has(anchor)) citedTurns.add(anchor)
+								}
+							}
+						}
+					} catch {
+						// ignore malformed workspace JSON
+					}
+				}
+			}
+
+			// Verify none of the target draft rows are fenced by user/external/take overrides or citations
+			const overrideRows = this.stmt(
+				`SELECT lane, clip_key, payload_json
+				 FROM meeting_timeline_lanes
+				 WHERE meeting_id = ? AND track = ?
+				   AND lane IN ('cut.user', 'text.user', 'take.asr', 'take.external')`,
+			).all(meetingId, input.track) as Array<{
+				lane: TimelineLaneKind
+				clip_key: string
+				payload_json: string
+			}>
+
+			let draftSpanFenced = draftIds.some((id) => citedTurns.has(id))
+			if (!draftSpanFenced) {
+				for (const row of overrideRows) {
+					try {
+						const parsed = JSON.parse(row.payload_json) as { base?: unknown }
+						if (!Array.isArray(parsed.base) || parsed.base.length !== 2) continue
+						const cb0 = Number(parsed.base[0])
+						const cb1 = Number(parsed.base[1])
+						if (cb0 < baseHi && baseLo < cb1) {
+							draftSpanFenced = true
+							break
+						}
+					} catch {
+						// ignore corrupt clip JSON
+					}
+				}
+			}
+
+			if (draftSpanFenced) {
+				for (const id of draftIds) skippedTurnIds.push(id)
+				if (input.journalUpdates && input.journalUpdates.length > 0) {
+					const jStmt = this.stmt(
+						`UPDATE meeting_capture_journal
+						 SET calibration_status = 'skipped_fenced', updated_at = ?
+						 WHERE meeting_id = ? AND track = ? AND region = ? AND lo_sample = ? AND hi_sample = ?`,
+					)
+					for (const ju of input.journalUpdates) {
+						jStmt.run(nowIso, meetingId, ju.track, ju.region, ju.loSample, ju.hiSample)
+					}
+				}
+				return
+			}
+
+			const upsertLane = this.stmt(
+				`INSERT OR REPLACE INTO meeting_timeline_lanes (
+					meeting_id, track, lane, clip_key, basis, payload_json
+				) VALUES (?, ?, ?, ?, ?, ?)`,
+			)
+
+			// Verify existing draft rows in transcript_turns and capture their sequence anchor
+			const phDrafts = draftIds.map(() => '?').join(', ')
+			const existingDraftRows = this.db
+				.prepare(
+					`SELECT id, seq, speaker FROM transcript_turns
+					 WHERE meeting_id = ? AND id IN (${phDrafts})
+					 ORDER BY seq ASC`,
+				)
+				.all(meetingId, ...draftIds) as Array<{ id: string; seq: number; speaker: string }>
+
+			if (existingDraftRows.length === 0) {
+				for (const id of draftIds) skippedTurnIds.push(id)
+				return
+			}
+
+			const minDraftSeq = existingDraftRows[0]!.seq
+			const maxDraftSeq = existingDraftRows[existingDraftRows.length - 1]!.seq
+
+			// Phase 1: Optional stitch into preceding unfenced authoritative `take.asr` turn
+			const effectiveNewSegments = [...input.newSegments]
+			if (input.appendToPrev) {
+				const prev = input.appendToPrev
+				const prevFenced = citedTurns.has(prev.turnId)
+				const prevRow = !prevFenced
+					? (this.stmt(
+							`SELECT id, speaker, at_clock, start_ms, end_ms, text, overlap, paralinguistics_json
+							 FROM transcript_turns
+							 WHERE meeting_id = ? AND id = ?`,
+						).get(meetingId, prev.turnId) as
+							| {
+									id: string
+									speaker: string
+									at_clock: string
+									start_ms: number
+									end_ms: number
+									text: string
+									overlap: number
+									paralinguistics_json: string | null
+							  }
+							| undefined)
+					: undefined
+				const prevClipRow = !prevFenced
+					? overrideRows.find((r) => r.lane === 'take.asr' && r.clip_key === prev.clipKey)
+					: undefined
+
+				let stitchedPrev = false
+				if (prevRow && prevClipRow && prevRow.text.trim() === prev.expectedText.trim()) {
+					try {
+						const prevClip = JSON.parse(prevClipRow.payload_json) as AlternateTakeClip
+						const prevTurns = prevClip.turns ?? []
+						const lastIdx = prevTurns.length - 1
+						const lastTt = lastIdx >= 0 ? prevTurns[lastIdx] : undefined
+						if (lastTt && lastTt.id === prev.turnId) {
+							const prefixPieces = prevClip.pieces.slice(0, lastTt.first)
+							const prefixTimes = prevClip.times.slice(0, lastTt.first)
+							const oldLastPieces = prevClip.pieces.slice(lastTt.first, lastTt.after)
+							const oldLastTimes = prevClip.times.slice(lastTt.first, lastTt.after)
+							const prevLoSample = oldLastTimes[0]?.[0] ?? msToSamples(prevRow.start_ms)
+
+							let mergedPieces: string[]
+							let mergedTimes: SampleSpan[]
+							if (prev.cleanedText?.trim()) {
+								mergedPieces = tokenizeLosslessPieces(prev.cleanedText.trim())
+								mergedTimes = estimatePieceSpans(
+									mergedPieces,
+									[],
+									[prevLoSample, Math.max(prevLoSample + 1, prev.hiSample)],
+								)
+							} else {
+								mergedPieces = [...oldLastPieces]
+								if (mergedPieces.length > 0 && prev.pieces.length > 0) {
+									const lastP = mergedPieces[mergedPieces.length - 1]!
+									const firstN = prev.pieces[0]!
+									// Repair spurious window-edge period when stitching lowercase continuation
+									let adjustedLast = lastP
+									if (/^[a-z]/.test(firstN.trim()) && /(?<!\.\.)\.\s*$/.test(adjustedLast)) {
+										adjustedLast = adjustedLast.replace(
+											/(?<!\.\.)\.\s*$/,
+											/^(?:and|but|so|or|because|which|while|though|although)\b/i.test(
+												firstN.trim(),
+											)
+												? ','
+												: '',
+										)
+									}
+									const pc = adjustedLast[adjustedLast.length - 1] ?? ''
+									const nc = firstN[0] ?? ''
+									if (
+										!/\s$/.test(adjustedLast) &&
+										!/^\s/.test(firstN) &&
+										((/[A-Za-z0-9.,!?;:%)\]"']/.test(pc) && /[A-Za-z0-9($["']/.test(nc)) ||
+											(/[A-Za-z0-9]/.test(pc) && /[\u3400-\u9fff]/.test(nc)) ||
+											(/[\u3400-\u9fff]/.test(pc) && /[A-Za-z0-9]/.test(nc)))
+									) {
+										adjustedLast = `${adjustedLast} `
+									}
+									mergedPieces[mergedPieces.length - 1] = adjustedLast
+								}
+								for (const p of prev.pieces) mergedPieces.push(p)
+								mergedTimes = [...oldLastTimes, ...prev.times]
+							}
+
+							const mergedText = mergedPieces.join('').trim()
+							if (mergedText) {
+								const nextEndMs = Math.max(prevRow.end_ms, prev.endMs)
+								const nextTurns = prevTurns.map((tt, idx) =>
+									idx === lastIdx
+										? {
+												...tt,
+												first: prefixPieces.length,
+												after: prefixPieces.length + mergedPieces.length,
+												endMs: nextEndMs,
+												refined: true,
+											}
+										: tt,
+								)
+								const nextClip: AlternateTakeClip = {
+									...prevClip,
+									pcm: [prevClip.pcm[0], Math.max(prevClip.pcm[1], prev.hiSample)],
+									pieces: [...prefixPieces, ...mergedPieces],
+									times: [...prefixTimes, ...mergedTimes],
+									turns: nextTurns,
+								}
+								upsertLane.run(
+									meetingId,
+									input.track,
+									'take.asr',
+									prev.clipKey,
+									computeClipBasis(nextClip),
+									JSON.stringify(nextClip),
+								)
+								this.stmt(
+									`UPDATE transcript_turns
+									 SET text = ?, end_ms = ?, translation = NULL, refined = 1
+									 WHERE meeting_id = ? AND id = ?`,
+								).run(mergedText, nextEndMs, meetingId, prev.turnId)
+
+								const stitchedTurn: TranscriptTurn = {
+									id: prev.turnId,
+									at: prevRow.at_clock,
+									track: input.track,
+									speaker: prevRow.speaker,
+									text: mergedText,
+									startMs: prevRow.start_ms,
+									endMs: nextEndMs,
+									final: true,
+									refined: true,
+									...(prevRow.overlap !== 0 ? { overlap: true } : {}),
+								}
+								updatedTurns.push(stitchedTurn)
+								lastTurnInfo = {
+									turnId: prev.turnId,
+									clipKey: prev.clipKey,
+									text: mergedText,
+									speaker: prevRow.speaker,
+									voice: lastTt.voice ?? null,
+									startMs: prevRow.start_ms,
+									endMs: nextEndMs,
+								}
+								stitchedPrev = true
+							}
+						}
+					} catch {
+						stitchedPrev = false
+					}
+				}
+
+				if (!stitchedPrev && prev.pieces.length > 0) {
+					// Previous turn was fenced or edited mid-flight: preserve words as leading segment in new clip!
+					const loS = prev.times[0]?.[0] ?? input.windowPcm[0]
+					effectiveNewSegments.unshift({
+						pieces: prev.pieces,
+						times: prev.times,
+						loSample: loS,
+						hiSample: prev.hiSample,
+						voice: prev.voice ?? null,
+						...(prev.speakerOverride ? { speakerOverride: prev.speakerOverride } : {}),
+					})
+				}
+			}
+
+			// Phase 2: Write ONE disjoint `take.asr` clip covering [baseLo, baseHi)
+			const clipKey = `asr-win-${baseLo}-${baseHi}`
+			const flatPieces: string[] = []
+			const flatTimes: SampleSpan[] = []
+			const takeTurns: AlternateTakeTurn[] = []
+			const materializedTurns: Array<{
+				turn: TranscriptTurn
+				voice: string | null
+			}> = []
+
+			for (let sIdx = 0; sIdx < effectiveNewSegments.length; sIdx++) {
+				const seg = effectiveNewSegments[sIdx]!
+				let segPieces: string[]
+				let segTimes: SampleSpan[]
+				if (seg.cleanedText?.trim()) {
+					segPieces = tokenizeLosslessPieces(seg.cleanedText.trim())
+					segTimes = estimatePieceSpans(
+						segPieces,
+						[],
+						[seg.loSample, Math.max(seg.loSample + 1, seg.hiSample)],
+					)
+				} else {
+					segPieces = seg.pieces
+					segTimes = seg.times
+				}
+				const cleanText = segPieces.join('').trim()
+				if (!cleanText || segPieces.length === 0) continue
+
+				const firstIdx = flatPieces.length
+				for (let i = 0; i < segPieces.length; i++) {
+					flatPieces.push(segPieces[i]!)
+					flatTimes.push(segTimes[i] ?? [seg.loSample, seg.hiSample])
+				}
+				const afterIdx = flatPieces.length
+				const loS = segTimes[0]?.[0] ?? seg.loSample
+				const hiS = segTimes[segTimes.length - 1]?.[1] ?? seg.hiSample
+				const startMs = samplesToStartMs(loS)
+				const endMs = Math.max(startMs, samplesToEndMs(hiS))
+				const atClock = formatTurnClock(startMs)
+				const speaker = input.resolveSpeaker
+					? input.resolveSpeaker({
+							track: input.track,
+							voice: seg.voice,
+							speakerOverride: seg.speakerOverride,
+						})
+					: seg.speakerOverride?.trim() ||
+						seg.voice?.trim() ||
+						(input.track === 'mic' ? '我' : '远端')
+
+				// Reuse replaced draft turn IDs when available so single-turn replacements keep stable DOM keys
+				const turnId =
+					sIdx < existingDraftRows.length ? existingDraftRows[sIdx]!.id : `t-auth-${baseLo}-${sIdx}`
+
+				takeTurns.push({
+					id: turnId,
+					first: firstIdx,
+					after: afterIdx,
+					speaker,
+					voice: seg.voice,
+					refined: true,
+					startMs,
+					endMs,
+					...(seg.overlap ? { overlap: true } : {}),
+				})
+				materializedTurns.push({
+					voice: seg.voice,
+					turn: {
+						id: turnId,
+						at: atClock,
+						track: input.track,
+						speaker,
+						text: cleanText,
+						startMs,
+						endMs,
+						final: true,
+						refined: true,
+						...(seg.overlap ? { overlap: true } : {}),
+					},
+				})
+			}
+
+			const takeClip: AlternateTakeClip =
+				takeTurns.length === 0
+					? {
+							base: [baseLo, baseHi],
+							pcm: input.windowPcm,
+							pieces: [],
+							times: [],
+							deleted: true,
+						}
+					: {
+							base: [baseLo, baseHi],
+							pcm: input.windowPcm,
+							pieces: flatPieces,
+							times: flatTimes,
+							turns: takeTurns,
+						}
+
+			upsertLane.run(
+				meetingId,
+				input.track,
+				'take.asr',
+				clipKey,
+				computeClipBasis(takeClip),
+				JSON.stringify(takeClip),
+			)
+
+			// Phase 3: Atomically replace draft rows in transcript_turns with strictly ordered seq values
+			const reusedIds = new Set(materializedTurns.map((m) => m.turn.id))
+			for (const dr of existingDraftRows) {
+				if (!reusedIds.has(dr.id)) removedTurnIds.push(dr.id)
+			}
+
+			this.db
+				.prepare(`DELETE FROM transcript_turns WHERE meeting_id = ? AND id IN (${phDrafts})`)
+				.run(meetingId, ...draftIds)
+
+			if (materializedTurns.length > existingDraftRows.length) {
+				const extra = materializedTurns.length - existingDraftRows.length
+				this.stmt(`UPDATE transcript_turns SET seq = seq + ? WHERE meeting_id = ? AND seq > ?`).run(
+					extra,
+					meetingId,
+					maxDraftSeq,
+				)
+			}
+
+			const insertTurn = this.stmt(
+				`INSERT INTO transcript_turns (
+					meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms,
+					text, translation, is_final, refined, overlap, paralinguistics_json
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, 1, ?, NULL)`,
+			)
+
+			for (let i = 0; i < materializedTurns.length; i++) {
+				const { turn, voice } = materializedTurns[i]!
+				const seq = minDraftSeq + i
+				insertTurn.run(
+					meetingId,
+					turn.id,
+					seq,
+					turn.track,
+					turn.speaker,
+					turn.at,
+					turn.startMs,
+					turn.endMs,
+					turn.text,
+					turn.overlap ? 1 : 0,
+				)
+				updatedTurns.push(turn)
+				lastTurnInfo = {
+					turnId: turn.id,
+					clipKey,
+					text: turn.text,
+					speaker: turn.speaker,
+					voice,
+					startMs: turn.startMs,
+					endMs: turn.endMs,
+				}
+			}
+
+			if (input.journalUpdates && input.journalUpdates.length > 0) {
+				const jStmt = this.stmt(
+					`UPDATE meeting_capture_journal
+					 SET calibration_status = ?, retry_count = retry_count + ?, updated_at = ?
+					 WHERE meeting_id = ? AND track = ? AND region = ? AND lo_sample = ? AND hi_sample = ?`,
+				)
+				for (const ju of input.journalUpdates) {
+					jStmt.run(
+						ju.status,
+						ju.incrementRetry ? 1 : 0,
+						nowIso,
+						meetingId,
+						ju.track,
+						ju.region,
+						ju.loSample,
+						ju.hiSample,
+					)
+				}
+			}
+
+			const countRow = this.stmt(
+				'SELECT COUNT(*) AS cnt FROM transcript_turns WHERE meeting_id = ?',
+			).get(meetingId) as { cnt: number } | undefined
+			const totalTurnCount = Number(countRow?.cnt ?? 0)
+			const lastTurnRow = this.stmt(
+				'SELECT text FROM transcript_turns WHERE meeting_id = ? ORDER BY seq DESC LIMIT 1',
+			).get(meetingId) as { text: string } | undefined
+			const nextSnippet = lastTurnRow?.text ? lastTurnRow.text.slice(0, 90) : ctx.snippet
+
+			this.stmt(
+				`UPDATE meetings
+				 SET snippet = ?, turn_count = ?, transcript_revision = transcript_revision + 1, updated_at = ?
+				 WHERE id = ?`,
+			).run(nextSnippet, totalTurnCount, nowIso, meetingId)
+
+			if (deferDerived) {
+				this.ftsDirtyMeetings.add(meetingId)
+				this.transcriptMdDirtyMeetings.add(meetingId)
+			} else {
+				this.ftsDirtyMeetings.delete(meetingId)
+				this.refreshFtsForMeeting(meetingId)
+			}
+			this.markSyncDirty('meeting', meetingId, 'upsert', false, true)
+
+			const revRow = this.stmt('SELECT transcript_revision FROM meetings WHERE id = ?').get(
+				meetingId,
+			) as { transcript_revision: number } | undefined
+			nextRevision = Number(revRow?.transcript_revision ?? 0)
+
+			if (removedTurnIds.length > 0 || materializedTurns.length !== existingDraftRows.length) {
+				const turnRows = this.stmt(
+					`SELECT id, track, speaker, at_clock, start_ms, end_ms, text, translation,
+					        is_final, refined, overlap, paralinguistics_json
+					 FROM transcript_turns
+					 WHERE meeting_id = ?
+					 ORDER BY seq ASC`,
+				).all(meetingId) as Record<string, unknown>[]
+				allTurns = turnRows.map(mapTurnRow)
+			}
+		})
+
+		if (updatedTurns.length > 0 || removedTurnIds.length > 0) {
+			const removedSet = new Set(removedTurnIds)
+			const updatedById = new Map(updatedTurns.map((t) => [t.id, t]))
+			if (allTurns.length > 0) {
+				ctx.recentTurns = allTurns.slice(-8)
+				ctx.turnCount = allTurns.length
+				ctx.recentFinalByTrack.mic = allTurns
+					.filter((t) => t.track === 'mic')
+					.slice(-8)
+					.map((turn, idx) => ({ seq: idx + 1, turn }))
+				ctx.recentFinalByTrack.remote = allTurns
+					.filter((t) => t.track === 'remote')
+					.slice(-8)
+					.map((turn, idx) => ({ seq: idx + 1, turn }))
+			} else {
+				ctx.recentTurns = ctx.recentTurns
+					.filter((t) => !removedSet.has(t.id))
+					.map((t) => updatedById.get(t.id) ?? t)
+				for (const tr of ['mic', 'remote'] as const) {
+					ctx.recentFinalByTrack[tr] = ctx.recentFinalByTrack[tr]
+						.filter((e) => !removedSet.has(e.turn.id))
+						.map((e) => {
+							const u = updatedById.get(e.turn.id)
+							return u ? { ...e, turn: u } : e
+						})
+				}
+			}
+			const latestUpdated = updatedTurns[updatedTurns.length - 1]
+			if (latestUpdated?.text) {
+				ctx.snippet = latestUpdated.text.slice(0, 90)
+			}
+		}
+
+		return {
+			revision: nextRevision,
+			updatedTurns,
+			removedTurnIds,
+			skippedTurnIds,
+			allTurns,
+			lastTurnInfo,
+		}
+	}
+
+	/**
 	 * Atomically upsert/delete NLE lane clips and re-project transcript_turns via composeTimeline.
 	 */
 	applyTimelineClipEdits(
@@ -9378,16 +10027,18 @@ export class WorkspaceVault {
 				) VALUES (?, ?, ?, ?, ?, ?)`,
 			)
 
-			const externalUpdatedIds = new Set<string>()
+			const fencedIds = source === 'ai' ? this.getFencedTurnIds(meetingId) : null
+			const multiTakeUpdatedIds = new Set<string>()
 			for (const clip of clips) {
-				if (clip.kind === 'take.external' && clip.value.turns) {
-					if (source === 'ai') continue // AI never overwrites external takes
+				if ((clip.kind === 'take.external' || clip.kind === 'take.asr') && clip.value.turns) {
+					if (source === 'ai' && clip.kind === 'take.external') continue // AI never overwrites external takes
 					let touched = false
 					const nextTakeTurns = clip.value.turns.map((tt) => {
 						const nextSpeaker = byId.get(tt.id)
 						if (!nextSpeaker || tt.speaker === nextSpeaker) return tt
+						if (source === 'ai' && fencedIds?.has(tt.id)) return tt
 						touched = true
-						externalUpdatedIds.add(tt.id)
+						multiTakeUpdatedIds.add(tt.id)
 						return { ...tt, speaker: nextSpeaker }
 					})
 					if (touched) {
@@ -9404,7 +10055,6 @@ export class WorkspaceVault {
 				}
 			}
 
-			const fencedIds = source === 'ai' ? this.getFencedTurnIds(meetingId) : null
 			let appliedCount = 0
 			for (const item of updates) {
 				const diag = diagById.get(item.id)
@@ -9420,7 +10070,7 @@ export class WorkspaceVault {
 				updateStmt.run(item.speaker, meetingId, item.id)
 				appliedCount += 1
 
-				if (diag && !externalUpdatedIds.has(item.id) && diag.afterPiece > diag.firstPiece) {
+				if (diag && !multiTakeUpdatedIds.has(item.id) && diag.afterPiece > diag.firstPiece) {
 					const targetLane: TimelineLaneKind = source === 'ai' ? 'cut.ai' : 'cut.user'
 					const keyPrefix = source === 'ai' ? 'ai-spk-' : 'u-spk-'
 					const plan: CutPlan = {
@@ -9515,11 +10165,11 @@ export class WorkspaceVault {
 				) VALUES (?, ?, ?, ?, ?, ?)`,
 			)
 
-			// Update external takes in place if the edited turn originated from take.external
-			const externalUpdatedIds = new Set<string>()
+			// Update multi-turn takes in place if the edited turn originated from take.external or take.asr
+			const multiTakeUpdatedIds = new Set<string>()
 			for (const clip of clips) {
-				if (clip.kind === 'take.external' && clip.value.turns) {
-					if (source === 'ai') continue
+				if ((clip.kind === 'take.external' || clip.kind === 'take.asr') && clip.value.turns) {
+					if (source === 'ai' && clip.kind === 'take.external') continue
 					let touched = false
 					const nextPieces: string[] = []
 					const nextTimes: SampleSpan[] = []
@@ -9532,7 +10182,7 @@ export class WorkspaceVault {
 						const firstIdx = nextPieces.length
 						if (edit) {
 							touched = true
-							externalUpdatedIds.add(tt.id)
+							multiTakeUpdatedIds.add(tt.id)
 							const tok = tokenizeLosslessPieces(edit.text)
 							for (const p of tok) {
 								nextPieces.push(p)
@@ -9582,7 +10232,7 @@ export class WorkspaceVault {
 				if (source === 'ai' && diag?.sourceLane === 'take.external') continue
 				const writesTextUser =
 					Boolean(diag) &&
-					!externalUpdatedIds.has(item.id) &&
+					!multiTakeUpdatedIds.has(item.id) &&
 					(diag?.afterPiece ?? 0) > (diag?.firstPiece ?? 0)
 				// Match composeTimeline projection strictly: any text.user clip composes refined = true
 				const effectiveRefined = writesTextUser

@@ -745,8 +745,8 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			assert.equal(take0Turns[0]?.text, '第一段实时流式文字没有标点')
 			assert.equal(vault.getCaptureJournalState(mtg.id).hasPendingCalibration, true)
 
-			// 2. While Batch #1 is still blocked on calGate, emit a SECOND fast Take 0 (~7s + pause) -> admits immediately!
-			for (let i = 0; i < 7; i++) {
+			// 2. While Batch #1 is still blocked on calGate, emit a SECOND fast Take 0 (~13s + pause, crossing 20s B1 span) -> admits immediately!
+			for (let i = 0; i < 13; i++) {
 				orch.ingestPcmFrame(mtg.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
 			}
 			emitRemote({
@@ -755,7 +755,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				speakerLabel: '远端',
 				text: '第二段继续实时上屏绝不卡顿',
 				startMs: 7500,
-				endMs: 14_500,
+				endMs: 20_500,
 			})
 			orch.ingestPcmFrame(mtg.id, 'remote', createSilence(Math.round(0.5 * TIMELINE_SAMPLE_RATE)))
 			await calStartedP
@@ -972,18 +972,18 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				'authorized',
 			)
 
-			// 2. P0 #4: Missing writer while Take 0 rows enqueue for B1 calibration MUST NOT microtask-spin
+			// 2. P0 #4: Missing writer while Take 0 rows enqueue for B1 calibration (>=20s span) MUST NOT microtask-spin
 			coord.pushAuthorizedPcm(
 				'remote',
-				createTone(7 * TIMELINE_SAMPLE_RATE),
-				32_000 + 7 * TIMELINE_SAMPLE_RATE,
+				createTone(10 * TIMELINE_SAMPLE_RATE),
+				32_000 + 10 * TIMELINE_SAMPLE_RATE,
 			)
 			coord.pushStreamDelta('remote', '第一句完整内容结束。', 1)
 			await new Promise((r) => setTimeout(r, 10))
 			coord.pushAuthorizedPcm(
 				'remote',
-				createTone(7 * TIMELINE_SAMPLE_RATE),
-				32_000 + 14 * TIMELINE_SAMPLE_RATE,
+				createTone(11 * TIMELINE_SAMPLE_RATE),
+				32_000 + 21 * TIMELINE_SAMPLE_RATE,
 			)
 			coord.pushStreamDelta('remote', '第二句完整内容结束。', 1)
 			// Let event loop turn cleanly (would hang/OOM if microtask spin existed!)
@@ -1301,7 +1301,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			)
 			coordLegacy.dispose()
 
-			// 2. Non-contiguous B1 retry packing splits rows 1 & 3 into separate Batch calls without spanning row 2
+			// 2. Fenced middle Take 0 row splits authoritative B1 packing into separate disjoint calls without spanning row 2
 			const mtgContig = vault.createMeeting({ title: 'Contiguous B1 Packing', mode: 'remote' })
 			const wavPath = vault.audioPath(mtgContig.dirName, 'remote')
 			const writer = new IncrementalWavWriter(wavPath, TIMELINE_SAMPLE_RATE, 1)
@@ -1324,23 +1324,6 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 						const samples = Math.max(0, (opts.audioBuffer.length - 44) / 2)
 						const durMs = Math.round((samples / TIMELINE_SAMPLE_RATE) * 1000)
 						seenDurationsMs.push(durMs)
-						if (batchCall === 1) {
-							// Cover ONLY row 2 ([7s, 14s)) so rows 1 ([0, 7s)) & 3 ([14s, 21s)) stay non-contiguous retrying!
-							return {
-								provider: 'larky-mai',
-								model: 'MAI-Transcribe-2.5',
-								timingMode: 'exact_word',
-								phrases: [
-									{
-										speaker: 1,
-										offsetMs: 7_000,
-										durationMs: 6_800,
-										text: '第二段已精校完成。',
-										words: [{ text: '第二段已精校完成。', offsetMs: 7_000, durationMs: 6_800 }],
-									},
-								],
-							}
-						}
 						return {
 							provider: 'larky-mai',
 							model: 'MAI-Transcribe-2.5',
@@ -1363,10 +1346,10 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				onPublished: () => {},
 			})
 
-			// Admit 3 contiguous 7s Take 0 rows: [0, 7s), [7s, 14s), [14s, 21s)
+			// Admit 3 contiguous 6s Take 0 rows: [0, 6s), [6s, 12s), [12s, 18s) (< 20s so B1 waits for drain)
 			let totalSamples = 0
 			for (let idx = 0; idx < 3; idx++) {
-				const pcm = createTone(7 * TIMELINE_SAMPLE_RATE)
+				const pcm = createTone(6 * TIMELINE_SAMPLE_RATE)
 				writer.appendPcm16(pcm)
 				totalSamples += pcm.length
 				coordContig.pushAuthorizedPcm('remote', pcm, totalSamples)
@@ -1377,21 +1360,29 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				)
 				await new Promise((r) => setTimeout(r, 15))
 			}
+			// User manually edits row 2 -> B1 MUST split into separate calls for row 1 and row 3 without touching row 2!
+			const preTurns = vault.getMeeting(mtgContig.id)?.turns ?? []
+			assert.equal(preTurns.length, 3)
+			vault.patchMeetingTranscript(mtgContig.id, {
+				ops: [{ op: 'update_turn', turnId: preTurns[1]!.id, patch: { text: '用户锁定第二段。' } }],
+			})
 			await coordContig.drainAll(['recording'])
 			await coordContig.drainCalibrationAll()
-			// Call 1 spans 21s (rows 1+2+3); rows 1 & 3 are then non-contiguous so each retries in its own <=9s call!
-			assert.ok(
-				seenDurationsMs.length >= 3,
-				`expected >=3 batch calls, got ${seenDurationsMs.join(',')}`,
+			assert.equal(
+				seenDurationsMs.length,
+				2,
+				`expected 2 disjoint batch calls around fenced row 2, got ${seenDurationsMs.join(',')}`,
 			)
 			assert.ok(
-				seenDurationsMs[1]! <= 10_500,
-				`retry call 2 must not span row 2: ${seenDurationsMs[1]}ms`,
+				seenDurationsMs[0]! <= 8_500,
+				`row 1 call must not span row 2: ${seenDurationsMs[0]}ms`,
 			)
 			assert.ok(
-				seenDurationsMs[2]! <= 10_500,
-				`retry call 3 must not span row 2: ${seenDurationsMs[2]}ms`,
+				seenDurationsMs[1]! <= 9_500,
+				`row 3 call must not span row 2: ${seenDurationsMs[1]}ms`,
 			)
+			const postTurns = vault.getMeeting(mtgContig.id)?.turns ?? []
+			assert.equal(postTurns[1]?.text, '用户锁定第二段。')
 			coordContig.dispose()
 			writer.close()
 
@@ -1471,7 +1462,8 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 					'remote',
 					createSilence(Math.round(0.5 * TIMELINE_SAMPLE_RATE)),
 				)
-				for (let i = 0; i < 7; i++) {
+				await new Promise((r) => setTimeout(r, 30))
+				for (let i = 0; i < 14; i++) {
 					abortOrch.ingestPcmFrame(mtgAbort.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
 				}
 				emitRem({
@@ -1480,7 +1472,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 					speakerLabel: '远端',
 					text: '原始流式句二触发实时精校。',
 					startMs: 7500,
-					endMs: 14_500,
+					endMs: 21_500,
 				})
 				abortOrch.ingestPcmFrame(
 					mtgAbort.id,
@@ -1573,6 +1565,341 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			coordPre.dispose()
 			writerPre.close()
 		} finally {
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('runs M-to-N authoritative B1 with Decision 2 + group/fast cleanup, stitches open tails, aligns top stage speaker, and preserves NLE/Sync parity', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-d2-b1-e2e-'))
+		const vault = new WorkspaceVault(dir)
+		const events: LiveWsEvent[] = []
+		let emitRemote!: (ev: SttTranscriptEvent) => void
+		let emitDiar!: (ev: import('./audioIntel.ts').DiarizationEvent) => void
+		let d2Calls = 0
+		let cleanupCalls = 0
+
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => ({
+				id: 'fake-stream',
+				modelName: 'fake-stream',
+				capabilities: DEFAULT_TEST_CAPABILITIES,
+				async createStreamSession(opts) {
+					if (opts.track === 'remote') emitRemote = opts.onEvent
+					return { pushPcm() {}, commit() {}, async close() {} }
+				},
+			}),
+			getLiveBatchSttProvider: () => ({
+				id: 'larky-mai',
+				modelName: 'MAI-Transcribe-2.5',
+				async transcribeBuffer(opts) {
+					const durMs = Math.round(
+						((opts.audioBuffer.length - 44) / 2 / TIMELINE_SAMPLE_RATE) * 1000,
+					)
+					if (d2Calls === 0) {
+						return {
+							provider: 'larky-mai',
+							model: 'MAI-Transcribe-2.5',
+							timingMode: 'exact_word',
+							phrases: [
+								{
+									speaker: 1,
+									offsetMs: 0,
+									durationMs: 9000,
+									text: 'I remember when I like first set up OpenClaw at home.',
+									words: [
+										{ text: 'I', offsetMs: 0, durationMs: 300 },
+										{ text: 'remember', offsetMs: 350, durationMs: 700 },
+										{ text: 'when', offsetMs: 1100, durationMs: 500 },
+										{ text: 'I', offsetMs: 1700, durationMs: 250 },
+										{ text: 'like', offsetMs: 2000, durationMs: 400 },
+										{ text: 'first', offsetMs: 2500, durationMs: 600 },
+										{ text: 'set', offsetMs: 3200, durationMs: 500 },
+										{ text: 'up', offsetMs: 3800, durationMs: 400 },
+										{ text: 'OpenClaw', offsetMs: 4300, durationMs: 1200 },
+										{ text: 'at', offsetMs: 5600, durationMs: 400 },
+										{ text: 'home.', offsetMs: 6100, durationMs: 1800 },
+									],
+								},
+								{
+									speaker: 2,
+									offsetMs: 11_000,
+									durationMs: Math.max(4000, durMs - 11_500),
+									text: 'This episode is brought to you by',
+									words: [
+										{ text: 'This', offsetMs: 11_000, durationMs: 600 },
+										{ text: 'episode', offsetMs: 11_700, durationMs: 900 },
+										{ text: 'is', offsetMs: 12_700, durationMs: 400 },
+										{ text: 'brought', offsetMs: 13_200, durationMs: 700 },
+										{ text: 'to', offsetMs: 14_000, durationMs: 400 },
+										{ text: 'you', offsetMs: 14_500, durationMs: 500 },
+										{ text: 'by', offsetMs: 15_100, durationMs: 600 },
+									],
+								},
+							],
+						}
+					}
+					return {
+						provider: 'larky-mai',
+						model: 'MAI-Transcribe-2.5',
+						timingMode: 'exact_word',
+						phrases: [
+							{
+								speaker: 2,
+								offsetMs: 1600,
+								durationMs: 4000,
+								text: 'Exa, the web search engine built for AI.',
+								words: [
+									{ text: 'Exa,', offsetMs: 1600, durationMs: 700 },
+									{ text: 'the', offsetMs: 2400, durationMs: 300 },
+									{ text: 'web', offsetMs: 2800, durationMs: 500 },
+									{ text: 'search', offsetMs: 3400, durationMs: 600 },
+									{ text: 'engine', offsetMs: 4100, durationMs: 700 },
+									{ text: 'built', offsetMs: 4900, durationMs: 400 },
+									{ text: 'for', offsetMs: 5400, durationMs: 300 },
+									{ text: 'AI.', offsetMs: 5800, durationMs: 600 },
+								],
+							},
+						],
+					}
+				},
+			}),
+			getDecision2Client: () => ({
+				model: 'gemini-decision-2',
+				async evaluateWindow(input) {
+					d2Calls += 1
+					if (d2Calls === 1) {
+						return {
+							sameSpeakerAsPrev: null,
+							mergePrev: null,
+							hasSpeakerSwitch: 0.96,
+							tailComplete: 0.08, // Mid-sentence open tail ("brought to you by")
+							disfluencyScore: 1.8,
+							homophoneErr: 0.05,
+							isNoiseOnly: 0.01,
+							boundaries: [
+								{
+									afterSentenceIdx: 0,
+									choice: 'spk',
+									probabilities: { stay: 0.02, para: 0.02, spk: 0.96 },
+								},
+							],
+							latencyMs: 120,
+							inputTokens: 1300,
+							inputBytes: 64_000,
+							model: 'gemini-decision-2',
+						}
+					}
+					assert.equal(input.prevTurnOpen, true)
+					return {
+						sameSpeakerAsPrev: 0.95,
+						mergePrev: 0.96,
+						hasSpeakerSwitch: 0.02,
+						tailComplete: 0.98,
+						disfluencyScore: 0.3,
+						homophoneErr: 0.03,
+						isNoiseOnly: 0.01,
+						boundaries: [],
+						latencyMs: 90,
+						inputTokens: 820,
+						inputBytes: 32_000,
+						model: 'gemini-decision-2',
+					}
+				},
+			}),
+			getLiteralCleanupClient: () => ({
+				model: 'group/fast',
+				async cleanTurns(opts) {
+					cleanupCalls += 1
+					return {
+						items: opts.items.map((it) => ({
+							id: it.id,
+							text: it.text.replace(' when I like first ', ' when I first '),
+							changed: it.text.includes(' like '),
+						})),
+						latencyMs: 80,
+						inputTokens: 120,
+						outputTokens: 30,
+						model: 'group/fast',
+					}
+				},
+			}),
+			getDiarizationClient: async ({ onEvent }) => {
+				emitDiar = onEvent
+				return {
+					pushPcm() {},
+					isOpen: () => true,
+					async flush() {},
+					async reset() {},
+					async close() {},
+				}
+			},
+			getLlmProvider: () => makeFakeLlm(),
+			onEvent: (ev) => events.push(ev),
+			periodicIntervalMs: 600_000,
+			idleAutoEndMs: 600_000,
+		})
+
+		try {
+			const mtg = vault.createMeeting({ title: 'Decision 2 M-to-N Test', mode: 'remote' })
+			await orch.startMeeting(mtg.id)
+
+			// 1. Top stage speaker alignment: first diarization null -> 远端-1 must refresh interim, and generic '远端' must NOT overwrite it!
+			for (let i = 0; i < 4; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
+			}
+			emitRemote({
+				type: 'hypothesis',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'I remember when I like',
+				startMs: 0,
+				endMs: 4000,
+			})
+			emitDiar({
+				type: 'batch',
+				seq: 1,
+				lo: 0,
+				hi: 4 * TIMELINE_SAMPLE_RATE,
+				activity: [[0, 4 * TIMELINE_SAMPLE_RATE, 'r1']],
+				assignments: [['r1', '远端-1']],
+			})
+			// Subsequent streaming hypothesis carrying generic '远端' MUST keep '远端-1'!
+			emitRemote({
+				type: 'hypothesis',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'I remember when I like first set up OpenClaw',
+				startMs: 0,
+				endMs: 4500,
+			})
+			const latestInterim = [...events].reverse().find((e) => e.type === 'transcript_interim')
+			assert.ok(latestInterim && latestInterim.type === 'transcript_interim')
+			assert.equal(latestInterim.turn.speaker, '远端-1')
+
+			// 2. Admit 3 fragmented Take 0 drafts across 21s, then 1 trailing 7s draft
+			for (let i = 4; i < 10; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
+			}
+			emitDiar({
+				type: 'batch',
+				seq: 2,
+				lo: 4 * TIMELINE_SAMPLE_RATE,
+				hi: 10 * TIMELINE_SAMPLE_RATE,
+				activity: [[4 * TIMELINE_SAMPLE_RATE, 10 * TIMELINE_SAMPLE_RATE, 'r1']],
+				assignments: [['r1', '远端-1']],
+			})
+			emitRemote({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'draft one raw text.',
+				startMs: 0,
+				endMs: 10_000,
+			})
+			orch.ingestPcmFrame(mtg.id, 'remote', createSilence(Math.round(0.5 * TIMELINE_SAMPLE_RATE)))
+			await new Promise((r) => setTimeout(r, 25))
+			for (let i = 0; i < 5; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
+			}
+			emitDiar({
+				type: 'batch',
+				seq: 3,
+				lo: Math.round(10.5 * TIMELINE_SAMPLE_RATE),
+				hi: Math.round(15.5 * TIMELINE_SAMPLE_RATE),
+				activity: [
+					[Math.round(10.5 * TIMELINE_SAMPLE_RATE), Math.round(15.5 * TIMELINE_SAMPLE_RATE), 'r2'],
+				],
+				assignments: [['r2', '远端-2']],
+			})
+			emitRemote({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'draft two raw text.',
+				startMs: 10_500,
+				endMs: 15_500,
+			})
+			orch.ingestPcmFrame(mtg.id, 'remote', createSilence(Math.round(0.5 * TIMELINE_SAMPLE_RATE)))
+			await new Promise((r) => setTimeout(r, 25))
+			for (let i = 0; i < 6; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
+			}
+			emitDiar({
+				type: 'batch',
+				seq: 4,
+				lo: 16 * TIMELINE_SAMPLE_RATE,
+				hi: 22 * TIMELINE_SAMPLE_RATE,
+				activity: [[16 * TIMELINE_SAMPLE_RATE, 22 * TIMELINE_SAMPLE_RATE, 'r2']],
+				assignments: [['r2', '远端-2']],
+			})
+			emitRemote({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'draft three raw text.',
+				startMs: 16_000,
+				endMs: 22_000,
+			})
+			orch.ingestPcmFrame(mtg.id, 'remote', createSilence(Math.round(0.5 * TIMELINE_SAMPLE_RATE)))
+			await new Promise((r) => setTimeout(r, 120))
+
+			// Window 2: 6s continuation finishing the open tail -> endMeeting drains cleanly
+			for (let i = 0; i < 6; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
+			}
+			emitRemote({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'draft four tail.',
+				startMs: 21_500,
+				endMs: 27_500,
+			})
+
+			const ended = await orch.endMeeting(mtg.id)
+			assert.equal(d2Calls, 2)
+			assert.equal(cleanupCalls, 1) // Only closed high-disfluency Turn 1 triggered group/fast!
+			assert.equal(ended.turns.length, 2, '4 raw Take 0 drafts must converge to 2 complete turns')
+			assert.equal(ended.turns[0]!.speaker, '远端-1')
+			assert.equal(ended.turns[0]!.text, 'I remember when I first set up OpenClaw at home.')
+			assert.equal(ended.turns[1]!.speaker, '远端-2')
+			assert.equal(
+				ended.turns[1]!.text,
+				'This episode is brought to you by Exa, the web search engine built for AI.',
+			)
+
+			// Verify calibrating WS event fired and SQL === composeTimeline() === Sync v3!
+			assert.ok(
+				events.some((e) => e.type === 'transcript_calibration_state' && e.status === 'calibrating'),
+			)
+			const tl = vault.loadMeetingTimeline(mtg.id)
+			const composed = composeTimeline(tl.blocks, tl.clips)
+			assert.deepEqual(
+				ended.turns.map((t) => ({ id: t.id, text: t.text, speaker: t.speaker })),
+				composed.map((t) => ({ id: t.id, text: t.text, speaker: t.speaker })),
+			)
+			const bundle = vault.exportMeetingBundle(mtg.id)
+			assert.ok(bundle)
+			assert.doesNotThrow(() => normalizeIncomingBundleToV3(bundle))
+
+			// Verify speaker override works directly on multi-turn take.asr and persists across reproject!
+			orch.overrideLiveSpeaker(mtg.id, {
+				track: 'remote',
+				currentSpeaker: '远端-2',
+				targetSpeaker: 'Claire Vo',
+				scope: 'all_matching',
+			})
+			const afterOverride = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.equal(afterOverride[1]?.speaker, 'Claire Vo')
+			const recomposed = composeTimeline(
+				vault.loadMeetingTimeline(mtg.id).blocks,
+				vault.loadMeetingTimeline(mtg.id).clips,
+			)
+			assert.equal(recomposed[1]?.speaker, 'Claire Vo')
+		} finally {
+			await orch.closeAll()
 			vault.close()
 			rmSync(dir, { recursive: true, force: true })
 		}

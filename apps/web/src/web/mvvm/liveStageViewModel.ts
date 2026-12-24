@@ -179,7 +179,16 @@ export function resolveStageSpeakerTone(
 	speaker: string,
 	orderMap?: ReadonlyMap<string, number>,
 ): string {
-	return resolveSpeakerToneByKey(track, normalizeStageSpeakerKey(speaker), orderMap)
+	const baseKey = normalizeStageSpeakerKey(speaker)
+	if (track === 'mic' || orderMap?.has(baseKey)) {
+		return resolveSpeakerToneByKey(track, baseKey, orderMap)
+	}
+	const parenMatch = /\(([^)]+)\)\s*$/.exec(speaker.trim())
+	const extracted = parenMatch?.[1]?.trim()
+	if (extracted && orderMap?.has(extracted)) {
+		return resolveSpeakerToneByKey(track, extracted, orderMap)
+	}
+	return resolveSpeakerToneByKey(track, baseKey, orderMap)
 }
 
 function chipEqual(a: LiveStageModelChip | undefined, b: LiveStageModelChip | undefined): boolean {
