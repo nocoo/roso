@@ -3141,7 +3141,7 @@ export class MeetingOrchestrator {
 					onTelemetry: (info) =>
 						this.emitTelemetry({
 							...(info.id ? { id: info.id } : {}),
-							kind: 'batch',
+							kind: info.kind ?? 'batch',
 							status: info.status,
 							label: info.label,
 							detail: info.detail,
@@ -4322,11 +4322,13 @@ export class MeetingOrchestrator {
 				...(isLast ? { tail: { track, turn: tailTurn } } : {}),
 			})
 
-			if (liveCtx && shouldTranslateText(turn.text, turn.track, liveCtx.translation)) {
-				this.enqueueTranslation(session.meetingId, turn, liveCtx.translation)
-			}
-			if (!isPendingDraft && !turn.paralinguistics) {
-				this.maybeEnqueueLiveParalinguistics(session.meetingId, turn, session.destinationPolicy)
+			if (!isPendingDraft) {
+				if (liveCtx && shouldTranslateText(turn.text, turn.track, liveCtx.translation)) {
+					this.enqueueTranslation(session.meetingId, turn, liveCtx.translation)
+				}
+				if (!turn.paralinguistics) {
+					this.maybeEnqueueLiveParalinguistics(session.meetingId, turn, session.destinationPolicy)
+				}
 			}
 
 			// Wait for calibrated turns on periodic ticks once cold-start title/tags have run (cuts Workspace LLM calls ~45%)
@@ -5595,6 +5597,7 @@ export class MeetingOrchestrator {
 			) {
 				return
 			}
+			const recordingNow = this.isRecordingActive(meetingId)
 			const updated = this.vault.updateTurnEnrichment(
 				meetingId,
 				job.turnId,
@@ -5604,11 +5607,18 @@ export class MeetingOrchestrator {
 					expectedText: job.sourceText,
 					expectedStartMs: job.startMs,
 					expectedEndMs: job.endMs,
-					deferDerived: this.isRecordingActive(meetingId),
+					deferDerived: recordingNow,
 				},
 			)
 			if (updated) {
-				this.emit({ type: 'transcript_committed', meetingId, turn: updated })
+				this.emit({
+					type: 'transcript_committed',
+					meetingId,
+					turn:
+						recordingNow && updated.refined
+							? { ...updated, calibrationStatus: 'calibrated' }
+							: updated,
+				})
 			}
 		} catch (err) {
 			const latencyMs = Math.round(performance.now() - t0)
@@ -7313,7 +7323,11 @@ export class MeetingOrchestrator {
 		}
 
 		if (next.enabled) {
+			const activeSession = this.sessions.get(meetingId)
+			const coordinator = activeSession?.batchCoordinator
 			for (const turn of detail.turns) {
+				// Respect turn state machine: wait for B1 calibration + Decision 2 merge before translating pending drafts
+				if (coordinator?.hasPendingCalibrationTurn(turn.id)) continue
 				if (
 					(langChanged || !turn.translation) &&
 					shouldTranslateText(turn.text, turn.track, next)

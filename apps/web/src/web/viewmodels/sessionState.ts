@@ -937,6 +937,7 @@ export function isRecentTelemetry(
 
 const TELEMETRY_KINDS: readonly AiTelemetryKind[] = [
 	'batch',
+	'decision',
 	'stt',
 	'diarization',
 	'audio_jev',
@@ -1035,7 +1036,7 @@ export function summarizeSystemMonitor(input: {
 	const audioIntelEnabled = Boolean(input.settings?.audioIntel.enabled)
 	const batchProviderMode = input.settings?.stt.batchProvider ?? 'auto'
 	const batchLatest = categoryStats.batch.latest
-	const batchRunning = categoryStats.batch.running > 0
+	const batchRunning = categoryStats.batch.running > 0 || categoryStats.decision.running > 0
 	const batchModelMeta = isMockStt
 		? 'Mock'
 		: batchProviderMode === 'kiwy' || input.settings?.stt.privacyRoute === 'local_only'

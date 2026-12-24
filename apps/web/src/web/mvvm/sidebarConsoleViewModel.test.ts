@@ -7,6 +7,7 @@ import {
 	bytesToMb,
 	computeNextCaptureMode,
 	computeTotalKiwyVramMb,
+	deriveApiCallTimeline,
 	deriveConsolePerfView,
 	FRAME_SAMPLE_CAPACITY,
 	formatCountCompact,
@@ -542,5 +543,115 @@ describe('sidebarConsoleViewModel', () => {
 		})
 		assert.equal(expiredRtView.latTile.severity, 'ok')
 		assert.equal(expiredRtView.hasAlert, false)
+	})
+
+	it('derives multi-lane API call timeline bars for in-flight, settled, fallback, and out-of-window calls', () => {
+		const nowMs = Date.parse('2026-12-24T06:00:00.000Z')
+		const entries: AiTelemetryEntry[] = [
+			{
+				id: 'llm-run',
+				kind: 'workspace',
+				status: 'running',
+				label: 'Workspace 增量整理',
+				model: 'group/workflow',
+				at: new Date(nowMs - 6_000).toISOString(),
+			},
+			{
+				id: 'd2-ok',
+				kind: 'decision',
+				status: 'ok',
+				label: 'Decision 2 边界判定',
+				model: 'gemini-decision-2',
+				latencyMs: 1_800,
+				at: new Date(nowMs - 10_000).toISOString(),
+			},
+			{
+				id: 'tone-fallback',
+				kind: 'audio_jev',
+				status: 'fallback',
+				label: '语调情绪预警',
+				model: 'gemini-decision-2',
+				latencyMs: 600,
+				at: new Date(nowMs - 20_000).toISOString(),
+			},
+			{
+				id: 'batch-err',
+				kind: 'batch',
+				status: 'error',
+				label: 'Batch 精校失败',
+				model: 'MAI-Transcribe-2.5',
+				latencyMs: 3_000,
+				at: new Date(nowMs - 30_000).toISOString(),
+			},
+			{
+				id: 'tr-ok',
+				kind: 'translation',
+				status: 'ok',
+				label: '翻译 t-001',
+				model: 'group/coding',
+				latencyMs: 900,
+				at: new Date(nowMs - 5_000).toISOString(),
+			},
+			{
+				id: 'stt-ignored',
+				kind: 'stt',
+				status: 'running',
+				label: 'STT stream',
+				at: new Date(nowMs - 2_000).toISOString(),
+			},
+			{
+				id: 'stale-running',
+				kind: 'notes',
+				status: 'running',
+				label: 'Orphaned notes job',
+				at: new Date(nowMs - 180_000).toISOString(),
+			},
+			{
+				id: 'old-settled',
+				kind: 'copilot',
+				status: 'ok',
+				label: 'Old question',
+				latencyMs: 500,
+				at: new Date(nowMs - 90_000).toISOString(),
+			},
+			{
+				id: 'bad-timestamp',
+				kind: 'batch',
+				status: 'ok',
+				label: 'Bad ts',
+				at: 'not-a-date',
+			},
+		]
+
+		const viewZh = deriveApiCallTimeline(entries, nowMs, 60_000, 'zh')
+		assert.equal(viewZh.windowSec, 60)
+		assert.equal(viewZh.inFlightCount, 1)
+		assert.equal(viewZh.totalInWindow, 5)
+		assert.deepEqual(
+			viewZh.lanes.map((l) => l.code),
+			['LLM', 'D2', 'BCH', 'TR'],
+		)
+
+		const llmLane = viewZh.lanes.find((l) => l.key === 'llm')!
+		assert.equal(llmLane.activeCount, 1)
+		assert.equal(llmLane.bars.length, 1)
+		assert.equal(llmLane.bars[0]?.running, true)
+		assert.equal(llmLane.bars[0]?.startPct, 90)
+		assert.equal(llmLane.bars[0]?.widthPct, 10)
+
+		const d2Lane = viewZh.lanes.find((l) => l.key === 'decision')!
+		assert.equal(d2Lane.bars.length, 2)
+		assert.equal(d2Lane.bars[0]?.id, 'tone-fallback')
+		assert.equal(d2Lane.bars[1]?.id, 'd2-ok')
+		assert.ok((d2Lane.bars[0]?.widthPct ?? 0) >= 3)
+
+		const batchLane = viewZh.lanes.find((l) => l.key === 'batch')!
+		assert.equal(batchLane.bars[0]?.status, 'error')
+
+		const trLane = viewZh.lanes.find((l) => l.key === 'translation')!
+		assert.equal(trLane.bars[0]?.id, 'tr-ok')
+
+		const viewEn = deriveApiCallTimeline(entries, nowMs, 60_000, 'en')
+		assert.equal(viewEn.lanes[0]?.label, 'LLM Calls')
 	})
 })

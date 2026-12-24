@@ -1593,6 +1593,7 @@ export interface MeetingBatchCoordinatorOptions {
 	}) => void
 	onTelemetry?: (info: {
 		id?: string
+		kind?: 'batch' | 'decision'
 		status: 'running' | 'ok' | 'fallback' | 'error'
 		label: string
 		detail?: string
@@ -1772,9 +1773,18 @@ export class MeetingBatchCoordinator {
 			}
 
 			// Compute exact set-complement of [0, initialWav) minus ALL existing journal spans on `track`.
-			// Every missing gap is atomically persisted as `unresolved` with `local_only` policy
-			// (never upgrading unknown historical crash audio to `cloud_allowed` and never swallowing DB errors).
+			// Legacy/unknown pre-journal gaps remain `local_only` fail-closed, whereas a pause/restart tail
+			// on a meeting that ALREADY holds positive `cloud_allowed` journal coverage (and zero `local_only`
+			// policy) inherits `cloud_allowed` so resuming NEVER poisons subsequent B1 calibration windows.
 			if (initialWav > 0) {
+				const hasPriorCloudCoverage =
+					!journalState.hasLocalOnlyPolicy &&
+					!options.vault.hasMeetingLocalOnlyPolicy(options.meetingId) &&
+					options.getDestinationPolicy() === 'cloud_allowed' &&
+					journalState.allSpansByTrack[track].length > 0
+				const gapDestinationPolicy: AudioDestinationPolicy = hasPriorCloudCoverage
+					? 'cloud_allowed'
+					: 'local_only'
 				const existingSpans = [...trackExistingSpans].sort((a, b) => a[0] - b[0] || a[1] - b[1])
 				const missingGaps: SampleSpan[] = []
 				let cursor = 0
@@ -1803,7 +1813,7 @@ export class MeetingBatchCoordinator {
 						}),
 						outcome: 'unresolved',
 						settledToSample: gHi,
-						destinationPolicy: 'local_only',
+						destinationPolicy: gapDestinationPolicy,
 					})
 				}
 			}
@@ -2004,6 +2014,13 @@ export class MeetingBatchCoordinator {
 		if (!enabled) {
 			for (const notify of this.diarWaiters[track]) notify()
 		}
+	}
+
+	hasPendingCalibrationTurn(turnId: string): boolean {
+		return (
+			this.pendingCalibrations.mic.some((r) => r.turnId === turnId) ||
+			this.pendingCalibrations.remote.some((r) => r.turnId === turnId)
+		)
 	}
 
 	/**
@@ -2515,11 +2532,8 @@ export class MeetingBatchCoordinator {
 		const prevTurnForRun = regionChanged ? null : this.calibrationPrevTurn[track]
 		const isFinalForTrack = isEndFlush && this.pendingCalibrations[track].length <= batch.length
 
-		const seg = buf.inspectAuthorizedSegment(
-			Math.min(batchLo, authW),
-			batchHi,
-			CALIBRATION_LEFT_CONTEXT_SAMPLES,
-		)
+		const leftContextSamples = regionChanged ? 0 : CALIBRATION_LEFT_CONTEXT_SAMPLES
+		const seg = buf.inspectAuthorizedSegment(Math.min(batchLo, authW), batchHi, leftContextSamples)
 		if (seg.kind === 'muted') {
 			this.pendingCalibrations[track].splice(0, batch.length)
 			this.opts.vault.updateCaptureJournalCalibration(
@@ -2533,10 +2547,10 @@ export class MeetingBatchCoordinator {
 		}
 
 		const isLocalProvider = LOCAL_BATCH_PROVIDER_IDS.has(provider.id)
-		const sendLo = seg.sendLo
+		let sendLo = seg.sendLo
 		// Clamp cloud read window strictly within committed settledThrough so every byte sent to cloud is positively authorized
 		const rightBound = isLocalProvider ? buf.writtenThrough : buf.settledThrough
-		const sendHi = Math.min(rightBound, seg.segHi + BATCH_RIGHT_CONTEXT_SAMPLES)
+		let sendHi = Math.min(rightBound, seg.segHi + BATCH_RIGHT_CONTEXT_SAMPLES)
 		if (sendHi <= sendLo) {
 			this.pendingCalibrations[track].splice(0, batch.length)
 			this.opts.vault.updateCaptureJournalCalibration(
@@ -2557,13 +2571,31 @@ export class MeetingBatchCoordinator {
 				requirePositiveJournal: true,
 			})
 		) {
-			this.pendingCalibrations[track].splice(0, batch.length)
-			this.opts.vault.updateCaptureJournalCalibration(
-				this.meetingId,
-				batch.map((r) => r.windowKey),
-				{ status: 'skipped_fenced' },
-			)
-			return true
+			// If optional left/right context overlapped an adjacent unresolved/muted gap, clamp strictly
+			// to the batch's own committed span before giving up so B1 never stalls on a neighbor gap.
+			const clampedLo = Math.max(sendLo, batchLo)
+			const clampedHi = Math.min(sendHi, batchHi)
+			if (
+				clampedHi > clampedLo &&
+				(clampedLo !== sendLo || clampedHi !== sendHi) &&
+				this.opts.vault.isCloudAudioAllowedForMeeting(this.meetingId, {
+					track,
+					loSample: clampedLo,
+					hiSample: clampedHi,
+					requirePositiveJournal: true,
+				})
+			) {
+				sendLo = clampedLo
+				sendHi = clampedHi
+			} else {
+				this.pendingCalibrations[track].splice(0, batch.length)
+				this.opts.vault.updateCaptureJournalCalibration(
+					this.meetingId,
+					batch.map((r) => r.windowKey),
+					{ status: 'skipped_fenced' },
+				)
+				return true
+			}
 		}
 
 		const batchTurnIds = batch.map((r) => r.turnId)
@@ -2733,6 +2765,14 @@ export class MeetingBatchCoordinator {
 			if (d2Client) {
 				const d2Controller = new AbortController()
 				this.calibrationAborts[track] = d2Controller
+				const d2TelId = this.opts.onTelemetry?.({
+					kind: 'decision',
+					status: 'running',
+					label: `Decision 2 切分决策 (${track === 'mic' ? '我' : '远端'})`,
+					detail: `${extracted.d2Candidates.length} 句候选`,
+					model: d2Client.model,
+				})
+				const d2T0 = performance.now()
 				try {
 					const d2Lo = Math.max(sendLo, Math.min(authW, extracted.sentences[0]!.loSample))
 					const d2Hi = Math.min(
@@ -2784,6 +2824,15 @@ export class MeetingBatchCoordinator {
 						glossary: hotwordBase.rawTerms,
 						signal: d2Controller.signal,
 					})
+					this.opts.onTelemetry?.({
+						...(d2TelId ? { id: d2TelId } : {}),
+						kind: 'decision',
+						status: 'ok',
+						label: `Decision 2 决策完成 (${track === 'mic' ? '我' : '远端'})`,
+						detail: `${verdict.boundaries.length} 处边界 · 口糊 ${verdict.disfluencyScore.toFixed(1)}`,
+						model: verdict.model,
+						latencyMs: verdict.latencyMs,
+					})
 					this.opts.onDecision2Usage?.({
 						model: verdict.model,
 						inputTokens: verdict.inputTokens,
@@ -2792,18 +2841,22 @@ export class MeetingBatchCoordinator {
 						status: 'ok',
 					})
 				} catch (d2Err) {
+					const d2Latency = Math.round(performance.now() - d2T0)
 					this.opts.onDecision2Usage?.({
 						model: d2Client.model,
 						inputTokens: 0,
 						inputBytes: 0,
-						latencyMs: 0,
+						latencyMs: d2Latency,
 						status: 'error',
 					})
 					this.opts.onTelemetry?.({
+						...(d2TelId ? { id: d2TelId } : {}),
+						kind: 'decision',
 						status: 'fallback',
 						label: `Decision 2 降级本地切分 (${track === 'mic' ? '我' : '远端'})`,
 						detail: d2Err instanceof Error ? d2Err.message.slice(0, 120) : String(d2Err),
 						model: d2Client.model,
+						latencyMs: d2Latency,
 					})
 					verdict = null
 				} finally {
@@ -2858,6 +2911,13 @@ export class MeetingBatchCoordinator {
 				if (cleanupItems.length > 0) {
 					const cleanupController = new AbortController()
 					this.calibrationAborts[track] = cleanupController
+					const cleanupTelId = this.opts.onTelemetry?.({
+						kind: 'batch',
+						status: 'running',
+						label: `口糊精修 (${cleanupItems.length} 段)`,
+						model: cleanupClient.model,
+					})
+					const cleanupT0 = performance.now()
 					try {
 						const cleanedRes = await cleanupClient.cleanTurns({
 							items: cleanupItems,
@@ -2869,6 +2929,14 @@ export class MeetingBatchCoordinator {
 								cleanupMap.set(item.id, item.text.trim())
 							}
 						}
+						this.opts.onTelemetry?.({
+							...(cleanupTelId ? { id: cleanupTelId } : {}),
+							kind: 'batch',
+							status: 'ok',
+							label: `口糊精修完成 (${cleanedRes.items.filter((i) => i.changed).length}/${cleanupItems.length})`,
+							model: cleanedRes.model,
+							latencyMs: cleanedRes.latencyMs,
+						})
 						this.opts.onLiteralCleanupUsage?.({
 							model: cleanedRes.model,
 							inputTokens: cleanedRes.inputTokens,
@@ -2876,12 +2944,22 @@ export class MeetingBatchCoordinator {
 							latencyMs: cleanedRes.latencyMs,
 							status: 'ok',
 						})
-					} catch {
+					} catch (cleanErr) {
+						const cleanupLatency = Math.round(performance.now() - cleanupT0)
+						this.opts.onTelemetry?.({
+							...(cleanupTelId ? { id: cleanupTelId } : {}),
+							kind: 'batch',
+							status: 'error',
+							label: '口糊精修失败（保留原精校）',
+							detail: cleanErr instanceof Error ? cleanErr.message.slice(0, 100) : undefined,
+							model: cleanupClient.model,
+							latencyMs: cleanupLatency,
+						})
 						this.opts.onLiteralCleanupUsage?.({
 							model: cleanupClient.model,
 							inputTokens: 0,
 							outputTokens: 0,
-							latencyMs: 0,
+							latencyMs: cleanupLatency,
 							status: 'error',
 						})
 					} finally {

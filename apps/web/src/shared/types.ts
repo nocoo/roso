@@ -892,6 +892,7 @@ export interface PluginRunRecord {
 
 export type AiTelemetryKind =
 	| 'batch'
+	| 'decision'
 	| 'stt'
 	| 'diarization'
 	| 'audio_jev'

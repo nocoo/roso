@@ -1,6 +1,7 @@
 import type {
 	AiTelemetryEntry,
 	AiTelemetryKind,
+	AiTelemetryStatus,
 	AudioIntelHealth,
 	RecordingMode,
 	SubsystemHealth,
@@ -14,7 +15,165 @@ const REALTIME_LATENCY_KINDS: ReadonlySet<AiTelemetryKind> = new Set([
 	'live_translate',
 ])
 
-const ASYNC_BATCH_LATENCY_KINDS: ReadonlySet<AiTelemetryKind> = new Set(['batch'])
+const ASYNC_BATCH_LATENCY_KINDS: ReadonlySet<AiTelemetryKind> = new Set(['batch', 'decision'])
+
+export type ApiTimelineLaneKey = 'llm' | 'decision' | 'batch' | 'translation'
+
+export interface ApiTimelineBar {
+	id: string
+	lane: ApiTimelineLaneKey
+	startPct: number
+	widthPct: number
+	status: AiTelemetryStatus
+	running: boolean
+	label: string
+	model: string
+	latencyMs?: number
+}
+
+export interface ApiTimelineLane {
+	key: ApiTimelineLaneKey
+	code: string
+	label: string
+	activeCount: number
+	totalInWindow: number
+	bars: ApiTimelineBar[]
+}
+
+export interface ApiCallTimelineView {
+	windowSec: number
+	inFlightCount: number
+	totalInWindow: number
+	lanes: ApiTimelineLane[]
+}
+
+const API_TIMELINE_LANES: ReadonlyArray<{
+	key: ApiTimelineLaneKey
+	code: string
+	labelZh: string
+	labelEn: string
+}> = [
+	{ key: 'llm', code: 'LLM', labelZh: 'LLM 整理/问答', labelEn: 'LLM Calls' },
+	{ key: 'decision', code: 'D2', labelZh: 'Decision 2', labelEn: 'Decision 2' },
+	{ key: 'batch', code: 'BCH', labelZh: 'Batch 精校', labelEn: 'Batch STT' },
+	{ key: 'translation', code: 'TR', labelZh: '翻译/同传', labelEn: 'Translation' },
+]
+
+function mapTelemetryToTimelineLane(kind: AiTelemetryKind): ApiTimelineLaneKey | null {
+	switch (kind) {
+		case 'workspace':
+		case 'notes':
+		case 'copilot':
+			return 'llm'
+		case 'decision':
+		case 'audio_jev':
+			return 'decision'
+		case 'batch':
+			return 'batch'
+		case 'translation':
+		case 'live_translate':
+			return 'translation'
+		default:
+			return null
+	}
+}
+
+export function deriveApiCallTimeline(
+	telemetry: readonly AiTelemetryEntry[],
+	nowMs: number,
+	windowMs = 60_000,
+	locale: UiLocale = 'zh',
+): ApiCallTimelineView {
+	const safeWindowMs = Math.max(5_000, windowMs)
+	const windowStart = nowMs - safeWindowMs
+	const en = locale === 'en'
+	const laneBuckets: Record<ApiTimelineLaneKey, ApiTimelineBar[]> = {
+		llm: [],
+		decision: [],
+		batch: [],
+		translation: [],
+	}
+	const activeByLane: Record<ApiTimelineLaneKey, number> = {
+		llm: 0,
+		decision: 0,
+		batch: 0,
+		translation: 0,
+	}
+
+	for (const entry of telemetry) {
+		const lane = mapTelemetryToTimelineLane(entry.kind)
+		if (!lane) continue
+		const atMs = Date.parse(entry.at)
+		if (!Number.isFinite(atMs)) continue
+
+		const running = entry.status === 'running'
+		let startMs: number
+		let endMs: number
+		if (running) {
+			if (nowMs - atMs > safeWindowMs * 2) continue
+			startMs = Math.min(atMs, nowMs)
+			endMs = nowMs
+		} else {
+			endMs = atMs
+			const durationMs =
+				typeof entry.latencyMs === 'number' &&
+				Number.isFinite(entry.latencyMs) &&
+				entry.latencyMs >= 0
+					? entry.latencyMs
+					: 400
+			startMs = endMs - durationMs
+		}
+
+		if (endMs < windowStart || startMs > nowMs + 1000) continue
+		const clampedStart = Math.max(windowStart, Math.min(nowMs, startMs))
+		const clampedEnd = Math.max(clampedStart, Math.min(nowMs, endMs))
+		const rawStartPct = ((clampedStart - windowStart) / safeWindowMs) * 100
+		const rawWidthPct = ((clampedEnd - clampedStart) / safeWindowMs) * 100
+		const widthPct = Math.max(3, Math.min(100, rawWidthPct))
+		const startPct = Math.max(0, Math.min(100 - widthPct, rawStartPct))
+
+		if (running) {
+			activeByLane[lane] += 1
+		}
+		laneBuckets[lane].push({
+			id: entry.id,
+			lane,
+			startPct: Number(startPct.toFixed(2)),
+			widthPct: Number(widthPct.toFixed(2)),
+			status: entry.status,
+			running,
+			label: entry.label,
+			model: entry.model ?? '',
+			latencyMs: entry.latencyMs,
+		})
+	}
+
+	let inFlightCount = 0
+	let totalInWindow = 0
+	const lanes: ApiTimelineLane[] = API_TIMELINE_LANES.map((meta) => {
+		const rawBars = laneBuckets[meta.key]
+		// telemetry is newest-first; keep newest 16 and reverse to chronological left-to-right order
+		const bars = rawBars.slice(0, 16).reverse()
+		const activeCount = activeByLane[meta.key]
+		inFlightCount += activeCount
+		totalInWindow += rawBars.length
+		return {
+			key: meta.key,
+			code: meta.code,
+			label: en ? meta.labelEn : meta.labelZh,
+			activeCount,
+			totalInWindow: rawBars.length,
+			bars,
+		}
+	})
+
+	return {
+		windowSec: Math.round(safeWindowMs / 1000),
+		inFlightCount,
+		totalInWindow,
+		lanes,
+	}
+}
 
 export type SidebarConsoleTab = 'perf' | 'telemetry'
 export type ConsoleFilterKind = 'all' | AiTelemetryKind

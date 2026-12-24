@@ -15,6 +15,7 @@ import {
 	AudioLines,
 	Bot,
 	ChevronRight,
+	Cpu,
 	FileText,
 	Headphones,
 	Languages,
@@ -40,10 +41,12 @@ import type {
 } from '../../shared/types.ts'
 import { useI18n } from '../i18n.tsx'
 import {
+	type ApiCallTimelineView,
 	bytesToMb,
 	computeNextCaptureMode,
 	type ConsoleFilterKind,
 	type DaemonMemoryStats,
+	deriveApiCallTimeline,
 	deriveConsolePerfView,
 	FRAME_SAMPLE_CAPACITY,
 	type PerfSampleSnapshot,
@@ -80,6 +83,13 @@ const CATEGORY_META: Record<
 		shortLabel: '精校',
 		shortLabelEn: 'Batch',
 		icon: Scissors,
+	},
+	decision: {
+		label: 'Decision 2',
+		labelEn: 'Decision 2',
+		shortLabel: '决策',
+		shortLabelEn: 'D2',
+		icon: Cpu,
 	},
 	diarization: {
 		label: '说话人分离',
@@ -136,6 +146,7 @@ const CATEGORY_META: Record<
 const FILTER_ORDER: readonly ConsoleFilterKind[] = [
 	'all',
 	'batch',
+	'decision',
 	'diarization',
 	'audio_jev',
 	'workspace',
@@ -241,6 +252,96 @@ function compactNodeLabel(label: string): string {
 			return label
 	}
 }
+
+function apiTimelineBarTone(status: AiTelemetryStatus): string {
+	switch (status) {
+		case 'running':
+			return 'is-running'
+		case 'error':
+			return 'is-danger'
+		case 'wait':
+		case 'fallback':
+			return 'is-warn'
+		default:
+			return 'is-ok'
+	}
+}
+
+const ApiCallTimelineCard = memo(function ApiCallTimelineCard({
+	timeline,
+	expanded = false,
+}: {
+	timeline: ApiCallTimelineView
+	expanded?: boolean
+}) {
+	const { t } = useI18n()
+	return (
+		<div
+			className={`roso-console-seq ${expanded ? 'is-expanded' : ''}`}
+			data-testid={expanded ? 'console-api-timeline-expanded' : 'console-api-timeline'}
+			aria-label={t('API 调用时序', 'API call sequence')}
+		>
+			<div className="roso-console-seq-head font-basalt-mono">
+				<span className="roso-console-seq-title">
+					{expanded
+						? t(`API 调用序列 · 近 ${timeline.windowSec}s`, `API SEQUENCE · ${timeline.windowSec}s`)
+						: t(`API · ${timeline.windowSec}s`, `API · ${timeline.windowSec}s`)}
+				</span>
+				<span
+					className={`roso-console-seq-status ${timeline.inFlightCount > 0 ? 'is-running' : ''}`}
+				>
+					{timeline.inFlightCount > 0
+						? t(`${timeline.inFlightCount} 请求中`, `${timeline.inFlightCount} active`)
+						: timeline.totalInWindow > 0
+							? t(`${timeline.totalInWindow} 次`, `${timeline.totalInWindow} calls`)
+							: t('空闲', 'idle')}
+				</span>
+			</div>
+
+			<div className="roso-console-seq-lanes">
+				{timeline.lanes.map((lane) => (
+					<div
+						key={lane.key}
+						className={`roso-console-seq-lane ${lane.activeCount > 0 ? 'is-active' : ''}`}
+						title={`${lane.label} · ${lane.activeCount > 0 ? t(`${lane.activeCount} 进行中`, `${lane.activeCount} active`) : t(`近 ${timeline.windowSec}s 共 ${lane.totalInWindow} 次`, `${lane.totalInWindow} calls`)}`}
+					>
+						<span className="roso-console-seq-code font-basalt-mono">{lane.code}</span>
+						<div className="roso-console-seq-track">
+							<span className="roso-console-seq-tick" style={{ left: '25%' }} aria-hidden="true" />
+							<span className="roso-console-seq-tick" style={{ left: '50%' }} aria-hidden="true" />
+							<span className="roso-console-seq-tick" style={{ left: '75%' }} aria-hidden="true" />
+							{lane.bars.map((bar) => (
+								<span
+									key={bar.id}
+									className={`roso-console-seq-bar ${apiTimelineBarTone(bar.status)}`}
+									style={{
+										left: `${bar.startPct}%`,
+										width: `${bar.widthPct}%`,
+									}}
+									title={`${bar.label}${bar.model ? ` (${bar.model})` : ''}${typeof bar.latencyMs === 'number' ? ` · ${bar.latencyMs}ms` : bar.running ? ' · running' : ''}`}
+								/>
+							))}
+							<span className="roso-console-seq-now" aria-hidden="true" />
+						</div>
+						{expanded ? (
+							<span className="roso-console-seq-count font-basalt-mono">
+								{lane.totalInWindow > 0 ? lane.totalInWindow : '·'}
+							</span>
+						) : null}
+					</div>
+				))}
+			</div>
+
+			{expanded ? (
+				<div className="roso-console-seq-axis font-basalt-mono" aria-hidden="true">
+					<span>-{timeline.windowSec}s</span>
+					<span>-{Math.round(timeline.windowSec / 2)}s</span>
+					<span>NOW</span>
+				</div>
+			) : null}
+		</div>
+	)
+})
 
 function formatTelemetryClock(iso: string): string {
 	const d = new Date(iso)
@@ -640,10 +741,35 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 		getQueueMetrics: getQueueMetrics ?? defaultQueueReader,
 	})
 
+	const hasInFlightCall = useMemo(
+		() => telemetry.some((entry) => entry.status === 'running'),
+		[telemetry],
+	)
+	const [timelineTick, setTimelineTick] = useState(0)
+
+	useEffect(() => {
+		if (collapsed || (!hasInFlightCall && !open)) return
+		if (typeof window === 'undefined') return
+		const intervalMs = hasInFlightCall ? 500 : 2000
+		const id = window.setInterval(() => {
+			if (!document.hidden) {
+				setTimelineTick((v) => v + 1)
+			}
+		}, intervalMs)
+		return () => window.clearInterval(id)
+	}, [collapsed, hasInFlightCall, open])
+
 	const nowMs = useMemo(() => {
 		void perf.metrics
+		void timelineTick
+		void telemetry
 		return Date.now()
-	}, [perf.metrics])
+	}, [perf.metrics, timelineTick, telemetry])
+
+	const apiTimeline = useMemo(
+		() => deriveApiCallTimeline(telemetry, nowMs, 60_000, locale),
+		[telemetry, nowMs, locale],
+	)
 
 	const summary = useMemo(
 		() =>
@@ -906,6 +1032,8 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 								</div>
 							</div>
 
+							<ApiCallTimelineCard timeline={apiTimeline} />
+
 							<div
 								className={`roso-console-ticker ${summary.latestEntryIsAlert ? 'is-alert' : ''}`}
 							>
@@ -1135,6 +1263,8 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 							</div>
 						) : (
 							<div className="space-y-basalt-space-sm">
+								<ApiCallTimelineCard timeline={apiTimeline} expanded />
+
 								<div className="flex flex-wrap gap-1">
 									{FILTER_ORDER.map((kind) => {
 										const count =

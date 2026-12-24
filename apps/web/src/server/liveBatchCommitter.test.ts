@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -1900,6 +1900,251 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			assert.equal(recomposed[1]?.speaker, 'Claire Vo')
 		} finally {
 			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('preserves cloud_allowed across restart gap, calibrates Region 1 with Decision 2 telemetry, and defers translation until post-calibration', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-resume-gap-tr-'))
+		const vault = new WorkspaceVault(dir)
+		const events: LiveWsEvent[] = []
+		const translationInputs: string[] = []
+		let batchCalls = 0
+		let d2Calls = 0
+		let emitRemote: (ev: SttTranscriptEvent) => void = () => {}
+
+		const sttProvider: SttProvider = {
+			id: 'mock-streaming',
+			modelName: 'mock-streaming',
+			capabilities: DEFAULT_TEST_CAPABILITIES,
+			async createStreamSession(opts) {
+				if (opts.track === 'remote') emitRemote = opts.onEvent
+				return {
+					pushPcm() {},
+					commit() {},
+					async close() {},
+				}
+			},
+		}
+
+		const batchProvider: LiveBatchProvider = {
+			id: 'larky-mai',
+			modelName: 'MAI-Transcribe-2.5',
+			async transcribeBuffer() {
+				batchCalls += 1
+				return {
+					provider: 'larky-mai',
+					model: 'MAI-Transcribe-2.5',
+					timingMode: 'exact_word',
+					phrases: [
+						{
+							speaker: 1,
+							offsetMs: 0,
+							durationMs: 4000,
+							text: `Calibrated region sentence ${batchCalls}.`,
+							words: [
+								{ text: 'Calibrated', offsetMs: 0, durationMs: 800 },
+								{ text: 'region', offsetMs: 900, durationMs: 800 },
+								{ text: 'sentence', offsetMs: 1800, durationMs: 800 },
+								{ text: `${batchCalls}.`, offsetMs: 2700, durationMs: 700 },
+							],
+						},
+					],
+				}
+			},
+		}
+
+		const makeOrch = () =>
+			new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => sttProvider,
+				getLiveBatchSttProvider: () => batchProvider,
+				getAudioDestinationPolicy: () => 'cloud_allowed',
+				getDecision2Client: () => ({
+					model: 'gemini-decision-2',
+					async evaluateWindow() {
+						d2Calls += 1
+						return {
+							sameSpeakerAsPrev: null,
+							mergePrev: null,
+							hasSpeakerSwitch: 0.02,
+							tailComplete: 0.98,
+							disfluencyScore: 0.2,
+							homophoneErr: 0.02,
+							isNoiseOnly: 0.01,
+							boundaries: [],
+							latencyMs: 95,
+							inputTokens: 900,
+							inputBytes: 32_000,
+							model: 'gemini-decision-2',
+						}
+					},
+				}),
+				getLlmProvider: () => makeFakeLlm(),
+				getTranslationLlmProvider: () => ({
+					id: 'mock-tr-llm',
+					modelName: 'group/coding',
+					async generateText({ userPrompt }) {
+						translationInputs.push(userPrompt)
+						return `译:${userPrompt.trim()}`
+					},
+					async generateWithTools() {
+						return { text: '', toolCalls: [] }
+					},
+				}),
+				onEvent: (ev) => events.push(ev),
+				periodicIntervalMs: 600_000,
+				idleAutoEndMs: 600_000,
+			})
+
+		const orch1 = makeOrch()
+		const orch2 = makeOrch()
+		try {
+			const mtg = vault.createMeeting({
+				title: 'Resume Gap + Post-Calibration Translation',
+				mode: 'remote',
+				translation: { enabled: true, targetLang: 'zh', scope: 'all' },
+			})
+			await orch1.startMeeting(mtg.id)
+
+			// Region 0: emit 22s across 3 Take 0 drafts so live B1 calibration + Decision 2 run under cloud_allowed
+			for (const chunk of [
+				{ dur: 8, text: 'raw draft zero part one.' },
+				{ dur: 7, text: 'raw draft zero part two.' },
+				{ dur: 7, text: 'raw draft zero part three.' },
+			]) {
+				for (let i = 0; i < chunk.dur; i++) {
+					orch1.ingestPcmFrame(mtg.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
+				}
+				emitRemote({
+					type: 'delta',
+					track: 'remote',
+					speakerLabel: '远端-1',
+					text: chunk.text,
+					startMs: 0,
+					endMs: chunk.dur * 1000,
+				})
+				orch1.ingestPcmFrame(
+					mtg.id,
+					'remote',
+					createSilence(Math.round(0.6 * TIMELINE_SAMPLE_RATE)),
+				)
+				await new Promise((r) => setTimeout(r, 30))
+			}
+			await new Promise((r) => setTimeout(r, 120))
+			await orch1.pauseMeeting(mtg.id)
+			await orch1.closeAll()
+			assert.equal(batchCalls, 1)
+			assert.equal(d2Calls, 1)
+			assert.equal(vault.hasMeetingLocalOnlyPolicy(mtg.id), false)
+			// Translation MUST only have received the calibrated text, NEVER the raw Take 0 drafts!
+			assert.equal(
+				translationInputs.some((p) => p.includes('raw draft zero')),
+				false,
+			)
+			assert.equal(
+				translationInputs.some((p) => p.includes('Calibrated region sentence 1.')),
+				true,
+			)
+
+			// Simulate crash/restart trailing unjournaled 5s tail in remote.wav before resuming Region 1
+			const wavPath = vault.audioPath(mtg.dirName, 'remote')
+			const origWav = readFileSync(wavPath)
+			const extraPcm = Buffer.from(createTone(5 * TIMELINE_SAMPLE_RATE).buffer)
+			const patchedWav = Buffer.concat([origWav, extraPcm])
+			patchedWav.writeUInt32LE(patchedWav.length - 8, 4)
+			patchedWav.writeUInt32LE(patchedWav.length - 44, 40)
+			writeFileSync(wavPath, patchedWav)
+
+			// Resume in Region 1 with a fresh orchestrator instance
+			await orch2.resumeMeeting(mtg.id)
+			assert.equal(
+				vault.hasMeetingLocalOnlyPolicy(mtg.id),
+				false,
+				'trailing gap on an existing cloud_allowed meeting MUST inherit cloud_allowed',
+			)
+
+			// Push first Take 0 draft in Region 1 and toggle translation mid-flight before B1 calibration fires
+			for (let i = 0; i < 8; i++) {
+				orch2.ingestPcmFrame(mtg.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
+			}
+			emitRemote({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端-1',
+				text: 'raw draft region one part one.',
+				startMs: 30_000,
+				endMs: 38_000,
+			})
+			orch2.ingestPcmFrame(mtg.id, 'remote', createSilence(Math.round(0.6 * TIMELINE_SAMPLE_RATE)))
+			await new Promise((r) => setTimeout(r, 30))
+			// User toggles translation off/on while Take 0 draft is pending calibration
+			orch2.setTranslation(mtg.id, { enabled: false })
+			orch2.setTranslation(mtg.id, { enabled: true, targetLang: 'zh', scope: 'all' })
+			await new Promise((r) => setTimeout(r, 30))
+			assert.equal(
+				translationInputs.some((p) => p.includes('raw draft region one')),
+				false,
+				'setTranslation MUST skip turns still awaiting B1 calibration',
+			)
+
+			// Push 2 more drafts in Region 1 so live B1 calibration + Decision 2 fire while still live!
+			for (const chunk of [
+				{ dur: 7, text: 'raw draft region one part two.' },
+				{ dur: 7, text: 'raw draft region one part three.' },
+			]) {
+				for (let i = 0; i < chunk.dur; i++) {
+					orch2.ingestPcmFrame(mtg.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
+				}
+				emitRemote({
+					type: 'delta',
+					track: 'remote',
+					speakerLabel: '远端-1',
+					text: chunk.text,
+					startMs: 38_000,
+					endMs: 45_000,
+				})
+				orch2.ingestPcmFrame(
+					mtg.id,
+					'remote',
+					createSilence(Math.round(0.6 * TIMELINE_SAMPLE_RATE)),
+				)
+				await new Promise((r) => setTimeout(r, 30))
+			}
+			await new Promise((r) => setTimeout(r, 150))
+
+			assert.equal(
+				batchCalls,
+				2,
+				'Region 1 live B1 calibration MUST NOT be skipped_fenced after gap',
+			)
+			assert.equal(d2Calls, 2)
+			assert.equal(
+				translationInputs.some((p) => p.includes('raw draft region one')),
+				false,
+			)
+			assert.equal(
+				translationInputs.some((p) => p.includes('Calibrated region sentence 2.')),
+				true,
+			)
+			const liveTurns = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.equal(
+				liveTurns.some((t) => t.text === 'Calibrated region sentence 2.'),
+				true,
+			)
+			await orch2.endMeeting(mtg.id)
+
+			// Verify dedicated Decision 2 telemetry (running -> ok) was emitted for the API sequence monitor
+			const d2Events = events.filter(
+				(e): e is Extract<LiveWsEvent, { type: 'telemetry_event' }> =>
+					e.type === 'telemetry_event' && e.entry.kind === 'decision',
+			)
+			assert.ok(d2Events.some((e) => e.entry.status === 'running'))
+			assert.ok(d2Events.some((e) => e.entry.status === 'ok'))
+		} finally {
+			await orch1.closeAll()
+			await orch2.closeAll()
 			vault.close()
 			rmSync(dir, { recursive: true, force: true })
 		}
