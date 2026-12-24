@@ -91,6 +91,7 @@ import {
 import { MarkdownContent } from '../components/MarkdownContent.tsx'
 import { PersonAvatar, PersonHoverCard } from '../components/PersonAvatar.tsx'
 import type { SpeakerAssignSubmitInput } from '../components/SpeakerAssignPopover.tsx'
+import { TranscriptLiveCache } from '../components/TranscriptLiveCache.tsx'
 import {
 	buildSpeakerOrderMap,
 	NoteComposer,
@@ -169,6 +170,7 @@ export function LiveView({
 	aiStatus = IDLE_AI_STATUS,
 	aiFocusId,
 	captionStageSlot,
+	transcriptFooterSlot,
 	idleWarning = null,
 	autoEndPrompt = null,
 	settings = null,
@@ -215,6 +217,7 @@ export function LiveView({
 	}
 	aiFocusId?: string | null
 	captionStageSlot?: ReactNode
+	transcriptFooterSlot?: ReactNode
 	idleWarning?: IdleWarningState | null
 	autoEndPrompt?: AutoEndPromptState | null
 	settings?: PublicAppSettings | null
@@ -260,6 +263,10 @@ export function LiveView({
 	const { locale, t } = useI18n()
 	const [rail, setRail] = useState<'notes' | 'copilot'>('notes')
 	const [railCollapsed, setRailCollapsed] = useState(false)
+	const [assistantDialogOpen, setAssistantDialogOpen] = useState(false)
+	const [copilotMessages, setCopilotMessages] = useState<CopilotMessage[]>([])
+	const [copilotDraft, setCopilotDraft] = useState('')
+	const [copilotAsking, setCopilotAsking] = useState(false)
 	const [confirmEnd, setConfirmEnd] = useState(false)
 	const [followLive, setFollowLive] = useState(true)
 	const [syncedTimeMs, setSyncedTimeMs] = useState(0)
@@ -437,12 +444,50 @@ export function LiveView({
 		return { anchorMs, nearBottom }
 	}, [commitViewportSpan])
 
-	// Reset auto-follow when switching meeting
+	// Reset auto-follow and per-meeting copilot history when switching meeting
 	const activeMeetingId = meeting?.id ?? null
 	useEffect(() => {
 		if (!activeMeetingId) return
 		setFollowLive(true)
+		setCopilotMessages([])
+		setCopilotDraft('')
+		setAssistantDialogOpen(false)
 	}, [activeMeetingId])
+
+	const handleAutoFollowScroll = useCallback(() => {
+		lockScroll('auto-follow', 180)
+	}, [lockScroll])
+
+	const handleAskCopilotMessage = useCallback(
+		async (question: string) => {
+			const currentMeeting = meetingRef.current
+			const clean = question.trim()
+			if (!currentMeeting || !clean || copilotAsking) return
+			const qId = String(Date.now())
+			setCopilotMessages((list) => [...list, { id: `${qId}-q`, role: 'user', text: clean }])
+			setCopilotDraft('')
+			setCopilotAsking(true)
+			try {
+				const answer = await onAskCopilot(currentMeeting.id, clean)
+				setCopilotMessages((list) => [...list, { id: `${qId}-a`, role: 'ai', text: answer }])
+			} catch (err) {
+				setCopilotMessages((list) => [
+					...list,
+					{
+						id: `${qId}-err`,
+						role: 'ai',
+						text:
+							err instanceof Error
+								? t(`提问失败：${err.message}`, `Failed to ask: ${err.message}`)
+								: t('提问失败', 'Failed to ask'),
+					},
+				])
+			} finally {
+				setCopilotAsking(false)
+			}
+		},
+		[copilotAsking, onAskCopilot, t],
+	)
 
 	// Auto-follow bottom of transcript when live
 	useEffect(() => {
@@ -756,6 +801,7 @@ export function LiveView({
 	}, [onOpenView])
 
 	const handleNotesTry = useCallback(() => {
+		setAssistantDialogOpen(false)
 		const firstTurn = turnsRef.current[0]
 		const targetEl =
 			document.querySelector<HTMLElement>('[data-target^="workspace:"]') ?? document.body
@@ -925,7 +971,7 @@ export function LiveView({
 							<Button
 								variant="outline"
 								icon={<PanelRightOpen />}
-								className="shrink-0 whitespace-nowrap"
+								className="roso-desktop-rail-toggle shrink-0 whitespace-nowrap"
 								aria-label={t('展开批注面板', 'Expand notes panel')}
 								onClick={() => setRailCollapsed(false)}
 							>
@@ -1047,6 +1093,23 @@ export function LiveView({
 								showTranslation={translate}
 								focusedTurnId={effectiveFocusId}
 								glossary={glossary}
+								stickToBottom={followLive}
+								footerSlot={
+									transcriptFooterSlot ?? (
+										<TranscriptLiveCache
+											meetingId={meeting.id}
+											meetingStatus={meeting.status}
+											interimTurns={interimTurns}
+											turns={turns}
+											entities={workspaceEntities}
+											attendees={meetingAttendees}
+											people={people}
+											speakerOrderMap={stageSpeakerOrderMap}
+											mode={meeting.mode}
+											paused={paused}
+										/>
+									)
+								}
 								emptySlot={
 									<Empty
 										icon={<Mic />}
@@ -1059,6 +1122,7 @@ export function LiveView({
 									/>
 								}
 								onScroll={handleTranscriptScroll}
+								onAutoFollowScroll={handleAutoFollowScroll}
 								onMouseUp={handleComposerMouseUp}
 								onOverrideSpeaker={onOverrideSpeaker ? handleOverrideSpeaker : undefined}
 								onOpenPerson={onOpenPerson}
@@ -1147,11 +1211,116 @@ export function LiveView({
 								onTry={handleNotesTry}
 							/>
 						) : (
-							<CopilotRail meetingId={meeting.id} onAsk={onAskCopilot} onAdd={handleCopilotAdd} />
+							<CopilotRail
+								messages={copilotMessages}
+								draft={copilotDraft}
+								asking={copilotAsking}
+								onDraftChange={setCopilotDraft}
+								onAsk={handleAskCopilotMessage}
+								onAdd={handleCopilotAdd}
+							/>
 						)}
 					</LayerCard>
 				)}
 			</div>
+
+			<div
+				data-testid="live-narrow-assistant-bar"
+				className="roso-live-narrow-bar"
+				role="region"
+				aria-label={t('Rosō AI 与批注快捷入口', 'Rosō AI & Notes launcher')}
+			>
+				<button
+					type="button"
+					data-testid="narrow-open-copilot"
+					className="roso-narrow-ai-trigger basalt-focus"
+					onClick={() => {
+						setRail('copilot')
+						setAssistantDialogOpen(true)
+					}}
+				>
+					<Sparkles className="size-basalt-icon shrink-0 text-basalt-link" />
+					<span className="min-w-0 flex-1 truncate text-left">
+						{t(
+							'问 Rosō AI… 走神补课、查结论、一键写入时间线',
+							'Ask Rosō AI… catch up or query live context',
+						)}
+					</span>
+					{copilotMessages.length > 0 ? (
+						<Badge tone="info" className="shrink-0">
+							{copilotMessages.length}
+						</Badge>
+					) : null}
+				</button>
+				<Button
+					variant="outline"
+					size="sm"
+					icon={<MessageSquarePlus />}
+					data-testid="narrow-open-notes"
+					className="shrink-0 whitespace-nowrap"
+					onClick={() => {
+						setRail('notes')
+						setAssistantDialogOpen(true)
+					}}
+				>
+					{pendingCount > 0
+						? `${t('批注', 'Notes')} · ${pendingCount}`
+						: meeting.annotations.length > 0
+							? `${t('批注', 'Notes')} (${meeting.annotations.length})`
+							: t('批注', 'Notes')}
+				</Button>
+			</div>
+
+			<Dialog open={assistantDialogOpen} onOpenChange={setAssistantDialogOpen}>
+				<DialogContent
+					size="lg"
+					closeLabel={t('关闭', 'Close')}
+					data-testid="live-assistant-dialog"
+					className="flex h-[min(78vh,660px)] max-h-[86vh] flex-col gap-0 overflow-hidden p-0"
+				>
+					<DialogHeader className="flex flex-row items-center justify-between gap-basalt-space-sm border-b border-basalt-border px-basalt-card py-3 pr-12">
+						<DialogTitle className="shrink-0 text-basalt-base">
+							{rail === 'notes' ? t('批注', 'Notes') : 'Rosō AI'}
+						</DialogTitle>
+						<DialogDescription className="sr-only">
+							{t('查看或提交会议批注，以及向 Rosō AI 提问', 'Manage meeting notes or ask Rosō AI')}
+						</DialogDescription>
+						<SegmentControl
+							aria-label={t('辅助面板', 'Assistant panel')}
+							value={rail}
+							onValueChange={(value) => setRail(value as 'notes' | 'copilot')}
+							options={[
+								{
+									value: 'notes',
+									label: pendingCount
+										? `${t('批注', 'Notes')} · ${pendingCount}`
+										: t('批注', 'Notes'),
+								},
+								{ value: 'copilot', label: 'Rosō AI' },
+							]}
+						/>
+					</DialogHeader>
+					<div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+						{rail === 'notes' ? (
+							<NotesRail
+								annotations={meeting.annotations}
+								aiHotwords={aiHotwords}
+								glossary={glossary}
+								onTry={handleNotesTry}
+							/>
+						) : (
+							<CopilotRail
+								messages={copilotMessages}
+								draft={copilotDraft}
+								asking={copilotAsking}
+								onDraftChange={setCopilotDraft}
+								onAsk={handleAskCopilotMessage}
+								onAdd={handleCopilotAdd}
+							/>
+						)}
+					</div>
+				</DialogContent>
+			</Dialog>
 
 			{composer.target ? (
 				<NoteComposer
@@ -2115,53 +2284,23 @@ const NotesRail = memo(function NotesRail({
 		<>
 			<LayerCard.Body className="flex min-h-0 flex-1 flex-col p-0">
 				<div
-					className={`flex min-h-0 flex-1 flex-col overflow-y-auto p-basalt-card ${annotations.length === 0 ? '' : 'gap-basalt-space-md'}`}
+					className={`flex min-h-0 flex-1 flex-col overflow-y-auto p-basalt-card ${annotations.length === 0 ? 'justify-center' : 'gap-basalt-space-md'}`}
 				>
 					{annotations.length === 0 ? (
-						<>
-							<div className="roso-dock-empty-full">
-								<Empty
-									size="sm"
-									icon={<MessageSquarePlus />}
-									title={t('划选文字，写一句 Note', 'Select text to leave a note')}
-									description={t(
-										'在转录或 Workspace 中选中任意文字，或点块右上角的批注按钮。AI 会插队执行修订，你只负责阅读。',
-										'Select any text in the transcript or Workspace, or click a block note button. AI applies revisions in priority.',
-									)}
-									action={
-										<Button size="sm" variant="outline" onClick={onTry}>
-											{t('写第一条批注', 'Write First Note')}
-										</Button>
-									}
-								/>
-							</div>
-							<div className="roso-dock-empty-compact">
-								<div className="flex min-w-0 items-center gap-basalt-space-md">
-									<span className="inline-flex size-8 shrink-0 items-center justify-center rounded-basalt-md bg-basalt-muted/60 text-basalt-muted-foreground">
-										<MessageSquarePlus className="size-basalt-icon" />
-									</span>
-									<div className="min-w-0">
-										<Text size="sm" bold className="truncate">
-											{t('划选文字，写一句 Note', 'Select text to leave a note')}
-										</Text>
-										<Text size="xs" tone="muted" className="line-clamp-1">
-											{t(
-												'选中转录或 Workspace 任意文字，或点块右上角批注按钮，AI 插队修订。',
-												'Select text or click a block note button; AI applies revisions in priority.',
-											)}
-										</Text>
-									</div>
-								</div>
-								<Button
-									size="sm"
-									variant="outline"
-									className="shrink-0 whitespace-nowrap"
-									onClick={onTry}
-								>
+						<Empty
+							size="sm"
+							icon={<MessageSquarePlus />}
+							title={t('划选文字，写一句 Note', 'Select text to leave a note')}
+							description={t(
+								'在转录或 Workspace 中选中任意文字，或点块右上角的批注按钮。AI 会插队执行修订，你只负责阅读。',
+								'Select any text in the transcript or Workspace, or click a block note button. AI applies revisions in priority.',
+							)}
+							action={
+								<Button size="sm" variant="outline" onClick={onTry}>
 									{t('写第一条批注', 'Write First Note')}
 								</Button>
-							</div>
-						</>
+							}
+						/>
 					) : (
 						annotations.map((item) => (
 							<LayerCard
@@ -2243,18 +2382,21 @@ const NotesRail = memo(function NotesRail({
 })
 
 const CopilotRail = memo(function CopilotRail({
-	meetingId,
+	messages,
+	draft,
+	asking,
+	onDraftChange,
 	onAsk,
 	onAdd,
 }: {
-	meetingId: string
-	onAsk: (meetingId: string, question: string) => Promise<string>
+	messages: readonly CopilotMessage[]
+	draft: string
+	asking: boolean
+	onDraftChange: (value: string) => void
+	onAsk: (question: string) => Promise<void>
 	onAdd: (text: string) => Promise<void>
 }) {
 	const { isEn, t } = useI18n()
-	const [messages, setMessages] = useState<CopilotMessage[]>([])
-	const [draft, setDraft] = useState('')
-	const [asking, setAsking] = useState(false)
 	const ref = useRef<HTMLDivElement>(null)
 	const quickPrompts = isEn ? QUICK_PROMPTS_EN : QUICK_PROMPTS_ZH
 
@@ -2263,72 +2405,25 @@ const CopilotRail = memo(function CopilotRail({
 		ref.current?.scrollTo({ top: ref.current.scrollHeight })
 	}, [messages.length])
 
-	const ask = async (question: string) => {
-		const clean = question.trim()
-		if (!clean || asking) return
-		const qId = String(Date.now())
-		setMessages((list) => [...list, { id: `${qId}-q`, role: 'user', text: clean }])
-		setDraft('')
-		setAsking(true)
-		try {
-			const answer = await onAsk(meetingId, clean)
-			setMessages((list) => [...list, { id: `${qId}-a`, role: 'ai', text: answer }])
-		} catch (err) {
-			setMessages((list) => [
-				...list,
-				{
-					id: `${qId}-err`,
-					role: 'ai',
-					text:
-						err instanceof Error
-							? t(`提问失败：${err.message}`, `Failed to ask: ${err.message}`)
-							: t('提问失败', 'Failed to ask'),
-				},
-			])
-		} finally {
-			setAsking(false)
-		}
-	}
-
 	return (
 		<>
 			<LayerCard.Body className="flex min-h-0 flex-1 flex-col p-0">
 				<div
 					ref={ref}
-					className="flex min-h-0 flex-1 flex-col gap-basalt-space-md overflow-y-auto p-basalt-card"
+					className={`flex min-h-0 flex-1 flex-col gap-basalt-space-md overflow-y-auto p-basalt-card ${
+						messages.length === 0 ? 'justify-center' : ''
+					}`}
 				>
 					{messages.length === 0 ? (
-						<>
-							<div className="roso-dock-empty-full">
-								<Empty
-									size="sm"
-									icon={<Sparkles />}
-									title={t('问 Rosō AI', 'Ask Rosō AI')}
-									description={t(
-										'结合会前资料、参会人名单与实时转录作答。走神补课或确认结论随时提问，满意结果一键加入时间线。',
-										'Answers from pre-meeting brief, attendees, and live transcript. Catch up anytime and insert answers into the timeline in one click.',
-									)}
-								/>
-							</div>
-							<div className="roso-dock-empty-compact">
-								<div className="flex min-w-0 items-center gap-basalt-space-md">
-									<span className="inline-flex size-8 shrink-0 items-center justify-center rounded-basalt-md bg-basalt-muted/60 text-basalt-muted-foreground">
-										<Sparkles className="size-basalt-icon" />
-									</span>
-									<div className="min-w-0">
-										<Text size="sm" bold className="truncate">
-											{t('问 Rosō AI', 'Ask Rosō AI')}
-										</Text>
-										<Text size="xs" tone="muted" className="line-clamp-1">
-											{t(
-												'已读取会前资料、参会人与实时转录，随时提问，满意结果一键加入时间线。',
-												'Reads pre-meeting brief, attendees & transcript; insert answers into the timeline in one click.',
-											)}
-										</Text>
-									</div>
-								</div>
-							</div>
-						</>
+						<Empty
+							size="sm"
+							icon={<Sparkles />}
+							title={t('问 Rosō AI', 'Ask Rosō AI')}
+							description={t(
+								'结合会前资料、参会人名单与实时转录作答。走神补课或确认结论随时提问，满意结果一键加入时间线。',
+								'Answers from pre-meeting brief, attendees, and live transcript. Catch up anytime and insert answers into the timeline in one click.',
+							)}
+						/>
 					) : (
 						messages.map((message) => (
 							<LayerCard
@@ -2369,7 +2464,7 @@ const CopilotRail = memo(function CopilotRail({
 							variant="outline"
 							disabled={asking}
 							className="max-w-full shrink-0 whitespace-nowrap"
-							onClick={() => void ask(prompt)}
+							onClick={() => void onAsk(prompt)}
 						>
 							<span className="truncate">{prompt}</span>
 						</Button>
@@ -2380,7 +2475,7 @@ const CopilotRail = memo(function CopilotRail({
 					className="flex items-center gap-basalt-space-sm"
 					onSubmit={(event) => {
 						event.preventDefault()
-						void ask(draft)
+						void onAsk(draft)
 					}}
 				>
 					<Input
@@ -2388,7 +2483,7 @@ const CopilotRail = memo(function CopilotRail({
 						placeholder={t('问问这场会…', 'Ask about this meeting…')}
 						value={draft}
 						className="min-w-0 flex-1"
-						onChange={(e) => setDraft(e.target.value)}
+						onChange={(e) => onDraftChange(e.target.value)}
 					/>
 					<Button
 						type="submit"

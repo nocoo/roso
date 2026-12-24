@@ -423,7 +423,12 @@ export class LiveStageStore {
 			this.heldMeetingId = null
 			this.heldTurns = []
 		} else if (this.heldTurns.length > 0 && this.holdTimerId === null) {
-			this.scheduleHoldExpiry(input.meetingId)
+			if (this.holdMs <= 0) {
+				this.heldMeetingId = null
+				this.heldTurns = []
+			} else {
+				this.scheduleHoldExpiry(input.meetingId)
+			}
 		}
 
 		if (

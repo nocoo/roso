@@ -14,29 +14,30 @@ const BASE_ROW_HEIGHT_PX = 84
 const LINE_HEIGHT_PX = 22
 const CHARS_PER_LINE = 56
 const PARAGRAPH_GAP_PX = 10
-const TRANSLATION_EXTRA_BASE_PX = 16
 export const DEFAULT_MAX_VIRTUAL_ROWS = 48
 export const DEFAULT_VIRTUAL_OVERSCAN_PX = 320
+
+function buildTurnContentSig(turn: TranscriptTurn, showTranslation: boolean): string {
+	if (showTranslation && turn.translation) {
+		return `T:${turn.translation.length}`
+	}
+	return `S:${turn.text.length}`
+}
 
 export function estimateTranscriptTurnHeight(
 	turn: TranscriptTurn,
 	showTranslation: boolean,
 ): number {
-	const textLen = turn.text.length
+	const activeText = showTranslation && turn.translation ? turn.translation : turn.text
+	const textLen = activeText.length
 	let paragraphBreaks = 0
 	for (let i = 0; i < textLen - 1; i++) {
-		if (turn.text.charCodeAt(i) === 10 && turn.text.charCodeAt(i + 1) === 10) {
+		if (activeText.charCodeAt(i) === 10 && activeText.charCodeAt(i + 1) === 10) {
 			paragraphBreaks += 1
 		}
 	}
 	const textLines = Math.max(1, Math.ceil(textLen / CHARS_PER_LINE) + paragraphBreaks)
-	let height =
-		BASE_ROW_HEIGHT_PX + (textLines - 1) * LINE_HEIGHT_PX + paragraphBreaks * PARAGRAPH_GAP_PX
-	if (showTranslation && turn.translation) {
-		const transLines = Math.max(1, Math.ceil(turn.translation.length / CHARS_PER_LINE))
-		height += TRANSLATION_EXTRA_BASE_PX + transLines * 20
-	}
-	return height
+	return BASE_ROW_HEIGHT_PX + (textLines - 1) * LINE_HEIGHT_PX + paragraphBreaks * PARAGRAPH_GAP_PX
 }
 
 /**
@@ -47,6 +48,7 @@ export class VirtualHeightIndex {
 	private heights = new Float64Array(64)
 	private offsets = new Float64Array(65)
 	private turnIds: string[] = []
+	private contentSigs: string[] = []
 	private count = 0
 	private dirtyFrom = 0
 	private lastShowTranslation = false
@@ -60,6 +62,7 @@ export class VirtualHeightIndex {
 		if (nextCount === 0) {
 			this.count = 0
 			this.turnIds.length = 0
+			this.contentSigs.length = 0
 			this.offsets[0] = 0
 			this.dirtyFrom = 1
 			this.lastShowTranslation = showTranslation
@@ -70,46 +73,60 @@ export class VirtualHeightIndex {
 		const translationToggled = showTranslation !== this.lastShowTranslation
 		this.lastShowTranslation = showTranslation
 
-		// Fast path: pure tail append (or last-turn coalesce/refinement) during live streaming
+		// Fast path: pure tail append or in-place content refinement (calibration / translation arrival)
 		const prefixCheckIdx = Math.max(0, this.count - 2)
-		const isTailExtension =
+		const isSamePrefix =
 			!translationToggled &&
 			nextCount >= this.count &&
 			this.count > 0 &&
 			this.turnIds[0] === turns[0]?.id &&
 			this.turnIds[prefixCheckIdx] === turns[prefixCheckIdx]?.id
 
-		if (isTailExtension) {
-			const start = Math.max(0, this.count - 1)
-			for (let i = start; i < nextCount; i++) {
+		if (isSamePrefix) {
+			let earliestDirty = this.dirtyFrom
+			for (let i = 0; i < nextCount; i++) {
 				const turn = turns[i] as TranscriptTurn
-				const prevId = this.turnIds[i]
-				this.turnIds[i] = turn.id
-				if (i >= this.count || prevId !== turn.id) {
+				const nextSig = buildTurnContentSig(turn, showTranslation)
+				if (i >= this.count || this.turnIds[i] !== turn.id || this.contentSigs[i] !== nextSig) {
+					this.turnIds[i] = turn.id
+					this.contentSigs[i] = nextSig
 					this.heights[i] = estimateTranscriptTurnHeight(turn, showTranslation)
+					if (i < earliestDirty) earliestDirty = i
 				}
 			}
-			this.dirtyFrom = Math.min(this.dirtyFrom, start)
+			this.dirtyFrom = earliestDirty
 			this.count = nextCount
 			this.turnIds.length = nextCount
+			this.contentSigs.length = nextCount
 			return
 		}
 
-		// Preserve measured heights by turn.id when filtering or reordering
-		const prevMeasured = new Map<string, number>()
+		// Preserve measured heights by turn.id when filtering/reordering and content signature matches
+		const prevMeasured = new Map<string, { height: number; sig: string }>()
 		if (!translationToggled && this.count > 0) {
 			for (let i = 0; i < this.count; i++) {
 				const id = this.turnIds[i]
-				if (id) prevMeasured.set(id, this.heights[i] ?? BASE_ROW_HEIGHT_PX)
+				if (id) {
+					prevMeasured.set(id, {
+						height: this.heights[i] ?? BASE_ROW_HEIGHT_PX,
+						sig: this.contentSigs[i] ?? '',
+					})
+				}
 			}
 		}
 
 		this.turnIds.length = nextCount
+		this.contentSigs.length = nextCount
 		for (let i = 0; i < nextCount; i++) {
 			const turn = turns[i] as TranscriptTurn
+			const nextSig = buildTurnContentSig(turn, showTranslation)
 			this.turnIds[i] = turn.id
+			this.contentSigs[i] = nextSig
+			const prev = prevMeasured.get(turn.id)
 			this.heights[i] =
-				prevMeasured.get(turn.id) ?? estimateTranscriptTurnHeight(turn, showTranslation)
+				prev && prev.sig === nextSig
+					? prev.height
+					: estimateTranscriptTurnHeight(turn, showTranslation)
 		}
 		this.count = nextCount
 		this.dirtyFrom = 0

@@ -100,6 +100,10 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await expect(page.getByText('mock-batch')).toBeVisible()
 		await page.keyboard.press('Escape')
 
+		// Verify dashed live transcript cache at bottom of transcript & API call timeline in sidebar console
+		await expect(page.getByTestId('transcript-live-cache')).toBeVisible()
+		await expect(page.getByTestId('console-api-timeline')).toBeVisible()
+
 		// Open compact translation settings dialog from top banner, enable translation & pick English
 		const trTrigger = stage.getByTestId('translation-settings-trigger')
 		await expect(trTrigger).toHaveAttribute('aria-pressed', 'false')
@@ -115,7 +119,16 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await stage.getByTestId('agent-capsule-translation').click()
 		await expect(page.getByText('group/coding')).toBeVisible()
 		await page.keyboard.press('Escape')
-		await expect(page.locator('.roso-translation').first()).toBeVisible({ timeout: 10_000 })
+		// Translation directly replaces source text paragraphs inside .roso-turn-paragraphs.roso-translation
+		const translatedBlock = page
+			.locator('.roso-turn-paragraphs.roso-translation[data-translated="true"]')
+			.first()
+		await expect(translatedBlock).toBeVisible({ timeout: 10_000 })
+		const translatedTurnParagraphContainers = await translatedBlock
+			.locator('xpath=ancestor::article[1]')
+			.locator('.roso-turn-paragraphs')
+			.count()
+		expect(translatedTurnParagraphContainers).toBe(1)
 
 		// Turn translation back off via dialog
 		await trTrigger.click()
@@ -366,9 +379,9 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		expect(turnGeometry.rightClientGap).toBeLessThanOrEqual(1)
 		expect(turnGeometry.paneRightGap).toBeLessThanOrEqual(1)
 
-		// All 3 live panels use flush p-0 LayerCard.Body so scrollports never show top/bottom cutoff gaps
+		// All visible live panels use flush p-0 LayerCard.Body so scrollports never show top/bottom cutoff gaps
 		const bodyPaddings = await page
-			.locator('[data-testid="live-columns-grid"] > * > [data-slot="card-body"]')
+			.locator('[data-testid="live-columns-grid"] > .roso-live-pane > [data-slot="card-body"]')
 			.evaluateAll((bodies) =>
 				bodies.map((el) => {
 					const s = getComputedStyle(el)
@@ -376,7 +389,6 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 				}),
 			)
 		expect(bodyPaddings).toEqual([
-			{ top: '0px', bottom: '0px' },
 			{ top: '0px', bottom: '0px' },
 			{ top: '0px', bottom: '0px' },
 		])
@@ -393,9 +405,9 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 			})
 		expect(blockRatio).toBeGreaterThanOrEqual(0.95)
 
-		// 4. At 1024px (2-col + bottom dock), upper panes stay tall & side-by-side and bottom rail stays bounded
-		const paneBoxes = await page
-			.locator('[data-testid="live-columns-grid"] > *')
+		// 4. At 1024px (medium width < 55rem), right rail hides in favor of compact bottom launcher bar + spacious Dialog
+		const visiblePaneBoxes = await page
+			.locator('[data-testid="live-columns-grid"] > .roso-live-pane')
 			.evaluateAll((els) =>
 				els.map((el) => {
 					const r = el.getBoundingClientRect()
@@ -407,14 +419,34 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 					}
 				}),
 			)
-		expect(paneBoxes.length).toBe(3)
-		expect(Math.abs((paneBoxes[0]?.y ?? 0) - (paneBoxes[1]?.y ?? 0))).toBeLessThanOrEqual(2)
-		expect(paneBoxes[0]?.h ?? 0).toBeGreaterThanOrEqual(240)
-		expect(paneBoxes[2]?.y ?? 0).toBeGreaterThan(paneBoxes[0]?.y ?? 0)
-		expect(paneBoxes[2]?.h ?? 0).toBeGreaterThanOrEqual(150)
-		expect(paneBoxes[2]?.h ?? 0).toBeLessThanOrEqual(250)
+		expect(visiblePaneBoxes.length).toBe(2)
+		expect(
+			Math.abs((visiblePaneBoxes[0]?.y ?? 0) - (visiblePaneBoxes[1]?.y ?? 0)),
+		).toBeLessThanOrEqual(2)
+		expect(visiblePaneBoxes[0]?.h ?? 0).toBeGreaterThanOrEqual(340)
+		await expect(page.locator('.roso-live-rail-card')).toBeHidden()
+		const narrowBar = page.getByTestId('live-narrow-assistant-bar')
+		await expect(narrowBar).toBeVisible()
+		const narrowBarBox = await narrowBar.boundingBox()
+		expect(Math.round(narrowBarBox?.height ?? 0)).toBeLessThanOrEqual(56)
 
-		// 5. At narrow medium width (860px), stacked cards stay full-height and subtitle stays single-line
+		// Opening Rosō AI from narrow launcher presents a spacious dialog & preserves conversation across close/reopen
+		await page.getByTestId('narrow-open-copilot').click()
+		const assistantDialog = page.getByTestId('live-assistant-dialog')
+		await expect(assistantDialog).toBeVisible()
+		const dialogBox = await assistantDialog.boundingBox()
+		expect(Math.round(dialogBox?.height ?? 0)).toBeGreaterThanOrEqual(420)
+		await assistantDialog.getByRole('button', { name: '当前已经达成了哪些核心结论？' }).click()
+		await expect(assistantDialog.getByRole('button', { name: '加入时间线' }).first()).toBeVisible({
+			timeout: 10_000,
+		})
+		await page.keyboard.press('Escape')
+		await expect(assistantDialog).toBeHidden()
+		await page.getByTestId('narrow-open-copilot').click()
+		await expect(assistantDialog.getByRole('button', { name: '加入时间线' }).first()).toBeVisible()
+		await page.keyboard.press('Escape')
+
+		// 5. At narrow width (860px), stacked cards stay full-height, subtitle stays single-line, and launcher stays visible
 		await page.setViewportSize({ width: 860, height: 800 })
 		const overflow860 = await page.evaluate(
 			() => document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -426,11 +458,11 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 			.evaluate((el) => Math.round(el.getBoundingClientRect().height))
 		expect(subtitleHeight860).toBeLessThanOrEqual(28)
 		const stackedHeights = await page
-			.locator('[data-testid="live-columns-grid"] > *')
+			.locator('[data-testid="live-columns-grid"] > .roso-live-pane')
 			.evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().height)))
 		expect(stackedHeights[0] ?? 0).toBeGreaterThanOrEqual(320)
 		expect(stackedHeights[1] ?? 0).toBeGreaterThanOrEqual(320)
-		expect(stackedHeights[2] ?? 0).toBeGreaterThanOrEqual(220)
+		await expect(narrowBar).toBeVisible()
 
 		await page.getByRole('button', { name: '结束', exact: true }).click()
 		await page.getByRole('button', { name: '放弃录制' }).click()

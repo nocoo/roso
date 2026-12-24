@@ -437,9 +437,98 @@ body::before {
 }
 
 .roso-translation {
-	margin-top: var(--basalt-space-sm);
-	padding-inline-start: var(--basalt-space-lg);
-	border-inline-start: 2px solid hsl(var(--basalt-border));
+	color: hsl(var(--basalt-foreground));
+}
+
+.roso-transcript-footer-slot {
+	padding: 0.625rem 0.75rem 0.25rem;
+}
+
+.roso-transcript-cache {
+	display: flex;
+	flex-direction: column;
+	gap: 0.375rem;
+	padding: 0.625rem 0.875rem;
+	border: 1.5px dashed hsl(var(--basalt-border) / 0.9);
+	border-radius: var(--basalt-radius-md);
+	background: var(--roso-well);
+	transition:
+		border-color var(--basalt-motion-fast) var(--basalt-motion-ease),
+		background-color var(--basalt-motion-fast) var(--basalt-motion-ease);
+}
+
+.roso-transcript-cache.is-streaming {
+	border-color: hsl(var(--basalt-link) / 0.55);
+	background: color-mix(in oklch, hsl(var(--basalt-link)) 5%, var(--roso-well));
+}
+
+.roso-transcript-cache.is-paused {
+	opacity: 0.72;
+}
+
+.roso-transcript-cache-head {
+	display: flex;
+	align-items: center;
+	gap: 0.375rem;
+	font-size: var(--basalt-text-xs);
+	line-height: 1.2;
+}
+
+.roso-transcript-cache-label {
+	font-weight: 600;
+	letter-spacing: 0.03em;
+	color: hsl(var(--basalt-muted-foreground));
+}
+
+.roso-transcript-cache.is-streaming .roso-transcript-cache-label {
+	color: hsl(var(--basalt-link));
+}
+
+.roso-transcript-cache-hint {
+	margin-inline-start: auto;
+	font-size: var(--basalt-text-xs);
+	color: hsl(var(--basalt-muted-foreground));
+}
+
+.roso-transcript-cache-idle {
+	margin: 0;
+	font-size: var(--basalt-text-xs);
+	line-height: 1.5;
+	color: hsl(var(--basalt-muted-foreground));
+}
+
+.roso-transcript-cache-rows {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+}
+
+.roso-transcript-cache-row {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 0.25rem;
+	min-width: 0;
+}
+
+.roso-transcript-cache-speaker {
+	max-width: 100%;
+}
+
+.roso-transcript-cache-text {
+	margin: 0;
+	width: 100%;
+	font-family:
+		'Inter',
+		'PingFang SC',
+		'Hiragino Sans GB',
+		'Noto Sans SC',
+		-apple-system,
+		sans-serif;
+	font-size: var(--basalt-text-sm);
+	line-height: 1.58;
+	color: hsl(var(--basalt-foreground));
+	overflow-wrap: anywhere;
 }
 
 .roso-term {
@@ -2483,6 +2572,187 @@ body::before {
 	color: hsl(var(--basalt-danger));
 }
 
+@keyframes roso-seq-pulse {
+	0%,
+	100% {
+		opacity: 0.95;
+	}
+	50% {
+		opacity: 0.48;
+	}
+}
+
+.roso-console-seq {
+	display: flex;
+	flex-direction: column;
+	gap: 0.25rem;
+	padding: 0.3125rem 0.4375rem;
+	border-radius: var(--basalt-radius-sm);
+	border: 1px solid hsl(var(--basalt-border) / 0.72);
+	background: var(--roso-well);
+}
+
+.roso-console-seq.is-expanded {
+	gap: 0.375rem;
+	padding: 0.5rem 0.625rem;
+	border-radius: var(--basalt-radius-md);
+}
+
+.roso-console-seq-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.375rem;
+	font-size: 0.5625rem;
+	line-height: 1.1;
+}
+
+.roso-console-seq.is-expanded .roso-console-seq-head {
+	font-size: var(--basalt-text-xs);
+}
+
+.roso-console-seq-title {
+	font-weight: 600;
+	letter-spacing: 0.04em;
+	color: hsl(var(--basalt-muted-foreground));
+}
+
+.roso-console-seq-status {
+	font-variant-numeric: tabular-nums;
+	color: hsl(var(--basalt-muted-foreground));
+}
+
+.roso-console-seq-status.is-running {
+	font-weight: 600;
+	color: hsl(var(--basalt-link));
+}
+
+.roso-console-seq-lanes {
+	display: flex;
+	flex-direction: column;
+	gap: 0.1875rem;
+}
+
+.roso-console-seq.is-expanded .roso-console-seq-lanes {
+	gap: 0.3125rem;
+}
+
+.roso-console-seq-lane {
+	display: flex;
+	align-items: center;
+	gap: 0.3125rem;
+}
+
+.roso-console-seq-code {
+	flex: none;
+	width: 1.5rem;
+	font-size: 0.5625rem;
+	font-weight: 600;
+	letter-spacing: 0.02em;
+	color: hsl(var(--basalt-muted-foreground));
+}
+
+.roso-console-seq.is-expanded .roso-console-seq-code {
+	width: 1.875rem;
+	font-size: var(--basalt-text-xs);
+}
+
+.roso-console-seq-lane.is-active .roso-console-seq-code {
+	color: hsl(var(--basalt-link));
+}
+
+.roso-console-seq-track {
+	position: relative;
+	flex: 1 1 0;
+	min-width: 0;
+	height: 0.4375rem;
+	border-radius: 999px;
+	background: hsl(var(--basalt-muted) / 0.55);
+	overflow: hidden;
+}
+
+.roso-console-seq.is-expanded .roso-console-seq-track {
+	height: 0.6875rem;
+	border-radius: var(--basalt-radius-sm);
+}
+
+.roso-console-seq-tick {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	width: 1px;
+	background: hsl(var(--basalt-border) / 0.45);
+	pointer-events: none;
+}
+
+.roso-console-seq-bar {
+	position: absolute;
+	top: 1px;
+	bottom: 1px;
+	min-width: 3px;
+	border-radius: 999px;
+	background: hsl(var(--basalt-success));
+}
+
+.roso-console-seq.is-expanded .roso-console-seq-bar {
+	top: 1.5px;
+	bottom: 1.5px;
+	border-radius: 2px;
+}
+
+.roso-console-seq-bar.is-running {
+	background: hsl(var(--basalt-link));
+	animation: roso-seq-pulse 1.15s ease-in-out infinite;
+}
+
+.roso-console-seq-bar.is-ok {
+	background: hsl(var(--basalt-success));
+}
+
+.roso-console-seq-bar.is-warn {
+	background: hsl(var(--basalt-warning));
+}
+
+.roso-console-seq-bar.is-danger {
+	background: hsl(var(--basalt-danger));
+}
+
+.roso-console-seq-now {
+	position: absolute;
+	top: 0;
+	right: 0;
+	bottom: 0;
+	width: 1.5px;
+	background: hsl(var(--basalt-foreground) / 0.35);
+	pointer-events: none;
+}
+
+.roso-console-seq-count {
+	flex: none;
+	width: 1.375rem;
+	text-align: right;
+	font-size: var(--basalt-text-xs);
+	font-variant-numeric: tabular-nums;
+	color: hsl(var(--basalt-muted-foreground));
+}
+
+.roso-console-seq-axis {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding-inline-start: 2.1875rem;
+	padding-inline-end: 1.6875rem;
+	font-size: 0.625rem;
+	color: hsl(var(--basalt-muted-foreground));
+	font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.roso-console-seq-bar.is-running {
+		animation: none;
+	}
+}
+
 .roso-console-ticker {
 	display: flex;
 	align-items: center;
@@ -2976,8 +3246,52 @@ body::before {
 }
 
 .roso-live-rail-card {
+	display: none;
 	min-width: 0;
-	height: 18rem;
+}
+
+.roso-desktop-rail-toggle {
+	display: none;
+}
+
+.roso-live-narrow-bar {
+	position: sticky;
+	bottom: 0;
+	z-index: 5;
+	display: flex;
+	align-items: center;
+	gap: var(--basalt-space-sm);
+	flex: none;
+	padding: 0.375rem 0.5rem;
+	border-radius: var(--basalt-radius-lg);
+	border: 1px solid hsl(var(--basalt-border));
+	background: hsl(var(--basalt-card));
+}
+
+.roso-narrow-ai-trigger {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--basalt-space-sm);
+	flex: 1 1 0;
+	min-width: 0;
+	height: 2.125rem;
+	padding: 0 0.75rem;
+	border: 1px solid hsl(var(--basalt-border) / 0.8);
+	border-radius: var(--basalt-radius-md);
+	background: var(--roso-well);
+	color: hsl(var(--basalt-muted-foreground));
+	font-size: var(--basalt-text-sm);
+	cursor: pointer;
+	transition:
+		border-color var(--basalt-motion-fast) var(--basalt-motion-ease),
+		background-color var(--basalt-motion-fast) var(--basalt-motion-ease),
+		color var(--basalt-motion-fast) var(--basalt-motion-ease);
+}
+
+.roso-narrow-ai-trigger:hover {
+	border-color: hsl(var(--basalt-link) / 0.45);
+	background: var(--basalt-hover);
+	color: hsl(var(--basalt-foreground));
 }
 
 .roso-split-pane {
@@ -3032,7 +3346,7 @@ body::before {
 		flex: 1 1 0;
 		min-height: 0;
 		grid-template-columns: minmax(0, 1fr) minmax(0, 1.18fr);
-		grid-template-rows: minmax(18.5rem, 1fr) minmax(9.5rem, 11.5rem);
+		grid-template-rows: minmax(0, 1fr);
 	}
 
 	.roso-live-grid[data-rail-collapsed='true'] {
@@ -3045,10 +3359,6 @@ body::before {
 		height: auto;
 		min-height: 0;
 		max-height: none;
-	}
-
-	.roso-live-rail-card {
-		grid-column: 1 / -1;
 	}
 
 	.roso-view-split[data-testid='vault-ai-view'] {
@@ -3072,32 +3382,6 @@ body::before {
 	}
 }
 
-.roso-dock-empty-compact {
-	display: none;
-}
-
-.roso-dock-empty-full {
-	display: flex;
-	flex-direction: column;
-	align-items: center;
-	margin-block: auto;
-}
-
-@container island (min-width: 42rem) and (max-width: 54.999rem) {
-	.roso-dock-empty-compact {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--basalt-space-layout);
-		margin-block: auto;
-		padding: 0.25rem 0.5rem;
-	}
-
-	.roso-dock-empty-full {
-		display: none;
-	}
-}
-
 @container island (min-width: 55rem) {
 	.roso-live-grid {
 		grid-template-columns: minmax(255px, 1.02fr) minmax(300px, 1.32fr) minmax(240px, 0.88fr);
@@ -3110,7 +3394,16 @@ body::before {
 	}
 
 	.roso-live-rail-card {
+		display: flex;
 		grid-column: auto;
+	}
+
+	.roso-desktop-rail-toggle {
+		display: inline-flex;
+	}
+
+	.roso-live-narrow-bar {
+		display: none;
 	}
 }
 

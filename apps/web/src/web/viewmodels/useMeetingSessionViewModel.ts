@@ -380,6 +380,10 @@ export function useLiveTranslateDriverSlice(): {
 	})
 }
 
+export function useLiveInterimSlice(): Partial<Record<'mic' | 'remote', TranscriptTurn>> {
+	return useStoreSelector(({ state }) => state.interimByTrack, Object.is)
+}
+
 export function useLiveCaptionSlice(): {
 	interimByTrack: Partial<Record<'mic' | 'remote', TranscriptTurn>>
 	aiStatus: MeetingSessionState['aiStatus']

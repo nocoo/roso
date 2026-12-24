@@ -1,5 +1,5 @@
-import { Badge, Button, Popover, PopoverContent, PopoverTrigger, Text } from '@nocoo/basalt'
-import { MessageSquarePlus } from '@nocoo/basalt/icons'
+import { Badge, Button, Popover, PopoverContent, PopoverTrigger } from '@nocoo/basalt'
+import { Languages, MessageSquarePlus } from '@nocoo/basalt/icons'
 import {
 	forwardRef,
 	memo,
@@ -121,7 +121,11 @@ const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
 }) {
 	const { t } = useI18n()
 	const resolvedPerson = speakerDisplay.person
-	const paragraphs = useMemo(() => turn.text.split(/\n{2,}/), [turn.text])
+	const [peekSource, setPeekSource] = useState(false)
+	const hasTranslation = Boolean(showTranslation && turn.translation)
+	const isTranslatedView = hasTranslation && !peekSource
+	const activeText = isTranslatedView ? (turn.translation as string) : turn.text
+	const paragraphs = useMemo(() => activeText.split(/\n{2,}/), [activeText])
 
 	const refCallback = useCallback(
 		(node: HTMLElement | null) => {
@@ -225,6 +229,24 @@ const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
 						>
 							{turn.at}
 						</Button>
+						{hasTranslation ? (
+							<Button
+								size="icon-sm"
+								variant="ghost"
+								className="roso-reveal shrink-0"
+								icon={<Languages />}
+								aria-pressed={peekSource}
+								aria-label={
+									peekSource ? t('查看译文', 'Show translation') : t('查看原文', 'Show original')
+								}
+								title={
+									peekSource
+										? t('切换回译文', 'Switch to translation')
+										: t('查看原文', 'Peek original text')
+								}
+								onClick={() => setPeekSource((prev) => !prev)}
+							/>
+						) : null}
 						<Button
 							size="icon-sm"
 							variant="ghost"
@@ -245,6 +267,23 @@ const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
 
 			{variant === 'live' ? (
 				<div className="roso-reveal roso-turn-action">
+					{hasTranslation ? (
+						<Button
+							variant="ghost"
+							size="icon-sm"
+							icon={<Languages />}
+							aria-pressed={peekSource}
+							aria-label={
+								peekSource ? t('查看译文', 'Show translation') : t('查看原文', 'Show original')
+							}
+							title={
+								peekSource
+									? t('切换回译文', 'Switch to translation')
+									: t('查看原文', 'Peek original text')
+							}
+							onClick={() => setPeekSource((prev) => !prev)}
+						/>
+					) : null}
 					<Button
 						variant="ghost"
 						size="icon-sm"
@@ -256,21 +295,18 @@ const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
 				</div>
 			) : null}
 
-			<div className="roso-turn-paragraphs">
+			<div
+				className={`roso-turn-paragraphs ${isTranslatedView ? 'roso-translation' : ''}`}
+				data-translated={isTranslatedView ? 'true' : undefined}
+			>
 				{paragraphs.map((para, pIdx) => (
 					<p key={`${turn.id}-p-${String(pIdx)}`}>
-						{variant === 'live'
+						{variant === 'live' && !isTranslatedView
 							? renderHighlightedText(para, `${turn.id}-p-${String(pIdx)}`)
 							: para}
 					</p>
 				))}
 			</div>
-
-			{showTranslation && turn.translation ? (
-				<Text size="sm" tone="muted" className="roso-translation whitespace-pre-wrap break-words">
-					{turn.translation}
-				</Text>
-			) : null}
 		</article>
 	)
 })
@@ -292,10 +328,13 @@ export const VirtualTranscriptList = memo(
 			highlightedTurnId?: string | null
 			playingPositionMs?: number | null
 			glossary?: readonly string[]
+			stickToBottom?: boolean
 			headerSlot?: ReactNode
+			footerSlot?: ReactNode
 			emptySlot?: ReactNode
 			scrollClassName?: string
 			onScroll?: () => void
+			onAutoFollowScroll?: () => void
 			onMouseUp?: () => void
 			onOverrideSpeaker?: (input: SpeakerAssignSubmitInput) => Promise<void>
 			onOpenPerson?: (personId: string) => void
@@ -317,10 +356,13 @@ export const VirtualTranscriptList = memo(
 			highlightedTurnId = null,
 			playingPositionMs = null,
 			glossary = EMPTY_GLOSSARY,
+			stickToBottom = false,
 			headerSlot,
+			footerSlot,
 			emptySlot,
 			scrollClassName = '',
 			onScroll,
+			onAutoFollowScroll,
 			onMouseUp,
 			onOverrideSpeaker,
 			onOpenPerson,
@@ -330,6 +372,11 @@ export const VirtualTranscriptList = memo(
 		ref,
 	) {
 		const scrollElRef = useRef<HTMLDivElement | null>(null)
+		const footerElRef = useRef<HTMLDivElement | null>(null)
+		const stickToBottomRef = useRef(stickToBottom)
+		stickToBottomRef.current = stickToBottom
+		const onAutoFollowScrollRef = useRef(onAutoFollowScroll)
+		onAutoFollowScrollRef.current = onAutoFollowScroll
 		const heightIndexRef = useRef<VirtualHeightIndex | null>(null)
 		if (!heightIndexRef.current) {
 			heightIndexRef.current = new VirtualHeightIndex()
@@ -338,10 +385,31 @@ export const VirtualTranscriptList = memo(
 		heightIndex.syncTurns(turns, showTranslation)
 
 		const [scrollMetric, setScrollMetric] = useState({ scrollTop: 0, viewportHeight: 680 })
-		const [, setMeasureRevision] = useState(0)
+		const [measureRevision, setMeasureRevision] = useState(0)
 		const scrollRafRef = useRef<number | null>(null)
 		const resizeObserverRef = useRef<ResizeObserver | null>(null)
 		const observedElementsRef = useRef<Map<number, HTMLElement>>(new Map())
+
+		const snapToBottomIfFollowing = useCallback(() => {
+			if (!stickToBottomRef.current) return
+			const el = scrollElRef.current
+			if (!el) return
+			const targetTop = Math.max(el.scrollHeight, heightIndex.getTotalHeight())
+			if (
+				el.scrollHeight - el.scrollTop - el.clientHeight <= 1 &&
+				el.scrollTop >= targetTop - el.clientHeight - 1
+			) {
+				return
+			}
+			onAutoFollowScrollRef.current?.()
+			el.scrollTop = targetTop
+			setScrollMetric((prev) =>
+				Math.abs(prev.scrollTop - el.scrollTop) < 1 &&
+				Math.abs(prev.viewportHeight - (el.clientHeight || 680)) < 2
+					? prev
+					: { scrollTop: el.scrollTop, viewportHeight: el.clientHeight || 680 },
+			)
+		}, [heightIndex])
 
 		const [assignOverlay, setAssignOverlay] = useState<ActiveAssignOverlay | null>(null)
 		const [hoverOverlay, setHoverOverlay] = useState<ActiveHoverOverlay | null>(null)
@@ -393,8 +461,13 @@ export const VirtualTranscriptList = memo(
 			if (typeof ResizeObserver !== 'function') return
 			const observer = new ResizeObserver((entries) => {
 				let changed = false
+				let footerResized = false
 				for (const entry of entries) {
 					const target = entry.target as HTMLElement
+					if (target.dataset.virtualFooter === 'true') {
+						footerResized = true
+						continue
+					}
 					const idxAttr = target.dataset.virtualIndex
 					if (!idxAttr) continue
 					const idx = Number.parseInt(idxAttr, 10)
@@ -406,16 +479,43 @@ export const VirtualTranscriptList = memo(
 				if (changed) {
 					setMeasureRevision((r) => r + 1)
 				}
+				if ((changed || footerResized) && stickToBottomRef.current) {
+					snapToBottomIfFollowing()
+				}
 			})
 			resizeObserverRef.current = observer
 			for (const node of observedElementsRef.current.values()) {
 				observer.observe(node)
 			}
+			if (footerElRef.current) {
+				observer.observe(footerElRef.current)
+			}
 			return () => {
 				observer.disconnect()
 				resizeObserverRef.current = null
 			}
-		}, [heightIndex])
+		}, [heightIndex, snapToBottomIfFollowing])
+
+		const hasFooterSlot = Boolean(footerSlot)
+		useLayoutEffect(() => {
+			const node = footerElRef.current
+			const observer = resizeObserverRef.current
+			if (!node || !observer) return
+			observer.observe(node)
+			return () => observer.unobserve(node)
+		}, [hasFooterSlot])
+
+		useLayoutEffect(() => {
+			if (!stickToBottom) return
+			snapToBottomIfFollowing()
+		}, [
+			stickToBottom,
+			turns,
+			showTranslation,
+			measureRevision,
+			hasFooterSlot,
+			snapToBottomIfFollowing,
+		])
 
 		const handleMeasureNode = useCallback(
 			(index: number, node: HTMLElement | null) => {
@@ -678,13 +778,21 @@ export const VirtualTranscriptList = memo(
 					role="document"
 					data-testid={`virtual-transcript-${variant}`}
 					className={`min-h-0 flex-1 overflow-y-auto pb-basalt-space-md ${
-						turns.length === 0 && !headerSlot ? 'flex flex-col justify-center px-basalt-card' : ''
+						turns.length === 0 && !headerSlot && !footerSlot
+							? 'flex flex-col justify-center px-basalt-card'
+							: turns.length === 0 && !headerSlot && footerSlot
+								? 'flex flex-col'
+								: ''
 					} ${scrollClassName}`}
 				>
 					{headerSlot}
 
 					{turns.length === 0 ? (
-						emptySlot
+						footerSlot ? (
+							<div className="flex flex-1 flex-col justify-center px-basalt-card">{emptySlot}</div>
+						) : (
+							emptySlot
+						)
 					) : (
 						<>
 							{windowRange.topPaddingPx > 0 ? (
@@ -702,6 +810,16 @@ export const VirtualTranscriptList = memo(
 							) : null}
 						</>
 					)}
+
+					{footerSlot ? (
+						<div
+							ref={footerElRef}
+							data-virtual-footer="true"
+							className="roso-transcript-footer-slot"
+						>
+							{footerSlot}
+						</div>
+					) : null}
 				</div>
 
 				{assignOverlay && onOverrideSpeaker && typeof document !== 'undefined'

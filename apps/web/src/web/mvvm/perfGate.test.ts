@@ -921,11 +921,22 @@ describe('MVVM purity, standalone offline lifecycle, and extreme-workload perfor
 
 		const offset5000 = vIndex.getOffsetForIndex(5_000)
 		assert.equal(vIndex.findIndexAtOffset(offset5000 + 2), 5_000)
-		assert.ok(estimateTranscriptTurnHeight(turns20k[0] as TranscriptTurn, true) > 84)
+		// Translation replaces source text in place instead of stacking below
+		assert.ok(estimateTranscriptTurnHeight(turns20k[0] as TranscriptTurn, false) > 84)
+		assert.equal(estimateTranscriptTurnHeight(turns20k[0] as TranscriptTurn, true), 84)
 
 		// Toggle translation off & filter subset preserving measured heights
 		vIndex.syncTurns(turns20k.slice(0, 500), true)
 		assert.equal(vIndex.getHeightForIndex(10), 210)
+		// In-place translation update on a previously untranslated turn invalidates its stale height
+		const subset = turns20k.slice(0, 500)
+		const longTranslated = {
+			...(subset[1] as TranscriptTurn),
+			translation: 'A'.repeat(240),
+		}
+		subset[1] = longTranslated
+		vIndex.syncTurns(subset, true)
+		assert.ok(vIndex.getHeightForIndex(1) > 84)
 		vIndex.syncTurns(turns20k.slice(0, 500), false)
 
 		// Memoized speaker lookup benchmark over 2,000 turns x (100 people + 100 entities)

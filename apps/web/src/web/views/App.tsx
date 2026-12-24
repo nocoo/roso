@@ -112,6 +112,7 @@ import {
 	useAudioDockSlice,
 	useCloudSyncViewSlice,
 	useLiveCaptionSlice,
+	useLiveInterimSlice,
 	useLiveTranslateDriverSlice,
 	useLiveViewSlice,
 	useMeetingsViewSlice,
@@ -129,6 +130,7 @@ import {
 	useVaultAiViewSlice,
 } from '../viewmodels/useMeetingSessionViewModel.ts'
 import { LiveCaptionStage } from '../components/LiveCaptionStage.tsx'
+import { TranscriptLiveCache } from '../components/TranscriptLiveCache.tsx'
 import { ActionsView } from './ActionsView.tsx'
 import { CloudSyncView } from './CloudSyncView.tsx'
 import { LiveView } from './LiveView.tsx'
@@ -514,6 +516,53 @@ const LiveCaptionStageConnected = memo(function LiveCaptionStageConnected({
 	)
 })
 
+const TranscriptLiveCacheConnected = memo(function TranscriptLiveCacheConnected({
+	meeting,
+	people,
+}: {
+	meeting: MeetingDetail
+	people: PersonProfile[]
+}) {
+	const interimByTrack = useLiveInterimSlice()
+	const interimTurns = useMemo(
+		() =>
+			[interimByTrack.mic, interimByTrack.remote].filter((item): item is TranscriptTurn =>
+				Boolean(item),
+			),
+		[interimByTrack],
+	)
+	const committedSpeakerOrderMap = useMemo(
+		() => buildSpeakerOrderMap(meeting.turns),
+		[meeting.turns],
+	)
+	const cacheSpeakerOrderMap = useMemo(() => {
+		if (interimTurns.length === 0) return committedSpeakerOrderMap
+		const hasNewSpeaker = interimTurns.some((turn) => {
+			if (turn.track !== 'remote') return false
+			const key = normalizeSpeakerKey(turn.speaker)
+			return Boolean(key) && !committedSpeakerOrderMap.has(key)
+		})
+		return hasNewSpeaker
+			? buildSpeakerOrderMap([...meeting.turns, ...interimTurns])
+			: committedSpeakerOrderMap
+	}, [committedSpeakerOrderMap, meeting.turns, interimTurns])
+
+	return (
+		<TranscriptLiveCache
+			meetingId={meeting.id}
+			meetingStatus={meeting.status}
+			interimTurns={interimTurns}
+			turns={meeting.turns}
+			entities={meeting.workspace.entities}
+			attendees={meeting.attendees ?? EMPTY_ATTENDEES}
+			people={people}
+			speakerOrderMap={cacheSpeakerOrderMap}
+			mode={meeting.mode}
+			paused={meeting.status === 'paused'}
+		/>
+	)
+})
+
 const LiveViewConnected = memo(function LiveViewConnected({
 	onOpenPerson,
 	onOpenAudioSettings,
@@ -561,6 +610,11 @@ const LiveViewConnected = memo(function LiveViewConnected({
 			/>
 		) : undefined
 
+	const transcriptFooterSlot =
+		slice.meeting && (slice.meeting.status === 'live' || slice.meeting.status === 'paused') ? (
+			<TranscriptLiveCacheConnected meeting={slice.meeting} people={slice.people} />
+		) : undefined
+
 	return (
 		<LiveView
 			meeting={slice.meeting}
@@ -570,6 +624,7 @@ const LiveViewConnected = memo(function LiveViewConnected({
 			recentCommittedTurnIds={slice.recentCommittedTurnIds}
 			aiFocusId={slice.aiFocusId ?? null}
 			captionStageSlot={captionSlot}
+			transcriptFooterSlot={transcriptFooterSlot}
 			idleWarning={slice.idleWarning}
 			autoEndPrompt={slice.autoEndPrompt}
 			settings={slice.settings}

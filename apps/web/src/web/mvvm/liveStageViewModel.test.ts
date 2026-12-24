@@ -520,5 +520,21 @@ describe('LiveStageStore pure MVVM view model', () => {
 		assert.equal(store.getSnapshot().rows.length, 0)
 		assert.equal(fake.count(), 0)
 		store.dispose()
+
+		// 7. holdMs: 0 (used by TranscriptLiveCache) clears rows synchronously on commit with zero timer
+		const cacheStore = new LiveStageStore(makeInput({ interimTurns: [] }), {
+			holdMs: 0,
+			timer: fake.timer,
+		})
+		cacheStore.update(
+			makeInput({
+				interimTurns: [makeTurn({ id: 'cache-1', text: '正在缓存', confirmedText: '正在缓存' })],
+			}),
+		)
+		assert.equal(cacheStore.getSnapshot().rows.length, 1)
+		cacheStore.update(makeInput({ interimTurns: [] }))
+		assert.equal(cacheStore.getSnapshot().rows.length, 0)
+		assert.equal(fake.count(), 0)
+		cacheStore.dispose()
 	})
 })
