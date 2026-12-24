@@ -17,6 +17,7 @@ import type {
 	MeetingAttendee,
 	PersonProfile,
 	TranscriptTurn,
+	TranslationSettings,
 	WorkspaceEntity,
 } from '../../shared/types.ts'
 import { useI18n } from '../i18n.tsx'
@@ -85,6 +86,7 @@ const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
 	isPlayingTurn,
 	isHighlighted,
 	showTranslation,
+	translationSettings,
 	glossaryRegex,
 	glossarySet,
 	canAssignSpeaker,
@@ -105,6 +107,7 @@ const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
 	isPlayingTurn: boolean
 	isHighlighted: boolean
 	showTranslation: boolean
+	translationSettings?: TranslationSettings | null
 	glossaryRegex: RegExp | null
 	glossarySet: ReadonlySet<string>
 	canAssignSpeaker: boolean
@@ -259,7 +262,9 @@ const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
 					</div>
 				) : (
 					<span className="ml-auto inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
-						<TurnCalibrationIndicator status={resolveTurnCalibrationState(turn)} />
+						<TurnCalibrationIndicator
+							status={resolveTurnCalibrationState(turn, translationSettings)}
+						/>
 						<span>{turn.at}</span>
 					</span>
 				)}
@@ -324,6 +329,7 @@ export const VirtualTranscriptList = memo(
 			speakerOrderMap: ReadonlyMap<string, number>
 			recentCommittedTurnIds?: readonly string[]
 			showTranslation: boolean
+			translationSettings?: TranslationSettings | null
 			focusedTurnId?: string | null
 			highlightedTurnId?: string | null
 			playingPositionMs?: number | null
@@ -352,6 +358,7 @@ export const VirtualTranscriptList = memo(
 			speakerOrderMap,
 			recentCommittedTurnIds = EMPTY_RECENT,
 			showTranslation,
+			translationSettings = null,
 			focusedTurnId = null,
 			highlightedTurnId = null,
 			playingPositionMs = null,
@@ -754,6 +761,7 @@ export const VirtualTranscriptList = memo(
 					isPlayingTurn={isPlayingTurn}
 					isHighlighted={highlightedTurnId === turn.id}
 					showTranslation={showTranslation}
+					translationSettings={translationSettings}
 					glossaryRegex={glossaryHighlighter.regex}
 					glossarySet={glossaryHighlighter.set}
 					canAssignSpeaker={Boolean(onOverrideSpeaker)}
@@ -777,7 +785,7 @@ export const VirtualTranscriptList = memo(
 					onMouseUp={onMouseUp}
 					role="document"
 					data-testid={`virtual-transcript-${variant}`}
-					className={`min-h-0 flex-1 overflow-y-auto pb-basalt-space-md ${
+					className={`min-h-0 flex-1 overflow-y-auto ${footerSlot ? 'pb-0' : 'pb-basalt-space-md'} ${
 						turns.length === 0 && !headerSlot && !footerSlot
 							? 'flex flex-col justify-center px-basalt-card'
 							: turns.length === 0 && !headerSlot && footerSlot

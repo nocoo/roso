@@ -77,8 +77,8 @@ function renderCacheUtterance(row: LiveStageRow) {
 }
 
 /**
- * Dashed live streaming cache anchored at the bottom of the live transcript list.
- * Mirrors the top LiveCaptionStage stream so the reader's gaze stays at the bottom edge.
+ * Flush square dashed live streaming buffer anchored at the bottom of the live transcript list.
+ * Maintains a fixed 4-line height with internal tail auto-scroll so layout height never jitters.
  */
 export const TranscriptLiveCache = memo(function TranscriptLiveCache({
 	meetingId,
@@ -104,6 +104,7 @@ export const TranscriptLiveCache = memo(function TranscriptLiveCache({
 	paused: boolean
 }) {
 	const { t } = useI18n()
+	const scrollRef = useRef<HTMLElement>(null)
 	const input: LiveStageInput = {
 		meetingId,
 		meetingStatus,
@@ -135,50 +136,26 @@ export const TranscriptLiveCache = memo(function TranscriptLiveCache({
 	const rows = useSyncExternalStore(store.subscribe, () => store.getSnapshot().rows)
 	const streaming = useSyncExternalStore(store.subscribe, () => store.getSnapshot().streaming)
 
-	const standbyText = paused
-		? t('已暂停 · 实时缓冲已挂起', 'Paused · live cache suspended')
-		: mode === 'remote'
-			? t(
-					'等待扬声器语音，实时字幕将在此同步缓冲…',
-					'Listening to system audio · live buffer ready…',
-				)
-			: mode === 'mic'
-				? t(
-						'等待麦克风语音，实时字幕将在此同步缓冲…',
-						'Listening to microphone · live buffer ready…',
-					)
-				: t(
-						'等待语音输入，实时字幕将在此同步缓冲…',
-						'Listening · live speech buffers here before commit…',
-					)
+	useEffect(() => {
+		const el = scrollRef.current
+		if (!el || rows.length === 0) return
+		const raf = window.requestAnimationFrame(() => {
+			el.scrollTop = el.scrollHeight
+		})
+		return () => window.cancelAnimationFrame(raf)
+	}, [rows])
+
+	void mode
 
 	return (
 		<section
+			ref={scrollRef}
 			aria-label={t('实时字幕缓冲区', 'Live transcript cache')}
 			data-testid="transcript-live-cache"
 			data-streaming={streaming ? 'true' : 'false'}
 			className={`roso-transcript-cache ${streaming ? 'is-streaming' : ''} ${paused ? 'is-paused' : ''}`}
 		>
-			<div className="roso-transcript-cache-head">
-				<span
-					aria-hidden="true"
-					className={`roso-monitor-dot ${paused ? 'idle' : streaming ? 'busy' : 'ok'}`}
-				/>
-				<span className="roso-transcript-cache-label font-basalt-mono">
-					{t('实时缓冲', 'LIVE CACHE')}
-				</span>
-				<span className="roso-transcript-cache-hint">
-					{paused
-						? t('已挂起', 'Paused')
-						: streaming
-							? t('流式接收中 · 待定稿入列', 'Streaming · pending commit')
-							: t('同步顶部识别', 'Synced with stage')}
-				</span>
-			</div>
-
-			{rows.length === 0 ? (
-				<p className="roso-transcript-cache-idle">{standbyText}</p>
-			) : (
+			{rows.length > 0 ? (
 				<div className="roso-transcript-cache-rows">
 					{rows.map((row) => {
 						const person = row.speakerDisplay.person
@@ -210,7 +187,7 @@ export const TranscriptLiveCache = memo(function TranscriptLiveCache({
 						)
 					})}
 				</div>
-			)}
+			) : null}
 		</section>
 	)
 })

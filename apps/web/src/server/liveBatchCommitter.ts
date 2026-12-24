@@ -1572,6 +1572,7 @@ export interface MeetingBatchCoordinatorOptions {
 	}) => boolean
 	onPublished: (event: PublishedWindowEvent) => void
 	onCalibrated?: (event: CalibratedTurnsEvent) => void
+	onCalibrationSkipped?: (info: { track: AudioTrack; turnIds: string[] }) => void
 	onCalibrationState?: (info: {
 		track: AudioTrack
 		turnIds: string[]
@@ -1674,6 +1675,10 @@ export class MeetingBatchCoordinator {
 	private readonly pendingCalibrations: Record<AudioTrack, AdmittedCalibrationRow[]> = {
 		mic: [],
 		remote: [],
+	}
+	private readonly calibratingTurnIds: Record<AudioTrack, Set<string>> = {
+		mic: new Set(),
+		remote: new Set(),
 	}
 	private readonly calibrationInFlight: Record<AudioTrack, Promise<void> | null> = {
 		mic: null,
@@ -2021,6 +2026,10 @@ export class MeetingBatchCoordinator {
 			this.pendingCalibrations.mic.some((r) => r.turnId === turnId) ||
 			this.pendingCalibrations.remote.some((r) => r.turnId === turnId)
 		)
+	}
+
+	isCalibratingTurn(turnId: string): boolean {
+		return this.calibratingTurnIds.mic.has(turnId) || this.calibratingTurnIds.remote.has(turnId)
 	}
 
 	/**
@@ -2500,6 +2509,10 @@ export class MeetingBatchCoordinator {
 				this.calibrationAuthWatermark[track] = lastFencedHi
 			}
 			this.calibrationAuthRegion[track] = first.region
+			this.opts.onCalibrationSkipped?.({
+				track,
+				turnIds: fencedSlice.map((r) => r.turnId),
+			})
 			return true
 		}
 
@@ -2518,6 +2531,10 @@ export class MeetingBatchCoordinator {
 				batch.map((r) => r.windowKey),
 				{ status: 'failed', incrementRetry: true },
 			)
+			this.opts.onCalibrationSkipped?.({
+				track,
+				turnIds: batch.map((r) => r.turnId),
+			})
 			return false
 		}
 
@@ -2543,6 +2560,10 @@ export class MeetingBatchCoordinator {
 			)
 			this.calibrationAuthWatermark[track] = Math.max(authW, batchHi)
 			this.calibrationAuthRegion[track] = first.region
+			this.opts.onCalibrationSkipped?.({
+				track,
+				turnIds: batch.map((r) => r.turnId),
+			})
 			return true
 		}
 
@@ -2558,6 +2579,10 @@ export class MeetingBatchCoordinator {
 				batch.map((r) => r.windowKey),
 				{ status: 'failed', incrementRetry: true },
 			)
+			this.opts.onCalibrationSkipped?.({
+				track,
+				turnIds: batch.map((r) => r.turnId),
+			})
 			return false
 		}
 
@@ -2594,11 +2619,16 @@ export class MeetingBatchCoordinator {
 					batch.map((r) => r.windowKey),
 					{ status: 'skipped_fenced' },
 				)
+				this.opts.onCalibrationSkipped?.({
+					track,
+					turnIds: batch.map((r) => r.turnId),
+				})
 				return true
 			}
 		}
 
 		const batchTurnIds = batch.map((r) => r.turnId)
+		for (const id of batchTurnIds) this.calibratingTurnIds[track].add(id)
 		this.opts.onCalibrationState?.({ track, turnIds: batchTurnIds, status: 'calibrating' })
 
 		const audioMs = Math.round(((sendHi - sendLo) * 1000) / TIMELINE_SAMPLE_RATE)
@@ -3001,6 +3031,10 @@ export class MeetingBatchCoordinator {
 					label: `Batch 精校跳过 (${track === 'mic' ? '我' : '远端'})`,
 					detail: `${batch.length} 段受人工围栏保护`,
 				})
+				this.opts.onCalibrationSkipped?.({
+					track,
+					turnIds: batch.map((r) => r.turnId),
+				})
 				return true
 			}
 
@@ -3088,6 +3122,10 @@ export class MeetingBatchCoordinator {
 					fencedSlice[fencedSlice.length - 1]!.pcm[1],
 				)
 				this.calibrationAuthRegion[track] = first.region
+				this.opts.onCalibrationSkipped?.({
+					track,
+					turnIds: fencedSlice.map((r) => r.turnId),
+				})
 			} else {
 				this.calibrationAuthWatermark[track] = extracted.nextAuthWatermark
 				this.calibrationAuthRegion[track] = first.region
@@ -3166,6 +3204,7 @@ export class MeetingBatchCoordinator {
 			})
 			return false
 		} finally {
+			for (const id of batchTurnIds) this.calibratingTurnIds[track].delete(id)
 			if (!telemetryClosed) {
 				closeTelemetry({
 					status: 'error',

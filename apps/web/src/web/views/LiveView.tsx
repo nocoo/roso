@@ -1091,6 +1091,7 @@ export function LiveView({
 								speakerOrderMap={committedSpeakerOrderMap}
 								recentCommittedTurnIds={recentCommittedTurnIds}
 								showTranslation={translate}
+								translationSettings={meeting.translation}
 								focusedTurnId={effectiveFocusId}
 								glossary={glossary}
 								stickToBottom={followLive}

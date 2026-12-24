@@ -100,8 +100,33 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		await expect(page.getByText('mock-batch')).toBeVisible()
 		await page.keyboard.press('Escape')
 
-		// Verify dashed live transcript cache at bottom of transcript & API call timeline in sidebar console
-		await expect(page.getByTestId('transcript-live-cache')).toBeVisible()
+		// Verify flush square fixed-4-line dashed live cache (zero side margin, zero title/hint copy) & API timeline
+		const liveCache = page.getByTestId('transcript-live-cache')
+		await expect(liveCache).toBeVisible()
+		const cacheGeometry = await liveCache.evaluate((el) => {
+			const style = getComputedStyle(el)
+			const rect = el.getBoundingClientRect()
+			const scroller = el.closest('[data-testid="virtual-transcript-live"]')
+			const scrollerRect = scroller?.getBoundingClientRect()
+			return {
+				borderRadius: style.borderRadius,
+				borderTopStyle: style.borderTopStyle,
+				height: Math.round(rect.height),
+				leftGap: scrollerRect ? Math.abs(rect.left - scrollerRect.left) : -1,
+				rightGap:
+					scroller && scrollerRect
+						? Math.abs(scrollerRect.left + scroller.clientWidth - rect.right)
+						: -1,
+				hasHeadTitle: Boolean(el.querySelector('.roso-transcript-cache-head')),
+			}
+		})
+		expect(cacheGeometry.borderRadius).toBe('0px')
+		expect(cacheGeometry.borderTopStyle).toBe('dashed')
+		expect(cacheGeometry.height).toBeGreaterThanOrEqual(136)
+		expect(cacheGeometry.height).toBeLessThanOrEqual(144)
+		expect(cacheGeometry.leftGap).toBeLessThanOrEqual(1)
+		expect(cacheGeometry.rightGap).toBeLessThanOrEqual(1)
+		expect(cacheGeometry.hasHeadTitle).toBe(false)
 		await expect(page.getByTestId('console-api-timeline')).toBeVisible()
 
 		// Open compact translation settings dialog from top banner, enable translation & pick English

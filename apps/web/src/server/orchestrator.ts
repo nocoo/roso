@@ -28,6 +28,8 @@ import {
 	sanitizeSpeakerLabel,
 } from '../shared/peopleMatch.ts'
 import { getSceneTemplate } from '../shared/sceneTemplates.ts'
+import { shouldTranslateText } from '../shared/translationPolicy.ts'
+export { shouldTranslateText }
 import type {
 	ActionItem,
 	AiTelemetryEntry,
@@ -1205,24 +1207,6 @@ export function compactTurnsForPrompt(turns: readonly TranscriptTurn[], maxRecen
 	return [...digestLines, '--- recent verbatim turns ---', ...recentLines].join('\n')
 }
 
-export function shouldTranslateText(
-	text: string,
-	track: AudioTrack,
-	settings: TranslationSettings,
-): boolean {
-	if (!settings.enabled || !text.trim()) return false
-	if (settings.scope === 'remote' && track !== 'remote') return false
-	if (settings.scope === 'auto') {
-		const hasZh = /[\u4e00-\u9fff]/.test(text)
-		const hasJa = /[\u3040-\u30ff]/.test(text)
-		const latinWords = (text.match(/[a-zA-Z]{3,}/g) ?? []).length
-		if (settings.targetLang === 'zh' && hasZh && latinWords < 4) return false
-		if (settings.targetLang === 'en' && !hasZh && !hasJa) return false
-		if (settings.targetLang === 'ja' && hasJa) return false
-	}
-	return true
-}
-
 export function extractJsonObject(raw: string): Record<string, unknown> | null {
 	const cleaned = raw
 		.trim()
@@ -1527,12 +1511,14 @@ interface TranslationJob {
 	endMs: number
 	settings: TranslationSettings
 	generation: number
+	attempt?: number
 }
 
 interface TranslationLane {
 	generation: number
 	active: number
 	pending: TranslationJob[]
+	retryTimers: Set<ReturnType<typeof setTimeout>>
 }
 
 export interface OrchestratorOptions {
@@ -3099,6 +3085,7 @@ export class MeetingOrchestrator {
 					},
 					onPublished: (event) => this.handlePublishedBatchWindow(createdSession, event),
 					onCalibrated: (event) => this.handleCalibratedBatchTurns(createdSession, event),
+					onCalibrationSkipped: (info) => this.handleSkippedCalibrationTurns(createdSession, info),
 					onCalibrationState: ({ turnIds, status }) => {
 						if (this.discarded.has(meetingId) || turnIds.length === 0) return
 						this.emit({
@@ -3224,6 +3211,7 @@ export class MeetingOrchestrator {
 			label: '监听中',
 			countdown: this.computeCountdownSec(meetingId),
 		})
+		this.sweepMissingTranslations(session)
 
 		return this.vault.getMeeting(meetingId) as MeetingDetail
 	}
@@ -4309,11 +4297,20 @@ export class MeetingOrchestrator {
 			proposal.owner === 'realtime_take0' && proposal.calibrationStatus === 'pending'
 		for (let idx = 0; idx < committedTurns.length; idx++) {
 			const rawTurn = committedTurns[idx]!
+			const needsImmediateTranslate =
+				!isPendingDraft &&
+				Boolean(
+					liveCtx &&
+					!rawTurn.translation &&
+					shouldTranslateText(rawTurn.text, rawTurn.track, liveCtx.translation),
+				)
 			const turn: TranscriptTurn = isPendingDraft
 				? { ...rawTurn, calibrationStatus: 'draft' }
-				: rawTurn.refined
-					? { ...rawTurn, calibrationStatus: 'calibrated' }
-					: rawTurn
+				: needsImmediateTranslate
+					? { ...rawTurn, calibrationStatus: 'translating' }
+					: rawTurn.refined
+						? { ...rawTurn, calibrationStatus: 'calibrated' }
+						: rawTurn
 			const isLast = idx === committedTurns.length - 1
 			this.emit({
 				type: 'transcript_committed',
@@ -4323,7 +4320,7 @@ export class MeetingOrchestrator {
 			})
 
 			if (!isPendingDraft) {
-				if (liveCtx && shouldTranslateText(turn.text, turn.track, liveCtx.translation)) {
+				if (needsImmediateTranslate && liveCtx) {
 					this.enqueueTranslation(session.meetingId, turn, liveCtx.translation)
 				}
 				if (!turn.paralinguistics) {
@@ -4372,6 +4369,92 @@ export class MeetingOrchestrator {
 		}
 	}
 
+	private resolveLiveTurnCalibrationStatus(
+		session: ActiveSession,
+		turn: TranscriptTurn,
+		translation: TranslationSettings | null | undefined,
+	): 'draft' | 'calibrating' | 'translating' | 'calibrated' {
+		const coordinator = session.batchCoordinator
+		if (coordinator?.isCalibratingTurn(turn.id)) return 'calibrating'
+		if (coordinator?.hasPendingCalibrationTurn(turn.id)) return 'draft'
+		if (
+			translation &&
+			!turn.translation &&
+			shouldTranslateText(turn.text, turn.track, translation)
+		) {
+			return 'translating'
+		}
+		return 'calibrated'
+	}
+
+	private handleSkippedCalibrationTurns(
+		session: ActiveSession,
+		info: { track: AudioTrack; turnIds: readonly string[] },
+	): void {
+		if (this.discarded.has(session.meetingId) || info.turnIds.length === 0) return
+		const detail = this.vault.getMeeting(session.meetingId)
+		if (!detail) return
+		const targetSet = new Set(info.turnIds)
+		const translatingIds: string[] = []
+		const settledIds: string[] = []
+		for (const turn of detail.turns) {
+			if (!targetSet.has(turn.id)) continue
+			if (!turn.translation && shouldTranslateText(turn.text, turn.track, detail.translation)) {
+				translatingIds.push(turn.id)
+				this.enqueueTranslation(session.meetingId, turn, detail.translation)
+			} else {
+				settledIds.push(turn.id)
+			}
+			if (!turn.paralinguistics) {
+				this.maybeEnqueueLiveParalinguistics(
+					session.meetingId,
+					turn,
+					session.destinationPolicy,
+					detail.dirName,
+				)
+			}
+		}
+		if (translatingIds.length > 0) {
+			this.emit({
+				type: 'transcript_calibration_state',
+				meetingId: session.meetingId,
+				turnIds: translatingIds,
+				status: 'translating',
+			})
+		}
+		if (settledIds.length > 0) {
+			this.emit({
+				type: 'transcript_calibration_state',
+				meetingId: session.meetingId,
+				turnIds: settledIds,
+				status: 'calibrated',
+			})
+		}
+	}
+
+	private sweepMissingTranslations(session: ActiveSession): void {
+		if (this.discarded.has(session.meetingId)) return
+		const detail = this.vault.getMeeting(session.meetingId)
+		if (!detail || !detail.translation.enabled) return
+		const coordinator = session.batchCoordinator
+		const translatingIds: string[] = []
+		for (const turn of detail.turns) {
+			if (coordinator?.hasPendingCalibrationTurn(turn.id)) continue
+			if (!turn.translation && shouldTranslateText(turn.text, turn.track, detail.translation)) {
+				translatingIds.push(turn.id)
+				this.enqueueTranslation(session.meetingId, turn, detail.translation)
+			}
+		}
+		if (translatingIds.length > 0) {
+			this.emit({
+				type: 'transcript_calibration_state',
+				meetingId: session.meetingId,
+				turnIds: translatingIds,
+				status: 'translating',
+			})
+		}
+	}
+
 	private handleCalibratedBatchTurns(session: ActiveSession, event: CalibratedTurnsEvent): void {
 		if (this.discarded.has(session.meetingId)) return
 		if (event.audioMs > 0) {
@@ -4389,7 +4472,16 @@ export class MeetingOrchestrator {
 				latencyMs: event.latencyMs,
 			})
 		}
-		if (event.updatedTurns.length === 0 && event.removedTurnIds.length === 0) return
+		if (
+			event.updatedTurns.length === 0 &&
+			event.removedTurnIds.length === 0 &&
+			event.skippedTurnIds.length === 0
+		) {
+			return
+		}
+
+		const detail = this.vault.getMeeting(session.meetingId)
+		const translationSettings = detail?.translation ?? null
 
 		// When M Take 0 drafts collapse into N authoritative turns (removedTurnIds > 0), broadcast the reconciled
 		// turn array omitting `tails` so LiveCaptionStage stays undisturbed while replaced drafts disappear atomically.
@@ -4397,9 +4489,10 @@ export class MeetingOrchestrator {
 			this.emit({
 				type: 'transcript_updated',
 				meetingId: session.meetingId,
-				turns: event.allTurns.map((t) =>
-					t.refined ? { ...t, calibrationStatus: 'calibrated' as const } : t,
-				),
+				turns: event.allTurns.map((t) => ({
+					...t,
+					calibrationStatus: this.resolveLiveTurnCalibrationStatus(session, t, translationSettings),
+				})),
 			})
 		} else {
 			// O(K) incremental WS delivery: omit `tail` so LiveCaptionStage is never disturbed
@@ -4407,7 +4500,14 @@ export class MeetingOrchestrator {
 				this.emit({
 					type: 'transcript_committed',
 					meetingId: session.meetingId,
-					turn: { ...turn, calibrationStatus: 'calibrated' },
+					turn: {
+						...turn,
+						calibrationStatus: this.resolveLiveTurnCalibrationStatus(
+							session,
+							turn,
+							translationSettings,
+						),
+					},
 				})
 			}
 		}
@@ -4416,7 +4516,6 @@ export class MeetingOrchestrator {
 			session.dirtyTurnsSinceTick += event.updatedTurns.length
 		}
 
-		const detail = this.vault.getMeeting(session.meetingId)
 		if (detail && event.updatedTurns.length > 0) {
 			const prog = normalizeRosoProgress(detail.rosoProgress)
 			const dirtySet = new Set(prog.dirtyTurnIds ?? [])
@@ -4438,6 +4537,13 @@ export class MeetingOrchestrator {
 					)
 				}
 			}
+		}
+
+		if (event.skippedTurnIds.length > 0) {
+			this.handleSkippedCalibrationTurns(session, {
+				track: event.track,
+				turnIds: event.skippedTurnIds,
+			})
 		}
 	}
 
@@ -5482,10 +5588,40 @@ export class MeetingOrchestrator {
 	private getOrCreateTranslationLane(meetingId: string): TranslationLane {
 		let lane = this.translationLanes.get(meetingId)
 		if (!lane) {
-			lane = { generation: 0, active: 0, pending: [] }
+			lane = { generation: 0, active: 0, pending: [], retryTimers: new Set() }
 			this.translationLanes.set(meetingId, lane)
 		}
 		return lane
+	}
+
+	private clearTranslationRetryTimers(lane: TranslationLane): void {
+		for (const timer of lane.retryTimers) clearTimeout(timer)
+		lane.retryTimers.clear()
+	}
+
+	private scheduleTranslationRetry(
+		meetingId: string,
+		lane: TranslationLane,
+		job: TranslationJob,
+	): void {
+		const nextAttempt = (job.attempt ?? 0) + 1
+		if (nextAttempt > 1 || this.discarded.has(meetingId) || lane.generation !== job.generation) {
+			return
+		}
+		const timer = setTimeout(() => {
+			lane.retryTimers.delete(timer)
+			if (this.discarded.has(meetingId) || lane.generation !== job.generation) return
+			const retryJob: TranslationJob = { ...job, attempt: nextAttempt }
+			const existingIdx = lane.pending.findIndex((item) => item.turnId === job.turnId)
+			if (existingIdx >= 0) {
+				lane.pending[existingIdx] = retryJob
+			} else {
+				lane.pending.push(retryJob)
+			}
+			this.pumpTranslationLane(meetingId, lane)
+		}, 1200)
+		timer.unref?.()
+		lane.retryTimers.add(timer)
 	}
 
 	private enqueueTranslation(
@@ -5587,7 +5723,11 @@ export class MeetingOrchestrator {
 				outputChars: clean.length,
 				latencyMs,
 			})
-			if (!clean || this.discarded.has(meetingId) || lane.generation !== job.generation) return
+			if (this.discarded.has(meetingId) || lane.generation !== job.generation) return
+			if (!clean) {
+				this.scheduleTranslationRetry(meetingId, lane, job)
+				return
+			}
 			const currentSummary = this.vault.getMeetingSummary(meetingId)
 			if (
 				!currentSummary ||
@@ -5614,10 +5754,7 @@ export class MeetingOrchestrator {
 				this.emit({
 					type: 'transcript_committed',
 					meetingId,
-					turn:
-						recordingNow && updated.refined
-							? { ...updated, calibrationStatus: 'calibrated' }
-							: updated,
+					turn: recordingNow ? { ...updated, calibrationStatus: 'calibrated' } : updated,
 				})
 			}
 		} catch (err) {
@@ -5642,7 +5779,7 @@ export class MeetingOrchestrator {
 				inputChars: job.sourceText.length,
 				latencyMs,
 			})
-			// Non-fatal translation error leaves source utterance intact
+			this.scheduleTranslationRetry(meetingId, lane, job)
 		}
 	}
 
@@ -6028,7 +6165,10 @@ export class MeetingOrchestrator {
 		}
 		this.finalizeFailed.delete(meetingId)
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
-		if (session) this.emitLiveTranslateState(session)
+		if (session) {
+			this.emitLiveTranslateState(session)
+			this.sweepMissingTranslations(session)
+		}
 		return this.vault.getMeeting(meetingId) as MeetingDetail
 	}
 
@@ -6513,6 +6653,7 @@ export class MeetingOrchestrator {
 		if (lane) {
 			lane.generation += 1
 			lane.pending.length = 0
+			this.clearTranslationRetryTimers(lane)
 		}
 		const pLane = this.paralinguisticLanes.get(meetingId)
 		if (pLane) {
@@ -7320,11 +7461,13 @@ export class MeetingOrchestrator {
 		if (!next.enabled || langChanged || scopeChanged) {
 			lane.generation += 1
 			lane.pending.length = 0
+			this.clearTranslationRetryTimers(lane)
 		}
 
 		if (next.enabled) {
 			const activeSession = this.sessions.get(meetingId)
 			const coordinator = activeSession?.batchCoordinator
+			const translatingIds: string[] = []
 			for (const turn of detail.turns) {
 				// Respect turn state machine: wait for B1 calibration + Decision 2 merge before translating pending drafts
 				if (coordinator?.hasPendingCalibrationTurn(turn.id)) continue
@@ -7332,8 +7475,17 @@ export class MeetingOrchestrator {
 					(langChanged || !turn.translation) &&
 					shouldTranslateText(turn.text, turn.track, next)
 				) {
+					translatingIds.push(turn.id)
 					this.enqueueTranslation(meetingId, turn, next)
 				}
+			}
+			if (translatingIds.length > 0 && activeSession) {
+				this.emit({
+					type: 'transcript_calibration_state',
+					meetingId,
+					turnIds: translatingIds,
+					status: 'translating',
+				})
 			}
 		}
 		return this.vault.getMeeting(meetingId) ?? detail
@@ -9417,6 +9569,7 @@ export class MeetingOrchestrator {
 		for (const lane of this.translationLanes.values()) {
 			lane.generation += 1
 			lane.pending.length = 0
+			this.clearTranslationRetryTimers(lane)
 		}
 		this.translationLanes.clear()
 		for (const meetingId of this.finalizing.keys()) {

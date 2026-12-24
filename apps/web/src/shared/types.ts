@@ -183,7 +183,7 @@ export interface TurnParalinguistics {
 	model?: string
 }
 
-export type TurnCalibrationStatus = 'draft' | 'calibrating' | 'calibrated'
+export type TurnCalibrationStatus = 'draft' | 'calibrating' | 'translating' | 'calibrated'
 
 export interface TranscriptTurn {
 	id: string

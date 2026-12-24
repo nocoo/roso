@@ -1,3 +1,4 @@
+import { shouldTranslateText } from '../../shared/translationPolicy.ts'
 import type {
 	AiTelemetryEntry,
 	AiTelemetryKind,
@@ -1843,11 +1844,26 @@ const EMOTION_BADGE_META: Record<
 }
 
 export function resolveTurnCalibrationState(
-	turn: Pick<TranscriptTurn, 'calibrationStatus' | 'refined'>,
+	turn: Partial<
+		Pick<TranscriptTurn, 'calibrationStatus' | 'refined' | 'translation' | 'text' | 'track'>
+	>,
+	translation?: TranslationSettings | null,
 ): TurnCalibrationStatus | null {
 	if (turn.calibrationStatus === 'calibrating') return 'calibrating'
 	if (turn.calibrationStatus === 'draft' && !turn.refined) return 'draft'
-	if (turn.refined || turn.calibrationStatus === 'calibrated') return 'calibrated'
+	const needsTranslation = Boolean(
+		translation?.enabled &&
+		!turn.translation &&
+		turn.text &&
+		turn.track &&
+		shouldTranslateText(turn.text, turn.track, translation),
+	)
+	if (turn.calibrationStatus === 'translating') {
+		return needsTranslation ? 'translating' : 'calibrated'
+	}
+	if (turn.refined || turn.calibrationStatus === 'calibrated') {
+		return needsTranslation ? 'translating' : 'calibrated'
+	}
 	return null
 }
 

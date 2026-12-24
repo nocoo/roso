@@ -1889,6 +1889,69 @@ describe('sessionState ViewModel reducer', () => {
 		)
 		assert.equal(resolveTurnCalibrationState({ calibrationStatus: 'calibrated' }), 'calibrated')
 		assert.equal(resolveTurnCalibrationState({ refined: true }), 'calibrated')
+
+		// Translation state-machine integration: green check only after translation finishes when enabled
+		const trAutoZh = { enabled: true, targetLang: 'zh' as const, scope: 'auto' as const }
+		const trRemoteZh = { enabled: true, targetLang: 'zh' as const, scope: 'remote' as const }
+		assert.equal(
+			resolveTurnCalibrationState(
+				{ refined: true, track: 'remote', text: 'Post-quantum cryptography migration.' },
+				trAutoZh,
+			),
+			'translating',
+		)
+		assert.equal(
+			resolveTurnCalibrationState(
+				{
+					refined: true,
+					track: 'remote',
+					text: 'Post-quantum cryptography migration.',
+					translation: '后量子加密迁移。',
+				},
+				trAutoZh,
+			),
+			'calibrated',
+		)
+		assert.equal(
+			resolveTurnCalibrationState(
+				{ refined: true, track: 'remote', text: '这句已经是中文不需要翻译。' },
+				trAutoZh,
+			),
+			'calibrated',
+		)
+		assert.equal(
+			resolveTurnCalibrationState(
+				{ refined: true, track: 'mic', text: 'English on local mic.' },
+				trRemoteZh,
+			),
+			'calibrated',
+		)
+		assert.equal(
+			resolveTurnCalibrationState(
+				{
+					calibrationStatus: 'translating',
+					track: 'remote',
+					text: 'Already translated',
+					translation: '已翻译',
+				},
+				trAutoZh,
+			),
+			'calibrated',
+		)
+		assert.equal(
+			resolveTurnCalibrationState(
+				{ calibrationStatus: 'translating', track: 'remote', text: 'Still pending translation' },
+				trAutoZh,
+			),
+			'translating',
+		)
+		assert.equal(
+			resolveTurnCalibrationState(
+				{ calibrationStatus: 'translating', track: 'remote', text: 'Translation disabled' },
+				{ enabled: false, targetLang: 'zh', scope: 'auto' },
+			),
+			'calibrated',
+		)
 		assert.equal(analytics.decisionCount, 1)
 		assert.equal(analytics.riskCount, 1)
 

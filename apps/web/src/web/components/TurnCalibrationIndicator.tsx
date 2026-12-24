@@ -7,10 +7,11 @@ export interface TurnCalibrationIndicatorProps {
 }
 
 /**
- * Icon-only live calibration state-machine indicator placed before a turn's timestamp:
+ * Icon-only live pipeline state-machine indicator placed before a turn's timestamp:
  * - `draft`: quiet neutral dashed ring with a slow breathing core (waiting for batch pass)
- * - `calibrating`: active link-accent spinning arc (refining in progress)
- * - `calibrated`: crisp success-green checkmark (plays a one-shot settle burst only when transitioning live)
+ * - `calibrating`: active link-accent spinning arc (Batch STT + Decision 2 refining)
+ * - `translating`: translation-accent rotating dual-arc orbit (waiting for translation)
+ * - `calibrated`: crisp success-green checkmark (plays a one-shot settle burst when completing live)
  */
 export const TurnCalibrationIndicator = memo(function TurnCalibrationIndicator({
 	status,
@@ -22,7 +23,10 @@ export const TurnCalibrationIndicator = memo(function TurnCalibrationIndicator({
 	useEffect(() => {
 		const prev = prevStatusRef.current
 		prevStatusRef.current = status
-		if (status === 'calibrated' && (prev === 'draft' || prev === 'calibrating')) {
+		if (
+			status === 'calibrated' &&
+			(prev === 'draft' || prev === 'calibrating' || prev === 'translating')
+		) {
 			setJustCalibrated(true)
 			const timer = setTimeout(() => setJustCalibrated(false), 480)
 			return () => clearTimeout(timer)
@@ -38,9 +42,11 @@ export const TurnCalibrationIndicator = memo(function TurnCalibrationIndicator({
 	const label =
 		status === 'calibrating'
 			? t('正在精校…', 'Refining…')
-			: status === 'draft'
-				? t('实时识别 · 等待精校', 'Live · awaiting calibration')
-				: t('已精校', 'Refined')
+			: status === 'translating'
+				? t('正在翻译…', 'Translating…')
+				: status === 'draft'
+					? t('实时识别 · 等待精校', 'Live · awaiting calibration')
+					: t('已完成', 'Done')
 
 	return (
 		<span
@@ -100,6 +106,43 @@ export const TurnCalibrationIndicator = memo(function TurnCalibrationIndicator({
 						/>
 					</svg>
 					<span className="roso-cal-spin-core" />
+				</span>
+			) : status === 'translating' ? (
+				<span className="roso-cal-spinner" aria-hidden="true">
+					<svg
+						width="14"
+						height="14"
+						viewBox="0 0 14 14"
+						fill="none"
+						className="roso-cal-svg roso-cal-translate-orbit"
+					>
+						<path
+							d="M3.1 5.6A4.55 4.55 0 0 1 10.6 3.9"
+							stroke="currentColor"
+							strokeWidth="1.5"
+							strokeLinecap="round"
+						/>
+						<path
+							d="M9.3 2.75L11.05 3.95L9.45 5.1"
+							stroke="currentColor"
+							strokeWidth="1.35"
+							strokeLinecap="round"
+							strokeLinejoin="round"
+						/>
+						<path
+							d="M10.9 8.4A4.55 4.55 0 0 1 3.4 10.1"
+							stroke="currentColor"
+							strokeWidth="1.5"
+							strokeLinecap="round"
+						/>
+						<path
+							d="M4.7 11.25L2.95 10.05L4.55 8.9"
+							stroke="currentColor"
+							strokeWidth="1.35"
+							strokeLinecap="round"
+							strokeLinejoin="round"
+						/>
+					</svg>
 				</span>
 			) : (
 				<svg

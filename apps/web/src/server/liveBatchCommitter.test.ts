@@ -2149,4 +2149,156 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('translates fenced/skipped Take 0 drafts via onCalibrationSkipped and retries transient translation failures', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-fenced-tr-retry-'))
+		const vault = new WorkspaceVault(dir)
+		const events: LiveWsEvent[] = []
+		let emitRemote: (ev: SttTranscriptEvent) => void = () => {}
+		let translationAttempts = 0
+
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => ({
+				id: 'mock-streaming',
+				modelName: 'mock-streaming',
+				capabilities: DEFAULT_TEST_CAPABILITIES,
+				async createStreamSession(opts) {
+					if (opts.track === 'remote') emitRemote = opts.onEvent
+					return { pushPcm() {}, commit() {}, async close() {} }
+				},
+			}),
+			getLiveBatchSttProvider: () => ({
+				id: 'larky-mai',
+				modelName: 'MAI-Transcribe-2.5',
+				async transcribeBuffer() {
+					return {
+						provider: 'larky-mai',
+						model: 'MAI-Transcribe-2.5',
+						timingMode: 'exact_word',
+						phrases: [
+							{
+								speaker: 1,
+								offsetMs: 0,
+								durationMs: 4000,
+								text: 'Unfenced batch sentence.',
+								words: [
+									{ text: 'Unfenced', offsetMs: 0, durationMs: 1000 },
+									{ text: 'batch', offsetMs: 1100, durationMs: 1000 },
+									{ text: 'sentence.', offsetMs: 2200, durationMs: 1200 },
+								],
+							},
+						],
+					}
+				},
+			}),
+			getAudioDestinationPolicy: () => 'cloud_allowed',
+			getLlmProvider: () => makeFakeLlm(),
+			getTranslationLlmProvider: () => ({
+				id: 'flaky-tr-llm',
+				modelName: 'group/coding',
+				async generateText({ userPrompt }) {
+					translationAttempts += 1
+					if (translationAttempts === 1) {
+						throw new Error('transient 429 rate limit')
+					}
+					return `译:${userPrompt.trim()}`
+				},
+				async generateWithTools() {
+					return { text: '', toolCalls: [] }
+				},
+			}),
+			onEvent: (ev) => events.push(ev),
+			periodicIntervalMs: 600_000,
+			idleAutoEndMs: 600_000,
+		})
+
+		try {
+			const mtg = vault.createMeeting({
+				title: 'Fenced Draft Translation + Retry',
+				mode: 'remote',
+				translation: { enabled: true, targetLang: 'zh', scope: 'auto' },
+			})
+			await orch.startMeeting(mtg.id)
+
+			// 1. Admit Take 0 draft #1, then immediately override its speaker -> writes cut.user fence!
+			for (let i = 0; i < 8; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
+			}
+			emitRemote({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端-2',
+				text: 'Fenced turn must still be translated.',
+				startMs: 0,
+				endMs: 8000,
+			})
+			orch.ingestPcmFrame(mtg.id, 'remote', createSilence(Math.round(0.6 * TIMELINE_SAMPLE_RATE)))
+			await new Promise((r) => setTimeout(r, 30))
+
+			const firstDraft = vault.getMeeting(mtg.id)?.turns[0]
+			assert.ok(firstDraft)
+			orch.overrideLiveSpeaker(mtg.id, {
+				track: 'remote',
+				turnId: firstDraft.id,
+				currentSpeaker: firstDraft.speaker,
+				targetSpeaker: '远端-1 (Sam)',
+				scope: 'single_turn',
+			})
+
+			// 2. Push 2 more drafts to hit 20s B1 calibration trigger -> draft #1 is skipped_fenced!
+			for (const text of ['Second draft segment here.', 'Third draft segment here.']) {
+				for (let i = 0; i < 7; i++) {
+					orch.ingestPcmFrame(mtg.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
+				}
+				emitRemote({
+					type: 'delta',
+					track: 'remote',
+					speakerLabel: '远端-2',
+					text,
+					startMs: 8000,
+					endMs: 15_000,
+				})
+				orch.ingestPcmFrame(mtg.id, 'remote', createSilence(Math.round(0.6 * TIMELINE_SAMPLE_RATE)))
+				await new Promise((r) => setTimeout(r, 30))
+			}
+
+			// Wait for B1 calibration + 1.2s automatic retry on first transient translation error
+			await new Promise((r) => setTimeout(r, 1500))
+
+			const turnsAfter = vault.getMeeting(mtg.id)?.turns ?? []
+			const fencedTurn = turnsAfter.find((t) => t.id === firstDraft.id)
+			assert.ok(fencedTurn, 'fenced draft must remain intact')
+			assert.equal(fencedTurn.speaker, '远端-1 (Sam)')
+			assert.equal(
+				fencedTurn.translation,
+				'译:Fenced turn must still be translated.',
+				'skipped_fenced draft MUST still transition to translation and recover after transient error',
+			)
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'transcript_calibration_state' &&
+						e.status === 'translating' &&
+						e.turnIds.includes(firstDraft.id),
+				),
+				'fenced turn must emit translating state before green check',
+			)
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'transcript_committed' &&
+						e.turn.id === firstDraft.id &&
+						e.turn.calibrationStatus === 'calibrated' &&
+						Boolean(e.turn.translation),
+				),
+				'completed translation must emit calibrated green check',
+			)
+			await orch.endMeeting(mtg.id)
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })
