@@ -1,8 +1,11 @@
-# 06 · 流式现场与批量上屏分离架构（Buffer-to-Batch Timeline）
+# 06 · 实时与非实时双管线架构（Realtime Admission + Async Precision Calibration）
 
-> 本文档定义 `roso` 新一代音频转写与时间线构建架构：**Streaming 仅负责顶部实时现场广播台（`LiveCaptionStage`）与降级备份；持久化时间线（Timeline）统一由轻量音频水位缓冲器驱动 Batch 模型精校、经单一会议发布器按序原子提交至既有 NLE 轨道模型**。
+> 本文档定义 `roso` 新一代音频转写、实时分段与非实时异步精校的双管线架构：
+> - **实时管线（Workflow A · Realtime Lane）**：唯一职责为「**谁在说话（Kiwy 142 MB Nemotron）+ 在说什么（Streaming STT）+ 6–12s 轻量精确分段 → 本地 `< 5ms` 原子落盘 `Take 0`**」，彻底脱离云端 Batch HTTP 阻塞，永不假死、永不懒惰、永不静默丢字；
+> - **非实时后台管线（Workflow B · Async Lane）**：基于已落盘的 WAV 物理底片与 `Take 0` 时间线，由独立后台调度器按精密节拍自发推进 **B1 Batch 精密校准（`MAI-2.5` / 本地 `Kiwy` → NLE `take.asr` 无损升级）**、**B2 实时翻译**、**B3 Workspace 整理（锁外推理 + 短锁 CAS）**、**B4 Audio-Jev 副语言（20.4 GB 重模型移出实时主干，会后异步批量执行）** 与 **B5 会后收口自愈（停录自动补校未完成窗后再签发终版 `notes.md`）**；
+> - **前端呈现与可观测层**：顶部 `LiveCaptionStage` 采用 LCP 公共前缀稳定锚定 + 停顿视觉分隔 + 平滑增量 Refine 动效（禁止逐字左砍重排）；内部纪元隔离绝不泄露到用户侧 `speaker`/头像；左下角 `LAT` 严格区分实时流延迟与异步 Batch 耗时阈值。
 >
-> 本架构完整保留现有 NLE v12 轨道读写、编辑与 Cloud Sync v3 同步契约（仅新增一张不进入同步包的本地独占记账表 `meeting_capture_journal`，Schema v13），以确定性的**跨说话人共同安全水位回退（Common Safe Watermark Rollover）**淘汰重型本地模型（ATD 与 ForcedAligner）及事后修补/会中 LLM 逐段润色链路，显著降低本机显存与推理负载。
+> 本架构 100% 保留既有 NLE v12 轨道读写、单行 `take.asr` 围栏语义与 Cloud Sync v3 同步契约（本地独占记账表 `meeting_capture_journal` 与逐窗校准状态列，Schema v14），淘汰常驻重型 ATD（4.86 GB）与 ForcedAligner（1.84 GB）。
 >
 > 配套文档：[01-architecture.md](./01-architecture.md) · [02-audio-and-ai-pipeline.md](./02-audio-and-ai-pipeline.md) · [03-quality-and-self-eval.md](./03-quality-and-self-eval.md) · [05-open-platform-and-mcp.md](./05-open-platform-and-mcp.md)
 
@@ -19,13 +22,13 @@
 3. **会中 LLM 逐段润色消耗**：[orchestrator.ts](../apps/web/src/server/orchestrator.ts) 的 Workspace AI 每轮对未润色长段调用 `refine_transcript_turn` 手工补标点改错字（生产库单场 69m 中文会观测到 `incremental` 均值 `94.9s`/轮、累计 `52,919` output tokens），且纯文本 LLM 无法听回原声找回丢字；
 4. **单轨模式与隐私边界耦连**：需要严格区分 `dual`（专属人声 `mic` + 系统 `remote`）、`mic`-only（线下会议室多人声纹）与 `local_only`（零云端音频外发）三类音频路由。
 
-### 1.2 第一性原理拆分：现场感 vs 时间线资产
+### 1.2 第一性原理拆分：实时管线 vs 非实时异步管线 vs 前端呈现
 
-| 维度 | 现场感（Live Presence） | 时间线与知识资产（Durable Timeline） |
-| :--- | :--- | :--- |
-| **前端载体** | 顶部流光广播台 [LiveCaptionStage.tsx](../apps/web/src/web/components/LiveCaptionStage.tsx)（独立 `transcript_interim` 切片） | 下方时间线逐字稿、Pulse 概览、Workspace 节点、终版纪要、MCP/CLI |
-| **核心 SLA** | 首字 `< 300ms` 跟嘴，仅展示有界近期上下文 | 允许沉淀延迟，但落盘后必须**完整标点、句尾齐整、精确时间、声纹准确、永不静默丢稿** |
-| **驱动机制** | Streaming STT（纯预览 + 轻量标点/降级源） | **Batch STT（20ms 词级时间 + `clean` 风格）+ Kiwy 连续声纹（`141.9 MB`）→ 单一会议发布器** |
+| 维度 | 实时管线（Workflow A · Realtime） | 非实时管线（Workflow B · Async） | 前端呈现与监控（Frontend / MVVM） |
+| :--- | :--- | :--- | :--- |
+| **唯一职责** | 谁在说话 + 在说什么 + 6–12s 轻量分段本地秒级落盘 `Take 0` | 基于 WAV 底片按精密节拍自发执行：B1 Batch 精校（`take.asr`）、B2 翻译、B3 Workspace 整理、B4 会后 Audio-Jev、B5 停录补漏成稿 | 顶部平滑增量 Refine 预览（无左砍重排）、干净说话人/头像（零内部后缀）、实时与异步分桶 `LAT` 监控 |
+| **阻塞与资源 SLA** | **零云端 Batch HTTP 阻塞**；本地 `< 5ms` 落盘；Kiwy 常驻仅 `~142 MB`（Nemotron） | 独立后台并发与退避重试；绝不阻塞录制与上屏；失败保留待校队列并在停录自动补全；20 GB Jev 退居会后不争抢 GPU | 60 FPS GPU-only `opacity/color` 过渡；LCP 稳定前缀 + 240ms 防闪空消抖；Batch 1–3s 正常耗时不触发实时红灯预警 |
+| **数据与 Sync 边界** | 写入不可变 `Take 0` (`meeting_media_blocks` + `cut.auto` + `acoustic.diar`)；`local_only` 零音频出境 | B1 通过 `applyTimelineClipEdits` 写入标准单行 `take.asr`（受 `cut.user`/`text.user`/批注围栏保护，原地保持 `turnId` 与 DOM 挂载，100% 兼容 Sync v3） | 展示层兜底清洗残留 `@e\d+` 内部后缀；Batch 遥测复用 `telemetryId` 杜绝僵尸 `running` |
 
 ### 1.3 两场真实会议离线回放观测（私有样本，供架构选型参考）
 
@@ -47,35 +50,53 @@
 flowchart TB
     Helper["apps/macos Helper (:47068)\n双轨 16kHz Mono PCM16"] --> Policy["AudioRouter & Authorization Gate\n按 (mode, privacyRoute, inputMute) 裁定授权区间 [authLo, authHi)"]
 
-    Policy --> Wav["IncrementalWavWriter\n写满字节后发布 writtenThrough\n(静音区写入零值 PCM)"]
-    Policy -->|"仅已授权且允许云端/流式时"| Stream["Streaming STT"]
-    Policy -->|"diarTrack: dual/remote→remote · mic-only→mic"| Diar["Kiwy Diarization (141.9 MB)\n输出覆盖集合 D (diarCoveredSpans) + assignments"]
-    Policy --> Buf["TrackWatermarkBuffer (每轨独立)\nwrittenThrough · attemptedThrough · settledThrough(W)"]
+    subgraph RT["Workflow A · 实时管线（零云端 Batch 阻塞 · <5ms 落盘 · 常驻 142MB）"]
+        Policy --> Wav["IncrementalWavWriter\n写满字节发布 writtenThrough\n(静音区写入零值 PCM)"]
+        Policy -->|"仅授权且云端允许"| Stream["Streaming STT\n(MAI-2-Streaming / Gemini Live)"]
+        Policy -->|"dual/remote→remote · mic-only→mic"| Diar["Kiwy Nemotron Diarization (141.9 MB)\n内部 o{epoch}:{run} 隔离 · 对外干净 远端-N"]
+        Stream --> StageBuf["LiveStageBuffer\n停顿呼吸分隔 + 中英空格 + 禁止逐字左砍\n→ LiveCaptionStage (LCP 稳定 + 平滑 Refine)"]
+        Stream --> Admitter["RealtimeSegmentAdmitter (每轨独立)\n换人≥0.8s · 句末标点≥6s · 换气停顿≥450ms(≥7s) · 兜底13s"]
+        Diar --> Admitter
+        Admitter -->|"<5ms 本地提交 Take 0"| Pub["Single Meeting TimelinePublisher\n跨轨重排屏障 + 原子写 Take 0/cut.auto/journal"]
+    end
 
-    Stream --> StageBuf["LiveStageBuffer (有界展示尾)\n→ LiveCaptionStage (不写时间线)"]
-    Stream --> FallbackBuf["FallbackStreamBuffer (带 epoch + receiptSample)\n仅 Batch 降级时作为输入送入 Planner"]
-    Stream -.->|"句号提示"| Buf
-    Diar -.->|"稳态换人边 + 覆盖集合 D"| Buf
-
-    Buf -->|"单轨串行触发 (S2+ / dual-mic 突发)\n严格裁剪在授权区间内"| Slice["Safe Open-WAV pread\n独立 FileHandle + readExact (复用 wavSlice.ts)"]
-    Slice --> Batch["Normalized Batch Adapter\nMAI-2.5 (in-memory WAV, clean+word)\n或 Gemini / Kiwy 本地 Batch"]
-
-    Batch --> Planner["Pure BatchWindowPlanner (零 I/O)\n1. 逐 phrase 无损归一化 + 0ms 标点归宿\n2. 水位 W 双侧有序 1-to-1 对齐 + [W, C) 共同安全切点\n3. 门控等待 D 覆盖 [W, C) → 样本投影\n4. 单调 phrase 分块 + 重叠显式标记"]
-    FallbackBuf -.->|"降级路径 (同走归一化与边界去重)"| Planner
-    Diar --> Planner
-
-    Planner --> Pub["Single Meeting TimelinePublisher\n跨轨有界重排屏障 + 统一短事务发布\n分配 seq / first / turnId + 窗口幂等 + echo 掩码"]
-
-    Pub --> NLE["SQLite 同一 BEGIN IMMEDIATE 原子提交\nSync v3 轨道: Take 0 blocks + cut.auto + acoustic.diar\n本地独占表: meeting_capture_journal (进度/缺口/出口权限)"]
-    NLE --> WS["Workspace AI (锁外工具暂存 → 锁内 CAS 提交)\n移除 refine_transcript_turn 与 choose_transcript_edit"]
+    subgraph ASYNC["Workflow B · 非实时后台管线（精密节拍 · 失败自愈 · 零阻塞实时）"]
+        Pub --> NLE["SQLite NLE v12/v13\nTake 0 blocks + cut.auto + take.asr + journal"]
+        Wav --> Slice["Safe Open-WAV pread\n(复用 wavSlice.ts · 授权区间裁剪)"]
+        NLE -->|"未校准 Take 0 队列 / 缺口补录"| B1["B1 · AsyncBatchCalibrator (单轨串行)\n12–28s 上下文窗 · 18s 超时 + 重试 · 停录自动补全\n→ 写入单行 take.asr (原地保 turnId · 守围栏)"]
+        Slice --> B1
+        B1 --> NLE
+        NLE --> B2["B2 · Translation Lane (并发≤2 · 默认关)"]
+        NLE --> B3["B3 · Workspace AI (60s 周期 + 批注插队 · 锁外推理 CAS)"]
+        NLE -->|"停录封口后异步低优"| B4["B4 · Audio-Jev (20.4 GB · 会后异步批跑 · 不争抢会中 GPU)"]
+    end
 ```
 
-### 2.1 分层原则（I/O 与纯计算彻底解耦）
+### 2.1 分层原则（实时主干、异步精校与纯计算彻底解耦）
 
-1. **音频路由与授权层（Capture Authorization）**：在启动任何流与批处理前，先依据 `(recordingMode, privacyRoute, inputMute)` 确定允许的目的地与授权样本区间，禁止未授权音频进入 Streaming 或 Batch。
-2. **异步采集与供给层（Async I/O）**：`IncrementalWavWriter`、Streaming STT、Kiwy Diarization 与 Batch Provider 全部运行在**会议写锁之外**，禁止任何网络/模型等待阻塞写锁。
-3. **无状态纯规划层（`apps/web/src/server/compute/batchWindowPlanner.ts`）**：零 SQLite、零网络、零文件系统副作用；输入标准化的 `BatchWindowProposal`、已提交后缀、`DiarSnapshot` 与区间边界，输出确定性的 `TrackCommitProposal`（含 `MediaBlock[]`、`CutPlan[]`、新水位 `nextW` 与 `residualCaption` 提示），线上与离线回放复用同一份代码。
-4. **单一会议发布层（`TimelinePublisher`）**：同一场会议只有一个发布器，负责跨轨有界重排、统一短事务分配 `seq`/`first`/`turnId`、幂等校验、回声掩码落盘、检查点更新以及事件广播。
+1. **实时主干（Workflow A · Realtime Capture & Admission）**：
+   - 只负责「听见（WAV + Streaming STT）、辨人（142 MB Nemotron）、快切上屏（6–13s 本地 Take 0 落盘）」；
+   - **唯一连续区间所有权**：由实时管线每轨单调分配连续、互斥的 `[lo, hi)` 窗口并推进 `settledThrough`，每段明确归属 `realtime_take0`、`batch_backfill`、`silence` 或 `muted`；迟到流式 delta（`< W`）严禁重复发布；SQLite 事务校验禁止区间重叠；崩溃重启仅按从 `0` 起的连续已覆盖前缀重建水位，WAV 未记账尾部登记 `unresolved`；
+   - **严禁任何云端 Batch HTTP 阻塞实时上屏**；即使云端 Batch 慢 12s、429 限流或短暂断网，下方实时转录照常每 6–13s 稳健落字；
+   - **说话人命名契约**：`diarObserverEpoch` 仅用于内部 `o${epoch}:${run}` 防重放/防跨重连混淆；仅 `reconnect === true` 或 `reset_ok` 递增 epoch；以 `(track, epoch, rawVoice)` 分配会议内单调递增的干净展示名（`远端-1`、`远端-2`、重连后 `远端-3`…），**严禁将 `@e1` 等内部后缀写入 `voice`/UI/头像**；前端展示/匹配/头像层统一兜底清洗历史 `@e\d+` 后缀并保留真实姓名；
+   - **`local_only` 与流式断流补位**：当 `local_only`（无云端流式 STT）或流式断流造成有声区间无 Take 0 覆盖时，由 A 明确划出连续缺口窗口交 B1 原子认领（`local_only` 仅走本机 Kiwy `stt/default`，零音频出境）。
+2. **非实时后台管线（Workflow B · Async Background Scheduler）**：
+   - **B1 · `AsyncBatchCalibrator`（专用有界 O(1) 校准写入）**：
+     - 持久化逐窗校准状态（Schema v14 本地独占列 `calibration_status`: `pending | retrying | done | skipped_fenced | failed` + `retry_count`，不改 Cloud Sync v3）；
+     - 独立校验全链路正向 `cloud_allowed` 授权（覆盖请求区间、左右上下文、重试、恢复与整文件 Sync 上传；`local_only` 锚点存在或覆盖缺失一律 Fail-Closed 拒绝云端外发）；
+     - 对新落盘的未校准 Take 0 段落按 1–2 段（12–28s）合窗发起 `MAI-2.5`（`timestamps: 'word'`、`transcribeStyle: 'clean'`），经专用事务方法 `vault.applyBatchCalibrationEdits`（仅允许首次写入精确匹配行 `base` 的 `take.asr` + 同事务可选 `cut.ai` 说话人修正并重算 `speakerOverride`，保留 `cut.user`/`text.user`/既有 Take/回声墓碑/批注/Workspace 引用全部围栏，按目标行版本 CAS 且**仅原地 SQL 更新受影响行，严禁全量重投影阻塞实时主干**）；
+     - 跨行词界微调（`±2.5s`）仅允许在同轨、同 region、同说话人且相邻两行均未受围栏保护时原子执行，保持非空、时间单调与 `id`/`base` 稳定；
+   - **失败自愈与停录收口顺序**：B1 单次预算 `18s` + `1` 次短退避重试；失败保留 `retrying`/`pending` 状态（屏幕已有 Take 0 保底），绝不跳过丢段；`endMeeting` 按序执行「停录排空 Take 0 → 封口 WAV → 自动收敛全部 B1 待校/缺口窗 → 刷新 B2/B3 → 签发终版 `notes.md` → 启动低优 B4 Audio-Jev」；
+   - **B2 Translation / B3 Workspace AI**：独立解耦通道，B1 校准后若正文实质修订则标记 `dirtyTurnIds` 与按需刷新译文；
+   - **B4 Audio-Jev（20.4 GB）**：移除全部两条会中实时入口（`commitAdmittedBatches` 与 `handlePublishedBatchWindow`），仅在停录 WAV 封口且 B1 收敛后以低优先级异步批跑（新录音启动时立即取消/让出 GPU），会中常驻显存稳守 **~142 MB**。
+3. **无状态纯规划层（`apps/web/src/server/compute/batchWindowPlanner.ts`）**：
+   - 零 I/O 纯函数，同时承载窗口级规划（`planBatchWindowCommit`）与 Take 0 异步精校映射（`planBatchCalibrationForTurns`）；
+   - **有声尾段防吞字与真实静音校验**：注入基于 RMS + 峰值的 `isAcousticSilence(lo, hi)`——`phrases` 为空仅在完整静音证据成立时才认证 `silence`（否则 `hold`/`unresolved`）；`lastWordHi < probeEnd` 且尾段非静音时，水位回退至 `lastWordHi` 绝不越过有声尾段；
+   - **前导闭标点与短句合并**：归一化时拆离词元前导闭标点（如 `。Today`、`，OpenAI`）并回挂合法前驱（逐字符校验无损重建）；短句仅在发布前合并（要求同可靠身份、无重叠、时间单调且非真实插话），已发布行禁止合并 ID。
+4. **前端呈现与可观测层**：
+   - `LiveStageBuffer` 按会议/轨道/流世代维护离散片段队列（按完整停顿块淘汰，绝不逐字左砍），按音频样本时间间隔（`>= 450ms`）插入视觉停顿空格与中英间距；Take 0 落盘时按音频样本游标精确裁剪（禁止脆弱的 `includes` 子串匹配误伤重复词）；
+   - `LiveStageStore` 按轨道独立维护字素级 LCP（仅对变化后缀播放 220ms GPU-only 淡入）与 240ms 试探尾防闪空（显式提交清空、暂停、重置立即生效；B1 后台更新省略 `tails` 不打扰顶框）；
+   - `sidebarConsoleViewModel.ts` 分桶维护最近有效实时样本（`stt`/`diarization`/`live_translate`，`500/1500ms`）与异步 Batch 样本（`6/12s`）及各自量程；每次 Batch 请求复用单条 `telemetryId`，取消/超时/围栏失效必收敛终态。
 
 ---
 

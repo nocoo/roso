@@ -21,6 +21,7 @@ import { computeRawPcmEnergy, IncrementalWavWriter } from '../wavWriter.ts'
 import {
 	materializePlannedBlock,
 	normalizePhraseToLosslessWords,
+	planBatchCalibrationForTurns,
 	planBatchWindowCommit,
 	planFallbackStreamCommit,
 	ROOM_MIC_UNKNOWN_SPEAKER,
@@ -577,5 +578,383 @@ describe('Phase 1 · Pure BatchWindowPlanner, Open-WAV pread & Provider contract
 			fallbackNorm?.words.map((w) => w.piece).join(''),
 			'Completely different much longer canonical display sentence.',
 		)
+	})
+
+	it('re-attaches detached leading closing punctuation (。Today), coalesces short fragments, and guards voiced tails', () => {
+		// 1. Leading closing punctuation "。Today" + short fragment coalescing
+		const punctPlan = planBatchWindowCommit({
+			track: 'remote',
+			mode: 'remote',
+			region: 0,
+			sendLo: 0,
+			watermark: 0,
+			probeEnd: 10 * SR,
+			timingMode: 'exact_word',
+			diarSnapshot: null,
+			diarEnabledForTrack: false,
+			committedSuffix: [],
+			heldHead: [],
+			forceCut: false,
+			isEndFlush: true,
+			phrases: [
+				{
+					speaker: 1,
+					offsetMs: 0,
+					durationMs: 3000,
+					text: '这是一个很好的开端',
+					words: [{ text: '这是一个很好的开端', offsetMs: 0, durationMs: 3000 }],
+				},
+				{
+					speaker: 1,
+					offsetMs: 3200,
+					durationMs: 320,
+					text: '。Today',
+					words: [
+						{ text: '。', offsetMs: 3200, durationMs: 20 },
+						{ text: 'Today', offsetMs: 3220, durationMs: 300 },
+					],
+				},
+				{
+					speaker: 1,
+					offsetMs: 3600,
+					durationMs: 2000,
+					text: "we're launching the release.",
+					words: [
+						{ text: "we're", offsetMs: 3600, durationMs: 500 },
+						{ text: 'launching', offsetMs: 4100, durationMs: 500 },
+						{ text: 'the', offsetMs: 4600, durationMs: 400 },
+						{ text: 'release.', offsetMs: 5000, durationMs: 600 },
+					],
+				},
+			],
+		})
+		assert.equal(punctPlan.outcome, 'committed')
+		const texts = punctPlan.blocks.map((b) => b.pieces.join('').trim())
+		assert.equal(texts[0], '这是一个很好的开端。')
+		assert.equal(
+			texts.some((t) => t.startsWith('。')),
+			false,
+		)
+		assert.match(texts[1] ?? '', /^Today\s+we're launching the release\.$/)
+
+		// 2. Voiced-tail protection (regression for 87.76-89.90s 7-char drop)
+		const voicedTailPlan = planBatchWindowCommit({
+			track: 'remote',
+			mode: 'remote',
+			region: 0,
+			sendLo: 64 * SR,
+			watermark: 65 * SR,
+			probeEnd: 90 * SR,
+			timingMode: 'exact_word',
+			diarSnapshot: null,
+			diarEnabledForTrack: false,
+			committedSuffix: [],
+			heldHead: [],
+			forceCut: false,
+			isEndFlush: false,
+			isAcousticSilence: (lo, _hi) => lo < 87.76 * SR,
+			phrases: [
+				{
+					speaker: 1,
+					offsetMs: 1000,
+					durationMs: 22_760,
+					text: '前面的内容已经说完。',
+					words: [{ text: '前面的内容已经说完。', offsetMs: 1000, durationMs: 22_760 }],
+				},
+			],
+		})
+		assert.equal(voicedTailPlan.outcome, 'committed')
+		// Watermark MUST stop at 87.76s instead of jumping over the voiced [87.76s, 90s) tail
+		assert.ok(voicedTailPlan.nextWatermark < 88 * SR)
+
+		// 3. Empty ASR on voiced audio MUST hold (never mis-certify voiced speech as silence)
+		const voicedEmpty = planBatchWindowCommit({
+			track: 'remote',
+			mode: 'remote',
+			region: 0,
+			sendLo: 0,
+			watermark: 0,
+			probeEnd: 5 * SR,
+			timingMode: 'exact_word',
+			diarSnapshot: null,
+			diarEnabledForTrack: false,
+			committedSuffix: [],
+			heldHead: [],
+			forceCut: false,
+			isEndFlush: false,
+			isAcousticSilence: () => false,
+			phrases: [],
+		})
+		assert.equal(voicedEmpty.outcome, 'hold')
+	})
+
+	it('maps calibrated Batch words 1-to-1 onto Take 0 turns with same-speaker ±2.5s sentence-boundary nudging only', () => {
+		const planned = planBatchCalibrationForTurns({
+			mode: 'remote',
+			sendLo: 0,
+			sendHi: 14 * SR,
+			timingMode: 'exact_word',
+			diarSnapshot: null,
+			diarEnabledForTrack: false,
+			committedSuffix: [],
+			targets: [
+				{
+					turnId: 't-1',
+					blockSeq: 1,
+					track: 'remote',
+					region: 0,
+					base: [0, 3],
+					pcm: [0, 6 * SR],
+					speaker: '远端-1',
+					voice: '远端-1',
+				},
+				{
+					turnId: 't-2',
+					blockSeq: 2,
+					track: 'remote',
+					region: 0,
+					base: [3, 6],
+					pcm: [6 * SR, 11 * SR],
+					speaker: '远端-1',
+					voice: '远端-1',
+				},
+				{
+					turnId: 't-3',
+					blockSeq: 3,
+					track: 'remote',
+					region: 0,
+					base: [6, 9],
+					pcm: [11 * SR, 14 * SR],
+					speaker: '远端-2',
+					voice: '远端-2',
+				},
+			],
+			phrases: [
+				{
+					speaker: 1,
+					offsetMs: 0,
+					durationMs: 7000,
+					text: '第一句其实在这里才结束。',
+					words: [
+						{ text: '第一句其实', offsetMs: 0, durationMs: 5500 },
+						{ text: '在这里才结束。', offsetMs: 5500, durationMs: 1500 },
+					],
+				},
+				{
+					speaker: 1,
+					offsetMs: 7200,
+					durationMs: 3400,
+					text: '第二句紧接着开始。',
+					words: [
+						{ text: '第二句', offsetMs: 7200, durationMs: 1400 },
+						{ text: '紧接着开始。', offsetMs: 8600, durationMs: 2000 },
+					],
+				},
+				{
+					speaker: 2,
+					offsetMs: 11_200,
+					durationMs: 2600,
+					text: '另一位同学接话。',
+					words: [
+						{ text: '另一位同学', offsetMs: 11_200, durationMs: 1300 },
+						{ text: '接话。', offsetMs: 12_500, durationMs: 1300 },
+					],
+				},
+			],
+		})
+		assert.equal(planned.updates.length, 3)
+		// Same-speaker boundary between t-1 and t-2 nudged cleanly so '在这里才结束。' stays on t-1!
+		assert.equal(planned.updates[0]?.pieces.join(''), '第一句其实在这里才结束。')
+		assert.equal(planned.updates[1]?.pieces.join(''), '第二句紧接着开始。')
+		// Different speaker t-3 stays isolated cleanly
+		assert.equal(planned.updates[2]?.pieces.join(''), '另一位同学接话。')
+
+		// Preserves leading punctuation when no same-speaker predecessor exists & inserts English word spacing across phrases
+		const losslessPlan = planBatchCalibrationForTurns({
+			mode: 'remote',
+			sendLo: 0,
+			sendHi: 6 * SR,
+			timingMode: 'exact_word',
+			diarSnapshot: null,
+			diarEnabledForTrack: false,
+			committedSuffix: [],
+			targets: [
+				{
+					turnId: 't-en',
+					blockSeq: 1,
+					track: 'remote',
+					region: 0,
+					base: [0, 2],
+					pcm: [0, 6 * SR],
+					speaker: '远端-1',
+					voice: '远端-1',
+					take0Text: 'Hello world',
+				},
+			],
+			phrases: [
+				{
+					speaker: 1,
+					offsetMs: 0,
+					durationMs: 2000,
+					text: '。Hello',
+					words: [
+						{ text: '。', offsetMs: 0, durationMs: 20 },
+						{ text: 'Hello', offsetMs: 20, durationMs: 1980 },
+					],
+				},
+				{
+					speaker: 1,
+					offsetMs: 2500,
+					durationMs: 2000,
+					text: 'world.',
+					words: [{ text: 'world.', offsetMs: 2500, durationMs: 2000 }],
+				},
+			],
+		})
+		assert.equal(losslessPlan.updates[0]?.pieces.join(''), '。Hello world.')
+
+		// Truncated partial Batch coverage over a 10s voiced Take 0 row is rejected (preserves Take 0, flags uncovered)
+		const truncPlan = planBatchCalibrationForTurns({
+			mode: 'remote',
+			sendLo: 0,
+			sendHi: 10 * SR,
+			timingMode: 'exact_word',
+			diarSnapshot: null,
+			diarEnabledForTrack: false,
+			committedSuffix: [],
+			isAcousticSilence: () => false,
+			targets: [
+				{
+					turnId: 't-full',
+					blockSeq: 1,
+					track: 'remote',
+					region: 0,
+					base: [0, 10],
+					pcm: [0, 10 * SR],
+					speaker: '远端-1',
+					voice: '远端-1',
+					take0Text: '这是一段长达十秒钟的完整中文会议发言内容不能被截断覆盖',
+				},
+			],
+			phrases: [
+				{
+					speaker: 1,
+					offsetMs: 0,
+					durationMs: 2000,
+					text: '这是一段',
+					words: [{ text: '这是一段', offsetMs: 0, durationMs: 2000 }],
+				},
+			],
+		})
+		assert.equal(truncPlan.updates.length, 0)
+		assert.deepEqual(truncPlan.uncoveredTurnIds, ['t-full'])
+
+		// Non-contiguous targets with an excluded hole [4s, 8s) MUST NOT absorb words inside the hole
+		const holePlan = planBatchCalibrationForTurns({
+			mode: 'remote',
+			sendLo: 0,
+			sendHi: 12 * SR,
+			timingMode: 'exact_word',
+			diarSnapshot: null,
+			diarEnabledForTrack: false,
+			committedSuffix: [],
+			targets: [
+				{
+					turnId: 't-left',
+					blockSeq: 1,
+					track: 'remote',
+					region: 0,
+					base: [0, 2],
+					pcm: [0, 4 * SR],
+					speaker: '远端-1',
+					voice: '远端-1',
+				},
+				{
+					turnId: 't-right',
+					blockSeq: 3,
+					track: 'remote',
+					region: 0,
+					base: [4, 6],
+					pcm: [8 * SR, 12 * SR],
+					speaker: '远端-1',
+					voice: '远端-1',
+				},
+			],
+			phrases: [
+				{
+					speaker: 1,
+					offsetMs: 0,
+					durationMs: 3600,
+					text: '左侧内容。',
+					words: [{ text: '左侧内容。', offsetMs: 0, durationMs: 3600 }],
+				},
+				{
+					speaker: 1,
+					offsetMs: 5000,
+					durationMs: 2200,
+					text: '中间已跳过段落',
+					words: [{ text: '中间已跳过段落', offsetMs: 5000, durationMs: 2200 }],
+				},
+				{
+					speaker: 1,
+					offsetMs: 8200,
+					durationMs: 3400,
+					text: '右侧内容。',
+					words: [{ text: '右侧内容。', offsetMs: 8200, durationMs: 3400 }],
+				},
+			],
+		})
+		assert.equal(holePlan.updates.length, 2)
+		assert.equal(holePlan.updates[0]?.pieces.join(''), '左侧内容。')
+		assert.equal(holePlan.updates[1]?.pieces.join(''), '右侧内容。')
+
+		// Short 400ms excluded hole [4.0s, 4.4s) MUST NOT be re-absorbed by 250ms boundary tolerance!
+		const shortHolePlan = planBatchCalibrationForTurns({
+			mode: 'remote',
+			sendLo: 0,
+			sendHi: 8 * SR,
+			timingMode: 'exact_word',
+			diarSnapshot: null,
+			diarEnabledForTrack: false,
+			committedSuffix: [],
+			targets: [
+				{
+					turnId: 't-short-l',
+					blockSeq: 1,
+					track: 'remote',
+					region: 0,
+					base: [0, 1],
+					pcm: [0, 4 * SR],
+					speaker: '远端-1',
+					voice: '远端-1',
+				},
+				{
+					turnId: 't-short-r',
+					blockSeq: 3,
+					track: 'remote',
+					region: 0,
+					base: [2, 3],
+					pcm: [Math.round(4.4 * SR), 8 * SR],
+					speaker: '远端-1',
+					voice: '远端-1',
+				},
+			],
+			phrases: [
+				{
+					speaker: 1,
+					offsetMs: 0,
+					durationMs: 7800,
+					text: 'first already second',
+					words: [
+						{ text: 'first', offsetMs: 1000, durationMs: 1000 },
+						{ text: 'already', offsetMs: 4100, durationMs: 200 },
+						{ text: 'second', offsetMs: 5000, durationMs: 1000 },
+					],
+				},
+			],
+		})
+		assert.equal(shortHolePlan.updates.length, 2)
+		assert.equal(shortHolePlan.updates[0]?.pieces.join('').trim(), 'first')
+		assert.equal(shortHolePlan.updates[1]?.pieces.join('').trim(), 'second')
 	})
 })

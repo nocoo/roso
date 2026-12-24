@@ -1762,28 +1762,10 @@ describe('MeetingOrchestrator', () => {
 			})
 			await new Promise((r) => setTimeout(r, 60))
 
-			const updated = vault.getMeeting(mtg.id)
-			assert.equal(updated?.turns[0]?.speaker, '远端-1')
-			assert.equal(updated?.turns[0]?.paralinguistics?.emotion, 'angry')
-			assert.equal(updated?.turns[0]?.paralinguistics?.conflictScore, 0.91)
-			const compacted = compactTurnsForPrompt(updated?.turns ?? [])
-			assert.match(compacted, /tone=angry\(89%\) conflict=0\.91 hesitant=0\.74 urgent=0\.86/)
-			assert.ok(
-				events.some(
-					(e) =>
-						e.type === 'telemetry_event' &&
-						e.entry.kind === 'audio_jev' &&
-						e.entry.label === '语气冲突预警',
-				),
-			)
-			assert.ok(
-				events.some(
-					(e) =>
-						e.type === 'telemetry_event' &&
-						e.entry.kind === 'audio_jev' &&
-						e.entry.status === 'error',
-				),
-			)
+			// During active live recording, Audio-Jev (20.4 GB) MUST NOT execute (stays idle for Kiwy Nemotron)
+			const duringLive = vault.getMeeting(mtg.id)
+			assert.equal(duringLive?.turns[0]?.speaker, '远端-1')
+			assert.equal(duringLive?.turns[0]?.paralinguistics, undefined)
 
 			// Verify speaker override on pre-reconnect '远端-1' never transfers to a post-reconnect stranger
 			orch.overrideLiveSpeaker(mtg.id, {
@@ -1920,6 +1902,32 @@ describe('MeetingOrchestrator', () => {
 				?.turns.find((t) => t.text.includes('Other track Alice must remain untouched'))
 			assert.equal(renamedTurn?.speaker, 'Bob')
 			assert.equal(micTurn?.speaker, 'Alice')
+
+			// Audio-Jev runs asynchronously AFTER endMeeting + notes.md without competing with live recording
+			await orch.endMeeting(mtg.id)
+			await new Promise((r) => setTimeout(r, 80))
+
+			const updated = vault.getMeeting(mtg.id)
+			assert.equal(updated?.turns[0]?.paralinguistics?.emotion, 'angry')
+			assert.equal(updated?.turns[0]?.paralinguistics?.conflictScore, 0.91)
+			const compacted = compactTurnsForPrompt(updated?.turns ?? [])
+			assert.match(compacted, /tone=angry\(89%\) conflict=0\.91 hesitant=0\.74 urgent=0\.86/)
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'telemetry_event' &&
+						e.entry.kind === 'audio_jev' &&
+						e.entry.label === '语气冲突预警',
+				),
+			)
+			assert.ok(
+				events.some(
+					(e) =>
+						e.type === 'telemetry_event' &&
+						e.entry.kind === 'audio_jev' &&
+						e.entry.status === 'error',
+				),
+			)
 		} finally {
 			await orch?.closeAll()
 			vault?.close()
@@ -3044,8 +3052,32 @@ describe('MeetingOrchestrator', () => {
 			assert.ok(timeline.blocks.some((b) => b.track === 'remote'))
 			assert.ok(timeline.clips.some((c) => c.track === 'remote' && c.kind === 'cut.auto'))
 
+			// Audio-Jev stays strictly off during live recording and runs post-meeting with duration/text gating
+			assert.equal(audioJevTracks.length, 0)
+			await orch.endMeeting(m.id)
+			await new Promise((r) => setTimeout(r, 60))
+
 			assert.ok(audioJevTracks.includes('remote'))
 			assert.equal(audioJevTracks.includes('mic'), false)
+
+			// Starting a new live recording immediately yields/cancels pending post-meeting Audio-Jev work
+			const m2 = vault.createMeeting({ title: 'Yield Guard Live Meeting', mode: 'remote' })
+			await orch.startMeeting(m2.id)
+			const m3 = vault.createMeeting({ title: 'Deferred Post-Meeting Check', mode: 'remote' })
+			vault.appendOrUpdateTurn(m3.id, {
+				id: 't-yield-1',
+				at: '00:01',
+				track: 'remote',
+				speaker: '远端',
+				text: 'Long enough eligible turn that must not trigger Audio-Jev while m2 is live.',
+				startMs: 0,
+				endMs: 4000,
+				final: true,
+			})
+			const countBefore = audioJevTracks.length
+			await orch.endMeeting(m3.id)
+			await new Promise((r) => setTimeout(r, 40))
+			assert.equal(audioJevTracks.length, countBefore)
 
 			await orch.closeAll()
 			vault.close()
@@ -5000,6 +5032,137 @@ describe('MeetingOrchestrator', () => {
 			const actionIds = after.notes.actions.map((a) => a.id)
 			assert.equal(new Set(actionIds).size, actionIds.length)
 			assert.deepEqual(actionIds, ['act-1', 'act-3', 'act-4'])
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('aborts in-flight post-meeting Audio-Jev when a new live recording starts and resumes it on discardMeeting', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-orch-jev-yield-'))
+		const vault = new WorkspaceVault(dir)
+		let firstCallStarted!: () => void
+		const firstCallStartedP = new Promise<void>((r) => {
+			firstCallStarted = r
+		})
+		let secondCallDone!: () => void
+		const secondCallDoneP = new Promise<void>((r) => {
+			secondCallDone = r
+		})
+		let callCount = 0
+		let firstAborted = false
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => new MockSttProvider(),
+			getLlmProvider: () => new MockLlmProvider(),
+			analyzeTurnParalinguistics: async ({ signal }) => {
+				callCount += 1
+				if (callCount === 1) {
+					firstCallStarted()
+					return await new Promise((_resolve, reject) => {
+						signal?.addEventListener(
+							'abort',
+							() => {
+								firstAborted = true
+								reject(new DOMException('aborted', 'AbortError'))
+							},
+							{ once: true },
+						)
+					})
+				}
+				setTimeout(() => secondCallDone(), 25)
+				return {
+					emotion: 'happy' as const,
+					emotionLabel: '积极乐观',
+					emotionConfidence: 0.91,
+					conflictScore: 0.05,
+					hesitationScore: 0.05,
+					urgencyScore: 0.2,
+				}
+			},
+			periodicIntervalMs: 600_000,
+			idleAutoEndMs: 600_000,
+		})
+		try {
+			const mtgA = vault.createMeeting({ title: 'Audio-Jev Yield Source', mode: 'remote' })
+			const wavA = vault.audioPath(mtgA.dirName, 'remote')
+			const wA = new IncrementalWavWriter(wavA, 16_000, 1)
+			wA.appendPcm16(createTone(3 * 16_000))
+			wA.close()
+			vault.putMeetingTranscript(mtgA.id, {
+				completeSnapshot: true,
+				ifMatchRevision: 0,
+				turns: [
+					{
+						id: 't-jev-1',
+						at: '00:00',
+						track: 'remote',
+						speaker: '远端-1',
+						text: '这是一句足够长用于触发会后副语言情感分析的发言内容。',
+						startMs: 0,
+						endMs: 3000,
+						final: true,
+					},
+				],
+			})
+			await orch.endMeeting(mtgA.id)
+			await firstCallStartedP
+
+			// Starting a new live meeting MUST abort in-flight Audio-Jev immediately!
+			const mtgB = vault.createMeeting({ title: 'Interrupting Live', mode: 'mic' })
+			await orch.startMeeting(mtgB.id)
+			assert.equal(firstAborted, true, 'in-flight Audio-Jev HTTP fetch must receive AbortSignal')
+
+			// Discarding meeting B MUST automatically resume deferred Audio-Jev for meeting A!
+			await orch.discardMeeting(mtgB.id)
+			await secondCallDoneP
+			await new Promise((r) => setTimeout(r, 30))
+			const afterA = vault.getMeeting(mtgA.id)
+			assert.equal(afterA?.turns[0]?.paralinguistics?.emotion, 'happy')
+			assert.equal(callCount, 2)
+
+			// If startMeeting fails inside MeetingBatchCoordinator init, capture token & writers clean up cleanly so retry succeeds!
+			const mtgC = vault.createMeeting({ title: 'Start Init Rollback', mode: 'remote' })
+			const wavC = vault.audioPath(mtgC.dirName, 'remote')
+			const wC = new IncrementalWavWriter(wavC, 16_000, 1)
+			wC.appendPcm16(createTone(16_000))
+			wC.close()
+			vault.updateMeetingStatus(mtgC.id, { status: 'paused', durationSec: 1 })
+			const origRecord = vault.recordCaptureJournalOutcome.bind(vault)
+			let failOnce = true
+			vault.recordCaptureJournalOutcome = ((...args: Parameters<typeof origRecord>) => {
+				if (failOnce) {
+					failOnce = false
+					throw new Error('SIMULATED_DB_BUSY')
+				}
+				return origRecord(...args)
+			}) as typeof vault.recordCaptureJournalOutcome
+			const batchOrch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => new MockSttProvider(),
+				getLiveBatchSttProvider: () => ({
+					id: 'larky-mai',
+					modelName: 'MAI-Transcribe-2.5',
+					async transcribeBuffer() {
+						return { provider: 'larky-mai', model: 'MAI', timingMode: 'exact_word', phrases: [] }
+					},
+				}),
+				getLlmProvider: () => new MockLlmProvider(),
+				periodicIntervalMs: 600_000,
+				idleAutoEndMs: 600_000,
+			})
+			try {
+				await assert.rejects(() => batchOrch.startMeeting(mtgC.id), /SIMULATED_DB_BUSY/)
+				assert.equal(batchOrch.isRecordingActive(mtgC.id), false)
+				// Subsequent startMeeting MUST succeed (capture token was NOT leaked!)
+				const startedC = await batchOrch.startMeeting(mtgC.id)
+				assert.equal(startedC.status, 'live')
+				assert.equal(batchOrch.isRecordingActive(mtgC.id), true)
+			} finally {
+				vault.recordCaptureJournalOutcome = origRecord
+				await batchOrch.closeAll()
+			}
 		} finally {
 			await orch.closeAll()
 			vault.close()

@@ -313,6 +313,7 @@ export async function analyzeTurnAudio(options: {
 	startMs: number
 	endMs: number
 	timeoutMs?: number
+	signal?: AbortSignal
 	fetchFn?: typeof fetch
 }): Promise<TurnParalinguistics> {
 	const v1 = normalizeKiwyV1BaseUrl(options.kiwyBaseUrl)
@@ -356,12 +357,14 @@ export async function analyzeTurnAudio(options: {
 	form.append('queries', JSON.stringify(queries))
 
 	const fetchImpl = options.fetchFn ?? fetch
+	const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? 25_000)
+	const signal = options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal
 	const t0 = performance.now()
 	const res = await fetchImpl(`${v1}/audio/decisions`, {
 		method: 'POST',
 		headers: { 'X-Kiwy-Caller': 'roso' },
 		body: form,
-		signal: AbortSignal.timeout(options.timeoutMs ?? 25_000),
+		signal,
 	})
 	const data = (await res.json().catch(() => ({}))) as {
 		model?: string

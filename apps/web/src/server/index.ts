@@ -915,7 +915,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					onClose,
 				})
 			},
-			analyzeTurnParalinguistics: async ({ wavPath, startMs, endMs }) => {
+			analyzeTurnParalinguistics: async ({ wavPath, startMs, endMs, signal }) => {
 				const snap = settings.peek()
 				const cfg = snap.audioIntel
 				if (!cfg.enabled || cfg.profile !== 'full') return null
@@ -927,6 +927,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					wavPath,
 					startMs,
 					endMs,
+					signal,
 				})
 			},
 			getReasoningEffort: () => settings.peek().llm.reasoningEffort,

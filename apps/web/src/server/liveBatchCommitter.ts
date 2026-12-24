@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { sanitizeSpeakerLabel } from '../shared/peopleMatch.ts'
 import type {
 	AudioDestinationPolicy,
 	AudioTrack,
@@ -7,10 +8,13 @@ import type {
 } from '../shared/types.ts'
 import {
 	type BatchWindowPlanResult,
+	type CalibrationTargetTurn,
 	type FallbackStreamChunk,
 	type PlannedBlockCommit,
+	planBatchCalibrationForTurns,
 	planBatchWindowCommit,
 	planFallbackStreamCommit,
+	ROOM_MIC_UNKNOWN_SPEAKER,
 	type SeamTokenEvidence,
 } from './compute/batchWindowPlanner.ts'
 import { readOpenWavSampleSliceAsync } from './compute/wavSlice.ts'
@@ -25,29 +29,51 @@ import {
 	type DiarActivity,
 	type DiarAssignment,
 	type DiarSnapshot,
+	estimatePieceSpans,
 	normalizeSpans,
 	type SampleSpan,
+	sweepAcousticWindow,
 	TIMELINE_SAMPLE_RATE,
 	textEndsWithSentencePunct,
+	tokenizeLosslessPieces,
 } from './timeline.ts'
 import type { WorkspaceVault } from './vault.ts'
 import { computeRawPcmEnergy, type IncrementalWavWriter } from './wavWriter.ts'
 
-export const BATCH_WINDOW_DEADLINE_MS = 12_000
+export const BATCH_WINDOW_DEADLINE_MS = 18_000
+export const BATCH_TRANSIENT_RETRY_DELAY_MS = 1_200
 export const BATCH_DIAR_WAIT_MAX_MS = 2_500
 export const BATCH_BARRIER_MAX_WAIT_MS = 2_500
 export const BATCH_LEFT_CONTEXT_SAMPLES = 1 * TIMELINE_SAMPLE_RATE // 1.0s
-export const BATCH_MAX_CHUNK_SAMPLES = 35 * TIMELINE_SAMPLE_RATE // 35s
-export const BATCH_DRAIN_BACKLOG_SAMPLES = 48 * TIMELINE_SAMPLE_RATE // 48s
-export const BATCH_DIAR_SWITCH_MIN_BUF_SAMPLES = 5 * TIMELINE_SAMPLE_RATE // 5s
-export const BATCH_DIAR_SWITCH_SUSTAIN_SAMPLES = 1 * TIMELINE_SAMPLE_RATE // 1.0s
-export const BATCH_DIAR_SWITCH_LAG_SAMPLES = Math.round(1.2 * TIMELINE_SAMPLE_RATE) // 1.2s
-export const BATCH_STREAM_PUNCT_MIN_BUF_SAMPLES = 12 * TIMELINE_SAMPLE_RATE // 12s
-export const BATCH_STREAM_PUNCT_LAG_SAMPLES = Math.round(1.2 * TIMELINE_SAMPLE_RATE) // 1.2s
-export const BATCH_LONG_PAUSE_SAMPLES = Math.round(0.8 * TIMELINE_SAMPLE_RATE) // 800ms
-export const BATCH_LONG_PAUSE_MIN_BUF_SAMPLES = 22 * TIMELINE_SAMPLE_RATE // 22s
-export const BATCH_LONG_PAUSE_MIN_INTERVAL_SAMPLES = 10 * TIMELINE_SAMPLE_RATE // 10s
-export const BATCH_ENERGY_VALLEY_LOOKBACK_SAMPLES = 4 * TIMELINE_SAMPLE_RATE // 4s
+export const BATCH_RIGHT_CONTEXT_SAMPLES = Math.round(0.5 * TIMELINE_SAMPLE_RATE) // 0.5s
+export const BATCH_MAX_CHUNK_SAMPLES = 35 * TIMELINE_SAMPLE_RATE // 35s backfill/drain chunk cap
+export const BATCH_DRAIN_BACKLOG_SAMPLES = 48 * TIMELINE_SAMPLE_RATE // 48s backlog preempt threshold
+export const BATCH_DIAR_SWITCH_MIN_BUF_SAMPLES = 4 * TIMELINE_SAMPLE_RATE // 4s
+export const BATCH_DIAR_SWITCH_SUSTAIN_SAMPLES = Math.round(0.8 * TIMELINE_SAMPLE_RATE) // 0.8s
+export const BATCH_DIAR_SWITCH_LAG_SAMPLES = Math.round(1.0 * TIMELINE_SAMPLE_RATE) // 1.0s
+export const BATCH_STREAM_PUNCT_MIN_BUF_SAMPLES = 8 * TIMELINE_SAMPLE_RATE // 8s
+export const BATCH_STREAM_PUNCT_LAG_SAMPLES = Math.round(0.8 * TIMELINE_SAMPLE_RATE) // 0.8s
+export const BATCH_LONG_PAUSE_SAMPLES = Math.round(0.5 * TIMELINE_SAMPLE_RATE) // 500ms
+export const BATCH_LONG_PAUSE_MIN_BUF_SAMPLES = 12 * TIMELINE_SAMPLE_RATE // 12s
+export const BATCH_LONG_PAUSE_MIN_INTERVAL_SAMPLES = 6 * TIMELINE_SAMPLE_RATE // 6s
+export const BATCH_ENERGY_VALLEY_LOOKBACK_SAMPLES = 3 * TIMELINE_SAMPLE_RATE // 3s
+
+// Workflow A · Realtime Take 0 fast local admission cadence (6-13s, zero cloud Batch blocking)
+export const REALTIME_DIAR_SWITCH_MIN_BUF_SAMPLES = 2 * TIMELINE_SAMPLE_RATE // 2s
+export const REALTIME_PUNCT_MIN_BUF_SAMPLES = 6 * TIMELINE_SAMPLE_RATE // 6s
+export const REALTIME_PUNCT_FAST_MIN_BUF_SAMPLES = 3 * TIMELINE_SAMPLE_RATE // 3s floor even for >= 24-char bursts
+export const REALTIME_PUNCT_MIN_CHARS = 24
+export const REALTIME_BREATH_PAUSE_SAMPLES = Math.round(0.45 * TIMELINE_SAMPLE_RATE) // 450ms
+export const REALTIME_BREATH_PAUSE_MIN_BUF_SAMPLES = 7 * TIMELINE_SAMPLE_RATE // 7s
+export const REALTIME_MAX_CHUNK_SAMPLES = 13 * TIMELINE_SAMPLE_RATE // 13s (~2-3 sentences)
+export const REALTIME_ENERGY_VALLEY_LOOKBACK_SAMPLES = Math.round(2.5 * TIMELINE_SAMPLE_RATE)
+
+// Workflow B1 · Async Batch Calibration cadence
+export const CALIBRATION_BATCH_MIN_SPAN_SAMPLES = 12 * TIMELINE_SAMPLE_RATE // 12s
+export const CALIBRATION_BATCH_MAX_SPAN_SAMPLES = 28 * TIMELINE_SAMPLE_RATE // 28s
+export const CALIBRATION_IDLE_SETTLE_MS = 4_500
+export const CALIBRATION_RETRY_BACKOFF_MS = 2_000
+
 export const BATCH_DUAL_MIC_ATTACK_RMS = 0.015
 export const BATCH_DUAL_MIC_HOLD_RMS = 0.008
 export const BATCH_DUAL_MIC_PEAK_FLOOR = 0.04
@@ -60,10 +86,13 @@ export const BATCH_EVICT_LOOKBACK_SAMPLES = 6 * TIMELINE_SAMPLE_RATE // 6s
 const MAX_RETAINED_BINS = 1200
 const MAX_RETAINED_ACTIVITY = 4096
 const MAX_RETAINED_COVERAGE = 1024
-const MAX_FALLBACK_CHUNKS = 40
-const MAX_FALLBACK_CHARS = 4000
-const STAGE_MAX_GRAPHEMES = 96
+const MAX_FALLBACK_CHUNKS = 240
+const MAX_FALLBACK_CHARS = 12_000
+const STAGE_MAX_GRAPHEMES = 160
 const STAGE_MAX_AGE_MS = 15_000
+const STAGE_PAUSE_GAP_SAMPLES = Math.round(0.45 * TIMELINE_SAMPLE_RATE) // 450ms visual breathing gap
+const STAGE_PAUSE_GAP_MS = 450
+const SENTENCE_PUNCT_ANY_RE = /[。！？.!?]/
 const NORM_STRIP_RE = /[\s,，、.。?？!！;；:：…·—\-~～'"”’“‘」』》】）)\](（【《「『]+/g
 const LOCAL_BATCH_PROVIDER_IDS = new Set(['kiwy-batch-stt', 'kiwy', 'kiwy-batch'])
 
@@ -116,13 +145,16 @@ export interface TrackCommitProposal {
 	outcome: 'committed' | 'silence' | 'muted' | 'unresolved'
 	windowHash: string
 	destinationPolicy: AudioDestinationPolicy
+	calibrationStatus?: 'pending' | 'retrying' | 'done' | 'skipped_fenced' | 'failed'
+	owner?: 'realtime_take0' | 'batch'
+	admittedCutSample?: number
 	plans: readonly PlannedBlockCommit[]
 	diarSnapshot: DiarSnapshot | null
 	committedSuffix: SeamTokenEvidence[]
 	heldHead: SeamTokenEvidence[]
 	committedDisplayText: string
 	forcedCut: boolean
-	triggerReason: BatchTriggerReason | 'fallback' | 'error'
+	triggerReason: BatchTriggerReason | 'realtime_take0' | 'fallback' | 'error'
 	providerId?: string
 	providerModel?: string
 	latencyMs?: number
@@ -132,13 +164,37 @@ export interface TrackCommitProposal {
 	isDrain?: boolean
 }
 
+export interface AdmittedCalibrationRow extends CalibrationTargetTurn {
+	windowKey: {
+		track: AudioTrack
+		region: number
+		loSample: number
+		hiSample: number
+	}
+	admittedAtMs: number
+	retryCount: number
+}
+
 export interface PublishedWindowEvent {
 	proposal: TrackCommitProposal
 	deduplicated: boolean
 	revision: number
 	committedTurns: TranscriptTurn[]
+	admittedRows: AdmittedCalibrationRow[]
 	suppressedEchoTexts: string[]
 	stageCaption: LiveStageCaption | null
+}
+
+export interface CalibratedTurnsEvent {
+	track: AudioTrack
+	revision: number
+	updatedTurns: TranscriptTurn[]
+	skippedTurnIds: string[]
+	providerId: string
+	providerModel: string
+	latencyMs: number
+	audioMs: number
+	inputBytes: number
 }
 
 export function computeCaptureWindowHash(payload: {
@@ -191,11 +247,56 @@ function intersectSpans(spans: readonly SampleSpan[], lo: number, hi: number): S
 	return normalizeSpans(out)
 }
 
+interface StageChunk {
+	text: string
+	audioSample: number
+	tsMs: number
+}
+
+function joinStageChunks(chunks: readonly StageChunk[]): string {
+	let out = ''
+	let prev: StageChunk | null = null
+	for (const chunk of chunks) {
+		const text = chunk.text.trim()
+		if (!text) continue
+		if (prev && out) {
+			const prevChar = out[out.length - 1] ?? ''
+			const nextChar = text[0] ?? ''
+			const prevIsCjk = /[\u3400-\u9fff]/.test(prevChar)
+			const nextIsCjk = /[\u3400-\u9fff]/.test(nextChar)
+			const prevHasPunct = /[。！？.!?，,、;；:：…\s]$/.test(out)
+			const audioGap =
+				chunk.audioSample > 0 && prev.audioSample > 0 ? chunk.audioSample - prev.audioSample : -1
+			const timeGapMs = chunk.tsMs - prev.tsMs
+			const hasPauseGap =
+				audioGap >= 0 ? audioGap >= STAGE_PAUSE_GAP_SAMPLES : timeGapMs >= STAGE_PAUSE_GAP_MS
+
+			if (!prevHasPunct && prevIsCjk && nextIsCjk && hasPauseGap) {
+				// Lightweight visual breathing gap for unpunctuated CJK streaming pauses (preview-only)
+				out += '　'
+			} else if (
+				!prevHasPunct &&
+				((/[A-Za-z0-9.,!?;:%)\]"']/.test(prevChar) && /[A-Za-z0-9($["']/.test(nextChar)) ||
+					(/[A-Za-z0-9]/.test(prevChar) && nextIsCjk) ||
+					(prevIsCjk && /[A-Za-z0-9]/.test(nextChar)))
+			) {
+				out += ' '
+			}
+		}
+		out += text
+		prev = chunk
+	}
+	return out.trim()
+}
+
 /**
- * Bounded (~2-line) display-only stage buffer for LiveCaptionStage.
- * Never persists to SQLite; conservatively strips settled suffixes when Batch commits advance W.
+ * Chunk-based display-only stage buffer for LiveCaptionStage.
+ * - Never persists to SQLite; evicts whole older chunks when over budget (no char-by-char left jump).
+ * - Inserts lightweight visual pause spacing for unpunctuated CJK gaps & CJK/Latin boundaries.
+ * - Supports deterministic audio-sample eviction (`reconcileAdmittedThrough`) so repeated words are safe.
  */
 export class LiveStageBuffer {
+	private chunks: StageChunk[] = []
 	private confirmedText = ''
 	private hypothesisText = ''
 	private speakerHint: string | null = null
@@ -211,7 +312,8 @@ export class LiveStageBuffer {
 	}
 
 	setSpeakerHint(speaker: string | null): void {
-		this.speakerHint = speaker?.trim() ? speaker.trim() : null
+		const clean = speaker ? sanitizeSpeakerLabel(speaker) : ''
+		this.speakerHint = clean || null
 	}
 
 	setHypothesis(
@@ -220,7 +322,10 @@ export class LiveStageBuffer {
 		meta?: { speaker?: string; startMs?: number; endMs?: number },
 	): void {
 		this.hypothesisText = trimToMaxCharsFromRight(text.trim(), this.maxGraphemes)
-		if (meta?.speaker?.trim()) this.speakerHint = meta.speaker.trim()
+		if (meta?.speaker?.trim()) {
+			const cleanSpk = sanitizeSpeakerLabel(meta.speaker)
+			if (cleanSpk) this.speakerHint = cleanSpk
+		}
 		if (meta?.startMs !== undefined && !this.confirmedText) {
 			this.startMs = Math.max(0, meta.startMs)
 		}
@@ -235,40 +340,60 @@ export class LiveStageBuffer {
 	pushStableDelta(
 		delta: string,
 		nowMs: number,
-		meta?: { speaker?: string; startMs?: number; endMs?: number },
+		meta?: { speaker?: string; startMs?: number; endMs?: number; audioSample?: number },
 	): void {
-		const clean = delta.replace(/\r\n/g, '\n')
-		if (!clean.trim()) return
+		const clean = delta.replace(/\r\n/g, '\n').trim()
+		if (!clean) return
 		if (!this.confirmedText && meta?.startMs !== undefined) {
 			this.startMs = Math.max(0, meta.startMs)
 		}
 		if (meta?.endMs !== undefined) {
 			this.endMs = Math.max(this.startMs, meta.endMs)
 		}
-		if (meta?.speaker?.trim()) this.speakerHint = meta.speaker.trim()
-		const joiner =
-			this.confirmedText &&
-			/[A-Za-z0-9.,!?;:]$/.test(this.confirmedText) &&
-			/^[A-Za-z0-9]/.test(clean)
-				? ' '
-				: ''
-		this.confirmedText = trimToMaxCharsFromRight(
-			`${this.confirmedText}${joiner}${clean}`.trim(),
-			this.maxGraphemes,
-		)
+		if (meta?.speaker?.trim()) {
+			const cleanSpk = sanitizeSpeakerLabel(meta.speaker)
+			if (cleanSpk) this.speakerHint = cleanSpk
+		}
+		this.chunks.push({
+			text: clean,
+			audioSample: Math.max(0, Math.round(meta?.audioSample ?? 0)),
+			tsMs: nowMs,
+		})
+		// Evict whole oldest chunks when exceeding budget (never shift character-by-character from the left)
+		let joined = joinStageChunks(this.chunks)
+		while (this.chunks.length > 1 && Array.from(joined).length > this.maxGraphemes) {
+			this.chunks.shift()
+			joined = joinStageChunks(this.chunks)
+		}
+		this.confirmedText =
+			Array.from(joined).length > this.maxGraphemes
+				? trimToMaxCharsFromRight(joined, this.maxGraphemes)
+				: joined
 		this.hypothesisText = ''
 		this.updatedAtMs = nowMs
 	}
 
 	/**
+	 * Deterministic sample-based eviction when Realtime Take 0 admits [W, cutSample).
+	 * Preserves any chunks spoken strictly after cutSample without substring collision on repeated phrases.
+	 */
+	reconcileAdmittedThrough(cutSample: number, nowMs: number): LiveStageCaption | null {
+		const cutoff = Math.max(0, Math.round(cutSample))
+		this.chunks = this.chunks.filter((c) => c.audioSample > cutoff)
+		this.confirmedText = joinStageChunks(this.chunks)
+		return this.getSnapshot(nowMs)
+	}
+
+	/**
 	 * Conservatively strip settled Batch display text from the left of confirmedText,
-	 * preserving any newer speech spoken after cut C.
+	 * preserving any newer speech spoken after cut C (never clears repeated newer phrases via loose `includes`).
 	 */
 	reconcileCommitted(committedDisplayText: string, nowMs: number): LiveStageCaption | null {
 		const committedNorm = normalizeDisplayMatch(committedDisplayText)
 		if (committedNorm && this.confirmedText) {
 			const curNorm = normalizeDisplayMatch(this.confirmedText)
-			if (!curNorm || committedNorm.endsWith(curNorm) || committedNorm.includes(curNorm)) {
+			if (!curNorm || committedNorm.endsWith(curNorm)) {
+				this.chunks = []
 				this.confirmedText = ''
 			} else {
 				// Find longest prefix of confirmedText that matches a suffix of committedDisplayText
@@ -290,6 +415,9 @@ export class LiveStageBuffer {
 						if (consumed >= overlap) break
 					}
 					this.confirmedText = this.confirmedText.slice(cutIdx).trimStart()
+					this.chunks = this.confirmedText
+						? [{ text: this.confirmedText, audioSample: 0, tsMs: nowMs }]
+						: []
 				}
 			}
 		}
@@ -297,6 +425,7 @@ export class LiveStageBuffer {
 	}
 
 	clear(): void {
+		this.chunks = []
 		this.confirmedText = ''
 		this.hypothesisText = ''
 		this.updatedAtMs = 0
@@ -309,16 +438,23 @@ export class LiveStageBuffer {
 			this.updatedAtMs > 0 &&
 			nowMs - this.updatedAtMs > this.maxAgeMs
 		) {
+			this.chunks = []
 			this.confirmedText = ''
 		}
 		const confirmed = this.confirmedText.trim()
 		const hyp = this.hypothesisText.trim()
 		if (!confirmed && !hyp) return null
+		const prevChar = confirmed[confirmed.length - 1] ?? ''
+		const nextChar = hyp[0] ?? ''
 		const sep =
-			confirmed && hyp && /[A-Za-z0-9.,!?;:]$/.test(confirmed) && /^[A-Za-z0-9]/.test(hyp)
+			confirmed &&
+			hyp &&
+			((/[A-Za-z0-9.,!?;:]$/.test(prevChar) && /^[A-Za-z0-9]/.test(nextChar)) ||
+				(/[A-Za-z0-9]$/.test(prevChar) && /[\u3400-\u9fff]/.test(nextChar)) ||
+				(/[\u3400-\u9fff]$/.test(prevChar) && /[A-Za-z0-9]/.test(nextChar)))
 				? ' '
 				: ''
-		const combined = trimToMaxCharsFromRight(`${confirmed}${sep}${hyp}`.trim(), this.maxGraphemes)
+		const combined = `${confirmed}${sep}${hyp}`.trim()
 		return {
 			text: combined,
 			confirmedText: confirmed,
@@ -332,12 +468,12 @@ export class LiveStageBuffer {
 
 /**
  * Bounded fallback buffer of stable Streaming deltas tagged with (streamEpoch, receiptSample).
- * Only consulted when Batch STT is unavailable / degraded; routed through planFallbackStreamCommit.
+ * Tracks `droppedThroughSample` so evicting stale chunks before W NEVER poisons future windows.
  */
 export class FallbackStreamBuffer {
 	private chunks: FallbackStreamChunk[] = []
 	private totalChars = 0
-	private overflowed = false
+	private droppedThroughSample = -1
 
 	push(text: string, receiptSample: number, streamEpoch: number): void {
 		const clean = text.trim()
@@ -348,13 +484,15 @@ export class FallbackStreamBuffer {
 			const dropped = this.chunks.shift()
 			if (dropped) {
 				this.totalChars -= dropped.text.length
-				this.overflowed = true
+				this.droppedThroughSample = Math.max(this.droppedThroughSample, dropped.receiptSample)
 			}
 		}
 	}
 
-	hasOverflowed(): boolean {
-		return this.overflowed
+	hasOverflowed(loSample?: number): boolean {
+		if (this.droppedThroughSample < 0) return false
+		if (loSample === undefined) return true
+		return this.droppedThroughSample >= loSample
 	}
 
 	peekRange(loSample: number, hiSample: number): FallbackStreamChunk[] {
@@ -364,13 +502,15 @@ export class FallbackStreamBuffer {
 	discardThrough(sample: number): void {
 		this.chunks = this.chunks.filter((c) => c.receiptSample > sample)
 		this.totalChars = this.chunks.reduce((sum, c) => sum + c.text.length, 0)
-		if (this.chunks.length === 0) this.overflowed = false
+		if (this.droppedThroughSample <= sample) {
+			this.droppedThroughSample = -1
+		}
 	}
 
 	clear(): void {
 		this.chunks = []
 		this.totalChars = 0
-		this.overflowed = false
+		this.droppedThroughSample = -1
 	}
 }
 
@@ -397,6 +537,7 @@ export class TrackWatermarkBuffer {
 	diarEnabled: boolean
 
 	private authorizedSpans: SampleSpan[] = []
+	private mutedSpans: SampleSpan[] = []
 	private bins: EnergyBin[] = []
 	private lastProbeSample: number
 	private triggerSeq = 0
@@ -411,13 +552,16 @@ export class TrackWatermarkBuffer {
 	private micBurstSilenceStartSample: number | null = null
 	private micBurstReadyEndSample: number | null = null
 
-	// Kiwy diarization state (exact trackCapture.ts coverage-set & observerEpoch protocol)
+	// Kiwy diarization state (exact trackCapture.ts coverage-set & clean monotonic voice allocator)
 	private diarObserverEpoch = 0
 	private diarExpectedSeq = 1
 	private diarLastHi = 0
 	private diarCoveredSpans: SampleSpan[] = []
 	private diarActivity: DiarActivity[] = []
 	private diarAssignments = new Map<string, string | null>()
+	private readonly diarEpochVoiceMap = new Map<string, string>()
+	private readonly diarUsedVoices = new Set<string>()
+	private readonly diarPrefixNextSeq = new Map<string, number>()
 	private latestCleanSpeakerHint: { run: string; voice: string } | null = null
 	private confirmedSpeaker: string | null = null
 	private candidateSpeaker: { voice: string; startSample: number } | null = null
@@ -487,6 +631,22 @@ export class TrackWatermarkBuffer {
 		this.committedTextSample = `${this.committedTextSample} ${text}`.slice(-4000)
 	}
 
+	restoreAuthorizedSpan(lo: number, hi: number): void {
+		const a = Math.max(0, Math.round(lo))
+		const b = Math.max(a, Math.round(hi))
+		if (b <= a) return
+		const last = this.authorizedSpans[this.authorizedSpans.length - 1]
+		if (last && last[1] >= a && last[0] <= b) {
+			this.authorizedSpans[this.authorizedSpans.length - 1] = [
+				Math.min(last[0], a),
+				Math.max(last[1], b),
+			]
+		} else {
+			this.authorizedSpans.push([a, b])
+			this.authorizedSpans.sort((x, y) => x[0] - y[0] || x[1] - y[1])
+		}
+	}
+
 	/**
 	 * Record an authorized (unmuted) PCM frame AFTER IncrementalWavWriter.appendPcm16 succeeded.
 	 */
@@ -549,6 +709,12 @@ export class TrackWatermarkBuffer {
 		const lo = Math.max(0, hi - sampleCount)
 		this.writtenThrough = hi
 		if (hi <= lo) return
+		const lastMuted = this.mutedSpans[this.mutedSpans.length - 1]
+		if (lastMuted && lastMuted[1] === lo) {
+			this.mutedSpans[this.mutedSpans.length - 1] = [lastMuted[0], hi]
+		} else {
+			this.mutedSpans.push([lo, hi])
+		}
 		this.bins.push({ lo, hi, rms: 0, peak: 0, voiced: false })
 		if (this.bins.length > MAX_RETAINED_BINS) {
 			this.bins.splice(0, this.bins.length - MAX_RETAINED_BINS)
@@ -560,13 +726,49 @@ export class TrackWatermarkBuffer {
 		}
 	}
 
+	private scopeVoiceToEpoch(rawVoice: string | null): string | null {
+		const clean = rawVoice ? sanitizeSpeakerLabel(rawVoice) : ''
+		if (!clean) return null
+		const epochKey = `${this.diarObserverEpoch}:${clean}`
+		const existing = this.diarEpochVoiceMap.get(epochKey)
+		if (existing) return existing
+
+		let allocated = clean
+		const numbered = clean.match(/^(.*)-(\d+)$/)
+		const prefix = numbered ? numbered[1]! : clean
+		const parsedNum = numbered ? Number(numbered[2]) : null
+
+		if (!this.diarUsedVoices.has(clean)) {
+			if (parsedNum !== null && Number.isInteger(parsedNum)) {
+				this.diarPrefixNextSeq.set(
+					prefix,
+					Math.max(this.diarPrefixNextSeq.get(prefix) ?? 0, parsedNum),
+				)
+			} else {
+				this.diarPrefixNextSeq.set(prefix, Math.max(this.diarPrefixNextSeq.get(prefix) ?? 0, 1))
+			}
+		} else {
+			let nextNum = Math.max(2, (this.diarPrefixNextSeq.get(prefix) ?? 1) + 1)
+			while (this.diarUsedVoices.has(`${prefix}-${nextNum}`)) {
+				nextNum += 1
+			}
+			allocated = `${prefix}-${nextNum}`
+			this.diarPrefixNextSeq.set(prefix, nextNum)
+		}
+
+		this.diarUsedVoices.add(allocated)
+		this.diarEpochVoiceMap.set(epochKey, allocated)
+		return allocated
+	}
+
 	/**
 	 * Notify streaming text arrival for lightweight punctuation-trigger hint.
+	 * Matches terminal punctuation anywhere inside the delta (not just trailing char).
 	 */
 	notifyStreamDelta(text: string): void {
 		const clean = text.trim()
 		if (!clean) return
-		if (textEndsWithSentencePunct(clean)) {
+		if (textEndsWithSentencePunct(clean) || SENTENCE_PUNCT_ANY_RE.test(clean)) {
 			this.pendingPunctSample = this.writtenThrough
 			this.streamTextAfterPunctSample = null
 		} else if (this.pendingPunctSample !== null && this.streamTextAfterPunctSample === null) {
@@ -633,10 +835,7 @@ export class TrackWatermarkBuffer {
 		for (const [run, voice] of batch.assignments) {
 			if (!run) continue
 			const namespaced = ns(run)
-			const scopedVoice =
-				voice && this.diarObserverEpoch > 0
-					? `${voice}@e${this.diarObserverEpoch}`
-					: (voice ?? null)
+			const scopedVoice = this.scopeVoiceToEpoch(voice)
 			this.diarAssignments.set(namespaced, scopedVoice)
 			if (this.latestCleanSpeakerHint?.run === namespaced) {
 				this.latestCleanSpeakerHint = scopedVoice ? { run: namespaced, voice: scopedVoice } : null
@@ -748,23 +947,26 @@ export class TrackWatermarkBuffer {
 		hi: number,
 		leftContextSamples: number,
 	): { kind: 'muted'; end: number } | { kind: 'authorized'; sendLo: number; segHi: number } {
-		const inWindow = intersectSpans(this.authorizedSpans, lo, hi)
-		if (inWindow.length === 0) return { kind: 'muted', end: hi }
-		const firstSpan = inWindow[0]!
-		if (firstSpan[0] > lo) {
-			return { kind: 'muted', end: firstSpan[0] }
-		}
-		const segHi = firstSpan[1]
-		// Only extend left context within the exact contiguous authorized span containing lo
-		let sendLo = lo
-		const desiredLeft = Math.max(0, lo - leftContextSamples)
-		for (const [aLo, aHi] of this.authorizedSpans) {
-			if (aLo <= lo && aHi >= segHi) {
-				sendLo = Math.max(aLo, desiredLeft)
-				break
+		// Never infer `muted` from missing historical evidence (e.g. crash-restart WAV tail):
+		// ONLY explicit mutedSpans recorded by pushMutedZeroPcm may certify a span as muted.
+		const overlappingMuted = intersectSpans(this.mutedSpans, lo, hi)
+		if (overlappingMuted.length > 0) {
+			const firstMuted = overlappingMuted[0]!
+			if (firstMuted[0] <= lo) {
+				return { kind: 'muted', end: Math.min(hi, firstMuted[1]) }
 			}
+			const segHi = Math.min(hi, firstMuted[0])
+			let sendLo = Math.max(0, lo - leftContextSamples)
+			for (const [, mHi] of this.mutedSpans) {
+				if (mHi <= lo && mHi > sendLo) sendLo = mHi
+			}
+			return { kind: 'authorized', sendLo, segHi }
 		}
-		return { kind: 'authorized', sendLo, segHi }
+		let sendLo = Math.max(0, lo - leftContextSamples)
+		for (const [, mHi] of this.mutedSpans) {
+			if (mHi <= lo && mHi > sendLo) sendLo = mHi
+		}
+		return { kind: 'authorized', sendLo, segHi: hi }
 	}
 
 	isVerifiedSilence(lo: number, hi: number): boolean {
@@ -779,7 +981,7 @@ export class TrackWatermarkBuffer {
 		return true
 	}
 
-	private findTrailingSilenceDuration(endSample: number): number {
+	getTrailingSilenceDuration(endSample = this.writtenThrough): number {
 		let silent = 0
 		for (let i = this.bins.length - 1; i >= 0; i--) {
 			const b = this.bins[i]!
@@ -791,8 +993,29 @@ export class TrackWatermarkBuffer {
 		return silent
 	}
 
-	private findLowestEnergyCutInTail(lo: number, hi: number): number {
-		const searchLo = Math.max(lo + TIMELINE_SAMPLE_RATE, hi - BATCH_ENERGY_VALLEY_LOOKBACK_SAMPLES)
+	consumePendingDiarSwitchIfReady(
+		minBufSamples: number,
+		capEnd = this.writtenThrough,
+	): number | null {
+		if (
+			this.diarEnabled &&
+			this.pendingDiarSwitchSample !== null &&
+			this.pendingDiarSwitchSample - this.settledThrough >= minBufSamples &&
+			capEnd >= this.pendingDiarSwitchSample
+		) {
+			const sw = this.pendingDiarSwitchSample
+			this.pendingDiarSwitchSample = null
+			return sw
+		}
+		return null
+	}
+
+	findLowestEnergyCutInTail(
+		lo: number,
+		hi: number,
+		lookbackSamples = BATCH_ENERGY_VALLEY_LOOKBACK_SAMPLES,
+	): number {
+		const searchLo = Math.max(lo + TIMELINE_SAMPLE_RATE, hi - lookbackSamples)
 		let bestSample = hi
 		let bestRms = Number.POSITIVE_INFINITY
 		for (const b of this.bins) {
@@ -803,6 +1026,10 @@ export class TrackWatermarkBuffer {
 			}
 		}
 		return bestSample
+	}
+
+	private findTrailingSilenceDuration(endSample: number): number {
+		return this.getTrailingSilenceDuration(endSample)
 	}
 
 	/**
@@ -941,8 +1168,12 @@ export class TrackWatermarkBuffer {
 			return buildDecision('long_pause', capEnd, false, false)
 		}
 
-		// Priority 5: Regular cap >= 35s aligned to lowest-energy valley in trailing 4s
-		if (bufSamples >= BATCH_MAX_CHUNK_SAMPLES) {
+		// Priority 5: Regular cap >= 35s aligned to lowest-energy valley in trailing 3s
+		// Guard against zero-progress spin after a 'hold' by requiring >= 2s new audio past lastProbeSample
+		if (
+			bufSamples >= BATCH_MAX_CHUNK_SAMPLES &&
+			(this.lastProbeSample <= W || capEnd - this.lastProbeSample >= 2 * TIMELINE_SAMPLE_RATE)
+		) {
 			return buildDecision('max_cap', this.findLowestEnergyCutInTail(W, capEnd), false, false)
 		}
 
@@ -993,6 +1224,9 @@ export class TrackWatermarkBuffer {
 		}
 		if (this.authorizedSpans.length > 64) {
 			this.authorizedSpans = this.authorizedSpans.filter(([, hi]) => hi > evictBefore)
+		}
+		if (this.mutedSpans.length > 64) {
+			this.mutedSpans = this.mutedSpans.filter(([, hi]) => hi > evictBefore)
 		}
 	}
 
@@ -1204,6 +1438,8 @@ export class TimelinePublisher {
 				windowHash: proposal.windowHash,
 				settledToSample: proposal.nextWatermark,
 				destinationPolicy: proposal.destinationPolicy,
+				calibrationStatus: proposal.calibrationStatus ?? 'done',
+				owner: proposal.owner ?? 'batch',
 				plans: proposal.plans,
 				diarSnapshot: proposal.diarSnapshot,
 				deferDerived: true,
@@ -1216,12 +1452,27 @@ export class TimelinePublisher {
 				heldHead: proposal.heldHead,
 				committedDisplayText: proposal.committedDisplayText,
 			})
-			const stageCaption = stage.reconcileCommitted(proposal.committedDisplayText, nowMs)
+			const stageCaption =
+				proposal.admittedCutSample !== undefined
+					? stage.reconcileAdmittedThrough(proposal.admittedCutSample, nowMs)
+					: stage.reconcileCommitted(proposal.committedDisplayText, nowMs)
+			const admittedRows: AdmittedCalibrationRow[] = res.admittedRows.map((row) => ({
+				...row,
+				windowKey: {
+					track,
+					region: proposal.fence.region,
+					loSample: proposal.loSample,
+					hiSample: proposal.hiSample,
+				},
+				admittedAtMs: nowMs,
+				retryCount: 0,
+			}))
 			const event: PublishedWindowEvent = {
 				proposal,
 				deduplicated: res.deduplicated,
 				revision: res.revision,
 				committedTurns: res.committedTurns,
+				admittedRows,
 				suppressedEchoTexts: res.suppressedEchoTexts,
 				stageCaption,
 			}
@@ -1257,6 +1508,7 @@ export class TimelinePublisher {
 			deduplicated: res.deduplicated,
 			revision: 0,
 			committedTurns: [],
+			admittedRows: [],
 			suppressedEchoTexts: [],
 			stageCaption: stage.getSnapshot(nowMs),
 		}
@@ -1297,13 +1549,15 @@ export interface MeetingBatchCoordinatorOptions {
 		endMs: number
 	}) => boolean
 	onPublished: (event: PublishedWindowEvent) => void
+	onCalibrated?: (event: CalibratedTurnsEvent) => void
 	onTelemetry?: (info: {
+		id?: string
 		status: 'running' | 'ok' | 'fallback' | 'error'
 		label: string
 		detail?: string
 		model?: string
 		latencyMs?: number
-	}) => void
+	}) => string | undefined
 	initialSamples?: Partial<Record<AudioTrack, number>>
 	initialRegions?: Partial<Record<AudioTrack, number>>
 	batchDeadlineMs?: number
@@ -1343,6 +1597,59 @@ export class MeetingBatchCoordinator {
 		mic: new Set(),
 		remote: new Set(),
 	}
+	// Workflow A · Per-track realtime streaming segment queue (zero Batch HTTP blocking)
+	private readonly realtimeStreams: Record<
+		AudioTrack,
+		Array<{ text: string; audioSample: number; streamEpoch: number }>
+	> = {
+		mic: [],
+		remote: [],
+	}
+	private readonly realtimeAdmitting: Record<AudioTrack, boolean> = {
+		mic: false,
+		remote: false,
+	}
+	private readonly realtimeAdmitPromise: Record<AudioTrack, Promise<void> | null> = {
+		mic: null,
+		remote: null,
+	}
+	private readonly sawStreamingOnTrack: Record<AudioTrack, boolean> = {
+		mic: false,
+		remote: false,
+	}
+	private readonly backfillStreamYieldTimers: Record<
+		AudioTrack,
+		ReturnType<typeof setTimeout> | null
+	> = {
+		mic: null,
+		remote: null,
+	}
+	private readonly backfillPreempted: Record<AudioTrack, boolean> = {
+		mic: false,
+		remote: false,
+	}
+	// Workflow B1 · Per-track async Batch calibration queue (non-blocking background lane)
+	private readonly pendingCalibrations: Record<AudioTrack, AdmittedCalibrationRow[]> = {
+		mic: [],
+		remote: [],
+	}
+	private readonly calibrationInFlight: Record<AudioTrack, Promise<void> | null> = {
+		mic: null,
+		remote: null,
+	}
+	private readonly calibrationAborts: Record<AudioTrack, AbortController | null> = {
+		mic: null,
+		remote: null,
+	}
+	private readonly calibrationTimers: Record<AudioTrack, ReturnType<typeof setTimeout> | null> = {
+		mic: null,
+		remote: null,
+	}
+	private readonly calibrationCommittedSuffix: Record<AudioTrack, SeamTokenEvidence[]> = {
+		mic: [],
+		remote: [],
+	}
+	private drainingCalibration = false
 	private cooldownUntilMs = 0
 	private consecutiveErrors = 0
 	private authDisabled = false
@@ -1358,23 +1665,115 @@ export class MeetingBatchCoordinator {
 		this.now = options.now ?? (() => Date.now())
 
 		const journalState = options.vault.getCaptureJournalState(options.meetingId)
+		const needsLegacyBlockRecovery =
+			options.vault.getMaxMediaBlockSeq(options.meetingId) > 0 &&
+			(journalState.allSpansByTrack.mic.length === 0 ||
+				journalState.allSpansByTrack.remote.length === 0)
+		const legacyTimelineBlocks = needsLegacyBlockRecovery
+			? options.vault.loadMeetingTimeline(options.meetingId).blocks
+			: []
+		const initTrack = (track: AudioTrack, initialWav: number, initialRegion: number) => {
+			// If legacy pre-journal MediaBlocks exist on this track, register ONLY their exact PCM spans
+			// as local_only committed rows (never skipping or upgrading unaccounted WAV tails!).
+			const trackExistingSpans: SampleSpan[] = [...journalState.allSpansByTrack[track]]
+			if (legacyTimelineBlocks.length > 0 && trackExistingSpans.length === 0) {
+				const rawLegacy = legacyTimelineBlocks
+					.filter((b) => b.track === track && b.pcm[1] > b.pcm[0])
+					.map((b): SampleSpan => [b.pcm[0], b.pcm[1]])
+					.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+				const mergedLegacy: Array<[number, number]> = []
+				for (const [lo, hi] of rawLegacy) {
+					const prev = mergedLegacy[mergedLegacy.length - 1]
+					if (prev && lo <= prev[1]) {
+						prev[1] = Math.max(prev[1], hi)
+					} else {
+						mergedLegacy.push([lo, hi])
+					}
+				}
+				for (const [lLo, lHi] of mergedLegacy) {
+					options.vault.recordCaptureJournalOutcome(options.meetingId, {
+						track,
+						region: initialRegion,
+						loSample: lLo,
+						hiSample: lHi,
+						windowHash: computeCaptureWindowHash({
+							track,
+							region: initialRegion,
+							loSample: lLo,
+							hiSample: lHi,
+							outcome: 'committed',
+						}),
+						outcome: 'committed',
+						settledToSample: lHi,
+						destinationPolicy: 'local_only',
+						calibrationStatus: 'done',
+						owner: 'realtime_take0',
+					})
+					trackExistingSpans.push([lLo, lHi])
+				}
+			}
+
+			// Compute exact set-complement of [0, initialWav) minus ALL existing journal spans on `track`.
+			// Every missing gap is atomically persisted as `unresolved` with `local_only` policy
+			// (never upgrading unknown historical crash audio to `cloud_allowed` and never swallowing DB errors).
+			if (initialWav > 0) {
+				const existingSpans = [...trackExistingSpans].sort((a, b) => a[0] - b[0] || a[1] - b[1])
+				const missingGaps: SampleSpan[] = []
+				let cursor = 0
+				for (const [sLo, sHi] of existingSpans) {
+					if (sLo >= initialWav) break
+					if (sLo > cursor) {
+						missingGaps.push([cursor, Math.min(sLo, initialWav)])
+					}
+					if (sHi > cursor) cursor = Math.min(sHi, initialWav)
+				}
+				if (cursor < initialWav) {
+					missingGaps.push([cursor, initialWav])
+				}
+				for (const [gLo, gHi] of missingGaps) {
+					options.vault.recordCaptureJournalOutcome(options.meetingId, {
+						track,
+						region: initialRegion,
+						loSample: gLo,
+						hiSample: gHi,
+						windowHash: computeCaptureWindowHash({
+							track,
+							region: initialRegion,
+							loSample: gLo,
+							hiSample: gHi,
+							outcome: 'unresolved',
+						}),
+						outcome: 'unresolved',
+						settledToSample: gHi,
+						destinationPolicy: 'local_only',
+					})
+				}
+			}
+
+			// Re-read authoritative contiguous settledThrough strictly from persisted journal
+			const updatedJournal = options.vault.getCaptureJournalState(options.meetingId)
+			const settled = updatedJournal.settledThrough[track]
+			const buf = new TrackWatermarkBuffer({
+				track,
+				initialSample: settled,
+				initialRegion,
+			})
+			if (initialWav > buf.writtenThrough) {
+				buf.syncCursor(initialWav)
+			}
+			if (settled > 0) {
+				buf.restoreAuthorizedSpan(0, settled)
+			}
+			return buf
+		}
+
 		this.buffers = {
-			mic: new TrackWatermarkBuffer({
-				track: 'mic',
-				initialSample: options.initialSamples?.mic ?? 0,
-				initialRegion: options.initialRegions?.mic ?? 0,
-			}),
-			remote: new TrackWatermarkBuffer({
-				track: 'remote',
-				initialSample: options.initialSamples?.remote ?? 0,
-				initialRegion: options.initialRegions?.remote ?? 0,
-			}),
-		}
-		if (journalState.settledThrough.mic > 0) {
-			this.buffers.mic.restoreSettledWatermark(journalState.settledThrough.mic)
-		}
-		if (journalState.settledThrough.remote > 0) {
-			this.buffers.remote.restoreSettledWatermark(journalState.settledThrough.remote)
+			mic: initTrack('mic', options.initialSamples?.mic ?? 0, options.initialRegions?.mic ?? 0),
+			remote: initTrack(
+				'remote',
+				options.initialSamples?.remote ?? 0,
+				options.initialRegions?.remote ?? 0,
+			),
 		}
 		this.stages = {
 			mic: new LiveStageBuffer(),
@@ -1394,7 +1793,19 @@ export class MeetingBatchCoordinator {
 			getStage: (track) => this.stages[track],
 			resolveSpeaker: options.resolveSpeaker,
 			isEchoBlock: options.isEchoBlock,
-			onPublished: options.onPublished,
+			onPublished: (event) => {
+				options.onPublished(event)
+				if (
+					!event.deduplicated &&
+					event.proposal.owner === 'realtime_take0' &&
+					event.proposal.calibrationStatus === 'pending' &&
+					event.admittedRows.length > 0
+				) {
+					const tr = event.proposal.fence.track
+					this.pendingCalibrations[tr].push(...event.admittedRows)
+					this.maybeScheduleCalibration(tr)
+				}
+			},
 			barrierMaxWaitMs: options.barrierMaxWaitMs ?? BATCH_BARRIER_MAX_WAIT_MS,
 			now: this.now,
 		})
@@ -1411,17 +1822,43 @@ export class MeetingBatchCoordinator {
 		return true
 	}
 
+	private getAuthorizedBatchProvider(): LiveBatchProvider | null {
+		const destinationPolicy = this.opts.getDestinationPolicy()
+		const provider = this.opts.getBatchProvider()
+		if (!provider) return null
+		if (destinationPolicy === 'local_only' && !LOCAL_BATCH_PROVIDER_IDS.has(provider.id)) {
+			return null
+		}
+		return provider
+	}
+
 	pushAuthorizedPcm(track: AudioTrack, pcm16: Int16Array, writtenThrough: number): void {
 		if (this.disposed) return
 		const buf = this.buffers[track]
 		buf.pushAuthorizedPcm(pcm16, writtenThrough, this.opts.getMode())
-		this.maybeScheduleTrack(track)
+		if (this.realtimeStreams[track].length > 0) {
+			this.maybeAdmitRealtimeTrack(track)
+		} else if (!this.sawStreamingOnTrack[track]) {
+			this.maybeScheduleTrack(track)
+		} else if (
+			buf.writtenThrough - buf.settledThrough >= REALTIME_MAX_CHUNK_SAMPLES &&
+			buf.isVerifiedSilence(buf.settledThrough, buf.writtenThrough)
+		) {
+			// Advance quiet gaps between streaming utterances cleanly as zero-block silence
+			this.maybeScheduleTrack(track)
+		} else if (buf.writtenThrough - buf.settledThrough >= BATCH_MAX_CHUNK_SAMPLES) {
+			// Streaming outage safeguard: if > 22s of voiced audio arrived with 0 streaming deltas, let Batch backfill
+			this.maybeScheduleTrack(track)
+		}
 	}
 
 	pushMutedZeroPcm(track: AudioTrack, sampleCount: number, writtenThrough: number): void {
 		if (this.disposed) return
 		const buf = this.buffers[track]
 		buf.pushMutedZeroPcm(sampleCount, writtenThrough)
+		if (this.realtimeStreams[track].length > 0) {
+			this.maybeAdmitRealtimeTrack(track)
+		}
 		this.maybeScheduleTrack(track)
 	}
 
@@ -1443,10 +1880,32 @@ export class MeetingBatchCoordinator {
 	): LiveStageCaption | null {
 		const nowMs = this.now()
 		const buf = this.buffers[track]
-		this.stages[track].pushStableDelta(text, nowMs, meta)
-		this.fallbacks[track].push(text, buf.writtenThrough, streamEpoch)
+		this.sawStreamingOnTrack[track] = true
+		const samplePos = buf.writtenThrough
+		this.stages[track].pushStableDelta(text, nowMs, { ...meta, audioSample: samplePos })
+		this.fallbacks[track].push(text, samplePos, streamEpoch)
+		if (text.trim() && samplePos >= buf.settledThrough) {
+			this.realtimeStreams[track].push({
+				text,
+				audioSample: samplePos,
+				streamEpoch,
+			})
+		}
+		if (this.inFlight[track] && !this.backfillStreamYieldTimers[track]) {
+			this.backfillStreamYieldTimers[track] = setTimeout(() => {
+				this.backfillStreamYieldTimers[track] = null
+				if (this.inFlight[track] && !this.disposed && this.realtimeStreams[track].length > 0) {
+					// Preempt slow backfill cleanly: executeDecision freezes [W, probeEnd) as `unresolved`
+					// and advances W so Workflow A resumes strictly from probeEnd without misattributing outage audio.
+					this.backfillPreempted[track] = true
+					this.regionAborts[track].abort()
+					this.regionAborts[track] = new AbortController()
+				}
+			}, 3_000)
+			this.backfillStreamYieldTimers[track]?.unref?.()
+		}
 		buf.notifyStreamDelta(text)
-		this.maybeScheduleTrack(track)
+		this.maybeAdmitRealtimeTrack(track)
 		return this.stages[track].getSnapshot(nowMs)
 	}
 
@@ -1466,7 +1925,11 @@ export class MeetingBatchCoordinator {
 		if (accepted) {
 			this.stages[track].setSpeakerHint(hint)
 			for (const notify of this.diarWaiters[track]) notify()
-			this.maybeScheduleTrack(track)
+			if (this.realtimeStreams[track].length > 0) {
+				this.maybeAdmitRealtimeTrack(track)
+			} else if (!this.sawStreamingOnTrack[track]) {
+				this.maybeScheduleTrack(track)
+			}
 		}
 		return { accepted, speakerHint: hint }
 	}
@@ -1483,8 +1946,811 @@ export class MeetingBatchCoordinator {
 		}
 	}
 
+	/**
+	 * Workflow A · Fast local Take 0 admission (< 5ms, zero cloud Batch HTTP blocking).
+	 * Fires on reliable speaker switch (>= 2s), sentence punct (>= 6s / >= 24 chars),
+	 * breath pause (>= 450ms after >= 7s), max cap (13s), or lifecycle drain.
+	 */
+	private maybeAdmitRealtimeTrack(
+		track: AudioTrack,
+		options?: {
+			drainUntilSample?: number
+			isEndFlush?: boolean
+			allowedPhases?: readonly CapturePhase[]
+		},
+	): boolean {
+		if (this.disposed || this.realtimeAdmitting[track] || this.inFlight[track]) return false
+		const phase = this.opts.getPhase()
+		const allowedPhases = options?.allowedPhases ?? (['recording'] as const)
+		if (!allowedPhases.includes(phase)) return false
+
+		const buf = this.buffers[track]
+		const W = buf.settledThrough
+		// Drop any stale late deltas strictly behind W
+		while (
+			this.realtimeStreams[track].length > 0 &&
+			this.realtimeStreams[track][0]!.audioSample < W
+		) {
+			this.realtimeStreams[track].shift()
+		}
+		const chunks = this.realtimeStreams[track]
+		if (chunks.length === 0) return false
+
+		const capEnd =
+			options?.drainUntilSample !== undefined
+				? Math.min(buf.writtenThrough, Math.round(options.drainUntilSample))
+				: buf.writtenThrough
+		const spanSamples = Math.max(0, capEnd - W)
+		const combinedText = chunks
+			.map((c) => c.text)
+			.join('')
+			.trim()
+		if (!combinedText) {
+			this.realtimeStreams[track] = []
+			return false
+		}
+
+		let cutSample: number | null = null
+		let triggerReason: BatchTriggerReason | 'realtime_take0' = 'realtime_take0'
+
+		if (options?.isEndFlush || options?.drainUntilSample !== undefined) {
+			cutSample = Math.max(W + 1, capEnd)
+			triggerReason = 'drain'
+		} else {
+			const switchSample = buf.consumePendingDiarSwitchIfReady(
+				REALTIME_DIAR_SWITCH_MIN_BUF_SAMPLES,
+				capEnd,
+			)
+			if (switchSample !== null && chunks.some((c) => c.audioSample <= switchSample)) {
+				cutSample = switchSample
+				triggerReason = 'diar_switch'
+			} else if (
+				SENTENCE_PUNCT_ANY_RE.test(combinedText) &&
+				(spanSamples >= REALTIME_PUNCT_MIN_BUF_SAMPLES ||
+					(spanSamples >= REALTIME_PUNCT_FAST_MIN_BUF_SAMPLES &&
+						Array.from(combinedText).length >= REALTIME_PUNCT_MIN_CHARS))
+			) {
+				cutSample = Math.max(W + 1, capEnd)
+				triggerReason = 'stream_punct'
+			} else if (
+				spanSamples >= REALTIME_BREATH_PAUSE_MIN_BUF_SAMPLES &&
+				buf.getTrailingSilenceDuration(capEnd) >= REALTIME_BREATH_PAUSE_SAMPLES
+			) {
+				cutSample = Math.max(W + 1, capEnd)
+				triggerReason = 'long_pause'
+			} else if (spanSamples >= REALTIME_MAX_CHUNK_SAMPLES) {
+				cutSample = Math.max(
+					W + TIMELINE_SAMPLE_RATE,
+					buf.findLowestEnergyCutInTail(W, capEnd, REALTIME_ENERGY_VALLEY_LOOKBACK_SAMPLES),
+				)
+				triggerReason = 'max_cap'
+			}
+		}
+
+		if (cutSample === null) return false
+
+		// Ensure leading muted spans settle first before admitting authorized text
+		const seg = buf.inspectAuthorizedSegment(W, cutSample, 0)
+		if (seg.kind === 'muted') {
+			const mutedEnd = seg.end
+			const fence: PublishFence = {
+				captureGeneration: this.captureGeneration,
+				track,
+				region: buf.region,
+				requestId: ++this.requestSeq,
+				expectedWatermark: W,
+				allowedPhases,
+			}
+			const mutedProposal: TrackCommitProposal = {
+				fence,
+				loSample: W,
+				hiSample: mutedEnd,
+				nextWatermark: mutedEnd,
+				outcome: 'muted',
+				windowHash: computeCaptureWindowHash({
+					track,
+					region: buf.region,
+					loSample: W,
+					hiSample: mutedEnd,
+					outcome: 'muted',
+				}),
+				destinationPolicy: this.opts.getDestinationPolicy(),
+				plans: [],
+				diarSnapshot: null,
+				committedSuffix: buf.committedSuffix,
+				heldHead: [],
+				committedDisplayText: '',
+				forcedCut: false,
+				triggerReason: 'muted',
+				isDrain: Boolean(options?.isEndFlush),
+			}
+			this.realtimeAdmitting[track] = true
+			const p = this.publisher
+				.enqueue(mutedProposal)
+				.then(() => {})
+				.catch(() => {})
+				.finally(() => {
+					this.realtimeAdmitting[track] = false
+					if (this.realtimeAdmitPromise[track] === p) this.realtimeAdmitPromise[track] = null
+				})
+			this.realtimeAdmitPromise[track] = p
+			return true
+		}
+
+		let effectiveCut = Math.max(W + 1, Math.min(cutSample, seg.segHi))
+		let admittedChunks = chunks.filter((c) => c.audioSample <= effectiveCut)
+		if (admittedChunks.length === 0) {
+			if (options?.isEndFlush || options?.drainUntilSample !== undefined) {
+				const firstSample = chunks[0]!.audioSample
+				if (firstSample <= seg.segHi) {
+					effectiveCut = Math.max(effectiveCut, firstSample)
+					admittedChunks = chunks.filter((c) => c.audioSample <= effectiveCut)
+				}
+			}
+			if (admittedChunks.length === 0) return false
+		}
+
+		const rawAdmitted = admittedChunks
+			.map((c) => c.text)
+			.join('')
+			.trim()
+		if (!rawAdmitted) return false
+
+		const pieces = tokenizeLosslessPieces(rawAdmitted)
+		if (pieces.length === 0) return false
+
+		const pcmLo = W
+		const pcmHi = Math.max(pcmLo + 1, effectiveCut)
+		const est = estimatePieceSpans(pieces, [], [pcmLo, pcmHi])
+		const mode = this.opts.getMode()
+		const diarSnapshot = buf.diarEnabled ? buf.snapshotDiarForWindow([pcmLo, pcmHi]) : null
+		const isMicRoomMode = track === 'mic' && mode === 'mic'
+
+		let relativeStarts: PlannedBlockCommit['relativeStarts'] = []
+		let blockOverlap = false
+
+		if (buf.diarEnabled && diarSnapshot && diarSnapshot.activity.length > 0) {
+			const sweep = sweepAcousticWindow([pcmLo, pcmHi], diarSnapshot, null)
+			const denom = Math.max(1, sweep.denominatorSamples)
+			blockOverlap = sweep.simultaneousSamples > denom * 0.25
+			const soleSorted = [...sweep.soleVoiceSamples.entries()].sort((a, b) => b[1] - a[1])
+
+			const runToVoice = new Map<string, string | null>()
+			for (const [run, v] of diarSnapshot.assignments) {
+				if (v !== null || !runToVoice.has(run)) runToVoice.set(run, v)
+			}
+			const significantVoices = new Set(
+				soleSorted
+					.filter(([, dur]) => dur >= Math.round(0.8 * TIMELINE_SAMPLE_RATE))
+					.map(([v]) => v),
+			)
+			if (significantVoices.size >= 2 && pieces.length >= 2) {
+				const segRuns: Array<{ lo: number; hi: number; voice: string }> = []
+				for (const [aLo, aHi, run] of diarSnapshot.activity) {
+					const v = runToVoice.get(run)
+					if (!v || !significantVoices.has(v)) continue
+					const lo = Math.max(pcmLo, aLo)
+					const hi = Math.min(pcmHi, aHi)
+					if (hi <= lo) continue
+					const prev = segRuns[segRuns.length - 1]
+					if (prev && prev.voice === v) prev.hi = Math.max(prev.hi, hi)
+					else segRuns.push({ lo, hi, voice: v })
+				}
+				const built: PlannedBlockCommit['relativeStarts'] = []
+				for (const sr of segRuns) {
+					let pieceIdx = 0
+					if (built.length > 0) {
+						pieceIdx = est.findIndex(([, eHi]) => eHi > sr.lo)
+						if (pieceIdx < 0) continue
+						const prevAt = built[built.length - 1]!.at
+						if (pieceIdx <= prevAt) continue
+					}
+					if (built.length > 0 && built[built.length - 1]!.voice === sr.voice) continue
+					built.push({
+						at: pieceIdx,
+						voice: sr.voice,
+						confidence: blockOverlap ? 0.65 : 0.85,
+						flags: blockOverlap ? ['overlap'] : [],
+					})
+				}
+				if (built.length >= 2) {
+					relativeStarts = built
+				}
+			}
+
+			if (relativeStarts.length === 0) {
+				const flags: Array<'uncovered' | 'overlap' | 'low_margin' | 'ambiguous'> = []
+				if (blockOverlap) flags.push('overlap')
+				let voice: string | null
+				let confidence = 0.85
+				if (soleSorted[0] && soleSorted[0][1] > 0) {
+					voice = soleSorted[0][0]
+					if (blockOverlap) {
+						flags.push('ambiguous')
+						confidence = 0.55
+					}
+				} else {
+					voice = buf.getCurrentSpeakerHint()
+					if (!voice) {
+						flags.push(blockOverlap ? 'ambiguous' : 'uncovered')
+						confidence = 0.45
+					}
+				}
+				const speakerOverride = isMicRoomMode && !voice ? ROOM_MIC_UNKNOWN_SPEAKER : undefined
+				relativeStarts = [
+					{
+						at: 0,
+						voice,
+						...(speakerOverride ? { speakerOverride } : {}),
+						confidence,
+						flags,
+					},
+				]
+			}
+		} else {
+			const voice = buf.diarEnabled ? buf.getCurrentSpeakerHint() : null
+			const speakerOverride = isMicRoomMode && !voice ? ROOM_MIC_UNKNOWN_SPEAKER : undefined
+			relativeStarts = [
+				{
+					at: 0,
+					voice,
+					...(speakerOverride ? { speakerOverride } : {}),
+					confidence: voice ? 0.8 : 0.5,
+					flags: voice ? [] : ['uncovered'],
+				},
+			]
+		}
+
+		const plan: PlannedBlockCommit = {
+			track,
+			region: buf.region,
+			pcm: [pcmLo, pcmHi],
+			pieces,
+			est,
+			relativeStarts,
+			overlap: blockOverlap,
+			forcedCut: triggerReason === 'max_cap',
+		}
+
+		const destinationPolicy = this.opts.getDestinationPolicy()
+		const hasCalibrator = this.getAuthorizedBatchProvider() !== null
+		const fence: PublishFence = {
+			captureGeneration: this.captureGeneration,
+			track,
+			region: buf.region,
+			requestId: ++this.requestSeq,
+			expectedWatermark: W,
+			allowedPhases,
+		}
+		const newSuffix: SeamTokenEvidence[] = pieces.map((piece, idx) => ({
+			track,
+			speakerHint: null,
+			normText: normalizeDisplayMatch(piece),
+			loSample: est[idx]![0],
+			hiSample: est[idx]![1],
+			piece,
+		}))
+		const suffixFloor = pcmHi - 8 * TIMELINE_SAMPLE_RATE
+		const nextSuffix = [...buf.committedSuffix, ...newSuffix]
+			.filter((t) => t.hiSample >= suffixFloor)
+			.slice(-160)
+
+		const proposal: TrackCommitProposal = {
+			fence,
+			loSample: pcmLo,
+			hiSample: pcmHi,
+			nextWatermark: pcmHi,
+			outcome: 'committed',
+			windowHash: computeCaptureWindowHash({
+				track,
+				region: buf.region,
+				loSample: pcmLo,
+				hiSample: pcmHi,
+				outcome: 'committed',
+				plans: [plan],
+			}),
+			destinationPolicy,
+			calibrationStatus: hasCalibrator ? 'pending' : 'done',
+			owner: 'realtime_take0',
+			admittedCutSample: pcmHi,
+			plans: [plan],
+			diarSnapshot,
+			committedSuffix: nextSuffix,
+			heldHead: [],
+			committedDisplayText: rawAdmitted,
+			forcedCut: triggerReason === 'max_cap',
+			triggerReason,
+			isDrain: Boolean(options?.isEndFlush),
+		}
+
+		// Consume realtimeStreams & fallback ONLY after SQLite publish succeeds
+		const admittedSet = new Set(admittedChunks)
+		buf.markAttempted(pcmHi)
+		this.realtimeAdmitting[track] = true
+		const p = this.publisher
+			.enqueue(proposal)
+			.then((evt) => {
+				if (evt) {
+					this.realtimeStreams[track] = this.realtimeStreams[track].filter(
+						(c) => !admittedSet.has(c),
+					)
+					this.fallbacks[track].discardThrough(evt.proposal.nextWatermark)
+				}
+			})
+			.catch(() => {})
+			.finally(() => {
+				this.realtimeAdmitting[track] = false
+				if (this.realtimeAdmitPromise[track] === p) this.realtimeAdmitPromise[track] = null
+			})
+		this.realtimeAdmitPromise[track] = p
+		return true
+	}
+
+	/**
+	 * Workflow B1 · Async background calibration scheduler (never blocks Workflow A).
+	 * Enforces progress-checked scheduling and bounded backoff so unavailable writers or
+	 * cooldown states can NEVER enter a microtask spin loop.
+	 */
+	private maybeScheduleCalibration(track: AudioTrack, force = false): void {
+		if (this.disposed || this.drainingCalibration || this.opts.isDiscarded()) return
+		if (this.calibrationInFlight[track]) return
+		const queue = this.pendingCalibrations[track]
+		if (queue.length === 0) {
+			this.clearCalibrationTimer(track)
+			return
+		}
+		if (!this.getAuthorizedBatchProvider()) return
+
+		if (this.isProviderOnCooldown()) {
+			const delay = Math.max(CALIBRATION_RETRY_BACKOFF_MS, this.cooldownUntilMs - this.now() + 50)
+			if (!this.calibrationTimers[track]) {
+				this.calibrationTimers[track] = setTimeout(() => {
+					this.calibrationTimers[track] = null
+					this.maybeScheduleCalibration(track, true)
+				}, delay)
+				this.calibrationTimers[track]?.unref?.()
+			}
+			return
+		}
+
+		const first = queue[0]!
+		const last = queue[queue.length - 1]!
+		const totalSpan = Math.max(0, last.pcm[1] - first.pcm[0])
+		const speakerSwitched = queue.some((r) => r.speaker !== first.speaker)
+		const readyNow =
+			force ||
+			queue.length >= 2 ||
+			totalSpan >= CALIBRATION_BATCH_MIN_SPAN_SAMPLES ||
+			speakerSwitched
+
+		if (!readyNow) {
+			if (!this.calibrationTimers[track]) {
+				this.calibrationTimers[track] = setTimeout(() => {
+					this.calibrationTimers[track] = null
+					this.maybeScheduleCalibration(track, true)
+				}, CALIBRATION_IDLE_SETTLE_MS)
+				this.calibrationTimers[track]?.unref?.()
+			}
+			return
+		}
+
+		this.clearCalibrationTimer(track)
+		let madeProgress = false
+		const task = this.runCalibrationBatch(track)
+			.then((progressed) => {
+				madeProgress = progressed
+			})
+			.catch(() => {
+				madeProgress = false
+			})
+			.finally(() => {
+				if (this.calibrationInFlight[track] === task) {
+					this.calibrationInFlight[track] = null
+				}
+				if (
+					this.disposed ||
+					this.drainingCalibration ||
+					this.pendingCalibrations[track].length === 0
+				) {
+					return
+				}
+				if (madeProgress && !this.isProviderOnCooldown()) {
+					this.maybeScheduleCalibration(track, force)
+				} else if (!this.calibrationTimers[track]) {
+					const delay = Math.max(
+						CALIBRATION_RETRY_BACKOFF_MS,
+						this.cooldownUntilMs > 0 ? this.cooldownUntilMs - this.now() + 50 : 0,
+					)
+					this.calibrationTimers[track] = setTimeout(() => {
+						this.calibrationTimers[track] = null
+						this.maybeScheduleCalibration(track, true)
+					}, delay)
+					this.calibrationTimers[track]?.unref?.()
+				}
+			})
+		this.calibrationInFlight[track] = task
+	}
+
+	private clearCalibrationTimer(track: AudioTrack): void {
+		const timer = this.calibrationTimers[track]
+		if (timer) {
+			clearTimeout(timer)
+			this.calibrationTimers[track] = null
+		}
+	}
+
+	private async runCalibrationBatch(track: AudioTrack): Promise<boolean> {
+		if (this.disposed || this.opts.isDiscarded()) return false
+		const queue = this.pendingCalibrations[track]
+		if (queue.length === 0) return false
+
+		const provider = this.getAuthorizedBatchProvider()
+		if (!provider || this.isProviderOnCooldown()) return false
+
+		// Pack strictly contiguous same-region rows up to <= 28s (never bridge across an already-calibrated gap!)
+		const batch: AdmittedCalibrationRow[] = []
+		const first = queue[0]!
+		for (const row of queue) {
+			if (row.region !== first.region) break
+			const prev = batch[batch.length - 1]
+			if (prev) {
+				if (row.windowKey.loSample > prev.windowKey.hiSample) break
+				if (row.pcm[1] - first.pcm[0] > CALIBRATION_BATCH_MAX_SPAN_SAMPLES) break
+			}
+			batch.push(row)
+		}
+		if (batch.length === 0) return false
+
+		const writer = this.opts.getWavWriter(track)
+		if (!writer || writer.isBroken) {
+			this.pendingCalibrations[track].splice(0, batch.length)
+			this.opts.vault.updateCaptureJournalCalibration(
+				this.meetingId,
+				batch.map((r) => r.windowKey),
+				{ status: 'failed', incrementRetry: true },
+			)
+			return false
+		}
+
+		const buf = this.buffers[track]
+		const batchLo = batch[0]!.pcm[0]
+		const batchHi = batch[batch.length - 1]!.pcm[1]
+		const seg = buf.inspectAuthorizedSegment(batchLo, batchHi, BATCH_LEFT_CONTEXT_SAMPLES)
+		if (seg.kind === 'muted') {
+			this.pendingCalibrations[track].splice(0, batch.length)
+			this.opts.vault.updateCaptureJournalCalibration(
+				this.meetingId,
+				batch.map((r) => r.windowKey),
+				{ status: 'done' },
+			)
+			return true
+		}
+		const isLocalProvider = LOCAL_BATCH_PROVIDER_IDS.has(provider.id)
+		const sendLo = seg.sendLo
+		// Clamp cloud read window strictly within committed settledThrough so every byte sent to cloud is positively authorized
+		const rightBound = isLocalProvider ? buf.writtenThrough : buf.settledThrough
+		const sendHi = Math.min(rightBound, seg.segHi + BATCH_RIGHT_CONTEXT_SAMPLES)
+		if (sendHi <= sendLo) {
+			this.pendingCalibrations[track].splice(0, batch.length)
+			this.opts.vault.updateCaptureJournalCalibration(
+				this.meetingId,
+				batch.map((r) => r.windowKey),
+				{ status: 'failed', incrementRetry: true },
+			)
+			return false
+		}
+
+		if (
+			!isLocalProvider &&
+			!this.opts.vault.isCloudAudioAllowedForMeeting(this.meetingId, {
+				track,
+				loSample: sendLo,
+				hiSample: sendHi,
+				requirePositiveJournal: true,
+			})
+		) {
+			this.pendingCalibrations[track].splice(0, batch.length)
+			this.opts.vault.updateCaptureJournalCalibration(
+				this.meetingId,
+				batch.map((r) => r.windowKey),
+				{ status: 'skipped_fenced' },
+			)
+			return true
+		}
+
+		const audioMs = Math.round(((sendHi - sendLo) * 1000) / TIMELINE_SAMPLE_RATE)
+		const modelLabel = provider.modelName ?? provider.id
+		const telemetryId = this.opts.onTelemetry?.({
+			status: 'running',
+			label: `Batch 精校 (${track === 'mic' ? '我' : '远端'})`,
+			detail: `${(audioMs / 1000).toFixed(1)}s · ${batch.length} 段`,
+			model: modelLabel,
+		})
+		const t0 = performance.now()
+		let telemetryClosed = false
+		const closeTelemetry = (info: {
+			status: 'ok' | 'fallback' | 'error'
+			label: string
+			detail?: string
+		}) => {
+			if (telemetryClosed) return
+			telemetryClosed = true
+			this.opts.onTelemetry?.({
+				...(telemetryId ? { id: telemetryId } : {}),
+				status: info.status,
+				label: info.label,
+				detail: info.detail,
+				model: modelLabel,
+				latencyMs: Math.round(performance.now() - t0),
+			})
+		}
+
+		const mode = this.opts.getMode()
+		const diarForBatch = track === 'remote' || mode === 'mic'
+		let res: BatchWindowResult | null = null
+		let lastErr: string | null = null
+
+		try {
+			const slice = await readOpenWavSampleSliceAsync({
+				filePath: writer.path,
+				loSample: sendLo,
+				hiSample: sendHi,
+				publishedSamples: buf.writtenThrough,
+			})
+			const wavBytes = slice.wavBuffer.byteLength
+			const hotwordBase = this.opts.getHotwordsBase()
+			const hotwords = buildBilingualSafeHotwords({
+				rawHotwords: hotwordBase.rawTerms,
+				attendeeChineseNames: hotwordBase.attendeeNames.filter((n) => /[\u4e00-\u9fff]/.test(n)),
+				dominantScript: buf.completedWindows < 2 ? 'neutral' : buf.getDominantScript(),
+			})
+
+			// 18s deadline + 1 fast automatic retry on transient/aborted error
+			for (let attempt = 0; attempt < 2; attempt++) {
+				if (this.disposed || this.opts.isDiscarded()) break
+				const controller = new AbortController()
+				this.calibrationAborts[track] = controller
+				const timer = setTimeout(() => controller.abort(), this.batchDeadlineMs)
+				timer.unref?.()
+				try {
+					res = await provider.transcribeBuffer({
+						audioBuffer: slice.wavBuffer,
+						mimeType: 'audio/wav',
+						hotwords,
+						enableDiarization: diarForBatch,
+						timeoutMs: this.batchDeadlineMs,
+						signal: controller.signal,
+					})
+					this.recordProviderSuccess()
+					break
+				} catch (err) {
+					const retryable =
+						attempt === 0 &&
+						!(
+							err instanceof BatchSttError &&
+							(err.kind === 'auth' || err.kind === 'invalid_input' || err.kind === 'rate_limited')
+						)
+					if (retryable && !this.disposed && !this.opts.isDiscarded()) {
+						await new Promise((r) => setTimeout(r, BATCH_TRANSIENT_RETRY_DELAY_MS))
+						continue
+					}
+					lastErr = this.recordProviderError(err)
+					break
+				} finally {
+					clearTimeout(timer)
+					if (this.calibrationAborts[track] === controller) {
+						this.calibrationAborts[track] = null
+					}
+				}
+			}
+
+			if (this.disposed || this.opts.isDiscarded()) {
+				closeTelemetry({
+					status: 'ok',
+					label: `Batch 精校已中止 (${track === 'mic' ? '我' : '远端'})`,
+					detail: '会话已结束',
+				})
+				return false
+			}
+
+			if (!res) {
+				const uniqueKeys = batch.map((r) => r.windowKey)
+				for (const r of batch) r.retryCount += 1
+				const exhausted = batch.every((r) => r.retryCount >= 3)
+				this.opts.vault.updateCaptureJournalCalibration(this.meetingId, uniqueKeys, {
+					status: exhausted ? 'failed' : 'retrying',
+					incrementRetry: true,
+				})
+				if (exhausted) {
+					this.pendingCalibrations[track].splice(0, batch.length)
+				}
+				closeTelemetry({
+					status: 'error',
+					label: `Batch 精校待重试 (${track === 'mic' ? '我' : '远端'})`,
+					detail: lastErr ?? 'request_failed',
+				})
+				return exhausted
+			}
+
+			const fencedIds = this.opts.vault.getCalibrationFencedTurnIds(this.meetingId, batch)
+			const diarSnapshot = buf.diarEnabled ? buf.snapshotDiarForWindow([sendLo, sendHi]) : null
+			const planned = planBatchCalibrationForTurns({
+				targets: batch.map((r) => ({ ...r, fenced: fencedIds.has(r.turnId) })),
+				mode,
+				sendLo,
+				sendHi,
+				phrases: res.phrases,
+				timingMode: res.timingMode,
+				diarSnapshot,
+				diarEnabledForTrack: buf.diarEnabled,
+				committedSuffix: this.calibrationCommittedSuffix[track],
+				isAcousticSilence: (lo, hi) => buf.isVerifiedSilence(lo, hi),
+			})
+			this.calibrationCommittedSuffix[track] = planned.committedSuffix
+
+			const uncoveredSet = new Set(planned.uncoveredTurnIds)
+			const fencedSet = new Set(planned.fencedTurnIds)
+
+			let updatedTurns: TranscriptTurn[] = []
+			let skippedTurnIds: string[] = []
+			let revision = 0
+			if (planned.updates.length > 0) {
+				const committed = this.opts.vault.applyBatchCalibrationEdits(this.meetingId, {
+					updates: planned.updates.map((u) => ({
+						...u,
+						provider: provider.id,
+						model: modelLabel,
+					})),
+					resolveSpeaker: this.opts.resolveSpeaker,
+					deferDerived: true,
+				})
+				updatedTurns = committed.updatedTurns
+				skippedTurnIds = committed.skippedTurnIds
+				revision = committed.revision
+			}
+
+			const updatedIdSet = new Set(updatedTurns.map((t) => t.id))
+			const skippedIdSet = new Set([...fencedSet, ...skippedTurnIds])
+			const retryRows: AdmittedCalibrationRow[] = []
+			const windowStatuses = new Map<
+				string,
+				{
+					window: AdmittedCalibrationRow['windowKey']
+					status: 'done' | 'skipped_fenced' | 'retrying' | 'failed'
+					incrementRetry: boolean
+				}
+			>()
+
+			for (const row of batch) {
+				const wKey = `${row.windowKey.track}:${row.windowKey.region}:${row.windowKey.loSample}:${row.windowKey.hiSample}`
+				const cur = windowStatuses.get(wKey)
+				let rowStatus: 'done' | 'skipped_fenced' | 'retrying' | 'failed' = 'done'
+				let incRetry = false
+				if (uncoveredSet.has(row.turnId)) {
+					row.retryCount += 1
+					incRetry = true
+					if (row.retryCount >= 3) {
+						rowStatus = 'failed'
+					} else {
+						rowStatus = 'retrying'
+						retryRows.push(row)
+					}
+				} else if (!updatedIdSet.has(row.turnId) && skippedIdSet.has(row.turnId)) {
+					rowStatus = 'skipped_fenced'
+				}
+				if (!cur) {
+					windowStatuses.set(wKey, {
+						window: row.windowKey,
+						status: rowStatus,
+						incrementRetry: incRetry,
+					})
+				} else if (
+					rowStatus === 'failed' ||
+					(rowStatus === 'retrying' && cur.status !== 'failed')
+				) {
+					cur.status = rowStatus
+					cur.incrementRetry = cur.incrementRetry || incRetry
+				} else if (rowStatus === 'done' && cur.status === 'skipped_fenced') {
+					cur.status = 'done'
+				}
+			}
+
+			this.pendingCalibrations[track].splice(0, batch.length)
+			if (retryRows.length > 0) {
+				this.pendingCalibrations[track].unshift(...retryRows)
+			}
+
+			for (const ws of windowStatuses.values()) {
+				this.opts.vault.updateCaptureJournalCalibration(this.meetingId, [ws.window], {
+					status: ws.status,
+					incrementRetry: ws.incrementRetry,
+				})
+			}
+
+			const latencyMs = Math.round(performance.now() - t0)
+			closeTelemetry({
+				status: uncoveredSet.size > 0 && updatedTurns.length === 0 ? 'error' : 'ok',
+				label:
+					updatedTurns.length > 0
+						? `Batch 精校完成 (${track === 'mic' ? '我' : '远端'})`
+						: uncoveredSet.size > 0
+							? `Batch 覆盖不足待重试 (${track === 'mic' ? '我' : '远端'})`
+							: `Batch 精校跳过 (${track === 'mic' ? '我' : '远端'})`,
+				detail: `${updatedTurns.length} 段 · ${(audioMs / 1000).toFixed(1)}s`,
+			})
+
+			if (updatedTurns.length > 0 || skippedTurnIds.length > 0) {
+				this.opts.onCalibrated?.({
+					track,
+					revision,
+					updatedTurns,
+					skippedTurnIds,
+					providerId: provider.id,
+					providerModel: modelLabel,
+					latencyMs,
+					audioMs,
+					inputBytes: wavBytes,
+				})
+			}
+			return retryRows.length < batch.length
+		} catch (err) {
+			closeTelemetry({
+				status: 'error',
+				label: `Batch 精校异常 (${track === 'mic' ? '我' : '远端'})`,
+				detail: err instanceof Error ? err.message.slice(0, 120) : String(err),
+			})
+			return false
+		} finally {
+			if (!telemetryClosed) {
+				closeTelemetry({
+					status: 'error',
+					label: `Batch 精校未完成 (${track === 'mic' ? '我' : '远端'})`,
+				})
+			}
+		}
+	}
+
+	async drainCalibrationAll(): Promise<void> {
+		this.drainingCalibration = true
+		try {
+			for (const tr of ['remote', 'mic'] as const) {
+				this.clearCalibrationTimer(tr)
+				if (this.calibrationInFlight[tr]) {
+					await this.calibrationInFlight[tr]?.catch(() => {})
+				}
+				let guard = 0
+				while (
+					!this.disposed &&
+					!this.opts.isDiscarded() &&
+					this.pendingCalibrations[tr].length > 0 &&
+					guard < 16
+				) {
+					guard += 1
+					let progressed = false
+					const task = this.runCalibrationBatch(tr)
+						.then((ok) => {
+							progressed = ok
+						})
+						.catch(() => {
+							progressed = false
+						})
+						.finally(() => {
+							if (this.calibrationInFlight[tr] === task) {
+								this.calibrationInFlight[tr] = null
+							}
+						})
+					this.calibrationInFlight[tr] = task
+					await task
+					if (!progressed) break
+				}
+			}
+		} finally {
+			this.drainingCalibration = false
+		}
+	}
+
 	maybeScheduleTrack(track: AudioTrack): void {
-		if (this.disposed || this.inFlight[track]) return
+		if (this.disposed || this.inFlight[track] || this.realtimeAdmitting[track]) return
 		const phase = this.opts.getPhase()
 		if (phase !== 'recording') return
 		const buf = this.buffers[track]
@@ -1500,8 +2766,14 @@ export class MeetingBatchCoordinator {
 				if (this.inFlight[track] === task) {
 					this.inFlight[track] = null
 				}
-				// Re-check immediately against latest W in case backlog accumulated while in flight
-				if (!this.disposed && this.opts.getPhase() === 'recording') {
+				if (this.backfillStreamYieldTimers[track]) {
+					clearTimeout(this.backfillStreamYieldTimers[track]!)
+					this.backfillStreamYieldTimers[track] = null
+				}
+				if (this.disposed || this.opts.getPhase() !== 'recording') return
+				if (this.realtimeStreams[track].length > 0) {
+					this.maybeAdmitRealtimeTrack(track)
+				} else {
 					this.maybeScheduleTrack(track)
 				}
 			})
@@ -1510,8 +2782,9 @@ export class MeetingBatchCoordinator {
 
 	/**
 	 * Bounded chunked drain for lifecycle transitions (pause / modeSwitch / stop).
-	 * Freezes current writtenThrough, cancels non-drain in-flight calls on the closing region,
-	 * settles all remaining [W, endSample) in <= 35s chunks, flushes barrier, clears stage, and opens next region.
+	 * 1. Flushes any buffered Workflow A realtime streaming text immediately into Take 0.
+	 * 2. Settles any remaining un-admitted WAV tail (local_only / stream-outage) via Batch backfill.
+	 * 3. Flushes publisher barrier, clears stage, and opens next region.
 	 */
 	async drainTrack(track: AudioTrack, allowedPhases: readonly CapturePhase[]): Promise<void> {
 		if (this.disposed) return
@@ -1519,13 +2792,36 @@ export class MeetingBatchCoordinator {
 		const frozenEnd = buf.writtenThrough
 
 		// Abort any stale non-drain live probe on this region and wait for its slot to settle
+		this.backfillPreempted[track] = false
+		if (this.backfillStreamYieldTimers[track]) {
+			clearTimeout(this.backfillStreamYieldTimers[track]!)
+			this.backfillStreamYieldTimers[track] = null
+		}
 		this.regionAborts[track].abort()
 		this.regionAborts[track] = new AbortController()
 		const existing = this.inFlight[track]
 		if (existing) {
 			await existing.catch(() => {})
 		}
+		if (this.realtimeAdmitPromise[track]) {
+			this.publisher.flushAll()
+			await this.realtimeAdmitPromise[track]?.catch(() => {})
+		}
 
+		// Step 1: Flush remaining Workflow A realtime streaming text synchronously into Take 0
+		if (this.realtimeStreams[track].length > 0) {
+			this.maybeAdmitRealtimeTrack(track, {
+				drainUntilSample: frozenEnd,
+				isEndFlush: true,
+				allowedPhases,
+			})
+			this.publisher.flushAll()
+			if (this.realtimeAdmitPromise[track]) {
+				await this.realtimeAdmitPromise[track]?.catch(() => {})
+			}
+		}
+
+		// Step 2: Settle any remaining uncovered WAV tail (e.g. local_only or streaming outage)
 		let safetyGuard = 0
 		while (!this.disposed && !this.opts.isDiscarded() && buf.settledThrough < frozenEnd) {
 			safetyGuard += 1
@@ -1539,13 +2835,13 @@ export class MeetingBatchCoordinator {
 			})
 			if (!decision) break
 			await this.executeDecision(track, decision, allowedPhases, { isDrain: true }).catch(() => {})
-			// Safety guarantee: prevent any loop stall if an external fence blocked advancement
 			if (buf.settledThrough <= prevW) break
 		}
 
 		this.publisher.flushAll()
 		this.stages[track].clear()
 		this.fallbacks[track].clear()
+		this.realtimeStreams[track] = []
 		buf.openNextRegion()
 	}
 
@@ -1557,8 +2853,37 @@ export class MeetingBatchCoordinator {
 		this.publisher.flushAll()
 	}
 
+	/**
+	 * Cancel and join any in-flight live Workflow-B1 calibration requests so post-seal
+	 * finalizeTask recovery never races or duplicates HTTP calls against a disposed coordinator.
+	 */
+	async cancelAndAwaitCalibration(): Promise<void> {
+		this.drainingCalibration = true
+		this.disposed = true
+		this.clearCalibrationTimer('mic')
+		this.clearCalibrationTimer('remote')
+		this.calibrationAborts.mic?.abort()
+		this.calibrationAborts.remote?.abort()
+		await Promise.all([
+			this.calibrationInFlight.mic?.catch(() => {}),
+			this.calibrationInFlight.remote?.catch(() => {}),
+		])
+	}
+
 	dispose(): void {
 		this.disposed = true
+		this.backfillPreempted.mic = false
+		this.backfillPreempted.remote = false
+		this.clearCalibrationTimer('mic')
+		this.clearCalibrationTimer('remote')
+		this.calibrationAborts.mic?.abort()
+		this.calibrationAborts.remote?.abort()
+		for (const tr of ['mic', 'remote'] as const) {
+			if (this.backfillStreamYieldTimers[tr]) {
+				clearTimeout(this.backfillStreamYieldTimers[tr]!)
+				this.backfillStreamYieldTimers[tr] = null
+			}
+		}
 		this.regionAborts.mic.abort()
 		this.regionAborts.remote.abort()
 		this.publisher.dispose()
@@ -1689,19 +3014,12 @@ export class MeetingBatchCoordinator {
 		this.publisher.markTrackInFlight(track, decision.loSample)
 
 		const regionSignal = this.regionAborts[track].signal
-		const deadlineController = new AbortController()
-		const deadlineTimer = setTimeout(() => deadlineController.abort(), this.batchDeadlineMs)
-		deadlineTimer.unref?.()
-		const onRegionAbort = () => deadlineController.abort()
-		regionSignal.addEventListener('abort', onRegionAbort, { once: true })
-
 		const t0 = performance.now()
-		let provider = this.opts.getBatchProvider()
-		// Fail-closed privacy guard: local_only NEVER invokes cloud batch providers
+		let provider = this.getAuthorizedBatchProvider()
 		if (
-			destinationPolicy === 'local_only' &&
 			provider &&
-			!LOCAL_BATCH_PROVIDER_IDS.has(provider.id)
+			!LOCAL_BATCH_PROVIDER_IDS.has(provider.id) &&
+			!this.opts.vault.isCloudAudioAllowedForMeeting(this.meetingId)
 		) {
 			provider = null
 		}
@@ -1714,6 +3032,24 @@ export class MeetingBatchCoordinator {
 		const audioMs = Math.round(
 			((decision.probeEnd - decision.sendLo) * 1000) / TIMELINE_SAMPLE_RATE,
 		)
+		let telemetryId: string | undefined
+		let telemetryClosed = false
+		const closeTelemetry = (info: {
+			status: 'ok' | 'fallback' | 'error'
+			label: string
+			detail?: string
+		}) => {
+			if (!telemetryId || telemetryClosed) return
+			telemetryClosed = true
+			this.opts.onTelemetry?.({
+				id: telemetryId,
+				status: info.status,
+				label: info.label,
+				detail: info.detail,
+				model: provider?.modelName ?? provider?.id,
+				latencyMs: Math.round(performance.now() - t0),
+			})
+		}
 
 		try {
 			const writer = this.opts.getWavWriter(track)
@@ -1737,38 +3073,91 @@ export class MeetingBatchCoordinator {
 						),
 						dominantScript: buf.completedWindows < 2 ? 'neutral' : buf.getDominantScript(),
 					})
-					this.opts.onTelemetry?.({
+					telemetryId = this.opts.onTelemetry?.({
 						status: 'running',
 						label: `Batch 精校 (${track === 'mic' ? '我' : '远端'})`,
 						detail: `${(audioMs / 1000).toFixed(1)}s · ${decision.reason}`,
 						model: provider.modelName ?? provider.id,
 					})
-					const [res] = await Promise.all([
-						provider.transcribeBuffer({
-							audioBuffer: slice.wavBuffer,
-							mimeType: 'audio/wav',
-							hotwords,
-							enableDiarization: diarForBatch,
-							timeoutMs: this.batchDeadlineMs,
-							signal: deadlineController.signal,
-						}),
-						this.waitForDiarCoverage(
-							track,
-							decision.loSample,
-							decision.probeEnd,
-							deadlineController.signal,
-							isDrain,
-						),
-					])
-					batchResult = res
-					this.recordProviderSuccess()
+
+					for (let attempt = 0; attempt < 2; attempt++) {
+						const deadlineController = new AbortController()
+						const deadlineTimer = setTimeout(() => deadlineController.abort(), this.batchDeadlineMs)
+						deadlineTimer.unref?.()
+						const onRegionAbort = () => deadlineController.abort()
+						regionSignal.addEventListener('abort', onRegionAbort, { once: true })
+						try {
+							const [res] = await Promise.all([
+								provider.transcribeBuffer({
+									audioBuffer: slice.wavBuffer,
+									mimeType: 'audio/wav',
+									hotwords,
+									enableDiarization: diarForBatch,
+									timeoutMs: this.batchDeadlineMs,
+									signal: deadlineController.signal,
+								}),
+								this.waitForDiarCoverage(
+									track,
+									decision.loSample,
+									decision.probeEnd,
+									deadlineController.signal,
+									isDrain,
+								),
+							])
+							batchResult = res
+							this.recordProviderSuccess()
+							break
+						} catch (err) {
+							if (this.recoveryProbeInFlight) this.recoveryProbeInFlight = false
+							if (regionSignal.aborted && !isDrain) {
+								if (this.backfillPreempted[track]) {
+									this.backfillPreempted[track] = false
+									batchError = 'streaming_recovered_preempt'
+									break
+								}
+								closeTelemetry({
+									status: 'ok',
+									label: `Batch 已被收口接管 (${track === 'mic' ? '我' : '远端'})`,
+									detail: 'drain_superseded',
+								})
+								return
+							}
+							const retryable =
+								attempt === 0 &&
+								!(
+									err instanceof BatchSttError &&
+									(err.kind === 'auth' ||
+										err.kind === 'invalid_input' ||
+										err.kind === 'rate_limited')
+								)
+							if (retryable && !this.disposed && !regionSignal.aborted) {
+								await new Promise((r) => setTimeout(r, BATCH_TRANSIENT_RETRY_DELAY_MS))
+								continue
+							}
+							batchError = this.recordProviderError(err)
+							break
+						} finally {
+							clearTimeout(deadlineTimer)
+							regionSignal.removeEventListener('abort', onRegionAbort)
+						}
+					}
 				} catch (err) {
 					if (this.recoveryProbeInFlight) this.recoveryProbeInFlight = false
-					// If region aborted during drain/pause, exit silently without writing unresolved
 					if (regionSignal.aborted && !isDrain) {
-						return
+						if (this.backfillPreempted[track]) {
+							this.backfillPreempted[track] = false
+							batchError = 'streaming_recovered_preempt'
+						} else {
+							closeTelemetry({
+								status: 'ok',
+								label: `Batch 已被收口接管 (${track === 'mic' ? '我' : '远端'})`,
+								detail: 'drain_superseded',
+							})
+							return
+						}
+					} else {
+						batchError = this.recordProviderError(err)
 					}
-					batchError = this.recordProviderError(err)
 				}
 			} else {
 				batchError = !provider
@@ -1778,16 +3167,30 @@ export class MeetingBatchCoordinator {
 					: onCooldown
 						? 'provider_cooldown'
 						: 'wav_writer_unavailable'
-				await this.waitForDiarCoverage(
-					track,
-					decision.loSample,
-					decision.probeEnd,
-					deadlineController.signal,
-					isDrain,
-				)
+				const waitController = new AbortController()
+				const onRegionAbort = () => waitController.abort()
+				regionSignal.addEventListener('abort', onRegionAbort, { once: true })
+				try {
+					await this.waitForDiarCoverage(
+						track,
+						decision.loSample,
+						decision.probeEnd,
+						waitController.signal,
+						isDrain,
+					)
+				} finally {
+					regionSignal.removeEventListener('abort', onRegionAbort)
+				}
 			}
 
-			if (!this.checkFence(fence)) return
+			if (!this.checkFence(fence)) {
+				closeTelemetry({
+					status: 'ok',
+					label: `Batch 已过时忽略 (${track === 'mic' ? '我' : '远端'})`,
+					detail: 'fence_superseded',
+				})
+				return
+			}
 
 			const latencyMs = Math.round(performance.now() - t0)
 			const diarSnapshot = buf.diarEnabled
@@ -1812,11 +3215,24 @@ export class MeetingBatchCoordinator {
 					heldHead: buf.heldHead,
 					forceCut: decision.forceCut,
 					isEndFlush: decision.isEndFlush,
+					isAcousticSilence: (lo, hi) => buf.isVerifiedSilence(lo, hi),
 				})
+			} else if (batchError === 'streaming_recovered_preempt') {
+				planResult = {
+					outcome: 'unresolved',
+					nextWatermark: decision.probeEnd,
+					forcedCut: false,
+					blocks: [],
+					committedSuffix: [...buf.committedSuffix],
+					heldHead: [],
+					committedDisplayText: '',
+					reason: batchError,
+				}
+				triggerReason = 'error'
 			} else {
 				// Degraded path: route FallbackStreamBuffer through the exact same planner & dedup rules
 				const fallbackChunks = this.fallbacks[track].peekRange(expectedWatermark, decision.probeEnd)
-				if (fallbackChunks.length > 0 && !this.fallbacks[track].hasOverflowed()) {
+				if (fallbackChunks.length > 0 && !this.fallbacks[track].hasOverflowed(expectedWatermark)) {
 					planResult = planFallbackStreamCommit({
 						track,
 						mode,
@@ -1846,12 +3262,10 @@ export class MeetingBatchCoordinator {
 
 			if (planResult.outcome === 'hold') {
 				buf.heldHead = planResult.heldHead
-				this.opts.onTelemetry?.({
+				closeTelemetry({
 					status: 'ok',
 					label: `Batch 等待句尾闭合 (${track === 'mic' ? '我' : '远端'})`,
 					detail: `${(audioMs / 1000).toFixed(1)}s · 水位保持`,
-					model: provider?.modelName ?? provider?.id,
-					latencyMs,
 				})
 				return
 			}
@@ -1871,6 +3285,8 @@ export class MeetingBatchCoordinator {
 					plans: planResult.blocks,
 				}),
 				destinationPolicy,
+				calibrationStatus: 'done',
+				owner: 'batch',
 				plans: planResult.blocks,
 				diarSnapshot,
 				committedSuffix: planResult.committedSuffix,
@@ -1887,15 +3303,14 @@ export class MeetingBatchCoordinator {
 				isDrain,
 			}
 
-			this.opts.onTelemetry?.({
-				status:
-					planResult.outcome === 'committed'
-						? triggerReason === 'fallback'
-							? 'fallback'
-							: 'ok'
-						: planResult.outcome === 'unresolved'
-							? 'error'
-							: 'ok',
+			const finalTelemetry = {
+				status: (planResult.outcome === 'committed'
+					? triggerReason === 'fallback'
+						? 'fallback'
+						: 'ok'
+					: planResult.outcome === 'unresolved'
+						? 'error'
+						: 'ok') as 'ok' | 'fallback' | 'error',
 				label:
 					planResult.outcome === 'committed'
 						? triggerReason === 'fallback'
@@ -1908,15 +3323,30 @@ export class MeetingBatchCoordinator {
 					planResult.outcome === 'unresolved'
 						? (planResult.reason ?? batchError ?? '待恢复')
 						: `${planResult.blocks.length} 块 · ${(audioMs / 1000).toFixed(1)}s`,
-				model: provider?.modelName ?? provider?.id,
-				latencyMs,
-			})
+			}
+			if (telemetryId) {
+				closeTelemetry(finalTelemetry)
+			} else {
+				this.opts.onTelemetry?.({
+					...finalTelemetry,
+					model: provider?.modelName ?? provider?.id,
+					latencyMs,
+				})
+			}
 
 			await this.publisher.enqueue(proposal)
-			this.fallbacks[track].discardThrough(planResult.nextWatermark)
+			this.fallbacks[track].discardThrough(
+				batchError === 'streaming_recovered_preempt'
+					? planResult.nextWatermark - 1
+					: planResult.nextWatermark,
+			)
 		} finally {
-			clearTimeout(deadlineTimer)
-			regionSignal.removeEventListener('abort', onRegionAbort)
+			if (telemetryId && !telemetryClosed) {
+				closeTelemetry({
+					status: 'ok',
+					label: `Batch 已结束 (${track === 'mic' ? '我' : '远端'})`,
+				})
+			}
 			this.publisher.markTrackInFlight(track, null)
 		}
 	}

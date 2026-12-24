@@ -1,23 +1,38 @@
 import type { MeetingAttendee, PersonProfile } from './types.ts'
 
-const GENERIC_SPEAKER_SLOT_RE = /^(?:远端(?:-\d+)?|Remote(?:-\d+)?|Speaker\s*\d+|说话人\s*\d+)$/i
-const SPEAKER_SLOT_PREFIX_RE = /^((?:远端(?:-\d+)?|Remote(?:-\d+)?|我|Me))(?:\s|\(|$)/i
+const GENERIC_SPEAKER_SLOT_RE =
+	/^(?:远端(?:-\d+)?|参会者(?:-\d+)?|未识别|Remote(?:-\d+)?|Speaker\s*\d+|说话人\s*\d+)$/i
+const SPEAKER_SLOT_PREFIX_RE =
+	/^((?:远端(?:-\d+)?|参会者(?:-\d+)?|Remote(?:-\d+)?|我|Me))(?:\s|\(|$)/i
+const INTERNAL_SPEAKER_EPOCH_RE = /@e\d+(?=\s|\(|$)/gi
 const NON_FIRST_NAME_PROBES = new Set(['me', '我', 'pm', 'em', 'vp', 'dr', 'mr', 'ms', 'gm'])
 
-export function normalizePersonLookupKey(raw: string): string {
+/**
+ * Strips any legacy internal diarization epoch suffix (e.g. "远端-1@e1" -> "远端-1",
+ * "远端-1@e1 (张三)" -> "远端-1 (张三)") before user-facing display, slot checks, or matching.
+ */
+export function sanitizeSpeakerLabel(raw: string): string {
 	return raw
+		.replace(INTERNAL_SPEAKER_EPOCH_RE, '')
+		.replace(/\s{2,}/g, ' ')
 		.trim()
+}
+
+export function normalizePersonLookupKey(raw: string): string {
+	return sanitizeSpeakerLabel(raw)
 		.replace(/[.,。，]+$/g, '')
 		.replace(/\s+/g, ' ')
 		.toLowerCase()
 }
 
 export function stripTrailingRoleTag(name: string): string {
-	return name.replace(/\s*\([^()]{1,24}\)\s*$/, '').trim()
+	return sanitizeSpeakerLabel(name)
+		.replace(/\s*\([^()]{1,24}\)\s*$/, '')
+		.trim()
 }
 
 export function isGenericSpeakerSlot(label: string): boolean {
-	return GENERIC_SPEAKER_SLOT_RE.test(label.trim())
+	return GENERIC_SPEAKER_SLOT_RE.test(sanitizeSpeakerLabel(label))
 }
 
 /**
@@ -29,7 +44,7 @@ export function isGenericSpeakerSlot(label: string): boolean {
  * - "我" -> ["我"]
  */
 export function extractNamesFromSpeakerLabel(speakerLabel: string): string[] {
-	const clean = speakerLabel.trim()
+	const clean = sanitizeSpeakerLabel(speakerLabel)
 	if (!clean) return []
 	const out: string[] = []
 	const seen = new Set<string>()
@@ -59,10 +74,10 @@ export function extractNamesFromSpeakerLabel(speakerLabel: string): string[] {
 }
 
 export function buildSpeakerDisplayForPerson(currentSpeaker: string, personName: string): string {
-	const cleanName = personName.trim()
-	if (!cleanName) return currentSpeaker
+	const cleanName = sanitizeSpeakerLabel(personName)
+	if (!cleanName) return sanitizeSpeakerLabel(currentSpeaker)
 	if (/^(?:我|Me)$/i.test(cleanName)) return cleanName
-	const cleanCurrent = currentSpeaker.trim()
+	const cleanCurrent = sanitizeSpeakerLabel(currentSpeaker)
 	const slotMatch = cleanCurrent.match(SPEAKER_SLOT_PREFIX_RE)
 	if (slotMatch?.[1]) {
 		if (normalizePersonLookupKey(slotMatch[1]) === normalizePersonLookupKey(cleanName)) {

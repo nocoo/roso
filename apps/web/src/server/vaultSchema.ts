@@ -26,7 +26,7 @@ import {
 	type TimelineAsset,
 } from './timeline.ts'
 
-export const VAULT_SCHEMA_VERSION = 13
+export const VAULT_SCHEMA_VERSION = 14
 
 export function extractWorkspaceTextLines(ws: Partial<WorkspaceDocument> | undefined): string[] {
 	if (!ws) return []
@@ -234,12 +234,17 @@ export function createVaultSchemaV2(db: DatabaseSync): void {
 			seq_end INTEGER,
 			turn_ids_json TEXT NOT NULL DEFAULT '[]',
 			destination_policy TEXT NOT NULL CHECK(destination_policy IN ('cloud_allowed', 'local_only')),
+			calibration_status TEXT NOT NULL DEFAULT 'done' CHECK(calibration_status IN ('pending', 'retrying', 'done', 'skipped_fenced', 'failed')),
+			retry_count INTEGER NOT NULL DEFAULT 0,
+			owner TEXT NOT NULL DEFAULT 'batch' CHECK(owner IN ('realtime_take0', 'batch', 'silence', 'muted', 'unresolved')),
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL,
 			PRIMARY KEY (meeting_id, track, region, lo_sample, hi_sample)
 		);
 		CREATE INDEX IF NOT EXISTS idx_capture_journal_meeting_track
 			ON meeting_capture_journal (meeting_id, track, settled_to_sample DESC);
+		CREATE INDEX IF NOT EXISTS idx_capture_journal_calibration
+			ON meeting_capture_journal (meeting_id, calibration_status, track, lo_sample);
 
 		CREATE TABLE IF NOT EXISTS annotations (
 			id TEXT PRIMARY KEY,
@@ -1584,6 +1589,9 @@ function ensureV12NleTimelineTables(db: DatabaseSync): void {
 			seq_end INTEGER,
 			turn_ids_json TEXT NOT NULL DEFAULT '[]',
 			destination_policy TEXT NOT NULL CHECK(destination_policy IN ('cloud_allowed', 'local_only')),
+			calibration_status TEXT NOT NULL DEFAULT 'done' CHECK(calibration_status IN ('pending', 'retrying', 'done', 'skipped_fenced', 'failed')),
+			retry_count INTEGER NOT NULL DEFAULT 0,
+			owner TEXT NOT NULL DEFAULT 'batch' CHECK(owner IN ('realtime_take0', 'batch', 'silence', 'muted', 'unresolved')),
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL,
 			PRIMARY KEY (meeting_id, track, region, lo_sample, hi_sample)
@@ -1757,6 +1765,9 @@ export function ensureV13CaptureJournalTable(db: DatabaseSync): void {
 			seq_end INTEGER,
 			turn_ids_json TEXT NOT NULL DEFAULT '[]',
 			destination_policy TEXT NOT NULL CHECK(destination_policy IN ('cloud_allowed', 'local_only')),
+			calibration_status TEXT NOT NULL DEFAULT 'done' CHECK(calibration_status IN ('pending', 'retrying', 'done', 'skipped_fenced', 'failed')),
+			retry_count INTEGER NOT NULL DEFAULT 0,
+			owner TEXT NOT NULL DEFAULT 'batch' CHECK(owner IN ('realtime_take0', 'batch', 'silence', 'muted', 'unresolved')),
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL,
 			PRIMARY KEY (meeting_id, track, region, lo_sample, hi_sample)
@@ -1766,12 +1777,50 @@ export function ensureV13CaptureJournalTable(db: DatabaseSync): void {
 	`)
 }
 
+export function ensureV14CaptureCalibrationColumns(db: DatabaseSync): void {
+	ensureV13CaptureJournalTable(db)
+	const cols = new Set(
+		(db.prepare('PRAGMA table_info(meeting_capture_journal)').all() as Array<{ name: string }>).map(
+			(c) => c.name,
+		),
+	)
+	if (!cols.has('calibration_status')) {
+		db.exec(
+			`ALTER TABLE meeting_capture_journal ADD COLUMN calibration_status TEXT NOT NULL DEFAULT 'done'`,
+		)
+	}
+	if (!cols.has('retry_count')) {
+		db.exec(`ALTER TABLE meeting_capture_journal ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`)
+	}
+	if (!cols.has('owner')) {
+		db.exec(`ALTER TABLE meeting_capture_journal ADD COLUMN owner TEXT NOT NULL DEFAULT 'batch'`)
+	}
+	db.exec(`
+		CREATE INDEX IF NOT EXISTS idx_capture_journal_calibration
+			ON meeting_capture_journal (meeting_id, calibration_status, track, lo_sample);
+	`)
+}
+
+export function migrateToV14CaptureCalibration(db: DatabaseSync, stampVersion = true): void {
+	db.exec('BEGIN IMMEDIATE')
+	try {
+		ensureV14CaptureCalibrationColumns(db)
+		if (stampVersion) {
+			db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
+		}
+		db.exec('COMMIT')
+	} catch (err) {
+		db.exec('ROLLBACK')
+		throw err
+	}
+}
+
 export function migrateToV13CaptureJournal(db: DatabaseSync, stampVersion = true): void {
 	db.exec('BEGIN IMMEDIATE')
 	try {
 		ensureV13CaptureJournalTable(db)
 		if (stampVersion) {
-			db.exec(`PRAGMA user_version = ${VAULT_SCHEMA_VERSION}`)
+			db.exec('PRAGMA user_version = 13')
 		}
 		db.exec('COMMIT')
 	} catch (err) {
@@ -1796,7 +1845,7 @@ export function initializeVaultDatabase(db: DatabaseSync, vaultRootDir?: string)
 		ensureV10PeopleDirectory(db)
 		ensureV11StatelessSubstrateColumns(db)
 		ensureV12NleTimelineTables(db)
-		ensureV13CaptureJournalTable(db)
+		ensureV14CaptureCalibrationColumns(db)
 		return
 	}
 	if (version >= 2 && version < VAULT_SCHEMA_VERSION) {
@@ -1820,14 +1869,18 @@ export function initializeVaultDatabase(db: DatabaseSync, vaultRootDir?: string)
 		} else {
 			ensureV12NleTimelineTables(db)
 		}
-		migrateToV13CaptureJournal(db, true)
+		if (version < 13) {
+			migrateToV13CaptureJournal(db, false)
+		}
+		migrateToV14CaptureCalibration(db, true)
 		return
 	}
 	if (hasLegacyMeetingsTable(db)) {
 		migrateV1ToV2(db)
 		migrateToV11StatelessSubstrate(db, false, vaultRootDir)
 		migrateToV12NleTimeline(db, false, vaultRootDir)
-		migrateToV13CaptureJournal(db, true)
+		migrateToV13CaptureJournal(db, false)
+		migrateToV14CaptureCalibration(db, true)
 		return
 	}
 	createVaultSchemaV2(db)

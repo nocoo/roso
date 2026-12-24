@@ -19,6 +19,7 @@ import {
 	OpenPlatformPayloadTooLargeError,
 	OpenPlatformValidationError,
 } from '../shared/contextSections.ts'
+import { composeTimeline } from './timeline.ts'
 import { extractSearchExcerpt, normalizeIncomingBundleToV3, WorkspaceVault } from './vault.ts'
 import { getUserVersion, initializeVaultDatabase, VAULT_SCHEMA_VERSION } from './vaultSchema.ts'
 
@@ -2970,6 +2971,402 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 				assert.equal(vault.getTurnById(mtg.id, 't-002')?.translation, '旧译文')
 				vault.updateTurnsTextBatch(mtg.id, [{ id: 't-002', text: 'Second turn revised.' }])
 				assert.equal(vault.getTurnById(mtg.id, 't-002')?.translation, undefined)
+			} finally {
+				vault.close()
+			}
+		} finally {
+			rmSync(root, { recursive: true, force: true })
+		}
+	})
+
+	it('migrates Schema v13 to v14 idempotently and commits O(1) applyBatchCalibrationEdits with fences and multi-turn cut.ai parity', () => {
+		const root = mkdtempSync(join(tmpdir(), 'roso-v14-cal-'))
+		try {
+			// 1. Seed a genuine Schema v13 database missing calibration_status/retry_count/owner
+			const dbDir = join(root, '.roso')
+			mkdirSync(dbDir, { recursive: true })
+			const v13Vault = new WorkspaceVault(root)
+			const seedMtg = v13Vault.createMeeting({ title: 'V13 Legacy Meeting', mode: 'remote' })
+			v13Vault.close()
+
+			const rawDb = new DatabaseSync(join(dbDir, 'roso.sqlite'))
+			rawDb.exec('DROP TABLE meeting_capture_journal')
+			rawDb.exec(`
+				CREATE TABLE meeting_capture_journal (
+					meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+					track TEXT NOT NULL CHECK(track IN ('mic', 'remote')),
+					region INTEGER NOT NULL,
+					lo_sample INTEGER NOT NULL,
+					hi_sample INTEGER NOT NULL,
+					window_hash TEXT NOT NULL,
+					outcome TEXT NOT NULL CHECK(outcome IN ('committed', 'silence', 'muted', 'unresolved')),
+					settled_to_sample INTEGER NOT NULL,
+					seq_start INTEGER,
+					seq_end INTEGER,
+					turn_ids_json TEXT NOT NULL DEFAULT '[]',
+					destination_policy TEXT NOT NULL CHECK(destination_policy IN ('cloud_allowed', 'local_only')),
+					created_at TEXT NOT NULL,
+					updated_at TEXT NOT NULL,
+					PRIMARY KEY (meeting_id, track, region, lo_sample, hi_sample)
+				);
+			`)
+			rawDb
+				.prepare(
+					`INSERT INTO meeting_capture_journal (
+						meeting_id, track, region, lo_sample, hi_sample, window_hash,
+						outcome, settled_to_sample, seq_start, seq_end, turn_ids_json,
+						destination_policy, created_at, updated_at
+					) VALUES (?, 'remote', 0, 0, 16000, 'h-legacy', 'committed', 16000, 1, 1, '[]', 'cloud_allowed', '2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z')`,
+				)
+				.run(seedMtg.id)
+			// Add a pre-v14 completed meeting with empty metadata '{}' and an asset clip (NO cloud sync blob):
+			// v14 migration MUST NOT fabricate cloud_allowed for it!
+			rawDb
+				.prepare(
+					`INSERT INTO meetings (
+						id, title, scene, status, mode, languages, dir_name, translation_json,
+						metadata_json, created_at, updated_at
+					) VALUES ('mtg-v13-no-evidence', 'Legacy No Cloud Evidence', '技术评审', 'completed', 'remote', '["zh"]', 'legacy-no-ev', '{}', '{}', '2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z')`,
+				)
+				.run()
+			rawDb
+				.prepare(
+					`INSERT INTO meeting_timeline_lanes (meeting_id, track, lane, clip_key, basis, payload_json)
+					 VALUES ('mtg-v13-no-evidence', 'remote', 'asset', 'asset', 'pcm', '{"samples":32000,"sampleRate":16000}')`,
+				)
+				.run()
+			rawDb
+				.prepare(
+					`INSERT INTO sync_blobs (meeting_id, kind, slot, sha256, mime_type, size_bytes, codec, uploaded, local_rel_path, updated_at)
+					 VALUES ('mtg-v13-no-evidence', 'audio', 'remote', 'old-1s-sha', 'audio/wav', 32044, 'wav', 1, '', '2026-12-24T00:00:00Z')`,
+				)
+				.run()
+			rawDb.exec('PRAGMA user_version = 13')
+			rawDb.close()
+
+			// Re-opening upgrades cleanly to v14 preserving existing rows with calibration_status='done'
+			const vault = new WorkspaceVault(root)
+			try {
+				const st = vault.getCaptureJournalState(seedMtg.id)
+				assert.equal(st.settledThrough.remote, 16_000)
+				assert.equal(st.hasPendingCalibration, false)
+				assert.equal(
+					vault.isCloudAudioAllowedForMeeting('mtg-v13-no-evidence', {
+						track: 'remote',
+						wavSamples: 16_000,
+					}),
+					false,
+					'v14 migration must not fabricate cloud_allowed without trusted historical cloud evidence',
+				)
+
+				// 2. Publish a single Take 0 block containing TWO turns + a third cited turn to test O(1) calibration + fences
+				const mtg = vault.createMeeting({ title: 'O1 Calibration Parity', mode: 'remote' })
+				const pub = vault.publishLiveBatchWindow(mtg.id, {
+					track: 'remote',
+					region: 0,
+					loSample: 0,
+					hiSample: 64_000,
+					windowHash: 'h-take0',
+					settledToSample: 64_000,
+					destinationPolicy: 'cloud_allowed',
+					calibrationStatus: 'pending',
+					owner: 'realtime_take0',
+					plans: [
+						{
+							track: 'remote',
+							region: 0,
+							pcm: [0, 64_000],
+							pieces: ['raw1', 'raw2', 'raw3'],
+							est: [
+								[0, 20_000],
+								[20_000, 42_000],
+								[42_000, 64_000],
+							],
+							relativeStarts: [
+								{ at: 0, voice: '远端-1', confidence: 0.7, flags: [] },
+								{ at: 1, voice: '远端-2', confidence: 0.7, flags: [] },
+								{ at: 2, voice: '远端-2', confidence: 0.7, flags: [] },
+							],
+							overlap: false,
+							forcedCut: false,
+						},
+					],
+				})
+				assert.equal(pub.admittedRows.length, 3)
+				const [row0, row1, row2] = pub.admittedRows
+
+				// Cite row2 in an annotation so calibration MUST fence it off
+				vault.upsertAnnotation({
+					id: 'ann-fence',
+					meetingId: mtg.id,
+					scope: 'transcript',
+					targetId: row2!.turnId,
+					quote: 'raw3',
+					note: 'keep raw3',
+					status: 'pending',
+					createdAt: '00:00:03',
+				})
+
+				// Calibrate all 3 rows in one batch, refining voices on BOTH row0 and row1 in the SAME block!
+				const cal = vault.applyBatchCalibrationEdits(mtg.id, {
+					updates: [
+						{
+							turnId: row0!.turnId,
+							blockSeq: row0!.blockSeq,
+							track: 'remote',
+							base: row0!.base,
+							pcm: row0!.pcm,
+							pieces: ['第一句', '精校。'],
+							times: [
+								[0, 10_000],
+								[10_000, 20_000],
+							],
+							provider: 'larky-mai',
+							model: 'MAI-Transcribe-2.5',
+							refinedVoice: '远端-3',
+						},
+						{
+							turnId: row1!.turnId,
+							blockSeq: row1!.blockSeq,
+							track: 'remote',
+							base: row1!.base,
+							pcm: row1!.pcm,
+							pieces: ['第二句', '精校。'],
+							times: [
+								[20_000, 31_000],
+								[31_000, 42_000],
+							],
+							provider: 'larky-mai',
+							model: 'MAI-Transcribe-2.5',
+							refinedVoice: '远端-4',
+						},
+						{
+							turnId: row2!.turnId,
+							blockSeq: row2!.blockSeq,
+							track: 'remote',
+							base: row2!.base,
+							pcm: row2!.pcm,
+							pieces: ['不应覆盖被引用行'],
+							times: [[42_000, 64_000]],
+							provider: 'larky-mai',
+							model: 'MAI-Transcribe-2.5',
+						},
+					],
+					journalWindows: [{ track: 'remote', region: 0, loSample: 0, hiSample: 64_000 }],
+				})
+
+				assert.equal(cal.updatedTurns.length, 2)
+				assert.deepEqual(cal.skippedTurnIds, [row2!.turnId])
+				assert.equal(vault.getCaptureJournalState(mtg.id).hasPendingCalibration, false)
+
+				// Verify BOTH same-block cut.ai voice refinements survived AND SQL === composeTimeline() === Sync v3!
+				const sqlTurns = vault.getMeeting(mtg.id)?.turns ?? []
+				assert.equal(sqlTurns[0]?.text, '第一句精校。')
+				assert.equal(sqlTurns[0]?.speaker, '远端-3')
+				assert.equal(sqlTurns[1]?.text, '第二句精校。')
+				assert.equal(sqlTurns[1]?.speaker, '远端-4')
+				assert.equal(sqlTurns[2]?.text, 'raw3')
+
+				const tl = vault.loadMeetingTimeline(mtg.id)
+				const composed = composeTimeline(tl.blocks, tl.clips)
+				assert.deepEqual(
+					sqlTurns.map((t) => ({ id: t.id, speaker: t.speaker, text: t.text, refined: t.refined })),
+					composed.map((t) => ({ id: t.id, speaker: t.speaker, text: t.text, refined: t.refined })),
+				)
+				const bundle = vault.exportMeetingBundle(mtg.id)
+				assert.ok(bundle)
+				assert.doesNotThrow(() => normalizeIncomingBundleToV3(bundle))
+
+				// 3. Fail-closed cloud authorization checks (P0 #1), atomic nudge-group rollback (P1 #5),
+				//    voice-change clearing stale speakerOverride (P1 #10), and clearing stale enrichments (P2 #16)
+				assert.equal(
+					vault.isCloudAudioAllowedForMeeting(mtg.id, {
+						track: 'mic',
+						loSample: 0,
+						hiSample: 16_000,
+					}),
+					false,
+					'missing track rows on journaled meeting must fail closed',
+				)
+				assert.equal(
+					vault.isCloudAudioAllowedForMeeting(mtg.id, {
+						track: 'mic',
+						requireTrackAuthorization: true,
+					}),
+					false,
+					'M4A-only check on unrecorded track of journaled meeting must fail closed',
+				)
+				const freshUnjournaled = vault.createMeeting({ title: 'No Journal', mode: 'remote' })
+				assert.equal(
+					vault.isCloudAudioAllowedForMeeting(freshUnjournaled.id, {
+						track: 'remote',
+						loSample: 0,
+						hiSample: 16_000,
+						requirePositiveJournal: true,
+					}),
+					false,
+				)
+				// Unresolved spans MUST fail closed for WAV, M4A, and explicit spans unless allowUnresolvedRecovery is set!
+				vault.recordCaptureJournalOutcome(freshUnjournaled.id, {
+					track: 'remote',
+					region: 0,
+					loSample: 0,
+					hiSample: 16_000,
+					windowHash: 'unres-span',
+					outcome: 'unresolved',
+					settledToSample: 16_000,
+					destinationPolicy: 'cloud_allowed',
+				})
+				assert.equal(
+					vault.isCloudAudioAllowedForMeeting(freshUnjournaled.id, {
+						track: 'remote',
+						wavSamples: 16_000,
+					}),
+					false,
+				)
+				assert.equal(
+					vault.isCloudAudioAllowedForMeeting(freshUnjournaled.id, {
+						track: 'remote',
+						loSample: 0,
+						hiSample: 16_000,
+					}),
+					false,
+				)
+				assert.equal(
+					vault.isCloudAudioAllowedForMeeting(freshUnjournaled.id, {
+						track: 'remote',
+						requireTrackAuthorization: true,
+					}),
+					false,
+				)
+				assert.equal(
+					vault.isCloudAudioAllowedForMeeting(freshUnjournaled.id, {
+						track: 'remote',
+						loSample: 0,
+						hiSample: 16_000,
+						allowUnresolvedRecovery: true,
+					}),
+					true,
+				)
+
+				const mtgNudge = vault.createMeeting({
+					title: 'Atomic Nudge & Clear Enrichments',
+					mode: 'remote',
+				})
+				const pub2 = vault.publishLiveBatchWindow(mtgNudge.id, {
+					track: 'remote',
+					region: 0,
+					loSample: 0,
+					hiSample: 48_000,
+					windowHash: 'h-nudge',
+					settledToSample: 48_000,
+					destinationPolicy: 'cloud_allowed',
+					calibrationStatus: 'pending',
+					owner: 'realtime_take0',
+					plans: [
+						{
+							track: 'remote',
+							region: 0,
+							pcm: [0, 48_000],
+							pieces: ['a1', 'a2', 'a3'],
+							est: [
+								[0, 16_000],
+								[16_000, 32_000],
+								[32_000, 48_000],
+							],
+							relativeStarts: [
+								{ at: 0, voice: '远端-1', speakerOverride: 'Alice', confidence: 0.7, flags: [] },
+								{ at: 1, voice: '远端-1', confidence: 0.7, flags: [] },
+								{ at: 2, voice: '远端-1', confidence: 0.7, flags: [] },
+							],
+							overlap: false,
+							forcedCut: false,
+						},
+					],
+				})
+				const [n0, n1, n2] = pub2.admittedRows
+				// Seed stale translation + paralinguistics on n0
+				vault.updateTurnEnrichment(mtgNudge.id, n0!.turnId, {
+					translation: 'stale translation',
+					paralinguistics: {
+						emotion: 'calm',
+						emotionLabel: 'Calm',
+						emotionConfidence: 0.9,
+						conflictScore: 0.1,
+						hesitationScore: 0.1,
+						urgencyScore: 0.1,
+					},
+				})
+				// Cite n2 in an annotation so nudgeGroup [n1, n2] MUST reject BOTH atomically!
+				vault.upsertAnnotation({
+					id: 'ann-n2',
+					meetingId: mtgNudge.id,
+					scope: 'transcript',
+					targetId: n2!.turnId,
+					quote: 'a3',
+					note: 'pin n2',
+					status: 'pending',
+					createdAt: '00:00:02',
+				})
+				const cal2 = vault.applyBatchCalibrationEdits(mtgNudge.id, {
+					updates: [
+						{
+							turnId: n0!.turnId,
+							blockSeq: n0!.blockSeq,
+							track: 'remote',
+							base: n0!.base,
+							pcm: [1_000, 15_000],
+							pieces: ['updated a1'],
+							times: [[1_000, 15_000]],
+							provider: 'larky-mai',
+							model: 'MAI-Transcribe-2.5',
+							refinedVoice: '远端-2',
+						},
+						{
+							turnId: n1!.turnId,
+							blockSeq: n1!.blockSeq,
+							track: 'remote',
+							base: n1!.base,
+							pcm: n1!.pcm,
+							pieces: ['n1 borrowed from n2'],
+							times: [n1!.pcm],
+							provider: 'larky-mai',
+							model: 'MAI-Transcribe-2.5',
+							nudgeGroup: [n1!.turnId, n2!.turnId],
+						},
+						{
+							turnId: n2!.turnId,
+							blockSeq: n2!.blockSeq,
+							track: 'remote',
+							base: n2!.base,
+							pcm: n2!.pcm,
+							pieces: ['n2 remaining'],
+							times: [n2!.pcm],
+							provider: 'larky-mai',
+							model: 'MAI-Transcribe-2.5',
+							nudgeGroup: [n1!.turnId, n2!.turnId],
+						},
+					],
+				})
+				assert.equal(cal2.updatedTurns.length, 1)
+				assert.deepEqual(cal2.skippedTurnIds, [n1!.turnId, n2!.turnId])
+				const afterN0 = vault.getTurnById(mtgNudge.id, n0!.turnId)
+				assert.equal(
+					afterN0?.speaker,
+					'远端-2',
+					'voice change must drop stale speakerOverride Alice',
+				)
+				assert.equal(afterN0?.translation, undefined, 'text change must clear stale translation')
+				assert.equal(
+					afterN0?.paralinguistics,
+					undefined,
+					'timing change must clear stale paralinguistics',
+				)
+				assert.equal(
+					vault.getTurnById(mtgNudge.id, n1!.turnId)?.text,
+					'a2',
+					'atomic nudge-group rollback keeps n1 untouched',
+				)
 			} finally {
 				vault.close()
 			}

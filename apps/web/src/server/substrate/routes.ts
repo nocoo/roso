@@ -1,3 +1,4 @@
+import { existsSync, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { OpenPlatformConflictError } from '../../shared/contextSections.ts'
 import {
@@ -144,13 +145,37 @@ export async function handleSubstrateRoute(
 			return true
 		}
 		const isCloudEngine = parsed.data.engine === 'mai' || parsed.data.engine === 'gemini'
-		if (isCloudEngine && !vault.isCloudAudioAllowedForMeeting(summary.id)) {
-			ctx.sendJson(res, 403, {
-				error: 'AUDIO_CLOUD_FORBIDDEN',
-				message:
-					'Cloud audio transcription is blocked for this meeting because it was recorded under local_only destination policy',
-			})
-			return true
+		if (isCloudEngine) {
+			const detailForPolicy = vault.getMeeting(summary.id)
+			const wavPathForPolicy = detailForPolicy
+				? vault.audioPath(detailForPolicy.dirName, parsed.data.track)
+				: null
+			const wavSamples =
+				wavPathForPolicy && existsSync(wavPathForPolicy)
+					? Math.max(0, Math.floor((statSync(wavPathForPolicy).size - 44) / 2))
+					: undefined
+			const loSample =
+				typeof parsed.data.fromMs === 'number'
+					? Math.max(0, Math.round((parsed.data.fromMs / 1000) * 16_000))
+					: 0
+			const hiSample =
+				typeof parsed.data.toMs === 'number'
+					? Math.max(loSample, Math.round((parsed.data.toMs / 1000) * 16_000))
+					: wavSamples
+			if (
+				!vault.isCloudAudioAllowedForMeeting(summary.id, {
+					track: parsed.data.track,
+					loSample,
+					...(hiSample !== undefined ? { hiSample } : { requireTrackAuthorization: true }),
+				})
+			) {
+				ctx.sendJson(res, 403, {
+					error: 'AUDIO_CLOUD_FORBIDDEN',
+					message:
+						'Cloud audio transcription is blocked for this meeting because the requested audio span is not positively authorized for cloud egress',
+				})
+				return true
+			}
 		}
 		const ac = new AbortController()
 		const onResClose = () => {

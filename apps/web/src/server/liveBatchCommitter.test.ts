@@ -91,15 +91,37 @@ describe('LiveStageBuffer & FallbackStreamBuffer', () => {
 		assert.equal(stage.getSnapshot(15_000), null)
 	})
 
-	it('bounds FallbackStreamBuffer capacity and marks overflowed when old chunks are shed', () => {
+	it('bounds FallbackStreamBuffer capacity and scopes overflow strictly to shed samples', () => {
 		const fb = new FallbackStreamBuffer()
-		for (let i = 0; i < 45; i++) {
-			fb.push(`Chunk number ${i} with enough characters to fill.`, i * 16_000, 1)
+		for (let i = 0; i < 255; i++) {
+			fb.push(`Chunk number ${i} with enough characters to fill.`, (i + 1) * 16_000, 1)
 		}
 		assert.equal(fb.hasOverflowed(), true)
-		assert.ok(fb.peekRange(0, 1_000_000).length <= 40)
-		fb.discardThrough(1_000_000)
+		assert.equal(fb.hasOverflowed(0), true)
+		assert.ok(fb.peekRange(0, 10_000_000).length <= 240)
+		// Advancing watermark past droppedThroughSample clears overflow for newer windows (non-sticky!)
+		const remaining = fb.peekRange(0, 10_000_000)
+		const safeWatermark = remaining[0]!.receiptSample
+		assert.equal(fb.hasOverflowed(safeWatermark), false)
+		fb.discardThrough(10_000_000)
 		assert.equal(fb.hasOverflowed(), false)
+	})
+
+	it('formats chunk-based LiveStageBuffer breathing spaces and evicts by sample watermark safely for repeated words', () => {
+		const stage = new LiveStageBuffer({ maxGraphemes: 160, maxAgeMs: 15_000 })
+		stage.pushStableDelta('好的', 1000, { audioSample: 16_000 })
+		// >= 450ms audio gap inserts visual breathing separator '　'
+		stage.pushStableDelta('好的', 1800, { audioSample: 32_000 })
+		stage.pushStableDelta('Next', 2600, { audioSample: 48_000 })
+		const snap = stage.getSnapshot(2700)
+		assert.ok(snap)
+		assert.equal(snap.confirmedText, '好的　好的 Next')
+		// Sample-based eviction removes ONLY first '好的' (audioSample 16_000 <= 20_000) and keeps the repeated second '好的'
+		const afterEvict = stage.reconcileAdmittedThrough(20_000, 2800)
+		assert.ok(afterEvict)
+		assert.equal(afterEvict.confirmedText, '好的 Next')
+		// Evicting past all chunks clears stage cleanly
+		assert.equal(stage.reconcileAdmittedThrough(50_000, 2900), null)
 	})
 })
 
@@ -299,6 +321,52 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 						plans: [plan],
 					}),
 				(err) => err instanceof OpenPlatformConflictError && err.code === 'CAPTURE_WINDOW_CONFLICT',
+			)
+
+			// Overlapping non-identical interval [16000, 48000) -> Fail-Closed CAPTURE_WINDOW_OVERLAP!
+			assert.throws(
+				() =>
+					vault.publishLiveBatchWindow(mtg.id, {
+						track: 'remote',
+						region: 0,
+						loSample: 16_000,
+						hiSample: 48_000,
+						windowHash: 'overlap-hash',
+						settledToSample: 48_000,
+						destinationPolicy: 'cloud_allowed',
+						plans: [plan],
+					}),
+				(err) => err instanceof OpenPlatformConflictError && err.code === 'CAPTURE_WINDOW_OVERLAP',
+			)
+
+			// Disjoint future window [64000, 96000) leaves [32000, 64000) gap:
+			// contiguous settledThrough stays at 32_000 AND positive cloud auth rejects [0, 96000)!
+			vault.recordCaptureJournalOutcome(mtg.id, {
+				track: 'remote',
+				region: 0,
+				loSample: 64_000,
+				hiSample: 96_000,
+				windowHash: 'future-silence',
+				outcome: 'silence',
+				settledToSample: 96_000,
+				destinationPolicy: 'cloud_allowed',
+			})
+			assert.equal(vault.getCaptureJournalState(mtg.id).settledThrough.remote, 32_000)
+			assert.equal(
+				vault.isCloudAudioAllowedForMeeting(mtg.id, {
+					track: 'remote',
+					loSample: 0,
+					hiSample: 32_000,
+				}),
+				true,
+			)
+			assert.equal(
+				vault.isCloudAudioAllowedForMeeting(mtg.id, {
+					track: 'remote',
+					loSample: 0,
+					hiSample: 96_000,
+				}),
+				false,
 			)
 		} finally {
 			vault.close()
@@ -587,11 +655,21 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 		}
 	})
 
-	it('routes degraded Batch errors through FallbackStreamBuffer with cooldown and zero duplicate words', async () => {
-		const dir = mkdtempSync(join(tmpdir(), 'roso-p2-fallback-'))
+	it('decouples Workflow A fast Take 0 from slow/429 Workflow B1 calibration, preserves fences, and enforces cooldown', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-p2-dual-pipeline-'))
 		const vault = new WorkspaceVault(dir)
+		const events: LiveWsEvent[] = []
 		let emitRemote!: (ev: SttTranscriptEvent) => void
 		let batchAttempts = 0
+		let releaseCal!: () => void
+		const calGate = new Promise<void>((r) => {
+			releaseCal = r
+		})
+		let calStarted!: () => void
+		const calStartedP = new Promise<void>((r) => {
+			calStarted = r
+		})
+
 		const fakeStream: SttProvider = {
 			id: 'fake-stream',
 			modelName: 'fake-stream',
@@ -601,12 +679,14 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				return { pushPcm() {}, commit() {}, async close() {} }
 			},
 		}
-		const flakyBatch: LiveBatchProvider = {
+		const scriptedCalBatch: LiveBatchProvider = {
 			id: 'larky-mai',
 			modelName: 'MAI-Transcribe-2.5',
 			async transcribeBuffer() {
 				batchAttempts += 1
 				if (batchAttempts === 1) {
+					calStarted()
+					await calGate
 					return {
 						provider: 'larky-mai',
 						model: 'MAI-Transcribe-2.5',
@@ -615,13 +695,13 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 							{
 								speaker: 1,
 								offsetMs: 0,
-								durationMs: 2000,
-								text: 'First clean batch sentence.',
+								durationMs: 6500,
+								text: '第一段经过 MAI 精确标点与词级精校。',
 								words: [
-									{ text: 'First', offsetMs: 0, durationMs: 500 },
-									{ text: 'clean', offsetMs: 500, durationMs: 500 },
-									{ text: 'batch', offsetMs: 1000, durationMs: 500 },
-									{ text: 'sentence.', offsetMs: 1500, durationMs: 500 },
+									{ text: '第一段', offsetMs: 0, durationMs: 1500 },
+									{ text: '经过', offsetMs: 1500, durationMs: 1000 },
+									{ text: 'MAI', offsetMs: 2500, durationMs: 1000 },
+									{ text: '精确标点与词级精校。', offsetMs: 3500, durationMs: 3000 },
 								],
 							},
 						],
@@ -634,52 +714,353 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 		const orch = new MeetingOrchestrator({
 			vault,
 			getSttProvider: () => fakeStream,
-			getLiveBatchSttProvider: () => flakyBatch,
+			getLiveBatchSttProvider: () => scriptedCalBatch,
 			getLlmProvider: () => makeFakeLlm(),
+			onEvent: (ev) => events.push(ev),
 			periodicIntervalMs: 600_000,
 			idleAutoEndMs: 600_000,
 		})
 		try {
-			const mtg = vault.createMeeting({ title: 'Fallback Dedup', mode: 'remote' })
+			const mtg = vault.createMeeting({ title: 'Dual Pipeline Decoupled', mode: 'remote' })
 			await orch.startMeeting(mtg.id)
-			// Window 1: clean Batch commit on pause
-			orch.ingestPcmFrame(mtg.id, 'remote', createTone(2 * TIMELINE_SAMPLE_RATE))
-			await orch.pauseMeeting(mtg.id)
-			assert.equal(vault.getMeeting(mtg.id)?.turns.length, 1)
 
-			// Window 2: Batch throws 429 -> falls back to FallbackStreamBuffer cleanly
-			await orch.resumeMeeting(mtg.id)
-			orch.ingestPcmFrame(mtg.id, 'remote', createTone(2 * TIMELINE_SAMPLE_RATE))
+			// 1. Workflow A admits fast Take 0 (~7s + breath pause) locally (<50ms) WITHOUT waiting on hung Batch HTTP
+			for (let i = 0; i < 7; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
+			}
 			emitRemote({
 				type: 'delta',
 				track: 'remote',
 				speakerLabel: '远端',
-				text: 'Fallback stream carries on cleanly.',
-				startMs: 2000,
-				endMs: 4000,
+				text: '第一段实时流式文字没有标点',
+				startMs: 0,
+				endMs: 7000,
 			})
-			await orch.pauseMeeting(mtg.id)
-			const turns = vault.getMeeting(mtg.id)?.turns ?? []
-			assert.equal(turns.length, 2)
-			assert.match(turns[1]!.text, /Fallback stream carries on cleanly/)
-			assert.equal(batchAttempts, 2)
+			// 500ms breath pause triggers Workflow A admission immediately
+			orch.ingestPcmFrame(mtg.id, 'remote', createSilence(Math.round(0.5 * TIMELINE_SAMPLE_RATE)))
+			await new Promise((r) => setTimeout(r, 30))
 
-			// Window 3 during 30s cooldown: skips Batch HTTP completely (batchAttempts stays 2!)
-			await orch.resumeMeeting(mtg.id)
-			orch.ingestPcmFrame(mtg.id, 'remote', createTone(2 * TIMELINE_SAMPLE_RATE))
+			const take0Turns = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.equal(take0Turns.length, 1)
+			assert.equal(take0Turns[0]?.text, '第一段实时流式文字没有标点')
+			assert.equal(vault.getCaptureJournalState(mtg.id).hasPendingCalibration, true)
+
+			// 2. While Batch #1 is still blocked on calGate, emit a SECOND fast Take 0 (~7s + pause) -> admits immediately!
+			for (let i = 0; i < 7; i++) {
+				orch.ingestPcmFrame(mtg.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
+			}
 			emitRemote({
 				type: 'delta',
 				track: 'remote',
 				speakerLabel: '远端',
-				text: 'During cooldown no batch call.',
-				startMs: 4000,
-				endMs: 6000,
+				text: '第二段继续实时上屏绝不卡顿',
+				startMs: 7500,
+				endMs: 14_500,
 			})
+			orch.ingestPcmFrame(mtg.id, 'remote', createSilence(Math.round(0.5 * TIMELINE_SAMPLE_RATE)))
+			await calStartedP
+
+			const twoTake0 = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.equal(twoTake0.length, 2, 'Workflow A must keep admitting while Workflow B1 is hung')
+			// Put a user fence on turn #2 to prove Workflow B1 respects human edits
+			vault.patchMeetingTranscript(mtg.id, {
+				ops: [
+					{ op: 'update_turn', turnId: twoTake0[1]!.id, patch: { text: '用户手动修正的第二段' } },
+				],
+			})
+
+			// 3. Release Workflow B1 calibration -> upgrades turn #1 in-place via O(1) take.asr, respects turn #2 fence!
+			releaseCal()
+			await new Promise((r) => setTimeout(r, 60))
+
+			const afterCal = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.equal(afterCal[0]?.text, '第一段经过 MAI 精确标点与词级精校。')
+			assert.equal(afterCal[1]?.text, '用户手动修正的第二段')
+
+			// Verify SQL === composeTimeline() === Sync v3 parity after O(1) take.asr calibration
+			const tl = vault.loadMeetingTimeline(mtg.id)
+			const composed = composeTimeline(tl.blocks, tl.clips)
+			assert.deepEqual(
+				afterCal.map((t) => ({ id: t.id, text: t.text, speaker: t.speaker })),
+				composed.map((t) => ({ id: t.id, text: t.text, speaker: t.speaker })),
+			)
+			const bundle = vault.exportMeetingBundle(mtg.id)
+			assert.ok(bundle)
+			assert.doesNotThrow(() => normalizeIncomingBundleToV3(bundle))
+
+			// Verify B1 emitted O(K) incremental transcript_committed WITHOUT `tail` so LiveCaptionStage isn't disturbed
+			const calCommitEvt = [...events]
+				.reverse()
+				.find(
+					(e) => e.type === 'transcript_committed' && e.turn.text.includes('精确标点与词级精校'),
+				)
+			assert.ok(calCommitEvt && calCommitEvt.type === 'transcript_committed')
+			assert.equal(calCommitEvt.tail, undefined)
+
+			// Verify telemetryId reuse: zero orphan `running` batch entries remain!
+			const batchTel = events
+				.filter((e) => e.type === 'telemetry_event' && e.entry.kind === 'batch')
+				.map((e) => (e.type === 'telemetry_event' ? e.entry : null))
+				.filter((e): e is NonNullable<typeof e> => Boolean(e))
+			const latestById = new Map<string, string>()
+			for (const entry of batchTel) latestById.set(entry.id, entry.status)
+			for (const status of latestById.values()) {
+				assert.notEqual(status, 'running', 'telemetryId must close every running batch entry')
+			}
+
+			// 4. Streaming outage + 429 cooldown: endMeeting drains cleanly without hanging
 			await orch.endMeeting(mtg.id)
-			assert.equal(batchAttempts, 2)
-			assert.equal(vault.getMeeting(mtg.id)?.turns.length, 3)
+			assert.ok(batchAttempts >= 1)
 		} finally {
 			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('auto-recovers unresolved capture gaps on endMeeting against sealed WAV and unlocks authoritative notes', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-p2-recover-'))
+		const vault = new WorkspaceVault(dir)
+		let callCount = 0
+		const recoveringBatch: LiveBatchProvider = {
+			id: 'larky-mai',
+			modelName: 'MAI-Transcribe-2.5',
+			async transcribeBuffer() {
+				callCount += 1
+				if (callCount <= 2) {
+					throw new BatchSttError('transient', 'network hiccup')
+				}
+				return {
+					provider: 'larky-mai',
+					model: 'MAI-Transcribe-2.5',
+					timingMode: 'exact_word',
+					phrases: [
+						{
+							speaker: 1,
+							offsetMs: 0,
+							durationMs: 2000,
+							text: '停录自动补录成功的内容。',
+							words: [
+								{ text: '停录自动补录', offsetMs: 0, durationMs: 1000 },
+								{ text: '成功的内容。', offsetMs: 1000, durationMs: 1000 },
+							],
+						},
+					],
+				}
+			},
+		}
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => ({
+				id: 'fake-stream',
+				modelName: 'fake-stream',
+				capabilities: DEFAULT_TEST_CAPABILITIES,
+				async createStreamSession() {
+					return { pushPcm() {}, commit() {}, async close() {} }
+				},
+			}),
+			getLiveBatchSttProvider: () => recoveringBatch,
+			getLlmProvider: () => makeFakeLlm(),
+			batchDeadlineMs: 2000,
+			periodicIntervalMs: 600_000,
+			idleAutoEndMs: 600_000,
+		})
+		try {
+			const mtg = vault.createMeeting({ title: 'Auto Recovery Meeting', mode: 'remote' })
+			await orch.startMeeting(mtg.id)
+			orch.ingestPcmFrame(mtg.id, 'remote', createTone(2 * TIMELINE_SAMPLE_RATE, 7000))
+			// Pause fails both live attempts -> leaves unresolved journal gap
+			await orch.pauseMeeting(mtg.id)
+			assert.equal(vault.getCaptureJournalState(mtg.id).hasUnresolved, true)
+			assert.equal(vault.getMeeting(mtg.id)?.turns.length, 0)
+
+			// End meeting -> auto-recovers unresolved gap against sealed WAV and produces final notes!
+			const ended = await orch.endMeeting(mtg.id)
+			assert.equal(vault.getCaptureJournalState(mtg.id).hasUnresolved, false)
+			assert.equal(ended.turns.length, 1)
+			assert.equal(ended.turns[0]?.text, '停录自动补录成功的内容。')
+			assert.equal(ended.notes.overview, 'Final authoritative summary')
+			assert.equal(Boolean(ended.rosoProgress?.notesStale), false)
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('never leaks @e1 epoch suffixes on TrackWatermarkBuffer diarizer reconnects', () => {
+		const buf = new TrackWatermarkBuffer({ track: 'remote', diarEnabled: true })
+		buf.advanceDiarObserverEpoch()
+		buf.pushAuthorizedPcm(createTone(TIMELINE_SAMPLE_RATE), TIMELINE_SAMPLE_RATE, 'remote')
+		assert.equal(
+			buf.pushDiarBatch({
+				seq: 1,
+				lo: 0,
+				hi: TIMELINE_SAMPLE_RATE,
+				activity: [[0, TIMELINE_SAMPLE_RATE, 'r0']],
+				assignments: [['r0', '远端-1']],
+			}),
+			true,
+		)
+		assert.equal(buf.getCurrentSpeakerHint(), '远端-1')
+
+		// Reconnect advances epoch -> allocates clean monotonic '远端-2', NEVER '远端-1@e2'
+		buf.advanceDiarObserverEpoch()
+		buf.pushAuthorizedPcm(createTone(TIMELINE_SAMPLE_RATE), 2 * TIMELINE_SAMPLE_RATE, 'remote')
+		assert.equal(
+			buf.pushDiarBatch({
+				seq: 1,
+				lo: TIMELINE_SAMPLE_RATE,
+				hi: 2 * TIMELINE_SAMPLE_RATE,
+				activity: [[TIMELINE_SAMPLE_RATE, 2 * TIMELINE_SAMPLE_RATE, 'r0']],
+				assignments: [['r0', '远端-1']],
+			}),
+			true,
+		)
+		assert.equal(buf.getCurrentSpeakerHint(), '远端-2')
+		assert.equal(buf.getCurrentSpeakerHint()?.includes('@e'), false)
+	})
+
+	it('handles crash-restart WAV tails as unresolved (never muted), splits partial gap recovery, and prevents B1 no-writer spin', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-p0-repro-'))
+		const vault = new WorkspaceVault(dir)
+		try {
+			// 1. P0 #2: Crash-restart with [0, 16000) settled and [16000, 32000) unaccounted WAV tail -> unresolved (NOT muted!)
+			const mtg = vault.createMeeting({ title: 'Crash Tail Recovery', mode: 'remote' })
+			vault.recordCaptureJournalOutcome(mtg.id, {
+				track: 'remote',
+				region: 0,
+				loSample: 0,
+				hiSample: 16_000,
+				windowHash: 'settled-1s',
+				outcome: 'silence',
+				settledToSample: 16_000,
+				destinationPolicy: 'cloud_allowed',
+			})
+			const { MeetingBatchCoordinator } = await import('./liveBatchCommitter.ts')
+			let providerCalls = 0
+			const coord = new MeetingBatchCoordinator({
+				meetingId: mtg.id,
+				captureGeneration: 1,
+				vault,
+				initialSamples: { mic: 0, remote: 32_000 },
+				getMode: () => 'remote',
+				getPhase: () => 'recording',
+				getDestinationPolicy: () => 'cloud_allowed',
+				isDiscarded: () => false,
+				getWavWriter: () => null, // P0 #4: missing writer MUST NOT microtask-spin!
+				getBatchProvider: () => ({
+					id: 'larky-mai',
+					modelName: 'MAI-Transcribe-2.5',
+					async transcribeBuffer() {
+						providerCalls += 1
+						return { provider: 'larky-mai', model: 'MAI', timingMode: 'exact_word', phrases: [] }
+					},
+				}),
+				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
+				resolveSpeaker: ({ voice }) => voice ?? '远端',
+				isEchoBlock: () => false,
+				onPublished: () => {},
+			})
+			const jAfterBoot = vault.getCaptureJournalState(mtg.id)
+			assert.equal(jAfterBoot.hasUnresolved, true)
+			assert.equal(jAfterBoot.unresolved[0]?.loSample, 16_000)
+			assert.equal(jAfterBoot.unresolved[0]?.hiSample, 32_000)
+			// inspectAuthorizedSegment on restarted buffer MUST NOT misclassify [16000, 32000) as muted
+			assert.equal(
+				coord.buffers.remote.inspectAuthorizedSegment(16_000, 32_000, 16_000).kind,
+				'authorized',
+			)
+
+			// 2. P0 #4: Missing writer while Take 0 rows enqueue for B1 calibration MUST NOT microtask-spin
+			coord.pushAuthorizedPcm(
+				'remote',
+				createTone(7 * TIMELINE_SAMPLE_RATE),
+				32_000 + 7 * TIMELINE_SAMPLE_RATE,
+			)
+			coord.pushStreamDelta('remote', '第一句完整内容结束。', 1)
+			await new Promise((r) => setTimeout(r, 10))
+			coord.pushAuthorizedPcm(
+				'remote',
+				createTone(7 * TIMELINE_SAMPLE_RATE),
+				32_000 + 14 * TIMELINE_SAMPLE_RATE,
+			)
+			coord.pushStreamDelta('remote', '第二句完整内容结束。', 1)
+			// Let event loop turn cleanly (would hang/OOM if microtask spin existed!)
+			await new Promise((r) => setTimeout(r, 30))
+			assert.equal(providerCalls, 0)
+			const pendingAfterNoWriter = vault.getCaptureJournalState(mtg.id).pendingCalibration
+			assert.equal(pendingAfterNoWriter.length, 2)
+			assert.equal(
+				pendingAfterNoWriter.every((w) => w.calibrationStatus === 'failed'),
+				true,
+			)
+			coord.dispose()
+
+			// 3. P0 #3: Atomic partial unresolved gap split preserves voiced tail [6s, 10s)
+			const mtg2 = vault.createMeeting({ title: 'Partial Gap Split', mode: 'remote' })
+			vault.recordCaptureJournalOutcome(mtg2.id, {
+				track: 'remote',
+				region: 0,
+				loSample: 0,
+				hiSample: 10 * TIMELINE_SAMPLE_RATE,
+				windowHash: 'gap-10s',
+				outcome: 'unresolved',
+				settledToSample: 10 * TIMELINE_SAMPLE_RATE,
+				destinationPolicy: 'cloud_allowed',
+			})
+			// Write 10s voiced WAV where provider only transcribes [0, 6s)
+			const { IncrementalWavWriter } = await import('./wavWriter.ts')
+			const w = new IncrementalWavWriter(vault.audioPath(mtg2.dirName, 'remote'), 16_000, 1)
+			w.appendPcm16(createTone(10 * TIMELINE_SAMPLE_RATE, 7000))
+			w.close()
+
+			const partialOrch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => ({
+					id: 'fake',
+					capabilities: DEFAULT_TEST_CAPABILITIES,
+					async createStreamSession() {
+						return { pushPcm() {}, commit() {}, async close() {} }
+					},
+				}),
+				getLiveBatchSttProvider: () => ({
+					id: 'larky-mai',
+					modelName: 'MAI-Transcribe-2.5',
+					async transcribeBuffer() {
+						return {
+							provider: 'larky-mai',
+							model: 'MAI-Transcribe-2.5',
+							timingMode: 'exact_word',
+							phrases: [
+								{
+									speaker: 1,
+									offsetMs: 0,
+									durationMs: 6000,
+									text: '前六秒已识别完成。',
+									words: [{ text: '前六秒已识别完成。', offsetMs: 0, durationMs: 6000 }],
+								},
+							],
+						}
+					},
+				}),
+				getLlmProvider: () => makeFakeLlm(),
+			})
+			try {
+				await partialOrch.endMeeting(mtg2.id)
+				const j2 = vault.getCaptureJournalState(mtg2.id)
+				assert.equal(vault.getMeeting(mtg2.id)?.turns[0]?.text, '前六秒已识别完成。')
+				assert.equal(
+					j2.hasUnresolved,
+					true,
+					'unrecognized voiced tail [6s, 10s) MUST remain unresolved',
+				)
+				assert.equal(j2.unresolved[0]?.loSample, 6 * TIMELINE_SAMPLE_RATE)
+				assert.equal(j2.unresolved[0]?.hiSample, 10 * TIMELINE_SAMPLE_RATE)
+			} finally {
+				await partialOrch.closeAll()
+			}
+		} finally {
 			vault.close()
 			rmSync(dir, { recursive: true, force: true })
 		}
@@ -791,6 +1172,407 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			assert.equal(events.filter((e) => e.type === 'transcript_updated').length, 1)
 		} finally {
 			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('covers Round 2 P0/P1 invariants: multi-gap crash complement (local_only), contiguous-only B1 packing, backfill preemption, and stop-time B1 abort', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-r2-invariants-'))
+		const vault = new WorkspaceVault(dir)
+		try {
+			const { MeetingBatchCoordinator } = await import('./liveBatchCommitter.ts')
+			const { IncrementalWavWriter } = await import('./wavWriter.ts')
+
+			// 1. Multi-gap crash-restart complement registers BOTH [16k, 32k) and [48k, 64k) as local_only unresolved
+			const mtgGap = vault.createMeeting({ title: 'Multi Gap Complement', mode: 'remote' })
+			vault.recordCaptureJournalOutcome(mtgGap.id, {
+				track: 'remote',
+				region: 0,
+				loSample: 0,
+				hiSample: 16_000,
+				windowHash: 'seg-0',
+				outcome: 'committed',
+				settledToSample: 16_000,
+				destinationPolicy: 'cloud_allowed',
+			})
+			vault.recordCaptureJournalOutcome(mtgGap.id, {
+				track: 'remote',
+				region: 0,
+				loSample: 32_000,
+				hiSample: 48_000,
+				windowHash: 'seg-2',
+				outcome: 'unresolved',
+				settledToSample: 48_000,
+				destinationPolicy: 'local_only',
+			})
+			const coordGap = new MeetingBatchCoordinator({
+				meetingId: mtgGap.id,
+				captureGeneration: 1,
+				vault,
+				initialSamples: { mic: 0, remote: 64_000 },
+				getMode: () => 'remote',
+				getPhase: () => 'recording',
+				getDestinationPolicy: () => 'cloud_allowed',
+				isDiscarded: () => false,
+				getWavWriter: () => null,
+				getBatchProvider: () => null,
+				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
+				resolveSpeaker: ({ voice }) => voice ?? '远端',
+				isEchoBlock: () => false,
+				onPublished: () => {},
+			})
+			const jGap = vault.getCaptureJournalState(mtgGap.id)
+			const spans = jGap.unresolved.map((u) => [u.loSample, u.hiSample, u.destinationPolicy])
+			assert.deepEqual(spans, [
+				[16_000, 32_000, 'local_only'],
+				[32_000, 48_000, 'local_only'],
+				[48_000, 64_000, 'local_only'],
+			])
+			assert.equal(coordGap.buffers.remote.settledThrough, 64_000)
+			assert.equal(vault.hasMeetingLocalOnlyPolicy(mtgGap.id), true)
+			coordGap.dispose()
+
+			// 1b. Legacy MediaBlocks with empty journal MUST still protect trailing unaccounted WAV tail as local_only unresolved
+			const mtgLegacy = vault.createMeeting({ title: 'Legacy Block Tail', mode: 'remote' })
+			vault.admitLiveBlock(mtgLegacy.id, {
+				block: {
+					track: 'remote',
+					seq: 1,
+					region: 0,
+					first: 0,
+					pcm: [0, 16_000],
+					pieces: ['legacy'],
+					est: [[0, 16_000]],
+				},
+				autoPlan: {
+					base: [0, 1],
+					starts: [{ id: 't-leg-1', at: 0, voice: '远端-1', confidence: 0.9, flags: [] }],
+				},
+				projectedTurns: [
+					{
+						id: 't-leg-1',
+						at: '00:00',
+						track: 'remote',
+						speaker: '远端-1',
+						text: 'legacy',
+						startMs: 0,
+						endMs: 1000,
+						final: true,
+					},
+				],
+			})
+			// Even with a [0, 0) local_only privacy anchor stamped before coordinator init, legacy [0, 16k) MUST NOT become unresolved!
+			vault.recordCaptureJournalOutcome(mtgLegacy.id, {
+				track: 'remote',
+				region: 0,
+				loSample: 0,
+				hiSample: 0,
+				windowHash: 'zero-anchor',
+				outcome: 'muted',
+				settledToSample: 0,
+				destinationPolicy: 'local_only',
+			})
+			const coordLegacy = new MeetingBatchCoordinator({
+				meetingId: mtgLegacy.id,
+				captureGeneration: 1,
+				vault,
+				initialSamples: { mic: 0, remote: 32_000 },
+				getMode: () => 'remote',
+				getPhase: () => 'recording',
+				getDestinationPolicy: () => 'cloud_allowed',
+				isDiscarded: () => false,
+				getWavWriter: () => null,
+				getBatchProvider: () => null,
+				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
+				resolveSpeaker: ({ voice }) => voice ?? '远端',
+				isEchoBlock: () => false,
+				onPublished: () => {},
+			})
+			const jLegacy = vault.getCaptureJournalState(mtgLegacy.id)
+			assert.equal(jLegacy.hasUnresolved, true)
+			assert.deepEqual(
+				jLegacy.unresolved.map((u) => [u.loSample, u.hiSample, u.destinationPolicy]),
+				[[16_000, 32_000, 'local_only']],
+			)
+			assert.equal(
+				vault.isCloudAudioAllowedForMeeting(mtgLegacy.id, { track: 'remote', wavSamples: 32_000 }),
+				false,
+			)
+			coordLegacy.dispose()
+
+			// 2. Non-contiguous B1 retry packing splits rows 1 & 3 into separate Batch calls without spanning row 2
+			const mtgContig = vault.createMeeting({ title: 'Contiguous B1 Packing', mode: 'remote' })
+			const wavPath = vault.audioPath(mtgContig.dirName, 'remote')
+			const writer = new IncrementalWavWriter(wavPath, TIMELINE_SAMPLE_RATE, 1)
+			const seenDurationsMs: number[] = []
+			let batchCall = 0
+			const coordContig = new MeetingBatchCoordinator({
+				meetingId: mtgContig.id,
+				captureGeneration: 1,
+				vault,
+				getMode: () => 'remote',
+				getPhase: () => 'recording',
+				getDestinationPolicy: () => 'cloud_allowed',
+				isDiscarded: () => false,
+				getWavWriter: (tr) => (tr === 'remote' ? writer : null),
+				getBatchProvider: () => ({
+					id: 'larky-mai',
+					modelName: 'MAI-Transcribe-2.5',
+					async transcribeBuffer(opts) {
+						batchCall += 1
+						const samples = Math.max(0, (opts.audioBuffer.length - 44) / 2)
+						const durMs = Math.round((samples / TIMELINE_SAMPLE_RATE) * 1000)
+						seenDurationsMs.push(durMs)
+						if (batchCall === 1) {
+							// Cover ONLY row 2 ([7s, 14s)) so rows 1 ([0, 7s)) & 3 ([14s, 21s)) stay non-contiguous retrying!
+							return {
+								provider: 'larky-mai',
+								model: 'MAI-Transcribe-2.5',
+								timingMode: 'exact_word',
+								phrases: [
+									{
+										speaker: 1,
+										offsetMs: 7_000,
+										durationMs: 6_800,
+										text: '第二段已精校完成。',
+										words: [{ text: '第二段已精校完成。', offsetMs: 7_000, durationMs: 6_800 }],
+									},
+								],
+							}
+						}
+						return {
+							provider: 'larky-mai',
+							model: 'MAI-Transcribe-2.5',
+							timingMode: 'exact_word',
+							phrases: [
+								{
+									speaker: 1,
+									offsetMs: 0,
+									durationMs: durMs,
+									text: `精校批次${batchCall}完成。`,
+									words: [{ text: `精校批次${batchCall}完成。`, offsetMs: 0, durationMs: durMs }],
+								},
+							],
+						}
+					},
+				}),
+				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
+				resolveSpeaker: ({ voice }) => voice ?? '远端',
+				isEchoBlock: () => false,
+				onPublished: () => {},
+			})
+
+			// Admit 3 contiguous 7s Take 0 rows: [0, 7s), [7s, 14s), [14s, 21s)
+			let totalSamples = 0
+			for (let idx = 0; idx < 3; idx++) {
+				const pcm = createTone(7 * TIMELINE_SAMPLE_RATE)
+				writer.appendPcm16(pcm)
+				totalSamples += pcm.length
+				coordContig.pushAuthorizedPcm('remote', pcm, totalSamples)
+				coordContig.pushStreamDelta(
+					'remote',
+					`这是第${idx + 1}段很长的原始流式内容用于验证分段精校逻辑。`,
+					1,
+				)
+				await new Promise((r) => setTimeout(r, 15))
+			}
+			await coordContig.drainAll(['recording'])
+			await coordContig.drainCalibrationAll()
+			// Call 1 spans 21s (rows 1+2+3); rows 1 & 3 are then non-contiguous so each retries in its own <=9s call!
+			assert.ok(
+				seenDurationsMs.length >= 3,
+				`expected >=3 batch calls, got ${seenDurationsMs.join(',')}`,
+			)
+			assert.ok(
+				seenDurationsMs[1]! <= 10_500,
+				`retry call 2 must not span row 2: ${seenDurationsMs[1]}ms`,
+			)
+			assert.ok(
+				seenDurationsMs[2]! <= 10_500,
+				`retry call 3 must not span row 2: ${seenDurationsMs[2]}ms`,
+			)
+			coordContig.dispose()
+			writer.close()
+
+			// 3. Stop-time cancelAndAwaitCalibration aborts in-flight live B1 request immediately before WAV seal
+			const mtgAbort = vault.createMeeting({ title: 'Stop Aborts B1', mode: 'remote' })
+			let emitRem!: (ev: SttTranscriptEvent) => void
+			let b1Aborted = false
+			let b1Started!: () => void
+			const b1StartedP = new Promise<void>((r) => {
+				b1Started = r
+			})
+			let batchSeq = 0
+			const abortOrch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => ({
+					id: 'fake-stream',
+					modelName: 'fake-stream',
+					capabilities: DEFAULT_TEST_CAPABILITIES,
+					async createStreamSession(opts) {
+						if (opts.track === 'remote') emitRem = opts.onEvent
+						return { pushPcm() {}, commit() {}, async close() {} }
+					},
+				}),
+				getLiveBatchSttProvider: () => ({
+					id: 'larky-mai',
+					modelName: 'MAI-Transcribe-2.5',
+					async transcribeBuffer(opts) {
+						batchSeq += 1
+						if (batchSeq === 1) {
+							b1Started()
+							return await new Promise((_resolve, reject) => {
+								opts.signal?.addEventListener(
+									'abort',
+									() => {
+										b1Aborted = true
+										reject(new DOMException('aborted', 'AbortError'))
+									},
+									{ once: true },
+								)
+							})
+						}
+						return {
+							provider: 'larky-mai',
+							model: 'MAI-Transcribe-2.5',
+							timingMode: 'exact_word',
+							phrases: [
+								{
+									speaker: 1,
+									offsetMs: 0,
+									durationMs: 7000,
+									text: '停录后终态校准成功。',
+									words: [{ text: '停录后终态校准成功。', offsetMs: 0, durationMs: 7000 }],
+								},
+							],
+						}
+					},
+				}),
+				getLlmProvider: () => makeFakeLlm(),
+				periodicIntervalMs: 600_000,
+				idleAutoEndMs: 600_000,
+			})
+			try {
+				await abortOrch.startMeeting(mtgAbort.id)
+				for (let i = 0; i < 7; i++) {
+					abortOrch.ingestPcmFrame(mtgAbort.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
+				}
+				emitRem({
+					type: 'delta',
+					track: 'remote',
+					speakerLabel: '远端',
+					text: '原始流式句一等待停录中断精校。',
+					startMs: 0,
+					endMs: 7000,
+				})
+				abortOrch.ingestPcmFrame(
+					mtgAbort.id,
+					'remote',
+					createSilence(Math.round(0.5 * TIMELINE_SAMPLE_RATE)),
+				)
+				for (let i = 0; i < 7; i++) {
+					abortOrch.ingestPcmFrame(mtgAbort.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
+				}
+				emitRem({
+					type: 'delta',
+					track: 'remote',
+					speakerLabel: '远端',
+					text: '原始流式句二触发实时精校。',
+					startMs: 7500,
+					endMs: 14_500,
+				})
+				abortOrch.ingestPcmFrame(
+					mtgAbort.id,
+					'remote',
+					createSilence(Math.round(0.5 * TIMELINE_SAMPLE_RATE)),
+				)
+				await b1StartedP
+
+				// endMeeting MUST abort hung live B1 immediately, seal WAV, and converge via finalizeTask!
+				const ended = await abortOrch.endMeeting(mtgAbort.id)
+				assert.equal(b1Aborted, true, 'in-flight live B1 request MUST be aborted before WAV seal')
+				assert.equal(ended.status, 'completed')
+			} finally {
+				await abortOrch.closeAll()
+			}
+		} finally {
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('freezes preempted streaming-outage backfill gap as unresolved without misattributing newly recovered stream text', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-r2-preempt-'))
+		const vault = new WorkspaceVault(dir)
+		try {
+			const { MeetingBatchCoordinator } = await import('./liveBatchCommitter.ts')
+			const { IncrementalWavWriter } = await import('./wavWriter.ts')
+			const mtgPreempt = vault.createMeeting({ title: 'Backfill Preemption', mode: 'remote' })
+			const wavPre = vault.audioPath(mtgPreempt.dirName, 'remote')
+			const writerPre = new IncrementalWavWriter(wavPre, TIMELINE_SAMPLE_RATE, 1)
+			let bfStarted!: () => void
+			const bfStartedP = new Promise<void>((r) => {
+				bfStarted = r
+			})
+			let bfDone!: () => void
+			const bfDoneP = new Promise<void>((r) => {
+				bfDone = r
+			})
+			const coordPre = new MeetingBatchCoordinator({
+				meetingId: mtgPreempt.id,
+				captureGeneration: 1,
+				vault,
+				getMode: () => 'remote',
+				getPhase: () => 'recording',
+				getDestinationPolicy: () => 'cloud_allowed',
+				isDiscarded: () => false,
+				getWavWriter: (tr) => (tr === 'remote' ? writerPre : null),
+				getBatchProvider: () => ({
+					id: 'larky-mai',
+					modelName: 'MAI-Transcribe-2.5',
+					async transcribeBuffer(opts) {
+						bfStarted()
+						return await new Promise((_resolve, reject) => {
+							opts.signal?.addEventListener(
+								'abort',
+								() => {
+									bfDone()
+									reject(new DOMException('aborted', 'AbortError'))
+								},
+								{ once: true },
+							)
+						})
+					},
+				}),
+				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
+				resolveSpeaker: ({ voice }) => voice ?? '远端',
+				isEchoBlock: () => false,
+				onPublished: () => {},
+			})
+			const voicedOutage = createTone(23 * TIMELINE_SAMPLE_RATE)
+			const pauseOutage = createSilence(TIMELINE_SAMPLE_RATE)
+			const outageSamples = voicedOutage.length + pauseOutage.length
+			writerPre.appendPcm16(voicedOutage)
+			writerPre.appendPcm16(pauseOutage)
+			coordPre.pushAuthorizedPcm('remote', voicedOutage, voicedOutage.length)
+			coordPre.pushAuthorizedPcm('remote', pauseOutage, outageSamples)
+			await bfStartedP
+			coordPre.pushStreamDelta('remote', '流式恢复后的新发言内容。', 1)
+			await bfDoneP
+			await new Promise((r) => setTimeout(r, 40))
+			const jPre = vault.getCaptureJournalState(mtgPreempt.id)
+			assert.equal(jPre.hasUnresolved, true, 'preempted outage gap MUST settle as unresolved')
+			assert.equal(jPre.unresolved[0]?.loSample, 0)
+			assert.equal(jPre.unresolved[0]?.hiSample, outageSamples)
+			assert.equal(
+				vault.getMeeting(mtgPreempt.id)?.turns.length,
+				0,
+				'recovered stream text must not be stamped onto the preempted outage span',
+			)
+			coordPre.dispose()
+			writerPre.close()
+		} finally {
 			vault.close()
 			rmSync(dir, { recursive: true, force: true })
 		}

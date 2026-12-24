@@ -423,6 +423,16 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			})
 			// Create local WAV audio + plugin artifact and mark meeting completed
 			writeFileSync(vaultA.audioPath(mtgA.dirName, 'mic'), Buffer.from('RIFF_FAKE_WAV_DATA'))
+			vaultA.recordCaptureJournalOutcome(mtgA.id, {
+				track: 'mic',
+				region: 0,
+				loSample: 0,
+				hiSample: 16_000,
+				windowHash: 'sync-test-mic-a',
+				outcome: 'committed',
+				settledToSample: 16_000,
+				destinationPolicy: 'cloud_allowed',
+			})
 			const artDir = join(vaultA.meetingDir(mtgA.dirName), 'artifacts', 'pptx-deck')
 			mkdirSync(artDir, { recursive: true })
 			writeFileSync(join(artDir, 'deck.txt'), 'slide 1')
@@ -728,6 +738,16 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			const t1 = vault.createTag({ name: 'TempTag', color: 'amber' })
 			const mtg = vault.createMeeting({ title: 'Wav Fallback Test', tagIds: [t1.id] })
 			writeFileSync(vault.audioPath(mtg.dirName, 'mic'), readFileSync(wavFile))
+			vault.recordCaptureJournalOutcome(mtg.id, {
+				track: 'mic',
+				region: 0,
+				loSample: 0,
+				hiSample: 3200,
+				windowHash: 'sync-test-wav-fb',
+				outcome: 'committed',
+				settledToSample: 3200,
+				destinationPolicy: 'cloud_allowed',
+			})
 			vault.updateMeetingStatus(mtg.id, { status: 'completed', durationSec: 1 })
 			force401Once = true
 			const st1 = await engine.syncNow()
@@ -810,6 +830,16 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 				vault.compressedAudioPath(mtg.dirName, 'mic'),
 				Buffer.from('0123456789ABCDEFGH'),
 			)
+			vault.recordCaptureJournalOutcome(mtg.id, {
+				track: 'mic',
+				region: 0,
+				loSample: 0,
+				hiSample: 80_000,
+				windowHash: 'sync-test-m4a-mp',
+				outcome: 'committed',
+				settledToSample: 80_000,
+				destinationPolicy: 'cloud_allowed',
+			})
 			vault.updateMeetingStatus(mtg.id, { status: 'completed', durationSec: 5 })
 			const st = await engine.syncNow()
 			assert.equal(st.phase, 'idle')
@@ -863,6 +893,42 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			vault.updateMeetingMeta(mtgLocalOnly.id, { description: 'trigger resync' })
 			await engine.syncNow()
 			assert.equal(vault.getSyncBlob(mtgLocalOnly.id, 'audio', 'mic'), null)
+
+			// Fail-closed: unjournaled WAV and M4A with an unjournaled middle gap MUST NEVER upload!
+			settings.update({ cloudSync: { audioPolicy: 'compressed' } })
+			const mtgUnjournaled = vault.createMeeting({ title: 'Unjournaled Fail Closed' })
+			writeFileSync(vault.audioPath(mtgUnjournaled.dirName, 'mic'), Buffer.alloc(44 + 32_000))
+			vault.updateMeetingStatus(mtgUnjournaled.id, { status: 'completed', durationSec: 1 })
+
+			const mtgM4aGap = vault.createMeeting({ title: 'M4A Middle Gap Fail Closed' })
+			vault.recordCaptureJournalOutcome(mtgM4aGap.id, {
+				track: 'mic',
+				region: 0,
+				loSample: 0,
+				hiSample: 16_000,
+				windowHash: 'gap-head',
+				outcome: 'committed',
+				settledToSample: 16_000,
+				destinationPolicy: 'cloud_allowed',
+			})
+			vault.recordCaptureJournalOutcome(mtgM4aGap.id, {
+				track: 'mic',
+				region: 0,
+				loSample: 32_000,
+				hiSample: 48_000,
+				windowHash: 'gap-tail',
+				outcome: 'committed',
+				settledToSample: 48_000,
+				destinationPolicy: 'cloud_allowed',
+			})
+			writeFileSync(
+				vault.compressedAudioPath(mtgM4aGap.dirName, 'mic'),
+				Buffer.from('M4A_WITH_1S_UNJOURNALED_MIDDLE_GAP'),
+			)
+			vault.updateMeetingStatus(mtgM4aGap.id, { status: 'completed', durationSec: 3 })
+			await engine.syncNow()
+			assert.equal(vault.getSyncBlob(mtgUnjournaled.id, 'audio', 'mic'), null)
+			assert.equal(vault.getSyncBlob(mtgM4aGap.id, 'audio', 'mic'), null)
 
 			// Self-revoke automatically logs out locally
 			await engine.revokeDevice('mac-mp')
@@ -929,6 +995,16 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			const tag = vaultA.createTag({ name: 'DeleteMe', color: 'rose' })
 			const mtg = vaultA.createMeeting({ title: 'Wav Only Meeting', tagIds: [tag.id] })
 			writeFileSync(vaultA.audioPath(mtg.dirName, 'mic'), Buffer.from('RIFF_RAW_WAV_123'))
+			vaultA.recordCaptureJournalOutcome(mtg.id, {
+				track: 'mic',
+				region: 0,
+				loSample: 0,
+				hiSample: 32_000,
+				windowHash: 'sync-test-wav-only',
+				outcome: 'committed',
+				settledToSample: 32_000,
+				destinationPolicy: 'cloud_allowed',
+			})
 			vaultA.updateMeetingStatus(mtg.id, { status: 'completed', durationSec: 2 })
 
 			// Concurrent syncNow calls deduplicate cleanly

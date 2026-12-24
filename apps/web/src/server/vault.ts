@@ -108,6 +108,7 @@ import {
 import { materializePlannedBlock, type PlannedBlockCommit } from './compute/batchWindowPlanner.ts'
 import {
 	computeMeetingResourceHashes,
+	formatTurnClock,
 	MAX_MEETING_DOC_BYTES,
 	MAX_MEETING_DOCS_TOTAL_BYTES,
 	normalizeAndValidateNotes,
@@ -132,6 +133,8 @@ import {
 	type MediaBlock,
 	msToSamples,
 	type SampleSpan,
+	samplesToEndMs,
+	samplesToStartMs,
 	synthesizeTimelineFromLegacyTurns,
 	TIMELINE_SAMPLE_RATE,
 	type TimelineAsset,
@@ -7220,6 +7223,8 @@ export class WorkspaceVault {
 			windowHash: string
 			settledToSample: number
 			destinationPolicy: 'cloud_allowed' | 'local_only'
+			calibrationStatus?: 'pending' | 'retrying' | 'done' | 'skipped_fenced' | 'failed'
+			owner?: 'realtime_take0' | 'batch'
 			plans: readonly PlannedBlockCommit[]
 			diarSnapshot?: DiarSnapshot | null
 			deferDerived?: boolean
@@ -7243,6 +7248,17 @@ export class WorkspaceVault {
 		seqEnd: number | null
 		turnIds: string[]
 		committedTurns: TranscriptTurn[]
+		admittedRows: Array<{
+			turnId: string
+			blockSeq: number
+			track: AudioTrack
+			region: number
+			base: [number, number]
+			pcm: SampleSpan
+			speaker: string
+			voice: string | null
+			take0Text: string
+		}>
 		suppressedEchoTexts: string[]
 	} {
 		const ctx = this.getLiveTurnContext(meetingId)
@@ -7255,11 +7271,14 @@ export class WorkspaceVault {
 				seqEnd: null,
 				turnIds: [],
 				committedTurns: [],
+				admittedRows: [],
 				suppressedEchoTexts: [],
 			}
 		}
 
 		const deferDerived = input.deferDerived === true
+		const calibrationStatus = input.calibrationStatus ?? 'done'
+		const owner = input.owner ?? 'batch'
 		let nextRevision = 0
 		let insertedCount = 0
 		let deduplicated = false
@@ -7267,6 +7286,17 @@ export class WorkspaceVault {
 		let seqEnd: number | null = null
 		let resultTurnIds: string[] = []
 		const committedEntries: Array<{ seq: number; turn: TranscriptTurn }> = []
+		const admittedRows: Array<{
+			turnId: string
+			blockSeq: number
+			track: AudioTrack
+			region: number
+			base: [number, number]
+			pcm: SampleSpan
+			speaker: string
+			voice: string | null
+			take0Text: string
+		}> = []
 		const suppressedEchoTexts: string[] = []
 		let nextTurnCount = ctx.turnCount
 		let nextHasEn = ctx.hasEn
@@ -7332,6 +7362,33 @@ export class WorkspaceVault {
 					throw new OpenPlatformConflictError(
 						'CAPTURE_WINDOW_CONFLICT',
 						`Capture journal window [${input.loSample}, ${input.hiSample}) already settled as ${prev.outcome} with different hash`,
+					)
+				}
+			}
+
+			// Enforce strict non-overlapping ownership across distinct intervals on the same (track, region)
+			if (input.hiSample > input.loSample) {
+				const overlapRow = this.stmt(
+					`SELECT lo_sample, hi_sample, outcome
+					 FROM meeting_capture_journal
+					 WHERE meeting_id = ? AND track = ? AND region = ?
+					   AND hi_sample > lo_sample
+					   AND NOT (lo_sample = ? AND hi_sample = ?)
+					   AND lo_sample < ? AND hi_sample > ?
+					 LIMIT 1`,
+				).get(
+					meetingId,
+					input.track,
+					input.region,
+					input.loSample,
+					input.hiSample,
+					input.hiSample,
+					input.loSample,
+				) as { lo_sample: number; hi_sample: number; outcome: string } | undefined
+				if (overlapRow) {
+					throw new OpenPlatformConflictError(
+						'CAPTURE_WINDOW_OVERLAP',
+						`Capture journal window [${input.loSample}, ${input.hiSample}) overlaps existing [${overlapRow.lo_sample}, ${overlapRow.hi_sample}) (${overlapRow.outcome})`,
 					)
 				}
 			}
@@ -7476,7 +7533,13 @@ export class WorkspaceVault {
 							},
 						],
 					)
-					for (const turn of projectedTurns) {
+					for (let tIdx = 0; tIdx < projectedTurns.length; tIdx++) {
+						const turn = projectedTurns[tIdx]!
+						const st = resolvedAutoPlan.starts[tIdx]
+						const stNext = resolvedAutoPlan.starts[tIdx + 1]
+						const rowBase: [number, number] = st
+							? [st.at, stNext ? stNext.at : resolvedAutoPlan.base[1]]
+							: [resolvedAutoPlan.base[0], resolvedAutoPlan.base[1]]
 						rowSeq += 1
 						insertTurn.run(
 							meetingId,
@@ -7497,6 +7560,23 @@ export class WorkspaceVault {
 						nextTurnCount += 1
 						insertedTurnIds.push(turn.id)
 						committedEntries.push({ seq: rowSeq, turn })
+						admittedRows.push({
+							turnId: turn.id,
+							blockSeq: block.seq,
+							track: block.track,
+							region: block.region,
+							base: rowBase,
+							pcm: [
+								Math.round((turn.startMs * TIMELINE_SAMPLE_RATE) / 1000),
+								Math.max(
+									Math.round((turn.startMs * TIMELINE_SAMPLE_RATE) / 1000) + 1,
+									Math.round((turn.endMs * TIMELINE_SAMPLE_RATE) / 1000),
+								),
+							],
+							speaker: turn.speaker,
+							voice: st?.voice ?? null,
+							take0Text: turn.text,
+						})
 						if (/[a-zA-Z]{4,}/.test(turn.text)) nextHasEn = true
 						if (/[\u4e00-\u9fff]/.test(turn.text)) nextHasZh = true
 						if (turn.text) nextSnippet = turn.text.slice(0, 90)
@@ -7510,8 +7590,8 @@ export class WorkspaceVault {
 				`INSERT INTO meeting_capture_journal (
 					meeting_id, track, region, lo_sample, hi_sample, window_hash,
 					outcome, settled_to_sample, seq_start, seq_end, turn_ids_json,
-					destination_policy, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, 'committed', ?, ?, ?, ?, ?, ?, ?)
+					destination_policy, calibration_status, retry_count, owner, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, 'committed', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
 				ON CONFLICT(meeting_id, track, region, lo_sample, hi_sample) DO UPDATE SET
 					window_hash = excluded.window_hash,
 					outcome = 'committed',
@@ -7520,6 +7600,8 @@ export class WorkspaceVault {
 					seq_end = excluded.seq_end,
 					turn_ids_json = excluded.turn_ids_json,
 					destination_policy = excluded.destination_policy,
+					calibration_status = excluded.calibration_status,
+					owner = excluded.owner,
 					updated_at = excluded.updated_at`,
 			).run(
 				meetingId,
@@ -7533,6 +7615,8 @@ export class WorkspaceVault {
 				seqEnd,
 				JSON.stringify(insertedTurnIds),
 				input.destinationPolicy,
+				calibrationStatus,
+				owner,
 				nowIso,
 				nowIso,
 			)
@@ -7568,6 +7652,7 @@ export class WorkspaceVault {
 				seqEnd,
 				turnIds: resultTurnIds,
 				committedTurns: [],
+				admittedRows: [],
 				suppressedEchoTexts: [],
 			}
 		}
@@ -7600,13 +7685,14 @@ export class WorkspaceVault {
 			seqEnd,
 			turnIds: resultTurnIds,
 			committedTurns: committedEntries.map((e) => e.turn),
+			admittedRows,
 			suppressedEchoTexts,
 		}
 	}
 
 	/**
 	 * Record a zero-block capture journal outcome (silence, muted, or unresolved gap)
-	 * atomically inside SQLite with idempotency and Fail-Closed terminal conflict protection.
+	 * atomically inside SQLite with idempotency, non-overlapping ownership, and Fail-Closed protection.
 	 */
 	recordCaptureJournalOutcome(
 		meetingId: string,
@@ -7616,9 +7702,11 @@ export class WorkspaceVault {
 			loSample: number
 			hiSample: number
 			windowHash: string
-			outcome: 'silence' | 'muted' | 'unresolved'
+			outcome: 'committed' | 'silence' | 'muted' | 'unresolved'
 			settledToSample: number
 			destinationPolicy: 'cloud_allowed' | 'local_only'
+			calibrationStatus?: 'pending' | 'retrying' | 'done' | 'skipped_fenced' | 'failed'
+			owner?: 'realtime_take0' | 'batch' | 'silence' | 'muted' | 'unresolved'
 		},
 	): { deduplicated: boolean } {
 		let deduplicated = false
@@ -7641,18 +7729,55 @@ export class WorkspaceVault {
 					)
 				}
 			}
+			if (entry.hiSample > entry.loSample) {
+				const overlapRow = this.stmt(
+					`SELECT lo_sample, hi_sample, outcome
+					 FROM meeting_capture_journal
+					 WHERE meeting_id = ? AND track = ? AND region = ?
+					   AND hi_sample > lo_sample
+					   AND NOT (lo_sample = ? AND hi_sample = ?)
+					   AND lo_sample < ? AND hi_sample > ?
+					 LIMIT 1`,
+				).get(
+					meetingId,
+					entry.track,
+					entry.region,
+					entry.loSample,
+					entry.hiSample,
+					entry.hiSample,
+					entry.loSample,
+				) as { lo_sample: number; hi_sample: number; outcome: string } | undefined
+				if (overlapRow) {
+					throw new OpenPlatformConflictError(
+						'CAPTURE_WINDOW_OVERLAP',
+						`Capture journal window [${entry.loSample}, ${entry.hiSample}) overlaps existing [${overlapRow.lo_sample}, ${overlapRow.hi_sample}) (${overlapRow.outcome})`,
+					)
+				}
+			}
 			const nowIso = new Date().toISOString()
+			const owner =
+				entry.owner ??
+				(entry.outcome === 'committed'
+					? 'realtime_take0'
+					: entry.outcome === 'silence'
+						? 'silence'
+						: entry.outcome === 'muted'
+							? 'muted'
+							: 'unresolved')
+			const calibrationStatus = entry.calibrationStatus ?? 'done'
 			this.stmt(
 				`INSERT INTO meeting_capture_journal (
 					meeting_id, track, region, lo_sample, hi_sample, window_hash,
 					outcome, settled_to_sample, seq_start, seq_end, turn_ids_json,
-					destination_policy, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '[]', ?, ?, ?)
+					destination_policy, calibration_status, retry_count, owner, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '[]', ?, ?, 0, ?, ?, ?)
 				ON CONFLICT(meeting_id, track, region, lo_sample, hi_sample) DO UPDATE SET
 					window_hash = excluded.window_hash,
 					outcome = excluded.outcome,
 					settled_to_sample = excluded.settled_to_sample,
 					destination_policy = excluded.destination_policy,
+					calibration_status = excluded.calibration_status,
+					owner = excluded.owner,
 					updated_at = excluded.updated_at`,
 			).run(
 				meetingId,
@@ -7664,6 +7789,8 @@ export class WorkspaceVault {
 				entry.outcome,
 				entry.settledToSample,
 				entry.destinationPolicy,
+				calibrationStatus,
+				owner,
 				nowIso,
 				nowIso,
 			)
@@ -7672,10 +7799,12 @@ export class WorkspaceVault {
 	}
 
 	/**
-	 * Load authoritative per-track capture progress, unresolved gaps, and persisted destination policy.
+	 * Load authoritative per-track capture progress (strictly contiguous settled prefix from 0),
+	 * unresolved gaps, pending async calibrations, and persisted destination policy.
 	 */
 	getCaptureJournalState(meetingId: string): {
 		settledThrough: Record<AudioTrack, number>
+		allSpansByTrack: Record<AudioTrack, SampleSpan[]>
 		unresolved: Array<{
 			track: AudioTrack
 			region: number
@@ -7683,15 +7812,27 @@ export class WorkspaceVault {
 			hiSample: number
 			destinationPolicy: 'cloud_allowed' | 'local_only'
 		}>
+		pendingCalibration: Array<{
+			track: AudioTrack
+			region: number
+			loSample: number
+			hiSample: number
+			turnIds: string[]
+			calibrationStatus: 'pending' | 'retrying' | 'failed'
+			retryCount: number
+			destinationPolicy: 'cloud_allowed' | 'local_only'
+		}>
 		hasUnresolved: boolean
+		hasPendingCalibration: boolean
 		hasLocalOnlyPolicy: boolean
 		hasAnyRecord: boolean
 	} {
 		const rows = this.stmt(
-			`SELECT track, region, lo_sample, hi_sample, outcome, settled_to_sample, destination_policy
+			`SELECT track, region, lo_sample, hi_sample, outcome, settled_to_sample,
+				turn_ids_json, destination_policy, calibration_status, retry_count
 			 FROM meeting_capture_journal
 			 WHERE meeting_id = ?
-			 ORDER BY track ASC, region ASC, lo_sample ASC`,
+			 ORDER BY track ASC, lo_sample ASC, hi_sample ASC`,
 		).all(meetingId) as Array<{
 			track: AudioTrack
 			region: number
@@ -7699,9 +7840,13 @@ export class WorkspaceVault {
 			hi_sample: number
 			outcome: 'committed' | 'silence' | 'muted' | 'unresolved'
 			settled_to_sample: number
+			turn_ids_json: string
 			destination_policy: 'cloud_allowed' | 'local_only'
+			calibration_status: 'pending' | 'retrying' | 'done' | 'skipped_fenced' | 'failed'
+			retry_count: number
 		}>
 		const settledThrough: Record<AudioTrack, number> = { mic: 0, remote: 0 }
+		const trackSpans: Record<AudioTrack, Array<[number, number]>> = { mic: [], remote: [] }
 		const unresolved: Array<{
 			track: AudioTrack
 			region: number
@@ -7709,17 +7854,52 @@ export class WorkspaceVault {
 			hiSample: number
 			destinationPolicy: 'cloud_allowed' | 'local_only'
 		}> = []
+		const pendingCalibration: Array<{
+			track: AudioTrack
+			region: number
+			loSample: number
+			hiSample: number
+			turnIds: string[]
+			calibrationStatus: 'pending' | 'retrying' | 'failed'
+			retryCount: number
+			destinationPolicy: 'cloud_allowed' | 'local_only'
+		}> = []
 		let hasLocalOnlyPolicy = false
 		for (const r of rows) {
-			if (r.settled_to_sample > settledThrough[r.track]) {
-				settledThrough[r.track] = Number(r.settled_to_sample)
+			const lo = Number(r.lo_sample)
+			const hi = Math.max(lo, Number(r.hi_sample), Number(r.settled_to_sample))
+			if (hi > lo) {
+				trackSpans[r.track].push([lo, hi])
 			}
 			if (r.outcome === 'unresolved') {
 				unresolved.push({
 					track: r.track,
 					region: Number(r.region),
-					loSample: Number(r.lo_sample),
+					loSample: lo,
 					hiSample: Number(r.hi_sample),
+					destinationPolicy: r.destination_policy,
+				})
+			}
+			if (
+				r.outcome === 'committed' &&
+				(r.calibration_status === 'pending' ||
+					r.calibration_status === 'retrying' ||
+					r.calibration_status === 'failed')
+			) {
+				let turnIds: string[]
+				try {
+					turnIds = JSON.parse(r.turn_ids_json) as string[]
+				} catch {
+					turnIds = []
+				}
+				pendingCalibration.push({
+					track: r.track,
+					region: Number(r.region),
+					loSample: lo,
+					hiSample: Number(r.hi_sample),
+					turnIds,
+					calibrationStatus: r.calibration_status,
+					retryCount: Number(r.retry_count ?? 0),
 					destinationPolicy: r.destination_policy,
 				})
 			}
@@ -7727,26 +7907,885 @@ export class WorkspaceVault {
 				hasLocalOnlyPolicy = true
 			}
 		}
+
+		// Compute strictly contiguous covered prefix from sample 0 (never jump over an unaccounted gap)
+		for (const tr of ['mic', 'remote'] as const) {
+			const sorted = trackSpans[tr].sort((a, b) => a[0] - b[0] || a[1] - b[1])
+			let cursor = 0
+			for (const [lo, hi] of sorted) {
+				if (lo > cursor) break
+				if (hi > cursor) cursor = hi
+			}
+			settledThrough[tr] = cursor
+		}
+
 		return {
 			settledThrough,
+			allSpansByTrack: trackSpans,
 			unresolved,
+			pendingCalibration,
 			hasUnresolved: unresolved.length > 0,
+			hasPendingCalibration: pendingCalibration.length > 0,
 			hasLocalOnlyPolicy,
 			hasAnyRecord: rows.length > 0,
 		}
 	}
 
 	/**
-	 * Fail-closed persisted audio destination check: denies cloud audio egress for a meeting
-	 * whenever ANY recorded span/region carries `local_only`, independent of current global settings.
+	 * Policy query ONLY: returns true if this meeting is locked to `local_only` via metadata or journal.
+	 * Separate from positive cloud audio egress authorization (`isCloudAudioAllowedForMeeting`).
 	 */
-	isCloudAudioAllowedForMeeting(meetingId: string): boolean {
-		const row = this.stmt(
+	hasMeetingLocalOnlyPolicy(meetingId: string): boolean {
+		const blocked = this.stmt(
 			`SELECT 1 AS blocked FROM meeting_capture_journal
 			 WHERE meeting_id = ? AND destination_policy = 'local_only'
 			 LIMIT 1`,
 		).get(meetingId) as { blocked?: number } | undefined
-		return !row?.blocked
+		if (blocked?.blocked) return true
+
+		const metaRow = this.stmt('SELECT metadata_json FROM meetings WHERE id = ?').get(meetingId) as
+			{ metadata_json?: string | null } | undefined
+		if (metaRow?.metadata_json) {
+			try {
+				const meta = JSON.parse(metaRow.metadata_json) as Record<string, unknown>
+				if (meta.audioDestinationPolicy === 'local_only') return true
+			} catch {
+				// ignore malformed metadata JSON
+			}
+		}
+		return false
+	}
+
+	/**
+	 * Strict fail-closed positive cloud audio egress authorization:
+	 * - Always denies if `hasMeetingLocalOnlyPolicy(meetingId)` is true.
+	 * - Whenever `options.track` is specified (actual audio egress), REQUIRES positive contiguous
+	 *   `cloud_allowed` journal coverage over the entire physical span `[loSample, hiSample)` / `wavSamples`
+	 *   (or `[0, max(asset.samples, maxHi))` with zero gaps and zero unresolved rows for M4A-only egress).
+	 * - Unjournaled tracks/meetings ALWAYS fail closed when `options.track` or `requirePositiveJournal` is set.
+	 */
+	isCloudAudioAllowedForMeeting(
+		meetingId: string,
+		options?: {
+			track?: AudioTrack
+			loSample?: number
+			hiSample?: number
+			wavSamples?: number
+			requirePositiveJournal?: boolean
+			requireTrackAuthorization?: boolean
+			/** Narrow escape hatch ONLY for explicitly authorized unresolved-gap recovery. */
+			allowUnresolvedRecovery?: boolean
+		},
+	): boolean {
+		if (this.hasMeetingLocalOnlyPolicy(meetingId)) return false
+
+		// Meeting-level policy check without a specific track (e.g. live session policy inheritance)
+		if (!options?.track) {
+			if (options?.requirePositiveJournal) {
+				const hasAllowed = this.stmt(
+					`SELECT 1 AS ok FROM meeting_capture_journal
+					 WHERE meeting_id = ? AND destination_policy = 'cloud_allowed' LIMIT 1`,
+				).get(meetingId)
+				return Boolean(hasAllowed)
+			}
+			return true
+		}
+
+		const rows = this.stmt(
+			`SELECT lo_sample, hi_sample, outcome, destination_policy
+			 FROM meeting_capture_journal
+			 WHERE meeting_id = ? AND track = ? AND hi_sample > lo_sample
+			 ORDER BY lo_sample ASC, hi_sample ASC`,
+		).all(meetingId, options.track) as Array<{
+			lo_sample: number
+			hi_sample: number
+			outcome: 'committed' | 'silence' | 'muted' | 'unresolved'
+			destination_policy: 'cloud_allowed' | 'local_only'
+		}>
+
+		if (rows.length === 0) {
+			return false
+		}
+
+		const allowUnresolved = Boolean(options.allowUnresolvedRecovery)
+		const hasSpan = options.hiSample !== undefined || options.wavSamples !== undefined
+		let checkLo: number
+		let checkHi: number
+		if (hasSpan) {
+			checkLo = Math.max(0, Math.round(options.loSample ?? 0))
+			checkHi = Math.max(checkLo, Math.round(options.hiSample ?? options.wavSamples ?? 0))
+			if (checkHi <= checkLo) {
+				return rows.every(
+					(r) =>
+						r.destination_policy === 'cloud_allowed' &&
+						(allowUnresolved || r.outcome !== 'unresolved'),
+				)
+			}
+		} else {
+			if (
+				rows.some(
+					(r) =>
+						r.destination_policy !== 'cloud_allowed' ||
+						(!allowUnresolved && r.outcome === 'unresolved'),
+				)
+			) {
+				return false
+			}
+			let maxRowHi = 0
+			for (const r of rows) {
+				if (Number(r.hi_sample) > maxRowHi) maxRowHi = Number(r.hi_sample)
+			}
+			let assetSamples = 0
+			const assetRow = this.stmt(
+				`SELECT payload_json FROM meeting_timeline_lanes
+				 WHERE meeting_id = ? AND track = ? AND lane = 'asset'
+				 LIMIT 1`,
+			).get(meetingId, options.track) as { payload_json?: string } | undefined
+			if (assetRow?.payload_json) {
+				try {
+					const asset = JSON.parse(assetRow.payload_json) as { samples?: number }
+					if (typeof asset.samples === 'number' && Number.isFinite(asset.samples)) {
+						assetSamples = Math.max(0, Math.round(asset.samples))
+					}
+				} catch {
+					// ignore malformed asset JSON
+				}
+			}
+			checkLo = 0
+			checkHi = Math.max(maxRowHi, assetSamples)
+			if (checkHi <= 0) return false
+		}
+
+		let covered = checkLo
+		for (const r of rows) {
+			const rLo = Number(r.lo_sample)
+			const rHi = Number(r.hi_sample)
+			const intersects = rLo < checkHi && rHi > checkLo
+			if (r.destination_policy !== 'cloud_allowed') {
+				if (intersects) return false
+				continue
+			}
+			if (!allowUnresolved && r.outcome === 'unresolved') {
+				if (intersects) return false
+				continue
+			}
+			if (rHi <= covered) continue
+			if (rLo > covered) return false
+			covered = Math.max(covered, rHi)
+			if (covered >= checkHi) break
+		}
+		return covered >= checkHi
+	}
+
+	/**
+	 * Atomically split an existing `unresolved` journal row `[gapLo, gapHi)` into `[gapLo, resolvedHi)`
+	 * and `[resolvedHi, gapHi)` so partial recovery NEVER erases an unrecognized voiced tail.
+	 */
+	splitUnresolvedCaptureGap(
+		meetingId: string,
+		input: {
+			track: AudioTrack
+			region: number
+			gapLoSample: number
+			gapHiSample: number
+			resolvedHiSample: number
+			destinationPolicy: 'cloud_allowed' | 'local_only'
+			remainderHash: string
+		},
+	): boolean {
+		const { track, region, gapLoSample, gapHiSample, resolvedHiSample, destinationPolicy } = input
+		if (resolvedHiSample <= gapLoSample || resolvedHiSample >= gapHiSample) return false
+		let split = false
+		this.transaction(() => {
+			const row = this.stmt(
+				`SELECT outcome FROM meeting_capture_journal
+				 WHERE meeting_id = ? AND track = ? AND region = ? AND lo_sample = ? AND hi_sample = ?`,
+			).get(meetingId, track, region, gapLoSample, gapHiSample) as { outcome: string } | undefined
+			if (row?.outcome !== 'unresolved') return
+			const nowIso = new Date().toISOString()
+			this.stmt(
+				`DELETE FROM meeting_capture_journal
+				 WHERE meeting_id = ? AND track = ? AND region = ? AND lo_sample = ? AND hi_sample = ?`,
+			).run(meetingId, track, region, gapLoSample, gapHiSample)
+			const ins = this.stmt(
+				`INSERT INTO meeting_capture_journal (
+					meeting_id, track, region, lo_sample, hi_sample, window_hash,
+					outcome, settled_to_sample, seq_start, seq_end, turn_ids_json,
+					destination_policy, calibration_status, retry_count, owner, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, 'unresolved', ?, NULL, NULL, '[]', ?, 'done', 0, 'unresolved', ?, ?)`,
+			)
+			ins.run(
+				meetingId,
+				track,
+				region,
+				gapLoSample,
+				resolvedHiSample,
+				`${input.remainderHash}:prefix`,
+				resolvedHiSample,
+				destinationPolicy,
+				nowIso,
+				nowIso,
+			)
+			ins.run(
+				meetingId,
+				track,
+				region,
+				resolvedHiSample,
+				gapHiSample,
+				`${input.remainderHash}:tail`,
+				gapHiSample,
+				destinationPolicy,
+				nowIso,
+				nowIso,
+			)
+			split = true
+		})
+		return split
+	}
+
+	/**
+	 * Lightweight O(K) pre-planning fence lookup for Workflow-B1 calibration targets.
+	 * Inspects only targeted annotation rows, workspace anchors, and override/take lanes
+	 * (never scanning `acoustic.diar`).
+	 */
+	getCalibrationFencedTurnIds(
+		meetingId: string,
+		targets: ReadonlyArray<{ turnId: string; track: AudioTrack; base: [number, number] }>,
+	): Set<string> {
+		const fenced = new Set<string>()
+		if (targets.length === 0) return fenced
+
+		const targetIds = new Set(targets.map((t) => t.turnId))
+		const placeholders = targets.map(() => '?').join(', ')
+		const annRows = this.db
+			.prepare(
+				`SELECT target_id FROM annotations
+				 WHERE meeting_id = ? AND scope = 'transcript' AND target_id IN (${placeholders})`,
+			)
+			.all(meetingId, ...targets.map((t) => t.turnId)) as Array<{ target_id: string }>
+		for (const r of annRows) fenced.add(String(r.target_id))
+
+		const wsRow = this.stmt(
+			'SELECT workspace_json FROM meeting_documents WHERE meeting_id = ?',
+		).get(meetingId) as { workspace_json?: string | null } | undefined
+		if (wsRow?.workspace_json) {
+			try {
+				const ws = JSON.parse(wsRow.workspace_json) as WorkspaceDocument
+				for (const node of ws.timelineNodes ?? []) {
+					for (const blk of node.blocks ?? []) {
+						for (const anchor of blk.anchors ?? []) {
+							if (targetIds.has(anchor)) fenced.add(anchor)
+						}
+					}
+				}
+			} catch {
+				// ignore malformed workspace JSON
+			}
+		}
+
+		const byTrack = new Map<AudioTrack, Array<{ turnId: string; base: [number, number] }>>()
+		for (const t of targets) {
+			if (fenced.has(t.turnId)) continue
+			const list = byTrack.get(t.track) ?? []
+			list.push({ turnId: t.turnId, base: t.base })
+			byTrack.set(t.track, list)
+		}
+		for (const [track, trackTargets] of byTrack) {
+			const overrideRows = this.stmt(
+				`SELECT payload_json
+				 FROM meeting_timeline_lanes
+				 WHERE meeting_id = ? AND track = ?
+				   AND lane IN ('cut.user', 'text.user', 'take.asr', 'take.external')`,
+			).all(meetingId, track) as Array<{ payload_json: string }>
+			for (const r of overrideRows) {
+				try {
+					const val = JSON.parse(r.payload_json) as { base?: unknown }
+					if (!Array.isArray(val.base) || val.base.length !== 2) continue
+					const cb0 = Number(val.base[0])
+					const cb1 = Number(val.base[1])
+					for (const t of trackTargets) {
+						if (cb0 < t.base[1] && t.base[0] < cb1) {
+							fenced.add(t.turnId)
+						}
+					}
+				} catch {
+					// ignore corrupt JSON
+				}
+			}
+		}
+		return fenced
+	}
+
+	/**
+	 * Mark persisted `local_only` destination policy in meeting metadata as well as journal
+	 * so Cloud Sync bundles and post-restart checks remain fail-closed even without journal sync.
+	 */
+	stampMeetingLocalOnlyPolicy(meetingId: string): void {
+		this.transaction(() => {
+			const row = this.stmt('SELECT metadata_json FROM meetings WHERE id = ?').get(meetingId) as
+				{ metadata_json?: string | null } | undefined
+			if (!row) return
+			let meta: Record<string, unknown> = {}
+			if (row.metadata_json) {
+				try {
+					const parsed = JSON.parse(row.metadata_json)
+					if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+						meta = parsed as Record<string, unknown>
+					}
+				} catch {
+					meta = {}
+				}
+			}
+			if (meta.audioDestinationPolicy === 'local_only') return
+			meta.audioDestinationPolicy = 'local_only'
+			this.stmt('UPDATE meetings SET metadata_json = ?, updated_at = ? WHERE id = ?').run(
+				JSON.stringify(meta),
+				new Date().toISOString(),
+				meetingId,
+			)
+		})
+	}
+
+	/**
+	 * Update capture journal calibration state (`retrying` | `failed` | `done` | `skipped_fenced`).
+	 */
+	updateCaptureJournalCalibration(
+		meetingId: string,
+		windows: ReadonlyArray<{
+			track: AudioTrack
+			region: number
+			loSample: number
+			hiSample: number
+		}>,
+		update: {
+			status: 'pending' | 'retrying' | 'done' | 'skipped_fenced' | 'failed'
+			incrementRetry?: boolean
+		},
+	): void {
+		if (windows.length === 0) return
+		const nowIso = new Date().toISOString()
+		this.transaction(() => {
+			const stmt = this.stmt(
+				`UPDATE meeting_capture_journal
+				 SET calibration_status = ?,
+				     retry_count = retry_count + ?,
+				     updated_at = ?
+				 WHERE meeting_id = ? AND track = ? AND region = ? AND lo_sample = ? AND hi_sample = ?`,
+			)
+			for (const w of windows) {
+				stmt.run(
+					update.status,
+					update.incrementRetry ? 1 : 0,
+					nowIso,
+					meetingId,
+					w.track,
+					w.region,
+					w.loSample,
+					w.hiSample,
+				)
+			}
+		})
+	}
+
+	/**
+	 * Dedicated bounded O(K) Workflow-B1 calibration commit.
+	 * Writes first-time exact-row `take.asr` clips (+ optional `cut.ai` voice refinement)
+	 * and updates ONLY targeted rows in `transcript_turns` in-place without full-meeting
+	 * re-projection or scanning `acoustic.diar`, preserving every human, citation,
+	 * existing-take, echo tombstone, and atomic cross-turn nudge-group fence.
+	 */
+	applyBatchCalibrationEdits(
+		meetingId: string,
+		input: {
+			updates: ReadonlyArray<{
+				turnId: string
+				blockSeq: number
+				track: AudioTrack
+				base: [number, number]
+				pcm: SampleSpan
+				pieces: string[]
+				times: SampleSpan[]
+				provider: string
+				model: string
+				refinedVoice?: string | null
+				refinedSpeakerOverride?: string
+				nudgeGroup?: string[]
+			}>
+			journalWindows?: ReadonlyArray<{
+				track: AudioTrack
+				region: number
+				loSample: number
+				hiSample: number
+			}>
+			journalUpdates?: ReadonlyArray<{
+				track: AudioTrack
+				region: number
+				loSample: number
+				hiSample: number
+				status: 'pending' | 'retrying' | 'done' | 'skipped_fenced' | 'failed'
+				incrementRetry?: boolean
+			}>
+			resolveSpeaker?: (info: {
+				track: AudioTrack
+				voice: string | null
+				speakerOverride?: string
+			}) => string
+			deferDerived?: boolean
+		},
+	): {
+		revision: number
+		updatedTurns: TranscriptTurn[]
+		skippedTurnIds: string[]
+	} {
+		const ctx = this.getLiveTurnContext(meetingId)
+		if (!ctx || input.updates.length === 0) {
+			return { revision: 0, updatedTurns: [], skippedTurnIds: [] }
+		}
+
+		const deferDerived = input.deferDerived !== false
+		const updatedTurns: TranscriptTurn[] = []
+		const skippedTurnIds: string[] = []
+		let nextRevision = 0
+
+		this.transaction(() => {
+			// Gather cited turn IDs ONLY for targeted turns (O(K), never scanning all annotations)
+			const targetIds = new Set(input.updates.map((u) => u.turnId))
+			const citedTurns = new Set<string>()
+			const placeholders = input.updates.map(() => '?').join(', ')
+			const annRows = this.db
+				.prepare(
+					`SELECT target_id FROM annotations
+					 WHERE meeting_id = ? AND scope = 'transcript' AND target_id IN (${placeholders})`,
+				)
+				.all(meetingId, ...input.updates.map((u) => u.turnId)) as Array<{ target_id: string }>
+			for (const r of annRows) citedTurns.add(String(r.target_id))
+			const wsRow = this.stmt(
+				'SELECT workspace_json FROM meeting_documents WHERE meeting_id = ?',
+			).get(meetingId) as { workspace_json?: string | null } | undefined
+			if (wsRow?.workspace_json) {
+				try {
+					const ws = JSON.parse(wsRow.workspace_json) as WorkspaceDocument
+					for (const node of ws.timelineNodes ?? []) {
+						for (const blk of node.blocks ?? []) {
+							for (const anchor of blk.anchors ?? []) {
+								if (targetIds.has(anchor)) citedTurns.add(anchor)
+							}
+						}
+					}
+				} catch {
+					// ignore malformed workspace JSON
+				}
+			}
+
+			const nowIso = new Date().toISOString()
+			const upsertLane = this.stmt(
+				`INSERT OR REPLACE INTO meeting_timeline_lanes (
+					meeting_id, track, lane, clip_key, basis, payload_json
+				) VALUES (?, ?, ?, ?, ?, ?)`,
+			)
+			const updateTurnRow = this.stmt(
+				`UPDATE transcript_turns
+				 SET speaker = ?, at_clock = ?, start_ms = ?, end_ms = ?, text = ?,
+				     translation = ?, paralinguistics_json = ?, refined = 1
+				 WHERE meeting_id = ? AND id = ?`,
+			)
+
+			// Targeted O(K) lane fetch: ONLY override/take lanes + target blockSeq cut.auto/cut.ai (never acoustic.diar!)
+			const clipsByTrack = new Map<AudioTrack, TimelineClip[]>()
+			const blockKeysByTrack = new Map<AudioTrack, Set<string>>()
+			for (const u of input.updates) {
+				const set = blockKeysByTrack.get(u.track) ?? new Set<string>()
+				set.add(`b-${u.blockSeq}`)
+				blockKeysByTrack.set(u.track, set)
+			}
+			const loadTrackClips = (track: AudioTrack): TimelineClip[] => {
+				const existing = clipsByTrack.get(track)
+				if (existing) return existing
+				const blockKeys = [...(blockKeysByTrack.get(track) ?? [])]
+				const overrideRows = this.stmt(
+					`SELECT track, lane, clip_key, basis, payload_json
+					 FROM meeting_timeline_lanes
+					 WHERE meeting_id = ? AND track = ?
+					   AND lane IN ('cut.user', 'text.user', 'take.asr', 'take.external')`,
+				).all(meetingId, track) as Array<{
+					track: AudioTrack
+					lane: TimelineLaneKind
+					clip_key: string
+					basis: string
+					payload_json: string
+				}>
+				const cutRows =
+					blockKeys.length > 0
+						? (this.db
+								.prepare(
+									`SELECT track, lane, clip_key, basis, payload_json
+									 FROM meeting_timeline_lanes
+									 WHERE meeting_id = ? AND track = ?
+									   AND lane IN ('cut.auto', 'cut.ai')
+									   AND clip_key IN (${blockKeys.map(() => '?').join(', ')})`,
+								)
+								.all(meetingId, track, ...blockKeys) as Array<{
+								track: AudioTrack
+								lane: TimelineLaneKind
+								clip_key: string
+								basis: string
+								payload_json: string
+							}>)
+						: []
+				const parsed: TimelineClip[] = []
+				for (const r of [...overrideRows, ...cutRows]) {
+					try {
+						parsed.push({
+							track: r.track,
+							kind: r.lane,
+							key: r.clip_key,
+							basis: r.basis,
+							value: JSON.parse(r.payload_json),
+						} as TimelineClip)
+					} catch {
+						// ignore corrupt clip JSON
+					}
+				}
+				clipsByTrack.set(track, parsed)
+				return parsed
+			}
+
+			const extractBase = (clip: TimelineClip): [number, number] | null => {
+				const v = clip.value as { base?: unknown }
+				if (Array.isArray(v.base) && v.base.length === 2) {
+					return [Number(v.base[0]), Number(v.base[1])]
+				}
+				return null
+			}
+
+			// Phase 1: pre-validate ALL updates & enforce atomic nudge-group fencing BEFORE any mutation
+			interface ValidatedUpdate {
+				upd: (typeof input.updates)[number]
+				cleanText: string
+				currentTurnRow: Record<string, unknown>
+			}
+			const validated: ValidatedUpdate[] = []
+			const rejectedIds = new Set<string>()
+			for (const upd of input.updates) {
+				const cleanText = upd.pieces.join('').trim()
+				if (!cleanText || upd.pieces.length !== upd.times.length) {
+					rejectedIds.add(upd.turnId)
+					continue
+				}
+				const currentTurnRow = this.stmt(
+					`SELECT id, track, speaker, at_clock, start_ms, end_ms, text, translation,
+						is_final, refined, overlap, paralinguistics_json
+					 FROM transcript_turns
+					 WHERE meeting_id = ? AND id = ?`,
+				).get(meetingId, upd.turnId) as Record<string, unknown> | undefined
+				if (!currentTurnRow || citedTurns.has(upd.turnId)) {
+					rejectedIds.add(upd.turnId)
+					continue
+				}
+				const trackClips = loadTrackClips(upd.track)
+				let fenced = false
+				let matchedCutClip: (TimelineClip & { kind: 'cut.auto' | 'cut.ai' }) | null = null
+				let matchedStartIdx = -1
+				for (const clip of trackClips) {
+					const cb = extractBase(clip)
+					if (!cb) continue
+					if (!(cb[0] < upd.base[1] && upd.base[0] < cb[1])) continue
+					if (
+						clip.kind === 'cut.user' ||
+						clip.kind === 'text.user' ||
+						clip.kind === 'take.asr' ||
+						clip.kind === 'take.external'
+					) {
+						fenced = true
+						break
+					}
+					if (clip.kind === 'cut.auto' || clip.kind === 'cut.ai') {
+						const idx = clip.value.starts.findIndex(
+							(st) => st.id === upd.turnId && st.at === upd.base[0],
+						)
+						if (idx >= 0 && (!matchedCutClip || clip.kind === 'cut.ai')) {
+							matchedCutClip = clip
+							matchedStartIdx = idx
+						}
+					}
+				}
+				if (fenced || !matchedCutClip || matchedStartIdx < 0) {
+					rejectedIds.add(upd.turnId)
+					continue
+				}
+				const nextStart = matchedCutClip.value.starts[matchedStartIdx + 1]
+				const exactAfter = nextStart ? nextStart.at : matchedCutClip.value.base[1]
+				if (exactAfter !== upd.base[1]) {
+					rejectedIds.add(upd.turnId)
+					continue
+				}
+				validated.push({ upd, cleanText, currentTurnRow })
+			}
+
+			// Propagate rejection across connected nudge groups so cross-turn nudges commit or skip atomically
+			let propagated = true
+			while (propagated) {
+				propagated = false
+				for (const v of validated) {
+					if (rejectedIds.has(v.upd.turnId)) continue
+					const grp = v.upd.nudgeGroup
+					if (!grp) continue
+					const groupMissingOrRejected = grp.some((id) => rejectedIds.has(id) || !targetIds.has(id))
+					if (groupMissingOrRejected) {
+						for (const id of grp) {
+							if (!rejectedIds.has(id)) {
+								rejectedIds.add(id)
+								propagated = true
+							}
+						}
+					}
+				}
+			}
+
+			for (const upd of input.updates) {
+				if (rejectedIds.has(upd.turnId)) {
+					skippedTurnIds.push(upd.turnId)
+				}
+			}
+
+			// Phase 2: commit surviving updates cleanly
+			for (const { upd, cleanText, currentTurnRow } of validated) {
+				if (rejectedIds.has(upd.turnId)) continue
+
+				const trackClips = loadTrackClips(upd.track)
+				let matchedCutClip: (TimelineClip & { kind: 'cut.auto' | 'cut.ai' }) | null = null
+				let matchedStartIdx = -1
+				for (const clip of trackClips) {
+					if (clip.kind !== 'cut.auto' && clip.kind !== 'cut.ai') continue
+					const idx = clip.value.starts.findIndex(
+						(st) => st.id === upd.turnId && st.at === upd.base[0],
+					)
+					if (idx >= 0 && (!matchedCutClip || clip.kind === 'cut.ai')) {
+						matchedCutClip = clip
+						matchedStartIdx = idx
+					}
+				}
+				if (!matchedCutClip || matchedStartIdx < 0) {
+					skippedTurnIds.push(upd.turnId)
+					continue
+				}
+				const curStart = matchedCutClip.value.starts[matchedStartIdx]!
+
+				const takeClip: AlternateTakeClip = {
+					base: upd.base,
+					pcm: upd.pcm,
+					pieces: upd.pieces,
+					times: upd.times,
+				}
+				const takeKey = `asr-${upd.turnId}`
+				const takeBasis = computeClipBasis({ base: upd.base, turnId: upd.turnId })
+				upsertLane.run(
+					meetingId,
+					upd.track,
+					'take.asr',
+					takeKey,
+					takeBasis,
+					JSON.stringify(takeClip),
+				)
+				trackClips.push({
+					track: upd.track,
+					kind: 'take.asr',
+					key: takeKey,
+					basis: takeBasis,
+					value: takeClip,
+				})
+
+				let nextSpeaker = String(currentTurnRow.speaker)
+				if (upd.refinedVoice !== undefined || upd.refinedSpeakerOverride !== undefined) {
+					const nextVoice = upd.refinedVoice !== undefined ? upd.refinedVoice : curStart.voice
+					const voiceChanged = nextVoice !== curStart.voice
+					const rawOverride =
+						upd.refinedSpeakerOverride !== undefined
+							? upd.refinedSpeakerOverride
+							: voiceChanged
+								? undefined
+								: curStart.speakerOverride
+					const resolved = input.resolveSpeaker
+						? input.resolveSpeaker({
+								track: upd.track,
+								voice: nextVoice,
+								speakerOverride: rawOverride,
+							})
+						: rawOverride?.trim() || nextVoice?.trim() || (upd.track === 'mic' ? '我' : '远端')
+					const defaultRendered = nextVoice?.trim() || (upd.track === 'mic' ? '我' : '远端')
+					if (resolved !== nextSpeaker || voiceChanged) {
+						nextSpeaker = resolved
+						const nextStarts = matchedCutClip.value.starts.map((st, idx) => {
+							if (idx !== matchedStartIdx) return st
+							const { speakerOverride: _oldOv, ...rest } = st
+							return {
+								...rest,
+								voice: nextVoice,
+								...(resolved !== defaultRendered ? { speakerOverride: resolved } : {}),
+							}
+						})
+						const nextAiPlan: CutPlan = {
+							base: matchedCutClip.value.base,
+							starts: nextStarts,
+						}
+						const aiKey = `b-${upd.blockSeq}`
+						const aiBasis = computeClipBasis({ seq: upd.blockSeq, base: nextAiPlan.base })
+						upsertLane.run(
+							meetingId,
+							upd.track,
+							'cut.ai',
+							aiKey,
+							aiBasis,
+							JSON.stringify(nextAiPlan),
+						)
+						const existingAiIdx = trackClips.findIndex(
+							(c) => c.kind === 'cut.ai' && c.key === aiKey,
+						)
+						const aiClip: TimelineClip = {
+							track: upd.track,
+							kind: 'cut.ai',
+							key: aiKey,
+							basis: aiBasis,
+							value: nextAiPlan,
+						}
+						if (existingAiIdx >= 0) {
+							trackClips[existingAiIdx] = aiClip
+						} else {
+							trackClips.push(aiClip)
+						}
+					}
+				}
+
+				const loSample = upd.times[0]?.[0] ?? upd.pcm[0]
+				const hiSample = upd.times[upd.times.length - 1]?.[1] ?? upd.pcm[1]
+				const startMs = samplesToStartMs(loSample)
+				const endMs = Math.max(startMs, samplesToEndMs(hiSample))
+				const atClock = formatTurnClock(startMs)
+
+				const textChanged = cleanText !== String(currentTurnRow.text)
+				const timingChanged =
+					startMs !== Number(currentTurnRow.start_ms) || endMs !== Number(currentTurnRow.end_ms)
+				const nextTranslation =
+					!textChanged &&
+					typeof currentTurnRow.translation === 'string' &&
+					currentTurnRow.translation
+						? currentTurnRow.translation
+						: null
+				const nextParaJson =
+					!timingChanged &&
+					typeof currentTurnRow.paralinguistics_json === 'string' &&
+					currentTurnRow.paralinguistics_json
+						? currentTurnRow.paralinguistics_json
+						: null
+
+				updateTurnRow.run(
+					nextSpeaker,
+					atClock,
+					startMs,
+					endMs,
+					cleanText,
+					nextTranslation,
+					nextParaJson,
+					meetingId,
+					upd.turnId,
+				)
+
+				const updatedTurn: TranscriptTurn = {
+					id: upd.turnId,
+					at: atClock,
+					track: upd.track,
+					speaker: nextSpeaker,
+					text: cleanText,
+					startMs,
+					endMs,
+					final: true,
+					refined: true,
+					...(nextTranslation ? { translation: nextTranslation } : {}),
+					...(Number(currentTurnRow.overlap) !== 0 ? { overlap: true } : {}),
+					...(nextParaJson
+						? (() => {
+								try {
+									return {
+										paralinguistics: JSON.parse(nextParaJson) as TurnParalinguistics,
+									}
+								} catch {
+									return {}
+								}
+							})()
+						: {}),
+				}
+				updatedTurns.push(updatedTurn)
+			}
+
+			if (input.journalUpdates && input.journalUpdates.length > 0) {
+				const jStmt = this.stmt(
+					`UPDATE meeting_capture_journal
+					 SET calibration_status = ?, retry_count = retry_count + ?, updated_at = ?
+					 WHERE meeting_id = ? AND track = ? AND region = ? AND lo_sample = ? AND hi_sample = ?`,
+				)
+				for (const ju of input.journalUpdates) {
+					jStmt.run(
+						ju.status,
+						ju.incrementRetry ? 1 : 0,
+						nowIso,
+						meetingId,
+						ju.track,
+						ju.region,
+						ju.loSample,
+						ju.hiSample,
+					)
+				}
+			} else if (input.journalWindows && input.journalWindows.length > 0) {
+				const jStatus =
+					updatedTurns.length > 0 ? 'done' : skippedTurnIds.length > 0 ? 'skipped_fenced' : 'done'
+				const jStmt = this.stmt(
+					`UPDATE meeting_capture_journal
+					 SET calibration_status = ?, updated_at = ?
+					 WHERE meeting_id = ? AND track = ? AND region = ? AND lo_sample = ? AND hi_sample = ?`,
+				)
+				for (const w of input.journalWindows) {
+					jStmt.run(jStatus, nowIso, meetingId, w.track, w.region, w.loSample, w.hiSample)
+				}
+			}
+
+			if (updatedTurns.length > 0) {
+				this.stmt(
+					`UPDATE meetings
+					 SET transcript_revision = transcript_revision + 1, updated_at = ?
+					 WHERE id = ?`,
+				).run(nowIso, meetingId)
+				if (deferDerived) {
+					this.ftsDirtyMeetings.add(meetingId)
+					this.transcriptMdDirtyMeetings.add(meetingId)
+				} else {
+					this.ftsDirtyMeetings.delete(meetingId)
+					this.refreshFtsForMeeting(meetingId)
+				}
+				this.markSyncDirty('meeting', meetingId, 'upsert', false, true)
+			}
+
+			const revRow = this.stmt('SELECT transcript_revision FROM meetings WHERE id = ?').get(
+				meetingId,
+			) as { transcript_revision: number } | undefined
+			nextRevision = Number(revRow?.transcript_revision ?? 0)
+		})
+
+		if (updatedTurns.length > 0) {
+			const updatedById = new Map(updatedTurns.map((t) => [t.id, t]))
+			ctx.recentTurns = ctx.recentTurns.map((t) => updatedById.get(t.id) ?? t)
+			for (const tr of ['mic', 'remote'] as const) {
+				ctx.recentFinalByTrack[tr] = ctx.recentFinalByTrack[tr].map((e) => {
+					const u = updatedById.get(e.turn.id)
+					return u ? { ...e, turn: u } : e
+				})
+			}
+			const latestUpdated = updatedTurns[updatedTurns.length - 1]
+			if (latestUpdated?.text) {
+				ctx.snippet = latestUpdated.text.slice(0, 90)
+			}
+		}
+
+		return { revision: nextRevision, updatedTurns, skippedTurnIds }
 	}
 
 	/**

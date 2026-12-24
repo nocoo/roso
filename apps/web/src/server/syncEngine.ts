@@ -716,6 +716,17 @@ export class CloudSyncEngine {
 				const existingBlob = vault.getSyncBlob(meetingId, 'audio', track)
 				const wavPath = vault.audioPath(detail.dirName, track)
 				const m4aPath = vault.compressedAudioPath(detail.dirName, track)
+				const wavSamples = existsSync(wavPath)
+					? Math.max(0, Math.floor((statSync(wavPath).size - 44) / 2))
+					: undefined
+				if (
+					!vault.isCloudAudioAllowedForMeeting(meetingId, {
+						track,
+						...(wavSamples !== undefined ? { wavSamples } : { requireTrackAuthorization: true }),
+					})
+				) {
+					continue
+				}
 
 				let uploadPath: string | null = null
 				let mimeType = 'audio/wav'
