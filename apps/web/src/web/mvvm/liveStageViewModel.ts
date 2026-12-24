@@ -19,8 +19,74 @@ import {
 import { createSpeakerDisplayLookup, type SpeakerDisplayLookup } from './speakerIndex.ts'
 
 export const DEFAULT_LIVE_STAGE_HOLD_MS = 6000
+export const DEFAULT_HYPOTHESIS_HOLD_MS = 240
 export const MAX_VISIBLE_STAGE_ROWS = 3
 const CANDY_SPEAKER_COUNT = 12
+
+const graphemeSegmenter =
+	typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+		? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+		: null
+
+function splitGraphemes(text: string): string[] {
+	if (!text) return []
+	if (graphemeSegmenter) {
+		const out: string[] = []
+		for (const seg of graphemeSegmenter.segment(text)) {
+			out.push(seg.segment)
+		}
+		return out
+	}
+	return Array.from(text)
+}
+
+export function longestCommonGraphemePrefix(prev: string, next: string): string {
+	if (!prev || !next) return ''
+	if (prev === next) return next
+	const a = splitGraphemes(prev)
+	const b = splitGraphemes(next)
+	const limit = Math.min(a.length, b.length)
+	let matchCount = 0
+	while (matchCount < limit && a[matchCount] === b[matchCount]) {
+		matchCount += 1
+	}
+	if (matchCount === 0) return ''
+	return a.slice(0, matchCount).join('')
+}
+
+/**
+ * When a committed prefix is trimmed from the left of the live stage buffer,
+ * find the longest grapheme suffix of `prev` that matches the prefix of `next`
+ * so already-displayed text stays rock-solid instead of re-flashing.
+ */
+function longestOverlapSuffixPrefix(prev: string, next: string): string {
+	if (!prev || !next) return ''
+	if (prev.endsWith(next)) return next
+	const a = splitGraphemes(prev)
+	const b = splitGraphemes(next)
+	const maxLen = Math.min(a.length, b.length)
+	for (let len = maxLen; len >= 2; len -= 1) {
+		let matches = true
+		const aStart = a.length - len
+		for (let i = 0; i < len; i += 1) {
+			if (a[aStart + i] !== b[i]) {
+				matches = false
+				break
+			}
+		}
+		if (matches) return b.slice(0, len).join('')
+	}
+	return ''
+}
+
+interface RowPresentationState {
+	prevConfirmed: string
+	stablePrefix: string
+	freshTail: string
+	refineSeq: number
+	heldHypothesis: string
+	hypothesisTimerId: ReturnType<typeof setTimeout> | null
+}
 
 export type LiveStageRowDensity = 'idle' | 'single' | 'dual' | 'dense'
 
@@ -56,6 +122,10 @@ export interface LiveStageRow {
 	readonly speakerDisplay: ResolvedSpeakerDisplay
 	readonly showCaret: boolean
 	readonly isLingering: boolean
+	readonly stablePrefix: string
+	readonly freshTail: string
+	readonly hypothesisTail: string
+	readonly refineSeq: number
 }
 
 export interface LiveStageSnapshot {
@@ -150,6 +220,10 @@ function rowEqual(a: LiveStageRow | undefined, b: LiveStageRow | undefined): boo
 		a.tone === b.tone &&
 		a.showCaret === b.showCaret &&
 		a.isLingering === b.isLingering &&
+		a.stablePrefix === b.stablePrefix &&
+		a.freshTail === b.freshTail &&
+		a.hypothesisTail === b.hypothesisTail &&
+		a.refineSeq === b.refineSeq &&
 		a.speakerDisplay.displayName === b.speakerDisplay.displayName &&
 		a.speakerDisplay.person?.personId === b.speakerDisplay.person?.personId &&
 		a.speakerDisplay.person?.avatar === b.speakerDisplay.person?.avatar
@@ -262,6 +336,7 @@ export class LiveStageStore {
 	private readonly listeners = new Set<() => void>()
 	private readonly timer: StageTimerPort
 	private readonly holdMs: number
+	private readonly hypothesisHoldMs: number
 	private holdTimerId: ReturnType<typeof setTimeout> | null = null
 	private heldMeetingId: string | null = null
 	private heldTurns: readonly TranscriptTurn[] = []
@@ -269,6 +344,7 @@ export class LiveStageStore {
 	private assignPopoverOpenCount = 0
 	private lastInput: LiveStageInput | null = null
 	private telemetryRef: readonly AiTelemetryEntry[] = EMPTY_TELEMETRY
+	private readonly rowPresentations = new Map<string, RowPresentationState>()
 
 	private cachedLookupDeps: {
 		attendees: readonly MeetingAttendee[]
@@ -285,8 +361,12 @@ export class LiveStageStore {
 
 	private snapshot: LiveStageSnapshot
 
-	constructor(initialInput: LiveStageInput, options?: { holdMs?: number; timer?: StageTimerPort }) {
+	constructor(
+		initialInput: LiveStageInput,
+		options?: { holdMs?: number; hypothesisHoldMs?: number; timer?: StageTimerPort },
+	) {
 		this.holdMs = options?.holdMs ?? DEFAULT_LIVE_STAGE_HOLD_MS
+		this.hypothesisHoldMs = options?.hypothesisHoldMs ?? DEFAULT_HYPOTHESIS_HOLD_MS
 		this.timer = options?.timer ?? DEFAULT_TIMER_PORT
 		this.snapshot = this.computeSnapshot(initialInput, {
 			capsuleKeys: [],
@@ -411,6 +491,126 @@ export class LiveStageStore {
 
 	dispose(): void {
 		this.clearHoldTimer()
+		this.clearAllRowPresentations()
+	}
+
+	private clearRowPresentation(rowKey: string): void {
+		const state = this.rowPresentations.get(rowKey)
+		if (!state) return
+		if (state.hypothesisTimerId !== null) {
+			this.timer.clearTimeout(state.hypothesisTimerId)
+			state.hypothesisTimerId = null
+		}
+		this.rowPresentations.delete(rowKey)
+	}
+
+	private clearAllRowPresentations(): void {
+		for (const state of this.rowPresentations.values()) {
+			if (state.hypothesisTimerId !== null) {
+				this.timer.clearTimeout(state.hypothesisTimerId)
+				state.hypothesisTimerId = null
+			}
+		}
+		this.rowPresentations.clear()
+	}
+
+	private resolveRowPresentation(
+		rowKey: string,
+		turn: TranscriptTurn,
+		isLiveStreaming: boolean,
+	): {
+		stablePrefix: string
+		freshTail: string
+		hypothesisTail: string
+		refineSeq: number
+	} {
+		const confirmed = turn.confirmedText !== undefined ? turn.confirmedText : turn.text
+		const rawHypothesis = turn.hypothesisText ?? ''
+
+		if (!isLiveStreaming) {
+			this.clearRowPresentation(rowKey)
+			return {
+				stablePrefix: confirmed,
+				freshTail: '',
+				hypothesisTail: '',
+				refineSeq: 0,
+			}
+		}
+
+		const prev = this.rowPresentations.get(rowKey)
+		if (!prev) {
+			const nextState: RowPresentationState = {
+				prevConfirmed: confirmed,
+				stablePrefix: '',
+				freshTail: confirmed,
+				refineSeq: confirmed.length > 0 ? 1 : 0,
+				heldHypothesis: rawHypothesis,
+				hypothesisTimerId: null,
+			}
+			this.rowPresentations.set(rowKey, nextState)
+			return {
+				stablePrefix: nextState.stablePrefix,
+				freshTail: nextState.freshTail,
+				hypothesisTail: rawHypothesis,
+				refineSeq: nextState.refineSeq,
+			}
+		}
+
+		const confirmedChanged = confirmed !== prev.prevConfirmed
+		if (confirmedChanged) {
+			let stablePrefix = longestCommonGraphemePrefix(prev.prevConfirmed, confirmed)
+			if (stablePrefix.length === 0 && prev.prevConfirmed.length > 0 && confirmed.length > 0) {
+				stablePrefix = longestOverlapSuffixPrefix(prev.prevConfirmed, confirmed)
+			}
+			const freshTail = confirmed.slice(stablePrefix.length)
+			prev.prevConfirmed = confirmed
+			prev.stablePrefix = stablePrefix
+			prev.freshTail = freshTail
+			if (freshTail.length > 0) {
+				prev.refineSeq += 1
+			}
+		}
+
+		let effectiveHypothesis = rawHypothesis
+		if (rawHypothesis.length > 0) {
+			if (prev.hypothesisTimerId !== null) {
+				this.timer.clearTimeout(prev.hypothesisTimerId)
+				prev.hypothesisTimerId = null
+			}
+			prev.heldHypothesis = rawHypothesis
+		} else if (confirmedChanged) {
+			// Confirmed grew (absorbed hypothesis) or shrank (left-trimmed on commit): drop stale hypothesis immediately
+			if (prev.hypothesisTimerId !== null) {
+				this.timer.clearTimeout(prev.hypothesisTimerId)
+				prev.hypothesisTimerId = null
+			}
+			prev.heldHypothesis = ''
+			effectiveHypothesis = ''
+		} else if (prev.heldHypothesis.length > 0) {
+			// Momentary hypothesis blank while confirmed text is unchanged: hold briefly to prevent flicker
+			effectiveHypothesis = prev.heldHypothesis
+			if (prev.hypothesisTimerId === null) {
+				prev.hypothesisTimerId = this.timer.setTimeout(() => {
+					const cur = this.rowPresentations.get(rowKey)
+					if (!cur) return
+					cur.hypothesisTimerId = null
+					cur.heldHypothesis = ''
+					if (!this.lastInput) return
+					const next = this.computeSnapshot(this.lastInput, this.snapshot)
+					if (next !== this.snapshot) {
+						this.snapshot = next
+						this.emit()
+					}
+				}, this.hypothesisHoldMs)
+			}
+		}
+
+		return {
+			stablePrefix: prev.stablePrefix,
+			freshTail: prev.freshTail,
+			hypothesisTail: effectiveHypothesis,
+			refineSeq: prev.refineSeq,
+		}
 	}
 
 	private clearHoldTimer(): void {
@@ -517,16 +717,42 @@ export class LiveStageStore {
 			: null
 
 		let nextRows: readonly LiveStageRow[] = EMPTY_ROWS
+		if (input.paused || (prev.meetingId && prev.meetingId !== input.meetingId) || !hasLiveInterim) {
+			this.clearAllRowPresentations()
+		}
 		if (activeTurns.length > 0) {
 			const lookup = this.getLookup(input)
-			nextRows = activeTurns.map((turn) => ({
-				key: `${turn.track}-${turn.id}`,
-				turn,
-				tone: resolveStageSpeakerTone(turn.track, turn.speaker, input.speakerOrderMap),
-				speakerDisplay: lookup.resolve(turn.speaker),
-				showCaret: hasLiveInterim && turn.id === primaryTurnId,
-				isLingering: lingering,
-			}))
+			const activeKeys = new Set<string>()
+			nextRows = activeTurns.map((turn) => {
+				const rowKey = `${turn.track}-${turn.id}`
+				activeKeys.add(rowKey)
+				const presentation = this.resolveRowPresentation(
+					rowKey,
+					turn,
+					hasLiveInterim && !shouldPinForPopover,
+				)
+				return {
+					key: rowKey,
+					turn,
+					tone: resolveStageSpeakerTone(turn.track, turn.speaker, input.speakerOrderMap),
+					speakerDisplay: lookup.resolve(turn.speaker),
+					showCaret: hasLiveInterim && turn.id === primaryTurnId,
+					isLingering: lingering,
+					stablePrefix: presentation.stablePrefix,
+					freshTail: presentation.freshTail,
+					hypothesisTail: presentation.hypothesisTail,
+					refineSeq: presentation.refineSeq,
+				}
+			})
+			if (hasLiveInterim && !shouldPinForPopover) {
+				for (const existingKey of Array.from(this.rowPresentations.keys())) {
+					if (!activeKeys.has(existingKey)) {
+						this.clearRowPresentation(existingKey)
+					}
+				}
+			}
+		} else {
+			this.clearAllRowPresentations()
 		}
 		const stableRows = rowsEqual(prev.rows, nextRows) ? prev.rows : nextRows
 		const totalSpeakerCount = stableRows.length

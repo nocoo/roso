@@ -1750,10 +1750,31 @@ body::before {
 	}
 }
 
-/* Domain-specific motion: audio level bars, AI revision flash */
+/* Domain-specific motion: smooth streaming refine, audio level bars, AI revision flash */
+
+.roso-stream-stable {
+	opacity: 1;
+}
+
+.roso-stream-refined {
+	display: inline;
+	animation: roso-stream-refine-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
 
 .roso-stream-hypothesis {
-	opacity: 0.78;
+	opacity: 0.54;
+	transition: opacity 180ms var(--basalt-motion-ease);
+}
+
+@keyframes roso-stream-refine-in {
+	from {
+		opacity: 0.56;
+		color: hsl(var(--basalt-muted-foreground));
+	}
+	to {
+		opacity: 1;
+		color: hsl(var(--basalt-foreground));
+	}
 }
 
 .roso-caret {
@@ -1891,6 +1912,7 @@ body::before {
 	.roso-agent-orb.is-wait,
 	.roso-monitor-led.busy,
 	.roso-console-tile.is-busy::before,
+	.roso-stream-refined,
 	.roso-just-committed,
 	.roso-flash,
 	.roso-caret,

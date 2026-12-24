@@ -1297,11 +1297,11 @@ export function deriveLiveStageModels(input: {
 		let audioJevState: LiveStageModelState = 'ok'
 		let audioJevStatus = input.audioIntelHealth?.audioJev.loaded
 			? t('热态就绪', 'Warm')
-			: t('按需待命', 'On Demand')
+			: t('会后按需', 'Post-Meeting')
 		let audioJevDetail =
 			latestAudioJev?.detail ||
 			latestAudioJev?.label ||
-			t('逐句分析情绪、冲突、犹豫与紧迫度', 'Per-turn emotion, conflict, hesitation & urgency')
+			t('会后异步分析情绪、冲突、犹豫与紧迫度', 'Post-meeting async emotion, conflict & urgency')
 		if (input.paused) {
 			audioJevState = 'idle'
 			audioJevStatus = t('已暂停', 'Paused')
@@ -1355,7 +1355,7 @@ export function deriveLiveStageModels(input: {
 	let batchStatusText = isMockStt ? t('模拟模式', 'Mock') : t('水位待命', 'Standby')
 	let batchDetail = isMockStt
 		? t('本地模拟上屏', 'Local mock timeline commits')
-		: t('音频水位缓冲 + Batch 词级精校上屏', 'Audio watermark buffer + word-level Batch commits')
+		: t('实时快段上屏 + 后台 Batch 异步精校', 'Fast realtime turns + async Batch calibration')
 	if (input.paused) {
 		batchState = 'idle'
 		batchStatusText = t('已暂停', 'Paused')

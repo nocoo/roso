@@ -407,13 +407,105 @@ describe('sidebarConsoleViewModel', () => {
 		assert.equal(staleSummary.latestEntryIsAlert, false)
 		assert.equal(staleSummary.subsystems.translation.status, 'idle')
 
-		// 3. Fresh realtime latency spike triggers alert, then clears once > 60s old
-		const rtSpike: AiTelemetryEntry = {
-			id: 'batch-spike',
-			at: '2026-12-23T02:59:50.000Z',
+		// 3. Dual-bucket LAT: normal async Batch (2.1s) and Audio-Jev (3.4s) stay green;
+		//    realtime STT spike (1.8s >= 1.5s) and slow Batch (>= 12s) alert independently without masking
+		const normalBatch: AiTelemetryEntry = {
+			id: 'batch-ok',
+			at: '2026-12-23T02:59:52.000Z',
 			kind: 'batch',
 			status: 'ok',
-			label: 'Batch 响应慢',
+			label: 'Batch 精校完成',
+			latencyMs: 2100,
+		}
+		const audioJevEntry: AiTelemetryEntry = {
+			id: 'jev-1',
+			at: '2026-12-23T02:59:53.000Z',
+			kind: 'audio_jev',
+			status: 'ok',
+			label: 'Audio-Jev 会后分析',
+			latencyMs: 3400,
+		}
+		const normalBatchSummary = summarizeSystemMonitor({
+			meetings: [],
+			settings: null,
+			helperReachable: true,
+			audioIntelHealth: reachableHealth,
+			daemonError: null,
+			telemetry: [audioJevEntry, normalBatch],
+			aiStatus: { busy: false, label: '待命', countdown: 15 },
+			locale: 'zh',
+			nowMs: baseNow,
+		})
+		const normalBatchView = deriveConsolePerfView({
+			metrics: healthyMetrics,
+			frameSamples: [16.6, 16.6],
+			telemetry: [audioJevEntry, normalBatch],
+			summary: normalBatchSummary,
+			audioIntelHealth: reachableHealth,
+			mode: 'dual',
+			isLive: true,
+			paused: false,
+			locale: 'zh',
+			nowMs: baseNow,
+		})
+		assert.equal(normalBatchView.latTile.severity, 'ok')
+		assert.equal(normalBatchView.hasAlert, false)
+
+		// Warn & Danger on async batch bucket (6s warn, 12s danger)
+		const warnBatch: AiTelemetryEntry = {
+			id: 'batch-warn',
+			at: '2026-12-23T02:59:54.000Z',
+			kind: 'batch',
+			status: 'ok',
+			label: 'Batch 精校偏慢',
+			latencyMs: 7200,
+		}
+		const warnBatchView = deriveConsolePerfView({
+			metrics: healthyMetrics,
+			frameSamples: [16.6, 16.6],
+			telemetry: [warnBatch],
+			summary: normalBatchSummary,
+			audioIntelHealth: reachableHealth,
+			mode: 'dual',
+			isLive: true,
+			paused: false,
+			locale: 'zh',
+			nowMs: baseNow,
+		})
+		assert.equal(warnBatchView.latTile.severity, 'warn')
+		assert.equal(warnBatchView.hasAlert, false)
+
+		const dangerBatch: AiTelemetryEntry = {
+			id: 'batch-danger',
+			at: '2026-12-23T02:59:54.000Z',
+			kind: 'batch',
+			status: 'ok',
+			label: 'Batch 精校超时',
+			latencyMs: 13_000,
+		}
+		const dangerBatchView = deriveConsolePerfView({
+			metrics: healthyMetrics,
+			frameSamples: [16.6, 16.6],
+			telemetry: [dangerBatch],
+			summary: normalBatchSummary,
+			audioIntelHealth: reachableHealth,
+			mode: 'dual',
+			isLive: true,
+			paused: false,
+			locale: 'zh',
+			nowMs: baseNow,
+		})
+		assert.equal(dangerBatchView.latTile.severity, 'danger')
+		assert.equal(dangerBatchView.hasAlert, true)
+
+		// Fresh realtime STT spike triggers alert even when a newer fast Batch entry arrives (no masking!),
+		// then clears once > 60s old
+		const rtSpike: AiTelemetryEntry = {
+			id: 'stt-spike',
+			at: '2026-12-23T02:59:50.000Z',
+			kind: 'stt',
+			status: 'ok',
+			label: 'STT 流延迟',
 			latencyMs: 1800,
 		}
 		const freshRtSummary = summarizeSystemMonitor({
@@ -422,7 +514,7 @@ describe('sidebarConsoleViewModel', () => {
 			helperReachable: true,
 			audioIntelHealth: reachableHealth,
 			daemonError: null,
-			telemetry: [rtSpike],
+			telemetry: [normalBatch, rtSpike],
 			aiStatus: { busy: false, label: '待命', countdown: 15 },
 			locale: 'zh',
 			nowMs: baseNow,
@@ -430,7 +522,7 @@ describe('sidebarConsoleViewModel', () => {
 		const freshRtView = deriveConsolePerfView({
 			metrics: healthyMetrics,
 			frameSamples: [16.6, 16.6],
-			telemetry: [rtSpike],
+			telemetry: [normalBatch, rtSpike],
 			summary: freshRtSummary,
 			audioIntelHealth: reachableHealth,
 			mode: 'dual',
@@ -440,12 +532,13 @@ describe('sidebarConsoleViewModel', () => {
 			nowMs: baseNow,
 		})
 		assert.equal(freshRtView.latTile.severity, 'danger')
+		assert.equal(freshRtView.latTile.value, '1.8s')
 		assert.equal(freshRtView.hasAlert, true)
 
 		const expiredRtView = deriveConsolePerfView({
 			metrics: healthyMetrics,
 			frameSamples: [16.6, 16.6],
-			telemetry: [rtSpike],
+			telemetry: [normalBatch, rtSpike],
 			summary: freshRtSummary,
 			audioIntelHealth: reachableHealth,
 			mode: 'dual',

@@ -440,16 +440,21 @@ const StageSpeakerPill = memo(function StageSpeakerPill({
 	)
 })
 
-function renderUtterance(interim: TranscriptTurn) {
-	const confirmed = interim.confirmedText !== undefined ? interim.confirmedText : interim.text
-	const hypothesis = interim.hypothesisText ?? ''
-	if (!hypothesis) {
-		return <span>{interim.text}</span>
+function renderUtterance(row: LiveStageRow) {
+	if (!row.freshTail && !row.hypothesisTail) {
+		return <span className="roso-stream-stable">{row.stablePrefix || row.turn.text}</span>
 	}
 	return (
 		<>
-			{confirmed ? <span>{confirmed}</span> : null}
-			<span className="roso-stream-hypothesis">{hypothesis}</span>
+			{row.stablePrefix ? <span className="roso-stream-stable">{row.stablePrefix}</span> : null}
+			{row.freshTail ? (
+				<span key={row.refineSeq} className="roso-stream-refined">
+					{row.freshTail}
+				</span>
+			) : null}
+			{row.hypothesisTail ? (
+				<span className="roso-stream-hypothesis">{row.hypothesisTail}</span>
+			) : null}
 		</>
 	)
 }
@@ -543,7 +548,7 @@ const StageViewport = memo(function StageViewport({
 								className={`roso-stage-line ${row.isLingering ? 'is-lingering' : ''}`}
 								title={density === 'dense' ? row.turn.text : undefined}
 							>
-								{renderUtterance(row.turn)}
+								{renderUtterance(row)}
 								{row.showCaret ? <span className="roso-caret" aria-hidden="true" /> : null}
 							</p>
 						</div>

@@ -4,6 +4,7 @@ import {
 	isGenericSpeakerSlot,
 	matchPersonInDirectory,
 	normalizePersonLookupKey,
+	sanitizeSpeakerLabel,
 	searchPeopleDirectory,
 } from '../../shared/peopleMatch.ts'
 import {
@@ -20,6 +21,7 @@ export {
 	extractNamesFromSpeakerLabel,
 	isGenericSpeakerSlot,
 	matchPersonInDirectory,
+	sanitizeSpeakerLabel,
 	searchPeopleDirectory,
 }
 
@@ -98,8 +100,12 @@ export function getPersonSeed(input: {
 }
 
 export function getPersonInitials(name: string): string {
-	const clean = name.trim()
+	const clean = sanitizeSpeakerLabel(name)
 	if (!clean) return '?'
+	const slotNum = /^(?:远端|Remote|Speaker|说话人)[-\s]*(\d+)$/i.exec(clean)
+	if (slotNum?.[1]) {
+		return slotNum[1].slice(-2)
+	}
 	if (/^[\u4e00-\u9fff]/.test(clean)) {
 		return clean.slice(-2)
 	}
@@ -244,7 +250,7 @@ export function resolveSpeakerDisplay(
 	people: readonly PersonProfile[] = [],
 	entities: readonly WorkspaceEntity[] = [],
 ): ResolvedSpeakerDisplay {
-	const raw = speakerLabel.trim()
+	const raw = sanitizeSpeakerLabel(speakerLabel)
 	if (!raw) return { displayName: '', person: null, isIdentified: false }
 
 	const probes = extractNamesFromSpeakerLabel(raw)

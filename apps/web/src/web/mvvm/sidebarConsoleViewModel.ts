@@ -9,12 +9,12 @@ import type {
 import { isRecentTelemetry, type SystemMonitorSummary } from '../viewmodels/sessionState.ts'
 
 const REALTIME_LATENCY_KINDS: ReadonlySet<AiTelemetryKind> = new Set([
-	'batch',
 	'stt',
 	'diarization',
-	'audio_jev',
 	'live_translate',
 ])
+
+const ASYNC_BATCH_LATENCY_KINDS: ReadonlySet<AiTelemetryKind> = new Set(['batch'])
 
 export type SidebarConsoleTab = 'perf' | 'telemetry'
 export type ConsoleFilterKind = 'all' | AiTelemetryKind
@@ -123,6 +123,8 @@ const DOM_WARN_COUNT = 4000
 const DOM_DANGER_COUNT = 6000
 const LATENCY_WARN_MS = 500
 const LATENCY_DANGER_MS = 1500
+const BATCH_LATENCY_WARN_MS = 6000
+const BATCH_LATENCY_DANGER_MS = 12000
 const QUEUE_WARN_DEPTH = 64
 const QUEUE_DANGER_DEPTH = 256
 const FRAME_WARN_MS = 20
@@ -252,6 +254,10 @@ function clampPct(value: number): number {
 	return Math.max(0, Math.min(100, Math.round(value)))
 }
 
+function severityRank(severity: MetricSeverity): number {
+	return severity === 'danger' ? 2 : severity === 'warn' ? 1 : 0
+}
+
 function worstSeverity(a: MetricSeverity, b: MetricSeverity): MetricSeverity {
 	if (a === 'danger' || b === 'danger') return 'danger'
 	if (a === 'warn' || b === 'warn') return 'warn'
@@ -349,20 +355,46 @@ export function deriveConsolePerfView(input: {
 	const rssPct = metrics.daemonRssMb === null ? 0 : clampPct((metrics.daemonRssMb / 320) * 100)
 
 	const latestEntry = summary.latestEntry
-	const latestLatency = typeof latestEntry?.latencyMs === 'number' ? latestEntry.latencyMs : null
-	const latencyIsRealtimeAlertable = Boolean(
-		latestEntry &&
-		latestLatency !== null &&
-		REALTIME_LATENCY_KINDS.has(latestEntry.kind) &&
-		isRecentTelemetry(latestEntry, input.nowMs),
-	)
-	const latBaseSeverity: MetricSeverity = !latencyIsRealtimeAlertable
-		? 'ok'
-		: (latestLatency ?? 0) >= LATENCY_DANGER_MS
-			? 'danger'
-			: (latestLatency ?? 0) >= LATENCY_WARN_MS
-				? 'warn'
-				: 'ok'
+	const latencyPool =
+		input.telemetry.length > 0 ? input.telemetry : latestEntry ? [latestEntry] : []
+	let recentRt: AiTelemetryEntry | null = null
+	let recentRtIndex = Number.POSITIVE_INFINITY
+	let recentBatch: AiTelemetryEntry | null = null
+	let recentBatchIndex = Number.POSITIVE_INFINITY
+	for (let i = 0; i < latencyPool.length; i += 1) {
+		const entry = latencyPool[i]
+		if (!entry || typeof entry.latencyMs !== 'number' || !isRecentTelemetry(entry, input.nowMs)) {
+			continue
+		}
+		if (!recentRt && REALTIME_LATENCY_KINDS.has(entry.kind)) {
+			recentRt = entry
+			recentRtIndex = i
+		} else if (!recentBatch && ASYNC_BATCH_LATENCY_KINDS.has(entry.kind)) {
+			recentBatch = entry
+			recentBatchIndex = i
+		}
+		if (recentRt && recentBatch) break
+	}
+
+	const rtLatencyMs = typeof recentRt?.latencyMs === 'number' ? recentRt.latencyMs : null
+	const batchLatencyMs = typeof recentBatch?.latencyMs === 'number' ? recentBatch.latencyMs : null
+	const rtLatSeverity: MetricSeverity =
+		rtLatencyMs === null
+			? 'ok'
+			: rtLatencyMs >= LATENCY_DANGER_MS
+				? 'danger'
+				: rtLatencyMs >= LATENCY_WARN_MS
+					? 'warn'
+					: 'ok'
+	const batchLatSeverity: MetricSeverity =
+		batchLatencyMs === null
+			? 'ok'
+			: batchLatencyMs >= BATCH_LATENCY_DANGER_MS
+				? 'danger'
+				: batchLatencyMs >= BATCH_LATENCY_WARN_MS
+					? 'warn'
+					: 'ok'
+	const latBaseSeverity = worstSeverity(rtLatSeverity, batchLatSeverity)
 	const queueSeverity: MetricSeverity =
 		metrics.queueDepth >= QUEUE_DANGER_DEPTH
 			? 'danger'
@@ -370,12 +402,30 @@ export function deriveConsolePerfView(input: {
 				? 'warn'
 				: 'ok'
 	const latSeverity = worstSeverity(latBaseSeverity, queueSeverity)
-	const latPct =
-		latencyIsRealtimeAlertable && latestLatency !== null
-			? clampPct((latestLatency / 1000) * 100)
-			: metrics.queueDepth > 0
-				? clampPct((metrics.queueDepth / metrics.queueCapacity) * 100)
-				: 0
+
+	let displayLatencyMs: number | null =
+		typeof latestEntry?.latencyMs === 'number' ? latestEntry.latencyMs : null
+	let latPct =
+		metrics.queueDepth > 0 ? clampPct((metrics.queueDepth / metrics.queueCapacity) * 100) : 0
+	if (recentRt !== null && recentBatch !== null) {
+		const useRt =
+			severityRank(rtLatSeverity) > severityRank(batchLatSeverity) ||
+			(severityRank(rtLatSeverity) === severityRank(batchLatSeverity) &&
+				recentRtIndex <= recentBatchIndex)
+		if (useRt && rtLatencyMs !== null) {
+			displayLatencyMs = rtLatencyMs
+			latPct = clampPct((rtLatencyMs / LATENCY_DANGER_MS) * 100)
+		} else if (batchLatencyMs !== null) {
+			displayLatencyMs = batchLatencyMs
+			latPct = clampPct((batchLatencyMs / BATCH_LATENCY_DANGER_MS) * 100)
+		}
+	} else if (rtLatencyMs !== null) {
+		displayLatencyMs = rtLatencyMs
+		latPct = clampPct((rtLatencyMs / LATENCY_DANGER_MS) * 100)
+	} else if (batchLatencyMs !== null) {
+		displayLatencyMs = batchLatencyMs
+		latPct = clampPct((batchLatencyMs / BATCH_LATENCY_DANGER_MS) * 100)
+	}
 	const queuePct =
 		metrics.queueCapacity > 0 ? clampPct((metrics.queueDepth / metrics.queueCapacity) * 100) : 0
 
@@ -503,7 +553,7 @@ export function deriveConsolePerfView(input: {
 			fillPct: Math.max(heapPct, Math.min(100, rssPct)),
 		},
 		latTile: {
-			value: formatMsCompact(latestLatency),
+			value: formatMsCompact(displayLatencyMs),
 			aux: `Q:${metrics.queueDepth}`,
 			severity: latSeverity,
 			fillPct: latPct,

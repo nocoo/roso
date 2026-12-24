@@ -413,4 +413,35 @@ describe('peopleState pure ViewModel helpers', () => {
 		assert.equal(mitchellEnt?.background, 'HashiCorp co-founder')
 		assert.equal(mitchellEnt?.fromDirectory, false)
 	})
+
+	it('sanitizes legacy @eN diarizer epoch suffixes everywhere without creating fake e1 avatars', () => {
+		const dir: PersonProfile[] = [
+			{
+				id: 'per-shuo',
+				name: 'Shuo Wang',
+				aliases: [],
+				title: 'Principal Applied Scientist',
+				background: '',
+				color: 'sky',
+				meetingCount: 3,
+				createdAt: '2026-12-20T00:00:00Z',
+				updatedAt: '2026-12-20T00:00:00Z',
+			},
+		]
+		assert.equal(isGenericSpeakerSlot('远端-1@e1'), true)
+		assert.equal(isGenericSpeakerSlot('参会者-2@e3'), true)
+		assert.equal(getPersonInitials('远端-1@e1'), '1')
+		assert.equal(getPersonInitials('远端-12@e2'), '12')
+		assert.equal(buildSpeakerDisplayForPerson('远端-1@e1', 'Shuo Wang'), '远端-1 (Shuo Wang)')
+
+		const rawLegacy = resolveSpeakerDisplay('远端-1@e1', [], dir, [])
+		assert.equal(rawLegacy.displayName, '远端-1')
+		assert.equal(rawLegacy.isIdentified, false)
+		assert.equal(rawLegacy.person, null)
+
+		const linkedLegacy = resolveSpeakerDisplay('远端-1@e1 (Shuo Wang)', [], dir, [])
+		assert.equal(linkedLegacy.displayName, 'Shuo Wang')
+		assert.equal(linkedLegacy.isIdentified, true)
+		assert.equal(linkedLegacy.person?.personId, 'per-shuo')
+	})
 })

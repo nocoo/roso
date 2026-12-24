@@ -3,9 +3,11 @@ import { describe, it } from 'node:test'
 import type { AiTelemetryEntry, TranscriptTurn } from '../../shared/types.ts'
 import type { LiveStageModelsSummary } from '../viewmodels/sessionState.ts'
 import {
+	DEFAULT_HYPOTHESIS_HOLD_MS,
 	deriveStageRowDensity,
 	type LiveStageInput,
 	LiveStageStore,
+	longestCommonGraphemePrefix,
 	resolveStageSpeakerTone,
 	type StageTimerPort,
 } from './liveStageViewModel.ts'
@@ -375,6 +377,148 @@ describe('LiveStageStore pure MVVM view model', () => {
 		// Closing popover resumes normal latestCommittedTurn view
 		store.setAssignPopoverOpen(false)
 		assert.equal(store.getSnapshot().rows[0]?.turn.id, 't-2')
+		store.dispose()
+	})
+
+	it('computes grapheme-safe LCP smooth refine tails and per-track 240ms anti-flicker hypothesis holds', () => {
+		assert.equal(longestCommonGraphemePrefix('今天天气很好', '今天天气很晴朗'), '今天天气很')
+		assert.equal(longestCommonGraphemePrefix('Hi 👨‍👩‍👧‍👦 ok', 'Hi 👨‍👩‍👧‍👦 no'), 'Hi 👨‍👩‍👧‍👦 ')
+
+		const fake = createFakeTimers()
+		const store = new LiveStageStore(
+			makeInput({
+				interimTurns: [
+					makeTurn({
+						id: 'interim-remote',
+						track: 'remote',
+						text: '今天天气很好',
+						confirmedText: '今天天气',
+						hypothesisText: '很好',
+					}),
+					makeTurn({
+						id: 'interim-mic',
+						track: 'mic',
+						speaker: '我',
+						text: '收到',
+						confirmedText: '收到',
+						hypothesisText: '了',
+					}),
+				],
+			}),
+			{ holdMs: 6000, hypothesisHoldMs: DEFAULT_HYPOTHESIS_HOLD_MS, timer: fake.timer },
+		)
+
+		const r0 = store.getSnapshot().rows.find((r) => r.turn.track === 'remote')!
+		assert.equal(r0.stablePrefix, '')
+		assert.equal(r0.freshTail, '今天天气')
+		assert.equal(r0.hypothesisTail, '很好')
+		assert.equal(r0.refineSeq, 1)
+
+		// 1. Momentary hypothesis blank while confirmed unchanged -> held for 240ms (no flicker!)
+		store.update(
+			makeInput({
+				interimTurns: [
+					makeTurn({
+						id: 'interim-remote',
+						track: 'remote',
+						text: '今天天气',
+						confirmedText: '今天天气',
+						hypothesisText: '',
+					}),
+					makeTurn({
+						id: 'interim-mic',
+						track: 'mic',
+						speaker: '我',
+						text: '收到',
+						confirmedText: '收到',
+						hypothesisText: '了',
+					}),
+				],
+			}),
+		)
+		const rHeld = store.getSnapshot().rows.find((r) => r.turn.track === 'remote')!
+		assert.equal(rHeld.hypothesisTail, '很好')
+		assert.equal(rHeld.refineSeq, 1)
+		assert.equal(fake.count(), 1)
+
+		// 2. Hypothesis hold expires -> clears smoothly
+		assert.equal(fake.flushNext(), true)
+		assert.equal(
+			store.getSnapshot().rows.find((r) => r.turn.track === 'remote')?.hypothesisTail,
+			'',
+		)
+
+		// 3. Incremental append -> LCP keeps stablePrefix solid and animates ONLY freshTail
+		store.update(
+			makeInput({
+				interimTurns: [
+					makeTurn({
+						id: 'interim-remote',
+						track: 'remote',
+						text: '今天天气很晴朗',
+						confirmedText: '今天天气很晴朗',
+						hypothesisText: '我们走',
+					}),
+					makeTurn({
+						id: 'interim-mic',
+						track: 'mic',
+						speaker: '我',
+						text: '收到',
+						confirmedText: '收到',
+						hypothesisText: '了',
+					}),
+				],
+			}),
+		)
+		const rGrow = store.getSnapshot().rows.find((r) => r.turn.track === 'remote')!
+		assert.equal(rGrow.stablePrefix, '今天天气')
+		assert.equal(rGrow.freshTail, '很晴朗')
+		assert.equal(rGrow.hypothesisTail, '我们走')
+		assert.equal(rGrow.refineSeq, 2)
+
+		// 4. Commit left-trim on remote keeps overlap suffix rock-solid without re-flashing,
+		// AND clearing mic track NEVER disturbs remote's presentation state!
+		store.update(
+			makeInput({
+				interimTurns: [
+					makeTurn({
+						id: 'interim-remote',
+						track: 'remote',
+						text: '晴朗　出发',
+						confirmedText: '晴朗　出发',
+						hypothesisText: '',
+					}),
+				],
+			}),
+		)
+		const rTrim = store.getSnapshot().rows.find((r) => r.turn.track === 'remote')!
+		assert.equal(rTrim.stablePrefix, '晴朗')
+		assert.equal(rTrim.freshTail, '　出发')
+		assert.equal(rTrim.hypothesisTail, '', 'confirmed change drops stale hypothesis immediately')
+
+		// 5. Pure-hypothesis turn (confirmedText === '') renders hypothesis once with zero duplication
+		store.update(
+			makeInput({
+				interimTurns: [
+					makeTurn({
+						id: 'interim-remote',
+						track: 'remote',
+						text: '正在识别中',
+						confirmedText: '',
+						hypothesisText: '正在识别中',
+					}),
+				],
+			}),
+		)
+		const rPureHyp = store.getSnapshot().rows[0]!
+		assert.equal(rPureHyp.stablePrefix, '')
+		assert.equal(rPureHyp.freshTail, '')
+		assert.equal(rPureHyp.hypothesisTail, '正在识别中')
+
+		// 6. Pause clears all row presentations immediately
+		store.update(makeInput({ paused: true, interimTurns: [] }))
+		assert.equal(store.getSnapshot().rows.length, 0)
+		assert.equal(fake.count(), 0)
 		store.dispose()
 	})
 })
