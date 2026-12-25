@@ -2112,6 +2112,116 @@ describe('Round-2 Review Regression & Hardening Gates', () => {
 		}
 	})
 
+	it('R5 / R5-P1-01: mode-switch SQLite failure and post-SQLite meta.json failure keep FSM/AudioIngest/DB/session aligned and recover cleanly on retry', async () => {
+		// Case 1: SQLite updateMeetingStatus fails BEFORE commit while switching mic -> dual
+		{
+			const h = new LiveSessionHarness({ mode: 'mic', batchProviderKind: 'cloud_mai' })
+			try {
+				const mtgId = h.createMeeting({ title: 'R5 Mode Switch SQLite Fault', mode: 'mic' })
+				await h.start(mtgId)
+				h.pushVoiced(mtgId, 'mic', 3)
+				await h.runToIdle(20)
+
+				const origUpdate = h.vault.updateMeetingStatus.bind(h.vault)
+				let failSqliteOnce = true
+				h.vault.updateMeetingStatus = (id, patch, opts) => {
+					if (failSqliteOnce && patch.mode === 'dual') {
+						failSqliteOnce = false
+						throw new Error('SQLITE_BUSY: database is locked')
+					}
+					return origUpdate(id, patch, opts)
+				}
+
+				await assert.rejects(
+					() => h.drivePromise(h.orchestrator.setRecordingMode(mtgId, 'dual')),
+					/SQLITE_BUSY/,
+				)
+				// FSM & AudioIngest must NOT have switched to recording(dual) before DB commit!
+				assert.equal(h.vault.getMeeting(mtgId)?.mode, 'mic')
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.phase, 'sealing')
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.mode, 'mic')
+				// Attempting to ingest remote PCM while failed-persist is still in sealing must be rejected (0 remote samples written!)
+				h.pushVoiced(mtgId, 'remote', 2)
+				assert.equal(
+					h.orchestrator.audioIngest.getWriter(mtgId, 'remote')?.samplesWritten ?? 0,
+					0,
+					'AudioIngest must NOT admit remote PCM after mode-switch SQLite failure',
+				)
+
+				// Retry setRecordingMode('dual') -> persists DB, converges FSM/AudioIngest/session to dual, admits remote PCM!
+				await h.drivePromise(h.orchestrator.setRecordingMode(mtgId, 'dual'))
+				await h.runToIdle(40)
+				assert.equal(h.vault.getMeeting(mtgId)?.mode, 'dual')
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.phase, 'recording')
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.mode, 'dual')
+				h.pushVoiced(mtgId, 'remote', 2)
+				assert.ok(
+					(h.orchestrator.audioIngest.getWriter(mtgId, 'remote')?.samplesWritten ?? 0) > 0,
+					'AudioIngest must admit remote PCM after retry converges to dual',
+				)
+
+				await h.endMeeting(mtgId)
+				await h.runToIdle(100)
+				h.assertSessionInvariants(mtgId, { checkpoint: 'post_drain', expectHealthyProviders: true })
+			} finally {
+				await h.dispose()
+			}
+		}
+
+		// Case 2: SQLite commits mode='dual', then meta.json write fails -> retry does NOT early-return and converges all layers!
+		{
+			const h = new LiveSessionHarness({ mode: 'mic', batchProviderKind: 'cloud_mai' })
+			try {
+				const mtgId = h.createMeeting({ title: 'R5 Mode Switch Meta.json Fault', mode: 'mic' })
+				await h.start(mtgId)
+				h.pushVoiced(mtgId, 'mic', 3)
+				await h.runToIdle(20)
+
+				const origUpdate = h.vault.updateMeetingStatus.bind(h.vault)
+				let failMetaOnce = true
+				h.vault.updateMeetingStatus = (id, patch, opts) => {
+					const res = origUpdate(id, patch, opts)
+					if (failMetaOnce && patch.mode === 'dual') {
+						failMetaOnce = false
+						throw new Error('ENOSPC: failed writing meta.json after SQLite commit')
+					}
+					return res
+				}
+
+				await assert.rejects(
+					() => h.drivePromise(h.orchestrator.setRecordingMode(mtgId, 'dual')),
+					/ENOSPC/,
+				)
+				// SQLite committed dual, while FSM stayed sealing (no early activation of AudioIngest!)
+				assert.equal(h.vault.getMeeting(mtgId)?.mode, 'dual')
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.phase, 'sealing')
+				h.pushVoiced(mtgId, 'remote', 2)
+				assert.equal(
+					h.orchestrator.audioIngest.getWriter(mtgId, 'remote')?.samplesWritten ?? 0,
+					0,
+					'AudioIngest must NOT admit remote PCM while meta.json persistence failed in sealing',
+				)
+
+				// Retry setRecordingMode('dual') -> must NOT early-return on prevMode === 'dual', converges FSM + session + AudioIngest!
+				await h.drivePromise(h.orchestrator.setRecordingMode(mtgId, 'dual'))
+				await h.runToIdle(40)
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.phase, 'recording')
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.mode, 'dual')
+				h.pushVoiced(mtgId, 'remote', 2)
+				assert.ok(
+					(h.orchestrator.audioIngest.getWriter(mtgId, 'remote')?.samplesWritten ?? 0) > 0,
+					'AudioIngest must admit remote PCM after post-meta.json retry converges to dual',
+				)
+
+				await h.endMeeting(mtgId)
+				await h.runToIdle(100)
+				h.assertSessionInvariants(mtgId, { checkpoint: 'post_drain', expectHealthyProviders: true })
+			} finally {
+				await h.dispose()
+			}
+		}
+	})
+
 	it('R3 / R2-P1-04: ignored-AbortSignal provider settles telemetry immediately on abort with zero duplicate ends, and multi-step Workspace LLM emits one call-* per HTTP step', async () => {
 		let releaseHung!: () => void
 		const hungPromise = new Promise<string>((r) => {

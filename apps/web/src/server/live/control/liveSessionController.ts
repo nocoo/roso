@@ -1036,9 +1036,11 @@ export class LiveSessionController {
 		const isRetryingModeSeal =
 			lcBefore?.phase === 'sealing' && lcBefore.sealTarget === 'mode_switch'
 		const prevMode = detail.mode
-		if (prevMode === mode && !isRetryingModeSeal) return detail
-
 		const session = this.sessions.get(meetingId)
+		if (prevMode === mode && (!session || session.mode === mode) && !isRetryingModeSeal) {
+			return detail
+		}
+
 		if (!session) {
 			const summary = this.deps.vault.updateMeetingStatus(meetingId, { mode })
 			if (summary) this.deps.emitWs({ type: 'meeting_status', meeting: summary })
@@ -1078,29 +1080,43 @@ export class LiveSessionController {
 		}
 
 		const sealingGen = lcBefore?.captureGeneration ?? session.captureGeneration
-		this.deps.sessionLifecycle.dispatch(meetingId, {
-			type: isRetryingModeSeal ? 'cmd.retry_seal' : 'cmd.begin_seal',
-			target: 'mode_switch',
-			nextMode: mode,
-		})
-		const modeFlushRes = this.deps.timelineStore.flushRealtimeBarrier(meetingId)
-		if (!modeFlushRes.ok) {
-			throw new Error(
-				`Failed to flush realtime barrier on mode switch (${modeFlushRes.remainingCount} remaining): ${modeFlushRes.error ?? 'unknown'}`,
-			)
+		const needSeal = isRetryingModeSeal || lcBefore?.mode !== mode
+		let summary: MeetingSummary | null
+		if (needSeal) {
+			this.deps.sessionLifecycle.dispatch(meetingId, {
+				type: isRetryingModeSeal ? 'cmd.retry_seal' : 'cmd.begin_seal',
+				target: 'mode_switch',
+				nextMode: mode,
+			})
+			const modeFlushRes = this.deps.timelineStore.flushRealtimeBarrier(meetingId)
+			if (!modeFlushRes.ok) {
+				throw new Error(
+					`Failed to flush realtime barrier on mode switch (${modeFlushRes.remainingCount} remaining): ${modeFlushRes.error ?? 'unknown'}`,
+				)
+			}
+			const lcSealed = this.deps.sessionLifecycle.getState(meetingId)
+			if (!lcSealed || !lcSealed.sealedMic || !lcSealed.sealedRemote) {
+				throw new Error(
+					`Sealing did not converge to recording on mode switch (phase=${lcSealed?.phase ?? 'unknown'})`,
+				)
+			}
+			// Persist new mode to SQLite + meta.json strictly AFTER sealing/barrier succeeded and BEFORE
+			// cmd.barrier_flushed activates the new capture mode in FSM/AudioIngest, so any SQLite or
+			// meta.json error keeps FSM in sealing(mode_switch) and remains 100% recoverable on retry!
+			summary = this.deps.vault.updateMeetingStatus(meetingId, { mode })
+			this.deps.sessionLifecycle.dispatch(meetingId, {
+				type: 'cmd.barrier_flushed',
+				captureGeneration: sealingGen,
+			})
+			const afterModeSealPhase = this.deps.sessionLifecycle.getState(meetingId)?.phase
+			if (afterModeSealPhase !== 'recording') {
+				throw new Error(
+					`Sealing did not converge to recording on mode switch (phase=${afterModeSealPhase ?? 'unknown'})`,
+				)
+			}
+		} else {
+			summary = this.deps.vault.updateMeetingStatus(meetingId, { mode })
 		}
-		this.deps.sessionLifecycle.dispatch(meetingId, {
-			type: 'cmd.barrier_flushed',
-			captureGeneration: sealingGen,
-		})
-		const afterModeSealPhase = this.deps.sessionLifecycle.getState(meetingId)?.phase
-		if (afterModeSealPhase !== 'recording') {
-			throw new Error(
-				`Sealing did not converge to recording on mode switch (phase=${afterModeSealPhase ?? 'unknown'})`,
-			)
-		}
-		// Commit new mode to DB & session strictly AFTER sealing converged to recording!
-		const summary = this.deps.vault.updateMeetingStatus(meetingId, { mode })
 		if (summary) this.deps.emitWs({ type: 'meeting_status', meeting: summary })
 		session.mode = mode
 		session.captureGeneration =
