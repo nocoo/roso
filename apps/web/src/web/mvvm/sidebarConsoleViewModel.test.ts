@@ -635,15 +635,18 @@ describe('sidebarConsoleViewModel', () => {
 		const llmLane = viewZh.lanes.find((l) => l.key === 'llm')!
 		assert.equal(llmLane.activeCount, 1)
 		assert.equal(llmLane.bars.length, 1)
+		assert.equal(llmLane.hasOverlap, false)
 		assert.equal(llmLane.bars[0]?.running, true)
 		assert.equal(llmLane.bars[0]?.startPct, 90)
+		assert.equal(llmLane.bars[0]?.endPct, 100)
 		assert.equal(llmLane.bars[0]?.widthPct, 10)
+		assert.equal(llmLane.bars[0]?.slot, 0)
 
 		const d2Lane = viewZh.lanes.find((l) => l.key === 'decision')!
 		assert.equal(d2Lane.bars.length, 2)
 		assert.equal(d2Lane.bars[0]?.id, 'tone-fallback')
 		assert.equal(d2Lane.bars[1]?.id, 'd2-ok')
-		assert.ok((d2Lane.bars[0]?.widthPct ?? 0) >= 3)
+		assert.ok((d2Lane.bars[0]?.widthPct ?? 0) >= 0.4)
 
 		const batchLane = viewZh.lanes.find((l) => l.key === 'batch')!
 		assert.equal(batchLane.bars[0]?.status, 'error')
@@ -653,5 +656,47 @@ describe('sidebarConsoleViewModel', () => {
 
 		const viewEn = deriveApiCallTimeline(entries, nowMs, 60_000, 'en')
 		assert.equal(viewEn.lanes[0]?.label, 'LLM Calls')
+
+		// Distinguish 100 consecutive short LLM calls vs 1 single long LLM call
+		const burstEntries: AiTelemetryEntry[] = Array.from({ length: 100 }, (_, i) => ({
+			id: `burst-${i}`,
+			kind: 'workspace',
+			status: 'ok',
+			label: `short-${i}`,
+			model: 'group/workflow',
+			latencyMs: 350,
+			at: new Date(nowMs - i * 500).toISOString(),
+		}))
+		const burstView = deriveApiCallTimeline(burstEntries, nowMs, 60_000, 'zh')
+		const burstLlm = burstView.lanes.find((l) => l.key === 'llm')!
+		assert.equal(burstLlm.totalInWindow, 100)
+		assert.equal(burstLlm.bars.length, 100)
+		assert.equal(burstLlm.hasOverlap, true)
+		assert.ok(
+			burstLlm.bars.some((b) => b.slot === 1),
+			'dense consecutive calls stagger across 2 slots',
+		)
+
+		const longView = deriveApiCallTimeline(
+			[
+				{
+					id: 'single-long',
+					kind: 'workspace',
+					status: 'ok',
+					label: 'long consolidation',
+					model: 'group/workflow',
+					latencyMs: 30_000,
+					at: new Date(nowMs - 5_000).toISOString(),
+				},
+			],
+			nowMs,
+			60_000,
+			'zh',
+		)
+		const longLlm = longView.lanes.find((l) => l.key === 'llm')!
+		assert.equal(longLlm.totalInWindow, 1)
+		assert.equal(longLlm.bars.length, 1)
+		assert.equal(longLlm.hasOverlap, false)
+		assert.equal(longLlm.bars[0]?.widthPct, 50)
 	})
 })

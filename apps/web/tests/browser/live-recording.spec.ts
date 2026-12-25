@@ -133,7 +133,13 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		expect(cacheGeometry.leftGap).toBeLessThanOrEqual(1)
 		expect(cacheGeometry.rightGap).toBeLessThanOrEqual(1)
 		expect(cacheGeometry.hasHeadTitle).toBe(false)
-		await expect(page.getByTestId('console-api-timeline')).toBeVisible()
+		const apiTimeline = page.getByTestId('console-api-timeline')
+		await expect(apiTimeline).toBeVisible()
+		const firstCall = apiTimeline.getByTestId('console-api-call').first()
+		await expect(firstCall).toBeVisible({ timeout: 10_000 })
+		await expect(firstCall.locator('[data-phase="start"]')).toHaveCount(1)
+		await expect(firstCall.locator('[data-phase="wait"]')).toHaveCount(1)
+		await expect(firstCall.locator('[data-phase="end"]')).toHaveCount(1)
 
 		// Open compact translation settings dialog from top banner, enable translation & pick English
 		const trTrigger = stage.getByTestId('translation-settings-trigger')

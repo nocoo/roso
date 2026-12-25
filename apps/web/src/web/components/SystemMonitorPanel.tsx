@@ -302,7 +302,7 @@ const ApiCallTimelineCard = memo(function ApiCallTimelineCard({
 				{timeline.lanes.map((lane) => (
 					<div
 						key={lane.key}
-						className={`roso-console-seq-lane ${lane.activeCount > 0 ? 'is-active' : ''}`}
+						className={`roso-console-seq-lane ${lane.activeCount > 0 ? 'is-active' : ''} ${lane.hasOverlap ? 'is-stacked' : ''}`}
 						title={`${lane.label} · ${lane.activeCount > 0 ? t(`${lane.activeCount} 进行中`, `${lane.activeCount} active`) : t(`近 ${timeline.windowSec}s 共 ${lane.totalInWindow} 次`, `${lane.totalInWindow} calls`)}`}
 					>
 						<span className="roso-console-seq-code font-basalt-mono">{lane.code}</span>
@@ -310,33 +310,58 @@ const ApiCallTimelineCard = memo(function ApiCallTimelineCard({
 							<span className="roso-console-seq-tick" style={{ left: '25%' }} aria-hidden="true" />
 							<span className="roso-console-seq-tick" style={{ left: '50%' }} aria-hidden="true" />
 							<span className="roso-console-seq-tick" style={{ left: '75%' }} aria-hidden="true" />
-							{lane.bars.map((bar) => (
-								<span
-									key={bar.id}
-									className={`roso-console-seq-bar ${apiTimelineBarTone(bar.status)}`}
-									style={{
-										left: `${bar.startPct}%`,
-										width: `${bar.widthPct}%`,
-									}}
-									title={`${bar.label}${bar.model ? ` (${bar.model})` : ''}${typeof bar.latencyMs === 'number' ? ` · ${bar.latencyMs}ms` : bar.running ? ' · running' : ''}`}
-								/>
-							))}
+							<div className="roso-console-seq-plot">
+								{lane.bars.map((bar) => (
+									<span
+										key={bar.id}
+										className={`roso-console-seq-call ${apiTimelineBarTone(bar.status)} ${lane.hasOverlap ? (bar.slot === 0 ? 'is-slot-0' : 'is-slot-1') : 'is-centered'}`}
+										data-testid="console-api-call"
+										data-lane={bar.lane}
+										data-running={bar.running ? 'true' : 'false'}
+										style={{
+											left: `${bar.startPct}%`,
+											width: `${bar.widthPct}%`,
+										}}
+										title={`${bar.label}${bar.model ? ` (${bar.model})` : ''} · ${bar.running ? t(`等待中 ${(bar.durationMs / 1000).toFixed(1)}s`, `waiting ${(bar.durationMs / 1000).toFixed(1)}s`) : `${bar.latencyMs ?? bar.durationMs}ms`}`}
+									>
+										<span
+											className="roso-console-seq-node is-start"
+											data-phase="start"
+											aria-hidden="true"
+										/>
+										<span className="roso-console-seq-stem" data-phase="wait" aria-hidden="true" />
+										<span
+											className="roso-console-seq-node is-end"
+											data-phase="end"
+											aria-hidden="true"
+										/>
+									</span>
+								))}
+							</div>
 							<span className="roso-console-seq-now" aria-hidden="true" />
 						</div>
-						{expanded ? (
-							<span className="roso-console-seq-count font-basalt-mono">
-								{lane.totalInWindow > 0 ? lane.totalInWindow : '·'}
-							</span>
-						) : null}
+						<span className="roso-console-seq-count font-basalt-mono">
+							{lane.totalInWindow > 0 ? lane.totalInWindow : '·'}
+						</span>
 					</div>
 				))}
 			</div>
 
 			{expanded ? (
-				<div className="roso-console-seq-axis font-basalt-mono" aria-hidden="true">
-					<span>-{timeline.windowSec}s</span>
-					<span>-{Math.round(timeline.windowSec / 2)}s</span>
-					<span>NOW</span>
+				<div className="roso-console-seq-footer font-basalt-mono">
+					<div className="roso-console-seq-legend" aria-hidden="true">
+						<span className="roso-console-seq-legend-sample is-ok">
+							<span className="roso-console-seq-node is-start" />
+							<span className="roso-console-seq-stem" />
+							<span className="roso-console-seq-node is-end" />
+						</span>
+						<span>{t('发起 — 等待 — 结束', 'Start — Wait — End')}</span>
+					</div>
+					<div className="roso-console-seq-axis" aria-hidden="true">
+						<span>-{timeline.windowSec}s</span>
+						<span>-{Math.round(timeline.windowSec / 2)}s</span>
+						<span>NOW</span>
+					</div>
 				</div>
 			) : null}
 		</div>

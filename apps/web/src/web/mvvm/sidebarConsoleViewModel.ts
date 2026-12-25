@@ -23,12 +23,15 @@ export interface ApiTimelineBar {
 	id: string
 	lane: ApiTimelineLaneKey
 	startPct: number
+	endPct: number
 	widthPct: number
+	slot: 0 | 1
 	status: AiTelemetryStatus
 	running: boolean
 	label: string
 	model: string
 	latencyMs?: number
+	durationMs: number
 }
 
 export interface ApiTimelineLane {
@@ -37,6 +40,7 @@ export interface ApiTimelineLane {
 	label: string
 	activeCount: number
 	totalInWindow: number
+	hasOverlap: boolean
 	bars: ApiTimelineBar[]
 }
 
@@ -100,6 +104,8 @@ export function deriveApiCallTimeline(
 		translation: 0,
 	}
 
+	const MAX_BARS_PER_LANE = 100
+	const MIN_VISUAL_GAP_PCT = 2.4
 	for (const entry of telemetry) {
 		const lane = mapTelemetryToTimelineLane(entry.kind)
 		if (!lane) continue
@@ -109,13 +115,15 @@ export function deriveApiCallTimeline(
 		const running = entry.status === 'running'
 		let startMs: number
 		let endMs: number
+		let durationMs: number
 		if (running) {
 			if (nowMs - atMs > safeWindowMs * 2) continue
 			startMs = Math.min(atMs, nowMs)
 			endMs = nowMs
+			durationMs = Math.max(0, endMs - startMs)
 		} else {
 			endMs = atMs
-			const durationMs =
+			durationMs =
 				typeof entry.latencyMs === 'number' &&
 				Number.isFinite(entry.latencyMs) &&
 				entry.latencyMs >= 0
@@ -128,9 +136,10 @@ export function deriveApiCallTimeline(
 		const clampedStart = Math.max(windowStart, Math.min(nowMs, startMs))
 		const clampedEnd = Math.max(clampedStart, Math.min(nowMs, endMs))
 		const rawStartPct = ((clampedStart - windowStart) / safeWindowMs) * 100
-		const rawWidthPct = ((clampedEnd - clampedStart) / safeWindowMs) * 100
-		const widthPct = Math.max(3, Math.min(100, rawWidthPct))
-		const startPct = Math.max(0, Math.min(100 - widthPct, rawStartPct))
+		const rawEndPct = ((clampedEnd - windowStart) / safeWindowMs) * 100
+		const startPct = Math.max(0, Math.min(100, rawStartPct))
+		const endPct = Math.max(startPct, Math.min(100, rawEndPct))
+		const widthPct = Math.max(0.4, endPct - startPct)
 
 		if (running) {
 			activeByLane[lane] += 1
@@ -139,12 +148,15 @@ export function deriveApiCallTimeline(
 			id: entry.id,
 			lane,
 			startPct: Number(startPct.toFixed(2)),
+			endPct: Number(endPct.toFixed(2)),
 			widthPct: Number(widthPct.toFixed(2)),
+			slot: 0,
 			status: entry.status,
 			running,
 			label: entry.label,
 			model: entry.model ?? '',
 			latencyMs: entry.latencyMs,
+			durationMs: Math.round(durationMs),
 		})
 	}
 
@@ -152,8 +164,26 @@ export function deriveApiCallTimeline(
 	let totalInWindow = 0
 	const lanes: ApiTimelineLane[] = API_TIMELINE_LANES.map((meta) => {
 		const rawBars = laneBuckets[meta.key]
-		// telemetry is newest-first; keep newest 16 and reverse to chronological left-to-right order
-		const bars = rawBars.slice(0, 16).reverse()
+		// telemetry is newest-first; keep newest 100 and sort chronologically left-to-right
+		const chronological = rawBars
+			.slice(0, MAX_BARS_PER_LANE)
+			.reverse()
+			.sort((a, b) => a.startPct - b.startPct || a.endPct - b.endPct)
+		const slotEnd: [number, number] = [-Infinity, -Infinity]
+		let hasOverlap = false
+		const bars = chronological.map((bar) => {
+			let slot: 0 | 1
+			if (bar.startPct >= slotEnd[0] + MIN_VISUAL_GAP_PCT) {
+				slot = 0
+			} else if (bar.startPct >= slotEnd[1] + MIN_VISUAL_GAP_PCT) {
+				slot = 1
+			} else {
+				slot = slotEnd[0] <= slotEnd[1] ? 0 : 1
+			}
+			slotEnd[slot] = Math.max(slotEnd[slot], bar.endPct)
+			if (slot === 1) hasOverlap = true
+			return slot === bar.slot ? bar : { ...bar, slot }
+		})
 		const activeCount = activeByLane[meta.key]
 		inFlightCount += activeCount
 		totalInWindow += rawBars.length
@@ -163,6 +193,7 @@ export function deriveApiCallTimeline(
 			label: en ? meta.labelEn : meta.labelZh,
 			activeCount,
 			totalInWindow: rawBars.length,
+			hasOverlap,
 			bars,
 		}
 	})
