@@ -87,12 +87,15 @@ describe('peopleState pure ViewModel helpers', () => {
 		assert.deepEqual(formatPersonAvatarLabel('nocoo', 'sm'), { text: 'No', script: 'latin' })
 		assert.deepEqual(formatPersonAvatarLabel('nocoo', 'md'), { text: 'NO', script: 'latin' })
 
-		// Tiny/small CJK avatars collapse to 1 clear glyph; md+ keep 2 glyphs
-		assert.deepEqual(formatPersonAvatarLabel('张伟', 'xs'), { text: '伟', script: 'cjk' })
-		assert.deepEqual(formatPersonAvatarLabel('张伟', 'sm'), { text: '伟', script: 'cjk' })
+		// Tiny/small CJK avatars collapse to 1 clear leading glyph; md+ keep 2 glyphs
+		assert.deepEqual(formatPersonAvatarLabel('团队', 'xs'), { text: '团', script: 'cjk' })
+		assert.deepEqual(formatPersonAvatarLabel('团队', 'sm'), { text: '团', script: 'cjk' })
+		assert.deepEqual(formatPersonAvatarLabel('团队', 'md'), { text: '团队', script: 'cjk' })
+		assert.deepEqual(formatPersonAvatarLabel('张伟', 'xs'), { text: '张', script: 'cjk' })
+		assert.deepEqual(formatPersonAvatarLabel('张伟', 'sm'), { text: '张', script: 'cjk' })
 		assert.deepEqual(formatPersonAvatarLabel('张伟', 'md'), { text: '张伟', script: 'cjk' })
-		assert.deepEqual(formatPersonAvatarLabel('欧阳明', 'xs'), { text: '明', script: 'cjk' })
-		assert.deepEqual(formatPersonAvatarLabel('欧阳明', 'sm'), { text: '明', script: 'cjk' })
+		assert.deepEqual(formatPersonAvatarLabel('欧阳明', 'xs'), { text: '欧', script: 'cjk' })
+		assert.deepEqual(formatPersonAvatarLabel('欧阳明', 'sm'), { text: '欧', script: 'cjk' })
 		assert.deepEqual(formatPersonAvatarLabel('我', 'md'), { text: '我', script: 'cjk' })
 
 		// Mixed CJK+Latin phrases never leak trailing lowercase fragments like "am", "rs", "Is"
@@ -109,7 +112,7 @@ describe('peopleState pure ViewModel helpers', () => {
 			script: 'cjk',
 		})
 		assert.deepEqual(formatPersonAvatarLabel('各服务团队 DRIs', 'xs'), {
-			text: '队',
+			text: '各',
 			script: 'cjk',
 		})
 		assert.deepEqual(formatPersonAvatarLabel('远端-1 (Shuo Wang)', 'sm'), {

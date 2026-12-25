@@ -158,8 +158,9 @@ export function formatPersonAvatarLabel(
 	// Treat as CJK when there are >=2 Han characters or it is a pure single-character CJK name (e.g. "我", "明").
 	// Mixed phrases with a lone CJK prefix like "各 Scrum team" fall through to clean Latin initials.
 	if (cjkChars.length >= 2 || (cjkChars.length === 1 && latinWords.length === 0)) {
-		const maxCjk = size === 'xs' || size === 'sm' ? 1 : 2
-		return { text: cjkChars.slice(-maxCjk).join(''), script: 'cjk' }
+		const isSingle = size === 'xs' || size === 'sm'
+		const text = isSingle ? (cjkChars[0] ?? '?') : cjkChars.slice(-2).join('')
+		return { text, script: 'cjk' }
 	}
 
 	if (latinWords.length >= 2) {
