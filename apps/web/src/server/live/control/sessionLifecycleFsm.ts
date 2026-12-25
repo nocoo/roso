@@ -43,6 +43,7 @@ export type SessionLifecycleInput =
 	  }
 	| { type: 'cmd.recording_ready' }
 	| { type: 'cmd.begin_seal'; target: SealTarget; nextMode?: RecordingMode }
+	| { type: 'cmd.retry_seal'; target: SealTarget; nextMode?: RecordingMode }
 	| { type: 'cmd.track_sealed'; track: AudioTrack; captureGeneration: number }
 	| { type: 'cmd.barrier_flushed'; captureGeneration: number }
 	| {
@@ -344,6 +345,28 @@ export function stepSessionLifecycle(
 			return { state: next, effects: [buildPhaseEffect(state.phase, next)] }
 		}
 
+		case 'cmd.retry_seal': {
+			if (state.phase !== 'sealing') return { state, effects: [] }
+			const nextTarget =
+				input.target === 'draining' ? 'draining' : (state.sealTarget ?? input.target)
+			const nextState: SessionLifecycleState = {
+				...state,
+				sealTarget: nextTarget,
+				pendingModeSwitch:
+					nextTarget === 'mode_switch'
+						? (input.nextMode ?? state.pendingModeSwitch ?? state.mode)
+						: null,
+				// Must reset barrierFlushed so newly re-sealed track proposals flush BEFORE captureGeneration bumps!
+				barrierFlushed: false,
+				...(nextTarget === 'draining' ? { stopReason: state.stopReason ?? 'manual' } : {}),
+			}
+			if (!nextState.sealedMic || !nextState.sealedRemote) {
+				// Preserve already-sealed peer track flags and re-emit sealing so only unsealed track(s) retry idempotently.
+				return { state: nextState, effects: [buildPhaseEffect(state.phase, nextState)] }
+			}
+			return { state: nextState, effects: [] }
+		}
+
 		case 'cmd.track_sealed': {
 			if (state.phase !== 'sealing' || input.captureGeneration !== state.captureGeneration) {
 				return { state, effects: [] }
@@ -535,7 +558,9 @@ export function stepSessionLifecycle(
 
 		case 'bus.critical_fault': {
 			if (
-				(state.phase !== 'recording' && state.phase !== 'starting' && state.phase !== 'sealing') ||
+				(state.phase !== 'recording' &&
+					state.phase !== 'starting' &&
+					!(state.phase === 'sealing' && state.sealTarget !== 'draining')) ||
 				input.sessionEpoch !== state.sessionEpoch
 			) {
 				return { state, effects: [] }

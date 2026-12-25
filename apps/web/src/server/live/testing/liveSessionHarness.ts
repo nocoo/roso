@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { closeSync, existsSync, mkdtempSync, openSync, readSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type {
@@ -25,10 +25,19 @@ import { composeTimeline, TIMELINE_SAMPLE_RATE } from '../../timeline.ts'
 import { normalizeIncomingBundleToV3, WorkspaceVault } from '../../vault.ts'
 import { FakeClock } from '../bus/clock.ts'
 
-export function synthTonePcm(samples: number, amp = 7500, freqStep = 0.13): Int16Array {
+export function synthTonePcm(
+	samples: number,
+	amp = 7500,
+	freqStep = 0.13,
+	sampleOffset = 0,
+): Int16Array {
 	const buf = new Int16Array(Math.max(0, Math.round(samples)))
 	for (let i = 0; i < buf.length; i++) {
-		buf[i] = Math.round(Math.sin(i * freqStep) * amp)
+		const idx = sampleOffset + i
+		// Deterministic sample-position-unique carrier + slow chirp so any shifted WAV slice is byte-distinct.
+		const carrier = Math.sin(idx * freqStep + (idx % 100_000) * 0.000017)
+		const tag = Math.sin(idx * 0.00073) * 0.08
+		buf[i] = Math.max(-32767, Math.min(32767, Math.round((carrier * 0.92 + tag) * amp)))
 	}
 	return buf
 }
@@ -52,6 +61,7 @@ export interface CloudSendRecord {
 	readonly policyAtSend: AudioDestinationPolicy
 	readonly afterLocalOnlyTightening: boolean
 	readonly journalAuthorizedAtSend: boolean
+	readonly payloadMatchesDiskSlice?: boolean
 	readonly meetingId?: string
 	readonly track?: AudioTrack
 	readonly loSample?: number
@@ -141,7 +151,7 @@ function makeDefaultLlm(): LlmProvider {
 					chapters: [],
 				})
 			}
-			return `译:${opts.userPrompt.slice(0, 80)}`
+			return `译:${opts.userPrompt}`
 		},
 		async generateWithTools() {
 			return { text: 'ok', toolCalls: [] }
@@ -161,6 +171,7 @@ export class LiveSessionHarness {
 	private hadReboot = false
 	private batchKind: NonNullable<LiveSessionHarnessOptions['batchProviderKind']>
 	private streamCallbacks: Partial<Record<AudioTrack, (ev: SttTranscriptEvent) => void>> = {}
+	private pcmSampleCursor = new Map<string, number>()
 	private _orchestrator: MeetingOrchestrator
 
 	constructor(options: LiveSessionHarnessOptions = {}) {
@@ -226,6 +237,36 @@ export class LiveSessionHarness {
 		this.opts = { ...this.opts, llmProvider: llm }
 	}
 
+	/**
+	 * Byte-for-byte binding between an outbound cloud WAV payload and the exact authorized
+	 * sample slice `[loSample, hiSample)` on disk (catches both overshot tails and same-length shifted slices).
+	 */
+	private verifyWavMatchesDiskSlice(
+		meetingId: string,
+		track: AudioTrack,
+		loSample: number,
+		hiSample: number,
+		wavBuffer: Buffer,
+	): boolean {
+		const expectedSamples = hiSample - loSample
+		if (expectedSamples <= 0 || wavBuffer.byteLength < 44) return false
+		const actualPcm = wavBuffer.subarray(44)
+		if (actualPcm.byteLength !== expectedSamples * 2) return false
+		const sum = this.vault.getMeetingSummary(meetingId)
+		if (!sum) return false
+		const wavPath = this.vault.audioPath(sum.dirName, track)
+		if (!existsSync(wavPath)) return false
+		const fd = openSync(wavPath, 'r')
+		try {
+			const expectedBuf = Buffer.allocUnsafe(expectedSamples * 2)
+			const bytesRead = readSync(fd, expectedBuf, 0, expectedBuf.byteLength, 44 + loSample * 2)
+			if (bytesRead !== expectedBuf.byteLength) return false
+			return actualPcm.equals(expectedBuf)
+		} finally {
+			closeSync(fd)
+		}
+	}
+
 	private buildOrchestrator(): MeetingOrchestrator {
 		const stt: SttProvider = {
 			id: 'harness-cloud-stt',
@@ -282,14 +323,21 @@ export class LiveSessionHarness {
 						const meta = req.audioMeta
 						let settledThroughAtSend: number | undefined
 						let journalAuthorizedAtSend = false
+						let payloadMatchesDiskSlice = false
 						if (meta) {
 							const journal = this.vault.getCaptureJournalState(meta.meetingId)
 							settledThroughAtSend = journal.settledThrough[meta.track]
-							const spanMatches = Math.abs(meta.hiSample - meta.loSample - audioSamples) <= 2
+							payloadMatchesDiskSlice = this.verifyWavMatchesDiskSlice(
+								meta.meetingId,
+								meta.track,
+								meta.loSample,
+								meta.hiSample,
+								req.audioBuffer,
+							)
 							journalAuthorizedAtSend =
 								this.currentPolicy === 'cloud_allowed' &&
 								!this.tightenedToLocalOnly &&
-								spanMatches &&
+								payloadMatchesDiskSlice &&
 								meta.hiSample <= settledThroughAtSend &&
 								this.vault.isCloudAudioAllowedForMeeting(meta.meetingId, {
 									track: meta.track,
@@ -305,6 +353,7 @@ export class LiveSessionHarness {
 							policyAtSend: this.currentPolicy,
 							afterLocalOnlyTightening: this.tightenedToLocalOnly,
 							journalAuthorizedAtSend,
+							payloadMatchesDiskSlice,
 							...(meta
 								? {
 										meetingId: meta.meetingId,
@@ -357,9 +406,20 @@ export class LiveSessionHarness {
 					const meta = req.audioMeta
 					const journal = meta ? this.vault.getCaptureJournalState(meta.meetingId) : null
 					const settledThroughAtSend = journal ? journal.settledThrough[req.track] : undefined
+					const mainMatchesDisk = Boolean(
+						meta &&
+						this.verifyWavMatchesDiskSlice(
+							meta.meetingId,
+							req.track,
+							meta.loSample,
+							meta.hiSample,
+							req.currentAudioWav,
+						),
+					)
 					const mainAuthorized = Boolean(
 						meta &&
 						settledThroughAtSend !== undefined &&
+						mainMatchesDisk &&
 						this.currentPolicy === 'cloud_allowed' &&
 						!this.tightenedToLocalOnly &&
 						meta.hiSample <= settledThroughAtSend &&
@@ -378,6 +438,7 @@ export class LiveSessionHarness {
 						policyAtSend: this.currentPolicy,
 						afterLocalOnlyTightening: this.tightenedToLocalOnly,
 						journalAuthorizedAtSend: mainAuthorized,
+						payloadMatchesDiskSlice: mainMatchesDisk,
 						...(meta
 							? {
 									meetingId: meta.meetingId,
@@ -388,9 +449,22 @@ export class LiveSessionHarness {
 						...(settledThroughAtSend !== undefined ? { settledThroughAtSend } : {}),
 					})
 					if (req.prevTailAudioWav) {
+						const prevMatchesDisk = Boolean(
+							meta &&
+							meta.prevTailLoSample !== undefined &&
+							meta.prevTailHiSample !== undefined &&
+							this.verifyWavMatchesDiskSlice(
+								meta.meetingId,
+								req.track,
+								meta.prevTailLoSample,
+								meta.prevTailHiSample,
+								req.prevTailAudioWav,
+							),
+						)
 						const prevAuthorized = Boolean(
 							meta &&
 							settledThroughAtSend !== undefined &&
+							prevMatchesDisk &&
 							meta.prevTailLoSample !== undefined &&
 							meta.prevTailHiSample !== undefined &&
 							this.currentPolicy === 'cloud_allowed' &&
@@ -411,6 +485,7 @@ export class LiveSessionHarness {
 							policyAtSend: this.currentPolicy,
 							afterLocalOnlyTightening: this.tightenedToLocalOnly,
 							journalAuthorizedAtSend: prevAuthorized,
+							payloadMatchesDiskSlice: prevMatchesDisk,
 							...(meta && meta.prevTailLoSample !== undefined && meta.prevTailHiSample !== undefined
 								? {
 										meetingId: meta.meetingId,
@@ -460,15 +535,17 @@ export class LiveSessionHarness {
 							const settledThroughAtSend = journal ? journal.settledThrough[input.track] : undefined
 							const paraAuthorized = Boolean(
 								input.meetingId &&
+								journal !== null &&
+								settledThroughAtSend !== undefined &&
+								hiSample <= settledThroughAtSend &&
 								this.currentPolicy === 'cloud_allowed' &&
 								!this.tightenedToLocalOnly &&
-								(!journal?.hasAnyRecord ||
-									this.vault.isCloudAudioAllowedForMeeting(input.meetingId, {
-										track: input.track,
-										loSample,
-										hiSample,
-										requirePositiveJournal: true,
-									})),
+								this.vault.isCloudAudioAllowedForMeeting(input.meetingId, {
+									track: input.track,
+									loSample,
+									hiSample,
+									requirePositiveJournal: true,
+								}),
 							)
 							this.egress.paralinguisticsBytes += approxBytes
 							this.egress.sends.push({
@@ -532,28 +609,40 @@ export class LiveSessionHarness {
 	pushVoiced(meetingId: string, track: AudioTrack, seconds: number, amp = 7500): void {
 		const total = Math.round(seconds * TIMELINE_SAMPLE_RATE)
 		const chunk = Math.round(0.5 * TIMELINE_SAMPLE_RATE)
+		const cursorKey = `${meetingId}:${track}`
+		let cursor = this.pcmSampleCursor.get(cursorKey) ?? 0
 		for (let offset = 0; offset < total; offset += chunk) {
 			const len = Math.min(chunk, total - offset)
-			this._orchestrator.ingestPcmFrame(meetingId, track, synthTonePcm(len, amp))
+			this._orchestrator.ingestPcmFrame(meetingId, track, synthTonePcm(len, amp, 0.13, cursor))
+			cursor += len
 		}
+		this.pcmSampleCursor.set(cursorKey, cursor)
 	}
 
 	pushAmbientNoise(meetingId: string, track: AudioTrack, seconds: number, rmsTarget = 0.009): void {
 		const total = Math.round(seconds * TIMELINE_SAMPLE_RATE)
 		const chunk = Math.round(0.5 * TIMELINE_SAMPLE_RATE)
+		const cursorKey = `${meetingId}:${track}`
+		let cursor = this.pcmSampleCursor.get(cursorKey) ?? 0
 		for (let offset = 0; offset < total; offset += chunk) {
 			const len = Math.min(chunk, total - offset)
 			this._orchestrator.ingestPcmFrame(meetingId, track, synthAmbientNoisePcm(len, rmsTarget))
+			cursor += len
 		}
+		this.pcmSampleCursor.set(cursorKey, cursor)
 	}
 
 	pushSilence(meetingId: string, track: AudioTrack, seconds: number): void {
 		const total = Math.round(seconds * TIMELINE_SAMPLE_RATE)
 		const chunk = Math.round(0.5 * TIMELINE_SAMPLE_RATE)
+		const cursorKey = `${meetingId}:${track}`
+		let cursor = this.pcmSampleCursor.get(cursorKey) ?? 0
 		for (let offset = 0; offset < total; offset += chunk) {
 			const len = Math.min(chunk, total - offset)
 			this._orchestrator.ingestPcmFrame(meetingId, track, synthSilencePcm(len))
+			cursor += len
 		}
+		this.pcmSampleCursor.set(cursorKey, cursor)
 	}
 
 	emitStreamDelta(meetingId: string, track: AudioTrack, text: string): void {
@@ -813,8 +902,8 @@ export class LiveSessionHarness {
 				if (turn.translation.startsWith('译:')) {
 					assert.equal(
 						turn.translation,
-						`译:${turn.text.slice(0, 80)}`,
-						`Invariant 2: stale translation CAS mismatch on ${turn.id}`,
+						`译:${turn.text}`,
+						`Invariant 2: full-text translation CAS mismatch on ${turn.id}`,
 					)
 				}
 			}
@@ -889,7 +978,8 @@ export class LiveSessionHarness {
 			if (
 				send.kind === 'batch' ||
 				send.kind === 'decision2_main' ||
-				send.kind === 'decision2_prev_tail'
+				send.kind === 'decision2_prev_tail' ||
+				send.kind === 'paralinguistics'
 			) {
 				assert.ok(
 					send.track && send.loSample !== undefined && send.hiSample !== undefined,
@@ -898,6 +988,17 @@ export class LiveSessionHarness {
 				assert.ok(
 					send.settledThroughAtSend !== undefined && send.hiSample <= send.settledThroughAtSend,
 					`Invariant 4: cloud ${send.kind} send hiSample=${send.hiSample} exceeded settledThrough=${send.settledThroughAtSend}`,
+				)
+			}
+			if (
+				send.kind === 'batch' ||
+				send.kind === 'decision2_main' ||
+				send.kind === 'decision2_prev_tail'
+			) {
+				assert.equal(
+					send.payloadMatchesDiskSlice,
+					true,
+					`Invariant 4: cloud ${send.kind} outbound WAV bytes did not match authorized disk slice [${send.loSample}..${send.hiSample})`,
 				)
 			}
 		}

@@ -876,7 +876,11 @@ export class LiveSessionController {
 				flushUsage: true,
 			})
 
-			this.deps.sessionLifecycle.dispatch(meetingId, { type: 'cmd.begin_seal', target: 'paused' })
+			const pauseSealPhase = this.deps.sessionLifecycle.getState(meetingId)?.phase
+			this.deps.sessionLifecycle.dispatch(meetingId, {
+				type: pauseSealPhase === 'sealing' ? 'cmd.retry_seal' : 'cmd.begin_seal',
+				target: 'paused',
+			})
 			const flushRes = this.deps.timelineStore.flushRealtimeBarrier(meetingId)
 			if (!flushRes.ok) {
 				throw new Error(
@@ -1048,8 +1052,9 @@ export class LiveSessionController {
 
 		const sealingGen =
 			this.deps.sessionLifecycle.getState(meetingId)?.captureGeneration ?? session.captureGeneration
+		const modeSealPhase = this.deps.sessionLifecycle.getState(meetingId)?.phase
 		this.deps.sessionLifecycle.dispatch(meetingId, {
-			type: 'cmd.begin_seal',
+			type: modeSealPhase === 'sealing' ? 'cmd.retry_seal' : 'cmd.begin_seal',
 			target: 'mode_switch',
 			nextMode: mode,
 		})
@@ -1202,8 +1207,9 @@ export class LiveSessionController {
 					flushUsage: true,
 				})
 
+				const endSealPhase = this.deps.sessionLifecycle.getState(meetingId)?.phase
 				this.deps.sessionLifecycle.dispatch(meetingId, {
-					type: 'cmd.begin_seal',
+					type: endSealPhase === 'sealing' ? 'cmd.retry_seal' : 'cmd.begin_seal',
 					target: 'draining',
 				})
 				const endFlushRes = this.deps.timelineStore.flushRealtimeBarrier(meetingId)

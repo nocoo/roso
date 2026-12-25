@@ -1459,34 +1459,62 @@ export class CalibrationWorkerController {
 				}, this.batchDeadlineMs)
 				try {
 					const invokeBatch = async () => {
-						const raw = await provider.transcribeBuffer({
-							audioBuffer: slice.wavBuffer,
-							mimeType: 'audio/wav',
-							hotwords,
-							enableDiarization: diarForBatch,
-							timeoutMs: this.batchDeadlineMs,
-							signal: controller.signal,
-							audioMeta: {
-								meetingId,
-								track,
-								loSample: sendLo,
-								hiSample: sendHi,
-								purpose: 'live_calibration',
-							},
+						const raw = await new Promise<BatchWindowResult>((resolve, reject) => {
+							const onAbort = () =>
+								reject(
+									new BatchSttError(
+										'aborted',
+										attemptTimedOut
+											? `Batch window timed out after ${this.batchDeadlineMs}ms`
+											: 'Batch window aborted',
+									),
+								)
+							if (
+								attemptTimedOut ||
+								controller.signal.aborted ||
+								ctx.stopped ||
+								ctx.tracks[track].activeRequestId !== requestId
+							) {
+								onAbort()
+								return
+							}
+							controller.signal.addEventListener('abort', onAbort, { once: true })
+							provider
+								.transcribeBuffer({
+									audioBuffer: slice.wavBuffer,
+									mimeType: 'audio/wav',
+									hotwords,
+									enableDiarization: diarForBatch,
+									timeoutMs: this.batchDeadlineMs,
+									signal: controller.signal,
+									audioMeta: {
+										meetingId,
+										track,
+										loSample: sendLo,
+										hiSample: sendHi,
+										purpose: 'live_calibration',
+									},
+								})
+								.then(
+									(val) => {
+										controller.signal.removeEventListener('abort', onAbort)
+										if (
+											attemptTimedOut ||
+											controller.signal.aborted ||
+											ctx.stopped ||
+											ctx.tracks[track].activeRequestId !== requestId
+										) {
+											onAbort()
+										} else {
+											resolve(val)
+										}
+									},
+									(err) => {
+										controller.signal.removeEventListener('abort', onAbort)
+										reject(err)
+									},
+								)
 						})
-						if (
-							attemptTimedOut ||
-							controller.signal.aborted ||
-							ctx.stopped ||
-							ctx.tracks[track].activeRequestId !== requestId
-						) {
-							throw new BatchSttError(
-								'aborted',
-								attemptTimedOut
-									? `Batch window timed out after ${this.batchDeadlineMs}ms`
-									: 'Batch window aborted',
-							)
-						}
 						return raw
 					}
 					const rawRes = this.opts.runWithApiCallLifecycle
@@ -1499,6 +1527,7 @@ export class CalibrationWorkerController {
 									model: modelLabel,
 									label: `Batch 精校 (${track === 'mic' ? '我' : '远端'})`,
 									detail: `${(audioMs / 1000).toFixed(1)}s · ${batch.length} 段草稿`,
+									signal: controller.signal,
 									formatResult: () => ({
 										status: 'ok',
 										label: `Batch 精校完成 (${track === 'mic' ? '我' : '远端'})`,
@@ -1506,9 +1535,13 @@ export class CalibrationWorkerController {
 									}),
 									formatError: (err) => ({
 										status:
-											err instanceof BatchSttError && err.kind === 'aborted' ? 'fallback' : 'error',
+											controller.signal.aborted ||
+											(err instanceof BatchSttError && err.kind === 'aborted')
+												? 'fallback'
+												: 'error',
 										label:
-											err instanceof BatchSttError && err.kind === 'aborted'
+											controller.signal.aborted ||
+											(err instanceof BatchSttError && err.kind === 'aborted')
 												? `Batch 精校已中止 (${track === 'mic' ? '我' : '远端'})`
 												: `Batch 精校失败 (${track === 'mic' ? '我' : '远端'})`,
 										detail: err instanceof Error ? err.message.slice(0, 120) : String(err),
@@ -1828,6 +1861,7 @@ export class CalibrationWorkerController {
 									model: d2Client.model,
 									label: `Decision 2 切分决策 (${track === 'mic' ? '我' : '远端'})`,
 									detail: `${extracted.d2Candidates.length} 句候选`,
+									signal: d2Controller.signal,
 									formatResult: (v) => ({
 										status: 'ok',
 										label: `Decision 2 决策完成 (${track === 'mic' ? '我' : '远端'})`,
@@ -1980,6 +2014,7 @@ export class CalibrationWorkerController {
 										kind: 'batch',
 										model: cleanupClient.model,
 										label: `口糊精修 (${cleanupItems.length} 段)`,
+										signal: cleanupController.signal,
 										formatResult: (r) => ({
 											status: 'ok',
 											label: `口糊精修完成 (${r.items.filter((i) => i.changed).length}/${cleanupItems.length})`,

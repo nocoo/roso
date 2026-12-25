@@ -682,6 +682,7 @@ export class ParalinguisticsWorkerController {
 								model: defaultModel,
 								label: 'Decision 2 语调分析…',
 								detail: job.speaker,
+								signal,
 								formatResult: (paraRes) => formatParaOutcome(paraRes),
 								formatError: (err) => {
 									const latestLane = this.lanes.get(meetingId)

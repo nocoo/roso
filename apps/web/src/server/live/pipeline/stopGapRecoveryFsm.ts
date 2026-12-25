@@ -935,24 +935,54 @@ export class StopGapRecoveryController {
 							}, this.batchDeadlineMs)
 							try {
 								const invokeGapBatch = async () => {
-									const raw = await provider.transcribeBuffer({
-										audioBuffer: slice.wavBuffer,
-										mimeType: 'audio/wav',
-										hotwords,
-										enableDiarization: gap.track === 'remote' || detail.mode === 'mic',
-										timeoutMs: this.batchDeadlineMs,
-										signal: attemptAbort.signal,
-										audioMeta: {
-											meetingId,
-											track: gap.track,
-											loSample: sendLo,
-											hiSample: clampedHi,
-											purpose: 'stop_gap_recovery',
-										},
+									const raw = await new Promise<
+										Awaited<ReturnType<typeof provider.transcribeBuffer>>
+									>((resolve, reject) => {
+										const onAbort = () =>
+											reject(
+												new BatchSttError('aborted', 'Gap recovery request aborted or timed out'),
+											)
+										if (attemptAbort.signal.aborted || isAborted()) {
+											onAbort()
+											return
+										}
+										attemptAbort.signal.addEventListener('abort', onAbort, { once: true })
+										provider
+											.transcribeBuffer({
+												audioBuffer: slice.wavBuffer,
+												mimeType: 'audio/wav',
+												hotwords,
+												enableDiarization: gap.track === 'remote' || detail.mode === 'mic',
+												timeoutMs: this.batchDeadlineMs,
+												signal: attemptAbort.signal,
+												audioMeta: {
+													meetingId,
+													track: gap.track,
+													loSample: sendLo,
+													hiSample: clampedHi,
+													purpose: 'stop_gap_recovery',
+												},
+											})
+											.then(
+												(val) => {
+													attemptAbort.signal.removeEventListener('abort', onAbort)
+													if (attemptTimedOut || attemptAbort.signal.aborted || isAborted()) {
+														reject(
+															new BatchSttError(
+																'aborted',
+																'Gap recovery request aborted or timed out',
+															),
+														)
+													} else {
+														resolve(val)
+													}
+												},
+												(err) => {
+													attemptAbort.signal.removeEventListener('abort', onAbort)
+													reject(err)
+												},
+											)
 									})
-									if (attemptTimedOut || attemptAbort.signal.aborted || isAborted()) {
-										throw new BatchSttError('aborted', 'Gap recovery request aborted or timed out')
-									}
 									return raw
 								}
 								const rawRes = this.opts.runWithApiCallLifecycle
@@ -968,6 +998,7 @@ export class StopGapRecoveryController {
 														? `本地 Kiwy 转写 (${gap.track === 'mic' ? '我' : '远端'})`
 														: `停录自动补录 (${gap.track === 'mic' ? '我' : '远端'})`,
 												detail: gapSpanLabel,
+												signal: attemptAbort.signal,
 												formatResult: () => ({
 													status: 'ok',
 													label: `补录完成 (${gap.track === 'mic' ? '我' : '远端'})`,
@@ -975,11 +1006,13 @@ export class StopGapRecoveryController {
 												}),
 												formatError: (err) => ({
 													status:
-														err instanceof BatchSttError && err.kind === 'aborted'
+														attemptAbort.signal.aborted ||
+														(err instanceof BatchSttError && err.kind === 'aborted')
 															? 'fallback'
 															: 'error',
 													label:
-														err instanceof BatchSttError && err.kind === 'aborted'
+														attemptAbort.signal.aborted ||
+														(err instanceof BatchSttError && err.kind === 'aborted')
 															? `补录已中止 (${gap.track === 'mic' ? '我' : '远端'})`
 															: `补录失败 (${gap.track === 'mic' ? '我' : '远端'})`,
 													detail: err instanceof Error ? err.message.slice(0, 120) : String(err),
@@ -1568,27 +1601,57 @@ export class StopGapRecoveryController {
 									}, this.batchDeadlineMs)
 									try {
 										const invokeCalBatch = async () => {
-											const raw = await provider.transcribeBuffer({
-												audioBuffer: slice.wavBuffer,
-												mimeType: 'audio/wav',
-												hotwords,
-												enableDiarization: track === 'remote' || refreshedDetail.mode === 'mic',
-												timeoutMs: this.batchDeadlineMs,
-												signal: attemptAbort.signal,
-												audioMeta: {
-													meetingId,
-													track,
-													loSample: sendLo,
-													hiSample: clampedHi,
-													purpose: 'stop_calibration',
-												},
+											const raw = await new Promise<
+												Awaited<ReturnType<typeof provider.transcribeBuffer>>
+											>((resolve, reject) => {
+												const onAbort = () =>
+													reject(
+														new BatchSttError(
+															'aborted',
+															'Stop calibration request aborted or timed out',
+														),
+													)
+												if (attemptAbort.signal.aborted || isAborted()) {
+													onAbort()
+													return
+												}
+												attemptAbort.signal.addEventListener('abort', onAbort, { once: true })
+												provider
+													.transcribeBuffer({
+														audioBuffer: slice.wavBuffer,
+														mimeType: 'audio/wav',
+														hotwords,
+														enableDiarization: track === 'remote' || refreshedDetail.mode === 'mic',
+														timeoutMs: this.batchDeadlineMs,
+														signal: attemptAbort.signal,
+														audioMeta: {
+															meetingId,
+															track,
+															loSample: sendLo,
+															hiSample: clampedHi,
+															purpose: 'stop_calibration',
+														},
+													})
+													.then(
+														(val) => {
+															attemptAbort.signal.removeEventListener('abort', onAbort)
+															if (attemptTimedOut || attemptAbort.signal.aborted || isAborted()) {
+																reject(
+																	new BatchSttError(
+																		'aborted',
+																		'Stop calibration request aborted or timed out',
+																	),
+																)
+															} else {
+																resolve(val)
+															}
+														},
+														(err) => {
+															attemptAbort.signal.removeEventListener('abort', onAbort)
+															reject(err)
+														},
+													)
 											})
-											if (attemptTimedOut || attemptAbort.signal.aborted || isAborted()) {
-												throw new BatchSttError(
-													'aborted',
-													'Stop calibration request aborted or timed out',
-												)
-											}
 											return raw
 										}
 										const rawRes = this.opts.runWithApiCallLifecycle
@@ -1601,6 +1664,7 @@ export class StopGapRecoveryController {
 														model: provider.modelName ?? provider.id,
 														label: `停录精校收敛 (${track === 'mic' ? '我' : '远端'})`,
 														detail: calSpanLabel,
+														signal: attemptAbort.signal,
 														formatResult: () => ({
 															status: 'ok',
 															label: `停录精校完成 (${track === 'mic' ? '我' : '远端'})`,
@@ -1608,11 +1672,13 @@ export class StopGapRecoveryController {
 														}),
 														formatError: (err) => ({
 															status:
-																err instanceof BatchSttError && err.kind === 'aborted'
+																attemptAbort.signal.aborted ||
+																(err instanceof BatchSttError && err.kind === 'aborted')
 																	? 'fallback'
 																	: 'error',
 															label:
-																err instanceof BatchSttError && err.kind === 'aborted'
+																attemptAbort.signal.aborted ||
+																(err instanceof BatchSttError && err.kind === 'aborted')
 																	? `停录精校已中止 (${track === 'mic' ? '我' : '远端'})`
 																	: `停录精校失败 (${track === 'mic' ? '我' : '远端'})`,
 															detail:
@@ -1814,6 +1880,7 @@ export class StopGapRecoveryController {
 														kind: 'decision',
 														model: d2Client.model,
 														label: `停录 Decision 2 (${track === 'mic' ? '我' : '远端'})`,
+														signal: controller.signal,
 														formatResult: (v) => ({
 															status: 'ok',
 															label: `停录 Decision 2 完成 (${track === 'mic' ? '我' : '远端'})`,
@@ -2075,21 +2142,27 @@ export class StopGapRecoveryController {
 								for (const t of commitTargets) {
 									commitWindowKeys.set(keyOfWindow(t.windowKey), t.windowKey)
 								}
-								// Partition tail targets after commitTargets into actually-fenced vs unfenced-pending!
+								// Only consume the CONTIGUOUS leading fenced prefix right after commitTargets!
+								// Stop at the first unfenced target so multi-fence batches like A -> fenced B -> C -> fenced D
+								// never mark D early or advance authWatermark past C's audio range!
 								const tailAfterCommit = [...targets.slice(commitTargets.length), ...preFencedTail]
-								const actuallyFencedTail = tailAfterCommit.filter(
-									(t) => postFencedIds.has(t.turnId) || fencedIds.has(t.turnId),
+								const contiguousFencedTail: typeof tailAfterCommit = []
+								for (const t of tailAfterCommit) {
+									if (postFencedIds.has(t.turnId) || fencedIds.has(t.turnId)) {
+										contiguousFencedTail.push(t)
+									} else {
+										break
+									}
+								}
+								const remainingAfterContiguous = tailAfterCommit.slice(contiguousFencedTail.length)
+								const remainingWindowKeys = new Set(
+									remainingAfterContiguous.map((t) => keyOfWindow(t.windowKey)),
 								)
-								const unfencedTailWindowKeys = new Set(
-									tailAfterCommit
-										.filter((t) => !postFencedIds.has(t.turnId) && !fencedIds.has(t.turnId))
-										.map((t) => keyOfWindow(t.windowKey)),
-								)
-								// Only mark windows whose targets are ALL fenced (and not already committed) as skipped_fenced!
+								// Only mark windows wholly within contiguousFencedTail (not committed & not shared with remaining unfenced tail)
 								const fencedOnlyWindowKeys = new Map<string, (typeof windowKeys)[number]>()
-								for (const t of actuallyFencedTail) {
+								for (const t of contiguousFencedTail) {
 									const k = keyOfWindow(t.windowKey)
-									if (!commitWindowKeys.has(k) && !unfencedTailWindowKeys.has(k)) {
+									if (!commitWindowKeys.has(k) && !remainingWindowKeys.has(k)) {
 										fencedOnlyWindowKeys.set(k, t.windowKey)
 									}
 								}
@@ -2147,7 +2220,7 @@ export class StopGapRecoveryController {
 									deferDerived: true,
 								})
 
-								if (actuallyFencedTail.length > 0) {
+								if (contiguousFencedTail.length > 0) {
 									if (fencedOnlyWindowKeys.size > 0) {
 										store.updateCalibrationJournalStatus({
 											meetingId,
@@ -2155,27 +2228,35 @@ export class StopGapRecoveryController {
 											track,
 											windowKeys: [...fencedOnlyWindowKeys.values()],
 											status: 'skipped_fenced',
-											skippedTurnIds: actuallyFencedTail.map((t) => t.turnId),
+											skippedTurnIds: contiguousFencedTail.map((t) => t.turnId),
 											skipReason: 'fenced',
 										})
 									}
-									// Rewind idx to the first unfenced trailing window (e.g. C in A -> fenced B -> C)
-									// so it stays pending and gets re-grouped & calibrated on the next loop iteration!
-									const firstUnfencedOffset = group.findIndex((w) =>
-										unfencedTailWindowKeys.has(keyOfWindow(w)),
-									)
-									if (firstUnfencedOffset >= 0) {
-										idx = groupStartIdx + firstUnfencedOffset
+									// Rewind idx to the first window of remainingAfterContiguous (e.g. C in A -> fenced B -> C -> fenced D)
+									// and advance authWatermark strictly to the end of the contiguous fenced prefix (<= C.loSample)!
+									const firstRemainingOffset =
+										remainingAfterContiguous.length > 0
+											? group.findIndex((w) => remainingWindowKeys.has(keyOfWindow(w)))
+											: -1
+									if (firstRemainingOffset >= 0) {
+										idx = groupStartIdx + firstRemainingOffset
 									}
 									prevTurnState = null
 									heldHead = []
-									const lastSkippedHi = Math.max(
+									const lastContiguousSkippedHi = Math.max(
 										commitHi,
-										...actuallyFencedTail
+										...contiguousFencedTail
 											.filter((t) => fencedOnlyWindowKeys.has(keyOfWindow(t.windowKey)))
 											.map((t) => t.pcm[1]),
 									)
-									authWatermark = Math.max(authWatermark ?? 0, lastSkippedHi)
+									const nextPendingLo =
+										firstRemainingOffset >= 0
+											? group[firstRemainingOffset]!.loSample
+											: Number.POSITIVE_INFINITY
+									authWatermark = Math.min(
+										nextPendingLo,
+										Math.max(authWatermark ?? 0, lastContiguousSkippedHi),
+									)
 								} else {
 									authWatermark = extracted.nextAuthWatermark
 									committedSuffix = extracted.committedSuffix

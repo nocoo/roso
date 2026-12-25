@@ -1703,6 +1703,8 @@ interface MeetingAdmissionRuntime {
 	engines: Record<AudioTrack, TrackAdmissionEngine>
 	requestSeq: number
 	expectedWatermark: Record<AudioTrack, number>
+	sealedGenerationByTrack: Record<AudioTrack, number>
+	pendingSealSpecs: Record<AudioTrack, AdmittedProposalSpec[]>
 }
 
 export interface TrackAdmissionControllerOptions {
@@ -1761,14 +1763,27 @@ export class TrackAdmissionController {
 				}
 
 				if (ev.payload.phase === 'sealing') {
-					// Seal each enabled track independently so a fault on one track never skips sealing the other;
-					// only invoke onTrackSealed for tracks that succeeded, then rethrow any failure.
+					// Seal each enabled track independently with idempotent retry preservation:
+					// already-sealed tracks at this captureGeneration are skipped (zero duplicate journal),
+					// while any failed track retains unsubmitted specs / retries cleanly on re-triggered sealing.
 					let firstError: unknown = null
 					for (const tr of ['mic', 'remote'] as const) {
 						if (!isTrackEnabledInMode(rt.mode, tr)) continue
+						if (rt.sealedGenerationByTrack[tr] === rt.captureGeneration) {
+							this.opts.onTrackSealed?.(ev.meetingId, tr, rt.captureGeneration)
+							continue
+						}
 						try {
-							const specs = rt.engines[tr].sealRegion({ advanceRegion: false })
-							this.submitSpecs(rt, tr, specs, ['recording', 'sealing'])
+							if (rt.pendingSealSpecs[tr].length === 0) {
+								const specs = rt.engines[tr].sealRegion({ advanceRegion: false })
+								rt.pendingSealSpecs[tr] = [...specs]
+							}
+							while (rt.pendingSealSpecs[tr].length > 0) {
+								const nextSpec = rt.pendingSealSpecs[tr][0]!
+								this.submitSpecs(rt, tr, [nextSpec], ['recording', 'sealing'])
+								rt.pendingSealSpecs[tr].shift()
+							}
+							rt.sealedGenerationByTrack[tr] = rt.captureGeneration
 							this.opts.onTrackSealed?.(ev.meetingId, tr, rt.captureGeneration)
 						} catch (err) {
 							if (firstError === null) firstError = err
@@ -1939,6 +1954,8 @@ export class TrackAdmissionController {
 				mic: input.initialWatermarks.mic.settledThrough,
 				remote: input.initialWatermarks.remote.settledThrough,
 			},
+			sealedGenerationByTrack: { mic: -1, remote: -1 },
+			pendingSealSpecs: { mic: [], remote: [] },
 		})
 	}
 
@@ -2002,16 +2019,16 @@ export class TrackAdmissionController {
 		if (specs.length === 0) return
 		const eng = rt.engines[track]
 		for (const spec of specs) {
+			const prevExpected = rt.expectedWatermark[track]
 			const fence: RealtimeProposalFence = {
 				sessionEpoch: rt.sessionEpoch,
 				captureGeneration: rt.captureGeneration,
 				track,
 				region: eng.region,
 				requestId: ++rt.requestSeq,
-				expectedWatermark: rt.expectedWatermark[track],
+				expectedWatermark: prevExpected,
 				allowedPhases,
 			}
-			rt.expectedWatermark[track] = Math.max(rt.expectedWatermark[track], spec.nextWatermark)
 			const proposal: RealtimeWindowProposal = {
 				meetingId: rt.meetingId,
 				fence,
@@ -2031,6 +2048,7 @@ export class TrackAdmissionController {
 				isDrain: spec.isDrain,
 			}
 			this.opts.timelineStore.enqueueRealtimeProposal(proposal)
+			rt.expectedWatermark[track] = Math.max(prevExpected, spec.nextWatermark)
 		}
 		this.opts.timelineStore.updateTrackOpenSpeechStart(
 			rt.meetingId,

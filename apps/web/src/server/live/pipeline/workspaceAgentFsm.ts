@@ -1125,15 +1125,7 @@ export class WorkspaceAgentController {
 		].join('\n\n')
 		let llmUsage: LlmTokenUsage | undefined
 		try {
-			const invokeNotesLlm = () =>
-				llm.generateText({
-					systemPrompt: notesSystemPrompt,
-					userPrompt,
-					reasoningEffort: this.opts.getEffort(),
-					onUsage: (u) => {
-						llmUsage = u
-					},
-				})
+			const sessionEpoch = this.states.get(detail.id)?.sessionEpoch ?? 0
 			const hasValidNotesJson = (rawText: string): boolean => {
 				const p = extractJsonObject(rawText)
 				if (!p) return false
@@ -1159,28 +1151,64 @@ export class WorkspaceAgentController {
 						))
 				)
 			}
-			const raw = this.opts.runWithApiCallLifecycle
-				? await this.opts.runWithApiCallLifecycle(
-						{
-							meetingId: detail.id,
-							sessionEpoch: this.states.get(detail.id)?.sessionEpoch ?? 0,
-							lane: 'llm',
-							kind: 'notes',
-							model: llm.modelName ?? llm.id,
-							label: '生成终版纪要…',
-							formatResult: (rawText) =>
-								hasValidNotesJson(rawText)
-									? { status: 'ok', label: '终版纪要已生成' }
-									: { status: 'fallback', label: '纪要兜底成稿' },
-							formatError: (err) => ({
-								status: 'fallback',
-								label: '纪要生成失败（使用兜底稿）',
-								detail: err instanceof Error ? err.message : undefined,
-							}),
-						},
-						invokeNotesLlm,
-					)
-				: await invokeNotesLlm()
+			const runLifecycle = this.opts.runWithApiCallLifecycle
+			const invokeNotesLlm = () =>
+				llm.generateText({
+					systemPrompt: notesSystemPrompt,
+					userPrompt,
+					reasoningEffort: this.opts.getEffort(),
+					onUsage: (u) => {
+						llmUsage = u
+					},
+					...(runLifecycle && llm.supportsPhysicalCallHook
+						? {
+								onPhysicalCall: (callMeta, doReq) =>
+									runLifecycle(
+										{
+											meetingId: detail.id,
+											sessionEpoch,
+											lane: 'llm',
+											kind: 'notes',
+											model: callMeta.model,
+											label: '生成终版纪要…',
+											formatResult: (rawText) =>
+												typeof rawText === 'string' && hasValidNotesJson(rawText)
+													? { status: 'ok', label: '终版纪要已生成' }
+													: { status: 'fallback', label: '纪要兜底成稿' },
+											formatError: (err) => ({
+												status: 'fallback',
+												label: '纪要生成失败（使用兜底稿）',
+												detail: err instanceof Error ? err.message : undefined,
+											}),
+										},
+										doReq,
+									),
+							}
+						: {}),
+				})
+			const raw =
+				runLifecycle && !llm.supportsPhysicalCallHook
+					? await runLifecycle(
+							{
+								meetingId: detail.id,
+								sessionEpoch,
+								lane: 'llm',
+								kind: 'notes',
+								model: llm.modelName ?? llm.id,
+								label: '生成终版纪要…',
+								formatResult: (rawText) =>
+									hasValidNotesJson(rawText)
+										? { status: 'ok', label: '终版纪要已生成' }
+										: { status: 'fallback', label: '纪要兜底成稿' },
+								formatError: (err) => ({
+									status: 'fallback',
+									label: '纪要生成失败（使用兜底稿）',
+									detail: err instanceof Error ? err.message : undefined,
+								}),
+							},
+							invokeNotesLlm,
+						)
+					: await invokeNotesLlm()
 
 			const latencyMs = Math.max(0, Math.round(this.opts.clock.perfNow() - t0))
 			const parsed = extractJsonObject(raw)
@@ -2185,6 +2213,8 @@ export class WorkspaceAgentController {
 		const userPrompt = promptSections.join('\n\n')
 		let llmUsage: LlmTokenUsage | undefined
 		try {
+			const sessionEpoch = this.states.get(meetingId)?.sessionEpoch ?? 0
+			const runLifecycle = this.opts.runWithApiCallLifecycle
 			const invokeWorkspaceLlm = () =>
 				llm.generateWithTools({
 					systemPrompt,
@@ -2196,31 +2226,62 @@ export class WorkspaceAgentController {
 					onUsage: (u) => {
 						llmUsage = u
 					},
+					...(runLifecycle && llm.supportsPhysicalCallHook
+						? {
+								onPhysicalCall: (callMeta, doStep) =>
+									runLifecycle(
+										{
+											meetingId,
+											sessionEpoch,
+											lane: 'llm',
+											kind: 'workspace',
+											model: callMeta.model,
+											label: runningLabel,
+											detail:
+												callMeta.attempt > 0
+													? `${startDetail} · step ${callMeta.step + 1} (retry ${callMeta.attempt})`
+													: `${startDetail} · step ${callMeta.step + 1}`,
+											formatResult: () => ({
+												status: 'ok',
+												label: doneLabel,
+												detail: `step ${callMeta.step + 1}`,
+											}),
+											formatError: (err) => ({
+												status: 'error',
+												label: 'Workspace 编排失败',
+												detail: err instanceof Error ? err.message : undefined,
+											}),
+										},
+										doStep,
+									),
+							}
+						: {}),
 				})
-			const res = this.opts.runWithApiCallLifecycle
-				? await this.opts.runWithApiCallLifecycle(
-						{
-							meetingId,
-							sessionEpoch: this.states.get(meetingId)?.sessionEpoch ?? 0,
-							lane: 'llm',
-							kind: 'workspace',
-							model: llm.modelName ?? llm.id,
-							label: runningLabel,
-							detail: startDetail,
-							formatResult: (r) => ({
-								status: 'ok',
-								label: doneLabel,
-								detail: `${r.toolCalls.length} 次工具调用`,
-							}),
-							formatError: (err) => ({
-								status: 'error',
-								label: 'Workspace 编排失败',
-								detail: err instanceof Error ? err.message : undefined,
-							}),
-						},
-						invokeWorkspaceLlm,
-					)
-				: await invokeWorkspaceLlm()
+			const res =
+				runLifecycle && !llm.supportsPhysicalCallHook
+					? await runLifecycle(
+							{
+								meetingId,
+								sessionEpoch,
+								lane: 'llm',
+								kind: 'workspace',
+								model: llm.modelName ?? llm.id,
+								label: runningLabel,
+								detail: startDetail,
+								formatResult: (r) => ({
+									status: 'ok',
+									label: doneLabel,
+									detail: `${r.toolCalls.length} 次工具调用`,
+								}),
+								formatError: (err) => ({
+									status: 'error',
+									label: 'Workspace 编排失败',
+									detail: err instanceof Error ? err.message : undefined,
+								}),
+							},
+							invokeWorkspaceLlm,
+						)
+					: await invokeWorkspaceLlm()
 			const latencyMs = Math.max(0, Math.round(this.opts.clock.perfNow() - t0))
 			if (telemetryId) {
 				this.opts.onEmitTelemetry({

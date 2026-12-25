@@ -1218,15 +1218,20 @@ describe('Round-1 Review Security, Conservation & Gate Counterexamples', () => {
 				'TelemetryAndWsGateway must record real translation api_call.lifecycle spans',
 			)
 
-			// 3. P1-04: CalibrationWorker ignores late provider resolve after deadline timeout abort
+			// 3. P1-04: CalibrationWorker ignores late provider resolve after deadline timeout abort & settles telemetry immediately
 			const mtgTo = h.createMeeting({ title: 'P1-04 Timeout Late Resolve', mode: 'remote' })
 			await h.start(mtgTo)
 			h.pushVoiced(mtgTo, 'remote', 6)
 			h.emitStreamDelta(mtgTo, 'remote', '超时前的草稿文本。')
 			await h.advance(7_000) // trigger B1 batch
-			await h.advance(25_000) // exceed 18s batch deadline -> controller.abort() fires!
+			await h.advance(19_000) // exceed 18s batch deadline (< 21s backoff retry) -> abort settles telemetry & rejects hung promise!
+			assert.equal(
+				h.orchestrator.telemetryGateway.getActiveApiCalls().length,
+				0,
+				'timed-out hung Batch provider must leave activeCalls immediately without waiting for late resolve',
+			)
 			releaseBatch() // provider ignores AbortSignal and resolves late!
-			await h.runToIdle(80)
+			await h.runToIdle(40)
 			const afterTimeout = h.vault.getMeeting(mtgTo)!
 			assert.equal(
 				afterTimeout.turns.some((t) => t.text.includes('超时后迟到的违规结果')),
@@ -1808,6 +1813,382 @@ describe('Round-2 Review Regression & Hardening Gates', () => {
 					`telemetry ${id} hung in running state`,
 				)
 			}
+		} finally {
+			await h.dispose()
+		}
+	})
+
+	it('R3 / R2-P0-04: 4-window multi-fence (A -> fenced B -> C -> fenced D) preserves C without advancing authWatermark past C', async () => {
+		let fenceHook: (() => void) | null = null
+		let failLiveBatch = true
+		const h = new LiveSessionHarness({
+			mode: 'remote',
+			batchProviderKind: 'cloud_mai',
+			onBatchTranscribe: (req) => {
+				if (failLiveBatch) {
+					throw new Error(
+						'temporary live batch outage so StopGapRecovery packs all 4x6s=24s windows',
+					)
+				}
+				if (fenceHook) {
+					const fn = fenceHook
+					fenceHook = null
+					fn()
+				}
+				const loMs = Math.round(((req.audioMeta?.loSample ?? 0) * 1000) / TIMELINE_SAMPLE_RATE)
+				const hiMs = Math.round(
+					((req.audioMeta?.hiSample ?? req.audioSamples) * 1000) / TIMELINE_SAMPLE_RATE,
+				)
+				const phrases = [
+					{ absStart: 200, dur: 5200, text: '精校A。' },
+					{ absStart: 6200, dur: 5200, text: '精校B。' },
+					{ absStart: 12200, dur: 5200, text: '精校C完整保留。' },
+					{ absStart: 18200, dur: 5200, text: '精校D。' },
+				]
+					.filter((p) => p.absStart >= loMs && p.absStart < hiMs)
+					.map((p) => ({
+						speaker: 1,
+						offsetMs: Math.max(0, p.absStart - loMs),
+						durationMs: Math.min(p.dur, hiMs - p.absStart),
+						text: p.text,
+						words: [
+							{
+								text: p.text,
+								offsetMs: Math.max(0, p.absStart - loMs),
+								durationMs: Math.min(p.dur, hiMs - p.absStart),
+							},
+						],
+					}))
+				return {
+					provider: 'larky-mai',
+					model: 'MAI-Transcribe-2.5',
+					timingMode: 'exact_word',
+					phrases,
+				}
+			},
+		})
+		try {
+			const mtgId = h.createMeeting({ title: 'R3 Multi-Fence A-B-C-D', mode: 'remote' })
+			await h.start(mtgId)
+
+			// 4 x 6s = 24s (<= 28s StopGap group cap); live batch temporarily unavailable so all 4 pack into StopGapRecovery!
+			for (const label of ['草稿A。', '草稿B。', '草稿C。', '草稿D。']) {
+				h.pushVoiced(mtgId, 'remote', 6)
+				h.emitStreamDelta(mtgId, 'remote', label)
+				await h.runToIdle(20)
+			}
+
+			const before = h.vault.getMeeting(mtgId)!
+			assert.equal(before.turns.length, 4)
+			const turnB = before.turns[1]!
+			const turnD = before.turns[3]!
+			failLiveBatch = false
+			fenceHook = () => {
+				h.vault.updateTurnsTextBatch(
+					mtgId,
+					[
+						{ id: turnB.id, text: '人工锁定B。' },
+						{ id: turnD.id, text: '人工锁定D。' },
+					],
+					{ source: 'user' },
+				)
+			}
+
+			await h.endMeeting(mtgId)
+			await h.runToIdle(120)
+
+			const after = h.vault.getMeeting(mtgId)!
+			const texts = after.turns.map((t) => t.text)
+			const turnC = after.turns.find((t) => t.text.includes('精校C完整保留。'))
+			assert.ok(
+				texts.some((t) => t.includes('精校A。')),
+				`A must be calibrated: ${JSON.stringify(texts)}`,
+			)
+			assert.ok(texts.includes('人工锁定B。'), `B must stay fenced: ${JSON.stringify(texts)}`)
+			assert.ok(
+				turnC,
+				`C between fenced B and fenced D MUST be calibrated (never deleted by over-advanced authWatermark): ${JSON.stringify(texts)}`,
+			)
+			assert.ok(
+				turnC.startMs >= 11_500 && turnC.endMs <= 18_500,
+				`C must retain valid [12s..18s) timing, got ${turnC.startMs}..${turnC.endMs}`,
+			)
+			assert.ok(texts.includes('人工锁定D。'), `D must stay fenced: ${JSON.stringify(texts)}`)
+
+			const journal = h.vault.getCaptureJournalState(mtgId)
+			assert.equal(journal.hasPendingCalibration, false)
+			h.assertSessionInvariants(mtgId, {
+				checkpoint: 'post_drain',
+				expectHealthyProviders: true,
+				fencedExpectations: [
+					{ turnId: turnB.id, text: '人工锁定B。', speaker: turnB.speaker },
+					{ turnId: turnD.id, text: '人工锁定D。', speaker: turnD.speaker },
+				],
+			})
+		} finally {
+			await h.dispose()
+		}
+	})
+
+	it('R3 / R2-P1-03: single-track transient seal failure preserves sealed peer track and converges cleanly on retry endMeeting', async () => {
+		const h = new LiveSessionHarness({
+			mode: 'dual',
+			batchProviderKind: 'cloud_mai',
+		})
+		try {
+			const mtgId = h.createMeeting({ title: 'R3 Single-Track Seal Retry', mode: 'dual' })
+			await h.start(mtgId)
+
+			h.pushVoiced(mtgId, 'mic', 4)
+			h.pushVoiced(mtgId, 'remote', 4)
+			await h.runToIdle(30)
+
+			// Inject a one-shot transient failure on mic.sealRegion while remote seals cleanly!
+			const micEngine = h.orchestrator.trackAdmission.getEngine(mtgId, 'mic')!
+			const origMicSeal = micEngine.sealRegion.bind(micEngine)
+			let failedOnce = false
+			micEngine.sealRegion = (opts) => {
+				if (!failedOnce) {
+					failedOnce = true
+					throw new Error('transient mic seal fault')
+				}
+				return origMicSeal(opts)
+			}
+
+			await assert.rejects(
+				() => h.endMeeting(mtgId),
+				/Sealing did not converge to draining/,
+				'first endMeeting must abort before destroying session when mic seal fails',
+			)
+			assert.equal(failedOnce, true)
+			const stAfterFail = h.orchestrator.sessionLifecycle.getState(mtgId)!
+			assert.equal(stAfterFail.phase, 'sealing')
+			assert.equal(stAfterFail.sealedRemote, true, 'remote sealed cleanly on first attempt')
+			assert.equal(stAfterFail.sealedMic, false, 'mic remains unsealed until retry')
+
+			// Retry endMeeting -> remote is skipped idempotently, mic retries & succeeds -> draining -> completed!
+			await h.endMeeting(mtgId)
+			await h.runToIdle(120)
+
+			const recovered = h.vault.getMeeting(mtgId)!
+			assert.equal(recovered.status, 'completed')
+			assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.phase, 'completed')
+			h.assertSessionInvariants(mtgId, { checkpoint: 'post_drain', expectHealthyProviders: true })
+		} finally {
+			await h.dispose()
+		}
+	})
+
+	it('R3 / R2-P1-04: ignored-AbortSignal provider settles telemetry immediately on abort with zero duplicate ends, and multi-step Workspace LLM emits one call-* per HTTP step', async () => {
+		let releaseHung!: () => void
+		const hungPromise = new Promise<string>((r) => {
+			releaseHung = () => r('late ignored result')
+		})
+		const h = new LiveSessionHarness({
+			mode: 'remote',
+			batchProviderKind: 'none',
+			llmProvider: {
+				id: 'multi-step-magpie-stub',
+				modelName: 'group/workflow',
+				supportsPhysicalCallHook: true,
+				async generateText(opts) {
+					const run = async () =>
+						JSON.stringify({
+							overview: 'Multi-step overview',
+							decisions: [],
+							actions: [],
+							risks: [],
+							chapters: [],
+						})
+					return opts.onPhysicalCall
+						? opts.onPhysicalCall({ step: 0, attempt: 0, model: 'group/workflow' }, run)
+						: run()
+				},
+				async generateWithTools(opts) {
+					// Simulate 2 distinct physical HTTP requests in one tool loop
+					const doStep1 = async () => 'step1-tool-call'
+					const doStep2 = async () => 'step2-final-text'
+					if (opts.onPhysicalCall) {
+						await opts.onPhysicalCall({ step: 0, attempt: 0, model: 'group/workflow' }, doStep1)
+						await opts.onPhysicalCall({ step: 1, attempt: 0, model: 'group/workflow' }, doStep2)
+					}
+					return { text: 'done', toolCalls: [] }
+				},
+			},
+		})
+		try {
+			const mtgId = h.createMeeting({ title: 'R3 Telemetry Hardening', mode: 'remote' })
+
+			// 1. Provider completely ignores AbortSignal & resolves AFTER abort -> telemetry MUST settle immediately on abort with ZERO duplicate end!
+			const ac = new AbortController()
+			const hungCall = h.orchestrator.telemetryGateway.runWithApiCallLifecycle(
+				{
+					meetingId: mtgId,
+					sessionEpoch: 1,
+					lane: 'translation',
+					kind: 'translation',
+					model: 'hung-llm',
+					label: '翻译挂起测试',
+					signal: ac.signal,
+					formatError: () => ({ status: 'fallback', label: '翻译已取消' }),
+				},
+				() => hungPromise,
+			)
+			await h.runToIdle(20)
+			assert.equal(h.orchestrator.telemetryGateway.getActiveApiCalls().length, 1)
+
+			ac.abort()
+			await h.runToIdle(20)
+			assert.equal(
+				h.orchestrator.telemetryGateway.getActiveApiCalls().length,
+				0,
+				'aborted call must leave activeCalls immediately even while provider promise is still hung',
+			)
+
+			// Now let the ignored provider resolve late -> must NOT emit a second end event!
+			releaseHung()
+			await hungCall
+			await h.runToIdle(20)
+			const hungTelEvents = h.events.filter(
+				(e): e is Extract<typeof e, { type: 'telemetry_event' }> =>
+					e.type === 'telemetry_event' &&
+					e.entry.meetingId === mtgId &&
+					e.entry.kind === 'translation',
+			)
+			assert.equal(
+				hungTelEvents.length,
+				2,
+				'must emit exactly 1 start + 1 end (zero duplicate end on late resolve)',
+			)
+			assert.equal(hungTelEvents[0]!.entry.status, 'running')
+			assert.equal(hungTelEvents[1]!.entry.status, 'fallback')
+
+			// 2. Multi-step Workspace LLM (2 physical HTTP steps) -> must emit 2 distinct call-* lifecycle IDs!
+			h.vault.replaceAllTurns(mtgId, [
+				{
+					id: 't-ws-1',
+					at: '00:01',
+					track: 'remote',
+					speaker: '远端-1',
+					text: '触发两步工具调用整理。',
+					startMs: 0,
+					endMs: 3000,
+					final: true,
+				},
+			])
+			await h.orchestrator.workspaceAgent.runWorkspaceJob(mtgId)
+			await h.runToIdle(40)
+
+			const wsCalls = h.orchestrator.telemetryGateway
+				.getRecentApiCalls()
+				.filter((c) => c.meetingId === mtgId && c.lane === 'llm')
+			assert.equal(
+				wsCalls.length,
+				2,
+				`2 physical HTTP tool steps must emit 2 independent call-* spans, got ${wsCalls.length}`,
+			)
+			assert.notEqual(wsCalls[0]!.callId, wsCalls[1]!.callId)
+		} finally {
+			releaseHung()
+			await h.dispose()
+		}
+	})
+
+	it('R3 / R2-P1-05: full-text translation CAS rejects mutations beyond char 80 and Decision 2 / Batch egress enforces byte-for-byte disk slice binding', async () => {
+		const h = new LiveSessionHarness({
+			mode: 'remote',
+			batchProviderKind: 'cloud_mai',
+			onBatchTranscribe: (req) => {
+				const durMs = Math.max(500, Math.round((req.audioSamples * 1000) / TIMELINE_SAMPLE_RATE))
+				const text = '这是一段长度足够触发声学副语言分析与全文本翻译检验的精校语句。'
+				return {
+					provider: 'larky-mai',
+					model: 'MAI-Transcribe-2.5',
+					timingMode: 'exact_word',
+					phrases: [
+						{
+							speaker: 1,
+							offsetMs: 0,
+							durationMs: durMs,
+							text,
+							words: [{ text, offsetMs: 0, durationMs: durMs }],
+						},
+					],
+				}
+			},
+			decision2Client: {
+				model: 'gemini-decision-2',
+				async evaluateWindow() {
+					return {
+						sameSpeakerAsPrev: null,
+						mergePrev: null,
+						hasSpeakerSwitch: 0.05,
+						tailComplete: 0.95,
+						disfluencyScore: 0.1,
+						homophoneErr: 0.05,
+						isNoiseOnly: 0.01,
+						boundaries: [],
+						latencyMs: 25,
+						inputTokens: 120,
+						inputBytes: 64_000,
+						model: 'gemini-decision-2',
+					}
+				},
+			},
+			enableParalinguistics: true,
+		})
+		try {
+			const mtgId = h.createMeeting({
+				title: 'R3 Full Ledger & CAS',
+				mode: 'remote',
+				translation: { enabled: true, targetLang: 'en', scope: 'remote' },
+			})
+			await h.start(mtgId)
+			h.pushVoiced(mtgId, 'remote', 6)
+			h.emitStreamDelta(mtgId, 'remote', '这是一段测试全链路字节级磁盘切片校验和决策模型的音频。')
+			await h.runToIdle(40)
+			await h.endMeeting(mtgId)
+			await h.runToIdle(100)
+
+			// Verify Batch, Decision 2 main, and Paralinguistics sends all recorded & byte-verified!
+			assert.ok(
+				h.egress.sends.some((s) => s.kind === 'batch' && s.payloadMatchesDiskSlice === true),
+				'Batch send must pass byte-for-byte on-disk WAV slice verification',
+			)
+			assert.ok(
+				h.egress.sends.some(
+					(s) => s.kind === 'decision2_main' && s.payloadMatchesDiskSlice === true,
+				),
+				'Decision 2 main send must pass byte-for-byte on-disk WAV slice verification',
+			)
+			assert.ok(
+				h.egress.sends.some(
+					(s) => s.kind === 'paralinguistics' && s.journalAuthorizedAtSend === true,
+				),
+				'Paralinguistics send must pass strict journal coverage & settledThrough verification',
+			)
+			h.assertSessionInvariants(mtgId, { checkpoint: 'post_drain', expectHealthyProviders: true })
+
+			// Counterexample: mutation beyond char 80 with stale translation MUST fail Invariant 2!
+			const mtgCas = h.createMeeting({ title: 'R3 Long Translation CAS', mode: 'remote' })
+			const prefix90 = '长文本前九十个字符测试段落'.repeat(8)
+			h.vault.replaceAllTurns(mtgCas, [
+				{
+					id: 't-long-cas',
+					at: '00:01',
+					track: 'remote',
+					speaker: '远端-1',
+					text: `${prefix90}新结尾`,
+					translation: `译:${prefix90}旧结尾`,
+					startMs: 0,
+					endMs: 4000,
+					final: true,
+				},
+			])
+			assert.throws(
+				() => h.assertSessionInvariants(mtgCas, { checkpoint: 'recording' }),
+				/full-text translation CAS mismatch/,
+			)
 		} finally {
 			await h.dispose()
 		}

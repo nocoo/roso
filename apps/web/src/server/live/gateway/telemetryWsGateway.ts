@@ -23,6 +23,7 @@ export interface ApiCallLifecycleRunMeta<T> {
 	readonly model: string
 	readonly label: string
 	readonly detail?: string
+	readonly signal?: AbortSignal
 	readonly formatResult?: (res: T) => {
 		status?: 'ok' | 'fallback' | 'error'
 		label?: string
@@ -530,54 +531,81 @@ export class TelemetryAndWsGateway {
 			},
 			'ApiCallDecorator',
 		)
+
+		let settled = false
+		const emitEndOnce = (info: {
+			status: 'ok' | 'fallback' | 'error'
+			model?: string
+			label?: string
+			detail?: string
+		}) => {
+			if (settled) return
+			settled = true
+			const latencyMs = Math.max(0, Math.round(this.opts.clock.perfNow() - t0))
+			this.opts.pipelineBus.publish(
+				{
+					meetingId: meta.meetingId,
+					sessionEpoch: meta.sessionEpoch,
+					type: 'api_call.lifecycle',
+					payload: {
+						callId,
+						lane: meta.lane,
+						...(meta.kind ? { kind: meta.kind } : {}),
+						phase: 'end',
+						status: info.status,
+						model: info.model ?? meta.model,
+						label: info.label ?? meta.label,
+						...(info.detail !== undefined ? { detail: info.detail } : {}),
+						latencyMs,
+					},
+				},
+				'ApiCallDecorator',
+			)
+		}
+
+		const onAbort = () => {
+			const abortErr = meta.signal?.reason ?? new Error('aborted')
+			const formatted = meta.formatError?.(abortErr)
+			emitEndOnce({
+				status: formatted?.status ?? 'fallback',
+				label: formatted?.label ?? meta.label,
+				detail: formatted?.detail ?? 'aborted',
+			})
+		}
+
+		if (meta.signal) {
+			if (meta.signal.aborted) {
+				onAbort()
+			} else {
+				meta.signal.addEventListener('abort', onAbort, { once: true })
+			}
+		}
+
 		try {
 			const res = await fn()
-			const latencyMs = Math.max(0, Math.round(this.opts.clock.perfNow() - t0))
-			const formatted = meta.formatResult?.(res)
-			this.opts.pipelineBus.publish(
-				{
-					meetingId: meta.meetingId,
-					sessionEpoch: meta.sessionEpoch,
-					type: 'api_call.lifecycle',
-					payload: {
-						callId,
-						lane: meta.lane,
-						...(meta.kind ? { kind: meta.kind } : {}),
-						phase: 'end',
-						status: formatted?.status ?? 'ok',
-						model: formatted?.model ?? meta.model,
-						label: formatted?.label ?? meta.label,
-						...(formatted?.detail !== undefined ? { detail: formatted.detail } : {}),
-						latencyMs,
-					},
-				},
-				'ApiCallDecorator',
-			)
+			if (!settled) {
+				const formatted = meta.formatResult?.(res)
+				emitEndOnce({
+					status: formatted?.status ?? 'ok',
+					model: formatted?.model ?? meta.model,
+					label: formatted?.label ?? meta.label,
+					...(formatted?.detail !== undefined ? { detail: formatted.detail } : {}),
+				})
+			}
 			return res
 		} catch (err) {
-			const latencyMs = Math.max(0, Math.round(this.opts.clock.perfNow() - t0))
-			const formatted = meta.formatError?.(err)
-			const fallbackDetail = err instanceof Error ? err.message.slice(0, 120) : String(err)
-			this.opts.pipelineBus.publish(
-				{
-					meetingId: meta.meetingId,
-					sessionEpoch: meta.sessionEpoch,
-					type: 'api_call.lifecycle',
-					payload: {
-						callId,
-						lane: meta.lane,
-						...(meta.kind ? { kind: meta.kind } : {}),
-						phase: 'end',
-						status: formatted?.status ?? 'error',
-						model: meta.model,
-						label: formatted?.label ?? meta.label,
-						detail: formatted?.detail ?? fallbackDetail,
-						latencyMs,
-					},
-				},
-				'ApiCallDecorator',
-			)
+			if (!settled) {
+				const formatted = meta.formatError?.(err)
+				const fallbackDetail = err instanceof Error ? err.message.slice(0, 120) : String(err)
+				emitEndOnce({
+					status: formatted?.status ?? 'error',
+					label: formatted?.label ?? meta.label,
+					detail: formatted?.detail ?? fallbackDetail,
+				})
+			}
 			throw err
+		} finally {
+			meta.signal?.removeEventListener('abort', onAbort)
 		}
 	}
 

@@ -716,6 +716,7 @@ export class TranslationWorkerController {
 							model: translationLlm.modelName ?? translationLlm.id,
 							label: '实时翻译中…',
 							detail: `→ ${job.settings.targetLang}`,
+							signal: ac.signal,
 							formatResult: () =>
 								ac.signal.aborted
 									? {

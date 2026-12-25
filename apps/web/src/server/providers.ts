@@ -509,15 +509,22 @@ export interface LlmToolCall {
 	arguments: Record<string, unknown>
 }
 
+export type LlmPhysicalCallHook = <R>(
+	meta: { step: number; attempt: number; model: string },
+	fn: () => Promise<R>,
+) => Promise<R>
+
 export interface LlmProvider {
 	readonly id: string
 	readonly modelName?: string
+	readonly supportsPhysicalCallHook?: boolean
 	generateText(options: {
 		systemPrompt: string
 		userPrompt: string
 		reasoningEffort?: ReasoningEffort
 		signal?: AbortSignal
 		onUsage?: (usage: LlmTokenUsage) => void
+		onPhysicalCall?: LlmPhysicalCallHook
 	}): Promise<string>
 	generateWithTools(options: {
 		systemPrompt: string
@@ -527,6 +534,7 @@ export interface LlmProvider {
 		maxSteps?: number
 		executeTool: (call: LlmToolCall) => Promise<unknown>
 		onUsage?: (usage: LlmTokenUsage) => void
+		onPhysicalCall?: LlmPhysicalCallHook
 	}): Promise<{ text: string; toolCalls: LlmToolCall[] }>
 	probeConnection?(): Promise<{ ok: boolean; latencyMs: number; message: string }>
 }
@@ -1939,6 +1947,7 @@ function isRetryableHttpStatus(status: number): boolean {
 
 export class MagpieLlmProvider implements LlmProvider {
 	readonly id = 'magpie'
+	readonly supportsPhysicalCallHook = true
 	private readonly baseUrl: string
 	private readonly model: string
 	private readonly apiKey: string
@@ -1982,36 +1991,42 @@ export class MagpieLlmProvider implements LlmProvider {
 		reasoningEffort?: ReasoningEffort
 		signal?: AbortSignal
 		onUsage?: (usage: LlmTokenUsage) => void
+		onPhysicalCall?: LlmPhysicalCallHook
 	}): Promise<string> {
-		const res = await this.fetchFn(`${this.baseUrl}/chat/completions`, {
-			method: 'POST',
-			headers: this.headers(),
-			signal: options.signal,
-			body: JSON.stringify({
-				model: this.model,
-				messages: [
-					{ role: 'system', content: options.systemPrompt },
-					{ role: 'user', content: options.userPrompt },
-				],
-				...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
-			}),
-		})
-		if (!res.ok) {
-			throw new Error(`LLM HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+		const doRequest = async (): Promise<string> => {
+			const res = await this.fetchFn(`${this.baseUrl}/chat/completions`, {
+				method: 'POST',
+				headers: this.headers(),
+				signal: options.signal,
+				body: JSON.stringify({
+					model: this.model,
+					messages: [
+						{ role: 'system', content: options.systemPrompt },
+						{ role: 'user', content: options.userPrompt },
+					],
+					...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
+				}),
+			})
+			if (!res.ok) {
+				throw new Error(`LLM HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+			}
+			const data = (await res.json()) as {
+				error?: { message?: string }
+				choices?: Array<{ message?: { content?: string | null } }>
+				usage?: unknown
+			}
+			if (data.error) {
+				throw new Error(`LLM error: ${String(data.error.message ?? 'unknown').slice(0, 200)}`)
+			}
+			const text = (data.choices?.[0]?.message?.content ?? '').trim()
+			options.onUsage?.(
+				parseOpenAiUsage(data.usage, `${options.systemPrompt}\n${options.userPrompt}`, text),
+			)
+			return text
 		}
-		const data = (await res.json()) as {
-			error?: { message?: string }
-			choices?: Array<{ message?: { content?: string | null } }>
-			usage?: unknown
-		}
-		if (data.error) {
-			throw new Error(`LLM error: ${String(data.error.message ?? 'unknown').slice(0, 200)}`)
-		}
-		const text = (data.choices?.[0]?.message?.content ?? '').trim()
-		options.onUsage?.(
-			parseOpenAiUsage(data.usage, `${options.systemPrompt}\n${options.userPrompt}`, text),
-		)
-		return text
+		return options.onPhysicalCall
+			? options.onPhysicalCall({ step: 0, attempt: 0, model: this.model }, doRequest)
+			: doRequest()
 	}
 
 	async generateWithTools(options: {
@@ -2022,6 +2037,7 @@ export class MagpieLlmProvider implements LlmProvider {
 		maxSteps?: number
 		executeTool: (call: LlmToolCall) => Promise<unknown>
 		onUsage?: (usage: LlmTokenUsage) => void
+		onPhysicalCall?: LlmPhysicalCallHook
 	}): Promise<{ text: string; toolCalls: LlmToolCall[] }> {
 		const messages: Array<Record<string, unknown>> = [
 			{ role: 'system', content: options.systemPrompt },
@@ -2056,7 +2072,9 @@ export class MagpieLlmProvider implements LlmProvider {
 			}>
 		}
 
-		const fetchStepWithRetry = async (): Promise<{
+		const fetchStepWithRetry = async (
+			stepIndex: number,
+		): Promise<{
 			message: OpenAiToolMsg
 			usage?: unknown
 		}> => {
@@ -2066,54 +2084,54 @@ export class MagpieLlmProvider implements LlmProvider {
 					await new Promise((r) => setTimeout(r, this.retryDelayMs))
 				}
 				try {
-					const res = await this.fetchFn(`${this.baseUrl}/chat/completions`, {
-						method: 'POST',
-						headers: this.headers(),
-						signal: AbortSignal.timeout(this.requestTimeoutMs),
-						body: JSON.stringify({
-							model: this.model,
-							messages,
-							tools: openAiTools,
-							...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
-						}),
-					})
-					if (!res.ok) {
-						const detail = (await res.text()).slice(0, 200)
-						const err = new Error(`LLM tool HTTP ${res.status}: ${detail}`)
-						if (attempt === 0 && isRetryableHttpStatus(res.status)) {
-							lastErr = err
-							continue
+					const doHttpAttempt = async () => {
+						const res = await this.fetchFn(`${this.baseUrl}/chat/completions`, {
+							method: 'POST',
+							headers: this.headers(),
+							signal: AbortSignal.timeout(this.requestTimeoutMs),
+							body: JSON.stringify({
+								model: this.model,
+								messages,
+								tools: openAiTools,
+								...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
+							}),
+						})
+						if (!res.ok) {
+							const detail = (await res.text()).slice(0, 200)
+							throw new Error(`LLM tool HTTP ${res.status}: ${detail}`)
 						}
-						throw err
-					}
-					const data = (await res.json()) as {
-						error?: { message?: string }
-						usage?: unknown
-						choices?: Array<{ message?: OpenAiToolMsg }>
-					}
-					if (data.error) {
-						throw new Error(
-							`LLM tool error: ${String(data.error.message ?? 'unknown').slice(0, 200)}`,
-						)
-					}
-					const msg = data.choices?.[0]?.message
-					const hasContent = Boolean((msg?.content ?? '').trim())
-					const hasCalls = Boolean(msg?.tool_calls && msg.tool_calls.length > 0)
-					if (!msg || (!hasContent && !hasCalls)) {
-						const err = new Error('LLM tool error: empty assistant reply')
-						if (attempt === 0) {
-							lastErr = err
-							continue
+						const data = (await res.json()) as {
+							error?: { message?: string }
+							usage?: unknown
+							choices?: Array<{ message?: OpenAiToolMsg }>
 						}
-						throw err
+						if (data.error) {
+							throw new Error(
+								`LLM tool error: ${String(data.error.message ?? 'unknown').slice(0, 200)}`,
+							)
+						}
+						const msg = data.choices?.[0]?.message
+						const hasContent = Boolean((msg?.content ?? '').trim())
+						const hasCalls = Boolean(msg?.tool_calls && msg.tool_calls.length > 0)
+						if (!msg || (!hasContent && !hasCalls)) {
+							throw new Error('LLM tool error: empty assistant reply')
+						}
+						return { message: msg, usage: data.usage }
 					}
-					return { message: msg, usage: data.usage }
+					return options.onPhysicalCall
+						? await options.onPhysicalCall(
+								{ step: stepIndex, attempt, model: this.model },
+								doHttpAttempt,
+							)
+						: await doHttpAttempt()
 				} catch (err) {
 					const wrapped = err instanceof Error ? err : new Error(String(err))
-					if (
-						attempt === 0 &&
-						!/^LLM tool (?:HTTP 4(?!29)\d\d|error: (?!empty assistant reply))/.test(wrapped.message)
-					) {
+					const httpStatusMatch = /^LLM tool HTTP (\d+):/.exec(wrapped.message)
+					const retryableHttp =
+						httpStatusMatch !== null && isRetryableHttpStatus(Number(httpStatusMatch[1]))
+					const nonRetryableClientErr =
+						/^LLM tool (?:HTTP 4(?!29)\d\d|error: (?!empty assistant reply))/.test(wrapped.message)
+					if (attempt === 0 && (retryableHttp || !nonRetryableClientErr)) {
 						lastErr = wrapped
 						continue
 					}
@@ -2129,7 +2147,7 @@ export class MagpieLlmProvider implements LlmProvider {
 				unresolvedInvalidToolCalls = false
 				let stepResult: { message: OpenAiToolMsg; usage?: unknown }
 				try {
-					stepResult = await fetchStepWithRetry()
+					stepResult = await fetchStepWithRetry(step)
 				} catch (err) {
 					throw new LlmToolLoopError(err instanceof Error ? err.message : String(err), {
 						executedToolCalls: executedCalls.length,
