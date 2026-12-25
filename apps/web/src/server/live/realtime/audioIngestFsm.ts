@@ -32,6 +32,7 @@ export interface AudioIngestFsmState {
 	readonly ambientFloorRms: Readonly<Record<AudioTrack, number>>
 	readonly levels: Readonly<Record<AudioTrack, number>>
 	readonly reconnectAttempts: number
+	readonly hasConnectedOnce: boolean
 	readonly helperPlaybackSupported: boolean
 	readonly faultError?: string
 }
@@ -82,6 +83,7 @@ export type AudioIngestFsmEffect =
 	| { type: 'clear_timers' }
 	| { type: 'notify_helper_playback'; ready: boolean }
 	| { type: 'emit_zero_level' }
+	| { type: 'emit_helper_fault'; error: string }
 
 export function createInitialAudioIngestState(
 	meetingId: string,
@@ -109,6 +111,7 @@ export function createInitialAudioIngestState(
 		ambientFloorRms: { mic: 0, remote: 0 },
 		levels: { mic: 0, remote: 0 },
 		reconnectAttempts: 0,
+		hasConnectedOnce: false,
 		helperPlaybackSupported: false,
 	}
 }
@@ -253,6 +256,7 @@ export function stepAudioIngestFsm(
 					...state,
 					connPhase: 'streaming',
 					reconnectAttempts: 0,
+					hasConnectedOnce: true,
 					helperPlaybackSupported: input.playbackSupported,
 				},
 				effects: [{ type: 'notify_helper_playback', ready: input.playbackSupported }],
@@ -260,19 +264,33 @@ export function stepAudioIngestFsm(
 		}
 
 		case 'helper_closed': {
+			const everOpened = state.hasConnectedOnce || input.wasOpened
 			const base: AudioIngestFsmState = {
 				...state,
+				hasConnectedOnce: everOpened,
 				helperPlaybackSupported: false,
 			}
-			if (
-				!input.wasOpened ||
-				state.sessionPhase !== 'recording' ||
-				state.connPhase === 'faulted' ||
-				state.reconnectAttempts >= MAX_HELPER_RECONNECT_ATTEMPTS
-			) {
+			if (state.sessionPhase !== 'recording' || state.connPhase === 'faulted') {
 				return {
 					state: { ...base, connPhase: 'disconnected' },
 					effects: [{ type: 'notify_helper_playback', ready: false }],
+				}
+			}
+			if (!everOpened) {
+				return {
+					state: { ...base, connPhase: 'disconnected' },
+					effects: [{ type: 'notify_helper_playback', ready: false }],
+				}
+			}
+			if (state.reconnectAttempts >= MAX_HELPER_RECONNECT_ATTEMPTS) {
+				const errMsg = `Helper WebSocket reconnect exhausted (${MAX_HELPER_RECONNECT_ATTEMPTS} attempts)`
+				return {
+					state: { ...base, connPhase: 'faulted', faultError: errMsg },
+					effects: [
+						{ type: 'clear_timers' },
+						{ type: 'notify_helper_playback', ready: false },
+						{ type: 'emit_helper_fault', error: errMsg },
+					],
 				}
 			}
 			const attempt = state.reconnectAttempts + 1
@@ -310,7 +328,6 @@ interface ActiveIngestRuntime {
 	helperStreamMode: RecordingMode
 	reconnectTimer: ClockTimerHandle | null
 	mockPulseTimer: ClockTimerHandle | null
-	lastWsLevelEmitMs: number
 }
 
 export interface AudioIngestControllerOptions {
@@ -411,7 +428,6 @@ export class AudioIngestController {
 			helperStreamMode: input.mode,
 			reconnectTimer: null,
 			mockPulseTimer: null,
-			lastWsLevelEmitMs: 0,
 		})
 	}
 
@@ -450,6 +466,12 @@ export class AudioIngestController {
 
 	getWriter(meetingId: string, track: AudioTrack): IncrementalWavWriter | null {
 		return this.sessions.get(meetingId)?.writers[track] ?? null
+	}
+
+	setDestinationPolicy(meetingId: string, destinationPolicy: AudioDestinationPolicy): void {
+		const rt = this.sessions.get(meetingId)
+		if (!rt) return
+		rt.state = { ...rt.state, destinationPolicy }
 	}
 
 	getState(meetingId: string): AudioIngestFsmState | undefined {
@@ -634,17 +656,6 @@ export class AudioIngestController {
 			},
 			'AudioIngestFSM',
 		)
-
-		const now = this.opts.clock.now()
-		if (now - rt.lastWsLevelEmitMs >= 80) {
-			rt.lastWsLevelEmitMs = now
-			this.opts.onEmitWs({
-				type: 'audio_level',
-				meetingId,
-				mic: nextLevels.mic,
-				remote: nextLevels.remote,
-			})
-		}
 	}
 
 	private handleWriterFault(
@@ -685,7 +696,14 @@ export class AudioIngestController {
 	private disconnectHelper(rt: ActiveIngestRuntime): void {
 		const prev = rt.helperWs
 		rt.helperWs = null
-		prev?.close()
+		if (!prev) return
+		prev.removeAllListeners('open')
+		prev.removeAllListeners('message')
+		prev.removeAllListeners('close')
+		prev.removeAllListeners('error')
+		// Keep a no-op error listener so late socket errors during close never crash the process.
+		prev.on('error', () => {})
+		prev.close()
 	}
 
 	private startMockPulsesIfConfigured(rt: ActiveIngestRuntime): void {
@@ -730,19 +748,57 @@ export class AudioIngestController {
 				handshakeTimeout: 1500,
 			})
 			rt.helperWs = ws
+			const boundMeetingId = rt.state.meetingId
+			const boundGeneration = rt.state.captureGeneration
+			const boundSessionEpoch = rt.state.sessionEpoch
 			let opened = false
+			let settled = false
+
+			const settleClosed = () => {
+				if (settled) return
+				settled = true
+				if (this.sessions.get(boundMeetingId) !== rt || rt.helperWs !== ws) return
+				rt.helperWs = null
+				ws.removeAllListeners('message')
+				if (!opened && !rt.state.hasConnectedOnce) {
+					this.startMockPulsesIfConfigured(rt)
+				}
+				this.dispatch(boundMeetingId, {
+					type: 'helper_closed',
+					wasOpened: opened,
+					reconnectBaseMs: this.opts.reconnectBaseMs,
+				})
+			}
 
 			ws.on('open', () => {
-				if (rt.helperWs !== ws) return
+				if (
+					this.sessions.get(boundMeetingId) !== rt ||
+					rt.helperWs !== ws ||
+					rt.state.captureGeneration !== boundGeneration ||
+					rt.state.sessionEpoch !== boundSessionEpoch
+				) {
+					ws.removeAllListeners('message')
+					ws.close()
+					return
+				}
 				opened = true
 				const playback = Boolean(this.opts.isHelperPlaybackAvailable?.())
-				this.dispatch(rt.state.meetingId, {
+				this.dispatch(boundMeetingId, {
 					type: 'helper_open',
 					playbackSupported: playback,
 				})
 			})
 			ws.on('message', (data, isBinary) => {
 				if (!isBinary) return
+				if (
+					this.sessions.get(boundMeetingId) !== rt ||
+					rt.helperWs !== ws ||
+					rt.state.sessionPhase !== 'recording' ||
+					rt.state.captureGeneration !== boundGeneration ||
+					rt.state.sessionEpoch !== boundSessionEpoch
+				) {
+					return
+				}
 				const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer)
 				if (buf.byteLength < 3) return
 				const track: AudioTrack = buf[0] === 0x02 ? 'remote' : 'mic'
@@ -751,26 +807,24 @@ export class AudioIngestController {
 				for (let i = 0; i < sampleCount; i++) {
 					pcm[i] = buf.readInt16LE(1 + i * 2)
 				}
-				this.ingestPcmFrame(rt.state.meetingId, track, pcm)
+				this.ingestPcmFrame(boundMeetingId, track, pcm)
 			})
 			ws.on('error', () => {
-				if (rt.helperWs === ws) {
-					rt.helperWs = null
-					this.opts.onHelperPlaybackReadyChanged?.(rt.state.meetingId, false)
-				}
-				this.startMockPulsesIfConfigured(rt)
+				settleClosed()
 			})
 			ws.on('close', () => {
-				if (rt.helperWs !== ws) return
-				rt.helperWs = null
-				this.dispatch(rt.state.meetingId, {
-					type: 'helper_closed',
-					wasOpened: opened,
-					reconnectBaseMs: this.opts.reconnectBaseMs,
-				})
+				settleClosed()
 			})
 		} catch {
-			this.startMockPulsesIfConfigured(rt)
+			if (rt.state.hasConnectedOnce) {
+				this.dispatch(rt.state.meetingId, {
+					type: 'helper_closed',
+					wasOpened: false,
+					reconnectBaseMs: this.opts.reconnectBaseMs,
+				})
+			} else {
+				this.startMockPulsesIfConfigured(rt)
+			}
 		}
 	}
 
@@ -794,6 +848,24 @@ export class AudioIngestController {
 				case 'notify_helper_playback':
 					this.opts.onHelperPlaybackReadyChanged?.(meetingId, eff.ready)
 					break
+				case 'emit_helper_fault': {
+					const faultTrack: AudioTrack = rt.state.mode === 'remote' ? 'remote' : 'mic'
+					this.opts.onEmitTelemetry({
+						kind: 'stt',
+						status: 'error',
+						label: 'Helper 音频采集断连',
+						detail: eff.error,
+						meetingId,
+					})
+					this.opts.onWavWriteFault?.({
+						meetingId,
+						sessionEpoch: rt.state.sessionEpoch,
+						track: faultTrack,
+						publishedSamples: rt.state.publishedSamples[faultTrack],
+						error: eff.error,
+					})
+					break
+				}
 				case 'emit_zero_level':
 					this.opts.onEmitWs({
 						type: 'audio_level',

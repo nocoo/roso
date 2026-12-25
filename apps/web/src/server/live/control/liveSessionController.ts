@@ -157,6 +157,37 @@ export class LiveSessionController {
 		return this.activeCaptures.has(meetingId)
 	}
 
+	enforceDestinationPolicyTightening(nextPolicy: AudioDestinationPolicy): void {
+		if (nextPolicy !== 'local_only') return
+		const impactedIds = new Set<string>([
+			...this.sessions.keys(),
+			...this.activeCaptures.keys(),
+			...this.finalizing.keys(),
+		])
+		for (const meetingId of impactedIds) {
+			this.deps.vault.markMeetingLocalOnlyPolicy(meetingId)
+			const sess = this.sessions.get(meetingId)
+			if (sess) {
+				sess.destinationPolicy = 'local_only'
+			}
+			this.deps.audioIngest.setDestinationPolicy(meetingId, 'local_only')
+			this.deps.trackAdmission.setDestinationPolicy(meetingId, 'local_only')
+			void this.deps.streamStt.enforceLocalOnlyPolicy(meetingId).catch(() => {})
+			this.deps.diarizer.enforcePolicyTightening(meetingId)
+			this.deps.liveTranslate.dispatch(meetingId, { type: 'privacy_blocked' })
+			this.deps.calibrationWorker.enforceLocalOnlyPolicy(meetingId)
+			this.deps.stopGapRecovery.enforceLocalOnlyPolicy(meetingId)
+			this.deps.paralinguisticsWorker.abortMeeting(meetingId)
+			this.deps.emitTelemetry({
+				kind: 'batch',
+				status: 'ok',
+				label: '已即时切换至本地隐私模式',
+				detail: '已撤销云端音频外发并中止在途请求',
+				meetingId,
+			})
+		}
+	}
+
 	isRecording(meetingId: string): boolean {
 		const s = this.sessions.get(meetingId)
 		return Boolean(s && !s.paused)
@@ -282,7 +313,9 @@ export class LiveSessionController {
 			startMs,
 			endMs,
 			recentRemoteTurns,
-			session.lastRemoteInterim ? { ...session.lastRemoteInterim, nowMs: Date.now() } : null,
+			session.lastRemoteInterim
+				? { ...session.lastRemoteInterim, nowMs: this.deps.clock.now() }
+				: null,
 		)
 	}
 
@@ -376,7 +409,7 @@ export class LiveSessionController {
 			return
 		}
 		if (track === 'remote') {
-			session.lastRemoteInterim = { text: turn.text, updatedAtMs: Date.now() }
+			session.lastRemoteInterim = { text: turn.text, updatedAtMs: this.deps.clock.now() }
 		} else if (session.mode === 'dual') {
 			const recentRemoteTurns = liveCtx
 				? liveCtx.recentFinalByTrack.remote.slice(-6).map((entry) => entry.turn)
@@ -387,7 +420,9 @@ export class LiveSessionController {
 					turn.startMs,
 					turn.endMs,
 					recentRemoteTurns,
-					session.lastRemoteInterim ? { ...session.lastRemoteInterim, nowMs: Date.now() } : null,
+					session.lastRemoteInterim
+						? { ...session.lastRemoteInterim, nowMs: this.deps.clock.now() }
+						: null,
 				)
 			) {
 				return
@@ -842,7 +877,12 @@ export class LiveSessionController {
 			})
 
 			this.deps.sessionLifecycle.dispatch(meetingId, { type: 'cmd.begin_seal', target: 'paused' })
-			this.deps.timelineStore.flushRealtimeBarrier(meetingId)
+			const flushRes = this.deps.timelineStore.flushRealtimeBarrier(meetingId)
+			if (!flushRes.ok) {
+				throw new Error(
+					`Failed to flush realtime barrier on pause (${flushRes.remainingCount} remaining): ${flushRes.error ?? 'unknown'}`,
+				)
+			}
 			this.deps.sessionLifecycle.dispatch(meetingId, {
 				type: 'cmd.barrier_flushed',
 				captureGeneration: sealingGen,
@@ -1007,7 +1047,12 @@ export class LiveSessionController {
 			target: 'mode_switch',
 			nextMode: mode,
 		})
-		this.deps.timelineStore.flushRealtimeBarrier(meetingId)
+		const modeFlushRes = this.deps.timelineStore.flushRealtimeBarrier(meetingId)
+		if (!modeFlushRes.ok) {
+			throw new Error(
+				`Failed to flush realtime barrier on mode switch (${modeFlushRes.remainingCount} remaining): ${modeFlushRes.error ?? 'unknown'}`,
+			)
+		}
 		this.deps.sessionLifecycle.dispatch(meetingId, {
 			type: 'cmd.barrier_flushed',
 			captureGeneration: sealingGen,
@@ -1126,6 +1171,8 @@ export class LiveSessionController {
 		const hasLiveBatchCalibrator =
 			this.deps.resolveLiveBatchProvider(effectivePolicy, this.deps.getStt()) !== null
 		const skipLegacyEmptyRemoteRecovery =
+			effectivePolicy === 'local_only' ||
+			this.deps.vault.hasMeetingLocalOnlyPolicy(meetingId) ||
 			hasLiveBatchCalibrator ||
 			(!session && this.deps.vault.getCaptureJournalState(meetingId).hasAnyRecord)
 
@@ -1147,7 +1194,12 @@ export class LiveSessionController {
 					type: 'cmd.begin_seal',
 					target: 'draining',
 				})
-				this.deps.timelineStore.flushRealtimeBarrier(meetingId)
+				const endFlushRes = this.deps.timelineStore.flushRealtimeBarrier(meetingId)
+				if (!endFlushRes.ok) {
+					throw new Error(
+						`Failed to flush realtime barrier on endMeeting (${endFlushRes.remainingCount} remaining): ${endFlushRes.error ?? 'unknown'}`,
+					)
+				}
 				this.deps.sessionLifecycle.dispatch(meetingId, {
 					type: 'cmd.barrier_flushed',
 					captureGeneration: sealingGen,

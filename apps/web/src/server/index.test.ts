@@ -1887,6 +1887,7 @@ describe('Daemon HTTP & WS contract', () => {
 			batchSttProvider: {
 				id: 'kiwy-batch-stt',
 				modelName: 'stt/default',
+				endpointUrl: 'http://127.0.0.1:37070/v1',
 				async transcribeFile() {
 					return [
 						{

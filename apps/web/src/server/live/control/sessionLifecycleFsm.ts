@@ -535,7 +535,7 @@ export function stepSessionLifecycle(
 
 		case 'bus.critical_fault': {
 			if (
-				(state.phase !== 'recording' && state.phase !== 'starting') ||
+				(state.phase !== 'recording' && state.phase !== 'starting' && state.phase !== 'sealing') ||
 				input.sessionEpoch !== state.sessionEpoch
 			) {
 				return { state, effects: [] }

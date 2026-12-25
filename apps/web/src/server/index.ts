@@ -73,6 +73,7 @@ import { MeetingOrchestrator } from './orchestrator.ts'
 import { PluginHost, resolveSafeArtifactPath } from './pluginHost.ts'
 import {
 	GeminiSttProvider,
+	isLoopbackUrl,
 	isValidLarkyGatewayUrl,
 	KiwyBatchSttProvider,
 	LarkyMaiSttProvider,
@@ -418,7 +419,7 @@ export interface DaemonOptions {
 	sttProvider?: SttProvider
 	batchSttProvider?: Pick<
 		SttProvider,
-		'id' | 'modelName' | 'transcribeFile' | 'transcribeBuffer' | 'probeConnection'
+		'id' | 'modelName' | 'endpointUrl' | 'transcribeFile' | 'transcribeBuffer' | 'probeConnection'
 	>
 	computeSttProviders?: Partial<Record<ComputeTranscribeEngine, ComputeBatchSttProvider>>
 	llmProvider?: LlmProvider
@@ -947,6 +948,10 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				const snap = settings.peek()
 				const cfg = snap.audioIntel
 				if (!cfg.enabled) return null
+				const isLocalOnly =
+					(snap.stt.privacyRoute ?? 'cloud_allowed') === 'local_only' ||
+					targetVault.hasMeetingLocalOnlyPolicy(meetingId)
+				if (isLocalOnly && !isLoopbackUrl(snap.stt.kiwyBaseUrl)) return null
 				const health = await checkAudioIntelHealth()
 				if (!health.reachable) return null
 				return connectDiarizationStream({
@@ -980,7 +985,11 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				onUsage,
 			}) => {
 				const snap = settings.peek()
-				const policy = destinationPolicy ?? snap.stt.privacyRoute ?? 'cloud_allowed'
+				const policy =
+					(snap.stt.privacyRoute ?? 'cloud_allowed') === 'local_only' ||
+					(meetingId ? targetVault.hasMeetingLocalOnlyPolicy(meetingId) : false)
+						? 'local_only'
+						: (destinationPolicy ?? 'cloud_allowed')
 				const auth = settings.resolveSttAuth()
 				if (
 					!isDecision2ParalinguisticsEnabled({
@@ -1057,7 +1066,9 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			aiEndSilenceMs: options.aiEndSilenceMs,
 			aiAutoEndCountdownMs: options.aiAutoEndCountdownMs,
 		})
-		void orch.rehydrateOnBoot().catch(() => {})
+		void orch.rehydrateOnBoot().catch((err) => {
+			console.error('[roso] boot rehydration failed:', err)
+		})
 		return orch
 	}
 
@@ -1196,6 +1207,9 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				const prevEnabled = new Set(settings.peek().enabledPlugins)
 				const updated = settings.update(patch)
 				invalidateHealthCaches()
+				if ((updated.stt.privacyRoute ?? 'cloud_allowed') === 'local_only') {
+					orchestrator.enforceDestinationPolicyTightening('local_only')
+				}
 				if (patch.enabledPlugins) {
 					const nextEnabled = new Set(updated.enabledPlugins)
 					for (const pid of prevEnabled) {

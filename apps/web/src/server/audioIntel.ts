@@ -39,6 +39,7 @@ export type DiarizationEvent =
 	  }
 
 export interface DiarizationStreamClient {
+	readonly endpointUrl?: string
 	pushPcm(pcm16: Int16Array, startSample: number): void
 	flush(): Promise<void>
 	close(): Promise<void>
@@ -378,7 +379,10 @@ export async function connectDiarizationStream(options: {
 		// Non-fatal diarization stream drop: audio capture & STT continue unaffected
 	})
 
+	const normalizedEndpointUrl = normalizeKiwyV1BaseUrl(options.kiwyBaseUrl)
+
 	return {
+		endpointUrl: normalizedEndpointUrl,
 		pushPcm(pcm16, startSample) {
 			if (ws.readyState !== WebSocket.OPEN || pcm16.length === 0) return
 			ws.send(encodeDiarizePcmFrame(startSample, pcm16))

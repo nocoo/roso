@@ -32,7 +32,7 @@ import { buildLocalizedAsrTake, type LocalizedAsrTakeResult } from './compute/lo
 import type { ClockPort } from './live/bus/clock.ts'
 import type { TimelineStore } from './live/pipeline/timelineStore.ts'
 import type { WorkspaceAgentController } from './live/pipeline/workspaceAgentFsm.ts'
-import type { LlmProvider, SttProvider } from './providers.ts'
+import { isLoopbackLocalBatchProvider, type LlmProvider, type SttProvider } from './providers.ts'
 import {
 	type CutPlan,
 	estimatePieceSpans,
@@ -613,8 +613,6 @@ export class MeetingAuxServices {
 		const targetTurn = detail.turns.find((t) => t.id === turnId)
 		if (!targetTurn) return { ok: false, error: 'ROW_NOT_FOUND' }
 
-		const isLocalProviderId = (id: string) =>
-			id === 'kiwy-batch-stt' || id === 'kiwy' || id === 'kiwy-batch'
 		const targetLoSample = Math.max(0, Math.round((targetTurn.startMs / 1000) * 16_000))
 		const targetHiSample = Math.max(
 			targetLoSample + 1,
@@ -636,11 +634,12 @@ export class MeetingAuxServices {
 			: (() => {
 					const stt = this.ctx.getBatchStt?.() ?? this.ctx.getStt()
 					if (!stt?.transcribeFile) return null
-					if (!cloudAllowedForTurn && !isLocalProviderId(stt.id)) return null
+					const isVerifiedLocal = isLoopbackLocalBatchProvider(stt)
+					if (!cloudAllowedForTurn && !isVerifiedLocal) return null
 					const transcribeFile = stt.transcribeFile.bind(stt)
 					return async (req: { wavBuffer: Buffer; clipLo: number; clipHi: number }) => {
 						if (
-							!isLocalProviderId(stt.id) &&
+							!isVerifiedLocal &&
 							!this.ctx.vault.isCloudAudioAllowedForMeeting(meetingId, {
 								track: targetTurn.track,
 								loSample: req.clipLo,
@@ -800,8 +799,7 @@ export class MeetingAuxServices {
 	): Promise<void> {
 		const stt = this.ctx.getBatchStt?.() ?? this.ctx.getStt()
 		if (!stt.transcribeFile) return
-		const isLocalProviderId = (id: string) =>
-			id === 'kiwy-batch-stt' || id === 'kiwy' || id === 'kiwy-batch'
+		const isVerifiedLocal = isLoopbackLocalBatchProvider(stt)
 		const detail = this.ctx.vault.getMeeting(meetingId)
 		if (!detail || (detail.mode !== 'dual' && detail.mode !== 'remote')) return
 		if (detail.turns.some((t) => t.track === 'remote')) return
@@ -813,7 +811,7 @@ export class MeetingAuxServices {
 		if (wavSize <= 1600) return
 		const wavSamples = Math.max(0, Math.floor((wavSize - 44) / 2))
 		if (
-			!isLocalProviderId(stt.id) &&
+			!isVerifiedLocal &&
 			!this.ctx.vault.isCloudAudioAllowedForMeeting(meetingId, {
 				track: 'remote',
 				wavSamples,

@@ -8,8 +8,10 @@ import { MockLlmProvider, MockSttProvider } from '../../providers.ts'
 import { WorkspaceVault } from '../../vault.ts'
 import { FakeClock } from '../bus/clock.ts'
 import {
-	MODULE_TOPOLOGY_MANIFEST,
+	EVENT_DICTIONARY,
 	type LiveModuleId,
+	MODULE_TOPOLOGY_MANIFEST,
+	type ModuleTopologySpec,
 	TopologyViolationError,
 } from '../bus/events.ts'
 import { PipelineBus } from '../bus/pipelineBus.ts'
@@ -56,6 +58,46 @@ describe('T2 Dual-Bus Semantics & Topology Contract Gates', () => {
 			TopologyViolationError,
 		)
 		unsubIllegal()
+
+		// Negative counterexample 1: explicit cycle between two pipeline modules MUST fail DFS DAG gate
+		const cyclicManifest: Record<string, ModuleTopologySpec> = {
+			...MODULE_TOPOLOGY_MANIFEST,
+			CalibrationWorkerFSM: {
+				...MODULE_TOPOLOGY_MANIFEST.CalibrationWorkerFSM,
+				consumesPipeline: [
+					...MODULE_TOPOLOGY_MANIFEST.CalibrationWorkerFSM.consumesPipeline,
+					'recovery.converged',
+				],
+			},
+			StopGapRecoveryFSM: {
+				...MODULE_TOPOLOGY_MANIFEST.StopGapRecoveryFSM,
+				consumesPipeline: [
+					...MODULE_TOPOLOGY_MANIFEST.StopGapRecoveryFSM.consumesPipeline,
+					'calibration.state_changed',
+				],
+			},
+		}
+		const cycleRes = validateStaticTopologyManifest(cyclicManifest, EVENT_DICTIONARY)
+		assert.equal(cycleRes.valid, false)
+		assert.ok(
+			cycleRes.violations.some((v) => v.includes('Cycle detected in module event DAG')),
+			`Expected DAG cycle violation, got: ${cycleRes.violations.join('; ')}`,
+		)
+
+		// Negative counterexample 2: forbidden Pipeline -> Realtime reverse edge MUST fail static gate
+		const reverseEdgeManifest: Record<string, ModuleTopologySpec> = {
+			...MODULE_TOPOLOGY_MANIFEST,
+			TranslationWorkerFSM: {
+				...MODULE_TOPOLOGY_MANIFEST.TranslationWorkerFSM,
+				consumesRealtime: ['audio.pcm_written'],
+			},
+		}
+		const revRes = validateStaticTopologyManifest(reverseEdgeManifest, EVENT_DICTIONARY)
+		assert.equal(revRes.valid, false)
+		assert.ok(
+			revRes.violations.some((v) => v.includes('must not subscribe directly to RealtimeBus')),
+			`Expected reverse-edge violation, got: ${revRes.violations.join('; ')}`,
+		)
 	})
 
 	it('enforces sole-owner publisher authorization across RealtimeBus and PipelineBus', () => {

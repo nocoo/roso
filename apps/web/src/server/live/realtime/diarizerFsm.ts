@@ -531,6 +531,11 @@ export interface DiarizerControllerOptions {
 		onEvent: (event: DiarizationEvent) => void
 		onClose?: (info: { code: number; intentional: boolean }) => void
 	}) => Promise<DiarizationStreamClient | null>
+	readonly isEndpointAllowed?: (
+		meetingId: string,
+		endpointUrl: string | undefined,
+		phase: 'pre_connect' | 'connected',
+	) => boolean
 	readonly onDiarEnabledChanged?: (meetingId: string, track: AudioTrack, enabled: boolean) => void
 	readonly onDiarObserverEpochAdvanced?: (meetingId: string, track: AudioTrack) => void
 	readonly onAfterDiarBatch?: (info: {
@@ -605,6 +610,15 @@ export class DiarizerController {
 				rt.writtenThrough[track] = Math.max(rt.writtenThrough[track], ev.payload.hiSample)
 				if (ev.payload.muted) return
 				if (rt.state.diarTrack === track && rt.client && rt.state.phase === 'active') {
+					if (
+						this.opts.isEndpointAllowed &&
+						!this.opts.isEndpointAllowed(ev.meetingId, rt.client.endpointUrl, 'connected')
+					) {
+						rt.trackers[track].setEnabled(false)
+						this.opts.onDiarEnabledChanged?.(ev.meetingId, track, false)
+						void this.closeClient(rt, { flushBeforeClose: false, flushUsage: false })
+						return
+					}
 					const frameMs = Math.round((ev.payload.pcm16.length / 16000) * 1000)
 					rt.client.pushPcm(ev.payload.pcm16, ev.payload.loSample)
 					rt.usage.audioMs += frameMs
@@ -662,6 +676,15 @@ export class DiarizerController {
 	): Promise<void> {
 		const rt = this.sessions.get(meetingId)
 		if (!rt || !this.opts.getDiarizationClient) return
+		if (
+			this.opts.isEndpointAllowed &&
+			!this.opts.isEndpointAllowed(meetingId, undefined, 'pre_connect')
+		) {
+			const diarTrack = mode === 'mic' ? 'mic' : 'remote'
+			rt.trackers[diarTrack].setEnabled(false)
+			this.opts.onDiarEnabledChanged?.(meetingId, diarTrack, false)
+			return
+		}
 
 		const begin = stepDiarizerFsm(rt.state, { type: 'begin_connect', mode })
 		rt.state = begin.state
@@ -692,9 +715,21 @@ export class DiarizerController {
 				rt.state.diarTrack !== diarTrack ||
 				rt.state.sessionPhase === 'paused' ||
 				rt.state.sessionPhase === 'draining' ||
-				rt.state.sessionPhase === 'discarded'
+				rt.state.sessionPhase === 'discarded' ||
+				(client &&
+					this.opts.isEndpointAllowed &&
+					!this.opts.isEndpointAllowed(meetingId, client.endpointUrl, 'connected'))
 			) {
 				await client?.close().catch(() => {})
+				if (this.sessions.get(meetingId) === rt && rt.state.diarEpoch === epoch) {
+					rt.state = stepDiarizerFsm(rt.state, {
+						type: 'connect_result',
+						diarEpoch: epoch,
+						connected: false,
+					}).state
+					rt.trackers[diarTrack].setEnabled(false)
+					this.opts.onDiarEnabledChanged?.(meetingId, diarTrack, false)
+				}
 				return
 			}
 
@@ -875,6 +910,18 @@ export class DiarizerController {
 		if (!rt) return
 		rt.trackers[track].setEnabled(false)
 		this.opts.onDiarEnabledChanged?.(meetingId, track, false)
+	}
+
+	enforcePolicyTightening(meetingId: string): void {
+		const rt = this.sessions.get(meetingId)
+		if (!rt) return
+		const client = rt.client
+		if (!this.opts.isEndpointAllowed) return
+		if (!this.opts.isEndpointAllowed(meetingId, client?.endpointUrl, 'connected')) {
+			rt.trackers[rt.state.diarTrack].setEnabled(false)
+			this.opts.onDiarEnabledChanged?.(meetingId, rt.state.diarTrack, false)
+			void this.closeClient(rt, { flushBeforeClose: false, flushUsage: false })
+		}
 	}
 
 	private async closeClient(

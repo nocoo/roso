@@ -8465,6 +8465,34 @@ export class WorkspaceVault {
 	}
 
 	/**
+	 * Atomically stamps `audioDestinationPolicy: 'local_only'` into the meeting's metadata JSON.
+	 * Immediately anchors `hasMeetingLocalOnlyPolicy(meetingId) === true` across all live and post-restart paths.
+	 */
+	markMeetingLocalOnlyPolicy(meetingId: string): void {
+		const row = this.stmt('SELECT metadata_json FROM meetings WHERE id = ?').get(meetingId) as
+			{ metadata_json?: string | null } | undefined
+		if (!row) return
+		let meta: Record<string, unknown> = {}
+		if (row.metadata_json) {
+			try {
+				const parsed = JSON.parse(row.metadata_json) as unknown
+				if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+					meta = parsed as Record<string, unknown>
+				}
+			} catch {
+				meta = {}
+			}
+		}
+		if (meta.audioDestinationPolicy === 'local_only') return
+		meta.audioDestinationPolicy = 'local_only'
+		this.stmt('UPDATE meetings SET metadata_json = ?, updated_at = ? WHERE id = ?').run(
+			JSON.stringify(meta),
+			new Date().toISOString(),
+			meetingId,
+		)
+	}
+
+	/**
 	 * Policy query ONLY: returns true if this meeting is locked to `local_only` via metadata or journal.
 	 * Separate from positive cloud audio egress authorization (`isCloudAudioAllowedForMeeting`).
 	 */
@@ -11340,7 +11368,8 @@ export class WorkspaceVault {
 				`SELECT DISTINCT m.id AS id
 				 FROM meetings m
 				 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
-				 WHERE EXISTS (
+				 WHERE m.status IN ('live', 'paused')
+				 OR EXISTS (
 				   SELECT 1 FROM annotations a
 				   WHERE a.meeting_id = m.id AND a.status IN ('revising', 'pending')
 				 )
@@ -11351,6 +11380,15 @@ export class WorkspaceVault {
 				       j.outcome = 'unresolved'
 				       OR (j.outcome = 'committed' AND j.calibration_status IN ('pending', 'retrying'))
 				     )
+				 )
+				 OR (
+				   m.translation_json LIKE '%"enabled":true%'
+				   AND EXISTS (
+				     SELECT 1 FROM transcript_turns t
+				     WHERE t.meeting_id = m.id
+				       AND TRIM(t.text) <> ''
+				       AND (t.translation IS NULL OR TRIM(t.translation) = '')
+				   )
 				 )
 				 OR (
 				   m.status = 'completed'

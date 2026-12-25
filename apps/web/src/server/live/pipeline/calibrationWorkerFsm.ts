@@ -543,6 +543,17 @@ export interface CalibrationWorkerControllerOptions {
 		status: 'calibrating' | 'draft'
 	}) => void
 	readonly onCalibrated?: (info: CalibrationCompletedInfo) => void
+	readonly runWithApiCallLifecycle?: <T>(
+		meta: {
+			meetingId: string
+			sessionEpoch: number
+			lane: 'llm' | 'decision' | 'batch' | 'translation'
+			model: string
+			label: string
+			detail?: string
+		},
+		fn: () => Promise<T>,
+	) => Promise<T>
 	readonly onEmitTelemetry?: (
 		entry: Omit<AiTelemetryEntry, 'id' | 'at'> & { id?: string },
 	) => string
@@ -609,9 +620,6 @@ export class CalibrationWorkerController {
 			kind: 'persistent' as const,
 			capacity: 64,
 			rehydrateLowWatermark: 32,
-			onOverflowRehydrate: (meetingId: string, sessionEpoch: number) => {
-				this.rehydrateFromStore(meetingId, sessionEpoch)
-			},
 		}
 
 		this.unsubscribers.push(
@@ -866,6 +874,17 @@ export class CalibrationWorkerController {
 			ctx.inFlightPromises.mic?.catch(() => {}),
 			ctx.inFlightPromises.remote?.catch(() => {}),
 		])
+	}
+
+	enforceLocalOnlyPolicy(meetingId: string): void {
+		const ctx = this.meetings.get(meetingId)
+		if (!ctx) return
+		// Abort any in-flight cloud calibration immediately; next tick re-resolves policy/provider.
+		for (const tr of ['mic', 'remote'] as const) {
+			if (ctx.aborts[tr]) {
+				this.dispatchTrack(ctx, tr, { type: 'abort_and_clear', clearPending: false })
+			}
+		}
 	}
 
 	async drainAllForTest(meetingId: string): Promise<void> {
@@ -1394,6 +1413,18 @@ export class CalibrationWorkerController {
 		const diarForBatch = track === 'remote' || mode === 'mic'
 		let res: BatchWindowResult | null = null
 		let lastErr: unknown = null
+		let policyRevoked = false
+
+		const canSendAudioNow = (): boolean => {
+			if (isLocalProvider) return true
+			if (this.opts.getDestinationPolicy(meetingId) === 'local_only') return false
+			return store.isCloudAudioAllowed(meetingId, {
+				track,
+				loSample: sendLo,
+				hiSample: sendHi,
+				requirePositiveJournal: true,
+			})
+		}
 
 		try {
 			const slice = await readOpenWavSampleSliceAsync({
@@ -1412,18 +1443,53 @@ export class CalibrationWorkerController {
 
 			for (let attempt = 0; attempt < 2; attempt++) {
 				if (ctx.stopped || ctx.tracks[track].activeRequestId !== requestId) break
+				if (!canSendAudioNow()) {
+					policyRevoked = true
+					break
+				}
 				const controller = new AbortController()
 				ctx.aborts[track] = controller
-				const timer = this.opts.clock.setTimeout(() => controller.abort(), this.batchDeadlineMs)
+				let attemptTimedOut = false
+				const timer = this.opts.clock.setTimeout(() => {
+					attemptTimedOut = true
+					controller.abort()
+				}, this.batchDeadlineMs)
 				try {
-					res = await provider.transcribeBuffer({
-						audioBuffer: slice.wavBuffer,
-						mimeType: 'audio/wav',
-						hotwords,
-						enableDiarization: diarForBatch,
-						timeoutMs: this.batchDeadlineMs,
-						signal: controller.signal,
-					})
+					const invokeBatch = () =>
+						provider.transcribeBuffer({
+							audioBuffer: slice.wavBuffer,
+							mimeType: 'audio/wav',
+							hotwords,
+							enableDiarization: diarForBatch,
+							timeoutMs: this.batchDeadlineMs,
+							signal: controller.signal,
+						})
+					const rawRes = this.opts.runWithApiCallLifecycle
+						? await this.opts.runWithApiCallLifecycle(
+								{
+									meetingId,
+									sessionEpoch,
+									lane: 'batch',
+									model: modelLabel,
+									label: `Batch 精校 (${track === 'mic' ? '我' : '远端'})`,
+								},
+								invokeBatch,
+							)
+						: await invokeBatch()
+					if (
+						attemptTimedOut ||
+						controller.signal.aborted ||
+						ctx.stopped ||
+						ctx.tracks[track].activeRequestId !== requestId
+					) {
+						throw new BatchSttError(
+							'aborted',
+							attemptTimedOut
+								? `Batch window timed out after ${this.batchDeadlineMs}ms`
+								: 'Batch window aborted',
+						)
+					}
+					res = rawRes
 					break
 				} catch (err) {
 					lastErr = err
@@ -1431,9 +1497,19 @@ export class CalibrationWorkerController {
 						attempt === 0 &&
 						!(
 							err instanceof BatchSttError &&
-							(err.kind === 'auth' || err.kind === 'invalid_input' || err.kind === 'rate_limited')
+							(err.kind === 'auth' ||
+								err.kind === 'invalid_input' ||
+								err.kind === 'rate_limited' ||
+								err.kind === 'aborted')
 						)
-					if (retryable && !ctx.stopped && ctx.tracks[track].activeRequestId === requestId) {
+					if (
+						retryable &&
+						!attemptTimedOut &&
+						!controller.signal.aborted &&
+						!ctx.stopped &&
+						ctx.tracks[track].activeRequestId === requestId &&
+						canSendAudioNow()
+					) {
 						await this.waitClockDelay(CALIBRATION_TRANSIENT_RETRY_DELAY_MS, controller.signal)
 						continue
 					}
@@ -1444,6 +1520,22 @@ export class CalibrationWorkerController {
 						ctx.aborts[track] = null
 					}
 				}
+			}
+
+			if (policyRevoked) {
+				closeTelemetry({
+					status: 'fallback',
+					label: `Batch 精校已拦截 (${track === 'mic' ? '我' : '远端'})`,
+					detail: '本地隐私策略已收紧',
+				})
+				this.dispatchTrack(ctx, track, {
+					type: 'batch_completed',
+					requestId,
+					outcome: 'aborted',
+					consumedCount: 0,
+					hasProvider: this.getAuthorizedProvider(ctx) !== null,
+				})
+				return
 			}
 
 			if (ctx.stopped || ctx.tracks[track].activeRequestId !== requestId) {
@@ -1653,19 +1745,32 @@ export class CalibrationWorkerController {
 						}
 					}
 
-					verdict = await d2Client.evaluateWindow({
-						track,
-						currentAudioWav: curAudioSlice.wavBuffer,
-						prevTailAudioWav: prevTailWav,
-						prevTailText: prevTurnForRun?.text,
-						prevTurnChars: prevTurnForRun?.chars,
-						prevTurnDurationSec: prevTurnForRun?.durationSec,
-						prevTurnOpen: prevTurnForRun?.isOpen,
-						prevSpeakerLabel: prevTurnForRun?.speaker,
-						sentences: extracted.d2Candidates,
-						glossary: hotwordBase.rawTerms,
-						signal: d2Controller.signal,
-					})
+					const invokeD2 = () =>
+						d2Client.evaluateWindow({
+							track,
+							currentAudioWav: curAudioSlice.wavBuffer,
+							prevTailAudioWav: prevTailWav,
+							prevTailText: prevTurnForRun?.text,
+							prevTurnChars: prevTurnForRun?.chars,
+							prevTurnDurationSec: prevTurnForRun?.durationSec,
+							prevTurnOpen: prevTurnForRun?.isOpen,
+							prevSpeakerLabel: prevTurnForRun?.speaker,
+							sentences: extracted.d2Candidates,
+							glossary: hotwordBase.rawTerms,
+							signal: d2Controller.signal,
+						})
+					verdict = this.opts.runWithApiCallLifecycle
+						? await this.opts.runWithApiCallLifecycle(
+								{
+									meetingId,
+									sessionEpoch,
+									lane: 'decision',
+									model: d2Client.model,
+									label: `Decision 2 精校 (${track === 'mic' ? '我' : '远端'})`,
+								},
+								invokeD2,
+							)
+						: await invokeD2()
 					this.opts.onEmitTelemetry?.({
 						...(d2TelId ? { id: d2TelId } : {}),
 						kind: 'decision',

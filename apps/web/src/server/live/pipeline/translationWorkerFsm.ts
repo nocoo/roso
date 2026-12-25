@@ -107,6 +107,7 @@ export function stepTranslationLaneState(
 					...state,
 					phase: 'idle',
 					generation: state.generation + 1,
+					activeCount: 0,
 					activeKeys: new Map(),
 					pending: [],
 					retryingTurnIds: new Set(),
@@ -203,6 +204,10 @@ export function stepTranslationLaneState(
 		}
 
 		case 'job_finished': {
+			// Stale completions from an aborted/previous generation never affect current activeCount/slots.
+			if (input.job.generation !== state.generation) {
+				return { state, dequeued: [], enqueuedTurnIds: [] }
+			}
 			const nextActive = Math.max(0, state.activeCount - 1)
 			const nextActiveKeys = new Map(state.activeKeys)
 			const finishedKey = buildTranslationJobKey(
@@ -214,7 +219,7 @@ export function stepTranslationLaneState(
 				nextActiveKeys.delete(input.job.turnId)
 			}
 			const nextRetrying = new Set(state.retryingTurnIds)
-			if (input.outcome === 'retry' && input.job.generation === state.generation) {
+			if (input.outcome === 'retry') {
 				nextRetrying.add(input.job.turnId)
 			} else {
 				nextRetrying.delete(input.job.turnId)
@@ -288,6 +293,17 @@ export interface TranslationWorkerControllerOptions {
 	readonly getTranslationEffort: () => ReasoningEffort
 	readonly getHotwords: (meetingId: string) => string[]
 	readonly isRecordingActive: (meetingId: string) => boolean
+	readonly runWithApiCallLifecycle?: <T>(
+		meta: {
+			meetingId: string
+			sessionEpoch: number
+			lane: 'llm' | 'decision' | 'batch' | 'translation'
+			model: string
+			label: string
+			detail?: string
+		},
+		fn: () => Promise<T>,
+	) => Promise<T>
 	readonly onEmitWs: (event: LiveWsEvent) => void
 	readonly onEmitTelemetry: (entry: Omit<AiTelemetryEntry, 'id' | 'at'> & { id?: string }) => string
 	readonly onRecordUsage: (input: UsageEventInput) => void
@@ -300,11 +316,13 @@ export class TranslationWorkerController {
 	private readonly baseRetryDelayMs: number
 	private readonly lanes = new Map<string, TranslationLaneState>()
 	private readonly retryTimers = new Map<string, Set<ClockTimerHandle>>()
+	private readonly activeControllers = new Map<string, Set<AbortController>>()
 	private readonly unsubscribers: Array<() => void> = []
 
 	constructor(options: TranslationWorkerControllerOptions) {
 		this.opts = options
-		this.concurrency = Math.max(1, options.concurrency ?? 2)
+		// Enforce architecture max concurrency <= 2 (docs/07 §6.3 #11).
+		this.concurrency = Math.max(1, Math.min(2, options.concurrency ?? 2))
 		this.maxRetries = Math.max(0, options.maxRetries ?? 2)
 		this.baseRetryDelayMs = Math.max(10, options.baseRetryDelayMs ?? 1200)
 
@@ -312,9 +330,6 @@ export class TranslationWorkerController {
 			kind: 'persistent' as const,
 			capacity: 64,
 			rehydrateLowWatermark: 32,
-			onOverflowRehydrate: (meetingId: string, sessionEpoch: number) => {
-				this.rehydrateFromStore(meetingId, sessionEpoch)
-			},
 		}
 
 		this.unsubscribers.push(
@@ -487,8 +502,19 @@ export class TranslationWorkerController {
 		set.clear()
 	}
 
+	private abortActiveControllers(meetingId: string): void {
+		const set = this.activeControllers.get(meetingId)
+		if (!set) return
+		for (const ac of [...set]) {
+			ac.abort()
+		}
+		set.clear()
+		this.activeControllers.delete(meetingId)
+	}
+
 	private resetLaneGeneration(meetingId: string): void {
 		this.clearMeetingRetryTimers(meetingId)
+		this.abortActiveControllers(meetingId)
 		const cur = this.getOrCreateLane(meetingId)
 		const { state } = stepTranslationLaneState(cur, { type: 'reset_generation' })
 		this.lanes.set(meetingId, state)
@@ -655,6 +681,13 @@ export class TranslationWorkerController {
 		const t0 = this.opts.clock.perfNow()
 		const translationLlm = this.opts.getTranslationLlm()
 		let llmUsage: LlmTokenUsage | undefined
+		const ac = new AbortController()
+		let acSet = this.activeControllers.get(meetingId)
+		if (!acSet) {
+			acSet = new Set()
+			this.activeControllers.set(meetingId, acSet)
+		}
+		acSet.add(ac)
 
 		try {
 			const langLabel =
@@ -669,14 +702,31 @@ export class TranslationWorkerController {
 					? ` Keep these domain terms accurate: ${glossary.slice(0, 40).join(', ')}.`
 					: ''
 			const systemPrompt = `Translate the user's meeting utterance accurately into ${langLabel}.${glossaryHint} Output ONLY the translated text without quotes or commentary.`
-			const translated = await translationLlm.generateText({
-				systemPrompt,
-				userPrompt: job.sourceText,
-				reasoningEffort: this.opts.getTranslationEffort(),
-				onUsage: (u) => {
-					llmUsage = u
-				},
-			})
+			const invokeGenerate = () =>
+				translationLlm.generateText({
+					systemPrompt,
+					userPrompt: job.sourceText,
+					reasoningEffort: this.opts.getTranslationEffort(),
+					signal: ac.signal,
+					onUsage: (u) => {
+						llmUsage = u
+					},
+				})
+			const translated = this.opts.runWithApiCallLifecycle
+				? await this.opts.runWithApiCallLifecycle(
+						{
+							meetingId,
+							sessionEpoch: job.sessionEpoch,
+							lane: 'translation',
+							model: translationLlm.modelName ?? translationLlm.id,
+							label: `翻译 → ${job.settings.targetLang}`,
+						},
+						invokeGenerate,
+					)
+				: await invokeGenerate()
+			if (ac.signal.aborted) {
+				return
+			}
 			const clean = translated.trim()
 			const latencyMs = Math.round(this.opts.clock.perfNow() - t0)
 			this.opts.onEmitTelemetry({
@@ -762,14 +812,7 @@ export class TranslationWorkerController {
 				this.lanes.set(meetingId, state)
 			}
 
-			if (updated) {
-				const recordingNow = this.opts.isRecordingActive(meetingId)
-				this.opts.onEmitWs({
-					type: 'transcript_committed',
-					meetingId,
-					turn: recordingNow ? { ...updated, calibrationStatus: 'calibrated' } : updated,
-				})
-			} else {
+			if (!updated) {
 				// Source text changed mid-flight (e.g. user edit or annotation): re-check latest turn snapshot
 				const refreshed = this.opts.timelineStore
 					.getMeeting(meetingId)
@@ -785,6 +828,10 @@ export class TranslationWorkerController {
 			}
 			this.pumpLane(meetingId)
 		} catch (err) {
+			const curLane = this.lanes.get(meetingId)
+			if (ac.signal.aborted || !curLane || curLane.generation !== job.generation) {
+				return
+			}
 			const latencyMs = Math.round(this.opts.clock.perfNow() - t0)
 			const msg = err instanceof Error ? err.message : String(err)
 			this.opts.onEmitTelemetry({
@@ -808,6 +855,8 @@ export class TranslationWorkerController {
 				latencyMs,
 			})
 			this.scheduleRetry(meetingId, job, msg)
+		} finally {
+			this.activeControllers.get(meetingId)?.delete(ac)
 		}
 	}
 
@@ -820,7 +869,11 @@ export class TranslationWorkerController {
 		for (const meetingId of [...this.retryTimers.keys()]) {
 			this.clearMeetingRetryTimers(meetingId)
 		}
+		for (const meetingId of [...this.activeControllers.keys()]) {
+			this.abortActiveControllers(meetingId)
+		}
 		this.retryTimers.clear()
+		this.activeControllers.clear()
 		this.lanes.clear()
 	}
 }

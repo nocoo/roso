@@ -19,6 +19,7 @@ import type { LiveTranslateStreamCallbacks, LiveTranslateStreamSession } from '.
 import { MeetingAuxServices } from '../meetingAuxServices.ts'
 import {
 	isLoopbackLocalBatchProvider,
+	isLoopbackUrl,
 	type LiveBatchProvider,
 	type LlmProvider,
 	type SttProvider,
@@ -183,7 +184,8 @@ export function createLiveOrchestratorGraph(
 
 	const getTranslationLlm = options.getTranslationLlmProvider ?? options.getLlmProvider
 	const getTranslationEffort = options.getTranslationReasoningEffort ?? (() => 'low')
-	const translationConcurrency = Math.max(1, options.translationConcurrency ?? 3)
+	// Enforce architecture max concurrency <= 2 (docs/07 §6.3 #11).
+	const translationConcurrency = Math.max(1, Math.min(2, options.translationConcurrency ?? 2))
 	const periodicIntervalMs = Math.max(50, options.periodicIntervalMs ?? DEFAULT_ROSO_PERIODIC_MS)
 	const firstTickDelayMs = Math.max(25, options.firstTickDelayMs ?? DEFAULT_ROSO_FIRST_DELAY_MS)
 	const idleWarningMs = Math.max(0, options.idleWarningMs ?? DEFAULT_IDLE_WARNING_MS)
@@ -285,8 +287,20 @@ export function createLiveOrchestratorGraph(
 		pipelineBus,
 		vault,
 		isDiscarded: (mId) => late.sessionController?.discarded.has(mId) ?? false,
+		isRecordingActive: (mId) => late.sessionController?.isRecordingActive(mId) ?? false,
 		onEmitWs: options.onEvent,
 	})
+	const runWithApiCallLifecycle = <T>(
+		meta: {
+			meetingId: string
+			sessionEpoch: number
+			lane: 'llm' | 'decision' | 'batch' | 'translation'
+			model: string
+			label: string
+			detail?: string
+		},
+		fn: () => Promise<T>,
+	): Promise<T> => telemetryGateway.runWithApiCallLifecycle(meta, fn)
 
 	const emitTaxonomyChanges = (signal: TaxonomyChangeSignal): void => {
 		if (signal.tagsChanged) {
@@ -414,6 +428,14 @@ export function createLiveOrchestratorGraph(
 	const diarizer = new DiarizerController({
 		realtimeBus,
 		getDiarizationClient: options.getDiarizationClient,
+		isEndpointAllowed: (mId, endpointUrl, phase) => {
+			const policy = resolveEffectiveDestinationPolicy(mId)
+			if (policy === 'cloud_allowed') return true
+			// In local_only mode, allow pre_connect factory check (which verifies kiwyBaseUrl),
+			// then fail-closed on connected/PCM send unless client.endpointUrl is strictly loopback.
+			if (phase === 'pre_connect') return true
+			return isLoopbackUrl(endpointUrl)
+		},
 		onDiarEnabledChanged: (mId, track, enabled) => {
 			trackAdmission.setDiarizationEnabled(mId, track, enabled)
 		},
@@ -534,16 +556,8 @@ export function createLiveOrchestratorGraph(
 			const raw = speakerOverride?.trim() || voice?.trim() || (track === 'mic' ? '我' : '远端')
 			return late.sessionController.resolveEffectiveSpeaker(undefined, track, raw, entities)
 		},
-		onCalibrationStateChanged: ({ meetingId: mId, turnIds, status }) => {
-			if (late.sessionController.discarded.has(mId) || turnIds.length === 0) return
-			telemetryGateway.emitWs({
-				type: 'transcript_calibration_state',
-				meetingId: mId,
-				turnIds: [...turnIds],
-				status,
-			})
-		},
 		onCalibrated: (info) => late.sessionController.handleCalibratedBatchTurns(info),
+		runWithApiCallLifecycle,
 		onEmitTelemetry: (entry) => telemetryGateway.emitTelemetry(entry),
 		onRecordUsage: (u) => telemetryGateway.recordUsage(u),
 	})
@@ -566,6 +580,7 @@ export function createLiveOrchestratorGraph(
 				entities,
 			),
 		awaitLiveCalibrationCancelled: (mId) => calibrationWorker.cancelAndAwaitMeeting(mId),
+		runWithApiCallLifecycle,
 		onEmitWs: (ev) => telemetryGateway.emitWs(ev),
 		onEmitTelemetry: (entry) => telemetryGateway.emitTelemetry(entry),
 		onRecordUsage: (u) => telemetryGateway.recordUsage(u),
@@ -583,6 +598,7 @@ export function createLiveOrchestratorGraph(
 		getTranslationEffort,
 		getHotwords: (mId) => buildHotwords(vault.getMeetingSummary(mId)),
 		isRecordingActive: (mId) => late.sessionController.isRecordingActive(mId),
+		runWithApiCallLifecycle,
 		onEmitWs: (ev) => telemetryGateway.emitWs(ev),
 		onEmitTelemetry: (entry) => telemetryGateway.emitTelemetry(entry),
 		onRecordUsage: (u) => telemetryGateway.recordUsage(u),
@@ -599,6 +615,7 @@ export function createLiveOrchestratorGraph(
 		hasJournalGateForMeeting: (mId) =>
 			late.sessionController.sessions.has(mId) || vault.getCaptureJournalState(mId).hasAnyRecord,
 		isRecordingActive: (mId) => late.sessionController.isRecordingActive(mId),
+		runWithApiCallLifecycle,
 		onEmitWs: (ev) => telemetryGateway.emitWs(ev),
 		onEmitTelemetry: (entry) => telemetryGateway.emitTelemetry(entry),
 		onRecordUsage: (u) => telemetryGateway.recordUsage(u),
@@ -649,6 +666,7 @@ export function createLiveOrchestratorGraph(
 				late.sessionController.finalizeFailed.add(mId)
 			}
 		},
+		runWithApiCallLifecycle,
 		onEmitWs: (ev) => telemetryGateway.emitWs(ev),
 		onEmitTelemetry: (entry) => telemetryGateway.emitTelemetry(entry),
 		onRecordUsage: (u) => telemetryGateway.recordUsage(u),
@@ -666,6 +684,7 @@ export function createLiveOrchestratorGraph(
 			sessionLifecycle.getState(mId)?.sessionEpoch ??
 			0,
 		isLiveRecordingOrPaused: (mId) => late.sessionController.sessions.has(mId),
+		resolveEffectiveDestinationPolicy,
 	})
 	const sessionController = new LiveSessionController({
 		vault,

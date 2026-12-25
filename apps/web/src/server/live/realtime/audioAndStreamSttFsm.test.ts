@@ -58,10 +58,18 @@ describe('AudioIngestFSM, StreamSttFSM & LiveStageProjection (T1)', () => {
 		}).state
 		assert.equal(st.connPhase, 'connecting')
 
+		st = stepAudioIngestFsm(st, {
+			type: 'helper_open',
+			playbackSupported: true,
+		}).state
+		assert.equal(st.connPhase, 'streaming')
+		assert.equal(st.hasConnectedOnce, true)
+
+		// Even when subsequent reconnect attempts fail before open (wasOpened=false), retries continue up to 8
 		for (let i = 1; i <= 8; i++) {
 			const closed = stepAudioIngestFsm(st, {
 				type: 'helper_closed',
-				wasOpened: true,
+				wasOpened: i === 1,
 				reconnectBaseMs: 200,
 			})
 			assert.equal(closed.state.connPhase, 'reconnecting')
@@ -70,10 +78,11 @@ describe('AudioIngestFSM, StreamSttFSM & LiveStageProjection (T1)', () => {
 		}
 		const exhausted = stepAudioIngestFsm(st, {
 			type: 'helper_closed',
-			wasOpened: true,
+			wasOpened: false,
 			reconnectBaseMs: 200,
 		})
-		assert.equal(exhausted.state.connPhase, 'disconnected')
+		assert.equal(exhausted.state.connPhase, 'faulted')
+		assert.ok(exhausted.effects.some((e) => e.type === 'emit_helper_fault'))
 
 		// AudioIngestController mute zeroing + writer fault protection
 		const tmp = mkdtempSync(join(tmpdir(), 'roso-ingest-t1-'))

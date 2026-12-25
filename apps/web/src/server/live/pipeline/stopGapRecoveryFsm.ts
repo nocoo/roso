@@ -30,7 +30,7 @@ import {
 	isLoopbackLocalBatchProvider,
 	type LiveBatchProvider,
 } from '../../providers.ts'
-import { TIMELINE_SAMPLE_RATE, type TimelineClip } from '../../timeline.ts'
+import { type SampleSpan, TIMELINE_SAMPLE_RATE, type TimelineClip } from '../../timeline.ts'
 import type { IncrementalWavWriter } from '../../wavWriter.ts'
 import type { ClockPort, ClockTimerHandle } from '../bus/clock.ts'
 import type { LiveSessionPhase } from '../bus/events.ts'
@@ -360,6 +360,17 @@ export interface StopGapRecoveryControllerOptions {
 		entities: readonly WorkspaceEntity[],
 	) => string
 	readonly awaitLiveCalibrationCancelled?: (meetingId: string) => Promise<void>
+	readonly runWithApiCallLifecycle?: <T>(
+		meta: {
+			meetingId: string
+			sessionEpoch: number
+			lane: 'llm' | 'decision' | 'batch' | 'translation'
+			model: string
+			label: string
+			detail?: string
+		},
+		fn: () => Promise<T>,
+	) => Promise<T>
 	readonly onEmitWs?: (event: LiveWsEvent) => void
 	readonly onEmitTelemetry?: (
 		entry: Omit<AiTelemetryEntry, 'id' | 'at'> & { id?: string },
@@ -405,9 +416,6 @@ export class StopGapRecoveryController {
 			kind: 'persistent' as const,
 			capacity: 64,
 			rehydrateLowWatermark: 32,
-			onOverflowRehydrate: (meetingId: string, sessionEpoch: number) => {
-				this.rehydrateFromStore(meetingId, sessionEpoch, 'mailbox_overflow')
-			},
 		}
 
 		this.unsubscribers.push(
@@ -453,6 +461,13 @@ export class StopGapRecoveryController {
 
 	awaitActiveRun(meetingId: string): Promise<void> {
 		return this.activePromises.get(meetingId) ?? Promise.resolve()
+	}
+
+	enforceLocalOnlyPolicy(meetingId: string): void {
+		const ac = this.activeAborts.get(meetingId)
+		if (ac) {
+			ac.abort()
+		}
 	}
 
 	runStopRecoveryAndWait(
@@ -854,15 +869,54 @@ export class StopGapRecoveryController {
 
 						for (let attempt = 0; attempt < maxAttempts; attempt++) {
 							if (isAborted()) break
+							if (
+								!isLocalProvider &&
+								(this.opts.resolveEffectiveDestinationPolicy(meetingId) === 'local_only' ||
+									!store.isCloudAudioAllowed(meetingId, {
+										track: gap.track,
+										loSample: sendLo,
+										hiSample: clampedHi,
+										requirePositiveJournal: true,
+										allowUnresolvedRecovery: true,
+									}))
+							) {
+								lastGapErr = new BatchSttError('aborted', 'CLOUD_AUDIO_DENIED')
+								break
+							}
+							const attemptAbort = new AbortController()
+							const onOuterAbort = () => attemptAbort.abort()
+							controller.signal.addEventListener('abort', onOuterAbort, { once: true })
+							let attemptTimedOut = false
+							const timer = this.opts.clock.setTimeout(() => {
+								attemptTimedOut = true
+								attemptAbort.abort()
+							}, this.batchDeadlineMs)
 							try {
-								res = await provider.transcribeBuffer({
-									audioBuffer: slice.wavBuffer,
-									mimeType: 'audio/wav',
-									hotwords,
-									enableDiarization: gap.track === 'remote' || detail.mode === 'mic',
-									timeoutMs: this.batchDeadlineMs,
-									signal: controller.signal,
-								})
+								const invokeGapBatch = () =>
+									provider.transcribeBuffer({
+										audioBuffer: slice.wavBuffer,
+										mimeType: 'audio/wav',
+										hotwords,
+										enableDiarization: gap.track === 'remote' || detail.mode === 'mic',
+										timeoutMs: this.batchDeadlineMs,
+										signal: attemptAbort.signal,
+									})
+								const rawRes = this.opts.runWithApiCallLifecycle
+									? await this.opts.runWithApiCallLifecycle(
+											{
+												meetingId,
+												sessionEpoch,
+												lane: 'batch',
+												model: provider.modelName ?? provider.id,
+												label: `缺口补录 (${gap.track === 'mic' ? '我' : '远端'})`,
+											},
+											invokeGapBatch,
+										)
+									: await invokeGapBatch()
+								if (attemptTimedOut || attemptAbort.signal.aborted || isAborted()) {
+									throw new BatchSttError('aborted', 'Gap recovery request aborted or timed out')
+								}
+								res = rawRes
 								break
 							} catch (err) {
 								lastGapErr = err
@@ -870,9 +924,13 @@ export class StopGapRecoveryController {
 									err instanceof BatchSttError &&
 									(err.kind === 'auth' ||
 										err.kind === 'invalid_input' ||
-										err.kind === 'rate_limited')
+										err.kind === 'rate_limited' ||
+										err.kind === 'aborted')
 								if (nonRetryable || attempt + 1 >= maxAttempts || isAborted()) break
 								await this.waitClockDelay(this.retryDelayMs, controller.signal)
+							} finally {
+								this.opts.clock.clearTimeout(timer)
+								controller.signal.removeEventListener('abort', onOuterAbort)
 							}
 						}
 
@@ -1125,15 +1183,61 @@ export class StopGapRecoveryController {
 					let prevTurnState: PreviousAuthoritativeTurnState | null = null
 
 					while (idx < pendingForTrack.length && !isAborted()) {
-						const group: typeof pendingForTrack = [pendingForTrack[idx]!]
+						// Split around user-fenced windows BEFORE packing so audio from a fenced window
+						// is never included in the ASR span of an adjacent unfenced draft!
+						const firstWin = pendingForTrack[idx]!
+						const firstTargets = resolveWindowTargets(firstWin)
+						if (firstTargets.length > 0) {
+							const firstFencedIds = vault.getCalibrationFencedTurnIds(meetingId, firstTargets)
+							if (firstTargets.every((t) => firstFencedIds.has(t.turnId))) {
+								const wk = {
+									track: firstWin.track,
+									region: firstWin.region,
+									loSample: firstWin.loSample,
+									hiSample: firstWin.hiSample,
+								}
+								if (store.tryClaimJournalWindow(meetingId, wk, 'stop_gap_recovery')) {
+									try {
+										store.updateCalibrationJournalStatus({
+											meetingId,
+											sessionEpoch,
+											track,
+											windowKeys: [wk],
+											status: 'skipped_fenced',
+											skippedTurnIds: firstTargets.map((t) => t.turnId),
+											skipReason: 'fenced',
+										})
+									} finally {
+										store.releaseJournalWindow(meetingId, wk, 'stop_gap_recovery')
+									}
+								}
+								prevTurnState = null
+								heldHead = []
+								authWatermark = Math.max(authWatermark ?? 0, firstWin.hiSample)
+								idx += 1
+								continue
+							}
+						}
+
+						const group: typeof pendingForTrack = [firstWin]
 						const groupLo = group[0]!.loSample
 						let groupHi = group[0]!.hiSample
 						idx += 1
-						while (idx < pendingForTrack.length) {
+						const firstWindowHasAnyFence =
+							firstTargets.length > 0 &&
+							vault.getCalibrationFencedTurnIds(meetingId, firstTargets).size > 0
+						while (idx < pendingForTrack.length && !firstWindowHasAnyFence) {
 							const next = pendingForTrack[idx]!
 							if (next.region !== group[0]!.region) break
 							if (next.loSample > groupHi) break
 							if (next.hiSample - groupLo > maxCalWindowSamples) break
+							const nextTargets = resolveWindowTargets(next)
+							if (
+								nextTargets.length > 0 &&
+								vault.getCalibrationFencedTurnIds(meetingId, nextTargets).size > 0
+							) {
+								break
+							}
 							const prevLastTurn = group[group.length - 1]!.turnIds.at(-1)
 							const nextFirstTurn = next.turnIds[0]
 							if (
@@ -1189,7 +1293,13 @@ export class StopGapRecoveryController {
 							}
 
 							const fencedIds = vault.getCalibrationFencedTurnIds(meetingId, rawTargets)
-							const targets = rawTargets.filter((t) => !fencedIds.has(t.turnId))
+							// Keep only leading unfenced prefix so fenced tail audio is excluded via commitHi truncation.
+							const targets: typeof rawTargets = []
+							for (const t of rawTargets) {
+								if (fencedIds.has(t.turnId)) break
+								targets.push(t)
+							}
+							const preFencedTail = rawTargets.slice(targets.length)
 							if (targets.length === 0) {
 								store.updateCalibrationJournalStatus({
 									meetingId,
@@ -1203,6 +1313,13 @@ export class StopGapRecoveryController {
 								prevTurnState = null
 								heldHead = []
 								continue
+							}
+							const targetHiCap =
+								preFencedTail.length > 0
+									? Math.min(groupHi, targets[targets.length - 1]!.pcm[1])
+									: groupHi
+							if (targetHiCap < groupHi) {
+								groupHi = targetHiCap
 							}
 
 							const groupRegion = group[0]!.region
@@ -1352,15 +1469,56 @@ export class StopGapRecoveryController {
 
 								for (let attempt = 0; attempt < remainingAttempts; attempt++) {
 									if (isAborted()) break
+									if (
+										!isLocalProvider &&
+										(this.opts.resolveEffectiveDestinationPolicy(meetingId) === 'local_only' ||
+											!store.isCloudAudioAllowed(meetingId, {
+												track,
+												loSample: sendLo,
+												hiSample: clampedHi,
+												requirePositiveJournal: true,
+											}))
+									) {
+										lastCalErr = new BatchSttError('aborted', 'CLOUD_AUDIO_DENIED')
+										break
+									}
+									const attemptAbort = new AbortController()
+									const onOuterAbort = () => attemptAbort.abort()
+									controller.signal.addEventListener('abort', onOuterAbort, { once: true })
+									let attemptTimedOut = false
+									const timer = this.opts.clock.setTimeout(() => {
+										attemptTimedOut = true
+										attemptAbort.abort()
+									}, this.batchDeadlineMs)
 									try {
-										res = await provider.transcribeBuffer({
-											audioBuffer: slice.wavBuffer,
-											mimeType: 'audio/wav',
-											hotwords,
-											enableDiarization: track === 'remote' || refreshedDetail.mode === 'mic',
-											timeoutMs: this.batchDeadlineMs,
-											signal: controller.signal,
-										})
+										const invokeCalBatch = () =>
+											provider.transcribeBuffer({
+												audioBuffer: slice.wavBuffer,
+												mimeType: 'audio/wav',
+												hotwords,
+												enableDiarization: track === 'remote' || refreshedDetail.mode === 'mic',
+												timeoutMs: this.batchDeadlineMs,
+												signal: attemptAbort.signal,
+											})
+										const rawRes = this.opts.runWithApiCallLifecycle
+											? await this.opts.runWithApiCallLifecycle(
+													{
+														meetingId,
+														sessionEpoch,
+														lane: 'batch',
+														model: provider.modelName ?? provider.id,
+														label: `停录精校 (${track === 'mic' ? '我' : '远端'})`,
+													},
+													invokeCalBatch,
+												)
+											: await invokeCalBatch()
+										if (attemptTimedOut || attemptAbort.signal.aborted || isAborted()) {
+											throw new BatchSttError(
+												'aborted',
+												'Stop calibration request aborted or timed out',
+											)
+										}
+										res = rawRes
 										break
 									} catch (err) {
 										lastCalErr = err
@@ -1368,7 +1526,8 @@ export class StopGapRecoveryController {
 											err instanceof BatchSttError &&
 											(err.kind === 'auth' ||
 												err.kind === 'invalid_input' ||
-												err.kind === 'rate_limited')
+												err.kind === 'rate_limited' ||
+												err.kind === 'aborted')
 										const curTries = maxGroupRetries + attempt + 1
 										const exhaustedNow = nonRetryable || curTries >= 3
 										store.updateCalibrationJournalStatus({
@@ -1387,6 +1546,9 @@ export class StopGapRecoveryController {
 										})
 										if (exhaustedNow || attempt + 1 >= remainingAttempts || isAborted()) break
 										await this.waitClockDelay(this.retryDelayMs, controller.signal)
+									} finally {
+										this.opts.clock.clearTimeout(timer)
+										controller.signal.removeEventListener('abort', onOuterAbort)
 									}
 								}
 
@@ -1498,19 +1660,32 @@ export class StopGapRecoveryController {
 												prevTailWav = pSlice?.wavBuffer ?? null
 											}
 										}
-										verdict = await d2Client.evaluateWindow({
-											track,
-											currentAudioWav: curAudioSlice.wavBuffer,
-											prevTailAudioWav: prevTailWav,
-											prevTailText: prevTurnState?.text,
-											prevTurnChars: prevTurnState?.chars,
-											prevTurnDurationSec: prevTurnState?.durationSec,
-											prevTurnOpen: prevTurnState?.isOpen,
-											prevSpeakerLabel: prevTurnState?.speaker,
-											sentences: extracted.d2Candidates,
-											glossary: hotwords,
-											signal: controller.signal,
-										})
+										const invokeStopD2 = () =>
+											d2Client.evaluateWindow({
+												track,
+												currentAudioWav: curAudioSlice.wavBuffer,
+												prevTailAudioWav: prevTailWav,
+												prevTailText: prevTurnState?.text,
+												prevTurnChars: prevTurnState?.chars,
+												prevTurnDurationSec: prevTurnState?.durationSec,
+												prevTurnOpen: prevTurnState?.isOpen,
+												prevSpeakerLabel: prevTurnState?.speaker,
+												sentences: extracted.d2Candidates,
+												glossary: hotwords,
+												signal: controller.signal,
+											})
+										verdict = this.opts.runWithApiCallLifecycle
+											? await this.opts.runWithApiCallLifecycle(
+													{
+														meetingId,
+														sessionEpoch,
+														lane: 'decision',
+														model: d2Client.model,
+														label: `停录 Decision 2 (${track === 'mic' ? '我' : '远端'})`,
+													},
+													invokeStopD2,
+												)
+											: await invokeStopD2()
 										this.opts.onRecordUsage?.({
 											meetingId,
 											category: 'turn_detection',
@@ -1593,41 +1768,146 @@ export class StopGapRecoveryController {
 									}
 								}
 
-								const commitNewSegments = plan.droppedAsNoise
+								// Re-verify fences right before atomic TimelineStore commit; if any target became
+								// fenced while ASR was in-flight, truncate & re-plan strictly < commitHi!
+								const postFencedIds = vault.getCalibrationFencedTurnIds(meetingId, targets)
+								const commitTargets: typeof targets = []
+								for (const t of targets) {
+									if (postFencedIds.has(t.turnId)) break
+									commitTargets.push(t)
+								}
+								const fencedDuringFlight = targets.slice(commitTargets.length)
+								if (commitTargets.length === 0) {
+									store.updateCalibrationJournalStatus({
+										meetingId,
+										sessionEpoch,
+										track,
+										windowKeys,
+										status: 'skipped_fenced',
+										skippedTurnIds: rawTargets.map((t) => t.turnId),
+										skipReason: 'fenced',
+									})
+									prevTurnState = null
+									heldHead = []
+									closeTel('ok', `停录精校跳过 (${track === 'mic' ? '我' : '远端'})`, '受围栏保护')
+									continue
+								}
+
+								let effectivePlan = plan
+								let effectiveCleanupMap = cleanupMap
+								const commitHi = Math.min(
+									clampedHi,
+									commitTargets[commitTargets.length - 1]!.pcm[1],
+								)
+								const truncatedByFence =
+									commitTargets.length < targets.length ||
+									preFencedTail.length > 0 ||
+									extracted.sentences.some((s) => s.loSample >= commitHi || s.hiSample > commitHi)
+								if (truncatedByFence) {
+									const clippedSentences = extracted.sentences
+										.map((s, sIdx) => {
+											const keptPieces: string[] = []
+											const keptTimes: SampleSpan[] = []
+											for (let i = 0; i < s.pieces.length; i++) {
+												const t = s.times[i] ?? [s.loSample, s.hiSample]
+												if (t[0] >= commitHi) continue
+												keptPieces.push(s.pieces[i]!)
+												keptTimes.push([t[0], Math.min(commitHi, Math.max(t[0] + 1, t[1]))])
+											}
+											const text = keptPieces.join('').trim()
+											if (!text || keptPieces.length === 0) return null
+											return {
+												...s,
+												index: sIdx,
+												text,
+												pieces: keptPieces,
+												times: keptTimes,
+												loSample: keptTimes[0]![0],
+												hiSample: keptTimes[keptTimes.length - 1]![1],
+												endsSentence: /[.。?？!！…]["”’」』》】）)\]]*\s*$/.test(text.slice(-2)),
+											}
+										})
+										.filter((v): v is NonNullable<typeof v> => v !== null)
+										.map((s, sIdx) => ({ ...s, index: sIdx }))
+									if (
+										clippedSentences.length === 0 &&
+										effectiveAuthW < commitHi &&
+										!silenceChecker(effectiveAuthW, commitHi)
+									) {
+										store.updateCalibrationJournalStatus({
+											meetingId,
+											sessionEpoch,
+											track,
+											windowKeys,
+											status: 'failed',
+											incrementRetry: true,
+											skippedTurnIds: commitTargets.map((t) => t.turnId),
+											skipReason: 'exhausted',
+										})
+										closeTel('error', `停录精校前缀覆盖不足 (${track === 'mic' ? '我' : '远端'})`)
+										continue
+									}
+									effectivePlan = planAuthoritativeWindow({
+										track,
+										mode: refreshedDetail.mode,
+										sentences: clippedSentences,
+										prevTurn: prevTurnState,
+										verdict: null,
+										diarSnapshot: mergedDiarSnapshot,
+										diarEnabledForTrack: mergedDiarSnapshot !== null,
+										isEndFlush: true,
+									})
+									effectiveCleanupMap = new Map()
+								}
+
+								const commitWindowKeys = new Map<string, (typeof windowKeys)[number]>()
+								for (const t of commitTargets) {
+									const k = `${t.windowKey.track}:${t.windowKey.region}:${t.windowKey.loSample}:${t.windowKey.hiSample}`
+									commitWindowKeys.set(k, t.windowKey)
+								}
+								const fencedOnlyWindowKeys = windowKeys.filter((wk) => {
+									const k = `${wk.track}:${wk.region}:${wk.loSample}:${wk.hiSample}`
+									return !commitWindowKeys.has(k)
+								})
+
+								const commitNewSegments = effectivePlan.droppedAsNoise
 									? []
-									: plan.newSegments.map((sItem, sIdx) => ({ sItem, sIdx }))
+									: effectivePlan.newSegments.map((sItem, sIdx) => ({ sItem, sIdx }))
 								const committed = store.commitAuthoritativeCalibration({
 									meetingId,
 									sessionEpoch,
 									track,
 									destinationPolicy,
-									draftRows: targets.map((t) => ({
+									draftRows: commitTargets.map((t) => ({
 										turnId: t.turnId,
 										blockSeq: t.blockSeq,
 										base: t.base,
 									})),
-									windowPcm: [Math.min(groupLo, effectiveAuthW), clampedHi],
+									windowPcm: [
+										Math.min(groupLo, effectiveAuthW),
+										truncatedByFence ? commitHi : clampedHi,
+									],
 									appendToPrev:
-										plan.appendToPrev && prevTurnState
+										effectivePlan.appendToPrev && prevTurnState
 											? {
-													turnId: plan.appendToPrev.turnId,
-													clipKey: plan.appendToPrev.clipKey,
+													turnId: effectivePlan.appendToPrev.turnId,
+													clipKey: effectivePlan.appendToPrev.clipKey,
 													expectedText: prevTurnState.text,
-													pieces: plan.appendToPrev.pieces,
-													times: plan.appendToPrev.times,
-													...(cleanupMap.has('__prev__')
-														? { cleanedText: cleanupMap.get('__prev__') }
+													pieces: effectivePlan.appendToPrev.pieces,
+													times: effectivePlan.appendToPrev.times,
+													...(effectiveCleanupMap.has('__prev__')
+														? { cleanedText: effectiveCleanupMap.get('__prev__') }
 														: {}),
-													hiSample: plan.appendToPrev.hiSample,
-													endMs: plan.appendToPrev.endMs,
+													hiSample: effectivePlan.appendToPrev.hiSample,
+													endMs: effectivePlan.appendToPrev.endMs,
 													voice: prevTurnState.voice,
 												}
 											: null,
 									newSegments: commitNewSegments.map(({ sItem, sIdx }) => ({
 										pieces: sItem.pieces,
 										times: sItem.times,
-										...(cleanupMap.has(`seg-${sIdx}`)
-											? { cleanedText: cleanupMap.get(`seg-${sIdx}`) }
+										...(effectiveCleanupMap.has(`seg-${sIdx}`)
+											? { cleanedText: effectiveCleanupMap.get(`seg-${sIdx}`) }
 											: {}),
 										loSample: sItem.loSample,
 										hiSample: sItem.hiSample,
@@ -1635,15 +1915,41 @@ export class StopGapRecoveryController {
 										...(sItem.speakerOverride ? { speakerOverride: sItem.speakerOverride } : {}),
 										...(sItem.overlap ? { overlap: true } : {}),
 									})),
-									journalUpdates: windowKeys.map((wk) => ({ ...wk, status: 'done' as const })),
+									journalUpdates: [...commitWindowKeys.values()].map((wk) => ({
+										...wk,
+										status: 'done' as const,
+									})),
 									resolveSpeaker: resolveRecoverySpeaker,
 									deferDerived: true,
 								})
 
+								if (
+									fencedOnlyWindowKeys.length > 0 ||
+									fencedDuringFlight.length > 0 ||
+									preFencedTail.length > 0
+								) {
+									const skippedIds = [...fencedDuringFlight, ...preFencedTail].map((t) => t.turnId)
+									if (fencedOnlyWindowKeys.length > 0) {
+										store.updateCalibrationJournalStatus({
+											meetingId,
+											sessionEpoch,
+											track,
+											windowKeys: fencedOnlyWindowKeys,
+											status: 'skipped_fenced',
+											skippedTurnIds: skippedIds,
+											skipReason: 'fenced',
+										})
+									}
+									prevTurnState = null
+									heldHead = []
+									authWatermark = Math.max(authWatermark ?? 0, clampedHi)
+								} else {
+									authWatermark = extracted.nextAuthWatermark
+									committedSuffix = extracted.committedSuffix
+									heldHead = extracted.heldHead
+								}
+
 								updatedTurnsForRefresh.push(...committed.updatedTurns)
-								authWatermark = extracted.nextAuthWatermark
-								committedSuffix = extracted.committedSuffix
-								heldHead = extracted.heldHead
 								if (committed.lastTurnInfo) {
 									const lastSegOpen =
 										plan.newSegments.length > 0

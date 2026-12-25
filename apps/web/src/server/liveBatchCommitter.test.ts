@@ -727,6 +727,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 		const localKiwyBatch: LiveBatchProvider = {
 			id: 'kiwy-batch-stt',
 			modelName: 'stt/default',
+			endpointUrl: 'http://127.0.0.1:37070/v1',
 			async transcribeBuffer() {
 				localBatchCalls += 1
 				if (failLocalBatch) {
@@ -3006,6 +3007,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				getBatchProvider: () => ({
 					id: 'kiwy-batch-stt',
 					modelName: 'stt/default',
+					endpointUrl: 'http://127.0.0.1:37070/v1',
 					async transcribeBuffer() {
 						kiwyCallsLocalMeeting += 1
 						return {
@@ -3071,6 +3073,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				getBatchProvider: () => ({
 					id: 'kiwy-batch-stt',
 					modelName: 'stt/default',
+					endpointUrl: 'http://127.0.0.1:37070/v1',
 					async transcribeBuffer({ audioBuffer }) {
 						const totalMs = Math.max(
 							1000,

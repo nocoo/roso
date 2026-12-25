@@ -283,21 +283,34 @@ export interface LiveBatchProvider {
 const LOCAL_BATCH_PROVIDER_ID_SET = new Set(['kiwy-batch-stt', 'kiwy', 'kiwy-batch'])
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 
+export function isLoopbackUrl(rawUrl: string | null | undefined): boolean {
+	if (!rawUrl || !rawUrl.trim()) return false
+	try {
+		const parsed = new URL(rawUrl.trim())
+		if (
+			parsed.protocol !== 'http:' &&
+			parsed.protocol !== 'https:' &&
+			parsed.protocol !== 'ws:' &&
+			parsed.protocol !== 'wss:'
+		) {
+			return false
+		}
+		if (parsed.username || parsed.password) return false
+		return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())
+	} catch {
+		return false
+	}
+}
+
 export function isLocalBatchProviderId(providerId: string): boolean {
 	return LOCAL_BATCH_PROVIDER_ID_SET.has(providerId)
 }
 
 export function isLoopbackLocalBatchProvider(
-	provider: LiveBatchProvider | null | undefined,
+	provider: Pick<LiveBatchProvider, 'id' | 'endpointUrl'> | null | undefined,
 ): boolean {
 	if (!provider || !LOCAL_BATCH_PROVIDER_ID_SET.has(provider.id)) return false
-	if (!provider.endpointUrl) return true
-	try {
-		const parsed = new URL(provider.endpointUrl)
-		return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())
-	} catch {
-		return false
-	}
+	return isLoopbackUrl(provider.endpointUrl)
 }
 
 export function parseRetryAfterMs(header: string | null): number | undefined {
@@ -458,6 +471,7 @@ export interface SttCloseInfo {
 export interface SttProvider {
 	readonly id: string
 	readonly modelName?: string
+	readonly endpointUrl?: string
 	readonly capabilities: SttCapabilities
 	createStreamSession(options: {
 		track: AudioTrack

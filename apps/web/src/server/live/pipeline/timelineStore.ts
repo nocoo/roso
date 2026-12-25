@@ -99,6 +99,7 @@ export interface SettledRealtimeProposalResult {
 interface PendingBarrierItem {
 	readonly proposal: RealtimeWindowProposal
 	readonly enqueuedAtMs: number
+	attempts: number
 }
 
 interface MeetingBarrierState {
@@ -107,6 +108,7 @@ interface MeetingBarrierState {
 	settledWatermarkByTrack: Record<AudioTrack, { region: number; watermark: number }>
 	timer: ClockTimerHandle | null
 	draining: boolean
+	scheduledDrain: boolean
 }
 
 export interface MeetingProposalCommitHooks {
@@ -210,6 +212,7 @@ export class TimelineStore {
 						},
 				timer: null,
 				draining: false,
+				scheduledDrain: false,
 			}
 			this.barriers.set(meetingId, b)
 		} else if (initialWatermarks) {
@@ -353,9 +356,9 @@ export class TimelineStore {
 	}
 
 	/**
-	 * Non-blocking realtime proposal registration (< 0.2ms, zero network await).
-	 * Holds up to 2.5s asynchronously via ClockPort only when dual-track ordering requires waiting
-	 * for an earlier in-progress opposite-track utterance; flushes immediately on single-track or drain.
+	 * Non-blocking realtime proposal registration (< 0.2ms, zero synchronous SQLite on RealtimeBus stack).
+	 * Schedules background microtask drain for persistence & fault isolation, holding up to 2.5s only
+	 * when dual-track ordering requires waiting for an earlier in-progress opposite-track utterance.
 	 */
 	enqueueRealtimeProposal(proposal: RealtimeWindowProposal): void {
 		const b = this.barriers.get(proposal.meetingId)
@@ -371,16 +374,35 @@ export class TimelineStore {
 		b.pending.push({
 			proposal,
 			enqueuedAtMs: this.clock.now(),
+			attempts: 0,
 		})
-		this.flushBarrierEligible(proposal.meetingId, Boolean(proposal.isDrain))
+		this.scheduleBarrierDrain(proposal.meetingId, Boolean(proposal.isDrain))
 	}
 
-	flushRealtimeBarrier(meetingId: string): void {
+	private scheduleBarrierDrain(meetingId: string, forceAll: boolean): void {
 		const b = this.barriers.get(meetingId)
-		if (!b) return
+		if (!b || b.scheduledDrain) return
+		b.scheduledDrain = true
+		queueMicrotask(() => {
+			const latest = this.barriers.get(meetingId)
+			if (!latest) return
+			latest.scheduledDrain = false
+			this.flushBarrierEligible(meetingId, forceAll)
+		})
+	}
+
+	flushRealtimeBarrier(meetingId: string): {
+		ok: boolean
+		committedCount: number
+		remainingCount: number
+		error?: string
+	} {
+		const b = this.barriers.get(meetingId)
+		if (!b) return { ok: true, committedCount: 0, remainingCount: 0 }
 		this.clock.clearTimeout(b.timer)
 		b.timer = null
-		this.flushBarrierEligible(meetingId, true)
+		b.scheduledDrain = false
+		return this.flushBarrierEligible(meetingId, true)
 	}
 
 	private shouldHoldBarrierItem(
@@ -402,12 +424,19 @@ export class TimelineStore {
 		)
 	}
 
-	private flushBarrierEligible(meetingId: string, forceAll: boolean): void {
+	private flushBarrierEligible(
+		meetingId: string,
+		forceAll: boolean,
+	): { ok: boolean; committedCount: number; remainingCount: number; error?: string } {
 		const b = this.barriers.get(meetingId)
 		const hooks = this.commitHooks.get(meetingId)
-		if (!b || !hooks || b.draining) return
+		if (!b || !hooks || b.draining) {
+			return { ok: true, committedCount: 0, remainingCount: b?.pending.length ?? 0 }
+		}
 
 		b.draining = true
+		let committedCount = 0
+		let lastError: string | undefined
 		try {
 			while (b.pending.length > 0) {
 				b.pending.sort((x, y) => {
@@ -433,8 +462,36 @@ export class TimelineStore {
 					}, waitMs)
 					break
 				}
-				b.pending.shift()
-				this.commitRealtimeProposalNow(b, hooks, head.proposal)
+				try {
+					this.commitRealtimeProposalNow(b, hooks, head.proposal)
+					b.pending.shift()
+					committedCount += 1
+				} catch (err) {
+					head.attempts += 1
+					lastError = err instanceof Error ? err.message : String(err)
+					this.pipelineBus.publish(
+						{
+							meetingId,
+							sessionEpoch: this.getSessionEpoch(meetingId),
+							type: 'telemetry.fault',
+							payload: {
+								module: 'TimelineStore',
+								bus: 'pipeline',
+								critical: true,
+								error: `barrier commit failed (attempt ${head.attempts}): ${lastError}`,
+							},
+						},
+						'BusFaultIsolation',
+					)
+					if (!forceAll && head.attempts < 3) {
+						this.clock.clearTimeout(b.timer)
+						b.timer = this.clock.setTimeout(() => {
+							b.timer = null
+							this.flushBarrierEligible(meetingId, false)
+						}, 100 * head.attempts)
+					}
+					break
+				}
 			}
 			if (b.pending.length === 0) {
 				this.clock.clearTimeout(b.timer)
@@ -442,6 +499,12 @@ export class TimelineStore {
 			}
 		} finally {
 			b.draining = false
+		}
+		return {
+			ok: lastError === undefined && (!forceAll || b.pending.length === 0),
+			committedCount,
+			remainingCount: b.pending.length,
+			...(lastError !== undefined ? { error: lastError } : {}),
 		}
 	}
 
@@ -1505,28 +1568,32 @@ export class TimelineStore {
 				!input.notesCommit || (latest.notesRevision ?? 0) === input.notesCommit.expectedRevision
 
 			let metaCasOk = true
-			if (input.stagedMetaPatch && input.expectedMetaSnapshot) {
-				const exp = input.expectedMetaSnapshot
-				if (input.stagedMetaPatch.title !== undefined && latest.title !== exp.title) {
-					metaCasOk = false
-				}
-				if (
-					input.stagedMetaPatch.description !== undefined &&
-					(latest.description ?? '') !== exp.description
-				) {
-					metaCasOk = false
-				}
-				if (
-					input.stagedMetaPatch.seriesId !== undefined &&
-					(latest.seriesId ?? null) !== exp.seriesId
-				) {
-					metaCasOk = false
-				}
-				if (
-					input.stagedMetaPatch.tagIds !== undefined &&
-					[...latest.tagIds].sort().join(',') !== exp.tagIdsKey
-				) {
-					metaCasOk = false
+			if (input.stagedMetaPatch) {
+				if (!input.expectedMetaSnapshot) {
+					if (input.requireAllStructuralCas) metaCasOk = false
+				} else {
+					const exp = input.expectedMetaSnapshot
+					if (input.stagedMetaPatch.title !== undefined && latest.title !== exp.title) {
+						metaCasOk = false
+					}
+					if (
+						input.stagedMetaPatch.description !== undefined &&
+						(latest.description ?? '') !== exp.description
+					) {
+						metaCasOk = false
+					}
+					if (
+						input.stagedMetaPatch.seriesId !== undefined &&
+						(latest.seriesId ?? null) !== exp.seriesId
+					) {
+						metaCasOk = false
+					}
+					if (
+						input.stagedMetaPatch.tagIds !== undefined &&
+						[...latest.tagIds].sort().join(',') !== exp.tagIdsKey
+					) {
+						metaCasOk = false
+					}
 				}
 			}
 
@@ -1541,9 +1608,55 @@ export class TimelineStore {
 				}
 			}
 
+			const currentTurnsById = new Map(latest.turns.map((t) => [t.id, t] as const))
+			let speakersCasOk = true
+			const validSpeakerUpdates: Array<{ id: string; speaker: string }> = []
+			for (const upd of input.stagedSpeakerUpdates.values()) {
+				const cur = currentTurnsById.get(upd.id)
+				const orig = input.snapshotTurnsById.get(upd.id)
+				if (!cur || !orig || cur.speaker !== orig.speaker) {
+					speakersCasOk = false
+					continue
+				}
+				if (cur.speaker !== upd.speaker) {
+					validSpeakerUpdates.push(upd)
+				}
+			}
+
+			let textsCasOk = true
+			const validTextUpdates: Array<{
+				id: string
+				text: string
+				translation?: string | null
+				refined?: boolean
+			}> = []
+			for (const upd of input.stagedTextUpdates.values()) {
+				const cur = currentTurnsById.get(upd.id)
+				const orig = input.snapshotTurnsById.get(upd.id)
+				if (!cur || !orig) {
+					textsCasOk = false
+					continue
+				}
+				const textMatches = cur.text === orig.text
+				const translationMatches =
+					input.requireAllStructuralCas || upd.translation !== undefined
+						? (cur.translation ?? null) === (orig.translation ?? null)
+						: true
+				if (textMatches && translationMatches) {
+					validTextUpdates.push(upd)
+				} else {
+					textsCasOk = false
+				}
+			}
+
 			if (
 				input.requireAllStructuralCas &&
-				(!workspaceCasOk || !notesCasOk || !metaCasOk || !docsCasOk)
+				(!workspaceCasOk ||
+					!notesCasOk ||
+					!metaCasOk ||
+					!docsCasOk ||
+					!speakersCasOk ||
+					!textsCasOk)
 			) {
 				return {
 					abortedByCasConflict: true,
@@ -1559,34 +1672,6 @@ export class TimelineStore {
 					notesSaved: false,
 					notesRevision: latest.notesRevision,
 					savedAnnotation: null as UserAnnotation | null,
-				}
-			}
-
-			const currentTurnsById = new Map(latest.turns.map((t) => [t.id, t] as const))
-			const validSpeakerUpdates: Array<{ id: string; speaker: string }> = []
-			for (const upd of input.stagedSpeakerUpdates.values()) {
-				const cur = currentTurnsById.get(upd.id)
-				const orig = input.snapshotTurnsById.get(upd.id)
-				if (cur && orig && cur.speaker === orig.speaker && cur.speaker !== upd.speaker) {
-					validSpeakerUpdates.push(upd)
-				}
-			}
-
-			const validTextUpdates: Array<{
-				id: string
-				text: string
-				translation?: string | null
-				refined?: boolean
-			}> = []
-			for (const upd of input.stagedTextUpdates.values()) {
-				const cur = currentTurnsById.get(upd.id)
-				const orig = input.snapshotTurnsById.get(upd.id)
-				if (!cur || !orig) continue
-				const textMatches = cur.text === orig.text
-				const translationMatches =
-					upd.translation === undefined || (cur.translation ?? null) === (orig.translation ?? null)
-				if (textMatches && translationMatches) {
-					validTextUpdates.push(upd)
 				}
 			}
 
@@ -1771,21 +1856,35 @@ export class TimelineStore {
 		notes: PostMeetingNotes
 		notesRevision?: number
 		workspace?: WorkspaceDocument
+		notesReady: boolean
+		pendingRecovery: boolean
 	} {
 		const res = this.vault.runInTransaction(() => {
 			const latest = this.vault.getMeeting(input.meetingId)
 			if (!latest) {
-				return { applied: false, notes: input.notes }
+				return {
+					applied: false,
+					notes: input.notes,
+					notesReady: false,
+					pendingRecovery: true,
+				}
 			}
+			const journal = this.vault.getCaptureJournalState(input.meetingId)
+			const journalIncomplete = journal.hasUnresolved || journal.hasPendingCalibration
+			const effectivePendingRecovery = input.pendingRecovery || journalIncomplete
+			const authoritativeReady = input.synthesized && !effectivePendingRecovery
+
 			if ((latest.notesRevision ?? 0) !== input.expectedNotesRevision) {
 				return {
 					applied: false,
 					notes: latest.notes,
 					notesRevision: latest.notesRevision,
 					workspace: latest.workspace,
+					notesReady: authoritativeReady,
+					pendingRecovery: effectivePendingRecovery,
 				}
 			}
-			if (input.synthesized && !input.pendingRecovery) {
+			if (authoritativeReady) {
 				this.vault.saveNotes(input.meetingId, input.notes, { clearNotesStale: true })
 			} else {
 				this.vault.saveNotes(input.meetingId, input.notes, { setNotesStale: true })
@@ -1803,6 +1902,8 @@ export class TimelineStore {
 				notes: afterSave?.notes ?? input.notes,
 				notesRevision: afterSave?.notesRevision,
 				workspace: afterSave?.workspace,
+				notesReady: authoritativeReady,
+				pendingRecovery: effectivePendingRecovery,
 			}
 		})
 
@@ -1811,8 +1912,8 @@ export class TimelineStore {
 			this.publishNotesReady({
 				meetingId: input.meetingId,
 				notes: res.notes,
-				notesReady: input.synthesized && !input.pendingRecovery,
-				pendingRecovery: input.pendingRecovery,
+				notesReady: res.notesReady,
+				pendingRecovery: res.pendingRecovery,
 			})
 		}
 

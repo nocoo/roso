@@ -212,6 +212,10 @@ export class MeetingOrchestrator {
 		return this.resolvePolicyFn(meetingId)
 	}
 
+	enforceDestinationPolicyTightening(nextPolicy: AudioDestinationPolicy): void {
+		this.sessionController.enforceDestinationPolicyTightening(nextPolicy)
+	}
+
 	rehydrateOnBoot(): Promise<void> {
 		return this.pipelineSupervisor.rehydrateAllOnBoot()
 	}

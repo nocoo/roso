@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { isLoopbackLocalBatchProvider, isLoopbackUrl } from '../../providers.ts'
 import { TIMELINE_SAMPLE_RATE } from '../../timeline.ts'
-import { SimulatedCrashError } from '../bus/clock.ts'
 import { LiveSessionHarness } from './liveSessionHarness.ts'
 
 describe('T3 LiveSessionHarness — 11 mandatory scenarios & 5 global invariants', () => {
@@ -499,50 +499,81 @@ describe('T3 LiveSessionHarness — 11 mandatory scenarios & 5 global invariants
 		}
 	})
 
-	it('Scenario 8: 65+ async events overflow 64-cap PipelineBus mailbox, yield cooperatively, and auto-rehydrate via mailboxOverflowDirty without loss', async () => {
+	it('Scenario 8: 65+ real persisted domain events overflow 64-cap PipelineBus mailboxes and converge exclusively via PipelineSupervisor.rehydrate("mailbox_overflow")', async () => {
 		const h = new LiveSessionHarness({
 			mode: 'remote',
 			batchProviderKind: 'none',
 		})
 		try {
-			const mtgId = h.createMeeting({ title: 'S8 Mailbox Overflow 65+', mode: 'remote' })
+			const mtgId = h.createMeeting({
+				title: 'S8 Real Persisted Mailbox Overflow 65+',
+				mode: 'remote',
+				translation: { enabled: true, targetLang: 'en', scope: 'remote' },
+			})
 			await h.start(mtgId)
 
-			let rehydratedCount = 0
-			const origRehydrate = h.orchestrator.calibrationWorker.rehydrateFromStore.bind(
-				h.orchestrator.calibrationWorker,
-			)
-			h.orchestrator.calibrationWorker.rehydrateFromStore = (mId, epoch) => {
-				rehydratedCount += 1
-				return origRehydrate(mId, epoch)
+			// Seed 70 real persisted turns AND publish 70 real domain events (> 64 mailbox capacity)
+			// across TranslationWorkerFSM + CalibrationWorkerFSM + WorkspaceAgentFSM so mailbox overflow
+			// routes exclusively through PipelineSupervisor.rehydrate(mtgId, 'mailbox_overflow')!
+			const seededTurns = Array.from({ length: 70 }, (_, idx) => ({
+				id: `t-ovf-${String(idx + 1).padStart(3, '0')}`,
+				at: `00:${String(idx % 60).padStart(2, '0')}`,
+				track: 'remote' as const,
+				speaker: '远端-1',
+				text: `第${idx + 1}条需要真实持久化的会议发言内容。`,
+				startMs: idx * 1000,
+				endMs: idx * 1000 + 800,
+				final: true,
+			}))
+			for (const turn of seededTurns) {
+				h.vault.appendOrUpdateTurn(mtgId, turn)
+				h.orchestrator.pipelineBus.publish(
+					{
+						meetingId: mtgId,
+						sessionEpoch: 1,
+						type: 'turns.calibration_skipped',
+						payload: {
+							track: 'remote',
+							turnIds: [turn.id],
+							reason: 'no_batch_provider',
+						},
+					},
+					'TimelineStore',
+				)
 			}
 
-			// Burst 72 events synchronously into PipelineBus (> 64 mailbox capacity for CalibrationWorkerFSM)
-			for (let i = 0; i < 72; i++) {
-				h.orchestrator.timelineStore.publishHotwordsUpdated(mtgId, [`term-${i}`])
-			}
 			assert.equal(
-				h.orchestrator.pipelineBus.isOverflowDirty('CalibrationWorkerFSM', mtgId),
+				h.orchestrator.pipelineBus.isOverflowDirty('TranslationWorkerFSM', mtgId),
 				true,
-				'burst > 64 must mark mailboxOverflowDirty',
+				'70 real domain events must mark TranslationWorkerFSM mailboxOverflowDirty',
 			)
 
-			await h.runToIdle(200)
-			assert.ok(rehydratedCount >= 1, 'overflow drain must invoke onOverflowRehydrate')
-			assert.equal(h.orchestrator.pipelineBus.isOverflowDirty('CalibrationWorkerFSM', mtgId), false)
+			await h.runToIdle(250)
+			assert.ok(
+				h.orchestrator.pipelineSupervisor.getOverflowTriggerCount(mtgId) >= 1,
+				'PipelineSupervisor must be the sole mailbox overflow recovery owner',
+			)
+			assert.equal(h.orchestrator.pipelineBus.isOverflowDirty('TranslationWorkerFSM', mtgId), false)
 
-			// Live audio path remained healthy and converges cleanly
-			h.pushVoiced(mtgId, 'remote', 4)
-			h.emitStreamDelta(mtgId, 'remote', '高负载事件冲击后依然准确收敛。')
+			// Every single one of the 70 persisted turns must have converged with translation!
+			const afterOverflow = h.vault.getMeeting(mtgId)!
+			assert.equal(afterOverflow.turns.length, 70)
+			const untranslated = afterOverflow.turns.filter((t) => !t.translation)
+			assert.equal(
+				untranslated.length,
+				0,
+				`0 turns may be dropped on overflow (found ${untranslated.length} untranslated)`,
+			)
+
 			await h.endMeeting(mtgId)
-			await h.runToIdle()
+			await h.runToIdle(100)
 			h.assertSessionInvariants(mtgId, { checkpoint: 'post_drain', expectHealthyProviders: true })
 		} finally {
 			await h.dispose()
 		}
 	})
 
-	it('Scenario 9: simulated crash right after SQLite COMMIT and before PipelineBus publish recovers idempotently via PipelineSupervisor.rehydrate("boot")', async () => {
+	it('Scenario 9: real mid-recording crash (DB still live, zero closeAll) after SQLite COMMIT recovers idempotently on fresh WorkspaceVault boot', async () => {
 		const h = new LiveSessionHarness({
 			mode: 'remote',
 			batchProviderKind: 'cloud_mai',
@@ -563,42 +594,30 @@ describe('T3 LiveSessionHarness — 11 mandatory scenarios & 5 global invariants
 		})
 		try {
 			const mtgId = h.createMeeting({
-				title: 'S9 Crash Between Commit & Publish',
+				title: 'S9 Real Live Crash Between Commit & Publish',
 				mode: 'remote',
 				translation: { enabled: true, targetLang: 'en', scope: 'remote' },
 			})
 			await h.start(mtgId)
 
-			// Inject crash right at sqlite_commit_before_bus_publish!
+			// Inject crash right at sqlite_commit_before_bus_publish while meeting DB status is STILL 'live'!
 			h.clock.injectCrashAfter('sqlite_commit_before_bus_publish')
 			h.pushVoiced(mtgId, 'remote', 6)
-			let sawCrash = false
-			try {
-				h.emitStreamDelta(mtgId, 'remote', '落盘后但在发总线前崩溃。')
-			} catch (err) {
-				if (err instanceof SimulatedCrashError) {
-					sawCrash = true
-				} else {
-					throw err
-				}
-			}
-			// Also handle case where realtime bus isolates the critical crash into fault telemetry
-			if (!sawCrash) {
-				// Seal to verify persisted state survived SQLite commit
-			}
-			assert.equal(
-				h.vault.getMeeting(mtgId)?.turns.length,
-				1,
-				'SQLite commit must persist turn before crash',
-			)
+			h.emitStreamDelta(mtgId, 'remote', '落盘后但在发总线前崩溃。')
+			await h.clock.drainMicrotasks()
+
+			const atCrash = h.vault.getMeeting(mtgId)!
+			assert.equal(atCrash.status, 'live', 'DB status must remain live at crash moment')
+			assert.equal(atCrash.turns.length, 1, 'SQLite commit must persist turn before crash')
 			assert.equal(h.vault.getCaptureJournalState(mtgId).hasPendingCalibration, true)
 
-			// Mark meeting completed (simulating crash on stop/close) and reboot new orchestrator!
-			h.vault.updateMeetingStatus(mtgId, { status: 'completed', durationSec: 6 })
-			await h.reboot({ runBootRehydration: true })
-			await h.runToIdle(100)
+			// Abruptly crash WITHOUT calling closeAll() or updateMeetingStatus('completed'),
+			// reopen a fresh WorkspaceVault on disk, and run boot rehydration!
+			await h.crashAndReopenVault({ runBootRehydration: true })
+			await h.runToIdle(150)
 
 			const recovered = h.vault.getMeeting(mtgId)!
+			assert.equal(recovered.status, 'completed', 'boot recovery must seal orphaned live meeting')
 			assert.equal(recovered.turns.length, 1, 'zero duplicate turns after boot rehydration')
 			assert.equal(recovered.turns[0]?.text, '崩溃重启后幂等精校成功。')
 			assert.ok(recovered.turns[0]?.translation, 'boot rehydration must finish enabled translation')
@@ -736,6 +755,467 @@ describe('T3 LiveSessionHarness — 11 mandatory scenarios & 5 global invariants
 			assert.equal(h.egress.batchCalls, 0)
 			h.assertSessionInvariants(mtgId, { checkpoint: 'post_drain', expectHealthyProviders: true })
 		} finally {
+			await h.dispose()
+		}
+	})
+})
+
+describe('Round-1 Review Security, Conservation & Gate Counterexamples', () => {
+	it('Invariant 3 counterexample: rejects cross-track global inversion (mic@10s -> remote@16s -> mic@12s)', async () => {
+		const h = new LiveSessionHarness({ mode: 'dual', batchProviderKind: 'none' })
+		try {
+			const mtgId = h.createMeeting({ title: 'Inv3 Counterexample', mode: 'dual' })
+			h.vault.replaceAllTurns(mtgId, [
+				{
+					id: 't-1',
+					at: '00:10',
+					track: 'mic',
+					speaker: '我',
+					text: '第一句',
+					startMs: 10_000,
+					endMs: 11_000,
+					final: true,
+				},
+				{
+					id: 't-2',
+					at: '00:16',
+					track: 'remote',
+					speaker: '远端-1',
+					text: '中间错位插话',
+					startMs: 16_000,
+					endMs: 17_000,
+					final: true,
+				},
+				{
+					id: 't-3',
+					at: '00:12',
+					track: 'mic',
+					speaker: '我',
+					text: '晚排在后的早发言',
+					startMs: 12_000,
+					endMs: 13_000,
+					final: true,
+				},
+			])
+			assert.throws(
+				() => h.assertSessionInvariants(mtgId, { checkpoint: 'recording' }),
+				/global chronological order violated/,
+			)
+		} finally {
+			await h.dispose()
+		}
+	})
+
+	it('P0-01/P0-02/P0-03: enforces strict loopback Kiwy, rejects missing endpointUrl, and immediately revokes cloud egress on mid-meeting local_only tightening', async () => {
+		// P0-02: missing endpointUrl or non-loopback endpointUrl MUST fail loopback check
+		assert.equal(isLoopbackUrl('http://127.0.0.1:37070/v1'), true)
+		assert.equal(isLoopbackUrl('https://kiwy.evil.example/v1'), false)
+		assert.equal(isLoopbackUrl(undefined), false)
+		assert.equal(isLoopbackLocalBatchProvider({ id: 'kiwy-batch-stt' }), false)
+		assert.equal(
+			isLoopbackLocalBatchProvider({
+				id: 'kiwy-batch-stt',
+				endpointUrl: 'https://kiwy.evil.example/v1',
+			}),
+			false,
+		)
+
+		// P0-03: mid-meeting cloud_allowed -> local_only tightening revokes active stream & blocks queued cloud Batch/Paralinguistics
+		const h = new LiveSessionHarness({
+			mode: 'remote',
+			destinationPolicy: 'cloud_allowed',
+			batchProviderKind: 'cloud_mai',
+			enableParalinguistics: true,
+		})
+		try {
+			const mtgId = h.createMeeting({ title: 'Mid-Meeting Privacy Tightening', mode: 'remote' })
+			await h.start(mtgId)
+
+			h.pushVoiced(mtgId, 'remote', 6)
+			h.emitStreamDelta(mtgId, 'remote', '切换隐私前先提交一段草稿。')
+			await h.runToIdle(60)
+			const cloudBytesBeforeTighten = h.egress.totalCloudBytes()
+			assert.ok(cloudBytesBeforeTighten > 0)
+
+			// Tighten to local_only mid-meeting while Take 0 draft is queued for B1 cloud Batch!
+			h.tightenPolicyToLocalOnly()
+			assert.equal(h.vault.hasMeetingLocalOnlyPolicy(mtgId), true)
+
+			// Continue pushing audio & advance timers -> ZERO additional cloud bytes allowed!
+			h.pushVoiced(mtgId, 'remote', 6)
+			await h.flushCalibrationTimers(2, 7_000)
+			await h.endMeeting(mtgId)
+			await h.runToIdle(80)
+
+			assert.equal(
+				h.egress.totalCloudBytes(),
+				cloudBytesBeforeTighten,
+				'zero cloud bytes may be sent after mid-meeting local_only tightening',
+			)
+			h.assertSessionInvariants(mtgId, {
+				checkpoint: 'post_drain',
+				expectHealthyProviders: false,
+				tightenedToLocalOnlyMidMeeting: true,
+			})
+		} finally {
+			await h.dispose()
+		}
+	})
+
+	it('P0-04 & P0-09: voiced outage without Batch provider records unresolved (never silence) and acknowledgeUnresolved cannot clear notesStale', async () => {
+		const h = new LiveSessionHarness({
+			mode: 'remote',
+			destinationPolicy: 'cloud_allowed',
+			batchProviderKind: 'none',
+		})
+		try {
+			const mtgId = h.createMeeting({ title: 'P0-04 + P0-09 Gate', mode: 'remote' })
+			await h.start(mtgId)
+
+			// 24s of voiced remote audio with zero STT deltas -> must become unresolved, NOT silence!
+			h.pushVoiced(mtgId, 'remote', 24)
+			await h.runToIdle(60)
+
+			// Even with acknowledgeUnresolved: true, TimelineStore MUST keep notesStale=true & notesReady=false!
+			await h.endMeeting(mtgId, { acknowledgeUnresolved: true })
+			await h.runToIdle(80)
+
+			const journal = h.vault.getCaptureJournalState(mtgId)
+			assert.equal(
+				journal.hasUnresolved,
+				true,
+				'voiced outage without Batch must record unresolved',
+			)
+			const detail = h.vault.getMeeting(mtgId)!
+			assert.equal(
+				detail.rosoProgress?.notesStale,
+				true,
+				'acknowledgeUnresolved must never clear notesStale while unresolved gaps exist',
+			)
+			const lastNotes = h.orchestrator.telemetryGateway.getMeetingDiagnostics(mtgId)?.lastNotesReady
+			assert.equal(lastNotes?.notesReady, false)
+			assert.equal(lastNotes?.pendingRecovery, true)
+			h.assertSessionInvariants(mtgId, { checkpoint: 'post_drain', expectHealthyProviders: false })
+		} finally {
+			await h.dispose()
+		}
+	})
+
+	it('P0-07 & P0-08: StopGapRecovery splits pre-fenced windows, truncates mid-flight fences at commitHi, and annotation CAS aborts on concurrent metadata edit', async () => {
+		const seenBatchSamples: number[] = []
+		let midFlightFenceAction: (() => void) | null = null
+		const h = new LiveSessionHarness({
+			mode: 'remote',
+			batchProviderKind: 'cloud_mai',
+			onBatchTranscribe: (req) => {
+				seenBatchSamples.push(req.audioSamples)
+				if (midFlightFenceAction) {
+					const fn = midFlightFenceAction
+					midFlightFenceAction = null
+					fn()
+				}
+				const reqMs = Math.round((req.audioSamples * 1000) / TIMELINE_SAMPLE_RATE)
+				const allPhrases = [
+					{
+						speaker: 1,
+						offsetMs: 0,
+						durationMs: 5500,
+						text: '前半段精校文案。',
+						words: [{ text: '前半段精校文案。', offsetMs: 0, durationMs: 5500 }],
+					},
+					{
+						speaker: 1,
+						offsetMs: 6200,
+						durationMs: 5000,
+						text: '后半段不应覆盖围栏。',
+						words: [{ text: '后半段不应覆盖围栏。', offsetMs: 6200, durationMs: 5000 }],
+					},
+				]
+				return {
+					provider: 'larky-mai',
+					model: 'MAI-Transcribe-2.5',
+					timingMode: 'exact_word',
+					phrases: allPhrases.filter((p) => p.offsetMs < reqMs),
+				}
+			},
+		})
+		try {
+			// Case A: Pre-fenced turn B -> StopGapRecovery splits group BEFORE ASR (only [0..6s) audio sent!)
+			const mtgId = h.createMeeting({ title: 'Initial Title', mode: 'remote' })
+			await h.start(mtgId)
+
+			h.pushVoiced(mtgId, 'remote', 6)
+			h.emitStreamDelta(mtgId, 'remote', '前半段草稿内容。')
+			await h.runToIdle(30)
+
+			h.pushVoiced(mtgId, 'remote', 6)
+			h.emitStreamDelta(mtgId, 'remote', '后半段草稿内容。')
+			await h.runToIdle(30)
+
+			const beforeStop = h.vault.getMeeting(mtgId)!
+			assert.equal(beforeStop.turns.length, 2)
+			const turnB = beforeStop.turns[1]!
+			h.vault.updateTurnsTextBatch(mtgId, [{ id: turnB.id, text: '人工定稿后半段。' }], {
+				source: 'user',
+			})
+			h.orchestrator.timelineStore.publishTurnFenced({
+				meetingId: mtgId,
+				turnIds: [turnB.id],
+				reason: 'user_edit',
+			})
+
+			await h.endMeeting(mtgId)
+			await h.runToIdle(100)
+
+			assert.ok(
+				seenBatchSamples.length >= 1 &&
+					seenBatchSamples.every((s) => s <= 6 * TIMELINE_SAMPLE_RATE + 1600),
+				`pre-fenced turn B audio must not be packed into ASR span (saw ${JSON.stringify(seenBatchSamples)})`,
+			)
+			const afterStop = h.vault.getMeeting(mtgId)!
+			const fencedAfter = afterStop.turns.find((t) => t.id === turnB.id)
+			assert.equal(fencedAfter?.text, '人工定稿后半段。', 'fenced turn B must stay intact')
+			const turnA = afterStop.turns.find((t) => t.id !== turnB.id)
+			assert.ok(turnA, 'leading unfenced turn A must remain')
+			assert.equal(turnA.text, '前半段精校文案。', 'turn A must not absorb fenced turn B text')
+
+			// Case B: Mid-flight fence during StopGapRecovery [0..12s) -> commitHi truncates at 6s!
+			const mtgMid = h.createMeeting({ title: 'Mid-Flight Fence StopGap', mode: 'remote' })
+			await h.start(mtgMid)
+			h.pushVoiced(mtgMid, 'remote', 6)
+			h.emitStreamDelta(mtgMid, 'remote', '前半段草稿内容。')
+			await h.runToIdle(30)
+			h.pushVoiced(mtgMid, 'remote', 6)
+			h.emitStreamDelta(mtgMid, 'remote', '后半段草稿内容。')
+			await h.runToIdle(30)
+			const midTurnB = h.vault.getMeeting(mtgMid)!.turns[1]!
+			midFlightFenceAction = () => {
+				h.vault.updateTurnsTextBatch(mtgMid, [{ id: midTurnB.id, text: '飞行途中人工锁定。' }], {
+					source: 'user',
+				})
+			}
+			await h.endMeeting(mtgMid)
+			await h.runToIdle(100)
+			const afterMid = h.vault.getMeeting(mtgMid)!
+			assert.equal(
+				afterMid.turns.find((t) => t.id === midTurnB.id)?.text,
+				'飞行途中人工锁定。',
+				'mid-flight fenced turn B must stay intact',
+			)
+			const midTurnA = afterMid.turns.find((t) => t.id !== midTurnB.id)
+			assert.equal(
+				midTurnA?.text,
+				'前半段精校文案。',
+				'mid-flight commitHi truncation must keep turn A strictly before fenced turn B',
+			)
+
+			// P0-08: Annotation staging metadata patch + transcript edit aborts atomically when title mutates concurrently
+			h.setLlmProvider({
+				id: 'cas-conflict-llm',
+				async generateText() {
+					return ''
+				},
+				async generateWithTools(opts) {
+					await opts.executeTool({
+						id: 't-meta',
+						name: 'update_meeting_meta',
+						arguments: { title: 'AI Proposed Title' },
+					})
+					await opts.executeTool({
+						id: 't-res',
+						name: 'resolve_annotation',
+						arguments: { summary: '改名成功' },
+					})
+					// Simulate user concurrently changing title mid-LLM!
+					h.vault.updateMeetingTitle(mtgId, 'User Concurrent Title')
+					return { text: 'done', toolCalls: [] }
+				},
+			})
+			const ann = await h.orchestrator.submitAnnotation({
+				meetingId: mtgId,
+				scope: 'workspace',
+				targetId: 'summary',
+				quote: 'Initial',
+				note: '修改标题',
+			})
+			await h.runToIdle(100)
+			const afterCas = h.vault.getMeeting(mtgId)!
+			assert.equal(afterCas.title, 'User Concurrent Title', 'concurrent user title must win CAS')
+			const annRow = afterCas.annotations.find((a) => a.id === ann.id)
+			assert.notEqual(
+				annRow?.status,
+				'applied',
+				'aborted CAS revision must NOT mark annotation applied',
+			)
+		} finally {
+			await h.dispose()
+		}
+	})
+
+	it('P1-02/P1-03/P1-04/P1-08: boot recovers translation-only & stale-with-old-notes, translation aborts signal & caps concurrency<=2, calibration ignores post-timeout resolve, and gateway tracks real API lifecycle spans', async () => {
+		let maxConcurrentTrans = 0
+		let activeTrans = 0
+		let abortedSignals = 0
+		let releaseBatch!: () => void
+		const batchBlocked = new Promise<void>((r) => {
+			releaseBatch = r
+		})
+		const h = new LiveSessionHarness({
+			mode: 'remote',
+			batchProviderKind: 'cloud_mai',
+			onBatchTranscribe: async () => {
+				// Ignore AbortSignal intentionally to prove P1-04 drops late resolves after timeout!
+				await batchBlocked
+				return {
+					provider: 'larky-mai',
+					model: 'MAI-Transcribe-2.5',
+					timingMode: 'exact_word',
+					phrases: [
+						{
+							speaker: 1,
+							offsetMs: 0,
+							durationMs: 5500,
+							text: '超时后迟到的违规结果。',
+							words: [{ text: '超时后迟到的违规结果。', offsetMs: 0, durationMs: 5500 }],
+						},
+					],
+				}
+			},
+			translationLlmProvider: {
+				id: 'p1-03-trans-llm',
+				async generateText(opts) {
+					activeTrans += 1
+					maxConcurrentTrans = Math.max(maxConcurrentTrans, activeTrans)
+					try {
+						if (opts.signal) {
+							await new Promise<void>((resolve, reject) => {
+								opts.signal!.addEventListener(
+									'abort',
+									() => {
+										abortedSignals += 1
+										reject(new DOMException('aborted', 'AbortError'))
+									},
+									{ once: true },
+								)
+								setTimeout(resolve, 40)
+							})
+						}
+						return `EN:${opts.userPrompt}`
+					} finally {
+						activeTrans -= 1
+					}
+				},
+				async generateWithTools() {
+					return { text: 'ok', toolCalls: [] }
+				},
+			},
+		})
+		try {
+			// 1. P1-03: 4 turns queued -> max concurrency <= 2, toggle-off aborts active AbortSignals & resets activeCount
+			const mtgT = h.createMeeting({
+				title: 'P1-03 Translation Concurrency & Abort',
+				mode: 'remote',
+				translation: { enabled: true, targetLang: 'en', scope: 'remote' },
+			})
+			const turns = Array.from({ length: 4 }, (_, i) => ({
+				id: `tr-${i + 1}`,
+				at: `00:0${i}`,
+				track: 'remote' as const,
+				speaker: '远端-1',
+				text: `需要并发翻译的中文句子编号${i + 1}。`,
+				startMs: i * 2000,
+				endMs: i * 2000 + 1500,
+				final: true,
+			}))
+			h.vault.replaceAllTurns(mtgT, turns)
+			h.orchestrator.translationWorker.enqueueTurns(
+				mtgT,
+				turns,
+				{ enabled: true, targetLang: 'en', scope: 'remote' },
+				0,
+			)
+			assert.ok(maxConcurrentTrans <= 2, `concurrency must be <= 2, got ${maxConcurrentTrans}`)
+			assert.equal(h.orchestrator.translationWorker.getState(mtgT)?.activeCount, 2)
+
+			// Toggle translation OFF -> must abort in-flight AbortControllers and reset activeCount to 0!
+			h.orchestrator.pipelineBus.publish(
+				{
+					meetingId: mtgT,
+					sessionEpoch: 0,
+					type: 'translation.toggled',
+					payload: {
+						settings: { enabled: false, targetLang: 'en', scope: 'remote' },
+						prevSettings: { enabled: true, targetLang: 'en', scope: 'remote' },
+						sessionEpoch: 0,
+					},
+				},
+				'SessionLifecycleFSM',
+			)
+			await h.runToIdle(40)
+			assert.ok(abortedSignals >= 1, 'toggle-off must abort in-flight translation AbortSignal')
+			assert.equal(h.orchestrator.translationWorker.getState(mtgT)?.activeCount, 0)
+
+			// 2. P1-02: boot candidate query finds translation-only meeting AND rebuilds stale notes with existing overview
+			h.vault.updateMeetingStatus(mtgT, {
+				status: 'completed',
+				translation: { enabled: true, targetLang: 'en', scope: 'remote' },
+			})
+			h.vault.saveNotes(
+				mtgT,
+				{
+					overview: '旧版纪要摘要',
+					decisions: [],
+					actions: [],
+					risks: [],
+					chapters: [],
+				},
+				{ setNotesStale: true },
+			)
+			const bootCandidates = h.vault.listMeetingIdsNeedingBootRehydration()
+			assert.ok(bootCandidates.includes(mtgT), 'boot query must include translation/stale meeting')
+			await h.drivePromise(h.orchestrator.rehydrateOnBoot())
+			await h.runToIdle(120)
+			await new Promise((r) => setTimeout(r, 120))
+			await h.runToIdle(60)
+			const afterBoot = h.vault.getMeeting(mtgT)!
+			assert.equal(
+				Boolean(afterBoot.rosoProgress?.notesStale),
+				false,
+				'stale notes with old overview must rebuild',
+			)
+			assert.equal(afterBoot.notes.overview, 'Harness final authoritative overview.')
+			assert.ok(
+				afterBoot.turns.every((t) => Boolean(t.translation)),
+				'boot rehydration must finish untranslated turns',
+			)
+			// P1-08: real api_call.lifecycle spans recorded on TelemetryAndWsGateway!
+			const recentCalls = h.orchestrator.telemetryGateway.getRecentApiCalls()
+			assert.ok(
+				recentCalls.some((c) => c.lane === 'llm' && c.status === 'ok'),
+				'TelemetryAndWsGateway must record real LLM api_call.lifecycle spans',
+			)
+			assert.ok(
+				recentCalls.some((c) => c.lane === 'translation' && c.status === 'ok'),
+				'TelemetryAndWsGateway must record real translation api_call.lifecycle spans',
+			)
+
+			// 3. P1-04: CalibrationWorker ignores late provider resolve after deadline timeout abort
+			const mtgTo = h.createMeeting({ title: 'P1-04 Timeout Late Resolve', mode: 'remote' })
+			await h.start(mtgTo)
+			h.pushVoiced(mtgTo, 'remote', 6)
+			h.emitStreamDelta(mtgTo, 'remote', '超时前的草稿文本。')
+			await h.advance(7_000) // trigger B1 batch
+			await h.advance(25_000) // exceed 18s batch deadline -> controller.abort() fires!
+			releaseBatch() // provider ignores AbortSignal and resolves late!
+			await h.runToIdle(80)
+			const afterTimeout = h.vault.getMeeting(mtgTo)!
+			assert.equal(
+				afterTimeout.turns.some((t) => t.text.includes('超时后迟到的违规结果')),
+				false,
+				'late resolve after timeout abort must never overwrite transcript',
+			)
+		} finally {
+			releaseBatch()
 			await h.dispose()
 		}
 	})

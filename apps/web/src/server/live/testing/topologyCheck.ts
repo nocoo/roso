@@ -1,8 +1,10 @@
 import {
 	type AnyLiveEventType,
 	EVENT_DICTIONARY,
+	type EventMetaSpec,
 	type LiveModuleId,
 	MODULE_TOPOLOGY_MANIFEST,
+	type ModuleTopologySpec,
 	type PipelineEventType,
 	type RealtimeEventType,
 	TopologyViolationError,
@@ -20,11 +22,14 @@ const WHITELISTED_STORE_TO_RT_EVENTS = new Set<AnyLiveEventType>([
 	'hotwords.updated',
 ])
 
-export function validateStaticTopologyManifest(): StaticTopologyValidationResult {
+export function validateStaticTopologyManifest(
+	manifest: Readonly<Record<string, ModuleTopologySpec>> = MODULE_TOPOLOGY_MANIFEST,
+	dictionary: Readonly<Record<string, EventMetaSpec>> = EVENT_DICTIONARY,
+): StaticTopologyValidationResult {
 	const violations: string[] = []
 	const declaredPublishersByEvent = new Map<AnyLiveEventType, LiveModuleId[]>()
 
-	for (const [rawModuleId, spec] of Object.entries(MODULE_TOPOLOGY_MANIFEST)) {
+	for (const [rawModuleId, spec] of Object.entries(manifest)) {
 		const moduleId = rawModuleId as LiveModuleId
 
 		for (const pubType of spec.publishes) {
@@ -32,7 +37,7 @@ export function validateStaticTopologyManifest(): StaticTopologyValidationResult
 			list.push(moduleId)
 			declaredPublishersByEvent.set(pubType, list)
 
-			const dictSpec = EVENT_DICTIONARY[pubType]
+			const dictSpec = dictionary[pubType]
 			if (!dictSpec) {
 				violations.push(`Module '${moduleId}' publishes unknown event '${pubType}'`)
 				continue
@@ -70,7 +75,7 @@ export function validateStaticTopologyManifest(): StaticTopologyValidationResult
 		}
 
 		for (const rtEv of spec.consumesRealtime) {
-			const dictSpec = EVENT_DICTIONARY[rtEv]
+			const dictSpec = dictionary[rtEv]
 			if (!dictSpec || (dictSpec.bus !== 'realtime' && dictSpec.bus !== 'both')) {
 				violations.push(
 					`Module '${moduleId}' subscribes to non-realtime event '${rtEv}' on RealtimeBus`,
@@ -78,7 +83,7 @@ export function validateStaticTopologyManifest(): StaticTopologyValidationResult
 			}
 		}
 		for (const pEv of spec.consumesPipeline) {
-			const dictSpec = EVENT_DICTIONARY[pEv]
+			const dictSpec = dictionary[pEv]
 			if (!dictSpec || (dictSpec.bus !== 'pipeline' && dictSpec.bus !== 'both')) {
 				violations.push(
 					`Module '${moduleId}' subscribes to non-pipeline event '${pEv}' on PipelineBus`,
@@ -87,7 +92,7 @@ export function validateStaticTopologyManifest(): StaticTopologyValidationResult
 		}
 	}
 
-	for (const [rawEventType, dictSpec] of Object.entries(EVENT_DICTIONARY)) {
+	for (const [rawEventType, dictSpec] of Object.entries(dictionary)) {
 		const eventType = rawEventType as AnyLiveEventType
 		if (dictSpec.persistenceOutcome && dictSpec.owner !== 'TimelineStore') {
 			violations.push(
@@ -100,6 +105,90 @@ export function validateStaticTopologyManifest(): StaticTopologyValidationResult
 			violations.push(
 				`Domain event '${eventType}' must have exact single manifest publisher '${dictSpec.owner}', found [${publishers.join(', ')}]`,
 			)
+		}
+	}
+
+	// Build directed data-plane & cross-bus module dependency graph (publisher -> consumer) and run DFS cycle detection.
+	// Exclude ONLY:
+	// 1. Control-plane lifecycle broadcasts from SessionLifecycleFSM (`session.phase_changed`, `session.mode_changed`, `translation.toggled`)
+	// 2. The 2 whitelisted cross-bus control notifications from TimelineStore -> realtime plane (`watermark.advanced`, `hotwords.updated`)
+	// 3. Read-only gateway observer edges to TelemetryAndWsGateway.
+	const adjacency = new Map<string, Array<{ to: string; via: AnyLiveEventType }>>()
+	for (const modId of Object.keys(manifest)) {
+		adjacency.set(modId, [])
+	}
+
+	const CONTROL_LIFECYCLE_BROADCASTS = new Set<AnyLiveEventType>([
+		'session.phase_changed',
+		'session.mode_changed',
+		'translation.toggled',
+	])
+
+	for (const [pubModId, pubSpec] of Object.entries(manifest)) {
+		for (const pubEv of pubSpec.publishes) {
+			const dictSpec = dictionary[pubEv]
+			if (!dictSpec) continue
+			if (pubSpec.plane === 'control' && CONTROL_LIFECYCLE_BROADCASTS.has(pubEv)) {
+				continue
+			}
+			for (const [subModId, subSpec] of Object.entries(manifest)) {
+				if (subModId === pubModId) continue
+				if (subSpec.plane === 'gateway') continue
+
+				const consumedOnRt =
+					(dictSpec.bus === 'realtime' || dictSpec.bus === 'both') &&
+					subSpec.consumesRealtime.includes(pubEv as RealtimeEventType)
+				const consumedOnPipe =
+					(dictSpec.bus === 'pipeline' || dictSpec.bus === 'both') &&
+					subSpec.consumesPipeline.includes(pubEv as PipelineEventType)
+
+				if (!consumedOnRt && !consumedOnPipe) continue
+
+				// Explicitly allow the 2 whitelisted TimelineStore -> realtime control notifications
+				if (
+					pubSpec.plane === 'store' &&
+					subSpec.plane === 'realtime' &&
+					consumedOnRt &&
+					WHITELISTED_STORE_TO_RT_EVENTS.has(pubEv) &&
+					dictSpec.crossBusWhitelist
+				) {
+					continue
+				}
+
+				adjacency.get(pubModId)!.push({ to: subModId, via: pubEv })
+			}
+		}
+	}
+
+	// 3-color DFS cycle detection across the constructed directed graph
+	const color = new Map<string, 'white' | 'gray' | 'black'>()
+	for (const modId of adjacency.keys()) color.set(modId, 'white')
+	const stack: string[] = []
+	const reportedCycles = new Set<string>()
+
+	const dfs = (u: string): void => {
+		color.set(u, 'gray')
+		stack.push(u)
+		for (const edge of adjacency.get(u) ?? []) {
+			const c = color.get(edge.to)
+			if (c === 'gray') {
+				const startIdx = stack.indexOf(edge.to)
+				const cyclePath = [...stack.slice(startIdx), edge.to].join(' -> ')
+				if (!reportedCycles.has(cyclePath)) {
+					reportedCycles.add(cyclePath)
+					violations.push(`Cycle detected in module event DAG: ${cyclePath} (via '${edge.via}')`)
+				}
+			} else if (c === 'white') {
+				dfs(edge.to)
+			}
+		}
+		stack.pop()
+		color.set(u, 'black')
+	}
+
+	for (const modId of adjacency.keys()) {
+		if (color.get(modId) === 'white') {
+			dfs(modId)
 		}
 	}
 

@@ -554,6 +554,17 @@ export interface WorkspaceAgentControllerOptions {
 		meetingId: string,
 		result: { synthesized: boolean; pendingRecovery: boolean },
 	) => void
+	readonly runWithApiCallLifecycle?: <T>(
+		meta: {
+			meetingId: string
+			sessionEpoch: number
+			lane: 'llm' | 'decision' | 'batch' | 'translation'
+			model: string
+			label: string
+			detail?: string
+		},
+		fn: () => Promise<T>,
+	) => Promise<T>
 	readonly onEmitWs: (event: LiveWsEvent) => void
 	readonly onEmitTelemetry: (entry: Omit<AiTelemetryEntry, 'id' | 'at'> & { id?: string }) => string
 	readonly onRecordUsage: (input: UsageEventInput) => void
@@ -588,9 +599,6 @@ export class WorkspaceAgentController {
 			kind: 'persistent' as const,
 			capacity: 64,
 			rehydrateLowWatermark: 32,
-			onOverflowRehydrate: (meetingId: string) => {
-				void this.rehydrateFromStore(meetingId, 'mailbox_overflow')
-			},
 		}
 
 		this.unsubscribers.push(
@@ -826,14 +834,13 @@ export class WorkspaceAgentController {
 			await this.activeJobPromises.get(meetingId)?.catch(() => {})
 		}
 
-		// 2. Recover stale post-meeting notes ONLY when triggered by overflow or unpopulated notes after recovery
+		// 2. Recover stale post-meeting notes whenever completed + notesStale + journal complete (even if older notes exist)
 		const latest = vault.getMeeting(meetingId)
 		if (
 			latest &&
 			latest.status === 'completed' &&
 			latest.rosoProgress?.notesStale &&
-			!this.opts.isSessionLiveAndUnpaused(meetingId) &&
-			(trigger !== 'boot' || !latest.notes.overview)
+			!this.opts.isSessionLiveAndUnpaused(meetingId)
 		) {
 			const journal = vault.getCaptureJournalState(meetingId)
 			if (!journal.hasUnresolved && !journal.hasPendingCalibration) {
@@ -968,7 +975,8 @@ export class WorkspaceAgentController {
 		}
 
 		const journal = vault.getCaptureJournalState(meetingId)
-		if ((journal.hasUnresolved || journal.hasPendingCalibration) && !job.acknowledgeUnresolved) {
+		const journalIncomplete = journal.hasUnresolved || journal.hasPendingCalibration
+		if (journalIncomplete && !job.acknowledgeUnresolved) {
 			store.markNotesPendingRecovery(meetingId)
 			this.opts.onFinalizeNotesResult?.(meetingId, {
 				synthesized: false,
@@ -1006,6 +1014,8 @@ export class WorkspaceAgentController {
 			return { notesReady: false, pendingRecovery: true }
 		}
 
+		let finalNotesReady = false
+		let finalPendingRecovery = !synthesized || journalIncomplete
 		await this.opts.runWithWriteLock(meetingId, () => {
 			if (this.states.get(meetingId)?.sessionPhase === 'discarded') return
 			const committed = store.commitFinalPostMeetingNotes({
@@ -1013,13 +1023,15 @@ export class WorkspaceAgentController {
 				expectedNotesRevision: beforeNotesRev,
 				notes,
 				synthesized,
-				pendingRecovery: !synthesized,
+				pendingRecovery: !synthesized || journalIncomplete,
 				suggestedTitle,
 				suggestedTagIds,
 			})
+			finalNotesReady = committed.notesReady
+			finalPendingRecovery = committed.pendingRecovery
 			this.opts.onFinalizeNotesResult?.(meetingId, {
 				synthesized: committed.applied ? synthesized : true,
-				pendingRecovery: !synthesized,
+				pendingRecovery: committed.pendingRecovery,
 			})
 			if (committed.applied) {
 				this.opts.onEmitWs({
@@ -1048,8 +1060,8 @@ export class WorkspaceAgentController {
 		}
 
 		return {
-			notesReady: synthesized,
-			pendingRecovery: !synthesized,
+			notesReady: finalNotesReady,
+			pendingRecovery: finalPendingRecovery,
 		}
 	}
 
@@ -1119,14 +1131,27 @@ export class WorkspaceAgentController {
 		].join('\n\n')
 		let llmUsage: LlmTokenUsage | undefined
 		try {
-			const raw = await llm.generateText({
-				systemPrompt: notesSystemPrompt,
-				userPrompt,
-				reasoningEffort: this.opts.getEffort(),
-				onUsage: (u) => {
-					llmUsage = u
-				},
-			})
+			const invokeNotesLlm = () =>
+				llm.generateText({
+					systemPrompt: notesSystemPrompt,
+					userPrompt,
+					reasoningEffort: this.opts.getEffort(),
+					onUsage: (u) => {
+						llmUsage = u
+					},
+				})
+			const raw = this.opts.runWithApiCallLifecycle
+				? await this.opts.runWithApiCallLifecycle(
+						{
+							meetingId: detail.id,
+							sessionEpoch: this.states.get(detail.id)?.sessionEpoch ?? 0,
+							lane: 'llm',
+							model: llm.modelName ?? llm.id,
+							label: '生成终版纪要',
+						},
+						invokeNotesLlm,
+					)
+				: await invokeNotesLlm()
 
 			const latencyMs = Math.max(0, Math.round(this.opts.clock.perfNow() - t0))
 			const parsed = extractJsonObject(raw)
@@ -1346,6 +1371,12 @@ export class WorkspaceAgentController {
 				meetingHotwords,
 				startWorkspaceRev: detail.workspace.revision,
 				startNotesRev: detail.notesRevision ?? 0,
+				startMetaSnapshot: {
+					title: detail.title,
+					description: detail.description ?? '',
+					seriesId: detail.seriesId ?? null,
+					tagIdsKey: [...detail.tagIds].sort().join(','),
+				},
 			}
 		})
 		if (!snap) return
@@ -1362,6 +1393,7 @@ export class WorkspaceAgentController {
 			meetingHotwords,
 			startWorkspaceRev,
 			startNotesRev,
+			startMetaSnapshot,
 		} = snap
 
 		this.opts.onEmitWs({
@@ -2007,6 +2039,7 @@ export class WorkspaceAgentController {
 								)
 							: [],
 					stagedMetaPatch,
+					expectedMetaSnapshot: stagedMetaPatch ? startMetaSnapshot : undefined,
 					workspaceCommit: workspaceTouched
 						? { workspace, expectedRevision: startWorkspaceRev }
 						: null,
@@ -2106,17 +2139,35 @@ export class WorkspaceAgentController {
 		const userPrompt = promptSections.join('\n\n')
 		let llmUsage: LlmTokenUsage | undefined
 		try {
-			const res = await llm.generateWithTools({
-				systemPrompt,
-				userPrompt,
-				tools: jobTools,
-				reasoningEffort: this.opts.getEffort(),
-				maxSteps: 8,
-				executeTool,
-				onUsage: (u) => {
-					llmUsage = u
-				},
-			})
+			const invokeWorkspaceLlm = () =>
+				llm.generateWithTools({
+					systemPrompt,
+					userPrompt,
+					tools: jobTools,
+					reasoningEffort: this.opts.getEffort(),
+					maxSteps: 8,
+					executeTool,
+					onUsage: (u) => {
+						llmUsage = u
+					},
+				})
+			const res = this.opts.runWithApiCallLifecycle
+				? await this.opts.runWithApiCallLifecycle(
+						{
+							meetingId,
+							sessionEpoch: this.states.get(meetingId)?.sessionEpoch ?? 0,
+							lane: 'llm',
+							model: llm.modelName ?? llm.id,
+							label:
+								runMode === 'annotation'
+									? '批注修订'
+									: runMode === 'consolidation'
+										? '全面整理'
+										: '增量整理',
+						},
+						invokeWorkspaceLlm,
+					)
+				: await invokeWorkspaceLlm()
 			const latencyMs = Math.max(0, Math.round(this.opts.clock.perfNow() - t0))
 			this.opts.onEmitTelemetry({
 				id: telemetryId,

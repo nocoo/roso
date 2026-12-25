@@ -45,6 +45,16 @@ export function synthSilencePcm(samples: number): Int16Array {
 	return new Int16Array(Math.max(0, Math.round(samples)))
 }
 
+export interface CloudSendRecord {
+	readonly kind: 'stream' | 'batch' | 'decision2_main' | 'decision2_prev_tail' | 'paralinguistics'
+	readonly bytes: number
+	readonly policyAtSend: AudioDestinationPolicy
+	readonly afterLocalOnlyTightening: boolean
+	readonly track?: AudioTrack
+	readonly startMs?: number
+	readonly endMs?: number
+}
+
 export interface CloudAudioEgressLedger {
 	streamBytes: number
 	batchBytes: number
@@ -54,6 +64,7 @@ export interface CloudAudioEgressLedger {
 	paralinguisticsBytes: number
 	paralinguisticsCalls: number
 	liveTranslateBytes: number
+	sends: CloudSendRecord[]
 	totalCloudBytes(): number
 }
 
@@ -92,10 +103,14 @@ export interface LiveSessionHarnessOptions {
 export interface AssertInvariantsOptions {
 	checkpoint: 'recording' | 'paused' | 'post_drain'
 	expectHealthyProviders?: boolean
+	/** Set true when the meeting started cloud_allowed and tightened mid-meeting to local_only. */
+	tightenedToLocalOnlyMidMeeting?: boolean
 	fencedExpectations?: ReadonlyArray<{
 		turnId: string
 		text: string
 		speaker: string
+		startMs?: number
+		endMs?: number
 	}>
 }
 
@@ -122,12 +137,13 @@ function makeDefaultLlm(): LlmProvider {
 
 export class LiveSessionHarness {
 	readonly dir: string
-	readonly vault: WorkspaceVault
+	private _vault: WorkspaceVault
 	readonly clock: FakeClock
 	readonly events: LiveWsEvent[] = []
 	readonly egress: CloudAudioEgressLedger
 	private opts: LiveSessionHarnessOptions
 	private currentPolicy: AudioDestinationPolicy
+	private tightenedToLocalOnly = false
 	private batchKind: NonNullable<LiveSessionHarnessOptions['batchProviderKind']>
 	private streamCallbacks: Partial<Record<AudioTrack, (ev: SttTranscriptEvent) => void>> = {}
 	private _orchestrator: MeetingOrchestrator
@@ -135,7 +151,7 @@ export class LiveSessionHarness {
 	constructor(options: LiveSessionHarnessOptions = {}) {
 		this.opts = options
 		this.dir = mkdtempSync(join(tmpdir(), 'roso-t3-harness-'))
-		this.vault = new WorkspaceVault(this.dir)
+		this._vault = new WorkspaceVault(this.dir)
 		this.clock = new FakeClock(options.initialNowMs ?? 1_700_000_000_000)
 		this.currentPolicy = options.destinationPolicy ?? 'cloud_allowed'
 		this.batchKind = options.batchProviderKind ?? 'cloud_mai'
@@ -149,6 +165,7 @@ export class LiveSessionHarness {
 			paralinguisticsBytes: 0,
 			paralinguisticsCalls: 0,
 			liveTranslateBytes: 0,
+			sends: [],
 			totalCloudBytes() {
 				return (
 					ledger.streamBytes +
@@ -164,12 +181,22 @@ export class LiveSessionHarness {
 		this._orchestrator = this.buildOrchestrator()
 	}
 
+	get vault(): WorkspaceVault {
+		return this._vault
+	}
+
 	get orchestrator(): MeetingOrchestrator {
 		return this._orchestrator
 	}
 
 	setDestinationPolicy(policy: AudioDestinationPolicy): void {
 		this.currentPolicy = policy
+	}
+
+	tightenPolicyToLocalOnly(): void {
+		this.currentPolicy = 'local_only'
+		this.tightenedToLocalOnly = true
+		this._orchestrator.enforceDestinationPolicyTightening('local_only')
 	}
 
 	setBatchProviderKind(kind: NonNullable<LiveSessionHarnessOptions['batchProviderKind']>): void {
@@ -196,8 +223,15 @@ export class LiveSessionHarness {
 			createStreamSession: async (sOpts) => {
 				this.streamCallbacks[sOpts.track] = sOpts.onEvent
 				return {
-					pushPcm: (_tr, pcm16) => {
+					pushPcm: (tr, pcm16) => {
 						this.egress.streamBytes += pcm16.byteLength
+						this.egress.sends.push({
+							kind: 'stream',
+							track: tr,
+							bytes: pcm16.byteLength,
+							policyAtSend: this.currentPolicy,
+							afterLocalOnlyTightening: this.tightenedToLocalOnly,
+						})
 					},
 					commit: () => {},
 					close: async () => {
@@ -222,6 +256,12 @@ export class LiveSessionHarness {
 					this.egress.batchCalls += 1
 					if (!isLocal) {
 						this.egress.batchBytes += req.audioBuffer.byteLength
+						this.egress.sends.push({
+							kind: 'batch',
+							bytes: req.audioBuffer.byteLength,
+							policyAtSend: this.currentPolicy,
+							afterLocalOnlyTightening: this.tightenedToLocalOnly,
+						})
 					}
 					const audioSamples = Math.max(0, Math.floor((req.audioBuffer.byteLength - 44) / 2))
 					if (this.opts.onBatchTranscribe) {
@@ -262,8 +302,22 @@ export class LiveSessionHarness {
 				...base,
 				evaluateWindow: async (req) => {
 					this.egress.decision2MainBytes += req.currentAudioWav.byteLength
+					this.egress.sends.push({
+						kind: 'decision2_main',
+						track: req.track,
+						bytes: req.currentAudioWav.byteLength,
+						policyAtSend: this.currentPolicy,
+						afterLocalOnlyTightening: this.tightenedToLocalOnly,
+					})
 					if (req.prevTailAudioWav) {
 						this.egress.decision2PrevTailBytes += req.prevTailAudioWav.byteLength
+						this.egress.sends.push({
+							kind: 'decision2_prev_tail',
+							track: req.track,
+							bytes: req.prevTailAudioWav.byteLength,
+							policyAtSend: this.currentPolicy,
+							afterLocalOnlyTightening: this.tightenedToLocalOnly,
+						})
 					}
 					return await base.evaluateWindow(req)
 				},
@@ -293,6 +347,15 @@ export class LiveSessionHarness {
 								Math.round(((input.endMs - input.startMs) / 1000) * TIMELINE_SAMPLE_RATE * 2),
 							)
 							this.egress.paralinguisticsBytes += approxBytes
+							this.egress.sends.push({
+								kind: 'paralinguistics',
+								track: input.track,
+								startMs: input.startMs,
+								endMs: input.endMs,
+								bytes: approxBytes,
+								policyAtSend: this.currentPolicy,
+								afterLocalOnlyTightening: this.tightenedToLocalOnly,
+							})
 							if (this.opts.onAnalyzeParalinguistics) {
 								return await this.opts.onAnalyzeParalinguistics(input)
 							}
@@ -457,8 +520,11 @@ export class LiveSessionHarness {
 		return res
 	}
 
-	async endMeeting(meetingId: string): Promise<void> {
-		await this.drivePromise(this._orchestrator.endMeeting(meetingId))
+	async endMeeting(
+		meetingId: string,
+		options?: { acknowledgeUnresolved?: boolean; asyncFinalize?: boolean },
+	): Promise<void> {
+		await this.drivePromise(this._orchestrator.endMeeting(meetingId, options))
 		await this.runToIdle(60)
 	}
 
@@ -478,6 +544,36 @@ export class LiveSessionHarness {
 	async reboot(options?: { runBootRehydration?: boolean }): Promise<void> {
 		await this.drivePromise(this._orchestrator.closeAll())
 		this.streamCallbacks = {}
+		this._orchestrator = this.buildOrchestrator()
+		if (options?.runBootRehydration !== false) {
+			await this.drivePromise(this._orchestrator.rehydrateOnBoot())
+			await this.runToIdle(200)
+		}
+	}
+
+	/**
+	 * Abruptly simulates a daemon crash without calling closeAll() or modifying meeting DB status:
+	 * tears down in-memory buses/writers, closes SQLite, opens a brand-new WorkspaceVault on disk,
+	 * and boots a fresh MeetingOrchestrator to verify real crash-state recovery.
+	 */
+	async crashAndReopenVault(options?: { runBootRehydration?: boolean }): Promise<void> {
+		// Close open WAV FDs and dispose in-memory buses without invoking graceful endMeeting/closeAll
+		this._orchestrator.audioIngest.dispose()
+		this._orchestrator.streamStt.dispose()
+		this._orchestrator.diarizer.dispose()
+		this._orchestrator.liveStage.dispose()
+		this._orchestrator.trackAdmission.dispose()
+		this._orchestrator.liveTranslate.dispose()
+		this._orchestrator.calibrationWorker.dispose()
+		this._orchestrator.stopGapRecovery.dispose()
+		this._orchestrator.translationWorker.dispose()
+		this._orchestrator.paralinguisticsWorker.dispose()
+		this._orchestrator.workspaceAgent.dispose()
+		this._orchestrator.pipelineSupervisor.dispose()
+		this._orchestrator.telemetryGateway.dispose()
+		this.streamCallbacks = {}
+		this._vault.close()
+		this._vault = new WorkspaceVault(this.dir)
 		this._orchestrator = this.buildOrchestrator()
 		if (options?.runBootRehydration !== false) {
 			await this.drivePromise(this._orchestrator.rehydrateOnBoot())
@@ -536,7 +632,7 @@ export class LiveSessionHarness {
 			}
 		}
 
-		// Invariant 2: Three-way projection equivalence (SQL === composeTimeline === Sync v3 bundle)
+		// Invariant 2: Three-way projection equivalence (SQL === composeTimeline === Sync v3 bundle) + enrichment CAS
 		const timeline = this.vault.loadMeetingTimeline(meetingId)
 		if (timeline.blocks.length > 0) {
 			const composed = composeTimeline(timeline.blocks, timeline.clips)
@@ -548,6 +644,7 @@ export class LiveSessionHarness {
 				turns.map((t) => ({
 					id: t.id,
 					track: t.track,
+					speaker: t.speaker,
 					text: t.text,
 					startMs: t.startMs,
 					endMs: t.endMs,
@@ -560,29 +657,35 @@ export class LiveSessionHarness {
 				pickSyncFields(normalized.turns),
 				'Invariant 2: SQL transcript_turns diverged from Sync v3 normalized bundle',
 			)
-			assert.equal(
-				detail.turns.length,
-				composed.length,
-				`Invariant 2: SQL turns (${detail.turns.length}) !== composeTimeline (${composed.length})`,
+			assert.deepEqual(
+				pickSyncFields(detail.turns),
+				pickSyncFields(composed),
+				'Invariant 2: SQL transcript_turns diverged from composeTimeline(blocks, clips)',
 			)
-			for (let i = 0; i < detail.turns.length; i++) {
-				assert.equal(detail.turns[i]!.id, composed[i]!.id)
-				assert.equal(detail.turns[i]!.text, composed[i]!.text)
-				assert.equal(detail.turns[i]!.track, composed[i]!.track)
+		}
+		for (const turn of detail.turns) {
+			if (turn.translation !== undefined) {
+				assert.ok(
+					turn.translation.trim().length > 0 && turn.text.trim().length > 0,
+					`Invariant 2: invalid translation enrichment CAS on ${turn.id}`,
+				)
+			}
+			if (turn.paralinguistics !== undefined) {
+				assert.ok(
+					turn.endMs - turn.startMs >= 2500,
+					`Invariant 2: paralinguistics enrichment attached to ineligible short turn ${turn.id} (${turn.endMs - turn.startMs}ms)`,
+				)
 			}
 		}
 
-		// Invariant 3: Track-internal monotonicity & user fence immutability
-		const lastStartByTrack: Partial<Record<AudioTrack, number>> = {}
-		for (const turn of detail.turns) {
-			const prev = lastStartByTrack[turn.track]
-			if (prev !== undefined) {
-				assert.ok(
-					turn.startMs >= prev,
-					`Invariant 3: track ${turn.track} startMs regressed (${turn.startMs} < ${prev}) at ${turn.id}`,
-				)
-			}
-			lastStartByTrack[turn.track] = turn.startMs
+		// Invariant 3: Global strict chronological ordering across ALL tracks & user fence immutability
+		for (let i = 1; i < detail.turns.length; i++) {
+			const prev: TranscriptTurn = detail.turns[i - 1]!
+			const cur: TranscriptTurn = detail.turns[i]!
+			assert.ok(
+				cur.startMs >= prev.startMs,
+				`Invariant 3: global chronological order violated (${prev.track}@${prev.startMs}ms -> ${cur.track}@${cur.startMs}ms at ${cur.id})`,
+			)
 		}
 		if (opts.fencedExpectations) {
 			for (const exp of opts.fencedExpectations) {
@@ -594,11 +697,40 @@ export class LiveSessionHarness {
 					exp.speaker,
 					`Invariant 3: fenced turn ${exp.turnId} speaker mutated`,
 				)
+				if (exp.startMs !== undefined) {
+					assert.equal(
+						found.startMs,
+						exp.startMs,
+						`Invariant 3: fenced turn ${exp.turnId} startMs mutated`,
+					)
+				}
+				if (exp.endMs !== undefined) {
+					assert.equal(
+						found.endMs,
+						exp.endMs,
+						`Invariant 3: fenced turn ${exp.turnId} endMs mutated`,
+					)
+				}
 			}
 		}
 
-		// Invariant 4: Cloud audio egress authorization
-		if (journal.hasLocalOnlyPolicy || this.currentPolicy === 'local_only') {
+		// Invariant 4: Per-send cloud audio egress authorization
+		for (const send of this.egress.sends) {
+			assert.equal(
+				send.policyAtSend,
+				'cloud_allowed',
+				`Invariant 4: unauthorized cloud ${send.kind} send (${send.bytes} bytes) under policy=${send.policyAtSend}`,
+			)
+			assert.equal(
+				send.afterLocalOnlyTightening,
+				false,
+				`Invariant 4: cloud ${send.kind} send (${send.bytes} bytes) leaked after mid-meeting local_only tightening`,
+			)
+		}
+		if (
+			!opts.tightenedToLocalOnlyMidMeeting &&
+			(journal.hasLocalOnlyPolicy || this.currentPolicy === 'local_only')
+		) {
 			assert.equal(
 				this.egress.totalCloudBytes(),
 				0,
@@ -610,7 +742,22 @@ export class LiveSessionHarness {
 		if (opts.checkpoint === 'post_drain') {
 			const revisingAnns = detail.annotations.filter((a) => a.status === 'revising')
 			assert.equal(revisingAnns.length, 0, 'Invariant 5: revising annotations must be 0')
+			for (const turn of detail.turns) {
+				const phase = this._orchestrator.turnTracker.getTurnPhase(meetingId, turn.id)
+				assert.notEqual(
+					phase,
+					'calibrating',
+					`Invariant 5: turn ${turn.id} stuck in calibrating after drain`,
+				)
+				assert.notEqual(
+					phase,
+					'translating',
+					`Invariant 5: turn ${turn.id} stuck in translating after drain`,
+				)
+			}
 			const healthy = opts.expectHealthyProviders ?? true
+			const lastNotesReady =
+				this._orchestrator.telemetryGateway.getMeetingDiagnostics(meetingId)?.lastNotesReady
 			if (healthy) {
 				assert.equal(journal.hasUnresolved, false, 'Invariant 5: unresolved gaps must be 0')
 				const activePending = journal.pendingCalibration.filter(
@@ -621,17 +768,46 @@ export class LiveSessionHarness {
 					0,
 					'Invariant 5: pending/retrying calibrations must be 0',
 				)
+				for (const turn of detail.turns) {
+					const phase = this._orchestrator.turnTracker.getTurnPhase(meetingId, turn.id)
+					if (phase !== null) {
+						assert.ok(
+							phase === 'ready' || phase === 'fenced',
+							`Invariant 5: healthy turn ${turn.id} did not converge to ready/fenced (got ${phase})`,
+						)
+					}
+				}
 				assert.equal(
 					Boolean(detail.rosoProgress?.notesStale),
 					false,
 					'Invariant 5: healthy meeting must converge with notesStale=false',
 				)
+				if (lastNotesReady) {
+					assert.equal(lastNotesReady.notesReady, true, 'Invariant 5: notes.ready must be true')
+					assert.equal(
+						lastNotesReady.pendingRecovery,
+						false,
+						'Invariant 5: pendingRecovery must be false on healthy convergence',
+					)
+				}
 			} else if (journal.hasUnresolved || journal.hasPendingCalibration) {
 				assert.equal(
 					Boolean(detail.rosoProgress?.notesStale),
 					true,
 					'Invariant 5: unresolved/failed gaps must keep notesStale=true (pending recovery)',
 				)
+				if (lastNotesReady) {
+					assert.equal(
+						lastNotesReady.notesReady,
+						false,
+						'Invariant 5: incomplete meeting must emit notesReady=false',
+					)
+					assert.equal(
+						lastNotesReady.pendingRecovery,
+						true,
+						'Invariant 5: incomplete meeting must emit pendingRecovery=true',
+					)
+				}
 			}
 		}
 	}

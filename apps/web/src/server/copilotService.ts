@@ -793,197 +793,117 @@ export async function runAskCopilot(
 		if (hasStagedMutations && !ctx.isDiscarded(meetingId)) {
 			await ctx.runWithWriteLock(meetingId, () => {
 				if (ctx.isDiscarded(meetingId)) return
-				const pendingEmits: LiveWsEvent[] = []
-				let committedTx = false
 
-				ctx.vault.runInTransaction(() => {
-					const latest = ctx.vault.getMeeting(meetingId)
-					if (!latest) return
+				const dirtyDocs = [...dirtyDocSlugs]
+					.map((slug) => stagedDocsBySlug.get(slug))
+					.filter((d): d is NonNullable<typeof d> => Boolean(d))
+					.map((d) => ({
+						slug: d.slug,
+						doc: d,
+						expectedRevision: d.revision,
+					}))
 
-					const currentTurnsById = new Map(latest.turns.map((t) => [t.id, t] as const))
-					const currentDocsBySlug = new Map(
-						ctx.vault.listMeetingDocs(meetingId).map((d) => [d.slug, d] as const),
-					)
-
-					const workspaceCasOk =
-						!workspaceTouched || latest.workspace.revision === startWorkspaceRev
-					const notesCasOk = !notesTouched || (latest.notesRevision ?? 0) === startNotesRev
-					const docsCasOk = [...dirtyDocSlugs].every((slug) => {
-						const stagedDoc = stagedDocsBySlug.get(slug)
-						const curDoc = currentDocsBySlug.get(slug)
-						return Boolean(stagedDoc && curDoc && curDoc.revision === stagedDoc.revision)
-					})
-					const metaCasOk =
-						!stagedMetaPatch ||
-						((stagedMetaPatch.title === undefined || latest.title === startTitle) &&
-							(stagedMetaPatch.description === undefined ||
-								(latest.description ?? '') === startDescription) &&
-							(stagedMetaPatch.seriesId === undefined ||
-								(latest.seriesId ?? null) === startSeriesId) &&
-							(stagedMetaPatch.tagIds === undefined ||
-								[...latest.tagIds].sort().join(',') === startTagIdsKey))
-					const speakersCasOk = [...stagedSpeakerUpdates.values()].every((upd) => {
-						const cur = currentTurnsById.get(upd.id)
-						const orig = snapshotTurnsById.get(upd.id)
-						return Boolean(cur && orig && cur.speaker === orig.speaker)
-					})
-					const textsCasOk = [...stagedTextUpdates.values()].every((upd) => {
-						const cur = currentTurnsById.get(upd.id)
-						const orig = snapshotTurnsById.get(upd.id)
-						return Boolean(
-							cur &&
-							orig &&
-							cur.text === orig.text &&
-							(cur.translation ?? null) === (orig.translation ?? null),
-						)
-					})
-					if (
-						!workspaceCasOk ||
-						!notesCasOk ||
-						!docsCasOk ||
-						!metaCasOk ||
-						!speakersCasOk ||
-						!textsCasOk
-					) {
-						return
-					}
-
-					const validSpeakerUpdates = [...stagedSpeakerUpdates.values()].filter((upd) => {
-						const cur = currentTurnsById.get(upd.id)
-						return Boolean(cur && cur.speaker !== upd.speaker)
-					})
-					const validTextUpdates = [...stagedTextUpdates.values()]
-
-					const glossaryAdds: string[] = []
-					for (const term of stagedGlossaryAdds) {
-						ctx.vault.addGlossaryTerm(term)
-						glossaryAdds.push(term)
-					}
-
-					let persistedTurns = latest.turns
-					const transcriptChanged = validSpeakerUpdates.length > 0 || validTextUpdates.length > 0
-					if (validSpeakerUpdates.length > 0) {
-						persistedTurns = ctx.vault.updateTurnSpeakersBatch(meetingId, validSpeakerUpdates, {
-							deferDerived: ctx.isRecordingActive(meetingId),
-							source: 'user',
-						})
-					}
-					if (validTextUpdates.length > 0) {
-						persistedTurns = ctx.vault.updateTurnsTextBatch(meetingId, validTextUpdates, {
-							deferDerived: ctx.isRecordingActive(meetingId),
-							source: 'user',
-						})
-					}
-					if (transcriptChanged || glossaryAdds.length > 0) {
-						pendingEmits.push({
-							type: 'transcript_updated',
-							meetingId,
-							turns: persistedTurns,
-							...(glossaryAdds.length > 0 ? { glossaryAdds } : {}),
-						})
-					}
-					if (transcriptChanged) {
-						const affectedTurnIds = new Set([
-							...validSpeakerUpdates.map((u) => u.id),
-							...validTextUpdates.map((u) => u.id),
-						])
-						syncedSummaryParts.push(
-							locale === 'en'
-								? `transcript (${affectedTurnIds.size} turns)`
-								: `逐字稿（${affectedTurnIds.size} 处）`,
-						)
-					}
-					if (glossaryAdds.length > 0) {
-						syncedSummaryParts.push(locale === 'en' ? 'glossary' : '术语表')
-					}
-
-					if (stagedPersonLinks.size > 0) {
-						for (const personId of stagedPersonLinks) {
-							ctx.vault.linkPersonToMeeting(meetingId, personId)
-						}
-						pendingEmits.push({ type: 'people_updated', people: ctx.vault.listPeople() })
-					}
-
-					if (stagedMetaPatch) {
-						const updatedSummary = ctx.vault.updateMeetingMeta(meetingId, stagedMetaPatch)
-						if (updatedSummary) {
-							pendingEmits.push({ type: 'meeting_status', meeting: updatedSummary })
-							syncedSummaryParts.push(locale === 'en' ? 'meeting metadata' : '会议信息')
-						}
-					}
-
-					if (stagedHotwords.length > 0) {
-						const currentSummary = ctx.vault.getMeetingSummary(meetingId)
-						const prevHotwords = extractAiHotwordsFromMetadata(currentSummary?.metadata)
-						const nextHotwords = mergeMeetingHotwords([stagedHotwords, prevHotwords], 60)
-						const updatedSummary = ctx.vault.updateMeetingAiHotwords(meetingId, nextHotwords)
-						if (updatedSummary)
-							pendingEmits.push({ type: 'meeting_status', meeting: updatedSummary })
-					}
-
-					let committedDocs = 0
-					for (const slug of dirtyDocSlugs) {
-						const stagedDoc = stagedDocsBySlug.get(slug)
-						if (!stagedDoc) continue
-						ctx.vault.putMeetingDoc(meetingId, {
-							slug: stagedDoc.slug,
-							kind: stagedDoc.kind,
-							title: stagedDoc.title,
-							content: stagedDoc.content,
-							source: stagedDoc.source,
-							ifMatchRevision: stagedDoc.revision,
-						})
-						committedDocs += 1
-					}
-					if (committedDocs > 0) {
-						pendingEmits.push({
-							type: 'documents_updated',
-							meetingId,
-							docs: ctx.vault.listMeetingDocSummaries(meetingId),
-						})
-						syncedSummaryParts.push(
-							locale === 'en' ? `${committedDocs} doc(s)` : `会议文档（${committedDocs} 篇）`,
-						)
-					}
-
-					if (workspaceTouched) {
-						ctx.vault.saveWorkspace(meetingId, workspace)
-						pendingEmits.push({
-							type: 'workspace_updated',
-							meetingId,
-							workspace: structuredClone(workspace),
-							...(lastWorkspaceFocusId ? { focusId: lastWorkspaceFocusId } : {}),
-							...(lastWorkspaceToolLabel ? { toolLabel: lastWorkspaceToolLabel } : {}),
-						})
-						syncedSummaryParts.push(locale === 'en' ? 'workspace & entities' : '工作区与实体')
-					}
-
-					if (notesTouched) {
-						ctx.vault.saveNotes(meetingId, notes)
-						pendingEmits.push({ type: 'notes_updated', meetingId, notes })
-						syncedSummaryParts.push(locale === 'en' ? 'post-meeting notes' : '终版纪要')
-					}
-
-					committedTx = true
+				const committed = ctx.timelineStore.commitAtomicCrossAssetRevision({
+					meetingId,
+					source: 'user',
+					fenceReason: 'copilot',
+					requireAllStructuralCas: true,
+					snapshotTurnsById,
+					stagedSpeakerUpdates,
+					stagedTextUpdates,
+					stagedGlossaryAdds,
+					stagedPersonLinks,
+					stagedHotwords:
+						stagedHotwords.length > 0
+							? mergeMeetingHotwords(
+									[
+										stagedHotwords,
+										extractAiHotwordsFromMetadata(ctx.vault.getMeetingSummary(meetingId)?.metadata),
+									],
+									60,
+								)
+							: [],
+					stagedMetaPatch,
+					expectedMetaSnapshot: stagedMetaPatch
+						? {
+								title: startTitle,
+								description: startDescription,
+								seriesId: startSeriesId,
+								tagIdsKey: startTagIdsKey,
+							}
+						: undefined,
+					dirtyDocs,
+					workspaceCommit: workspaceTouched
+						? { workspace, expectedRevision: startWorkspaceRev }
+						: null,
+					notesCommit: notesTouched ? { notes, expectedRevision: startNotesRev } : null,
 				})
 
-				if (committedTx) {
-					const fencedFromCopilot = [
-						...new Set([...stagedSpeakerUpdates.keys(), ...stagedTextUpdates.keys()]),
-					]
-					if (fencedFromCopilot.length > 0) {
-						ctx.timelineStore.publishTurnFenced({
-							meetingId,
-							turnIds: fencedFromCopilot,
-							reason: 'copilot',
-						})
-					}
-					for (const ov of stagedSpeakerOverrides) {
-						ctx.applySessionSpeakerOverride(meetingId, ov.track, ov.rawKey, ov.display)
-					}
-					for (const ev of pendingEmits) {
-						ctx.emitWs(ev)
-					}
+				if (!committed || committed.abortedByCasConflict) {
+					return
+				}
+
+				for (const ov of stagedSpeakerOverrides) {
+					ctx.applySessionSpeakerOverride(meetingId, ov.track, ov.rawKey, ov.display)
+				}
+
+				if (committed.transcriptChanged || committed.glossaryAdds.length > 0) {
+					ctx.emitWs({
+						type: 'transcript_updated',
+						meetingId,
+						turns: committed.persistedTurns,
+						...(committed.glossaryAdds.length > 0 ? { glossaryAdds: committed.glossaryAdds } : {}),
+					})
+				}
+				if (committed.transcriptChanged) {
+					const affectedTurnIds = new Set([
+						...stagedSpeakerUpdates.keys(),
+						...stagedTextUpdates.keys(),
+					])
+					syncedSummaryParts.push(
+						locale === 'en'
+							? `transcript (${affectedTurnIds.size} turns)`
+							: `逐字稿（${affectedTurnIds.size} 处）`,
+					)
+				}
+				if (committed.glossaryAdds.length > 0) {
+					syncedSummaryParts.push(locale === 'en' ? 'glossary' : '术语表')
+				}
+				if (committed.peopleLinked) {
+					ctx.emitWs({ type: 'people_updated', people: ctx.vault.listPeople() })
+				}
+				if (committed.metaSummary) {
+					ctx.emitWs({ type: 'meeting_status', meeting: committed.metaSummary })
+					syncedSummaryParts.push(locale === 'en' ? 'meeting metadata' : '会议信息')
+				}
+				if (committed.hotwordsSummary) {
+					ctx.emitWs({ type: 'meeting_status', meeting: committed.hotwordsSummary })
+				}
+				if (committed.docsSaved.length > 0) {
+					ctx.emitWs({
+						type: 'documents_updated',
+						meetingId,
+						docs: ctx.vault.listMeetingDocSummaries(meetingId),
+					})
+					syncedSummaryParts.push(
+						locale === 'en'
+							? `${committed.docsSaved.length} doc(s)`
+							: `会议文档（${committed.docsSaved.length} 篇）`,
+					)
+				}
+				if (committed.workspaceSaved) {
+					ctx.emitWs({
+						type: 'workspace_updated',
+						meetingId,
+						workspace: structuredClone(workspace),
+						...(lastWorkspaceFocusId ? { focusId: lastWorkspaceFocusId } : {}),
+						...(lastWorkspaceToolLabel ? { toolLabel: lastWorkspaceToolLabel } : {}),
+					})
+					syncedSummaryParts.push(locale === 'en' ? 'workspace & entities' : '工作区与实体')
+				}
+				if (committed.notesSaved) {
+					ctx.emitWs({ type: 'notes_updated', meetingId, notes })
+					syncedSummaryParts.push(locale === 'en' ? 'post-meeting notes' : '终版纪要')
 				}
 			})
 		}

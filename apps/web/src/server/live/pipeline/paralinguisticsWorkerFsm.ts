@@ -244,6 +244,17 @@ export interface ParalinguisticsWorkerControllerOptions {
 	readonly resolveEffectiveDestinationPolicy: (meetingId: string) => AudioDestinationPolicy
 	readonly hasJournalGateForMeeting: (meetingId: string) => boolean
 	readonly isRecordingActive: (meetingId: string) => boolean
+	readonly runWithApiCallLifecycle?: <T>(
+		meta: {
+			meetingId: string
+			sessionEpoch: number
+			lane: 'llm' | 'decision' | 'batch' | 'translation'
+			model: string
+			label: string
+			detail?: string
+		},
+		fn: () => Promise<T>,
+	) => Promise<T>
 	readonly onEmitWs: (event: LiveWsEvent) => void
 	readonly onEmitTelemetry: (entry: Omit<AiTelemetryEntry, 'id' | 'at'> & { id?: string }) => string
 	readonly onRecordUsage: (input: UsageEventInput) => void
@@ -272,10 +283,6 @@ export class ParalinguisticsWorkerController {
 				(ev) => {
 					if (ev.payload.phase === 'discarded') {
 						this.abortMeeting(ev.meetingId)
-						return
-					}
-					if (ev.payload.phase === 'completed') {
-						this.sweepPostMeeting(ev.meetingId, ev.sessionEpoch)
 					}
 				},
 				mailboxOpts,
@@ -457,9 +464,17 @@ export class ParalinguisticsWorkerController {
 
 		try {
 			if (!analyzer || !existsSync(job.wavPath)) return
+			const effectivePolicy = this.opts.resolveEffectiveDestinationPolicy(meetingId)
 			if (
 				job.destinationPolicy === 'local_only' ||
+				effectivePolicy === 'local_only' ||
 				this.opts.timelineStore.vault.hasMeetingLocalOnlyPolicy(meetingId)
+			) {
+				return
+			}
+			if (
+				this.opts.isParalinguisticsEnabled &&
+				!this.opts.isParalinguisticsEnabled({ meetingId, destinationPolicy: effectivePolicy })
 			) {
 				return
 			}
@@ -501,22 +516,36 @@ export class ParalinguisticsWorkerController {
 			}
 			ctrlSet.add(ac)
 
+			const signal = ac.signal
 			let usageMeta: { provider: string; inputTokens?: number; inputBytes?: number } | null = null
 			try {
-				const para = await analyzer({
-					meetingId,
-					destinationPolicy: job.destinationPolicy,
-					wavPath: job.wavPath,
-					startMs: job.startMs,
-					endMs: job.endMs,
-					track: job.track,
-					speaker: job.speaker,
-					text: job.text,
-					signal: ac.signal,
-					onUsage: (info) => {
-						usageMeta = info
-					},
-				})
+				const invokeAnalyzer = () =>
+					analyzer({
+						meetingId,
+						destinationPolicy: effectivePolicy,
+						wavPath: job.wavPath,
+						startMs: job.startMs,
+						endMs: job.endMs,
+						track: job.track,
+						speaker: job.speaker,
+						text: job.text,
+						signal,
+						onUsage: (info) => {
+							usageMeta = info
+						},
+					})
+				const para = this.opts.runWithApiCallLifecycle
+					? await this.opts.runWithApiCallLifecycle(
+							{
+								meetingId,
+								sessionEpoch: job.sessionEpoch,
+								lane: 'decision',
+								model: defaultModel,
+								label: `语调分析 (${job.speaker})`,
+							},
+							invokeAnalyzer,
+						)
+					: await invokeAnalyzer()
 				const latestLane = this.lanes.get(meetingId)
 				if (ac.signal.aborted || !latestLane || latestLane.generation !== job.generation) {
 					this.opts.onEmitTelemetry({

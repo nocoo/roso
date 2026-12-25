@@ -710,31 +710,33 @@ async function runSynthetic45mReplayBudgetGate(): Promise<EvalCheckResult> {
 		const detail = harness.vault.getMeeting(mtgId)
 		const turns = detail?.turns ?? []
 
-		// Gate 1b: 100% short-utterance recall (>= 200ms mic "好" / "可以的")
+		// Gate 1b: 100% 1-to-1 short-utterance recall (>= 200ms mic "好" / "可以的")
 		const micTurns = turns.filter((t) => t.track === 'mic')
+		const usedShortTurnIds = new Set<string>()
 		let recalledShortCount = 0
 		for (const sr of shortResponses) {
 			const targetMs = sr.sec * 1000
 			const expectedToken = sr.kind === 'mic_hao' ? '好' : '可以的'
-			const matched = micTurns.some(
+			const matchedTurn = micTurns.find(
 				(t) =>
+					!usedShortTurnIds.has(t.id) &&
 					t.text.includes(expectedToken) &&
 					t.startMs <= targetMs + 6_000 &&
 					t.endMs >= targetMs - 6_000,
 			)
-			if (matched) recalledShortCount += 1
+			if (matchedTurn) {
+				usedShortTurnIds.add(matchedTurn.id)
+				recalledShortCount += 1
+			}
 		}
 		const shortUtteranceRecall = recalledShortCount / shortResponses.length
 
-		// Gate 2: Non-drain live_batch_calibrate average covered audio span >= 18s
-		const avgLiveBatchAudioSpanSec =
+		// Gate 2: Non-drain live_batch_calibrate average covered audio span >= 18s (unrounded float check)
+		const rawAvgLiveBatchAudioSpanSec =
 			liveBatchAudioSpansSec.length > 0
-				? Number(
-						(
-							liveBatchAudioSpansSec.reduce((sum, v) => sum + v, 0) / liveBatchAudioSpansSec.length
-						).toFixed(2),
-					)
+				? liveBatchAudioSpansSec.reduce((sum, v) => sum + v, 0) / liveBatchAudioSpansSec.length
 				: 0
+		const avgLiveBatchAudioSpanSec = Number(rawAvgLiveBatchAudioSpanSec.toFixed(2))
 
 		// Gate 3: audio_jev calls <= eligible finalized turns * 1.0
 		const eligibleFinalizedTurns = turns.filter((t) => shouldAnalyzeTurnAudio(t)).length
@@ -755,7 +757,7 @@ async function runSynthetic45mReplayBudgetGate(): Promise<EvalCheckResult> {
 			remoteOutageUnresolvedBeforeDrain >= 2 &&
 			shortUtteranceRecall === 1 &&
 			liveBatchAudioSpansSec.length >= 40 &&
-			avgLiveBatchAudioSpanSec >= 18 &&
+			rawAvgLiveBatchAudioSpanSec >= 18 &&
 			paralinguisticsWithinBudget &&
 			crossTrackOutOfOrderCount === 0
 

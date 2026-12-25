@@ -531,6 +531,13 @@ export class StreamSttController {
 		await this.closeTracks(rt, tracks, { flushUsage: options?.flushUsage ?? true })
 	}
 
+	async enforceLocalOnlyPolicy(meetingId: string): Promise<void> {
+		const rt = this.sessions.get(meetingId)
+		if (!rt) return
+		rt.destinationPolicy = 'local_only'
+		await this.closeTracks(rt, ['mic', 'remote'], { flushUsage: false })
+	}
+
 	private async openTrackStream(
 		rt: MeetingStreamSttRuntime,
 		stt: SttProvider,
@@ -567,6 +574,7 @@ export class StreamSttController {
 		if (
 			this.sessions.get(rt.meetingId) !== rt ||
 			rt.tracks[track].streamEpoch !== epoch ||
+			rt.destinationPolicy !== 'cloud_allowed' ||
 			!isTrackEnabledInMode(rt.mode, track) ||
 			rt.sessionPhase === 'paused' ||
 			rt.sessionPhase === 'draining' ||

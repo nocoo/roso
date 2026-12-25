@@ -72,6 +72,9 @@ export class PipelineBus {
 	private pumping = false
 	private roundRobinCursor = 0
 	private idleWaiters: Array<() => void> = []
+	private overflowRehydrateHandler:
+		| ((meetingId: string, moduleId: LiveModuleId, sessionEpoch: number) => void | Promise<void>)
+		| null = null
 
 	constructor(options: PipelineBusOptions) {
 		this.clock = options.clock
@@ -80,6 +83,18 @@ export class PipelineBus {
 		this.maxSliceEvents = options.maxSliceEvents ?? 8
 		this.maxSliceDurationMs = options.maxSliceDurationMs ?? 2
 		this.isEpochActive = options.isEpochActive
+	}
+
+	/**
+	 * Registers the single bus-wide overflow rehydration handler (owned by PipelineSupervisor).
+	 * When set, any persistent mailbox overflow routes exclusively through this handler.
+	 */
+	setOverflowRehydrateHandler(
+		handler:
+			| ((meetingId: string, moduleId: LiveModuleId, sessionEpoch: number) => void | Promise<void>)
+			| null,
+	): void {
+		this.overflowRehydrateHandler = handler
 	}
 
 	private getOrCreateMailbox(
@@ -292,12 +307,16 @@ export class PipelineBus {
 					if (box.overflowDirtyMeetings.size > 0 && box.queue.length < box.rehydrateLowWatermark) {
 						const pendingMeetings = [...box.overflowDirtyMeetings.entries()]
 						box.overflowDirtyMeetings.clear()
-						if (box.onOverflowRehydrate) {
+						const overflowFn = this.overflowRehydrateHandler
+							? (mId: string, epoch: number) =>
+									this.overflowRehydrateHandler!(mId, box.moduleId, epoch)
+							: box.onOverflowRehydrate
+						if (overflowFn) {
 							for (const [mId, epoch] of pendingMeetings) {
 								const discardedEpoch = this.discardedEpochs.get(mId)
 								if (discardedEpoch !== undefined && epoch <= discardedEpoch) continue
 								try {
-									await box.onOverflowRehydrate(mId, epoch)
+									await overflowFn(mId, epoch)
 								} catch (err) {
 									this.reportSubscriberFault(
 										box.moduleId,
@@ -348,11 +367,14 @@ export class PipelineBus {
 				this.roundRobinCursor = (idx + 1) % total
 				return { box, item: box.queue.shift()! }
 			}
-			if (box.overflowDirtyMeetings.size > 0 && box.onOverflowRehydrate) {
+			const overflowFn = this.overflowRehydrateHandler
+				? (mId: string, epoch: number) => this.overflowRehydrateHandler!(mId, box.moduleId, epoch)
+				: box.onOverflowRehydrate
+			if (box.overflowDirtyMeetings.size > 0 && overflowFn) {
 				this.roundRobinCursor = (idx + 1) % total
 				const [mId, epoch] = box.overflowDirtyMeetings.entries().next().value as [string, number]
 				box.overflowDirtyMeetings.delete(mId)
-				void Promise.resolve(box.onOverflowRehydrate(mId, epoch)).catch((err) => {
+				void Promise.resolve(overflowFn(mId, epoch)).catch((err) => {
 					this.reportSubscriberFault(
 						box.moduleId,
 						{

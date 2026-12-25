@@ -222,6 +222,10 @@ export class TrackAdmissionEngine {
 		return Math.max(this.settledThrough, this.bufferedSpeechStartSample ?? this.settledThrough)
 	}
 
+	setDestinationPolicy(policy: AudioDestinationPolicy): void {
+		this.destinationPolicy = policy
+	}
+
 	setDiarizationEnabled(enabled: boolean): AdmittedProposalSpec[] {
 		this.diar.setEnabled(enabled)
 		if (!enabled && this.pendingPieces.length > 0) {
@@ -814,12 +818,7 @@ export class TrackAdmissionEngine {
 				continue
 			}
 			const segEnd = seg.segHi
-			const outcome =
-				!this.hasBatchCalibrator && this.destinationPolicy === 'cloud_allowed'
-					? 'silence'
-					: this.isVerifiedSilence(cursor, segEnd)
-						? 'silence'
-						: 'unresolved'
+			const outcome = this.isVerifiedSilence(cursor, segEnd) ? 'silence' : 'unresolved'
 			out.push(this.buildZeroOutcomeProposal(cursor, segEnd, outcome, isDrain && segEnd >= hi))
 			cursor = segEnd
 		}
@@ -1763,14 +1762,12 @@ export class TrackAdmissionController {
 
 				if (ev.payload.phase === 'sealing') {
 					// Seal active tracks under current captureGeneration BEFORE LifecycleFSM increments it!
+					// Only confirm track sealed AFTER sealRegion() and submitSpecs() succeed so failed seals never advance generation.
 					for (const tr of ['mic', 'remote'] as const) {
 						if (isTrackEnabledInMode(rt.mode, tr)) {
-							try {
-								const specs = rt.engines[tr].sealRegion({ advanceRegion: false })
-								this.submitSpecs(rt, tr, specs, ['recording', 'sealing'])
-							} finally {
-								this.opts.onTrackSealed?.(ev.meetingId, tr, rt.captureGeneration)
-							}
+							const specs = rt.engines[tr].sealRegion({ advanceRegion: false })
+							this.submitSpecs(rt, tr, specs, ['recording', 'sealing'])
+							this.opts.onTrackSealed?.(ev.meetingId, tr, rt.captureGeneration)
 						}
 					}
 					return
@@ -1947,6 +1944,14 @@ export class TrackAdmissionController {
 		if (!rt) return
 		const specs = rt.engines[track].setDiarizationEnabled(enabled)
 		this.submitSpecs(rt, track, specs)
+	}
+
+	setDestinationPolicy(meetingId: string, destinationPolicy: AudioDestinationPolicy): void {
+		const rt = this.sessions.get(meetingId)
+		if (!rt) return
+		rt.destinationPolicy = destinationPolicy
+		rt.engines.mic.setDestinationPolicy(destinationPolicy)
+		rt.engines.remote.setDestinationPolicy(destinationPolicy)
 	}
 
 	advanceDiarObserverEpoch(meetingId: string, track: AudioTrack): void {
