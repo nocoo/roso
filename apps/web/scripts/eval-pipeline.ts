@@ -4,8 +4,15 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type WebSocket from 'ws'
+import { shouldAnalyzeTurnAudio } from '../src/server/audioIntel.ts'
 import { planBatchWindowCommit } from '../src/server/compute/batchWindowPlanner.ts'
 import { TrackAdmissionEngine } from '../src/server/live/realtime/trackAdmissionFsm.ts'
+import {
+	LiveSessionHarness,
+	synthAmbientNoisePcm,
+	synthSilencePcm,
+	synthTonePcm,
+} from '../src/server/live/testing/liveSessionHarness.ts'
 import {
 	compactTurnsForPrompt,
 	MeetingOrchestrator,
@@ -460,10 +467,319 @@ export async function runPipelineEvaluation(): Promise<PipelineEvalReport> {
 		})
 	}
 
+	// Eval-L6: T4 45-Minute Synthetic Dual-Track Replay Budget Gate (docs/07 §8.4.1)
+	{
+		const evalL6 = await runSynthetic45mReplayBudgetGate()
+		checks.push(evalL6)
+	}
+
 	return {
 		passed: checks.every((c) => c.passed),
 		durationMs: Math.round(performance.now() - t0),
 		checks,
+	}
+}
+
+type SyntheticVoiceKind = 'remote' | 'mic_hao' | 'mic_keyi'
+
+interface DecodedBurst {
+	kind: SyntheticVoiceKind
+	startMs: number
+	endMs: number
+}
+
+function decodeSyntheticAudioBuffer(audioBuffer: Buffer): DecodedBurst[] {
+	const pcmBytes = Math.max(0, audioBuffer.byteLength - 44)
+	const totalSamples = Math.floor(pcmBytes / 2)
+	const hopSamples = 800 // 50ms at 16kHz
+	const bursts: DecodedBurst[] = []
+
+	for (let offset = 0; offset < totalSamples; offset += hopSamples) {
+		const len = Math.min(hopSamples, totalSamples - offset)
+		if (len < 160) break
+		let sumSq = 0
+		let crossings = 0
+		let prev = audioBuffer.readInt16LE(44 + offset * 2)
+		sumSq += prev * prev
+		for (let i = 1; i < len; i++) {
+			const s = audioBuffer.readInt16LE(44 + (offset + i) * 2)
+			sumSq += s * s
+			if ((prev >= 0 && s < 0) || (prev < 0 && s >= 0)) crossings += 1
+			prev = s
+		}
+		const rms = Math.sqrt(sumSq / len) / 32768
+		if (rms < 0.04) continue
+		const zcr = crossings / len
+		const kind: SyntheticVoiceKind = zcr < 0.058 ? 'remote' : zcr < 0.089 ? 'mic_hao' : 'mic_keyi'
+		const startMs = Math.round((offset * 1000) / TIMELINE_SAMPLE_RATE)
+		const endMs = Math.round(((offset + len) * 1000) / TIMELINE_SAMPLE_RATE)
+		const prevBurst = bursts[bursts.length - 1]
+		const mergeGapMs = kind === 'remote' ? 600 : 150
+		if (prevBurst && prevBurst.kind === kind && startMs - prevBurst.endMs <= mergeGapMs) {
+			prevBurst.endMs = endMs
+		} else {
+			bursts.push({ kind, startMs, endMs })
+		}
+	}
+
+	return bursts
+}
+
+async function runSynthetic45mReplayBudgetGate(): Promise<EvalCheckResult> {
+	const TOTAL_SECONDS = 45 * 60 // 2700s (45 minutes)
+	const TICK_MS = 500
+	const TOTAL_TICKS = (TOTAL_SECONDS * 1000) / TICK_MS
+
+	// 10 >= 200ms short mic responses ("好" / "可以的") spaced across the 45-minute meeting
+	const shortResponses: Array<{ sec: number; kind: 'mic_hao' | 'mic_keyi'; text: string }> = [
+		{ sec: 180, kind: 'mic_hao', text: '好。' },
+		{ sec: 450, kind: 'mic_keyi', text: '可以的。' },
+		{ sec: 720, kind: 'mic_hao', text: '好。' },
+		{ sec: 990, kind: 'mic_keyi', text: '可以的。' },
+		{ sec: 1260, kind: 'mic_hao', text: '好。' },
+		{ sec: 1530, kind: 'mic_keyi', text: '可以的。' },
+		{ sec: 1800, kind: 'mic_hao', text: '好。' },
+		{ sec: 2070, kind: 'mic_keyi', text: '可以的。' },
+		{ sec: 2340, kind: 'mic_hao', text: '好。' },
+		{ sec: 2550, kind: 'mic_keyi', text: '可以的。' },
+	]
+	const shortResponseByTick = new Map<number, (typeof shortResponses)[number]>()
+	for (const sr of shortResponses) {
+		shortResponseByTick.set(sr.sec * 2, sr)
+	}
+
+	// 2 remote streaming outages strictly > 22s (26s each) with continuous voiced remote audio
+	const remoteOutages: ReadonlyArray<readonly [number, number]> = [
+		[660, 686],
+		[1740, 1766],
+	]
+	const isInRemoteOutage = (sec: number): boolean =>
+		remoteOutages.some(([lo, hi]) => sec >= lo && sec < hi)
+
+	let inLivePhase = true
+	const liveBatchAudioSpansSec: number[] = []
+	const drainBatchAudioSpansSec: number[] = []
+	let batchRequestsDone = 0
+
+	const harness = new LiveSessionHarness({
+		mode: 'dual',
+		destinationPolicy: 'cloud_allowed',
+		batchProviderKind: 'cloud_mai',
+		enableParalinguistics: true,
+		firstTickDelayMs: 480_000,
+		periodicIntervalMs: 480_000,
+		onBatchTranscribe: (req) => {
+			batchRequestsDone += 1
+			const spanSec = req.audioSamples / TIMELINE_SAMPLE_RATE
+			if (inLivePhase) {
+				liveBatchAudioSpansSec.push(spanSec)
+			} else {
+				drainBatchAudioSpansSec.push(spanSec)
+			}
+
+			const bursts = decodeSyntheticAudioBuffer(req.audioBuffer)
+			const phrases: Array<{
+				speaker: number
+				offsetMs: number
+				durationMs: number
+				text: string
+				words: Array<{ text: string; offsetMs: number; durationMs: number }>
+			}> = []
+
+			for (const b of bursts) {
+				if (b.kind === 'mic_hao' || b.kind === 'mic_keyi') {
+					const label = b.kind === 'mic_hao' ? '好。' : '可以的。'
+					const dur = Math.max(200, b.endMs - b.startMs)
+					phrases.push({
+						speaker: 0,
+						offsetMs: b.startMs,
+						durationMs: dur,
+						text: label,
+						words: [{ text: label, offsetMs: b.startMs, durationMs: dur }],
+					})
+					continue
+				}
+				const totalDur = Math.max(800, b.endMs - b.startMs)
+				const sliceCount = Math.max(1, Math.round(totalDur / 10_000))
+				const sliceMs = Math.floor(totalDur / sliceCount)
+				const tokens = ['远端正在', '同步推进', '长会架构', '验证评审。']
+				for (let s = 0; s < sliceCount; s++) {
+					const segStart = b.startMs + s * sliceMs
+					const segEnd = s === sliceCount - 1 ? b.endMs : segStart + sliceMs
+					const segDur = Math.max(400, segEnd - segStart)
+					const wordDur = Math.max(100, Math.floor(segDur / tokens.length))
+					const words = tokens.map((tok, wIdx) => ({
+						text: tok,
+						offsetMs: segStart + wIdx * wordDur,
+						durationMs:
+							wIdx === tokens.length - 1 ? Math.max(100, segDur - wIdx * wordDur) : wordDur,
+					}))
+					phrases.push({
+						speaker: 1,
+						offsetMs: segStart,
+						durationMs: segDur,
+						text: tokens.join(''),
+						words,
+					})
+				}
+			}
+
+			return {
+				provider: 'larky-mai',
+				model: 'MAI-Transcribe-2.5',
+				timingMode: 'exact_word',
+				phrases,
+			}
+		},
+	})
+
+	try {
+		const mtgId = harness.createMeeting({ title: 'Eval-L6 45m Synthetic Replay', mode: 'dual' })
+		await harness.start(mtgId)
+
+		// Pre-allocated PCM chunks to keep 45-minute synthesis fast with minimal heap churn
+		const micAmbient500ms = synthAmbientNoisePcm(8_000, 0.009)
+		const micAmbient250ms = synthAmbientNoisePcm(4_000, 0.009)
+		const micShortHao250ms = synthTonePcm(4_000, 8_500, 0.25)
+		const micShortKeyi250ms = synthTonePcm(4_000, 8_500, 0.31)
+		const remoteVoiced500ms = synthTonePcm(8_000, 7_500, 0.11)
+		const remoteSilence500ms = synthSilencePcm(8_000)
+
+		for (let tick = 0; tick < TOTAL_TICKS; tick++) {
+			const sec = tick * 0.5
+			const shortResp = shortResponseByTick.get(tick)
+
+			if (shortResp) {
+				harness.orchestrator.ingestPcmFrame(
+					mtgId,
+					'mic',
+					shortResp.kind === 'mic_hao' ? micShortHao250ms : micShortKeyi250ms,
+				)
+				harness.orchestrator.ingestPcmFrame(mtgId, 'mic', micAmbient250ms)
+				harness.emitStreamDelta(mtgId, 'mic', shortResp.text)
+			} else {
+				harness.orchestrator.ingestPcmFrame(mtgId, 'mic', micAmbient500ms)
+			}
+
+			// Remote speaks continuously with a brief 1s pause every 28s, plus 2 >22s streaming outages
+			const inOutage = isInRemoteOutage(sec)
+			const inBreathPause = !inOutage && Math.floor(sec) % 28 === 27
+			if (inBreathPause) {
+				harness.orchestrator.ingestPcmFrame(mtgId, 'remote', remoteSilence500ms)
+			} else {
+				harness.orchestrator.ingestPcmFrame(mtgId, 'remote', remoteVoiced500ms)
+				if (!inOutage && tick % 4 === 3) {
+					const endSentence = tick % 8 === 7
+					harness.emitStreamDelta(
+						mtgId,
+						'remote',
+						endSentence ? '长会架构验证评审。' : '远端正在同步推进',
+					)
+				}
+			}
+
+			await harness.clock.advanceBy(TICK_MS)
+			// Yield briefly to libuv threadpool every 15s of simulated time so fs/promises WAV reads finish
+			if (tick % 30 === 29) {
+				await new Promise((r) => setTimeout(r, 1))
+				await harness.clock.drainMicrotasks()
+				harness.clock.drainMacrotasks(256)
+				await harness.clock.drainMicrotasks()
+			}
+		}
+
+		// Let in-flight live calibration settle before entering Draining
+		await harness.flushCalibrationTimers(3, 7_000)
+
+		const preDrainJournal = harness.vault.getCaptureJournalState(mtgId)
+		const micSteadyNoiseFalseGaps = preDrainJournal.unresolved.filter(
+			(u) => u.track === 'mic',
+		).length
+		const remoteOutageUnresolvedBeforeDrain = preDrainJournal.unresolved.filter(
+			(u) => u.track === 'remote',
+		).length
+
+		inLivePhase = false
+		await harness.endMeeting(mtgId)
+
+		harness.assertSessionInvariants(mtgId, {
+			checkpoint: 'post_drain',
+			expectHealthyProviders: true,
+		})
+
+		const detail = harness.vault.getMeeting(mtgId)
+		const turns = detail?.turns ?? []
+
+		// Gate 1b: 100% short-utterance recall (>= 200ms mic "好" / "可以的")
+		const micTurns = turns.filter((t) => t.track === 'mic')
+		let recalledShortCount = 0
+		for (const sr of shortResponses) {
+			const targetMs = sr.sec * 1000
+			const expectedToken = sr.kind === 'mic_hao' ? '好' : '可以的'
+			const matched = micTurns.some(
+				(t) =>
+					t.text.includes(expectedToken) &&
+					t.startMs <= targetMs + 6_000 &&
+					t.endMs >= targetMs - 6_000,
+			)
+			if (matched) recalledShortCount += 1
+		}
+		const shortUtteranceRecall = recalledShortCount / shortResponses.length
+
+		// Gate 2: Non-drain live_batch_calibrate average covered audio span >= 18s
+		const avgLiveBatchAudioSpanSec =
+			liveBatchAudioSpansSec.length > 0
+				? Number(
+						(
+							liveBatchAudioSpansSec.reduce((sum, v) => sum + v, 0) / liveBatchAudioSpansSec.length
+						).toFixed(2),
+					)
+				: 0
+
+		// Gate 3: audio_jev calls <= eligible finalized turns * 1.0
+		const eligibleFinalizedTurns = turns.filter((t) => shouldAnalyzeTurnAudio(t)).length
+		const paralinguisticsCalls = harness.egress.paralinguisticsCalls
+		const paralinguisticsWithinBudget =
+			eligibleFinalizedTurns > 0 && paralinguisticsCalls <= eligibleFinalizedTurns
+
+		// Gate 4: Cross-track out-of-order float-up count === 0
+		let crossTrackOutOfOrderCount = 0
+		for (let i = 1; i < turns.length; i++) {
+			if (turns[i]!.startMs < turns[i - 1]!.startMs) {
+				crossTrackOutOfOrderCount += 1
+			}
+		}
+
+		const passed =
+			micSteadyNoiseFalseGaps === 0 &&
+			remoteOutageUnresolvedBeforeDrain >= 2 &&
+			shortUtteranceRecall === 1 &&
+			liveBatchAudioSpansSec.length >= 40 &&
+			avgLiveBatchAudioSpanSec >= 18 &&
+			paralinguisticsWithinBudget &&
+			crossTrackOutOfOrderCount === 0
+
+		return {
+			id: 'Eval-L6',
+			name: '45m synthetic dual-track replay budget gate (T4)',
+			passed,
+			metrics: {
+				simulatedSeconds: TOTAL_SECONDS,
+				totalFinalTurns: turns.length,
+				micSteadyNoiseFalseGaps,
+				remoteOutageUnresolvedBeforeDrain,
+				shortUtteranceRecall,
+				liveBatchCalls: liveBatchAudioSpansSec.length,
+				drainBatchCalls: drainBatchAudioSpansSec.length,
+				totalBatchCalls: batchRequestsDone,
+				avgLiveBatchAudioSpanSec,
+				eligibleFinalizedTurns,
+				paralinguisticsCalls,
+				crossTrackOutOfOrderCount,
+			},
+		}
+	} finally {
+		await harness.dispose()
 	}
 }
 

@@ -309,7 +309,7 @@ describe('T2 Dual-Bus Semantics & Topology Contract Gates', () => {
 		assert.equal(delivered, 64)
 	})
 
-	it('verifies MeetingOrchestrator runtime bus subscriptions match MODULE_TOPOLOGY_MANIFEST', async () => {
+	it('verifies MeetingOrchestrator runtime bus subscriptions match ALL 17 modules in MODULE_TOPOLOGY_MANIFEST', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'roso-topo-orch-'))
 		const vault = new WorkspaceVault(dir)
 		const orch = new MeetingOrchestrator({
@@ -322,24 +322,6 @@ describe('T2 Dual-Bus Semantics & Topology Contract Gates', () => {
 				assertRuntimeTopologyMatchesManifest({
 					realtimeBus: orch.realtimeBus,
 					pipelineBus: orch.pipelineBus,
-					activeModules: [
-						'SessionLifecycleFSM',
-						'AutoEndGuardFSM',
-						'AudioIngestFSM',
-						'StreamSttFSM',
-						'DiarizerFSM',
-						'LiveStageProjection',
-						'TrackAdmissionFSM',
-						'LiveTranslateFSM',
-						'TimelineStore',
-						'PipelineSupervisor',
-						'TurnLifecycleTracker',
-						'CalibrationWorkerFSM',
-						'StopGapRecoveryFSM',
-						'TranslationWorkerFSM',
-						'ParalinguisticsWorkerFSM',
-						'WorkspaceAgentFSM',
-					],
 				}),
 			)
 		} finally {
