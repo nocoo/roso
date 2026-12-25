@@ -1765,6 +1765,215 @@ describe('CloudSyncEngine two-Mac end-to-end sync', () => {
 			assert.equal(statusBefore.phase, 'error')
 			assert.match(statusBefore.lastError ?? '', /projection diverges from stored turns/)
 			assert.equal(vaultB.getMeeting(driftMtg.id), null)
+
+			// Restore clean speaker so subsequent sync exercises order-only pubSeq healing cleanly
+			;(
+				vaultA as unknown as { db: { prepare: (s: string) => { run: (...a: unknown[]) => void } } }
+			).db
+				.prepare('UPDATE transcript_turns SET speaker = ? WHERE meeting_id = ? AND id = ?')
+				.run('远端-1', driftMtg.id, 't-d1')
+
+			// 7. Order-only cross-track take.asr pubSeq / seq drift self-heals losslessly before upload
+			const orderDriftMtg = vaultA.createMeeting({
+				title: 'Order-Only PubSeq Drift',
+				status: 'completed',
+			})
+			vaultA.admitLiveBlock(orderDriftMtg.id, {
+				block: {
+					track: 'remote',
+					seq: 1,
+					region: 0,
+					first: 0,
+					pcm: [980_000, 1_010_000],
+					pieces: ['Remote first draft.'],
+					est: [[980_000, 1_010_000]],
+				},
+				autoPlan: {
+					base: [0, 1],
+					starts: [{ id: 't-018', at: 0, voice: '远端-1', confidence: 0.9, flags: [] }],
+				},
+				projectedTurns: [
+					{
+						id: 't-018',
+						at: '01:01',
+						track: 'remote',
+						speaker: '远端-1',
+						text: 'Remote first draft.',
+						startMs: 61_440,
+						endMs: 63_000,
+						final: true,
+					},
+				],
+			})
+			vaultA.admitLiveBlock(orderDriftMtg.id, {
+				block: {
+					track: 'mic',
+					seq: 2,
+					region: 0,
+					first: 0,
+					pcm: [992_320, 1_008_000],
+					pieces: ['Interleaved mic reply.'],
+					est: [[992_320, 1_008_000]],
+				},
+				autoPlan: {
+					base: [0, 1],
+					starts: [{ id: 't-019', at: 0, voice: '我', confidence: 0.95, flags: [] }],
+				},
+				projectedTurns: [
+					{
+						id: 't-019',
+						at: '01:02',
+						track: 'mic',
+						speaker: '我',
+						text: 'Interleaved mic reply.',
+						startMs: 62_020,
+						endMs: 63_000,
+						final: true,
+					},
+				],
+			})
+			vaultA.admitLiveBlock(orderDriftMtg.id, {
+				block: {
+					track: 'remote',
+					seq: 3,
+					region: 0,
+					first: 1,
+					pcm: [1_050_000, 1_130_000],
+					pieces: ['Remote second draft.'],
+					est: [[1_050_000, 1_130_000]],
+				},
+				autoPlan: {
+					base: [1, 2],
+					starts: [{ id: 't-020', at: 1, voice: '远端-1', confidence: 0.9, flags: [] }],
+				},
+				projectedTurns: [
+					{
+						id: 't-020',
+						at: '01:05',
+						track: 'remote',
+						speaker: '远端-1',
+						text: 'Remote second draft.',
+						startMs: 65_840,
+						endMs: 70_000,
+						final: true,
+					},
+				],
+			})
+			vaultA.updateTurnEnrichment(orderDriftMtg.id, 't-019', {
+				translation: '穿插的麦克风回复。',
+			})
+
+			// Simulate pre-17d75c1 M->N take.asr lacking pubSeq with colliding transcript_turns.seq
+			const rawDbA = (
+				vaultA as unknown as {
+					db: { prepare: (s: string) => { run: (...a: unknown[]) => void } }
+				}
+			).db
+			const legacyTakePayload = JSON.stringify({
+				base: [0, 2],
+				pcm: [980_000, 1_130_000],
+				pieces: ['Calibrated one.', 'Calibrated two.', 'Calibrated three.'],
+				times: [
+					[983_040, 1_010_000],
+					[1_053_440, 1_090_000],
+					[1_115_520, 1_130_000],
+				],
+				provider: 'mai-batch',
+				turns: [
+					{ id: 't-018', first: 0, after: 1, speaker: '远端-1', voice: '远端-1', refined: true },
+					{ id: 't-020', first: 1, after: 2, speaker: '远端-1', voice: '远端-1', refined: true },
+					{
+						id: 't-auth-0-2',
+						first: 2,
+						after: 3,
+						speaker: '远端-1',
+						voice: '远端-1',
+						refined: true,
+					},
+				],
+			})
+			rawDbA
+				.prepare(
+					`INSERT INTO meeting_timeline_lanes (meeting_id, track, lane, clip_key, basis, payload_json)
+					 VALUES (?, 'remote', 'take.asr', 'asr-win-0-2', 'legacy-basis', ?)`,
+				)
+				.run(orderDriftMtg.id, legacyTakePayload)
+			rawDbA.prepare('DELETE FROM transcript_turns WHERE meeting_id = ?').run(orderDriftMtg.id)
+			const insertLegacyTurn = rawDbA.prepare(
+				`INSERT INTO transcript_turns (
+					meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms,
+					text, translation, is_final, refined, overlap, paralinguistics_json
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, NULL)`,
+			)
+			insertLegacyTurn.run(
+				orderDriftMtg.id,
+				't-018',
+				1,
+				'remote',
+				'远端-1',
+				'01:01',
+				61_440,
+				63_125,
+				'Calibrated one.',
+				null,
+				1,
+			)
+			insertLegacyTurn.run(
+				orderDriftMtg.id,
+				't-019',
+				2,
+				'mic',
+				'我',
+				'01:02',
+				62_020,
+				63_000,
+				'Interleaved mic reply.',
+				'穿插的麦克风回复。',
+				0,
+			)
+			insertLegacyTurn.run(
+				orderDriftMtg.id,
+				't-020',
+				2,
+				'remote',
+				'远端-1',
+				'01:05',
+				65_840,
+				68_125,
+				'Calibrated two.',
+				null,
+				1,
+			)
+			insertLegacyTurn.run(
+				orderDriftMtg.id,
+				't-auth-0-2',
+				3,
+				'remote',
+				'远端-1',
+				'01:09',
+				69_720,
+				70_625,
+				'Calibrated three.',
+				null,
+				1,
+			)
+			vaultA.invalidateLiveContext(orderDriftMtg.id)
+
+			const healedSyncStatus = await engineA.syncNow()
+			assert.equal(healedSyncStatus.phase, 'idle', healedSyncStatus.lastError ?? undefined)
+			assert.equal(healedSyncStatus.pendingCount, 0)
+
+			await engineB.syncNow()
+			const syncedOrderMtg = vaultB.getMeeting(orderDriftMtg.id)
+			assert.ok(syncedOrderMtg)
+			assert.deepEqual(
+				syncedOrderMtg.turns.map((t) => t.id),
+				['t-018', 't-019', 't-020', 't-auth-0-2'],
+			)
+			assert.equal(
+				syncedOrderMtg.turns.find((t) => t.id === 't-019')?.translation,
+				'穿插的麦克风回复。',
+			)
 		} finally {
 			engineA.close()
 			engineB.close()

@@ -503,6 +503,44 @@ export interface SyncedMeetingBundle {
 	blobs: SyncedMeetingBlobRef[]
 }
 
+function syncV3TurnFieldsMatch(exp: TranscriptTurn, got: TranscriptTurn): boolean {
+	return (
+		exp.id === got.id &&
+		exp.track === got.track &&
+		exp.speaker === got.speaker &&
+		exp.text === got.text.trim() &&
+		exp.startMs === got.startMs &&
+		exp.endMs === got.endMs &&
+		Boolean(exp.overlap) === Boolean(got.overlap) &&
+		Boolean(exp.refined) === Boolean(got.refined)
+	)
+}
+
+function hasOrderOnlyTimelineDivergence(
+	composed: readonly TranscriptTurn[],
+	storedTurns: readonly TranscriptTurn[],
+): boolean {
+	if (composed.length === 0 || composed.length !== storedTurns.length) return false
+	if (composed.every((exp, idx) => syncV3TurnFieldsMatch(exp, storedTurns[idx]!))) {
+		return false
+	}
+	const composedById = new Map<string, TranscriptTurn>()
+	for (const exp of composed) {
+		if (composedById.has(exp.id)) return false
+		composedById.set(exp.id, exp)
+	}
+	const seenStoredIds = new Set<string>()
+	for (const got of storedTurns) {
+		if (seenStoredIds.has(got.id)) return false
+		seenStoredIds.add(got.id)
+		const exp = composedById.get(got.id)
+		if (!exp || !syncV3TurnFieldsMatch(exp, got)) {
+			return false
+		}
+	}
+	return true
+}
+
 /**
  * Isolated ingress adapter converting transition-era v2 R2 bundles into native v3 NLE bundles.
  * Strictly validates native v3 bundles before mutation — malformed v3 NEVER silently synthesizes or wipes history.
@@ -734,16 +772,7 @@ export function normalizeIncomingBundleToV3(raw: unknown): SyncedMeetingBundle {
 			for (let i = 0; i < composed.length; i++) {
 				const exp = composed[i]!
 				const got = turns[i]!
-				if (
-					exp.id !== got.id ||
-					exp.track !== got.track ||
-					exp.speaker !== got.speaker ||
-					exp.text !== got.text.trim() ||
-					exp.startMs !== got.startMs ||
-					exp.endMs !== got.endMs ||
-					Boolean(exp.overlap) !== Boolean(got.overlap) ||
-					Boolean(exp.refined) !== Boolean(got.refined)
-				) {
+				if (!syncV3TurnFieldsMatch(exp, got)) {
 					throw new OpenPlatformValidationError(
 						'INCONSISTENT_TIMELINE_PROJECTION',
 						`Sync v3 turn mismatch at index ${i} (${got.id}): projection diverges from stored turns`,
@@ -11843,8 +11872,91 @@ export class WorkspaceVault {
 		return normalized
 	}
 
+	private reconcileOrderOnlyTimelineDivergence(meetingId: string): boolean {
+		const initialTimeline = this.loadMeetingTimeline(meetingId)
+		if (initialTimeline.blocks.length === 0) return false
+		const initialStored = this.loadAllTurns(meetingId)
+		if (
+			!hasOrderOnlyTimelineDivergence(
+				composeTimeline(initialTimeline.blocks, initialTimeline.clips),
+				initialStored,
+			)
+		) {
+			return false
+		}
+
+		let healedTurns: TranscriptTurn[] | null = null
+		let healedMeta: { title: string; dir_name: string } | undefined
+		this.transaction(() => {
+			const { blocks, clips } = this.loadMeetingTimeline(meetingId)
+			if (blocks.length === 0) return
+			const latestStored = this.loadAllTurns(meetingId)
+			if (!hasOrderOnlyTimelineDivergence(composeTimeline(blocks, clips), latestStored)) {
+				return
+			}
+
+			const storedFinalById = new Map(latestStored.map((t) => [t.id, Boolean(t.final)]))
+			this.reconcileGlobalTakePubSeqsInTx(meetingId)
+			const projected = this.composeProjectedTurnsInTx(meetingId, latestStored)
+			this.stmt('DELETE FROM transcript_turns WHERE meeting_id = ?').run(meetingId)
+			const insertFullTurn = this.stmt(
+				`INSERT INTO transcript_turns (
+					meeting_id, id, seq, track, speaker, at_clock, start_ms, end_ms,
+					text, translation, is_final, refined, overlap, paralinguistics_json
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			for (let idx = 0; idx < projected.length; idx++) {
+				const pt = projected[idx]!
+				const isFinal = storedFinalById.get(pt.id) ?? Boolean(pt.final)
+				insertFullTurn.run(
+					meetingId,
+					pt.id,
+					idx + 1,
+					pt.track,
+					pt.speaker,
+					pt.at,
+					pt.startMs,
+					pt.endMs,
+					pt.text,
+					pt.translation ?? null,
+					isFinal ? 1 : 0,
+					pt.refined ? 1 : 0,
+					pt.overlap ? 1 : 0,
+					pt.paralinguistics ? JSON.stringify(pt.paralinguistics) : null,
+				)
+			}
+			const lastText = projected[projected.length - 1]?.text
+			if (lastText) {
+				this.stmt('UPDATE meetings SET snippet = ? WHERE id = ?').run(
+					lastText.slice(0, 90),
+					meetingId,
+				)
+			}
+			this.ftsDirtyMeetings.delete(meetingId)
+			this.refreshFtsForMeeting(meetingId)
+			this.invalidateLiveContext(meetingId)
+			healedTurns = projected
+			healedMeta = this.stmt('SELECT title, dir_name FROM meetings WHERE id = ?').get(meetingId) as
+				{ title: string; dir_name: string } | undefined
+		})
+
+		if (healedTurns && healedMeta) {
+			const dir = this.meetingDir(healedMeta.dir_name)
+			if (existsSync(dir)) {
+				atomicWriteFileSync(
+					join(dir, 'transcript.md'),
+					serializeTranscriptToMarkdown(healedMeta.title, healedTurns),
+				)
+			}
+			this.transcriptMdDirtyMeetings.delete(meetingId)
+			return true
+		}
+		return false
+	}
+
 	exportMeetingBundle(meetingId: string): SyncedMeetingBundle | null {
 		this.flushDerivedMeetingState(meetingId)
+		this.reconcileOrderOnlyTimelineDivergence(meetingId)
 		const detail = this.getMeeting(meetingId)
 		if (!detail) return null
 		const {
