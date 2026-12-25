@@ -325,6 +325,11 @@ describe('T2 Dual-Bus Semantics & Topology Contract Gates', () => {
 					activeModules: [
 						'SessionLifecycleFSM',
 						'AutoEndGuardFSM',
+						'AudioIngestFSM',
+						'StreamSttFSM',
+						'DiarizerFSM',
+						'LiveStageProjection',
+						'TrackAdmissionFSM',
 						'LiveTranslateFSM',
 						'TurnLifecycleTracker',
 						'TranslationWorkerFSM',

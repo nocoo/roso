@@ -185,6 +185,22 @@ export function isAcousticSilenceFromBins(
 	)
 }
 
+export function computeRawPcmEnergy(pcm: Int16Array): { rms: number; peak: number } {
+	if (pcm.length === 0) return { rms: 0, peak: 0 }
+	let sumSq = 0
+	let peak = 0
+	for (let i = 0; i < pcm.length; i++) {
+		const v = pcm[i]! / 32768
+		sumSq += v * v
+		const a = v < 0 ? -v : v
+		if (a > peak) peak = a
+	}
+	return {
+		rms: Math.sqrt(sumSq / pcm.length),
+		peak,
+	}
+}
+
 export function isAcousticSilenceFromPcm16(
 	pcm: Int16Array,
 	options?: {
@@ -200,18 +216,11 @@ export function isAcousticSilenceFromPcm16(
 		const end = Math.min(pcm.length, off + frameSamples)
 		const len = end - off
 		if (len <= 0) continue
-		let sumSq = 0
-		let peak = 0
-		for (let i = off; i < end; i++) {
-			const v = pcm[i]! / 32768
-			sumSq += v * v
-			const a = v < 0 ? -v : v
-			if (a > peak) peak = a
-		}
+		const { rms, peak } = computeRawPcmEnergy(pcm.subarray(off, end))
 		bins.push({
 			lo: off,
 			hi: end,
-			rms: Math.sqrt(sumSq / len),
+			rms,
 			peak,
 		})
 	}

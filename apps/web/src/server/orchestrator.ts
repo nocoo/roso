@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import WebSocket from 'ws'
 import { OpenPlatformConflictError, OpenPlatformNotFoundError } from '../shared/contextSections.ts'
 import {
 	clampLiveTranslateVolume,
@@ -94,9 +93,7 @@ import {
 	type CalibratedTurnsEvent,
 	computeCaptureWindowHash,
 	type LiveBatchProvider,
-	type LiveStageCaption,
 	MeetingBatchCoordinator,
-	type PublishedWindowEvent,
 } from './liveBatchCommitter.ts'
 import type { LiveTranslateStreamCallbacks, LiveTranslateStreamSession } from './liveTranslate.ts'
 import { type ClockPort, SystemClock } from './live/bus/clock.ts'
@@ -107,37 +104,35 @@ export { hasFarewellSignal }
 import { SessionLifecycleController } from './live/control/sessionLifecycleFsm.ts'
 import { LegacyCoordinatorEventBridge } from './live/pipeline/legacyCoordinatorBridge.ts'
 import { ParalinguisticsWorkerController } from './live/pipeline/paralinguisticsWorkerFsm.ts'
-import { TimelineStore } from './live/pipeline/timelineStore.ts'
+import { type SettledRealtimeProposalResult, TimelineStore } from './live/pipeline/timelineStore.ts'
 import { TranslationWorkerController } from './live/pipeline/translationWorkerFsm.ts'
 import { TurnLifecycleTracker } from './live/pipeline/turnLifecycleTracker.ts'
-import { LiveTranslateController } from './live/realtime/liveTranslateFsm.ts'
+import { AudioIngestController, isTrackEnabledInMode } from './live/realtime/audioIngestFsm.ts'
+import { DiarizerController } from './live/realtime/diarizerFsm.ts'
 import {
+	type LiveStageCaption,
+	LiveStageProjectionController,
+} from './live/realtime/liveStageProjection.ts'
+import { LiveTranslateController } from './live/realtime/liveTranslateFsm.ts'
+import { StreamSttController } from './live/realtime/streamSttFsm.ts'
+import { TrackAdmissionController } from './live/realtime/trackAdmissionFsm.ts'
+import {
+	BatchSttError,
 	type LlmProvider,
 	type LlmToolCall,
 	type LlmToolDefinition,
 	LlmToolLoopError,
-	type SttCloseInfo,
 	type SttProvider,
-	type SttStreamSession,
-	type SttTranscriptEvent,
 } from './providers.ts'
 import {
-	composeTimeline,
-	computeClipBasis,
 	type CutPlan,
 	estimatePieceSpans,
 	type MediaBlock,
 	msToSamples,
-	planContinuousTrackCuts,
 	type SampleSpan,
 	type TimelineClip,
 	tokenizeLosslessPieces,
 } from './timeline.ts'
-import {
-	type AdmittedMediaBatch,
-	TrackCaptureController,
-	type TrackCaptionSnapshot,
-} from './trackCapture.ts'
 import type { LlmTokenUsage } from './usageStats.ts'
 import type { WorkspaceVault } from './vault.ts'
 import {
@@ -148,7 +143,7 @@ import {
 	TAXONOMY_MANAGEMENT_TOOLS,
 	type TaxonomyChangeSignal,
 } from './vaultAi.ts'
-import { computePcmRmsLevel, IncrementalWavWriter, readWavDurationMs } from './wavWriter.ts'
+import { IncrementalWavWriter, readWavDurationMs } from './wavWriter.ts'
 
 export const WORKSPACE_SYSTEM_PROMPT = [
 	'You are Rosō, a single-writer meeting workspace intelligence engine.',
@@ -1637,83 +1632,29 @@ const DEFAULT_IDLE_CHECK_INTERVAL_MS = 5_000
 const DEFAULT_AI_END_SILENCE_MS = 8_000
 const DEFAULT_AI_AUTO_END_COUNTDOWN_MS = 20_000
 const DEFAULT_AI_AUTO_END_COOLDOWN_MS = 120_000
-const AI_END_SPEECH_RMS_THRESHOLD = 0.025
 const AI_END_CANCEL_SPEECH_FRAMES = 4
 const DEFAULT_STT_RECONNECT_BASE_MS = 500
 const MAX_STT_RECONNECT_ATTEMPTS = 8
-const MAX_PENDING_RECONNECT_FRAMES = 60
-
-interface PendingPcmFrame {
-	pcm16: Int16Array
-	endMs: number
-}
 
 interface ActiveSession {
 	meetingId: string
 	sessionEpoch: number
 	captureGeneration: number
 	destinationPolicy: AudioDestinationPolicy
-	inputMuted: Record<AudioTrack, boolean>
-	streamingJournaledThrough: Record<AudioTrack, number>
 	batchCoordinator: MeetingBatchCoordinator | null
 	mode: RecordingMode
-	helperStreamMode: RecordingMode
-	helperPlaybackSupported: boolean
 	startedAtMs: number
 	accumulatedMs: number
 	paused: boolean
-	micWriter: IncrementalWavWriter | null
-	remoteWriter: IncrementalWavWriter | null
-	micStt: SttStreamSession | null
-	remoteStt: SttStreamSession | null
-	micReconnecting: boolean
-	remoteReconnecting: boolean
-	micReconnectAttempts: number
-	remoteReconnectAttempts: number
-	micPendingPcm: PendingPcmFrame[]
-	remotePendingPcm: PendingPcmFrame[]
-	sttReconnectTimers: Set<ReturnType<typeof setTimeout>>
-	helperWs: WebSocket | null
-	helperReconnectTimer: ReturnType<typeof setTimeout> | null
-	helperReconnectAttempts: number
-	mockPulseTimer: ReturnType<typeof setInterval> | null
-	micLevel: number
-	remoteLevel: number
-	lastLevelEmitMs: number
 	turnSeq: number
-	blockSeq: number
-	captures: Record<AudioTrack, TrackCaptureController>
-	streamEpoch: Record<AudioTrack, number>
-	diarEpoch: number
 	dirtyTurnsSinceTick: number
 	periodicTimer: ReturnType<typeof setTimeout> | null
 	hasRunFirstTick: boolean
 	nextTickAtMs: number
 	diarTrack: AudioTrack
-	diarizer: DiarizationStreamClient | null
-	diarReconnectAttempts: number
 	speakerOverrides: Record<AudioTrack, Map<string, string>>
 	lastRawSpeakerByTrack: Partial<Record<AudioTrack, string>>
 	lastRemoteInterim: { text: string; updatedAtMs: number } | null
-	sttUsage: Record<
-		AudioTrack,
-		{
-			audioMs: number
-			inputBytes: number
-			outputChars: number
-			sessionsOpened: number
-			errors: number
-			provider: string
-			model: string
-		}
-	>
-	diarUsage: {
-		audioMs: number
-		inputBytes: number
-		sessionsOpened: number
-		errors: number
-		model: string
-	}
 }
 
 interface AiQueueState {
@@ -1807,12 +1748,18 @@ export class MeetingOrchestrator {
 	readonly pipelineBus: PipelineBus
 	readonly sessionLifecycle: SessionLifecycleController
 	readonly autoEndGuard: AutoEndGuardController
+	readonly audioIngest: AudioIngestController
+	readonly streamStt: StreamSttController
+	readonly diarizer: DiarizerController
+	readonly liveStage: LiveStageProjectionController
+	readonly trackAdmission: TrackAdmissionController
 	readonly timelineStore: TimelineStore
 	readonly turnTracker: TurnLifecycleTracker
 	readonly liveTranslate: LiveTranslateController
 	readonly translationWorker: TranslationWorkerController
 	readonly paralinguisticsWorker: ParalinguisticsWorkerController
 	private readonly legacyBridge: LegacyCoordinatorEventBridge
+	private readonly localOnlyRecoveryTasks = new Map<string, Promise<void>>()
 	private readonly getStt: () => SttProvider
 	private readonly getBatchStt?: () => Pick<
 		SttProvider,
@@ -1947,18 +1894,8 @@ export class MeetingOrchestrator {
 	setInputMuted(meetingId: string, track: AudioTrack, muted: boolean): boolean {
 		const session = this.sessions.get(meetingId)
 		if (!session) return false
-		session.inputMuted[track] = muted
+		this.audioIngest.setInputMuted(meetingId, track, muted)
 		this.liveTranslate.notifyTrackMuteChanged(meetingId, track, muted)
-		if (muted) {
-			if (track === 'mic') session.micLevel = 0
-			else session.remoteLevel = 0
-			this.emit({
-				type: 'audio_level',
-				meetingId,
-				mic: session.micLevel,
-				remote: session.remoteLevel,
-			})
-		}
 		return true
 	}
 
@@ -2026,10 +1963,7 @@ export class MeetingOrchestrator {
 	refreshSessionHotwords(meetingId: string): string[] {
 		const detail = this.vault.getMeeting(meetingId)
 		const hotwords = this.buildMeetingHotwords(detail)
-		const session = this.sessions.get(meetingId)
-		if (session) {
-			session.micStt?.updateHotwords?.(hotwords)
-			session.remoteStt?.updateHotwords?.(hotwords)
+		if (this.sessions.has(meetingId)) {
 			this.timelineStore.publishHotwordsUpdated(meetingId, hotwords)
 		}
 		return hotwords
@@ -2342,6 +2276,7 @@ export class MeetingOrchestrator {
 			clock: this.clock,
 			realtimeBus: this.realtimeBus,
 			pipelineBus: this.pipelineBus,
+			barrierMaxWaitMs: this.batchBarrierMaxWaitMs,
 			getSessionEpoch: (mId) =>
 				this.sessions.get(mId)?.sessionEpoch ??
 				this.sessionLifecycle.getState(mId)?.sessionEpoch ??
@@ -2375,6 +2310,132 @@ export class MeetingOrchestrator {
 				this.emitTelemetry(entry)
 			},
 		})
+		this.audioIngest = new AudioIngestController({
+			clock: this.clock,
+			realtimeBus: this.realtimeBus,
+			helperWsUrl: this.helperWsUrl,
+			mockAutoPulseMs: this.mockAutoPulseMs,
+			reconnectBaseMs: this.sttReconnectBaseMs,
+			getSttId: () => this.getStt().id,
+			isHelperPlaybackAvailable: this.isHelperPlaybackAvailable,
+			isCaptureTokenActive: (mId, gen) => {
+				const token = this.activeCaptures.get(mId)
+				return Boolean(token && token.generation === gen && token.phase === 'recording')
+			},
+			hasLocalOnlyPolicy: (mId) => this.vault.hasMeetingLocalOnlyPolicy(mId),
+			resolveAudioPath: (mId, track) => {
+				const sum = this.vault.getMeetingSummary(mId)
+				return sum ? this.vault.audioPath(sum.dirName, track) : null
+			},
+			onHelperPlaybackReadyChanged: (mId, ready) => {
+				this.liveTranslate.notifyHelperReadyChanged(mId, ready)
+			},
+			onWriterOpened: (mId, track, samplesWritten) => {
+				this.trackAdmission.syncCursor(mId, track, samplesWritten)
+				this.diarizer.syncWrittenCursor(mId, track, samplesWritten)
+				this.sessions.get(mId)?.batchCoordinator?.buffers[track].syncCursor(samplesWritten)
+			},
+			onAfterPcmWritten: ({ meetingId: mId, track, pcm16, hiSample, muted }) => {
+				this.sessions.get(mId)?.batchCoordinator?.recordExternalPcm(track, pcm16, hiSample, muted)
+			},
+			onWavWriteFault: (fault) => {
+				this.pipelineBus.publish(
+					{
+						meetingId: fault.meetingId,
+						sessionEpoch: fault.sessionEpoch,
+						type: 'telemetry.fault',
+						payload: {
+							module: 'AudioIngestFSM',
+							bus: 'realtime',
+							critical: true,
+							error: `${fault.track}: ${fault.error}`,
+						},
+					},
+					'BusFaultIsolation',
+				)
+			},
+			onEmitWs: (ev) => this.emit(ev),
+			onEmitTelemetry: (entry) => {
+				this.emitTelemetry(entry)
+			},
+		})
+		this.streamStt = new StreamSttController({
+			clock: this.clock,
+			realtimeBus: this.realtimeBus,
+			reconnectBaseMs: this.sttReconnectBaseMs,
+			maxReconnectAttempts: this.maxSttReconnectAttempts,
+			getSttProvider: () => this.getStt(),
+			getMeetingLanguage: () => undefined,
+			onTranscriptActivity: (mId) => {
+				const sess = this.sessions.get(mId)
+				if (sess) this.markTranscriptActivity(sess)
+			},
+			onEmitTelemetry: (entry) => {
+				this.emitTelemetry(entry)
+			},
+			onRecordUsage: (u) => this.recordUsage(u),
+		})
+		this.diarizer = new DiarizerController({
+			realtimeBus: this.realtimeBus,
+			getDiarizationClient: this.getDiarizationClient,
+			onDiarEnabledChanged: (mId, track, enabled) => {
+				this.trackAdmission.setDiarizationEnabled(mId, track, enabled)
+				this.sessions.get(mId)?.batchCoordinator?.setDiarizationEnabled(track, enabled)
+			},
+			onDiarObserverEpochAdvanced: (mId, track) => {
+				this.sessions.get(mId)?.batchCoordinator?.advanceDiarObserverEpoch(track)
+				const sess = this.sessions.get(mId)
+				if (sess) sess.lastRawSpeakerByTrack[track] = ''
+			},
+			onAfterDiarBatch: ({ meetingId: mId, track, rawBatch, speakerHint }) => {
+				const sess = this.sessions.get(mId)
+				if (!sess) return
+				sess.batchCoordinator?.pushDiarBatch(track, rawBatch)
+				if (speakerHint) {
+					sess.lastRawSpeakerByTrack[track] = speakerHint
+				}
+			},
+			onEmitTelemetry: (entry) => {
+				this.emitTelemetry(entry)
+			},
+			onRecordUsage: (u) => this.recordUsage(u),
+		})
+		this.liveStage = new LiveStageProjectionController({
+			clock: this.clock,
+			realtimeBus: this.realtimeBus,
+			onStageCaptionUpdated: ({ meetingId: mId, track, caption, hadCaptionBefore, fallback }) => {
+				const sess = this.sessions.get(mId)
+				if (!sess || this.discarded.has(mId)) return
+				if (caption) {
+					this.emitLiveStageCaption(sess, track, caption, fallback)
+				} else if (hadCaptionBefore) {
+					if (track === 'remote') sess.lastRemoteInterim = null
+					const detail = this.vault.getMeeting(mId)
+					if (detail) {
+						this.emit({
+							type: 'transcript_updated',
+							meetingId: mId,
+							turns: detail.turns,
+							tails: [{ track, turn: null }],
+						})
+					}
+				}
+			},
+		})
+		this.trackAdmission = new TrackAdmissionController({
+			realtimeBus: this.realtimeBus,
+			timelineStore: this.timelineStore,
+			hasBatchCalibrator: (_mId, policy) =>
+				policy === 'cloud_allowed' && this.resolveLiveBatchProvider(policy, this.getStt()) !== null,
+			getExternalDiarTracker: (mId, track) => this.diarizer.getTracker(mId, track),
+			onTrackSealed: (mId, track, captureGeneration) => {
+				this.sessionLifecycle.dispatch(mId, {
+					type: 'cmd.track_sealed',
+					track,
+					captureGeneration,
+				})
+			},
+		})
 		this.liveTranslate = new LiveTranslateController({
 			clock: this.clock,
 			realtimeBus: this.realtimeBus,
@@ -2383,19 +2444,7 @@ export class MeetingOrchestrator {
 				? (input) => options.createLiveTranslateSession!(input)
 				: undefined,
 			isCloudAudioAllowed: (mId) => this.vault.isCloudAudioAllowedForMeeting(mId),
-			sendHelperBinary: (mId, payload) => {
-				const sess = this.sessions.get(mId)
-				if (
-					!sess ||
-					!sess.helperWs ||
-					sess.helperWs.readyState !== WebSocket.OPEN ||
-					!sess.helperPlaybackSupported
-				) {
-					return false
-				}
-				sess.helperWs.send(payload)
-				return true
-			},
+			sendHelperBinary: (mId, payload) => this.audioIngest.sendHelperBinary(mId, payload),
 			onBrowserAudio: options.onLiveTranslateAudio,
 			onEmitWs: (ev) => this.emit(ev),
 			onEmitTelemetry: (entry) => this.emitTelemetry(entry),
@@ -2449,25 +2498,6 @@ export class MeetingOrchestrator {
 			clearTimeout(session.periodicTimer)
 			session.periodicTimer = null
 		}
-	}
-
-	private clearSttReconnectTimers(session: ActiveSession): void {
-		for (const timer of session.sttReconnectTimers) {
-			clearTimeout(timer)
-		}
-		session.sttReconnectTimers.clear()
-		session.micReconnecting = false
-		session.remoteReconnecting = false
-		session.micPendingPcm.length = 0
-		session.remotePendingPcm.length = 0
-	}
-
-	private clearHelperReconnectTimer(session: ActiveSession): void {
-		if (session.helperReconnectTimer) {
-			clearTimeout(session.helperReconnectTimer)
-			session.helperReconnectTimer = null
-		}
-		session.helperReconnectAttempts = 0
 	}
 
 	private markTranscriptActivity(session: ActiveSession): void {
@@ -2784,60 +2814,6 @@ export class MeetingOrchestrator {
 		}
 	}
 
-	private flushSttUsage(session: ActiveSession, targetTrack?: AudioTrack): void {
-		const tracks: AudioTrack[] = targetTrack ? [targetTrack] : ['mic', 'remote']
-		for (const track of tracks) {
-			const acc = session.sttUsage[track]
-			if (
-				acc.sessionsOpened === 0 &&
-				acc.audioMs === 0 &&
-				acc.outputChars === 0 &&
-				acc.errors === 0
-			) {
-				continue
-			}
-			const snapshot = { ...acc }
-			acc.audioMs = 0
-			acc.inputBytes = 0
-			acc.outputChars = 0
-			acc.sessionsOpened = 0
-			acc.errors = 0
-			this.recordUsage({
-				meetingId: session.meetingId,
-				category: 'stt_stream',
-				operation: `stream_${track}`,
-				provider: snapshot.provider,
-				model: snapshot.model,
-				status: snapshot.errors > 0 && snapshot.outputChars === 0 ? 'error' : 'ok',
-				requestCount: Math.max(1, snapshot.sessionsOpened),
-				outputChars: snapshot.outputChars,
-				audioMs: snapshot.audioMs,
-				inputBytes: snapshot.inputBytes,
-			})
-		}
-	}
-
-	private flushDiarUsage(session: ActiveSession): void {
-		const acc = session.diarUsage
-		if (acc.sessionsOpened === 0 && acc.audioMs === 0 && acc.errors === 0) return
-		const snapshot = { ...acc }
-		acc.audioMs = 0
-		acc.inputBytes = 0
-		acc.sessionsOpened = 0
-		acc.errors = 0
-		this.recordUsage({
-			meetingId: session.meetingId,
-			category: 'diarization',
-			operation: `diarize_${session.diarTrack}`,
-			provider: 'kiwy',
-			model: snapshot.model,
-			status: snapshot.errors > 0 && snapshot.audioMs === 0 ? 'error' : 'ok',
-			requestCount: Math.max(1, snapshot.sessionsOpened),
-			audioMs: snapshot.audioMs,
-			inputBytes: snapshot.inputBytes,
-		})
-	}
-
 	isRecording(meetingId: string): boolean {
 		const s = this.sessions.get(meetingId)
 		return Boolean(s && !s.paused)
@@ -2967,118 +2943,107 @@ export class MeetingOrchestrator {
 				destinationPolicy,
 			})
 
-			const initialBlockSeq = this.vault.getMaxMediaBlockSeq(meetingId)
-			const allocateBlockSeq = () => {
-				const dbMax = this.vault.getMaxMediaBlockSeq(meetingId)
-				createdSession.blockSeq = Math.max(createdSession.blockSeq, dbMax) + 1
-				return createdSession.blockSeq
-			}
+			const micInitialRegion = this.vault.getTrackNextRegion(meetingId, 'mic')
+			const remoteInitialRegion = this.vault.getTrackNextRegion(meetingId, 'remote')
+			const micReconciled = this.timelineStore.reconcileStartupTrackJournal({
+				meetingId,
+				track: 'mic',
+				initialWavSamples: micWriter?.samplesWritten ?? 0,
+				initialRegion: micInitialRegion,
+				destinationPolicy,
+			})
+			const remoteReconciled = this.timelineStore.reconcileStartupTrackJournal({
+				meetingId,
+				track: 'remote',
+				initialWavSamples: remoteWriter?.samplesWritten ?? 0,
+				initialRegion: remoteInitialRegion,
+				destinationPolicy,
+			})
+
 			const createdSession: ActiveSession = {
 				meetingId,
 				sessionEpoch,
 				captureGeneration: captureToken.generation,
 				destinationPolicy,
-				inputMuted: { mic: false, remote: false },
-				streamingJournaledThrough: {
-					mic: micWriter?.samplesWritten ?? 0,
-					remote: remoteWriter?.samplesWritten ?? 0,
-				},
 				batchCoordinator: null,
 				mode: detail.mode,
-				helperStreamMode: detail.mode,
-				helperPlaybackSupported: Boolean(this.isHelperPlaybackAvailable?.()),
 				startedAtMs: Date.now(),
 				accumulatedMs,
 				paused: false,
-				micWriter,
-				remoteWriter,
-				micStt: null,
-				remoteStt: null,
-				micReconnecting: false,
-				remoteReconnecting: false,
-				micReconnectAttempts: 0,
-				remoteReconnectAttempts: 0,
-				micPendingPcm: [],
-				remotePendingPcm: [],
-				sttReconnectTimers: new Set(),
-				helperWs: null,
-				helperReconnectTimer: null,
-				helperReconnectAttempts: 0,
-				mockPulseTimer: null,
-				micLevel: 0,
-				remoteLevel: 0,
-				lastLevelEmitMs: 0,
 				turnSeq: maxTurnSeq,
-				blockSeq: initialBlockSeq,
-				captures: {
-					mic: new TrackCaptureController({
-						track: 'mic',
-						initialSamples: micWriter?.samplesWritten ?? 0,
-						initialNextPiece: this.vault.getTrackNextPieceIndex(meetingId, 'mic'),
-						initialRegion: this.vault.getTrackNextRegion(meetingId, 'mic'),
-						diarizationEnabled: false,
-						nextBlockSeq: allocateBlockSeq,
-						getMinNextPiece: () => this.vault.getTrackNextPieceIndex(meetingId, 'mic'),
-					}),
-					remote: new TrackCaptureController({
-						track: 'remote',
-						initialSamples: remoteWriter?.samplesWritten ?? 0,
-						initialNextPiece: this.vault.getTrackNextPieceIndex(meetingId, 'remote'),
-						initialRegion: this.vault.getTrackNextRegion(meetingId, 'remote'),
-						diarizationEnabled: false,
-						nextBlockSeq: allocateBlockSeq,
-						getMinNextPiece: () => this.vault.getTrackNextPieceIndex(meetingId, 'remote'),
-					}),
-				},
-				streamEpoch: { mic: 0, remote: 0 },
-				diarEpoch: 0,
 				dirtyTurnsSinceTick: 0,
 				periodicTimer: null,
 				hasRunFirstTick: detail.turns.length > 0 || detail.workspace.timelineNodes.length > 0,
 				nextTickAtMs: 0,
 				diarTrack: detail.mode === 'mic' ? 'mic' : 'remote',
-				diarizer: null,
-				diarReconnectAttempts: 0,
 				speakerOverrides: { mic: new Map(), remote: new Map() },
 				lastRawSpeakerByTrack: {},
 				lastRemoteInterim: null,
-				sttUsage: {
-					mic: {
-						audioMs: 0,
-						inputBytes: 0,
-						outputChars: 0,
-						sessionsOpened: 0,
-						errors: 0,
-						provider: stt.id,
-						model: stt.modelName ?? stt.id,
-					},
-					remote: {
-						audioMs: 0,
-						inputBytes: 0,
-						outputChars: 0,
-						sessionsOpened: 0,
-						errors: 0,
-						provider: stt.id,
-						model: stt.modelName ?? stt.id,
-					},
-				},
-				diarUsage: {
-					audioMs: 0,
-					inputBytes: 0,
-					sessionsOpened: 0,
-					errors: 0,
-					model: 'nemotron-3-8bit',
-				},
 			}
 			session = createdSession
-			const useLiveBatch =
-				destinationPolicy === 'local_only' ||
+
+			this.registerSessionTimelineHooks(createdSession, {
+				mic: { region: micInitialRegion, watermark: micReconciled.settledThrough },
+				remote: { region: remoteInitialRegion, watermark: remoteReconciled.settledThrough },
+			})
+
+			this.audioIngest.initMeeting({
+				meetingId,
+				sessionEpoch,
+				captureGeneration: captureToken.generation,
+				mode: detail.mode,
+				destinationPolicy,
+				writers: { mic: micWriter, remote: remoteWriter },
+			})
+			this.streamStt.initMeeting({
+				meetingId,
+				sessionEpoch,
+				mode: detail.mode,
+				destinationPolicy,
+				hotwords,
+				initialSamples: {
+					mic: micWriter?.samplesWritten ?? 0,
+					remote: remoteWriter?.samplesWritten ?? 0,
+				},
+			})
+			this.diarizer.initMeeting({
+				meetingId,
+				sessionEpoch,
+				mode: detail.mode,
+				initialSamples: {
+					mic: micWriter?.samplesWritten ?? 0,
+					remote: remoteWriter?.samplesWritten ?? 0,
+				},
+			})
+			this.trackAdmission.initMeeting({
+				meetingId,
+				sessionEpoch,
+				captureGeneration: captureToken.generation,
+				mode: detail.mode,
+				destinationPolicy,
+				initialWatermarks: {
+					mic: {
+						region: micInitialRegion,
+						settledThrough: micReconciled.settledThrough,
+						writtenThrough: micWriter?.samplesWritten ?? 0,
+					},
+					remote: {
+						region: remoteInitialRegion,
+						settledThrough: remoteReconciled.settledThrough,
+						writtenThrough: remoteWriter?.samplesWritten ?? 0,
+					},
+				},
+			})
+
+			const hasCloudBatchCalibrator =
+				destinationPolicy === 'cloud_allowed' &&
 				this.resolveLiveBatchProvider(destinationPolicy, stt) !== null
-			if (useLiveBatch) {
+			if (hasCloudBatchCalibrator) {
 				createdSession.batchCoordinator = new MeetingBatchCoordinator({
 					meetingId,
 					vault: this.vault,
 					captureGeneration: captureToken.generation,
+					passiveCalibrationOnly: true,
 					getMode: () => createdSession.mode,
 					getPhase: () => this.activeCaptures.get(meetingId)?.phase ?? 'finalizing',
 					isDiscarded: () => this.discarded.has(meetingId),
@@ -3087,8 +3052,7 @@ export class MeetingOrchestrator {
 						this.resolveLiveBatchProvider(createdSession.destinationPolicy, this.getStt()),
 					getDecision2Client: () => this.getDecision2Client?.() ?? null,
 					getLiteralCleanupClient: () => this.getLiteralCleanupClient?.() ?? null,
-					getWavWriter: (track) =>
-						track === 'mic' ? createdSession.micWriter : createdSession.remoteWriter,
+					getWavWriter: (track) => this.audioIngest.getWriter(meetingId, track),
 					getHotwordsBase: () => {
 						const latest = this.vault.getMeeting(meetingId)
 						return {
@@ -3096,34 +3060,11 @@ export class MeetingOrchestrator {
 							attendeeNames: (latest?.attendees ?? []).map((a) => a.name).filter(Boolean),
 						}
 					},
-					resolveSpeaker: ({ track, voice, speakerOverride }) => {
-						const liveCtx = this.vault.getLiveTurnContext(meetingId)
-						const rawSpeaker =
-							speakerOverride?.trim() || voice?.trim() || (track === 'mic' ? '我' : '远端')
-						return this.resolveEffectiveSpeaker(
-							createdSession,
-							track,
-							rawSpeaker,
-							liveCtx?.entities ?? [],
-						)
-					},
-					isEchoBlock: ({ track, text, startMs, endMs }) => {
-						if (createdSession.mode !== 'dual' || track !== 'mic') return false
-						const liveCtx = this.vault.getLiveTurnContext(meetingId)
-						const recentRemoteTurns = liveCtx
-							? liveCtx.recentFinalByTrack.remote.slice(-6).map((entry) => entry.turn)
-							: []
-						return isCrossTrackEcho(
-							text,
-							startMs,
-							endMs,
-							recentRemoteTurns,
-							createdSession.lastRemoteInterim
-								? { ...createdSession.lastRemoteInterim, nowMs: Date.now() }
-								: null,
-						)
-					},
-					onPublished: (event) => this.handlePublishedBatchWindow(createdSession, event),
+					resolveSpeaker: ({ track, voice, speakerOverride }) =>
+						this.resolveSessionTrackSpeaker(createdSession, track, voice, speakerOverride),
+					isEchoBlock: ({ track, text, startMs, endMs }) =>
+						this.isSessionEchoBlock(createdSession, track, text, startMs, endMs),
+					onPublished: () => {},
 					onCalibrated: (event) => this.handleCalibratedBatchTurns(createdSession, event),
 					onCalibrationSkipped: (info) => this.legacyBridge.onCalibrationSkipped(meetingId, info),
 					onCalibrationState: ({ track, turnIds, status }) => {
@@ -3182,8 +3123,8 @@ export class MeetingOrchestrator {
 						remote: remoteWriter?.samplesWritten ?? 0,
 					},
 					initialRegions: {
-						mic: this.vault.getTrackNextRegion(meetingId, 'mic'),
-						remote: this.vault.getTrackNextRegion(meetingId, 'remote'),
+						mic: micInitialRegion,
+						remote: remoteInitialRegion,
 					},
 					batchDeadlineMs: this.batchDeadlineMs,
 					diarWaitMaxMs: this.batchDiarWaitMaxMs,
@@ -3194,7 +3135,7 @@ export class MeetingOrchestrator {
 			this.sessions.set(meetingId, createdSession)
 
 			if (destinationPolicy === 'cloud_allowed') {
-				await this.attachSttStreams(createdSession, stt, detail.mode, hotwords)
+				await this.streamStt.attachStreamsForMode(meetingId, detail.mode, hotwords)
 			} else {
 				this.emitTelemetry({
 					kind: 'batch',
@@ -3206,26 +3147,24 @@ export class MeetingOrchestrator {
 			}
 		} catch (err) {
 			session?.batchCoordinator?.dispose()
+			this.timelineStore.unregisterMeetingCommitHooks(meetingId)
+			await this.streamStt.closeAndFlushTracks(meetingId, ['mic', 'remote'], { flushUsage: false })
+			await this.diarizer.flushAndClose(meetingId, { flushBeforeClose: false, flushUsage: false })
+			this.audioIngest.closeAndRemoveMeeting(meetingId)
 			this.sessionLifecycle.dispatch(meetingId, { type: 'cmd.discard' })
 			this.sessions.delete(meetingId)
 			if (this.activeCaptures.get(meetingId) === captureToken) {
 				this.activeCaptures.delete(meetingId)
 			}
-			if (session) {
-				this.clearSttReconnectTimers(session)
-				await session.micStt?.close().catch(() => {})
-				await session.remoteStt?.close().catch(() => {})
-			}
 			micWriter?.close()
 			remoteWriter?.close()
 			throw err
 		}
-		await this.attachDiarizerIfAvailable(session, detail.mode)
+		await this.diarizer.attachIfAvailable(meetingId, detail.mode)
 		session.startedAtMs = Date.now()
 		if (this.activeCaptures.get(meetingId) === captureToken) {
 			captureToken.phase = 'recording'
 		}
-		this.connectHelperOrMockPulse(session, stt, detail.mode)
 		this.armPeriodicTimer(session, this.periodicIntervalMs)
 
 		const summary = this.vault.updateMeetingStatus(
@@ -3252,644 +3191,107 @@ export class MeetingOrchestrator {
 		return this.vault.getMeeting(meetingId) as MeetingDetail
 	}
 
-	private async openTrackSttStream(
+	private resolveSessionTrackSpeaker(
 		session: ActiveSession,
-		stt: SttProvider,
 		track: AudioTrack,
-		hotwords: string[],
-	): Promise<{ stream: SttStreamSession; epoch: number }> {
-		const epoch = ++session.streamEpoch[track]
-		const stream = await stt.createStreamSession({
-			track,
-			hotwords,
-			onEvent: (ev) => {
-				if (session.streamEpoch[track] !== epoch) return
-				this.handleSttEvent(session, ev)
+		voice: string | null,
+		speakerOverride?: string,
+	): string {
+		const liveCtx = this.vault.getLiveTurnContext(session.meetingId)
+		const isRoomMic = track === 'mic' && session.mode === 'mic'
+		const rawSpeaker =
+			speakerOverride?.trim() ||
+			voice?.trim() ||
+			(isRoomMic ? ROOM_MIC_UNKNOWN_SPEAKER : track === 'mic' ? '我' : '远端')
+		return this.resolveEffectiveSpeaker(session, track, rawSpeaker, liveCtx?.entities ?? [])
+	}
+
+	private isSessionEchoBlock(
+		session: ActiveSession,
+		track: AudioTrack,
+		text: string,
+		startMs: number,
+		endMs: number,
+	): boolean {
+		if (session.mode !== 'dual' || track !== 'mic') return false
+		const liveCtx = this.vault.getLiveTurnContext(session.meetingId)
+		const recentRemoteTurns = liveCtx
+			? liveCtx.recentFinalByTrack.remote.slice(-6).map((entry) => entry.turn)
+			: []
+		return isCrossTrackEcho(
+			text,
+			startMs,
+			endMs,
+			recentRemoteTurns,
+			session.lastRemoteInterim ? { ...session.lastRemoteInterim, nowMs: Date.now() } : null,
+		)
+	}
+
+	private registerSessionTimelineHooks(
+		session: ActiveSession,
+		initialWatermarks: Record<AudioTrack, { region: number; watermark: number }>,
+	): void {
+		const { meetingId } = session
+		this.timelineStore.registerMeetingCommitHooks(
+			meetingId,
+			{
+				getMode: () => session.mode,
+				isFenceValid: (fence) => {
+					if (this.discarded.has(meetingId)) return false
+					if (this.sessions.get(meetingId) !== session) return false
+					if (fence.sessionEpoch !== session.sessionEpoch) return false
+					const lc = this.sessionLifecycle.getState(meetingId)
+					const curGen = lc?.captureGeneration ?? session.captureGeneration
+					if (fence.captureGeneration !== curGen) return false
+					const curPhase = lc?.phase ?? 'completed'
+					return fence.allowedPhases.includes(curPhase)
+				},
+				flushOppositeReadyTail: (oppositeTrack, beforeSample) => {
+					this.trackAdmission.flushReadyTailForBarrier(meetingId, oppositeTrack, beforeSample)
+				},
+				resolveSpeaker: ({ track, voice, speakerOverride }) =>
+					this.resolveSessionTrackSpeaker(session, track, voice, speakerOverride),
+				isEchoBlock: ({ track, text, startMs, endMs }) =>
+					this.isSessionEchoBlock(session, track, text, startMs, endMs),
+				onRealtimeWindowCommitted: (settled) => {
+					this.handleSettledRealtimeWindow(session, settled)
+				},
 			},
-			onClose: (info) => {
-				if (session.streamEpoch[track] !== epoch) return
-				this.handleSttClose(session, track, info)
-			},
-		})
-		if (
-			session.streamEpoch[track] !== epoch ||
-			this.sessions.get(session.meetingId) !== session ||
-			session.paused ||
-			this.discarded.has(session.meetingId)
-		) {
-			await stream.close().catch(() => {})
-			throw new Error(`Stale STT stream open for ${track}`)
-		}
-		session.sttUsage[track].provider = stt.id
-		session.sttUsage[track].model = stt.modelName ?? stt.id
-		session.sttUsage[track].sessionsOpened += 1
-		return { stream, epoch }
+			initialWatermarks,
+		)
 	}
 
-	private async attachSttStreams(
-		session: ActiveSession,
-		stt: SttProvider,
-		mode: RecordingMode,
-		hotwords: string[],
-	): Promise<void> {
-		if (mode === 'dual' || mode === 'mic') {
-			session.micStt = (await this.openTrackSttStream(session, stt, 'mic', hotwords)).stream
-		}
-		if (mode === 'dual' || mode === 'remote') {
-			session.remoteStt = (await this.openTrackSttStream(session, stt, 'remote', hotwords)).stream
-		}
-		const modeLabel =
-			mode === 'dual' ? 'Mix · mic + speaker' : mode === 'mic' ? 'Mic · 麦克风' : 'Speaker · 扬声器'
-		this.emitTelemetry({
-			kind: 'stt',
-			status: 'ok',
-			label: 'STT 流已连接',
-			detail: modeLabel,
-			model: stt.id,
-			meetingId: session.meetingId,
-		})
-	}
-
-	private handleSttClose(session: ActiveSession, track: AudioTrack, info: SttCloseInfo): void {
-		if (info.intentional || session.paused || this.discarded.has(session.meetingId)) return
-		if (this.sessions.get(session.meetingId) !== session) return
-		const wantsTrack =
-			track === 'mic'
-				? session.mode === 'dual' || session.mode === 'mic'
-				: session.mode === 'dual' || session.mode === 'remote'
-		if (!wantsTrack) return
-
-		if (track === 'mic') {
-			session.micStt = null
-			if (session.micReconnecting) return
-			session.micReconnecting = true
-			session.micPendingPcm.length = 0
-		} else {
-			session.remoteStt = null
-			if (session.remoteReconnecting) return
-			session.remoteReconnecting = true
-			session.remotePendingPcm.length = 0
-		}
-
-		this.closeCaptureRegionAndCommit(session, track)
-		this.scheduleTrackSttReconnect(session, track, info)
-	}
-
-	private scheduleTrackSttReconnect(
-		session: ActiveSession,
-		track: AudioTrack,
-		info: SttCloseInfo,
-	): void {
-		const attempts =
-			track === 'mic' ? session.micReconnectAttempts : session.remoteReconnectAttempts
-		if (attempts >= this.maxSttReconnectAttempts) {
-			if (track === 'mic') {
-				session.micReconnecting = false
-				session.micPendingPcm.length = 0
-			} else {
-				session.remoteReconnecting = false
-				session.remotePendingPcm.length = 0
-			}
-			this.emitTelemetry({
-				kind: 'stt',
-				status: 'error',
-				label: 'STT 重连次数已耗尽',
-				detail: `${track} · WS ${info.code}${info.reason ? ` (${info.reason})` : ''}`,
-				meetingId: session.meetingId,
-			})
-			return
-		}
-
-		const nextAttempt = attempts + 1
-		if (track === 'mic') {
-			session.micReconnectAttempts = nextAttempt
-		} else {
-			session.remoteReconnectAttempts = nextAttempt
-		}
-		const delayMs = Math.min(10_000, this.sttReconnectBaseMs * 2 ** attempts)
-
-		this.emitTelemetry({
-			kind: 'stt',
-			status: 'running',
-			label: `STT 流断连 · 自动重连中 (${nextAttempt}/${this.maxSttReconnectAttempts})`,
-			detail: `${track} · WS ${info.code}${info.reason ? ` ${info.reason}` : ''}`,
-			meetingId: session.meetingId,
-		})
-
-		const timer = setTimeout(() => {
-			session.sttReconnectTimers.delete(timer)
-			void this.runTrackSttReconnect(session, track, info)
-		}, delayMs)
-		timer.unref?.()
-		session.sttReconnectTimers.add(timer)
-	}
-
-	private async runTrackSttReconnect(
-		session: ActiveSession,
-		track: AudioTrack,
-		info: SttCloseInfo,
-	): Promise<void> {
-		if (session.paused || this.discarded.has(session.meetingId)) return
-		if (this.sessions.get(session.meetingId) !== session) return
-		const wantsTrack =
-			track === 'mic'
-				? session.mode === 'dual' || session.mode === 'mic'
-				: session.mode === 'dual' || session.mode === 'remote'
-		if (!wantsTrack) return
-
-		const stt = this.getStt()
-		const hotwords = this.buildMeetingHotwords(this.vault.getMeetingSummary(session.meetingId))
-		const reconnectBeforeEpoch = session.streamEpoch[track]
-		try {
-			const { stream, epoch } = await this.openTrackSttStream(session, stt, track, hotwords)
-			const stillWantsTrack =
-				track === 'mic'
-					? session.mode === 'dual' || session.mode === 'mic'
-					: session.mode === 'dual' || session.mode === 'remote'
-			if (
-				session.streamEpoch[track] !== epoch ||
-				session.paused ||
-				this.discarded.has(session.meetingId) ||
-				this.sessions.get(session.meetingId) !== session ||
-				!stillWantsTrack
-			) {
-				await stream.close().catch(() => {})
-				return
-			}
-			if (track === 'mic') {
-				session.micStt = stream
-				session.micReconnecting = false
-				session.micReconnectAttempts = 0
-				// Replay only audio captured AFTER the broken region closed during this reconnect window
-				for (const frame of session.micPendingPcm.splice(0)) {
-					stream.pushPcm('mic', frame.pcm16, frame.endMs)
-				}
-			} else {
-				session.remoteStt = stream
-				session.remoteReconnecting = false
-				session.remoteReconnectAttempts = 0
-				for (const frame of session.remotePendingPcm.splice(0)) {
-					stream.pushPcm('remote', frame.pcm16, frame.endMs)
-				}
-			}
-			this.emitTelemetry({
-				kind: 'stt',
-				status: 'ok',
-				label: 'STT 流已自动重连',
-				detail: `${track} · 无缝续接`,
-				model: stt.id,
-				meetingId: session.meetingId,
-			})
-		} catch (err) {
-			const stillWantsTrack =
-				track === 'mic'
-					? session.mode === 'dual' || session.mode === 'mic'
-					: session.mode === 'dual' || session.mode === 'remote'
-			if (
-				session.streamEpoch[track] > reconnectBeforeEpoch + 1 ||
-				session.paused ||
-				this.discarded.has(session.meetingId) ||
-				this.sessions.get(session.meetingId) !== session ||
-				!stillWantsTrack
-			) {
-				return
-			}
-			this.scheduleTrackSttReconnect(session, track, {
-				code: info.code,
-				reason: err instanceof Error ? err.message.slice(0, 80) : info.reason,
-				intentional: false,
-			})
-		}
-	}
-
-	private async attachDiarizerIfAvailable(
-		session: ActiveSession,
-		mode: RecordingMode,
-		reconnect = false,
-	): Promise<void> {
-		if (!this.getDiarizationClient) return
-		const diarTrack = session.diarTrack
-		const epoch = ++session.diarEpoch
-		const prefix = mode === 'mic' ? '参会者' : '远端'
-		try {
-			const client = await this.getDiarizationClient({
-				meetingId: session.meetingId,
-				track: diarTrack,
-				prefix,
-				onEvent: (ev) => {
-					if (session.diarEpoch !== epoch || session.diarTrack !== diarTrack) return
-					this.handleDiarizationEvent(session, ev)
-				},
-				onClose: (info) => {
-					if (session.diarEpoch !== epoch) return
-					this.handleDiarizerClose(session, mode, info)
-				},
-			})
-			if (
-				session.diarEpoch !== epoch ||
-				this.sessions.get(session.meetingId) !== session ||
-				session.paused ||
-				this.discarded.has(session.meetingId) ||
-				session.diarTrack !== diarTrack
-			) {
-				await client?.close().catch(() => {})
-				return
-			}
-			if (!client) {
-				session.batchCoordinator?.setDiarizationEnabled(diarTrack, false)
-				const unblocked = session.captures[diarTrack].setDiarizationEnabled(false)
-				if (unblocked.length > 0) this.commitAdmittedBatches(session, diarTrack, unblocked)
-				return
-			}
-			session.diarizer = client
-			session.batchCoordinator?.advanceDiarObserverEpoch(diarTrack)
-			session.captures[diarTrack].advanceDiarObserverEpoch()
-			if (reconnect) {
-				session.lastRawSpeakerByTrack[diarTrack] = ''
-			}
-			session.batchCoordinator?.setDiarizationEnabled(diarTrack, true)
-			session.captures[diarTrack].setDiarizationEnabled(true)
-			session.diarUsage.sessionsOpened += 1
-			this.emitTelemetry({
-				kind: 'diarization',
-				status: 'ok',
-				label: reconnect ? 'Nemotron 分离已重连' : 'Nemotron 分离已连接',
-				detail: `${diarTrack} · Very-Low RT`,
-				model: 'nemotron-3-8bit',
-				meetingId: session.meetingId,
-			})
-		} catch (err) {
-			if (session.diarEpoch !== epoch) return
-			session.diarizer = null
-			session.batchCoordinator?.setDiarizationEnabled(diarTrack, false)
-			const unblocked = session.captures[diarTrack].setDiarizationEnabled(false)
-			if (unblocked.length > 0) this.commitAdmittedBatches(session, diarTrack, unblocked)
-			session.diarUsage.errors += 1
-			this.emitTelemetry({
-				kind: 'diarization',
-				status: 'error',
-				label: 'Nemotron 分离未连接',
-				detail: err instanceof Error ? err.message : undefined,
-				model: 'nemotron-3-8bit',
-				meetingId: session.meetingId,
-			})
-		}
-	}
-
-	private handleDiarizerClose(
-		session: ActiveSession,
-		mode: RecordingMode,
-		info: { code: number; intentional: boolean },
-	): void {
-		if (info.intentional || session.paused || this.discarded.has(session.meetingId)) return
-		if (this.sessions.get(session.meetingId) !== session) return
-		session.diarizer = null
-		session.diarUsage.errors += 1
-		const willRetry = session.diarReconnectAttempts < 2
-		this.emitTelemetry({
-			kind: 'diarization',
-			status: 'error',
-			label: willRetry ? 'Nemotron 分离断连 · 重连中' : 'Nemotron 分离断连',
-			detail: `WS ${info.code}`,
-			model: 'nemotron-3-8bit',
-			meetingId: session.meetingId,
-		})
-		if (!willRetry) {
-			session.batchCoordinator?.setDiarizationEnabled(session.diarTrack, false)
-			const unblocked = session.captures[session.diarTrack].setDiarizationEnabled(false)
-			if (unblocked.length > 0) this.commitAdmittedBatches(session, session.diarTrack, unblocked)
-			return
-		}
-		session.diarReconnectAttempts += 1
-		void this.attachDiarizerIfAvailable(session, mode, true)
-	}
-
-	private handleDiarizationEvent(session: ActiveSession, ev: DiarizationEvent): void {
-		if (this.discarded.has(session.meetingId)) return
-
-		if (ev.type === 'error') {
-			this.emitTelemetry({
-				kind: 'diarization',
-				status: 'error',
-				label: 'Nemotron 推理异常',
-				detail: ev.message.slice(0, 120),
-				model: 'nemotron-3-8bit',
-				meetingId: session.meetingId,
-			})
-			return
-		}
-
-		if (ev.type === 'reset_ok') {
-			session.batchCoordinator?.advanceDiarObserverEpoch(session.diarTrack)
-			session.captures[session.diarTrack].advanceDiarObserverEpoch()
-			session.lastRawSpeakerByTrack[session.diarTrack] = ''
-			return
-		}
-
-		if (ev.type === 'batch') {
-			const diarTrack = session.diarTrack
-			if (session.batchCoordinator) {
-				const prevHint = session.batchCoordinator.buffers[diarTrack].getCurrentSpeakerHint()
-				const { speakerHint: nextHint } = session.batchCoordinator.pushDiarBatch(diarTrack, ev)
-				if (nextHint !== prevHint && (prevHint || nextHint)) {
-					if (!prevHint || session.lastRawSpeakerByTrack[diarTrack] === prevHint) {
-						session.lastRawSpeakerByTrack[diarTrack] =
-							nextHint ?? (diarTrack === 'mic' ? '我' : '远端')
-					}
-					const stageSnap = session.batchCoordinator.stages[diarTrack].getSnapshot(Date.now())
-					if (stageSnap) this.emitLiveStageCaption(session, diarTrack, stageSnap)
-				}
-				return
-			}
-			const cap = session.captures[diarTrack]
-			const prevHint = cap.getCurrentSpeakerHint()
-			const admitted = cap.pushDiarBatch(ev)
-			const nextHint = cap.getCurrentSpeakerHint()
-			if (prevHint && nextHint !== prevHint) {
-				if (session.lastRawSpeakerByTrack[diarTrack] === prevHint) {
-					session.lastRawSpeakerByTrack[diarTrack] =
-						nextHint ?? (diarTrack === 'mic' ? '我' : '远端')
-				}
-				if (admitted.length === 0 && cap.getResidualCaption()) {
-					this.emitResidualCaption(session, diarTrack)
-				}
-			}
-			if (admitted.length > 0) {
-				this.commitAdmittedBatches(session, diarTrack, admitted)
-			}
-		}
-	}
-
-	private connectHelperOrMockPulse(
-		session: ActiveSession,
-		stt: SttProvider,
-		mode: RecordingMode,
-	): void {
-		const startMockPulsesIfConfigured = () => {
-			if (
-				this.mockAutoPulseMs > 0 &&
-				stt.id === 'mock-stt' &&
-				!session.mockPulseTimer &&
-				!session.paused
-			) {
-				let tick = 0
-				session.mockPulseTimer = setInterval(() => {
-					if (session.paused) return
-					tick++
-					const samples = new Int16Array(320)
-					for (let i = 0; i < samples.length; i++) {
-						samples[i] = Math.round(Math.sin((i + tick) * 0.25) * 4200)
-					}
-					const activeMode = session.mode
-					const track: AudioTrack =
-						activeMode === 'remote'
-							? 'remote'
-							: activeMode === 'dual' && tick % 2 === 0
-								? 'remote'
-								: 'mic'
-					this.ingestPcmFrame(session.meetingId, track, samples)
-				}, this.mockAutoPulseMs)
-			}
-		}
-
-		const helperMode: RecordingMode = mode
-		session.helperStreamMode = helperMode
-		if (session.helperReconnectTimer) {
-			clearTimeout(session.helperReconnectTimer)
-			session.helperReconnectTimer = null
-		}
-
-		if (!this.helperWsUrl) {
-			startMockPulsesIfConfigured()
-			return
-		}
-
-		try {
-			const ws = new WebSocket(
-				`${this.helperWsUrl.replace(/\/+$/, '')}/stream?mode=${helperMode}`,
-				{
-					handshakeTimeout: 1500,
-				},
+	private enqueueLocalOnlyWindowRecovery(meetingId: string, sessionEpoch: number): Promise<void> {
+		const prev = this.localOnlyRecoveryTasks.get(meetingId) ?? Promise.resolve()
+		const run = prev
+			.then(() =>
+				this.recoverUnresolvedCaptureGaps(
+					meetingId,
+					this.activeCaptures.get(meetingId)?.generation ?? 0,
+					{
+						allowActiveLiveLocalOnly: true,
+						expectedSessionEpoch: sessionEpoch,
+					},
+				),
 			)
-			session.helperWs = ws
-			let opened = false
-			ws.on('open', () => {
-				if (session.helperWs !== ws) return
-				opened = true
-				session.helperReconnectAttempts = 0
-				session.helperPlaybackSupported = Boolean(this.isHelperPlaybackAvailable?.())
-				this.liveTranslate.notifyHelperReadyChanged(
-					session.meetingId,
-					session.helperPlaybackSupported,
-				)
-			})
-			ws.on('message', (data, isBinary) => {
-				if (!isBinary) return
-				const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer)
-				if (buf.byteLength < 3) return
-				const trackByte = buf[0]
-				const track: AudioTrack = trackByte === 0x02 ? 'remote' : 'mic'
-				const sampleCount = Math.floor((buf.byteLength - 1) / 2)
-				const pcm = new Int16Array(sampleCount)
-				for (let i = 0; i < sampleCount; i++) {
-					pcm[i] = buf.readInt16LE(1 + i * 2)
-				}
-				this.ingestPcmFrame(session.meetingId, track, pcm)
-			})
-			ws.on('error', () => {
-				if (session.helperWs === ws) {
-					session.helperWs = null
-					session.helperPlaybackSupported = false
-					this.liveTranslate.notifyHelperReadyChanged(session.meetingId, false)
-				}
-				startMockPulsesIfConfigured()
-			})
-			ws.on('close', () => {
-				if (session.helperWs !== ws) return
-				session.helperWs = null
-				session.helperPlaybackSupported = false
-				this.liveTranslate.notifyHelperReadyChanged(session.meetingId, false)
-				if (
-					opened &&
-					!session.paused &&
-					this.sessions.get(session.meetingId) === session &&
-					session.helperReconnectAttempts < 8
-				) {
-					const attempt = session.helperReconnectAttempts + 1
-					session.helperReconnectAttempts = attempt
-					const delayMs = Math.min(5000, this.sttReconnectBaseMs * attempt)
-					this.emitTelemetry({
-						kind: 'stt',
-						status: 'running',
-						label: '音频采集桥接重连中…',
-						detail: `第 ${attempt} 次重连`,
-						meetingId: session.meetingId,
-					})
-					const timer = setTimeout(() => {
-						session.helperReconnectTimer = null
-						if (session.paused || this.sessions.get(session.meetingId) !== session) return
-						this.connectHelperOrMockPulse(session, this.getStt(), session.mode)
-					}, delayMs)
-					timer.unref?.()
-					session.helperReconnectTimer = timer
-				}
-			})
-		} catch {
-			startMockPulsesIfConfigured()
-		}
+			.catch(() => {})
+		this.localOnlyRecoveryTasks.set(meetingId, run)
+		void run.then(() => {
+			if (this.localOnlyRecoveryTasks.get(meetingId) === run) {
+				this.localOnlyRecoveryTasks.delete(meetingId)
+			}
+		})
+		return run
 	}
 
 	ingestPcmFrame(meetingId: string, track: AudioTrack, pcm16: Int16Array): void {
-		const session = this.sessions.get(meetingId)
-		if (!session || session.paused || pcm16.length === 0) return
-
-		const frameMs = Math.round((pcm16.length / 16000) * 1000)
-		const writer = track === 'mic' ? session.micWriter : session.remoteWriter
-		if (
-			!writer ||
-			(track === 'mic' && session.mode === 'remote') ||
-			(track === 'remote' && session.mode === 'mic')
-		) {
-			if (track === 'mic') session.micLevel = 0
-			else session.remoteLevel = 0
-			return
-		}
-
-		// Input mute: explicitly zero PCM written to WAV and exclude from authorizedSpans / STT / Diar / LiveTranslate
-		if (session.inputMuted[track]) {
-			if (!writer.isBroken) {
-				try {
-					writer.appendZeroSilence(pcm16.length)
-					session.batchCoordinator?.pushMutedZeroPcm(track, pcm16.length, writer.samplesWritten)
-				} catch {
-					// Writer marks itself broken on short/failed write; do not advance watermark
-				}
-			}
-			if (track === 'mic') session.micLevel = 0
-			else session.remoteLevel = 0
-			return
-		}
-
-		const level = computePcmRmsLevel(pcm16)
-
-		if (track === 'mic') {
-			if (!writer.isBroken) {
-				try {
-					writer.appendPcm16(pcm16)
-				} catch {
-					// Keep writtenThrough strictly at last durably written sample
-				}
-			}
-			session.micLevel = level
-			if (!writer.isBroken) {
-				if (session.batchCoordinator) {
-					session.batchCoordinator.pushAuthorizedPcm('mic', pcm16, writer.samplesWritten)
-				} else {
-					const admitted = session.captures.mic.pushPcm(pcm16, writer.samplesWritten)
-					if (admitted.length > 0) {
-						this.commitAdmittedBatches(session, 'mic', admitted)
-					}
-				}
-			}
-			const endMs = writer.durationMs
-			if (session.micStt && session.destinationPolicy === 'cloud_allowed') {
-				session.micStt.pushPcm('mic', pcm16, endMs)
-				session.sttUsage.mic.audioMs += frameMs
-				session.sttUsage.mic.inputBytes += pcm16.byteLength
-			} else if (session.micReconnecting && session.destinationPolicy === 'cloud_allowed') {
-				session.micPendingPcm.push({ pcm16: new Int16Array(pcm16), endMs })
-				if (session.micPendingPcm.length > MAX_PENDING_RECONNECT_FRAMES) {
-					session.micPendingPcm.shift()
-				}
-			}
-			if (session.diarTrack === 'mic' && session.diarizer && !writer.isBroken) {
-				const startSample = Math.max(0, writer.samplesWritten - pcm16.length)
-				session.diarizer.pushPcm(pcm16, startSample)
-				session.diarUsage.audioMs += frameMs
-				session.diarUsage.inputBytes += pcm16.byteLength
-			}
-		} else {
-			if (!writer.isBroken) {
-				try {
-					writer.appendPcm16(pcm16)
-				} catch {
-					// Keep writtenThrough strictly at last durably written sample
-				}
-			}
-			session.remoteLevel = level
-			if (!writer.isBroken) {
-				if (session.batchCoordinator) {
-					session.batchCoordinator.pushAuthorizedPcm('remote', pcm16, writer.samplesWritten)
-				} else {
-					const admitted = session.captures.remote.pushPcm(pcm16, writer.samplesWritten)
-					if (admitted.length > 0) {
-						this.commitAdmittedBatches(session, 'remote', admitted)
-					}
-				}
-			}
-			const endMs = writer.durationMs
-			if (session.remoteStt && session.destinationPolicy === 'cloud_allowed') {
-				session.remoteStt.pushPcm('remote', pcm16, endMs)
-				session.sttUsage.remote.audioMs += frameMs
-				session.sttUsage.remote.inputBytes += pcm16.byteLength
-			} else if (session.remoteReconnecting && session.destinationPolicy === 'cloud_allowed') {
-				session.remotePendingPcm.push({ pcm16: new Int16Array(pcm16), endMs })
-				if (session.remotePendingPcm.length > MAX_PENDING_RECONNECT_FRAMES) {
-					session.remotePendingPcm.shift()
-				}
-			}
-			if (session.diarTrack === 'remote' && session.diarizer && !writer.isBroken) {
-				const startSample = Math.max(0, writer.samplesWritten - pcm16.length)
-				session.diarizer.pushPcm(pcm16, startSample)
-				session.diarUsage.audioMs += frameMs
-				session.diarUsage.inputBytes += pcm16.byteLength
-			}
-		}
-
-		const liveEgressAllowed =
-			session.destinationPolicy === 'cloud_allowed' &&
-			!this.vault.hasMeetingLocalOnlyPolicy(meetingId) &&
-			this.activeCaptures.get(meetingId)?.phase === 'recording' &&
-			!session.inputMuted[track]
-		const hiSample = writer.samplesWritten
-		const loSample = Math.max(0, hiSample - pcm16.length)
-		this.realtimeBus.publish(
-			{
-				meetingId,
-				sessionEpoch: session.sessionEpoch,
-				type: 'audio.pcm_written',
-				payload: {
-					track,
-					pcm16,
-					loSample,
-					hiSample,
-					rms: level,
-					peak: level,
-					speechFrame: level >= AI_END_SPEECH_RMS_THRESHOLD,
-					muted: false,
-					ambientFloorRms: 0,
-					liveEgressAllowed,
-				},
-			},
-			'AudioIngestFSM',
-		)
-
-		const now = this.clock.now()
-		if (now - session.lastLevelEmitMs >= 80) {
-			session.lastLevelEmitMs = now
-			this.emit({
-				type: 'audio_level',
-				meetingId,
-				mic: session.micLevel,
-				remote: session.remoteLevel,
-			})
-		}
+		this.audioIngest.ingestPcmFrame(meetingId, track, pcm16)
 	}
 
 	private buildResidualInterimTurn(
 		session: ActiveSession,
 		track: AudioTrack,
-		caption: LiveStageCaption | TrackCaptionSnapshot | null,
+		caption: LiveStageCaption | null,
 		entities: readonly WorkspaceEntity[],
 		fallback?: { speaker?: string; startMs?: number; endMs?: number },
 	): TranscriptTurn | null {
@@ -3902,9 +3304,8 @@ export class MeetingOrchestrator {
 			caption.startMs === 0 && caption.endMs === 0 && fallback?.endMs !== undefined
 				? Math.max(startMs, fallback.endMs)
 				: caption.endMs
-		const liveDiarHint = session.batchCoordinator?.buffers[track].diarEnabled
-			? session.batchCoordinator.buffers[track].getCurrentSpeakerHint()
-			: null
+		const tracker = this.diarizer.getTracker(session.meetingId, track)
+		const liveDiarHint = tracker?.diarEnabled ? tracker.getCurrentSpeakerHint() : null
 		const captionHint = caption.speakerHint?.trim() || ''
 		const captionIsGeneric = /^(?:远端|remote|我|me|未识别|未知|unknown|未区分)$/i.test(captionHint)
 		const baseSpeaker =
@@ -3926,293 +3327,6 @@ export class MeetingOrchestrator {
 			startMs,
 			endMs,
 			final: false,
-		}
-	}
-
-	private emitResidualCaption(
-		session: ActiveSession,
-		track: AudioTrack,
-		fallback?: { speaker?: string; startMs?: number; endMs?: number },
-	): void {
-		const liveCtx = this.vault.getLiveTurnContext(session.meetingId)
-		const currentEntities = liveCtx?.entities ?? []
-		const caption = session.captures[track].getResidualCaption()
-		const turn = this.buildResidualInterimTurn(session, track, caption, currentEntities, fallback)
-		if (!turn) {
-			if (track === 'remote') session.lastRemoteInterim = null
-			return
-		}
-		if (track === 'remote') {
-			session.lastRemoteInterim = { text: turn.text, updatedAtMs: Date.now() }
-		} else if (session.mode === 'dual') {
-			const recentRemoteTurns = liveCtx
-				? liveCtx.recentFinalByTrack.remote.slice(-6).map((entry) => entry.turn)
-				: []
-			if (
-				isCrossTrackEcho(
-					turn.text,
-					turn.startMs,
-					turn.endMs,
-					recentRemoteTurns,
-					session.lastRemoteInterim ? { ...session.lastRemoteInterim, nowMs: Date.now() } : null,
-				)
-			) {
-				return
-			}
-		}
-		this.emit({
-			type: 'transcript_interim',
-			meetingId: session.meetingId,
-			turn,
-		})
-	}
-
-	private recordStreamingOnlyJournalSpan(session: ActiveSession, track: AudioTrack): void {
-		if (session.batchCoordinator || this.discarded.has(session.meetingId)) return
-		const writer = track === 'mic' ? session.micWriter : session.remoteWriter
-		const written = writer?.samplesWritten ?? 0
-		if (written <= 0) return
-		const prev = session.streamingJournaledThrough[track]
-		if (written <= prev) return
-		this.vault.recordCaptureJournalOutcome(session.meetingId, {
-			track,
-			region: 0,
-			loSample: prev,
-			hiSample: written,
-			windowHash: `stream:${prev}:${written}`,
-			outcome: 'committed',
-			settledToSample: written,
-			destinationPolicy: session.destinationPolicy,
-			calibrationStatus: 'done',
-			owner: 'realtime_take0',
-		})
-		session.streamingJournaledThrough[track] = written
-	}
-
-	private closeCaptureRegionAndCommit(session: ActiveSession, track: AudioTrack): void {
-		const capture = session.captures[track]
-		const hadCaption = capture.getResidualCaption() !== null
-		const batches = capture.closeRegion()
-		if (batches.length > 0) {
-			this.commitAdmittedBatches(session, track, batches)
-			return
-		}
-		if (track === 'remote') {
-			session.lastRemoteInterim = null
-		}
-		if (hadCaption && !this.discarded.has(session.meetingId)) {
-			const detail = this.vault.getMeeting(session.meetingId)
-			if (detail) {
-				this.emit({
-					type: 'transcript_updated',
-					meetingId: session.meetingId,
-					turns: detail.turns,
-					tails: [{ track, turn: null }],
-				})
-			}
-		}
-	}
-
-	private commitAdmittedBatches(
-		session: ActiveSession,
-		track: AudioTrack,
-		batches: readonly AdmittedMediaBatch[],
-		options?: { syntheticFallbackSpeaker?: string; skipCrossTrackBarrier?: boolean },
-	): void {
-		if (this.discarded.has(session.meetingId) || batches.length === 0) return
-
-		// Before committing on `track` in dual mode, arm & drain any eligible open tail on the opposite track
-		// and re-assign the pooled block seqs strictly in publication order so SQLite row order === composeTimeline(blocks, clips).
-		if (session.mode === 'dual' && !options?.skipCrossTrackBarrier) {
-			const otherTrack: AudioTrack = track === 'mic' ? 'remote' : 'mic'
-			const sealedOther = session.captures[otherTrack].flushTailForCrossTrackBarrier()
-			if (sealedOther.length > 0) {
-				const allocatedSeqs = [...batches, ...sealedOther]
-					.map((b) => b.block.seq)
-					.sort((a, b) => a - b)
-				const merged: Array<{ track: AudioTrack; batch: AdmittedMediaBatch }> = []
-				let iCur = 0
-				let iOther = 0
-				while (iCur < batches.length && iOther < sealedOther.length) {
-					const curB = batches[iCur]!
-					const othB = sealedOther[iOther]!
-					if (othB.block.pcm[0] <= curB.block.pcm[0]) {
-						merged.push({ track: otherTrack, batch: othB })
-						iOther += 1
-					} else {
-						merged.push({ track, batch: curB })
-						iCur += 1
-					}
-				}
-				while (iOther < sealedOther.length) {
-					merged.push({ track: otherTrack, batch: sealedOther[iOther]! })
-					iOther += 1
-				}
-				while (iCur < batches.length) {
-					merged.push({ track, batch: batches[iCur]! })
-					iCur += 1
-				}
-				for (let idx = 0; idx < merged.length; idx++) {
-					const item = merged[idx]!
-					const renumbered: AdmittedMediaBatch = {
-						...item.batch,
-						block: { ...item.batch.block, seq: allocatedSeqs[idx]! },
-					}
-					this.commitAdmittedBatches(session, item.track, [renumbered], {
-						...(item.track === track && options?.syntheticFallbackSpeaker
-							? { syntheticFallbackSpeaker: options.syntheticFallbackSpeaker }
-							: {}),
-						skipCrossTrackBarrier: true,
-					})
-				}
-				return
-			}
-		}
-
-		const liveCtx = this.vault.getLiveTurnContext(session.meetingId)
-		const currentEntities = liveCtx?.entities ?? []
-		const recentRemoteTurns =
-			session.mode === 'dual' && track === 'mic' && liveCtx
-				? liveCtx.recentFinalByTrack.remote.slice(-6).map((entry) => entry.turn)
-				: []
-
-		for (const batch of batches) {
-			const rawText = batch.block.pieces.join('').trim()
-			if (!rawText) continue
-
-			const autoPlan = planContinuousTrackCuts({
-				blocks: [batch.block],
-				diar: batch.diar,
-				voicedSpans: batch.voicedSpans,
-				prevTail: batch.prevTail,
-				isDedicatedSingleSourceMic: session.mode === 'dual' && track === 'mic',
-				allocateId: () => `t-${String(++session.turnSeq).padStart(3, '0')}`,
-			})
-
-			const blockStartMs = Math.floor((batch.block.pcm[0] * 1000) / 16000)
-			const blockEndMs = Math.ceil((batch.block.pcm[1] * 1000) / 16000)
-			if (
-				session.mode === 'dual' &&
-				track === 'mic' &&
-				isCrossTrackEcho(
-					rawText,
-					blockStartMs,
-					blockEndMs,
-					recentRemoteTurns,
-					session.lastRemoteInterim ? { ...session.lastRemoteInterim, nowMs: Date.now() } : null,
-				)
-			) {
-				// Persist immutable RAW block masked non-destructively so Take 0 piece indexing stays dense
-				this.vault.admitLiveBlock(session.meetingId, {
-					block: batch.block,
-					autoPlan,
-					diarSnapshot: batch.diar,
-					projectedTurns: [],
-					suppressedEcho: true,
-					deferDerived: true,
-				})
-				this.emitTelemetry({
-					kind: 'stt',
-					status: 'ok',
-					label: '已抑制外放回声',
-					detail: rawText.slice(0, 60),
-					meetingId: session.meetingId,
-				})
-				continue
-			}
-
-			const resolvedAutoPlan: CutPlan = {
-				base: autoPlan.base,
-				starts: autoPlan.starts.map((st) => {
-					const rawSpeaker =
-						st.speakerOverride?.trim() ||
-						st.voice?.trim() ||
-						options?.syntheticFallbackSpeaker?.trim() ||
-						(track === 'mic' ? '我' : '远端')
-					const resolved = this.resolveEffectiveSpeaker(session, track, rawSpeaker, currentEntities)
-					const defaultRendered = st.voice?.trim() || (track === 'mic' ? '我' : '远端')
-					return resolved !== defaultRendered ? { ...st, speakerOverride: resolved } : st
-				}),
-			}
-
-			const projectedTurns = composeTimeline(
-				[batch.block],
-				[
-					{
-						track,
-						kind: 'cut.auto',
-						key: `b-${batch.block.seq}`,
-						basis: computeClipBasis({ seq: batch.block.seq, base: resolvedAutoPlan.base }),
-						value: resolvedAutoPlan,
-					},
-				],
-			)
-			if (projectedTurns.length === 0) continue
-
-			const persisted = this.vault.admitLiveBlock(session.meetingId, {
-				block: batch.block,
-				autoPlan: resolvedAutoPlan,
-				diarSnapshot: batch.diar,
-				projectedTurns,
-				deferDerived: true,
-			})
-			if (!persisted.inserted) continue
-
-			const lastStart = autoPlan.starts[autoPlan.starts.length - 1]
-			const rawLastSpeaker =
-				lastStart?.voice ||
-				options?.syntheticFallbackSpeaker?.trim() ||
-				(track === 'mic' ? '我' : '远端')
-			session.lastRawSpeakerByTrack[track] = rawLastSpeaker
-			session.sttUsage[track].outputChars += rawText.length
-
-			const tailTurn = this.buildResidualInterimTurn(
-				session,
-				track,
-				batch.residualCaption,
-				currentEntities,
-			)
-			if (track === 'remote') {
-				session.lastRemoteInterim = tailTurn
-					? { text: tailTurn.text, updatedAtMs: Date.now() }
-					: null
-			}
-
-			for (let idx = 0; idx < projectedTurns.length; idx++) {
-				const turn = projectedTurns[idx]!
-				const isLastInBatch = idx === projectedTurns.length - 1
-				this.emit({
-					type: 'transcript_committed',
-					meetingId: session.meetingId,
-					turn,
-					...(isLastInBatch ? { tail: { track, turn: tailTurn } } : {}),
-				})
-				session.dirtyTurnsSinceTick += 1
-			}
-			this.legacyBridge.onStreamingCommittedTurns({
-				meetingId: session.meetingId,
-				track,
-				region: batch.block.region,
-				loSample: batch.block.pcm[0],
-				hiSample: batch.block.pcm[1],
-				committedTurns: projectedTurns,
-				destinationPolicy: session.destinationPolicy,
-			})
-
-			if (
-				!session.hasRunFirstTick &&
-				this.firstTickDelayMs < this.periodicIntervalMs &&
-				session.nextTickAtMs - Date.now() > this.firstTickDelayMs
-			) {
-				this.armPeriodicTimer(session, this.firstTickDelayMs)
-				this.emit({
-					type: 'ai_status',
-					meetingId: session.meetingId,
-					busy: false,
-					label: '监听中',
-					countdown: this.computeCountdownSec(session.meetingId),
-				})
-			}
 		}
 	}
 
@@ -4254,30 +3368,34 @@ export class MeetingOrchestrator {
 		})
 	}
 
-	private handlePublishedBatchWindow(session: ActiveSession, event: PublishedWindowEvent): void {
+	private handleSettledRealtimeWindow(
+		session: ActiveSession,
+		settled: SettledRealtimeProposalResult,
+	): void {
 		if (this.discarded.has(session.meetingId)) return
-		const { proposal, committedTurns, suppressedEchoTexts, stageCaption } = event
+		const { proposal, committedTurns, suppressedEchoTexts } = settled
 		const track = proposal.fence.track
 
-		if (proposal.providerId && proposal.audioMs && proposal.audioMs > 0) {
-			this.recordUsage({
-				meetingId: session.meetingId,
-				category: 'stt_batch',
-				operation: `live_batch_${proposal.triggerReason}`,
-				provider: proposal.providerId,
-				model: proposal.providerModel ?? proposal.providerId,
-				status:
-					proposal.outcome === 'unresolved'
-						? 'error'
-						: proposal.triggerReason === 'fallback'
-							? 'fallback'
-							: 'ok',
-				requestCount: 1,
-				outputChars: proposal.committedDisplayText.length,
-				audioMs: proposal.audioMs,
-				inputBytes: proposal.inputBytes ?? 0,
-				latencyMs: proposal.latencyMs ?? 0,
-			})
+		if (proposal.committedDisplayText.length > 0) {
+			this.streamStt.addOutputChars(session.meetingId, track, proposal.committedDisplayText.length)
+		}
+
+		session.batchCoordinator?.ingestExternalSettledProposal({
+			track,
+			region: proposal.fence.region,
+			loSample: proposal.loSample,
+			hiSample: proposal.hiSample,
+			nextWatermark: proposal.nextWatermark,
+			owner: proposal.owner,
+			calibrationStatus: proposal.calibrationStatus,
+			committedSuffix: proposal.committedSuffix,
+			committedDisplayText: proposal.committedDisplayText,
+			deduplicated: settled.deduplicated,
+			admittedRows: settled.admittedRows,
+		})
+
+		if (proposal.destinationPolicy === 'local_only' && proposal.outcome === 'unresolved') {
+			void this.enqueueLocalOnlyWindowRecovery(session.meetingId, session.sessionEpoch)
 		}
 
 		for (const echoText of suppressedEchoTexts) {
@@ -4290,6 +3408,7 @@ export class MeetingOrchestrator {
 			})
 		}
 
+		const stageCaption = this.liveStage.getSnapshot(session.meetingId, track)
 		const liveCtx = this.vault.getLiveTurnContext(session.meetingId)
 		const currentEntities = liveCtx?.entities ?? []
 		const tailTurn = this.buildResidualInterimTurn(session, track, stageCaption, currentEntities)
@@ -4298,7 +3417,6 @@ export class MeetingOrchestrator {
 		}
 
 		if (committedTurns.length === 0) {
-			this.legacyBridge.onPublishedWindow(session.meetingId, event)
 			if (stageCaption === null) {
 				const detail = this.vault.getMeeting(session.meetingId)
 				if (detail) {
@@ -4348,8 +3466,6 @@ export class MeetingOrchestrator {
 				session.dirtyTurnsSinceTick += 1
 			}
 		}
-
-		this.legacyBridge.onPublishedWindow(session.meetingId, event)
 
 		if (
 			isRecordingPhase &&
@@ -4460,11 +3576,17 @@ export class MeetingOrchestrator {
 	private async recoverUnresolvedCaptureGaps(
 		meetingId: string,
 		captureGeneration: number,
+		options?: { allowActiveLiveLocalOnly?: boolean; expectedSessionEpoch?: number },
 	): Promise<void> {
 		const isAborted = () =>
 			this.discarded.has(meetingId) ||
-			this.sessions.has(meetingId) ||
-			this.activeCaptures.get(meetingId)?.generation !== captureGeneration
+			(options?.allowActiveLiveLocalOnly
+				? options.expectedSessionEpoch !== undefined &&
+					(this.sessions.get(meetingId)?.sessionEpoch ??
+						this.sessionLifecycle.getState(meetingId)?.sessionEpoch) !==
+						options.expectedSessionEpoch
+				: this.sessions.has(meetingId) ||
+					this.activeCaptures.get(meetingId)?.generation !== captureGeneration)
 		const journalState = this.vault.getCaptureJournalState(meetingId)
 		if (!journalState.hasUnresolved && !journalState.hasPendingCalibration) return
 
@@ -4473,10 +3595,12 @@ export class MeetingOrchestrator {
 		const destinationPolicy: AudioDestinationPolicy = journalState.hasLocalOnlyPolicy
 			? 'local_only'
 			: this.resolveEffectiveDestinationPolicy(meetingId)
+		if (options?.allowActiveLiveLocalOnly && destinationPolicy !== 'local_only') return
 		const provider = this.resolveLiveBatchProvider(destinationPolicy, this.getStt())
 		if (!provider) return
 		const isLocalProvider =
 			provider.id === 'kiwy-batch-stt' || provider.id === 'kiwy' || provider.id === 'kiwy-batch'
+		if (options?.allowActiveLiveLocalOnly && !isLocalProvider) return
 		const hotwords = this.buildMeetingHotwords(detail)
 		let mutated = false
 		const updatedTurnsForRefresh: TranscriptTurn[] = []
@@ -4569,8 +3693,10 @@ export class MeetingOrchestrator {
 			if (gap.hiSample <= gap.loSample) continue
 			const wavPath = this.vault.audioPath(detail.dirName, gap.track)
 			if (!existsSync(wavPath)) continue
+			const liveWriter = this.audioIngest.getWriter(meetingId, gap.track)
 			const wavSize = statSync(wavPath).size
-			const totalSamples = Math.max(0, Math.floor((wavSize - 44) / 2))
+			const diskSamples = Math.max(0, Math.floor((wavSize - 44) / 2))
+			const totalSamples = Math.max(diskSamples, liveWriter?.samplesWritten ?? 0)
 			const clampedHi = Math.min(totalSamples, gap.hiSample)
 			if (clampedHi <= gap.loSample) continue
 			// Verify full physical read span [sendLo, clampedHi) for cloud egress (including left context!).
@@ -4636,13 +3762,32 @@ export class MeetingOrchestrator {
 					return
 				}
 				const isAcousticSilence = makeAcousticSilenceChecker(slice.wavBuffer, sendLo)
-				const res = await provider.transcribeBuffer({
-					audioBuffer: slice.wavBuffer,
-					mimeType: 'audio/wav',
-					hotwords,
-					enableDiarization: gap.track === 'remote' || detail.mode === 'mic',
-					timeoutMs: Math.max(this.batchDeadlineMs ?? 18_000, 20_000),
-				})
+				const maxAttempts = options?.allowActiveLiveLocalOnly ? 2 : 3
+				let res: Awaited<ReturnType<typeof provider.transcribeBuffer>> | null = null
+				let lastGapErr: unknown = null
+				for (let attempt = 0; attempt < maxAttempts; attempt++) {
+					if (isAborted()) break
+					try {
+						res = await provider.transcribeBuffer({
+							audioBuffer: slice.wavBuffer,
+							mimeType: 'audio/wav',
+							hotwords,
+							enableDiarization: gap.track === 'remote' || detail.mode === 'mic',
+							timeoutMs: Math.max(this.batchDeadlineMs ?? 18_000, 20_000),
+						})
+						break
+					} catch (err) {
+						lastGapErr = err
+						const nonRetryable =
+							err instanceof BatchSttError &&
+							(err.kind === 'auth' || err.kind === 'invalid_input' || err.kind === 'rate_limited')
+						if (nonRetryable || attempt + 1 >= maxAttempts || isAborted()) break
+						await new Promise((r) => setTimeout(r, 120))
+					}
+				}
+				if (!res) {
+					throw lastGapErr ?? new Error('Gap recovery failed')
+				}
 				if (isAborted()) {
 					closeTel('ok', `补录已中止 (${gap.track === 'mic' ? '我' : '远端'})`, '会话已重置')
 					return
@@ -4772,7 +3917,7 @@ export class MeetingOrchestrator {
 		}
 
 		// 2. Recover persisted pending/retrying/failed Workflow-B1 calibrations against sealed WAV
-		if (journalState.hasPendingCalibration && !isAborted()) {
+		if (!options?.allowActiveLiveLocalOnly && journalState.hasPendingCalibration && !isAborted()) {
 			const emptyPendingKeys = journalState.pendingCalibration
 				.filter((w) => w.turnIds.length === 0)
 				.map((w) => ({
@@ -5366,135 +4511,6 @@ export class MeetingOrchestrator {
 		}
 	}
 
-	private handleSttEvent(session: ActiveSession, ev: SttTranscriptEvent): void {
-		if (this.discarded.has(session.meetingId)) return
-		if (ev.type === 'error') {
-			session.sttUsage[ev.track].errors += 1
-			this.emitTelemetry({
-				kind: 'stt',
-				status: 'error',
-				label: 'STT 流异常',
-				detail: ev.message || ev.speakerLabel,
-				meetingId: session.meetingId,
-			})
-			return
-		}
-
-		if (session.batchCoordinator) {
-			if (ev.type === 'hypothesis' || ev.type === 'interim') {
-				const hadCaption =
-					session.batchCoordinator.stages[ev.track].getSnapshot(Date.now()) !== null
-				const snap = session.batchCoordinator.pushStreamHypothesis(ev.track, ev.text, {
-					speaker: ev.speakerLabel,
-					startMs: ev.startMs,
-					endMs: ev.endMs,
-				})
-				if (snap) {
-					if (ev.text.trim()) this.markTranscriptActivity(session)
-					// Always emit when snap is non-null (even when hypothesis clears to '' while confirmed remains)
-					// so LiveStageStore receives hypothesisText='' and applies its 240ms anti-flicker hold cleanly.
-					this.emitLiveStageCaption(session, ev.track, snap, {
-						speaker: ev.speakerLabel,
-						startMs: ev.startMs,
-						endMs: ev.endMs,
-					})
-				} else if (hadCaption) {
-					if (ev.track === 'remote') session.lastRemoteInterim = null
-					const detail = this.vault.getMeeting(session.meetingId)
-					if (detail) {
-						this.emit({
-							type: 'transcript_updated',
-							meetingId: session.meetingId,
-							turns: detail.turns,
-							tails: [{ track: ev.track, turn: null }],
-						})
-					}
-				}
-				return
-			}
-
-			if (ev.type === 'delta') {
-				if (ev.text.length === 0) return
-				if (ev.text.trim()) this.markTranscriptActivity(session)
-				const snap = session.batchCoordinator.pushStreamDelta(
-					ev.track,
-					ev.text,
-					session.streamEpoch[ev.track],
-					{ speaker: ev.speakerLabel, startMs: ev.startMs, endMs: ev.endMs },
-				)
-				if (snap) {
-					this.emitLiveStageCaption(session, ev.track, snap, {
-						speaker: ev.speakerLabel,
-						startMs: ev.startMs,
-						endMs: ev.endMs,
-					})
-				}
-				return
-			}
-		}
-
-		if (ev.type === 'hypothesis' || ev.type === 'interim') {
-			const hadCaption = session.captures[ev.track].getResidualCaption() !== null
-			session.captures[ev.track].setHypothesis(ev.text)
-			if (ev.text.trim()) {
-				this.markTranscriptActivity(session)
-				this.emitResidualCaption(
-					session,
-					ev.track,
-					ev.type === 'interim'
-						? { speaker: ev.speakerLabel, startMs: ev.startMs, endMs: ev.endMs }
-						: undefined,
-				)
-			} else if (hadCaption) {
-				const remaining = session.captures[ev.track].getResidualCaption()
-				if (remaining) {
-					this.emitResidualCaption(session, ev.track)
-				} else {
-					if (ev.track === 'remote') session.lastRemoteInterim = null
-					const detail = this.vault.getMeeting(session.meetingId)
-					if (detail) {
-						this.emit({
-							type: 'transcript_updated',
-							meetingId: session.meetingId,
-							turns: detail.turns,
-							tails: [{ track: ev.track, turn: null }],
-						})
-					}
-				}
-			}
-			return
-		}
-
-		if (ev.type === 'delta') {
-			if (ev.text.length === 0) return
-			if (ev.text.trim()) this.markTranscriptActivity(session)
-			const admitted = session.captures[ev.track].pushStableText(ev.text)
-			if (admitted.length > 0) {
-				this.commitAdmittedBatches(session, ev.track, admitted)
-			} else if (ev.text.trim()) {
-				this.emitResidualCaption(session, ev.track)
-			}
-			return
-		}
-
-		if (!ev.text.trim()) return
-		this.markTranscriptActivity(session)
-
-		// Synthetic pre-segmented final turn (MockSttProvider / offline fixtures)
-		const startMs = Math.max(0, ev.startMs)
-		const endMs = Math.max(startMs, ev.endMs)
-		const batch = session.captures[ev.track].admitSyntheticBlock({
-			text: ev.text,
-			startMs,
-			endMs,
-		})
-		if (batch) {
-			this.commitAdmittedBatches(session, ev.track, [batch], {
-				syntheticFallbackSpeaker: ev.speakerLabel,
-			})
-		}
-	}
-
 	async pauseMeeting(meetingId: string): Promise<MeetingDetail> {
 		return this.runSerializedLifecycle(meetingId, () => this.pauseMeetingInner(meetingId))
 	}
@@ -5506,85 +4522,61 @@ export class MeetingOrchestrator {
 		if (session && !session.paused) {
 			const sealingGen =
 				this.sessionLifecycle.getState(meetingId)?.captureGeneration ?? session.captureGeneration
-			this.sessionLifecycle.dispatch(meetingId, { type: 'cmd.begin_seal', target: 'paused' })
 			session.paused = true
-			const capture = this.activeCaptures.get(meetingId)
-			if (capture) capture.phase = 'paused'
 			session.accumulatedMs += Date.now() - session.startedAtMs
 			this.clearPeriodicTimer(session)
-			this.clearSttReconnectTimers(session)
-			if (session.mockPulseTimer) {
-				clearInterval(session.mockPulseTimer)
-				session.mockPulseTimer = null
-			}
-			this.clearHelperReconnectTimer(session)
-			const pausingHelper = session.helperWs
-			session.helperWs = null
-			pausingHelper?.close()
-			session.micPendingPcm.length = 0
-			session.remotePendingPcm.length = 0
-			const pausingMicStt = session.micStt
-			const pausingRemoteStt = session.remoteStt
-			const pausingDiar = session.diarizer
-			session.micStt = null
-			session.remoteStt = null
-			session.diarizer = null
-			// Drain final STT/diar commits while the closing epoch is still active, THEN invalidate epochs
-			await pausingMicStt?.close().catch(() => {})
-			await pausingRemoteStt?.close().catch(() => {})
-			await pausingDiar?.flush().catch(() => {})
-			await pausingDiar?.close().catch(() => {})
-			session.streamEpoch.mic += 1
-			session.streamEpoch.remote += 1
-			session.diarEpoch += 1
-			// Close and publish residual regions BEFORE disabling diarization so evidence is used and nothing is dropped
-			if (session.batchCoordinator) {
-				await session.batchCoordinator.drainAll(['paused', 'draining'])
-				session.batchCoordinator.setDiarizationEnabled('mic', false)
-				session.batchCoordinator.setDiarizationEnabled('remote', false)
-				if (session.lastRemoteInterim) {
-					session.lastRemoteInterim = null
-					const refreshed = this.vault.getMeeting(meetingId)
-					if (refreshed) {
-						this.emit({
-							type: 'transcript_updated',
-							meetingId,
-							turns: refreshed.turns,
-							tails: [
-								{ track: 'mic', turn: null },
-								{ track: 'remote', turn: null },
-							],
-						})
-					}
-				}
-			} else {
-				this.closeCaptureRegionAndCommit(session, 'mic')
-				this.closeCaptureRegionAndCommit(session, 'remote')
-				this.recordStreamingOnlyJournalSpan(session, 'mic')
-				this.recordStreamingOnlyJournalSpan(session, 'remote')
-			}
-			session.captures.mic.setDiarizationEnabled(false)
-			session.captures.remote.setDiarizationEnabled(false)
-			this.sessionLifecycle.dispatch(meetingId, {
-				type: 'cmd.track_sealed',
-				track: 'mic',
-				captureGeneration: sealingGen,
-			})
-			this.sessionLifecycle.dispatch(meetingId, {
-				type: 'cmd.track_sealed',
-				track: 'remote',
-				captureGeneration: sealingGen,
-			})
+
+			// 1. Drain final STT/diar commits while closing epoch is still active BEFORE sealing region
+			await this.streamStt.closeAndFlushTracks(meetingId, ['mic', 'remote'], { flushUsage: true })
+			await this.diarizer.flushAndClose(meetingId, { flushBeforeClose: true, flushUsage: true })
+
+			// 2. Enter Sealing under current captureGeneration -> TrackAdmissionFSM seals active tracks -> 0ms barrier flush
+			this.sessionLifecycle.dispatch(meetingId, { type: 'cmd.begin_seal', target: 'paused' })
+			this.timelineStore.flushRealtimeBarrier(meetingId)
 			this.sessionLifecycle.dispatch(meetingId, {
 				type: 'cmd.barrier_flushed',
 				captureGeneration: sealingGen,
 			})
+			session.captureGeneration =
+				this.sessionLifecycle.getState(meetingId)?.captureGeneration ?? session.captureGeneration
+			const capture = this.activeCaptures.get(meetingId)
+			if (capture) {
+				capture.phase = 'paused'
+				capture.generation = session.captureGeneration
+			}
+
+			this.diarizer.disableTrackDiarization(meetingId, 'mic')
+			this.diarizer.disableTrackDiarization(meetingId, 'remote')
+			session.batchCoordinator?.setDiarizationEnabled('mic', false)
+			session.batchCoordinator?.setDiarizationEnabled('remote', false)
+
+			if (session.lastRemoteInterim) {
+				session.lastRemoteInterim = null
+				const refreshed = this.vault.getMeeting(meetingId)
+				if (refreshed) {
+					this.emit({
+						type: 'transcript_updated',
+						meetingId,
+						turns: refreshed.turns,
+						tails: [
+							{ track: 'mic', turn: null },
+							{ track: 'remote', turn: null },
+						],
+					})
+				}
+			}
+
+			// In local_only mode, await local loopback Kiwy recovery on the paused window before returning
+			const localRecovery = this.localOnlyRecoveryTasks.get(meetingId)
+			if (localRecovery) {
+				await localRecovery
+			}
 			this.vault.flushDerivedMeetingState(meetingId)
-			this.flushSttUsage(session)
-			this.flushDiarUsage(session)
 		}
+		const micWriter = this.audioIngest.getWriter(meetingId, 'mic')
+		const remoteWriter = this.audioIngest.getWriter(meetingId, 'remote')
 		const audioMs = session
-			? Math.max(session.micWriter?.durationMs ?? 0, session.remoteWriter?.durationMs ?? 0)
+			? Math.max(micWriter?.durationMs ?? 0, remoteWriter?.durationMs ?? 0)
 			: 0
 		const durationSec = session
 			? audioMs > 0
@@ -5620,30 +4612,11 @@ export class MeetingOrchestrator {
 				mode: detail.mode,
 				destinationPolicy: session.destinationPolicy,
 			})
-			if ((detail.mode === 'dual' || detail.mode === 'mic') && !session.micWriter) {
-				const micPath = this.vault.audioPath(detail.dirName, 'mic')
-				session.micWriter = new IncrementalWavWriter(micPath, 16000, 1, {
-					append: existsSync(micPath),
-				})
-				session.streamingJournaledThrough.mic = session.micWriter.samplesWritten
-				session.captures.mic.syncSampleCursor(session.micWriter.samplesWritten)
-				session.batchCoordinator?.buffers.mic.syncCursor(session.micWriter.samplesWritten)
-			}
-			if ((detail.mode === 'dual' || detail.mode === 'remote') && !session.remoteWriter) {
-				const remotePath = this.vault.audioPath(detail.dirName, 'remote')
-				session.remoteWriter = new IncrementalWavWriter(remotePath, 16000, 1, {
-					append: existsSync(remotePath),
-				})
-				session.streamingJournaledThrough.remote = session.remoteWriter.samplesWritten
-				session.captures.remote.syncSampleCursor(session.remoteWriter.samplesWritten)
-				session.batchCoordinator?.buffers.remote.syncCursor(session.remoteWriter.samplesWritten)
-			}
-			const stt = this.getStt()
+			const hotwords = this.buildMeetingHotwords(detail)
 			if (session.destinationPolicy === 'cloud_allowed') {
-				await this.attachSttStreams(session, stt, detail.mode, this.buildMeetingHotwords(detail))
+				await this.streamStt.attachStreamsForMode(meetingId, detail.mode, hotwords)
 			}
-			await this.attachDiarizerIfAvailable(session, detail.mode)
-			this.connectHelperOrMockPulse(session, stt, detail.mode)
+			await this.diarizer.attachIfAvailable(meetingId, detail.mode)
 			this.armPeriodicTimer(session, this.periodicIntervalMs)
 		}
 		const summary = this.vault.updateMeetingStatus(
@@ -5658,6 +4631,11 @@ export class MeetingOrchestrator {
 		this.finalizeFailed.delete(meetingId)
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
 		this.sessionLifecycle.dispatch(meetingId, { type: 'cmd.recording_ready' })
+		session.captureGeneration =
+			this.sessionLifecycle.getState(meetingId)?.captureGeneration ?? session.captureGeneration
+		if (resumedCapture) {
+			resumedCapture.generation = session.captureGeneration
+		}
 		return this.vault.getMeeting(meetingId) as MeetingDetail
 	}
 
@@ -5683,15 +4661,6 @@ export class MeetingOrchestrator {
 		}
 
 		session.mode = mode
-		if (mode === 'remote') session.micLevel = 0
-		if (mode === 'mic') session.remoteLevel = 0
-		this.emit({
-			type: 'audio_level',
-			meetingId,
-			mic: session.micLevel,
-			remote: session.remoteLevel,
-		})
-
 		if (session.paused) {
 			session.diarTrack = mode === 'mic' ? 'mic' : 'remote'
 			this.sessionLifecycle.dispatch(meetingId, {
@@ -5701,6 +4670,25 @@ export class MeetingOrchestrator {
 			return this.vault.getMeeting(meetingId) as MeetingDetail
 		}
 
+		const stt = this.getStt()
+		const wantMic = isTrackEnabledInMode(mode, 'mic')
+		const wantRemote = isTrackEnabledInMode(mode, 'remote')
+		const nextDiarTrack: AudioTrack = mode === 'mic' ? 'mic' : 'remote'
+		const diarTrackChanging = session.diarTrack !== nextDiarTrack
+		const prevDiarTrack = session.diarTrack
+
+		// 1. Drain closing STT streams and closing diarizer FIRST while current epoch is active
+		const closingTracks: AudioTrack[] = []
+		if (!wantMic) closingTracks.push('mic')
+		if (!wantRemote) closingTracks.push('remote')
+		if (closingTracks.length > 0) {
+			await this.streamStt.closeAndFlushTracks(meetingId, closingTracks, { flushUsage: true })
+		}
+		if (diarTrackChanging) {
+			await this.diarizer.flushAndClose(meetingId, { flushBeforeClose: true, flushUsage: true })
+		}
+
+		// 2. Seal active tracks & flush 2.5s cross-track barrier BEFORE incrementing captureGeneration
 		const sealingGen =
 			this.sessionLifecycle.getState(meetingId)?.captureGeneration ?? session.captureGeneration
 		this.sessionLifecycle.dispatch(meetingId, {
@@ -5708,123 +4696,37 @@ export class MeetingOrchestrator {
 			target: 'mode_switch',
 			nextMode: mode,
 		})
-
-		const stt = this.getStt()
-		const hotwords = this.buildMeetingHotwords(detail)
-		const wantMic = mode === 'dual' || mode === 'mic'
-		const wantRemote = mode === 'dual' || mode === 'remote'
-
-		if (wantMic && !session.micWriter) {
-			const micPath = this.vault.audioPath(detail.dirName, 'mic')
-			session.micWriter = new IncrementalWavWriter(micPath, 16000, 1, {
-				append: existsSync(micPath),
-			})
-			session.streamingJournaledThrough.mic = session.micWriter.samplesWritten
-			session.captures.mic.syncSampleCursor(session.micWriter.samplesWritten)
-			session.batchCoordinator?.buffers.mic.syncCursor(session.micWriter.samplesWritten)
-		}
-		if (wantRemote && !session.remoteWriter) {
-			const remotePath = this.vault.audioPath(detail.dirName, 'remote')
-			session.remoteWriter = new IncrementalWavWriter(remotePath, 16000, 1, {
-				append: existsSync(remotePath),
-			})
-			session.streamingJournaledThrough.remote = session.remoteWriter.samplesWritten
-			session.captures.remote.syncSampleCursor(session.remoteWriter.samplesWritten)
-			session.batchCoordinator?.buffers.remote.syncCursor(session.remoteWriter.samplesWritten)
-		}
-
-		const nextDiarTrack: AudioTrack = mode === 'mic' ? 'mic' : 'remote'
-		const diarTrackChanging = session.diarTrack !== nextDiarTrack
-		const prevDiarTrack = session.diarTrack
-		const tracksToCloseRegion = new Set<AudioTrack>()
-
-		// Drain closing STT streams and closing diarizer FIRST so final commits + diar flushes land before closing regions ONCE
-		if (!wantMic) {
-			session.micReconnecting = false
-			session.micPendingPcm.length = 0
-			if (session.micStt) {
-				const closing = session.micStt
-				session.micStt = null
-				await closing.close().catch(() => {})
-			}
-			session.streamEpoch.mic += 1
-			tracksToCloseRegion.add('mic')
-			this.flushSttUsage(session, 'mic')
-		}
-
-		if (!wantRemote) {
-			session.remoteReconnecting = false
-			session.remotePendingPcm.length = 0
-			if (session.remoteStt) {
-				const closing = session.remoteStt
-				session.remoteStt = null
-				await closing.close().catch(() => {})
-			}
-			session.streamEpoch.remote += 1
-			tracksToCloseRegion.add('remote')
-			this.flushSttUsage(session, 'remote')
-		}
-
-		if (diarTrackChanging) {
-			const oldDiar = session.diarizer
-			session.diarizer = null
-			await oldDiar?.flush().catch(() => {})
-			await oldDiar?.close().catch(() => {})
-			session.diarEpoch += 1
-			tracksToCloseRegion.add(prevDiarTrack)
-		}
-
-		for (const tr of tracksToCloseRegion) {
-			if (session.batchCoordinator) {
-				await session.batchCoordinator.drainTrack(tr, ['recording', 'draining'])
-			} else {
-				this.closeCaptureRegionAndCommit(session, tr)
-			}
-		}
-
-		if (diarTrackChanging) {
-			session.batchCoordinator?.setDiarizationEnabled(prevDiarTrack, false)
-			const unblocked = session.captures[prevDiarTrack].setDiarizationEnabled(false)
-			if (unblocked.length > 0) this.commitAdmittedBatches(session, prevDiarTrack, unblocked)
-			this.flushDiarUsage(session)
-			session.diarTrack = nextDiarTrack
-		}
-
-		if (session.destinationPolicy === 'cloud_allowed') {
-			if (wantMic && !session.micStt) {
-				session.micStt = (await this.openTrackSttStream(session, stt, 'mic', hotwords)).stream
-			}
-			if (wantRemote && !session.remoteStt) {
-				session.remoteStt = (await this.openTrackSttStream(session, stt, 'remote', hotwords)).stream
-			}
-		}
-
-		if (session.helperStreamMode !== mode && this.helperWsUrl) {
-			this.clearHelperReconnectTimer(session)
-			const prevHelper = session.helperWs
-			session.helperWs = null
-			prevHelper?.close()
-			this.connectHelperOrMockPulse(session, stt, mode)
-		}
-
-		if (diarTrackChanging) {
-			await this.attachDiarizerIfAvailable(session, mode)
-		}
-
-		this.sessionLifecycle.dispatch(meetingId, {
-			type: 'cmd.track_sealed',
-			track: 'mic',
-			captureGeneration: sealingGen,
-		})
-		this.sessionLifecycle.dispatch(meetingId, {
-			type: 'cmd.track_sealed',
-			track: 'remote',
-			captureGeneration: sealingGen,
-		})
+		this.timelineStore.flushRealtimeBarrier(meetingId)
 		this.sessionLifecycle.dispatch(meetingId, {
 			type: 'cmd.barrier_flushed',
 			captureGeneration: sealingGen,
 		})
+		session.captureGeneration =
+			this.sessionLifecycle.getState(meetingId)?.captureGeneration ?? session.captureGeneration
+		const activeCapture = this.activeCaptures.get(meetingId)
+		if (activeCapture) {
+			activeCapture.generation = session.captureGeneration
+		}
+
+		if (diarTrackChanging) {
+			this.diarizer.disableTrackDiarization(meetingId, prevDiarTrack)
+			session.batchCoordinator?.setDiarizationEnabled(prevDiarTrack, false)
+			session.diarTrack = nextDiarTrack
+		}
+
+		if (session.destinationPolicy === 'cloud_allowed') {
+			if (wantMic) await this.streamStt.ensureTrackConnected(meetingId, 'mic')
+			if (wantRemote) await this.streamStt.ensureTrackConnected(meetingId, 'remote')
+		}
+
+		if (diarTrackChanging) {
+			await this.diarizer.attachIfAvailable(meetingId, mode)
+		}
+
+		const localRecovery = this.localOnlyRecoveryTasks.get(meetingId)
+		if (localRecovery) {
+			await localRecovery
+		}
 
 		const modeLabel =
 			mode === 'dual' ? 'Mix · mic + speaker' : mode === 'mic' ? 'Mic · 麦克风' : 'Speaker · 扬声器'
@@ -5919,77 +4821,43 @@ export class MeetingOrchestrator {
 			if (session) {
 				const sealingGen =
 					this.sessionLifecycle.getState(meetingId)?.captureGeneration ?? session.captureGeneration
+				this.clearPeriodicTimer(session)
+
+				// 1. Drain final STT/diar commits while closing epoch is still active BEFORE sealing region
+				await this.streamStt.closeAndFlushTracks(meetingId, ['mic', 'remote'], { flushUsage: true })
+				await this.diarizer.flushAndClose(meetingId, { flushBeforeClose: true, flushUsage: true })
+
+				// 2. Seal active tracks & flush 2.5s cross-track barrier under current captureGeneration
 				this.sessionLifecycle.dispatch(meetingId, {
 					type: 'cmd.begin_seal',
 					target: 'draining',
 				})
-				this.sessions.delete(meetingId)
-				this.clearPeriodicTimer(session)
-				this.clearSttReconnectTimers(session)
-				if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
-				this.clearHelperReconnectTimer(session)
-				const endingHelper = session.helperWs
-				session.helperWs = null
-				endingHelper?.close()
-				session.micPendingPcm.length = 0
-				session.remotePendingPcm.length = 0
-				const endingMicStt = session.micStt
-				const endingRemoteStt = session.remoteStt
-				const endingDiar = session.diarizer
-				session.micStt = null
-				session.remoteStt = null
-				session.diarizer = null
-				// Drain final STT/diar commits while the closing epoch is still active, THEN invalidate epochs
-				await endingMicStt?.close().catch(() => {})
-				await endingRemoteStt?.close().catch(() => {})
-				await endingDiar?.flush().catch(() => {})
-				await endingDiar?.close().catch(() => {})
-				session.streamEpoch.mic += 1
-				session.streamEpoch.remote += 1
-				session.diarEpoch += 1
-				// Close and commit Workflow A Take 0 immediately, cancel & join any in-flight live B1 request
-				// so finalizeTask recovery never duplicates it, then seal WAV immediately!
-				if (session.batchCoordinator) {
-					await session.batchCoordinator.drainAll(['draining', 'paused', 'recording'])
-					session.batchCoordinator.setDiarizationEnabled('mic', false)
-					session.batchCoordinator.setDiarizationEnabled('remote', false)
-					await session.batchCoordinator.cancelAndAwaitCalibration()
-					session.batchCoordinator.dispose()
-				} else {
-					this.closeCaptureRegionAndCommit(session, 'mic')
-					this.closeCaptureRegionAndCommit(session, 'remote')
-					this.recordStreamingOnlyJournalSpan(session, 'mic')
-					this.recordStreamingOnlyJournalSpan(session, 'remote')
-				}
-				session.captures.mic.setDiarizationEnabled(false)
-				session.captures.remote.setDiarizationEnabled(false)
-				this.sessionLifecycle.dispatch(meetingId, {
-					type: 'cmd.track_sealed',
-					track: 'mic',
-					captureGeneration: sealingGen,
-				})
-				this.sessionLifecycle.dispatch(meetingId, {
-					type: 'cmd.track_sealed',
-					track: 'remote',
-					captureGeneration: sealingGen,
-				})
+				this.timelineStore.flushRealtimeBarrier(meetingId)
 				this.sessionLifecycle.dispatch(meetingId, {
 					type: 'cmd.barrier_flushed',
 					captureGeneration: sealingGen,
 				})
+
+				// 3. Cancel & join any in-flight live B1 calibration and await any local_only live recovery
+				if (session.batchCoordinator) {
+					session.batchCoordinator.setDiarizationEnabled('mic', false)
+					session.batchCoordinator.setDiarizationEnabled('remote', false)
+					await session.batchCoordinator.cancelAndAwaitCalibration()
+					session.batchCoordinator.dispose()
+				}
+				const localRecovery = this.localOnlyRecoveryTasks.get(meetingId)
+				if (localRecovery) {
+					await localRecovery
+				}
+
+				this.timelineStore.unregisterMeetingCommitHooks(meetingId)
+				this.sessions.delete(meetingId)
 				this.vault.flushDerivedMeetingState(meetingId)
-				this.flushSttUsage(session)
-				this.flushDiarUsage(session)
 
 				const wallMs = session.paused
 					? session.accumulatedMs
 					: session.accumulatedMs + (Date.now() - session.startedAtMs)
-				const audioMs = Math.max(
-					session.micWriter?.durationMs ?? 0,
-					session.remoteWriter?.durationMs ?? 0,
-				)
-				session.micWriter?.close()
-				session.remoteWriter?.close()
+				const { maxDurationMs: audioMs } = this.audioIngest.closeAndRemoveMeeting(meetingId)
 				this.vault.sealTrackAsset(meetingId, 'mic', this.vault.audioPath(detail.dirName, 'mic'))
 				this.vault.sealTrackAsset(
 					meetingId,
@@ -6212,19 +5080,12 @@ export class MeetingOrchestrator {
 		if (session) {
 			await session.batchCoordinator?.cancelAndAwaitCalibration()
 			session.batchCoordinator?.dispose()
+			this.timelineStore.unregisterMeetingCommitHooks(meetingId)
 			this.sessions.delete(meetingId)
 			this.clearPeriodicTimer(session)
-			this.clearSttReconnectTimers(session)
-			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
-			this.clearHelperReconnectTimer(session)
-			const closingHelper = session.helperWs
-			session.helperWs = null
-			closingHelper?.close()
-			await session.diarizer?.close().catch(() => {})
-			await session.micStt?.close().catch(() => {})
-			await session.remoteStt?.close().catch(() => {})
-			session.micWriter?.close()
-			session.remoteWriter?.close()
+			await this.streamStt.closeAndFlushTracks(meetingId, ['mic', 'remote'], { flushUsage: false })
+			await this.diarizer.flushAndClose(meetingId, { flushBeforeClose: false, flushUsage: false })
+			this.audioIngest.closeAndRemoveMeeting(meetingId)
 		}
 
 		this.vault.deleteMeeting(meetingId)
@@ -6492,6 +5353,7 @@ export class MeetingOrchestrator {
 				track: 'remote',
 				wavSamples,
 				requirePositiveJournal: true,
+				allowUnresolvedRecovery: true,
 			})
 		) {
 			return
@@ -9539,24 +8401,21 @@ export class MeetingOrchestrator {
 			this.discarded.add(meetingId)
 		}
 		this.regenerating.clear()
-		for (const [, session] of this.sessions) {
+		for (const [meetingId, session] of this.sessions) {
 			this.clearPeriodicTimer(session)
-			this.clearSttReconnectTimers(session)
-			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
-			this.clearHelperReconnectTimer(session)
-			const closingHelper = session.helperWs
-			session.helperWs = null
-			closingHelper?.close()
-			await session.diarizer?.close().catch(() => {})
-			await session.micStt?.close().catch(() => {})
-			await session.remoteStt?.close().catch(() => {})
-			this.flushSttUsage(session)
-			this.flushDiarUsage(session)
-			session.micWriter?.close()
-			session.remoteWriter?.close()
+			session.batchCoordinator?.dispose()
+			this.timelineStore.unregisterMeetingCommitHooks(meetingId)
+			await this.streamStt.closeAndFlushTracks(meetingId, ['mic', 'remote'], { flushUsage: true })
+			await this.diarizer.flushAndClose(meetingId, { flushBeforeClose: false, flushUsage: true })
+			this.audioIngest.closeAndRemoveMeeting(meetingId)
 		}
 		this.sessions.clear()
 		this.activeCaptures.clear()
+		this.audioIngest.dispose()
+		this.streamStt.dispose()
+		this.diarizer.dispose()
+		this.liveStage.dispose()
+		this.trackAdmission.dispose()
 		this.liveTranslate.dispose()
 		this.translationWorker.dispose()
 		this.paralinguisticsWorker.dispose()

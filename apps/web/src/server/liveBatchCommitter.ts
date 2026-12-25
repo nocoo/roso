@@ -1630,6 +1630,7 @@ export interface MeetingBatchCoordinatorOptions {
 	}) => string | undefined
 	initialSamples?: Partial<Record<AudioTrack, number>>
 	initialRegions?: Partial<Record<AudioTrack, number>>
+	passiveCalibrationOnly?: boolean
 	batchDeadlineMs?: number
 	diarWaitMaxMs?: number
 	barrierMaxWaitMs?: number
@@ -1777,6 +1778,7 @@ export class MeetingBatchCoordinator {
 
 		const journalState = options.vault.getCaptureJournalState(options.meetingId)
 		const needsLegacyBlockRecovery =
+			!options.passiveCalibrationOnly &&
 			options.vault.getMaxMediaBlockSeq(options.meetingId) > 0 &&
 			(journalState.allSpansByTrack.mic.length === 0 ||
 				journalState.allSpansByTrack.remote.length === 0)
@@ -1784,6 +1786,21 @@ export class MeetingBatchCoordinator {
 			? options.vault.loadMeetingTimeline(options.meetingId).blocks
 			: []
 		const initTrack = (track: AudioTrack, initialWav: number, initialRegion: number) => {
+			if (options.passiveCalibrationOnly) {
+				const settled = journalState.settledThrough[track]
+				const buf = new TrackWatermarkBuffer({
+					track,
+					initialSample: settled,
+					initialRegion,
+				})
+				if (initialWav > buf.writtenThrough) {
+					buf.syncCursor(initialWav)
+				}
+				if (settled > 0) {
+					buf.restoreAuthorizedSpan(0, settled)
+				}
+				return buf
+			}
 			// If legacy pre-journal MediaBlocks exist on this track, register ONLY their exact PCM spans
 			// as local_only committed rows (never skipping or upgrading unaccounted WAV tails!).
 			const trackExistingSpans: SampleSpan[] = [...journalState.allSpansByTrack[track]]
@@ -1993,19 +2010,112 @@ export class MeetingBatchCoordinator {
 		if (this.disposed) return
 		const buf = this.buffers[track]
 		buf.pushAuthorizedPcm(pcm16, writtenThrough, this.opts.getMode())
+		if (this.opts.passiveCalibrationOnly) return
 		if (this.realtimeStreams[track].length > 0) {
 			this.maybeAdmitRealtimeTrack(track)
-		} else if (!this.sawStreamingOnTrack[track]) {
+		} else if (this.opts.getDestinationPolicy() === 'local_only') {
 			this.maybeScheduleTrack(track)
 		} else if (
 			buf.writtenThrough - buf.settledThrough >= REALTIME_MAX_CHUNK_SAMPLES &&
 			buf.isVerifiedSilence(buf.settledThrough, buf.writtenThrough)
 		) {
-			// Advance quiet gaps between streaming utterances cleanly as zero-block silence
 			this.maybeScheduleTrack(track)
 		} else if (buf.writtenThrough - buf.settledThrough >= BATCH_MAX_CHUNK_SAMPLES) {
-			// Streaming outage safeguard: if > 22s of voiced audio arrived with 0 streaming deltas, let Batch backfill
+			// D1: >= 35s outage cap settles locally as unresolved (zero mid-meeting cloud Batch calls)
 			this.maybeScheduleTrack(track)
+		}
+	}
+
+	recordExternalPcm(
+		track: AudioTrack,
+		pcm16: Int16Array,
+		writtenThrough: number,
+		muted: boolean,
+	): void {
+		if (this.disposed) return
+		const buf = this.buffers[track]
+		if (muted) {
+			buf.pushMutedZeroPcm(pcm16.length, writtenThrough)
+		} else {
+			buf.pushAuthorizedPcm(pcm16, writtenThrough, this.opts.getMode())
+		}
+	}
+
+	ingestExternalSettledProposal(input: {
+		track: AudioTrack
+		region: number
+		loSample: number
+		hiSample: number
+		nextWatermark: number
+		owner: 'realtime_take0' | 'batch_backfill' | 'local_kiwy'
+		calibrationStatus: 'pending' | 'done' | 'not_applicable'
+		committedSuffix: readonly SeamTokenEvidence[]
+		committedDisplayText: string
+		deduplicated: boolean
+		admittedRows: ReadonlyArray<{
+			turnId: string
+			track: AudioTrack
+			region: number
+			blockSeq: number
+			firstPiece: number
+			afterPiece: number
+			pcm: SampleSpan
+			speaker: string
+			voice: string | null
+			text: string
+			windowKey: { track: AudioTrack; region: number; loSample: number; hiSample: number }
+		}>
+	}): void {
+		if (this.disposed) return
+		const buf = this.buffers[input.track]
+		if (buf.region < input.region) {
+			buf.region = input.region
+		}
+		buf.commitSettled({
+			nextWatermark: input.nextWatermark,
+			committedSuffix: [...input.committedSuffix],
+			heldHead: [],
+			committedDisplayText: input.committedDisplayText,
+		})
+		if (input.deduplicated) return
+
+		if (
+			input.owner === 'realtime_take0' &&
+			input.calibrationStatus === 'pending' &&
+			input.admittedRows.length > 0
+		) {
+			const nowMs = this.now()
+			if (this.pendingCalibrations[input.track].length === 0) {
+				this.calibrationQueueFirstQueuedAt[input.track] = nowMs
+			}
+			for (const r of input.admittedRows) {
+				this.pendingCalibrations[input.track].push({
+					turnId: r.turnId,
+					track: r.track,
+					region: r.region,
+					blockSeq: r.blockSeq,
+					base: [r.firstPiece, r.afterPiece],
+					pcm: [r.pcm[0], r.pcm[1]],
+					speaker: r.speaker,
+					voice: r.voice,
+					take0Text: r.text,
+					windowKey: r.windowKey,
+					admittedAtMs: nowMs,
+					retryCount: 0,
+				})
+			}
+			this.maybeScheduleCalibration(input.track)
+		} else if (input.owner !== 'realtime_take0' || input.calibrationStatus === 'not_applicable') {
+			this.nonTake0Frontiers[input.track].push({
+				region: input.region,
+				loSample: input.loSample,
+				hiSample: input.nextWatermark,
+				committedSuffix: [...input.committedSuffix],
+			})
+			this.nonTake0Frontiers[input.track].sort(
+				(a, b) => a.loSample - b.loSample || a.hiSample - b.hiSample,
+			)
+			this.drainNonTake0Frontiers(input.track)
 		}
 	}
 
@@ -2039,6 +2149,60 @@ export class MeetingBatchCoordinator {
 		const buf = this.buffers[track]
 		this.sawStreamingOnTrack[track] = true
 		const samplePos = buf.writtenThrough
+
+		// D1 Outage Recovery: settle [W, gapEnd) locally as unresolved BEFORE attributing recovered stream delta!
+		if (
+			text.trim() &&
+			this.realtimeStreams[track].length === 0 &&
+			this.opts.getDestinationPolicy() === 'cloud_allowed' &&
+			samplePos - buf.settledThrough >= 22 * TIMELINE_SAMPLE_RATE
+		) {
+			const estDur = Math.min(
+				Math.round(4.5 * TIMELINE_SAMPLE_RATE),
+				Math.max(
+					Math.round(0.4 * TIMELINE_SAMPLE_RATE),
+					Array.from(text.trim()).length * Math.round(0.09 * TIMELINE_SAMPLE_RATE),
+				),
+			)
+			const gapEnd = Math.max(buf.settledThrough, Math.min(samplePos, samplePos - estDur))
+			if (gapEnd - buf.settledThrough >= TIMELINE_SAMPLE_RATE) {
+				const W = buf.settledThrough
+				const outcome = buf.isVerifiedSilence(W, gapEnd) ? 'silence' : 'unresolved'
+				const gapFence: PublishFence = {
+					captureGeneration: this.captureGeneration,
+					track,
+					region: buf.region,
+					requestId: ++this.requestSeq,
+					expectedWatermark: W,
+					allowedPhases: ['recording', 'paused', 'draining'],
+				}
+				buf.markAttempted(gapEnd)
+				void this.publisher.enqueue({
+					fence: gapFence,
+					loSample: W,
+					hiSample: gapEnd,
+					nextWatermark: gapEnd,
+					outcome,
+					windowHash: computeCaptureWindowHash({
+						track,
+						region: buf.region,
+						loSample: W,
+						hiSample: gapEnd,
+						outcome,
+					}),
+					destinationPolicy: 'cloud_allowed',
+					plans: [],
+					diarSnapshot: null,
+					committedSuffix: buf.committedSuffix,
+					heldHead: [],
+					committedDisplayText: '',
+					forcedCut: false,
+					triggerReason: 'fallback',
+					isDrain: false,
+				})
+			}
+		}
+
 		this.stages[track].pushStableDelta(text, nowMs, { ...meta, audioSample: samplePos })
 		this.fallbacks[track].push(text, samplePos, streamEpoch)
 		if (text.trim() && samplePos >= buf.settledThrough) {
@@ -2047,19 +2211,6 @@ export class MeetingBatchCoordinator {
 				audioSample: samplePos,
 				streamEpoch,
 			})
-		}
-		if (this.inFlight[track] && !this.backfillStreamYieldTimers[track]) {
-			this.backfillStreamYieldTimers[track] = setTimeout(() => {
-				this.backfillStreamYieldTimers[track] = null
-				if (this.inFlight[track] && !this.disposed && this.realtimeStreams[track].length > 0) {
-					// Preempt slow backfill cleanly: executeDecision freezes [W, probeEnd) as `unresolved`
-					// and advances W so Workflow A resumes strictly from probeEnd without misattributing outage audio.
-					this.backfillPreempted[track] = true
-					this.regionAborts[track].abort()
-					this.regionAborts[track] = new AbortController()
-				}
-			}, 3_000)
-			this.backfillStreamYieldTimers[track]?.unref?.()
 		}
 		buf.notifyStreamDelta(text)
 		this.maybeAdmitRealtimeTrack(track)
@@ -3815,6 +3966,40 @@ export class MeetingBatchCoordinator {
 					loSample: decision.loSample,
 					hiSample: decision.probeEnd,
 					outcome: decision.zeroBlockOutcome,
+				}),
+				destinationPolicy,
+				plans: [],
+				diarSnapshot: null,
+				committedSuffix: buf.committedSuffix,
+				heldHead: [],
+				committedDisplayText: '',
+				forcedCut: false,
+				triggerReason: decision.reason,
+				isDrain,
+			}
+			await this.publisher.enqueue(proposal)
+			this.fallbacks[track].discardThrough(decision.probeEnd)
+			return
+		}
+
+		// D1: In cloud_allowed mode, non-Take-0 gaps NEVER call mid-meeting/seal cloud Batch; settle locally as unresolved
+		if (destinationPolicy === 'cloud_allowed') {
+			buf.markAttempted(decision.probeEnd)
+			const outcome = buf.isVerifiedSilence(decision.loSample, decision.probeEnd)
+				? 'silence'
+				: 'unresolved'
+			const proposal: TrackCommitProposal = {
+				fence,
+				loSample: decision.loSample,
+				hiSample: decision.probeEnd,
+				nextWatermark: decision.probeEnd,
+				outcome,
+				windowHash: computeCaptureWindowHash({
+					track,
+					region,
+					loSample: decision.loSample,
+					hiSample: decision.probeEnd,
+					outcome,
 				}),
 				destinationPolicy,
 				plans: [],

@@ -124,6 +124,8 @@ export type WatermarkAdvancedPayload = {
 	region: number
 	settledThrough: number
 	committedSuffix: readonly CommittedSeamFragment[]
+	admittedCutSample?: number
+	committedDisplayText?: string
 }
 
 export type HotwordsUpdatedPayload = {
@@ -158,6 +160,8 @@ export type RealtimeEvent =
 				streamEpoch: number
 				text: string
 				speakerLabel?: string
+				startMs?: number
+				endMs?: number
 			}
 	  >
 	| EventEnvelope<
@@ -168,6 +172,12 @@ export type RealtimeEvent =
 				text: string
 				audioSample: number
 				speakerLabel?: string
+				startMs?: number
+				endMs?: number
+				preSegmentedFinal?: {
+					startMs: number
+					endMs: number
+				}
 			}
 	  >
 	| EventEnvelope<

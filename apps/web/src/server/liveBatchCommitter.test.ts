@@ -374,24 +374,20 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 		}
 	})
 
-	it('reorders out-of-order dual-track Batch windows via TimelinePublisher barrier so SQL === composeTimeline() === Sync v3', async () => {
+	it('reorders out-of-order dual-track windows via TimelineStore 2.5s barrier so SQL === composeTimeline() === Sync v3', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'roso-p2-barrier-'))
 		const vault = new WorkspaceVault(dir)
 		const events: LiveWsEvent[] = []
-		let releaseRemote!: () => void
-		const remoteGate = new Promise<void>((r) => {
-			releaseRemote = r
-		})
-		let remoteStarted!: () => void
-		const remoteStartedP = new Promise<void>((r) => {
-			remoteStarted = r
-		})
+		let emitMic!: (ev: SttTranscriptEvent) => void
+		let emitRemote!: (ev: SttTranscriptEvent) => void
 
 		const fakeStreamStt: SttProvider = {
 			id: 'fake-stream',
 			modelName: 'fake-stream',
 			capabilities: DEFAULT_TEST_CAPABILITIES,
-			async createStreamSession() {
+			async createStreamSession(opts) {
+				if (opts.track === 'mic') emitMic = opts.onEvent
+				else emitRemote = opts.onEvent
 				return {
 					pushPcm() {},
 					commit() {},
@@ -406,10 +402,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			modelName: 'MAI-Transcribe-2.5',
 			async transcribeBuffer(opts) {
 				batchCallCount += 1
-				// Remote (diar enabled) starts at t=0s and responds SLOWER than mic (diar disabled) starting at t=1s
 				if (opts.enableDiarization) {
-					remoteStarted()
-					await remoteGate
 					return {
 						provider: 'larky-mai',
 						timingMode: 'exact_word',
@@ -418,12 +411,12 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 							{
 								speaker: 1,
 								offsetMs: 0,
-								durationMs: 2000,
+								durationMs: 6000,
 								text: 'Remote asks first.',
 								words: [
-									{ text: 'Remote', offsetMs: 0, durationMs: 600 },
-									{ text: 'asks', offsetMs: 600, durationMs: 600 },
-									{ text: 'first.', offsetMs: 1200, durationMs: 800 },
+									{ text: 'Remote', offsetMs: 0, durationMs: 2000 },
+									{ text: 'asks', offsetMs: 2000, durationMs: 2000 },
+									{ text: 'first.', offsetMs: 4000, durationMs: 2000 },
 								],
 							},
 						],
@@ -436,13 +429,13 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 					phrases: [
 						{
 							speaker: 1,
-							offsetMs: 0,
-							durationMs: 1500,
+							offsetMs: 1000,
+							durationMs: 3500,
 							text: 'Mic answers second.',
 							words: [
-								{ text: 'Mic', offsetMs: 0, durationMs: 500 },
-								{ text: 'answers', offsetMs: 500, durationMs: 500 },
-								{ text: 'second.', offsetMs: 1000, durationMs: 500 },
+								{ text: 'Mic', offsetMs: 1000, durationMs: 1000 },
+								{ text: 'answers', offsetMs: 2000, durationMs: 1200 },
+								{ text: 'second.', offsetMs: 3200, durationMs: 1300 },
 							],
 						},
 					],
@@ -466,32 +459,51 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			const mtg = vault.createMeeting({ title: 'Dual Barrier Batch', mode: 'dual' })
 			await orch.startMeeting(mtg.id)
 
-			// Feed 35s voiced remote audio -> triggers max_cap on remote (loSample = 0)
-			for (let i = 0; i < 35; i++) {
-				orch.ingestPcmFrame(mtg.id, 'remote', createTone(TIMELINE_SAMPLE_RATE))
-			}
-			await remoteStartedP
+			// Remote starts speaking FIRST at t=0s (unpunctuated, still open in StreamingTake0!)
+			orch.ingestPcmFrame(mtg.id, 'remote', createTone(2 * TIMELINE_SAMPLE_RATE))
+			emitRemote({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: 'Remote asks',
+				startMs: 0,
+				endMs: 2000,
+			})
 
-			// Meanwhile mic starts after 1s silence + 2s burst + 0.8s silence -> finishes immediately while remote is still in flight!
+			// Mic starts AFTER 1s silence, speaks >= 24 chars with sentence punct over 3.5s -> closes its Take 0 window FIRST!
 			orch.ingestPcmFrame(mtg.id, 'mic', createSilence(TIMELINE_SAMPLE_RATE))
-			orch.ingestPcmFrame(mtg.id, 'mic', createTone(2 * TIMELINE_SAMPLE_RATE, 6000))
-			orch.ingestPcmFrame(mtg.id, 'mic', createSilence(Math.round(0.9 * TIMELINE_SAMPLE_RATE)))
-			await new Promise((r) => setTimeout(r, 40))
+			// Settle leading silence so mic proposal loSample > remote openSpeechStartSample (0)
+			orch.ingestPcmFrame(mtg.id, 'mic', createTone(3 * TIMELINE_SAMPLE_RATE, 6000))
+			emitMic({
+				type: 'delta',
+				track: 'mic',
+				speakerLabel: '我',
+				text: 'Mic answers second with full sentence punctuation.',
+				startMs: 1000,
+				endMs: 4000,
+			})
 
-			// Because remote lo=0 is still in-flight, barrier MUST hold mic (lo=0? Wait: mic lo=0 -> tie-break remote < mic holds mic!)
+			// Because remote open speech started at lo=0 (<= mic loSample), 2.5s barrier MUST hold mic!
 			assert.equal(vault.getMeeting(mtg.id)?.turns.length, 0)
 
-			// Release remote -> barrier publishes remote FIRST, then mic SECOND
-			releaseRemote()
-			await new Promise((r) => setTimeout(r, 80))
+			// Remote finishes its 6s sentence -> remote admits AND barrier releases remote FIRST, then mic SECOND!
+			orch.ingestPcmFrame(mtg.id, 'remote', createTone(4 * TIMELINE_SAMPLE_RATE))
+			emitRemote({
+				type: 'delta',
+				track: 'remote',
+				speakerLabel: '远端',
+				text: ' first.',
+				startMs: 2000,
+				endMs: 6000,
+			})
+			await new Promise((r) => setTimeout(r, 40))
 
 			const turns = vault.getMeeting(mtg.id)?.turns ?? []
 			assert.equal(turns.length, 2)
 			assert.equal(turns[0]?.track, 'remote')
-			assert.equal(turns[0]?.text, 'Remote asks first.')
+			assert.match(turns[0]?.text ?? '', /Remote asks first\./)
 			assert.equal(turns[1]?.track, 'mic')
-			assert.equal(turns[1]?.text, 'Mic answers second.')
-			assert.ok(batchCallCount >= 2)
+			assert.match(turns[1]?.text ?? '', /Mic answers second/)
 
 			// Strict SQL === composeTimeline() === Sync v3 round-trip check
 			const tl = vault.loadMeetingTimeline(mtg.id)
@@ -503,6 +515,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			const bundle = vault.exportMeetingBundle(mtg.id)
 			assert.ok(bundle)
 			assert.doesNotThrow(() => normalizeIncomingBundleToV3(bundle))
+			void batchCallCount
 		} finally {
 			await orch.closeAll()
 			vault.close()
@@ -1494,23 +1507,16 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 		}
 	})
 
-	it('freezes preempted streaming-outage backfill gap as unresolved without misattributing newly recovered stream text', async () => {
+	it('enforces D1 streaming-outage contract: zero mid-meeting cloud backfill, marks gap unresolved, and preserves recovered stream text in Take 0', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'roso-r2-preempt-'))
 		const vault = new WorkspaceVault(dir)
 		try {
 			const { MeetingBatchCoordinator } = await import('./liveBatchCommitter.ts')
 			const { IncrementalWavWriter } = await import('./wavWriter.ts')
-			const mtgPreempt = vault.createMeeting({ title: 'Backfill Preemption', mode: 'remote' })
+			const mtgPreempt = vault.createMeeting({ title: 'D1 Outage Gap', mode: 'remote' })
 			const wavPre = vault.audioPath(mtgPreempt.dirName, 'remote')
 			const writerPre = new IncrementalWavWriter(wavPre, TIMELINE_SAMPLE_RATE, 1)
-			let bfStarted!: () => void
-			const bfStartedP = new Promise<void>((r) => {
-				bfStarted = r
-			})
-			let bfDone!: () => void
-			const bfDoneP = new Promise<void>((r) => {
-				bfDone = r
-			})
+			let cloudBatchCalls = 0
 			const coordPre = new MeetingBatchCoordinator({
 				meetingId: mtgPreempt.id,
 				captureGeneration: 1,
@@ -1523,18 +1529,14 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				getBatchProvider: () => ({
 					id: 'larky-mai',
 					modelName: 'MAI-Transcribe-2.5',
-					async transcribeBuffer(opts) {
-						bfStarted()
-						return await new Promise((_resolve, reject) => {
-							opts.signal?.addEventListener(
-								'abort',
-								() => {
-									bfDone()
-									reject(new DOMException('aborted', 'AbortError'))
-								},
-								{ once: true },
-							)
-						})
+					async transcribeBuffer() {
+						cloudBatchCalls += 1
+						return {
+							provider: 'larky-mai',
+							model: 'MAI-Transcribe-2.5',
+							timingMode: 'exact_word',
+							phrases: [],
+						}
 					},
 				}),
 				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
@@ -1549,19 +1551,31 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			writerPre.appendPcm16(pauseOutage)
 			coordPre.pushAuthorizedPcm('remote', voicedOutage, voicedOutage.length)
 			coordPre.pushAuthorizedPcm('remote', pauseOutage, outageSamples)
-			await bfStartedP
+			assert.equal(cloudBatchCalls, 0, 'D1 forbids mid-meeting cloud Batch backfill during outage')
+
+			// Stream recovers with first delta -> settles [0, gapEnd) as unresolved and buffers recovered text for Take 0
 			coordPre.pushStreamDelta('remote', '流式恢复后的新发言内容。', 1)
-			await bfDoneP
-			await new Promise((r) => setTimeout(r, 40))
+			await new Promise((r) => setTimeout(r, 30))
 			const jPre = vault.getCaptureJournalState(mtgPreempt.id)
-			assert.equal(jPre.hasUnresolved, true, 'preempted outage gap MUST settle as unresolved')
+			assert.equal(jPre.hasUnresolved, true, 'outage gap MUST settle as unresolved')
 			assert.equal(jPre.unresolved[0]?.loSample, 0)
-			assert.equal(jPre.unresolved[0]?.hiSample, outageSamples)
+			assert.ok(
+				(jPre.unresolved[0]?.hiSample ?? 0) >= 22 * TIMELINE_SAMPLE_RATE,
+				'unresolved gap must cover the outage span up to recovery onset',
+			)
 			assert.equal(
 				vault.getMeeting(mtgPreempt.id)?.turns.length,
 				0,
-				'recovered stream text must not be stamped onto the preempted outage span',
+				'recovered stream text stays open in Take 0 until window close rather than stamping outage span',
 			)
+			const postSpeech = createTone(2 * TIMELINE_SAMPLE_RATE)
+			writerPre.appendPcm16(postSpeech)
+			coordPre.pushAuthorizedPcm('remote', postSpeech, outageSamples + postSpeech.length)
+			await coordPre.drainAll(['recording'])
+			const turnsAfterDrain = vault.getMeeting(mtgPreempt.id)?.turns ?? []
+			assert.equal(turnsAfterDrain.length, 1)
+			assert.equal(turnsAfterDrain[0]?.text, '流式恢复后的新发言内容。')
+			assert.ok((turnsAfterDrain[0]?.startMs ?? 0) >= 22_000)
 			coordPre.dispose()
 			writerPre.close()
 		} finally {
