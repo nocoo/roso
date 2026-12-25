@@ -184,6 +184,31 @@ function readExactSync(
  * Positioned RIFF WAV parser and slice extractor.
  * Reads only chunk headers and the requested PCM window (never loads the full WAV file into RAM).
  */
+export function resolveParalinguisticClipWindow(
+	startMs: number,
+	endMs: number,
+	maxClipSec = 12,
+	sampleRate = 16_000,
+): {
+	safeStartMs: number
+	safeEndMs: number
+	loSample: number
+	hiSample: number
+} {
+	let safeStartMs = Math.max(0, Math.round(startMs))
+	const safeEndMs = Math.max(safeStartMs, Math.round(endMs))
+	const maxMs = Math.max(1, Math.round(maxClipSec * 1000))
+	if (safeEndMs - safeStartMs > maxMs) {
+		safeStartMs = safeEndMs - maxMs
+	}
+	const loSample = Math.max(0, Math.floor((safeStartMs * sampleRate) / 1000))
+	const hiSample = Math.max(
+		loSample + 1,
+		safeEndMs > safeStartMs ? Math.ceil((safeEndMs * sampleRate) / 1000) : loSample + 1,
+	)
+	return { safeStartMs, safeEndMs, loSample, hiSample }
+}
+
 export function extractWavClipBuffer(
 	wavPath: string,
 	startMs: number,
@@ -250,19 +275,12 @@ export function extractWavClipBuffer(
 			throw new Error('WAV contains no audio frames')
 		}
 
-		let safeStartMs = Math.max(0, Math.round(startMs))
-		const safeEndMs = Math.max(safeStartMs, Math.round(endMs))
-		const maxMs = Math.round(maxClipSec * 1000)
-		if (safeEndMs - safeStartMs > maxMs) {
-			safeStartMs = safeEndMs - maxMs
+		const clipWin = resolveParalinguisticClipWindow(startMs, endMs, maxClipSec, sampleRate)
+		if (clipWin.loSample >= totalFrames) {
+			throw new Error('WAV clip start exceeds total audio frames')
 		}
-
-		const startFrame = Math.min(totalFrames - 1, Math.floor((safeStartMs / 1000) * sampleRate))
-		const requestedEndFrame =
-			safeEndMs > safeStartMs
-				? Math.min(totalFrames, Math.ceil((safeEndMs / 1000) * sampleRate))
-				: totalFrames
-		const endFrame = Math.max(startFrame + 1, requestedEndFrame)
+		const startFrame = clipWin.loSample
+		const endFrame = Math.max(startFrame + 1, Math.min(totalFrames, clipWin.hiSample))
 		const sliceBytes = (endFrame - startFrame) * blockAlign
 		const out = Buffer.allocUnsafe(44 + sliceBytes)
 		const bytesRead = readExactSync(fd, out, 44, sliceBytes, dataOffset + startFrame * blockAlign)

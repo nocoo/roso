@@ -25,6 +25,8 @@ export const AUTH_DEFAULT_MIN_PARAGRAPH_CHARS = 120 // CJK chars (~20-25s)
 export const AUTH_DEFAULT_MIN_PARAGRAPH_WORDS = 55 // Latin words (~20-25s)
 export const AUTH_DEFAULT_MIN_PARAGRAPH_SEC = 20
 export const AUTH_DEFAULT_MAX_SEGMENT_SEC = 45
+export const AUTH_DEFAULT_MAX_SEGMENT_MS = AUTH_DEFAULT_MAX_SEGMENT_SEC * 1_000
+export const AUTH_PREV_STITCH_MAX_GAP_MS = 8_000
 export const AUTH_DEFAULT_MAX_SEGMENT_CHARS = 950
 export const AUTH_HELD_TAIL_MAX_CHARS = 16
 const BACKCHANNEL_MAX_SAMPLES = Math.round(1.0 * TIMELINE_SAMPLE_RATE) // 1.0s
@@ -682,19 +684,18 @@ export function planAuthoritativeWindow(options: {
 
 		if (openingSameAsPrev) {
 			const gapMs = Math.max(0, samplesToStartMs(firstSent.loSample) - prevTurn.endMs)
-			const mergedSpanSec = Math.max(
-				0,
-				(samplesToEndMs(firstSent.hiSample) - prevTurn.startMs) / 1000,
-			)
+			const mergedSpanMs = Math.max(0, samplesToEndMs(firstSent.hiSample) - prevTurn.startMs)
 			const prevSize = countCjkAndWords(prevTurn.text)
 			const prevUnderMergeCap =
 				prevTurn.durationSec < 32 &&
-				mergedSpanSec <= 45 &&
+				mergedSpanMs <= AUTH_DEFAULT_MAX_SEGMENT_MS &&
 				prevSize.cjk < 240 &&
 				prevSize.words < 105
 			if (
-				(prevTurn.isOpen && gapMs < 8_000 && mergedSpanSec <= 45) ||
-				(startsLowercase && gapMs < 3_500 && mergedSpanSec <= 45)
+				(prevTurn.isOpen &&
+					gapMs <= AUTH_PREV_STITCH_MAX_GAP_MS &&
+					mergedSpanMs <= AUTH_DEFAULT_MAX_SEGMENT_MS) ||
+				(startsLowercase && gapMs < 3_500 && mergedSpanMs <= AUTH_DEFAULT_MAX_SEGMENT_MS)
 			) {
 				// Stitch open mid-sentence tail or lowercase continuation ONLY across short contiguous gaps
 				mergesIntoPrev = true
@@ -703,7 +704,7 @@ export function planAuthoritativeWindow(options: {
 			} else {
 				mergesIntoPrev =
 					prevTurn.durationSec < 22 &&
-					mergedSpanSec <= 45 &&
+					mergedSpanMs <= AUTH_DEFAULT_MAX_SEGMENT_MS &&
 					prevSize.cjk < 160 &&
 					prevSize.words < 70 &&
 					gapMs < 1_500

@@ -5605,6 +5605,244 @@ describe('MeetingOrchestrator', () => {
 			assert.ok(events.some((e) => e.type === 'notes_updated'))
 			assert.ok(events.some((e) => e.type === 'documents_updated'))
 			assert.ok(events.some((e) => e.type === 'meeting_status'))
+
+			// 6. Explicit empty translation clears stale translation even when source text is unchanged,
+			//    and concurrent doc revision conflict aborts cross-asset commit atomically!
+			vault.updateTurnEnrichment(mtg.id, 't-1', { translation: '旧译文' })
+			assert.equal(vault.getMeeting(mtg.id)?.turns[0]?.translation, '旧译文')
+
+			let mode: 'clear_tr' | 'doc_conflict' | 'turn_conflict' = 'clear_tr'
+			const casLlm: LlmProvider = {
+				id: 'cas-llm',
+				modelName: 'group/workflow',
+				async generateText() {
+					return ''
+				},
+				async generateWithTools(opts) {
+					if (mode === 'clear_tr') {
+						await opts.executeTool({
+							id: 'c-tr-clear',
+							name: 'update_transcript_turn',
+							arguments: { turnId: 't-1', translation: '' },
+						})
+						return { text: '已清空译文。', toolCalls: [] }
+					}
+					if (mode === 'turn_conflict') {
+						await opts.executeTool({
+							id: 'c-glob',
+							name: 'replace_term_globally',
+							arguments: { wrong: 'Aether', right: 'Nova' },
+						})
+						// Concurrent turn translation enrichment lands while LLM is running -> must abort whole batch!
+						vault.updateTurnEnrichment(mtg.id, 't-1', { translation: '后台刚生成的新译文' })
+						return { text: '尝试全局替换。', toolCalls: [] }
+					}
+					await opts.executeTool({
+						id: 'c-turn',
+						name: 'update_transcript_turn',
+						arguments: { turnId: 't-1', text: 'Should rollback on doc CAS conflict.' },
+					})
+					await opts.executeTool({
+						id: 'c-doc',
+						name: 'update_meeting_doc',
+						arguments: { slug: 'deep-dive', content: 'Stale doc edit' },
+					})
+					// Simulate concurrent external edit bumping doc revision before Phase 3 commit!
+					vault.putMeetingDoc(mtg.id, {
+						slug: 'deep-dive',
+						kind: 'report',
+						title: 'Aether 调研报告',
+						content: 'Concurrent newer external revision',
+						source: 'user',
+					})
+					return { text: '尝试提交冲突修改。', toolCalls: [] }
+				},
+			}
+			const casOrch = new MeetingOrchestrator({
+				vault,
+				getSttProvider: () => new MockSttProvider(),
+				getLlmProvider: () => casLlm,
+			})
+			try {
+				await casOrch.askCopilot(mtg.id, '清空 t-1 译文')
+				assert.equal(
+					vault.getMeeting(mtg.id)?.turns[0]?.translation,
+					undefined,
+					'explicit empty translation must clear persisted translation',
+				)
+
+				mode = 'doc_conflict'
+				await casOrch.askCopilot(mtg.id, '修改 t-1 与文档')
+				assert.equal(
+					vault.getMeeting(mtg.id)?.turns[0]?.text,
+					'We evaluated Aether for this exact example.',
+					'concurrent doc CAS conflict must abort cross-asset mutation atomically',
+				)
+
+				mode = 'turn_conflict'
+				await casOrch.askCopilot(mtg.id, '把 Aether 换成 Nova')
+				const afterTurnConflict = vault.getMeeting(mtg.id)!
+				assert.equal(
+					afterTurnConflict.turns[0]?.translation,
+					'后台刚生成的新译文',
+					'newer concurrent translation must not be wiped',
+				)
+				assert.equal(
+					afterTurnConflict.notes.overview,
+					'确认采用 Aether 引擎并于 Q2 上线。',
+					'turn CAS conflict must abort global notes/workspace mutation atomically instead of partial commit',
+				)
+			} finally {
+				await casOrch.closeAll()
+			}
+
+			// 7. Paralinguistics 30s long turn ([0s, 30s)): checks LAST 12s [18s, 30s) matching extractWavClipBuffer!
+			//    Verify all 3 cases via acknowledgeUnresolved: true so execution reaches schedulePostMeetingParalinguistics:
+			//    (a) [0, 24s) authorized + [24, 30s) unresolved -> 0 calls;
+			//    (b) [0, 30s) fully authorized -> 1 call (control);
+			//    (c) [0, 10s) unresolved + [10, 30s) authorized (so last 12s [18, 30s) IS authorized!) -> 1 call & exact 12s clip!
+			const { extractWavClipBuffer, resolveParalinguisticClipWindow } =
+				await import('./audioIntel.ts')
+			const run30sParaCase = async (
+				kind: 'tail_gap' | 'all_ok' | 'head_gap_tail_ok',
+			): Promise<{ calls: number; clipBytes: number }> => {
+				const m = vault.createMeeting({ title: `Para-${kind}`, mode: 'remote' })
+				const wavP = vault.audioPath(m.dirName, 'remote')
+				const w = new IncrementalWavWriter(wavP, 16_000, 1)
+				w.appendPcm16(createTone(30 * 16_000))
+				w.close()
+				if (kind === 'tail_gap') {
+					vault.publishLiveBatchWindow(m.id, {
+						track: 'remote',
+						region: 0,
+						loSample: 0,
+						hiSample: 24 * 16_000,
+						windowHash: `h-${kind}-1`,
+						settledToSample: 24 * 16_000,
+						destinationPolicy: 'cloud_allowed',
+						owner: 'batch',
+						calibrationStatus: 'done',
+						plans: [
+							{
+								track: 'remote',
+								region: 0,
+								pcm: [0, 30 * 16_000],
+								pieces: ['这是一段持续三十秒的长发言前段已授权但最后六秒存在未授权缺口。'],
+								est: [[0, 30 * 16_000]],
+								relativeStarts: [{ at: 0, voice: '远端-1', confidence: 0.9, flags: [] }],
+								overlap: false,
+								forcedCut: false,
+							},
+						],
+					})
+					vault.recordCaptureJournalOutcome(m.id, {
+						track: 'remote',
+						region: 0,
+						loSample: 24 * 16_000,
+						hiSample: 30 * 16_000,
+						windowHash: `h-${kind}-gap`,
+						outcome: 'unresolved',
+						settledToSample: 30 * 16_000,
+						destinationPolicy: 'cloud_allowed',
+					})
+				} else if (kind === 'all_ok') {
+					vault.publishLiveBatchWindow(m.id, {
+						track: 'remote',
+						region: 0,
+						loSample: 0,
+						hiSample: 30 * 16_000,
+						windowHash: `h-${kind}-1`,
+						settledToSample: 30 * 16_000,
+						destinationPolicy: 'cloud_allowed',
+						owner: 'batch',
+						calibrationStatus: 'done',
+						plans: [
+							{
+								track: 'remote',
+								region: 0,
+								pcm: [0, 30 * 16_000],
+								pieces: ['这是一段完整三十秒均已通过正向日志授权的长发言对照组。'],
+								est: [[0, 30 * 16_000]],
+								relativeStarts: [{ at: 0, voice: '远端-1', confidence: 0.9, flags: [] }],
+								overlap: false,
+								forcedCut: false,
+							},
+						],
+					})
+				} else {
+					vault.recordCaptureJournalOutcome(m.id, {
+						track: 'remote',
+						region: 0,
+						loSample: 0,
+						hiSample: 10 * 16_000,
+						windowHash: `h-${kind}-gap`,
+						outcome: 'unresolved',
+						settledToSample: 10 * 16_000,
+						destinationPolicy: 'cloud_allowed',
+					})
+					vault.publishLiveBatchWindow(m.id, {
+						track: 'remote',
+						region: 0,
+						loSample: 10 * 16_000,
+						hiSample: 30 * 16_000,
+						windowHash: `h-${kind}-ok`,
+						settledToSample: 30 * 16_000,
+						destinationPolicy: 'cloud_allowed',
+						owner: 'batch',
+						calibrationStatus: 'done',
+						plans: [
+							{
+								track: 'remote',
+								region: 0,
+								pcm: [0, 30 * 16_000],
+								pieces: ['这是一段前十秒缺口但末尾十八到三十秒完整正向授权的长发言。'],
+								est: [[0, 30 * 16_000]],
+								relativeStarts: [{ at: 0, voice: '远端-1', confidence: 0.9, flags: [] }],
+								overlap: false,
+								forcedCut: false,
+							},
+						],
+					})
+				}
+				let calls = 0
+				let clipBytes = 0
+				const pOrch = new MeetingOrchestrator({
+					vault,
+					getSttProvider: () => new MockSttProvider(),
+					getLlmProvider: () => casLlm,
+					isParalinguisticsEnabled: () => true,
+					analyzeTurnParalinguistics: async ({ wavPath: wp, startMs, endMs }) => {
+						calls += 1
+						clipBytes = extractWavClipBuffer(wp, startMs, endMs, 12).byteLength
+						return null
+					},
+				})
+				try {
+					await pOrch.endMeeting(m.id, { acknowledgeUnresolved: true })
+					await new Promise((r) => setTimeout(r, 60))
+				} finally {
+					await pOrch.closeAll()
+				}
+				return { calls, clipBytes }
+			}
+
+			assert.deepEqual(resolveParalinguisticClipWindow(0, 30_000, 12, 16_000), {
+				safeStartMs: 18_000,
+				safeEndMs: 30_000,
+				loSample: 18 * 16_000,
+				hiSample: 30 * 16_000,
+			})
+			const resTailGap = await run30sParaCase('tail_gap')
+			assert.equal(resTailGap.calls, 0, '[24s, 30s) unresolved in last 12s must block cloud call')
+			const resAllOk = await run30sParaCase('all_ok')
+			assert.equal(resAllOk.calls, 1, 'fully authorized [0, 30s) control must invoke analyzer once')
+			const resHeadGap = await run30sParaCase('head_gap_tail_ok')
+			assert.equal(
+				resHeadGap.calls,
+				1,
+				'authorized last 12s [18s, 30s) must succeed despite [0, 10s) gap',
+			)
+			assert.equal(resHeadGap.clipBytes, 44 + 12 * 16_000 * 2)
 		} finally {
 			await orch.closeAll()
 			vault.close()

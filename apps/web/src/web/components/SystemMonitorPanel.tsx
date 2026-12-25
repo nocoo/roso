@@ -302,7 +302,7 @@ const ApiCallTimelineCard = memo(function ApiCallTimelineCard({
 				{timeline.lanes.map((lane) => (
 					<div
 						key={lane.key}
-						className={`roso-console-seq-lane ${lane.activeCount > 0 ? 'is-active' : ''} ${lane.hasOverlap ? 'is-stacked' : ''}`}
+						className={`roso-console-seq-lane ${lane.activeCount > 0 ? 'is-active' : ''} ${lane.hasOverlap ? 'is-stacked' : ''} ${lane.hasTripleOverlap ? 'is-triple' : ''}`}
 						title={`${lane.label} · ${lane.activeCount > 0 ? t(`${lane.activeCount} 进行中`, `${lane.activeCount} active`) : t(`近 ${timeline.windowSec}s 共 ${lane.totalInWindow} 次`, `${lane.totalInWindow} calls`)}`}
 					>
 						<span className="roso-console-seq-code font-basalt-mono">{lane.code}</span>
@@ -314,7 +314,7 @@ const ApiCallTimelineCard = memo(function ApiCallTimelineCard({
 								{lane.bars.map((bar) => (
 									<span
 										key={bar.id}
-										className={`roso-console-seq-call ${apiTimelineBarTone(bar.status)} ${lane.hasOverlap ? (bar.slot === 0 ? 'is-slot-0' : 'is-slot-1') : 'is-centered'}`}
+										className={`roso-console-seq-call ${apiTimelineBarTone(bar.status)} ${lane.hasOverlap ? `is-slot-${bar.slot}` : 'is-centered'}`}
 										data-testid="console-api-call"
 										data-lane={bar.lane}
 										data-running={bar.running ? 'true' : 'false'}

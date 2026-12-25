@@ -2748,6 +2748,14 @@ body::before {
 	min-width: 0.5625rem;
 }
 
+.roso-console-seq-lane.is-triple .roso-console-seq-track {
+	height: 0.9375rem;
+}
+
+.roso-console-seq.is-expanded .roso-console-seq-lane.is-triple .roso-console-seq-track {
+	height: 1.375rem;
+}
+
 .roso-console-seq-call.is-centered {
 	top: 50%;
 }
@@ -2758,6 +2766,18 @@ body::before {
 
 .roso-console-seq-call.is-slot-1 {
 	top: 72%;
+}
+
+.roso-console-seq-lane.is-triple .roso-console-seq-call.is-slot-0 {
+	top: 22%;
+}
+
+.roso-console-seq-lane.is-triple .roso-console-seq-call.is-slot-1 {
+	top: 50%;
+}
+
+.roso-console-seq-call.is-slot-2 {
+	top: 78%;
 }
 
 .roso-console-seq-call.is-running {

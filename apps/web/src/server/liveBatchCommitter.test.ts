@@ -2696,4 +2696,831 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('calibrates pending Take 0 draft with distinct refined text even after a trailing silence window settles first', async () => {
+		const { MeetingBatchCoordinator } = await import('./liveBatchCommitter.ts')
+		const { IncrementalWavWriter } = await import('./wavWriter.ts')
+		const dir = mkdtempSync(join(tmpdir(), 'roso-b1-silence-frontier-'))
+		const vault = new WorkspaceVault(dir)
+		let batchCalls = 0
+		try {
+			const mtg = vault.createMeeting({ title: 'B1 Silence Frontier Guard', mode: 'dual' })
+			const wavPath = vault.audioPath(mtg.dirName, 'mic')
+			const writer = new IncrementalWavWriter(wavPath, TIMELINE_SAMPLE_RATE, 1)
+			const coord = new MeetingBatchCoordinator({
+				meetingId: mtg.id,
+				captureGeneration: 1,
+				vault,
+				getMode: () => 'dual',
+				getPhase: () => 'recording',
+				getDestinationPolicy: () => 'cloud_allowed',
+				isDiscarded: () => false,
+				getWavWriter: (tr) => (tr === 'mic' ? writer : null),
+				getBatchProvider: () => ({
+					id: 'larky-mai',
+					modelName: 'MAI-Transcribe-2.5',
+					async transcribeBuffer({ audioBuffer }) {
+						batchCalls += 1
+						const totalMs = Math.max(
+							1000,
+							Math.floor(((audioBuffer.byteLength - 44) / 2 / TIMELINE_SAMPLE_RATE) * 1000),
+						)
+						const label = batchCalls === 1 ? '精校后的六秒权威逐字稿。' : '这个方案可以的。可以的。'
+						// Keep phrase strictly inside [batchLo, batchHi) (before the 2s trailing right context)
+						const startOff = batchCalls === 1 ? 200 : Math.min(4200, Math.max(0, totalMs - 3500))
+						const dur = Math.max(1200, Math.min(3500, totalMs - startOff - 2100))
+						return {
+							provider: 'larky-mai',
+							model: 'MAI-Transcribe-2.5',
+							timingMode: 'exact_word',
+							phrases: [
+								{
+									speaker: 1,
+									offsetMs: startOff,
+									durationMs: dur,
+									text: label,
+									words: [
+										{
+											text: label,
+											offsetMs: startOff,
+											durationMs: dur,
+										},
+									],
+								},
+							],
+						}
+					},
+				}),
+				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
+				resolveSpeaker: () => '我',
+				isEchoBlock: () => false,
+				onPublished: () => {},
+			})
+
+			// 1. Admit [0, 6s) Take 0 draft on mic (distinct raw text so we prove B1 actually ran and replaced it!)
+			const pcmSpeech = createTone(6 * TIMELINE_SAMPLE_RATE, 7000)
+			writer.appendPcm16(pcmSpeech)
+			coord.pushAuthorizedPcm('mic', pcmSpeech, 6 * TIMELINE_SAMPLE_RATE)
+			coord.pushStreamDelta('mic', '初版六秒草稿准备等待后台精校落盘。', 1)
+			await new Promise((r) => setTimeout(r, 40))
+			assert.equal(vault.getMeeting(mtg.id)?.turns.length, 1)
+
+			// 2. Push [6s, 20s) steady room silence on dual-mic -> settles as `silence` BEFORE B1 calibrates [0, 6s)!
+			for (let sec = 0; sec < 14; sec++) {
+				const quiet = createTone(TIMELINE_SAMPLE_RATE, 100)
+				writer.appendPcm16(quiet)
+				coord.pushAuthorizedPcm('mic', quiet, (7 + sec) * TIMELINE_SAMPLE_RATE)
+			}
+			await new Promise((r) => setTimeout(r, 40))
+			const midJournal = vault.getCaptureJournalState(mtg.id)
+			assert.ok(
+				midJournal.settledThrough.mic >= 18 * TIMELINE_SAMPLE_RATE,
+				'trailing silence window must actually settle in journal before B1 runs',
+			)
+			assert.equal(
+				midJournal.hasPendingCalibration,
+				true,
+				'[0, 6s) Take 0 draft must still be pending calibration when trailing silence settles',
+			)
+
+			// 3. Preserve repeated short confirmation ("可以的。") after a sentence containing "可以的" mid-sentence
+			const pcmConfirm1 = createTone(6 * TIMELINE_SAMPLE_RATE, 6000)
+			writer.appendPcm16(pcmConfirm1)
+			coord.pushAuthorizedPcm('mic', pcmConfirm1, 26 * TIMELINE_SAMPLE_RATE)
+			coord.pushStreamDelta('mic', '这个方案可以的，明天按计划上线。', 1)
+			await new Promise((r) => setTimeout(r, 40))
+
+			const pcmConfirm2 = createTone(4 * TIMELINE_SAMPLE_RATE, 6000)
+			writer.appendPcm16(pcmConfirm2)
+			coord.pushAuthorizedPcm('mic', pcmConfirm2, 30 * TIMELINE_SAMPLE_RATE)
+			coord.pushStreamDelta('mic', '可以的。', 1)
+
+			await coord.drainAll(['recording'])
+			assert.equal(
+				vault.getMeeting(mtg.id)?.turns.length,
+				3,
+				'repeated short confirmation "可以的。" must be admitted as its own Take 0 turn and not dropped by seam dedup',
+			)
+
+			await coord.drainCalibrationAll()
+
+			assert.equal(
+				batchCalls,
+				2,
+				'B1 must calibrate [0, 6s) and [20s, 28s) across the silence boundary',
+			)
+			const finalTurns = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.ok(
+				finalTurns.some((t) => t.text.includes('精校后的六秒权威逐字稿')),
+				'Take 0 draft followed by silence MUST be calibrated with distinct refined text, never deleted',
+			)
+			assert.equal(
+				vault.getCaptureJournalState(mtg.id).hasPendingCalibration,
+				false,
+				'capture journal calibration_status must converge to done',
+			)
+
+			coord.dispose()
+			writer.close()
+		} finally {
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('executes local kiwy-batch-stt while gating Decision 2 main window <= settledThrough and stripping unauthorized prevTailAudioWav', async () => {
+		const { MeetingBatchCoordinator } = await import('./liveBatchCommitter.ts')
+		const { IncrementalWavWriter } = await import('./wavWriter.ts')
+		const dir = mkdtempSync(join(tmpdir(), 'roso-kiwy-d2-egress-'))
+		const vault = new WorkspaceVault(dir)
+		let kiwyCallsLocalMeeting = 0
+		let d2CallsLocalMeeting = 0
+		try {
+			// Part A: Meeting with local_only anchor -> kiwy-batch-stt MUST run (1 call), Decision 2 MUST send 0 bytes!
+			const mtgLocal = vault.createMeeting({ title: 'Kiwy Local + D2 Block', mode: 'remote' })
+			const wavLocal = vault.audioPath(mtgLocal.dirName, 'remote')
+			const writerLocal = new IncrementalWavWriter(wavLocal, TIMELINE_SAMPLE_RATE, 1)
+			vault.publishLiveBatchWindow(mtgLocal.id, {
+				track: 'remote',
+				region: 0,
+				loSample: 0,
+				hiSample: 3 * TIMELINE_SAMPLE_RATE,
+				windowHash: 'h-loc-0',
+				settledToSample: 3 * TIMELINE_SAMPLE_RATE,
+				destinationPolicy: 'local_only',
+				owner: 'batch',
+				calibrationStatus: 'done',
+				plans: [
+					{
+						track: 'remote',
+						region: 0,
+						pcm: [0, 3 * TIMELINE_SAMPLE_RATE],
+						pieces: ['保密前文。'],
+						est: [[0, 3 * TIMELINE_SAMPLE_RATE]],
+						relativeStarts: [{ at: 0, voice: '远端-1', confidence: 0.9, flags: [] }],
+						overlap: false,
+						forcedCut: false,
+					},
+				],
+			})
+			writerLocal.appendPcm16(createTone(3 * TIMELINE_SAMPLE_RATE))
+			const coordLocal = new MeetingBatchCoordinator({
+				meetingId: mtgLocal.id,
+				captureGeneration: 1,
+				vault,
+				initialSamples: { mic: 0, remote: 3 * TIMELINE_SAMPLE_RATE },
+				getMode: () => 'remote',
+				getPhase: () => 'recording',
+				getDestinationPolicy: () => 'cloud_allowed',
+				isDiscarded: () => false,
+				getWavWriter: (tr) => (tr === 'remote' ? writerLocal : null),
+				getBatchProvider: () => ({
+					id: 'kiwy-batch-stt',
+					modelName: 'stt/default',
+					async transcribeBuffer() {
+						kiwyCallsLocalMeeting += 1
+						return {
+							provider: 'kiwy-batch-stt',
+							model: 'stt/default',
+							timingMode: 'exact_word',
+							phrases: [
+								{
+									speaker: 1,
+									offsetMs: 3000,
+									durationMs: 5000,
+									text: '本地Kiwy精校成功。',
+									words: [{ text: '本地Kiwy精校成功。', offsetMs: 3000, durationMs: 5000 }],
+								},
+							],
+						}
+					},
+				}),
+				getDecision2Client: () =>
+					({
+						model: 'gemini-decision-2',
+						async evaluateWindow() {
+							d2CallsLocalMeeting += 1
+							throw new Error('Decision 2 must not be called when meeting has local_only anchor')
+						},
+					}) as never,
+				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
+				resolveSpeaker: ({ voice }) => voice ?? '远端',
+				isEchoBlock: () => false,
+				onPublished: () => {},
+			})
+			const pcmLocal2 = createTone(6 * TIMELINE_SAMPLE_RATE, 7000)
+			writerLocal.appendPcm16(pcmLocal2)
+			coordLocal.pushAuthorizedPcm('remote', pcmLocal2, 9 * TIMELINE_SAMPLE_RATE)
+			coordLocal.pushStreamDelta('remote', '本地待精校草稿文本足够触发落盘。', 1)
+			await coordLocal.drainCalibrationAll()
+			assert.equal(kiwyCallsLocalMeeting, 1, 'recognized kiwy-batch-stt must execute locally')
+			assert.equal(d2CallsLocalMeeting, 0, 'Decision 2 must be blocked by local_only anchor')
+			coordLocal.dispose()
+			writerLocal.close()
+
+			// Part B: Pure cloud_allowed meeting where [0, 2s) is an unresolved gap (unauthorized for prevTail!),
+			// [2s, 6s) is calibrated prevTurn, [6s, 12s) is current Take 0, and [12s, 16s) is UNSETTLED audio on disk!
+			const mtgCloud = vault.createMeeting({ title: 'D2 Main Allowed Prev Denied', mode: 'remote' })
+			const wavCloud = vault.audioPath(mtgCloud.dirName, 'remote')
+			const writerCloud = new IncrementalWavWriter(wavCloud, TIMELINE_SAMPLE_RATE, 1)
+			vault.recordCaptureJournalOutcome(mtgCloud.id, {
+				track: 'remote',
+				region: 0,
+				loSample: 0,
+				hiSample: 2 * TIMELINE_SAMPLE_RATE,
+				windowHash: 'h-unres-prev',
+				outcome: 'unresolved',
+				settledToSample: 2 * TIMELINE_SAMPLE_RATE,
+				destinationPolicy: 'cloud_allowed',
+			})
+			writerCloud.appendPcm16(createTone(2 * TIMELINE_SAMPLE_RATE))
+
+			const d2CloudSeen: Array<{ curBytes: number; prevTail: Buffer | null | undefined }> = []
+			const coordCloud = new MeetingBatchCoordinator({
+				meetingId: mtgCloud.id,
+				captureGeneration: 1,
+				vault,
+				initialSamples: { mic: 0, remote: 2 * TIMELINE_SAMPLE_RATE },
+				getMode: () => 'remote',
+				getPhase: () => 'recording',
+				getDestinationPolicy: () => 'cloud_allowed',
+				isDiscarded: () => false,
+				getWavWriter: (tr) => (tr === 'remote' ? writerCloud : null),
+				getBatchProvider: () => ({
+					id: 'kiwy-batch-stt',
+					modelName: 'stt/default',
+					async transcribeBuffer({ audioBuffer }) {
+						const totalMs = Math.max(
+							1000,
+							Math.floor(((audioBuffer.byteLength - 44) / 2 / TIMELINE_SAMPLE_RATE) * 1000),
+						)
+						// Place recognized phrase inside the active window (not inside leading 4s left context)
+						const startOff = totalMs > 5000 ? 4200 : 100
+						const dur = Math.min(3200, Math.max(800, totalMs - startOff - 200))
+						return {
+							provider: 'kiwy-batch-stt',
+							model: 'stt/default',
+							timingMode: 'exact_word',
+							phrases: [
+								{
+									speaker: 1,
+									offsetMs: startOff,
+									durationMs: dur,
+									text: '当前窗口有效句子。',
+									words: [
+										{
+											text: '当前窗口有效句子。',
+											offsetMs: startOff,
+											durationMs: dur,
+										},
+									],
+								},
+							],
+						}
+					},
+				}),
+				getDecision2Client: () =>
+					({
+						model: 'gemini-decision-2',
+						async evaluateWindow(req: {
+							currentAudioWav: Buffer
+							prevTailAudioWav?: Buffer | null
+						}) {
+							d2CloudSeen.push({
+								curBytes: req.currentAudioWav.byteLength,
+								prevTail: req.prevTailAudioWav,
+							})
+							return {
+								model: 'gemini-decision-2',
+								mergePrev: null,
+								sameSpeakerAsPrev: null,
+								noiseOnlyScore: 0,
+								disfluencyScore: 0,
+								boundaries: [],
+								inputTokens: 12,
+								inputBytes: req.currentAudioWav.byteLength,
+								latencyMs: 5,
+							}
+						},
+					}) as never,
+				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
+				resolveSpeaker: ({ voice }) => voice ?? '远端',
+				isEchoBlock: () => false,
+				onPublished: () => {},
+			})
+
+			// Batch 1 on [2s, 3.2s) establishes calibrationPrevTurn ending at 3.2s (so prevTail [1.2s, 3.2s) overlaps [0, 2s) unresolved!)
+			const pcmPrev = createTone(Math.round(1.2 * TIMELINE_SAMPLE_RATE), 7000)
+			writerCloud.appendPcm16(pcmPrev)
+			coordCloud.pushAuthorizedPcm('remote', pcmPrev, Math.round(3.2 * TIMELINE_SAMPLE_RATE))
+			coordCloud.pushStreamDelta('remote', '短前文建立连接锚点。', 1)
+			;(
+				coordCloud as unknown as { maybeAdmitRealtimeTrack: (t: 'remote', o?: unknown) => boolean }
+			).maybeAdmitRealtimeTrack('remote', {
+				drainUntilSample: Math.round(3.2 * TIMELINE_SAMPLE_RATE),
+				isEndFlush: true,
+			})
+			await new Promise((r) => setTimeout(r, 30))
+			await coordCloud.drainCalibrationAll()
+
+			d2CloudSeen.length = 0
+			// Batch 2: admit [3.2s, 8.2s) Take 0 (settledThrough = 8.2s), PLUS write 4s of UNSETTLED PCM [8.2s, 12.2s)
+			const pcmMain = createTone(5 * TIMELINE_SAMPLE_RATE, 7000)
+			writerCloud.appendPcm16(pcmMain)
+			coordCloud.pushAuthorizedPcm('remote', pcmMain, Math.round(8.2 * TIMELINE_SAMPLE_RATE))
+			coordCloud.pushStreamDelta('remote', '第二窗口主句用于触发Decision2并校验右边界裁剪。', 1)
+			await new Promise((r) => setTimeout(r, 30))
+
+			const pcmUnsettled = createTone(4 * TIMELINE_SAMPLE_RATE, 7000)
+			writerCloud.appendPcm16(pcmUnsettled)
+			coordCloud.pushAuthorizedPcm('remote', pcmUnsettled, Math.round(12.2 * TIMELINE_SAMPLE_RATE))
+
+			await coordCloud.drainCalibrationAll()
+			assert.equal(
+				d2CloudSeen.length,
+				1,
+				'Decision 2 must run on positively authorized main window',
+			)
+			assert.equal(
+				d2CloudSeen[0]!.prevTail,
+				null,
+				'prevTailAudioWav overlapping unresolved [0, 2s) MUST be stripped to null',
+			)
+			// Max authorized span is [2.0s, 8.2s) = 6.2s -> 44 + 6.2 * 16000 * 2 = 198,444 bytes (must NOT include 4s unsettled tail!)
+			assert.ok(
+				d2CloudSeen[0]!.curBytes <= 44 + Math.ceil(6.25 * TIMELINE_SAMPLE_RATE) * 2,
+				`Decision 2 main slice (${d2CloudSeen[0]!.curBytes}B) must clamp <= settledThrough and never include unsettled audio`,
+			)
+
+			coordCloud.dispose()
+			writerCloud.close()
+		} finally {
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('preserves and calibrates trailing draft C when middle draft B is user-fenced mid-flight during [A, B, C] calibration', async () => {
+		const { MeetingBatchCoordinator } = await import('./liveBatchCommitter.ts')
+		const { IncrementalWavWriter } = await import('./wavWriter.ts')
+		const dir = mkdtempSync(join(tmpdir(), 'roso-abc-mid-fence-'))
+		const vault = new WorkspaceVault(dir)
+		let batchCall = 0
+		let notifyInFlight!: () => void
+		const inFlightP = new Promise<void>((r) => {
+			notifyInFlight = r
+		})
+		let releaseBatch1!: () => void
+		const gateBatch1P = new Promise<void>((r) => {
+			releaseBatch1 = r
+		})
+		try {
+			const mtg = vault.createMeeting({ title: 'ABC Mid-Flight Fence', mode: 'remote' })
+			const wavPath = vault.audioPath(mtg.dirName, 'remote')
+			const writer = new IncrementalWavWriter(wavPath, TIMELINE_SAMPLE_RATE, 1)
+			const coord = new MeetingBatchCoordinator({
+				meetingId: mtg.id,
+				captureGeneration: 1,
+				vault,
+				getMode: () => 'remote',
+				getPhase: () => 'recording',
+				getDestinationPolicy: () => 'cloud_allowed',
+				isDiscarded: () => false,
+				getWavWriter: (tr) => (tr === 'remote' ? writer : null),
+				getBatchProvider: () => ({
+					id: 'larky-mai',
+					modelName: 'MAI-Transcribe-2.5',
+					async transcribeBuffer() {
+						batchCall += 1
+						if (batchCall === 1) {
+							notifyInFlight()
+							await gateBatch1P
+							return {
+								provider: 'larky-mai',
+								model: 'MAI-Transcribe-2.5',
+								timingMode: 'exact_word',
+								phrases: [
+									{
+										speaker: 1,
+										offsetMs: 200,
+										durationMs: 4800,
+										text: '精校A段完成。',
+										words: [{ text: '精校A段完成。', offsetMs: 200, durationMs: 4800 }],
+									},
+									{
+										speaker: 1,
+										offsetMs: 7200,
+										durationMs: 5800,
+										text: '被围栏的B段。',
+										words: [{ text: '被围栏的B段。', offsetMs: 7200, durationMs: 5800 }],
+									},
+									{
+										speaker: 1,
+										offsetMs: 14_500,
+										durationMs: 5500,
+										text: '第一批看到的C段。',
+										words: [{ text: '第一批看到的C段。', offsetMs: 14_500, durationMs: 5500 }],
+									},
+								],
+							}
+						}
+						return {
+							provider: 'larky-mai',
+							model: 'MAI-Transcribe-2.5',
+							timingMode: 'exact_word',
+							phrases: [
+								{
+									speaker: 1,
+									offsetMs: 2500,
+									durationMs: 5500,
+									text: '精校C段成功保留。',
+									words: [{ text: '精校C段成功保留。', offsetMs: 2500, durationMs: 5500 }],
+								},
+							],
+						}
+					},
+				}),
+				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
+				resolveSpeaker: ({ voice }) => voice ?? '远端',
+				isEchoBlock: () => false,
+				onPublished: () => {},
+			})
+
+			// Admit A [0, 7s), B [7s, 14s), C [14s, 21s) (>= 20s triggers B1 immediately!)
+			const push7sDraft = async (endSec: number, text: string) => {
+				const pcm = createTone(7 * TIMELINE_SAMPLE_RATE, 7000)
+				writer.appendPcm16(pcm)
+				coord.pushAuthorizedPcm('remote', pcm, endSec * TIMELINE_SAMPLE_RATE)
+				coord.pushStreamDelta('remote', text, 1)
+				await new Promise((r) => setTimeout(r, 25))
+			}
+			await push7sDraft(7, '草稿A段原始流式文本达到落盘长度。')
+			await push7sDraft(14, '草稿B段原始流式文本将在飞行中被改说话人。')
+			const turnsBeforeC = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.equal(turnsBeforeC.length, 2)
+			const turnBId = turnsBeforeC[1]!.id
+
+			await push7sDraft(21, '草稿C段原始流式文本绝不能被越界水位误删。')
+			await inFlightP
+
+			// User edits B's speaker while [A, B, C] calibration request 1 is in flight!
+			vault.updateTurnSpeakersBatch(mtg.id, [{ id: turnBId, speaker: 'Qiongfang Zhang' }], {
+				source: 'user',
+			})
+			releaseBatch1()
+			await coord.drainCalibrationAll()
+
+			assert.equal(batchCall, 2, 'C must be calibrated in a second batch after B is fenced')
+			const finalTurns = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.equal(finalTurns.length, 3, 'all 3 segments A, B, C must survive')
+			assert.match(finalTurns[0]!.text, /精校A段完成/)
+			assert.equal(finalTurns[1]!.speaker, 'Qiongfang Zhang')
+			assert.match(finalTurns[1]!.text, /草稿B段原始流式文本/)
+			assert.match(finalTurns[2]!.text, /精校C段成功保留/)
+
+			coord.dispose()
+			writer.close()
+		} finally {
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	it('maintains SQL, NLE composeTimeline, and Sync v3 equivalence when interleaved M-to-N calibration is followed by even earlier and middle late gap insertions', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-interleave-syncv3-'))
+		const vault = new WorkspaceVault(dir)
+		try {
+			const mtg = vault.createMeeting({ title: 'Interleaved M-to-N & Sync v3', mode: 'dual' })
+
+			// 1. Create interleaved drafts: mic(2s..6s), remote(8s..11s), mic(13s..17s)
+			const m1 = vault.publishLiveBatchWindow(mtg.id, {
+				track: 'mic',
+				region: 0,
+				loSample: 2 * TIMELINE_SAMPLE_RATE,
+				hiSample: 6 * TIMELINE_SAMPLE_RATE,
+				windowHash: 'h-im1',
+				settledToSample: 6 * TIMELINE_SAMPLE_RATE,
+				destinationPolicy: 'cloud_allowed',
+				owner: 'realtime_take0',
+				calibrationStatus: 'pending',
+				plans: [
+					{
+						track: 'mic',
+						region: 0,
+						pcm: [2 * TIMELINE_SAMPLE_RATE, 6 * TIMELINE_SAMPLE_RATE],
+						pieces: ['草稿一。'],
+						est: [[2 * TIMELINE_SAMPLE_RATE, 6 * TIMELINE_SAMPLE_RATE]],
+						relativeStarts: [{ at: 0, voice: null, confidence: 0.9, flags: [] }],
+						overlap: false,
+						forcedCut: false,
+					},
+				],
+			})
+			vault.publishLiveBatchWindow(mtg.id, {
+				track: 'remote',
+				region: 0,
+				loSample: 8 * TIMELINE_SAMPLE_RATE,
+				hiSample: 11 * TIMELINE_SAMPLE_RATE,
+				windowHash: 'h-ir1',
+				settledToSample: 11 * TIMELINE_SAMPLE_RATE,
+				destinationPolicy: 'cloud_allowed',
+				owner: 'batch',
+				calibrationStatus: 'done',
+				plans: [
+					{
+						track: 'remote',
+						region: 0,
+						pcm: [8 * TIMELINE_SAMPLE_RATE, 11 * TIMELINE_SAMPLE_RATE],
+						pieces: ['远端八秒插话。'],
+						est: [[8 * TIMELINE_SAMPLE_RATE, 11 * TIMELINE_SAMPLE_RATE]],
+						relativeStarts: [{ at: 0, voice: '远端-1', confidence: 0.9, flags: [] }],
+						overlap: false,
+						forcedCut: false,
+					},
+				],
+			})
+			const m2 = vault.publishLiveBatchWindow(mtg.id, {
+				track: 'mic',
+				region: 0,
+				loSample: 13 * TIMELINE_SAMPLE_RATE,
+				hiSample: 17 * TIMELINE_SAMPLE_RATE,
+				windowHash: 'h-im2',
+				settledToSample: 17 * TIMELINE_SAMPLE_RATE,
+				destinationPolicy: 'cloud_allowed',
+				owner: 'realtime_take0',
+				calibrationStatus: 'pending',
+				plans: [
+					{
+						track: 'mic',
+						region: 0,
+						pcm: [13 * TIMELINE_SAMPLE_RATE, 17 * TIMELINE_SAMPLE_RATE],
+						pieces: ['草稿二。'],
+						est: [[13 * TIMELINE_SAMPLE_RATE, 17 * TIMELINE_SAMPLE_RATE]],
+						relativeStarts: [{ at: 0, voice: null, confidence: 0.9, flags: [] }],
+						overlap: false,
+						forcedCut: false,
+					},
+				],
+			})
+
+			// 2. Replace [m1, m2] across interleaved remote(8s..11s) with THREE refined mic turns:
+			//    TWO before remote (2s and 4s -> initially fractional pubSeq < 2) and ONE after remote (14s)!
+			vault.applyAuthoritativeBatchWindow(mtg.id, {
+				track: 'mic',
+				draftRows: [...m1.admittedRows, ...m2.admittedRows].map((r) => ({
+					turnId: r.turnId,
+					blockSeq: r.blockSeq,
+					base: r.base,
+				})),
+				windowPcm: [2 * TIMELINE_SAMPLE_RATE, 17 * TIMELINE_SAMPLE_RATE],
+				newSegments: [
+					{
+						pieces: ['精校二秒。'],
+						times: [[2 * TIMELINE_SAMPLE_RATE, 3.5 * TIMELINE_SAMPLE_RATE]],
+						loSample: 2 * TIMELINE_SAMPLE_RATE,
+						hiSample: 3.5 * TIMELINE_SAMPLE_RATE,
+						voice: null,
+					},
+					{
+						pieces: ['精校四秒。'],
+						times: [[4 * TIMELINE_SAMPLE_RATE, 5.5 * TIMELINE_SAMPLE_RATE]],
+						loSample: 4 * TIMELINE_SAMPLE_RATE,
+						hiSample: 5.5 * TIMELINE_SAMPLE_RATE,
+						voice: null,
+					},
+					{
+						pieces: ['精校十四秒。'],
+						times: [[14 * TIMELINE_SAMPLE_RATE, 17 * TIMELINE_SAMPLE_RATE]],
+						loSample: 14 * TIMELINE_SAMPLE_RATE,
+						hiSample: 17 * TIMELINE_SAMPLE_RATE,
+						voice: null,
+					},
+				],
+			})
+
+			// 3. NOW insert a late remote recovery window [0.5s, 7s) containing an EVEN EARLIER turn at 0.5s
+			//    (before the 2s & 4s fractional-pubSeq turns!) AND a middle turn at 6s (between 4s and 8s)!
+			vault.publishLiveBatchWindow(mtg.id, {
+				track: 'remote',
+				region: 0,
+				loSample: Math.round(0.5 * TIMELINE_SAMPLE_RATE),
+				hiSample: 7 * TIMELINE_SAMPLE_RATE,
+				windowHash: 'h-early-and-mid',
+				settledToSample: 7 * TIMELINE_SAMPLE_RATE,
+				destinationPolicy: 'cloud_allowed',
+				owner: 'batch',
+				calibrationStatus: 'done',
+				insertChronologically: true,
+				plans: [
+					{
+						track: 'remote',
+						region: 0,
+						pcm: [Math.round(0.5 * TIMELINE_SAMPLE_RATE), Math.round(1.5 * TIMELINE_SAMPLE_RATE)],
+						pieces: ['补录零点五秒。'],
+						est: [[Math.round(0.5 * TIMELINE_SAMPLE_RATE), Math.round(1.5 * TIMELINE_SAMPLE_RATE)]],
+						relativeStarts: [{ at: 0, voice: '远端-2', confidence: 0.9, flags: [] }],
+						overlap: false,
+						forcedCut: false,
+					},
+					{
+						track: 'remote',
+						region: 0,
+						pcm: [6 * TIMELINE_SAMPLE_RATE, 7 * TIMELINE_SAMPLE_RATE],
+						pieces: ['补录六秒。'],
+						est: [[6 * TIMELINE_SAMPLE_RATE, 7 * TIMELINE_SAMPLE_RATE]],
+						relativeStarts: [{ at: 0, voice: '远端-2', confidence: 0.9, flags: [] }],
+						overlap: false,
+						forcedCut: false,
+					},
+				],
+			})
+
+			const sqlTurns = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.deepEqual(
+				sqlTurns.map((t) => t.text),
+				[
+					'补录零点五秒。',
+					'精校二秒。',
+					'精校四秒。',
+					'补录六秒。',
+					'远端八秒插话。',
+					'精校十四秒。',
+				],
+			)
+
+			// Verify NLE composeTimeline AND Sync v3 export/import validation pass 100%!
+			const tl = vault.loadMeetingTimeline(mtg.id)
+			const composed = composeTimeline(tl.blocks, tl.clips)
+			assert.deepEqual(
+				composed.map((t) => t.id),
+				sqlTurns.map((t) => t.id),
+			)
+			const exported = vault.exportMeetingBundle(mtg.id)
+			assert.ok(exported)
+			const dstDir = mkdtempSync(join(tmpdir(), 'roso-syncv3-import-'))
+			const dstVault = new WorkspaceVault(dstDir)
+			try {
+				const imported = dstVault.applyRemoteMeetingBundle(exported!, 1, 'sha256-test')
+				assert.deepEqual(
+					imported.turns.map((t) => t.text),
+					sqlTurns.map((t) => t.text),
+				)
+			} finally {
+				dstVault.close()
+				rmSync(dstDir, { recursive: true, force: true })
+			}
+
+			// 4. Verify 2 physical blocks -> 4 calibrated turns (all takes, anchorDiags === 0) -> normal Take 0 append!
+			const mtg2 = vault.createMeeting({ title: 'All-Calibrated Then Normal Append', mode: 'dual' })
+			const bMic = vault.publishLiveBatchWindow(mtg2.id, {
+				track: 'mic',
+				region: 0,
+				loSample: 0,
+				hiSample: 12 * TIMELINE_SAMPLE_RATE,
+				windowHash: 'h-2b-m',
+				settledToSample: 12 * TIMELINE_SAMPLE_RATE,
+				destinationPolicy: 'cloud_allowed',
+				owner: 'realtime_take0',
+				calibrationStatus: 'pending',
+				plans: [
+					{
+						track: 'mic',
+						region: 0,
+						pcm: [0, 12 * TIMELINE_SAMPLE_RATE],
+						pieces: ['麦克风整块草稿。'],
+						est: [[0, 12 * TIMELINE_SAMPLE_RATE]],
+						relativeStarts: [{ at: 0, voice: null, confidence: 0.9, flags: [] }],
+						overlap: false,
+						forcedCut: false,
+					},
+				],
+			})
+			const bRem = vault.publishLiveBatchWindow(mtg2.id, {
+				track: 'remote',
+				region: 0,
+				loSample: 5 * TIMELINE_SAMPLE_RATE,
+				hiSample: 8 * TIMELINE_SAMPLE_RATE,
+				windowHash: 'h-2b-r',
+				settledToSample: 8 * TIMELINE_SAMPLE_RATE,
+				destinationPolicy: 'cloud_allowed',
+				owner: 'realtime_take0',
+				calibrationStatus: 'pending',
+				plans: [
+					{
+						track: 'remote',
+						region: 0,
+						pcm: [5 * TIMELINE_SAMPLE_RATE, 8 * TIMELINE_SAMPLE_RATE],
+						pieces: ['远端整块草稿。'],
+						est: [[5 * TIMELINE_SAMPLE_RATE, 8 * TIMELINE_SAMPLE_RATE]],
+						relativeStarts: [{ at: 0, voice: '远端-1', confidence: 0.9, flags: [] }],
+						overlap: false,
+						forcedCut: false,
+					},
+				],
+			})
+			// Calibrate mic into 3 turns (1s, 4s, 10s) and remote into 1 turn (6s) -> 4 calibrated turns on 2 physical blocks!
+			vault.applyAuthoritativeBatchWindow(mtg2.id, {
+				track: 'mic',
+				draftRows: bMic.admittedRows.map((r) => ({
+					turnId: r.turnId,
+					blockSeq: r.blockSeq,
+					base: r.base,
+				})),
+				windowPcm: [0, 12 * TIMELINE_SAMPLE_RATE],
+				newSegments: [
+					{
+						pieces: ['麦克风一秒。'],
+						times: [[1 * TIMELINE_SAMPLE_RATE, 2 * TIMELINE_SAMPLE_RATE]],
+						loSample: 1 * TIMELINE_SAMPLE_RATE,
+						hiSample: 2 * TIMELINE_SAMPLE_RATE,
+						voice: null,
+					},
+					{
+						pieces: ['麦克风四秒。'],
+						times: [[4 * TIMELINE_SAMPLE_RATE, 5 * TIMELINE_SAMPLE_RATE]],
+						loSample: 4 * TIMELINE_SAMPLE_RATE,
+						hiSample: 5 * TIMELINE_SAMPLE_RATE,
+						voice: null,
+					},
+					{
+						pieces: ['麦克风十秒。'],
+						times: [[10 * TIMELINE_SAMPLE_RATE, 12 * TIMELINE_SAMPLE_RATE]],
+						loSample: 10 * TIMELINE_SAMPLE_RATE,
+						hiSample: 12 * TIMELINE_SAMPLE_RATE,
+						voice: null,
+					},
+				],
+			})
+			vault.applyAuthoritativeBatchWindow(mtg2.id, {
+				track: 'remote',
+				draftRows: bRem.admittedRows.map((r) => ({
+					turnId: r.turnId,
+					blockSeq: r.blockSeq,
+					base: r.base,
+				})),
+				windowPcm: [5 * TIMELINE_SAMPLE_RATE, 8 * TIMELINE_SAMPLE_RATE],
+				newSegments: [
+					{
+						pieces: ['远端六秒。'],
+						times: [[6 * TIMELINE_SAMPLE_RATE, 8 * TIMELINE_SAMPLE_RATE]],
+						loSample: 6 * TIMELINE_SAMPLE_RATE,
+						hiSample: 8 * TIMELINE_SAMPLE_RATE,
+						voice: '远端-1',
+					},
+				],
+			})
+			// Now append a normal later Take 0 turn at 15s (physical block seq = 3)!
+			vault.publishLiveBatchWindow(mtg2.id, {
+				track: 'mic',
+				region: 0,
+				loSample: 15 * TIMELINE_SAMPLE_RATE,
+				hiSample: 18 * TIMELINE_SAMPLE_RATE,
+				windowHash: 'h-2b-append3',
+				settledToSample: 18 * TIMELINE_SAMPLE_RATE,
+				destinationPolicy: 'cloud_allowed',
+				owner: 'realtime_take0',
+				calibrationStatus: 'pending',
+				plans: [
+					{
+						track: 'mic',
+						region: 0,
+						pcm: [15 * TIMELINE_SAMPLE_RATE, 18 * TIMELINE_SAMPLE_RATE],
+						pieces: ['后续普通追加十五秒。'],
+						est: [[15 * TIMELINE_SAMPLE_RATE, 18 * TIMELINE_SAMPLE_RATE]],
+						relativeStarts: [{ at: 0, voice: null, confidence: 0.9, flags: [] }],
+						overlap: false,
+						forcedCut: false,
+					},
+				],
+			})
+			const sqlTurns2 = vault.getMeeting(mtg2.id)?.turns ?? []
+			const tl2 = vault.loadMeetingTimeline(mtg2.id)
+			const composed2 = composeTimeline(tl2.blocks, tl2.clips)
+			assert.deepEqual(
+				sqlTurns2.map((t) => t.text),
+				['麦克风一秒。', '麦克风四秒。', '远端六秒。', '麦克风十秒。', '后续普通追加十五秒。'],
+			)
+			assert.deepEqual(
+				composed2.map((t) => t.id),
+				sqlTurns2.map((t) => t.id),
+			)
+			const exported2 = vault.exportMeetingBundle(mtg2.id)
+			assert.ok(exported2)
+			const dstDir2 = mkdtempSync(join(tmpdir(), 'roso-syncv3-append-'))
+			const dstVault2 = new WorkspaceVault(dstDir2)
+			try {
+				const imported2 = dstVault2.applyRemoteMeetingBundle(exported2!, 1, 'sha256-append')
+				assert.deepEqual(
+					imported2.turns.map((t) => t.text),
+					sqlTurns2.map((t) => t.text),
+				)
+			} finally {
+				dstVault2.close()
+				rmSync(dstDir2, { recursive: true, force: true })
+			}
+		} finally {
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })

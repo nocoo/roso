@@ -67,6 +67,14 @@ describe('acousticSilence', () => {
 		assert.equal(isAcousticSilenceFromPcm16(dcLow, { mode: 'post_empty_asr' }), false)
 	})
 
+	it('preserves 200ms short spoken acknowledgments ("好"/"对") in strict pre-ASR mode', () => {
+		const bins = makeBins(120, 0.0088, 0.04, {
+			50: { rms: 0.031, peak: 0.17 },
+			51: { rms: 0.036, peak: 0.21 },
+		})
+		assert.equal(isAcousticSilenceFromBins(bins, { mode: 'strict' }), false)
+	})
+
 	it('handles short sub-1s ambient click tail after empty ASR without classifying live sub-1s noise as strict silence', () => {
 		const tailBins = makeBins(4, 0.0095, 0.04, {
 			2: { rms: 0.029, peak: 0.11 },

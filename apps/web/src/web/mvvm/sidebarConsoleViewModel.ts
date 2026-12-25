@@ -25,7 +25,7 @@ export interface ApiTimelineBar {
 	startPct: number
 	endPct: number
 	widthPct: number
-	slot: 0 | 1
+	slot: 0 | 1 | 2
 	status: AiTelemetryStatus
 	running: boolean
 	label: string
@@ -41,6 +41,7 @@ export interface ApiTimelineLane {
 	activeCount: number
 	totalInWindow: number
 	hasOverlap: boolean
+	hasTripleOverlap?: boolean
 	bars: ApiTimelineBar[]
 }
 
@@ -137,9 +138,11 @@ export function deriveApiCallTimeline(
 		const clampedEnd = Math.max(clampedStart, Math.min(nowMs, endMs))
 		const rawStartPct = ((clampedStart - windowStart) / safeWindowMs) * 100
 		const rawEndPct = ((clampedEnd - windowStart) / safeWindowMs) * 100
-		const startPct = Math.max(0, Math.min(100, rawStartPct))
-		const endPct = Math.max(startPct, Math.min(100, rawEndPct))
-		const widthPct = Math.max(0.4, endPct - startPct)
+		const boundedStart = Math.max(0, Math.min(100, rawStartPct))
+		const boundedEnd = Math.max(boundedStart, Math.min(100, rawEndPct))
+		const widthPct = Math.min(100, Math.max(0.4, boundedEnd - boundedStart))
+		const startPct = Math.max(0, Math.min(100 - widthPct, boundedStart))
+		const endPct = Math.min(100, startPct + widthPct)
 
 		if (running) {
 			activeByLane[lane] += 1
@@ -169,19 +172,29 @@ export function deriveApiCallTimeline(
 			.slice(0, MAX_BARS_PER_LANE)
 			.reverse()
 			.sort((a, b) => a.startPct - b.startPct || a.endPct - b.endPct)
-		const slotEnd: [number, number] = [-Infinity, -Infinity]
+		const slotEnd: [number, number, number] = [-Infinity, -Infinity, -Infinity]
 		let hasOverlap = false
+		let hasTripleOverlap = false
 		const bars = chronological.map((bar) => {
-			let slot: 0 | 1
+			let slot: 0 | 1 | 2
 			if (bar.startPct >= slotEnd[0] + MIN_VISUAL_GAP_PCT) {
 				slot = 0
 			} else if (bar.startPct >= slotEnd[1] + MIN_VISUAL_GAP_PCT) {
 				slot = 1
+			} else if (bar.startPct >= slotEnd[2] + MIN_VISUAL_GAP_PCT) {
+				slot = 2
 			} else {
-				slot = slotEnd[0] <= slotEnd[1] ? 0 : 1
+				slot =
+					slotEnd[0] <= slotEnd[1] && slotEnd[0] <= slotEnd[2]
+						? 0
+						: slotEnd[1] <= slotEnd[2]
+							? 1
+							: 2
 			}
-			slotEnd[slot] = Math.max(slotEnd[slot], bar.endPct)
-			if (slot === 1) hasOverlap = true
+			const renderedEnd = Math.max(bar.endPct, bar.startPct + bar.widthPct)
+			slotEnd[slot] = Math.max(slotEnd[slot], renderedEnd)
+			if (slot >= 1) hasOverlap = true
+			if (slot === 2) hasTripleOverlap = true
 			return slot === bar.slot ? bar : { ...bar, slot }
 		})
 		const activeCount = activeByLane[meta.key]
@@ -194,6 +207,7 @@ export function deriveApiCallTimeline(
 			activeCount,
 			totalInWindow: rawBars.length,
 			hasOverlap,
+			...(hasTripleOverlap ? { hasTripleOverlap: true } : {}),
 			bars,
 		}
 	})

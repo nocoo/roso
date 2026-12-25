@@ -82,6 +82,7 @@ import {
 import {
 	type DiarizationEvent,
 	type DiarizationStreamClient,
+	resolveParalinguisticClipWindow,
 	shouldAnalyzeTurnAudio,
 } from './audioIntel.ts'
 import { isAcousticSilenceFromPcm16 } from './compute/acousticSilence.ts'
@@ -133,6 +134,7 @@ import {
 	type CutPlan,
 	estimatePieceSpans,
 	type MediaBlock,
+	TIMELINE_SAMPLE_RATE,
 	msToSamples,
 	planContinuousTrackCuts,
 	type SampleSpan,
@@ -1819,6 +1821,7 @@ interface ParalinguisticLane {
 	active: number
 	activeControllers: Set<AbortController>
 	activeTurnIds: Set<string>
+	inFlightSignatures: Set<string>
 	analyzedSignatures: Set<string>
 	pending: ParalinguisticJob[]
 }
@@ -6183,6 +6186,7 @@ export class MeetingOrchestrator {
 				active: 0,
 				activeControllers: new Set(),
 				activeTurnIds: new Set(),
+				inFlightSignatures: new Set(),
 				analyzedSignatures: new Set(),
 				pending: [],
 			}
@@ -6203,7 +6207,7 @@ export class MeetingOrchestrator {
 	): void {
 		const lane = this.getOrCreateParalinguisticLane(meetingId)
 		const sig = this.buildParalinguisticSignature(turn.track, turn.startMs, turn.endMs)
-		if (lane.activeTurnIds.has(turn.id) || lane.analyzedSignatures.has(sig)) {
+		if (lane.analyzedSignatures.has(sig) || lane.inFlightSignatures.has(sig)) {
 			return
 		}
 		const job: ParalinguisticJob = {
@@ -6231,16 +6235,31 @@ export class MeetingOrchestrator {
 
 	private pumpParalinguisticLane(meetingId: string, lane: ParalinguisticLane): void {
 		while (lane.pending.length > 0 && lane.active < 2) {
-			const job = lane.pending.shift()!
-			const sig = this.buildParalinguisticSignature(job.track, job.startMs, job.endMs)
-			if (lane.activeTurnIds.has(job.turnId) || lane.analyzedSignatures.has(sig)) {
-				continue
+			let pickIdx = -1
+			for (let i = 0; i < lane.pending.length; i++) {
+				const cand = lane.pending[i]!
+				const candSig = this.buildParalinguisticSignature(cand.track, cand.startMs, cand.endMs)
+				if (lane.analyzedSignatures.has(candSig)) {
+					lane.pending.splice(i, 1)
+					i -= 1
+					continue
+				}
+				if (lane.activeTurnIds.has(cand.turnId) || lane.inFlightSignatures.has(candSig)) {
+					continue
+				}
+				pickIdx = i
+				break
 			}
+			if (pickIdx < 0) break
+			const job = lane.pending.splice(pickIdx, 1)[0]!
+			const sig = this.buildParalinguisticSignature(job.track, job.startMs, job.endMs)
 			lane.active += 1
 			lane.activeTurnIds.add(job.turnId)
+			lane.inFlightSignatures.add(sig)
 			void this.runParalinguisticJob(meetingId, lane, job).finally(() => {
 				lane.active -= 1
 				lane.activeTurnIds.delete(job.turnId)
+				lane.inFlightSignatures.delete(sig)
 				this.pumpParalinguisticLane(meetingId, lane)
 			})
 		}
@@ -6253,6 +6272,30 @@ export class MeetingOrchestrator {
 	): Promise<void> {
 		const analyzer = this.analyzeTurnParalinguistics
 		if (!analyzer || !existsSync(job.wavPath)) return
+		if (job.destinationPolicy === 'local_only' || this.vault.hasMeetingLocalOnlyPolicy(meetingId)) {
+			return
+		}
+		const { loSample, hiSample } = resolveParalinguisticClipWindow(
+			job.startMs,
+			job.endMs,
+			12,
+			TIMELINE_SAMPLE_RATE,
+		)
+		const activeSess = this.sessions.get(meetingId)
+		const requiresJournalGate =
+			Boolean(activeSess?.batchCoordinator) ||
+			this.vault.getCaptureJournalState(meetingId).hasAnyRecord
+		if (
+			requiresJournalGate &&
+			!this.vault.isCloudAudioAllowedForMeeting(meetingId, {
+				track: job.track,
+				loSample,
+				hiSample,
+				requirePositiveJournal: true,
+			})
+		) {
+			return
+		}
 		const defaultModel = 'gemini-decision-2'
 		const telemetryId = this.emitTelemetry({
 			kind: 'audio_jev',
@@ -6355,12 +6398,6 @@ export class MeetingOrchestrator {
 				latencyMs,
 			})
 			if (this.discarded.has(meetingId) || lane.generation !== job.generation) return
-			const sig = this.buildParalinguisticSignature(job.track, job.startMs, job.endMs)
-			lane.analyzedSignatures.add(sig)
-			if (lane.analyzedSignatures.size > 512) {
-				const oldest = lane.analyzedSignatures.values().next().value
-				if (oldest !== undefined) lane.analyzedSignatures.delete(oldest)
-			}
 			const recordingNow = this.isRecordingActive(meetingId)
 			const updated = this.vault.updateTurnEnrichment(
 				meetingId,
@@ -6375,6 +6412,12 @@ export class MeetingOrchestrator {
 				},
 			)
 			if (updated) {
+				const sig = this.buildParalinguisticSignature(job.track, job.startMs, job.endMs)
+				lane.analyzedSignatures.add(sig)
+				if (lane.analyzedSignatures.size > 512) {
+					const oldest = lane.analyzedSignatures.values().next().value
+					if (oldest !== undefined) lane.analyzedSignatures.delete(oldest)
+				}
 				this.emit({
 					type: 'transcript_committed',
 					meetingId,
@@ -8180,7 +8223,7 @@ export class MeetingOrchestrator {
 		const snapshotTurnsById = new Map(detail.turns.map((t) => [t.id, t] as const))
 		const stagedTextUpdates = new Map<
 			string,
-			{ id: string; text: string; translation?: string; refined?: boolean }
+			{ id: string; text: string; translation?: string | null; refined?: boolean }
 		>()
 		const stagedSpeakerUpdates = new Map<string, { id: string; speaker: string }>()
 		const stagedGlossaryAdds = new Set<string>()
@@ -8781,7 +8824,7 @@ export class MeetingOrchestrator {
 				const validTextUpdates: Array<{
 					id: string
 					text: string
-					translation?: string
+					translation?: string | null
 					refined?: boolean
 				}> = []
 				for (const upd of stagedTextUpdates.values()) {
@@ -9078,6 +9121,10 @@ export class MeetingOrchestrator {
 		const meetingDocs = this.vault.listMeetingDocs(meetingId)
 		const startWorkspaceRev = detail.workspace.revision
 		const startNotesRev = detail.notesRevision ?? 0
+		const startTitle = detail.title
+		const startDescription = detail.description ?? ''
+		const startSeriesId = detail.seriesId ?? null
+		const startTagIdsKey = [...detail.tagIds].sort().join(',')
 
 		const tagNameById = new Map(allTags.map((t) => [t.id, t.name]))
 		const currentTagNames = detail.tagIds
@@ -9133,7 +9180,7 @@ export class MeetingOrchestrator {
 		const dirtyDocSlugs = new Set<string>()
 		const stagedTextUpdates = new Map<
 			string,
-			{ id: string; text: string; translation?: string; refined?: boolean }
+			{ id: string; text: string; translation?: string | null; refined?: boolean }
 		>()
 		const stagedSpeakerUpdates = new Map<string, { id: string; speaker: string }>()
 		const stagedGlossaryAdds = new Set<string>()
@@ -9305,19 +9352,35 @@ export class MeetingOrchestrator {
 								turn.text = args.text.trim()
 								textChanged = true
 							}
-							if (
-								typeof args.translation === 'string' &&
-								args.translation !== (turn.translation ?? '')
-							) {
-								turn.translation = args.translation.trim() || undefined
-								textChanged = true
+							let explicitTranslationPatch: string | null | undefined
+							if (args.translation === null) {
+								if (turn.translation !== undefined) {
+									turn.translation = undefined
+									explicitTranslationPatch = null
+									textChanged = true
+								}
+							} else if (typeof args.translation === 'string') {
+								const trimmedTr = args.translation.trim()
+								if (trimmedTr !== (turn.translation ?? '')) {
+									turn.translation = trimmedTr || undefined
+									explicitTranslationPatch = trimmedTr || null
+									textChanged = true
+								}
 							}
 							if (textChanged) {
 								const prev = stagedTextUpdates.get(turn.id)
+								const effectiveTranslation =
+									explicitTranslationPatch !== undefined
+										? explicitTranslationPatch
+										: prev?.translation !== undefined
+											? prev.translation
+											: turn.translation
 								stagedTextUpdates.set(turn.id, {
 									id: turn.id,
 									text: turn.text,
-									...(turn.translation !== undefined ? { translation: turn.translation } : {}),
+									...(effectiveTranslation !== undefined
+										? { translation: effectiveTranslation }
+										: {}),
 									...(prev?.refined ? { refined: true } : {}),
 								})
 							}
@@ -9741,114 +9804,139 @@ export class MeetingOrchestrator {
 			if (hasStagedMutations && !this.discarded.has(meetingId)) {
 				await this.runWithWriteLock(meetingId, () => {
 					if (this.discarded.has(meetingId)) return
-					const latest = this.vault.getMeeting(meetingId)
-					if (!latest) return
+					const pendingEmits: LiveWsEvent[] = []
+					let committedTx = false
 
-					const currentTurnsById = new Map(latest.turns.map((t) => [t.id, t] as const))
-					const validSpeakerUpdates: Array<{ id: string; speaker: string }> = []
-					for (const upd of stagedSpeakerUpdates.values()) {
-						const cur = currentTurnsById.get(upd.id)
-						const orig = snapshotTurnsById.get(upd.id)
-						if (cur && orig && cur.speaker === orig.speaker && cur.speaker !== upd.speaker) {
-							validSpeakerUpdates.push(upd)
-						}
-					}
-					const validTextUpdates: Array<{
-						id: string
-						text: string
-						translation?: string
-						refined?: boolean
-					}> = []
-					for (const upd of stagedTextUpdates.values()) {
-						const cur = currentTurnsById.get(upd.id)
-						const orig = snapshotTurnsById.get(upd.id)
-						if (cur && orig && cur.text === orig.text) {
-							validTextUpdates.push(upd)
-						}
-					}
+					this.vault.runInTransaction(() => {
+						const latest = this.vault.getMeeting(meetingId)
+						if (!latest) return
 
-					const glossaryAdds: string[] = []
-					for (const term of stagedGlossaryAdds) {
-						this.vault.addGlossaryTerm(term)
-						glossaryAdds.push(term)
-					}
-
-					let persistedTurns = latest.turns
-					const transcriptChanged = validSpeakerUpdates.length > 0 || validTextUpdates.length > 0
-					if (validSpeakerUpdates.length > 0) {
-						persistedTurns = this.vault.updateTurnSpeakersBatch(meetingId, validSpeakerUpdates, {
-							deferDerived: this.isRecordingActive(meetingId),
-							source: 'user',
-						})
-					}
-					if (validTextUpdates.length > 0) {
-						persistedTurns = this.vault.updateTurnsTextBatch(meetingId, validTextUpdates, {
-							deferDerived: this.isRecordingActive(meetingId),
-							source: 'user',
-						})
-					}
-					if (transcriptChanged || glossaryAdds.length > 0) {
-						this.emit({
-							type: 'transcript_updated',
-							meetingId,
-							turns: persistedTurns,
-							...(glossaryAdds.length > 0 ? { glossaryAdds } : {}),
-						})
-					}
-					if (transcriptChanged) {
-						const affectedTurnIds = new Set([
-							...validSpeakerUpdates.map((u) => u.id),
-							...validTextUpdates.map((u) => u.id),
-						])
-						syncedSummaryParts.push(
-							locale === 'en'
-								? `transcript (${affectedTurnIds.size} turns)`
-								: `逐字稿（${affectedTurnIds.size} 处）`,
+						const currentTurnsById = new Map(latest.turns.map((t) => [t.id, t] as const))
+						const currentDocsBySlug = new Map(
+							this.vault.listMeetingDocs(meetingId).map((d) => [d.slug, d] as const),
 						)
-					}
-					if (glossaryAdds.length > 0) {
-						syncedSummaryParts.push(locale === 'en' ? 'glossary' : '术语表')
-					}
 
-					if (stagedPersonLinks.size > 0) {
-						for (const personId of stagedPersonLinks) {
-							this.vault.linkPersonToMeeting(meetingId, personId)
+						// Pre-validate ALL touched cross-asset CAS snapshots atomically; abort whole batch on any conflict
+						const workspaceCasOk =
+							!workspaceTouched || latest.workspace.revision === startWorkspaceRev
+						const notesCasOk = !notesTouched || (latest.notesRevision ?? 0) === startNotesRev
+						const docsCasOk = [...dirtyDocSlugs].every((slug) => {
+							const stagedDoc = stagedDocsBySlug.get(slug)
+							const curDoc = currentDocsBySlug.get(slug)
+							return Boolean(stagedDoc && curDoc && curDoc.revision === stagedDoc.revision)
+						})
+						const metaCasOk =
+							!stagedMetaPatch ||
+							((stagedMetaPatch.title === undefined || latest.title === startTitle) &&
+								(stagedMetaPatch.description === undefined ||
+									(latest.description ?? '') === startDescription) &&
+								(stagedMetaPatch.seriesId === undefined ||
+									(latest.seriesId ?? null) === startSeriesId) &&
+								(stagedMetaPatch.tagIds === undefined ||
+									[...latest.tagIds].sort().join(',') === startTagIdsKey))
+						const speakersCasOk = [...stagedSpeakerUpdates.values()].every((upd) => {
+							const cur = currentTurnsById.get(upd.id)
+							const orig = snapshotTurnsById.get(upd.id)
+							return Boolean(cur && orig && cur.speaker === orig.speaker)
+						})
+						const textsCasOk = [...stagedTextUpdates.values()].every((upd) => {
+							const cur = currentTurnsById.get(upd.id)
+							const orig = snapshotTurnsById.get(upd.id)
+							return Boolean(
+								cur &&
+								orig &&
+								cur.text === orig.text &&
+								(cur.translation ?? null) === (orig.translation ?? null),
+							)
+						})
+						if (
+							!workspaceCasOk ||
+							!notesCasOk ||
+							!docsCasOk ||
+							!metaCasOk ||
+							!speakersCasOk ||
+							!textsCasOk
+						) {
+							return
 						}
-						this.emit({ type: 'people_updated', people: this.vault.listPeople() })
-					}
 
-					const activeSess = this.sessions.get(meetingId)
-					if (activeSess && stagedSpeakerOverrides.length > 0) {
-						for (const ov of stagedSpeakerOverrides) {
-							activeSess.speakerOverrides[ov.track].set(ov.rawKey, ov.display)
-							activeSess.speakerOverrides[ov.track].set(
-								ov.rawKey.replace(/\s*\([^)]*\)\s*$/, '').trim(),
-								ov.display,
+						const validSpeakerUpdates = [...stagedSpeakerUpdates.values()].filter((upd) => {
+							const cur = currentTurnsById.get(upd.id)
+							return Boolean(cur && cur.speaker !== upd.speaker)
+						})
+						const validTextUpdates = [...stagedTextUpdates.values()]
+
+						const glossaryAdds: string[] = []
+						for (const term of stagedGlossaryAdds) {
+							this.vault.addGlossaryTerm(term)
+							glossaryAdds.push(term)
+						}
+
+						let persistedTurns = latest.turns
+						const transcriptChanged = validSpeakerUpdates.length > 0 || validTextUpdates.length > 0
+						if (validSpeakerUpdates.length > 0) {
+							persistedTurns = this.vault.updateTurnSpeakersBatch(meetingId, validSpeakerUpdates, {
+								deferDerived: this.isRecordingActive(meetingId),
+								source: 'user',
+							})
+						}
+						if (validTextUpdates.length > 0) {
+							persistedTurns = this.vault.updateTurnsTextBatch(meetingId, validTextUpdates, {
+								deferDerived: this.isRecordingActive(meetingId),
+								source: 'user',
+							})
+						}
+						if (transcriptChanged || glossaryAdds.length > 0) {
+							pendingEmits.push({
+								type: 'transcript_updated',
+								meetingId,
+								turns: persistedTurns,
+								...(glossaryAdds.length > 0 ? { glossaryAdds } : {}),
+							})
+						}
+						if (transcriptChanged) {
+							const affectedTurnIds = new Set([
+								...validSpeakerUpdates.map((u) => u.id),
+								...validTextUpdates.map((u) => u.id),
+							])
+							syncedSummaryParts.push(
+								locale === 'en'
+									? `transcript (${affectedTurnIds.size} turns)`
+									: `逐字稿（${affectedTurnIds.size} 处）`,
 							)
 						}
-					}
-
-					if (stagedMetaPatch) {
-						const updatedSummary = this.vault.updateMeetingMeta(meetingId, stagedMetaPatch)
-						if (updatedSummary) {
-							this.emit({ type: 'meeting_status', meeting: updatedSummary })
-							syncedSummaryParts.push(locale === 'en' ? 'meeting metadata' : '会议信息')
+						if (glossaryAdds.length > 0) {
+							syncedSummaryParts.push(locale === 'en' ? 'glossary' : '术语表')
 						}
-					}
 
-					if (stagedHotwords.length > 0) {
-						const currentSummary = this.vault.getMeetingSummary(meetingId)
-						const prevHotwords = extractAiHotwordsFromMetadata(currentSummary?.metadata)
-						const nextHotwords = mergeMeetingHotwords([stagedHotwords, prevHotwords], 60)
-						const updatedSummary = this.vault.updateMeetingAiHotwords(meetingId, nextHotwords)
-						if (updatedSummary) this.emit({ type: 'meeting_status', meeting: updatedSummary })
-					}
+						if (stagedPersonLinks.size > 0) {
+							for (const personId of stagedPersonLinks) {
+								this.vault.linkPersonToMeeting(meetingId, personId)
+							}
+							pendingEmits.push({ type: 'people_updated', people: this.vault.listPeople() })
+						}
 
-					let committedDocs = 0
-					for (const slug of dirtyDocSlugs) {
-						const stagedDoc = stagedDocsBySlug.get(slug)
-						if (!stagedDoc) continue
-						try {
+						if (stagedMetaPatch) {
+							const updatedSummary = this.vault.updateMeetingMeta(meetingId, stagedMetaPatch)
+							if (updatedSummary) {
+								pendingEmits.push({ type: 'meeting_status', meeting: updatedSummary })
+								syncedSummaryParts.push(locale === 'en' ? 'meeting metadata' : '会议信息')
+							}
+						}
+
+						if (stagedHotwords.length > 0) {
+							const currentSummary = this.vault.getMeetingSummary(meetingId)
+							const prevHotwords = extractAiHotwordsFromMetadata(currentSummary?.metadata)
+							const nextHotwords = mergeMeetingHotwords([stagedHotwords, prevHotwords], 60)
+							const updatedSummary = this.vault.updateMeetingAiHotwords(meetingId, nextHotwords)
+							if (updatedSummary)
+								pendingEmits.push({ type: 'meeting_status', meeting: updatedSummary })
+						}
+
+						let committedDocs = 0
+						for (const slug of dirtyDocSlugs) {
+							const stagedDoc = stagedDocsBySlug.get(slug)
+							if (!stagedDoc) continue
 							this.vault.putMeetingDoc(meetingId, {
 								slug: stagedDoc.slug,
 								kind: stagedDoc.kind,
@@ -9858,37 +9946,53 @@ export class MeetingOrchestrator {
 								ifMatchRevision: stagedDoc.revision,
 							})
 							committedDocs += 1
-						} catch {
-							// Skip doc if concurrently modified (CAS protection)
 						}
-					}
-					if (committedDocs > 0) {
-						this.emit({
-							type: 'documents_updated',
-							meetingId,
-							docs: this.vault.listMeetingDocSummaries(meetingId),
-						})
-						syncedSummaryParts.push(
-							locale === 'en' ? `${committedDocs} doc(s)` : `会议文档（${committedDocs} 篇）`,
-						)
-					}
+						if (committedDocs > 0) {
+							pendingEmits.push({
+								type: 'documents_updated',
+								meetingId,
+								docs: this.vault.listMeetingDocSummaries(meetingId),
+							})
+							syncedSummaryParts.push(
+								locale === 'en' ? `${committedDocs} doc(s)` : `会议文档（${committedDocs} 篇）`,
+							)
+						}
 
-					if (workspaceTouched && latest.workspace.revision === startWorkspaceRev) {
-						this.vault.saveWorkspace(meetingId, workspace)
-						this.emit({
-							type: 'workspace_updated',
-							meetingId,
-							workspace: structuredClone(workspace),
-							...(lastWorkspaceFocusId ? { focusId: lastWorkspaceFocusId } : {}),
-							...(lastWorkspaceToolLabel ? { toolLabel: lastWorkspaceToolLabel } : {}),
-						})
-						syncedSummaryParts.push(locale === 'en' ? 'workspace & entities' : '工作区与实体')
-					}
+						if (workspaceTouched) {
+							this.vault.saveWorkspace(meetingId, workspace)
+							pendingEmits.push({
+								type: 'workspace_updated',
+								meetingId,
+								workspace: structuredClone(workspace),
+								...(lastWorkspaceFocusId ? { focusId: lastWorkspaceFocusId } : {}),
+								...(lastWorkspaceToolLabel ? { toolLabel: lastWorkspaceToolLabel } : {}),
+							})
+							syncedSummaryParts.push(locale === 'en' ? 'workspace & entities' : '工作区与实体')
+						}
 
-					if (notesTouched && (latest.notesRevision ?? 0) === startNotesRev) {
-						this.vault.saveNotes(meetingId, notes)
-						this.emit({ type: 'notes_updated', meetingId, notes })
-						syncedSummaryParts.push(locale === 'en' ? 'post-meeting notes' : '终版纪要')
+						if (notesTouched) {
+							this.vault.saveNotes(meetingId, notes)
+							pendingEmits.push({ type: 'notes_updated', meetingId, notes })
+							syncedSummaryParts.push(locale === 'en' ? 'post-meeting notes' : '终版纪要')
+						}
+
+						committedTx = true
+					})
+
+					if (committedTx) {
+						const activeSess = this.sessions.get(meetingId)
+						if (activeSess && stagedSpeakerOverrides.length > 0) {
+							for (const ov of stagedSpeakerOverrides) {
+								activeSess.speakerOverrides[ov.track].set(ov.rawKey, ov.display)
+								activeSess.speakerOverrides[ov.track].set(
+									ov.rawKey.replace(/\s*\([^)]*\)\s*$/, '').trim(),
+									ov.display,
+								)
+							}
+						}
+						for (const ev of pendingEmits) {
+							this.emit(ev)
+						}
 					}
 				})
 			}

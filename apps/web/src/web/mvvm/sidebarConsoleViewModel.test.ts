@@ -698,5 +698,51 @@ describe('sidebarConsoleViewModel', () => {
 		assert.equal(longLlm.bars.length, 1)
 		assert.equal(longLlm.hasOverlap, false)
 		assert.equal(longLlm.bars[0]?.widthPct, 50)
+
+		// Right-edge clamp near NOW (<= 100%) and 3-way overlap staggering across slots 0, 1, 2
+		const tripleView = deriveApiCallTimeline(
+			[
+				{
+					id: 'near-now',
+					kind: 'batch',
+					status: 'ok',
+					label: 'instant finish at NOW',
+					latencyMs: 20,
+					at: new Date(nowMs - 10).toISOString(),
+				},
+				{
+					id: 'ov-1',
+					kind: 'workspace',
+					status: 'running',
+					label: 'run 1',
+					at: new Date(nowMs - 12_000).toISOString(),
+				},
+				{
+					id: 'ov-2',
+					kind: 'notes',
+					status: 'running',
+					label: 'run 2',
+					at: new Date(nowMs - 11_500).toISOString(),
+				},
+				{
+					id: 'ov-3',
+					kind: 'copilot',
+					status: 'running',
+					label: 'run 3',
+					at: new Date(nowMs - 11_000).toISOString(),
+				},
+			],
+			nowMs,
+			60_000,
+			'zh',
+		)
+		const nearBar = tripleView.lanes.find((l) => l.key === 'batch')!.bars[0]!
+		assert.ok(
+			nearBar.startPct + nearBar.widthPct <= 100.001,
+			'bar near NOW must never overflow 100%',
+		)
+		const tripleLlm = tripleView.lanes.find((l) => l.key === 'llm')!
+		assert.equal(tripleLlm.hasTripleOverlap, true)
+		assert.deepEqual(new Set(tripleLlm.bars.map((b) => b.slot)), new Set([0, 1, 2]))
 	})
 })

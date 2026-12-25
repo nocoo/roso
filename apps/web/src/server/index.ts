@@ -61,6 +61,7 @@ import {
 	isDecision2ParalinguisticsEnabled,
 	offlineAudioIntelHealth,
 	probeKiwyAudioIntel,
+	resolveParalinguisticClipWindow,
 } from './audioIntel.ts'
 import {
 	encodeBrowserAudioPacket,
@@ -968,10 +969,12 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				})
 			},
 			analyzeTurnParalinguistics: async ({
+				meetingId,
 				destinationPolicy,
 				wavPath,
 				startMs,
 				endMs,
+				track,
 				text,
 				signal,
 				onUsage,
@@ -985,6 +988,18 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 						destinationPolicy: policy,
 						hasDecision2Key: Boolean(auth.apiKey),
 						isMock: useMockEnv || options.sttProvider?.id === 'mock-stt',
+					})
+				) {
+					return null
+				}
+				const { loSample, hiSample } = resolveParalinguisticClipWindow(startMs, endMs, 12, 16_000)
+				if (
+					!meetingId ||
+					!vault.isCloudAudioAllowedForMeeting(meetingId, {
+						track,
+						loSample,
+						hiSample,
+						requirePositiveJournal: true,
 					})
 				) {
 					return null
