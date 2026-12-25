@@ -222,7 +222,7 @@ export function PeopleView({
 					</LayerCard>
 				) : (
 					<div
-						className="grid grid-cols-1 gap-basalt-space-sm sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
+						className="grid grid-cols-1 gap-basalt-layout sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
 						data-testid="people-grid"
 					>
 						{filtered.map((person) => {
@@ -231,15 +231,15 @@ export function PeopleView({
 							return (
 								<LayerCard
 									key={person.id}
-									padding="sm"
+									padding="none"
 									data-testid="person-directory-card"
 									data-person-id={person.id}
-									className={`group flex flex-col justify-between gap-2 transition-shadow ${
+									className={`group flex flex-col justify-between gap-basalt-layout-sm p-basalt-layout transition-shadow ${
 										isHighlighted ? 'ring-2 ring-basalt-link' : ''
 									}`}
 								>
-									<div className="space-y-1.5">
-										<div className="flex items-start gap-2.5">
+									<div className="space-y-basalt-space-lg">
+										<div className="flex items-start gap-basalt-layout-sm">
 											<PersonHoverCard person={person}>
 												<button
 													type="button"
@@ -257,8 +257,8 @@ export function PeopleView({
 												</button>
 											</PersonHoverCard>
 
-											<div className="min-w-0 flex-1 space-y-0.5">
-												<div className="flex items-center gap-1.5">
+											<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+												<div className="flex items-center gap-basalt-space-md">
 													<Text size="sm" bold className="truncate leading-tight">
 														{person.name}
 													</Text>
@@ -292,16 +292,16 @@ export function PeopleView({
 										) : null}
 									</div>
 
-									<div className="flex items-center justify-between gap-1.5 border-t border-basalt-border/60 pt-1.5">
-										<div className="flex min-w-0 items-center gap-2 text-basalt-xs text-basalt-muted-foreground">
-											<span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-basalt-mono tabular-nums">
+									<div className="flex items-center justify-between gap-basalt-space-lg border-t border-basalt-border/60 pt-basalt-space-lg">
+										<div className="flex min-w-0 items-center gap-basalt-space-lg text-basalt-xs text-basalt-muted-foreground">
+											<span className="inline-flex shrink-0 items-center gap-basalt-space-sm whitespace-nowrap font-basalt-mono tabular-nums">
 												<CalendarDays className="size-3 shrink-0" />
 												{t(`${person.meetingCount ?? 0} 场`, `${person.meetingCount ?? 0} mtgs`)}
 											</span>
 											{person.email ? (
 												<span
 													title={person.email}
-													className="inline-flex min-w-0 items-center gap-1 truncate font-basalt-mono"
+													className="inline-flex min-w-0 items-center gap-basalt-space-sm truncate font-basalt-mono"
 												>
 													<Mail className="size-3 shrink-0" />
 													<span className="truncate">{person.email}</span>
@@ -309,7 +309,7 @@ export function PeopleView({
 											) : null}
 										</div>
 
-										<div className="-my-1 -mr-1 flex shrink-0 items-center">
+										<div className="-my-basalt-space-md -mr-basalt-space-lg flex shrink-0 items-center">
 											<Button
 												size="icon-sm"
 												variant="ghost"
