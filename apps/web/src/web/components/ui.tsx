@@ -1,6 +1,7 @@
 import {
 	Badge,
 	Button,
+	Combobox,
 	Input,
 	Separator,
 	Text,
@@ -8,6 +9,7 @@ import {
 	TooltipContent,
 	TooltipTrigger,
 } from '@nocoo/basalt'
+import type { ComboboxOption } from '@nocoo/basalt/components/combobox'
 import {
 	Select,
 	SelectContent,
@@ -18,7 +20,7 @@ import {
 import { TAG_COLORS as BASALT_TAG_COLORS } from '@nocoo/basalt/components/tag-badge'
 import { Toggle } from '@nocoo/basalt/components/toggle'
 import { ArrowUp, Check, Plus, X } from '@nocoo/basalt/icons'
-import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { resolveSpeakerToneByKey } from '../mvvm/liveStageViewModel.ts'
 import type {
 	AudioTrack,
@@ -124,13 +126,16 @@ export function SeriesPicker({
 				>
 					<SelectValue placeholder={t('未归属系列', 'No series')} />
 				</SelectTrigger>
-				<SelectContent>
+				<SelectContent className="w-auto min-w-[var(--radix-select-trigger-width)] max-w-[min(22rem,calc(100vw-2rem))]">
 					<SelectItem value={NONE_SERIES}>{t('未归属系列', 'No series')}</SelectItem>
 					{series.map((s) => (
 						<SelectItem key={s.id} value={s.id}>
-							<span className="inline-flex items-center gap-1.5" data-series-color={s.color}>
-								<span className="roso-series-dot" />
-								<span>{s.name}</span>
+							<span
+								className="inline-flex min-w-0 items-center gap-1.5"
+								data-series-color={s.color}
+							>
+								<span className="roso-series-dot shrink-0" />
+								<span className="truncate">{s.name}</span>
 							</span>
 						</SelectItem>
 					))}
@@ -147,6 +152,58 @@ export function SeriesPicker({
 				{t('新建系列', 'New Series')}
 			</Button>
 		</div>
+	)
+}
+
+export function SeriesFilterCombobox({
+	series,
+	value,
+	onChange,
+	size = 'md',
+	className,
+	'aria-label': ariaLabel,
+}: {
+	series: readonly MeetingSeries[]
+	value: string | null
+	onChange: (seriesId: string | null) => void
+	size?: 'sm' | 'md'
+	className?: string
+	'aria-label'?: string
+}) {
+	const { t } = useI18n()
+	const options = useMemo<ComboboxOption[]>(
+		() =>
+			series.map((s) => ({
+				value: s.id,
+				label: s.name,
+				...(s.description ? { description: s.description } : {}),
+				keywords: s.description ? [s.name, s.description] : [s.name],
+				leading: (
+					<span className="inline-flex items-center" data-series-color={s.color}>
+						<span className="roso-series-dot" />
+					</span>
+				),
+			})),
+		[series],
+	)
+
+	return (
+		<Combobox
+			size={size}
+			label={ariaLabel ?? t('按系列筛选', 'Filter by series')}
+			placeholder={t('全部系列', 'All series')}
+			searchPlaceholder={t('搜索系列…', 'Search series…')}
+			emptyLabel={t('未找到匹配系列', 'No matching series')}
+			clearable
+			clearLabel={t('清除系列筛选', 'Clear series filter')}
+			value={value ?? ''}
+			onValueChange={(next) => {
+				const selected = typeof next === 'string' ? next : (next[0] ?? '')
+				onChange(selected || null)
+			}}
+			options={options}
+			className={className}
+		/>
 	)
 }
 

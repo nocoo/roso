@@ -114,6 +114,7 @@ export function TagsView({
 	const [editSeriesColor, setEditSeriesColor] = useState<TagColor>('violet')
 	const [editSeriesDesc, setEditSeriesDesc] = useState('')
 	const [savingSeriesEdit, setSavingSeriesEdit] = useState(false)
+	const [seriesQuery, setSeriesQuery] = useState('')
 
 	const handleCreateSeries = async (event: React.FormEvent) => {
 		event.preventDefault()
@@ -221,8 +222,17 @@ export function TagsView({
 				`${tags.length} shared tags · ${series.length} meeting series · AI auto-tags and links series context`,
 			)
 
+	const normalizedSeriesQuery = seriesQuery.trim().toLowerCase()
+	const filteredSeries = normalizedSeriesQuery
+		? series.filter(
+				(item) =>
+					item.name.toLowerCase().includes(normalizedSeriesQuery) ||
+					(item.description ?? '').toLowerCase().includes(normalizedSeriesQuery),
+			)
+		: series
+
 	return (
-		<div className="w-full max-w-4xl space-y-basalt-layout-lg">
+		<div className="w-full max-w-4xl shrink-0 space-y-basalt-layout-lg pb-basalt-layout-lg">
 			<PageHeader
 				title={t('标签与系列', 'Tags & Series')}
 				description={
@@ -514,123 +524,158 @@ export function TagsView({
 							/>
 						</LayerCard.Body>
 					) : (
-						<LayerCard.Body>
-							<ul className="divide-y divide-basalt-border">
-								{series.map((item) => {
-									const count = meetings.filter((m) => m.seriesId === item.id).length
-									const isEditing = editingSeriesId === item.id
-									return (
-										<li
-											key={item.id}
-											data-testid="series-list-item"
-											className="flex flex-wrap items-center justify-between gap-basalt-space-md py-basalt-space-md first:pt-0 last:pb-0"
-										>
-											{isEditing ? (
-												<div className="flex w-full flex-col gap-basalt-space-md">
-													<div className="flex flex-wrap items-center gap-basalt-space-sm">
-														<Input
-															aria-label={t('编辑系列名称', 'Edit series name')}
-															value={editSeriesName}
-															onChange={(e) => setEditSeriesName(e.target.value)}
-															maxLength={80}
-															className="min-w-44 flex-1"
+						<LayerCard.Body className="space-y-basalt-space-md">
+							{series.length > 8 ? (
+								<div className="flex items-center gap-basalt-space-sm">
+									<Input
+										size="sm"
+										aria-label={t('搜索会议系列', 'Search meeting series')}
+										placeholder={t(
+											`搜索 ${series.length} 个会议系列…`,
+											`Filter ${series.length} meeting series…`,
+										)}
+										value={seriesQuery}
+										onChange={(e) => setSeriesQuery(e.target.value)}
+										className="max-w-sm flex-1"
+									/>
+									{seriesQuery.trim() ? (
+										<Button size="sm" variant="ghost" onClick={() => setSeriesQuery('')}>
+											{t('清除', 'Clear')}
+										</Button>
+									) : null}
+								</div>
+							) : null}
+							{filteredSeries.length === 0 ? (
+								<Empty
+									size="sm"
+									icon={<Layers />}
+									title={t('未找到匹配的会议系列', 'No matching series')}
+									description={t(
+										'试试调整搜索关键词，或清空筛选查看全部系列。',
+										'Try a different keyword or clear the search filter.',
+									)}
+								/>
+							) : (
+								<ul className="divide-y divide-basalt-border">
+									{filteredSeries.map((item) => {
+										const count = meetings.filter((m) => m.seriesId === item.id).length
+										const isEditing = editingSeriesId === item.id
+										return (
+											<li
+												key={item.id}
+												data-testid="series-list-item"
+												className="flex flex-wrap items-center justify-between gap-basalt-space-md py-basalt-space-md first:pt-0 last:pb-0"
+											>
+												{isEditing ? (
+													<div className="flex w-full flex-col gap-basalt-space-md">
+														<div className="flex flex-wrap items-center gap-basalt-space-sm">
+															<Input
+																aria-label={t('编辑系列名称', 'Edit series name')}
+																value={editSeriesName}
+																onChange={(e) => setEditSeriesName(e.target.value)}
+																maxLength={80}
+																className="min-w-44 flex-1"
+															/>
+															<Input
+																aria-label={t('编辑系列说明', 'Edit series description')}
+																placeholder={t('系列说明（可选）', 'Description (optional)')}
+																value={editSeriesDesc}
+																onChange={(e) => setEditSeriesDesc(e.target.value)}
+																maxLength={300}
+																className="min-w-48 flex-1"
+															/>
+															<Button
+																size="sm"
+																icon={<Check />}
+																loading={savingSeriesEdit}
+																disabled={!editSeriesName.trim()}
+																onClick={() => void handleSaveSeriesEdit(item.id)}
+															>
+																{t('保存', 'Save')}
+															</Button>
+															<Button
+																size="sm"
+																variant="ghost"
+																icon={<X />}
+																onClick={() => setEditingSeriesId(null)}
+															>
+																{t('取消', 'Cancel')}
+															</Button>
+														</div>
+														<TagColorPicker
+															label={t('编辑系列配色', 'Edit series color')}
+															colors={TAG_COLORS}
+															value={editSeriesColor}
+															onValueChange={setEditSeriesColor}
+															labels={colorLabels}
 														/>
-														<Input
-															aria-label={t('编辑系列说明', 'Edit series description')}
-															placeholder={t('系列说明（可选）', 'Description (optional)')}
-															value={editSeriesDesc}
-															onChange={(e) => setEditSeriesDesc(e.target.value)}
-															maxLength={300}
-															className="min-w-48 flex-1"
-														/>
-														<Button
-															size="sm"
-															icon={<Check />}
-															loading={savingSeriesEdit}
-															disabled={!editSeriesName.trim()}
-															onClick={() => void handleSaveSeriesEdit(item.id)}
-														>
-															{t('保存', 'Save')}
-														</Button>
-														<Button
-															size="sm"
-															variant="ghost"
-															icon={<X />}
-															onClick={() => setEditingSeriesId(null)}
-														>
-															{t('取消', 'Cancel')}
-														</Button>
 													</div>
-													<TagColorPicker
-														label={t('编辑系列配色', 'Edit series color')}
-														colors={TAG_COLORS}
-														value={editSeriesColor}
-														onValueChange={setEditSeriesColor}
-														labels={colorLabels}
-													/>
-												</div>
-											) : (
-												<>
-													<div className="flex min-w-0 flex-1 items-center gap-basalt-space-md">
-														<span
-															className="roso-series-pill shrink-0"
-															data-series-color={item.color}
-														>
-															<span className="roso-series-dot" />
-															<span>{item.name}</span>
-														</span>
-														{item.description ? (
-															<Text size="xs" tone="muted" className="min-w-0 flex-1 truncate">
-																{item.description}
-															</Text>
-														) : null}
-													</div>
-													<div className="flex shrink-0 items-center gap-basalt-space-sm">
-														<Badge tone="neutral" className="font-basalt-mono tabular-nums">
-															{t(`${count} 场`, `${count}`)}
-														</Badge>
-														<Button
-															size="sm"
-															variant="ghost"
-															className="shrink-0 whitespace-nowrap"
-															onClick={() => onFilterBySeries(item.id)}
-														>
-															{t('查看会议', 'View Meetings')}
-														</Button>
-														<Button
-															size="sm"
-															variant="outline"
-															icon={<Pencil />}
-															aria-label={t(`编辑系列 ${item.name}`, `Edit series ${item.name}`)}
-															onClick={() => startEditSeries(item)}
-														>
-															{t('编辑', 'Edit')}
-														</Button>
-														<Button
-															size="sm"
-															variant="outline"
-															icon={<Trash2 />}
-															aria-label={t(`删除系列 ${item.name}`, `Delete series ${item.name}`)}
-															onClick={() =>
-																void onDeleteSeries(item.id).then(() =>
-																	notify(
-																		t(
-																			`已删除系列「${item.name}」`,
-																			`Deleted series "${item.name}"`,
+												) : (
+													<>
+														<div className="flex min-w-0 flex-1 items-center gap-basalt-space-md">
+															<span
+																className="roso-series-pill shrink-0"
+																data-series-color={item.color}
+															>
+																<span className="roso-series-dot" />
+																<span>{item.name}</span>
+															</span>
+															{item.description ? (
+																<Text size="xs" tone="muted" className="min-w-0 flex-1 truncate">
+																	{item.description}
+																</Text>
+															) : null}
+														</div>
+														<div className="flex shrink-0 items-center gap-basalt-space-sm">
+															<Badge tone="neutral" className="font-basalt-mono tabular-nums">
+																{t(`${count} 场`, `${count}`)}
+															</Badge>
+															<Button
+																size="sm"
+																variant="ghost"
+																className="shrink-0 whitespace-nowrap"
+																onClick={() => onFilterBySeries(item.id)}
+															>
+																{t('查看会议', 'View Meetings')}
+															</Button>
+															<Button
+																size="sm"
+																variant="outline"
+																icon={<Pencil />}
+																aria-label={t(`编辑系列 ${item.name}`, `Edit series ${item.name}`)}
+																onClick={() => startEditSeries(item)}
+															>
+																{t('编辑', 'Edit')}
+															</Button>
+															<Button
+																size="sm"
+																variant="outline"
+																icon={<Trash2 />}
+																aria-label={t(
+																	`删除系列 ${item.name}`,
+																	`Delete series ${item.name}`,
+																)}
+																onClick={() =>
+																	void onDeleteSeries(item.id).then(() =>
+																		notify(
+																			t(
+																				`已删除系列「${item.name}」`,
+																				`Deleted series "${item.name}"`,
+																			),
 																		),
-																	),
-																)
-															}
-														>
-															{t('删除', 'Delete')}
-														</Button>
-													</div>
-												</>
-											)}
-										</li>
-									)
-								})}
-							</ul>
+																	)
+																}
+															>
+																{t('删除', 'Delete')}
+															</Button>
+														</div>
+													</>
+												)}
+											</li>
+										)
+									})}
+								</ul>
+							)}
 						</LayerCard.Body>
 					)}
 				</LayerCard>

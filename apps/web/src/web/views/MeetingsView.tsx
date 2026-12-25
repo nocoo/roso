@@ -87,6 +87,7 @@ import { type BuiltinPluginId, PluginRunModal } from '../components/PluginWidget
 import {
 	AudioLevelMeter,
 	recordingModeShortLabel,
+	SeriesFilterCombobox,
 	SeriesPicker,
 	TagPicker,
 } from '../components/ui.tsx'
@@ -740,23 +741,14 @@ export function MeetingsView({
 							) : null}
 
 							{series.length > 0 ? (
-								<div className="flex flex-wrap items-center gap-basalt-space-md">
-									{series.slice(0, 6).map((item) => {
-										const activeSeries = selectedSeriesId === item.id
-										return (
-											<Toggle
-												key={item.id}
-												variant="outline"
-												pressed={activeSeries}
-												onPressedChange={() => setSelectedSeriesId(activeSeries ? null : item.id)}
-												className="shrink-0 gap-basalt-control-gap whitespace-nowrap"
-											>
-												<Layers className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
-												<span>{item.name}</span>
-											</Toggle>
-										)
-									})}
-								</div>
+								<SeriesFilterCombobox
+									size="sm"
+									series={series}
+									value={selectedSeriesId}
+									onChange={setSelectedSeriesId}
+									aria-label={t('按系列筛选', 'Filter by series')}
+									className="w-52 shrink-0"
+								/>
 							) : null}
 
 							{meetings.length > 0 ? (

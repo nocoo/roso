@@ -12,24 +12,16 @@ import {
 import { Empty } from '@nocoo/basalt/components/empty'
 import { FilterBar } from '@nocoo/basalt/components/filter-bar'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
-import {
-	Select,
-	SelectContent,
-	SelectItem,
-	SelectTrigger,
-	SelectValue,
-} from '@nocoo/basalt/components/select'
 import { ArrowRight, CheckCircle2, ListChecks, RefreshCw, Search } from '@nocoo/basalt/icons'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { AggregatedActionItem, MeetingSeries, PersonProfile } from '../../shared/types.ts'
 import { InlinePersonTag } from '../components/PersonAvatar.tsx'
+import { SeriesFilterCombobox } from '../components/ui.tsx'
 import { useI18n } from '../i18n.tsx'
 import { resolveSpeakerDisplay } from '../viewmodels/peopleState.ts'
 import type { AppViewTab } from '../viewmodels/sessionState.ts'
 
 type ActionFilterStatus = 'open' | 'done' | 'all'
-
-const ALL_SERIES = '__all__'
 
 interface MeetingActionGroup {
 	meetingId: string
@@ -218,22 +210,13 @@ export function ActionsView({
 						</div>
 
 						{series.length > 0 ? (
-							<Select
-								value={seriesId ?? ALL_SERIES}
-								onValueChange={(v) => setSeriesId(v === ALL_SERIES ? null : v)}
-							>
-								<SelectTrigger aria-label={t('按系列筛选', 'Filter by series')} className="w-44">
-									<SelectValue placeholder={t('全部系列', 'All series')} />
-								</SelectTrigger>
-								<SelectContent>
-									<SelectItem value={ALL_SERIES}>{t('全部系列', 'All series')}</SelectItem>
-									{series.map((s) => (
-										<SelectItem key={s.id} value={s.id}>
-											{s.name}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
+							<SeriesFilterCombobox
+								series={series}
+								value={seriesId}
+								onChange={setSeriesId}
+								aria-label={t('按系列筛选', 'Filter by series')}
+								className="w-52 shrink-0"
+							/>
 						) : null}
 					</FilterBar>
 				}

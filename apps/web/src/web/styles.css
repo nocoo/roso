@@ -159,6 +159,49 @@ body::before {
 	background: transparent;
 }
 
+/* Bound Basalt floating Select, DropdownMenu, and Combobox lists to available viewport height so long lists scroll cleanly */
+[data-radix-popper-content-wrapper] [role='listbox'].basalt-floating {
+	display: flex;
+	flex-direction: column;
+	max-height: min(20rem, calc(var(--radix-select-content-available-height, 70vh) - 0.5rem));
+}
+
+[data-radix-popper-content-wrapper] [role='listbox'].basalt-floating [data-radix-select-viewport] {
+	min-height: 0;
+	flex: 1 1 auto;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	scrollbar-width: thin;
+}
+
+[data-radix-popper-content-wrapper]
+	[role='listbox'].basalt-floating
+	[data-radix-select-viewport]::-webkit-scrollbar {
+	display: block;
+	width: 6px;
+}
+
+[data-radix-popper-content-wrapper]
+	[role='listbox'].basalt-floating
+	[data-radix-select-viewport]::-webkit-scrollbar-thumb {
+	border-radius: 999px;
+	background: hsl(var(--basalt-scrollbar-thumb));
+}
+
+[data-slot='dropdown-menu-content'].basalt-floating {
+	max-height: min(22rem, calc(var(--radix-dropdown-menu-content-available-height, 70vh) - 0.5rem));
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	scrollbar-width: thin;
+}
+
+[data-radix-popper-content-wrapper] .basalt-floating [cmdk-list] {
+	max-height: min(15rem, calc(var(--radix-popover-content-available-height, 65vh) - 3.75rem));
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	scrollbar-width: thin;
+}
+
 /* Live surfaces: recording dot, 12-color candy speaker tags, flat transcript rows, timeline rail */
 
 .roso-rec-dot {

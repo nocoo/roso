@@ -79,6 +79,7 @@ import {
 	type WorkspaceTag,
 } from '../../shared/types.ts'
 import { MarkdownContent } from '../components/MarkdownContent.tsx'
+import { SeriesFilterCombobox } from '../components/ui.tsx'
 import { useI18n } from '../i18n.tsx'
 import {
 	buildVaultAiStarterPrompts,
@@ -1081,30 +1082,19 @@ export function VaultAiView({
 									</Select>
 
 									{series.length > 0 ? (
-										<Select
-											value={draftScope.seriesId ?? '__all__'}
-											onValueChange={(v) =>
+										<SeriesFilterCombobox
+											size="sm"
+											series={series}
+											value={draftScope.seriesId}
+											onChange={(nextSeriesId) =>
 												handleScopeChange({
 													...draftScope,
-													seriesId: v === '__all__' ? null : v,
+													seriesId: nextSeriesId,
 												})
 											}
-										>
-											<SelectTrigger
-												className="h-8 w-auto min-w-[8rem] text-basalt-xs"
-												aria-label={t('按系列筛选', 'Filter by series')}
-											>
-												<SelectValue />
-											</SelectTrigger>
-											<SelectContent>
-												<SelectItem value="__all__">{t('全部系列', 'All series')}</SelectItem>
-												{series.map((s) => (
-													<SelectItem key={s.id} value={s.id}>
-														{s.name}
-													</SelectItem>
-												))}
-											</SelectContent>
-										</Select>
+											aria-label={t('按系列筛选', 'Filter by series')}
+											className="w-48 shrink-0"
+										/>
 									) : null}
 
 									<Button
