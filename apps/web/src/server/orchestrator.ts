@@ -5,9 +5,7 @@ import { join } from 'node:path'
 import WebSocket from 'ws'
 import { OpenPlatformConflictError, OpenPlatformNotFoundError } from '../shared/contextSections.ts'
 import {
-	appendLiveTranslateTranscript,
 	clampLiveTranslateVolume,
-	getLiveTranslateLanguage,
 	normalizeLiveTranslateLanguage,
 	normalizeLiveTranslateOutputRoute,
 	normalizeLiveTranslateProfile,
@@ -38,11 +36,8 @@ import type {
 	AudioTrack,
 	BatchActionStatusPatch,
 	LiveTranslateLanguageCode,
-	LiveTranslateOutputRoute,
-	LiveTranslatePhase,
 	LiveTranslateProfile,
 	LiveTranslateSettings,
-	LiveTranslateSourceTrack,
 	LiveTranslateVoiceName,
 	LiveWsEvent,
 	MeetingChapter,
@@ -59,7 +54,6 @@ import type {
 	TimelineNode,
 	TranscriptTurn,
 	TranslationSettings,
-	TurnEmotion,
 	TurnParalinguistics,
 	UiLocale,
 	UpdateMeetingLiveTranslateInput,
@@ -79,12 +73,7 @@ import {
 	isPostMeetingNotesPopulated,
 	normalizeMeetingDescription,
 } from '../shared/workspaceMarkdown.ts'
-import {
-	type DiarizationEvent,
-	type DiarizationStreamClient,
-	resolveParalinguisticClipWindow,
-	shouldAnalyzeTurnAudio,
-} from './audioIntel.ts'
+import { type DiarizationEvent, type DiarizationStreamClient } from './audioIntel.ts'
 import { isAcousticSilenceFromPcm16 } from './compute/acousticSilence.ts'
 import {
 	extractAuthoritativeSentences,
@@ -109,15 +98,19 @@ import {
 	MeetingBatchCoordinator,
 	type PublishedWindowEvent,
 } from './liveBatchCommitter.ts'
-import {
-	analyzePcm16,
-	encodeHelperPlaybackFlush,
-	encodeHelperPlaybackPcm,
-	encodeHelperPlaybackVolume,
-	type LiveTranslateStreamCallbacks,
-	type LiveTranslateStreamSession,
-	mixPcm16Frames,
-} from './liveTranslate.ts'
+import type { LiveTranslateStreamCallbacks, LiveTranslateStreamSession } from './liveTranslate.ts'
+import { type ClockPort, SystemClock } from './live/bus/clock.ts'
+import { PipelineBus } from './live/bus/pipelineBus.ts'
+import { RealtimeBus } from './live/bus/realtimeBus.ts'
+import { AutoEndGuardController, hasFarewellSignal } from './live/control/autoEndGuardFsm.ts'
+export { hasFarewellSignal }
+import { SessionLifecycleController } from './live/control/sessionLifecycleFsm.ts'
+import { LegacyCoordinatorEventBridge } from './live/pipeline/legacyCoordinatorBridge.ts'
+import { ParalinguisticsWorkerController } from './live/pipeline/paralinguisticsWorkerFsm.ts'
+import { TimelineStore } from './live/pipeline/timelineStore.ts'
+import { TranslationWorkerController } from './live/pipeline/translationWorkerFsm.ts'
+import { TurnLifecycleTracker } from './live/pipeline/turnLifecycleTracker.ts'
+import { LiveTranslateController } from './live/realtime/liveTranslateFsm.ts'
 import {
 	type LlmProvider,
 	type LlmToolCall,
@@ -134,7 +127,6 @@ import {
 	type CutPlan,
 	estimatePieceSpans,
 	type MediaBlock,
-	TIMELINE_SAMPLE_RATE,
 	msToSamples,
 	planContinuousTrackCuts,
 	type SampleSpan,
@@ -1487,13 +1479,6 @@ function formatTurnSignalMeta(turn: TranscriptTurn): string {
 	return parts.length > 0 ? ` | ${parts.join(' ')}` : ''
 }
 
-const EMOTION_ZH_LABELS: Record<TurnEmotion, string> = {
-	calm: '平静',
-	angry: '急躁',
-	happy: '愉悦',
-	anxious: '紧张',
-}
-
 export function formatTurnLineForPrompt(turn: TranscriptTurn, prefix = ''): string {
 	return `[${prefix}${turn.id} | ${turn.at} | ${turn.speaker}${formatTurnSignalMeta(turn)}] ${turn.text}`
 }
@@ -1646,25 +1631,6 @@ export function isCrossTrackEcho(
 	return candidates.some((cand) => matchesRemoteCandidate(micNorm, cand))
 }
 
-const FAREWELL_ZH_RE =
-	/(?:拜拜|再见|散会|先这样|今天就到这|到这儿|下周见|明天见|回头见|辛苦了|先挂了|挂了啊?|那先散|就先到这|感谢大家|谢谢大家)/
-const FAREWELL_EN_RE =
-	/\b(?:bye|goodbye|see you|see ya|talk soon|talk to you later|catch you later|thanks everyone|thank you (?:all|everyone)|that'?s (?:all|a wrap)|wrap(?:ping)? up|have a (?:good|great|nice) (?:day|one|evening|weekend)|take care|signing off|gotta (?:go|run))\b/i
-
-export function hasFarewellSignal(turns: readonly Pick<TranscriptTurn, 'text'>[]): boolean {
-	if (turns.length === 0) return false
-	const recent = turns
-		.slice(-2)
-		.map((t) => t.text.trim())
-		.filter(Boolean)
-	if (recent.length === 0) return false
-	const last = recent[recent.length - 1] ?? ''
-	// Only inspect the tail of a long monologue so mid-paragraph quotes don't false-trigger
-	const tailLimit = /[\u4e00-\u9fff]/.test(last) ? 48 : 100
-	const tailWindow = last.length > tailLimit ? last.slice(-tailLimit) : recent.join(' ')
-	return FAREWELL_ZH_RE.test(tailWindow) || FAREWELL_EN_RE.test(tailWindow)
-}
-
 const DEFAULT_IDLE_WARNING_MS = 180_000
 const DEFAULT_IDLE_AUTO_END_MS = 300_000
 const DEFAULT_IDLE_CHECK_INTERVAL_MS = 5_000
@@ -1682,37 +1648,9 @@ interface PendingPcmFrame {
 	endMs: number
 }
 
-interface LiveTranslateRuntime {
-	enabled: boolean
-	phase: LiveTranslatePhase
-	profile: LiveTranslateProfile
-	voiceName: LiveTranslateVoiceName
-	targetLanguage: LiveTranslateLanguageCode
-	sourceTrack: LiveTranslateSourceTrack
-	outputRoute: LiveTranslateOutputRoute
-	volume: number
-	muted: boolean
-	useGlossary: boolean
-	stream: LiveTranslateStreamSession | null
-	firstStreamSentAtMs: number
-	latencyMs: number | null
-	translatedAudioSec: number
-	lastSpeechAtMs: number
-	speaking: boolean
-	level: number
-	sourceText: string
-	translatedText: string
-	error?: string
-	reconnectAttempts: number
-	reconnectTimer: ReturnType<typeof setTimeout> | null
-	speakDecayTimer: ReturnType<typeof setTimeout> | null
-	lastAudioEmitMs: number
-	bothMicPending: Int16Array[]
-	bothRemotePending: Int16Array[]
-}
-
 interface ActiveSession {
 	meetingId: string
+	sessionEpoch: number
 	captureGeneration: number
 	destinationPolicy: AudioDestinationPolicy
 	inputMuted: Record<AudioTrack, boolean>
@@ -1757,19 +1695,6 @@ interface ActiveSession {
 	speakerOverrides: Record<AudioTrack, Map<string, string>>
 	lastRawSpeakerByTrack: Partial<Record<AudioTrack, string>>
 	lastRemoteInterim: { text: string; updatedAtMs: number } | null
-	lastTranscriptActivityAtMs: number
-	lastAudioActivityAtMs: number
-	idleWarningEmitted: boolean
-	idleTimer: ReturnType<typeof setInterval> | null
-	farewellCueAtMs: number | null
-	pendingAiEnd: { reason: string; detectedAtMs: number; turnSeq: number } | null
-	autoEndPrompt: { reason: string; autoEndAtMs: number } | null
-	autoEndTimer: ReturnType<typeof setTimeout> | null
-	farewellCheckTimer: ReturnType<typeof setInterval> | null
-	autoEndSpeechFrames: number
-	aiAutoEndCooldownUntilMs: number
-	aiAutoEndDismissedTurnSeq: number
-	liveTranslate: LiveTranslateRuntime
 	sttUsage: Record<
 		AudioTrack,
 		{
@@ -1789,41 +1714,6 @@ interface ActiveSession {
 		errors: number
 		model: string
 	}
-	liveTranslateUsage: {
-		audioMs: number
-		inputBytes: number
-		outputAudioMs: number
-		outputBytes: number
-		inputChars: number
-		outputChars: number
-		sessionsOpened: number
-		errors: number
-		latencyMsSum: number
-		latencyCount: number
-		model: string
-	}
-}
-
-interface ParalinguisticJob {
-	turnId: string
-	wavPath: string
-	text: string
-	startMs: number
-	endMs: number
-	track: AudioTrack
-	speaker: string
-	destinationPolicy: AudioDestinationPolicy
-	generation: number
-}
-
-interface ParalinguisticLane {
-	generation: number
-	active: number
-	activeControllers: Set<AbortController>
-	activeTurnIds: Set<string>
-	inFlightSignatures: Set<string>
-	analyzedSignatures: Set<string>
-	pending: ParalinguisticJob[]
 }
 
 interface AiQueueState {
@@ -1831,24 +1721,6 @@ interface AiQueueState {
 	periodicScheduled: boolean
 	forceConsolidation: boolean
 	annotations: UserAnnotation[]
-}
-
-interface TranslationJob {
-	turnId: string
-	track: AudioTrack
-	sourceText: string
-	startMs: number
-	endMs: number
-	settings: TranslationSettings
-	generation: number
-	attempt?: number
-}
-
-interface TranslationLane {
-	generation: number
-	active: number
-	pending: TranslationJob[]
-	retryTimers: Set<ReturnType<typeof setTimeout>>
 }
 
 export interface OrchestratorOptions {
@@ -1925,10 +1797,22 @@ export interface OrchestratorOptions {
 	aiAutoEndCooldownMs?: number
 	sttReconnectBaseMs?: number
 	maxSttReconnectAttempts?: number
+	clock?: ClockPort
 }
 
 export class MeetingOrchestrator {
 	private readonly vault: WorkspaceVault
+	readonly clock: ClockPort
+	readonly realtimeBus: RealtimeBus
+	readonly pipelineBus: PipelineBus
+	readonly sessionLifecycle: SessionLifecycleController
+	readonly autoEndGuard: AutoEndGuardController
+	readonly timelineStore: TimelineStore
+	readonly turnTracker: TurnLifecycleTracker
+	readonly liveTranslate: LiveTranslateController
+	readonly translationWorker: TranslationWorkerController
+	readonly paralinguisticsWorker: ParalinguisticsWorkerController
+	private readonly legacyBridge: LegacyCoordinatorEventBridge
 	private readonly getStt: () => SttProvider
 	private readonly getBatchStt?: () => Pick<
 		SttProvider,
@@ -1942,34 +1826,19 @@ export class MeetingOrchestrator {
 	private readonly batchDiarWaitMaxMs?: number
 	private readonly batchBarrierMaxWaitMs?: number
 	private readonly getLlm: () => LlmProvider
-	private readonly getTranslationLlm: () => LlmProvider
 	private readonly getDiarizationClient?: OrchestratorOptions['getDiarizationClient']
-	private readonly isParalinguisticsEnabledFn?: OrchestratorOptions['isParalinguisticsEnabled']
-	private readonly analyzeTurnParalinguistics?: OrchestratorOptions['analyzeTurnParalinguistics']
 	private readonly transcribeRepairClip?: OrchestratorOptions['transcribeRepairClip']
 	private readonly getEffort: () => ReasoningEffort
-	private readonly getTranslationEffort: () => ReasoningEffort
 	private readonly getLocale: () => UiLocale
 	private readonly getLiveTranslateDefaults?: () => LiveTranslateSettings
-	private readonly createLiveTranslateSession?: OrchestratorOptions['createLiveTranslateSession']
 	private readonly isHelperPlaybackAvailable?: () => boolean
-	private readonly onLiveTranslateAudio?: (
-		meetingId: string,
-		pcm16: Int16Array,
-		sampleRate: number,
-	) => void
-	private readonly translationConcurrency: number
 	private readonly emit: (event: LiveWsEvent) => void
 	private readonly helperWsUrl?: string
 	private readonly periodicIntervalMs: number
 	private readonly firstTickDelayMs: number
 	private readonly mockAutoPulseMs: number
-	private readonly idleWarningMs: number
-	private readonly idleAutoEndMs: number
-	private readonly idleCheckIntervalMs: number
 	private readonly aiEndSilenceMs: number
 	private readonly aiAutoEndCountdownMs: number
-	private readonly aiAutoEndCooldownMs: number
 	private readonly sttReconnectBaseMs: number
 	private readonly maxSttReconnectAttempts: number
 	private readonly sessions = new Map<string, ActiveSession>()
@@ -1983,8 +1852,6 @@ export class MeetingOrchestrator {
 	>()
 	private captureGenerationSeq = 0
 	private readonly queues = new Map<string, AiQueueState>()
-	private readonly translationLanes = new Map<string, TranslationLane>()
-	private readonly paralinguisticLanes = new Map<string, ParalinguisticLane>()
 	private readonly finalizing = new Map<string, Promise<void>>()
 	private readonly discarded = new Set<string>()
 	private readonly writeLocks = new Map<string, Promise<void>>()
@@ -2081,6 +1948,7 @@ export class MeetingOrchestrator {
 		const session = this.sessions.get(meetingId)
 		if (!session) return false
 		session.inputMuted[track] = muted
+		this.liveTranslate.notifyTrackMuteChanged(meetingId, track, muted)
 		if (muted) {
 			if (track === 'mic') session.micLevel = 0
 			else session.remoteLevel = 0
@@ -2162,6 +2030,7 @@ export class MeetingOrchestrator {
 		if (session) {
 			session.micStt?.updateHotwords?.(hotwords)
 			session.remoteStt?.updateHotwords?.(hotwords)
+			this.timelineStore.publishHotwordsUpdated(meetingId, hotwords)
 		}
 		return hotwords
 	}
@@ -2385,6 +2254,7 @@ export class MeetingOrchestrator {
 
 	constructor(options: OrchestratorOptions) {
 		this.vault = options.vault
+		this.clock = options.clock ?? new SystemClock()
 		this.getStt = options.getSttProvider
 		this.getBatchStt = options.getBatchSttProvider
 		this.getLiveBatchStt = options.getLiveBatchSttProvider
@@ -2395,30 +2265,26 @@ export class MeetingOrchestrator {
 		this.batchDiarWaitMaxMs = options.batchDiarWaitMaxMs
 		this.batchBarrierMaxWaitMs = options.batchBarrierMaxWaitMs
 		this.getLlm = options.getLlmProvider
-		this.getTranslationLlm = options.getTranslationLlmProvider ?? options.getLlmProvider
+		const getTranslationLlm = options.getTranslationLlmProvider ?? options.getLlmProvider
 		this.getDiarizationClient = options.getDiarizationClient
-		this.isParalinguisticsEnabledFn = options.isParalinguisticsEnabled
-		this.analyzeTurnParalinguistics = options.analyzeTurnParalinguistics
 		this.transcribeRepairClip = options.transcribeRepairClip
 		this.getEffort = options.getReasoningEffort ?? (() => 'medium')
-		this.getTranslationEffort = options.getTranslationReasoningEffort ?? (() => 'low')
+		const getTranslationEffort = options.getTranslationReasoningEffort ?? (() => 'low')
 		this.getLocale = options.getUiLocale ?? (() => 'zh')
 		this.getLiveTranslateDefaults = options.getLiveTranslateDefaults
-		this.createLiveTranslateSession = options.createLiveTranslateSession
 		this.isHelperPlaybackAvailable = options.isHelperPlaybackAvailable
-		this.onLiveTranslateAudio = options.onLiveTranslateAudio
-		this.translationConcurrency = Math.max(1, options.translationConcurrency ?? 3)
+		const translationConcurrency = Math.max(1, options.translationConcurrency ?? 3)
 		this.emit = options.onEvent ?? (() => {})
 		this.helperWsUrl = options.helperWsUrl
 		this.periodicIntervalMs = Math.max(50, options.periodicIntervalMs ?? DEFAULT_ROSO_PERIODIC_MS)
 		this.firstTickDelayMs = Math.max(25, options.firstTickDelayMs ?? DEFAULT_ROSO_FIRST_DELAY_MS)
 		this.mockAutoPulseMs = options.mockAutoPulseMs ?? 0
-		this.idleWarningMs = Math.max(0, options.idleWarningMs ?? DEFAULT_IDLE_WARNING_MS)
-		this.idleAutoEndMs = Math.max(
-			this.idleWarningMs > 0 ? this.idleWarningMs + 20 : 0,
+		const idleWarningMs = Math.max(0, options.idleWarningMs ?? DEFAULT_IDLE_WARNING_MS)
+		const idleAutoEndMs = Math.max(
+			idleWarningMs > 0 ? idleWarningMs + 20 : 0,
 			options.idleAutoEndMs ?? DEFAULT_IDLE_AUTO_END_MS,
 		)
-		this.idleCheckIntervalMs = Math.max(
+		const idleCheckIntervalMs = Math.max(
 			15,
 			options.idleCheckIntervalMs ?? DEFAULT_IDLE_CHECK_INTERVAL_MS,
 		)
@@ -2427,7 +2293,7 @@ export class MeetingOrchestrator {
 			50,
 			options.aiAutoEndCountdownMs ?? DEFAULT_AI_AUTO_END_COUNTDOWN_MS,
 		)
-		this.aiAutoEndCooldownMs = Math.max(
+		const aiAutoEndCooldownMs = Math.max(
 			0,
 			options.aiAutoEndCooldownMs ?? DEFAULT_AI_AUTO_END_COOLDOWN_MS,
 		)
@@ -2439,6 +2305,143 @@ export class MeetingOrchestrator {
 			1,
 			options.maxSttReconnectAttempts ?? MAX_STT_RECONNECT_ATTEMPTS,
 		)
+
+		this.realtimeBus = new RealtimeBus({
+			clock: this.clock,
+			onFault: (fault) => {
+				this.pipelineBus.publish(
+					{
+						meetingId: fault.meetingId,
+						sessionEpoch: fault.sessionEpoch,
+						type: 'telemetry.fault',
+						payload: {
+							module: fault.module,
+							bus: 'realtime',
+							critical: fault.critical,
+							error: fault.error,
+						},
+					},
+					'BusFaultIsolation',
+				)
+			},
+		})
+		this.pipelineBus = new PipelineBus({
+			clock: this.clock,
+			isEpochActive: (mId, epoch) => this.sessionLifecycle.isEpochActive(mId, epoch),
+		})
+		this.sessionLifecycle = new SessionLifecycleController({
+			realtimeBus: this.realtimeBus,
+			pipelineBus: this.pipelineBus,
+			now: () => this.clock.now(),
+			onAutoStopRequested: ({ meetingId }) => {
+				void this.endMeeting(meetingId, { asyncFinalize: true }).catch(() => {})
+			},
+		})
+		this.timelineStore = new TimelineStore({
+			vault: this.vault,
+			clock: this.clock,
+			realtimeBus: this.realtimeBus,
+			pipelineBus: this.pipelineBus,
+			getSessionEpoch: (mId) =>
+				this.sessions.get(mId)?.sessionEpoch ??
+				this.sessionLifecycle.getState(mId)?.sessionEpoch ??
+				0,
+			isRecordingActive: (mId) => this.isRecordingActive(mId),
+		})
+		this.turnTracker = new TurnLifecycleTracker({
+			pipelineBus: this.pipelineBus,
+			getTranslationSettings: (mId) => this.vault.getMeetingSummary(mId)?.translation ?? null,
+		})
+		this.autoEndGuard = new AutoEndGuardController({
+			clock: this.clock,
+			realtimeBus: this.realtimeBus,
+			pipelineBus: this.pipelineBus,
+			config: {
+				idleWarningMs,
+				idleAutoEndMs,
+				idleCheckIntervalMs,
+				aiEndSilenceMs: this.aiEndSilenceMs,
+				aiAutoEndCountdownMs: this.aiAutoEndCountdownMs,
+				aiAutoEndCooldownMs,
+				cancelSpeechFrames: AI_END_CANCEL_SPEECH_FRAMES,
+			},
+			getMaxTurnSeq: (mId) =>
+				Math.max(this.sessions.get(mId)?.turnSeq ?? 0, this.vault.getMaxTurnSeq(mId)),
+			getRecentTurns: (mId) => this.vault.getLiveTurnContext(mId)?.recentTurns ?? [],
+			hasRunFirstWorkspaceTick: (mId) => Boolean(this.sessions.get(mId)?.hasRunFirstTick),
+			onRequestWorkspaceFarewellTick: (mId) => this.scheduleWorkspaceTick(mId),
+			onEmitWs: (ev) => this.emit(ev),
+			onEmitTelemetry: (entry) => {
+				this.emitTelemetry(entry)
+			},
+		})
+		this.liveTranslate = new LiveTranslateController({
+			clock: this.clock,
+			realtimeBus: this.realtimeBus,
+			reconnectBaseMs: this.sttReconnectBaseMs,
+			createSession: options.createLiveTranslateSession
+				? (input) => options.createLiveTranslateSession!(input)
+				: undefined,
+			isCloudAudioAllowed: (mId) => this.vault.isCloudAudioAllowedForMeeting(mId),
+			sendHelperBinary: (mId, payload) => {
+				const sess = this.sessions.get(mId)
+				if (
+					!sess ||
+					!sess.helperWs ||
+					sess.helperWs.readyState !== WebSocket.OPEN ||
+					!sess.helperPlaybackSupported
+				) {
+					return false
+				}
+				sess.helperWs.send(payload)
+				return true
+			},
+			onBrowserAudio: options.onLiveTranslateAudio,
+			onEmitWs: (ev) => this.emit(ev),
+			onEmitTelemetry: (entry) => this.emitTelemetry(entry),
+			onRecordUsage: (u) => this.recordUsage(u),
+		})
+		this.translationWorker = new TranslationWorkerController({
+			clock: this.clock,
+			pipelineBus: this.pipelineBus,
+			timelineStore: this.timelineStore,
+			turnTracker: this.turnTracker,
+			hasPendingCalibration: (mId, turnId) =>
+				Boolean(this.sessions.get(mId)?.batchCoordinator?.hasPendingCalibrationTurn(turnId)),
+			concurrency: translationConcurrency,
+			getTranslationLlm,
+			getTranslationEffort,
+			getHotwords: (mId) => this.buildMeetingHotwords(this.vault.getMeetingSummary(mId)),
+			isRecordingActive: (mId) => this.isRecordingActive(mId),
+			onEmitWs: (ev) => this.emit(ev),
+			onEmitTelemetry: (entry) => this.emitTelemetry(entry),
+			onRecordUsage: (u) => this.recordUsage(u),
+		})
+		this.paralinguisticsWorker = new ParalinguisticsWorkerController({
+			clock: this.clock,
+			pipelineBus: this.pipelineBus,
+			timelineStore: this.timelineStore,
+			analyzeTurnParalinguistics: options.analyzeTurnParalinguistics
+				? (input) => options.analyzeTurnParalinguistics!(input)
+				: undefined,
+			isParalinguisticsEnabled: options.isParalinguisticsEnabled,
+			resolveEffectiveDestinationPolicy: (mId) => this.resolveEffectiveDestinationPolicy(mId),
+			hasJournalGateForMeeting: (mId) =>
+				Boolean(this.sessions.get(mId)?.batchCoordinator) ||
+				this.vault.getCaptureJournalState(mId).hasAnyRecord,
+			isRecordingActive: (mId) => this.isRecordingActive(mId),
+			onEmitWs: (ev) => this.emit(ev),
+			onEmitTelemetry: (entry) => this.emitTelemetry(entry),
+			onRecordUsage: (u) => this.recordUsage(u),
+		})
+		this.legacyBridge = new LegacyCoordinatorEventBridge({
+			timelineStore: this.timelineStore,
+			pipelineBus: this.pipelineBus,
+			getSessionEpoch: (mId) =>
+				this.sessions.get(mId)?.sessionEpoch ??
+				this.sessionLifecycle.getState(mId)?.sessionEpoch ??
+				0,
+		})
 	}
 
 	private clearPeriodicTimer(session: ActiveSession): void {
@@ -2446,168 +2449,6 @@ export class MeetingOrchestrator {
 			clearTimeout(session.periodicTimer)
 			session.periodicTimer = null
 		}
-	}
-
-	private clearIdleTimer(session: ActiveSession): void {
-		if (session.idleTimer) {
-			clearInterval(session.idleTimer)
-			session.idleTimer = null
-		}
-	}
-
-	private clearAutoEndState(session: ActiveSession, emitCleared = false): void {
-		if (session.autoEndTimer) {
-			clearTimeout(session.autoEndTimer)
-			session.autoEndTimer = null
-		}
-		if (session.farewellCheckTimer) {
-			clearInterval(session.farewellCheckTimer)
-			session.farewellCheckTimer = null
-		}
-		const hadPrompt = session.autoEndPrompt !== null
-		session.farewellCueAtMs = null
-		session.pendingAiEnd = null
-		session.autoEndPrompt = null
-		session.autoEndSpeechFrames = 0
-		if (emitCleared && hadPrompt) {
-			this.emit({ type: 'auto_end_cleared', meetingId: session.meetingId })
-		}
-	}
-
-	private armFarewellCheckTimer(session: ActiveSession): void {
-		if (this.aiEndSilenceMs <= 0 || session.farewellCheckTimer) return
-		const intervalMs = Math.min(1000, Math.max(25, Math.floor(this.aiEndSilenceMs / 4)))
-		session.farewellCheckTimer = setInterval(() => {
-			if (
-				session.paused ||
-				this.discarded.has(session.meetingId) ||
-				this.sessions.get(session.meetingId) !== session
-			) {
-				this.clearAutoEndState(session, false)
-				return
-			}
-			if (!session.pendingAiEnd && session.farewellCueAtMs === null) {
-				if (session.farewellCheckTimer) {
-					clearInterval(session.farewellCheckTimer)
-					session.farewellCheckTimer = null
-				}
-				return
-			}
-			const now = Date.now()
-			const silentMs =
-				now - Math.max(session.lastAudioActivityAtMs, session.lastTranscriptActivityAtMs)
-			if (silentMs < this.aiEndSilenceMs) return
-
-			if (session.pendingAiEnd) {
-				const pending = session.pendingAiEnd
-				session.pendingAiEnd = null
-				session.farewellCueAtMs = null
-				if (session.farewellCheckTimer) {
-					clearInterval(session.farewellCheckTimer)
-					session.farewellCheckTimer = null
-				}
-				if (
-					now >= session.aiAutoEndCooldownUntilMs &&
-					session.turnSeq > session.aiAutoEndDismissedTurnSeq &&
-					!session.autoEndPrompt
-				) {
-					this.openAutoEndPrompt(session, pending.reason)
-				}
-				return
-			}
-
-			if (session.farewellCueAtMs !== null) {
-				session.farewellCueAtMs = null
-				if (session.farewellCheckTimer) {
-					clearInterval(session.farewellCheckTimer)
-					session.farewellCheckTimer = null
-				}
-				if (
-					session.dirtyTurnsSinceTick > 0 &&
-					now >= session.aiAutoEndCooldownUntilMs &&
-					session.turnSeq > session.aiAutoEndDismissedTurnSeq &&
-					!session.autoEndPrompt
-				) {
-					this.scheduleWorkspaceTick(session.meetingId)
-				}
-			}
-		}, intervalMs)
-		session.farewellCheckTimer.unref?.()
-	}
-
-	private openAutoEndPrompt(session: ActiveSession, reason: string): void {
-		if (
-			session.paused ||
-			session.autoEndPrompt ||
-			this.discarded.has(session.meetingId) ||
-			this.sessions.get(session.meetingId) !== session
-		) {
-			return
-		}
-		const now = Date.now()
-		const countdownSec = Math.max(1, Math.ceil(this.aiAutoEndCountdownMs / 1000))
-		const autoEndAtMs = now + this.aiAutoEndCountdownMs
-		session.autoEndPrompt = { reason, autoEndAtMs }
-		session.autoEndSpeechFrames = 0
-		session.pendingAiEnd = null
-		session.farewellCueAtMs = null
-		if (session.farewellCheckTimer) {
-			clearInterval(session.farewellCheckTimer)
-			session.farewellCheckTimer = null
-		}
-		this.emit({
-			type: 'auto_end_prompt',
-			meetingId: session.meetingId,
-			reason,
-			countdownSec,
-			autoEndAtMs,
-		})
-		this.emitTelemetry({
-			kind: 'workspace',
-			status: 'wait',
-			label: 'AI 检测到会议结束',
-			detail: reason.slice(0, 80),
-			meetingId: session.meetingId,
-		})
-		session.autoEndTimer = setTimeout(() => {
-			session.autoEndTimer = null
-			if (
-				session.paused ||
-				!session.autoEndPrompt ||
-				this.discarded.has(session.meetingId) ||
-				this.sessions.get(session.meetingId) !== session
-			) {
-				return
-			}
-			const activeReason = session.autoEndPrompt.reason
-			const idleSec = Math.max(
-				1,
-				Math.round(
-					(Date.now() -
-						Math.max(session.lastAudioActivityAtMs, session.lastTranscriptActivityAtMs)) /
-						1000,
-				),
-			)
-			this.clearAutoEndState(session, false)
-			this.clearIdleTimer(session)
-			session.idleWarningEmitted = false
-			this.emit({
-				type: 'meeting_auto_ended',
-				meetingId: session.meetingId,
-				reason: 'ai_farewell',
-				idleSec,
-				summaryReason: activeReason,
-			})
-			this.emitTelemetry({
-				kind: 'workspace',
-				status: 'ok',
-				label: 'AI 自动结束并总结会议',
-				detail: activeReason.slice(0, 80),
-				meetingId: session.meetingId,
-			})
-			void this.endMeeting(session.meetingId, { asyncFinalize: true }).catch(() => {})
-		}, this.aiAutoEndCountdownMs)
-		session.autoEndTimer.unref?.()
 	}
 
 	private clearSttReconnectTimers(session: ActiveSession): void {
@@ -2629,95 +2470,20 @@ export class MeetingOrchestrator {
 		session.helperReconnectAttempts = 0
 	}
 
-	private armIdleTimer(session: ActiveSession): void {
-		this.clearIdleTimer(session)
-		if (this.idleWarningMs <= 0 || this.idleAutoEndMs <= 0) return
-		session.idleTimer = setInterval(() => {
-			if (
-				session.paused ||
-				this.discarded.has(session.meetingId) ||
-				this.sessions.get(session.meetingId) !== session
-			) {
-				this.clearIdleTimer(session)
-				return
-			}
-			const now = Date.now()
-			const idleMs = now - session.lastTranscriptActivityAtMs
-			if (idleMs >= this.idleAutoEndMs) {
-				this.clearIdleTimer(session)
-				session.idleWarningEmitted = false
-				const idleSec = Math.round(idleMs / 1000)
-				this.emit({
-					type: 'meeting_auto_ended',
-					meetingId: session.meetingId,
-					reason: 'idle_timeout',
-					idleSec,
-				})
-				this.emitTelemetry({
-					kind: 'stt',
-					status: 'fallback',
-					label: '静默超时 · 自动结束会议',
-					detail: `连续 ${Math.max(1, Math.round(idleSec / 60))} 分钟无新转录`,
-					meetingId: session.meetingId,
-				})
-				void this.endMeeting(session.meetingId, { asyncFinalize: true }).catch(() => {})
-				return
-			}
-			if (idleMs >= this.idleWarningMs) {
-				session.idleWarningEmitted = true
-				const idleSec = Math.round(idleMs / 1000)
-				const autoEndAtMs = session.lastTranscriptActivityAtMs + this.idleAutoEndMs
-				const autoEndInSec = Math.max(1, Math.ceil((autoEndAtMs - now) / 1000))
-				this.emit({
-					type: 'idle_warning',
-					meetingId: session.meetingId,
-					idleSec,
-					autoEndInSec,
-					autoEndAtMs,
-				})
-			}
-		}, this.idleCheckIntervalMs)
-		session.idleTimer.unref?.()
-	}
-
 	private markTranscriptActivity(session: ActiveSession): void {
-		const now = Date.now()
-		session.lastTranscriptActivityAtMs = now
-		session.lastAudioActivityAtMs = now
-		if (session.idleWarningEmitted) {
-			session.idleWarningEmitted = false
-			this.emit({ type: 'idle_cleared', meetingId: session.meetingId })
-		}
-		if (session.autoEndPrompt) {
-			this.clearAutoEndState(session, true)
-		}
+		this.autoEndGuard.markTranscriptActivity(session.meetingId, {
+			turnSeq: session.turnSeq,
+		})
 	}
 
 	keepAliveMeeting(meetingId: string): boolean {
 		const session = this.sessions.get(meetingId)
 		if (!session || session.paused) return false
-		this.markTranscriptActivity(session)
-		this.clearAutoEndState(session, true)
-		session.aiAutoEndCooldownUntilMs = Date.now() + this.aiAutoEndCooldownMs
-		session.aiAutoEndDismissedTurnSeq = session.turnSeq
-		return true
+		return this.autoEndGuard.keepAlive(meetingId)
 	}
 
 	listActiveAutoEndPrompts(): Array<Extract<LiveWsEvent, { type: 'auto_end_prompt' }>> {
-		const out: Array<Extract<LiveWsEvent, { type: 'auto_end_prompt' }>> = []
-		const now = Date.now()
-		for (const session of this.sessions.values()) {
-			if (session.paused || !session.autoEndPrompt) continue
-			const remainingSec = Math.max(1, Math.ceil((session.autoEndPrompt.autoEndAtMs - now) / 1000))
-			out.push({
-				type: 'auto_end_prompt',
-				meetingId: session.meetingId,
-				reason: session.autoEndPrompt.reason,
-				countdownSec: remainingSec,
-				autoEndAtMs: session.autoEndPrompt.autoEndAtMs,
-			})
-		}
-		return out
+		return this.autoEndGuard.listActivePrompts()
 	}
 
 	private resolveEffectiveSpeaker(
@@ -2926,6 +2692,11 @@ export class MeetingOrchestrator {
 				const persisted = this.vault.updateTurnSpeakersBatch(meetingId, speakerUpdates, {
 					deferDerived: Boolean(session && !session.paused),
 				})
+				this.timelineStore.publishTurnFenced({
+					meetingId,
+					turnIds: speakerUpdates.map((u) => u.id),
+					reason: 'speaker_override',
+				})
 				this.emit({ type: 'transcript_updated', meetingId, turns: persisted })
 			}
 		}
@@ -3067,47 +2838,6 @@ export class MeetingOrchestrator {
 		})
 	}
 
-	private flushLiveTranslateUsage(session: ActiveSession): void {
-		const acc = session.liveTranslateUsage
-		if (
-			acc.sessionsOpened === 0 &&
-			acc.audioMs === 0 &&
-			acc.outputAudioMs === 0 &&
-			acc.outputChars === 0 &&
-			acc.errors === 0
-		) {
-			return
-		}
-		const snapshot = { ...acc }
-		acc.audioMs = 0
-		acc.inputBytes = 0
-		acc.outputAudioMs = 0
-		acc.outputBytes = 0
-		acc.inputChars = 0
-		acc.outputChars = 0
-		acc.sessionsOpened = 0
-		acc.errors = 0
-		acc.latencyMsSum = 0
-		acc.latencyCount = 0
-		this.recordUsage({
-			meetingId: session.meetingId,
-			category: 'live_translate',
-			operation: 'live_interpret',
-			provider: 'gemini',
-			model: snapshot.model,
-			status: snapshot.errors > 0 && snapshot.outputAudioMs === 0 ? 'error' : 'ok',
-			requestCount: Math.max(1, snapshot.sessionsOpened),
-			inputChars: snapshot.inputChars,
-			outputChars: snapshot.outputChars,
-			audioMs: snapshot.audioMs,
-			outputAudioMs: snapshot.outputAudioMs,
-			inputBytes: snapshot.inputBytes,
-			outputBytes: snapshot.outputBytes,
-			latencyMs:
-				snapshot.latencyCount > 0 ? Math.round(snapshot.latencyMsSum / snapshot.latencyCount) : 0,
-		})
-	}
-
 	isRecording(meetingId: string): boolean {
 		const s = this.sessions.get(meetingId)
 		return Boolean(s && !s.paused)
@@ -3202,35 +2932,40 @@ export class MeetingOrchestrator {
 			const accumulatedMs = Math.max(detail.durationSec * 1000, existingAudioMs, lastTurnEndMs)
 
 			const ltDefaults = this.getLiveTranslateDefaults?.()
-			const ltEnabled =
-				destinationPolicy === 'cloud_allowed' && Boolean(ltDefaults?.enabledByDefault)
-			const liveTranslate: LiveTranslateRuntime = {
-				enabled: ltEnabled,
-				phase: ltEnabled ? 'connecting' : 'off',
+			const ltSettings: LiveTranslateSettings = {
+				enabledByDefault:
+					destinationPolicy === 'cloud_allowed' && Boolean(ltDefaults?.enabledByDefault),
+				baseUrl: ltDefaults?.baseUrl ?? '',
+				apiKey: ltDefaults?.apiKey ?? '',
 				profile: normalizeLiveTranslateProfile(ltDefaults?.profile, 'gemini-4-live-translate'),
 				voiceName: normalizeLiveTranslateVoice(ltDefaults?.voiceName, 'Charon'),
 				targetLanguage: normalizeLiveTranslateLanguage(ltDefaults?.targetLanguage, 'zh-CN'),
 				sourceTrack: normalizeLiveTranslateSourceTrack(ltDefaults?.sourceTrack, 'remote'),
 				outputRoute: normalizeLiveTranslateOutputRoute(ltDefaults?.outputRoute, 'auto'),
 				volume: clampLiveTranslateVolume(ltDefaults?.volume, 1),
-				muted: false,
 				useGlossary: ltDefaults?.useGlossary !== false,
-				stream: null,
-				firstStreamSentAtMs: 0,
-				latencyMs: null,
-				translatedAudioSec: 0,
-				lastSpeechAtMs: 0,
-				speaking: false,
-				level: 0,
-				sourceText: '',
-				translatedText: '',
-				reconnectAttempts: 0,
-				reconnectTimer: null,
-				speakDecayTimer: null,
-				lastAudioEmitMs: 0,
-				bothMicPending: [],
-				bothRemotePending: [],
 			}
+			const sessionEpoch = this.sessionLifecycle.allocateSessionEpoch()
+			this.turnTracker.seedMeeting(meetingId, detail.translation, detail.turns)
+			this.liveTranslate.initMeeting({
+				meetingId,
+				sessionEpoch,
+				mode: detail.mode,
+				destinationPolicy,
+				settings: ltSettings,
+				hotwords,
+			})
+			this.sessionLifecycle.dispatch(meetingId, {
+				type: 'cmd.start',
+				sessionEpoch,
+				captureGeneration: captureToken.generation,
+				region: Math.max(
+					this.vault.getTrackNextRegion(meetingId, 'mic'),
+					this.vault.getTrackNextRegion(meetingId, 'remote'),
+				),
+				mode: detail.mode,
+				destinationPolicy,
+			})
 
 			const initialBlockSeq = this.vault.getMaxMediaBlockSeq(meetingId)
 			const allocateBlockSeq = () => {
@@ -3240,6 +2975,7 @@ export class MeetingOrchestrator {
 			}
 			const createdSession: ActiveSession = {
 				meetingId,
+				sessionEpoch,
 				captureGeneration: captureToken.generation,
 				destinationPolicy,
 				inputMuted: { mic: false, remote: false },
@@ -3306,19 +3042,6 @@ export class MeetingOrchestrator {
 				speakerOverrides: { mic: new Map(), remote: new Map() },
 				lastRawSpeakerByTrack: {},
 				lastRemoteInterim: null,
-				lastTranscriptActivityAtMs: Date.now(),
-				lastAudioActivityAtMs: Date.now(),
-				idleWarningEmitted: false,
-				idleTimer: null,
-				farewellCueAtMs: null,
-				pendingAiEnd: null,
-				autoEndPrompt: null,
-				autoEndTimer: null,
-				farewellCheckTimer: null,
-				autoEndSpeechFrames: 0,
-				aiAutoEndCooldownUntilMs: 0,
-				aiAutoEndDismissedTurnSeq: 0,
-				liveTranslate,
 				sttUsage: {
 					mic: {
 						audioMs: 0,
@@ -3345,19 +3068,6 @@ export class MeetingOrchestrator {
 					sessionsOpened: 0,
 					errors: 0,
 					model: 'nemotron-3-8bit',
-				},
-				liveTranslateUsage: {
-					audioMs: 0,
-					inputBytes: 0,
-					outputAudioMs: 0,
-					outputBytes: 0,
-					inputChars: 0,
-					outputChars: 0,
-					sessionsOpened: 0,
-					errors: 0,
-					latencyMsSum: 0,
-					latencyCount: 0,
-					model: liveTranslate.profile,
 				},
 			}
 			session = createdSession
@@ -3415,9 +3125,10 @@ export class MeetingOrchestrator {
 					},
 					onPublished: (event) => this.handlePublishedBatchWindow(createdSession, event),
 					onCalibrated: (event) => this.handleCalibratedBatchTurns(createdSession, event),
-					onCalibrationSkipped: (info) => this.handleSkippedCalibrationTurns(createdSession, info),
-					onCalibrationState: ({ turnIds, status }) => {
+					onCalibrationSkipped: (info) => this.legacyBridge.onCalibrationSkipped(meetingId, info),
+					onCalibrationState: ({ track, turnIds, status }) => {
 						if (this.discarded.has(meetingId) || turnIds.length === 0) return
+						this.legacyBridge.onCalibrationState(meetingId, { track, turnIds, status })
 						this.emit({
 							type: 'transcript_calibration_state',
 							meetingId,
@@ -3495,6 +3206,7 @@ export class MeetingOrchestrator {
 			}
 		} catch (err) {
 			session?.batchCoordinator?.dispose()
+			this.sessionLifecycle.dispatch(meetingId, { type: 'cmd.discard' })
 			this.sessions.delete(meetingId)
 			if (this.activeCaptures.get(meetingId) === captureToken) {
 				this.activeCaptures.delete(meetingId)
@@ -3510,16 +3222,11 @@ export class MeetingOrchestrator {
 		}
 		await this.attachDiarizerIfAvailable(session, detail.mode)
 		session.startedAtMs = Date.now()
-		session.lastTranscriptActivityAtMs = Date.now()
 		if (this.activeCaptures.get(meetingId) === captureToken) {
 			captureToken.phase = 'recording'
 		}
 		this.connectHelperOrMockPulse(session, stt, detail.mode)
-		if (session.liveTranslate.enabled) {
-			this.openLiveTranslateStream(session)
-		}
 		this.armPeriodicTimer(session, this.periodicIntervalMs)
-		this.armIdleTimer(session)
 
 		const summary = this.vault.updateMeetingStatus(
 			meetingId,
@@ -3532,8 +3239,8 @@ export class MeetingOrchestrator {
 		}
 		this.finalizeFailed.delete(meetingId)
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
+		this.sessionLifecycle.dispatch(meetingId, { type: 'cmd.recording_ready' })
 		void this.extractMeetingHotwords(meetingId).catch(() => {})
-		this.emitLiveTranslateState(session)
 		this.emit({
 			type: 'ai_status',
 			meetingId,
@@ -3541,7 +3248,6 @@ export class MeetingOrchestrator {
 			label: '监听中',
 			countdown: this.computeCountdownSec(meetingId),
 		})
-		this.sweepMissingTranslations(session)
 
 		return this.vault.getMeeting(meetingId) as MeetingDetail
 	}
@@ -3972,10 +3678,10 @@ export class MeetingOrchestrator {
 				opened = true
 				session.helperReconnectAttempts = 0
 				session.helperPlaybackSupported = Boolean(this.isHelperPlaybackAvailable?.())
-				if (session.liveTranslate.enabled && this.resolveActiveOutputRoute(session) === 'helper') {
-					this.syncHelperPlaybackVolume(session)
-				}
-				this.emitLiveTranslateState(session)
+				this.liveTranslate.notifyHelperReadyChanged(
+					session.meetingId,
+					session.helperPlaybackSupported,
+				)
 			})
 			ws.on('message', (data, isBinary) => {
 				if (!isBinary) return
@@ -3994,7 +3700,7 @@ export class MeetingOrchestrator {
 				if (session.helperWs === ws) {
 					session.helperWs = null
 					session.helperPlaybackSupported = false
-					this.emitLiveTranslateState(session)
+					this.liveTranslate.notifyHelperReadyChanged(session.meetingId, false)
 				}
 				startMockPulsesIfConfigured()
 			})
@@ -4002,7 +3708,7 @@ export class MeetingOrchestrator {
 				if (session.helperWs !== ws) return
 				session.helperWs = null
 				session.helperPlaybackSupported = false
-				this.emitLiveTranslateState(session)
+				this.liveTranslate.notifyHelperReadyChanged(session.meetingId, false)
 				if (
 					opened &&
 					!session.paused &&
@@ -4140,28 +3846,35 @@ export class MeetingOrchestrator {
 			}
 		}
 
-		if (session.destinationPolicy === 'cloud_allowed') {
-			this.feedLiveTranslatePcm(session, track, pcm16)
-		}
+		const liveEgressAllowed =
+			session.destinationPolicy === 'cloud_allowed' &&
+			!this.vault.hasMeetingLocalOnlyPolicy(meetingId) &&
+			this.activeCaptures.get(meetingId)?.phase === 'recording' &&
+			!session.inputMuted[track]
+		const hiSample = writer.samplesWritten
+		const loSample = Math.max(0, hiSample - pcm16.length)
+		this.realtimeBus.publish(
+			{
+				meetingId,
+				sessionEpoch: session.sessionEpoch,
+				type: 'audio.pcm_written',
+				payload: {
+					track,
+					pcm16,
+					loSample,
+					hiSample,
+					rms: level,
+					peak: level,
+					speechFrame: level >= AI_END_SPEECH_RMS_THRESHOLD,
+					muted: false,
+					ambientFloorRms: 0,
+					liveEgressAllowed,
+				},
+			},
+			'AudioIngestFSM',
+		)
 
-		const now = Date.now()
-		if (level >= AI_END_SPEECH_RMS_THRESHOLD) {
-			session.lastAudioActivityAtMs = now
-			if (session.autoEndPrompt) {
-				session.autoEndSpeechFrames += 1
-				if (session.autoEndSpeechFrames >= AI_END_CANCEL_SPEECH_FRAMES) {
-					this.clearAutoEndState(session, true)
-					this.emitTelemetry({
-						kind: 'workspace',
-						status: 'ok',
-						label: '检测到继续发言 · 已取消自动结束',
-						meetingId: session.meetingId,
-					})
-				}
-			}
-		} else if (session.autoEndPrompt && session.autoEndSpeechFrames > 0) {
-			session.autoEndSpeechFrames = Math.max(0, session.autoEndSpeechFrames - 1)
-		}
+		const now = this.clock.now()
 		if (now - session.lastLevelEmitMs >= 80) {
 			session.lastLevelEmitMs = now
 			this.emit({
@@ -4465,8 +4178,6 @@ export class MeetingOrchestrator {
 					: null
 			}
 
-			const postCtx = this.vault.getLiveTurnContext(session.meetingId)
-
 			for (let idx = 0; idx < projectedTurns.length; idx++) {
 				const turn = projectedTurns[idx]!
 				const isLastInBatch = idx === projectedTurns.length - 1
@@ -4476,34 +4187,17 @@ export class MeetingOrchestrator {
 					turn,
 					...(isLastInBatch ? { tail: { track, turn: tailTurn } } : {}),
 				})
-
-				if (postCtx && shouldTranslateText(turn.text, turn.track, postCtx.translation)) {
-					this.enqueueTranslation(session.meetingId, turn, postCtx.translation)
-				}
-				if (!turn.paralinguistics) {
-					this.maybeEnqueueLiveParalinguistics(session.meetingId, turn, session.destinationPolicy)
-				}
-
 				session.dirtyTurnsSinceTick += 1
-				if (this.aiEndSilenceMs > 0) {
-					const recentTurns =
-						postCtx && postCtx.recentTurns.length > 0 ? postCtx.recentTurns.slice(-2) : [turn]
-					const nowMs = Date.now()
-					if (
-						hasFarewellSignal(recentTurns) &&
-						nowMs >= session.aiAutoEndCooldownUntilMs &&
-						session.turnSeq > session.aiAutoEndDismissedTurnSeq
-					) {
-						session.farewellCueAtMs = nowMs
-						this.armFarewellCheckTimer(session)
-					} else {
-						session.farewellCueAtMs = null
-						if (session.pendingAiEnd && session.turnSeq > session.pendingAiEnd.turnSeq) {
-							session.pendingAiEnd = null
-						}
-					}
-				}
 			}
+			this.legacyBridge.onStreamingCommittedTurns({
+				meetingId: session.meetingId,
+				track,
+				region: batch.block.region,
+				loSample: batch.block.pcm[0],
+				hiSample: batch.block.pcm[1],
+				committedTurns: projectedTurns,
+				destinationPolicy: session.destinationPolicy,
+			})
 
 			if (
 				!session.hasRunFirstTick &&
@@ -4604,6 +4298,7 @@ export class MeetingOrchestrator {
 		}
 
 		if (committedTurns.length === 0) {
+			this.legacyBridge.onPublishedWindow(session.meetingId, event)
 			if (stageCaption === null) {
 				const detail = this.vault.getMeeting(session.meetingId)
 				if (detail) {
@@ -4649,38 +4344,12 @@ export class MeetingOrchestrator {
 				...(isLast ? { tail: { track, turn: tailTurn } } : {}),
 			})
 
-			if (!isPendingDraft) {
-				if (needsImmediateTranslate && liveCtx) {
-					this.enqueueTranslation(session.meetingId, turn, liveCtx.translation)
-				}
-				if (!turn.paralinguistics) {
-					this.maybeEnqueueLiveParalinguistics(session.meetingId, turn, session.destinationPolicy)
-				}
-			}
-
-			// Wait for calibrated turns on periodic ticks once cold-start title/tags have run (cuts Workspace LLM calls ~45%)
 			if (!isPendingDraft || !session.hasRunFirstTick) {
 				session.dirtyTurnsSinceTick += 1
 			}
-			if (isRecordingPhase && this.aiEndSilenceMs > 0) {
-				const recentTurns =
-					liveCtx && liveCtx.recentTurns.length > 0 ? liveCtx.recentTurns.slice(-2) : [turn]
-				const nowMs = Date.now()
-				if (
-					hasFarewellSignal(recentTurns) &&
-					nowMs >= session.aiAutoEndCooldownUntilMs &&
-					session.turnSeq > session.aiAutoEndDismissedTurnSeq
-				) {
-					session.farewellCueAtMs = nowMs
-					this.armFarewellCheckTimer(session)
-				} else {
-					session.farewellCueAtMs = null
-					if (session.pendingAiEnd && session.turnSeq > session.pendingAiEnd.turnSeq) {
-						session.pendingAiEnd = null
-					}
-				}
-			}
 		}
+
+		this.legacyBridge.onPublishedWindow(session.meetingId, event)
 
 		if (
 			isRecordingPhase &&
@@ -4707,82 +4376,7 @@ export class MeetingOrchestrator {
 		const coordinator = session.batchCoordinator
 		if (coordinator?.isCalibratingTurn(turn.id)) return 'calibrating'
 		if (coordinator?.hasPendingCalibrationTurn(turn.id)) return 'draft'
-		if (
-			translation &&
-			!turn.translation &&
-			shouldTranslateText(turn.text, turn.track, translation)
-		) {
-			return 'translating'
-		}
-		return 'calibrated'
-	}
-
-	private handleSkippedCalibrationTurns(
-		session: ActiveSession,
-		info: { track: AudioTrack; turnIds: readonly string[] },
-	): void {
-		if (this.discarded.has(session.meetingId) || info.turnIds.length === 0) return
-		const detail = this.vault.getMeeting(session.meetingId)
-		if (!detail) return
-		const targetSet = new Set(info.turnIds)
-		const translatingIds: string[] = []
-		const settledIds: string[] = []
-		for (const turn of detail.turns) {
-			if (!targetSet.has(turn.id)) continue
-			if (!turn.translation && shouldTranslateText(turn.text, turn.track, detail.translation)) {
-				translatingIds.push(turn.id)
-				this.enqueueTranslation(session.meetingId, turn, detail.translation)
-			} else {
-				settledIds.push(turn.id)
-			}
-			if (!turn.paralinguistics) {
-				this.maybeEnqueueLiveParalinguistics(
-					session.meetingId,
-					turn,
-					session.destinationPolicy,
-					detail.dirName,
-				)
-			}
-		}
-		if (translatingIds.length > 0) {
-			this.emit({
-				type: 'transcript_calibration_state',
-				meetingId: session.meetingId,
-				turnIds: translatingIds,
-				status: 'translating',
-			})
-		}
-		if (settledIds.length > 0) {
-			this.emit({
-				type: 'transcript_calibration_state',
-				meetingId: session.meetingId,
-				turnIds: settledIds,
-				status: 'calibrated',
-			})
-		}
-	}
-
-	private sweepMissingTranslations(session: ActiveSession): void {
-		if (this.discarded.has(session.meetingId)) return
-		const detail = this.vault.getMeeting(session.meetingId)
-		if (!detail || !detail.translation.enabled) return
-		const coordinator = session.batchCoordinator
-		const translatingIds: string[] = []
-		for (const turn of detail.turns) {
-			if (coordinator?.hasPendingCalibrationTurn(turn.id)) continue
-			if (!turn.translation && shouldTranslateText(turn.text, turn.track, detail.translation)) {
-				translatingIds.push(turn.id)
-				this.enqueueTranslation(session.meetingId, turn, detail.translation)
-			}
-		}
-		if (translatingIds.length > 0) {
-			this.emit({
-				type: 'transcript_calibration_state',
-				meetingId: session.meetingId,
-				turnIds: translatingIds,
-				status: 'translating',
-			})
-		}
+		return this.turnTracker.resolveUiCalibrationStatus(session.meetingId, turn, translation)
 	}
 
 	private handleCalibratedBatchTurns(session: ActiveSession, event: CalibratedTurnsEvent): void {
@@ -4813,8 +4407,6 @@ export class MeetingOrchestrator {
 		const detail = this.vault.getMeeting(session.meetingId)
 		const translationSettings = detail?.translation ?? null
 
-		// When M Take 0 drafts collapse into N authoritative turns (removedTurnIds > 0), broadcast the reconciled
-		// turn array omitting `tails` so LiveCaptionStage stays undisturbed while replaced drafts disappear atomically.
 		if (event.removedTurnIds.length > 0 && event.allTurns.length > 0) {
 			this.emit({
 				type: 'transcript_updated',
@@ -4825,7 +4417,6 @@ export class MeetingOrchestrator {
 				})),
 			})
 		} else {
-			// O(K) incremental WS delivery: omit `tail` so LiveCaptionStage is never disturbed
 			for (const turn of event.updatedTurns) {
 				this.emit({
 					type: 'transcript_committed',
@@ -4854,96 +4445,15 @@ export class MeetingOrchestrator {
 				...prog,
 				dirtyTurnIds: [...dirtySet],
 			})
-			for (const turn of event.updatedTurns) {
-				if (shouldTranslateText(turn.text, turn.track, detail.translation)) {
-					this.enqueueTranslation(session.meetingId, turn, detail.translation)
-				}
-				if (!turn.paralinguistics) {
-					this.maybeEnqueueLiveParalinguistics(
-						session.meetingId,
-						turn,
-						session.destinationPolicy,
-						detail.dirName,
-					)
-				}
-			}
 		}
 
+		this.legacyBridge.onCalibrated(session.meetingId, session.destinationPolicy, event)
 		if (event.skippedTurnIds.length > 0) {
-			this.handleSkippedCalibrationTurns(session, {
+			this.legacyBridge.onCalibrationSkipped(session.meetingId, {
 				track: event.track,
 				turnIds: event.skippedTurnIds,
+				reason: 'fenced',
 			})
-		}
-	}
-
-	private checkParalinguisticsEnabled(
-		meetingId: string,
-		destinationPolicy?: AudioDestinationPolicy,
-	): { enabled: boolean; destinationPolicy: AudioDestinationPolicy } {
-		const policy = destinationPolicy ?? this.resolveEffectiveDestinationPolicy(meetingId)
-		if (!this.analyzeTurnParalinguistics) {
-			return { enabled: false, destinationPolicy: policy }
-		}
-		if (!this.isParalinguisticsEnabledFn) {
-			return { enabled: true, destinationPolicy: policy }
-		}
-		return {
-			enabled: this.isParalinguisticsEnabledFn({ meetingId, destinationPolicy: policy }),
-			destinationPolicy: policy,
-		}
-	}
-
-	private maybeEnqueueLiveParalinguistics(
-		meetingId: string,
-		turn: TranscriptTurn,
-		destinationPolicy: AudioDestinationPolicy,
-		dirName?: string,
-	): void {
-		if (this.discarded.has(meetingId)) return
-		const check = this.checkParalinguisticsEnabled(meetingId, destinationPolicy)
-		if (!check.enabled) return
-		if (
-			!shouldAnalyzeTurnAudio({
-				startMs: turn.startMs,
-				endMs: turn.endMs,
-				text: turn.text,
-				overlap: turn.overlap,
-			})
-		) {
-			return
-		}
-		const targetDirName = dirName ?? this.vault.getMeeting(meetingId)?.dirName
-		if (!targetDirName) return
-		const wavPath = this.vault.audioPath(targetDirName, turn.track)
-		if (existsSync(wavPath)) {
-			this.enqueueParalinguistics(meetingId, turn, wavPath, check.destinationPolicy)
-		}
-	}
-
-	private schedulePostMeetingParalinguistics(meetingId: string): void {
-		if (!this.analyzeTurnParalinguistics || this.discarded.has(meetingId)) return
-		const check = this.checkParalinguisticsEnabled(meetingId)
-		if (!check.enabled) return
-		const detail = this.vault.getMeeting(meetingId)
-		if (!detail) return
-		const eligible = detail.turns
-			.filter(
-				(turn) =>
-					!turn.paralinguistics &&
-					shouldAnalyzeTurnAudio({
-						startMs: turn.startMs,
-						endMs: turn.endMs,
-						text: turn.text,
-						overlap: turn.overlap,
-					}),
-			)
-			.slice(0, 40)
-		for (const turn of eligible) {
-			const wavPath = this.vault.audioPath(detail.dirName, turn.track)
-			if (existsSync(wavPath)) {
-				this.enqueueParalinguistics(meetingId, turn, wavPath, check.destinationPolicy)
-			}
 		}
 	}
 
@@ -5836,11 +5346,16 @@ export class MeetingOrchestrator {
 						...prog,
 						dirtyTurnIds: [...dirtySet],
 					})
-					for (const t of updatedTurnsForRefresh) {
-						if (shouldTranslateText(t.text, t.track, refreshed.translation)) {
-							this.enqueueTranslation(meetingId, t, refreshed.translation)
-						}
-					}
+					this.legacyBridge.onBackfilled({
+						meetingId,
+						track: updatedTurnsForRefresh[0]!.track,
+						region: 0,
+						loSample: 0,
+						hiSample: 0,
+						committedTurns: updatedTurnsForRefresh,
+						allTurns: refreshed.turns,
+						destinationPolicy: this.resolveEffectiveDestinationPolicy(meetingId),
+					})
 				}
 				this.emit({
 					type: 'transcript_updated',
@@ -5980,495 +5495,6 @@ export class MeetingOrchestrator {
 		}
 	}
 
-	private getOrCreateTranslationLane(meetingId: string): TranslationLane {
-		let lane = this.translationLanes.get(meetingId)
-		if (!lane) {
-			lane = { generation: 0, active: 0, pending: [], retryTimers: new Set() }
-			this.translationLanes.set(meetingId, lane)
-		}
-		return lane
-	}
-
-	private clearTranslationRetryTimers(lane: TranslationLane): void {
-		for (const timer of lane.retryTimers) clearTimeout(timer)
-		lane.retryTimers.clear()
-	}
-
-	private scheduleTranslationRetry(
-		meetingId: string,
-		lane: TranslationLane,
-		job: TranslationJob,
-	): void {
-		const nextAttempt = (job.attempt ?? 0) + 1
-		if (nextAttempt > 1 || this.discarded.has(meetingId) || lane.generation !== job.generation) {
-			return
-		}
-		const timer = setTimeout(() => {
-			lane.retryTimers.delete(timer)
-			if (this.discarded.has(meetingId) || lane.generation !== job.generation) return
-			const retryJob: TranslationJob = { ...job, attempt: nextAttempt }
-			const existingIdx = lane.pending.findIndex((item) => item.turnId === job.turnId)
-			if (existingIdx >= 0) {
-				lane.pending[existingIdx] = retryJob
-			} else {
-				lane.pending.push(retryJob)
-			}
-			this.pumpTranslationLane(meetingId, lane)
-		}, 1200)
-		timer.unref?.()
-		lane.retryTimers.add(timer)
-	}
-
-	private enqueueTranslation(
-		meetingId: string,
-		turn: TranscriptTurn,
-		settings: TranslationSettings,
-	): void {
-		const lane = this.getOrCreateTranslationLane(meetingId)
-		const job: TranslationJob = {
-			turnId: turn.id,
-			track: turn.track,
-			sourceText: turn.text,
-			startMs: turn.startMs,
-			endMs: turn.endMs,
-			settings: { ...settings },
-			generation: lane.generation,
-		}
-		const existingIdx = lane.pending.findIndex((item) => item.turnId === turn.id)
-		if (existingIdx >= 0) {
-			lane.pending[existingIdx] = job
-		} else {
-			lane.pending.push(job)
-		}
-		this.pumpTranslationLane(meetingId, lane)
-	}
-
-	private pumpTranslationLane(meetingId: string, lane: TranslationLane): void {
-		while (lane.active < this.translationConcurrency) {
-			const job = lane.pending.shift()
-			if (!job) break
-			lane.active += 1
-			void this.runTranslationJob(meetingId, lane, job).finally(() => {
-				lane.active -= 1
-				this.pumpTranslationLane(meetingId, lane)
-			})
-		}
-	}
-
-	private async runTranslationJob(
-		meetingId: string,
-		lane: TranslationLane,
-		job: TranslationJob,
-	): Promise<void> {
-		const telemetryId = this.emitTelemetry({
-			kind: 'translation',
-			status: 'running',
-			label: '实时翻译中…',
-			detail: `→ ${job.settings.targetLang}`,
-			meetingId,
-		})
-		const t0 = performance.now()
-		const translationLlm = this.getTranslationLlm()
-		let llmUsage: LlmTokenUsage | undefined
-		try {
-			const langLabel =
-				job.settings.targetLang === 'zh'
-					? 'Simplified Chinese'
-					: job.settings.targetLang === 'en'
-						? 'English'
-						: 'Japanese'
-			const glossary = this.buildMeetingHotwords(this.vault.getMeetingSummary(meetingId))
-			const glossaryHint =
-				glossary.length > 0
-					? ` Keep these domain terms accurate: ${glossary.slice(0, 40).join(', ')}.`
-					: ''
-			const systemPrompt = `Translate the user's meeting utterance accurately into ${langLabel}.${glossaryHint} Output ONLY the translated text without quotes or commentary.`
-			const translated = await translationLlm.generateText({
-				systemPrompt,
-				userPrompt: job.sourceText,
-				reasoningEffort: this.getTranslationEffort(),
-				onUsage: (u) => {
-					llmUsage = u
-				},
-			})
-			const clean = translated.trim()
-			const latencyMs = Math.round(performance.now() - t0)
-			this.emitTelemetry({
-				id: telemetryId,
-				kind: 'translation',
-				status: 'ok',
-				label: '翻译完成',
-				detail: `→ ${job.settings.targetLang}`,
-				latencyMs,
-				meetingId,
-			})
-			this.recordUsage({
-				meetingId,
-				category: 'llm_translation',
-				operation: `translate_${job.settings.targetLang}`,
-				provider: translationLlm.id,
-				model: translationLlm.modelName ?? translationLlm.id,
-				status: 'ok',
-				requestCount: llmUsage?.httpRequests ?? 1,
-				inputTokens: llmUsage?.inputTokens ?? 0,
-				outputTokens: llmUsage?.outputTokens ?? 0,
-				cachedTokens: llmUsage?.cachedTokens ?? 0,
-				tokenEstimated: llmUsage?.estimated ?? false,
-				inputChars: systemPrompt.length + job.sourceText.length,
-				outputChars: clean.length,
-				latencyMs,
-			})
-			if (this.discarded.has(meetingId) || lane.generation !== job.generation) return
-			if (!clean) {
-				this.scheduleTranslationRetry(meetingId, lane, job)
-				return
-			}
-			const currentSummary = this.vault.getMeetingSummary(meetingId)
-			if (
-				!currentSummary ||
-				!currentSummary.translation.enabled ||
-				currentSummary.translation.targetLang !== job.settings.targetLang ||
-				!shouldTranslateText(job.sourceText, job.track, currentSummary.translation)
-			) {
-				return
-			}
-			const recordingNow = this.isRecordingActive(meetingId)
-			const updated = this.vault.updateTurnEnrichment(
-				meetingId,
-				job.turnId,
-				{ translation: clean },
-				{
-					expectedTrack: job.track,
-					expectedText: job.sourceText,
-					expectedStartMs: job.startMs,
-					expectedEndMs: job.endMs,
-					deferDerived: recordingNow,
-				},
-			)
-			if (updated) {
-				this.emit({
-					type: 'transcript_committed',
-					meetingId,
-					turn: recordingNow ? { ...updated, calibrationStatus: 'calibrated' } : updated,
-				})
-			}
-		} catch (err) {
-			const latencyMs = Math.round(performance.now() - t0)
-			this.emitTelemetry({
-				id: telemetryId,
-				kind: 'translation',
-				status: 'error',
-				label: '翻译失败',
-				detail: err instanceof Error ? err.message : undefined,
-				latencyMs,
-				meetingId,
-			})
-			this.recordUsage({
-				meetingId,
-				category: 'llm_translation',
-				operation: `translate_${job.settings.targetLang}`,
-				provider: translationLlm.id,
-				model: translationLlm.modelName ?? translationLlm.id,
-				status: 'error',
-				requestCount: 1,
-				inputChars: job.sourceText.length,
-				latencyMs,
-			})
-			this.scheduleTranslationRetry(meetingId, lane, job)
-		}
-	}
-
-	private getOrCreateParalinguisticLane(meetingId: string): ParalinguisticLane {
-		let lane = this.paralinguisticLanes.get(meetingId)
-		if (!lane) {
-			lane = {
-				generation: 0,
-				active: 0,
-				activeControllers: new Set(),
-				activeTurnIds: new Set(),
-				inFlightSignatures: new Set(),
-				analyzedSignatures: new Set(),
-				pending: [],
-			}
-			this.paralinguisticLanes.set(meetingId, lane)
-		}
-		return lane
-	}
-
-	private buildParalinguisticSignature(track: AudioTrack, startMs: number, endMs: number): string {
-		return `${track}:${Math.round(startMs / 500)}:${Math.round(endMs / 500)}`
-	}
-
-	private enqueueParalinguistics(
-		meetingId: string,
-		turn: TranscriptTurn,
-		wavPath: string,
-		destinationPolicy: AudioDestinationPolicy,
-	): void {
-		const lane = this.getOrCreateParalinguisticLane(meetingId)
-		const sig = this.buildParalinguisticSignature(turn.track, turn.startMs, turn.endMs)
-		if (lane.analyzedSignatures.has(sig) || lane.inFlightSignatures.has(sig)) {
-			return
-		}
-		const job: ParalinguisticJob = {
-			turnId: turn.id,
-			wavPath,
-			text: turn.text,
-			startMs: turn.startMs,
-			endMs: turn.endMs,
-			track: turn.track,
-			speaker: turn.speaker,
-			destinationPolicy,
-			generation: lane.generation,
-		}
-		const existingIdx = lane.pending.findIndex((p) => p.turnId === turn.id)
-		if (existingIdx >= 0) {
-			lane.pending[existingIdx] = job
-		} else {
-			if (lane.pending.length >= 48) {
-				lane.pending.shift()
-			}
-			lane.pending.push(job)
-		}
-		this.pumpParalinguisticLane(meetingId, lane)
-	}
-
-	private pumpParalinguisticLane(meetingId: string, lane: ParalinguisticLane): void {
-		while (lane.pending.length > 0 && lane.active < 2) {
-			let pickIdx = -1
-			for (let i = 0; i < lane.pending.length; i++) {
-				const cand = lane.pending[i]!
-				const candSig = this.buildParalinguisticSignature(cand.track, cand.startMs, cand.endMs)
-				if (lane.analyzedSignatures.has(candSig)) {
-					lane.pending.splice(i, 1)
-					i -= 1
-					continue
-				}
-				if (lane.activeTurnIds.has(cand.turnId) || lane.inFlightSignatures.has(candSig)) {
-					continue
-				}
-				pickIdx = i
-				break
-			}
-			if (pickIdx < 0) break
-			const job = lane.pending.splice(pickIdx, 1)[0]!
-			const sig = this.buildParalinguisticSignature(job.track, job.startMs, job.endMs)
-			lane.active += 1
-			lane.activeTurnIds.add(job.turnId)
-			lane.inFlightSignatures.add(sig)
-			void this.runParalinguisticJob(meetingId, lane, job).finally(() => {
-				lane.active -= 1
-				lane.activeTurnIds.delete(job.turnId)
-				lane.inFlightSignatures.delete(sig)
-				this.pumpParalinguisticLane(meetingId, lane)
-			})
-		}
-	}
-
-	private async runParalinguisticJob(
-		meetingId: string,
-		lane: ParalinguisticLane,
-		job: ParalinguisticJob,
-	): Promise<void> {
-		const analyzer = this.analyzeTurnParalinguistics
-		if (!analyzer || !existsSync(job.wavPath)) return
-		if (job.destinationPolicy === 'local_only' || this.vault.hasMeetingLocalOnlyPolicy(meetingId)) {
-			return
-		}
-		const { loSample, hiSample } = resolveParalinguisticClipWindow(
-			job.startMs,
-			job.endMs,
-			12,
-			TIMELINE_SAMPLE_RATE,
-		)
-		const activeSess = this.sessions.get(meetingId)
-		const requiresJournalGate =
-			Boolean(activeSess?.batchCoordinator) ||
-			this.vault.getCaptureJournalState(meetingId).hasAnyRecord
-		if (
-			requiresJournalGate &&
-			!this.vault.isCloudAudioAllowedForMeeting(meetingId, {
-				track: job.track,
-				loSample,
-				hiSample,
-				requirePositiveJournal: true,
-			})
-		) {
-			return
-		}
-		const defaultModel = 'gemini-decision-2'
-		const telemetryId = this.emitTelemetry({
-			kind: 'audio_jev',
-			status: 'running',
-			label: 'Decision 2 语调分析…',
-			detail: job.speaker,
-			model: defaultModel,
-			meetingId,
-		})
-		const t0 = performance.now()
-		const clipMs = Math.min(12_000, Math.max(0, job.endMs - job.startMs))
-		const clipBytes = 44 + Math.round((clipMs / 1000) * 16000) * 2
-		const ac = new AbortController()
-		lane.activeControllers.add(ac)
-		let usageMeta: { provider: string; inputTokens?: number; inputBytes?: number } | null = null
-		try {
-			const para = await analyzer({
-				meetingId,
-				destinationPolicy: job.destinationPolicy,
-				wavPath: job.wavPath,
-				startMs: job.startMs,
-				endMs: job.endMs,
-				track: job.track,
-				speaker: job.speaker,
-				text: job.text,
-				signal: ac.signal,
-				onUsage: (info) => {
-					usageMeta = info
-				},
-			})
-			if (ac.signal.aborted || lane.generation !== job.generation) {
-				this.emitTelemetry({
-					id: telemetryId,
-					kind: 'audio_jev',
-					status: 'ok',
-					label: 'Decision 2 已取消',
-					detail: job.speaker,
-					latencyMs: Math.round(performance.now() - t0),
-					model: defaultModel,
-					meetingId,
-				})
-				return
-			}
-			if (!para) {
-				this.emitTelemetry({
-					id: telemetryId,
-					kind: 'audio_jev',
-					status: 'ok',
-					label: 'Decision 2 已跳过',
-					detail: job.speaker,
-					latencyMs: Math.round(performance.now() - t0),
-					model: defaultModel,
-					meetingId,
-				})
-				return
-			}
-			const latencyMs = para.latencyMs ?? Math.round(performance.now() - t0)
-			const modelUsed = para.model || defaultModel
-			const emoZh = EMOTION_ZH_LABELS[para.emotion] ?? para.emotionLabel
-			const confPct = Math.round(para.emotionConfidence * 100)
-			const conflictPct = Math.round(para.conflictScore * 100)
-			const isConflict = para.conflictScore >= 0.48
-			const cueParts: string[] = []
-			if (isConflict) cueParts.push(`冲突 ${conflictPct}%`)
-			if ((para.hesitationScore ?? 0) >= 0.6) {
-				cueParts.push(`犹豫 ${Math.round((para.hesitationScore ?? 0) * 100)}%`)
-			}
-			if ((para.urgencyScore ?? 0) >= 0.48) {
-				cueParts.push(`紧迫 ${Math.round((para.urgencyScore ?? 0) * 100)}%`)
-			}
-			const cueSuffix = cueParts.length > 0 ? ` · ${cueParts.join(' · ')}` : ''
-			this.emitTelemetry({
-				id: telemetryId,
-				kind: 'audio_jev',
-				status: isConflict ? 'fallback' : 'ok',
-				label: isConflict ? '语气冲突预警' : '声学副语言已标注',
-				detail: `${job.speaker} · ${emoZh} ${confPct}%${cueSuffix}`,
-				latencyMs,
-				model: modelUsed,
-				meetingId,
-			})
-			const resolvedMeta = usageMeta as {
-				provider: string
-				inputTokens?: number
-				inputBytes?: number
-			} | null
-			this.recordUsage({
-				meetingId,
-				category: 'audio_jev',
-				operation: `analyze_${job.track}`,
-				provider: resolvedMeta?.provider ?? 'gemini',
-				model: modelUsed,
-				status: 'ok',
-				requestCount: 1,
-				...(typeof resolvedMeta?.inputTokens === 'number' && resolvedMeta.inputTokens > 0
-					? { inputTokens: resolvedMeta.inputTokens }
-					: {}),
-				audioMs: clipMs,
-				inputBytes: resolvedMeta?.inputBytes ?? clipBytes,
-				latencyMs,
-			})
-			if (this.discarded.has(meetingId) || lane.generation !== job.generation) return
-			const recordingNow = this.isRecordingActive(meetingId)
-			const updated = this.vault.updateTurnEnrichment(
-				meetingId,
-				job.turnId,
-				{ paralinguistics: para },
-				{
-					expectedTrack: job.track,
-					expectedText: job.text,
-					expectedStartMs: job.startMs,
-					expectedEndMs: job.endMs,
-					deferDerived: recordingNow,
-				},
-			)
-			if (updated) {
-				const sig = this.buildParalinguisticSignature(job.track, job.startMs, job.endMs)
-				lane.analyzedSignatures.add(sig)
-				if (lane.analyzedSignatures.size > 512) {
-					const oldest = lane.analyzedSignatures.values().next().value
-					if (oldest !== undefined) lane.analyzedSignatures.delete(oldest)
-				}
-				this.emit({
-					type: 'transcript_committed',
-					meetingId,
-					turn:
-						recordingNow && updated.refined
-							? { ...updated, calibrationStatus: 'calibrated' }
-							: updated,
-				})
-			}
-		} catch (err) {
-			const latencyMs = Math.round(performance.now() - t0)
-			if (ac.signal.aborted || lane.generation !== job.generation) {
-				this.emitTelemetry({
-					id: telemetryId,
-					kind: 'audio_jev',
-					status: 'ok',
-					label: 'Decision 2 已取消',
-					detail: job.speaker,
-					latencyMs,
-					model: defaultModel,
-					meetingId,
-				})
-				return
-			}
-			this.emitTelemetry({
-				id: telemetryId,
-				kind: 'audio_jev',
-				status: 'error',
-				label: 'Decision 2 分析失败',
-				detail: err instanceof Error ? err.message.slice(0, 120) : undefined,
-				latencyMs,
-				model: defaultModel,
-				meetingId,
-			})
-			this.recordUsage({
-				meetingId,
-				category: 'audio_jev',
-				operation: `analyze_${job.track}`,
-				provider: 'gemini',
-				model: defaultModel,
-				status: 'error',
-				requestCount: 1,
-				audioMs: clipMs,
-				inputBytes: clipBytes,
-				latencyMs,
-			})
-		} finally {
-			lane.activeControllers.delete(ac)
-		}
-	}
-
 	async pauseMeeting(meetingId: string): Promise<MeetingDetail> {
 		return this.runSerializedLifecycle(meetingId, () => this.pauseMeetingInner(meetingId))
 	}
@@ -6478,19 +5504,15 @@ export class MeetingOrchestrator {
 		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
 		const session = this.sessions.get(meetingId)
 		if (session && !session.paused) {
+			const sealingGen =
+				this.sessionLifecycle.getState(meetingId)?.captureGeneration ?? session.captureGeneration
+			this.sessionLifecycle.dispatch(meetingId, { type: 'cmd.begin_seal', target: 'paused' })
 			session.paused = true
 			const capture = this.activeCaptures.get(meetingId)
 			if (capture) capture.phase = 'paused'
 			session.accumulatedMs += Date.now() - session.startedAtMs
 			this.clearPeriodicTimer(session)
-			this.clearIdleTimer(session)
-			this.clearAutoEndState(session, true)
 			this.clearSttReconnectTimers(session)
-			this.teardownLiveTranslate(session, { nextPhase: 'paused' })
-			if (session.idleWarningEmitted) {
-				session.idleWarningEmitted = false
-				this.emit({ type: 'idle_cleared', meetingId })
-			}
 			if (session.mockPulseTimer) {
 				clearInterval(session.mockPulseTimer)
 				session.mockPulseTimer = null
@@ -6543,6 +5565,20 @@ export class MeetingOrchestrator {
 			}
 			session.captures.mic.setDiarizationEnabled(false)
 			session.captures.remote.setDiarizationEnabled(false)
+			this.sessionLifecycle.dispatch(meetingId, {
+				type: 'cmd.track_sealed',
+				track: 'mic',
+				captureGeneration: sealingGen,
+			})
+			this.sessionLifecycle.dispatch(meetingId, {
+				type: 'cmd.track_sealed',
+				track: 'remote',
+				captureGeneration: sealingGen,
+			})
+			this.sessionLifecycle.dispatch(meetingId, {
+				type: 'cmd.barrier_flushed',
+				captureGeneration: sealingGen,
+			})
 			this.vault.flushDerivedMeetingState(meetingId)
 			this.flushSttUsage(session)
 			this.flushDiarUsage(session)
@@ -6579,6 +5615,11 @@ export class MeetingOrchestrator {
 			session.mode = detail.mode
 			session.diarTrack = detail.mode === 'mic' ? 'mic' : 'remote'
 			session.startedAtMs = Date.now()
+			this.sessionLifecycle.dispatch(meetingId, {
+				type: 'cmd.resume_begin',
+				mode: detail.mode,
+				destinationPolicy: session.destinationPolicy,
+			})
 			if ((detail.mode === 'dual' || detail.mode === 'mic') && !session.micWriter) {
 				const micPath = this.vault.audioPath(detail.dirName, 'mic')
 				session.micWriter = new IncrementalWavWriter(micPath, 16000, 1, {
@@ -6598,23 +5639,12 @@ export class MeetingOrchestrator {
 				session.batchCoordinator?.buffers.remote.syncCursor(session.remoteWriter.samplesWritten)
 			}
 			const stt = this.getStt()
-			const nowResume = Date.now()
-			session.lastTranscriptActivityAtMs = nowResume
-			session.lastAudioActivityAtMs = nowResume
-			session.idleWarningEmitted = false
-			this.clearAutoEndState(session, false)
 			if (session.destinationPolicy === 'cloud_allowed') {
 				await this.attachSttStreams(session, stt, detail.mode, this.buildMeetingHotwords(detail))
-			} else {
-				session.liveTranslate.enabled = false
 			}
 			await this.attachDiarizerIfAvailable(session, detail.mode)
 			this.connectHelperOrMockPulse(session, stt, detail.mode)
-			if (session.liveTranslate.enabled && session.destinationPolicy === 'cloud_allowed') {
-				this.openLiveTranslateStream(session)
-			}
 			this.armPeriodicTimer(session, this.periodicIntervalMs)
-			this.armIdleTimer(session)
 		}
 		const summary = this.vault.updateMeetingStatus(
 			meetingId,
@@ -6627,10 +5657,7 @@ export class MeetingOrchestrator {
 		}
 		this.finalizeFailed.delete(meetingId)
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
-		if (session) {
-			this.emitLiveTranslateState(session)
-			this.sweepMissingTranslations(session)
-		}
+		this.sessionLifecycle.dispatch(meetingId, { type: 'cmd.recording_ready' })
 		return this.vault.getMeeting(meetingId) as MeetingDetail
 	}
 
@@ -6667,8 +5694,20 @@ export class MeetingOrchestrator {
 
 		if (session.paused) {
 			session.diarTrack = mode === 'mic' ? 'mic' : 'remote'
+			this.sessionLifecycle.dispatch(meetingId, {
+				type: 'cmd.set_mode_while_paused',
+				mode,
+			})
 			return this.vault.getMeeting(meetingId) as MeetingDetail
 		}
+
+		const sealingGen =
+			this.sessionLifecycle.getState(meetingId)?.captureGeneration ?? session.captureGeneration
+		this.sessionLifecycle.dispatch(meetingId, {
+			type: 'cmd.begin_seal',
+			target: 'mode_switch',
+			nextMode: mode,
+		})
 
 		const stt = this.getStt()
 		const hotwords = this.buildMeetingHotwords(detail)
@@ -6772,7 +5811,20 @@ export class MeetingOrchestrator {
 			await this.attachDiarizerIfAvailable(session, mode)
 		}
 
-		this.emitLiveTranslateState(session)
+		this.sessionLifecycle.dispatch(meetingId, {
+			type: 'cmd.track_sealed',
+			track: 'mic',
+			captureGeneration: sealingGen,
+		})
+		this.sessionLifecycle.dispatch(meetingId, {
+			type: 'cmd.track_sealed',
+			track: 'remote',
+			captureGeneration: sealingGen,
+		})
+		this.sessionLifecycle.dispatch(meetingId, {
+			type: 'cmd.barrier_flushed',
+			captureGeneration: sealingGen,
+		})
 
 		const modeLabel =
 			mode === 'dual' ? 'Mix · mic + speaker' : mode === 'mic' ? 'Mic · 麦克风' : 'Speaker · 扬声器'
@@ -6865,16 +5917,15 @@ export class MeetingOrchestrator {
 
 		try {
 			if (session) {
+				const sealingGen =
+					this.sessionLifecycle.getState(meetingId)?.captureGeneration ?? session.captureGeneration
+				this.sessionLifecycle.dispatch(meetingId, {
+					type: 'cmd.begin_seal',
+					target: 'draining',
+				})
 				this.sessions.delete(meetingId)
 				this.clearPeriodicTimer(session)
-				this.clearIdleTimer(session)
-				this.clearAutoEndState(session, true)
 				this.clearSttReconnectTimers(session)
-				this.teardownLiveTranslate(session, { nextPhase: 'off', disable: true })
-				if (session.idleWarningEmitted) {
-					session.idleWarningEmitted = false
-					this.emit({ type: 'idle_cleared', meetingId })
-				}
 				if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
 				this.clearHelperReconnectTimer(session)
 				const endingHelper = session.helperWs
@@ -6912,6 +5963,20 @@ export class MeetingOrchestrator {
 				}
 				session.captures.mic.setDiarizationEnabled(false)
 				session.captures.remote.setDiarizationEnabled(false)
+				this.sessionLifecycle.dispatch(meetingId, {
+					type: 'cmd.track_sealed',
+					track: 'mic',
+					captureGeneration: sealingGen,
+				})
+				this.sessionLifecycle.dispatch(meetingId, {
+					type: 'cmd.track_sealed',
+					track: 'remote',
+					captureGeneration: sealingGen,
+				})
+				this.sessionLifecycle.dispatch(meetingId, {
+					type: 'cmd.barrier_flushed',
+					captureGeneration: sealingGen,
+				})
 				this.vault.flushDerivedMeetingState(meetingId)
 				this.flushSttUsage(session)
 				this.flushDiarUsage(session)
@@ -7074,8 +6139,20 @@ export class MeetingOrchestrator {
 					status: 'completed',
 					durationSec,
 				})
-				// Sweep any tail turns settled during stop-time recovery
-				this.schedulePostMeetingParalinguistics(meetingId)
+				const endedEpoch =
+					session?.sessionEpoch ?? this.sessionLifecycle.getState(meetingId)?.sessionEpoch ?? 0
+				if (endedEpoch > 0) {
+					this.sessionLifecycle.dispatch(meetingId, {
+						type: 'cmd.enter_finalizing',
+						sessionEpoch: endedEpoch,
+					})
+					this.sessionLifecycle.dispatch(meetingId, {
+						type: 'cmd.complete',
+						sessionEpoch: endedEpoch,
+					})
+				} else {
+					this.paralinguisticsWorker.sweepPostMeeting(meetingId, 0)
+				}
 			} catch (err) {
 				this.finalizeFailed.add(meetingId)
 				rejectEnd(err)
@@ -7111,21 +6188,11 @@ export class MeetingOrchestrator {
 			queue.annotations.length = 0
 			queue.periodicScheduled = false
 		}
-		const lane = this.translationLanes.get(meetingId)
-		if (lane) {
-			lane.generation += 1
-			lane.pending.length = 0
-			this.clearTranslationRetryTimers(lane)
-		}
-		const pLane = this.paralinguisticLanes.get(meetingId)
-		if (pLane) {
-			pLane.generation += 1
-			pLane.pending.length = 0
-			for (const ac of pLane.activeControllers) ac.abort()
-			pLane.activeControllers.clear()
-			pLane.activeTurnIds.clear()
-			pLane.analyzedSignatures.clear()
-		}
+		this.sessionLifecycle.dispatch(meetingId, { type: 'cmd.discard' })
+		this.translationWorker.abortMeeting(meetingId)
+		this.paralinguisticsWorker.abortMeeting(meetingId)
+		this.autoEndGuard.clearMeeting(meetingId)
+		this.turnTracker.clearMeeting(meetingId)
 	}
 
 	async discardMeeting(meetingId: string): Promise<void> {
@@ -7147,10 +6214,7 @@ export class MeetingOrchestrator {
 			session.batchCoordinator?.dispose()
 			this.sessions.delete(meetingId)
 			this.clearPeriodicTimer(session)
-			this.clearIdleTimer(session)
-			this.clearAutoEndState(session, true)
 			this.clearSttReconnectTimers(session)
-			this.teardownLiveTranslate(session, { nextPhase: 'off', disable: true })
 			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
 			this.clearHelperReconnectTimer(session)
 			const closingHelper = session.helperWs
@@ -7921,46 +6985,19 @@ export class MeetingOrchestrator {
 	setTranslation(meetingId: string, patch: Partial<TranslationSettings>): MeetingDetail {
 		const detail = this.vault.getMeeting(meetingId)
 		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
+		const prevSettings = detail.translation
 		const next: TranslationSettings = {
-			...detail.translation,
+			...prevSettings,
 			...patch,
 		}
 		const summary = this.vault.updateMeetingStatus(meetingId, { translation: next })
 		if (summary) this.emit({ type: 'meeting_status', meeting: summary })
 
-		const lane = this.getOrCreateTranslationLane(meetingId)
-		const langChanged = next.targetLang !== detail.translation.targetLang
-		const scopeChanged = next.scope !== detail.translation.scope
-		if (!next.enabled || langChanged || scopeChanged) {
-			lane.generation += 1
-			lane.pending.length = 0
-			this.clearTranslationRetryTimers(lane)
-		}
-
-		if (next.enabled) {
-			const activeSession = this.sessions.get(meetingId)
-			const coordinator = activeSession?.batchCoordinator
-			const translatingIds: string[] = []
-			for (const turn of detail.turns) {
-				// Respect turn state machine: wait for B1 calibration + Decision 2 merge before translating pending drafts
-				if (coordinator?.hasPendingCalibrationTurn(turn.id)) continue
-				if (
-					(langChanged || !turn.translation) &&
-					shouldTranslateText(turn.text, turn.track, next)
-				) {
-					translatingIds.push(turn.id)
-					this.enqueueTranslation(meetingId, turn, next)
-				}
-			}
-			if (translatingIds.length > 0 && activeSession) {
-				this.emit({
-					type: 'transcript_calibration_state',
-					meetingId,
-					turnIds: translatingIds,
-					status: 'translating',
-				})
-			}
-		}
+		this.sessionLifecycle.dispatch(meetingId, {
+			type: 'cmd.toggle_translation',
+			settings: next,
+			prevSettings,
+		})
 		return this.vault.getMeeting(meetingId) ?? detail
 	}
 
@@ -8268,10 +7305,12 @@ export class MeetingOrchestrator {
 						`AUDIO_SILENCE_SEC: ${Math.max(
 							0,
 							Math.floor(
-								(Date.now() -
+								(this.clock.now() -
 									Math.max(
-										this.sessions.get(meetingId)?.lastAudioActivityAtMs ?? Date.now(),
-										this.sessions.get(meetingId)?.lastTranscriptActivityAtMs ?? Date.now(),
+										this.autoEndGuard.getState(meetingId)?.lastAudioActivityAtMs ??
+											this.clock.now(),
+										this.autoEndGuard.getState(meetingId)?.lastTranscriptActivityAtMs ??
+											this.clock.now(),
 									)) /
 									1000,
 							),
@@ -8596,21 +7635,24 @@ export class MeetingOrchestrator {
 				if (confidence < 0.7) {
 					return { ok: false, skipped: 'low_confidence' }
 				}
-				const now = Date.now()
+				const now = this.clock.now()
+				const guardState = this.autoEndGuard.getState(meetingId)
+				const effectiveSeq = Math.max(activeSession.turnSeq, guardState?.turnSeq ?? 0)
 				if (
-					now < activeSession.aiAutoEndCooldownUntilMs ||
-					activeSession.turnSeq <= activeSession.aiAutoEndDismissedTurnSeq ||
-					activeSession.turnSeq === 0
+					(guardState && now < guardState.cooldownUntilMs) ||
+					(guardState && effectiveSeq <= guardState.dismissedTurnSeq) ||
+					effectiveSeq === 0
 				) {
 					return { ok: false, skipped: 'cooldown_or_empty' }
 				}
-				if (activeSession.autoEndPrompt || stagedAutoEndSuggestion) {
+				if (guardState?.prompt || stagedAutoEndSuggestion) {
 					return { ok: true, status: 'prompt_already_open' }
 				}
 				stagedAutoEndSuggestion = { reason, confidence }
-				const silentMs =
-					now -
-					Math.max(activeSession.lastAudioActivityAtMs, activeSession.lastTranscriptActivityAtMs)
+				const lastActivity = guardState
+					? Math.max(guardState.lastAudioActivityAtMs, guardState.lastTranscriptActivityAtMs)
+					: now
+				const silentMs = now - lastActivity
 				if (silentMs >= this.aiEndSilenceMs) {
 					return {
 						ok: true,
@@ -8918,33 +7960,20 @@ export class MeetingOrchestrator {
 					this.refreshSessionHotwords(meetingId)
 				}
 
+				if (!activeAnnotation) {
+					this.autoEndGuard.notifyWorkspaceTickCompleted(meetingId)
+				}
 				if (
 					stagedAutoEndSuggestion &&
 					activeSess &&
 					!activeSess.paused &&
 					this.aiEndSilenceMs > 0
 				) {
-					const now = Date.now()
-					if (
-						now >= activeSess.aiAutoEndCooldownUntilMs &&
-						activeSess.turnSeq > activeSess.aiAutoEndDismissedTurnSeq &&
-						activeSess.turnSeq > 0 &&
-						!activeSess.autoEndPrompt
-					) {
-						const silentMs =
-							now -
-							Math.max(activeSess.lastAudioActivityAtMs, activeSess.lastTranscriptActivityAtMs)
-						if (silentMs >= this.aiEndSilenceMs) {
-							this.openAutoEndPrompt(activeSess, stagedAutoEndSuggestion.reason)
-						} else {
-							activeSess.pendingAiEnd = {
-								reason: stagedAutoEndSuggestion.reason,
-								detectedAtMs: now,
-								turnSeq: activeSess.turnSeq,
-							}
-							this.armFarewellCheckTimer(activeSess)
-						}
-					}
+					this.autoEndGuard.notifyWorkspaceFarewellSuggestion(
+						meetingId,
+						stagedAutoEndSuggestion.reason,
+						activeSess.turnSeq,
+					)
 				}
 
 				if (activeAnnotation) {
@@ -10469,476 +9498,23 @@ export class MeetingOrchestrator {
 		}
 	}
 
-	private resolveEffectiveSourceTrack(session: ActiveSession): LiveTranslateSourceTrack {
-		const desired = session.liveTranslate.sourceTrack
-		if (session.mode === 'mic') return 'mic'
-		if (session.mode === 'remote') return 'remote'
-		return desired
-	}
-
-	private resolveActiveOutputRoute(session: ActiveSession): 'helper' | 'browser' {
-		const route = session.liveTranslate.outputRoute
-		if (route === 'browser') return 'browser'
-		const helperReady =
-			session.helperWs !== null &&
-			session.helperWs.readyState === WebSocket.OPEN &&
-			session.helperPlaybackSupported
-		if (route === 'helper') {
-			return helperReady ? 'helper' : 'browser'
-		}
-		return helperReady && session.mode !== 'mic' ? 'helper' : 'browser'
-	}
-
-	private buildLiveTranslateSnapshot(session: ActiveSession): MeetingLiveTranslateState {
-		const lt = session.liveTranslate
-		return {
-			meetingId: session.meetingId,
-			enabled: lt.enabled,
-			phase: lt.phase,
-			profile: lt.profile,
-			voiceName: lt.voiceName,
-			targetLanguage: lt.targetLanguage,
-			sourceTrack: lt.sourceTrack,
-			effectiveSourceTrack: this.resolveEffectiveSourceTrack(session),
-			outputRoute: lt.outputRoute,
-			activeOutputRoute: this.resolveActiveOutputRoute(session),
-			volume: lt.volume,
-			muted: lt.muted,
-			latencyMs: lt.latencyMs,
-			speaking: lt.speaking,
-			level: lt.level,
-			sourceText: lt.sourceText,
-			translatedText: lt.translatedText,
-			translatedAudioSec: Math.round(lt.translatedAudioSec * 10) / 10,
-			...(lt.error ? { error: lt.error } : {}),
-		}
-	}
-
-	private emitLiveTranslateState(session: ActiveSession): void {
-		this.emit({
-			type: 'live_translate_status',
-			meetingId: session.meetingId,
-			state: this.buildLiveTranslateSnapshot(session),
-		})
-	}
-
-	private syncHelperPlaybackVolume(session: ActiveSession): void {
-		if (
-			!session.helperWs ||
-			session.helperWs.readyState !== WebSocket.OPEN ||
-			!session.helperPlaybackSupported
-		) {
-			return
-		}
-		const effectiveVol = session.liveTranslate.muted ? 0 : session.liveTranslate.volume
-		session.helperWs.send(encodeHelperPlaybackVolume(effectiveVol))
-	}
-
-	private flushLiveTranslateOutputs(session: ActiveSession): void {
-		if (
-			session.helperWs &&
-			session.helperWs.readyState === WebSocket.OPEN &&
-			session.helperPlaybackSupported
-		) {
-			session.helperWs.send(encodeHelperPlaybackFlush())
-		}
-		this.emit({ type: 'live_translate_flush', meetingId: session.meetingId })
-	}
-
-	private teardownLiveTranslate(
-		session: ActiveSession,
-		options?: { nextPhase?: LiveTranslatePhase; disable?: boolean; clearText?: boolean },
-	): void {
-		const lt = session.liveTranslate
-		if (lt.reconnectTimer) {
-			clearTimeout(lt.reconnectTimer)
-			lt.reconnectTimer = null
-		}
-		if (lt.speakDecayTimer) {
-			clearTimeout(lt.speakDecayTimer)
-			lt.speakDecayTimer = null
-		}
-		lt.bothMicPending.length = 0
-		lt.bothRemotePending.length = 0
-		const prevStream = lt.stream
-		lt.stream = null
-		prevStream?.close()
-		this.flushLiveTranslateUsage(session)
-		this.flushLiveTranslateOutputs(session)
-		if (options?.disable) {
-			lt.enabled = false
-		}
-		lt.speaking = false
-		lt.level = 0
-		lt.firstStreamSentAtMs = 0
-		if (options?.clearText !== false) {
-			lt.sourceText = ''
-			lt.translatedText = ''
-		}
-		lt.phase = options?.nextPhase ?? (lt.enabled ? 'paused' : 'off')
-		this.emitLiveTranslateState(session)
-	}
-
-	private openLiveTranslateStream(session: ActiveSession): void {
-		const lt = session.liveTranslate
-		if (session.paused || !lt.enabled || this.discarded.has(session.meetingId)) return
-		if (
-			session.destinationPolicy === 'local_only' ||
-			!this.vault.isCloudAudioAllowedForMeeting(session.meetingId)
-		) {
-			lt.enabled = false
-			lt.phase = 'off'
-			lt.error = '当前会议为仅本地隐私模式，已禁止云端音频外发'
-			this.emitLiveTranslateState(session)
-			return
-		}
-
-		if (lt.reconnectTimer) {
-			clearTimeout(lt.reconnectTimer)
-			lt.reconnectTimer = null
-		}
-		const prev = lt.stream
-		lt.stream = null
-		prev?.close()
-		lt.bothMicPending.length = 0
-		lt.bothRemotePending.length = 0
-		lt.firstStreamSentAtMs = 0
-		lt.latencyMs = null
-		lt.speaking = false
-		lt.level = 0
-		lt.sourceText = ''
-		lt.translatedText = ''
-		lt.error = undefined
-		lt.phase = 'connecting'
-		this.emitLiveTranslateState(session)
-
-		if (!this.createLiveTranslateSession) {
-			lt.phase = 'error'
-			lt.error = 'Live Translate 未配置'
-			this.emitLiveTranslateState(session)
-			return
-		}
-
-		const glossary = lt.useGlossary
-			? this.buildMeetingHotwords(this.vault.getMeetingSummary(session.meetingId))
-			: []
-		const lang = getLiveTranslateLanguage(lt.targetLanguage)
-		const telemetryId = this.emitTelemetry({
-			kind: 'live_translate',
-			status: 'running',
-			label: `连接语音同传 → ${lang.label}`,
-			detail: lt.profile,
-			model: lt.profile,
-			meetingId: session.meetingId,
-		})
-		const t0 = performance.now()
-
-		try {
-			session.liveTranslateUsage.model = lt.profile
-			session.liveTranslateUsage.sessionsOpened += 1
-			const stream = this.createLiveTranslateSession({
-				meetingId: session.meetingId,
-				profile: lt.profile,
-				targetLanguage: lt.targetLanguage,
-				voiceName: lt.voiceName,
-				glossary,
-				callbacks: {
-					onReady: () => {
-						if (lt.stream !== stream || session.paused || !lt.enabled) return
-						lt.reconnectAttempts = 0
-						lt.phase = 'ready'
-						lt.error = undefined
-						if (this.resolveActiveOutputRoute(session) === 'helper') {
-							this.syncHelperPlaybackVolume(session)
-						}
-						this.emitTelemetry({
-							id: telemetryId,
-							kind: 'live_translate',
-							status: 'ok',
-							label: `语音同传就绪 → ${lang.label}`,
-							detail: `${lt.profile} · ${this.resolveActiveOutputRoute(session)}`,
-							model: lt.profile,
-							latencyMs: Math.round(performance.now() - t0),
-							meetingId: session.meetingId,
-						})
-						this.emitLiveTranslateState(session)
-					},
-					onInputTranscript: (text) => {
-						if (lt.stream !== stream || session.paused || !lt.enabled) return
-						session.liveTranslateUsage.inputChars += text.length
-						lt.sourceText = appendLiveTranslateTranscript(lt.sourceText, text).slice(-260)
-						this.emitLiveTranslateState(session)
-					},
-					onOutputTranscript: (text) => {
-						if (lt.stream !== stream || session.paused || !lt.enabled) return
-						session.liveTranslateUsage.outputChars += text.length
-						lt.translatedText = appendLiveTranslateTranscript(lt.translatedText, text).slice(-320)
-						this.emitLiveTranslateState(session)
-					},
-					onAudio: (pcm16, sampleRate) => {
-						if (lt.stream !== stream || session.paused || !lt.enabled) return
-						const info = analyzePcm16(pcm16)
-						if (info.isIdlePadding) return
-
-						const now = Date.now()
-						const chunkOutMs = Math.round((pcm16.length / Math.max(1, sampleRate)) * 1000)
-						session.liveTranslateUsage.outputAudioMs += chunkOutMs
-						session.liveTranslateUsage.outputBytes += pcm16.byteLength
-						if (info.isSpeech) {
-							lt.lastSpeechAtMs = now
-							lt.speaking = true
-							lt.phase = 'speaking'
-							lt.translatedAudioSec += pcm16.length / sampleRate
-							if (lt.latencyMs === null && lt.firstStreamSentAtMs > 0) {
-								lt.latencyMs = Math.max(1, now - lt.firstStreamSentAtMs)
-								session.liveTranslateUsage.latencyMsSum += lt.latencyMs
-								session.liveTranslateUsage.latencyCount += 1
-							}
-							if (lt.speakDecayTimer) clearTimeout(lt.speakDecayTimer)
-							lt.speakDecayTimer = setTimeout(() => {
-								if (lt.stream !== stream) return
-								lt.speaking = false
-								lt.level = 0
-								if (lt.phase === 'speaking') lt.phase = 'ready'
-								this.emitLiveTranslateState(session)
-							}, 900)
-							lt.speakDecayTimer.unref?.()
-						}
-						lt.level = Math.min(1, Math.round(info.peak * 3.5 * 100) / 100)
-
-						if (!lt.muted) {
-							const activeRoute = this.resolveActiveOutputRoute(session)
-							if (
-								activeRoute === 'helper' &&
-								session.helperWs &&
-								session.helperWs.readyState === WebSocket.OPEN &&
-								session.helperPlaybackSupported
-							) {
-								session.helperWs.send(encodeHelperPlaybackPcm(pcm16, sampleRate))
-							} else {
-								this.onLiveTranslateAudio?.(session.meetingId, pcm16, sampleRate)
-							}
-						}
-
-						if (now - lt.lastAudioEmitMs >= 120) {
-							lt.lastAudioEmitMs = now
-							this.emitLiveTranslateState(session)
-						}
-					},
-					onTurnComplete: () => {
-						if (lt.stream !== stream || session.paused || !lt.enabled) return
-						lt.sourceText = ''
-						lt.translatedText = ''
-						this.emitLiveTranslateState(session)
-					},
-					onError: (err) => {
-						if (lt.stream !== stream) return
-						session.liveTranslateUsage.errors += 1
-						lt.error = err.message
-						lt.phase = 'error'
-						this.emitTelemetry({
-							id: telemetryId,
-							kind: 'live_translate',
-							status: 'error',
-							label: '语音同传异常',
-							detail: err.message,
-							model: lt.profile,
-							meetingId: session.meetingId,
-						})
-						this.emitLiveTranslateState(session)
-					},
-					onClose: (info) => {
-						if (lt.stream !== stream) return
-						lt.stream = null
-						lt.speaking = false
-						lt.level = 0
-						if (
-							info.intentional ||
-							session.paused ||
-							!lt.enabled ||
-							this.discarded.has(session.meetingId)
-						) {
-							return
-						}
-						if (lt.reconnectAttempts >= 4) {
-							lt.phase = 'error'
-							lt.error = info.reason || `同传连接断开 (${info.code})`
-							this.emitLiveTranslateState(session)
-							return
-						}
-						lt.reconnectAttempts += 1
-						const delayMs = Math.min(
-							5000,
-							this.sttReconnectBaseMs * 2 ** (lt.reconnectAttempts - 1),
-						)
-						lt.phase = 'connecting'
-						lt.error = undefined
-						this.emitLiveTranslateState(session)
-						lt.reconnectTimer = setTimeout(() => {
-							lt.reconnectTimer = null
-							if (
-								this.sessions.get(session.meetingId) === session &&
-								!session.paused &&
-								lt.enabled
-							) {
-								this.openLiveTranslateStream(session)
-							}
-						}, delayMs)
-						lt.reconnectTimer.unref?.()
-					},
-				},
-			})
-			lt.stream = stream
-		} catch (err) {
-			session.liveTranslateUsage.errors += 1
-			lt.phase = 'error'
-			lt.error = err instanceof Error ? err.message : '启动语音同传失败'
-			this.emitTelemetry({
-				id: telemetryId,
-				kind: 'live_translate',
-				status: 'error',
-				label: '语音同传启动失败',
-				detail: lt.error,
-				model: lt.profile,
-				meetingId: session.meetingId,
-			})
-			this.emitLiveTranslateState(session)
-		}
-	}
-
-	private feedLiveTranslatePcm(session: ActiveSession, track: AudioTrack, pcm16: Int16Array): void {
-		const lt = session.liveTranslate
-		if (!lt.enabled || !lt.stream || session.paused) return
-		const effective = this.resolveEffectiveSourceTrack(session)
-		if (effective === 'mic' && track !== 'mic') return
-		if (effective === 'remote' && track !== 'remote') return
-
-		if (effective === 'both') {
-			if (track === 'mic') {
-				lt.bothMicPending.push(pcm16)
-				if (lt.bothMicPending.length > 8) lt.bothMicPending.shift()
-			} else {
-				lt.bothRemotePending.push(pcm16)
-				if (lt.bothRemotePending.length > 8) lt.bothRemotePending.shift()
-			}
-			if (lt.bothMicPending.length > 0 && lt.bothRemotePending.length > 0) {
-				const a = lt.bothMicPending.shift() as Int16Array
-				const b = lt.bothRemotePending.shift() as Int16Array
-				if (!lt.firstStreamSentAtMs) lt.firstStreamSentAtMs = Date.now()
-				const mixed = mixPcm16Frames(a, b)
-				lt.stream.sendPcm16(mixed)
-				session.liveTranslateUsage.audioMs += Math.round((mixed.length / 16000) * 1000)
-				session.liveTranslateUsage.inputBytes += mixed.byteLength
-			} else if (lt.bothMicPending.length >= 4) {
-				const a = lt.bothMicPending.shift() as Int16Array
-				if (!lt.firstStreamSentAtMs) lt.firstStreamSentAtMs = Date.now()
-				lt.stream.sendPcm16(a)
-				session.liveTranslateUsage.audioMs += Math.round((a.length / 16000) * 1000)
-				session.liveTranslateUsage.inputBytes += a.byteLength
-			} else if (lt.bothRemotePending.length >= 4) {
-				const b = lt.bothRemotePending.shift() as Int16Array
-				if (!lt.firstStreamSentAtMs) lt.firstStreamSentAtMs = Date.now()
-				lt.stream.sendPcm16(b)
-				session.liveTranslateUsage.audioMs += Math.round((b.length / 16000) * 1000)
-				session.liveTranslateUsage.inputBytes += b.byteLength
-			}
-			return
-		}
-
-		if (!lt.firstStreamSentAtMs) lt.firstStreamSentAtMs = Date.now()
-		lt.stream.sendPcm16(pcm16)
-		session.liveTranslateUsage.audioMs += Math.round((pcm16.length / 16000) * 1000)
-		session.liveTranslateUsage.inputBytes += pcm16.byteLength
-	}
-
 	getLiveTranslateState(meetingId: string): MeetingLiveTranslateState | null {
-		const session = this.sessions.get(meetingId)
-		return session ? this.buildLiveTranslateSnapshot(session) : null
+		return this.liveTranslate.getState(meetingId)
 	}
 
 	listLiveTranslateStates(): MeetingLiveTranslateState[] {
-		return [...this.sessions.values()].map((s) => this.buildLiveTranslateSnapshot(s))
+		return this.liveTranslate.listStates()
 	}
 
 	flushLiveTranslate(meetingId: string): MeetingLiveTranslateState {
-		const session = this.sessions.get(meetingId)
-		if (!session) throw new Error(`Active meeting session not found: ${meetingId}`)
-		this.flushLiveTranslateOutputs(session)
-		return this.buildLiveTranslateSnapshot(session)
+		return this.liveTranslate.flush(meetingId)
 	}
 
 	updateMeetingLiveTranslate(
 		meetingId: string,
 		patch: UpdateMeetingLiveTranslateInput,
 	): MeetingLiveTranslateState {
-		const session = this.sessions.get(meetingId)
-		if (!session) throw new Error(`Active meeting session not found: ${meetingId}`)
-		const lt = session.liveTranslate
-
-		const prevEnabled = lt.enabled
-		const prevProfile = lt.profile
-		const prevVoice = lt.voiceName
-		const prevLang = lt.targetLanguage
-		const prevTrack = lt.sourceTrack
-		const prevRoute = lt.outputRoute
-
-		if (typeof patch.enabled === 'boolean') lt.enabled = patch.enabled
-		if (patch.profile !== undefined) {
-			lt.profile = normalizeLiveTranslateProfile(patch.profile, lt.profile)
-		}
-		if (patch.voiceName !== undefined) {
-			lt.voiceName = normalizeLiveTranslateVoice(patch.voiceName, lt.voiceName)
-		}
-		if (patch.targetLanguage !== undefined) {
-			lt.targetLanguage = normalizeLiveTranslateLanguage(patch.targetLanguage, lt.targetLanguage)
-		}
-		if (patch.sourceTrack !== undefined) {
-			lt.sourceTrack = normalizeLiveTranslateSourceTrack(patch.sourceTrack, lt.sourceTrack)
-		}
-		if (patch.outputRoute !== undefined) {
-			lt.outputRoute = normalizeLiveTranslateOutputRoute(patch.outputRoute, lt.outputRoute)
-		}
-		if (patch.volume !== undefined) {
-			lt.volume = clampLiveTranslateVolume(patch.volume, lt.volume)
-		}
-		if (typeof patch.muted === 'boolean') {
-			lt.muted = patch.muted
-		}
-
-		const routeChanged = lt.outputRoute !== prevRoute
-		const needsReconnect =
-			lt.enabled &&
-			(!prevEnabled ||
-				lt.profile !== prevProfile ||
-				lt.voiceName !== prevVoice ||
-				lt.targetLanguage !== prevLang ||
-				lt.sourceTrack !== prevTrack)
-
-		if (!lt.enabled) {
-			this.teardownLiveTranslate(session, { nextPhase: 'off', disable: true })
-			return this.buildLiveTranslateSnapshot(session)
-		}
-
-		if (session.paused) {
-			lt.phase = 'paused'
-			this.emitLiveTranslateState(session)
-			return this.buildLiveTranslateSnapshot(session)
-		}
-
-		if (needsReconnect) {
-			this.flushLiveTranslateOutputs(session)
-			this.openLiveTranslateStream(session)
-			return this.buildLiveTranslateSnapshot(session)
-		}
-
-		if (routeChanged) {
-			this.flushLiveTranslateOutputs(session)
-		}
-		if (this.resolveActiveOutputRoute(session) === 'helper') {
-			this.syncHelperPlaybackVolume(session)
-		}
-		this.emitLiveTranslateState(session)
-		return this.buildLiveTranslateSnapshot(session)
+		return this.liveTranslate.updateSettings(meetingId, patch)
 	}
 
 	async closeAll(): Promise<void> {
@@ -10955,12 +9531,6 @@ export class MeetingOrchestrator {
 		if (pendingHotwords.length > 0) {
 			await Promise.allSettled(pendingHotwords)
 		}
-		for (const lane of this.translationLanes.values()) {
-			lane.generation += 1
-			lane.pending.length = 0
-			this.clearTranslationRetryTimers(lane)
-		}
-		this.translationLanes.clear()
 		for (const meetingId of this.finalizing.keys()) {
 			this.discarded.add(meetingId)
 		}
@@ -10971,10 +9541,7 @@ export class MeetingOrchestrator {
 		this.regenerating.clear()
 		for (const [, session] of this.sessions) {
 			this.clearPeriodicTimer(session)
-			this.clearIdleTimer(session)
-			this.clearAutoEndState(session, false)
 			this.clearSttReconnectTimers(session)
-			this.teardownLiveTranslate(session, { nextPhase: 'off', disable: true })
 			if (session.mockPulseTimer) clearInterval(session.mockPulseTimer)
 			this.clearHelperReconnectTimer(session)
 			const closingHelper = session.helperWs
@@ -10990,5 +9557,11 @@ export class MeetingOrchestrator {
 		}
 		this.sessions.clear()
 		this.activeCaptures.clear()
+		this.liveTranslate.dispose()
+		this.translationWorker.dispose()
+		this.paralinguisticsWorker.dispose()
+		this.autoEndGuard.dispose()
+		this.turnTracker.dispose()
+		this.sessionLifecycle.dispose()
 	}
 }
