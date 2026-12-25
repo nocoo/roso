@@ -1611,6 +1611,78 @@ describe('WorkspaceVault (roso.sqlite + Markdown files)', () => {
 			assert.equal(actNoop.changed, false)
 			assert.equal(actNoop.meeting.workspace.revision, revAfterChange)
 
+			// Dismiss single action + batch complete / dismiss / restore per meeting
+			const batchMtg = vault.createMeeting({ title: 'Batch Actions Meeting' })
+			vault.updateMeetingStatus(batchMtg.id, { status: 'completed' })
+			vault.saveNotes(batchMtg.id, {
+				overview: 'Batch test',
+				decisions: [],
+				actions: [
+					{ id: 'b-1', text: 'Already done task', owner: 'Alice', done: true },
+					{ id: 'b-2', text: 'Open task one', owner: 'Bob', done: false },
+					{ id: 'b-3', text: 'Open task two', owner: 'Cara', done: false },
+				],
+				risks: [],
+				chapters: [],
+			})
+			vault.saveWorkspace(batchMtg.id, {
+				meetingId: batchMtg.id,
+				revision: 2,
+				executiveSummary: {
+					overview: 'Batch test',
+					decisions: [],
+					actions: [
+						{ id: 'b-1', text: 'Already done task', owner: 'Alice', done: true },
+						{ id: 'b-2', text: 'Open task one', owner: 'Bob', done: false },
+						{ id: 'b-3', text: 'Open task two', owner: 'Cara', done: false },
+					],
+				},
+				entities: [],
+				timelineNodes: [],
+			})
+
+			// Batch dismiss defaults to open items only -> preserves b-1 done=true
+			const batchDismiss = vault.batchSetActionItemsStatus(batchMtg.id, { dismissed: true })
+			assert.equal(batchDismiss.changed, true)
+			assert.equal(batchDismiss.updatedCount, 2)
+			assert.equal(batchDismiss.meeting.notes.actions[0]?.done, true)
+			assert.equal(batchDismiss.meeting.notes.actions[0]?.dismissed, undefined)
+			assert.equal(batchDismiss.meeting.notes.actions[1]?.dismissed, true)
+			assert.equal(batchDismiss.meeting.notes.actions[1]?.done, false)
+			assert.equal(batchDismiss.meeting.notes.actions[2]?.dismissed, true)
+			const dismissedOnly = vault.listAggregatedActions({ status: 'dismissed' })
+			assert.deepEqual(
+				dismissedOnly.filter((x) => x.meetingId === batchMtg.id).map((x) => x.action.id),
+				['b-2', 'b-3'],
+			)
+			assert.equal(
+				vault.listAggregatedActions({ status: 'open' }).filter((x) => x.meetingId === batchMtg.id)
+					.length,
+				0,
+			)
+
+			// Batch restore returns dismissed items to open, then batch complete marks them done
+			const batchRestore = vault.batchSetActionItemsStatus(batchMtg.id, {
+				dismissed: false,
+				done: false,
+			})
+			assert.equal(batchRestore.changed, true)
+			assert.equal(batchRestore.updatedCount, 2)
+			const batchComplete = vault.batchSetActionItemsStatus(batchMtg.id, {
+				done: true,
+				actionIds: ['b-2', 'b-3'],
+			})
+			assert.equal(batchComplete.changed, true)
+			assert.equal(batchComplete.updatedCount, 2)
+			assert.equal(
+				vault.listAggregatedActions({ status: 'done' }).filter((x) => x.meetingId === batchMtg.id)
+					.length,
+				3,
+			)
+			const batchNoop = vault.batchSetActionItemsStatus(batchMtg.id, { done: true })
+			assert.equal(batchNoop.changed, false)
+			assert.equal(batchNoop.updatedCount, 0)
+
 			// Rewritten notes text sharing the same sequential action ID updates only the authoritative store
 			const rewrittenMtg = vault.createMeeting({ title: 'Rewritten Notes Action' })
 			vault.updateMeetingStatus(rewrittenMtg.id, { status: 'completed' })

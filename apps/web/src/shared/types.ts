@@ -204,11 +204,24 @@ export interface TranscriptTurn {
 	paralinguistics?: TurnParalinguistics
 }
 
+export type ActionStatusFilter = 'open' | 'done' | 'dismissed' | 'all'
+
+export interface ActionStatusPatch {
+	done?: boolean
+	dismissed?: boolean
+}
+
+export interface BatchActionStatusPatch extends ActionStatusPatch {
+	actionIds?: string[]
+	onlyOpen?: boolean
+}
+
 export interface ActionItem {
 	id: string
 	text: string
 	owner?: string
 	done: boolean
+	dismissed?: boolean
 }
 
 export type WorkspaceBlock =

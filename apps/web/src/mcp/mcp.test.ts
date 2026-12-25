@@ -116,6 +116,7 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 			true,
 		)
 		assert.equal(isAllowedMcpPath('GET', '/api/meetings/mtg-1/markdown/context.md'), true)
+		assert.equal(isAllowedMcpPath('PATCH', '/api/meetings/mtg-1/actions'), true)
 		assert.equal(isAllowedMcpPath('PATCH', '/api/meetings/mtg-1/actions/act-1'), true)
 		assert.equal(isAllowedMcpPath('GET', '/api/actions'), true)
 		assert.equal(isAllowedMcpPath('GET', '/api/search?q=hi'), true)
@@ -157,7 +158,7 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		await assert.rejects(() => client.request('GET', '/api/glossary'), /redirect/i)
 	})
 
-	it('auto-mounts /mcp on Daemon and serves all 34 tools and 7 resources via Streamable HTTP', async () => {
+	it('auto-mounts /mcp on Daemon and serves all 35 tools and 7 resources via Streamable HTTP', async () => {
 		const workspaceDir = mkdtempSync(join(tmpdir(), 'roso-mcp-e2e-'))
 		const kiwyComputeStub: ComputeBatchSttProvider = {
 			id: 'kiwy-mcp-test',
@@ -461,7 +462,7 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 		const byId = new Map(responses.map((r) => [r.id, r]))
 
 		assert.equal((byId.get(3)?.result as { tools: unknown[] })?.tools.length, MCP_TOOLS.length)
-		assert.equal(MCP_TOOLS.length, 34)
+		assert.equal(MCP_TOOLS.length, 35)
 		assert.equal((byId.get(4)?.result as { resources: unknown[] })?.resources.length, 2)
 		assert.equal(
 			(byId.get(5)?.result as { resourceTemplates: unknown[] })?.resourceTemplates.length,
@@ -537,6 +538,35 @@ describe('Roso Daemon-Embedded Streamable HTTP MCP', () => {
 				?.text ?? '{}',
 		) as { changed: boolean }
 		assert.equal(setActJson.changed, true)
+
+		const batchDismissResp = await rpc({
+			jsonrpc: '2.0',
+			id: 311,
+			method: 'tools/call',
+			params: {
+				name: 'batch_set_actions_status',
+				arguments: { meetingId, dismissed: true, actionIds: ['act-mcp-1'] },
+			},
+		})
+		const batchDismissJson = JSON.parse(
+			(batchDismissResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as { changed: boolean; updatedCount: number }
+		assert.equal(batchDismissJson.changed, true)
+		assert.equal(batchDismissJson.updatedCount, 1)
+
+		const listDismissedResp = await rpc({
+			jsonrpc: '2.0',
+			id: 312,
+			method: 'tools/call',
+			params: { name: 'list_actions', arguments: { status: 'dismissed' } },
+		})
+		const listedDismissed = JSON.parse(
+			(listDismissedResp.json?.result as { content?: Array<{ text: string }> } | undefined)
+				?.content?.[0]?.text ?? '{}',
+		) as { actions: Array<{ action: { id: string; dismissed?: boolean } }> }
+		assert.equal(listedDismissed.actions[0]?.action.id, 'act-mcp-1')
+		assert.equal(listedDismissed.actions[0]?.action.dismissed, true)
 
 		// list_upcoming_meetings defaults to schedule order (soonest first, unscheduled last)
 		daemon.vault.upsertMeetingByExternalKey({

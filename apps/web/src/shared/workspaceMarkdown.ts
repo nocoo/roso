@@ -149,7 +149,11 @@ export function serializeWorkspaceToMarkdown(doc: WorkspaceDocument): string {
 	} else {
 		for (const item of doc.executiveSummary.actions) {
 			const owner = item.owner ? ` (@${item.owner})` : ''
-			lines.push(`- [${item.done ? 'x' : ' '}] ${item.text}${owner}`)
+			if (item.dismissed) {
+				lines.push(`- [-] ~~${item.text}~~${owner}`)
+			} else {
+				lines.push(`- [${item.done ? 'x' : ' '}] ${item.text}${owner}`)
+			}
 		}
 	}
 
@@ -245,7 +249,11 @@ export function serializeNotesToMarkdown(title: string, notes: PostMeetingNotes)
 	} else {
 		for (const item of notes.actions) {
 			const owner = item.owner ? ` (@${item.owner})` : ''
-			lines.push(`- [${item.done ? 'x' : ' '}] ${item.text}${owner}`)
+			if (item.dismissed) {
+				lines.push(`- [-] ~~${item.text}~~${owner}`)
+			} else {
+				lines.push(`- [${item.done ? 'x' : ' '}] ${item.text}${owner}`)
+			}
 		}
 	}
 	if (notes.risks.length > 0) {

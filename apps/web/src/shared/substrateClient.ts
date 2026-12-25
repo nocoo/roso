@@ -1,6 +1,9 @@
 import { SubstrateHttpError } from './substrateContract.ts'
 import type {
+	ActionStatusFilter,
+	ActionStatusPatch,
 	AudioTrack,
+	BatchActionStatusPatch,
 	ComputeTranscribeEngine,
 	ComputeTranscribeResult,
 	MeetingAudioInfo,
@@ -354,7 +357,7 @@ export class SubstrateClient {
 	}
 
 	listActions(options?: {
-		status?: 'open' | 'done' | 'all'
+		status?: ActionStatusFilter
 		owner?: string
 		seriesId?: string
 		updatedSince?: string
@@ -373,18 +376,32 @@ export class SubstrateClient {
 	setActionStatus(
 		meetingId: string,
 		actionId: string,
-		done: boolean,
+		input: boolean | ActionStatusPatch,
 	): Promise<{
 		changed: boolean
 		workspaceUpdated: boolean
 		notesUpdated: boolean
 		meeting: MeetingDetail
 	}> {
+		const body = typeof input === 'boolean' ? { done: input } : input
 		return this.request(
 			'PATCH',
 			`/api/meetings/${encodeURIComponent(meetingId)}/actions/${encodeURIComponent(actionId)}`,
-			{ done },
+			body,
 		)
+	}
+
+	batchSetActionsStatus(
+		meetingId: string,
+		patch: BatchActionStatusPatch,
+	): Promise<{
+		changed: boolean
+		updatedCount: number
+		workspaceUpdated: boolean
+		notesUpdated: boolean
+		meeting: MeetingDetail
+	}> {
+		return this.request('PATCH', `/api/meetings/${encodeURIComponent(meetingId)}/actions`, patch)
 	}
 
 	readMarkdown(

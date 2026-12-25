@@ -108,7 +108,11 @@ export function isAllowedMcpPath(method: string, rawPathAndQuery: string): boole
 		return true
 	}
 
-	if (upper === 'PATCH' && /^\/api\/meetings\/[^/]+\/actions\/[^/]+$/.test(pathname)) {
+	if (
+		upper === 'PATCH' &&
+		(/^\/api\/meetings\/[^/]+\/actions$/.test(pathname) ||
+			/^\/api\/meetings\/[^/]+\/actions\/[^/]+$/.test(pathname))
+	) {
 		return true
 	}
 

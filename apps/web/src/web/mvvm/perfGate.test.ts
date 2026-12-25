@@ -352,6 +352,11 @@ describe('MVVM purity, standalone offline lifecycle, and extreme-workload perfor
 			const openActions = await store.commands.fetchActions({ status: 'open' })
 			assert.ok(Array.isArray(openActions))
 			await store.commands.setActionStatus(primaryId, 'act-1', false)
+			const batchRes = await store.commands.batchSetActionsStatus(primaryId, { dismissed: true })
+			assert.ok(batchRes.updatedCount >= 1)
+			const dismissedActions = await store.commands.fetchActions({ status: 'dismissed' })
+			assert.ok(dismissedActions.length >= 1)
+			await store.commands.batchSetActionsStatus(primaryId, { dismissed: false, done: false })
 			await store.commands.refreshOpenActionsCount()
 
 			// Plugins & Whiteboard
@@ -1243,6 +1248,7 @@ describe('MVVM purity, standalone offline lifecycle, and extreme-workload perfor
 
 			await http.fetchActions({ status: 'open', owner: 'Participant', limit: 10 })
 			await http.setActionStatus(sampleMeeting.id, 'act-1', true)
+			await http.batchSetActionsStatus(sampleMeeting.id, { dismissed: true, actionIds: ['act-1'] })
 			await http.toggleAction(sampleMeeting.id, 'act-1')
 			await http.submitAnnotation({
 				meetingId: sampleMeeting.id,

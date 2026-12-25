@@ -32,9 +32,11 @@ import { shouldTranslateText } from '../shared/translationPolicy.ts'
 export { shouldTranslateText }
 import type {
 	ActionItem,
+	ActionStatusPatch,
 	AiTelemetryEntry,
 	AudioDestinationPolicy,
 	AudioTrack,
+	BatchActionStatusPatch,
 	LiveTranslateLanguageCode,
 	LiveTranslateOutputRoute,
 	LiveTranslatePhase,
@@ -7146,7 +7148,13 @@ export class MeetingOrchestrator {
 	}
 
 	private reconcileSynthesizedActions(
-		candidates: ReadonlyArray<{ id?: string; text: string; owner?: string; done: boolean }>,
+		candidates: ReadonlyArray<{
+			id?: string
+			text: string
+			owner?: string
+			done: boolean
+			dismissed?: boolean
+		}>,
 		existingNotesActions: readonly ActionItem[],
 		existingWorkspaceActions: readonly ActionItem[],
 		preferWorkspacePrior = false,
@@ -7174,11 +7182,13 @@ export class MeetingOrchestrator {
 			} else {
 				chosenId = undefined
 			}
+			const dismissed = prior ? Boolean(prior.dismissed) : Boolean(item.dismissed)
 			return {
 				id: chosenId,
 				text: item.text,
 				...(item.owner ? { owner: item.owner } : {}),
-				done: prior ? prior.done : item.done,
+				done: dismissed ? false : prior ? prior.done : item.done,
+				...(dismissed ? { dismissed: true } : {}),
 			}
 		})
 		let seq = 1
@@ -7198,6 +7208,7 @@ export class MeetingOrchestrator {
 				text: item.text,
 				...(item.owner ? { owner: item.owner } : {}),
 				done: item.done,
+				...(item.dismissed ? { dismissed: true } : {}),
 			}
 		})
 	}
@@ -7529,7 +7540,7 @@ export class MeetingOrchestrator {
 	async setActionItemStatus(
 		meetingId: string,
 		actionId: string,
-		done: boolean,
+		input: boolean | ActionStatusPatch,
 	): Promise<{
 		changed: boolean
 		workspaceUpdated: boolean
@@ -7537,7 +7548,38 @@ export class MeetingOrchestrator {
 		meeting: MeetingDetail
 	}> {
 		const res = await this.runWithWriteLock(meetingId, () =>
-			this.vault.setActionItemStatus(meetingId, actionId, done),
+			this.vault.setActionItemStatus(meetingId, actionId, input),
+		)
+		if (res.changed) {
+			if (res.workspaceUpdated) {
+				this.emit({ type: 'workspace_updated', meetingId, workspace: res.meeting.workspace })
+			}
+			if (res.notesUpdated) {
+				this.emit({
+					type: 'notes_updated',
+					meetingId,
+					notes: res.meeting.notes,
+					...(res.meeting.notesRevision !== undefined
+						? { notesRevision: res.meeting.notesRevision }
+						: {}),
+				})
+			}
+		}
+		return res
+	}
+
+	async batchSetActionItemsStatus(
+		meetingId: string,
+		patch: BatchActionStatusPatch,
+	): Promise<{
+		changed: boolean
+		updatedCount: number
+		workspaceUpdated: boolean
+		notesUpdated: boolean
+		meeting: MeetingDetail
+	}> {
+		const res = await this.runWithWriteLock(meetingId, () =>
+			this.vault.batchSetActionItemsStatus(meetingId, patch),
 		)
 		if (res.changed) {
 			if (res.workspaceUpdated) {

@@ -296,7 +296,7 @@ const GetMeetingArgs = MeetingTargetSchema.and(
 )
 
 const ListActionsArgs = z.object({
-	status: z.enum(['open', 'done', 'all']).optional(),
+	status: z.enum(['open', 'done', 'dismissed', 'all']).optional(),
 	owner: z.string().max(120).optional(),
 	seriesId: z.string().max(120).optional(),
 	updatedSince: z.string().max(64).optional(),
@@ -304,10 +304,28 @@ const ListActionsArgs = z.object({
 })
 
 const SetActionStatusArgs = MeetingTargetSchema.and(
-	z.object({
-		actionId: z.string().trim().min(1),
-		done: z.boolean(),
-	}),
+	z
+		.object({
+			actionId: z.string().trim().min(1),
+			done: z.boolean().optional(),
+			dismissed: z.boolean().optional(),
+		})
+		.refine((v) => v.done !== undefined || v.dismissed !== undefined, {
+			message: 'At least one of done or dismissed is required',
+		}),
+)
+
+const BatchSetActionsStatusArgs = MeetingTargetSchema.and(
+	z
+		.object({
+			done: z.boolean().optional(),
+			dismissed: z.boolean().optional(),
+			actionIds: z.array(z.string().trim().min(1)).max(500).optional(),
+			onlyOpen: z.boolean().optional(),
+		})
+		.refine((v) => v.done !== undefined || v.dismissed !== undefined, {
+			message: 'At least one of done or dismissed is required',
+		}),
 )
 
 const PatchMeetingMetadataArgs = MeetingTargetSchema.and(
@@ -731,7 +749,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
 		inputSchema: {
 			type: 'object',
 			properties: {
-				status: { type: 'string', enum: ['open', 'done', 'all'] },
+				status: { type: 'string', enum: ['open', 'done', 'dismissed', 'all'] },
 				owner: { type: 'string' },
 				seriesId: { type: 'string' },
 				updatedSince: { type: 'string' },
@@ -742,15 +760,32 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
 	{
 		name: 'set_action_status',
 		description:
-			'Idempotently set done=true/false for an action item inside a meeting (by meetingId or externalKey).',
+			'Idempotently set done or dismissed status for an action item inside a meeting (by meetingId or externalKey).',
 		inputSchema: {
 			type: 'object',
-			required: ['actionId', 'done'],
+			required: ['actionId'],
 			properties: {
 				meetingId: { type: 'string' },
 				externalKey: { type: 'string' },
 				actionId: { type: 'string' },
 				done: { type: 'boolean' },
+				dismissed: { type: 'boolean' },
+			},
+		},
+	},
+	{
+		name: 'batch_set_actions_status',
+		description:
+			'Atomically complete, dismiss, or restore multiple action items inside a meeting in one transaction (by meetingId or externalKey).',
+		inputSchema: {
+			type: 'object',
+			properties: {
+				meetingId: { type: 'string' },
+				externalKey: { type: 'string' },
+				done: { type: 'boolean' },
+				dismissed: { type: 'boolean' },
+				actionIds: { type: 'array', items: { type: 'string' } },
+				onlyOpen: { type: 'boolean' },
 			},
 		},
 	},
@@ -1362,8 +1397,21 @@ export class RosoMcpServer {
 				return this.client.request(
 					'PATCH',
 					`/api/meetings/${encodeURIComponent(id)}/actions/${encodeURIComponent(args.actionId)}`,
-					{ done: args.done },
+					{
+						...(args.done !== undefined ? { done: args.done } : {}),
+						...(args.dismissed !== undefined ? { dismissed: args.dismissed } : {}),
+					},
 				)
+			}
+			case 'batch_set_actions_status': {
+				const args = parseOrThrow(BatchSetActionsStatusArgs)
+				const id = await this.resolveMeetingId(args)
+				return this.client.request('PATCH', `/api/meetings/${encodeURIComponent(id)}/actions`, {
+					...(args.done !== undefined ? { done: args.done } : {}),
+					...(args.dismissed !== undefined ? { dismissed: args.dismissed } : {}),
+					...(args.actionIds !== undefined ? { actionIds: args.actionIds } : {}),
+					...(args.onlyOpen !== undefined ? { onlyOpen: args.onlyOpen } : {}),
+				})
 			}
 			case 'patch_meeting_metadata': {
 				const args = parseOrThrow(PatchMeetingMetadataArgs)

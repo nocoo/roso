@@ -1,7 +1,15 @@
+import {
+	applyActionStatusTarget,
+	isActionOpen,
+	normalizeActionStatusTarget,
+} from '../../shared/actionStatus.ts'
 import type {
+	ActionStatusFilter,
+	ActionStatusPatch,
 	AggregatedActionItem,
 	AudioIntelHealth,
 	AudioTrack,
+	BatchActionStatusPatch,
 	CANDY_AVATAR_TONES,
 	CloudSyncDevice,
 	CloudSyncOverviewPayload,
@@ -761,7 +769,7 @@ export class OfflineStandaloneTransport implements MeetingTransportPort {
 			const actions =
 				mtg.notes.actions.length > 0 ? mtg.notes.actions : mtg.workspace.executiveSummary.actions
 			for (const a of actions) {
-				if (!a.done) open += 1
+				if (isActionOpen(a)) open += 1
 			}
 		}
 		return open
@@ -1300,19 +1308,23 @@ export class OfflineStandaloneTransport implements MeetingTransportPort {
 	}
 
 	async fetchActions(options?: {
-		status?: 'open' | 'done' | 'all'
+		status?: ActionStatusFilter
 		seriesId?: string
 		owner?: string
 		limit?: number
 	}): Promise<{ actions: AggregatedActionItem[]; total: number }> {
 		const items: AggregatedActionItem[] = []
+		const status = options?.status ?? 'open'
 		for (const mtg of this.meetings.values()) {
 			if (options?.seriesId && mtg.seriesId !== options.seriesId) continue
 			const list =
 				mtg.notes.actions.length > 0 ? mtg.notes.actions : mtg.workspace.executiveSummary.actions
 			for (const a of list) {
-				if (options?.status === 'open' && a.done) continue
-				if (options?.status === 'done' && !a.done) continue
+				const isDismissed = Boolean(a.dismissed)
+				const isDone = !isDismissed && Boolean(a.done)
+				if (status === 'open' && (isDone || isDismissed)) continue
+				if (status === 'done' && !isDone) continue
+				if (status === 'dismissed' && !isDismissed) continue
 				if (
 					options?.owner?.trim() &&
 					!(a.owner ?? '').toLowerCase().includes(options.owner.trim().toLowerCase())
@@ -1338,18 +1350,52 @@ export class OfflineStandaloneTransport implements MeetingTransportPort {
 	async setActionStatus(
 		meetingId: string,
 		actionId: string,
-		done: boolean,
+		input: boolean | ActionStatusPatch,
 	): Promise<{ meeting?: MeetingDetail }> {
 		const mtg = this.meetings.get(meetingId)
 		if (!mtg) throw new Error(`Meeting not found: ${meetingId}`)
-		for (const a of mtg.notes.actions) {
-			if (a.id === actionId) a.done = done
-		}
-		for (const a of mtg.workspace.executiveSummary.actions) {
-			if (a.id === actionId) a.done = done
-		}
+		const target = normalizeActionStatusTarget(input)
+		mtg.notes.actions = mtg.notes.actions.map((a) =>
+			a.id === actionId ? applyActionStatusTarget(a, target).next : a,
+		)
+		mtg.workspace.executiveSummary.actions = mtg.workspace.executiveSummary.actions.map((a) =>
+			a.id === actionId ? applyActionStatusTarget(a, target).next : a,
+		)
 		mtg.updatedAt = new Date().toISOString()
 		return { meeting: structuredClone(mtg) }
+	}
+
+	async batchSetActionsStatus(
+		meetingId: string,
+		patch: BatchActionStatusPatch,
+	): Promise<{ updatedCount?: number; meeting?: MeetingDetail }> {
+		const mtg = this.meetings.get(meetingId)
+		if (!mtg) throw new Error(`Meeting not found: ${meetingId}`)
+		const target = normalizeActionStatusTarget(patch)
+		const explicitIds =
+			Array.isArray(patch.actionIds) && patch.actionIds.length > 0 ? new Set(patch.actionIds) : null
+		const shouldSelect = (item: { id: string; done: boolean; dismissed?: boolean }): boolean => {
+			if (explicitIds) return explicitIds.has(item.id)
+			if (patch.onlyOpen === true) return isActionOpen(item)
+			if (patch.onlyOpen === false) return true
+			if (target.done || target.dismissed) return isActionOpen(item)
+			if (patch.dismissed === false) return Boolean(item.dismissed)
+			return true
+		}
+		const changedIds = new Set<string>()
+		const applyList = (list: typeof mtg.notes.actions) =>
+			list.map((a) => {
+				if (!shouldSelect(a)) return a
+				const res = applyActionStatusTarget(a, target)
+				if (res.changed) changedIds.add(a.id)
+				return res.next
+			})
+		mtg.notes.actions = applyList(mtg.notes.actions)
+		mtg.workspace.executiveSummary.actions = applyList(mtg.workspace.executiveSummary.actions)
+		if (changedIds.size > 0) {
+			mtg.updatedAt = new Date().toISOString()
+		}
+		return { updatedCount: changedIds.size, meeting: structuredClone(mtg) }
 	}
 
 	async toggleAction(meetingId: string, actionId: string): Promise<MeetingDetail> {

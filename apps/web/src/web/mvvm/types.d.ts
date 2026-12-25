@@ -1,9 +1,12 @@
 import type {
+	ActionStatusFilter,
+	ActionStatusPatch,
 	AggregatedActionItem,
 	AiTelemetryEntry,
 	AppSettings,
 	AudioIntelHealth,
 	AudioTrack,
+	BatchActionStatusPatch,
 	CandyAvatarTone,
 	CloudSyncDevice,
 	CloudSyncOverviewPayload,
@@ -266,7 +269,7 @@ export interface MeetingTransportPort {
 	): Promise<{ revision: number; turns: TranscriptTurn[] }>
 
 	fetchActions(options?: {
-		status?: 'open' | 'done' | 'all'
+		status?: ActionStatusFilter
 		seriesId?: string
 		owner?: string
 		limit?: number
@@ -274,8 +277,12 @@ export interface MeetingTransportPort {
 	setActionStatus(
 		meetingId: string,
 		actionId: string,
-		done: boolean,
+		input: boolean | ActionStatusPatch,
 	): Promise<{ meeting?: MeetingDetail }>
+	batchSetActionsStatus(
+		meetingId: string,
+		patch: BatchActionStatusPatch,
+	): Promise<{ updatedCount?: number; meeting?: MeetingDetail }>
 	toggleAction(meetingId: string, actionId: string): Promise<MeetingDetail>
 
 	submitAnnotation(input: {

@@ -152,6 +152,7 @@ export const NotesActionInputSchema = z.object({
 	text: z.string().trim().min(1),
 	owner: z.string().max(120).optional(),
 	done: z.boolean().optional(),
+	dismissed: z.boolean().optional(),
 })
 
 export const PutNotesRequestSchema = z

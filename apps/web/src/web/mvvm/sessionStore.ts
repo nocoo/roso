@@ -1,7 +1,10 @@
 import type {
+	ActionStatusFilter,
+	ActionStatusPatch,
 	AggregatedActionItem,
 	AiTelemetryEntry,
 	AudioTrack,
+	BatchActionStatusPatch,
 	CloudSyncDevice,
 	CloudSyncStatus,
 	LiveWsEvent,
@@ -30,6 +33,7 @@ import {
 import {
 	type AppViewTab,
 	applyOptimisticActionStatus,
+	applyOptimisticBatchActionStatus,
 	applyOptimisticLiveTranslatePatch,
 	applyOptimisticMeetingPatch,
 	applyOptimisticSpeakerOverride,
@@ -128,12 +132,21 @@ export interface MeetingSessionCommands extends Pick<
 	): Promise<MeetingDetail>
 	updateMeetingDetails(meetingId: string, patch: UpdateMeetingDetailsPatch): Promise<MeetingDetail>
 	fetchActions(options?: {
-		status?: 'open' | 'done' | 'all'
+		status?: ActionStatusFilter
 		seriesId?: string
 		owner?: string
 		limit?: number
 	}): Promise<AggregatedActionItem[]>
-	setActionStatus(meetingId: string, actionId: string, done: boolean): Promise<void>
+	setActionStatus(
+		meetingId: string,
+		actionId: string,
+		input: boolean | ActionStatusPatch,
+	): Promise<void>
+	batchSetActionsStatus(
+		meetingId: string,
+		patch: BatchActionStatusPatch,
+		openDeltaHint?: number,
+	): Promise<{ updatedCount: number }>
 	refreshOpenActionsCount(): Promise<void>
 	createTag(input: { name: string; color?: TagColor }): Promise<WorkspaceTag>
 	updateTag(tagId: string, patch: { name?: string; color?: TagColor }): Promise<WorkspaceTag>
@@ -1804,15 +1817,15 @@ export class MeetingSessionStore {
 				return data.actions
 			},
 
-			setActionStatus: async (meetingId, actionId, done) => {
+			setActionStatus: async (meetingId, actionId, input) => {
 				const prevDetail =
 					this.snapshot.state.activeDetail?.id === meetingId
 						? this.snapshot.state.activeDetail
 						: null
 				const prevOpenCount = this.snapshot.state.openActionsCount
-				this.updateState((prev) => applyOptimisticActionStatus(prev, meetingId, actionId, done))
+				this.updateState((prev) => applyOptimisticActionStatus(prev, meetingId, actionId, input))
 				try {
-					const data = await this.transport.setActionStatus(meetingId, actionId, done)
+					const data = await this.transport.setActionStatus(meetingId, actionId, input)
 					if (data.meeting) {
 						const updated = data.meeting
 						this.updateState((prev) =>
@@ -1820,6 +1833,34 @@ export class MeetingSessionStore {
 						)
 					}
 					this.scheduleActionsRefresh()
+				} catch (err) {
+					this.updateState((prev) => ({
+						...(prevDetail ? hydrateMeetingDetail(prev, prevDetail) : prev),
+						openActionsCount: prevOpenCount,
+					}))
+					throw err
+				}
+			},
+
+			batchSetActionsStatus: async (meetingId, patch, openDeltaHint) => {
+				const prevDetail =
+					this.snapshot.state.activeDetail?.id === meetingId
+						? this.snapshot.state.activeDetail
+						: null
+				const prevOpenCount = this.snapshot.state.openActionsCount
+				this.updateState((prev) =>
+					applyOptimisticBatchActionStatus(prev, meetingId, patch, openDeltaHint),
+				)
+				try {
+					const data = await this.transport.batchSetActionsStatus(meetingId, patch)
+					if (data.meeting) {
+						const updated = data.meeting
+						this.updateState((prev) =>
+							prev.activeDetail?.id === updated.id ? hydrateMeetingDetail(prev, updated) : prev,
+						)
+					}
+					this.scheduleActionsRefresh()
+					return { updatedCount: data.updatedCount ?? 0 }
 				} catch (err) {
 					this.updateState((prev) => ({
 						...(prevDetail ? hydrateMeetingDetail(prev, prevDetail) : prev),

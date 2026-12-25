@@ -231,9 +231,25 @@ const GlossaryTermsAddSchema = z.object({
 	terms: z.array(z.string()).max(MAX_GLOSSARY_ADD_BATCH + 1),
 })
 
-const ActionStatusPatchSchema = z.object({
-	done: z.boolean(),
-})
+const ActionStatusPatchSchema = z
+	.object({
+		done: z.boolean().optional(),
+		dismissed: z.boolean().optional(),
+	})
+	.refine((v) => v.done !== undefined || v.dismissed !== undefined, {
+		message: 'At least one of done or dismissed is required',
+	})
+
+const BatchActionStatusPatchSchema = z
+	.object({
+		done: z.boolean().optional(),
+		dismissed: z.boolean().optional(),
+		actionIds: z.array(z.string().trim().min(1)).max(500).optional(),
+		onlyOpen: z.boolean().optional(),
+	})
+	.refine((v) => v.done !== undefined || v.dismissed !== undefined, {
+		message: 'At least one of done or dismissed is required',
+	})
 
 const CreateTagSchema = z.object({
 	name: z.string().trim().min(1).max(32),
@@ -1813,7 +1829,10 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 
 			if (method === 'GET' && path === '/api/actions') {
 				const rawStatus = url.searchParams.get('status')
-				const status = rawStatus === 'done' || rawStatus === 'all' ? rawStatus : ('open' as const)
+				const status =
+					rawStatus === 'done' || rawStatus === 'dismissed' || rawStatus === 'all'
+						? rawStatus
+						: ('open' as const)
 				const seriesId = url.searchParams.get('seriesId') ?? undefined
 				const owner = url.searchParams.get('owner') ?? undefined
 				const updatedSince = url.searchParams.get('updatedSince') ?? undefined
@@ -2196,6 +2215,22 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 				return
 			}
 
+			const actionsBatchMatch = path.match(/^\/api\/meetings\/([^/]+)\/actions$/)
+			if (method === 'PATCH' && actionsBatchMatch?.[1]) {
+				const id = decodeURIComponent(actionsBatchMatch[1])
+				const parsed = BatchActionStatusPatchSchema.safeParse(await readJsonBody(req))
+				if (!parsed.success) {
+					sendJson(res, 400, {
+						error: 'INVALID_BATCH_ACTION_STATUS',
+						issues: parsed.error.issues,
+					})
+					return
+				}
+				const result = await orchestrator.batchSetActionItemsStatus(id, parsed.data)
+				sendJson(res, 200, result)
+				return
+			}
+
 			const actionPatchMatch = path.match(/^\/api\/meetings\/([^/]+)\/actions\/([^/]+)$/)
 			if (method === 'PATCH' && actionPatchMatch?.[1] && actionPatchMatch[2]) {
 				const id = decodeURIComponent(actionPatchMatch[1])
@@ -2205,7 +2240,7 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 					sendJson(res, 400, { error: 'INVALID_ACTION_STATUS', issues: parsed.error.issues })
 					return
 				}
-				const result = await orchestrator.setActionItemStatus(id, actionId, parsed.data.done)
+				const result = await orchestrator.setActionItemStatus(id, actionId, parsed.data)
 				sendJson(res, 200, result)
 				return
 			}

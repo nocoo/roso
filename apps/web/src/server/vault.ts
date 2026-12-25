@@ -39,11 +39,15 @@ import {
 	truncateUtf8WithNotice,
 	validateScheduledRange,
 } from '../shared/contextSections.ts'
+import { applyActionStatusTarget, normalizeActionStatusTarget } from '../shared/actionStatus.ts'
 import { mergeMeetingHotwords } from '../shared/meetingBrief.ts'
 import type {
 	ActionItem,
+	ActionStatusFilter,
+	ActionStatusPatch,
 	AggregatedActionItem,
 	AudioTrack,
+	BatchActionStatusPatch,
 	CandyAvatarTone,
 	ExternalContextSection,
 	LocalSyncBlobItem,
@@ -392,8 +396,12 @@ export interface SetActionStatusResult {
 	meeting: MeetingDetail
 }
 
+export interface BatchSetActionStatusResult extends SetActionStatusResult {
+	updatedCount: number
+}
+
 export interface ListActionsOptions {
-	status?: 'open' | 'done' | 'all'
+	status?: ActionStatusFilter
 	seriesId?: string
 	owner?: string
 	updatedSince?: string
@@ -5784,8 +5792,11 @@ export class WorkspaceVault {
 			}
 
 			for (const entry of merged.values()) {
-				if (statusFilter === 'open' && entry.action.done) continue
-				if (statusFilter === 'done' && !entry.action.done) continue
+				const isDismissed = Boolean(entry.action.dismissed)
+				const isDone = !isDismissed && Boolean(entry.action.done)
+				if (statusFilter === 'open' && (isDone || isDismissed)) continue
+				if (statusFilter === 'done' && !isDone) continue
+				if (statusFilter === 'dismissed' && !isDismissed) continue
 				if (ownerFilter) {
 					const ownerText = (entry.action.owner ?? '').trim().toLowerCase()
 					if (!ownerText.includes(ownerFilter)) continue
@@ -5806,7 +5817,11 @@ export class WorkspaceVault {
 		return items
 	}
 
-	setActionItemStatus(meetingId: string, actionId: string, done: boolean): SetActionStatusResult {
+	setActionItemStatus(
+		meetingId: string,
+		actionId: string,
+		input: boolean | ActionStatusPatch,
+	): SetActionStatusResult {
 		const row = this.db
 			.prepare(
 				`SELECT m.title, m.status, m.dir_name, m.overview, m.decisions_json, d.workspace_json, d.notes_json, d.roso_progress_json
@@ -5830,6 +5845,7 @@ export class WorkspaceVault {
 			throw new OpenPlatformNotFoundError('MEETING_NOT_FOUND', `Meeting not found: ${meetingId}`)
 		}
 
+		const target = normalizeActionStatusTarget(input)
 		const workspace = JSON.parse(row.workspace_json) as WorkspaceDocument
 		const notes = JSON.parse(row.notes_json) as PostMeetingNotes
 		const wsMatches = workspace.executiveSummary.actions.filter((a) => a.id === actionId)
@@ -5863,8 +5879,10 @@ export class WorkspaceVault {
 			updateWorkspace = !notesAuthoritative
 		}
 
-		const wsNeedsUpdate = updateWorkspace && wsMatches.some((a) => a.done !== done)
-		const notesNeedsUpdate = updateNotes && notesMatches.some((a) => a.done !== done)
+		const wsNeedsUpdate =
+			updateWorkspace && wsMatches.some((a) => applyActionStatusTarget(a, target).changed)
+		const notesNeedsUpdate =
+			updateNotes && notesMatches.some((a) => applyActionStatusTarget(a, target).changed)
 
 		if (!wsNeedsUpdate && !notesNeedsUpdate) {
 			return {
@@ -5883,7 +5901,7 @@ export class WorkspaceVault {
 					executiveSummary: {
 						...workspace.executiveSummary,
 						actions: workspace.executiveSummary.actions.map((a) =>
-							a.id === actionId ? { ...a, done } : a,
+							a.id === actionId ? applyActionStatusTarget(a, target).next : a,
 						),
 					},
 				}
@@ -5891,7 +5909,9 @@ export class WorkspaceVault {
 		const nextNotes: PostMeetingNotes = notesNeedsUpdate
 			? {
 					...notes,
-					actions: notes.actions.map((a) => (a.id === actionId ? { ...a, done } : a)),
+					actions: notes.actions.map((a) =>
+						a.id === actionId ? applyActionStatusTarget(a, target).next : a,
+					),
 				}
 			: notes
 
@@ -5928,6 +5948,165 @@ export class WorkspaceVault {
 
 		return {
 			changed: true,
+			workspaceUpdated: wsNeedsUpdate,
+			notesUpdated: notesNeedsUpdate,
+			meeting: this.getMeeting(meetingId) as MeetingDetail,
+		}
+	}
+
+	batchSetActionItemsStatus(
+		meetingId: string,
+		patch: BatchActionStatusPatch,
+	): BatchSetActionStatusResult {
+		const row = this.db
+			.prepare(
+				`SELECT m.title, m.status, m.dir_name, d.workspace_json, d.notes_json, d.roso_progress_json
+				 FROM meetings m
+				 JOIN meeting_documents d ON d.meeting_id = m.id
+				 WHERE m.id = ?`,
+			)
+			.get(meetingId) as
+			| {
+					title: string
+					status: MeetingStatus
+					dir_name: string
+					workspace_json: string
+					notes_json: string
+					roso_progress_json: string | null
+			  }
+			| undefined
+		if (!row) {
+			throw new OpenPlatformNotFoundError('MEETING_NOT_FOUND', `Meeting not found: ${meetingId}`)
+		}
+
+		const target = normalizeActionStatusTarget(patch)
+		const workspace = JSON.parse(row.workspace_json) as WorkspaceDocument
+		const notes = JSON.parse(row.notes_json) as PostMeetingNotes
+		const explicitIds =
+			Array.isArray(patch.actionIds) && patch.actionIds.length > 0 ? new Set(patch.actionIds) : null
+
+		let notesStale = false
+		if (row.roso_progress_json) {
+			try {
+				const parsed = JSON.parse(row.roso_progress_json) as RosoProgressState
+				notesStale = Boolean(parsed.notesStale)
+			} catch {
+				notesStale = false
+			}
+		}
+		const notesAuthoritative = row.status === 'completed' && !notesStale
+		const wsTextById = new Map<string, string>()
+		for (const a of workspace.executiveSummary.actions) {
+			if (!wsTextById.has(a.id)) wsTextById.set(a.id, a.text.trim().toLowerCase())
+		}
+		const notesTextById = new Map<string, string>()
+		for (const a of notes.actions) {
+			if (!notesTextById.has(a.id)) notesTextById.set(a.id, a.text.trim().toLowerCase())
+		}
+
+		const shouldSelect = (item: ActionItem): boolean => {
+			if (explicitIds) return explicitIds.has(item.id)
+			const isDismissed = Boolean(item.dismissed)
+			const isDone = !isDismissed && Boolean(item.done)
+			if (patch.onlyOpen === true) return !isDone && !isDismissed
+			if (patch.onlyOpen === false) return true
+			if (target.done || target.dismissed) return !isDone && !isDismissed
+			if (patch.dismissed === false) return isDismissed
+			return true
+		}
+
+		const canUpdateInSource = (actionId: string, source: 'workspace' | 'notes'): boolean => {
+			const wsText = wsTextById.get(actionId)
+			const notesText = notesTextById.get(actionId)
+			if (wsText !== undefined && notesText !== undefined && wsText !== notesText) {
+				return source === 'notes' ? notesAuthoritative : !notesAuthoritative
+			}
+			return true
+		}
+
+		const changedIds = new Set<string>()
+		let wsNeedsUpdate = false
+		const nextWsActions = workspace.executiveSummary.actions.map((a) => {
+			if (!shouldSelect(a) || !canUpdateInSource(a.id, 'workspace')) return a
+			const applied = applyActionStatusTarget(a, target)
+			if (!applied.changed) return a
+			wsNeedsUpdate = true
+			changedIds.add(a.id)
+			return applied.next
+		})
+
+		let notesNeedsUpdate = false
+		const nextNotesActions = notes.actions.map((a) => {
+			if (!shouldSelect(a) || !canUpdateInSource(a.id, 'notes')) return a
+			const applied = applyActionStatusTarget(a, target)
+			if (!applied.changed) return a
+			notesNeedsUpdate = true
+			changedIds.add(a.id)
+			return applied.next
+		})
+
+		if (!wsNeedsUpdate && !notesNeedsUpdate) {
+			return {
+				changed: false,
+				updatedCount: 0,
+				workspaceUpdated: false,
+				notesUpdated: false,
+				meeting: this.getMeeting(meetingId) as MeetingDetail,
+			}
+		}
+
+		const updatedAt = new Date().toISOString()
+		const nextWorkspace: WorkspaceDocument = wsNeedsUpdate
+			? {
+					...workspace,
+					revision: workspace.revision + 1,
+					executiveSummary: {
+						...workspace.executiveSummary,
+						actions: nextWsActions,
+					},
+				}
+			: workspace
+		const nextNotes: PostMeetingNotes = notesNeedsUpdate
+			? {
+					...notes,
+					actions: nextNotesActions,
+				}
+			: notes
+
+		this.transaction(() => {
+			this.db.prepare('UPDATE meetings SET updated_at = ? WHERE id = ?').run(updatedAt, meetingId)
+			this.db
+				.prepare(
+					`UPDATE meeting_documents
+					 SET workspace_json = ?, notes_json = ?,
+					     workspace_revision = workspace_revision + CASE WHEN ? THEN 1 ELSE 0 END,
+					     notes_revision = notes_revision + CASE WHEN ? THEN 1 ELSE 0 END,
+					     updated_at = ?
+					 WHERE meeting_id = ?`,
+				)
+				.run(
+					JSON.stringify(nextWorkspace),
+					JSON.stringify(nextNotes),
+					wsNeedsUpdate ? 1 : 0,
+					notesNeedsUpdate ? 1 : 0,
+					updatedAt,
+					meetingId,
+				)
+			this.refreshFtsForMeeting(meetingId)
+			this.markSyncDirty('meeting', meetingId, 'upsert')
+		})
+
+		const dir = this.meetingDir(row.dir_name)
+		if (wsNeedsUpdate) {
+			writeFileSync(join(dir, 'workspace.md'), serializeWorkspaceToMarkdown(nextWorkspace), 'utf8')
+		}
+		if (notesNeedsUpdate) {
+			writeFileSync(join(dir, 'notes.md'), serializeNotesToMarkdown(row.title, nextNotes), 'utf8')
+		}
+
+		return {
+			changed: true,
+			updatedCount: changedIds.size,
 			workspaceUpdated: wsNeedsUpdate,
 			notesUpdated: notesNeedsUpdate,
 			meeting: this.getMeeting(meetingId) as MeetingDetail,

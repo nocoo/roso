@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import type { MeetingDetail } from '../../shared/types.ts'
 import {
 	applyOptimisticActionStatus,
+	applyOptimisticBatchActionStatus,
 	applyOptimisticLiveTranslatePatch,
 	applyOptimisticMeetingPatch,
 	applyOptimisticSpeakerOverride,
@@ -2429,13 +2430,24 @@ describe('sessionState ViewModel reducer', () => {
 		assert.equal(s.meetings[0]?.mode, 'remote')
 		assert.equal(applyOptimisticMeetingPatch(s, 'unknown', { mode: 'mic' }), s)
 
-		// Action toggle + explicit set + no-op
+		// Action toggle + explicit set + dismiss + batch + no-op
 		s = applyOptimisticActionStatus(s, 'mtg-opt', 'a1')
 		assert.equal(s.activeDetail?.notes.actions[0]?.done, true)
 		assert.equal(s.openActionsCount, 0)
 		assert.equal(applyOptimisticActionStatus(s, 'mtg-opt', 'a1', true), s)
 		s = applyOptimisticActionStatus(s, 'mtg-opt', 'a1', false)
 		assert.equal(s.activeDetail?.workspace.executiveSummary.actions[0]?.done, false)
+		assert.equal(s.openActionsCount, 1)
+		s = applyOptimisticActionStatus(s, 'mtg-opt', 'a1', { dismissed: true })
+		assert.equal(s.activeDetail?.notes.actions[0]?.dismissed, true)
+		assert.equal(s.activeDetail?.notes.actions[0]?.done, false)
+		assert.equal(s.openActionsCount, 0)
+		s = applyOptimisticBatchActionStatus(s, 'mtg-opt', { dismissed: false, done: false })
+		assert.equal(s.activeDetail?.notes.actions[0]?.dismissed, undefined)
+		assert.equal(s.openActionsCount, 1)
+		s = applyOptimisticBatchActionStatus(s, 'mtg-other', { dismissed: true }, -1)
+		assert.equal(s.openActionsCount, 0)
+		s = applyOptimisticBatchActionStatus(s, 'mtg-other', { dismissed: false }, 1)
 		assert.equal(s.openActionsCount, 1)
 
 		// Translation & live-translate optimistic patches

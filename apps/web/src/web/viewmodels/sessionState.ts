@@ -1,9 +1,16 @@
+import {
+	applyActionStatusTarget,
+	isActionOpen,
+	normalizeActionStatusTarget,
+} from '../../shared/actionStatus.ts'
 import { shouldTranslateText } from '../../shared/translationPolicy.ts'
 import type {
+	ActionStatusPatch,
 	AiTelemetryEntry,
 	AiTelemetryKind,
 	AudioIntelHealth,
 	AudioTrack,
+	BatchActionStatusPatch,
 	CloudSyncStatus,
 	LiveTranscriptTail,
 	LiveWsEvent,
@@ -1981,7 +1988,7 @@ export function summarizeMeetingReview(
 			sharePct: totalWeight > 0 ? Math.max(1, Math.round((s.durationMs / totalWeight) * 100)) : 0,
 		}))
 
-	const actions = meeting.notes.actions
+	const actions = meeting.notes.actions.filter((a) => !a.dismissed)
 	const done = actions.filter((a) => a.done).length
 	const total = actions.length
 	const pct = total > 0 ? Math.round((done / total) * 100) : 0
@@ -2012,7 +2019,11 @@ export function formatNotesAsMarkdown(meeting: MeetingDetail, locale: UiLocale =
 	if (meeting.notes.actions.length > 0) {
 		lines.push(en ? '## Action Items' : '## 行动项', '')
 		for (const a of meeting.notes.actions) {
-			lines.push(`- [${a.done ? 'x' : ' '}] ${a.text}${a.owner ? ` (@${a.owner})` : ''}`)
+			if (a.dismissed) {
+				lines.push(`- [-] ~~${a.text}~~${a.owner ? ` (@${a.owner})` : ''}`)
+			} else {
+				lines.push(`- [${a.done ? 'x' : ' '}] ${a.text}${a.owner ? ` (@${a.owner})` : ''}`)
+			}
 		}
 		lines.push('')
 	}
@@ -2096,24 +2107,100 @@ export function applyOptimisticActionStatus(
 	state: MeetingSessionState,
 	meetingId: string,
 	actionId: string,
-	explicitDone?: boolean,
+	patch?: boolean | ActionStatusPatch,
 ): MeetingSessionState {
 	const detail = state.activeDetail
 	if (!detail || detail.id !== meetingId) return state
 	const existingWs = detail.workspace.executiveSummary.actions.find((a) => a.id === actionId)
 	const existingNote = detail.notes.actions.find((a) => a.id === actionId)
-	if (!existingWs && !existingNote) return state
-	const prevDone = existingNote?.done ?? existingWs?.done ?? false
-	const targetDone = explicitDone !== undefined ? explicitDone : !prevDone
-	if (prevDone === targetDone) return state
+	const existing = existingNote ?? existingWs
+	if (!existing) return state
+	const target =
+		patch !== undefined
+			? normalizeActionStatusTarget(patch)
+			: normalizeActionStatusTarget(!existing.done)
+	const appliedExisting = applyActionStatusTarget(existing, target)
+	if (!appliedExisting.changed) return state
+
+	const wasOpen = isActionOpen(existing)
+	const isNowOpen = isActionOpen(appliedExisting.next)
+	const delta = wasOpen === isNowOpen ? 0 : isNowOpen ? 1 : -1
 
 	const nextWsActions = detail.workspace.executiveSummary.actions.map((a) =>
-		a.id === actionId ? { ...a, done: targetDone } : a,
+		a.id === actionId ? applyActionStatusTarget(a, target).next : a,
 	)
 	const nextNoteActions = detail.notes.actions.map((a) =>
-		a.id === actionId ? { ...a, done: targetDone } : a,
+		a.id === actionId ? applyActionStatusTarget(a, target).next : a,
 	)
-	const delta = targetDone ? -1 : 1
+	return {
+		...state,
+		openActionsCount: Math.max(0, state.openActionsCount + delta),
+		activeDetail: {
+			...detail,
+			workspace: {
+				...detail.workspace,
+				executiveSummary: {
+					...detail.workspace.executiveSummary,
+					actions: nextWsActions,
+				},
+			},
+			notes: {
+				...detail.notes,
+				actions: nextNoteActions,
+			},
+		},
+	}
+}
+
+export function applyOptimisticBatchActionStatus(
+	state: MeetingSessionState,
+	meetingId: string,
+	patch: BatchActionStatusPatch,
+	openDeltaHint?: number,
+): MeetingSessionState {
+	const detail = state.activeDetail
+	if (!detail || detail.id !== meetingId) {
+		if (!openDeltaHint) return state
+		return {
+			...state,
+			openActionsCount: Math.max(0, state.openActionsCount + openDeltaHint),
+		}
+	}
+	const target = normalizeActionStatusTarget(patch)
+	const explicitIds =
+		Array.isArray(patch.actionIds) && patch.actionIds.length > 0 ? new Set(patch.actionIds) : null
+	const shouldSelect = (item: { id: string; done: boolean; dismissed?: boolean }): boolean => {
+		if (explicitIds) return explicitIds.has(item.id)
+		if (patch.onlyOpen === true) return isActionOpen(item)
+		if (patch.onlyOpen === false) return true
+		if (target.done || target.dismissed) return isActionOpen(item)
+		if (patch.dismissed === false) return Boolean(item.dismissed)
+		return true
+	}
+
+	let changed = false
+	const openDeltaById = new Map<string, number>()
+	const mapList = (list: typeof detail.notes.actions) =>
+		list.map((a) => {
+			if (!shouldSelect(a)) return a
+			const applied = applyActionStatusTarget(a, target)
+			if (!applied.changed) return a
+			changed = true
+			if (!openDeltaById.has(a.id)) {
+				const wasOpen = isActionOpen(a)
+				const nowOpen = isActionOpen(applied.next)
+				openDeltaById.set(a.id, wasOpen === nowOpen ? 0 : nowOpen ? 1 : -1)
+			}
+			return applied.next
+		})
+
+	const nextNoteActions = mapList(detail.notes.actions)
+	const nextWsActions = mapList(detail.workspace.executiveSummary.actions)
+	if (!changed) return state
+
+	let delta = 0
+	for (const d of openDeltaById.values()) delta += d
+
 	return {
 		...state,
 		openActionsCount: Math.max(0, state.openActionsCount + delta),

@@ -204,8 +204,9 @@ function formatHelp(): string {
 		'  roso docs put <idOrKey> <slug> --kind context|report|asr-diff|note (--text <str> | --file <path> | --stdin)',
 		'                [--title <title>] [--source <src>] [--sort-order <n>] [--source-transcript-rev <n>] [--if-rev <n>]',
 		'  roso docs rm <idOrKey> <slug> --if-rev <n>',
-		'  roso actions list [--status open|done|all] [--owner <name>] [--series <id>] [--updated-since <iso>] [--limit <n>]',
-		'  roso actions set <idOrKey> <actionId> --done true|false',
+		'  roso actions list [--status open|done|dismissed|all] [--owner <name>] [--series <id>] [--updated-since <iso>] [--limit <n>]',
+		'  roso actions set <idOrKey> <actionId> [--done true|false] [--dismissed true|false]',
+		'  roso actions batch <idOrKey> [--done true|false] [--dismissed true|false] [--ids a1,a2] [--only-open true|false]',
 		'  roso people list [--q <query>]',
 		'  roso people upsert --name <name> [--title <t>] [--background <bg>] [--email <e>] [--avatar <url>] [--aliases <a,b>] [--color <c>]',
 		'  roso people delete <personId>',
@@ -523,7 +524,8 @@ export async function runCli(
 
 		if (cmd === 'actions') {
 			if (sub === 'list') {
-				const status = readFlag(argv, '--status') as 'open' | 'done' | 'all' | undefined
+				const status = readFlag(argv, '--status') as
+					'open' | 'done' | 'dismissed' | 'all' | undefined
 				return ok(
 					await client.listActions({
 						status,
@@ -537,10 +539,50 @@ export async function runCli(
 			if (sub === 'set' && arg1 && arg2) {
 				const meetingId = await client.resolveIdOrExternalKey(arg1)
 				const doneRaw = readFlag(argv, '--done')
-				if (doneRaw !== 'true' && doneRaw !== 'false') {
-					return { code: 1, stdout: 'Provide --done true|false' }
+				const dismissedRaw = readFlag(argv, '--dismissed')
+				if (
+					doneRaw !== 'true' &&
+					doneRaw !== 'false' &&
+					dismissedRaw !== 'true' &&
+					dismissedRaw !== 'false'
+				) {
+					return { code: 1, stdout: 'Provide --done true|false or --dismissed true|false' }
 				}
-				return ok(await client.setActionStatus(meetingId, arg2, doneRaw === 'true'))
+				return ok(
+					await client.setActionStatus(meetingId, arg2, {
+						...(doneRaw === 'true' || doneRaw === 'false' ? { done: doneRaw === 'true' } : {}),
+						...(dismissedRaw === 'true' || dismissedRaw === 'false'
+							? { dismissed: dismissedRaw === 'true' }
+							: {}),
+					}),
+				)
+			}
+			if (sub === 'batch' && arg1) {
+				const meetingId = await client.resolveIdOrExternalKey(arg1)
+				const doneRaw = readFlag(argv, '--done')
+				const dismissedRaw = readFlag(argv, '--dismissed')
+				const onlyOpenRaw = readFlag(argv, '--only-open')
+				const actionIds = parseCsvFlag(readFlag(argv, '--ids'))
+				if (
+					doneRaw !== 'true' &&
+					doneRaw !== 'false' &&
+					dismissedRaw !== 'true' &&
+					dismissedRaw !== 'false'
+				) {
+					return { code: 1, stdout: 'Provide --done true|false or --dismissed true|false' }
+				}
+				return ok(
+					await client.batchSetActionsStatus(meetingId, {
+						...(doneRaw === 'true' || doneRaw === 'false' ? { done: doneRaw === 'true' } : {}),
+						...(dismissedRaw === 'true' || dismissedRaw === 'false'
+							? { dismissed: dismissedRaw === 'true' }
+							: {}),
+						...(actionIds && actionIds.length > 0 ? { actionIds } : {}),
+						...(onlyOpenRaw === 'true' || onlyOpenRaw === 'false'
+							? { onlyOpen: onlyOpenRaw === 'true' }
+							: {}),
+					}),
+				)
 			}
 		}
 

@@ -101,7 +101,7 @@ Replaces the retired `append_meeting_context` tool. Each document has a unique `
 - `scene`: `技术评审`, `1v1`, `周会`, `客户交流`, `医疗问诊`, `家庭讨论`, `讲座`, `学习课程`.
 - `mode`: `dual` (default, mic + speaker), `mic`, `remote` (listen-only talks/webinars).
 
-## 34 MCP Tools
+## 35 MCP Tools
 
 | Domain | Tool | Key Arguments | Guardrails & Behavior |
 | --- | --- | --- | --- |
@@ -136,8 +136,9 @@ Replaces the retired `append_meeting_context` tool. Each document has a unique `
 | Docs | `get_meeting_doc` | `meetingId` or `externalKey`, `slug` | Fetches full Markdown document content and current `revision`. |
 | Docs | `put_meeting_doc` | `meetingId` or `externalKey`, `slug`, `kind`, `content`, `title?`, `source?`, `sortOrder?`, `sourceTranscriptRevision?`, `ifMatchRevision?` | Idempotent upsert (`<= 128 KiB`/doc, `<= 512 KiB`/meeting); updates `context.md` when `kind="context"`, indexes FTS5, and syncs per-slug. |
 | Docs | `delete_meeting_doc` | `meetingId` or `externalKey`, `slug`, `ifMatchRevision` | CAS-guarded delete with sync tombstone (prevents resurrection). |
-| Actions | `list_actions` | `status?` (`open`\|`done`\|`all`), `owner?`, `seriesId?`, `updatedSince?`, `limit?` | Deduplicates actions across `notes` (preferred) and `workspace`. |
-| Actions | `set_action_status` | `meetingId` or `externalKey`, `actionId`, `done` | Idempotent toggle via meeting write lock (`changed: false` when unchanged). |
+| Actions | `list_actions` | `status?` (`open`\|`done`\|`dismissed`\|`all`), `owner?`, `seriesId?`, `updatedSince?`, `limit?` | Deduplicates actions across `notes` (preferred) and `workspace`. |
+| Actions | `set_action_status` | `meetingId` or `externalKey`, `actionId`, `done?`, `dismissed?` | Idempotent status update via meeting write lock (`changed: false` when unchanged). |
+| Actions | `batch_set_actions_status` | `meetingId` or `externalKey`, `done?`, `dismissed?`, `actionIds?`, `onlyOpen?` | Atomic batch complete/dismiss/restore for a meeting's actions in one transaction. |
 | Glossary | `update_glossary` | `action` (`get` \| `add`), `terms?` | Reads or atomically appends deduplicated terms (`<= 100`/batch) to `glossary.md`. |
 
 ## 7 Read-Only MCP Resources
@@ -191,6 +192,7 @@ bun run roso -- transcript put <meetingId> --if-rev 1 --file ./fused-turns.json 
 bun run roso -- notes put <meetingId> --if-rev 1 --file ./notes.json --json
 bun run roso -- docs put <meetingId> workiq-deep-report --kind report --title "WorkIQ Deep Report" --source "workiq-agent" --file ./report.md --json
 bun run roso -- actions set <meetingId> <actionId> --done true --json
+bun run roso -- actions batch <meetingId> --dismissed true --json
 ```
 
 See the ready-to-run reference workflow script at [scripts/evening-recap-workflow.sh](./scripts/evening-recap-workflow.sh).

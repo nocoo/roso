@@ -1570,6 +1570,46 @@ describe('Daemon HTTP & WS contract', () => {
 			404,
 		)
 
+		// Dismiss via single PATCH + query ?status=dismissed + batch PATCH restore & complete
+		const dismissSingle = await fetch(
+			`${baseUrl}/api/meetings/${u1Body.meeting.id}/actions/act-http-1`,
+			{
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ dismissed: true }),
+			},
+		)
+		assert.equal(dismissSingle.status, 200)
+		assert.equal(((await dismissSingle.json()) as { changed: boolean }).changed, true)
+		const dismissedList = (await (
+			await fetch(`${baseUrl}/api/actions?status=dismissed`)
+		).json()) as { actions: Array<{ action: { id: string; dismissed?: boolean } }> }
+		assert.equal(dismissedList.actions[0]?.action.id, 'act-http-1')
+		assert.equal(dismissedList.actions[0]?.action.dismissed, true)
+
+		const batchRestoreRes = await fetch(`${baseUrl}/api/meetings/${u1Body.meeting.id}/actions`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ dismissed: false, done: false }),
+		})
+		assert.equal(batchRestoreRes.status, 200)
+		assert.equal(((await batchRestoreRes.json()) as { updatedCount: number }).updatedCount, 1)
+
+		const batchDoneRes = await fetch(`${baseUrl}/api/meetings/${u1Body.meeting.id}/actions`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ done: true }),
+		})
+		assert.equal(batchDoneRes.status, 200)
+		assert.equal(((await batchDoneRes.json()) as { updatedCount: number }).updatedCount, 1)
+
+		const invalidBatch = await fetch(`${baseUrl}/api/meetings/${u1Body.meeting.id}/actions`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({}),
+		})
+		assert.equal(invalidBatch.status, 400)
+
 		// Atomic glossary append
 		const glossAdd = await fetch(`${baseUrl}/api/glossary/terms`, {
 			method: 'POST',

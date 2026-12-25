@@ -106,9 +106,9 @@ flowchart LR
   - 路由白名单仅开放 `/api/meetings*`（含 `/by-external-key`、`/audio` 描述符、`/compute/transcribe`、`/transcript`、`/notes`、`/documents*`、`/markdown/*`、`/actions/*`）、`/api/tags*`、`/api/series*`、`/api/people*`、`/api/actions*`、`/api/search` 与 `/api/glossary*`；**严禁暴露原始 `/audio/:track` 二进制下载、`/api/settings*`、`/api/sync*`、`/api/providers*`、录制启停控制或 `~/.roso/app.sqlite` 凭据**；
   - 业务错误与 CAS 冲突统一通过 `isError: true` 返回结构化 JSON `{ error, message, status, currentRevision?, details? }`。
 
-### 5.2 34 个 MCP Tools 与 7 个只读 Resources
+### 5.2 35 个 MCP Tools 与 7 个只读 Resources
 
-已正式下线旧版 `append_meeting_context`（由类型化 `list_meeting_docs` / `get_meeting_doc` / `put_meeting_doc` / `delete_meeting_doc` 取代），完整 34 个 Tool 清单与参数契约以仓内对外技能文档 [skills/roso-mcp/SKILL.md](../skills/roso-mcp/SKILL.md)（同时作为 `roso://guide.md` 实时对外暴露）为准：
+已正式下线旧版 `append_meeting_context`（由类型化 `list_meeting_docs` / `get_meeting_doc` / `put_meeting_doc` / `delete_meeting_doc` 取代），完整 35 个 Tool 清单与参数契约以仓内对外技能文档 [skills/roso-mcp/SKILL.md](../skills/roso-mcp/SKILL.md)（同时作为 `roso://guide.md` 实时对外暴露）为准：
 
 - **只读 Resources（单次上限 `256 KiB` UTF-8）**：
   - `roso://guide.md`、`roso://glossary.md`

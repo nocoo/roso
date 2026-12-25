@@ -1307,7 +1307,10 @@ export function executeVaultAiTool(options: {
 	}
 
 	if (call.name === 'list_action_items') {
-		const status = args.status === 'done' || args.status === 'all' ? args.status : 'open'
+		const status =
+			args.status === 'done' || args.status === 'dismissed' || args.status === 'all'
+				? args.status
+				: 'open'
 		const ownerFilter = String(args.owner ?? '')
 			.trim()
 			.toLowerCase()
@@ -1319,6 +1322,7 @@ export function executeVaultAiTool(options: {
 			text: string
 			owner: string
 			done: boolean
+			dismissed?: boolean
 		}> = []
 		const docsById = vault.getMeetingDocumentsByIds(scopedMeetings.map((m) => m.id))
 		for (const summary of scopedMeetings) {
@@ -1326,8 +1330,11 @@ export function executeVaultAiTool(options: {
 			const doc = docsById.get(summary.id)
 			if (!doc) continue
 			for (const act of doc.notes.actions) {
-				if (status === 'open' && act.done) continue
-				if (status === 'done' && !act.done) continue
+				const isDismissed = Boolean(act.dismissed)
+				const isDone = !isDismissed && Boolean(act.done)
+				if (status === 'open' && (isDone || isDismissed)) continue
+				if (status === 'done' && !isDone) continue
+				if (status === 'dismissed' && !isDismissed) continue
 				if (ownerFilter && !(act.owner ?? '').toLowerCase().includes(ownerFilter)) continue
 				items.push({
 					meetingId: summary.id,
@@ -1335,7 +1342,8 @@ export function executeVaultAiTool(options: {
 					date: summary.createdAt.slice(0, 10),
 					text: act.text,
 					owner: act.owner ?? '',
-					done: act.done,
+					done: isDone,
+					...(isDismissed ? { dismissed: true } : {}),
 				})
 				recordCitation(citations, summary, { excerpt: act.text })
 				if (items.length >= limit) break
@@ -1346,7 +1354,7 @@ export function executeVaultAiTool(options: {
 			summary:
 				locale === 'en'
 					? `Aggregated ${items.length} action items (${status})`
-					: `汇总 ${items.length} 条行动项（${status === 'open' ? '未完成' : status === 'done' ? '已完成' : '全部'}）`,
+					: `汇总 ${items.length} 条行动项（${status === 'open' ? '未完成' : status === 'done' ? '已完成' : status === 'dismissed' ? '已忽略' : '全部'}）`,
 		})
 		return { total: items.length, items }
 	}

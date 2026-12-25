@@ -277,6 +277,20 @@ describe('roso CLI', () => {
 		assert.equal(actionDone.code, 0)
 		assert.equal((JSON.parse(actionDone.stdout) as { changed: boolean }).changed, true)
 
+		const actionDismissBatch = await runCli(
+			['actions', 'batch', extKey, '--dismissed', 'true', '--ids', 'act-cli-1', '--json'],
+			url,
+		)
+		assert.equal(actionDismissBatch.code, 0)
+		assert.equal(
+			(JSON.parse(actionDismissBatch.stdout) as { updatedCount: number }).updatedCount,
+			1,
+		)
+
+		const actionsDismissed = await runCli(['actions', 'list', '--status', 'dismissed'], url)
+		assert.equal(actionsDismissed.code, 0)
+		assert.match(actionsDismissed.stdout, /act-cli-1/)
+
 		// Docs put (--text & --stdin), list, get, rm with CAS
 		const docPut = await runCli(
 			[

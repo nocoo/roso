@@ -1,8 +1,11 @@
 import { SubstrateHttpError } from '../../shared/substrateContract.ts'
 import type {
+	ActionStatusFilter,
+	ActionStatusPatch,
 	AggregatedActionItem,
 	AudioIntelHealth,
 	AudioTrack,
+	BatchActionStatusPatch,
 	CloudSyncDevice,
 	CloudSyncOverviewPayload,
 	CloudSyncStatus,
@@ -463,7 +466,7 @@ export class HttpWsTransport implements MeetingTransportPort {
 	}
 
 	fetchActions(options?: {
-		status?: 'open' | 'done' | 'all'
+		status?: ActionStatusFilter
 		seriesId?: string
 		owner?: string
 		limit?: number
@@ -480,12 +483,24 @@ export class HttpWsTransport implements MeetingTransportPort {
 	setActionStatus(
 		meetingId: string,
 		actionId: string,
-		done: boolean,
+		input: boolean | ActionStatusPatch,
 	): Promise<{ meeting?: MeetingDetail }> {
+		const body = typeof input === 'boolean' ? { done: input } : input
 		return reqJson(
 			`/api/meetings/${encodeURIComponent(meetingId)}/actions/${encodeURIComponent(actionId)}`,
-			{ method: 'PATCH', body: { done }, errorMode: 'message' },
+			{ method: 'PATCH', body, errorMode: 'message' },
 		)
+	}
+
+	batchSetActionsStatus(
+		meetingId: string,
+		patch: BatchActionStatusPatch,
+	): Promise<{ updatedCount?: number; meeting?: MeetingDetail }> {
+		return reqJson(`/api/meetings/${encodeURIComponent(meetingId)}/actions`, {
+			method: 'PATCH',
+			body: patch,
+			errorMode: 'message',
+		})
 	}
 
 	toggleAction(meetingId: string, actionId: string): Promise<MeetingDetail> {

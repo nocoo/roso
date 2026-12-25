@@ -420,11 +420,13 @@ export function normalizeAndValidateNotes(input: {
 		}
 		seenActionIds.add(id)
 		const owner = typeof raw.owner === 'string' && raw.owner.trim() ? raw.owner.trim() : undefined
+		const dismissed = Boolean(raw.dismissed)
 		actions.push({
 			id,
 			text,
 			...(owner ? { owner } : {}),
-			done: Boolean(raw.done),
+			done: dismissed ? false : Boolean(raw.done),
+			...(dismissed ? { dismissed: true } : {}),
 		})
 	}
 
@@ -452,11 +454,13 @@ export function reconcileHistoricalActions(
 		if (seenIds.has(id) || seenKeys.has(key)) continue
 		seenIds.add(id)
 		seenKeys.add(key)
+		const dismissed = Boolean(item.dismissed)
 		out.push({
 			id,
 			text,
 			...(item.owner?.trim() ? { owner: item.owner.trim() } : {}),
-			done: Boolean(item.done),
+			done: dismissed ? false : Boolean(item.done),
+			...(dismissed ? { dismissed: true } : {}),
 		})
 	}
 	return out
