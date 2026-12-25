@@ -9460,6 +9460,16 @@ export class WorkspaceVault {
 									 WHERE meeting_id = ? AND id = ?`,
 								).run(mergedText, nextEndMs, meetingId, prev.turnId)
 
+								let existingParalinguistics: TurnParalinguistics | undefined
+								if (prevRow.paralinguistics_json) {
+									try {
+										existingParalinguistics = JSON.parse(
+											prevRow.paralinguistics_json,
+										) as TurnParalinguistics
+									} catch {
+										existingParalinguistics = undefined
+									}
+								}
 								const stitchedTurn: TranscriptTurn = {
 									id: prev.turnId,
 									at: prevRow.at_clock,
@@ -9471,6 +9481,7 @@ export class WorkspaceVault {
 									final: true,
 									refined: true,
 									...(prevRow.overlap !== 0 ? { overlap: true } : {}),
+									...(existingParalinguistics ? { paralinguistics: existingParalinguistics } : {}),
 								}
 								updatedTurns.push(stitchedTurn)
 								lastTurnInfo = {

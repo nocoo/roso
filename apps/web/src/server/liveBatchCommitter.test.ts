@@ -2595,4 +2595,105 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('does not propagate force=true across B1 calibration batches after idle settle', async () => {
+		const { MeetingBatchCoordinator } = await import('./liveBatchCommitter.ts')
+		const { IncrementalWavWriter } = await import('./wavWriter.ts')
+		const dir = mkdtempSync(join(tmpdir(), 'roso-b1-force-chain-'))
+		const vault = new WorkspaceVault(dir)
+		let batchCalls = 0
+		let releaseFirstBatch: () => void = () => {}
+		const firstBatchStarted = new Promise<void>((resolve) => {
+			releaseFirstBatch = resolve
+		})
+		let finishFirstBatch: () => void = () => {}
+		const waitFirstBatch = new Promise<void>((resolve) => {
+			finishFirstBatch = resolve
+		})
+		try {
+			const mtg = vault.createMeeting({ title: 'B1 Force Chain Guard', mode: 'remote' })
+			const wavPath = vault.audioPath(mtg.dirName, 'remote')
+			const writer = new IncrementalWavWriter(wavPath, TIMELINE_SAMPLE_RATE, 1)
+			const coord = new MeetingBatchCoordinator({
+				meetingId: mtg.id,
+				captureGeneration: 1,
+				vault,
+				getMode: () => 'remote',
+				getPhase: () => 'recording',
+				getDestinationPolicy: () => 'cloud_allowed',
+				isDiscarded: () => false,
+				getWavWriter: (tr) => (tr === 'remote' ? writer : null),
+				getBatchProvider: () => ({
+					id: 'larky-mai',
+					modelName: 'MAI-Transcribe-2.5',
+					async transcribeBuffer() {
+						batchCalls += 1
+						if (batchCalls === 1) {
+							releaseFirstBatch()
+							await waitFirstBatch
+						}
+						return {
+							provider: 'larky-mai',
+							model: 'MAI-Transcribe-2.5',
+							timingMode: 'exact_word',
+							phrases: [
+								{
+									speaker: 1,
+									offsetMs: 0,
+									durationMs: 3500,
+									text: `批次${batchCalls}内容。`,
+									words: [{ text: `批次${batchCalls}内容。`, offsetMs: 0, durationMs: 3500 }],
+								},
+							],
+						}
+					},
+				}),
+				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
+				resolveSpeaker: ({ voice }) => voice ?? '远端',
+				isEchoBlock: () => false,
+				onPublished: () => {},
+			})
+
+			// Admit a 5s Take 0 draft and force-schedule calibration (simulating idle settle firing)
+			const pcm1 = createTone(5 * TIMELINE_SAMPLE_RATE)
+			writer.appendPcm16(pcm1)
+			coord.pushAuthorizedPcm('remote', pcm1, pcm1.length)
+			coord.pushStreamDelta(
+				'remote',
+				'第一段较长的测试句子用于触发立即落盘然后由闲置计时器精校。',
+				1,
+			)
+			await new Promise((r) => setTimeout(r, 30))
+			// Trigger forced calibration (same path as 6.5s idle settle timer)
+			;(
+				coord as unknown as { maybeScheduleCalibration: (t: 'remote', force?: boolean) => void }
+			).maybeScheduleCalibration('remote', true)
+			await firstBatchStarted
+
+			// While batch 1 is in flight, admit a fresh 4s draft (< 20s pack threshold!)
+			const pcm2 = createTone(4 * TIMELINE_SAMPLE_RATE)
+			writer.appendPcm16(pcm2)
+			coord.pushAuthorizedPcm('remote', pcm2, pcm1.length + pcm2.length)
+			coord.pushStreamDelta(
+				'remote',
+				'第二段短句在第一批精校期间到达，不应该被连锁 force 立刻发送。',
+				1,
+			)
+			await new Promise((r) => setTimeout(r, 30))
+
+			// Complete batch 1 and wait briefly: batch 2 MUST wait for 20s or idle settle, NOT fire immediately!
+			finishFirstBatch()
+			await new Promise((r) => setTimeout(r, 120))
+			assert.equal(
+				batchCalls,
+				1,
+				'subsequent 4s draft arriving during forced batch MUST NOT fire immediately in a force=true chain',
+			)
+			coord.dispose()
+			writer.close()
+		} finally {
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })

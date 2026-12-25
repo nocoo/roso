@@ -1491,6 +1491,8 @@ interface ParalinguisticLane {
 	generation: number
 	active: number
 	activeControllers: Set<AbortController>
+	activeTurnIds: Set<string>
+	analyzedSignatures: Set<string>
 	pending: ParalinguisticJob[]
 }
 
@@ -5849,10 +5851,21 @@ export class MeetingOrchestrator {
 	private getOrCreateParalinguisticLane(meetingId: string): ParalinguisticLane {
 		let lane = this.paralinguisticLanes.get(meetingId)
 		if (!lane) {
-			lane = { generation: 0, active: 0, activeControllers: new Set(), pending: [] }
+			lane = {
+				generation: 0,
+				active: 0,
+				activeControllers: new Set(),
+				activeTurnIds: new Set(),
+				analyzedSignatures: new Set(),
+				pending: [],
+			}
 			this.paralinguisticLanes.set(meetingId, lane)
 		}
 		return lane
+	}
+
+	private buildParalinguisticSignature(track: AudioTrack, startMs: number, endMs: number): string {
+		return `${track}:${Math.round(startMs / 500)}:${Math.round(endMs / 500)}`
 	}
 
 	private enqueueParalinguistics(
@@ -5862,6 +5875,10 @@ export class MeetingOrchestrator {
 		destinationPolicy: AudioDestinationPolicy,
 	): void {
 		const lane = this.getOrCreateParalinguisticLane(meetingId)
+		const sig = this.buildParalinguisticSignature(turn.track, turn.startMs, turn.endMs)
+		if (lane.activeTurnIds.has(turn.id) || lane.analyzedSignatures.has(sig)) {
+			return
+		}
 		const job: ParalinguisticJob = {
 			turnId: turn.id,
 			wavPath,
@@ -5888,9 +5905,15 @@ export class MeetingOrchestrator {
 	private pumpParalinguisticLane(meetingId: string, lane: ParalinguisticLane): void {
 		while (lane.pending.length > 0 && lane.active < 2) {
 			const job = lane.pending.shift()!
+			const sig = this.buildParalinguisticSignature(job.track, job.startMs, job.endMs)
+			if (lane.activeTurnIds.has(job.turnId) || lane.analyzedSignatures.has(sig)) {
+				continue
+			}
 			lane.active += 1
+			lane.activeTurnIds.add(job.turnId)
 			void this.runParalinguisticJob(meetingId, lane, job).finally(() => {
 				lane.active -= 1
+				lane.activeTurnIds.delete(job.turnId)
 				this.pumpParalinguisticLane(meetingId, lane)
 			})
 		}
@@ -6005,6 +6028,12 @@ export class MeetingOrchestrator {
 				latencyMs,
 			})
 			if (this.discarded.has(meetingId) || lane.generation !== job.generation) return
+			const sig = this.buildParalinguisticSignature(job.track, job.startMs, job.endMs)
+			lane.analyzedSignatures.add(sig)
+			if (lane.analyzedSignatures.size > 512) {
+				const oldest = lane.analyzedSignatures.values().next().value
+				if (oldest !== undefined) lane.analyzedSignatures.delete(oldest)
+			}
 			const recordingNow = this.isRecordingActive(meetingId)
 			const updated = this.vault.updateTurnEnrichment(
 				meetingId,
@@ -6724,6 +6753,8 @@ export class MeetingOrchestrator {
 			pLane.pending.length = 0
 			for (const ac of pLane.activeControllers) ac.abort()
 			pLane.activeControllers.clear()
+			pLane.activeTurnIds.clear()
+			pLane.analyzedSignatures.clear()
 		}
 	}
 

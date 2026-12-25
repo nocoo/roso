@@ -84,6 +84,7 @@ export const CALIBRATION_BATCH_MIN_SPAN_SAMPLES = 20 * TIMELINE_SAMPLE_RATE // 2
 export const CALIBRATION_BATCH_MAX_SPAN_SAMPLES = 28 * TIMELINE_SAMPLE_RATE // 28s
 export const CALIBRATION_SPEAKER_SWITCH_MIN_SPAN_SAMPLES = 10 * TIMELINE_SAMPLE_RATE // 10s
 export const CALIBRATION_IDLE_SETTLE_MS = 6_500
+export const CALIBRATION_MAX_WAIT_MS = 18_000
 export const CALIBRATION_RETRY_BACKOFF_MS = 2_000
 const CALIBRATION_PREV_TAIL_SAMPLES = Math.round(2.5 * TIMELINE_SAMPLE_RATE) // 2.5s prev-turn audio for Decision 2
 const CALIBRATION_LEFT_CONTEXT_SAMPLES = Math.round(1.5 * TIMELINE_SAMPLE_RATE) // 1.5s MAI-2.5 left context
@@ -1692,6 +1693,10 @@ export class MeetingBatchCoordinator {
 		mic: null,
 		remote: null,
 	}
+	private readonly calibrationQueueFirstQueuedAt: Record<AudioTrack, number> = {
+		mic: 0,
+		remote: 0,
+	}
 	private readonly calibrationAborts: Record<AudioTrack, AbortController | null> = {
 		mic: null,
 		remote: null,
@@ -1883,6 +1888,9 @@ export class MeetingBatchCoordinator {
 					event.proposal.calibrationStatus === 'pending' &&
 					event.admittedRows.length > 0
 				) {
+					if (this.pendingCalibrations[tr].length === 0) {
+						this.calibrationQueueFirstQueuedAt[tr] = this.now()
+					}
 					this.pendingCalibrations[tr].push(...event.admittedRows)
 					this.maybeScheduleCalibration(tr)
 				} else if (event.proposal.owner !== 'realtime_take0') {
@@ -2436,16 +2444,35 @@ export class MeetingBatchCoordinator {
 		return true
 	}
 
+	private selectCalibrationPackPrefix(
+		queue: readonly AdmittedCalibrationRow[],
+	): AdmittedCalibrationRow[] {
+		const rawBatch: AdmittedCalibrationRow[] = []
+		if (queue.length === 0) return rawBatch
+		const first = queue[0]!
+		for (const row of queue) {
+			if (row.region !== first.region) break
+			const prev = rawBatch[rawBatch.length - 1]
+			if (prev) {
+				if (row.windowKey.loSample > prev.windowKey.hiSample) break
+				if (row.pcm[1] - first.pcm[0] > CALIBRATION_BATCH_MAX_SPAN_SAMPLES) break
+			}
+			rawBatch.push(row)
+		}
+		return rawBatch
+	}
+
 	/**
 	 * Workflow B1 · Async background calibration scheduler (never blocks Workflow A).
-	 * Enforces progress-checked scheduling and bounded backoff so unavailable writers or
-	 * cooldown states can NEVER enter a microtask spin loop.
+	 * Enforces progress-checked scheduling, debounced idle settle (with 18s max wait),
+	 * and non-propagating force flags so small trailing drafts accumulate to 20s windows.
 	 */
 	private maybeScheduleCalibration(track: AudioTrack, force = false): void {
 		if (this.disposed || this.drainingCalibration || this.opts.isDiscarded()) return
 		if (this.calibrationInFlight[track]) return
 		const queue = this.pendingCalibrations[track]
 		if (queue.length === 0) {
+			this.calibrationQueueFirstQueuedAt[track] = 0
 			this.clearCalibrationTimer(track)
 			return
 		}
@@ -2463,19 +2490,32 @@ export class MeetingBatchCoordinator {
 			return
 		}
 
-		const first = queue[0]!
-		const last = queue[queue.length - 1]!
-		const totalSpan = Math.max(0, last.pcm[1] - first.pcm[0])
-		const readyNow = force || totalSpan >= CALIBRATION_BATCH_MIN_SPAN_SAMPLES
+		const nowMs = this.now()
+		if (this.calibrationQueueFirstQueuedAt[track] === 0) {
+			this.calibrationQueueFirstQueuedAt[track] = nowMs
+		}
+		const prefix = this.selectCalibrationPackPrefix(queue)
+		const first = prefix[0]!
+		const last = prefix[prefix.length - 1]!
+		const packableSpan = Math.max(0, last.pcm[1] - first.pcm[0])
+		const hasFollowingGroup = queue.length > prefix.length
+		const elapsedMs = Math.max(0, nowMs - this.calibrationQueueFirstQueuedAt[track])
+		const remainingMaxWait = Math.max(0, CALIBRATION_MAX_WAIT_MS - elapsedMs)
+		const readyNow =
+			force ||
+			packableSpan >= CALIBRATION_BATCH_MIN_SPAN_SAMPLES ||
+			hasFollowingGroup ||
+			remainingMaxWait === 0
 
 		if (!readyNow) {
-			if (!this.calibrationTimers[track]) {
-				this.calibrationTimers[track] = setTimeout(() => {
-					this.calibrationTimers[track] = null
-					this.maybeScheduleCalibration(track, true)
-				}, CALIBRATION_IDLE_SETTLE_MS)
-				this.calibrationTimers[track]?.unref?.()
-			}
+			// Debounce idle settle while speech is actively arriving, bounded by CALIBRATION_MAX_WAIT_MS
+			this.clearCalibrationTimer(track)
+			const waitMs = Math.min(CALIBRATION_IDLE_SETTLE_MS, remainingMaxWait)
+			this.calibrationTimers[track] = setTimeout(() => {
+				this.calibrationTimers[track] = null
+				this.maybeScheduleCalibration(track, true)
+			}, waitMs)
+			this.calibrationTimers[track]?.unref?.()
 			return
 		}
 
@@ -2492,15 +2532,19 @@ export class MeetingBatchCoordinator {
 				if (this.calibrationInFlight[track] === task) {
 					this.calibrationInFlight[track] = null
 				}
-				if (
-					this.disposed ||
-					this.drainingCalibration ||
-					this.pendingCalibrations[track].length === 0
-				) {
+				if (this.pendingCalibrations[track].length === 0) {
+					this.calibrationQueueFirstQueuedAt[track] = 0
+					return
+				}
+				if (madeProgress) {
+					this.calibrationQueueFirstQueuedAt[track] = this.now()
+				}
+				if (this.disposed || this.drainingCalibration) {
 					return
 				}
 				if (madeProgress && !this.isProviderOnCooldown()) {
-					this.maybeScheduleCalibration(track, force)
+					// Never propagate force=true across batches: next drafts must accumulate to 20s or idle settle
+					this.maybeScheduleCalibration(track, false)
 				} else if (!this.calibrationTimers[track]) {
 					const delay = Math.max(
 						CALIBRATION_RETRY_BACKOFF_MS,
@@ -2532,19 +2576,9 @@ export class MeetingBatchCoordinator {
 		const provider = this.getAuthorizedBatchProvider()
 		if (!provider || this.isProviderOnCooldown()) return false
 
-		// Pack strictly contiguous same-region rows up to <= 28s (never bridge across an already-calibrated gap!)
-		const rawBatch: AdmittedCalibrationRow[] = []
-		const first = queue[0]!
-		for (const row of queue) {
-			if (row.region !== first.region) break
-			const prev = rawBatch[rawBatch.length - 1]
-			if (prev) {
-				if (row.windowKey.loSample > prev.windowKey.hiSample) break
-				if (row.pcm[1] - first.pcm[0] > CALIBRATION_BATCH_MAX_SPAN_SAMPLES) break
-			}
-			rawBatch.push(row)
-		}
+		const rawBatch = this.selectCalibrationPackPrefix(queue)
 		if (rawBatch.length === 0) return false
+		const first = rawBatch[0]!
 
 		// Partition out fenced (human-edited/cited) draft rows so we NEVER overwrite or span across user edits
 		const preFencedIds = this.opts.vault.getCalibrationFencedTurnIds(this.meetingId, rawBatch)
