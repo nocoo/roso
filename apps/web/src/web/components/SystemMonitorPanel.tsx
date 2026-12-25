@@ -26,6 +26,7 @@ import {
 	Users,
 	Volume2,
 	VolumeX,
+	X,
 } from '@nocoo/basalt/icons'
 import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
@@ -51,7 +52,6 @@ import {
 	FRAME_SAMPLE_CAPACITY,
 	type PerfSampleSnapshot,
 	pushFrameTimeSample,
-	type SidebarConsoleTab,
 	type StoreQueueMetrics,
 	summarizeFrameSamples,
 } from '../mvvm/sidebarConsoleViewModel.ts'
@@ -726,7 +726,6 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 }) {
 	const { locale, t } = useI18n()
 	const [open, setOpen] = useState(false)
-	const [tab, setTab] = useState<SidebarConsoleTab>('perf')
 	const [filter, setFilter] = useState<ConsoleFilterKind>('all')
 
 	const defaultQueueReader = useCallback<() => StoreQueueMetrics>(
@@ -735,7 +734,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 	)
 	const perf = useConsolePerfMetrics({
 		active: true,
-		continuousRaf: open && tab === 'perf',
+		continuousRaf: open,
 		isLive,
 		daemonMemory,
 		getQueueMetrics: getQueueMetrics ?? defaultQueueReader,
@@ -827,12 +826,12 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 
 	const filteredEntries = useMemo(
 		() =>
-			!open || tab !== 'telemetry'
+			!open
 				? []
 				: filter === 'all'
 					? telemetry
 					: telemetry.filter((entry) => entry.kind === filter),
-		[open, tab, telemetry, filter],
+		[open, telemetry, filter],
 	)
 
 	const batchStats = summary.categoryStats.batch
@@ -1068,52 +1067,58 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 					side="right"
 					align="end"
 					sideOffset={10}
-					className="roso-console-pop w-[436px] max-w-[calc(100vw-2rem)] p-0"
+					collisionPadding={16}
+					data-testid="system-monitor-popover"
+					className="roso-console-pop w-[880px] max-w-[calc(100vw-2rem)] p-0"
 				>
 					<div className="roso-console-pop-inner">
-						<div className="space-y-1">
-							<div className="roso-console-pop-head">
-								<Text size="sm" className="min-w-0 truncate font-semibold">
-									{t('系统与 AI 实时监控', 'System & AI Telemetry')}
-								</Text>
-								<div
-									className="roso-console-tabs"
-									role="tablist"
-									aria-label={t('监控视图', 'Monitor tabs')}
-								>
-									<button
-										type="button"
-										role="tab"
-										aria-selected={tab === 'perf'}
-										className={`roso-console-tab ${tab === 'perf' ? 'is-active' : ''}`}
-										onClick={() => setTab('perf')}
-									>
-										{t('性能监控', 'Performance')}
-									</button>
-									<button
-										type="button"
-										role="tab"
-										aria-selected={tab === 'telemetry'}
-										className={`roso-console-tab ${tab === 'telemetry' ? 'is-active' : ''}`}
-										onClick={() => setTab('telemetry')}
-									>
-										{t('AI 遥测', 'AI Telemetry')}
-									</button>
+						<div className="roso-console-pop-head">
+							<div className="min-w-0 flex-1 space-y-1">
+								<div className="flex flex-wrap items-center gap-2">
+									<span
+										aria-hidden="true"
+										className={`roso-monitor-led shrink-0 ${healthDotClass(perfView.topLed)}`}
+									/>
+									<Text size="sm" className="min-w-0 truncate font-semibold">
+										{t('系统与 AI 实时监控', 'System & AI Telemetry')}
+									</Text>
+									<span className={`roso-console-chip is-${perfView.chip.tone} font-basalt-mono`}>
+										{perfView.chip.label}
+									</span>
 								</div>
+								<Text
+									size="xs"
+									tone="muted"
+									variant="mono"
+									className="block truncate"
+									title={perfView.headerSubtitle}
+								>
+									{perfView.headerSubtitle}
+								</Text>
 							</div>
-							<Text
-								size="xs"
-								tone="muted"
-								variant="mono"
-								className="block truncate"
-								title={perfView.headerSubtitle}
-							>
-								{perfView.headerSubtitle}
-							</Text>
+							<Button
+								size="icon-sm"
+								variant="ghost"
+								icon={<X />}
+								aria-label={t('关闭监控面板', 'Close monitor panel')}
+								className="-mr-1 shrink-0 text-basalt-muted-foreground hover:text-basalt-foreground"
+								onClick={() => setOpen(false)}
+							/>
 						</div>
 
-						{tab === 'perf' ? (
-							<div className="space-y-basalt-space-sm">
+						<div className="roso-console-pop-split">
+							<section
+								className="roso-console-pop-col"
+								data-testid="system-monitor-perf-section"
+								aria-label={t('性能监控', 'Performance')}
+							>
+								<div className="roso-console-pop-col-head">
+									<span className="roso-console-pop-col-title">{t('性能监控', 'Performance')}</span>
+									<span className="roso-console-pop-col-meta font-basalt-mono">
+										{t('帧率 · 内存 · 子系统', 'FPS · Memory · Subsystems')}
+									</span>
+								</div>
+
 								<div className="roso-console-chart">
 									<div className="roso-console-chart-head font-basalt-mono">
 										<strong>{t('FRAME TIME · 近 30 采样', 'FRAME TIME · LAST 30')}</strong>
@@ -1260,9 +1265,20 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 										</div>
 									))}
 								</div>
-							</div>
-						) : (
-							<div className="space-y-basalt-space-sm">
+							</section>
+
+							<section
+								className="roso-console-pop-col roso-console-pop-col-telem"
+								data-testid="system-monitor-telemetry-section"
+								aria-label={t('AI 遥测', 'AI Telemetry')}
+							>
+								<div className="roso-console-pop-col-head">
+									<span className="roso-console-pop-col-title">{t('AI 遥测', 'AI Telemetry')}</span>
+									<span className="roso-console-pop-col-meta font-basalt-mono">
+										{t(`${telemetry.length} 条记录`, `${telemetry.length} events`)}
+									</span>
+								</div>
+
 								<ApiCallTimelineCard timeline={apiTimeline} expanded />
 
 								<div className="flex flex-wrap gap-1">
@@ -1312,9 +1328,9 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 									</div>
 								) : null}
 
-								<div className="-mx-1 max-h-[282px] space-y-1.5 overflow-y-auto px-1 py-0.5">
+								<div className="roso-console-pop-feed">
 									{filteredEntries.length === 0 ? (
-										<div className="rounded-basalt-md border border-dashed border-basalt-border/80 px-3 py-5 text-center text-basalt-xs text-basalt-muted-foreground">
+										<div className="rounded-basalt-md border border-dashed border-basalt-border/80 px-3 py-6 text-center text-basalt-xs text-basalt-muted-foreground">
 											{t(
 												'暂无该分类的 AI 请求记录，开始录制或对话后实时刷新。',
 												'No AI events in this category yet. Start recording to stream telemetry.',
@@ -1352,8 +1368,8 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 										})
 									)}
 								</div>
-							</div>
-						)}
+							</section>
+						</div>
 					</div>
 				</PopoverContent>
 			) : null}

@@ -175,7 +175,6 @@ export function deriveApiCallTimeline(
 	}
 }
 
-export type SidebarConsoleTab = 'perf' | 'telemetry'
 export type ConsoleFilterKind = 'all' | AiTelemetryKind
 export type MetricSeverity = 'ok' | 'warn' | 'danger'
 

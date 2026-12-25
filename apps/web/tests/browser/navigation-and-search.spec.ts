@@ -41,20 +41,29 @@ test.describe('Boot, navigation, shell chrome, and global FTS5 search', () => {
 		await page.getByRole('button', { name: 'AI 接入' }).click()
 		await expect(page.locator('#set-open-platform')).toBeVisible()
 
-		// Sidebar collapse & expand + unified monitor console & 2-tab inspector popover
+		// Sidebar collapse & expand + unified rightward 2-column debug monitor popover (no tab switching)
 		const dockTrigger = page.getByRole('button', { name: '系统与 AI 监控面板' })
 		await expect(dockTrigger).toBeVisible()
 		await dockTrigger.click()
-		await expect(page.getByText('系统与 AI 实时监控')).toBeVisible()
-		await expect(page.getByRole('tab', { name: '性能监控' })).toHaveAttribute(
-			'aria-selected',
-			'true',
-		)
-		await expect(page.getByText('Daemon RSS')).toBeVisible()
-		await page.getByRole('tab', { name: 'AI 遥测' }).click()
-		await expect(page.getByRole('button', { name: '精校' })).toBeVisible()
-		await page.getByRole('button', { name: '精校' }).click()
-		await expect(page.getByText(/暂无该分类的 AI 请求记录/)).toBeVisible()
+		const monitorPop = page.getByTestId('system-monitor-popover')
+		await expect(monitorPop).toBeVisible()
+		await expect(monitorPop.getByText('系统与 AI 实时监控')).toBeVisible()
+		await expect(monitorPop.getByRole('tab')).toHaveCount(0)
+		const perfSection = monitorPop.getByTestId('system-monitor-perf-section')
+		const telemSection = monitorPop.getByTestId('system-monitor-telemetry-section')
+		await expect(perfSection).toBeVisible()
+		await expect(telemSection).toBeVisible()
+		await expect(perfSection.getByText('Daemon RSS')).toBeVisible()
+		await expect(telemSection.getByRole('button', { name: '精校' })).toBeVisible()
+		// Verify both sections render side-by-side in a wide panel expanding to the right
+		const perfBox = await perfSection.boundingBox()
+		const telemBox = await telemSection.boundingBox()
+		expect(perfBox && telemBox).toBeTruthy()
+		if (perfBox && telemBox) {
+			expect(telemBox.x).toBeGreaterThan(perfBox.x + perfBox.width - 2)
+		}
+		await telemSection.getByRole('button', { name: '精校' }).click()
+		await expect(telemSection.getByText(/暂无该分类的 AI 请求记录/)).toBeVisible()
 		await page.keyboard.press('Escape')
 
 		await page.getByRole('button', { name: '收起侧栏' }).click()
