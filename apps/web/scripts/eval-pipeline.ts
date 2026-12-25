@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type WebSocket from 'ws'
 import { planBatchWindowCommit } from '../src/server/compute/batchWindowPlanner.ts'
-import { TrackWatermarkBuffer } from '../src/server/liveBatchCommitter.ts'
+import { TrackAdmissionEngine } from '../src/server/live/realtime/trackAdmissionFsm.ts'
 import {
 	compactTurnsForPrompt,
 	MeetingOrchestrator,
@@ -236,9 +236,9 @@ export async function runPipelineEvaluation(): Promise<PipelineEvalReport> {
 			vault.updateMeetingStatus(mtg.id, { status: 'live' })
 
 			// 1. Muted span isolation: leading muted [0, 16000) never bridges into authorized voice [16000, 48000)
-			const wmBuf = new TrackWatermarkBuffer({ track: 'remote', diarEnabled: false })
-			wmBuf.pushMutedZeroPcm(16_000, 16_000)
-			wmBuf.pushAuthorizedPcm(new Int16Array(32_000).fill(3200), 48_000, 'remote')
+			const wmBuf = new TrackAdmissionEngine({ track: 'remote' })
+			wmBuf.pushPcm(new Int16Array(16_000), { muted: true })
+			wmBuf.pushPcm(new Int16Array(32_000).fill(3200), { muted: false })
 			const seg0 = wmBuf.inspectAuthorizedSegment(0, 48_000, 16_000)
 			const seg1 = wmBuf.inspectAuthorizedSegment(16_000, 48_000, 16_000)
 			mutedIsolated =

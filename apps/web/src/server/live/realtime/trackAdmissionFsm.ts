@@ -957,9 +957,26 @@ export class TrackAdmissionEngine {
 				}
 				return
 			}
+			const totalPendingBytesFast = this.pendingPieces.reduce(
+				(sum, entry) => sum + Buffer.byteLength(entry.piece, 'utf8'),
+				0,
+			)
+			if (
+				this.pendingPieces.length >= this.maxBlockPieces ||
+				totalPendingBytesFast >= DEFAULT_MAX_BLOCK_BYTES
+			) {
+				const closeCount = this.findNaturalCutCount(maxBounded, 1) ?? maxBounded
+				const lastEntry = this.pendingPieces[closeCount - 1]!
+				this.candidate = {
+					pieceCount: closeCount,
+					bracketEndSample: Math.max(W + 1, this.writtenThrough),
+					armedAtSample: lastEntry.receivedAtSample,
+				}
+			}
+			return
 		}
 
-		// Semantic / lag-compensated triggers (shared & authoritative when no Batch calibrator is configured)
+		// Semantic / lag-compensated triggers (authoritative when no Batch calibrator is configured)
 		const totalPendingBytes = this.pendingPieces.reduce(
 			(sum, entry) => sum + Buffer.byteLength(entry.piece, 'utf8'),
 			0,
@@ -1475,6 +1492,23 @@ export class TrackAdmissionEngine {
 			return { kind: 'authorized', segHi: Math.min(hi, first[0]) }
 		}
 		return { kind: 'authorized', segHi: hi }
+	}
+
+	inspectAuthorizedSegment(
+		lo: number,
+		hi: number,
+		leftContextSamples: number,
+	): { kind: 'muted'; end: number } | { kind: 'authorized'; sendLo: number; segHi: number } {
+		const prefix = this.inspectMutedPrefix(lo, hi)
+		if (prefix.kind === 'muted') return prefix
+		let sendLo = Math.max(0, Math.round(lo) - Math.max(0, Math.round(leftContextSamples)))
+		if (sendLo < lo) {
+			const leftMuted = intersectSpans(this.mutedSpans, [[sendLo, lo]])
+			if (leftMuted.length > 0) {
+				sendLo = Math.max(sendLo, leftMuted[leftMuted.length - 1]![1])
+			}
+		}
+		return { kind: 'authorized', sendLo, segHi: prefix.segHi }
 	}
 
 	isVerifiedSilence(lo: number, hi: number): boolean {

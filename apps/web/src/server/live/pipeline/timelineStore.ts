@@ -1,10 +1,13 @@
+import { createHash } from 'node:crypto'
 import type {
 	AudioDestinationPolicy,
 	AudioTrack,
 	MeetingDetail,
+	MeetingDocRecord,
 	MeetingSummary,
 	PostMeetingNotes,
 	RecordingMode,
+	RosoProgressState,
 	TranscriptTurn,
 	TurnParalinguistics,
 	UserAnnotation,
@@ -12,7 +15,7 @@ import type {
 } from '../../../shared/types.ts'
 import type { PlannedBlockCommit, SeamTokenEvidence } from '../../compute/batchWindowPlanner.ts'
 import type { DiarSnapshot, SampleSpan } from '../../timeline.ts'
-import type { WorkspaceVault } from '../../vault.ts'
+import type { PatchMeetingTranscriptInput, WorkspaceVault } from '../../vault.ts'
 import type { ClockPort, ClockTimerHandle } from '../bus/clock.ts'
 import type {
 	AdmittedCalibrationDraftRow,
@@ -21,7 +24,11 @@ import type {
 } from '../bus/events.ts'
 import type { PipelineBus } from '../bus/pipelineBus.ts'
 import type { RealtimeBus } from '../bus/realtimeBus.ts'
-import { createHash } from 'node:crypto'
+
+export type AuthoritativeBatchWindowResult = ReturnType<
+	WorkspaceVault['applyAuthoritativeBatchWindow']
+>
+export type TranscriptPatchResult = ReturnType<WorkspaceVault['patchMeetingTranscript']>
 
 export function computeTimelineWindowHash(payload: {
 	track: AudioTrack
@@ -1033,5 +1040,806 @@ export class TimelineStore {
 			},
 			'TimelineStore',
 		)
+	}
+
+	/**
+	 * Authoritative Workflow-B1 commit boundary: atomically applies M-to-N take.asr replacements,
+	 * updates fenced trailing journal rows if any, marks calibrated turns dirty in rosoProgress,
+	 * hits the crash-injection checkpoint, and publishes `turns.calibrated` / `turns.calibration_skipped`.
+	 */
+	commitAuthoritativeCalibration(input: {
+		meetingId: string
+		sessionEpoch?: number
+		track: AudioTrack
+		destinationPolicy: AudioDestinationPolicy
+		draftRows: ReadonlyArray<{
+			turnId: string
+			blockSeq: number
+			base: SampleSpan
+		}>
+		windowPcm: SampleSpan
+		appendToPrev: {
+			turnId: string
+			clipKey: string
+			expectedText: string
+			pieces: readonly string[]
+			times: readonly SampleSpan[]
+			cleanedText?: string
+			hiSample: number
+			endMs: number
+			voice: string | null
+		} | null
+		newSegments: ReadonlyArray<{
+			pieces: readonly string[]
+			times: readonly SampleSpan[]
+			cleanedText?: string
+			loSample: number
+			hiSample: number
+			voice: string | null
+			speakerOverride?: string
+			overlap?: boolean
+		}>
+		journalUpdates: ReadonlyArray<{
+			track: AudioTrack
+			region: number
+			loSample: number
+			hiSample: number
+			status: 'done' | 'skipped_fenced' | 'failed'
+		}>
+		fencedWindowKeys?: ReadonlyArray<{
+			track: AudioTrack
+			region: number
+			loSample: number
+			hiSample: number
+		}>
+		fencedTurnIds?: readonly string[]
+		resolveSpeaker: (info: {
+			track: AudioTrack
+			voice: string | null
+			speakerOverride?: string
+		}) => string
+		deferDerived?: boolean
+	}): AuthoritativeBatchWindowResult {
+		const committed = this.vault.runInTransaction(() => {
+			const res = this.vault.applyAuthoritativeBatchWindow(input.meetingId, {
+				track: input.track,
+				draftRows: input.draftRows,
+				windowPcm: input.windowPcm,
+				appendToPrev: input.appendToPrev,
+				newSegments: input.newSegments,
+				journalUpdates: input.journalUpdates,
+				resolveSpeaker: input.resolveSpeaker,
+				deferDerived: input.deferDerived ?? this.isRecordingActive(input.meetingId),
+			})
+			if (input.fencedWindowKeys && input.fencedWindowKeys.length > 0) {
+				this.vault.updateCaptureJournalCalibration(input.meetingId, input.fencedWindowKeys, {
+					status: 'skipped_fenced',
+				})
+			}
+			if (res.updatedTurns.length > 0) {
+				const detail = this.vault.getMeeting(input.meetingId)
+				if (detail) {
+					const existingProg: RosoProgressState = detail.rosoProgress ?? {
+						lastProcessedTurnSeq: 0,
+						incrementalRunsSinceConsolidation: 0,
+						turnsSinceConsolidation: 0,
+						charsSinceConsolidation: 0,
+						annotationsSinceConsolidation: 0,
+					}
+					const dirtySet = new Set(existingProg.dirtyTurnIds ?? [])
+					for (const t of res.updatedTurns) dirtySet.add(t.id)
+					this.vault.saveRosoProgress(input.meetingId, {
+						...existingProg,
+						dirtyTurnIds: [...dirtySet],
+					})
+				}
+			}
+			return res
+		})
+
+		if (
+			committed.updatedTurns.length > 0 ||
+			committed.removedTurnIds.length > 0 ||
+			committed.skippedTurnIds.length > 0
+		) {
+			this.publishTurnsCalibrated({
+				meetingId: input.meetingId,
+				sessionEpoch: input.sessionEpoch,
+				track: input.track,
+				updatedTurns: committed.updatedTurns,
+				removedTurnIds: committed.removedTurnIds,
+				skippedTurnIds: committed.skippedTurnIds,
+				allTurns: committed.allTurns,
+				destinationPolicy: input.destinationPolicy,
+			})
+		}
+
+		const allSkippedTurnIds = [
+			...new Set([...committed.skippedTurnIds, ...(input.fencedTurnIds ?? [])]),
+		]
+		if (allSkippedTurnIds.length > 0) {
+			this.publishTurnsCalibrationSkipped({
+				meetingId: input.meetingId,
+				sessionEpoch: input.sessionEpoch,
+				track: input.track,
+				turnIds: allSkippedTurnIds,
+				reason: 'fenced',
+			})
+		}
+
+		return committed
+	}
+
+	updateCalibrationJournalStatus(input: {
+		meetingId: string
+		sessionEpoch?: number
+		track: AudioTrack
+		windowKeys: ReadonlyArray<{
+			track: AudioTrack
+			region: number
+			loSample: number
+			hiSample: number
+		}>
+		status: 'done' | 'retrying' | 'skipped_fenced' | 'failed'
+		incrementRetry?: boolean
+		skippedTurnIds?: readonly string[]
+		skipReason?: 'fenced' | 'exhausted' | 'muted'
+	}): void {
+		if (input.windowKeys.length > 0) {
+			this.vault.updateCaptureJournalCalibration(input.meetingId, input.windowKeys, {
+				status: input.status,
+				incrementRetry: input.incrementRetry,
+			})
+		}
+		this.clock.checkpoint('sqlite_commit_before_bus_publish')
+		if (input.skippedTurnIds && input.skippedTurnIds.length > 0 && input.skipReason) {
+			this.publishTurnsCalibrationSkipped({
+				meetingId: input.meetingId,
+				sessionEpoch: input.sessionEpoch,
+				track: input.track,
+				turnIds: input.skippedTurnIds,
+				reason: input.skipReason,
+			})
+		}
+	}
+
+	/**
+	 * Commits a recovered `unresolved` gap window (from either `local_only` loopback Kiwy
+	 * or `Draining` StopGapRecoveryFSM), splitting partial gaps atomically and inserting turns
+	 * in global chronological order so SQL === composeTimeline() === Sync v3.
+	 */
+	commitRecoveredGapWindow(input: {
+		meetingId: string
+		sessionEpoch?: number
+		track: AudioTrack
+		region: number
+		gapLoSample: number
+		gapHiSample: number
+		resolvedHiSample: number
+		destinationPolicy: AudioDestinationPolicy
+		owner: 'batch_backfill' | 'local_kiwy'
+		outcome: 'committed' | 'silence'
+		plans: readonly PlannedBlockCommit[]
+		resolveSpeaker?: (info: {
+			track: AudioTrack
+			voice: string | null
+			speakerOverride?: string
+		}) => string
+		deferDerived?: boolean
+	}): { committedTurns: TranscriptTurn[]; allTurns: TranscriptTurn[]; deduplicated: boolean } {
+		const deferDerived = input.deferDerived ?? this.isRecordingActive(input.meetingId)
+		const result = this.vault.runInTransaction(() => {
+			if (input.resolvedHiSample < input.gapHiSample) {
+				this.vault.splitUnresolvedCaptureGap(input.meetingId, {
+					track: input.track,
+					region: input.region,
+					gapLoSample: input.gapLoSample,
+					gapHiSample: input.gapHiSample,
+					resolvedHiSample: input.resolvedHiSample,
+					destinationPolicy: input.destinationPolicy,
+					remainderHash: computeTimelineWindowHash({
+						track: input.track,
+						region: input.region,
+						loSample: input.resolvedHiSample,
+						hiSample: input.gapHiSample,
+						outcome: 'unresolved',
+					}),
+				})
+			}
+
+			if (input.outcome === 'committed' && input.plans.length > 0) {
+				const windowHash = computeTimelineWindowHash({
+					track: input.track,
+					region: input.region,
+					loSample: input.gapLoSample,
+					hiSample: input.resolvedHiSample,
+					outcome: 'committed',
+					plans: input.plans,
+				})
+				const pub = this.vault.publishLiveBatchWindow(input.meetingId, {
+					track: input.track,
+					region: input.region,
+					loSample: input.gapLoSample,
+					hiSample: input.resolvedHiSample,
+					windowHash,
+					settledToSample: input.resolvedHiSample,
+					destinationPolicy: input.destinationPolicy,
+					calibrationStatus: 'done',
+					owner: 'batch',
+					plans: input.plans,
+					deferDerived,
+					insertChronologically: true,
+					resolveSpeaker: input.resolveSpeaker,
+				})
+				const allTurns = this.vault.getMeeting(input.meetingId)?.turns ?? pub.committedTurns
+				return {
+					committedTurns: pub.committedTurns,
+					allTurns,
+					deduplicated: pub.deduplicated,
+				}
+			}
+
+			const windowHash = computeTimelineWindowHash({
+				track: input.track,
+				region: input.region,
+				loSample: input.gapLoSample,
+				hiSample: input.resolvedHiSample,
+				outcome: 'silence',
+				plans: [],
+			})
+			const rec = this.vault.recordCaptureJournalOutcome(input.meetingId, {
+				track: input.track,
+				region: input.region,
+				loSample: input.gapLoSample,
+				hiSample: input.resolvedHiSample,
+				windowHash,
+				outcome: 'silence',
+				settledToSample: input.resolvedHiSample,
+				destinationPolicy: input.destinationPolicy,
+			})
+			return {
+				committedTurns: [],
+				allTurns: this.vault.getMeeting(input.meetingId)?.turns ?? [],
+				deduplicated: rec.deduplicated,
+			}
+		})
+
+		if (!result.deduplicated) {
+			if (input.outcome === 'committed' && result.committedTurns.length > 0) {
+				this.publishTurnsBackfilled({
+					meetingId: input.meetingId,
+					sessionEpoch: input.sessionEpoch,
+					track: input.track,
+					region: input.region,
+					loSample: input.gapLoSample,
+					hiSample: input.resolvedHiSample,
+					committedTurns: result.committedTurns,
+					allTurns: result.allTurns,
+					destinationPolicy: input.destinationPolicy,
+				})
+			} else {
+				this.publishWindowSettled({
+					meetingId: input.meetingId,
+					sessionEpoch: input.sessionEpoch,
+					track: input.track,
+					region: input.region,
+					loSample: input.gapLoSample,
+					hiSample: input.resolvedHiSample,
+					owner: input.owner,
+					outcome: 'silence',
+					calibrationStatus: 'not_applicable',
+					admittedRows: [],
+					committedTurns: [],
+					committedSuffix: [],
+					destinationPolicy: input.destinationPolicy,
+				})
+			}
+		}
+
+		return result
+	}
+
+	commitUserTranscriptPatch(
+		meetingId: string,
+		input: PatchMeetingTranscriptInput,
+	): TranscriptPatchResult {
+		const patched = this.vault.patchMeetingTranscript(meetingId, input)
+		const fencedIds: string[] = []
+		for (const op of input.ops) {
+			if (op.op === 'update_turn' || op.op === 'delete_turn') {
+				fencedIds.push(op.turnId)
+			} else if (op.op === 'insert_turn') {
+				fencedIds.push(op.turn.id)
+			} else if (op.op === 'replace_window') {
+				for (const t of op.turns) fencedIds.push(t.id)
+			}
+		}
+		this.clock.checkpoint('sqlite_commit_before_bus_publish')
+		this.publishTurnFenced({
+			meetingId,
+			turnIds: [...new Set(fencedIds)],
+			reason: 'user_edit',
+		})
+		return patched
+	}
+
+	commitTurnSpeakersBatch(
+		meetingId: string,
+		updates: ReadonlyArray<{ id: string; speaker: string }>,
+		options?: {
+			deferDerived?: boolean
+			source?: 'user' | 'ai'
+			fenceReason?: 'speaker_override' | 'annotation' | 'copilot'
+		},
+	): TranscriptTurn[] {
+		const turns = this.vault.updateTurnSpeakersBatch(meetingId, updates, {
+			deferDerived: options?.deferDerived ?? this.isRecordingActive(meetingId),
+			source: options?.source,
+		})
+		this.clock.checkpoint('sqlite_commit_before_bus_publish')
+		if (options?.source === 'user' && updates.length > 0) {
+			this.publishTurnFenced({
+				meetingId,
+				turnIds: updates.map((u) => u.id),
+				reason: options.fenceReason ?? 'speaker_override',
+			})
+		}
+		return turns
+	}
+
+	commitTurnsTextBatch(
+		meetingId: string,
+		updates: ReadonlyArray<{
+			id: string
+			text: string
+			translation?: string | null
+			refined?: boolean
+		}>,
+		options?: {
+			deferDerived?: boolean
+			source?: 'user' | 'ai'
+			fenceReason?: 'user_edit' | 'annotation' | 'copilot'
+		},
+	): TranscriptTurn[] {
+		const turns = this.vault.updateTurnsTextBatch(meetingId, updates, {
+			deferDerived: options?.deferDerived ?? this.isRecordingActive(meetingId),
+			source: options?.source,
+		})
+		this.clock.checkpoint('sqlite_commit_before_bus_publish')
+		if (options?.source === 'user' && updates.length > 0) {
+			this.publishTurnFenced({
+				meetingId,
+				turnIds: updates.map((u) => u.id),
+				reason: options.fenceReason ?? 'user_edit',
+			})
+		}
+		return turns
+	}
+
+	submitAnnotation(meetingId: string, annotation: UserAnnotation): UserAnnotation {
+		const saved = this.vault.upsertAnnotation(annotation)
+		this.clock.checkpoint('sqlite_commit_before_bus_publish')
+		this.publishAnnotationSubmitted(meetingId, saved)
+		return saved
+	}
+
+	markAnnotationRevising(meetingId: string, annotation: UserAnnotation): UserAnnotation {
+		return this.vault.upsertAnnotation({
+			...annotation,
+			status: 'revising',
+		})
+	}
+
+	resolveAnnotationStatus(
+		meetingId: string,
+		annotation: UserAnnotation,
+		status: 'resolved' | 'failed',
+	): UserAnnotation {
+		const saved = this.vault.upsertAnnotation(annotation)
+		this.clock.checkpoint('sqlite_commit_before_bus_publish')
+		this.publishAnnotationResolved(meetingId, saved, status)
+		return saved
+	}
+
+	/**
+	 * Single atomic `BEGIN IMMEDIATE` multi-asset CAS commit for user-driven Copilot / Annotation
+	 * revisions (`docs/07` §5.3). Validates structural asset revisions upfront; if any structural
+	 * CAS conflicts, aborts the entire batch without half-updating transcript vs docs/notes/workspace.
+	 */
+	commitAtomicCrossAssetRevision(input: {
+		meetingId: string
+		source: 'user' | 'ai'
+		fenceReason: 'annotation' | 'copilot' | 'user_edit'
+		requireAllStructuralCas: boolean
+		snapshotTurnsById: ReadonlyMap<string, TranscriptTurn>
+		stagedSpeakerUpdates: ReadonlyMap<string, { id: string; speaker: string }>
+		stagedTextUpdates: ReadonlyMap<
+			string,
+			{ id: string; text: string; translation?: string | null; refined?: boolean }
+		>
+		stagedGlossaryAdds: ReadonlySet<string>
+		stagedPersonLinks: ReadonlySet<string>
+		stagedHotwords: readonly string[]
+		stagedMetaPatch?: {
+			title?: string
+			description?: string
+			seriesId?: string | null
+			tagIds?: string[]
+		} | null
+		expectedMetaSnapshot?: {
+			title: string
+			description: string
+			seriesId: string | null
+			tagIdsKey: string
+		}
+		dirtyDocs?: ReadonlyArray<{ slug: string; doc: MeetingDocRecord; expectedRevision: number }>
+		workspaceCommit?: { workspace: WorkspaceDocument; expectedRevision: number } | null
+		notesCommit?: { notes: PostMeetingNotes; expectedRevision: number } | null
+		appliedAnnotation?: UserAnnotation | null
+		nextProgress?: RosoProgressState | null
+		farewellSuggestion?: { reason: string } | null
+		buildHotwordsForBroadcast?: () => string[]
+	}): {
+		abortedByCasConflict: boolean
+		transcriptChanged: boolean
+		persistedTurns: TranscriptTurn[]
+		fencedTurnIds: string[]
+		glossaryAdds: string[]
+		peopleLinked: boolean
+		metaSummary: MeetingSummary | null
+		hotwordsSummary: MeetingSummary | null
+		docsSaved: MeetingDocRecord[]
+		workspaceSaved: boolean
+		notesSaved: boolean
+		notesRevision?: number
+		savedAnnotation: UserAnnotation | null
+	} | null {
+		const committed = this.vault.runInTransaction(() => {
+			const latest = this.vault.getMeeting(input.meetingId)
+			if (!latest) return null
+
+			const workspaceCasOk =
+				!input.workspaceCommit ||
+				latest.workspace.revision === input.workspaceCommit.expectedRevision
+			const notesCasOk =
+				!input.notesCommit || (latest.notesRevision ?? 0) === input.notesCommit.expectedRevision
+
+			let metaCasOk = true
+			if (input.stagedMetaPatch && input.expectedMetaSnapshot) {
+				const exp = input.expectedMetaSnapshot
+				if (input.stagedMetaPatch.title !== undefined && latest.title !== exp.title) {
+					metaCasOk = false
+				}
+				if (
+					input.stagedMetaPatch.description !== undefined &&
+					(latest.description ?? '') !== exp.description
+				) {
+					metaCasOk = false
+				}
+				if (
+					input.stagedMetaPatch.seriesId !== undefined &&
+					(latest.seriesId ?? null) !== exp.seriesId
+				) {
+					metaCasOk = false
+				}
+				if (
+					input.stagedMetaPatch.tagIds !== undefined &&
+					[...latest.tagIds].sort().join(',') !== exp.tagIdsKey
+				) {
+					metaCasOk = false
+				}
+			}
+
+			let docsCasOk = true
+			if (input.dirtyDocs && input.dirtyDocs.length > 0) {
+				for (const item of input.dirtyDocs) {
+					const curDoc = this.vault.getMeetingDoc(input.meetingId, item.slug)
+					if (!curDoc || curDoc.revision !== item.expectedRevision) {
+						docsCasOk = false
+						break
+					}
+				}
+			}
+
+			if (
+				input.requireAllStructuralCas &&
+				(!workspaceCasOk || !notesCasOk || !metaCasOk || !docsCasOk)
+			) {
+				return {
+					abortedByCasConflict: true,
+					transcriptChanged: false,
+					persistedTurns: latest.turns,
+					fencedTurnIds: [] as string[],
+					glossaryAdds: [] as string[],
+					peopleLinked: false,
+					metaSummary: null as MeetingSummary | null,
+					hotwordsSummary: null as MeetingSummary | null,
+					docsSaved: [] as MeetingDocRecord[],
+					workspaceSaved: false,
+					notesSaved: false,
+					notesRevision: latest.notesRevision,
+					savedAnnotation: null as UserAnnotation | null,
+				}
+			}
+
+			const currentTurnsById = new Map(latest.turns.map((t) => [t.id, t] as const))
+			const validSpeakerUpdates: Array<{ id: string; speaker: string }> = []
+			for (const upd of input.stagedSpeakerUpdates.values()) {
+				const cur = currentTurnsById.get(upd.id)
+				const orig = input.snapshotTurnsById.get(upd.id)
+				if (cur && orig && cur.speaker === orig.speaker && cur.speaker !== upd.speaker) {
+					validSpeakerUpdates.push(upd)
+				}
+			}
+
+			const validTextUpdates: Array<{
+				id: string
+				text: string
+				translation?: string | null
+				refined?: boolean
+			}> = []
+			for (const upd of input.stagedTextUpdates.values()) {
+				const cur = currentTurnsById.get(upd.id)
+				const orig = input.snapshotTurnsById.get(upd.id)
+				if (!cur || !orig) continue
+				const textMatches = cur.text === orig.text
+				const translationMatches =
+					upd.translation === undefined || (cur.translation ?? null) === (orig.translation ?? null)
+				if (textMatches && translationMatches) {
+					validTextUpdates.push(upd)
+				}
+			}
+
+			const glossaryAdds: string[] = []
+			for (const term of input.stagedGlossaryAdds) {
+				this.vault.addGlossaryTerm(term)
+				glossaryAdds.push(term)
+			}
+
+			let persistedTurns = latest.turns
+			const deferDerived = this.isRecordingActive(input.meetingId)
+			if (validSpeakerUpdates.length > 0) {
+				persistedTurns = this.vault.updateTurnSpeakersBatch(input.meetingId, validSpeakerUpdates, {
+					deferDerived,
+					source: input.source,
+				})
+			}
+			if (validTextUpdates.length > 0) {
+				persistedTurns = this.vault.updateTurnsTextBatch(input.meetingId, validTextUpdates, {
+					deferDerived,
+					source: input.source,
+				})
+			}
+			const transcriptChanged = validSpeakerUpdates.length > 0 || validTextUpdates.length > 0
+			const fencedTurnIds =
+				input.source === 'user'
+					? [
+							...new Set([
+								...validSpeakerUpdates.map((u) => u.id),
+								...validTextUpdates.map((u) => u.id),
+							]),
+						]
+					: []
+
+			let peopleLinked = false
+			if (input.stagedPersonLinks.size > 0) {
+				for (const personId of input.stagedPersonLinks) {
+					this.vault.linkPersonToMeeting(input.meetingId, personId)
+				}
+				peopleLinked = true
+			}
+
+			let metaSummary: MeetingSummary | null = null
+			if (input.stagedMetaPatch && metaCasOk) {
+				metaSummary = this.vault.updateMeetingMeta(input.meetingId, input.stagedMetaPatch)
+			}
+
+			let hotwordsSummary: MeetingSummary | null = null
+			if (input.stagedHotwords.length > 0) {
+				const currentSummary = this.vault.getMeetingSummary(input.meetingId)
+				const rawMeta = currentSummary?.metadata?.aiHotwords
+				const prevHotwords = Array.isArray(rawMeta)
+					? rawMeta.filter((x): x is string => typeof x === 'string')
+					: []
+				const merged = [...new Set([...input.stagedHotwords, ...prevHotwords])]
+					.map((s) => s.trim())
+					.filter(Boolean)
+					.slice(0, 60)
+				if (merged.length > 0) {
+					hotwordsSummary = this.vault.updateMeetingAiHotwords(input.meetingId, merged)
+				}
+			}
+
+			const docsSaved: MeetingDocRecord[] = []
+			if (input.dirtyDocs && docsCasOk) {
+				for (const item of input.dirtyDocs) {
+					const saved = this.vault.putMeetingDoc(input.meetingId, {
+						slug: item.slug,
+						kind: item.doc.kind,
+						title: item.doc.title,
+						content: item.doc.content,
+						source: item.doc.source,
+						sortOrder: item.doc.sortOrder,
+						ifMatchRevision: item.expectedRevision,
+					})
+					docsSaved.push(saved.doc)
+				}
+			}
+
+			let workspaceSaved = false
+			if (input.workspaceCommit && workspaceCasOk) {
+				this.vault.saveWorkspace(input.meetingId, input.workspaceCommit.workspace)
+				workspaceSaved = true
+			}
+
+			let notesSaved = false
+			let notesRevision = latest.notesRevision
+			if (input.notesCommit && notesCasOk) {
+				this.vault.saveNotes(input.meetingId, input.notesCommit.notes)
+				notesSaved = true
+				notesRevision = this.vault.getMeeting(input.meetingId)?.notesRevision
+			}
+
+			let savedAnnotation: UserAnnotation | null = null
+			if (input.appliedAnnotation) {
+				savedAnnotation = this.vault.upsertAnnotation(input.appliedAnnotation)
+			}
+
+			if (input.nextProgress) {
+				this.vault.saveRosoProgress(input.meetingId, input.nextProgress)
+			}
+
+			return {
+				abortedByCasConflict: false,
+				transcriptChanged,
+				persistedTurns,
+				fencedTurnIds,
+				glossaryAdds,
+				peopleLinked,
+				metaSummary,
+				hotwordsSummary,
+				docsSaved,
+				workspaceSaved,
+				notesSaved,
+				notesRevision,
+				savedAnnotation,
+			}
+		})
+
+		if (!committed || committed.abortedByCasConflict) {
+			return committed
+		}
+
+		this.clock.checkpoint('sqlite_commit_before_bus_publish')
+
+		if (committed.fencedTurnIds.length > 0) {
+			this.publishTurnFenced({
+				meetingId: input.meetingId,
+				turnIds: committed.fencedTurnIds,
+				reason: input.fenceReason,
+			})
+		}
+
+		if (
+			(committed.workspaceSaved || input.stagedHotwords.length > 0) &&
+			input.buildHotwordsForBroadcast
+		) {
+			const nextHotwords = input.buildHotwordsForBroadcast()
+			if (this.isRecordingActive(input.meetingId)) {
+				this.publishHotwordsUpdated(input.meetingId, nextHotwords)
+			}
+		}
+
+		if (committed.workspaceSaved || input.farewellSuggestion) {
+			const wsToEmit =
+				input.workspaceCommit?.workspace ?? this.vault.getMeeting(input.meetingId)?.workspace
+			if (wsToEmit) {
+				this.publishWorkspaceUpdated({
+					meetingId: input.meetingId,
+					workspace: structuredClone(wsToEmit),
+					...(committed.notesSaved && input.notesCommit ? { notes: input.notesCommit.notes } : {}),
+					...(input.stagedMetaPatch
+						? {
+								metaPatch: {
+									...(input.stagedMetaPatch.title ? { title: input.stagedMetaPatch.title } : {}),
+									...(input.stagedMetaPatch.tagIds ? { tagIds: input.stagedMetaPatch.tagIds } : {}),
+								},
+							}
+						: {}),
+					...(input.farewellSuggestion ? { farewellSuggestion: input.farewellSuggestion } : {}),
+				})
+			}
+		}
+
+		if (committed.savedAnnotation) {
+			this.publishAnnotationResolved(input.meetingId, committed.savedAnnotation, 'resolved')
+		}
+
+		return committed
+	}
+
+	commitFinalPostMeetingNotes(input: {
+		meetingId: string
+		expectedNotesRevision: number
+		notes: PostMeetingNotes
+		synthesized: boolean
+		pendingRecovery: boolean
+		suggestedTitle?: string | null
+		suggestedTagIds?: readonly string[]
+	}): {
+		applied: boolean
+		notes: PostMeetingNotes
+		notesRevision?: number
+		workspace?: WorkspaceDocument
+	} {
+		const res = this.vault.runInTransaction(() => {
+			const latest = this.vault.getMeeting(input.meetingId)
+			if (!latest) {
+				return { applied: false, notes: input.notes }
+			}
+			if ((latest.notesRevision ?? 0) !== input.expectedNotesRevision) {
+				return {
+					applied: false,
+					notes: latest.notes,
+					notesRevision: latest.notesRevision,
+					workspace: latest.workspace,
+				}
+			}
+			if (input.synthesized && !input.pendingRecovery) {
+				this.vault.saveNotes(input.meetingId, input.notes, { clearNotesStale: true })
+			} else {
+				this.vault.saveNotes(input.meetingId, input.notes, { setNotesStale: true })
+			}
+			if (input.suggestedTitle) {
+				this.vault.updateMeetingTitle(input.meetingId, input.suggestedTitle)
+			}
+			if (input.suggestedTagIds && input.suggestedTagIds.length > 0) {
+				const mergedTags = [...new Set([...latest.tagIds, ...input.suggestedTagIds])]
+				this.vault.updateMeetingMeta(input.meetingId, { tagIds: mergedTags })
+			}
+			const afterSave = this.vault.getMeeting(input.meetingId)
+			return {
+				applied: true,
+				notes: afterSave?.notes ?? input.notes,
+				notesRevision: afterSave?.notesRevision,
+				workspace: afterSave?.workspace,
+			}
+		})
+
+		if (res.applied) {
+			this.clock.checkpoint('sqlite_commit_before_bus_publish')
+			this.publishNotesReady({
+				meetingId: input.meetingId,
+				notes: res.notes,
+				notesReady: input.synthesized && !input.pendingRecovery,
+				pendingRecovery: input.pendingRecovery,
+			})
+		}
+
+		return res
+	}
+
+	markNotesPendingRecovery(meetingId: string): PostMeetingNotes | null {
+		const detail = this.vault.getMeeting(meetingId)
+		if (!detail) return null
+		const existingProg: RosoProgressState = detail.rosoProgress ?? {
+			lastProcessedTurnSeq: 0,
+			incrementalRunsSinceConsolidation: 0,
+			turnsSinceConsolidation: 0,
+			charsSinceConsolidation: 0,
+			annotationsSinceConsolidation: 0,
+		}
+		this.vault.saveRosoProgress(meetingId, {
+			...existingProg,
+			notesStale: true,
+		})
+		this.clock.checkpoint('sqlite_commit_before_bus_publish')
+		this.publishNotesReady({
+			meetingId,
+			notes: detail.notes,
+			notesReady: false,
+			pendingRecovery: true,
+		})
+		return detail.notes
 	}
 }

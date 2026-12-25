@@ -273,6 +273,33 @@ export interface TranscribeBufferOptions {
 	signal?: AbortSignal
 }
 
+export interface LiveBatchProvider {
+	id: string
+	modelName?: string
+	endpointUrl?: string
+	transcribeBuffer(options: TranscribeBufferOptions): Promise<BatchWindowResult>
+}
+
+const LOCAL_BATCH_PROVIDER_ID_SET = new Set(['kiwy-batch-stt', 'kiwy', 'kiwy-batch'])
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
+
+export function isLocalBatchProviderId(providerId: string): boolean {
+	return LOCAL_BATCH_PROVIDER_ID_SET.has(providerId)
+}
+
+export function isLoopbackLocalBatchProvider(
+	provider: LiveBatchProvider | null | undefined,
+): boolean {
+	if (!provider || !LOCAL_BATCH_PROVIDER_ID_SET.has(provider.id)) return false
+	if (!provider.endpointUrl) return true
+	try {
+		const parsed = new URL(provider.endpointUrl)
+		return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())
+	} catch {
+		return false
+	}
+}
+
 export function parseRetryAfterMs(header: string | null): number | undefined {
 	if (!header) return undefined
 	const trimmed = header.trim()
@@ -1616,6 +1643,10 @@ export class KiwyBatchSttProvider {
 	get modelName(): string {
 		return this.model
 	}
+
+	get endpointUrl(): string {
+		return this.baseUrl
+	}
 	private readonly caller: string
 	private readonly timeoutMs: number
 	private readonly fetchFn: typeof globalThis.fetch
@@ -1896,6 +1927,10 @@ export class MagpieLlmProvider implements LlmProvider {
 
 	get modelName(): string {
 		return this.model
+	}
+
+	get endpointUrl(): string {
+		return this.baseUrl
 	}
 
 	constructor(options: {

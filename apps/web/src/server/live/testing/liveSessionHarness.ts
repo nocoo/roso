@@ -1,0 +1,644 @@
+import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type {
+	AudioDestinationPolicy,
+	AudioTrack,
+	LiveWsEvent,
+	RecordingMode,
+	TranscriptTurn,
+	TranslationSettings,
+	TurnParalinguistics,
+} from '../../../shared/types.ts'
+import type { Decision2Client } from '../../compute/decision2Client.ts'
+import { MeetingOrchestrator, type OrchestratorOptions } from '../../orchestrator.ts'
+import type {
+	BatchWindowResult,
+	LiveBatchProvider,
+	LlmProvider,
+	SttProvider,
+	SttTranscriptEvent,
+} from '../../providers.ts'
+import { composeTimeline, TIMELINE_SAMPLE_RATE } from '../../timeline.ts'
+import { normalizeIncomingBundleToV3, WorkspaceVault } from '../../vault.ts'
+import { FakeClock } from '../bus/clock.ts'
+
+export function synthTonePcm(samples: number, amp = 7500, freqStep = 0.13): Int16Array {
+	const buf = new Int16Array(Math.max(0, Math.round(samples)))
+	for (let i = 0; i < buf.length; i++) {
+		buf[i] = Math.round(Math.sin(i * freqStep) * amp)
+	}
+	return buf
+}
+
+export function synthAmbientNoisePcm(samples: number, rmsTarget = 0.009): Int16Array {
+	const buf = new Int16Array(Math.max(0, Math.round(samples)))
+	const amp = Math.round(rmsTarget * Math.SQRT2 * 32767)
+	for (let i = 0; i < buf.length; i++) {
+		buf[i] = Math.round(Math.sin(i * 0.37) * amp)
+	}
+	return buf
+}
+
+export function synthSilencePcm(samples: number): Int16Array {
+	return new Int16Array(Math.max(0, Math.round(samples)))
+}
+
+export interface CloudAudioEgressLedger {
+	streamBytes: number
+	batchBytes: number
+	batchCalls: number
+	decision2MainBytes: number
+	decision2PrevTailBytes: number
+	paralinguisticsBytes: number
+	paralinguisticsCalls: number
+	liveTranslateBytes: number
+	totalCloudBytes(): number
+}
+
+export interface HarnessBatchRequest {
+	audioBuffer: Buffer
+	audioSamples: number
+	hotwords?: string[]
+	enableDiarization?: boolean
+	signal?: AbortSignal
+	callIndex: number
+}
+
+export interface LiveSessionHarnessOptions {
+	destinationPolicy?: AudioDestinationPolicy
+	mode?: RecordingMode
+	batchProviderKind?: 'cloud_mai' | 'local_kiwy' | 'local_kiwy_unavailable' | 'none'
+	onBatchTranscribe?: (req: HarnessBatchRequest) => Promise<BatchWindowResult> | BatchWindowResult
+	decision2Client?: Decision2Client | null
+	llmProvider?: LlmProvider
+	translationLlmProvider?: LlmProvider
+	enableParalinguistics?: boolean
+	onAnalyzeParalinguistics?: (input: {
+		wavPath: string
+		startMs: number
+		endMs: number
+		track: AudioTrack
+		speaker: string
+		text?: string
+	}) => Promise<TurnParalinguistics | null>
+	batchBarrierMaxWaitMs?: number
+	firstTickDelayMs?: number
+	periodicIntervalMs?: number
+	initialNowMs?: number
+}
+
+export interface AssertInvariantsOptions {
+	checkpoint: 'recording' | 'paused' | 'post_drain'
+	expectHealthyProviders?: boolean
+	fencedExpectations?: ReadonlyArray<{
+		turnId: string
+		text: string
+		speaker: string
+	}>
+}
+
+function makeDefaultLlm(): LlmProvider {
+	return {
+		id: 'harness-llm',
+		async generateText(opts) {
+			if (opts.systemPrompt.includes('post-meeting') || opts.userPrompt.includes('纪要')) {
+				return JSON.stringify({
+					overview: 'Harness final authoritative overview.',
+					decisions: ['Decision confirmed'],
+					actions: [],
+					risks: [],
+					chapters: [],
+				})
+			}
+			return `译:${opts.userPrompt.slice(0, 80)}`
+		},
+		async generateWithTools() {
+			return { text: 'ok', toolCalls: [] }
+		},
+	}
+}
+
+export class LiveSessionHarness {
+	readonly dir: string
+	readonly vault: WorkspaceVault
+	readonly clock: FakeClock
+	readonly events: LiveWsEvent[] = []
+	readonly egress: CloudAudioEgressLedger
+	private opts: LiveSessionHarnessOptions
+	private currentPolicy: AudioDestinationPolicy
+	private batchKind: NonNullable<LiveSessionHarnessOptions['batchProviderKind']>
+	private streamCallbacks: Partial<Record<AudioTrack, (ev: SttTranscriptEvent) => void>> = {}
+	private _orchestrator: MeetingOrchestrator
+
+	constructor(options: LiveSessionHarnessOptions = {}) {
+		this.opts = options
+		this.dir = mkdtempSync(join(tmpdir(), 'roso-t3-harness-'))
+		this.vault = new WorkspaceVault(this.dir)
+		this.clock = new FakeClock(options.initialNowMs ?? 1_700_000_000_000)
+		this.currentPolicy = options.destinationPolicy ?? 'cloud_allowed'
+		this.batchKind = options.batchProviderKind ?? 'cloud_mai'
+
+		const ledger: CloudAudioEgressLedger = {
+			streamBytes: 0,
+			batchBytes: 0,
+			batchCalls: 0,
+			decision2MainBytes: 0,
+			decision2PrevTailBytes: 0,
+			paralinguisticsBytes: 0,
+			paralinguisticsCalls: 0,
+			liveTranslateBytes: 0,
+			totalCloudBytes() {
+				return (
+					ledger.streamBytes +
+					ledger.batchBytes +
+					ledger.decision2MainBytes +
+					ledger.decision2PrevTailBytes +
+					ledger.paralinguisticsBytes +
+					ledger.liveTranslateBytes
+				)
+			},
+		}
+		this.egress = ledger
+		this._orchestrator = this.buildOrchestrator()
+	}
+
+	get orchestrator(): MeetingOrchestrator {
+		return this._orchestrator
+	}
+
+	setDestinationPolicy(policy: AudioDestinationPolicy): void {
+		this.currentPolicy = policy
+	}
+
+	setBatchProviderKind(kind: NonNullable<LiveSessionHarnessOptions['batchProviderKind']>): void {
+		this.batchKind = kind
+	}
+
+	setBatchHandler(handler: LiveSessionHarnessOptions['onBatchTranscribe']): void {
+		this.opts = { ...this.opts, onBatchTranscribe: handler }
+	}
+
+	setLlmProvider(llm: LlmProvider): void {
+		this.opts = { ...this.opts, llmProvider: llm }
+	}
+
+	private buildOrchestrator(): MeetingOrchestrator {
+		const stt: SttProvider = {
+			id: 'harness-cloud-stt',
+			capabilities: {
+				supportsStreaming: true,
+				supportsDiarization: false,
+				supportsHotwords: true,
+				supportedLanguages: ['zh', 'en'],
+			},
+			createStreamSession: async (sOpts) => {
+				this.streamCallbacks[sOpts.track] = sOpts.onEvent
+				return {
+					pushPcm: (_tr, pcm16) => {
+						this.egress.streamBytes += pcm16.byteLength
+					},
+					commit: () => {},
+					close: async () => {
+						if (this.streamCallbacks[sOpts.track] === sOpts.onEvent) {
+							delete this.streamCallbacks[sOpts.track]
+						}
+					},
+				}
+			},
+		}
+
+		const makeBatchProvider = (): LiveBatchProvider | null => {
+			if (this.batchKind === 'none' || this.batchKind === 'local_kiwy_unavailable') {
+				return null
+			}
+			const isLocal = this.batchKind === 'local_kiwy'
+			return {
+				id: isLocal ? 'kiwy-batch-stt' : 'larky-mai',
+				modelName: isLocal ? 'kiwy-local' : 'MAI-Transcribe-2.5',
+				...(isLocal ? { endpointUrl: 'http://127.0.0.1:37070/v1' } : {}),
+				transcribeBuffer: async (req) => {
+					this.egress.batchCalls += 1
+					if (!isLocal) {
+						this.egress.batchBytes += req.audioBuffer.byteLength
+					}
+					const audioSamples = Math.max(0, Math.floor((req.audioBuffer.byteLength - 44) / 2))
+					if (this.opts.onBatchTranscribe) {
+						return await this.opts.onBatchTranscribe({
+							audioBuffer: req.audioBuffer,
+							audioSamples,
+							hotwords: req.hotwords,
+							enableDiarization: req.enableDiarization,
+							signal: req.signal,
+							callIndex: this.egress.batchCalls,
+						})
+					}
+					const durMs = Math.max(500, Math.round((audioSamples * 1000) / TIMELINE_SAMPLE_RATE))
+					return {
+						provider: isLocal ? 'kiwy-batch-stt' : 'larky-mai',
+						model: isLocal ? 'kiwy-local' : 'MAI-Transcribe-2.5',
+						timingMode: 'exact_word',
+						phrases: [
+							{
+								speaker: 1,
+								offsetMs: 0,
+								durationMs: durMs,
+								text: `精校句${this.egress.batchCalls}。`,
+								words: [
+									{ text: `精校句${this.egress.batchCalls}。`, offsetMs: 0, durationMs: durMs },
+								],
+							},
+						],
+					}
+				},
+			}
+		}
+
+		const wrappedD2 = (): Decision2Client | null => {
+			const base = this.opts.decision2Client ?? null
+			if (!base) return null
+			return {
+				...base,
+				evaluateWindow: async (req) => {
+					this.egress.decision2MainBytes += req.currentAudioWav.byteLength
+					if (req.prevTailAudioWav) {
+						this.egress.decision2PrevTailBytes += req.prevTailAudioWav.byteLength
+					}
+					return await base.evaluateWindow(req)
+				},
+			}
+		}
+
+		const defaultLlm = makeDefaultLlm()
+		const orchOpts: OrchestratorOptions = {
+			vault: this.vault,
+			clock: this.clock,
+			getSttProvider: () => stt,
+			getLiveBatchSttProvider: makeBatchProvider,
+			getDecision2Client: wrappedD2,
+			getAudioDestinationPolicy: () => this.currentPolicy,
+			getLlmProvider: () => this.opts.llmProvider ?? defaultLlm,
+			...(this.opts.translationLlmProvider
+				? { getTranslationLlmProvider: () => this.opts.translationLlmProvider! }
+				: {}),
+			...(this.opts.enableParalinguistics
+				? {
+						isParalinguisticsEnabled: ({ destinationPolicy }) =>
+							destinationPolicy === 'cloud_allowed',
+						analyzeTurnParalinguistics: async (input) => {
+							this.egress.paralinguisticsCalls += 1
+							const approxBytes = Math.max(
+								0,
+								Math.round(((input.endMs - input.startMs) / 1000) * TIMELINE_SAMPLE_RATE * 2),
+							)
+							this.egress.paralinguisticsBytes += approxBytes
+							if (this.opts.onAnalyzeParalinguistics) {
+								return await this.opts.onAnalyzeParalinguistics(input)
+							}
+							return {
+								emotion: 'calm',
+								emotionLabel: 'Calm / Neutral',
+								emotionConfidence: 0.9,
+								conflictScore: 0.1,
+								urgencyScore: 0.1,
+								hesitationScore: 0.1,
+								model: 'harness-d2-tone',
+							}
+						},
+					}
+				: {}),
+			batchBarrierMaxWaitMs: this.opts.batchBarrierMaxWaitMs ?? 2500,
+			firstTickDelayMs: this.opts.firstTickDelayMs ?? 60_000,
+			periodicIntervalMs: this.opts.periodicIntervalMs ?? 600_000,
+			idleWarningMs: 600_000,
+			idleAutoEndMs: 1_200_000,
+			onEvent: (ev) => this.events.push(ev),
+		}
+
+		return new MeetingOrchestrator(orchOpts)
+	}
+
+	createMeeting(input?: {
+		title?: string
+		mode?: RecordingMode
+		translation?: TranslationSettings
+	}): string {
+		const m = this.vault.createMeeting({
+			title: input?.title ?? 'T3 Harness Meeting',
+			mode: input?.mode ?? this.opts.mode ?? 'dual',
+			...(input?.translation ? { translation: input.translation } : {}),
+		})
+		return m.id
+	}
+
+	async start(meetingId: string): Promise<void> {
+		await this._orchestrator.startMeeting(meetingId)
+		await this.runToIdle(200)
+	}
+
+	pushVoiced(meetingId: string, track: AudioTrack, seconds: number, amp = 7500): void {
+		const total = Math.round(seconds * TIMELINE_SAMPLE_RATE)
+		const chunk = Math.round(0.5 * TIMELINE_SAMPLE_RATE)
+		for (let offset = 0; offset < total; offset += chunk) {
+			const len = Math.min(chunk, total - offset)
+			this._orchestrator.ingestPcmFrame(meetingId, track, synthTonePcm(len, amp))
+		}
+	}
+
+	pushAmbientNoise(meetingId: string, track: AudioTrack, seconds: number, rmsTarget = 0.009): void {
+		const total = Math.round(seconds * TIMELINE_SAMPLE_RATE)
+		const chunk = Math.round(0.5 * TIMELINE_SAMPLE_RATE)
+		for (let offset = 0; offset < total; offset += chunk) {
+			const len = Math.min(chunk, total - offset)
+			this._orchestrator.ingestPcmFrame(meetingId, track, synthAmbientNoisePcm(len, rmsTarget))
+		}
+	}
+
+	pushSilence(meetingId: string, track: AudioTrack, seconds: number): void {
+		const total = Math.round(seconds * TIMELINE_SAMPLE_RATE)
+		const chunk = Math.round(0.5 * TIMELINE_SAMPLE_RATE)
+		for (let offset = 0; offset < total; offset += chunk) {
+			const len = Math.min(chunk, total - offset)
+			this._orchestrator.ingestPcmFrame(meetingId, track, synthSilencePcm(len))
+		}
+	}
+
+	emitStreamDelta(meetingId: string, track: AudioTrack, text: string): void {
+		const cb = this.streamCallbacks[track]
+		const eng = this._orchestrator.trackAdmission.getEngine(meetingId, track)
+		const posMs = Math.round(((eng?.writtenThrough ?? 0) * 1000) / TIMELINE_SAMPLE_RATE)
+		if (cb) {
+			cb({
+				type: 'delta',
+				track,
+				speakerLabel: track === 'mic' ? '我' : '远端-1',
+				text,
+				startMs: posMs,
+				endMs: posMs,
+			})
+		} else {
+			this._orchestrator.realtimeBus.publish(
+				{
+					meetingId,
+					sessionEpoch: this._orchestrator.sessionLifecycle.getState(meetingId)?.sessionEpoch ?? 1,
+					type: 'stt.delta',
+					payload: {
+						track,
+						streamEpoch: 1,
+						text,
+						audioSample: eng?.writtenThrough ?? 0,
+					},
+				},
+				'StreamSttFSM',
+			)
+		}
+	}
+
+	async advance(ms: number): Promise<void> {
+		await this.clock.advanceBy(ms)
+		await this.yieldOsIo()
+		await this.runToIdle(60)
+	}
+
+	async runToIdle(maxSteps = 60): Promise<void> {
+		for (let i = 0; i < maxSteps; i++) {
+			await this.clock.drainMicrotasks()
+			const ranMacro = this.clock.drainMacrotasks(256)
+			await this.clock.drainMicrotasks()
+			if (ranMacro > 0) continue
+			await this.yieldOsIo()
+			await this.clock.drainMicrotasks()
+			const ranAfterIo = this.clock.drainMacrotasks(256)
+			await this.clock.drainMicrotasks()
+			const p = this.clock.inspectPending()
+			if (ranAfterIo === 0 && p.macrotasks === 0 && p.completions.length === 0) {
+				break
+			}
+		}
+	}
+
+	async drivePromise<T>(promise: Promise<T>, maxTicks = 200): Promise<T> {
+		let done = false
+		let result!: T
+		let failure: unknown = null
+		let failed = false
+		const wrapped = promise.then(
+			(val) => {
+				done = true
+				result = val
+			},
+			(err) => {
+				done = true
+				failed = true
+				failure = err
+			},
+		)
+		for (let i = 0; i < maxTicks && !done; i++) {
+			await this.clock.drainMicrotasks()
+			this.clock.drainMacrotasks(256)
+			await this.clock.drainMicrotasks()
+			if (!done) await this.yieldOsIo()
+		}
+		await wrapped
+		if (failed) throw failure
+		return result
+	}
+
+	async pauseMeeting(meetingId: string) {
+		const res = await this.drivePromise(this._orchestrator.pauseMeeting(meetingId))
+		await this.runToIdle(60)
+		return res
+	}
+
+	async resumeMeeting(meetingId: string) {
+		const res = await this.drivePromise(this._orchestrator.resumeMeeting(meetingId))
+		await this.runToIdle(60)
+		return res
+	}
+
+	async endMeeting(meetingId: string): Promise<void> {
+		await this.drivePromise(this._orchestrator.endMeeting(meetingId))
+		await this.runToIdle(60)
+	}
+
+	async flushCalibrationTimers(steps = 4, stepMs = 7_000): Promise<void> {
+		for (let i = 0; i < steps; i++) {
+			await this.advance(stepMs)
+			await this.yieldOsIo()
+			await this.advance(1_500)
+			await this.yieldOsIo()
+		}
+	}
+
+	private yieldOsIo(): Promise<void> {
+		return new Promise((resolve) => setTimeout(resolve, 12))
+	}
+
+	async reboot(options?: { runBootRehydration?: boolean }): Promise<void> {
+		await this.drivePromise(this._orchestrator.closeAll())
+		this.streamCallbacks = {}
+		this._orchestrator = this.buildOrchestrator()
+		if (options?.runBootRehydration !== false) {
+			await this.drivePromise(this._orchestrator.rehydrateOnBoot())
+			await this.runToIdle(200)
+		}
+	}
+
+	assertSessionInvariants(meetingId: string, opts: AssertInvariantsOptions): void {
+		const detail = this.vault.getMeeting(meetingId)
+		assert.ok(detail, `Invariant violation: meeting ${meetingId} not found`)
+		const journal = this.vault.getCaptureJournalState(meetingId)
+		const activeTracks: AudioTrack[] =
+			detail.mode === 'dual' ? ['mic', 'remote'] : [detail.mode === 'mic' ? 'mic' : 'remote']
+
+		// Invariant 1: Sample interval conservation
+		for (const track of activeTracks) {
+			const spans = [...journal.allSpansByTrack[track]].sort((a, b) => a[0] - b[0] || a[1] - b[1])
+			let cursor = 0
+			for (const [lo, hi] of spans) {
+				assert.ok(
+					lo >= cursor,
+					`Invariant 1: overlapping journal spans on ${track} (${lo} < ${cursor})`,
+				)
+				assert.equal(
+					lo,
+					cursor,
+					`Invariant 1: journal gap hole on ${track} between ${cursor} and ${lo}`,
+				)
+				cursor = hi
+			}
+			assert.equal(
+				cursor,
+				journal.settledThrough[track],
+				`Invariant 1: settledThrough mismatch on ${track}`,
+			)
+
+			if (opts.checkpoint === 'recording' || opts.checkpoint === 'paused') {
+				const writer = this._orchestrator.audioIngest.getWriter(meetingId, track)
+				const eng = this._orchestrator.trackAdmission.getEngine(meetingId, track)
+				const written = Math.max(writer?.samplesWritten ?? 0, eng?.writtenThrough ?? 0)
+				const tail = written - journal.settledThrough[track]
+				assert.ok(
+					tail >= 0 && tail <= 48 * TIMELINE_SAMPLE_RATE,
+					`Invariant 1 (${opts.checkpoint}): active tail on ${track} out of bounds: ${tail} samples`,
+				)
+			} else if (opts.checkpoint === 'post_drain') {
+				const wavPath = this.vault.audioPath(detail.dirName, track)
+				if (existsSync(wavPath)) {
+					const frozenSamples = Math.max(0, Math.floor((statSync(wavPath).size - 44) / 2))
+					assert.equal(
+						journal.settledThrough[track],
+						frozenSamples,
+						`Invariant 1 (post_drain): journal must cover 100% of ${track} WAV (${journal.settledThrough[track]} !== ${frozenSamples})`,
+					)
+				}
+			}
+		}
+
+		// Invariant 2: Three-way projection equivalence (SQL === composeTimeline === Sync v3 bundle)
+		const timeline = this.vault.loadMeetingTimeline(meetingId)
+		if (timeline.blocks.length > 0) {
+			const composed = composeTimeline(timeline.blocks, timeline.clips)
+			const exported = this.vault.exportMeetingBundle(meetingId)
+			assert.ok(exported, 'Invariant 2: exportMeetingBundle returned null')
+			const normalized = normalizeIncomingBundleToV3(exported)
+
+			const pickSyncFields = (turns: readonly TranscriptTurn[]) =>
+				turns.map((t) => ({
+					id: t.id,
+					track: t.track,
+					text: t.text,
+					startMs: t.startMs,
+					endMs: t.endMs,
+					overlap: Boolean(t.overlap),
+					refined: Boolean(t.refined),
+				}))
+
+			assert.deepEqual(
+				pickSyncFields(detail.turns),
+				pickSyncFields(normalized.turns),
+				'Invariant 2: SQL transcript_turns diverged from Sync v3 normalized bundle',
+			)
+			assert.equal(
+				detail.turns.length,
+				composed.length,
+				`Invariant 2: SQL turns (${detail.turns.length}) !== composeTimeline (${composed.length})`,
+			)
+			for (let i = 0; i < detail.turns.length; i++) {
+				assert.equal(detail.turns[i]!.id, composed[i]!.id)
+				assert.equal(detail.turns[i]!.text, composed[i]!.text)
+				assert.equal(detail.turns[i]!.track, composed[i]!.track)
+			}
+		}
+
+		// Invariant 3: Track-internal monotonicity & user fence immutability
+		const lastStartByTrack: Partial<Record<AudioTrack, number>> = {}
+		for (const turn of detail.turns) {
+			const prev = lastStartByTrack[turn.track]
+			if (prev !== undefined) {
+				assert.ok(
+					turn.startMs >= prev,
+					`Invariant 3: track ${turn.track} startMs regressed (${turn.startMs} < ${prev}) at ${turn.id}`,
+				)
+			}
+			lastStartByTrack[turn.track] = turn.startMs
+		}
+		if (opts.fencedExpectations) {
+			for (const exp of opts.fencedExpectations) {
+				const found: TranscriptTurn | undefined = detail.turns.find((t) => t.id === exp.turnId)
+				assert.ok(found, `Invariant 3: fenced turn ${exp.turnId} disappeared`)
+				assert.equal(found.text, exp.text, `Invariant 3: fenced turn ${exp.turnId} text mutated`)
+				assert.equal(
+					found.speaker,
+					exp.speaker,
+					`Invariant 3: fenced turn ${exp.turnId} speaker mutated`,
+				)
+			}
+		}
+
+		// Invariant 4: Cloud audio egress authorization
+		if (journal.hasLocalOnlyPolicy || this.currentPolicy === 'local_only') {
+			assert.equal(
+				this.egress.totalCloudBytes(),
+				0,
+				`Invariant 4: local_only meeting leaked ${this.egress.totalCloudBytes()} cloud audio bytes`,
+			)
+		}
+
+		// Invariant 5: Legal terminal convergence (post_drain)
+		if (opts.checkpoint === 'post_drain') {
+			const revisingAnns = detail.annotations.filter((a) => a.status === 'revising')
+			assert.equal(revisingAnns.length, 0, 'Invariant 5: revising annotations must be 0')
+			const healthy = opts.expectHealthyProviders ?? true
+			if (healthy) {
+				assert.equal(journal.hasUnresolved, false, 'Invariant 5: unresolved gaps must be 0')
+				const activePending = journal.pendingCalibration.filter(
+					(p) => p.calibrationStatus === 'pending' || p.calibrationStatus === 'retrying',
+				)
+				assert.equal(
+					activePending.length,
+					0,
+					'Invariant 5: pending/retrying calibrations must be 0',
+				)
+				assert.equal(
+					Boolean(detail.rosoProgress?.notesStale),
+					false,
+					'Invariant 5: healthy meeting must converge with notesStale=false',
+				)
+			} else if (journal.hasUnresolved || journal.hasPendingCalibration) {
+				assert.equal(
+					Boolean(detail.rosoProgress?.notesStale),
+					true,
+					'Invariant 5: unresolved/failed gaps must keep notesStale=true (pending recovery)',
+				)
+			}
+		}
+	}
+
+	async dispose(): Promise<void> {
+		await this._orchestrator.closeAll()
+		this.vault.close()
+		rmSync(this.dir, { recursive: true, force: true })
+	}
+}

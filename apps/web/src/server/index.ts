@@ -933,8 +933,8 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 		})
 	}
 
-	const createOrchestratorForVault = (targetVault: WorkspaceVault) =>
-		new MeetingOrchestrator({
+	const createOrchestratorForVault = (targetVault: WorkspaceVault) => {
+		const orch = new MeetingOrchestrator({
 			vault: targetVault,
 			getSttProvider,
 			getBatchSttProvider,
@@ -1057,6 +1057,9 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			aiEndSilenceMs: options.aiEndSilenceMs,
 			aiAutoEndCountdownMs: options.aiAutoEndCountdownMs,
 		})
+		void orch.rehydrateOnBoot().catch(() => {})
+		return orch
+	}
 
 	let orchestrator = createOrchestratorForVault(vault)
 

@@ -378,7 +378,7 @@ export async function handleSubstrateRoute(
 						'Cannot patch transcript while recording capture is active',
 					)
 				}
-				return vault.patchMeetingTranscript(summary.id, {
+				return orchestrator.timelineStore.commitUserTranscriptPatch(summary.id, {
 					ifMatchRevision: parsed.data.ifMatchRevision,
 					ops,
 				})

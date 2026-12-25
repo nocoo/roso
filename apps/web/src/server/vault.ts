@@ -1108,7 +1108,6 @@ export class WorkspaceVault {
 		this.db = new DatabaseSync(join(rootDir, '.roso', 'roso.sqlite'))
 		initializeVaultDatabase(this.db, rootDir)
 		this.failStaleRunningPluginRuns()
-		this.failStaleRevisingAnnotations()
 	}
 
 	private avatarsDir(): string {
@@ -8684,7 +8683,7 @@ export class WorkspaceVault {
 	 */
 	getCalibrationFencedTurnIds(
 		meetingId: string,
-		targets: ReadonlyArray<{ turnId: string; track: AudioTrack; base: [number, number] }>,
+		targets: ReadonlyArray<{ turnId: string; track: AudioTrack; base: SampleSpan }>,
 	): Set<string> {
 		const fenced = new Set<string>()
 		if (targets.length === 0) return fenced
@@ -8717,7 +8716,7 @@ export class WorkspaceVault {
 			}
 		}
 
-		const byTrack = new Map<AudioTrack, Array<{ turnId: string; base: [number, number] }>>()
+		const byTrack = new Map<AudioTrack, Array<{ turnId: string; base: SampleSpan }>>()
 		for (const t of targets) {
 			if (fenced.has(t.turnId)) continue
 			const list = byTrack.get(t.track) ?? []
@@ -9366,15 +9365,15 @@ export class WorkspaceVault {
 			draftRows: ReadonlyArray<{
 				turnId: string
 				blockSeq: number
-				base: [number, number]
+				base: SampleSpan
 			}>
 			windowPcm: SampleSpan
 			appendToPrev?: {
 				turnId: string
 				clipKey: string
 				expectedText: string
-				pieces: string[]
-				times: SampleSpan[]
+				pieces: readonly string[]
+				times: readonly SampleSpan[]
 				cleanedText?: string
 				hiSample: number
 				endMs: number
@@ -9382,8 +9381,8 @@ export class WorkspaceVault {
 				speakerOverride?: string
 			} | null
 			newSegments: ReadonlyArray<{
-				pieces: string[]
-				times: SampleSpan[]
+				pieces: readonly string[]
+				times: readonly SampleSpan[]
 				cleanedText?: string
 				loSample: number
 				hiSample: number
@@ -9807,8 +9806,8 @@ export class WorkspaceVault {
 
 			for (let sIdx = 0; sIdx < effectiveNewSegments.length; sIdx++) {
 				const seg = effectiveNewSegments[sIdx]!
-				let segPieces: string[]
-				let segTimes: SampleSpan[]
+				let segPieces: readonly string[]
+				let segTimes: readonly SampleSpan[]
 				if (seg.cleanedText?.trim()) {
 					segPieces = tokenizeLosslessPieces(seg.cleanedText.trim())
 					segTimes = estimatePieceSpans(
@@ -11312,16 +11311,54 @@ export class WorkspaceVault {
 		}
 	}
 
-	failStaleRevisingAnnotations(): number {
-		const res = this.db
+	listAnnotationsByStatus(
+		statuses: ReadonlyArray<UserAnnotation['status']>,
+		meetingId?: string,
+	): UserAnnotation[] {
+		if (statuses.length === 0) return []
+		const placeholders = statuses.map(() => '?').join(', ')
+		const sql = meetingId
+			? `SELECT id, meeting_id, scope, target_id, quote, note, status, result, created_at
+			   FROM annotations
+			   WHERE meeting_id = ? AND status IN (${placeholders})
+			   ORDER BY seq ASC`
+			: `SELECT id, meeting_id, scope, target_id, quote, note, status, result, created_at
+			   FROM annotations
+			   WHERE status IN (${placeholders})
+			   ORDER BY meeting_id ASC, seq ASC`
+		const rows = (
+			meetingId
+				? this.db.prepare(sql).all(meetingId, ...statuses)
+				: this.db.prepare(sql).all(...statuses)
+		) as Array<Record<string, unknown>>
+		return rows.map(mapAnnotationRow)
+	}
+
+	listMeetingIdsNeedingBootRehydration(): string[] {
+		const rows = this.db
 			.prepare(
-				`UPDATE annotations
-				 SET status = 'failed',
-				     result = CASE WHEN COALESCE(TRIM(result), '') = '' THEN '修订中断未完成，可重新提交' ELSE result END
-				 WHERE status = 'revising'`,
+				`SELECT DISTINCT m.id AS id
+				 FROM meetings m
+				 LEFT JOIN meeting_documents d ON d.meeting_id = m.id
+				 WHERE EXISTS (
+				   SELECT 1 FROM annotations a
+				   WHERE a.meeting_id = m.id AND a.status IN ('revising', 'pending')
+				 )
+				 OR EXISTS (
+				   SELECT 1 FROM meeting_capture_journal j
+				   WHERE j.meeting_id = m.id
+				     AND (
+				       j.outcome = 'unresolved'
+				       OR (j.outcome = 'committed' AND j.calibration_status IN ('pending', 'retrying'))
+				     )
+				 )
+				 OR (
+				   m.status = 'completed'
+				   AND d.roso_progress_json LIKE '%"notesStale":true%'
+				 )`,
 			)
-			.run()
-		return Number(res.changes ?? 0)
+			.all() as Array<{ id: string }>
+		return rows.map((r) => r.id)
 	}
 
 	failStaleRunningPluginRuns(): number {

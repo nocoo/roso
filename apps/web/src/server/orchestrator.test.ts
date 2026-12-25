@@ -5314,13 +5314,28 @@ describe('MeetingOrchestrator', () => {
 			})
 			vault.close()
 			const reopened = new WorkspaceVault(dir)
+			const bootOrch = new MeetingOrchestrator({
+				vault: reopened,
+				getSttProvider: () => new MockSttProvider(),
+				getLlmProvider: () => ({
+					id: 'offline-boot-llm',
+					async generateText() {
+						throw new Error('offline')
+					},
+					async generateWithTools() {
+						throw new Error('offline')
+					},
+				}),
+			})
 			try {
+				await bootOrch.rehydrateOnBoot()
 				const recovered = reopened
 					.getMeeting(mtg.id)
 					?.annotations.find((a) => a.id === 'ann-stale-boot')
 				assert.equal(recovered?.status, 'failed')
 				assert.ok(recovered?.result)
 			} finally {
+				await bootOrch.closeAll()
 				reopened.close()
 			}
 

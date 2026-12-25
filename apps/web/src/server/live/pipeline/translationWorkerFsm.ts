@@ -32,6 +32,7 @@ export interface TranslationLaneState {
 	readonly phase: 'idle' | 'running' | 'retrying'
 	readonly generation: number
 	readonly activeCount: number
+	readonly activeKeys: ReadonlyMap<string, string>
 	readonly pending: readonly TranslationJobSpec[]
 	readonly retryingTurnIds: ReadonlySet<string>
 }
@@ -61,12 +62,21 @@ export type TranslationLaneInput =
 			job: TranslationJobSpec
 	  }
 
+function buildTranslationJobKey(
+	generation: number,
+	targetLang: string,
+	sourceText: string,
+): string {
+	return `${generation}:${targetLang}:${sourceText}`
+}
+
 export function createInitialTranslationLaneState(meetingId: string): TranslationLaneState {
 	return {
 		meetingId,
 		phase: 'idle',
 		generation: 0,
 		activeCount: 0,
+		activeKeys: new Map(),
 		pending: [],
 		retryingTurnIds: new Set(),
 	}
@@ -97,6 +107,7 @@ export function stepTranslationLaneState(
 					...state,
 					phase: 'idle',
 					generation: state.generation + 1,
+					activeKeys: new Map(),
 					pending: [],
 					retryingTurnIds: new Set(),
 				},
@@ -114,6 +125,14 @@ export function stepTranslationLaneState(
 			for (const turn of input.turns) {
 				if (!input.forceRetranslate && turn.translation) continue
 				if (!shouldTranslateText(turn.text, turn.track, input.settings)) continue
+				const dedupKey = buildTranslationJobKey(
+					state.generation,
+					input.settings.targetLang,
+					turn.text,
+				)
+				if (!input.forceRetranslate && state.activeKeys.get(turn.id) === dedupKey) {
+					continue
+				}
 				const job: TranslationJobSpec = {
 					turnId: turn.id,
 					track: turn.track,
@@ -159,10 +178,18 @@ export function stepTranslationLaneState(
 			const dequeued = state.pending.slice(0, slots)
 			const remaining = state.pending.slice(slots)
 			const nextActive = state.activeCount + dequeued.length
+			const nextActiveKeys = new Map(state.activeKeys)
+			for (const job of dequeued) {
+				nextActiveKeys.set(
+					job.turnId,
+					buildTranslationJobKey(job.generation, job.settings.targetLang, job.sourceText),
+				)
+			}
 			return {
 				state: {
 					...state,
 					activeCount: nextActive,
+					activeKeys: nextActiveKeys,
 					pending: remaining,
 					phase: deriveTranslationLanePhase(
 						nextActive,
@@ -177,6 +204,15 @@ export function stepTranslationLaneState(
 
 		case 'job_finished': {
 			const nextActive = Math.max(0, state.activeCount - 1)
+			const nextActiveKeys = new Map(state.activeKeys)
+			const finishedKey = buildTranslationJobKey(
+				input.job.generation,
+				input.job.settings.targetLang,
+				input.job.sourceText,
+			)
+			if (nextActiveKeys.get(input.job.turnId) === finishedKey) {
+				nextActiveKeys.delete(input.job.turnId)
+			}
 			const nextRetrying = new Set(state.retryingTurnIds)
 			if (input.outcome === 'retry' && input.job.generation === state.generation) {
 				nextRetrying.add(input.job.turnId)
@@ -187,6 +223,7 @@ export function stepTranslationLaneState(
 				state: {
 					...state,
 					activeCount: nextActive,
+					activeKeys: nextActiveKeys,
 					retryingTurnIds: nextRetrying,
 					phase: deriveTranslationLanePhase(nextActive, state.pending.length, nextRetrying.size),
 				},
@@ -502,10 +539,22 @@ export class TranslationWorkerController {
 		sessionEpoch = 0,
 		forceRetranslate = false,
 	): string[] {
+		let effectiveTurns = turns
+		if (!forceRetranslate && turns.length > 0) {
+			const dbTurns = this.opts.timelineStore.getMeeting(meetingId)?.turns
+			if (dbTurns && dbTurns.length > 0) {
+				const byId = new Map(dbTurns.map((t) => [t.id, t] as const))
+				effectiveTurns = turns.filter((t) => {
+					const latest = byId.get(t.id)
+					if (!latest) return false
+					return !(latest.translation && latest.text === t.text)
+				})
+			}
+		}
 		const cur = this.getOrCreateLane(meetingId)
 		const { state, enqueuedTurnIds } = stepTranslationLaneState(cur, {
 			type: 'enqueue_turns',
-			turns,
+			turns: effectiveTurns,
 			settings,
 			sessionEpoch,
 			forceRetranslate,

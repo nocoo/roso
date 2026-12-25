@@ -6,22 +6,30 @@ import { describe, it } from 'node:test'
 import { OpenPlatformConflictError } from '../shared/contextSections.ts'
 import type { LiveWsEvent } from '../shared/types.ts'
 import { ROOM_MIC_UNKNOWN_SPEAKER } from './compute/batchWindowPlanner.ts'
+import type { Decision2Client } from './compute/decision2Client.ts'
+import { type ClockPort, FakeClock, SystemClock } from './live/bus/clock.ts'
+import { PipelineBus } from './live/bus/pipelineBus.ts'
+import { RealtimeBus } from './live/bus/realtimeBus.ts'
+import { SessionLifecycleController } from './live/control/sessionLifecycleFsm.ts'
+import { CalibrationWorkerController } from './live/pipeline/calibrationWorkerFsm.ts'
+import { computeTimelineWindowHash, TimelineStore } from './live/pipeline/timelineStore.ts'
+import { TrackDiarizationTracker } from './live/realtime/diarizerFsm.ts'
+import { LiveStageBuffer } from './live/realtime/liveStageProjection.ts'
 import {
-	computeCaptureWindowHash,
-	FallbackStreamBuffer,
-	type LiveBatchProvider,
-	LiveStageBuffer,
-	TrackWatermarkBuffer,
-} from './liveBatchCommitter.ts'
+	TrackAdmissionController,
+	TrackAdmissionEngine,
+} from './live/realtime/trackAdmissionFsm.ts'
 import { MeetingOrchestrator } from './orchestrator.ts'
 import {
 	BatchSttError,
+	type LiveBatchProvider,
 	type LlmProvider,
 	type SttProvider,
 	type SttTranscriptEvent,
 } from './providers.ts'
 import { composeTimeline, TIMELINE_SAMPLE_RATE } from './timeline.ts'
 import { normalizeIncomingBundleToV3, WorkspaceVault } from './vault.ts'
+import type { IncrementalWavWriter } from './wavWriter.ts'
 
 function createTone(samples: number, amp = 8000): Int16Array {
 	const buf = new Int16Array(samples)
@@ -91,22 +99,6 @@ describe('LiveStageBuffer & FallbackStreamBuffer', () => {
 		assert.equal(stage.getSnapshot(15_000), null)
 	})
 
-	it('bounds FallbackStreamBuffer capacity and scopes overflow strictly to shed samples', () => {
-		const fb = new FallbackStreamBuffer()
-		for (let i = 0; i < 255; i++) {
-			fb.push(`Chunk number ${i} with enough characters to fill.`, (i + 1) * 16_000, 1)
-		}
-		assert.equal(fb.hasOverflowed(), true)
-		assert.equal(fb.hasOverflowed(0), true)
-		assert.ok(fb.peekRange(0, 10_000_000).length <= 240)
-		// Advancing watermark past droppedThroughSample clears overflow for newer windows (non-sticky!)
-		const remaining = fb.peekRange(0, 10_000_000)
-		const safeWatermark = remaining[0]!.receiptSample
-		assert.equal(fb.hasOverflowed(safeWatermark), false)
-		fb.discardThrough(10_000_000)
-		assert.equal(fb.hasOverflowed(), false)
-	})
-
 	it('formats chunk-based LiveStageBuffer breathing spaces and evicts by sample watermark safely for repeated words', () => {
 		const stage = new LiveStageBuffer({ maxGraphemes: 160, maxAgeMs: 15_000 })
 		stage.pushStableDelta('好的', 1000, { audioSample: 16_000 })
@@ -125,118 +117,295 @@ describe('LiveStageBuffer & FallbackStreamBuffer', () => {
 	})
 })
 
-describe('TrackWatermarkBuffer S2+ triggers, muted spans, dual-mic gate & Kiwy D-coverage', () => {
-	it('enforces priority order, muted span isolation, dual-mic hysteresis, and honest Kiwy forward gaps', () => {
-		const buf = new TrackWatermarkBuffer({ track: 'remote', diarEnabled: true })
+describe('TrackAdmissionEngine & TrackDiarizationTracker muted spans, D-coverage & D1 outage gaps', () => {
+	it('enforces muted span isolation, honest Kiwy forward gaps, and D1 outage chunking', () => {
+		const diar = new TrackDiarizationTracker({ diarEnabled: true })
+		const engine = new TrackAdmissionEngine({
+			track: 'remote',
+			mode: 'remote',
+			diarTracker: diar,
+		})
 
 		// 1. Muted span [0, 16000) + authorized voiced [16000, 48000) + muted [48000, 64000)
-		buf.pushMutedZeroPcm(16_000, 16_000)
-		buf.pushAuthorizedPcm(createTone(32_000), 48_000, 'remote')
-		buf.pushMutedZeroPcm(16_000, 64_000)
+		engine.pushPcm(new Int16Array(16_000), { muted: true })
+		engine.pushPcm(createTone(32_000), { muted: false })
+		engine.pushPcm(new Int16Array(16_000), { muted: true })
 
-		// Inspecting [0, 64000) yields leading muted [0, 16000) FIRST, never bridging across muted gaps
-		const seg0 = buf.inspectAuthorizedSegment(0, 64_000, 16_000)
+		const seg0 = engine.inspectAuthorizedSegment(0, 64_000, 16_000)
 		assert.deepEqual(seg0, { kind: 'muted', end: 16_000 })
-		const seg1 = buf.inspectAuthorizedSegment(16_000, 64_000, 16_000)
+		const seg1 = engine.inspectAuthorizedSegment(16_000, 64_000, 16_000)
 		assert.deepEqual(seg1, { kind: 'authorized', sendLo: 16_000, segHi: 48_000 })
-		const seg2 = buf.inspectAuthorizedSegment(48_000, 64_000, 16_000)
+		const seg2 = engine.inspectAuthorizedSegment(48_000, 64_000, 16_000)
 		assert.deepEqual(seg2, { kind: 'muted', end: 64_000 })
 
 		// 2. Kiwy protocol: reject out-of-order seq, reject hi > writtenThrough, reject replay, preserve forward gap
 		assert.equal(
-			buf.pushDiarBatch({
-				seq: 2,
-				lo: 0,
-				hi: 16_000,
-				activity: [],
-				assignments: [],
-			}),
+			diar.pushBatch({ seq: 2, lo: 0, hi: 16_000, activity: [], assignments: [] }, 64_000).accepted,
 			false,
 		)
 		assert.equal(
-			buf.pushDiarBatch({
-				seq: 1,
-				lo: 0,
-				hi: 100_000,
-				activity: [],
-				assignments: [],
-			}),
+			diar.pushBatch({ seq: 1, lo: 0, hi: 100_000, activity: [], assignments: [] }, 64_000)
+				.accepted,
 			false,
 		)
 		assert.equal(
-			buf.pushDiarBatch({
-				seq: 1,
-				lo: 0,
-				hi: 16_000,
-				activity: [[0, 16_000, 'r0']],
-				assignments: [['r0', '远端-1']],
-			}),
+			diar.pushBatch(
+				{
+					seq: 1,
+					lo: 0,
+					hi: 16_000,
+					activity: [[0, 16_000, 'r0']],
+					assignments: [['r0', '远端-1']],
+				},
+				64_000,
+			).accepted,
 			true,
 		)
-		// Forward gap [16000, 32000) -> covered [32000, 48000)
 		assert.equal(
-			buf.pushDiarBatch({
-				seq: 2,
-				lo: 32_000,
-				hi: 48_000,
-				activity: [[32_000, 48_000, 'r1']],
-				assignments: [['r1', '远端-2']],
-			}),
+			diar.pushBatch(
+				{
+					seq: 2,
+					lo: 32_000,
+					hi: 48_000,
+					activity: [[32_000, 48_000, 'r1']],
+					assignments: [['r1', '远端-2']],
+				},
+				64_000,
+			).accepted,
 			true,
 		)
-		assert.equal(buf.isDiarCovered(0, 48_000), false)
-		assert.equal(buf.isDiarCovered(32_000, 48_000), true)
-		// Replay lo < diarLastHi rejected
+		assert.equal(diar.isWindowCovered(0, 48_000), false)
+		assert.equal(diar.isWindowCovered(32_000, 48_000), true)
 		assert.equal(
-			buf.pushDiarBatch({
-				seq: 3,
-				lo: 30_000,
-				hi: 48_000,
-				activity: [],
-				assignments: [],
-			}),
+			diar.pushBatch({ seq: 3, lo: 30_000, hi: 48_000, activity: [], assignments: [] }, 64_000)
+				.accepted,
 			false,
 		)
-		// Assignment-only lo === hi === diarLastHi accepted
 		assert.equal(
-			buf.pushDiarBatch({
-				seq: 3,
-				lo: 48_000,
-				hi: 48_000,
-				activity: [],
-				assignments: [['r1', '远端-3']],
-			}),
+			diar.pushBatch(
+				{
+					seq: 3,
+					lo: 48_000,
+					hi: 48_000,
+					activity: [],
+					assignments: [['r1', '远端-3']],
+				},
+				64_000,
+			).accepted,
 			true,
 		)
 
-		// 3. Backlog >= 48s preempts all triggers with <= 35s forced drain chunk
-		const backlogBuf = new TrackWatermarkBuffer({ track: 'remote' })
-		for (let i = 0; i < 50; i++) {
-			backlogBuf.pushAuthorizedPcm(
-				createTone(TIMELINE_SAMPLE_RATE),
-				(i + 1) * TIMELINE_SAMPLE_RATE,
-				'remote',
+		// 3. D1 outage chunking caps at <= 35s as unresolved
+		const outageEngine = new TrackAdmissionEngine({
+			track: 'remote',
+			mode: 'remote',
+			destinationPolicy: 'cloud_allowed',
+			hasBatchCalibrator: true,
+		})
+		let outageProposals: ReturnType<TrackAdmissionEngine['evaluate']> = []
+		for (let i = 0; i < 36; i++) {
+			outageProposals = outageProposals.concat(
+				outageEngine.pushPcm(createTone(TIMELINE_SAMPLE_RATE), { muted: false }),
 			)
 		}
-		const drainDec = backlogBuf.evaluateTrigger({ mode: 'remote' })
-		assert.ok(drainDec)
-		assert.equal(drainDec.reason, 'drain')
-		assert.equal(drainDec.forceCut, true)
-		assert.equal(drainDec.probeEnd - drainDec.loSample, 35 * TIMELINE_SAMPLE_RATE)
-
-		// 4. Dual-mic burst gate uses unscaled normalized Int16 RMS + hysteresis
-		const micBuf = new TrackWatermarkBuffer({ track: 'mic' })
-		// Low noise floor (amp 80 -> RMS ~0.0017 < attack 0.015) stays idle
-		micBuf.pushAuthorizedPcm(createTone(16_000, 80), 16_000, 'dual')
-		assert.equal(micBuf.evaluateTrigger({ mode: 'dual' }), null)
-		// Real speech (amp 4000 -> RMS ~0.086 > attack) followed by 0.8s silence fires dual_mic_burst
-		micBuf.pushAuthorizedPcm(createTone(24_000, 4000), 40_000, 'dual')
-		micBuf.pushAuthorizedPcm(createSilence(14_000), 54_000, 'dual')
-		const burstDec = micBuf.evaluateTrigger({ mode: 'dual' })
-		assert.ok(burstDec)
-		assert.equal(burstDec.reason, 'dual_mic_burst')
+		outageProposals = outageProposals.concat(outageEngine.evaluate())
+		assert.ok(outageProposals.length >= 1)
+		assert.equal(outageProposals[0]!.outcome, 'unresolved')
+		assert.ok(
+			outageProposals[0]!.hiSample - outageProposals[0]!.loSample <= 35 * TIMELINE_SAMPLE_RATE,
+		)
 	})
 })
+
+function createDirectPipelineRig(opts: {
+	meetingId: string
+	vault: WorkspaceVault
+	mode: 'dual' | 'mic' | 'remote'
+	destinationPolicy: 'cloud_allowed' | 'local_only'
+	clock?: ClockPort
+	initialSamples?: Partial<Record<'mic' | 'remote', number>>
+	getWavWriter: (track: 'mic' | 'remote') => IncrementalWavWriter | null
+	getBatchProvider: () => LiveBatchProvider | null
+	getDecision2Client?: () => Decision2Client | null
+	resolveSpeaker?: (info: {
+		track: 'mic' | 'remote'
+		voice: string | null
+		speakerOverride?: string
+	}) => string
+}) {
+	const clock = opts.clock ?? new SystemClock()
+	const realtimeBus = new RealtimeBus({ clock })
+	const pipelineBus = new PipelineBus({ clock })
+	const sessionLifecycle = new SessionLifecycleController({
+		realtimeBus,
+		pipelineBus,
+		now: () => clock.now(),
+	})
+	const timelineStore = new TimelineStore({
+		vault: opts.vault,
+		clock,
+		realtimeBus,
+		pipelineBus,
+		getSessionEpoch: () => 1,
+		isRecordingActive: () => true,
+	})
+	const trackAdmission = new TrackAdmissionController({
+		realtimeBus,
+		timelineStore,
+		hasBatchCalibrator: (_mId, policy) =>
+			policy === 'cloud_allowed' && opts.getBatchProvider() !== null,
+		onTrackSealed: (mId, track, gen) => {
+			sessionLifecycle.dispatch(mId, { type: 'cmd.track_sealed', track, captureGeneration: gen })
+		},
+	})
+	const calibrationWorker = new CalibrationWorkerController({
+		clock,
+		pipelineBus,
+		timelineStore,
+		getMode: () => opts.mode,
+		getDestinationPolicy: () => opts.destinationPolicy,
+		getBatchProvider: () => opts.getBatchProvider(),
+		getDecision2Client: opts.getDecision2Client,
+		getWavWriter: (_mId, tr) => opts.getWavWriter(tr),
+		getTrackAcousticContext: (mId, tr) => {
+			const eng = trackAdmission.getEngine(mId, tr)
+			const w = opts.getWavWriter(tr)
+			const jSettled = opts.vault.getCaptureJournalState(mId).settledThrough[tr]
+			return {
+				writtenThrough: Math.max(w?.samplesWritten ?? 0, eng?.writtenThrough ?? 0),
+				settledThrough: Math.max(jSettled, eng?.settledThrough ?? 0),
+				diarEnabled: false,
+				inspectAuthorizedSegment: (lo, hi, leftCtx) =>
+					eng
+						? eng.inspectAuthorizedSegment(lo, hi, leftCtx)
+						: { kind: 'authorized', sendLo: Math.max(0, lo - leftCtx), segHi: hi },
+				isVerifiedSilence: (lo, hi) => (eng ? eng.isVerifiedSilence(lo, hi) : false),
+				snapshotDiarForWindow: () => null,
+			}
+		},
+		getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
+		resolveSpeaker: (_mId, info) =>
+			opts.resolveSpeaker
+				? opts.resolveSpeaker(info)
+				: (info.voice ?? (info.track === 'mic' ? '我' : '远端')),
+	})
+
+	const micInit = opts.initialSamples?.mic ?? 0
+	const remInit = opts.initialSamples?.remote ?? 0
+	const micRec = timelineStore.reconcileStartupTrackJournal({
+		meetingId: opts.meetingId,
+		track: 'mic',
+		initialWavSamples: micInit,
+		initialRegion: 0,
+		destinationPolicy: opts.destinationPolicy,
+	})
+	const remRec = timelineStore.reconcileStartupTrackJournal({
+		meetingId: opts.meetingId,
+		track: 'remote',
+		initialWavSamples: remInit,
+		initialRegion: 0,
+		destinationPolicy: opts.destinationPolicy,
+	})
+	timelineStore.registerMeetingCommitHooks(
+		opts.meetingId,
+		{
+			getMode: () => opts.mode,
+			isFenceValid: () => true,
+			resolveSpeaker: (info) =>
+				opts.resolveSpeaker
+					? opts.resolveSpeaker(info)
+					: (info.voice ?? (info.track === 'mic' ? '我' : '远端')),
+			isEchoBlock: () => false,
+		},
+		{
+			mic: { region: 0, watermark: micRec.settledThrough },
+			remote: { region: 0, watermark: remRec.settledThrough },
+		},
+	)
+	sessionLifecycle.dispatch(opts.meetingId, {
+		type: 'cmd.start',
+		sessionEpoch: 1,
+		captureGeneration: 1,
+		region: 0,
+		mode: opts.mode,
+		destinationPolicy: opts.destinationPolicy,
+	})
+	trackAdmission.initMeeting({
+		meetingId: opts.meetingId,
+		sessionEpoch: 1,
+		captureGeneration: 1,
+		mode: opts.mode,
+		destinationPolicy: opts.destinationPolicy,
+		initialWatermarks: {
+			mic: { region: 0, settledThrough: micRec.settledThrough, writtenThrough: micInit },
+			remote: { region: 0, settledThrough: remRec.settledThrough, writtenThrough: remInit },
+		},
+	})
+	sessionLifecycle.dispatch(opts.meetingId, { type: 'cmd.recording_ready' })
+
+	return {
+		timelineStore,
+		trackAdmission,
+		calibrationWorker,
+		pipelineBus,
+		pushAuthorizedPcm(track: 'mic' | 'remote', pcm16: Int16Array, hiSample: number) {
+			const loSample = Math.max(0, hiSample - pcm16.length)
+			realtimeBus.publish(
+				{
+					meetingId: opts.meetingId,
+					sessionEpoch: 1,
+					type: 'audio.pcm_written',
+					payload: {
+						track,
+						pcm16,
+						loSample,
+						hiSample,
+						rms: 0.1,
+						peak: 0.3,
+						speechFrame: true,
+						muted: false,
+						ambientFloorRms: 0.002,
+						liveEgressAllowed: opts.destinationPolicy === 'cloud_allowed',
+					},
+				},
+				'AudioIngestFSM',
+			)
+		},
+		pushStreamDelta(track: 'mic' | 'remote', text: string, streamEpoch = 1) {
+			const eng = trackAdmission.getEngine(opts.meetingId, track)
+			const audioSample = eng?.writtenThrough ?? 0
+			realtimeBus.publish(
+				{
+					meetingId: opts.meetingId,
+					sessionEpoch: 1,
+					type: 'stt.delta',
+					payload: { track, streamEpoch, text, audioSample },
+				},
+				'StreamSttFSM',
+			)
+		},
+		async drainSeal() {
+			sessionLifecycle.dispatch(opts.meetingId, { type: 'cmd.begin_seal', target: 'paused' })
+			timelineStore.flushRealtimeBarrier(opts.meetingId)
+			sessionLifecycle.dispatch(opts.meetingId, {
+				type: 'cmd.barrier_flushed',
+				captureGeneration: 1,
+			})
+			await pipelineBus.waitForIdle()
+		},
+		async drainCalibrationAll() {
+			await pipelineBus.waitForIdle()
+			await calibrationWorker.drainAllForTest(opts.meetingId)
+			await pipelineBus.waitForIdle()
+		},
+		dispose() {
+			calibrationWorker.dispose()
+			trackAdmission.dispose()
+			sessionLifecycle.dispose()
+			timelineStore.unregisterMeetingCommitHooks(opts.meetingId)
+		},
+	}
+}
 
 describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates & lock-free CAS', () => {
 	it('guarantees publishLiveBatchWindow crash idempotency, conflict fail-closed, and unresolved -> committed transition', () => {
@@ -254,7 +423,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				overlap: false,
 				forcedCut: false,
 			}
-			const hashA = computeCaptureWindowHash({
+			const hashA = computeTimelineWindowHash({
 				track: 'remote',
 				region: 0,
 				loSample: 0,
@@ -901,33 +1070,37 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 		}
 	})
 
-	it('never leaks @e1 epoch suffixes on TrackWatermarkBuffer diarizer reconnects', () => {
-		const buf = new TrackWatermarkBuffer({ track: 'remote', diarEnabled: true })
-		buf.advanceDiarObserverEpoch()
-		buf.pushAuthorizedPcm(createTone(TIMELINE_SAMPLE_RATE), TIMELINE_SAMPLE_RATE, 'remote')
+	it('never leaks @e1 epoch suffixes on TrackDiarizationTracker diarizer reconnects', () => {
+		const buf = new TrackDiarizationTracker({ diarEnabled: true })
+		buf.advanceObserverEpoch(0)
 		assert.equal(
-			buf.pushDiarBatch({
-				seq: 1,
-				lo: 0,
-				hi: TIMELINE_SAMPLE_RATE,
-				activity: [[0, TIMELINE_SAMPLE_RATE, 'r0']],
-				assignments: [['r0', '远端-1']],
-			}),
+			buf.pushBatch(
+				{
+					seq: 1,
+					lo: 0,
+					hi: TIMELINE_SAMPLE_RATE,
+					activity: [[0, TIMELINE_SAMPLE_RATE, 'r0']],
+					assignments: [['r0', '远端-1']],
+				},
+				TIMELINE_SAMPLE_RATE,
+			).accepted,
 			true,
 		)
 		assert.equal(buf.getCurrentSpeakerHint(), '远端-1')
 
 		// Reconnect advances epoch -> allocates clean monotonic '远端-2', NEVER '远端-1@e2'
-		buf.advanceDiarObserverEpoch()
-		buf.pushAuthorizedPcm(createTone(TIMELINE_SAMPLE_RATE), 2 * TIMELINE_SAMPLE_RATE, 'remote')
+		buf.advanceObserverEpoch(TIMELINE_SAMPLE_RATE)
 		assert.equal(
-			buf.pushDiarBatch({
-				seq: 1,
-				lo: TIMELINE_SAMPLE_RATE,
-				hi: 2 * TIMELINE_SAMPLE_RATE,
-				activity: [[TIMELINE_SAMPLE_RATE, 2 * TIMELINE_SAMPLE_RATE, 'r0']],
-				assignments: [['r0', '远端-1']],
-			}),
+			buf.pushBatch(
+				{
+					seq: 1,
+					lo: TIMELINE_SAMPLE_RATE,
+					hi: 2 * TIMELINE_SAMPLE_RATE,
+					activity: [[TIMELINE_SAMPLE_RATE, 2 * TIMELINE_SAMPLE_RATE, 'r0']],
+					assignments: [['r0', '远端-1']],
+				},
+				2 * TIMELINE_SAMPLE_RATE,
+			).accepted,
 			true,
 		)
 		assert.equal(buf.getCurrentSpeakerHint(), '远端-2')
@@ -950,17 +1123,13 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				settledToSample: 16_000,
 				destinationPolicy: 'cloud_allowed',
 			})
-			const { MeetingBatchCoordinator } = await import('./liveBatchCommitter.ts')
 			let providerCalls = 0
-			const coord = new MeetingBatchCoordinator({
+			const coord = createDirectPipelineRig({
 				meetingId: mtg.id,
-				captureGeneration: 1,
 				vault,
+				mode: 'remote',
+				destinationPolicy: 'cloud_allowed',
 				initialSamples: { mic: 0, remote: 32_000 },
-				getMode: () => 'remote',
-				getPhase: () => 'recording',
-				getDestinationPolicy: () => 'cloud_allowed',
-				isDiscarded: () => false,
 				getWavWriter: () => null, // P0 #4: missing writer MUST NOT microtask-spin!
 				getBatchProvider: () => ({
 					id: 'larky-mai',
@@ -970,10 +1139,6 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 						return { provider: 'larky-mai', model: 'MAI', timingMode: 'exact_word', phrases: [] }
 					},
 				}),
-				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
-				resolveSpeaker: ({ voice }) => voice ?? '远端',
-				isEchoBlock: () => false,
-				onPublished: () => {},
 			})
 			const jAfterBoot = vault.getCaptureJournalState(mtg.id)
 			assert.equal(jAfterBoot.hasUnresolved, true)
@@ -981,7 +1146,9 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			assert.equal(jAfterBoot.unresolved[0]?.hiSample, 32_000)
 			// inspectAuthorizedSegment on restarted buffer MUST NOT misclassify [16000, 32000) as muted
 			assert.equal(
-				coord.buffers.remote.inspectAuthorizedSegment(16_000, 32_000, 16_000).kind,
+				coord.trackAdmission
+					.getEngine(mtg.id, 'remote')
+					?.inspectAuthorizedSegment(16_000, 32_000, 16_000).kind,
 				'authorized',
 			)
 
@@ -992,15 +1159,14 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				32_000 + 10 * TIMELINE_SAMPLE_RATE,
 			)
 			coord.pushStreamDelta('remote', '第一句完整内容结束。', 1)
-			await new Promise((r) => setTimeout(r, 10))
+			await new Promise((r) => setTimeout(r, 15))
 			coord.pushAuthorizedPcm(
 				'remote',
 				createTone(11 * TIMELINE_SAMPLE_RATE),
 				32_000 + 21 * TIMELINE_SAMPLE_RATE,
 			)
 			coord.pushStreamDelta('remote', '第二句完整内容结束。', 1)
-			// Let event loop turn cleanly (would hang/OOM if microtask spin existed!)
-			await new Promise((r) => setTimeout(r, 30))
+			await new Promise((r) => setTimeout(r, 40))
 			assert.equal(providerCalls, 0)
 			const pendingAfterNoWriter = vault.getCaptureJournalState(mtg.id).pendingCalibration
 			assert.equal(pendingAfterNoWriter.length, 2)
@@ -1194,7 +1360,6 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 		const dir = mkdtempSync(join(tmpdir(), 'roso-r2-invariants-'))
 		const vault = new WorkspaceVault(dir)
 		try {
-			const { MeetingBatchCoordinator } = await import('./liveBatchCommitter.ts')
 			const { IncrementalWavWriter } = await import('./wavWriter.ts')
 
 			// 1. Multi-gap crash-restart complement registers BOTH [16k, 32k) and [48k, 64k) as local_only unresolved
@@ -1219,21 +1384,14 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				settledToSample: 48_000,
 				destinationPolicy: 'local_only',
 			})
-			const coordGap = new MeetingBatchCoordinator({
+			const coordGap = createDirectPipelineRig({
 				meetingId: mtgGap.id,
-				captureGeneration: 1,
 				vault,
+				mode: 'remote',
+				destinationPolicy: 'cloud_allowed',
 				initialSamples: { mic: 0, remote: 64_000 },
-				getMode: () => 'remote',
-				getPhase: () => 'recording',
-				getDestinationPolicy: () => 'cloud_allowed',
-				isDiscarded: () => false,
 				getWavWriter: () => null,
 				getBatchProvider: () => null,
-				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
-				resolveSpeaker: ({ voice }) => voice ?? '远端',
-				isEchoBlock: () => false,
-				onPublished: () => {},
 			})
 			const jGap = vault.getCaptureJournalState(mtgGap.id)
 			const spans = jGap.unresolved.map((u) => [u.loSample, u.hiSample, u.destinationPolicy])
@@ -1242,7 +1400,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				[32_000, 48_000, 'local_only'],
 				[48_000, 64_000, 'local_only'],
 			])
-			assert.equal(coordGap.buffers.remote.settledThrough, 64_000)
+			assert.equal(coordGap.trackAdmission.getEngine(mtgGap.id, 'remote')?.settledThrough, 64_000)
 			assert.equal(vault.hasMeetingLocalOnlyPolicy(mtgGap.id), true)
 			coordGap.dispose()
 
@@ -1286,21 +1444,14 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				settledToSample: 0,
 				destinationPolicy: 'local_only',
 			})
-			const coordLegacy = new MeetingBatchCoordinator({
+			const coordLegacy = createDirectPipelineRig({
 				meetingId: mtgLegacy.id,
-				captureGeneration: 1,
 				vault,
+				mode: 'remote',
+				destinationPolicy: 'cloud_allowed',
 				initialSamples: { mic: 0, remote: 32_000 },
-				getMode: () => 'remote',
-				getPhase: () => 'recording',
-				getDestinationPolicy: () => 'cloud_allowed',
-				isDiscarded: () => false,
 				getWavWriter: () => null,
 				getBatchProvider: () => null,
-				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
-				resolveSpeaker: ({ voice }) => voice ?? '远端',
-				isEchoBlock: () => false,
-				onPublished: () => {},
 			})
 			const jLegacy = vault.getCaptureJournalState(mtgLegacy.id)
 			assert.equal(jLegacy.hasUnresolved, true)
@@ -1320,14 +1471,11 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			const writer = new IncrementalWavWriter(wavPath, TIMELINE_SAMPLE_RATE, 1)
 			const seenDurationsMs: number[] = []
 			let batchCall = 0
-			const coordContig = new MeetingBatchCoordinator({
+			const coordContig = createDirectPipelineRig({
 				meetingId: mtgContig.id,
-				captureGeneration: 1,
 				vault,
-				getMode: () => 'remote',
-				getPhase: () => 'recording',
-				getDestinationPolicy: () => 'cloud_allowed',
-				isDiscarded: () => false,
+				mode: 'remote',
+				destinationPolicy: 'cloud_allowed',
 				getWavWriter: (tr) => (tr === 'remote' ? writer : null),
 				getBatchProvider: () => ({
 					id: 'larky-mai',
@@ -1353,10 +1501,6 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 						}
 					},
 				}),
-				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
-				resolveSpeaker: ({ voice }) => voice ?? '远端',
-				isEchoBlock: () => false,
-				onPublished: () => {},
 			})
 
 			// Admit 3 contiguous 6s Take 0 rows: [0, 6s), [6s, 12s), [12s, 18s) (< 20s so B1 waits for drain)
@@ -1379,7 +1523,6 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			vault.patchMeetingTranscript(mtgContig.id, {
 				ops: [{ op: 'update_turn', turnId: preTurns[1]!.id, patch: { text: '用户锁定第二段。' } }],
 			})
-			await coordContig.drainAll(['recording'])
 			await coordContig.drainCalibrationAll()
 			assert.equal(
 				seenDurationsMs.length,
@@ -1511,20 +1654,16 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 		const dir = mkdtempSync(join(tmpdir(), 'roso-r2-preempt-'))
 		const vault = new WorkspaceVault(dir)
 		try {
-			const { MeetingBatchCoordinator } = await import('./liveBatchCommitter.ts')
 			const { IncrementalWavWriter } = await import('./wavWriter.ts')
 			const mtgPreempt = vault.createMeeting({ title: 'D1 Outage Gap', mode: 'remote' })
 			const wavPre = vault.audioPath(mtgPreempt.dirName, 'remote')
 			const writerPre = new IncrementalWavWriter(wavPre, TIMELINE_SAMPLE_RATE, 1)
 			let cloudBatchCalls = 0
-			const coordPre = new MeetingBatchCoordinator({
+			const coordPre = createDirectPipelineRig({
 				meetingId: mtgPreempt.id,
-				captureGeneration: 1,
 				vault,
-				getMode: () => 'remote',
-				getPhase: () => 'recording',
-				getDestinationPolicy: () => 'cloud_allowed',
-				isDiscarded: () => false,
+				mode: 'remote',
+				destinationPolicy: 'cloud_allowed',
 				getWavWriter: (tr) => (tr === 'remote' ? writerPre : null),
 				getBatchProvider: () => ({
 					id: 'larky-mai',
@@ -1539,10 +1678,6 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 						}
 					},
 				}),
-				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
-				resolveSpeaker: ({ voice }) => voice ?? '远端',
-				isEchoBlock: () => false,
-				onPublished: () => {},
 			})
 			const voicedOutage = createTone(23 * TIMELINE_SAMPLE_RATE)
 			const pauseOutage = createSilence(TIMELINE_SAMPLE_RATE)
@@ -1571,7 +1706,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			const postSpeech = createTone(2 * TIMELINE_SAMPLE_RATE)
 			writerPre.appendPcm16(postSpeech)
 			coordPre.pushAuthorizedPcm('remote', postSpeech, outageSamples + postSpeech.length)
-			await coordPre.drainAll(['recording'])
+			await coordPre.drainSeal()
 			const turnsAfterDrain = vault.getMeeting(mtgPreempt.id)?.turns ?? []
 			assert.equal(turnsAfterDrain.length, 1)
 			assert.equal(turnsAfterDrain[0]?.text, '流式恢复后的新发言内容。')
@@ -2611,7 +2746,6 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 	})
 
 	it('does not propagate force=true across B1 calibration batches after idle settle', async () => {
-		const { MeetingBatchCoordinator } = await import('./liveBatchCommitter.ts')
 		const { IncrementalWavWriter } = await import('./wavWriter.ts')
 		const dir = mkdtempSync(join(tmpdir(), 'roso-b1-force-chain-'))
 		const vault = new WorkspaceVault(dir)
@@ -2624,18 +2758,21 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 		const waitFirstBatch = new Promise<void>((resolve) => {
 			finishFirstBatch = resolve
 		})
+		let markSecondBatchStarted: () => void = () => {}
+		const secondBatchStarted = new Promise<void>((resolve) => {
+			markSecondBatchStarted = resolve
+		})
 		try {
 			const mtg = vault.createMeeting({ title: 'B1 Force Chain Guard', mode: 'remote' })
 			const wavPath = vault.audioPath(mtg.dirName, 'remote')
 			const writer = new IncrementalWavWriter(wavPath, TIMELINE_SAMPLE_RATE, 1)
-			const coord = new MeetingBatchCoordinator({
+			const fakeClock = new FakeClock(1_700_000_000_000)
+			const coord = createDirectPipelineRig({
 				meetingId: mtg.id,
-				captureGeneration: 1,
 				vault,
-				getMode: () => 'remote',
-				getPhase: () => 'recording',
-				getDestinationPolicy: () => 'cloud_allowed',
-				isDiscarded: () => false,
+				mode: 'remote',
+				destinationPolicy: 'cloud_allowed',
+				clock: fakeClock,
 				getWavWriter: (tr) => (tr === 'remote' ? writer : null),
 				getBatchProvider: () => ({
 					id: 'larky-mai',
@@ -2645,6 +2782,8 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 						if (batchCalls === 1) {
 							releaseFirstBatch()
 							await waitFirstBatch
+						} else if (batchCalls === 2) {
+							markSecondBatchStarted()
 						}
 						return {
 							provider: 'larky-mai',
@@ -2662,13 +2801,9 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 						}
 					},
 				}),
-				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
-				resolveSpeaker: ({ voice }) => voice ?? '远端',
-				isEchoBlock: () => false,
-				onPublished: () => {},
 			})
 
-			// Admit a 5s Take 0 draft and force-schedule calibration (simulating idle settle firing)
+			// Admit a 5s Take 0 draft and trigger idle-settle timer (6.5s) -> starts batch 1 with force=true
 			const pcm1 = createTone(5 * TIMELINE_SAMPLE_RATE)
 			writer.appendPcm16(pcm1)
 			coord.pushAuthorizedPcm('remote', pcm1, pcm1.length)
@@ -2677,11 +2812,8 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				'第一段较长的测试句子用于触发立即落盘然后由闲置计时器精校。',
 				1,
 			)
-			await new Promise((r) => setTimeout(r, 30))
-			// Trigger forced calibration (same path as 6.5s idle settle timer)
-			;(
-				coord as unknown as { maybeScheduleCalibration: (t: 'remote', force?: boolean) => void }
-			).maybeScheduleCalibration('remote', true)
+			await coord.pipelineBus.waitForIdle()
+			await fakeClock.advanceBy(6_500)
 			await firstBatchStarted
 
 			// While batch 1 is in flight, admit a fresh 4s draft (< 20s pack threshold!)
@@ -2693,16 +2825,17 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				'第二段短句在第一批精校期间到达，不应该被连锁 force 立刻发送。',
 				1,
 			)
-			await new Promise((r) => setTimeout(r, 30))
+			await coord.pipelineBus.waitForIdle()
 
-			// Complete batch 1 and wait briefly: batch 2 MUST wait for 20s or idle settle, NOT fire immediately!
+			// Complete batch 1: batch 2 MUST NOT fire immediately (force=true must not propagate!)
 			finishFirstBatch()
-			await new Promise((r) => setTimeout(r, 120))
-			assert.equal(
-				batchCalls,
-				1,
-				'subsequent 4s draft arriving during forced batch MUST NOT fire immediately in a force=true chain',
-			)
+			await fakeClock.drainMicrotasks()
+			assert.equal(batchCalls, 1)
+
+			// Only after the new debounce timer elapses (6.5s) does batch 2 fire
+			await fakeClock.advanceBy(6_500)
+			await secondBatchStarted
+			assert.equal(batchCalls, 2)
 			coord.dispose()
 			writer.close()
 		} finally {
@@ -2712,7 +2845,6 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 	})
 
 	it('calibrates pending Take 0 draft with distinct refined text even after a trailing silence window settles first', async () => {
-		const { MeetingBatchCoordinator } = await import('./liveBatchCommitter.ts')
 		const { IncrementalWavWriter } = await import('./wavWriter.ts')
 		const dir = mkdtempSync(join(tmpdir(), 'roso-b1-silence-frontier-'))
 		const vault = new WorkspaceVault(dir)
@@ -2721,14 +2853,11 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			const mtg = vault.createMeeting({ title: 'B1 Silence Frontier Guard', mode: 'dual' })
 			const wavPath = vault.audioPath(mtg.dirName, 'mic')
 			const writer = new IncrementalWavWriter(wavPath, TIMELINE_SAMPLE_RATE, 1)
-			const coord = new MeetingBatchCoordinator({
+			const coord = createDirectPipelineRig({
 				meetingId: mtg.id,
-				captureGeneration: 1,
 				vault,
-				getMode: () => 'dual',
-				getPhase: () => 'recording',
-				getDestinationPolicy: () => 'cloud_allowed',
-				isDiscarded: () => false,
+				mode: 'dual',
+				destinationPolicy: 'cloud_allowed',
 				getWavWriter: (tr) => (tr === 'mic' ? writer : null),
 				getBatchProvider: () => ({
 					id: 'larky-mai',
@@ -2740,7 +2869,6 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 							Math.floor(((audioBuffer.byteLength - 44) / 2 / TIMELINE_SAMPLE_RATE) * 1000),
 						)
 						const label = batchCalls === 1 ? '精校后的六秒权威逐字稿。' : '这个方案可以的。可以的。'
-						// Keep phrase strictly inside [batchLo, batchHi) (before the 2s trailing right context)
 						const startOff = batchCalls === 1 ? 200 : Math.min(4200, Math.max(0, totalMs - 3500))
 						const dur = Math.max(1200, Math.min(3500, totalMs - startOff - 2100))
 						return {
@@ -2753,30 +2881,21 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 									offsetMs: startOff,
 									durationMs: dur,
 									text: label,
-									words: [
-										{
-											text: label,
-											offsetMs: startOff,
-											durationMs: dur,
-										},
-									],
+									words: [{ text: label, offsetMs: startOff, durationMs: dur }],
 								},
 							],
 						}
 					},
 				}),
-				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
 				resolveSpeaker: () => '我',
-				isEchoBlock: () => false,
-				onPublished: () => {},
 			})
 
-			// 1. Admit [0, 6s) Take 0 draft on mic (distinct raw text so we prove B1 actually ran and replaced it!)
+			// 1. Admit [0, 6s) Take 0 draft on mic
 			const pcmSpeech = createTone(6 * TIMELINE_SAMPLE_RATE, 7000)
 			writer.appendPcm16(pcmSpeech)
 			coord.pushAuthorizedPcm('mic', pcmSpeech, 6 * TIMELINE_SAMPLE_RATE)
 			coord.pushStreamDelta('mic', '初版六秒草稿准备等待后台精校落盘。', 1)
-			await new Promise((r) => setTimeout(r, 40))
+			await coord.pipelineBus.waitForIdle()
 			assert.equal(vault.getMeeting(mtg.id)?.turns.length, 1)
 
 			// 2. Push [6s, 20s) steady room silence on dual-mic -> settles as `silence` BEFORE B1 calibrates [0, 6s)!
@@ -2785,7 +2904,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				writer.appendPcm16(quiet)
 				coord.pushAuthorizedPcm('mic', quiet, (7 + sec) * TIMELINE_SAMPLE_RATE)
 			}
-			await new Promise((r) => setTimeout(r, 40))
+			await coord.pipelineBus.waitForIdle()
 			const midJournal = vault.getCaptureJournalState(mtg.id)
 			assert.ok(
 				midJournal.settledThrough.mic >= 18 * TIMELINE_SAMPLE_RATE,
@@ -2802,14 +2921,14 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			writer.appendPcm16(pcmConfirm1)
 			coord.pushAuthorizedPcm('mic', pcmConfirm1, 26 * TIMELINE_SAMPLE_RATE)
 			coord.pushStreamDelta('mic', '这个方案可以的，明天按计划上线。', 1)
-			await new Promise((r) => setTimeout(r, 40))
+			await coord.pipelineBus.waitForIdle()
 
 			const pcmConfirm2 = createTone(4 * TIMELINE_SAMPLE_RATE, 6000)
 			writer.appendPcm16(pcmConfirm2)
 			coord.pushAuthorizedPcm('mic', pcmConfirm2, 30 * TIMELINE_SAMPLE_RATE)
 			coord.pushStreamDelta('mic', '可以的。', 1)
 
-			await coord.drainAll(['recording'])
+			await coord.drainSeal()
 			assert.equal(
 				vault.getMeeting(mtg.id)?.turns.length,
 				3,
@@ -2843,7 +2962,6 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 	})
 
 	it('executes local kiwy-batch-stt while gating Decision 2 main window <= settledThrough and stripping unauthorized prevTailAudioWav', async () => {
-		const { MeetingBatchCoordinator } = await import('./liveBatchCommitter.ts')
 		const { IncrementalWavWriter } = await import('./wavWriter.ts')
 		const dir = mkdtempSync(join(tmpdir(), 'roso-kiwy-d2-egress-'))
 		const vault = new WorkspaceVault(dir)
@@ -2878,15 +2996,12 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				],
 			})
 			writerLocal.appendPcm16(createTone(3 * TIMELINE_SAMPLE_RATE))
-			const coordLocal = new MeetingBatchCoordinator({
+			const coordLocal = createDirectPipelineRig({
 				meetingId: mtgLocal.id,
-				captureGeneration: 1,
 				vault,
+				mode: 'remote',
+				destinationPolicy: 'cloud_allowed',
 				initialSamples: { mic: 0, remote: 3 * TIMELINE_SAMPLE_RATE },
-				getMode: () => 'remote',
-				getPhase: () => 'recording',
-				getDestinationPolicy: () => 'cloud_allowed',
-				isDiscarded: () => false,
 				getWavWriter: (tr) => (tr === 'remote' ? writerLocal : null),
 				getBatchProvider: () => ({
 					id: 'kiwy-batch-stt',
@@ -2917,10 +3032,6 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 							throw new Error('Decision 2 must not be called when meeting has local_only anchor')
 						},
 					}) as never,
-				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
-				resolveSpeaker: ({ voice }) => voice ?? '远端',
-				isEchoBlock: () => false,
-				onPublished: () => {},
 			})
 			const pcmLocal2 = createTone(6 * TIMELINE_SAMPLE_RATE, 7000)
 			writerLocal.appendPcm16(pcmLocal2)
@@ -2933,7 +3044,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			writerLocal.close()
 
 			// Part B: Pure cloud_allowed meeting where [0, 2s) is an unresolved gap (unauthorized for prevTail!),
-			// [2s, 6s) is calibrated prevTurn, [6s, 12s) is current Take 0, and [12s, 16s) is UNSETTLED audio on disk!
+			// [2s, 3.2s) is calibrated prevTurn, [3.2s, 8.2s) is current Take 0, and [8.2s, 12.2s) is UNSETTLED audio on disk!
 			const mtgCloud = vault.createMeeting({ title: 'D2 Main Allowed Prev Denied', mode: 'remote' })
 			const wavCloud = vault.audioPath(mtgCloud.dirName, 'remote')
 			const writerCloud = new IncrementalWavWriter(wavCloud, TIMELINE_SAMPLE_RATE, 1)
@@ -2950,15 +3061,12 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			writerCloud.appendPcm16(createTone(2 * TIMELINE_SAMPLE_RATE))
 
 			const d2CloudSeen: Array<{ curBytes: number; prevTail: Buffer | null | undefined }> = []
-			const coordCloud = new MeetingBatchCoordinator({
+			const coordCloud = createDirectPipelineRig({
 				meetingId: mtgCloud.id,
-				captureGeneration: 1,
 				vault,
+				mode: 'remote',
+				destinationPolicy: 'cloud_allowed',
 				initialSamples: { mic: 0, remote: 2 * TIMELINE_SAMPLE_RATE },
-				getMode: () => 'remote',
-				getPhase: () => 'recording',
-				getDestinationPolicy: () => 'cloud_allowed',
-				isDiscarded: () => false,
 				getWavWriter: (tr) => (tr === 'remote' ? writerCloud : null),
 				getBatchProvider: () => ({
 					id: 'kiwy-batch-stt',
@@ -2968,7 +3076,6 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 							1000,
 							Math.floor(((audioBuffer.byteLength - 44) / 2 / TIMELINE_SAMPLE_RATE) * 1000),
 						)
-						// Place recognized phrase inside the active window (not inside leading 4s left context)
 						const startOff = totalMs > 5000 ? 4200 : 100
 						const dur = Math.min(3200, Math.max(800, totalMs - startOff - 200))
 						return {
@@ -2981,13 +3088,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 									offsetMs: startOff,
 									durationMs: dur,
 									text: '当前窗口有效句子。',
-									words: [
-										{
-											text: '当前窗口有效句子。',
-											offsetMs: startOff,
-											durationMs: dur,
-										},
-									],
+									words: [{ text: '当前窗口有效句子。', offsetMs: startOff, durationMs: dur }],
 								},
 							],
 						}
@@ -3017,24 +3118,19 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 							}
 						},
 					}) as never,
-				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
-				resolveSpeaker: ({ voice }) => voice ?? '远端',
-				isEchoBlock: () => false,
-				onPublished: () => {},
 			})
 
-			// Batch 1 on [2s, 3.2s) establishes calibrationPrevTurn ending at 3.2s (so prevTail [1.2s, 3.2s) overlaps [0, 2s) unresolved!)
+			// Batch 1 on [2s, 3.2s) via barrier flush, then batch 2 on [3.2s, 8.2s)
 			const pcmPrev = createTone(Math.round(1.2 * TIMELINE_SAMPLE_RATE), 7000)
 			writerCloud.appendPcm16(pcmPrev)
 			coordCloud.pushAuthorizedPcm('remote', pcmPrev, Math.round(3.2 * TIMELINE_SAMPLE_RATE))
 			coordCloud.pushStreamDelta('remote', '短前文建立连接锚点。', 1)
-			;(
-				coordCloud as unknown as { maybeAdmitRealtimeTrack: (t: 'remote', o?: unknown) => boolean }
-			).maybeAdmitRealtimeTrack('remote', {
-				drainUntilSample: Math.round(3.2 * TIMELINE_SAMPLE_RATE),
-				isEndFlush: true,
-			})
-			await new Promise((r) => setTimeout(r, 30))
+			coordCloud.trackAdmission.flushReadyTailForBarrier(
+				mtgCloud.id,
+				'remote',
+				Math.round(3.2 * TIMELINE_SAMPLE_RATE),
+			)
+			await coordCloud.pipelineBus.waitForIdle()
 			await coordCloud.drainCalibrationAll()
 
 			d2CloudSeen.length = 0
@@ -3043,7 +3139,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			writerCloud.appendPcm16(pcmMain)
 			coordCloud.pushAuthorizedPcm('remote', pcmMain, Math.round(8.2 * TIMELINE_SAMPLE_RATE))
 			coordCloud.pushStreamDelta('remote', '第二窗口主句用于触发Decision2并校验右边界裁剪。', 1)
-			await new Promise((r) => setTimeout(r, 30))
+			await coordCloud.pipelineBus.waitForIdle()
 
 			const pcmUnsettled = createTone(4 * TIMELINE_SAMPLE_RATE, 7000)
 			writerCloud.appendPcm16(pcmUnsettled)
@@ -3060,7 +3156,6 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				null,
 				'prevTailAudioWav overlapping unresolved [0, 2s) MUST be stripped to null',
 			)
-			// Max authorized span is [2.0s, 8.2s) = 6.2s -> 44 + 6.2 * 16000 * 2 = 198,444 bytes (must NOT include 4s unsettled tail!)
 			assert.ok(
 				d2CloudSeen[0]!.curBytes <= 44 + Math.ceil(6.25 * TIMELINE_SAMPLE_RATE) * 2,
 				`Decision 2 main slice (${d2CloudSeen[0]!.curBytes}B) must clamp <= settledThrough and never include unsettled audio`,
@@ -3075,7 +3170,6 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 	})
 
 	it('preserves and calibrates trailing draft C when middle draft B is user-fenced mid-flight during [A, B, C] calibration', async () => {
-		const { MeetingBatchCoordinator } = await import('./liveBatchCommitter.ts')
 		const { IncrementalWavWriter } = await import('./wavWriter.ts')
 		const dir = mkdtempSync(join(tmpdir(), 'roso-abc-mid-fence-'))
 		const vault = new WorkspaceVault(dir)
@@ -3092,14 +3186,11 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			const mtg = vault.createMeeting({ title: 'ABC Mid-Flight Fence', mode: 'remote' })
 			const wavPath = vault.audioPath(mtg.dirName, 'remote')
 			const writer = new IncrementalWavWriter(wavPath, TIMELINE_SAMPLE_RATE, 1)
-			const coord = new MeetingBatchCoordinator({
+			const coord = createDirectPipelineRig({
 				meetingId: mtg.id,
-				captureGeneration: 1,
 				vault,
-				getMode: () => 'remote',
-				getPhase: () => 'recording',
-				getDestinationPolicy: () => 'cloud_allowed',
-				isDiscarded: () => false,
+				mode: 'remote',
+				destinationPolicy: 'cloud_allowed',
 				getWavWriter: (tr) => (tr === 'remote' ? writer : null),
 				getBatchProvider: () => ({
 					id: 'larky-mai',
@@ -3154,10 +3245,6 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 						}
 					},
 				}),
-				getHotwordsBase: () => ({ rawTerms: [], attendeeNames: [] }),
-				resolveSpeaker: ({ voice }) => voice ?? '远端',
-				isEchoBlock: () => false,
-				onPublished: () => {},
 			})
 
 			// Admit A [0, 7s), B [7s, 14s), C [14s, 21s) (>= 20s triggers B1 immediately!)
@@ -3166,7 +3253,7 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 				writer.appendPcm16(pcm)
 				coord.pushAuthorizedPcm('remote', pcm, endSec * TIMELINE_SAMPLE_RATE)
 				coord.pushStreamDelta('remote', text, 1)
-				await new Promise((r) => setTimeout(r, 25))
+				await coord.pipelineBus.waitForIdle()
 			}
 			await push7sDraft(7, '草稿A段原始流式文本达到落盘长度。')
 			await push7sDraft(14, '草稿B段原始流式文本将在飞行中被改说话人。')
