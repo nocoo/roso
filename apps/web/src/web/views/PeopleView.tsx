@@ -222,7 +222,7 @@ export function PeopleView({
 					</LayerCard>
 				) : (
 					<div
-						className="grid grid-cols-1 gap-basalt-space-md md:grid-cols-2 xl:grid-cols-3"
+						className="grid grid-cols-1 gap-basalt-space-sm sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
 						data-testid="people-grid"
 					>
 						{filtered.map((person) => {
@@ -231,18 +231,19 @@ export function PeopleView({
 							return (
 								<LayerCard
 									key={person.id}
+									padding="sm"
 									data-testid="person-directory-card"
 									data-person-id={person.id}
-									className={`flex flex-col justify-between gap-basalt-space-sm transition-shadow ${
+									className={`group flex flex-col justify-between gap-2 transition-shadow ${
 										isHighlighted ? 'ring-2 ring-basalt-link' : ''
 									}`}
 								>
-									<div className="space-y-basalt-space-sm">
-										<div className="flex items-start gap-basalt-space-md">
+									<div className="space-y-1.5">
+										<div className="flex items-start gap-2.5">
 											<PersonHoverCard person={person}>
 												<button
 													type="button"
-													className="rounded-full focus:outline-none"
+													className="shrink-0 rounded-full focus:outline-none"
 													onClick={() => openEdit(person)}
 												>
 													<PersonAvatar
@@ -251,29 +252,33 @@ export function PeopleView({
 														personId={person.id}
 														email={person.email}
 														color={person.color}
-														size="lg"
+														size="md"
 													/>
 												</button>
 											</PersonHoverCard>
 
-											<div className="min-w-0 flex-1 space-y-1">
+											<div className="min-w-0 flex-1 space-y-0.5">
 												<div className="flex items-center gap-1.5">
-													<Text size="sm" bold className="truncate">
+													<Text size="sm" bold className="truncate leading-tight">
 														{person.name}
 													</Text>
 													<span
 														data-candy-tone={tone}
 														title={getCandyToneLabel(tone, locale)}
-														className="roso-candy-swatch inline-block size-2.5 shrink-0 rounded-full"
+														className="roso-candy-swatch inline-block size-2 shrink-0 rounded-full"
 													/>
 												</div>
 												{person.title ? (
-													<Text size="xs" tone="muted" className="block truncate font-medium">
+													<Text
+														size="xs"
+														tone="muted"
+														className="block truncate leading-snug font-medium"
+													>
 														{person.title}
 													</Text>
 												) : null}
 												{person.aliases.length > 0 ? (
-													<Text size="xs" tone="muted" className="block truncate">
+													<Text size="xs" tone="muted" className="block truncate leading-snug">
 														{t('别名', 'Also')}: {person.aliases.join(' · ')}
 													</Text>
 												) : null}
@@ -281,27 +286,30 @@ export function PeopleView({
 										</div>
 
 										{person.background ? (
-											<Text size="xs" tone="muted" className="line-clamp-2 block leading-relaxed">
+											<Text size="xs" tone="muted" className="line-clamp-2 block leading-snug">
 												{person.background}
 											</Text>
 										) : null}
 									</div>
 
-									<div className="flex items-center justify-between gap-basalt-space-sm border-t border-basalt-border/65 pt-basalt-space-sm">
-										<div className="flex min-w-0 flex-wrap items-center gap-x-basalt-space-md gap-y-0.5 text-basalt-xs text-basalt-muted-foreground">
-											<span className="inline-flex items-center gap-1 whitespace-nowrap font-basalt-mono tabular-nums">
+									<div className="flex items-center justify-between gap-1.5 border-t border-basalt-border/60 pt-1.5">
+										<div className="flex min-w-0 items-center gap-2 text-basalt-xs text-basalt-muted-foreground">
+											<span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-basalt-mono tabular-nums">
 												<CalendarDays className="size-3 shrink-0" />
 												{t(`${person.meetingCount ?? 0} 场`, `${person.meetingCount ?? 0} mtgs`)}
 											</span>
 											{person.email ? (
-												<span className="inline-flex min-w-0 items-center gap-1 truncate font-basalt-mono">
+												<span
+													title={person.email}
+													className="inline-flex min-w-0 items-center gap-1 truncate font-basalt-mono"
+												>
 													<Mail className="size-3 shrink-0" />
 													<span className="truncate">{person.email}</span>
 												</span>
 											) : null}
 										</div>
 
-										<div className="-my-basalt-space-sm -mr-basalt-space-md flex shrink-0 items-center">
+										<div className="-my-1 -mr-1 flex shrink-0 items-center">
 											<Button
 												size="icon-sm"
 												variant="ghost"

@@ -104,13 +104,27 @@ test.describe('People Directory, Candy Avatars, MCP Avatar Injection & Live Link
 		const bobTone = await bobCard.getByTestId('person-avatar').getAttribute('data-candy-tone')
 		expect(bobTone).toBeTruthy()
 
-		// Create a third person from UI dialog
+		// Create a third and fourth person from UI dialog to verify 4-column compact desktop grid
 		await page.getByTestId('new-person-btn').click()
 		await page.getByLabel('人物姓名').fill('Clara Wu')
 		await page.getByLabel('人物职位').fill('Design Lead')
 		await page.getByLabel('人物背景').fill('Responsible for Basalt design language')
 		await page.getByTestId('person-editor-submit-btn').click()
 		await expect(page.getByTestId('person-directory-card')).toHaveCount(3)
+
+		await mcpCall(isolatedServer.origin, 'upsert_person', {
+			name: 'David Zhou',
+			title: 'Engineering Manager',
+			background: 'Owns audio capture reliability',
+			email: 'david@example.com',
+		})
+		await page.reload()
+		await expect(page.getByTestId('person-directory-card')).toHaveCount(4)
+		// Desktop (>= 1280px) renders 4 compact cards across a single row
+		const gridCols = await page
+			.getByTestId('people-grid')
+			.evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(' ').length)
+		expect(gridCols).toBe(4)
 
 		// 4. Open Upcoming Calendar -> attendee cards reuse Alice's photo avatar & show HoverCard on hover
 		await page.getByRole('button', { name: '待开日程' }).click()

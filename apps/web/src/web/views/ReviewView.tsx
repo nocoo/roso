@@ -1387,19 +1387,24 @@ export function ReviewView({
 															<div className="flex items-start gap-basalt-space-lg">
 																<Checkbox
 																	aria-label={item.text}
-																	checked={item.done}
+																	checked={item.done && !item.dismissed}
 																	className="mt-0.5 shrink-0"
 																	onCheckedChange={() => void onToggleAction(meeting.id, item.id)}
 																/>
 																<span
 																	className={
-																		item.done
+																		item.done || item.dismissed
 																			? 'text-basalt-muted-foreground line-through'
 																			: 'text-basalt-foreground'
 																	}
 																>
 																	{item.text}
 																</span>
+																{item.dismissed ? (
+																	<Badge tone="neutral" className="shrink-0">
+																		{t('已忽略', 'Dismissed')}
+																	</Badge>
+																) : null}
 															</div>
 															{item.owner ? (
 																<InlinePersonTag

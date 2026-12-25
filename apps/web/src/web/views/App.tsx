@@ -863,6 +863,7 @@ const ActionsViewConnected = memo(function ActionsViewConnected({
 			people={slice.people}
 			onFetchActions={commands.fetchActions}
 			onSetActionStatus={commands.setActionStatus}
+			onBatchSetActionsStatus={commands.batchSetActionsStatus}
 			onSelectMeeting={commands.selectMeeting}
 			onOpenPerson={onOpenPerson}
 			notify={notify}

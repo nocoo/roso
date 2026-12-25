@@ -3468,6 +3468,10 @@ body::before {
 		grid-template-columns: 15.5rem minmax(0, 1fr);
 	}
 
+	.roso-split-grid[data-split='actions'] {
+		grid-template-columns: 16.5rem minmax(0, 1fr);
+	}
+
 	.roso-split-pane {
 		min-height: 0;
 	}
@@ -3493,6 +3497,10 @@ body::before {
 	.roso-split-grid[data-split='vault-ai'] {
 		grid-template-columns: 17.5rem minmax(0, 1fr);
 	}
+
+	.roso-split-grid[data-split='actions'] {
+		grid-template-columns: 18.5rem minmax(0, 1fr);
+	}
 }
 
 @container island (min-width: 80rem) {
@@ -3502,6 +3510,10 @@ body::before {
 
 	.roso-split-grid[data-split='meetings'] {
 		grid-template-columns: minmax(0, 1fr) minmax(460px, 520px);
+	}
+
+	.roso-split-grid[data-split='actions'] {
+		grid-template-columns: 20rem minmax(0, 1fr);
 	}
 }
 
