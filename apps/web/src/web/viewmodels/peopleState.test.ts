@@ -15,6 +15,7 @@ import {
 	buildSpeakerDisplayForPerson,
 	extractNamesFromSpeakerLabel,
 	filterPeopleDirectory,
+	formatPersonAvatarLabel,
 	getCandyToneLabel,
 	getPersonInitials,
 	getPersonSeed,
@@ -71,6 +72,51 @@ describe('peopleState pure ViewModel helpers', () => {
 		assert.equal(getPersonInitials('欧阳明'), '阳明')
 		assert.equal(getPersonInitials('Scott Wei'), 'SW')
 		assert.equal(getPersonInitials('Suki'), 'SU')
+
+		// Size-aware casing & CJK single-char rules
+		assert.deepEqual(formatPersonAvatarLabel('Scott Wei', 'xs'), { text: 'S', script: 'latin' })
+		assert.deepEqual(formatPersonAvatarLabel('Scott Wei', 'sm'), { text: 'Sw', script: 'latin' })
+		assert.deepEqual(formatPersonAvatarLabel('Scott Wei', 'md'), { text: 'SW', script: 'latin' })
+		assert.deepEqual(formatPersonAvatarLabel('Scott Wei', 'lg'), { text: 'SW', script: 'latin' })
+		assert.deepEqual(formatPersonAvatarLabel('Suki (PM)', 'sm'), { text: 'Su', script: 'latin' })
+		assert.deepEqual(formatPersonAvatarLabel('Jan Steberl (ALLYIS INC)', 'md'), {
+			text: 'JS',
+			script: 'latin',
+		})
+		assert.deepEqual(formatPersonAvatarLabel('nocoo', 'xs'), { text: 'N', script: 'latin' })
+		assert.deepEqual(formatPersonAvatarLabel('nocoo', 'sm'), { text: 'No', script: 'latin' })
+		assert.deepEqual(formatPersonAvatarLabel('nocoo', 'md'), { text: 'NO', script: 'latin' })
+
+		// Tiny/small CJK avatars collapse to 1 clear glyph; md+ keep 2 glyphs
+		assert.deepEqual(formatPersonAvatarLabel('张伟', 'xs'), { text: '伟', script: 'cjk' })
+		assert.deepEqual(formatPersonAvatarLabel('张伟', 'sm'), { text: '伟', script: 'cjk' })
+		assert.deepEqual(formatPersonAvatarLabel('张伟', 'md'), { text: '张伟', script: 'cjk' })
+		assert.deepEqual(formatPersonAvatarLabel('欧阳明', 'xs'), { text: '明', script: 'cjk' })
+		assert.deepEqual(formatPersonAvatarLabel('欧阳明', 'sm'), { text: '明', script: 'cjk' })
+		assert.deepEqual(formatPersonAvatarLabel('我', 'md'), { text: '我', script: 'cjk' })
+
+		// Mixed CJK+Latin phrases never leak trailing lowercase fragments like "am", "rs", "Is"
+		assert.deepEqual(formatPersonAvatarLabel('各 Scrum team', 'md'), {
+			text: 'ST',
+			script: 'latin',
+		})
+		assert.deepEqual(formatPersonAvatarLabel('各 feature team managers', 'sm'), {
+			text: 'Ft',
+			script: 'latin',
+		})
+		assert.deepEqual(formatPersonAvatarLabel('各服务团队 DRIs', 'md'), {
+			text: '团队',
+			script: 'cjk',
+		})
+		assert.deepEqual(formatPersonAvatarLabel('各服务团队 DRIs', 'xs'), {
+			text: '队',
+			script: 'cjk',
+		})
+		assert.deepEqual(formatPersonAvatarLabel('远端-1 (Shuo Wang)', 'sm'), {
+			text: 'Sw',
+			script: 'latin',
+		})
+		assert.deepEqual(formatPersonAvatarLabel('---', 'md'), { text: '?', script: 'latin' })
 
 		assert.deepEqual(extractNamesFromSpeakerLabel('远端-1 (Shuo Wang)'), [
 			'Shuo Wang',

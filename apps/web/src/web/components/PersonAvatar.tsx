@@ -5,21 +5,22 @@ import { memo, type ReactNode, useEffect, useState } from 'react'
 import type { CandyAvatarTone, MeetingAttendee, PersonProfile } from '../../shared/types.ts'
 import { useI18n } from '../i18n.tsx'
 import {
-	getPersonInitials,
+	formatPersonAvatarLabel,
 	getPersonSeed,
 	hashCandyAvatarTone,
+	type PersonAvatarSize,
 	type ResolvedPersonCardData,
 	toResolvedPersonCard,
 } from '../viewmodels/peopleState.ts'
 
-export type PersonAvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl'
+export type { PersonAvatarSize }
 
-const SIZE_CLASSES: Record<PersonAvatarSize, { root: string; text: string }> = {
-	xs: { root: 'size-[18px]', text: 'text-[9px]' },
-	sm: { root: 'size-6', text: 'text-[10px]' },
-	md: { root: 'size-8', text: 'text-basalt-xs' },
-	lg: { root: 'size-10', text: 'text-basalt-sm' },
-	xl: { root: 'size-12', text: 'text-basalt-base' },
+const SIZE_CLASSES: Record<PersonAvatarSize, string> = {
+	xs: 'size-[18px]',
+	sm: 'size-6',
+	md: 'size-8',
+	lg: 'size-10',
+	xl: 'size-12',
 }
 
 export const PersonAvatar = memo(function PersonAvatar({
@@ -48,8 +49,7 @@ export const PersonAvatar = memo(function PersonAvatar({
 
 	const seed = getPersonSeed({ personId, email, name })
 	const tone = hashCandyAvatarTone(seed, color)
-	const initials = getPersonInitials(name)
-	const sizeSpec = SIZE_CLASSES[size]
+	const label = formatPersonAvatarLabel(name, size)
 	const showImg = Boolean(cleanAvatar) && !imgFailed
 
 	return (
@@ -57,7 +57,8 @@ export const PersonAvatar = memo(function PersonAvatar({
 			data-testid="person-avatar"
 			data-candy-tone={tone}
 			data-has-photo={showImg ? 'true' : 'false'}
-			className={`${sizeSpec.root} shrink-0 ${className}`}
+			data-avatar-size={size}
+			className={`${SIZE_CLASSES[size]} shrink-0 ${className}`}
 		>
 			{showImg ? (
 				<AvatarImage
@@ -67,8 +68,14 @@ export const PersonAvatar = memo(function PersonAvatar({
 					onError={() => setImgFailed(true)}
 				/>
 			) : null}
-			<AvatarFallback data-candy-tone={tone} className={`roso-candy-fallback ${sizeSpec.text}`}>
-				{initials}
+			<AvatarFallback
+				data-candy-tone={tone}
+				data-avatar-size={size}
+				data-avatar-script={label.script}
+				data-avatar-chars={label.text.length}
+				className="roso-candy-fallback"
+			>
+				<span className="roso-avatar-glyph">{label.text}</span>
 			</AvatarFallback>
 		</Avatar>
 	)

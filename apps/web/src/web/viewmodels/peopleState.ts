@@ -99,21 +99,89 @@ export function getPersonSeed(input: {
 	return input.personId?.trim() || input.id?.trim() || input.email?.trim() || input.name.trim()
 }
 
-export function getPersonInitials(name: string): string {
-	const clean = sanitizeSpeakerLabel(name)
-	if (!clean) return '?'
-	const slotNum = /^(?:远端|Remote|Speaker|说话人)[-\s]*(\d+)$/i.exec(clean)
+export type PersonAvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl'
+
+export type PersonAvatarScript = 'cjk' | 'latin' | 'slot'
+
+export interface FormattedPersonAvatarLabel {
+	text: string
+	script: PersonAvatarScript
+}
+
+const GENERIC_SLOT_WITH_NAME_RE =
+	/^(?:远端|Remote|Speaker|说话人|参会者)[-\s]*\d+\s*[（(]([^()（）]+)[)）]\s*$/i
+const GENERIC_SLOT_ONLY_RE = /^(?:远端|Remote|Speaker|说话人|参会者)[-\s]*(\d+)$/i
+const TRAILING_PAREN_TAG_RE = /\s*[（(][^()（）]*[)）]\s*$/
+const CJK_CHAR_RE = /[\u4e00-\u9fff]/g
+
+function formatLatinAvatarLetters(letters: string, size: PersonAvatarSize): string {
+	const chars = Array.from(letters).filter(Boolean)
+	if (chars.length === 0) return '?'
+	const first = (chars[0] ?? '').toUpperCase()
+	if (size === 'xs' || chars.length === 1) return first
+	const second = chars[1] ?? ''
+	if (size === 'sm') {
+		return `${first}${second.toLowerCase()}`
+	}
+	return `${first}${second.toUpperCase()}`
+}
+
+/**
+ * Formats avatar fallback text according to avatar size & script:
+ * - `xs` (18px): single uppercase Latin initial or single CJK char for maximum legibility
+ * - `sm` (24px): 2-letter Title Case for Latin (softer footprint inside tight ring), single CJK char
+ * - `md` / `lg` / `xl` (32-48px): 2-letter UPPERCASE Latin monogram or up to 2 CJK chars
+ */
+export function formatPersonAvatarLabel(
+	name: string,
+	size: PersonAvatarSize = 'md',
+): FormattedPersonAvatarLabel {
+	let clean = sanitizeSpeakerLabel(name)
+	if (!clean) return { text: '?', script: 'latin' }
+
+	const slotWithName = GENERIC_SLOT_WITH_NAME_RE.exec(clean)
+	if (slotWithName?.[1]?.trim()) {
+		clean = slotWithName[1].trim()
+	}
+
+	const slotNum = GENERIC_SLOT_ONLY_RE.exec(clean)
 	if (slotNum?.[1]) {
-		return slotNum[1].slice(-2)
+		return { text: slotNum[1].slice(-2), script: 'slot' }
 	}
-	if (/^[\u4e00-\u9fff]/.test(clean)) {
-		return clean.slice(-2)
+
+	const withoutTag = clean.replace(TRAILING_PAREN_TAG_RE, '').trim()
+	if (withoutTag) clean = withoutTag
+
+	const cjkChars = clean.match(CJK_CHAR_RE) ?? []
+	const latinWords = clean.match(/[A-Za-z0-9]+/g) ?? []
+
+	// Treat as CJK when there are >=2 Han characters or it is a pure single-character CJK name (e.g. "我", "明").
+	// Mixed phrases with a lone CJK prefix like "各 Scrum team" fall through to clean Latin initials.
+	if (cjkChars.length >= 2 || (cjkChars.length === 1 && latinWords.length === 0)) {
+		const maxCjk = size === 'xs' || size === 'sm' ? 1 : 2
+		return { text: cjkChars.slice(-maxCjk).join(''), script: 'cjk' }
 	}
-	const parts = clean.split(/[\s._-]+/).filter(Boolean)
-	if (parts.length >= 2) {
-		return `${parts[0]?.[0] ?? ''}${parts[1]?.[0] ?? ''}`.toUpperCase()
+
+	if (latinWords.length >= 2) {
+		const pair = `${latinWords[0]?.[0] ?? ''}${latinWords[1]?.[0] ?? ''}`
+		return { text: formatLatinAvatarLetters(pair, size), script: 'latin' }
 	}
-	return clean.slice(0, 2).toUpperCase()
+
+	if (latinWords.length === 1) {
+		const word = latinWords[0] ?? ''
+		return { text: formatLatinAvatarLetters(word.slice(0, 2), size), script: 'latin' }
+	}
+
+	const fallbackChars = Array.from(clean.replace(/[\s()（）[\]{}@#._-]+/g, ''))
+	if (fallbackChars.length === 0) return { text: '?', script: 'latin' }
+	return {
+		text: formatLatinAvatarLetters(fallbackChars.slice(0, 2).join(''), size),
+		script: 'latin',
+	}
+}
+
+export function getPersonInitials(name: string, size: PersonAvatarSize = 'md'): string {
+	return formatPersonAvatarLabel(name, size).text
 }
 
 export function toResolvedPersonCard(

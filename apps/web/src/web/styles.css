@@ -4225,8 +4225,82 @@ body::before {
 	background-color: var(--candy-bg);
 	color: var(--candy-ink);
 	box-shadow: inset 0 0 0 1px var(--candy-ring);
+	font-weight: 500;
+	line-height: 1;
+	user-select: none;
+}
+
+.roso-avatar-glyph {
+	display: inline-block;
+	line-height: 1;
+	white-space: nowrap;
+	transform-origin: center;
+}
+
+/* Scale from a 12px base for sub-12px optical sizes so browser CJK minimum-font-size
+ * clamping (e.g. Chrome zh-CN 12px floor) never blows up small circular avatar glyphs. */
+.roso-candy-fallback[data-avatar-size='xs'] .roso-avatar-glyph {
+	font-size: 12px;
 	font-weight: 600;
+	transform: scale(0.78);
+}
+
+.roso-candy-fallback[data-avatar-size='xs'][data-avatar-script='cjk'] .roso-avatar-glyph {
+	font-weight: 500;
+	transform: scale(0.8);
+}
+
+.roso-candy-fallback[data-avatar-size='sm'] .roso-avatar-glyph {
+	font-size: 12px;
+	font-weight: 500;
 	letter-spacing: -0.01em;
+	transform: scale(0.84);
+}
+
+.roso-candy-fallback[data-avatar-size='sm'][data-avatar-script='cjk'] .roso-avatar-glyph {
+	letter-spacing: 0;
+	transform: scale(0.9);
+}
+
+.roso-candy-fallback[data-avatar-size='md'] .roso-avatar-glyph {
+	font-size: 12px;
+	font-weight: 500;
+	letter-spacing: 0.02em;
+	transform: scale(0.92);
+}
+
+.roso-candy-fallback[data-avatar-size='md'][data-avatar-script='cjk'][data-avatar-chars='2']
+	.roso-avatar-glyph {
+	letter-spacing: -0.02em;
+	transform: scale(0.84);
+}
+
+.roso-candy-fallback[data-avatar-size='md'][data-avatar-script='cjk'][data-avatar-chars='1']
+	.roso-avatar-glyph {
+	letter-spacing: 0;
+	transform: none;
+}
+
+.roso-candy-fallback[data-avatar-size='lg'] .roso-avatar-glyph {
+	font-size: 13px;
+	font-weight: 500;
+	letter-spacing: 0.02em;
+}
+
+.roso-candy-fallback[data-avatar-size='lg'][data-avatar-script='cjk'] .roso-avatar-glyph {
+	font-size: 12px;
+	letter-spacing: 0;
+}
+
+.roso-candy-fallback[data-avatar-size='xl'] .roso-avatar-glyph {
+	font-size: 15px;
+	font-weight: 500;
+	letter-spacing: 0.02em;
+}
+
+.roso-candy-fallback[data-avatar-size='xl'][data-avatar-script='cjk'] .roso-avatar-glyph {
+	font-size: 14px;
+	letter-spacing: 0;
 }
 
 .roso-candy-swatch {

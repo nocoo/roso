@@ -1782,8 +1782,10 @@ const LiveAttendeesBar = memo(function LiveAttendeesBar({
 								)
 							})}
 							{overflowCount > 0 ? (
-								<span className="inline-flex size-6 items-center justify-center rounded-full bg-basalt-muted text-[10px] font-medium text-basalt-muted-foreground ring-2 ring-basalt-card">
-									+{overflowCount}
+								<span className="inline-flex size-6 items-center justify-center rounded-full bg-basalt-muted font-medium text-basalt-muted-foreground ring-2 ring-basalt-card">
+									<span className="roso-avatar-glyph text-[12px] scale-[0.82] tabular-nums">
+										+{overflowCount}
+									</span>
 								</span>
 							) : null}
 						</span>
