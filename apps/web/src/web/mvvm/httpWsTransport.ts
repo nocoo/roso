@@ -533,11 +533,15 @@ export class HttpWsTransport implements MeetingTransportPort {
 		).annotation
 	}
 
-	async askCopilot(meetingId: string, question: string): Promise<string> {
+	async askCopilot(
+		meetingId: string,
+		question: string,
+		history?: ReadonlyArray<{ role: 'user' | 'ai'; text: string }>,
+	): Promise<string> {
 		return (
 			await reqJson<{ answer: string }>(`/api/meetings/${encodeURIComponent(meetingId)}/copilot`, {
 				method: 'POST',
-				body: { question },
+				body: history && history.length > 0 ? { question, history } : { question },
 			})
 		).answer
 	}

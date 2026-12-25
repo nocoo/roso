@@ -2408,13 +2408,27 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			const copilotMatch = path.match(/^\/api\/meetings\/([^/]+)\/copilot$/)
 			if (method === 'POST' && copilotMatch?.[1]) {
 				const id = decodeURIComponent(copilotMatch[1])
-				const body = (await readJsonBody(req)) as { question?: unknown }
+				const body = (await readJsonBody(req)) as { question?: unknown; history?: unknown }
 				const question = typeof body.question === 'string' ? body.question.trim() : ''
 				if (!question) {
 					sendJson(res, 400, { error: 'EMPTY_QUESTION' })
 					return
 				}
-				const answer = await orchestrator.askCopilot(id, question)
+				const history = Array.isArray(body.history)
+					? body.history
+							.filter(
+								(m): m is { role: 'user' | 'ai'; text: string } =>
+									typeof m === 'object' &&
+									m !== null &&
+									((m as { role?: unknown }).role === 'user' ||
+										(m as { role?: unknown }).role === 'ai') &&
+									typeof (m as { text?: unknown }).text === 'string',
+							)
+							.slice(-12)
+							.map((m) => ({ role: m.role, text: m.text.trim().slice(0, 2000) }))
+							.filter((m) => m.text.length > 0)
+					: undefined
+				const answer = await orchestrator.askCopilot(id, question, history)
 				sendJson(res, 200, { answer })
 				return
 			}

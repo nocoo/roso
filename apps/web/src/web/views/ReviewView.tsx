@@ -245,7 +245,11 @@ export function ReviewView({
 		meetingIds: string[]
 		inputs?: Record<string, unknown>
 	}) => Promise<PluginRunRecord>
-	onAskCopilot?: (meetingId: string, question: string) => Promise<string>
+	onAskCopilot?: (
+		meetingId: string,
+		question: string,
+		history?: ReadonlyArray<{ role: 'user' | 'ai'; text: string }>,
+	) => Promise<string>
 	onRegenerateNotes?: (meetingId: string, focus?: string) => Promise<MeetingDetail>
 	onFetchMeetingUsage?: (meetingId: string) => Promise<MeetingUsageSummary>
 	usageRevision?: number
@@ -769,11 +773,12 @@ export function ReviewView({
 		const clean = question.trim()
 		if (!clean || !onAskCopilot || copilotAsking) return
 		const qId = String(Date.now())
+		const recentHistory = copilotMessages.slice(-8).map((m) => ({ role: m.role, text: m.text }))
 		setCopilotMessages((list) => [...list, { id: `${qId}-q`, role: 'user', text: clean }])
 		setCopilotDraft('')
 		setCopilotAsking(true)
 		try {
-			const answer = await onAskCopilot(meeting.id, clean)
+			const answer = await onAskCopilot(meeting.id, clean, recentHistory)
 			setCopilotMessages((list) => [...list, { id: `${qId}-a`, role: 'ai', text: answer }])
 		} catch (err) {
 			setCopilotMessages((list) => [
@@ -1801,10 +1806,10 @@ export function ReviewView({
 										<Empty
 											size="sm"
 											icon={<Sparkles />}
-											title={t('深度追问本场会议', 'Ask About This Meeting')}
+											title={t('深度追问与同步修正', 'Ask & Sync Corrections')}
 											description={t(
-												'基于终版纪要、完整逐字稿与实体关系作答，满意的结果可一键写入 notes.md。',
-												'Answers from final notes, full transcript, and entities. Apply useful answers directly to notes.md.',
+												'基于终版纪要、逐字稿、工作区与文档作答；直接指出任何错误即可同步修正全部资产。',
+												'Answers from notes, transcript, workspace, and docs. Point out any error to sync fixes across all assets.',
 											)}
 										/>
 									) : (
@@ -1873,8 +1878,8 @@ export function ReviewView({
 										<Input
 											aria-label={t('向 Rosō AI 提问', 'Ask Rosō AI')}
 											placeholder={t(
-												'追问决策依据、细节或行动项…',
-												'Ask about decisions, details, or actions…',
+												'追问细节，或直接指出错误同步修正纪要与逐字稿…',
+												'Ask details, or point out errors to sync fixes across notes & transcript…',
 											)}
 											value={copilotDraft}
 											className="min-w-0 flex-1"

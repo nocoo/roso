@@ -1433,7 +1433,11 @@ export class OfflineStandaloneTransport implements MeetingTransportPort {
 		return structuredClone(ann)
 	}
 
-	async askCopilot(meetingId: string, question: string): Promise<string> {
+	async askCopilot(
+		meetingId: string,
+		question: string,
+		_history?: ReadonlyArray<{ role: 'user' | 'ai'; text: string }>,
+	): Promise<string> {
 		const mtg = this.meetings.get(meetingId)
 		return `[Offline Standalone Rosō AI] 基于「${mtg?.title ?? meetingId}」（共 ${mtg?.turns.length ?? 0} 条发言）回答「${question}」：当前架构处于完全无后端独立 MVVM 模式。`
 	}

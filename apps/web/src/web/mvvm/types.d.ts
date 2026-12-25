@@ -292,7 +292,11 @@ export interface MeetingTransportPort {
 		quote: string
 		note: string
 	}): Promise<UserAnnotation>
-	askCopilot(meetingId: string, question: string): Promise<string>
+	askCopilot(
+		meetingId: string,
+		question: string,
+		history?: ReadonlyArray<{ role: 'user' | 'ai'; text: string }>,
+	): Promise<string>
 
 	createTag(input: {
 		name: string

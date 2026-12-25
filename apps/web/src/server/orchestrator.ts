@@ -396,6 +396,106 @@ export const WORKSPACE_TOOLS: readonly LlmToolDefinition[] = [
 	},
 ]
 
+export const COPILOT_ASSET_TOOLS: readonly LlmToolDefinition[] = [
+	{
+		name: 'update_transcript_turn',
+		description: 'Edit a specific transcript turn text, speaker, or translation.',
+		parameters: {
+			type: 'object',
+			properties: {
+				turnId: { type: 'string' },
+				text: { type: 'string' },
+				speaker: { type: 'string' },
+				translation: { type: 'string' },
+			},
+			required: ['turnId'],
+		},
+	},
+	{
+		name: 'update_post_meeting_notes',
+		description:
+			'Update post-meeting notes (overview, decisions, actions, risks) and sync executive summary.',
+		parameters: {
+			type: 'object',
+			properties: {
+				overview: { type: 'string' },
+				decisions: { type: 'array', items: { type: 'string' } },
+				addDecision: { type: 'string' },
+				removeDecision: { type: 'string' },
+				actions: {
+					type: 'array',
+					items: {
+						type: 'object',
+						properties: {
+							id: { type: 'string' },
+							text: { type: 'string' },
+							owner: { type: 'string' },
+							done: { type: 'boolean' },
+							dismissed: { type: 'boolean' },
+						},
+						required: ['text'],
+					},
+				},
+				addAction: {
+					type: 'object',
+					properties: { text: { type: 'string' }, owner: { type: 'string' } },
+					required: ['text'],
+				},
+				updateAction: {
+					type: 'object',
+					properties: {
+						id: { type: 'string' },
+						text: { type: 'string' },
+						owner: { type: 'string' },
+						done: { type: 'boolean' },
+						dismissed: { type: 'boolean' },
+					},
+					required: ['id'],
+				},
+				removeActionId: { type: 'string' },
+				risks: { type: 'array', items: { type: 'string' } },
+				addRisk: { type: 'string' },
+				removeRisk: { type: 'string' },
+			},
+		},
+	},
+	{
+		name: 'read_meeting_doc',
+		description: 'Read an attached meeting document (report, note, or context) by slug.',
+		parameters: {
+			type: 'object',
+			properties: { slug: { type: 'string' } },
+			required: ['slug'],
+		},
+	},
+	{
+		name: 'update_meeting_doc',
+		description: 'Update an attached meeting document title and/or markdown content by slug.',
+		parameters: {
+			type: 'object',
+			properties: {
+				slug: { type: 'string' },
+				title: { type: 'string' },
+				content: { type: 'string' },
+			},
+			required: ['slug'],
+		},
+	},
+]
+
+export const COPILOT_TOOLS: readonly LlmToolDefinition[] = [
+	...WORKSPACE_TOOLS.filter(
+		(t) => t.name !== 'resolve_annotation' && t.name !== 'suggest_end_meeting',
+	),
+	...COPILOT_ASSET_TOOLS,
+	...TAXONOMY_MANAGEMENT_TOOLS,
+]
+
+export interface CopilotHistoryMessage {
+	role: 'user' | 'ai'
+	text: string
+}
+
 function escapeRegExp(text: string): string {
 	return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
@@ -413,7 +513,10 @@ export function replaceTermsInText(
 	if (uniqueOld.length === 0) return text
 	let out = text
 	for (const wrong of uniqueOld) {
-		out = out.replace(new RegExp(escapeRegExp(wrong), 'gi'), cleanTarget)
+		// Guard ASCII alphanumeric terms with word-char boundaries so "Exa" never corrupts "example"
+		const prefix = /^[A-Za-z0-9]/.test(wrong) ? '(?<![A-Za-z0-9_])' : ''
+		const suffix = /[A-Za-z0-9]$/.test(wrong) ? '(?![A-Za-z0-9_])' : ''
+		out = out.replace(new RegExp(`${prefix}${escapeRegExp(wrong)}${suffix}`, 'gi'), cleanTarget)
 	}
 	return out
 }
@@ -932,6 +1035,199 @@ function normalizeActionComparisonKey(text: string): string {
 	return text
 		.toLowerCase()
 		.replace(/[\s,，、.。?？!！;；:：…·—\-~～'"”’“‘」』》】）)\](（【《「『]+/g, '')
+}
+
+export function applyPostMeetingNotesToolCall(
+	notes: PostMeetingNotes,
+	workspace: WorkspaceDocument,
+	args: Record<string, unknown>,
+): { changed: boolean; workspaceChanged: boolean } {
+	let changed = false
+	let workspaceChanged = false
+
+	if (typeof args.overview === 'string' && args.overview.trim()) {
+		const nextOverview = args.overview.trim()
+		if (nextOverview !== notes.overview) {
+			notes.overview = nextOverview
+			changed = true
+		}
+		if (nextOverview !== workspace.executiveSummary.overview) {
+			workspace.executiveSummary.overview = nextOverview
+			workspaceChanged = true
+		}
+	}
+
+	if (Array.isArray(args.decisions)) {
+		const nextDecisions = args.decisions.map((d) => String(d ?? '').trim()).filter(Boolean)
+		notes.decisions = nextDecisions
+		workspace.executiveSummary.decisions = [...nextDecisions]
+		changed = true
+		workspaceChanged = true
+	}
+	if (typeof args.removeDecision === 'string' && args.removeDecision.trim()) {
+		const targetNorm = normalizeActionComparisonKey(args.removeDecision)
+		const before = notes.decisions.length
+		notes.decisions = notes.decisions.filter((d) => {
+			const norm = normalizeActionComparisonKey(d)
+			return norm !== targetNorm && (!targetNorm || !norm.includes(targetNorm))
+		})
+		if (notes.decisions.length !== before) {
+			workspace.executiveSummary.decisions = [...notes.decisions]
+			changed = true
+			workspaceChanged = true
+		}
+	}
+	if (typeof args.addDecision === 'string' && args.addDecision.trim()) {
+		const dec = args.addDecision.trim()
+		const decNorm = normalizeActionComparisonKey(dec)
+		if (!notes.decisions.some((d) => normalizeActionComparisonKey(d) === decNorm)) {
+			notes.decisions.push(dec)
+			workspace.executiveSummary.decisions = [...notes.decisions]
+			changed = true
+			workspaceChanged = true
+		}
+	}
+
+	const removedIds: string[] = []
+	if (Array.isArray(args.actions)) {
+		const existingById = new Map(notes.actions.map((a) => [a.id, a] as const))
+		const nextActions: ActionItem[] = []
+		for (const raw of args.actions) {
+			if (typeof raw !== 'object' || raw === null) continue
+			const obj = raw as {
+				id?: unknown
+				text?: unknown
+				owner?: unknown
+				done?: unknown
+				dismissed?: unknown
+			}
+			const text = typeof obj.text === 'string' ? obj.text.trim() : ''
+			if (!text) continue
+			const rawId = typeof obj.id === 'string' ? obj.id.trim() : ''
+			const prev = rawId ? existingById.get(rawId) : undefined
+			const owner = typeof obj.owner === 'string' ? obj.owner.trim() || undefined : prev?.owner
+			const done = typeof obj.done === 'boolean' ? obj.done : (prev?.done ?? false)
+			const dismissed = typeof obj.dismissed === 'boolean' ? obj.dismissed : prev?.dismissed
+			nextActions.push({
+				id: rawId || nextActionId(nextActions),
+				text,
+				...(owner ? { owner } : {}),
+				done,
+				...(dismissed ? { dismissed: true } : {}),
+			})
+		}
+		notes.actions = dedupeActionIds(nextActions)
+		workspace.executiveSummary.actions = structuredClone(notes.actions)
+		changed = true
+		workspaceChanged = true
+	}
+
+	if (typeof args.removeActionId === 'string' && args.removeActionId.trim()) {
+		const removeId = args.removeActionId.trim()
+		removedIds.push(removeId)
+		const before = notes.actions.length
+		notes.actions = notes.actions.filter((a) => a.id !== removeId)
+		if (notes.actions.length !== before) {
+			workspace.executiveSummary.actions = structuredClone(notes.actions)
+			changed = true
+			workspaceChanged = true
+		}
+	}
+
+	if (typeof args.updateAction === 'object' && args.updateAction !== null) {
+		const upd = args.updateAction as {
+			id?: unknown
+			text?: unknown
+			owner?: unknown
+			done?: unknown
+			dismissed?: unknown
+		}
+		const targetId = typeof upd.id === 'string' ? upd.id.trim() : ''
+		const idx = targetId ? notes.actions.findIndex((a) => a.id === targetId) : -1
+		if (idx >= 0) {
+			const cur = notes.actions[idx]!
+			const next: ActionItem = {
+				...cur,
+				...(typeof upd.text === 'string' && upd.text.trim() ? { text: upd.text.trim() } : {}),
+				...(typeof upd.owner === 'string' ? { owner: upd.owner.trim() || undefined } : {}),
+				...(typeof upd.done === 'boolean' ? { done: upd.done } : {}),
+				...(typeof upd.dismissed === 'boolean' ? { dismissed: upd.dismissed } : {}),
+			}
+			notes.actions[idx] = next
+			workspace.executiveSummary.actions = structuredClone(notes.actions)
+			changed = true
+			workspaceChanged = true
+		}
+	}
+
+	if (typeof args.addAction === 'object' && args.addAction !== null) {
+		const actObj = args.addAction as { text?: unknown; owner?: unknown }
+		const text = typeof actObj.text === 'string' ? actObj.text.trim() : ''
+		const owner = typeof actObj.owner === 'string' ? actObj.owner.trim() || undefined : undefined
+		if (text) {
+			const normText = normalizeActionComparisonKey(text)
+			const existingIdx = notes.actions.findIndex((a) => {
+				const normExisting = normalizeActionComparisonKey(a.text)
+				if (!normExisting || !normText) return a.text === text
+				if (normExisting === normText) return true
+				const sameOwner = !a.owner || !owner || a.owner.trim().toLowerCase() === owner.toLowerCase()
+				if (!sameOwner) return false
+				const minLen = Math.min(normExisting.length, normText.length)
+				return minLen >= 10 && (normExisting.includes(normText) || normText.includes(normExisting))
+			})
+			if (existingIdx >= 0) {
+				const existing = notes.actions[existingIdx]!
+				if (!existing.done && text.length > existing.text.length) {
+					notes.actions[existingIdx] = {
+						...existing,
+						text,
+						...(owner && !existing.owner ? { owner } : {}),
+					}
+					workspace.executiveSummary.actions = structuredClone(notes.actions)
+					changed = true
+					workspaceChanged = true
+				}
+			} else {
+				notes.actions.push({
+					id: nextActionId(notes.actions, removedIds),
+					text,
+					...(owner ? { owner } : {}),
+					done: false,
+				})
+				notes.actions = dedupeActionIds(notes.actions)
+				workspace.executiveSummary.actions = structuredClone(notes.actions)
+				changed = true
+				workspaceChanged = true
+			}
+		}
+	}
+
+	if (Array.isArray(args.risks)) {
+		notes.risks = args.risks.map((r) => String(r ?? '').trim()).filter(Boolean)
+		changed = true
+	}
+	if (typeof args.removeRisk === 'string' && args.removeRisk.trim()) {
+		const targetNorm = normalizeActionComparisonKey(args.removeRisk)
+		const before = notes.risks.length
+		notes.risks = notes.risks.filter((r) => {
+			const norm = normalizeActionComparisonKey(r)
+			return norm !== targetNorm && (!targetNorm || !norm.includes(targetNorm))
+		})
+		if (notes.risks.length !== before) changed = true
+	}
+	if (typeof args.addRisk === 'string' && args.addRisk.trim()) {
+		const risk = args.addRisk.trim()
+		const riskNorm = normalizeActionComparisonKey(risk)
+		if (!notes.risks.some((r) => normalizeActionComparisonKey(r) === riskNorm)) {
+			notes.risks.push(risk)
+			changed = true
+		}
+	}
+
+	if (workspaceChanged) {
+		workspace.revision += 1
+	}
+	return { changed, workspaceChanged }
 }
 
 function nextActionId(actions: readonly ActionItem[], excludeIds: readonly string[] = []): string {
@@ -8192,8 +8488,21 @@ export class MeetingOrchestrator {
 				let entChanged = false
 				for (const ent of workspace.entities) {
 					const nextEntName = replaceTermsInText(ent.name, [wrong], right)
-					const nextAliases = ent.aliases.map((a) => replaceTermsInText(a, [wrong], right))
-					if (nextEntName !== ent.name || nextAliases.some((a, idx) => a !== ent.aliases[idx])) {
+					const nextAliases = ent.aliases.map((a) =>
+						a.trim().toLowerCase() === wrong.toLowerCase()
+							? a
+							: replaceTermsInText(a, [wrong], right),
+					)
+					if (nextEntName !== ent.name) {
+						if (!nextAliases.some((a) => a.trim().toLowerCase() === wrong.toLowerCase())) {
+							nextAliases.push(wrong)
+						}
+					}
+					if (
+						nextEntName !== ent.name ||
+						nextAliases.length !== ent.aliases.length ||
+						nextAliases.some((a, idx) => a !== ent.aliases[idx])
+					) {
 						ent.name = nextEntName
 						ent.aliases = [...new Set(nextAliases)]
 						entChanged = true
@@ -8718,7 +9027,11 @@ export class MeetingOrchestrator {
 		}
 	}
 
-	async askCopilot(meetingId: string, question: string): Promise<string> {
+	async askCopilot(
+		meetingId: string,
+		question: string,
+		history?: readonly CopilotHistoryMessage[],
+	): Promise<string> {
 		const detail = this.vault.getMeeting(meetingId)
 		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
 
@@ -8733,17 +9046,56 @@ export class MeetingOrchestrator {
 		const llm = this.getLlm()
 		const systemPrompt =
 			locale === 'en'
-				? 'You are Rosō meeting copilot. Answer concisely in English based ONLY on the provided pre-meeting materials (agenda, attendees, context), meeting workspace, post-meeting notes, and transcript. When the user explicitly asks to view, create, update, merge, or assign labels/tags or meeting series, use the provided taxonomy tools (prefer concise recurring series + cross-cutting labels such as One-One, SOX, Teams).'
-				: 'You are Rosō meeting copilot. Answer concisely in Chinese based ONLY on the provided pre-meeting materials (agenda, attendees, context), meeting workspace, post-meeting notes, and transcript. Keep technical identifiers in English. When the user explicitly asks to view, create, rename, merge, or assign labels/tags or meeting series, call the provided taxonomy tools (pair concise recurring series with orthogonal labels like One-One, SOX, Teams).'
+				? [
+						'You are Rosō meeting copilot and review editor.',
+						'Answer concisely in English grounded ONLY in the provided pre-meeting materials, meeting workspace, post-meeting notes, attached docs, and transcript.',
+						'CRITICAL ASSET-SYNC RULE: Whenever the user points out ANY error (ASR/spelling mistake, wrong term/name, wrong transcript wording, wrong speaker attribution, inaccurate summary/decision/action/risk in notes, wrong workspace node/entity, wrong meeting title/description/tags/series, or an error in an attached doc) or asks you to revise/correct anything, you MUST immediately call the provided mutation tools to synchronize ALL affected assets—NEVER just acknowledge the error in text without updating the stored assets:',
+						'- For spelling/term/name mistakes (e.g. "Exa should be Aether", "Lyft -> LIFT"): call replace_term_globally(wrong, right) (which propagates across transcript, workspace, post-meeting notes, attached docs, title/description, glossary & hotwords) and upsert_entity(propagate=true) if needed.',
+						'- For a specific transcript turn error: call update_transcript_turn(turnId, ...) AND update affected notes/workspace blocks.',
+						'- For wrong speaker attribution: call reassign_turn_speakers(...) AND fix affected owners/mentions in notes/workspace.',
+						'- For post-meeting notes errors (overview, decisions, actions, risks): call update_post_meeting_notes(...) (which keeps notes.md and workspace executiveSummary in sync) AND fix any corresponding workspace timeline block.',
+						'- For attached meeting doc errors: inspect via read_meeting_doc(slug) and patch via update_meeting_doc(slug, ...).',
+						'- For tags/series changes: call the taxonomy tools.',
+						'After executing mutation tools, clearly report in your reply which assets were synchronized.',
+					].join('\n')
+				: [
+						'You are Rosō meeting copilot and review editor.',
+						'Answer concisely in Chinese (keeping English technical terms/proper nouns verbatim) grounded ONLY in the provided pre-meeting materials, meeting workspace, post-meeting notes, attached docs, and transcript.',
+						'CRITICAL ASSET-SYNC RULE: 只要用户指出任何错误（ASR 拼写错误、专有名词/人名错误、某条逐字稿识别有误、说话人归属错误、终版纪要摘要/结论/待办/风险错误、工作区节点/实体错误、会议标题/简介/标签/系列错误，或会议文档资产错误）或要求修订，你必须立即调用工具把修正同步写入所有受影响的会议资产——绝不能只在聊天里口头致歉或口头更正而不落盘：',
+						'- 专有名词/拼写错误（如 “Exa 错了，应该是 Aether”、“Lyft -> LIFT”）：调用 replace_term_globally(wrong, right)（自动同步修改逐字稿、终版纪要 notes.md、工作区、实体别名、会议文档、标题/简介、术语表与热词），必要时再配合 upsert_entity(propagate=true)。',
+						'- 单条逐字稿措辞/译文错误：调用 update_transcript_turn(turnId, ...)，并同步修正引用了该句的终版纪要或工作区块。',
+						'- 说话人归属错误：调用 reassign_turn_speakers(...)，并同步修正纪要/待办中对应的责任人。',
+						'- 终版纪要（概述、结论、待办、风险）错误：调用 update_post_meeting_notes(...)（自动同步 notes.md 与工作区执行摘要），并按需同步修改对应的工作区节点块。',
+						'- 会议扩展文档（docs）错误：先 read_meeting_doc(slug) 核对，再 update_meeting_doc(slug, ...) 落盘。',
+						'- 标签/系列调整：调用分类管理工具。',
+						'若用户只是纯问答，则直接回答，不要做无关修改。完成修改后，在回复中简明列出已同步更新的资产（如逐字稿、终版纪要、工作区、文档、实体、术语表等）。',
+					].join('\n')
+
 		const brief = this.getPreMeetingBrief(detail, 3200)
 		const allTags = this.vault.listTags()
 		const allSeries = this.vault.listSeries()
+		const peopleDirectory = this.vault.listPeople()
+		const meetingDocs = this.vault.listMeetingDocs(meetingId)
+		const startWorkspaceRev = detail.workspace.revision
+		const startNotesRev = detail.notesRevision ?? 0
+
 		const tagNameById = new Map(allTags.map((t) => [t.id, t.name]))
 		const currentTagNames = detail.tagIds
 			.map((id) => tagNameById.get(id))
 			.filter((v): v is string => Boolean(v))
+
+		const cleanHistory = (history ?? [])
+			.filter(
+				(m): m is CopilotHistoryMessage =>
+					(m.role === 'user' || m.role === 'ai') &&
+					typeof m.text === 'string' &&
+					m.text.trim().length > 0,
+			)
+			.slice(-10)
+
+		const outline = buildWorkspaceOutline(detail.workspace)
 		const userPrompt = [
-			`Meeting: ${detail.title} (${detail.scene}) [id=${detail.id}]`,
+			`Meeting: ${detail.title} (${detail.scene}) [id=${detail.id}] [status=${detail.status}]`,
 			`Current Series: ${detail.seriesName || '(none)'}`,
 			`Current Tags: ${currentTagNames.length > 0 ? currentTagNames.join(', ') : '(none)'}`,
 			`Available Tags: ${JSON.stringify(allTags.map((t) => ({ id: t.id, name: t.name })))}`,
@@ -8752,35 +9104,614 @@ export class MeetingOrchestrator {
 			...(detail.agenda ? [`Agenda: ${detail.agenda}`] : []),
 			...(brief.attendeesBlock ? [`Pre-Meeting Attendees:\n${brief.attendeesBlock}`] : []),
 			...(brief.contextBlock ? [`Pre-Meeting Context:\n${brief.contextBlock}`] : []),
+			...(meetingDocs.length > 0
+				? [
+						`Meeting Docs: ${JSON.stringify(meetingDocs.map((d) => ({ slug: d.slug, kind: d.kind, title: d.title })))}`,
+					]
+				: []),
+			`Workspace Outline: ${JSON.stringify(outline)}`,
 			`Entities: ${JSON.stringify(detail.workspace.entities)}`,
 			`Executive Summary: ${JSON.stringify(detail.workspace.executiveSummary)}`,
 			`Post-Meeting Notes: ${JSON.stringify(detail.notes)}`,
 			`Transcript:\n${compactTurnsForPrompt(detail.turns)}`,
+			...(cleanHistory.length > 0
+				? [
+						`Recent Conversation:\n${cleanHistory
+							.map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text.slice(0, 1200)}`)
+							.join('\n')}`,
+					]
+				: []),
 			`Question: ${question.trim()}`,
 		].join('\n\n')
+
+		// Stage all asset mutations in memory outside the write lock (same CAS discipline as runWorkspaceJob)
+		const workspace = structuredClone(detail.workspace)
+		const notes = structuredClone(detail.notes)
+		const stagedTurns = structuredClone(detail.turns)
+		const snapshotTurnsById = new Map(detail.turns.map((t) => [t.id, t] as const))
+		const stagedDocsBySlug = new Map(meetingDocs.map((d) => [d.slug, structuredClone(d)] as const))
+		const dirtyDocSlugs = new Set<string>()
+		const stagedTextUpdates = new Map<
+			string,
+			{ id: string; text: string; translation?: string; refined?: boolean }
+		>()
+		const stagedSpeakerUpdates = new Map<string, { id: string; speaker: string }>()
+		const stagedGlossaryAdds = new Set<string>()
+		const stagedPersonLinks = new Set<string>()
+		const stagedSpeakerOverrides: Array<{ track: AudioTrack; rawKey: string; display: string }> = []
+		const stagedHotwords: string[] = []
+		let stagedMetaPatch: {
+			title?: string
+			description?: string
+			seriesId?: string | null
+			tagIds?: string[]
+		} | null = null
+		let workspaceTouched = false
+		let notesTouched = false
+		let lastWorkspaceFocusId: string | undefined
+		let lastWorkspaceToolLabel: string | undefined
+		let taxonomyTouched = false
+
+		const propagateTermAcrossDocsAndMeta = (oldNames: readonly string[], right: string) => {
+			let docsUpdated = 0
+			for (const [slug, doc] of stagedDocsBySlug) {
+				const nextTitle = replaceTermsInText(doc.title, oldNames, right)
+				const nextContent = replaceTermsInText(doc.content, oldNames, right)
+				if (nextTitle !== doc.title || nextContent !== doc.content) {
+					doc.title = nextTitle
+					doc.content = nextContent
+					dirtyDocSlugs.add(slug)
+					docsUpdated += 1
+				}
+			}
+			const curTitle = stagedMetaPatch?.title ?? detail.title
+			const nextTitle = replaceTermsInText(curTitle, oldNames, right)
+			const curDesc = stagedMetaPatch?.description ?? detail.description
+			const nextDesc = replaceTermsInText(curDesc, oldNames, right)
+			let metaUpdated = false
+			if (nextTitle !== curTitle || nextDesc !== curDesc) {
+				stagedMetaPatch = {
+					...(stagedMetaPatch ?? {}),
+					...(nextTitle !== curTitle ? { title: nextTitle } : {}),
+					...(nextDesc !== curDesc ? { description: nextDesc } : {}),
+				}
+				metaUpdated = true
+			}
+			return { docsUpdated, metaUpdated }
+		}
+
 		let llmUsage: LlmTokenUsage | undefined
 		let toolCallsCount = 0
 		try {
 			let reply = ''
+			let toolsFailed = false
 			try {
 				const toolRes = await llm.generateWithTools({
 					systemPrompt,
 					userPrompt,
-					tools: TAXONOMY_MANAGEMENT_TOOLS,
-					reasoningEffort: 'low',
-					maxSteps: 5,
+					tools: COPILOT_TOOLS,
+					reasoningEffort: this.getEffort(),
+					maxSteps: 10,
 					executeTool: async (call) => {
 						toolCallsCount += 1
-						const handled = executeTaxonomyTool({
+						if (this.discarded.has(meetingId)) return { ok: false, discarded: true }
+						const args = call.arguments
+
+						const taxHandled = executeTaxonomyTool({
 							vault: this.vault,
 							call,
 							locale,
 							defaultMeetingId: meetingId,
-							onTaxonomyChanged: (sig) => this.emitTaxonomyChanges(sig),
+							onTaxonomyChanged: (sig) => {
+								taxonomyTouched = true
+								this.emitTaxonomyChanges(sig)
+							},
 						})
-						return handled.handled
-							? handled.result
-							: { ok: false, error: `UNKNOWN_TOOL:${call.name}` }
+						if (taxHandled.handled) return taxHandled.result
+
+						if (call.name === 'read_workspace_node') {
+							const nodeId = typeof args.nodeId === 'string' ? args.nodeId.trim() : ''
+							const node = workspace.timelineNodes.find((n) => n.id === nodeId)
+							return node ? { ok: true, node } : { ok: false, error: 'node_not_found' }
+						}
+
+						if (call.name === 'read_meeting_doc') {
+							const slug = typeof args.slug === 'string' ? args.slug.trim() : ''
+							const doc = stagedDocsBySlug.get(slug)
+							return doc
+								? {
+										ok: true,
+										slug: doc.slug,
+										kind: doc.kind,
+										title: doc.title,
+										content: doc.content,
+									}
+								: { ok: false, error: 'doc_not_found' }
+						}
+
+						if (call.name === 'update_meeting_doc') {
+							const slug = typeof args.slug === 'string' ? args.slug.trim() : ''
+							const doc = stagedDocsBySlug.get(slug)
+							if (!doc) return { ok: false, error: 'doc_not_found' }
+							let changed = false
+							if (
+								typeof args.title === 'string' &&
+								args.title.trim() &&
+								args.title.trim() !== doc.title
+							) {
+								doc.title = args.title.trim()
+								changed = true
+							}
+							if (typeof args.content === 'string' && args.content !== doc.content) {
+								doc.content = args.content
+								changed = true
+							}
+							if (changed) dirtyDocSlugs.add(slug)
+							return { ok: true, slug, changed }
+						}
+
+						if (call.name === 'read_transcript') {
+							const fromId = typeof args.fromId === 'string' ? args.fromId.trim() : ''
+							const toId = typeof args.toId === 'string' ? args.toId.trim() : ''
+							const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : ''
+							const limit = Math.min(
+								30,
+								Math.max(1, typeof args.limit === 'number' ? Math.floor(args.limit) : 15),
+							)
+							let startIdx = 0
+							if (fromId) {
+								const idx = stagedTurns.findIndex((t) => t.id === fromId)
+								if (idx >= 0) startIdx = idx
+							}
+							let endIdx = stagedTurns.length - 1
+							if (toId) {
+								const idx = stagedTurns.findIndex((t) => t.id === toId)
+								if (idx >= 0) endIdx = idx
+							}
+							let sliced = stagedTurns.slice(startIdx, endIdx + 1)
+							if (query) {
+								sliced = sliced.filter(
+									(t) =>
+										t.text.toLowerCase().includes(query) ||
+										t.speaker.toLowerCase().includes(query) ||
+										(t.translation?.toLowerCase().includes(query) ?? false),
+								)
+							}
+							sliced = sliced.slice(0, limit)
+							return {
+								totalTurns: stagedTurns.length,
+								returned: sliced.length,
+								turns: sliced.map((t) => ({
+									id: t.id,
+									at: t.at,
+									speaker: t.speaker,
+									text: t.text,
+									...(t.translation ? { translation: t.translation } : {}),
+								})),
+							}
+						}
+
+						if (call.name === 'update_transcript_turn') {
+							const turnId = typeof args.turnId === 'string' ? args.turnId.trim() : ''
+							const turn = stagedTurns.find((t) => t.id === turnId)
+							if (!turn) return { ok: false, error: 'turn_not_found' }
+							let textChanged = false
+							let speakerChanged = false
+							if (
+								typeof args.text === 'string' &&
+								args.text.trim() &&
+								args.text.trim() !== turn.text
+							) {
+								turn.text = args.text.trim()
+								textChanged = true
+							}
+							if (
+								typeof args.translation === 'string' &&
+								args.translation !== (turn.translation ?? '')
+							) {
+								turn.translation = args.translation.trim() || undefined
+								textChanged = true
+							}
+							if (textChanged) {
+								const prev = stagedTextUpdates.get(turn.id)
+								stagedTextUpdates.set(turn.id, {
+									id: turn.id,
+									text: turn.text,
+									...(turn.translation !== undefined ? { translation: turn.translation } : {}),
+									...(prev?.refined ? { refined: true } : {}),
+								})
+							}
+							if (typeof args.speaker === 'string' && args.speaker.trim()) {
+								const rawSpk = args.speaker.trim()
+								const dirMatched = matchPersonInDirectory(rawSpk, peopleDirectory, detail.attendees)
+								const resolvedRaw =
+									dirMatched && !/^(?:我|Me)$/i.test(rawSpk)
+										? /^(?:远端(?:-\d+)?|Remote(?:-\d+)?|我|Me)(?:\s|\()/i.test(rawSpk)
+											? buildSpeakerDisplayForPerson(rawSpk, dirMatched.name)
+											: dirMatched.name
+										: rawSpk
+								const targetDisplay = resolveTargetSpeakerDisplay(resolvedRaw, workspace.entities)
+								if (dirMatched) stagedPersonLinks.add(dirMatched.id)
+								if (targetDisplay && targetDisplay !== turn.speaker) {
+									turn.speaker = targetDisplay
+									stagedSpeakerUpdates.set(turn.id, { id: turn.id, speaker: targetDisplay })
+									speakerChanged = true
+								}
+							}
+							return { ok: true, turnId, textChanged, speakerChanged }
+						}
+
+						if (call.name === 'update_post_meeting_notes') {
+							const resNotes = applyPostMeetingNotesToolCall(notes, workspace, args)
+							if (resNotes.changed) notesTouched = true
+							if (resNotes.workspaceChanged) {
+								workspaceTouched = true
+								lastWorkspaceFocusId = 'summary'
+								lastWorkspaceToolLabel = 'update_post_meeting_notes'
+							}
+							return {
+								ok: true,
+								changed: resNotes.changed,
+								workspaceSynced: resNotes.workspaceChanged,
+							}
+						}
+
+						if (call.name === 'update_meeting_meta') {
+							const nextTitle =
+								typeof args.title === 'string' && args.title.trim()
+									? args.title.trim().slice(0, 120)
+									: undefined
+							const nextDescription =
+								typeof args.description === 'string'
+									? normalizeMeetingDescription(args.description)
+									: undefined
+							let nextTagIds: string[] | undefined
+							if (Array.isArray(args.tagIds)) {
+								const resolvedIds: string[] = []
+								for (const raw of args.tagIds) {
+									const clean = String(raw ?? '')
+										.trim()
+										.toLowerCase()
+									if (!clean) continue
+									const match = allTags.find(
+										(t) => t.id.toLowerCase() === clean || t.name.toLowerCase() === clean,
+									)
+									if (match && !resolvedIds.includes(match.id)) resolvedIds.push(match.id)
+								}
+								nextTagIds = resolvedIds
+							}
+							let nextSeriesId: string | null | undefined
+							if (args.seriesId === null || args.seriesId === '') {
+								nextSeriesId = null
+							} else if (typeof args.seriesId === 'string' && args.seriesId.trim()) {
+								const cleanSeries = args.seriesId.trim().toLowerCase()
+								const matchedSeries = allSeries.find(
+									(s) => s.id.toLowerCase() === cleanSeries || s.name.toLowerCase() === cleanSeries,
+								)
+								if (matchedSeries) nextSeriesId = matchedSeries.id
+							}
+							stagedMetaPatch = {
+								...(stagedMetaPatch ?? {}),
+								...(nextTitle ? { title: nextTitle } : {}),
+								...(nextDescription !== undefined ? { description: nextDescription } : {}),
+								...(nextSeriesId !== undefined ? { seriesId: nextSeriesId } : {}),
+								...(nextTagIds !== undefined ? { tagIds: nextTagIds } : {}),
+							}
+							return {
+								ok: true,
+								title: stagedMetaPatch.title ?? detail.title,
+								description: stagedMetaPatch.description ?? detail.description,
+							}
+						}
+
+						if (call.name === 'reassign_turn_speakers') {
+							const rawToSpeaker = typeof args.toSpeaker === 'string' ? args.toSpeaker.trim() : ''
+							if (!rawToSpeaker) return { ok: false, error: 'missing_target_speaker' }
+							const dirMatched = matchPersonInDirectory(
+								rawToSpeaker,
+								peopleDirectory,
+								detail.attendees,
+							)
+							const resolvedRaw =
+								dirMatched && !/^(?:我|Me)$/i.test(rawToSpeaker)
+									? /^(?:远端(?:-\d+)?|Remote(?:-\d+)?|我|Me)(?:\s|\()/i.test(rawToSpeaker)
+										? buildSpeakerDisplayForPerson(rawToSpeaker, dirMatched.name)
+										: dirMatched.name
+									: rawToSpeaker
+							const targetDisplay = resolveTargetSpeakerDisplay(resolvedRaw, workspace.entities)
+							const idSet = Array.isArray(args.turnIds)
+								? new Set(
+										args.turnIds
+											.filter((v): v is string => typeof v === 'string')
+											.map((v) => v.trim())
+											.filter(Boolean),
+									)
+								: null
+							const fromTurnId = typeof args.fromTurnId === 'string' ? args.fromTurnId.trim() : ''
+							const toTurnId = typeof args.toTurnId === 'string' ? args.toTurnId.trim() : ''
+							const fromIdx = fromTurnId ? stagedTurns.findIndex((t) => t.id === fromTurnId) : -1
+							const toIdx = toTurnId ? stagedTurns.findIndex((t) => t.id === toTurnId) : -1
+							const fromMs =
+								typeof args.fromClock === 'string' ? parseClockToMs(args.fromClock) : null
+							const toMs = typeof args.toClock === 'string' ? parseClockToMs(args.toClock) : null
+							const fromSpeakerFilter =
+								typeof args.fromSpeaker === 'string' ? args.fromSpeaker.trim().toLowerCase() : ''
+
+							if (!(
+								(idSet && idSet.size > 0) ||
+								fromIdx >= 0 ||
+								toIdx >= 0 ||
+								fromMs !== null ||
+								toMs !== null ||
+								fromSpeakerFilter
+							)) {
+								return { ok: false, error: 'missing_turn_selector' }
+							}
+
+							let updatedCount = 0
+							let touchedTail = false
+							let lastMatchedTurn: TranscriptTurn | null = null
+							stagedTurns.forEach((turn, idx) => {
+								if (idSet && idSet.size > 0 && !idSet.has(turn.id)) return
+								if (fromIdx >= 0 && idx < fromIdx) return
+								if (toIdx >= 0 && idx > toIdx) return
+								if (fromMs !== null && turn.endMs < fromMs) return
+								if (toMs !== null && turn.startMs > toMs) return
+								if (fromSpeakerFilter) {
+									const fullLower = turn.speaker.toLowerCase()
+									const baseLower = turn.speaker
+										.replace(/\s*\([^)]*\)\s*$/, '')
+										.trim()
+										.toLowerCase()
+									if (
+										fullLower !== fromSpeakerFilter &&
+										baseLower !== fromSpeakerFilter &&
+										!fullLower.includes(`(${fromSpeakerFilter})`)
+									) {
+										return
+									}
+								}
+								lastMatchedTurn = turn
+								if (idx === stagedTurns.length - 1) touchedTail = true
+								if (turn.speaker === targetDisplay) return
+								turn.speaker = targetDisplay
+								stagedSpeakerUpdates.set(turn.id, { id: turn.id, speaker: targetDisplay })
+								updatedCount += 1
+							})
+							if (dirMatched) stagedPersonLinks.add(dirMatched.id)
+							if (touchedTail && lastMatchedTurn) {
+								const matchedTrack = (lastMatchedTurn as TranscriptTurn).track
+								const activeSess = this.sessions.get(meetingId)
+								const rawKey =
+									activeSess?.lastRawSpeakerByTrack[matchedTrack] ||
+									(lastMatchedTurn as TranscriptTurn).speaker.replace(/\s*\([^)]*\)\s*$/, '').trim()
+								if (rawKey) {
+									stagedSpeakerOverrides.push({
+										track: matchedTrack,
+										rawKey,
+										display: targetDisplay,
+									})
+								}
+							}
+							return { ok: true, updatedCount, targetSpeaker: targetDisplay }
+						}
+
+						if (call.name === 'replace_term_globally') {
+							const wrong = typeof args.wrong === 'string' ? args.wrong.trim() : ''
+							const right = typeof args.right === 'string' ? args.right.trim() : ''
+							if (!wrong || !right || wrong === right) {
+								return { ok: false, error: 'invalid_term_replacement' }
+							}
+
+							let turnsUpdated = 0
+							for (const t of stagedTurns) {
+								const nextText = replaceTermsInText(t.text, [wrong], right)
+								const nextTranslation = t.translation
+									? replaceTermsInText(t.translation, [wrong], right)
+									: undefined
+								if (nextText !== t.text || nextTranslation !== t.translation) {
+									t.text = nextText
+									if (nextTranslation !== undefined) t.translation = nextTranslation
+									const prev = stagedTextUpdates.get(t.id)
+									stagedTextUpdates.set(t.id, {
+										id: t.id,
+										text: nextText,
+										...(nextTranslation !== undefined ? { translation: nextTranslation } : {}),
+										...(prev?.refined ? { refined: true } : {}),
+									})
+									turnsUpdated += 1
+								}
+							}
+							if (args.addToGlossary !== false) {
+								stagedGlossaryAdds.add(right)
+							}
+
+							const wsChangedByProp = propagateEntityInWorkspace(workspace, {
+								canonicalName: right,
+								oldNames: [wrong],
+							})
+							let entChanged = false
+							for (const ent of workspace.entities) {
+								const nextEntName = replaceTermsInText(ent.name, [wrong], right)
+								const nextAliases = ent.aliases.map((a) =>
+									a.trim().toLowerCase() === wrong.toLowerCase()
+										? a
+										: replaceTermsInText(a, [wrong], right),
+								)
+								if (nextEntName !== ent.name) {
+									if (!nextAliases.some((a) => a.trim().toLowerCase() === wrong.toLowerCase())) {
+										nextAliases.push(wrong)
+									}
+								}
+								if (
+									nextEntName !== ent.name ||
+									nextAliases.length !== ent.aliases.length ||
+									nextAliases.some((a, idx) => a !== ent.aliases[idx])
+								) {
+									ent.name = nextEntName
+									ent.aliases = [...new Set(nextAliases)]
+									entChanged = true
+								}
+							}
+							const workspaceUpdated = wsChangedByProp || entChanged
+							if (workspaceUpdated) {
+								if (entChanged && !wsChangedByProp) workspace.revision += 1
+								workspaceTouched = true
+								lastWorkspaceToolLabel = `replace_term_globally(${wrong} -> ${right})`
+							}
+
+							let notesUpdated = false
+							if (
+								Boolean(notes.overview) ||
+								notes.decisions.length > 0 ||
+								notes.actions.length > 0 ||
+								notes.risks.length > 0
+							) {
+								notesUpdated = propagateEntityInNotes(notes, {
+									canonicalName: right,
+									oldNames: [wrong],
+								})
+								if (notesUpdated) notesTouched = true
+							}
+
+							const { docsUpdated, metaUpdated } = propagateTermAcrossDocsAndMeta([wrong], right)
+							stagedHotwords.push(right)
+							return {
+								ok: true,
+								wrong,
+								right,
+								turnsUpdated,
+								workspaceUpdated,
+								notesUpdated,
+								docsUpdated,
+								metaUpdated,
+							}
+						}
+
+						if (call.name === 'update_meeting_hotwords') {
+							const rawTerms = Array.isArray(args.hotwords)
+								? args.hotwords.filter((item): item is string => typeof item === 'string')
+								: []
+							stagedHotwords.push(...rawTerms)
+							return { ok: true, count: rawTerms.length }
+						}
+
+						if (call.name === 'upsert_entity') {
+							const applied = applyWorkspaceToolCall(workspace, call)
+							const entity = applied.entity
+							const replacedNames = applied.replacedNames ?? []
+							const shouldPropagate =
+								Boolean(entity) &&
+								args.propagate !== false &&
+								(replacedNames.length > 0 ||
+									Boolean(entity?.speakerLabel && entity.kind === 'person') ||
+									args.propagate === true)
+
+							let turnsUpdated = 0
+							let workspaceUpdated = false
+							let notesUpdated = false
+							let docsUpdated = 0
+							if (entity && shouldPropagate) {
+								workspaceUpdated = propagateEntityInWorkspace(workspace, {
+									canonicalName: entity.name,
+									oldNames: replacedNames,
+									speakerLabel: entity.kind === 'person' ? entity.speakerLabel : undefined,
+								})
+								const changedIds = new Set<string>()
+								for (const turn of stagedTurns) {
+									const nextText = replaceTermsInText(turn.text, replacedNames, entity.name)
+									const nextTranslation = turn.translation
+										? replaceTermsInText(turn.translation, replacedNames, entity.name)
+										: undefined
+									const nextSpeaker =
+										entity.kind === 'person' && entity.speakerLabel
+											? formatSpeakerWithEntities(turn.speaker, workspace.entities)
+											: turn.speaker
+									if (nextText !== turn.text || nextTranslation !== turn.translation) {
+										turn.text = nextText
+										if (nextTranslation !== undefined) turn.translation = nextTranslation
+										const prev = stagedTextUpdates.get(turn.id)
+										stagedTextUpdates.set(turn.id, {
+											id: turn.id,
+											text: nextText,
+											...(nextTranslation !== undefined ? { translation: nextTranslation } : {}),
+											...(prev?.refined ? { refined: true } : {}),
+										})
+										changedIds.add(turn.id)
+									}
+									if (nextSpeaker !== turn.speaker) {
+										turn.speaker = nextSpeaker
+										stagedSpeakerUpdates.set(turn.id, { id: turn.id, speaker: nextSpeaker })
+										changedIds.add(turn.id)
+									}
+								}
+								turnsUpdated = changedIds.size
+								if (args.addToGlossary !== false) stagedGlossaryAdds.add(entity.name)
+								if (entity.kind === 'person' && entity.speakerLabel) {
+									const dirMatched = matchPersonInDirectory(
+										entity.name,
+										peopleDirectory,
+										detail.attendees,
+									)
+									if (dirMatched) stagedPersonLinks.add(dirMatched.id)
+								}
+								if (
+									Boolean(notes.overview) ||
+									notes.decisions.length > 0 ||
+									notes.actions.length > 0 ||
+									notes.risks.length > 0
+								) {
+									notesUpdated = propagateEntityInNotes(notes, {
+										canonicalName: entity.name,
+										oldNames: replacedNames,
+										speakerLabel: entity.kind === 'person' ? entity.speakerLabel : undefined,
+									})
+									if (notesUpdated) notesTouched = true
+								}
+								if (replacedNames.length > 0) {
+									docsUpdated = propagateTermAcrossDocsAndMeta(
+										replacedNames,
+										entity.name,
+									).docsUpdated
+								}
+							}
+							workspaceTouched = true
+							lastWorkspaceFocusId = applied.focusId
+							lastWorkspaceToolLabel = `upsert_entity(${entity?.name ?? applied.focusId ?? ''})`
+							return {
+								ok: true,
+								revision: workspace.revision,
+								entity,
+								propagated: { turnsUpdated, workspaceUpdated, notesUpdated, docsUpdated },
+							}
+						}
+
+						if (
+							call.name === 'append_timeline_node' ||
+							call.name === 'add_block' ||
+							call.name === 'update_block' ||
+							call.name === 'remove_block' ||
+							call.name === 'remove_entity' ||
+							call.name === 'update_executive_summary'
+						) {
+							const applied = applyWorkspaceToolCall(workspace, call)
+							workspaceTouched = true
+							lastWorkspaceFocusId = applied.focusId
+							lastWorkspaceToolLabel = `${call.name}(${applied.focusId ?? ''})`
+							if (call.name === 'update_executive_summary') {
+								notes.overview = workspace.executiveSummary.overview || notes.overview
+								if (workspace.executiveSummary.decisions.length > 0) {
+									notes.decisions = [...workspace.executiveSummary.decisions]
+								}
+								if (workspace.executiveSummary.actions.length > 0) {
+									notes.actions = dedupeActionIds(workspace.executiveSummary.actions)
+								}
+								notesTouched = true
+							}
+							return { ok: true, revision: workspace.revision, focusId: applied.focusId }
+						}
+
+						return { ok: false, error: `UNKNOWN_TOOL:${call.name}` }
 					},
 					onUsage: (u) => {
 						llmUsage = u
@@ -8788,24 +9719,210 @@ export class MeetingOrchestrator {
 				})
 				reply = toolRes.text.trim()
 			} catch {
+				toolsFailed = true
 				reply = ''
 			}
-			if (!reply) {
-				reply = await llm.generateText({
-					systemPrompt,
-					userPrompt,
-					reasoningEffort: 'low',
-					onUsage: (u) => {
-						llmUsage = u
-					},
+
+			// Phase 3 (short write lock): atomically commit all staged cross-asset mutations & broadcast WS updates
+			const hasStagedMutations =
+				!toolsFailed &&
+				(stagedSpeakerUpdates.size > 0 ||
+					stagedTextUpdates.size > 0 ||
+					stagedGlossaryAdds.size > 0 ||
+					stagedPersonLinks.size > 0 ||
+					stagedSpeakerOverrides.length > 0 ||
+					stagedHotwords.length > 0 ||
+					stagedMetaPatch !== null ||
+					dirtyDocSlugs.size > 0 ||
+					workspaceTouched ||
+					notesTouched)
+
+			const syncedSummaryParts: string[] = []
+			if (hasStagedMutations && !this.discarded.has(meetingId)) {
+				await this.runWithWriteLock(meetingId, () => {
+					if (this.discarded.has(meetingId)) return
+					const latest = this.vault.getMeeting(meetingId)
+					if (!latest) return
+
+					const currentTurnsById = new Map(latest.turns.map((t) => [t.id, t] as const))
+					const validSpeakerUpdates: Array<{ id: string; speaker: string }> = []
+					for (const upd of stagedSpeakerUpdates.values()) {
+						const cur = currentTurnsById.get(upd.id)
+						const orig = snapshotTurnsById.get(upd.id)
+						if (cur && orig && cur.speaker === orig.speaker && cur.speaker !== upd.speaker) {
+							validSpeakerUpdates.push(upd)
+						}
+					}
+					const validTextUpdates: Array<{
+						id: string
+						text: string
+						translation?: string
+						refined?: boolean
+					}> = []
+					for (const upd of stagedTextUpdates.values()) {
+						const cur = currentTurnsById.get(upd.id)
+						const orig = snapshotTurnsById.get(upd.id)
+						if (cur && orig && cur.text === orig.text) {
+							validTextUpdates.push(upd)
+						}
+					}
+
+					const glossaryAdds: string[] = []
+					for (const term of stagedGlossaryAdds) {
+						this.vault.addGlossaryTerm(term)
+						glossaryAdds.push(term)
+					}
+
+					let persistedTurns = latest.turns
+					const transcriptChanged = validSpeakerUpdates.length > 0 || validTextUpdates.length > 0
+					if (validSpeakerUpdates.length > 0) {
+						persistedTurns = this.vault.updateTurnSpeakersBatch(meetingId, validSpeakerUpdates, {
+							deferDerived: this.isRecordingActive(meetingId),
+							source: 'user',
+						})
+					}
+					if (validTextUpdates.length > 0) {
+						persistedTurns = this.vault.updateTurnsTextBatch(meetingId, validTextUpdates, {
+							deferDerived: this.isRecordingActive(meetingId),
+							source: 'user',
+						})
+					}
+					if (transcriptChanged || glossaryAdds.length > 0) {
+						this.emit({
+							type: 'transcript_updated',
+							meetingId,
+							turns: persistedTurns,
+							...(glossaryAdds.length > 0 ? { glossaryAdds } : {}),
+						})
+					}
+					if (transcriptChanged) {
+						const affectedTurnIds = new Set([
+							...validSpeakerUpdates.map((u) => u.id),
+							...validTextUpdates.map((u) => u.id),
+						])
+						syncedSummaryParts.push(
+							locale === 'en'
+								? `transcript (${affectedTurnIds.size} turns)`
+								: `逐字稿（${affectedTurnIds.size} 处）`,
+						)
+					}
+					if (glossaryAdds.length > 0) {
+						syncedSummaryParts.push(locale === 'en' ? 'glossary' : '术语表')
+					}
+
+					if (stagedPersonLinks.size > 0) {
+						for (const personId of stagedPersonLinks) {
+							this.vault.linkPersonToMeeting(meetingId, personId)
+						}
+						this.emit({ type: 'people_updated', people: this.vault.listPeople() })
+					}
+
+					const activeSess = this.sessions.get(meetingId)
+					if (activeSess && stagedSpeakerOverrides.length > 0) {
+						for (const ov of stagedSpeakerOverrides) {
+							activeSess.speakerOverrides[ov.track].set(ov.rawKey, ov.display)
+							activeSess.speakerOverrides[ov.track].set(
+								ov.rawKey.replace(/\s*\([^)]*\)\s*$/, '').trim(),
+								ov.display,
+							)
+						}
+					}
+
+					if (stagedMetaPatch) {
+						const updatedSummary = this.vault.updateMeetingMeta(meetingId, stagedMetaPatch)
+						if (updatedSummary) {
+							this.emit({ type: 'meeting_status', meeting: updatedSummary })
+							syncedSummaryParts.push(locale === 'en' ? 'meeting metadata' : '会议信息')
+						}
+					}
+
+					if (stagedHotwords.length > 0) {
+						const currentSummary = this.vault.getMeetingSummary(meetingId)
+						const prevHotwords = extractAiHotwordsFromMetadata(currentSummary?.metadata)
+						const nextHotwords = mergeMeetingHotwords([stagedHotwords, prevHotwords], 60)
+						const updatedSummary = this.vault.updateMeetingAiHotwords(meetingId, nextHotwords)
+						if (updatedSummary) this.emit({ type: 'meeting_status', meeting: updatedSummary })
+					}
+
+					let committedDocs = 0
+					for (const slug of dirtyDocSlugs) {
+						const stagedDoc = stagedDocsBySlug.get(slug)
+						if (!stagedDoc) continue
+						try {
+							this.vault.putMeetingDoc(meetingId, {
+								slug: stagedDoc.slug,
+								kind: stagedDoc.kind,
+								title: stagedDoc.title,
+								content: stagedDoc.content,
+								source: stagedDoc.source,
+								ifMatchRevision: stagedDoc.revision,
+							})
+							committedDocs += 1
+						} catch {
+							// Skip doc if concurrently modified (CAS protection)
+						}
+					}
+					if (committedDocs > 0) {
+						this.emit({
+							type: 'documents_updated',
+							meetingId,
+							docs: this.vault.listMeetingDocSummaries(meetingId),
+						})
+						syncedSummaryParts.push(
+							locale === 'en' ? `${committedDocs} doc(s)` : `会议文档（${committedDocs} 篇）`,
+						)
+					}
+
+					if (workspaceTouched && latest.workspace.revision === startWorkspaceRev) {
+						this.vault.saveWorkspace(meetingId, workspace)
+						this.emit({
+							type: 'workspace_updated',
+							meetingId,
+							workspace: structuredClone(workspace),
+							...(lastWorkspaceFocusId ? { focusId: lastWorkspaceFocusId } : {}),
+							...(lastWorkspaceToolLabel ? { toolLabel: lastWorkspaceToolLabel } : {}),
+						})
+						syncedSummaryParts.push(locale === 'en' ? 'workspace & entities' : '工作区与实体')
+					}
+
+					if (notesTouched && (latest.notesRevision ?? 0) === startNotesRev) {
+						this.vault.saveNotes(meetingId, notes)
+						this.emit({ type: 'notes_updated', meetingId, notes })
+						syncedSummaryParts.push(locale === 'en' ? 'post-meeting notes' : '终版纪要')
+					}
 				})
+			}
+
+			if (!reply) {
+				if (syncedSummaryParts.length > 0 || taxonomyTouched) {
+					const items =
+						syncedSummaryParts.length > 0
+							? syncedSummaryParts.join(locale === 'en' ? ', ' : '、')
+							: locale === 'en'
+								? 'tags/series'
+								: '标签与系列'
+					reply =
+						locale === 'en'
+							? `Synchronized corrections across: ${items}.`
+							: `已同步修正以下资产：${items}。`
+				} else {
+					reply = await llm.generateText({
+						systemPrompt,
+						userPrompt,
+						reasoningEffort: this.getEffort(),
+						onUsage: (u) => {
+							llmUsage = u
+						},
+					})
+				}
 			}
 			const latencyMs = Math.round(performance.now() - t0)
 			this.emitTelemetry({
 				id: telemetryId,
 				kind: 'copilot',
 				status: 'ok',
-				label: 'Rosō AI 已回复',
+				label: syncedSummaryParts.length > 0 ? 'Rosō AI 已同步修正资产' : 'Rosō AI 已回复',
+				...(syncedSummaryParts.length > 0 ? { detail: syncedSummaryParts.join(' · ') } : {}),
 				latencyMs,
 				meetingId,
 			})

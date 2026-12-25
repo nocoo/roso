@@ -5359,4 +5359,256 @@ describe('MeetingOrchestrator', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('synchronizes review copilot error corrections across notes, transcript, workspace, entities, docs, meta, and glossary', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-copilot-asset-sync-'))
+		const vault = new WorkspaceVault(dir)
+		const events: LiveWsEvent[] = []
+		let seenPrompt = ''
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => ({
+				id: 'mock',
+				modelName: 'mock',
+				capabilities: {
+					supportsStreaming: true,
+					supportsDiarization: false,
+					supportsHotwords: true,
+					supportedLanguages: ['zh', 'en'],
+				},
+				createStreamSession: async () => ({
+					pushPcm: () => {},
+					commit: () => {},
+					close: async () => {},
+				}),
+				transcribeFile: async () => [],
+			}),
+			getLlmProvider: () => ({
+				id: 'copilot-sync-llm',
+				modelName: 'group/workflow',
+				async generateText() {
+					return ''
+				},
+				async generateWithTools({ userPrompt, executeTool }) {
+					seenPrompt = userPrompt
+					// Exercise read + full cross-asset correction tools in one copilot turn
+					const nodeRes = await executeTool({
+						id: 'c-read-node',
+						name: 'read_workspace_node',
+						arguments: { nodeId: 'node-1' },
+					})
+					assert.equal((nodeRes as { ok: boolean }).ok, true)
+					const trRes = await executeTool({
+						id: 'c-read-tr',
+						name: 'read_transcript',
+						arguments: { query: 'Exa', limit: 5 },
+					})
+					assert.equal((trRes as { returned: number }).returned, 2)
+					const docRes = await executeTool({
+						id: 'c-read-doc',
+						name: 'read_meeting_doc',
+						arguments: { slug: 'deep-dive' },
+					})
+					assert.equal((docRes as { ok: boolean }).ok, true)
+
+					await executeTool({
+						id: 'c-replace',
+						name: 'replace_term_globally',
+						arguments: { wrong: 'Exa', right: 'Aether' },
+					})
+					await executeTool({
+						id: 'c-turn',
+						name: 'update_transcript_turn',
+						arguments: {
+							turnId: 't-2',
+							text: '确认 Q2 上线 Aether 检索网关。',
+							speaker: 'Qiongfang Zhang',
+						},
+					})
+					await executeTool({
+						id: 'c-notes',
+						name: 'update_post_meeting_notes',
+						arguments: {
+							overview: '确认采用 Aether 引擎并于 Q2 上线。',
+							removeDecision: 'Q1 上线',
+							addDecision: 'Q2 上线 Aether 检索网关',
+							updateAction: {
+								id: 'act-1',
+								text: 'Q2 完成 Aether 接入验证',
+								owner: 'Qiongfang Zhang',
+							},
+							addRisk: '高并发场景需提前压测',
+						},
+					})
+					await executeTool({
+						id: 'c-doc',
+						name: 'update_meeting_doc',
+						arguments: {
+							slug: 'deep-dive',
+							content: '# Aether 调研\n\n已修正为 Aether 并补充 Q2 计划。',
+						},
+					})
+					await executeTool({
+						id: 'c-meta',
+						name: 'update_meeting_meta',
+						arguments: { description: '对齐 Aether Q2 上线方案' },
+					})
+					await executeTool({
+						id: 'c-hw',
+						name: 'update_meeting_hotwords',
+						arguments: { hotwords: ['Aether', 'LIFT'] },
+					})
+					// Return empty text to verify deterministic asset-sync summary fallback
+					return { text: '', toolCalls: [] }
+				},
+			}),
+			onEvent: (ev) => events.push(ev),
+			periodicIntervalMs: 600_000,
+			idleAutoEndMs: 600_000,
+		})
+		try {
+			// Verify ASCII word boundary safety in replaceTermsInText
+			assert.equal(
+				replaceTermsInText(
+					'We tried Exa as a concrete example and exact match, 用Exa搜索',
+					['Exa'],
+					'Aether',
+				),
+				'We tried Aether as a concrete example and exact match, 用Aether搜索',
+			)
+
+			const mtg = vault.createMeeting({
+				title: 'Exa 架构复盘',
+				mode: 'dual',
+				attendees: [{ name: 'Qiongfang Zhang' }],
+			})
+			vault.upsertPerson({ name: 'Qiongfang Zhang', aliases: ['Qiongfang'] })
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-1',
+				at: '00:05',
+				track: 'mic',
+				speaker: '我',
+				text: 'We evaluated Exa for this exact example.',
+				startMs: 5000,
+				endMs: 9000,
+				final: true,
+			})
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-2',
+				at: '00:12',
+				track: 'remote',
+				speaker: '远端-1',
+				text: '确认 Q1 上线 Exa 检索网关。',
+				startMs: 12_000,
+				endMs: 16_000,
+				final: true,
+			})
+			vault.saveWorkspace(mtg.id, {
+				meetingId: mtg.id,
+				revision: 1,
+				executiveSummary: {
+					overview: '评估 Exa 检索架构。',
+					decisions: ['Q1 上线 Exa'],
+					actions: [{ id: 'act-1', text: 'Q1 完成 Exa 接入', owner: '我', done: false }],
+				},
+				entities: [
+					{
+						id: 'ent-1',
+						name: 'Exa',
+						kind: 'project',
+						aliases: [],
+					},
+				],
+				timelineNodes: [
+					{
+						id: 'node-1',
+						time: '00:05',
+						title: 'Exa 讨论',
+						blocks: [
+							{
+								id: 'blk-1',
+								type: 'markdown',
+								content: '评估 Exa 架构。',
+								anchors: ['t-1'],
+								revision: 1,
+							},
+						],
+					},
+				],
+			})
+			vault.saveNotes(mtg.id, {
+				overview: '评估 Exa 检索架构。',
+				decisions: ['Q1 上线 Exa'],
+				actions: [{ id: 'act-1', text: 'Q1 完成 Exa 接入', owner: '我', done: false }],
+				risks: ['Exa 配额不足'],
+				chapters: [{ at: 5, label: 'Exa 方案评审' }],
+			})
+			vault.putMeetingDoc(mtg.id, {
+				slug: 'deep-dive',
+				kind: 'report',
+				title: 'Exa 调研报告',
+				content: '# Exa\n\n初步评估 Exa 能力。',
+				source: 'user',
+			})
+			vault.updateMeetingStatus(mtg.id, { status: 'completed' })
+
+			const reply = await orch.askCopilot(
+				mtg.id,
+				'Exa 拼错了应该是 Aether，另外 t-2 是 Qiongfang 说的且改到 Q2 上线，帮我同步改掉全部资产。',
+				[
+					{ role: 'user', text: '列出刚才的待办' },
+					{ role: 'ai', text: '目前只有 Q1 完成 Exa 接入。' },
+				],
+			)
+
+			assert.match(seenPrompt, /Recent Conversation:/)
+			assert.match(reply, /已同步修正以下资产/)
+			assert.match(reply, /逐字稿/)
+			assert.match(reply, /终版纪要/)
+			assert.match(reply, /工作区与实体/)
+			assert.match(reply, /会议文档/)
+
+			const updated = vault.getMeeting(mtg.id)!
+			// 1. Transcript updated with ASCII boundary intact ("example"/"exact" preserved)
+			assert.equal(updated.turns[0]!.text, 'We evaluated Aether for this exact example.')
+			assert.equal(updated.turns[1]!.text, '确认 Q2 上线 Aether 检索网关。')
+			assert.equal(updated.turns[1]!.speaker, 'Qiongfang Zhang')
+
+			// 2. Post-meeting notes updated across overview, decisions, actions, and risks
+			assert.equal(updated.notes.overview, '确认采用 Aether 引擎并于 Q2 上线。')
+			assert.deepEqual(updated.notes.decisions, ['Q2 上线 Aether 检索网关'])
+			assert.equal(updated.notes.actions[0]!.text, 'Q2 完成 Aether 接入验证')
+			assert.equal(updated.notes.actions[0]!.owner, 'Qiongfang Zhang')
+			assert.deepEqual(updated.notes.risks, ['Aether 配额不足', '高并发场景需提前压测'])
+			assert.equal(updated.notes.chapters[0]!.label, 'Aether 方案评审')
+
+			// 3. Workspace timeline, executive summary, and entity (with old name preserved as alias) synced
+			assert.equal(updated.workspace.entities[0]!.name, 'Aether')
+			assert.ok(updated.workspace.entities[0]!.aliases.includes('Exa'))
+			assert.equal(updated.workspace.timelineNodes[0]!.title, 'Aether 讨论')
+			assert.equal(
+				updated.workspace.executiveSummary.overview,
+				'确认采用 Aether 引擎并于 Q2 上线。',
+			)
+
+			// 4. Meeting title, description, attached doc, and glossary all synced
+			assert.equal(updated.title, 'Aether 架构复盘')
+			assert.equal(updated.description, '对齐 Aether Q2 上线方案')
+			const updatedDoc = vault.getMeetingDoc(mtg.id, 'deep-dive')
+			assert.equal(updatedDoc?.title, 'Aether 调研报告')
+			assert.match(updatedDoc?.content ?? '', /已修正为 Aether 并补充 Q2 计划/)
+			assert.ok(vault.getGlossary().includes('Aether'))
+
+			// 5. All live WS broadcasts emitted for instant UI sync
+			assert.ok(events.some((e) => e.type === 'transcript_updated'))
+			assert.ok(events.some((e) => e.type === 'workspace_updated'))
+			assert.ok(events.some((e) => e.type === 'notes_updated'))
+			assert.ok(events.some((e) => e.type === 'documents_updated'))
+			assert.ok(events.some((e) => e.type === 'meeting_status'))
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })

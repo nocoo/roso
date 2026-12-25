@@ -255,7 +255,11 @@ export function LiveView({
 		quote: string
 		note: string
 	}) => Promise<unknown>
-	onAskCopilot: (meetingId: string, question: string) => Promise<string>
+	onAskCopilot: (
+		meetingId: string,
+		question: string,
+		history?: ReadonlyArray<{ role: 'user' | 'ai'; text: string }>,
+	) => Promise<string>
 	onOpenView: (view: AppViewTab) => void
 	onOpenAudioSettings?: () => void
 	onBack?: () => void
@@ -465,11 +469,12 @@ export function LiveView({
 			const clean = question.trim()
 			if (!currentMeeting || !clean || copilotAsking) return
 			const qId = String(Date.now())
+			const recentHistory = copilotMessages.slice(-8).map((m) => ({ role: m.role, text: m.text }))
 			setCopilotMessages((list) => [...list, { id: `${qId}-q`, role: 'user', text: clean }])
 			setCopilotDraft('')
 			setCopilotAsking(true)
 			try {
-				const answer = await onAskCopilot(currentMeeting.id, clean)
+				const answer = await onAskCopilot(currentMeeting.id, clean, recentHistory)
 				setCopilotMessages((list) => [...list, { id: `${qId}-a`, role: 'ai', text: answer }])
 			} catch (err) {
 				setCopilotMessages((list) => [
@@ -487,7 +492,7 @@ export function LiveView({
 				setCopilotAsking(false)
 			}
 		},
-		[copilotAsking, onAskCopilot, t],
+		[copilotAsking, copilotMessages, onAskCopilot, t],
 	)
 
 	// Auto-follow bottom of transcript when live

@@ -2223,7 +2223,8 @@ export class MeetingSessionStore {
 				return annotation
 			},
 
-			askCopilot: (meetingId, question) => this.transport.askCopilot(meetingId, question),
+			askCopilot: (meetingId, question, history) =>
+				this.transport.askCopilot(meetingId, question, history),
 
 			selectVaultAiThread: async (threadId) => {
 				const seq = ++this.navSeq
