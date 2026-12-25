@@ -2301,4 +2301,111 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('classifies steady mic room noise (~0.009 RMS) as silence so CloudSync authorizes mic audio and echo-suppressed drafts never stick pending', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-ambient-silence-'))
+		const vault = new WorkspaceVault(dir)
+		let batchCalls = 0
+		let emitMic: (ev: SttTranscriptEvent) => void = () => {}
+		const stt: SttProvider = {
+			id: 'mock-mai',
+			modelName: 'mai-mock',
+			capabilities: DEFAULT_TEST_CAPABILITIES,
+			createStreamSession: async (cfg) => {
+				if (cfg.track === 'mic') emitMic = cfg.onEvent
+				return {
+					pushPcm: () => {},
+					commit: () => {},
+					close: async () => {},
+				}
+			},
+			transcribeFile: async () => [],
+		}
+		const batchProvider: LiveBatchProvider = {
+			id: 'mock-mai',
+			modelName: 'mai-mock',
+			transcribeBuffer: async () => {
+				batchCalls += 1
+				return {
+					provider: 'mock-mai',
+					model: 'mai-mock',
+					phrases: [],
+					timingMode: 'exact_word',
+				}
+			},
+		}
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => stt,
+			getBatchSttProvider: () => batchProvider,
+			getLlmProvider: () => makeFakeLlm(),
+			getAudioDestinationPolicy: () => 'cloud_allowed',
+			periodicIntervalMs: 600_000,
+			idleAutoEndMs: 600_000,
+		})
+		try {
+			const mtg = vault.createMeeting({ title: 'Ambient Noise Floor Gate', mode: 'dual' })
+			await orch.startMeeting(mtg.id)
+
+			// 1. Push 20s of steady room noise (amp ~400 -> rms ~0.0086) plus one isolated click
+			let written = 0
+			for (let sec = 0; sec < 20; sec++) {
+				for (let f = 0; f < 10; f++) {
+					const frame = createTone(1600, sec === 7 && f === 0 ? 1100 : 400)
+					written += frame.length
+					orch.ingestPcmFrame(mtg.id, 'mic', frame)
+				}
+			}
+			await new Promise((r) => setTimeout(r, 80))
+
+			// 2. Push a remote turn and then an exact echo on mic so isEchoBlock suppresses it
+			vault.appendOrUpdateTurn(mtg.id, {
+				id: 't-remote-src',
+				at: '00:00:21',
+				track: 'remote',
+				speaker: '远端-1',
+				text: 'hello echo line repeated from speaker output cleanly',
+				startMs: 20_000,
+				endMs: 24_000,
+				final: true,
+			})
+			const echoFrame = createTone(TIMELINE_SAMPLE_RATE * 4, 8000)
+			written += echoFrame.length
+			orch.ingestPcmFrame(mtg.id, 'mic', echoFrame)
+			emitMic({
+				type: 'delta',
+				track: 'mic',
+				speakerLabel: '我',
+				text: 'hello echo line repeated from speaker output cleanly.',
+				startMs: 20_000,
+				endMs: 24_000,
+			})
+			await new Promise((r) => setTimeout(r, 120))
+
+			await orch.endMeeting(mtg.id)
+			await new Promise((r) => setTimeout(r, 120))
+
+			const journal = vault.getCaptureJournalState(mtg.id)
+			assert.equal(batchCalls, 0, 'steady room noise must settle locally without cloud ASR calls')
+			assert.equal(
+				journal.hasUnresolved,
+				false,
+				'steady room noise must not create unresolved gaps',
+			)
+			assert.equal(
+				journal.hasPendingCalibration,
+				false,
+				'echo-suppressed Take 0 window must not remain pending calibration',
+			)
+			assert.equal(
+				vault.isCloudAudioAllowedForMeeting(mtg.id, { track: 'mic', wavSamples: written }),
+				true,
+				'CloudSync must authorize mic audio once ambient noise settles cleanly as silence',
+			)
+		} finally {
+			await orch.closeAll()
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })

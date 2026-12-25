@@ -7779,6 +7779,8 @@ export class WorkspaceVault {
 				insertedCount += 1
 			}
 
+			const effectiveCalibrationStatus =
+				insertedTurnIds.length === 0 && calibrationStatus === 'pending' ? 'done' : calibrationStatus
 			const nowIso = new Date().toISOString()
 			this.stmt(
 				`INSERT INTO meeting_capture_journal (
@@ -7809,7 +7811,7 @@ export class WorkspaceVault {
 				seqEnd,
 				JSON.stringify(insertedTurnIds),
 				input.destinationPolicy,
-				calibrationStatus,
+				effectiveCalibrationStatus,
 				owner,
 				nowIso,
 				nowIso,

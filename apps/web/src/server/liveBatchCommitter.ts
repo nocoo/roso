@@ -7,6 +7,11 @@ import type {
 	TranscriptTurn,
 } from '../shared/types.ts'
 import {
+	isAcousticSilenceFromBins,
+	STRICT_SILENCE_MAX_PEAK,
+	STRICT_SILENCE_MAX_RMS,
+} from './compute/acousticSilence.ts'
+import {
 	extractAuthoritativeSentences,
 	type PreviousAuthoritativeTurnState,
 	planAuthoritativeWindow,
@@ -88,8 +93,8 @@ export const BATCH_DUAL_MIC_HOLD_RMS = 0.008
 export const BATCH_DUAL_MIC_PEAK_FLOOR = 0.04
 export const BATCH_DUAL_MIC_PREROLL_SAMPLES = Math.round(0.5 * TIMELINE_SAMPLE_RATE) // 0.5s
 export const BATCH_DUAL_MIC_RELEASE_SILENCE_SAMPLES = Math.round(0.7 * TIMELINE_SAMPLE_RATE) // 0.7s
-export const BATCH_VERIFIED_SILENCE_MAX_RMS = 0.004
-export const BATCH_VERIFIED_SILENCE_MAX_PEAK = 0.02
+export const BATCH_VERIFIED_SILENCE_MAX_RMS = STRICT_SILENCE_MAX_RMS
+export const BATCH_VERIFIED_SILENCE_MAX_PEAK = STRICT_SILENCE_MAX_PEAK
 export const BATCH_EVICT_LOOKBACK_SAMPLES = 6 * TIMELINE_SAMPLE_RATE // 6s
 
 const MAX_RETAINED_BINS = 1200
@@ -559,6 +564,7 @@ export class TrackWatermarkBuffer {
 	private authorizedSpans: SampleSpan[] = []
 	private mutedSpans: SampleSpan[] = []
 	private bins: EnergyBin[] = []
+	private ambientFloorRms: number | undefined
 	private lastProbeSample: number
 	private triggerSeq = 0
 
@@ -684,6 +690,10 @@ export class TrackWatermarkBuffer {
 		}
 
 		const { rms, peak } = computeRawPcmEnergy(pcm16)
+		if (rms > 0 && rms <= 0.014) {
+			this.ambientFloorRms =
+				this.ambientFloorRms === undefined ? rms : this.ambientFloorRms * 0.92 + rms * 0.08
+		}
 		const voiced = rms >= BATCH_DUAL_MIC_HOLD_RMS || peak >= BATCH_DUAL_MIC_PEAK_FLOOR
 		this.bins.push({ lo, hi, rms, peak, voiced })
 		if (this.bins.length > MAX_RETAINED_BINS) {
@@ -989,16 +999,14 @@ export class TrackWatermarkBuffer {
 		return { kind: 'authorized', sendLo, segHi: hi }
 	}
 
-	isVerifiedSilence(lo: number, hi: number): boolean {
+	isVerifiedSilence(lo: number, hi: number, mode: 'strict' | 'post_empty_asr' = 'strict'): boolean {
 		if (hi <= lo) return true
 		const overlapping = this.bins.filter((b) => b.hi > lo && b.lo < hi)
 		if (overlapping.length === 0) return false
-		for (const b of overlapping) {
-			if (b.rms >= BATCH_VERIFIED_SILENCE_MAX_RMS || b.peak >= BATCH_VERIFIED_SILENCE_MAX_PEAK) {
-				return false
-			}
-		}
-		return true
+		return isAcousticSilenceFromBins(overlapping, {
+			mode,
+			ambientFloorRms: this.ambientFloorRms,
+		})
 	}
 
 	getTrailingSilenceDuration(endSample = this.writtenThrough): number {
@@ -2763,7 +2771,7 @@ export class MeetingBatchCoordinator {
 			// If MAI-2.5 returned zero new speech for a genuinely non-silent mid-meeting window (rare transient empty response),
 			// retry instead of blindly deleting Take 0 drafts; if silent OR already covered on end-flush, cleanly hide stale duplicate draft!
 			const isSilentOrCoveredTail =
-				buf.isVerifiedSilence(authW, batchHi) ||
+				buf.isVerifiedSilence(authW, batchHi, 'post_empty_asr') ||
 				(isFinalForTrack && authW > batchLo) ||
 				res.phrases.length > 0
 			if (extracted.sentences.length === 0 && !isSilentOrCoveredTail) {
@@ -3719,7 +3727,7 @@ export class MeetingBatchCoordinator {
 					heldHead: buf.heldHead,
 					forceCut: decision.forceCut,
 					isEndFlush: decision.isEndFlush,
-					isAcousticSilence: (lo, hi) => buf.isVerifiedSilence(lo, hi),
+					isAcousticSilence: (lo, hi) => buf.isVerifiedSilence(lo, hi, 'post_empty_asr'),
 				})
 			} else if (batchError === 'streaming_recovered_preempt') {
 				planResult = {

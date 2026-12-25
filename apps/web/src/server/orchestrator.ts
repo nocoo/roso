@@ -84,6 +84,7 @@ import {
 	type DiarizationStreamClient,
 	shouldAnalyzeTurnAudio,
 } from './audioIntel.ts'
+import { isAcousticSilenceFromPcm16 } from './compute/acousticSilence.ts'
 import {
 	extractAuthoritativeSentences,
 	type PreviousAuthoritativeTurnState,
@@ -153,12 +154,7 @@ import {
 	TAXONOMY_MANAGEMENT_TOOLS,
 	type TaxonomyChangeSignal,
 } from './vaultAi.ts'
-import {
-	computePcmRmsLevel,
-	computeRawPcmEnergy,
-	IncrementalWavWriter,
-	readWavDurationMs,
-} from './wavWriter.ts'
+import { computePcmRmsLevel, IncrementalWavWriter, readWavDurationMs } from './wavWriter.ts'
 
 export const WORKSPACE_SYSTEM_PROMPT = [
 	'You are Rosō, a single-writer meeting workspace intelligence engine.',
@@ -4653,8 +4649,9 @@ export class MeetingOrchestrator {
 				const relLo = Math.max(0, Math.min(pcmSamples, Math.round(lo - sendLo)))
 				const relHi = Math.max(relLo, Math.min(pcmSamples, Math.round(hi - sendLo)))
 				if (relHi <= relLo) return true
-				const { rms, peak } = computeRawPcmEnergy(pcmView.subarray(relLo, relHi))
-				return rms < 0.008 && peak < 0.03
+				return isAcousticSilenceFromPcm16(pcmView.subarray(relLo, relHi), {
+					mode: 'post_empty_asr',
+				})
 			}
 		}
 
@@ -4884,6 +4881,20 @@ export class MeetingOrchestrator {
 
 		// 2. Recover persisted pending/retrying/failed Workflow-B1 calibrations against sealed WAV
 		if (journalState.hasPendingCalibration && !isAborted()) {
+			const emptyPendingKeys = journalState.pendingCalibration
+				.filter((w) => w.turnIds.length === 0)
+				.map((w) => ({
+					track: w.track,
+					region: w.region,
+					loSample: w.loSample,
+					hiSample: w.hiSample,
+				}))
+			if (emptyPendingKeys.length > 0) {
+				this.vault.updateCaptureJournalCalibration(meetingId, emptyPendingKeys, {
+					status: 'done',
+				})
+				mutated = true
+			}
 			const timeline = this.vault.loadMeetingTimeline(meetingId)
 			const turnsById = new Map(detail.turns.map((t) => [t.id, t]))
 			const maxCalWindowSamples = 28 * 16_000
