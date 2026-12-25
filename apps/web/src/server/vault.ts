@@ -1075,6 +1075,7 @@ export class WorkspaceVault {
 		this.db = new DatabaseSync(join(rootDir, '.roso', 'roso.sqlite'))
 		initializeVaultDatabase(this.db, rootDir)
 		this.failStaleRunningPluginRuns()
+		this.failStaleRevisingAnnotations()
 	}
 
 	private avatarsDir(): string {
@@ -10945,6 +10946,18 @@ export class WorkspaceVault {
 		} catch {
 			return null
 		}
+	}
+
+	failStaleRevisingAnnotations(): number {
+		const res = this.db
+			.prepare(
+				`UPDATE annotations
+				 SET status = 'failed',
+				     result = CASE WHEN COALESCE(TRIM(result), '') = '' THEN '修订中断未完成，可重新提交' ELSE result END
+				 WHERE status = 'revising'`,
+			)
+			.run()
+		return Number(res.changes ?? 0)
 	}
 
 	failStaleRunningPluginRuns(): number {

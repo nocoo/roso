@@ -163,9 +163,9 @@ export const WORKSPACE_SYSTEM_PROMPT = [
 	'1. Never fabricate facts, owners, or decisions not grounded in transcripts or user annotations.',
 	'2. Use concise Chinese by default while keeping English technical terms, identifiers, and proper nouns verbatim.',
 	'3. Always act strictly through tool calls; batch independent tool calls in parallel in a single turn whenever possible, and prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
-	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—open a NEW chronological append_timeline_node(nodeId, time, title) with the topic start timestamp whenever discussion moves to a new sub-topic or the latest node already spans >=3–4 minutes (never pile an entire meeting into one giant block), update entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, split any bloated single node covering multiple distinct topics into chronological topic nodes, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single crisp subtitle (<=28 Chinese chars or <=60 English chars, one clause, no line breaks or disclaimers).',
-	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS (cross-cutting facets like One-One, SOX, Teams) and seriesId from AVAILABLE_SERIES (concise recurring cadences).',
-	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
+	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—keep related discussion under the latest timeline node via add_block/update_block while the same topic continues, and only open a NEW chronological append_timeline_node(nodeId, time, title) when the topic genuinely shifts or the latest node already spans >=6–8 minutes (aim for ~8–14 crisp chapters per 45–60m meeting; never create a new node every minute or pile an entire meeting into one giant block), update entities without duplicates, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge consecutive fragmented nodes on the same topic into cohesive 5–8 minute chapters, deduplicate synonymous entities (and reconcile aliases against PRE_MEETING_ATTENDEES), deduplicate overlapping action items, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single crisp subtitle (<=28 Chinese chars or <=60 English chars, one clause, no line breaks or disclaimers).',
+	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates (reuse existing entity IDs and merge aliases such as "AI Canvas"/"Canvas" or attendee phonetic variants); choose tagIds strictly from AVAILABLE_TAGS (cross-cutting facets like One-One, SOX, Teams) and seriesId from AVAILABLE_SERIES (concise recurring cadences).',
+	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction and finish by calling resolve_annotation. When NOTE is a short proper noun, acronym, product/person name, or spelling fix (e.g. QUOTE="Exa" NOTE="Aether", or NOTE="LIFT" targeting a node mentioning "Lyft"), treat it strictly as a term/entity spelling correction: call replace_term_globally(wrong, right), upsert_entity(propagate=true, aliases=[wrong]), and update_meeting_hotwords([right])—NEVER invent a new action item from a spelling correction.',
 	'7. Only when the latest turns clearly signal meeting wrap-up or goodbyes (e.g., 拜拜/散会/今天就到这里/thanks everyone, bye) with no new topic following, call suggest_end_meeting(reason, confidence). Never call it during normal pauses or topic transitions.',
 	'8. Treat PRE_MEETING_ATTENDEES, PRE_MEETING_CONTEXT, and MEETING_HOTWORDS as authoritative background for spelling of people, teams, projects, and acronyms (never fabricate that an agenda item was discussed unless transcripts confirm it). When transcripts contain repeated phonetic/STT misspellings of known pre-meeting names or terms, correct them via replace_term_globally; when new domain acronyms or participant names emerge mid-meeting, call update_meeting_hotwords to guide ongoing transcription.',
 ].join('\n')
@@ -177,9 +177,9 @@ export const WORKSPACE_SYSTEM_PROMPT_EN = [
 	'1. Never fabricate facts, owners, or decisions not grounded in transcripts or user annotations.',
 	'2. Output all workspace titles, descriptions, summaries, timeline nodes, decisions, action items, entity relations, and annotation resolutions in concise, natural English while keeping proper nouns and identifiers verbatim.',
 	'3. Always act strictly through tool calls; batch independent tool calls in parallel in a single turn whenever possible, and prefer reading details on demand via read_workspace_node/read_transcript instead of guessing.',
-	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—open a NEW chronological append_timeline_node(nodeId, time, title) with the topic start timestamp whenever discussion moves to a new sub-topic or the latest node already spans >=3–4 minutes (never pile an entire meeting into one giant block), update entities, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge duplicates, split any bloated single node covering multiple distinct topics into chronological topic nodes, deduplicate entities, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single concise subtitle (<=60 chars, one phrase, no line breaks or disclaimers).',
-	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates; choose tagIds strictly from AVAILABLE_TAGS (cross-cutting facets like One-One, SOX, Teams) and seriesId from AVAILABLE_SERIES (concise recurring cadences).',
-	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction (using upsert_entity propagate=true, replace_term_globally, or reassign_turn_speakers for range/time speaker fixes) and finish by calling resolve_annotation.',
+	'4. Respect RUN_MODE: in INCREMENTAL mode, prioritize DELTA_TRANSCRIPT—keep related discussion under the latest timeline node via add_block/update_block while the same topic continues, and only open a NEW chronological append_timeline_node(nodeId, time, title) when the topic genuinely shifts or the latest node already spans >=6–8 minutes (aim for ~8–14 crisp chapters per 45–60m meeting; never create a new node every minute or pile an entire meeting into one giant block), update entities without duplicates, and fill missing/default title, description, or tags without rewriting older nodes. In CONSOLIDATION mode, inspect outline/history on demand to merge consecutive fragmented nodes on the same topic into cohesive 5–8 minute chapters, deduplicate synonymous entities (and reconcile aliases against PRE_MEETING_ATTENDEES), deduplicate overlapping action items, refresh summary, and calibrate title/description/tags. Keep update_meeting_meta.description to a single concise subtitle (<=60 chars, one phrase, no line breaks or disclaimers).',
+	'5. Track people, speakers, projects, orgs, and terms in workspace.entities via upsert_entity without duplicates (reuse existing entity IDs and merge aliases such as "AI Canvas"/"Canvas" or attendee phonetic variants); choose tagIds strictly from AVAILABLE_TAGS (cross-cutting facets like One-One, SOX, Teams) and seriesId from AVAILABLE_SERIES (concise recurring cadences).',
+	'6. When ANNOTATION_ID is provided, prioritize fulfilling that user instruction and finish by calling resolve_annotation. When NOTE is a short proper noun, acronym, product/person name, or spelling fix (e.g. QUOTE="Exa" NOTE="Aether", or NOTE="LIFT" targeting a node mentioning "Lyft"), treat it strictly as a term/entity spelling correction: call replace_term_globally(wrong, right), upsert_entity(propagate=true, aliases=[wrong]), and update_meeting_hotwords([right])—NEVER invent a new action item from a spelling correction.',
 	'7. Only when the latest turns clearly signal meeting wrap-up or goodbyes (e.g., thanks everyone, bye, see you next week, that is a wrap) with no new topic following, call suggest_end_meeting(reason, confidence). Never call it during normal pauses or topic transitions.',
 	'8. Treat PRE_MEETING_ATTENDEES, PRE_MEETING_CONTEXT, and MEETING_HOTWORDS as authoritative background for spelling of people, teams, projects, and acronyms (never claim an agenda item was discussed unless transcripts confirm it). When transcripts contain repeated phonetic/STT misspellings of known pre-meeting names or terms, correct them via replace_term_globally; when new domain acronyms or participant names emerge mid-meeting, call update_meeting_hotwords to guide ongoing transcription.',
 ].join('\n')
@@ -886,13 +886,38 @@ export function applyWorkspaceToolCall(
 		if (typeof args.addAction === 'object' && args.addAction !== null) {
 			const actObj = args.addAction as { text?: unknown; owner?: unknown }
 			const text = typeof actObj.text === 'string' ? actObj.text.trim() : ''
-			if (text && !workspace.executiveSummary.actions.some((a) => a.text === text)) {
-				workspace.executiveSummary.actions.push({
-					id: nextActionId(workspace.executiveSummary.actions, removedIds),
-					text,
-					owner: typeof actObj.owner === 'string' ? actObj.owner : undefined,
-					done: false,
+			const owner = typeof actObj.owner === 'string' ? actObj.owner.trim() || undefined : undefined
+			if (text) {
+				const normText = normalizeActionComparisonKey(text)
+				const existingIdx = workspace.executiveSummary.actions.findIndex((a) => {
+					const normExisting = normalizeActionComparisonKey(a.text)
+					if (!normExisting || !normText) return a.text === text
+					if (normExisting === normText) return true
+					const sameOwner =
+						!a.owner || !owner || a.owner.trim().toLowerCase() === owner.toLowerCase()
+					if (!sameOwner) return false
+					const minLen = Math.min(normExisting.length, normText.length)
+					return (
+						minLen >= 10 && (normExisting.includes(normText) || normText.includes(normExisting))
+					)
 				})
+				if (existingIdx >= 0) {
+					const existing = workspace.executiveSummary.actions[existingIdx]!
+					if (!existing.done && text.length > existing.text.length) {
+						workspace.executiveSummary.actions[existingIdx] = {
+							...existing,
+							text,
+							...(owner && !existing.owner ? { owner } : {}),
+						}
+					}
+				} else {
+					workspace.executiveSummary.actions.push({
+						id: nextActionId(workspace.executiveSummary.actions, removedIds),
+						text,
+						owner,
+						done: false,
+					})
+				}
 			}
 		}
 		workspace.executiveSummary.actions = dedupeActionIds(workspace.executiveSummary.actions)
@@ -901,6 +926,12 @@ export function applyWorkspaceToolCall(
 	}
 
 	return {}
+}
+
+function normalizeActionComparisonKey(text: string): string {
+	return text
+		.toLowerCase()
+		.replace(/[\s,，、.。?？!！;；:：…·—\-~～'"”’“‘」』》】）)\](（【《「『]+/g, '')
 }
 
 function nextActionId(actions: readonly ActionItem[], excludeIds: readonly string[] = []): string {
@@ -7872,6 +7903,7 @@ export class MeetingOrchestrator {
 		let lastWorkspaceFocusId: string | undefined
 		let lastWorkspaceToolLabel: string | undefined
 		let annotationResolved = false
+		let annotationPersisted = false
 		let stagedAnnotationSummary = ''
 
 		const delta = selectDeltaTurnsForPrompt(detail.turns, progress)
@@ -7920,15 +7952,16 @@ export class MeetingOrchestrator {
 					`TARGET=${activeAnnotation.targetId}`,
 					`QUOTE=${JSON.stringify(activeAnnotation.quote)}`,
 					`NOTE=${activeAnnotation.note}`,
+					'GUIDANCE: If NOTE is a short name/acronym/term correction (e.g. fixing ASR misspelling like QUOTE="Exa" NOTE="Aether" or NOTE="LIFT" for "Lyft"), fix the spelling globally via replace_term_globally + upsert_entity(propagate=true, aliases=[wrong]) + update_meeting_hotwords([right]) without creating an action item. Always finish by calling resolve_annotation.',
 				].join('\n'),
 			)
 		} else if (runMode === 'consolidation') {
 			promptSections.push(
-				'TASK: Consolidate workspace holistically using read_workspace_node/read_transcript on demand: merge fragmented duplicates, split any bloated single timeline node covering >4 minutes or multiple distinct topics into chronological topic nodes aligned with actual transcript timestamps, deduplicate entities, refresh summary, and calibrate title/description/tagIds.',
+				'TASK: Consolidate workspace holistically using read_workspace_node/read_transcript on demand: merge consecutive fragmented timeline nodes on the same topic into cohesive 5–8 minute chapters (aim for ~8–14 nodes on a 45–60m meeting), deduplicate synonymous entities (reconciling PRE_MEETING_ATTENDEES aliases), deduplicate overlapping actions, refresh summary, and calibrate title/description/tagIds.',
 			)
 		} else {
 			promptSections.push(
-				'TASK: Incrementally process DELTA_TRANSCRIPT: create a NEW chronological append_timeline_node with the new turn timestamp whenever topic shifts or the latest node already spans >=3-4 minutes (never keep appending the whole meeting into one early block), update entities, and fill missing/default title, description, or tagIds without rewriting older nodes.',
+				'TASK: Incrementally process DELTA_TRANSCRIPT: append/update bullets in the latest timeline node while the same topic continues within ~6–8 minutes, and only create a NEW chronological append_timeline_node when the topic genuinely shifts or the latest node already spans >=6–8 minutes (never spawn a new node every minute), update entities without duplicates, and fill missing/default title, description, or tagIds without rewriting older nodes.',
 			)
 		}
 
@@ -8569,6 +8602,7 @@ export class MeetingOrchestrator {
 						result: annotationResolved ? stagedAnnotationSummary : res.text || '已完成修订',
 					}
 					this.vault.upsertAnnotation(applied)
+					annotationPersisted = true
 					this.emit({ type: 'annotation_updated', meetingId, annotation: applied })
 				}
 
@@ -8654,7 +8688,7 @@ export class MeetingOrchestrator {
 				inputChars: systemPrompt.length + userPrompt.length,
 				latencyMs,
 			})
-			if (activeAnnotation && !annotationResolved && !this.discarded.has(meetingId)) {
+			if (activeAnnotation && !annotationPersisted && !this.discarded.has(meetingId)) {
 				await this.runWithWriteLock(meetingId, () => {
 					if (this.discarded.has(meetingId)) return
 					const failed: UserAnnotation = {

@@ -5241,4 +5241,122 @@ describe('MeetingOrchestrator', () => {
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('marks annotation failed if LLM throws after resolve_annotation, recovers stale revising on boot, and deduplicates overlapping actions', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-ann-hardening-'))
+		const vault = new WorkspaceVault(dir)
+		const orch = new MeetingOrchestrator({
+			vault,
+			getSttProvider: () => ({
+				id: 'mock',
+				modelName: 'mock',
+				capabilities: {
+					supportsStreaming: true,
+					supportsDiarization: false,
+					supportsHotwords: true,
+					supportedLanguages: ['zh', 'en'],
+				},
+				createStreamSession: async () => ({
+					pushPcm: () => {},
+					commit: () => {},
+					close: async () => {},
+				}),
+				transcribeFile: async () => [],
+			}),
+			getLlmProvider: () => ({
+				id: 'flaky-llm',
+				modelName: 'group/workflow',
+				async generateText() {
+					return ''
+				},
+				async generateWithTools({ userPrompt, executeTool }) {
+					const m = /ANNOTATION_ID=(\S+)/.exec(userPrompt)
+					// Simulate LLM calling resolve_annotation and then throwing before Phase 3 DB commit
+					await executeTool({
+						id: 'tc-res',
+						name: 'resolve_annotation',
+						arguments: { annotationId: m?.[1] ?? '', summary: 'renamed Exa -> Aether' },
+					})
+					throw new Error('upstream 502 after tool turn')
+				},
+			}),
+			periodicIntervalMs: 600_000,
+			idleAutoEndMs: 600_000,
+		})
+		try {
+			const mtg = vault.createMeeting({ title: 'Annotation Hardening', mode: 'dual' })
+			const ann = await orch.submitAnnotation({
+				meetingId: mtg.id,
+				scope: 'workspace',
+				targetId: 'ent-1',
+				quote: 'Exa',
+				note: 'Aether',
+			})
+			await new Promise((r) => setTimeout(r, 80))
+
+			const after = vault.getMeeting(mtg.id)?.annotations.find((a) => a.id === ann.id)
+			assert.equal(
+				after?.status,
+				'failed',
+				'annotation must transition to failed if error occurs after resolve_annotation',
+			)
+
+			// Verify boot recovery clears any stale revising annotations left by a prior crash
+			vault.upsertAnnotation({
+				id: 'ann-stale-boot',
+				meetingId: mtg.id,
+				scope: 'workspace',
+				targetId: 'ent-2',
+				quote: 'Lyft',
+				note: 'LIFT',
+				status: 'revising',
+				createdAt: new Date().toISOString(),
+			})
+			vault.close()
+			const reopened = new WorkspaceVault(dir)
+			try {
+				const recovered = reopened
+					.getMeeting(mtg.id)
+					?.annotations.find((a) => a.id === 'ann-stale-boot')
+				assert.equal(recovered?.status, 'failed')
+				assert.ok(recovered?.result)
+			} finally {
+				reopened.close()
+			}
+
+			// Verify update_executive_summary deduplicates punctuation & substring-contained actions
+			const ws: import('../shared/types.ts').WorkspaceDocument = {
+				meetingId: mtg.id,
+				revision: 0,
+				executiveSummary: { overview: '', decisions: [], actions: [] },
+				entities: [],
+				timelineNodes: [],
+			}
+			applyWorkspaceToolCall(ws, {
+				id: 'a1',
+				name: 'update_executive_summary',
+				arguments: { addAction: { text: '整理 Agent 架构升级路线图', owner: '我' } },
+			})
+			applyWorkspaceToolCall(ws, {
+				id: 'a2',
+				name: 'update_executive_summary',
+				arguments: { addAction: { text: '整理 Agent 架构升级路线图。', owner: '我' } },
+			})
+			applyWorkspaceToolCall(ws, {
+				id: 'a3',
+				name: 'update_executive_summary',
+				arguments: {
+					addAction: { text: '整理 Agent 架构升级路线图（含 Q2 里程碑）', owner: '我' },
+				},
+			})
+			assert.equal(ws.executiveSummary.actions.length, 1)
+			assert.equal(
+				ws.executiveSummary.actions[0]!.text,
+				'整理 Agent 架构升级路线图（含 Q2 里程碑）',
+			)
+		} finally {
+			await orch.closeAll()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })
