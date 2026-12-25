@@ -2021,8 +2021,10 @@ export class CalibrationWorkerController {
 											model: r.model,
 										}),
 										formatError: (err) => ({
-											status: 'error',
-											label: '口糊精修失败（保留原精校）',
+											status: cleanupController.signal.aborted ? 'fallback' : 'error',
+											label: cleanupController.signal.aborted
+												? '口糊精修已中止'
+												: '口糊精修失败（保留原精校）',
 											detail: err instanceof Error ? err.message.slice(0, 100) : undefined,
 										}),
 									},

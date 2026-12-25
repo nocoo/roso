@@ -347,8 +347,12 @@ export function stepSessionLifecycle(
 
 		case 'cmd.retry_seal': {
 			if (state.phase !== 'sealing') return { state, effects: [] }
-			const nextTarget =
-				input.target === 'draining' ? 'draining' : (state.sealTarget ?? input.target)
+			// Strictly allow same-target retry or legal upgrade to draining (never downgrade draining -> paused/mode_switch).
+			const compatible = state.sealTarget === input.target || input.target === 'draining'
+			if (!compatible) {
+				return { state, effects: [] }
+			}
+			const nextTarget = input.target === 'draining' ? 'draining' : state.sealTarget
 			const nextState: SessionLifecycleState = {
 				...state,
 				sealTarget: nextTarget,
@@ -558,9 +562,7 @@ export function stepSessionLifecycle(
 
 		case 'bus.critical_fault': {
 			if (
-				(state.phase !== 'recording' &&
-					state.phase !== 'starting' &&
-					!(state.phase === 'sealing' && state.sealTarget !== 'draining')) ||
+				(state.phase !== 'recording' && state.phase !== 'starting') ||
 				input.sessionEpoch !== state.sessionEpoch
 			) {
 				return { state, effects: [] }

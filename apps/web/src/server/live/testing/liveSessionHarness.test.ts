@@ -1979,6 +1979,139 @@ describe('Round-2 Review Regression & Hardening Gates', () => {
 		}
 	})
 
+	it('R4 / R2-P1-03: covers pause failure retry, same-mode switch failure retry, and rejects cross-target pause after failed stop seal', async () => {
+		// Case 1: pauseMeeting fails transiently on mic -> session stays live & unpaused -> retry pauseMeeting converges cleanly to paused!
+		{
+			const h = new LiveSessionHarness({ mode: 'dual', batchProviderKind: 'cloud_mai' })
+			try {
+				const mtgId = h.createMeeting({ title: 'R4 Pause Retry', mode: 'dual' })
+				await h.start(mtgId)
+				h.pushVoiced(mtgId, 'mic', 3)
+				h.pushVoiced(mtgId, 'remote', 3)
+				await h.runToIdle(20)
+
+				const micEngine = h.orchestrator.trackAdmission.getEngine(mtgId, 'mic')!
+				const origMicSeal = micEngine.sealRegion.bind(micEngine)
+				let failedOnce = false
+				micEngine.sealRegion = (opts) => {
+					if (!failedOnce) {
+						failedOnce = true
+						throw new Error('transient pause mic seal fault')
+					}
+					return origMicSeal(opts)
+				}
+
+				await assert.rejects(() => h.pauseMeeting(mtgId), /Sealing did not converge to paused/)
+				assert.equal(
+					h.vault.getMeeting(mtgId)?.status,
+					'live',
+					'failed pause must NOT write paused to DB',
+				)
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.phase, 'sealing')
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.sealTarget, 'paused')
+
+				// Retry pauseMeeting -> converges cleanly to paused!
+				await h.pauseMeeting(mtgId)
+				assert.equal(h.vault.getMeeting(mtgId)?.status, 'paused')
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.phase, 'paused')
+
+				await h.endMeeting(mtgId)
+				await h.runToIdle(100)
+				h.assertSessionInvariants(mtgId, { checkpoint: 'post_drain', expectHealthyProviders: true })
+			} finally {
+				await h.dispose()
+			}
+		}
+
+		// Case 2: setRecordingMode('mic') fails transiently on remote -> DB stays dual -> same-mode retry converges cleanly to mic!
+		{
+			const h = new LiveSessionHarness({ mode: 'dual', batchProviderKind: 'cloud_mai' })
+			try {
+				const mtgId = h.createMeeting({ title: 'R4 Mode Switch Retry', mode: 'dual' })
+				await h.start(mtgId)
+				h.pushVoiced(mtgId, 'mic', 3)
+				h.pushVoiced(mtgId, 'remote', 3)
+				await h.runToIdle(20)
+
+				const remoteEngine = h.orchestrator.trackAdmission.getEngine(mtgId, 'remote')!
+				const origRemoteSeal = remoteEngine.sealRegion.bind(remoteEngine)
+				let failedOnce = false
+				remoteEngine.sealRegion = (opts) => {
+					if (!failedOnce) {
+						failedOnce = true
+						throw new Error('transient mode switch remote seal fault')
+					}
+					return origRemoteSeal(opts)
+				}
+
+				await assert.rejects(
+					() => h.drivePromise(h.orchestrator.setRecordingMode(mtgId, 'mic')),
+					/Sealing did not converge to recording on mode switch/,
+				)
+				assert.equal(
+					h.vault.getMeeting(mtgId)?.mode,
+					'dual',
+					'failed mode switch must NOT mutate DB mode',
+				)
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.phase, 'sealing')
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.sealTarget, 'mode_switch')
+
+				// Retry same mode ('mic') -> converges cleanly to recording + DB mode='mic'!
+				await h.drivePromise(h.orchestrator.setRecordingMode(mtgId, 'mic'))
+				await h.runToIdle(40)
+				assert.equal(h.vault.getMeeting(mtgId)?.mode, 'mic')
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.phase, 'recording')
+
+				await h.endMeeting(mtgId)
+				await h.runToIdle(100)
+				h.assertSessionInvariants(mtgId, { checkpoint: 'post_drain', expectHealthyProviders: true })
+			} finally {
+				await h.dispose()
+			}
+		}
+
+		// Case 3: endMeeting fails transiently -> pauseMeeting MUST be rejected without mutating FSM/DB -> subsequent endMeeting retry succeeds!
+		{
+			const h = new LiveSessionHarness({ mode: 'dual', batchProviderKind: 'cloud_mai' })
+			try {
+				const mtgId = h.createMeeting({ title: 'R4 Cross-Target Reject', mode: 'dual' })
+				await h.start(mtgId)
+				h.pushVoiced(mtgId, 'mic', 3)
+				h.pushVoiced(mtgId, 'remote', 3)
+				await h.runToIdle(20)
+
+				const micEngine = h.orchestrator.trackAdmission.getEngine(mtgId, 'mic')!
+				const origMicSeal = micEngine.sealRegion.bind(micEngine)
+				let failedOnce = false
+				micEngine.sealRegion = (opts) => {
+					if (!failedOnce) {
+						failedOnce = true
+						throw new Error('transient stop mic seal fault')
+					}
+					return origMicSeal(opts)
+				}
+
+				await assert.rejects(() => h.endMeeting(mtgId), /Sealing did not converge to draining/)
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.phase, 'sealing')
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.sealTarget, 'draining')
+
+				// Incompatible pauseMeeting during draining seal MUST throw immediately without changing FSM or DB!
+				await assert.rejects(() => h.pauseMeeting(mtgId), /Cannot pause while sealing for draining/)
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.phase, 'sealing')
+				assert.equal(h.orchestrator.sessionLifecycle.getState(mtgId)?.sealTarget, 'draining')
+				assert.equal(h.vault.getMeeting(mtgId)?.status, 'live')
+
+				// Subsequent endMeeting retry succeeds cleanly!
+				await h.endMeeting(mtgId)
+				await h.runToIdle(120)
+				assert.equal(h.vault.getMeeting(mtgId)?.status, 'completed')
+				h.assertSessionInvariants(mtgId, { checkpoint: 'post_drain', expectHealthyProviders: true })
+			} finally {
+				await h.dispose()
+			}
+		}
+	})
+
 	it('R3 / R2-P1-04: ignored-AbortSignal provider settles telemetry immediately on abort with zero duplicate ends, and multi-step Workspace LLM emits one call-* per HTTP step', async () => {
 		let releaseHung!: () => void
 		const hungPromise = new Promise<string>((r) => {

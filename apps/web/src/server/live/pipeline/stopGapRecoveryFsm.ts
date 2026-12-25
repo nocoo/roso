@@ -1965,14 +1965,17 @@ export class StopGapRecoveryController {
 															kind: 'batch',
 															model: cleanupClient.model,
 															label: `停录口糊精修 (${cleanupItems.length} 段)`,
+															signal: controller.signal,
 															formatResult: (r) => ({
 																status: 'ok',
 																label: `停录口糊精修完成 (${r.items.filter((i) => i.changed).length}/${cleanupItems.length})`,
 																model: r.model,
 															}),
 															formatError: (err) => ({
-																status: 'error',
-																label: '停录口糊精修失败',
+																status: controller.signal.aborted ? 'fallback' : 'error',
+																label: controller.signal.aborted
+																	? '停录口糊精修已中止'
+																	: '停录口糊精修失败',
 																detail:
 																	err instanceof Error ? err.message.slice(0, 100) : undefined,
 															}),

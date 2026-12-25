@@ -860,13 +860,21 @@ export class LiveSessionController {
 	private async pauseMeetingInner(meetingId: string): Promise<MeetingDetail> {
 		const detail = this.deps.vault.getMeeting(meetingId)
 		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
+		const lcBefore = this.deps.sessionLifecycle.getState(meetingId)
+		if (lcBefore?.phase === 'sealing' && lcBefore.sealTarget !== 'paused') {
+			throw new Error(`Cannot pause while sealing for ${lcBefore.sealTarget ?? 'unknown'}`)
+		}
+		if (
+			lcBefore?.phase === 'draining' ||
+			lcBefore?.phase === 'finalizing' ||
+			lcBefore?.phase === 'completed'
+		) {
+			throw new Error(`Cannot pause while meeting is ${lcBefore.phase}`)
+		}
 		const session = this.sessions.get(meetingId)
-		if (session && !session.paused) {
-			const sealingGen =
-				this.deps.sessionLifecycle.getState(meetingId)?.captureGeneration ??
-				session.captureGeneration
-			session.paused = true
-			session.accumulatedMs += this.deps.clock.now() - session.startedAtMs
+		const isRetryingPauseSeal = lcBefore?.phase === 'sealing' && lcBefore.sealTarget === 'paused'
+		if (session && (!session.paused || isRetryingPauseSeal)) {
+			const sealingGen = lcBefore?.captureGeneration ?? session.captureGeneration
 
 			await this.deps.streamStt.closeAndFlushTracks(meetingId, ['mic', 'remote'], {
 				flushUsage: true,
@@ -876,9 +884,8 @@ export class LiveSessionController {
 				flushUsage: true,
 			})
 
-			const pauseSealPhase = this.deps.sessionLifecycle.getState(meetingId)?.phase
 			this.deps.sessionLifecycle.dispatch(meetingId, {
-				type: pauseSealPhase === 'sealing' ? 'cmd.retry_seal' : 'cmd.begin_seal',
+				type: isRetryingPauseSeal ? 'cmd.retry_seal' : 'cmd.begin_seal',
 				target: 'paused',
 			})
 			const flushRes = this.deps.timelineStore.flushRealtimeBarrier(meetingId)
@@ -896,6 +903,10 @@ export class LiveSessionController {
 				throw new Error(
 					`Sealing did not converge to paused (phase=${afterPauseSealPhase ?? 'unknown'})`,
 				)
+			}
+			if (!session.paused) {
+				session.paused = true
+				session.accumulatedMs += this.deps.clock.now() - session.startedAtMs
 			}
 			session.captureGeneration =
 				this.deps.sessionLifecycle.getState(meetingId)?.captureGeneration ??
@@ -1009,19 +1020,35 @@ export class LiveSessionController {
 	): Promise<MeetingDetail> {
 		const detail = this.deps.vault.getMeeting(meetingId)
 		if (!detail) throw new Error(`Meeting not found: ${meetingId}`)
+		const lcBefore = this.deps.sessionLifecycle.getState(meetingId)
+		if (lcBefore?.phase === 'sealing' && lcBefore.sealTarget !== 'mode_switch') {
+			throw new Error(
+				`Cannot change recording mode while sealing for ${lcBefore.sealTarget ?? 'unknown'}`,
+			)
+		}
+		if (
+			lcBefore?.phase === 'draining' ||
+			lcBefore?.phase === 'finalizing' ||
+			lcBefore?.phase === 'completed'
+		) {
+			throw new Error(`Cannot change recording mode while meeting is ${lcBefore.phase}`)
+		}
+		const isRetryingModeSeal =
+			lcBefore?.phase === 'sealing' && lcBefore.sealTarget === 'mode_switch'
 		const prevMode = detail.mode
-		if (prevMode === mode) return detail
-
-		const summary = this.deps.vault.updateMeetingStatus(meetingId, { mode })
-		if (summary) this.deps.emitWs({ type: 'meeting_status', meeting: summary })
+		if (prevMode === mode && !isRetryingModeSeal) return detail
 
 		const session = this.sessions.get(meetingId)
 		if (!session) {
+			const summary = this.deps.vault.updateMeetingStatus(meetingId, { mode })
+			if (summary) this.deps.emitWs({ type: 'meeting_status', meeting: summary })
 			return this.deps.vault.getMeeting(meetingId) as MeetingDetail
 		}
 
-		session.mode = mode
-		if (session.paused) {
+		if (session.paused && !isRetryingModeSeal) {
+			const summary = this.deps.vault.updateMeetingStatus(meetingId, { mode })
+			if (summary) this.deps.emitWs({ type: 'meeting_status', meeting: summary })
+			session.mode = mode
 			session.diarTrack = mode === 'mic' ? 'mic' : 'remote'
 			this.deps.sessionLifecycle.dispatch(meetingId, {
 				type: 'cmd.set_mode_while_paused',
@@ -1050,11 +1077,9 @@ export class LiveSessionController {
 			})
 		}
 
-		const sealingGen =
-			this.deps.sessionLifecycle.getState(meetingId)?.captureGeneration ?? session.captureGeneration
-		const modeSealPhase = this.deps.sessionLifecycle.getState(meetingId)?.phase
+		const sealingGen = lcBefore?.captureGeneration ?? session.captureGeneration
 		this.deps.sessionLifecycle.dispatch(meetingId, {
-			type: modeSealPhase === 'sealing' ? 'cmd.retry_seal' : 'cmd.begin_seal',
+			type: isRetryingModeSeal ? 'cmd.retry_seal' : 'cmd.begin_seal',
 			target: 'mode_switch',
 			nextMode: mode,
 		})
@@ -1074,6 +1099,10 @@ export class LiveSessionController {
 				`Sealing did not converge to recording on mode switch (phase=${afterModeSealPhase ?? 'unknown'})`,
 			)
 		}
+		// Commit new mode to DB & session strictly AFTER sealing converged to recording!
+		const summary = this.deps.vault.updateMeetingStatus(meetingId, { mode })
+		if (summary) this.deps.emitWs({ type: 'meeting_status', meeting: summary })
+		session.mode = mode
 		session.captureGeneration =
 			this.deps.sessionLifecycle.getState(meetingId)?.captureGeneration ?? session.captureGeneration
 		const activeCapture = this.activeCaptures.get(meetingId)
