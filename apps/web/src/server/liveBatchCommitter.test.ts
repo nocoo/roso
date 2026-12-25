@@ -2408,4 +2408,191 @@ describe('Phase 2 atomic journal idempotency, dual-track barrier, privacy gates 
 			rmSync(dir, { recursive: true, force: true })
 		}
 	})
+
+	it('inserts recovered gaps chronologically with NLE parity and blocks appendToPrev across interleaved opposite-track turns', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'roso-chrono-order-'))
+		const vault = new WorkspaceVault(dir)
+		try {
+			const mtg = vault.createMeeting({ title: 'Chrono & Interleave Guard', mode: 'dual' })
+			// 1. Commit early mic turn at 10s, interleaved remote reply at 13s, then later mic turn at 15s + late remote at 100s
+			const pubMic1 = vault.publishLiveBatchWindow(mtg.id, {
+				track: 'mic',
+				region: 0,
+				loSample: 10 * TIMELINE_SAMPLE_RATE,
+				hiSample: 12 * TIMELINE_SAMPLE_RATE,
+				windowHash: 'h-m1',
+				settledToSample: 12 * TIMELINE_SAMPLE_RATE,
+				destinationPolicy: 'cloud_allowed',
+				owner: 'realtime_take0',
+				calibrationStatus: 'pending',
+				plans: [
+					{
+						track: 'mic',
+						region: 0,
+						pcm: [10 * TIMELINE_SAMPLE_RATE, 12 * TIMELINE_SAMPLE_RATE],
+						pieces: ['我先说', '半句'],
+						est: [
+							[10 * TIMELINE_SAMPLE_RATE, 11 * TIMELINE_SAMPLE_RATE],
+							[11 * TIMELINE_SAMPLE_RATE, 12 * TIMELINE_SAMPLE_RATE],
+						],
+						relativeStarts: [{ at: 0, voice: null, confidence: 0.9, flags: [] }],
+						overlap: false,
+						forcedCut: false,
+					},
+				],
+			})
+			// Calibrate mic1 into take.asr so it becomes a candidate prevTurn
+			const calMic1 = vault.applyAuthoritativeBatchWindow(mtg.id, {
+				track: 'mic',
+				draftRows: pubMic1.admittedRows.map((r) => ({
+					turnId: r.turnId,
+					blockSeq: r.blockSeq,
+					base: r.base,
+				})),
+				windowPcm: [10 * TIMELINE_SAMPLE_RATE, 12 * TIMELINE_SAMPLE_RATE],
+				newSegments: [
+					{
+						pieces: ['我先说', '半句'],
+						times: [
+							[10 * TIMELINE_SAMPLE_RATE, 11 * TIMELINE_SAMPLE_RATE],
+							[11 * TIMELINE_SAMPLE_RATE, 12 * TIMELINE_SAMPLE_RATE],
+						],
+						loSample: 10 * TIMELINE_SAMPLE_RATE,
+						hiSample: 12 * TIMELINE_SAMPLE_RATE,
+						voice: null,
+					},
+				],
+			})
+			const mic1Turn = calMic1.updatedTurns[0]!
+			assert.ok(mic1Turn)
+
+			vault.publishLiveBatchWindow(mtg.id, {
+				track: 'remote',
+				region: 0,
+				loSample: 13 * TIMELINE_SAMPLE_RATE,
+				hiSample: 14 * TIMELINE_SAMPLE_RATE,
+				windowHash: 'h-r1',
+				settledToSample: 14 * TIMELINE_SAMPLE_RATE,
+				destinationPolicy: 'cloud_allowed',
+				owner: 'batch',
+				calibrationStatus: 'done',
+				plans: [
+					{
+						track: 'remote',
+						region: 0,
+						pcm: [13 * TIMELINE_SAMPLE_RATE, 14 * TIMELINE_SAMPLE_RATE],
+						pieces: ['对方插话回复。'],
+						est: [[13 * TIMELINE_SAMPLE_RATE, 14 * TIMELINE_SAMPLE_RATE]],
+						relativeStarts: [{ at: 0, voice: '远端-1', confidence: 0.9, flags: [] }],
+						overlap: false,
+						forcedCut: false,
+					},
+				],
+			})
+
+			const pubMic2 = vault.publishLiveBatchWindow(mtg.id, {
+				track: 'mic',
+				region: 0,
+				loSample: 15 * TIMELINE_SAMPLE_RATE,
+				hiSample: 17 * TIMELINE_SAMPLE_RATE,
+				windowHash: 'h-m2',
+				settledToSample: 17 * TIMELINE_SAMPLE_RATE,
+				destinationPolicy: 'cloud_allowed',
+				owner: 'realtime_take0',
+				calibrationStatus: 'pending',
+				plans: [
+					{
+						track: 'mic',
+						region: 0,
+						pcm: [15 * TIMELINE_SAMPLE_RATE, 17 * TIMELINE_SAMPLE_RATE],
+						pieces: ['我后面', '说的话。'],
+						est: [
+							[15 * TIMELINE_SAMPLE_RATE, 16 * TIMELINE_SAMPLE_RATE],
+							[16 * TIMELINE_SAMPLE_RATE, 17 * TIMELINE_SAMPLE_RATE],
+						],
+						relativeStarts: [{ at: 0, voice: null, confidence: 0.9, flags: [] }],
+						overlap: false,
+						forcedCut: false,
+					},
+				],
+			})
+
+			assert.equal(
+				vault.hasInterleavedOtherTrackTurn(
+					mtg.id,
+					'mic',
+					mic1Turn.id,
+					pubMic2.admittedRows[0]!.turnId,
+				),
+				true,
+			)
+
+			// Even if caller passes appendToPrev targeting mic1Turn, vault MUST keep mic2 AFTER remote reply!
+			vault.applyAuthoritativeBatchWindow(mtg.id, {
+				track: 'mic',
+				draftRows: pubMic2.admittedRows.map((r) => ({
+					turnId: r.turnId,
+					blockSeq: r.blockSeq,
+					base: r.base,
+				})),
+				windowPcm: [15 * TIMELINE_SAMPLE_RATE, 17 * TIMELINE_SAMPLE_RATE],
+				appendToPrev: {
+					turnId: mic1Turn.id,
+					clipKey: calMic1.lastTurnInfo!.clipKey,
+					expectedText: mic1Turn.text,
+					pieces: ['我后面', '说的话。'],
+					times: [
+						[15 * TIMELINE_SAMPLE_RATE, 16 * TIMELINE_SAMPLE_RATE],
+						[16 * TIMELINE_SAMPLE_RATE, 17 * TIMELINE_SAMPLE_RATE],
+					],
+					hiSample: 17 * TIMELINE_SAMPLE_RATE,
+					endMs: 17_000,
+					voice: null,
+				},
+				newSegments: [],
+			})
+
+			// 2. Now backfill an early gap at 5s (before 10s!) via insertChronologically=true
+			vault.publishLiveBatchWindow(mtg.id, {
+				track: 'remote',
+				region: 0,
+				loSample: 5 * TIMELINE_SAMPLE_RATE,
+				hiSample: 7 * TIMELINE_SAMPLE_RATE,
+				windowHash: 'h-rec-5s',
+				settledToSample: 7 * TIMELINE_SAMPLE_RATE,
+				destinationPolicy: 'cloud_allowed',
+				owner: 'batch',
+				calibrationStatus: 'done',
+				insertChronologically: true,
+				plans: [
+					{
+						track: 'remote',
+						region: 0,
+						pcm: [5 * TIMELINE_SAMPLE_RATE, 7 * TIMELINE_SAMPLE_RATE],
+						pieces: ['补录开场白。'],
+						est: [[5 * TIMELINE_SAMPLE_RATE, 7 * TIMELINE_SAMPLE_RATE]],
+						relativeStarts: [{ at: 0, voice: '远端-1', confidence: 0.9, flags: [] }],
+						overlap: false,
+						forcedCut: false,
+					},
+				],
+			})
+
+			const sqlTurns = vault.getMeeting(mtg.id)?.turns ?? []
+			assert.deepEqual(
+				sqlTurns.map((t) => t.text),
+				['补录开场白。', '我先说半句', '对方插话回复。', '我后面说的话。'],
+			)
+			const tl = vault.loadMeetingTimeline(mtg.id)
+			const composed = composeTimeline(tl.blocks, tl.clips)
+			assert.deepEqual(
+				composed.map((t) => t.text),
+				sqlTurns.map((t) => t.text),
+				'SQL turns and NLE composeTimeline must remain identical after chronological backfill',
+			)
+		} finally {
+			vault.close()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })

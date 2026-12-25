@@ -2551,5 +2551,40 @@ describe('sessionState ViewModel reducer', () => {
 			countdown: s.aiStatus.countdown,
 		})
 		assert.equal(sameAi, s)
+
+		// Delayed live transcript_committed turn with earlier startMs inserts chronologically
+		let ord = reduceLiveWsEvent(s, {
+			type: 'transcript_committed',
+			meetingId: 'mtg-opt',
+			turn: {
+				id: 't-late-remote',
+				at: '01:10',
+				track: 'remote',
+				speaker: 'Alice',
+				text: 'Later remote turn.',
+				startMs: 70_000,
+				endMs: 74_000,
+				final: true,
+			},
+		})
+		ord = reduceLiveWsEvent(ord, {
+			type: 'transcript_committed',
+			meetingId: 'mtg-opt',
+			turn: {
+				id: 't-earlier-mic',
+				at: '01:05',
+				track: 'mic',
+				speaker: '我',
+				text: 'Earlier mic turn arriving 2s later.',
+				startMs: 65_000,
+				endMs: 68_000,
+				final: true,
+			},
+		})
+		const ids = ord.activeDetail?.turns.map((t) => t.id) ?? []
+		assert.ok(
+			ids.indexOf('t-earlier-mic') < ids.indexOf('t-late-remote'),
+			'earlier startMs turn must insert before later turn',
+		)
 	})
 })

@@ -396,7 +396,17 @@ export function applyTranscriptTurn(
 		nextTurns = turns.slice()
 		nextTurns[existingIdx] = turn
 	} else {
-		nextTurns = [...turns, turn]
+		const lastTurn = turns[turns.length - 1]
+		if (lastTurn && turn.startMs < lastTurn.startMs && lastTurn.startMs - turn.startMs <= 120_000) {
+			let insertAt = turns.length
+			while (insertAt > 0 && turns[insertAt - 1]!.startMs > turn.startMs) {
+				insertAt -= 1
+			}
+			nextTurns = turns.slice()
+			nextTurns.splice(insertAt, 0, turn)
+		} else {
+			nextTurns = [...turns, turn]
+		}
 	}
 	const nextRecent =
 		existingIdx >= 0

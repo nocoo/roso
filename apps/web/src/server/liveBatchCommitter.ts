@@ -1876,15 +1876,26 @@ export class MeetingBatchCoordinator {
 			isEchoBlock: options.isEchoBlock,
 			onPublished: (event) => {
 				options.onPublished(event)
+				if (event.deduplicated) return
+				const tr = event.proposal.fence.track
 				if (
-					!event.deduplicated &&
 					event.proposal.owner === 'realtime_take0' &&
 					event.proposal.calibrationStatus === 'pending' &&
 					event.admittedRows.length > 0
 				) {
-					const tr = event.proposal.fence.track
 					this.pendingCalibrations[tr].push(...event.admittedRows)
 					this.maybeScheduleCalibration(tr)
+				} else if (event.proposal.owner !== 'realtime_take0') {
+					// Sync B1 calibration watermark across batch/silence/muted/unresolved seams
+					// so later Take 0 calibration NEVER re-transcribes already-settled audio.
+					this.calibrationAuthWatermark[tr] = Math.max(
+						this.calibrationAuthWatermark[tr] ?? 0,
+						event.proposal.nextWatermark,
+					)
+					this.calibrationAuthRegion[tr] = event.proposal.fence.region
+					this.calibrationCommittedSuffix[tr] = event.proposal.committedSuffix
+					this.calibrationHeldHead[tr] = []
+					this.calibrationPrevTurn[tr] = null
 				}
 			},
 			barrierMaxWaitMs: options.barrierMaxWaitMs ?? BATCH_BARRIER_MAX_WAIT_MS,
@@ -2184,14 +2195,59 @@ export class MeetingBatchCoordinator {
 			if (admittedChunks.length === 0) return false
 		}
 
-		const rawAdmitted = admittedChunks
+		const rawAdmittedJoined = admittedChunks
 			.map((c) => c.text)
 			.join('')
 			.trim()
-		if (!rawAdmitted) return false
+		if (!rawAdmittedJoined) return false
 
-		const pieces = tokenizeLosslessPieces(rawAdmitted)
+		let pieces = tokenizeLosslessPieces(rawAdmittedJoined)
 		if (pieces.length === 0) return false
+
+		// Strip delayed streaming deltas that overlap recently committed batch suffix at the watermark seam
+		if (buf.committedSuffix.length > 0) {
+			const lastSuffix = buf.committedSuffix[buf.committedSuffix.length - 1]!
+			if (W - lastSuffix.hiSample <= 3 * TIMELINE_SAMPLE_RATE) {
+				const suffixNorm = buf.committedSuffix
+					.map((s) => s.normText)
+					.join('')
+					.slice(-64)
+				const pieceNorms = pieces.map((p) => normalizeDisplayMatch(p))
+				const admittedNorm = pieceNorms.join('')
+				if (admittedNorm.length >= 3 && suffixNorm.includes(admittedNorm)) {
+					const dupSet = new Set(admittedChunks)
+					this.realtimeStreams[track] = this.realtimeStreams[track].filter((c) => !dupSet.has(c))
+					return false
+				}
+				const maxOv = Math.min(suffixNorm.length, admittedNorm.length, 48)
+				let matchedChars = 0
+				for (let len = maxOv; len >= 3; len--) {
+					if (suffixNorm.endsWith(admittedNorm.slice(0, len))) {
+						matchedChars = len
+						break
+					}
+				}
+				if (matchedChars > 0) {
+					let acc = 0
+					let dropCount = 0
+					for (let i = 0; i < pieceNorms.length; i++) {
+						acc += pieceNorms[i]!.length
+						if (acc <= matchedChars) dropCount = i + 1
+						else break
+					}
+					if (dropCount > 0) {
+						pieces = pieces.slice(dropCount)
+					}
+				}
+			}
+		}
+		if (pieces.length === 0) {
+			const dupSet = new Set(admittedChunks)
+			this.realtimeStreams[track] = this.realtimeStreams[track].filter((c) => !dupSet.has(c))
+			return false
+		}
+		const rawAdmitted = pieces.join('').trim()
+		if (!rawAdmitted) return false
 
 		const pcmLo = W
 		const pcmHi = Math.max(pcmLo + 1, effectiveCut)
@@ -2550,14 +2606,34 @@ export class MeetingBatchCoordinator {
 		const batchLo = batch[0]!.pcm[0]
 		const batchHi = batch[batch.length - 1]!.pcm[1]
 		const regionChanged = this.calibrationAuthRegion[track] !== first.region
+		const storedAuthW = this.calibrationAuthWatermark[track]
+		const seamGapExceeded = storedAuthW !== null && batchLo - storedAuthW > 8 * TIMELINE_SAMPLE_RATE
 		const authW =
-			regionChanged || this.calibrationAuthWatermark[track] === null
+			regionChanged || storedAuthW === null || seamGapExceeded
 				? batchLo
-				: Math.max(0, Math.min(batchHi, this.calibrationAuthWatermark[track]!))
-		const prevTurnForRun = regionChanged ? null : this.calibrationPrevTurn[track]
+				: Math.max(
+						Math.max(0, batchLo - CALIBRATION_LEFT_CONTEXT_SAMPLES),
+						Math.min(batchHi, storedAuthW),
+					)
+		const candidatePrev = regionChanged || seamGapExceeded ? null : this.calibrationPrevTurn[track]
+		const prevEndSamples = candidatePrev
+			? Math.round((candidatePrev.endMs * TIMELINE_SAMPLE_RATE) / 1000)
+			: 0
+		const prevTurnForRun =
+			candidatePrev &&
+			batchLo - prevEndSamples <= 8 * TIMELINE_SAMPLE_RATE &&
+			!this.opts.vault.hasInterleavedOtherTrackTurn(
+				this.meetingId,
+				track,
+				candidatePrev.turnId,
+				batch[0]!.turnId,
+			)
+				? candidatePrev
+				: null
 		const isFinalForTrack = isEndFlush && this.pendingCalibrations[track].length <= batch.length
 
-		const leftContextSamples = regionChanged ? 0 : CALIBRATION_LEFT_CONTEXT_SAMPLES
+		const leftContextSamples =
+			regionChanged || seamGapExceeded ? 0 : CALIBRATION_LEFT_CONTEXT_SAMPLES
 		const seg = buf.inspectAuthorizedSegment(Math.min(batchLo, authW), batchHi, leftContextSamples)
 		if (seg.kind === 'muted') {
 			this.pendingCalibrations[track].splice(0, batch.length)

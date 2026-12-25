@@ -4655,6 +4655,43 @@ export class MeetingOrchestrator {
 			}
 		}
 
+		// Infer a single unambiguous remote speaker for recovered gaps (e.g. 1v1 meeting with 1 known remote participant)
+		const distinctNamedRemoteSpeakers = [
+			...new Set(
+				detail.turns
+					.filter(
+						(t) =>
+							t.track === 'remote' &&
+							t.speaker.trim().length > 0 &&
+							!/^(?:远端(?:-\d+)?|remote(?:-\d+)?|未知|未识别|unknown)$/i.test(t.speaker.trim()),
+					)
+					.map((t) => t.speaker.trim()),
+			),
+		]
+		const singleAttendeeName = (() => {
+			const people = this.vault.listPeople()
+			const micSpeakers = new Set(
+				detail.turns.filter((t) => t.track === 'mic').map((t) => t.speaker.trim().toLowerCase()),
+			)
+			const remoteAttendees = (detail.attendees ?? [])
+				.map((a) => {
+					const matched = matchPersonInDirectory(a.name, people)
+					const resolved = (matched?.name ?? a.name).trim()
+					if (!resolved || /^(?:我|me)$/i.test(resolved)) return null
+					if (micSpeakers.has(resolved.toLowerCase())) return null
+					return resolved
+				})
+				.filter((n): n is string => Boolean(n))
+			const unique = [...new Set(remoteAttendees)]
+			return unique.length === 1 ? unique[0]! : null
+		})()
+		const inferredRemoteFallbackSpeaker =
+			distinctNamedRemoteSpeakers.length === 1
+				? distinctNamedRemoteSpeakers[0]!
+				: singleAttendeeName
+					? `远端-1 (${singleAttendeeName})`
+					: null
+
 		const resolveRecoverySpeaker = ({
 			track,
 			voice,
@@ -4669,6 +4706,18 @@ export class MeetingOrchestrator {
 				speakerOverride?.trim() ||
 				voice?.trim() ||
 				(isRoomMic ? ROOM_MIC_UNKNOWN_SPEAKER : track === 'mic' ? '我' : '远端')
+			if (
+				track === 'remote' &&
+				inferredRemoteFallbackSpeaker &&
+				/^(?:远端(?:-\d+)?|remote(?:-\d+)?)$/i.test(rawLabel)
+			) {
+				return this.resolveEffectiveSpeaker(
+					undefined,
+					track,
+					inferredRemoteFallbackSpeaker,
+					detail.workspace.entities,
+				)
+			}
 			return this.resolveEffectiveSpeaker(undefined, track, rawLabel, detail.workspace.entities)
 		}
 
@@ -4817,6 +4866,7 @@ export class MeetingOrchestrator {
 						owner: 'batch',
 						plans: planned.blocks,
 						deferDerived: true,
+						insertChronologically: true,
 						resolveSpeaker: resolveRecoverySpeaker,
 					})
 					updatedTurnsForRefresh.push(...pub.committedTurns)

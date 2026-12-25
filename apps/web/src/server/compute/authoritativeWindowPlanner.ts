@@ -682,17 +682,31 @@ export function planAuthoritativeWindow(options: {
 
 		if (openingSameAsPrev) {
 			const gapMs = Math.max(0, samplesToStartMs(firstSent.loSample) - prevTurn.endMs)
+			const mergedSpanSec = Math.max(
+				0,
+				(samplesToEndMs(firstSent.hiSample) - prevTurn.startMs) / 1000,
+			)
 			const prevSize = countCjkAndWords(prevTurn.text)
 			const prevUnderMergeCap =
-				prevTurn.durationSec < 32 && prevSize.cjk < 240 && prevSize.words < 105
-			if (prevTurn.isOpen || (startsLowercase && gapMs < 3_500)) {
-				// Always stitch open mid-sentence tail OR lowercase continuation back into a complete sentence!
+				prevTurn.durationSec < 32 &&
+				mergedSpanSec <= 45 &&
+				prevSize.cjk < 240 &&
+				prevSize.words < 105
+			if (
+				(prevTurn.isOpen && gapMs < 8_000 && mergedSpanSec <= 45) ||
+				(startsLowercase && gapMs < 3_500 && mergedSpanSec <= 45)
+			) {
+				// Stitch open mid-sentence tail or lowercase continuation ONLY across short contiguous gaps
 				mergesIntoPrev = true
 			} else if (verdict && verdict.mergePrev !== null) {
 				mergesIntoPrev = verdict.mergePrev >= 0.55 && prevUnderMergeCap && gapMs < 4_000
 			} else {
 				mergesIntoPrev =
-					prevTurn.durationSec < 22 && prevSize.cjk < 160 && prevSize.words < 70 && gapMs < 1_500
+					prevTurn.durationSec < 22 &&
+					mergedSpanSec <= 45 &&
+					prevSize.cjk < 160 &&
+					prevSize.words < 70 &&
+					gapMs < 1_500
 			}
 		}
 	}

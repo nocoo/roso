@@ -449,5 +449,37 @@ describe('authoritativeWindowPlanner', () => {
 		assert.equal(uncoveredPlan.newSegments.length, 1)
 		assert.equal(uncoveredPlan.newSegments[0]!.voice, '远端-1')
 		assert.equal(uncoveredPlan.newSegments[0]!.text, 'We also run in secure tenant sandboxes.')
+
+		// Open prevTurn MUST NOT stretch across a long silence gap (e.g. 143s) into a later turn
+		const wideGapPlan = planAuthoritativeWindow({
+			track: 'remote',
+			mode: 'dual',
+			sentences: [
+				{
+					index: 0,
+					text: '好了，我们继续看下一个议题。',
+					pieces: ['好了，', '我们', '继续', '看', '下一个', '议题。'],
+					times: Array.from({ length: 6 }, (_, i) => [s(400 + i), s(401 + i)] as const),
+					loSample: s(400),
+					hiSample: s(406),
+					maiSpeaker: 1,
+					endsSentence: true,
+				},
+			],
+			prevTurn: {
+				...prevTurn,
+				startMs: 250_000,
+				endMs: 261_500,
+				durationSec: 11.5,
+				isOpen: true,
+			},
+			verdict: makeVerdict({ sameSpeakerAsPrev: 0.9, mergePrev: 0.8 }),
+			diarSnapshot: null,
+			diarEnabledForTrack: false,
+			isEndFlush: false,
+		})
+		assert.equal(wideGapPlan.appendToPrev, null, 'open prevTurn must not bridge a 138s gap')
+		assert.equal(wideGapPlan.newSegments.length, 1)
+		assert.equal(wideGapPlan.newSegments[0]!.text, '好了，我们继续看下一个议题。')
 	})
 })

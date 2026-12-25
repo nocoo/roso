@@ -7417,6 +7417,7 @@ export class WorkspaceVault {
 			plans: readonly PlannedBlockCommit[]
 			diarSnapshot?: DiarSnapshot | null
 			deferDerived?: boolean
+			insertChronologically?: boolean
 			resolveSpeaker?: (info: {
 				track: AudioTrack
 				voice: string | null
@@ -7585,7 +7586,48 @@ export class WorkspaceVault {
 			const maxBlockRow = this.stmt(
 				'SELECT COALESCE(MAX(seq), 0) AS m FROM meeting_media_blocks WHERE meeting_id = ?',
 			).get(meetingId) as { m: number }
-			let blockSeq = Number(maxBlockRow.m)
+			const maxExistingBlockSeq = Number(maxBlockRow.m)
+			let blockSeq = maxExistingBlockSeq
+			let insertedChronologically = false
+
+			if (input.plans.length > 0 && maxExistingBlockSeq > 0) {
+				const firstPlanLo = input.plans[0]!.pcm[0]
+				let insertBlockSeq: number | null = null
+				if (input.insertChronologically) {
+					const r = this.stmt(
+						`SELECT MIN(seq) AS s FROM meeting_media_blocks
+						 WHERE meeting_id = ? AND region = ? AND lo_sample > ?`,
+					).get(meetingId, input.region, firstPlanLo) as { s: number | null } | undefined
+					if (r?.s !== null && r?.s !== undefined) insertBlockSeq = Number(r.s)
+				} else {
+					const sameTrack = this.stmt(
+						`SELECT MIN(seq) AS s FROM meeting_media_blocks
+						 WHERE meeting_id = ? AND region = ? AND track = ? AND lo_sample > ?`,
+					).get(meetingId, input.region, input.track, firstPlanLo) as
+						{ s: number | null } | undefined
+					const crossTrack = this.stmt(
+						`SELECT MIN(seq) AS s FROM meeting_media_blocks
+						 WHERE meeting_id = ? AND region = ? AND lo_sample > ? AND lo_sample <= ?`,
+					).get(meetingId, input.region, firstPlanLo, firstPlanLo + 120 * TIMELINE_SAMPLE_RATE) as
+						{ s: number | null } | undefined
+					const candidates = [sameTrack?.s, crossTrack?.s].filter(
+						(v): v is number => v !== null && v !== undefined,
+					)
+					if (candidates.length > 0) {
+						insertBlockSeq = Math.min(...candidates.map(Number))
+					}
+				}
+				if (insertBlockSeq !== null && insertBlockSeq <= maxExistingBlockSeq) {
+					this.stmt(
+						'UPDATE meeting_media_blocks SET seq = -(seq + ?) WHERE meeting_id = ? AND seq >= ?',
+					).run(input.plans.length, meetingId, insertBlockSeq)
+					this.stmt(
+						'UPDATE meeting_media_blocks SET seq = -seq WHERE meeting_id = ? AND seq < 0',
+					).run(meetingId)
+					blockSeq = insertBlockSeq - 1
+					insertedChronologically = true
+				}
+			}
 
 			const nextPieceRow = this.stmt(
 				`SELECT COALESCE(MAX(first_piece + json_array_length(pieces_json)), 0) AS m
@@ -7609,7 +7651,12 @@ export class WorkspaceVault {
 				 FROM meeting_capture_journal cj, json_each(cj.turn_ids_json) j
 				 WHERE cj.meeting_id = ? AND j.value GLOB 't-[0-9]*'`,
 			).get(meetingId) as { m: number }
-			let turnIdCounter = Math.max(rowSeq, blockSeq, Number(maxIdRow.m), Number(maxJournalIdRow.m))
+			let turnIdCounter = Math.max(
+				rowSeq,
+				maxExistingBlockSeq,
+				Number(maxIdRow.m),
+				Number(maxJournalIdRow.m),
+			)
 			const allocateTurnId = () => `t-${String(++turnIdCounter).padStart(3, '0')}`
 
 			const insertBlock = this.stmt(
@@ -7630,6 +7677,14 @@ export class WorkspaceVault {
 			)
 
 			const insertedTurnIds: string[] = []
+			const pendingTurnInserts: Array<{
+				turn: TranscriptTurn
+				blockSeq: number
+				track: AudioTrack
+				region: number
+				rowBase: [number, number]
+				voice: string | null
+			}> = []
 			for (const plan of input.plans) {
 				const seq = ++blockSeq
 				const firstPiece = trackNextPiece
@@ -7677,7 +7732,7 @@ export class WorkspaceVault {
 					JSON.stringify(block.pieces),
 					JSON.stringify(block.est),
 				)
-				const clipKey = `b-${block.seq}`
+				const clipKey = insertedChronologically ? `b-f${block.first}` : `b-${block.seq}`
 				upsertLane.run(
 					meetingId,
 					block.track,
@@ -7734,49 +7789,90 @@ export class WorkspaceVault {
 						const rowBase: [number, number] = st
 							? [st.at, stNext ? stNext.at : resolvedAutoPlan.base[1]]
 							: [resolvedAutoPlan.base[0], resolvedAutoPlan.base[1]]
-						rowSeq += 1
-						insertTurn.run(
-							meetingId,
-							turn.id,
-							rowSeq,
-							turn.track,
-							turn.speaker,
-							turn.at,
-							turn.startMs,
-							turn.endMs,
-							turn.text,
-							turn.translation ?? null,
-							turn.final ? 1 : 0,
-							turn.refined ? 1 : 0,
-							turn.overlap ? 1 : 0,
-							turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
-						)
-						nextTurnCount += 1
-						insertedTurnIds.push(turn.id)
-						committedEntries.push({ seq: rowSeq, turn })
-						admittedRows.push({
-							turnId: turn.id,
+						pendingTurnInserts.push({
+							turn,
 							blockSeq: block.seq,
 							track: block.track,
 							region: block.region,
-							base: rowBase,
-							pcm: [
-								Math.round((turn.startMs * TIMELINE_SAMPLE_RATE) / 1000),
-								Math.max(
-									Math.round((turn.startMs * TIMELINE_SAMPLE_RATE) / 1000) + 1,
-									Math.round((turn.endMs * TIMELINE_SAMPLE_RATE) / 1000),
-								),
-							],
-							speaker: turn.speaker,
+							rowBase,
 							voice: st?.voice ?? null,
-							take0Text: turn.text,
 						})
-						if (/[a-zA-Z]{4,}/.test(turn.text)) nextHasEn = true
-						if (/[\u4e00-\u9fff]/.test(turn.text)) nextHasZh = true
-						if (turn.text) nextSnippet = turn.text.slice(0, 90)
 					}
 				}
 				insertedCount += 1
+			}
+
+			if (pendingTurnInserts.length > 0) {
+				let insertRowSeq: number | null = null
+				if (insertedChronologically && rowSeq > 0) {
+					const earliestStartMs = Math.min(...pendingTurnInserts.map((p) => p.turn.startMs))
+					const r = this.stmt(
+						`SELECT MIN(seq) AS s FROM transcript_turns
+						 WHERE meeting_id = ? AND start_ms > ?`,
+					).get(meetingId, earliestStartMs) as { s: number | null } | undefined
+					if (r?.s !== null && r?.s !== undefined) {
+						insertRowSeq = Number(r.s)
+					}
+				}
+				if (insertRowSeq !== null && insertRowSeq <= rowSeq) {
+					this.stmt(
+						'UPDATE transcript_turns SET seq = -(seq + ?) WHERE meeting_id = ? AND seq >= ?',
+					).run(pendingTurnInserts.length, meetingId, insertRowSeq)
+					this.stmt('UPDATE transcript_turns SET seq = -seq WHERE meeting_id = ? AND seq < 0').run(
+						meetingId,
+					)
+					rowSeq = insertRowSeq - 1
+				}
+				for (const item of pendingTurnInserts) {
+					const {
+						turn,
+						blockSeq: itemBlockSeq,
+						track: itemTrack,
+						region: itemRegion,
+						rowBase,
+						voice,
+					} = item
+					rowSeq += 1
+					insertTurn.run(
+						meetingId,
+						turn.id,
+						rowSeq,
+						turn.track,
+						turn.speaker,
+						turn.at,
+						turn.startMs,
+						turn.endMs,
+						turn.text,
+						turn.translation ?? null,
+						turn.final ? 1 : 0,
+						turn.refined ? 1 : 0,
+						turn.overlap ? 1 : 0,
+						turn.paralinguistics ? JSON.stringify(turn.paralinguistics) : null,
+					)
+					nextTurnCount += 1
+					insertedTurnIds.push(turn.id)
+					committedEntries.push({ seq: rowSeq, turn })
+					admittedRows.push({
+						turnId: turn.id,
+						blockSeq: itemBlockSeq,
+						track: itemTrack,
+						region: itemRegion,
+						base: rowBase,
+						pcm: [
+							Math.round((turn.startMs * TIMELINE_SAMPLE_RATE) / 1000),
+							Math.max(
+								Math.round((turn.startMs * TIMELINE_SAMPLE_RATE) / 1000) + 1,
+								Math.round((turn.endMs * TIMELINE_SAMPLE_RATE) / 1000),
+							),
+						],
+						speaker: turn.speaker,
+						voice,
+						take0Text: turn.text,
+					})
+					if (/[a-zA-Z]{4,}/.test(turn.text)) nextHasEn = true
+					if (/[\u4e00-\u9fff]/.test(turn.text)) nextHasZh = true
+					if (turn.text) nextSnippet = turn.text.slice(0, 90)
+				}
 			}
 
 			const effectiveCalibrationStatus =
@@ -8984,6 +9080,36 @@ export class WorkspaceVault {
 		return { revision: nextRevision, updatedTurns, skippedTurnIds }
 	}
 
+	hasInterleavedOtherTrackTurn(
+		meetingId: string,
+		track: AudioTrack,
+		afterTurnId: string,
+		beforeTurnId?: string,
+	): boolean {
+		const afterRow = this.stmt(
+			'SELECT seq FROM transcript_turns WHERE meeting_id = ? AND id = ?',
+		).get(meetingId, afterTurnId) as { seq: number } | undefined
+		if (!afterRow) return true
+		const afterSeq = Number(afterRow.seq)
+		if (beforeTurnId) {
+			const beforeRow = this.stmt(
+				'SELECT seq FROM transcript_turns WHERE meeting_id = ? AND id = ?',
+			).get(meetingId, beforeTurnId) as { seq: number } | undefined
+			if (beforeRow) {
+				const found = this.stmt(
+					`SELECT 1 AS ok FROM transcript_turns
+					 WHERE meeting_id = ? AND track != ? AND seq > ? AND seq < ? LIMIT 1`,
+				).get(meetingId, track, afterSeq, Number(beforeRow.seq))
+				return Boolean(found)
+			}
+		}
+		const found = this.stmt(
+			`SELECT 1 AS ok FROM transcript_turns
+			 WHERE meeting_id = ? AND track != ? AND seq > ? LIMIT 1`,
+		).get(meetingId, track, afterSeq)
+		return Boolean(found)
+	}
+
 	/**
 	 * Authoritative window-level M-to-N Workflow-B1 commit:
 	 * Replaces a contiguous unfenced span of Take 0 draft rows `[baseLo, baseHi)` with M authoritative
@@ -9198,12 +9324,13 @@ export class WorkspaceVault {
 				const prevFenced = citedTurns.has(prev.turnId)
 				const prevRow = !prevFenced
 					? (this.stmt(
-							`SELECT id, speaker, at_clock, start_ms, end_ms, text, overlap, paralinguistics_json
+							`SELECT id, seq, speaker, at_clock, start_ms, end_ms, text, overlap, paralinguistics_json
 							 FROM transcript_turns
 							 WHERE meeting_id = ? AND id = ?`,
 						).get(meetingId, prev.turnId) as
 							| {
 									id: string
+									seq: number
 									speaker: string
 									at_clock: string
 									start_ms: number
@@ -9218,8 +9345,31 @@ export class WorkspaceVault {
 					? overrideRows.find((r) => r.lane === 'take.asr' && r.clip_key === prev.clipKey)
 					: undefined
 
+				// Never stitch upward across an interleaved opposite-track turn or a long silence gap
+				const hasInterleavedOther = prevRow
+					? Boolean(
+							this.stmt(
+								`SELECT 1 AS ok FROM transcript_turns
+								 WHERE meeting_id = ? AND track != ? AND seq > ? AND seq < ? LIMIT 1`,
+							).get(meetingId, input.track, Number(prevRow.seq), minDraftSeq),
+						)
+					: true
+				const appendFirstStartMs =
+					prev.times[0]?.[0] !== undefined
+						? samplesToStartMs(prev.times[0]![0])
+						: samplesToStartMs(input.windowPcm[0])
+				const appendGapTooWide = prevRow
+					? appendFirstStartMs - prevRow.end_ms > 8_000 || prev.endMs - prevRow.start_ms > 48_000
+					: true
+
 				let stitchedPrev = false
-				if (prevRow && prevClipRow && prevRow.text.trim() === prev.expectedText.trim()) {
+				if (
+					prevRow &&
+					prevClipRow &&
+					!hasInterleavedOther &&
+					!appendGapTooWide &&
+					prevRow.text.trim() === prev.expectedText.trim()
+				) {
 					try {
 						const prevClip = JSON.parse(prevClipRow.payload_json) as AlternateTakeClip
 						const prevTurns = prevClip.turns ?? []
