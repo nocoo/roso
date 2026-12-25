@@ -10,9 +10,11 @@ import type {
 	UsageEventInput,
 } from '../../../shared/types.ts'
 import { resolveParalinguisticClipWindow, shouldAnalyzeTurnAudio } from '../../audioIntel.ts'
+import { AUTH_DEFAULT_MAX_SEGMENT_MS } from '../../compute/authoritativeWindowPlanner.ts'
 import { TIMELINE_SAMPLE_RATE } from '../../timeline.ts'
-import type { ClockPort } from '../bus/clock.ts'
+import type { ClockPort, ClockTimerHandle } from '../bus/clock.ts'
 import type { PipelineBus } from '../bus/pipelineBus.ts'
+import type { RunWithApiCallLifecycleFn } from '../gateway/telemetryWsGateway.ts'
 import type { TimelineStore } from './timelineStore.ts'
 
 const EMOTION_ZH_LABELS: Record<TurnEmotion, string> = {
@@ -21,6 +23,9 @@ const EMOTION_ZH_LABELS: Record<TurnEmotion, string> = {
 	happy: '愉悦',
 	anxious: '紧张',
 }
+
+// Wait past max live calibration + segment stitch horizon before analyzing a stitch-eligible trailing turn.
+const PARALINGUISTICS_STITCH_SETTLE_MS = AUTH_DEFAULT_MAX_SEGMENT_MS
 
 export function buildParalinguisticSignature(
 	track: AudioTrack,
@@ -244,17 +249,7 @@ export interface ParalinguisticsWorkerControllerOptions {
 	readonly resolveEffectiveDestinationPolicy: (meetingId: string) => AudioDestinationPolicy
 	readonly hasJournalGateForMeeting: (meetingId: string) => boolean
 	readonly isRecordingActive: (meetingId: string) => boolean
-	readonly runWithApiCallLifecycle?: <T>(
-		meta: {
-			meetingId: string
-			sessionEpoch: number
-			lane: 'llm' | 'decision' | 'batch' | 'translation'
-			model: string
-			label: string
-			detail?: string
-		},
-		fn: () => Promise<T>,
-	) => Promise<T>
+	readonly runWithApiCallLifecycle?: RunWithApiCallLifecycleFn
 	readonly onEmitWs: (event: LiveWsEvent) => void
 	readonly onEmitTelemetry: (entry: Omit<AiTelemetryEntry, 'id' | 'at'> & { id?: string }) => string
 	readonly onRecordUsage: (input: UsageEventInput) => void
@@ -265,6 +260,20 @@ export class ParalinguisticsWorkerController {
 	private readonly concurrency: number
 	private readonly lanes = new Map<string, ParalinguisticsLaneState>()
 	private readonly activeControllers = new Map<string, Set<AbortController>>()
+	private readonly deferredByMeeting = new Map<
+		string,
+		Partial<
+			Record<
+				AudioTrack,
+				{
+					turn: TranscriptTurn
+					destinationPolicy: AudioDestinationPolicy
+					sessionEpoch: number
+					timer: ClockTimerHandle | null
+				}
+			>
+		>
+	>()
 	private readonly unsubscribers: Array<() => void> = []
 
 	constructor(options: ParalinguisticsWorkerControllerOptions) {
@@ -283,6 +292,14 @@ export class ParalinguisticsWorkerController {
 				(ev) => {
 					if (ev.payload.phase === 'discarded') {
 						this.abortMeeting(ev.meetingId)
+						return
+					}
+					if (
+						ev.payload.phase === 'paused' ||
+						ev.payload.phase === 'finalizing' ||
+						ev.payload.phase === 'completed'
+					) {
+						this.flushAllDeferred(ev.meetingId)
 					}
 				},
 				mailboxOpts,
@@ -311,7 +328,18 @@ export class ParalinguisticsWorkerController {
 				'turns.calibrated',
 				'ParalinguisticsWorkerFSM',
 				(ev) => {
-					for (const turn of ev.payload.updatedTurns) {
+					const track = ev.payload.track
+					const updatedTurns = ev.payload.updatedTurns
+					if (updatedTurns.length === 0) return
+
+					const deferredMap = this.deferredByMeeting.get(ev.meetingId)
+					const prevDeferred = deferredMap?.[track]
+					if (prevDeferred && updatedTurns[0]!.id !== prevDeferred.turn.id) {
+						this.flushDeferredTrack(ev.meetingId, track)
+					}
+
+					for (let i = 0; i < updatedTurns.length - 1; i++) {
+						const turn = updatedTurns[i]!
 						if (!turn.paralinguistics) {
 							this.maybeEnqueueTurn(
 								ev.meetingId,
@@ -321,6 +349,35 @@ export class ParalinguisticsWorkerController {
 							)
 						}
 					}
+
+					const last = updatedTurns[updatedTurns.length - 1]!
+					if (last.paralinguistics) {
+						this.clearDeferredTrack(ev.meetingId, track)
+						return
+					}
+					const canStillStitchLive =
+						this.opts.isRecordingActive(ev.meetingId) &&
+						last.endMs - last.startMs < AUTH_DEFAULT_MAX_SEGMENT_MS
+					if (canStillStitchLive) {
+						this.clearDeferredTrack(ev.meetingId, track)
+						let map = this.deferredByMeeting.get(ev.meetingId)
+						if (!map) {
+							map = {}
+							this.deferredByMeeting.set(ev.meetingId, map)
+						}
+						const timer = this.opts.clock.setTimeout(() => {
+							this.flushDeferredTrack(ev.meetingId, track)
+						}, PARALINGUISTICS_STITCH_SETTLE_MS)
+						map[track] = {
+							turn: last,
+							destinationPolicy: ev.payload.destinationPolicy,
+							sessionEpoch: ev.sessionEpoch,
+							timer,
+						}
+					} else {
+						this.clearDeferredTrack(ev.meetingId, track)
+						this.maybeEnqueueTurn(ev.meetingId, last, ev.payload.destinationPolicy, ev.sessionEpoch)
+					}
 				},
 				mailboxOpts,
 			),
@@ -328,6 +385,10 @@ export class ParalinguisticsWorkerController {
 				'turns.backfilled',
 				'ParalinguisticsWorkerFSM',
 				(ev) => {
+					const prevDeferred = this.deferredByMeeting.get(ev.meetingId)?.[ev.payload.track]
+					if (prevDeferred) {
+						this.flushDeferredTrack(ev.meetingId, ev.payload.track)
+					}
 					for (const turn of ev.payload.committedTurns) {
 						if (!turn.paralinguistics) {
 							this.maybeEnqueueTurn(
@@ -342,6 +403,36 @@ export class ParalinguisticsWorkerController {
 				mailboxOpts,
 			),
 		)
+	}
+
+	private clearDeferredTrack(meetingId: string, track: AudioTrack): void {
+		const map = this.deferredByMeeting.get(meetingId)
+		const entry = map?.[track]
+		if (!entry) return
+		this.opts.clock.clearTimeout(entry.timer)
+		delete map[track]
+		if (!map.mic && !map.remote) {
+			this.deferredByMeeting.delete(meetingId)
+		}
+	}
+
+	private flushDeferredTrack(meetingId: string, track: AudioTrack): void {
+		const map = this.deferredByMeeting.get(meetingId)
+		const entry = map?.[track]
+		if (!entry) return
+		this.opts.clock.clearTimeout(entry.timer)
+		delete map[track]
+		if (!map.mic && !map.remote) {
+			this.deferredByMeeting.delete(meetingId)
+		}
+		if (!entry.turn.paralinguistics) {
+			this.maybeEnqueueTurn(meetingId, entry.turn, entry.destinationPolicy, entry.sessionEpoch)
+		}
+	}
+
+	private flushAllDeferred(meetingId: string): void {
+		this.flushDeferredTrack(meetingId, 'mic')
+		this.flushDeferredTrack(meetingId, 'remote')
 	}
 
 	private checkEnabled(
@@ -428,6 +519,8 @@ export class ParalinguisticsWorkerController {
 	}
 
 	abortMeeting(meetingId: string): void {
+		this.clearDeferredTrack(meetingId, 'mic')
+		this.clearDeferredTrack(meetingId, 'remote')
 		const cur = this.lanes.get(meetingId)
 		if (cur) {
 			const { state } = stepParalinguisticsLaneState(cur, { type: 'abort_all' })
@@ -497,14 +590,17 @@ export class ParalinguisticsWorkerController {
 			}
 
 			const defaultModel = 'gemini-decision-2'
-			const telemetryId = this.opts.onEmitTelemetry({
-				kind: 'audio_jev',
-				status: 'running',
-				label: 'Decision 2 语调分析…',
-				detail: job.speaker,
-				model: defaultModel,
-				meetingId,
-			})
+			const useLifecycleGateway = Boolean(this.opts.runWithApiCallLifecycle)
+			const telemetryId = useLifecycleGateway
+				? null
+				: this.opts.onEmitTelemetry({
+						kind: 'audio_jev',
+						status: 'running',
+						label: 'Decision 2 语调分析…',
+						detail: job.speaker,
+						model: defaultModel,
+						meetingId,
+					})
 			const t0 = this.opts.clock.perfNow()
 			const clipMs = Math.min(12_000, Math.max(0, job.endMs - job.startMs))
 			const clipBytes = 44 + Math.round((clipMs / 1000) * 16000) * 2
@@ -517,6 +613,48 @@ export class ParalinguisticsWorkerController {
 			ctrlSet.add(ac)
 
 			const signal = ac.signal
+			const formatParaOutcome = (
+				paraRes: TurnParalinguistics | null,
+			): { status: 'ok' | 'fallback'; label: string; detail: string; model: string } => {
+				const latestLane = this.lanes.get(meetingId)
+				if (signal.aborted || !latestLane || latestLane.generation !== job.generation) {
+					return {
+						status: 'ok',
+						label: 'Decision 2 已取消',
+						detail: job.speaker,
+						model: defaultModel,
+					}
+				}
+				if (!paraRes) {
+					return {
+						status: 'ok',
+						label: 'Decision 2 已跳过',
+						detail: job.speaker,
+						model: defaultModel,
+					}
+				}
+				const modelUsed = paraRes.model || defaultModel
+				const emoZh = EMOTION_ZH_LABELS[paraRes.emotion] ?? paraRes.emotionLabel
+				const confPct = Math.round(paraRes.emotionConfidence * 100)
+				const conflictPct = Math.round(paraRes.conflictScore * 100)
+				const isConflict = paraRes.conflictScore >= 0.48
+				const cueParts: string[] = []
+				if (isConflict) cueParts.push(`冲突 ${conflictPct}%`)
+				if ((paraRes.hesitationScore ?? 0) >= 0.6) {
+					cueParts.push(`犹豫 ${Math.round((paraRes.hesitationScore ?? 0) * 100)}%`)
+				}
+				if ((paraRes.urgencyScore ?? 0) >= 0.48) {
+					cueParts.push(`紧迫 ${Math.round((paraRes.urgencyScore ?? 0) * 100)}%`)
+				}
+				const cueSuffix = cueParts.length > 0 ? ` · ${cueParts.join(' · ')}` : ''
+				return {
+					status: isConflict ? 'fallback' : 'ok',
+					label: isConflict ? '语气冲突预警' : '声学副语言已标注',
+					detail: `${job.speaker} · ${emoZh} ${confPct}%${cueSuffix}`,
+					model: modelUsed,
+				}
+			}
+
 			let usageMeta: { provider: string; inputTokens?: number; inputBytes?: number } | null = null
 			try {
 				const invokeAnalyzer = () =>
@@ -540,64 +678,76 @@ export class ParalinguisticsWorkerController {
 								meetingId,
 								sessionEpoch: job.sessionEpoch,
 								lane: 'decision',
+								kind: 'audio_jev',
 								model: defaultModel,
-								label: `语调分析 (${job.speaker})`,
+								label: 'Decision 2 语调分析…',
+								detail: job.speaker,
+								formatResult: (paraRes) => formatParaOutcome(paraRes),
+								formatError: (err) => {
+									const latestLane = this.lanes.get(meetingId)
+									if (signal.aborted || !latestLane || latestLane.generation !== job.generation) {
+										return {
+											status: 'ok',
+											label: 'Decision 2 已取消',
+											detail: job.speaker,
+										}
+									}
+									return {
+										status: 'error',
+										label: 'Decision 2 分析失败',
+										detail: err instanceof Error ? err.message.slice(0, 120) : undefined,
+									}
+								},
 							},
 							invokeAnalyzer,
 						)
 					: await invokeAnalyzer()
 				const latestLane = this.lanes.get(meetingId)
 				if (ac.signal.aborted || !latestLane || latestLane.generation !== job.generation) {
-					this.opts.onEmitTelemetry({
-						id: telemetryId,
-						kind: 'audio_jev',
-						status: 'ok',
-						label: 'Decision 2 已取消',
-						detail: job.speaker,
-						latencyMs: Math.round(this.opts.clock.perfNow() - t0),
-						model: defaultModel,
-						meetingId,
-					})
+					if (telemetryId) {
+						this.opts.onEmitTelemetry({
+							id: telemetryId,
+							kind: 'audio_jev',
+							status: 'ok',
+							label: 'Decision 2 已取消',
+							detail: job.speaker,
+							latencyMs: Math.round(this.opts.clock.perfNow() - t0),
+							model: defaultModel,
+							meetingId,
+						})
+					}
 					return
 				}
 				if (!para) {
-					this.opts.onEmitTelemetry({
-						id: telemetryId,
-						kind: 'audio_jev',
-						status: 'ok',
-						label: 'Decision 2 已跳过',
-						detail: job.speaker,
-						latencyMs: Math.round(this.opts.clock.perfNow() - t0),
-						model: defaultModel,
-						meetingId,
-					})
+					if (telemetryId) {
+						this.opts.onEmitTelemetry({
+							id: telemetryId,
+							kind: 'audio_jev',
+							status: 'ok',
+							label: 'Decision 2 已跳过',
+							detail: job.speaker,
+							latencyMs: Math.round(this.opts.clock.perfNow() - t0),
+							model: defaultModel,
+							meetingId,
+						})
+					}
 					return
 				}
 				const latencyMs = para.latencyMs ?? Math.round(this.opts.clock.perfNow() - t0)
 				const modelUsed = para.model || defaultModel
-				const emoZh = EMOTION_ZH_LABELS[para.emotion] ?? para.emotionLabel
-				const confPct = Math.round(para.emotionConfidence * 100)
-				const conflictPct = Math.round(para.conflictScore * 100)
-				const isConflict = para.conflictScore >= 0.48
-				const cueParts: string[] = []
-				if (isConflict) cueParts.push(`冲突 ${conflictPct}%`)
-				if ((para.hesitationScore ?? 0) >= 0.6) {
-					cueParts.push(`犹豫 ${Math.round((para.hesitationScore ?? 0) * 100)}%`)
+				if (telemetryId) {
+					const formatted = formatParaOutcome(para)
+					this.opts.onEmitTelemetry({
+						id: telemetryId,
+						kind: 'audio_jev',
+						status: formatted.status,
+						label: formatted.label,
+						detail: formatted.detail,
+						latencyMs,
+						model: formatted.model,
+						meetingId,
+					})
 				}
-				if ((para.urgencyScore ?? 0) >= 0.48) {
-					cueParts.push(`紧迫 ${Math.round((para.urgencyScore ?? 0) * 100)}%`)
-				}
-				const cueSuffix = cueParts.length > 0 ? ` · ${cueParts.join(' · ')}` : ''
-				this.opts.onEmitTelemetry({
-					id: telemetryId,
-					kind: 'audio_jev',
-					status: isConflict ? 'fallback' : 'ok',
-					label: isConflict ? '语气冲突预警' : '声学副语言已标注',
-					detail: `${job.speaker} · ${emoZh} ${confPct}%${cueSuffix}`,
-					latencyMs,
-					model: modelUsed,
-					meetingId,
-				})
 				const resolvedMeta = usageMeta as {
 					provider: string
 					inputTokens?: number
@@ -647,28 +797,32 @@ export class ParalinguisticsWorkerController {
 				const latencyMs = Math.round(this.opts.clock.perfNow() - t0)
 				const latestLane = this.lanes.get(meetingId)
 				if (ac.signal.aborted || !latestLane || latestLane.generation !== job.generation) {
+					if (telemetryId) {
+						this.opts.onEmitTelemetry({
+							id: telemetryId,
+							kind: 'audio_jev',
+							status: 'ok',
+							label: 'Decision 2 已取消',
+							detail: job.speaker,
+							latencyMs,
+							model: defaultModel,
+							meetingId,
+						})
+					}
+					return
+				}
+				if (telemetryId) {
 					this.opts.onEmitTelemetry({
 						id: telemetryId,
 						kind: 'audio_jev',
-						status: 'ok',
-						label: 'Decision 2 已取消',
-						detail: job.speaker,
+						status: 'error',
+						label: 'Decision 2 分析失败',
+						detail: err instanceof Error ? err.message.slice(0, 120) : undefined,
 						latencyMs,
 						model: defaultModel,
 						meetingId,
 					})
-					return
 				}
-				this.opts.onEmitTelemetry({
-					id: telemetryId,
-					kind: 'audio_jev',
-					status: 'error',
-					label: 'Decision 2 分析失败',
-					detail: err instanceof Error ? err.message.slice(0, 120) : undefined,
-					latencyMs,
-					model: defaultModel,
-					meetingId,
-				})
 				this.opts.onRecordUsage({
 					meetingId,
 					category: 'audio_jev',
@@ -707,9 +861,14 @@ export class ParalinguisticsWorkerController {
 
 	dispose(): void {
 		for (const unsub of this.unsubscribers.splice(0)) unsub()
+		for (const meetingId of [...this.deferredByMeeting.keys()]) {
+			this.clearDeferredTrack(meetingId, 'mic')
+			this.clearDeferredTrack(meetingId, 'remote')
+		}
 		for (const meetingId of [...this.activeControllers.keys()]) {
 			this.abortMeeting(meetingId)
 		}
+		this.deferredByMeeting.clear()
 		this.lanes.clear()
 	}
 }

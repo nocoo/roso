@@ -1761,14 +1761,21 @@ export class TrackAdmissionController {
 				}
 
 				if (ev.payload.phase === 'sealing') {
-					// Seal active tracks under current captureGeneration BEFORE LifecycleFSM increments it!
-					// Only confirm track sealed AFTER sealRegion() and submitSpecs() succeed so failed seals never advance generation.
+					// Seal each enabled track independently so a fault on one track never skips sealing the other;
+					// only invoke onTrackSealed for tracks that succeeded, then rethrow any failure.
+					let firstError: unknown = null
 					for (const tr of ['mic', 'remote'] as const) {
-						if (isTrackEnabledInMode(rt.mode, tr)) {
+						if (!isTrackEnabledInMode(rt.mode, tr)) continue
+						try {
 							const specs = rt.engines[tr].sealRegion({ advanceRegion: false })
 							this.submitSpecs(rt, tr, specs, ['recording', 'sealing'])
 							this.opts.onTrackSealed?.(ev.meetingId, tr, rt.captureGeneration)
+						} catch (err) {
+							if (firstError === null) firstError = err
 						}
+					}
+					if (firstError !== null) {
+						throw firstError
 					}
 					return
 				}

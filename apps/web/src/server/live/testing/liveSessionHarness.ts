@@ -11,6 +11,7 @@ import type {
 	TranslationSettings,
 	TurnParalinguistics,
 } from '../../../shared/types.ts'
+import { resolveParalinguisticClipWindow } from '../../audioIntel.ts'
 import type { Decision2Client } from '../../compute/decision2Client.ts'
 import { MeetingOrchestrator, type OrchestratorOptions } from '../../orchestrator.ts'
 import type {
@@ -50,7 +51,12 @@ export interface CloudSendRecord {
 	readonly bytes: number
 	readonly policyAtSend: AudioDestinationPolicy
 	readonly afterLocalOnlyTightening: boolean
+	readonly journalAuthorizedAtSend: boolean
+	readonly meetingId?: string
 	readonly track?: AudioTrack
+	readonly loSample?: number
+	readonly hiSample?: number
+	readonly settledThroughAtSend?: number
 	readonly startMs?: number
 	readonly endMs?: number
 }
@@ -74,13 +80,21 @@ export interface HarnessBatchRequest {
 	hotwords?: string[]
 	enableDiarization?: boolean
 	signal?: AbortSignal
+	audioMeta?: {
+		meetingId: string
+		track: AudioTrack
+		loSample: number
+		hiSample: number
+		purpose?: 'live_calibration' | 'stop_gap_recovery' | 'stop_calibration'
+	}
 	callIndex: number
 }
 
 export interface LiveSessionHarnessOptions {
 	destinationPolicy?: AudioDestinationPolicy
 	mode?: RecordingMode
-	batchProviderKind?: 'cloud_mai' | 'local_kiwy' | 'local_kiwy_unavailable' | 'none'
+	batchProviderKind?:
+		'cloud_mai' | 'local_kiwy' | 'non_loopback_kiwy' | 'local_kiwy_unavailable' | 'none'
 	onBatchTranscribe?: (req: HarnessBatchRequest) => Promise<BatchWindowResult> | BatchWindowResult
 	decision2Client?: Decision2Client | null
 	llmProvider?: LlmProvider
@@ -144,6 +158,7 @@ export class LiveSessionHarness {
 	private opts: LiveSessionHarnessOptions
 	private currentPolicy: AudioDestinationPolicy
 	private tightenedToLocalOnly = false
+	private hadReboot = false
 	private batchKind: NonNullable<LiveSessionHarnessOptions['batchProviderKind']>
 	private streamCallbacks: Partial<Record<AudioTrack, (ev: SttTranscriptEvent) => void>> = {}
 	private _orchestrator: MeetingOrchestrator
@@ -231,6 +246,8 @@ export class LiveSessionHarness {
 							bytes: pcm16.byteLength,
 							policyAtSend: this.currentPolicy,
 							afterLocalOnlyTightening: this.tightenedToLocalOnly,
+							journalAuthorizedAtSend:
+								this.currentPolicy === 'cloud_allowed' && !this.tightenedToLocalOnly,
 						})
 					},
 					commit: () => {},
@@ -247,23 +264,58 @@ export class LiveSessionHarness {
 			if (this.batchKind === 'none' || this.batchKind === 'local_kiwy_unavailable') {
 				return null
 			}
-			const isLocal = this.batchKind === 'local_kiwy'
+			const isVerifiedLocal = this.batchKind === 'local_kiwy'
+			const isNonLoopbackKiwy = this.batchKind === 'non_loopback_kiwy'
 			return {
-				id: isLocal ? 'kiwy-batch-stt' : 'larky-mai',
-				modelName: isLocal ? 'kiwy-local' : 'MAI-Transcribe-2.5',
-				...(isLocal ? { endpointUrl: 'http://127.0.0.1:37070/v1' } : {}),
+				id: isVerifiedLocal || isNonLoopbackKiwy ? 'kiwy-batch-stt' : 'larky-mai',
+				modelName: isVerifiedLocal || isNonLoopbackKiwy ? 'kiwy-local' : 'MAI-Transcribe-2.5',
+				...(isVerifiedLocal
+					? { endpointUrl: 'http://127.0.0.1:37070/v1' }
+					: isNonLoopbackKiwy
+						? { endpointUrl: 'https://kiwy.evil.example/v1' }
+						: {}),
 				transcribeBuffer: async (req) => {
 					this.egress.batchCalls += 1
-					if (!isLocal) {
+					const audioSamples = Math.max(0, Math.floor((req.audioBuffer.byteLength - 44) / 2))
+					if (!isVerifiedLocal) {
 						this.egress.batchBytes += req.audioBuffer.byteLength
+						const meta = req.audioMeta
+						let settledThroughAtSend: number | undefined
+						let journalAuthorizedAtSend = false
+						if (meta) {
+							const journal = this.vault.getCaptureJournalState(meta.meetingId)
+							settledThroughAtSend = journal.settledThrough[meta.track]
+							const spanMatches = Math.abs(meta.hiSample - meta.loSample - audioSamples) <= 2
+							journalAuthorizedAtSend =
+								this.currentPolicy === 'cloud_allowed' &&
+								!this.tightenedToLocalOnly &&
+								spanMatches &&
+								meta.hiSample <= settledThroughAtSend &&
+								this.vault.isCloudAudioAllowedForMeeting(meta.meetingId, {
+									track: meta.track,
+									loSample: meta.loSample,
+									hiSample: meta.hiSample,
+									requirePositiveJournal: true,
+									allowUnresolvedRecovery: meta.purpose === 'stop_gap_recovery',
+								})
+						}
 						this.egress.sends.push({
 							kind: 'batch',
 							bytes: req.audioBuffer.byteLength,
 							policyAtSend: this.currentPolicy,
 							afterLocalOnlyTightening: this.tightenedToLocalOnly,
+							journalAuthorizedAtSend,
+							...(meta
+								? {
+										meetingId: meta.meetingId,
+										track: meta.track,
+										loSample: meta.loSample,
+										hiSample: meta.hiSample,
+									}
+								: {}),
+							...(settledThroughAtSend !== undefined ? { settledThroughAtSend } : {}),
 						})
 					}
-					const audioSamples = Math.max(0, Math.floor((req.audioBuffer.byteLength - 44) / 2))
 					if (this.opts.onBatchTranscribe) {
 						return await this.opts.onBatchTranscribe({
 							audioBuffer: req.audioBuffer,
@@ -271,13 +323,14 @@ export class LiveSessionHarness {
 							hotwords: req.hotwords,
 							enableDiarization: req.enableDiarization,
 							signal: req.signal,
+							audioMeta: req.audioMeta,
 							callIndex: this.egress.batchCalls,
 						})
 					}
 					const durMs = Math.max(500, Math.round((audioSamples * 1000) / TIMELINE_SAMPLE_RATE))
 					return {
-						provider: isLocal ? 'kiwy-batch-stt' : 'larky-mai',
-						model: isLocal ? 'kiwy-local' : 'MAI-Transcribe-2.5',
+						provider: isVerifiedLocal || isNonLoopbackKiwy ? 'kiwy-batch-stt' : 'larky-mai',
+						model: isVerifiedLocal || isNonLoopbackKiwy ? 'kiwy-local' : 'MAI-Transcribe-2.5',
 						timingMode: 'exact_word',
 						phrases: [
 							{
@@ -301,6 +354,22 @@ export class LiveSessionHarness {
 			return {
 				...base,
 				evaluateWindow: async (req) => {
+					const meta = req.audioMeta
+					const journal = meta ? this.vault.getCaptureJournalState(meta.meetingId) : null
+					const settledThroughAtSend = journal ? journal.settledThrough[req.track] : undefined
+					const mainAuthorized = Boolean(
+						meta &&
+						settledThroughAtSend !== undefined &&
+						this.currentPolicy === 'cloud_allowed' &&
+						!this.tightenedToLocalOnly &&
+						meta.hiSample <= settledThroughAtSend &&
+						this.vault.isCloudAudioAllowedForMeeting(meta.meetingId, {
+							track: req.track,
+							loSample: meta.loSample,
+							hiSample: meta.hiSample,
+							requirePositiveJournal: true,
+						}),
+					)
 					this.egress.decision2MainBytes += req.currentAudioWav.byteLength
 					this.egress.sends.push({
 						kind: 'decision2_main',
@@ -308,8 +377,32 @@ export class LiveSessionHarness {
 						bytes: req.currentAudioWav.byteLength,
 						policyAtSend: this.currentPolicy,
 						afterLocalOnlyTightening: this.tightenedToLocalOnly,
+						journalAuthorizedAtSend: mainAuthorized,
+						...(meta
+							? {
+									meetingId: meta.meetingId,
+									loSample: meta.loSample,
+									hiSample: meta.hiSample,
+								}
+							: {}),
+						...(settledThroughAtSend !== undefined ? { settledThroughAtSend } : {}),
 					})
 					if (req.prevTailAudioWav) {
+						const prevAuthorized = Boolean(
+							meta &&
+							settledThroughAtSend !== undefined &&
+							meta.prevTailLoSample !== undefined &&
+							meta.prevTailHiSample !== undefined &&
+							this.currentPolicy === 'cloud_allowed' &&
+							!this.tightenedToLocalOnly &&
+							meta.prevTailHiSample <= settledThroughAtSend &&
+							this.vault.isCloudAudioAllowedForMeeting(meta.meetingId, {
+								track: req.track,
+								loSample: meta.prevTailLoSample,
+								hiSample: meta.prevTailHiSample,
+								requirePositiveJournal: true,
+							}),
+						)
 						this.egress.decision2PrevTailBytes += req.prevTailAudioWav.byteLength
 						this.egress.sends.push({
 							kind: 'decision2_prev_tail',
@@ -317,6 +410,15 @@ export class LiveSessionHarness {
 							bytes: req.prevTailAudioWav.byteLength,
 							policyAtSend: this.currentPolicy,
 							afterLocalOnlyTightening: this.tightenedToLocalOnly,
+							journalAuthorizedAtSend: prevAuthorized,
+							...(meta && meta.prevTailLoSample !== undefined && meta.prevTailHiSample !== undefined
+								? {
+										meetingId: meta.meetingId,
+										loSample: meta.prevTailLoSample,
+										hiSample: meta.prevTailHiSample,
+									}
+								: {}),
+							...(settledThroughAtSend !== undefined ? { settledThroughAtSend } : {}),
 						})
 					}
 					return await base.evaluateWindow(req)
@@ -346,15 +448,42 @@ export class LiveSessionHarness {
 								0,
 								Math.round(((input.endMs - input.startMs) / 1000) * TIMELINE_SAMPLE_RATE * 2),
 							)
+							const { loSample, hiSample } = resolveParalinguisticClipWindow(
+								input.startMs,
+								input.endMs,
+								12,
+								TIMELINE_SAMPLE_RATE,
+							)
+							const journal = input.meetingId
+								? this.vault.getCaptureJournalState(input.meetingId)
+								: null
+							const settledThroughAtSend = journal ? journal.settledThrough[input.track] : undefined
+							const paraAuthorized = Boolean(
+								input.meetingId &&
+								this.currentPolicy === 'cloud_allowed' &&
+								!this.tightenedToLocalOnly &&
+								(!journal?.hasAnyRecord ||
+									this.vault.isCloudAudioAllowedForMeeting(input.meetingId, {
+										track: input.track,
+										loSample,
+										hiSample,
+										requirePositiveJournal: true,
+									})),
+							)
 							this.egress.paralinguisticsBytes += approxBytes
 							this.egress.sends.push({
 								kind: 'paralinguistics',
+								...(input.meetingId ? { meetingId: input.meetingId } : {}),
 								track: input.track,
+								loSample,
+								hiSample,
+								...(settledThroughAtSend !== undefined ? { settledThroughAtSend } : {}),
 								startMs: input.startMs,
 								endMs: input.endMs,
 								bytes: approxBytes,
 								policyAtSend: this.currentPolicy,
 								afterLocalOnlyTightening: this.tightenedToLocalOnly,
+								journalAuthorizedAtSend: paraAuthorized,
 							})
 							if (this.opts.onAnalyzeParalinguistics) {
 								return await this.opts.onAnalyzeParalinguistics(input)
@@ -366,7 +495,7 @@ export class LiveSessionHarness {
 								conflictScore: 0.1,
 								urgencyScore: 0.1,
 								hesitationScore: 0.1,
-								model: 'harness-d2-tone',
+								model: `harness-d2-tone:${input.startMs}-${input.endMs}`,
 							}
 						},
 					}
@@ -542,6 +671,7 @@ export class LiveSessionHarness {
 	}
 
 	async reboot(options?: { runBootRehydration?: boolean }): Promise<void> {
+		this.hadReboot = true
 		await this.drivePromise(this._orchestrator.closeAll())
 		this.streamCallbacks = {}
 		this._orchestrator = this.buildOrchestrator()
@@ -553,12 +683,13 @@ export class LiveSessionHarness {
 
 	/**
 	 * Abruptly simulates a daemon crash without calling closeAll() or modifying meeting DB status:
-	 * tears down in-memory buses/writers, closes SQLite, opens a brand-new WorkspaceVault on disk,
+	 * abandons open WAV FDs WITHOUT flushing RIFF/data headers (preserving real 0xffffffff crash headers),
+	 * disposes in-memory buses, closes SQLite, opens a brand-new WorkspaceVault on disk,
 	 * and boots a fresh MeetingOrchestrator to verify real crash-state recovery.
 	 */
 	async crashAndReopenVault(options?: { runBootRehydration?: boolean }): Promise<void> {
-		// Close open WAV FDs and dispose in-memory buses without invoking graceful endMeeting/closeAll
-		this._orchestrator.audioIngest.dispose()
+		this.hadReboot = true
+		this._orchestrator.audioIngest.disposeSimulatingCrash()
 		this._orchestrator.streamStt.dispose()
 		this._orchestrator.diarizer.dispose()
 		this._orchestrator.liveStage.dispose()
@@ -585,8 +716,18 @@ export class LiveSessionHarness {
 		const detail = this.vault.getMeeting(meetingId)
 		assert.ok(detail, `Invariant violation: meeting ${meetingId} not found`)
 		const journal = this.vault.getCaptureJournalState(meetingId)
-		const activeTracks: AudioTrack[] =
-			detail.mode === 'dual' ? ['mic', 'remote'] : [detail.mode === 'mic' ? 'mic' : 'remote']
+		const trackSet = new Set<AudioTrack>(
+			detail.mode === 'dual' ? ['mic', 'remote'] : [detail.mode === 'mic' ? 'mic' : 'remote'],
+		)
+		for (const tr of ['mic', 'remote'] as const) {
+			if (
+				journal.allSpansByTrack[tr].length > 0 ||
+				existsSync(this.vault.audioPath(detail.dirName, tr))
+			) {
+				trackSet.add(tr)
+			}
+		}
+		const activeTracks: AudioTrack[] = [...trackSet]
 
 		// Invariant 1: Sample interval conservation
 		for (const track of activeTracks) {
@@ -669,12 +810,26 @@ export class LiveSessionHarness {
 					turn.translation.trim().length > 0 && turn.text.trim().length > 0,
 					`Invariant 2: invalid translation enrichment CAS on ${turn.id}`,
 				)
+				if (turn.translation.startsWith('译:')) {
+					assert.equal(
+						turn.translation,
+						`译:${turn.text.slice(0, 80)}`,
+						`Invariant 2: stale translation CAS mismatch on ${turn.id}`,
+					)
+				}
 			}
 			if (turn.paralinguistics !== undefined) {
 				assert.ok(
 					turn.endMs - turn.startMs >= 2500,
 					`Invariant 2: paralinguistics enrichment attached to ineligible short turn ${turn.id} (${turn.endMs - turn.startMs}ms)`,
 				)
+				if (turn.paralinguistics.model?.startsWith('harness-d2-tone:')) {
+					assert.equal(
+						turn.paralinguistics.model,
+						`harness-d2-tone:${turn.startMs}-${turn.endMs}`,
+						`Invariant 2: stale paralinguistics interval CAS mismatch on ${turn.id}`,
+					)
+				}
 			}
 		}
 
@@ -714,7 +869,7 @@ export class LiveSessionHarness {
 			}
 		}
 
-		// Invariant 4: Per-send cloud audio egress authorization
+		// Invariant 4: Per-send cloud audio egress authorization & exact span ledger proof
 		for (const send of this.egress.sends) {
 			assert.equal(
 				send.policyAtSend,
@@ -726,6 +881,25 @@ export class LiveSessionHarness {
 				false,
 				`Invariant 4: cloud ${send.kind} send (${send.bytes} bytes) leaked after mid-meeting local_only tightening`,
 			)
+			assert.equal(
+				send.journalAuthorizedAtSend,
+				true,
+				`Invariant 4: cloud ${send.kind} send (${send.track ?? 'unknown'} [${send.loSample ?? '?'}..${send.hiSample ?? '?'})) lacked positive journal authorization at send time`,
+			)
+			if (
+				send.kind === 'batch' ||
+				send.kind === 'decision2_main' ||
+				send.kind === 'decision2_prev_tail'
+			) {
+				assert.ok(
+					send.track && send.loSample !== undefined && send.hiSample !== undefined,
+					`Invariant 4: cloud ${send.kind} send missing exact (track, loSample, hiSample) ledger metadata`,
+				)
+				assert.ok(
+					send.settledThroughAtSend !== undefined && send.hiSample <= send.settledThroughAtSend,
+					`Invariant 4: cloud ${send.kind} send hiSample=${send.hiSample} exceeded settledThrough=${send.settledThroughAtSend}`,
+				)
+			}
 		}
 		if (
 			!opts.tightenedToLocalOnlyMidMeeting &&
@@ -770,6 +944,13 @@ export class LiveSessionHarness {
 				)
 				for (const turn of detail.turns) {
 					const phase = this._orchestrator.turnTracker.getTurnPhase(meetingId, turn.id)
+					if (!this.hadReboot) {
+						assert.notEqual(
+							phase,
+							null,
+							`Invariant 5: TurnLifecycleTracker missing turn ${turn.id} after healthy drain`,
+						)
+					}
 					if (phase !== null) {
 						assert.ok(
 							phase === 'ready' || phase === 'fenced',
@@ -782,32 +963,36 @@ export class LiveSessionHarness {
 					false,
 					'Invariant 5: healthy meeting must converge with notesStale=false',
 				)
-				if (lastNotesReady) {
-					assert.equal(lastNotesReady.notesReady, true, 'Invariant 5: notes.ready must be true')
-					assert.equal(
-						lastNotesReady.pendingRecovery,
-						false,
-						'Invariant 5: pendingRecovery must be false on healthy convergence',
-					)
-				}
+				assert.ok(
+					lastNotesReady !== undefined,
+					'Invariant 5: healthy post_drain must publish notes.ready event',
+				)
+				assert.equal(lastNotesReady.notesReady, true, 'Invariant 5: notes.ready must be true')
+				assert.equal(
+					lastNotesReady.pendingRecovery,
+					false,
+					'Invariant 5: pendingRecovery must be false on healthy convergence',
+				)
 			} else if (journal.hasUnresolved || journal.hasPendingCalibration) {
 				assert.equal(
 					Boolean(detail.rosoProgress?.notesStale),
 					true,
 					'Invariant 5: unresolved/failed gaps must keep notesStale=true (pending recovery)',
 				)
-				if (lastNotesReady) {
-					assert.equal(
-						lastNotesReady.notesReady,
-						false,
-						'Invariant 5: incomplete meeting must emit notesReady=false',
-					)
-					assert.equal(
-						lastNotesReady.pendingRecovery,
-						true,
-						'Invariant 5: incomplete meeting must emit pendingRecovery=true',
-					)
-				}
+				assert.ok(
+					lastNotesReady !== undefined,
+					'Invariant 5: incomplete post_drain must still publish notes.ready(pendingRecovery=true)',
+				)
+				assert.equal(
+					lastNotesReady.notesReady,
+					false,
+					'Invariant 5: incomplete meeting must emit notesReady=false',
+				)
+				assert.equal(
+					lastNotesReady.pendingRecovery,
+					true,
+					'Invariant 5: incomplete meeting must emit pendingRecovery=true',
+				)
 			}
 		}
 	}

@@ -15,6 +15,32 @@ import type { RealtimeBus } from '../bus/realtimeBus.ts'
 
 export type ApiCallLane = 'llm' | 'decision' | 'batch' | 'translation'
 
+export interface ApiCallLifecycleRunMeta<T> {
+	readonly meetingId: string
+	readonly sessionEpoch: number
+	readonly lane: ApiCallLane
+	readonly kind?: AiTelemetryKind
+	readonly model: string
+	readonly label: string
+	readonly detail?: string
+	readonly formatResult?: (res: T) => {
+		status?: 'ok' | 'fallback' | 'error'
+		label?: string
+		detail?: string
+		model?: string
+	} | void
+	readonly formatError?: (err: unknown) => {
+		status?: 'ok' | 'fallback' | 'error'
+		label?: string
+		detail?: string
+	} | void
+}
+
+export type RunWithApiCallLifecycleFn = <T>(
+	meta: ApiCallLifecycleRunMeta<T>,
+	fn: () => Promise<T>,
+) => Promise<T>
+
 export interface ApiCallLifecycleSpan {
 	readonly callId: string
 	readonly meetingId: string
@@ -350,7 +376,8 @@ export class TelemetryAndWsGateway {
 				'TelemetryAndWsGateway',
 				(ev) => {
 					this.bumpEventCount('api_call.lifecycle')
-					const { callId, lane, phase, status, model, label, detail, latencyMs } = ev.payload
+					const { callId, lane, kind, phase, status, model, label, detail, latencyMs } = ev.payload
+					const resolvedKind = kind ?? mapLaneToTelemetryKind(lane)
 					const nowMs = this.opts.clock.now()
 					if (phase === 'start') {
 						const span: ApiCallLifecycleSpan = {
@@ -366,7 +393,7 @@ export class TelemetryAndWsGateway {
 						this.activeCalls.set(callId, span)
 						this.emitTelemetry({
 							id: callId,
-							kind: mapLaneToTelemetryKind(lane),
+							kind: resolvedKind,
 							status: 'running',
 							label: span.label,
 							detail,
@@ -394,7 +421,7 @@ export class TelemetryAndWsGateway {
 						}
 						this.emitTelemetry({
 							id: callId,
-							kind: mapLaneToTelemetryKind(lane),
+							kind: resolvedKind,
 							status,
 							label: finalSpan.label,
 							detail,
@@ -480,14 +507,7 @@ export class TelemetryAndWsGateway {
 	}
 
 	async runWithApiCallLifecycle<T>(
-		meta: {
-			meetingId: string
-			sessionEpoch: number
-			lane: ApiCallLane
-			model: string
-			label: string
-			detail?: string
-		},
+		meta: ApiCallLifecycleRunMeta<T>,
 		fn: () => Promise<T>,
 	): Promise<T> {
 		const callId = `call-${randomUUID().slice(0, 8)}`
@@ -500,6 +520,7 @@ export class TelemetryAndWsGateway {
 				payload: {
 					callId,
 					lane: meta.lane,
+					...(meta.kind ? { kind: meta.kind } : {}),
 					phase: 'start',
 					status: 'running',
 					model: meta.model,
@@ -512,6 +533,7 @@ export class TelemetryAndWsGateway {
 		try {
 			const res = await fn()
 			const latencyMs = Math.max(0, Math.round(this.opts.clock.perfNow() - t0))
+			const formatted = meta.formatResult?.(res)
 			this.opts.pipelineBus.publish(
 				{
 					meetingId: meta.meetingId,
@@ -520,10 +542,12 @@ export class TelemetryAndWsGateway {
 					payload: {
 						callId,
 						lane: meta.lane,
+						...(meta.kind ? { kind: meta.kind } : {}),
 						phase: 'end',
-						status: 'ok',
-						model: meta.model,
-						label: meta.label,
+						status: formatted?.status ?? 'ok',
+						model: formatted?.model ?? meta.model,
+						label: formatted?.label ?? meta.label,
+						...(formatted?.detail !== undefined ? { detail: formatted.detail } : {}),
 						latencyMs,
 					},
 				},
@@ -532,6 +556,8 @@ export class TelemetryAndWsGateway {
 			return res
 		} catch (err) {
 			const latencyMs = Math.max(0, Math.round(this.opts.clock.perfNow() - t0))
+			const formatted = meta.formatError?.(err)
+			const fallbackDetail = err instanceof Error ? err.message.slice(0, 120) : String(err)
 			this.opts.pipelineBus.publish(
 				{
 					meetingId: meta.meetingId,
@@ -540,11 +566,12 @@ export class TelemetryAndWsGateway {
 					payload: {
 						callId,
 						lane: meta.lane,
+						...(meta.kind ? { kind: meta.kind } : {}),
 						phase: 'end',
-						status: 'error',
+						status: formatted?.status ?? 'error',
 						model: meta.model,
-						label: meta.label,
-						detail: err instanceof Error ? err.message.slice(0, 120) : String(err),
+						label: formatted?.label ?? meta.label,
+						detail: formatted?.detail ?? fallbackDetail,
 						latencyMs,
 					},
 				},

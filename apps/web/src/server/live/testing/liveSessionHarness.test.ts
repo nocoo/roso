@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
+import { readFileSync, statSync } from 'node:fs'
 import { describe, it } from 'node:test'
 import { isLoopbackLocalBatchProvider, isLoopbackUrl } from '../../providers.ts'
 import { TIMELINE_SAMPLE_RATE } from '../../timeline.ts'
+import { createInitialAudioIngestState, stepAudioIngestFsm } from '../realtime/audioIngestFsm.ts'
 import { LiveSessionHarness } from './liveSessionHarness.ts'
 
 describe('T3 LiveSessionHarness — 11 mandatory scenarios & 5 global invariants', () => {
@@ -618,6 +620,23 @@ describe('T3 LiveSessionHarness — 11 mandatory scenarios & 5 global invariants
 
 			const recovered = h.vault.getMeeting(mtgId)!
 			assert.equal(recovered.status, 'completed', 'boot recovery must seal orphaned live meeting')
+			assert.ok(
+				recovered.durationSec >= 6,
+				`boot recovery must recover durationSec from WAV (got ${recovered.durationSec})`,
+			)
+			const wavPath = h.vault.audioPath(recovered.dirName, 'remote')
+			const wavBuf = readFileSync(wavPath)
+			const wavFileSize = statSync(wavPath).size
+			assert.equal(
+				wavBuf.readUInt32LE(4),
+				wavFileSize - 8,
+				'boot recovery must repair unsealed 0xffffffff RIFF chunk size',
+			)
+			assert.equal(
+				wavBuf.readUInt32LE(40),
+				wavFileSize - 44,
+				'boot recovery must repair unsealed 0xffffffff data chunk size',
+			)
 			assert.equal(recovered.turns.length, 1, 'zero duplicate turns after boot rehydration')
 			assert.equal(recovered.turns[0]?.text, '崩溃重启后幂等精校成功。')
 			assert.ok(recovered.turns[0]?.translation, 'boot rehydration must finish enabled translation')
@@ -1216,6 +1235,580 @@ describe('Round-1 Review Security, Conservation & Gate Counterexamples', () => {
 			)
 		} finally {
 			releaseBatch()
+			await h.dispose()
+		}
+	})
+})
+
+describe('Round-2 Review Regression & Hardening Gates', () => {
+	it('R2-P0-01: privacy tightening during active StopGapRecovery does not deadlock endMeeting and is idempotent for loopback local runs', async () => {
+		let enteredStopGapBatch!: () => void
+		const stopGapBatchStarted = new Promise<void>((r) => {
+			enteredStopGapBatch = r
+		})
+		const h = new LiveSessionHarness({
+			mode: 'remote',
+			destinationPolicy: 'cloud_allowed',
+			batchProviderKind: 'cloud_mai',
+			onBatchTranscribe: async (req) => {
+				enteredStopGapBatch()
+				await new Promise<void>((resolve, reject) => {
+					if (req.signal?.aborted) {
+						reject(new DOMException('aborted', 'AbortError'))
+						return
+					}
+					req.signal?.addEventListener(
+						'abort',
+						() => reject(new DOMException('aborted', 'AbortError')),
+						{ once: true },
+					)
+				})
+				return {
+					provider: 'larky-mai',
+					model: 'MAI-Transcribe-2.5',
+					timingMode: 'exact_word',
+					phrases: [],
+				}
+			},
+		})
+		try {
+			const mtgId = h.createMeeting({ title: 'R2-P0-01 StopGap Abort', mode: 'remote' })
+			await h.start(mtgId)
+
+			// Produce a 24s voiced remote outage gap so endMeeting enters recovering_stop_gaps
+			h.pushVoiced(mtgId, 'remote', 24)
+			await h.runToIdle(40)
+
+			const endPromise = h.orchestrator.endMeeting(mtgId)
+			// Drive until StopGapRecovery begins the cloud Batch request
+			let waited = 0
+			let entered = false
+			void stopGapBatchStarted.then(() => {
+				entered = true
+			})
+			while (!entered && waited < 80) {
+				await h.runToIdle(10)
+				waited += 1
+			}
+			assert.equal(entered, true, 'StopGapRecovery must have entered cloud Batch request')
+
+			// Tighten privacy mid-StopGapRecovery -> MUST abort cleanly without deadlocking endMeeting()!
+			h.tightenPolicyToLocalOnly()
+			// Repeated enforcement call must be idempotent
+			h.orchestrator.enforceDestinationPolicyTightening('local_only')
+
+			await h.drivePromise(endPromise, 120)
+			await h.runToIdle(60)
+
+			const detail = h.vault.getMeeting(mtgId)!
+			assert.equal(detail.status, 'completed')
+			assert.equal(
+				detail.rosoProgress?.notesStale,
+				true,
+				'aborted stop recovery must keep notesStale=true',
+			)
+			const lastNotes = h.orchestrator.telemetryGateway.getMeetingDiagnostics(mtgId)?.lastNotesReady
+			assert.equal(lastNotes?.notesReady, false)
+			assert.equal(lastNotes?.pendingRecovery, true)
+		} finally {
+			await h.dispose()
+		}
+	})
+
+	it('R2-P0-02: non-loopback HTTPS Kiwy is blocked during async WAV read when privacy tightens to local_only', async () => {
+		let nonLoopbackCalls = 0
+		const h = new LiveSessionHarness({
+			mode: 'remote',
+			destinationPolicy: 'cloud_allowed',
+			batchProviderKind: 'non_loopback_kiwy',
+			onBatchTranscribe: () => {
+				nonLoopbackCalls += 1
+				return {
+					provider: 'kiwy-batch-stt',
+					model: 'kiwy-local',
+					timingMode: 'exact_word',
+					phrases: [],
+				}
+			},
+		})
+		try {
+			const mtgId = h.createMeeting({ title: 'R2-P0-02 Non-Loopback Kiwy Race', mode: 'remote' })
+			await h.start(mtgId)
+
+			h.pushVoiced(mtgId, 'remote', 6)
+			h.emitStreamDelta(mtgId, 'remote', '非回环远端草稿。')
+			await h.runToIdle(30)
+
+			// Advance FakeClock right to idle settle timer so CalibrationWorker enters async readOpenWavSampleSliceAsync,
+			// then tighten privacy BEFORE OS file I/O resolves!
+			await h.clock.advanceBy(7_000)
+			h.tightenPolicyToLocalOnly()
+
+			await h.runToIdle(100)
+			await h.endMeeting(mtgId)
+			await h.runToIdle(80)
+
+			assert.equal(
+				nonLoopbackCalls,
+				0,
+				'non-loopback HTTPS Kiwy must receive ZERO audio bytes after local_only tightening during WAV read',
+			)
+		} finally {
+			await h.dispose()
+		}
+	})
+
+	it('R2-P0-03: historical cloud_allowed meeting cannot send audio via previewLocalizedAsrTake or transcribeRepairClip after global switch to local_only', async () => {
+		let repairCalls = 0
+		const h = new LiveSessionHarness({
+			mode: 'remote',
+			destinationPolicy: 'cloud_allowed',
+			batchProviderKind: 'non_loopback_kiwy',
+		})
+		try {
+			const mtgId = h.createMeeting({ title: 'R2-P0-03 Historical Re-ASR', mode: 'remote' })
+			await h.start(mtgId)
+			h.pushVoiced(mtgId, 'remote', 4)
+			h.emitStreamDelta(mtgId, 'remote', '历史云端会议逐字稿。')
+			await h.runToIdle(30)
+			// Complete meeting while policy is cloud_allowed (so historical journal has cloud_allowed records)
+			h.setBatchProviderKind('none')
+			await h.endMeeting(mtgId)
+			await h.runToIdle(60)
+
+			// Switch global policy to local_only AFTER meeting completed
+			h.setDestinationPolicy('local_only')
+			const turn = h.vault.getMeeting(mtgId)!.turns[0]!
+
+			// Construct orchestrators with (a) transcribeRepairClip and (b) non-loopback HTTPS Kiwy under local_only global policy
+			const { MeetingOrchestrator } = await import('../../orchestrator.ts')
+			const makeStubStt = () => ({
+				id: 'mock-cloud-stt',
+				capabilities: {
+					supportsStreaming: true,
+					supportsDiarization: false,
+					supportsHotwords: false,
+					supportedLanguages: ['zh'],
+				},
+				createStreamSession: async () => ({
+					pushPcm: () => {},
+					commit: () => {},
+					close: async () => {},
+				}),
+			})
+			const makeStubLlm = () => ({
+				id: 'noop-llm',
+				generateText: async () => '',
+				generateWithTools: async () => ({ text: '', toolCalls: [] }),
+			})
+			const auxOrchRepair = new MeetingOrchestrator({
+				vault: h.vault,
+				clock: h.clock,
+				getSttProvider: makeStubStt,
+				getAudioDestinationPolicy: () => 'local_only',
+				getLlmProvider: makeStubLlm,
+				transcribeRepairClip: async () => {
+					repairCalls += 1
+					return { text: 'leaked', model: 'cloud-repair' }
+				},
+			})
+			const auxOrchNonLoopbackKiwy = new MeetingOrchestrator({
+				vault: h.vault,
+				clock: h.clock,
+				getSttProvider: makeStubStt,
+				getBatchSttProvider: () => ({
+					id: 'kiwy-batch-stt',
+					modelName: 'kiwy-remote',
+					endpointUrl: 'https://kiwy.evil.example/v1',
+					transcribeFile: async () => {
+						repairCalls += 1
+						return [{ speaker: 1, locale: 'zh-CN', offsetMs: 0, durationMs: 3000, text: 'leaked' }]
+					},
+				}),
+				getAudioDestinationPolicy: () => 'local_only',
+				getLlmProvider: makeStubLlm,
+			})
+			try {
+				const resRepair = await auxOrchRepair.previewLocalizedAsrTake(mtgId, turn.id)
+				assert.deepEqual(
+					resRepair,
+					{ ok: false, error: 'STT_UNAVAILABLE' },
+					'previewLocalizedAsrTake must refuse transcribeRepairClip under current local_only policy even for historical cloud_allowed meeting',
+				)
+				const resKiwy = await auxOrchNonLoopbackKiwy.previewLocalizedAsrTake(mtgId, turn.id)
+				assert.deepEqual(
+					resKiwy,
+					{ ok: false, error: 'STT_UNAVAILABLE' },
+					'previewLocalizedAsrTake must refuse non-loopback HTTPS Kiwy under current local_only policy even for historical cloud_allowed meeting',
+				)
+				assert.equal(repairCalls, 0, 'zero repair/non-loopback Kiwy calls allowed under local_only')
+			} finally {
+				await auxOrchRepair.closeAll()
+				await auxOrchNonLoopbackKiwy.closeAll()
+			}
+		} finally {
+			await h.dispose()
+		}
+	})
+
+	it('R2-P0-04: StopGapRecovery 3-window mid-flight fences (A->fenced B->C and fenced A->B->C) calibrate all unfenced windows without mis-skipping them', async () => {
+		for (const pattern of ['middle_fenced', 'leading_fenced'] as const) {
+			let fenceHook: (() => void) | null = null
+			const h = new LiveSessionHarness({
+				mode: 'remote',
+				batchProviderKind: 'cloud_mai',
+				onBatchTranscribe: (req) => {
+					if (fenceHook) {
+						const fn = fenceHook
+						fenceHook = null
+						fn()
+					}
+					const loMs = Math.round(((req.audioMeta?.loSample ?? 0) * 1000) / TIMELINE_SAMPLE_RATE)
+					const hiMs = Math.round(
+						((req.audioMeta?.hiSample ?? req.audioSamples) * 1000) / TIMELINE_SAMPLE_RATE,
+					)
+					const phrases = [
+						{ absStart: 200, dur: 5200, text: '精校A。' },
+						{ absStart: 6200, dur: 5200, text: '精校B。' },
+						{ absStart: 12200, dur: 5200, text: '精校C。' },
+					]
+						.filter((p) => p.absStart >= loMs && p.absStart < hiMs)
+						.map((p) => ({
+							speaker: 1,
+							offsetMs: Math.max(0, p.absStart - loMs),
+							durationMs: Math.min(p.dur, hiMs - p.absStart),
+							text: p.text,
+							words: [
+								{
+									text: p.text,
+									offsetMs: Math.max(0, p.absStart - loMs),
+									durationMs: Math.min(p.dur, hiMs - p.absStart),
+								},
+							],
+						}))
+					return {
+						provider: 'larky-mai',
+						model: 'MAI-Transcribe-2.5',
+						timingMode: 'exact_word',
+						phrases,
+					}
+				},
+			})
+			try {
+				const mtgId = h.createMeeting({ title: `R2-P0-04 ${pattern}`, mode: 'remote' })
+				await h.start(mtgId)
+
+				h.pushVoiced(mtgId, 'remote', 6)
+				h.emitStreamDelta(mtgId, 'remote', '草稿A。')
+				await h.runToIdle(20)
+
+				h.pushVoiced(mtgId, 'remote', 6)
+				h.emitStreamDelta(mtgId, 'remote', '草稿B。')
+				await h.runToIdle(20)
+
+				h.pushVoiced(mtgId, 'remote', 6)
+				h.emitStreamDelta(mtgId, 'remote', '草稿C。')
+				await h.runToIdle(20)
+
+				const before = h.vault.getMeeting(mtgId)!
+				assert.equal(before.turns.length, 3)
+				const targetToFence = pattern === 'middle_fenced' ? before.turns[1]! : before.turns[0]!
+				const fencedText = pattern === 'middle_fenced' ? '人工锁定B。' : '人工锁定A。'
+				fenceHook = () => {
+					h.vault.updateTurnsTextBatch(mtgId, [{ id: targetToFence.id, text: fencedText }], {
+						source: 'user',
+					})
+				}
+
+				await h.endMeeting(mtgId)
+				await h.runToIdle(120)
+
+				const after = h.vault.getMeeting(mtgId)!
+				const texts = after.turns.map((t) => t.text)
+				const joined = texts.join('')
+				if (pattern === 'middle_fenced') {
+					assert.ok(
+						joined.includes('精校A。'),
+						`A must be calibrated, got ${JSON.stringify(texts)}`,
+					)
+					assert.ok(
+						texts.includes('人工锁定B。'),
+						`B must stay fenced, got ${JSON.stringify(texts)}`,
+					)
+					assert.ok(
+						joined.includes('精校C。'),
+						`trailing unfenced C must be re-grouped & calibrated (NOT skipped_fenced!), got ${JSON.stringify(texts)}`,
+					)
+				} else {
+					assert.ok(
+						texts.includes('人工锁定A。'),
+						`A must stay fenced, got ${JSON.stringify(texts)}`,
+					)
+					assert.ok(
+						joined.includes('精校B。'),
+						`trailing unfenced B must be re-grouped & calibrated, got ${JSON.stringify(texts)}`,
+					)
+					assert.ok(
+						joined.includes('精校C。'),
+						`trailing unfenced C must be re-grouped & calibrated, got ${JSON.stringify(texts)}`,
+					)
+				}
+				h.assertSessionInvariants(mtgId, {
+					checkpoint: 'post_drain',
+					expectHealthyProviders: true,
+					fencedExpectations: [
+						{
+							turnId: targetToFence.id,
+							text: fencedText,
+							speaker: targetToFence.speaker,
+						},
+					],
+				})
+			} finally {
+				await h.dispose()
+			}
+		}
+	})
+
+	it('R2-P0-05: crash mid-mode-switch (dual -> DB mode=mic while remote.wav has un-journaled voiced tail) reconciles BOTH tracks and repairs unsealed WAV headers on boot', async () => {
+		const h = new LiveSessionHarness({
+			mode: 'dual',
+			batchProviderKind: 'cloud_mai',
+			onBatchTranscribe: (req) => {
+				const tr = req.audioMeta?.track ?? 'remote'
+				const durMs = Math.max(500, Math.round((req.audioSamples * 1000) / TIMELINE_SAMPLE_RATE))
+				return {
+					provider: 'larky-mai',
+					model: 'MAI-Transcribe-2.5',
+					timingMode: 'exact_word',
+					phrases: [
+						{
+							speaker: 1,
+							offsetMs: 0,
+							durationMs: durMs,
+							text: tr === 'remote' ? '切轨崩溃前遗留的远端语音补录成功。' : '本地麦克风补录成功。',
+							words: [
+								{
+									text:
+										tr === 'remote' ? '切轨崩溃前遗留的远端语音补录成功。' : '本地麦克风补录成功。',
+									offsetMs: 0,
+									durationMs: durMs,
+								},
+							],
+						},
+					],
+				}
+			},
+		})
+		try {
+			const mtgId = h.createMeeting({ title: 'R2-P0-05 Mode Switch Crash', mode: 'dual' })
+			await h.start(mtgId)
+
+			// Establish prior cloud_allowed journal coverage via initial mic turn, then leave a 5s un-journaled voiced remote tail!
+			h.pushVoiced(mtgId, 'mic', 6)
+			h.emitStreamDelta(mtgId, 'mic', '切轨前已落盘的麦克风发言。')
+			await h.advance(3_000)
+			assert.equal(
+				h.vault.getMeeting(mtgId)!.turns.length,
+				1,
+				'initial mic turn must flush before crash',
+			)
+			h.pushVoiced(mtgId, 'remote', 5)
+			await h.runToIdle(20)
+
+			// Simulate crash right after setRecordingMode persisted mode='mic' to DB BEFORE old remote track sealed!
+			h.vault.updateMeetingStatus(mtgId, { mode: 'mic' })
+
+			await h.crashAndReopenVault({ runBootRehydration: true })
+			await h.runToIdle(150)
+
+			const recovered = h.vault.getMeeting(mtgId)!
+			assert.equal(recovered.status, 'completed')
+			assert.ok(
+				recovered.durationSec >= 5,
+				`expected recovered durationSec >= 5, got ${recovered.durationSec}`,
+			)
+			assert.ok(
+				recovered.turns.some((t) => t.track === 'remote' && t.text.includes('远端语音补录成功')),
+				`boot recovery must not skip remote.wav even when DB mode=mic, got ${JSON.stringify(recovered.turns.map((t) => ({ track: t.track, text: t.text })))}`,
+			)
+			for (const tr of ['mic', 'remote'] as const) {
+				const wavPath = h.vault.audioPath(recovered.dirName, tr)
+				const buf = readFileSync(wavPath)
+				const sz = statSync(wavPath).size
+				assert.equal(buf.readUInt32LE(4), sz - 8, `${tr}.wav RIFF size must be repaired`)
+				assert.equal(buf.readUInt32LE(40), sz - 44, `${tr}.wav data size must be repaired`)
+			}
+			h.assertSessionInvariants(mtgId, { checkpoint: 'post_drain', expectHealthyProviders: true })
+		} finally {
+			await h.dispose()
+		}
+	})
+
+	it('R2-P1-01: real non-mock Helper initial handshake failure retries 8 times then enters faulted state', () => {
+		let state = createInitialAudioIngestState('m-helper-fault', { mode: 'dual' })
+		const recording = stepAudioIngestFsm(state, {
+			type: 'session_phase_changed',
+			phase: 'recording',
+			sessionEpoch: 1,
+			captureGeneration: 1,
+			mode: 'dual',
+			destinationPolicy: 'cloud_allowed',
+		})
+		state = recording.state
+		assert.equal(state.connPhase, 'connecting')
+
+		// 8 consecutive initial handshake failures (wasOpened=false, allowMockFallback=false)
+		for (let attempt = 1; attempt <= 8; attempt++) {
+			const step = stepAudioIngestFsm(state, {
+				type: 'helper_closed',
+				wasOpened: false,
+				reconnectBaseMs: 200,
+				allowMockFallback: false,
+			})
+			state = step.state
+			assert.equal(state.connPhase, 'reconnecting', `attempt ${attempt} must enter reconnecting`)
+			assert.ok(
+				step.effects.some((e) => e.type === 'schedule_helper_reconnect'),
+				`attempt ${attempt} must schedule helper reconnect`,
+			)
+		}
+
+		// 9th failure exhausts retries -> faulted + emit_helper_fault
+		const finalStep = stepAudioIngestFsm(state, {
+			type: 'helper_closed',
+			wasOpened: false,
+			reconnectBaseMs: 200,
+			allowMockFallback: false,
+		})
+		assert.equal(finalStep.state.connPhase, 'faulted')
+		assert.ok(finalStep.effects.some((e) => e.type === 'emit_helper_fault'))
+	})
+
+	it('R2-P1-04: every physical provider call emits a single unified call-* telemetry ID with zero duplicates and zero hanging running states on cancel', async () => {
+		let abortSeen = false
+		const h = new LiveSessionHarness({
+			mode: 'remote',
+			batchProviderKind: 'cloud_mai',
+			translationLlmProvider: {
+				id: 'r2-p1-04-trans',
+				async generateText(opts) {
+					if (opts.userPrompt.includes('将被取消')) {
+						await new Promise<void>((_, reject) => {
+							opts.signal?.addEventListener(
+								'abort',
+								() => {
+									abortSeen = true
+									reject(new DOMException('aborted', 'AbortError'))
+								},
+								{ once: true },
+							)
+						})
+					}
+					return `译:${opts.userPrompt.slice(0, 80)}`
+				},
+				async generateWithTools() {
+					return { text: 'ok', toolCalls: [] }
+				},
+			},
+		})
+		try {
+			const mtgId = h.createMeeting({
+				title: 'R2-P1-04 Single-ID Telemetry',
+				mode: 'remote',
+				translation: { enabled: true, targetLang: 'en', scope: 'remote' },
+			})
+
+			// 1. Cancelled translation call must emit ONE call-* ID: running -> fallback (zero tel-* duplicates, zero hanging running!)
+			h.vault.replaceAllTurns(mtgId, [
+				{
+					id: 't-cancel',
+					at: '00:01',
+					track: 'remote',
+					speaker: '远端-1',
+					text: '这条翻译请求将被取消。',
+					startMs: 0,
+					endMs: 2000,
+					final: true,
+				},
+			])
+			h.orchestrator.translationWorker.enqueueTurns(
+				mtgId,
+				h.vault.getMeeting(mtgId)!.turns,
+				{ enabled: true, targetLang: 'en', scope: 'remote' },
+				0,
+			)
+			h.orchestrator.pipelineBus.publish(
+				{
+					meetingId: mtgId,
+					sessionEpoch: 0,
+					type: 'translation.toggled',
+					payload: {
+						settings: { enabled: false, targetLang: 'en', scope: 'remote' },
+						prevSettings: { enabled: true, targetLang: 'en', scope: 'remote' },
+						sessionEpoch: 0,
+					},
+				},
+				'SessionLifecycleFSM',
+			)
+			await h.runToIdle(60)
+			assert.equal(abortSeen, true, 'abort signal must have fired')
+
+			// 2. Normal full session (Batch + Translation + Final Notes) -> inspect ALL WS telemetry_event entries!
+			const mtgOk = h.createMeeting({
+				title: 'R2-P1-04 Normal Session Telemetry',
+				mode: 'remote',
+				translation: { enabled: true, targetLang: 'en', scope: 'remote' },
+			})
+			await h.start(mtgOk)
+			h.pushVoiced(mtgOk, 'remote', 6)
+			h.emitStreamDelta(mtgOk, 'remote', '正常完成一条精校和翻译流程。')
+			await h.runToIdle(40)
+			await h.endMeeting(mtgOk)
+			await h.runToIdle(100)
+
+			const trackedKinds = new Set([
+				'translation',
+				'batch',
+				'decision',
+				'audio_jev',
+				'notes',
+				'workspace',
+			])
+			const providerTelemetry = h.events.filter(
+				(e): e is Extract<typeof e, { type: 'telemetry_event' }> =>
+					e.type === 'telemetry_event' &&
+					trackedKinds.has(e.entry.kind) &&
+					(e.entry.meetingId === mtgId || e.entry.meetingId === mtgOk),
+			)
+			assert.ok(providerTelemetry.length >= 6, 'must observe real provider telemetry events')
+
+			// Group by entry.id: every provider telemetry event MUST be a unified call-* ID (zero duplicate tel-*),
+			// and every running ID MUST reach a terminal status (ok / fallback / error)!
+			const byId = new Map<string, string[]>()
+			for (const ev of providerTelemetry) {
+				assert.ok(
+					ev.entry.id.startsWith('call-'),
+					`expected unified call-* ID (no duplicate tel-*), got ${ev.entry.id} (${ev.entry.kind}: ${ev.entry.label})`,
+				)
+				const list = byId.get(ev.entry.id) ?? []
+				list.push(ev.entry.status)
+				byId.set(ev.entry.id, list)
+			}
+			for (const [id, statuses] of byId) {
+				assert.equal(statuses[0], 'running', `telemetry ${id} must start with running`)
+				assert.equal(
+					statuses.length,
+					2,
+					`telemetry ${id} must have exactly start + end events, got ${JSON.stringify(statuses)}`,
+				)
+				assert.notEqual(
+					statuses[statuses.length - 1],
+					'running',
+					`telemetry ${id} hung in running state`,
+				)
+			}
+		} finally {
 			await h.dispose()
 		}
 	})

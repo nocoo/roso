@@ -1,4 +1,5 @@
 import type {
+	AiTelemetryKind,
 	AudioDestinationPolicy,
 	AudioTrack,
 	MeetingLiveTranslateState,
@@ -357,6 +358,7 @@ export type PipelineEvent =
 			{
 				callId: string
 				lane: 'llm' | 'decision' | 'batch' | 'translation'
+				kind?: AiTelemetryKind
 				phase: 'start' | 'end'
 				status: 'running' | 'ok' | 'error' | 'fallback'
 				model: string

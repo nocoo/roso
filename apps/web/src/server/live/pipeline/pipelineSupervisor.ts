@@ -1,7 +1,7 @@
-import { existsSync, statSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import type { AudioDestinationPolicy, AudioTrack } from '../../../shared/types.ts'
+import { repairUnsealedWavHeader } from '../../wavWriter.ts'
 import type { PipelineBus } from '../bus/pipelineBus.ts'
-import { isTrackEnabledInMode } from '../realtime/audioIngestFsm.ts'
 import type { CalibrationWorkerController } from './calibrationWorkerFsm.ts'
 import type { StopGapRecoveryController } from './stopGapRecoveryFsm.ts'
 import type { TimelineStore } from './timelineStore.ts'
@@ -141,20 +141,21 @@ export class PipelineSupervisor {
 		const isLive = this.opts.isLiveRecordingOrPaused(meetingId)
 
 		// Crash-orphaned live/paused meeting recovery on boot:
-		// If DB says 'live' or 'paused' but no active session exists in this process,
-		// reconcile un-journaled WAV tails into explicit unresolved gaps and seal to 'completed' (notesStale=true).
+		// Enumerate BOTH physical tracks regardless of current detail.mode (handles mid-mode-switch crash!),
+		// repair any unsealed streaming WAV headers, reconcile un-journaled WAV tails into unresolved gaps,
+		// seal track assets, recover durationSec, and transition to 'completed' (notesStale=true).
 		let effectiveStatus = detail.status
 		if (!isLive && (detail.status === 'live' || detail.status === 'paused')) {
 			try {
 				const policy: AudioDestinationPolicy =
 					this.opts.resolveEffectiveDestinationPolicy?.(meetingId) ??
 					(vault.hasMeetingLocalOnlyPolicy(meetingId) ? 'local_only' : 'cloud_allowed')
+				let maxRecoveredAudioMs = 0
 				for (const track of ['mic', 'remote'] as AudioTrack[]) {
-					if (!isTrackEnabledInMode(detail.mode, track)) continue
 					const wavPath = vault.audioPath(detail.dirName, track)
 					if (!existsSync(wavPath)) continue
-					const wavBytes = statSync(wavPath).size
-					const wavSamples = Math.max(0, Math.floor((wavBytes - 44) / 2))
+					const { samples: wavSamples, durationMs } = repairUnsealedWavHeader(wavPath)
+					if (durationMs > maxRecoveredAudioMs) maxRecoveredAudioMs = durationMs
 					const nextRegion = vault.getTrackNextRegion(meetingId, track)
 					if (wavSamples > 0) {
 						this.opts.timelineStore.reconcileStartupTrackJournal({
@@ -167,7 +168,15 @@ export class PipelineSupervisor {
 					}
 					vault.sealTrackAsset(meetingId, track, wavPath)
 				}
-				vault.updateMeetingStatus(meetingId, { status: 'completed' }, { setNotesStale: true })
+				const recoveredDurationSec =
+					maxRecoveredAudioMs > 0
+						? Math.max(detail.durationSec, Math.max(1, Math.round(maxRecoveredAudioMs / 1000)))
+						: detail.durationSec
+				vault.updateMeetingStatus(
+					meetingId,
+					{ status: 'completed', durationSec: recoveredDurationSec },
+					{ setNotesStale: true },
+				)
 				effectiveStatus = 'completed'
 			} catch (err) {
 				this.reportDomainFault(meetingId, epoch, trigger, 'crash_reconcile', err)

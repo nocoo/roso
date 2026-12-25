@@ -34,7 +34,10 @@ import { RealtimeBus } from './bus/realtimeBus.ts'
 import { AutoEndGuardController } from './control/autoEndGuardFsm.ts'
 import { LiveSessionController } from './control/liveSessionController.ts'
 import { SessionLifecycleController } from './control/sessionLifecycleFsm.ts'
-import { TelemetryAndWsGateway } from './gateway/telemetryWsGateway.ts'
+import {
+	type RunWithApiCallLifecycleFn,
+	TelemetryAndWsGateway,
+} from './gateway/telemetryWsGateway.ts'
 import { CalibrationWorkerController } from './pipeline/calibrationWorkerFsm.ts'
 import { ParalinguisticsWorkerController } from './pipeline/paralinguisticsWorkerFsm.ts'
 import { PipelineSupervisor } from './pipeline/pipelineSupervisor.ts'
@@ -290,17 +293,8 @@ export function createLiveOrchestratorGraph(
 		isRecordingActive: (mId) => late.sessionController?.isRecordingActive(mId) ?? false,
 		onEmitWs: options.onEvent,
 	})
-	const runWithApiCallLifecycle = <T>(
-		meta: {
-			meetingId: string
-			sessionEpoch: number
-			lane: 'llm' | 'decision' | 'batch' | 'translation'
-			model: string
-			label: string
-			detail?: string
-		},
-		fn: () => Promise<T>,
-	): Promise<T> => telemetryGateway.runWithApiCallLifecycle(meta, fn)
+	const runWithApiCallLifecycle: RunWithApiCallLifecycleFn = (meta, fn) =>
+		telemetryGateway.runWithApiCallLifecycle(meta, fn)
 
 	const emitTaxonomyChanges = (signal: TaxonomyChangeSignal): void => {
 		if (signal.tagsChanged) {
@@ -727,6 +721,7 @@ export function createLiveOrchestratorGraph(
 		workspaceAgent,
 		getStt,
 		getBatchStt,
+		resolveEffectiveDestinationPolicy,
 		getLlm,
 		transcribeRepairClip: options.transcribeRepairClip,
 		isClosed: hooks.isClosed,

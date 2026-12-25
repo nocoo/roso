@@ -887,6 +887,12 @@ export class LiveSessionController {
 				type: 'cmd.barrier_flushed',
 				captureGeneration: sealingGen,
 			})
+			const afterPauseSealPhase = this.deps.sessionLifecycle.getState(meetingId)?.phase
+			if (afterPauseSealPhase !== 'paused') {
+				throw new Error(
+					`Sealing did not converge to paused (phase=${afterPauseSealPhase ?? 'unknown'})`,
+				)
+			}
 			session.captureGeneration =
 				this.deps.sessionLifecycle.getState(meetingId)?.captureGeneration ??
 				session.captureGeneration
@@ -1057,6 +1063,12 @@ export class LiveSessionController {
 			type: 'cmd.barrier_flushed',
 			captureGeneration: sealingGen,
 		})
+		const afterModeSealPhase = this.deps.sessionLifecycle.getState(meetingId)?.phase
+		if (afterModeSealPhase !== 'recording') {
+			throw new Error(
+				`Sealing did not converge to recording on mode switch (phase=${afterModeSealPhase ?? 'unknown'})`,
+			)
+		}
 		session.captureGeneration =
 			this.deps.sessionLifecycle.getState(meetingId)?.captureGeneration ?? session.captureGeneration
 		const activeCapture = this.activeCaptures.get(meetingId)
@@ -1204,6 +1216,12 @@ export class LiveSessionController {
 					type: 'cmd.barrier_flushed',
 					captureGeneration: sealingGen,
 				})
+				const afterEndSealPhase = this.deps.sessionLifecycle.getState(meetingId)?.phase
+				if (afterEndSealPhase !== 'draining') {
+					throw new Error(
+						`Sealing did not converge to draining on endMeeting (phase=${afterEndSealPhase ?? 'unknown'})`,
+					)
+				}
 
 				await this.deps.calibrationWorker.cancelAndAwaitMeeting(meetingId)
 				await this.deps.stopGapRecovery.awaitActiveRun(meetingId)

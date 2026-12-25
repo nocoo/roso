@@ -271,6 +271,13 @@ export interface TranscribeBufferOptions {
 	language?: string
 	timeoutMs?: number
 	signal?: AbortSignal
+	audioMeta?: {
+		meetingId: string
+		track: AudioTrack
+		loSample: number
+		hiSample: number
+		purpose?: 'live_calibration' | 'stop_gap_recovery' | 'stop_calibration'
+	}
 }
 
 export interface LiveBatchProvider {

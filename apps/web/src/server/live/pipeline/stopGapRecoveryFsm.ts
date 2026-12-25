@@ -26,7 +26,6 @@ import type { LiteralCleanupClient } from '../../compute/literalCleanup.ts'
 import { readOpenWavSampleSliceAsync } from '../../compute/wavSlice.ts'
 import {
 	BatchSttError,
-	isLocalBatchProviderId,
 	isLoopbackLocalBatchProvider,
 	type LiveBatchProvider,
 } from '../../providers.ts'
@@ -35,6 +34,7 @@ import type { IncrementalWavWriter } from '../../wavWriter.ts'
 import type { ClockPort, ClockTimerHandle } from '../bus/clock.ts'
 import type { LiveSessionPhase } from '../bus/events.ts'
 import type { PipelineBus } from '../bus/pipelineBus.ts'
+import type { RunWithApiCallLifecycleFn } from '../gateway/telemetryWsGateway.ts'
 import type { TimelineStore } from './timelineStore.ts'
 
 export type StopGapRecoveryPhase =
@@ -76,6 +76,9 @@ export type StopGapRecoveryFsmInput =
 			hasRemainingGaps: boolean
 			reason: StopGapConvergedReason
 	  }
+	| {
+			type: 'abort_policy_tightened'
+	  }
 
 export type StopGapRecoveryFsmEffect =
 	| {
@@ -96,6 +99,7 @@ export type StopGapRecoveryFsmEffect =
 	  }
 	| {
 			type: 'abort_active_run'
+			skipWaiterResolve?: boolean
 	  }
 
 export function createInitialStopGapRecoveryFsmState(meetingId: string): StopGapRecoveryFsmState {
@@ -335,6 +339,42 @@ export function stepStopGapRecoveryFsm(
 				],
 			}
 		}
+
+		case 'abort_policy_tightened': {
+			if (state.activeRunId === null) return { state, effects: [] }
+			if (state.phase === 'recovering_stop_gaps') {
+				return {
+					state: {
+						...state,
+						phase: 'converged',
+						activeRunId: null,
+						pendingLocalLive: false,
+						pendingStopDrain: false,
+						hasRemainingGaps: true,
+						lastConvergedReason: 'provider_unavailable',
+					},
+					effects: [
+						{ type: 'abort_active_run', skipWaiterResolve: true },
+						{
+							type: 'publish_recovery_converged',
+							sessionEpoch: state.sessionEpoch,
+							hasRemainingGaps: true,
+							reason: 'provider_unavailable',
+						},
+					],
+				}
+			}
+			return {
+				state: {
+					...state,
+					phase: 'idle',
+					activeRunId: null,
+					pendingLocalLive: false,
+					pendingStopDrain: false,
+				},
+				effects: [{ type: 'abort_active_run' }],
+			}
+		}
 	}
 }
 
@@ -360,17 +400,7 @@ export interface StopGapRecoveryControllerOptions {
 		entities: readonly WorkspaceEntity[],
 	) => string
 	readonly awaitLiveCalibrationCancelled?: (meetingId: string) => Promise<void>
-	readonly runWithApiCallLifecycle?: <T>(
-		meta: {
-			meetingId: string
-			sessionEpoch: number
-			lane: 'llm' | 'decision' | 'batch' | 'translation'
-			model: string
-			label: string
-			detail?: string
-		},
-		fn: () => Promise<T>,
-	) => Promise<T>
+	readonly runWithApiCallLifecycle?: RunWithApiCallLifecycleFn
 	readonly onEmitWs?: (event: LiveWsEvent) => void
 	readonly onEmitTelemetry?: (
 		entry: Omit<AiTelemetryEntry, 'id' | 'at'> & { id?: string },
@@ -401,6 +431,7 @@ export class StopGapRecoveryController {
 	private readonly states = new Map<string, StopGapRecoveryFsmState>()
 	private readonly activeAborts = new Map<string, AbortController>()
 	private readonly activePromises = new Map<string, Promise<void>>()
+	private readonly activeRunIsLoopbackLocal = new Map<string, boolean>()
 	private readonly stopWaiters = new Map<
 		string,
 		Array<(res: { hasRemainingGaps: boolean; reason: StopGapConvergedReason }) => void>
@@ -464,10 +495,13 @@ export class StopGapRecoveryController {
 	}
 
 	enforceLocalOnlyPolicy(meetingId: string): void {
-		const ac = this.activeAborts.get(meetingId)
-		if (ac) {
-			ac.abort()
-		}
+		const st = this.states.get(meetingId)
+		if (!st || st.activeRunId === null) return
+		// Idempotent when active run is already verified loopback-local (e.g. local Kiwy).
+		if (this.activeRunIsLoopbackLocal.get(meetingId) === true) return
+		// Dispatch full FSM abort so activeRunId clears, stopWaiters resolve cleanly (no deadlock),
+		// and recovery converges to pending_recovery under the tightened local_only policy.
+		this.dispatch(meetingId, { type: 'abort_policy_tightened' })
 	}
 
 	runStopRecoveryAndWait(
@@ -528,11 +562,14 @@ export class StopGapRecoveryController {
 			if (eff.type === 'abort_active_run') {
 				this.activeAborts.get(meetingId)?.abort()
 				this.activeAborts.delete(meetingId)
-				const waiters = this.stopWaiters.get(meetingId)
-				if (waiters) {
-					this.stopWaiters.delete(meetingId)
-					for (const w of waiters) {
-						w({ hasRemainingGaps: true, reason: 'exhausted' })
+				this.activeRunIsLoopbackLocal.delete(meetingId)
+				if (!eff.skipWaiterResolve) {
+					const waiters = this.stopWaiters.get(meetingId)
+					if (waiters) {
+						this.stopWaiters.delete(meetingId)
+						for (const w of waiters) {
+							w({ hasRemainingGaps: true, reason: 'exhausted' })
+						}
 					}
 				}
 			} else if (eff.type === 'start_local_live_run') {
@@ -692,7 +729,9 @@ export class StopGapRecoveryController {
 				return
 			}
 
-			const isLocalProvider = isLocalBatchProviderId(provider.id)
+			const isLocalProvider = isLoopbackLocalBatchProvider(provider)
+			this.activeRunIsLoopbackLocal.set(meetingId, isLocalProvider)
+			const useLifecycleGateway = Boolean(this.opts.runWithApiCallLifecycle)
 			const hotwords = this.opts.buildMeetingHotwords(meetingId)
 			let mutated = false
 			const updatedTurnsForRefresh: TranscriptTurn[] = []
@@ -823,19 +862,22 @@ export class StopGapRecoveryController {
 						continue
 					}
 
-					const telemetryId = this.opts.onEmitTelemetry?.({
-						kind: 'batch',
-						status: 'running',
-						label:
-							mode === 'local_live'
-								? `本地 Kiwy 转写 (${gap.track === 'mic' ? '我' : '远端'})`
-								: `停录自动补录 (${gap.track === 'mic' ? '我' : '远端'})`,
-						detail: `${((clampedHi - gap.loSample) / TIMELINE_SAMPLE_RATE).toFixed(1)}s`,
-						model: provider.modelName ?? provider.id,
-						meetingId,
-					})
+					const gapSpanLabel = `${((clampedHi - gap.loSample) / TIMELINE_SAMPLE_RATE).toFixed(1)}s`
+					const telemetryId = useLifecycleGateway
+						? null
+						: this.opts.onEmitTelemetry?.({
+								kind: 'batch',
+								status: 'running',
+								label:
+									mode === 'local_live'
+										? `本地 Kiwy 转写 (${gap.track === 'mic' ? '我' : '远端'})`
+										: `停录自动补录 (${gap.track === 'mic' ? '我' : '远端'})`,
+								detail: gapSpanLabel,
+								model: provider.modelName ?? provider.id,
+								meetingId,
+							})
 					const t0 = this.opts.clock.perfNow()
-					let telemetryClosed = false
+					let telemetryClosed = useLifecycleGateway
 					const closeTel = (status: 'ok' | 'error', label: string, detailText?: string) => {
 						if (telemetryClosed) return
 						telemetryClosed = true
@@ -892,30 +934,60 @@ export class StopGapRecoveryController {
 								attemptAbort.abort()
 							}, this.batchDeadlineMs)
 							try {
-								const invokeGapBatch = () =>
-									provider.transcribeBuffer({
+								const invokeGapBatch = async () => {
+									const raw = await provider.transcribeBuffer({
 										audioBuffer: slice.wavBuffer,
 										mimeType: 'audio/wav',
 										hotwords,
 										enableDiarization: gap.track === 'remote' || detail.mode === 'mic',
 										timeoutMs: this.batchDeadlineMs,
 										signal: attemptAbort.signal,
+										audioMeta: {
+											meetingId,
+											track: gap.track,
+											loSample: sendLo,
+											hiSample: clampedHi,
+											purpose: 'stop_gap_recovery',
+										},
 									})
+									if (attemptTimedOut || attemptAbort.signal.aborted || isAborted()) {
+										throw new BatchSttError('aborted', 'Gap recovery request aborted or timed out')
+									}
+									return raw
+								}
 								const rawRes = this.opts.runWithApiCallLifecycle
 									? await this.opts.runWithApiCallLifecycle(
 											{
 												meetingId,
 												sessionEpoch,
 												lane: 'batch',
+												kind: 'batch',
 												model: provider.modelName ?? provider.id,
-												label: `缺口补录 (${gap.track === 'mic' ? '我' : '远端'})`,
+												label:
+													mode === 'local_live'
+														? `本地 Kiwy 转写 (${gap.track === 'mic' ? '我' : '远端'})`
+														: `停录自动补录 (${gap.track === 'mic' ? '我' : '远端'})`,
+												detail: gapSpanLabel,
+												formatResult: () => ({
+													status: 'ok',
+													label: `补录完成 (${gap.track === 'mic' ? '我' : '远端'})`,
+													detail: gapSpanLabel,
+												}),
+												formatError: (err) => ({
+													status:
+														err instanceof BatchSttError && err.kind === 'aborted'
+															? 'fallback'
+															: 'error',
+													label:
+														err instanceof BatchSttError && err.kind === 'aborted'
+															? `补录已中止 (${gap.track === 'mic' ? '我' : '远端'})`
+															: `补录失败 (${gap.track === 'mic' ? '我' : '远端'})`,
+													detail: err instanceof Error ? err.message.slice(0, 120) : String(err),
+												}),
 											},
 											invokeGapBatch,
 										)
 									: await invokeGapBatch()
-								if (attemptTimedOut || attemptAbort.signal.aborted || isAborted()) {
-									throw new BatchSttError('aborted', 'Gap recovery request aborted or timed out')
-								}
 								res = rawRes
 								break
 							} catch (err) {
@@ -1219,6 +1291,7 @@ export class StopGapRecoveryController {
 							}
 						}
 
+						const groupStartIdx = idx
 						const group: typeof pendingForTrack = [firstWin]
 						const groupLo = group[0]!.loSample
 						let groupHi = group[0]!.hiSample
@@ -1421,16 +1494,19 @@ export class StopGapRecoveryController {
 								continue
 							}
 
-							const telemetryId = this.opts.onEmitTelemetry?.({
-								kind: 'batch',
-								status: 'running',
-								label: `停录精校收敛 (${track === 'mic' ? '我' : '远端'})`,
-								detail: `${targets.length} 段 · ${((clampedHi - groupLo) / TIMELINE_SAMPLE_RATE).toFixed(1)}s`,
-								model: provider.modelName ?? provider.id,
-								meetingId,
-							})
+							const calSpanLabel = `${targets.length} 段 · ${((clampedHi - groupLo) / TIMELINE_SAMPLE_RATE).toFixed(1)}s`
+							const telemetryId = useLifecycleGateway
+								? null
+								: this.opts.onEmitTelemetry?.({
+										kind: 'batch',
+										status: 'running',
+										label: `停录精校收敛 (${track === 'mic' ? '我' : '远端'})`,
+										detail: calSpanLabel,
+										model: provider.modelName ?? provider.id,
+										meetingId,
+									})
 							const t0 = this.opts.clock.perfNow()
-							let telemetryClosed = false
+							let telemetryClosed = useLifecycleGateway
 							const closeTel = (status: 'ok' | 'error', label: string, detailText?: string) => {
 								if (telemetryClosed) return
 								telemetryClosed = true
@@ -1491,33 +1567,61 @@ export class StopGapRecoveryController {
 										attemptAbort.abort()
 									}, this.batchDeadlineMs)
 									try {
-										const invokeCalBatch = () =>
-											provider.transcribeBuffer({
+										const invokeCalBatch = async () => {
+											const raw = await provider.transcribeBuffer({
 												audioBuffer: slice.wavBuffer,
 												mimeType: 'audio/wav',
 												hotwords,
 												enableDiarization: track === 'remote' || refreshedDetail.mode === 'mic',
 												timeoutMs: this.batchDeadlineMs,
 												signal: attemptAbort.signal,
+												audioMeta: {
+													meetingId,
+													track,
+													loSample: sendLo,
+													hiSample: clampedHi,
+													purpose: 'stop_calibration',
+												},
 											})
+											if (attemptTimedOut || attemptAbort.signal.aborted || isAborted()) {
+												throw new BatchSttError(
+													'aborted',
+													'Stop calibration request aborted or timed out',
+												)
+											}
+											return raw
+										}
 										const rawRes = this.opts.runWithApiCallLifecycle
 											? await this.opts.runWithApiCallLifecycle(
 													{
 														meetingId,
 														sessionEpoch,
 														lane: 'batch',
+														kind: 'batch',
 														model: provider.modelName ?? provider.id,
-														label: `停录精校 (${track === 'mic' ? '我' : '远端'})`,
+														label: `停录精校收敛 (${track === 'mic' ? '我' : '远端'})`,
+														detail: calSpanLabel,
+														formatResult: () => ({
+															status: 'ok',
+															label: `停录精校完成 (${track === 'mic' ? '我' : '远端'})`,
+															detail: calSpanLabel,
+														}),
+														formatError: (err) => ({
+															status:
+																err instanceof BatchSttError && err.kind === 'aborted'
+																	? 'fallback'
+																	: 'error',
+															label:
+																err instanceof BatchSttError && err.kind === 'aborted'
+																	? `停录精校已中止 (${track === 'mic' ? '我' : '远端'})`
+																	: `停录精校失败 (${track === 'mic' ? '我' : '远端'})`,
+															detail:
+																err instanceof Error ? err.message.slice(0, 120) : String(err),
+														}),
 													},
 													invokeCalBatch,
 												)
 											: await invokeCalBatch()
-										if (attemptTimedOut || attemptAbort.signal.aborted || isAborted()) {
-											throw new BatchSttError(
-												'aborted',
-												'Stop calibration request aborted or timed out',
-											)
-										}
 										res = rawRes
 										break
 									} catch (err) {
@@ -1635,6 +1739,7 @@ export class StopGapRecoveryController {
 											publishedSamples: totalSamples,
 										})
 										let prevTailWav: Buffer | null = null
+										let prevTailSpan: { loSample: number; hiSample: number } | null = null
 										if (prevTurnState && prevTurnState.endMs > 0) {
 											const prevEndS = Math.min(
 												curSettled,
@@ -1658,7 +1763,22 @@ export class StopGapRecoveryController {
 													publishedSamples: totalSamples,
 												}).catch(() => null)
 												prevTailWav = pSlice?.wavBuffer ?? null
+												if (prevTailWav) {
+													prevTailSpan = { loSample: prevLoS, hiSample: prevEndS }
+												}
 											}
+										}
+										if (
+											isAborted() ||
+											this.opts.resolveEffectiveDestinationPolicy(meetingId) === 'local_only' ||
+											!store.isCloudAudioAllowed(meetingId, {
+												track,
+												loSample: d2Lo,
+												hiSample: d2Hi,
+												requirePositiveJournal: true,
+											})
+										) {
+											throw new Error('Stop Decision 2 aborted or policy tightened')
 										}
 										const invokeStopD2 = () =>
 											d2Client.evaluateWindow({
@@ -1673,6 +1793,17 @@ export class StopGapRecoveryController {
 												sentences: extracted.d2Candidates,
 												glossary: hotwords,
 												signal: controller.signal,
+												audioMeta: {
+													meetingId,
+													loSample: d2Lo,
+													hiSample: d2Hi,
+													...(prevTailSpan
+														? {
+																prevTailLoSample: prevTailSpan.loSample,
+																prevTailHiSample: prevTailSpan.hiSample,
+															}
+														: {}),
+												},
 											})
 										verdict = this.opts.runWithApiCallLifecycle
 											? await this.opts.runWithApiCallLifecycle(
@@ -1680,8 +1811,20 @@ export class StopGapRecoveryController {
 														meetingId,
 														sessionEpoch,
 														lane: 'decision',
+														kind: 'decision',
 														model: d2Client.model,
 														label: `停录 Decision 2 (${track === 'mic' ? '我' : '远端'})`,
+														formatResult: (v) => ({
+															status: 'ok',
+															label: `停录 Decision 2 完成 (${track === 'mic' ? '我' : '远端'})`,
+															model: v.model,
+														}),
+														formatError: (err) => ({
+															status: 'fallback',
+															label: `停录 Decision 2 降级 (${track === 'mic' ? '我' : '远端'})`,
+															detail:
+																err instanceof Error ? err.message.slice(0, 120) : String(err),
+														}),
 													},
 													invokeStopD2,
 												)
@@ -1740,11 +1883,36 @@ export class StopGapRecoveryController {
 									})
 									if (cleanupItems.length > 0) {
 										try {
-											const cleanedRes = await cleanupClient.cleanTurns({
-												items: cleanupItems,
-												glossary: hotwords,
-												signal: controller.signal,
-											})
+											const invokeStopCleanup = () =>
+												cleanupClient.cleanTurns({
+													items: cleanupItems,
+													glossary: hotwords,
+													signal: controller.signal,
+												})
+											const cleanedRes = this.opts.runWithApiCallLifecycle
+												? await this.opts.runWithApiCallLifecycle(
+														{
+															meetingId,
+															sessionEpoch,
+															lane: 'llm',
+															kind: 'batch',
+															model: cleanupClient.model,
+															label: `停录口糊精修 (${cleanupItems.length} 段)`,
+															formatResult: (r) => ({
+																status: 'ok',
+																label: `停录口糊精修完成 (${r.items.filter((i) => i.changed).length}/${cleanupItems.length})`,
+																model: r.model,
+															}),
+															formatError: (err) => ({
+																status: 'error',
+																label: '停录口糊精修失败',
+																detail:
+																	err instanceof Error ? err.message.slice(0, 100) : undefined,
+															}),
+														},
+														invokeStopCleanup,
+													)
+												: await invokeStopCleanup()
 											for (const item of cleanedRes.items) {
 												if (item.changed && item.text.trim()) {
 													cleanupMap.set(item.id, item.text.trim())
@@ -1769,26 +1937,65 @@ export class StopGapRecoveryController {
 								}
 
 								// Re-verify fences right before atomic TimelineStore commit; if any target became
-								// fenced while ASR was in-flight, truncate & re-plan strictly < commitHi!
+								// fenced while ASR was in-flight, mark ONLY actually-fenced windows as skipped_fenced,
+								// truncate leading unfenced prefix strictly < commitHi, and rewind idx for trailing unfenced windows!
 								const postFencedIds = vault.getCalibrationFencedTurnIds(meetingId, targets)
 								const commitTargets: typeof targets = []
 								for (const t of targets) {
 									if (postFencedIds.has(t.turnId)) break
 									commitTargets.push(t)
 								}
-								const fencedDuringFlight = targets.slice(commitTargets.length)
+								const keyOfWindow = (wk: (typeof windowKeys)[number]) =>
+									`${wk.track}:${wk.region}:${wk.loSample}:${wk.hiSample}`
+
 								if (commitTargets.length === 0) {
-									store.updateCalibrationJournalStatus({
-										meetingId,
-										sessionEpoch,
-										track,
-										windowKeys,
-										status: 'skipped_fenced',
-										skippedTurnIds: rawTargets.map((t) => t.turnId),
-										skipReason: 'fenced',
-									})
+									// Only mark the contiguous leading actually-fenced targets/windows as skipped_fenced,
+									// leaving subsequent unfenced windows (e.g. fenced A -> B -> C) intact for re-grouping!
+									let leadingFencedCount = 0
+									while (
+										leadingFencedCount < targets.length &&
+										postFencedIds.has(targets[leadingFencedCount]!.turnId)
+									) {
+										leadingFencedCount += 1
+									}
+									const leadingFenced = targets.slice(0, Math.max(1, leadingFencedCount))
+									const remainingUnfencedWinKeys = new Set(
+										targets
+											.slice(leadingFenced.length)
+											.filter((t) => !postFencedIds.has(t.turnId))
+											.map((t) => keyOfWindow(t.windowKey)),
+									)
+									const fencedOnlyKeys = new Map<string, (typeof windowKeys)[number]>()
+									for (const t of leadingFenced) {
+										const k = keyOfWindow(t.windowKey)
+										if (!remainingUnfencedWinKeys.has(k)) {
+											fencedOnlyKeys.set(k, t.windowKey)
+										}
+									}
+									if (fencedOnlyKeys.size > 0) {
+										store.updateCalibrationJournalStatus({
+											meetingId,
+											sessionEpoch,
+											track,
+											windowKeys: [...fencedOnlyKeys.values()],
+											status: 'skipped_fenced',
+											skippedTurnIds: leadingFenced.map((t) => t.turnId),
+											skipReason: 'fenced',
+										})
+									}
+									// Rewind idx to the first window in group that still has unfenced targets!
+									const firstUnfencedOffset = group.findIndex((w) =>
+										remainingUnfencedWinKeys.has(keyOfWindow(w)),
+									)
+									if (firstUnfencedOffset >= 0) {
+										idx = groupStartIdx + firstUnfencedOffset
+									}
 									prevTurnState = null
 									heldHead = []
+									authWatermark = Math.max(
+										authWatermark ?? 0,
+										leadingFenced[leadingFenced.length - 1]!.pcm[1],
+									)
 									closeTel('ok', `停录精校跳过 (${track === 'mic' ? '我' : '远端'})`, '受围栏保护')
 									continue
 								}
@@ -1834,11 +2041,15 @@ export class StopGapRecoveryController {
 										effectiveAuthW < commitHi &&
 										!silenceChecker(effectiveAuthW, commitHi)
 									) {
+										const prefixWinKeys = new Map<string, (typeof windowKeys)[number]>()
+										for (const t of commitTargets) {
+											prefixWinKeys.set(keyOfWindow(t.windowKey), t.windowKey)
+										}
 										store.updateCalibrationJournalStatus({
 											meetingId,
 											sessionEpoch,
 											track,
-											windowKeys,
+											windowKeys: [...prefixWinKeys.values()],
 											status: 'failed',
 											incrementRetry: true,
 											skippedTurnIds: commitTargets.map((t) => t.turnId),
@@ -1862,13 +2073,26 @@ export class StopGapRecoveryController {
 
 								const commitWindowKeys = new Map<string, (typeof windowKeys)[number]>()
 								for (const t of commitTargets) {
-									const k = `${t.windowKey.track}:${t.windowKey.region}:${t.windowKey.loSample}:${t.windowKey.hiSample}`
-									commitWindowKeys.set(k, t.windowKey)
+									commitWindowKeys.set(keyOfWindow(t.windowKey), t.windowKey)
 								}
-								const fencedOnlyWindowKeys = windowKeys.filter((wk) => {
-									const k = `${wk.track}:${wk.region}:${wk.loSample}:${wk.hiSample}`
-									return !commitWindowKeys.has(k)
-								})
+								// Partition tail targets after commitTargets into actually-fenced vs unfenced-pending!
+								const tailAfterCommit = [...targets.slice(commitTargets.length), ...preFencedTail]
+								const actuallyFencedTail = tailAfterCommit.filter(
+									(t) => postFencedIds.has(t.turnId) || fencedIds.has(t.turnId),
+								)
+								const unfencedTailWindowKeys = new Set(
+									tailAfterCommit
+										.filter((t) => !postFencedIds.has(t.turnId) && !fencedIds.has(t.turnId))
+										.map((t) => keyOfWindow(t.windowKey)),
+								)
+								// Only mark windows whose targets are ALL fenced (and not already committed) as skipped_fenced!
+								const fencedOnlyWindowKeys = new Map<string, (typeof windowKeys)[number]>()
+								for (const t of actuallyFencedTail) {
+									const k = keyOfWindow(t.windowKey)
+									if (!commitWindowKeys.has(k) && !unfencedTailWindowKeys.has(k)) {
+										fencedOnlyWindowKeys.set(k, t.windowKey)
+									}
+								}
 
 								const commitNewSegments = effectivePlan.droppedAsNoise
 									? []
@@ -1923,26 +2147,35 @@ export class StopGapRecoveryController {
 									deferDerived: true,
 								})
 
-								if (
-									fencedOnlyWindowKeys.length > 0 ||
-									fencedDuringFlight.length > 0 ||
-									preFencedTail.length > 0
-								) {
-									const skippedIds = [...fencedDuringFlight, ...preFencedTail].map((t) => t.turnId)
-									if (fencedOnlyWindowKeys.length > 0) {
+								if (actuallyFencedTail.length > 0) {
+									if (fencedOnlyWindowKeys.size > 0) {
 										store.updateCalibrationJournalStatus({
 											meetingId,
 											sessionEpoch,
 											track,
-											windowKeys: fencedOnlyWindowKeys,
+											windowKeys: [...fencedOnlyWindowKeys.values()],
 											status: 'skipped_fenced',
-											skippedTurnIds: skippedIds,
+											skippedTurnIds: actuallyFencedTail.map((t) => t.turnId),
 											skipReason: 'fenced',
 										})
 									}
+									// Rewind idx to the first unfenced trailing window (e.g. C in A -> fenced B -> C)
+									// so it stays pending and gets re-grouped & calibrated on the next loop iteration!
+									const firstUnfencedOffset = group.findIndex((w) =>
+										unfencedTailWindowKeys.has(keyOfWindow(w)),
+									)
+									if (firstUnfencedOffset >= 0) {
+										idx = groupStartIdx + firstUnfencedOffset
+									}
 									prevTurnState = null
 									heldHead = []
-									authWatermark = Math.max(authWatermark ?? 0, clampedHi)
+									const lastSkippedHi = Math.max(
+										commitHi,
+										...actuallyFencedTail
+											.filter((t) => fencedOnlyWindowKeys.has(keyOfWindow(t.windowKey)))
+											.map((t) => t.pcm[1]),
+									)
+									authWatermark = Math.max(authWatermark ?? 0, lastSkippedHi)
 								} else {
 									authWatermark = extracted.nextAuthWatermark
 									committedSuffix = extracted.committedSuffix
@@ -2039,6 +2272,19 @@ export class StopGapRecoveryController {
 		} finally {
 			if (this.activeAborts.get(meetingId) === controller) {
 				this.activeAborts.delete(meetingId)
+				this.activeRunIsLoopbackLocal.delete(meetingId)
+			}
+			// Guarantee FSM never stays pinned in recovering_* if executeRun exited early on abort/return.
+			const cur = this.states.get(meetingId)
+			if (cur && cur.activeRunId === runId) {
+				const j = this.opts.timelineStore.vault.getCaptureJournalState(meetingId)
+				this.dispatch(meetingId, {
+					type: 'run_completed',
+					runId,
+					mode,
+					hasRemainingGaps: j.hasUnresolved || (mode === 'stop_gaps' && j.hasPendingCalibration),
+					reason: 'exhausted',
+				})
 			}
 		}
 	}

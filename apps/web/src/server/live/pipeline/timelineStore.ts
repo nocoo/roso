@@ -254,7 +254,7 @@ export class TimelineStore {
 		if (!b) return
 		b.openSpeechStartByTrack[track] = openSpeechStartSample
 		if (openSpeechStartSample === null && b.pending.length > 0) {
-			this.flushBarrierEligible(meetingId, false)
+			this.scheduleBarrierDrain(meetingId, false)
 		}
 	}
 
@@ -316,7 +316,7 @@ export class TimelineStore {
 				!journalState.hasLocalOnlyPolicy &&
 				!this.vault.hasMeetingLocalOnlyPolicy(meetingId) &&
 				destinationPolicy === 'cloud_allowed' &&
-				journalState.allSpansByTrack[track].length > 0
+				journalState.hasAnyRecord
 			const gapPolicy: AudioDestinationPolicy = hasPriorCloudCoverage
 				? 'cloud_allowed'
 				: 'local_only'
@@ -394,11 +394,12 @@ export class TimelineStore {
 	flushRealtimeBarrier(meetingId: string): {
 		ok: boolean
 		committedCount: number
+		skippedCount: number
 		remainingCount: number
 		error?: string
 	} {
 		const b = this.barriers.get(meetingId)
-		if (!b) return { ok: true, committedCount: 0, remainingCount: 0 }
+		if (!b) return { ok: true, committedCount: 0, skippedCount: 0, remainingCount: 0 }
 		this.clock.clearTimeout(b.timer)
 		b.timer = null
 		b.scheduledDrain = false
@@ -427,15 +428,27 @@ export class TimelineStore {
 	private flushBarrierEligible(
 		meetingId: string,
 		forceAll: boolean,
-	): { ok: boolean; committedCount: number; remainingCount: number; error?: string } {
+	): {
+		ok: boolean
+		committedCount: number
+		skippedCount: number
+		remainingCount: number
+		error?: string
+	} {
 		const b = this.barriers.get(meetingId)
 		const hooks = this.commitHooks.get(meetingId)
 		if (!b || !hooks || b.draining) {
-			return { ok: true, committedCount: 0, remainingCount: b?.pending.length ?? 0 }
+			return {
+				ok: true,
+				committedCount: 0,
+				skippedCount: 0,
+				remainingCount: b?.pending.length ?? 0,
+			}
 		}
 
 		b.draining = true
 		let committedCount = 0
+		let skippedCount = 0
 		let lastError: string | undefined
 		try {
 			while (b.pending.length > 0) {
@@ -463,9 +476,10 @@ export class TimelineStore {
 					break
 				}
 				try {
-					this.commitRealtimeProposalNow(b, hooks, head.proposal)
+					const outcome = this.commitRealtimeProposalNow(b, hooks, head.proposal)
 					b.pending.shift()
-					committedCount += 1
+					if (outcome === 'committed') committedCount += 1
+					else skippedCount += 1
 				} catch (err) {
 					head.attempts += 1
 					lastError = err instanceof Error ? err.message : String(err)
@@ -503,6 +517,7 @@ export class TimelineStore {
 		return {
 			ok: lastError === undefined && (!forceAll || b.pending.length === 0),
 			committedCount,
+			skippedCount,
 			remainingCount: b.pending.length,
 			...(lastError !== undefined ? { error: lastError } : {}),
 		}
@@ -512,15 +527,15 @@ export class TimelineStore {
 		b: MeetingBarrierState,
 		hooks: MeetingProposalCommitHooks,
 		proposal: RealtimeWindowProposal,
-	): void {
-		if (!hooks.isFenceValid(proposal.fence)) return
+	): 'committed' | 'skipped_stale' {
+		if (!hooks.isFenceValid(proposal.fence)) return 'skipped_stale'
 		const track = proposal.fence.track
 		const curWm = b.settledWatermarkByTrack[track]
 		if (
 			curWm.region === proposal.fence.region &&
 			curWm.watermark !== proposal.fence.expectedWatermark
 		) {
-			return
+			return 'skipped_stale'
 		}
 
 		const windowHash = computeTimelineWindowHash({
@@ -616,7 +631,7 @@ export class TimelineStore {
 					destinationPolicy: proposal.destinationPolicy,
 				})
 			}
-			return
+			return 'committed'
 		}
 
 		const zeroOutcome: 'silence' | 'muted' | 'unresolved' =
@@ -688,6 +703,7 @@ export class TimelineStore {
 				})
 			}
 		}
+		return 'committed'
 	}
 
 	private buildClaimKey(

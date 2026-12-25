@@ -42,6 +42,58 @@ export function readWavDurationMs(filePath: string, sampleRate = 16000, channels
 	return Math.round((alignedBytes / bytesPerSecond) * 1000)
 }
 
+/**
+ * Repairs an unsealed streaming WAV header (e.g. `0xffffffff` placeholder left by an OS/daemon crash)
+ * in place without rewriting PCM data, returning actual sample count and duration.
+ */
+export function repairUnsealedWavHeader(
+	filePath: string,
+	sampleRate = 16000,
+	channels = 1,
+): { samples: number; durationMs: number; repaired: boolean } {
+	if (!existsSync(filePath)) return { samples: 0, durationMs: 0, repaired: false }
+	const size = statSync(filePath).size
+	if (size < WAV_HEADER_BYTES) return { samples: 0, durationMs: 0, repaired: false }
+	const blockAlign = channels * 2
+	const rawDataBytes = size - WAV_HEADER_BYTES
+	const alignedDataBytes = rawDataBytes - (rawDataBytes % blockAlign)
+	const expectedRiffSize =
+		alignedDataBytes >= STREAMING_SIZE_PLACEHOLDER - 36
+			? STREAMING_SIZE_PLACEHOLDER
+			: 36 + alignedDataBytes
+	const expectedDataSize =
+		alignedDataBytes >= STREAMING_SIZE_PLACEHOLDER ? STREAMING_SIZE_PLACEHOLDER : alignedDataBytes
+
+	const header = Buffer.alloc(WAV_HEADER_BYTES)
+	const fd = openSync(filePath, 'r+')
+	let repaired = false
+	try {
+		readSync(fd, header, 0, WAV_HEADER_BYTES, 0)
+		const curRiff = header.toString('ascii', 0, 4)
+		const curRiffSize = header.readUInt32LE(4)
+		const curWave = header.toString('ascii', 8, 12)
+		const curData = header.toString('ascii', 36, 40)
+		const curDataSize = header.readUInt32LE(40)
+		if (
+			curRiff !== 'RIFF' ||
+			curWave !== 'WAVE' ||
+			curData !== 'data' ||
+			curRiffSize !== expectedRiffSize ||
+			curDataSize !== expectedDataSize
+		) {
+			writeWavHeaderInto(header, alignedDataBytes, sampleRate, channels)
+			writeAllSync(fd, header, 0)
+			repaired = true
+		}
+	} finally {
+		closeSync(fd)
+	}
+
+	const samples = Math.floor(alignedDataBytes / blockAlign)
+	const durationMs = Math.round((alignedDataBytes / (sampleRate * blockAlign)) * 1000)
+	return { samples, durationMs, repaired }
+}
+
 export function computePcmRmsLevel(pcm: Int16Array): number {
 	if (pcm.length === 0) return 0
 	let sumSq = 0
@@ -188,6 +240,13 @@ export class IncrementalWavWriter {
 	close(): void {
 		if (this.fd === null) return
 		this.flushHeader()
+		closeSync(this.fd)
+		this.fd = null
+	}
+
+	/** Closes FD without sealing RIFF/data sizes, simulating an abrupt crash for recovery tests. */
+	abandonWithoutFlushingHeader(): void {
+		if (this.fd === null) return
 		closeSync(this.fd)
 		this.fd = null
 	}

@@ -69,6 +69,7 @@ export type AudioIngestFsmInput =
 			type: 'helper_closed'
 			wasOpened: boolean
 			reconnectBaseMs: number
+			allowMockFallback?: boolean
 	  }
 	| {
 			type: 'wav_write_fault'
@@ -276,14 +277,17 @@ export function stepAudioIngestFsm(
 					effects: [{ type: 'notify_helper_playback', ready: false }],
 				}
 			}
-			if (!everOpened) {
+			// Only fall back to disconnected silently when mock pulses are explicitly active and Helper never opened.
+			if (!everOpened && input.allowMockFallback) {
 				return {
 					state: { ...base, connPhase: 'disconnected' },
 					effects: [{ type: 'notify_helper_playback', ready: false }],
 				}
 			}
 			if (state.reconnectAttempts >= MAX_HELPER_RECONNECT_ATTEMPTS) {
-				const errMsg = `Helper WebSocket reconnect exhausted (${MAX_HELPER_RECONNECT_ATTEMPTS} attempts)`
+				const errMsg = everOpened
+					? `Helper WebSocket reconnect exhausted (${MAX_HELPER_RECONNECT_ATTEMPTS} attempts)`
+					: `Helper WebSocket initial handshake failed (${MAX_HELPER_RECONNECT_ATTEMPTS} attempts)`
 				return {
 					state: { ...base, connPhase: 'faulted', faultError: errMsg },
 					effects: [
@@ -743,6 +747,7 @@ export class AudioIngestController {
 			return
 		}
 
+		const allowMockFallback = this.opts.mockAutoPulseMs > 0 && this.opts.getSttId() === 'mock-stt'
 		try {
 			const ws = new WebSocket(`${this.opts.helperWsUrl.replace(/\/+$/, '')}/stream?mode=${mode}`, {
 				handshakeTimeout: 1500,
@@ -760,13 +765,14 @@ export class AudioIngestController {
 				if (this.sessions.get(boundMeetingId) !== rt || rt.helperWs !== ws) return
 				rt.helperWs = null
 				ws.removeAllListeners('message')
-				if (!opened && !rt.state.hasConnectedOnce) {
+				if (!opened && !rt.state.hasConnectedOnce && allowMockFallback) {
 					this.startMockPulsesIfConfigured(rt)
 				}
 				this.dispatch(boundMeetingId, {
 					type: 'helper_closed',
 					wasOpened: opened,
 					reconnectBaseMs: this.opts.reconnectBaseMs,
+					allowMockFallback,
 				})
 			}
 
@@ -816,15 +822,15 @@ export class AudioIngestController {
 				settleClosed()
 			})
 		} catch {
-			if (rt.state.hasConnectedOnce) {
-				this.dispatch(rt.state.meetingId, {
-					type: 'helper_closed',
-					wasOpened: false,
-					reconnectBaseMs: this.opts.reconnectBaseMs,
-				})
-			} else {
+			if (allowMockFallback && !rt.state.hasConnectedOnce) {
 				this.startMockPulsesIfConfigured(rt)
 			}
+			this.dispatch(rt.state.meetingId, {
+				type: 'helper_closed',
+				wasOpened: false,
+				reconnectBaseMs: this.opts.reconnectBaseMs,
+				allowMockFallback,
+			})
 		}
 	}
 
@@ -901,5 +907,17 @@ export class AudioIngestController {
 		for (const meetingId of [...this.sessions.keys()]) {
 			this.closeAndRemoveMeeting(meetingId)
 		}
+	}
+
+	/** Abruptly tears down ingest runtime WITHOUT flushing WAV headers (simulates OS/daemon crash). */
+	disposeSimulatingCrash(): void {
+		for (const unsub of this.unsubscribers.splice(0)) unsub()
+		for (const rt of this.sessions.values()) {
+			this.clearTimers(rt)
+			this.disconnectHelper(rt)
+			rt.writers.mic?.abandonWithoutFlushingHeader()
+			rt.writers.remote?.abandonWithoutFlushingHeader()
+		}
+		this.sessions.clear()
 	}
 }

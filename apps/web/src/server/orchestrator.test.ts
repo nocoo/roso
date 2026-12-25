@@ -1535,6 +1535,7 @@ describe('MeetingOrchestrator', () => {
 				startMs: 1250,
 				endMs: 2300,
 			})
+			await Promise.resolve()
 			const turns = vault.getMeeting(mtg.id)?.turns ?? []
 			assert.equal(turns[0]?.speaker, '远端-1 (刘伟)')
 			assert.equal(turns[0]?.overlap, undefined)
@@ -1802,6 +1803,7 @@ describe('MeetingOrchestrator', () => {
 				startMs: 3100,
 				endMs: 4900,
 			})
+			await Promise.resolve()
 			const postReconnectTurn = vault
 				.getMeeting(mtg.id)
 				?.turns.find((t) => t.text.includes('Post reconnect stranger'))
@@ -1825,6 +1827,7 @@ describe('MeetingOrchestrator', () => {
 				startMs: 5100,
 				endMs: 6900,
 			})
+			await Promise.resolve()
 			const postResetTurn = vault
 				.getMeeting(mtg.id)
 				?.turns.find((t) => t.text.includes('Post reset stranger'))
@@ -1903,6 +1906,7 @@ describe('MeetingOrchestrator', () => {
 				startMs: 9000,
 				endMs: 10500,
 			})
+			await Promise.resolve()
 			const renamedTurn = vault
 				.getMeeting(mtg.id)
 				?.turns.find((t) => t.text.includes('Consecutive rename verification'))
@@ -2336,6 +2340,7 @@ describe('MeetingOrchestrator', () => {
 				startMs: 746_000,
 				endMs: 749_000,
 			})
+			await Promise.resolve()
 			const turnsAfterLive = vault.getMeeting(mtg.id)?.turns ?? []
 			assert.equal(turnsAfterLive[turnsAfterLive.length - 2]?.speaker, 'Alex')
 			assert.equal(turnsAfterLive[turnsAfterLive.length - 1]?.speaker, '我 (Host)')
@@ -2950,6 +2955,7 @@ describe('MeetingOrchestrator', () => {
 				startMs: 1500,
 				endMs: 3200,
 			})
+			await Promise.resolve()
 
 			const saved = vault.getMeeting(m.id)
 			assert.ok(saved)
@@ -4337,6 +4343,7 @@ describe('MeetingOrchestrator', () => {
 				activity: [[67200, 104000, 'e0:s1']],
 				assignments: [['e0:s1', '远端-1']],
 			})
+			await Promise.resolve()
 			const afterResume = vault.getMeeting(mtg.id)?.turns ?? []
 			assert.equal(afterResume.length, 2)
 			assert.equal(afterResume[1]?.speaker, '远端-1')
@@ -4791,6 +4798,7 @@ describe('MeetingOrchestrator', () => {
 			// Advance remote PCM first so remote tail's age (>=2s) is eligible the moment mic seals and triggers the cross-track barrier
 			orch.ingestPcmFrame(mtg.id, 'remote', createTone(34_000))
 			orch.ingestPcmFrame(mtg.id, 'mic', createTone(34_000))
+			await Promise.resolve()
 
 			const bundle = vault.exportMeetingBundle(mtg.id)
 			assert.ok(bundle)

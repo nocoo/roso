@@ -15,6 +15,7 @@ import { buildSpeakerDisplayForPerson, matchPersonInDirectory } from '../shared/
 import type {
 	ActionStatusPatch,
 	AiTelemetryEntry,
+	AudioDestinationPolicy,
 	AudioTrack,
 	BatchActionStatusPatch,
 	LiveWsEvent,
@@ -65,8 +66,9 @@ export interface MeetingAuxServicesContext {
 	readonly getStt: () => SttProvider
 	readonly getBatchStt?: () => Pick<
 		SttProvider,
-		'id' | 'modelName' | 'transcribeFile' | 'transcribeBuffer'
+		'id' | 'modelName' | 'endpointUrl' | 'transcribeFile' | 'transcribeBuffer'
 	> | null
+	readonly resolveEffectiveDestinationPolicy?: (meetingId: string) => AudioDestinationPolicy
 	readonly getLlm: () => LlmProvider
 	readonly transcribeRepairClip?: (input: {
 		wavBuffer: Buffer
@@ -618,19 +620,47 @@ export class MeetingAuxServices {
 			targetLoSample + 1,
 			Math.round((targetTurn.endMs / 1000) * 16_000),
 		)
-		const cloudAllowedForTurn = this.ctx.vault.isCloudAudioAllowedForMeeting(meetingId, {
-			track: targetTurn.track,
-			loSample: targetLoSample,
-			hiSample: targetHiSample,
-			requirePositiveJournal: true,
-		})
+		const effectivePolicy =
+			this.ctx.resolveEffectiveDestinationPolicy?.(meetingId) ??
+			(this.ctx.vault.hasMeetingLocalOnlyPolicy(meetingId) ? 'local_only' : 'cloud_allowed')
+		const hasJournalRecords = this.ctx.vault.getCaptureJournalState(meetingId).hasAnyRecord
+		const cloudAllowedForTurn =
+			effectivePolicy === 'cloud_allowed' &&
+			this.ctx.vault.isCloudAudioAllowedForMeeting(meetingId, {
+				track: targetTurn.track,
+				loSample: targetLoSample,
+				hiSample: targetHiSample,
+				requirePositiveJournal: true,
+			})
+		const repairClipAllowed =
+			effectivePolicy === 'cloud_allowed' &&
+			!this.ctx.vault.hasMeetingLocalOnlyPolicy(meetingId) &&
+			(!hasJournalRecords || cloudAllowedForTurn)
 		const hotwords = this.buildMeetingHotwords(detail)
 		const transcribeClip = this.ctx.transcribeRepairClip
-			? async (req: { wavBuffer: Buffer; clipLo: number; clipHi: number }) => {
-					const res = await this.ctx.transcribeRepairClip?.({ ...req, hotwords })
-					if (!res) throw new Error('transcribeRepairClip unavailable')
-					return res
-				}
+			? !repairClipAllowed
+				? null
+				: async (req: { wavBuffer: Buffer; clipLo: number; clipHi: number }) => {
+						const curPolicy =
+							this.ctx.resolveEffectiveDestinationPolicy?.(meetingId) ??
+							(this.ctx.vault.hasMeetingLocalOnlyPolicy(meetingId) ? 'local_only' : 'cloud_allowed')
+						if (
+							curPolicy !== 'cloud_allowed' ||
+							this.ctx.vault.hasMeetingLocalOnlyPolicy(meetingId) ||
+							(hasJournalRecords &&
+								!this.ctx.vault.isCloudAudioAllowedForMeeting(meetingId, {
+									track: targetTurn.track,
+									loSample: req.clipLo,
+									hiSample: req.clipHi,
+									requirePositiveJournal: true,
+								}))
+						) {
+							throw new Error('CLOUD_AUDIO_DENIED')
+						}
+						const res = await this.ctx.transcribeRepairClip?.({ ...req, hotwords })
+						if (!res) throw new Error('transcribeRepairClip unavailable')
+						return res
+					}
 			: (() => {
 					const stt = this.ctx.getBatchStt?.() ?? this.ctx.getStt()
 					if (!stt?.transcribeFile) return null
@@ -638,14 +668,18 @@ export class MeetingAuxServices {
 					if (!cloudAllowedForTurn && !isVerifiedLocal) return null
 					const transcribeFile = stt.transcribeFile.bind(stt)
 					return async (req: { wavBuffer: Buffer; clipLo: number; clipHi: number }) => {
+						const curPolicy =
+							this.ctx.resolveEffectiveDestinationPolicy?.(meetingId) ??
+							(this.ctx.vault.hasMeetingLocalOnlyPolicy(meetingId) ? 'local_only' : 'cloud_allowed')
 						if (
 							!isVerifiedLocal &&
-							!this.ctx.vault.isCloudAudioAllowedForMeeting(meetingId, {
-								track: targetTurn.track,
-								loSample: req.clipLo,
-								hiSample: req.clipHi,
-								requirePositiveJournal: true,
-							})
+							(curPolicy !== 'cloud_allowed' ||
+								!this.ctx.vault.isCloudAudioAllowedForMeeting(meetingId, {
+									track: targetTurn.track,
+									loSample: req.clipLo,
+									hiSample: req.clipHi,
+									requirePositiveJournal: true,
+								}))
 						) {
 							throw new Error('CLOUD_AUDIO_DENIED')
 						}
@@ -810,14 +844,18 @@ export class MeetingAuxServices {
 		const wavSize = statSync(remoteWav).size
 		if (wavSize <= 1600) return
 		const wavSamples = Math.max(0, Math.floor((wavSize - 44) / 2))
+		const effectivePolicy =
+			this.ctx.resolveEffectiveDestinationPolicy?.(meetingId) ??
+			(this.ctx.vault.hasMeetingLocalOnlyPolicy(meetingId) ? 'local_only' : 'cloud_allowed')
 		if (
 			!isVerifiedLocal &&
-			!this.ctx.vault.isCloudAudioAllowedForMeeting(meetingId, {
-				track: 'remote',
-				wavSamples,
-				requirePositiveJournal: true,
-				allowUnresolvedRecovery: true,
-			})
+			(effectivePolicy !== 'cloud_allowed' ||
+				!this.ctx.vault.isCloudAudioAllowedForMeeting(meetingId, {
+					track: 'remote',
+					wavSamples,
+					requirePositiveJournal: true,
+					allowUnresolvedRecovery: true,
+				}))
 		) {
 			return
 		}

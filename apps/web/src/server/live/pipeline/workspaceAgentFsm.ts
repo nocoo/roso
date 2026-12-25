@@ -54,6 +54,7 @@ import {
 import type { ClockPort, ClockTimerHandle } from '../bus/clock.ts'
 import type { LiveSessionPhase } from '../bus/events.ts'
 import type { PipelineBus } from '../bus/pipelineBus.ts'
+import type { RunWithApiCallLifecycleFn } from '../gateway/telemetryWsGateway.ts'
 import type { TimelineStore } from './timelineStore.ts'
 
 export type WorkspaceAgentPhase =
@@ -554,17 +555,7 @@ export interface WorkspaceAgentControllerOptions {
 		meetingId: string,
 		result: { synthesized: boolean; pendingRecovery: boolean },
 	) => void
-	readonly runWithApiCallLifecycle?: <T>(
-		meta: {
-			meetingId: string
-			sessionEpoch: number
-			lane: 'llm' | 'decision' | 'batch' | 'translation'
-			model: string
-			label: string
-			detail?: string
-		},
-		fn: () => Promise<T>,
-	) => Promise<T>
+	readonly runWithApiCallLifecycle?: RunWithApiCallLifecycleFn
 	readonly onEmitWs: (event: LiveWsEvent) => void
 	readonly onEmitTelemetry: (entry: Omit<AiTelemetryEntry, 'id' | 'at'> & { id?: string }) => string
 	readonly onRecordUsage: (input: UsageEventInput) => void
@@ -1102,12 +1093,15 @@ export class WorkspaceAgentController {
 			return { notes: fallback, suggestedTagIds: [], synthesized: true }
 		}
 
-		const telemetryId = this.opts.onEmitTelemetry({
-			kind: 'notes',
-			status: 'running',
-			label: '生成终版纪要…',
-			meetingId: detail.id,
-		})
+		const useLifecycleGateway = Boolean(this.opts.runWithApiCallLifecycle)
+		const telemetryId = useLifecycleGateway
+			? null
+			: this.opts.onEmitTelemetry({
+					kind: 'notes',
+					status: 'running',
+					label: '生成终版纪要…',
+					meetingId: detail.id,
+				})
 		const t0 = this.opts.clock.perfNow()
 		const locale = this.opts.getLocale()
 		const notesSystemPrompt =
@@ -1140,14 +1134,49 @@ export class WorkspaceAgentController {
 						llmUsage = u
 					},
 				})
+			const hasValidNotesJson = (rawText: string): boolean => {
+				const p = extractJsonObject(rawText)
+				if (!p) return false
+				return (
+					(typeof p.overview === 'string' && p.overview.trim().length > 0) ||
+					(Array.isArray(p.decisions) &&
+						p.decisions.some((d) => typeof d === 'string' && d.trim().length > 0)) ||
+					(Array.isArray(p.actions) &&
+						p.actions.some(
+							(a) =>
+								Boolean(a && typeof a === 'object') &&
+								typeof (a as Record<string, unknown>).text === 'string' &&
+								String((a as Record<string, unknown>).text).trim().length > 0,
+						)) ||
+					(Array.isArray(p.risks) &&
+						p.risks.some((r) => typeof r === 'string' && r.trim().length > 0)) ||
+					(Array.isArray(p.chapters) &&
+						p.chapters.some(
+							(c) =>
+								Boolean(c && typeof c === 'object') &&
+								typeof (c as Record<string, unknown>).label === 'string' &&
+								String((c as Record<string, unknown>).label).trim().length > 0,
+						))
+				)
+			}
 			const raw = this.opts.runWithApiCallLifecycle
 				? await this.opts.runWithApiCallLifecycle(
 						{
 							meetingId: detail.id,
 							sessionEpoch: this.states.get(detail.id)?.sessionEpoch ?? 0,
 							lane: 'llm',
+							kind: 'notes',
 							model: llm.modelName ?? llm.id,
-							label: '生成终版纪要',
+							label: '生成终版纪要…',
+							formatResult: (rawText) =>
+								hasValidNotesJson(rawText)
+									? { status: 'ok', label: '终版纪要已生成' }
+									: { status: 'fallback', label: '纪要兜底成稿' },
+							formatError: (err) => ({
+								status: 'fallback',
+								label: '纪要生成失败（使用兜底稿）',
+								detail: err instanceof Error ? err.message : undefined,
+							}),
 						},
 						invokeNotesLlm,
 					)
@@ -1202,14 +1231,16 @@ export class WorkspaceAgentController {
 					parsedRisks.length > 0 ||
 					parsedChapters.length > 0)
 			if (!parsed || !hasValidModelContent) {
-				this.opts.onEmitTelemetry({
-					id: telemetryId,
-					kind: 'notes',
-					status: 'fallback',
-					label: '纪要兜底成稿',
-					latencyMs,
-					meetingId: detail.id,
-				})
+				if (telemetryId) {
+					this.opts.onEmitTelemetry({
+						id: telemetryId,
+						kind: 'notes',
+						status: 'fallback',
+						label: '纪要兜底成稿',
+						latencyMs,
+						meetingId: detail.id,
+					})
+				}
 				this.opts.onRecordUsage({
 					meetingId: detail.id,
 					category: 'llm_notes',
@@ -1228,14 +1259,16 @@ export class WorkspaceAgentController {
 				})
 				return { notes: fallback, suggestedTagIds: [], synthesized: false }
 			}
-			this.opts.onEmitTelemetry({
-				id: telemetryId,
-				kind: 'notes',
-				status: 'ok',
-				label: '终版纪要已生成',
-				latencyMs,
-				meetingId: detail.id,
-			})
+			if (telemetryId) {
+				this.opts.onEmitTelemetry({
+					id: telemetryId,
+					kind: 'notes',
+					status: 'ok',
+					label: '终版纪要已生成',
+					latencyMs,
+					meetingId: detail.id,
+				})
+			}
 			this.opts.onRecordUsage({
 				meetingId: detail.id,
 				category: 'llm_notes',
@@ -1295,15 +1328,17 @@ export class WorkspaceAgentController {
 			}
 		} catch (err) {
 			const latencyMs = Math.max(0, Math.round(this.opts.clock.perfNow() - t0))
-			this.opts.onEmitTelemetry({
-				id: telemetryId,
-				kind: 'notes',
-				status: 'fallback',
-				label: '纪要生成失败（使用兜底稿）',
-				detail: err instanceof Error ? err.message : undefined,
-				latencyMs,
-				meetingId: detail.id,
-			})
+			if (telemetryId) {
+				this.opts.onEmitTelemetry({
+					id: telemetryId,
+					kind: 'notes',
+					status: 'fallback',
+					label: '纪要生成失败（使用兜底稿）',
+					detail: err instanceof Error ? err.message : undefined,
+					latencyMs,
+					meetingId: detail.id,
+				})
+			}
 			this.opts.onRecordUsage({
 				meetingId: detail.id,
 				category: 'llm_notes',
@@ -2121,18 +2156,29 @@ export class WorkspaceAgentController {
 			})
 		}
 
-		const telemetryId = this.opts.onEmitTelemetry({
-			kind: 'workspace',
-			status: 'running',
-			label:
-				runMode === 'annotation'
-					? '批注修订中…'
-					: runMode === 'consolidation'
-						? '全面整理中…'
-						: '增量整理中…',
-			detail: activeAnnotation ? activeAnnotation.targetId : `${delta.deltaCount} 条增量`,
-			meetingId,
-		})
+		const useLifecycleGateway = Boolean(this.opts.runWithApiCallLifecycle)
+		const runningLabel =
+			runMode === 'annotation'
+				? '批注修订中…'
+				: runMode === 'consolidation'
+					? '全面整理中…'
+					: '增量整理中…'
+		const doneLabel =
+			runMode === 'annotation'
+				? '批注修订完成'
+				: runMode === 'consolidation'
+					? '全面整理完成'
+					: '增量整理完成'
+		const startDetail = activeAnnotation ? activeAnnotation.targetId : `${delta.deltaCount} 条增量`
+		const telemetryId = useLifecycleGateway
+			? null
+			: this.opts.onEmitTelemetry({
+					kind: 'workspace',
+					status: 'running',
+					label: runningLabel,
+					detail: startDetail,
+					meetingId,
+				})
 		const t0 = this.opts.clock.perfNow()
 		const llm = this.opts.getLlm()
 		const systemPrompt = getWorkspaceSystemPrompt(this.opts.getLocale())
@@ -2157,32 +2203,36 @@ export class WorkspaceAgentController {
 							meetingId,
 							sessionEpoch: this.states.get(meetingId)?.sessionEpoch ?? 0,
 							lane: 'llm',
+							kind: 'workspace',
 							model: llm.modelName ?? llm.id,
-							label:
-								runMode === 'annotation'
-									? '批注修订'
-									: runMode === 'consolidation'
-										? '全面整理'
-										: '增量整理',
+							label: runningLabel,
+							detail: startDetail,
+							formatResult: (r) => ({
+								status: 'ok',
+								label: doneLabel,
+								detail: `${r.toolCalls.length} 次工具调用`,
+							}),
+							formatError: (err) => ({
+								status: 'error',
+								label: 'Workspace 编排失败',
+								detail: err instanceof Error ? err.message : undefined,
+							}),
 						},
 						invokeWorkspaceLlm,
 					)
 				: await invokeWorkspaceLlm()
 			const latencyMs = Math.max(0, Math.round(this.opts.clock.perfNow() - t0))
-			this.opts.onEmitTelemetry({
-				id: telemetryId,
-				kind: 'workspace',
-				status: 'ok',
-				label:
-					runMode === 'annotation'
-						? '批注修订完成'
-						: runMode === 'consolidation'
-							? '全面整理完成'
-							: '增量整理完成',
-				detail: `${res.toolCalls.length} 次工具调用`,
-				latencyMs,
-				meetingId,
-			})
+			if (telemetryId) {
+				this.opts.onEmitTelemetry({
+					id: telemetryId,
+					kind: 'workspace',
+					status: 'ok',
+					label: doneLabel,
+					detail: `${res.toolCalls.length} 次工具调用`,
+					latencyMs,
+					meetingId,
+				})
+			}
 			this.opts.onRecordUsage({
 				meetingId,
 				category: 'llm_workspace',
@@ -2222,15 +2272,17 @@ export class WorkspaceAgentController {
 				}
 			}
 
-			this.opts.onEmitTelemetry({
-				id: telemetryId,
-				kind: 'workspace',
-				status: 'error',
-				label: 'Workspace 编排失败',
-				detail: err instanceof Error ? err.message : undefined,
-				latencyMs,
-				meetingId,
-			})
+			if (telemetryId) {
+				this.opts.onEmitTelemetry({
+					id: telemetryId,
+					kind: 'workspace',
+					status: 'error',
+					label: 'Workspace 编排失败',
+					detail: err instanceof Error ? err.message : undefined,
+					latencyMs,
+					meetingId,
+				})
+			}
 			this.opts.onRecordUsage({
 				meetingId,
 				category: 'llm_workspace',

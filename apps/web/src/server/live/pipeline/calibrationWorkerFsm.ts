@@ -20,7 +20,6 @@ import {
 	type BatchWindowResult,
 	buildBilingualSafeHotwords,
 	detectDominantScript,
-	isLocalBatchProviderId,
 	isLoopbackLocalBatchProvider,
 	type LiveBatchProvider,
 } from '../../providers.ts'
@@ -35,6 +34,7 @@ import type { IncrementalWavWriter } from '../../wavWriter.ts'
 import type { ClockPort, ClockTimerHandle } from '../bus/clock.ts'
 import type { AdmittedCalibrationDraftRow, CommittedSeamFragment } from '../bus/events.ts'
 import type { PipelineBus } from '../bus/pipelineBus.ts'
+import type { RunWithApiCallLifecycleFn } from '../gateway/telemetryWsGateway.ts'
 
 export const CALIBRATION_BATCH_MIN_SPAN_SAMPLES = 20 * TIMELINE_SAMPLE_RATE
 export const CALIBRATION_BATCH_MAX_SPAN_SAMPLES = 28 * TIMELINE_SAMPLE_RATE
@@ -543,17 +543,7 @@ export interface CalibrationWorkerControllerOptions {
 		status: 'calibrating' | 'draft'
 	}) => void
 	readonly onCalibrated?: (info: CalibrationCompletedInfo) => void
-	readonly runWithApiCallLifecycle?: <T>(
-		meta: {
-			meetingId: string
-			sessionEpoch: number
-			lane: 'llm' | 'decision' | 'batch' | 'translation'
-			model: string
-			label: string
-			detail?: string
-		},
-		fn: () => Promise<T>,
-	) => Promise<T>
+	readonly runWithApiCallLifecycle?: RunWithApiCallLifecycleFn
 	readonly onEmitTelemetry?: (
 		entry: Omit<AiTelemetryEntry, 'id' | 'at'> & { id?: string },
 	) => string
@@ -879,9 +869,11 @@ export class CalibrationWorkerController {
 	enforceLocalOnlyPolicy(meetingId: string): void {
 		const ctx = this.meetings.get(meetingId)
 		if (!ctx) return
-		// Abort any in-flight cloud calibration immediately; next tick re-resolves policy/provider.
+		ctx.destinationPolicy = 'local_only'
+		// Cancel ANY in-flight batch (including ones still reading WAV before creating AbortController)
+		// so next tick re-evaluates policy and verifies loopback-only local provider.
 		for (const tr of ['mic', 'remote'] as const) {
-			if (ctx.aborts[tr]) {
+			if (ctx.tracks[tr].activeRequestId !== null || ctx.aborts[tr] !== null) {
 				this.dispatchTrack(ctx, tr, { type: 'abort_and_clear', clearPending: false })
 			}
 		}
@@ -1299,7 +1291,7 @@ export class CalibrationWorkerController {
 			return
 		}
 
-		const isLocalProvider = isLocalBatchProviderId(provider.id)
+		const isLocalProvider = isLoopbackLocalBatchProvider(provider)
 		let sendLo = seg.sendLo
 		const publishedSamples = Math.max(writer.samplesWritten, acoustic.writtenThrough)
 		const rightBound = isLocalProvider
@@ -1380,16 +1372,19 @@ export class CalibrationWorkerController {
 
 		const audioMs = Math.round(((sendHi - sendLo) * 1000) / TIMELINE_SAMPLE_RATE)
 		const modelLabel = provider.modelName ?? provider.id
-		const telemetryId = this.opts.onEmitTelemetry?.({
-			kind: 'batch',
-			status: 'running',
-			label: `Batch 精校 (${track === 'mic' ? '我' : '远端'})`,
-			detail: `${(audioMs / 1000).toFixed(1)}s · ${batch.length} 段草稿`,
-			model: modelLabel,
-			meetingId,
-		})
+		const useLifecycleGateway = Boolean(this.opts.runWithApiCallLifecycle)
+		const telemetryId = useLifecycleGateway
+			? null
+			: this.opts.onEmitTelemetry?.({
+					kind: 'batch',
+					status: 'running',
+					label: `Batch 精校 (${track === 'mic' ? '我' : '远端'})`,
+					detail: `${(audioMs / 1000).toFixed(1)}s · ${batch.length} 段草稿`,
+					model: modelLabel,
+					meetingId,
+				})
 		const t0 = this.opts.clock.perfNow()
-		let telemetryClosed = false
+		let telemetryClosed = useLifecycleGateway
 		const closeTelemetry = (info: {
 			status: 'ok' | 'fallback' | 'error'
 			label: string
@@ -1417,7 +1412,12 @@ export class CalibrationWorkerController {
 
 		const canSendAudioNow = (): boolean => {
 			if (isLocalProvider) return true
-			if (this.opts.getDestinationPolicy(meetingId) === 'local_only') return false
+			if (
+				ctx.destinationPolicy === 'local_only' ||
+				this.opts.getDestinationPolicy(meetingId) === 'local_only'
+			) {
+				return false
+			}
 			return store.isCloudAudioAllowed(meetingId, {
 				track,
 				loSample: sendLo,
@@ -1433,6 +1433,9 @@ export class CalibrationWorkerController {
 				hiSample: sendHi,
 				publishedSamples,
 			})
+			if (!canSendAudioNow()) {
+				policyRevoked = true
+			}
 			const wavBytes = slice.wavBuffer.byteLength
 			const hotwordBase = this.opts.getHotwordsBase(meetingId)
 			const hotwords = buildBilingualSafeHotwords({
@@ -1441,7 +1444,7 @@ export class CalibrationWorkerController {
 				dominantScript: this.getDominantScript(ctx, track),
 			})
 
-			for (let attempt = 0; attempt < 2; attempt++) {
+			for (let attempt = 0; attempt < 2 && !policyRevoked; attempt++) {
 				if (ctx.stopped || ctx.tracks[track].activeRequestId !== requestId) break
 				if (!canSendAudioNow()) {
 					policyRevoked = true
@@ -1455,40 +1458,65 @@ export class CalibrationWorkerController {
 					controller.abort()
 				}, this.batchDeadlineMs)
 				try {
-					const invokeBatch = () =>
-						provider.transcribeBuffer({
+					const invokeBatch = async () => {
+						const raw = await provider.transcribeBuffer({
 							audioBuffer: slice.wavBuffer,
 							mimeType: 'audio/wav',
 							hotwords,
 							enableDiarization: diarForBatch,
 							timeoutMs: this.batchDeadlineMs,
 							signal: controller.signal,
+							audioMeta: {
+								meetingId,
+								track,
+								loSample: sendLo,
+								hiSample: sendHi,
+								purpose: 'live_calibration',
+							},
 						})
+						if (
+							attemptTimedOut ||
+							controller.signal.aborted ||
+							ctx.stopped ||
+							ctx.tracks[track].activeRequestId !== requestId
+						) {
+							throw new BatchSttError(
+								'aborted',
+								attemptTimedOut
+									? `Batch window timed out after ${this.batchDeadlineMs}ms`
+									: 'Batch window aborted',
+							)
+						}
+						return raw
+					}
 					const rawRes = this.opts.runWithApiCallLifecycle
 						? await this.opts.runWithApiCallLifecycle(
 								{
 									meetingId,
 									sessionEpoch,
 									lane: 'batch',
+									kind: 'batch',
 									model: modelLabel,
 									label: `Batch 精校 (${track === 'mic' ? '我' : '远端'})`,
+									detail: `${(audioMs / 1000).toFixed(1)}s · ${batch.length} 段草稿`,
+									formatResult: () => ({
+										status: 'ok',
+										label: `Batch 精校完成 (${track === 'mic' ? '我' : '远端'})`,
+										detail: `${(audioMs / 1000).toFixed(1)}s · ${batch.length} 段草稿`,
+									}),
+									formatError: (err) => ({
+										status:
+											err instanceof BatchSttError && err.kind === 'aborted' ? 'fallback' : 'error',
+										label:
+											err instanceof BatchSttError && err.kind === 'aborted'
+												? `Batch 精校已中止 (${track === 'mic' ? '我' : '远端'})`
+												: `Batch 精校失败 (${track === 'mic' ? '我' : '远端'})`,
+										detail: err instanceof Error ? err.message.slice(0, 120) : String(err),
+									}),
 								},
 								invokeBatch,
 							)
 						: await invokeBatch()
-					if (
-						attemptTimedOut ||
-						controller.signal.aborted ||
-						ctx.stopped ||
-						ctx.tracks[track].activeRequestId !== requestId
-					) {
-						throw new BatchSttError(
-							'aborted',
-							attemptTimedOut
-								? `Batch window timed out after ${this.batchDeadlineMs}ms`
-								: 'Batch window aborted',
-						)
-					}
 					res = rawRes
 					break
 				} catch (err) {
@@ -1696,14 +1724,16 @@ export class CalibrationWorkerController {
 			if (d2Client) {
 				const d2Controller = new AbortController()
 				ctx.aborts[track] = d2Controller
-				const d2TelId = this.opts.onEmitTelemetry?.({
-					kind: 'decision',
-					status: 'running',
-					label: `Decision 2 切分决策 (${track === 'mic' ? '我' : '远端'})`,
-					detail: `${extracted.d2Candidates.length} 句候选`,
-					model: d2Client.model,
-					meetingId,
-				})
+				const d2TelId = useLifecycleGateway
+					? null
+					: this.opts.onEmitTelemetry?.({
+							kind: 'decision',
+							status: 'running',
+							label: `Decision 2 切分决策 (${track === 'mic' ? '我' : '远端'})`,
+							detail: `${extracted.d2Candidates.length} 句候选`,
+							model: d2Client.model,
+							meetingId,
+						})
 				const d2T0 = this.opts.clock.perfNow()
 				try {
 					const curPublished = Math.max(writer.samplesWritten, latestAcoustic.writtenThrough)
@@ -1715,6 +1745,7 @@ export class CalibrationWorkerController {
 					})
 
 					let prevTailWav: Buffer | null = null
+					let prevTailSpan: { loSample: number; hiSample: number } | null = null
 					if (prevTurnForRun && prevTurnForRun.endMs > 0) {
 						const prevEndSample = Math.min(
 							curSettledThrough,
@@ -1739,10 +1770,27 @@ export class CalibrationWorkerController {
 									publishedSamples: curPublished,
 								})
 								prevTailWav = prevSlice.wavBuffer
+								prevTailSpan = { loSample: prevLoSample, hiSample: prevEndSample }
 							} catch {
 								prevTailWav = null
+								prevTailSpan = null
 							}
 						}
+					}
+
+					if (
+						ctx.stopped ||
+						ctx.tracks[track].activeRequestId !== requestId ||
+						ctx.destinationPolicy === 'local_only' ||
+						this.opts.getDestinationPolicy(meetingId) === 'local_only' ||
+						!store.isCloudAudioAllowed(meetingId, {
+							track,
+							loSample: d2Lo,
+							hiSample: d2Hi,
+							requirePositiveJournal: true,
+						})
+					) {
+						throw new Error('Decision 2 aborted or policy tightened')
 					}
 
 					const invokeD2 = () =>
@@ -1758,6 +1806,17 @@ export class CalibrationWorkerController {
 							sentences: extracted.d2Candidates,
 							glossary: hotwordBase.rawTerms,
 							signal: d2Controller.signal,
+							audioMeta: {
+								meetingId,
+								loSample: d2Lo,
+								hiSample: d2Hi,
+								...(prevTailSpan
+									? {
+											prevTailLoSample: prevTailSpan.loSample,
+											prevTailHiSample: prevTailSpan.hiSample,
+										}
+									: {}),
+							},
 						})
 					verdict = this.opts.runWithApiCallLifecycle
 						? await this.opts.runWithApiCallLifecycle(
@@ -1765,22 +1824,37 @@ export class CalibrationWorkerController {
 									meetingId,
 									sessionEpoch,
 									lane: 'decision',
+									kind: 'decision',
 									model: d2Client.model,
-									label: `Decision 2 精校 (${track === 'mic' ? '我' : '远端'})`,
+									label: `Decision 2 切分决策 (${track === 'mic' ? '我' : '远端'})`,
+									detail: `${extracted.d2Candidates.length} 句候选`,
+									formatResult: (v) => ({
+										status: 'ok',
+										label: `Decision 2 决策完成 (${track === 'mic' ? '我' : '远端'})`,
+										detail: `${v.boundaries.length} 处边界 · 口糊 ${v.disfluencyScore.toFixed(1)}`,
+										model: v.model,
+									}),
+									formatError: (err) => ({
+										status: 'fallback',
+										label: `Decision 2 降级本地切分 (${track === 'mic' ? '我' : '远端'})`,
+										detail: err instanceof Error ? err.message.slice(0, 120) : String(err),
+									}),
 								},
 								invokeD2,
 							)
 						: await invokeD2()
-					this.opts.onEmitTelemetry?.({
-						...(d2TelId ? { id: d2TelId } : {}),
-						kind: 'decision',
-						status: 'ok',
-						label: `Decision 2 决策完成 (${track === 'mic' ? '我' : '远端'})`,
-						detail: `${verdict.boundaries.length} 处边界 · 口糊 ${verdict.disfluencyScore.toFixed(1)}`,
-						model: verdict.model,
-						latencyMs: verdict.latencyMs,
-						meetingId,
-					})
+					if (d2TelId) {
+						this.opts.onEmitTelemetry?.({
+							id: d2TelId,
+							kind: 'decision',
+							status: 'ok',
+							label: `Decision 2 决策完成 (${track === 'mic' ? '我' : '远端'})`,
+							detail: `${verdict.boundaries.length} 处边界 · 口糊 ${verdict.disfluencyScore.toFixed(1)}`,
+							model: verdict.model,
+							latencyMs: verdict.latencyMs,
+							meetingId,
+						})
+					}
 					this.opts.onRecordUsage?.({
 						meetingId,
 						category: 'turn_detection',
@@ -1807,16 +1881,18 @@ export class CalibrationWorkerController {
 						inputBytes: 0,
 						latencyMs: d2Latency,
 					})
-					this.opts.onEmitTelemetry?.({
-						...(d2TelId ? { id: d2TelId } : {}),
-						kind: 'decision',
-						status: 'fallback',
-						label: `Decision 2 降级本地切分 (${track === 'mic' ? '我' : '远端'})`,
-						detail: d2Err instanceof Error ? d2Err.message.slice(0, 120) : String(d2Err),
-						model: d2Client.model,
-						latencyMs: d2Latency,
-						meetingId,
-					})
+					if (d2TelId) {
+						this.opts.onEmitTelemetry?.({
+							id: d2TelId,
+							kind: 'decision',
+							status: 'fallback',
+							label: `Decision 2 降级本地切分 (${track === 'mic' ? '我' : '远端'})`,
+							detail: d2Err instanceof Error ? d2Err.message.slice(0, 120) : String(d2Err),
+							model: d2Client.model,
+							latencyMs: d2Latency,
+							meetingId,
+						})
+					}
 					verdict = null
 				} finally {
 					if (ctx.aborts[track] === d2Controller) {
@@ -1878,34 +1954,62 @@ export class CalibrationWorkerController {
 				if (cleanupItems.length > 0) {
 					const cleanupController = new AbortController()
 					ctx.aborts[track] = cleanupController
-					const cleanupTelId = this.opts.onEmitTelemetry?.({
-						kind: 'batch',
-						status: 'running',
-						label: `口糊精修 (${cleanupItems.length} 段)`,
-						model: cleanupClient.model,
-						meetingId,
-					})
+					const cleanupTelId = useLifecycleGateway
+						? null
+						: this.opts.onEmitTelemetry?.({
+								kind: 'batch',
+								status: 'running',
+								label: `口糊精修 (${cleanupItems.length} 段)`,
+								model: cleanupClient.model,
+								meetingId,
+							})
 					const cleanupT0 = this.opts.clock.perfNow()
 					try {
-						const cleanedRes = await cleanupClient.cleanTurns({
-							items: cleanupItems,
-							glossary: hotwordBase.rawTerms,
-							signal: cleanupController.signal,
-						})
+						const invokeCleanup = () =>
+							cleanupClient.cleanTurns({
+								items: cleanupItems,
+								glossary: hotwordBase.rawTerms,
+								signal: cleanupController.signal,
+							})
+						const cleanedRes = this.opts.runWithApiCallLifecycle
+							? await this.opts.runWithApiCallLifecycle(
+									{
+										meetingId,
+										sessionEpoch,
+										lane: 'llm',
+										kind: 'batch',
+										model: cleanupClient.model,
+										label: `口糊精修 (${cleanupItems.length} 段)`,
+										formatResult: (r) => ({
+											status: 'ok',
+											label: `口糊精修完成 (${r.items.filter((i) => i.changed).length}/${cleanupItems.length})`,
+											model: r.model,
+										}),
+										formatError: (err) => ({
+											status: 'error',
+											label: '口糊精修失败（保留原精校）',
+											detail: err instanceof Error ? err.message.slice(0, 100) : undefined,
+										}),
+									},
+									invokeCleanup,
+								)
+							: await invokeCleanup()
 						for (const item of cleanedRes.items) {
 							if (item.changed && item.text.trim()) {
 								cleanupMap.set(item.id, item.text.trim())
 							}
 						}
-						this.opts.onEmitTelemetry?.({
-							...(cleanupTelId ? { id: cleanupTelId } : {}),
-							kind: 'batch',
-							status: 'ok',
-							label: `口糊精修完成 (${cleanedRes.items.filter((i) => i.changed).length}/${cleanupItems.length})`,
-							model: cleanedRes.model,
-							latencyMs: cleanedRes.latencyMs,
-							meetingId,
-						})
+						if (cleanupTelId) {
+							this.opts.onEmitTelemetry?.({
+								id: cleanupTelId,
+								kind: 'batch',
+								status: 'ok',
+								label: `口糊精修完成 (${cleanedRes.items.filter((i) => i.changed).length}/${cleanupItems.length})`,
+								model: cleanedRes.model,
+								latencyMs: cleanedRes.latencyMs,
+								meetingId,
+							})
+						}
 						this.opts.onRecordUsage?.({
 							meetingId,
 							category: 'stt_batch',
@@ -1920,16 +2024,18 @@ export class CalibrationWorkerController {
 						})
 					} catch (cleanErr) {
 						const cleanupLatency = Math.max(0, Math.round(this.opts.clock.perfNow() - cleanupT0))
-						this.opts.onEmitTelemetry?.({
-							...(cleanupTelId ? { id: cleanupTelId } : {}),
-							kind: 'batch',
-							status: 'error',
-							label: '口糊精修失败（保留原精校）',
-							detail: cleanErr instanceof Error ? cleanErr.message.slice(0, 100) : undefined,
-							model: cleanupClient.model,
-							latencyMs: cleanupLatency,
-							meetingId,
-						})
+						if (cleanupTelId) {
+							this.opts.onEmitTelemetry?.({
+								id: cleanupTelId,
+								kind: 'batch',
+								status: 'error',
+								label: '口糊精修失败（保留原精校）',
+								detail: cleanErr instanceof Error ? cleanErr.message.slice(0, 100) : undefined,
+								model: cleanupClient.model,
+								latencyMs: cleanupLatency,
+								meetingId,
+							})
+						}
 						this.opts.onRecordUsage?.({
 							meetingId,
 							category: 'stt_batch',

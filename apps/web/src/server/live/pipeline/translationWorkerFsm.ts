@@ -12,6 +12,7 @@ import type { LlmProvider } from '../../providers.ts'
 import type { LlmTokenUsage } from '../../usageStats.ts'
 import type { ClockPort, ClockTimerHandle } from '../bus/clock.ts'
 import type { PipelineBus } from '../bus/pipelineBus.ts'
+import type { RunWithApiCallLifecycleFn } from '../gateway/telemetryWsGateway.ts'
 import type { TimelineStore } from './timelineStore.ts'
 import type { TurnLifecycleTracker } from './turnLifecycleTracker.ts'
 
@@ -293,17 +294,7 @@ export interface TranslationWorkerControllerOptions {
 	readonly getTranslationEffort: () => ReasoningEffort
 	readonly getHotwords: (meetingId: string) => string[]
 	readonly isRecordingActive: (meetingId: string) => boolean
-	readonly runWithApiCallLifecycle?: <T>(
-		meta: {
-			meetingId: string
-			sessionEpoch: number
-			lane: 'llm' | 'decision' | 'batch' | 'translation'
-			model: string
-			label: string
-			detail?: string
-		},
-		fn: () => Promise<T>,
-	) => Promise<T>
+	readonly runWithApiCallLifecycle?: RunWithApiCallLifecycleFn
 	readonly onEmitWs: (event: LiveWsEvent) => void
 	readonly onEmitTelemetry: (entry: Omit<AiTelemetryEntry, 'id' | 'at'> & { id?: string }) => string
 	readonly onRecordUsage: (input: UsageEventInput) => void
@@ -671,13 +662,16 @@ export class TranslationWorkerController {
 	}
 
 	private async executeJob(meetingId: string, job: TranslationJobSpec): Promise<void> {
-		const telemetryId = this.opts.onEmitTelemetry({
-			kind: 'translation',
-			status: 'running',
-			label: '实时翻译中…',
-			detail: `→ ${job.settings.targetLang}`,
-			meetingId,
-		})
+		const useLifecycleGateway = Boolean(this.opts.runWithApiCallLifecycle)
+		const telemetryId = useLifecycleGateway
+			? null
+			: this.opts.onEmitTelemetry({
+					kind: 'translation',
+					status: 'running',
+					label: '实时翻译中…',
+					detail: `→ ${job.settings.targetLang}`,
+					meetingId,
+				})
 		const t0 = this.opts.clock.perfNow()
 		const translationLlm = this.opts.getTranslationLlm()
 		let llmUsage: LlmTokenUsage | undefined
@@ -718,26 +712,65 @@ export class TranslationWorkerController {
 							meetingId,
 							sessionEpoch: job.sessionEpoch,
 							lane: 'translation',
+							kind: 'translation',
 							model: translationLlm.modelName ?? translationLlm.id,
-							label: `翻译 → ${job.settings.targetLang}`,
+							label: '实时翻译中…',
+							detail: `→ ${job.settings.targetLang}`,
+							formatResult: () =>
+								ac.signal.aborted
+									? {
+											status: 'fallback',
+											label: '翻译已取消',
+											detail: `→ ${job.settings.targetLang}`,
+										}
+									: {
+											status: 'ok',
+											label: '翻译完成',
+											detail: `→ ${job.settings.targetLang}`,
+										},
+							formatError: (err) =>
+								ac.signal.aborted
+									? {
+											status: 'fallback',
+											label: '翻译已取消',
+											detail: `→ ${job.settings.targetLang}`,
+										}
+									: {
+											status: 'error',
+											label: '翻译失败',
+											detail: err instanceof Error ? err.message : String(err),
+										},
 						},
 						invokeGenerate,
 					)
 				: await invokeGenerate()
+			const latencyMs = Math.round(this.opts.clock.perfNow() - t0)
 			if (ac.signal.aborted) {
+				if (telemetryId) {
+					this.opts.onEmitTelemetry({
+						id: telemetryId,
+						kind: 'translation',
+						status: 'fallback',
+						label: '翻译已取消',
+						detail: `→ ${job.settings.targetLang}`,
+						latencyMs,
+						meetingId,
+					})
+				}
 				return
 			}
 			const clean = translated.trim()
-			const latencyMs = Math.round(this.opts.clock.perfNow() - t0)
-			this.opts.onEmitTelemetry({
-				id: telemetryId,
-				kind: 'translation',
-				status: 'ok',
-				label: '翻译完成',
-				detail: `→ ${job.settings.targetLang}`,
-				latencyMs,
-				meetingId,
-			})
+			if (telemetryId) {
+				this.opts.onEmitTelemetry({
+					id: telemetryId,
+					kind: 'translation',
+					status: 'ok',
+					label: '翻译完成',
+					detail: `→ ${job.settings.targetLang}`,
+					latencyMs,
+					meetingId,
+				})
+			}
 			this.opts.onRecordUsage({
 				meetingId,
 				category: 'llm_translation',
@@ -828,21 +861,34 @@ export class TranslationWorkerController {
 			}
 			this.pumpLane(meetingId)
 		} catch (err) {
+			const latencyMs = Math.round(this.opts.clock.perfNow() - t0)
 			const curLane = this.lanes.get(meetingId)
 			if (ac.signal.aborted || !curLane || curLane.generation !== job.generation) {
+				if (telemetryId) {
+					this.opts.onEmitTelemetry({
+						id: telemetryId,
+						kind: 'translation',
+						status: 'fallback',
+						label: '翻译已取消',
+						detail: `→ ${job.settings.targetLang}`,
+						latencyMs,
+						meetingId,
+					})
+				}
 				return
 			}
-			const latencyMs = Math.round(this.opts.clock.perfNow() - t0)
 			const msg = err instanceof Error ? err.message : String(err)
-			this.opts.onEmitTelemetry({
-				id: telemetryId,
-				kind: 'translation',
-				status: 'error',
-				label: '翻译失败',
-				detail: msg,
-				latencyMs,
-				meetingId,
-			})
+			if (telemetryId) {
+				this.opts.onEmitTelemetry({
+					id: telemetryId,
+					kind: 'translation',
+					status: 'error',
+					label: '翻译失败',
+					detail: msg,
+					latencyMs,
+					meetingId,
+				})
+			}
 			this.opts.onRecordUsage({
 				meetingId,
 				category: 'llm_translation',

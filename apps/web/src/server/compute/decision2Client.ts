@@ -32,6 +32,13 @@ export interface Decision2WindowInput {
 	sentences: readonly Decision2SentenceCandidate[]
 	glossary?: readonly string[]
 	signal?: AbortSignal
+	audioMeta?: {
+		meetingId: string
+		loSample: number
+		hiSample: number
+		prevTailLoSample?: number
+		prevTailHiSample?: number
+	}
 }
 
 export interface Decision2BoundaryVerdict {

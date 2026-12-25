@@ -1204,10 +1204,12 @@ export function createDaemon(options: DaemonOptions): DaemonInstance {
 			if (method === 'PUT' && path === '/api/settings') {
 				const patch = (await readJsonBody(req)) as UpdateAppSettingsInput
 				const prevDir = settings.peek().workspaceRootDir
+				const prevPolicy = settings.peek().stt.privacyRoute ?? 'cloud_allowed'
 				const prevEnabled = new Set(settings.peek().enabledPlugins)
 				const updated = settings.update(patch)
 				invalidateHealthCaches()
-				if ((updated.stt.privacyRoute ?? 'cloud_allowed') === 'local_only') {
+				const nextPolicy = updated.stt.privacyRoute ?? 'cloud_allowed'
+				if (prevPolicy !== 'local_only' && nextPolicy === 'local_only') {
 					orchestrator.enforceDestinationPolicyTightening('local_only')
 				}
 				if (patch.enabledPlugins) {
