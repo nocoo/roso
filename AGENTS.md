@@ -2,7 +2,7 @@
 
 Local-first meeting intelligence monorepo: `apps/web` (React/`@nocoo/basalt` UI, Node/SQLite daemon, CLI), `apps/macos` (Go/Swift/Rust AEC3 helper), `apps/sync` (CF Worker sync).
 Product north star: turn meeting dread into looking forward to the next meeting — arrive prepared, stay present with the freedom to drift, and walk away with zero post-meeting chore; every UX/AI choice must lower cognitive load.
-Docs: [README](README.md) · [Architecture](docs/01-architecture.md) · [Audio & AI](docs/02-audio-and-ai-pipeline.md) · [Quality](docs/03-quality-and-self-eval.md) · [Plugins](docs/04-plugin-system.md) · [Open Platform & MCP](docs/05-open-platform-and-mcp.md) · [Buffer-to-Batch](docs/06-buffer-to-batch-timeline.md) · [macOS](apps/macos/AGENTS.md) · [Retrospective](Retrospective.md)
+Docs: [README](README.md) · [Architecture](docs/01-architecture.md) · [Audio & AI](docs/02-audio-and-ai-pipeline.md) · [Quality](docs/03-quality-and-self-eval.md) · [Plugins](docs/04-plugin-system.md) · [Open Platform & MCP](docs/05-open-platform-and-mcp.md) · [Buffer-to-Batch](docs/06-buffer-to-batch-timeline.md) · [Dual-Bus FSM](docs/07-dual-bus-fsm-live-architecture.md) · [macOS](apps/macos/AGENTS.md) · [Retrospective](Retrospective.md)
 
 ## Commands & Pitfalls
 
