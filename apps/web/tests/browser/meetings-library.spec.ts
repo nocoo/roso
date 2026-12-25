@@ -295,14 +295,17 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		})
 		expect(upsert2.status).toBe(201)
 
+		const yesterdaySlot = (h: number, m: number) =>
+			new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, h, m, 0, 0).toISOString()
+
 		const upsertExpired = await fetch(`${isolatedServer.origin}/api/meetings/upsert`, {
 			method: 'PUT',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({
 				externalKey: 'cal:e2e-upnext-expired',
 				title: '过期未录会议',
-				scheduledStartAt: new Date(now.getTime() - 18 * 3600_000).toISOString(),
-				scheduledEndAt: new Date(now.getTime() - 17 * 3600_000).toISOString(),
+				scheduledStartAt: yesterdaySlot(9, 0),
+				scheduledEndAt: yesterdaySlot(10, 0),
 			}),
 		})
 		expect(upsertExpired.status).toBe(201)

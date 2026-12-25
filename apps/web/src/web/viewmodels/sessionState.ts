@@ -1444,7 +1444,7 @@ export function deriveLiveStageModels(input: {
 	}
 
 	const translationModel =
-		latestTranslation?.model || input.settings?.translationLlm.model || 'group/coding'
+		input.settings?.translationLlm.model || latestTranslation?.model || 'group/coding'
 	let translationState: LiveStageModelState
 	let translationStatusText: string
 	if (!input.translateEnabled || input.paused) {

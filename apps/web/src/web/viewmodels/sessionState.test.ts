@@ -737,6 +737,7 @@ describe('sessionState ViewModel reducer', () => {
 					kind: 'translation',
 					status: 'running',
 					label: '实时翻译中…',
+					model: 'mock-llm',
 				},
 			],
 			paused: false,
