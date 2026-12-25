@@ -14,6 +14,7 @@ import {
 	createInitialSessionState,
 	deriveLiveStageModels,
 	filterMeetingsForView,
+	filterUpNextMeetings,
 	findMatchingNodeIdByMs,
 	findNearestTurnIndexByMs,
 	formatCompactDuration,
@@ -2260,6 +2261,55 @@ describe('sessionState ViewModel reducer', () => {
 		assert.deepEqual(
 			history.map((m) => m.id),
 			['m-done'],
+		)
+
+		// Up Next window strictly retains unrecorded pre meetings within [now - 12h, now + 12h]
+		const refNow = new Date('2026-12-25T10:00:00Z').getTime()
+		const preBase: MeetingDetail = { ...base, status: 'pre', durationSec: 0, turnCount: 0 }
+		const upNextSamples: MeetingDetail[] = [
+			{
+				...preBase,
+				id: 'm-expired-13h',
+				scheduledStartAt: new Date(refNow - 13 * 3600_000).toISOString(),
+			},
+			{
+				...preBase,
+				id: 'm-past-6h-unrecorded',
+				scheduledStartAt: new Date(refNow - 6 * 3600_000).toISOString(),
+			},
+			{
+				...preBase,
+				id: 'm-past-2h-recorded',
+				durationSec: 120,
+				turnCount: 3,
+				scheduledStartAt: new Date(refNow - 2 * 3600_000).toISOString(),
+			},
+			{
+				...preBase,
+				id: 'm-future-10h',
+				scheduledStartAt: new Date(refNow + 10 * 3600_000).toISOString(),
+			},
+			{
+				...preBase,
+				id: 'm-future-14h',
+				scheduledStartAt: new Date(refNow + 14 * 3600_000).toISOString(),
+			},
+			{
+				...preBase,
+				id: 'm-unsched-recent',
+				scheduledStartAt: undefined,
+				createdAt: new Date(refNow - 3 * 3600_000).toISOString(),
+			},
+			{
+				...preBase,
+				id: 'm-unsched-old',
+				scheduledStartAt: undefined,
+				createdAt: new Date(refNow - 20 * 3600_000).toISOString(),
+			},
+		]
+		assert.deepEqual(
+			filterUpNextMeetings(upNextSamples, refNow).map((m) => m.id),
+			['m-past-6h-unrecorded', 'm-future-10h', 'm-unsched-recent'],
 		)
 
 		assert.equal(formatScheduledWindow(undefined), '')

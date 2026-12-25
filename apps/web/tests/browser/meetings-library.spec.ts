@@ -232,6 +232,7 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		isolatedServer,
 	}) => {
 		const now = new Date()
+		const baseHour = Math.max(1, Math.min(21, now.getHours()))
 		const todaySlot = (h: number, m: number) =>
 			new Date(now.getFullYear(), now.getMonth(), now.getDate(), h, m, 0, 0).toISOString()
 
@@ -251,15 +252,15 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 			})
 		).json()) as { seriesItem: { id: string } }
 
-		// Seed two OVERLAPPING meetings today in different series + attendance states
+		// Seed two OVERLAPPING meetings today within +-12h plus an expired (-18h) and far-future (+30h) pre meeting
 		const upsert1 = await fetch(`${isolatedServer.origin}/api/meetings/upsert`, {
 			method: 'PUT',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({
 				externalKey: 'cal:e2e-upnext-1',
 				title: 'Q4 开放平台对齐会',
-				scheduledStartAt: todaySlot(13, 30),
-				scheduledEndAt: todaySlot(14, 30),
+				scheduledStartAt: todaySlot(baseHour, 30),
+				scheduledEndAt: todaySlot(baseHour + 1, 30),
 				attendance: 'attending',
 				seriesId: serA.seriesItem.id,
 				agenda: '对齐 MCP 与会前同步工作流',
@@ -285,8 +286,8 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 			body: JSON.stringify({
 				externalKey: 'cal:e2e-upnext-2',
 				title: '团队炉边谈话',
-				scheduledStartAt: todaySlot(14, 0),
-				scheduledEndAt: todaySlot(15, 0),
+				scheduledStartAt: todaySlot(baseHour + 1, 0),
+				scheduledEndAt: todaySlot(baseHour + 2, 0),
 				attendance: 'tentative',
 				seriesId: serB.seriesItem.id,
 				agenda: '双周动态交流',
@@ -294,12 +295,38 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		})
 		expect(upsert2.status).toBe(201)
 
+		const upsertExpired = await fetch(`${isolatedServer.origin}/api/meetings/upsert`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				externalKey: 'cal:e2e-upnext-expired',
+				title: '过期未录会议',
+				scheduledStartAt: new Date(now.getTime() - 18 * 3600_000).toISOString(),
+				scheduledEndAt: new Date(now.getTime() - 17 * 3600_000).toISOString(),
+			}),
+		})
+		expect(upsertExpired.status).toBe(201)
+
+		const upsertFarFuture = await fetch(`${isolatedServer.origin}/api/meetings/upsert`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				externalKey: 'cal:e2e-upnext-far',
+				title: '后天远期会议',
+				scheduledStartAt: new Date(now.getTime() + 30 * 3600_000).toISOString(),
+				scheduledEndAt: new Date(now.getTime() + 31 * 3600_000).toISOString(),
+			}),
+		})
+		expect(upsertFarFuture.status).toBe(201)
+
 		await waitForBoot(page)
 
 		const upNext = page.getByTestId('up-next-list')
 		await expect(upNext).toBeVisible()
 		await expect(upNext).toContainText('Q4 开放平台对齐会')
 		await expect(upNext).toContainText('2 人')
+		await expect(upNext).not.toContainText('过期未录会议')
+		await expect(upNext).not.toContainText('后天远期会议')
 
 		// Open Upcoming Calendar (defaults to Day view)
 		await page.getByRole('button', { name: '筹备管理' }).click()

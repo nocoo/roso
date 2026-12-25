@@ -121,6 +121,7 @@ import {
 	type AutoEndPromptState,
 	buildMeetingTimeline,
 	deriveLiveStageModels,
+	filterUpNextMeetings,
 	findMatchingNodeIdByMs,
 	findNearestTurnIndexByMs,
 	formatDurationClock,
@@ -2526,7 +2527,17 @@ function LiveStartLobby({
 	const [agenda, setAgenda] = useState('')
 	const [translationEnabled, setTranslationEnabled] = useState(false)
 
-	const nextMeeting = upcomingMeetings[0] ?? null
+	const [nowMs, setNowMs] = useState(() => Date.now())
+	useEffect(() => {
+		const timer = window.setInterval(() => setNowMs(Date.now()), 60_000)
+		return () => window.clearInterval(timer)
+	}, [])
+
+	const upNextMeetings = useMemo(
+		() => filterUpNextMeetings(upcomingMeetings, nowMs),
+		[upcomingMeetings, nowMs],
+	)
+	const nextMeeting = upNextMeetings[0] ?? null
 
 	const handleQuickStart = async (event: React.FormEvent) => {
 		event.preventDefault()

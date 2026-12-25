@@ -96,6 +96,7 @@ import { toResolvedPersonCard } from '../viewmodels/peopleState.ts'
 import {
 	type AppViewTab,
 	filterMeetingsForView,
+	filterUpNextMeetings,
 	formatCompactDuration,
 	formatDurationClock,
 	formatScheduledWindow,
@@ -558,13 +559,21 @@ export function MeetingsView({
 		[meetings, series.length],
 	)
 
+	const [nowMs, setNowMs] = useState(() => Date.now())
+	useEffect(() => {
+		const timer = window.setInterval(() => setNowMs(Date.now()), 60_000)
+		return () => window.clearInterval(timer)
+	}, [])
+
 	const { upcoming, history } = useMemo(() => partitionUpcomingMeetings(visible), [visible])
+	const upNext = useMemo(() => filterUpNextMeetings(upcoming, nowMs), [upcoming, nowMs])
+	const displayedMeetings = useMemo(() => [...upNext, ...history], [upNext, history])
 
 	const selectedSet = useMemo(() => new Set(selected), [selected])
 
 	const active = useMemo(
-		() => visible.find((m) => m.id === activeMeetingId) ?? visible[0],
-		[visible, activeMeetingId],
+		() => displayedMeetings.find((m) => m.id === activeMeetingId) ?? displayedMeetings[0],
+		[displayedMeetings, activeMeetingId],
 	)
 
 	const displayedHistory = useMemo(() => history.slice(0, historyLimit), [history, historyLimit])
@@ -590,8 +599,10 @@ export function MeetingsView({
 	}, [displayedHistory, locale])
 
 	const allVisibleSelected = useMemo(
-		() => visible.length > 0 && visible.every((meeting) => selectedSet.has(meeting.id)),
-		[visible, selectedSet],
+		() =>
+			displayedMeetings.length > 0 &&
+			displayedMeetings.every((meeting) => selectedSet.has(meeting.id)),
+		[displayedMeetings, selectedSet],
 	)
 
 	const selectedMeetingTitles = useMemo(
@@ -885,42 +896,71 @@ export function MeetingsView({
 						}
 					/>
 				</LayerCard>
-			) : visible.length === 0 ? (
+			) : displayedMeetings.length === 0 ? (
 				<LayerCard className="flex flex-1 items-center justify-center md:min-h-0">
 					<Empty
-						icon={<Search />}
+						icon={visible.length > 0 ? <Clock /> : <Search />}
 						title={
-							searchQuery
-								? t(`没有匹配「${searchQuery}」的会议`, `No meetings matching "${searchQuery}"`)
-								: t('该标签下暂无匹配会议', 'No meetings with this tag')
+							visible.length > 0
+								? t('近 12 小时内暂无待开或已录会议', 'No recent or upcoming meetings within 12h')
+								: searchQuery
+									? t(`没有匹配「${searchQuery}」的会议`, `No meetings matching "${searchQuery}"`)
+									: t('该标签下暂无匹配会议', 'No meetings with this tag')
 						}
-						description={t(
-							'可以清除当前筛选，或使用左上角搜索（⌘K）在全部会议中检索。',
-							'Clear filters or press ⌘K to search across all meetings.',
-						)}
+						description={
+							visible.length > 0
+								? t(
+										'已过时或 12 小时后的待开排期可在「待开日程」中查看与筹备。',
+										'Earlier or further-out scheduled meetings remain available in Schedule.',
+									)
+								: t(
+										'可以清除当前筛选，或使用左上角搜索（⌘K）在全部会议中检索。',
+										'Clear filters or press ⌘K to search across all meetings.',
+									)
+						}
 						action={
-							<>
-								<Button
-									variant="outline"
-									className="shrink-0 whitespace-nowrap"
-									onClick={() => {
-										onSearchQueryChange('')
-										onSelectTag(null)
-										setSelectedSeriesId(null)
-										setSyncFilter('all')
-									}}
-								>
-									{t('清除筛选', 'Clear Filters')}
-								</Button>
-								<Button
-									variant="outline"
-									icon={<Search />}
-									className="shrink-0 whitespace-nowrap"
-									onClick={onOpenSearch}
-								>
-									{t('重新搜索', 'Search Again')}
-								</Button>
-							</>
+							visible.length > 0 ? (
+								<>
+									<Button
+										variant="outline"
+										icon={<ArrowRight />}
+										className="shrink-0 whitespace-nowrap"
+										onClick={() => onOpenView('upcoming')}
+									>
+										{t('查看全部待开日程', 'Open Schedule')}
+									</Button>
+									<Button
+										icon={<Plus />}
+										className="shrink-0 whitespace-nowrap"
+										onClick={() => openNewModal()}
+									>
+										{t('新建会议', 'New Meeting')}
+									</Button>
+								</>
+							) : (
+								<>
+									<Button
+										variant="outline"
+										className="shrink-0 whitespace-nowrap"
+										onClick={() => {
+											onSearchQueryChange('')
+											onSelectTag(null)
+											setSelectedSeriesId(null)
+											setSyncFilter('all')
+										}}
+									>
+										{t('清除筛选', 'Clear Filters')}
+									</Button>
+									<Button
+										variant="outline"
+										icon={<Search />}
+										className="shrink-0 whitespace-nowrap"
+										onClick={onOpenSearch}
+									>
+										{t('重新搜索', 'Search Again')}
+									</Button>
+								</>
+							)
 						}
 					/>
 				</LayerCard>
@@ -928,7 +968,7 @@ export function MeetingsView({
 				<div className="roso-split-grid" data-split="meetings">
 					<LayerCard className="roso-split-pane roso-split-pane-list">
 						<LayerCard.Body className="roso-split-scroll space-y-basalt-layout">
-							{upcoming.length > 0 ? (
+							{upNext.length > 0 ? (
 								<SectionRule
 									title={t('即将开始 · 待开日程', 'Up Next')}
 									actions={
@@ -944,7 +984,7 @@ export function MeetingsView({
 									}
 								>
 									<div className="flex flex-col gap-0.5" data-testid="up-next-list">
-										{upcoming.map((meeting) => (
+										{upNext.map((meeting) => (
 											<UpcomingMeetingRow
 												key={meeting.id}
 												meeting={meeting}
@@ -1387,7 +1427,9 @@ export function MeetingsView({
 								variant="ghost"
 								className="shrink-0 whitespace-nowrap"
 								onClick={() =>
-									setSelected(allVisibleSelected ? [] : visible.map((meeting) => meeting.id))
+									setSelected(
+										allVisibleSelected ? [] : displayedMeetings.map((meeting) => meeting.id),
+									)
 								}
 							>
 								{allVisibleSelected ? t('取消全选', 'Deselect All') : t('全选', 'Select All')}

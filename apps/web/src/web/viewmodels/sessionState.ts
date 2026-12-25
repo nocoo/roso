@@ -194,6 +194,27 @@ export function filterMeetingsForView(
 	})
 }
 
+export const UP_NEXT_WINDOW_MS = 12 * 60 * 60 * 1000
+
+/**
+ * Filters `upcoming` (`status === 'pre'`) meetings down to unrecorded items
+ * scheduled within [now - 12h, now + 12h] (falling back to `createdAt` when unscheduled).
+ */
+export function filterUpNextMeetings(
+	meetings: readonly MeetingSummary[],
+	nowMs: number = Date.now(),
+): MeetingSummary[] {
+	const minMs = nowMs - UP_NEXT_WINDOW_MS
+	const maxMs = nowMs + UP_NEXT_WINDOW_MS
+	return meetings.filter((m) => {
+		if (m.status !== 'pre' || m.durationSec > 0 || (m.turnCount ?? 0) > 0) return false
+		const rawTime = m.scheduledStartAt ?? m.createdAt
+		if (!rawTime) return false
+		const ts = Date.parse(rawTime)
+		return Number.isFinite(ts) && ts >= minMs && ts <= maxMs
+	})
+}
+
 export function partitionUpcomingMeetings(meetings: readonly MeetingSummary[]): {
 	upcoming: MeetingSummary[]
 	history: MeetingSummary[]

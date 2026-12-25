@@ -40,9 +40,11 @@ import {
 	applyOptimisticTagReorder,
 	applyOptimisticTranslationPatch,
 	createInitialSessionState,
+	filterUpNextMeetings,
 	hydrateMeetingDetail,
 	type MeetingSessionState,
 	mergeTelemetryEntries,
+	partitionUpcomingMeetings,
 	reduceLiveWsEvent,
 	type SettingsTab,
 } from '../viewmodels/sessionState.ts'
@@ -745,7 +747,10 @@ export class MeetingSessionStore {
 			}
 
 			const liveMtg = data.meetings.find((m) => m.status === 'live' || m.status === 'paused')
-			const targetId = liveMtg?.id ?? data.meetings[0]?.id ?? null
+			const { upcoming, history } = partitionUpcomingMeetings(data.meetings)
+			const upNext = filterUpNextMeetings(upcoming)
+			const targetId =
+				liveMtg?.id ?? upNext[0]?.id ?? history[0]?.id ?? data.meetings[0]?.id ?? null
 			const initRoute = this.initialRoute
 			const explicitInit = this.explicitInitialRoute
 			const loc = this.history.readLocation()
