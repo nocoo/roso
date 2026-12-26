@@ -767,14 +767,13 @@ const UpcomingCalendarCard = memo(function UpcomingCalendarCard({
 					<SegmentControl
 						aria-label={t('日历视图模式', 'Calendar view mode')}
 						data-testid="calendar-mode-switcher"
-						className="roso-segment-compact"
 						value={viewMode}
 						onValueChange={handleModeChange}
 						options={modeOptions}
 					/>
 					<div className="flex items-center gap-1">
 						<Button
-							size="icon-sm"
+							size="icon"
 							variant="ghost"
 							icon={<ChevronLeft />}
 							aria-label={t('上一周期', 'Previous')}
@@ -783,7 +782,6 @@ const UpcomingCalendarCard = memo(function UpcomingCalendarCard({
 							onClick={handlePrev}
 						/>
 						<Button
-							size="sm"
 							variant="outline"
 							data-testid="calendar-today-btn"
 							className="shrink-0 whitespace-nowrap"
@@ -792,7 +790,7 @@ const UpcomingCalendarCard = memo(function UpcomingCalendarCard({
 							{t('今天', 'Today')}
 						</Button>
 						<Button
-							size="icon-sm"
+							size="icon"
 							variant="ghost"
 							icon={<ChevronRight />}
 							aria-label={t('下一周期', 'Next')}

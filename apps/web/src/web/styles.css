@@ -3146,9 +3146,9 @@
 .roso-doc-preview-frame {
 	display: block;
 	width: 100%;
-	height: 46vh;
-	min-height: 280px;
-	max-height: 500px;
+	height: 40vh;
+	min-height: 260px;
+	max-height: 460px;
 	border: 1px solid hsl(var(--basalt-border));
 	border-radius: var(--basalt-radius-md);
 	background: #ffffff;
@@ -3371,21 +3371,6 @@
 	padding-inline: 0.5625rem;
 	font-size: var(--basalt-text-xs);
 	line-height: 1.25;
-}
-
-.roso-segment-compact [role='radiogroup'] {
-	height: 2rem;
-	padding: 0.1875rem;
-	gap: 0.125rem;
-}
-
-.roso-segment-compact [role='radio'] {
-	height: 1.625rem;
-	min-height: 1.625rem;
-	padding-block: 0;
-	padding-inline: 0.625rem;
-	font-size: var(--basalt-text-xs);
-	line-height: 1;
 }
 
 .roso-cal-offhours {
