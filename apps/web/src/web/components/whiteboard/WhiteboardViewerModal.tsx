@@ -1042,16 +1042,17 @@ export default function WhiteboardViewerModal({
 									data-testid="whiteboard-zoom-out"
 									onClick={() => zoomAroundCenter(0.87)}
 								/>
-								<button
+								<Button
 									ref={zoomPctRef}
-									type="button"
+									size="sm"
+									variant="ghost"
 									data-testid="whiteboard-zoom-pct"
-									className="min-w-12 cursor-pointer rounded-md border-0 bg-transparent px-1 py-1 text-center font-basalt-mono text-xs font-semibold tabular-nums hover:bg-black/5 dark:hover:bg-white/10"
+									className="min-w-12 font-basalt-mono tabular-nums"
 									title={t('重置为 100% (0)', 'Reset to 100% (0)')}
 									onClick={resetTo100}
 								>
 									{Math.round(viewport.zoom * 100)}%
-								</button>
+								</Button>
 								<Button
 									size="icon-sm"
 									variant="ghost"

@@ -368,14 +368,15 @@ const TimelineNodeCard = memo(function TimelineNodeCard({
 					{node.title}
 				</h3>
 				{onSelectNode ? (
-					<button
-						type="button"
+					<Button
+						size="sm"
+						variant="ghost"
 						title={t('点击跳转到对应时间点的实时转录', 'Jump to this timestamp in transcript')}
-						className="shrink-0 whitespace-nowrap rounded-basalt-sm px-2 py-1 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums transition-colors hover:bg-basalt-muted hover:text-basalt-foreground"
+						className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-muted-foreground tabular-nums"
 						onClick={() => onSelectNode(node, startMs)}
 					>
 						{node.time}
-					</button>
+					</Button>
 				) : (
 					<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 						{node.time}

@@ -10,6 +10,7 @@ import {
 	TooltipContent,
 	TooltipTrigger,
 } from '@nocoo/basalt'
+import { Tabs, TabsList, TabsTrigger } from '@nocoo/basalt/components/tabs'
 import {
 	Activity,
 	AudioLines,
@@ -568,9 +569,10 @@ export const ConsoleAudioSection = memo(function ConsoleAudioSection({
 				{CAPTURE_MODES.map((item) => {
 					const active = mode === item.value
 					return (
-						<button
+						<Button
 							key={item.value}
-							type="button"
+							size="sm"
+							variant="ghost"
 							aria-pressed={active}
 							title={item.title}
 							data-testid={`capture-mode-${item.value}`}
@@ -580,7 +582,7 @@ export const ConsoleAudioSection = memo(function ConsoleAudioSection({
 							}}
 						>
 							{item.label}
-						</button>
+						</Button>
 					)
 				})}
 			</div>
@@ -770,8 +772,9 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 							<span className={`roso-console-chip is-${perfView.chip.tone} font-basalt-mono`}>
 								{perfView.chip.label}
 							</span>
-							<button
-								type="button"
+							<Button
+								size="sm"
+								variant="ghost"
 								className="roso-console-expand font-basalt-mono"
 								onClick={() => setOpen((prev) => !prev)}
 								title={t('展开监控详情', 'Open monitor details')}
@@ -779,7 +782,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 							>
 								<span>{telemetry.length > 0 ? telemetry.length : 'SQL'}</span>
 								<ChevronRight className="size-basalt-icon-sm shrink-0" />
-							</button>
+							</Button>
 						</div>
 					</div>
 
@@ -948,30 +951,12 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 								<Text size="sm" className="min-w-0 truncate font-semibold">
 									{t('系统与 AI 实时监控', 'System & AI Telemetry')}
 								</Text>
-								<div
-									className="roso-console-tabs"
-									role="tablist"
-									aria-label={t('监控视图', 'Monitor tabs')}
-								>
-									<button
-										type="button"
-										role="tab"
-										aria-selected={tab === 'perf'}
-										className={`roso-console-tab ${tab === 'perf' ? 'is-active' : ''}`}
-										onClick={() => setTab('perf')}
-									>
-										{t('性能监控', 'Performance')}
-									</button>
-									<button
-										type="button"
-										role="tab"
-										aria-selected={tab === 'telemetry'}
-										className={`roso-console-tab ${tab === 'telemetry' ? 'is-active' : ''}`}
-										onClick={() => setTab('telemetry')}
-									>
-										{t('AI 遥测', 'AI Telemetry')}
-									</button>
-								</div>
+								<Tabs value={tab} onValueChange={(v) => setTab(v as 'perf' | 'telemetry')}>
+									<TabsList aria-label={t('监控视图', 'Monitor tabs')}>
+										<TabsTrigger value="perf">{t('性能监控', 'Performance')}</TabsTrigger>
+										<TabsTrigger value="telemetry">{t('AI 遥测', 'AI Telemetry')}</TabsTrigger>
+									</TabsList>
+								</Tabs>
 							</div>
 							<Text
 								size="xs"

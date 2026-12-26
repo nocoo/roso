@@ -708,21 +708,19 @@ function PersonEditorDialog({
 
 						<Field label={t('默认糖果色头像', 'Candy Avatar Color')}>
 							<div className="flex flex-wrap items-center gap-2">
-								<button
+								<Button
 									type="button"
+									size="sm"
+									variant={color === null ? 'secondary' : 'outline'}
+									icon={<Sparkles />}
+									aria-pressed={color === null}
 									onClick={() => setColor(null)}
-									className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-basalt-xs font-medium transition-colors ${
-										color === null
-											? 'border-basalt-link bg-basalt-link/10 text-basalt-link'
-											: 'border-basalt-border text-basalt-muted-foreground hover:text-basalt-foreground'
-									}`}
 								>
-									<Sparkles className="size-3" />
 									{t(
 										`自动 (${getCandyToneLabel(autoTone, locale)})`,
 										`Auto (${getCandyToneLabel(autoTone, locale)})`,
 									)}
-								</button>
+								</Button>
 								{CANDY_AVATAR_TONES.map((tone) => {
 									const selected = color === tone
 									return (

@@ -1034,10 +1034,11 @@ export function ReviewView({
 											const chipDisplay = speakerLookup.resolve(s.speaker)
 											const resolvedChipPerson = chipDisplay.person
 											const filterBtn = (
-												<button
-													type="button"
+												<Button
+													size="sm"
+													variant="ghost"
 													data-testid="review-speaker-chip-btn"
-													className="inline-flex min-w-0 items-center gap-2"
+													className="h-auto min-w-0 gap-2 p-0 hover:bg-transparent"
 													onClick={() => {
 														setSpeakerFilter((prev) => (prev === s.speaker ? null : s.speaker))
 														setTab('transcript')
@@ -1061,7 +1062,7 @@ export function ReviewView({
 													<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 														{s.sharePct}%
 													</span>
-												</button>
+												</Button>
 											)
 											return (
 												<div
@@ -1097,8 +1098,10 @@ export function ReviewView({
 															onSubmit={handleOverrideSpeaker}
 															onOpenPerson={onOpenPerson}
 															trigger={
-																<button
-																	type="button"
+																<Button
+																	size="icon-sm"
+																	variant="ghost"
+																	icon={<Pencil />}
 																	data-testid="review-speaker-link-btn"
 																	aria-label={t(
 																		`关联说话人 ${chipDisplay.displayName}`,
@@ -1108,10 +1111,8 @@ export function ReviewView({
 																		'关联到人物目录或改名',
 																		'Link to people directory or rename',
 																	)}
-																	className="-mr-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full text-basalt-muted-foreground transition-colors hover:bg-basalt-hover hover:text-basalt-foreground"
-																>
-																	<Pencil className="size-2.5" />
-																</button>
+																	className="size-5 rounded-full text-basalt-muted-foreground hover:text-basalt-foreground"
+																/>
 															}
 														/>
 													) : null}
@@ -1467,9 +1468,9 @@ export function ReviewView({
 								)}
 							>
 								<div className="roso-deliverable-grid" data-testid="deliverables-studio">
-									<button
-										type="button"
-										className="roso-deliverable-card is-amber basalt-focus"
+									<Button
+										variant="outline"
+										className="roso-deliverable-card is-amber h-auto justify-start whitespace-normal"
 										onClick={() => setRunningPlugin('pptx-deck')}
 									>
 										<span className="roso-deliverable-icon" aria-hidden="true">
@@ -1486,11 +1487,11 @@ export function ReviewView({
 												)}
 											</span>
 										</span>
-									</button>
+									</Button>
 
-									<button
-										type="button"
-										className="roso-deliverable-card is-rose basalt-focus"
+									<Button
+										variant="outline"
+										className="roso-deliverable-card is-rose h-auto justify-start whitespace-normal"
 										onClick={() => setRunningPlugin('pdf-report')}
 									>
 										<span className="roso-deliverable-icon" aria-hidden="true">
@@ -1507,11 +1508,11 @@ export function ReviewView({
 												)}
 											</span>
 										</span>
-									</button>
+									</Button>
 
-									<button
-										type="button"
-										className="roso-deliverable-card is-emerald basalt-focus"
+									<Button
+										variant="outline"
+										className="roso-deliverable-card is-emerald h-auto justify-start whitespace-normal"
 										onClick={() => setRunningPlugin('transcript-export')}
 									>
 										<span className="roso-deliverable-icon" aria-hidden="true">
@@ -1528,11 +1529,11 @@ export function ReviewView({
 												)}
 											</span>
 										</span>
-									</button>
+									</Button>
 
-									<button
-										type="button"
-										className="roso-deliverable-card is-indigo basalt-focus"
+									<Button
+										variant="outline"
+										className="roso-deliverable-card is-indigo h-auto justify-start whitespace-normal"
 										onClick={() => setRunningPlugin('weekly-report')}
 									>
 										<span className="roso-deliverable-icon" aria-hidden="true">
@@ -1549,13 +1550,13 @@ export function ReviewView({
 												)}
 											</span>
 										</span>
-									</button>
+									</Button>
 									{whiteboardEnabled && onStartWhiteboard ? (
-										<button
-											type="button"
+										<Button
+											variant="outline"
 											data-testid="deliverable-whiteboard-card"
 											disabled={Boolean(runningWhiteboard)}
-											className="roso-deliverable-card is-indigo basalt-focus lg:col-span-2"
+											className="roso-deliverable-card is-indigo h-auto justify-start whitespace-normal lg:col-span-2"
 											onClick={() => void handleStartWhiteboard()}
 										>
 											<span className="roso-deliverable-icon" aria-hidden="true">
@@ -1572,7 +1573,7 @@ export function ReviewView({
 													)}
 												</span>
 											</span>
-										</button>
+										</Button>
 									) : null}
 								</div>
 							</SectionRule>

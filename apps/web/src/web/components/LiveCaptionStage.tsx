@@ -718,8 +718,10 @@ export const LiveCaptionStage = memo(function LiveCaptionStage({
 								/>
 							) : null}
 
-							<button
-								type="button"
+							<Button
+								size="sm"
+								variant={translation.enabled ? 'secondary' : 'ghost'}
+								icon={<Languages />}
 								data-testid="translation-settings-trigger"
 								aria-label={t('翻译设置', 'Translation settings')}
 								aria-pressed={translation.enabled}
@@ -734,13 +736,12 @@ export const LiveCaptionStage = memo(function LiveCaptionStage({
 								className={`roso-translate-trigger shrink-0 ${translation.enabled ? 'is-on' : ''}`}
 								onClick={() => store.setTranslationDialogOpen(true)}
 							>
-								<Languages className="size-basalt-icon shrink-0" />
 								{translation.enabled ? (
 									<span className="font-basalt-mono text-basalt-xs font-semibold">
 										{activeLang?.short ?? t('译', 'TR')}
 									</span>
 								) : null}
-							</button>
+							</Button>
 						</div>
 					</div>
 

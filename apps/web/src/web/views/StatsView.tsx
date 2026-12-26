@@ -10,6 +10,14 @@ import {
 	SelectValue,
 } from '@nocoo/basalt/components/select'
 import { StatCard, StatGrid } from '@nocoo/basalt/components/stat-card'
+import {
+	Table,
+	TableBody,
+	TableCell,
+	TableHead,
+	TableHeader,
+	TableRow,
+} from '@nocoo/basalt/components/table'
 import { TagBadge } from '@nocoo/basalt/components/tag-badge'
 import {
 	Activity,
@@ -416,62 +424,58 @@ export function StatsView({
 											{t('暂无模型调用明细', 'No model calls recorded yet')}
 										</Text>
 									) : (
-										<div className="overflow-x-auto">
-											<table className="w-full text-left text-basalt-xs">
-												<thead>
-													<tr className="border-b border-basalt-border text-basalt-muted-foreground">
-														<th className="py-2 pr-2 font-medium">{t('模型 / 网关', 'Model')}</th>
-														<th className="py-2 pr-2 font-medium">{t('用途', 'Category')}</th>
-														<th className="py-2 pr-2 text-right font-medium">
-															{t('请求', 'Calls')}
-														</th>
-														<th className="py-2 pr-2 text-right font-medium">
-															Tokens / {t('音频', 'Audio')}
-														</th>
-														<th className="py-2 text-right font-medium">{t('均耗时', 'Avg')}</th>
-													</tr>
-												</thead>
-												<tbody>
-													{stats.byModel.map((m) => {
-														const meta = getUsageCategoryMeta(m.category, locale)
-														return (
-															<tr
-																key={`${m.provider}-${m.model}-${m.category}`}
-																className="border-b border-basalt-border/50 last:border-b-0"
+										<Table density="compact">
+											<TableHeader>
+												<TableRow>
+													<TableHead>{t('模型 / 网关', 'Model')}</TableHead>
+													<TableHead>{t('用途', 'Category')}</TableHead>
+													<TableHead textAlign="end">{t('请求', 'Calls')}</TableHead>
+													<TableHead textAlign="end">Tokens / {t('音频', 'Audio')}</TableHead>
+													<TableHead textAlign="end">{t('均耗时', 'Avg')}</TableHead>
+												</TableRow>
+											</TableHeader>
+											<TableBody>
+												{stats.byModel.map((m) => {
+													const meta = getUsageCategoryMeta(m.category, locale)
+													return (
+														<TableRow key={`${m.provider}-${m.model}-${m.category}`}>
+															<TableCell>
+																<div className="font-basalt-mono font-medium text-basalt-foreground">
+																	{m.model}
+																</div>
+																<div className="text-basalt-xs text-basalt-muted-foreground">
+																	{m.provider}
+																</div>
+															</TableCell>
+															<TableCell>
+																<Badge tone="neutral" variant="soft">
+																	{meta.shortLabel}
+																</Badge>
+															</TableCell>
+															<TableCell textAlign="end" className="font-basalt-mono tabular-nums">
+																{m.requests}
+																{m.errors > 0 ? (
+																	<span className="ml-1 text-basalt-danger">({m.errors})</span>
+																) : null}
+															</TableCell>
+															<TableCell textAlign="end" className="font-basalt-mono tabular-nums">
+																{m.totalTokens > 0
+																	? formatCompactNumber(m.totalTokens)
+																	: m.audioMs > 0
+																		? formatAudioLength(m.audioMs, locale)
+																		: '—'}
+															</TableCell>
+															<TableCell
+																textAlign="end"
+																className="font-basalt-mono text-basalt-muted-foreground tabular-nums"
 															>
-																<td className="py-2 pr-2">
-																	<div className="font-basalt-mono font-medium text-basalt-foreground">
-																		{m.model}
-																	</div>
-																	<div className="text-basalt-muted-foreground">{m.provider}</div>
-																</td>
-																<td className="py-2 pr-2">
-																	<Badge tone="neutral" variant="soft">
-																		{meta.shortLabel}
-																	</Badge>
-																</td>
-																<td className="py-2 pr-2 text-right font-basalt-mono tabular-nums">
-																	{m.requests}
-																	{m.errors > 0 ? (
-																		<span className="ml-1 text-basalt-danger">({m.errors})</span>
-																	) : null}
-																</td>
-																<td className="py-2 pr-2 text-right font-basalt-mono tabular-nums">
-																	{m.totalTokens > 0
-																		? formatCompactNumber(m.totalTokens)
-																		: m.audioMs > 0
-																			? formatAudioLength(m.audioMs, locale)
-																			: '—'}
-																</td>
-																<td className="py-2 text-right font-basalt-mono text-basalt-muted-foreground tabular-nums">
-																	{formatLatencyMs(m.avgLatencyMs)}
-																</td>
-															</tr>
-														)
-													})}
-												</tbody>
-											</table>
-										</div>
+																{formatLatencyMs(m.avgLatencyMs)}
+															</TableCell>
+														</TableRow>
+													)
+												})}
+											</TableBody>
+										</Table>
 									)}
 								</LayerCard.Body>
 							</LayerCard>
@@ -486,59 +490,46 @@ export function StatsView({
 											{t('暂无会议场景数据', 'No meetings in selected range')}
 										</Text>
 									) : (
-										<div className="overflow-x-auto">
-											<table className="w-full text-left text-basalt-xs">
-												<thead>
-													<tr className="border-b border-basalt-border text-basalt-muted-foreground">
-														<th className="py-2 pr-2 font-medium">{t('场景', 'Scene')}</th>
-														<th className="py-2 pr-2 text-right font-medium">
-															{t('场次', 'Mtgs')}
-														</th>
-														<th className="py-2 pr-2 text-right font-medium">
-															{t('总时长', 'Duration')}
-														</th>
-														<th className="py-2 pr-2 text-right font-medium">
-															{t('逐字稿', 'Chars')}
-														</th>
-														<th className="py-2 pr-2 text-right font-medium">
-															{t('请求', 'Calls')}
-														</th>
-														<th className="py-2 text-right font-medium">Tokens</th>
-													</tr>
-												</thead>
-												<tbody>
-													{stats.byScene.map((s) => (
-														<tr
-															key={s.scene}
-															className="border-b border-basalt-border/50 last:border-b-0"
-														>
-															<td className="py-2 pr-2">
-																<TagBadge
-																	name={getSceneLabel(s.scene, locale)}
-																	color={sceneAccentColor(s.scene)}
-																	size="sm"
-																/>
-															</td>
-															<td className="py-2 pr-2 text-right font-basalt-mono tabular-nums">
-																{s.meetings}
-															</td>
-															<td className="py-2 pr-2 text-right font-basalt-mono tabular-nums">
-																{formatDurationSummary(s.durationSec, locale)}
-															</td>
-															<td className="py-2 pr-2 text-right font-basalt-mono tabular-nums">
-																{formatCompactNumber(s.transcriptChars)}
-															</td>
-															<td className="py-2 pr-2 text-right font-basalt-mono tabular-nums">
-																{s.requests}
-															</td>
-															<td className="py-2 text-right font-basalt-mono tabular-nums">
-																{formatCompactNumber(s.totalTokens)}
-															</td>
-														</tr>
-													))}
-												</tbody>
-											</table>
-										</div>
+										<Table density="compact">
+											<TableHeader>
+												<TableRow>
+													<TableHead>{t('场景', 'Scene')}</TableHead>
+													<TableHead textAlign="end">{t('场次', 'Mtgs')}</TableHead>
+													<TableHead textAlign="end">{t('总时长', 'Duration')}</TableHead>
+													<TableHead textAlign="end">{t('逐字稿', 'Chars')}</TableHead>
+													<TableHead textAlign="end">{t('请求', 'Calls')}</TableHead>
+													<TableHead textAlign="end">Tokens</TableHead>
+												</TableRow>
+											</TableHeader>
+											<TableBody>
+												{stats.byScene.map((s) => (
+													<TableRow key={s.scene}>
+														<TableCell>
+															<TagBadge
+																name={getSceneLabel(s.scene, locale)}
+																color={sceneAccentColor(s.scene)}
+																size="sm"
+															/>
+														</TableCell>
+														<TableCell textAlign="end" className="font-basalt-mono tabular-nums">
+															{s.meetings}
+														</TableCell>
+														<TableCell textAlign="end" className="font-basalt-mono tabular-nums">
+															{formatDurationSummary(s.durationSec, locale)}
+														</TableCell>
+														<TableCell textAlign="end" className="font-basalt-mono tabular-nums">
+															{formatCompactNumber(s.transcriptChars)}
+														</TableCell>
+														<TableCell textAlign="end" className="font-basalt-mono tabular-nums">
+															{s.requests}
+														</TableCell>
+														<TableCell textAlign="end" className="font-basalt-mono tabular-nums">
+															{formatCompactNumber(s.totalTokens)}
+														</TableCell>
+													</TableRow>
+												))}
+											</TableBody>
+										</Table>
 									)}
 								</LayerCard.Body>
 							</LayerCard>
@@ -577,82 +568,74 @@ export function StatsView({
 								/>
 							) : (
 								<LayerCard.Body>
-									<div className="overflow-x-auto">
-										<table className="w-full min-w-160 text-left text-basalt-xs">
-											<thead>
-												<tr className="border-b border-basalt-border text-basalt-muted-foreground">
-													<th className="py-2 pr-3 font-medium">{t('会议标题', 'Meeting')}</th>
-													<th className="py-2 pr-3 font-medium">{t('场景', 'Scene')}</th>
-													<th className="py-2 pr-3 text-right font-medium">
-														{t('时长', 'Duration')}
-													</th>
-													<th className="py-2 pr-3 text-right font-medium">
-														{t('逐字稿', 'Transcript')}
-													</th>
-													<th className="py-2 pr-3 text-right font-medium">{t('存储', 'Disk')}</th>
-													<th className="py-2 pr-3 text-right font-medium">
-														{t('API 请求', 'Calls')}
-													</th>
-													<th className="py-2 pr-3 text-right font-medium">Tokens</th>
-													<th className="py-2 text-right font-medium">{t('均耗时', 'Avg')}</th>
-												</tr>
-											</thead>
-											<tbody>
-												{sortedMeetings.map((row) => (
-													<tr
-														key={row.id}
-														className="border-b border-basalt-border/50 transition-colors hover:bg-basalt-hover/60 last:border-b-0"
+									<Table density="compact" className="min-w-160">
+										<TableHeader>
+											<TableRow>
+												<TableHead>{t('会议标题', 'Meeting')}</TableHead>
+												<TableHead>{t('场景', 'Scene')}</TableHead>
+												<TableHead textAlign="end">{t('时长', 'Duration')}</TableHead>
+												<TableHead textAlign="end">{t('逐字稿', 'Transcript')}</TableHead>
+												<TableHead textAlign="end">{t('存储', 'Disk')}</TableHead>
+												<TableHead textAlign="end">{t('API 请求', 'Calls')}</TableHead>
+												<TableHead textAlign="end">Tokens</TableHead>
+												<TableHead textAlign="end">{t('均耗时', 'Avg')}</TableHead>
+											</TableRow>
+										</TableHeader>
+										<TableBody>
+											{sortedMeetings.map((row) => (
+												<TableRow key={row.id}>
+													<TableCell>
+														<Button
+															variant="ghost"
+															size="sm"
+															className="justify-start text-left"
+															onClick={() =>
+																void onSelectMeeting(
+																	row.id,
+																	row.status === 'live' || row.status === 'paused'
+																		? 'live'
+																		: 'review',
+																)
+															}
+														>
+															<span className="max-w-56 truncate">{row.title}</span>
+														</Button>
+													</TableCell>
+													<TableCell>
+														<TagBadge
+															name={getSceneLabel(row.scene, locale)}
+															color={sceneAccentColor(row.scene)}
+															size="sm"
+														/>
+													</TableCell>
+													<TableCell textAlign="end" className="font-basalt-mono tabular-nums">
+														{formatDurationSummary(row.durationSec, locale)}
+													</TableCell>
+													<TableCell textAlign="end" className="font-basalt-mono tabular-nums">
+														{formatCompactNumber(row.transcriptChars)} {t('字', 'c')}
+													</TableCell>
+													<TableCell textAlign="end" className="font-basalt-mono tabular-nums">
+														{formatCompactBytes(row.audioBytes + row.artifactBytes)}
+													</TableCell>
+													<TableCell textAlign="end" className="font-basalt-mono tabular-nums">
+														{row.requests}
+														{row.errors > 0 ? (
+															<span className="ml-1 text-basalt-danger">({row.errors})</span>
+														) : null}
+													</TableCell>
+													<TableCell textAlign="end" className="font-basalt-mono tabular-nums">
+														{formatCompactNumber(row.totalTokens)}
+													</TableCell>
+													<TableCell
+														textAlign="end"
+														className="font-basalt-mono text-basalt-muted-foreground tabular-nums"
 													>
-														<td className="py-2 pr-3">
-															<Button
-																variant="ghost"
-																size="sm"
-																className="justify-start text-left"
-																onClick={() =>
-																	void onSelectMeeting(
-																		row.id,
-																		row.status === 'live' || row.status === 'paused'
-																			? 'live'
-																			: 'review',
-																	)
-																}
-															>
-																<span className="max-w-56 truncate">{row.title}</span>
-															</Button>
-														</td>
-														<td className="py-2 pr-3">
-															<TagBadge
-																name={getSceneLabel(row.scene, locale)}
-																color={sceneAccentColor(row.scene)}
-																size="sm"
-															/>
-														</td>
-														<td className="py-2 pr-3 text-right font-basalt-mono tabular-nums">
-															{formatDurationSummary(row.durationSec, locale)}
-														</td>
-														<td className="py-2 pr-3 text-right font-basalt-mono tabular-nums">
-															{formatCompactNumber(row.transcriptChars)} {t('字', 'c')}
-														</td>
-														<td className="py-2 pr-3 text-right font-basalt-mono tabular-nums">
-															{formatCompactBytes(row.audioBytes + row.artifactBytes)}
-														</td>
-														<td className="py-2 pr-3 text-right font-basalt-mono tabular-nums">
-															{row.requests}
-															{row.errors > 0 ? (
-																<span className="ml-1 text-basalt-danger">({row.errors})</span>
-															) : null}
-														</td>
-														<td className="py-2 pr-3 text-right font-basalt-mono tabular-nums">
-															{formatCompactNumber(row.totalTokens)}
-														</td>
-														<td className="py-2 text-right font-basalt-mono text-basalt-muted-foreground tabular-nums">
-															{formatLatencyMs(row.avgLatencyMs)}
-														</td>
-													</tr>
-												))}
-											</tbody>
-										</table>
-									</div>
+														{formatLatencyMs(row.avgLatencyMs)}
+													</TableCell>
+												</TableRow>
+											))}
+										</TableBody>
+									</Table>
 								</LayerCard.Body>
 							)}
 						</LayerCard>

@@ -231,11 +231,12 @@ export function SpeakerAssignPopoverBody({
 			</div>
 
 			{autoMatched ? (
-				<button
-					type="button"
+				<Button
+					variant="secondary"
+					size="sm"
 					disabled={submitting}
 					data-testid="speaker-auto-match-hint"
-					className="flex w-full items-center gap-basalt-space-sm rounded-basalt-md border border-basalt-link/40 bg-basalt-link/8 px-basalt-space-lg py-basalt-space-sm text-left transition-colors hover:bg-basalt-link/14"
+					className="h-auto w-full justify-start gap-basalt-space-sm px-basalt-space-lg py-basalt-space-sm text-left"
 					onClick={() =>
 						void submitTarget(
 							buildSpeakerDisplayForPerson(currentSpeaker, autoMatched.name),
@@ -264,7 +265,7 @@ export function SpeakerAssignPopoverBody({
 					<Badge tone="info" className="shrink-0 whitespace-nowrap">
 						{t('自动匹配 · 回车', 'Auto-match')}
 					</Badge>
-				</button>
+				</Button>
 			) : null}
 
 			{showCandidates ? (
@@ -279,11 +280,12 @@ export function SpeakerAssignPopoverBody({
 							const itemPerson = itemDisplay.person
 							const isCurrent = item.label === currentSpeaker
 							return (
-								<button
+								<Button
 									key={item.label}
-									type="button"
+									size="sm"
+									variant={isCurrent ? 'secondary' : 'ghost'}
 									disabled={submitting}
-									className={`roso-speaker-option ${isCurrent ? 'is-current' : ''}`}
+									className={`roso-speaker-option h-auto w-full justify-start ${isCurrent ? 'is-current' : ''}`}
 									onClick={() => void submitTarget(item.label, itemPerson?.personId)}
 								>
 									{itemPerson ? (
@@ -309,7 +311,7 @@ export function SpeakerAssignPopoverBody({
 									{isCurrent ? (
 										<Check className="size-basalt-icon shrink-0 text-basalt-link" />
 									) : null}
-								</button>
+								</Button>
 							)
 						})}
 					</div>
@@ -343,12 +345,13 @@ export function SpeakerAssignPopoverBody({
 									const isAttendee = attendeeIds.has(person.id)
 									const isHighlighted = idx === activeIdx
 									return (
-										<button
+										<Button
 											key={person.id}
-											type="button"
+											size="sm"
+											variant={isBound || isHighlighted ? 'secondary' : 'ghost'}
 											disabled={submitting}
 											data-testid="speaker-bind-person-option"
-											className={`roso-speaker-option ${isBound || isHighlighted ? 'is-current' : ''}`}
+											className={`roso-speaker-option h-auto w-full justify-start ${isBound || isHighlighted ? 'is-current' : ''}`}
 											onClick={() => void submitTarget(targetDisplay, person.id)}
 										>
 											<PersonAvatar
@@ -381,7 +384,7 @@ export function SpeakerAssignPopoverBody({
 											{isBound ? (
 												<Check className="size-basalt-icon-sm shrink-0 text-basalt-link" />
 											) : null}
-										</button>
+										</Button>
 									)
 								})}
 							</div>

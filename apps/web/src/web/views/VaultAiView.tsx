@@ -151,9 +151,9 @@ const VaultAiThreadRow = memo(function VaultAiThreadRow({
 				isActive ? 'bg-basalt-selected ring-1 ring-basalt-link/35' : 'hover:bg-basalt-hover'
 			}`}
 		>
-			<button
-				type="button"
-				className="min-w-0 flex-1 text-left focus-visible:outline-none"
+			<Button
+				variant="ghost"
+				className="h-auto min-w-0 flex-1 flex-col items-stretch justify-start p-0 text-left hover:bg-transparent"
 				onClick={() => onSelect(th.id)}
 			>
 				<div className="flex items-center gap-basalt-space-lg">
@@ -202,7 +202,7 @@ const VaultAiThreadRow = memo(function VaultAiThreadRow({
 						/>
 					) : null}
 				</div>
-			</button>
+			</Button>
 
 			<DropdownMenu>
 				<DropdownMenuTrigger asChild>
@@ -310,10 +310,11 @@ const VaultAiMessageBubble = memo(function VaultAiMessageBubble({
 
 			{msg.toolTrace.length > 0 ? (
 				<div className="rounded-basalt-md bg-basalt-well px-basalt-space-lg py-basalt-space-sm">
-					<button
-						type="button"
+					<Button
+						size="sm"
+						variant="ghost"
 						data-testid="vault-ai-trace-toggle"
-						className="flex w-full items-center gap-2 py-1 text-left text-basalt-xs text-basalt-muted-foreground hover:text-basalt-foreground"
+						className="w-full justify-start px-0 text-basalt-muted-foreground hover:bg-transparent hover:text-basalt-foreground"
 						onClick={() => onToggleTrace(msg.id)}
 					>
 						{traceOpen ? (
@@ -328,7 +329,7 @@ const VaultAiMessageBubble = memo(function VaultAiMessageBubble({
 								`${msg.toolTrace.length} retrieval step(s)`,
 							)}
 						</span>
-					</button>
+					</Button>
 					{traceOpen ? (
 						<ul className="mt-basalt-space-sm space-y-basalt-space-sm border-t border-basalt-border/60 pt-basalt-space-sm text-basalt-xs text-basalt-muted-foreground">
 							{msg.toolTrace.map((step, idx) => (
@@ -358,12 +359,13 @@ const VaultAiMessageBubble = memo(function VaultAiMessageBubble({
 					</div>
 					<div className="flex flex-wrap gap-basalt-space-sm">
 						{msg.citations.map((c) => (
-							<button
+							<Button
 								key={`${msg.id}-${c.meetingId}`}
-								type="button"
+								size="sm"
+								variant="outline"
 								data-testid="vault-ai-citation-btn"
 								onClick={() => onOpenCitation(c)}
-								className="inline-flex max-w-full items-center gap-2 rounded-basalt-md border border-basalt-border/80 bg-basalt-well px-3 py-1 text-left text-basalt-xs text-basalt-foreground transition-colors hover:border-basalt-link/60 hover:bg-basalt-hover hover:text-basalt-link"
+								className="max-w-full text-left"
 								title={c.excerpt || c.title}
 							>
 								<span className="max-w-64 truncate font-medium">{c.title}</span>
@@ -376,7 +378,7 @@ const VaultAiMessageBubble = memo(function VaultAiMessageBubble({
 										{c.turnAt}
 									</span>
 								) : null}
-							</button>
+							</Button>
 						))}
 					</div>
 				</div>
@@ -870,14 +872,14 @@ export function VaultAiView({
 								aria-label={t('搜索历史对话', 'Search chats')}
 							/>
 							{threadQuery ? (
-								<button
-									type="button"
+								<Button
+									size="icon-sm"
+									variant="ghost"
+									icon={<X />}
 									aria-label={t('清空搜索', 'Clear search')}
-									className="absolute right-2 top-1/2 -translate-y-1/2 text-basalt-muted-foreground hover:text-basalt-foreground"
+									className="absolute right-1 top-1/2 -translate-y-1/2"
 									onClick={() => setThreadQuery('')}
-								>
-									<X className="size-basalt-icon-sm" />
-								</button>
+								/>
 							) : null}
 						</div>
 					</LayerCard.Header>
@@ -1200,13 +1202,13 @@ export function VaultAiView({
 								{meetings.length > 0 ? (
 									<div className="mt-basalt-layout-lg grid w-full grid-cols-1 gap-basalt-card-sm sm:grid-cols-2">
 										{starterPrompts.map((item) => (
-											<button
+											<Button
 												key={item.id}
-												type="button"
+												variant="outline"
 												data-testid="vault-ai-starter-card"
 												disabled={sending || scopedMeetings.length === 0}
 												onClick={() => void submitQuestion(item.prompt, item.mode)}
-												className="group flex flex-col items-start rounded-basalt-lg border border-basalt-border/80 bg-basalt-well p-basalt-card text-left transition-colors hover:border-basalt-link/50 hover:bg-basalt-hover disabled:cursor-not-allowed disabled:opacity-50"
+												className="group h-auto flex-col items-start whitespace-normal p-basalt-card text-left"
 											>
 												<div className="flex w-full items-center justify-between gap-basalt-space-lg">
 													<span className="text-basalt-sm font-medium text-basalt-foreground group-hover:text-basalt-link">
@@ -1217,7 +1219,7 @@ export function VaultAiView({
 												<span className="mt-basalt-space-lg text-basalt-xs leading-relaxed text-basalt-muted-foreground">
 													{item.description}
 												</span>
-											</button>
+											</Button>
 										))}
 									</div>
 								) : null}
@@ -1374,10 +1376,10 @@ export function VaultAiView({
 												checked={checked}
 												onCheckedChange={toggleMeeting}
 											/>
-											<button
-												type="button"
+											<Button
+												variant="ghost"
 												onClick={toggleMeeting}
-												className="min-w-0 flex-1 text-left focus-visible:outline-none"
+												className="h-auto min-w-0 flex-1 flex-col items-stretch justify-start p-0 text-left hover:bg-transparent"
 											>
 												<div className="truncate text-basalt-sm font-medium text-basalt-foreground">
 													{m.title}
@@ -1393,7 +1395,7 @@ export function VaultAiView({
 														</>
 													) : null}
 												</div>
-											</button>
+											</Button>
 										</div>
 									)
 								})}

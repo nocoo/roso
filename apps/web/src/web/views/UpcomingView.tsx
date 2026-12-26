@@ -229,11 +229,12 @@ function StructuredAttendeesEditor({
 					</Text>
 					<div className="flex flex-wrap items-center gap-2">
 						{directorySuggestions.map((person) => (
-							<button
+							<Button
 								key={person.id}
-								type="button"
+								size="sm"
+								variant="outline"
 								onClick={() => addFromDirectory(person)}
-								className="inline-flex items-center gap-2 rounded-full border border-basalt-border/80 bg-basalt-card py-1 pr-3 pl-1 text-basalt-xs font-medium text-basalt-foreground transition-colors hover:border-basalt-link hover:bg-basalt-muted/40"
+								className="rounded-full"
 							>
 								<PersonAvatar
 									name={person.name}
@@ -245,7 +246,7 @@ function StructuredAttendeesEditor({
 								/>
 								<span className="max-w-32 truncate">{person.name}</span>
 								<Plus className="size-3 text-basalt-muted-foreground" />
-							</button>
+							</Button>
 						))}
 					</div>
 				</div>
@@ -833,19 +834,18 @@ const UpcomingCalendarCard = memo(function UpcomingCalendarCard({
 						)}
 					</Text>
 					{calendarLayout.unscheduled.map((m) => (
-						<button
+						<Button
 							key={m.id}
-							type="button"
+							size="sm"
+							variant={activeId === m.id ? 'secondary' : 'outline'}
 							data-testid="unscheduled-meeting-chip"
 							data-series-color={resolveSeriesColor(m, seriesColorById)}
 							onClick={() => onSelectMeeting(m)}
-							className={`roso-series-pill cursor-pointer transition-shadow ${
-								activeId === m.id ? 'ring-2 ring-basalt-link' : 'hover:brightness-95'
-							}`}
+							className="roso-series-pill"
 						>
 							<span className="roso-series-dot" />
 							<span className="max-w-44 truncate">{m.title}</span>
-						</button>
+						</Button>
 					))}
 				</div>
 			) : null}

@@ -1671,16 +1671,16 @@ const LiveAttendeesBar = memo(function LiveAttendeesBar({
 									)
 								})}
 							</div>
-							<button
-								type="button"
+							<Button
+								size="icon-sm"
+								variant="ghost"
+								icon={<ArrowRight />}
 								data-testid="live-attendees-collapse"
 								aria-label={t('收起参会人列表', 'Collapse attendees')}
 								title={t('收起', 'Collapse')}
 								className="roso-attendees-collapse-btn"
 								onClick={collapseNow}
-							>
-								<ArrowRight className="size-3.5" />
-							</button>
+							/>
 						</div>
 					) : null}
 				</div>
@@ -1725,12 +1725,13 @@ const LiveAttendeesBar = memo(function LiveAttendeesBar({
 										const isLinked =
 											linkedIds.has(person.id) || linkedNames.has(person.name.trim().toLowerCase())
 										return (
-											<button
+											<Button
 												key={person.id}
-												type="button"
+												size="sm"
+												variant={isLinked ? 'secondary' : 'ghost'}
 												disabled={Boolean(linkingId)}
 												data-testid="live-link-person-option"
-												className={`roso-speaker-option ${isLinked ? 'is-current' : ''}`}
+												className={`roso-speaker-option h-auto w-full justify-start ${isLinked ? 'is-current' : ''}`}
 												onClick={() => void handleSelect(person)}
 											>
 												<PersonAvatar
@@ -1756,7 +1757,7 @@ const LiveAttendeesBar = memo(function LiveAttendeesBar({
 												) : (
 													<Plus className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
 												)}
-											</button>
+											</Button>
 										)
 									})
 								)}

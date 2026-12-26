@@ -1,5 +1,13 @@
 import { Code, CodeBlock } from '@nocoo/basalt/components/code'
 import { Link } from '@nocoo/basalt/components/link'
+import {
+	Table,
+	TableBody,
+	TableCell,
+	TableHead,
+	TableHeader,
+	TableRow,
+} from '@nocoo/basalt/components/table'
 import { Fragment, memo, type ReactNode, useMemo } from 'react'
 import {
 	type MarkdownBlock,
@@ -106,25 +114,25 @@ function renderBlock(block: MarkdownBlock, idx: number): ReactNode {
 		case 'table':
 			return (
 				<div key={key} className="roso-md-table-wrap">
-					<table>
-						<thead>
-							<tr>
+					<Table density="compact">
+						<TableHeader>
+							<TableRow>
 								{block.headers.map((cell, cIdx) => (
-									<th
+									<TableHead
 										key={`${key}-h${String(cIdx)}`}
 										className="whitespace-nowrap"
 										style={{ textAlign: block.alignments[cIdx] ?? 'left' }}
 									>
 										{renderInline(cell, `${key}-h${String(cIdx)}`)}
-									</th>
+									</TableHead>
 								))}
-							</tr>
-						</thead>
-						<tbody>
+							</TableRow>
+						</TableHeader>
+						<TableBody>
 							{block.rows.map((row, rIdx) => (
-								<tr key={`${key}-r${String(rIdx)}`}>
+								<TableRow key={`${key}-r${String(rIdx)}`}>
 									{row.map((cell, cIdx) => (
-										<td
+										<TableCell
 											key={`${key}-r${String(rIdx)}-c${String(cIdx)}`}
 											className={
 												isCompactTableCell(cell) ? 'whitespace-nowrap tabular-nums' : undefined
@@ -132,12 +140,12 @@ function renderBlock(block: MarkdownBlock, idx: number): ReactNode {
 											style={{ textAlign: block.alignments[cIdx] ?? 'left' }}
 										>
 											{renderInline(cell, `${key}-r${String(rIdx)}-c${String(cIdx)}`)}
-										</td>
+										</TableCell>
 									))}
-								</tr>
+								</TableRow>
 							))}
-						</tbody>
-					</table>
+						</TableBody>
+					</Table>
 				</div>
 			)
 	}

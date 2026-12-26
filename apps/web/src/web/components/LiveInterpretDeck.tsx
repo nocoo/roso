@@ -222,8 +222,10 @@ export function LiveInterpretControls({
 	return (
 		<div className="inline-flex shrink-0 items-center gap-1">
 			{state.enabled ? (
-				<button
-					type="button"
+				<Button
+					size="icon-sm"
+					variant={state.muted ? 'secondary' : 'ghost'}
+					icon={state.muted ? <VolumeX /> : <Volume2 />}
 					data-testid="live-translate-mute"
 					aria-label={
 						state.muted
@@ -239,13 +241,7 @@ export function LiveInterpretControls({
 					className={`roso-interpret-mute ${state.muted ? 'is-muted' : ''}`}
 					disabled={busy}
 					onClick={() => void applyPatch({ muted: !state.muted })}
-				>
-					{state.muted ? (
-						<VolumeX className="size-basalt-icon shrink-0" />
-					) : (
-						<Volume2 className="size-basalt-icon shrink-0" />
-					)}
-				</button>
+				/>
 			) : null}
 
 			<Popover
@@ -369,9 +365,10 @@ export function LiveInterpretControls({
 								{LIVE_TRANSLATE_LANGUAGES.map((item) => {
 									const active = state.targetLanguage === item.code
 									return (
-										<button
+										<Button
 											key={item.code}
-											type="button"
+											size="sm"
+											variant={active ? 'secondary' : 'outline'}
 											aria-pressed={active}
 											disabled={busy}
 											data-testid={`live-translate-lang-${item.code}`}
@@ -388,7 +385,7 @@ export function LiveInterpretControls({
 											<span className="truncate text-basalt-xs">
 												{isEn ? item.labelEn.split(' ')[0] : item.label.split(' ')[0]}
 											</span>
-										</button>
+										</Button>
 									)
 								})}
 							</fieldset>
@@ -709,8 +706,10 @@ export function LiveInterpretRibbon({
 						{state.latencyMs !== null ? ` · ${state.latencyMs}ms` : ''}
 					</span>
 				)}
-				<button
-					type="button"
+				<Button
+					size="icon-sm"
+					variant={state.muted ? 'secondary' : 'ghost'}
+					icon={state.muted ? <VolumeX /> : <Volume2 />}
 					aria-label={
 						state.muted
 							? t('取消同传静音', 'Unmute interpreter')
@@ -718,13 +717,7 @@ export function LiveInterpretRibbon({
 					}
 					className={`roso-interpret-mute ${state.muted ? 'is-muted' : ''}`}
 					onClick={onToggleMute}
-				>
-					{state.muted ? (
-						<VolumeX className="size-basalt-icon shrink-0" />
-					) : (
-						<Volume2 className="size-basalt-icon shrink-0" />
-					)}
-				</button>
+				/>
 			</div>
 		</div>
 	)
