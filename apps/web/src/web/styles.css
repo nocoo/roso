@@ -9,23 +9,15 @@
 	}
 }
 
-/* Rosō skin: Mico-style aurora on L0, a single frosted L1 island, translucent paper cards. */
+/* Rosō domain palette: matte Basalt surface aliases + 12-color candy speaker palette. */
 
 :root {
-	--roso-canvas: oklch(0.975 0.012 290);
-	--roso-blob-1: oklch(0.88 0.09 296 / 0.7);
-	--roso-blob-2: oklch(0.9 0.08 200 / 0.6);
-	--roso-blob-3: oklch(0.91 0.08 20 / 0.55);
-	--roso-blob-4: oklch(0.93 0.09 105 / 0.45);
-	--roso-glass: oklch(1 0 0 / 0.74);
-	--roso-glass-edge: oklch(1 0 0 / 0.85);
-	--roso-glass-gloss: oklch(1 0 0 / 0.75);
-	--roso-glass-shadow: oklch(0.45 0.13 285 / 0.18);
-	--roso-paper: oklch(1 0 0 / 0.82);
-	--roso-paper-2: oklch(1 0 0 / 0.6);
-	--roso-well: oklch(0.55 0.08 285 / 0.045);
-	--roso-selected: oklch(0.55 0.08 285 / 0.065);
-	--roso-selected-edge: inset 0 0 0 1px oklch(0.45 0.08 285 / 0.09);
+	--roso-glass-shadow: hsl(var(--basalt-foreground) / 0.14);
+	--roso-paper: hsl(var(--basalt-secondary));
+	--roso-paper-2: hsl(var(--basalt-card));
+	--roso-well: var(--basalt-well);
+	--roso-selected: hsl(var(--basalt-foreground) / 0.06);
+	--roso-selected-edge: inset 0 0 0 1px hsl(var(--basalt-border) / 0.85);
 	--roso-tone-me: hsl(var(--basalt-link));
 	--roso-candy-1: oklch(0.58 0.21 16);
 	--roso-candy-2: oklch(0.55 0.17 242);
@@ -39,29 +31,16 @@
 	--roso-candy-10: oklch(0.6 0.18 32);
 	--roso-candy-11: oklch(0.54 0.17 132);
 	--roso-candy-12: oklch(0.54 0.2 318);
-	--basalt-radius-island: 1.25rem;
-	--basalt-radius-card: 1rem;
-	--basalt-space-card-sm: 0.5rem;
-	--basalt-space-card: 0.75rem;
-	--basalt-space-card-lg: 1.25rem;
 }
 
 .dark,
 [data-mode='dark'] {
-	--roso-canvas: oklch(0.155 0.022 282);
-	--roso-blob-1: oklch(0.3 0.12 292 / 0.42);
-	--roso-blob-2: oklch(0.28 0.095 222 / 0.36);
-	--roso-blob-3: oklch(0.27 0.1 345 / 0.28);
-	--roso-blob-4: oklch(0.26 0.08 175 / 0.24);
-	--roso-glass: oklch(0.215 0.026 282 / 0.8);
-	--roso-glass-edge: oklch(1 0 0 / 0.1);
-	--roso-glass-gloss: oklch(1 0 0 / 0.08);
-	--roso-glass-shadow: oklch(0 0 0 / 0.55);
-	--roso-paper: oklch(0.26 0.026 282 / 0.72);
-	--roso-paper-2: oklch(0.3 0.026 282 / 0.5);
-	--roso-well: oklch(1 0 0 / 0.04);
-	--roso-selected: oklch(1 0 0 / 0.075);
-	--roso-selected-edge: inset 0 0 0 1px oklch(1 0 0 / 0.11);
+	--roso-glass-shadow: hsl(0 0% 0% / 0.5);
+	--roso-paper: hsl(var(--basalt-secondary));
+	--roso-paper-2: hsl(var(--basalt-card));
+	--roso-well: var(--basalt-well);
+	--roso-selected: hsl(var(--basalt-foreground) / 0.08);
+	--roso-selected-edge: inset 0 0 0 1px hsl(var(--basalt-border) / 0.85);
 	--roso-candy-1: oklch(0.76 0.17 16);
 	--roso-candy-2: oklch(0.76 0.14 242);
 	--roso-candy-3: oklch(0.77 0.15 158);
@@ -77,9 +56,7 @@
 }
 
 .dark ::selection,
-[data-mode='dark'] ::selection,
-.dark .basalt-ui ::selection,
-[data-mode='dark'] .basalt-ui ::selection {
+[data-mode='dark'] ::selection {
 	background-color: hsl(var(--basalt-primary) / 0.42);
 	color: #ffffff;
 }
@@ -87,76 +64,9 @@
 .dark input::selection,
 .dark textarea::selection,
 [data-mode='dark'] input::selection,
-[data-mode='dark'] textarea::selection,
-.dark .basalt-ui input::selection,
-.dark .basalt-ui textarea::selection,
-[data-mode='dark'] .basalt-ui input::selection,
-[data-mode='dark'] .basalt-ui textarea::selection {
+[data-mode='dark'] textarea::selection {
 	background-color: hsl(var(--basalt-primary) / 0.55);
 	color: #ffffff;
-}
-
-body {
-	background: var(--roso-canvas);
-}
-
-body::before {
-	position: fixed;
-	inset: 0;
-	z-index: 0;
-	background:
-		radial-gradient(31vmax 31vmax at 12% 8%, var(--roso-blob-1), transparent),
-		radial-gradient(28vmax 28vmax at 92% 14%, var(--roso-blob-2), transparent),
-		radial-gradient(31vmax 31vmax at 46% 104%, var(--roso-blob-3), transparent),
-		radial-gradient(26vmax 26vmax at 88% 96%, var(--roso-blob-4), transparent);
-	content: '';
-	pointer-events: none;
-}
-
-#root {
-	position: relative;
-	z-index: 1;
-}
-
-[data-basalt-shell],
-[data-basalt-shell] [data-basalt-main],
-[data-basalt-shell] .bg-basalt-background:not([data-basalt-sheet] *):not([data-basalt-sheet]),
-[data-basalt-shell] [data-basalt-header] {
-	background-color: transparent;
-}
-
-[data-basalt-sidebar]:not([data-collapsed]) [data-slot='sidebar-search'] {
-	background: var(--roso-paper);
-	box-shadow: inset 0 0 0 1px hsl(var(--basalt-border) / 0.75);
-}
-
-[data-basalt-sidebar]:not([data-collapsed]) [data-slot='sidebar-search']:hover {
-	background: var(--basalt-hover);
-}
-
-[data-basalt-island][data-basalt-surface-root] {
-	background: var(--roso-glass);
-	box-shadow:
-		inset 0 0 0 1px var(--roso-glass-edge),
-		inset 0 1.5px 0 var(--roso-glass-gloss),
-		0 28px 56px -32px var(--roso-glass-shadow),
-		0 3px 10px -4px var(--roso-glass-shadow);
-}
-
-[data-basalt-island] [data-basalt-surface]:not([data-basalt-floating] *) {
-	background: var(--roso-paper);
-}
-
-[data-basalt-island] [data-basalt-surface] [data-basalt-surface]:not([data-basalt-floating] *) {
-	background: var(--roso-paper-2);
-}
-
-[data-basalt-island] [data-basalt-surface] [data-slot='card-well'][data-basalt-surface] {
-	background: var(--roso-well);
-}
-
-[data-basalt-island] [data-basalt-surface] [data-basalt-surface] [data-basalt-surface] {
-	background: transparent;
 }
 
 /* Live surfaces: recording dot, 12-color candy speaker tags, flat transcript rows, timeline rail */
@@ -346,7 +256,7 @@ body::before {
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;
-	gap: 0.25rem var(--basalt-space-md);
+	gap: 0.25rem var(--basalt-space-lg);
 	min-height: 2rem;
 }
 
@@ -379,7 +289,7 @@ body::before {
 
 .roso-block {
 	position: relative;
-	margin-inline: calc(var(--basalt-space-md) * -1);
+	margin-inline: calc(var(--basalt-space-lg) * -1);
 	padding: 0.5rem 0.625rem;
 	border-radius: var(--basalt-radius-md);
 	transition: background-color var(--basalt-motion-fast) var(--basalt-motion-ease);
@@ -410,7 +320,7 @@ body::before {
 .roso-meeting-row {
 	display: flex;
 	align-items: flex-start;
-	gap: var(--basalt-space-md);
+	gap: var(--basalt-space-lg);
 	margin-inline: -0.5rem;
 	padding: 0.375rem 0.5rem 0.375rem 0.625rem;
 	border-radius: var(--basalt-radius-md);
@@ -470,7 +380,7 @@ body::before {
 	display: flex;
 	min-width: 0;
 	align-items: center;
-	gap: var(--basalt-space-md);
+	gap: var(--basalt-space-lg);
 }
 
 .roso-meeting-title {
@@ -489,7 +399,7 @@ body::before {
 	display: flex;
 	min-width: 0;
 	align-items: center;
-	gap: var(--basalt-space-md);
+	gap: var(--basalt-space-lg);
 }
 
 .roso-meeting-snippet {
@@ -527,7 +437,7 @@ body::before {
 
 .roso-decisions {
 	display: grid;
-	gap: var(--basalt-space-md);
+	gap: var(--basalt-space-lg);
 	margin: 0;
 	padding: 0;
 	list-style: none;
@@ -1464,7 +1374,7 @@ body::before {
 	flex-wrap: wrap;
 	align-items: center;
 	justify-content: space-between;
-	gap: var(--basalt-space-md);
+	gap: var(--basalt-space-lg);
 	padding: 0.5625rem 0.875rem;
 	border-radius: var(--basalt-radius-lg);
 	background: hsl(var(--basalt-warning) / 0.11);
@@ -2772,13 +2682,6 @@ body::before {
 
 /* Container-aware view shells & grids inside Basalt ContentIsland (container-name: island) */
 
-[data-basalt-island] [data-slot='page-header'] p {
-	max-width: none;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-
 .roso-view-live,
 .roso-view-split {
 	display: flex;
@@ -3213,7 +3116,7 @@ body::before {
 .roso-export-module {
 	display: flex;
 	align-items: flex-start;
-	gap: var(--basalt-space-md);
+	gap: var(--basalt-space-lg);
 	padding: 0.5625rem 0.75rem;
 	border: 1px solid hsl(var(--basalt-border) / 0.85);
 	border-radius: var(--basalt-radius-md);
@@ -3769,11 +3672,8 @@ body::before {
 	padding: 0.25rem 0.375rem 0.25rem 0.5rem;
 	border-radius: 9999px;
 	border: 1px solid hsl(var(--basalt-border));
-	background: hsl(var(--basalt-card) / 0.96);
-	backdrop-filter: blur(10px);
-	box-shadow:
-		0 8px 24px -6px rgb(0 0 0 / 0.28),
-		0 2px 6px -2px rgb(0 0 0 / 0.16);
+	background: hsl(var(--basalt-popover));
+	box-shadow: var(--basalt-shadow-floating);
 	transform: translateY(-50%);
 	transform-origin: right center;
 	animation: roso-attendees-expand-left 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
