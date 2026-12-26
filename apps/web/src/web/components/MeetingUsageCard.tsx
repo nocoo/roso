@@ -85,7 +85,7 @@ export function MeetingUsageCard({
 	return (
 		<LayerCard className="shrink-0" data-testid="review-usage-card">
 			<LayerCard.Header>
-				<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+				<div className="min-w-0 flex-1 space-y-basalt-space-sm">
 					<LayerCard.Title>{t('资源消耗', 'Resource Usage')}</LayerCard.Title>
 					<LayerCard.Description className="truncate font-basalt-mono tabular-nums">
 						{res
@@ -103,7 +103,7 @@ export function MeetingUsageCard({
 					<ArrowUpRight className="size-basalt-icon-sm shrink-0" />
 				</Button>
 			</LayerCard.Header>
-			<LayerCard.Body className="space-y-basalt-space-md">
+			<LayerCard.Body className="space-y-basalt-space-lg">
 				{loading && !usage ? (
 					<div className="flex items-center justify-center py-4">
 						<Spinner size="sm" />
@@ -111,11 +111,11 @@ export function MeetingUsageCard({
 				) : usage && res && totals ? (
 					<>
 						<div className="grid grid-cols-2 gap-basalt-space-sm">
-							<div className="rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/35 px-2.5 py-2">
+							<div className="rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/35 px-3 py-2">
 								<div className="text-basalt-xs text-basalt-muted-foreground">
 									{t('API 请求', 'API Requests')}
 								</div>
-								<div className="mt-0.5 flex items-baseline gap-1.5">
+								<div className="mt-1 flex items-baseline gap-2">
 									<span className="font-basalt-mono text-basalt-base font-semibold tabular-nums text-basalt-foreground">
 										{totals.requests}
 									</span>
@@ -133,11 +133,11 @@ export function MeetingUsageCard({
 
 							<Tooltip>
 								<TooltipTrigger asChild>
-									<div className="rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/35 px-2.5 py-2">
+									<div className="rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/35 px-3 py-2">
 										<div className="text-basalt-xs text-basalt-muted-foreground">
 											{t('Token 消耗', 'Token Usage')}
 										</div>
-										<div className="mt-0.5 flex items-baseline gap-1.5">
+										<div className="mt-1 flex items-baseline gap-2">
 											<span className="font-basalt-mono text-basalt-base font-semibold tabular-nums text-basalt-foreground">
 												{totals.hasEstimatedTokens ? '~' : ''}
 												{formatCompactNumber(totals.totalTokens)}
@@ -158,11 +158,11 @@ export function MeetingUsageCard({
 								</TooltipContent>
 							</Tooltip>
 
-							<div className="rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/35 px-2.5 py-2">
+							<div className="rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/35 px-3 py-2">
 								<div className="text-basalt-xs text-basalt-muted-foreground">
 									{t('文本长度', 'Text Length')}
 								</div>
-								<div className="mt-0.5 flex items-baseline gap-1.5">
+								<div className="mt-1 flex items-baseline gap-2">
 									<span className="font-basalt-mono text-basalt-base font-semibold tabular-nums text-basalt-foreground">
 										{formatCompactNumber(res.transcriptChars + res.translationChars)}
 									</span>
@@ -172,11 +172,11 @@ export function MeetingUsageCard({
 								</div>
 							</div>
 
-							<div className="rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/35 px-2.5 py-2">
+							<div className="rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/35 px-3 py-2">
 								<div className="text-basalt-xs text-basalt-muted-foreground">
 									{t('音频与产物', 'Disk Footprint')}
 								</div>
-								<div className="mt-0.5 flex items-baseline gap-1.5">
+								<div className="mt-1 flex items-baseline gap-2">
 									<span className="font-basalt-mono text-basalt-base font-semibold tabular-nums text-basalt-foreground">
 										{formatCompactBytes(totalDiskBytes)}
 									</span>
@@ -233,7 +233,7 @@ export function MeetingUsageCard({
 										</Text>
 									)}
 
-									<div className="space-y-1.5">
+									<div className="space-y-2">
 										{usage.byCategory.slice(0, 6).map((item) => {
 											const meta = getUsageCategoryMeta(item.category, locale)
 											const secondary =
@@ -249,7 +249,7 @@ export function MeetingUsageCard({
 													key={item.category}
 													className="flex items-center justify-between gap-2 text-basalt-xs"
 												>
-													<span className="inline-flex min-w-0 items-center gap-1.5">
+													<span className="inline-flex min-w-0 items-center gap-2">
 														<span
 															aria-hidden="true"
 															className="size-2 shrink-0 rounded-full"

@@ -27,11 +27,11 @@ export const TopicSummaryCard = memo(function TopicSummaryCard({
 		return (
 			<div className="roso-wb-summary-card">
 				<div className="flex items-center justify-between gap-2">
-					<span className="truncate text-[14px] font-bold">{shape.title}</span>
+					<span className="truncate text-basalt-base font-bold">{shape.title}</span>
 					<Badge tone="info">{t('全局结论', 'Executive')}</Badge>
 				</div>
 				<div className="roso-wb-summary-headline">{exec.headline}</div>
-				<ul className="list-disc space-y-1.5 pl-4 text-[12.5px]">
+				<ul className="list-disc space-y-2 pl-4 text-basalt-md">
 					{exec.takeaways.slice(0, 5).map((item, idx) => (
 						<li key={`tk-${String(idx)}`} className="line-clamp-2">
 							{item}
@@ -39,11 +39,11 @@ export const TopicSummaryCard = memo(function TopicSummaryCard({
 					))}
 				</ul>
 				{exec.openIssues.length > 0 ? (
-					<div className="mt-auto space-y-1 border-t border-black/10 pt-2.5 dark:border-white/10">
+					<div className="mt-auto space-y-1 border-t border-basalt-border/60 pt-3">
 						<Text size="xs" tone="muted" bold>
 							{t('遗留待决', 'Open Issues')}
 						</Text>
-						<ul className="list-disc space-y-0.5 pl-4 text-[12px] text-amber-700 dark:text-amber-300">
+						<ul className="list-disc space-y-1 pl-4 text-basalt-sm text-basalt-warning">
 							{exec.openIssues.slice(0, 4).map((issue, idx) => (
 								<li key={`oi-${String(idx)}`} className="line-clamp-1">
 									{issue}
@@ -63,22 +63,22 @@ export const TopicSummaryCard = memo(function TopicSummaryCard({
 	return (
 		<div className="roso-wb-summary-card">
 			<div className="flex items-center justify-between gap-2">
-				<span className="truncate text-[14.5px] font-bold">{shape.title}</span>
+				<span className="truncate text-basalt-base font-bold">{shape.title}</span>
 				<Badge tone={badge.tone}>{t(badge.zh, badge.en)}</Badge>
 			</div>
 
 			<div className="roso-wb-summary-headline">{data.headline}</div>
 
-			<p className="line-clamp-3 text-[12.5px] opacity-80">{data.conclusion}</p>
+			<p className="line-clamp-3 text-basalt-md opacity-80">{data.conclusion}</p>
 
 			{data.metrics.length > 0 ? (
 				<div className="grid grid-cols-3 gap-2">
 					{data.metrics.slice(0, 3).map((m, idx) => (
 						<div key={`m-${String(idx)}`} className="roso-wb-metric-tile">
-							<div className="truncate text-[10.5px] opacity-70">{m.label}</div>
-							<div className="truncate font-basalt-mono text-[13.5px] font-bold">
+							<div className="truncate text-basalt-xs opacity-70">{m.label}</div>
+							<div className="truncate font-basalt-mono text-basalt-base font-bold">
 								{m.value}
-								{m.unit ? <span className="ml-0.5 text-[10.5px] font-normal">{m.unit}</span> : null}
+								{m.unit ? <span className="ml-1 text-basalt-xs font-normal">{m.unit}</span> : null}
 							</div>
 						</div>
 					))}
@@ -86,20 +86,20 @@ export const TopicSummaryCard = memo(function TopicSummaryCard({
 			) : null}
 
 			{data.comparisons.length > 0 ? (
-				<div className="space-y-1.5">
+				<div className="space-y-2">
 					<Text size="xs" tone="muted" bold>
 						{t('方案对比', 'Comparisons')}
 					</Text>
 					{data.comparisons.slice(0, 3).map((c, idx) => (
 						<div
 							key={`cmp-${String(idx)}`}
-							className="rounded-xl bg-black/[0.035] px-2.5 py-2 text-[11.5px] dark:bg-white/[0.06]"
+							className="rounded-basalt-lg bg-basalt-well px-3 py-2 text-basalt-xs"
 						>
 							<div className="flex items-center justify-between gap-1 font-semibold">
 								<span className="truncate">{c.option}</span>
 								{c.verdict ? <Badge tone="neutral">{c.verdict}</Badge> : null}
 							</div>
-							<div className="mt-0.5 line-clamp-1 opacity-80">
+							<div className="mt-1 line-clamp-1 opacity-80">
 								+ {c.pros || '—'} / - {c.cons || '—'}
 							</div>
 						</div>
@@ -108,11 +108,11 @@ export const TopicSummaryCard = memo(function TopicSummaryCard({
 			) : null}
 
 			{data.risks.length > 0 ? (
-				<div className="space-y-0.5">
+				<div className="space-y-1">
 					<Text size="xs" tone="muted" bold>
 						{t('风险提示', 'Risks')}
 					</Text>
-					<ul className="list-disc space-y-0.5 pl-4 text-[12px] text-rose-700 dark:text-rose-300">
+					<ul className="list-disc space-y-1 pl-4 text-basalt-sm text-basalt-danger">
 						{data.risks.slice(0, 3).map((r, idx) => (
 							<li key={`rk-${String(idx)}`} className="line-clamp-1">
 								{r}
@@ -123,11 +123,11 @@ export const TopicSummaryCard = memo(function TopicSummaryCard({
 			) : null}
 
 			{data.openQuestions.length > 0 ? (
-				<div className="space-y-0.5">
+				<div className="space-y-1">
 					<Text size="xs" tone="muted" bold>
 						{t('待确认问题', 'Open Questions')}
 					</Text>
-					<ul className="list-disc space-y-0.5 pl-4 text-[12px] text-amber-700 dark:text-amber-300">
+					<ul className="list-disc space-y-1 pl-4 text-basalt-sm text-basalt-warning">
 						{data.openQuestions.slice(0, 2).map((q, idx) => (
 							<li key={`oq-${String(idx)}`} className="line-clamp-1">
 								{q}

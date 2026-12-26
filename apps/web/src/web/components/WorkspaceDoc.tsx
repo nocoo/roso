@@ -103,7 +103,7 @@ const BlockView = memo(function BlockView({ block }: { block: WorkspaceBlock }) 
 					{steps.map((step, index) => (
 						<span
 							key={`${step}-${String(index)}`}
-							className="inline-flex items-center gap-basalt-space-md"
+							className="inline-flex items-center gap-basalt-space-lg"
 						>
 							{index > 0 ? (
 								<ChevronRight className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
@@ -123,14 +123,14 @@ const BlockView = memo(function BlockView({ block }: { block: WorkspaceBlock }) 
 			<LayerCard
 				padding="sm"
 				outlined
-				className="grid grid-cols-[64px_1fr_48px] gap-basalt-space-md"
+				className="grid grid-cols-[64px_1fr_48px] gap-basalt-space-lg"
 			>
-				<div className="space-y-basalt-space-xs">
+				<div className="space-y-basalt-space-sm">
 					<div className="h-2 rounded-full bg-basalt-muted" />
 					<div className="h-2 rounded-full bg-basalt-muted" />
 					<div className="h-2 w-2/3 rounded-full bg-basalt-muted" />
 				</div>
-				<div className="space-y-basalt-space-xs">
+				<div className="space-y-basalt-space-sm">
 					<div className="h-2.5 w-1/2 rounded-full bg-basalt-primary/40" />
 					<div className="h-2 rounded-full bg-basalt-muted" />
 					<div className="h-2 w-4/5 rounded-full bg-basalt-muted" />
@@ -265,7 +265,7 @@ export const EntitiesSection = memo(function EntitiesSection({
 										onClick={(event) => onNote(entity.id, entityQuote(entity), event.currentTarget)}
 									>
 										<div
-											className={`flex min-w-0 gap-basalt-space-md ${
+											className={`flex min-w-0 gap-basalt-space-lg ${
 												secondary ? 'items-start' : 'items-center'
 											}`}
 										>
@@ -277,12 +277,12 @@ export const EntitiesSection = memo(function EntitiesSection({
 													email={resolvedPerson.email}
 													color={resolvedPerson.color}
 													size="sm"
-													className={secondary ? 'mt-0.5' : ''}
+													className={secondary ? 'mt-1' : ''}
 												/>
 											) : (
 												<span
 													className={`shrink-0 text-basalt-muted-foreground [&>svg]:size-basalt-icon ${
-														secondary ? 'mt-0.5' : ''
+														secondary ? 'mt-1' : ''
 													}`}
 												>
 													<EntityKindIcon kind={entity.kind} />
@@ -300,7 +300,7 @@ export const EntitiesSection = memo(function EntitiesSection({
 													) : null}
 												</div>
 												{secondary ? (
-													<div className="mt-0.5 truncate text-basalt-xs text-basalt-muted-foreground">
+													<div className="mt-1 truncate text-basalt-xs text-basalt-muted-foreground">
 														{secondary}
 													</div>
 												) : null}
@@ -371,7 +371,7 @@ const TimelineNodeCard = memo(function TimelineNodeCard({
 					<button
 						type="button"
 						title={t('点击跳转到对应时间点的实时转录', 'Jump to this timestamp in transcript')}
-						className="shrink-0 whitespace-nowrap rounded-basalt-sm px-1.5 py-0.5 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums transition-colors hover:bg-basalt-muted hover:text-basalt-foreground"
+						className="shrink-0 whitespace-nowrap rounded-basalt-sm px-2 py-1 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums transition-colors hover:bg-basalt-muted hover:text-basalt-foreground"
 						onClick={() => onSelectNode(node, startMs)}
 					>
 						{node.time}
@@ -483,7 +483,7 @@ export const WorkspaceDoc = memo(function WorkspaceDoc({
 								<h4 className="text-basalt-xs font-semibold text-basalt-muted-foreground">
 									{template.actionsTitle}
 								</h4>
-								<ul className="space-y-basalt-space-xs text-basalt-sm leading-relaxed">
+								<ul className="space-y-basalt-space-sm text-basalt-sm leading-relaxed">
 									{summary.actions.length === 0 ? (
 										<li className="text-basalt-muted-foreground">{template.actionsEmpty}</li>
 									) : (
@@ -496,7 +496,7 @@ export const WorkspaceDoc = memo(function WorkspaceDoc({
 													<Checkbox
 														aria-label={item.text}
 														checked={item.done}
-														className="mt-0.5 shrink-0"
+														className="mt-1 shrink-0"
 														onCheckedChange={() => onToggle(item.id)}
 													/>
 													<span

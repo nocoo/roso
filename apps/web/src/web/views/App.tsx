@@ -176,7 +176,7 @@ function highlightMatch(text: string, query: string) {
 	return (
 		<>
 			{text.slice(0, idx)}
-			<mark className="rounded-basalt-sm bg-basalt-warning-tint px-0.5 text-basalt-foreground">
+			<mark className="rounded-basalt-sm bg-basalt-warning-tint px-1 text-basalt-foreground">
 				{text.slice(idx, idx + q.length)}
 			</mark>
 			{text.slice(idx + q.length)}
@@ -1370,7 +1370,7 @@ function AppShellContent() {
 			}).map((seg) => ({
 				...(seg.href ? { href: seg.href } : {}),
 				label: seg.truncate ? (
-					<span className="inline-block max-w-[28ch] truncate align-bottom" title={seg.label}>
+					<span className="inline-block max-w-64 truncate align-bottom" title={seg.label}>
 						{seg.label}
 					</span>
 				) : (
@@ -1800,7 +1800,7 @@ function AppShellContent() {
 							)}
 						/>
 						{searchDraft.trim() ? (
-							<div className="flex items-center justify-between gap-basalt-space-sm border-b border-basalt-border/70 px-basalt-space-md py-basalt-space-xs">
+							<div className="flex items-center justify-between gap-basalt-space-sm border-b border-basalt-border/70 px-basalt-space-lg py-basalt-space-sm">
 								<SegmentControl
 									aria-label={t('搜索范围', 'Search scope')}
 									value={searchScope}
@@ -1916,14 +1916,14 @@ function AppShellContent() {
 												}}
 											>
 												{targetView === 'live' ? (
-													<Radio className="mt-0.5 size-basalt-icon-lg shrink-0 text-basalt-danger" />
+													<Radio className="mt-1 size-basalt-icon-lg shrink-0 text-basalt-danger" />
 												) : targetView === 'upcoming' ? (
-													<CalendarClock className="mt-0.5 size-basalt-icon-lg shrink-0 text-basalt-link" />
+													<CalendarClock className="mt-1 size-basalt-icon-lg shrink-0 text-basalt-link" />
 												) : (
-													<Clapperboard className="mt-0.5 size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
+													<Clapperboard className="mt-1 size-basalt-icon-lg shrink-0 text-basalt-muted-foreground" />
 												)}
-												<div className="min-w-0 flex-1 space-y-0.5">
-													<div className="flex flex-wrap items-center gap-1.5">
+												<div className="min-w-0 flex-1 space-y-1">
+													<div className="flex flex-wrap items-center gap-2">
 														<span className="truncate font-medium">
 															{highlightMatch(meeting.title, searchDraft)}
 														</span>

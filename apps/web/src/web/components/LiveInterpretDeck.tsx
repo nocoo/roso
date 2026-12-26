@@ -282,11 +282,11 @@ export function LiveInterpretControls({
 					</button>
 				</PopoverTrigger>
 
-				<PopoverContent side="bottom" align="end" sideOffset={8} className="w-[356px] p-0">
-					<div className="space-y-basalt-space-md p-basalt-space-lg">
+				<PopoverContent side="bottom" align="end" sideOffset={8} className="w-88 p-0">
+					<div className="space-y-basalt-space-lg p-basalt-space-lg">
 						<div className="flex items-start justify-between gap-basalt-space-sm">
-							<div className="min-w-0 space-y-0.5">
-								<div className="flex items-center gap-basalt-space-md">
+							<div className="min-w-0 space-y-1">
+								<div className="flex items-center gap-basalt-space-lg">
 									<Headphones className="size-basalt-icon-lg shrink-0 text-basalt-link" />
 									<Text size="sm" className="font-semibold">
 										{t('实时语音同传', 'Live Voice Interpret')}
@@ -309,7 +309,7 @@ export function LiveInterpretControls({
 						</div>
 
 						{!hasGeminiKey ? (
-							<div className="flex items-center justify-between gap-2 rounded-basalt-md border border-basalt-warning/40 bg-basalt-warning-tint px-2.5 py-2 text-basalt-xs">
+							<div className="flex items-center justify-between gap-2 rounded-basalt-md border border-basalt-warning/40 bg-basalt-warning-tint px-3 py-2 text-basalt-xs">
 								<span className="min-w-0 text-basalt-foreground">
 									{t('未检测到 Gemini API Key', 'Gemini API Key not configured')}
 								</span>
@@ -328,7 +328,7 @@ export function LiveInterpretControls({
 						) : null}
 
 						{isError && state.error ? (
-							<div className="flex items-center justify-between gap-2 rounded-basalt-md border border-basalt-danger/40 bg-basalt-danger-tint px-2.5 py-2 text-basalt-xs">
+							<div className="flex items-center justify-between gap-2 rounded-basalt-md border border-basalt-danger/40 bg-basalt-danger-tint px-3 py-2 text-basalt-xs">
 								<span className="min-w-0 truncate text-basalt-danger" title={state.error}>
 									{state.error}
 								</span>
@@ -344,7 +344,7 @@ export function LiveInterpretControls({
 						) : null}
 
 						{state.enabled && state.activeOutputRoute === 'browser' && audio.audioSuspended ? (
-							<div className="flex items-center justify-between gap-2 rounded-basalt-md border border-basalt-info/40 bg-basalt-info-tint px-2.5 py-2 text-basalt-xs">
+							<div className="flex items-center justify-between gap-2 rounded-basalt-md border border-basalt-info/40 bg-basalt-info-tint px-3 py-2 text-basalt-xs">
 								<span className="min-w-0 text-basalt-foreground">
 									{t('浏览器拦截了自动播放', 'Browser suspended audio output')}
 								</span>
@@ -395,9 +395,11 @@ export function LiveInterpretControls({
 						</Field>
 
 						<Field label={t('声线与引擎', 'Voice & Engine')}>
-							<div className="space-y-basalt-space-xs">
+							<div className="space-y-basalt-space-sm">
 								<SegmentControl
 									aria-label={t('声线与引擎', 'Voice & Engine')}
+									appearance="surface"
+									fullWidth
 									value={state.profile}
 									onValueChange={(v) => void applyPatch({ profile: v as LiveTranslateProfile })}
 									options={[
@@ -441,6 +443,8 @@ export function LiveInterpretControls({
 							>
 								<SegmentControl
 									aria-label={t('监听音轨', 'Source Track')}
+									appearance="surface"
+									fullWidth
 									value={state.sourceTrack}
 									onValueChange={(v) =>
 										void applyPatch({ sourceTrack: v as LiveTranslateSourceTrack })
@@ -454,9 +458,11 @@ export function LiveInterpretControls({
 							</Field>
 
 							<Field label={t('音频输出路由', 'Audio Output Route')}>
-								<div className="space-y-basalt-space-xs">
+								<div className="space-y-basalt-space-sm">
 									<SegmentControl
 										aria-label={t('音频输出路由', 'Audio Output Route')}
+										appearance="surface"
+										fullWidth
 										value={state.outputRoute}
 										onValueChange={(v) =>
 											void applyPatch({ outputRoute: v as LiveTranslateOutputRoute })
@@ -470,7 +476,7 @@ export function LiveInterpretControls({
 
 									<div className="flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
 										{state.activeOutputRoute === 'helper' ? (
-											<span className="inline-flex items-center gap-basalt-space-md text-basalt-success">
+											<span className="inline-flex items-center gap-basalt-space-lg text-basalt-success">
 												<ShieldCheck className="size-basalt-icon shrink-0" />
 												{t(
 													'macOS Helper 零回声直出（自动排除录制）',
@@ -478,7 +484,7 @@ export function LiveInterpretControls({
 												)}
 											</span>
 										) : (
-											<span className="inline-flex items-center gap-basalt-space-md">
+											<span className="inline-flex items-center gap-basalt-space-lg">
 												{mode !== 'mic' ? (
 													<AlertTriangle className="size-basalt-icon shrink-0 text-basalt-warning" />
 												) : (
@@ -649,7 +655,7 @@ export function LiveInterpretRibbon({
 			data-testid="live-translate-ribbon"
 			className={`roso-interpret-ribbon ${isSpeaking ? 'is-speaking' : ''} ${state.muted ? 'is-muted' : ''}`}
 		>
-			<div className="flex shrink-0 items-center gap-1.5">
+			<div className="flex shrink-0 items-center gap-2">
 				<span className="roso-interpret-ribbon-badge font-basalt-mono">
 					<Headphones className="size-basalt-icon-sm shrink-0" />
 					<span>{lang.short}</span>
@@ -692,14 +698,9 @@ export function LiveInterpretRibbon({
 				)}
 			</div>
 
-			<div className="flex shrink-0 items-center gap-1.5">
+			<div className="flex shrink-0 items-center gap-2">
 				{state.activeOutputRoute === 'browser' && audio.audioSuspended ? (
-					<Button
-						size="sm"
-						variant="secondary"
-						className="h-6 px-2 text-basalt-xs"
-						onClick={() => void audio.unlockAudio()}
-					>
+					<Button size="sm" variant="secondary" onClick={() => void audio.unlockAudio()}>
 						{t('恢复声音', 'Unlock Audio')}
 					</Button>
 				) : (

@@ -9,7 +9,6 @@ import {
 	Text,
 	toast,
 } from '@nocoo/basalt'
-import { Empty } from '@nocoo/basalt/components/empty'
 import { FilterBar } from '@nocoo/basalt/components/filter-bar'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
 import {
@@ -241,8 +240,8 @@ export function ActionsView({
 
 			<div className="relative -mx-3 min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pt-1 pb-2">
 				{error ? (
-					<LayerCard className="flex min-h-56 items-center justify-center">
-						<Empty
+					<LayerCard className="min-h-56 justify-center">
+						<LayerCard.Empty
 							icon={<ListChecks />}
 							title={t('加载行动待办失败', 'Failed to load actions')}
 							description={error}
@@ -261,8 +260,8 @@ export function ActionsView({
 						</div>
 					</LayerCard>
 				) : groups.length === 0 ? (
-					<LayerCard className="flex min-h-56 items-center justify-center">
-						<Empty
+					<LayerCard className="min-h-56 justify-center">
+						<LayerCard.Empty
 							icon={ownerQuery.trim() || seriesId ? <Search /> : <CheckCircle2 />}
 							title={
 								ownerQuery.trim() || seriesId
@@ -304,7 +303,7 @@ export function ActionsView({
 					<div className="w-full max-w-4xl space-y-basalt-layout pb-basalt-layout">
 						{groups.map((group) => (
 							<LayerCard key={group.meetingId}>
-								<LayerCard.Header divided className="py-basalt-space-lg">
+								<LayerCard.Header divided>
 									<div className="flex min-w-0 flex-1 flex-wrap items-center gap-basalt-space-sm">
 										<LayerCard.Title className="truncate">{group.meetingTitle}</LayerCard.Title>
 										{group.seriesName ? <Badge tone="neutral">{group.seriesName}</Badge> : null}
@@ -320,54 +319,50 @@ export function ActionsView({
 										{t('查看复盘', 'Open Review')}
 									</Button>
 								</LayerCard.Header>
-								<LayerCard.Body className="p-0">
-									<ul className="divide-y divide-basalt-border/70">
-										{group.items.map((item, idx) => {
-											const key = `${item.meetingId}:${item.action.id}`
-											const busy = Boolean(savingKeys[key])
-											return (
-												<li
-													key={`${key}:${idx}`}
-													data-testid="action-row"
-													className="flex items-start gap-basalt-space-md px-basalt-card py-basalt-space-md"
-												>
-													<div className="pt-0.5">
-														<Checkbox
-															aria-label={item.action.text}
-															checked={item.action.done}
-															disabled={busy}
-															onCheckedChange={() => void handleToggle(item)}
-														/>
+								<ul className="divide-y divide-basalt-border/70">
+									{group.items.map((item, idx) => {
+										const key = `${item.meetingId}:${item.action.id}`
+										const busy = Boolean(savingKeys[key])
+										return (
+											<li
+												key={`${key}:${idx}`}
+												data-testid="action-row"
+												className="flex items-start gap-basalt-space-lg px-basalt-card py-basalt-space-lg"
+											>
+												<div className="pt-1">
+													<Checkbox
+														aria-label={item.action.text}
+														checked={item.action.done}
+														disabled={busy}
+														onCheckedChange={() => void handleToggle(item)}
+													/>
+												</div>
+												<div className="min-w-0 flex-1 space-y-1">
+													<Text
+														size="sm"
+														className={
+															item.action.done
+																? 'leading-relaxed text-basalt-muted-foreground line-through'
+																: 'leading-relaxed text-basalt-foreground'
+														}
+													>
+														{item.action.text}
+													</Text>
+													<div className="flex flex-wrap items-center gap-basalt-space-sm">
+														{item.action.owner ? (
+															<InlinePersonTag
+																person={resolveSpeakerDisplay(item.action.owner, [], people).person}
+																fallbackLabel={item.action.owner}
+																onOpenPerson={onOpenPerson}
+															/>
+														) : null}
+														<Badge tone="neutral">{sourceBadgeLabel(item.source)}</Badge>
 													</div>
-													<div className="min-w-0 flex-1 space-y-1">
-														<Text
-															size="sm"
-															className={
-																item.action.done
-																	? 'leading-relaxed text-basalt-muted-foreground line-through'
-																	: 'leading-relaxed text-basalt-foreground'
-															}
-														>
-															{item.action.text}
-														</Text>
-														<div className="flex flex-wrap items-center gap-basalt-space-sm">
-															{item.action.owner ? (
-																<InlinePersonTag
-																	person={
-																		resolveSpeakerDisplay(item.action.owner, [], people).person
-																	}
-																	fallbackLabel={item.action.owner}
-																	onOpenPerson={onOpenPerson}
-																/>
-															) : null}
-															<Badge tone="neutral">{sourceBadgeLabel(item.source)}</Badge>
-														</div>
-													</div>
-												</li>
-											)
-										})}
-									</ul>
-								</LayerCard.Body>
+												</div>
+											</li>
+										)
+									})}
+								</ul>
 							</LayerCard>
 						))}
 					</div>

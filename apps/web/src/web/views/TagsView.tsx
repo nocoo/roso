@@ -1,5 +1,4 @@
 import { Badge, Button, Field, Input, LayerCard, Text, Toolbar } from '@nocoo/basalt'
-import { Empty } from '@nocoo/basalt/components/empty'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
 import { SectionRule } from '@nocoo/basalt/components/section-rule'
 import { TagBadge } from '@nocoo/basalt/components/tag-badge'
@@ -241,7 +240,7 @@ export function TagsView({
 			>
 				<LayerCard>
 					<LayerCard.Header>
-						<div className="min-w-0 space-y-basalt-space-xs">
+						<div className="min-w-0 space-y-basalt-space-sm">
 							<LayerCard.Title>{t('创建共享标签', 'Create Shared Tag')}</LayerCard.Title>
 							<LayerCard.Description>
 								{t(
@@ -266,7 +265,7 @@ export function TagsView({
 										maxLength={32}
 									/>
 								</Field>
-								<div className="flex items-center gap-basalt-space-md">
+								<div className="flex items-center gap-basalt-space-lg">
 									<TagBadge
 										name={nameDraft.trim() || t('标签预览', 'Preview')}
 										color={colorDraft}
@@ -305,16 +304,15 @@ export function TagsView({
 			>
 				<LayerCard>
 					{tags.length === 0 ? (
-						<LayerCard.Body className="flex min-h-56 items-center justify-center">
-							<Empty
-								icon={<Tags />}
-								title={t('还没有任何标签', 'No tags yet')}
-								description={t(
-									'在上方输入名称并挑选颜色即可创建首个共享标签。',
-									'Enter a name and color above to create your first shared tag.',
-								)}
-							/>
-						</LayerCard.Body>
+						<LayerCard.Empty
+							className="min-h-56"
+							icon={<Tags />}
+							title={t('还没有任何标签', 'No tags yet')}
+							description={t(
+								'在上方输入名称并挑选颜色即可创建首个共享标签。',
+								'Enter a name and color above to create your first shared tag.',
+							)}
+						/>
 					) : (
 						<>
 							<LayerCard.Header>
@@ -328,7 +326,7 @@ export function TagsView({
 										return (
 											<li
 												key={tag.id}
-												className="flex flex-wrap items-center justify-between gap-basalt-space-md py-basalt-space-md first:pt-0 last:pb-0"
+												className="flex flex-wrap items-center justify-between gap-basalt-space-lg py-basalt-space-lg first:pt-0 last:pb-0"
 											>
 												<Toolbar aria-label={t(`调整 ${tag.name} 顺序`, `Reorder ${tag.name}`)}>
 													<Toolbar.Button
@@ -346,7 +344,7 @@ export function TagsView({
 												</Toolbar>
 
 												{isEditing ? (
-													<div className="flex min-w-0 flex-1 flex-col gap-basalt-space-md">
+													<div className="flex min-w-0 flex-1 flex-col gap-basalt-space-lg">
 														<div className="flex flex-wrap items-center gap-basalt-space-sm">
 															<Input
 																aria-label={t('编辑标签名称', 'Edit tag name')}
@@ -392,14 +390,14 @@ export function TagsView({
 													</div>
 												) : (
 													<>
-														<div className="flex min-w-0 flex-1 items-center gap-basalt-space-md">
+														<div className="flex min-w-0 flex-1 items-center gap-basalt-space-lg">
 															<TagBadge name={tag.name} color={tag.color} />
 															<Text size="sm" tone="muted">
 																{colorLabels[tag.color]}
 															</Text>
 														</div>
 
-														<div className="flex shrink-0 items-center gap-basalt-space-md">
+														<div className="flex shrink-0 items-center gap-basalt-space-lg">
 															<Button
 																variant="ghost"
 																className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
@@ -458,10 +456,10 @@ export function TagsView({
 				<LayerCard>
 					<LayerCard.Header divided>
 						<form
-							className="flex w-full flex-col gap-basalt-space-md"
+							className="flex w-full flex-col gap-basalt-space-lg"
 							onSubmit={(e) => void handleCreateSeries(e)}
 						>
-							<div className="flex flex-wrap items-center gap-basalt-space-md">
+							<div className="flex flex-wrap items-center gap-basalt-space-lg">
 								<Input
 									aria-label={t('新会议系列名称', 'New meeting series name')}
 									placeholder={t(
@@ -502,17 +500,15 @@ export function TagsView({
 						</form>
 					</LayerCard.Header>
 					{series.length === 0 ? (
-						<LayerCard.Body className="flex min-h-40 items-center justify-center">
-							<Empty
-								size="sm"
-								icon={<Layers />}
-								title={t('还没有会议系列', 'No meeting series yet')}
-								description={t(
-									'在上方创建一个系列，或通过 MCP 同步周期例会时自动归组。',
-									'Create a series above or let MCP group recurring meetings automatically.',
-								)}
-							/>
-						</LayerCard.Body>
+						<LayerCard.Empty
+							className="min-h-40"
+							icon={<Layers />}
+							title={t('还没有会议系列', 'No meeting series yet')}
+							description={t(
+								'在上方创建一个系列，或通过 MCP 同步周期例会时自动归组。',
+								'Create a series above or let MCP group recurring meetings automatically.',
+							)}
+						/>
 					) : (
 						<LayerCard.Body>
 							<ul className="divide-y divide-basalt-border">
@@ -523,10 +519,10 @@ export function TagsView({
 										<li
 											key={item.id}
 											data-testid="series-list-item"
-											className="flex flex-wrap items-center justify-between gap-basalt-space-md py-basalt-space-md first:pt-0 last:pb-0"
+											className="flex flex-wrap items-center justify-between gap-basalt-space-lg py-basalt-space-lg first:pt-0 last:pb-0"
 										>
 											{isEditing ? (
-												<div className="flex w-full flex-col gap-basalt-space-md">
+												<div className="flex w-full flex-col gap-basalt-space-lg">
 													<div className="flex flex-wrap items-center gap-basalt-space-sm">
 														<Input
 															aria-label={t('编辑系列名称', 'Edit series name')}
@@ -571,7 +567,7 @@ export function TagsView({
 												</div>
 											) : (
 												<>
-													<div className="flex min-w-0 flex-1 items-center gap-basalt-space-md">
+													<div className="flex min-w-0 flex-1 items-center gap-basalt-space-lg">
 														<span
 															className="roso-series-pill shrink-0"
 															data-series-color={item.color}

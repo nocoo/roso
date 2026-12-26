@@ -366,9 +366,9 @@ test.describe('Live meeting recording, parallel translation, annotations, entiti
 		expect(turnGeometry.rightClientGap).toBeLessThanOrEqual(1)
 		expect(turnGeometry.paneRightGap).toBeLessThanOrEqual(1)
 
-		// All 3 live panels use flush p-0 LayerCard.Body so scrollports never show top/bottom cutoff gaps
+		// All 3 live panels use flush direct panel bodies so scrollports never show top/bottom cutoff gaps
 		const bodyPaddings = await page
-			.locator('[data-testid="live-columns-grid"] > * > [data-slot="card-body"]')
+			.locator('[data-testid="live-columns-grid"] > * > [data-live-panel-body]')
 			.evaluateAll((bodies) =>
 				bodies.map((el) => {
 					const s = getComputedStyle(el)

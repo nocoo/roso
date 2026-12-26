@@ -241,18 +241,18 @@ const AgentStatusCapsule = memo(function AgentStatusCapsule({
 				</button>
 			</PopoverTrigger>
 			{open ? (
-				<PopoverContent side="bottom" align="center" sideOffset={8} className="w-[320px] p-0">
-					<div className="space-y-basalt-space-md p-basalt-space-lg">
+				<PopoverContent side="bottom" align="center" sideOffset={8} className="w-80 p-0">
+					<div className="space-y-basalt-space-lg p-basalt-space-lg">
 						<div className="flex items-start justify-between gap-basalt-space-sm">
 							<div className="min-w-0">
-								<div className="flex items-center gap-basalt-space-md">
+								<div className="flex items-center gap-basalt-space-lg">
 									<Icon className="size-basalt-icon shrink-0 text-basalt-link" />
 									<Text size="sm" className="truncate font-semibold">
 										{chip.title}
 									</Text>
 								</div>
 								{chip.detail ? (
-									<Text size="xs" tone="muted" className="mt-0.5 truncate">
+									<Text size="xs" tone="muted" className="mt-1 truncate">
 										{chip.detail}
 									</Text>
 								) : null}
@@ -269,7 +269,7 @@ const AgentStatusCapsule = memo(function AgentStatusCapsule({
 									{t('底层模型', 'Model')}
 								</div>
 								<div
-									className="mt-0.5 truncate font-basalt-mono text-basalt-xs font-medium text-basalt-foreground"
+									className="mt-1 truncate font-basalt-mono text-basalt-xs font-medium text-basalt-foreground"
 									title={chip.model}
 								>
 									{chip.model}
@@ -279,7 +279,7 @@ const AgentStatusCapsule = memo(function AgentStatusCapsule({
 								<div className="text-basalt-xs text-basalt-muted-foreground">
 									{t('运行参数', 'Parameters')}
 								</div>
-								<div className="mt-0.5 truncate font-basalt-mono text-basalt-xs font-medium text-basalt-foreground">
+								<div className="mt-1 truncate font-basalt-mono text-basalt-xs font-medium text-basalt-foreground">
 									{chip.meta || chip.statusText}
 								</div>
 							</div>
@@ -287,7 +287,7 @@ const AgentStatusCapsule = memo(function AgentStatusCapsule({
 
 						<Separator />
 
-						<div className="space-y-1.5">
+						<div className="space-y-2">
 							<Text size="xs" tone="muted" className="font-medium">
 								{t('近期执行记录', 'Recent Activity')}
 							</Text>
@@ -299,7 +299,7 @@ const AgentStatusCapsule = memo(function AgentStatusCapsule({
 									)}
 								</div>
 							) : (
-								<div className="-mx-1 max-h-48 space-y-1.5 overflow-y-auto px-1 py-0.5">
+								<div className="-mx-1 max-h-48 space-y-2 overflow-y-auto px-1 py-1">
 									{recentEntries.map((entry) => {
 										const badge = telemetryStatusMeta(entry.status, chip.telemetryKind, locale)
 										return (
@@ -313,7 +313,7 @@ const AgentStatusCapsule = memo(function AgentStatusCapsule({
 														{badge.label}
 													</Badge>
 												</div>
-												<div className="mt-0.5 flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
+												<div className="mt-1 flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
 													<span className="min-w-0 truncate">{entry.detail || entry.model}</span>
 													<span className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums">
 														{typeof entry.latencyMs === 'number' ? `${entry.latencyMs}ms · ` : ''}
@@ -689,7 +689,7 @@ export const LiveCaptionStage = memo(function LiveCaptionStage({
 							))}
 						</div>
 
-						<div className="ml-auto flex shrink-0 items-center gap-1.5">
+						<div className="ml-auto flex shrink-0 items-center gap-2">
 							{overflowCount > 0 ? (
 								<span
 									data-testid="stage-overflow-count"
@@ -779,9 +779,9 @@ export const LiveCaptionStage = memo(function LiveCaptionStage({
 							)}
 						</DialogDescription>
 					</DialogHeader>
-					<div className="mt-basalt-layout space-y-basalt-layout">
+					<div className="space-y-basalt-layout">
 						<Field label={t('开启实时翻译', 'Enable Translation')}>
-							<div className="flex items-center justify-between gap-basalt-space-md rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/30 px-3 py-2">
+							<div className="flex items-center justify-between gap-basalt-space-lg rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/30 px-3 py-2">
 								<Text size="sm" className="font-medium">
 									{translation.enabled
 										? t('已开启实时翻译', 'Live translation enabled')
@@ -820,6 +820,8 @@ export const LiveCaptionStage = memo(function LiveCaptionStage({
 						<Field label={t('翻译范围', 'Scope')}>
 							<SegmentControl
 								aria-label={t('翻译范围', 'Scope')}
+								appearance="surface"
+								fullWidth
 								value={translation.scope}
 								onValueChange={(v) =>
 									onUpdateTranslation({ scope: v as TranslationSettings['scope'] })

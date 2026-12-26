@@ -940,7 +940,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 					side="right"
 					align="end"
 					sideOffset={10}
-					className="roso-console-pop w-[436px] max-w-[calc(100vw-2rem)] p-0"
+					className="roso-console-pop w-108 max-w-[calc(100vw-2rem)] p-0"
 				>
 					<div className="roso-console-pop-inner">
 						<div className="space-y-1">
@@ -1113,7 +1113,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 									{perfView.subsystems.map((item) => (
 										<div key={item.key} className="roso-console-subsys-item">
 											<div className="roso-console-subsys-top">
-												<span className="inline-flex shrink-0 items-center gap-1.5">
+												<span className="inline-flex shrink-0 items-center gap-2">
 													<span
 														aria-hidden="true"
 														className={`roso-console-subsys-dot is-${item.dot}`}
@@ -1151,7 +1151,6 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 												key={kind}
 												size="sm"
 												variant={active ? 'secondary' : 'ghost'}
-												className="h-6 px-2 text-basalt-xs"
 												onClick={() => setFilter(kind)}
 											>
 												{count > 0 ? `${label} ${count}` : label}
@@ -1161,7 +1160,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 								</div>
 
 								{(filter === 'all' || filter === 'atd') && atdStats.total > 0 ? (
-									<div className="flex flex-wrap items-center gap-1.5 rounded-basalt-md bg-basalt-muted/40 px-2.5 py-1.5 text-basalt-xs">
+									<div className="flex flex-wrap items-center gap-2 rounded-basalt-md bg-basalt-muted/40 px-3 py-2 text-basalt-xs">
 										<Scissors className="size-basalt-icon-sm shrink-0 text-basalt-link" />
 										<span className="font-medium text-basalt-foreground">
 											{t('ATD 分段决策', 'ATD Turn Detection')}
@@ -1180,7 +1179,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 									</div>
 								) : null}
 
-								<div className="-mx-1 max-h-[282px] space-y-1.5 overflow-y-auto px-1 py-0.5">
+								<div className="-mx-1 max-h-72 space-y-2 overflow-y-auto px-1 py-1">
 									{filteredEntries.length === 0 ? (
 										<div className="rounded-basalt-md border border-dashed border-basalt-border/80 px-3 py-5 text-center text-basalt-xs text-basalt-muted-foreground">
 											{t(
@@ -1195,7 +1194,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 											return (
 												<div key={entry.id} className="roso-monitor-row">
 													<div className="flex items-center justify-between gap-2">
-														<span className="inline-flex min-w-0 items-center gap-basalt-space-md">
+														<span className="inline-flex min-w-0 items-center gap-basalt-space-lg">
 															<CategoryIcon className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
 															<span className="truncate text-basalt-xs font-medium text-basalt-foreground">
 																{entry.label}
@@ -1206,7 +1205,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 															{badge.text}
 														</Badge>
 													</div>
-													<div className="mt-0.5 flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
+													<div className="mt-1 flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
 														<span className="min-w-0 truncate">
 															{entry.detail || entry.model || CATEGORY_META[entry.kind].label}
 														</span>

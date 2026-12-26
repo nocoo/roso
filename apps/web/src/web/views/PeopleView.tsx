@@ -15,7 +15,6 @@ import {
 	Textarea,
 	toast,
 } from '@nocoo/basalt'
-import { Empty } from '@nocoo/basalt/components/empty'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
 import {
 	Select,
@@ -184,12 +183,12 @@ export function PeopleView({
 			</div>
 
 			<div
-				className="roso-split-scroll -mx-3 -mt-1.5 px-3 pt-1.5 pb-basalt-layout"
+				className="roso-split-scroll -mx-3 -mt-2 px-3 pt-2 pb-basalt-layout"
 				data-testid="people-scroll-body"
 			>
 				{people.length === 0 ? (
-					<LayerCard className="flex min-h-72 items-center justify-center">
-						<Empty
+					<LayerCard className="min-h-72 justify-center">
+						<LayerCard.Empty
 							icon={<Users />}
 							title={t('人物目录暂无记录', 'No people yet')}
 							description={t(
@@ -204,9 +203,8 @@ export function PeopleView({
 						/>
 					</LayerCard>
 				) : filtered.length === 0 ? (
-					<LayerCard className="flex min-h-56 items-center justify-center">
-						<Empty
-							size="sm"
+					<LayerCard className="min-h-56 justify-center">
+						<LayerCard.Empty
 							icon={<Search />}
 							title={t(`未找到匹配「${query}」的人物`, `No people matching "${query}"`)}
 							description={t(
@@ -222,7 +220,7 @@ export function PeopleView({
 					</LayerCard>
 				) : (
 					<div
-						className="grid grid-cols-1 gap-basalt-space-md md:grid-cols-2 xl:grid-cols-3"
+						className="grid grid-cols-1 gap-basalt-layout md:grid-cols-2 xl:grid-cols-3"
 						data-testid="people-grid"
 					>
 						{filtered.map((person) => {
@@ -231,14 +229,14 @@ export function PeopleView({
 							return (
 								<LayerCard
 									key={person.id}
+									outlined={isHighlighted}
 									data-testid="person-directory-card"
 									data-person-id={person.id}
-									className={`flex flex-col justify-between gap-basalt-space-sm transition-shadow ${
-										isHighlighted ? 'ring-2 ring-basalt-link' : ''
-									}`}
+									data-highlighted={isHighlighted || undefined}
+									className="flex flex-col justify-between gap-basalt-space-sm"
 								>
 									<div className="space-y-basalt-space-sm">
-										<div className="flex items-start gap-basalt-space-md">
+										<div className="flex items-start gap-basalt-space-lg">
 											<PersonHoverCard person={person}>
 												<button
 													type="button"
@@ -257,7 +255,7 @@ export function PeopleView({
 											</PersonHoverCard>
 
 											<div className="min-w-0 flex-1 space-y-1">
-												<div className="flex items-center gap-1.5">
+												<div className="flex items-center gap-2">
 													<Text size="sm" bold className="truncate">
 														{person.name}
 													</Text>
@@ -288,7 +286,7 @@ export function PeopleView({
 									</div>
 
 									<div className="flex items-center justify-between gap-basalt-space-sm border-t border-basalt-border/65 pt-basalt-space-sm">
-										<div className="flex min-w-0 flex-wrap items-center gap-x-basalt-space-md gap-y-0.5 text-basalt-xs text-basalt-muted-foreground">
+										<div className="flex min-w-0 flex-wrap items-center gap-x-basalt-space-lg gap-y-1 text-basalt-xs text-basalt-muted-foreground">
 											<span className="inline-flex items-center gap-1 whitespace-nowrap font-basalt-mono tabular-nums">
 												<CalendarDays className="size-3 shrink-0" />
 												{t(`${person.meetingCount ?? 0} 场`, `${person.meetingCount ?? 0} mtgs`)}
@@ -301,7 +299,7 @@ export function PeopleView({
 											) : null}
 										</div>
 
-										<div className="-my-basalt-space-sm -mr-basalt-space-md flex shrink-0 items-center">
+										<div className="-my-basalt-space-sm -mr-basalt-space-lg flex shrink-0 items-center">
 											<Button
 												size="icon-sm"
 												variant="ghost"
@@ -578,12 +576,7 @@ function PersonEditorDialog({
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
-			<DialogContent
-				size="lg"
-				closeLabel={t('关闭', 'Close')}
-				data-testid="person-editor-dialog"
-				className="max-h-[88vh] overflow-y-auto"
-			>
+			<DialogContent size="lg" closeLabel={t('关闭', 'Close')} data-testid="person-editor-dialog">
 				<form onSubmit={(e) => void handleSubmit(e)} className="space-y-basalt-layout">
 					<DialogHeader>
 						<DialogTitle>
@@ -599,8 +592,8 @@ function PersonEditorDialog({
 						</DialogDescription>
 					</DialogHeader>
 
-					<div className="space-y-basalt-space-md">
-						<div className="flex flex-wrap items-center gap-basalt-space-md rounded-basalt-md border border-basalt-border/75 bg-basalt-muted/20 p-basalt-space-md">
+					<div className="space-y-basalt-space-lg">
+						<div className="flex flex-wrap items-center gap-basalt-space-lg rounded-basalt-md border border-basalt-border/75 bg-basalt-muted/20 p-basalt-space-lg">
 							<PersonAvatar
 								name={name || '?'}
 								avatar={avatarCleared ? undefined : avatarPreview || avatarUrl || undefined}
@@ -609,8 +602,8 @@ function PersonEditorDialog({
 								color={color}
 								size="xl"
 							/>
-							<div className="min-w-0 flex-1 space-y-1.5">
-								<div className="flex flex-wrap items-center gap-basalt-space-xs">
+							<div className="min-w-0 flex-1 space-y-2">
+								<div className="flex flex-wrap items-center gap-basalt-space-sm">
 									<input
 										ref={fileInputRef}
 										type="file"
@@ -660,7 +653,7 @@ function PersonEditorDialog({
 							</div>
 						</div>
 
-						<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
+						<div className="grid grid-cols-1 gap-basalt-space-lg sm:grid-cols-2">
 							<Field label={t('姓名', 'Name')} required>
 								<Input
 									aria-label={t('人物姓名', 'Person name')}
@@ -680,7 +673,7 @@ function PersonEditorDialog({
 							</Field>
 						</div>
 
-						<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
+						<div className="grid grid-cols-1 gap-basalt-space-lg sm:grid-cols-2">
 							<Field label={t('邮箱（跨会去重主键）', 'Email (dedup key)')}>
 								<Input
 									aria-label={t('人物邮箱', 'Person email')}
@@ -718,7 +711,7 @@ function PersonEditorDialog({
 								<button
 									type="button"
 									onClick={() => setColor(null)}
-									className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-basalt-xs font-medium transition-colors ${
+									className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-basalt-xs font-medium transition-colors ${
 										color === null
 											? 'border-basalt-link bg-basalt-link/10 text-basalt-link'
 											: 'border-basalt-border text-basalt-muted-foreground hover:text-basalt-foreground'

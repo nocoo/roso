@@ -211,7 +211,7 @@ const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
 					</Badge>
 				) : null}
 				{variant === 'review' ? (
-					<div className="ml-auto flex shrink-0 items-center gap-0.5">
+					<div className="ml-auto flex shrink-0 items-center gap-1">
 						<Button
 							size="sm"
 							variant="ghost"
@@ -671,7 +671,7 @@ export const VirtualTranscriptList = memo(
 					onMouseUp={onMouseUp}
 					role="document"
 					data-testid={`virtual-transcript-${variant}`}
-					className={`min-h-0 flex-1 overflow-y-auto pb-basalt-space-md ${
+					className={`min-h-0 flex-1 overflow-y-auto pb-basalt-space-lg ${
 						turns.length === 0 && !headerSlot ? 'flex flex-col justify-center px-basalt-card' : ''
 					} ${scrollClassName}`}
 				>
@@ -719,12 +719,7 @@ export const VirtualTranscriptList = memo(
 										}}
 									/>
 								</PopoverTrigger>
-								<PopoverContent
-									side="bottom"
-									align="start"
-									sideOffset={6}
-									className="w-[332px] p-0"
-								>
+								<PopoverContent side="bottom" align="start" sideOffset={6} className="w-84 p-0">
 									<SpeakerAssignPopoverBody
 										mode={assignMode}
 										track={assignOverlay.turn.track}

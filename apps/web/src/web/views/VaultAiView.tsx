@@ -156,7 +156,7 @@ const VaultAiThreadRow = memo(function VaultAiThreadRow({
 				className="min-w-0 flex-1 text-left focus-visible:outline-none"
 				onClick={() => onSelect(th.id)}
 			>
-				<div className="flex items-center gap-basalt-space-md">
+				<div className="flex items-center gap-basalt-space-lg">
 					{th.pinned ? (
 						<Pin className="size-basalt-icon-sm shrink-0 text-basalt-link" aria-hidden="true" />
 					) : (
@@ -177,11 +177,11 @@ const VaultAiThreadRow = memo(function VaultAiThreadRow({
 					</span>
 				</div>
 				{cleanPreview ? (
-					<p className="mt-1.5 line-clamp-1 text-basalt-xs text-basalt-muted-foreground">
+					<p className="mt-2 line-clamp-1 text-basalt-xs text-basalt-muted-foreground">
 						{cleanPreview}
 					</p>
 				) : null}
-				<div className="mt-1.5 flex items-center gap-1.5 text-basalt-xs text-basalt-muted-foreground">
+				<div className="mt-2 flex items-center gap-2 text-basalt-xs text-basalt-muted-foreground">
 					<span>{getVaultAiModeLabel(th.mode, locale)}</span>
 					<span aria-hidden="true">·</span>
 					<span className="tabular-nums">
@@ -270,8 +270,8 @@ const VaultAiMessageBubble = memo(function VaultAiMessageBubble({
 				}`}
 				data-testid="vault-ai-user-message"
 			>
-				<div className="max-w-[82%] rounded-basalt-lg bg-basalt-well px-basalt-card py-basalt-card-sm ring-1 ring-basalt-border/75">
-					<div className="mb-basalt-space-xs flex items-center justify-end gap-basalt-space-sm text-basalt-xs text-basalt-muted-foreground">
+				<div className="max-w-4/5 rounded-basalt-lg bg-basalt-well px-basalt-card py-basalt-card-sm ring-1 ring-basalt-border/75">
+					<div className="mb-basalt-space-sm flex items-center justify-end gap-basalt-space-sm text-basalt-xs text-basalt-muted-foreground">
 						<span>{getVaultAiModeLabel(msg.mode, locale)}</span>
 						<span aria-hidden="true">·</span>
 						<span className="tabular-nums">{formatThreadTime(msg.createdAt, locale)}</span>
@@ -285,10 +285,10 @@ const VaultAiMessageBubble = memo(function VaultAiMessageBubble({
 	}
 
 	return (
-		<article data-testid="vault-ai-assistant-message" className="space-y-basalt-space-md">
+		<article data-testid="vault-ai-assistant-message" className="space-y-basalt-space-lg">
 			<div className="flex flex-wrap items-center justify-between gap-basalt-space-sm">
 				<div className="flex flex-wrap items-center gap-basalt-space-sm">
-					<span className="inline-flex items-center gap-1.5 text-basalt-xs font-semibold text-basalt-link">
+					<span className="inline-flex items-center gap-2 text-basalt-xs font-semibold text-basalt-link">
 						<Sparkles className="size-basalt-icon-sm" aria-hidden="true" />
 						{t('Rosō 知识库 AI', 'Rosō Vault AI')}
 					</span>
@@ -309,11 +309,11 @@ const VaultAiMessageBubble = memo(function VaultAiMessageBubble({
 			</div>
 
 			{msg.toolTrace.length > 0 ? (
-				<div className="rounded-basalt-md bg-basalt-well px-basalt-space-md py-basalt-space-xs">
+				<div className="rounded-basalt-md bg-basalt-well px-basalt-space-lg py-basalt-space-sm">
 					<button
 						type="button"
 						data-testid="vault-ai-trace-toggle"
-						className="flex w-full items-center gap-1.5 py-0.5 text-left text-basalt-xs text-basalt-muted-foreground hover:text-basalt-foreground"
+						className="flex w-full items-center gap-2 py-1 text-left text-basalt-xs text-basalt-muted-foreground hover:text-basalt-foreground"
 						onClick={() => onToggleTrace(msg.id)}
 					>
 						{traceOpen ? (
@@ -330,9 +330,9 @@ const VaultAiMessageBubble = memo(function VaultAiMessageBubble({
 						</span>
 					</button>
 					{traceOpen ? (
-						<ul className="mt-basalt-space-xs space-y-basalt-space-xs border-t border-basalt-border/60 pt-basalt-space-xs text-basalt-xs text-basalt-muted-foreground">
+						<ul className="mt-basalt-space-sm space-y-basalt-space-sm border-t border-basalt-border/60 pt-basalt-space-sm text-basalt-xs text-basalt-muted-foreground">
 							{msg.toolTrace.map((step, idx) => (
-								<li key={`${msg.id}-step-${idx}`} className="flex items-center gap-1.5">
+								<li key={`${msg.id}-step-${idx}`} className="flex items-center gap-2">
 									<span className="font-basalt-mono text-basalt-xs text-basalt-link">
 										{idx + 1}.
 									</span>
@@ -349,7 +349,7 @@ const VaultAiMessageBubble = memo(function VaultAiMessageBubble({
 			</div>
 
 			{msg.citations.length > 0 ? (
-				<div className="space-y-basalt-space-xs pt-basalt-space-xs">
+				<div className="space-y-basalt-space-sm pt-basalt-space-sm">
 					<div className="text-basalt-xs font-medium text-basalt-muted-foreground">
 						{t(
 							`引用来源（${msg.citations.length} 场会议 · 点击直达复盘）`,
@@ -363,15 +363,15 @@ const VaultAiMessageBubble = memo(function VaultAiMessageBubble({
 								type="button"
 								data-testid="vault-ai-citation-btn"
 								onClick={() => onOpenCitation(c)}
-								className="inline-flex max-w-full items-center gap-1.5 rounded-basalt-md border border-basalt-border/80 bg-basalt-well px-2.5 py-1 text-left text-basalt-xs text-basalt-foreground transition-colors hover:border-basalt-link/60 hover:bg-basalt-hover hover:text-basalt-link"
+								className="inline-flex max-w-full items-center gap-2 rounded-basalt-md border border-basalt-border/80 bg-basalt-well px-3 py-1 text-left text-basalt-xs text-basalt-foreground transition-colors hover:border-basalt-link/60 hover:bg-basalt-hover hover:text-basalt-link"
 								title={c.excerpt || c.title}
 							>
-								<span className="max-w-[16rem] truncate font-medium">{c.title}</span>
+								<span className="max-w-64 truncate font-medium">{c.title}</span>
 								<span className="shrink-0 font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
 									{c.createdAt.slice(5, 10)}
 								</span>
 								{c.turnAt ? (
-									<span className="inline-flex shrink-0 items-center gap-0.5 rounded-basalt-sm bg-basalt-selected px-1.5 py-0.5 font-basalt-mono text-[10px] text-basalt-link">
+									<span className="inline-flex shrink-0 items-center gap-1 rounded-basalt-sm bg-basalt-selected px-2 py-1 font-basalt-mono text-basalt-xs text-basalt-link">
 										<Clock className="size-2.5" />
 										{c.turnAt}
 									</span>
@@ -382,7 +382,7 @@ const VaultAiMessageBubble = memo(function VaultAiMessageBubble({
 				</div>
 			) : null}
 
-			<div className="flex flex-wrap items-center gap-basalt-space-xs pt-basalt-space-xs">
+			<div className="flex flex-wrap items-center gap-basalt-space-sm pt-basalt-space-sm">
 				<Button
 					size="sm"
 					variant="ghost"
@@ -823,7 +823,7 @@ export function VaultAiView({
 					</span>
 				}
 				actions={
-					<div className="flex flex-wrap items-center gap-basalt-space-md">
+					<div className="flex flex-wrap items-center gap-basalt-space-lg">
 						{activeThread ? renderSyncStatusBadge(activeThread.syncStatus) : null}
 						{activeThread && activeThread.messages.length > 0 ? (
 							<Button
@@ -854,8 +854,8 @@ export function VaultAiView({
 						divided
 						className="flex-col items-stretch justify-start gap-basalt-card-sm"
 					>
-						<div className="flex items-center justify-between gap-basalt-space-md">
-							<div className="flex items-center gap-basalt-space-md">
+						<div className="flex items-center justify-between gap-basalt-space-lg">
+							<div className="flex items-center gap-basalt-space-lg">
 								<LayerCard.Title>{t('历史对话', 'History')}</LayerCard.Title>
 								<Badge tone="neutral">{threads.length}</Badge>
 							</div>
@@ -882,7 +882,7 @@ export function VaultAiView({
 						</div>
 					</LayerCard.Header>
 
-					<LayerCard.Body className="roso-split-scroll p-basalt-card-sm">
+					<LayerCard.Body className="roso-split-scroll">
 						{filteredThreads.length === 0 ? (
 							<div className="flex h-full min-h-32 items-center justify-center px-basalt-card-sm text-center">
 								<Text size="sm" tone="muted">
@@ -897,8 +897,8 @@ export function VaultAiView({
 						) : (
 							<div className="space-y-basalt-space-lg">
 								{pinnedThreads.length > 0 ? (
-									<div className="space-y-basalt-space-xs">
-										<div className="px-basalt-space-md text-basalt-xs font-medium text-basalt-muted-foreground">
+									<div className="space-y-basalt-space-sm">
+										<div className="px-basalt-space-lg text-basalt-xs font-medium text-basalt-muted-foreground">
 											{t('置顶对话', 'Pinned')}
 										</div>
 										{pinnedThreads.map((th) => (
@@ -917,9 +917,9 @@ export function VaultAiView({
 									</div>
 								) : null}
 								{recentThreads.length > 0 ? (
-									<div className="space-y-basalt-space-xs">
+									<div className="space-y-basalt-space-sm">
 										{pinnedThreads.length > 0 ? (
-											<div className="px-basalt-space-md text-basalt-xs font-medium text-basalt-muted-foreground">
+											<div className="px-basalt-space-lg text-basalt-xs font-medium text-basalt-muted-foreground">
 												{t('最近对话', 'Recent')}
 											</div>
 										) : null}
@@ -969,7 +969,8 @@ export function VaultAiView({
 									onValueChange={(v) => handleEffortChange(v as ReasoningEffort)}
 								>
 									<SelectTrigger
-										className="h-8 w-auto min-w-[7.25rem] text-basalt-xs"
+										size="sm"
+										className="w-auto min-w-28"
 										aria-label={t('推理深度', 'Reasoning effort')}
 									>
 										<SelectValue />
@@ -987,7 +988,7 @@ export function VaultAiView({
 									icon={<SlidersHorizontal />}
 									data-testid="vault-ai-scope-toggle"
 									title={scopeSummary}
-									className="h-8 shrink-0 whitespace-nowrap"
+									className="shrink-0 whitespace-nowrap"
 									onClick={() => setScopeExpanded((prev) => !prev)}
 								>
 									{t('检索范围', 'Scope')}
@@ -1002,7 +1003,7 @@ export function VaultAiView({
 								</Button>
 
 								{activeThread ? (
-									<div className="flex items-center gap-basalt-space-xs border-l border-basalt-border/70 pl-basalt-space-lg">
+									<div className="flex items-center gap-basalt-space-sm border-l border-basalt-border/70 pl-basalt-space-lg">
 										<Button
 											size="icon-sm"
 											variant="ghost"
@@ -1042,7 +1043,8 @@ export function VaultAiView({
 										}
 									>
 										<SelectTrigger
-											className="h-8 w-auto min-w-[7rem] text-basalt-xs"
+											size="sm"
+											className="w-auto min-w-28"
 											aria-label={t('时间范围', 'Time range')}
 										>
 											<SelectValue />
@@ -1065,7 +1067,8 @@ export function VaultAiView({
 										}
 									>
 										<SelectTrigger
-											className="h-8 w-auto min-w-[7.5rem] text-basalt-xs"
+											size="sm"
+											className="w-auto min-w-32"
 											aria-label={t('按场景筛选', 'Filter by scene')}
 										>
 											<SelectValue />
@@ -1091,7 +1094,8 @@ export function VaultAiView({
 											}
 										>
 											<SelectTrigger
-												className="h-8 w-auto min-w-[8rem] text-basalt-xs"
+												size="sm"
+												className="w-auto min-w-32"
 												aria-label={t('按系列筛选', 'Filter by series')}
 											>
 												<SelectValue />
@@ -1112,7 +1116,7 @@ export function VaultAiView({
 										variant={draftScope.meetingIds.length > 0 ? 'secondary' : 'outline'}
 										icon={<ListChecks />}
 										data-testid="vault-ai-pick-meetings-btn"
-										className="h-8 shrink-0 whitespace-nowrap"
+										className="shrink-0 whitespace-nowrap"
 										onClick={() => setMeetingPickerOpen(true)}
 									>
 										{draftScope.meetingIds.length > 0
@@ -1128,7 +1132,7 @@ export function VaultAiView({
 											size="sm"
 											variant="ghost"
 											icon={<X />}
-											className="h-8 shrink-0"
+											className="shrink-0"
 											onClick={() => handleScopeChange(EMPTY_VAULT_AI_SCOPE)}
 										>
 											{t('重置范围', 'Reset')}
@@ -1146,9 +1150,10 @@ export function VaultAiView({
 											return (
 												<Toggle
 													key={tag.id}
+													size="sm"
 													variant="outline"
 													pressed={active}
-													className="h-7 gap-1.5 px-2 text-basalt-xs"
+													className="gap-basalt-control-gap"
 													onPressedChange={() => {
 														const nextTagIds = active
 															? draftScope.tagIds.filter((id) => id !== tag.id)
@@ -1209,7 +1214,7 @@ export function VaultAiView({
 													</span>
 													<ArrowRight className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-basalt-link" />
 												</div>
-												<span className="mt-basalt-space-md text-basalt-xs leading-relaxed text-basalt-muted-foreground">
+												<span className="mt-basalt-space-lg text-basalt-xs leading-relaxed text-basalt-muted-foreground">
 													{item.description}
 												</span>
 											</button>
@@ -1246,14 +1251,14 @@ export function VaultAiView({
 														: ''
 												}`}
 											>
-												<div className="max-w-[82%] rounded-basalt-lg bg-basalt-well px-basalt-card py-basalt-card-sm ring-1 ring-basalt-border/75">
+												<div className="max-w-4/5 rounded-basalt-lg bg-basalt-well px-basalt-card py-basalt-card-sm ring-1 ring-basalt-border/75">
 													<div className="whitespace-pre-wrap text-basalt-base text-basalt-foreground">
 														{pendingQuestion}
 													</div>
 												</div>
 											</div>
 										) : null}
-										<div className="flex items-center gap-basalt-space-md rounded-basalt-md bg-basalt-well px-basalt-card py-basalt-card-sm">
+										<div className="flex items-center gap-basalt-space-lg rounded-basalt-md bg-basalt-well px-basalt-card py-basalt-card-sm">
 											<Spinner size="sm" />
 											<Text size="sm" tone="muted">
 												{t(
@@ -1271,7 +1276,7 @@ export function VaultAiView({
 					</LayerCard.Body>
 
 					{/* Integrated Bottom Composer Dock — native LayerCard.Footer */}
-					<LayerCard.Footer className="flex-nowrap items-end justify-start gap-basalt-space-lg py-basalt-card-sm">
+					<LayerCard.Footer className="flex-nowrap items-end justify-start gap-basalt-space-lg">
 						<Textarea
 							rows={1}
 							autoResize
@@ -1299,7 +1304,7 @@ export function VaultAiView({
 											: t('向知识库 AI 提问…', 'Ask Vault AI…')
 							}
 							disabled={sending || meetings.length === 0}
-							className="min-h-basalt-control flex-1 resize-none py-basalt-space-md"
+							className="min-h-basalt-control flex-1 resize-none"
 						/>
 						<Button
 							icon={<Send />}
@@ -1320,7 +1325,7 @@ export function VaultAiView({
 				<DialogContent
 					size="lg"
 					closeLabel={t('关闭', 'Close')}
-					className="flex max-h-[80vh] flex-col gap-basalt-space-md"
+					className="flex flex-col overflow-hidden"
 				>
 					<DialogHeader>
 						<DialogTitle>{t('指定分析会议范围', 'Pick Meetings for Scope')}</DialogTitle>
@@ -1343,14 +1348,14 @@ export function VaultAiView({
 							className="pl-8"
 						/>
 					</div>
-					<div className="min-h-0 flex-1 overflow-y-auto rounded-basalt-md border border-basalt-border/75 p-basalt-space-xs">
+					<div className="min-h-0 flex-1 overflow-y-auto rounded-basalt-md border border-basalt-border/75 p-basalt-space-sm">
 						{pickerMeetings.length === 0 ? (
 							<Empty
 								title={t('没有匹配的会议', 'No matching meetings')}
 								description={t('换一个关键词试试', 'Try a different keyword')}
 							/>
 						) : (
-							<div className="space-y-basalt-space-xs">
+							<div className="space-y-basalt-space-sm">
 								{pickerMeetings.map((m) => {
 									const checked = draftScopeMeetingIdSet.has(m.id)
 									const toggleMeeting = () => {
@@ -1362,7 +1367,7 @@ export function VaultAiView({
 									return (
 										<div
 											key={m.id}
-											className="flex items-center gap-basalt-space-md rounded-basalt-sm px-basalt-space-sm py-basalt-space-xs hover:bg-basalt-hover"
+											className="flex items-center gap-basalt-space-lg rounded-basalt-sm p-basalt-space-sm hover:bg-basalt-hover"
 										>
 											<Checkbox
 												aria-label={t(`选择 ${m.title}`, `Select ${m.title}`)}
@@ -1377,7 +1382,7 @@ export function VaultAiView({
 												<div className="truncate text-basalt-sm font-medium text-basalt-foreground">
 													{m.title}
 												</div>
-												<div className="flex items-center gap-1.5 text-basalt-xs text-basalt-muted-foreground">
+												<div className="flex items-center gap-2 text-basalt-xs text-basalt-muted-foreground">
 													<span>{m.createdAt.slice(0, 10)}</span>
 													<span>·</span>
 													<span>{getSceneLabel(m.scene, locale)}</span>

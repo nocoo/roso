@@ -15,8 +15,8 @@ import {
 export type PersonAvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl'
 
 const SIZE_CLASSES: Record<PersonAvatarSize, { root: string; text: string }> = {
-	xs: { root: 'size-[18px]', text: 'text-[9px]' },
-	sm: { root: 'size-6', text: 'text-[10px]' },
+	xs: { root: 'size-5', text: 'text-basalt-xs' },
+	sm: { root: 'size-6', text: 'text-basalt-xs' },
 	md: { root: 'size-8', text: 'text-basalt-xs' },
 	lg: { root: 'size-10', text: 'text-basalt-sm' },
 	xl: { root: 'size-12', text: 'text-basalt-base' },
@@ -89,7 +89,7 @@ export function PersonHoverCardBody({
 
 	return (
 		<div className="space-y-basalt-space-sm">
-			<div className="flex items-start gap-basalt-space-md">
+			<div className="flex items-start gap-basalt-space-lg">
 				<PersonAvatar
 					name={resolved.name}
 					avatar={resolved.avatar}
@@ -99,7 +99,7 @@ export function PersonHoverCardBody({
 					size="lg"
 				/>
 				<div className="min-w-0 flex-1 space-y-1">
-					<div className="flex flex-wrap items-center gap-1.5">
+					<div className="flex flex-wrap items-center gap-2">
 						<Text size="sm" bold className="truncate">
 							{resolved.name}
 						</Text>
@@ -125,14 +125,14 @@ export function PersonHoverCardBody({
 			{resolved.background ? (
 				<Text
 					size="xs"
-					className="block whitespace-pre-wrap break-words rounded-basalt-sm bg-basalt-muted/35 px-basalt-space-sm py-basalt-space-xs leading-relaxed text-basalt-foreground/90"
+					className="block whitespace-pre-wrap break-words rounded-basalt-sm bg-basalt-muted/35 p-basalt-space-sm leading-relaxed text-basalt-foreground/90"
 				>
 					{resolved.background}
 				</Text>
 			) : null}
 
 			<div className="flex flex-wrap items-center justify-between gap-basalt-space-sm border-t border-basalt-border/70 pt-basalt-space-sm text-basalt-xs text-basalt-muted-foreground">
-				<div className="flex min-w-0 flex-col gap-0.5">
+				<div className="flex min-w-0 flex-col gap-1">
 					{resolved.email ? (
 						<span className="inline-flex min-w-0 items-center gap-1 font-basalt-mono">
 							<Mail className="size-3 shrink-0" />
@@ -239,7 +239,7 @@ export const InlinePersonTag = memo(function InlinePersonTag({
 	const chip = (
 		<span
 			data-testid="inline-person-tag"
-			className={`inline-flex max-w-44 shrink-0 items-center gap-1.5 rounded-full border border-basalt-border/70 bg-basalt-muted/45 py-0.5 pr-2 pl-0.5 text-basalt-xs font-medium text-basalt-foreground ${className}`}
+			className={`inline-flex max-w-44 shrink-0 items-center gap-2 rounded-full border border-basalt-border/70 bg-basalt-muted/45 py-1 pr-2 pl-1 text-basalt-xs font-medium text-basalt-foreground ${className}`}
 		>
 			<PersonAvatar
 				name={person.name}

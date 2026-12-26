@@ -899,7 +899,7 @@ export function LiveView({
 								aria-label={t('返回', 'Back')}
 								title={t('返回上一页', 'Go back')}
 								data-testid="page-back-button"
-								className="mt-0.5 shrink-0 text-basalt-muted-foreground hover:text-basalt-foreground"
+								className="mt-1 shrink-0 text-basalt-muted-foreground hover:text-basalt-foreground"
 								onClick={onBack}
 							/>
 							<span className="min-w-0 break-words">{meeting.title}</span>
@@ -1000,7 +1000,7 @@ export function LiveView({
 				className="roso-live-grid"
 			>
 				<LayerCard className="roso-live-pane">
-					<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
+					<LayerCard.Header divided className="min-h-16 shrink-0 gap-basalt-space-sm">
 						<LayerCard.Title className="shrink-0">
 							{t('实时转录', 'Live Transcript')}
 						</LayerCard.Title>
@@ -1021,7 +1021,7 @@ export function LiveView({
 							</Button>
 						) : null}
 					</LayerCard.Header>
-					<LayerCard.Body className="flex min-h-0 flex-1 flex-col p-0">
+					<div data-live-panel-body="" className="flex min-h-0 flex-1 flex-col">
 						<div className="roso-transcript-shell flex min-h-0 flex-1">
 							<MeetingTimelineRail
 								model={timelineModel}
@@ -1065,11 +1065,11 @@ export function LiveView({
 								onQuickNote={handleQuickTranscriptNote}
 							/>
 						</div>
-					</LayerCard.Body>
+					</div>
 				</LayerCard>
 
 				<LayerCard className="roso-live-pane">
-					<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
+					<LayerCard.Header divided className="min-h-16 shrink-0 gap-basalt-space-sm">
 						<LayerCard.Title title={t('实时纪要 · AI 单一写入', 'Live notes · AI single-writer')}>
 							Live Workspace
 						</LayerCard.Title>
@@ -1082,7 +1082,7 @@ export function LiveView({
 							</Badge>
 						) : null}
 					</LayerCard.Header>
-					<LayerCard.Body className="flex min-h-0 flex-1 flex-col p-0">
+					<div data-live-panel-body="" className="flex min-h-0 flex-1 flex-col">
 						<div
 							ref={workspaceScrollRef}
 							onScroll={handleWorkspaceScroll}
@@ -1105,12 +1105,12 @@ export function LiveView({
 								onOpenPerson={onOpenPerson}
 							/>
 						</div>
-					</LayerCard.Body>
+					</div>
 				</LayerCard>
 
 				{railCollapsed ? null : (
 					<LayerCard className="roso-live-rail-card">
-						<LayerCard.Header divided className="h-14 shrink-0 gap-basalt-space-sm py-0">
+						<LayerCard.Header divided className="min-h-16 shrink-0 gap-basalt-space-sm">
 							<LayerCard.Title className="shrink-0 whitespace-nowrap">
 								{rail === 'notes' ? t('批注', 'Notes') : 'Rosō AI'}
 							</LayerCard.Title>
@@ -1296,7 +1296,7 @@ const IdleWarningBanner = memo(function IdleWarningBanner({
 
 	return (
 		<div role="alert" data-testid="idle-warning-banner" className="roso-idle-banner">
-			<div className="flex min-w-0 items-center gap-basalt-space-md">
+			<div className="flex min-w-0 items-center gap-basalt-space-lg">
 				<AlertTriangle className="size-basalt-icon-lg shrink-0 text-basalt-warning" />
 				<Text size="sm" className="min-w-0 truncate">
 					{isEn ? (
@@ -1401,7 +1401,7 @@ const AutoEndPromptDialog = memo(function AutoEndPromptDialog({
 		>
 			<DialogContent size="md" showCloseButton={false} data-testid="auto-end-dialog">
 				<DialogHeader>
-					<DialogTitle className="flex items-center gap-basalt-space-md">
+					<DialogTitle className="flex items-center gap-basalt-space-lg">
 						<Sparkles className="size-basalt-icon-lg shrink-0 text-basalt-link" />
 						<span>{t('检测到会议似乎已结束', 'Meeting Seems to Have Ended')}</span>
 					</DialogTitle>
@@ -1420,8 +1420,8 @@ const AutoEndPromptDialog = memo(function AutoEndPromptDialog({
 						)}
 					</DialogDescription>
 				</DialogHeader>
-				<div className="space-y-basalt-space-md">
-					<div className="rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/45 px-basalt-space-lg py-basalt-space-md">
+				<div className="space-y-basalt-space-lg">
+					<div className="rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/45 px-basalt-space-lg py-basalt-space-lg">
 						<Text size="xs" tone="muted">
 							{t('AI 判断依据', 'AI Detection Reason')}
 						</Text>
@@ -1573,7 +1573,7 @@ const LiveAttendeesBar = memo(function LiveAttendeesBar({
 	}
 
 	return (
-		<div className="flex shrink-0 items-center gap-1.5" data-testid="live-attendees-bar">
+		<div className="flex shrink-0 items-center gap-2" data-testid="live-attendees-bar">
 			{preview.length > 0 ? (
 				<div className="roso-attendees-anchor" ref={anchorRef}>
 					<button
@@ -1612,7 +1612,7 @@ const LiveAttendeesBar = memo(function LiveAttendeesBar({
 								)
 							})}
 							{overflowCount > 0 ? (
-								<span className="inline-flex size-6 items-center justify-center rounded-full bg-basalt-muted text-[10px] font-medium text-basalt-muted-foreground ring-2 ring-basalt-card">
+								<span className="inline-flex size-6 items-center justify-center rounded-full bg-basalt-muted text-basalt-xs font-medium text-basalt-muted-foreground ring-2 ring-basalt-card">
 									+{overflowCount}
 								</span>
 							) : null}
@@ -1701,7 +1701,7 @@ const LiveAttendeesBar = memo(function LiveAttendeesBar({
 						</Button>
 					</PopoverTrigger>
 					<PopoverContent side="bottom" align="end" sideOffset={8} className="w-80 p-0">
-						<div className="space-y-basalt-space-sm p-basalt-space-md">
+						<div className="space-y-basalt-space-sm p-basalt-space-lg">
 							<div className="flex items-center justify-between gap-2">
 								<Text size="sm" bold>
 									{t('关联本场参会人', 'Link Attendees')}
@@ -1715,7 +1715,7 @@ const LiveAttendeesBar = memo(function LiveAttendeesBar({
 								value={query}
 								onChange={(e) => setQuery(e.target.value)}
 							/>
-							<div className="-mx-1 max-h-60 space-y-1 overflow-y-auto px-1 py-0.5">
+							<div className="-mx-1 max-h-60 space-y-1 overflow-y-auto px-1 py-1">
 								{visiblePeople.length === 0 ? (
 									<Text size="xs" tone="muted" className="block py-3 text-center">
 										{t('暂无匹配人物', 'No matching people')}
@@ -1746,7 +1746,7 @@ const LiveAttendeesBar = memo(function LiveAttendeesBar({
 														{person.name}
 													</div>
 													{person.title ? (
-														<div className="truncate text-[11px] text-basalt-muted-foreground">
+														<div className="truncate text-basalt-xs text-basalt-muted-foreground">
 															{person.title}
 														</div>
 													) : null}
@@ -1999,7 +1999,7 @@ const MeetingTimelineRail = memo(function MeetingTimelineRail({
 							className="roso-rail-tooltip"
 							style={{ top: `${Math.max(8, Math.min(92, activeRatio * 100))}%` }}
 						>
-							<div className="flex items-center gap-1.5">
+							<div className="flex items-center gap-2">
 								<span className="font-basalt-mono text-basalt-xs font-semibold tabular-nums text-basalt-foreground">
 									{formatDurationClock(Math.round(activeMs / 1000))}
 								</span>
@@ -2022,7 +2022,7 @@ const MeetingTimelineRail = memo(function MeetingTimelineRail({
 														size="xs"
 													/>
 												) : null}
-												<span className="max-w-[110px] truncate">{binDisplay.displayName}</span>
+												<span className="max-w-28 truncate">{binDisplay.displayName}</span>
 											</span>
 										)
 									})()
@@ -2033,7 +2033,7 @@ const MeetingTimelineRail = memo(function MeetingTimelineRail({
 								)}
 							</div>
 							{activeMarker ? (
-								<div className="mt-0.5 max-w-[190px] truncate text-basalt-xs text-basalt-muted-foreground">
+								<div className="mt-1 max-w-48 truncate text-basalt-xs text-basalt-muted-foreground">
 									{activeMarker.title}
 								</div>
 							) : null}
@@ -2113,9 +2113,9 @@ const NotesRail = memo(function NotesRail({
 	const { locale, t } = useI18n()
 	return (
 		<>
-			<LayerCard.Body className="flex min-h-0 flex-1 flex-col p-0">
+			<div data-live-panel-body="" className="flex min-h-0 flex-1 flex-col">
 				<div
-					className={`flex min-h-0 flex-1 flex-col overflow-y-auto p-basalt-card ${annotations.length === 0 ? '' : 'gap-basalt-space-md'}`}
+					className={`flex min-h-0 flex-1 flex-col overflow-y-auto p-basalt-card ${annotations.length === 0 ? '' : 'gap-basalt-space-lg'}`}
 				>
 					{annotations.length === 0 ? (
 						<>
@@ -2136,7 +2136,7 @@ const NotesRail = memo(function NotesRail({
 								/>
 							</div>
 							<div className="roso-dock-empty-compact">
-								<div className="flex min-w-0 items-center gap-basalt-space-md">
+								<div className="flex min-w-0 items-center gap-basalt-space-lg">
 									<span className="inline-flex size-8 shrink-0 items-center justify-center rounded-basalt-md bg-basalt-muted/60 text-basalt-muted-foreground">
 										<MessageSquarePlus className="size-basalt-icon" />
 									</span>
@@ -2167,7 +2167,7 @@ const NotesRail = memo(function NotesRail({
 							<LayerCard
 								key={item.id}
 								padding="sm"
-								className="shrink-0 space-y-basalt-space-xs"
+								className="shrink-0 space-y-basalt-space-sm"
 								data-testid="annotation-card"
 							>
 								<div className="flex items-center justify-between gap-basalt-space-sm">
@@ -2192,8 +2192,8 @@ const NotesRail = memo(function NotesRail({
 								) : null}
 								<Text>{item.note}</Text>
 								{item.result ? (
-									<div className="flex items-start gap-basalt-space-md pt-0.5 font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
-										<CornerDownRight className="mt-0.5 size-basalt-icon-sm shrink-0" />
+									<div className="flex items-start gap-basalt-space-lg pt-1 font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
+										<CornerDownRight className="mt-1 size-basalt-icon-sm shrink-0" />
 										<span className="min-w-0 break-words">{item.result}</span>
 									</div>
 								) : null}
@@ -2201,13 +2201,13 @@ const NotesRail = memo(function NotesRail({
 						))
 					)}
 				</div>
-			</LayerCard.Body>
+			</div>
 
 			{aiHotwords.length > 0 || glossary.length > 0 ? (
 				<LayerCard.Well className="flex-none">
-					<div className="flex flex-col gap-1.5">
+					<div className="flex flex-col gap-2">
 						{aiHotwords.length > 0 ? (
-							<div data-testid="live-ai-hotwords" className="flex flex-wrap items-center gap-1.5">
+							<div data-testid="live-ai-hotwords" className="flex flex-wrap items-center gap-2">
 								<Text size="xs" tone="muted" className="shrink-0 whitespace-nowrap">
 									{t(`本场热词 (${aiHotwords.length})`, `Meeting Hotwords (${aiHotwords.length})`)}
 								</Text>
@@ -2224,7 +2224,7 @@ const NotesRail = memo(function NotesRail({
 							</div>
 						) : null}
 						{glossary.length > 0 ? (
-							<div className="flex flex-wrap items-center gap-1.5">
+							<div className="flex flex-wrap items-center gap-2">
 								<Text size="xs" tone="muted" className="shrink-0 whitespace-nowrap">
 									{t(`热词表 (${glossary.length})`, `Glossary (${glossary.length})`)}
 								</Text>
@@ -2292,10 +2292,10 @@ const CopilotRail = memo(function CopilotRail({
 
 	return (
 		<>
-			<LayerCard.Body className="flex min-h-0 flex-1 flex-col p-0">
+			<div data-live-panel-body="" className="flex min-h-0 flex-1 flex-col">
 				<div
 					ref={ref}
-					className="flex min-h-0 flex-1 flex-col gap-basalt-space-md overflow-y-auto p-basalt-card"
+					className="flex min-h-0 flex-1 flex-col gap-basalt-space-lg overflow-y-auto p-basalt-card"
 				>
 					{messages.length === 0 ? (
 						<>
@@ -2311,7 +2311,7 @@ const CopilotRail = memo(function CopilotRail({
 								/>
 							</div>
 							<div className="roso-dock-empty-compact">
-								<div className="flex min-w-0 items-center gap-basalt-space-md">
+								<div className="flex min-w-0 items-center gap-basalt-space-lg">
 									<span className="inline-flex size-8 shrink-0 items-center justify-center rounded-basalt-md bg-basalt-muted/60 text-basalt-muted-foreground">
 										<Sparkles className="size-basalt-icon" />
 									</span>
@@ -2358,10 +2358,10 @@ const CopilotRail = memo(function CopilotRail({
 						))
 					)}
 				</div>
-			</LayerCard.Body>
+			</div>
 
 			<LayerCard.Well className="flex-none space-y-basalt-space-sm">
-				<div className="flex flex-wrap gap-basalt-space-md">
+				<div className="flex flex-wrap gap-basalt-space-lg">
 					{quickPrompts.map((prompt) => (
 						<Button
 							key={prompt}
@@ -2464,8 +2464,8 @@ function LiveStartLobby({
 			<div className="w-full max-w-4xl space-y-basalt-layout pb-basalt-layout">
 				{!sttConfigured ? (
 					<LayerCard outlined>
-						<LayerCard.Body className="flex flex-wrap items-center justify-between gap-basalt-space-md">
-							<div className="min-w-0 space-y-basalt-space-xs">
+						<LayerCard.Body className="flex flex-wrap items-center justify-between gap-basalt-space-lg">
+							<div className="min-w-0 space-y-basalt-space-sm">
 								<Text size="sm" bold>
 									{t('尚未配置语音转录凭证', 'Speech-to-Text not configured')}
 								</Text>
@@ -2510,7 +2510,7 @@ function LiveStartLobby({
 					>
 						<LayerCard>
 							<LayerCard.Body className="flex flex-wrap items-center justify-between gap-basalt-space-lg">
-								<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+								<div className="min-w-0 flex-1 space-y-basalt-space-sm">
 									<div className="flex flex-wrap items-center gap-basalt-space-sm">
 										<CalendarClock className="size-basalt-icon shrink-0 text-basalt-link" />
 										<Text size="md" bold className="truncate">
@@ -2526,7 +2526,7 @@ function LiveStartLobby({
 											</Badge>
 										) : null}
 									</div>
-									<div className="flex flex-wrap items-center gap-basalt-space-md text-basalt-xs text-basalt-muted-foreground">
+									<div className="flex flex-wrap items-center gap-basalt-space-lg text-basalt-xs text-basalt-muted-foreground">
 										{nextMeeting.scheduledStartAt ? (
 											<span className="inline-flex items-center gap-1 font-basalt-mono tabular-nums">
 												<Clock className="size-basalt-icon-sm shrink-0" />
@@ -2588,7 +2588,7 @@ function LiveStartLobby({
 									</div>
 								</Field>
 
-								<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
+								<div className="grid grid-cols-1 gap-basalt-space-lg sm:grid-cols-2">
 									<Field label={t('会议标题（可选）', 'Title (optional)')}>
 										<Input
 											aria-label={t('快速录制标题', 'Quick start meeting title')}
@@ -2604,6 +2604,8 @@ function LiveStartLobby({
 									<Field label={t('收音模式', 'Capture Mode')}>
 										<SegmentControl
 											aria-label={t('快速录制收音模式', 'Quick start capture mode')}
+											appearance="surface"
+											fullWidth
 											value={mode}
 											onValueChange={(v) => setMode(v as RecordingMode)}
 											options={[
@@ -2628,8 +2630,8 @@ function LiveStartLobby({
 									/>
 								</Field>
 
-								<div className="flex flex-wrap items-center justify-between gap-basalt-space-md border-t border-basalt-border/70 pt-basalt-space-md">
-									<div className="flex items-center gap-basalt-space-md">
+								<div className="flex flex-wrap items-center justify-between gap-basalt-space-lg border-t border-basalt-border/70 pt-basalt-space-lg">
+									<div className="flex items-center gap-basalt-space-lg">
 										<Switch
 											aria-label={t('开启实时文本翻译', 'Enable real-time text translation')}
 											checked={translationEnabled}
@@ -2700,15 +2702,15 @@ function LiveStartLobby({
 						return (
 							<div
 								key={pillar.title}
-								className="rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/20 p-basalt-space-md"
+								className="rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/20 p-basalt-space-lg"
 							>
-								<div className="flex items-center gap-1.5 text-basalt-foreground">
+								<div className="flex items-center gap-2 text-basalt-foreground">
 									<Icon className="size-basalt-icon-sm shrink-0 text-basalt-link" />
 									<Text size="xs" bold>
 										{pillar.title}
 									</Text>
 								</div>
-								<Text size="xs" tone="muted" className="mt-1.5 block leading-relaxed">
+								<Text size="xs" tone="muted" className="mt-2 block leading-relaxed">
 									{pillar.desc}
 								</Text>
 							</div>

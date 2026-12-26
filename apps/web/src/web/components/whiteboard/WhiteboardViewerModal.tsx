@@ -347,15 +347,15 @@ const WhiteboardWorld = memo(function WhiteboardWorld({
 						>
 							<div className="roso-wb-actions roso-wb-jelly" style={whiteboardJellyStyle('green')}>
 								<div className="flex items-center justify-between gap-2">
-									<span className="text-[14px] font-bold">{shape.title}</span>
+									<span className="text-basalt-base font-bold">{shape.title}</span>
 									<Badge tone="neutral">{t('快照', 'Snapshot')}</Badge>
 								</div>
 								{(shape.items ?? []).length === 0 ? (
-									<div className="text-[12.5px] opacity-75">
+									<div className="text-basalt-md opacity-75">
 										{t('暂无行动项', 'No action items')}
 									</div>
 								) : (
-									<div className="space-y-1.5">
+									<div className="space-y-2">
 										{(shape.items ?? []).map((item) => (
 											<div key={item.id} className="roso-wb-action-row">
 												<span
@@ -373,7 +373,7 @@ const WhiteboardWorld = memo(function WhiteboardWorld({
 									</div>
 								)}
 								{(shape.itemsOverflowCount ?? 0) > 0 ? (
-									<div className="mt-auto text-[11.5px] opacity-75">
+									<div className="mt-auto text-basalt-xs opacity-75">
 										{t(
 											`还有 ${shape.itemsOverflowCount} 条未展开，请回复盘页查看`,
 											`${shape.itemsOverflowCount} more in Review Notes`,
@@ -886,7 +886,7 @@ export default function WhiteboardViewerModal({
 				<div className="roso-wb-glass-pill max-w-[min(42vw,520px)]">
 					<div className="min-w-0">
 						<div className="flex items-center gap-2">
-							<span className="truncate text-[14px] font-bold">{title}</span>
+							<span className="truncate text-basalt-base font-bold">{title}</span>
 							{artifact?.coverage.mode === 'truncated' ? (
 								<Badge tone="warning">
 									{t(
@@ -899,7 +899,7 @@ export default function WhiteboardViewerModal({
 								<Badge tone="info">{t('仅纪要', 'Notes-only')}</Badge>
 							) : null}
 						</div>
-						<div className="truncate text-[11px] opacity-65">
+						<div className="truncate text-basalt-xs opacity-65">
 							{t(
 								'拖动画布平移 · 滚轮/捏合缩放 · 点击便签时间听原声',
 								'Drag to pan · Scroll/pinch to zoom · Click timestamp to play audio',
@@ -1073,11 +1073,11 @@ export default function WhiteboardViewerModal({
 
 						{detailShape ? (
 							<div
-								className="absolute top-20 right-5 z-25 w-96 max-w-[90vw]"
+								className="absolute top-20 right-5 z-25 w-96 max-w-full"
 								data-interactive="true"
 								data-wb-scrollable="true"
 							>
-								<LayerCard padding="md" className="shadow-2xl">
+								<LayerCard padding="md">
 									<div className="mb-2 flex items-center justify-between gap-2">
 										<Text bold>
 											{detailShape.title || detailShape.label || t('详情', 'Detail')}

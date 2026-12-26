@@ -176,7 +176,7 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 	return (
 		<div className="space-y-basalt-layout-sm">
 			<LayerCard outlined padding={compact ? 'sm' : 'md'} className="space-y-basalt-layout-sm">
-				<div className="flex items-center justify-between gap-basalt-space-md">
+				<div className="flex items-center justify-between gap-basalt-space-lg">
 					<Badge
 						variant="outline"
 						className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
@@ -203,14 +203,14 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 				<h3 className="text-basalt-lg font-semibold leading-snug text-basalt-foreground">
 					{slide.title}
 				</h3>
-				<ul className="list-disc space-y-basalt-space-md pl-5 text-basalt-base leading-relaxed text-basalt-foreground">
+				<ul className="list-disc space-y-basalt-space-lg pl-5 text-basalt-base leading-relaxed text-basalt-foreground">
 					{slide.bullets.map((bullet, idx) => (
 						<li key={`${bullet}-${String(idx)}`}>{bullet}</li>
 					))}
 				</ul>
 			</LayerCard>
 
-			<div className="flex flex-wrap gap-basalt-space-md">
+			<div className="flex flex-wrap gap-basalt-space-lg">
 				{slides.map((item, itemIndex) => (
 					<Button
 						key={`${item.title}-${String(itemIndex)}`}
@@ -309,7 +309,7 @@ export function FileCard({
 							<FileText className="size-basalt-icon-lg shrink-0" />
 						)}
 					</span>
-					<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+					<div className="min-w-0 flex-1 space-y-basalt-space-sm">
 						<Text size="md" bold truncate>
 							{name}
 						</Text>
@@ -318,11 +318,11 @@ export function FileCard({
 						</Text>
 					</div>
 				</div>
-				<div className="flex shrink-0 items-center gap-basalt-space-md">
+				<div className="flex shrink-0 items-center gap-basalt-space-sm">
 					{kind === 'pdf' || kind === 'html' ? (
 						<Button
 							size="icon-sm"
-							variant="outline"
+							variant="ghost"
 							icon={<ExternalLink />}
 							aria-label={
 								kind === 'html'
@@ -339,7 +339,7 @@ export function FileCard({
 					) : null}
 					<Button
 						size="icon-sm"
-						variant="outline"
+						variant="ghost"
 						icon={<FolderOpen />}
 						aria-label={t('定位本地文件', 'Reveal local file')}
 						title={t('定位本地文件', 'Reveal local file')}
@@ -347,7 +347,7 @@ export function FileCard({
 					/>
 					<Button
 						size="icon-sm"
-						variant="outline"
+						variant="ghost"
 						icon={<Download />}
 						aria-label={t('下载', 'Download')}
 						title={t('下载', 'Download')}
@@ -374,14 +374,14 @@ function DocumentPreviewPanel({
 		<LayerCard
 			padding="md"
 			outlined
-			className="space-y-basalt-space-md"
+			className="space-y-basalt-space-lg"
 			data-testid="doc-preview-card"
 		>
-			<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
+			<div className="flex flex-wrap items-center justify-between gap-basalt-space-lg">
 				<Text size="sm" bold>
 					{t('文档预览', 'Document Preview')}
 				</Text>
-				<div className="flex items-center gap-basalt-space-md">
+				<div className="flex items-center gap-basalt-space-lg">
 					{markdownPreview ? (
 						<SegmentControl
 							aria-label={t('预览视图', 'Preview mode')}
@@ -414,7 +414,7 @@ function DocumentPreviewPanel({
 					data-testid="doc-preview-iframe"
 				/>
 			) : markdownPreview ? (
-				<div className="-mx-1 max-h-[46vh] overflow-y-auto px-1 py-0.5">
+				<div className="-mx-1 max-h-96 overflow-y-auto px-1 py-1">
 					<MarkdownContent content={markdownPreview.content} />
 				</div>
 			) : null}
@@ -499,7 +499,7 @@ export function PluginResultsList({
 							key={`md-${String(idx)}`}
 							padding="md"
 							outlined
-							className="space-y-basalt-space-md"
+							className="space-y-basalt-space-lg"
 						>
 							<h4 className="text-basalt-sm font-semibold text-basalt-muted-foreground">
 								{res.title}
@@ -519,11 +519,11 @@ export function PluginResultsList({
 							key={`viewer-${run?.runId ?? String(idx)}`}
 							padding="md"
 							outlined
-							className="space-y-basalt-space-md"
+							className="space-y-basalt-space-lg"
 							data-testid="whiteboard-result-card"
 						>
-							<div className="flex flex-wrap items-start justify-between gap-basalt-space-md">
-								<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+							<div className="flex flex-wrap items-start justify-between gap-basalt-space-lg">
+								<div className="min-w-0 flex-1 space-y-basalt-space-sm">
 									<div className="flex flex-wrap items-center gap-basalt-space-sm">
 										<Text bold>{res.title}</Text>
 										<Badge tone="neutral">{t('仅本机', 'Local Only')}</Badge>
@@ -747,8 +747,8 @@ export function PluginRunModal({
 				size={isExportDoc ? 'xl' : 'lg'}
 				className={
 					isExportDoc
-						? 'flex max-h-[85dvh] flex-col overflow-hidden sm:w-[56rem]'
-						: 'flex max-h-[85dvh] flex-col overflow-hidden'
+						? 'flex flex-col overflow-hidden sm:max-w-4xl'
+						: 'flex flex-col overflow-hidden'
 				}
 				closeLabel={t('关闭', 'Close')}
 			>
@@ -758,13 +758,13 @@ export function PluginRunModal({
 				</DialogHeader>
 
 				<div
-					className="-mx-2 mt-basalt-layout-sm min-h-0 flex-1 overflow-y-auto px-2 py-2"
+					className="-mx-2 min-h-0 flex-1 overflow-y-auto px-2 py-2"
 					data-testid="plugin-modal-body"
 				>
 					{phase === 'form' ? (
 						<div className="space-y-basalt-layout">
 							<Field label={t('会议范围', 'Scope')}>
-								<div className="flex flex-wrap gap-basalt-space-md">
+								<div className="flex flex-wrap gap-basalt-space-lg">
 									{meetingTitles.map((name) => (
 										<Badge key={name} tone="neutral">
 											{name}
@@ -1026,13 +1026,13 @@ export function PluginRunModal({
 											</div>
 										</div>
 
-										<div className="grid gap-basalt-space-md sm:grid-cols-2 lg:grid-cols-3">
+										<div className="grid gap-basalt-space-lg sm:grid-cols-2 lg:grid-cols-3">
 											<div className="roso-export-module is-selected is-required">
 												<Checkbox
 													aria-label={t('元数据（必备）', 'Metadata (Required)')}
 													checked
 													disabled
-													className="mt-0.5 shrink-0"
+													className="mt-1 shrink-0"
 												/>
 												<div className="min-w-0 flex-1">
 													<div className="flex items-center gap-basalt-space-sm">
@@ -1065,7 +1065,7 @@ export function PluginRunModal({
 															id={controlId}
 															aria-label={label}
 															checked={checked}
-															className="mt-0.5 shrink-0"
+															className="mt-1 shrink-0"
 															onCheckedChange={(next) =>
 																toggleExportSection(item.key, next === true)
 															}
@@ -1110,7 +1110,7 @@ export function PluginRunModal({
 							{runError ? <Banner tone="danger" size="sm" description={runError} /> : null}
 
 							<LayerCard padding="sm">
-								<div className="flex flex-wrap items-center gap-basalt-space-md">
+								<div className="flex flex-wrap items-center gap-basalt-space-lg">
 									<Text size="xs" tone="muted">
 										{t('申请权限：', 'Permissions:')}
 									</Text>
@@ -1135,7 +1135,7 @@ export function PluginRunModal({
 								value={stepIdx}
 								max={steps.length}
 							/>
-							<ol className="space-y-basalt-space-md">
+							<ol className="space-y-basalt-space-lg">
 								{steps.map((label, index) => {
 									const done = index < stepIdx
 									const current = index === stepIdx
@@ -1170,7 +1170,7 @@ export function PluginRunModal({
 					) : null}
 				</div>
 
-				<DialogFooter className="mt-basalt-layout shrink-0 border-t border-basalt-border pt-basalt-space-lg">
+				<DialogFooter className="shrink-0 border-t border-basalt-border pt-basalt-space-lg">
 					{phase === 'done' ? (
 						<>
 							{isExportDoc ? (

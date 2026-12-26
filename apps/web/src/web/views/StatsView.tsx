@@ -1,6 +1,5 @@
 import { Badge, Button, LayerCard, SegmentControl, Spinner, Text, toast } from '@nocoo/basalt'
 import { ChartFrame, getChartColor } from '@nocoo/basalt/components/chart'
-import { Empty } from '@nocoo/basalt/components/empty'
 import { Meter } from '@nocoo/basalt/components/meter'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
 import {
@@ -124,7 +123,7 @@ export function StatsView({
 					'Aggregate meeting durations, transcript length, disk footprint, API requests, and token consumption',
 				)}
 				actions={
-					<div className="flex flex-wrap items-center gap-basalt-space-md">
+					<div className="flex flex-wrap items-center gap-basalt-space-lg">
 						<SegmentControl
 							aria-label={t('统计时间范围', 'Stats time range')}
 							value={range}
@@ -166,7 +165,7 @@ export function StatsView({
 			/>
 
 			{loading && !stats ? (
-				<LayerCard className="flex flex-1 items-center justify-center py-12">
+				<LayerCard padding="xl" className="flex flex-1 items-center justify-center">
 					<Spinner />
 				</LayerCard>
 			) : ov && stats ? (
@@ -217,7 +216,7 @@ export function StatsView({
 						<div className="grid grid-cols-1 gap-basalt-layout lg:grid-cols-2">
 							<LayerCard data-testid="stats-category-card">
 								<LayerCard.Header>
-									<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+									<div className="min-w-0 flex-1 space-y-basalt-space-sm">
 										<LayerCard.Title>
 											{t('各服务 / API 消耗分布', 'API & Pipeline Breakdown')}
 										</LayerCard.Title>
@@ -240,101 +239,97 @@ export function StatsView({
 										]}
 									/>
 								</LayerCard.Header>
-								<LayerCard.Body className="space-y-basalt-space-md">
-									{stats.byCategory.length === 0 ? (
-										<Empty
-											size="sm"
-											icon={<BarChart3 />}
-											title={t('暂无 API 消耗记录', 'No API usage recorded yet')}
-											description={t(
-												'开始录制会议、调用 AI 编排、翻译或运行插件后将自动统计。',
-												'Start recording, running Workspace AI, translating, or running plugins to collect telemetry.',
-											)}
-										/>
-									) : (
-										<>
-											{segments.length > 0 ? (
-												<div
-													className="roso-usage-bar"
-													role="img"
-													aria-label={t('API 分类占比条', 'Category share bar')}
-												>
-													{segments.map((seg) => (
-														<div
-															key={seg.category}
-															title={`${seg.label}: ${seg.formattedValue} (${seg.sharePct}%)`}
-															style={{
-																flexGrow: Math.max(1, seg.sharePct),
-																backgroundColor: getChartColor(seg.colorIndex),
-															}}
-															className="roso-usage-segment"
-														/>
-													))}
-												</div>
-											) : null}
-
-											<div className="space-y-basalt-space-md">
-												{stats.byCategory.map((item) => {
-													const meta = getUsageCategoryMeta(item.category, locale)
-													const rawVal =
-														categoryMetric === 'tokens'
-															? item.totalTokens
-															: categoryMetric === 'latency'
-																? item.totalLatencyMs
-																: categoryMetric === 'audio'
-																	? item.audioMs + item.outputAudioMs
-																	: item.requests
-													const pct = Math.min(100, Math.round((rawVal / maxCategoryValue) * 100))
-													const metricText =
-														categoryMetric === 'tokens'
-															? `${item.estimatedTokens ? '~' : ''}${formatCompactNumber(item.totalTokens)} tok`
-															: categoryMetric === 'latency'
-																? formatLatencyMs(item.totalLatencyMs)
-																: categoryMetric === 'audio'
-																	? formatAudioLength(item.audioMs + item.outputAudioMs, locale)
-																	: `${item.requests} ${t('次', 'calls')}`
-													return (
-														<div key={item.category} className="space-y-1">
-															<div className="flex items-center justify-between gap-2 text-basalt-xs">
-																<span className="inline-flex min-w-0 items-center gap-1.5">
-																	<span
-																		aria-hidden="true"
-																		className="size-2 shrink-0 rounded-full"
-																		style={{ backgroundColor: getChartColor(meta.colorIndex) }}
-																	/>
-																	<span className="truncate font-medium text-basalt-foreground">
-																		{meta.label}
-																	</span>
-																	{item.errors > 0 ? (
-																		<Badge tone="danger" variant="soft">
-																			{item.errors} {t('失败', 'err')}
-																		</Badge>
-																	) : null}
-																</span>
-																<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-muted-foreground tabular-nums">
-																	{metricText} · {t('均', 'avg')}{' '}
-																	{formatLatencyMs(item.avgLatencyMs)}
-																</span>
-															</div>
-															<Meter
-																size="sm"
-																aria-label={meta.label}
-																value={pct}
-																hideValue
-																tone={item.errors > 0 ? 'warning' : 'default'}
-															/>
-														</div>
-													)
-												})}
+								{stats.byCategory.length === 0 ? (
+									<LayerCard.Empty
+										icon={<BarChart3 />}
+										title={t('暂无 API 消耗记录', 'No API usage recorded yet')}
+										description={t(
+											'开始录制会议、调用 AI 编排、翻译或运行插件后将自动统计。',
+											'Start recording, running Workspace AI, translating, or running plugins to collect telemetry.',
+										)}
+									/>
+								) : (
+									<LayerCard.Body className="space-y-basalt-space-lg">
+										{segments.length > 0 ? (
+											<div
+												className="roso-usage-bar"
+												role="img"
+												aria-label={t('API 分类占比条', 'Category share bar')}
+											>
+												{segments.map((seg) => (
+													<div
+														key={seg.category}
+														title={`${seg.label}: ${seg.formattedValue} (${seg.sharePct}%)`}
+														style={{
+															flexGrow: Math.max(1, seg.sharePct),
+															backgroundColor: getChartColor(seg.colorIndex),
+														}}
+														className="roso-usage-segment"
+													/>
+												))}
 											</div>
-										</>
-									)}
-								</LayerCard.Body>
+										) : null}
+
+										<div className="space-y-basalt-space-lg">
+											{stats.byCategory.map((item) => {
+												const meta = getUsageCategoryMeta(item.category, locale)
+												const rawVal =
+													categoryMetric === 'tokens'
+														? item.totalTokens
+														: categoryMetric === 'latency'
+															? item.totalLatencyMs
+															: categoryMetric === 'audio'
+																? item.audioMs + item.outputAudioMs
+																: item.requests
+												const pct = Math.min(100, Math.round((rawVal / maxCategoryValue) * 100))
+												const metricText =
+													categoryMetric === 'tokens'
+														? `${item.estimatedTokens ? '~' : ''}${formatCompactNumber(item.totalTokens)} tok`
+														: categoryMetric === 'latency'
+															? formatLatencyMs(item.totalLatencyMs)
+															: categoryMetric === 'audio'
+																? formatAudioLength(item.audioMs + item.outputAudioMs, locale)
+																: `${item.requests} ${t('次', 'calls')}`
+												return (
+													<div key={item.category} className="space-y-1">
+														<div className="flex items-center justify-between gap-2 text-basalt-xs">
+															<span className="inline-flex min-w-0 items-center gap-2">
+																<span
+																	aria-hidden="true"
+																	className="size-2 shrink-0 rounded-full"
+																	style={{ backgroundColor: getChartColor(meta.colorIndex) }}
+																/>
+																<span className="truncate font-medium text-basalt-foreground">
+																	{meta.label}
+																</span>
+																{item.errors > 0 ? (
+																	<Badge tone="danger" variant="soft">
+																		{item.errors} {t('失败', 'err')}
+																	</Badge>
+																) : null}
+															</span>
+															<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-muted-foreground tabular-nums">
+																{metricText} · {t('均', 'avg')} {formatLatencyMs(item.avgLatencyMs)}
+															</span>
+														</div>
+														<Meter
+															size="sm"
+															aria-label={meta.label}
+															value={pct}
+															hideValue
+															tone={item.errors > 0 ? 'warning' : 'default'}
+														/>
+													</div>
+												)
+											})}
+										</div>
+									</LayerCard.Body>
+								)}
 							</LayerCard>
 
 							<LayerCard data-testid="stats-trend-card">
 								<LayerCard.Header>
-									<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+									<div className="min-w-0 flex-1 space-y-basalt-space-sm">
 										<LayerCard.Title>{t('每日消耗趋势', 'Daily Usage Trend')}</LayerCard.Title>
 										<LayerCard.Description>
 											{t(
@@ -355,14 +350,13 @@ export function StatsView({
 										]}
 									/>
 								</LayerCard.Header>
-								<LayerCard.Body>
-									{dailyBars.length === 0 ? (
-										<Empty
-											size="sm"
-											icon={<BarChart3 />}
-											title={t('所选范围暂无趋势数据', 'No activity in selected range')}
-										/>
-									) : (
+								{dailyBars.length === 0 ? (
+									<LayerCard.Empty
+										icon={<BarChart3 />}
+										title={t('所选范围暂无趋势数据', 'No activity in selected range')}
+									/>
+								) : (
+									<LayerCard.Body>
 										<ChartFrame
 											ariaLabel={t(
 												'每日资源与 API 消耗趋势图',
@@ -374,12 +368,12 @@ export function StatsView({
 												`${ov.requests} requests and ${formatCompactNumber(ov.totalTokens)} tokens across ${dailyBars.length} days`,
 											)}
 										>
-											<div className="flex h-full items-end gap-1.5 px-1 pt-2 pb-1">
+											<div className="flex h-full items-end gap-2 px-1 pt-2 pb-1">
 												{dailyBars.slice(-14).map((bar) => (
 													<div
 														key={bar.date}
 														title={`${bar.date}: ${bar.formattedValue}`}
-														className="flex min-w-0 flex-1 flex-col items-center justify-end gap-1 h-full"
+														className="flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1"
 													>
 														<div className="flex w-full flex-1 items-end justify-center">
 															<div
@@ -399,15 +393,15 @@ export function StatsView({
 																}}
 															/>
 														</div>
-														<span className="truncate font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+														<span className="truncate font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 															{bar.shortDate}
 														</span>
 													</div>
 												))}
 											</div>
 										</ChartFrame>
-									)}
-								</LayerCard.Body>
+									</LayerCard.Body>
+								)}
 							</LayerCard>
 						</div>
 
@@ -426,15 +420,15 @@ export function StatsView({
 											<table className="w-full text-left text-basalt-xs">
 												<thead>
 													<tr className="border-b border-basalt-border text-basalt-muted-foreground">
-														<th className="py-1.5 pr-2 font-medium">{t('模型 / 网关', 'Model')}</th>
-														<th className="py-1.5 pr-2 font-medium">{t('用途', 'Category')}</th>
-														<th className="py-1.5 pr-2 text-right font-medium">
+														<th className="py-2 pr-2 font-medium">{t('模型 / 网关', 'Model')}</th>
+														<th className="py-2 pr-2 font-medium">{t('用途', 'Category')}</th>
+														<th className="py-2 pr-2 text-right font-medium">
 															{t('请求', 'Calls')}
 														</th>
-														<th className="py-1.5 pr-2 text-right font-medium">
+														<th className="py-2 pr-2 text-right font-medium">
 															Tokens / {t('音频', 'Audio')}
 														</th>
-														<th className="py-1.5 text-right font-medium">{t('均耗时', 'Avg')}</th>
+														<th className="py-2 text-right font-medium">{t('均耗时', 'Avg')}</th>
 													</tr>
 												</thead>
 												<tbody>
@@ -496,20 +490,20 @@ export function StatsView({
 											<table className="w-full text-left text-basalt-xs">
 												<thead>
 													<tr className="border-b border-basalt-border text-basalt-muted-foreground">
-														<th className="py-1.5 pr-2 font-medium">{t('场景', 'Scene')}</th>
-														<th className="py-1.5 pr-2 text-right font-medium">
+														<th className="py-2 pr-2 font-medium">{t('场景', 'Scene')}</th>
+														<th className="py-2 pr-2 text-right font-medium">
 															{t('场次', 'Mtgs')}
 														</th>
-														<th className="py-1.5 pr-2 text-right font-medium">
+														<th className="py-2 pr-2 text-right font-medium">
 															{t('总时长', 'Duration')}
 														</th>
-														<th className="py-1.5 pr-2 text-right font-medium">
+														<th className="py-2 pr-2 text-right font-medium">
 															{t('逐字稿', 'Chars')}
 														</th>
-														<th className="py-1.5 pr-2 text-right font-medium">
+														<th className="py-2 pr-2 text-right font-medium">
 															{t('请求', 'Calls')}
 														</th>
-														<th className="py-1.5 text-right font-medium">Tokens</th>
+														<th className="py-2 text-right font-medium">Tokens</th>
 													</tr>
 												</thead>
 												<tbody>
@@ -552,7 +546,7 @@ export function StatsView({
 
 						<LayerCard data-testid="stats-meetings-table">
 							<LayerCard.Header>
-								<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+								<div className="min-w-0 flex-1 space-y-basalt-space-sm">
 									<LayerCard.Title>
 										{t('单场会议消耗明细', 'Per-Meeting Resource Usage')}
 									</LayerCard.Title>
@@ -576,16 +570,15 @@ export function StatsView({
 									]}
 								/>
 							</LayerCard.Header>
-							<LayerCard.Body>
-								{sortedMeetings.length === 0 ? (
-									<Empty
-										size="sm"
-										icon={<FileText />}
-										title={t('暂无符合条件的会议', 'No meetings in selected range')}
-									/>
-								) : (
+							{sortedMeetings.length === 0 ? (
+								<LayerCard.Empty
+									icon={<FileText />}
+									title={t('暂无符合条件的会议', 'No meetings in selected range')}
+								/>
+							) : (
+								<LayerCard.Body>
 									<div className="overflow-x-auto">
-										<table className="w-full min-w-[640px] text-left text-basalt-xs">
+										<table className="w-full min-w-160 text-left text-basalt-xs">
 											<thead>
 												<tr className="border-b border-basalt-border text-basalt-muted-foreground">
 													<th className="py-2 pr-3 font-medium">{t('会议标题', 'Meeting')}</th>
@@ -614,7 +607,7 @@ export function StatsView({
 															<Button
 																variant="ghost"
 																size="sm"
-																className="h-auto justify-start px-1 py-0.5 text-left font-medium text-basalt-foreground"
+																className="justify-start text-left"
 																onClick={() =>
 																	void onSelectMeeting(
 																		row.id,
@@ -660,8 +653,8 @@ export function StatsView({
 											</tbody>
 										</table>
 									</div>
-								)}
-							</LayerCard.Body>
+								</LayerCard.Body>
+							)}
 						</LayerCard>
 					</div>
 				</div>

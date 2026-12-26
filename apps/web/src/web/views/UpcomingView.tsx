@@ -223,17 +223,17 @@ function StructuredAttendeesEditor({
 	return (
 		<div className="space-y-basalt-space-sm" data-testid="attendees-structured-editor">
 			{directorySuggestions.length > 0 ? (
-				<div className="space-y-1.5 rounded-basalt-md border border-basalt-border/65 bg-basalt-muted/15 px-basalt-space-md py-basalt-space-sm">
+				<div className="space-y-2 rounded-basalt-md border border-basalt-border/65 bg-basalt-muted/15 px-basalt-space-lg py-basalt-space-sm">
 					<Text size="xs" tone="muted">
 						{t('从人物目录快选', 'Quick add from People Directory')}
 					</Text>
-					<div className="flex flex-wrap items-center gap-1.5">
+					<div className="flex flex-wrap items-center gap-2">
 						{directorySuggestions.map((person) => (
 							<button
 								key={person.id}
 								type="button"
 								onClick={() => addFromDirectory(person)}
-								className="inline-flex items-center gap-1.5 rounded-full border border-basalt-border/80 bg-basalt-card py-0.5 pr-2.5 pl-1 text-basalt-xs font-medium text-basalt-foreground transition-colors hover:border-basalt-link hover:bg-basalt-muted/40"
+								className="inline-flex items-center gap-2 rounded-full border border-basalt-border/80 bg-basalt-card py-1 pr-3 pl-1 text-basalt-xs font-medium text-basalt-foreground transition-colors hover:border-basalt-link hover:bg-basalt-muted/40"
 							>
 								<PersonAvatar
 									name={person.name}
@@ -254,7 +254,7 @@ function StructuredAttendeesEditor({
 			{rows.map((row, idx) => (
 				<div
 					key={row.key}
-					className="space-y-basalt-space-sm rounded-basalt-md border border-basalt-border/80 bg-basalt-muted/20 p-basalt-space-md"
+					className="space-y-basalt-space-sm rounded-basalt-md border border-basalt-border/80 bg-basalt-muted/20 p-basalt-space-lg"
 					data-testid="attendee-editor-row"
 				>
 					<div className="flex items-center justify-between gap-basalt-space-sm">
@@ -372,7 +372,7 @@ const AttendeeCardList = memo(function AttendeeCardList({
 					>
 						<div
 							data-testid="attendee-card"
-							className="flex items-start gap-basalt-space-md rounded-basalt-md border border-basalt-border/75 bg-basalt-card/65 p-basalt-space-md transition-colors hover:border-basalt-border"
+							className="flex items-start gap-basalt-space-lg rounded-basalt-md border border-basalt-border/75 bg-basalt-card/65 p-basalt-space-lg transition-colors hover:border-basalt-border"
 						>
 							<PersonAvatar
 								name={person.name}
@@ -381,7 +381,7 @@ const AttendeeCardList = memo(function AttendeeCardList({
 								email={person.email || linked?.email}
 								color={linked?.color}
 								size="md"
-								className="mt-0.5"
+								className="mt-1"
 							/>
 							<div className="min-w-0 flex-1 space-y-1">
 								<div className="flex flex-wrap items-center gap-x-basalt-space-sm gap-y-1">
@@ -557,7 +557,7 @@ const CalendarEventCard = memo(function CalendarEventCard({
 			<span className="roso-cal-event-bar" aria-hidden="true" />
 			<div className="min-w-0 flex-1 overflow-hidden">
 				{box.isCompact ? (
-					<div className="flex items-center gap-1.5 truncate text-basalt-xs leading-tight">
+					<div className="flex items-center gap-2 truncate text-basalt-xs leading-tight">
 						<span
 							className={`truncate font-semibold ${
 								event.attendance === 'declined' ? 'line-through' : ''
@@ -565,12 +565,12 @@ const CalendarEventCard = memo(function CalendarEventCard({
 						>
 							{event.meeting.title}
 						</span>
-						<span className="shrink-0 font-basalt-mono text-[10px] opacity-75 tabular-nums">
+						<span className="shrink-0 font-basalt-mono text-basalt-xs opacity-75 tabular-nums">
 							{event.startLabel}
 						</span>
 					</div>
 				) : (
-					<div className="flex h-full flex-col justify-between gap-0.5">
+					<div className="flex h-full flex-col justify-between gap-1">
 						<div className="min-w-0">
 							<div
 								className={`truncate text-basalt-xs font-semibold leading-snug ${
@@ -581,7 +581,7 @@ const CalendarEventCard = memo(function CalendarEventCard({
 								{event.meeting.title}
 								{event.continuesAfter ? ' →' : ''}
 							</div>
-							<div className="flex items-center gap-1.5 font-basalt-mono text-[10px] opacity-80 tabular-nums">
+							<div className="flex items-center gap-2 font-basalt-mono text-basalt-xs opacity-80 tabular-nums">
 								<span>{event.timeRange}</span>
 								{event.attendance === 'tentative' ? (
 									<span className="truncate font-sans">· {t('待定', 'Maybe')}</span>
@@ -591,12 +591,12 @@ const CalendarEventCard = memo(function CalendarEventCard({
 							</div>
 						</div>
 						{box.isTall && (event.meeting.seriesName || event.attendeeCount > 0) ? (
-							<div className="flex items-center gap-1.5 truncate text-[10px] opacity-75">
+							<div className="flex items-center gap-2 truncate text-basalt-xs opacity-75">
 								{event.meeting.seriesName ? (
 									<span className="truncate">{event.meeting.seriesName}</span>
 								) : null}
 								{event.attendeeCount > 0 ? (
-									<span className="inline-flex shrink-0 items-center gap-0.5 font-basalt-mono">
+									<span className="inline-flex shrink-0 items-center gap-1 font-basalt-mono">
 										<Users className="size-2.5" />
 										{event.attendeeCount}
 									</span>
@@ -669,7 +669,7 @@ const CalendarTimeGutter = memo(function CalendarTimeGutter({
 						hour < WORK_HOURS_START || hour >= WORK_HOURS_END ? 'roso-cal-offhours' : ''
 					}`}
 				>
-					<span className="-translate-y-1/2 font-basalt-mono text-[11px] text-basalt-muted-foreground tabular-nums">
+					<span className="-translate-y-1/2 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 						{idx === 0 ? '' : `${String(hour).padStart(2, '0')}:00`}
 					</span>
 				</div>
@@ -761,7 +761,7 @@ const UpcomingCalendarCard = memo(function UpcomingCalendarCard({
 
 	return (
 		<LayerCard className="roso-split-pane flex min-h-0 flex-1 flex-col overflow-hidden">
-			<LayerCard.Header divided className="flex-wrap gap-y-basalt-space-sm py-basalt-space-sm">
+			<LayerCard.Header divided className="flex-wrap gap-y-basalt-space-sm">
 				<div className="flex flex-wrap items-center gap-basalt-space-sm">
 					<SegmentControl
 						aria-label={t('日历视图模式', 'Calendar view mode')}
@@ -773,30 +773,30 @@ const UpcomingCalendarCard = memo(function UpcomingCalendarCard({
 					/>
 					<div className="flex items-center gap-1">
 						<Button
-							size="sm"
-							variant="outline"
+							size="icon-sm"
+							variant="ghost"
 							icon={<ChevronLeft />}
 							aria-label={t('上一周期', 'Previous')}
 							data-testid="calendar-prev-btn"
-							className="h-8 w-8 shrink-0 px-0"
+							className="shrink-0"
 							onClick={handlePrev}
 						/>
 						<Button
 							size="sm"
 							variant="outline"
 							data-testid="calendar-today-btn"
-							className="h-8 shrink-0 whitespace-nowrap px-2.5 text-basalt-xs"
+							className="shrink-0 whitespace-nowrap"
 							onClick={onGoToday}
 						>
 							{t('今天', 'Today')}
 						</Button>
 						<Button
-							size="sm"
-							variant="outline"
+							size="icon-sm"
+							variant="ghost"
 							icon={<ChevronRight />}
 							aria-label={t('下一周期', 'Next')}
 							data-testid="calendar-next-btn"
-							className="h-8 w-8 shrink-0 px-0"
+							className="shrink-0"
 							onClick={handleNext}
 						/>
 					</div>
@@ -805,16 +805,16 @@ const UpcomingCalendarCard = memo(function UpcomingCalendarCard({
 					</Text>
 				</div>
 
-				<div className="flex flex-wrap items-center gap-basalt-space-md text-basalt-xs text-basalt-muted-foreground">
-					<span className="inline-flex items-center gap-1.5">
+				<div className="flex flex-wrap items-center gap-basalt-space-lg text-basalt-xs text-basalt-muted-foreground">
+					<span className="inline-flex items-center gap-2">
 						<span className="h-3 w-1 rounded-full bg-basalt-link" />
 						{t('参加', 'Attending')}
 					</span>
-					<span className="inline-flex items-center gap-1.5">
+					<span className="inline-flex items-center gap-2">
 						<span className="h-3 w-1 rounded-full" style={TENTATIVE_LEGEND_STYLE} />
 						{t('待定', 'Tentative')}
 					</span>
-					<span className="inline-flex items-center gap-1.5">
+					<span className="inline-flex items-center gap-2">
 						<span className="h-3 w-1 rounded-full border border-basalt-muted-foreground/60" />
 						{t('不参加', 'Skip')}
 					</span>
@@ -823,7 +823,7 @@ const UpcomingCalendarCard = memo(function UpcomingCalendarCard({
 
 			{calendarLayout.unscheduled.length > 0 ? (
 				<div
-					className="flex flex-wrap items-center gap-1.5 border-b border-basalt-border/75 bg-basalt-muted/15 px-basalt-card py-basalt-space-xs"
+					className="flex flex-wrap items-center gap-2 border-b border-basalt-border/75 bg-basalt-muted/15 px-basalt-card py-basalt-space-sm"
 					data-testid="unscheduled-tray"
 				>
 					<Text size="xs" bold tone="muted" className="mr-1 shrink-0">
@@ -854,7 +854,7 @@ const UpcomingCalendarCard = memo(function UpcomingCalendarCard({
 				className="grid shrink-0 border-b border-basalt-border/80 bg-basalt-card/60"
 				style={headerGridStyle}
 			>
-				<div className="flex items-center justify-end border-r border-basalt-border/60 py-2 pr-2 font-basalt-mono text-[10px] text-basalt-muted-foreground">
+				<div className="flex items-center justify-end border-r border-basalt-border/60 py-2 pr-2 font-basalt-mono text-basalt-xs text-basalt-muted-foreground">
 					{t('工作时', 'Hours')}
 				</div>
 				{calendarLayout.days.map((day) => {
@@ -862,11 +862,11 @@ const UpcomingCalendarCard = memo(function UpcomingCalendarCard({
 					return (
 						<div
 							key={day.dateKey}
-							className={`flex items-center justify-between gap-1 border-r border-basalt-border/50 px-2.5 py-2 last:border-r-0 ${
+							className={`flex items-center justify-between gap-1 border-r border-basalt-border/50 px-3 py-2 last:border-r-0 ${
 								day.isWeekend ? 'bg-basalt-muted/20' : ''
 							}`}
 						>
-							<div className="flex min-w-0 items-center gap-1.5">
+							<div className="flex min-w-0 items-center gap-2">
 								<Text
 									size="xs"
 									tone={day.isToday ? 'default' : 'muted'}
@@ -876,15 +876,17 @@ const UpcomingCalendarCard = memo(function UpcomingCalendarCard({
 									{day.weekday}
 								</Text>
 								<span
-									className={`inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 font-basalt-mono text-basalt-xs font-semibold tabular-nums ${
-										day.isToday ? 'bg-basalt-link text-white' : 'text-basalt-foreground'
+									className={`inline-flex h-6 min-w-6 items-center justify-center rounded-full px-2 font-basalt-mono text-basalt-xs font-semibold tabular-nums ${
+										day.isToday
+											? 'bg-basalt-primary text-basalt-primary-foreground'
+											: 'text-basalt-foreground'
 									}`}
 								>
 									{day.dayNum}
 								</span>
 							</div>
 							{dayCount > 0 ? (
-								<span className="shrink-0 font-basalt-mono text-[10px] text-basalt-muted-foreground tabular-nums">
+								<span className="shrink-0 font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 									{dayCount}
 								</span>
 							) : null}
@@ -1154,16 +1156,16 @@ const MeetingInspector = memo(function MeetingInspector({
 	return (
 		<div className="flex min-h-0 flex-1 flex-col" data-testid="upcoming-inspector">
 			<div
-				className="flex shrink-0 flex-col gap-basalt-space-sm border-b border-basalt-border pb-basalt-space-md"
+				className="flex shrink-0 flex-col gap-basalt-space-sm border-b border-basalt-border pb-basalt-space-lg"
 				data-testid="upcoming-inspector-header"
 			>
-				<div className={`space-y-1.5 ${inSheet ? 'pr-8' : ''}`}>
+				<div className={`space-y-2 ${inSheet ? 'pr-8' : ''}`}>
 					<Text size="lg" bold className="block break-words leading-snug">
 						{meeting.title}
 					</Text>
 
-					<div className="flex flex-wrap items-center gap-x-basalt-space-md gap-y-1 text-basalt-xs text-basalt-muted-foreground">
-						<span className="inline-flex items-center gap-1.5 whitespace-nowrap font-basalt-mono tabular-nums">
+					<div className="flex flex-wrap items-center gap-x-basalt-space-lg gap-y-1 text-basalt-xs text-basalt-muted-foreground">
+						<span className="inline-flex items-center gap-2 whitespace-nowrap font-basalt-mono tabular-nums">
 							<Clock className="size-basalt-icon-sm shrink-0" />
 							{meeting.scheduledStartAt
 								? `${formatScheduleDate(meeting.scheduledStartAt, locale)} · ${formatScheduledWindow(
@@ -1181,7 +1183,7 @@ const MeetingInspector = memo(function MeetingInspector({
 					</div>
 				</div>
 
-				<div className="flex flex-wrap items-center gap-1.5" data-testid="upcoming-inspector-meta">
+				<div className="flex flex-wrap items-center gap-2" data-testid="upcoming-inspector-meta">
 					{meeting.seriesName ? (
 						<span
 							className="roso-series-pill roso-inspector-chip max-w-full"
@@ -1220,7 +1222,7 @@ const MeetingInspector = memo(function MeetingInspector({
 				</div>
 
 				<div
-					className="flex flex-wrap items-center gap-basalt-space-xs pt-1"
+					className="flex flex-wrap items-center gap-basalt-space-sm pt-1"
 					data-testid="upcoming-inspector-actions"
 				>
 					{isPre ? (
@@ -1269,9 +1271,9 @@ const MeetingInspector = memo(function MeetingInspector({
 				</div>
 			</div>
 
-			<div className="roso-split-scroll space-y-basalt-layout pt-basalt-space-md pr-1">
-				<div className="flex flex-wrap items-center justify-between gap-basalt-space-md rounded-basalt-md border border-basalt-border/75 bg-basalt-muted/20 px-basalt-space-md py-basalt-space-sm">
-					<div className="space-y-0.5">
+			<div className="roso-split-scroll space-y-basalt-layout pt-basalt-space-lg pr-1">
+				<div className="flex flex-wrap items-center justify-between gap-basalt-space-lg rounded-basalt-md border border-basalt-border/75 bg-basalt-muted/20 px-basalt-space-lg py-basalt-space-sm">
+					<div className="space-y-1">
 						<Text size="sm" bold>
 							{t('参会意向', 'Attendance')}
 						</Text>
@@ -1293,7 +1295,7 @@ const MeetingInspector = memo(function MeetingInspector({
 				</div>
 
 				{meeting.description ? (
-					<div className="space-y-basalt-space-xs">
+					<div className="space-y-basalt-space-sm">
 						<Text size="xs" bold tone="muted" className="uppercase tracking-wider">
 							{t('会议说明', 'Description')}
 						</Text>
@@ -1305,7 +1307,7 @@ const MeetingInspector = memo(function MeetingInspector({
 
 				<div className="space-y-basalt-space-sm">
 					<div className="flex items-center justify-between gap-basalt-space-sm">
-						<div className="flex items-center gap-1.5">
+						<div className="flex items-center gap-2">
 							<Users className="size-basalt-icon-sm text-basalt-muted-foreground" />
 							<Text size="sm" bold>
 								{t('参会人', 'Attendees')}
@@ -1393,7 +1395,7 @@ const MeetingInspector = memo(function MeetingInspector({
 
 				<div className="space-y-basalt-space-sm">
 					<div className="flex items-center justify-between gap-basalt-space-sm">
-						<div className="flex items-center gap-1.5">
+						<div className="flex items-center gap-2">
 							<FileText className="size-basalt-icon-sm text-basalt-muted-foreground" />
 							<Text size="sm" bold>
 								{t('会前议程', 'Agenda')}
@@ -1436,7 +1438,7 @@ const MeetingInspector = memo(function MeetingInspector({
 
 				<div className="space-y-basalt-space-sm">
 					<div className="flex items-center justify-between gap-basalt-space-sm">
-						<div className="flex items-center gap-1.5">
+						<div className="flex items-center gap-2">
 							<BookOpen className="size-basalt-icon-sm text-basalt-muted-foreground" />
 							<Text size="sm" bold>
 								{t('背景资料 (context.md)', 'Pre-meeting Context')}
@@ -1457,7 +1459,7 @@ const MeetingInspector = memo(function MeetingInspector({
 					{contextFormOpen ? (
 						<form
 							onSubmit={(e) => void handleAppendContext(e)}
-							className="space-y-basalt-space-sm rounded-basalt-md border border-basalt-border p-basalt-space-md"
+							className="space-y-basalt-space-sm rounded-basalt-md border border-basalt-border p-basalt-space-lg"
 						>
 							<Input
 								aria-label={t('资料段落标题', 'Context section title')}
@@ -1502,7 +1504,7 @@ const MeetingInspector = memo(function MeetingInspector({
 							{t('加载背景资料…', 'Loading context…')}
 						</div>
 					) : contextMd ? (
-						<div className="rounded-basalt-md border border-basalt-border/75 bg-basalt-muted/20 p-basalt-space-md">
+						<div className="rounded-basalt-md border border-basalt-border/75 bg-basalt-muted/20 p-basalt-space-lg">
 							<MarkdownContent content={contextMd} />
 						</div>
 					) : (
@@ -1852,7 +1854,7 @@ export function UpcomingView({
 			>
 				<SheetContent
 					side="right"
-					className="flex w-full max-w-xl flex-col overflow-hidden p-basalt-card sm:max-w-xl"
+					className="flex w-full max-w-xl flex-col overflow-hidden sm:max-w-xl"
 				>
 					<SheetHeader className="sr-only">
 						<SheetTitle>{active?.title ?? t('日程详情', 'Meeting Details')}</SheetTitle>
@@ -2078,7 +2080,6 @@ const ScheduleMeetingDialog = memo(function ScheduleMeetingDialog({
 				size="xl"
 				closeLabel={t('关闭', 'Close')}
 				data-testid="schedule-meeting-dialog"
-				className="max-h-[88vh] overflow-y-auto"
 			>
 				<form onSubmit={(e) => void handleSubmit(e)} className="space-y-basalt-layout">
 					<DialogHeader>
@@ -2093,7 +2094,7 @@ const ScheduleMeetingDialog = memo(function ScheduleMeetingDialog({
 						</DialogDescription>
 					</DialogHeader>
 
-					<div className="space-y-basalt-space-md">
+					<div className="space-y-basalt-space-lg">
 						<Field label={t('会议主题', 'Meeting Title')} required>
 							<Input
 								aria-label={t('预约会议主题', 'Scheduled meeting title')}
@@ -2106,7 +2107,7 @@ const ScheduleMeetingDialog = memo(function ScheduleMeetingDialog({
 							/>
 						</Field>
 
-						<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
+						<div className="grid grid-cols-1 gap-basalt-space-lg sm:grid-cols-2">
 							<Field label={t('开始时间', 'Start Time')}>
 								<Input
 									type="datetime-local"
@@ -2125,10 +2126,12 @@ const ScheduleMeetingDialog = memo(function ScheduleMeetingDialog({
 							</Field>
 						</div>
 
-						<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
+						<div className="grid grid-cols-1 gap-basalt-space-lg sm:grid-cols-2">
 							<Field label={t('参会意向', 'Attendance Intent')}>
 								<SegmentControl
 									aria-label={t('表单参会意向', 'Form attendance intent')}
+									appearance="surface"
+									fullWidth
 									value={attendance}
 									onValueChange={(v) => setAttendance(v as MeetingAttendance)}
 									options={attendanceOptions}
@@ -2150,10 +2153,12 @@ const ScheduleMeetingDialog = memo(function ScheduleMeetingDialog({
 							</Field>
 						</div>
 
-						<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
+						<div className="grid grid-cols-1 gap-basalt-space-lg sm:grid-cols-2">
 							<Field label={t('收音模式', 'Capture Mode')}>
 								<SegmentControl
 									aria-label={t('预约收音模式', 'Scheduled capture mode')}
+									appearance="surface"
+									fullWidth
 									value={recMode}
 									onValueChange={(v) => setRecMode(v as RecordingMode)}
 									options={captureModeOptions}
@@ -2212,8 +2217,8 @@ const ScheduleMeetingDialog = memo(function ScheduleMeetingDialog({
 						</SectionRule>
 
 						{mode === 'create' ? (
-							<div className="flex items-center justify-between gap-basalt-space-md rounded-basalt-md border border-basalt-border/75 px-basalt-space-md py-basalt-space-sm">
-								<div className="space-y-0.5">
+							<div className="flex items-center justify-between gap-basalt-space-lg rounded-basalt-md border border-basalt-border/75 px-basalt-space-lg py-basalt-space-sm">
+								<div className="space-y-1">
 									<Text size="sm" bold>
 										{t('开录时自动开启实时文本翻译', 'Enable text translation on start')}
 									</Text>

@@ -156,7 +156,7 @@ export function ExternalReportsSection({
 										<FileText className="size-basalt-icon-sm shrink-0 text-basalt-accent" />
 										<span className="truncate font-semibold">{rep.title || rep.slug}</span>
 									</Button>
-									<div className="flex flex-wrap items-center gap-basalt-space-xs">
+									<div className="flex flex-wrap items-center gap-basalt-space-sm">
 										{rep.source ? <Badge tone="info">{rep.source}</Badge> : null}
 										<Badge tone="neutral" className="font-basalt-mono tabular-nums">
 											rev {rep.revision}

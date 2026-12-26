@@ -15,7 +15,7 @@ function renderInline(tokens: readonly MarkdownInlineToken[], keyPrefix: string)
 				return <Fragment key={key}>{token.text}</Fragment>
 			case 'code':
 				return (
-					<Code key={key} className="text-[0.8125rem]">
+					<Code key={key} className="text-basalt-md">
 						{token.code}
 					</Code>
 				)
@@ -68,7 +68,7 @@ function renderBlock(block: MarkdownBlock, idx: number): ReactNode {
 			return <p key={key}>{renderLines(block.lines, key)}</p>
 		case 'code':
 			return (
-				<CodeBlock key={key} title={block.lang || undefined} className="my-1.5">
+				<CodeBlock key={key} title={block.lang || undefined} className="my-2">
 					{block.code}
 				</CodeBlock>
 			)

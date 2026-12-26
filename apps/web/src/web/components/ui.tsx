@@ -99,7 +99,7 @@ export function SeriesPicker({
 				/>
 				<Button
 					size={iconSize}
-					variant="outline"
+					variant="ghost"
 					icon={<X />}
 					aria-label={t('取消新建系列', 'Cancel create series')}
 					onClick={() => {
@@ -128,7 +128,7 @@ export function SeriesPicker({
 					<SelectItem value={NONE_SERIES}>{t('未归属系列', 'No series')}</SelectItem>
 					{series.map((s) => (
 						<SelectItem key={s.id} value={s.id}>
-							<span className="inline-flex items-center gap-1.5" data-series-color={s.color}>
+							<span className="inline-flex items-center gap-2" data-series-color={s.color}>
 								<span className="roso-series-dot" />
 								<span>{s.name}</span>
 							</span>
@@ -180,7 +180,7 @@ export function TagPicker({
 	}
 
 	return (
-		<div className="flex w-full min-w-0 flex-wrap items-center gap-basalt-space-md">
+		<div className="flex w-full min-w-0 flex-wrap items-center gap-basalt-space-lg">
 			{tags.map((tag) => {
 				const active = selectedSet.has(tag.id)
 				return (
@@ -388,9 +388,9 @@ export function NoteComposer({
 			<div
 				data-basalt-surface-root=""
 				data-basalt-floating=""
-				className="basalt-ui space-y-basalt-space-md rounded-basalt-card p-basalt-card ring-1 ring-basalt-border shadow-basalt-floating"
+				className="basalt-ui space-y-basalt-space-lg rounded-basalt-card p-basalt-card ring-1 ring-basalt-border shadow-basalt-floating"
 			>
-				<div className="flex items-center justify-between gap-basalt-space-md">
+				<div className="flex items-center justify-between gap-basalt-space-lg">
 					<Text size="sm" bold>
 						{isEntityTarget
 							? t('批注名称 · AI 联动修正全文', 'Annotate Entity · Global AI Sync')
@@ -404,12 +404,12 @@ export function NoteComposer({
 						onClick={onCancel}
 					/>
 				</div>
-				<blockquote className="border-l-2 border-basalt-link pl-basalt-space-md text-basalt-sm text-basalt-muted-foreground">
+				<blockquote className="border-l-2 border-basalt-link pl-basalt-space-lg text-basalt-sm text-basalt-muted-foreground">
 					{target.quote}
 				</blockquote>
 				<Separator />
 				{isEntityTarget ? (
-					<div className="flex flex-wrap gap-basalt-space-md">
+					<div className="flex flex-wrap gap-basalt-space-lg">
 						{ENTITY_QUICK_INTENTS.map((intent) => (
 							<Button
 								key={intent.label}
