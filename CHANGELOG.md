@@ -4,9 +4,20 @@ All notable changes to Rosō are documented in this file.
 
 ## [0.5.1] - 2026-12-29
 
+### Added
+
+- **Dual-Bus Multi-FSM Live Recording Architecture (Schema v14)**: Replaced legacy `trackCapture`, `liveBatchCommitter`, and `legacyCoordinatorBridge` with explicit `RealtimeBus` / `PipelineBus` event topology, `SessionLifecycleFSM`, `TimelineStore`, `PipelineSupervisor` 5-domain recovery, modular realtime/pipeline FSMs, read-only `TelemetryAndWsGateway`, 17-module topology guard, and 45-minute synthetic replay budget gate (`Eval-L6`) (`4cd5faf`, `f81a525`, `c76f175`, `3d75cbe`, `ac2fb23`).
+- **Buffer-to-Batch Timeline & Gemini Decision 2 Paralinguistics**: Introduced open-WAV pread windows, async M-to-N batch calibration with literal cleanup, Gemini Decision 2 multimodal tone/emotion/conflict/hesitation/urgency analysis (replacing local Audio-Jev), seamless live transcript staging shelf, and unified turn calibration/translation status indicator (`7c1eb67`, `a1084c4`, `70e6776`, `b447e90`, `3695fe5`, `c405e57`, `47d7c6a`).
+- **Review Pulse Overview & Productivity UX**: Added Review Overview subway speaker-timeline tab, 3-node physical API call timeline in the unified sidebar monitor, expanded 2-column debug popover, full-width Actions view with per-meeting Complete All / Dismiss All / Restore controls, 4-column People directory, and Review Copilot cross-asset sync (`ef214b7`, `de097ce`, `7bac079`, `319dc1e`, `c427a67`, `5797bcb`).
+
 ### Changed
 
-- Align `apps/sync` `GET /api/live` with `system1-live`: probe required D1 (`SELECT 1 AS ok`) with a 2,000 ms deadline, validate `DB` and `BUCKET` binding presence (`503` `status: "down"` + `console.error` on failure), add `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff`, and `checks: { db, bucket }`, and expand unit tests.
+- **Cloud Sync `/api/live` (`system1-live`)**: Probe required D1 (`SELECT 1 AS ok`) with a 2,000 ms deadline, validate `DB` and `BUCKET` binding presence (`503` `status: "down"` + `console.error` on failure), add `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff`, and `checks: { db, bucket }`, and expand unit tests (`0ee36ca`).
+- **Basalt 3.10 Design System Alignment**: Upgraded `@nocoo/basalt` to `^3.10.0`, stripped private frosted-glass CSS overrides, normalized spacing/cards/radii, and migrated bare HTML controls to Basalt primitives (`9156c76`, `782bc03`, `9a45497`, `437969a`, `7807c62`, `f9b4f01`).
+
+### Fixed
+
+- **Live Recording Resilience, Sync v3, & UI Hygiene**: Hardened egress authorization, multi-fence prefix watermarks, physical audio slice binding, mode-switch/pause/stop seal retry convergence, Sync v3 order-only `pubseq` drift healing, adaptive ambient silence gating, `±12h` Up Next filtering, single-character CJK avatars, viewport-bounded series dropdowns, and translation model chip precedence (`9b85566`, `17d7c1`, `5715a0d`, `445426d`, `6817daf`, `ac2fb23`, `e5991ed`).
 
 ## [0.5.0] - 2026-12-23
 
