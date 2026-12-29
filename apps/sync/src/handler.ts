@@ -23,10 +23,33 @@ const SHA256_RE = /^[a-f0-9]{64}$/
 const ENTITY_ID_RE = /^[A-Za-z0-9_-]{1,120}$/
 const AUTH_CODE_TTL_MS = 60_000
 const ACCESS_TOKEN_TTL_SEC = 3600
+const LIVE_TIMEOUT_MS = 2_000
+const LIVE_HEADERS = {
+	'X-Content-Type-Options': 'nosniff',
+	'X-Robots-Tag': 'noindex',
+}
 
 export interface SyncHandlerDeps {
 	verifyAccessJwt?: (request: Request, env: SyncWorkerEnv) => Promise<VerifiedAccessIdentity | null>
 	nowMs?: () => number
+	liveTimeoutMs?: number
+}
+
+// Limits handler wait time against a shared deadline; does not cancel in-flight D1 queries.
+async function withDeadline<T>(promise: Promise<T>, deadline: number): Promise<T> {
+	const remaining = deadline - Date.now()
+	if (remaining <= 0) throw new Error('live_timeout')
+	let timer: ReturnType<typeof setTimeout> | undefined
+	try {
+		return await Promise.race([
+			promise,
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new Error('live_timeout')), remaining)
+			}),
+		])
+	} finally {
+		if (timer !== undefined) clearTimeout(timer)
+	}
 }
 
 function jsonResponse(
@@ -189,12 +212,43 @@ export async function handleSyncRequest(
 	const nowSec = Math.floor(nowMs() / 1000)
 
 	if (method === 'GET' && path === '/api/live') {
-		return jsonResponse({
-			status: 'ok',
-			service: 'roso-sync',
-			version: syncPkg.version,
-			timestamp: nowIso,
-		})
+		const deadline = Date.now() + (deps.liveTimeoutMs ?? LIVE_TIMEOUT_MS)
+		let dbOk = false
+		if (!env?.DB) {
+			console.error('live_check_missing_binding', 'DB')
+		} else {
+			try {
+				const row = await withDeadline(
+					env.DB.prepare('SELECT 1 AS ok').first<{ ok: number }>(),
+					deadline,
+				)
+				if (row?.ok !== 1) throw new Error('unexpected_result')
+				dbOk = true
+			} catch (err) {
+				console.error('live_check_db_failed', err instanceof Error ? err.message : String(err))
+			}
+		}
+
+		const bucketOk = Boolean(env?.BUCKET)
+		if (!bucketOk) {
+			console.error('live_check_missing_binding', 'BUCKET')
+		}
+
+		const healthy = dbOk && bucketOk
+		return jsonResponse(
+			{
+				status: healthy ? 'ok' : 'down',
+				service: 'roso-sync',
+				version: syncPkg.version,
+				timestamp: nowIso,
+				checks: {
+					db: dbOk ? 'ok' : 'error',
+					bucket: bucketOk ? 'ok' : 'error',
+				},
+			},
+			healthy ? 200 : 503,
+			LIVE_HEADERS,
+		)
 	}
 
 	if (method === 'GET' && path === '/auth/login') {

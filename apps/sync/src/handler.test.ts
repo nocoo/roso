@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { describe, it } from 'node:test'
+import syncPkg from '../package.json' with { type: 'json' }
 import {
 	base64UrlEncode,
 	clearJwksCache,
@@ -383,14 +384,20 @@ describe('roso-sync Worker HTTP end-to-end', () => {
 				env,
 			)
 			assert.equal(liveRes.status, 200)
+			assert.equal(liveRes.headers.get('content-type'), 'application/json; charset=utf-8')
+			assert.equal(liveRes.headers.get('cache-control'), 'no-store')
+			assert.equal(liveRes.headers.get('x-robots-tag'), 'noindex')
+			assert.equal(liveRes.headers.get('x-content-type-options'), 'nosniff')
 			const liveJson = (await liveRes.json()) as {
 				status: string
 				service: string
 				version: string
+				checks: { db: string; bucket: string }
 			}
 			assert.equal(liveJson.status, 'ok')
 			assert.equal(liveJson.service, 'roso-sync')
-			assert.equal(liveJson.version, '0.5.0')
+			assert.equal(liveJson.version, syncPkg.version)
+			assert.deepEqual(liveJson.checks, { db: 'ok', bucket: 'ok' })
 
 			const verifier = randomToken(48)
 			const challenge = await computePkceChallenge(verifier)
@@ -1217,6 +1224,113 @@ describe('roso-sync Worker HTTP end-to-end', () => {
 			assert.deepEqual(batchCalls, [2, 2])
 		} finally {
 			db.close()
+		}
+	})
+
+	it('enforces system1-live contract on /api/live (missing bindings, errors, deadline timeout, no 200 logs)', async () => {
+		const { env, close } = createTestEnv()
+		const logs: unknown[][] = []
+		const infos: unknown[][] = []
+		const errors: unknown[][] = []
+		const origLog = console.log
+		const origInfo = console.info
+		const origError = console.error
+		console.log = (...args) => {
+			logs.push(args)
+		}
+		console.info = (...args) => {
+			infos.push(args)
+		}
+		console.error = (...args) => {
+			errors.push(args)
+		}
+		try {
+			const okRes = await handleSyncRequest(
+				new Request('https://roso-sync.worker.hexly.ai/api/live'),
+				env,
+			)
+			assert.equal(okRes.status, 200)
+			assert.equal(okRes.headers.get('content-type'), 'application/json; charset=utf-8')
+			assert.equal(okRes.headers.get('cache-control'), 'no-store')
+			assert.equal(okRes.headers.get('x-robots-tag'), 'noindex')
+			assert.equal(okRes.headers.get('x-content-type-options'), 'nosniff')
+			const okText = await okRes.text()
+			assert.ok(okText.length <= 4096)
+			assert.equal(logs.length, 0)
+			assert.equal(infos.length, 0)
+			assert.equal(errors.length, 0)
+
+			const noDb = await handleSyncRequest(
+				new Request('https://roso-sync.worker.hexly.ai/api/live'),
+				{ ...env, DB: undefined as unknown as D1DatabaseLike },
+			)
+			assert.equal(noDb.status, 503)
+			assert.deepEqual(((await noDb.json()) as { checks: unknown }).checks, {
+				db: 'error',
+				bucket: 'ok',
+			})
+
+			const noBucket = await handleSyncRequest(
+				new Request('https://roso-sync.worker.hexly.ai/api/live'),
+				{ ...env, BUCKET: undefined as unknown as R2BucketLike },
+			)
+			assert.equal(noBucket.status, 503)
+			assert.deepEqual(((await noBucket.json()) as { checks: unknown }).checks, {
+				db: 'ok',
+				bucket: 'error',
+			})
+
+			const dbErrorEnv: SyncWorkerEnv = {
+				...env,
+				DB: {
+					prepare: () => ({
+						bind: () => {
+							throw new Error('unused')
+						},
+						first: () => Promise.reject(new Error('secret d1 detail')),
+						all: () => Promise.resolve({ results: [] }),
+						run: () => Promise.resolve({ success: true }),
+					}),
+					batch: () => Promise.resolve([]),
+				},
+			}
+			const failed = await handleSyncRequest(
+				new Request('https://roso-sync.worker.hexly.ai/api/live'),
+				dbErrorEnv,
+			)
+			assert.equal(failed.status, 503)
+			const failedText = await failed.text()
+			assert.ok(!failedText.includes('secret d1 detail'))
+			assert.equal((JSON.parse(failedText) as { status: string }).status, 'down')
+
+			const never = new Promise<never>(() => {})
+			const slowEnv: SyncWorkerEnv = {
+				...env,
+				DB: {
+					prepare: () => ({
+						bind: () => {
+							throw new Error('unused')
+						},
+						first: () => never,
+						all: () => Promise.resolve({ results: [] }),
+						run: () => Promise.resolve({ success: true }),
+					}),
+					batch: () => Promise.resolve([]),
+				},
+			}
+			const timedOut = await handleSyncRequest(
+				new Request('https://roso-sync.worker.hexly.ai/api/live'),
+				slowEnv,
+				{ liveTimeoutMs: 15 },
+			)
+			assert.equal(timedOut.status, 503)
+			assert.equal(((await timedOut.json()) as { status: string }).status, 'down')
+			assert.ok(errors.length >= 4)
+		} finally {
+			console.log = origLog
+			console.info = origInfo
+			console.error = origError
+			close()
 		}
 	})
 })

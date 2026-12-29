@@ -516,8 +516,8 @@ export function ReviewView({
 						'Synced audio playback · AI note refinement · Plugin artifacts',
 					)}
 				/>
-				<LayerCard className="flex flex-1 items-center justify-center md:min-h-0">
-					<Empty
+				<LayerCard className="flex-1 justify-center md:min-h-0">
+					<LayerCard.Empty
 						icon={<Clapperboard />}
 						title={t('尚未选择要复盘的会议', 'No meeting selected')}
 						description={t(
@@ -815,7 +815,7 @@ export function ReviewView({
 					<Input
 						aria-label={t('编辑会议标题', 'Edit meeting title')}
 						value={titleDraft}
-						className="w-full pr-[4.5rem]"
+						className="w-full pr-18"
 						onChange={(e) => setTitleDraft(e.target.value)}
 						onKeyDown={(event) => {
 							if (event.key === 'Escape') {
@@ -847,7 +847,7 @@ export function ReviewView({
 					</div>
 				</form>
 			) : (
-				<span className="inline-flex max-w-full items-start gap-basalt-space-xs">
+				<span className="inline-flex max-w-full items-start gap-basalt-space-sm">
 					<span className="min-w-0 break-words">{meeting.title}</span>
 					<Button
 						variant="ghost"
@@ -914,7 +914,7 @@ export function ReviewView({
 								className={
 									editingTitleForId === meeting.id
 										? 'shrink-0 text-basalt-muted-foreground hover:text-basalt-foreground'
-										: 'mt-0.5 shrink-0 text-basalt-muted-foreground hover:text-basalt-foreground'
+										: 'mt-1 shrink-0 text-basalt-muted-foreground hover:text-basalt-foreground'
 								}
 								onClick={onBack}
 							/>
@@ -987,15 +987,15 @@ export function ReviewView({
 							<DropdownMenuContent align="end" className="w-56">
 								<DropdownMenuLabel>{t('AI 交付物', 'AI Deliverables')}</DropdownMenuLabel>
 								<DropdownMenuItem onSelect={() => setRunningPlugin('pptx-deck')}>
-									<Presentation className="size-basalt-icon-lg shrink-0 text-amber-500" />
+									<Presentation className="size-basalt-icon-lg shrink-0 text-basalt-warning" />
 									{t('演示文稿 (PPTX)', 'Slide Deck (PPTX)')}
 								</DropdownMenuItem>
 								<DropdownMenuItem onSelect={() => setRunningPlugin('pdf-report')}>
-									<FileText className="size-basalt-icon-lg shrink-0 text-rose-500" />
+									<FileText className="size-basalt-icon-lg shrink-0 text-basalt-danger" />
 									{t('PDF 会议报告', 'PDF Report')}
 								</DropdownMenuItem>
 								<DropdownMenuItem onSelect={() => setRunningPlugin('transcript-export')}>
-									<ScrollText className="size-basalt-icon-lg shrink-0 text-emerald-600" />
+									<ScrollText className="size-basalt-icon-lg shrink-0 text-basalt-success" />
 									{t('导出文档', 'Export Document')}
 								</DropdownMenuItem>
 								<DropdownMenuItem onSelect={() => setRunningPlugin('weekly-report')}>
@@ -1045,14 +1045,14 @@ export function ReviewView({
 				<LayerCard padding="sm" className="flex-none" data-testid="review-insights-bar">
 					<div className="flex flex-col gap-basalt-space-sm lg:flex-row lg:items-center lg:justify-between lg:gap-basalt-layout">
 						<div className="min-w-0 flex-1 space-y-basalt-space-sm">
-							<div className="flex flex-wrap items-center gap-basalt-space-md">
+							<div className="flex flex-wrap items-center gap-basalt-space-lg">
 								<TagBadge
 									name={getSceneLabel(meeting.scene, locale)}
 									color={sceneAccentColor(meeting.scene)}
 									size="sm"
 								/>
 								{analytics.speakers.length > 0 ? (
-									<span className="inline-flex items-center gap-basalt-space-md text-basalt-sm text-basalt-muted-foreground">
+									<span className="inline-flex items-center gap-basalt-space-lg text-basalt-sm text-basalt-muted-foreground">
 										<Users className="size-basalt-icon-sm shrink-0" />
 										{t(
 											`${analytics.speakers.length} 位说话人 · ${analytics.turnCount} 段发言`,
@@ -1078,7 +1078,7 @@ export function ReviewView({
 							</div>
 
 							{analytics.speakers.length > 0 ? (
-								<div className="space-y-1.5">
+								<div className="space-y-2">
 									<div className="roso-speaker-bar">
 										{analytics.speakers.map((s) => {
 											const tone = speakerTone(s.track, s.speaker, speakerOrderMap)
@@ -1099,17 +1099,18 @@ export function ReviewView({
 											)
 										})}
 									</div>
-									<div className="flex flex-wrap items-center gap-1.5">
+									<div className="flex flex-wrap items-center gap-2">
 										{analytics.speakers.slice(0, 6).map((s) => {
 											const tone = speakerTone(s.track, s.speaker, speakerOrderMap)
 											const isActive = speakerFilter === s.speaker
 											const chipDisplay = speakerLookup.resolve(s.speaker)
 											const resolvedChipPerson = chipDisplay.person
 											const filterBtn = (
-												<button
-													type="button"
+												<Button
+													size="sm"
+													variant="ghost"
 													data-testid="review-speaker-chip-btn"
-													className="inline-flex min-w-0 items-center gap-1.5"
+													className="h-auto min-w-0 gap-2 p-0 hover:bg-transparent"
 													onClick={() => {
 														setSpeakerFilter((prev) => (prev === s.speaker ? null : s.speaker))
 														setTab('transcript')
@@ -1133,7 +1134,7 @@ export function ReviewView({
 													<span className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 														{s.sharePct}%
 													</span>
-												</button>
+												</Button>
 											)
 											return (
 												<div
@@ -1169,8 +1170,10 @@ export function ReviewView({
 															onSubmit={handleOverrideSpeaker}
 															onOpenPerson={onOpenPerson}
 															trigger={
-																<button
-																	type="button"
+																<Button
+																	size="icon-sm"
+																	variant="ghost"
+																	icon={<Pencil />}
 																	data-testid="review-speaker-link-btn"
 																	aria-label={t(
 																		`关联说话人 ${chipDisplay.displayName}`,
@@ -1180,10 +1183,8 @@ export function ReviewView({
 																		'关联到人物目录或改名',
 																		'Link to people directory or rename',
 																	)}
-																	className="-mr-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full text-basalt-muted-foreground transition-colors hover:bg-basalt-hover hover:text-basalt-foreground"
-																>
-																	<Pencil className="size-2.5" />
-																</button>
+																	className="size-5 rounded-full text-basalt-muted-foreground hover:text-basalt-foreground"
+																/>
 															}
 														/>
 													) : null}
@@ -1241,7 +1242,7 @@ export function ReviewView({
 											'notes.md · Final · Select text to ask AI to refine',
 										)}
 									</Code>
-									<div className="flex items-center gap-basalt-space-md">
+									<div className="flex items-center gap-basalt-space-lg">
 										<Button
 											size="sm"
 											variant="ghost"
@@ -1452,7 +1453,7 @@ export function ReviewView({
 						) : null}
 
 						{tab === 'transcript' ? (
-							<LayerCard.Body className="flex min-h-0 flex-1 flex-col p-0">
+							<div className="flex min-h-0 flex-1 flex-col">
 								<VirtualTranscriptList
 									ref={reviewTranscriptRef}
 									variant="review"
@@ -1468,7 +1469,7 @@ export function ReviewView({
 									scrollClassName="roso-split-scroll pt-basalt-card"
 									headerSlot={
 										meeting.turns.length > 0 ? (
-											<div className="flex flex-wrap items-center gap-basalt-space-md px-basalt-card pb-basalt-space-sm">
+											<div className="flex flex-wrap items-center gap-basalt-space-lg px-basalt-card pb-basalt-space-sm">
 												<div className="relative min-w-44 flex-1">
 													<Input
 														size="sm"
@@ -1547,7 +1548,7 @@ export function ReviewView({
 									onQuickNote={handleQuickReviewTranscriptNote}
 									onSeekSec={seekTo}
 								/>
-							</LayerCard.Body>
+							</div>
 						) : null}
 
 						{tab === 'artifacts' ? (
@@ -1560,15 +1561,15 @@ export function ReviewView({
 									)}
 								>
 									<div className="roso-deliverable-grid" data-testid="deliverables-studio">
-										<button
-											type="button"
-											className="roso-deliverable-card is-amber basalt-focus"
+										<Button
+											variant="outline"
+											className="roso-deliverable-card is-amber h-auto justify-start whitespace-normal"
 											onClick={() => setRunningPlugin('pptx-deck')}
 										>
 											<span className="roso-deliverable-icon" aria-hidden="true">
 												<Presentation />
 											</span>
-											<span className="flex min-w-0 flex-1 flex-col gap-basalt-space-xs">
+											<span className="flex min-w-0 flex-1 flex-col gap-basalt-space-sm">
 												<span className="block text-basalt-md font-semibold leading-snug text-basalt-foreground">
 													{t('演示文稿 (PPTX)', 'Slide Deck (PPTX)')}
 												</span>
@@ -1579,17 +1580,17 @@ export function ReviewView({
 													)}
 												</span>
 											</span>
-										</button>
+										</Button>
 
-										<button
-											type="button"
-											className="roso-deliverable-card is-rose basalt-focus"
+										<Button
+											variant="outline"
+											className="roso-deliverable-card is-rose h-auto justify-start whitespace-normal"
 											onClick={() => setRunningPlugin('pdf-report')}
 										>
 											<span className="roso-deliverable-icon" aria-hidden="true">
 												<FileText />
 											</span>
-											<span className="flex min-w-0 flex-1 flex-col gap-basalt-space-xs">
+											<span className="flex min-w-0 flex-1 flex-col gap-basalt-space-sm">
 												<span className="block text-basalt-md font-semibold leading-snug text-basalt-foreground">
 													{t('PDF 会议报告', 'PDF Report')}
 												</span>
@@ -1600,17 +1601,17 @@ export function ReviewView({
 													)}
 												</span>
 											</span>
-										</button>
+										</Button>
 
-										<button
-											type="button"
-											className="roso-deliverable-card is-emerald basalt-focus"
+										<Button
+											variant="outline"
+											className="roso-deliverable-card is-emerald h-auto justify-start whitespace-normal"
 											onClick={() => setRunningPlugin('transcript-export')}
 										>
 											<span className="roso-deliverable-icon" aria-hidden="true">
 												<ScrollText />
 											</span>
-											<span className="flex min-w-0 flex-1 flex-col gap-basalt-space-xs">
+											<span className="flex min-w-0 flex-1 flex-col gap-basalt-space-sm">
 												<span className="block text-basalt-md font-semibold leading-snug text-basalt-foreground">
 													{t('导出文档', 'Export Document')}
 												</span>
@@ -1621,17 +1622,17 @@ export function ReviewView({
 													)}
 												</span>
 											</span>
-										</button>
+										</Button>
 
-										<button
-											type="button"
-											className="roso-deliverable-card is-indigo basalt-focus"
+										<Button
+											variant="outline"
+											className="roso-deliverable-card is-indigo h-auto justify-start whitespace-normal"
 											onClick={() => setRunningPlugin('weekly-report')}
 										>
 											<span className="roso-deliverable-icon" aria-hidden="true">
 												<Mail />
 											</span>
-											<span className="flex min-w-0 flex-1 flex-col gap-basalt-space-xs">
+											<span className="flex min-w-0 flex-1 flex-col gap-basalt-space-sm">
 												<span className="block text-basalt-md font-semibold leading-snug text-basalt-foreground">
 													{t('跟进邮件', 'Follow-up Email')}
 												</span>
@@ -1642,19 +1643,19 @@ export function ReviewView({
 													)}
 												</span>
 											</span>
-										</button>
+										</Button>
 										{whiteboardEnabled && onStartWhiteboard ? (
-											<button
-												type="button"
+											<Button
+												variant="outline"
 												data-testid="deliverable-whiteboard-card"
 												disabled={Boolean(runningWhiteboard)}
-												className="roso-deliverable-card is-indigo basalt-focus lg:col-span-2"
+												className="roso-deliverable-card is-indigo h-auto justify-start whitespace-normal lg:col-span-2"
 												onClick={() => void handleStartWhiteboard()}
 											>
 												<span className="roso-deliverable-icon" aria-hidden="true">
 													<GitBranch />
 												</span>
-												<span className="flex min-w-0 flex-1 flex-col gap-basalt-space-xs">
+												<span className="flex min-w-0 flex-1 flex-col gap-basalt-space-sm">
 													<span className="block text-basalt-md font-semibold leading-snug text-basalt-foreground">
 														{t('AI 逻辑白板', 'AI Logic Whiteboard')}
 													</span>
@@ -1665,15 +1666,15 @@ export function ReviewView({
 														)}
 													</span>
 												</span>
-											</button>
+											</Button>
 										) : null}
 									</div>
 								</SectionRule>
 
 								{runningWhiteboard ? (
 									<LayerCard padding="md" outlined data-testid="whiteboard-running-card">
-										<div className="flex items-center justify-between gap-basalt-space-md">
-											<div className="min-w-0 space-y-basalt-space-xs">
+										<div className="flex items-center justify-between gap-basalt-space-lg">
+											<div className="min-w-0 space-y-basalt-space-sm">
 												<div className="flex items-center gap-basalt-space-sm">
 													<Text bold>
 														{t('正在生成 AI 逻辑白板…', 'Generating AI Logic Whiteboard…')}
@@ -1799,21 +1800,19 @@ export function ReviewView({
 										<LayerCard.Title>{t('Rosō AI 复盘助手', 'Rosō AI Review')}</LayerCard.Title>
 									</div>
 								</LayerCard.Header>
-								<LayerCard.Body
-									className={`flex flex-col gap-basalt-space-md md:min-h-0 md:flex-1 md:overflow-y-auto ${copilotMessages.length === 0 ? 'justify-center' : ''}`}
-								>
-									{copilotMessages.length === 0 ? (
-										<Empty
-											size="sm"
-											icon={<Sparkles />}
-											title={t('深度追问与同步修正', 'Ask & Sync Corrections')}
-											description={t(
-												'基于终版纪要、逐字稿、工作区与文档作答；直接指出任何错误即可同步修正全部资产。',
-												'Answers from notes, transcript, workspace, and docs. Point out any error to sync fixes across all assets.',
-											)}
-										/>
-									) : (
-										copilotMessages.map((msg) => (
+								{copilotMessages.length === 0 ? (
+									<LayerCard.Empty
+										className="md:min-h-0 md:flex-1"
+										icon={<Sparkles />}
+										title={t('深度追问与同步修正', 'Ask & Sync Corrections')}
+										description={t(
+											'基于终版纪要、逐字稿、工作区与文档作答；直接指出任何错误即可同步修正全部资产。',
+											'Answers from notes, transcript, workspace, and docs. Point out any error to sync fixes across all assets.',
+										)}
+									/>
+								) : (
+									<LayerCard.Body className="flex flex-col gap-basalt-space-lg md:min-h-0 md:flex-1 md:overflow-y-auto">
+										{copilotMessages.map((msg) => (
 											<LayerCard
 												key={msg.id}
 												padding="sm"
@@ -1848,11 +1847,11 @@ export function ReviewView({
 													</Button>
 												) : null}
 											</LayerCard>
-										))
-									)}
-								</LayerCard.Body>
+										))}
+									</LayerCard.Body>
+								)}
 								<LayerCard.Well className="flex-none space-y-basalt-space-sm">
-									<div className="flex flex-wrap gap-basalt-space-md">
+									<div className="flex flex-wrap gap-basalt-space-lg">
 										{(isEn ? REVIEW_COPILOT_PROMPTS_EN : REVIEW_COPILOT_PROMPTS_ZH).map(
 											(prompt) => (
 												<Button
@@ -1900,7 +1899,7 @@ export function ReviewView({
 							<>
 								<LayerCard className="shrink-0">
 									<LayerCard.Header>
-										<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+										<div className="min-w-0 flex-1 space-y-basalt-space-sm">
 											<LayerCard.Title>{t('回听', 'Playback')}</LayerCard.Title>
 											<LayerCard.Description className="truncate font-basalt-mono">
 												{meeting.hasAudio.mic && meeting.hasAudio.remote
@@ -1912,7 +1911,7 @@ export function ReviewView({
 															: t('无录音文件', 'No audio files')}
 											</LayerCard.Description>
 										</div>
-										<div className="flex shrink-0 items-center gap-basalt-space-md">
+										<div className="flex shrink-0 items-center gap-basalt-space-lg">
 											<Button
 												size="sm"
 												variant="ghost"
@@ -1945,7 +1944,7 @@ export function ReviewView({
 											) : null}
 										</div>
 									</LayerCard.Header>
-									<LayerCard.Body className="space-y-basalt-space-md">
+									<LayerCard.Body className="space-y-basalt-space-lg">
 										<div className="flex items-center gap-basalt-space-lg">
 											<Button
 												size="icon"
@@ -1955,8 +1954,8 @@ export function ReviewView({
 												disabled={!meeting.hasAudio.mic && !meeting.hasAudio.remote}
 												onClick={togglePlay}
 											/>
-											<div className="min-w-0 flex-1 space-y-basalt-space-xs">
-												<div className="px-0.5 py-1.5">
+											<div className="min-w-0 flex-1 space-y-basalt-space-sm">
+												<div className="px-1 py-2">
 													<Slider
 														aria-label={t('播放进度', 'Playback position')}
 														labels={[t('播放进度', 'Playback position')]}
@@ -1977,7 +1976,7 @@ export function ReviewView({
 												</div>
 											</div>
 										</div>
-										<ol className="space-y-basalt-space-xs">
+										<ol className="space-y-basalt-space-sm">
 											{chapters.map((item) => (
 												<li key={`${item.label}-${String(item.at)}`}>
 													<Button
@@ -2053,7 +2052,7 @@ export function ReviewView({
 												{t('高光语气与情绪时刻', 'Vocal & Emotion Highlights')}
 											</LayerCard.Title>
 										</LayerCard.Header>
-										<LayerCard.Body className="flex flex-wrap gap-basalt-space-md">
+										<LayerCard.Body className="flex flex-wrap gap-basalt-space-lg">
 											{analytics.emotionHighlights.map((h) => {
 												const hDisplay = speakerLookup.resolve(h.speaker)
 												const btn = (
@@ -2106,14 +2105,14 @@ export function ReviewView({
 								{noteSuggestions.map((sug, idx) => (
 									<LayerCard key={`${sug.targetId}-${String(idx)}`} className="shrink-0">
 										<LayerCard.Header>
-											<div className="min-w-0 space-y-basalt-space-xs">
+											<div className="min-w-0 space-y-basalt-space-sm">
 												<LayerCard.Title>{sug.title}</LayerCard.Title>
 												<LayerCard.Description>
 													{t('AI 建议', 'AI Suggestion')}
 												</LayerCard.Description>
 											</div>
 										</LayerCard.Header>
-										<LayerCard.Body className="space-y-basalt-space-md">
+										<LayerCard.Body className="space-y-basalt-space-lg">
 											<Text size="sm">{sug.suggestedNote}</Text>
 											<Button
 												size="sm"

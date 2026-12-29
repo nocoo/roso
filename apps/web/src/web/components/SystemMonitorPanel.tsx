@@ -694,9 +694,10 @@ export const ConsoleAudioSection = memo(function ConsoleAudioSection({
 				{CAPTURE_MODES.map((item) => {
 					const active = mode === item.value
 					return (
-						<button
+						<Button
 							key={item.value}
-							type="button"
+							size="sm"
+							variant="ghost"
 							aria-pressed={active}
 							title={item.title}
 							data-testid={`capture-mode-${item.value}`}
@@ -706,7 +707,7 @@ export const ConsoleAudioSection = memo(function ConsoleAudioSection({
 							}}
 						>
 							{item.label}
-						</button>
+						</Button>
 					)
 				})}
 			</div>
@@ -920,8 +921,9 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 							<span className={`roso-console-chip is-${perfView.chip.tone} font-basalt-mono`}>
 								{perfView.chip.label}
 							</span>
-							<button
-								type="button"
+							<Button
+								size="sm"
+								variant="ghost"
 								className="roso-console-expand font-basalt-mono"
 								onClick={() => setOpen((prev) => !prev)}
 								title={t('展开监控详情', 'Open monitor details')}
@@ -929,7 +931,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 							>
 								<span>{telemetry.length > 0 ? telemetry.length : 'SQL'}</span>
 								<ChevronRight className="size-basalt-icon-sm shrink-0" />
-							</button>
+							</Button>
 						</div>
 					</div>
 
@@ -1271,7 +1273,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 									{perfView.subsystems.map((item) => (
 										<div key={item.key} className="roso-console-subsys-item">
 											<div className="roso-console-subsys-top">
-												<span className="inline-flex shrink-0 items-center gap-1.5">
+												<span className="inline-flex shrink-0 items-center gap-2">
 													<span
 														aria-hidden="true"
 														className={`roso-console-subsys-dot is-${item.dot}`}
@@ -1322,7 +1324,6 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 												key={kind}
 												size="sm"
 												variant={active ? 'secondary' : 'ghost'}
-												className="h-6 px-2 text-basalt-xs"
 												onClick={() => setFilter(kind)}
 											>
 												{count > 0 ? `${label} ${count}` : label}
@@ -1332,7 +1333,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 								</div>
 
 								{(filter === 'all' || filter === 'batch') && batchStats.total > 0 ? (
-									<div className="flex flex-wrap items-center gap-1.5 rounded-basalt-md bg-basalt-muted/40 px-2.5 py-1.5 text-basalt-xs">
+									<div className="flex flex-wrap items-center gap-2 rounded-basalt-md bg-basalt-muted/40 px-3 py-2 text-basalt-xs">
 										<Scissors className="size-basalt-icon-sm shrink-0 text-basalt-link" />
 										<span className="font-medium text-basalt-foreground">
 											{t('Batch 精校上屏', 'Batch Timeline Calibration')}
@@ -1368,7 +1369,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 											return (
 												<div key={entry.id} className="roso-monitor-row">
 													<div className="flex items-center justify-between gap-2">
-														<span className="inline-flex min-w-0 items-center gap-basalt-space-md">
+														<span className="inline-flex min-w-0 items-center gap-basalt-space-lg">
 															<CategoryIcon className="size-basalt-icon shrink-0 text-basalt-muted-foreground" />
 															<span className="truncate text-basalt-xs font-medium text-basalt-foreground">
 																{entry.label}
@@ -1379,7 +1380,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 															{badge.text}
 														</Badge>
 													</div>
-													<div className="mt-0.5 flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
+													<div className="mt-1 flex items-center justify-between gap-2 text-basalt-xs text-basalt-muted-foreground">
 														<span className="min-w-0 truncate">
 															{entry.detail || entry.model || CATEGORY_META[entry.kind].label}
 														</span>

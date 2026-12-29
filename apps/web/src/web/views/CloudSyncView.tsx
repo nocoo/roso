@@ -11,7 +11,7 @@ import {
 	Text,
 	toast,
 } from '@nocoo/basalt'
-import { Empty } from '@nocoo/basalt/components/empty'
+import { Banner } from '@nocoo/basalt/components/banner'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
 import { SectionRule } from '@nocoo/basalt/components/section-rule'
 import {
@@ -23,7 +23,6 @@ import {
 } from '@nocoo/basalt/components/select'
 import { TagBadge } from '@nocoo/basalt/components/tag-badge'
 import {
-	AlertCircle,
 	ArrowRight,
 	CheckCircle2,
 	Clock,
@@ -281,7 +280,7 @@ export function CloudSyncView({
 					</span>
 				}
 				actions={
-					<div className="flex flex-wrap items-center gap-basalt-space-md">
+					<div className="flex flex-wrap items-center gap-basalt-space-lg">
 						<Badge tone={phaseBadge.tone} dot={status?.phase === 'syncing'}>
 							{phaseBadge.label}
 						</Badge>
@@ -344,11 +343,11 @@ export function CloudSyncView({
 					<span className="roso-kpi-icon" aria-hidden="true">
 						<CheckCircle2 />
 					</span>
-					<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+					<div className="min-w-0 flex-1 space-y-basalt-space-sm">
 						<div className="text-basalt-sm font-medium text-basalt-muted-foreground">
 							{t('已同步会议', 'Synced Meetings')}
 						</div>
-						<div className="flex items-baseline gap-basalt-space-md">
+						<div className="flex items-baseline gap-basalt-space-lg">
 							<span className="font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
 								{local ? `${local.counts.syncedMeetings} / ${local.counts.totalMeetings}` : '—'}
 							</span>
@@ -365,11 +364,11 @@ export function CloudSyncView({
 					<span className="roso-kpi-icon" aria-hidden="true">
 						<Clock />
 					</span>
-					<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+					<div className="min-w-0 flex-1 space-y-basalt-space-sm">
 						<div className="text-basalt-sm font-medium text-basalt-muted-foreground">
 							{t('未同步 / 待推送', 'Unsynced / Pending')}
 						</div>
-						<div className="flex items-baseline gap-basalt-space-md">
+						<div className="flex items-baseline gap-basalt-space-lg">
 							<span className="font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
 								{local ? unsyncedCount : '—'}
 							</span>
@@ -389,13 +388,13 @@ export function CloudSyncView({
 					<span className="roso-kpi-icon" aria-hidden="true">
 						<HardDrive />
 					</span>
-					<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+					<div className="min-w-0 flex-1 space-y-basalt-space-sm">
 						<div className="text-basalt-sm font-medium text-basalt-muted-foreground">
 							{remote
 								? t('云端音频与产物 (R2)', 'Cloud Audio & Files (R2)')
 								: t('本机已索引音频/产物', 'Indexed Blobs')}
 						</div>
-						<div className="flex items-baseline gap-basalt-space-md">
+						<div className="flex items-baseline gap-basalt-space-lg">
 							<span className="truncate font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
 								{formatBytes(
 									remote ? remote.counts.totalBlobBytes : (local?.counts.totalBlobBytes ?? 0),
@@ -417,11 +416,11 @@ export function CloudSyncView({
 					<span className="roso-kpi-icon" aria-hidden="true">
 						<Laptop />
 					</span>
-					<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+					<div className="min-w-0 flex-1 space-y-basalt-space-sm">
 						<div className="text-basalt-sm font-medium text-basalt-muted-foreground">
 							{t('已连接设备', 'Connected Devices')}
 						</div>
-						<div className="flex items-baseline gap-basalt-space-md">
+						<div className="flex items-baseline gap-basalt-space-lg">
 							<span className="truncate font-basalt-mono text-basalt-lg font-semibold tabular-nums text-basalt-foreground">
 								{connected && remote ? activeDevicesCount : t('未登录', 'Offline')}
 							</span>
@@ -436,22 +435,19 @@ export function CloudSyncView({
 			</div>
 
 			{status?.lastError || overview?.remoteError ? (
-				<LayerCard className="flex-none">
-					<LayerCard.Body className="flex items-center justify-between gap-basalt-space-md py-basalt-space-sm">
-						<div className="flex items-center gap-basalt-space-sm">
-							<AlertCircle className="size-basalt-icon-lg shrink-0 text-basalt-danger" />
-							<Text size="sm" className="text-basalt-danger">
-								{status?.lastError || overview?.remoteError}
-							</Text>
-						</div>
+				<Banner
+					tone="danger"
+					size="sm"
+					description={status?.lastError || overview?.remoteError || ''}
+					action={
 						<Button size="sm" variant="outline" onClick={() => void refresh()}>
 							{t('重试', 'Retry')}
 						</Button>
-					</LayerCard.Body>
-				</LayerCard>
+					}
+				/>
 			) : null}
 
-			<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
+			<div className="flex flex-wrap items-center justify-between gap-basalt-space-lg">
 				<SegmentControl
 					aria-label={t('云端同步视图切换', 'Cloud sync view tabs')}
 					value={activeTab}
@@ -481,7 +477,7 @@ export function CloudSyncView({
 					]}
 				/>
 
-				<div className="flex items-center gap-basalt-space-md text-basalt-xs text-basalt-muted-foreground">
+				<div className="flex items-center gap-basalt-space-lg text-basalt-xs text-basalt-muted-foreground">
 					<ShieldCheck className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
 					<span>
 						{t(
@@ -495,7 +491,7 @@ export function CloudSyncView({
 			{activeTab === 'local' ? (
 				<LayerCard className="roso-split-pane md:flex-1">
 					<LayerCard.Header className="flex-wrap gap-basalt-space-sm">
-						<div className="min-w-0 space-y-basalt-space-xs">
+						<div className="min-w-0 space-y-basalt-space-sm">
 							<LayerCard.Title>
 								{t('本机会议同步状态', 'Local Meeting Sync Status')}
 							</LayerCard.Title>
@@ -532,36 +528,35 @@ export function CloudSyncView({
 							]}
 						/>
 					</LayerCard.Header>
-					<LayerCard.Body className="roso-split-scroll">
-						{loading && !local ? (
-							<div className="flex min-h-48 items-center justify-center">
-								<Spinner />
-							</div>
-						) : filteredLocalMeetings.length === 0 ? (
-							<div className="flex min-h-56 items-center justify-center">
-								<Empty
-									icon={<Cloud />}
-									title={
-										localFilter === 'all'
-											? t('本机还没有会议记录', 'No local meetings yet')
-											: localFilter === 'synced'
-												? t('暂无已同步会议', 'No synced meetings yet')
-												: t('全部会议均已同步', 'All meetings are synced')
-									}
-									description={
-										localFilter === 'synced' && !connected
-											? t(
-													'登录后将自动把已完成的会议与录音上传到 Cloudflare 云端。',
-													'Sign in to Cloudflare to automatically sync completed meetings and audio.',
-												)
-											: t(
-													'新建并完成录制后，会议会在此显示同步状态与来源设备。',
-													'Completed meetings appear here with their sync state and recording machine.',
-												)
-									}
-								/>
-							</div>
-						) : (
+					{loading && !local ? (
+						<LayerCard.Body className="flex min-h-48 items-center justify-center">
+							<Spinner />
+						</LayerCard.Body>
+					) : filteredLocalMeetings.length === 0 ? (
+						<LayerCard.Empty
+							className="min-h-56 flex-1"
+							icon={<Cloud />}
+							title={
+								localFilter === 'all'
+									? t('本机还没有会议记录', 'No local meetings yet')
+									: localFilter === 'synced'
+										? t('暂无已同步会议', 'No synced meetings yet')
+										: t('全部会议均已同步', 'All meetings are synced')
+							}
+							description={
+								localFilter === 'synced' && !connected
+									? t(
+											'登录后将自动把已完成的会议与录音上传到 Cloudflare 云端。',
+											'Sign in to Cloudflare to automatically sync completed meetings and audio.',
+										)
+									: t(
+											'新建并完成录制后，会议会在此显示同步状态与来源设备。',
+											'Completed meetings appear here with their sync state and recording machine.',
+										)
+							}
+						/>
+					) : (
+						<LayerCard.Body className="roso-split-scroll">
 							<ul className="divide-y divide-basalt-border">
 								{filteredLocalMeetings.map((m) => {
 									const badge = syncStatusMeta(m.syncStatus, t)
@@ -572,10 +567,10 @@ export function CloudSyncView({
 											key={m.id}
 											data-testid="sync-local-meeting-row"
 											data-sync-status={m.syncStatus}
-											className="flex flex-wrap items-center justify-between gap-basalt-space-md py-basalt-space-md first:pt-0 last:pb-0"
+											className="flex flex-wrap items-center justify-between gap-basalt-space-lg py-basalt-space-lg first:pt-0 last:pb-0"
 										>
 											<div className="min-w-0 flex-1 space-y-basalt-space-sm">
-												<div className="flex flex-wrap items-center gap-basalt-space-md">
+												<div className="flex flex-wrap items-center gap-basalt-space-lg">
 													<Text size="md" bold className="truncate">
 														{m.title}
 													</Text>
@@ -590,7 +585,7 @@ export function CloudSyncView({
 													/>
 												</div>
 												<div className="flex flex-wrap items-center gap-x-basalt-space-lg gap-y-1 text-basalt-xs text-basalt-muted-foreground">
-													<span className="inline-flex items-center gap-basalt-space-md">
+													<span className="inline-flex items-center gap-basalt-space-lg">
 														<Laptop className="size-basalt-icon-sm shrink-0" />
 														{t('录制机器：', 'Recorded on: ')}
 														<span className="text-basalt-foreground">
@@ -600,7 +595,7 @@ export function CloudSyncView({
 													<span className="font-basalt-mono tabular-nums">
 														{formatDurationClock(m.durationSec)}
 													</span>
-													<span className="inline-flex items-center gap-basalt-space-md">
+													<span className="inline-flex items-center gap-basalt-space-lg">
 														<FileAudio className="size-basalt-icon-sm shrink-0" />
 														{m.blobCount > 0
 															? t(
@@ -635,15 +630,15 @@ export function CloudSyncView({
 									)
 								})}
 							</ul>
-						)}
-					</LayerCard.Body>
+						</LayerCard.Body>
+					)}
 				</LayerCard>
 			) : null}
 
 			{activeTab === 'cloud' ? (
 				<LayerCard className="roso-split-pane md:flex-1">
 					<LayerCard.Header>
-						<div className="min-w-0 space-y-basalt-space-xs">
+						<div className="min-w-0 space-y-basalt-space-sm">
 							<LayerCard.Title>
 								{t('Cloudflare 云端已存内容', 'Stored in Cloudflare Cloud')}
 							</LayerCard.Title>
@@ -660,42 +655,40 @@ export function CloudSyncView({
 							</LayerCard.Description>
 						</div>
 					</LayerCard.Header>
-					<LayerCard.Body className="roso-split-scroll">
-						{!connected ? (
-							<div className="flex min-h-60 items-center justify-center">
-								<Empty
-									icon={<CloudOff />}
-									title={t('尚未登录云端同步', 'Not signed in to Cloud Sync')}
-									description={t(
-										'云端同步为可选功能。登录后可在此查看所有云端会议、录音来源机器与 R2 存储占用。',
-										'Cloud sync is optional. Sign in to view cloud meetings, recording source machines, and R2 storage.',
-									)}
-									action={
-										<Button
-											icon={<LogIn />}
-											onClick={() => onStartLogin(endpointDraft, '/?view=sync&sync=connected')}
-										>
-											{t('一键登录 Cloudflare 同步', 'Sign in with Cloudflare')}
-										</Button>
-									}
-								/>
-							</div>
-						) : loading && !remote ? (
-							<div className="flex min-h-48 items-center justify-center">
-								<Spinner />
-							</div>
-						) : !remote || remote.meetings.length === 0 ? (
-							<div className="flex min-h-56 items-center justify-center">
-								<Empty
-									icon={<Radio />}
-									title={t('云端暂无已同步会议', 'No meetings in cloud yet')}
-									description={t(
-										'点击右上角「立即同步」将本机已完成的会议上传至 Cloudflare D1 与 R2。',
-										'Click "Sync Now" above to upload completed meetings to Cloudflare D1 & R2.',
-									)}
-								/>
-							</div>
-						) : (
+					{!connected ? (
+						<LayerCard.Empty
+							className="min-h-60 flex-1"
+							icon={<CloudOff />}
+							title={t('尚未登录云端同步', 'Not signed in to Cloud Sync')}
+							description={t(
+								'云端同步为可选功能。登录后可在此查看所有云端会议、录音来源机器与 R2 存储占用。',
+								'Cloud sync is optional. Sign in to view cloud meetings, recording source machines, and R2 storage.',
+							)}
+							action={
+								<Button
+									icon={<LogIn />}
+									onClick={() => onStartLogin(endpointDraft, '/?view=sync&sync=connected')}
+								>
+									{t('一键登录 Cloudflare 同步', 'Sign in with Cloudflare')}
+								</Button>
+							}
+						/>
+					) : loading && !remote ? (
+						<LayerCard.Body className="flex min-h-48 items-center justify-center">
+							<Spinner />
+						</LayerCard.Body>
+					) : !remote || remote.meetings.length === 0 ? (
+						<LayerCard.Empty
+							className="min-h-56 flex-1"
+							icon={<Radio />}
+							title={t('云端暂无已同步会议', 'No meetings in cloud yet')}
+							description={t(
+								'点击右上角「立即同步」将本机已完成的会议上传至 Cloudflare D1 与 R2。',
+								'Click "Sync Now" above to upload completed meetings to Cloudflare D1 & R2.',
+							)}
+						/>
+					) : (
+						<LayerCard.Body className="roso-split-scroll">
 							<ul className="divide-y divide-basalt-border">
 								{remote.meetings.map((m) => {
 									const presentLocally = localMeetingIds.has(m.id)
@@ -703,10 +696,10 @@ export function CloudSyncView({
 										<li
 											key={m.id}
 											data-testid="sync-remote-meeting-row"
-											className="flex flex-wrap items-center justify-between gap-basalt-space-md py-basalt-space-md first:pt-0 last:pb-0"
+											className="flex flex-wrap items-center justify-between gap-basalt-space-lg py-basalt-space-lg first:pt-0 last:pb-0"
 										>
 											<div className="min-w-0 flex-1 space-y-basalt-space-sm">
-												<div className="flex flex-wrap items-center gap-basalt-space-md">
+												<div className="flex flex-wrap items-center gap-basalt-space-lg">
 													<Text size="md" bold className="truncate">
 														{m.title}
 													</Text>
@@ -718,7 +711,7 @@ export function CloudSyncView({
 													</Badge>
 												</div>
 												<div className="flex flex-wrap items-center gap-x-basalt-space-lg gap-y-1 text-basalt-xs text-basalt-muted-foreground">
-													<span className="inline-flex items-center gap-basalt-space-md">
+													<span className="inline-flex items-center gap-basalt-space-lg">
 														<Laptop className="size-basalt-icon-sm shrink-0 text-basalt-link" />
 														{t('录音来源机器：', 'Recorded on: ')}
 														<span className="font-medium text-basalt-foreground">
@@ -730,7 +723,7 @@ export function CloudSyncView({
 													<span className="font-basalt-mono tabular-nums">
 														{formatDurationClock(m.durationSec)}
 													</span>
-													<span className="inline-flex items-center gap-basalt-space-md">
+													<span className="inline-flex items-center gap-basalt-space-lg">
 														<FileAudio className="size-basalt-icon-sm shrink-0" />
 														{t(
 															`音频 ${m.audioCount} · 产物 ${m.artifactCount} (${formatBytes(m.blobBytes)})`,
@@ -771,8 +764,8 @@ export function CloudSyncView({
 									)
 								})}
 							</ul>
-						)}
-					</LayerCard.Body>
+						</LayerCard.Body>
+					)}
 				</LayerCard>
 			) : null}
 
@@ -780,7 +773,7 @@ export function CloudSyncView({
 				<div className="roso-split-grid" data-split="equal">
 					<LayerCard className="roso-split-pane">
 						<LayerCard.Header>
-							<div className="min-w-0 space-y-basalt-space-xs">
+							<div className="min-w-0 space-y-basalt-space-sm">
 								<LayerCard.Title>{t('已连接设备', 'Connected Devices')}</LayerCard.Title>
 								<LayerCard.Description>
 									{t(
@@ -790,31 +783,33 @@ export function CloudSyncView({
 								</LayerCard.Description>
 							</div>
 						</LayerCard.Header>
-						<LayerCard.Body className="roso-split-scroll">
-							{!connected ? (
-								<Empty
-									icon={<Laptop />}
-									title={currentDeviceName || t('当前 Mac（未登录）', 'This Mac (Signed out)')}
-									description={t(
-										'登录后即可在此查看和管理所有同步设备。',
-										'Sign in to view and manage all synced devices.',
-									)}
-								/>
-							) : (remote?.devices ?? []).length === 0 ? (
-								<Empty
-									icon={<Laptop />}
-									title={t('暂无已连接设备', 'No devices registered')}
-									description={t('刷新后将列出当前账号下的同步设备。', 'Refresh to load devices.')}
-								/>
-							) : (
+						{!connected ? (
+							<LayerCard.Empty
+								className="flex-1"
+								icon={<Laptop />}
+								title={currentDeviceName || t('当前 Mac（未登录）', 'This Mac (Signed out)')}
+								description={t(
+									'登录后即可在此查看和管理所有同步设备。',
+									'Sign in to view and manage all synced devices.',
+								)}
+							/>
+						) : (remote?.devices ?? []).length === 0 ? (
+							<LayerCard.Empty
+								className="flex-1"
+								icon={<Laptop />}
+								title={t('暂无已连接设备', 'No devices registered')}
+								description={t('刷新后将列出当前账号下的同步设备。', 'Refresh to load devices.')}
+							/>
+						) : (
+							<LayerCard.Body className="roso-split-scroll">
 								<ul className="divide-y divide-basalt-border">
 									{(remote?.devices ?? []).map((dev) => (
 										<li
 											key={dev.id}
-											className="flex flex-wrap items-center justify-between gap-basalt-space-sm py-basalt-space-md first:pt-0 last:pb-0"
+											className="flex flex-wrap items-center justify-between gap-basalt-space-sm py-basalt-space-lg first:pt-0 last:pb-0"
 										>
-											<div className="min-w-0 flex-1 space-y-basalt-space-xs">
-												<div className="flex flex-wrap items-center gap-basalt-space-md">
+											<div className="min-w-0 flex-1 space-y-basalt-space-sm">
+												<div className="flex flex-wrap items-center gap-basalt-space-lg">
 													<Laptop className="size-basalt-icon-sm shrink-0 text-basalt-muted-foreground" />
 													<Text size="sm" bold className="truncate">
 														{dev.name}
@@ -851,13 +846,13 @@ export function CloudSyncView({
 										</li>
 									))}
 								</ul>
-							)}
-						</LayerCard.Body>
+							</LayerCard.Body>
+						)}
 					</LayerCard>
 
 					<LayerCard className="roso-split-pane">
 						<LayerCard.Header>
-							<div className="min-w-0 space-y-basalt-space-xs">
+							<div className="min-w-0 space-y-basalt-space-sm">
 								<LayerCard.Title>
 									{t('同步策略与设备标识', 'Sync Policy & Device Identity')}
 								</LayerCard.Title>
@@ -871,10 +866,10 @@ export function CloudSyncView({
 						</LayerCard.Header>
 						<LayerCard.Body className="space-y-basalt-layout">
 							<SectionRule title={t('本机标识与同步开关', 'Device & Background Sync')}>
-								<div className="space-y-basalt-space-md">
+								<div className="space-y-basalt-space-lg">
 									{connected ? (
-										<div className="flex items-center justify-between gap-basalt-space-md">
-											<div className="space-y-0.5">
+										<div className="flex items-center justify-between gap-basalt-space-lg">
+											<div className="space-y-1">
 												<Text size="sm" bold>
 													{t('后台自动同步', 'Automatic Background Sync')}
 												</Text>
@@ -897,7 +892,7 @@ export function CloudSyncView({
 									<Field
 										label={t('本机设备名称（云端标记录音来源）', 'This Mac Name (Source Label)')}
 									>
-										<div className="flex items-center gap-basalt-space-md">
+										<div className="flex items-center gap-basalt-space-lg">
 											<Input
 												aria-label={t('本机设备名称', 'This Mac Name')}
 												value={deviceNameDraft}
@@ -959,7 +954,7 @@ export function CloudSyncView({
 							<SectionRule title={t('Cloudflare 同步网关', 'Cloudflare Sync Gateway')}>
 								<div className="space-y-basalt-space-sm">
 									<Field label={t('同步服务端点', 'Sync Worker Endpoint')}>
-										<div className="flex items-center gap-basalt-space-md">
+										<div className="flex items-center gap-basalt-space-lg">
 											<Input
 												aria-label={t('同步服务端点', 'Sync Worker Endpoint')}
 												value={endpointDraft}

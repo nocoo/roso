@@ -23,7 +23,7 @@ Docs: [README](README.md) · [Architecture](docs/01-architecture.md) · [Audio &
 - Never touch `~/.roso/app.sqlite`, daily vaults, or live ports in tests (Node: `mkdtempSync` + port `0`; E2E: `:27068+`, `ROSO_AI_MOCK=1`).
 - Keep `bun.lock` free of mirror URLs (`rg -c '", "https://' bun.lock` = `0`); CI runs `bun install --frozen-lockfile --ignore-scripts`.
 - Follow `system1-design-basalt` (`>= 3.5.1`) for web UI chrome, matte surfaces, and `@nocoo/basalt/icons`; avoid raw controls/hand-written colors.
-- Keep API keys (`lky_...`, Gemini, Magpie), Larky hostnames, and personal audio out of Git; Larky keys live in `~/.config/larky/keys/roso.env` (`0600`).
+- Keep API keys (`lky_...`, Gemini, Magpie), Larky hostnames, and personal audio out of Git; Larky keys live in `~/.config/larky/keys/roso.env` (`0600`). For `/api/live` and monitoring setup, use `system1-live`.
 
 ## Quality Exceptions
 

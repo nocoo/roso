@@ -171,7 +171,7 @@ export function SpeakerAssignPopoverBody({
 	const showCandidates = candidates.length > 0 && !query.trim()
 
 	return (
-		<div className="space-y-basalt-space-md p-basalt-space-lg">
+		<div className="space-y-basalt-space-lg p-basalt-space-lg">
 			<div className="flex items-center justify-between gap-basalt-space-sm">
 				<Text size="sm" className="font-semibold">
 					{heading}
@@ -231,11 +231,12 @@ export function SpeakerAssignPopoverBody({
 			</div>
 
 			{autoMatched ? (
-				<button
-					type="button"
+				<Button
+					variant="secondary"
+					size="sm"
 					disabled={submitting}
 					data-testid="speaker-auto-match-hint"
-					className="flex w-full items-center gap-basalt-space-sm rounded-basalt-md border border-basalt-link/40 bg-basalt-link/8 px-basalt-space-md py-basalt-space-sm text-left transition-colors hover:bg-basalt-link/14"
+					className="h-auto w-full justify-start gap-basalt-space-sm px-basalt-space-lg py-basalt-space-sm text-left"
 					onClick={() =>
 						void submitTarget(
 							buildSpeakerDisplayForPerson(currentSpeaker, autoMatched.name),
@@ -256,7 +257,7 @@ export function SpeakerAssignPopoverBody({
 							{autoMatched.name}
 						</div>
 						{autoMatched.title ? (
-							<div className="truncate text-[11px] text-basalt-muted-foreground">
+							<div className="truncate text-basalt-xs text-basalt-muted-foreground">
 								{autoMatched.title}
 							</div>
 						) : null}
@@ -264,7 +265,7 @@ export function SpeakerAssignPopoverBody({
 					<Badge tone="info" className="shrink-0 whitespace-nowrap">
 						{t('自动匹配 · 回车', 'Auto-match')}
 					</Badge>
-				</button>
+				</Button>
 			) : null}
 
 			{showCandidates ? (
@@ -272,18 +273,19 @@ export function SpeakerAssignPopoverBody({
 					<Text size="xs" bold tone="muted">
 						{t('本场说话人', 'In This Meeting')}
 					</Text>
-					<div className="-mx-1 max-h-28 space-y-1 overflow-y-auto px-1 py-0.5">
+					<div className="-mx-1 max-h-28 space-y-1 overflow-y-auto px-1 py-1">
 						{candidates.map((item) => {
 							const itemTone = speakerTone(item.track, item.label, speakerOrderMap)
 							const itemDisplay = resolveSpeakerDisplay(item.label, attendees, people, entities)
 							const itemPerson = itemDisplay.person
 							const isCurrent = item.label === currentSpeaker
 							return (
-								<button
+								<Button
 									key={item.label}
-									type="button"
+									size="sm"
+									variant={isCurrent ? 'secondary' : 'ghost'}
 									disabled={submitting}
-									className={`roso-speaker-option ${isCurrent ? 'is-current' : ''}`}
+									className={`roso-speaker-option h-auto w-full justify-start ${isCurrent ? 'is-current' : ''}`}
 									onClick={() => void submitTarget(item.label, itemPerson?.personId)}
 								>
 									{itemPerson ? (
@@ -309,7 +311,7 @@ export function SpeakerAssignPopoverBody({
 									{isCurrent ? (
 										<Check className="size-basalt-icon shrink-0 text-basalt-link" />
 									) : null}
-								</button>
+								</Button>
 							)
 						})}
 					</div>
@@ -336,19 +338,20 @@ export function SpeakerAssignPopoverBody({
 								)}
 							</Text>
 						) : (
-							<div className="-mx-1 max-h-48 space-y-1 overflow-y-auto px-1 py-0.5">
+							<div className="-mx-1 max-h-48 space-y-1 overflow-y-auto px-1 py-1">
 								{filteredPeople.map((person, idx) => {
 									const targetDisplay = buildSpeakerDisplayForPerson(currentSpeaker, person.name)
 									const isBound = resolvedPerson?.personId === person.id
 									const isAttendee = attendeeIds.has(person.id)
 									const isHighlighted = idx === activeIdx
 									return (
-										<button
+										<Button
 											key={person.id}
-											type="button"
+											size="sm"
+											variant={isBound || isHighlighted ? 'secondary' : 'ghost'}
 											disabled={submitting}
 											data-testid="speaker-bind-person-option"
-											className={`roso-speaker-option ${isBound || isHighlighted ? 'is-current' : ''}`}
+											className={`roso-speaker-option h-auto w-full justify-start ${isBound || isHighlighted ? 'is-current' : ''}`}
 											onClick={() => void submitTarget(targetDisplay, person.id)}
 										>
 											<PersonAvatar
@@ -360,18 +363,18 @@ export function SpeakerAssignPopoverBody({
 												size="xs"
 											/>
 											<div className="min-w-0 flex-1 text-left">
-												<div className="flex items-center gap-1.5">
+												<div className="flex items-center gap-2">
 													<span className="truncate text-basalt-xs font-medium text-basalt-foreground">
 														{person.name}
 													</span>
 													{isAttendee ? (
-														<span className="shrink-0 rounded-full bg-basalt-muted px-1.5 py-0.25 text-[10px] text-basalt-muted-foreground">
+														<Badge tone="neutral" className="shrink-0">
 															{t('本场', 'Here')}
-														</span>
+														</Badge>
 													) : null}
 												</div>
 												{person.title || person.aliases.length > 0 ? (
-													<div className="truncate text-[11px] text-basalt-muted-foreground">
+													<div className="truncate text-basalt-xs text-basalt-muted-foreground">
 														{[person.title, person.aliases.slice(0, 2).join(' · ')]
 															.filter(Boolean)
 															.join(' · ')}
@@ -381,7 +384,7 @@ export function SpeakerAssignPopoverBody({
 											{isBound ? (
 												<Check className="size-basalt-icon-sm shrink-0 text-basalt-link" />
 											) : null}
-										</button>
+										</Button>
 									)
 								})}
 							</div>
@@ -455,7 +458,7 @@ export const SpeakerAssignPopover = memo(function SpeakerAssignPopover({
 			)}
 
 			{open ? (
-				<PopoverContent side={side} align="start" sideOffset={6} className="w-[332px] p-0">
+				<PopoverContent side={side} align="start" sideOffset={6} className="w-84 p-0">
 					<SpeakerAssignPopoverBody
 						mode={mode}
 						track={track}

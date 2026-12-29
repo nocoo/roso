@@ -161,10 +161,11 @@ export function MultiAsrModal({
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
 			<DialogContent
+				size="xl"
 				data-testid="multi-asr-dialog"
-				className="flex max-h-[85vh] max-w-3xl flex-col overflow-hidden p-0"
+				className="flex flex-col overflow-hidden"
 			>
-				<DialogHeader className="shrink-0 border-b border-basalt-border/75 px-basalt-card py-basalt-space-md">
+				<DialogHeader className="shrink-0">
 					<DialogTitle className="flex items-center gap-basalt-space-sm">
 						<AudioLines className="size-basalt-icon shrink-0 text-basalt-accent" />
 						{t('多模型二次转录与融合', 'Multi-Model Secondary ASR & Fusion')}
@@ -186,14 +187,12 @@ export function MultiAsrModal({
 						)}
 					</div>
 				) : loadError ? (
-					<div className="p-basalt-card">
-						<Banner
-							tone="danger"
-							size="sm"
-							title={t('无法读取音轨信息', 'Unable to inspect audio')}
-							description={loadError}
-						/>
-					</div>
+					<Banner
+						tone="danger"
+						size="sm"
+						title={t('无法读取音轨信息', 'Unable to inspect audio')}
+						description={loadError}
+					/>
 				) : loadedInit && initializedFor === meeting.id ? (
 					<MultiAsrModalBody
 						key={`${meeting.id}-${loadedInit.pinnedTranscriptRevision}`}
@@ -214,13 +213,11 @@ export function MultiAsrModal({
 						notify={notify}
 					/>
 				) : (
-					<div className="p-basalt-card">
-						<Empty
-							size="sm"
-							icon={<AudioLines />}
-							title={t('暂无可用音轨', 'No audio info available')}
-						/>
-					</div>
+					<Empty
+						size="sm"
+						icon={<AudioLines />}
+						title={t('暂无可用音轨', 'No audio info available')}
+					/>
 				)}
 			</DialogContent>
 		</Dialog>
@@ -455,7 +452,7 @@ function MultiAsrModalBody({
 
 	return (
 		<>
-			<div className="min-h-0 flex-1 space-y-basalt-layout overflow-y-auto px-basalt-card py-basalt-space-md">
+			<div className="-mx-2 min-h-0 flex-1 space-y-basalt-layout overflow-y-auto px-2 py-1">
 				{audioInfo?.recordingActive ? (
 					<Banner
 						tone="warning"
@@ -495,10 +492,11 @@ function MultiAsrModalBody({
 				) : null}
 
 				<SectionRule title={t('1. 选择音轨与转录引擎', '1. Select Audio Track & Engines')}>
-					<div className="space-y-basalt-space-md">
+					<div className="space-y-basalt-space-lg">
 						<div className="flex flex-wrap items-center justify-between gap-basalt-space-sm">
 							<SegmentControl
 								aria-label={t('选择二次转录音轨', 'Select audio track for secondary ASR')}
+								appearance="surface"
 								value={state.track}
 								onValueChange={(v) => dispatch({ type: 'select_track', track: v as AudioTrack })}
 								options={[
@@ -506,7 +504,7 @@ function MultiAsrModalBody({
 									{ value: 'mic', label: t('麦克风 (mic.wav)', 'Mic (mic.wav)') },
 								]}
 							/>
-							<div className="flex flex-wrap items-center gap-basalt-space-xs">
+							<div className="flex flex-wrap items-center gap-basalt-space-sm">
 								<Badge tone="neutral" className="font-basalt-mono tabular-nums">
 									{t(
 										`锁定版本 rev ${state.pinnedTranscriptRevision}`,
@@ -714,7 +712,7 @@ function MultiAsrModalBody({
 											) : null}
 										</div>
 										{run.error ? (
-											<Text size="xs" className="mt-1.5 text-basalt-danger">
+											<Text size="xs" className="mt-2 text-basalt-danger">
 												{run.error}
 											</Text>
 										) : null}
@@ -781,7 +779,7 @@ function MultiAsrModalBody({
 									{t('应用融合结果到逐字稿', 'Apply Fused to Transcript')}
 								</Button>
 							</div>
-							<div className="mt-2 max-h-44 space-y-1.5 overflow-y-auto rounded-basalt-md bg-basalt-muted/25 p-basalt-space-sm text-basalt-xs leading-relaxed">
+							<div className="mt-2 max-h-44 space-y-2 overflow-y-auto rounded-basalt-md bg-basalt-muted/25 p-basalt-space-sm text-basalt-xs leading-relaxed">
 								{state.fusedTurns.slice(0, 15).map((turn) => (
 									<div key={turn.id} className="flex gap-2">
 										<span className="shrink-0 font-basalt-mono text-basalt-muted-foreground tabular-nums">
@@ -797,7 +795,7 @@ function MultiAsrModalBody({
 				) : null}
 			</div>
 
-			<DialogFooter className="shrink-0 border-t border-basalt-border/75 px-basalt-card py-basalt-space-sm">
+			<DialogFooter className="shrink-0 border-t border-basalt-border/75 pt-basalt-space-lg">
 				<DialogClose asChild>
 					<Button variant="outline">{t('关闭', 'Close')}</Button>
 				</DialogClose>

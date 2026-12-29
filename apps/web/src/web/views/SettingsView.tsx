@@ -459,7 +459,7 @@ export function SettingsView({
 			data-testid={`settings-page-${activeTab}`}
 			className="flex w-full flex-col gap-basalt-layout md:min-h-0 md:flex-1"
 		>
-			<div className="sticky top-0 z-20 -mx-basalt-layout border-b border-basalt-border/60 bg-basalt-card/90 px-basalt-layout py-basalt-space-md backdrop-blur-md md:static md:mx-0 md:shrink-0 md:bg-transparent md:px-0 md:pt-0 md:pb-basalt-layout md:backdrop-blur-none">
+			<div className="sticky top-0 z-20 -mx-basalt-layout border-b border-basalt-border/60 bg-basalt-card px-basalt-layout py-basalt-space-lg md:static md:mx-0 md:shrink-0 md:bg-transparent md:px-0 md:pt-0 md:pb-basalt-layout">
 				<div className="w-full max-w-4xl">
 					<PageHeader
 						title={pageMeta.title}
@@ -526,8 +526,8 @@ export function SettingsView({
 
 											<Separator />
 
-											<div className="flex flex-wrap items-center justify-between gap-basalt-space-md">
-												<div className="space-y-basalt-space-xs">
+											<div className="flex flex-wrap items-center justify-between gap-basalt-space-lg">
+												<div className="space-y-basalt-space-sm">
 													<Text size="md" bold>
 														{t('索引', 'Index')}
 													</Text>
@@ -569,6 +569,7 @@ export function SettingsView({
 										<LayerCard.Body className="space-y-basalt-layout">
 											<Field label={t('主题', 'Theme')}>
 												<SegmentControl
+													appearance="surface"
 													aria-label={t('主题', 'Theme')}
 													value={theme}
 													onValueChange={(value) => {
@@ -593,6 +594,7 @@ export function SettingsView({
 												)}
 											>
 												<SegmentControl
+													appearance="surface"
 													aria-label={t('界面与 AI 语言', 'UI & AI Language')}
 													value={locale}
 													onValueChange={(value) => {
@@ -625,7 +627,7 @@ export function SettingsView({
 												<Text size="md" bold>
 													glossary.md
 												</Text>
-												<div className="flex flex-wrap gap-basalt-space-md">
+												<div className="flex flex-wrap gap-basalt-space-lg">
 													{glossary.length === 0 ? (
 														<Text size="sm" tone="muted">
 															{t('暂无热词', 'No glossary terms yet')}
@@ -695,12 +697,12 @@ export function SettingsView({
 										)}
 									>
 										<LayerCard>
-											<LayerCard.Body className="flex flex-wrap items-center justify-between gap-basalt-space-md">
-												<div className="flex min-w-0 items-center gap-basalt-space-md">
+											<LayerCard.Body className="flex flex-wrap items-center justify-between gap-basalt-space-lg">
+												<div className="flex min-w-0 items-center gap-basalt-space-lg">
 													<Cloud
 														className={`size-basalt-icon-lg shrink-0 ${settings?.cloudSync.connected ? 'text-basalt-success' : 'text-basalt-muted-foreground'}`}
 													/>
-													<div className="min-w-0 space-y-0.5">
+													<div className="min-w-0 space-y-1">
 														<div className="flex flex-wrap items-center gap-basalt-space-sm">
 															<Text size="sm" bold className="truncate">
 																{settings?.cloudSync.connected
@@ -776,6 +778,7 @@ export function SettingsView({
 
 										<Field label={t('推理强度', 'Reasoning Effort')}>
 											<SegmentControl
+												appearance="surface"
 												aria-label={t('推理强度', 'Reasoning Effort')}
 												value={reasoningEffort}
 												onValueChange={(v) => setReasoningEffort(v as ReasoningEffort)}
@@ -1168,7 +1171,7 @@ export function SettingsView({
 									<LayerCard>
 										<LayerCard.Body className="space-y-basalt-layout">
 											<div className="flex items-center justify-between gap-basalt-space-lg">
-												<div className="space-y-basalt-space-xs">
+												<div className="space-y-basalt-space-sm">
 													<Text size="md" bold>
 														{t('启用 Decision 2 语调分析', 'Enable Decision 2 Tone Analysis')}
 													</Text>
@@ -1280,7 +1283,7 @@ export function SettingsView({
 								<LayerCard>
 									<LayerCard.Body className="space-y-basalt-layout">
 										<div className="flex items-center justify-between gap-basalt-space-lg">
-											<div className="space-y-basalt-space-xs">
+											<div className="space-y-basalt-space-sm">
 												<Text size="md" bold>
 													{t('新会议默认开启', 'Enable by Default')}
 												</Text>
@@ -1366,6 +1369,7 @@ export function SettingsView({
 
 										<Field label={t('翻译推理强度', 'Translation Reasoning Effort')}>
 											<SegmentControl
+												appearance="surface"
 												aria-label={t('翻译推理强度', 'Translation Reasoning Effort')}
 												value={transReasoningEffort}
 												onValueChange={(v) => setTransReasoningEffort(v as ReasoningEffort)}
@@ -1435,7 +1439,7 @@ export function SettingsView({
 								<LayerCard>
 									<LayerCard.Body className="space-y-basalt-layout">
 										<div className="flex items-center justify-between gap-basalt-space-lg">
-											<div className="space-y-basalt-space-xs">
+											<div className="space-y-basalt-space-sm">
 												<Text size="md" bold>
 													{t('新会议默认开启语音同传', 'Enable Voice Interpret by Default')}
 												</Text>
@@ -1467,6 +1471,7 @@ export function SettingsView({
 										>
 											<div className="flex flex-wrap items-center gap-basalt-space-sm">
 												<SegmentControl
+													appearance="surface"
 													aria-label={t('声线与引擎模式', 'Voice & Engine Profile')}
 													value={ltProfile}
 													onValueChange={(v) => setLtProfile(v as LiveTranslateProfile)}
@@ -1534,6 +1539,7 @@ export function SettingsView({
 												)}
 											>
 												<SegmentControl
+													appearance="surface"
 													aria-label={t('默认监听音轨', 'Default Source Track')}
 													value={ltSourceTrack}
 													onValueChange={(v) => setLtSourceTrack(v as LiveTranslateSourceTrack)}
@@ -1554,6 +1560,7 @@ export function SettingsView({
 											)}
 										>
 											<SegmentControl
+												appearance="surface"
 												aria-label={t('音频输出路由', 'Audio Output Route')}
 												value={ltOutputRoute}
 												onValueChange={(v) => setLtOutputRoute(v as LiveTranslateOutputRoute)}
@@ -1585,8 +1592,8 @@ export function SettingsView({
 												</div>
 											</Field>
 
-											<div className="flex items-center justify-between gap-basalt-space-md rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/25 px-3 py-2">
-												<div className="space-y-0.5">
+											<div className="flex items-center justify-between gap-basalt-space-lg rounded-basalt-md border border-basalt-border/70 bg-basalt-muted/25 px-3 py-2">
+												<div className="space-y-1">
 													<Text size="sm" bold>
 														{t('注入热词表', 'Inject Glossary')}
 													</Text>
@@ -1754,12 +1761,12 @@ export function SettingsView({
 									)}
 								>
 									<LayerCard>
-										<LayerCard.Body className="space-y-basalt-space-md">
+										<LayerCard.Body className="space-y-basalt-space-lg">
 											{plugins.map((plugin) => (
 												<LayerCard key={plugin.id} padding="sm">
 													<div className="flex items-start justify-between gap-basalt-space-lg">
 														<div className="min-w-0 flex-1 space-y-basalt-space-sm">
-															<div className="flex flex-wrap items-center gap-basalt-space-md">
+															<div className="flex flex-wrap items-center gap-basalt-space-lg">
 																<Text bold>{plugin.name}</Text>
 																<Badge tone={plugin.source === 'workspace' ? 'warning' : 'neutral'}>
 																	{plugin.source === 'workspace'
@@ -1782,7 +1789,7 @@ export function SettingsView({
 															<Text size="sm" tone="muted">
 																{plugin.description}
 															</Text>
-															<div className="flex flex-wrap gap-basalt-space-md">
+															<div className="flex flex-wrap gap-basalt-space-lg">
 																{plugin.permissions.map((permission) => (
 																	<Badge
 																		key={permission}

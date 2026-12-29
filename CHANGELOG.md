@@ -2,6 +2,12 @@
 
 All notable changes to Rosō are documented in this file.
 
+## [0.5.1] - 2026-12-29
+
+### Changed
+
+- Align `apps/sync` `GET /api/live` with `system1-live`: probe required D1 (`SELECT 1 AS ok`) with a 2,000 ms deadline, validate `DB` and `BUCKET` binding presence (`503` `status: "down"` + `console.error` on failure), add `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff`, and `checks: { db, bucket }`, and expand unit tests.
+
 ## [0.5.0] - 2026-12-23
 
 ### Added

@@ -9,7 +9,6 @@ import {
 	Text,
 	toast,
 } from '@nocoo/basalt'
-import { Empty } from '@nocoo/basalt/components/empty'
 import { FilterBar } from '@nocoo/basalt/components/filter-bar'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
 import {
@@ -361,8 +360,8 @@ export function ActionsView({
 			/>
 
 			{error ? (
-				<LayerCard className="flex min-h-56 items-center justify-center">
-					<Empty
+				<LayerCard className="min-h-56 justify-center">
+					<LayerCard.Empty
 						icon={<ListChecks />}
 						title={t('加载行动待办失败', 'Failed to load actions')}
 						description={error}
@@ -381,8 +380,8 @@ export function ActionsView({
 					</div>
 				</LayerCard>
 			) : groups.length === 0 ? (
-				<LayerCard className="flex min-h-56 items-center justify-center">
-					<Empty
+				<LayerCard className="min-h-56 justify-center">
+					<LayerCard.Empty
 						icon={ownerQuery.trim() || seriesId ? <Search /> : <CheckCircle2 />}
 						title={
 							ownerQuery.trim() || seriesId
@@ -517,10 +516,7 @@ export function ActionsView({
 											data-testid="action-meeting-group"
 											data-meeting-id={group.meetingId}
 										>
-											<LayerCard.Header
-												divided
-												className="flex-wrap gap-y-basalt-space-sm py-basalt-space-md"
-											>
+											<LayerCard.Header divided className="flex-wrap gap-y-basalt-space-sm">
 												<div className="flex min-w-0 flex-1 flex-wrap items-center gap-basalt-space-sm">
 													<LayerCard.Title className="truncate">
 														{group.meetingTitle}
@@ -588,96 +584,94 @@ export function ActionsView({
 													</Button>
 												</div>
 											</LayerCard.Header>
-											<LayerCard.Body className="p-0">
-												<ul className="divide-y divide-basalt-border/70">
-													{group.items.map((item, idx) => {
-														const key = `${item.meetingId}:${item.action.id}`
-														const busy = Boolean(savingKeys[key]) || Boolean(groupBusy)
-														const isDismissed = Boolean(item.action.dismissed)
-														const isDone = !isDismissed && Boolean(item.action.done)
-														return (
-															<li
-																key={`${key}:${idx}`}
-																data-testid="action-row"
-																data-action-id={item.action.id}
-																className="flex flex-col gap-1.5 px-basalt-card py-basalt-space-sm sm:flex-row sm:items-center sm:justify-between sm:gap-basalt-space-md"
-															>
-																<div className="flex min-w-0 flex-1 items-start gap-basalt-space-md">
-																	<div className="pt-0.5">
-																		<Checkbox
-																			aria-label={item.action.text}
-																			checked={isDone}
-																			disabled={busy}
-																			onCheckedChange={() => void handleToggle(item)}
-																		/>
-																	</div>
-																	<Text
-																		size="sm"
-																		className={
-																			isDone || isDismissed
-																				? 'min-w-0 flex-1 leading-relaxed text-basalt-muted-foreground line-through'
-																				: 'min-w-0 flex-1 leading-relaxed text-basalt-foreground'
+											<ul className="divide-y divide-basalt-border/70">
+												{group.items.map((item, idx) => {
+													const key = `${item.meetingId}:${item.action.id}`
+													const busy = Boolean(savingKeys[key]) || Boolean(groupBusy)
+													const isDismissed = Boolean(item.action.dismissed)
+													const isDone = !isDismissed && Boolean(item.action.done)
+													return (
+														<li
+															key={`${key}:${idx}`}
+															data-testid="action-row"
+															data-action-id={item.action.id}
+															className="flex flex-col gap-2 px-basalt-card py-basalt-space-lg sm:flex-row sm:items-center sm:justify-between sm:gap-basalt-space-lg"
+														>
+															<div className="flex min-w-0 flex-1 items-start gap-basalt-space-lg">
+																<div className="pt-1">
+																	<Checkbox
+																		aria-label={item.action.text}
+																		checked={isDone}
+																		disabled={busy}
+																		onCheckedChange={() => void handleToggle(item)}
+																	/>
+																</div>
+																<Text
+																	size="sm"
+																	className={
+																		isDone || isDismissed
+																			? 'min-w-0 flex-1 leading-relaxed text-basalt-muted-foreground line-through'
+																			: 'min-w-0 flex-1 leading-relaxed text-basalt-foreground'
+																	}
+																>
+																	{item.action.text}
+																</Text>
+															</div>
+															<div className="flex shrink-0 flex-wrap items-center gap-basalt-space-xs pl-7 sm:pl-0">
+																{item.action.owner ? (
+																	<InlinePersonTag
+																		person={
+																			resolveSpeakerDisplay(item.action.owner, [], people).person
 																		}
-																	>
-																		{item.action.text}
-																	</Text>
-																</div>
-																<div className="flex shrink-0 flex-wrap items-center gap-basalt-space-xs pl-7 sm:pl-0">
-																	{item.action.owner ? (
-																		<InlinePersonTag
-																			person={
-																				resolveSpeakerDisplay(item.action.owner, [], people).person
-																			}
-																			fallbackLabel={item.action.owner}
-																			onOpenPerson={onOpenPerson}
-																		/>
-																	) : null}
-																	<Badge tone="neutral">{sourceBadgeLabel(item.source)}</Badge>
-																	{isDismissed ? (
-																		<Badge tone="neutral">{t('已忽略', 'Dismissed')}</Badge>
-																	) : null}
-																	{isDismissed ? (
-																		<Button
-																			size="icon-sm"
-																			variant="ghost"
-																			icon={<RotateCcw />}
-																			data-testid="action-restore-btn"
-																			aria-label={t('恢复此待办', 'Restore action')}
-																			title={t('恢复此待办', 'Restore action')}
-																			disabled={busy}
-																			onClick={() =>
-																				void handlePatchItem(
-																					item,
-																					{ dismissed: false, done: false },
-																					t('已恢复待办', 'Restored action item'),
-																				)
-																			}
-																		/>
-																	) : !isDone ? (
-																		<Button
-																			size="icon-sm"
-																			variant="ghost"
-																			icon={<EyeOff />}
-																			data-testid="action-dismiss-btn"
-																			aria-label={t('忽略此待办', 'Dismiss action')}
-																			title={t('忽略此待办', 'Dismiss action')}
-																			disabled={busy}
-																			className="text-basalt-muted-foreground hover:text-basalt-foreground"
-																			onClick={() =>
-																				void handlePatchItem(
-																					item,
-																					{ dismissed: true },
-																					t('已忽略待办', 'Dismissed action item'),
-																				)
-																			}
-																		/>
-																	) : null}
-																</div>
-															</li>
-														)
-													})}
-												</ul>
-											</LayerCard.Body>
+																		fallbackLabel={item.action.owner}
+																		onOpenPerson={onOpenPerson}
+																	/>
+																) : null}
+																<Badge tone="neutral">{sourceBadgeLabel(item.source)}</Badge>
+																{isDismissed ? (
+																	<Badge tone="neutral">{t('已忽略', 'Dismissed')}</Badge>
+																) : null}
+																{isDismissed ? (
+																	<Button
+																		size="icon-sm"
+																		variant="ghost"
+																		icon={<RotateCcw />}
+																		data-testid="action-restore-btn"
+																		aria-label={t('恢复此待办', 'Restore action')}
+																		title={t('恢复此待办', 'Restore action')}
+																		disabled={busy}
+																		onClick={() =>
+																			void handlePatchItem(
+																				item,
+																				{ dismissed: false, done: false },
+																				t('已恢复待办', 'Restored action item'),
+																			)
+																		}
+																	/>
+																) : !isDone ? (
+																	<Button
+																		size="icon-sm"
+																		variant="ghost"
+																		icon={<EyeOff />}
+																		data-testid="action-dismiss-btn"
+																		aria-label={t('忽略此待办', 'Dismiss action')}
+																		title={t('忽略此待办', 'Dismiss action')}
+																		disabled={busy}
+																		className="text-basalt-muted-foreground hover:text-basalt-foreground"
+																		onClick={() =>
+																			void handlePatchItem(
+																				item,
+																				{ dismissed: true },
+																				t('已忽略待办', 'Dismissed action item'),
+																			)
+																		}
+																	/>
+																) : null}
+															</div>
+														</li>
+													)
+												})}
+											</ul>
 										</LayerCard>
 									)
 								})}

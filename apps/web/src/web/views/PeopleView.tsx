@@ -15,7 +15,6 @@ import {
 	Textarea,
 	toast,
 } from '@nocoo/basalt'
-import { Empty } from '@nocoo/basalt/components/empty'
 import { PageHeader } from '@nocoo/basalt/components/page-header'
 import {
 	Select,
@@ -184,12 +183,12 @@ export function PeopleView({
 			</div>
 
 			<div
-				className="roso-split-scroll -mx-3 -mt-1.5 px-3 pt-1.5 pb-basalt-layout"
+				className="roso-split-scroll -mx-3 -mt-2 px-3 pt-2 pb-basalt-layout"
 				data-testid="people-scroll-body"
 			>
 				{people.length === 0 ? (
-					<LayerCard className="flex min-h-72 items-center justify-center">
-						<Empty
+					<LayerCard className="min-h-72 justify-center">
+						<LayerCard.Empty
 							icon={<Users />}
 							title={t('人物目录暂无记录', 'No people yet')}
 							description={t(
@@ -204,9 +203,8 @@ export function PeopleView({
 						/>
 					</LayerCard>
 				) : filtered.length === 0 ? (
-					<LayerCard className="flex min-h-56 items-center justify-center">
-						<Empty
-							size="sm"
+					<LayerCard className="min-h-56 justify-center">
+						<LayerCard.Empty
 							icon={<Search />}
 							title={t(`未找到匹配「${query}」的人物`, `No people matching "${query}"`)}
 							description={t(
@@ -232,11 +230,11 @@ export function PeopleView({
 								<LayerCard
 									key={person.id}
 									padding="none"
+									outlined={isHighlighted}
 									data-testid="person-directory-card"
 									data-person-id={person.id}
-									className={`group flex flex-col justify-between gap-basalt-layout-sm p-basalt-layout transition-shadow ${
-										isHighlighted ? 'ring-2 ring-basalt-link' : ''
-									}`}
+									data-highlighted={isHighlighted || undefined}
+									className="group flex flex-col justify-between gap-basalt-layout-sm p-basalt-layout"
 								>
 									<div className="space-y-basalt-space-lg">
 										<div className="flex items-start gap-basalt-layout-sm">
@@ -258,7 +256,7 @@ export function PeopleView({
 											</PersonHoverCard>
 
 											<div className="min-w-0 flex-1 space-y-basalt-space-xs">
-												<div className="flex items-center gap-basalt-space-md">
+												<div className="flex items-center gap-2">
 													<Text size="sm" bold className="truncate leading-tight">
 														{person.name}
 													</Text>
@@ -586,12 +584,7 @@ function PersonEditorDialog({
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
-			<DialogContent
-				size="lg"
-				closeLabel={t('关闭', 'Close')}
-				data-testid="person-editor-dialog"
-				className="max-h-[88vh] overflow-y-auto"
-			>
+			<DialogContent size="lg" closeLabel={t('关闭', 'Close')} data-testid="person-editor-dialog">
 				<form onSubmit={(e) => void handleSubmit(e)} className="space-y-basalt-layout">
 					<DialogHeader>
 						<DialogTitle>
@@ -607,8 +600,8 @@ function PersonEditorDialog({
 						</DialogDescription>
 					</DialogHeader>
 
-					<div className="space-y-basalt-space-md">
-						<div className="flex flex-wrap items-center gap-basalt-space-md rounded-basalt-md border border-basalt-border/75 bg-basalt-muted/20 p-basalt-space-md">
+					<div className="space-y-basalt-space-lg">
+						<div className="flex flex-wrap items-center gap-basalt-space-lg rounded-basalt-md border border-basalt-border/75 bg-basalt-muted/20 p-basalt-space-lg">
 							<PersonAvatar
 								name={name || '?'}
 								avatar={avatarCleared ? undefined : avatarPreview || avatarUrl || undefined}
@@ -617,8 +610,8 @@ function PersonEditorDialog({
 								color={color}
 								size="xl"
 							/>
-							<div className="min-w-0 flex-1 space-y-1.5">
-								<div className="flex flex-wrap items-center gap-basalt-space-xs">
+							<div className="min-w-0 flex-1 space-y-2">
+								<div className="flex flex-wrap items-center gap-basalt-space-sm">
 									<input
 										ref={fileInputRef}
 										type="file"
@@ -668,7 +661,7 @@ function PersonEditorDialog({
 							</div>
 						</div>
 
-						<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
+						<div className="grid grid-cols-1 gap-basalt-space-lg sm:grid-cols-2">
 							<Field label={t('姓名', 'Name')} required>
 								<Input
 									aria-label={t('人物姓名', 'Person name')}
@@ -688,7 +681,7 @@ function PersonEditorDialog({
 							</Field>
 						</div>
 
-						<div className="grid grid-cols-1 gap-basalt-space-md sm:grid-cols-2">
+						<div className="grid grid-cols-1 gap-basalt-space-lg sm:grid-cols-2">
 							<Field label={t('邮箱（跨会去重主键）', 'Email (dedup key)')}>
 								<Input
 									aria-label={t('人物邮箱', 'Person email')}
@@ -723,21 +716,19 @@ function PersonEditorDialog({
 
 						<Field label={t('默认糖果色头像', 'Candy Avatar Color')}>
 							<div className="flex flex-wrap items-center gap-2">
-								<button
+								<Button
 									type="button"
+									size="sm"
+									variant={color === null ? 'secondary' : 'outline'}
+									icon={<Sparkles />}
+									aria-pressed={color === null}
 									onClick={() => setColor(null)}
-									className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-basalt-xs font-medium transition-colors ${
-										color === null
-											? 'border-basalt-link bg-basalt-link/10 text-basalt-link'
-											: 'border-basalt-border text-basalt-muted-foreground hover:text-basalt-foreground'
-									}`}
 								>
-									<Sparkles className="size-3" />
 									{t(
 										`自动 (${getCandyToneLabel(autoTone, locale)})`,
 										`Auto (${getCandyToneLabel(autoTone, locale)})`,
 									)}
-								</button>
+								</Button>
 								{CANDY_AVATAR_TONES.map((tone) => {
 									const selected = color === tone
 									return (
