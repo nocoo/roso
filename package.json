@@ -39,5 +39,8 @@
 		"macos:build:capture": "cd apps/macos/aec && cargo build --release && cd ../swift && swift build -c release",
 		"macos:dev": "cd apps/macos && go run .",
 		"hooks:install": "sh scripts/install-hooks.sh"
+	},
+	"overrides": {
+		"ws": "8.23.4"
 	}
 }
