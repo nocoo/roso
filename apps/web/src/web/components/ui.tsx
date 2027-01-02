@@ -126,7 +126,7 @@ export function SeriesPicker({
 				>
 					<SelectValue placeholder={t('未归属系列', 'No series')} />
 				</SelectTrigger>
-				<SelectContent className="w-auto min-w-[var(--radix-select-trigger-width)] max-w-[min(22rem,calc(100vw-2rem))]">
+				<SelectContent className="flex max-h-[min(20rem,calc(var(--radix-select-content-available-height,70dvh)-0.5rem))] w-auto min-w-[var(--radix-select-trigger-width)] max-w-[min(22rem,calc(100vw-2rem))] flex-col [&_[data-radix-select-viewport]]:min-h-0 [&_[data-radix-select-viewport]]:flex-1 [&_[data-radix-select-viewport]]:overflow-y-auto">
 					<SelectItem value={NONE_SERIES}>{t('未归属系列', 'No series')}</SelectItem>
 					{series.map((s) => (
 						<SelectItem key={s.id} value={s.id}>
@@ -141,7 +141,6 @@ export function SeriesPicker({
 			<Button
 				size={size}
 				variant="outline"
-				className="shrink-0 whitespace-nowrap"
 				icon={<Plus />}
 				aria-label={t('新建系列', 'New series')}
 				onClick={() => setCreating(true)}
@@ -336,12 +335,7 @@ export const ParalinguisticBadge = memo(function ParalinguisticBadge({
 			onPointerEnter={() => setTooltipActive(true)}
 			onFocus={() => setTooltipActive(true)}
 		>
-			<Badge
-				tone={tone}
-				variant="soft"
-				className="shrink-0 whitespace-nowrap"
-				data-testid="turn-emotion-badge"
-			>
+			<Badge tone={tone} variant="soft" data-testid="turn-emotion-badge">
 				{label}
 			</Badge>
 		</span>

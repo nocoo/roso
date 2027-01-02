@@ -154,7 +154,7 @@ const VaultAiThreadRow = memo(function VaultAiThreadRow({
 		>
 			<Button
 				variant="ghost"
-				className="h-auto min-w-0 flex-1 flex-col items-stretch justify-start p-0 text-left hover:bg-transparent"
+				className="h-auto min-w-0 flex-1 shrink flex-col items-stretch justify-start whitespace-normal p-0 text-left hover:bg-transparent"
 				onClick={() => onSelect(th.id)}
 			>
 				<div className="flex items-center gap-basalt-space-lg">
@@ -829,19 +829,13 @@ export function VaultAiView({
 					<div className="flex flex-wrap items-center gap-basalt-space-lg">
 						{activeThread ? renderSyncStatusBadge(activeThread.syncStatus) : null}
 						{activeThread && activeThread.messages.length > 0 ? (
-							<Button
-								variant="outline"
-								icon={<Download />}
-								className="shrink-0 whitespace-nowrap"
-								onClick={handleExportThread}
-							>
+							<Button variant="outline" icon={<Download />} onClick={handleExportThread}>
 								{t('导出 Markdown', 'Export MD')}
 							</Button>
 						) : null}
 						<Button
 							icon={<Plus />}
 							data-testid="vault-ai-new-thread"
-							className="shrink-0 whitespace-nowrap"
 							onClick={() => void handleNewThread()}
 						>
 							{t('新建对话', 'New Chat')}
@@ -952,10 +946,11 @@ export function VaultAiView({
 						divided
 						className="flex-col items-stretch justify-start gap-basalt-card-sm"
 					>
-						<div className="flex flex-wrap items-center justify-between gap-basalt-space-lg">
+						<div className="flex min-w-0 max-w-full flex-wrap items-center justify-between gap-basalt-space-lg">
 							<SegmentControl
 								aria-label={t('分析模式', 'Analysis mode')}
 								data-testid="vault-ai-mode-control"
+								className="max-w-full"
 								value={draftMode}
 								onValueChange={(v) => handleModeChange(v as VaultAiMode)}
 								options={[
@@ -991,7 +986,6 @@ export function VaultAiView({
 									icon={<SlidersHorizontal />}
 									data-testid="vault-ai-scope-toggle"
 									title={scopeSummary}
-									className="shrink-0 whitespace-nowrap"
 									onClick={() => setScopeExpanded((prev) => !prev)}
 								>
 									{t('检索范围', 'Scope')}
@@ -1107,7 +1101,6 @@ export function VaultAiView({
 										variant={draftScope.meetingIds.length > 0 ? 'secondary' : 'outline'}
 										icon={<ListChecks />}
 										data-testid="vault-ai-pick-meetings-btn"
-										className="shrink-0 whitespace-nowrap"
 										onClick={() => setMeetingPickerOpen(true)}
 									>
 										{draftScope.meetingIds.length > 0
@@ -1197,7 +1190,7 @@ export function VaultAiView({
 												data-testid="vault-ai-starter-card"
 												disabled={sending || scopedMeetings.length === 0}
 												onClick={() => void submitQuestion(item.prompt, item.mode)}
-												className="group h-auto flex-col items-start whitespace-normal p-basalt-card text-left"
+												className="group h-auto shrink flex-col items-start whitespace-normal p-basalt-card text-left"
 											>
 												<div className="flex w-full items-center justify-between gap-basalt-space-lg">
 													<span className="text-basalt-sm font-medium text-basalt-foreground group-hover:text-basalt-link">
@@ -1302,7 +1295,6 @@ export function VaultAiView({
 							loading={sending}
 							disabled={sending || !questionDraft.trim() || meetings.length === 0}
 							data-testid="vault-ai-send-btn"
-							className="shrink-0 whitespace-nowrap"
 							onClick={() => void submitQuestion(questionDraft)}
 						>
 							{t('发送', 'Send')}
@@ -1368,7 +1360,7 @@ export function VaultAiView({
 											<Button
 												variant="ghost"
 												onClick={toggleMeeting}
-												className="h-auto min-w-0 flex-1 flex-col items-stretch justify-start p-0 text-left hover:bg-transparent"
+												className="h-auto min-w-0 flex-1 shrink flex-col items-stretch justify-start whitespace-normal p-0 text-left hover:bg-transparent"
 											>
 												<div className="truncate text-basalt-sm font-medium text-basalt-foreground">
 													{m.title}

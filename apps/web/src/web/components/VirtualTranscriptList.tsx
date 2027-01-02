@@ -218,7 +218,7 @@ const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
 				{speakerChip}
 				<ParalinguisticBadge paralinguistics={turn.paralinguistics} />
 				{turn.overlap ? (
-					<Badge tone="warning" variant="soft" className="shrink-0 whitespace-nowrap">
+					<Badge tone="warning" variant="soft">
 						{t('重叠插话', 'Overlap')}
 					</Badge>
 				) : null}
@@ -227,7 +227,7 @@ const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
 						<Button
 							size="sm"
 							variant="ghost"
-							className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
+							className="font-basalt-mono tabular-nums"
 							onClick={() => onSeekSec?.(turn.startMs / 1000)}
 						>
 							{turn.at}
@@ -261,7 +261,7 @@ const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
 						/>
 					</div>
 				) : (
-					<span className="ml-auto inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
+					<span className="ml-auto inline-flex shrink-0 items-center gap-2 whitespace-nowrap font-basalt-mono text-basalt-xs text-basalt-muted-foreground tabular-nums">
 						<TurnCalibrationIndicator
 							status={resolveTurnCalibrationState(turn, translationSettings)}
 						/>
@@ -340,7 +340,7 @@ export const VirtualTranscriptList = memo(
 			emptySlot?: ReactNode
 			scrollClassName?: string
 			onScroll?: () => void
-			onAutoFollowScroll?: () => void
+			onAutoFollowScroll?: (scrollTop: number) => void
 			onMouseUp?: () => void
 			onOverrideSpeaker?: (input: SpeakerAssignSubmitInput) => Promise<void>
 			onOpenPerson?: (personId: string) => void
@@ -381,7 +381,18 @@ export const VirtualTranscriptList = memo(
 		const scrollElRef = useRef<HTMLDivElement | null>(null)
 		const footerElRef = useRef<HTMLDivElement | null>(null)
 		const stickToBottomRef = useRef(stickToBottom)
+		const prevStickToBottomRef = useRef(stickToBottom)
+		const userDetachedRef = useRef(false)
+		if (stickToBottom && !prevStickToBottomRef.current) {
+			userDetachedRef.current = false
+		}
+		prevStickToBottomRef.current = stickToBottom
+		if (turns.length === 0) {
+			userDetachedRef.current = false
+		}
 		stickToBottomRef.current = stickToBottom
+		const lastProgrammaticScrollTopRef = useRef<number | null>(null)
+		const smoothAutoScrollUntilRef = useRef(0)
 		const onAutoFollowScrollRef = useRef(onAutoFollowScroll)
 		onAutoFollowScrollRef.current = onAutoFollowScroll
 		const heightIndexRef = useRef<VirtualHeightIndex | null>(null)
@@ -398,7 +409,7 @@ export const VirtualTranscriptList = memo(
 		const observedElementsRef = useRef<Map<number, HTMLElement>>(new Map())
 
 		const snapToBottomIfFollowing = useCallback(() => {
-			if (!stickToBottomRef.current) return
+			if (!stickToBottomRef.current || userDetachedRef.current) return
 			const el = scrollElRef.current
 			if (!el) return
 			const targetTop = Math.max(el.scrollHeight, heightIndex.getTotalHeight())
@@ -408,8 +419,9 @@ export const VirtualTranscriptList = memo(
 			) {
 				return
 			}
-			onAutoFollowScrollRef.current?.()
 			el.scrollTop = targetTop
+			lastProgrammaticScrollTopRef.current = el.scrollTop
+			onAutoFollowScrollRef.current?.(el.scrollTop)
 			setScrollMetric((prev) =>
 				Math.abs(prev.scrollTop - el.scrollTop) < 1 &&
 				Math.abs(prev.viewportHeight - (el.clientHeight || 680)) < 2
@@ -558,6 +570,16 @@ export const VirtualTranscriptList = memo(
 		const handleScroll = useCallback(() => {
 			const el = scrollElRef.current
 			if (el) {
+				const lastProg = lastProgrammaticScrollTopRef.current
+				if (lastProg !== null && Math.abs(el.scrollTop - lastProg) <= 4) {
+					lastProgrammaticScrollTopRef.current = null
+				} else {
+					lastProgrammaticScrollTopRef.current = null
+					if (performance.now() >= smoothAutoScrollUntilRef.current) {
+						const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+						userDetachedRef.current = distFromBottom >= 56
+					}
+				}
 				clearHoverTimers()
 				setHoverOverlay(null)
 				setAssignOverlay(null)
@@ -587,10 +609,17 @@ export const VirtualTranscriptList = memo(
 				scrollToBottom(behavior: ScrollBehavior = 'auto') {
 					const el = scrollElRef.current
 					if (!el) return
+					userDetachedRef.current = false
 					const targetTop = Math.max(el.scrollHeight, heightIndex.getTotalHeight())
 					if (behavior === 'auto') {
+						const prevTop = el.scrollTop
 						el.scrollTop = targetTop
+						if (el.scrollTop !== prevTop) {
+							lastProgrammaticScrollTopRef.current = el.scrollTop
+						}
 					} else {
+						lastProgrammaticScrollTopRef.current = null
+						smoothAutoScrollUntilRef.current = performance.now() + 360
 						el.scrollTo({ top: targetTop, behavior })
 					}
 					setScrollMetric({
@@ -604,12 +633,18 @@ export const VirtualTranscriptList = memo(
 					const offset = heightIndex.getOffsetForIndex(index)
 					const nextTop = Math.max(0, offset - Math.round((el.clientHeight || 680) * 0.16))
 					if (behavior === 'auto') {
+						const prevTop = el.scrollTop
 						el.scrollTop = nextTop
+						if (el.scrollTop !== prevTop) {
+							lastProgrammaticScrollTopRef.current = el.scrollTop
+						}
 					} else {
+						lastProgrammaticScrollTopRef.current = null
+						smoothAutoScrollUntilRef.current = performance.now() + 360
 						el.scrollTo({ top: nextTop, behavior })
 					}
 					setScrollMetric({
-						scrollTop: nextTop,
+						scrollTop: el.scrollTop,
 						viewportHeight: el.clientHeight || 680,
 					})
 				},

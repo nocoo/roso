@@ -209,7 +209,6 @@ export const EntitiesSection = memo(function EntitiesSection({
 					size="sm"
 					icon={<MessageSquarePlus />}
 					aria-label={t('批注或补充名称', 'Annotate or add entity')}
-					className="shrink-0 whitespace-nowrap"
 					onClick={(event) => onNote('entities', resolvedTitle, event.currentTarget)}
 				>
 					{t('批注名称', 'Edit Terms')}
@@ -294,9 +293,7 @@ export const EntitiesSection = memo(function EntitiesSection({
 														{displayName}
 													</span>
 													{showSpeakerBadge ? (
-														<Badge tone="info" className="shrink-0 whitespace-nowrap">
-															{entity.speakerLabel}
-														</Badge>
+														<Badge tone="info">{entity.speakerLabel}</Badge>
 													) : null}
 												</div>
 												{secondary ? (
@@ -372,7 +369,7 @@ const TimelineNodeCard = memo(function TimelineNodeCard({
 						size="sm"
 						variant="ghost"
 						title={t('点击跳转到对应时间点的实时转录', 'Jump to this timestamp in transcript')}
-						className="shrink-0 whitespace-nowrap font-basalt-mono text-basalt-muted-foreground tabular-nums"
+						className="font-basalt-mono text-basalt-muted-foreground tabular-nums"
 						onClick={() => onSelectNode(node, startMs)}
 					>
 						{node.time}

@@ -1,5 +1,5 @@
 import './styles.css'
-import { LinkProvider, ThemeProvider, Toaster, TooltipProvider } from '@nocoo/basalt'
+import { ThemeProvider, Toaster, TooltipProvider } from '@nocoo/basalt'
 import { AccentProvider } from '@nocoo/basalt/providers/accent'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -16,12 +16,10 @@ if (rootEl) {
 					paletteOverrides={{ primary: { light: '252 78% 64%', dark: '252 86% 78%' } }}
 				>
 					<I18nProvider>
-						<LinkProvider>
-							<TooltipProvider>
-								<App />
-								<Toaster />
-							</TooltipProvider>
-						</LinkProvider>
+						<TooltipProvider>
+							<App />
+							<Toaster />
+						</TooltipProvider>
 					</I18nProvider>
 				</AccentProvider>
 			</ThemeProvider>

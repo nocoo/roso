@@ -337,18 +337,21 @@ test.describe('Meetings library, metadata editing, and batch multi-select plugin
 		await expect(page.getByTestId('upcoming-view')).toBeVisible()
 		await expect(page.getByTestId('calendar-day-col')).toHaveCount(1)
 
-		// Toolbar controls (Day/Week switch, prev, today, next) align to identical 32px height
-		const toolbarHeights = await Promise.all([
+		// Toolbar buttons share identical native Basalt control height (34px) and stay aligned with SegmentControl (32px)
+		const [segBox, prevBox, todayBox, nextBox] = await Promise.all([
 			page.getByTestId('calendar-mode-switcher').getByRole('radiogroup').boundingBox(),
 			page.getByTestId('calendar-prev-btn').boundingBox(),
 			page.getByTestId('calendar-today-btn').boundingBox(),
 			page.getByTestId('calendar-next-btn').boundingBox(),
 		])
+		const toolbarHeights = [segBox, prevBox, todayBox, nextBox]
 		for (const box of toolbarHeights) {
 			expect(box).not.toBeNull()
 		}
+		const buttonHeights = [prevBox, todayBox, nextBox].map((b) => Math.round(b?.height ?? 0))
+		expect(Math.max(...buttonHeights) - Math.min(...buttonHeights)).toBeLessThanOrEqual(1)
 		const heights = toolbarHeights.map((b) => Math.round(b?.height ?? 0))
-		expect(Math.max(...heights) - Math.min(...heights)).toBeLessThanOrEqual(1)
+		expect(Math.max(...heights) - Math.min(...heights)).toBeLessThanOrEqual(2)
 
 		// Both overlapping meetings render side-by-side with distinct series colors & ZERO horizontal overlap
 		const cards = page.getByTestId('calendar-event-card')

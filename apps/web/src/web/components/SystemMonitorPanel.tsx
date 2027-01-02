@@ -1096,7 +1096,7 @@ export const SystemMonitorPanel = memo(function SystemMonitorPanel({
 					sideOffset={10}
 					collisionPadding={16}
 					data-testid="system-monitor-popover"
-					className="roso-console-pop w-[880px] max-w-[calc(100vw-2rem)] p-0"
+					className="roso-console-pop w-220 max-w-[calc(100vw-2rem)] p-0"
 				>
 					<div className="roso-console-pop-inner">
 						<div className="roso-console-pop-head">

@@ -67,10 +67,28 @@ function renderBlock(block: MarkdownBlock, idx: number): ReactNode {
 	switch (block.type) {
 		case 'heading': {
 			const children = renderInline(block.tokens, key)
-			if (block.level === 1) return <h1 key={key}>{children}</h1>
-			if (block.level === 2) return <h2 key={key}>{children}</h2>
-			if (block.level === 3) return <h3 key={key}>{children}</h3>
-			return <h4 key={key}>{children}</h4>
+			if (block.level === 1) {
+				return (
+					<h2 key={key} data-md-level="1">
+						{children}
+					</h2>
+				)
+			}
+			if (block.level === 2) {
+				return (
+					<h3 key={key} data-md-level="2">
+						{children}
+					</h3>
+				)
+			}
+			if (block.level === 3) {
+				return (
+					<h4 key={key} data-md-level="3">
+						{children}
+					</h4>
+				)
+			}
+			return <h5 key={key}>{children}</h5>
 		}
 		case 'paragraph':
 			return <p key={key}>{renderLines(block.lines, key)}</p>

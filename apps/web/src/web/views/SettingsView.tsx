@@ -91,7 +91,6 @@ function TestButton({
 			variant="outline"
 			loading={status === 'testing'}
 			icon={status === 'ok' ? <Check /> : undefined}
-			className="shrink-0 whitespace-nowrap"
 			onClick={() => {
 				setStatus('testing')
 				void onTest(target).then((res) => {
@@ -472,11 +471,7 @@ export function SettingsView({
 											{t('未保存', 'Unsaved')}
 										</Badge>
 									) : null}
-									<Button
-										loading={saving}
-										className="shrink-0 whitespace-nowrap"
-										onClick={() => void handleSave()}
-									>
+									<Button loading={saving} onClick={() => void handleSave()}>
 										{t('保存', 'Save')}
 									</Button>
 								</div>
@@ -540,7 +535,6 @@ export function SettingsView({
 												</div>
 												<Button
 													variant="outline"
-													className="shrink-0 whitespace-nowrap"
 													onClick={() =>
 														void onRebuildIndex().then((r) =>
 															notify(
@@ -728,7 +722,6 @@ export function SettingsView({
 												<Button
 													variant="outline"
 													icon={<ArrowRight />}
-													className="shrink-0 whitespace-nowrap"
 													onClick={onOpenCloudSyncView}
 												>
 													{t('管理云端同步', 'Manage Cloud Sync')}
@@ -818,11 +811,7 @@ export function SettingsView({
 															: t('未配置', 'Not set')}
 													</Badge>
 												)}
-												<Button
-													variant="outline"
-													className="shrink-0 whitespace-nowrap"
-													onClick={() => setEditingKey(!editingKey)}
-												>
+												<Button variant="outline" onClick={() => setEditingKey(!editingKey)}>
 													{editingKey ? t('取消', 'Cancel') : t('替换', 'Replace')}
 												</Button>
 												<TestButton target="llm" onTest={onTestConnection} notify={notify} />
@@ -872,7 +861,7 @@ export function SettingsView({
 													<SelectTrigger aria-label="STT Provider">
 														<SelectValue />
 													</SelectTrigger>
-													<SelectContent>
+													<SelectContent className="flex max-h-[min(20rem,calc(var(--radix-select-content-available-height,70dvh)-0.5rem))] flex-col [&_[data-radix-select-viewport]]:min-h-0 [&_[data-radix-select-viewport]]:flex-1 [&_[data-radix-select-viewport]]:overflow-y-auto">
 														<SelectItem value="gemini">
 															Gemini · Transcribe-Live-1 + Transcribe-1
 														</SelectItem>
@@ -942,7 +931,6 @@ export function SettingsView({
 															)}
 															<Button
 																variant="outline"
-																className="shrink-0 whitespace-nowrap"
 																onClick={() => setEditingMaiKey(!editingMaiKey)}
 															>
 																{editingMaiKey ? t('取消', 'Cancel') : t('替换', 'Replace')}
@@ -1038,7 +1026,6 @@ export function SettingsView({
 															)}
 															<Button
 																variant="outline"
-																className="shrink-0 whitespace-nowrap"
 																onClick={() => setEditingSttKey(!editingSttKey)}
 															>
 																{editingSttKey ? t('取消', 'Cancel') : t('替换', 'Replace')}
@@ -1103,7 +1090,7 @@ export function SettingsView({
 													<SelectTrigger aria-label="Offline Batch Engine">
 														<SelectValue />
 													</SelectTrigger>
-													<SelectContent>
+													<SelectContent className="flex max-h-[min(20rem,calc(var(--radix-select-content-available-height,70dvh)-0.5rem))] flex-col [&_[data-radix-select-viewport]]:min-h-0 [&_[data-radix-select-viewport]]:flex-1 [&_[data-radix-select-viewport]]:overflow-y-auto">
 														<SelectItem value="auto">
 															{t('跟随实时服务商默认设置', 'Follow Streaming Provider Default')}
 														</SelectItem>
@@ -1195,7 +1182,7 @@ export function SettingsView({
 											<Separator />
 
 											<div className="flex items-center justify-between gap-basalt-space-lg">
-												<div className="space-y-basalt-space-xs">
+												<div className="space-y-basalt-space-sm">
 													<Text size="md" bold>
 														{t('启用本地音频智能', 'Enable Local Audio Intel')}
 													</Text>
@@ -1314,7 +1301,7 @@ export function SettingsView({
 												>
 													<SelectValue />
 												</SelectTrigger>
-												<SelectContent>
+												<SelectContent className="flex max-h-[min(20rem,calc(var(--radix-select-content-available-height,70dvh)-0.5rem))] flex-col [&_[data-radix-select-viewport]]:min-h-0 [&_[data-radix-select-viewport]]:flex-1 [&_[data-radix-select-viewport]]:overflow-y-auto">
 													<SelectItem value="zh">简体中文</SelectItem>
 													<SelectItem value="en">English</SelectItem>
 													<SelectItem value="ja">日本語</SelectItem>
@@ -1409,7 +1396,6 @@ export function SettingsView({
 												)}
 												<Button
 													variant="outline"
-													className="shrink-0 whitespace-nowrap"
 													onClick={() => setEditingTransKey(!editingTransKey)}
 												>
 													{editingTransKey ? t('取消', 'Cancel') : t('替换', 'Replace')}
@@ -1498,7 +1484,7 @@ export function SettingsView({
 														>
 															<SelectValue />
 														</SelectTrigger>
-														<SelectContent>
+														<SelectContent className="flex max-h-[min(20rem,calc(var(--radix-select-content-available-height,70dvh)-0.5rem))] flex-col [&_[data-radix-select-viewport]]:min-h-0 [&_[data-radix-select-viewport]]:flex-1 [&_[data-radix-select-viewport]]:overflow-y-auto">
 															{LIVE_TRANSLATE_VOICES.map((voice) => (
 																<SelectItem key={voice} value={voice}>
 																	{voice}
@@ -1510,7 +1496,7 @@ export function SettingsView({
 											</div>
 										</Field>
 
-										<div className="grid gap-basalt-layout sm:grid-cols-2">
+										<div className="grid grid-cols-1 gap-basalt-layout sm:grid-cols-2">
 											<Field label={t('默认目标语言', 'Default Target Language')}>
 												<Select
 													value={ltTargetLanguage}
@@ -1521,7 +1507,7 @@ export function SettingsView({
 													>
 														<SelectValue />
 													</SelectTrigger>
-													<SelectContent>
+													<SelectContent className="flex max-h-[min(20rem,calc(var(--radix-select-content-available-height,70dvh)-0.5rem))] flex-col [&_[data-radix-select-viewport]]:min-h-0 [&_[data-radix-select-viewport]]:flex-1 [&_[data-radix-select-viewport]]:overflow-y-auto">
 														{LIVE_TRANSLATE_LANGUAGES.map((lang) => (
 															<SelectItem key={lang.code} value={lang.code}>
 																{locale === 'en' ? lang.labelEn : lang.label}
@@ -1572,7 +1558,7 @@ export function SettingsView({
 											/>
 										</Field>
 
-										<div className="grid gap-basalt-layout sm:grid-cols-2">
+										<div className="grid grid-cols-1 gap-basalt-layout sm:grid-cols-2">
 											<Field label={t('默认输出音量', 'Default Output Volume')}>
 												<div className="flex items-center gap-basalt-space-sm pt-1">
 													<Slider
@@ -1673,11 +1659,7 @@ export function SettingsView({
 																		: t('未配置', 'Not set')}
 													</Badge>
 												)}
-												<Button
-													variant="outline"
-													className="shrink-0 whitespace-nowrap"
-													onClick={() => setEditingLtKey(!editingLtKey)}
-												>
+												<Button variant="outline" onClick={() => setEditingLtKey(!editingLtKey)}>
 													{editingLtKey ? t('取消', 'Cancel') : t('替换', 'Replace')}
 												</Button>
 												<TestButton

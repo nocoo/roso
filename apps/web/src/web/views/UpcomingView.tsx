@@ -14,6 +14,7 @@ import {
 	SegmentControl,
 	Separator,
 	Sheet,
+	SheetBody,
 	SheetContent,
 	SheetDescription,
 	SheetHeader,
@@ -234,7 +235,6 @@ function StructuredAttendeesEditor({
 								size="sm"
 								variant="outline"
 								onClick={() => addFromDirectory(person)}
-								className="rounded-full"
 							>
 								<PersonAvatar
 									name={person.name}
@@ -762,7 +762,7 @@ const UpcomingCalendarCard = memo(function UpcomingCalendarCard({
 
 	return (
 		<LayerCard className="roso-split-pane flex min-h-0 flex-1 flex-col overflow-hidden">
-			<LayerCard.Header divided className="flex-wrap gap-y-basalt-space-sm">
+			<LayerCard.Header divided className="gap-y-basalt-space-sm">
 				<div className="flex flex-wrap items-center gap-basalt-space-sm">
 					<SegmentControl
 						aria-label={t('日历视图模式', 'Calendar view mode')}
@@ -781,12 +781,7 @@ const UpcomingCalendarCard = memo(function UpcomingCalendarCard({
 							className="shrink-0"
 							onClick={handlePrev}
 						/>
-						<Button
-							variant="outline"
-							data-testid="calendar-today-btn"
-							className="shrink-0 whitespace-nowrap"
-							onClick={onGoToday}
-						>
+						<Button variant="outline" data-testid="calendar-today-btn" onClick={onGoToday}>
 							{t('今天', 'Today')}
 						</Button>
 						<Button
@@ -1150,6 +1145,7 @@ const MeetingInspector = memo(function MeetingInspector({
 	const isPre = meeting.status === 'pre'
 	const activeSeriesColor = resolveSeriesColor(meeting, seriesColorById)
 	const activeAttendance: MeetingAttendance = meeting.attendance ?? 'attending'
+	const ScrollBody = inSheet ? SheetBody : 'div'
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col" data-testid="upcoming-inspector">
@@ -1230,7 +1226,6 @@ const MeetingInspector = memo(function MeetingInspector({
 								icon={<Radio />}
 								disabled={busyAction}
 								data-testid="upcoming-start-recording-btn"
-								className="shrink-0 whitespace-nowrap"
 								onClick={() => void onResumeMeeting(meeting.id)}
 							>
 								{t('开始录制', 'Start Recording')}
@@ -1240,19 +1235,13 @@ const MeetingInspector = memo(function MeetingInspector({
 								variant="outline"
 								icon={<Pencil />}
 								data-testid="edit-schedule-btn"
-								className="shrink-0 whitespace-nowrap"
 								onClick={onRequestEdit}
 							>
 								{t('编辑日程', 'Edit')}
 							</Button>
 						</>
 					) : onOpenMeeting ? (
-						<Button
-							size="sm"
-							icon={<ArrowUpRight />}
-							className="shrink-0 whitespace-nowrap"
-							onClick={() => onOpenMeeting(meeting.id)}
-						>
+						<Button size="sm" icon={<ArrowUpRight />} onClick={() => onOpenMeeting(meeting.id)}>
 							{meeting.status === 'completed'
 								? t('查看复盘', 'Open Review')
 								: t('回到录制', 'Open Live')}
@@ -1263,13 +1252,19 @@ const MeetingInspector = memo(function MeetingInspector({
 						variant="ghost"
 						icon={<Trash2 />}
 						aria-label={t('删除日程', 'Delete meeting')}
-						className="ml-auto shrink-0 text-basalt-muted-foreground hover:text-basalt-danger"
+						className="ml-auto text-basalt-muted-foreground hover:text-basalt-danger"
 						onClick={() => onRequestDelete(meeting)}
 					/>
 				</div>
 			</div>
 
-			<div className="roso-split-scroll space-y-basalt-layout pt-basalt-space-lg pr-1">
+			<ScrollBody
+				className={
+					inSheet
+						? 'space-y-basalt-layout pt-basalt-space-lg'
+						: 'roso-split-scroll space-y-basalt-layout pt-basalt-space-lg pr-1'
+				}
+			>
 				<div className="flex flex-wrap items-center justify-between gap-basalt-space-lg rounded-basalt-md border border-basalt-border/75 bg-basalt-muted/20 px-basalt-space-lg py-basalt-space-sm">
 					<div className="space-y-1">
 						<Text size="sm" bold>
@@ -1514,7 +1509,7 @@ const MeetingInspector = memo(function MeetingInspector({
 						</Text>
 					)}
 				</div>
-			</div>
+			</ScrollBody>
 		</div>
 	)
 })
@@ -1797,18 +1792,13 @@ export function UpcomingView({
 				actions={
 					<div className="flex flex-wrap items-center gap-basalt-space-sm">
 						{!sttConfigured ? (
-							<Button
-								variant="outline"
-								className="shrink-0 whitespace-nowrap"
-								onClick={() => onOpenSettingsSection('stt')}
-							>
+							<Button variant="outline" onClick={() => onOpenSettingsSection('stt')}>
 								{t('配置转录引擎', 'Configure STT')}
 							</Button>
 						) : null}
 						<Button
 							icon={<CalendarPlus />}
 							data-testid="new-schedule-btn"
-							className="shrink-0 whitespace-nowrap"
 							onClick={handleRequestCreate}
 						>
 							{t('新建日程', 'New Schedule')}
@@ -1850,10 +1840,7 @@ export function UpcomingView({
 				open={viewMode === 'week' && weekSheetOpen && Boolean(active)}
 				onOpenChange={setWeekSheetOpen}
 			>
-				<SheetContent
-					side="right"
-					className="flex w-full max-w-xl flex-col overflow-hidden sm:max-w-xl"
-				>
+				<SheetContent side="right" className="w-full max-w-xl overflow-hidden sm:max-w-xl">
 					<SheetHeader className="sr-only">
 						<SheetTitle>{active?.title ?? t('日程详情', 'Meeting Details')}</SheetTitle>
 						<SheetDescription>
