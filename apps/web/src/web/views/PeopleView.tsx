@@ -149,12 +149,7 @@ export function PeopleView({
 					`${people.length} people (${withPhotoCount} with photo avatars) · Shared profiles, avatars & candy badges across meetings`,
 				)}
 				actions={
-					<Button
-						icon={<UserPlus />}
-						data-testid="new-person-btn"
-						className="shrink-0 whitespace-nowrap"
-						onClick={openCreate}
-					>
+					<Button icon={<UserPlus />} data-testid="new-person-btn" onClick={openCreate}>
 						{t('新建人物', 'Add Person')}
 					</Button>
 				}
@@ -229,12 +224,11 @@ export function PeopleView({
 							return (
 								<LayerCard
 									key={person.id}
-									padding="none"
 									outlined={isHighlighted}
 									data-testid="person-directory-card"
 									data-person-id={person.id}
 									data-highlighted={isHighlighted || undefined}
-									className="group flex flex-col justify-between gap-basalt-layout-sm p-basalt-layout"
+									className="group flex flex-col justify-between gap-basalt-layout-sm"
 								>
 									<div className="space-y-basalt-space-lg">
 										<div className="flex items-start gap-basalt-layout-sm">
@@ -255,7 +249,7 @@ export function PeopleView({
 												</button>
 											</PersonHoverCard>
 
-											<div className="min-w-0 flex-1 space-y-basalt-space-xs">
+											<div className="min-w-0 flex-1 space-y-basalt-space-sm">
 												<div className="flex items-center gap-2">
 													<Text size="sm" bold className="truncate leading-tight">
 														{person.name}
@@ -307,7 +301,7 @@ export function PeopleView({
 											) : null}
 										</div>
 
-										<div className="-my-basalt-space-md -mr-basalt-space-lg flex shrink-0 items-center">
+										<div className="-my-basalt-space-sm -mr-basalt-space-lg flex shrink-0 items-center">
 											<Button
 												size="icon-sm"
 												variant="ghost"

@@ -61,6 +61,7 @@ import {
 	type AnchorHTMLAttributes,
 	createContext,
 	Fragment,
+	forwardRef,
 	memo,
 	type MouseEvent,
 	useCallback,
@@ -69,7 +70,6 @@ import {
 	useMemo,
 	useRef,
 	useState,
-	useSyncExternalStore,
 } from 'react'
 import webPkg from '../../../package.json' with { type: 'json' }
 import type {
@@ -143,19 +143,6 @@ import { TagsView } from './TagsView.tsx'
 import { UpcomingView } from './UpcomingView.tsx'
 import { VaultAiView } from './VaultAiView.tsx'
 
-const MOBILE_QUERY = '(width < 768px)'
-function subscribeMobile(notify: () => void) {
-	const media = window.matchMedia(MOBILE_QUERY)
-	media.addEventListener('change', notify)
-	return () => media.removeEventListener('change', notify)
-}
-function isMobileViewport() {
-	return typeof window !== 'undefined' && window.matchMedia(MOBILE_QUERY).matches
-}
-function serverMobileViewport() {
-	return false
-}
-
 function RosoMark() {
 	return (
 		<img
@@ -225,7 +212,10 @@ type AppRouterLinkProps = AnchorHTMLAttributes<HTMLAnchorElement> & {
 	href: string
 }
 
-function AppRouterLink({ href, onClick, target, children, ...rest }: AppRouterLinkProps) {
+const AppRouterLink = forwardRef<HTMLAnchorElement, AppRouterLinkProps>(function AppRouterLink(
+	{ href, onClick, target, children, ...rest },
+	ref,
+) {
 	const navigate = useContext(AppLinkNavigationContext)
 	const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
 		onClick?.(event)
@@ -245,11 +235,11 @@ function AppRouterLink({ href, onClick, target, children, ...rest }: AppRouterLi
 		navigate(href)
 	}
 	return (
-		<a href={href} target={target} onClick={handleClick} {...rest}>
+		<a ref={ref} href={href} target={target} onClick={handleClick} {...rest}>
 			{children}
 		</a>
 	)
-}
+})
 
 const SidebarAudioDockLeaf = memo(function SidebarAudioDockLeaf({
 	collapsed,
@@ -1088,7 +1078,6 @@ function AppShellContent() {
 	const { replaceRoute, searchVault, searchMeetings, saveSettings, setSettingsTab } = commands
 	const { theme, setTheme } = useTheme()
 	const { locale, setLocale, t } = useI18n()
-	const mobile = useSyncExternalStore(subscribeMobile, isMobileViewport, serverMobileViewport)
 	const [collapsed, setCollapsed] = useState(false)
 	const [drawerOpen, setDrawerOpen] = useState(false)
 	const [searchOpen, setSearchOpen] = useState(false)
@@ -1361,10 +1350,6 @@ function AppShellContent() {
 	}, [searchOpen, paletteMeetings, searchDraft, searchHits])
 
 	useEffect(() => {
-		if (!mobile) setDrawerOpen(false)
-	}, [mobile])
-
-	useEffect(() => {
 		if (!hydratedThemeRef.current && shell.settingsTheme) {
 			hydratedThemeRef.current = true
 			try {
@@ -1589,7 +1574,10 @@ function AppShellContent() {
 
 		return (
 			<>
-				<SidebarNav aria-label={t('主导航', 'Primary navigation')}>
+				<SidebarNav
+					aria-label={t('主导航', 'Primary navigation')}
+					className={inDrawer ? 'min-h-28' : undefined}
+				>
 					<SidebarSearch
 						shortcut="⌘K"
 						onClick={() => {
@@ -1629,12 +1617,12 @@ function AppShellContent() {
 			<LinkProvider render={AppRouterLink}>
 				<LiveTranslateAudioDaemonLeaf activeView={shell.activeView} />
 				<SidebarProvider collapsed={collapsed} onCollapsedChange={setCollapsed}>
-					<AppShell layout="responsive">
+					<AppShell>
 						<AppSkipLink href="#main-content">
 							{t('跳到主要内容', 'Skip to main content')}
 						</AppSkipLink>
 
-						<div className="hidden md:block">
+						<div className="hidden md:flex">
 							<Sidebar aria-label={t('导航', 'Navigation')}>
 								<SidebarHeader>
 									<SidebarBrand
@@ -1664,7 +1652,11 @@ function AppShellContent() {
 								'Switch between Upcoming, Live Session, Meetings, Actions, and Settings',
 							)}
 						>
-							<Sidebar aria-label={t('移动导航', 'Mobile navigation')} resizable={false}>
+							<Sidebar
+								aria-label={t('移动导航', 'Mobile navigation')}
+								resizable={false}
+								className="overflow-y-auto"
+							>
 								<SidebarHeader>
 									<SidebarBrand
 										logo={<RosoMark />}
@@ -1679,22 +1671,22 @@ function AppShellContent() {
 										}
 									/>
 								</SidebarHeader>
-								{mobile || drawerOpen ? renderNavBody(true) : null}
+								{renderNavBody(true)}
 							</Sidebar>
 						</SidebarDrawer>
 
 						<AppMain id="main-content" tabIndex={-1}>
 							<AppHeader
+								titleAs="span"
 								leading={
-									mobile ? (
-										<AppHeaderMenuButton
-											ref={menuButtonRef}
-											label={t('打开导航', 'Open navigation')}
-											aria-expanded={drawerOpen}
-											aria-controls="roso-mobile-nav"
-											onClick={() => setDrawerOpen(true)}
-										/>
-									) : undefined
+									<AppHeaderMenuButton
+										ref={menuButtonRef}
+										className="md:hidden"
+										label={t('打开导航', 'Open navigation')}
+										aria-expanded={drawerOpen}
+										aria-controls="roso-mobile-nav"
+										onClick={() => setDrawerOpen(true)}
+									/>
 								}
 								breadcrumbs={headerBreadcrumbs}
 								breadcrumbsLabel={t('面包屑导航', 'Breadcrumb')}
@@ -1768,81 +1760,79 @@ function AppShellContent() {
 								}
 							/>
 
-							<div className="flex min-h-0 min-w-0 flex-1 flex-col md:px-basalt-layout-sm md:pb-basalt-layout-sm">
-								<ContentIsland className="flex flex-col">
-									{shell.activeView === 'upcoming' ? (
-										<UpcomingViewConnected
-											onOpenPerson={openPersonProfile}
-											onOpenSettingsSection={openSettingsSection}
-											notify={notify}
-										/>
-									) : null}
+							<ContentIsland className="flex flex-col">
+								{shell.activeView === 'upcoming' ? (
+									<UpcomingViewConnected
+										onOpenPerson={openPersonProfile}
+										onOpenSettingsSection={openSettingsSection}
+										notify={notify}
+									/>
+								) : null}
 
-									{shell.activeView === 'meetings' ? (
-										<MeetingsViewConnected
-											meetingsQuery={meetingsQuery}
-											meetingsMatchIds={meetingsMatchIds}
-											meetingsSeriesId={meetingsSeriesId}
-											onSelectSeries={setMeetingsSeriesId}
-											onSearchQueryChange={setMeetingsQuery}
-											onOpenSearch={handleOpenSearch}
-											onOpenPerson={openPersonProfile}
-											notify={notify}
-										/>
-									) : null}
+								{shell.activeView === 'meetings' ? (
+									<MeetingsViewConnected
+										meetingsQuery={meetingsQuery}
+										meetingsMatchIds={meetingsMatchIds}
+										meetingsSeriesId={meetingsSeriesId}
+										onSelectSeries={setMeetingsSeriesId}
+										onSearchQueryChange={setMeetingsQuery}
+										onOpenSearch={handleOpenSearch}
+										onOpenPerson={openPersonProfile}
+										notify={notify}
+									/>
+								) : null}
 
-									{shell.activeView === 'vault-ai' ? (
-										<VaultAiViewConnected onSetReviewFocus={setReviewFocus} notify={notify} />
-									) : null}
+								{shell.activeView === 'vault-ai' ? (
+									<VaultAiViewConnected onSetReviewFocus={setReviewFocus} notify={notify} />
+								) : null}
 
-									{shell.activeView === 'actions' ? (
-										<ActionsViewConnected onOpenPerson={openPersonProfile} notify={notify} />
-									) : null}
+								{shell.activeView === 'actions' ? (
+									<ActionsViewConnected onOpenPerson={openPersonProfile} notify={notify} />
+								) : null}
 
-									{shell.activeView === 'live' ? (
-										<LiveViewConnected
-											onOpenPerson={openPersonProfile}
-											onOpenAudioSettings={handleOpenAudioSettings}
-											notify={notify}
-										/>
-									) : null}
+								{shell.activeView === 'live' ? (
+									<LiveViewConnected
+										onOpenPerson={openPersonProfile}
+										onOpenAudioSettings={handleOpenAudioSettings}
+										notify={notify}
+									/>
+								) : null}
 
-									{shell.activeView === 'review' ? (
-										<ReviewViewConnected
-											reviewFocus={reviewFocus}
-											onConsumeFocus={handleConsumeReviewFocus}
-											onOpenPerson={openPersonProfile}
-											notify={notify}
-										/>
-									) : null}
+								{shell.activeView === 'review' ? (
+									<ReviewViewConnected
+										reviewFocus={reviewFocus}
+										onConsumeFocus={handleConsumeReviewFocus}
+										onOpenPerson={openPersonProfile}
+										notify={notify}
+									/>
+								) : null}
 
-									{shell.activeView === 'people' ? (
-										<PeopleViewConnected
-											focusPersonId={focusPersonId}
-											onConsumeFocusPerson={handleConsumeFocusPerson}
-											notify={notify}
-										/>
-									) : null}
+								{shell.activeView === 'people' ? (
+									<PeopleViewConnected
+										focusPersonId={focusPersonId}
+										onConsumeFocusPerson={handleConsumeFocusPerson}
+										notify={notify}
+									/>
+								) : null}
 
-									{shell.activeView === 'tags' ? (
-										<TagsViewConnected onFilterBySeries={handleFilterBySeries} notify={notify} />
-									) : null}
+								{shell.activeView === 'tags' ? (
+									<TagsViewConnected onFilterBySeries={handleFilterBySeries} notify={notify} />
+								) : null}
 
-									{shell.activeView === 'stats' ? <StatsViewConnected /> : null}
+								{shell.activeView === 'stats' ? <StatsViewConnected /> : null}
 
-									{shell.activeView === 'sync' ? <CloudSyncViewConnected notify={notify} /> : null}
+								{shell.activeView === 'sync' ? <CloudSyncViewConnected notify={notify} /> : null}
 
-									{shell.activeView === 'settings' ? (
-										<SettingsViewConnected
-											resolvedTheme={resolvedTheme}
-											onThemeChange={handleThemeChange}
-											settingsSectionId={settingsSectionId}
-											onConsumeSection={handleConsumeSettingsSection}
-											notify={notify}
-										/>
-									) : null}
-								</ContentIsland>
-							</div>
+								{shell.activeView === 'settings' ? (
+									<SettingsViewConnected
+										resolvedTheme={resolvedTheme}
+										onThemeChange={handleThemeChange}
+										settingsSectionId={settingsSectionId}
+										onConsumeSection={handleConsumeSettingsSection}
+										notify={notify}
+									/>
+								) : null}
+							</ContentIsland>
 						</AppMain>
 					</AppShell>
 

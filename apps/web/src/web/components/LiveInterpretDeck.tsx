@@ -312,7 +312,6 @@ export function LiveInterpretControls({
 								<Button
 									size="sm"
 									variant="outline"
-									className="shrink-0 whitespace-nowrap"
 									onClick={() => {
 										setOpen(false)
 										onOpenSettings()
@@ -331,7 +330,6 @@ export function LiveInterpretControls({
 								<Button
 									size="sm"
 									variant="outline"
-									className="shrink-0 whitespace-nowrap"
 									onClick={() => void applyPatch({ enabled: true })}
 								>
 									{t('重连', 'Retry')}
@@ -344,12 +342,7 @@ export function LiveInterpretControls({
 								<span className="min-w-0 text-basalt-foreground">
 									{t('浏览器拦截了自动播放', 'Browser suspended audio output')}
 								</span>
-								<Button
-									size="sm"
-									variant="secondary"
-									className="shrink-0 whitespace-nowrap"
-									onClick={() => void audio.unlockAudio()}
-								>
+								<Button size="sm" variant="secondary" onClick={() => void audio.unlockAudio()}>
 									{t('恢复声音', 'Unlock Audio')}
 								</Button>
 							</div>
@@ -415,7 +408,7 @@ export function LiveInterpretControls({
 										<SelectTrigger aria-label={t('标准播报音色', 'Prebuilt voice')}>
 											<SelectValue />
 										</SelectTrigger>
-										<SelectContent>
+										<SelectContent className="flex max-h-[min(20rem,calc(var(--radix-select-content-available-height,70dvh)-0.5rem))] flex-col [&_[data-radix-select-viewport]]:min-h-0 [&_[data-radix-select-viewport]]:flex-1 [&_[data-radix-select-viewport]]:overflow-y-auto">
 											{LIVE_TRANSLATE_VOICES.map((voice) => (
 												<SelectItem key={voice} value={voice}>
 													{voice}
@@ -512,7 +505,7 @@ export function LiveInterpretControls({
 											<SelectTrigger aria-label={t('浏览器输出设备', 'Browser output device')}>
 												<SelectValue />
 											</SelectTrigger>
-											<SelectContent>
+											<SelectContent className="flex max-h-[min(20rem,calc(var(--radix-select-content-available-height,70dvh)-0.5rem))] flex-col [&_[data-radix-select-viewport]]:min-h-0 [&_[data-radix-select-viewport]]:flex-1 [&_[data-radix-select-viewport]]:overflow-y-auto">
 												{audio.outputDevices.map((dev) => (
 													<SelectItem key={dev.deviceId} value={dev.deviceId}>
 														{dev.label}

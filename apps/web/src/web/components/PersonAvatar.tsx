@@ -167,7 +167,7 @@ export function PersonHoverCardBody({
 						size="sm"
 						variant="ghost"
 						icon={<ArrowUpRight />}
-						className="-my-basalt-space-sm -mr-basalt-space-sm shrink-0 whitespace-nowrap"
+						className="-my-basalt-space-sm -mr-basalt-space-sm"
 						onClick={() => onOpenPerson(resolved.personId as string)}
 					>
 						{t('查看档案', 'Profile')}

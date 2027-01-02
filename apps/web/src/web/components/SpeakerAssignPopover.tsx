@@ -223,7 +223,6 @@ export function SpeakerAssignPopoverBody({
 					icon={autoMatched ? <UserCheck /> : undefined}
 					loading={submitting}
 					disabled={!query.trim()}
-					className="shrink-0 whitespace-nowrap"
 					onClick={() => void submitFromInput()}
 				>
 					{autoMatched ? t('关联', 'Link') : t('应用', 'Apply')}
@@ -262,9 +261,7 @@ export function SpeakerAssignPopoverBody({
 							</div>
 						) : null}
 					</div>
-					<Badge tone="info" className="shrink-0 whitespace-nowrap">
-						{t('自动匹配 · 回车', 'Auto-match')}
-					</Badge>
+					<Badge tone="info">{t('自动匹配 · 回车', 'Auto-match')}</Badge>
 				</Button>
 			) : null}
 

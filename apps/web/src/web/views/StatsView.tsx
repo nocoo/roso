@@ -163,7 +163,6 @@ export function StatsView({
 							variant="outline"
 							icon={<RefreshCw className={loading ? 'animate-spin' : undefined} />}
 							disabled={loading}
-							className="shrink-0 whitespace-nowrap"
 							onClick={() => void refresh()}
 						>
 							{t('刷新', 'Refresh')}

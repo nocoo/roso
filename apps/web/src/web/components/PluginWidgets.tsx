@@ -177,10 +177,7 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 		<div className="space-y-basalt-layout-sm">
 			<LayerCard outlined padding={compact ? 'sm' : 'md'} className="space-y-basalt-layout-sm">
 				<div className="flex items-center justify-between gap-basalt-space-lg">
-					<Badge
-						variant="outline"
-						className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
-					>
+					<Badge variant="outline" className="font-basalt-mono tabular-nums">
 						{String(safeIndex + 1).padStart(2, '0')} / {String(slides.length).padStart(2, '0')}
 					</Badge>
 					<Toolbar aria-label={t('幻灯片翻页', 'Slide navigation')}>
@@ -217,7 +214,6 @@ export function SlidesPreview({ slides, compact }: { slides: PluginSlide[]; comp
 						size="sm"
 						variant="outline"
 						aria-pressed={itemIndex === safeIndex}
-						className="shrink-0 whitespace-nowrap"
 						onClick={() => setIndex(itemIndex)}
 						aria-label={t(`第 ${itemIndex + 1} 页`, `Slide ${itemIndex + 1}`)}
 					>
@@ -397,7 +393,6 @@ function DocumentPreviewPanel({
 						size="sm"
 						variant="outline"
 						icon={<ExternalLink />}
-						className="shrink-0 whitespace-nowrap"
 						onClick={() => window.open(previewUrl, '_blank', 'noopener,noreferrer')}
 					>
 						{t('新标签页打开', 'Open in Tab')}
@@ -837,7 +832,7 @@ export function PluginRunModal({
 
 							{isExportDoc ? (
 								<div className="space-y-basalt-layout">
-									<div className="grid gap-basalt-layout sm:grid-cols-2">
+									<div className="grid grid-cols-1 gap-basalt-layout sm:grid-cols-2">
 										<Field label={t('导出格式', 'Export Format')}>
 											<Select
 												value={exportFormat}
@@ -1002,7 +997,6 @@ export function PluginRunModal({
 												<Button
 													size="sm"
 													variant="ghost"
-													className="shrink-0 whitespace-nowrap"
 													onClick={() => setExportSections({ ...ALL_EXPORT_SECTIONS })}
 												>
 													{t('全选', 'All')}
@@ -1010,7 +1004,6 @@ export function PluginRunModal({
 												<Button
 													size="sm"
 													variant="ghost"
-													className="shrink-0 whitespace-nowrap"
 													onClick={() => setExportSections({ ...REVIEW_ONLY_SECTIONS })}
 												>
 													{t('仅复盘', 'Review Only')}
@@ -1018,7 +1011,6 @@ export function PluginRunModal({
 												<Button
 													size="sm"
 													variant="ghost"
-													className="shrink-0 whitespace-nowrap"
 													onClick={() => setExportSections({ ...TRANSCRIPT_ONLY_SECTIONS })}
 												>
 													{t('仅逐字稿', 'Transcript Only')}
@@ -1026,7 +1018,7 @@ export function PluginRunModal({
 											</div>
 										</div>
 
-										<div className="grid gap-basalt-space-lg sm:grid-cols-2 lg:grid-cols-3">
+										<div className="grid grid-cols-1 gap-basalt-space-lg sm:grid-cols-2 lg:grid-cols-3">
 											<div className="roso-export-module is-selected is-required">
 												<Checkbox
 													aria-label={t('元数据（必备）', 'Metadata (Required)')}
@@ -1174,29 +1166,20 @@ export function PluginRunModal({
 					{phase === 'done' ? (
 						<>
 							{isExportDoc ? (
-								<Button
-									variant="outline"
-									className="shrink-0 whitespace-nowrap"
-									onClick={() => setPhase('form')}
-								>
+								<Button variant="outline" onClick={() => setPhase('form')}>
 									{t('调整选项', 'Adjust Options')}
 								</Button>
 							) : null}
-							<Button className="shrink-0 whitespace-nowrap" onClick={() => onOpenChange(false)}>
-								{t('完成', 'Done')}
-							</Button>
+							<Button onClick={() => onOpenChange(false)}>{t('完成', 'Done')}</Button>
 						</>
 					) : (
 						<>
 							<DialogClose asChild>
-								<Button variant="outline" className="shrink-0 whitespace-nowrap">
-									{t('取消', 'Cancel')}
-								</Button>
+								<Button variant="outline">{t('取消', 'Cancel')}</Button>
 							</DialogClose>
 							<Button
 								loading={phase === 'running'}
 								disabled={meetingIds.length === 0}
-								className="shrink-0 whitespace-nowrap"
 								onClick={() => void handleExecute()}
 							>
 								{isExportDoc ? t('导出文档', 'Export') : t('运行', 'Run')}

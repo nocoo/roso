@@ -307,7 +307,6 @@ export function ActionsView({
 						variant="outline"
 						icon={<RefreshCw />}
 						loading={loading}
-						className="shrink-0 whitespace-nowrap"
 						onClick={() => void load()}
 					>
 						{t('刷新', 'Refresh')}
@@ -337,12 +336,13 @@ export function ActionsView({
 							]}
 						/>
 
-						<div className="relative min-w-44 max-w-64 flex-1">
+						<div className="relative min-w-0 max-w-64 flex-1 basis-44">
 							<Input
 								aria-label={t('按负责人筛选', 'Filter by owner')}
 								placeholder={t('按负责人筛选…', 'Filter by owner…')}
 								value={ownerQuery}
 								onChange={(e) => setOwnerQuery(e.target.value)}
+								className="w-full"
 							/>
 						</div>
 
@@ -352,7 +352,7 @@ export function ActionsView({
 								value={seriesId}
 								onChange={setSeriesId}
 								aria-label={t('按系列筛选', 'Filter by series')}
-								className="w-52 shrink-0"
+								className="w-full max-w-52 sm:w-52 sm:shrink-0"
 							/>
 						) : null}
 					</FilterBar>
@@ -433,20 +433,20 @@ export function ActionsView({
 						className="roso-split-pane roso-split-pane-list flex flex-col"
 						data-testid="actions-meeting-index"
 					>
-						<LayerCard.Header divided className="py-basalt-space-md">
+						<LayerCard.Header divided>
 							<LayerCard.Title className="text-basalt-base">
 								{t('按会议分组', 'By Meeting')}
 							</LayerCard.Title>
 							<Badge tone="neutral">{t(`${groups.length} 场`, `${groups.length}`)}</Badge>
 						</LayerCard.Header>
-						<LayerCard.Body className="roso-split-scroll p-basalt-card-sm">
+						<LayerCard.Body className="roso-split-scroll">
 							<div className="space-y-1">
 								<button
 									type="button"
 									data-testid="actions-index-all"
 									aria-pressed={selectedMeetingId === null}
 									onClick={() => setSelectedMeetingId(null)}
-									className={`basalt-focus flex w-full items-center justify-between gap-2 rounded-basalt-md px-2.5 py-2 text-left transition-colors ${
+									className={`basalt-focus flex w-full items-center justify-between gap-2 rounded-basalt-md px-3 py-2 text-left transition-colors ${
 										selectedMeetingId === null
 											? 'bg-basalt-accent/15 text-basalt-foreground ring-1 ring-basalt-accent/35'
 											: 'text-basalt-muted-foreground hover:bg-basalt-muted/40 hover:text-basalt-foreground'
@@ -474,13 +474,13 @@ export function ActionsView({
 													prev === group.meetingId ? null : group.meetingId,
 												)
 											}
-											className={`basalt-focus flex w-full items-center justify-between gap-2 rounded-basalt-md px-2.5 py-2 text-left transition-colors ${
+											className={`basalt-focus flex w-full items-center justify-between gap-2 rounded-basalt-md px-3 py-2 text-left transition-colors ${
 												isSelected
 													? 'bg-basalt-accent/15 text-basalt-foreground ring-1 ring-basalt-accent/35'
 													: 'text-basalt-foreground hover:bg-basalt-muted/40'
 											}`}
 										>
-											<div className="min-w-0 flex-1 space-y-0.5">
+											<div className="min-w-0 flex-1 space-y-1">
 												<div className="truncate text-basalt-sm font-medium leading-snug">
 													{group.meetingTitle}
 												</div>
@@ -504,7 +504,7 @@ export function ActionsView({
 					</LayerCard>
 
 					<div className="roso-split-pane flex min-h-0 flex-col" data-testid="actions-list-pane">
-						<div className="roso-split-scroll -mx-3 -mt-1.5 px-3 pt-1.5 pb-basalt-layout">
+						<div className="roso-split-scroll -mx-3 -mt-2 px-3 pt-2 pb-basalt-layout">
 							<div className="w-full space-y-basalt-layout">
 								{visibleGroups.map((group) => {
 									const openItems = group.items.filter((i) => isActionOpen(i.action))
@@ -516,7 +516,7 @@ export function ActionsView({
 											data-testid="action-meeting-group"
 											data-meeting-id={group.meetingId}
 										>
-											<LayerCard.Header divided className="flex-wrap gap-y-basalt-space-sm">
+											<LayerCard.Header divided className="gap-y-basalt-space-sm">
 												<div className="flex min-w-0 flex-1 flex-wrap items-center gap-basalt-space-sm">
 													<LayerCard.Title className="truncate">
 														{group.meetingTitle}
@@ -531,7 +531,7 @@ export function ActionsView({
 														{group.items.length}
 													</Badge>
 												</div>
-												<div className="flex shrink-0 flex-wrap items-center gap-basalt-space-xs">
+												<div className="flex shrink-0 flex-wrap items-center gap-basalt-space-sm">
 													{openItems.length > 0 ? (
 														<>
 															<Button
@@ -541,7 +541,6 @@ export function ActionsView({
 																data-testid="meeting-actions-complete-all"
 																loading={groupBusy === 'complete'}
 																disabled={Boolean(groupBusy)}
-																className="shrink-0 whitespace-nowrap"
 																onClick={() => void handleBatchMeetingActions(group, 'complete')}
 															>
 																{t('全部完成', 'Complete All')}
@@ -553,7 +552,7 @@ export function ActionsView({
 																data-testid="meeting-actions-dismiss-all"
 																loading={groupBusy === 'dismiss'}
 																disabled={Boolean(groupBusy)}
-																className="shrink-0 whitespace-nowrap text-basalt-muted-foreground hover:text-basalt-foreground"
+																className="text-basalt-muted-foreground hover:text-basalt-foreground"
 																onClick={() => void handleBatchMeetingActions(group, 'dismiss')}
 															>
 																{t('全部忽略', 'Dismiss All')}
@@ -567,7 +566,6 @@ export function ActionsView({
 															data-testid="meeting-actions-restore-all"
 															loading={groupBusy === 'restore'}
 															disabled={Boolean(groupBusy)}
-															className="shrink-0 whitespace-nowrap"
 															onClick={() => void handleBatchMeetingActions(group, 'restore')}
 														>
 															{t('全部恢复', 'Restore All')}
@@ -577,7 +575,7 @@ export function ActionsView({
 														size="sm"
 														variant="ghost"
 														icon={<ArrowRight />}
-														className="-mr-basalt-space-sm shrink-0 whitespace-nowrap"
+														className="-mr-basalt-space-sm"
 														onClick={() => void onSelectMeeting(group.meetingId, 'review')}
 													>
 														{t('查看复盘', 'Open Review')}
@@ -617,7 +615,7 @@ export function ActionsView({
 																	{item.action.text}
 																</Text>
 															</div>
-															<div className="flex shrink-0 flex-wrap items-center gap-basalt-space-xs pl-7 sm:pl-0">
+															<div className="flex shrink-0 flex-wrap items-center gap-basalt-space-sm pl-7 sm:pl-0">
 																{item.action.owner ? (
 																	<InlinePersonTag
 																		person={

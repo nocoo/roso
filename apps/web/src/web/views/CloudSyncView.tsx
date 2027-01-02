@@ -288,7 +288,6 @@ export function CloudSyncView({
 							variant="outline"
 							icon={<RefreshCw className={loading ? 'animate-spin' : undefined} />}
 							disabled={loading}
-							className="shrink-0 whitespace-nowrap"
 							onClick={() => void refresh()}
 						>
 							{t('刷新', 'Refresh')}
@@ -299,7 +298,6 @@ export function CloudSyncView({
 									icon={<CloudUpload />}
 									loading={syncingNow}
 									data-testid="sync-page-now-btn"
-									className="shrink-0 whitespace-nowrap"
 									onClick={() => void handleSyncNow()}
 								>
 									{t('立即同步', 'Sync Now')}
@@ -308,7 +306,6 @@ export function CloudSyncView({
 									variant="outline"
 									icon={<LogOut />}
 									data-testid="sync-page-logout-btn"
-									className="shrink-0 whitespace-nowrap"
 									onClick={() => {
 										void onLogout(true).then(() => {
 											notify(
@@ -328,7 +325,6 @@ export function CloudSyncView({
 							<Button
 								icon={<LogIn />}
 								data-testid="sync-page-login-btn"
-								className="shrink-0 whitespace-nowrap"
 								onClick={() => onStartLogin(endpointDraft, '/?view=sync&sync=connected')}
 							>
 								{t('一键登录 Cloudflare 同步', 'Sign in with Cloudflare')}
@@ -490,7 +486,7 @@ export function CloudSyncView({
 
 			{activeTab === 'local' ? (
 				<LayerCard className="roso-split-pane md:flex-1">
-					<LayerCard.Header className="flex-wrap gap-basalt-space-sm">
+					<LayerCard.Header className="gap-basalt-space-sm">
 						<div className="min-w-0 space-y-basalt-space-sm">
 							<LayerCard.Title>
 								{t('本机会议同步状态', 'Local Meeting Sync Status')}
@@ -621,7 +617,6 @@ export function CloudSyncView({
 												size="sm"
 												variant="outline"
 												icon={<ArrowRight />}
-												className="shrink-0 whitespace-nowrap"
 												onClick={() => void onSelectMeeting(m.id, targetView)}
 											>
 												{targetView === 'live' ? t('进入现场', 'Open Live') : t('查看复盘', 'Open')}
@@ -743,7 +738,6 @@ export function CloudSyncView({
 													size="sm"
 													variant="outline"
 													icon={<ArrowRight />}
-													className="shrink-0 whitespace-nowrap"
 													onClick={() => void onSelectMeeting(m.id, 'review')}
 												>
 													{t('查看复盘', 'Open')}
@@ -754,7 +748,6 @@ export function CloudSyncView({
 													variant="outline"
 													icon={<RefreshCw />}
 													loading={syncingNow}
-													className="shrink-0 whitespace-nowrap"
 													onClick={() => void handleSyncNow()}
 												>
 													{t('拉取到本机', 'Pull Now')}
@@ -832,7 +825,6 @@ export function CloudSyncView({
 													size="sm"
 													variant="outline"
 													icon={<Trash2 />}
-													className="shrink-0 whitespace-nowrap"
 													onClick={() => {
 														void onRevokeDevice(dev.id).then(() => {
 															notify(t(`已吊销设备「${dev.name}」`, `Revoked "${dev.name}"`))
@@ -906,7 +898,6 @@ export function CloudSyncView({
 													!deviceNameDraft.trim() ||
 													deviceNameDraft.trim() === (settings?.cloudSync.deviceName ?? '')
 												}
-												className="shrink-0 whitespace-nowrap"
 												onClick={() =>
 													void handleSavePolicy({ deviceName: deviceNameDraft.trim() })
 												}
@@ -964,7 +955,6 @@ export function CloudSyncView({
 											<Button
 												variant="outline"
 												loading={probing}
-												className="shrink-0 whitespace-nowrap"
 												onClick={() => void handleProbe()}
 											>
 												{t('检测连通', 'Test')}

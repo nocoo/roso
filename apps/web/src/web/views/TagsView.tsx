@@ -285,7 +285,6 @@ export function TagsView({
 										icon={<Plus />}
 										loading={creating}
 										disabled={!nameDraft.trim()}
-										className="shrink-0 whitespace-nowrap"
 									>
 										{t('添加标签', 'Add Tag')}
 									</Button>
@@ -376,7 +375,6 @@ export function TagsView({
 																aria-label={t('保存标签修改', 'Save tag')}
 																loading={savingEdit}
 																disabled={!editName.trim()}
-																className="shrink-0 whitespace-nowrap"
 																onClick={() => void handleSaveEdit(tag.id)}
 															>
 																{t('保存', 'Save')}
@@ -385,7 +383,6 @@ export function TagsView({
 																variant="outline"
 																icon={<X />}
 																aria-label={t('取消编辑标签', 'Cancel edit')}
-																className="shrink-0 whitespace-nowrap"
 																onClick={() => setEditingId(null)}
 															>
 																{t('取消', 'Cancel')}
@@ -410,7 +407,7 @@ export function TagsView({
 														<div className="flex shrink-0 items-center gap-basalt-space-lg">
 															<Button
 																variant="ghost"
-																className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
+																className="font-basalt-mono tabular-nums"
 																onClick={() => onFilterByTag(tag.id)}
 																title={t(
 																	`在会议记录中筛选「${tag.name}」`,
@@ -423,7 +420,6 @@ export function TagsView({
 																variant="outline"
 																icon={<Pencil />}
 																aria-label={t(`编辑标签 ${tag.name}`, `Edit tag ${tag.name}`)}
-																className="shrink-0 whitespace-nowrap"
 																onClick={() => startEdit(tag)}
 															>
 																{t('编辑', 'Edit')}
@@ -432,7 +428,6 @@ export function TagsView({
 																variant="outline"
 																icon={<Trash2 />}
 																aria-label={t(`删除标签 ${tag.name}`, `Delete tag ${tag.name}`)}
-																className="shrink-0 whitespace-nowrap"
 																onClick={() =>
 																	void onDeleteTag(tag.id).then(() =>
 																		notify(
@@ -495,7 +490,6 @@ export function TagsView({
 									icon={<Plus />}
 									loading={creatingSeries}
 									disabled={!seriesDraft.trim()}
-									className="shrink-0 whitespace-nowrap"
 								>
 									{t('新建系列', 'New Series')}
 								</Button>
@@ -628,7 +622,6 @@ export function TagsView({
 															<Button
 																size="sm"
 																variant="ghost"
-																className="shrink-0 whitespace-nowrap"
 																onClick={() => onFilterBySeries(item.id)}
 															>
 																{t('查看会议', 'View Meetings')}

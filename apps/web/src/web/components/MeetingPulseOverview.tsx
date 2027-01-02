@@ -266,7 +266,7 @@ const PulseRowView = memo(function PulseRowView({
 										: ''}
 								</Text>
 							</div>
-							<div className="flex shrink-0 items-center gap-1.5">
+							<div className="flex shrink-0 items-center gap-2">
 								{hasAudio ? (
 									<Button
 										size="sm"
@@ -296,7 +296,7 @@ const PulseRowView = memo(function PulseRowView({
 									return (
 										<li key={op.id} className={`roso-pulse-detail-item roso-pulse-tone ${tone}`}>
 											<div className="roso-pulse-detail-meta">
-												<span className="inline-flex min-w-0 items-center gap-1.5">
+												<span className="inline-flex min-w-0 items-center gap-2">
 													{primaryLane?.person ? (
 														<PersonAvatar
 															name={primaryLane.person.name}
@@ -566,7 +566,7 @@ export const MeetingPulseOverview = memo(function MeetingPulseOverview({
 							</Text>
 						</div>
 
-						<div className="flex shrink-0 flex-wrap items-center gap-1.5">
+						<div className="flex shrink-0 flex-wrap items-center gap-2">
 							{model.hasDecisionOrActionRows ? (
 								<Button
 									size="sm"
@@ -626,7 +626,7 @@ export const MeetingPulseOverview = memo(function MeetingPulseOverview({
 								<Button
 									size="sm"
 									variant={isolateFocused ? 'secondary' : 'ghost'}
-									className="h-5 px-1.5 text-basalt-xs"
+									className="h-5 px-2 text-basalt-xs"
 									data-testid="pulse-isolate-btn"
 									onClick={() => setIsolateFocused((prev) => !prev)}
 								>

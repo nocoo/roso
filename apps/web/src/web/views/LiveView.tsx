@@ -290,9 +290,13 @@ export function LiveView({
 	const transcriptScrollRafRef = useRef<number | null>(null)
 	const workspaceScrollRafRef = useRef<number | null>(null)
 	const scrollLockRef = useRef<{
-		source: 'transcript' | 'workspace' | 'rail' | 'auto-follow' | null
+		source: 'rail' | null
 		until: number
 	}>({ source: null, until: 0 })
+	const followLiveRef = useRef(followLive)
+	followLiveRef.current = followLive
+	const programmaticTranscriptTopRef = useRef<number | null>(null)
+	const programmaticWorkspaceTopRef = useRef<number | null>(null)
 	const composer = useSelectionComposer('transcript')
 	const { openFor: openComposerFor, onMouseUp: handleComposerMouseUp } = composer
 
@@ -343,9 +347,22 @@ export function LiveView({
 		[workspaceNodes, syncedTimeMs],
 	)
 
-	const lockScroll = useCallback(
-		(source: 'transcript' | 'workspace' | 'rail' | 'auto-follow', ms = 260) => {
-			scrollLockRef.current = { source, until: performance.now() + ms }
+	const lockRailScroll = useCallback((ms = 320) => {
+		scrollLockRef.current = { source: 'rail', until: performance.now() + ms }
+	}, [])
+
+	const writeWorkspaceScrollTop = useCallback(
+		(container: HTMLDivElement, top: number, behavior: ScrollBehavior) => {
+			if (behavior === 'auto') {
+				const prevTop = container.scrollTop
+				container.scrollTop = top
+				if (container.scrollTop !== prevTop) {
+					programmaticWorkspaceTopRef.current = container.scrollTop
+				}
+			} else {
+				programmaticWorkspaceTopRef.current = null
+				container.scrollTo({ top, behavior })
+			}
 		},
 		[],
 	)
@@ -364,7 +381,15 @@ export function LiveView({
 			if (currentTurns.length === 0) return
 			const idx = findNearestTurnIndexByMs(currentTurns, targetMs)
 			if (idx < 0) return
-			virtualTranscriptRef.current?.scrollToTurnIndex(idx, behavior)
+			const handle = virtualTranscriptRef.current
+			if (!handle) return
+			handle.scrollToTurnIndex(idx, behavior)
+			if (behavior === 'auto') {
+				const scroller = handle.scrollElement
+				if (scroller) programmaticTranscriptTopRef.current = scroller.scrollTop
+			} else {
+				programmaticTranscriptTopRef.current = null
+			}
 		},
 		[],
 	)
@@ -416,7 +441,7 @@ export function LiveView({
 			if (cached) {
 				pendingWorkspaceScrollNodeIdRef.current = null
 				const nextTop = Math.max(0, cached.offsetTop - Math.round(container.clientHeight * 0.16))
-				container.scrollTo({ top: nextTop, behavior })
+				writeWorkspaceScrollTop(container, nextTop, behavior)
 				return
 			}
 			const el = container.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(nodeId)}"]`)
@@ -429,9 +454,9 @@ export function LiveView({
 			const elRect = el.getBoundingClientRect()
 			const relTop = elRect.top - containerRect.top + container.scrollTop
 			const nextTop = Math.max(0, relTop - Math.round(container.clientHeight * 0.16))
-			container.scrollTo({ top: nextTop, behavior })
+			writeWorkspaceScrollTop(container, nextTop, behavior)
 		},
-		[rebuildWorkspaceNodeOffsets],
+		[rebuildWorkspaceNodeOffsets, writeWorkspaceScrollTop],
 	)
 
 	const updateViewportFromTranscript = useCallback((): {
@@ -459,9 +484,9 @@ export function LiveView({
 		setAssistantDialogOpen(false)
 	}, [activeMeetingId])
 
-	const handleAutoFollowScroll = useCallback(() => {
-		lockScroll('auto-follow', 180)
-	}, [lockScroll])
+	const handleAutoFollowScroll = useCallback((scrollTop: number) => {
+		programmaticTranscriptTopRef.current = scrollTop
+	}, [])
 
 	const handleAskCopilotMessage = useCallback(
 		async (question: string) => {
@@ -500,11 +525,12 @@ export function LiveView({
 		if (!followLive) return
 		const handle = virtualTranscriptRef.current
 		if (!handle) return
-		lockScroll('auto-follow', 180)
 		handle.scrollToBottom('auto')
+		const scroller = handle.scrollElement
+		if (scroller) programmaticTranscriptTopRef.current = scroller.scrollTop
 		setSyncedTimeMs(timelineModel.totalMs)
 		updateViewportFromTranscript()
-	}, [followLive, turns.length, timelineModel.totalMs, lockScroll, updateViewportFromTranscript])
+	}, [followLive, turns.length, timelineModel.totalMs, updateViewportFromTranscript])
 
 	// Auto-follow bottom of Live Workspace when live
 	const workspaceRevision = meeting?.workspace.revision ?? 0
@@ -536,43 +562,46 @@ export function LiveView({
 		const cached = offsets.find((entry) => entry.nodeId === pending.nodeId)
 		if (!cached) return
 		const nextTop = Math.max(0, cached.offsetTop - Math.round(container.clientHeight * 0.16))
-		container.scrollTo({ top: nextTop, behavior: pending.behavior })
-	}, [activeNodeId, rebuildWorkspaceNodeOffsets])
+		writeWorkspaceScrollTop(container, nextTop, pending.behavior)
+	}, [activeNodeId, rebuildWorkspaceNodeOffsets, writeWorkspaceScrollTop])
 
 	useEffect(() => {
 		if (!followLive) return
 		const el = workspaceScrollRef.current
 		if (!el) return
-		lockScroll('auto-follow', 180)
-		el.scrollTop = el.scrollHeight
-	}, [followLive, workspaceNodes.length, workspaceRevision, lockScroll])
+		writeWorkspaceScrollTop(el, el.scrollHeight, 'auto')
+	}, [followLive, workspaceNodes.length, workspaceRevision, writeWorkspaceScrollTop])
 
 	const handleTranscriptScroll = useCallback(() => {
 		if (transcriptScrollRafRef.current !== null) return
 		transcriptScrollRafRef.current = window.requestAnimationFrame(() => {
 			transcriptScrollRafRef.current = null
-			if (!virtualTranscriptRef.current) return
+			const handle = virtualTranscriptRef.current
+			if (!handle) return
+			const scroller = handle.scrollElement
+			if (scroller && programmaticTranscriptTopRef.current !== null) {
+				const isProgrammaticEcho =
+					Math.abs(scroller.scrollTop - programmaticTranscriptTopRef.current) <= 4
+				programmaticTranscriptTopRef.current = null
+				if (isProgrammaticEcho) {
+					return
+				}
+			}
 			const lock = scrollLockRef.current
-			const locked = lock.source && lock.source !== 'transcript' && performance.now() < lock.until
-			const scroller = virtualTranscriptRef.current.scrollElement
-			const distFromBottom = scroller
-				? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
-				: 0
-			if (locked && (lock.source !== 'auto-follow' || distFromBottom < 320)) {
+			if (lock.source === 'rail' && performance.now() < lock.until) {
 				return
 			}
 			const { anchorMs, nearBottom } = updateViewportFromTranscript()
 			setFollowLive(nearBottom)
 			setSyncedTimeMs(anchorMs)
-			lockScroll('transcript', 260)
 			if (nearBottom) {
 				const ws = workspaceScrollRef.current
-				if (ws) ws.scrollTo({ top: ws.scrollHeight, behavior: 'auto' })
+				if (ws) writeWorkspaceScrollTop(ws, ws.scrollHeight, 'auto')
 			} else {
 				scrollWorkspaceToMs(anchorMs, 'auto')
 			}
 		})
-	}, [lockScroll, scrollWorkspaceToMs, updateViewportFromTranscript])
+	}, [scrollWorkspaceToMs, updateViewportFromTranscript, writeWorkspaceScrollTop])
 
 	const handleWorkspaceScroll = useCallback(() => {
 		if (workspaceScrollRafRef.current !== null) return
@@ -580,13 +609,21 @@ export function LiveView({
 			workspaceScrollRafRef.current = null
 			const el = workspaceScrollRef.current
 			if (!el) return
+			if (programmaticWorkspaceTopRef.current !== null) {
+				const isProgrammaticEcho = Math.abs(el.scrollTop - programmaticWorkspaceTopRef.current) <= 4
+				programmaticWorkspaceTopRef.current = null
+				if (isProgrammaticEcho) {
+					return
+				}
+			}
 			const lock = scrollLockRef.current
-			const locked = lock.source && lock.source !== 'workspace' && performance.now() < lock.until
-			const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
-			if (locked && (lock.source !== 'auto-follow' || distFromBottom < 320)) {
+			if (lock.source === 'rail' && performance.now() < lock.until) {
 				return
 			}
 			const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+			if (nearBottom && followLiveRef.current) {
+				return
+			}
 			setFollowLive(nearBottom)
 			const offsets = workspaceOffsetsDirtyRef.current
 				? rebuildWorkspaceNodeOffsets()
@@ -597,16 +634,20 @@ export function LiveView({
 			if (bestMs === null) return
 			const targetMs = nearBottom ? timelineTotalMsRef.current : bestMs
 			setSyncedTimeMs(targetMs)
-			lockScroll('workspace', 260)
 			if (nearBottom) {
-				virtualTranscriptRef.current?.scrollToBottom('auto')
+				const handle = virtualTranscriptRef.current
+				if (handle) {
+					handle.scrollToBottom('auto')
+					const scroller = handle.scrollElement
+					if (scroller) programmaticTranscriptTopRef.current = scroller.scrollTop
+				}
 				updateViewportFromTranscript()
 			} else {
 				scrollTranscriptToMs(targetMs, 'auto')
 				updateViewportFromTranscript()
 			}
 		})
-	}, [lockScroll, rebuildWorkspaceNodeOffsets, scrollTranscriptToMs, updateViewportFromTranscript])
+	}, [rebuildWorkspaceNodeOffsets, scrollTranscriptToMs, updateViewportFromTranscript])
 
 	const handleTimelineScrub = useCallback(
 		(targetMs: number, dragging: boolean) => {
@@ -617,34 +658,64 @@ export function LiveView({
 			setSyncedTimeMs(clampedMs)
 			const ratio = clampedMs / Math.max(1000, totalMs)
 			commitViewportSpan(Math.max(0, ratio - 0.08), Math.min(1, ratio + 0.08))
-			lockScroll('rail', 300)
-			const behavior: ScrollBehavior = dragging ? 'auto' : 'smooth'
+			const prefersReducedMotion =
+				typeof window !== 'undefined' &&
+				window.matchMedia('(prefers-reduced-motion: reduce)').matches
+			const behavior: ScrollBehavior = dragging || prefersReducedMotion ? 'auto' : 'smooth'
+			if (behavior === 'smooth') {
+				lockRailScroll(360)
+			}
 			if (atLiveEdge) {
-				virtualTranscriptRef.current?.scrollToBottom(behavior)
-				workspaceScrollRef.current?.scrollTo({
-					top: workspaceScrollRef.current.scrollHeight,
-					behavior,
-				})
+				const handle = virtualTranscriptRef.current
+				if (handle) {
+					handle.scrollToBottom(behavior)
+					if (behavior === 'auto' && handle.scrollElement) {
+						programmaticTranscriptTopRef.current = handle.scrollElement.scrollTop
+					} else {
+						programmaticTranscriptTopRef.current = null
+					}
+				}
+				const ws = workspaceScrollRef.current
+				if (ws) writeWorkspaceScrollTop(ws, ws.scrollHeight, behavior)
 			} else {
 				scrollTranscriptToMs(clampedMs, behavior)
 				scrollWorkspaceToMs(clampedMs, behavior)
 			}
 		},
-		[commitViewportSpan, lockScroll, scrollTranscriptToMs, scrollWorkspaceToMs],
+		[
+			commitViewportSpan,
+			lockRailScroll,
+			scrollTranscriptToMs,
+			scrollWorkspaceToMs,
+			writeWorkspaceScrollTop,
+		],
 	)
 
 	const resetToLive = useCallback(() => {
 		pendingWorkspaceScrollNodeIdRef.current = null
 		setFollowLive(true)
 		setSyncedTimeMs(timelineTotalMsRef.current)
-		lockScroll('rail', 320)
-		virtualTranscriptRef.current?.scrollToBottom('smooth')
+		const prefersReducedMotion =
+			typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+		const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth'
+		if (behavior === 'smooth') {
+			lockRailScroll(360)
+		}
+		const handle = virtualTranscriptRef.current
+		if (handle) {
+			handle.scrollToBottom(behavior)
+			if (behavior === 'auto' && handle.scrollElement) {
+				programmaticTranscriptTopRef.current = handle.scrollElement.scrollTop
+			} else {
+				programmaticTranscriptTopRef.current = null
+			}
+		}
 		updateViewportFromTranscript()
 		const ws = workspaceScrollRef.current
 		if (ws) {
-			ws.scrollTo({ top: ws.scrollHeight, behavior: 'smooth' })
+			writeWorkspaceScrollTop(ws, ws.scrollHeight, behavior)
 		}
-	}, [lockScroll, updateViewportFromTranscript])
+	}, [lockRailScroll, updateViewportFromTranscript, writeWorkspaceScrollTop])
 
 	const committedSpeakerOrderMap = useMemo(() => buildSpeakerOrderMap(turns), [turns])
 	const stageSpeakerOrderMap = useMemo(() => {
@@ -977,7 +1048,7 @@ export function LiveView({
 							<Button
 								variant="outline"
 								icon={<PanelRightOpen />}
-								className="roso-desktop-rail-toggle shrink-0 whitespace-nowrap"
+								className="roso-desktop-rail-toggle"
 								aria-label={t('展开批注面板', 'Expand notes panel')}
 								onClick={() => setRailCollapsed(false)}
 							>
@@ -988,7 +1059,6 @@ export function LiveView({
 						<Button
 							variant="secondary"
 							icon={paused ? <Play /> : <Pause />}
-							className="shrink-0 whitespace-nowrap"
 							onClick={() => void onPauseOrResume(meeting.id, meeting.status)}
 						>
 							{paused ? t('继续', 'Resume') : t('暂停', 'Pause')}
@@ -997,7 +1067,6 @@ export function LiveView({
 							variant="destructive"
 							icon={<Square />}
 							loading={busyAction}
-							className="shrink-0 whitespace-nowrap"
 							onClick={() => setConfirmEnd(true)}
 						>
 							{t('结束', 'End')}
@@ -1066,7 +1135,7 @@ export function LiveView({
 								size="sm"
 								variant="secondary"
 								icon={<ArrowDownToLine />}
-								className="ml-auto shrink-0 whitespace-nowrap"
+								className="ml-auto"
 								onClick={resetToLive}
 							>
 								{t('回到最新', 'Jump to Live')}
@@ -1145,10 +1214,7 @@ export function LiveView({
 							Live Workspace
 						</LayerCard.Title>
 						{!followLive && workspaceNodes.length > 0 ? (
-							<Badge
-								tone="info"
-								className="ml-auto shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
-							>
+							<Badge tone="info" className="ml-auto font-basalt-mono tabular-nums">
 								{t('同步', 'Sync')} · {formatDurationClock(Math.round(syncedTimeMs / 1000))}
 							</Badge>
 						) : null}
@@ -1264,7 +1330,6 @@ export function LiveView({
 					size="sm"
 					icon={<MessageSquarePlus />}
 					data-testid="narrow-open-notes"
-					className="shrink-0 whitespace-nowrap"
 					onClick={() => {
 						setRail('notes')
 						setAssistantDialogOpen(true)
@@ -1283,7 +1348,7 @@ export function LiveView({
 					size="lg"
 					closeLabel={t('关闭', 'Close')}
 					data-testid="live-assistant-dialog"
-					className="flex h-[min(78vh,660px)] max-h-[86vh] flex-col gap-0 overflow-hidden p-0"
+					className="flex h-[min(78dvh,660px)] flex-col gap-0 overflow-hidden p-0"
 				>
 					<DialogHeader className="flex flex-row items-center justify-between gap-basalt-space-sm border-b border-basalt-border px-basalt-card py-3 pr-12">
 						<DialogTitle className="shrink-0 text-basalt-base">
@@ -1349,16 +1414,11 @@ export function LiveView({
 						</DialogDescription>
 					</DialogHeader>
 					<DialogFooter className="sm:flex-nowrap">
-						<Button
-							variant="outline"
-							className="shrink-0 whitespace-nowrap"
-							onClick={() => setConfirmEnd(false)}
-						>
+						<Button variant="outline" onClick={() => setConfirmEnd(false)}>
 							{t('继续开会', 'Keep Recording')}
 						</Button>
 						<Button
 							variant="destructive"
-							className="shrink-0 whitespace-nowrap"
 							loading={busyAction}
 							onClick={() => {
 								setConfirmEnd(false)
@@ -1379,7 +1439,6 @@ export function LiveView({
 							{t('放弃录制', 'Discard')}
 						</Button>
 						<Button
-							className="shrink-0 whitespace-nowrap"
 							loading={busyAction}
 							onClick={() => {
 								setConfirmEnd(false)
@@ -1489,21 +1548,10 @@ const IdleWarningBanner = memo(function IdleWarningBanner({
 				</Text>
 			</div>
 			<div className="flex shrink-0 items-center gap-basalt-space-sm">
-				<Button
-					size="sm"
-					variant="outline"
-					className="shrink-0 whitespace-nowrap"
-					onClick={onKeepAlive}
-				>
+				<Button size="sm" variant="outline" onClick={onKeepAlive}>
 					{t('继续录制', 'Keep Recording')}
 				</Button>
-				<Button
-					size="sm"
-					variant="destructive"
-					loading={busyAction}
-					className="shrink-0 whitespace-nowrap"
-					onClick={onEndNow}
-				>
+				<Button size="sm" variant="destructive" loading={busyAction} onClick={onEndNow}>
 					{t('立即结束', 'End Now')}
 				</Button>
 			</div>
@@ -1611,20 +1659,10 @@ const AutoEndPromptDialog = memo(function AutoEndPromptDialog({
 					/>
 				</div>
 				<DialogFooter className="sm:flex-nowrap">
-					<Button
-						variant="outline"
-						className="shrink-0 whitespace-nowrap"
-						data-testid="auto-end-keep-btn"
-						onClick={onKeepRecording}
-					>
+					<Button variant="outline" data-testid="auto-end-keep-btn" onClick={onKeepRecording}>
 						{t('继续录制', 'Keep Recording')}
 					</Button>
-					<Button
-						className="shrink-0 whitespace-nowrap"
-						loading={busyAction}
-						data-testid="auto-end-confirm-btn"
-						onClick={onEndNow}
-					>
+					<Button loading={busyAction} data-testid="auto-end-confirm-btn" onClick={onEndNow}>
 						<AutoEndConfirmLabel autoEndAtMs={prompt.autoEndAtMs} isEn={isEn} />
 					</Button>
 				</DialogFooter>
@@ -1789,7 +1827,7 @@ const LiveAttendeesBar = memo(function LiveAttendeesBar({
 							})}
 							{overflowCount > 0 ? (
 								<span className="inline-flex size-6 items-center justify-center rounded-full bg-basalt-muted font-medium text-basalt-muted-foreground ring-2 ring-basalt-card">
-									<span className="roso-avatar-glyph text-[12px] scale-[0.82] tabular-nums">
+									<span className="roso-avatar-glyph text-basalt-xs tabular-nums">
 										+{overflowCount}
 									</span>
 								</span>
@@ -1873,7 +1911,6 @@ const LiveAttendeesBar = memo(function LiveAttendeesBar({
 							icon={<UserPlus />}
 							data-testid="live-link-attendee-trigger"
 							aria-label={t('关联参会人', 'Link attendee')}
-							className="shrink-0 whitespace-nowrap"
 						>
 							{attendees.length === 0 ? t('关联参会人', 'Link People') : t('关联', 'Link')}
 						</Button>
@@ -2361,7 +2398,7 @@ const NotesRail = memo(function NotesRail({
 									{t(`本场热词 (${aiHotwords.length})`, `Meeting Hotwords (${aiHotwords.length})`)}
 								</Text>
 								{aiHotwords.slice(0, 6).map((word) => (
-									<Badge key={word} tone="success" className="shrink-0 whitespace-nowrap">
+									<Badge key={word} tone="success">
 										{word}
 									</Badge>
 								))}
@@ -2378,7 +2415,7 @@ const NotesRail = memo(function NotesRail({
 									{t(`热词表 (${glossary.length})`, `Glossary (${glossary.length})`)}
 								</Text>
 								{glossary.slice(-5).map((word) => (
-									<Badge key={word} tone="info" className="shrink-0 whitespace-nowrap">
+									<Badge key={word} tone="info">
 										{word}
 									</Badge>
 								))}
@@ -2473,7 +2510,7 @@ const CopilotRail = memo(function CopilotRail({
 							size="sm"
 							variant="outline"
 							disabled={asking}
-							className="max-w-full shrink-0 whitespace-nowrap"
+							className="max-w-full min-w-0 shrink"
 							onClick={() => void onAsk(prompt)}
 						>
 							<span className="truncate">{prompt}</span>
@@ -2594,7 +2631,6 @@ function LiveStartLobby({
 							<Button
 								variant="outline"
 								icon={<Settings2 />}
-								className="shrink-0 whitespace-nowrap"
 								onClick={() =>
 									onOpenAudioSettings ? onOpenAudioSettings() : onOpenView('settings')
 								}
@@ -2613,7 +2649,6 @@ function LiveStartLobby({
 								size="sm"
 								variant="ghost"
 								icon={<ArrowRight />}
-								className="shrink-0 whitespace-nowrap"
 								onClick={() => onOpenView('upcoming')}
 							>
 								{t(
@@ -2658,7 +2693,6 @@ function LiveStartLobby({
 								</div>
 								<Button
 									icon={<Radio />}
-									className="shrink-0 whitespace-nowrap"
 									disabled={busyAction || !sttConfigured}
 									onClick={() =>
 										void onResumeMeeting(nextMeeting.id).catch((err) =>
@@ -2695,7 +2729,6 @@ function LiveStartLobby({
 												variant="outline"
 												pressed={scene === item}
 												onPressedChange={() => setScene(item)}
-												className="shrink-0 whitespace-nowrap"
 											>
 												{getSceneLabel(item, locale)}
 											</Toggle>

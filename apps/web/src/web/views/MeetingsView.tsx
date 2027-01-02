@@ -213,9 +213,7 @@ const UpcomingMeetingRow = memo(function UpcomingMeetingRow({
 						</span>
 						<span className="roso-meeting-aside">
 							{attendeeCount > 0 ? (
-								<Badge tone="info" className="shrink-0 whitespace-nowrap">
-									{t(`${attendeeCount} 人`, `${attendeeCount}`)}
-								</Badge>
+								<Badge tone="info">{t(`${attendeeCount} 人`, `${attendeeCount}`)}</Badge>
 							) : null}
 						</span>
 					</span>
@@ -243,7 +241,6 @@ const UpcomingMeetingRow = memo(function UpcomingMeetingRow({
 						size="sm"
 						variant="outline"
 						icon={<Radio />}
-						className="shrink-0 whitespace-nowrap"
 						disabled={busyAction || !sttConfigured}
 						onClick={() => onResumeMeeting(meeting.id)}
 					>
@@ -327,11 +324,7 @@ const MeetingLibraryRow = memo(function MeetingLibraryRow({
 						</span>
 						<span className="roso-meeting-aside">
 							{meeting.status === 'live' || meeting.status === 'paused' ? (
-								<Badge
-									tone={meeting.status === 'paused' ? 'warning' : 'danger'}
-									dot
-									className="shrink-0 whitespace-nowrap"
-								>
+								<Badge tone={meeting.status === 'paused' ? 'warning' : 'danger'} dot>
 									{meeting.status === 'paused' ? t('已暂停', 'Paused') : t('录制中', 'Live')}
 								</Badge>
 							) : (
@@ -341,32 +334,17 @@ const MeetingLibraryRow = memo(function MeetingLibraryRow({
 							)}
 							{meeting.status !== 'live' && meeting.status !== 'paused' ? (
 								meeting.syncStatus === 'synced' ? (
-									<Badge
-										tone="success"
-										className="shrink-0 whitespace-nowrap"
-										data-testid="meeting-sync-badge"
-										data-sync-status="synced"
-									>
+									<Badge tone="success" data-testid="meeting-sync-badge" data-sync-status="synced">
 										<Cloud className="size-basalt-icon-sm shrink-0" />
 										{t('已同步', 'Synced')}
 									</Badge>
 								) : meeting.syncStatus === 'pending' ? (
-									<Badge
-										tone="warning"
-										className="shrink-0 whitespace-nowrap"
-										data-testid="meeting-sync-badge"
-										data-sync-status="pending"
-									>
+									<Badge tone="warning" data-testid="meeting-sync-badge" data-sync-status="pending">
 										<CloudUpload className="size-basalt-icon-sm shrink-0" />
 										{t('待同步', 'Pending')}
 									</Badge>
 								) : (
-									<Badge
-										tone="neutral"
-										className="shrink-0 whitespace-nowrap"
-										data-testid="meeting-sync-badge"
-										data-sync-status="local"
-									>
+									<Badge tone="neutral" data-testid="meeting-sync-badge" data-sync-status="local">
 										<CloudOff className="size-basalt-icon-sm shrink-0" />
 										{t('未同步', 'Local')}
 									</Badge>
@@ -398,7 +376,7 @@ const MeetingLibraryRow = memo(function MeetingLibraryRow({
 										</span>
 									) : null}
 									{showRemoteDevice ? (
-										<Badge tone="info" className="shrink-0 whitespace-nowrap">
+										<Badge tone="info">
 											<Laptop className="size-basalt-icon-sm shrink-0" />
 											{meeting.sourceDeviceName}
 										</Badge>
@@ -406,11 +384,7 @@ const MeetingLibraryRow = memo(function MeetingLibraryRow({
 									{visibleTags.map((tag) => (
 										<TagBadge key={tag.id} name={tag.name} color={tag.color} size="sm" />
 									))}
-									{extraTagCount > 0 ? (
-										<Badge tone="neutral" className="shrink-0 whitespace-nowrap">
-											+{extraTagCount}
-										</Badge>
-									) : null}
+									{extraTagCount > 0 ? <Badge tone="neutral">+{extraTagCount}</Badge> : null}
 								</span>
 							) : null}
 						</span>
@@ -664,7 +638,6 @@ export function MeetingsView({
 								variant="outline"
 								data-testid="meetings-open-vault-ai"
 								icon={<Sparkles />}
-								className="shrink-0 whitespace-nowrap"
 								onClick={() =>
 									onOpenVaultAi(selectMode && selected.length > 0 ? selected : undefined)
 								}
@@ -677,17 +650,12 @@ export function MeetingsView({
 								variant={selectMode ? 'secondary' : 'outline'}
 								aria-pressed={selectMode}
 								icon={selectMode ? <X /> : <ListChecks />}
-								className="shrink-0 whitespace-nowrap"
 								onClick={toggleSelectMode}
 							>
 								{selectMode ? t('退出多选', 'Exit Select') : t('批量选择', 'Select')}
 							</Button>
 						) : null}
-						<Button
-							icon={<Plus />}
-							className="shrink-0 whitespace-nowrap"
-							onClick={() => openNewModal()}
-						>
+						<Button icon={<Plus />} onClick={() => openNewModal()}>
 							{t('新建会议', 'New Meeting')}
 						</Button>
 					</>
@@ -724,7 +692,6 @@ export function MeetingsView({
 									<Toggle
 										variant="outline"
 										pressed={selectedTagId === null}
-										className="shrink-0 whitespace-nowrap"
 										onPressedChange={() => onSelectTag(null)}
 									>
 										{t('全部', 'All')}
@@ -923,16 +890,11 @@ export function MeetingsView({
 									<Button
 										variant="outline"
 										icon={<ArrowRight />}
-										className="shrink-0 whitespace-nowrap"
 										onClick={() => onOpenView('upcoming')}
 									>
 										{t('查看全部待开日程', 'Open Schedule')}
 									</Button>
-									<Button
-										icon={<Plus />}
-										className="shrink-0 whitespace-nowrap"
-										onClick={() => openNewModal()}
-									>
+									<Button icon={<Plus />} onClick={() => openNewModal()}>
 										{t('新建会议', 'New Meeting')}
 									</Button>
 								</>
@@ -940,7 +902,6 @@ export function MeetingsView({
 								<>
 									<Button
 										variant="outline"
-										className="shrink-0 whitespace-nowrap"
 										onClick={() => {
 											onSearchQueryChange('')
 											onSelectTag(null)
@@ -950,12 +911,7 @@ export function MeetingsView({
 									>
 										{t('清除筛选', 'Clear Filters')}
 									</Button>
-									<Button
-										variant="outline"
-										icon={<Search />}
-										className="shrink-0 whitespace-nowrap"
-										onClick={onOpenSearch}
-									>
+									<Button variant="outline" icon={<Search />} onClick={onOpenSearch}>
 										{t('重新搜索', 'Search Again')}
 									</Button>
 								</>
@@ -975,7 +931,6 @@ export function MeetingsView({
 											size="sm"
 											variant="ghost"
 											icon={<ArrowRight />}
-											className="shrink-0 whitespace-nowrap"
 											onClick={() => onOpenView('upcoming')}
 										>
 											{t('筹备管理', 'Prepare')}
@@ -1320,7 +1275,6 @@ export function MeetingsView({
 								{active.status === 'live' || active.status === 'paused' ? (
 									<Button
 										icon={<Radio />}
-										className="shrink-0 whitespace-nowrap"
 										onClick={() => {
 											void onSelectMeeting(active.id, 'live')
 											onOpenView('live')
@@ -1331,7 +1285,6 @@ export function MeetingsView({
 								) : active.status === 'pre' ? (
 									<Button
 										icon={<Radio />}
-										className="shrink-0 whitespace-nowrap"
 										disabled={busyAction || !sttConfigured}
 										onClick={() =>
 											void onResumeMeeting(active.id).then(
@@ -1361,7 +1314,6 @@ export function MeetingsView({
 										<Button
 											variant="outline"
 											icon={<Mic />}
-											className="shrink-0 whitespace-nowrap"
 											disabled={busyAction || !sttConfigured}
 											title={
 												!sttConfigured
@@ -1384,7 +1336,6 @@ export function MeetingsView({
 										</Button>
 										<Button
 											icon={<ArrowRight />}
-											className="shrink-0 whitespace-nowrap"
 											onClick={() => void onSelectMeeting(active.id, 'review')}
 										>
 											{t('打开复盘', 'Open Review')}
@@ -1419,7 +1370,6 @@ export function MeetingsView({
 							<Button
 								size="sm"
 								variant="ghost"
-								className="shrink-0 whitespace-nowrap"
 								onClick={() =>
 									setSelected(
 										allVisibleSelected ? [] : displayedMeetings.map((meeting) => meeting.id),
@@ -1436,7 +1386,6 @@ export function MeetingsView({
 											variant="outline"
 											icon={<Sparkles />}
 											data-testid="batch-vault-ai-btn"
-											className="shrink-0 whitespace-nowrap"
 											onClick={() => {
 												const picked = [...selected]
 												setSelectMode(false)
@@ -1449,12 +1398,7 @@ export function MeetingsView({
 									) : null}
 									<DropdownMenu>
 										<DropdownMenuTrigger asChild>
-											<Button
-												size="sm"
-												icon={<Sparkles />}
-												data-testid="batch-deliverables-menu"
-												className="shrink-0 whitespace-nowrap"
-											>
+											<Button size="sm" icon={<Sparkles />} data-testid="batch-deliverables-menu">
 												{t('生成交付物', 'Deliverables')}
 												<ChevronDown className="size-basalt-icon-sm shrink-0 opacity-80" />
 											</Button>
@@ -1481,7 +1425,6 @@ export function MeetingsView({
 										size="sm"
 										variant="destructive"
 										icon={<Trash2 />}
-										className="shrink-0 whitespace-nowrap"
 										disabled={busyAction || deleting}
 										onClick={() =>
 											setDeleteTargets(meetings.filter((meeting) => selectedSet.has(meeting.id)))
@@ -1708,7 +1651,7 @@ export function NewMeetingModal({
 						/>
 					</Field>
 
-					<div className="grid gap-basalt-layout sm:grid-cols-2">
+					<div className="grid grid-cols-1 gap-basalt-layout sm:grid-cols-2">
 						<Field label={t('场景模板', 'Scene')}>
 							<Select value={scene} onValueChange={(v) => setScene(v as MeetingScene)}>
 								<SelectTrigger aria-label={t('场景模板', 'Scene')}>
@@ -1849,12 +1792,7 @@ export function NewMeetingModal({
 									</Text>
 								</div>
 								{onOpenSettings ? (
-									<Button
-										variant="outline"
-										size="sm"
-										className="shrink-0 whitespace-nowrap"
-										onClick={onOpenSettings}
-									>
+									<Button variant="outline" size="sm" onClick={onOpenSettings}>
 										{t('前往设置', 'Open Settings')}
 									</Button>
 								) : null}
@@ -1865,14 +1803,11 @@ export function NewMeetingModal({
 
 				<DialogFooter className="sm:flex-nowrap">
 					<DialogClose asChild>
-						<Button variant="outline" className="shrink-0 whitespace-nowrap">
-							{t('取消', 'Cancel')}
-						</Button>
+						<Button variant="outline">{t('取消', 'Cancel')}</Button>
 					</DialogClose>
 					<Button
 						icon={<Radio />}
 						loading={loading}
-						className="shrink-0 whitespace-nowrap"
 						onClick={() => {
 							if (!sttConfigured) {
 								const msg = t(

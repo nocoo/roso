@@ -950,7 +950,6 @@ export function ReviewView({
 							<Button
 								variant="outline"
 								icon={<Mic />}
-								className="shrink-0 whitespace-nowrap"
 								disabled={busyAction || !sttConfigured}
 								title={
 									!sttConfigured
@@ -975,11 +974,7 @@ export function ReviewView({
 
 						<DropdownMenu>
 							<DropdownMenuTrigger asChild>
-								<Button
-									icon={<Share2 />}
-									data-testid="review-export-menu"
-									className="shrink-0 whitespace-nowrap"
-								>
+								<Button icon={<Share2 />} data-testid="review-export-menu">
 									{t('导出与生成', 'Export & Build')}
 									<ChevronDown className="size-basalt-icon-sm shrink-0 opacity-80" />
 								</Button>
@@ -1243,13 +1238,7 @@ export function ReviewView({
 										)}
 									</Code>
 									<div className="flex items-center gap-basalt-space-lg">
-										<Button
-											size="sm"
-											variant="ghost"
-											icon={<Copy />}
-											className="shrink-0 whitespace-nowrap"
-											onClick={handleCopyMarkdown}
-										>
+										<Button size="sm" variant="ghost" icon={<Copy />} onClick={handleCopyMarkdown}>
 											{t('复制 Markdown', 'Copy MD')}
 										</Button>
 										{onRegenerateNotes ? (
@@ -1261,7 +1250,6 @@ export function ReviewView({
 														icon={<RefreshCw />}
 														loading={regenerating}
 														data-testid="review-regenerate-notes"
-														className="shrink-0 whitespace-nowrap"
 													>
 														{t('AI 重写纪要', 'AI Rewrite')}
 													</Button>
@@ -1388,13 +1376,13 @@ export function ReviewView({
 													meeting.notes.actions.map((item, idx) => (
 														<li
 															key={`${item.id}-${idx}`}
-															className="flex items-start justify-between gap-basalt-space-md"
+															className="flex items-start justify-between gap-basalt-space-lg"
 														>
 															<div className="flex items-start gap-basalt-space-lg">
 																<Checkbox
 																	aria-label={item.text}
 																	checked={item.done && !item.dismissed}
-																	className="mt-0.5 shrink-0"
+																	className="mt-1 shrink-0"
 																	onCheckedChange={() => void onToggleAction(meeting.id, item.id)}
 																/>
 																<span
@@ -1488,7 +1476,6 @@ export function ReviewView({
 														variant="outline"
 														icon={<AudioLines />}
 														data-testid="review-open-multi-asr"
-														className="shrink-0 whitespace-nowrap"
 														onClick={() => setMultiAsrOpen(true)}
 													>
 														{t('多模型二次转录', 'Multi-ASR')}
@@ -1563,7 +1550,7 @@ export function ReviewView({
 									<div className="roso-deliverable-grid" data-testid="deliverables-studio">
 										<Button
 											variant="outline"
-											className="roso-deliverable-card is-amber h-auto justify-start whitespace-normal"
+											className="roso-deliverable-card is-amber h-auto shrink justify-start whitespace-normal"
 											onClick={() => setRunningPlugin('pptx-deck')}
 										>
 											<span className="roso-deliverable-icon" aria-hidden="true">
@@ -1584,7 +1571,7 @@ export function ReviewView({
 
 										<Button
 											variant="outline"
-											className="roso-deliverable-card is-rose h-auto justify-start whitespace-normal"
+											className="roso-deliverable-card is-rose h-auto shrink justify-start whitespace-normal"
 											onClick={() => setRunningPlugin('pdf-report')}
 										>
 											<span className="roso-deliverable-icon" aria-hidden="true">
@@ -1605,7 +1592,7 @@ export function ReviewView({
 
 										<Button
 											variant="outline"
-											className="roso-deliverable-card is-emerald h-auto justify-start whitespace-normal"
+											className="roso-deliverable-card is-emerald h-auto shrink justify-start whitespace-normal"
 											onClick={() => setRunningPlugin('transcript-export')}
 										>
 											<span className="roso-deliverable-icon" aria-hidden="true">
@@ -1626,7 +1613,7 @@ export function ReviewView({
 
 										<Button
 											variant="outline"
-											className="roso-deliverable-card is-indigo h-auto justify-start whitespace-normal"
+											className="roso-deliverable-card is-indigo h-auto shrink justify-start whitespace-normal"
 											onClick={() => setRunningPlugin('weekly-report')}
 										>
 											<span className="roso-deliverable-icon" aria-hidden="true">
@@ -1649,7 +1636,7 @@ export function ReviewView({
 												variant="outline"
 												data-testid="deliverable-whiteboard-card"
 												disabled={Boolean(runningWhiteboard)}
-												className="roso-deliverable-card is-indigo h-auto justify-start whitespace-normal lg:col-span-2"
+												className="roso-deliverable-card is-indigo h-auto shrink justify-start whitespace-normal lg:col-span-2"
 												onClick={() => void handleStartWhiteboard()}
 											>
 												<span className="roso-deliverable-icon" aria-hidden="true">
@@ -1859,7 +1846,7 @@ export function ReviewView({
 													size="sm"
 													variant="outline"
 													disabled={copilotAsking}
-													className="max-w-full shrink-0 whitespace-nowrap"
+													className="max-w-full min-w-0 shrink"
 													onClick={() => void askReviewCopilot(prompt)}
 												>
 													<span className="truncate">{prompt}</span>
@@ -1916,7 +1903,7 @@ export function ReviewView({
 												size="sm"
 												variant="ghost"
 												aria-label={t('切换播放倍速', 'Playback speed')}
-												className="shrink-0 whitespace-nowrap font-basalt-mono tabular-nums"
+												className="font-basalt-mono tabular-nums"
 												onClick={() => {
 													const idx = PLAYBACK_RATES.indexOf(
 														playbackRate as (typeof PLAYBACK_RATES)[number],
@@ -2060,7 +2047,6 @@ export function ReviewView({
 														key={h.turnId}
 														size="sm"
 														variant="outline"
-														className="shrink-0 whitespace-nowrap"
 														onClick={() => {
 															seekTo(h.startMs / 1000)
 															setTab('transcript')
