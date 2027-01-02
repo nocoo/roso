@@ -2,6 +2,17 @@
 
 All notable changes to Rosō are documented in this file.
 
+## [0.5.2] - 2027-01-02
+
+### Changed
+
+- **Basalt 3.10.5 & Mobile Safari Alignment**: Upgraded `@nocoo/basalt` to `^3.10.5`, adopted responsive `<AppShell>` with `hidden md:flex` desktop sidebar, persistent landscape-scrollable `<SidebarDrawer>`, `<AppHeader titleAs="span">` + `AppHeaderMenuButton`, direct `<ContentIsland>`, light/dark `theme-color` (`#f2f2f2`/`#131313`), L0 `html` background, `dvh` viewport sizing, `<SheetBody>` in the Upcoming week inspector, single-`<h1>` Markdown heading demotion, explicit `grid-cols-1` + responsive mobile grids, and removed 119 redundant `shrink-0 whitespace-nowrap` classes and 6 private Basalt CSS overrides (`2b7888b`, `e0e6c41`).
+- **Dependency Maintenance**: Updated `vite` (`8.4.6`), `@vitejs/plugin-react` (`6.4.0`), `@cloudflare/vite-plugin` (`2.2.3`), `cf` (`1.4.0`), and overrode transitive `ws` to `8.23.4` (`0b89a8a`, `8956649`, `e1af029`, `47983e8`, `24218e8`, `e244190`).
+
+### Fixed
+
+- **Live Transcript Scroll-Lock Race (`L4: E2E`)**: Replaced wall-clock `'auto-follow'` / `'workspace'` / `'transcript'` scroll locks in `LiveView` with exact post-assignment `scrollTop` echo filtering and immediate user-detach tracking in `VirtualTranscriptList`, resolving the intermittent `nle-timeline.spec.ts:296` `回到最新` timeout under load (`2b7888b`).
+
 ## [0.5.1] - 2026-12-29
 
 ### Added

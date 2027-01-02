@@ -29,7 +29,7 @@ let cachedBrand = null
 
 function loadBrandMeta() {
 	if (cachedBrand) return cachedBrand
-	let version = '0.5.1'
+	let version = '0.5.2'
 	let logoDataUri = ''
 	try {
 		const pkgPath = resolve(PLUGIN_DIR, '../../package.json')
